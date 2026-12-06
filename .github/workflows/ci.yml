@@ -36,7 +36,12 @@ jobs:
             multimodal:
               - 'merlin/serving/multimodal/**'
             megakernel:
-              - 'merlin/serving/megakernel/**'
+              - 'merlin/serving/qwen3_0_6b/**'
+              - 'merlin/serving/qwen3_30b_a3b/**'
+              - 'merlin/serving/gemma3_4b/**'
+              - 'merlin/serving/csm_1b/**'
+              - 'merlin/serving/pi05/**'
+              - 'merlin/serving/waypoint1_5_1b/**'
             rl:
               - 'merlin/training/rl/**'
 
@@ -94,3 +99,24 @@ jobs:
             merlin/serving/ergo/neuron/tests/test_moe_route.py \
             merlin/serving/ergo/neuron/tests/test_attn_ref.py \
             merlin/serving/ergo/reference/tests/
+
+  megakernels-cpu:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.megakernel == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dev tooling
+        run: pip install -e ".[dev]"
+      - name: Run Trainium2 megakernel CPU manifest tests
+        run: |
+          pytest -q \
+            merlin/serving/qwen3_0_6b/tests \
+            merlin/serving/qwen3_30b_a3b/tests \
+            merlin/serving/gemma3_4b/tests \
+            merlin/serving/csm_1b/tests \
+            merlin/serving/pi05/tests \
+            merlin/serving/waypoint1_5_1b/tests
