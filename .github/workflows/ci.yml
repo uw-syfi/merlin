@@ -120,3 +120,24 @@ jobs:
             merlin/serving/csm_1b/tests \
             merlin/serving/pi05/tests \
             merlin/serving/waypoint1_5_1b/tests
+
+  multimodal-cpu:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.multimodal == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and multimodal extras
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev,multimodal]"
+      - name: Run Qwen3-TTS weightless CPU unit tests
+        run: |
+          pytest -q \
+            merlin/serving/multimodal/qwen3_tts/tests/test_admit_cpu.py \
+            merlin/serving/multimodal/qwen3_tts/tests/test_async_out_cpu.py \
+            merlin/serving/multimodal/qwen3_tts/tests/test_hold_cpu.py \
+            merlin/serving/multimodal/qwen3_tts/tests/test_pages_cpu.py
