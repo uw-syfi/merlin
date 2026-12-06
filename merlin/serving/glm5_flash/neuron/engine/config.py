@@ -1,0 +1,193 @@
+"""Engine configuration: layout, buckets, pool sizes. Pool sizes and buckets are compiled shapes: keep them fixed
+across runs so the persistent compile cache is reused."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+# gpu-mtp plan 4 stage 3d: KDA slots per request slot with the MTP k = 1 verify (the current state + the rejected-draft
+# snapshot; the accepted state is stored in place). engine/spec.next_state rotates over kall [P, R]. c8-mtp plan 1:
+# R = k + 1 (`EngineConfig.kda_ring`); KDA_RING is the k = 1 value, kept for old callers.
+KDA_RING = 2
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    world: int = 32  # ranks of one replica (one process per LNC2 logical core)
+    tp: int = 8  # attention TP group size; dp = world // tp attention-DP groups
+    layers: tuple[int, ...] | None = None  # None = all 45 (a truncated list is for tests)
+    slots: int = 33  # request slots per DP group (slot 0 = scratch)
+    cmax: int = 10240  # per-slot DSA cache length (prompt + completion <= cmax)
+    prefill_buckets: tuple[int, ...] = (512, 2048)  # chunk rows per DP group (multiples of tp and of 64)
+    decode_buckets: tuple[int, ...] = (8, 16, 32)  # decode rows per DP group (multiples of tp)
+    context_buckets: tuple[int, ...] = (2048, 4096, 8192, 10240)  # DSA context read [:C] (multiples of 128)
+    mix_dtype: str = "bf16"  # mHC projection precision ("fp32" = reference)
+    ffn_impl: str = "auto"
+    impls: dict = field(default_factory=dict)  # optional per-op implementation overrides
+    # gpu-mtp plan 4 stage 3: MTP draft tokens per verify (0 = no MTP; 1 = the C 128 k = 1 verify, engine/spec.py).
+    # With k 1 every request slot s (1 .. slots - 1) owns KDA_RING = 2 KDA slots s, s + (slots - 1) (`kda_slots`): the
+    # verify reads the current one, stores the post-row-0 snapshot (a rejected draft's state) into the other and the
+    # post-row-1 state back IN PLACE into the current one (stage 3d: was a ring of 3 with the input kept, +0.30 GB per
+    # rank that the j16 probe's 8192-row prefill could not afford). The MTP layer (checkpoint layers.45) is loaded
+    # with its own DSA caches, and the verify runs `spec_rows` rows per DP group (2 per request).
+    mtp_k: int = 0
+    spec_rows: tuple[int, ...] = (16, 32)  # verify rows per DP group (2 x the pair bucket: 8 / 16 requests)
+    # stage 3d: the verify iteration's DSA context buckets (() = context_buckets). Fewer compiled spec shapes: each
+    # (rows, context) shape loads its own decode-block / MTP NEFFs, whose code and collective rings j18's OOM dump
+    # counted at ~0.8 GiB per rank with every shape of the 9-bucket ladder loaded.
+    spec_context_buckets: tuple[int, ...] = ()
+    # uc-c1 plan 4 (solo-block row elision): the smallest verify row bucket (when it holds >= 2 blocks) also has a SOLO
+    # form, planned when only block 0 (request slot 1) is live in every DP group: same B (the streams, MoE, mHC, head
+    # and collectives keep it), but the attention sites (the verify's DSA / KDA layers, every MTP pass's DSA site) run
+    # on block 0's spec_n rows only (shape ("spec", B, C, "solo"), `spec_solo_rows`).
+    spec_solo: bool = False
+    # AgentX stage 0: tokens of the per-layer DSA token arena (ops/dsa.py "the token arena"; 0: the per-slot
+    # [slots, cmax] caches). With an arena every request owns [base, base + len) of it (the scheduler allocates bases,
+    # multiples of dsa.ARENA_PAGE); slots then only index the KDA states and the ik / ig rings.
+    arena_tokens: int = 0
+    # AgentX stage 3a: the arena's CP stripe width (1: replicated over the TP group; tp: striped, ops/dsa.py "the
+    # CP-striped arena"). arena_tokens stays the PHYSICAL arena per rank; the scheduler addresses arena_cp x
+    # arena_tokens logical tokens per DP group, extents aligned to arena_cp x dsa.ARENA_PAGE.
+    arena_cp: int = 1
+    # AgentX stage 0 (j17): a prefill step whose deepest chunk start + the full chunk (max(prefill_buckets)) passes
+    # this position runs the small chunk (min(prefill_buckets) rows) at the top context bucket; every other step the
+    # full chunk at its own bucket (0: the plain bucket rule). The long-context prefill DSA region's scratch is
+    # dominated by its rows x 32 heads x C / 4 fp32 index scores (j14 / j16 / j17 NEFFs: 1.5-2.0 GB at 2048 x 262144,
+    # 0.9 GB at 2048 x 229376): halving the rows of the widest bucket keeps the NEFF loadable.
+    long_chunk_from: int = 0
+    # AgentX stage 3a (1M contexts): the small chunk past long_chunk_from runs at its own context bucket instead of
+    # the top one (whose indexer front would be 1,048,576 tokens wide for every deep chunk)
+    long_chunk_bucketed: bool = False
+    # AgentX stage 3a (1M contexts, j21: the full 1M ladder at 1024 rows did not load): past this position the step
+    # runs the SMALLEST prefill bucket and the long chunk is the second smallest (0: the long chunk is the smallest)
+    huge_chunk_from: int = 0
+    # AgentX stage 1: KDA state snapshot slots per DP group (0: none). Every KDA layer gets a snapshot pool of
+    # kda_snaps + 1 entries (entry 0 = scratch) beside its request pools (whose shapes do not change); `Engine.run_ops`
+    # copies a request slot's state into an entry (snapshot) or back (restore), and copies arena pages between extents.
+    kda_snaps: int = 0
+    # AgentX stage 1b: small prefill row buckets (ascending; each < max(prefill_buckets)) for a step whose longest chunk
+    # fits one: a short follow-up turn's suffix or a prompt's tail no longer pays a padded 2048-row step. Used only when
+    # the step's context bucket is >= small_from_ctx (below it the full chunk is cheap); warmed at every such bucket.
+    small_prefill: tuple[int, ...] = ()
+    small_from_ctx: int = 32768
+
+    @property
+    def spec_n(self) -> int:
+        """Verify rows per request (k + 1): request slot s's rows of a verify bucket are spec_n (s - 1) .. + k."""
+        return self.mtp_k + 1
+
+    @property
+    def spec_solo_rows(self) -> int:
+        """uc-c1 plan 4: the verify row bucket with a solo form (0: none): min(spec_rows) when spec_solo, MTP is on and
+        that bucket holds >= 2 blocks."""
+        if not (self.spec_solo and self.mtp_k and self.spec_rows):
+            return 0
+        B = min(self.spec_rows)
+        return B if B // self.spec_n >= 2 else 0
+
+    @property
+    def kda_ring(self) -> int:
+        """KDA slots per verify-capable request slot (c8-mtp plan 1: k + 1; KDA_RING = 2 at k = 1): the current state
+        plus one post-row snapshot per verify row but the last, whose state is stored in place."""
+        return self.mtp_k + 1 if self.mtp_k else 1
+
+    @property
+    def spec_slots(self) -> int:
+        """Request slots that can sit in a verify bucket (1 .. spec_slots): max(spec_rows) / (k + 1), at most slots - 1.
+        Only they own KDA ring slots (c8-mtp plan 1: k = 3 with 17 request slots would need 65 KDA slots otherwise;
+        the C 128 k = 1 layout, 16 verify slots, keeps its 33)."""
+        return min(self.slots - 1, max(self.spec_rows) // self.spec_n) if self.mtp_k else 0
+
+    @property
+    def kda_slots(self) -> int:
+        """KDA pool slots: `slots` without MTP; with it + (kda_ring - 1) spec_slots (see `kslot`)."""
+        return self.slots + (self.kda_ring - 1) * self.spec_slots
+
+    def kslot(self, slot: int, j: int) -> int:
+        """KDA slot j (0 .. kda_ring - 1) of request slot `slot` (scratch 0 -> 0): j 0 is the slot itself (the prefill
+        writes it), j >= 1 the ring slots after the `slots` request slots (k = 1, 16 verify slots: slot + 16, as the
+        C 128 service's stage 3d layout)."""
+        if slot == 0 or j == 0:
+            return slot
+        assert 1 <= slot <= self.spec_slots and j < self.kda_ring, (slot, j, self.spec_slots, self.kda_ring)
+        return self.slots + (j - 1) * self.spec_slots + (slot - 1)
+
+    @property
+    def spec_buckets(self) -> tuple[int, ...]:
+        """The verify iteration's context buckets (spec_context_buckets, else context_buckets)."""
+        return tuple(self.spec_context_buckets) or tuple(self.context_buckets)
+
+    @property
+    def dp(self) -> int:
+        return self.world // self.tp
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["dp"] = self.dp
+        return d
+
+    def bucket(self, buckets, n: int) -> int:
+        for b in buckets:
+            if n <= b:
+                return b
+        raise ValueError(f"{n} exceeds the largest bucket {buckets[-1]}")
+
+    def prefill_shape(self, chunks) -> tuple[int, int]:
+        """Compiled (T, C) of a prefill step whose active groups run `chunks` = [(start, n_tokens)] (shared by the
+        engine and the service scheduler, so the scheduler knows every shape it will launch)."""
+        if self.long_chunk_from:  # AgentX stage 0: two shapes only (see long_chunk_from)
+            nmax = max((n for _, n in chunks), default=1)
+            if self.long_prefill([s for s, _ in chunks]):
+                T = self.chunk_rows([s for s, _ in chunks])
+                assert nmax <= T, (chunks, T)
+                if self.long_chunk_bucketed:
+                    end = max((s + T for s, _ in chunks), default=T)
+                    C = self.bucket(self.context_buckets, min(end, self.cmax))
+                else:
+                    C = self.context_buckets[-1]
+                return self._small(chunks, nmax, T, C) or (T, C)
+            T = max(self.prefill_buckets)
+            small = self._small(chunks, nmax, T, None)
+            if small:
+                return small
+            end = max((s + T for s, _ in chunks), default=T)
+            return T, self.bucket(self.context_buckets, min(end, self.cmax))
+        T = self.bucket(self.prefill_buckets, max((n for _, n in chunks), default=1))
+        end = max((s + T for s, _ in chunks), default=T)
+        return T, self.bucket(self.context_buckets, min(end, self.cmax))
+
+    def _small(self, chunks, nmax: int, T: int, C) -> tuple[int, int] | None:
+        """AgentX stage 1b: the smallest small_prefill bucket >= the step's longest chunk, if below T and its context
+        bucket (C given, else the bucket of the chunks' ends at that size) is >= small_from_ctx; else None."""
+        for t in self.small_prefill:
+            if nmax <= t < T:
+                c = C if C is not None else self.bucket(self.context_buckets,
+                                                        min(max((s + t for s, _ in chunks), default=t), self.cmax))
+                return (t, c) if c >= self.small_from_ctx else None
+        return None
+
+    def small_shapes(self) -> list[tuple[int, int]]:
+        """AgentX stage 1b: every (T, C) a small bucket can launch."""
+        return [(t, C) for t in self.small_prefill for C in self.context_buckets if C >= self.small_from_ctx]
+
+    def chunk_rows(self, starts) -> int:
+        """The prefill step's chunk rows for these chunk starts: max(prefill_buckets) below long_chunk_from; past it the
+        long chunk (the smallest bucket, or with huge_chunk_from the second smallest); past huge_chunk_from the
+        smallest."""
+        bs = sorted(self.prefill_buckets)
+        if not self.long_prefill(starts):
+            return bs[-1]
+        if self.huge_chunk_from:  # the long chunk while it ends at or before huge_chunk_from, then the smallest
+            if max(starts, default=0) + bs[1] > self.huge_chunk_from:
+                return bs[0]
+            return bs[1]
+        return bs[0]
+
+    def long_prefill(self, starts) -> bool:
+        """AgentX stage 0: a prefill step with these chunk starts runs the small chunk (long_chunk_from)."""
+        return bool(self.long_chunk_from) and max(starts, default=0) + max(self.prefill_buckets) > self.long_chunk_from
+
+    def decode_shape(self, max_rows: int, max_pos: int) -> tuple[int, int]:
+        """Compiled (B, C) of a decode step: the fullest group's row count, the largest fed position of any group."""
+        B = self.bucket(self.decode_buckets, max(1, max_rows))
+        return B, self.bucket(self.context_buckets, min(max_pos + 1, self.cmax))

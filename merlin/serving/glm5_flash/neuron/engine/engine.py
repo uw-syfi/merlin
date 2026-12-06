@@ -1,0 +1,1093 @@
+"""SPMD seed engine for GLM-5.3-Flash on Trainium2 (one process per logical core; see ../DESIGN.md).
+
+Every rank of a replica constructs one `Engine` and calls the same steps in the same order (the scheduler is
+replicated). Rows of a step are grouped by attention-DP group: group g owns ranks [g*tp, (g+1)*tp). The residual
+streams are sequence-parallel inside the group: rank t of a group holds rows [t*R/tp, (t+1)*R/tp) of the group's R
+rows. One compiled region per layer:
+
+  attention: hc_pre(own rows) -> norm -> all_gather(tp) -> KDA / DSA (TP over heads) -> reduce_scatter(tp) -> hc_post
+  FFN:       hc_pre -> norm -> all_gather(world) -> experts / dense shard (EP over the world) -> reduce_scatter(world)
+             -> hc_post
+
+plus an embed region (vocab-parallel embedding, reduce_scatter(tp)) and two head regions (final mix + norm +
+vocab-parallel lm_head + local argmax; then all_gather + combine + all_gather(world) of the ids, kept separate as in
+the Qwen engine, where a combined head region intermittently picked the runner-up token).
+
+Round 13: every cross-rank partial is fp32, produced at the source by the ops (MoE / shared expert / dense FFN partials
+of `moe.ffn_partial`, the KDA and DSA o_proj partials): both reduce_scatters sum fp32 and `hc_post` takes the fp32 sum
+(one bf16 rounding at its output). The embed region's reduce_scatter stays bf16 (one nonzero shard per token: exact).
+The region bodies are unchanged; a step's handle keeps a reference to its last layer's streams (`StepHandle.streams`).
+
+Round 17: the block norms are folded into the mHC kernels and the attention block's hc_post into the FFN block's
+hc_pre (ops/mhc.py "block-boundary API"); every layer region body (KDA decode / prefill, DSA, FFN) is now
+
+  hc_pre_norm -> all_gather(tp) -> attention -> reduce_scatter(tp) -> hc_post_pre_norm -> all_gather(world) -> FFN
+  -> reduce_scatter(world) -> hc_post
+
+At decode sizes (<= 16 rows per rank) hc_pre_norm and hc_post_pre_norm are single NKI kernels (no torch rms_norm, the
+attention block's new streams never round-trip HBM between its hc_post and the FFN's hc_pre); at prefill sizes they are
+exactly the torch sequence of before (hc_pre, rms_norm, hc_post), so prefill is unchanged. The KDA decode block is one
+fused NKI kernel (ops/kda.py, round 17); the pool writes stay index_put.
+
+Plan 27: at prefill the FFN block's mHC ends run in the attention regions and the FFN region is AG(world) -> partial
+-> RS(world) only (PREFILL_MHC_IN_ATTN below); the same ops in the same order.
+
+Plan 7: at decode the layers run as multi-layer block regions (DECODE_BLOCKS below, ./decode_blocks.py): K K K, then
+D K K K per DSA layer, the trailing D K; each layer's body unchanged and in the same order (15 launches per step, was 48).
+"""
+
+from __future__ import annotations
+
+import time
+from collections import deque
+from dataclasses import dataclass
+
+import torch
+
+from .. import runtime as rt
+from ..ops import common as C
+from ..ops import mhc
+from .config import EngineConfig
+
+_GROUPS: dict = {}
+
+# Plan 3 (prefill composition): at prefill sizes every layer runs as TWO regions, its attention block (`_attn_kda_prefill`
+# / `_attn_dsa`, ending at the TP reduce-scatter) and its FFN block (`_ffn`, from the attention block's fp32 sum y and
+# mHC coefficients to the layer's new streams). The region bodies are unchanged; only the region boundary moves. One
+# device profile of a prefill_4096x8192 forward (rank 0, the engine's own inputs, scripts/prefill_attr_probe.py) timed
+# the one-region KDA+MoE layer 4.1 ms (layers 4 and 22) slower than its attention region plus its FFN region run back
+# to back; the boundary costs one 8 MB fp32 y round trip through HBM and one launch. Decode keeps one region per layer.
+# PREFILL_SPLIT = False restores the one-region prefill layer (the parent revision's regions; probes / tests only).
+PREFILL_SPLIT = True
+
+# Plan 17 (prefill routing on the owner rank): in the prefill FFN region (`r_ffn`, prefill split only) each rank runs
+# the fp32 router (`moe.router`, unchanged) on its own hn rows (512 at prefill_4096) before the world all-gather and
+# gathers the routing (wts fp32 | ids as exact fp32, [rows, 16]) with a second all-gather in the same region;
+# `moe.ffn_fp8_prefill` takes the gathered routing instead of recomputing the router over all 16384 gathered rows on
+# every one of the 32 ranks. A row's routing is the same fp32 sigmoid top-8 of that row alone (isolation holds).
+# Decode and the one-region layers keep the replicated router. False restores it in prefill (probes / tests only).
+PREFILL_OWNER_ROUTING = True
+
+# Plan 27 (prefill mHC out of the MoE FFN region): with the prefill split, the FFN block's mHC ends (hc_post_pre_norm at
+# its start, hc_post_cf at its end) move into the neighbouring attention regions, so the FFN region is AG(world) ->
+# (owner routing) -> FFN partial -> RS(world) only (`r_ffn_core`, input hn bf16, output the fp32 world sum y):
+#   attention region L: [hc_post_cf(y[L-1], s[L-1], cf2[L-1])] -> hc_pre_norm -> AG(tp) -> KDA / DSA -> RS(tp)
+#                       -> hc_post_pre_norm -> (s2, hn, cf2)          (`r_attn_*_mhc`; layer 0 has no leading hc_post)
+#   FFN region L:       AG(world, hn) -> partial -> RS(world) -> y fp32
+#   trailing region:    hc_post_cf(y[last], s2[last], cf2[last]) -> the last layer's streams (`r_hc_post`)
+# The same torch ops in the same order as `r_attn_*` + `r_ffn`; y stays fp32 across the region boundary. False
+# restores plan 3's regions (the parent revision's prefill graphs; probes / tests only). Decode is unchanged.
+PREFILL_MHC_IN_ATTN = True
+
+# i15 plan 2 (padded rows leave the MoE): every FFN region gets the validity of the rows its router sees, and a padded
+# row's routing weights become 0 (`moe.keep_routing`), so no routed expert computes it (the FP8 prefill kernel's
+# 128-row tiles and the decode kernel's 16-row items hold only rows with nonzero affinity). Padded rows are the tail of
+# a prefill chunk beyond its n_valid (token 0), an idle group's whole chunk, and a decode bucket's empty rows (token 0,
+# slot 0, n_valid 0); their outputs are discarded and never reach a valid row (KDA: identity recurrence; DSA: writes go
+# to scratch slot 0), but unmasked they all route alike: device probe j5 (service-like tail chunks, random-token
+# prompts) put every padded row of a step on one expert per layer (~22-29 experts in all), and the slowest EP rank's
+# prefill MoE took 56-94 ms longer per tail step (composed 4096x8192 tail step 53-98 ms longer); decode 2.1 ms per
+# 16-row step with 10 valid rows. Valid rows are unchanged bit for bit (x 1.0).
+#   prefill (split + owner routing): keep_own [T / tp, 1] fp32, this rank's own rows of its group's chunk, applied to
+#     the owner router's weights before the routing gather; other prefill paths: keep_all [dp * T, 1] (gathered order)
+#   decode: keep_all [dp * B, 1] fp32 in gathered order (group-major: row g * B + j), built on the host from the batch
+#     (every rank knows every group's rows: no collective)
+# False passes no validity (the parent revision's graphs; probes / tests only).
+PAD_ROWS_MASKED = True
+
+# i15 plan 30 (prefill MoE partial in BF16; operator steer 2026-11-22: BF16 activations allowed on the prefill MoE world
+# dispatch / combine): the dtype of the owner-routed prefill MoE layers' FFN partial and its world reduce-scatter
+# (`_ffn_core`'s own_route branch only; decode, the dense FFN layers and every TP collective stay fp32):
+#   "fp32"  the partial fp32, fp32 RS (the parent revision's graphs)
+#   "bf16"  the partial born BF16 (`moe.ffn_fp8_prefill(bf16=True)`: the shared shard's GEMM output and the FP8 prefill
+#           kernel's in-place read-modify-write in bf16, `moe_fp8_prefill_iprb`), BF16 RS, y upcast after the RS
+#   "bf16_fp32rs"  (B') the partial born BF16 as "bf16", upcast exactly to fp32, fp32 world RS: the cross-rank sum
+#           stays fp32 (j69: the in-region RS is not exposed; B's -34.5 ms per step came from the bf16 producers)
+#   "c1" / "c2"  probe diagnostics: the fp32 partial cast to bf16 and back (fp32 RS) / cast to bf16 (bf16 RS)
+# Default "bf16" (B). Plan 30 step 1, service-path prefill steps on one replica (j69 / j73, rank-0 medians of 12 steps):
+# c0 / tail step 754.0 / 740.5 ms (A) -> 720.2 / 706.1 (B, -33.8 / -34.5) vs 780.3 / 766.5 (B', +26: its exact upcast
+# pass of the [16384, 4096] partial lands on the critical rank); C2 (fp32 partial cast to bf16 + bf16 RS) -1.8 ms: the
+# world RS is not exposed, B's gain is the bf16 producers (MoE FFN region 9.94 -> 9.14 ms per layer). Numerics vs A:
+# layer-local rel <= 5.77e-3 (B; B' 2.0e-3), 10 of 10 high-margin greedy ids equal (13 of 16 overall: the 3 flips at A
+# margins 0.31-0.45), repeats (ids + valid rows) and group isolation bitwise. The startup self-test runs the bf16 kernel
+# at M 16384 (selftest MOE_PREFILL_BF16_CASE). "fp32" restores the parent revision's graphs.
+PREFILL_PART = "bf16"
+PREFILL_PARTS = ("fp32", "bf16", "bf16_fp32rs", "c1", "c2")
+
+# Plan 7 (decode multi-layer regions, ./decode_blocks.py): at decode the layers run as one region per layer-pattern
+# period instead of one per layer: the leading KDA(dense) layers, then one block per DSA layer and the KDA layers after
+# it (D K K K; the trailing D K), each layer's body unchanged and in the same order. False restores one region per
+# decode layer (the parent revision's decode regions). Prefill is unchanged.
+DECODE_BLOCKS = True
+
+# Plan 5 (glm-gpu-01; decode blocks only): each layer's FFN hc_post is folded into the next layer's attention
+# hc_pre_norm: the FFN block ends at its fp32 world sum y (with its streams s and coefficients cf2), and the next
+# layer's attention entry runs the fused hc_post + hc_pre_norm on (y, s, cf2) with its own w["hc"]["attn"] /
+# w["hc"]["in_norm"] (at decode sizes the round-19 kernel hc_post_pre_norm20_tkg, the one the attention -> FFN seam
+# already uses: the same post-mix FMAs, then the same hc_pre + norm on the new streams in SBUF) instead of hc_post20
+# then hc_pre_norm20 (44 fewer small mHC launches per step at 45 layers). Across a block seam the block returns (y, s,
+# cf2) and the next block's first layer runs the fused entry; the last block ends with the last layer's hc_post
+# (`mhc.hc_post_cf`) before the head. The same values bit for bit (the startup determinism self-test compares the block
+# regions with the per-layer ones). False restores plan 7's blocks (streams across seams). Prefill is unchanged.
+DECODE_FOLD_POST = True
+
+# Queue throttle: NRT caps queued executions at 63 per core, so a step waits on the output of the launch _LAG back
+# (never the newest one: that would drain the device queue mid-step).
+_LAG = 12
+# gpu-mtp plan 4 stage 3d: a prefill step keeps at most PREFILL_LAG launches queued. Every queued launch holds its
+# outputs (allocated at launch: an 8192-row attention region's streams + hn are ~40 MiB per rank, an FFN region's y
+# 16 MiB), and j18's warm-up prefill ran out of HBM with ~0.66 GiB of such transients live; a prefill region runs
+# ~13 ms on average, far longer than its launch, so 4 queued keep the device fed.
+PREFILL_LAG = 4
+# AgentX stage 1: arena pages per page-copy launch (= service.prefix_cache.COPY_PAGES): 4 x 2048 latent rows (8 MiB)
+# per DSA layer, a bounded transient
+COPY_PAGES = 4
+# glm-agentx-uc-c32 plan 2: the host tier's ops (service/prefix_cache.py "Host tier"), run by the op's group's ranks only
+HOST_KINDS = ("spill", "spill_snap", "fill", "fill_snap", "hdrop")
+
+
+def cp_pages(cp: int, tp_rank: int, src, dst) -> tuple[list[int], list[int]]:
+    """AgentX stage 3a: a page copy's logical pages -> TP rank tp_rank's physical page pairs (logical page p lives on
+    rank p % cp at physical page p // cp; the src and dst pages of a pair always share the rank: extents are
+    stripe-aligned). cp 1: unchanged."""
+    if cp == 1:
+        return list(src), list(dst)
+    out_s, out_d = [], []
+    for s_, d_ in zip(src, dst):
+        assert s_ % cp == d_ % cp, ("a page copy across ranks", s_, d_, cp)
+        if s_ % cp == tp_rank:
+            out_s.append(s_ // cp)
+            out_d.append(d_ // cp)
+    return out_s, out_d
+
+
+class _Pend(deque):
+    """A throttle deque with its own lag (`Engine._throttle`)."""
+
+    lag = _LAG
+
+
+def _tree_bytes(x) -> int:
+    """Bytes of every tensor in a (nested) dict / list / tuple / Fp8W tree (tensor metadata only, no device access)."""
+    if isinstance(x, torch.Tensor):  # a view (plan 14: the decode slots of the prefill stacks) holds no own bytes
+        return 0 if x._base is not None else x.numel() * x.element_size()
+    if isinstance(x, dict):
+        return sum(_tree_bytes(v) for v in x.values())
+    if isinstance(x, (list, tuple)):  # Fp8W is a NamedTuple: both fields count
+        return sum(_tree_bytes(v) for v in x)
+    return 0
+
+
+def make_groups(world: int, tp: int, rank: int):
+    """World + contiguous TP groups. Every rank creates every cell and registers the partition with the lite
+    runtime's mesh registry (as vllm-neuron's NeuronGroupCoordinator; method from the Qwen engine)."""
+    import torch.distributed as dist
+
+    if tp == world:
+        return dist.group.WORLD, dist.group.WORLD
+    from libtorch_neuronx_lite.parallel.replica_mesh import register_mesh
+
+    mesh = [list(range(g * tp, (g + 1) * tp)) for g in range(world // tp)]
+    mine = None
+    for cell in mesh:
+        pg = dist.new_group(cell, backend="gloo")
+        if rank in cell:
+            register_mesh(pg.group_name, mesh)
+            mine = pg
+    return mine, dist.group.WORLD
+
+
+def _ag(x, scope):
+    import torch.distributed._functional_collectives as fc
+
+    return fc.all_gather_tensor(x.contiguous(), 0, _GROUPS[scope])
+
+
+def _rs(x, scope):
+    import torch.distributed._functional_collectives as fc
+
+    return fc.reduce_scatter_tensor(x.contiguous(), "sum", 0, _GROUPS[scope])
+
+
+# ------------------------------------------------------------------------------------------- region bodies
+#
+# Round 17: an attention body returns (its fp32 reduce-scatter sum y [rows, 4096], its mHC coefficients cf); `_ffn`
+# applies the attention block's hc_post fused with its own hc_pre + norm (`mhc.hc_post_pre_norm`), runs the FFN and
+# returns the layer's new streams (`mhc.hc_post_cf`).
+
+
+def _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps):
+    from ..ops import kda
+
+    hn, cf = mhc.hc_pre_norm(streams, w["hc"]["attn"], w["hc"]["in_norm"], eps, mix_dtype=mix)
+    h = _ag(hn, "tp")
+    keep = (start > 0).to(torch.float32)  # a request's first chunk starts from zero state
+    conv = conv_pool[slot][0] * keep.to(conv_pool.dtype)  # slot: int32 [1] (a 0-d index forces .item())
+    ssm = ssm_pool[slot][0] * keep
+    part, conv2, ssm2 = kda.kda_prefill(h, w["attn"], conv, ssm, n_valid)
+    conv_pool[slot] = conv2.unsqueeze(0)
+    ssm_pool[slot] = ssm2.unsqueeze(0)
+    return _rs(part, "tp"), cf
+
+
+def _pad_rows(part, B: int):
+    """uc-c1 plan 4 (solo-block row elision): a site's fp32 partial over its first drows rows, zero-padded to the B rows
+    the TP reduce-scatter takes (the elided rows' attention partial is 0: their outputs feed nothing the service reads)."""
+    d = part.shape[0]
+    if d == B:
+        return part
+    return torch.cat([part, torch.zeros((B - d,) + tuple(part.shape[1:]), dtype=part.dtype, device=part.device)], 0)
+
+
+def _attn_kda_decode(streams, w, conv_pool, ssm_pool, slots, mix, eps, hc=None, kslots=None, drows=None):
+    """hc (plan 5, DECODE_FOLD_POST): this block's (hn, cf), computed by the caller with the previous layer's FFN
+    hc_post folded in (`mhc.hc_post_pre_norm`); None: from the streams here.
+    kslots (gpu-mtp plan 4, the MTP k = 1 verify): (kin, kout) int32 [rows]: rows 2 i, 2 i + 1 are one request's two
+    verify positions, read from KDA slot kin[2 i] (== kin[2 i + 1]) and chained in the pair kernel; row b's post-row
+    state goes to kout[b] (`kda.kda_decode_in_place_pair`, same consumed-pools contract).
+    drows (uc-c1 plan 4, static; None: every row): the kernel runs on the group's first drows rows only (the solo
+    verify's live block); the other rows' partial is 0 and their KDA slots are not touched."""
+    from ..ops import kda
+
+    hn, cf = mhc.hc_pre_norm(streams, w["hc"]["attn"], w["hc"]["in_norm"], eps, mix_dtype=mix) if hc is None else hc
+    h = _ag(hn, "tp")
+    B = h.shape[0]
+    if drows is not None and drows < B:
+        h = h[:drows]
+        slots = slots[:drows]
+        if kslots is not None:
+            kslots = (kslots[0][:drows], kslots[1][:drows]) + tuple(kslots[2:])
+    # round 17: one fused kernel from h to the fp32 o_proj partial (it reads each row's conv / ssm slot itself)
+    if kslots is not None:  # c8-mtp plan 1: kslots[2] (if given) = the chain length k + 1 (2: the pair kernel)
+        n = kslots[2] if len(kslots) > 2 else 2
+        part = kda.kda_decode_in_place_chain(h, w["attn"], conv_pool, ssm_pool, kslots[0], kslots[1], n)
+    elif kda.DECODE_IN_PLACE:
+        # plan 20: the kernel also stores the new conv / ssm state into the pools at the slots, IN PLACE and hidden
+        # from torch. CONTRACT: nothing below this call in this region reads conv_pool / ssm_pool
+        # (kda.kda_decode_in_place; tests/test_kda_decode_in_place.py checks it)
+        part = kda.kda_decode_in_place(h, w["attn"], conv_pool, ssm_pool, slots)
+    else:
+        part, conv2, ssm2 = kda.kda_decode(h, w["attn"], conv_pool, ssm_pool, slots)
+        conv_pool[slots] = conv2
+        ssm_pool[slots] = ssm2
+    return _rs(_pad_rows(part, B), "tp"), cf
+
+
+def _tp_gather(t):
+    """Plan 17: the DSA prefill front's pool-mask all-gather over the TP group (rank order along dim 0)."""
+    return _ag(t, "tp")
+
+
+def _tp_rs(t):
+    """AgentX stage 3a: the TP reduce-scatter (sum, dim 0) of the CP decode combine."""
+    return _rs(t, "tp")
+
+
+def _cp_coll():
+    """AgentX stage 3a: `dsa.arena_forward`'s coll (TP all-gather, reduce-scatter) when the arena is CP-striped, else
+    None (the replicated arena)."""
+    from ..ops import dsa
+
+    return (_tp_gather, _tp_rs) if dsa.ARENA_CP > 1 else None
+
+
+def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None, hc=None,
+              base=None, nrow: int = 1, drows=None):
+    """hc: as `_attn_kda_decode` (plan 5, decode only).
+    base (AgentX stage 0, EngineConfig.arena_tokens): int32 [B] arena offsets of the rows' requests: the caches are the
+    layer's token arena (lat, ik / ig = the slots' ik / ig rings, pk) and the op is `dsa.arena_forward` (nrow: decode
+    rows per request, the verify block); None: the per-slot caches and `dsa.dsa_forward`.
+    drows (uc-c1 plan 4, static, decode on the arena only; None: every row): the op runs on the group's first drows
+    rows (the solo verify's live block: drows / nrow requests); the other rows' partial is 0, they write nothing."""
+    from ..ops import dsa
+
+    hn, cf = mhc.hc_pre_norm(streams, w["hc"]["attn"], w["hc"]["in_norm"], eps, mix_dtype=mix) if hc is None else hc
+    h = _ag(hn, "tp")
+    if drows is not None and drows < B:
+        assert T == 1 and base is not None and own_rows is None and drows % nrow == 0, (T, drows, nrow)
+        h = h[:drows]
+        slots, start, n_valid, base = slots[:drows], start[:drows], n_valid[:drows], base[:drows]
+        part = dsa.arena_forward(h.view(drows, T, -1), w["attn"], lat, pk, ik, ig, slots, base, start, n_valid, Cb,
+                                 n=nrow, coll=_cp_coll())
+        return _rs(_pad_rows(part.reshape(drows, -1), B), "tp"), cf
+    # plan 17: at prefill (own_rows given) each TP rank runs the indexer front on its own rows; the mask is gathered
+    if base is not None:
+        part = dsa.arena_forward(h.view(B, T, -1), w["attn"], lat, pk, ik, ig, slots, base, start, n_valid, Cb,
+                                 n=nrow, own_rows=own_rows, mask_gather=None if own_rows is None else _tp_gather,
+                                 coll=_cp_coll())
+    else:
+        part = dsa.dsa_forward(h.view(B, T, -1), w["attn"], lat, ik, ig, slots, start, n_valid, Cb, pk=pk,
+                               own_rows=own_rows, mask_gather=None if own_rows is None else _tp_gather)
+    return _rs(part.reshape(B * T, -1), "tp"), cf
+
+
+def _ar(base, nrow: int = 1, drows=None) -> dict:
+    """AgentX stage 0: `_attn_dsa`'s arena keywords, only with an arena (the per-slot call keeps its signature);
+    uc-c1 plan 4: drows only when given."""
+    out = {} if base is None else {"base": base, "nrow": nrow}
+    if drows is not None:
+        out["drows"] = drows
+    return out
+
+
+def _owner_routed(impl, M: int, w) -> bool:
+    """Plan 17: True when the FFN partial of M gathered rows is the FP8 prefill path (`moe.ffn_fp8_prefill`: impl
+    fp8_prefill, or auto above the decode and dense_local sizes, as `moe.ffn_auto` dispatches) of a MoE layer."""
+    from ..ops import moe
+
+    if "gate" not in w:
+        return False
+    if impl == "fp8_prefill":
+        return True
+    EL = w["w_gu"].shape[0]
+    return impl == "auto" and M > moe.ACTIVE_MAX_M and M > moe.AUTO_DENSE_MAX_M.get(EL, 4608 // EL)
+
+
+def _ffn(streams, y, cf, w, mix, eps, impl, own_route=False, keep_own=None, keep_all=None):
+    """The attention block's residual update (its fp32 sum y, coefficients cf) fused with the FFN block's hc_pre +
+    post_attention norm, the FFN, and the FFN block's hc_post: the layer's new streams.
+    own_route (plan 17, prefill FFN region): the router runs on this rank's own rows and the routing is gathered with
+    them (PREFILL_OWNER_ROUTING). keep_own / keep_all: the rows' validity (i15 plan 2, `_ffn_core`)."""
+    s, hn, cf2 = mhc.hc_post_pre_norm(y, streams, cf, w["hc"]["ffn"], w["hc"]["post_norm"], eps, mix_dtype=mix)
+    return mhc.hc_post_cf(_ffn_core(hn, w, impl, own_route, keep_own, keep_all), s, cf2)
+
+
+def _ffn_core(hn, w, impl, own_route=False, keep_own=None, keep_all=None, part="fp32"):
+    """The FFN block without its mHC ends: AG(world) of this rank's normed rows hn -> FFN partial (plan 17's owner
+    routing when own_route) -> RS(world): the fp32 world sum y of this rank's rows.
+    i15 plan 2 (PAD_ROWS_MASKED): keep_own [rows of hn, 1] / keep_all [gathered rows, 1] fp32, 1 = a real token,
+    0 = a padded row (None: every row valid); a padded row's routing weights become 0 (`moe.keep_routing`) and no
+    routed expert computes it. Owner routing applies keep_own before the routing gather; the replicated router takes
+    keep_all (gathered from keep_own here when only that is given: not a production combination).
+    part: the owner-routed MoE partial's dtype mode (PREFILL_PART, i15 plan 30); y is fp32 in every mode."""
+    from ..ops import moe
+
+    assert part in PREFILL_PARTS, part
+
+    rows = _ag(hn, "world")
+    if own_route and _owner_routed(impl, rows.shape[0], w["ffn"]):
+        wts, ids = moe.router(hn, w["ffn"])  # [n, 8] fp32 / int32 of this rank's own rows (the same fp32 router)
+        wts = moe.keep_routing(wts, keep_own)
+        r = _ag(torch.cat([wts, ids.to(torch.float32)], 1), "world")  # ids < 288: exact in fp32
+        kw = {} if keep_all is None else {"keep": keep_all}  # owner routing: keep_own is already in the weights
+        if part in ("bf16", "bf16_fp32rs"):
+            kw["bf16"] = True  # i15 plan 30: the partial born bf16
+        mode = part
+        part = moe.ffn_fp8_prefill(rows, w["ffn"], routing=(r[:, : moe.TOP_K], r[:, moe.TOP_K :]), **kw)
+        if mode == "bf16_fp32rs":
+            part = part.float()  # exact upcast: the world RS sums fp32
+        elif mode == "c1":
+            part = part.to(torch.bfloat16).float()
+        elif mode == "c2":
+            part = part.to(torch.bfloat16)
+    else:
+        if keep_all is None and keep_own is not None and "gate" in w["ffn"]:
+            keep_all = _ag(keep_own, "world")
+        fn = moe.IMPLS["ffn_partial"][impl] if impl != "auto" else moe.ffn_auto
+        part = fn(rows, w["ffn"]) if keep_all is None else fn(rows, w["ffn"], keep=keep_all)
+    if part.dtype == torch.bfloat16:  # i15 plan 30: the bf16 world sum, upcast exactly for hc_post_cf
+        return _rs(part, "world").float()
+    return _rs(part, "world")
+
+
+def r_attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps):
+    """Prefill split (plan 3): the KDA attention block alone -> (y fp32 [rows, 4096], cf = (post, comb))."""
+    return _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
+
+
+def r_attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None, base=None):
+    """Prefill split (plan 3): the DSA attention block alone -> (y, cf)."""
+    return _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base))
+
+
+def r_ffn(streams, y, cf, w, mix, eps, impl, own_route=False, keep_own=None):
+    """Prefill split (plan 3): the FFN block (the attention block's hc_post fused with the FFN's hc_pre + norm, the FFN
+    over the world, its hc_post) -> the layer's new streams. own_route: plan 17's owner-rank routing. keep_own: this
+    rank's rows' validity (i15 plan 2)."""
+    return _ffn(streams, y, cf, w, mix, eps, impl, own_route, keep_own)
+
+
+def _ffn_pre(streams, y, cf, w, mix, eps):
+    """The FFN block's leading mHC (the attention block's hc_post fused with the FFN's hc_pre + norm) -> (s2, hn, cf2)."""
+    return mhc.hc_post_pre_norm(y, streams, cf, w["hc"]["ffn"], w["hc"]["post_norm"], eps, mix_dtype=mix)
+
+
+def r_attn_kda_prefill_mhc(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps):
+    """Plan 27, first layer: the KDA attention block + the FFN block's leading mHC -> (s2, hn, cf2)."""
+    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
+    return _ffn_pre(streams, y, cf, w, mix, eps)
+
+
+def r_attn_kda_prefill_mhc2(y_prev, s_prev, cf_prev, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps):
+    """Plan 27: the previous layer's FFN hc_post, then `r_attn_kda_prefill_mhc` on its streams -> (s2, hn, cf2)."""
+    streams = mhc.hc_post_cf(y_prev, s_prev, cf_prev)
+    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
+    return _ffn_pre(streams, y, cf, w, mix, eps)
+
+
+def r_attn_dsa_mhc2(y_prev, s_prev, cf_prev, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps,
+                    own_rows=None, base=None):
+    """Plan 27: the previous layer's FFN hc_post, the DSA attention block, the FFN's leading mHC -> (s2, hn, cf2)."""
+    streams = mhc.hc_post_cf(y_prev, s_prev, cf_prev)
+    y, cf = _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base))
+    return _ffn_pre(streams, y, cf, w, mix, eps)
+
+
+def r_attn_dsa_mhc(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None, base=None):
+    """Plan 27, first layer (DSA form, unused by GLM-5.3-Flash whose layer 0 is KDA): attention + leading mHC."""
+    y, cf = _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base))
+    return _ffn_pre(streams, y, cf, w, mix, eps)
+
+
+def r_ffn_core(hn, w, impl, own_route=False, keep_own=None, part="fp32"):
+    """Plan 27: the prefill FFN region without mHC: AG(world) -> partial -> RS(world) -> y fp32 [rows, 4096].
+    keep_own: this rank's rows' validity (i15 plan 2). part: PREFILL_PART (i15 plan 30)."""
+    if part == "fp32":
+        return _ffn_core(hn, w, impl, own_route, keep_own)
+    return _ffn_core(hn, w, impl, own_route, keep_own, part=part)
+
+
+def r_hc_post(y, streams, cf):
+    """Plan 27: the last layer's FFN hc_post (its own small region before the head) -> the final streams."""
+    return mhc.hc_post_cf(y, streams, cf)
+
+
+def r_layer_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps, impl, keep_all=None):
+    y, cf = _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
+    return _ffn(streams, y, cf, w, mix, eps, impl, keep_all=keep_all)
+
+
+def r_layer_kda_decode(streams, w, conv_pool, ssm_pool, slots, mix, eps, impl, keep_all=None):
+    y, cf = _attn_kda_decode(streams, w, conv_pool, ssm_pool, slots, mix, eps)
+    return _ffn(streams, y, cf, w, mix, eps, impl, keep_all=keep_all)
+
+
+def r_layer_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, impl, keep_all=None,
+                own_rows=None, base=None, nrow: int = 1):
+    y, cf = _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows,
+                      **_ar(base, nrow))
+    return _ffn(streams, y, cf, w, mix, eps, impl, keep_all=keep_all)
+
+
+def r_embed(ids, w_head, hc: int):
+    x = _rs(mhc.embed_partial(ids, w_head), "tp")  # sum of vocab shards, own row slice
+    return x.unsqueeze(1).expand(-1, hc, -1).contiguous()
+
+
+def r_head(streams, w_head, rows):
+    """streams [R/tp, 4, D] -> local (max value, id) for the selected group rows `rows` [n]."""
+    h = _ag(mhc.final_hidden(streams, w_head), "tp")[rows]
+    return mhc.local_argmax(mhc.lm_head_logits(h, w_head), w_head)
+
+
+def r_combine(vals, ids):
+    """[n] local pairs -> greedy ids of every group's rows [dp * n] (on every rank)."""
+    v = _ag(vals.unsqueeze(0), "tp")
+    i = _ag(ids.unsqueeze(0), "tp")
+    return _ag(mhc.combine_argmax(v, i), "world")
+
+
+def r_head_logits(streams, w_head, rows):
+    """Full fp32 logits of the selected rows on every rank of the group: [n, V] (sampling path)."""
+    h = _ag(mhc.final_hidden(streams, w_head), "tp")[rows]
+    lg = mhc.lm_head_logits(h, w_head)
+    return _ag(lg.t().contiguous(), "tp").t()  # [n, tp * V/tp]
+
+
+def r_kda_copy(convs, ssms, convs_to, ssms_to, src, dst):
+    """AgentX stage 1 (prefix reuse): every KDA layer's state entry src [1] of (convs, ssms) into entry dst [1] of
+    (convs_to, ssms_to), in place (`pool[idx] = x`, NOTES "In-place state pools"): a request slot into a snapshot slot
+    (snapshot) or back (restore). No collective. -> a tiny output to wait on."""
+    for c, h, c2, h2 in zip(convs, ssms, convs_to, ssms_to):
+        c2[dst] = c[src]
+        h2[dst] = h[src]
+    return dst + 0
+
+
+def r_page_copy(lats, pks, src, dst):
+    """AgentX stage 1 (prefix reuse): arena pages src [n] -> dst [n] (int32 page indices) of every DSA layer's token
+    arena (latent [NTOK, 512] rows page * 2048 + t, pooled keys [NTOK / 4, 128] rows page * 512 + t), in place by row
+    index (never a view write: NOTES "QSA cache_write"). Scratch page 0 -> 0 pads a short list. No collective."""
+    from ..ops import dsa
+
+    P = dsa.ARENA_PAGE
+    Q = P // dsa.KPOOL
+    t = torch.arange(P, dtype=torch.int64, device=src.device).view(1, P)
+    q = torch.arange(Q, dtype=torch.int64, device=src.device).view(1, Q)
+    s64, d64 = src.to(torch.int64).view(-1, 1), dst.to(torch.int64).view(-1, 1)
+    sl, dl = (s64 * P + t).reshape(-1), (d64 * P + t).reshape(-1)
+    sq, dq = (s64 * Q + q).reshape(-1), (d64 * Q + q).reshape(-1)
+    for lat, pk in zip(lats, pks):
+        lat[dl] = lat[sl]
+        pk[dq] = pk[sq]
+    return dst + 0
+
+
+def _page_rows(idx, P: int):
+    t = torch.arange(P, dtype=torch.int64, device=idx.device).view(1, P)
+    return (idx.to(torch.int64).view(-1, 1) * P + t).reshape(-1)
+
+
+def r_page_gather(lats, pks, src):
+    """AgentX host tier (spill): this rank's physical arena pages src [n] of every DSA layer (and the MTP layer) ->
+    (latent [L, n * 2048, 512], pooled keys [L, n * 512, 128]), a fresh device tensor the host reads back (.cpu()).
+    Read only; no collective."""
+    from ..ops import dsa
+
+    sl, sq = _page_rows(src, dsa.ARENA_PAGE), _page_rows(src, dsa.ARENA_PAGE // dsa.KPOOL)
+    return torch.stack([lat[sl] for lat in lats]), torch.stack([pk[sq] for pk in pks])
+
+
+def r_page_scatter(lats, pks, dst, glat, gpk):
+    """AgentX host tier (fill): the inverse of `r_page_gather`: (glat [L, n * 2048, 512], gpk [L, n * 512, 128]) into
+    physical pages dst [n] of every layer's arena, in place by row index (as `r_page_copy`). No collective."""
+    from ..ops import dsa
+
+    dl, dq = _page_rows(dst, dsa.ARENA_PAGE), _page_rows(dst, dsa.ARENA_PAGE // dsa.KPOOL)
+    for i, (lat, pk) in enumerate(zip(lats, pks)):
+        lat[dl] = glat[i]
+        pk[dq] = gpk[i]
+    return dst + 0
+
+
+def r_kda_gather(convs, ssms, src):
+    """AgentX host tier (spill): KDA state entry src [1] of every KDA layer -> (conv [L, 1, ...], ssm [L, 1, ...])."""
+    return torch.stack([c[src] for c in convs]), torch.stack([h[src] for h in ssms])
+
+
+def r_kda_scatter(convs, ssms, dst, gconv, gssm):
+    """AgentX host tier (fill): the inverse of `r_kda_gather` into entry dst [1] of every KDA layer, in place."""
+    for i, (c, h) in enumerate(zip(convs, ssms)):
+        c[dst] = gconv[i]
+        h[dst] = gssm[i]
+    return dst + 0
+
+
+def _keep(meta: dict, key: str, w: dict):
+    """i15 plan 2: the step's validity column `key` for a MoE layer's FFN region, None for a dense FFN layer (its
+    regions keep the parent graphs: no unused input)."""
+    return meta.get(key) if "gate" in w["ffn"] else None
+
+
+# ------------------------------------------------------------------------------------------- engine
+
+
+@dataclass
+class PrefillItem:
+    slot: int
+    start: int  # absolute position of the chunk's first token
+    ids: list[int]  # chunk tokens (<= T)
+    nxt: int = 0  # gpu-mtp plan 4 stage 3c: the prompt token after the chunk (0 unknown; the MTP fill's last row)
+    base: int = 0  # AgentX stage 0: the request's arena offset (EngineConfig.arena_tokens; ignored without an arena)
+
+
+@dataclass
+class DecodeRow:
+    slot: int
+    pos: int  # absolute position of the token being fed
+    token: int
+    base: int = 0  # AgentX stage 0: the request's arena offset
+
+
+class StepHandle:
+    """A launched step: its greedy-id output (still on device) and every device tensor its launches read, kept
+    referenced until `collect` has read the ids back (NOTES.md, "Slot-reset race"). Round 13: `streams` is the last
+    layer's output, this rank's residual streams of its rows ([T / tp, 4, 4096] prefill, [B / tp, 4, 4096] decode,
+    bf16, on device): a reference only (no copy, no sync); the startup determinism self-test reads it."""
+
+    __slots__ = ("kind", "out", "n", "keep", "shape", "groups", "streams")
+
+    def __init__(self, kind, out, n, keep, shape, groups, streams=None):
+        self.kind, self.out, self.n, self.keep, self.shape, self.groups = kind, out, n, keep, shape, groups
+        self.streams = streams
+
+
+class Engine:
+    def __init__(self, ecfg: EngineConfig, rank: int, world: int, device=None, log=print, model_dir=None,
+                 defer_pools: bool = False):
+        from ..ops import dsa, kda, moe
+        from ...reference.config import TextConfig
+        from ...reference.weights import Checkpoint
+
+        assert world == ecfg.world, (world, ecfg.world)
+        self.ecfg, self.rank, self.world, self.log = ecfg, rank, world, log
+        self.cfg = TextConfig.from_model_dir(model_dir) if model_dir else TextConfig.from_model_dir()
+        self.dev = device or rt.device(0)
+        tpg, wg = make_groups(world, ecfg.tp, rank)
+        _GROUPS["tp"], _GROUPS["world"] = tpg, wg
+        self.tp, self.dp = ecfg.tp, ecfg.dp
+        self.group, self.tp_rank = rank // ecfg.tp, rank % ecfg.tp
+        cp = int(getattr(ecfg, "arena_cp", 1) or 1) if ecfg.arena_tokens else 1
+        assert cp in (1, ecfg.tp), ("the CP stripe width must equal the attention TP group (rank encoding, the TP "
+                                    "collectives of the merge and combine)", cp, ecfg.tp)
+        dsa.ARENA_CP = cp  # AgentX stage 3a (every rank the same value before any region is traced)
+        self.cp = cp
+        self.layers = list(range(self.cfg.num_hidden_layers)) if ecfg.layers is None else list(ecfg.layers)
+        ck = Checkpoint(self.cfg.model_dir)
+        t0 = time.time()
+        self.w = {}
+        for L in self.layers:
+            w = {"hc": mhc.shard_hc(ck, L)}
+            w["attn"] = (dsa.shard_dsa if self.cfg.is_dsa(L) else kda.shard_kda)(ck, L, self.tp_rank, self.tp)
+            w["ffn"] = moe.shard_ffn(ck, L, rank, world, views=False)  # plan 14: + the prefill copy slot
+            self.w[L] = C.to_device(w, self.dev)
+            moe.decode_views(self.w[L]["ffn"])  # the 9 decode slots: views of the device's 10-slot stacks (no copy)
+        self.w_head = C.to_device(mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size), self.dev)
+        self.wm, self.mpools = None, ()
+        if ecfg.mtp_k:  # gpu-mtp plan 4: the MTP layer (checkpoint layers.45) and its DSA caches (engine/spec.py)
+            assert ecfg.mtp_k in (1, 3), ("MTP k: the KDA chain kernels serve k = 1 (pairs) and k = 3 (chains of 4)", ecfg.mtp_k)
+            from . import spec
+
+            spec.load(self, ck)
+        self.weight_bytes = _tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
+        self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
+        self.pool_bytes = None
+        if not defer_pools:
+            self.alloc_pools()
+        self._fn = {}
+        self._stage = {}  # decode inputs that change only with the batch composition: key -> (values, device tensor)
+
+    # ------------------------------------------------------------------ pools
+    def alloc_pools(self) -> None:
+        """The request caches (KDA conv / ssm, DSA latent / indexer / pooled keys, the MTP layer's DSA caches); once.
+        gpu-mtp plan 4 stage 3d: the service defers them until its startup self-tests have run (`defer_pools`): those
+        tests never touch the engine's pools, and their M 32768 prefill MoE cases (~0.8 GiB of operands plus the
+        NEFF's 1.76 GiB scratchpad) were the tightest HBM point of the MTP service (j18: one rank's NEFF load refused)."""
+        if self.pool_bytes is not None:
+            return
+        self._alloc_pools()
+        if self.ecfg.mtp_k:
+            from . import spec
+
+            self.mpools = spec.alloc_pools(self)
+        self.pool_bytes = sum(_tree_bytes(p) for p in (self.conv, self.ssm, self.lat, self.ik, self.ig, self.pk,
+                                                         list(self.mpools), self.sconv, self.sssm))
+
+    def _alloc_pools(self):
+        from ..ops import dsa
+
+        c, e, S = self.cfg, self.ecfg, self.ecfg.slots
+        SK = e.kda_slots  # gpu-mtp plan 4: 3 KDA slots per request slot with the MTP k = 1 verify
+        Hl = c.kda_heads // self.tp
+        self.conv, self.ssm, self.lat, self.ik, self.ig, self.pk = {}, {}, {}, {}, {}, {}
+        self.sconv, self.sssm = {}, {}  # AgentX stage 1: KDA snapshot pools (EngineConfig.kda_snaps + 1 entries)
+        NS = e.kda_snaps + 1 if e.kda_snaps else 0
+        for L in self.layers:
+            if c.is_dsa(L) and e.arena_tokens:  # AgentX stage 0: the token arena (ik / ig: the slots' rings)
+                ar = dsa.new_arena(e.arena_tokens, S, self.dev)
+                self.lat[L], self.ik[L], self.ig[L], self.pk[L] = ar["lat"], ar["rik"], ar["rig"], ar["pk"]
+            elif c.is_dsa(L):
+                z = lambda d: torch.zeros(S, e.cmax, d, dtype=torch.bfloat16, device=self.dev)  # noqa: E731
+                self.lat[L], self.ik[L], self.ig[L] = z(c.kv_lora_rank), z(c.idx_head_dim), z(c.idx_head_dim)
+                self.pk[L] = dsa.new_pk(S, e.cmax, self.dev)  # pooled indexer keys [S, Cmax/4, 128] fp32 (round 3)
+            else:
+                self.conv[L] = torch.zeros(SK, c.kda_conv - 1, 3 * Hl * c.kda_head_dim, dtype=torch.bfloat16, device=self.dev)
+                self.ssm[L] = torch.zeros(SK, Hl, c.kda_head_dim, c.kda_head_dim, dtype=torch.float32, device=self.dev)
+                if NS:
+                    self.sconv[L] = torch.zeros(NS, *self.conv[L].shape[1:], dtype=torch.bfloat16, device=self.dev)
+                    self.sssm[L] = torch.zeros(NS, *self.ssm[L].shape[1:], dtype=torch.float32, device=self.dev)
+
+    def abase(self, base: int) -> int:
+        """AgentX stage 3a: the arena keyword of a request base: base + tp_rank on a CP-striped arena (the rank encoding of
+        ops/dsa.py "the CP-striped arena"; base a multiple of the stripe), base on a replicated one."""
+        return base + self.tp_rank if self.cp > 1 else base
+
+    def cp_pages(self, src, dst) -> tuple[list[int], list[int]]:
+        """AgentX stage 3a: a page copy's logical pages -> this rank's physical page pairs (`cp_pages`)."""
+        return cp_pages(getattr(self, "cp", 1), getattr(self, "tp_rank", 0), src, dst)
+
+    def _compiled(self, name, fn):
+        f = self._fn.get(name)
+        if f is None:
+            f = self._fn[name] = rt.compile(fn)
+        return f
+
+    def _i32(self, x):
+        return torch.tensor(x, dtype=torch.int32).to(self.dev)
+
+    def _staged(self, key, values: tuple):
+        """Device int32 tensor of `values`, uploaded again only when they change. A replaced tensor stays alive in
+        the handles of the steps that read it."""
+        cur = self._stage.get(key)
+        if cur is None or cur[0] != values:
+            cur = self._stage[key] = (values, self._i32(list(values)))
+        return cur[1]
+
+    def _valid_rows(self, key, sig, build):
+        """i15 plan 2: a device fp32 [rows, 1] validity column (1 = a real token, 0 = a padded row), built by `build()`
+        on the host and uploaded again only when its signature `sig` changes (as `_staged`)."""
+        cur = self._stage.get(key)
+        if cur is None or cur[0] != sig:
+            cur = self._stage[key] = (sig, build().to(torch.float32).view(-1, 1).to(self.dev))
+        return cur[1]
+
+    def _prefill_keep(self, T: int, ns: list[int]) -> dict:
+        """i15 plan 2: the prefill step's validity columns for its FFN regions (none when PAD_ROWS_MASKED is off):
+        keep_own, this rank's own rows of its group's chunk (rows [tp_rank * T / tp, (tp_rank + 1) * T / tp)), for the
+        split prefill FFN regions; keep_all, every group's chunk in gathered order, for the one-region layers."""
+        if not PAD_ROWS_MASKED:
+            return {}
+        if PREFILL_SPLIT:
+            n, r = ns[self.group], T // self.tp
+            lo = self.tp_rank * r
+            return {"keep_own": self._valid_rows("keep_own", (T, n), lambda: torch.arange(lo, lo + r) < n)}
+        return {"keep_all": self._valid_rows("keep_all_prefill", (T, tuple(ns)),
+                                             lambda: torch.cat([torch.arange(T) < n for n in ns]))}
+
+    def _decode_keep(self, B: int, counts: list[int]) -> dict:
+        """i15 plan 2: the decode step's validity column in gathered order (group g's rows at g * B + j, j < its row
+        count); none when PAD_ROWS_MASKED is off."""
+        if not PAD_ROWS_MASKED:
+            return {}
+        return {"keep_all": self._valid_rows("keep_all_decode", (B, tuple(counts)),
+                                             lambda: torch.cat([torch.arange(B) < c for c in counts]))}
+
+    def _own_rows(self, T: int):
+        """Plan 17: this TP rank's rows of a prefill chunk of T rows (`dsa.split_rows`, int32 [T / tp] on device,
+        uploaded once per T) for the DSA prefill front split; None when the split does not apply."""
+        from ..ops import dsa
+
+        if not dsa.PREFILL_FRONT_SPLIT:
+            return None
+        if not dsa.split_ok(T, self.tp):  # AgentX stage 1b: a small arena chunk splits its front by rows (dsa.arena_forward)
+            if self.ecfg.arena_tokens and self.tp > 1 and T % self.tp == 0:
+                return self._staged(f"own_rows{T}", tuple(range(self.tp_rank, T, self.tp)))
+            return None
+        return self._staged(f"own_rows{T}", tuple(dsa.split_rows(T, self.tp, self.tp_rank)))
+
+    @staticmethod
+    def _throttle(pend: deque, out) -> None:
+        """Bound the device queue without draining it: wait on the output of the launch _LAG back, never the newest."""
+        pend.append(out)
+        if len(pend) > getattr(pend, "lag", _LAG):
+            rt.wait(pend.popleft())
+
+    # ------------------------------------------------------------------ forward
+    def _layers(self, streams, mode, meta, pend: deque):
+        e, eps = self.ecfg, self.cfg.rms_norm_eps
+        split = mode == "prefill" and PREFILL_SPLIT
+        if split and PREFILL_MHC_IN_ATTN:
+            return self._layers_mhc_in_attn(streams, meta, pend)
+        if mode == "decode" and DECODE_BLOCKS:
+            return self._layers_decode_blocks(streams, meta, pend)
+        for L in self.layers:
+            w = self.w[L]
+            if split:  # plan 3: attention region, then FFN region (same bodies as the one-region layer)
+                if self.cfg.is_dsa(L):
+                    y, cf = self._compiled("dsa_attn", r_attn_dsa)(
+                        streams, w, self.lat[L], self.ik[L], self.ig[L], self.pk[L], meta["slots"], meta["start"],
+                        meta["n_valid"], meta["B"], meta["T"], meta["C"], e.mix_dtype, eps, meta.get("own_rows"),
+                        meta.get("base"))
+                else:
+                    y, cf = self._compiled("kda_prefill_attn", r_attn_kda_prefill)(
+                        streams, w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"], e.mix_dtype,
+                        eps)
+                self._throttle(pend, y)
+                streams = self._compiled("ffn", r_ffn)(streams, y, cf, w, e.mix_dtype, eps, e.ffn_impl,
+                                                       PREFILL_OWNER_ROUTING, _keep(meta, "keep_own", w))
+            elif self.cfg.is_dsa(L):
+                f = self._compiled("dsa", r_layer_dsa)
+                streams = f(streams, w, self.lat[L], self.ik[L], self.ig[L], self.pk[L], meta["slots"], meta["start"],
+                            meta["n_valid"], meta["B"], meta["T"], meta["C"], e.mix_dtype, eps, e.ffn_impl,
+                            _keep(meta, "keep_all", w), meta.get("own_rows"), meta.get("base"),
+                            meta.get("nrow", 1))  # plan 17: None at decode (unchanged)
+            elif mode == "prefill":
+                f = self._compiled("kda_prefill", r_layer_kda_prefill)
+                streams = f(streams, w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"],
+                            e.mix_dtype, eps, e.ffn_impl, _keep(meta, "keep_all", w))
+            else:
+                f = self._compiled("kda_decode", r_layer_kda_decode)
+                streams = f(streams, w, self.conv[L], self.ssm[L], meta["slots"], e.mix_dtype, eps, e.ffn_impl,
+                            _keep(meta, "keep_all", w))
+            self._throttle(pend, streams)
+        return streams
+
+    def _layers_decode_blocks(self, streams, meta, pend: deque):
+        """Plan 7's decode regions: one launch per block of `decode_blocks.segments` (the per-layer decode bodies in
+        sequence inside one region); one compiled function per block pattern, so equal blocks share a NEFF."""
+        from .decode_blocks import r_block_decode, segments
+
+        e, eps = self.ecfg, self.cfg.rms_norm_eps
+        segs = segments(self.layers, self.cfg.is_dsa)
+        for i, (pat, Ls) in enumerate(segs):
+            ws = [self.w[L] for L in Ls]
+            pools = [(self.lat[L], self.ik[L], self.ig[L], self.pk[L]) if k == "D" else (self.conv[L], self.ssm[L])
+                     for k, L in zip(pat, Ls)]
+            if "D" in pat:
+                dsa = (meta["start"], meta["n_valid"], meta["B"], meta["T"], meta["C"])
+            else:  # no DSA layer: no context-bucket input (one NEFF per row bucket)
+                dsa = (None, None, meta["B"], meta["T"], 0)
+            keeps = [_keep(meta, "keep_all", w) for w in ws]  # i15 plan 2: each MoE layer's decode validity
+            ks = meta.get("kslots")  # gpu-mtp plan 4: the MTP verify's KDA (kin, kout): the pair kernel
+            dr = meta.get("drows")  # uc-c1 plan 4: the solo verify's live rows (None: every row)
+            if DECODE_FOLD_POST:  # plan 5: (y, s, cf2) across the seams; streams in at the first block, out at the last
+                first, last = i == 0, i == len(segs) - 1
+                ar = (meta.get("base"), meta.get("nrow", 1)) if "D" in pat else (None, 1)  # AgentX stage 0
+                if ks is not None:  # c8-mtp plan 1: one region name per chain length (2: the k = 1 pair regions)
+                    sfx = "_pair" if len(ks) < 3 or ks[2] == 2 else f"_chain{ks[2]}"
+                    if dr is not None:  # uc-c1 plan 4: its own regions (the attention sites on dr rows)
+                        f = self._compiled(f"dblk_{pat}_fold{int(first)}{int(last)}{sfx}_d{dr}", r_block_decode)
+                        streams = f(pat, streams, ws, pools, meta["slots"], *dsa, e.mix_dtype, eps, e.ffn_impl, keeps,
+                                    (first, last), ks, *ar, dr)
+                    else:
+                        f = self._compiled(f"dblk_{pat}_fold{int(first)}{int(last)}{sfx}", r_block_decode)
+                        streams = f(pat, streams, ws, pools, meta["slots"], *dsa, e.mix_dtype, eps, e.ffn_impl, keeps,
+                                    (first, last), ks, *ar)
+                elif ar[0] is not None:
+                    assert dr is None, "uc-c1 plan 4: row elision is a verify (kslots) form"
+                    f = self._compiled(f"dblk_{pat}_fold{int(first)}{int(last)}", r_block_decode)
+                    streams = f(pat, streams, ws, pools, meta["slots"], *dsa, e.mix_dtype, eps, e.ffn_impl, keeps,
+                                (first, last), None, *ar)
+                else:
+                    f = self._compiled(f"dblk_{pat}_fold{int(first)}{int(last)}", r_block_decode)
+                    streams = f(pat, streams, ws, pools, meta["slots"], *dsa, e.mix_dtype, eps, e.ffn_impl, keeps,
+                                (first, last))
+            else:
+                assert ks is None, "the MTP verify needs DECODE_FOLD_POST"
+                assert meta.get("base") is None, "the arena decode runs with DECODE_FOLD_POST"
+                f = self._compiled(f"dblk_{pat}", r_block_decode)
+                streams = f(pat, streams, ws, pools, meta["slots"], *dsa, e.mix_dtype, eps, e.ffn_impl, keeps)
+            self._throttle(pend, streams)
+        return streams
+
+    def _layers_mhc_in_attn(self, streams, meta, pend: deque):
+        """Plan 27's prefill regions: per layer the attention region with the FFN block's mHC ends (the previous
+        layer's hc_post at its head, this layer's hc_post_pre_norm at its tail), then the mHC-free FFN region; one
+        trailing hc_post region. Same ops in the same order as plan 3's split."""
+        e, eps = self.ecfg, self.cfg.rms_norm_eps
+        prev = None  # (y fp32, s2, cf2) of the previous layer's FFN block
+        for L in self.layers:
+            w = self.w[L]
+            if self.cfg.is_dsa(L):
+                dsa_args = (w, self.lat[L], self.ik[L], self.ig[L], self.pk[L], meta["slots"], meta["start"],
+                            meta["n_valid"], meta["B"], meta["T"], meta["C"], e.mix_dtype, eps, meta.get("own_rows"),
+                            meta.get("base"))
+                if prev is None:
+                    s2, hn, cf2 = self._compiled("dsa_attn_mhc", r_attn_dsa_mhc)(streams, *dsa_args)
+                else:
+                    s2, hn, cf2 = self._compiled("dsa_attn_mhc2", r_attn_dsa_mhc2)(*prev, *dsa_args)
+            else:
+                kda_args = (w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"], e.mix_dtype, eps)
+                if prev is None:
+                    s2, hn, cf2 = self._compiled("kda_prefill_attn_mhc", r_attn_kda_prefill_mhc)(streams, *kda_args)
+                else:
+                    s2, hn, cf2 = self._compiled("kda_prefill_attn_mhc2", r_attn_kda_prefill_mhc2)(*prev, *kda_args)
+            self._throttle(pend, hn)
+            y = self._compiled("ffn_core", r_ffn_core)(hn, w, e.ffn_impl, PREFILL_OWNER_ROUTING,
+                                                       _keep(meta, "keep_own", w),
+                                                       PREFILL_PART if "gate" in w["ffn"] else "fp32")
+            self._throttle(pend, y)
+            prev = (y, s2, cf2)
+        streams = self._compiled("hc_post", r_hc_post)(*prev)
+        self._throttle(pend, streams)
+        return streams
+
+    def _launch_head(self, streams, rows, pend: deque):
+        vals, ids = self._compiled("head", r_head)(streams, self.w_head, rows)
+        self._throttle(pend, vals)
+        return self._compiled("combine", r_combine)(vals, ids)  # [world * n]: every rank's copy of its group's ids
+
+    def collect(self, h: StepHandle) -> list:
+        """Read a launched step's ids back. Prefill: per group the greedy token after its chunk (None = idle group);
+        decode: per group the greedy next token of each of its rows."""
+        per_group = h.out.cpu().view(self.world, h.n)[:: self.tp].tolist()  # [dp][n]
+        h.keep = None
+        if h.kind == "prefill":
+            return [per_group[g][0] if h.groups[g] else None for g in range(self.dp)]
+        return [per_group[g][: h.groups[g]] for g in range(self.dp)]
+
+    def prefill_launch(self, items: list[PrefillItem | None]) -> StepHandle:
+        """Enqueue one chunk per DP group (None = idle group); `collect` returns per group the greedy next token
+        after the chunk's last token (meaningful when the chunk ends the prompt)."""
+        assert len(items) == self.dp
+        e = self.ecfg
+        T, Cb = e.prefill_shape([(it.start, len(it.ids)) for it in items if it])
+        mine = items[self.group]
+        if mine is None:
+            mine_ids, slot, start, n, base = [0] * T, 0, 0, 0, 0
+        else:
+            mine_ids, slot, start, n = list(mine.ids) + [0] * (T - len(mine.ids)), mine.slot, mine.start, len(mine.ids)
+            base = int(getattr(mine, "base", 0) or 0)
+        ids = self._i32(mine_ids)
+        meta = {"slots": self._i32([slot]), "start": self._i32([start]), "n_valid": self._i32([n]), "B": 1, "T": T,
+                "C": Cb, "slot0": self._i32([slot]), "start0": self._i32(start), "n0": self._i32(n)}
+        if e.arena_tokens:  # AgentX stage 0: the chunk's request in the token arena (a chunk starts at a multiple of 4)
+            assert start % 4 == 0 and base % (2048 * self.cp) == 0, (start, base, self.cp)
+            meta["base"] = self._i32([self.abase(base)])
+        meta.update(self._prefill_keep(T, [len(it.ids) if it else 0 for it in items]))
+        meta["own_rows"] = self._own_rows(T)
+        rows = self._i32([max(n - 1, 0)])
+        pend = _Pend()
+        pend.lag = PREFILL_LAG
+        streams = self._compiled("embed", r_embed)(ids, self.w_head, self.cfg.hc_mult)
+        self._throttle(pend, streams)
+        streams = self._layers(streams, "prefill", meta, pend)
+        if self.ecfg.mtp_k:  # gpu-mtp plan 4 stage 3c: the MTP layer's caches over the chunk (engine/spec.py)
+            from . import spec
+
+            spec.mtp_fill(self, streams, mine, T, Cb, meta, pend)
+        out = self._launch_head(streams, rows, pend)
+        return StepHandle("prefill", out, 1, (ids, meta, rows, pend), ("prefill", T, Cb),
+                          [it is not None for it in items], streams)
+
+    def decode_meta(self, rows, B: int, Cb: int) -> dict:
+        """A plain decode step's region inputs for this group's rows (padded to B: slot 0, position 0, n_valid 0; with
+        an arena, base 0 and one row per request)."""
+        pad = B - len(rows)
+        meta = {"slots": self._staged("slots", tuple(r.slot for r in rows) + (0,) * pad),
+                "start": self._i32([r.pos for r in rows] + [0] * pad),
+                "n_valid": self._staged("n_valid", (1,) * len(rows) + (0,) * pad), "B": B, "T": 1, "C": Cb}
+        if self.ecfg.arena_tokens:
+            meta["base"] = self._staged("base", tuple(self.abase(int(getattr(r, "base", 0) or 0)) for r in rows)
+                                        + (self.abase(0),) * pad)
+            meta["nrow"] = 1
+        return meta
+
+    def decode_launch(self, batches: list[list[DecodeRow]]) -> StepHandle:
+        """Enqueue one decode step: per DP group a list of rows (one token each)."""
+        assert len(batches) == self.dp
+        e = self.ecfg
+        B, Cb = e.decode_shape(max(len(b) for b in batches), max((r.pos for b in batches for r in b), default=0))
+        rows = batches[self.group]
+        pad = B - len(rows)
+        meta = self.decode_meta(rows, B, Cb)
+        meta.update(self._decode_keep(B, [len(b) for b in batches]))
+        ids = self._i32([r.token for r in rows] + [0] * pad)
+        head_rows = self._staged("rows", tuple(range(B)))
+        pend: deque = deque()
+        streams = self._compiled("embed", r_embed)(ids, self.w_head, self.cfg.hc_mult)
+        self._throttle(pend, streams)
+        streams = self._layers(streams, "decode", meta, pend)
+        out = self._launch_head(streams, head_rows, pend)
+        return StepHandle("decode", out, B, (ids, meta, head_rows, pend), ("decode", B, Cb),
+                          [len(b) for b in batches], streams)
+
+    # ------------------------------------------------------------------ AgentX stage 1: prefix-cache ops
+    OP_KINDS = ("copy", "snap", "restore")
+
+    def run_ops(self, ops: list[list[tuple]], sync: bool = True) -> None:
+        """Run the scheduler's prefix-cache ops (service/prefix_cache.py): ops[g] = group g's op list, in order. Every
+        rank launches the same regions in the same order (round i: one launch per op kind present in any group's i-th
+        op, in OP_KINDS order); a rank applies its own group's op, a group without that op copies scratch to scratch
+        (arena page 0, KDA slot 0, snapshot slot 0). The regions hold no collective. Their inputs stay referenced until
+        the launches have run (one wait on the last output at the end: ops are rare, an admission or a snapshot)."""
+        assert len(ops) == self.dp, (len(ops), self.dp)
+        keep, out, staged = [], None, False
+        kda = [L for L in self.layers if L in self.sconv]
+        for i in range(max((len(o) for o in ops), default=0)):
+            here = {o[i][0] for o in ops if i < len(o)}
+            mine = ops[self.group][i] if i < len(ops[self.group]) else None
+            if mine is not None and mine[0] in HOST_KINDS:
+                self._host_op(mine, kda)
+                staged = staged or mine[0] in ("spill", "fill", "spill_snap", "fill_snap")
+            for kind in self.OP_KINDS:
+                if kind not in here:
+                    continue
+                mine = ops[self.group][i] if i < len(ops[self.group]) and ops[self.group][i][0] == kind else None
+                if kind == "copy":
+                    src, dst = cp_pages(getattr(self, "cp", 1), getattr(self, "tp_rank", 0), mine[1],
+                                        mine[2]) if mine else ([], [])
+                    assert len(src) == len(dst) <= COPY_PAGES, mine
+                    src += [0] * (COPY_PAGES - len(src))
+                    dst += [0] * (COPY_PAGES - len(dst))
+                    lats = [self.lat[L] for L in self.layers if L in self.lat] + ([self.mpools[0]] if self.mpools else [])
+                    pks = [self.pk[L] for L in self.layers if L in self.pk] + ([self.mpools[3]] if self.mpools else [])
+                    a, b = self._i32(src), self._i32(dst)
+                    out = self._compiled("page_copy", r_page_copy)(lats, pks, a, b)
+                elif kind == "snap":
+                    a, b = self._i32([mine[1] if mine else 0]), self._i32([mine[2] if mine else 0])
+                    out = self._compiled("kda_snap", r_kda_copy)([self.conv[L] for L in kda], [self.ssm[L] for L in kda],
+                                                                [self.sconv[L] for L in kda], [self.sssm[L] for L in kda],
+                                                                a, b)
+                else:
+                    a, b = self._i32([mine[1] if mine else 0]), self._i32([mine[2] if mine else 0])
+                    out = self._compiled("kda_restore", r_kda_copy)([self.sconv[L] for L in kda],
+                                                                   [self.sssm[L] for L in kda],
+                                                                   [self.conv[L] for L in kda], [self.ssm[L] for L in kda],
+                                                                   a, b)
+                keep.append((a, b, out))
+        if out is not None:
+            rt.wait(out)
+        if staged:  # plan 2: hand the host tier's freed transients (53 MB staging / gather copies) back to the runtime
+            rt.empty_cache()
+
+    # ------------------------------------------------------------------ glm-agentx-uc-c32 plan 2: the host tier
+    def _arena_lists(self):
+        lats = [self.lat[L] for L in self.layers if L in self.lat] + ([self.mpools[0]] if self.mpools else [])
+        pks = [self.pk[L] for L in self.layers if L in self.pk] + ([self.mpools[3]] if self.mpools else [])
+        return lats, pks
+
+    def _host_op(self, op, kda):
+        """One host-tier op of this rank's group (service/prefix_cache.py "Host tier"): this rank's own stripes of
+        the pages and its shard of the KDA snapshot, to / from its in-process host store `self.host` {hid: {chunk:
+        (latent, pooled keys) | None, "snap": (conv, ssm)}}. The regions hold no collective, so only the group's ranks
+        launch them. Spills read back synchronously (.cpu()): the pages / snapshot slot may be reused by the next op.
+        Fills wait for their scatter before returning, so at most one chunk's device staging copy (53 MB at
+        HOST_PAGES 2) is alive at a time (j10: a reload of many chunks kept every staged chunk alive until the end of
+        run_ops and ran out of HBM, nrt_tensor_allocate status 4)."""
+        if not hasattr(self, "host"):
+            self.host = {}
+        kind = op[0]
+        if kind == "hdrop":
+            self.host.pop(op[1], None)
+            return None
+        if kind in ("spill", "fill"):
+            pages, _ = cp_pages(getattr(self, "cp", 1), getattr(self, "tp_rank", 0), op[3], op[3])
+            assert len(pages) <= COPY_PAGES, op
+            lats, pks = self._arena_lists()
+            if kind == "spill":
+                if not pages:
+                    self.host.setdefault(op[1], {})[op[2]] = None
+                    return None
+                gl, gp = self._compiled("page_gather", r_page_gather)(lats, pks, self._i32(pages))
+                self.host.setdefault(op[1], {})[op[2]] = (gl.cpu(), gp.cpu())
+                return None
+            chunk = self.host[op[1]][op[2]]
+            assert (chunk is None) == (not pages) and (chunk is None or chunk[0].shape[1] == len(pages) * 2048), op
+            if chunk is None:
+                return None
+            a, gl, gp = self._i32(pages), chunk[0].to(self.dev), chunk[1].to(self.dev)
+            rt.wait(self._compiled("page_scatter", r_page_scatter)(lats, pks, a, gl, gp))
+            return None
+        convs, ssms = [self.sconv[L] for L in kda], [self.sssm[L] for L in kda]
+        if kind == "spill_snap":
+            gc_, gs_ = self._compiled("kda_gather", r_kda_gather)(convs, ssms, self._i32([op[2]]))
+            self.host.setdefault(op[1], {})["snap"] = (gc_.cpu(), gs_.cpu())
+            return None
+        assert kind == "fill_snap", op  # host snapshot -> the request's KDA slot; the entry is consumed
+        hc, hs = self.host.pop(op[1])["snap"]
+        a, gc_, gs_ = self._i32([op[2]]), hc.to(self.dev), hs.to(self.dev)
+        rt.wait(self._compiled("kda_fill", r_kda_scatter)([self.conv[L] for L in kda], [self.ssm[L] for L in kda],
+                                                          a, gc_, gs_))
+        return None
+
+    def host_unit_bytes(self) -> tuple[int, int]:
+        """Plan 2: host bytes per rank of one physical arena page (every DSA layer + the MTP layer) and of one KDA
+        snapshot (this rank's shards)."""
+        lats, pks = self._arena_lists()
+        P = 2048
+        page = sum(t.element_size() * t.shape[-1] * P for t in lats) + sum(t.element_size() * t.shape[-1] * P // 4
+                                                                           for t in pks)
+        snap = sum(self.sconv[L][0].numel() * self.sconv[L].element_size() + self.sssm[L][0].numel()
+                   * self.sssm[L].element_size() for L in self.sconv)
+        return page, snap
+
+    def prefill_step(self, items: list[PrefillItem | None]) -> list[int | None]:
+        """One chunk per DP group (None = idle group), launched and read back (see `prefill_launch`)."""
+        return self.collect(self.prefill_launch(items))
+
+    def spec_launch(self, plan, prev=None):
+        """gpu-mtp plan 4: one MTP k = 1 iteration (verify + device acceptance + MTP draft; engine/spec.py)."""
+        from . import spec
+
+        return spec.spec_launch(self, plan, prev)
+
+    def spec_read(self, h) -> list:
+        """gpu-mtp plan 4: a launched iteration's per-group, per-pair (a, tok0, tok1) (engine/spec.py)."""
+        from . import spec
+
+        return spec.spec_read(self, h)
+
+    def decode_step(self, batches: list[list[DecodeRow]]) -> list[list[int]]:
+        """Per DP group a list of rows (one token each). Returns per group the greedy next tokens."""
+        return self.collect(self.decode_launch(batches))

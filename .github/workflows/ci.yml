@@ -15,6 +15,7 @@ jobs:
     outputs:
       shared: ${{ steps.filter.outputs.shared }}
       ergo: ${{ steps.filter.outputs.ergo }}
+      glm5_flash: ${{ steps.filter.outputs.glm5_flash }}
       multimodal: ${{ steps.filter.outputs.multimodal }}
       megakernel: ${{ steps.filter.outputs.megakernel }}
       rl: ${{ steps.filter.outputs.rl }}
@@ -33,6 +34,8 @@ jobs:
             ergo:
               - 'merlin/serving/ergo/**'
               - '.vibesys/tasks/ergo-**'
+            glm5_flash:
+              - 'merlin/serving/glm5_flash/**'
             multimodal:
               - 'merlin/serving/multimodal/**'
             megakernel:
@@ -141,3 +144,21 @@ jobs:
             merlin/serving/multimodal/qwen3_tts/tests/test_async_out_cpu.py \
             merlin/serving/multimodal/qwen3_tts/tests/test_hold_cpu.py \
             merlin/serving/multimodal/qwen3_tts/tests/test_pages_cpu.py
+
+  glm5-flash-cpu:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.glm5_flash == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and GLM-5.3-Flash extras
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev,ergo]"
+      - name: Run GLM-5.3-Flash CPU unit tests (no NKI SDK / no Neuron hardware)
+        env:
+          TOKENIZERS_PARALLELISM: "false"
+        run: pytest -q merlin/serving/glm5_flash/tests
