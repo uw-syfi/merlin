@@ -177,3 +177,24 @@ def test_gated_split_warms_past_gate_chunk_buckets():
         for s in WU.make_batch(c, 1, 4, 3900, 128, cp=8, smap=sm).seqs:
             for j, G in enumerate(s.gpages):
                 sm.check_page(j, G)
+
+
+def test_past_gate_prefill_tails_use_the_warmed_chunk_graphs():
+    """Past-gate prefill tails (e.g. 55 / 172 / 346 rows) pad to SP_TQ so they reuse the warmed full-chunk graphs;
+    below the gated-split gate, smaller prefill buckets remain unchanged."""
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    sm = StripeMap(4, 3899, 2, 262144 // 128, 3131)
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options={"cp_fixed_pages": 2048, "moe_prefill": "nki2"})
+    ops.shape_key = NeuronOps.shape_key.__get__(ops)
+    ops.shape_parts = NeuronOps.shape_parts.__get__(ops)
+
+    def parts(n: int, cx: int) -> set[str]:
+        return {repr(x) for x in ops.shape_parts(WU.case("prefill", 1, n, cx))}
+
+    for n, cx in ((55, 645047), (172, 684076), (346, 454970)):
+        assert parts(n, cx) == parts(1024, cx), (n, cx)
+    assert parts(55, 100000) != parts(1024, 100000)

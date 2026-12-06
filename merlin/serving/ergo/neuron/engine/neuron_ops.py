@@ -790,6 +790,11 @@ class NeuronOps:
                 cpre = (cpre, "dq")
             cdec = fixed or CPA.pow2_at_least(max(1, lp_), 128)
         rows = B * n
+        sm = getattr(self, "smap", None)
+        pg = (n > 1 and sm is not None and sm.sp > 1 and 0 < sm.j0 < (1 << 59)
+              and (ctx - 1) // PAGE >= sm.j0)  # past-gate prefill padded to a full chunk
+        if pg:
+            rows = max(rows, SP_TQ)
         if c.get("kind") == "sp_prefill":
             rows = max(rows, SP_TQ)  # (plan_rows pads SP steps)
         R = bucket(rows, (16, 64, 256, 1024, 2048, 4096)) if self.dp > 1 else bucket(rows)
@@ -812,6 +817,9 @@ class NeuronOps:
             if CPA.BLOCK_SP_C and int(self.options.get("cp_flat_dq", 0) or 0):
                 cpre = (cpre, "dq")
         tq = bucket(n, (128, 256, 512, 1024, 2048, 4096))
+        if pg:
+            tq = max(tq, SP_TQ)
+            loc = max(loc, kbucket(SP_TQ + WINDOW - 1))
         if c.get("kind") == "sp_prefill":
             tq = max(tq, SP_TQ)
         att = ("pre", B, tq, cpre if self.cp > 1 else kbucket(ctx), loc)
@@ -864,6 +872,13 @@ class NeuronOps:
                 logging.getLogger("ergo.service").warning("ON-DEMAND GRAPH (not warmed; compiles now): %s %s",
                                                           c["label"], sorted(new))
 
+    def _past_gate(self, seqs) -> bool:
+        """Whether any prefill sequence reaches past the gated split's gate (rank-uniform)."""
+        sm = getattr(self, "smap", None)
+        if sm is None or sm.sp <= 1 or not 0 < sm.j0 < (1 << 59):
+            return False
+        return any(sq.n > 1 and (sq.end - 1) // PAGE >= sm.j0 for sq in seqs)
+
     def plan_rows(self, step) -> int:
         """The row bucket of the step: the same on every rank (collective shapes), from the largest DP group."""
         per = {}
@@ -873,6 +888,8 @@ class NeuronOps:
         pre = [sq for sq in step.batch.seqs if sq.n > 1]
         if len(pre) > 1 and len({sq.rid for sq in pre}) == 1 and len({sq.group for sq in pre}) == len(pre):
             n = max(n, SP_TQ)  # SP prefill: rows padded as the pieces (one warmed graph set per C bucket)
+        if pre and self._past_gate(pre):
+            n = max(n, SP_TQ)  # past-gate prefill rows padded as a full chunk (warmed graphs)
         if all(sq.n == 1 for sq in step.batch.seqs):  # decode: small buckets (moe: the NKI decode kernel holds <= 128
             return bucket(n, DECODE_ROWS)             # local routes per call; C1 B1 -> 1 row per group, not 16)
         return bucket(n, (16, 64, 256, 1024, 2048, 4096)) if self.dp > 1 else bucket(n)
@@ -956,10 +973,15 @@ class NeuronOps:
         for k in range(max(len(v) for v in gpre.values())):
             kth = [gpre[g][k] for g in groups if k < len(gpre[g])]
             Tq = max(bucket(sq.n, (128, 256, 512, 1024, 2048, 4096)) for sq in kth)
+            past_gate = self._past_gate(kth)
+            if past_gate:
+                Tq = max(Tq, SP_TQ)
             is_sp = len(kth) > 1 and len({sq.rid for sq in kth}) == 1  # SP prefill: pieces of one request
             if is_sp:
                 Tq = max(Tq, SP_TQ)  # a tail's smaller pieces run the warmed full-chunk graphs
             Sks = {kind: max(sk([sq], kind) for sq in kth) for kind in ("global", "local")}
+            if past_gate:  # pad local window keys to the full chunk's warmed local graph
+                Sks["local"] = max(Sks["local"], kbucket(SP_TQ + WINDOW - 1))
             mine = [(gpre[self.g][k], span[(gpre[self.g][k].rid, gpre[self.g][k].start)])] \
                 if k < len(gpre[self.g]) else []
             launches.append(build(mine, 1, Tq, Sks))
