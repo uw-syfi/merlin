@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   changes:
@@ -18,7 +19,7 @@ jobs:
       megakernel: ${{ steps.filter.outputs.megakernel }}
       rl: ${{ steps.filter.outputs.rl }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -42,7 +43,7 @@ jobs:
   boundaries-and-shared:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -62,7 +63,7 @@ jobs:
     if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.ergo == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
