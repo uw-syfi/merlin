@@ -34,6 +34,7 @@ from __future__ import annotations
 import math
 
 import nki
+import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
@@ -188,7 +189,8 @@ def _wap(w, base_ndim, stack, layer, pattern, offset):
 
 
 def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
-                cosT, sinS, lengths, xmT, qT, kT, v_tok, attnT, hT, layer=None, stack=(), half=False):
+                cosT, sinS, lengths, xmT, qT, kT, v_tok, attnT, hT, layer=None, stack=(), half=False,
+                tp=1, rg=None):
     """One joint DiT block.
 
     Args (all HBM):
@@ -207,6 +209,13 @@ def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
               features and output columns), e.g. a per-program private stack:
               wqT, wkT, wvT, woT [D, D/2]; winT [D, MLP] = (own gate cols | own up cols);
               woutT [MLP, D/2]. Column c of the half is global column (program base + c).
+      tp, rg  tensor parallelism over tp ranks (LNC=2 logical cores, ReplicaGroup rg): the weights
+              are this rank's slices (heads [r*HEADS/tp, (r+1)*HEADS/tp), MLP features
+              [r*MLP/tp, (r+1)*MLP/tp)): wqT, wkT, wvT [D, D/tp], winT [D, 2*MLP/tp] (gate | up),
+              woT [D/tp, D], woutT [MLP/tp, D] (half: the output columns halved as above). The
+              scratch rows / columns hold the rank's heads and features only. Phase 4 contracts
+              over the rank's K slice and all-reduces the BF16 partials (per program: its output
+              columns) before the gated residual, so x stays replicated on every rank.
     """
     nprog, pid = nl.num_programs(), nl.program_id(0)
     L = x.shape[0]
@@ -215,6 +224,8 @@ def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
     bounds = _seg_bounds(lengths)
     KT = D // P128  # 24 contraction tiles over D
     f32, bf16 = nl.float32, nl.bfloat16
+    assert HEADS % (tp * nprog) == 0 and MLP % (tp * nprog * P128) == 0
+    NHL, FL = HEADS // tp, MLP // tp  # this rank's heads / MLP features
 
     # ---------------- constants ----------------
     ones_bf = nl.ndarray((P128, P128), dtype=bf16, buffer=nl.sbuf)
@@ -311,9 +322,9 @@ def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
                                     scale=sc1[:, dt, 3 * s + 1:3 * s + 2],
                                     bias=modsT[:, dt, 3 * s:3 * s + 1])
 
-    my_heads = _split(list(range(HEADS)), nprog, pid)
+    my_heads = _split(list(range(NHL)), nprog, pid)
     h_lo, nh = my_heads[0], len(my_heads)
-    my_f = _split(list(range(MLP // P128)), nprog, pid)  # mlp feature tiles of 128
+    my_f = _split(list(range(FL // P128)), nprog, pid)  # mlp feature tiles of 128
     f_lo, nf = my_f[0], len(my_f)
     # token blocks aligned to 128 so V sub-tiles match the global token tiling
     nt = _cdiv(L, P128)
@@ -499,8 +510,8 @@ def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
     #  * weight slabs stream through a ring of P4_NBUF slots, so slab g+NBUF-1 is in flight
     #    while slab g feeds the PE;
     #  * the residual x and gate rows of an output chunk are loaded before its matmuls.
-    KA = D // P128      # 24 attn contraction tiles
-    KH = MLP // P128    # 72 mlp contraction tiles
+    KA = NHL * HD // P128  # attn contraction tiles (24; tp: the rank's heads)
+    KH = FL // P128        # mlp contraction tiles (72; tp: the rank's features)
     KALL = KA + KH
     my_o = _split(list(range(D // 512)), nprog, pid)  # output 512-col chunks
     WOW = woT.shape[-1]
@@ -509,10 +520,16 @@ def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
     if half:
         assert WOW == len(my_o) * 512
     WG = P4_WG  # contraction tiles per weight DMA (divides KA and KH)
+    while KA % WG or KH % WG:
+        WG -= 1
     NG = KALL // WG
     act_g = [nl.ndarray((P128, WG, 512), dtype=bf16, buffer=nl.sbuf) for _ in range(NG)]
     wring = [nl.ndarray((P128, WG, 512), dtype=bf16, buffer=nl.sbuf) for _ in range(P4_NBUF)]
     widx = 0
+    if tp > 1:
+        _phase4_tp(x, x_out, mods, woT, woutT, attnT, hT, layer, stack, bounds, L, LS, KA, WG, NG,
+                   act_g, wring, my_o, WOW, osub, rg)
+        return
     for (t0, n) in _tiles(L, 512):
         for g in range(NG):
             k0 = g * WG
@@ -562,6 +579,91 @@ def joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm,
                 nisa.dma_copy(dst=x_out[tt0:tt0 + sn, o0:o0 + 512], src=r2[0:sn, :])
 
 
+def _phase4_tp(x, x_out, mods, woT, woutT, attnT, hT, layer, stack, bounds, L, LS, KA, WG, NG,
+               act_g, wring, my_o, WOW, osub, rg):
+    """Phase 4 under tensor parallelism: per 512-token chunk, this program's output chunks of
+    the rank's partial attn @ wo.T + h @ mlp_out.T (PSUM -> one BF16 SBUF tile), one SBUF
+    all-reduce of that tile over the ranks (program p of every rank reduces together: each
+    program owns the same output columns on every rank), then x + gate * out as in tp = 1.
+    Software-pipelined: chunk i's gated residual is issued after chunk i+1's matmuls, so its
+    all-reduce runs while the PE works on the next chunk."""
+    f32, bf16 = nl.float32, nl.bfloat16
+    NO = len(my_o)
+    widx = 0
+
+    def compute(t0, n, part):
+        nonlocal widx
+        for g in range(NG):
+            k0 = g * WG
+            if k0 < KA:
+                src = attnT.ap(pattern=[[LS, P128], [P128 * LS, WG], [1, n]], offset=k0 * P128 * LS + t0)
+            else:
+                src = hT.ap(pattern=[[LS, P128], [P128 * LS, WG], [1, n]], offset=(k0 - KA) * P128 * LS + t0)
+            nisa.dma_copy(dst=act_g[g][:, :, 0:n], src=src)
+        subs = _tiles(n)
+        NS = len(subs)
+        if subs[-1][1] < P128:  # rows past the last token tile: defined values for the all-reduce
+            nisa.memset(dst=part, value=0.0)
+        for oi, oc in enumerate(my_o):
+            o0 = oc * 512
+            accs = [nl.ndarray((P128, 512), dtype=f32, buffer=nl.psum) for _ in range(NS)]
+            for g in range(NG):
+                k0 = g * WG
+                wsl = wring[widx % len(wring)]
+                widx += 1
+                if k0 < KA:
+                    nisa.dma_copy(dst=wsl, src=_wap(woT, 2, stack, layer, [[WOW, P128], [P128 * WOW, WG], [1, 512]],
+                                                       k0 * P128 * WOW + o0 - osub))
+                else:
+                    nisa.dma_copy(dst=wsl, src=_wap(woutT, 2, stack, layer, [[WOW, P128], [P128 * WOW, WG], [1, 512]],
+                                                       (k0 - KA) * P128 * WOW + o0 - osub))
+                for gi in range(WG):
+                    kt = k0 + gi
+                    for si, (s0, sn) in enumerate(subs):
+                        nisa.nc_matmul(dst=accs[si][0:sn, :], stationary=act_g[g][:, gi, s0:s0 + sn],
+                                       moving=wsl[:, gi, :], accumulate=(kt > 0))
+            for si, (s0, sn) in enumerate(subs):
+                c0 = (oi * NS + si) * 512
+                eng = nisa.engine.vector if si % 2 == 0 else nisa.engine.scalar
+                nisa.tensor_copy(dst=part[0:sn, c0:c0 + 512], src=accs[si][0:sn, :], engine=eng)
+
+    def reduce(part):
+        red = nl.ndarray(part.shape, dtype=bf16, buffer=nl.sbuf)
+        ncc.all_reduce(srcs=[part], dsts=[red], replica_group=rg, op=nl.add)
+        return red
+
+    def residual(t0, n, red):
+        subs = _tiles(n)
+        NS = len(subs)
+        for oi, oc in enumerate(my_o):
+            o0 = oc * 512
+            for si, (s0, sn) in enumerate(subs):
+                tt0 = t0 + s0
+                c0 = (oi * NS + si) * 512
+                x_sb = nl.ndarray((P128, 512), dtype=bf16, buffer=nl.sbuf)
+                nisa.dma_copy(dst=x_sb[0:sn, :], src=x[tt0:tt0 + sn, o0:o0 + 512])
+                g_sb = nl.ndarray((P128, 512), dtype=bf16, buffer=nl.sbuf)
+                for (sg, lo, hi) in _overlaps(bounds, tt0, sn):
+                    nisa.dma_copy(dst=g_sb[lo:hi, :],
+                                  src=mods.ap(pattern=[[0, hi - lo], [1, 512]], offset=(3 * sg + 2) * D + o0))
+                r1 = nl.ndarray((P128, 512), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_tensor(dst=r1[0:sn, :], data1=red[0:sn, c0:c0 + 512], data2=g_sb[0:sn, :],
+                                   op=nl.multiply)
+                r2 = nl.ndarray((P128, 512), dtype=bf16, buffer=nl.sbuf)
+                nisa.tensor_tensor(dst=r2[0:sn, :], data1=r1[0:sn, :], data2=x_sb[0:sn, :], op=nl.add)
+                nisa.dma_copy(dst=x_out[tt0:tt0 + sn, o0:o0 + 512], src=r2[0:sn, :])
+
+    pending = None  # (t0, n, reduced tile) of the previous chunk
+    for (t0, n) in _tiles(L, 512):
+        part = nl.ndarray((P128, NO * len(_tiles(n)) * 512), dtype=bf16, buffer=nl.sbuf)
+        compute(t0, n, part)
+        red = reduce(part)
+        if pending is not None:
+            residual(*pending)
+        pending = (t0, n, red)
+    residual(*pending)
+
+
 def _attn_chunk_ot(q_h, k_h, v_h, a_h, q0, qn, tk_tiles, neg_b, ones_bf, inv_sqrt):
     """One 512-query chunk of one head, O^T orientation (PE-efficient).
 
@@ -609,7 +711,7 @@ def _attn_chunk_ot(q_h, k_h, v_h, a_h, q0, qn, tk_tiles, neg_b, ones_bf, inv_sqr
 
 
 def mode_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm, cosT, sinS,
-               xmT, qT, kT, v_tok, attnT, hT, stream=None, depth=None):
+               xmT, qT, kT, v_tok, attnT, hT, stream=None, depth=None, tp=1, rg=None):
     """One mode block (single stream, attention within the stream): ``block`` with one segment.
 
     x / x_out [L, D] for any L >= 1 (2720, 340, 80, 32, 1 in FLUX-3 Action); mods [1, 3, D] (or
@@ -622,7 +724,7 @@ def mode_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm, 
     """
     stack = () if stream is None else (stream,)
     joint_block(x, x_out, mods, wqT, wkT, wvT, winT, woT, woutT, q_norm, k_norm, cosT, sinS,
-                (x.shape[0],), xmT, qT, kT, v_tok, attnT, hT, layer=depth, stack=stack)
+                (x.shape[0],), xmT, qT, kT, v_tok, attnT, hT, layer=depth, stack=stack, tp=tp, rg=rg)
 
 
 def _qk_post(ps, cn, ones_bf, pswn, eps_t, ncol, cos_b, sin_b, c0, dstT, row0, col0):

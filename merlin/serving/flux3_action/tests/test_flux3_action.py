@@ -127,3 +127,36 @@ def test_selftest_load_case_standalone() -> None:
     assert case.id == "wam-chunk-step-flux3-action-7b-droid-trn2-nc1"
     assert case.params["mode_depth"] == 1 and case.params["single_depth"] == 2 and case.params["denoise_steps"] == 1
     assert raw["params"] == case.params and case.noise_factor == 2.0
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tensor_parallel_shards_sum_to_the_block(tp) -> None:
+    """flux3_step.shard_weight (the TP megakernel's per-rank weights): the ranks' blocks on their slices
+    (heads / MLP features), each contributing gate * its out-projection partial, sum to the whole block,
+    which is what the kernel's all-reduce computes. FP32, the reference task's block function."""
+    pytest.importorskip("nki")
+    sys.path.insert(0, str(MK))
+    sys.path.insert(1, str(MK / "reference"))
+    import flux3_step
+    from megabench.tasks import flux3_action as ref
+
+    g = torch.Generator().manual_seed(tp)
+    D, heads, hd, mlp, L = 512, 8, 64, 1024, 48
+    w = {nm: torch.randn(*shape, generator=g) * 0.05
+         for nm, shape in (("wq", (D, D)), ("wk", (D, D)), ("wv", (D, D)), ("wo", (D, D)),
+                           ("mlp_in", (2 * mlp, D)), ("mlp_out", (D, mlp)))}
+    w["q_norm"], w["k_norm"] = 1 + 0.1 * torch.randn(hd, generator=g), 1 + 0.1 * torch.randn(hd, generator=g)
+    x = torch.randn(L, D, generator=g)
+    mods = [tuple(0.1 * torch.randn(D, generator=g) for _ in range(3)) for _ in range(2)]
+    lengths = [20, 28]
+    table = ref.rope_table(torch.randint(0, 9, (L, 4), generator=g), hd)
+    full = ref.block(x, mods, lengths, table, w, heads) - x
+    parts = 0
+    for r in range(tp):
+        wr = {k: flux3_step.shard_weight(f"single_{k}", v, r, tp) for k, v in w.items()}
+        assert wr["wq"].shape == (D // tp, D) and wr["wo"].shape == (D, D // tp)
+        assert wr["mlp_in"].shape == (2 * mlp // tp, D) and wr["mlp_out"].shape == (D, mlp // tp)
+        assert wr["q_norm"] is w["q_norm"]
+        parts = parts + (ref.block(x, mods, lengths, table, wr, heads // tp) - x)
+    assert torch.allclose(parts, full, rtol=1e-4, atol=1e-5), float((parts - full).abs().max())
+    assert flux3_step.shard_weight("txt_in", w["wq"], 1, tp) is w["wq"]

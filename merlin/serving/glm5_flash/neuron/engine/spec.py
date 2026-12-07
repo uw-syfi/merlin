@@ -362,6 +362,8 @@ def spec_launch(eng, plan, prev: SpecHandle | None = None) -> SpecHandle:
     live = sp["live"][g]  # [P] 0/1
     slots = sp["slots"][g]  # [P] request slots (0 = dead)
     kall = sp["kall"][g]  # [P] (kda_ring KDA slots)
+    if E.KDA_SLOTS_CHECKED:  # issue 18: kin / kout are gathers of kall (or 0)
+        E.check_kda_slots([v for t in kall for v in t], e.kda_slots)
     live_rows = tuple(v for x in live for v in (x,) * n)
     # uc-c1 plan 4: a solo plan (shape ("spec", B, Cb, "solo"): in every DP group only block 0 can be live) runs the
     # attention sites (the verify's DSA / KDA layers, every MTP pass's DSA site) on block 0's n rows only

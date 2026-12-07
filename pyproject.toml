@@ -35,6 +35,24 @@ flux3_action = [
     "msgpack>=1.0",
     "numpy>=1.24",
 ]
+haru_4b = [
+    "aiohttp>=3.9",
+    "numpy>=1.24",
+    "safetensors>=0.4",
+    "scipy>=1.11",
+    "tokenizers>=0.19",
+]
+qwen3_8_27b = [
+    "aiohttp>=3.9",
+    "safetensors>=0.4",
+    "transformers>=4.46",
+]
+qwen3_8_flash_next = [
+    "jinja2>=3.1",
+    "numpy>=1.24",
+    "safetensors>=0.4",
+    "tokenizers>=0.19",
+]
 rl = [
     "numpy>=1.24",
 ]

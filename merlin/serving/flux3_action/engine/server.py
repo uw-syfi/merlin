@@ -150,6 +150,8 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--text-threads", type=int, default=4)
+    ap.add_argument("--tp", type=int, default=int(os.environ.get("FLUX3_TP", "1")),
+                    help="tensor-parallel DiT over logical cores 0..tp-1 (NEURON_RT_VISIBLE_CORES must cover them)")
     ap.add_argument("--weights-dir", default="", help="root weights dir (default: $FLUX3_WEIGHTS or /weights)")
     ap.add_argument("--dit-path", default="", help="override DiT safetensors path")
     ap.add_argument("--vae-path", default="", help="override video VAE safetensors path")
@@ -162,15 +164,18 @@ def main():
         a.weights_dir, dit_path=a.dit_path, vae_path=a.vae_path, text_dir=a.text_dir,
     )
     eng = Engine(dit_path=dit_path, vae_path=vae_path, text_dir=text_dir,
-                 text_threads=a.text_threads,
+                 text_threads=a.text_threads, tp=a.tp,
                  log=lambda s: print(s, flush=True))
-    t0 = time.perf_counter()
-    eng.warmup(n=a.warmup)
-    n_prompts = preencode_prompts(eng, a.prompts)
-    if n_prompts:
-        print(f"server: pre-encoded {n_prompts} prompt(s) from {a.prompts}", flush=True)
-    print(f"server: warm-up ({a.warmup} requests incl. compile) {time.perf_counter() - t0:.0f} s", flush=True)
-    asyncio.run(Server(eng).serve(a.host, a.port))
+    try:
+        t0 = time.perf_counter()
+        eng.warmup(n=a.warmup)
+        n_prompts = preencode_prompts(eng, a.prompts)
+        if n_prompts:
+            print(f"server: pre-encoded {n_prompts} prompt(s) from {a.prompts}", flush=True)
+        print(f"server: warm-up ({a.warmup} requests incl. compile) {time.perf_counter() - t0:.0f} s", flush=True)
+        asyncio.run(Server(eng).serve(a.host, a.port))
+    finally:
+        eng.close()
 
 
 if __name__ == "__main__":

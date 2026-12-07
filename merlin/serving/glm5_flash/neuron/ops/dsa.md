@@ -881,3 +881,85 @@ yet measured end to end (full node). Perf-sim (B 8 x 32768): 169 us, of
 which the radix select ~72 us, compaction ~33 us, the merge gather 27.6 us (GpSimd walks all 16 partitions of each
 core for 512 ids: a candidate for a cross-partition spread later). Remaining for the gate: the startup self-test
 `dsa_cp_decode_select` at Pl = CP_SELECT_MAX_POOLS and `decode_ms_by_rows_ctx["8sx1048576"]` / `["16x1048576"]`.
+
+### Matmul compaction (default in `cp_local_select_tkg`, up to `Pl = 32768`)
+
+Replaces the chunked GpSimd `nonzero_with_count` path above as the single default implementation of
+`cp_local_select_tkg` (removing both `GLM_CP_SELECT_CHUNKED` and `GLM_CP_SELECT_MM`; `dsa.CP_SELECT = "torch"` remains
+the torch fallback) and sets `dsa.CP_SELECT_MAX_POOLS = 32768` (serving up to the 1M bucket at cp 8). Same contract and
+bits as the reference (`cp_local_select_ref`), strictly faster at every `(B, Pl)` from 393k to 1M.
+
+- Compaction without GpSimd (`_compact_mm`), the same at every Pl: output slot k of a row (k = 4 kp + kt, on partition
+  kp) is owned by the partition p whose picks [Cx[p], Cx[p] + cnt[p]) contain k (Cx: the exclusive prefix of the
+  per-partition pick counts, the strictly triangular matmul the tie rank already uses). A one-hot [p, k] matmul gathers
+  that partition's inclusive pick counts along t (plus Cx, split into 8-bit halves, and p); the pick's column is
+  #(t: cum[t] <= k - Cx). Every sum has one non-zero term (counts <= 256 in bf16): exact. Slots past the last pick are
+  -1. The output is one static 3-D DMA. A GpSimd `nonzero_with_count` walks every pool of a row on one core at about
+  10.5 us per 1000 pools (a row's compaction at Pl 32768: ~340 us), and chunking it (two cores per row, a binary-shift
+  join of the chunk lists, or a second `nonzero_with_count` + `nc_n_gather`) only splits that cost; the matmul form
+  replaces it by ~30 us of TensorE / VectorE work.
+- All the program's rows are selected at once at every Pl (the SBUF row tiles fit at Bp 8, NT 256 once the compaction
+  tiles are gone); no mask transposes, no `[128, NT, 128]` mask tile.
+- Radix passes: 1 key bit once rows x NT >= 1024, else 2 (device, B 16 x 32768: 308 / 350 us; 3-4 bit passes 449 / 620 us).
+  A fused compare + count (`tensor_scalar_reduce`, one instruction per row and threshold) measured no faster than
+  `tensor_tensor` + `tensor_reduce` at Pl 12288 and 32768 here (B 4: 399 vs 404 us; B 4 x 12288: 222 vs 203 us).
+- Dead ends (device): `nc_transpose` of a partition-offset slice fails in neuronx-cc with NCC_IIGCA117; a strided
+  partition slice as a DMA source compiles in the simulator but not on device (`buildStaticOperandFromPattern failed`).
+
+Device (`neuron-bench exec`, the NEFF compiled LNC2 for the local select alone, device time p50 per call, cp 8, sel
+bitwise equal to `cp_local_select_ref`; the chunked compaction above measured with the same harness):
+
+| B x Pl | chunked GpSimd compaction | matmul compaction |
+|---|---|---|
+| 2 x 32768 | 477 us | 90 us |
+| 4 x 32768 | 508 us | 127 us |
+| 8 x 32768 (C1 solo verify `8s`, 1M) | 558 us | 192 us |
+| 16 x 32768 (`spec_16`, 1M) | 651 us | 308 us |
+| 4 x 12288 (393k) | 215 us | 87 us |
+| 16 x 12288 | 284 us | 188 us |
+| 4 x 20480 | 349 us | 103 us |
+
+(`runtime.device_bench`'s absolute numbers above, 0.388 / 0.453 ms for B 8 / 16 x 32768, come from another harness; the
+two columns here are the same harness.) Not measured: end to end (`8sx1048576`, `spec_16x1048576`), the startup
+self-test `dsa_cp_decode_select` at Pl = CP_SELECT_MAX_POOLS, `decode_ms_by_rows_ctx["8sx1048576"]` / `["16x1048576"]`
+(the remaining items of the gate).
+
+## Long-context prefill attention: head software pipeline (issue #16)
+
+`dsa_prefill_long_nki.dsa_prefill_attn_arena` / `_lse` spend their time in the per-head loop of the superblock
+iteration. Profile of one 128-row block (trn2.3xlarge, one LNC2 core, Hl 8, `neuron-explorer`): TensorE active 73% of
+the time, VectorE 39%, ScalarE 25%, and the PE is power-throttled (`throttle_avg_util_limit` ~0.58). Ablating one piece
+at a time (device time per superblock, 240 us): the work before the heads (arena DMA + keys^T transposes + token bias)
+49 us, the per-head P^T transposes + copies 68 us, logits 26 us, PV 21 us, the rest the softmax chain. The ~24 us per
+head is far above its engines' work: every engine runs its queue in program order, and the per-head chain (logits ->
+tile maxima -> exp -> P^T -> PV) has TensorE wait for each head's softmax (P^T transposes need exp) before the next
+head's logits can start.
+
+- Software-pipelined head loop (default in `dsa_prefill_long_nki._prefill`):
+  head h + 1's logits matmuls (TensorE) are issued before head h's softmax tail, their PSUM evacuation (bias add, tile
+  maxima) after head h's exp, and the softmax / P^T / PV buffers alternate by head parity. Same arithmetic, same order
+  per element: the output is bitwise the unpipelined loop's (NKI simulator and device, packed and unpacked mask, odd /
+  uneven trip counts, `row_tp` 2, the lse variant). SBUF: one more set of the S / P / P^T buffers (~16 KiB per partition).
+- Device (`neuron-bench exec`, NEFF compiled LNC2, T 2048 at the deepest chunk, every block runs all n_sb superblocks,
+  packed mask, p50 per call, Hl 8 / Hl 4):
+
+| C (n_sb) | unpipelined | head-pipelined | |
+|---|---|---|---|
+| 8192 (4), Hl 8 | 8.14 ms | 6.32 ms | -22% |
+| 65,536 (32), Hl 8 | 63.1 ms | 48.4 ms | -23% |
+| 131,072 (64), Hl 8 | 125.9 ms | 96.4 ms | -23% |
+| 262,144 (128), Hl 8 | 251.6 ms | 192.6 ms | -23% |
+| 135,168 (66), Hl 4 | 78.5 ms | 65.1 ms | -17% |
+
+  TensorE is then active 81% of the time (loop steady state ~89%): the loop is PE-bound, so what is left of the gap to
+  the matmul floor is the logits / PV / P^T / keys^T work itself.
+- Dead ends (device, same harness, one block per program, per-superblock time from trips 4 vs 8): double-buffering the
+  per-head buffers alone (`S`, `P`, `P^T`, maxima) without changing the program order: 238 us per superblock, no change
+  (the order is the limit, not the buffers). Interleaving the head loop in program order but evacuating head h + 1's
+  logits before head h's softmax: 225 us (the vector queue then waits on the matmuls). Software pipelining across the
+  superblock iterations (loop unrolled by 2, ping-pong `l_sb` / `lT_sb` / mask / bias buffers, head h's slot after
+  head h interleaving the next superblock's DMA, transposes and bias; an odd trip count's extra superblock dropped by a
+  zero bias scale, the counters clamped for the prefetch past the end): 185 us per superblock, the same as the head
+  pipeline alone (the loop is already PE-bound), for much more code; not kept. A fused compare is irrelevant here.
+- Not done: the 4-key pool-union gather of the issue (plan item 1: it changes the keys the kernel reads, needs the
+  union compaction / gather and per-row masks in `dsa.arena_forward`, and its gain depends on real selection overlap).

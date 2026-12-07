@@ -333,3 +333,32 @@ def test_prefill_fepi_bitwise_sim(pb, E_L):
     ref = routed_ref(x, ids, w, local, up, up_s, down, dn_s, nw)
     assert ((b - ref).norm() / ref.norm()).item() < 1e-2
 
+
+def test_prefill_routed_bf16_bitwise_sim():
+    """Summing the two bf16 prefill planes directly in bf16 is bitwise equal to fp32 sum rounded to bf16."""
+    from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
+    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
+    g = torch.Generator().manual_seed(43)
+    T, Hd, I, E, E_L, k = 160, 2048, 256, 16, 4, 4
+    local = torch.tensor([1, 4, 6, 7])
+    up, down = rand_fp8(g, E_L, Hd, I), rand_fp8(g, E_L, I, Hd)
+    up_s, dn_s = rand_pow2(g, E_L, I, lo=-12, hi=-8), rand_pow2(g, E_L, Hd, lo=-10, hi=-6)
+    nw = 1 + 0.1 * torch.randn(E_L, Hd, generator=g)
+    ka = moe_layout.kernel_args(up, up_s, down, dn_s, nprog=2)
+    x = torch.randn(T, Hd, generator=g).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, generator=g)[:k] for _ in range(T)])
+    w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
+    W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
+    tb = moe.prefill_tables_det_balanced(ids, w, local, W)
+    out = nki.simulate(nki.jit(moe_ep_prefill))[2](
+        bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(),
+        tb["item_e"].numpy(), tb["item_src"].numpy(), tb["n_items"].numpy(),
+        slot_w=tb["slot_w"].numpy(), planes_bf16=True, x_exact=True, fepi=True,
+    )
+    pv = torch.from_numpy(np.asarray(out).view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16)
+    pv = pv.view(2, T + 1, Hd)
+    got_bf16 = pv[0, :T] + pv[1, :T]
+    ref_bf16 = (pv[0, :T].float() + pv[1, :T].float()).to(torch.bfloat16)
+    assert torch.equal(got_bf16, ref_bf16), (got_bf16.float() - ref_bf16.float()).abs().max()
+
+

@@ -40,12 +40,30 @@ def build(case: dict):
 
     ref = _reference_module()
     params = case["params"]
-    device = (case.get("execution") or {}).get("device", "neuron:0")
+    ex = case.get("execution") or {}
+    tp = int(ex.get("world_size", 1))
+    rank = int(ex.get("tp_rank", ex.get("rank", 0)))
+    device = ex.get("device", f"neuron:{rank}")
     g = fc.geometry(params)
     consts = fc.build_constants(params, ref, SimpleNamespace(params=params))
     dev_consts = {k: v.contiguous().to(device) for k, v in consts.items() if k in fk.CONST_NAMES}
-    kernel = fk.jit_step_kernel(g)
+    kernel = fk.jit_step_kernel(g, tp)
     names = fk.ARG_NAMES
+    # tp > 1: this rank's slices of the block weights (fk.shard_weights), cut once per weight
+    # tensor (keyed by its storage) and kept on the device; activations / small weights whole
+    sharded = {}
+
+    def rank_inputs(inputs: dict) -> dict:
+        if tp == 1 or ex.get("weights_sharded"):  # the caller passes this rank's slices
+            return inputs
+        out = dict(inputs)
+        for k in fk.SHARDED_NAMES:
+            v = inputs[k]
+            key = (k, v.data_ptr(), tuple(v.shape))
+            if key not in sharded:
+                sharded[key] = fk.shard_weight(k, v.cpu(), rank, tp).to(device)
+            out[k] = sharded[key]
+        return out
 
     first = [True]
 
@@ -55,6 +73,7 @@ def build(case: dict):
         os._exit(3)
 
     def run(inputs: dict) -> dict:
+        inputs = rank_inputs(inputs)
         args = [inputs[k] if k in inputs else dev_consts[k] for k in names]
         if first[0]:
             timer = threading.Timer(FIRST_CALL_STALL_S, _stalled)
@@ -70,3 +89,4 @@ def build(case: dict):
         return {"actions": actions, "video_latent": video_latent}
 
     return run
+

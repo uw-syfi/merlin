@@ -185,3 +185,24 @@ def test_index_counts_constant_time_match_lists(monkeypatch):
 
 def test_spl_merge_default_on():
     assert CPA.SPL_MERGE is True
+
+
+def test_spec_decode_rows_take_the_warmed_br_on_the_flat_list(monkeypatch):
+    """attn (j672: a batched-DSPARK decode step with lone rows in groups 0 and 2 compiled attn_cp_dec at Br 2 on
+    demand): with cp_dyn_flat on and cp_fixed_pages, a spec step's plain part keeps Br = Bt (the warmed decode shape;
+    padding rows add no flat items), a lone row Br 1; decode_gather_dyn (cp_dyn_flat 0) keeps the verify block's
+    pow2 rows."""
+    monkeypatch.setattr(CPA, "CP_DYN", True)
+    monkeypatch.setattr(CPA, "SHARED_S", 0)
+    sm = StripeMap(4, 4096)
+    rows = [[_seq(0, 0, 328, sm)], [], [_seq(1, 2, 325, sm)], []]
+    for flat, want in ((1, 32), (0, 2)):
+        monkeypatch.setattr(CPA, "DYN_FLAT", flat)
+        ix = CPA.decode_index(rows, 8, sm, 0, 0, 4096, device=True, fixed_pages=2048, spec=True)["rep"]
+        assert ix["ridx"].shape[0] == want, (flat, ix["ridx"].shape)
+        assert ("pagesI" in ix) == bool(flat)
+    monkeypatch.setattr(CPA, "DYN_FLAT", 1)
+    lone = CPA.decode_index([[_seq(0, 0, 328, sm)], [], [], []], 8, sm, 0, 0, 4096, device=True, fixed_pages=2048,
+                            spec=True)["rep"]
+    assert lone["ridx"].shape[0] == 1
+

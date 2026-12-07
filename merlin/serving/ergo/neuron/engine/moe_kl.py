@@ -166,7 +166,9 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
         dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True,
     )
     pv = planes.view(-1, T + 1, Hd)
-    routed = pv[0, :T].float() + pv[1, :T].float()
+    # Sum the two bf16 planes directly in bf16 (avoiding a [T, H] fp32 routed tensor before bf16 world reduction;
+    # device-verified bitwise at R=64/256/1024/2048, j665 SP layer 11.10 -> 10.84 ms).
+    routed = pv[0, :T] + pv[1, :T]
     f = _combine(routed, x1, h, n, sh_up_T, sh_down, red=red, eps=eps, bf16=True)
     return NO._gate(NO._rms(f, n["post_ffn_norm"], eps), x1, n["post_ffn_residual"])
 

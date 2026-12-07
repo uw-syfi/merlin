@@ -16,7 +16,7 @@ the LNC2 grid, `[1]` for an odd row count) under the NKI CPU simulator (NKI_SIMU
     merge kernel) equals `select_pools` on the whole row;
 (d) NEFF compile + BIRSim (+ perf-sim) of both kernels at the served shapes (B 4, Pl 12288 / cp 8 x 512; local also
     B 8 / 16 x 32768, the 1,048,576 bucket), against the references; the per-call span is recorded (not a gate);
-(e) GLM_CP_SELECT_CHUNKED gates the routing past 12288 pools (default off)."""
+(e) `CP_SELECT_MAX_POOLS` routes `Pl <= 32768` (up to the 1M bucket at cp 8) to the default matmul-compaction kernel."""
 
 from __future__ import annotations
 
@@ -425,14 +425,9 @@ def test_neff_compile_and_birsim(which, B, Pl, tmp_path):
 # ------------------------------------------------------------------------------------------------ (e) routing gate
 
 
-@pytest.mark.parametrize("flag,expect", [("0", 12288), ("1", 32768)])
-def test_chunked_route_gate(flag, expect):
-    """GLM_CP_SELECT_CHUNKED (read at import): off keeps the 393,216 bucket the largest the kernels serve (the 1M bucket
-    on the torch route), on routes Pl <= 32768 to the kernel."""
-    code = ("from merlin.serving.glm5_flash.neuron.ops import dsa\n"
-            "print(dsa.CP_SELECT_MAX_POOLS, dsa.cp_select_uses_kernel(8, 32768, 8), dsa.cp_select_uses_kernel(16, 12288, 8),"
-            " dsa.cp_select_uses_kernel(8, 65536, 8))")
-    env = dict(os.environ, GLM_CP_SELECT_CHUNKED=flag)
-    out = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT, capture_output=True, text=True, timeout=600)
-    assert out.returncode == 0, out.stderr[-2000:]
-    assert out.stdout.split()[-4:] == [str(expect), str(expect == 32768), "True", "False"], out.stdout
+def test_cp_select_route_range():
+    """`CP_SELECT_MAX_POOLS = 32768` routes Pl <= 32768 (up to the 1M bucket at cp 8) directly to the NKI kernel."""
+    assert dsa.CP_SELECT_MAX_POOLS == 32768
+    assert dsa.cp_select_uses_kernel(8, 32768, 8) is True
+    assert dsa.cp_select_uses_kernel(16, 12288, 8) is True
+    assert dsa.cp_select_uses_kernel(8, 65536, 8) is False

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import nki
 import nki.isa as nisa
+import torch
 import nki.language as nl
 
 import flux3_block as fb
@@ -66,6 +67,10 @@ MSTACK = {"video": 5, "action": 5}
 
 BLOCK_WEIGHTS = (("wq", "D", "D"), ("wk", "D", "D"), ("wv", "D", "D"), ("mlp_in", "2F", "D"),
                  ("wo", "D", "D"), ("mlp_out", "D", "F"))
+# tensor parallelism: (name, rows, cols) of a rank's torch-layout slice (see shard_weights);
+# "Dl" = D / tp (the rank's heads), "Fl" = F / tp (its MLP features)
+BLOCK_WEIGHTS_TP = (("wq", "Dl", "D"), ("wk", "Dl", "D"), ("wv", "Dl", "D"), ("mlp_in", "2Fl", "D"),
+                    ("wo", "D", "Dl"), ("mlp_out", "D", "Fl"))
 
 
 TG = 4         # 128x128 blocks per PSUM tile / per PSUM->SBUF copy
@@ -85,6 +90,9 @@ def transpose_layer(w2d, src_r0, R, C, wT2d, dst_off, nprog, pid, RS=None):
     lo, hi = pid * per, min(ntile, (pid + 1) * per)
     CT = C // 128
     RW = wT2d.shape[1]
+    tg = TG
+    while CT % tg:  # tensor parallelism: C = 768 (6 tiles)
+        tg -= 1
     G = G_SMALL if C <= 3072 else G_LARGE
     while (hi - lo) % G:
         G -= 1
@@ -95,13 +103,13 @@ def transpose_layer(w2d, src_r0, R, C, wT2d, dst_off, nprog, pid, RS=None):
         for g in range(G):
             w_sb = nl.ndarray((128, C), dtype=BF16, buffer=nl.sbuf)
             nisa.dma_copy(dst=w_sb, src=hv(w2d, src_r0 + (i0 + g) * 128, 0, 128, C))
-            for c0 in range(0, CT, TG):
-                ps = nl.ndarray((128, TG, 128), dtype=BF16, buffer=nl.psum)
-                for k in range(TG):
+            for c0 in range(0, CT, tg):
+                ps = nl.ndarray((128, tg, 128), dtype=BF16, buffer=nl.psum)
+                for k in range(tg):
                     nisa.nc_transpose(dst=ps[:, k, :], data=w_sb[:, (c0 + k) * 128:(c0 + k + 1) * 128],
                                       engine=nisa.engine.tensor)
-                eng = nisa.engine.vector if (c0 // TG + g) % 2 == 0 else nisa.engine.scalar
-                nisa.tensor_copy(dst=o_sb[:, c0:c0 + TG, g * 128:(g + 1) * 128], src=ps, engine=eng)
+                eng = nisa.engine.vector if (c0 // tg + g) % 2 == 0 else nisa.engine.scalar
+                nisa.tensor_copy(dst=o_sb[:, c0:c0 + tg, g * 128:(g + 1) * 128], src=ps, engine=eng)
         pat = [[RS, 128], [128 * RS, CT], [1, G * 128]]
         off = dst_off + i0 * 128
         if isinstance(off, int):
@@ -111,7 +119,6 @@ def transpose_layer(w2d, src_r0, R, C, wT2d, dst_off, nprog, pid, RS=None):
         nisa.dma_copy(dst=dst, src=o_sb)
 
     assert RW == RS or (wT2d.shape[0] * RW) % (C * RS) == 0
-    assert CT % TG == 0
     niter = (hi - lo) // G
     if niter == 1:
         body(0)
@@ -119,7 +126,12 @@ def transpose_layer(w2d, src_r0, R, C, wT2d, dst_off, nprog, pid, RS=None):
         nl.fori_loop(0, niter, body)
 
 
-def make_step_kernel(g):
+def make_step_kernel(g, tp=1):
+    """tp > 1: the kernel of one rank of a tp-rank tensor-parallel group (one LNC=2 logical core
+    per rank, collectives over ReplicaGroup [0, tp)), taking that rank's weight slices
+    (shard_weights). Every rank runs the same program: the DiT blocks split heads / MLP features
+    over the ranks and all-reduce the out-projection partials; everything else (preamble,
+    embeddings, final layers, CFG, UniPC) runs replicated on every rank."""
     D, F, NH, HD = g.D, g.F, g.NH, g.HD
     MD, SD, STEPS = g.mode_depth, g.single_depth, g.steps
     CV, CA = g.C_V, g.C_A
@@ -131,7 +143,13 @@ def make_step_kernel(g):
     TPAD = 8
     ns = len(STREAMS)
     sidx = {m: i for i, m in enumerate(STREAMS)}
-    dims = {"D": D, "F": F, "2F": 2 * F}
+    dims = {"D": D, "F": F, "2F": 2 * F, "Dl": D // tp, "Fl": F // tp, "2Fl": 2 * F // tp}
+    BW = BLOCK_WEIGHTS_TP if tp > 1 else BLOCK_WEIGHTS
+    FL = F // tp
+    rg = None
+    if tp > 1:
+        from nki.collectives import ReplicaGroup
+        rg = ReplicaGroup([list(range(tp))])
 
     def kernel(*args):
         A = dict(zip(ARG_NAMES, args))
@@ -146,8 +164,8 @@ def make_step_kernel(g):
             t = A[name]
             return t.reshape((rows, t.shape[-1]))
 
-        WM = {nm: flat("mode_" + nm, ns * MD * dims[r]) for nm, r, c in BLOCK_WEIGHTS}
-        WJ = {nm: flat("single_" + nm, SD * dims[r]) for nm, r, c in BLOCK_WEIGHTS}
+        WM = {nm: flat("mode_" + nm, ns * MD * dims[r]) for nm, r, c in BW}
+        WJ = {nm: flat("single_" + nm, SD * dims[r]) for nm, r, c in BW}
         mqn = A["mode_q_norm"].reshape((ns * MD, HD))
         mkn = A["mode_k_norm"].reshape((ns * MD, HD))
         early = flat("early_mod", ns * 3 * D)
@@ -171,7 +189,7 @@ def make_step_kernel(g):
         # buffer [1, in, out/2] (layout as WJT) with its q/k norm scales. Private: no barrier
         # and no cross-core hazard; reuse by the next layer is ordered within the program.
         PH = {nm: nl.ndarray((1, dims[c], dims[r] // nprog), dtype=BF16, buffer=PRIV)
-              for nm, r, c in BLOCK_WEIGHTS}
+              for nm, r, c in BW}
         PQN = nl.ndarray((1, HD), dtype=BF16, buffer=PRIV)
         PKN = nl.ndarray((1, HD), dtype=BF16, buffer=PRIV)
         # joint layers' weights transposed once per call into private per-program half stacks
@@ -180,14 +198,14 @@ def make_step_kernel(g):
         # Private: each program writes and reads only its own stack (no cross-core hazard).
         KJ = min(SD, JSTACK)
         WJT = {nm: nl.ndarray((KJ, dims[c], dims[r] // nprog), dtype=BF16, buffer=PRIV)
-               for nm, r, c in BLOCK_WEIGHTS}
+               for nm, r, c in BW}
         # per-call mode stacks (plan 13): MWS[m][nm] [K, in, out/2] = this program's output
         # columns of stream m's first K = MSTACK[m] mode layers, transposed (layout as WJT).
         # Rebuilt from the current weights on every call. Private: each program fills and reads only its own
         # stack, as do its q/k norm-scale copies [MD, HD] (no cross-core hazard, no barrier).
         MSK = {m: min(MD, k) for m, k in MSTACK.items() if k > 0}
         MWS = {m: {nm: nl.ndarray((K, dims[c], dims[r] // nprog), dtype=BF16, buffer=PRIV)
-                   for nm, r, c in BLOCK_WEIGHTS} for m, K in MSK.items()}
+                   for nm, r, c in BW} for m, K in MSK.items()}
         MQS = {m: nl.ndarray((MD, HD), dtype=BF16, buffer=PRIV) for m in MSK}
         MKS = {m: nl.ndarray((MD, HD), dtype=BF16, buffer=PRIV) for m in MSK}
         blk = {"xmT": nl.ndarray((D, JN), dtype=BF16, buffer=SH),
@@ -350,15 +368,15 @@ def make_step_kernel(g):
             """This program's output rows of torch-layout layer li of W (mlp_in: its gate rows,
             then its up rows), transposed by this program alone into layer k of its private
             half stack dstk[nm] [K, in, out/nprog]."""
-            for nm, r, c in BLOCK_WEIGHTS:
+            for nm, r, c in BW:
                 Rr, Cc = dims[r], dims[c]
                 Rh = Rr // nprog
                 K = dstk[nm].shape[0]
                 dst = dstk[nm].reshape((K * Cc, Rh))
                 if nm == "mlp_in":
-                    Fh = F // nprog
+                    Fh = FL // nprog
                     for part in range(2):
-                        transpose_layer(W[nm], li * Rr + part * F + pid * Fh, Fh, Cc, dst,
+                        transpose_layer(W[nm], li * Rr + part * FL + pid * Fh, Fh, Cc, dst,
                                         k * (Cc * Rh) + part * Fh, 1, 0, RS=Rh)
                 else:
                     transpose_layer(W[nm], li * Rr + pid * Rh, Rh, Cc, dst, k * (Cc * Rh), 1, 0)
@@ -409,7 +427,7 @@ def make_step_kernel(g):
                     # = fb.mode_block(..., depth=d) in half-weights mode
                     fb.joint_block(x, x, MODM[m], W["wq"], W["wk"], W["wv"], W["mlp_in"], W["wo"],
                                    W["mlp_out"], MQS[m], MKS[m], cs, sn, (n[m],), *scratch,
-                                   layer=d, half=nprog > 1)
+                                   layer=d, half=nprog > 1, tp=tp, rg=rg)
                     # the next block (same shared scratch) after both programs' block: its
                     # x_out writes are data-chained after all its scratch reads
                     bar(XMB)
@@ -419,7 +437,7 @@ def make_step_kernel(g):
                 for x in xs:
                     fb.joint_block(x, x, MODM[m], PH["wq"], PH["wk"], PH["wv"], PH["mlp_in"], PH["wo"],
                                    PH["mlp_out"], PQN, PKN, cs, sn, (n[m],), *scratch,
-                                   layer=0, half=nprog > 1)
+                                   layer=0, half=nprog > 1, tp=tp, rg=rg)
                     bar(XMB)  # the next block's shared scratch writes after this block
             if K > 0:
                 nl.fori_loop(0, K, depth_stacked)
@@ -533,7 +551,7 @@ def make_step_kernel(g):
                 fb.joint_block(XJS[ci], XJS[ci], MODJ, W["wq"], W["wk"], W["wv"], W["mlp_in"], W["wo"],
                                W["mlp_out"], qn, kn, cosT, sinS, lengths, blk["xmT"], blk["qT"],
                                blk["kT"], blk["v_tok"], blk["attnT"], blk["hT"], layer=layer,
-                               half=nprog > 1)
+                               half=nprog > 1, tp=tp, rg=rg)
                 bar(XJB)
 
             def layer_stacked(l):  # weights from the per-call transposed stack
@@ -584,8 +602,8 @@ def make_step_kernel(g):
     return kernel
 
 
-def jit_step_kernel(g):
-    k = make_step_kernel(g)
+def jit_step_kernel(g, tp=1):
+    k = make_step_kernel(g, tp)
 
     def flux3_step2(emb_video, emb_video_cond, emb_action, emb_action_cond, txt_in, time_in1, time_in2,
                     early_mod, single_mod, mode_wq, mode_wk, mode_wv, mode_wo, mode_mlp_in, mode_mlp_out,
@@ -601,3 +619,31 @@ def jit_step_kernel(g):
                  action_noise, coef, tft, cosT, sinS)
 
     return nki.jit(flux3_step2)
+
+
+SHARDED_NAMES = tuple(f"{pre}_{nm}" for pre in ("mode", "single")
+                      for nm in ("wq", "wk", "wv", "wo", "mlp_in", "mlp_out"))
+
+
+def shard_weight(name: str, w: "torch.Tensor", rank: int, tp: int) -> "torch.Tensor":
+    """This rank's slice of one torch-layout DiT block weight stack ([..., out, in]): wq / wk / wv
+    rows and wo columns of heads [rank * NH/tp, (rank+1) * NH/tp); mlp_in gate rows then up rows,
+    and mlp_out columns, of MLP features [rank * F/tp, (rank+1) * F/tp). Other names: unchanged."""
+    if tp == 1 or name not in SHARDED_NAMES:
+        return w
+    nm = name.split("_", 1)[1]
+    if nm in ("wq", "wk", "wv"):
+        n = w.shape[-2] // tp
+        return w[..., rank * n:(rank + 1) * n, :].contiguous()
+    if nm in ("wo", "mlp_out"):
+        n = w.shape[-1] // tp
+        return w[..., :, rank * n:(rank + 1) * n].contiguous()
+    F = w.shape[-2] // 2  # mlp_in: gate rows [0, F), up rows [F, 2F)
+    n = F // tp
+    return torch.cat((w[..., rank * n:(rank + 1) * n, :], w[..., F + rank * n:F + (rank + 1) * n, :]),
+                     dim=-2).contiguous()
+
+
+def shard_weights(values: dict, rank: int, tp: int) -> dict:
+    """shard_weight applied to every entry of `values`."""
+    return {k: shard_weight(k, v, rank, tp) for k, v in values.items()}

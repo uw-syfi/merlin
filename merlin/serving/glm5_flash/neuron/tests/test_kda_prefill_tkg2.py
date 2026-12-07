@@ -242,11 +242,12 @@ def test_trace_rules(impl):
             if TT._buf(t) in TT.HBM:
                 assert [list(p) for p in t.get_pattern()][0][0] != 0
     # every matmul writes fp32 PSUM; fp32 operands pair with fp32 (TensorE rule); bf16 matmuls: per program 6 mask
-    # builders + per chunk G f_b products + 1 g_b product (N = G x 128)
+    # builders (+1 for tkg2_bd's block-diagonal 0/1 mask) + per chunk G f_b products + 1 g_b product (N = G x 128)
     assert all(m[2] == "float32" for m in r["matmuls"])
     bf = [m for m in r["matmuls"] if m[0] == "bfloat16" or m[1] == "bfloat16"]
     assert all(m[:2] == ("bfloat16", "bfloat16") for m in bf)
-    assert len(bf) == nprog * (6 + NCH * (G + 1)), len(bf)
+    masks = 7 if (impl == "nki" and K.PREFILL_KERNEL == "kda_prefill_tkg2_bd") else 6
+    assert len(bf) == nprog * (masks + NCH * (G + 1)), len(bf)
     bft = [t for t in r["transposes"] if t[0] == "bfloat16"]
     conv_tr = 3 * G if impl in K.CONV_IN_KERNEL else 0  # tkg3: the q | k | v conv windows (bit-exact)
     assert len(bft) == nprog * (2 * G + NCH * (2 + conv_tr)), len(bft)

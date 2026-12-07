@@ -22,7 +22,8 @@ from merlin.serving.flux3_action.engine.server import resolve_weight_paths  # no
 D = os.path.join(os.environ.get("FLUX3_RESULTS", "/results"), "parity")
 gold = json.load(open(f"{D}/golden.json"))
 dit_path, vae_path, text_dir = resolve_weight_paths()
-eng = E.Engine(dit_path=dit_path, vae_path=vae_path, text_dir=text_dir, text_threads=8)
+eng = E.Engine(dit_path=dit_path, vae_path=vae_path, text_dir=text_dir, text_threads=8,
+               tp=int(os.environ.get("FLUX3_TP", "1")))
 
 
 def rel(a, b):
@@ -71,3 +72,4 @@ for k in range(n):
     rows.append(r)
     print(json.dumps(r), flush=True)
 json.dump(rows, open(f"{D}/parity.json", "w"), indent=1)
+eng.close()

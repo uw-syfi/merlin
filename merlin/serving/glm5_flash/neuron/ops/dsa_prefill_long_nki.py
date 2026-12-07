@@ -41,6 +41,12 @@ Online softmax: the running max starts at -1e30 and every iteration rescales by 
 keys are all dropped for a row yields m = -1e30 and garbage P = 1 that the next real maximum cancels exactly (exp(-1e30
 - m) == 0), as in the unrolled kernel; every valid row keeps its own token, which lies in its last superblock.
 
+Head loop software pipeline: every engine runs its queue in order and the sequential per-head chain (logits -> max ->
+exp -> P^T -> PV) left TensorE idle during each head's softmax, so head h + 1's logits matmuls are issued before head
+h's softmax tail, their PSUM evacuation (bias add, tile maxima) after head h's exp (so the vector queue does not wait on
+the matmuls), and the softmax / P^T / PV buffers alternate by head parity (two sets). The arithmetic and its order per
+element are unchanged (bitwise identical to the unpipelined loop).
+
 Loop rules (glmflash/neuron/NOTES.md): every buffer the loop writes is allocated before it; PSUM tiles are used only
 inside the loop (the prologue's q transposes have their own PSUM tile); the trip count is `register_load` of an SBUF
 copy of trips[b]; the only runtime-offset DMAs are HWDGE reads of 2-D HBM views with `indirect_dim=0`, a non-zero
@@ -61,6 +67,7 @@ NSUB = SB // PMAX  # 16 key sub-tiles of 128
 SB_POOLS = SB // 4  # 512 pools per superblock
 TR_BANK = 8  # bf16 [128, 128] transposes per PSUM bank
 NEG = -1.0e30
+HEAD_BUFS = 2  # per-head SBUF sets (softmax / P^T buffers) alternate by head parity
 
 
 def split_blocks_even(nblk, nprog):
@@ -173,17 +180,19 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
             code = nl.ndarray((PMAX, SB_POOLS), dtype=f32, buffer=nl.sbuf)
             keep = nl.ndarray((PMAX, SB_POOLS, 4), dtype=bf16, buffer=nl.sbuf)
             b_sb = nl.ndarray((PMAX, SB), dtype=bf16, buffer=nl.sbuf)  # 0 kept / -1e30 dropped
-            S = [nl.ndarray((PMAX, KT), dtype=f32, buffer=nl.sbuf) for _ in range(SB_TILES)]
-            mx = nl.ndarray((PMAX, SB_TILES + 1), dtype=f32, buffer=nl.sbuf)
-            negm = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
-            P_sb = nl.ndarray((PMAX, SB), dtype=bf16, buffer=nl.sbuf)
-            rs = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
-            corr = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
-            PT = nl.ndarray((PMAX, NSUB, PMAX), dtype=bf16, buffer=nl.sbuf)
+            S_ = [[nl.ndarray((PMAX, KT), dtype=f32, buffer=nl.sbuf) for _ in range(SB_TILES)]
+                  for _ in range(HEAD_BUFS)]
+            mx_ = [nl.ndarray((PMAX, SB_TILES + 1), dtype=f32, buffer=nl.sbuf) for _ in range(HEAD_BUFS)]
+            negm_ = [nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf) for _ in range(HEAD_BUFS)]
+            P_sb_ = [nl.ndarray((PMAX, SB), dtype=bf16, buffer=nl.sbuf) for _ in range(HEAD_BUFS)]
+            rs_ = [nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf) for _ in range(HEAD_BUFS)]
+            corr_ = [nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf) for _ in range(HEAD_BUFS)]
+            PT_ = [nl.ndarray((PMAX, NSUB, PMAX), dtype=bf16, buffer=nl.sbuf) for _ in range(HEAD_BUFS)]
 
             def body(_, q0=q0, m0=m0, l_sb=l_sb, lT_sb=lT_sb, s_sb=s_sb, s_rd=s_rd, s_int=s_int, s_bit=s_bit,
-                     opc=opc, code=code, keep=keep, b_sb=b_sb, S=S,
-                     mx=mx, negm=negm, P_sb=P_sb, rs=rs, corr=corr, PT=PT, acc=acc, m_run=m_run, l_run=l_run,
+                     opc=opc, code=code, keep=keep, b_sb=b_sb, S_=S_,
+                     mx_=mx_, negm_=negm_, P_sb_=P_sb_, rs_=rs_, corr_=corr_, PT_=PT_,
+                     acc=acc, m_run=m_run, l_run=l_run,
                      nvr=nvr, sbc=sbc, sc=sc, qT=qT):
                 # ---- the superblock's keys (arena, counter sbc) and the rows' pool mask (counter sc)
                 nisa.dma_copy(dst=l_sb, src=lat_sb.ap(pattern=[[R, PMAX], [PMAX * R, NSUB], [1, R]], offset=0,
@@ -220,16 +229,29 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                                    data2=i4.expand_dim(1).broadcast(1, SB_POOLS), op=nl.greater, engine=vec)
                 nisa.activation(dst=b_sb, op=nl.copy, data=keep.reshape((PMAX, SB)), bias=-1.0e30, scale=1.0e30)
                 nisa.tensor_scalar(dst=nvr, data=nvr, op0=nl.subtract, operand0=float(SB_POOLS), engine=vec)
-                for h in range(Hl):
-                    # ---- logits S = q . lat + bias (fp32), one PSUM bank per 512-key tile
+                def logits_mm(h):
+                    """q . lat for the head: one PSUM bank per 512-key tile (all four live until `logits_evac`)."""
+                    ps = []
                     for i in range(SB_TILES):
                         s_ps = nl.ndarray((PMAX, KT), dtype=f32, buffer=nl.psum)
                         for c in range(NCH):
                             nisa.nc_matmul(dst=s_ps, stationary=qT[:, h * NCH + c, :],
                                            moving=lT_sb[:, c, i * KT:(i + 1) * KT], accumulate=bool(c > 0))
-                        nisa.tensor_tensor(dst=S[i], data1=s_ps, data2=b_sb[:, i * KT:(i + 1) * KT], op=nl.add,
+                        ps.append(s_ps)
+                    return ps
+
+                def logits_evac(h, ps):
+                    """S = logits + bias (fp32) and the tile maxima."""
+                    S, mx = S_[h % HEAD_BUFS], mx_[h % HEAD_BUFS]
+                    for i in range(SB_TILES):
+                        nisa.tensor_tensor(dst=S[i], data1=ps[i], data2=b_sb[:, i * KT:(i + 1) * KT], op=nl.add,
                                            engine=vec)
                         nisa.tensor_reduce(dst=mx[:, i:i + 1], op=nl.maximum, data=S[i], axis=1)
+
+                def softmax_pv(h, between=None):
+                    S, mx, negm, P_sb, rs, corr, PT = (S_[h % HEAD_BUFS], mx_[h % HEAD_BUFS], negm_[h % HEAD_BUFS],
+                                                       P_sb_[h % HEAD_BUFS], rs_[h % HEAD_BUFS], corr_[h % HEAD_BUFS],
+                                                       PT_[h % HEAD_BUFS])
                     nisa.tensor_copy(dst=mx[:, SB_TILES:SB_TILES + 1], src=m_run[:, h:h + 1], engine=vec)
                     nisa.tensor_reduce(dst=negm, op=nl.maximum, data=mx, axis=1, negate=True)
                     # ---- P = exp(S - m_new) bf16 with the fused row sum; corr = exp(m_old - m_new)
@@ -242,6 +264,8 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                     nisa.scalar_tensor_tensor(dst=l_run[:, h:h + 1], data=l_run[:, h:h + 1], op0=nl.multiply,
                                               operand0=corr, op1=nl.add, operand1=rs)
                     nisa.tensor_scalar(dst=m_run[:, h:h + 1], data=negm, op0=nl.multiply, operand0=-1.0, engine=vec)
+                    if between is not None:
+                        between()
                     # ---- P^T [key, row] (bit-exact transposes)
                     for j0 in range(0, NSUB, TR_BANK):
                         pt = nl.ndarray((PMAX, TR_BANK * PMAX), dtype=bf16, buffer=nl.psum)
@@ -257,6 +281,20 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse):
                         nisa.nc_matmul(dst=o_ps, stationary=PT[:, j, :], moving=l_sb[:, j, :], accumulate=j > 0)
                     nisa.scalar_tensor_tensor(dst=acc[:, h, :], data=acc[:, h, :], op0=nl.multiply, operand0=corr,
                                               op1=nl.add, operand1=o_ps)
+
+                # software pipeline over the heads in program order (every engine runs its queue in order): head
+                # h + 1's logits (TensorE) are issued before head h's softmax tail, and their PSUM evacuation (add,
+                # maxima) after head h's exp so the vector queue does not wait on the matmuls
+                logits_evac(0, logits_mm(0))
+                for h in range(Hl):
+                    if h + 1 < Hl:
+                        ps_n = logits_mm(h + 1)
+
+                        def between(h=h, ps_n=ps_n):
+                            logits_evac(h + 1, ps_n)
+                    else:
+                        between = None
+                    softmax_pv(h, between)
 
             nl.fori_loop(0, n_reg, body)
 

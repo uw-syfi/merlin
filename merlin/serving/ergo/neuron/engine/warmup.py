@@ -79,6 +79,18 @@ def v0_shape_key(c: dict) -> tuple:
     return att, bucket(B * n, ROW_BUCKETS), bucket(B, ROW_BUCKETS)
 
 
+def kv_capacity(ops) -> int | None:
+    """One request's KV capacity in tokens on this layout (None: unknown / not CP): the gated split's replicated pages
+    below the gate + every stripe's split pages; plain CP: every group's pages. Warm-up cases past it would need page
+    ids that do not exist (j679)."""
+    sm = getattr(ops, "smap", None)
+    if sm is None or not hasattr(sm, "P"):
+        return None
+    if _gated(sm):
+        return (sm.j0 + (sm.P - sm.R) * sm.ns) * PAGE
+    return sm.P * sm.cp * PAGE
+
+
 def plan(prof, ops=None, max_context: int | None = None, decode_buckets=None, chunks=None, ctx=None,
          groups: int = 1) -> tuple[list[dict], dict]:
     """-> (cases deduplicated by the ops' shape key, summary). Defaults: decode batch sizes 1..max_decode_rows at the
@@ -87,6 +99,10 @@ def plan(prof, ops=None, max_context: int | None = None, decode_buckets=None, ch
     from .neuron_ops import DECODE_ROWS
 
     maxc = max_context or prof.max_context
+    kc = kv_capacity(ops)  # (engine2, j679: no case past one request's KV capacity; apply ONLY kc to CP contexts,
+    #   not maxc which is the runner's v0 cap ERGO_WARMUP_MAX_CTX=16k, j696)
+    if kc:
+        maxc = min(maxc, kc)
     key = getattr(ops, "shape_key", None) or v0_shape_key
     full_ctx = (getattr(ops, "warmup_ctx", None) or v0_ctx_buckets)(maxc)
     if decode_buckets is None:  # B 1 and the full batch only (2 / 4 compile on first use: the j209 warm-up)
@@ -102,6 +118,8 @@ def plan(prof, ops=None, max_context: int | None = None, decode_buckets=None, ch
         extra = getattr(ops, "warmup_ctx_cp", None)  # CP: one context per page bucket up to the profile's max
         if extra is not None:
             ctx = sorted(set(ctx) | set(extra(int(prof.max_context))))
+        if kc:
+            ctx = [x for x in ctx if x <= kc]
     sp = bool(getattr(prof, "sp_prefill", False)) and groups > 1 and bool(getattr(ops, "cp", 1) > 1)
     cpd = groups > 1 and getattr(ops, "cp", 1) > 1
     parts_of = getattr(ops, "shape_parts", None)
@@ -166,14 +184,22 @@ def _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chun
     if _gated(sm):
         from . import cp_attn as CPA
         C = 4
-        while C <= CPA.FLAT_PAGES and sm.j0 * PAGE + C * PAGE * sm.ns <= prof.max_context:
-            gate.append(sm.j0 * PAGE + C * PAGE * sm.ns)
+        # (engine2, j679: cap split chunk buckets at one request's KV capacity and warm the last reachable bucket at
+        # the capacity itself; use prof.max_context rather than maxc, the runner's v0 cap, j696)
+        top = min(int(prof.max_context), (sm.j0 + (sm.P - sm.R) * sm.ns) * PAGE)
+        while C <= CPA.FLAT_PAGES:
+            cx = sm.j0 * PAGE + C * PAGE * sm.ns
+            if cx > top:
+                if top <= sm.j0 * PAGE + (C // 2) * PAGE * sm.ns:  # (no context of this bucket fits)
+                    break
+                cx = top
+            gate.append(cx)
             C *= 2
         n = prof.prefill_chunk
         for cx in gate:
             cand.append(case("prefill", 1, n, cx))
     if sp:  # pieces pad to SP_TQ rows: what varies is the window-key bucket (short prompts) and the chunk bucket C
-        far = {600000} if prof.max_context >= 600000 else set()  # (block SP regions: a second fixed-size CP chunk)
+        far = {600000} if min(prof.max_context, kv_capacity(ops) or prof.max_context) >= 600000 else set()
         for cx in sorted({8, 600, 1100, 1600, 2100} | {groups * prof.prefill_chunk + 511} | set(ctx) | far | set(gate)):
             n = max(2, min(prof.prefill_chunk, cx // groups))
             cand.append(case("sp_prefill", 1, n, cx))

@@ -1,0 +1,600 @@
+"""Flash-Next engine: one process per logical core, SPMD over a gloo world group (see README.md).
+
+    eng = Engine(EngineConfig(layers=range(48), world=32, tp=8, ep=32, dp_mode="split", mtp_k=1), rank, world)
+    r = eng.new_request(group=g)
+    nxt, d1 = eng.prefill_step([(r, chunk) if gg == g else None for gg in range(eng.n_groups)])
+    out = eng.decode_step([[r, ...] per group])   # -> per group, per request: emitted tokens (1..k+1)
+
+Every rank runs the same sequence of calls with the same arguments (the scheduler is replicated); a rank feeds
+only its own attention-DP group's rows to the device (other groups' entries only update host bookkeeping). The next
+ids are all-gathered in-graph, so every rank sees every group's tokens.
+
+Speculative decoding (mtp_k = k > 0): every decode step is a verify step of L = k+1 tokens per request
+([pending token, d1..dk]). GDN / PLE states after each of the L tokens go to the request's k+1 candidate slots;
+the slot of the last accepted token becomes current. Rejected tokens' KV entries lie beyond seq_len and are
+overwritten later. After the target step the MTP layer catches up on the L target rows (hidden = target final
+streams, token = target output), giving d1 at the last accepted row; k-1 more single-row MTP steps give d2..dk.
+"""
+
+from __future__ import annotations
+
+import time
+
+import torch
+
+from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+
+from . import program as prog
+from .config import EngineConfig, pick_bucket
+from .state import Request, StateManager
+from .weights import load_rank_weights
+
+I64, I32 = torch.int64, torch.int32
+_SYNC_INPUTS = __import__("os").environ.get("FLASHNEXT_SYNC_INPUTS", "0") == "1"
+_SYNC_RESET = __import__("os").environ.get("FLASHNEXT_SYNC_RESET", "1") == "1"
+_DEBUG_DUMP = __import__("os").environ.get("FLASHNEXT_DEBUG_DUMP", "")
+
+
+def _reset_slot(pools: dict, slot):
+    for p in pools.values():
+        p[slot] = torch.zeros_like(p[slot])
+    return slot + 0
+
+
+def _debug_logits(streams, w_final, w_head, rows, eps: float = 1e-6, hc: int = 4):
+    x, _ = hc_ops.hc_mix_torch(streams, w_final["norm"], w_final["down"], w_final["up"], None, eps, hc)
+    return head_ops.lm_head_torch(x.index_select(0, rows), w_head["lm_head"]).contiguous()
+
+
+def make_groups(world: int, tp: int, rank: int):
+    """World + contiguous TP groups. Every rank creates every cell (torch.distributed requires it) and registers
+    the full partition with the lite runtime's mesh registry (as vllm-neuron's NeuronGroupCoordinator)."""
+    import torch.distributed as dist
+
+    if tp == world:
+        return dist.group.WORLD, dist.group.WORLD
+    from libtorch_neuronx_lite.parallel.replica_mesh import register_mesh
+
+    mesh = [list(range(g * tp, (g + 1) * tp)) for g in range(world // tp)]
+    mine = None
+    for cell in mesh:
+        pg = dist.new_group(cell, backend="gloo")
+        if rank in cell:
+            register_mesh(pg.group_name, mesh)
+            mine = pg
+    return mine, dist.group.WORLD
+
+
+class Engine:
+    def __init__(self, ecfg: EngineConfig, rank: int, world: int, device=None, group=None, log=print):
+        assert world == ecfg.world, (world, ecfg.world)
+        self.ecfg, self.rank, self.world, self.log = ecfg, rank, world, log
+        self.dev = device or rt.device(0)
+        tpg, wg = make_groups(world, ecfg.tp, rank)
+        prog.set_groups(tpg, wg)
+        self._tpg = tpg
+        self.lay = prog.layout_of(ecfg)
+        self.tp_rank = rank % ecfg.tp
+        self.n_groups = ecfg.dp if self.lay.split else 1
+        self.own = rank // ecfg.tp if self.lay.split else 0
+        t0 = time.time()
+        W = load_rank_weights(ecfg, rank, self.dev, log=log)
+        self.cfg = W["cfg"]
+        self.weights = W
+        self.state = StateManager(ecfg, self.cfg, W, self.dev, self.n_groups, self.own)
+        env = {"w.head": prog.tensors_only(W["head"]), "w.final_hc": prog.tensors_only(W["final_hc"])}
+        layers = dict(W["layers"])
+        if "mtp" in W:
+            layers["mtp"] = W["mtp"]
+        for i, lw in layers.items():
+            for k in ("attn_hc", "mlp_hc", "gdn", "qsa", "ple", "pre", "final_hc"):
+                if k in lw:
+                    env[f"w.L{i}.{k}"] = prog.tensors_only(lw[k])
+            m = dict(lw["moe"])
+            m["expert_start"] = torch.tensor([m["expert_start"]], dtype=I64).to(self.dev)
+            env[f"w.L{i}.moe"] = prog.tensors_only(m)
+        env.update(self.state.pools)
+        env["rope_tab"] = qsa_ops.make_rope_table(ecfg.max_pos).to(self.dev)
+        env["tp_rank"] = torch.tensor([self.tp_rank], dtype=I64).to(self.dev)
+        self.static_env = env
+        self.last_layer = f"L{list(W['layers'])[-1]}.out"
+        rsag = self.lay.split and ecfg.tp_collective == "reduce_scatter_all_gather"
+        self.hidden = "hidden.full" if rsag else self.last_layer  # MTP input: target final streams, every row
+        self.mtp_hidden = "Lmtp.full" if rsag else "Lmtp.out"
+        self._stages: dict = {}
+        self._region_cache: dict = {}
+        self._templates: dict = {}
+        slot_pools = {k: v for k, v in self.state.pools.items() if k.startswith(("gdn_", "ple_"))}
+        self._slot_pools = slot_pools
+        self._reset = rt.compile(_reset_slot)
+        self._dbg = rt.compile(_debug_logits)
+        self.sync_every = 24
+        self.timing = None  # when a list, host dispatch time per region is appended
+        self.forwards: list = []  # per-forward records of the current step (for the serving timeline)
+        self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
+        self.launches = 0  # NEFF executions launched by this rank (profiled-window attribution)
+        self._hold: list = []  # CPU sources of in-flight host->device copies
+        self._dump: list = []
+        self.weight_bytes = _weight_bytes(W)
+        self.pool_bytes = self.state.pool_bytes()
+        log(f"[rank {rank}] engine ready ({time.time() - t0:.0f}s): layout {ecfg.layout()} granularity "
+            f"{ecfg.granularity} weights {self.weight_bytes / 2**30:.2f} GiB pools {self.pool_bytes / 2**30:.2f} GiB")
+
+    # ------------------------------------------------------------------ regions
+    def stage_list(self, key):
+        if key not in self._stages:
+            phase, L = key
+            if phase.startswith("mtp"):
+                self._stages[key] = prog.build_mtp_stages(self.ecfg, self.cfg, self.weights, phase)
+            else:
+                self._stages[key] = prog.build_stages(self.ecfg, self.cfg, self.weights, phase, L)
+        return self._stages[key]
+
+    def final_outputs(self, key):
+        if key[0].startswith("mtp"):
+            return ("mtp.next_ids", self.mtp_hidden)
+        return ("next_ids", self.hidden) if "mtp" in self.weights else ("next_ids",)
+
+    def regions(self, key, granularity=None):
+        g = granularity or self.ecfg.granularity
+        ck = (g, key)
+        if ck not in self._region_cache:
+            tmpl = self._templates.setdefault(ck, {})
+            regs = prog.group_regions(self.stage_list(key), g, self.final_outputs(key))
+            self._region_cache[ck] = [prog.compile_region(r, templates=tmpl) for r in regs]
+        return self._region_cache[ck]
+
+    def set_granularity(self, granularity: str):
+        self.ecfg.granularity = granularity
+
+    def run_regions(self, key, inputs: dict) -> dict:
+        if isinstance(key, str):  # slice API: "prefill" / "decode"
+            key = (key, 1)
+        if key[0] in ("prefill", "mtp_prefill") and "moe_live" not in inputs:
+            # every group live (warm-up idle steps, synthetic / calibration inputs, decode_bench): the same shape,
+            # dtype and device as prefill_step's mask, so warm-up compiles the graphs real steps run
+            inputs = inputs | {"moe_live": self._h2d(prog.moe_live_rows(self.lay, [True] * self.n_groups,
+                                                                        inputs["positions"].shape[0]))}
+        env = dict(self.static_env)
+        env.update(inputs)
+        if _SYNC_INPUTS:
+            for t in inputs.values():
+                rt.wait(t)
+        self._keep = inputs  # host->device input copies stay referenced until the next step
+        tl = self.timing
+        t_all = time.perf_counter()
+        n_coll = 0
+        regs = self.regions(key)
+        for k, r in enumerate(regs):
+            t = time.perf_counter() if tl is not None else 0.0
+            outs = r.fn(*[env[n] for n in r.inputs])
+            env.update(zip(r.outputs, outs))
+            n_coll += r.has_collective
+            self.launches += 1
+            if k % self.sync_every == self.sync_every - 1:
+                # NRT caps queued executions at 63 per core ("Execution Queue Full"): when the host runs far
+                # ahead (long prefill regions), block on this output before queueing more.
+                rt.wait(outs)
+            if tl is not None:
+                tl.append((r.name, (time.perf_counter() - t) * 1e3))
+        self._fwd = dict(phase=key[0], L=key[1], n_regions=len(regs), n_coll_regions=n_coll,
+                         launch_ms=(time.perf_counter() - t_all) * 1e3)
+        return env
+
+    def _finish(self, env, out_name, **shape):
+        """Read the step's ids (completes the forward) and record it."""
+        t = time.perf_counter()
+        ids = env[out_name].cpu()
+        if _DEBUG_DUMP and len(self.forwards) < 400:
+            # per-rank dump for cross-rank consistency checks: every TP rank of a group must hold identical streams
+            d = {"phase": self._fwd["phase"], "ids": ids}
+            for k in ("sample", "max_v", "max_i", "all_v", "all_i"):
+                if k in env:
+                    d[k] = env[k].cpu()
+            d["norms"] = {k: float(v.float().norm().cpu()) if v.dtype != torch.bfloat16 else float(v.cpu().float().norm())
+                          for k, v in env.items() if k.endswith(".out") and isinstance(v, torch.Tensor)}
+            self._dump.append(d)
+        rec = dict(self._fwd, **shape)
+        rec["wait_ms"] = (time.perf_counter() - t) * 1e3
+        rec["wall_ms"] = rec["launch_ms"] + rec["wait_ms"]
+        self.forwards.append(rec)
+        return ids
+
+    def _group_ids(self, ids: torch.Tensor) -> list[list[int]]:
+        """next ids -> per group list. split: [world, N] (group g = row g*tp); otherwise [N]."""
+        if self.lay.split:
+            ids = ids.reshape(self.world, -1)
+            return [ids[g * self.ecfg.tp].tolist() for g in range(self.n_groups)]
+        return [ids.reshape(-1).tolist()]
+
+    # ------------------------------------------------------------------ requests
+    def alloc(self, g: int):
+        return self.state.allocs[g]
+
+    def new_request(self, group: int = 0, rid: int | None = None) -> Request:
+        r = self.state.new_request(group, rid)
+        if group == self.own:
+            # Wait for the reset: without it, 48-layer runs intermittently produced wrong tokens for some
+            # requests (~25% of requests, any DP group; never with this wait or with a sync before the next step).
+            # Most likely the slot-index input of this async launch was freed and reused before the NEFF read it,
+            # so the zeroing wrote at a garbage index (logs/engine/full_test_same*.log).
+            self._reset_in = self._h2d(torch.tensor(r.slots, dtype=I64))
+            out = self._reset(self._slot_pools, self._reset_in)
+            if _SYNC_RESET:
+                rt.wait(out)
+            self.launches += 1
+        return r
+
+    def release(self, r):
+        self.state.release(r)
+
+    # ------------------------------------------------------------------ inputs
+    def _prefill_inputs(self, item, T: int, C: int, mtp_ids=None) -> dict:
+        d, cfg = self.dev, self.cfg
+        if item is None:  # idle DP group: a padded chunk that writes nothing
+            r, chunk, start = None, [], 0
+            slot, bt, ctx = 0, [qsa_ops.NULL_BLOCK] * (C // qsa_ops.BLOCK_SIZE), [cfg.eos_token_id] * 2
+        else:
+            r, chunk = item[0], item[1]
+            start = r.seq_len
+            slot, bt, ctx = r.slot, self.state.allocs[r.group].block_table(r, C), r.ngram_ctx
+        n = len(chunk)
+        toks = list(mtp_ids if mtp_ids is not None else chunk)
+        inp = {
+            "positions": self._h2d(torch.arange(start, start + T, dtype=I64)),
+            "seq_end": self._h2d(torch.tensor([start + n], dtype=I64)),
+            "block_table": self._h2d(torch.tensor(bt, dtype=I32)),
+            "last_row": self._h2d(torch.tensor([max(n - 1, 0)], dtype=I64)),
+        }
+        ids = self._h2d(torch.tensor(toks + [self.ecfg.pad_token] * (T - len(toks)), dtype=I32))
+        if mtp_ids is not None:
+            inp["mtp.ids"] = ids
+        else:
+            inp.update(ids=ids, n_valid=self._h2d(torch.tensor([n], dtype=I64)),
+                       slot=self._h2d(torch.tensor([slot], dtype=I64)),
+                       ngram_ctx=self._h2d(torch.tensor([ctx], dtype=I32)))
+        return inp
+
+    def _decode_inputs(self, rows, B: int, L: int, C: int) -> dict:
+        """rows: list of (req, tokens[L]) for this rank's group; padded to B requests."""
+        d, cfg = self.dev, self.cfg
+        k = cfg.ngram_size - 1
+        eos = cfg.eos_token_id
+        maxb = C // qsa_ops.BLOCK_SIZE
+        ids, pos, bts, ctxs, slots, outs = [], [], [], [], [], []
+        for r, toks in rows:
+            bt = self.state.allocs[r.group].block_table(r, C)
+            slots.append(r.slot)
+            outs.append(list(r.slots[:L]) if L > 1 else [r.slot])
+            for j, t in enumerate(toks):
+                ids.append(t)
+                pos.append(r.seq_len + j)
+                bts.append(bt)
+                ctxs.append((r.ngram_ctx + list(toks[:j]))[-k:])
+        for _ in range(B - len(rows)):
+            slots.append(0)
+            outs.append([0] * L)
+            for _ in range(L):
+                ids.append(self.ecfg.pad_token)
+                pos.append(0)
+                bts.append([qsa_ops.NULL_BLOCK] * maxb)
+                ctxs.append([eos] * k)
+        return {
+            "ids": self._h2d(torch.tensor(ids, dtype=I32)),
+            "positions": self._h2d(torch.tensor(pos, dtype=I64)),
+            "slots": self._h2d(torch.tensor(slots, dtype=I64)),
+            "out_slots": self._h2d(torch.tensor(outs, dtype=I64).reshape(B, L)),
+            "block_tables": self._h2d(torch.tensor(bts, dtype=I32)),
+            "ngram_ctx": self._h2d(torch.tensor(ctxs, dtype=I32)),
+        }
+
+    def _mtp_decode_inputs(self, rows, R: int, C: int, hsrc) -> dict:
+        """rows: list of (req, position, token, hidden row) for this rank's group; padded to R rows."""
+        d = self.dev
+        maxb = C // qsa_ops.BLOCK_SIZE
+        ids, pos, bts, hr = [], [], [], []
+        for r, p, t, h in rows:
+            ids.append(t)
+            pos.append(p)
+            bts.append(self.state.allocs[r.group].block_table(r, C))
+            hr.append(h)
+        for _ in range(R - len(rows)):
+            ids.append(self.ecfg.pad_token)
+            pos.append(0)
+            bts.append([qsa_ops.NULL_BLOCK] * maxb)
+            hr.append(0)
+        return {"mtp.ids": self._h2d(torch.tensor(ids, dtype=I32)), "positions": self._h2d(torch.tensor(pos, dtype=I64)),
+                "block_tables": self._h2d(torch.tensor(bts, dtype=I32)), "mtp.hrows": self._h2d(torch.tensor(hr, dtype=I64)),
+                "mtp.hsrc": hsrc}
+
+    def _h2d(self, t: torch.Tensor) -> torch.Tensor:
+        """Host -> device input copy whose CPU source stays referenced until the next step starts. The copy is
+        asynchronous: a freed (and reused) source buffer gave intermittently wrong inputs (wrong tokens for ~1 in 8
+        requests, never with a host sync after building the inputs)."""
+        self._hold.append(t)
+        return t.to(self.dev)
+
+    def _ctx_bucket(self, n: int) -> int:
+        return pick_bucket(self.ecfg.context_buckets, n)
+
+    # ------------------------------------------------------------------ steps
+    def prefill_step(self, items, follow=None, T: int | None = None, C: int | None = None, trace: bool = False):
+        """items: per DP group None | (req, chunk tokens). follow: per group the token after the chunk when the
+        prompt continues (non-final chunk), else None (the target's output is used). Returns (next ids per group,
+        MTP drafts per group | None). Final chunks (follow None) set req.next_tok / req.drafts."""
+        assert len(items) == self.n_groups
+        self._hold = []  # the previous step's outputs were read: its input copies are complete
+        follow = follow or [None] * self.n_groups
+        lens = [len(it[1]) for it in items if it is not None]
+        T = T or pick_bucket(self.ecfg.prefill_buckets, max(lens))
+        C = C or self._ctx_bucket(max(it[0].seq_len + len(it[1]) for it in items if it is not None))
+        for it in items:
+            if it is not None:
+                self.state.allocs[it[0].group].ensure_blocks(it[0], it[0].seq_len + len(it[1]))
+        own = items[self.own]
+        # MoE row mask (host-built from items, identical on every rank): idle groups' rows get no routed experts
+        live = self._h2d(prog.moe_live_rows(self.lay, [it is not None for it in items], T))
+        env = self.run_regions(("prefill", 1), self._prefill_inputs(own, T, C) | {"moe_live": live})
+        nxt = [v[0] if it is not None else None
+               for v, it in zip(self._group_ids(self._finish(env, "next_ids", T=T, C=C, B=1, rows=T)), items)]
+        drafts = None
+        if self.ecfg.mtp:
+            mtp_toks = [None if it is None else list(it[1][1:]) + [follow[g] if follow[g] is not None else nxt[g]]
+                        for g, it in enumerate(items)]
+            menv = self.run_regions(("mtp_prefill", 1),
+                                    self._prefill_inputs(own, T, C, mtp_ids=mtp_toks[self.own] or []) |
+                                    {"mtp.hsrc": env[self.hidden], "moe_live": live})
+            d1 = [v[0] if it is not None else None
+                  for v, it in zip(self._group_ids(self._finish(menv, "mtp.next_ids", T=T, C=C, B=1, rows=T)),
+                                   items)]
+            drafts = [[x] if x is not None else None for x in d1]
+        trace_out = None
+        if trace and own is not None:
+            trace_out = self._trace(env, torch.arange(len(own[1]), dtype=I64).to(self.dev), len(own[1]))
+        for g, it in enumerate(items):
+            if it is None:
+                continue
+            r, chunk = it
+            self.state.allocs[r.group].advance(r, list(chunk))
+            if follow[g] is None:
+                r.next_tok = nxt[g]
+                if drafts is not None:
+                    r.drafts = drafts[g]
+        if drafts is not None and self.ecfg.mtp_k > 1:
+            fin = [it[0] if (it is not None and follow[g] is None) else None for g, it in enumerate(items)]
+            if any(f is not None for f in fin):
+                own_r = fin[self.own]
+                self._more_drafts([[f] if f is not None else [] for f in fin], menv[self.mtp_hidden],
+                                  [[len(own[1]) - 1]] if own_r is not None else [[]], C)
+        if trace:
+            return nxt, drafts, trace_out
+        return nxt, drafts
+
+    def _more_drafts(self, groups_reqs, hsrc, hrows_own, C):
+        """Drafts d2..dk for requests whose r.drafts == [d1]: k-1 single-row MTP steps (position = seq_len + i - 2
+        for draft i; hidden = previous MTP streams of the request's row)."""
+        R = pick_bucket(self.ecfg.decode_buckets, max(1, max(len(x) for x in groups_reqs)))
+        hr = hrows_own[0] if hrows_own else []
+        for i in range(2, self.ecfg.mtp_k + 1):
+            rows = [(r, r.seq_len + i - 2, r.drafts[-1], h) for r, h in zip(groups_reqs[self.own], hr)]
+            menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(rows, R, C, hsrc))
+            ids = self._group_ids(self._finish(menv, "mtp.next_ids", B=R, rows=R, C=C))
+            for g, reqs in enumerate(groups_reqs):
+                for b, r in enumerate(reqs):
+                    r.drafts.append(ids[g][b])
+            hsrc = menv[self.mtp_hidden]
+            hr = list(range(len(groups_reqs[self.own])))
+
+    def decode_step(self, batches, B: int | None = None, C: int | None = None, trace: bool = False):
+        """batches: per DP group a list of requests (each with next_tok, and drafts when mtp_k > 0).
+        Returns per group, per request the emitted tokens (1 .. k+1)."""
+        assert len(batches) == self.n_groups
+        self._hold = []
+        k = self.ecfg.mtp_k
+        L = k + 1
+        nmax = max(len(b) for b in batches)
+        B = B or pick_bucket(self.ecfg.decode_buckets, nmax)
+        C = C or self._ctx_bucket(max(r.seq_len + L for b in batches for r in b))
+        for b in batches:
+            for r in b:
+                self.state.allocs[r.group].ensure_blocks(r, r.seq_len + L)
+                assert len(r.drafts) == k, (r.rid, r.drafts, k)
+        rows = [(r, [r.next_tok] + list(r.drafts)) for r in batches[self.own]]
+        env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C))
+        ids = self._group_ids(self._finish(env, "next_ids", B=B, rows=B * L, C=C))
+        out, acc = [], []
+        for g, reqs in enumerate(batches):
+            og, ag = [], []
+            for b, r in enumerate(reqs):
+                y = ids[g][b * L : (b + 1) * L]
+                j = 0
+                while j < k and r.drafts[j] == y[j]:
+                    j += 1
+                ag.append(j)
+                og.append(y[: j + 1])
+                r.n_drafted = getattr(r, "n_drafted", 0) + k
+                r.n_accepted = getattr(r, "n_accepted", 0) + j
+                self.stats["drafted"] += k
+                self.stats["accepted"] += j
+                self.stats["verify_rows"] += 1
+            out.append(og)
+            acc.append(ag)
+        trace_out = None
+        if trace:
+            rws = torch.arange(len(rows) * L, dtype=I64).to(self.dev)
+            trace_out = self._trace(env, rws, len(rows) * L)
+        # state update: processed = [next_tok, d1..dj]; pending = y_j; current slot = slots[j]
+        old = {}
+        for g, reqs in enumerate(batches):
+            for b, r in enumerate(reqs):
+                j = acc[g][b]
+                old[r.rid] = r.seq_len
+                self.state.allocs[r.group].advance(r, [r.next_tok] + list(r.drafts[:j]))
+                if L > 1:
+                    r.slot = r.slots[j]
+                r.next_tok = out[g][b][-1]
+                r.drafts = []
+        if k > 0:
+            mine = batches[self.own]
+            mrows = []
+            for b, r in enumerate(mine):
+                y = ids[self.own][b * L : (b + 1) * L]
+                for jj in range(L):
+                    mrows.append((r, old[r.rid] + jj, y[jj], b * L + jj))
+            menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(mrows, B * L, C, env[self.hidden]))
+            mids = self._group_ids(self._finish(menv, "mtp.next_ids", B=B, rows=B * L, C=C))
+            for g, reqs in enumerate(batches):
+                for b, r in enumerate(reqs):
+                    r.drafts = [mids[g][b * L + acc[g][b]]]
+            if k > 1:
+                self._more_drafts(batches, menv[self.mtp_hidden],
+                                  [[b * L + acc[self.own][b] for b in range(len(mine))]], C)
+        if trace:
+            return out, trace_out
+        return out
+
+    # ------------------------------------------------------------------ warm-up (compile every region once)
+    def warmup(self, shapes, log=None, compile_only: bool = False):
+        """shapes: list of (phase, n, C[, L]) with phase "prefill" (n = T) or "decode" (n = B). Runs idle-group
+        steps (all rows padded, nothing written), which compiles every region of the step (and its MTP regions).
+        compile_only: trace + compile in parallel without executing (native_precompile; flaky in big processes,
+        failures are logged and the shape compiles on its first real call instead)."""
+        import contextlib
+
+        from .launch import precompile_scope
+
+        log = log or self.log
+        wait = (lambda t: None) if compile_only else rt.wait
+        for sh in shapes:
+            phase, n, C = sh[:3]
+            L = sh[3] if len(sh) > 3 else (self.ecfg.mtp_k + 1)
+            t0 = time.time()
+            scope = precompile_scope() if compile_only else contextlib.nullcontext()
+            try:
+                with scope:
+                    if phase == "prefill":
+                        env = self.run_regions(("prefill", 1), self._prefill_inputs(None, n, C))
+                        wait(env["next_ids"])
+                        if self.ecfg.mtp:
+                            menv = self.run_regions(("mtp_prefill", 1), self._prefill_inputs(None, n, C, mtp_ids=[])
+                                                    | {"mtp.hsrc": env[self.hidden]})
+                            wait(menv["mtp.next_ids"])
+                            src = menv[self.mtp_hidden]
+                            for _ in range(self.ecfg.mtp_k - 1):  # first drafts d2..dk after a final chunk
+                                R = self.ecfg.decode_buckets[0]
+                                e2 = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs([], R, C, src))
+                                wait(e2["mtp.next_ids"])
+                                src = e2[self.mtp_hidden]
+                    else:
+                        env = self.run_regions(("decode", L), self._decode_inputs([], n, L, C))
+                        wait(env["next_ids"])
+                        if self.ecfg.mtp and L > 1:
+                            menv = self.run_regions(("mtp_decode", 1),
+                                                    self._mtp_decode_inputs([], n * L, C, env[self.hidden]))
+                            wait(menv["mtp.next_ids"])
+                            if self.ecfg.mtp_k > 1:
+                                e2 = self.run_regions(("mtp_decode", 1),
+                                                      self._mtp_decode_inputs([], n, C, menv[self.mtp_hidden]))
+                                wait(e2["mtp.next_ids"])
+                                e3 = self.run_regions(("mtp_decode", 1),
+                                                      self._mtp_decode_inputs([], n, C, e2[self.mtp_hidden]))
+                                wait(e3["mtp.next_ids"])
+                msg = "ok"
+            except RuntimeError as e:
+                msg = f"FAILED ({str(e)[:120]})"
+            log(f"[rank {self.rank}] warm{'(compile-only)' if compile_only else ''} {phase} n={n} C={C} L={L} "
+                f"{msg} ({time.time() - t0:.0f}s)")
+        self.forwards.clear()
+
+    # ------------------------------------------------------------------ slice API (single group, no MTP)
+    def prefill(self, r, tokens: list[int], chunk: int | None = None, trace: bool = False):
+        chunk = chunk or max(self.ecfg.prefill_buckets)
+        out, traces = None, []
+        for s in range(0, len(tokens), chunk):
+            part = tokens[s : s + chunk]
+            fol = tokens[s + chunk] if s + chunk < len(tokens) else None
+            res = self.prefill_step([(r, part)], follow=[fol], trace=trace)
+            if trace:
+                traces.append(res[2])
+            out = res[0]
+        return (out, traces) if trace else out
+
+    def decode(self, reqs, tokens, trace: bool = False):
+        for r, t in zip(reqs, tokens):
+            r.next_tok = t
+        res = self.decode_step([list(reqs)], trace=trace)
+        out = [o[0] for o in (res[0] if trace else res)[0]]
+        return (out, res[1]) if trace else out
+
+    def synthetic_inputs(self, phase: str, n: int, C: int, n_real: int | None = None, start: int | None = None):
+        """Calibration inputs for a step of bucket n (T or B) at context bucket C, without touching request state
+        (single group). prefill: one chunk at `start` (default C - n) over borrowed free blocks; decode: n_real
+        requests at position C-1 sharing one block table."""
+        n_real = n if n_real is None else n_real
+        free = self.state.free_blocks
+        maxb = C // 32
+        if len(free) < maxb:
+            raise ValueError(f"need {maxb} free blocks, have {len(free)}")
+        fake = Request(-1, 0, ngram_ctx=[self.cfg.eos_token_id] * (self.cfg.ngram_size - 1), slots=[0])
+        fake.group = self.own
+        fake.blocks = list(free[:maxb])  # borrowed, not removed from the free list
+        if phase == "prefill":
+            fake.seq_len = C - n if start is None else start
+            return self._prefill_inputs((fake, [1] * n_real), n, C)
+        fake.seq_len = C - 1
+        return self._decode_inputs([(fake, [1])] * n_real, n, 1, C)
+
+    def precompile(self, shapes, log=None):
+        """Compile-only (native_precompile) of slice step shapes; flaky (posix_spawn), prefer warmup()."""
+        from .launch import precompile_scope
+
+        for phase, n, C in shapes:
+            try:
+                with precompile_scope():
+                    self.run_regions(phase, self.synthetic_inputs(phase, n, C))
+            except RuntimeError as e:
+                (log or self.log)(f"[rank {self.rank}] precompile FAILED ({str(e)[:80]})")
+
+    def _trace(self, env, rows, n_rows: int) -> dict:
+        """Per-layer HC streams (first n_rows rows) and this rank's local logits at `rows`. Under sequence
+        parallelism the token-sharded streams are gathered over the TP group (gloo, CPU) first."""
+        import torch.distributed as dist
+
+        def full(t):
+            t = t.cpu()
+            if t.shape[0] * self.ecfg.tp == env["positions"].shape[0] and self.hidden == "hidden.full" or (
+                    self.lay.split and self.ecfg.tp_collective == "reduce_scatter_all_gather"
+                    and t.shape[0] * self.ecfg.tp == env["positions"].shape[0]):
+                parts = [torch.empty_like(t) for _ in range(self.ecfg.tp)]
+                dist.all_gather(parts, t.contiguous(), group=self._tpg)
+                t = torch.cat(parts)
+            return t
+
+        tr = {}
+        for i in self.ecfg.layers:
+            if f"L{i}.out" in env:
+                tr[f"layers.{i}.out"] = full(env[f"L{i}.out"])[:n_rows].float()
+        tr["embed"] = full(env["s.embed"])[:n_rows].float() if "s.embed" in env else None
+        last = full(env[self.last_layer]).to(torch.bfloat16).to(self.dev)
+        lg = self._dbg(last, self.static_env["w.final_hc"], self.static_env["w.head"], rows,
+                       self.cfg.rms_norm_eps, self.cfg.hc_count)
+        tr["logits_local"] = lg.cpu()
+        return tr
+
+
+def _weight_bytes(W) -> int:
+    n = 0
+
+    def walk(x):
+        nonlocal n
+        if isinstance(x, torch.Tensor):
+            n += x.numel() * x.element_size()
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+
+    walk({k: v for k, v in W.items() if k != "cfg"})
+    return n

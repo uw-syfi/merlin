@@ -1,0 +1,70 @@
+[
+  {
+    "project": "serving/haru_4b",
+    "workload": "duplex-c1-1core-4k",
+    "hardware": "trn2.3xlarge (1/4 LNC2 core, 24 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/haru-4b-trn2",
+    "run_id": "trn2-nki-full-c1",
+    "primary_metric": "step_p50_ms",
+    "primary_value": 38.1,
+    "valid": true,
+    "accuracy_gate": "pass",
+    "notes": "C=1 full-duplex with NKI GDN + NKI GQA + NKI Codec (LM 28.99ms + enc 4.51ms + dec 4.63ms; 3.50x faster than 133.3ms budget; h_cos 0.9997-1.0000)",
+    "metrics": {
+      "lm_and_head_p50_ms": 28.99,
+      "codec_encode_p50_ms": 4.51,
+      "codec_decode_p50_ms": 4.63,
+      "total_step_p50_ms": 38.12,
+      "tensors_gib": 9.997,
+      "max_seq": 4096
+    }
+  },
+  {
+    "project": "serving/haru_4b",
+    "workload": "duplex-realtime-4core-4k",
+    "hardware": "trn2.3xlarge (1x Trn2 chip / 4 LNC2, 96 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/haru-4b-trn2",
+    "run_id": "trn2-nki-full-dp4-c192",
+    "primary_metric": "realtime_sessions",
+    "primary_value": 192.0,
+    "valid": true,
+    "accuracy_gate": "pass",
+    "notes": "NKI GDN + NKI GQA + NKI Codec: DP4 combined C=192 (4x48) RT @ 130.3ms (1476.4 fps, zero pipeline latency, 6x baseline DP4); Pipe 3xLM+1xCodec C=192 RT @ 128.3ms (1496.7 fps); DP4 LM-only C=320 RT @ 128.9ms (2542.7 fps)",
+    "metrics": {
+      "dp4_combined_c192_p50_ms": 130.34,
+      "dp4_combined_c192_p90_ms": 131.11,
+      "dp4_combined_c192_fps": 1476.37,
+      "pipe3x1_c192_lm_p50_ms": 107.7,
+      "pipe3x1_c192_codec_p50_ms": 128.28,
+      "pipe3x1_c192_fps": 1496.73,
+      "dp4_lm_only_c320_p50_ms": 128.88,
+      "dp4_lm_only_c320_fps": 2542.74,
+      "max_seq": 4096
+    }
+  },
+  {
+    "project": "serving/haru_4b",
+    "workload": "duplex-max-hbm-4core-4k",
+    "hardware": "trn2.3xlarge (1x Trn2 chip / 4 LNC2, 96 GiB HBM)",
+    "date": "2026-12-07",
+    "commit": "feat/haru-4b-trn2",
+    "run_id": "trn2-nki-full-dp4-oom",
+    "primary_metric": "max_sessions_before_oom",
+    "primary_value": 256.0,
+    "valid": true,
+    "accuracy_gate": "pass",
+    "notes": "DP4 combined max C=256 (64/core @ 166.2ms, 1544.9 fps, 1.73x faster vs OptCodec, OOM @ 288); DP4 LM-only max C=320 (80/core @ 128.9ms REAL-TIME, KV OOM @ 352)",
+    "metrics": {
+      "dp4_combined_max_c": 256,
+      "dp4_combined_oom_c": 288,
+      "dp4_combined_c256_p50_ms": 166.19,
+      "dp4_combined_c256_fps": 1544.87,
+      "dp4_lm_only_max_c": 320,
+      "dp4_lm_only_oom_c": 352,
+      "dp4_lm_only_c320_p50_ms": 128.88,
+      "max_seq": 4096
+    }
+  }
+]

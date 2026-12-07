@@ -2,6 +2,7 @@
 matches the launch shapes NeuronOps.begin builds, duplicates are folded, and run_warmup drives an engine (CPU eager
 regions: no compile, checks the control flow and the report)."""
 
+import pytest
 import torch
 
 from merlin.serving.ergo.neuron.engine import warmup as WU
@@ -214,3 +215,69 @@ def test_headroom_probe_picks_largest_transients():
         class ops:
             dev = "cpu"
     assert WU.headroom_probe(E, cs, 2, 40, 24, 2) == {"skipped": True}
+
+
+def test_gated_split_plan_stays_within_one_requests_capacity(monkeypatch):
+    """engine2, j679: with FLAT_PAGES=512 the plan's 512 split-chunk case sat at 786,432 tokens, past the
+    3600-page C32 capacity (~741k): every rank's make_batch failed check_page. Every gated plan case must fit, and the
+    largest split chunk bucket is still warmed (at the capacity)."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    for fp in (256, 512, 64):
+        monkeypatch.setattr(CPA, "FLAT_PAGES", fp)
+        sm = StripeMap(4, 3599, 2, 262144 // 128, 3131)  # v1cpsg8-c32 at 3600 pages
+        cap = (sm.j0 + (sm.P - sm.R) * sm.ns) * 128
+        ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options={"cp_fixed_pages": 2048, "moe_prefill": "nki2"})
+        ops.shape_key = NeuronOps.shape_key.__get__(ops)
+        ops.shape_parts = NeuronOps.shape_parts.__get__(ops)
+        prof = replace(S.PROFILES["STUB"], global_pages=3599, local_pages=127, prefill_chunk=1024, max_decode_rows=8,
+                       max_context=1048576, sp_prefill=True)
+        cases, summ = WU.plan(prof, ops=ops, groups=4)
+        assert max(c["ctx"] for c in cases) <= cap, (fp, max(c["ctx"] for c in cases), cap)
+        for c in cases:
+            if c["ctx"] > 262144:
+                for s_ in WU.make_batch(c, 1, 4, 3600, 128, cp=8, smap=sm).seqs:
+                    for j, G in enumerate(s_.gpages):
+                        sm.check_page(j, G)
+        spl_c = {p[3] for c in cases for p in ops.shape_parts(c) if p[0] == "cpcs"}
+        want = min(fp, 512)  # (split pages per rank <= 468: the 512 bucket is the largest reachable)
+        assert want in spl_c, (fp, sorted(spl_c))
+
+
+@pytest.mark.parametrize("gp", [3600, 3900])
+def test_served_c32_plan_builds_every_batch(gp):
+    """Standing check (j679/j696): the served C32 profile's warm-up plan at its page counts never plans past one
+    request's KV capacity, covers every SP step context up to capacity, and every planned case's make_batch passes
+    StripeMap.check_page."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.runner import _warmup_max_ctx
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    sm = StripeMap(4, gp - 1, 2, 262144 // 128, 3131)  # v1cpsg8-c32
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options={"cp_fixed_pages": 2048, "moe_prefill": "nki2"})
+    ops.shape_key = NeuronOps.shape_key.__get__(ops)
+    ops.shape_parts = NeuronOps.shape_parts.__get__(ops)
+    for m in ("warmup_ctx_cp", "warmup_ctx"):
+        setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
+    prof = replace(S.PROFILES["C32"], global_pages=gp)
+    cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+    cap = WU.kv_capacity(ops)
+    have = {repr(x) for c in cases for x in ops.shape_parts(c)}
+    miss = [cx for cx in range(8192, cap, 4096)
+            if not {repr(x) for x in ops.shape_parts(WU.case("sp_prefill", 1, 1024, cx))} <= have]
+    assert not miss, (gp, miss[:5], len(miss))
+    assert cap == (2048 + (gp - 1 - 3131) * 8) * 128 and not summ["capped"]
+    assert max(c["ctx"] for c in cases) <= cap, (gp, max(c["ctx"] for c in cases), cap)
+    for c in cases:
+        for s_ in WU.make_batch(c, 1, 4, gp, prof.local_pages, cp=8, smap=sm).seqs:
+            for j, G in enumerate(s_.gpages):
+                sm.check_page(j, G)
+

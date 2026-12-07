@@ -9,6 +9,8 @@ Request path (BFL ``FluxActionPolicy.predict_from_composite`` for the released D
    compiled for the NeuronCore with ``torch.compile(backend="neuron")``;
 4. DiT: 4 Cosmos-UniPC steps x 2 CFG passes in ONE NKI megakernel call (the MegaBench submission),
    weights resident on the core, noise drawn on the host from the request seed exactly as BFL does;
+   with ``tp`` > 1 the call runs tensor-parallel on cores 0..tp-1 (``tp.DiTGroup``: rank 0 here,
+   ranks 1..tp-1 in worker processes; heads / MLP features split, one all-reduce per block);
 5. host: actions / action_scale are the targets (absolute, unnormalized), gripper flipped back.
 
 Every stage is timed; the device is synchronized at stage boundaries so the split is exact.
@@ -69,7 +71,7 @@ class Timing:
 
 class Engine:
     def __init__(self, *, dit_path: str, vae_path: str, text_dir: str, submission_dir: str = MEGAKERNEL_DIR,
-                 device: str = "neuron:0", text_threads: int | None = None, log=print):
+                 device: str = "neuron:0", text_threads: int | None = None, tp: int = 1, log=print):
         import json
         from types import SimpleNamespace
 
@@ -82,12 +84,20 @@ class Engine:
         with open(os.path.join(submission_dir, "case.json")) as f:
             self.case = SimpleNamespace(**json.load(f))
         assert self.case.id == CASE, self.case.id
-        t0 = time.perf_counter()
-        weights = load_dit(dit_path)
-        self.weights = {k: v.to(device) for k, v in weights.items()}
-        del weights
-        log(f"engine: DiT weights on {device} in {time.perf_counter() - t0:.0f} s "
-            f"({sum(v.numel() * v.element_size() for v in self.weights.values()) / 1e9:.2f} GB)")
+        self.tp, self.group = tp, None
+        if tp > 1:  # before anything else touches the device: the workers join the process group
+            from .tp import DiTGroup
+
+            assert device == "neuron:0", "tensor-parallel DiT: rank 0 is neuron:0"
+            self.group = DiTGroup(dit_path, tp, submission_dir, self.case.params, log=log)
+            self.weights = self.group.weights
+        else:
+            t0 = time.perf_counter()
+            weights = load_dit(dit_path)
+            self.weights = {k: v.to(device) for k, v in weights.items()}
+            del weights
+            log(f"engine: DiT weights on {device} in {time.perf_counter() - t0:.0f} s "
+                f"({sum(v.numel() * v.element_size() for v in self.weights.values()) / 1e9:.2f} GB)")
         t0 = time.perf_counter()
         self.vae = torch.compile(vae_mod.load_encoder(vae_path).to(device), backend="neuron", fullgraph=True)
         log(f"engine: VAE encoder loaded in {time.perf_counter() - t0:.0f} s")
@@ -100,6 +110,8 @@ class Engine:
     # ---------------------------------------------------------------- DiT kernels per text bucket
     def _kernel(self, text_tokens: int, null_tokens: int):
         key = (text_tokens, null_tokens)
+        if self.group is not None:
+            return self.group.kernel(text_tokens, null_tokens)
         if key not in self._kernels:
             import importlib.util
 
@@ -165,3 +177,7 @@ class Engine:
         image = np.zeros((*COMPOSITE_HW, 3), dtype=np.uint8)
         state = np.zeros(ACTION_DIM, dtype=np.float32)
         return [self.infer(image, state, prompt, seed=0)[1] for _ in range(n)]
+
+    def close(self):
+        if self.group is not None:
+            self.group.close()

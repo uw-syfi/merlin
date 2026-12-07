@@ -8,6 +8,7 @@ robot-serving benchmark replayed from real DROID episodes.
 | | |
 |---|---|
 | Request (cached prompt), 1 core, p50 | **2030 ms** (DiT 1917 + VAE 105 + host 8) |
+| Request (cached prompt), 4 cores tensor-parallel (`FLUX3_TP=4`), p50 | **755 ms** (DiT 642 + VAE 105 + host 5) |
 | DiT step alone (MegaBench grade, synthetic weights) | 1748.8 ms (5.60x vs eager PyTorch on the same core) |
 | Accuracy vs BFL reference (FP32 DiT), 3 real DROID observations | actions rel. 0.0032-0.0076 (BFL's own BF16: 0.0027-0.0070), joints <= 0.023 rad |
 | One robot, 15 Hz, BFL default (execute chunk, then infer) | robot moving **50.6 %** of the time |
@@ -50,6 +51,40 @@ engine/engine.py, per request on one logical NeuronCore (24 GB):
    (13.8 GB weights + 7.6 GB private transposed stacks); with the VAE encoder resident the kernel fails to load.
    20 layers: DiT 1917 ms in serving (24 layers: 1907 ms). Most of the gap to the graded 1749 ms is not explained
    by this knob and is still open.
+
+## Tensor parallelism over one chip (`FLUX3_TP=4`)
+
+`FLUX3_TP=4` (or `server.py --tp 4`, with `CORE=0-3`) runs one request's DiT on all four logical cores of the
+chip, in the same single megakernel launch per core. The engine process is rank 0 (host stages, text encoder,
+VAE, DiT rank 0); `engine/tp.py` starts ranks 1-3 as worker processes that keep only their weight slices (heads
+and MLP features split four ways: 4.0 GB per core instead of 14 GB). In every DiT block each rank computes its
+heads and MLP features, then the out-projection partials are summed over the ranks with one NKI SBUF
+all-reduce per 512-token chunk (bf16, overlapped with the next chunk's matmuls) before the gated residual, so
+the token state stays replicated. Everything else (embeddings, adaLN, final layers, CFG, UniPC) runs
+replicated. Default `FLUX3_TP=1` is unchanged.
+
+| trn2.3xlarge | 1 core | TP4 |
+|---|---|---|
+| DiT step, synthetic weights (MegaBench case) | 1748.6 ms | **632.3 ms** (2.77x) |
+| DiT, real weights, in the server (p50) | 1916.6 ms | **641.6 ms** |
+| request, cached prompt, client p50 / p99 (30 after a pass over all 27 captions) | 2030 / 2377 ms | **754.8 / 757.1 ms** |
+| actions rel. error vs BFL FP32 DiT, 3 DROID observations | 0.0032-0.0076 | 0.0032-0.0068 (BFL BF16: 0.0027-0.0070) |
+| MegaBench FP32 oracle band, full case (actions / video rel.) | pass | pass: 0.0075 / 0.0240 (BF16 ref 0.0087 / 0.0258) |
+
+Where the TP4 time goes (fit of steps x joint depth, synthetic weights): a joint layer (both CFG passes) costs
+4.90 ms vs 13.67 ms on one core (2.79x of an ideal 4x), the rest of a step 14.9 vs 36.9 ms, the per-call fixed
+part 23.5 vs 70 ms. The joint-block overhead over an ideal 4x split is the bf16 all-reduce (~50 ms per call;
+113 ms in FP32) and the LayerNorm, which every core still runs on all tokens (~58 ms). Measured dead ends:
+larger all-reduce buffers (slower, or rejected by the runtime above ~24 KiB per partition) and splitting the
+LayerNorm between a core's two programs through HBM (+59 ms).
+
+**Same chip, measured:** vLLM Omni Neuron 0.32.0.0.3.0 (DLC `pytorch-inference-vllm-omni-neuronx`, SDK 2.34) with
+its own one-chip config `flux3_action_base_tp4.yaml` (only the weight paths made local), driven by the same
+`bench.py seq` run (27-caption warm-up, 30 timed requests): **1367.0 ms** client p50 (p90 1368.0), vs **754.8 ms**
+here, 1.81x faster. Its actions vs BFL's FP32 DiT on the 3 parity observations: rel. 0.0035-0.0109 (this stack
+0.0032-0.0068), so both do the same work. vLLM Omni publishes no one-chip number; its 0.394 s is 8 logical cores on 2
+chips (TP4 x CFG2), against which this stack is 1.9x slower on half the cores. Even a perfect 4x split of the single-core kernel would be ~440 ms of DiT + 105 ms VAE, so matching it on
+one chip needs less DiT work (the `gd` / `sd` variants, or lower-precision matmuls), not only better scaling.
 
 ## Results (trn2.3xlarge, real weights, real DROID traces)
 
@@ -97,7 +132,7 @@ stack ran on a `trn2.3xlarge`. Not yet compared on the same node.)
 
 | | vLLM Omni Neuron | this stack |
 |---|---|---|
-| parallelism per request | TP4, TP4 x CP2 (ring attention), TP4 x CFG2, TP8 x CP2 (4-16 cores) | none: 1 core per request, data-parallel replicas |
+| parallelism per request | TP4, TP4 x CP2 (ring attention), TP4 x CFG2, TP8 x CP2 (4-16 cores) | 1 core per request (data-parallel replicas), or TP4 over one chip's 4 cores (`FLUX3_TP=4`) |
 | variants | `base`, `gd`, `sd` | `base` only |
 | text encoder | Qwen3-VL language model on Neuron (NKI), one compiled graph per 80-token bucket | Qwen3-VL on host CPU, cached per caption (337 ms on a cache miss) |
 | DiT | NKI block kernels in compiled graphs | one NKI megakernel launch for all 4 steps x 2 CFG passes |

@@ -33,8 +33,6 @@ M_EMPTY = -1.0e4  # running-max floor of a partial without keys (decode_gather's
 FLAT_PAGES = 256
 BLOCK_SP_C = 0
 FLAT_DQ = False
-# Fuse FP8 page gather + dequant directly into SBUF KV of prefill_cp_flat_fp8_kernel (default 1 = on when FLAT_DQ).
-FLAT_FP8_FUSED = int(os.environ.get("ERGO_CP_FLAT_FP8_FUSED", "1") or 0)
 KV8_STORE = "f8"
 SPL_MERGE = True
 SHARED_S = int(os.environ.get("ERGO_CP_SHARED_S", "0") or 0)
@@ -142,7 +140,9 @@ def _part_shape(seqs: list, part: str, smap, Bt: int, device: bool, fixed_pages:
     # Br in {1, Bt}: a lone row (C1) attends 1 row; any other step attends all Bt (padding rows l = 0). Intermediate
     # powers of two would be one more decode graph each (j2 uc-c32: warm-up NEFFs exhausted HBM, Allocation Failure)
     Br = 1 if (real <= 1 and len(seqs) <= 1) else Bt
-    if spec and Br > 1:  # dspark verify block (docs/perf/dspark.md): its S <= dp pieces, not every padded row
+    flat = DYN_FLAT and (not device or (fixed_pages and CP_DYN))  # (the flat work list will take Br > 1 rows)
+    if spec and Br > 1 and not flat:  # dspark verify block: its S <= dp pieces, not every padded row. On the flat
+        #   work list padding rows add no items, so keep Bt (the warmed shape: shape_key is 1 or Bt, j672 fix).
         Br = min(Bt, pow2_at_least(len(seqs), 1))
     n = pow2_at_least(max(1, max((p for c in per for p, _ in c), default=1)), 128 if device else 4)
     if fixed_pages:  # fixed-shape index (whole-step decode regions: one graph per batch bucket, not per page bucket)
@@ -517,15 +517,7 @@ def _flat_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
 def _use_flat_fp8_fused(q, pages, impl: str, sc) -> bool:
     Tq, _, D = q.shape
     C = pages.shape[0]
-    return (
-        impl != "torch"
-        and sc is not None
-        and FLAT_DQ
-        and bool(FLAT_FP8_FUSED)
-        and D == PAGE
-        and Tq % PAGE == 0
-        and C % 4 == 0
-    )
+    return impl != "torch" and sc is not None and FLAT_DQ and D == PAGE and Tq % PAGE == 0 and C % 4 == 0
 
 
 def _flat_fp8_partials(q, Kp, Vp, pages, bmax, sc):
