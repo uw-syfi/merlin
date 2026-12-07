@@ -14,6 +14,7 @@
 | **Gemma 3 4B (W8 / W4)** | Quantized LLM (INT8 / INT4) | [`merlin/serving/gemma3_4b/`](merlin/serving/gemma3_4b/) | — | Yes ([`w8/`](merlin/serving/gemma3_4b/megakernel/w8/), [`w4/`](merlin/serving/gemma3_4b/megakernel/w4/)) | 1x Trn2 (TP=4) | **9.058 ms** (1.43x) / **6.449 ms** (2.42x) |
 | **CSM-1B** | TTS (BF16) | [`merlin/serving/csm_1b/`](merlin/serving/csm_1b/) | — | Yes ([`megakernel/`](merlin/serving/csm_1b/megakernel/)) | 1 NeuronCore | **26.577 ms** p50 (1.34x vs baseline) |
 | **pi0.5** | VLA (BF16) | [`merlin/serving/pi05/`](merlin/serving/pi05/) | — | Yes ([`megakernel/`](merlin/serving/pi05/megakernel/)) | 1 NeuronCore | **27.074 ms** p50 (1.42x vs baseline) |
+| **FLUX 3 Action (DROID)** | World Action Model (7B DiT, BF16) | [`merlin/serving/flux3_action/`](merlin/serving/flux3_action/) | Yes (OpenPI/RoboLab websocket, VAE + text cache, 1 replica/core) | Yes ([`megakernel/`](merlin/serving/flux3_action/megakernel/)) | 1 NeuronCore / `trn2.3xlarge` | **2.03 s** e2e p50 per action chunk (DiT step 1748.8 ms, 5.60x vs baseline) |
 | **Waypoint-1.5-1B** | World Model (BF16) | [`merlin/serving/waypoint1_5_1b/`](merlin/serving/waypoint1_5_1b/) | — | Yes ([`megakernel/`](merlin/serving/waypoint1_5_1b/megakernel/)) | 1 NeuronCore | **612.899 ms** p50 (0.77x vs baseline) |
 
 ## Design Philosophy: Thin Shared Shell, Self-Contained Stacks
