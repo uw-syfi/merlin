@@ -123,7 +123,7 @@ docker run --rm --device /dev/neuron0 -p 8000:8000 \
     -e QWEN3TTS_WEIGHTS=/models/Qwen3-TTS-12Hz-1.7B-CustomVoice \
     -v /data/neuron-cache:/cache -e VIBESYS_CACHE_DIR=/cache \
     -v "$PWD":/app -w /app \
-    qwen3tts-trn2 python -m merlin.serving.multimodal.qwen3_tts.engine.server --host 0.0.0.0 --port 8000
+    qwen3tts-trn2 python -m merlin.serving.qwen3_tts.engine.server --host 0.0.0.0 --port 8000
 ```
 
 The first start compiles every graph, which can take tens of minutes. The compiled graphs are

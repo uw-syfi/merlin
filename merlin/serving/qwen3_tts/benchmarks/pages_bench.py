@@ -31,14 +31,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from merlin.serving.multimodal.qwen3_tts.engine import server  # noqa: E402
+from merlin.serving.qwen3_tts.engine import server  # noqa: E402
 
 server.setup_env()  # compiler caches under $VIBESYS_CACHE_DIR, cwd in a fresh temp dir
 
 import torch  # noqa: E402
 
-from merlin.serving.multimodal.qwen3_tts.engine.model import BF, PredChain, TalkerIn, TalkerInP, page_inputs  # noqa: E402
-from merlin.serving.multimodal.qwen3_tts.engine.runtime import LM, TALKER_SLOTS  # noqa: E402
+from merlin.serving.qwen3_tts.engine.model import BF, PredChain, TalkerIn, TalkerInP, page_inputs  # noqa: E402
+from merlin.serving.qwen3_tts.engine.runtime import LM, TALKER_SLOTS  # noqa: E402
 
 ITERS = int(os.environ.get("ITERS", "50"))
 S = int(os.environ.get("LR_S", "512"))

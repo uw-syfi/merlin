@@ -21,12 +21,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 T0 = time.time()
-from merlin.serving.multimodal.qwen3_tts.engine import server  # noqa: E402
+from merlin.serving.qwen3_tts.engine import server  # noqa: E402
 
 server.setup_env()  # compile caches under $VIBESYS_CACHE_DIR, cwd in a fresh temp dir
 import torch  # noqa: E402
-from merlin.serving.multimodal.qwen3_tts.engine.codec import CodecWeights, StreamDecoder, to_pcm16  # noqa: E402
-from merlin.serving.multimodal.qwen3_tts.engine.codec_dev import GROUP, DeviceCodec, snr_db  # noqa: E402
+from merlin.serving.qwen3_tts.engine.codec import CodecWeights, StreamDecoder, to_pcm16  # noqa: E402
+from merlin.serving.qwen3_tts.engine.codec_dev import GROUP, DeviceCodec, snr_db  # noqa: E402
 
 COMPILE_LIMIT = float(os.environ.get("CODEC_COMPILE_LIMIT_S", "2400"))
 G = ROOT / "eval/golden"

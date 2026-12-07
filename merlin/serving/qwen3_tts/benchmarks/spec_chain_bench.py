@@ -33,17 +33,17 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("QWEN3TTS_MAX_ADMIT", "64")
 os.environ.setdefault("QWEN3TTS_SHRINK_AFTER", "1000000")
 
-from merlin.serving.multimodal.qwen3_tts.engine import server  # noqa: E402
+from merlin.serving.qwen3_tts.engine import server  # noqa: E402
 
 server.setup_env()  # compiler caches under $VIBESYS_CACHE_DIR, cwd in a fresh temp dir
 
 import torch  # noqa: E402
 
-from merlin.serving.multimodal.qwen3_tts.engine.batch import BatchLM, Job  # noqa: E402
-from merlin.serving.multimodal.qwen3_tts.engine.model import BF  # noqa: E402
-from merlin.serving.multimodal.qwen3_tts.engine.batch import KP  # noqa: E402
-from merlin.serving.multimodal.qwen3_tts.engine.runtime import LM  # noqa: E402
-from merlin.serving.multimodal.qwen3_tts.engine.sampling import NEG, TEMPERATURE, TOP_K, gumbel_noise, gumbel_pick  # noqa: E402
+from merlin.serving.qwen3_tts.engine.batch import BatchLM, Job  # noqa: E402
+from merlin.serving.qwen3_tts.engine.model import BF  # noqa: E402
+from merlin.serving.qwen3_tts.engine.batch import KP  # noqa: E402
+from merlin.serving.qwen3_tts.engine.runtime import LM  # noqa: E402
+from merlin.serving.qwen3_tts.engine.sampling import NEG, TEMPERATURE, TOP_K, gumbel_noise, gumbel_pick  # noqa: E402
 
 STEPS = int(os.environ.get("STEPS", "200"))
 D_STEPS = int(os.environ.get("D_STEPS", "40"))  # steps per (d1) phase

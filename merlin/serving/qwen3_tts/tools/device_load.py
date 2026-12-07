@@ -1,5 +1,5 @@
 """Device load test (needs a Trainium2 instance; run inside the server image): start the server as
-the check and benchmark expect it (`python -m merlin.serving.multimodal.qwen3_tts.engine.server`, all visible NeuronCores), then
+the check and benchmark expect it (`python -m merlin.serving.qwen3_tts.engine.server`, all visible NeuronCores), then
 
 1. /score on the ten golden utterances at once (the check's scoring gate numbers),
 2. a few idle /generate requests one at a time (unloaded TTFA),
@@ -73,9 +73,9 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     env = dict(os.environ)
-    repo_root = str(ROOT.parents[3])
+    repo_root = str(ROOT.parents[2])
     env["PYTHONPATH"] = f"{repo_root}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_root
-    srv = subprocess.Popen([sys.executable, "-m", "merlin.serving.multimodal.qwen3_tts.engine.server", "--host", "127.0.0.1", "--port", str(a.port)], cwd=ROOT, env=env)
+    srv = subprocess.Popen([sys.executable, "-m", "merlin.serving.qwen3_tts.engine.server", "--host", "127.0.0.1", "--port", str(a.port)], cwd=ROOT, env=env)
     fails = []
     try:
         while True:

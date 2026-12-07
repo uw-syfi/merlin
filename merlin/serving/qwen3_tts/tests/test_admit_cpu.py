@@ -10,8 +10,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from merlin.serving.multimodal.qwen3_tts.engine.admit import AdmissionGate, DeadlineGate  # noqa: E402
-import merlin.serving.multimodal.qwen3_tts.engine.codec_dev as CD  # noqa: E402
+from merlin.serving.qwen3_tts.engine.admit import AdmissionGate, DeadlineGate  # noqa: E402
+import merlin.serving.qwen3_tts.engine.codec_dev as CD  # noqa: E402
 
 
 class Clock:

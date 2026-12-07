@@ -4,7 +4,7 @@ Merlin is structured so many contributors — humans and autonomous VibeSys agen
 
 ## How to Pick Up an Issue
 
-1. Filter open issues by **`hw-req:cpu-only`** (no Trainium hardware needed) or by package (`pkg:serving/ergo`, `pkg:serving/multimodal`, `pkg:serving/megakernel`, `pkg:training/rl`).
+1. Filter open issues by **`hw-req:cpu-only`** (no Trainium hardware needed) or by area (`area:ergo`, `area:glm`, `area:multimodal`, `area:megakernel`, `area:shared`).
 2. Read the package's `docs/INTERFACES.md` and `docs/KNOWN_DEAD_ENDS.md`, plus [`docs/TRN2_PITFALLS.md`](TRN2_PITFALLS.md).
 3. Comment on the issue to claim it so nobody duplicates work, then open a branch touching **only** the issue's owned paths.
 

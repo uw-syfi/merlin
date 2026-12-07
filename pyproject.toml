@@ -22,7 +22,7 @@ ergo = [
     "safetensors>=0.4",
     "tokenizers>=0.19",
 ]
-multimodal = [
+qwen3_tts = [
     "aiohttp>=3.9",
     "fastapi>=0.110",
     "numpy>=1.24",

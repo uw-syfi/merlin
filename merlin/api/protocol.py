@@ -1,6 +1,6 @@
 """Model-agnostic serving backend protocol for `merlin.serving.*`.
 
-Each serving stack (`merlin/serving/ergo`, `merlin/serving/multimodal`, etc.) owns its own
+Each serving stack (`merlin/serving/ergo`, `merlin/serving/glm5_flash`, `merlin/serving/qwen3_tts`, etc.) owns its own
 NKI kernels, KV cache, scheduler, and simulator. Implementing this thin contract lets shared
 benchmarks, health checks, and RL rollout clients talk to any stack uniformly.
 """

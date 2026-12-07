@@ -13,8 +13,8 @@ from pathlib import Path
 import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import merlin.serving.multimodal.qwen3_tts.engine.runtime as R
-from merlin.serving.multimodal.qwen3_tts.engine.runtime import LM, PREFILL_LEN
+import merlin.serving.qwen3_tts.engine.runtime as R
+from merlin.serving.qwen3_tts.engine.runtime import LM, PREFILL_LEN
 
 W = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("QWEN3TTS_WEIGHTS", "/models/Qwen3-TTS-12Hz-1.7B-CustomVoice")
 torch.set_num_threads(8)

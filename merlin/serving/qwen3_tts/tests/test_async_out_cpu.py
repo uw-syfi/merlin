@@ -16,8 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from merlin.serving.multimodal.qwen3_tts.engine import codec_dev
-from merlin.serving.multimodal.qwen3_tts.engine.codec_dev import CodecService, CodecStream
+from merlin.serving.qwen3_tts.engine import codec_dev
+from merlin.serving.qwen3_tts.engine.codec_dev import CodecService, CodecStream
 
 
 class FakeSvc:
@@ -201,7 +201,7 @@ def test_closed_loop_ignored():
 
 
 def test_server_binds_only_async_on_loop():
-    from merlin.serving.multimodal.qwen3_tts.engine import server
+    from merlin.serving.qwen3_tts.engine import server
 
     class R:
         def __init__(self):

@@ -16,8 +16,8 @@ on:
         type: choice
         options:
           - serving/ergo
-          - serving/multimodal
-          - serving/megakernel
+          - serving/glm5_flash
+          - serving/qwen3_tts
           - training/rl
       gate:
         description: "Device gate profile"

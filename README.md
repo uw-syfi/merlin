@@ -8,7 +8,7 @@
 |---|---|---|---|---|---|---|
 | **Amazon Ergo** | LLM (1.1T / 55B MoE, FP8) | [`merlin/serving/ergo/`](merlin/serving/ergo/) | Yes (CP4, FP8 KV, DSPARK) | — | `trn2.48xlarge` | **489.9 tok/s/chip** (C32), **35.1 tok/s** P90 (C1) |
 | **GLM-5.3-Flash** | LLM (MoE + KDA + DSA, FP8) | [`merlin/serving/glm5_flash/`](merlin/serving/glm5_flash/) | Yes (CP8 1M, MTP, Host KV) | — | `trn2.48xlarge` | **456.1 tok/s/chip** (8k1k C64), AgentX C32/C1 |
-| **Qwen3-TTS 1.7B** | Streaming TTS | [`merlin/serving/multimodal/qwen3_tts/`](merlin/serving/multimodal/qwen3_tts/) | Yes (3 LM + 1 NKI Codec) | — | 1x Trn2 (`trn2.3xlarge`) | **26.54 req/s** VoxServe goodput |
+| **Qwen3-TTS 1.7B** | Streaming TTS | [`merlin/serving/qwen3_tts/`](merlin/serving/qwen3_tts/) | Yes (3 LM + 1 NKI Codec) | — | 1x Trn2 (`trn2.3xlarge`) | **26.54 req/s** VoxServe goodput |
 | **Qwen3-0.6B** | Dense LLM (BF16) | [`merlin/serving/qwen3_0_6b/`](merlin/serving/qwen3_0_6b/) | — | Yes ([`megakernel/`](merlin/serving/qwen3_0_6b/megakernel/)) | 1x Trn2 (TP=4) | **2.970 ms** p50 (1.54x vs baseline) |
 | **Qwen3-30B-A3B** | MoE LLM (BF16) | [`merlin/serving/qwen3_30b_a3b/`](merlin/serving/qwen3_30b_a3b/) | — | Yes ([`megakernel/`](merlin/serving/qwen3_30b_a3b/megakernel/)) | 1x Trn2 (TP=4) | **16.183 ms** p50 (2.03x vs baseline) |
 | **Gemma 3 4B (W8 / W4)** | Quantized LLM (INT8 / INT4) | [`merlin/serving/gemma3_4b/`](merlin/serving/gemma3_4b/) | — | Yes ([`w8/`](merlin/serving/gemma3_4b/megakernel/w8/), [`w4/`](merlin/serving/gemma3_4b/megakernel/w4/)) | 1x Trn2 (TP=4) | **9.058 ms** (1.43x) / **6.449 ms** (2.42x) |

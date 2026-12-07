@@ -14,7 +14,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from merlin.serving.multimodal.qwen3_tts.engine.model import DecodeStep, page_inputs  # noqa: E402
+from merlin.serving.qwen3_tts.engine.model import DecodeStep, page_inputs  # noqa: E402
 
 torch.manual_seed(0)
 L, H, nh, kvh, hd, I, Vv = 2, 64, 4, 2, 16, 96, 50

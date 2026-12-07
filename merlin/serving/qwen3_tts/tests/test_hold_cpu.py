@@ -14,8 +14,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from merlin.serving.multimodal.qwen3_tts.engine import codec_dev
-from merlin.serving.multimodal.qwen3_tts.engine.codec_dev import FRAME_S, TTFA_S, CodecStream, late_hist_add, late_hist_str
+from merlin.serving.qwen3_tts.engine import codec_dev
+from merlin.serving.qwen3_tts.engine.codec_dev import FRAME_S, TTFA_S, CodecStream, late_hist_add, late_hist_str
 
 
 class FakeSvc:
@@ -127,7 +127,7 @@ def test_hist():
 
 
 def test_server_sets_hold():
-    from merlin.serving.multimodal.qwen3_tts.engine import server
+    from merlin.serving.qwen3_tts.engine import server
 
     class R:
         def __init__(self):

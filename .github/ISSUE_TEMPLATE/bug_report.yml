@@ -8,8 +8,9 @@ body:
       label: Package
       options:
         - merlin/serving/ergo
-        - merlin/serving/multimodal
-        - merlin/serving/megakernel
+        - merlin/serving/glm5_flash
+        - merlin/serving/qwen3_tts
+        - merlin/serving/<other-model>
         - merlin/training/rl
         - merlin/shared
     validations:

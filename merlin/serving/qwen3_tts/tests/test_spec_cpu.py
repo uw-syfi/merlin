@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("QWEN3TTS_BUCKETS", "2,4")
 os.environ.setdefault("QWEN3TTS_SHRINK_AFTER", "3")
-from merlin.serving.multimodal.qwen3_tts.engine.sampling import TOP_K, TEMPERATURE, NEG, gumbel_noise, gumbel_pick, gumbel_pick_free
+from merlin.serving.qwen3_tts.engine.sampling import TOP_K, TEMPERATURE, NEG, gumbel_noise, gumbel_pick, gumbel_pick_free
 
 W = next((a for a in sys.argv[1:] if not a.startswith("--")), None) or os.environ.get("QWEN3TTS_WEIGHTS", "/models/Qwen3-TTS-12Hz-1.7B-CustomVoice")
 torch.set_num_threads(8)
@@ -47,7 +47,7 @@ n = gumbel_noise((8, V), g)
 check(bool((gumbel_pick_free(s, n) == gumbel_pick(s, n)).all()), "free sampler == exact, tie overflow")
 # the host verification (no sort) == comparing with gumbel_pick, on random, tied and overflow
 # scores, with proposals that are right, random, or a near-miss (the runner-up)
-from merlin.serving.multimodal.qwen3_tts.engine.sampling import gumbel_check
+from merlin.serving.qwen3_tts.engine.sampling import gumbel_check
 for name, sc in (("random", torch.randn((2048, V), generator=g) * 3), ("tied", torch.round(torch.randn((2048, V), generator=g) * 8) / 4),
                  ("overflow", torch.cat([torch.full((64, 40), 5.0), torch.zeros((64, V - 40))], 1))):
     nz = gumbel_noise(sc.shape, g)
@@ -74,9 +74,9 @@ d1 = int((gumbel_pick_free(s, n, rounds=1, bisect=0) != gumbel_pick(s, n)).sum()
 print(f"     adversarial: misses {d}/512 with the default sampler, {d1}/512 with 1 round and no bisection (the host verify fixes these)")
 check(d1 > 0, "adversarial fixture defeats one round (the verify path is needed)")
 
-from merlin.serving.multimodal.qwen3_tts.engine import replica
-from merlin.serving.multimodal.qwen3_tts.engine.batch import BatchLM, Job
-from merlin.serving.multimodal.qwen3_tts.engine.runtime import LM
+from merlin.serving.qwen3_tts.engine import replica
+from merlin.serving.qwen3_tts.engine.batch import BatchLM, Job
+from merlin.serving.qwen3_tts.engine.runtime import LM
 
 lm = LM(W)
 t0 = time.time()
@@ -166,7 +166,7 @@ check(diff == 0, f"corrupted proposals + fix-up == clean speculative codes, bit 
 print(f"     vs the sequential PredFirst/PredNext path (other op order): logits max |diff| {maxd:.3f}, worst mean {meand:.2e}; rows whose codes differ somewhere {seqdiff}/{12 * B}")
 # the BF16 difference is rounding order only: in FP32 the chain and the sequential graphs agree
 import copy
-from merlin.serving.multimodal.qwen3_tts.engine.model import PredChain, PredFirst, PredNext
+from merlin.serving.qwen3_tts.engine.model import PredChain, PredFirst, PredNext
 f32 = copy.deepcopy(lm.frame_mod).float()
 with torch.inference_mode():
     gg_ = torch.Generator().manual_seed(1)
@@ -193,7 +193,7 @@ f = replica.selftest(blm, refs, print)
 check(not f, f"replica self-test, spec mode, buckets {blm.buckets} ({time.time() - t0:.1f}s): {f}")
 
 # a broken verify (proposals accepted as they are) must fail the self-test when proposals are corrupted
-import merlin.serving.multimodal.qwen3_tts.engine.batch as eb
+import merlin.serving.qwen3_tts.engine.batch as eb
 saved = eb.gumbel_check
 eb.gumbel_check = lambda scores, gumbel, codes: torch.ones(codes.shape[0], dtype=torch.bool)  # accept every proposal
 f = replica.selftest(blm, refs, lambda m: None)

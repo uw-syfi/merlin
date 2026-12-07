@@ -9,7 +9,7 @@ os.environ.setdefault("QWEN3TTS_BUCKETS", "2,4")
 os.environ.setdefault("QWEN3TTS_SHRINK_AFTER", "3")
 os.environ.setdefault("QWEN3TTS_TIMING", "0")
 os.environ.setdefault("QWEN3TTS_CODEC_GROUPS", "1")  # one 8-slot bucket: the CPU runs the codec graph eagerly
-from merlin.serving.multimodal.qwen3_tts.engine import server
+from merlin.serving.qwen3_tts.engine import server
 
 G = json.loads((ROOT / "eval/golden/golden.json").read_text())
 eng = server.Engine("cpu", server.Watchdog(1e9))

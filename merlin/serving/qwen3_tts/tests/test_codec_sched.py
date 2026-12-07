@@ -12,8 +12,8 @@ from pathlib import Path
 import numpy as np, torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from merlin.serving.multimodal.qwen3_tts.engine.codec import CodecWeights, to_pcm16
-from merlin.serving.multimodal.qwen3_tts.engine.codec_dev import CodecService, CodecStream, DeviceCodec, scheduler_selftest, snr_db
+from merlin.serving.qwen3_tts.engine.codec import CodecWeights, to_pcm16
+from merlin.serving.qwen3_tts.engine.codec_dev import CodecService, CodecStream, DeviceCodec, scheduler_selftest, snr_db
 
 W = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("QWEN3TTS_WEIGHTS", "/models/Qwen3-TTS-12Hz-1.7B-CustomVoice")
 

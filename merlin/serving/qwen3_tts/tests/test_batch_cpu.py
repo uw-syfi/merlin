@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault("QWEN3TTS_BUCKETS", "2,4")
 os.environ.setdefault("QWEN3TTS_SHRINK_AFTER", "3")
-from merlin.serving.multimodal.qwen3_tts.engine.sampling import TOP_K, TOPK_CAND, gumbel_noise, gumbel_pick, gumbel_pick_topk
+from merlin.serving.qwen3_tts.engine.sampling import TOP_K, TOPK_CAND, gumbel_noise, gumbel_pick, gumbel_pick_topk
 
 W = next((a for a in sys.argv[1:] if not a.startswith("--")), None) or os.environ.get("QWEN3TTS_WEIGHTS", "/models/Qwen3-TTS-12Hz-1.7B-CustomVoice")
 torch.set_num_threads(8)
@@ -43,9 +43,9 @@ for V in (3072, 2048):
     n = gumbel_noise((8, V), g)
     check(bool((gumbel_pick_topk(s, n) == gumbel_pick(s, n)).all()), f"topk sampler == full sampler, tie overflow V={V} (> {TOPK_CAND} candidates)")
 
-from merlin.serving.multimodal.qwen3_tts.engine import replica
-from merlin.serving.multimodal.qwen3_tts.engine.batch import BatchLM, Job
-from merlin.serving.multimodal.qwen3_tts.engine.runtime import LM
+from merlin.serving.qwen3_tts.engine import replica
+from merlin.serving.qwen3_tts.engine.batch import BatchLM, Job
+from merlin.serving.qwen3_tts.engine.runtime import LM
 
 lm = LM(W)
 t0 = time.time()

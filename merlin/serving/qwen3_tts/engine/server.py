@@ -1,6 +1,6 @@
 """Streaming TTS server for Qwen3-TTS-12Hz-1.7B-CustomVoice on one Trainium2 chip.
 
-    python -m merlin.serving.multimodal.qwen3_tts.engine.server --host 127.0.0.1 --port 8000
+    python -m merlin.serving.qwen3_tts.engine.server --host 127.0.0.1 --port 8000
 
 GET /health, POST /generate (raw s16le 24 kHz PCM streamed as frames are generated, or the
 streamed decode of given `codes`), POST /score (teacher-forced log-probabilities).

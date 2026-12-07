@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np, torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from merlin.serving.multimodal.qwen3_tts.engine.runtime import LM
+from merlin.serving.qwen3_tts.engine.runtime import LM
 G = ROOT / "eval/golden/golden.json"
 W = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("QWEN3TTS_WEIGHTS", "/models/Qwen3-TTS-12Hz-1.7B-CustomVoice")
 n = int(sys.argv[2]) if len(sys.argv) > 2 else 10

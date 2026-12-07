@@ -15,7 +15,7 @@ from typing import Any
 
 @dataclass
 class Scorecard:
-    project: str  # e.g. "serving/ergo", "serving/multimodal", "training/rl"
+    project: str  # e.g. "serving/ergo", "serving/glm5_flash", "serving/qwen3_tts", "training/rl"
     workload: str  # e.g. "agentx-uc-c32", "agentx-uc-c1"
     hardware: str  # e.g. "trn2.48xlarge (16 chips / 64 LNC2)"
     date: str  # ISO date YYYY-MM-DD

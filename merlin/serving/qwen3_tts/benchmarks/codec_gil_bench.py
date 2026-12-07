@@ -111,15 +111,15 @@ def client_main(port: int, n: int, seconds: float) -> None:
 def main() -> None:
     import numpy as np
 
-    from merlin.serving.multimodal.qwen3_tts.engine import server
-    from merlin.serving.multimodal.qwen3_tts.engine.codec_dev import SPLIT_PH, CodecService, DeviceCodec, scheduler_selftest
+    from merlin.serving.qwen3_tts.engine import server
+    from merlin.serving.qwen3_tts.engine.codec_dev import SPLIT_PH, CodecService, DeviceCodec, scheduler_selftest
 
     log = server.log
     server.setup_env()  # compile caches; cwd in a fresh temp dir (neuronx-cc writes logs there)
     wd = server.Watchdog(STALL_S)
     import torch
 
-    from merlin.serving.multimodal.qwen3_tts.engine.codec import CodecWeights
+    from merlin.serving.qwen3_tts.engine.codec import CodecWeights
 
     torch.set_num_threads(int(os.environ.get("QWEN3TTS_CPU_THREADS", "4")))
     dev = os.environ.get("QWEN3TTS_DEVICE") or server.pick_device()

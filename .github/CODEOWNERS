@@ -8,9 +8,7 @@
 /scripts/ @uw-syfi
 /.github/ @uw-syfi
 
-# Self-contained vertical stacks
-/merlin/serving/ergo/ @uw-syfi
-/merlin/serving/multimodal/ @uw-syfi
-/merlin/serving/megakernel/ @uw-syfi
+# Self-contained vertical stacks (flat per-model layout under merlin/serving/)
+/merlin/serving/ @uw-syfi
 /merlin/training/rl/ @uw-syfi
 /.vibesys/tasks/ @uw-syfi

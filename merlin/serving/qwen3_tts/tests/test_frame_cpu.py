@@ -18,8 +18,8 @@ import numpy as np, torch
 from scipy.stats import chisquare
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from merlin.serving.multimodal.qwen3_tts.engine.runtime import LM, MAX_POSITIONS
-from merlin.serving.multimodal.qwen3_tts.engine.sampling import NEG, TEMPERATURE, TOP_K, Code0Sampler, _draw, code0_scores, gumbel_noise, gumbel_pick
+from merlin.serving.qwen3_tts.engine.runtime import LM, MAX_POSITIONS
+from merlin.serving.qwen3_tts.engine.sampling import NEG, TEMPERATURE, TOP_K, Code0Sampler, _draw, code0_scores, gumbel_noise, gumbel_pick
 
 W = next((a for a in sys.argv[1:] if not a.startswith("--")), None) or os.environ.get("QWEN3TTS_WEIGHTS", "/models/Qwen3-TTS-12Hz-1.7B-CustomVoice")
 G = json.loads((ROOT / "eval/golden/golden.json").read_text())

@@ -16,12 +16,13 @@ jobs:
       shared: ${{ steps.filter.outputs.shared }}
       ergo: ${{ steps.filter.outputs.ergo }}
       glm5_flash: ${{ steps.filter.outputs.glm5_flash }}
-      multimodal: ${{ steps.filter.outputs.multimodal }}
+      qwen3_tts: ${{ steps.filter.outputs.qwen3_tts }}
       megakernel: ${{ steps.filter.outputs.megakernel }}
       rl: ${{ steps.filter.outputs.rl }}
     steps:
       - uses: actions/checkout@v6
       - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request'
         id: filter
         with:
           filters: |
@@ -36,8 +37,8 @@ jobs:
               - '.vibesys/tasks/ergo-**'
             glm5_flash:
               - 'merlin/serving/glm5_flash/**'
-            multimodal:
-              - 'merlin/serving/multimodal/**'
+            qwen3_tts:
+              - 'merlin/serving/qwen3_tts/**'
             megakernel:
               - 'merlin/serving/qwen3_0_6b/**'
               - 'merlin/serving/qwen3_30b_a3b/**'
@@ -124,26 +125,26 @@ jobs:
             merlin/serving/pi05/tests \
             merlin/serving/waypoint1_5_1b/tests
 
-  multimodal-cpu:
+  qwen3-tts-cpu:
     needs: changes
-    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.multimodal == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.qwen3_tts == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install CPU PyTorch and multimodal extras
+      - name: Install CPU PyTorch and Qwen3-TTS extras
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install -e ".[dev,multimodal]"
+          pip install -e ".[dev,qwen3_tts]"
       - name: Run Qwen3-TTS weightless CPU unit tests
         run: |
           pytest -q \
-            merlin/serving/multimodal/qwen3_tts/tests/test_admit_cpu.py \
-            merlin/serving/multimodal/qwen3_tts/tests/test_async_out_cpu.py \
-            merlin/serving/multimodal/qwen3_tts/tests/test_hold_cpu.py \
-            merlin/serving/multimodal/qwen3_tts/tests/test_pages_cpu.py
+            merlin/serving/qwen3_tts/tests/test_admit_cpu.py \
+            merlin/serving/qwen3_tts/tests/test_async_out_cpu.py \
+            merlin/serving/qwen3_tts/tests/test_hold_cpu.py \
+            merlin/serving/qwen3_tts/tests/test_pages_cpu.py
 
   glm5-flash-cpu:
     needs: changes
