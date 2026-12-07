@@ -174,6 +174,7 @@ def ffn_moe_body(x, a, n, gate, ups, ups_s, downs, downs_s, enorm, sh_up_T, sh_d
     """MoE layer, EP over the world (all-gather dispatch): every rank routes the rows of all DP groups (`gath`),
     computes its local experts densely with routing-weight masks and its shared-expert TP slice, and one reduction
     (`red`) of [routed | shared] partials returns the own group's rows."""
+    assert gate.dim() == 2 and gate.shape[0] > 1, "torch MoE needs the [H, E] router (moe_kl.gate_full for ONE_COPY)"
     x = _gate(_rms(a, n["post_attention_norm"], eps), x, n["post_attention_residual"])
     hf = gath(_rms(x, n["ffn_norm"], eps))
     rmask = gath(rmask)
@@ -328,17 +329,20 @@ def moe_pre_body(x, a, n, gate_b, bias_r, gate, rmask, *, kernel_router: bool, t
                  gath=lambda t: t):
     """MoE pre-step: residual update after attention, ffn_norm, and router."""
     from merlin.serving.ergo.neuron.ops import moe_device as MD
+    from .moe_kl import gate_full
+    En = bias_r.shape[1] if bias_r is not None else gate.shape[1]
     x = _gate(_rms(a, n["post_attention_norm"], eps_g()), x, n["post_attention_residual"])
     h = gath(_rms(x, n["ffn_norm"], eps_g()).to(MM))
     rmask = gath(rmask)
     if kernel_router:
         w8, ids = MD.route(h, {"gate_b": gate_b, "bias_r": bias_r})
     else:
+        gate = gate_full(gate, {"gate_b": gate_b, "bias_r": bias_r})
         sc = torch.sigmoid(h.float() @ gate.float())
         ids = torch.topk(sc + n["router_bias"], top_k, dim=-1).indices.to(torch.int32)
         w8 = sc.gather(1, ids.long())
         w8 = (w8 / (w8.sum(-1, keepdim=True) + 1e-20) * scaling).to(MM).float()
-    return x, h, w8 * rmask, _spread_pads(ids, rmask, gate.shape[1])
+    return x, h, w8 * rmask, _spread_pads(ids, rmask, En)
 
 
 EPS = 1e-12
@@ -507,11 +511,13 @@ class NeuronOps:
                       kind="global" if c.is_global(i) else "local")
             if c.is_moe(i):
                 Fs, dsh = c.shared_intermediate_size // layout.dense_tp, di
-                Ld["gate"] = to(synth.full(p + "gate"))
+                one_copy = os.environ.get("ERGO_MOE_ONE_COPY", "0") == "1" and layout.moe_tp == 1
+                # ERGO_MOE_ONE_COPY: no device copy of the torch router [H, E] (252 MiB/rank); served routers read
+                # blocked gate_b, and torch-router paths rebuild [H, E] via moe_kl.gate_full
+                Ld["gate"] = to(torch.zeros(1, dtype=torch.bfloat16)) if one_copy else to(synth.full(p + "gate"))
                 Ld["sh_up_T"] = to(synth.rows(p + "shared_up_T", dsh * Fs, (dsh + 1) * Fs))
                 Ld["sh_down"] = to(synth.rows(p + "shared_down", dsh * Fs, (dsh + 1) * Fs))
                 ex = [synth.expert(i, e) for e in range(self.e0, self.e0 + self.e_per)]
-                one_copy = os.environ.get("ERGO_MOE_ONE_COPY", "0") == "1" and layout.moe_tp == 1
                 if one_copy:  # kernel layout built on the host at load: the torch copy never reaches the device
                     from merlin.serving.ergo.neuron.ops import moe_device as MD
                     Lk = MD.ep_layer_weights(torch.stack([x[0] for x in ex]), torch.stack([x[1] for x in ex]),
@@ -528,7 +534,9 @@ class NeuronOps:
                     Ld["ups_s"] = to(torch.stack([x[1] for x in ex]))
                     Ld["downs"] = to(torch.stack([x[2] for x in ex]))
                     Ld["downs_s"] = to(torch.stack([x[3] for x in ex]))
-                Ld["enorm"] = to(en[self.e0:self.e0 + self.e_per].contiguous())
+                # ONE_COPY: share the kernel copy's nw (fp32, 7.9 MiB/rank) instead of a second device tensor
+                Ld["enorm"] = (self._nki_L_load[i]["nw"] if one_copy
+                               else to(en[self.e0:self.e0 + self.e_per].contiguous()))
             else:
                 F = c.first_dense_intermediate_size // layout.dense_tp
                 Ld["up"] = to(synth.rows(p + "up", di * F, (di + 1) * F))
@@ -680,6 +688,7 @@ class NeuronOps:
                     Ld.pop(k, None)
                 gc.collect()
             enorm = Ld["enorm"].cpu()
+            assert Ld["gate"].dim() == 2, "kernel layout needs the [H, E] router (no ONE_COPY placeholder here)"
             Lk = MD.ep_layer_weights(up, us, dn, ds, enorm, Ld["gate"].cpu().to(torch.bfloat16),
                                      Ld["n"]["router_bias"].cpu(), list(range(self.e_per)))
             Lk["local"] = torch.tensor(loc, dtype=torch.int64)

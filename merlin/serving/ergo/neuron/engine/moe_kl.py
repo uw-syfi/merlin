@@ -46,9 +46,22 @@ def _combine(routed, x1, h, n, sh_up_T, sh_down, *, red, eps, bf16: bool = False
     return both[:, :Hd] + NO._rms(both[:, Hd:], n["shared_norm"], eps)
 
 
+def gate_full(gate, L):
+    """The router [H, E] bf16 for torch-router paths: `gate` itself, or — when ERGO_MOE_ONE_COPY keeps no device copy
+    of it (a 1-element placeholder saving 252 MiB/rank) — rebuilt from the kernel's blocked copy `L["gate_b"]` by one
+    permute (`moe.router_gate_blocked` inverted), exact."""
+    if gate is not None and gate.dim() == 2 and gate.shape[0] > 1:
+        return gate
+    gb = L["gate_b"]
+    En = L["bias_r"].shape[1]
+    KB = gb.shape[1] // En
+    return gb.view(gb.shape[0], KB, En).permute(1, 0, 2).reshape(KB * gb.shape[0], En)
+
+
 def ffn_moe_kl_body(x, a, n, gate, Lk, sh_up_T, sh_down, e0, rmask, *, eps, top_k, scaling, gath, red):
     """Torch reference MoE reading experts from kernel layout."""
     NO = _no()
+    gate = gate_full(gate, Lk)
     ups, ups_s, downs, downs_s, enorm = kl_experts(Lk, x.shape[1])
     return NO.ffn_moe_body(
         x, a, n, gate, ups, ups_s, downs, downs_s, enorm, sh_up_T, sh_down, e0, rmask,
@@ -92,7 +105,7 @@ def moe_decode_kl_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int,
             )
         )[:T].float()
     else:
-        sc = torch.sigmoid(h.float() @ gate.float())
+        sc = torch.sigmoid(h.float() @ gate_full(gate, L).float())
         ids = torch.topk(sc + n["router_bias"], top_k, dim=-1).indices.to(torch.int32)
         w8 = sc.gather(1, ids.long())
         w8 = (w8 / (w8.sum(-1, keepdim=True) + 1e-20) * scaling).to(MM).float()
@@ -129,7 +142,7 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
         ids = torch.where(rm.view(-1, 1) > 0, ids, torch.full_like(ids, -1))
     else:
         x1, h, w8, ids = NO.moe_pre_body(
-            x, a, n, None, None, gate, rmask, kernel_router=False, top_k=top_k, scaling=scaling, gath=gath
+            x, a, n, None, None, gate_full(gate, L), rmask, kernel_router=False, top_k=top_k, scaling=scaling, gath=gath
         )
     T, Hd = h.shape
     t = moe.prefill_tables_dev(ids, w8, None, None, None, L["local"], 0, 1, W, 0, det=True)
