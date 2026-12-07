@@ -1175,3 +1175,84 @@ final streams and ids bitwise head's (64/64 ranks, both launches). The step timi
 reset (8 rows) ran out of device memory on every rank, for head as well (re-allocating the pools on d14de0f5; the probe
 now zeroes them in place). Plan 10 (glm-gpu-01) serves ip_q (`DECODE_IP_KERNEL = "ip_q"`) together with plans 8
 and 9; the startup self-test kda_decode_in_place runs the served kernel (its log line names it).
+
+## Issue 18: small-batch decode dispatch, the hoisted slot clamp, the decode tail and the paired Schur rounds
+
+- **Batch-aware served kernel** (`kda.served_ip_kernel_name`): with `DECODE_IP_KERNEL = "ip_q"`, `kda_decode_in_place`
+  serves `DECODE_IP_SMALL_B_KERNEL = "ip_n"` (stage B + N, below) at `B <= DECODE_IP_SMALL_B = 8` and ip_q above.
+  Basis: the plan 7 table (j22): kernel B 8 122.9 (ip) vs 127.2 (ip_q), B 16 164.4 vs 150.0; composed phase B 8 152.5
+  vs 154.5; and N (device below). ip_n and ip_q are bitwise stage B (the arms change only DMA queues, issue order and
+  staging slots), so the switch does not change any output. An explicit `DECODE_IP_KERNEL` ("ip", "ip_n" or a probe
+  arm) is served as named; `DECODE_IP_SMALL_B = 0` restores ip_q everywhere. The self-test's log line names the kernel
+  served at its B. Every served kernel is built at import time (`_FUSED_K_IP_N`, `_FUSED_K_IP_B_CHAIN`): defining an
+  nki.jit kernel while dynamo traces fails.
+- **Chains** (`kda.chain_kernel`): `kda_decode_fused_tkg_ip_b_pair` / `_ip_b_quad` (the pair / quad kernels on stage
+  B's own queues + N) are served at `B <= kda.CHAIN_SMALL_B = 4` (the solo verify's live block, uc-c1 plan 4: drows =
+  n). Device (below), before N: bitwise the ip_q chains; quad B 4 / 8 / 16 116.6 / 149.7 / 193.7 us vs 126.6 / 147.6 /
+  185.4, pair B 4 / 8 113.0 / 146.8 vs 122.4 / 135.1: a win at B 4 only; with N at B 4: quad 114.5, pair 110.8 (~0.4 ms
+  per solo verify step over 34 layers).
+- **Slot clamp hoisted** (`engine.KDA_SLOTS_CHECKED`, `engine.check_kda_slots`): the engine checks its KDA slots on
+  the host once per step (`decode_meta`: the rows' slots; `spec_launch`: the block rings `kall`, from which the verify's
+  device kin / kout are gathered or are 0), and its KDA decode sites pass `slots_clamped=True`, so
+  `kda.decode_slots(clamped=True)` hands the int32 slots to the kernel with no clamp op (plan 20 "glue0 without clamp":
+  ~4.7 us per layer at B 8, 0.6 at B 16). Callers outside the engine (self-test, probes) keep the clamp.
+- **Device runs (issue 18, trn2.3xlarge, one LNC2 core).** No torch_xla on the host (glibc), so the kernels ran
+  standalone: `nki.jit(f)[2]` compiled to a NEFF and executed through nrt (`nki.runtime`), inputs from
+  `synthetic_shard` (no checkpoint mounted), the in-place pools read back after each call; timings are nrt device
+  benchmarks (medians of 3 interleaved rounds). Absolute numbers differ a little from the j-jobs (other shapes of the
+  pools, synthetic weights); comparisons are within one run. Decode kernel alone, B 8 / 16: ip 121.4 / 155.3 us,
+  ip_q 127.7 / 154.7 (the small-B dispatch holds on device).
+- **Decode, the weight stream (item 3).** NTFF (ip_q B 16, ~160 us): setup to 21 us, the in-projection 21-86 us with
+  TensorE waiting on the 1 MiB weight tiles (~230 GB/s per program, one SWDGE DMA per tile), the recurrence 86-143 us
+  (TensorE-bound), o_proj 145-154. The state-write tail overlaps the o_proj; the conv-window transpose wait of the issue
+  shows only in ip at B 16 (TensorE idle 33-46 us; ip_q's C fix removes it). A standalone stream of the same 14 tiles
+  per program runs 64.0 us with one DMA per tile and 35.3 us with 4 column chunks per tile (any queue; 8 chunks with
+  precomputed descriptors, `dge_mode.none`: 33.7), but in the kernel every split is a loss (letter P,
+  `kda_decode_fused_tkg_ip_q_p`, bitwise): B 8 / 16 141.6-145.1 / 166.8-182.3 us vs 127.8 / 154.7. The chunks' DMA
+  issue (~0.8 us of GpSimd per SWDGE chunk: GpSimd's DMA busy 18 -> 105 us) or their triggers (`dge_mode.none`: SP
+  writes in program order ahead of the state reads) sit in the engines' in-order streams, and the in-projection does
+  not end earlier. Overlapping the recurrence with the weight stream is not open either: stage B's recurrence runs
+  per row over all the program's heads at once, so it needs every in-projection tile.
+- **Decode, the tail (item 3; letter N).** NTFF (ip B 8, ~122 us): in-projection 27-72 us, recurrence 78-100, o_proj
+  104-113, then ~9 us until the kernel's end. The tail is the o_proj partial's evacuation: stage B stages each 512-column
+  chunk in a 2-slot ring (T: 4), so every PSUM copy waits for the store two chunks back (GpSimd SWDGE, ~0.72 us of
+  issue per store, 2 per chunk). N (`Q_LETTERS`) gives every chunk its own slot (8 x 2 KiB per partition): bitwise,
+  device B 2 / 4 / 8 / 16 / 32 98.8 / 106.8 / 118.8 / 153.7 / 326.5 us vs stage B 107.5 / 115.7 / 121.4 / 155.9 /
+  328.9 (ip_q 107.0 / - / 127.7 / 154.7 / 323.1; ip_q + N at B 2 / 16 / 32: 104.3 / 155.9 / 323.5). Served as "ip_n" at
+  B <= 8 and in the B <= 4 chains (B 16 stays ip_q: 1 us here, but j22 measured ip 14.9 us behind ip_q at 16). The
+  serialized state writes (one scalar-offset HWDGE write per row, 512 B descriptors, ~53 GB/s, each waiting on the
+  previous one's semaphore) end before the partial's stores after N; their queue does not matter (B 8, stage B + N:
+  heads split SP / ACT 121.7 vs stage B 121.4; SP / GpSimd SWDGE 130.9; odd rows on SWDGE 129.8; rows alternating SP /
+  ACT 119.7 vs 119.8), and fewer, larger partial stores lose (per 4 / 8 chunks: 119.6 / 121.3 vs 118.8). Not kept.
+  (Stage B does not compile for B = 1 with this host's compiler (verifier: checkMatmultOutputs), before and after the
+  issue's changes.)
+- **Prefill (item 4).** Served kernel now `kda_prefill_tkg2_bd`, bitwise plan 5's tkg2 (z and the state) on device:
+  T 2048 / 4096 / 8192 1213.1 / 2387.9 / 4786.4 us vs tkg2_vs 1335.8 / 2636.3 / 5250.2 vs tkg2 1384.5 / 2683.0 / 5479.4
+  (-12.4 / -11.0 / -12.6 % vs tkg2). Two changes:
+  - "vs" (plan 5's per-head beta scales on VectorE instead of ScalarE: fewer activation-table switches): -3.5 / -1.8 /
+    -4.2 %; kept as impl "nki2_vs", plan 5's form as "nki2_as".
+  - "bd" (`_tkg2`'s bd_inv): the Schur rounds of each head pair (2p, 2p + 1) on ONE block-diagonal [128, 128] operand,
+    BD[(h, r), (h', n)] = [h == h'] B_(2p+h)[r, n]: per pair and round one transpose, one L^T B and one B Y matmul
+    (K = M = N = 128) instead of two of each at 64. NTFF (tkg2_vs, T 2048): TensorE active 87 %, the rounds ~78 % of
+    it; an fp32 instruction issues every ~85-95 ns at N = 64 and every ~140 ns at N = 128, so the pair's rounds cost
+    ~0.75x. The pair blocks are written in place (head 1's L and B_1 into partitions 64-127 of buffers whose
+    off-diagonal blocks were zeroed once, rotated as kqr; the L copies on GpSimd) and B per head is read in place (head
+    1's from partitions 64-127): engines read / write across the partition halves, no selector matmuls. The off-diagonal
+    blocks stay exact +0 (0 - 0), every element sums the per-head round's products in the same partition order plus
+    exact zeros: bitwise. Steps (T 2048): pair blocks by [I | I] selector matmuls + masks and B unstacked by an [I ; I]
+    matmul 1362.3 (the 3 extra 128-wide instructions per pair cost more than the rounds save); B read in place 1267.8;
+    the pair blocks written in place too 1219.5 (L copies on VectorE) / 1220.1 (ScalarE) / 1213.1 (GpSimd, kept).
+    PIPE_DEPTH 1 / 2 / 3: 1257.1 / 1213.1 / 1660.0. GpSimd cannot take the rounds' B - B Y (it does not read PSUM).
+  - Measured losses: the stacked within-16-block Schur rounds (`kda_prefill_tkg2_s16`, impl "nki2_s16": bs 2 / 4 / 8
+    on [64, 16] operands) are bitwise tkg2 but slower (T 2048 1398.5 vs 1384.0, T 4096 2762.6 vs 2683.0): fewer columns
+    do not make fp32 instructions cheaper (N 64 -> 16: 318 -> 267 ns latency), while VectorE gains the rebuild of the
+    full B. tkg2's PIPE_DEPTH 1 / 2 / 3 at T 2048: 1420.6 / 1384 / 1529.0 us (2 stays). Cross-chunk pipelining itself is
+    plan 5's (tkg2).
+  - Next on TensorE (not attempted): the anchored L | QK matmul (one M = 128 stationary per head and 16-column block,
+    ~145 ns each, ~25 % of TensorE issue time after bd) with the roles swapped (M = 16 stationary) would produce LQ^T
+    blocks directly.
+- Still to run with the full stack (torch_xla / the engine; not possible on this host): the startup self-test
+  (`kda_decode_vs_torch` at B 8 / 16, now ip_n at 8; `kda_prefill` with tkg2_bd) on real shards, and step times: plain
+  B 8 decode (expected about -0.25 ms: 34 x (2.6 kernel + 4.7 clamp) us), the solo uc-c1 verify (clamp + the B 4
+  quad: about 34 x (4.7 + 12) us = -0.57 ms) and the 8k1k prefill step (the KDA kernel ~12 % faster than tkg2: 34 x
+  (5479 - 4786) us = -23.6 ms per 8192-row step, if the step runs the kernel at T 8192 per layer).

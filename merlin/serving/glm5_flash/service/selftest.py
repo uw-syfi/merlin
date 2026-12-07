@@ -1878,7 +1878,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
             tol_txt = "" if kda.DECODE_IN_PLACE_TOL is None else (
                 f" (plan 8 stage B, within {kda.DECODE_IN_PLACE_TOL}: ssm rel {ipd['ssm_rel']:.3e}, partial rel "
                 f"{ipd['partial_rel']:.3e}, finite {ipd['finite']})")
-            log(f"selftest kda_decode_in_place B {B} (served kernel {kda.DECODE_IP_KERNEL}): partial {ipd['partial']}, yin {ipd['yin']}, conv pool "
+            log(f"selftest kda_decode_in_place B {B} (served kernel {kda.served_ip_kernel_name(B)}): partial {ipd['partial']}, yin {ipd['yin']}, conv pool "
                 f"{ipd['conv_pool']}, ssm pool {ipd['ssm_pool']} bitwise the copy region's; untouched slots "
                 f"{ipd['untouched']}{tol_txt}: ok {ipd['ok']}")
             r = dec_fns[(_kda_decode_torch_region, B)](x.to(dev), o[3], wd_kda, cp.to(dev, copy=True),

@@ -442,9 +442,50 @@ def kda_prefill_tkg2_vs(y, yin, f_b, g_b, aux, ssm):  # bench variant: the per-h
     return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, vec_scale=True)
 
 
-def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, pair_inv=False, vec_scale=False):
+def kda_prefill_tkg2_s16(y, yin, f_b, g_b, aux, ssm):
+    """Issue 18: `kda_prefill_tkg2` with the within-16-block Schur rounds (bs in S16_BS) on stacked [64, 16] operands
+    (see `_tkg2`'s s16): the same products, the dropped terms exact zeros."""
+    return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, s16=True)
+
+
+def kda_prefill_tkg2_bd(y, yin, f_b, g_b, aux, ssm):
+    """Issue 18 (impl "nki"'s kernel, `kda.PREFILL_KERNEL`): `kda_prefill_tkg2_vs` with the Schur inverse rounds of
+    each head pair on ONE block-diagonal [128, 128] operand (see `_tkg2`'s bd_inv): half the TensorE instructions of
+    the rounds, the same products. Device (one LNC2 core, synthetic shard): bitwise tkg2_vs (z and the state) at
+    T 2048 / 4096 / 8192, 1213.1 / 2387.9 / 4786.4 us vs 1335.8 / 2636.3 / 5250.2 (PIPE_DEPTH 1 / 3 at T 2048:
+    1257.1 / 1660.0). With the pair blocks built by [I | I] selector matmuls and per-head B unstacked by an [I ; I]
+    matmul (BD_STACK = BD_UNSTACK = "pe") it was 1362.3 (the 3 extra 128-wide instructions per pair cost more than
+    the rounds save); reading head 1's blocks in place from partitions 64-127 (BD_UNSTACK "direct"): 1267.8; writing
+    them in place too (BD_STACK "direct"; the L copies on GpSimd, BD_ENG; VectorE 1219.5, ScalarE 1220.1): 1213.1."""
+    return _tkg2(y, yin, f_b, g_b, aux, ssm, PIPE_DEPTH, vec_scale=True, bd_inv=True)
+
+
+BD_STACK = "direct"  # issue 18 bd_inv: the pair operands by [I | I] matmuls + masks ("pe") or written in place ("direct")
+BD_ENG = "pool"  # issue 18 bd_inv "direct": the engine of L's in-place copies ("vec", "act", "pool")
+BD_UNSTACK = "direct"  # issue 18 bd_inv: B per head by one [I ; I] matmul per pair ("pe") or read in place ("direct")
+S16_BS = (2, 4, 8)  # issue 18: the Schur rounds whose B (and update) stay inside the 16 x 16 diagonal blocks
+SB16 = 16  # the stacking block
+
+def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, pair_inv=False, vec_scale=False,
+          s16=False, bd_inv=False):
     """y given: q | k | v from the torch conv (kda_prefill_tkg2); y None: the causal conv + SiLU of yin's q | k | v
-    with the incoming conv state `convst` and the channel-major weights `wcm` in-kernel (kda_prefill_tkg3)."""
+    with the incoming conv state `convst` and the channel-major weights `wcm` in-kernel (kda_prefill_tkg3).
+
+    s16 (issue 18): for bs in S16_BS (2 bs <= 16) B, L^T B and B Y are 16-block-diagonal, so those rounds keep B also
+    STACKED, Bs[i, c] = B[i, 16 J(i) + c] ([64, 16] per head), and run L^T B as (L o BD16) against Bs and B Y as B^T
+    against the stacked masked product: N = 16 instead of 64 for both matmuls. Every output element sums the same
+    nonzero products in the same partition order (the dropped terms are exact zeros), so B is the per-head rounds'.
+    B (full) is rebuilt from Bs for the next round's transpose (an exact 0 / 1 mask product).
+
+    bd_inv (issue 18): heads (2p, 2p + 1) run the Schur rounds as ONE block-diagonal matrix on 128 partitions,
+    BD[(h, r), (h', n)] = [h == h'] B_(2p+h)[r, n]: per pair and round one fp32 transpose, one L^T B and one B Y
+    matmul (K = M = N = 128) instead of two of each (K = M = N = 64); the fp32 per-instruction cost (~0.1 us issue,
+    ~0.23 us latency) barely grows with the width. L^T's and L's pair blocks come from [I | I] selector matmuls (exact)
+    and the block mask; the off-diagonal blocks stay exact +0 through the rounds (0 - 0), so every element sums the per-
+    head round's nonzero products in the same partition order plus exact zeros. B per head comes back by one
+    [I ; I] matmul per pair (B_0 + 0, 0 + B_1: exact; B never holds -0)."""
+    kernel_assert(not (s16 and pair_inv), "kda_prefill_tkg2: s16 runs the per-head inverse rounds")
+    kernel_assert(not (bd_inv and (s16 or pair_inv)), "kda_prefill_tkg2: bd_inv replaces the per-head inverse rounds")
     conv_in = y is None
     Hl = ssm.shape[0]
     C = Hl * D
@@ -508,8 +549,58 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
         nisa.tensor_copy(dst=m2, src=pm, engine=vec)
         return m2
 
+    if s16:  # BD16 [64, 64] (i, j in the same 16-block) and the stacked OffT_bs [64, 16] = OffT_bs[i, 16 J(i) + c]
+        NB16 = CH // SB16
+        ones_b = nl.ndarray((NB16, CH), dtype=bf16, buffer=nl.sbuf)
+        nisa.memset(dst=ones_b, value=1.0)
+        lo16 = nl.ndarray((NB16, CH), dtype=bf16, buffer=nl.sbuf)  # x - 16 m >= 0
+        nisa.affine_select(dst=lo16, pattern=[[1, CH]], channel_multiplier=-SB16, on_true_tile=ones_b,
+                           on_false_value=0.0, cmp_op=nl.greater_equal, offset=0)
+        ind16 = nl.ndarray((NB16, CH), dtype=bf16, buffer=nl.sbuf)  # E^T[m, x] = [x // 16 == m]
+        nisa.affine_select(dst=ind16, pattern=[[-1, CH]], channel_multiplier=SB16, on_true_tile=lo16,
+                           on_false_value=0.0, cmp_op=nl.greater_equal, offset=SB16 - 1)
+        pbd = nl.ndarray((CH, CH), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(dst=pbd, stationary=ind16, moving=ind16)  # exact 0 / 1 sums
+        bd16 = nl.ndarray((CH, CH), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=bd16, src=pbd, engine=vec)
+        offS = {}
+        for bs in S16_BS:
+            mo = nl.ndarray((CH, CH), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=mo, data1=offT[bs], data2=bd16, op=nl.multiply, engine=vec)
+            os_ = nl.ndarray((CH, SB16), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=os_, data1=mo[:, 0:SB16], data2=mo[:, SB16:2 * SB16], op=nl.add, engine=vec)
+            for j in range(2, NB16):
+                nisa.tensor_tensor(dst=os_, data1=os_, data2=mo[:, j * SB16:(j + 1) * SB16], op=nl.add, engine=vec)
+            offS[bs] = os_
+        bd16v = bd16.reshape((CH, NB16, SB16))
     incl2 = twice(incl)  # the inclusive mask (used on partitions 64-127)
     offT2 = {bs: twice(offT[bs]) for bs in BS}  # OffT_bs on both halves (the head-pair stacked inverse)
+    bd_eng = {"vec": vec, "act": act, "pool": pool}[BD_ENG]
+    if bd_inv:  # issue 18: [128, 128] block-diagonal masks (blocks of 64), I_128, and [I ; I] (the per-head unstack)
+        P2 = 2 * CH
+        ones_bd = nl.ndarray((2, P2), dtype=bf16, buffer=nl.sbuf)
+        nisa.memset(dst=ones_bd, value=1.0)
+        lo_bd = nl.ndarray((2, P2), dtype=bf16, buffer=nl.sbuf)  # x - 64 m >= 0
+        nisa.affine_select(dst=lo_bd, pattern=[[1, P2]], channel_multiplier=-CH, on_true_tile=ones_bd,
+                           on_false_value=0.0, cmp_op=nl.greater_equal, offset=0)
+        ind_bd = nl.ndarray((2, P2), dtype=bf16, buffer=nl.sbuf)  # E^T[m, x] = [x // 64 == m]
+        nisa.affine_select(dst=ind_bd, pattern=[[-1, P2]], channel_multiplier=CH, on_true_tile=lo_bd,
+                           on_false_value=0.0, cmp_op=nl.greater_equal, offset=CH - 1)
+        pbdm = nl.ndarray((P2, P2), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(dst=pbdm, stationary=ind_bd, moving=ind_bd)  # exact 0 / 1 sums
+        bdm = nl.ndarray((P2, P2), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=bdm, src=pbdm, engine=vec)
+        offBD = {}
+        for bs in (1,) + BS:
+            m2 = offT2[bs] if bs in offT2 else twice(offT[bs])
+            mb = nl.ndarray((P2, 2, CH), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=mb, data1=m2.expand_dim(1).broadcast(1, 2), data2=bdm.reshape((P2, 2, CH)),
+                               op=nl.multiply, engine=vec)
+            offBD[bs] = mb.reshape((P2, P2))
+        eye2v = twice(eye)  # [I ; I] [128, 64]
+        eyeBD = nl.ndarray((P2, 2, CH), dtype=f32, buffer=nl.sbuf)  # I_128
+        nisa.tensor_tensor(dst=eyeBD, data1=eye2v.expand_dim(1).broadcast(1, 2), data2=bdm.reshape((P2, 2, CH)),
+                           op=nl.multiply, engine=vec)
     onecol = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)  # channel sums (tkg3's l2norm)
     nisa.memset(dst=onecol, value=1.0)
     ones8 = nl.ndarray((2 * G, 2 * G * PMAX), dtype=f32, buffer=nl.sbuf)
@@ -544,6 +635,15 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
             kb = nl.ndarray((D, G, NJ, 2 * CH), dtype=f32, buffer=nl.sbuf)
             nisa.memset(dst=kb, value=0.0)
             kqr_bufs.append(kb)
+        bd_bufs = []  # issue 18 bd_inv "direct": [L | B_1] block-diagonal pair operands, off-diagonal blocks zero
+        if bd_inv and BD_STACK != "pe":
+            for _ in range(depth + 2):
+                pair_ = []
+                for _k in range(2):
+                    bb_ = nl.ndarray((2 * CH, G // 2, 2 * CH), dtype=f32, buffer=nl.sbuf)
+                    nisa.memset(dst=bb_, value=0.0)
+                    pair_.append(bb_)
+                bd_bufs.append(tuple(pair_))
         S0 = nl.ndarray((D, G, D), dtype=f32, buffer=nl.sbuf)
         nisa.dma_copy(dst=S0, src=ssm.ap(pattern=[[D, D], [D * D, G], [1, D]], offset=h0 * D * D))
         state = {"S": S0}
@@ -752,12 +852,72 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
             P["LQT"] = LQT
             yield
             # ---- B = (I + L)^-T by Schur block doubling, one yield per round
-            nb = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=nb, data1=LQT[:, :, 0:CH], data2=offT[1].expand_dim(1).broadcast(1, G),
-                               op=nl.multiply, engine=vec)
-            B = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=B, data1=eye.expand_dim(1).broadcast(1, G), data2=nb, op=nl.subtract, engine=vec)
-            if pair_inv:
+            if not bd_inv:  # (bd_inv: B_1 per pair, below)
+                nb = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_tensor(dst=nb, data1=LQT[:, :, 0:CH], data2=offT[1].expand_dim(1).broadcast(1, G),
+                                   op=nl.multiply, engine=vec)
+                B = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_tensor(dst=B, data1=eye.expand_dim(1).broadcast(1, G), data2=nb, op=nl.subtract,
+                                   engine=vec)
+            if bd_inv:  # issue 18: the pair's rounds on one block-diagonal [128, 128] operand (see the docstring)
+                NP = G // 2
+                if BD_STACK == "pe":  # [I | I] selector matmuls, then the block mask
+                    LQf = LQ.reshape((2 * CH, G * CH))
+                    pLt = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.psum)  # [(h', i), p, (h, j)] = L_(2p+h)[i, j]
+                    pLq = nl.ndarray((P2, NP, 2, CH), dtype=f32, buffer=nl.psum)  # [(h', j), p, h, i] = L^T[j, i]
+                    for pp in range(NP):
+                        nisa.nc_matmul(dst=pLt[:, pp, :], stationary=eye2,
+                                       moving=LQf[0:CH, 2 * pp * CH:(2 * pp + 2) * CH])
+                        nisa.nc_matmul(dst=pLq[:, pp, :, :], stationary=eye2, moving=LQT[:, 2 * pp:2 * pp + 2, 0:CH])
+                    LtB = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=LtB, data1=pLt, data2=bdm.expand_dim(1).broadcast(1, NP), op=nl.multiply,
+                                       engine=vec)
+                    nbB = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=nbB, data1=pLq.reshape((P2, NP, P2)),
+                                       data2=offBD[1].expand_dim(1).broadcast(1, NP), op=nl.multiply, engine=vec)
+                    BB = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=BB, data1=eyeBD.reshape((P2, P2)).expand_dim(1).broadcast(1, NP),
+                                       data2=nbB, op=nl.subtract, engine=vec)
+                else:  # the diagonal blocks written in place (head 1's on partitions 64-127) into buffers whose
+                    # off-diagonal blocks were zeroed once (rotated over the chunks in flight, as kqr)
+                    LtB, BB = bd_bufs[c % len(bd_bufs)]
+                    LQv = LQ.reshape((2 * CH, NP, 2, CH))
+                    nb = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=nb, data1=LQT[:, :, 0:CH], data2=offT[1].expand_dim(1).broadcast(1, G),
+                                       op=nl.multiply, engine=vec)
+                    nbv = nb.reshape((CH, NP, 2, CH))
+                    for h in range(2):
+                        hs = slice(h * CH, (h + 1) * CH)
+                        nisa.tensor_copy(dst=LtB[hs, :, hs], src=LQv[0:CH, :, h, :], engine=bd_eng)
+                        nisa.tensor_tensor(dst=BB[hs, :, hs], data1=eye.expand_dim(1).broadcast(1, NP),
+                                           data2=nbv[:, :, h, :], op=nl.subtract, engine=vec)
+                for bs in BS:
+                    pinv = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.psum)
+                    for pp in range(NP):
+                        nisa.nc_transpose(dst=pinv[:, pp, :], data=BB[:, pp, :], engine=tens)
+                    inv = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=inv, src=pinv, engine=act)
+                    py = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.psum)
+                    for pp in range(NP):
+                        nisa.nc_matmul(dst=py[:, pp, :], stationary=LtB[:, pp, :], moving=BB[:, pp, :])
+                    yb = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=yb, data1=py, data2=offBD[bs].expand_dim(1).broadcast(1, NP),
+                                       op=nl.multiply, engine=vec)
+                    px = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.psum)
+                    for pp in range(NP):
+                        nisa.nc_matmul(dst=px[:, pp, :], stationary=inv[:, pp, :], moving=yb[:, pp, :])
+                    BBn = nl.ndarray((P2, NP, P2), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=BBn, data1=BB, data2=px, op=nl.subtract, engine=vec)
+                    BB = BBn
+                    yield
+                if BD_UNSTACK == "pe":
+                    pB = nl.ndarray((CH, NP, P2), dtype=f32, buffer=nl.psum)  # [r, p, (h, n)] = B_(2p+h)[r, n]
+                    for pp in range(NP):
+                        nisa.nc_matmul(dst=pB[:, pp, :], stationary=eye2v, moving=BB[:, pp, :])
+                    B = pB.reshape((CH, G, CH))
+                else:  # the diagonal blocks read in place (head 1's from partitions 64-127)
+                    B = [BB[(g % 2) * CH:(g % 2 + 1) * CH, g // 2, (g % 2) * CH:(g % 2 + 1) * CH] for g in range(G)]
+            elif pair_inv:
                 # head pairs (2p, 2p + 1): one transpose gives both B^T stacked on partitions (h, m); L^T B lands
                 # stacked too (the odd head's stationary zero-padded to M = 128, issued first; the even head
                 # accumulates onto its zero rows), so the masks and the B^T copies run on 128 partitions (job j15:
@@ -791,7 +951,41 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
                     B = Bn
                     yield
             else:  # per head (the retained kernel's rounds)
-                for bs in BS:
+                if s16:  # issue 18: L o BD16 (the stacked rounds' stationary) and B_1 stacked (B_1 is 2-block diagonal)
+                    Lt16 = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=Lt16, data1=Lt, data2=bd16.expand_dim(1).broadcast(1, G), op=nl.multiply,
+                                       engine=vec)
+                    Bs = nl.ndarray((CH, G, SB16), dtype=f32, buffer=nl.sbuf)
+                    nisa.tensor_tensor(dst=Bs, data1=B[:, :, 0:SB16], data2=B[:, :, SB16:2 * SB16], op=nl.add,
+                                       engine=vec)
+                    for j in range(2, NB16):
+                        nisa.tensor_tensor(dst=Bs, data1=Bs, data2=B[:, :, j * SB16:(j + 1) * SB16], op=nl.add,
+                                           engine=vec)
+                    for bs in S16_BS:
+                        pinv = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.psum)
+                        for g in range(G):
+                            nisa.nc_transpose(dst=pinv[:, g, :], data=B[:, g, :], engine=tens)
+                        inv = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
+                        nisa.tensor_copy(dst=inv, src=pinv, engine=act)
+                        py = nl.ndarray((CH, G, SB16), dtype=f32, buffer=nl.psum)
+                        for g in range(G):
+                            nisa.nc_matmul(dst=py[:, g, :], stationary=Lt16[:, g, :], moving=Bs[:, g, :])
+                        yb = nl.ndarray((CH, G, SB16), dtype=f32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=yb, data1=py, data2=offS[bs].expand_dim(1).broadcast(1, G),
+                                           op=nl.multiply, engine=vec)
+                        px = nl.ndarray((CH, G, SB16), dtype=f32, buffer=nl.psum)
+                        for g in range(G):
+                            nisa.nc_matmul(dst=px[:, g, :], stationary=inv[:, g, :], moving=yb[:, g, :])
+                        Bsn = nl.ndarray((CH, G, SB16), dtype=f32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=Bsn, data1=Bs, data2=px, op=nl.subtract, engine=vec)
+                        Bs = Bsn
+                        Bn = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)  # B = Bs on its diagonal blocks
+                        nisa.tensor_tensor(dst=Bn.reshape((CH, G, NB16, SB16)),
+                                           data1=Bs.expand_dim(2).broadcast(2, NB16),
+                                           data2=bd16v.expand_dim(1).broadcast(1, G), op=nl.multiply, engine=vec)
+                        B = Bn
+                        yield
+                for bs in (tuple(b for b in BS if b not in S16_BS) if s16 else BS):
                     pinv = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.psum)
                     for g in range(G):
                         nisa.nc_transpose(dst=pinv[:, g, :], data=B[:, g, :], engine=tens)
@@ -812,11 +1006,12 @@ def _tkg2(y, yin, f_b, g_b, aux, ssm, depth, convst=None, wcm=None, hi_o=False, 
                     yield
             Abt = nl.ndarray((CH, G, CH), dtype=f32, buffer=nl.sbuf)
             for g in range(G):
+                Bg = B[g] if isinstance(B, list) else B[:, g, :]
                 if vec_scale:
-                    nisa.tensor_scalar(dst=Abt[:, g, :], data=B[:, g, :], op0=nl.multiply, operand0=beta[:, g:g + 1],
+                    nisa.tensor_scalar(dst=Abt[:, g, :], data=Bg, op0=nl.multiply, operand0=beta[:, g:g + 1],
                                        engine=vec)
                 else:
-                    nisa.activation(dst=Abt[:, g, :], op=nl.copy, data=B[:, g, :], scale=beta[:, g:g + 1])
+                    nisa.activation(dst=Abt[:, g, :], op=nl.copy, data=Bg, scale=beta[:, g:g + 1])
             P["Abt"] = Abt
             # ---- decayed operands
             qkg = nl.ndarray((D, G, 2 * CH), dtype=f32, buffer=nl.sbuf)  # [d, g, k e^G | q e^G]: one M = 128 operand

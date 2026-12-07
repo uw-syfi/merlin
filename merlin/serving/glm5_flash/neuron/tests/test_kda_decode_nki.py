@@ -301,6 +301,7 @@ def test_engine_decode_region_calls_the_kernel_with_the_pools(monkeypatch, B, in
     prev = K.use_fused_decode_kernel(recording_kernel)
     monkeypatch.setattr(K, "_FUSED_K_IP", InPlaceGrid())
     monkeypatch.setattr(K, "_FUSED_K_IP_Q", InPlaceGrid())  # plan 10: ip_q is the served in-place kernel
+    monkeypatch.setattr(K, "_FUSED_K_IP_N", InPlaceGrid())  # issue 18: ip_n at B <= DECODE_IP_SMALL_B
     try:
         streams = (torch.randn(B, 4, 4096, generator=torch.Generator().manual_seed(1)) * 0.3).to(torch.bfloat16)
         with _PoolReads((conv_pool, ssm_pool)) as mode:

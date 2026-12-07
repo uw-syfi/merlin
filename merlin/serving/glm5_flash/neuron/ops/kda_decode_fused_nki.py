@@ -132,8 +132,24 @@ QSCALE_INV2 = float(D)  # rsqrt(128 (ss + eps)) = 128^-0.5 rsqrt(ss + eps): the 
 # 32): ip_b 122.9 / 164.4 / 316.7, T 126.4 / 151.7 / 315.7, T+S 127.5 / 152.7 / 316.1, T+C 127.5 / 150.5 / 315.8, C
 # 122.9 / 163.1 / 318.2, T+S+C 128.0 / 153.6 / 315.3. j22: ip_b 122.9 / 164.9 / 316.8, T 126.4 / 151.4 / 316.3, T+G
 # 126.9 / 152.6 / 314.6, T+C+G 127.2 / 150.0 / 316.3 (phase B 16: 188.2 -> 176.9; B 8: 152.5 -> 154.5): ip_q = T+C+G.
+#   P  (issue 18) every in-projection weight tile and o_proj^T head as WSPLIT column chunks [128, 4096 / WSPLIT],
+#      each its own DMA on the tile's queue (the default GpSimd SWDGE; o_proj^T: T's). One DMA moves ~230 GB/s per
+#      program whatever its queue; device micro-benchmark (14 tiles of 1 MiB per program, LNC2 grid): one DMA per
+#      tile 64.0 us, 2 chunks 44.4, 4 chunks 35.3 (SWDGE) / 34.8 (HWDGE SP / ACT, which costs SP / ACT ~0.8 us of
+#      issue per chunk); a partition split 80.8
+#   N  (issue 18) one partial staging slot per o_proj 512-column chunk (8: +8 KiB per partition at B <= 32; stage B
+#      2, T 4): no PSUM evacuation waits on an earlier chunk's store. Device (one LNC2 core, synthetic shard, bitwise
+#      over 4 chained steps): stage B B 2 / 4 / 8 / 16 / 32 98.8 / 106.8 / 118.8 / 153.7 / 326.5 us vs 107.5 / 115.7
+#      / 121.4 / 155.9 / 328.9 (ip_q 107.0 / - / 127.7 / 154.7 / 323.1); with T (ip_q) B 2 / 16 / 32 104.3 / 155.9 /
+#      323.5; the chains at B 4 (stage B queues): quad 114.5 vs 116.5, pair 110.8 vs 112.7. Measured losses, not kept
+#      (B 8, stage B + N): the partial stored per 4 / 8 chunks 119.6 / 121.3; the state writes split over SP / ACT by
+#      head 121.7 (stage B 121.4), over SP / GpSimd SWDGE 130.9, odd rows on SWDGE 129.8, alternating SP / ACT by row
+#      119.7 (stage B + N + per-4 stores 119.8)
 Q_R_UPFRONT = 4  # plan 7 R: rows whose state reads stay at the kernel start
-Q_LETTERS = "TSCGORVW"
+WSPLIT = 8  # issue 18 P: column chunks per weight tile
+P_DGE = "none"  # issue 18 P: the chunks' descriptor generation: "none" (precomputed by the runtime: no per-chunk issue
+#                 cost on GpSimd / SP / ACT), "swdge" (the default queue's GpSimd DGE, ~0.8 us of GpSimd per chunk)
+Q_LETTERS = "TSCGORVWPN"
 
 
 def tile_names(Hp: int) -> list:
@@ -146,6 +162,12 @@ def tile_names(Hp: int) -> list:
 def state_rows(B: int, stage=None) -> int:
     """Rows of the state ring: NSB (round 11 .. plan 20), or (plan 8 stage A, in place) every row for B <= NSB_ALL."""
     return B if stage is not None and B <= NSB_ALL else min(B, NSB)
+
+
+def nps_slots(q: str, hidden: int = 4096) -> int:
+    """Partial staging slots of the o_proj: 2 (stage B), 4 (plan 7 T), one per 512-column chunk (issue 18 N: no copy
+    waits on an earlier chunk's store)."""
+    return hidden // OCH if "N" in q else (4 if "T" in q else 2)
 
 
 def sbuf_plan(B: int, Hl: int = 8, hidden: int = 4096, stage=None, q: str = "") -> dict:
@@ -170,7 +192,7 @@ def sbuf_plan(B: int, Hl: int = 8, hidden: int = 4096, stage=None, q: str = "") 
                 QK=Hp * B * 2 * f4, qkp=Hp * B * f4, MV=Hp * B * 2 * f4, WV=Hp * B * 2 * f4, neb=Hp * B * f4,
                 qe=Hp * B * f4, qbk=Hp * B * f4, yr=NSEG * NQ * b2, bT=Hp * b2, fgr=D * b2, osq=B * Hp * f4,
                 mse=B * Hp * f4, rs=B * Hp * f4, gbb=Hp * B * f4, sgt=Hp * B * f4, z1=B * Hp * f4,
-                z2=B * Hp * f4, zb=B * Hp * b2, ps=(4 if "T" in q else 2) * OCH * f4)
+                z2=B * Hp * f4, zb=B * Hp * b2, ps=nps_slots(q, hidden) * OCH * f4)
     if stage is not None:  # plan 8 stage A: taps 1..3 of each row token-major, per half
         plan["wtap"] = nh * NQ * b2
         plan["F3"] = Hp * B * NTAP * NSEG * b2
@@ -302,6 +324,43 @@ def kda_decode_fused_tkg_ip_q_quad(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots,
                          stage="B", q="TCG", slots_out=slots_out, chain=4)
 
 
+def kda_decode_fused_tkg_ip_q_p(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t):
+    """Issue 18 probe arm (measured loss, kept for the record; Q_LETTERS's P): ip_q (T, C, G) with P (the weight tiles
+    and o_proj^T heads as WSPLIT column chunks). Device (one LNC2 core, synthetic shard, bitwise ip over 4 chained steps,
+    outputs and both pools): B 8 / 16 141.6-145.1 / 166.8-182.3 us vs ip_q 127.8 / 154.7 (the chunk DMAs' issue or
+    trigger cost lands on GpSimd / SP / ACT in order with the kernel's own work; the in-projection does not end
+    earlier)."""
+    return _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, True,
+                         stage="B", q="TCGP")
+
+
+def kda_decode_fused_tkg_ip_n(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t):
+    """Issue 18 (served at B <= `kda.DECODE_IP_SMALL_B`, `kda.served_ip_kernel_name`): stage B
+    (`kda_decode_fused_tkg_ip`) with N (Q_LETTERS: one partial staging slot per o_proj chunk), the same compute
+    instructions and operands, bitwise stage B -> (part, yq, yinx). Device: B 2 / 4 / 8 98.8 / 106.8 / 118.8 us vs
+    stage B 107.5 / 115.7 / 121.4 and ip_q 107.0 / - / 127.7."""
+    return _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, True,
+                         stage="B", q="N")
+
+
+def kda_decode_fused_tkg_ip_b_pair(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, slots_out, conv_t, f_bt, g_bt, aux,
+                                   o_proj_t):
+    """Issue 18 (served at B <= `kda.CHAIN_SMALL_B`): `kda_decode_fused_tkg_ip_q_pair` on stage B's own queues with N
+    (no other plan 7 letter), as "ip_n" against "ip_q" for one-row steps: the same compute instructions and operands
+    (q only moves DMA queues / issue order / staging slots) -> (part, yq, yinx). Device B 4: 110.8 us (without N
+    112.7) vs ip_q_pair 122.4."""
+    return _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, True,
+                         stage="B", q="N", slots_out=slots_out)
+
+
+def kda_decode_fused_tkg_ip_b_quad(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, slots_out, conv_t, f_bt, g_bt, aux,
+                                   o_proj_t):
+    """Issue 18 (served at B <= `kda.CHAIN_SMALL_B`): `kda_decode_fused_tkg_ip_q_quad` on stage B's own queues with N
+    -> (part, yq, yinx). Device B 4: 114.5 us (without N 116.5) vs ip_q_quad 126.6."""
+    return _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, True,
+                         stage="B", q="N", slots_out=slots_out, chain=4)
+
+
 def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, in_place,
                   stage=None, q="", slots_out=None, chain=2):
     """stage None: plan 9's body (copy outputs) / plan 20's (in place). stage "A" (in place only): plan 8's I/O
@@ -402,7 +461,17 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
     XS = RING - 1
     nisa.dma_copy(dst=ring[0:B, XS, :], src=x.ap(pattern=[[HID, B], [1, HID]], offset=0))
 
+    def load_split(dst_slot, src, base, ncol, kw=None):  # issue 18 P: WSPLIT column chunks, each its own DMA
+        cw = ncol // WSPLIT
+        for i in range(WSPLIT):
+            nisa.dma_copy(dst=ring[:, dst_slot, i * cw:(i + 1) * cw],
+                          src=src.ap(pattern=[[ncol, PMAX], [1, cw]], offset=base + i * cw),
+                          **(kw or ({"dge_mode": nisa.dge_mode.none} if P_DGE == "none" else {})))
+
     def load_tile(t):  # in-projection tile t of this program into ring slot t % RING (8 KiB per partition)
+        if "P" in q:
+            load_split(t % RING, w_in_t, (pid * NT + t) * PMAX * TW, TW)
+            return
         nisa.dma_copy(dst=ring[:, t % RING, :], src=w_in_t.ap(pattern=[[TW, PMAX], [1, TW]],
                                                               offset=(pid * NT + t) * PMAX * TW))
 
@@ -410,6 +479,9 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
     oslot = [RING + i if OPROJ_EARLY else (NT - RING + i) % RING for i in range(Hp)]
 
     def load_oproj(i):  # o_proj^T of the program's head i into its slot (8 KiB per partition)
+        if "P" in q:
+            load_split(oslot[i], o_proj_t, (h0 + i) * D * HID, HID)
+            return
         nisa.dma_copy(dst=ring[:, oslot[i], :], src=o_proj_t.ap(pattern=[[HID, D], [1, HID]],
                                                                  offset=(h0 + i) * D * HID), **dq("oproj", i))
 
@@ -963,7 +1035,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
 
     # ================= o_proj: z^T [B, ch] x o_proj^T [ch, 512 out] per head, fp32 PSUM over the heads (head
     # order) -> program p's fp32 partial, stored per 512-column chunk
-    NPS = 4 if "T" in q else 2  # plan 7 T: 4 staging slots (the stores' round trip no longer paces the copies)
+    NPS = nps_slots(q, HID)  # plan 7 T: 4 staging slots (the stores' round trip no longer paces the copies)
     PS = nl.ndarray((B, NPS, OCH), dtype=f32, buffer=nl.sbuf)
     for c in range(HID // OCH):
         po = nl.ndarray((B, OCH), dtype=f32, buffer=nl.psum)

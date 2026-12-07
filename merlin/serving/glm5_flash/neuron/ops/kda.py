@@ -102,6 +102,8 @@ IMPLS = {
         "nki": "kda_prefill(impl='nki', default from round 9 to plan 22; now the control of 'nki_f'): fused in-proj GEMM + NKI fusion barrier, fp32 "
                "conv/SiLU (plan 5: no barrier after it), one-hot conv-state select, then ONE NKI kernel per token "
                "block (plan 5: kda_prefill_nki.kda_prefill_tkg2, round 10's math software-pipelined across chunks; "
+               "issue 18: its bitwise 'bd' form kda_prefill_tkg2_bd, the per-head scales on VectorE and the Schur rounds "
+               "of each head pair on one block-diagonal [128, 128] operand; "
                "grid 2: l2norm, gate, beta, chunk-64 fp32 WY core with S in SBUF, gated RMSNorm -> bf16 o_proj input; "
                "the gate products f_b(f_a), g_b(g_a) fp32 since round 10, as the compiled torch path) and the o_proj "
                "GEMM (fp32 output since round 13); token blocks of BLOCK_HT // Hl rows",
@@ -314,7 +316,13 @@ def _make_hbm_copy():
 _HBM_COPY = _make_hbm_copy()  # built at import time: defining an nki.jit kernel while dynamo traces fails
 
 
-PREFILL_KERNEL = "kda_prefill_tkg2"  # plan 5: impl "nki" runs the software-pipelined kernel (kda.md "Plan 5")
+PREFILL_KERNEL = "kda_prefill_tkg2_bd"  # plan 5: impl "nki" runs the software-pipelined kernel (kda.md "Plan 5");
+#   issue 18: its "bd" form: the per-head beta scales on VectorE ("vs": fewer ScalarE activation-table switches) and
+#   the Schur inverse rounds of each head pair on one block-diagonal [128, 128] operand (half the fp32 TensorE
+#   instructions; the pair blocks written / read in place across partitions 64-127). Bitwise plan 5's tkg2 (z and
+#   state) on device, T 2048 / 4096 / 8192: 1213.1 / 2387.9 / 4786.4 us vs tkg2_vs 1335.8 / 2636.3 / 5250.2 vs tkg2
+#   1384.5 / 2683.0 / 5479.4 (kda.md "Issue 18"); "vs" and plan 5's ScalarE-scale form stay the named impls "nki2_vs"
+#   and "nki2_as"
 
 
 def _make_prefill_kernel(name: str = PREFILL_KERNEL):
@@ -353,7 +361,10 @@ _FRONT_KS = {impl: _make_front_kernel(spec[0]) for impl, spec in FRONT_KERNELS.i
 # the other prefill kernels by impl name: round 10's kernel (the retained control, with its "conv" barrier) and plan 5's
 # bench variants (same contract as impl "nki")
 PREFILL_KERNEL_NAMES = {"nki_r10": "kda_prefill_tkg", "nki2_hi_pair": "kda_prefill_tkg2_hi_pair",
-                        "nki2_vs": "kda_prefill_tkg2_vs", "nki3": "kda_prefill_tkg3"}
+                        "nki2_vs": "kda_prefill_tkg2_vs", "nki3": "kda_prefill_tkg3",
+                        "nki2_as": "kda_prefill_tkg2",  # issue 18: plan 5's served kernel (ScalarE scales), the control
+                        "nki2_s16": "kda_prefill_tkg2_s16",  # issue 18: stacked Schur rounds (bitwise; measured slower)
+                        "nki2_bd": "kda_prefill_tkg2_bd"}  # issue 18: impl "nki"'s kernel by name
 CONV_IN_KERNEL = ("nki3",)  # impls whose kernel runs the causal conv + SiLU itself (kda_prefill_tkg3's arguments)
 _PREFILL_KS = {impl: _make_prefill_kernel(n) for impl, n in PREFILL_KERNEL_NAMES.items()}
 PREFILL_PROGS = 2  # LNC2 grid: program p owns heads [p * Hl/2, (p + 1) * Hl/2)
@@ -845,6 +856,13 @@ DECODE_IN_PLACE = True  # plan 20: the engine's decode writes the pools from ins
 DECODE_IP_KERNEL = "ip_q"  # plan 7 (glm-gpu-01): the kernel `kda_decode_in_place` serves: "ip" (plan 8's stage B,
 #                         `kda_decode_fused_tkg_ip`) or "ip_q" (plan 7: queue re-plan, bitwise "ip"; served since
 #                         plan 10); read at trace
+DECODE_IP_SMALL_B = 8  # issue 18: `kda_decode_in_place` serves DECODE_IP_SMALL_B_KERNEL instead of "ip_q" at B <= this
+DECODE_IP_SMALL_B_KERNEL = "ip_n"  # (ip_q's HWDGE o_proj^T loads cost SP / ACT issue time 8 rows cannot hide: kernel
+#                         B 8 127.2 vs 122.9 us (ip), phase 154.5 vs 152.5, j22); issue 18: stage B with one partial
+#                         staging slot per o_proj chunk (`kda_decode_fused_tkg_ip_n`, bitwise ip / ip_q): device B 2 /
+#                         4 / 8 98.8 / 106.8 / 118.8 us vs ip 107.5 / 115.7 / 121.4 vs ip_q 107.0 / - / 127.7 (B 16:
+#                         153.7 vs ip_q 154.7 here, but j22 measured ip 14.9 us behind ip_q at 16: the switch stays at
+#                         8); DECODE_IP_SMALL_B 0 = always "ip_q"
 DECODE_IN_PLACE_TOL = {"ssm": 5e-8, "partial": 4e-4}  # plan 8 stage B (TensorE operand roles swapped): the
 #                         self-test's in-place vs copy region bound (batch slots' state, partial; yin, the conv pool and
 #                         the untouched slots stay bitwise); None = bitwise (stage A / plan 20: the same instructions)
@@ -858,6 +876,15 @@ def use_decode_kernel(fn):
     global _DECODE_OVERRIDE
     prev, _DECODE_OVERRIDE = _DECODE_OVERRIDE, fn
     return prev
+
+
+def served_ip_kernel_name(B=None) -> str:
+    """Issue 18: the in-place decode kernel `kda_decode_in_place` serves for B rows: DECODE_IP_KERNEL, except that the
+    served "ip_q" falls back to DECODE_IP_SMALL_B_KERNEL at B <= DECODE_IP_SMALL_B (B None: DECODE_IP_KERNEL). An
+    explicit probe arm or "ip" is served as named."""
+    if DECODE_IP_KERNEL == "ip_q" and B is not None and DECODE_IP_SMALL_B and B <= DECODE_IP_SMALL_B:
+        return DECODE_IP_SMALL_B_KERNEL
+    return DECODE_IP_KERNEL
 
 
 def decode_kernel_args(yin, w, conv_pool, ssm_pool, slots):
@@ -877,10 +904,16 @@ def decode_kernel_args(yin, w, conv_pool, ssm_pool, slots):
             w["g_b"], decode_aux(w, Hl))
 
 
-def decode_slots(slots, S: int, B: int):
+def decode_slots(slots, S: int, B: int, clamped: bool = False):
     """The kernels' slots [1, B] int32 clamped to [0, S - 1] (the DMA bounds check is oob_mode error); no cast when the
-    caller's slots already are int32 (the engine's are)."""
+    caller's slots already are int32 (the engine's are). clamped (issue 18): the caller guarantees int32 slots in
+    [0, S - 1] (the engine checks its slots on the host once per step, `engine.check_kda_slots`): no clamp (~4.7 us
+    per KDA layer at B 8, kda.md plan 20 "glue0 without clamp")."""
     sl = slots.reshape(1, B)
+    if clamped:
+        if sl.dtype != torch.int32:
+            raise TypeError(f"decode_slots(clamped=True) takes int32 slots, got {sl.dtype}")
+        return sl.contiguous()
     if sl.dtype != torch.int32:
         sl = sl.to(torch.int32)
     return torch.clamp(sl, 0, S - 1).contiguous()
@@ -990,15 +1023,20 @@ _FUSED_K_IP_P20 = _make_fused_decode_kernel_ip_p20()  # plan 8: plan 20's in-pla
 _FUSED_K_IP_A = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_a")  # plan 8: stage A, retained (bitwise)
 _FUSED_K_IP_Q = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_q")  # plan 7 (gpu): queue re-plan
 _FUSED_K_IP_ARMS = {}  # plan 7 (gpu): the probe's arms (`kda_decode_fused_tkg_ip_q_*`), built on first use
+_FUSED_K_IP_N = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_n")  # issue 18: the small-B kernel (built
+#                         at import time: defining an nki.jit kernel while dynamo traces fails)
 
 
 def ip_kernel(name: str):
-    """Plan 7 (glm-gpu-01): the in-place decode kernel caller of `name`: "ip" (plan 8's stage B), "ip_q" (plan 7) or a
-    plan 7 probe arm "ip_q_<letters>" (`kda_decode_fused_nki.kda_decode_fused_tkg_<name>`, built once)."""
+    """Plan 7 (glm-gpu-01): the in-place decode kernel caller of `name`: "ip" (plan 8's stage B), "ip_q" (plan 7), a
+    plan 7 probe arm "ip_q_<letters>" or (issue 18) "ip_n" (stage B + N: the small-B kernel)
+    (`kda_decode_fused_nki.kda_decode_fused_tkg_<name>`, built once)."""
     if name == "ip":
         return _FUSED_K_IP
     if name == "ip_q":
         return _FUSED_K_IP_Q
+    if name == "ip_n":
+        return _FUSED_K_IP_N
     if not name.startswith("ip_q_"):
         raise ValueError(f"no in-place decode kernel {name!r}")
     if name not in _FUSED_K_IP_ARMS:
@@ -1017,16 +1055,16 @@ def use_fused_decode_kernel(fn):
     return prev
 
 
-def decode_fused_args(x, w, conv_pool, ssm_pool, slots):
+def decode_fused_args(x, w, conv_pool, ssm_pool, slots, clamped: bool = False):
     """The fused decode kernel's inputs: x [B, 4096] bf16 (the layer input rows), the shard's load-time layouts
     (`decode_layouts`), the pools viewed 2-D (no copy: the kernel reads each row's slot by a scalar-offset DMA), the
     slots clamped to [0, S - 1] as int32 [1, B] (the DMA bounds check is oob_mode error) and round 11's aux (i15 plan 20:
-    the shard's load-time w["dec_aux"] when present)."""
+    the shard's load-time w["dec_aux"] when present). clamped (issue 18): see `decode_slots`."""
     S = conv_pool.shape[0]
     Hl = ssm_pool.shape[1]
     B = x.shape[0]
     return (x.contiguous(), w["w_in_t"], w["w_b_t"], conv_pool.view(S, -1), ssm_pool.view(S, -1),
-            decode_slots(slots, S, B), w["conv_t"], w["f_bT"], w["g_bT"], decode_aux(w, Hl), w["o_proj_t"])
+            decode_slots(slots, S, B, clamped), w["conv_t"], w["f_bT"], w["g_bT"], decode_aux(w, Hl), w["o_proj_t"])
 
 
 def _fused_decode_kernel(*args, retained: bool = False):
@@ -1078,7 +1116,8 @@ def kda_decode(x, w, conv_pool, ssm_pool, slots, impl=DECODE_IMPL, barrier: bool
     raise ValueError(f"kda_decode impl {impl!r}: 'nki' (default), 'nki_r17', 'nki_r11' or 'torch'")
 
 
-def kda_decode_in_place(x, w, conv_pool, ssm_pool, slots, with_yin: bool = False, retained: bool = False):
+def kda_decode_in_place(x, w, conv_pool, ssm_pool, slots, with_yin: bool = False, retained: bool = False,
+                        slots_clamped: bool = False):
     """Plan 20: one recurrent KDA step like `kda_decode` (impl "nki", same kernel math), the new conv / ssm state
     stored by the kernel straight into `conv_pool` / `ssm_pool` at `slots` (no `pool[slots] = new` copy). Returns the
     partial (+ yin [B, 3C + Hl + 256] bf16 with with_yin: the self-test). Bitwise the copy path's pools and partial
@@ -1093,12 +1132,13 @@ def kda_decode_in_place(x, w, conv_pool, ssm_pool, slots, with_yin: bool = False
     retained (plan 8, the bench / tests): True = plan 20's in-place kernel `kda_decode_fused_tkg_ip_p20`, "a" = plan
     8's stage A `kda_decode_fused_tkg_ip_a` (both bitwise the copy path), instead of the production stage B (batched
     heads: within DECODE_IN_PLACE_TOL of them; plan 7 (glm-gpu-01): DECODE_IP_KERNEL "ip_q" serves its queue re-plan,
-    bitwise stage B)."""
+    bitwise stage B; issue 18: "ip_n" at B <= DECODE_IP_SMALL_B, `served_ip_kernel_name`). slots_clamped (issue 18):
+    the caller guarantees int32 slots in [0, S - 1] (`decode_slots`): the kernel gets them without a clamp."""
     if _FUSED_K_IP is None:
         raise RuntimeError("kda_decode_in_place needs the fused NKI kernel (nki / libtorch_neuronx_lite missing)")
-    served = ip_kernel(DECODE_IP_KERNEL)  # plan 7 (gpu): DECODE_IP_KERNEL
+    served = ip_kernel(served_ip_kernel_name(None if x is None else x.shape[0]))  # plan 7 (gpu) / issue 18
     k = {False: served, True: _FUSED_K_IP_P20, "a": _FUSED_K_IP_A}[retained]  # plan 8: "ip_p20" / "ip_a"
-    parts, yq, yinx = k[DECODE_PROGS](*decode_fused_args(x, w, conv_pool, ssm_pool, slots))
+    parts, yq, yinx = k[DECODE_PROGS](*decode_fused_args(x, w, conv_pool, ssm_pool, slots, slots_clamped))
     partial = sum_parts(parts)  # fp32: heads [0, Hl/2) + heads [Hl/2, Hl), as `_decode_block_fused`
     if with_yin:
         return partial, torch.cat([yq, yinx], dim=1)
@@ -1106,22 +1146,40 @@ def kda_decode_in_place(x, w, conv_pool, ssm_pool, slots, with_yin: bool = False
 
 
 _FUSED_K_IP_PAIR = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_q_pair")  # gpu-mtp plan 4: MTP verify
+# issue 18: the chain kernels on stage B's own queues (`kda_decode_fused_tkg_ip_b_pair` / `_quad`; since the N fix
+# with one partial staging slot per o_proj chunk), served at B <= CHAIN_SMALL_B (0: always the ip_q chains). Device
+# (one LNC2 core, synthetic shard; outputs and both pools bitwise the ip_q chains over 4 chained steps), before N:
+# quad B 4 / 8 / 16 116.6 / 149.7 / 193.7 us vs ip_q 126.6 / 147.6 / 185.4; pair B 4 / 8 113.0 / 146.8 vs 122.4 /
+# 135.1; with N at B 4: quad 114.5, pair 110.8. B 4 is the solo verify's live block (uc-c1 plan 4: drows = n).
+CHAIN_SMALL_B = 4
+_FUSED_K_IP_B_CHAIN = {n: _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_b_" + {2: "pair", 4: "quad"}[n])
+                       for n in (2, 4)}  # n -> caller (built at import time, as every served kernel)
 
 
-def kda_decode_in_place_pair(x, w, conv_pool, ssm_pool, slots, slots_out, with_yin: bool = False):
+def chain_kernel(n: int, B: int):
+    """Issue 18: the in-place chain kernel caller for chains of n (2 / 4) rows over B rows: the ip_q pair / quad
+    (`_FUSED_K_IP_PAIR` / `_FUSED_K_IP_QUAD`), or at B <= CHAIN_SMALL_B the stage B queue arms."""
+    if CHAIN_SMALL_B and B <= CHAIN_SMALL_B:
+        return _FUSED_K_IP_B_CHAIN[n]
+    return {2: _FUSED_K_IP_PAIR, 4: _FUSED_K_IP_QUAD}[n]
+
+
+def kda_decode_in_place_pair(x, w, conv_pool, ssm_pool, slots, slots_out, with_yin: bool = False,
+                             slots_clamped: bool = False):
     """gpu-mtp plan 4 stage 3 (the C 128 MTP k = 1 verify): `kda_decode_in_place` in pair mode
     (`kda_decode_fused_nki.kda_decode_fused_tkg_ip_q_pair`): rows 2 i, 2 i + 1 are consecutive positions of one request
     read from slots[2 i] (== slots[2 i + 1], only read), row 2 i + 1 continuing from row 2 i's state and conv taps;
     row b's post-row state and taps go to slots_out[b] (distinct per row; row 2 i + 1's may be its pair's input slot:
     the MTP verify stores the accepted state in place (stage 3d), as the served in-place kernel does; padded pairs:
-    scratch slot 0 in and out). Same consumed-pools contract as `kda_decode_in_place`. -> partial (+ yin with with_yin)."""
+    scratch slot 0 in and out). Same consumed-pools contract as `kda_decode_in_place`. -> partial (+ yin with with_yin).
+    slots_clamped (issue 18): slots and slots_out are int32 in range already (`decode_slots`)."""
     if _FUSED_K_IP_PAIR is None:
         raise RuntimeError("kda_decode_in_place_pair needs the fused NKI kernel (nki / libtorch_neuronx_lite missing)")
     S = conv_pool.shape[0]
     B = x.shape[0]
-    args = decode_fused_args(x, w, conv_pool, ssm_pool, slots)
-    args = args[:6] + (decode_slots(slots_out, S, B),) + args[6:]
-    parts, yq, yinx = _FUSED_K_IP_PAIR[DECODE_PROGS](*args)
+    args = decode_fused_args(x, w, conv_pool, ssm_pool, slots, slots_clamped)
+    args = args[:6] + (decode_slots(slots_out, S, B, slots_clamped),) + args[6:]
+    parts, yq, yinx = chain_kernel(2, B)[DECODE_PROGS](*args)
     partial = sum_parts(parts)
     if with_yin:
         return partial, torch.cat([yq, yinx], dim=1)
@@ -1134,15 +1192,17 @@ _FUSED_K_IP_QUAD = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_q_q
 QUAD_SPLIT = 0
 
 
-def kda_decode_in_place_chain(x, w, conv_pool, ssm_pool, slots, slots_out, n: int, with_yin: bool = False):
+def kda_decode_in_place_chain(x, w, conv_pool, ssm_pool, slots, slots_out, n: int, with_yin: bool = False,
+                              slots_clamped: bool = False):
     """c8-mtp plan 1: the MTP verify's KDA kernel for chains of n = k + 1 rows (n 2: `kda_decode_in_place_pair`, the
     k = 1 verify; n 4: `kda_decode_fused_nki.kda_decode_fused_tkg_ip_q_quad`, the k = 3 verify): rows n i .. n i + n - 1
     are consecutive positions of one request read from slots[n i] (the same slot for the chain, read once up front),
     each row continuing from the previous row's state and conv taps; row b's post-row state and taps go to
     slots_out[b] (distinct per row; the chain's last row's may be the input slot: stored in place). Same
-    consumed-pools contract as `kda_decode_in_place`. -> partial (+ yin with with_yin)."""
+    consumed-pools contract as `kda_decode_in_place`. -> partial (+ yin with with_yin). slots_clamped (issue 18):
+    slots and slots_out are int32 in range already (`decode_slots`)."""
     if n == 2:
-        return kda_decode_in_place_pair(x, w, conv_pool, ssm_pool, slots, slots_out, with_yin)
+        return kda_decode_in_place_pair(x, w, conv_pool, ssm_pool, slots, slots_out, with_yin, slots_clamped)
     if n != 4:
         raise ValueError(f"kda_decode_in_place_chain: chains of 2 or 4 rows, got {n}")
     if _FUSED_K_IP_QUAD is None:
@@ -1153,9 +1213,9 @@ def kda_decode_in_place_chain(x, w, conv_pool, ssm_pool, slots, slots_out, n: in
     outs = []
     for r0 in range(0, B, step):
         sl, so = slots.reshape(-1)[r0:r0 + step], slots_out.reshape(-1)[r0:r0 + step]
-        args = decode_fused_args(x[r0:r0 + step], w, conv_pool, ssm_pool, sl)
-        args = args[:6] + (decode_slots(so, S, step),) + args[6:]
-        parts, yq, yinx = _FUSED_K_IP_QUAD[DECODE_PROGS](*args)
+        args = decode_fused_args(x[r0:r0 + step], w, conv_pool, ssm_pool, sl, slots_clamped)
+        args = args[:6] + (decode_slots(so, S, step, slots_clamped),) + args[6:]
+        parts, yq, yinx = chain_kernel(4, step)[DECODE_PROGS](*args)
         outs.append((sum_parts(parts), yq, yinx))
     partial = outs[0][0] if len(outs) == 1 else torch.cat([o[0] for o in outs], 0)
     if with_yin:

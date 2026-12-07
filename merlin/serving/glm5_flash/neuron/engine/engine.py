@@ -239,6 +239,20 @@ def _pad_rows(part, B: int):
     return torch.cat([part, torch.zeros((B - d,) + tuple(part.shape[1:]), dtype=part.dtype, device=part.device)], 0)
 
 
+KDA_SLOTS_CHECKED = True  # issue 18: the engine's decode KDA slots are int32 in [0, kda_slots) by construction (host
+#                         check `check_kda_slots` per step; the verify's device kin / kout are gathers of the checked
+#                         kall or 0): the KDA layers pass them unclamped (`kda.decode_slots(clamped=True)`), saving the
+#                         per-layer clamp (~4.7 us x 34 layers at B 8). False: every layer clamps (the old path).
+
+
+def check_kda_slots(values, n_slots: int):
+    """Issue 18: host check (once per step) that every KDA slot the step's decode / verify kernels get is in
+    [0, n_slots): the precondition of `KDA_SLOTS_CHECKED` (the kernels' DMA bounds check is oob_mode error)."""
+    bad = [v for v in values if not 0 <= int(v) < n_slots]
+    if bad:
+        raise ValueError(f"KDA slots out of range [0, {n_slots}): {bad[:8]}")
+
+
 def _attn_kda_decode(streams, w, conv_pool, ssm_pool, slots, mix, eps, hc=None, kslots=None, drows=None):
     """hc (plan 5, DECODE_FOLD_POST): this block's (hn, cf), computed by the caller with the previous layer's FFN
     hc_post folded in (`mhc.hc_post_pre_norm`); None: from the streams here.
@@ -260,12 +274,13 @@ def _attn_kda_decode(streams, w, conv_pool, ssm_pool, slots, mix, eps, hc=None, 
     # round 17: one fused kernel from h to the fp32 o_proj partial (it reads each row's conv / ssm slot itself)
     if kslots is not None:  # c8-mtp plan 1: kslots[2] (if given) = the chain length k + 1 (2: the pair kernel)
         n = kslots[2] if len(kslots) > 2 else 2
-        part = kda.kda_decode_in_place_chain(h, w["attn"], conv_pool, ssm_pool, kslots[0], kslots[1], n)
+        part = kda.kda_decode_in_place_chain(h, w["attn"], conv_pool, ssm_pool, kslots[0], kslots[1], n,
+                                             slots_clamped=KDA_SLOTS_CHECKED)
     elif kda.DECODE_IN_PLACE:
         # plan 20: the kernel also stores the new conv / ssm state into the pools at the slots, IN PLACE and hidden
         # from torch. CONTRACT: nothing below this call in this region reads conv_pool / ssm_pool
         # (kda.kda_decode_in_place; tests/test_kda_decode_in_place.py checks it)
-        part = kda.kda_decode_in_place(h, w["attn"], conv_pool, ssm_pool, slots)
+        part = kda.kda_decode_in_place(h, w["attn"], conv_pool, ssm_pool, slots, slots_clamped=KDA_SLOTS_CHECKED)
     else:
         part, conv2, ssm2 = kda.kda_decode(h, w["attn"], conv_pool, ssm_pool, slots)
         conv_pool[slots] = conv2
@@ -934,6 +949,7 @@ class Engine:
         """A plain decode step's region inputs for this group's rows (padded to B: slot 0, position 0, n_valid 0; with
         an arena, base 0 and one row per request)."""
         pad = B - len(rows)
+        check_kda_slots([r.slot for r in rows], self.ecfg.kda_slots)  # issue 18: KDA_SLOTS_CHECKED
         meta = {"slots": self._staged("slots", tuple(r.slot for r in rows) + (0,) * pad),
                 "start": self._i32([r.pos for r in rows] + [0] * pad),
                 "n_valid": self._staged("n_valid", (1,) * len(rows) + (0,) * pad), "B": B, "T": 1, "C": Cb}

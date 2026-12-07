@@ -28,8 +28,8 @@ class _Fake:
 def test_split_equals_one_call(monkeypatch):
     fake = _Fake()
     monkeypatch.setattr(kda, "_FUSED_K_IP_QUAD", fake)
-    monkeypatch.setattr(kda, "decode_fused_args", lambda x, w, c, s, sl: (
-        x, None, None, c, s, kda.decode_slots(sl, c.shape[0], x.shape[0]), None, None, None, None, None))
+    monkeypatch.setattr(kda, "decode_fused_args", lambda x, w, c, s, sl, clamped=False: (
+        x, None, None, c, s, kda.decode_slots(sl, c.shape[0], x.shape[0], clamped), None, None, None, None, None))
     monkeypatch.setattr(kda, "sum_parts", lambda p: p.sum(0))
     x = torch.randn(16, 5, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
     conv, ssm = torch.zeros(29, 4), torch.zeros(29, 4)

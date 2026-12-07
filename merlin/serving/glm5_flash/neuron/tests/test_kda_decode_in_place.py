@@ -71,7 +71,7 @@ def test_engine_and_selftest_regions_keep_the_contract():
         bad = pool_uses_after_in_place(inspect.getsource(fn))
         assert bad == [], (fn.__name__, bad)
     assert K.DECODE_IN_PLACE is True  # the engine's default
-    call = 'kda.kda_decode_in_place(h, w["attn"], conv_pool, ssm_pool, slots)'
+    call = 'kda.kda_decode_in_place(h, w["attn"], conv_pool, ssm_pool, slots, slots_clamped=KDA_SLOTS_CHECKED)'
     assert call in inspect.getsource(E._attn_kda_decode)
 
 
