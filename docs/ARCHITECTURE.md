@@ -7,11 +7,11 @@
             \                           /
              \   (NEVER cross-import)  /
               v                       v
-         merlin/{api, bench, runtime}
+         merlin/{api, bench, runtime, sim}
 ```
 
 ### Enforced Dependency Rules (`scripts/check_boundaries.py`)
-1. **Shared packages (`merlin.api`, `merlin.bench`, `merlin.runtime`)** have zero dependencies on any `merlin.serving.*` or `merlin.training.*` package, and must remain importable without PyTorch or Trainium SDKs installed.
+1. **Shared packages (`merlin.api`, `merlin.bench`, `merlin.runtime`, `merlin.sim`)** have zero dependencies on any `merlin.serving.*` or `merlin.training.*` package, and must remain importable without PyTorch or Trainium SDKs installed.
 2. **Every vertical stack (`merlin/serving/<P>`, `merlin/training/<P>`)** owns its own:
    - NKI kernels (`kernels/` or `neuron/ops/`),
    - KV cache management & host tier,
@@ -19,7 +19,7 @@
    - analytical / closed-loop simulator plugin (`sim/`),
    - tests, microbenches, Dockerfiles, and `KNOWN_DEAD_ENDS.md`.
 3. **Zero sibling cross-imports:** `merlin/serving/A` must never import `merlin/serving/B` or `merlin/training/*`. If `RL` rollouts talk to a serving engine, they interact over `merlin.api` (HTTP or `ServingBackend`).
-4. **Copy-and-adapt over premature abstraction:** When starting a new model or experiment, copy the closest working kernel or KV pool into your package and iterate freely. Promote code into `merlin/{api,bench,runtime}/` only when 3+ packages need the exact same stable primitive unchanged.
+4. **Copy-and-adapt over premature abstraction:** When starting a new model or experiment, copy the closest working kernel or KV pool into your package and iterate freely. Promote code into `merlin/{api,bench,runtime,sim}/` only when 3+ packages need the exact same stable primitive unchanged.
 
 ## VibeSys Integration
 

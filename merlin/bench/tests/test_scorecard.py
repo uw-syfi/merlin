@@ -29,3 +29,22 @@ def test_scorecard_roundtrip_and_render(tmp_path: Path):
     md = render_markdown_table(loaded)
     assert "`serving/ergo`" in md
     assert "**489.9**" in md
+
+
+def test_scorecard_sim_predicted_column():
+    card = Scorecard(
+        project="serving/ergo",
+        workload="agentx-uc-c32",
+        hardware="trn2.48xlarge",
+        date="2026-12-06",
+        commit="25c7e6f",
+        run_id="j490",
+        primary_metric="tok/s/chip",
+        primary_value=489.9,
+        sim_predicted=493.0,
+    )
+    assert card.sim_error_pct is not None
+    assert abs(card.sim_error_pct - 0.63278) < 1e-3
+    md = render_markdown_table([card])
+    assert "Sim Pred (Δ)" in md
+    assert "493.0 (+0.6%)" in md

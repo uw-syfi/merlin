@@ -1,0 +1,30 @@
+# Calibrated ServingStudio / Merlin simulator profile for Amazon Ergo C1 (pipelined DSPARK latency profile).
+# Grounded in trn2.48xlarge jobs j350, j358, j462 (35.1 tok/s P90, 38 ms plain / 53 ms verify).
+profile: C1
+arch: ergo_neuron_fp8_speculative
+hardware: trn2.48xlarge (16 chips / 64 LNC2)
+layout: v1cp-c32
+world: 64
+attn_tp: 16
+global_cp: 4
+kv_split: false
+global_kv_bytes: 2  # BF16 KV
+global_pages_per_rank: 2050
+local_pages_per_group: 64
+host_pages_per_group: 4096
+block_layers: 16
+prefill_block_layers: 1
+pipelined: true
+dspark:
+  enabled: true
+  batched: false
+  draft_tokens: 3
+  window: 32768
+  ahead: true
+calibration:
+  prefill_moe_skew_items: 13.0
+  decode_a_out_sync_bug: false
+  decode_cp_global_ms_128k: 0.35
+  drafter_c1_ms: 3.3
+  host_gap_decode_ms: 0.5
+  host_gap_prefill_ms: 3.0

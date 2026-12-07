@@ -10,6 +10,7 @@ Self-contained serving engine, NKI kernels, FP8 KV cache + host tier, DSPARK spe
 | `neuron/engine/` | `NeuronOps`, CP4 global attention (`cp_attn.py`), gated KV split (`stripes.py`), FP8 KV quant (`kvquant.py`), layouts, warm-up, runner, `cp_check` |
 | `dspark/` | Single-request pipelined (`drafter.py`) and batched C32 (`batch_drafter.py`) DSPARK speculative decoding + scheduler |
 | `service/` | OpenAI-compatible HTTP/SSE frontend (`frontend.py`), scheduler, paged/host KV cache (`kvcache.py`), pipelined `StepLoop`, worker, CPU stub |
+| `sim/` | Calibrated `ErgoCostModel`, virtual-clock scheduler replay (`replay.py`), 1-core kernel bench & L1 exporter (`kernel_bench.py`), CPU BIRSim helper (`birsim.py`), ServingStudio profiles & baselines |
 | `weights/` | MXFP4 → FP8 E4M3 expert converter, checkpoint loader, sharding, page-cache warming |
 | `reference/` | CPU FP32/BF16 reference model, synthetic configs, golden oracle records |
 | `tests/`, `neuron/tests/`, `dspark/tests/` | CPU unit, NKI simulator, and multi-rank CPU Gloo emulation tests |
@@ -24,6 +25,23 @@ merlin/serving/ergo/scripts/cpu-tests.sh
 
 # Or directly in a Python environment with PyTorch + test extras installed:
 ERGO_CPU_SYNC_COLL=1 pytest -q -m "not device" merlin/serving/ergo
+```
+
+## Simulator & Single-Chip Workflows (No Full Node Required)
+
+See [`docs/SIMULATOR_WORKFLOW.md`](../../../docs/SIMULATOR_WORKFLOW.md) for the complete CPU-only, single-chip (`trn2.3xlarge`), and full-node guide:
+
+```bash
+# Pure CPU: replay real Ergo Scheduler + BatchSpecScheduler on calibrated step costs (<1 s)
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini \
+    --compare-cost decode_a_out_sync_bug=false
+
+# Single Trainium2 chip (1 core): benchmark skewed MoE prefill + export ServingStudio L1 rows
+python3 -m merlin.serving.ergo.sim.kernel_bench --op moe_prefill --backend device --skew real --export /tmp/moe.jsonl
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-medium --compare-bench /tmp/moe.jsonl
+
+# Single Trainium2 chip (4 cores / 4 synthetic layers): real CP2 + FP8 KV + batched DSPARK service
+ERGO_WEIGHTS=synth:4:0 python3 -m merlin.serving.ergo.service --profile TRN2_1CHIP --host 127.0.0.1 --port 8000
 ```
 
 ## Serving

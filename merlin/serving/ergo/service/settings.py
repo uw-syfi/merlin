@@ -76,6 +76,19 @@ PROFILES: dict[str, Profile] = {
     # Small device bring-up profile (4 cores, synthetic weights)
     "BRINGUP4": Profile("BRINGUP4", runner="neuron", layout="bringup4", max_context=8192, global_pages=64,
                         local_pages=64, max_seqs=4, prefill_chunk=1024, max_decode_rows=8, reasoning_parser=False),
+    # Single Trainium2 chip (trn2.3xlarge, 4 LNC2 cores / 96 GB HBM) full-feature dev profile:
+    # exercises real CP2, DP2 SP prefill, EP4 NKI MoE, FP8 global KV, and batched DSPARK on 4 truncated layers
+    # (run with ERGO_WEIGHTS=synth:4:0).
+    "TRN2_1CHIP": Profile("TRN2_1CHIP", runner="neuron", layout="1chip-cp2-fp8", bench_concurrency=4,
+                          max_context=16384, global_pages=256, local_pages=64, host_pages=1024, max_seqs=4,
+                          prefill_chunk=1024, max_decode_rows=8, sp_prefill=True, sp_oldest=True,
+                          admit_hit_first=True, prefill_seqs_per_group=1, dspark_n=3, dspark_batch=1,
+                          dspark_max_track=8, dspark_batch_rows=16, reasoning_parser=False,
+                          engine_options="block=1;cp_fixed_pages=256;moe_decode=nki;moe_prefill=nki2;"
+                                         "block_prefill=1;local_attn=fused",
+                          env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,16,64,256,1024",
+                          dspark_batch_env="ERGO_DECODE_ROWS=8,16,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
+                                           "ERGO_MOE_DECODE_MAX_ROWS=16;ERGO_CP_SHARED_S=4"),
     # Throughput profile (concurrency 32): FP8 global KV with 256k gated split, host KV tier,
     # NKI decode/prefill MoE, fused local decode attention, capacity-aware SP scheduler, and
     # batched DSPARK speculative decoding (dspark_n=3, dspark_batch=1, BF16 draft rings, 3600 pages).

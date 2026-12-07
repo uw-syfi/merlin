@@ -26,10 +26,20 @@ class Scorecard:
     valid: bool = True
     accuracy_gate: str = "pass"
     notes: str = ""
+    sim_predicted: float | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def sim_error_pct(self) -> float | None:
+        if self.sim_predicted is None or self.primary_value == 0:
+            return None
+        return 100.0 * (self.sim_predicted - self.primary_value) / self.primary_value
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if d.get("sim_predicted") is None:
+            d.pop("sim_predicted", None)
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Scorecard:
@@ -47,15 +57,32 @@ def load_scorecards(root: Path) -> list[Scorecard]:
 
 
 def render_markdown_table(cards: list[Scorecard]) -> str:
-    header = [
-        "| Project | Workload | Primary Metric | Value | Gate | Run | Date | Commit | Notes |",
-        "|---|---|---|---:|---|---|---|---|---|",
-    ]
+    has_sim = any(c.sim_predicted is not None for c in cards)
+    if has_sim:
+        header = [
+            "| Project | Workload | Primary Metric | Value | Sim Pred (Δ) | Gate | Run | Date | Commit | Notes |",
+            "|---|---|---|---:|---:|---|---|---|---|---|",
+        ]
+    else:
+        header = [
+            "| Project | Workload | Primary Metric | Value | Gate | Run | Date | Commit | Notes |",
+            "|---|---|---|---:|---|---|---|---|---|",
+        ]
     rows = []
     for c in sorted(cards, key=lambda x: (x.project, x.workload, -x.primary_value)):
         status = c.accuracy_gate if c.valid else f"INVALID ({c.accuracy_gate})"
-        rows.append(
-            f"| `{c.project}` | `{c.workload}` | {c.primary_metric} | **{c.primary_value:.1f}** "
-            f"| {status} | `{c.run_id}` | {c.date} | `{c.commit}` | {c.notes} |"
-        )
+        if has_sim:
+            if c.sim_predicted is not None and c.sim_error_pct is not None:
+                sim_cell = f"{c.sim_predicted:.1f} ({c.sim_error_pct:+.1f}%)"
+            else:
+                sim_cell = "—"
+            rows.append(
+                f"| `{c.project}` | `{c.workload}` | {c.primary_metric} | **{c.primary_value:.1f}** "
+                f"| {sim_cell} | {status} | `{c.run_id}` | {c.date} | `{c.commit}` | {c.notes} |"
+            )
+        else:
+            rows.append(
+                f"| `{c.project}` | `{c.workload}` | {c.primary_metric} | **{c.primary_value:.1f}** "
+                f"| {status} | `{c.run_id}` | {c.date} | `{c.commit}` | {c.notes} |"
+            )
     return "\n".join(header + rows) + "\n"

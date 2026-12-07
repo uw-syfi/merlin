@@ -21,7 +21,7 @@
 
 Hardware bring-up moves fastest when model-specific NKI kernels, KV cache layouts, schedulers, and megakernels are **not** prematurely abstracted across dissimilar architectures.
 
-- **`merlin/{api,bench,runtime}/`** holds *only* genuinely model-agnostic pieces: the OpenAI-compatible serving contract (`ServingBackend`), standardized benchmark scorecards, and minimal Neuron/CPU-emulation plumbing.
+- **`merlin/{api,bench,runtime,sim}/`** holds *only* genuinely model-agnostic pieces: the OpenAI-compatible serving contract (`ServingBackend`), standardized benchmark scorecards, minimal Neuron/CPU-emulation plumbing, and the shared simulator / ServingStudio L1 contract (`merlin.sim`).
 - **`merlin/serving/<model>/`** and **`merlin/training/<workload>/`** are **self-contained vertical stacks** (each model owns its NKI kernels, engine, KV cache, and/or `megakernel/` subdir). Sibling stacks never import from one another (enforced in CI by [`scripts/check_boundaries.py`](scripts/check_boundaries.py)). Copy-and-adapt is preferred over premature cross-model coupling.
 - **`.vibesys/tasks/`** holds reproducible VibeSys task contracts and evaluators at the repo root.
 
@@ -32,9 +32,11 @@ Hardware bring-up moves fastest when model-specific NKI kernels, KV cache layout
 | [`merlin/api/`](merlin/api/) | Model-agnostic OpenAI/SSE schemas & `ServingBackend` protocol |
 | [`merlin/bench/`](merlin/bench/) | Standardized benchmark `Scorecard` schema & leaderboard generator |
 | [`merlin/runtime/`](merlin/runtime/) | Shared Neuron / CPU-emulation environment helpers |
+| [`merlin/sim/`](merlin/sim/) | Shared pure-Python simulator contract (`KernelRow`, `StepCostModel`, `VirtualClock`, ServingStudio bridge, Trn2 fabric baselines) |
 | [`merlin/serving/<model>/`](merlin/serving/) | Self-contained model serving stacks and Trainium2 NKI megakernels |
 | [`merlin/training/rl/`](merlin/training/rl/) | RL post-training (rollouts, learner weight sync, policy updates) |
 | [`.vibesys/tasks/`](.vibesys/tasks/) | VibeSys device-job contracts & evaluators |
+| [`docs/SIMULATOR_WORKFLOW.md`](docs/SIMULATOR_WORKFLOW.md) | CPU-only, single-chip (`trn2.3xlarge`), and full-node contributor workflows |
 | [`docs/TRN2_PITFALLS.md`](docs/TRN2_PITFALLS.md) | Shared `neuronx-cc` / Trainium2 lessons across all projects |
 | [`docs/LEADERBOARD.md`](docs/LEADERBOARD.md) | Validated benchmark scorecards across stacks |
 
@@ -48,10 +50,13 @@ pip install -e ".[dev,api]"
 # 1. Verify package isolation boundaries
 python3 scripts/check_boundaries.py
 
-# 2. Run pure-Python shared shell tests
-pytest -q merlin/api merlin/bench
+# 2. Run pure-Python shared shell + simulator contract tests
+pytest -q merlin/api merlin/bench merlin/sim
 
-# 3. Run Ergo CPU + NKI simulator tests (requires PyTorch + ergo-dev image or .[ergo] + torch)
+# 3. Run CPU scheduler-in-the-loop replay for Ergo (virtual clock, <1 s, no PyTorch needed)
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini
+
+# 4. Run Ergo CPU + NKI simulator tests (requires PyTorch + ergo-dev image or .[ergo] + torch)
 merlin/serving/ergo/scripts/cpu-tests.sh
 ```
 
@@ -60,7 +65,7 @@ merlin/serving/ergo/scripts/cpu-tests.sh
 All changes to `main` go through Pull Requests (direct pushes to `main` are blocked by repository ruleset). See [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Issues are tagged by:
 - **Area:** `area:ergo`, `area:glm`, `area:multimodal`, `area:megakernel`, `area:shared`
 - **Type:** `type:nki-kernel`, `type:perf`, `type:kv-cache`, `type:spec-decode`, `type:runtime`
-- **Hardware / Priority:** `hw:trn2`, `priority:high`
+- **Hardware / Priority:** `hw:trn2`, `hw-req:cpu-only`, `hw-req:1-chip`, `hw-req:full-node`, `priority:high` (see [`docs/SIMULATOR_WORKFLOW.md`](docs/SIMULATOR_WORKFLOW.md))
 
 ## License
 

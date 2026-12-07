@@ -2,10 +2,10 @@
 """Enforce Merlin's package isolation boundaries via static AST inspection.
 
 Rules:
-  1. Shared packages (`merlin.api`, `merlin.bench`, `merlin.runtime`) may NEVER import
+  1. Shared packages (`merlin.api`, `merlin.bench`, `merlin.runtime`, `merlin.sim`) may NEVER import
      from `merlin.serving.*` or `merlin.training.*`.
   2. Every project under `merlin/serving/<P>` or `merlin/training/<P>` may import from
-     `merlin.{api,bench,runtime}` and its own subtree, NEVER from a sibling project.
+     `merlin.{api,bench,runtime,sim}` and its own subtree, NEVER from a sibling project.
 
 Usage:
   python3 scripts/check_boundaries.py
@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MERLIN_DIR = ROOT / "merlin"
-SHARED_PKGS = {"api", "bench", "runtime"}
+SHARED_PKGS = {"api", "bench", "runtime", "sim"}
 DOMAIN_PKGS = {"serving", "training"}
 
 

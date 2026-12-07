@@ -31,6 +31,7 @@ jobs:
               - 'merlin/api/**'
               - 'merlin/bench/**'
               - 'merlin/runtime/**'
+              - 'merlin/sim/**'
               - 'scripts/**'
               - 'pyproject.toml'
             ergo:
@@ -66,7 +67,7 @@ jobs:
       - name: Ruff syntax & undefined-name lint
         run: ruff check merlin scripts
       - name: Shared pure-Python tests
-        run: pytest -q merlin/api merlin/bench
+        run: pytest -q merlin/api merlin/bench merlin/sim
       - name: Verify leaderboard renderer
         run: python3 scripts/render_leaderboard.py && git diff --exit-code docs/LEADERBOARD.md
 
@@ -100,6 +101,7 @@ jobs:
             merlin/serving/ergo/tests/test_cp_attn_index.py \
             merlin/serving/ergo/tests/test_engine_warmup.py \
             merlin/serving/ergo/tests/test_engine_weights.py \
+            merlin/serving/ergo/tests/test_ergo_sim.py \
             merlin/serving/ergo/dspark/tests/test_accept.py \
             merlin/serving/ergo/dspark/tests/test_dspark_sched.py \
             merlin/serving/ergo/dspark/tests/test_dspark_pipeline.py \

@@ -1,0 +1,150 @@
+# Simulator-Native & Hardware-Tiered Contributor Guide
+
+Merlin is designed so contributors **do not need a full 16-chip `trn2.48xlarge` node** to develop, test, and estimate end-to-end performance impact. Every workflow is organized into three hardware tiers, connected by the shared [`merlin/sim/`](../merlin/sim/) contract and [ServingStudioSim](https://github.com/SyFI-ServingStudio/ServingStudioSim).
+
+---
+
+## 1. Hardware Access Matrix
+
+Filter GitHub issues by the `hw-req:*` label that matches your available hardware:
+
+| Tier & Label | Hardware Needed | What You Can Own & Verify Locally | PR Evidence Before Tier-2 Merge |
+|---|---|---|---|
+| **Tier 0** (`hw-req:cpu-only`) | Any Linux/macOS CPU (laptop or CI) | Scheduler policies, prefix/host-tier KV cache, `BatchSpecScheduler`, tokenizer/API, engine control flow, simulator calibration, NKI kernel drafting (`nki.simulate` + CPU BIRSim) | Unit & Gloo CPU tests + CPU scheduler-in-the-loop replay A/B (`replay.py`) + BIRSim parity (in `ergo-dev:local`) |
+| **Tier 1** (`hw-req:1-chip`) | 1× Trainium2 chip (`trn2.3xlarge`, 4 LNC2 cores / 96 GB HBM) | All single-core NKI kernels (`moe_ep_decode`, `moe_ep_prefill`, `moe_router`, `decode_gather_dyn`/`flat`, `attn_local`, `attn_draft`), `neuron-profile` tuning, 4-layer truncated CP2/CP4 + FP8 KV + DSPARK engine bring-up | 1-core silicon parity & latency (`kernel_bench.py --export rows.jsonl`) + 16-chip ServingStudio/replay projection |
+| **Tier 2** (`hw-req:full-node`) | 16× Trainium2 chips (`trn2.48xlarge`, 64 LNC2 cores) | 64-rank collective tuning, full-model HBM/warm-up budgeting, full-model accuracy (`fr`) gates, AgentX C32/C1 scoring, simulator baseline recalibration | Maintainer-triggered `run-device-gate` + updated `sim/baselines/` & `bench/results/` scorecard |
+
+---
+
+## 2. Tier 0 Workflow: Pure CPU (0 Trainium Chips)
+
+### A. Pure-Python install (no PyTorch or Neuron SDK needed)
+
+```bash
+pip install -e ".[dev,api]"
+python3 scripts/check_boundaries.py
+pytest -q merlin/api merlin/bench merlin/sim
+```
+
+### B. Scheduler-in-the-loop virtual-clock replay (real Ergo scheduler on CPU)
+
+Instead of duplicating scheduler logic in a separate simulator, [`ErgoSimRunner`](../merlin/serving/ergo/sim/sim_runner.py) plugs directly into Ergo's real `Scheduler`, `BatchSpecScheduler`, and `KVGroup` prefix cache, pricing each real `StepBatch` through [`ErgoCostModel`](../merlin/serving/ergo/sim/cost_model.py) (calibrated within ±7% across `j350`/`j358`/`j504`/`j538`/`j540`/`j565`):
+
+```bash
+# 1. Baseline C32 batched DSPARK replay (<1 s on CPU):
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini
+
+# 2. A/B test a scheduler policy change (e.g. decode_target_ms or sp_resume_min):
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-medium \
+    --compare-profile decode_target_ms=400
+
+# 3. Price an engine or kernel improvement before touching hardware:
+#    e.g., fixing the block=1 NeuronOps._timed() self.a_out sync stall:
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini \
+    --compare-cost decode_a_out_sync_bug=false
+
+#    e.g., cross-rank hot-expert replication capping prefill MoE at 6 items/program:
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini \
+    --compare-cost prefill_hot_expert_cap_items=6.0
+```
+
+### C. Verify simulator calibration
+
+```bash
+python3 -m merlin.sim align merlin/serving/ergo/sim/baselines/alignment.json --strict
+python3 -m merlin.sim inspect-rows merlin/serving/ergo/sim/baselines/l1_rows.jsonl
+```
+
+### D. Multi-rank CPU Gloo engine tests & NKI simulation
+
+With CPU PyTorch (`pip install -e ".[dev,ergo]"` + CPU `torch`), you can test distributed `ErgoEngine` + `NeuronOps` + `Scheduler` on CPU via Gloo:
+
+```bash
+ERGO_CPU_SYNC_COLL=1 pytest -q merlin/serving/ergo/tests/test_ergo_sim.py \
+    merlin/serving/ergo/tests/test_scheduler.py \
+    merlin/serving/ergo/tests/test_spec_batch.py
+```
+
+Inside the `ergo-dev:local` Docker image (which includes `nki` and `neuronx-cc`, **zero Neuron hardware attached**), you can run both NKI functional simulation (`--backend sim`) and real Trainium2 NEFF compilation + CPU BIRSim (`--backend birsim`):
+
+```bash
+# Functional NKI simulation (catches math bugs):
+python3 -m merlin.serving.ergo.sim.kernel_bench --op moe_prefill --backend sim --skew real --tiny
+
+# Real neuronx-cc compile + CPU BIRSim execution (catches SBUF/PSUM/stride/DGE bugs):
+python3 -m merlin.serving.ergo.sim.kernel_bench --op moe_router --backend birsim --skew real --tiny
+```
+
+---
+
+## 3. Tier 1 Workflow: Single Trainium2 Chip (`trn2.3xlarge`, 4 LNC2 Cores)
+
+Almost all of Ergo's bottleneck NKI kernels (`moe_ep_prefill`, `moe_ep_decode`, `moe_router_rows`, `decode_gather_dyn`, `attn_local`, `attn_draft`) run on **1 LNC2 core** at exact production per-rank dimensions (`H=8192, I=4096, E_L=4, head_dim=128`).
+
+### Step 1: Benchmark & parity-check your kernel on 1 core (with realistic routing skew)
+
+Always use `--skew real` for MoE kernels so single-core benchmarks reproduce Ergo's real ~13–14 item critical path rather than uniform routing (~4 items):
+
+```bash
+python3 -m merlin.serving.ergo.sim.kernel_bench \
+    --op moe_prefill --backend device --skew real --iters 10 \
+    --export /tmp/my_moe_prefill.jsonl
+
+# Validate exported L1 JSONL rows:
+python3 -m merlin.sim inspect-rows /tmp/my_moe_prefill.jsonl
+```
+
+### Step 2: Project your 1-chip result to a full 16-chip (`trn2.48xlarge`) node on CPU
+
+**Option A — Merlin built-in scheduler replay (zero extra repos):**
+```bash
+python3 -m merlin.serving.ergo.sim.replay \
+    --profile C32 --trace agentx-medium \
+    --compare-bench /tmp/my_moe_prefill.jsonl
+```
+
+**Option B — Full ServingStudioSim layout/trace sweep (when you have a local `ServingStudioSim` checkout):**
+```bash
+python3 -m merlin.sim servingstudio-import \
+    --sim-repo /path/to/ServingStudioSim \
+    --model ergo \
+    --bench /tmp/my_moe_prefill.jsonl \
+    --db /tmp/ergo_pr_profile.db --run
+```
+
+### Step 3: Multi-rank engine integration on 1 chip (4 LNC2 cores, 4 truncated layers)
+
+Use the `1chip-cp2-fp8` (`TP=2 × DP=2`, `CP2`, `EP=4`, FP8 global KV) or `1chip-cp4-fp8` (`TP=1 × DP=4`, `CP4`, `EP=4`, FP8 global KV) layouts with 4 synthetic layers (`ERGO_WEIGHTS=synth:4:0`, ~16 GiB/core HBM — fits comfortably on a single `trn2.3xlarge`):
+
+```bash
+ERGO_WEIGHTS=synth:4:0 python3 -m merlin.serving.ergo.service \
+    --profile TRN2_1CHIP --host 127.0.0.1 --port 8000
+```
+
+Attach your 1-core parity + latency JSONL and your projected 16-chip replay delta to your PR.
+
+---
+
+## 4. Tier 2 Workflow: Full Node (`trn2.48xlarge`, Maintainer Gate)
+
+External PRs never auto-execute on `trn2.48xlarge`. Once Tier-0/Tier-1 evidence is clean:
+1. A maintainer triggers the `run-device-gate` validation on `trn2.48xlarge` (accuracy `fr` gate + AgentX / bench timing).
+2. Whenever a major optimization lands, refresh:
+   - `merlin/serving/<model>/sim/baselines/l1_rows.jsonl` (new verified L1 kernel timings),
+   - `merlin/serving/<model>/sim/baselines/alignment.json` (verify `python3 -m merlin.sim align ... --strict`),
+   - `merlin/serving/<model>/bench/results/baselines.json` (include `sim_predicted` alongside measured `primary_value`) and run `python3 scripts/render_leaderboard.py`.
+
+If a hardware run diverges from `sim_predicted` by >10%, treat the mismatch as a **bug detector**: both Ergo's skewed prefill MoE bottleneck (`j540`: 16.4 vs 7.4 ms/layer) and the `block=1` `_timed()` sync stall (`j565`) were surfaced directly by sim-vs-hardware deltas.
+
+---
+
+## 5. Onboarding Another Merlin Model onto `merlin/sim/`
+
+To make any other vertical stack (`glm5_flash`, `flux3_action`, `qwen3_tts`, etc.) simulator-native:
+
+1. Create `merlin/serving/<model>/sim/` with:
+   - `cost_model.py` implementing `merlin.sim.StepCostModel` (supporting `.with_bench_rows()`),
+   - `kernel_bench.py` exporting `merlin.sim.KernelRow` JSONL (`--backend ref|sim|birsim|device --export`),
+   - `baselines/l1_rows.jsonl` and `baselines/alignment.json`.
+2. Add a CPU test verifying `alignment.json` tolerance and `kernel_bench.py --backend ref --export`, and add it to `.github/workflows/ci.yml`.
+3. Reuse `merlin/sim/fabrics/trn2_48xl.jsonl` for shared 64-core Trainium2 collective baselines rather than re-measuring fabric rows per model.

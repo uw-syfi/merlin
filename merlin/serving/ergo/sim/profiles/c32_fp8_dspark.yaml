@@ -1,0 +1,32 @@
+# Calibrated ServingStudio / Merlin simulator profile for Amazon Ergo C32 (batched DSPARK default).
+# Grounded in trn2.48xlarge jobs j516, j537, j538, j540, j565.
+profile: C32
+arch: ergo_neuron_fp8_speculative
+hardware: trn2.48xlarge (16 chips / 64 LNC2)
+layout: v1cpsg8-c32
+world: 64
+attn_tp: 16
+global_cp: 4
+kv_split: true
+kv_split_from: 262144
+global_kv_bytes: 1  # FP8 E4M3 + fp32 per-token scales
+global_pages_per_rank: 3600
+local_pages_per_group: 128
+host_pages_per_group: 24576
+block_layers: 1
+prefill_block_layers: 1
+dspark:
+  enabled: true
+  batched: true
+  draft_tokens: 3
+  max_track: 32
+  batch_rows_per_group: 32
+  cp_shared_s: 4
+  moe_decode_1pass: true
+  ring8: false  # j538: FP8 draft rings cost +116 ms/verify step on torch ring path
+calibration:
+  prefill_moe_skew_items: 13.0  # j540: 16.4-17.2 ms/layer vs 7.4 ms uniform (4 items)
+  decode_a_out_sync_bug: true   # j565: block=1 NeuronOps._timed() self.a_out aliasing (~+66 ms)
+  decode_cp_global_ms_128k: 1.50
+  host_gap_decode_ms: 7.7
+  host_gap_prefill_ms: 8.0

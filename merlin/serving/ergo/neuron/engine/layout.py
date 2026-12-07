@@ -237,6 +237,13 @@ PRESETS: dict[str, LayoutConfig] = {
     "v1cpsg-c32-t": LayoutConfig(name="v1cpsg-c32-t", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64,
                                  moe_tp=1, dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True,
                                  kv_split_from=4096, kv_split_rep_pages=24, notes="gated split, truncated check"),
+    # Single-chip Trainium2 (trn2.3xlarge, 4 LNC2 cores) full-feature dev layouts (use with truncated 4-layer synth:4:0)
+    "1chip-cp2-fp8": LayoutConfig(name="1chip-cp2-fp8", replicas=1, attn_tp=2, attn_dp=2, moe_ep=4, dense_tp=4,
+                                  lm_tp=4, cores=4, global_cp_over_dp=True, global_kv_dtype="fp8",
+                                  notes="Single Trainium2 chip (4 LNC2 cores): CP2, DP2 SP prefill, EP4 MoE, FP8 global KV"),
+    "1chip-cp4-fp8": LayoutConfig(name="1chip-cp4-fp8", replicas=1, attn_tp=1, attn_dp=4, moe_ep=4, dense_tp=4,
+                                  lm_tp=4, cores=4, global_cp_over_dp=True, global_kv_dtype="fp8",
+                                  notes="Single Trainium2 chip (4 LNC2 cores): CP4, DP4 SP prefill, EP4 MoE, FP8 global KV"),
     # Small bring-up / CPU test presets
     "bringup8": LayoutConfig(name="bringup8", replicas=1, attn_tp=8, attn_dp=1, moe_ep=8, dense_tp=8, lm_tp=8, cores=8),
     "bringup4": LayoutConfig(name="bringup4", replicas=1, attn_tp=4, attn_dp=1, moe_ep=4, dense_tp=4, lm_tp=4, cores=4),

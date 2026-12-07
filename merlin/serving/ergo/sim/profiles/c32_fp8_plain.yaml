@@ -1,0 +1,25 @@
+# Calibrated ServingStudio / Merlin simulator profile for Amazon Ergo C32 (plain FP8 decode, no DSPARK).
+# Grounded in trn2.48xlarge 1-hour run j516 (505.8 tok/s/chip) and j490 (489.9 tok/s/chip).
+profile: C32_PLAIN
+arch: ergo_neuron_fp8
+hardware: trn2.48xlarge (16 chips / 64 LNC2)
+layout: v1cpsg8-c32
+world: 64
+attn_tp: 16
+global_cp: 4
+kv_split: true
+kv_split_from: 262144
+global_kv_bytes: 1
+global_pages_per_rank: 3900
+local_pages_per_group: 128
+host_pages_per_group: 24576
+block_layers: 1
+prefill_block_layers: 1
+dspark:
+  enabled: false
+calibration:
+  prefill_moe_skew_items: 13.0
+  decode_a_out_sync_bug: true
+  decode_cp_global_ms_128k: 1.50
+  host_gap_decode_ms: 7.7
+  host_gap_prefill_ms: 8.0
