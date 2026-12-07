@@ -1178,6 +1178,14 @@ and 9; the startup self-test kda_decode_in_place runs the served kernel (its log
 
 ## Issue 18: small-batch decode dispatch, the hoisted slot clamp, the decode tail and the paired Schur rounds
 
+**Opt-in until the full-stack gate.** All three serving changes are off by default (main's paths unchanged) and
+switched on at import by environment flags: `GLM_KDA_DECODE_SMALL_B=1` (ip_n at `B <= 8`, the stage B + N chains at
+`B <= 4`; off: `DECODE_IP_SMALL_B = CHAIN_SMALL_B = 0`), `GLM_KDA_SLOTS_PRECLAMPED=1` (the engine's host slot check
+and `slots_clamped=True`; off: the per-layer device clamp), `GLM_KDA_PREFILL_BD=1` (impl "nki" serves tkg2_bd; it is
+always reachable as impl "nki2_bd"). The device numbers below are standalone kernel times; the decode wins are a few
+us per layer and may not survive a multi-layer XLA region (the region measurements on #53), so they are not default.
+The bullets below describe the behaviour with the flags on.
+
 - **Batch-aware served kernel** (`kda.served_ip_kernel_name`): with `DECODE_IP_KERNEL = "ip_q"`, `kda_decode_in_place`
   serves `DECODE_IP_SMALL_B_KERNEL = "ip_n"` (stage B + N, below) at `B <= DECODE_IP_SMALL_B = 8` and ip_q above.
   Basis: the plan 7 table (j22): kernel B 8 122.9 (ip) vs 127.2 (ip_q), B 16 164.4 vs 150.0; composed phase B 8 152.5
@@ -1226,7 +1234,7 @@ and 9; the startup self-test kda_decode_in_place runs the served kernel (its log
   ACT 119.7 vs 119.8), and fewer, larger partial stores lose (per 4 / 8 chunks: 119.6 / 121.3 vs 118.8). Not kept.
   (Stage B does not compile for B = 1 with this host's compiler (verifier: checkMatmultOutputs), before and after the
   issue's changes.)
-- **Prefill (item 4).** Served kernel now `kda_prefill_tkg2_bd`, bitwise plan 5's tkg2 (z and the state) on device:
+- **Prefill (item 4).** `kda_prefill_tkg2_bd` (`GLM_KDA_PREFILL_BD=1`), bitwise plan 5's tkg2 (z and the state) on device:
   T 2048 / 4096 / 8192 1213.1 / 2387.9 / 4786.4 us vs tkg2_vs 1335.8 / 2636.3 / 5250.2 vs tkg2 1384.5 / 2683.0 / 5479.4
   (-12.4 / -11.0 / -12.6 % vs tkg2). Two changes:
   - "vs" (plan 5's per-head beta scales on VectorE instead of ScalarE: fewer activation-table switches): -3.5 / -1.8 /

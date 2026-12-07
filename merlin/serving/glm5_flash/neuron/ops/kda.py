@@ -102,8 +102,8 @@ IMPLS = {
         "nki": "kda_prefill(impl='nki', default from round 9 to plan 22; now the control of 'nki_f'): fused in-proj GEMM + NKI fusion barrier, fp32 "
                "conv/SiLU (plan 5: no barrier after it), one-hot conv-state select, then ONE NKI kernel per token "
                "block (plan 5: kda_prefill_nki.kda_prefill_tkg2, round 10's math software-pipelined across chunks; "
-               "issue 18: its bitwise 'bd' form kda_prefill_tkg2_bd, the per-head scales on VectorE and the Schur rounds "
-               "of each head pair on one block-diagonal [128, 128] operand; "
+               "issue 18, opt-in GLM_KDA_PREFILL_BD=1: its bitwise 'bd' form kda_prefill_tkg2_bd, the per-head scales on "
+               "VectorE and the Schur rounds of each head pair on one block-diagonal [128, 128] operand; "
                "grid 2: l2norm, gate, beta, chunk-64 fp32 WY core with S in SBUF, gated RMSNorm -> bf16 o_proj input; "
                "the gate products f_b(f_a), g_b(g_a) fp32 since round 10, as the compiled torch path) and the o_proj "
                "GEMM (fp32 output since round 13); token blocks of BLOCK_HT // Hl rows",
@@ -316,13 +316,14 @@ def _make_hbm_copy():
 _HBM_COPY = _make_hbm_copy()  # built at import time: defining an nki.jit kernel while dynamo traces fails
 
 
-PREFILL_KERNEL = "kda_prefill_tkg2_bd"  # plan 5: impl "nki" runs the software-pipelined kernel (kda.md "Plan 5");
-#   issue 18: its "bd" form: the per-head beta scales on VectorE ("vs": fewer ScalarE activation-table switches) and
-#   the Schur inverse rounds of each head pair on one block-diagonal [128, 128] operand (half the fp32 TensorE
-#   instructions; the pair blocks written / read in place across partitions 64-127). Bitwise plan 5's tkg2 (z and
-#   state) on device, T 2048 / 4096 / 8192: 1213.1 / 2387.9 / 4786.4 us vs tkg2_vs 1335.8 / 2636.3 / 5250.2 vs tkg2
-#   1384.5 / 2683.0 / 5479.4 (kda.md "Issue 18"); "vs" and plan 5's ScalarE-scale form stay the named impls "nki2_vs"
-#   and "nki2_as"
+# plan 5: impl "nki" (and the NKI-front impls' core) runs the software-pipelined kernel (kda.md "Plan 5"); opt-in
+# GLM_KDA_PREFILL_BD=1 (issue 18, until the full-machine gate): its "bd" form `kda_prefill_tkg2_bd`, the per-head beta
+# scales on VectorE and the Schur inverse rounds of each head pair on one block-diagonal [128, 128] operand (half the
+# fp32 TensorE instructions; the pair blocks written / read in place across partitions 64-127). Bitwise tkg2 (z and
+# state) on device (one LNC2 core, kernel alone), T 2048 / 4096 / 8192: 1213.1 / 2387.9 / 4786.4 us vs tkg2 1384.5 /
+# 2683.0 / 5479.4 (kda.md "Issue 18")
+PREFILL_KERNEL = ("kda_prefill_tkg2_bd" if os.environ.get("GLM_KDA_PREFILL_BD", "0") == "1"
+                  else "kda_prefill_tkg2")
 
 
 def _make_prefill_kernel(name: str = PREFILL_KERNEL):
@@ -856,7 +857,10 @@ DECODE_IN_PLACE = True  # plan 20: the engine's decode writes the pools from ins
 DECODE_IP_KERNEL = "ip_q"  # plan 7 (glm-gpu-01): the kernel `kda_decode_in_place` serves: "ip" (plan 8's stage B,
 #                         `kda_decode_fused_tkg_ip`) or "ip_q" (plan 7: queue re-plan, bitwise "ip"; served since
 #                         plan 10); read at trace
-DECODE_IP_SMALL_B = 8  # issue 18: `kda_decode_in_place` serves DECODE_IP_SMALL_B_KERNEL instead of "ip_q" at B <= this
+DECODE_SMALL_B_ON = os.environ.get("GLM_KDA_DECODE_SMALL_B", "0") == "1"  # issue 18 (opt-in until the full-machine
+#                         gate and a measurement in the engine's multi-layer block regions): the small-B decode / verify
+#                         kernels below (DECODE_IP_SMALL_B, CHAIN_SMALL_B); off: ip_q and the ip_q chains at every B
+DECODE_IP_SMALL_B = 8 if DECODE_SMALL_B_ON else 0  # issue 18: `kda_decode_in_place` serves DECODE_IP_SMALL_B_KERNEL instead of "ip_q" at B <= this
 DECODE_IP_SMALL_B_KERNEL = "ip_n"  # (ip_q's HWDGE o_proj^T loads cost SP / ACT issue time 8 rows cannot hide: kernel
 #                         B 8 127.2 vs 122.9 us (ip), phase 154.5 vs 152.5, j22); issue 18: stage B with one partial
 #                         staging slot per o_proj chunk (`kda_decode_fused_tkg_ip_n`, bitwise ip / ip_q): device B 2 /
@@ -1151,7 +1155,7 @@ _FUSED_K_IP_PAIR = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_q_p
 # (one LNC2 core, synthetic shard; outputs and both pools bitwise the ip_q chains over 4 chained steps), before N:
 # quad B 4 / 8 / 16 116.6 / 149.7 / 193.7 us vs ip_q 126.6 / 147.6 / 185.4; pair B 4 / 8 113.0 / 146.8 vs 122.4 /
 # 135.1; with N at B 4: quad 114.5, pair 110.8. B 4 is the solo verify's live block (uc-c1 plan 4: drows = n).
-CHAIN_SMALL_B = 4
+CHAIN_SMALL_B = 4 if DECODE_SMALL_B_ON else 0  # (GLM_KDA_DECODE_SMALL_B=1)
 _FUSED_K_IP_B_CHAIN = {n: _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_b_" + {2: "pair", 4: "quad"}[n])
                        for n in (2, 4)}  # n -> caller (built at import time, as every served kernel)
 

@@ -412,8 +412,8 @@ def test_attn_sites_drows(monkeypatch):
     _fake_dsa(monkeypatch, calls)
     kcalls = []
 
-    def chain(h, w, conv, ssm, kin, kout, n, slots_clamped=False):  # issue 18: the engine's pre-checked slots
-        assert slots_clamped is True
+    def chain(h, w, conv, ssm, kin, kout, n, slots_clamped=False):  # issue 18: GLM_KDA_SLOTS_PRECLAMPED (default off)
+        assert slots_clamped is E.KDA_SLOTS_CHECKED
         kcalls.append((h.shape[0], kin.tolist(), kout.tolist(), n))
         ssm[kout.long()] = h.float().sum(1)  # the post-row states, in place
         return torch.sin(h.float()) + kin.float().view(-1, 1)

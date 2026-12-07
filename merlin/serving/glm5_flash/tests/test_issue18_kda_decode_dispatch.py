@@ -1,4 +1,6 @@
-"""Issue 18 (CPU): KDA decode small-batch dispatch and the hoisted slot clamp.
+"""Issue 18 (CPU): KDA decode small-batch dispatch, the hoisted slot clamp and the paired-Schur prefill kernel, all
+opt-in until the full-machine gate (GLM_KDA_DECODE_SMALL_B, GLM_KDA_SLOTS_PRECLAMPED, GLM_KDA_PREFILL_BD; off: main's
+paths). The tests below check the defaults and the opt-in behaviour (the flags' module constants monkeypatched).
 
 - `kda.served_ip_kernel_name`: the served one-row in-place kernel is "ip_n" (stage B + one partial staging slot per
   o_proj chunk) at B <= DECODE_IP_SMALL_B and "ip_q" above (j22: ip_q is 4.3 us slower than ip at B 8, 14.9 us faster
@@ -35,6 +37,24 @@ class _Rec:
 
 
 @pytest.fixture
+def small_b(monkeypatch):
+    """GLM_KDA_DECODE_SMALL_B=1's constants."""
+    monkeypatch.setattr(kda, "DECODE_IP_SMALL_B", 8)
+    monkeypatch.setattr(kda, "CHAIN_SMALL_B", 4)
+
+
+def test_flags_default_off():
+    import os
+    if any(os.environ.get(f, "0") == "1" for f in ("GLM_KDA_DECODE_SMALL_B", "GLM_KDA_SLOTS_PRECLAMPED",
+                                                    "GLM_KDA_PREFILL_BD")):
+        pytest.skip("an issue 18 flag is set in this environment")
+    assert kda.DECODE_SMALL_B_ON is False and kda.DECODE_IP_SMALL_B == 0 and kda.CHAIN_SMALL_B == 0
+    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2"
+    assert E.KDA_SLOTS_CHECKED is False
+    assert kda.served_ip_kernel_name(4) == "ip_q" and kda.served_ip_kernel_name(8) == "ip_q"
+
+
+@pytest.fixture
 def stub(monkeypatch):
     seen = []
     monkeypatch.setattr(kda, "_FUSED_K_IP", _Rec("ip", seen))
@@ -49,7 +69,7 @@ def stub(monkeypatch):
 
 
 @pytest.mark.parametrize("B,name", [(1, "ip_n"), (4, "ip_n"), (8, "ip_n"), (16, "ip_q"), (32, "ip_q"), (None, "ip_q")])
-def test_served_kernel_by_batch(B, name):
+def test_served_kernel_by_batch(small_b, B, name):
     assert kda.DECODE_IP_KERNEL == "ip_q" and kda.DECODE_IP_SMALL_B == 8
     assert kda.served_ip_kernel_name(B) == name
 
@@ -63,7 +83,7 @@ def test_small_b_off_and_explicit_kernel(monkeypatch):
         assert kda.served_ip_kernel_name(4) == name and kda.served_ip_kernel_name(32) == name
 
 
-def test_in_place_dispatches_on_batch(stub):
+def test_in_place_dispatches_on_batch(stub, small_b):
     conv, ssm = torch.zeros(20, 4), torch.zeros(20, 4)
     for B in (8, 16):
         kda.kda_decode_in_place(torch.zeros(B, 4), {}, conv, ssm, torch.arange(B, dtype=torch.int32))
@@ -110,7 +130,7 @@ def test_chain_small_b_opt_in(stub, monkeypatch):
     assert [(t, b) for t, b, *_ in stub] == [("kda_decode_fused_tkg_ip_b_quad", 8), ("ip_q_quad", 16)]
 
 
-def test_chain_default_small_b_is_four(stub, monkeypatch):
+def test_chain_opt_in_small_b_is_four(stub, small_b, monkeypatch):
     assert kda.CHAIN_SMALL_B == 4
     _chain_stubs(monkeypatch, stub)
     conv, ssm = torch.zeros(9, 4), torch.zeros(9, 4)
@@ -124,6 +144,7 @@ def test_small_b_kernels_are_stage_b_plus_n():
     """The served small-B kernels are stage B with only plan 7's N letter (bitwise stage B: queues / slots only), built
     at import time (no nki.jit inside a dynamo trace); N's staging ring is in the SBUF plan."""
     import inspect
+    pytest.importorskip("nki")
     from merlin.serving.glm5_flash.neuron.ops import kda_decode_fused_nki as KF
     assert "N" in KF.Q_LETTERS and "X" not in KF.Q_LETTERS and "M" not in KF.Q_LETTERS
     for f in (KF.kda_decode_fused_tkg_ip_n, KF.kda_decode_fused_tkg_ip_b_pair, KF.kda_decode_fused_tkg_ip_b_quad):
@@ -134,16 +155,27 @@ def test_small_b_kernels_are_stage_b_plus_n():
     assert kda.ip_kernel("ip_n") is kda._FUSED_K_IP_N
 
 
-def test_prefill_serves_tkg2_bd():
-    """Issue 18: impl "nki" (and the NKI-front impls' core) runs plan 5's kernel with the per-head scales on VectorE
-    and the head-pair block-diagonal Schur rounds (bitwise tkg2 on device, faster); the "vs" form and plan 5's ScalarE
-    form stay the named impls "nki2_vs" / "nki2_as"."""
-    from merlin.serving.glm5_flash.neuron.ops import kda_prefill_nki as KP
-    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2_bd"
+def test_prefill_bd_opt_in():
+    """Issue 18: GLM_KDA_PREFILL_BD=1 swaps impl "nki"'s kernel (and the NKI-front impls' core) for tkg2_bd (bitwise
+    tkg2 on device); it is always reachable by name as impl "nki2_bd"; the s16 / ScalarE-scale forms stay named."""
+    import os
+    import subprocess
+    import sys
     assert kda.PREFILL_KERNEL_NAMES["nki2_bd"] == "kda_prefill_tkg2_bd"
     assert kda.PREFILL_KERNEL_NAMES["nki2_vs"] == "kda_prefill_tkg2_vs"
     assert kda.PREFILL_KERNEL_NAMES["nki2_as"] == "kda_prefill_tkg2"
     assert kda.PREFILL_KERNEL_NAMES["nki2_s16"] == "kda_prefill_tkg2_s16"
+    code = ("from merlin.serving.glm5_flash.neuron.ops import kda; "
+            "from merlin.serving.glm5_flash.neuron.engine import engine as E; "
+            "print(kda.PREFILL_KERNEL, kda.DECODE_IP_SMALL_B, kda.CHAIN_SMALL_B, E.KDA_SLOTS_CHECKED)")
+    env = dict(os.environ, GLM_KDA_PREFILL_BD="1", GLM_KDA_DECODE_SMALL_B="1", GLM_KDA_SLOTS_PRECLAMPED="1")
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout
+    assert out.split() == ["kda_prefill_tkg2_bd", "8", "4", "True"]
+
+
+def test_prefill_kernels_defined():
+    pytest.importorskip("nki")
+    from merlin.serving.glm5_flash.neuron.ops import kda_prefill_nki as KP
     assert (KP.BD_STACK, KP.BD_UNSTACK, KP.BD_ENG) == ("direct", "direct", "pool")  # the device-measured form
     for n in kda.PREFILL_KERNEL_NAMES.values():
         assert callable(getattr(KP, n))
@@ -157,9 +189,11 @@ def test_check_kda_slots():
         E.check_kda_slots([-1], 17)
 
 
+@pytest.mark.parametrize("checked", [False, True])
 @pytest.mark.parametrize("kslots", [False, True])
-def test_engine_site_passes_preclamped_slots(monkeypatch, kslots):
-    """The engine's KDA decode site hands the kernels the slots unclamped (KDA_SLOTS_CHECKED), as given."""
+def test_engine_site_passes_preclamped_slots(monkeypatch, kslots, checked):
+    """The engine's KDA decode site passes slots_clamped=KDA_SLOTS_CHECKED (GLM_KDA_SLOTS_PRECLAMPED; default off)."""
+    monkeypatch.setattr(E, "KDA_SLOTS_CHECKED", checked)
     seen = []
     monkeypatch.setattr(E, "_ag", lambda t, g: t)
     monkeypatch.setattr(E, "_rs", lambda t, g: t)
@@ -179,4 +213,4 @@ def test_engine_site_passes_preclamped_slots(monkeypatch, kslots):
     y, cf = E._attn_kda_decode(None, {"attn": {}}, None, None, sl, torch.bfloat16, 1e-6,
                                hc=(torch.zeros(B, 16), "cf"), kslots=ks)
     assert y.shape == (B, 4) and cf == "cf"
-    assert seen == ([("chain", 4, {"slots_clamped": True})] if kslots else [("ip", {"slots_clamped": True})])
+    assert seen == ([("chain", 4, {"slots_clamped": checked})] if kslots else [("ip", {"slots_clamped": checked})])

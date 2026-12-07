@@ -38,6 +38,7 @@ D K K K per DSA layer, the trailing D K; each layer's body unchanged and in the 
 
 from __future__ import annotations
 
+import os
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -239,10 +240,13 @@ def _pad_rows(part, B: int):
     return torch.cat([part, torch.zeros((B - d,) + tuple(part.shape[1:]), dtype=part.dtype, device=part.device)], 0)
 
 
-KDA_SLOTS_CHECKED = True  # issue 18: the engine's decode KDA slots are int32 in [0, kda_slots) by construction (host
-#                         check `check_kda_slots` per step; the verify's device kin / kout are gathers of the checked
-#                         kall or 0): the KDA layers pass them unclamped (`kda.decode_slots(clamped=True)`), saving the
-#                         per-layer clamp (~4.7 us x 34 layers at B 8). False: every layer clamps (the old path).
+KDA_SLOTS_CHECKED = os.environ.get("GLM_KDA_SLOTS_PRECLAMPED", "0") == "1"  # issue 18 (opt-in until the
+#                         full-machine gate): the engine's decode KDA slots are int32 in [0, kda_slots) by construction
+#                         (host check `check_kda_slots` per step; the verify's device kin / kout are gathers of the
+#                         checked kall or 0), so the KDA layers pass them unclamped (`kda.decode_slots(clamped=True)`).
+#                         Off (default): every layer clamps, as before. A one-layer region saves the clamp (~4.7 us at
+#                         B 8); in multi-layer block regions XLA may already overlap it (issue 18 comment: a 4-layer
+#                         region was 16 us slower at B 8, 38 us faster at B 32), hence opt-in
 
 
 def check_kda_slots(values, n_slots: int):
@@ -949,7 +953,8 @@ class Engine:
         """A plain decode step's region inputs for this group's rows (padded to B: slot 0, position 0, n_valid 0; with
         an arena, base 0 and one row per request)."""
         pad = B - len(rows)
-        check_kda_slots([r.slot for r in rows], self.ecfg.kda_slots)  # issue 18: KDA_SLOTS_CHECKED
+        if KDA_SLOTS_CHECKED:  # issue 18: the precondition of the unclamped KDA slots
+            check_kda_slots([r.slot for r in rows], self.ecfg.kda_slots)
         meta = {"slots": self._staged("slots", tuple(r.slot for r in rows) + (0,) * pad),
                 "start": self._i32([r.pos for r in rows] + [0] * pad),
                 "n_valid": self._staged("n_valid", (1,) * len(rows) + (0,) * pad), "B": B, "T": 1, "C": Cb}
