@@ -65,6 +65,10 @@ class ReplaySummary:
     ttft_ms_p90: float
     itl_ms_p50: float
     itl_ms_p90: float
+    sp_prefill_steps: int = 0
+    lone_prefill_steps: int = 0
+    host_kv_fills: int = 0
+    host_kv_spills: int = 0
     breakdown_s: dict[str, float] = field(default_factory=dict)
 
     @property
@@ -126,6 +130,10 @@ class ReplaySummary:
             "ttft_ms_p90": round(self.ttft_ms_p90, 1),
             "itl_ms_p50": round(self.itl_ms_p50, 1),
             "itl_ms_p90": round(self.itl_ms_p90, 1),
+            "sp_prefill_steps": self.sp_prefill_steps,
+            "lone_prefill_steps": self.lone_prefill_steps,
+            "host_kv_fills": self.host_kv_fills,
+            "host_kv_spills": self.host_kv_spills,
             "breakdown_s": {k: round(v, 3) for k, v in sorted(self.breakdown_s.items())},
         }
 
@@ -153,8 +161,12 @@ class SimTimingAdapter:
         self.steps: list[tuple[StepSummary, StepCost]] = []
         self.breakdown_s: dict[str, float] = {}
         self.prefill_steps = 0
+        self.sp_prefill_steps = 0
+        self.lone_prefill_steps = 0
         self.decode_steps = 0
         self.verify_steps = 0
+        self.host_kv_fills = 0
+        self.host_kv_spills = 0
         self.prefill_device_s = 0.0
         self.decode_device_s = 0.0
         self.host_gap_s = 0.0
@@ -179,6 +191,10 @@ class SimTimingAdapter:
         self.steps.append((summary, cost))
         if summary.step_kind == "prefill":
             self.prefill_steps += 1
+            if summary.is_sp:
+                self.sp_prefill_steps += 1
+            else:
+                self.lone_prefill_steps += 1
             self.prefill_device_s += cost.device_ms / 1e3
             self.prefill_tokens += summary.prefill_tokens
         elif summary.step_kind == "verify":
@@ -187,6 +203,8 @@ class SimTimingAdapter:
         else:
             self.decode_steps += 1
             self.decode_device_s += cost.device_ms / 1e3
+        self.host_kv_fills += summary.host_kv_fills
+        self.host_kv_spills += summary.host_kv_spills
         self.host_gap_s += cost.host_ms / 1e3
         self.kv_transfer_s += cost.kv_transfer_ms / 1e3
         for k, v in cost.breakdown.items():
@@ -236,6 +254,10 @@ class SimTimingAdapter:
             ttft_ms_p90=_percentile(self._ttfts_ms, 90.0),
             itl_ms_p50=statistics.median(self._itls_ms) if self._itls_ms else 0.0,
             itl_ms_p90=_percentile(self._itls_ms, 90.0),
+            sp_prefill_steps=self.sp_prefill_steps,
+            lone_prefill_steps=self.lone_prefill_steps,
+            host_kv_fills=self.host_kv_fills,
+            host_kv_spills=self.host_kv_spills,
             breakdown_s=dict(self.breakdown_s),
         )
 

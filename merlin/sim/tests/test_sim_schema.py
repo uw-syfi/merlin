@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from merlin.sim import (
+    SERVINGSTUDIO_KINDS,
     AlignmentMetric,
     AlignmentReport,
     KernelRow,
@@ -16,6 +17,7 @@ from merlin.sim import (
     StepSummary,
     VirtualClock,
     build_servingstudio_import_cmd,
+    filter_servingstudio_rows,
     read_jsonl,
     write_jsonl,
 )
@@ -151,3 +153,28 @@ def test_servingstudio_import_cmd(tmp_path: Path):
             "--dry-run",
         ]
     ) == 0
+
+
+def test_filter_servingstudio_rows_and_export_cli(tmp_path: Path):
+    args_4096 = {"num_tokens": 4096, "hidden_size": 8192, "local_experts": 4}
+    rows = [
+        KernelRow(kind="moe_partial", args=args_4096, device_ms=16.42, skew="real"),
+        KernelRow(kind="moe_partial", args=args_4096, device_ms=7.41, skew="uniform"),
+        KernelRow(kind="draft_ring", args={"max_slots": 32}, device_ms=15.7, skew="uniform"),
+        KernelRow(kind="moe_router", args={"num_tokens": 4096}, device_ms=0.04, skew="real"),
+        KernelRow(kind="gqa_decode", args={"batch_size": 32, "window": 0}, device_ms=1.50, skew="uniform"),
+    ]
+    out = filter_servingstudio_rows(rows, prefer_skew="real")
+    assert all(r.kind in SERVINGSTUDIO_KINDS for r in out)
+    assert len(out) == 2
+    moe = next(r for r in out if r.kind == "moe_partial")
+    assert moe.device_ms == pytest.approx(16.42)
+    assert moe.skew == "real"
+
+    src = tmp_path / "mixed.jsonl"
+    dst = tmp_path / "sssim.jsonl"
+    write_jsonl(src, rows)
+    assert sim_cli_main(["export-sssim", str(src), str(dst)]) == 0
+    exported = read_jsonl(dst)
+    assert len(exported) == 2
+    assert {r.kind for r in exported} == {"moe_partial", "gqa_decode"}

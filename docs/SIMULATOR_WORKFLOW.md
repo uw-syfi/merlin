@@ -38,13 +38,13 @@ python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini
 python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-medium \
     --compare-profile decode_target_ms=400
 
-# 3. Price an engine or kernel improvement before touching hardware:
-#    e.g., fixing the block=1 NeuronOps._timed() self.a_out sync stall:
-python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini \
-    --compare-cost decode_a_out_sync_bug=false
+# 3. Price an engine or kernel improvement before touching hardware (with per-component breakdown):
+#    e.g., fixing the block=1 NeuronOps._timed() self.a_out sync stall + flat decode kernel v2:
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-long \
+    --compare-cost decode_a_out_sync_bug=false,decode_cp_flat_v2=true
 
-#    e.g., cross-rank hot-expert replication capping prefill MoE at 6 items/program:
-python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini \
+#    You can also pass a ServingStudioSim text-generation-session-execution-v2 .csv trace directly:
+python3 -m merlin.serving.ergo.sim.replay --profile C32 --trace /path/to/trace.csv \
     --compare-cost prefill_hot_expert_cap_items=6.0
 ```
 
@@ -105,11 +105,20 @@ python3 -m merlin.serving.ergo.sim.replay \
 
 **Option B — Full ServingStudioSim layout/trace sweep (when you have a local `ServingStudioSim` checkout):**
 ```bash
+# Optional: filter/deduplicate mixed bench outputs so only ServingStudioSim compute kinds remain
+# and skew="real" wins over skew="uniform" for identical (kind, args) cells:
+python3 -m merlin.sim export-sssim /tmp/my_moe_prefill.jsonl /tmp/my_moe_sssim.jsonl
+
 python3 -m merlin.sim servingstudio-import \
     --sim-repo /path/to/ServingStudioSim \
     --model ergo \
-    --bench /tmp/my_moe_prefill.jsonl \
+    --bench /tmp/my_moe_sssim.jsonl \
     --db /tmp/ergo_pr_profile.db --run
+
+# Validate or run the checked-in ServingStudioSim unified profiles directly:
+cd /path/to/ServingStudioSim
+./target/release/simulator kv-cache /path/to/merlin/merlin/serving/ergo/sim/profiles/c32_fp8_dspark.yaml
+./target/release/simulator dry-run  /path/to/merlin/merlin/serving/ergo/sim/profiles/c32_fp8_dspark.yaml
 ```
 
 ### Step 3: Multi-rank engine integration on 1 chip (4 LNC2 cores, 4 truncated layers)

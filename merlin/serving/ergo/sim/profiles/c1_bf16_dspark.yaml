@@ -1,30 +1,69 @@
-# Calibrated ServingStudio / Merlin simulator profile for Amazon Ergo C1 (pipelined DSPARK latency profile).
-# Grounded in trn2.48xlarge jobs j350, j358, j462 (35.1 tok/s P90, 38 ms plain / 53 ms verify).
-profile: C1
-arch: ergo_neuron_fp8_speculative
-hardware: trn2.48xlarge (16 chips / 64 LNC2)
-layout: v1cp-c32
-world: 64
-attn_tp: 16
-global_cp: 4
-kv_split: false
-global_kv_bytes: 2  # BF16 KV
-global_pages_per_rank: 2050
-local_pages_per_group: 64
-host_pages_per_group: 4096
-block_layers: 16
-prefill_block_layers: 1
-pipelined: true
-dspark:
-  enabled: true
-  batched: false
-  draft_tokens: 3
-  window: 32768
-  ahead: true
-calibration:
-  prefill_moe_skew_items: 13.0
-  decode_a_out_sync_bug: false
-  decode_cp_global_ms_128k: 0.35
-  drafter_c1_ms: 3.3
-  host_gap_decode_ms: 0.5
-  host_gap_prefill_ms: 3.0
+# ServingStudioSim unified deployment config for Amazon Ergo C1 (BF16 CP4 + block=16 + pipelined DSPARK).
+# Directly runnable with ServingStudioSim:
+#   simulator kv-cache <this-file>
+#   simulator dry-run <this-file>
+deployment: unified
+workload:
+  trace_files:
+    - trace/smoke.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [speculative]
+  arrival_mode: trace_timed
+  duration_ms: 900000
+  run_to_end: true
+  request_rate: 1.0
+io:
+  log_dir: /tmp/merlin_sssim/ergo_c1_bf16_dspark
+  log_level: warn
+  quiet: true
+  force_cache_build: false
+  log_output_token_times: false
+  cost_log_mode: stride
+  cost_log_stride_iterations: 16
+pools:
+  main:
+    placement: least-loaded
+    groups:
+      - gpu: "AWS Trainium2 LNC2"
+        replicas: 1
+        arch:
+          type: ergo_neuron_fp8_speculative
+          draft_tokens: 3
+          model_config: model/config/ergo.json
+          fp8: true
+          world: 64
+          attn_tp: 16
+          global_cp: 4
+          moe_dispatch: all_gather
+          moe_tp: 1
+          global_kv_bytes: 2
+          kv_split: false
+          region_granularity: block
+          block_layers: 16
+          prefill_block_layers: 1
+          prefill_buckets: [1024]
+          decode_buckets: [1]
+          max_model_len: 1048576
+          hbm_reserve_gb: 4.5
+          expert_scale_overhead: 0.03125
+          embed_on_host: true
+          spmd_padding: true
+          # Calibrated to trn2.48xlarge j350 / j358 / j462 / v10.11 (38 ms plain / 53-59 ms verify)
+          decode_moe_ms: 0.38
+          decode_embed_ms: 1.5
+          verify_extra_ms: 15.0
+          drafter_ms: 3.8
+          host_time_scale: 0.28
+          region_device_factor: 1.1052
+          prefill_device_factor: 1.0
+        worker:
+          type: speculative
+          draft_tokens: 3
+          attn_gpu_memory_gb: 25.769803776
+          batch_policy: mix
+          max_batch_tokens: 4352
+          max_prefill_chunk_tokens: 1024
+          max_prefill_chunks_per_partition: 1
+          max_requests_per_partition: 8
+          dp_placement: vllm-least-loaded
+          prefix_host_tier_gb: 0.5

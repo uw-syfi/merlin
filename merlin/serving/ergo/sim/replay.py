@@ -1,16 +1,21 @@
 """CPU scheduler-in-the-loop replay & A/B comparison CLI for Ergo.
 
-Drives Ergo's *real* production `Scheduler` / `BatchSpecScheduler` + `KVGroup` prefix cache
-on a virtual clock using `ErgoSimRunner` + `ErgoCostModel` (optionally overridden with a
-1-chip contributor's `kernel_bench.py --export rows.jsonl` file).
+Drives Ergo's *real* production `Scheduler` / `DSparkScheduler` / `BatchSpecScheduler` + `KVGroup`
+prefix cache on a deterministic `VirtualClock` (injected into both `ErgoSimRunner` and `Scheduler`
+so time-based policies like `admit_skip_s` and `admit_age_s` evaluate in simulated time!).
+
+Supports:
+  - Built-in multi-turn traces: `single-long`, `agentx-mini`, `agentx-medium`, `agentx-long`
+  - Custom JSON trace files (with optional `after_rid` / `think_s` closed-loop turn dependencies)
+  - ServingStudioSim `text-generation-session-execution-v2` `.csv` trace files
 
 Examples:
-    # Baseline C32 batched DSPARK replay (pure CPU, <1 s):
+    # Baseline C32 batched DSPARK replay with component breakdown (pure CPU, <1 s):
     python -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini
 
-    # A/B comparison: what is fixing block=1 `_timed()` sync bug worth?
-    python -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini \\
-        --compare-cost decode_a_out_sync_bug=false
+    # A/B comparison: impact of b54630c fresh-output throttle fix + j578 flat decode v2:
+    python -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-long \\
+        --compare-cost decode_a_out_sync_bug=false,decode_cp_flat_v2=true
 
     # Project a 1-chip kernel benchmark JSONL onto full 16-chip C32:
     python -m merlin.serving.ergo.sim.replay --profile C32 --trace agentx-mini \\
@@ -20,10 +25,12 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import random
 import sys
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -73,17 +80,45 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
         )
         return events
 
+    if name == "agentx-long":
+        # 32-lane multi-turn C32 workload (24k-98k context, ~78% cache hit, 192-640 output tokens)
+        # exercising KV capacity pressure, CP4 global attention, and batched DSPARK concurrency.
+        shared_sys = [rng.randrange(100, 50_000) for _ in range(4096)]
+        for lane in range(32):
+            init_len = rng.choice([24576, 40960, 65536, 98304])
+            history = list(shared_sys) + [rng.randrange(100, 50_000) for _ in range(init_len - len(shared_sys))]
+            prev_rid: int | None = None
+            for turn in range(5):
+                out_len = rng.choice([192, 320, 448, 640]) if turn > 0 else 64
+                events.append(
+                    TraceEvent(
+                        rid=rid,
+                        arrive_s=lane * 1.5 if turn == 0 else 0.0,
+                        prompt_ids=list(history),
+                        max_tokens=out_len,
+                        after_rid=prev_rid,
+                        think_s=0.0 if turn == 0 else rng.uniform(1.5, 6.0),
+                    )
+                )
+                prev_rid = rid
+                rid += 1
+                delta = rng.choice([1024, 2048, 3072, 6144])
+                history = history + [rng.randrange(100, 50_000) for _ in range(delta)]
+        return events
+
     if name == "agentx-mini":
         n_lanes, turns_per_lane, init_len, delta_len, out_len = 8, 3, 2048, 512, 32
     elif name == "agentx-medium":
         n_lanes, turns_per_lane, init_len, delta_len, out_len = 16, 4, 4096, 1024, 64
     else:
-        raise ValueError(f"Unknown trace {name!r}; choices: single-long, agentx-mini, agentx-medium")
+        raise ValueError(
+            f"Unknown trace {name!r}; choices: single-long, agentx-mini, agentx-medium, agentx-long"
+        )
 
     shared_sys = [rng.randrange(100, 50_000) for _ in range(512)]
     for lane in range(n_lanes):
         history = list(shared_sys) + [rng.randrange(100, 50_000) for _ in range(init_len - len(shared_sys))]
-        prev_rid: int | None = None
+        prev_rid = None
         for turn in range(turns_per_lane):
             events.append(
                 TraceEvent(
@@ -101,16 +136,76 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     return events
 
 
-def load_trace(path: Path) -> list[TraceEvent]:
+def load_session_csv(
+    path: Path,
+    *,
+    max_sessions: int = 32,
+    max_rounds: int = 8,
+    max_context: int = 200_000,
+    max_output: int = 512,
+    seed: int = 42,
+) -> list[TraceEvent]:
+    """Load ServingStudioSim `text-generation-session-execution-v2` CSV into `TraceEvent`s."""
+    by_sess: dict[str, list[dict[str, str]]] = defaultdict(list)
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            by_sess[row["session_id"]].append(row)
+
+    rng = random.Random(seed)
+    events: list[TraceEvent] = []
+    rid = 1
+    for lane_idx, sid in enumerate(sorted(by_sess)[:max_sessions]):
+        rounds = sorted(by_sess[sid], key=lambda r: int(r.get("round_idx", 0)))[:max_rounds]
+        lane_toks: list[int] = []
+        prev_rid: int | None = None
+        for r_idx, row in enumerate(rounds):
+            pref = int(row.get("prefix_len", 0))
+            inp = int(row.get("input_len", 1))
+            out = max(1, min(max_output, int(row.get("output_len", 1))))
+            tot = pref + inp
+            if tot + out > max_context:
+                scale = max(0.05, (max_context - out - 128) / max(1, tot))
+                pref = int(pref * scale) // 128 * 128
+                inp = max(128, int(inp * scale))
+            if pref > len(lane_toks):
+                lane_toks.extend(rng.randrange(100, 50_000) for _ in range(pref - len(lane_toks)))
+            prompt = lane_toks[:pref] + [rng.randrange(100, 50_000) for _ in range(max(1, inp))]
+            lane_toks = prompt
+            arrive_s = float(row.get("arrival_time_ms", 0.0)) / 1000.0 if r_idx == 0 else 0.0
+            if r_idx == 0 and arrive_s == 0.0:
+                arrive_s = lane_idx * 0.5
+            think_s = min(30.0, float(row.get("tool_wait_after_ms", 0.0)) / 1000.0) if r_idx > 0 else 0.0
+            events.append(
+                TraceEvent(
+                    rid=rid,
+                    arrive_s=arrive_s,
+                    prompt_ids=prompt,
+                    max_tokens=out,
+                    after_rid=prev_rid,
+                    think_s=think_s,
+                )
+            )
+            prev_rid = rid
+            rid += 1
+    return events
+
+
+def load_trace(path: Path, *, seed: int = 42) -> list[TraceEvent]:
+    """Load either a JSON trace list or a ServingStudioSim session-execution-v2 `.csv`."""
+    if path.suffix.lower() == ".csv":
+        return load_session_csv(path, seed=seed)
     raw = json.loads(path.read_text(encoding="utf-8"))
     events: list[TraceEvent] = []
     for idx, item in enumerate(raw, 1):
+        after = item.get("after_rid")
         events.append(
             TraceEvent(
                 rid=int(item.get("rid", idx)),
                 arrive_s=float(item.get("arrive_s", 0.0)),
                 prompt_ids=[int(x) for x in item["prompt_ids"]],
                 max_tokens=int(item["max_tokens"]),
+                after_rid=int(after) if after is not None else None,
+                think_s=float(item.get("think_s", 0.0)),
             )
         )
     events.sort(key=lambda e: (e.arrive_s, e.rid))
@@ -136,21 +231,17 @@ def run_replay(
     cost_overrides: dict[str, Any] | None = None,
     bench_paths: list[Path | str] | None = None,
     mean_accept_drafts: float = 2.0,
-    max_steps: int = 50_000,
+    max_steps: int = 200_000,
 ) -> ReplaySummary:
     """Replay `trace` through Ergo's real scheduler on `ErgoSimRunner`'s virtual clock."""
     prof = S.PROFILES[profile_name]
     if profile_overrides:
-        from dataclasses import replace
-
         kw = {}
         for k, v in profile_overrides.items():
             cur = getattr(prof, k)
             kw[k] = (str(v).lower() in ("1", "true", "yes")) if isinstance(cur, bool) else type(cur)(v)
         prof = replace(prof, **kw)
     if prof.dspark_batch > 0 and prof.dspark_n > 0 and prof.dspark_batch_global_pages > 0:
-        from dataclasses import replace
-
         prof = replace(prof, global_pages=prof.dspark_batch_global_pages)
 
     lay = LY.get(prof.layout)
@@ -188,6 +279,7 @@ def run_replay(
         cp=cap.get("cp", 1),
         split_from=cap.get("split_from"),
         split_rep=cap.get("split_rep"),
+        clock=lambda: runner.timing.clock.now_s,
     )
 
     ready_queue: list[TraceEvent] = sorted((e for e in trace if e.after_rid is None), key=lambda e: (e.arrive_s, e.rid))
@@ -253,14 +345,21 @@ def _print_single(label: str, s: ReplaySummary) -> None:
         f"wall={d['wall_s']:.2f}s  completed={d['completed_requests']}"
     )
     print(
-        f"  prefill={d['prefill_tok_per_s_busy']:.0f} tok/s ({d['prefill_device_s']:.2f}s)  "
+        f"  prefill={d['prefill_tok_per_s_busy']:.0f} tok/s ({d['prefill_device_s']:.2f}s, "
+        f"SP={d['sp_prefill_steps']} lone={d['lone_prefill_steps']})  "
         f"decode={d['mean_decode_step_ms']:.1f} ms/step ({d['decode_device_s']:.2f}s)  "
         f"cache_read={d['cache_read_pct']:.1f}%"
     )
     print(
         f"  TTFT p50/p90={d['ttft_ms_p50']:.0f}/{d['ttft_ms_p90']:.0f} ms  "
-        f"ITL p50/p90={d['itl_ms_p50']:.1f}/{d['itl_ms_p90']:.1f} ms"
+        f"ITL p50/p90={d['itl_ms_p50']:.1f}/{d['itl_ms_p90']:.1f} ms  "
+        f"host_kv fills/spills={d['host_kv_fills']}/{d['host_kv_spills']}"
     )
+    bd = d.get("breakdown_s") or {}
+    tot = sum(bd.values())
+    if tot > 0:
+        parts = [f"{k}={100.0 * v / tot:.1f}%({v:.1f}s)" for k, v in sorted(bd.items(), key=lambda kv: -kv[1]) if v > 0]
+        print("  breakdown: " + ", ".join(parts[:8]))
 
 
 def _print_diff(base: ReplaySummary, cand: ReplaySummary) -> None:
@@ -286,7 +385,7 @@ def _print_diff(base: ReplaySummary, cand: ReplaySummary) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Ergo CPU scheduler-in-the-loop replay & A/B projection")
     ap.add_argument("--profile", default="C32", choices=["C32", "C1"])
-    ap.add_argument("--trace", default="agentx-mini", help="Built-in trace name or JSON file path")
+    ap.add_argument("--trace", default="agentx-mini", help="Built-in trace name or JSON/CSV file path")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--profile-override", action="append", default=[], help="k=v profile override(s)")
     ap.add_argument("--cost-override", action="append", default=[], help="k=v ErgoCostConfig override(s)")
@@ -299,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     ns = ap.parse_args(argv)
 
     tp = Path(ns.trace)
-    trace = load_trace(tp) if tp.exists() else build_synthetic_trace(ns.trace, seed=ns.seed)
+    trace = load_trace(tp, seed=ns.seed) if tp.exists() else build_synthetic_trace(ns.trace, seed=ns.seed)
     base_prof_ov = _parse_kv(ns.profile_override)
     base_cost_ov = _parse_kv(ns.cost_override)
 

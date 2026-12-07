@@ -10,8 +10,16 @@ import pytest
 from merlin.serving.ergo.neuron.engine import layout as LY
 from merlin.serving.ergo.service import settings as S
 from merlin.serving.ergo.sim import ErgoCostConfig, ErgoCostModel
-from merlin.serving.ergo.sim.replay import build_synthetic_trace, main as replay_main, run_replay
-from merlin.sim.schema import AlignmentReport, KernelRow, StepSummary, read_jsonl, write_jsonl
+from merlin.serving.ergo.sim.replay import build_synthetic_trace, load_trace, main as replay_main, run_replay
+from merlin.sim.schema import (
+    SERVINGSTUDIO_KINDS,
+    AlignmentReport,
+    KernelRow,
+    StepSummary,
+    filter_servingstudio_rows,
+    read_jsonl,
+    write_jsonl,
+)
 
 
 def test_one_chip_layouts_and_profile():
@@ -39,20 +47,37 @@ def test_ergo_baseline_l1_rows_and_alignment_report():
     rows = read_jsonl(sim_dir / "baselines" / "l1_rows.jsonl")
     assert len(rows) >= 6
     assert any(r.kind == "moe_partial" and r.skew == "real" and r.device_ms > 15.0 for r in rows)
+    # Every row in l1_rows.jsonl must be directly ingestible by ServingStudioSim's ergo_rows.py --bench
+    # without non-compute kinds or duplicate (kind, args) cells.
+    assert all(r.kind in SERVINGSTUDIO_KINDS for r in rows)
+    assert len(filter_servingstudio_rows(rows)) == len(rows)
 
     raw = json.loads((sim_dir / "baselines" / "alignment.json").read_text(encoding="utf-8"))
     report = AlignmentReport.from_dict(raw)
-    assert len(report.metrics) >= 8
+    assert len(report.metrics) >= 14
     assert report.all_within_tolerance
 
 
 def test_cost_model_levers_and_one_chip_bench_override(tmp_path: Path):
     base = ErgoCostModel(ErgoCostConfig.c32_dspark())
-    # Fixing the block=1 self.a_out sync bug should drop verify step time significantly.
+    # Fixing the block=1 self.a_out sync bug should drop BOTH verify and prefill step time (j584).
     fixed_sync = ErgoCostModel(ErgoCostConfig.c32_dspark().with_overrides({"decode_a_out_sync_bug": False}))
     verify_step = StepSummary("verify", 4, 4, decode_rows=96, decode_seqs=24, verify_blocks=24, draft_tokens=3,
                               max_context=131072)
     assert fixed_sync.price_step(verify_step).device_ms < base.price_step(verify_step).device_ms - 50.0
+    pre_sp = StepSummary("prefill", 4, 4, True, prefill_tokens=4096, prefill_chunk=1024, mean_context=8192)
+    assert fixed_sync.price_step(pre_sp).device_ms < base.price_step(pre_sp).device_ms - 80.0
+
+    # j578 flat decode kernel v2 should cut verify global attention more strongly at 32k than at 512k.
+    flat_v2 = ErgoCostModel(
+        ErgoCostConfig.c32_dspark().with_overrides({"decode_a_out_sync_bug": False, "decode_cp_flat_v2": True})
+    )
+    v32 = StepSummary("verify", 4, 4, decode_rows=96, decode_seqs=24, verify_blocks=24, draft_tokens=3,
+                      max_context=32768)
+    v128 = StepSummary("verify", 4, 4, decode_rows=96, decode_seqs=24, verify_blocks=24, draft_tokens=3,
+                       max_context=131072)
+    assert flat_v2.price_step(v32).breakdown["decode_cp_global"] < fixed_sync.price_step(v32).breakdown["decode_cp_global"] * 0.40
+    assert flat_v2.price_step(v128).breakdown["decode_cp_global"] < fixed_sync.price_step(v128).breakdown["decode_cp_global"] * 0.70
 
     # LNC balancing & hot-expert replication should reduce skewed prefill MoE time.
     bal = ErgoCostModel(ErgoCostConfig.c32_dspark().with_overrides({"prefill_lnc_balance": True}))
@@ -136,3 +161,52 @@ def test_kernel_bench_ref_export_and_skew_stats(tmp_path: Path):
     assert len(loaded) == 1
     assert loaded[0].kind == "moe_partial"
     assert loaded[0].skew == "real"
+
+
+def test_scheduler_virtual_clock_and_csv_trace_loader(tmp_path: Path):
+    """Scheduler(clock=...) uses virtual time for admit_skip_s / admit_waits, and load_trace reads CSV + JSON deps."""
+    from dataclasses import replace
+
+    from merlin.serving.ergo.service.scheduler import Scheduler
+
+    now = [100.0]
+    prof = replace(S.PROFILES["STUB_SMALL"], global_pages=32, local_pages=32, max_seqs=1, admit_skip_s=60.0)
+    sched = Scheduler(prof, groups=1, clock=lambda: now[0])
+    sched.add(1, [10] * 1024, max_tokens=4, ignore_eos=True)
+    sched.add(2, [20] * 256, max_tokens=4, ignore_eos=True)
+    now[0] = 125.0
+    b = sched.schedule()
+    assert b is not None
+    # Request 1 was admitted at virtual t=125.0 (25.0 s after virtual t_add=100.0).
+    assert sched.admit_waits[-1] == pytest.approx(25.0)
+    assert sched.state()["oldest_waiting_s"] == pytest.approx(25.0)
+
+    # ServingStudioSim text-generation-session-execution-v2 CSV round-trip into replay.
+    csv_path = tmp_path / "sessions.csv"
+    csv_path.write_text(
+        "request_id,session_id,round_idx,arrival_time_ms,prefix_len,input_len,output_len,tool_wait_after_ms\n"
+        "r0,lane0,0,0,0,1024,16,0\n"
+        "r1,lane0,1,0,1024,256,16,500\n",
+        encoding="utf-8",
+    )
+    events = load_trace(csv_path, seed=1)
+    assert len(events) == 2
+    assert events[1].after_rid == events[0].rid
+    assert events[1].prompt_ids[:1024] == events[0].prompt_ids[:1024]
+    summ = run_replay("C32", events)
+    assert summ.completed_requests == 2
+    assert summ.cache_read_pct > 30.0
+    assert "prefill_moe" in summ.breakdown_s
+
+    # JSON traces preserve after_rid / think_s.
+    js_path = tmp_path / "trace.json"
+    js_path.write_text(
+        json.dumps([
+            {"rid": 1, "arrive_s": 0.0, "prompt_ids": [1] * 256, "max_tokens": 4},
+            {"rid": 2, "arrive_s": 0.0, "prompt_ids": [1] * 300, "max_tokens": 4, "after_rid": 1, "think_s": 2.0},
+        ]),
+        encoding="utf-8",
+    )
+    js_events = load_trace(js_path)
+    assert js_events[1].after_rid == 1
+    assert js_events[1].think_s == pytest.approx(2.0)

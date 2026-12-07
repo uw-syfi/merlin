@@ -216,3 +216,46 @@ def read_jsonl(path: Path | str) -> list[KernelRow]:
                 raise ValueError(f"{src}:{lineno}: invalid JSON: {exc}") from exc
             rows.append(KernelRow.from_dict(raw))
     return rows
+
+
+# Compute kinds supported by ServingStudioSim's `tools/neuron-bench-import/ergo_rows.py --bench`.
+SERVINGSTUDIO_KINDS: frozenset[str] = frozenset({
+    "gqa_proj",
+    "gqa_decode",
+    "gqa_prefill",
+    "moe_partial",
+    "dense_ffn_partial",
+    "lm_head",
+    "embed",
+})
+
+
+def filter_servingstudio_rows(
+    rows: list[KernelRow],
+    *,
+    prefer_skew: str = "real",
+    allowed_kinds: frozenset[str] = SERVINGSTUDIO_KINDS,
+) -> list[KernelRow]:
+    """Filter & deduplicate `KernelRow`s so `ServingStudioSim`'s bench importer accepts them cleanly.
+
+    ServingStudio's `ergo_rows.py --bench` indexes rows by `(kind, args)` and raises `KeyError` on
+    non-compute kinds (e.g., `draft_ring`, `moe_router`). When both `skew="real"` and `skew="uniform"`
+    measurements exist for the same `(kind, args)` cell, keep `prefer_skew` so a later uniform row
+    cannot silently overwrite a real-skew measurement.
+    """
+    chosen: dict[tuple[str, str], KernelRow] = {}
+    order: list[tuple[str, str]] = []
+    for r in rows:
+        if r.error or r.device_ms <= 0 or r.kind not in allowed_kinds:
+            continue
+        key = (r.kind, json.dumps(r.args, sort_keys=True))
+        if key not in chosen:
+            chosen[key] = r
+            order.append(key)
+        else:
+            prev = chosen[key]
+            # Prefer `prefer_skew` over other skew presets; otherwise later row wins.
+            if prev.skew == prefer_skew and r.skew != prefer_skew:
+                continue
+            chosen[key] = r
+    return [chosen[k] for k in order]

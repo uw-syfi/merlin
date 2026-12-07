@@ -8,12 +8,14 @@ each vertical stack under `merlin/serving/<model>/sim/`.
 
 from .runner import ReplaySummary, SimTimingAdapter, VirtualClock, build_servingstudio_import_cmd
 from .schema import (
+    SERVINGSTUDIO_KINDS,
     AlignmentMetric,
     AlignmentReport,
     KernelRow,
     StepCost,
     StepCostModel,
     StepSummary,
+    filter_servingstudio_rows,
     read_jsonl,
     write_jsonl,
 )
@@ -23,12 +25,14 @@ __all__ = [
     "AlignmentReport",
     "KernelRow",
     "ReplaySummary",
+    "SERVINGSTUDIO_KINDS",
     "SimTimingAdapter",
     "StepCost",
     "StepCostModel",
     "StepSummary",
     "VirtualClock",
     "build_servingstudio_import_cmd",
+    "filter_servingstudio_rows",
     "read_jsonl",
     "write_jsonl",
 ]

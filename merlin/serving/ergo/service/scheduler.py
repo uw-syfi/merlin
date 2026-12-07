@@ -98,8 +98,9 @@ def max_span_pages(smap) -> int:
 class Scheduler:
     def __init__(self, prof: Profile, groups: int, global_pages: int | None = None, local_pages: int | None = None,
                  host_pages: int | None = None, max_seqs: int | None = None, cp: int = 1,
-                 split_from: int | None = None, split_rep: int | None = None):
+                 split_from: int | None = None, split_rep: int | None = None, clock=time.monotonic):
         self.prof = prof
+        self._clock = clock
         self.groups = groups
         gp = global_pages or prof.global_pages
         lp = local_pages or prof.local_pages
@@ -145,7 +146,7 @@ class Scheduler:
     # ------------------------------------------------------------------------------------------ requests
     def add(self, rid: int, prompt, max_tokens: int, ignore_eos: bool = False, salt: str | None = None) -> None:
         assert rid not in self.reqs and len(prompt) >= 1 and max_tokens >= 1
-        r = Request(rid, list(prompt), max_tokens, ignore_eos, salt, t_add=time.monotonic())
+        r = Request(rid, list(prompt), max_tokens, ignore_eos, salt, t_add=self._clock())
         self.reqs[rid] = r
         self.waiting.append(r)
 
@@ -248,7 +249,7 @@ class Scheduler:
             self.gpool.ev_memo = {}  # (take() changed refcounts)
         self.stats["admitted"] += 1
         r.admit_no = self.stats["admitted"]
-        self.admit_waits.append(time.monotonic() - r.t_add)  # queueing for KV / sequence slots (C32 capacity)
+        self.admit_waits.append(self._clock() - r.t_add)  # queueing for KV / sequence slots (C32 capacity)
         self.stats["cached_tokens"] += r.cached
         self.stats["prompt_tokens"] += r.L
         return "ok"
@@ -288,12 +289,12 @@ class Scheduler:
             # behind younger cache hits under admit_hit_first + admit_skip_s 600. With admit_hit_first (admit_age_hits)
             # aged hits still go before aged cold requests: in the C32 warm-up nearly every request waits past
             # admit_age_s, and a purely oldest-first aged set was FIFO again (j397: 14 / 82 prefix hits, j372's pace)
-            now_, age = time.monotonic(), self.prof.admit_age_s
+            now_, age = self._clock(), self.prof.admit_age_s
             hits = bool(self.prof.admit_hit_first and self.prof.admit_age_hits and self.prof.prefix_cache)
             self.waiting = deque(sorted(self.waiting, key=lambda q: (0, -q.hit_depth if hits else 0, q.t_add)
                                         if now_ - q.t_add >= age else (1, 0, 0)))
         keep = deque()
-        skip, now = self.prof.admit_skip_s, time.monotonic()
+        skip, now = self.prof.admit_skip_s, self._clock()
         if self.gpool is not None:
             self.gpool.ev_memo = {}  # evictable pages per stripe: one scan per placement, not per (request, stripe)
         dedup = self.prof.admit_dedup and self.prof.prefix_cache
@@ -446,7 +447,7 @@ class Scheduler:
         self.stats["preempted"] = self.stats.get("preempted", 0) + 1
         self.lsync_ops = [x for x in self.lsync_ops if x[0] != r.rid]
         self._release(r)  # (schedule() starts a new eviction epoch before the retry)
-        nr = Request(r.rid, r.prompt + r.out, r.max_tokens - len(r.out), r.ignore_eos, r.salt, t_add=time.monotonic())
+        nr = Request(r.rid, r.prompt + r.out, r.max_tokens - len(r.out), r.ignore_eos, r.salt, t_add=self._clock())
         self.reqs[r.rid] = nr
         self.waiting.appendleft(nr)
 
@@ -666,7 +667,7 @@ class Scheduler:
         w = sorted(self.admit_waits)
         aw = dict(n=len(w), p50_s=round(w[len(w) // 2], 3), p90_s=round(w[int(0.9 * len(w))], 3), max_s=round(w[-1], 3),
                   mean_s=round(sum(w) / len(w), 3)) if w else dict(n=0)
-        oldest = max((time.monotonic() - r.t_add for r in self.waiting), default=0.0)
+        oldest = max((self._clock() - r.t_add for r in self.waiting), default=0.0)
         return dict(step=self.step_no, waiting=len(self.waiting), running=[len(x) for x in self.running],
                     admit_wait=aw, oldest_waiting_s=round(oldest, 3),
                     stats=dict(self.stats), kv=[dict(kv.stats, free_g=kv.free_g(), cached_pages=len(kv.nodes),

@@ -2,11 +2,13 @@
 
 Calibrated directly against verified `trn2.48xlarge` (16 chips / 64 LNC2 cores) jobs:
   - `j516` (1-hr plain FP8 C32, 505.8 tok/s/chip, 187 ms decode, 1446 tok/s busy prefill)
-  - `j537` (C32 global CP decode attention breakdown: decode_gather_dyn 1.5 ms/layer)
-  - `j538` (batched DSPARK C32 verify attribution: 1PASS, shared KV read, drafter cost)
+  - `j537` (C32 global CP decode attention breakdown: decode_gather_dyn ~28 ms / 16 layers @ 128k)
+  - `j538` / `j571` (batched DSPARK C32 verify attribution at 128k & 384k: 1PASS, shared KV, drafter)
   - `j540` (real C32 prefill attribution: 16.4-17.2 ms/layer nki2 MoE = 66-82% of prefill)
-  - `j565` (C32 `block=1` launchprobe + launch_trace vs `block=16` / `layer_region=1`)
-  - `j350` / `j358` / `j462` (C1 `block=16`, pipelined DSPARK, 38 ms plain / 53 ms verify)
+  - `j565` / `j577` / `j584` (`b54630c` fresh-output `_timed()` throttle fix: plain 174->117 ms,
+    verify -60 ms, SP prefill 1322->1221 ms; residual block-1 vs block-16 gap = 8 ms)
+  - `j578` (flat decode kernel v2: -37% @ 128k to -68% @ 32k per layer, context-dependent)
+  - `j350` / `j358` / `j462` / `v10.11` (C1 `block=16`, 38 ms plain / 53-59 ms verify)
 
 Supports overriding individual L1 kernel costs from a 1-chip (`trn2.3xlarge`) contributor's
 `kernel_bench.py --export rows.jsonl` output so 1-core speedups can be projected directly
@@ -46,30 +48,34 @@ class ErgoCostConfig:
     prefill_hot_expert_cap_items: float = 0.0  # >0: cross-rank hot-expert replication cap (items)
     prefill_epilogue_scale: float = 1.0  # <1.0: epilogue kernel rewrite speedup
     prefill_block_layers: int = 1  # >1: multi-layer prefill fusion shrinks prefill_moe_region_ms
+    prefill_a_out_sync_ms: float = 95.0  # j584: b54630c fresh-output throttle saves ~100 ms on SP prefill
     # ── Prefill attention + embed/dense/head (j540 real weights) ──────────────
     prefill_local_attn_ms_per_layer: float = 3.05  # 48 layers -> ~146 ms at 1024 tok/group
     prefill_cp_qkv_out_ms_per_layer: float = 8.40  # 16 layers -> ~134 ms at 8k
     prefill_cp_chunk_ms_per_100k_ctx: float = 140.0  # scales with prior context length (j540: +280 ms @ 300k)
     prefill_embed_dense_head_ms: float = 22.0
-    # ── Decode / verify step (block=1 vs block=16) ────────────────────────────
+    # ── Decode / verify step (block=1 vs block=16, j584 & v10.11) ─────────────
     decode_block_layers: int = 1  # C32 = 1 (130 regions), C1 = 16 (4 regions)
-    decode_a_out_sync_bug: bool = True  # NeuronOps._timed() self.a_out aliasing stall at block=1 (~+66 ms)
-    decode_block1_pipelined_extra_ms: float = 14.0  # residual 130-vs-4 region cost after fixing _timed()
+    decode_a_out_sync_bug: bool = True  # Pre-b54630c _timed() a_out stall (+56 ms plain, +60 ms verify, +95 ms prefill)
+    decode_block1_pipelined_extra_ms: float = 8.0  # j584: residual block-1 vs block-16 gap (117 vs 109 ms)
     decode_local_attn_fused: bool = True
-    decode_local_ms_per_layer: float = 0.17  # fused nkilib (~8 ms / 48 layers; torch ~0.55 ms)
+    decode_local_ms_per_layer: float = 0.17  # fused nkilib (~8.2 ms / 48 layers; torch ~0.76 ms)
+    decode_proj_tp_ms: float = 22.8  # v10.11: QKV/o-proj + TP16 all-reduce across 64 layers (C1 block=16: ~4.0 ms)
     decode_moe_base_ms_per_layer: float = 0.38  # C1 B1 (j350); C32 scales with rows/group
     decode_moe_1pass: bool = True  # ERGO_MOE_DECODE_1PASS=1 (j417/j538)
     decode_moe_scale: float = 1.0  # 1-chip kernel override multiplier
-    decode_cp_global_ms_per_layer_128k: float = 1.50  # j537 decode_gather_dyn flat @ 32k-128k
-    decode_cp_global_ms_per_128k_slope: float = 0.45  # extra ms/layer per +128k context above 128k
-    decode_cp_shared_s: int = 4  # ERGO_CP_SHARED_S=4: ~0.54x global attn on verify blocks (j538)
-    decode_cp_flat_scale: float = 1.0  # <1.0: decode_gather_flat_kernel (j569: ~0.65-0.90)
-    decode_embed_head_ms: float = 3.0
-    # ── DSPARK drafter (j454 / j538) ──────────────────────────────────────────
+    decode_cp_global_ms_per_layer_128k: float = 1.75  # j537/v10.11: 28 ms / 16 layers (dyn kernel + 4 CP colls)
+    decode_cp_global_ms_per_128k_slope: float = 0.50  # plain extra ms/layer per +128k context above 128k
+    decode_cp_shared_s: int = 4  # ERGO_CP_SHARED_S=4: shared KV read across verify block (j538)
+    decode_cp_flat_v2: bool = False  # j578 flat decode kernel v2 (context-dependent -37% @ 128k to -68% @ 32k)
+    decode_cp_flat_scale: float = 1.0  # explicit multiplier override (or from 1-chip gqa_decode bench)
+    decode_embed_head_ms: float = 5.0  # v10.11: head + embed + dense layer 0 (C1: 1.5 ms)
+    # ── DSPARK drafter (j454 / j538 / v10.11) ─────────────────────────────────
     dspark_batched: bool = True
     drafter_base_ms: float = 5.5
-    drafter_per_slot_ms: float = 0.25  # 32 slots -> 13.5 ms (+ ~2 ms host plan)
-    drafter_c1_ms: float = 3.3  # C1 single-req NKI ring kernel (j454)
+    drafter_per_slot_ms: float = 0.32  # 32 slots -> 15.7 ms device + 2.1 ms host plan = 17.8 ms (v10.11)
+    drafter_plan_ms: float = 2.1
+    drafter_c1_ms: float = 3.8  # C1 single-req NKI ring kernel: 3.3 device + 0.5 plan (j454/v10.11)
     drafter_ring8: bool = False  # True adds +116 ms/verify step (j538 dead-end guard)
     # ── Host gap & host-KV tier ───────────────────────────────────────────────
     host_gap_decode_ms: float = 7.7  # j516 p50 host gap after fe31c67
@@ -112,7 +118,11 @@ class ErgoCostConfig:
             decode_a_out_sync_bug=False,
             decode_moe_1pass=False,
             decode_cp_shared_s=1,
+            decode_local_ms_per_layer=0.075,
+            decode_proj_tp_ms=4.0,
             decode_cp_global_ms_per_layer_128k=0.35,  # C1 1 row/group (attention.md j326)
+            decode_cp_global_ms_per_128k_slope=0.14,  # C1 ~345k verify ~59 ms (j462/v10.11)
+            decode_embed_head_ms=1.5,
             dspark_batched=False,
             pipelined=True,
             host_gap_decode_ms=0.5,
@@ -161,7 +171,7 @@ class ErgoCostModel:
         ("moe_partial", "decode", "real"): 0.78,  # j417 1PASS R16 decode MoE
         ("gqa_decode", "global", "uniform"): 1.50,  # j537 decode_gather_dyn @ 128k
         ("gqa_decode", "local", "uniform"): 0.141,  # j508 nkilib fused local decode block
-        ("draft_ring", "batched", "uniform"): 13.5,  # j454 32-slot batched torch drafter
+        ("draft_ring", "batched", "uniform"): 15.7,  # j454/j538 32-slot batched torch drafter
     }
 
     def __init__(self, cfg: ErgoCostConfig | None = None) -> None:
@@ -212,7 +222,6 @@ class ErgoCostModel:
     def prefill_moe_layer_ms(self, prefill_tokens: int, groups_busy: int) -> float:
         """Per-layer `moe_nki_pre2` wall ms for a prefill step (calibrated to j540/j560)."""
         c = self.cfg
-        # Real tokens entering the 4096-row gathered buffer determine skewed item count.
         token_frac = max(0.15, min(1.5, prefill_tokens / 4096.0))
         items = c.prefill_moe_skew_items * token_frac
         if c.prefill_lnc_balance:
@@ -220,9 +229,7 @@ class ErgoCostModel:
         if c.prefill_hot_expert_cap_items > 0:
             items = min(items, c.prefill_hot_expert_cap_items)
         item_ms = c.prefill_moe_item_compute_ms + c.prefill_moe_item_epilogue_ms * c.prefill_epilogue_scale
-        # Collectives run on the full gathered bucket even for lone-group 1024-token chunks (j540).
         region_ms = c.prefill_moe_region_ms / max(1, c.prefill_block_layers)
-        # Small extra discount when fewer groups are active (less contention).
         busy_adj = 0.0 if groups_busy >= c.groups else -0.5
         return max(3.5, c.prefill_moe_coll_ms + c.prefill_moe_fixed_ms + items * item_ms + region_ms + busy_adj)
 
@@ -234,37 +241,64 @@ class ErgoCostModel:
         moe_total = NUM_MOE_LAYERS * moe_layer
         local_attn = NUM_LOCAL_LAYERS * c.prefill_local_attn_ms_per_layer * (0.9 + 0.1 * g_busy / c.groups)
         ctx_100k = max(0.0, step.mean_context / 100_000.0)
-        # CP global chunk count scales with both busy groups (SP vs lone) and prior context.
         cp_global = NUM_GLOBAL_LAYERS * c.prefill_cp_qkv_out_ms_per_layer + (
             c.prefill_cp_chunk_ms_per_100k_ctx * ctx_100k * (0.45 + 0.55 * g_busy / c.groups)
         )
         other = c.prefill_embed_dense_head_ms
-        # Unsynced step overlaps ~8-10% of attention/MoE transitions relative to synced sum (j540).
-        device_ms = (moe_total + local_attn + cp_global + other) * 0.90
+        # Unsynced step overlaps ~10% of attention/MoE transitions relative to synced sum (j540).
+        base_device_ms = (moe_total + local_attn + cp_global + other) * 0.90
+        # Pre-b54630c _timed() self.a_out aliasing stall also penalized block_prefill=1 (~95 ms SP, ~50 ms lone; j584).
+        sync_ms = 0.0
+        if c.decode_block_layers == 1 and c.decode_a_out_sync_bug:
+            sync_ms = c.prefill_a_out_sync_ms * (0.50 + 0.50 * g_busy / c.groups)
+        device_ms = base_device_ms + sync_ms
         kv_ms = (
             step.host_kv_fills * c.host_kv_fill_ms_per_page
             + step.host_kv_spills * c.host_kv_spill_ms_per_page
         )
+        breakdown = {
+            "prefill_moe": moe_total * 0.90,
+            "prefill_local_attn": local_attn * 0.90,
+            "prefill_cp_global": cp_global * 0.90,
+            "prefill_other": other * 0.90,
+            "host_gap": c.host_gap_prefill_ms,
+            "host_kv_dma": kv_ms,
+        }
+        if sync_ms > 0:
+            breakdown["prefill_launch_overhead"] = sync_ms
         return StepCost(
             device_ms=device_ms,
             host_ms=c.host_gap_prefill_ms,
             kv_transfer_ms=kv_ms,
-            breakdown={
-                "prefill_moe": moe_total * 0.90,
-                "prefill_local_attn": local_attn * 0.90,
-                "prefill_cp_global": cp_global * 0.90,
-                "prefill_other": other * 0.90,
-                "host_gap": c.host_gap_prefill_ms,
-                "host_kv_dma": kv_ms,
-            },
+            breakdown=breakdown,
         )
+
+    def _flat_v2_multiplier(self, ctx_k: float, is_verify_batched: bool) -> float:
+        """Context-dependent speedup multiplier for j578 flat decode kernel v2 vs decode_gather_dyn."""
+        # j578 measured:
+        #   plain (6 r/grp):   32k 0.514/1.46 = 0.352, 128k 0.947/1.49 = 0.636, 512k 2.208/2.95 = 0.748
+        #   verify (24 r/grp): 32k 1.905/5.94 = 0.321, 128k 3.679/5.94 = 0.619, 512k ~0.72
+        if is_verify_batched:
+            pts = ((32.0, 0.32), (128.0, 0.62), (512.0, 0.72))
+        else:
+            pts = ((32.0, 0.35), (128.0, 0.64), (512.0, 0.75))
+        if ctx_k <= pts[0][0]:
+            return pts[0][1]
+        if ctx_k >= pts[-1][0]:
+            return pts[-1][1]
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            if x0 <= ctx_k <= x1:
+                frac = (ctx_k - x0) / (x1 - x0)
+                return y0 + frac * (y1 - y0)
+        return pts[-1][1]
 
     def _price_decode_or_verify(self, step: StepSummary) -> StepCost:
         c = self.cfg
         is_verify = step.step_kind == "verify" or step.verify_blocks > 0
+        is_c1_mode = c.decode_block_layers >= 16 and not c.dspark_batched
         rows_per_group = max(1.0, step.decode_rows / max(1, c.groups))
         # Served row buckets per DP group (C32: 8 / 16 / 32 / 64; C1: 1 / 8).
-        if c.decode_block_layers >= 16 and rows_per_group <= 1.5 and not is_verify:
+        if is_c1_mode and rows_per_group <= 1.5 and not is_verify:
             row_bucket = 1.0
         elif rows_per_group <= 8.0:
             row_bucket = 8.0
@@ -276,43 +310,58 @@ class ErgoCostModel:
             row_bucket = 64.0
         ctx_k = max(8.0, step.max_context / 1024.0)
 
-        # 1. Decode MoE (63 layers, j350 / j415 / j417 / j538)
-        if c.decode_block_layers >= 16 and rows_per_group <= 1.5 and not is_verify:
-            moe_per_layer = c.decode_moe_base_ms_per_layer  # C1 B1: ~0.38 ms -> 24 ms
-        elif c.decode_block_layers >= 16 and rows_per_group <= 4.0 and is_verify and not c.dspark_batched:
-            moe_per_layer = 0.55  # C1 SP-verify (4 rows total across 4 groups): ~35 ms (moe.md)
+        # 1. Decode MoE (63 layers: j350 / j414 / j417 / j538 / v10.11)
+        if is_c1_mode and rows_per_group <= 1.5 and not is_verify:
+            moe_per_layer = c.decode_moe_base_ms_per_layer  # C1 B1: ~0.38 ms -> 23.9 ms
+        elif is_c1_mode and is_verify:
+            moe_per_layer = 0.55  # C1 SP-verify (4 rows across 4 groups): ~34.7 ms (v10.11)
         elif row_bucket <= 8.0:
-            moe_per_layer = 0.72  # C32 decode kernel @ bucket 8 (~45 ms in-block, j414)
+            moe_per_layer = 0.72  # C32 decode kernel @ bucket 8 (~45.4 ms, j414/v10.11)
         elif row_bucket <= 16.0:
             moe_per_layer = 0.78 if c.decode_moe_1pass else 1.11  # j417 1PASS vs nki2
         elif row_bucket <= 32.0:
-            moe_per_layer = 1.09 if c.decode_moe_1pass else 1.32  # j417 1PASS vs nki2
+            moe_per_layer = 1.03 if c.decode_moe_1pass else 1.32  # v10.11: ~65 ms @ 96 rows
         else:
             moe_per_layer = 1.32  # nki2 @ R64
         moe_ms = NUM_MOE_LAYERS * moe_per_layer * c.decode_moe_scale
 
-        # 2. Local decode attention (48 layers: j457/j504/j508)
+        # 2. Local decode attention (48 layers) + QKV/o-proj & TP16 collectives (64 layers; v10.11)
         loc_per_layer = c.decode_local_ms_per_layer if c.decode_local_attn_fused else 0.76
-        if row_bucket > 8.0:
-            loc_per_layer *= 1.0 + 0.025 * (row_bucket - 8.0)
+        if not is_c1_mode and row_bucket > 8.0:
+            loc_per_layer *= 1.0 + 0.012 * (row_bucket - 8.0)
         local_attn_ms = NUM_LOCAL_LAYERS * loc_per_layer
+        proj_tp_ms = c.decode_proj_tp_ms * (1.0 + (0.04 if (is_verify and row_bucket >= 16.0) else 0.0))
 
-        # 3. Global CP decode attention (16 layers, j537 / j538)
+        # 3. Global CP decode attention (16 layers: j537 / j538 / j571 / j578 / v10.11)
         extra_128k = max(0.0, (ctx_k - 128.0) / 128.0)
-        g_per_layer = c.decode_cp_global_ms_per_layer_128k + extra_128k * c.decode_cp_global_ms_per_128k_slope
-        if row_bucket > 8.0:
-            # Bucketed decode_gather_dyn scales linearly with row bucket (~120 ms @ bucket 32 unshared,
-            # ~65 ms with ERGO_CP_SHARED_S=4 in j538).
-            row_scale = (row_bucket / 8.0) * 1.25
-            if is_verify and c.decode_cp_shared_s >= 4:
-                row_scale *= 0.54
-            g_per_layer *= row_scale
-        global_attn_ms = NUM_GLOBAL_LAYERS * g_per_layer * c.decode_cp_flat_scale
+        if is_verify and c.dspark_batched:
+            # j571 batched verify global CP curve across rows/group (r=8/16/24) and context (128k->384k):
+            #   128k: r=8 -> ~18 ms, r=16 -> ~42 ms, r=24 -> ~52 ms (with ERGO_CP_SHARED_S=4; ~1.85x unshared)
+            #   384k (+2x128k): r=8 -> +49 ms, r=16 -> +72 ms, r=24 -> +182 ms
+            rpg = min(32.0, max(4.0, rows_per_group))
+            base_128k_total = 18.0 + (rpg - 8.0) * (34.0 / 16.0) if rpg >= 8.0 else 18.0 * (rpg / 8.0)
+            if rpg <= 16.0:
+                slope_per_128k = 24.5 + max(0.0, rpg - 8.0) * (11.5 / 8.0)
+            else:
+                slope_per_128k = 36.0 + (rpg - 16.0) * (55.0 / 8.0)
+            shared_mult = 1.0 if c.decode_cp_shared_s >= 4 else 1.85
+            global_attn_ms = (base_128k_total + extra_128k * slope_per_128k) * shared_mult
+        else:
+            g_per_layer = c.decode_cp_global_ms_per_layer_128k + extra_128k * c.decode_cp_global_ms_per_128k_slope
+            if is_c1_mode and is_verify:
+                g_per_layer *= 1.35
+            global_attn_ms = NUM_GLOBAL_LAYERS * g_per_layer
 
-        # 4. Region launch / sync overhead (j504 / j538 / j565)
+        if c.decode_cp_flat_v2 and not is_c1_mode:
+            global_attn_ms *= self._flat_v2_multiplier(ctx_k, is_verify and c.dspark_batched)
+        global_attn_ms *= c.decode_cp_flat_scale
+
+        # 4. Region launch / sync overhead (j504 / j565 / j577 / j584)
         if c.decode_block_layers == 1:
             if c.decode_a_out_sync_bug:
-                launch_ms = 66.0 + (24.0 if row_bucket >= 32.0 else (10.0 if row_bucket >= 16.0 else 0.0))
+                # j584: pre-fix _timed() added +56 ms on plain decode and +60 ms on batched verify
+                sync_extra = 60.0 if (is_verify and c.dspark_batched) else 56.0
+                launch_ms = c.decode_block1_pipelined_extra_ms + sync_extra
             else:
                 launch_ms = c.decode_block1_pipelined_extra_ms
         elif c.decode_block_layers < 16:
@@ -320,18 +369,19 @@ class ErgoCostModel:
         else:
             launch_ms = 0.0
 
-        # 5. DSPARK drafter (j454 / j538)
+        # 5. DSPARK drafter (j454 / j538 / v10.11)
         drafter_ms = 0.0
         if is_verify:
             if c.dspark_batched:
                 slots = max(1, step.verify_blocks)
-                drafter_ms = c.drafter_base_ms + c.drafter_per_slot_ms * slots + 2.0
+                drafter_ms = c.drafter_base_ms + c.drafter_per_slot_ms * slots + c.drafter_plan_ms
                 if c.drafter_ring8:
                     drafter_ms += 116.0  # j538: torch FP8 ring dequant penalty
             else:
                 drafter_ms = c.drafter_c1_ms
 
-        device_ms = moe_ms + local_attn_ms + global_attn_ms + c.decode_embed_head_ms + launch_ms + drafter_ms
+        other_ms = c.decode_embed_head_ms + (1.0 if (is_verify and c.dspark_batched and row_bucket >= 16.0) else 0.0)
+        device_ms = moe_ms + local_attn_ms + proj_tp_ms + global_attn_ms + other_ms + launch_ms + drafter_ms
         host_ms = 0.0 if (c.pipelined and c.decode_block_layers > 1) else c.host_gap_decode_ms
         kv_ms = (
             step.host_kv_fills * c.host_kv_fill_ms_per_page
@@ -344,10 +394,11 @@ class ErgoCostModel:
             breakdown={
                 "decode_moe": moe_ms,
                 "decode_local_attn": local_attn_ms,
+                "decode_proj_tp": proj_tp_ms,
                 "decode_cp_global": global_attn_ms,
                 "decode_launch_overhead": launch_ms,
                 "dspark_drafter": drafter_ms,
-                "decode_other": c.decode_embed_head_ms,
+                "decode_other": other_ms,
                 "host_gap": host_ms,
                 "host_kv_dma": kv_ms,
             },

@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from .runner import build_servingstudio_import_cmd
-from .schema import AlignmentReport, read_jsonl
+from .schema import AlignmentReport, filter_servingstudio_rows, read_jsonl, write_jsonl
 
 
 def _cmd_inspect_rows(args: argparse.Namespace) -> int:
@@ -38,6 +38,14 @@ def _cmd_align(args: argparse.Namespace) -> int:
         )
     if args.strict and not report.all_within_tolerance:
         return 1
+    return 0
+
+
+def _cmd_export_sssim(args: argparse.Namespace) -> int:
+    rows = read_jsonl(args.src)
+    filtered = filter_servingstudio_rows(rows, prefer_skew=args.prefer_skew)
+    n = write_jsonl(args.dst, filtered)
+    print(f"Exported {n}/{len(rows)} ServingStudioSim-compatible L1 rows -> {args.dst}")
     return 0
 
 
@@ -69,6 +77,15 @@ def main(argv: list[str] | None = None) -> int:
     p_al.add_argument("path", type=Path)
     p_al.add_argument("--strict", action="store_true", help="Exit 1 if any metric exceeds tolerance")
     p_al.set_defaults(func=_cmd_align)
+
+    p_exp = sub.add_parser(
+        "export-sssim",
+        help="Filter and deduplicate L1 JSONL rows for ServingStudioSim's ergo_rows.py --bench",
+    )
+    p_exp.add_argument("src", type=Path)
+    p_exp.add_argument("dst", type=Path)
+    p_exp.add_argument("--prefer-skew", default="real", choices=["real", "uniform"])
+    p_exp.set_defaults(func=_cmd_export_sssim)
 
     p_ss = sub.add_parser("servingstudio-import", help="Print or run the ServingStudioSim L1 bench importer")
     p_ss.add_argument("--sim-repo", type=Path, required=True, help="Path to local ServingStudioSim checkout")
