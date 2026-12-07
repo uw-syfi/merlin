@@ -119,16 +119,18 @@ def test_kvquant_roundtrip_bounds():
 
 
 def _shape_of(part):
-    kind = "pagesI" if "pagesI" in part else "pagesR" if "pagesR" in part else "pagesT" if "pagesT" in part else "kslot"
-    lk = "lensI" if kind == "pagesI" else "lensT"
-    return kind, tuple(part[kind].shape), tuple(part[lk].shape) if lk in part else None
+    if "pagesI" in part:
+        return "pagesI", tuple(tuple(part[k].shape) for k in ("pagesI", "lensI", "rowsI", "firstI", "storeI", "trips"))
+    kind = "pagesR" if "pagesR" in part else "pagesT" if "pagesT" in part else "kslot"
+    return kind, tuple(part[kind].shape), tuple(part["lensT"].shape) if "lensT" in part else None
 
 
-@pytest.mark.parametrize("dyn", [False, True])
-def test_decode_index_shapes_and_kernel_are_rank_uniform(monkeypatch, dyn):
+@pytest.mark.parametrize("dyn,flat", [(False, 0), (True, 0), (False, 1), (True, 1)])
+def test_decode_index_shapes_and_kernel_are_rank_uniform(monkeypatch, dyn, flat):
     """j202: the first decode reaching global page 1 (position 128) hung (nrta status=5) when the page-1 rank alone
     switched decode_gather_dyn -> static. Every rank of the region must get the same index shapes and kernel."""
     monkeypatch.setattr(CPA, "CP_DYN", dyn)
+    monkeypatch.setattr(CPA, "DYN_FLAT", flat)
     cases = [(StripeMap(4, 4096), [[_seq(0, 0, e, StripeMap(4, 4096))], [], [], []]) for e in
              (1, 2, 127, 128, 129, 130, 256, 257, 513, 70_000)]
     sm = StripeMap(4, 4096)

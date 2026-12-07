@@ -638,7 +638,7 @@ class NeuronOps:
                 raise ValueError(f"cp_dyn_flat={value!r} (choices 0, 1, 2)")
             CPA.DYN_FLAT = int(value)
             self.options[key] = int(value)
-        elif key == "cp_dyn_flat_shared":
+        elif key == "cp_dyn_flat_shared":  # with cp_dyn_flat, SHARED_S verify groups' parts too (default 1)
             from . import cp_attn as CPA
             CPA.DYN_FLAT_SHARED = int(bool(int(value)))
             self.options[key] = CPA.DYN_FLAT_SHARED

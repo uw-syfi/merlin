@@ -810,6 +810,7 @@ def test_cp_shared_verify_rows(fp8, merge, monkeypatch):
 
     sm = StripeMap(4, 64, sp=2, j0=16, R=20)
     monkeypatch.setattr(CPA, "SPL_MERGE", merge)
+    monkeypatch.setattr(CPA, "DYN_FLAT_SHARED", 0)  # covers decode_gather_dyn S; flat-shared tested below
 
     def pages_of(end):
         count, pages = {}, []

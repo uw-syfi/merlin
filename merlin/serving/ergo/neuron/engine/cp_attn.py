@@ -40,8 +40,8 @@ SHARED_LOOP = os.environ.get("ERGO_CP_SHARED_LOOP", "rows")
 CP_DYN = True
 # Flat CP decode work list (default 1 = on, R=1, verified j621/j623; 0 = decode_gather_dyn; Br=1 keeps dyn).
 DYN_FLAT = int(os.environ.get("ERGO_CP_DYN_FLAT", "1") or 0)
-# With DYN_FLAT, SHARED_S verify groups' parts too (default 0 = off until device check finishes).
-DYN_FLAT_SHARED = int(os.environ.get("ERGO_CP_DYN_FLAT_SHARED", "0") or 0)
+# With DYN_FLAT, SHARED_S verify groups' parts too (default 1 = on, verified j624/j637; 0 = decode_gather_dyn S).
+DYN_FLAT_SHARED = int(os.environ.get("ERGO_CP_DYN_FLAT_SHARED", "1") or 0)
 FLAT_LOG: list = []  # (CPU, ERGO_FLAT_CHECK=1) rel error of each flat call vs kslot math on the same inputs
 _KLOG: set = set()
 
