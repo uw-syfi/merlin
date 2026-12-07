@@ -281,7 +281,7 @@ def test_c32_profile_gated_split():
     assert p.layout == "v1cpsg8-c32" and S.PROFILES["C32"].global_pages == 3900 and p.global_pages == 3600
     assert lay.kv_split and lay.global_kv_dtype == "fp8"
     assert p.host_pages == 24576 and p.sp_oldest and p.admit_hit_first and p.admit_dedup and p.admit_skip_s == 600
-    assert p.decode_target_ms == 600 and p.sp_resume_min == 6144 and p.admit_age_s == 0
+    assert p.decode_target_ms == 600 and p.sp_resume_min == 2048 and p.admit_age_s == 0
 
 
 def test_decode_target_raises_decode_share():

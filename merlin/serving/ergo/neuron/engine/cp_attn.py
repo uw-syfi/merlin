@@ -166,6 +166,9 @@ def _decode_part(rows: list, locs: list, lens: list, Bt: int, gp: int, device: b
     return out
 
 
+RP_MEMO = True  # decode_index: one rank_pages walk per (page table, last page) per step
+
+
 def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, device: bool,
                  fixed_pages: int = 0, spec: bool = False, shape_seqs: list | None = None,
                  force_spl: bool | None = None) -> dict:
@@ -181,13 +184,24 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
     wslot = torch.full((Bt,), scratch, dtype=torch.long)
     rows, rloc, rlen, sloc, slen = [], [[]] * Bt, [0] * Bt, [[]] * Bt, [0] * Bt
     seqs_all = [s for seqs in per_group for s in seqs]
+    memo: dict = {}
+
+    def rank_pages(s):  # a verify block's n + 1 rows share one page table; the split pass below asks again
+        if not RP_MEMO:
+            return smap.rank_pages(s.gpages, s.end, g, u)
+        k = (id(s.gpages), (s.end - 1) // PAGE)
+        v = memo.get(k)
+        if v is None:
+            v = memo[k] = smap.rank_pages(s.gpages, s.end, g, u)
+        return v
+
     for gg, seqs in enumerate(per_group):
         for b, s in enumerate(seqs):
             r = gg * B + b
             p = s.end - 1
             rows.append(r)
             wslot[r] = _owner_slot(smap, s, p, g, u, scratch)
-            rj, rl, sj, sl = smap.rank_pages(s.gpages, s.end, g, u)
+            rj, rl, sj, sl = rank_pages(s)
             rloc[r], rlen[r] = rl, _part_count(smap, s.end, g, u, "rep")[1]  # (keys: O(1), == tokens_upto(rj, p))
             sloc[r], slen[r] = sl, (_part_count(smap, s.end, g, u, "spl")[1] if smap.sp > 1 else 0)
     out = dict(wslot=wslot)
@@ -212,7 +226,7 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
         for gg, seqs in enumerate(per_group):
             for b, s in enumerate(seqs):
                 r = gg * B + b
-                rj, rl, sj, sl = smap.rank_pages(s.gpages, s.end, g, u)
+                rj, rl, sj, sl = rank_pages(s)
                 mloc[r], mlen[r] = rl[u::2] + sl, _part_count(smap, s.end, g, u, "mrg")[1]
         out["spl"] = part(mloc, mlen, _part_shape(shp, "mrg", smap, Bt, device, fixed_pages, spec))
         return out
