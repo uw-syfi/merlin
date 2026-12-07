@@ -37,6 +37,8 @@ def _kern(name: str):
             from .moe_router_nki import ergo_router_rows as f
         elif name == "ep_tables":
             from .moe_tables_nki import ep_tables_kernel as f
+        elif name == "prefill_tables":
+            from .moe_prefill_tables_nki import prefill_tables_kernel as f
         else:
             raise KeyError(name)
         _K[name] = wrap_nki(nki.jit(f))
@@ -45,7 +47,7 @@ def _kern(name: str):
 
 def build_kernels() -> None:
     """Call once at start-up / warm-up outside any traced region."""
-    for n in ("ep_decode", "route_finish", "ep_prefill", "router", "ep_tables", "router_rows"):
+    for n in ("ep_decode", "route_finish", "ep_prefill", "router", "ep_tables", "prefill_tables", "router_rows"):
         _kern(n)
 
 

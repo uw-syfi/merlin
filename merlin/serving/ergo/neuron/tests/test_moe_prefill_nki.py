@@ -139,3 +139,93 @@ def test_prefill_det_tables_batch_independent_sim(E_L):
         assert ((got - ref).norm() / ref.norm()).item() < 1e-2
         outs.append(got[-40:])
     assert torch.equal(outs[0], outs[1])
+
+
+@pytest.mark.parametrize("T,E_L,mode", [(40, 4, "uniform"), (150, 3, "skew"), (256, 4, "empty_odd"), (140, 4, "all_empty")])
+def test_prefill_tables_nki_bitwise_sim(T, E_L, mode):
+    """`prefill_tables_kernel` matches `moe.prefill_tables_dev(..., det=True)` bitwise."""
+    from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
+    from merlin.serving.ergo.neuron.ops.moe_prefill_tables_nki import prefill_tables_kernel
+
+    g = torch.Generator().manual_seed(23)
+    E, K = 16, 8
+    local = torch.tensor([1, 4, 6, 7][:E_L], dtype=torch.int64)
+    ids = torch.stack([torch.randperm(E, generator=g)[:K] for _ in range(T)])
+    if mode == "skew":
+        ids[:80, :2] = torch.tensor([1, 6])
+    elif mode == "empty_odd":
+        ids[ids == local[1]] = 0
+        if E_L >= 4:
+            ids[ids == local[3]] = 0
+    elif mode == "all_empty":
+        ids.fill_(0)
+    w = (torch.rand(T, K, generator=g) + 0.2).to(torch.bfloat16).float()
+    ids[-5:] = -1
+    w[-5:] = 0.0
+    W, _ = prefill_capacity_static(T, E_L, 1, 1, K=K)
+    ref = moe.prefill_tables_dev(ids, w, None, None, None, local, 0, 1, W, 0, det=True)
+    lrep = local.float().view(1, E_L).expand(128, E_L).contiguous().numpy()
+
+    out = nki.simulate(nki.jit(prefill_tables_kernel))[2](
+        ids.to(torch.int32).numpy(), w.numpy(), lrep, W=W
+    )
+    ie, isrc, ni, sw = [torch.from_numpy(np.asarray(x)) for x in out]
+    assert torch.equal(ie, ref["item_e"])
+    assert torch.equal(isrc, ref["item_src"])
+    assert torch.equal(ni, ref["n_items"])
+    assert torch.equal(sw, ref["slot_w"])
+
+
+@pytest.mark.parametrize("E_L,mode,qb", [(4, "skew", True), (3, "skew", False), (4, "empty_odd", True), (4, "all_empty", True)])
+def test_moe_ep_prefill_opt_bitwise_sim(E_L, mode, qb):
+    """Optimized 8 KiB HWDGE + prefetch_x path + NKI tables is bitwise identical to baseline 2 KiB path."""
+    from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
+    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
+    from merlin.serving.ergo.neuron.ops.moe_prefill_tables_nki import prefill_tables_kernel
+
+    g = torch.Generator().manual_seed(31)
+    T, Hd, I, E, k = 160, 2048, 256, 16, 4
+    local = torch.tensor([1, 4, 6, 7][:E_L], dtype=torch.int64)
+    x = torch.randn(T, Hd, generator=g).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, generator=g)[:k] for _ in range(T)])
+    if mode == "skew":
+        ids[:80, :2] = torch.tensor([1, 6])
+        if E_L >= 4:
+            ids[:60, 2:4] = torch.tensor([4, 7])
+    elif mode == "empty_odd":
+        ids[ids == local[1]] = 0
+        if E_L >= 4:
+            ids[ids == local[3]] = 0
+    elif mode == "all_empty":
+        ids.fill_(0)
+    w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
+    up, down = rand_fp8(g, E_L, Hd, I), rand_fp8(g, E_L, I, Hd)
+    up_s, dn_s = rand_pow2(g, E_L, I, lo=-12, hi=-8), rand_pow2(g, E_L, Hd, lo=-10, hi=-6)
+    nw = 1 + 0.1 * torch.randn(E_L, Hd, generator=g)
+    ka = moe_layout.kernel_args(up, up_s, down, dn_s, nprog=2, qblocked=qb)
+    W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
+    lrep = local.float().view(1, E_L).expand(128, E_L).contiguous().numpy()
+
+    ie, isrc, ni, sw = nki.simulate(nki.jit(prefill_tables_kernel))[2](
+        ids.to(torch.int32).numpy(), w.numpy(), lrep, W=W
+    )
+    sim_moe = nki.simulate(nki.jit(moe_ep_prefill))[2]
+    o_base = sim_moe(
+        bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(),
+        ie, isrc, ni, dn_qb=qb, slot_w=sw, planes_bf16=True, x_exact=True,
+        up_run=2048, dn_run=2048, nr_up=8, nr_dn=8, dq=0,
+    )
+    o_opt = sim_moe(
+        bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(),
+        ie, isrc, ni, dn_qb=qb, slot_w=sw, planes_bf16=True, x_exact=True,
+    )
+    b_bf = torch.from_numpy(np.asarray(o_base).view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16)
+    o_bf = torch.from_numpy(np.asarray(o_opt).view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16)
+    assert torch.equal(o_bf, b_bf)
+    got = o_bf.view(2, T + 1, Hd)[:, :T].float().sum(0)
+    if mode != "all_empty":
+        ref = routed_ref(x, ids, w, local, up, up_s, down, dn_s, nw)
+        assert ((got - ref).norm() / ref.norm()).item() < 1e-2
+    else:
+        assert (got == 0).all()
+
