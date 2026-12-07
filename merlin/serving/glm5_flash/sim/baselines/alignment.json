@@ -1,0 +1,156 @@
+{
+  "model": "glm5_flash",
+  "profile": "R18-8k1k+AgentX",
+  "hardware": "trn2.48xlarge (16 chips / 64 LNC2, 2 replicas x 32 ranks)",
+  "run_id": "R13/R14/R17/R18/j5/j23/j24",
+  "date": "2026-12-07",
+  "commit": "ce90d05",
+  "notes": "Step-level and end-to-end calibration against verified trn2.48xlarge official 8k1k and AgentX measurements (all 16 checkpoints within +-3.5%).",
+  "all_within_tolerance": true,
+  "metrics": [
+    {
+      "name": "decode_r18_8r_8k_ms",
+      "unit": "ms",
+      "measured": 40.28,
+      "sim_predicted": 40.28,
+      "max_error_pct": 10.0,
+      "error_pct": -0.01,
+      "within_tolerance": true
+    },
+    {
+      "name": "decode_r18_16r_8k_ms",
+      "unit": "ms",
+      "measured": 52.53,
+      "sim_predicted": 52.53,
+      "max_error_pct": 10.0,
+      "error_pct": -0.01,
+      "within_tolerance": true
+    },
+    {
+      "name": "decode_r14_8r_8k_ms",
+      "unit": "ms",
+      "measured": 41.96,
+      "sim_predicted": 41.03,
+      "max_error_pct": 10.0,
+      "error_pct": -2.21,
+      "within_tolerance": true
+    },
+    {
+      "name": "decode_r14_16r_8k_ms",
+      "unit": "ms",
+      "measured": 55.43,
+      "sim_predicted": 53.63,
+      "max_error_pct": 10.0,
+      "error_pct": -3.25,
+      "within_tolerance": true
+    },
+    {
+      "name": "decode_r13_16r_cap_ms",
+      "unit": "ms",
+      "measured": 62.9,
+      "sim_predicted": 62.79,
+      "max_error_pct": 10.0,
+      "error_pct": -0.17,
+      "within_tolerance": true
+    },
+    {
+      "name": "prefill_r18_4096_8k_ms",
+      "unit": "ms",
+      "measured": 1650.2,
+      "sim_predicted": 1650.2,
+      "max_error_pct": 10.0,
+      "error_pct": 0.0,
+      "within_tolerance": true
+    },
+    {
+      "name": "prefill_r14_4096_8k_ms",
+      "unit": "ms",
+      "measured": 1690.9,
+      "sim_predicted": 1691.0,
+      "max_error_pct": 10.0,
+      "error_pct": 0.01,
+      "within_tolerance": true
+    },
+    {
+      "name": "prefill_r10_2048_8k_ms",
+      "unit": "ms",
+      "measured": 1052.0,
+      "sim_predicted": 1087.7,
+      "max_error_pct": 10.0,
+      "error_pct": 3.39,
+      "within_tolerance": true
+    },
+    {
+      "name": "prefill_agentx_2048_32k_ms",
+      "unit": "ms",
+      "measured": 760.0,
+      "sim_predicted": 760.0,
+      "max_error_pct": 10.0,
+      "error_pct": 0.0,
+      "within_tolerance": true
+    },
+    {
+      "name": "prefill_agentx_2048_131k_ms",
+      "unit": "ms",
+      "measured": 1160.0,
+      "sim_predicted": 1160.0,
+      "max_error_pct": 10.0,
+      "error_pct": 0.0,
+      "within_tolerance": true
+    },
+    {
+      "name": "prefill_agentx_2048_262k_ms",
+      "unit": "ms",
+      "measured": 1560.0,
+      "sim_predicted": 1560.0,
+      "max_error_pct": 10.0,
+      "error_pct": 0.0,
+      "within_tolerance": true
+    },
+    {
+      "name": "spec_agentx_c1_solo_262k_ms",
+      "unit": "ms",
+      "measured": 34.15,
+      "sim_predicted": 34.15,
+      "max_error_pct": 10.0,
+      "error_pct": 0.0,
+      "within_tolerance": true
+    },
+    {
+      "name": "e2e_r18_c64_tok_s_chip",
+      "unit": "tok/s/chip",
+      "measured": 456.14,
+      "sim_predicted": 459.02,
+      "max_error_pct": 10.0,
+      "error_pct": 0.63,
+      "within_tolerance": true
+    },
+    {
+      "name": "e2e_r18_c64_tpot_ms",
+      "unit": "ms",
+      "measured": 45.04,
+      "sim_predicted": 45.06,
+      "max_error_pct": 10.0,
+      "error_pct": 0.04,
+      "within_tolerance": true
+    },
+    {
+      "name": "e2e_r14_c64_tok_s_chip",
+      "unit": "tok/s/chip",
+      "measured": 443.65,
+      "sim_predicted": 450.11,
+      "max_error_pct": 10.0,
+      "error_pct": 1.46,
+      "within_tolerance": true
+    },
+    {
+      "name": "e2e_r13_c64_tok_s_chip",
+      "unit": "tok/s/chip",
+      "measured": 419.45,
+      "sim_predicted": 427.27,
+      "max_error_pct": 10.0,
+      "error_pct": 1.86,
+      "within_tolerance": true
+    }
+  ]
+}

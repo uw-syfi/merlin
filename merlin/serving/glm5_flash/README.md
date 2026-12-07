@@ -1,6 +1,6 @@
 # GLM-5.3-Flash (`merlin/serving/glm5_flash`)
 
-Self-contained AWS Trainium2 (`trn2.48xlarge`) serving stack for **GLM-5.3-Flash** (FP8), unified from the best VibeSys campaign results in [`vibesys-playground/glm5.3-flash-trn2`](https://github.com/vibesys-playground/glm5.3-flash-trn2) (`vibesys/result/glm-agentx-uc-c32` and `vibesys/result/glm-agentx-c1-p90`).
+Self-contained AWS Trainium2 (`trn2.48xlarge`) serving stack for **GLM-5.3-Flash** (FP8), unified from the best VibeSys campaign results in [`vibesys-playground/glm5.3-flash-trn2`](https://github.com/vibesys-playground/glm5.3-flash-trn2) (`vibesys/result/glm-agentx-uc-c32` and `vibesys/result/glm-agentx-c1-p90`), with full simulator-native workflows for CPU-only and single-chip (`trn2.3xlarge`) contributors.
 
 ## Architecture & Key Optimizations
 
@@ -27,25 +27,80 @@ merlin/serving/glm5_flash/
 │   ├── runtime.py     # TorchNeuron lite compilation and collectives
 │   ├── ops/           # KDA, DSA, MoE, and mHC Torch + NKI kernels
 │   ├── engine/        # Multi-rank engine, decode blocks, MTP spec, pipelining
-│   └── tests/         # Op parity, NKI simulator, and device tests
+│   └── tests/         # Op parity, NKI simulator, BIRSim, and device tests
 ├── service/           # HTTP frontend, scheduler, prefix cache, worker, selftest, CPU stub
-└── tests/             # CPU unit tests (scheduler, prefix cache, coalescing, CP, spec)
+├── sim/               # Simulator-native cost model, real-scheduler replay, 1-core bench & ServingStudioSim profiles
+│   ├── cost_model.py  # Calibrated R13-R18 / AgentX StepCostModel (+ 1-chip bench override)
+│   ├── sim_runner.py  # Multi-replica VirtualClock driver around real ReplicaScheduler
+│   ├── replay.py      # CPU replay & A/B CLI (8k1k waves, AgentX 1M, C1 solo, TRN2_1CHIP)
+│   ├── kernel_bench.py# 1-core parity & L1 JSONL bench exporter (ref/sim/birsim/device)
+│   ├── birsim.py      # CPU neuronx-cc NEFF compile + BIRSim helper
+│   ├── baselines/     # Calibrated L1 rows (`l1_rows.jsonl`, `sssim_bench/`) & `alignment.json`
+│   └── profiles/      # ServingStudioSim `deployment: unified` YAML configs
+├── bench/results/     # Verified leaderboard scorecards
+└── tests/             # CPU unit tests (scheduler, prefix cache, coalescing, CP, spec, sim)
 ```
 
-## Quickstart
+## Quickstart by Hardware Tier
 
-### CPU-only unit tests (no Trainium2 hardware or checkpoint required)
+### Tier 1 — CPU-only (Laptop / CI, no Trainium2 hardware or checkpoint required)
 
 ```bash
+# Run all pure-Python / CPU unit & simulator tests
 pytest -q merlin/serving/glm5_flash/tests
+
+# Replay official R18 C64 8k1k and project R19 decode-MoE 0.8x what-if (<1 s on CPU)
+python3 -m merlin.serving.glm5_flash.sim.replay \
+  --profile C64 --mtp-k 0 --cost-preset r18 --profile-override chunk=4096 \
+  --trace 8k1k-c64 --compare-cost decode_moe_scale=0.8
+
+# Replay AgentX 1M with real PrefixCache, host-DRAM tier, MTP k=3 & prefill coalescing
+python3 -m merlin.serving.glm5_flash.sim.replay \
+  --profile AGENTX_UC_C32 --trace agentx-long --compare-profile coalesce=2:0
+
+# Verify simulator-vs-silicon calibration checkpoints (16/16 within +-3.5%)
+python3 -m merlin.sim align merlin/serving/glm5_flash/sim/baselines/alignment.json --strict
+
+# Inside a Neuron SDK container (CPU-only): compile & run NKI kernels via BIRSim
+pytest -q merlin/serving/glm5_flash/neuron/tests/test_birsim_smoke.py
+python3 -m merlin.serving.glm5_flash.sim.kernel_bench --op mhc_post --backend birsim --tiny
 ```
 
-### Serving on `trn2.48xlarge`
+### Tier 2 — Single Trainium2 Chip (`trn2.3xlarge`, 4 LNC2 cores)
+
+1. Measure a single-core NKI kernel at exact production per-rank shapes (`E_L=9, H=4096, I=2048`) and export L1 bench rows:
+   ```bash
+   python3 -m merlin.serving.glm5_flash.sim.kernel_bench \
+     --op moe_decode --backend device --skew real \
+     --export /tmp/moe_dec.jsonl --export-glm5-bench /tmp/moe_dec_sssim.jsonl
+   ```
+2. Project that 1-core speedup onto full 16-chip (`trn2.48xlarge`) serving on CPU:
+   ```bash
+   python3 -m merlin.serving.glm5_flash.sim.replay \
+     --profile C64 --mtp-k 0 --cost-preset r18 --profile-override chunk=4096 \
+     --trace 8k1k-c64 --compare-bench /tmp/moe_dec.jsonl
+   ```
+3. Run the 1-chip `TRN2_1CHIP` bring-up profile (`replicas=1, world=4, tp=2, dp=2, ep=4, arena_cp=2`) in simulator replay or on truncated layers.
+
+### Tier 3 — ServingStudioSim & Full `trn2.48xlarge` (16 chips / 64 LNC2 cores)
+
+Import 1-chip L1 bench rows into ServingStudioSim and validate full-node profiles:
 
 ```bash
-python -m merlin.serving.glm5_flash.service \
+# Inside ServingStudioSim checkout:
+python3 tools/neuron-bench-import/import_bench.py \
+  --bench-dir /path/to/merlin/merlin/serving/glm5_flash/sim/baselines/sssim_bench --dry-run
+
+simulator kv-cache /path/to/merlin/merlin/serving/glm5_flash/sim/profiles/r18_8k1k_c64.yaml
+simulator dry-run  /path/to/merlin/merlin/serving/glm5_flash/sim/profiles/r18_8k1k_c64.yaml
+```
+
+Serve on a full `trn2.48xlarge`:
+
+```bash
+python3 -m merlin.serving.glm5_flash.service \
   --profile AGENTX_UC_C32 \
   --host 0.0.0.0 --port 8000
 ```
 
-See [`neuron/DESIGN.md`](neuron/DESIGN.md) for the full op and cache layout contract.
+See [`neuron/DESIGN.md`](neuron/DESIGN.md) for the full op and cache layout contract, and [`docs/SIMULATOR_WORKFLOW.md`](../../../docs/SIMULATOR_WORKFLOW.md) for the cross-project hardware-tiered guide.

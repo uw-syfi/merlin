@@ -1,0 +1,15 @@
+{"device_ms": 0.588, "dtype": "bf16", "ep": 32, "impl": "dense_local", "kind": "moe_partial", "phase": "decode", "provenance": "r18:ce90d05:critical_rank", "tokens": 32, "tp": 8}
+{"device_ms": 0.733, "dtype": "bf16", "ep": 32, "impl": "dense_local", "kind": "moe_partial", "phase": "decode", "provenance": "r18:ce90d05:critical_rank", "tokens": 64, "tp": 8}
+{"device_ms": 16.5, "dtype": "bf16", "ep": 32, "impl": "cte_hybrid", "kind": "moe_partial", "phase": "prefill", "provenance": "r18:ce90d05:fp8_prefill", "tokens": 16384, "tp": 8}
+{"batch": 8, "context": 8192, "device_ms": 0.49, "dtype": "bf16", "ep": 32, "impl": "radix", "kind": "dsa_decode", "phase": "decode", "provenance": "r14:aed9477:dsa_front_nki", "tp": 8}
+{"batch": 16, "context": 8192, "device_ms": 0.65, "dtype": "bf16", "ep": 32, "impl": "radix", "kind": "dsa_decode", "phase": "decode", "provenance": "r14:aed9477:dsa_front_nki", "tp": 8}
+{"context": 8192, "device_ms": 14.5, "dtype": "bf16", "ep": 32, "impl": "radix", "kind": "dsa_prefill", "phase": "prefill", "provenance": "r18:ce90d05:dsa_prefill", "tokens": 4096, "tp": 8}
+{"batch": 8, "device_ms": 0.145, "dtype": "bf16", "ep": 32, "impl": "torch", "kind": "kda_decode", "phase": "decode", "provenance": "r17:23718f7:kda_decode_fused", "tp": 8}
+{"batch": 16, "device_ms": 0.215, "dtype": "bf16", "ep": 32, "impl": "torch", "kind": "kda_decode", "phase": "decode", "provenance": "r17:23718f7:kda_decode_fused", "tp": 8}
+{"device_ms": 11.2, "dtype": "bf16", "ep": 32, "impl": "torch", "kind": "kda_prefill", "phase": "prefill", "provenance": "r10:fe7d0e4:kda_prefill_nki", "tokens": 4096, "tp": 8}
+{"device_ms": 0.028, "dtype": "bf16", "ep": 32, "impl": "torch_bf16", "kind": "mhc_pre", "phase": "decode", "provenance": "r17:23718f7:mhc_fused20", "tokens": 8, "tp": 8}
+{"device_ms": 0.014, "dtype": "bf16", "ep": 32, "impl": "torch", "kind": "mhc_post", "phase": "decode", "provenance": "r17:23718f7:mhc_fused20", "tokens": 8, "tp": 8}
+{"device_ms": 0.045, "dtype": "bf16", "ep": 32, "impl": "fp32", "kind": "moe_router", "phase": "decode", "provenance": "r18:ce90d05:router", "tokens": 32, "tp": 8}
+{"device_ms": 0.18, "dtype": "bf16", "ep": 32, "impl": "dense", "kind": "dense_ffn_partial", "phase": "decode", "provenance": "r18:ce90d05:dense_ffn", "tokens": 32, "tp": 8}
+{"device_ms": 0.42, "dtype": "bf16", "ep": 32, "impl": "torch", "kind": "lm_head", "phase": "decode", "provenance": "r18:ce90d05:lm_head", "tokens": 8, "tp": 8}
+{"device_ms": 0.08, "dtype": "bf16", "ep": 32, "impl": "torch", "kind": "embed", "phase": "decode", "provenance": "r18:ce90d05:embed", "tokens": 8, "tp": 8}

@@ -262,6 +262,34 @@ for _n, _c in (("AGENTX_UC_C32", 32), ("AGENTX_UC_C1", 1)):
                            small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB,
                            coalesce=AGENTX_UC_C32_COALESCE if _n == "AGENTX_UC_C32" else (2, 0),
                            spec_solo=AGENTX_UC_SPEC_SOLO[_n])
+
+# Single Trainium2 chip (trn2.3xlarge, 4 LNC2 cores / 96 GB HBM) dev bring-up profile:
+# 1 replica x 4 ranks (tp=2, dp=2, ep=4) exercising real CP-2 striped DSA token arena,
+# page-aligned KDA snapshot prefix cache, host-DRAM spill tier, prefill coalescing, and
+# MTP k=1 speculative decoding (use truncated layers on 1 chip).
+PROFILES["TRN2_1CHIP"] = Profile(
+    "TRN2_1CHIP",
+    concurrency=8,
+    decode_buckets=(4, 8),
+    rows_per_group=4,
+    replicas=1,
+    world=4,
+    tp=2,
+    slots=5,
+    spec_rows=(8,),
+    mtp_k=1,
+    cmax=16384,
+    chunk=2048,
+    context_buckets=(2048, 4096, 8192, 16384),
+    spec_context_buckets=(4096, 8192, 16384),
+    arena_tokens=16 * 2048,
+    arena_cp=2,
+    continuous=True,
+    greedy_default=True,
+    kda_snaps=4,
+    host_tier_gb=1.0,
+    coalesce=(2, 4),
+)
 PROFILE_ENV = "GLM_PROFILE"  # set by the frontend from `--profile` for its rank processes
 
 

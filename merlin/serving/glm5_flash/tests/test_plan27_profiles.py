@@ -39,11 +39,18 @@ class _Cfg:  # the engine config surface the scheduler uses (no torch import)
 
 
 def test_profile_table():
-    assert set(S.PROFILES) == {"R1"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C1"} and S.PROFILE == "R1"
+    assert set(S.PROFILES) == (
+        {"R1", "TRN2_1CHIP"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C1"}
+    ) and S.PROFILE == "R1"
     r1 = S.PROFILES["R1"]
     assert r1.concurrency is None and r1.rows_per_group is None and r1.decode_buckets == S.DECODE_BUCKETS == (8, 16)
     for name, p in S.PROFILES.items():
         assert p.name == name
+        if name == "TRN2_1CHIP":
+            assert (p.replicas, p.world, p.tp) == (1, 4, 2) and p.replicas * p.world == 4
+            assert p.slots == 5 and p.rows_per_group == 4 and p.decode_buckets == (4, 8)
+            assert p.continuous and p.arena_cp == 2 and p.cmax == 16384 and p.mtp_k == 1
+            continue
         assert (p.replicas, p.world, p.tp) == (S.REPLICAS, S.WORLD, S.TP) == (2, 32, 8)
         assert p.slots == (5 if name.startswith("AGENTX") else S.SLOTS) and S.SLOTS == 17  # AgentX stage 0: 4 request slots
         assert p.replicas * p.world == 64

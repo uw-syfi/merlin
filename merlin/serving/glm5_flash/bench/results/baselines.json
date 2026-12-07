@@ -1,0 +1,62 @@
+[
+  {
+    "project": "serving/glm5_flash",
+    "workload": "inferencex-8k1k-c64",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-11-19",
+    "commit": "990cfa2",
+    "run_id": "R13",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 419.45,
+    "sim_predicted": 427.27,
+    "valid": true,
+    "accuracy_gate": "pass (official R13)",
+    "notes": "Deterministic EP32 expert placement, fp32 cross-rank partials, chunk 4096",
+    "metrics": {"interactivity_tok_s_user": 19.82, "tpot_p50_ms": 50.44, "ttft_p50_s": 31.9}
+  },
+  {
+    "project": "serving/glm5_flash",
+    "workload": "inferencex-8k1k-c64",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-11-19",
+    "commit": "aed9477",
+    "run_id": "R14",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 443.65,
+    "sim_predicted": 450.11,
+    "valid": true,
+    "accuracy_gate": "pass (official R14)",
+    "notes": "NKI DSA decode front (scores + exact top-512 + gather list in one kernel)",
+    "metrics": {"interactivity_tok_s_user": 21.61, "tpot_p50_ms": 46.28, "ttft_p50_s": 31.6}
+  },
+  {
+    "project": "serving/glm5_flash",
+    "workload": "inferencex-8k1k-c64",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-11-19",
+    "commit": "23718f7",
+    "run_id": "R17",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 452.37,
+    "sim_predicted": 454.89,
+    "valid": true,
+    "accuracy_gate": "pass (official R17)",
+    "notes": "Fused KDA decode kernel + RMS norms folded into fused mHC block boundaries",
+    "metrics": {"interactivity_tok_s_user": 22.23, "tpot_p50_ms": 44.98, "ttft_p50_s": 31.5}
+  },
+  {
+    "project": "serving/glm5_flash",
+    "workload": "inferencex-8k1k-c64",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-11-20",
+    "commit": "ce90d05",
+    "run_id": "R18",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 456.14,
+    "sim_predicted": 459.02,
+    "valid": true,
+    "accuracy_gate": "pass (official R18 retained)",
+    "notes": "R17 + FP8 prefill MoE NKI kernel (no BF16 weight copy, 1650.2 ms 4096x8k prefill)",
+    "metrics": {"interactivity_tok_s_user": 22.2, "tpot_p50_ms": 45.04, "ttft_p50_s": 30.8}
+  }
+]

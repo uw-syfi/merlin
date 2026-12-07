@@ -1,0 +1,81 @@
+# ServingStudioSim profile for GLM-5.3-Flash R18 C64 on 1x trn2.48xlarge (16 chips / 64 LNC2).
+# Mirrors ServingStudioSim's `presets/trn2/glm53_flash_fp8_trn2_service_r18.yaml` (`r18_official`).
+# Official silicon: 456.14 tok/s/chip @ 22.20 tok/s/user (TPOT 45.04 ms, TTFT 30.8 s).
+# Run from the ServingStudioSim repo root:
+#   simulator kv-cache /path/to/r18_8k1k_c64.yaml
+#   simulator dry-run  /path/to/r18_8k1k_c64.yaml
+deployment: unified
+
+workload:
+  trace_files:
+    - presets/trn2/inferencex_8k1k_c64.csv
+  input_file_format: text-generation-independent
+  arrival_mode: saturated
+  max_concurrency: 64
+  duration_ms: 0.0
+  request_rate: 1.0
+  run_to_end: true
+
+io:
+  log_dir: "logs/trn2/merlin_glm53_r18_c64"
+  log_level: info
+  quiet: false
+  force_cache_build: false
+  log_output_token_times: false
+  cost_log_mode: stride
+  cost_log_stride_iterations: 16
+
+pools:
+  main:
+    placement: least-loaded
+    groups:
+      - gpu: "AWS Trainium2 LNC2"
+        replicas: 2
+        arch:
+          type: glm53_flash_neuron_fp8
+          model_config: model/config/glm53_flash.json
+          fp8: true
+          world: 32
+          attn_tp: 8
+          region_granularity: layer
+          prefill_buckets: [4096]
+          decode_buckets: [8]
+          context_buckets: [2048, 4096, 6144, 6656, 7168, 7680, 8192, 8704, 9216]
+          slots: 9
+          cmax: 9216
+          max_model_len: 9216
+          kind_time_scale:
+            - "dsa=0.43878"
+            - "dsa@9=0.7494"
+            - "dsa@17=0.8711"
+            - "dsa@512=3.491"
+            - "kda=0.297"
+            - "kda@9=0.79"
+            - "kda@129=4.262"
+            - "mhc_post=0.405"
+            - "mhc_post@2=0.52"
+            - "mhc_post@129=4.74833"
+            - "mhc_pre=0.405"
+            - "mhc_pre@2=0.87"
+            - "mhc_pre@129=2.83811"
+            - "moe_partial=0.3945"
+            - "moe_partial@33=1.2973"
+            - "moe_partial@65=1.81722"
+          region_gap_ms: 0.05
+          host_time_scale: 0.28
+          prefill_device_factor: 1.53
+          region_device_factor: 1.1052
+          spmd_padding: true
+        worker:
+          type: chunked_prefill
+          attn_gpu_memory_gb: 25.769803776
+          max_batch_tokens: 4104
+          max_prefill_chunk_tokens: 4096
+          max_prefill_chunks_per_partition: 1
+          max_requests_per_partition: 8
+          dp_placement: vllm-least-loaded
+          wave_admission: true
+          wave_quiet_ms: 100
+          wave_cap_ms: 2000
+          wave_first_token_from_decode: true
+          batch_policy: mix
