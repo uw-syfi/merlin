@@ -294,3 +294,14 @@ def test_pipelined_service_exact(tmp_path, tok):
             assert r is not None and r["text"] == tok.decode(expected(prompts[i], 12 + 3 * i)), i
     finally:
         assert s.stop() == 0, (tmp_path / "service.log").read_text()[-3000:]
+
+
+def test_min_kv_context_refuses_start(tmp_path):
+    """A profile whose per-group KV capacity is below min_kv_context does not start (exit 6, reason logged)."""
+    s = Service(tmp_path, ERGO_PROFILE_OVERRIDES="min_kv_context=1000000000")
+    try:
+        rc = s.p.wait(timeout=60)
+    finally:
+        s.stop()
+    assert rc == 6, (tmp_path / "service.log").read_text()[-2000:]
+    assert "below the profile's min_kv_context" in (tmp_path / "service.log").read_text()

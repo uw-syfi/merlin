@@ -59,6 +59,7 @@ class Profile:
     env: str = ""  # "K=V;..." environment defaults for workers (explicit env wins)
     dspark_batch_env: str = ""  # "K=V;..." merged over `env` when dspark_batch > 0 and dspark_n > 0
     dspark_batch_global_pages: int = 0  # > 0: global_pages override when dspark_batch > 0
+    min_kv_context: int = 0  # > 0: refuse startup (exit 6) if per-group KV span (incl. CP stripes) < N tokens
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -90,7 +91,10 @@ PROFILES: dict[str, Profile] = {
                    env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,64,256,1024",
                    dspark_batch_env="ERGO_DECODE_ROWS=8,16,32,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
                                     "ERGO_MOE_DECODE_MAX_ROWS=32;ERGO_CP_SHARED_S=4",
-                   dspark_batch_global_pages=3600),
+                   dspark_batch_global_pages=3600,
+                   # Context floor: batched DSPARK at 3600 pages holds 741,376 tokens per group
+                   # (plain 3900 pages holds ~1.05M; max scored AgentX C32 ISL is 706,300 tokens).
+                   min_kv_context=720000),
     # Latency profile (concurrency 1): BF16 CP4 global KV, 16-layer decode blocks, fused local attention,
     # step pipelining, and pipelined DSPARK speculative decoding (n=3, 32k window).
     "C1": Profile("C1", runner="neuron", layout="v1cp-c32", bench_concurrency=1, max_context=1048576,

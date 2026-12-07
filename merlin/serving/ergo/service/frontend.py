@@ -47,6 +47,12 @@ from .tokenizer import CTRL2, ErgoTokenizer, ResponseParser, StopMatcher
 EXIT_OK, EXIT_ARGS, EXIT_WORKER_DIED, EXIT_WARMUP_FAILED, EXIT_STARTUP = 0, 2, 3, 4, 6
 TOKENIZER_POOL = 8
 
+
+def kv_span_tokens(kv: dict) -> int:
+    """Tokens one request (prompt + output) can hold in a replica's attention-DP group: the split-aware span
+    (max_span_pages) or the global pool times the CP stripes, at 128 tokens per page."""
+    return (kv.get("max_span_pages") or kv["global_pages"] * kv.get("cp", 1)) * 128
+
 log = logging.getLogger("ergo.service")
 
 
@@ -273,6 +279,12 @@ class Service:
         elif kind == "ready":
             rep.ready, rep.info = True, msg[1]
             log.info("replica %d ready: %s", rep.index, json.dumps(msg[1])[:400])
+            span = kv_span_tokens(msg[1]["kv"])
+            if self.prof.min_kv_context and span < self.prof.min_kv_context:
+                self.stop(EXIT_STARTUP, f"replica {rep.index}: per-group KV capacity {span} tokens is below the "
+                                        f"profile's min_kv_context {self.prof.min_kv_context} (global_pages "
+                                        f"{msg[1]['kv'].get('global_pages')}; see the profile's context-floor note)")
+                return
             if all(r.ready for r in self.replicas) and not self.ready:
                 self.ready = True
                 log.info("service ready after %.1f s", time.monotonic() - self.t0)
@@ -449,8 +461,7 @@ class Service:
             if max_tokens < 1 or len(ids) + max_tokens > cap:
                 raise BadRequest(f"prompt ({len(ids)} tokens) + max_tokens ({max_tokens}) exceeds the maximum "
                                  f"context of {cap} tokens")
-            kv_tokens = min(r.info["kv"].get("max_span_pages") or r.info["kv"]["global_pages"] * r.info["kv"].get("cp", 1)
-                            for r in self.replicas) * 128
+            kv_tokens = min(kv_span_tokens(r.info["kv"]) for r in self.replicas)
             if len(ids) + max_tokens > kv_tokens:  # could never be admitted: fail now instead of waiting forever
                 raise BadRequest(f"prompt ({len(ids)} tokens) + max_tokens ({max_tokens}) exceeds the KV capacity "
                                  f"of one attention-DP group ({kv_tokens} tokens incl. CP stripes; maximum context {cap})")
