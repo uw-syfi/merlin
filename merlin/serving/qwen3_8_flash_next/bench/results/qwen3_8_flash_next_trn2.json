@@ -1,0 +1,26 @@
+[
+  {
+    "project": "serving/qwen3_8_flash_next",
+    "workload": "profile-a-8k1k-c64",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2, DP8/TP4, MTP-1)",
+    "date": "2026-11-04",
+    "commit": "round12",
+    "run_id": "vibesys-r12",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 77.8,
+    "valid": true,
+    "accuracy_gate": "pass (BF16 op tol + live checks; seed replay inherited_failed)",
+    "notes": "48-layer BF16 ServingStudio+VibeSys engine (403.7 -> 1,245.1 total tok/s, 3.1x over 12 rounds): NKI MoE routing & active-expert decode MoE, exact masked-dense QSA prefill, balanced static MoE placement",
+    "metrics": {
+      "round01_total_tok_s": 403.7,
+      "round11_total_tok_s": 1263.2,
+      "round12_remeasured_total_tok_s": 1245.1,
+      "round12_remeasured_2_total_tok_s": 1246.6,
+      "chips": 16,
+      "profile": "A",
+      "concurrency": 64,
+      "input_tokens": 8192,
+      "output_tokens": 1024
+    }
+  }
+]

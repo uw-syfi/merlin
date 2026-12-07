@@ -19,6 +19,8 @@ jobs:
       qwen3_tts: ${{ steps.filter.outputs.qwen3_tts }}
       flux3_action: ${{ steps.filter.outputs.flux3_action }}
       haru_4b: ${{ steps.filter.outputs.haru_4b }}
+      qwen3_8_27b: ${{ steps.filter.outputs.qwen3_8_27b }}
+      qwen3_8_flash_next: ${{ steps.filter.outputs.qwen3_8_flash_next }}
       megakernel: ${{ steps.filter.outputs.megakernel }}
       rl: ${{ steps.filter.outputs.rl }}
     steps:
@@ -46,6 +48,10 @@ jobs:
               - 'merlin/serving/flux3_action/**'
             haru_4b:
               - 'merlin/serving/haru_4b/**'
+            qwen3_8_27b:
+              - 'merlin/serving/qwen3_8_27b/**'
+            qwen3_8_flash_next:
+              - 'merlin/serving/qwen3_8_flash_next/**'
             megakernel:
               - 'merlin/serving/qwen3_0_6b/**'
               - 'merlin/serving/qwen3_30b_a3b/**'
@@ -203,3 +209,40 @@ jobs:
           pip install -e ".[dev,haru_4b]"
       - name: Run Haru-4B weightless CPU unit tests (no NKI SDK / no Neuron hardware)
         run: pytest -q merlin/serving/haru_4b/tests
+
+  qwen3-8-27b-cpu:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.qwen3_8_27b == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and Qwen3.8-27B extras
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev,qwen3_8_27b]"
+      - name: Run Qwen3.8-27B weightless CPU unit tests (no NKI SDK / no Neuron hardware)
+        run: pytest -q merlin/serving/qwen3_8_27b/tests
+
+  qwen3-8-flash-next-cpu:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.qwen3_8_flash_next == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU PyTorch and Qwen3.8-Flash-Next extras
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev,qwen3_8_flash_next]"
+      - name: Run Qwen3.8-Flash-Next weightless CPU unit tests (no NKI SDK / no Neuron hardware)
+        run: |
+          pytest -q \
+            merlin/serving/qwen3_8_flash_next/reference/tests/test_ops_weightless_cpu.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_protocol.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_scheduler.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_seed_equivalence.py

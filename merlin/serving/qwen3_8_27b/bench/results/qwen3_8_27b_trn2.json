@@ -1,0 +1,25 @@
+[
+  {
+    "project": "serving/qwen3_8_27b",
+    "workload": "c64-1k1k-1chip",
+    "hardware": "trn2.3xlarge (1 chip / 4 LNC2, 96 GiB HBM, TP4)",
+    "date": "2026-11-04",
+    "commit": "round37",
+    "run_id": "vibesys-r37",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 860.7,
+    "valid": true,
+    "accuracy_gate": "pass (12-prompt Transformers greedy+logprobs)",
+    "notes": "From-scratch TP4 BF16 engine (194.8 -> 860.7 tok/s over 37 VibeSys rounds; wall 336s -> 76s): NKI GDN decode, NKI decode attn, pipelined decode, NKI prefill GEMM",
+    "metrics": {
+      "round01_tok_s": 194.8,
+      "round13_nki_gdn_tok_s": 584.4,
+      "round14_nki_attn_tok_s": 740.7,
+      "round37_final_tok_s": 860.7,
+      "wall_s": 76.0,
+      "concurrency": 64,
+      "input_tokens": 1024,
+      "output_tokens": 1024
+    }
+  }
+]

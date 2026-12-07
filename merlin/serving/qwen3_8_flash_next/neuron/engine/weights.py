@@ -1,0 +1,179 @@
+"""Per-rank weight loading for the engine: reference loaders -> ops' shard_* functions -> device.
+
+Layout (rank r of `world` ranks; TP group g = r // tp, TP rank t = r % tp; EngineConfig docstring):
+  embed / lm_head     vocab rows / tp  (rank t of its TP group)                (ops/head.py)
+  GDN                 heads / tp (shard_gdn_weights)              out_proj partial -> all-reduce over the TP group
+  QSA                 Q heads / tp, KV head per rank, indexer replicated     -> all-reduce over the TP group
+  MoE                 experts / ep over the WORLD (moe_tp = world // ep), shared expert intermediate / world
+                                                                             -> all-reduce over the world
+                      main layer i: physical expert slots [ep_rank*EL, (ep_rank+1)*EL) hold the global experts
+                      pl[ep_rank*EL:(ep_rank+1)*EL] of pl = moe_placement(i) (moe_placement.json), router gate rows
+                      in the same physical order (gate[pl]); expert_start = ep_rank*EL. MTP layer: contiguous.
+  PLE                 n-gram table rows / world (whole checkpoint shards)    -> all-reduce over the world
+  HC                  replicated
+  MTP                 like one QSA decoder layer (+ fc_embedding / fc_hidden / norms replicated, own HC mixer)
+Routed-expert tensors are read with safetensors slices (only this rank's experts), so 32 ranks do not each read
+the full 5 GB expert tensor of every layer.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+
+from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as ple_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+from merlin.serving.qwen3_8_flash_next.reference.config import TextConfig
+from merlin.serving.qwen3_8_flash_next.reference.model import _hc_weights, load_layer_weights
+from merlin.serving.qwen3_8_flash_next.reference.weights import TEXT_PREFIX, Checkpoint
+
+BF16 = torch.bfloat16
+EXPERT_SUFFIXES = (".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")
+PLACEMENT_FILE = Path(__file__).with_name("moe_placement.json")
+
+
+@lru_cache(maxsize=None)
+def _placement_table() -> dict[int, tuple[int, ...]]:
+    with open(PLACEMENT_FILE) as f:
+        tab = json.load(f)
+    out = {int(k): tuple(v) for k, v in tab["phys_to_global"].items()}
+    assert all(sorted(v) == list(range(tab["experts"])) for v in out.values()), PLACEMENT_FILE
+    return out
+
+
+def moe_placement(layer: int) -> list[int] | None:
+    """Static expert placement of main layer `layer` (0..47): pl[p] = global expert held at physical slot p (EP rank
+    r owns slots [r*EL, (r+1)*EL)); None for anything else (the MTP layer keeps the contiguous layout)."""
+    pl = _placement_table().get(layer)
+    return None if pl is None else list(pl)
+
+
+def _runs(rows):
+    """Half-open [a, b) ranges of the consecutive runs of `rows`, in order."""
+    out = []
+    for e in rows:
+        if out and out[-1][1] == e:
+            out[-1][1] = e + 1
+        else:
+            out.append([e, e + 1])
+    return out
+
+
+class SlicedCheckpoint(Checkpoint):
+    """Checkpoint whose routed-expert tensors return only the global expert rows `expert_rows`, in that order
+    (safetensors get_slice, one slice per run of consecutive rows)."""
+
+    expert_rows: list[int] | None = None
+
+    def get(self, name, dtype=None):
+        if self.expert_rows is not None and name.endswith(EXPERT_SUFFIXES):
+            s = self._handle(self.weight_map[name]).get_slice(name)
+            parts = [s[a:b] for a, b in _runs(self.expert_rows)]
+            t = parts[0] if len(parts) == 1 else torch.cat(parts)
+            return t.to(dtype) if dtype is not None and t.is_floating_point() else t
+        return super().get(name, dtype)
+
+
+def _dev(w: dict, device, float_dtype=BF16) -> dict:
+    out = {}
+    for k, v in w.items():
+        if isinstance(v, torch.Tensor):
+            if v.is_floating_point() and float_dtype is not None and v.dtype != torch.float32:
+                v = v.to(float_dtype)
+            out[k] = v.contiguous().to(device)
+        elif v is not None:
+            out[k] = v
+    return out
+
+
+def _hc(w: dict, keep_cat: bool, device) -> dict:
+    d = hc_ops.shard_hc_weights(w)
+    if not keep_cat:
+        d["down_inject"] = None  # only hc_mix=torch_cat reads it; saves ~6.6 MB per module
+    return _dev(d, device)
+
+
+def shard_moe_sliced(m: dict, rank: int, world: int, ep: int, shared_full: bool = False) -> dict:
+    """shard_moe_weights for expert tensors that already hold only this rank's experts (SlicedCheckpoint)."""
+    moe_tp = world // ep
+    ep_rank, tp_rank = rank // moe_tp, rank % moe_tp
+    E = 512
+    EL = E // ep
+    assert m["gate_up"].shape[0] == EL, (m["gate_up"].shape, EL)
+    local = moe_ops.shard_moe_weights(m, tp_rank, moe_tp, ep=1, shared="replicate")
+    Is = m["sh_gate"].shape[0]
+    assert Is % world == 0, (Is, world)
+    # shared_full (MoE all-to-all dispatch): every rank applies the whole shared expert to its own tokens
+    s = slice(0, Is) if shared_full else slice(rank * (Is // world), (rank + 1) * (Is // world))
+    local.update(
+        expert_start=ep_rank * EL, n_experts=E, ep=ep, tp=moe_tp, ep_rank=ep_rank, tp_rank=tp_rank,
+        sh_gate=m["sh_gate"][s].t().contiguous(), sh_up=m["sh_up"][s].t().contiguous(),
+        sh_down=m["sh_down"][:, s].t().contiguous(), sh_gate_w=m["sh_gate_w"].reshape(1, -1).contiguous())
+    return local
+
+
+def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=None):
+    lw = load_layer_weights(ck, cfg, prefix, attn, BF16, with_ple)
+    if pl is not None:  # router gate rows in physical order (gate[p] = gate[pl[p]]): the router emits physical ids
+        lw["moe"]["gate"] = lw["moe"]["gate"][torch.tensor(pl)]
+    tp, t = ecfg.tp, rank % ecfg.tp
+    d = {"kind": "qsa" if attn else "gdn"}
+    d["attn_hc"] = _hc(lw["attn_hc"], keep_cat, device)
+    d["mlp_hc"] = _hc(lw["mlp_hc"], keep_cat, device)
+    if attn:
+        d["qsa"] = _dev(qsa_ops.shard_qsa_weights(lw["qsa"], t, tp), device)
+    else:
+        g = gdn_ops.shard_gdn_weights(lw["gdn"], t, tp)
+        d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=("torch", "nki"))
+    d["moe"] = moe_ops.to_device(shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
+                                                  shared_full=ecfg.moe_dispatch == "all_to_all"), device)
+    if "ple" in lw:
+        p = ple_ops.shard_ple_weights(lw["ple"], rank, ecfg.world, load_table=True)
+        p.pop("rows")
+        d["ple"] = _dev(p, device)
+    return d
+
+
+def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
+    """Returns {"cfg", "head", "final_hc", "layers": {i: {...}}, ["mtp"]} with device tensors."""
+    cfg = TextConfig.from_model_dir(ecfg.model_dir)
+    ck = SlicedCheckpoint(ecfg.model_dir)
+    EL = 512 // ecfg.ep
+    e0 = (rank // (ecfg.world // ecfg.ep)) * EL
+    ck.expert_rows = list(range(e0, e0 + EL))
+    keep_cat = ecfg.impls.get("hc_mix") == "torch_cat"
+    P = TEXT_PREFIX
+    t0 = time.time()
+    tp, t = ecfg.tp, rank % ecfg.tp
+    head = head_ops.shard_head_weights(
+        {"embed": ck.get(f"{P}embed_tokens.weight"), "lm_head": ck.get("lm_head.weight")}, t, tp)
+    out = {"cfg": cfg, "head": _dev(head, device), "layers": {}}
+    out["final_hc"] = _hc(_hc_weights(ck, f"{P}hyper_connection_mixer", BF16, False), keep_cat, device)
+    for i in ecfg.layers:
+        pl = moe_placement(i)
+        ck.expert_rows = pl[e0:e0 + EL]  # physical slots [e0, e0 + EL) of layer i; expert_start stays e0
+        d = _layer(ck, cfg, f"{P}layers.{i}", cfg.is_attention(i), i in cfg.ple_layer_ids, rank, ecfg, device,
+                   keep_cat, pl)
+        out["layers"][i] = d
+        if i % 8 == 0 or i == ecfg.layers[-1]:
+            log(f"[rank {rank}] layer {i} ({d['kind']}{', ple' if 'ple' in d else ''}) on device "
+                f"({time.time() - t0:.0f}s)")
+    if ecfg.mtp or ecfg.load_mtp:
+        ck.expert_rows = list(range(e0, e0 + EL))  # MTP layer: contiguous layout, original gate
+        d = _layer(ck, cfg, "mtp.layers.0", True, False, rank, ecfg, device, keep_cat)
+        d["final_hc"] = _hc(_hc_weights(ck, "mtp.hyper_connection_mixer", BF16, False), keep_cat, device)
+        d["pre"] = _dev({"fc_embedding": ck.get("mtp.fc_embedding.weight"),
+                         "fc_hidden": ck.get("mtp.fc_hidden.weight"),
+                         "norm_embedding": ck.get("mtp.pre_fc_norm_embedding.weight"),
+                         "norm_hidden": ck.get("mtp.pre_fc_norm_hidden.weight")}, device)
+        out["mtp"] = d
+        log(f"[rank {rank}] mtp layer on device ({time.time() - t0:.0f}s)")
+    return out

@@ -1,0 +1,896 @@
+"""Gated DeltaNet (GDN) op family for the Flash-Next Neuron engine.
+
+Mirrors ``flashnext/reference/ops/gdn.py``. Every function is a pure function of device tensors with static
+shapes, traceable inside ONE ``runtime.compile`` region. See ``gdn.md`` next to this file for constraints,
+measured accuracy and timings.
+
+Pipeline (per rank, after ``shard_gdn_weights``)::
+
+    mixed, z, b, a = gdn_in_proj(x, ...)                          # [T, C], [T, HV, dv], [T, HV], [T, HV]
+    y, conv_state  = gdn_causal_conv1d(mixed, conv_w, conv_state)  # prefill (decode: gdn_conv1d_decode)
+    q, k, v        = gdn_split_qkv(y, ...)                         # l2-normed q, k; GQA expanded or not
+    g, beta        = gdn_gating(a, b, A_log, dt_bias, valid)       # padded tokens -> g=0, beta=0
+    o, S           = gdn_chunked(q, k, v, g, beta, S, scale)       # prefill core  (decode: gdn_recurrent)
+    out            = gdn_output(o, z, norm_w, out_w, ...)          # partial sum: caller all-reduces over TP
+
+Whole-mixer entry points (the granularity the engine launches; they include the state-pool gather/scatter):
+
+    gdn_prefill(x [T, H], w, conv_pool, ssm_pool, slot [1], n_valid [1], impl)   one request chunk
+    gdn_decode(x [B, L, H], w, conv_pool, ssm_pool, slots [B], out_slots [B, L], impl)   L = 1 + k (MTP verify)
+
+State layout (engine choice, documented in gdn.md):
+    conv pool  [num_slots, C, K-1]      bf16, the last K-1 RAW (pre-conv) inputs, oldest first (= reference)
+    ssm pool   [num_slots, HV, dk, dv]  fp32 (= reference and nkilib; the vLLM fork stores [HV, dv, dk])
+A slot must be zeroed when a request is allocated to it (``gdn_reset_slots``) before its first prefill chunk.
+
+Implementations (``IMPLS[op][impl]``):
+    "torch"      plain torch compiled by neuronx-cc (all ops).
+    "nki"        nkilib.experimental.gdn kernels: gdn_cte (schur) for the prefill core, gdn_tkg for the decode
+                 core (incl. l2norm/gating/RMSNorm), gdn_conv1d_prefill/decode for the conv.
+    "nki_fused"  gdn_block_tkg decode megakernel (in_proj + conv + GQA + recurrence + norm), out_proj in torch.
+
+Flash-Next uses a SIGMOID output gate; the nkilib kernels hard-code SiLU(z). The nki paths neutralise the
+in-kernel gate (see ``_SILU_ONE_Z``) and apply ``w * sigmoid(z)`` outside the kernel.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from functools import lru_cache
+
+import torch
+import torch.nn.functional as F
+
+# --------------------------------------------------------------------------------------------- dims / weights
+
+
+@dataclass(frozen=True)
+class GDNDims:
+    """Per-rank GDN geometry."""
+
+    hidden: int = 2560
+    hk: int = 16  # key heads on this rank
+    hv: int = 48  # value heads on this rank
+    dk: int = 128
+    dv: int = 128
+    kconv: int = 4
+    eps: float = 1e-6
+
+    @property
+    def key_dim(self) -> int:
+        return self.hk * self.dk
+
+    @property
+    def value_dim(self) -> int:
+        return self.hv * self.dv
+
+    @property
+    def conv_dim(self) -> int:
+        return 2 * self.key_dim + self.value_dim
+
+    @property
+    def scale(self) -> float:
+        return self.dk**-0.5
+
+    @property
+    def rep(self) -> int:
+        return self.hv // self.hk
+
+
+def gdn_dims(cfg=None, tp: int = 1) -> GDNDims:
+    """Per-rank dims from a ``flashnext.reference.config.TextConfig`` (defaults = Flash-Next)."""
+    if cfg is None:
+        hk, hv, dk, dv, kc, h, eps = 16, 48, 128, 128, 4, 2560, 1e-6
+    else:
+        hk, hv, dk, dv = cfg.gdn_num_k_heads, cfg.gdn_num_v_heads, cfg.gdn_k_dim, cfg.gdn_v_dim
+        kc, h, eps = cfg.gdn_conv_kernel, cfg.hidden_size, cfg.rms_norm_eps
+    assert hk % tp == 0 and hv % tp == 0, f"tp={tp} must divide K heads {hk} and V heads {hv}"
+    return GDNDims(h, hk // tp, hv // tp, dk, dv, kc, eps)
+
+
+VALID_TP = (1, 2, 4, 8, 16)
+"""16 K heads and 48 V heads both divide by these. Rank r owns K heads [r*16/tp, (r+1)*16/tp) and V heads
+[r*48/tp, (r+1)*48/tp); V head h reads K head h // 3, which always falls in the same rank, so the 3:1 GQA
+grouping is intact on every rank for every tp in VALID_TP (tp=16: 1 K head, 3 V heads per rank)."""
+
+
+def shard_conv_channels(t: torch.Tensor, rank: int, size: int, hk: int = 16, hv: int = 48, dk: int = 128,
+                        dv: int = 128, dim: int = 0) -> torch.Tensor:
+    """Rank ``rank``'s slice of a tensor indexed by the packed q | k | v conv channels along ``dim``
+    (in_proj_qkv rows, conv weight rows, conv state rows): [q heads of rank | k heads of rank | v heads of rank]."""
+    kd = hk * dk
+    hk_l, hv_l = hk // size, hv // size
+    q = t.narrow(dim, rank * hk_l * dk, hk_l * dk)
+    k = t.narrow(dim, kd + rank * hk_l * dk, hk_l * dk)
+    v = t.narrow(dim, 2 * kd + rank * hv_l * dv, hv_l * dv)
+    return torch.cat([q, k, v], dim=dim).contiguous()
+
+
+def shard_gdn_weights(weights: dict, rank: int, size: int, hk: int = 16, hv: int = 48) -> dict:
+    """Split one layer's reference GDN weights (``FlashNextReference`` ``w["gdn"]`` keys) for TP rank ``rank``.
+
+    Column-parallel (output rows split by head): ``qkv`` (each of the q | k | v segments by head), ``z``, ``b``,
+    ``a``, ``conv`` (same channel split as qkv), ``A_log``, ``dt_bias``. Row-parallel: ``out`` (input columns
+    split by V head) -> the op output is a PARTIAL SUM; the caller must all-reduce (sum) it over the TP group.
+    ``norm`` (per-head-dim weight) is replicated. States shard the same way: conv state rows like ``conv``
+    (``shard_conv_channels``), ssm state by V head.
+    """
+    assert hk % size == 0 and hv % size == 0
+    dv = weights["norm"].shape[0]
+    dk = (weights["qkv"].shape[0] - hv * dv) // (2 * hk)
+    hv_l = hv // size
+
+    def rows(t, start, n):
+        return t[start : start + n].contiguous()
+
+    return {
+        "qkv": shard_conv_channels(weights["qkv"], rank, size, hk, hv, dk, dv),
+        "conv": shard_conv_channels(weights["conv"], rank, size, hk, hv, dk, dv),
+        "z": rows(weights["z"], rank * hv_l * dv, hv_l * dv),
+        "b": rows(weights["b"], rank * hv_l, hv_l),
+        "a": rows(weights["a"], rank * hv_l, hv_l),
+        "A_log": rows(weights["A_log"], rank * hv_l, hv_l),
+        "dt_bias": rows(weights["dt_bias"], rank * hv_l, hv_l),
+        "norm": weights["norm"],
+        "out": weights["out"][:, rank * hv_l * dv : (rank + 1) * hv_l * dv].contiguous(),
+    }
+
+
+def prepare_gdn_weights(w: dict, device, dtype=torch.bfloat16, impls=("torch",)) -> dict:
+    """Move (sharded) weights to the device in engine dtypes, plus the derived tensors some impls need.
+
+    Matmul weights in ``dtype``; conv weight, A_log, dt_bias and norm weight in fp32 (tiny).
+    ``qkvzba`` is the concatenated in_proj weight ``[qkv; z; b; a]`` (one GEMM). ``nki_fused`` needs the
+    transposed in_proj weights augmented with a constant-one hidden block (see ``_fused_block_weights``).
+    """
+    d = {
+        "qkv": w["qkv"].to(dtype),
+        "z": w["z"].to(dtype),
+        "b": w["b"].to(dtype),
+        "a": w["a"].to(dtype),
+        "conv": w["conv"].float(),
+        "A_log": w["A_log"].float(),
+        "dt_bias": w["dt_bias"].float(),
+        "norm": w["norm"].float(),
+        "out": w["out"].to(dtype),
+    }
+    d["qkvzba"] = torch.cat([d["qkv"], d["z"], d["b"], d["a"]]).contiguous()
+    try:
+        d["mask_pack"] = _mask_pack_cpu()  # gdn_cte constant, passed as a region input
+    except ImportError:
+        pass
+    if "nki_fused" in impls:
+        d.update(_fused_block_weights(d))
+    return {k: v.to(device) for k, v in d.items()}
+
+
+def dims_from_weights(w: dict, hidden: int | None = None, eps: float = 1e-6) -> GDNDims:
+    hv = w["A_log"].shape[0]
+    dv = w["norm"].shape[0]
+    dk = dv
+    hk = (w["qkv"].shape[0] - hv * dv) // (2 * dk)
+    return GDNDims(hidden or w["qkv"].shape[1], hk, hv, dk, dv, w["conv"].shape[1], eps)
+
+
+# --------------------------------------------------------------------------------------------- nki plumbing
+
+
+@lru_cache(maxsize=None)
+def _nki(name: str):
+    """wrap_nki(nkilib.experimental.gdn.<name>) (lazy import: the module also imports on CPU-only hosts)."""
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    from nkilib.experimental import gdn as G
+
+    return wrap_nki(getattr(G, name))
+
+
+def _lnc() -> int:
+    import os
+
+    return int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+
+
+@lru_cache(maxsize=None)
+def _mask_pack_cpu() -> torch.Tensor:
+    from nkilib.experimental.gdn import build_mask_pack
+
+    return torch.from_numpy(build_mask_pack())
+
+
+def mask_pack(device) -> torch.Tensor:
+    """Constant [N_MASKS, 128, 128] fp32 mask pack gdn_cte (schur) needs; build once, pass as an input."""
+    return _mask_pack_cpu().to(device)
+
+
+# silu(z0) ~= 1: the nkilib kernels gate with silu(z); feeding a constant z0 turns the gate into the constant
+# silu(bf16(z0)), which is divided out of the norm weight. The real sigmoid(z) gate is applied in torch.
+_SILU_ONE_Z = 1.2784645
+_Z0_BF16 = float(torch.tensor(_SILU_ONE_Z, dtype=torch.bfloat16).float())
+_SILU_Z0 = _Z0_BF16 / (1.0 + math.exp(-_Z0_BF16))
+
+TKG_MAX_BH = 384
+"""gdn_tkg keeps all of a core's heads' states in SBUF: B*HV per call must be <= 384 at LNC2 (B*HV=768 fails
+"[NCC_IBIR229] State buffer allocation failed"; B*HV=3072 fails "Matmul moving free dimension 1536 exceeds max
+512"). Larger batches are split into several kernel calls inside the same region."""
+
+# --------------------------------------------------------------------------------------------- in_proj
+
+
+def gdn_in_proj(x, w_qkv, w_z, w_b, w_a, v_dim):
+    """x [..., H] -> mixed_qkv [..., C], z [..., HV, dv], b [..., HV], a [..., HV] (four GEMMs, as reference)."""
+    z = F.linear(x, w_z)
+    return F.linear(x, w_qkv), z.view(*z.shape[:-1], -1, v_dim), F.linear(x, w_b), F.linear(x, w_a)
+
+
+def gdn_in_proj_fused(x, w_qkvzba, conv_dim, hv, v_dim):
+    """Same as gdn_in_proj with one GEMM over the concatenated weight ``[qkv; z; b; a]``."""
+    y = F.linear(x, w_qkvzba)
+    vd = hv * v_dim
+    mixed, z, b, a = torch.split(y, [conv_dim, vd, hv, hv], dim=-1)
+    return mixed, z.reshape(*z.shape[:-1], hv, v_dim), b, a
+
+
+# --------------------------------------------------------------------------------------------- conv
+
+
+def _gather_rows(full: torch.Tensor, start: torch.Tensor, n: int) -> torch.Tensor:
+    """full[start : start+n] along dim 0 for a device scalar ``start`` (static output shape)."""
+    idx = torch.arange(n, device=full.device, dtype=torch.int64) + start.reshape(1).to(torch.int64)
+    return full.index_select(0, idx)
+
+
+def gdn_causal_conv1d(x, weight, conv_state, n_valid=None):
+    """Prefill depthwise causal conv1d + SiLU for one request chunk (torch impl).
+
+    x [T, C] (T may include padding at the tail), weight [C, K] fp32, conv_state [C, K-1] (zeros at sequence
+    start). ``n_valid`` (int tensor [1], or None = T): the new state is the last K-1 RAW inputs ending at
+    token n_valid-1, so padded tokens do not enter it. Returns (silu(conv) [T, C] in x.dtype, new_state [C, K-1]).
+    """
+    C, K = weight.shape
+    T = x.shape[0]
+    full = torch.cat([conv_state.to(x.dtype).t(), x], dim=0)  # [K-1+T, C]
+    wf = weight.float()
+    y = wf[:, 0] * full[0:T].float()
+    for j in range(1, K):
+        y = y + wf[:, j] * full[j : j + T].float()
+    if n_valid is None:
+        new_state = full[T:].t()
+    else:
+        new_state = _gather_rows(full, n_valid, K - 1).t()
+    return F.silu(y).to(x.dtype), new_state.contiguous().to(conv_state.dtype)
+
+
+def gdn_causal_conv1d_nki(x, weight, conv_state, n_valid=None):
+    """Same contract; conv via nkilib ``gdn_conv1d_prefill`` on ``[1, C, K-1+T]`` (state prepended, because the
+    kernel zero-pads on the left and has no incoming-state input). The new state is gathered in torch."""
+    C, K = weight.shape
+    T = x.shape[0]
+    full = torch.cat([conv_state.to(x.dtype).t(), x], dim=0)  # [K-1+T, C]
+    out, _ = _nki("gdn_conv1d_prefill")[_lnc()](full.t().unsqueeze(0).contiguous(), weight.float().contiguous())
+    y = out[0, :, K - 1 :].t()
+    if n_valid is None:
+        new_state = full[T:].t()
+    else:
+        new_state = _gather_rows(full, n_valid, K - 1).t()
+    return y.contiguous(), new_state.contiguous().to(conv_state.dtype)
+
+
+def gdn_conv1d_decode(x, conv_state, weight, all_states: bool = False):
+    """Decode conv for B requests x L tokens (L = 1 + MTP draft tokens) (torch impl).
+
+    x [B, L, C], conv_state [B, C, K-1], weight [C, K]. Returns (y [B, L, C], state) where state is the final
+    [B, C, K-1], or with ``all_states`` the state after every position [B, L, C, K-1].
+    """
+    B, L, C = x.shape
+    K = weight.shape[1]
+    full = torch.cat([conv_state.to(x.dtype).transpose(1, 2), x], dim=1)  # [B, K-1+L, C]
+    wf = weight.float()
+    y = wf[:, 0] * full[:, 0:L].float()
+    for j in range(1, K):
+        y = y + wf[:, j] * full[:, j : j + L].float()
+    y = F.silu(y).to(x.dtype)
+    if all_states:
+        st = torch.stack([full[:, i + 1 : i + K] for i in range(L)], dim=1)  # [B, L, K-1, C]
+        return y, st.transpose(2, 3).contiguous().to(conv_state.dtype)
+    return y, full[:, L:].transpose(1, 2).contiguous().to(conv_state.dtype)
+
+
+def gdn_conv1d_decode_nki(x, conv_state, weight, all_states: bool = False):
+    """Same contract via nkilib ``gdn_conv1d_decode`` (one call per position; its window is [B, C, K], whose
+    first column it discards, so the K-1-column state is padded with a zero column)."""
+    B, L, C = x.shape
+    K = weight.shape[1]
+    st = conv_state.to(x.dtype)
+    ys, sts = [], []
+    kern = _nki("gdn_conv1d_decode")
+    for i in range(L):
+        win = torch.cat([st.new_zeros(B, C, 1), st], dim=2).contiguous()
+        y, new = kern[_lnc()](x[:, i].unsqueeze(-1).contiguous(), win, weight.float().contiguous())
+        st = new[:, :, 1:]
+        ys.append(y[:, :, 0])
+        sts.append(st)
+    y = torch.stack(ys, dim=1)
+    if all_states:
+        return y, torch.stack(sts, dim=1).contiguous().to(conv_state.dtype)
+    return y, st.contiguous().to(conv_state.dtype)
+
+
+# --------------------------------------------------------------------------------------------- split / gating
+
+
+def _l2norm(x, eps=1e-6):
+    xf = x.float()
+    return xf * torch.rsqrt(xf.square().sum(-1, keepdim=True) + eps)
+
+
+def gdn_split_qkv(mixed, num_k_heads, num_v_heads, k_dim, v_dim, expand: bool = True):
+    """mixed [..., C] -> q, k [..., HV (or HK if not expand), dk] l2-normed (fp32), v [..., HV, dv]."""
+    kd = num_k_heads * k_dim
+    q, k, v = torch.split(mixed, [kd, kd, num_v_heads * v_dim], dim=-1)
+    lead = mixed.shape[:-1]
+    q = _l2norm(q.reshape(*lead, num_k_heads, k_dim))
+    k = _l2norm(k.reshape(*lead, num_k_heads, k_dim))
+    if expand and num_v_heads != num_k_heads:
+        rep = num_v_heads // num_k_heads
+        q = q.repeat_interleave(rep, dim=-2)
+        k = k.repeat_interleave(rep, dim=-2)
+    return q, k, v.reshape(*lead, num_v_heads, v_dim)
+
+
+def gdn_gating(a, b, A_log, dt_bias, valid=None):
+    """g = -exp(A_log) * softplus(a + dt_bias), beta = sigmoid(b), fp32.
+
+    ``valid`` (bool/float broadcastable to a, optional): padded tokens get g = 0 and beta = 0, which makes the
+    recurrence an exact identity on the state for those tokens (S*exp(0) = S, update beta*(...) = 0).
+    """
+    x = a.float() + dt_bias.float()
+    g = -torch.exp(A_log.float()) * F.softplus(x, beta=1.0, threshold=20.0)
+    beta = torch.sigmoid(b.float())
+    if valid is not None:
+        m = valid.to(g.dtype)
+        g = g * m
+        beta = beta * m
+    return g, beta
+
+
+# --------------------------------------------------------------------------------------------- prefill core
+
+
+def _unit_lower_inverse(L: torch.Tensor) -> torch.Tensor:
+    """(I + L)^-1 for strictly-lower-triangular L [..., C, C], C a power of two.
+
+    Recursive block doubling (the Schur-complement merge gdn_cte uses): with Inv block-diagonal at block size
+    bs, inv([[P, 0], [R, Q]]) = [[P^-1, 0], [-Q^-1 R P^-1, Q^-1]], i.e. Inv <- Inv - Inv (L o Off_bs) Inv.
+    No powers of L are formed (stable like forward substitution); 2 log2(C) batched matmuls.
+    """
+    C = L.shape[-1]
+    eye = torch.eye(C, device=L.device, dtype=L.dtype)
+    inv = eye + torch.zeros_like(L)
+    r = torch.arange(C, device=L.device)
+    bs = 1
+    while bs < C:
+        # Off mask: rows in the second half of a 2bs pair, cols in the first half of the same pair.
+        pair_r, pair_c = r[:, None] // (2 * bs), r[None, :] // (2 * bs)
+        off = (pair_r == pair_c) & ((r[:, None] % (2 * bs)) >= bs) & ((r[None, :] % (2 * bs)) < bs)
+        inv = inv - inv @ (L * off.to(L.dtype)) @ inv
+        bs *= 2
+    return inv
+
+
+def _pad_rows(t: torch.Tensor, n: int) -> torch.Tensor:
+    """Zero-pad dim 0 to n rows."""
+    return torch.cat([t, t.new_zeros(n - t.shape[0], *t.shape[1:])], dim=0)
+
+
+def gdn_chunked(q, k, v, g, beta, state, scale, chunk_size: int = 64):
+    """Static-shape chunk-parallel (WY) gated delta rule (torch impl); math of reference ``gdn_chunked``.
+
+    q, k [T, Hq, dk] (l2-normed; Hq = HV or HK, GQA-expanded here), v [T, HV, dv], g, beta [T, HV] fp32,
+    state [HV, dk, dv] fp32 (zeros for a fresh sequence). T is padded internally to a multiple of
+    ``chunk_size`` with g = beta = 0 (state-invariant). Intra-chunk work is batched over all chunks; the
+    inter-chunk state recurrence is a Python-unrolled loop over T/chunk_size steps. fp32 throughout.
+    Returns (o [T, HV, dv] fp32, final state [HV, dk, dv] fp32).
+    """
+    T, Hq, dk = q.shape
+    HV, dv = v.shape[1], v.shape[2]
+    if Hq != HV:
+        q = q.repeat_interleave(HV // Hq, dim=1)
+        k = k.repeat_interleave(HV // Hq, dim=1)
+    Cs = chunk_size
+    N = (T + Cs - 1) // Cs
+    Tp = N * Cs
+    qf, kf, vf, gf, bf = q.float() * scale, k.float(), v.float(), g.float(), beta.float()
+    if Tp != T:
+        # Known neuronx-cc 2.28 failure: as a STANDALONE region with bf16 q/k [127, 16, 128] inputs this padding
+        # fails "[NCC_IBIR243] Access pattern out of bounds. Pattern: [[2048,128],[2048,1],[1,2048]]" (F.pad and
+        # cat alike). Inside gdn_prefill (fp32 q/k from the l2norm) T=127 compiles and passes.
+        qf, kf, vf, gf, bf = (_pad_rows(t, Tp) for t in (qf, kf, vf, gf, bf))
+    # [HV, N, C, d]
+    qc = qf.permute(1, 0, 2).reshape(HV, N, Cs, dk)
+    kc = kf.permute(1, 0, 2).reshape(HV, N, Cs, dk)
+    vc = vf.permute(1, 0, 2).reshape(HV, N, Cs, dv)
+    gc = gf.t().reshape(HV, N, Cs)
+    bc = bf.t().reshape(HV, N, Cs)
+    G = torch.cumsum(gc, dim=-1)  # [HV, N, C]
+    r = torch.arange(Cs, device=q.device)
+    lower_incl = (r[:, None] >= r[None, :]).to(torch.float32)
+    strict = (r[:, None] > r[None, :]).to(torch.float32)
+    diff = G[..., :, None] - G[..., None, :]
+    decay = torch.exp(diff * lower_incl) * lower_incl  # exp(G_i - G_j) on/below the diagonal, 0 above
+    kk = kc @ kc.transpose(-1, -2)
+    Lm = bc[..., :, None] * kk * decay * strict
+    Ainv = _unit_lower_inverse(Lm)
+    eG = torch.exp(G)
+    U = Ainv @ (bc[..., None] * vc)
+    W = Ainv @ ((bc * eG)[..., None] * kc)
+    qk = (qc @ kc.transpose(-1, -2)) * decay
+    qg = qc * eG[..., None]
+    g_last = G[..., -1]  # [HV, N]
+    kd = kc * torch.exp(g_last[..., None] - G)[..., None]
+    kdT = kd.transpose(-1, -2)  # [HV, N, dk, C]
+    eg_last = torch.exp(g_last)
+    S = state.float()
+    outs = []
+    for n in range(N):
+        Vp = U[:, n] - W[:, n] @ S
+        outs.append(qg[:, n] @ S + qk[:, n] @ Vp)
+        S = eg_last[:, n, None, None] * S + kdT[:, n] @ Vp
+    o = torch.stack(outs, dim=1).reshape(HV, Tp, dv)[:, :T].permute(1, 0, 2)
+    return o, S
+
+
+def gdn_chunked_nki(q, k, v, g, beta, state, scale, chunk_size: int = 128, mask_pack=None):
+    """Same contract via nkilib ``gdn_cte`` (schur, CHUNK=128, grid = LNC). q/k go in as bf16 [1, Hq, Tp, dk]
+    with native GQA (Hq = HK preferred), T padded to a multiple of 128 with g = beta = 0. ``state`` is copied
+    into the kernel's in/out recurrent_state buffer. Returns (o [T, HV, dv] bf16, state [HV, dk, dv] fp32)."""
+    T, Hq, dk = q.shape
+    HV, dv = v.shape[1], v.shape[2]
+    Tp = max(128, (T + 127) // 128 * 128)
+    p = Tp - T
+    qb, kb, vb = q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16)
+    gf, bf = g.float(), beta.float()
+    if p:
+        qb, kb, vb, gf, bf = (_pad_rows(t, Tp) for t in (qb, kb, vb, gf, bf))
+    qh = qb.permute(1, 0, 2).unsqueeze(0).contiguous()
+    kh = kb.permute(1, 0, 2).unsqueeze(0).contiguous()
+    vh = vb.permute(1, 0, 2).unsqueeze(0).contiguous()
+    gh = gf.t().unsqueeze(0).contiguous()
+    bh = bf.t().unsqueeze(0).contiguous()
+    st = state.float().reshape(1, HV, dk, dv).clone()
+    # The mask pack MUST be a region input: baked in as a constant, neuronx-cc 2.28 spent > 15 min in
+    # Tensorizer/MaskPropagation on the T=128 region (2026-10-24), vs ~4 s as an input.
+    assert mask_pack is not None, "pass mask_pack (weights['mask_pack'] from prepare_gdn_weights) as an input"
+    mp = mask_pack
+    o, s = _nki("gdn_cte")[_lnc()](
+        qh, kh, vh, gh, bh, scale=float(scale), mask_pack=mp, recurrent_state=st
+    )
+    return o[0, :, :T].permute(1, 0, 2), s[0]
+
+
+# --------------------------------------------------------------------------------------------- decode core
+
+
+def gdn_recurrent(q, k, v, g, beta, state, scale, all_states: bool = False):
+    """Batched decode recurrence (torch impl), B requests x L tokens each (L = 1, or 1+k for MTP verify).
+
+    q, k [B, L, Hq, dk] (l2-normed), v [B, L, HV, dv], g, beta [B, L, HV], state [B, HV, dk, dv] fp32.
+    Per step: S = S*exp(g); u = beta*(v - k^T S); S += k u^T; o = (scale q)^T S.
+    Returns (o [B, L, HV, dv] fp32, state [B, HV, dk, dv] or with all_states [B, L, HV, dk, dv]).
+    """
+    B, L, Hq, dk = q.shape
+    HV = v.shape[2]
+    if Hq != HV:
+        q = q.repeat_interleave(HV // Hq, dim=2)
+        k = k.repeat_interleave(HV // Hq, dim=2)
+    S = state.float()
+    outs, states = [], []
+    # Memory-bound at large B (state 3 MB per request at tp=1): read S once through one batched matmul
+    # [k; scale*q] @ S and write it once, using exp(g) S's linearity:
+    #   kS1 = eg k^T S,  u = beta (v - kS1),  S' = eg S + k u^T,  o = eg (q^T S) + (q.k) u
+    for t in range(L):
+        qt, kt, vt = q[:, t].float() * scale, k[:, t].float(), v[:, t].float()
+        eg = torch.exp(g[:, t].float())[..., None]  # [B, HV, 1]
+        kq = torch.stack([kt, qt], dim=-2)  # [B, HV, 2, dk]
+        kqS = torch.matmul(kq, S)  # [B, HV, 2, dv]
+        u = (vt - eg * kqS[..., 0, :]) * beta[:, t].float()[..., None]
+        outs.append(eg * kqS[..., 1, :] + (qt * kt).sum(-1, keepdim=True) * u)
+        S = eg[..., None] * S + kt[..., :, None] * u[..., None, :]
+        if all_states:
+            states.append(S)
+    o = torch.stack(outs, dim=1)
+    return o, (torch.stack(states, dim=1) if all_states else S)
+
+
+def _rms_norm_gated(o, z, norm_w, eps):
+    """RMSNorm(o) * w * sigmoid(z) (Flash-Next output_gate_type = sigmoid), returns z.dtype."""
+    of = o.float()
+    y = of * torch.rsqrt(of.square().mean(-1, keepdim=True) + eps) * norm_w.float()
+    return (y * torch.sigmoid(z.float())).to(z.dtype)
+
+
+def gdn_decode_core(conv_out, z, a, b, A_log, dt_bias, norm_w, state, dims: GDNDims, all_states=False):
+    """Decode core between conv and out_proj (torch impl): split + l2norm + gating + recurrence + gated norm.
+
+    conv_out [B, L, C], z [B, L, HV, dv], a, b [B, L, HV], state [B, HV, dk, dv] fp32.
+    Returns (y [B, L, HV, dv] in z.dtype = RMSNormGated(o, z), state(s) as gdn_recurrent).
+    """
+    q, k, v = gdn_split_qkv(conv_out, dims.hk, dims.hv, dims.dk, dims.dv, expand=False)
+    g, beta = gdn_gating(a, b, A_log, dt_bias)
+    o, S = gdn_recurrent(q, k, v, g, beta, state, dims.scale, all_states)
+    return _rms_norm_gated(o.to(z.dtype), z, norm_w, dims.eps), S
+
+
+def gdn_decode_core_nki(conv_out, z, a, b, A_log, dt_bias, norm_w, state, dims: GDNDims, all_states=False):
+    """Same contract via nkilib ``gdn_tkg`` (l2norm, gating, recurrence and RMSNorm folded in the kernel).
+
+    The kernel wants RAW GQA-expanded q/k [B*HV, dk]; it is called on batch slices of <= TKG_MAX_BH // HV
+    requests (SBUF limit) and once per token for L > 1. Its SiLU(z) gate is neutralised with a constant
+    z0 (silu(z0) folded into the norm weight); sigmoid(z) is applied here. Kernel eps is 1e-6 (= config).
+    """
+    B, L, C = conv_out.shape
+    HV, dk, dv, rep = dims.hv, dims.dk, dims.dv, dims.rep
+    kd = dims.key_dim
+    q = conv_out[..., :kd].reshape(B, L, dims.hk, dk)
+    k = conv_out[..., kd : 2 * kd].reshape(B, L, dims.hk, dk)
+    v = conv_out[..., 2 * kd :].reshape(B, L, HV, dv)
+    if rep != 1:
+        q = q.repeat_interleave(rep, dim=2)
+        k = k.repeat_interleave(rep, dim=2)
+    nb = max(1, TKG_MAX_BH // HV)
+    nw = (norm_w.float() / _SILU_Z0).contiguous()
+    kern = _nki("gdn_tkg")[_lnc()]
+    S = state.float()
+    ys, states = [], []
+    for t in range(L):
+        y_parts, s_parts = [], []
+        for b0 in range(0, B, nb):
+            bn = min(nb, B - b0)
+            BH = bn * HV
+            z0 = torch.full((BH, dv), _Z0_BF16, dtype=torch.bfloat16, device=conv_out.device)
+            y_p, s_p = kern(
+                q[b0 : b0 + bn, t].reshape(BH, dk).to(torch.bfloat16).contiguous(),
+                k[b0 : b0 + bn, t].reshape(BH, dk).to(torch.bfloat16).contiguous(),
+                v[b0 : b0 + bn, t].reshape(BH, dv).to(torch.bfloat16).contiguous(),
+                b[b0 : b0 + bn, t].reshape(BH).float().contiguous(),
+                a[b0 : b0 + bn, t].reshape(BH).float().contiguous(),
+                A_log.float().contiguous(),
+                dt_bias.float().contiguous(),
+                z0,
+                nw,
+                S[b0 : b0 + bn].reshape(BH, dk, dv).contiguous(),
+            )
+            y_parts.append(y_p.reshape(bn, HV, dv))
+            s_parts.append(s_p.reshape(bn, HV, dk, dv))
+        y = torch.cat(y_parts) if len(y_parts) > 1 else y_parts[0]
+        S = torch.cat(s_parts) if len(s_parts) > 1 else s_parts[0]
+        ys.append((y.float() * torch.sigmoid(z[:, t].float())).to(z.dtype))
+        if all_states:
+            states.append(S)
+    y = torch.stack(ys, dim=1)
+    return y, (torch.stack(states, dim=1) if all_states else S)
+
+
+# --------------------------------------------------------------------------------------------- output
+
+
+def gdn_output(o, z, norm_w, out_w, eps, activation="sigmoid", dtype=torch.bfloat16):
+    """o, z [..., HV, dv] -> out_proj(RMSNormGated(o, z)) [..., H]. TP: PARTIAL sum, caller all-reduces."""
+    assert activation == "sigmoid"
+    y = _rms_norm_gated(o.to(dtype), z.to(dtype), norm_w, eps)
+    return F.linear(y.flatten(-2), out_w)
+
+
+# --------------------------------------------------------------------------------------------- state pool
+
+def decode_region_policy(bh: int) -> tuple[str, bool]:
+    """(gather, core_barrier) defaults for a gdn_decode region holding bh = B*L*HV head states.
+
+    Empirical (neuronx-cc 2.28 picks very different schedules for this region; device ms of the whole torch
+    decode mixer, plain index gather / NKI gather / NKI gather + core barriers):
+      tp=1 B=8   (bh  384): 1.76 / 1.74 / 1.23      tp=8 B=32  (bh  192): 0.51 / 0.52 / 0.34
+      tp=1 B=64  (bh 3072): 18.2 / 6.46 / 3.78      tp=8 B=256 (bh 1536): 2.26 / 7.54 / 1.84
+      tp=1 B=128 (bh 6144): 11.8 / 10.9 / 52.3      tp=1 B=256 (bh 12288): 19.2 / 60.0 / 106
+    (no-pool region: tp=1 B=8 0.91, B=64 4.31, B=256 8.63). A barrier before the ssm SCATTER does not help
+    decode (B=8 1.74 -> 5.45), so decode scatters without it; prefill needs it.
+    """
+    if bh < 192:  # tiny regions: barriers only add launches (tp=1 B=1: 0.36 ms plain vs 0.81 with them)
+        return "index", False
+    if bh <= 3072:
+        return ("nki" if bh >= 384 else "index"), True
+    if bh <= 6144:
+        return "nki", False
+    return "index", False
+
+
+def _make_hbm_copy():
+    try:
+        import nki
+        import nki.isa as nisa
+        import nki.language as nl
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    except ImportError:  # CPU-only host
+        return None
+
+    @nki.jit
+    def gdn_hbm_copy(src):
+        out = nl.ndarray(src.shape, dtype=src.dtype, buffer=nl.shared_hbm)
+        nisa.dma_copy(dst=out, src=src)
+        return out
+
+    return wrap_nki(gdn_hbm_copy)
+
+
+_HBM_COPY = _make_hbm_copy()  # built at import time: defining an nki.jit kernel while dynamo traces fails
+
+_GATHER_CHUNK = 1 << 16  # elements per DMA
+
+
+def _make_pool_gather():
+    try:
+        import nki
+        import nki.isa as nisa
+        import nki.language as nl
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    except ImportError:
+        return None
+
+    @nki.jit
+    def gdn_pool_gather(pool, slots):
+        """pool [S, N], slots [B] int32 -> out [B, N] = pool[slots]: one indirect DMA per (row, 64K chunk)
+        (scalar_offset + indirect_dim, as nkilib moe_cte loads by a runtime block index). Rows are split over
+        the LNC programs."""
+        S, N = pool.shape
+        B = slots.shape[0]
+        out = nl.ndarray((B, N), dtype=pool.dtype, buffer=nl.shared_hbm)
+        progs = nl.num_programs(0) if nl.program_ndim() else 1
+        pid = nl.program_id(0) if nl.program_ndim() else 0
+        per = (B + progs - 1) // progs
+        b0 = pid * per
+        b1 = min(B, b0 + per)
+        for b in range(b0, b1):
+            idx = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=idx[0, 0], src=slots.ap(pattern=[[1, 1], [1, 1]], offset=b))
+            for c0 in range(0, N, _GATHER_CHUNK):
+                n = min(_GATHER_CHUNK, N - c0)
+                nisa.dma_copy(dst=out.ap(pattern=[[n, 1], [1, n]], offset=b * N + c0),
+                              src=pool.ap(pattern=[[N, 1], [1, n]], offset=c0, scalar_offset=idx, indirect_dim=0))
+        return out
+
+    return wrap_nki(gdn_pool_gather)
+
+
+_POOL_GATHER = _make_pool_gather()
+
+
+def pool_gather_nki(pool: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    """pool[slots] via the NKI indirect-DMA gather (bit-exact; 200 MB in 0.96 ms device time at LNC2)."""
+    flat = pool.reshape(pool.shape[0], -1)
+    out = _POOL_GATHER[_lnc()](flat, slots.reshape(-1).to(torch.int32))
+    return out.reshape(slots.numel(), *pool.shape[1:])
+
+
+def fusion_barrier(t: torch.Tensor) -> torch.Tensor:
+    """Materialise ``t`` through a one-DMA NKI HBM->HBM copy. neuronx-cc cannot fuse a producer across a custom
+    call, so a gathered state is read from a dense buffer instead of being re-gathered inside its consumers."""
+    return _HBM_COPY[_lnc()](t.contiguous())
+
+
+def gdn_state_gather(conv_pool, ssm_pool, slots, gather: str = "index"):
+    """slots [B] int -> conv [B, C, K-1], ssm [B, HV, dk, dv].
+
+    gather="index": ``pool[slots]`` (aten.index). Use it / ``pool[slots] = x`` (index_put_), NOT index_select /
+    index_copy_: in a region that also computes on the gathered states, index_select + index_copy_ made the
+    B=8 tp=1 decode mixer 9.4 ms device time vs 1.1 ms (no-pool region: 0.91 ms).
+    gather="nki": the ssm state via ``pool_gather_nki`` (an NKI custom call, so neuronx-cc cannot fuse the
+    gather into the consumers as indirect loads); see ``gdn_decode`` for when it wins.
+    """
+    if gather == "nki" and _POOL_GATHER is not None:
+        return conv_pool[slots], pool_gather_nki(ssm_pool, slots)
+    return conv_pool[slots], ssm_pool[slots]
+
+
+def gdn_state_scatter(conv_pool, ssm_pool, slots, conv, ssm, barrier: bool = False):
+    """In-place pool[slots] = state (index_put_; the compiled region aliases the pools in/out).
+
+    ``barrier``: route the new ssm state through ``fusion_barrier`` before the scatter. When the SAME region
+    gathered that state from the pool, neuronx-cc 2.28 otherwise lowers the read-compute-write chain to
+    per-element DMA: torch prefill mixer T=16 tp=8 6.29 ms -> 0.32 ms with it (no-pool region 0.25 ms),
+    tp=1 49 ms. See gdn.md for the decode numbers.
+    """
+    sl = slots.reshape(-1)
+    ssm = ssm.reshape(-1, *ssm_pool.shape[1:]).to(ssm_pool.dtype)
+    if barrier and _HBM_COPY is not None:
+        ssm = fusion_barrier(ssm)
+    conv_pool[sl] = conv.reshape(-1, *conv_pool.shape[1:]).to(conv_pool.dtype)
+    ssm_pool[sl] = ssm
+
+
+def gdn_reset_slots(conv_pool, ssm_pool, slots):
+    """Zero the states of newly allocated slots (call before a request's first prefill chunk)."""
+    B = slots.numel()
+    conv_pool[slots] = conv_pool.new_zeros(B, *conv_pool.shape[1:])
+    ssm_pool[slots] = ssm_pool.new_zeros(B, *ssm_pool.shape[1:])
+
+
+def new_state_pools(num_slots: int, dims: GDNDims, device, conv_dtype=torch.bfloat16):
+    conv = torch.zeros(num_slots, dims.conv_dim, dims.kconv - 1, dtype=conv_dtype, device=device)
+    ssm = torch.zeros(num_slots, dims.hv, dims.dk, dims.dv, dtype=torch.float32, device=device)
+    return conv, ssm
+
+
+# --------------------------------------------------------------------------------------------- whole mixer
+
+
+def gdn_prefill(x, w, conv_pool, ssm_pool, slot, n_valid, dims: GDNDims, impl: str = "torch",
+                core_barrier: bool = True):
+    """Whole GDN mixer for ONE request chunk, in_proj .. out_proj, with state read/write in the pools.
+
+    x [T, H] bf16 (T = bucket; tokens >= n_valid are padding), slot [1] int64, n_valid [1] int64.
+    Padding semantics: padded tokens are masked to g = beta = 0 (state unchanged) and excluded from the conv
+    state; their output rows are finite garbage the caller ignores. Returns y [T, H] (TP partial sum) and
+    mutates conv_pool[slot], ssm_pool[slot].
+    impl: "torch" (conv + chunked core in torch) or "nki" (gdn_conv1d_prefill + gdn_cte).
+    """
+    T = x.shape[0]
+    mixed, z, b, a = gdn_in_proj_fused(x, w["qkvzba"], dims.conv_dim, dims.hv, dims.dv)
+    conv_s, ssm_s = gdn_state_gather(conv_pool, ssm_pool, slot)
+    conv_fn = gdn_causal_conv1d_nki if impl == "nki" else gdn_causal_conv1d
+    y, new_conv = conv_fn(mixed, w["conv"], conv_s[0], n_valid)
+    valid = (torch.arange(T, device=x.device) < n_valid.reshape(1))[:, None]
+    g, beta = gdn_gating(a, b, w["A_log"], w["dt_bias"], valid)
+    q, k, v = gdn_split_qkv(y, dims.hk, dims.hv, dims.dk, dims.dv, expand=False)
+    if impl == "nki":
+        o, S = gdn_chunked_nki(q, k, v, g, beta, ssm_s[0], dims.scale, mask_pack=w["mask_pack"])
+    else:
+        if core_barrier and _HBM_COPY is not None:
+            # Without these, neuronx-cc fuses the front end into the unrolled chunk loop: tp=8 T=4096 region
+            # 44.6 ms vs 3.3 ms with barriers (core alone 2.4 ms).
+            q, k, v, g, beta = (fusion_barrier(t) for t in (q, k, v, g, beta))
+        o, S = gdn_chunked(q, k, v, g, beta, ssm_s[0], dims.scale)
+        if core_barrier and _HBM_COPY is not None:
+            o = fusion_barrier(o)
+    out = gdn_output(o, z, w["norm"], w["out"], dims.eps, "sigmoid", x.dtype)
+    gdn_state_scatter(conv_pool, ssm_pool, slot, new_conv.unsqueeze(0), S.unsqueeze(0), barrier=True)
+    return out
+
+
+def gdn_decode(x, w, conv_pool, ssm_pool, slots, out_slots, dims: GDNDims, impl: str = "torch",
+               gather: str | None = None, barrier: bool = False, core_barrier: bool | None = None):
+    """Whole GDN mixer for B decode requests x L tokens (L = 1, or 1+k for MTP verify), with pool I/O.
+
+    x [B, L, H] bf16; slots [B] int64 (states read); out_slots [B, L] int64: the state after token j of
+    request i is written to out_slots[i, j] (for L = 1 pass slots[:, None]; for MTP verify the engine keeps
+    L candidate slots and adopts the one of the last accepted token). Padded batch rows should point at a
+    scratch slot. Returns y [B, L, H] (TP partial sum).
+    impl: "torch", "nki" (conv decode kernel + gdn_tkg), "nki_fused" (gdn_block_tkg, L = 1 only).
+    gather: "index" | "nki"; core_barrier: fusion barriers around the torch decode core; None = the measured
+    ``decode_region_policy``. barrier: fusion barrier before the ssm scatter (off: slower for decode).
+    """
+    B, L, _ = x.shape
+    if gather is None or core_barrier is None:
+        # MTP verify (L > 1, all per-position states): the barriers/NKI gather hit compile cliffs (tp=1 L=4
+        # B=5: 46 ms with them vs 1.3 ms without), so verify uses the plain path.
+        g_auto, cb_auto = decode_region_policy(B * dims.hv) if L == 1 else ("index", False)
+        gather = g_auto if gather is None else gather
+        core_barrier = cb_auto if core_barrier is None else core_barrier
+    conv_s, ssm_s = gdn_state_gather(conv_pool, ssm_pool, slots, gather)
+    allst = L > 1
+    if impl == "nki_fused":
+        assert L == 1, "gdn_block_tkg handles one token per request"
+        yh, new_conv, S = _block_tkg(x[:, 0], w, conv_s, ssm_s, dims)
+        z = F.linear(x, w["z"]).reshape(B, L, dims.hv, dims.dv)
+        yh = (yh.float() * torch.sigmoid(z.float())).to(x.dtype)
+        out = F.linear(yh.flatten(-2), w["out"])
+        gdn_state_scatter(conv_pool, ssm_pool, out_slots.reshape(-1), new_conv, S, barrier)
+        return out
+    mixed, z, b, a = gdn_in_proj_fused(x, w["qkvzba"], dims.conv_dim, dims.hv, dims.dv)
+    if impl == "nki":
+        y, new_conv = gdn_conv1d_decode_nki(mixed, conv_s, w["conv"], allst)
+        yh, S = gdn_decode_core_nki(y, z, a, b, w["A_log"], w["dt_bias"], w["norm"], ssm_s, dims, allst)
+    else:
+        y, new_conv = gdn_conv1d_decode(mixed, conv_s, w["conv"], allst)
+        if core_barrier and _HBM_COPY is not None:
+            y, z, a, b = (fusion_barrier(t) for t in (y, z, a, b))
+        yh, S = gdn_decode_core(y, z, a, b, w["A_log"], w["dt_bias"], w["norm"], ssm_s, dims, allst)
+        if core_barrier and _HBM_COPY is not None:
+            yh = fusion_barrier(yh)
+    out = F.linear(yh.flatten(-2), w["out"])
+    gdn_state_scatter(conv_pool, ssm_pool, out_slots.reshape(-1), new_conv, S, barrier)
+    return out
+
+
+# --------------------------------------------------------------------------------------------- nki_fused
+
+
+def _fused_block_weights(d: dict) -> dict:
+    """Weights for gdn_block_tkg. The kernel computes z = hidden @ W_in_z and gates with silu(z); to get a
+    constant gate we append a 128-wide hidden block that is 1 in its first column (``hidden_aug``) and give
+    W_in_z only that row (= z0): in-kernel z == bf16(z0) for every channel. All other weights get zero rows
+    for the extra block. Real z (sigmoid gate) is computed in torch. Cost: the kernel reads a zero
+    [H+128, value_dim] W_in_z."""
+    H = d["qkv"].shape[1]
+    vd = d["z"].shape[0]
+    pad = torch.zeros(128, dtype=d["qkv"].dtype)
+
+    def aug(wt):  # nn.Linear weight [out, H] -> kernel layout [H+128, out]
+        return torch.cat([wt.t(), pad[:, None].expand(128, wt.shape[0])], dim=0).contiguous()
+
+    wz = torch.zeros(H + 128, vd, dtype=d["z"].dtype)
+    wz[H] = _Z0_BF16
+    return {
+        "blk_qkv": aug(d["qkv"]),
+        "blk_z": wz,
+        "blk_a": aug(d["a"]),
+        "blk_b": aug(d["b"]),
+        "blk_norm": (d["norm"].float() / _SILU_Z0).contiguous(),
+    }
+
+
+def _block_tkg(x, w, conv_s, ssm_s, dims: GDNDims):
+    """x [B, H] -> (RMSNorm(o)*w [B, 1, HV, dv] bf16, conv state [B, C, K-1], ssm [B, HV, dk, dv])."""
+    B, H = x.shape
+    hid = torch.cat([x, x.new_zeros(B, 128)], dim=1)
+    hid[:, H] = 1.0
+    win = torch.cat([conv_s.new_zeros(B, conv_s.shape[1], 1), conv_s], dim=2).to(torch.bfloat16).contiguous()
+    core, new_conv, S = _nki("gdn_block_tkg")[1](
+        hid.unsqueeze(1).contiguous(),
+        w["blk_qkv"],
+        w["blk_z"],
+        w["blk_a"],
+        w["blk_b"],
+        w["conv"].float().contiguous(),
+        win,
+        w["A_log"].float().contiguous(),
+        w["dt_bias"].float().contiguous(),
+        w["blk_norm"],
+        ssm_s.float().contiguous(),
+    )
+    return core.reshape(B, 1, dims.hv, dims.dv), new_conv[:, :, 1:], S
+
+
+# --------------------------------------------------------------------------------------------- registry
+
+IMPLS: dict[str, dict] = {
+    "gdn_in_proj": {"torch": gdn_in_proj, "torch_fused": gdn_in_proj_fused},
+    "gdn_causal_conv1d": {"torch": gdn_causal_conv1d, "nki": gdn_causal_conv1d_nki},
+    "gdn_conv1d_decode": {"torch": gdn_conv1d_decode, "nki": gdn_conv1d_decode_nki},
+    "gdn_split_qkv": {"torch": gdn_split_qkv},
+    "gdn_gating": {"torch": gdn_gating},
+    "gdn_chunked": {"torch": gdn_chunked, "nki": gdn_chunked_nki},
+    "gdn_recurrent": {"torch": gdn_recurrent},
+    "gdn_decode_core": {"torch": gdn_decode_core, "nki": gdn_decode_core_nki},
+    "gdn_output": {"torch": gdn_output},
+    "gdn_state_gather": {"torch": gdn_state_gather},
+    "gdn_state_scatter": {"torch": gdn_state_scatter},
+    "gdn_prefill": {
+        "torch": lambda *a, **k: gdn_prefill(*a, impl="torch", **k),
+        "nki": lambda *a, **k: gdn_prefill(*a, impl="nki", **k),
+    },
+    "gdn_decode": {
+        "torch": lambda *a, **k: gdn_decode(*a, impl="torch", **k),
+        "nki": lambda *a, **k: gdn_decode(*a, impl="nki", **k),
+        "nki_fused": lambda *a, **k: gdn_decode(*a, impl="nki_fused", **k),
+    },
+}
+
+
+def load_gdn_weights(model_dir: str | None = None, layer: int = 0) -> dict:
+    """Layer ``layer``'s GDN weights from the checkpoint, reference key names, checkpoint dtypes (BF16, A_log and
+    dt_bias fp32), conv weight squeezed to [C, K]."""
+    from merlin.serving.qwen3_8_flash_next.reference.config import DEFAULT_MODEL_DIR
+    from merlin.serving.qwen3_8_flash_next.reference.weights import TEXT_PREFIX, Checkpoint
+
+    ck = Checkpoint(model_dir or DEFAULT_MODEL_DIR)
+    p = f"{TEXT_PREFIX}layers.{layer}.linear_attn."
+    return {
+        "qkv": ck.get(p + "in_proj_qkv.weight"),
+        "z": ck.get(p + "in_proj_z.weight"),
+        "b": ck.get(p + "in_proj_b.weight"),
+        "a": ck.get(p + "in_proj_a.weight"),
+        "conv": ck.get(p + "conv1d.weight").squeeze(1),
+        "A_log": ck.get(p + "A_log", torch.float32),
+        "dt_bias": ck.get(p + "dt_bias", torch.float32),
+        "norm": ck.get(p + "norm.weight"),
+        "out": ck.get(p + "out_proj.weight"),
+    }

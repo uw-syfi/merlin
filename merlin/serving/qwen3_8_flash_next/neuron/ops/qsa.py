@@ -1,0 +1,822 @@
+"""QSA (Qwen sparse attention) op family for Trainium2 (BF16), mirroring flashnext/reference/ops/qsa.py.
+
+Per QSA layer (one request chunk = prefill, or a batch of single tokens = decode)::
+
+    q, k, v, gate   = qsa_project(x, w, cos, sin)          # q/k Gemma norm + partial NeoX RoPE (64 of 256 ch)
+    q_idx, raw_k    = indexer_project(x, w, cos, sin)       # 4 heads x 128 (norm+RoPE), raw key (no norm)
+    cache_write(...)                                        # K, V, raw_k -> paged pools via slot mapping
+    comp            = indexer_compress(groups, cos4, sin4)  # mean of 4 raw keys, norm, RoPE at 4j
+    scores          = indexer_scores(q_idx, comp_ctx)       # sum_h relu(q_h . k) / sqrt(128), fp32
+    groups, valid   = indexer_select(scores, positions)     # top-512 groups of 4 + open-group causal tail
+    attn            = qsa_sparse_attention(q, pools, ...)   # impls: torch_dense / torch_sparse / nki
+    y               = qsa_output(attn, gate, o_w)           # o_proj(attn * sigmoid(gate))
+
+Everything is static-shape and traceable in one `runtime.compile` region (no .item(), no data-dependent
+Python control flow). The only static decisions are on shapes (context bucket C, chunk T, batch B).
+
+Paged cache (per layer, per TP rank)
+------------------------------------
+- ``k``, ``v``: ``[num_blocks, BLOCK_SIZE, Hkv_rank, 256]`` bf16, post norm/RoPE (V raw).
+- ``raw``: ``[num_blocks, BLOCK_SIZE, 128]`` bf16 indexer raw keys (no norm).
+- ``comp``: ``[num_blocks, BLOCK_SIZE // 4, 128]`` bf16 compressed keys; group g of a request lives in
+  the block that holds its tokens (BLOCK_SIZE % 4 == 0, so a group never straddles blocks).
+- All four pools share one block table per request. Block 0 is the NULL block: padded block-table
+  entries point to it and invalid writes (padding tokens, incomplete groups) land in it.
+- BLOCK_SIZE = 32 (as vllm-neuron): 32 tokens x 2 heads x 256 x 2 B = 32 KiB per block per K/V pool row
+  (large DMA descriptors for block gathers), 8 compressed groups/block, and low internal fragmentation.
+  The sparse gather works at 4-token-group granularity (4 x Hkv x 256 x 2 B = 4 KiB contiguous at tp=1),
+  independent of BLOCK_SIZE.
+
+Selection format (shared by all attention impls)
+------------------------------------------------
+``indexer_select`` returns ``groups [B, Tq, 513]`` (int32 compressed-group ids: 512 top-k slots + the open
+group ``(p+1)//4``) and ``valid [B, Tq, 513*4]`` (per-token flag). Token ``4*groups[..., i] + j`` is
+attended iff ``valid[..., 4*i + j]``. ``selection_to_token_indices`` converts to the reference's
+``[T, 2051]`` (-1 padded) index format. When the context bucket has <= 512 groups the top-k is skipped and
+the selection is all visible groups (exactly the reference's dense-causal regime).
+
+Tensor parallel (see shard_qsa_weights and qsa.md)
+--------------------------------------------------
+24 Q heads / tp per rank; each rank holds the KV head(s) its Q heads use (h -> h // 12):
+tp1: Q 0-23, KV {0,1}; tp2: Q 12r..12r+11, KV r; tp4: 6 Q, KV r//2 (KV replicated x2);
+tp8: 3 Q, KV r//4 (replicated x4). tp16 does not divide 24: ``pad_heads=True`` pads to 32 heads
+(2/rank, ranks 12-15 hold zero heads); the recommended deployment is attention-DP (2 x tp8).
+The indexer (one key head, 4 query heads, 3.3 MB of weights) is replicated on every rank, so each rank
+computes the identical selection locally; no collective. o_proj is row-parallel: the caller all-reduces
+the [N, 2560] output (sum over ranks).
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+
+# ----------------------------------------------------------------------------- geometry
+NUM_HEADS = 24
+NUM_KV_HEADS = 2
+HEAD_DIM = 256
+ROTARY_DIM = 64
+ROPE_THETA = 1.0e7
+IDX_HEADS = 4
+IDX_DIM = 128
+RATIO = 4
+BUDGET = 2048
+TOPK_GROUPS = BUDGET // RATIO  # 512
+SEL_GROUPS = TOPK_GROUPS + 1  # + open group
+SEL_WIDTH = SEL_GROUPS * RATIO  # 2052 token slots
+EPS = 1e-6
+BLOCK_SIZE = 32
+NULL_BLOCK = 0
+_NEG = -1.0e30
+_TIE_EPS = 1.0e-30  # lowers score by col*1e-30: breaks exact (zero) ties towards the lower group, like the
+# reference's stable sort; invisible for any score > ~1e-20.
+
+
+# ----------------------------------------------------------------------------- helpers
+def make_rope_table(max_pos: int, rotary_dim: int = ROTARY_DIM, theta: float = ROPE_THETA) -> torch.Tensor:
+    """[max_pos, rotary_dim] fp32 = [cos | sin] (bit-identical to reference.ops.rope.rope_cos_sin)."""
+    inv_freq = 1.0 / (theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim))
+    freqs = torch.arange(max_pos, dtype=torch.float32)[:, None] * inv_freq[None, :]
+    return torch.cat([freqs.cos(), freqs.sin()], dim=-1)
+
+
+def rope_lookup(table: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    cs = table[positions.reshape(-1).long()]
+    half = table.shape[-1] // 2
+    return cs[:, :half], cs[:, half:]
+
+
+def _gemma_norm(x: torch.Tensor, w: torch.Tensor, eps: float = EPS) -> torch.Tensor:
+    xf = x.float()
+    y = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+    return (y * (1.0 + w.float())).to(x.dtype)
+
+
+def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """x [N, heads, D]; NeoX rotation of the first 2*cos.shape[-1] channels (fp32 math)."""
+    half = cos.shape[-1]
+    rot = x[..., : 2 * half].float()
+    x1, x2 = rot[..., :half], rot[..., half:]
+    c, s = cos[:, None, :].float(), sin[:, None, :].float()
+    out = torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1).to(x.dtype)
+    return torch.cat((out, x[..., 2 * half :]), dim=-1)
+
+
+# ----------------------------------------------------------------------------- projections
+def qsa_project(x, w, cos, sin, eps: float = EPS):
+    """x [N, 2560] -> q [N, Hq, 256], k [N, Hkv, 256], v [N, Hkv, 256], gate [N, Hq, 256] (pre-sigmoid).
+
+    Per-rank weights: q_proj [Hq*512, 2560] (per head [q | gate]), k_proj/v_proj [Hkv*256, 2560].
+    """
+    N = x.shape[0]
+    qg = F.linear(x, w["q_proj"]).view(N, -1, 2 * HEAD_DIM)
+    q, gate = qg[..., :HEAD_DIM], qg[..., HEAD_DIM:]
+    k = F.linear(x, w["k_proj"]).view(N, -1, HEAD_DIM)
+    v = F.linear(x, w["v_proj"]).view(N, -1, HEAD_DIM)
+    q = _rope(_gemma_norm(q, w["q_norm"], eps), cos, sin)
+    k = _rope(_gemma_norm(k, w["k_norm"], eps), cos, sin)
+    return q, k, v, gate
+
+
+def indexer_project(x, w, cos, sin, eps: float = EPS):
+    """x [N, 2560] -> q_idx [N, 4, 128] (Gemma norm + RoPE), raw_k [N, 128] (no norm)."""
+    N = x.shape[0]
+    qk = F.linear(x, w["idx_qk"])
+    q = qk[:, : IDX_HEADS * IDX_DIM].reshape(N, IDX_HEADS, IDX_DIM)
+    raw_k = qk[:, IDX_HEADS * IDX_DIM :]
+    q = _rope(_gemma_norm(q, w["idx_q_ln"], eps), cos, sin)
+    return q, raw_k
+
+
+def indexer_compress(raw_groups, first_cos, first_sin, k_ln_w, eps: float = EPS):
+    """raw_groups [NG, 4, 128] -> [NG, 128]: mean (fp32) -> bf16 -> Gemma norm -> RoPE at 4j."""
+    pooled = raw_groups.float().mean(dim=1).to(raw_groups.dtype)
+    normed = _gemma_norm(pooled, k_ln_w, eps)
+    return _rope(normed[:, None, :], first_cos, first_sin)[:, 0]
+
+
+def indexer_scores(q_idx, comp):
+    """q_idx [B, Tq, 4, 128], comp [B, NG, 128] -> [B, Tq, NG] fp32 = sum_h relu(q_h.k)/sqrt(128).
+
+    fp32 matmul (bf16 inputs are exact in fp32): the ranking is sensitive to rounding of the dots.
+    """
+    B, Tq, Hi, Dk = q_idx.shape
+    dots = torch.matmul(q_idx.reshape(B, Tq * Hi, Dk).float(), comp.float().transpose(1, 2))
+    return dots.view(B, Tq, Hi, -1).clamp_min(0).sum(dim=2) * (1.0 / math.sqrt(Dk))
+
+
+def indexer_scores_bf16(q_idx, comp):
+    """bf16 matmul variant (fp32 accumulate, bf16 dots): faster, more selection flips."""
+    B, Tq, Hi, Dk = q_idx.shape
+    dots = torch.matmul(q_idx.reshape(B, Tq * Hi, Dk), comp.transpose(1, 2)).float()
+    return dots.view(B, Tq, Hi, -1).clamp_min(0).sum(dim=2) * (1.0 / math.sqrt(Dk))
+
+
+TOPK_SPLIT = 16384  # neuronx-cc 2.28 fails (ISGV902 internal error) on torch.topk over width 32768
+
+
+def _topk_torch(x, k):
+    """torch.topk over the last dim; for widths > TOPK_SPLIT an exact two-stage top-k (per-chunk top-k,
+    then top-k of the candidates), which also avoids the compiler failure at 128k context."""
+    NG = x.shape[-1]
+    if NG > TOPK_SPLIT and NG % TOPK_SPLIT == 0:
+        nc = NG // TOPK_SPLIT
+        xc = x.reshape(*x.shape[:-1], nc, TOPK_SPLIT)
+        v, i = torch.topk(xc, k, dim=-1, sorted=False)
+        i = i + (torch.arange(nc, device=x.device) * TOPK_SPLIT)[:, None]
+        _, j = torch.topk(v.flatten(-2), k, dim=-1, sorted=False)
+        return torch.gather(i.flatten(-2), -1, j)
+    return torch.topk(x, k, dim=-1, sorted=False).indices
+
+
+def _topk_nki(x, k):
+    from vllm_neuron.functional.topk import topk
+
+    shp = x.shape
+    _, idx = topk(x.reshape(-1, shp[-1]), k, dim=-1, gather_dim=-1)
+    return idx.reshape(*shp[:-1], k)
+
+
+def _select(scores, positions, topk_fn):
+    """scores [B, Tq, NG] fp32, positions [B, Tq] -> groups [B, Tq, 513] int32, valid [B, Tq, 2052] bool."""
+    B, Tq, NG = scores.shape
+    dev = scores.device
+    pos = positions.long()
+    visible = (pos + 1) // RATIO  # [B, Tq]
+    if NG <= TOPK_GROUPS:
+        # Dense regime: every visible group is kept (reference keeps min(visible, 512) = visible).
+        sel = torch.arange(TOPK_GROUPS, device=dev).expand(B, Tq, TOPK_GROUPS)
+        sel = torch.where(sel < NG, sel, 0)
+        gvalid = (torch.arange(TOPK_GROUPS, device=dev)[None, None, :] < visible[..., None]) & (
+            torch.arange(TOPK_GROUPS, device=dev)[None, None, :] < NG
+        )
+    else:
+        col = torch.arange(NG, device=dev)
+        masked = torch.where(
+            col[None, None, :] < visible[..., None],
+            scores - col.float()[None, None, :] * _TIE_EPS,
+            torch.full_like(scores, _NEG),
+        )
+        sel = topk_fn(masked, TOPK_GROUPS).long()
+        gvalid = sel < visible[..., None]
+        sel = torch.where(gvalid, sel, 0)
+    open_g = visible  # [B, Tq]
+    groups = torch.cat([sel, open_g[..., None]], dim=-1).to(torch.int32)
+    tail_n = (pos + 1) % RATIO
+    tail_valid = torch.arange(RATIO, device=dev)[None, None, :] < tail_n[..., None]
+    valid = torch.cat([gvalid[..., None].expand(B, Tq, TOPK_GROUPS, RATIO).reshape(B, Tq, -1), tail_valid], -1)
+    return groups, valid
+
+
+def indexer_select(scores, positions):
+    return _select(scores, positions, _topk_torch)
+
+
+def indexer_select_nki(scores, positions):
+    """vllm_neuron.functional.topk (rotational NKI top-k kernel; falls back to torch.topk off-envelope)."""
+    return _select(scores, positions, _topk_nki)
+
+
+def selection_to_token_indices(groups, valid):
+    """CPU helper: -> list of per-row sorted token-index tensors (reference format comparison)."""
+    toks = (groups.long()[..., :, None] * RATIO + torch.arange(RATIO)).reshape(*groups.shape[:-1], -1)
+    out = []
+    flat_t, flat_v = toks.reshape(-1, toks.shape[-1]).cpu(), valid.reshape(-1, valid.shape[-1]).cpu()
+    for t, v in zip(flat_t, flat_v):
+        out.append(torch.sort(t[v]).values)
+    return out
+
+
+# ----------------------------------------------------------------------------- paged cache
+def new_cache(num_blocks: int, kv_heads: int, device=None, dtype=torch.bfloat16) -> dict:
+    return {
+        "k": torch.zeros(num_blocks, BLOCK_SIZE, kv_heads, HEAD_DIM, dtype=dtype, device=device),
+        "v": torch.zeros(num_blocks, BLOCK_SIZE, kv_heads, HEAD_DIM, dtype=dtype, device=device),
+        "raw": torch.zeros(num_blocks, BLOCK_SIZE, IDX_DIM, dtype=dtype, device=device),
+        "comp": torch.zeros(num_blocks, BLOCK_SIZE // RATIO, IDX_DIM, dtype=dtype, device=device),
+    }
+
+
+def token_slots(block_table, positions, valid=None):
+    """block_table [B, MAXB], positions [B, Tq] -> flat token slots [B, Tq] (NULL block where invalid)."""
+    maxb = block_table.shape[-1]
+    pos = positions.long().clamp_min(0)
+    blk = torch.gather(block_table.long(), 1, (pos // BLOCK_SIZE).clamp_max(maxb - 1))
+    slots = blk * BLOCK_SIZE + pos % BLOCK_SIZE
+    if valid is not None:
+        slots = torch.where(valid, slots, pos % BLOCK_SIZE)  # NULL block 0
+    return slots
+
+
+def group_slots(block_table, groups, valid=None):
+    """Compressed-group ids [B, ...] -> flat slots into comp pool / group-view of token pools."""
+    gpb = BLOCK_SIZE // RATIO
+    maxb = block_table.shape[-1]
+    g = groups.long().clamp_min(0)
+    shp = g.shape
+    g2 = g.reshape(shp[0], -1)
+    blk = torch.gather(block_table.long(), 1, (g2 // gpb).clamp_max(maxb - 1))
+    slots = (blk * gpb + g2 % gpb).reshape(shp)
+    if valid is not None:
+        slots = torch.where(valid, slots, g % gpb)
+    return slots
+
+
+def cache_write(pool, slots, values):
+    """pool [NBLK, BS', *rest] (in place), slots [N] flat, values [N, *rest].
+
+    Written as a 2-index index_put_ on the pool itself. The former `pool.view(-1, ...).index_copy_` (same
+    semantics) made neuronx-cc copy the WHOLE aliased pool every call: the decode front region grew linearly
+    with pool size (0.35 ms at 129 blocks, 1.13 ms at 16384 blocks, ~850 GB/s; logs/engine/probe_qsa_pool.log);
+    this form is flat in pool size (engine step 3, 2026-10-25)."""
+    s = slots.reshape(-1).long()
+    bs = pool.shape[1]
+    pool[s // bs, s % bs] = values.reshape(-1, *pool.shape[2:]).to(pool.dtype)
+    return pool
+
+
+def gather_context(pool, block_table):
+    """pool [NBLK, BS', *rest], block_table [B, MAXB] -> [B, MAXB*BS', *rest] (block-granular gather)."""
+    B, maxb = block_table.shape
+    g = pool[block_table.reshape(-1).long()]
+    return g.reshape(B, maxb * pool.shape[1], *pool.shape[2:])
+
+
+def gather_selected(pool, block_table, groups):
+    """Token pool [NBLK, BS, *rest] -> [B, Tq, 513*4, *rest] for the selected groups."""
+    gview = pool.view(-1, RATIO, *pool.shape[2:])  # [NBLK*BS/4, 4, *rest]
+    slots = group_slots(block_table, groups)  # [B, Tq, 513]
+    B, Tq, G = slots.shape
+    out = gview[slots.reshape(-1)]
+    return out.reshape(B, Tq, G * RATIO, *pool.shape[2:])
+
+
+def indexer_compress_write(cache, w, rope_tab, block_table, g_first, n_groups, seq_end):
+    """Recompute and store compressed keys for groups [g_first, g_first + n_groups) of each request.
+
+    block_table [B, MAXB]; g_first [B]; seq_end [B] (exclusive end of written tokens). A group is valid
+    (written) iff its last token 4g+3 < seq_end; invalid groups are written to the NULL block.
+    """
+    dev = block_table.device
+    g = g_first.long()[:, None] + torch.arange(n_groups, device=dev)[None, :]  # [B, NGn]
+    tok = g[..., None] * RATIO + torch.arange(RATIO, device=dev)  # [B, NGn, 4]
+    B = g.shape[0]
+    tslots = token_slots(block_table, tok.reshape(B, -1))
+    raw_flat = cache["raw"].view(-1, IDX_DIM)
+    groups_raw = raw_flat[tslots.reshape(-1)].view(B * n_groups, RATIO, IDX_DIM)
+    maxpos = rope_tab.shape[0] - 1
+    cos4, sin4 = rope_lookup(rope_tab, (g * RATIO).clamp_max(maxpos))
+    comp = indexer_compress(groups_raw, cos4, sin4, w["idx_k_ln"])
+    gvalid = (g * RATIO + RATIO - 1) < seq_end.long()[:, None]
+    cslots = group_slots(block_table, g, gvalid)
+    cache_write(cache["comp"], cslots, comp)
+    return comp
+
+
+# ----------------------------------------------------------------------------- attention impls
+def _row_chunk(rows: int, per_row_bytes: int, budget: int = 1 << 30) -> int:
+    c = max(1, min(rows, budget // max(per_row_bytes, 1)))
+    # largest divisor-friendly chunk (rows are padded buckets; prefer powers of two)
+    p = 1
+    while p * 2 <= c:
+        p *= 2
+    return p
+
+
+def _dense_mask(positions, groups, valid, C):
+    """[B, Tq, C] bool selection mask over the gathered context (token s attended?)."""
+    dev = positions.device
+    B, Tq = positions.shape
+    NG = C // RATIO
+    s = torch.arange(C, device=dev)
+    pos = positions.long()[..., None]
+    if NG <= TOPK_GROUPS:
+        return s[None, None, :] <= pos
+    sel = groups[..., :TOPK_GROUPS].long()
+    gval = valid[..., : TOPK_GROUPS * RATIO : RATIO]
+    idx = torch.where(gval, sel, NG)
+    blocksel = _group_select_mask(idx, NG)
+    tail_start = (pos + 1) // RATIO * RATIO
+    tok = blocksel.repeat_interleave(RATIO, dim=-1)
+    return tok | ((s[None, None, :] >= tail_start) & (s[None, None, :] <= pos))
+
+
+def _sdpa_rows(q, K, V, mask):
+    """q [N, Hkv, rep, D]; K, V [N, S, Hkv, D] (or [1, S, Hkv, D] shared); mask [N, S] -> [N, Hkv*rep, D].
+
+    fp32 logits/softmax, bf16 P @ V.
+    """
+    N, Hkv, rep, D = q.shape
+    Kt = K.permute(0, 2, 3, 1).float()  # [N|1, Hkv, D, S]
+    logits = torch.matmul(q.float(), Kt) * (1.0 / math.sqrt(D))  # [N, Hkv, rep, S]
+    logits = logits.masked_fill(~mask[:, None, None, :], _NEG)
+    p = torch.softmax(logits, dim=-1).to(V.dtype)
+    out = torch.matmul(p, V.permute(0, 2, 1, 3))  # [N, Hkv, rep, D]
+    return out.reshape(N, Hkv * rep, D)
+
+
+def attn_torch_dense(q, cache, block_table, positions, groups, valid):
+    """Masked dense attention over the whole gathered context (O(context)).
+
+    q [B, Tq, Hq, D]; returns [B, Tq, Hq, D]. Prefill: B == 1, query rows chunked to bound the logits.
+    """
+    B, Tq, Hq, D = q.shape
+    K = gather_context(cache["k"], block_table)  # [B, C, Hkv, D]
+    V = gather_context(cache["v"], block_table)
+    C, Hkv = K.shape[1], K.shape[2]
+    mask = _dense_mask(positions, groups, valid, C)
+    qq = q.view(B, Tq, Hkv, Hq // Hkv, D)
+    if Tq == 1:
+        return _sdpa_rows(qq[:, 0], K, V, mask[:, 0]).view(B, 1, Hq, D)
+    assert B == 1
+    ch = min(Tq, DENSE_ROW_CHUNK)
+    outs = []
+    for i in range(0, Tq, ch):
+        j = min(Tq, i + ch)
+        # treat the chunk's rows as N with a shared (broadcast) K/V
+        qr = qq[0, i:j].permute(1, 2, 0, 3).reshape(1, Hkv, (Hq // Hkv) * (j - i), D)
+        Kt = K.permute(0, 2, 3, 1).float()
+        logits = torch.matmul(qr.float(), Kt) * (1.0 / math.sqrt(D))  # [1, Hkv, rep*rows, C]
+        logits = logits.view(1, Hkv, Hq // Hkv, j - i, C).masked_fill(~mask[0, i:j][None, None, None], _NEG)
+        p = torch.softmax(logits, dim=-1).to(V.dtype).view(1, Hkv, -1, C)
+        o = torch.matmul(p, V.permute(0, 2, 1, 3)).view(Hkv, Hq // Hkv, j - i, D)
+        outs.append(o.permute(2, 0, 1, 3).reshape(j - i, Hq, D))
+    return torch.cat(outs, 0)[None]
+
+
+def attn_torch_sparse(q, cache, block_table, positions, groups, valid):
+    """Gather only the selected 512 groups + the open group per query row, then attend (O(budget)).
+
+    In the dense regime (context bucket <= 512 groups) the selection is the whole causal context, so this
+    is the dense path.
+    """
+    B, Tq, Hq, D = q.shape
+    C = block_table.shape[1] * BLOCK_SIZE
+    if C // RATIO <= TOPK_GROUPS:
+        return attn_torch_dense(q, cache, block_table, positions, groups, valid)
+    Hkv = cache["k"].shape[2]
+    rep = Hq // Hkv
+    ch = _row_chunk(Tq, SEL_WIDTH * Hkv * D * 2 * 2 + Hq * SEL_WIDTH * 4 * 3)
+    outs = []
+    for i in range(0, Tq, ch):
+        j = min(Tq, i + ch)
+        Kg = gather_selected(cache["k"], block_table, groups[:, i:j])  # [B, r, W, Hkv, D]
+        Vg = gather_selected(cache["v"], block_table, groups[:, i:j])
+        n = B * (j - i)
+        o = _sdpa_rows(
+            q[:, i:j].reshape(n, Hkv, rep, D),
+            Kg.reshape(n, SEL_WIDTH, Hkv, D),
+            Vg.reshape(n, SEL_WIDTH, Hkv, D),
+            valid[:, i:j].reshape(n, SEL_WIDTH),
+        )
+        outs.append(o.view(B, j - i, Hq, D))
+    return outs[0] if len(outs) == 1 else torch.cat(outs, 1)
+
+
+# ---- NKI kernels -------------------------------------------------------------------------------
+TKG_PAD = 256  # attention_tkg: s_prior per LNC program must be a multiple of 128
+
+try:  # device image only (the CPU env has no nki)
+    import nki
+    import nki.isa as nisa
+    import nki.language as nl
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    from nkilib.core.attention.attention_cte import attention_cte as _attention_cte
+    from nkilib.core.attention.attention_tkg import attention_tkg as _attention_tkg
+    from nkilib.core.attention.attention_tkg_utils import AttnTKGConfig
+    from nkilib.core.utils.allocator import create_auto_alloc_manager
+
+    def _qsa_attention_tkg(q_sb_in, k_act_in, v_act, k_prior, v_prior, mask):
+        """attention_tkg for flat (gathered) KV, d_head 256 (2 d-tiles).
+
+        q_sb_in [128, nd*Bf*H] (d-tile outermost), k_act_in [128, nd*Bf], v_act [Bf, 1, 1, d],
+        k_prior/v_prior [Bf, 1, S, d], mask [S, Bf, H, 1] uint8 -> out [Bf, H, d, 1]. The kernel
+        overwrites the LAST prior slot with the active token.
+        """
+        Bf = v_act.shape[0]
+        d = v_act.shape[3]
+        S = k_prior.shape[2]
+        nd = d // 128
+        H = q_sb_in.shape[1] // (nd * Bf)
+        out = nl.ndarray((Bf, H, d, 1), dtype=q_sb_in.dtype, buffer=nl.shared_hbm)
+        sbm = create_auto_alloc_manager()
+        sbm.open_scope(name="qsa_tkg")
+        q_sb = sbm.alloc_stack(q_sb_in.shape, dtype=q_sb_in.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=q_sb, src=q_sb_in)
+        k_sb = sbm.alloc_stack(k_act_in.shape, dtype=k_act_in.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=k_sb, src=k_act_in)
+        cfg = AttnTKGConfig(
+            bs=Bf, q_head=H, s_active=1, curr_sprior=S, full_sprior=S, d_head=d, block_len=0,
+            tp_k_prior=True, strided_mm1=False, use_pos_id=False, fuse_rope=False, qk_in_sb=True,
+            k_out_in_sb=False, out_in_sb=False,
+        )
+        _attention_tkg(
+            q=q_sb, k_active=k_sb, v_active=v_act, k_prior=k_prior, v_prior=v_prior, mask=mask,
+            out=out, cfg=cfg, sbm=sbm,
+        )
+        sbm.close_scope()
+        return out
+
+    _JIT_TKG = nki.jit()(_qsa_attention_tkg)
+    _JIT_CTE = nki.jit()(_attention_cte)
+    HAVE_NKI = True
+except ImportError:  # pragma: no cover
+    HAVE_NKI = False
+
+
+def _tkg_gathered_attention(q, k, v, valid):
+    """q [Bf, H, D] (unscaled), k/v [Bf, S, D] gathered context, valid [Bf, S] -> [Bf, H, D].
+
+    S must be a multiple of 256. The last slot is fed as the kernel's active token (masked by valid).
+    """
+    Bf, H, D = q.shape
+    S = k.shape[1]
+    nd = D // 128
+    qs = (q * (1.0 / math.sqrt(D))).to(q.dtype)
+    q_sb = qs.reshape(Bf * H, nd, 128).permute(2, 1, 0).reshape(128, nd * Bf * H).contiguous()
+    k_act = k[:, S - 1].reshape(Bf, nd, 128).permute(2, 1, 0).reshape(128, nd * Bf).contiguous()
+    v_act = v[:, S - 1].reshape(Bf, 1, 1, D).contiguous()
+    mask = valid.t()[:, :, None, None].expand(S, Bf, H, 1).to(torch.uint8).contiguous()
+    out = wrap_nki(_JIT_TKG)[2](
+        q_sb_in=q_sb, k_act_in=k_act, v_act=v_act,
+        k_prior=k.reshape(Bf, 1, S, D).contiguous(), v_prior=v.reshape(Bf, 1, S, D).contiguous(), mask=mask,
+    )
+    return out.reshape(Bf, H, D)
+
+
+def _cte_prefix_attention(q, k, v, k_prior, v_prior, prior_used_len):
+    """nkilib attention_cte (direct; the vllm wrapper caps head dim at 128, the kernel allows 512).
+
+    q [Hq, T, D], k/v [Hkv, T, D] (active chunk), k_prior/v_prior [Hkv, P, D], prior_used_len [1] int32.
+    Causal within the chunk, full prior up to prior_used_len. Returns [Hq, T, D].
+    """
+    D = q.shape[-1]
+    qs = (q * (1.0 / math.sqrt(D))).to(q.dtype)  # 1/16: exact in bf16
+    return wrap_nki(_JIT_CTE)[2](
+        q=qs, k=k, v=v, scale=1.0, causal_mask=True, k_prior=k_prior, v_prior=v_prior,
+        prior_used_len=prior_used_len, tp_q=True, tp_k=True, tp_out=False, cache_softmax=False,
+        softmax_dtype=torch.float32,
+    )
+
+
+def _pad_slots(x, S_to, dim):
+    S = x.shape[dim]
+    if S == S_to:
+        return x
+    pad = [0, 0] * (x.dim() - dim - 1) + [0, S_to - S]
+    return F.pad(x, pad)
+
+
+def attn_nki(q, cache, block_table, positions, groups, valid, k_new=None, v_new=None):
+    """NKI attention.
+
+    - prefill, dense regime (context bucket <= 512 groups): attention_cte with prefix caching
+      (prior = gathered context, prior_used_len = chunk start; active = this chunk's k/v).
+    - decode (any regime) and prefill sparse regime: attention_tkg per query row over the gathered
+      token set (dense regime: the whole context bucket; sparse regime: the 2052-slot selection padded to
+      2304), GQA folded as batch = rows x Hkv, q_head = 12 per KV head.
+    """
+    B, Tq, Hq, D = q.shape
+    Hkv = cache["k"].shape[2]
+    rep = Hq // Hkv
+    C = block_table.shape[1] * BLOCK_SIZE
+    dense = C // RATIO <= TOPK_GROUPS
+    if dense and Tq > 1:
+        assert B == 1 and k_new is not None
+        K = gather_context(cache["k"], block_table)[0].transpose(0, 1).contiguous()  # [Hkv, C, D]
+        V = gather_context(cache["v"], block_table)[0].transpose(0, 1).contiguous()
+        used = positions[0, :1].to(torch.int32)
+        o = _cte_prefix_attention(
+            q[0].transpose(0, 1).contiguous(), k_new.transpose(0, 1).contiguous(),
+            v_new.transpose(0, 1).contiguous(), K, V, used,
+        )
+        return o.transpose(0, 1)[None]
+    if dense:
+        K = gather_context(cache["k"], block_table)  # [B, C, Hkv, D]
+        V = gather_context(cache["v"], block_table)
+        S = -(-C // TKG_PAD) * TKG_PAD
+        m = _dense_mask(positions, groups, valid, C)[:, 0]  # [B, C]
+        Kf = _pad_slots(K.permute(0, 2, 1, 3), S, 2).reshape(B * Hkv, S, D)
+        Vf = _pad_slots(V.permute(0, 2, 1, 3), S, 2).reshape(B * Hkv, S, D)
+        mf = _pad_slots(m, S, 1)[:, None, :].expand(B, Hkv, S).reshape(B * Hkv, S)
+        o = _tkg_gathered_attention(q[:, 0].reshape(B * Hkv, rep, D), Kf, Vf, mf)
+        return o.reshape(B, 1, Hq, D)
+    S = -(-SEL_WIDTH // TKG_PAD) * TKG_PAD  # 2304
+    ch = _row_chunk(Tq, S * Hkv * D * 2 * 4)
+    outs = []
+    for i in range(0, Tq, ch):
+        j = min(Tq, i + ch)
+        n = B * (j - i)
+        Kg = gather_selected(cache["k"], block_table, groups[:, i:j]).reshape(n, SEL_WIDTH, Hkv, D)
+        Vg = gather_selected(cache["v"], block_table, groups[:, i:j]).reshape(n, SEL_WIDTH, Hkv, D)
+        Kf = _pad_slots(Kg.permute(0, 2, 1, 3), S, 2).reshape(n * Hkv, S, D)
+        Vf = _pad_slots(Vg.permute(0, 2, 1, 3), S, 2).reshape(n * Hkv, S, D)
+        mf = _pad_slots(valid[:, i:j].reshape(n, SEL_WIDTH), S, 1)[:, None, :].expand(n, Hkv, S)
+        o = _tkg_gathered_attention(q[:, i:j].reshape(n * Hkv, rep, D), Kf, Vf, mf.reshape(n * Hkv, S))
+        outs.append(o.reshape(B, j - i, Hq, D))
+    return outs[0] if len(outs) == 1 else torch.cat(outs, 1)
+
+
+ATTN_IMPLS = {"torch_dense": attn_torch_dense, "torch_sparse": attn_torch_sparse, "nki": attn_nki}
+
+
+def qsa_sparse_attention(q, cache, block_table, positions, groups, valid, impl="torch_sparse", **kw):
+    fn = ATTN_IMPLS[impl]
+    if impl == "nki":
+        return fn(q, cache, block_table, positions, groups, valid, **kw)
+    return fn(q, cache, block_table, positions, groups, valid)
+
+
+def qsa_output(attn, gate, o_w):
+    """o_proj(attn * sigmoid(gate)); attn/gate [N, Hq, D] -> [N, 2560] (per-rank partial sum at tp>1)."""
+    y = (attn.float() * torch.sigmoid(gate.float())).to(attn.dtype)
+    return F.linear(y.flatten(-2), o_w)
+
+
+# ----------------------------------------------------------------------------- whole mixer
+def qsa_prefill(x, w, cache, rope_tab, positions, seq_end, block_table, attn_impl="torch_sparse",
+                select_impl="nki", scores_impl="torch", debug=False):
+    """One request chunk. x [T, 2560]; positions [T] = start + arange(T) (padding rows continue);
+    seq_end [1] = start + n_real; block_table [MAXB] (context bucket C = MAXB*32 >= start + T).
+    Updates the cache in place; returns y [T, 2560] (row-parallel partial at tp>1)."""
+    T = x.shape[0]
+    pos = positions.view(1, T)
+    bt = block_table.view(1, -1)
+    cos, sin = rope_lookup(rope_tab, positions)
+    q, k, v, gate = qsa_project(x, w, cos, sin)
+    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    tvalid = pos < seq_end.view(1, 1)
+    slots = token_slots(bt, pos, tvalid)
+    cache_write(cache["k"], slots, k)
+    cache_write(cache["v"], slots, v)
+    cache_write(cache["raw"], slots, raw_k)
+    indexer_compress_write(cache, w, rope_tab, bt, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
+    comp_ctx = gather_context(cache["comp"], bt)  # [1, C/4, 128]
+    scores = SCORES_IMPLS[scores_impl](q_idx[None], comp_ctx)
+    groups, valid = SELECT_IMPLS[select_impl](scores, pos)
+    kw = {"k_new": k, "v_new": v} if attn_impl == "nki" else {}
+    attn = qsa_sparse_attention(q[None], cache, bt, pos, groups, valid, attn_impl, **kw)[0]
+    y = qsa_output(attn, gate, w["o_proj"])
+    if debug:
+        return _debug(y, q, k, v, gate, q_idx, raw_k, comp_ctx, scores, groups, valid, attn)
+    return y
+
+
+def qsa_decode(x, w, cache, rope_tab, positions, block_tables, attn_impl="torch_sparse",
+               select_impl="nki", scores_impl="torch", debug=False):
+    """B requests, one token each. x [B, 2560]; positions [B]; block_tables [B, MAXB].
+    Padding rows: block table all NULL, position 0. Returns y [B, 2560]."""
+    B = x.shape[0]
+    pos = positions.view(B, 1)
+    cos, sin = rope_lookup(rope_tab, positions)
+    q, k, v, gate = qsa_project(x, w, cos, sin)
+    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    slots = token_slots(block_tables, pos)
+    cache_write(cache["k"], slots, k)
+    cache_write(cache["v"], slots, v)
+    cache_write(cache["raw"], slots, raw_k)
+    g_first = ((positions.long() + 1) // RATIO - 1).clamp_min(0)
+    indexer_compress_write(cache, w, rope_tab, block_tables, g_first, 1, positions.long() + 1)
+    comp_ctx = gather_context(cache["comp"], block_tables)  # [B, C/4, 128]
+    scores = SCORES_IMPLS[scores_impl](q_idx[:, None], comp_ctx)
+    groups, valid = SELECT_IMPLS[select_impl](scores, pos)
+    attn = qsa_sparse_attention(q[:, None], cache, block_tables, pos, groups, valid, attn_impl)[:, 0]
+    y = qsa_output(attn, gate, w["o_proj"])
+    if debug:
+        return _debug(y, q, k, v, gate, q_idx, raw_k, comp_ctx, scores, groups, valid, attn)
+    return y
+
+
+# ---- two-region form ---------------------------------------------------------------------------
+# Measured (qsa.md): gathers whose index tensor or source pool is produced inside the same NEFF (in-graph
+# top-k indices, a pool written earlier in the graph) run 2.5-4x slower than the same gathers on graph
+# inputs. Splitting the mixer into front (project, cache write, compress, scores, select) and back
+# (attention, output) regions costs one launch (~0.07 ms) and removes that penalty for long contexts.
+def qsa_prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, select_impl="nki",
+                      scores_impl="torch"):
+    """-> q [T, Hq, D], gate, k_new, v_new [T, Hkv, D], groups [1, T, 513], valid [1, T, 2052]."""
+    T = x.shape[0]
+    pos = positions.view(1, T)
+    bt = block_table.view(1, -1)
+    cos, sin = rope_lookup(rope_tab, positions)
+    q, k, v, gate = qsa_project(x, w, cos, sin)
+    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    slots = token_slots(bt, pos, pos < seq_end.view(1, 1))
+    cache_write(cache["k"], slots, k)
+    cache_write(cache["v"], slots, v)
+    cache_write(cache["raw"], slots, raw_k)
+    indexer_compress_write(cache, w, rope_tab, bt, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
+    scores = SCORES_IMPLS[scores_impl](q_idx[None], gather_context(cache["comp"], bt))
+    groups, valid = SELECT_IMPLS[select_impl](scores, pos)
+    return q, gate, k, v, groups, valid
+
+
+def qsa_prefill_back(q, gate, k_new, v_new, groups, valid, cache, positions, block_table, o_w,
+                     attn_impl="torch_sparse"):
+    T = q.shape[0]
+    kw = {"k_new": k_new, "v_new": v_new} if attn_impl == "nki" else {}
+    attn = qsa_sparse_attention(q[None], cache, block_table.view(1, -1), positions.view(1, T), groups, valid,
+                                attn_impl, **kw)[0]
+    return qsa_output(attn, gate, o_w)
+
+
+def qsa_decode_front(x, w, cache, rope_tab, positions, block_tables, select_impl="nki", scores_impl="torch"):
+    B = x.shape[0]
+    pos = positions.view(B, 1)
+    cos, sin = rope_lookup(rope_tab, positions)
+    q, k, v, gate = qsa_project(x, w, cos, sin)
+    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    slots = token_slots(block_tables, pos)
+    cache_write(cache["k"], slots, k)
+    cache_write(cache["v"], slots, v)
+    cache_write(cache["raw"], slots, raw_k)
+    g_first = ((positions.long() + 1) // RATIO - 1).clamp_min(0)
+    indexer_compress_write(cache, w, rope_tab, block_tables, g_first, 1, positions.long() + 1)
+    scores = SCORES_IMPLS[scores_impl](q_idx[:, None], gather_context(cache["comp"], block_tables))
+    groups, valid = SELECT_IMPLS[select_impl](scores, pos)
+    return q, gate, groups, valid
+
+
+def qsa_decode_back(q, gate, groups, valid, cache, positions, block_tables, o_w, attn_impl="torch_sparse"):
+    B = q.shape[0]
+    attn = qsa_sparse_attention(q[:, None], cache, block_tables, positions.view(B, 1), groups, valid, attn_impl)
+    return qsa_output(attn[:, 0], gate, o_w)
+
+
+class QSAMixer2:
+    """Two compiled regions per phase (front, back). Call like qsa_prefill / qsa_decode."""
+
+    def __init__(self, phase: str, attn_impl: str = "torch_sparse", select_impl: str = "nki", compile_fn=None):
+        import functools
+
+        cf = compile_fn or (lambda f: f)
+        self.phase = phase
+        if phase == "prefill":
+            self.front = cf(functools.partial(qsa_prefill_front, select_impl=select_impl))
+            self.back = cf(functools.partial(qsa_prefill_back, attn_impl=attn_impl))
+        else:
+            self.front = cf(functools.partial(qsa_decode_front, select_impl=select_impl))
+            self.back = cf(functools.partial(qsa_decode_back, attn_impl=attn_impl))
+
+    def __call__(self, x, w, cache, rope_tab, positions, *rest):
+        if self.phase == "prefill":
+            seq_end, bt = rest
+            q, gate, k, v, groups, valid = self.front(x, w, cache, rope_tab, positions, seq_end, bt)
+            return self.back(q, gate, k, v, groups, valid, cache, positions, bt, w["o_proj"])
+        (bt,) = rest
+        q, gate, groups, valid = self.front(x, w, cache, rope_tab, positions, bt)
+        return self.back(q, gate, groups, valid, cache, positions, bt, w["o_proj"])
+
+
+def _debug(y, q, k, v, gate, q_idx, raw_k, comp_ctx, scores, groups, valid, attn):
+    return {"y": y, "q": q, "k": k, "v": v, "gate": gate, "q_idx": q_idx, "raw_k": raw_k, "comp_ctx": comp_ctx,
+            "scores": scores, "groups": groups, "valid": valid, "attn": attn}
+
+
+SCORES_IMPLS = {"torch": indexer_scores, "torch_bf16": indexer_scores_bf16}
+SELECT_IMPLS = {"torch": indexer_select, "nki": indexer_select_nki}
+
+IMPLS: dict[str, dict] = {
+    "qsa_project": {"torch": qsa_project},
+    "indexer_project": {"torch": indexer_project},
+    "indexer_compress": {"torch": indexer_compress},
+    "indexer_scores": SCORES_IMPLS,
+    "indexer_select": SELECT_IMPLS,
+    "qsa_sparse_attention": ATTN_IMPLS,
+    "qsa_output": {"torch": qsa_output},
+    "cache_write": {"torch": cache_write},
+    "qsa_prefill": {k: (lambda *a, _i=k, **kw: qsa_prefill(*a, attn_impl=_i, **kw)) for k in ATTN_IMPLS},
+    "qsa_decode": {k: (lambda *a, _i=k, **kw: qsa_decode(*a, attn_impl=_i, **kw)) for k in ATTN_IMPLS},
+}
+
+
+# ----------------------------------------------------------------------------- TP sharding
+def qsa_rank_layout(rank: int, size: int, pad_heads: bool = False) -> dict:
+    """Q heads and KV heads held by `rank` (global ids)."""
+    nh = NUM_HEADS
+    if NUM_HEADS % size:
+        if not pad_heads:
+            raise ValueError(f"24 Q heads do not divide tp={size}; use attention-DP or pad_heads=True")
+        per = -(-NUM_HEADS // size)
+        nh = per * size
+    per = nh // size
+    q_heads = [h for h in range(rank * per, (rank + 1) * per)]
+    real = [h for h in q_heads if h < NUM_HEADS]
+    group = NUM_HEADS // NUM_KV_HEADS
+    kv = sorted({h // group for h in real}) or [min((rank * per) // group, NUM_KV_HEADS - 1)]
+    return {"q_heads": q_heads, "real_q_heads": real, "kv_heads": kv}
+
+
+def shard_qsa_weights(weights: dict, rank: int, size: int, pad_heads: bool = False) -> dict:
+    """Split the attention heads; replicate the indexer and norms.
+
+    - q_proj [24*512, 2560]: rows of the rank's Q heads (each head = [q | gate], 512 rows).
+    - k_proj, v_proj [2*256, 2560]: rows of the KV head(s) used by the rank's Q heads (replicated for tp>2).
+    - o_proj [2560, 24*256]: columns of the rank's Q heads -> output is a partial sum; the caller
+      all-reduces (sum) over the tp group.
+    - q_norm, k_norm, idx_qk, idx_q_ln, idx_k_ln: replicated.
+    With pad_heads (tp=16): 32 heads, 2 per rank; padded heads have zero q_proj rows / o_proj columns.
+    The rank's padded heads still need a valid KV head (the last group's) to keep GQA shapes uniform.
+    """
+    lay = qsa_rank_layout(rank, size, pad_heads)
+    H = HEAD_DIM
+    qw = weights["q_proj"].view(NUM_HEADS, 2 * H, -1)
+    ow = weights["o_proj"].view(weights["o_proj"].shape[0], NUM_HEADS, H)
+    q_rows, o_cols = [], []
+    for h in lay["q_heads"]:
+        if h < NUM_HEADS:
+            q_rows.append(qw[h])
+            o_cols.append(ow[:, h])
+        else:
+            q_rows.append(torch.zeros_like(qw[0]))
+            o_cols.append(torch.zeros_like(ow[:, 0]))
+    kw = weights["k_proj"].view(NUM_KV_HEADS, H, -1)
+    vw = weights["v_proj"].view(NUM_KV_HEADS, H, -1)
+    kvs = lay["kv_heads"]
+    out = {
+        "q_proj": torch.cat(q_rows, 0).contiguous(),
+        "k_proj": torch.cat([kw[i] for i in kvs], 0).contiguous(),
+        "v_proj": torch.cat([vw[i] for i in kvs], 0).contiguous(),
+        "o_proj": torch.stack(o_cols, 1).reshape(ow.shape[0], -1).contiguous(),
+    }
+    for n in ("q_norm", "k_norm", "idx_qk", "idx_q_ln", "idx_k_ln"):
+        out[n] = weights[n]
+    return out
+
+
+# ----------------------------------------------------------------------------- prefill attention policy
+def prefill_attn_auto(context_tokens: int) -> str:
+    """Prefill attention impl for a context bucket of `context_tokens` (the engine's qsa_prefill_attn="auto").
+
+    nki (attention_cte) in the dense regime (C <= 2048); torch_dense (masked dense, reads the context once) for
+    2048 < C <= 8192; torch_sparse (per-row selected-slot gather) above. A static-shape decision only. Measurements:
+    qsa.md "Round 7" (rounds/round7/HANDOFF.md).
+    """
+    if context_tokens <= BUDGET:
+        return "nki"
+    if context_tokens <= 8192:
+        return "torch_dense"
+    return "torch_sparse"
+
+
+# ----------------------------------------------------------------------------- masked-dense prefill (round 8)
+# Appended at the end so that no earlier line moves (the persistent NEFF cache key embeds source line metadata).
+DENSE_ROW_CHUNK = 256  # attn_torch_dense prefill query rows per chunk (fp32 logits [Hq, 256, C]); qsa.md "Round 8"
+
+
+def _group_select_mask(idx, NG):
+    """idx [B, Tq, K] group ids in [0, NG] (NG = invalid slot) -> [B, Tq, NG] bool (group g is one of idx[b, t]).
+
+    Scatter-free and exact: one-hot(idx // 64) x one-hot(idx % 64) (bf16 0/1) contracted over the K slots counts
+    group g = h * 64 + l; count > 0 is exact for any accumulation order or output dtype. The sentinel NG counts
+    only into column NG, which is dropped, as the scatter's extra column was.
+    """
+    B, Tq = idx.shape[:2]
+    L = 64
+    H = (NG + L) // L
+    oh_hi = ((idx // L)[..., None] == torch.arange(H, device=idx.device)).to(torch.bfloat16)
+    oh_lo = ((idx % L)[..., None] == torch.arange(L, device=idx.device)).to(torch.bfloat16)
+    counts = torch.einsum("btkh,btkl->bthl", oh_hi, oh_lo)
+    return counts.reshape(B, Tq, H * L)[..., :NG] > 0

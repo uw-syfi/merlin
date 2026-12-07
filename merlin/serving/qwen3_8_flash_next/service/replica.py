@@ -1,0 +1,213 @@
+"""Inside one engine rank: warmup/readiness sequence, the leader's record broadcast, and the serving loop.
+
+Shared by the production rank target (rank.py) and the test harness; the engine object is passed in.
+torch is imported lazily (it is already loaded by seed `launch._worker` before any of this runs).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import lifecycle
+from .profiles import PROFILES, WORLD
+from .protocol import join_records, parse_records
+from .scheduler import Scheduler
+
+IDLE_WAIT_S = 0.005  # leader's inbox wait when the replica has no request at all
+
+
+@dataclass(frozen=True)
+class RankSpec:
+    """Everything a rank process needs (pickled into the spawn child)."""
+    replica: int
+    rank: int
+    index: int              # slot in the shared phase array (replica * ranks + rank)
+    ranks: int              # ranks per replica (32 in production)
+    cores: tuple            # logical core of every rank of this replica
+    gloo_port: int
+    comm_port: int          # NEURON_RT_ROOT_COMM_ID port of this replica
+    profile: str
+    log_dir: str            # LOG_DIR/service
+    timeline: bool
+    supervisor_pid: int
+    phases: Any             # shared int array, one slot per rank
+    inbox: Any = None       # leader only: frontend -> leader records
+    outbox: Any = None      # leader only: leader -> frontend events
+    options: Any = None     # options of a programmatic (test harness) rank target; unused in production
+
+
+def set_phase(spec: RankSpec, phase: int) -> None:
+    spec.phases[spec.index] = phase
+
+
+def rank_logger(spec: RankSpec):
+    t0 = time.time()
+    tag = f"k{spec.replica} r{spec.rank}"
+
+    def log(*a):
+        print(f"[{time.time() - t0:7.1f}s {tag}]", *a, flush=True, file=sys.stdout)
+
+    return log
+
+
+class RecordExchange:
+    """Leader drains its inbox and broadcasts the ordered records over the replica's gloo world with explicit CPU
+    tensors (like seed `broadcast_now`): one 1-element header broadcast per step, plus one payload broadcast only
+    when records exist. Every rank, the leader included, parses the identical payload bytes."""
+
+    def __init__(self, leader: bool, inbox=None, idle_wait: float = IDLE_WAIT_S):
+        import torch
+        import torch.distributed as dist
+
+        self.torch, self.dist = torch, dist
+        self.leader, self.inbox, self.idle_wait = leader, inbox, idle_wait
+        self.header = torch.zeros(1, dtype=torch.int64, device="cpu")
+
+    def _drain(self, may_wait: bool) -> list:
+        raws, get = [], self.inbox.get_nowait
+        try:
+            while True:
+                raws.append(get())
+        except queue.Empty:
+            pass
+        if raws or not may_wait:
+            return raws
+        try:  # nothing to run: wait a few ms for the next request (returns as soon as one arrives)
+            raws.append(self.inbox.get(timeout=self.idle_wait))
+        except queue.Empty:
+            return raws
+        try:
+            while True:
+                raws.append(get())
+        except queue.Empty:
+            pass
+        return raws
+
+    def exchange(self, idle: bool) -> list:
+        torch, dist = self.torch, self.dist
+        payload = b""
+        if self.leader:
+            raws = self._drain(idle)
+            payload = join_records(raws) if raws else b""
+            self.header[0] = len(payload)
+        dist.broadcast(self.header, 0)
+        n = int(self.header[0])
+        if n == 0:
+            return []
+        if self.leader:
+            buf = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+        else:
+            buf = torch.empty(n, dtype=torch.uint8, device="cpu")
+        dist.broadcast(buf, 0)
+        return parse_records(payload if self.leader else buf.numpy().tobytes())
+
+
+class Timeline:
+    """Opt-in (--timeline) per-step rows in the seed serve.py format, written by the leader."""
+
+    def __init__(self, path: Path, header: dict):
+        self.f = open(path, "a", buffering=1)
+        self.f.write(json.dumps(header) + "\n")
+        self.t0 = time.perf_counter()
+        self.n = 0
+
+    def step(self, ts: float, t_x: float, n_records: int, info, sched: Scheduler) -> None:
+        fw = info.forwards or []
+        n_dec, n_pre, L = info.n_dec, info.n_pre, sched.L
+        row = dict(
+            type="step", step=self.n, t_start_s=ts - self.t0, t_end_s=info.t_end - self.t0,
+            wall_ms=(info.t_end - ts) * 1e3, exec_ms=(info.t_end - info.t_exec) * 1e3,
+            sched_ms=(info.t_exec - ts) * 1e3, exchange_ms=(t_x - ts) * 1e3,
+            kind=("mixed" if any(n_dec) and any(n_pre) else "decode" if any(n_dec) else "prefill"),
+            decode_reqs=n_dec, prefill_tokens=n_pre, decode_rows=sum(n_dec) * L,
+            real_tokens=sum(n_dec) * L + sum(n_pre),
+            decode_B=next((f["B"] for f in fw if f["phase"] == "decode"), 0), L=L,
+            prefill_T=next((f["T"] for f in fw if f["phase"] == "prefill"), 0),
+            C=max((f.get("C", 0) for f in fw), default=0),
+            padded_tokens=sched.G * sum(f["rows"] for f in fw if f["phase"] in ("decode", "prefill")),
+            emitted=info.emitted, running=[len(r) for r in sched.running], waiting=len(sched.waiting),
+            launches=info.launches, forwards=fw, profiled=False, records=n_records, admitted=info.admitted,
+            cancelled=info.cancelled, finished=info.finished, unix=time.time())
+        self.f.write(json.dumps(row) + "\n")
+        self.n += 1
+
+
+def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready=None) -> None:
+    """Warm the seed shape grid, load the slot-reset region for every DP group, pass the startup barrier, report
+    readiness (leader) and serve forever. The caller constructed exactly one engine for this rank."""
+    profile = PROFILES[spec.profile]
+    set_phase(spec, lifecycle.PHASE_WARMUP)
+    t_w = time.time()
+    shapes = profile.warmup_shapes(block)
+    failed = []
+
+    def warm_log(*a):
+        msg = " ".join(str(x) for x in a)
+        if " FAILED (" in msg:
+            failed.append(msg)
+        log(msg)
+
+    eng.warmup(shapes, log=warm_log)
+    if failed:
+        raise RuntimeError(f"{len(failed)} warmup shape(s) failed: {failed[:3]}")
+    set_phase(spec, lifecycle.PHASE_RESET)
+    # new_request zeroes the slots of its own group with a compiled reset region: load it now (once per DP group on
+    # every rank, so the replicated allocators stay identical and are restored before the first live request).
+    for g in range(eng.n_groups):
+        eng.release(eng.new_request(group=g, rid=-1 - g))
+    barrier()
+    warm_s = time.time() - t_w
+    set_phase(spec, lifecycle.PHASE_READY)
+    log(f"warm-up {warm_s:.0f}s ({len(shapes)} shapes); replica ready")
+    ready = dict(config=ecfg.to_dict(), n_groups=eng.n_groups, warmup_s=warm_s,
+                 shapes=[list(s) for s in shapes], weight_bytes=eng.weight_bytes,
+                 pool_bytes=eng.pool_bytes, pid=os.getpid(),
+                 visible_cores=os.environ.get("NEURON_RT_VISIBLE_CORES"),
+                 root_comm_id=os.environ.get("NEURON_RT_ROOT_COMM_ID"),
+                 exec_barrier_disabled=os.environ.get("NEURON_RT_DISABLE_EXECUTION_BARRIER") == "1")
+    ready.update(extra_ready or {})
+    serve_replica(eng, ecfg, spec, block=block, ready=ready)
+
+
+def serve_replica(eng, ecfg, spec: RankSpec, *, block: int, ready: dict) -> None:
+    profile = PROFILES[spec.profile]
+    leader = spec.rank == 0
+    emit = None
+    if leader:
+        put = spec.outbox.put  # unbounded multiprocessing queue: never blocks the step loop
+
+        def emit(kind, items, t):
+            put((kind, items, t))
+
+    sched = Scheduler(eng, ecfg, block=block, emit=emit, trace=leader and spec.timeline,
+                      **profile.scheduler_knobs())
+    exch = RecordExchange(leader, spec.inbox if leader else None)
+    timeline = None
+    if leader and spec.timeline:
+        header = dict(type="header", name=f"service_{spec.profile}_r{spec.replica}", replica=spec.replica)
+        header.update(profile.config_json())
+        header.update(world=WORLD, dp_mode=profile.dp_mode, moe_a2a_cf=profile.moe_a2a_cf,
+                      region_granularity=profile.granularity, max_num_seqs_per_group=sched.max_seqs,
+                      min_chunk=profile.min_chunk, kv_block=block,
+                      step_structure="decode forward (+MTP) then prefill forward (+MTP)",
+                      warmup_s=ready.get("warmup_s"), impls=dict(ecfg.impls),
+                      exec_barrier=os.environ.get("NEURON_RT_DISABLE_EXECUTION_BARRIER") != "1",
+                      start_unix=time.time())
+        timeline = Timeline(Path(spec.log_dir) / f"timeline_r{spec.replica}.jsonl", header)
+    if leader:
+        spec.outbox.put(("ready", ready, time.time()))
+    set_phase(spec, lifecycle.PHASE_SERVING)
+    while True:
+        ts = time.perf_counter()
+        records = exch.exchange(sched.idle())
+        t_x = time.perf_counter()
+        info = sched.step(records)
+        if info is not None and timeline is not None:
+            timeline.step(ts, t_x, len(records), info, sched)
