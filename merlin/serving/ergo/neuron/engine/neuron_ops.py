@@ -687,7 +687,10 @@ class NeuronOps:
             self._nki_L[i] = {k: (v.to(self.dev) if isinstance(v, torch.Tensor) else v) for k, v in Lk.items()}
 
     LAG = 24  # NRT queues at most 63 executions per core: wait on a fresh output at least LAG launches back
-    QMAX = 56  # hard bound on queued launches when no fresh output is old enough (below NRT's 63)
+    # Queued launch output bytes (including rewritten buffers) above which the throttle waits too (j605: with only
+    # the LAG count, 24 queued nki2 prefill launches held ~0.75-1.4 GiB of region buffers alive and OOMed C32 warm-up
+    # at 3600 pages). Decode (~1 MB) keeps full LAG; prefill steps keep the old throttle via `_pre_step`.
+    TIMED_MAX_MB = 128.0
 
     def _fresh(self, o) -> bool:
         """True if `o` is a fresh tensor, not the persistent `self.a_out` buffer rewritten in place by attention
@@ -708,20 +711,39 @@ class NeuronOps:
         if not self.profile:
             out = fn(*a, **k)
             o = out[0] if isinstance(out, (tuple, list)) else out
+            if self.__dict__.get("_pre_step"):
+                # Prefill steps keep the old throttle (~1 execution in flight): queued nki2 prefill executions hold
+                # their region buffers beyond their outputs, OOMing C32 warm-up at 3600 pages (j605 / j610 / j614).
+                q0 = self.__dict__.setdefault("_inflight_old", [])
+                q0.append(o)
+                if len(q0) > self.LAG:
+                    q0.pop(0).reshape(-1)[:1].cpu()
+                return out
+            self.__dict__.pop("_inflight_old", None)  # decode step: release prefill queue references
             q = self.__dict__.setdefault("_inflight", [])
             n = self.__dict__["_nlaunch"] = self.__dict__.get("_nlaunch", 0) + 1
-            if self._fresh(o):
-                q.append((n, o))
-            w = None
-            while q and n - q[0][0] >= self.LAG:  # newest fresh output at least LAG launches back
-                w = q.pop(0)
+            nb = sum(t.numel() * t.element_size() for t in (out if isinstance(out, (tuple, list)) else (out,))
+                     if hasattr(t, "numel") and hasattr(t, "element_size"))
+            q.append((n, o if self._fresh(o) else None, nb))  # every launch; wait target only if fresh
+            qb = self.__dict__.get("_qbytes", 0) + nb
+            cap = self.TIMED_MAX_MB * 2 ** 20
+            w, tail_alias = None, False
+            while q and (n - q[0][0] >= self.LAG or (cap > 0 and qb > cap)):
+                e = q.pop(0)
+                qb -= e[2]
+                w, tail_alias = (e, False) if e[1] is not None else (w, True)
+            if tail_alias:  # newest popped launch has no fresh output: next fresh one covers it (in order), else drain
+                while q and q[0][1] is None:
+                    qb -= q.pop(0)[2]
+                if q:
+                    w = q.pop(0)
+                    qb -= w[2]
+                else:
+                    w, qb = (n, o, 0), 0
             if w is not None:
                 w[1].reshape(-1)[:1].cpu()
                 self.__dict__["_nwaited"] = w[0]
-            elif n - self.__dict__.get("_nwaited", 0) >= self.QMAX:  # no fresh output old enough: drain once
-                (q.pop(-1)[1] if q else o).reshape(-1)[:1].cpu()
-                q.clear()
-                self.__dict__["_nwaited"] = n
+            self.__dict__["_qbytes"] = qb
             return out
         t0 = time.perf_counter()
         out = fn(*a, **k)
@@ -1061,6 +1083,7 @@ class NeuronOps:
         if step.batch.spec and ahead is None:  # dspark (docs/perf/dspark.md): verify-block local slots, captures
             self._spec_begin(step, launches, gdec, scratch_l)
         self.launches = launches  # host index tensors (engine2: shipped once per step, see _dev_launches / block)
+        self.__dict__["_pre_step"] = any(ln["Tq"] > 1 for ln in launches)  # (_timed: prefill steps keep old throttle)
         rm = torch.zeros(R, 1)
         rm[:sum(s.n for s in seqs)] = 1.0
         self._rm_host, self._step_now = rm, step

@@ -132,10 +132,10 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
             x, a, n, None, None, gate, rmask, kernel_router=False, top_k=top_k, scaling=scaling, gath=gath
         )
     T, Hd = h.shape
-    t = moe.prefill_tables_dev(ids, w8, None, None, None, L["local"], 0, 1, W, 0, det=True)
+    t = moe.prefill_tables_det_balanced(ids, w8, L["local"], W)
     planes = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], t["item_e"], t["item_src"], t["n_items"],
-        dn_qb=bool(L.get("lr")), slot_w=t["slot_w"], planes_bf16=True, x_exact=True,
+        dn_qb=bool(L.get("lr")), slot_w=t["slot_w"], planes_bf16=True, x_exact=True, fepi=True,
     )
     pv = planes.view(-1, T + 1, Hd)
     routed = pv[0, :T].float() + pv[1, :T].float()

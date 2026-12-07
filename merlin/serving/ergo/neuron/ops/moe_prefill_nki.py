@@ -25,7 +25,8 @@ def moe_ep_prefill(
     dn_qb: bool = False,
     slot_w=None,
     planes_bf16: bool = True,
-    x_exact: bool = True,
+    x_exact: bool = False,
+    fepi: bool = True,
 ):
     """Dense-combine EP prefill kernel.
 
@@ -33,6 +34,8 @@ def moe_ep_prefill(
         z = x @ up[e]; h = bf16(relu(z)**2 * up_scale**2)
         y = h @ down[e]; o = bf16(rmsnorm(y * ds[e]) * nw[e])
     and scatter-adds `slot_w * o` into program p's per-token plane (`planes [nprog * (T + 1), H]`).
+    `fepi=True` (default): precomputes per-expert hi+lo norm weights once into per-program HBM scratch and
+    DMA-broadcasts `ds`/`nw` over partitions per item (bitwise equal to `fepi=False`).
     """
     T1, H = x_all.shape
     W, Tb = item_src.shape
@@ -94,13 +97,34 @@ def moe_ep_prefill(
     rstd = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
     ones = nl.ndarray((1, P), dtype=bf16, buffer=nl.sbuf)
     nisa.memset(dst=ones, value=1.0)
-    dsr = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
-    nwr = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
-    ds_b = nl.ndarray((1, H), dtype=bf16, buffer=nl.sbuf)
-    nw_hi = nl.ndarray((1, H), dtype=bf16, buffer=nl.sbuf)
-    nw_lof = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
-    nw_lo = nl.ndarray((1, H), dtype=bf16, buffer=nl.sbuf)
-    nw_hif = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
+    if fepi:
+        assert H % P == 0, H
+        HC = H // P
+        # Precompute per-expert hi+lo norm weight sum once (partition-parallel, per-program HBM scratch).
+        nws = nl.ndarray((nprog * E_L, H), dtype=f32, buffer=nl.shared_hbm)
+        nwp = nl.ndarray((P, E_L, HC), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=nwp, src=nw.ap(pattern=[[HC, P], [H, E_L], [1, HC]], offset=0))
+        nhb = nl.ndarray((P, E_L, HC), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=nhb, src=nwp)
+        nhf = nl.ndarray((P, E_L, HC), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=nhf, src=nhb)
+        nlf = nl.ndarray((P, E_L, HC), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=nlf, data1=nwp, data2=nhf, op=nl.subtract)
+        nlb = nl.ndarray((P, E_L, HC), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=nlb, src=nlf)
+        nisa.tensor_copy(dst=nlf, src=nlb)
+        nisa.tensor_tensor(dst=nhf, data1=nhf, data2=nlf, op=nl.add)
+        nisa.dma_copy(dst=nws.ap(pattern=[[HC, P], [H, E_L], [1, HC]], offset=p * E_L * H), src=nhf)
+        ds_t = nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf)
+        nw_t = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
+    else:
+        dsr = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
+        nwr = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
+        ds_b = nl.ndarray((1, H), dtype=bf16, buffer=nl.sbuf)
+        nw_hi = nl.ndarray((1, H), dtype=bf16, buffer=nl.sbuf)
+        nw_lof = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
+        nw_lo = nl.ndarray((1, H), dtype=bf16, buffer=nl.sbuf)
+        nw_hif = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
     ring = dict(up=0, dn=0, q=0)
 
     def wdma(dst, src_flat, offset, pattern):
@@ -139,18 +163,32 @@ def moe_ep_prefill(
                 dge_mode=hw,
                 engine=nisa.engine.scalar,
             )
-        nisa.dma_copy(
-            dst=dsr,
-            src=ds.ap(pattern=[[H, 1], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
-            dge_mode=hw,
-            engine=nisa.engine.sync,
-        )
-        nisa.dma_copy(
-            dst=nwr,
-            src=nw.ap(pattern=[[H, 1], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
-            dge_mode=hw,
-            engine=nisa.engine.scalar,
-        )
+        if fepi:
+            nisa.dma_copy(
+                dst=ds_t,
+                src=ds.ap(pattern=[[0, P], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
+                dge_mode=hw,
+                engine=nisa.engine.sync,
+            )
+            nisa.dma_copy(
+                dst=nw_t,
+                src=nws.ap(pattern=[[0, P], [1, H]], offset=p * E_L * H, scalar_offset=eid, indirect_dim=0),
+                dge_mode=hw,
+                engine=nisa.engine.scalar,
+            )
+        else:
+            nisa.dma_copy(
+                dst=dsr,
+                src=ds.ap(pattern=[[H, 1], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
+                dge_mode=hw,
+                engine=nisa.engine.sync,
+            )
+            nisa.dma_copy(
+                dst=nwr,
+                src=nw.ap(pattern=[[H, 1], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
+                dge_mode=hw,
+                engine=nisa.engine.scalar,
+            )
         if dense:
             nisa.tensor_copy(dst=src_f, src=src_i)
             nisa.tensor_scalar(dst=vld, data=src_f, op0=nl.less, operand0=float(T))
@@ -178,11 +216,12 @@ def moe_ep_prefill(
                     engine=nisa.engine.tensor,
                 )
             nisa.tensor_copy(dst=xT[:, k0 : k0 + 8, :], src=ps_t.reshape((P, 8, P)), engine=nisa.engine.vector)
-        nisa.tensor_copy(dst=ds_b, src=dsr)
-        nisa.tensor_copy(dst=nw_hi, src=nwr)
-        nisa.tensor_copy(dst=nw_hif, src=nw_hi)
-        nisa.tensor_tensor(dst=nw_lof, data1=nwr, data2=nw_hif, op=nl.subtract)
-        nisa.tensor_copy(dst=nw_lo, src=nw_lof)
+        if not fepi:
+            nisa.tensor_copy(dst=ds_b, src=dsr)
+            nisa.tensor_copy(dst=nw_hi, src=nwr)
+            nisa.tensor_copy(dst=nw_hif, src=nw_hi)
+            nisa.tensor_tensor(dst=nw_lof, data1=nwr, data2=nw_hif, op=nl.subtract)
+            nisa.tensor_copy(dst=nw_lo, src=nw_lof)
         for hh in range(NH):
             ps_u = [nl.ndarray((P, UW), dtype=f32, buffer=nl.psum) for _ in range(NCU)]
             for gg in range(KB // nk):
@@ -238,6 +277,12 @@ def moe_ep_prefill(
                     )
             for c in range(HQ // CW):
                 col = q * HQ + c * CW
+                if fepi:
+                    nisa.tensor_tensor(
+                        dst=y_sb[:, col : col + CW], data1=ps_y[c], data2=ds_t[:, col : col + CW],
+                        op=nl.multiply, engine=nisa.engine.vector,
+                    )
+                    continue
                 ps_b = nl.ndarray((P, CW), dtype=f32, buffer=nl.psum)
                 nisa.nc_matmul(dst=ps_b, stationary=ones, moving=ds_b[:, col : col + CW], accumulate=False)
                 yc = nl.ndarray((P, CW), dtype=f32, buffer=nl.sbuf)
@@ -248,7 +293,11 @@ def moe_ep_prefill(
         nisa.activation_reduce(dst=o_sb, op=nl.square, data=y_sb, reduce_op=nl.add, reduce_res=ss)
         nisa.tensor_scalar(dst=rstd, data=ss, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=EPS)
         nisa.activation(dst=rstd, op=nl.rsqrt, data=rstd)
-        for c in range(H // CW):
+        if fepi:
+            nisa.scalar_tensor_tensor(
+                dst=o_sb, data=y_sb, op0=nl.multiply, operand0=rstd, op1=nl.multiply, operand1=nw_t,
+            )
+        for c in range(0 if fepi else H // CW):
             col = c * CW
             ps_n = nl.ndarray((P, CW), dtype=f32, buffer=nl.psum)
             nisa.nc_matmul(dst=ps_n, stationary=ones, moving=nw_hi[:, col : col + CW], accumulate=False)
