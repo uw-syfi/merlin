@@ -686,15 +686,42 @@ class NeuronOps:
             Lk["local_rep"] = Lk["local"].float().view(1, -1).repeat(128, 1).contiguous()
             self._nki_L[i] = {k: (v.to(self.dev) if isinstance(v, torch.Tensor) else v) for k, v in Lk.items()}
 
-    LAG = 24  # NRT queues at most 63 executions per core: wait on the output LAG launches back
+    LAG = 24  # NRT queues at most 63 executions per core: wait on a fresh output at least LAG launches back
+    QMAX = 56  # hard bound on queued launches when no fresh output is old enough (below NRT's 63)
+
+    def _fresh(self, o) -> bool:
+        """True if `o` is a fresh tensor, not the persistent `self.a_out` buffer rewritten in place by attention
+        regions. Reading back a rewritten buffer waits for its LATEST writer, draining the entire NRT queue."""
+        a_ = getattr(self, "a_out", None)
+        if a_ is None:
+            return True
+        if o is a_:
+            return False
+        if not isinstance(o, torch.Tensor) or not isinstance(a_, torch.Tensor):
+            return True
+        try:
+            return o.untyped_storage().data_ptr() != a_.untyped_storage().data_ptr()
+        except Exception:  # noqa: BLE001
+            return True
 
     def _timed(self, name, fn, *a, **k):
         if not self.profile:
             out = fn(*a, **k)
+            o = out[0] if isinstance(out, (tuple, list)) else out
             q = self.__dict__.setdefault("_inflight", [])
-            q.append(out[0] if isinstance(out, (tuple, list)) else out)
-            if len(q) > self.LAG:
-                q.pop(0).reshape(-1)[:1].cpu()
+            n = self.__dict__["_nlaunch"] = self.__dict__.get("_nlaunch", 0) + 1
+            if self._fresh(o):
+                q.append((n, o))
+            w = None
+            while q and n - q[0][0] >= self.LAG:  # newest fresh output at least LAG launches back
+                w = q.pop(0)
+            if w is not None:
+                w[1].reshape(-1)[:1].cpu()
+                self.__dict__["_nwaited"] = w[0]
+            elif n - self.__dict__.get("_nwaited", 0) >= self.QMAX:  # no fresh output old enough: drain once
+                (q.pop(-1)[1] if q else o).reshape(-1)[:1].cpu()
+                q.clear()
+                self.__dict__["_nwaited"] = n
             return out
         t0 = time.perf_counter()
         out = fn(*a, **k)

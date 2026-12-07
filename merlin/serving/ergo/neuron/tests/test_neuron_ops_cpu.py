@@ -105,3 +105,38 @@ def test_gate_precompute_engine_bit_equal(monkeypatch):
             steps += 1
         sched.complete(b, t0)
     assert steps >= 3
+
+
+def test_timed_throttle_waits_on_fresh_outputs_only():
+    """NeuronOps._timed never reads back self.a_out (rewritten in place by attention regions); waits on the newest
+    fresh output >= LAG launches back, and drains once if no fresh output is old enough within QMAX."""
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+
+    waits = []
+
+    class T:
+        def __init__(self, n):
+            self.n = n
+
+        def reshape(self, *a):
+            return self
+
+        def __getitem__(self, k):
+            return self
+
+        def cpu(self):
+            waits.append(self.n)
+
+    ops = object.__new__(NeuronOps)
+    ops.profile, ops.LAG, ops.QMAX = False, 4, 9
+    ops.a_out = T("a_out")
+    for i in range(1, 21):  # attention (a_out), then MoE (fresh), per layer
+        ops._timed("attn", lambda: ops.a_out)
+        ops._timed("moe", lambda i=i: T(f"x{i}"))
+    assert "a_out" not in waits and waits, waits
+    assert waits[0] == "x1" and len(set(waits)) == len(waits)
+    assert ops._nlaunch - ops._nwaited <= ops.LAG + 1
+    waits.clear()
+    for _ in range(12):  # only rewritten buffers: last fresh outputs age out, then one drain at QMAX
+        ops._timed("attn", lambda: ops.a_out)
+    assert waits == ["x19", "x20", "a_out"], waits
