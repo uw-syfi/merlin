@@ -77,17 +77,19 @@ PROFILES: dict[str, Profile] = {
     "BRINGUP4": Profile("BRINGUP4", runner="neuron", layout="bringup4", max_context=8192, global_pages=64,
                         local_pages=64, max_seqs=4, prefill_chunk=1024, max_decode_rows=8, reasoning_parser=False),
     # Throughput profile (concurrency 32): FP8 global KV with 256k gated split, host KV tier,
-    # NKI decode/prefill MoE, fused local decode attention, capacity-aware SP scheduler.
+    # NKI decode/prefill MoE, fused local decode attention, capacity-aware SP scheduler, and
+    # batched DSPARK speculative decoding (dspark_n=3, dspark_batch=1, FP8 draft rings, 3600 pages).
+    # Plain decode is one override away: ERGO_PROFILE_OVERRIDES=dspark_n=0 (3900 pages, base scheduler).
     "C32": Profile("C32", runner="neuron", layout="v1cpsg8-c32", bench_concurrency=32, max_context=1048576,
                    global_pages=3900, local_pages=128, host_pages=24576, max_seqs=8, prefill_chunk=1024,
                    max_decode_rows=8, sp_prefill=True, prefill_seqs_per_group=1,
                    sp_oldest=True, admit_skip_s=600.0, admit_hit_first=True, admit_dedup=True, decode_target_ms=600.0,
-                   sp_resume_min=6144,
+                   sp_resume_min=6144, dspark_n=3, dspark_batch=1,
                    engine_options="block=1;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
                                   "block_prefill=1;local_attn=fused",
                    env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,64,256,1024",
                    dspark_batch_env="ERGO_DECODE_ROWS=8,16,32,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
-                                    "ERGO_MOE_DECODE_MAX_ROWS=32;ERGO_CP_SHARED_S=4",
+                                    "ERGO_MOE_DECODE_MAX_ROWS=32;ERGO_CP_SHARED_S=4;ERGO_DSPARK_RING8=1",
                    dspark_batch_global_pages=3600),
     # Latency profile (concurrency 1): BF16 CP4 global KV, 16-layer decode blocks, fused local attention,
     # step pipelining, and pipelined DSPARK speculative decoding (n=3, 32k window).

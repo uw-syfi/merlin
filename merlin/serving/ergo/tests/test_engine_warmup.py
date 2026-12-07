@@ -198,3 +198,19 @@ def test_past_gate_prefill_tails_use_the_warmed_chunk_graphs():
     for n, cx in ((55, 645047), (172, 684076), (346, 454970)):
         assert parts(n, cx) == parts(1024, cx), (n, cx)
     assert parts(55, 100000) != parts(1024, 100000)
+
+
+def test_headroom_probe_picks_largest_transients():
+    """The warm-up headroom probe builds SP prefill, plain prefill, and max-row decode at the plan's longest context
+    plus the largest DSPARK case, and is skipped on CPU engines."""
+    cs = [WU.case("decode", 1, 1, 8192), WU.case("decode", 8, 1, 4096), WU.case("decode", 8, 1, 131072),
+          WU.case("prefill", 1, 1024, 4096), WU.case("prefill", 1, 512, 524288), WU.case("sp_prefill", 1, 1024, 266240),
+          WU.case("sp_prefill", 1, 1024, 393216), dict(kind="spec_verify", B=1, n=1, ctx=4096, label="v",
+                                                         plain=dict(kind="decode", B=4, n=1, ctx=4096))]
+    got = [c["label"] for c in WU._probe_cases(cs)]
+    assert got == ["sp_prefill-B1-n1024-ctx524288", "prefill-B1-n1024-ctx524288", "decode-B8-n1-ctx524288", "v"], got
+
+    class E:
+        class ops:
+            dev = "cpu"
+    assert WU.headroom_probe(E, cs, 2, 40, 24, 2) == {"skipped": True}

@@ -369,6 +369,86 @@ def reset_kv(ops) -> str:
         return "copy_zeros"
 
 
+def _probe_cases(cases: list[dict]) -> list[dict]:
+    """The headroom probe's cases built at the plan's longest context: an SP step of the plan's largest prefill chunk,
+    a plain prefill chunk, decode at the plan's most rows, and the dspark case with the most rows (its plain shape).
+    The warm-up already compiled every region these run (shape parts), so they add no NEFFs."""
+    pre = [c for c in cases if c.get("kind") in ("prefill", "sp_prefill")]
+    dec = [c for c in cases if c.get("kind") == "decode"]
+    out = []
+    if pre:
+        n = max(int(c["n"]) for c in pre)
+        cx = max(int(c["ctx"]) for c in pre)
+        if any(c.get("kind") == "sp_prefill" for c in pre):
+            out.append(case("sp_prefill", 1, n, cx))
+        out.append(case("prefill", 1, n, cx))
+        if dec:
+            out.append(case("decode", max(int(c["B"]) for c in dec), 1, cx))
+    elif dec:
+        out.append(max(dec, key=lambda c: (int(c["B"]), int(c["ctx"]))))
+    spec = [c for c in cases if c.get("kind", "").startswith("spec")]
+    if spec:
+        def size(c):
+            q = c.get("plain") or c
+            return (int(q.get("B", 1) or 1) * int(q.get("n", 1) or 1), int(c.get("ctx", 0) or 0))
+        out.append(max(spec, key=size))
+    return out
+
+
+def headroom_probe(engine, cases: list[dict], groups: int, global_pages: int, local_pages: int, cp: int, log=print,
+                   margin_gib: float | None = None) -> dict:
+    """Warm-up headroom probe (fail-fast floor for over-full plans): with every graph loaded, hold a margin buffer
+    (ERGO_WARMUP_HEADROOM_GIB, default 0.3 GiB; 0 = off) on device and re-run the largest-transient cases plus batched
+    KV staging. Allocation failure fails warm-up loudly instead of OOMing mid-serving. Skipped on CPU engines."""
+    import logging
+    import sys
+
+    import torch
+
+    ops = engine.ops
+    m = float(os.environ.get("ERGO_WARMUP_HEADROOM_GIB", "0.3")) if margin_gib is None else margin_gib
+    if m <= 0 or str(getattr(ops, "dev", "cpu")) == "cpu":
+        return dict(skipped=True)
+    picks = _probe_cases(cases)
+
+    def mem():
+        try:
+            from .bringup import hbm
+            core = int(os.environ.get("NEURON_RT_VISIBLE_CORES", "0").split(",")[0].split("-")[0])
+            h = hbm(core)
+            return {k: round(v / 2**30, 3) for k, v in h.items() if k in ("tensors", "model_code", "dma_rings",
+                                                                          "model_shared_scratchpad", "present")}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    before = mem()
+    t = time.perf_counter()
+    hold = None
+    lab = "margin"
+    try:
+        hold = torch.zeros(int(m * 2**30) // 4, dtype=torch.float32, device=ops.dev)
+        for j, c in enumerate(picks):
+            lab = c["label"]
+            _forward_case(engine, c, 40_000 + 2 * j, groups, global_pages, local_pages, cp)
+        if hasattr(ops, "warm_kvops"):
+            lab = "kv batch staging"
+            ops.warm_kvops()
+    except Exception as e:  # noqa: BLE001
+        msg = (f"WARM-UP HEADROOM FAILED: {lab} does not fit with a {m} GiB margin held ({before}): {e!r}"[:900]
+               + " - the config is over-full (lower global_pages / host staging), see warmup.headroom_probe")
+        log(msg)
+        print(msg, file=sys.stderr, flush=True)
+        logging.getLogger("ergo.service").critical(msg)
+        raise RuntimeError(msg) from e
+    finally:
+        del hold
+    out = dict(margin_gib=m, cases=[c["label"] for c in picks], hbm_gib_before=before, hbm_gib_after=mem(),
+               s=round(time.perf_counter() - t, 2))
+    log(f"warmup headroom probe: ok with {m} GiB held: {out}")
+    logging.getLogger("ergo.service").info("warm-up headroom probe ok (%s GiB margin held): %s", m, out)
+    return out
+
+
 def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups: int = 1, global_pages: int = 64,
                local_pages: int = 64, precompile: bool = True, log=print, barrier=None, progress=None) -> dict:
     """Phase A (precompile, rank-split) + phase B (lockstep load/run of every case). Returns the report dict."""
@@ -424,6 +504,7 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
         ops.warm_lsync()
         log(f"warmup B lsync: {time.perf_counter() - t3:.2f} s")
     rep["phase_b_s"] = round(time.perf_counter() - t1, 2)
+    rep["headroom"] = headroom_probe(engine, cases, groups, global_pages, local_pages, cp, log=log)
     rep["total_s"] = round(time.perf_counter() - t0, 2)
     rep["per_case"] = per_case
     probe.uninstall()
