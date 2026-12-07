@@ -362,7 +362,7 @@ def local_prefill_prep(slots_r, qpos, window: int = WINDOW):
     k0_raw = torch.div(l0_raw, PAGE, rounding_mode="floor")
     pk = k0_raw + torch.arange(n_pages_win, device=qpos.device, dtype=torch.long)
     j = (pk * PAGE - l0).clamp(min=0, max=slots_r.shape[1] - 1)
-    pages = (slots_r[0].long().index_select(0, j) // PAGE).to(torch.int32).reshape(1, n_pages_win)
+    pages = (slots_r[0].long().index_select(0, j) // PAGE).clamp(min=0).to(torch.int32).reshape(1, n_pages_win)
 
     base_pos = k0_raw * PAGE
     k_min = (-base_pos).clamp(min=0)

@@ -73,7 +73,6 @@ def _rms(x, w, eps):
 # residual gates: the two coefficients precomputed once at load (gate_coefs, [2, H]) instead of sigmoid / softplus /
 # exp / sqrt of the constant weight in every region (C1 op trace: ~25 of 35 HLO per MoE layer); env ERGO_GATE_PRE=1
 GATE_PRE = os.environ.get("ERGO_GATE_PRE", "0") == "1"
-LOCAL_PREFILL_NKI = os.environ.get("ERGO_LOCAL_PREFILL", "1") == "1"
 GATE_KEYS = ("post_attention_residual", "post_ffn_residual")
 
 
@@ -143,8 +142,7 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
         part = (o.to(MM) @ wo_T).float()
         a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
         return a_out
-    if (local and B == 1 and Tq >= PAGE and Tq % PAGE == 0 and D == PAGE and local_impl != "torch"
-            and LOCAL_PREFILL_NKI):
+    if local and B == 1 and Tq >= PAGE and Tq % PAGE == 0 and D == PAGE and local_impl != "torch":
         from merlin.serving.ergo.neuron.ops.attn_local import local_prefill_attn
         o = local_prefill_attn(q, Kp, Vp, slots_r, kpos, qpos, scale, window=WINDOW, prep=fprep)
         part = (o.to(MM) @ wo_T).float()
@@ -275,7 +273,7 @@ def block_body(x, a_out, ws, pools, idx, rmask, e0, emb_args=None, head_args=Non
             if Tq_ == 1 and "local" in ix_:
                 c_ = ix_["local"]
                 fprep[k_] = fused_local_prep(c_[2], c_[3], c_[4], c_[5], c_[6], tq)
-    if local_impl != "torch" and D == PAGE and LOCAL_PREFILL_NKI:
+    if local_impl != "torch" and D == PAGE:
         from merlin.serving.ergo.neuron.ops.attn_local import local_prefill_prep
         for k_, ((B_, Tq_), ix_) in enumerate(zip(lns, idx)):
             if B_ == 1 and Tq_ >= PAGE and Tq_ % PAGE == 0 and "local" in ix_:
