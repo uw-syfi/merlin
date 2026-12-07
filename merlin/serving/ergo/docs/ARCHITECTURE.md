@@ -28,7 +28,7 @@ All 64 LNC2 cores form a single replica:
 | **Global CP prefill** | `neuron/engine/cp_attn.py` + `neuron/ops/kv_pages.py` + `attn_prefill_cp.py`: chunked flat attention (`FLAT_PAGES=256`) with in-kernel FP8 page dequant (`cp_flat_dq=1`). |
 | **MoE decode (`moe_decode=nki`)** | `neuron/engine/moe_kl.py` + `neuron/ops/moe_ep_nki.py` + `moe_router_nki.py`: fused NKI router + work tables, column-tiled (`ctile=2`) wide-epilogue EP decode kernel (plus one-pass multi-tile epilogue `ERGO_MOE_DECODE_1PASS=1` for batched verify up to `ERGO_MOE_DECODE_MAX_ROWS=32`). |
 | **MoE prefill (`moe_prefill=nki2`)** | `neuron/engine/moe_kl.py` + `neuron/ops/moe_prefill_nki.py`: NKI row router + deterministic device work tables (`det=True`), BF16 scatter planes, BF16 world reduce-scatter + TP all-gather. |
-| **Speculative decoding (`dspark/`)** | **C1:** single-request pipelined DSPARK (`drafter.py`, `ERGO_DSPARK_AHEAD=1`, `N=3`, 32k ring with NKI ring attention `attn_draft.py`). **C32 (default):** batched verify (`batch_drafter.py`, `spec_batch.py`, `dspark_n=3`, `dspark_batch=1`, `ERGO_DSPARK_RING8=1` FP8 draft rings; disable with `ERGO_PROFILE_OVERRIDES=dspark_n=0`). |
+| **Speculative decoding (`dspark/`)** | **C1:** single-request pipelined DSPARK (`drafter.py`, `ERGO_DSPARK_AHEAD=1`, `N=3`, 32k ring with NKI ring attention `attn_draft.py`). **C32 (default):** batched verify (`batch_drafter.py`, `spec_batch.py`, `dspark_n=3`, `dspark_batch=1`, BF16 draft rings; disable with `ERGO_PROFILE_OVERRIDES=dspark_n=0`). |
 
 ## 4. Service Profiles (`service/settings.py`)
 
@@ -38,7 +38,7 @@ All 64 LNC2 cores form a single replica:
 | KV Pools (dev / host) | `3600` global (`3900` plain), `128` local / `24576` host | `2050` global, `64` local / `4096` host |
 | Engine Options | `block=1`, `cp_fixed_pages=2048`, `moe_decode=nki`, `moe_prefill=nki2`, `local_attn=fused` | `block=16`, `cp_fixed_pages=2048`, `moe_decode=nki`, `moe_prefill=nki2`, `local_attn=fused` |
 | Scheduler | `sp_prefill`, `sp_oldest`, `sp_resume_min=6144`, `admit_hit_first`, `admit_dedup`, `admit_skip_s=600`, `decode_target_ms=600`, `prefill_seqs_per_group=1`, `dspark_n=3`, `dspark_batch=1` (`BatchSpecScheduler`) | `sp_prefill`, `dspark_n=3`, `ERGO_PIPELINE=1`, `ERGO_DSPARK_AHEAD=1`, `ERGO_GATE_PRE=1` |
-| Row Buckets | `ERGO_DECODE_ROWS=8,16,32,64,256,1024`, `ERGO_MOE_DECODE_1PASS=1`, `ERGO_MOE_DECODE_MAX_ROWS=32`, `ERGO_CP_SHARED_S=4`, `ERGO_DSPARK_RING8=1` | `ERGO_DECODE_ROWS=1,8,64,256,1024`, `ERGO_DECODE_ATTN_ROWS=8,64,256,1024` |
+| Row Buckets | `ERGO_DECODE_ROWS=8,16,32,64,256,1024`, `ERGO_MOE_DECODE_1PASS=1`, `ERGO_MOE_DECODE_MAX_ROWS=32`, `ERGO_CP_SHARED_S=4` | `ERGO_DECODE_ROWS=1,8,64,256,1024`, `ERGO_DECODE_ATTN_ROWS=8,64,256,1024` |
 
 ## 5. Active Configuration Surface
 

@@ -187,13 +187,13 @@ def test_c1_and_c32_profile_config():
 
 def test_c32_dspark_batch_row_buckets(monkeypatch):
     """C32 (batched DSPARK by default): 16 / 32 decode row buckets (attention follows: no ERGO_DECODE_ATTN_ROWS),
-    one-pass decode MoE, shared KV read, FP8 draft rings, 3600 global pages; plain decode one override away
+    one-pass decode MoE, shared KV read, BF16 draft rings (no RING8), 3600 global pages; plain decode one override away
     (dspark_n=0: plain env, 3900 pages, base Scheduler)."""
     env = _env("C32")
     assert env["ERGO_DECODE_ROWS"] == "8,16,32,64,256,1024" and "ERGO_DECODE_ATTN_ROWS" not in env
     assert env["ERGO_MOE_DECODE_1PASS"] == "1" and env["ERGO_MOE_DECODE_MAX_ROWS"] == "32"
     assert env["ERGO_CP_SHARED_S"] == "4" and "ERGO_CP_SHARED_LOOP" not in env
-    assert env["ERGO_DSPARK_RING8"] == "1"
+    assert "ERGO_DSPARK_RING8" not in env
     assert env["ERGO_MOE_ONE_COPY"] == "1"
     assert S.get("C32").global_pages == 3600 and S.PROFILES["C32"].global_pages == 3900
     monkeypatch.setenv("ERGO_PROFILE_OVERRIDES", "dspark_n=0")
