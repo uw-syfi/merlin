@@ -609,6 +609,8 @@ class NeuronOps:
         "block_prefill": int,
         "cp_fixed_pages": int,
         "cp_flat_dq": int,
+        "cp_dyn_flat": int,
+        "cp_dyn_flat_shared": int,
         "local_attn": str,
         "moe_decode": str,
         "moe_prefill": str,
@@ -630,6 +632,16 @@ class NeuronOps:
             from . import cp_attn as CPA
             self.options[key] = int(value)
             CPA.FLAT_DQ = bool(self.options[key])
+        elif key == "cp_dyn_flat":
+            from . import cp_attn as CPA
+            if int(value) not in (0, 1, 2):
+                raise ValueError(f"cp_dyn_flat={value!r} (choices 0, 1, 2)")
+            CPA.DYN_FLAT = int(value)
+            self.options[key] = int(value)
+        elif key == "cp_dyn_flat_shared":
+            from . import cp_attn as CPA
+            CPA.DYN_FLAT_SHARED = int(bool(int(value)))
+            self.options[key] = CPA.DYN_FLAT_SHARED
         elif key == "local_attn":
             if value not in ("torch", "nki", "fused", "fusedn"):
                 raise ValueError(f"local_attn={value!r} not available (choices ('torch', 'nki', 'fused', 'fusedn'))")
@@ -825,7 +837,9 @@ class NeuronOps:
         if c.get("kind") == "sp_prefill":
             rows = max(rows, SP_TQ)  # (plan_rows pads SP steps)
         R = bucket(rows, (16, 64, 256, 1024, 2048, 4096)) if self.dp > 1 else bucket(rows)
-        md = (self.options.get("moe_decode", "torch"), self.options.get("moe_prefill", "torch"))
+        from . import cp_attn as CPA
+        md = (self.options.get("moe_decode", "torch"), self.options.get("moe_prefill", "torch"),
+              (CPA.DYN_FLAT, CPA.DYN_FLAT_SHARED))
         if n == 1:
             md = md + (self.options.get("local_attn", "torch"),)
             R = bucket(rows, DECODE_ROWS)  # as plan_rows
