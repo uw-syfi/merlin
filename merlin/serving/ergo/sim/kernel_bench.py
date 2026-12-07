@@ -140,7 +140,6 @@ def _bench_moe_prefill(backend: str, skew: str, tiny: bool, iters: int, seed: in
     import torch
 
     from merlin.serving.ergo.neuron.ops import moe, moe_layout
-    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
 
     T, H, I, E, E_L, K = (128, 2048, 256, 16, 4, 4) if tiny else (4096, 8192, 4096, 256, 4, 8)
     g = torch.Generator().manual_seed(seed)
@@ -172,6 +171,7 @@ def _bench_moe_prefill(backend: str, skew: str, tiny: bool, iters: int, seed: in
         _ = time.perf_counter() - t0
     elif backend in ("sim", "birsim"):
         import nki
+        from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
 
         bf, f8, from_bf = _np_helpers()
         kw = dict(
@@ -259,7 +259,6 @@ def _bench_moe_router(backend: str, skew: str, tiny: bool, iters: int, seed: int
     import torch
 
     from merlin.serving.ergo.neuron.ops import moe
-    from merlin.serving.ergo.neuron.ops.moe_router_nki import ergo_router_rows
 
     T = 256 if tiny else 4096
     H, E, K = moe.H, moe.E, 8
@@ -274,6 +273,7 @@ def _bench_moe_router(backend: str, skew: str, tiny: bool, iters: int, seed: int
     max_abs = 0.0
     if backend in ("sim", "birsim"):
         import nki
+        from merlin.serving.ergo.neuron.ops.moe_router_nki import ergo_router_rows
 
         bf, _, _ = _np_helpers()
         kw = dict(x=bf(x), gate=bf(moe.router_gate_blocked(gate)), bias_r=moe.router_bias_rep(bias).numpy())
@@ -326,7 +326,6 @@ def _bench_moe_decode(backend: str, skew: str, tiny: bool, iters: int, seed: int
     import torch
 
     from merlin.serving.ergo.neuron.ops import moe, moe_device as MD
-    from merlin.serving.ergo.neuron.ops.moe_ep_nki import moe_ep_decode
 
     T, H, I, E, E_L, K = (8, 2048, 256, 16, 4, 4) if tiny else (32, 8192, 4096, 256, 4, 8)
     g = torch.Generator().manual_seed(seed)
@@ -347,6 +346,7 @@ def _bench_moe_decode(backend: str, skew: str, tiny: bool, iters: int, seed: int
     if backend in ("sim", "birsim"):
         import nki
         import numpy as np
+        from merlin.serving.ergo.neuron.ops.moe_ep_nki import moe_ep_decode
 
         bf, f8, _ = _np_helpers()
         lr_kw: dict[str, Any] = (
