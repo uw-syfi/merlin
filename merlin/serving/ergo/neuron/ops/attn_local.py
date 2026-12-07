@@ -117,7 +117,336 @@ def local_decode_attn_kernel(qT, K, V, slots, kpos, qpos, window: int = WINDOW):
 
 _K = {}
 CPU_CALLS = [0]  # simulator calls (CPU engine tests assert the kernel really ran)
+PREFILL_CPU_CALLS = [0]  # local prefill simulator calls
 CHECK = []  # (rel err, qpos, B) per row with ERGO_LOCAL_CHECK
+
+
+# ----------------------------------------------------------------------------------------------- banded local prefill
+# LNC2 banded sliding-window-512 prefill attention core on the engine's own pools and slots_r / qpos tensors.
+# Derives positional page ids directly from slots_r + qpos (no local ring KV layout change). For any start s >= 0,
+# letting l0_raw = s - (window - 1) and k0_raw = floor(l0_raw / 128), every query in Q-block qi attends only to keys
+# inside the 6 relative pages [qi, qi + 6) (768 keys), so total compute and HBM traffic scale strictly O(Tq * window).
+
+_FP32_MIN = -3.4028235e38
+
+
+def local_prefill_attn_kernel(q, K_pages, V_pages, pages, lo_rel, hi_rel, tq: int, kvh: int, window: int = WINDOW):
+    """Banded sliding-window local prefill attention (LNC2 SPMD).
+
+    q [Tq, tq * D] bf16 (pre-scaled by 1/sqrt(D), Tq multiple of 128, D <= 128);
+    K_pages / V_pages [n_pages, 128, kvh * D] bf16 (views of the engine pools [n_slots, kvh, D]);
+    pages [1, N_PAGES] int32 (positional page ids starting at k0_raw, N_PAGES = Tq // 128 + window // 128 + 1);
+    lo_rel / hi_rel [128, Tq // 128] fp32 (per-query inclusive relative key bounds packed by Q-block; hi_rel = -1 for
+    padded queries). Returns out [Tq, tq * D] bf16 (0 for padded queries).
+    """
+    import nki.isa as nisa
+    import nki.language as nl
+    from nki.isa.constants import oob_mode
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    Tq, tqD = q.shape
+    D = tqD // tq
+    KD = kvh * D
+    g = tq // kvh
+    nq = Tq // PAGE
+    w_pages = window // PAGE
+    band = w_pages + 2  # 6 pages (768 keys) for window=512: exact superset for any start offset s
+    n_pages_win = nq + w_pages + 1
+    assert Tq == nq * PAGE and window == w_pages * PAGE and tq == kvh * g and K_pages.shape[2] == KD, (
+        Tq, window, tq, kvh, D, K_pages.shape
+    )
+    assert pages.shape[1] == n_pages_win, (pages.shape, n_pages_win)
+
+    bf16, f32, i32 = nl.bfloat16, nl.float32, pages.dtype
+    _, n_prg, prg = get_verified_program_sharding_info("local_prefill_attn", (0, 1), 2)
+    out = nl.ndarray((Tq, tqD), dtype=bf16, buffer=nl.shared_hbm)
+
+    # Shard Q-blocks across LNC2 programs in contiguous halves for K/V reuse; fall back to head sharding when nq == 1.
+    if nq >= 2:
+        half = (nq + 1) // 2
+        q_start, q_end = (0, half) if prg == 0 else (half, nq)
+        head_shard = False
+    elif tq >= 2 and tq % n_prg == 0:
+        q_start, q_end = 0, nq
+        head_shard = True
+    else:
+        if prg > 0:
+            return out
+        q_start, q_end = 0, nq
+        head_shard = False
+
+    nq_loc = q_end - q_start
+    if nq_loc <= 0:
+        return out
+
+    pages_sb = nl.ndarray((1, n_pages_win), dtype=i32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=pages_sb, src=pages)
+
+    lo_all = nl.ndarray((PAGE, nq_loc), dtype=f32, buffer=nl.sbuf)
+    hi_all = nl.ndarray((PAGE, nq_loc), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=lo_all, src=lo_rel[:, nl.ds(q_start, nq_loc)])
+    nisa.dma_copy(dst=hi_all, src=hi_rel[:, nl.ds(q_start, nq_loc)])
+
+    if head_shard:
+        if kvh >= n_prg and kvh % n_prg == 0:
+            c_list = list(range(prg * (kvh // n_prg), (prg + 1) * (kvh // n_prg)))
+            g_list = list(range(g))
+        else:
+            c_list = list(range(kvh))
+            g_per = g // n_prg
+            g_list = list(range(prg * g_per, (prg + 1) * g_per))
+    else:
+        c_list = list(range(kvh))
+        g_list = list(range(g))
+
+    nh = len(g_list)
+    n_loc_pages = nq_loc + band - 1
+
+    def load_kv_page_into(m_global, m_loc, c, kT_all, v_all):
+        k_tmp = nl.ndarray((PAGE, D), dtype=bf16, buffer=nl.sbuf)
+        p_off = pages_sb.ap(pattern=[[n_pages_win, 1], [1, 1]], offset=m_global)
+        nisa.dma_copy(
+            dst=k_tmp,
+            src=K_pages.ap(pattern=[[KD, PAGE], [1, D]], offset=c * D, scalar_offset=p_off, indirect_dim=0),
+            dge_mode=nisa.dge_mode.hwdge,
+            oob_mode=oob_mode.skip,
+        )
+        nisa.dma_copy(
+            dst=v_all[:, m_loc * D:(m_loc + 1) * D],
+            src=V_pages.ap(pattern=[[KD, PAGE], [1, D]], offset=c * D, scalar_offset=p_off, indirect_dim=0),
+            dge_mode=nisa.dge_mode.hwdge,
+            oob_mode=oob_mode.skip,
+        )
+        k_ps = nl.ndarray((D, PAGE), dtype=bf16, buffer=nl.psum)
+        nisa.nc_transpose(dst=k_ps, data=k_tmp, engine=nisa.engine.tensor)
+        nisa.tensor_copy(dst=kT_all[:, m_loc * PAGE:(m_loc + 1) * PAGE], src=k_ps, engine=nisa.engine.scalar)
+
+    for c in c_list:
+        h_base = c * g + g_list[0]
+        # Contiguous SBUF buffers for this shard's local pages: no ring wrap, no WAR stalls, wide MM1 matmuls.
+        kT_all = nl.ndarray((D, n_loc_pages * PAGE), dtype=bf16, buffer=nl.sbuf)
+        v_all = nl.ndarray((PAGE, n_loc_pages * D), dtype=bf16, buffer=nl.sbuf)
+
+        for m_loc in range(band - 1):
+            load_kv_page_into(q_start + m_loc, m_loc, c, kT_all, v_all)
+
+        for rel_qi in range(nq_loc):
+            qi = q_start + rel_qi
+            m_loc_new = rel_qi + band - 1
+            load_kv_page_into(q_start + m_loc_new, m_loc_new, c, kT_all, v_all)
+
+            lo_blk = lo_all[:, rel_qi:rel_qi + 1]
+            hi_blk = hi_all[:, rel_qi:rel_qi + 1]
+
+            q_blk = nl.ndarray((PAGE, nh * D), dtype=bf16, buffer=nl.sbuf)
+            nisa.dma_copy(dst=q_blk, src=q[nl.ds(qi * PAGE, PAGE), nl.ds(h_base * D, nh * D)])
+
+            qT_all = nl.ndarray((D, nh * PAGE), dtype=bf16, buffer=nl.sbuf)
+            h0 = 0
+            while h0 < nh:
+                h_cnt = min(4, nh - h0)
+                qT_ps = nl.ndarray((D, h_cnt * PAGE), dtype=bf16, buffer=nl.psum)
+                for h_sub in range(h_cnt):
+                    hh = h0 + h_sub
+                    nisa.nc_transpose(
+                        dst=qT_ps[:, h_sub * PAGE:(h_sub + 1) * PAGE],
+                        data=q_blk[:, hh * D:(hh + 1) * D],
+                        engine=nisa.engine.tensor,
+                    )
+                nisa.tensor_copy(dst=qT_all[:, h0 * PAGE:(h0 + h_cnt) * PAGE], src=qT_ps, engine=nisa.engine.scalar)
+                h0 += h_cnt
+
+            out_blk = nl.ndarray((PAGE, nh * D), dtype=bf16, buffer=nl.sbuf)
+            k_base_pos = qi * PAGE
+
+            for hi in range(nh):
+                qT_h = qT_all[:, hi * PAGE:(hi + 1) * PAGE]
+
+                # MM1 + fused range_select (causal & sliding-window mask + row_max) in chunks of up to 4 pages (512).
+                scores_sb = nl.ndarray((PAGE, band * PAGE), dtype=f32, buffer=nl.sbuf)
+                row_max = nl.ndarray((PAGE, 1), dtype=f32, buffer=nl.sbuf)
+                b0 = 0
+                while b0 < band:
+                    nb = min(4, band - b0)
+                    s_ps = nl.ndarray((PAGE, nb * PAGE), dtype=f32, buffer=nl.psum)
+                    nisa.nc_matmul(
+                        dst=s_ps,
+                        stationary=qT_h,
+                        moving=kT_all[:, (rel_qi + b0) * PAGE:(rel_qi + b0 + nb) * PAGE],
+                    )
+                    is_first = b0 == 0
+                    is_last = (b0 + nb) == band
+                    nisa.range_select(
+                        dst=scores_sb[:, b0 * PAGE:(b0 + nb) * PAGE],
+                        on_true_tile=s_ps,
+                        comp_op0=nl.greater_equal,
+                        comp_op1=nl.less_equal,
+                        bound0=lo_blk,
+                        bound1=hi_blk,
+                        reduce_cmd=nisa.reduce_cmd.reset_reduce if is_first else nisa.reduce_cmd.reduce,
+                        reduce_res=row_max if is_last else None,
+                        reduce_op=nl.maximum,
+                        range_start=k_base_pos + b0 * PAGE,
+                        on_false_value=_FP32_MIN,
+                    )
+                    b0 += nb
+
+                # Clamp row_max >= -1e20 so all-masked padded rows get exp(_FP32_MIN + 1e20) = 0.0 (no NaN).
+                neg_max = nl.ndarray((PAGE, 1), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_scalar(
+                    dst=neg_max, data=row_max, op0=nl.maximum, operand0=-1e20, op1=nl.multiply, operand1=-1.0
+                )
+
+                p_bf16 = nl.ndarray((PAGE, band * PAGE), dtype=bf16, buffer=nl.sbuf)
+                row_sum = nl.ndarray((PAGE, 1), dtype=f32, buffer=nl.sbuf)
+                nisa.activation(
+                    dst=p_bf16,
+                    op=nl.exp,
+                    data=scores_sb,
+                    bias=neg_max,
+                    reduce_op=nl.add,
+                    reduce_res=row_sum,
+                    reduce_cmd=nisa.reduce_cmd.reset_reduce,
+                )
+
+                pT_sb = nl.ndarray((PAGE, band * PAGE), dtype=bf16, buffer=nl.sbuf)
+                b0 = 0
+                while b0 < band:
+                    nb = min(4, band - b0)
+                    pT_ps = nl.ndarray((PAGE, nb * PAGE), dtype=bf16, buffer=nl.psum)
+                    for k_sub in range(nb):
+                        b = b0 + k_sub
+                        nisa.nc_transpose(
+                            dst=pT_ps[:, k_sub * PAGE:(k_sub + 1) * PAGE],
+                            data=p_bf16[:, b * PAGE:(b + 1) * PAGE],
+                            engine=nisa.engine.tensor,
+                        )
+                    nisa.tensor_copy(dst=pT_sb[:, b0 * PAGE:(b0 + nb) * PAGE], src=pT_ps, engine=nisa.engine.scalar)
+                    b0 += nb
+
+                o_ps = nl.ndarray((PAGE, D), dtype=f32, buffer=nl.psum)
+                for b in range(band):
+                    nisa.nc_matmul(
+                        dst=o_ps,
+                        stationary=pT_sb[:, b * PAGE:(b + 1) * PAGE],
+                        moving=v_all[:, (rel_qi + b) * D:(rel_qi + b + 1) * D],
+                    )
+
+                inv_sum = nl.ndarray((PAGE, 1), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=inv_sum, data=row_sum, op0=nl.maximum, operand0=1e-30)
+                nisa.reciprocal(dst=inv_sum, data=inv_sum)
+                nisa.tensor_scalar(
+                    dst=out_blk[:, hi * D:(hi + 1) * D], data=o_ps, op0=nl.multiply, operand0=inv_sum
+                )
+
+            nisa.dma_copy(dst=out[nl.ds(qi * PAGE, PAGE), nl.ds(h_base * D, nh * D)], src=out_blk)
+
+    return out
+
+
+def local_prefill_prep(slots_r, qpos, window: int = WINDOW):
+    """Launch-level positional page table + relative bounds derived from slots_r [1, Sk] and qpos [1, Tq]
+    (shared across all local layers of a prefill launch)."""
+    import torch
+
+    B, Tq = qpos.shape
+    assert B == 1 and Tq % PAGE == 0 and window % PAGE == 0, (qpos.shape, window)
+    nq = Tq // PAGE
+    w_pages = window // PAGE
+    n_pages_win = nq + w_pages + 1
+
+    q0 = qpos[0, 0].long()
+    q0_safe = q0.clamp(min=0)
+    l0 = (q0_safe - (window - 1)).clamp(min=0)
+    l0_raw = q0_safe - (window - 1)
+    k0_raw = torch.div(l0_raw, PAGE, rounding_mode="floor")
+    pk = k0_raw + torch.arange(n_pages_win, device=qpos.device, dtype=torch.long)
+    j = (pk * PAGE - l0).clamp(min=0, max=slots_r.shape[1] - 1)
+    pages = (slots_r[0].long().index_select(0, j) // PAGE).to(torch.int32).reshape(1, n_pages_win)
+
+    base_pos = k0_raw * PAGE
+    k_min = (-base_pos).clamp(min=0)
+    qp = qpos[0].long()
+    valid = qp >= 0
+    q_rel = qp - base_pos
+    lo_rel = torch.where(valid, (q_rel - (window - 1)).clamp(min=k_min), torch.zeros_like(q_rel))
+    hi_rel = torch.where(valid, q_rel, torch.full_like(q_rel, -1))
+    return dict(
+        pages=pages,
+        lo_rel=lo_rel.to(torch.float32).reshape(nq, PAGE).transpose(0, 1).contiguous(),
+        hi_rel=hi_rel.to(torch.float32).reshape(nq, PAGE).transpose(0, 1).contiguous(),
+    )
+
+
+def local_prefill_args(q, Kp, Vp, slots_r, qpos, scale: float, window: int = WINDOW, prep=None):
+    """Engine tensors -> local_prefill_attn_kernel kwargs."""
+    import torch
+
+    Tq = qpos.shape[1]
+    kvh, D = Kp.shape[1], Kp.shape[2]
+    tq = q.numel() // (Tq * D)
+    if prep is None:
+        prep = local_prefill_prep(slots_r, qpos, window)
+    q_scaled = (q.reshape(Tq, tq * D).float() * scale).to(torch.bfloat16).contiguous()
+    Kf = Kp if Kp.dtype == torch.bfloat16 else Kp.to(torch.bfloat16)
+    Vf = Vp if Vp.dtype == torch.bfloat16 else Vp.to(torch.bfloat16)
+    return dict(
+        prep,
+        q=q_scaled,
+        K_pages=Kf.reshape(-1, PAGE, kvh * D),
+        V_pages=Vf.reshape(-1, PAGE, kvh * D),
+    )
+
+
+def _torch_prefill_ref(q, Kp, Vp, sr, kp, qpos, scale: float, window: int = WINDOW):
+    """neuron_ops.attn_body's local prefill attention (B = 1, Tq > 1) in torch fp32 -> [Tq, tq * D]."""
+    import torch
+
+    B, Tq = qpos.shape
+    S = sr.shape[1]
+    kvh, D = Kp.shape[1], Kp.shape[2]
+    tq = q.numel() // (B * Tq * D)
+    K = Kp.index_select(0, sr.reshape(-1)).view(B, S, kvh, D).float()
+    V = Vp.index_select(0, sr.reshape(-1)).view(B, S, kvh, D).float()
+    qb = q.reshape(B, Tq, kvh, tq // kvh, D).float()
+    s = torch.einsum("btkgd,bskd->bkgts", qb, K) * scale
+    m = (kp[:, None, :] <= qpos[:, :, None]) & (kp[:, None, :] > qpos[:, :, None] - window)
+    s = s.masked_fill(~m[:, None, None], float("-inf"))
+    p = torch.nan_to_num(torch.softmax(s, dim=-1))
+    return torch.einsum("bkgts,bskd->btkgd", p, V).reshape(B * Tq, tq * D)
+
+
+def local_prefill_attn(q, Kp, Vp, slots_r, kpos, qpos, scale: float, window: int = WINDOW, prep=None):
+    """Engine call (inside a region on device; NKI simulator on CPU): attn_body's banded local prefill attention ->
+    o [Tq, tq * D] bf16 (fp32 on CPU)."""
+    import torch
+
+    Tq = qpos.shape[1]
+    kvh, D = Kp.shape[1], Kp.shape[2]
+    tq = q.numel() // (Tq * D)
+    args = local_prefill_args(q, Kp, Vp, slots_r, qpos, scale, window=window, prep=prep)
+    if q.device.type == "cpu" and not torch.compiler.is_compiling():
+        import os
+        import nki
+        import numpy as np
+
+        from .attn_decode import to_numpy
+        CPU_CALLS[0] += 1
+        PREFILL_CPU_CALLS[0] += 1
+        o = nki.simulate(nki.jit(local_prefill_attn_kernel))[2](**to_numpy(args), tq=tq, kvh=kvh, window=window)
+        o = torch.from_numpy(np.asarray(o).astype(np.float32)).reshape(Tq, tq * D)
+        if os.environ.get("ERGO_LOCAL_CHECK"):
+            ref = _torch_prefill_ref(q, Kp, Vp, slots_r, kpos, qpos, scale, window=window)
+            valid = qpos[0] >= 0
+            if bool(valid.any()):
+                e = float((o[valid] - ref[valid]).norm() / ref[valid].norm().clamp(min=1e-30))
+                CHECK.append((e, int(qpos[0, 0]), Tq))
+        return o
+    if "prefill" not in _K:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        _K["prefill"] = wrap_nki(nki.jit(local_prefill_attn_kernel))
+    return _K["prefill"][2](**args, tq=tq, kvh=kvh, window=window)
 
 
 def _torch_ref(q, Kp, Vp, sr, kp, qpos, scale, window=WINDOW):

@@ -1020,3 +1020,162 @@ def test_flat_partial_engine_shared(monkeypatch):
     CPA.FLAT_LOG.clear()
     CPA._part_partial(q, Kp, Vp, ix, "torch", sc, Bt)
     assert CPA.FLAT_LOG and CPA.FLAT_LOG[-1] < 1e-2, CPA.FLAT_LOG
+
+
+LOCAL_PREFILL_CASES = [  # (Tq, n_real, s_start, tq, kvh, D)
+    (128, 128, 0, 4, 1, 128),        # s=0 full
+    (128, 60, 0, 4, 1, 128),         # s=0 partial
+    (128, 0, 0, 4, 1, 128),          # empty / padding-only launch
+    (128, 100, 135, 4, 1, 128),      # mid-page start < 512
+    (256, 200, 511, 4, 1, 128),      # window boundary 511
+    (256, 256, 512, 4, 1, 128),      # window boundary 512
+    (256, 256, 639, 4, 1, 128),      # page boundary - 1 (l0 % 128 = 0)
+    (256, 256, 640, 4, 1, 128),      # page boundary (l0 % 128 = 1)
+    (256, 256, 641, 4, 1, 128),      # mid-page > 512 (6 active pages)
+    (512, 377, 1000, 4, 1, 128),     # s > 512 mid-page partial
+    (256, 173, 100000, 8, 2, 128),   # long context + multi-KV-head (kvh=2)
+    (256, 200, 700, 4, 2, 32),       # D < 128
+    (128, 90, 50, 1, 1, 128),        # nq=1, tq=1 (single program fallback)
+    (384, 300, 400, 4, 1, 128),      # odd nq=3
+]
+
+
+@pytest.mark.parametrize("Tq,n_real,s_start,tq,kvh,D", LOCAL_PREFILL_CASES)
+def test_local_prefill_attn(Tq, n_real, s_start, tq, kvh, D):
+    """Banded sliding-window-512 local prefill NKI kernel == attn_body's torch local prefill across edge cases:
+    s=0, mid-page starts, s > 512, wrapped ring pages with poisoned stale slots outside window, partial & empty."""
+    from merlin.serving.ergo.neuron.ops import attn_local as AL
+
+    torch.manual_seed(0)
+    n_pages = 32
+    nsl = n_pages * R.PAGE
+    scr = (n_pages - 1) * R.PAGE
+    # Fill pools with large poison values everywhere so any out-of-window / stale-slot leak blows up parity.
+    Kp = torch.full((nsl, kvh, D), 30.0, dtype=torch.bfloat16)
+    Vp = torch.full((nsl, kvh, D), -30.0, dtype=torch.bfloat16)
+    q = torch.randn(Tq, tq, D) * 1.5
+
+    l0 = max(0, s_start - (R.WINDOW - 1))
+    s_end = s_start + n_real
+    Sk = 512
+    while Sk < max(1, s_end - l0):
+        Sk *= 2
+    qpos = torch.full((1, Tq), -1, dtype=torch.long)
+    sr = torch.full((1, Sk), scr, dtype=torch.long)
+    kp = torch.full((1, Sk), 1 << 30, dtype=torch.long)
+    if n_real > 0:
+        first_pg = l0 // R.PAGE
+        last_pg = (s_end - 1) // R.PAGE
+        pages_seq = torch.randperm(n_pages - 1)[: last_pg - first_pg + 1]
+        pos = torch.arange(s_start, s_end)
+        qpos[0, :n_real] = pos
+        kpos_r = torch.arange(l0, s_end)
+        slots = pages_seq[kpos_r // R.PAGE - first_pg] * R.PAGE + kpos_r % R.PAGE
+        sr[0, :len(kpos_r)] = slots
+        kp[0, :len(kpos_r)] = kpos_r
+        # Overwrite ONLY the valid window slots with realistic K/V; leave stale prefix/tail/scratch slots poisoned!
+        Kp[slots] = (torch.randn(len(slots), kvh, D) * 0.5).to(torch.bfloat16)
+        Vp[slots] = (torch.randn(len(slots), kvh, D) * 0.5).to(torch.bfloat16)
+
+    scale = D ** -0.5
+    want = AL._torch_prefill_ref(q, Kp, Vp, sr, kp, qpos, scale)
+    got = AL.local_prefill_attn(q, Kp, Vp, sr, kp, qpos, scale)
+    assert torch.isfinite(got).all()
+    if n_real == 0:
+        assert float(got.abs().max()) == 0.0
+    else:
+        assert _rel(got[:n_real], want[:n_real]) < TOL, _rel(got[:n_real], want[:n_real])
+        if n_real < Tq:
+            assert float(got[n_real:].abs().max()) == 0.0
+
+
+def test_attn_body_local_prefill_sp_parity():
+    """attn_body local prefill with local_impl='fused' (banded NKI kernel) == local_impl='torch', including
+    an SP prefill chunk with mid-page start and partial tail."""
+    from merlin.serving.ergo.neuron.engine.neuron_ops import attn_body
+    from merlin.serving.ergo.neuron.ops import attn_local as AL
+    from merlin.serving.ergo.reference.ops import rope_cos_sin
+
+    torch.manual_seed(7)
+    dp, Tq, n_real, s0 = 2, 256, 200, 600
+    Hd, tq, kvh, D, n_pages = 512, 4, 1, 128, 24
+    eps, scale = 1e-6, D ** -0.5
+    nsl = n_pages * R.PAGE
+    scr = (n_pages - 1) * R.PAGE
+
+    w_norm = 1.0 + 0.1 * torch.randn(Hd)
+    wqkv = (torch.randn((tq + 2 * kvh) * D, Hd) / Hd ** 0.5).bfloat16()
+    wo_T = (torch.randn(tq * D, Hd) / (tq * D) ** 0.5).bfloat16()
+    q_norm, k_norm = 1.0 + 0.1 * torch.randn(D), 1.0 + 0.1 * torch.randn(D)
+    Kp0 = (torch.randn(nsl, kvh, D) * 0.5).bfloat16()
+    Vp0 = (torch.randn(nsl, kvh, D) * 0.5).bfloat16()
+
+    # Simulate SP group 1 owning [s0 + n_real, s0 + 2 * n_real) while group 0 owns [s0, s0 + n_real).
+    s_g1 = s0 + n_real
+    l0_all = max(0, s0 - (R.WINDOW - 1))
+    s_end_all = s0 + dp * n_real
+    first_pg = l0_all // R.PAGE
+    last_pg = (s_end_all - 1) // R.PAGE
+    pages_seq = torch.randperm(n_pages - 1)[: last_pg - first_pg + 1]
+    slot_of = lambda p: pages_seq[p // R.PAGE - first_pg] * R.PAGE + p % R.PAGE  # noqa: E731
+
+    x = torch.randn(Tq, Hd)
+    rows = torch.zeros(Tq, dtype=torch.long)
+    orows = torch.full((Tq,), Tq, dtype=torch.long)
+    rows[:n_real] = torch.arange(n_real)
+    orows[:n_real] = torch.arange(n_real)
+    qpos = torch.full((1, Tq), -1, dtype=torch.long)
+    pos_g1 = torch.arange(s_g1, s_g1 + n_real)
+    qpos[0, :n_real] = pos_g1
+    pos_all = torch.zeros(Tq, dtype=torch.long)
+    pos_all[:n_real] = pos_g1
+    cos, sin = rope_cos_sin(pos_all, D, 1_000_000.0)
+
+    # Gathered write slots [dp * Tq] for SP prefill
+    sw = torch.full((dp * Tq,), scr, dtype=torch.long)
+    sw[:n_real] = slot_of(torch.arange(s0, s0 + n_real))
+    sw[Tq:Tq + n_real] = slot_of(pos_g1)
+
+    l0_g1 = max(0, s_g1 - (R.WINDOW - 1))
+    kpos_g1 = torch.arange(l0_g1, s_g1 + n_real)
+    Sk = 1024
+    sr = torch.full((1, Sk), scr, dtype=torch.long)
+    kp = torch.full((1, Sk), 1 << 30, dtype=torch.long)
+    sr[0, :len(kpos_g1)] = slot_of(kpos_g1)
+    kp[0, :len(kpos_g1)] = kpos_g1
+
+    # Stub all-gather over attn_dp returning deterministic K/V for group 0 concatenated with group 1
+    k_g0 = (torch.randn(Tq, kvh, D) * 0.5).bfloat16()
+    v_g0 = (torch.randn(Tq, kvh, D) * 0.5).bfloat16()
+    ag_calls = [0]
+
+    def ag(t, name):
+        ag_calls[0] += 1
+        return torch.cat([k_g0 if ag_calls[0] % 2 == 1 else v_g0, t], dim=0)
+
+    ar = lambda t, name: t  # noqa: E731
+    Kp_t, Vp_t = Kp0.clone(), Vp0.clone()
+    a_t = torch.zeros(Tq + 1, Hd)
+    out_t = attn_body(x, rows, orows, cos, sin, qpos, sw, sr, kp, w_norm, wqkv, q_norm, k_norm, wo_T,
+                      Kp_t, Vp_t, a_t, B=1, Tq=Tq, tq=tq, kvh=kvh, D=D, eps=eps, local=True, scale=scale,
+                      ar=ar, ag=ag, local_impl="torch")
+
+    before = AL.PREFILL_CPU_CALLS[0]
+    Kp_n, Vp_n = Kp0.clone(), Vp0.clone()
+    a_n = torch.zeros(Tq + 1, Hd)
+    out_n = attn_body(x, rows, orows, cos, sin, qpos, sw, sr, kp, w_norm, wqkv, q_norm, k_norm,
+                      wo_T, Kp_n, Vp_n, a_n, B=1, Tq=Tq, tq=tq, kvh=kvh, D=D, eps=eps, local=True, scale=scale,
+                      ar=ar, ag=ag, local_impl="nki")
+    assert AL.PREFILL_CPU_CALLS[0] == before + 1
+    non_scr = torch.ones(nsl, dtype=torch.bool)
+    non_scr[scr] = False
+    assert torch.equal(Kp_n[non_scr], Kp_t[non_scr]) and torch.equal(Vp_n[non_scr], Vp_t[non_scr])
+    assert _rel(out_n[:n_real], out_t[:n_real]) < TOL, _rel(out_n[:n_real], out_t[:n_real])
+
+    Kp_f, Vp_f = Kp0.clone(), Vp0.clone()
+    a_f = torch.zeros(Tq + 1, Hd)
+    out_f = attn_body(x, rows, orows, cos, sin, qpos, sw, sr, kp, w_norm, wqkv.t().contiguous(), q_norm, k_norm,
+                      wo_T, Kp_f, Vp_f, a_f, B=1, Tq=Tq, tq=tq, kvh=kvh, D=D, eps=eps, local=True, scale=scale,
+                      ar=ar, ag=ag, local_impl="fused")
+    assert AL.PREFILL_CPU_CALLS[0] == before + 2
+    assert _rel(out_f[:n_real], out_t[:n_real]) < TOL, _rel(out_f[:n_real], out_t[:n_real])

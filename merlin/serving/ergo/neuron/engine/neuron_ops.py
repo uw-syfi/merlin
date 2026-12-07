@@ -73,6 +73,7 @@ def _rms(x, w, eps):
 # residual gates: the two coefficients precomputed once at load (gate_coefs, [2, H]) instead of sigmoid / softplus /
 # exp / sqrt of the constant weight in every region (C1 op trace: ~25 of 35 HLO per MoE layer); env ERGO_GATE_PRE=1
 GATE_PRE = os.environ.get("ERGO_GATE_PRE", "0") == "1"
+LOCAL_PREFILL_NKI = os.environ.get("ERGO_LOCAL_PREFILL", "1") == "1"
 GATE_KEYS = ("post_attention_residual", "post_ffn_residual")
 
 
@@ -139,6 +140,13 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
     if local and Tq == 1 and local_impl == "nki":
         from merlin.serving.ergo.neuron.ops.attn_local import local_decode_attn
         o = local_decode_attn(q, Kp, Vp, slots_r, kpos, qpos, scale).reshape(B * Tq, tq * D)
+        part = (o.to(MM) @ wo_T).float()
+        a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
+        return a_out
+    if (local and B == 1 and Tq >= PAGE and Tq % PAGE == 0 and D == PAGE and local_impl != "torch"
+            and LOCAL_PREFILL_NKI):
+        from merlin.serving.ergo.neuron.ops.attn_local import local_prefill_attn
+        o = local_prefill_attn(q, Kp, Vp, slots_r, kpos, qpos, scale, window=WINDOW, prep=fprep)
         part = (o.to(MM) @ wo_T).float()
         a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
         return a_out
@@ -267,6 +275,12 @@ def block_body(x, a_out, ws, pools, idx, rmask, e0, emb_args=None, head_args=Non
             if Tq_ == 1 and "local" in ix_:
                 c_ = ix_["local"]
                 fprep[k_] = fused_local_prep(c_[2], c_[3], c_[4], c_[5], c_[6], tq)
+    if local_impl != "torch" and D == PAGE and LOCAL_PREFILL_NKI:
+        from merlin.serving.ergo.neuron.ops.attn_local import local_prefill_prep
+        for k_, ((B_, Tq_), ix_) in enumerate(zip(lns, idx)):
+            if B_ == 1 and Tq_ >= PAGE and Tq_ % PAGE == 0 and "local" in ix_:
+                c_ = ix_["local"]
+                fprep[k_] = local_prefill_prep(c_[6], c_[4], window=WINDOW)
     for li, ((kind, moe), Ld, pl) in enumerate(zip(specs, ws, pools)):
         Kp, Vp = pl[0], pl[1]
         sc = tuple(pl[2:4]) if len(pl) > 2 else None  # FP8 global KV scales (Ks, Vs)
