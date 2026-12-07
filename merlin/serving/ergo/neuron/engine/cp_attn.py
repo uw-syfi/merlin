@@ -33,6 +33,8 @@ M_EMPTY = -1.0e4  # running-max floor of a partial without keys (decode_gather's
 FLAT_PAGES = 256
 BLOCK_SP_C = 0
 FLAT_DQ = False
+# Fuse FP8 page gather + dequant directly into SBUF KV of prefill_cp_flat_fp8_kernel (default 1 = on when FLAT_DQ).
+FLAT_FP8_FUSED = int(os.environ.get("ERGO_CP_FLAT_FP8_FUSED", "1") or 0)
 KV8_STORE = "f8"
 SPL_MERGE = True
 SHARED_S = int(os.environ.get("ERGO_CP_SHARED_S", "0") or 0)
@@ -77,6 +79,7 @@ def kernels() -> dict:
         _K["gather_dyn"] = wrap_nki(nki.jit(DL.decode_gather_dyn_kernel))
         _K["gather_flat"] = wrap_nki(nki.jit(DL.decode_gather_flat_kernel))
         _K["flat"] = wrap_nki(nki.jit(PC.prefill_cp_flat_kernel))
+        _K["flat_fp8"] = wrap_nki(nki.jit(PC.prefill_cp_flat_fp8_kernel))
         _K["pages"] = wrap_nki(nki.jit(KP.page_gather_kernel))
         _K["pages_dq"] = wrap_nki(nki.jit(KP.page_gather_dq_kernel))
     return _K
@@ -511,6 +514,41 @@ def _flat_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
     return res
 
 
+def _use_flat_fp8_fused(q, pages, impl: str, sc) -> bool:
+    Tq, _, D = q.shape
+    C = pages.shape[0]
+    return (
+        impl != "torch"
+        and sc is not None
+        and FLAT_DQ
+        and bool(FLAT_FP8_FUSED)
+        and D == PAGE
+        and Tq % PAGE == 0
+        and C % 4 == 0
+    )
+
+
+def _flat_fp8_partials(q, Kp, Vp, pages, bmax, sc):
+    """Run fused FP8 paged gather + dequant + CP prefill attention -> (o [N, h, Tq, D] bf16, m, l [N, h, Tq] fp32)."""
+    Tq, h, D = q.shape
+    C = pages.shape[0]
+    G = Tq // PAGE
+    qs = q.permute(1, 0, 2).contiguous().to(torch.bfloat16)
+    o, nm, ss = kernels()["flat_fp8"][2](
+        q=qs,
+        K_pool=_pv(Kp),
+        V_pool=_pv(Vp),
+        K_scales=sc[0].view(-1, PAGE),
+        V_scales=sc[1].view(-1, PAGE),
+        pages=pages.reshape(C, 1),
+        bound_max=bmax.reshape(Tq, 1).contiguous(),
+    )
+    N = o.shape[0]
+    m = (-nm.float()).reshape(N, PAGE, h, G).permute(0, 2, 3, 1).reshape(N, h, Tq)
+    l = ss.float().reshape(N, PAGE, h, G).permute(0, 2, 3, 1).reshape(N, h, Tq)
+    return o, m, l
+
+
 def chunk_partial(q, Kp, Vp, pages, bmax, impl: str, sc=None):
     """q [Tq, h, D] scaled; pages [C] local page ids; bmax [Tq] valid keys of the chunk per row -> (o [Tq, h, D],
     m, l [Tq, h])."""
@@ -527,6 +565,10 @@ def chunk_partial(q, Kp, Vp, pages, bmax, impl: str, sc=None):
         K, V = K.expand(Tq, L, D), V.expand(Tq, L, D)
         valid = torch.arange(L, device=q.device)[None, :] < bmax[:, None]
         return _twin_partial(q, K, V, valid)
+    if _use_flat_fp8_fused(q, pages, impl, sc):
+        o, m, l = _flat_fp8_partials(q, Kp, Vp, pages, bmax, sc)
+        oc, mc, lc = lse_combine(o, m, l, 0)
+        return oc.permute(1, 0, 2), mc.t(), lc.t()
     k = kernels()
     pg = pages.reshape(C, 1)
     if sc is not None and FLAT_DQ:  # attn: FP8 pages + per-token scales gathered and dequantized in-kernel (bf16)
@@ -748,6 +790,16 @@ def cp_pre_chunk_body(qa, gi, hs, Kp, Vp, pages, bmax, O, M, L, sc=None, *, impl
     """Prefill, part 2 (region, no collectives: ranks may run different counts): group gi's queries (heads hs) over
     one chunk of this rank's local keys, LSE-combined into the running (O, M, L) of that group and part."""
     q = qa.index_select(0, gi)[0].index_select(1, hs)
+    if _use_flat_fp8_fused(q, pages, impl, sc):
+        # Fuse the kernel's N section/program partials directly with running (O, M, L) in one lse_combine pass
+        o, m, l = _flat_fp8_partials(q, Kp, Vp, pages, bmax, sc)
+        oc, mc, lc = lse_combine(
+            torch.cat([O.permute(1, 0, 2).unsqueeze(0), o.float()], 0),
+            torch.cat([M.t().unsqueeze(0), m], 0),
+            torch.cat([L.t().unsqueeze(0), l], 0),
+            0,
+        )
+        return oc.permute(1, 0, 2), mc.t(), lc.t()
     o, m, l = chunk_partial(q, Kp, Vp, pages, bmax, impl, sc)
     return lse_combine(torch.stack([O, o]), torch.stack([M, m]), torch.stack([L, l]), 0)
 

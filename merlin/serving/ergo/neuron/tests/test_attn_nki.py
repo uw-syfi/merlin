@@ -1020,3 +1020,90 @@ def test_flat_partial_engine_shared(monkeypatch):
     CPA.FLAT_LOG.clear()
     CPA._part_partial(q, Kp, Vp, ix, "torch", sc, Bt)
     assert CPA.FLAT_LOG and CPA.FLAT_LOG[-1] < 1e-2, CPA.FLAT_LOG
+
+
+@pytest.mark.parametrize("h,Tq,C,sec_pages,neg1,bmode,store", [
+    (4, 128, 4, 64, False, "ramp", "f8"),          # C=4 single-core fallback
+    (4, 256, 8, 64, False, "ramp", "f8"),          # C=8 LNC2 K-sharded, 1 section/core
+    (4, 256, 16, 4, True, "mixed_zero", "f8"),     # multi-section + -1 pad pages + bmax=0 rows
+    (3, 128, 24, 4, True, "ramp", "i32"),          # odd heads + 3 sections/core + int32-packed FP8
+    (8, 256, 16, 8, True, "partial", "f8"),        # 8 heads + partial mid-page chunk bounds
+    (2, 128, 16, 4, False, "all_zero", "f8"),      # all-empty chunk (bmax == 0)
+])
+def test_prefill_cp_flat_fp8(h, Tq, C, sec_pages, neg1, bmode, store):
+    """Fused FP8 paged gather + dequant + CP prefill attention (`prefill_cp_flat_fp8_kernel`) == unfused
+    `page_gather_dq_kernel` + `prefill_cp_flat_kernel` across partial chunks, -1 pad pages, bmax=0 rows, and
+    multi-section K-sharding (both raw FP8 and int32-packed FP8 pools)."""
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+    from merlin.serving.ergo.neuron.ops import attn_decode as AD
+    from merlin.serving.ergo.neuron.ops import attn_prefill_cp as PC
+    from merlin.serving.ergo.neuron.ops import kv_pages as KP
+
+    torch.manual_seed(19)
+    P, PG, D = 40, R.PAGE, R.D
+    K_raw = torch.randn(P, PG, D) * 3.0
+    V_raw = torch.randn(P, PG, D) * 3.0
+    K8, Ks = R.kv_quant(K_raw)
+    V8, Vs = R.kv_quant(V_raw)
+
+    q = (torch.randn(h, Tq, D) * R.SCALE).to(torch.bfloat16)
+    pg = torch.randint(0, P, (C,), dtype=torch.int32)
+    if neg1:
+        pg[1] = -1
+        pg[-2:] = -1
+    if bmode == "ramp":
+        bm = torch.linspace(37, C * PG - 17, Tq)
+    elif bmode == "partial":
+        bm = torch.linspace(PG + 13, (C - 3) * PG + 59, Tq)
+    elif bmode == "mixed_zero":
+        bm = torch.linspace(0, C * PG, Tq)
+        bm[:32] = 0.0
+        bm[128:160] = 0.0
+    else:
+        bm = torch.zeros(Tq)
+
+    pg_c1 = pg.reshape(C, 1)
+    K_in = K8.contiguous().view(torch.uint8).view(torch.int32) if store == "i32" else K8
+    V_in = V8.contiguous().view(torch.uint8).view(torch.int32) if store == "i32" else V8
+
+    sim_dq = nki.simulate(nki.jit(KP.page_gather_dq_kernel))[2]
+    sim_flat = nki.simulate(nki.jit(PC.prefill_cp_flat_kernel))[2]
+    sim_fused = nki.simulate(nki.jit(PC.prefill_cp_flat_fp8_kernel))[2]
+
+    kf = np.asarray(sim_dq(**AD.to_numpy(dict(pool=K_in, scales=Ks, ids=pg_c1))))
+    vf = np.asarray(sim_dq(**AD.to_numpy(dict(pool=V_in, scales=Vs, ids=pg_c1))))
+    bm_h = bm.reshape(1, Tq, 1).expand(h, Tq, 1).contiguous()
+    o_ref, nm_ref, ss_ref = sim_flat(
+        k=kf.reshape(1, C * PG, D),
+        v=vf.reshape(1, C * PG, D),
+        **AD.to_numpy(dict(q=q, bound_min=torch.zeros_like(bm_h), bound_max=bm_h)),
+    )
+    o_ref = _t(o_ref).permute(1, 0, 2)  # [Tq, h, D]
+    m_ref = (-_t(nm_ref)).permute(0, 2, 1).reshape(h, -1)[:, :Tq].t()
+    l_ref = _t(ss_ref).permute(0, 2, 1).reshape(h, -1)[:, :Tq].t()
+
+    o_f, nm_f, ss_f = sim_fused(
+        **AD.to_numpy(dict(
+            q=q, K_pool=K_in, V_pool=V_in, K_scales=Ks, V_scales=Vs,
+            pages=pg_c1, bound_max=bm.reshape(Tq, 1),
+        )),
+        sec_pages=sec_pages,
+    )
+    N, G = o_f.shape[0], Tq // PG
+    o_n = _t(o_f)
+    m_n = (-_t(nm_f)).reshape(N, PG, h, G).permute(0, 2, 3, 1).reshape(N, h, Tq)
+    l_n = _t(ss_f).reshape(N, PG, h, G).permute(0, 2, 3, 1).reshape(N, h, Tq)
+    o_got, m_got, l_got = CPA.lse_combine(o_n, m_n, l_n, 0)
+    o_got, m_got, l_got = o_got.permute(1, 0, 2), m_got.t(), l_got.t()
+
+    valid = bm > 0
+    if valid.any():
+        y_ref = o_ref[valid] / l_ref[valid].clamp_min(1e-30)[..., None]
+        y_got = o_got[valid] / l_got[valid].clamp_min(1e-30)[..., None]
+        assert _rel(y_got, y_ref) < TOL, _rel(y_got, y_ref)
+        lse_ref = m_ref[valid] + torch.log(l_ref[valid].clamp_min(1e-30))
+        lse_got = m_got[valid] + torch.log(l_got[valid].clamp_min(1e-30))
+        assert float((lse_got - lse_ref).abs().max()) < 1e-2
+    if (~valid).any():
+        assert float(o_got[~valid].abs().max()) == 0.0
+        assert float(l_got[~valid].abs().max()) == 0.0
