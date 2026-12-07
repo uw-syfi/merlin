@@ -841,3 +841,43 @@ against the CPU fp32 reference. Bench: `glmflash/neuron/bench/bench_dsa_long.py`
   16k follow-ups 0.7-1.3 s against 5.4-6.0 s. At 64-aligned snapshots the same turns cost the same or ~0.6 s more and
   4 of 6 texts left the cold run after 12-25 tokens (moved chunk boundaries). Cold runs in different DP groups differ
   as well (j21), as the task's placement ruling says.
+
+## CP select kernel past 393,216 tokens: chunked compaction (issue #15, opt-in `GLM_CP_SELECT_CHUNKED=1`)
+
+`dsa_cp_select_nki.cp_local_select_tkg` served Pl <= 12288 local pools (the 393,216 bucket at cp 8): its compaction
+ran one GpSimd `nonzero_with_count` over a `[128, Pl]` fp32 source and a `[128, Pl + 1]` int32 destination, 256 KiB per
+partition at Pl 32768 (NCC_IBIR229, state buffer overflow), so the 1,048,576 bucket (Pl 32768 at cp 8, 16384 at cp 16)
+fell back to the torch radix / lift chain + `compact_pools` at every DSA site. The kernel now serves Pl <= 32768
+(`NT_MAX` 256); `GLM_CP_SELECT_CHUNKED=1` raises `dsa.CP_SELECT_MAX_POOLS` to it (default 12288 until the device gate).
+
+- Layout: pool l = c Pc + p NTc + t, the nch = Pl / Pc pool-order chunks along the free axis (`compaction_chunks`: the
+  fewest of 1 / 2 / 4 with Pc <= 12288; nch = 1 is the old [p, t] layout, so Pl <= 12288 keeps its instruction stream,
+  perf-sim span unchanged). The tie rank adds the earlier chunks' tie counts (K = 1 ones matmuls accumulated in PSUM)
+  to the per-chunk scan + strictly triangular partition prefix.
+- Compaction: per chunk, NTc [128, 128] transposes of the mask tile and one `nonzero_with_count` ([128, Pc] in, ids
+  offset by c Pc). A row picks <= 512 pools, so each chunk's first 512 entries are its whole list; the lists go back to
+  back into `cat` [128, nch 512 + 1] (-1 pads and a -1 sentinel), a second `nonzero_with_count` lists the valid
+  positions (padding = the sentinel's index) and `nc_n_gather` reads the ids: the row's picks ascending. Every DMA
+  stays static.
+- Dead end: chunking by partition slices (transposing `mw[c Pp:(c + 1) Pp]`) fails in neuronx-cc with NCC_IIGCA117
+  (`nc_transpose`'s implicit identity on partitions [0, Pp)); an explicit identity block with `is_transpose` compiles
+  but does 4x the transposes (TensorE-bound, perf-sim 313 us vs 263 us at B 8).
+- Radix passes on the chunked path count with `tensor_scalar_reduce` (one fused compare + count per row and threshold,
+  the threshold a per-partition operand; 1-bit passes once Bp NT >= 1024, `fused_kth_bits`). Device (B 8 / 16 x
+  32768): 0.466 / 0.535 -> 0.388 / 0.453 ms. Dead end at Pl <= 12288: perf-sim promised -18%, the device measured
+  B 4 / 8 / 16: 0.165 / 0.199 / 0.235 -> 0.161 / 0.189 / 0.243 ms, so that path keeps the tensor_tensor + reduce passes.
+
+Device (`runtime.device_bench`, one LNC2 core of a trn2.3xlarge, compiled region with only the local select,
+cp 8, sel bitwise equal to `cp_local_select_ref` in every run):
+
+| B x Pl | torch (`cp_local_select` + `compact_pools`) | NKI chunked | saved / site |
+|---|---|---|---|
+| 8 x 32768 (C1 solo verify `8s`, 1M) | 1.743 ms | 0.388 ms | 1.36 ms |
+| 16 x 32768 (`spec_16`, 1M) | 2.006 ms | 0.453 ms | 1.55 ms |
+
+Projected at 14 DSA sites per decode step: ~19.0 ms (`8sx1048576`) / ~21.7 ms (`spec_16x1048576`) less select time
+per step, the size of the gap issue #15 measured against the 393,216 bucket (57.19 vs 35.76 ms; ~97 vs ~64-70 ms); not
+yet measured end to end (full node). Perf-sim (B 8 x 32768): 169 us, of
+which the radix select ~72 us, compaction ~33 us, the merge gather 27.6 us (GpSimd walks all 16 partitions of each
+core for 512 ids: a candidate for a cross-partition spread later). Remaining for the gate: the startup self-test
+`dsa_cp_decode_select` at Pl = CP_SELECT_MAX_POOLS and `decode_ms_by_rows_ctx["8sx1048576"]` / `["16x1048576"]`.

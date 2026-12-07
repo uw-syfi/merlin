@@ -740,6 +740,305 @@ def decode_gather_dyn_kernel(qT, K, V, pagesR, lens, trips=None, Ks=None, Vs=Non
     return o_out, m_out, l_out
 
 
+def decode_gather_flat_kernel(qR, K, V, pagesI, lensI, rowsI, firstI, storeI, trips, Ks=None, Vs=None, TOK: int = 64,
+                              kt: str = "psum2"):
+    """decode_gather_dyn's work as ONE flat work list per program (j537/j578/j621/j623).
+
+    Work: chunks of Pb = 128 / R pages of the rows with keys, in n_prg * R streams (program p, column block r); a row's
+    chunks are consecutive in ONE stream (host: flat_index), so online-softmax state carries over chunks and resets at
+    firstI. One fori_loop of item PAIRS per program overlaps the next item's DMAs with this item's compute. Each row is
+    stored once at its last chunk via HWDGE sync using a dedicated store-only offset tile (j589).
+    SHARED_S verify groups (lensI [M, R * S]): block r is a group of S consecutive rows over the same pages, each
+    sub-row with its own valid key count. Returns out [Br + S, H, D + 2] fp32 per row [o | m | l] (empty rows masked
+    by flat_finish).
+    """
+    import nki.isa as nisa
+    import nki.language as nl
+    from nki.isa.constants import oob_mode
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    K, V = _kv_dtype(nl, K), _kv_dtype(nl, V)
+    kvt = K.dtype
+    sc = Ks is not None
+    Br1, D, H = qR.shape
+    R = rowsI.shape[1]
+    Sg = lensI.shape[1] // R
+    SH = Sg * H
+    RH = R * SH
+    assert PAGE % R == 0 and TOK * RH <= 512, (R, Sg, RH, TOK)
+    Pb = PAGE // R
+    P = K.shape[0]
+    nh = PAGE // TOK
+    f32, bf16, i32 = nl.float32, nl.bfloat16, pagesI.dtype
+    _, n_prg, prg = get_verified_program_sharding_info("decode_gather_flat", (0, 1), 2)
+    assert trips.shape[0] == n_prg, (trips.shape, n_prg)
+    hw = nisa.dge_mode.hwdge
+    TRB = 8
+    K_flat = K.reshape((P, PAGE * D))
+    V_flat = V.reshape((P, PAGE * D))
+    out = nl.ndarray((Br1, H, D + 2), dtype=f32, buffer=nl.shared_hbm)
+    pos = _iota(nl, nisa, PAGE, TOK, step_free=1, step_part=PAGE)
+    ones_row = nl.ndarray((1, PAGE), dtype=f32, buffer=nl.sbuf)
+    nisa.memset(ones_row, value=1.0)
+    pid = _iota(nl, nisa, PAGE, R, step_free=0, step_part=1)
+    lo = _iota(nl, nisa, PAGE, R, step_free=Pb, step_part=0)
+    blk = nl.ndarray((PAGE, R), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=blk, data1=pid, data2=lo, op=nl.subtract, engine=nisa.engine.vector)
+    tmp = nl.ndarray((PAGE, R), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=tmp, data=blk, op0=nl.greater_equal, operand0=0.0, engine=nisa.engine.vector)
+    nisa.tensor_scalar(dst=blk, data=blk, op0=nl.less, operand0=float(Pb), engine=nisa.engine.vector)
+    nisa.tensor_tensor(dst=blk, data1=blk, data2=tmp, op=nl.multiply, engine=nisa.engine.vector)
+    off = nl.ndarray((PAGE, R), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=off, data=lo, op0=nl.multiply, operand0=float(PAGE), op1=nl.add, operand1=1.0,
+                       engine=nisa.engine.vector)
+    blk2 = nl.ndarray((PAGE, R, Sg), dtype=f32, buffer=nl.sbuf)
+    off2 = nl.ndarray((PAGE, R, Sg), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=blk2, src=blk.expand_dim(2).broadcast(2, Sg), engine=nisa.engine.vector)
+    nisa.tensor_copy(dst=off2, src=off.expand_dim(2).broadcast(2, Sg), engine=nisa.engine.vector)
+
+    def buffers():
+        S = dict(k=[nl.ndarray((PAGE, TOK * D), dtype=_kbuf_dtype(nl, kvt, kt), buffer=nl.sbuf) for _ in range(nh)],
+                 v=[nl.ndarray((PAGE, TOK * D), dtype=kvt, buffer=nl.sbuf) for _ in range(nh)],
+                 ks=[nl.ndarray((PAGE, TOK), dtype=f32, buffer=nl.sbuf) for _ in range(nh if sc else 0)],
+                 vs=[nl.ndarray((PAGE, TOK), dtype=f32, buffer=nl.sbuf) for _ in range(nh if sc else 0)],
+                 vi=nl.ndarray((PAGE, 1), dtype=i32, buffer=nl.sbuf),
+                 rw=[nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf) for _ in range(R)],
+                 sw=[nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf) for _ in range(R)],
+                 srw=[nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf) for _ in range(R)],
+                 qb=nl.ndarray((D, R * Sg, H), dtype=bf16, buffer=nl.sbuf),
+                 ln=nl.ndarray((PAGE, R * Sg), dtype=f32, buffer=nl.sbuf),
+                 fl=nl.ndarray((PAGE, R), dtype=f32, buffer=nl.sbuf),
+                 res=nl.ndarray((RH, D + 2), dtype=f32, buffer=nl.sbuf))
+        for x in S["k"] + S["v"] + S["ks"] + S["vs"]:
+            nisa.memset(x, value=0.0)
+        return S
+
+    sets = [buffers(), buffers()]
+    st = _State(nl, nisa, RH, D)
+
+    def fetch(S, it):
+        nisa.dma_copy(dst=S["vi"], src=pagesI.ap(pattern=[[1, PAGE], [1, 1]], offset=0, scalar_offset=it,
+                                                 indirect_dim=0), dge_mode=hw, engine=nisa.engine.sync)
+        for h in range(nh):
+            for buf, src in ((S["k"][h], K_flat), (S["v"][h], V_flat)):
+                nisa.dma_copy(dst=buf, src=src.ap(pattern=[[PAGE * D, PAGE], [1, TOK * D]], offset=h * TOK * D,
+                                                  vector_offset=S["vi"], indirect_dim=0), oob_mode=oob_mode.skip)
+            if sc:
+                _scale_gather(nl, nisa, Ks, S["ks"][h], S["vi"], h, TOK)
+                _scale_gather(nl, nisa, Vs, S["vs"][h], S["vi"], h, TOK)
+        for r in range(R):
+            nisa.dma_copy(dst=S["rw"][r], src=rowsI.ap(pattern=[[1, 1], [1, 1]], offset=r, scalar_offset=it,
+                                                       indirect_dim=0), dge_mode=hw, engine=nisa.engine.scalar)
+            nisa.dma_copy(dst=S["sw"][r], src=storeI.ap(pattern=[[1, 1], [1, 1]], offset=r, scalar_offset=it,
+                                                        indirect_dim=0), dge_mode=hw, engine=nisa.engine.scalar)
+            nisa.dma_copy(dst=S["qb"][:, r * Sg:(r + 1) * Sg, :],
+                          src=qR.ap(pattern=[[H, D], [D * H, Sg], [1, H]], offset=0, scalar_offset=S["rw"][r],
+                                    indirect_dim=0), dge_mode=hw, engine=nisa.engine.scalar)
+        for dst, src, w in ((S["ln"], lensI, R * Sg), (S["fl"], firstI, R)):
+            nisa.dma_copy(dst=dst, src=src.ap(pattern=[[0, PAGE], [1, w]], offset=0, scalar_offset=it,
+                                              indirect_dim=0), dge_mode=hw, engine=nisa.engine.scalar)
+
+    def compute(S):
+        g = nl.ndarray((PAGE, R), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=g, data=S["fl"], op0=nl.multiply, operand0=-1.0, op1=nl.add, operand1=1.0,
+                           engine=nisa.engine.vector)
+        mi = nl.ndarray((PAGE, R), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=mi, data=S["fl"], op0=nl.multiply, operand0=M_INIT, engine=nisa.engine.vector)
+        m3, l3, o3 = st.m.reshape((PAGE, R, SH)), st.l.reshape((PAGE, R, SH)), st.o.reshape((D, R, SH))
+        nisa.tensor_tensor(dst=m3, data1=m3, data2=g.expand_dim(2).broadcast(2, SH), op=nl.multiply,
+                           engine=nisa.engine.vector)
+        nisa.tensor_tensor(dst=m3, data1=m3, data2=mi.expand_dim(2).broadcast(2, SH), op=nl.add,
+                           engine=nisa.engine.vector)
+        nisa.tensor_tensor(dst=l3, data1=l3, data2=g.expand_dim(2).broadcast(2, SH), op=nl.multiply,
+                           engine=nisa.engine.vector)
+        nisa.tensor_tensor(dst=o3, data1=o3, data2=g[0:D].expand_dim(2).broadcast(2, SH), op=nl.multiply,
+                           engine=nisa.engine.gpsimd)
+        thr0 = nl.ndarray((PAGE, R, Sg), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=thr0, data1=S["ln"].reshape((PAGE, R, Sg)), data2=off2, op=nl.add,
+                           engine=nisa.engine.vector)
+        nisa.scalar_tensor_tensor(dst=thr0, data=thr0, op0=nl.subtract, operand0=1.0, op1=nl.multiply, operand1=blk2)
+        thr0 = thr0.reshape((PAGE, R * Sg))
+        for h in range(nh):
+            kg, vg = S["k"][h], S["v"][h]
+            s_ps = nl.ndarray((PAGE, TOK * RH), dtype=f32, buffer=nl.psum)
+            for t0 in range(0, TOK, TRB):
+                kT = _k_transposes(nl, nisa, kg, t0, TRB, D)
+                for i in range(TRB):
+                    t = t0 + i
+                    nisa.nc_matmul(dst=s_ps[:, t * RH:(t + 1) * RH], stationary=kT[:, i * PAGE:(i + 1) * PAGE],
+                                   moving=S["qb"].reshape((D, RH)))
+            bias3 = nl.ndarray((PAGE, TOK, RH), dtype=f32, buffer=nl.sbuf)
+            for c in range(R * Sg):
+                thr = nl.ndarray((PAGE, 1), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=thr, data=thr0[:, c:c + 1], op0=nl.subtract, operand0=float(h * TOK))
+                nisa.tensor_scalar(dst=bias3[:, :, c * H:(c + 1) * H], data=pos.expand_dim(2).broadcast(2, H),
+                                   op0=nl.greater_equal, operand0=thr, op1=nl.multiply, operand1=NEG)
+            Pb_ = st.softmax_step(s_ps, pos, None, TOK, ones_row, ks=S["ks"][h] if sc else None,
+                                  vs=S["vs"][h] if sc else None, bias=bias3)
+            po = nl.ndarray((D, RH), dtype=f32, buffer=nl.psum)
+            for t in range(TOK):
+                nisa.nc_matmul(dst=po, stationary=vg[:, t * D:(t + 1) * D], moving=Pb_[:, t, :], accumulate=t > 0)
+            st.add_output(po)
+        res = S["res"]
+        ot = nl.ndarray((RH, D), dtype=f32, buffer=nl.psum)
+        nisa.nc_transpose(dst=ot, data=st.o, engine=nisa.engine.tensor)
+        nisa.tensor_copy(dst=res[:, 0:D], src=ot, engine=nisa.engine.vector)
+        mt = nl.ndarray((RH, PAGE), dtype=f32, buffer=nl.psum)
+        nisa.nc_transpose(dst=mt, data=st.m, engine=nisa.engine.tensor)
+        nisa.tensor_copy(dst=res[:, D:D + 1], src=mt[:, 0:1], engine=nisa.engine.vector)
+        lt = nl.ndarray((RH, PAGE), dtype=f32, buffer=nl.psum)
+        nisa.nc_transpose(dst=lt, data=st.l, engine=nisa.engine.tensor)
+        nisa.tensor_reduce(dst=res[:, D + 1:D + 2], op=nl.add, data=lt, axis=1)
+        for r in range(R):  # dynamic-row write (HWDGE, sync); dedicated offset copy avoids fetch/store alias (j589)
+            nisa.tensor_copy(dst=S["srw"][r], src=S["sw"][r], engine=nisa.engine.vector)
+            nisa.dma_copy(dst=out.ap(pattern=[[D + 2, SH], [1, D + 2]], offset=0, scalar_offset=S["srw"][r],
+                                     indirect_dim=0), src=res[r * SH:(r + 1) * SH, :], dge_mode=hw,
+                          engine=nisa.engine.sync)
+
+    itA = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    itB = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    nisa.memset(itA, value=prg)
+    fetch(sets[0], itA)
+
+    def body(_):
+        nisa.tensor_scalar(dst=itB, data=itA, op0=nl.add, operand0=n_prg)
+        fetch(sets[1], itB)
+        compute(sets[0])
+        nisa.tensor_scalar(dst=itA, data=itA, op0=nl.add, operand0=2 * n_prg)
+        fetch(sets[0], itA)
+        compute(sets[1])
+
+    trip = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=trip, src=trips[prg:prg + 1, 0:1])
+    reg = nisa.register_alloc()
+    nisa.register_load(reg, trip)
+    nl.fori_loop(0, reg, body)
+    return out
+
+
+def flat_dims(Br: int, n_pages: int, R: int, n_prg: int = 2, S: int = 1) -> tuple[int, int]:
+    """Static (graph) dims of a flat part at the rank-uniform (Br kernel rows, n_pages per row) shape."""
+    Pb = PAGE // R
+    J = -(-n_pages // Pb)
+    L = -(-((Br // S) * J) // (n_prg * R)) + J
+    L += L % 2
+    return J, n_prg * (L + 2)
+
+
+def flat_index(locs, lens, Br: int, n_pages: int, R: int, n_prg: int = 2, S: int = 1) -> dict:
+    """Host work list of decode_gather_flat_kernel for Br kernel rows in Br / S groups of S consecutive rows."""
+    import numpy as np
+    import torch
+
+    Pb = PAGE // R
+    CK = Pb * PAGE
+    J, M = flat_dims(Br, n_pages, R, n_prg, S)
+    G = Br // S
+    ln = np.zeros(Br, dtype=np.int64)
+    m_ = min(Br, len(lens))
+    ln[:m_] = np.asarray([int(x) for x in lens[:m_]], dtype=np.int64)
+    gmax = ln.reshape(G, S).max(1)
+    nch = -(-gmax // CK)
+    order = np.argsort(-nch, kind="stable")
+    loads = [0] * (n_prg * R)
+    plan = []
+    for j in order:
+        if nch[j] == 0 or j >= len(locs):
+            continue
+        k = min(range(len(loads)), key=loads.__getitem__)
+        plan.append((k, loads[k], int(j)))
+        loads[k] += int(nch[j])
+    L = max(loads) if loads else 0
+    L += L % 2
+    assert n_prg * (L + 2) <= M, (L, M)
+    pagesI = np.full((M, R, Pb), -1, dtype=np.int32)
+    lensI = np.zeros((M, R, S), dtype=np.float32)
+    firstI = np.ones((M, R), dtype=np.float32)
+    rowsI = np.full((M, R), Br, dtype=np.int32)
+    storeI = np.full((M, R), Br, dtype=np.int32)
+    for k, j0, j in plan:
+        p, r = divmod(k, R)
+        c_n = int(nch[j])
+        its = (np.arange(j0, j0 + c_n) * n_prg + p)
+        pg = np.asarray(locs[j][:c_n * Pb], dtype=np.int32)
+        pad = np.full(c_n * Pb, -1, dtype=np.int32)
+        pad[:pg.shape[0]] = pg
+        pagesI[its, r] = pad.reshape(c_n, Pb)
+        lensI[its, r] = np.clip(ln[j * S:(j + 1) * S][None, :] - np.arange(c_n)[:, None] * CK, 0, CK)
+        rowsI[its, r] = j * S
+        firstI[its, r] = 0.0
+        firstI[its[0], r] = 1.0
+        storeI[its[-1], r] = j * S
+    trips = torch.zeros(n_prg, PAGE, dtype=torch.int32)
+    trips[:, 0] = L // 2
+    return dict(pagesI=torch.from_numpy(pagesI.reshape(M, PAGE)), lensI=torch.from_numpy(lensI.reshape(M, R * S)),
+                firstI=torch.from_numpy(firstI), rowsI=torch.from_numpy(rowsI), storeI=torch.from_numpy(storeI),
+                trips=trips, has=torch.from_numpy(ln > 0))
+
+
+def flat_args(q, K_pool, V_pool, fx: dict, Ks=None, Vs=None):
+    """Kernel kwargs of decode_gather_flat_kernel: q [Br, H, D] (scaled) -> qR [Br + S, D, H] bf16 + flat_index's."""
+    import torch
+
+    S_ = fx["lensI"].shape[1] // fx["rowsI"].shape[1]
+    qR = torch.cat([q, q[:1].expand(S_, *q.shape[1:]) * 0], 0).transpose(1, 2).contiguous().to(torch.bfloat16)
+    out = dict(qR=qR, K=K_pool, V=V_pool, pagesI=fx["pagesI"], lensI=fx["lensI"], rowsI=fx["rowsI"],
+               firstI=fx["firstI"], storeI=fx["storeI"], trips=fx["trips"])
+    if Ks is not None:
+        out.update(Ks=Ks, Vs=Vs)
+    return out
+
+
+def flat_ref(qR, K, V, pagesI, lensI, rowsI, firstI, storeI, trips, Ks=None, Vs=None):
+    """Torch twin of decode_gather_flat_kernel (same inputs): exact attention over each row's keys in [o | m | l]."""
+    import torch
+
+    Brp, D, H = qR.shape
+    M, R = rowsI.shape
+    S_ = lensI.shape[1] // R
+    Br = Brp - S_
+    Pb = PAGE // R
+    slots: dict = {}
+    for it in range(M):
+        for r in range(R):
+            b0 = int(rowsI[it, r])
+            if b0 >= Br:
+                continue
+            pg = pagesI[it, r * Pb:(r + 1) * Pb].long()
+            for s_ in range(S_):
+                n = int(lensI[it, r * S_ + s_])
+                if n > 0:
+                    slots.setdefault(b0 + s_, []).append(
+                        (pg[: -(-n // PAGE)][:, None] * PAGE + torch.arange(PAGE)).reshape(-1)[:n])
+    out = torch.zeros(Brp, H, D + 2)
+    for b, sl in slots.items():
+        sl = torch.cat(sl)
+        Kx, Vx = K.reshape(-1, D)[sl].float(), V.reshape(-1, D)[sl].float()
+        if Ks is not None:
+            Kx = Kx * Ks.reshape(-1)[sl, None]
+            Vx = Vx * Vs.reshape(-1)[sl, None]
+        s_ = qR[b].float().t() @ Kx.t()
+        mm = s_.max(-1).values
+        p_ = torch.exp(s_ - mm[:, None])
+        out[b, :, :D] = p_ @ Vx
+        out[b, :, D] = mm
+        out[b, :, D + 1] = p_.sum(-1)
+    return out
+
+
+def flat_finish(out, has):
+    """The kernel's rows [Br + S, H, D + 2] -> decode_partial's (o [Br, H, D], m, l [Br, H]); empty rows masked."""
+    import torch
+
+    D = out.shape[-1] - 2
+    x = out[:has.shape[0]]
+    h3 = has[:, None, None]
+    o = torch.where(h3, x[..., :D], torch.zeros_like(x[..., :D]))
+    m = torch.where(has[:, None], x[..., D], torch.full_like(x[..., D], M_INIT))
+    l = torch.where(has[:, None], x[..., D + 1], torch.zeros_like(x[..., D + 1]))
+    return o, m, l
+
+
 def decode_gather_cost_ms(lens, n_pages: int, n_prg: int = 2) -> tuple[float, float]:
     """Device-fitted per-launch cost (ms, H 4-8) of (static decode_gather at n_pages, decode_gather_dyn U=1)."""
     lens = [int(x) for x in lens]

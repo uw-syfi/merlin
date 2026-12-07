@@ -70,10 +70,16 @@ def test_decode_index_static_only_when_dyn_off(monkeypatch):
 
 
 def test_decode_index_picks_dyn_for_mixed_lengths_on_device(monkeypatch):
-    """attn_decode_long.prefer_dyn: one 1M-token row with short ones -> decode_gather_dyn's per-row folds (pagesR)."""
+    """attn_decode_long.prefer_dyn: one 1M-token row with short ones -> flat work list (pagesI) when DYN_FLAT=1,
+    or decode_gather_dyn per-row folds (pagesR) when DYN_FLAT=0."""
     monkeypatch.setattr(CPA, "CP_DYN", True)
     sm = StripeMap(4, 4096)
     rows = [[_seq(0, 0, 1_000_000, sm)], [_seq(1, 1, 3000, sm)], [_seq(2, 2, 900, sm)], [_seq(3, 3, 500, sm)]]
+    # Default DYN_FLAT=1: Br=4 > 1 uses flat work list (pagesI)
+    ix_flat = CPA.decode_index(rows, 1, sm, 0, 0, 4096, device=True)["rep"]
+    assert "pagesI" in ix_flat and "pagesT" not in ix_flat
+    # DYN_FLAT=0: falls back to decode_gather_dyn (pagesR)
+    monkeypatch.setattr(CPA, "DYN_FLAT", 0)
     ix = CPA.decode_index(rows, 1, sm, 0, 0, 4096, device=True)["rep"]
     assert "pagesR" in ix and "pagesT" not in ix
     nf2 = ix["pagesR"].shape[0] // 4
@@ -113,15 +119,18 @@ def test_kvquant_roundtrip_bounds():
 
 
 def _shape_of(part):
+    if "pagesI" in part:
+        return "pagesI", tuple(tuple(part[k].shape) for k in ("pagesI", "lensI", "rowsI", "firstI", "storeI", "trips"))
     kind = "pagesR" if "pagesR" in part else "pagesT" if "pagesT" in part else "kslot"
     return kind, tuple(part[kind].shape), tuple(part["lensT"].shape) if "lensT" in part else None
 
 
-@pytest.mark.parametrize("dyn", [False, True])
-def test_decode_index_shapes_and_kernel_are_rank_uniform(monkeypatch, dyn):
+@pytest.mark.parametrize("dyn,flat", [(False, 0), (True, 0), (False, 1), (True, 1)])
+def test_decode_index_shapes_and_kernel_are_rank_uniform(monkeypatch, dyn, flat):
     """j202: the first decode reaching global page 1 (position 128) hung (nrta status=5) when the page-1 rank alone
     switched decode_gather_dyn -> static. Every rank of the region must get the same index shapes and kernel."""
     monkeypatch.setattr(CPA, "CP_DYN", dyn)
+    monkeypatch.setattr(CPA, "DYN_FLAT", flat)
     cases = [(StripeMap(4, 4096), [[_seq(0, 0, e, StripeMap(4, 4096))], [], [], []]) for e in
              (1, 2, 127, 128, 129, 130, 256, 257, 513, 70_000)]
     sm = StripeMap(4, 4096)

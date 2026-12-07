@@ -810,6 +810,7 @@ def test_cp_shared_verify_rows(fp8, merge, monkeypatch):
 
     sm = StripeMap(4, 64, sp=2, j0=16, R=20)
     monkeypatch.setattr(CPA, "SPL_MERGE", merge)
+    monkeypatch.setattr(CPA, "DYN_FLAT_SHARED", 0)  # covers decode_gather_dyn S; flat-shared tested below
 
     def pages_of(end):
         count, pages = {}, []
@@ -895,3 +896,127 @@ def test_cp_shared_verify_rows(fp8, merge, monkeypatch):
     ixa = CPA.decode_index(per_group, B, sm, 1, 1, gp, device=True, fixed_pages=128,
                            shape_seqs=[s_ for v in per_group for s_ in v])
     assert all("sgrp" not in ixa[p_] for p_ in ("rep", "spl") if p_ in ixa)
+
+
+@pytest.mark.parametrize("lens,R,fp8,H,lnc", [([300, 0, 5000, 16384, 128, 9000], 2, False, 4, 2),
+                                              ([300, 0, 5000, 16384, 128, 9000], 1, False, 4, 1),
+                                              ([8192, 8192, 8191, 1, 0, 0, 20000, 3], 2, True, 4, 2),
+                                              ([40000, 7, 0, 2000, 70000], 2, True, 8, 2),
+                                              ([40000, 7, 0, 2000, 70000], 1, True, 8, 2), ([0, 0], 2, True, 4, 2)])
+def test_decode_gather_flat(lens, R, fp8, H, lnc):
+    """decode_gather_flat_kernel per-row [o | m | l] == flat_ref (exact attention over chunks) across R, FP8, LNC."""
+    from merlin.serving.ergo.neuron.ops import attn_decode_long as DL
+
+    torch.manual_seed(12)
+    D, P, n_pages = 128, 64, 1024
+    Br = len(lens)
+    Kp, Vp = torch.randn(P, 128, D) * 0.5, torch.randn(P, 128, D)
+    Ks = Vs = None
+    if fp8:
+        Ks, Vs = torch.rand(P, 128) * 0.02 + 0.005, torch.rand(P, 128) * 0.02 + 0.005
+        K8 = (Kp / Ks[..., None]).clamp(-240, 240).to(torch.float8_e4m3fn)
+        V8 = (Vp / Vs[..., None]).clamp(-240, 240).to(torch.float8_e4m3fn)
+    else:
+        K8, V8 = Kp.bfloat16(), Vp.bfloat16()
+    perm = torch.randperm(P)
+    locs = [[int(perm[(b * 7 + k) % P]) for k in range(-(-n // 128))] for b, n in enumerate(lens)]
+    q = torch.randn(Br, H, D) * D ** -0.5
+    fx = DL.flat_index(locs, lens, Br, n_pages, R, n_prg=lnc)
+    a = DL.flat_args(q, K8, V8, fx, Ks=Ks, Vs=Vs)
+    TOK = min(64, 512 // (R * H))
+    out = _t(nki.simulate(nki.jit(DL.decode_gather_flat_kernel))[lnc](**AD.to_numpy(a), TOK=TOK))
+    ref = DL.flat_ref(**a)
+    o, m, l = DL.flat_finish(out, fx["has"])
+    ro, rm, rl = DL.flat_finish(ref, fx["has"])
+    for b, n in enumerate(lens):
+        if n == 0:
+            assert (l[b] == 0).all() and torch.isfinite(o[b]).all()
+            continue
+        att, rat = o[b] / l[b][:, None], ro[b] / rl[b][:, None]
+        assert _rel(att, rat) < 1e-2, (b, _rel(att, rat))
+        assert _rel(l[b] * torch.exp(m[b]), rl[b] * torch.exp(rm[b])) < 1e-2
+
+
+@pytest.mark.parametrize("R", [1, 2])
+def test_flat_partial_engine_index(monkeypatch, R):
+    """cp_attn._decode_part flat index for multi-chunk rows through decode_partial (nki.simulate) == kslot math."""
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+
+    torch.manual_seed(13)
+    D, h, P, n, Bt = 128, 4, 700, 512, 8
+    Kp = (torch.randn(P * 128, 1, D) * 20).clamp(-240, 240).to(torch.float8_e4m3fn)
+    Vp = (torch.randn(P * 128, 1, D) * 20).clamp(-240, 240).to(torch.float8_e4m3fn)
+    sc = (torch.rand(P * 128) * 0.02 + 0.005, torch.rand(P * 128) * 0.02 + 0.005)
+    lens = [40000, 17000, 0, 65536, 33000, 5, 0, 20000]
+    perm = torch.randperm(P - 1)
+    locs = [[int(perm[(b * 97 + k) % (P - 1)]) for k in range(-(-x // 128))] for b, x in enumerate(lens)]
+    monkeypatch.setattr(CPA, "DYN_FLAT", R)
+    ix = CPA._decode_part(list(range(Bt)), locs, lens, Bt, P, False, (Bt, n, False))
+    assert "pagesI" in ix and "kslot" in ix
+    monkeypatch.setenv("ERGO_FLAT_SIM", "1")
+    monkeypatch.setenv("ERGO_FLAT_CHECK", "1")
+    q = torch.randn(Bt, h, D) * D ** -0.5
+    CPA.FLAT_LOG.clear()
+    CPA.decode_partial(q, Kp, Vp, ix, "torch", sc)
+    assert CPA.FLAT_LOG and CPA.FLAT_LOG[-1] < 1e-2, CPA.FLAT_LOG
+
+
+@pytest.mark.parametrize("H,lnc", [(4, 2), (8, 2), (4, 1)])
+def test_decode_gather_flat_shared(H, lnc):
+    """decode_gather_flat_kernel over SHARED_S=4 verify groups matches flat_ref and exact attention."""
+    from merlin.serving.ergo.neuron.ops import attn_decode_long as DL
+
+    torch.manual_seed(14)
+    D, P, n_pages, S = 128, 80, 512, 4
+    glens = [[20000 + s for s in range(S)], [300, 301, 0, 0], [0, 0, 0, 0], [40000, 40001, 40002, 40003]]
+    Br = len(glens) * S
+    lens = [x for g in glens for x in g]
+    Kp, Vp = torch.randn(P, 128, D) * 0.5, torch.randn(P, 128, D)
+    Ks, Vs = torch.rand(P, 128) * 0.02 + 0.005, torch.rand(P, 128) * 0.02 + 0.005
+    K8 = (Kp / Ks[..., None]).clamp(-240, 240).to(torch.float8_e4m3fn)
+    V8 = (Vp / Vs[..., None]).clamp(-240, 240).to(torch.float8_e4m3fn)
+    perm = torch.randperm(P)
+    glocs = [[int(perm[(j * 11 + k) % P]) for k in range(-(-max(g) // 128))] for j, g in enumerate(glens)]
+    q = torch.randn(Br, H, D) * D ** -0.5
+    fx = DL.flat_index(glocs, lens, Br, n_pages, 1, n_prg=lnc, S=S)
+    a = DL.flat_args(q, K8, V8, fx, Ks=Ks, Vs=Vs)
+    TOK = min(64, 512 // (S * H))
+    out = _t(nki.simulate(nki.jit(DL.decode_gather_flat_kernel))[lnc](**AD.to_numpy(a), TOK=TOK))
+    o, m, l = DL.flat_finish(out, fx["has"])
+    ro, rm, rl = DL.flat_finish(DL.flat_ref(**a), fx["has"])
+    for b, n in enumerate(lens):
+        if n == 0:
+            assert (l[b] == 0).all()
+            continue
+        j = b // S
+        slots = (torch.tensor(glocs[j])[:, None] * 128 + torch.arange(128)).reshape(-1)[:n]
+        Kx = K8.float().reshape(-1, D)[slots] * Ks.reshape(-1)[slots, None]
+        Vx = V8.float().reshape(-1, D)[slots] * Vs.reshape(-1)[slots, None]
+        ex = torch.softmax(q[b].bfloat16().float() @ Kx.t(), -1) @ Vx
+        assert _rel(o[b] / l[b][:, None], ro[b] / rl[b][:, None]) < 1e-2
+        assert _rel(o[b] / l[b][:, None], ex) < 1e-2, (b, _rel(o[b] / l[b][:, None], ex))
+
+
+def test_flat_partial_engine_shared(monkeypatch):
+    """cp_attn._decode_part_shared flat index through _part_partial (nki.simulate) == kslot math."""
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+
+    torch.manual_seed(15)
+    D, h, P, n, Bt, S = 128, 4, 700, 512, 16, 4
+    Kp = (torch.randn(P * 128, 1, D) * 20).clamp(-240, 240).to(torch.float8_e4m3fn)
+    Vp = (torch.randn(P * 128, 1, D) * 20).clamp(-240, 240).to(torch.float8_e4m3fn)
+    sc = (torch.rand(P * 128) * 0.02 + 0.005, torch.rand(P * 128) * 0.02 + 0.005)
+    lens = [33000, 33001, 33002, 33003, 9000, 0, 0, 0, 17000, 17001, 17002, 0, 500, 0, 0, 0]
+    perm = torch.randperm(P - 1)
+    locs = [[int(perm[(b // 4 * 97 + k) % (P - 1)]) for k in range(-(-x // 128))] for b, x in enumerate(lens)]
+    runs = [[0, 1, 2, 3], [4], [8, 9, 10], [12]]
+    monkeypatch.setattr(CPA, "DYN_FLAT", 1)
+    monkeypatch.setattr(CPA, "DYN_FLAT_SHARED", 1)
+    ix = CPA._decode_part_shared(runs, locs, lens, Bt, P, False, (Bt, n, False), S, 4)
+    assert "pagesI" in ix and "kslot" in ix
+    monkeypatch.setenv("ERGO_FLAT_SIM", "1")
+    monkeypatch.setenv("ERGO_FLAT_CHECK", "1")
+    q = torch.randn(Bt, h, D) * D ** -0.5
+    CPA.FLAT_LOG.clear()
+    CPA._part_partial(q, Kp, Vp, ix, "torch", sc, Bt)
+    assert CPA.FLAT_LOG and CPA.FLAT_LOG[-1] < 1e-2, CPA.FLAT_LOG

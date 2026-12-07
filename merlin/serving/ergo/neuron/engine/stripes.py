@@ -72,18 +72,18 @@ class StripeMap:
         """A sequence's pages covering [0, end) held by rank (g, u): (rep logical page indices, their local pages,
         split logical page indices, their local pages), each in global order."""
         last = (end - 1) // PAGE
-        rj, rl, sj, sl = [], [], [], []
-        for j in range(g, min(last + 1, self.j0), self.cp):
-            rj.append(j)
-            rl.append(gpages[j] // self.cp)
+        cp = self.cp
+        stop = min(last + 1, self.j0)
+        rj = list(range(g, stop, cp))
+        rl = [p // cp for p in gpages[g:stop:cp]]
+        sj, sl = [], []
         if self.sp > 1:
-            s = g + self.cp * u
+            s = g + cp * u
             first = max(self.j0, 0)
             first += (s - first) % self.ns
-            for j in range(first, last + 1, self.ns):
-                sj.append(j)
-                x = gpages[j] - self.cp * self.R
-                sl.append(self.R + x // self.ns)
+            sj = list(range(first, last + 1, self.ns))
+            base, R, ns = cp * self.R, self.R, self.ns
+            sl = [R + (p - base) // ns for p in gpages[first:last + 1:ns]]
         return rj, rl, sj, sl
 
     def check_page(self, j: int, G: int) -> None:

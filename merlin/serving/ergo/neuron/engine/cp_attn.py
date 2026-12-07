@@ -38,12 +38,34 @@ SPL_MERGE = True
 SHARED_S = int(os.environ.get("ERGO_CP_SHARED_S", "0") or 0)
 SHARED_LOOP = os.environ.get("ERGO_CP_SHARED_LOOP", "rows")
 CP_DYN = True
+# Flat CP decode work list (default 1 = on, R=1, verified j621/j623; 0 = decode_gather_dyn; Br=1 keeps dyn).
+DYN_FLAT = int(os.environ.get("ERGO_CP_DYN_FLAT", "1") or 0)
+# With DYN_FLAT, SHARED_S verify groups' parts too (default 1 = on, verified j624/j637; 0 = decode_gather_dyn S).
+DYN_FLAT_SHARED = int(os.environ.get("ERGO_CP_DYN_FLAT_SHARED", "1") or 0)
+FLAT_LOG: list = []  # (CPU, ERGO_FLAT_CHECK=1) rel error of each flat call vs kslot math on the same inputs
+_KLOG: set = set()
+
+
+def _log_kernel(kind: str, Br: int, n: int, S: int = 1):
+    """Once per (kernel, Br, n, S) on rank 0: log which CP decode kernel a part shape runs."""
+    key = (kind, Br, n, S)
+    if key in _KLOG:
+        return
+    _KLOG.add(key)
+    try:
+        import torch.distributed as dist
+        if dist.is_initialized() and dist.get_rank() != 0:
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"[cp_attn] CP decode part Br {Br} n {n} S {S}: {kind}", flush=True)
+
 
 _K: dict = {}
 
 
 def kernels() -> dict:
-    """wrap_nki(nki.jit(...)) of the three kernels, built once outside any traced region."""
+    """wrap_nki(nki.jit(...)) of the CP attention kernels, built once outside any traced region."""
     if not _K:
         import nki
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -53,6 +75,7 @@ def kernels() -> dict:
         from merlin.serving.ergo.neuron.ops import kv_pages as KP
         _K["gather"] = wrap_nki(nki.jit(DL.decode_gather_kernel))
         _K["gather_dyn"] = wrap_nki(nki.jit(DL.decode_gather_dyn_kernel))
+        _K["gather_flat"] = wrap_nki(nki.jit(DL.decode_gather_flat_kernel))
         _K["flat"] = wrap_nki(nki.jit(PC.prefill_cp_flat_kernel))
         _K["pages"] = wrap_nki(nki.jit(KP.page_gather_kernel))
         _K["pages_dq"] = wrap_nki(nki.jit(KP.page_gather_dq_kernel))
@@ -145,12 +168,19 @@ def _decode_part(rows: list, locs: list, lens: list, Bt: int, gp: int, device: b
     ridx = torch.tensor(sel, dtype=torch.long)
     lens_s = torch.tensor([float(lens[r]) for r in sel])
     locs_s = [locs[r] if lens[r] > 0 else [] for r in sel]
+    out = dict(ridx=ridx, lens=lens_s)
+    if DYN_FLAT and Br > 1 and (dyn or not device):  # flat work list (Br=1 keeps dyn to split folds across LNC2)
+        from merlin.serving.ergo.neuron.ops.attn_decode_long import flat_index
+        out.update(flat_index(locs_s, [lens[r] if lens[r] > 0 else 0 for r in sel], Br, n, DYN_FLAT))
+        if device:
+            _log_kernel(f"flat R{DYN_FLAT}", Br, n)
+            return out
     pages = torch.full((Br, n), -1, dtype=torch.int32)
     for r, x in enumerate(locs_s):
         if x:
             pages[r, :len(x)] = torch.tensor(x, dtype=torch.int32)
-    out = dict(ridx=ridx, lens=lens_s)
     if device:
+        _log_kernel("dyn" if dyn else "static", Br, n)
         nf = n // PAGE
         out["lensT"] = lens_s.reshape(1, Br).expand(PAGE, Br).contiguous()
         if dyn:  # per-row fold counts on chip (attn: mixed lengths, padded / long C1 rows)
@@ -164,6 +194,9 @@ def _decode_part(rows: list, locs: list, lens: list, Bt: int, gp: int, device: b
         pg = torch.where(pages < 0, torch.full_like(pages, gp - 1), pages).long()
         out["kslot"] = (pg[:, :, None] * PAGE + torch.arange(PAGE)).reshape(Br, n * PAGE)
     return out
+
+
+RP_MEMO = True  # decode_index: one rank_pages walk per (page table, last page) per step
 
 
 def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, device: bool,
@@ -181,13 +214,24 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
     wslot = torch.full((Bt,), scratch, dtype=torch.long)
     rows, rloc, rlen, sloc, slen = [], [[]] * Bt, [0] * Bt, [[]] * Bt, [0] * Bt
     seqs_all = [s for seqs in per_group for s in seqs]
+    memo: dict = {}
+
+    def rank_pages(s):  # a verify block's n + 1 rows share one page table; the split pass below asks again
+        if not RP_MEMO:
+            return smap.rank_pages(s.gpages, s.end, g, u)
+        k = (id(s.gpages), (s.end - 1) // PAGE)
+        v = memo.get(k)
+        if v is None:
+            v = memo[k] = smap.rank_pages(s.gpages, s.end, g, u)
+        return v
+
     for gg, seqs in enumerate(per_group):
         for b, s in enumerate(seqs):
             r = gg * B + b
             p = s.end - 1
             rows.append(r)
             wslot[r] = _owner_slot(smap, s, p, g, u, scratch)
-            rj, rl, sj, sl = smap.rank_pages(s.gpages, s.end, g, u)
+            rj, rl, sj, sl = rank_pages(s)
             rloc[r], rlen[r] = rl, _part_count(smap, s.end, g, u, "rep")[1]  # (keys: O(1), == tokens_upto(rj, p))
             sloc[r], slen[r] = sl, (_part_count(smap, s.end, g, u, "spl")[1] if smap.sp > 1 else 0)
     out = dict(wslot=wslot)
@@ -212,7 +256,7 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
         for gg, seqs in enumerate(per_group):
             for b, s in enumerate(seqs):
                 r = gg * B + b
-                rj, rl, sj, sl = smap.rank_pages(s.gpages, s.end, g, u)
+                rj, rl, sj, sl = rank_pages(s)
                 mloc[r], mlen[r] = rl[u::2] + sl, _part_count(smap, s.end, g, u, "mrg")[1]
         out["spl"] = part(mloc, mlen, _part_shape(shp, "mrg", smap, Bt, device, fixed_pages, spec))
         return out
@@ -374,6 +418,13 @@ def _decode_part_shared(runs: list, locs: list, lens: list, Bt: int, gp: int, de
     Br = G * S
     out = dict(ridx=torch.tensor(sel, dtype=torch.long), rdst=torch.tensor(dst, dtype=torch.long),
                lens=torch.tensor(lens_s))
+    if DYN_FLAT and DYN_FLAT_SHARED and (dyn or not device):  # flat work list over SHARED_S verify groups
+        from merlin.serving.ergo.neuron.ops.attn_decode_long import flat_index
+        glocs = [[int(x) for x in pages[j].tolist() if x >= 0] for j in range(G)]
+        out.update(flat_index(glocs, lens_s, Br, n, 1, S=S))
+        if device:
+            _log_kernel("flat-shared", Br, n, S)
+            return out
     if device:
         nf = n // PAGE
         nf2 = -(-nf // 2) * 2
@@ -394,6 +445,8 @@ def decode_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
     """q [Bt, h, D] scaled; pools [slots, 1, D] (bf16, or FP8 with sc = (Ks, Vs) per-slot fp32 scales) -> (o [Bt, h, D]
     fp32, m, l [Bt, h])."""
     Bt, h, D = q.shape
+    if "pagesI" in ix and (impl != "torch" or "kslot" not in ix or os.environ.get("ERGO_FLAT_CHECK") == "1"):
+        return _flat_partial(q, Kp, Vp, ix, impl, sc)
     if impl == "torch":
         S = ix["kslot"].shape[1]
         sl = ix["kslot"].reshape(-1)
@@ -418,6 +471,44 @@ def decode_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
                                  lens=ix["lensT"], **extra)
     npg = o.shape[0]
     return lse_combine(o.float().view(npg, Bt, h, D), m.view(npg, Bt, h), l.view(npg, Bt, h), 0)
+
+
+def _flat_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
+    """decode_partial through decode_gather_flat_kernel (per-row [o | m | l], empty rows masked by flat_finish)."""
+    from merlin.serving.ergo.neuron.ops import attn_decode_long as DL
+    Br, h, D = q.shape
+    R = ix["rowsI"].shape[1]
+    Sg = ix["lensI"].shape[1] // R
+    TOK = min(64, 512 // (R * Sg * h))
+    qR = torch.cat([q, q[:1].expand(Sg, h, D) * 0], 0).transpose(1, 2).contiguous().to(torch.bfloat16)
+    K3, V3 = _pv(Kp), _pv(Vp)
+    extra = {} if sc is None else dict(Ks=sc[0].view(-1, PAGE), Vs=sc[1].view(-1, PAGE))
+    args = dict(qR=qR, pagesI=ix["pagesI"], lensI=ix["lensI"], rowsI=ix["rowsI"], firstI=ix["firstI"],
+                storeI=ix["storeI"], trips=ix["trips"])
+    if q.device.type != "cpu":
+        out = kernels()["gather_flat"][2](K=K3, V=V3, TOK=TOK, **args, **extra)
+    else:
+        if sc is not None:
+            K3, V3 = K3.view(torch.float8_e4m3fn), V3.view(torch.float8_e4m3fn)
+        if os.environ.get("ERGO_FLAT_SIM") == "1":
+            import nki
+            import numpy as np
+
+            from merlin.serving.ergo.neuron.ops.attn_decode import to_numpy
+            out = torch.from_numpy(np.asarray(nki.simulate(nki.jit(DL.decode_gather_flat_kernel))[2](
+                **to_numpy(dict(K=K3, V=V3, **args, **extra)), TOK=TOK), dtype=np.float32))
+        else:
+            out = DL.flat_ref(K=K3, V=V3, **args, **extra)
+    res = DL.flat_finish(out, ix["has"])
+    if q.device.type == "cpu" and os.environ.get("ERGO_FLAT_CHECK") == "1" and "kslot" in ix:
+        ref = decode_partial(q, Kp, Vp, {k: v for k, v in ix.items() if k != "pagesI"}, "torch", sc)
+        a = res[0] / res[2].clamp_min(1e-30)[..., None]
+        b = ref[0] / ref[2].clamp_min(1e-30)[..., None]
+        FLAT_LOG.append(float((a - b).norm() / b.norm().clamp_min(1e-30)))
+        if os.environ.get("ERGO_FLAT_LOG"):
+            with open(f"{os.environ['ERGO_FLAT_LOG']}.{os.getpid()}", "a") as fh:
+                fh.write(f"{FLAT_LOG[-1]:.6f} {tuple(q.shape)} {int(ix['trips'][0, 0])}\n")
+    return res
 
 
 def chunk_partial(q, Kp, Vp, pages, bmax, impl: str, sc=None):

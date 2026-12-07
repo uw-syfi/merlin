@@ -168,3 +168,16 @@ def test_consume_scratch_ignores_nonfinite_scratch():
         got = MD.consume_scratch((out, sc, torch.tensor([[bad]]), torch.ones(3, dtype=torch.int32),
                                   torch.full((2, 2), bad, dtype=torch.bfloat16)))
         assert torch.equal(got, out), bad
+
+
+def test_gate_full_rebuilds_router_from_blocked_copy():
+    """ERGO_MOE_ONE_COPY keeps no device copy of the torch router: moe_kl.gate_full rebuilds [H, E] from the
+    kernel's blocked gate_b exactly (and passes a real [H, E] gate through)."""
+    import torch
+    from merlin.serving.ergo.neuron.engine.moe_kl import gate_full
+    from merlin.serving.ergo.neuron.ops import moe
+    g = torch.Generator().manual_seed(3)
+    gate = torch.randn(1024, 256, generator=g).to(torch.bfloat16)
+    L = dict(gate_b=moe.router_gate_blocked(gate), bias_r=moe.router_bias_rep(torch.zeros(256)))
+    assert torch.equal(gate_full(torch.zeros(1, dtype=torch.bfloat16), L), gate)
+    assert gate_full(gate, L) is gate

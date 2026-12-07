@@ -107,16 +107,16 @@ def test_gate_precompute_engine_bit_equal(monkeypatch):
     assert steps >= 3
 
 
-def test_timed_throttle_waits_on_fresh_outputs_only():
-    """NeuronOps._timed never reads back self.a_out (rewritten in place by attention regions); waits on the newest
-    fresh output >= LAG launches back, and drains once if no fresh output is old enough within QMAX."""
-    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
-
-    waits = []
-
+def _fake_tensor_cls(waits):
     class T:
-        def __init__(self, n):
-            self.n = n
+        def __init__(self, n, nbytes=1 << 20):
+            self.n, self._nb = n, nbytes
+
+        def numel(self):
+            return self._nb
+
+        def element_size(self):
+            return 1
 
         def reshape(self, *a):
             return self
@@ -127,16 +127,68 @@ def test_timed_throttle_waits_on_fresh_outputs_only():
         def cpu(self):
             waits.append(self.n)
 
+    return T
+
+
+def _fake_ops(lag, max_mb, a_out):
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+
     ops = object.__new__(NeuronOps)
-    ops.profile, ops.LAG, ops.QMAX = False, 4, 9
-    ops.a_out = T("a_out")
+    ops.profile, ops.LAG, ops.TIMED_MAX_MB, ops.a_out = False, lag, max_mb, a_out
+    return ops
+
+
+def test_timed_throttle_waits_on_fresh_outputs_only():
+    """NeuronOps._timed never reads back self.a_out (rewritten in place by attention regions); every launch is
+    queued (at most LAG), and waits target the newest fresh output covering the popped launches."""
+    waits = []
+    T = _fake_tensor_cls(waits)
+    ops = _fake_ops(4, 0, T("a_out"))
     for i in range(1, 21):  # attention (a_out), then MoE (fresh), per layer
         ops._timed("attn", lambda: ops.a_out)
         ops._timed("moe", lambda i=i: T(f"x{i}"))
     assert "a_out" not in waits and waits, waits
-    assert waits[0] == "x1" and len(set(waits)) == len(waits)
-    assert ops._nlaunch - ops._nwaited <= ops.LAG + 1
+    assert len(set(waits)) == len(waits)
+    assert len(ops._inflight) <= ops.LAG
     waits.clear()
-    for _ in range(12):  # only rewritten buffers: last fresh outputs age out, then one drain at QMAX
+    for _ in range(8):  # only rewritten buffers: still drains through a fresh output, else on a_out
         ops._timed("attn", lambda: ops.a_out)
-    assert waits == ["x19", "x20", "a_out"], waits
+    assert waits and len(ops._inflight) <= ops.LAG
+
+
+def test_timed_throttle_bounds_queued_bytes():
+    """Large outputs (32 MB/launch) stay under TIMED_MAX_MB instead of queuing LAG launches; small outputs keep LAG."""
+    waits = []
+    T = _fake_tensor_cls(waits)
+    big = 32 << 20
+    ops = _fake_ops(24, 128, T("a_out", big))
+    for i in range(1, 13):
+        ops._timed("attn", lambda: ops.a_out)
+        ops._timed("moe", lambda i=i: T(f"x{i}", big))
+        assert ops._qbytes <= 128 * 2 ** 20 and len(ops._inflight) <= 4, (i, ops._qbytes, len(ops._inflight))
+    assert waits and "a_out" not in waits
+    waits.clear()
+    small = _fake_ops(24, 128, T("a_out", 1 << 20))
+    for i in range(1, 31):
+        small._timed("attn", lambda: small.a_out)
+        small._timed("moe", lambda i=i: T(f"y{i}", 1 << 20))
+    assert len(small._inflight) >= 20
+
+
+def test_timed_prefill_steps_keep_the_old_throttle():
+    """Prefill steps (`_pre_step=True`) keep the old throttle (~1 execution in flight, avoiding C32 warm-up OOM);
+    decode-only steps (`_pre_step=False`) keep the fresh-output throttle."""
+    waits = []
+    T = _fake_tensor_cls(waits)
+    ops = _fake_ops(4, 128, T("a_out", 32 << 20))
+    ops._pre_step = True
+    for i in range(1, 6):
+        ops._timed("attn", lambda: ops.a_out)
+        ops._timed("moe", lambda i=i: T(f"x{i}", 32 << 20))
+    assert "a_out" in waits and not ops.__dict__.get("_inflight")
+    waits.clear()
+    ops._pre_step = False
+    for i in range(1, 6):
+        ops._timed("attn", lambda: ops.a_out)
+        ops._timed("moe", lambda i=i: T(f"y{i}", 1 << 20))
+    assert "a_out" not in waits and "_inflight_old" not in ops.__dict__

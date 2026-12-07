@@ -155,3 +155,34 @@ def test_set_option_fused_transposes_on_host(tmp_path):
         ops._spec_verify = False
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("tp,dp,cp,sim", [(2, 4, "fp8", False), (2, 4, True, False), (2, 4, "fp8", True)])
+def test_cp_dyn_flat_tokens(tmp_path, monkeypatch, tp, dp, cp, sim):
+    """cp_dyn_flat (ERGO_CP_DYN_FLAT): multi-rank CP decode through the flat work list matches kslot math and tokens."""
+    import glob
+    import torch.multiprocessing as mp
+    from merlin.serving.ergo.neuron.tests import test_neuron_ops_dp_cpu as T
+
+    log = str(tmp_path / "flat")
+    toks = {}
+    for flat in ("0", "2"):
+        monkeypatch.setenv("ERGO_CP_DYN_FLAT", flat)
+        monkeypatch.setenv("ERGO_FLAT_CHECK", "1")
+        monkeypatch.setenv("ERGO_FLAT_LOG", log)
+        monkeypatch.setenv("ERGO_FLAT_SIM", "1" if sim else "0")
+        with socket.socket() as s_:
+            s_.bind(("127.0.0.1", 0))
+            port = s_.getsockname()[1]
+        out = str(tmp_path / f"flat{flat}.pkl")
+        ctx = mp.get_context("spawn")
+        ps = [ctx.Process(target=T._rank, args=(r, tp, dp, port, out, 1, cp)) for r in range(tp * dp)]
+        for p in ps:
+            p.start()
+        for p in ps:
+            p.join(timeout=600)
+            assert p.exitcode == 0
+        toks[flat] = [t for _, t in pickle.load(open(out, "rb"))[0]]
+    errs = sorted(float(ln.split()[0]) for f in glob.glob(log + ".*") for ln in open(f))
+    assert errs and errs[-1] < 1e-2, errs[-3:]
+    assert toks["0"] == toks["2"]

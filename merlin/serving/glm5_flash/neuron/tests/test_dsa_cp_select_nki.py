@@ -5,16 +5,18 @@ the LNC2 grid, `[1]` for an odd row count) under the NKI CPU simulator (NKI_SIMU
 
     python3 -m pytest -q glmflash/neuron/tests/test_dsa_cp_select_nki.py      (from a /tmp working directory)
 
-(a) local select + compaction, cp 8 (and 4), Pl 1024-12288, B 1-16: random scores; few-level integer scores (thousands
-    of exact ties straddling the 512-th); +-0.0 scores (q = 0 rows) and negative k-th values; rows with 0 / 511 / 512 /
-    513 visible pools, every rank, all pools visible: sel and the pick mask bitwise equal to the reference;
+(a) local select + compaction, cp 8 (and 4, 16), Pl 1024-32768, B 1-16: random scores; few-level integer scores
+    (thousands of exact ties straddling the 512-th, and past 12288 pools across the compaction chunks); +-0.0 scores
+    (q = 0 rows) and negative k-th values; rows with 0 / 511 / 512 / 513 visible pools, every rank, all pools visible:
+    sel and the pick mask bitwise equal to the reference (Pl > 12288: the chunked compaction, issue #15);
 (b) merge-select, cp 8 / 4, B 1-16: candidates built by the reference local select of every rank of a global score
     row (exact ties across ranks, +-0.0), rows with < 512, exactly 512, 513 valid candidates and none: keep (every
     rank's slice) and keep_all bitwise equal;
 (c) the composition: a CP select of a whole row (every rank's local kernel, the gathered candidates, every rank's
     merge kernel) equals `select_pools` on the whole row;
-(d) NEFF compile + BIRSim (+ perf-sim) of both kernels at the served shapes (B 4, Pl 12288 / cp 8 x 512), against the
-    references; the per-call span is recorded (not a gate)."""
+(d) NEFF compile + BIRSim (+ perf-sim) of both kernels at the served shapes (B 4, Pl 12288 / cp 8 x 512; local also
+    B 8 / 16 x 32768, the 1,048,576 bucket), against the references; the per-call span is recorded (not a gate);
+(e) GLM_CP_SELECT_CHUNKED gates the routing past 12288 pools (default off)."""
 
 from __future__ import annotations
 
@@ -90,25 +92,50 @@ def _nvis_for_local(nloc: int, rank: int, cp: int):
 
 
 @pytest.mark.parametrize("cp,Pl,B", [(8, 12288, 4), (8, 4096, 4), (8, 1024, 2), (8, 12288, 8), (4, 8192, 16),
-                                     (8, 2048, 3), (8, 12288, 1)])
+                                     (8, 2048, 3), (8, 12288, 1),
+                                     # chunked compaction (Pl > 12288): 2 chunks of 8192 / 12288, 4 of 8192
+                                     (8, 16384, 4), (16, 16384, 8), (8, 24576, 2), (8, 32768, 8), (8, 32768, 16),
+                                     (8, 32768, 3), (8, 32768, 1)])
 def test_local_random(cp, Pl, B):
     g = torch.Generator().manual_seed(Pl + B + cp)
     sc = torch.randn(B, Pl, generator=g) * 3.0
     ranks = [(b * 3) % cp for b in range(B)]
     nlocs = [Pl, 511, 512, 513, 0, Pl - 7, 600, 3000, Pl // 2, 1, Pl, 777, 4000, 9000, 5000, 12000][:B]
+    if Pl > 12288:  # rows whose visible pools end inside / at the edge of a later compaction chunk
+        nlocs = [Pl, 8193, 513, 24000, 8192, Pl - 1, 16385, 511, 12289, 0, 30000, 600, 20000, 8191, 1, Pl // 2][:B]
     nvis = [_nvis_for_local(min(n, Pl), r, cp) for n, r in zip(nlocs, ranks)]
     sel, pick = check_local(sc, _rows(nvis, ranks, cp), cp, f"random_cp{cp}_Pl{Pl}_B{B}")
     assert int(pick.sum(1).max()) <= K
 
 
+@pytest.mark.parametrize("Pl", [12288, 32768])
 @pytest.mark.parametrize("levels", [2, 5, 40])
-def test_local_exact_ties(levels):
-    cp, Pl, B = 8, 12288, 4
+def test_local_exact_ties(levels, Pl):
+    cp, B = 8, 4
     g = torch.Generator().manual_seed(levels)
     sc = torch.randint(0, levels, (B, Pl), generator=g).float() * 0.5 - 1.0
     ranks = [0, 7, 3, 5]
-    nvis = [_nvis_for_local(n, r, cp) for n, r in zip([Pl, 9000, 2000, 700], ranks)]
-    check_local(sc, _rows(nvis, ranks, cp), cp, f"ties{levels}")
+    nvis = [_nvis_for_local(n, r, cp) for n, r in zip([Pl, 9000, 2000, 700] if Pl <= 12288 else
+                                                       [Pl, 20000, 9000, 700], ranks)]
+    check_local(sc, _rows(nvis, ranks, cp), cp, f"ties{levels}_Pl{Pl}")
+
+
+def test_local_ties_across_chunks():
+    """Pl 32768 (4 compaction chunks of 8192): the 512-th score's ties sit in every chunk, so the tie rank needs the
+    earlier chunks' tie counts; the selected set's last pools fall in chunks 1-3 and the chunk lists merge."""
+    cp, Pl, B = 8, 32768, 4
+    sc = torch.full((B, Pl), -5.0)
+    sc[0, 100:300] = 2.0  # row 0: 200 above, ties at 1.0 spread over all chunks -> 312 lowest-index ties
+    sc[0, ::37] = 1.0
+    sc[1, 8190:8195] = 3.0  # row 1: above-k pools straddling the chunk 0 / 1 edge, ties only in chunks 2 and 3
+    sc[1, 16384::5] = 0.5
+    sc[2, ::64] = 0.0  # row 2: 768 exact +-0.0 ties (512 +0.0, 256 -0.0) in every chunk: the 512 lowest-index
+    sc[2, 1::128] = -0.0
+    sc[3] = 0.25  # row 3: every pool tied: the first 512 visible
+    nvis = [_nvis_for_local(n, r, cp) for n, r in zip([Pl, Pl, Pl, 30001], [0, 1, 2, 3])]
+    sel, _ = check_local(sc, _rows(nvis, [0, 1, 2, 3], cp), cp, "ties_across_chunks")
+    assert torch.equal(sel[3], torch.arange(K, dtype=torch.int32))
+    assert int((sel[1] >= 16384).sum()) == K - 5
 
 
 def test_local_zero_signs_and_negative_kth():
@@ -382,7 +409,8 @@ def _compile(which, B, Pl, cp, tmp_path):
                             cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
-@pytest.mark.parametrize("which,B,Pl", [("local", 4, 12288), ("local", 4, 4096), ("merge", 4, 4096)])
+@pytest.mark.parametrize("which,B,Pl", [("local", 4, 12288), ("local", 4, 4096), ("merge", 4, 4096),
+                                         ("local", 8, 32768), ("local", 16, 32768)])
 def test_neff_compile_and_birsim(which, B, Pl, tmp_path):
     pytest.importorskip("neuronxcc")
     p = _compile(which, B, Pl, 8, tmp_path)
@@ -392,3 +420,19 @@ def test_neff_compile_and_birsim(which, B, Pl, tmp_path):
     r = json.loads(res[0][len("RESULT "):])
     print(json.dumps(r), flush=True)
     assert r["exact"], r
+
+
+# ------------------------------------------------------------------------------------------------ (e) routing gate
+
+
+@pytest.mark.parametrize("flag,expect", [("0", 12288), ("1", 32768)])
+def test_chunked_route_gate(flag, expect):
+    """GLM_CP_SELECT_CHUNKED (read at import): off keeps the 393,216 bucket the largest the kernels serve (the 1M bucket
+    on the torch route), on routes Pl <= 32768 to the kernel."""
+    code = ("from merlin.serving.glm5_flash.neuron.ops import dsa\n"
+            "print(dsa.CP_SELECT_MAX_POOLS, dsa.cp_select_uses_kernel(8, 32768, 8), dsa.cp_select_uses_kernel(16, 12288, 8),"
+            " dsa.cp_select_uses_kernel(8, 65536, 8))")
+    env = dict(os.environ, GLM_CP_SELECT_CHUNKED=flag)
+    out = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT, capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.split()[-4:] == [str(expect), str(expect == 32768), "True", "False"], out.stdout

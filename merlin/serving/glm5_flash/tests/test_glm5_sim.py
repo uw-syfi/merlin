@@ -5,7 +5,7 @@ Runs without Trainium hardware, checkpoints, or the Neuron SDK (`nki` / `neuronx
 - Real multi-replica `ReplicaScheduler` replay (8k1k waves, R1 cap probe, AgentX PrefixCache +
   host-DRAM spill/fill tier + coalescing + MTP `SynAccept`, `AGENTX_C1` solo, `TRN2_1CHIP`)
 - 1-chip L1 bench row ingestion (`KernelRow` AND flat ServingStudioSim `glm5-trn2` JSONL)
-- `kernel_bench.py --backend ref --tiny` parity & schema export on all 4 ops
+- `kernel_bench.py --backend ref --tiny` parity & schema export on all 5 ops
 - Checked-in `baselines/alignment.json`, `l1_rows.jsonl`, `sssim_bench/`, and ServingStudioSim YAMLs
 """
 
@@ -288,7 +288,7 @@ def test_trace_loaders_and_replay_cli_ab(tmp_path):
     assert res["candidate"]["tok_per_s_per_chip"] > res["baseline"]["tok_per_s_per_chip"]
 
 
-@pytest.mark.parametrize("op", ["mhc_pre", "mhc_post", "moe_decode", "kda_decode"])
+@pytest.mark.parametrize("op", ["mhc_pre", "mhc_post", "moe_decode", "kda_decode", "dsa_cp_select"])
 def test_kernel_bench_ref_tiny_exports_both_formats(op, tmp_path):
     pytest.importorskip("torch")
     from merlin.serving.glm5_flash.sim.kernel_bench import main as kb_main

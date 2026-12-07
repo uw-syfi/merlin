@@ -309,6 +309,73 @@ def _hit_tokens(incl: torch.Tensor, T: int, B: int = 128) -> torch.Tensor:
     return bidx * B + inner
 
 
+def prefill_tables_det_balanced(ids, w, local_experts, W: int) -> dict:
+    """Deterministic dense-combine work tables balanced over the two LNC programs (ERGO_MOE_PREFILL_BALANCE).
+
+    Each token on the rank's hottest local slot receives a swap bit q(t) = parity of the sum of its own K expert ids.
+    When swapping shortens the longer program's item list, a token with q = 1 runs ALL its routes on this rank on the
+    other program: (slot e, token t) -> program (e % 2) xor q(t). A token's two per-program partial sums are identical
+    to `prefill_tables_dev(det=True)` and merely trade planes, so `plane0 + plane1` is bitwise identical.
+    """
+    dev = ids.device
+    T, _K = ids.shape
+    E_L = local_experts.shape[0]
+    Tb, U = 128, PREFILL_ITEM_ROWS
+    f32, i64 = torch.float32, torch.int64
+    ids = ids.to(i64)
+    loc = local_experts.to(dev).to(i64)
+    hitk = (ids.unsqueeze(-1) == loc.view(1, 1, E_L))                             # [T, K, E_L]
+    m = hitk.any(1).to(f32)                                                       # [T, E_L]
+    ev = torch.arange(E_L, device=dev, dtype=f32)
+    par = torch.remainder(ev, 2.0)                                                # slot -> default program
+    cnt = m.sum(0)
+    hot = (cnt >= cnt.max()).to(f32) * (cnt > 0).to(f32)                          # [E_L]
+    q = torch.remainder(ids.clamp_min(0).sum(1).to(f32), 2.0) * ((m * hot.view(1, E_L)).sum(1) > 0).to(f32)
+    nit_a = torch.floor((cnt + (U - 1)) / U)
+    items_a = torch.stack([(nit_a * (par == p_).to(f32)).sum() for p_ in (0.0, 1.0)])
+    cq = torch.stack([(m * (1.0 - q).view(T, 1)).sum(0), (m * q.view(T, 1)).sum(0)])  # [2 (q), E_L]
+    nq = torch.floor((cq + (U - 1)) / U)
+    sp = torch.stack([torch.remainder(par + p_, 2.0) for p_ in (0.0, 1.0)])       # [2 (p), E_L] subset of (p, e)
+    items_b = torch.stack([(nq[0] * (sp[p_] == 0).to(f32) + nq[1] * (sp[p_] == 1).to(f32)).sum() for p_ in (0, 1)])
+    use = (items_b.max() < items_a.max()).to(f32)                                 # swap only if it helps
+    qe = q * use
+    mq = torch.stack([m * (1.0 - qe).view(T, 1), m * qe.view(T, 1)])              # [2 (s), T, E_L]
+    cq = mq.sum(1)                                                                # [2, E_L]
+    nq = torch.floor((cq + (U - 1)) / U)
+    cp_ = torch.stack([torch.where(sp[p_] == 0, cq[0], cq[1]) for p_ in (0, 1)])  # [2 (p), E_L]
+    np_ = torch.stack([torch.where(sp[p_] == 0, nq[0], nq[1]) for p_ in (0, 1)])
+    cum = torch.cumsum(np_, 1)
+    first = cum - np_
+    wi = torch.arange(W, device=dev, dtype=f32)
+    sl = torch.arange(Tb, device=dev, dtype=f32).view(1, Tb)
+    prow = torch.remainder(wi, 2.0)                                               # table row -> program
+    krow = torch.floor(wi / 2)                                                    # index within the program
+    pr = prow.to(i64)
+    cum_r = cum.index_select(0, pr)                                               # [W, E_L]
+    busy = krow < cum_r[:, -1]
+    cand = torch.where(cum_r > krow.view(W, 1), ev.view(1, E_L).expand(W, E_L),
+                       torch.full((W, E_L), float(E_L), device=dev))
+    item_e = torch.where(busy, cand.amin(1), prow).clamp_max(E_L - 1)             # pad items: own slot, no rows
+    oh_e = (item_e.view(W, 1) == ev.view(1, E_L)).to(f32)
+    first_r = (first.index_select(0, pr) * oh_e).sum(1)
+    cnt_r = (cp_.index_select(0, pr) * oh_e).sum(1)
+    s_r = (sp.index_select(0, pr) * oh_e).sum(1)                                  # the row's subset
+    j = (krow - first_r).view(W, 1) * U + sl
+    valid = (j < cnt_r.view(W, 1)) & busy.view(W, 1) & (sl < U)
+    tok_of = _hit_tokens(torch.cumsum(torch.cat([mq[0], mq[1]], 1), 0), T).view(2, E_L, T)
+    flat = ((s_r.view(W, 1) * E_L + item_e.view(W, 1)) * T + j.clamp(0, T - 1)).to(i64).reshape(-1)
+    tok = tok_of.reshape(-1).index_select(0, flat).view(W, Tb)
+    item_src = torch.where(valid, tok, torch.full_like(tok, T))
+    n_max = cum[:, -1].max()
+    n_items = torch.stack([n_max for _ in range(2)]).view(2, 1)                   # equal trip counts
+    wl = (w.float().unsqueeze(-1) * hitk.to(f32)).sum(1)                          # [T, E_L] route weights
+    wl = torch.cat([wl, torch.zeros(1, E_L, device=dev)])                         # row T: pads
+    slot_w = wl.reshape(-1).index_select(0, (item_src * E_L + item_e.view(W, 1)).to(i64).reshape(-1)).view(W, Tb)
+    i32 = torch.int32
+    return dict(item_e=item_e.to(i32).view(W, 1), item_src=item_src.to(i32), n_items=n_items.to(i32),
+                slot_w=slot_w)
+
+
 def prefill_tables_dev(ids, w, owner, own, own_valid, local_experts, rank: int, world: int, W: int, C: int,
                        det: bool = True) -> dict:
     """Device-friendly option-A prefill tables (`ep_prefill_tables` + `prefill_a2a_tables` in one, no sort / scatter:

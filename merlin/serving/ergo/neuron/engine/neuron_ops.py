@@ -174,6 +174,7 @@ def ffn_moe_body(x, a, n, gate, ups, ups_s, downs, downs_s, enorm, sh_up_T, sh_d
     """MoE layer, EP over the world (all-gather dispatch): every rank routes the rows of all DP groups (`gath`),
     computes its local experts densely with routing-weight masks and its shared-expert TP slice, and one reduction
     (`red`) of [routed | shared] partials returns the own group's rows."""
+    assert gate.dim() == 2 and gate.shape[0] > 1, "torch MoE needs the [H, E] router (moe_kl.gate_full for ONE_COPY)"
     x = _gate(_rms(a, n["post_attention_norm"], eps), x, n["post_attention_residual"])
     hf = gath(_rms(x, n["ffn_norm"], eps))
     rmask = gath(rmask)
@@ -328,17 +329,20 @@ def moe_pre_body(x, a, n, gate_b, bias_r, gate, rmask, *, kernel_router: bool, t
                  gath=lambda t: t):
     """MoE pre-step: residual update after attention, ffn_norm, and router."""
     from merlin.serving.ergo.neuron.ops import moe_device as MD
+    from .moe_kl import gate_full
+    En = bias_r.shape[1] if bias_r is not None else gate.shape[1]
     x = _gate(_rms(a, n["post_attention_norm"], eps_g()), x, n["post_attention_residual"])
     h = gath(_rms(x, n["ffn_norm"], eps_g()).to(MM))
     rmask = gath(rmask)
     if kernel_router:
         w8, ids = MD.route(h, {"gate_b": gate_b, "bias_r": bias_r})
     else:
+        gate = gate_full(gate, {"gate_b": gate_b, "bias_r": bias_r})
         sc = torch.sigmoid(h.float() @ gate.float())
         ids = torch.topk(sc + n["router_bias"], top_k, dim=-1).indices.to(torch.int32)
         w8 = sc.gather(1, ids.long())
         w8 = (w8 / (w8.sum(-1, keepdim=True) + 1e-20) * scaling).to(MM).float()
-    return x, h, w8 * rmask, _spread_pads(ids, rmask, gate.shape[1])
+    return x, h, w8 * rmask, _spread_pads(ids, rmask, En)
 
 
 EPS = 1e-12
@@ -507,11 +511,13 @@ class NeuronOps:
                       kind="global" if c.is_global(i) else "local")
             if c.is_moe(i):
                 Fs, dsh = c.shared_intermediate_size // layout.dense_tp, di
-                Ld["gate"] = to(synth.full(p + "gate"))
+                one_copy = os.environ.get("ERGO_MOE_ONE_COPY", "0") == "1" and layout.moe_tp == 1
+                # ERGO_MOE_ONE_COPY: no device copy of the torch router [H, E] (252 MiB/rank); served routers read
+                # blocked gate_b, and torch-router paths rebuild [H, E] via moe_kl.gate_full
+                Ld["gate"] = to(torch.zeros(1, dtype=torch.bfloat16)) if one_copy else to(synth.full(p + "gate"))
                 Ld["sh_up_T"] = to(synth.rows(p + "shared_up_T", dsh * Fs, (dsh + 1) * Fs))
                 Ld["sh_down"] = to(synth.rows(p + "shared_down", dsh * Fs, (dsh + 1) * Fs))
                 ex = [synth.expert(i, e) for e in range(self.e0, self.e0 + self.e_per)]
-                one_copy = os.environ.get("ERGO_MOE_ONE_COPY", "0") == "1" and layout.moe_tp == 1
                 if one_copy:  # kernel layout built on the host at load: the torch copy never reaches the device
                     from merlin.serving.ergo.neuron.ops import moe_device as MD
                     Lk = MD.ep_layer_weights(torch.stack([x[0] for x in ex]), torch.stack([x[1] for x in ex]),
@@ -528,7 +534,9 @@ class NeuronOps:
                     Ld["ups_s"] = to(torch.stack([x[1] for x in ex]))
                     Ld["downs"] = to(torch.stack([x[2] for x in ex]))
                     Ld["downs_s"] = to(torch.stack([x[3] for x in ex]))
-                Ld["enorm"] = to(en[self.e0:self.e0 + self.e_per].contiguous())
+                # ONE_COPY: share the kernel copy's nw (fp32, 7.9 MiB/rank) instead of a second device tensor
+                Ld["enorm"] = (self._nki_L_load[i]["nw"] if one_copy
+                               else to(en[self.e0:self.e0 + self.e_per].contiguous()))
             else:
                 F = c.first_dense_intermediate_size // layout.dense_tp
                 Ld["up"] = to(synth.rows(p + "up", di * F, (di + 1) * F))
@@ -609,6 +617,8 @@ class NeuronOps:
         "block_prefill": int,
         "cp_fixed_pages": int,
         "cp_flat_dq": int,
+        "cp_dyn_flat": int,
+        "cp_dyn_flat_shared": int,
         "local_attn": str,
         "moe_decode": str,
         "moe_prefill": str,
@@ -630,6 +640,16 @@ class NeuronOps:
             from . import cp_attn as CPA
             self.options[key] = int(value)
             CPA.FLAT_DQ = bool(self.options[key])
+        elif key == "cp_dyn_flat":
+            from . import cp_attn as CPA
+            if int(value) not in (0, 1, 2):
+                raise ValueError(f"cp_dyn_flat={value!r} (choices 0, 1, 2)")
+            CPA.DYN_FLAT = int(value)
+            self.options[key] = int(value)
+        elif key == "cp_dyn_flat_shared":  # with cp_dyn_flat, SHARED_S verify groups' parts too (default 1)
+            from . import cp_attn as CPA
+            CPA.DYN_FLAT_SHARED = int(bool(int(value)))
+            self.options[key] = CPA.DYN_FLAT_SHARED
         elif key == "local_attn":
             if value not in ("torch", "nki", "fused", "fusedn"):
                 raise ValueError(f"local_attn={value!r} not available (choices ('torch', 'nki', 'fused', 'fusedn'))")
@@ -680,6 +700,7 @@ class NeuronOps:
                     Ld.pop(k, None)
                 gc.collect()
             enorm = Ld["enorm"].cpu()
+            assert Ld["gate"].dim() == 2, "kernel layout needs the [H, E] router (no ONE_COPY placeholder here)"
             Lk = MD.ep_layer_weights(up, us, dn, ds, enorm, Ld["gate"].cpu().to(torch.bfloat16),
                                      Ld["n"]["router_bias"].cpu(), list(range(self.e_per)))
             Lk["local"] = torch.tensor(loc, dtype=torch.int64)
@@ -687,7 +708,10 @@ class NeuronOps:
             self._nki_L[i] = {k: (v.to(self.dev) if isinstance(v, torch.Tensor) else v) for k, v in Lk.items()}
 
     LAG = 24  # NRT queues at most 63 executions per core: wait on a fresh output at least LAG launches back
-    QMAX = 56  # hard bound on queued launches when no fresh output is old enough (below NRT's 63)
+    # Queued launch output bytes (including rewritten buffers) above which the throttle waits too (j605: with only
+    # the LAG count, 24 queued nki2 prefill launches held ~0.75-1.4 GiB of region buffers alive and OOMed C32 warm-up
+    # at 3600 pages). Decode (~1 MB) keeps full LAG; prefill steps keep the old throttle via `_pre_step`.
+    TIMED_MAX_MB = 128.0
 
     def _fresh(self, o) -> bool:
         """True if `o` is a fresh tensor, not the persistent `self.a_out` buffer rewritten in place by attention
@@ -708,20 +732,39 @@ class NeuronOps:
         if not self.profile:
             out = fn(*a, **k)
             o = out[0] if isinstance(out, (tuple, list)) else out
+            if self.__dict__.get("_pre_step"):
+                # Prefill steps keep the old throttle (~1 execution in flight): queued nki2 prefill executions hold
+                # their region buffers beyond their outputs, OOMing C32 warm-up at 3600 pages (j605 / j610 / j614).
+                q0 = self.__dict__.setdefault("_inflight_old", [])
+                q0.append(o)
+                if len(q0) > self.LAG:
+                    q0.pop(0).reshape(-1)[:1].cpu()
+                return out
+            self.__dict__.pop("_inflight_old", None)  # decode step: release prefill queue references
             q = self.__dict__.setdefault("_inflight", [])
             n = self.__dict__["_nlaunch"] = self.__dict__.get("_nlaunch", 0) + 1
-            if self._fresh(o):
-                q.append((n, o))
-            w = None
-            while q and n - q[0][0] >= self.LAG:  # newest fresh output at least LAG launches back
-                w = q.pop(0)
+            nb = sum(t.numel() * t.element_size() for t in (out if isinstance(out, (tuple, list)) else (out,))
+                     if hasattr(t, "numel") and hasattr(t, "element_size"))
+            q.append((n, o if self._fresh(o) else None, nb))  # every launch; wait target only if fresh
+            qb = self.__dict__.get("_qbytes", 0) + nb
+            cap = self.TIMED_MAX_MB * 2 ** 20
+            w, tail_alias = None, False
+            while q and (n - q[0][0] >= self.LAG or (cap > 0 and qb > cap)):
+                e = q.pop(0)
+                qb -= e[2]
+                w, tail_alias = (e, False) if e[1] is not None else (w, True)
+            if tail_alias:  # newest popped launch has no fresh output: next fresh one covers it (in order), else drain
+                while q and q[0][1] is None:
+                    qb -= q.pop(0)[2]
+                if q:
+                    w = q.pop(0)
+                    qb -= w[2]
+                else:
+                    w, qb = (n, o, 0), 0
             if w is not None:
                 w[1].reshape(-1)[:1].cpu()
                 self.__dict__["_nwaited"] = w[0]
-            elif n - self.__dict__.get("_nwaited", 0) >= self.QMAX:  # no fresh output old enough: drain once
-                (q.pop(-1)[1] if q else o).reshape(-1)[:1].cpu()
-                q.clear()
-                self.__dict__["_nwaited"] = n
+            self.__dict__["_qbytes"] = qb
             return out
         t0 = time.perf_counter()
         out = fn(*a, **k)
@@ -825,7 +868,9 @@ class NeuronOps:
         if c.get("kind") == "sp_prefill":
             rows = max(rows, SP_TQ)  # (plan_rows pads SP steps)
         R = bucket(rows, (16, 64, 256, 1024, 2048, 4096)) if self.dp > 1 else bucket(rows)
-        md = (self.options.get("moe_decode", "torch"), self.options.get("moe_prefill", "torch"))
+        from . import cp_attn as CPA
+        md = (self.options.get("moe_decode", "torch"), self.options.get("moe_prefill", "torch"),
+              (CPA.DYN_FLAT, CPA.DYN_FLAT_SHARED))
         if n == 1:
             md = md + (self.options.get("local_attn", "torch"),)
             R = bucket(rows, DECODE_ROWS)  # as plan_rows
@@ -1061,6 +1106,7 @@ class NeuronOps:
         if step.batch.spec and ahead is None:  # dspark (docs/perf/dspark.md): verify-block local slots, captures
             self._spec_begin(step, launches, gdec, scratch_l)
         self.launches = launches  # host index tensors (engine2: shipped once per step, see _dev_launches / block)
+        self.__dict__["_pre_step"] = any(ln["Tq"] > 1 for ln in launches)  # (_timed: prefill steps keep old throttle)
         rm = torch.zeros(R, 1)
         rm[:sum(s.n for s in seqs)] = 1.0
         self._rm_host, self._step_now = rm, step

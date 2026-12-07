@@ -351,7 +351,8 @@ def verify_ops_weights(ops, sw: ShardWeights, layers=None, experts: int = 2) -> 
             cmp(p + kk, Ld["n"][kk], vv)
         if c.is_moe(i):
             Fs = c.shared_intermediate_size // ops.layout.dense_tp
-            cmp(p + "gate", Ld["gate"], sw.full(p + "gate"))
+            from .moe_kl import gate_full  # ONE_COPY: no device copy — compare the one rebuilt from gate_b
+            cmp(p + "gate", gate_full(Ld["gate"], (getattr(ops, "_nki_L", None) or {}).get(i, {})), sw.full(p + "gate"))
             cmp(p + "sh_up_T", Ld["sh_up_T"], sw.rows(p + "shared_up_T", sw.di * Fs, (sw.di + 1) * Fs))
             cmp(p + "sh_down", Ld["sh_down"], sw.rows(p + "shared_down", sw.di * Fs, (sw.di + 1) * Fs))
             js = sorted({0, sw.e_per - 1, sw.e_per // 2})[:max(1, experts)]

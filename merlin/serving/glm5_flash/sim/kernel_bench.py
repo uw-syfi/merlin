@@ -510,11 +510,98 @@ def _bench_kda_decode(backend: str, skew: str, tiny: bool, iters: int, seed: int
     )
 
 
+CP_SELECT_CP = 8  # ARENA_CP of the AgentX C1 / C32 layouts
+CP_SELECT_ROWS = 8  # C1 solo verify (`8s`); 16 is spec_16
+
+
+def _bench_dsa_cp_select(backend: str, skew: str, tiny: bool, iters: int, seed: int) -> KernelRow:
+    """The CP decode site's local exact top-512 + compaction (`dsa_cp_select_nki.cp_local_select_tkg`) at the
+    1,048,576-token bucket (Pl = 32768 local pools at cp 8, the chunked compaction of issue #15) against the torch route
+    it replaces there (`cp_local_select` + `compact_pools`). Parity is bitwise (`parity_max_abs` = mismatching ids);
+    device rows time both routes as one compiled region each (`runtime.device_bench`, device-side ms) and carry the torch
+    route's time in meta."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    cp = CP_SELECT_CP
+    b, pl = (4, 16384) if tiny else (CP_SELECT_ROWS, 32768)
+    g = torch.Generator().manual_seed(seed)
+    sc = torch.randn(b, pl, generator=g) * 3.0
+    sc[:, ::13] = -0.0
+    sc[0] = torch.randint(0, 5, (pl,), generator=g).float() * 0.5  # exact ties across every compaction chunk
+    rank = torch.arange(b, dtype=torch.int32) % cp
+    base_r = ((torch.arange(b, dtype=torch.int32) * 7 + 3) * dsa.stripe(cp) + rank).to(torch.int32)
+    nvis = torch.full((b,), pl * cp, dtype=torch.int32)
+    nvis[1] = 3000
+    start = (4 * nvis - 1).to(torch.int32)
+    ref = dsa.cp_local_select_ref(sc, base_r, start, cp)
+    device_ms = 0.0
+    meta: dict[str, Any] = {"cp": cp, "local_pools": pl, "context_tokens": pl * cp * dsa.KPOOL}
+
+    def mism(sel) -> float:
+        return float((sel.cpu() != ref).sum())
+
+    if backend == "ref":
+        max_abs = mism(dsa.cp_local_select_ref(sc, base_r, start, cp))
+    elif backend == "birsim":
+        raise ValueError("dsa_cp_select: BIRSim runs in test_dsa_cp_select_nki.py::test_neff_compile_and_birsim "
+                         "(the static cp needs a source-level wrapper)")
+    elif backend == "sim":
+        import nki
+        import numpy as np
+
+        from merlin.serving.glm5_flash.neuron.ops.dsa_cp_select_nki import cp_local_select_tkg
+
+        kw = {"sc": sc.numpy(), "base_r": base_r.numpy(), "start": start.numpy()}
+        out = nki.simulate(nki.jit(cp_local_select_tkg))[2](**kw, cp=cp)
+        out = out[0] if isinstance(out, (tuple, list)) else out
+        max_abs = mism(torch.from_numpy(np.asarray(out, dtype=np.int32).reshape(b, -1)))
+    elif backend == "device":
+        from merlin.serving.glm5_flash.neuron import runtime as RT
+
+        def nki_route(sc, base_r, start):
+            return dsa._cp_select_call(0, sc, base_r, start, cp=cp, debug=0)
+
+        def torch_route(sc, base_r, start):
+            _, rk = dsa.cp_split_base(base_r, cp)
+            gidx = dsa.cp_local_pool_index(pl // dsa.PK_PAGE, rk, cp)
+            lsel = dsa.cp_local_select(sc, gidx, torch.div(start + 1, dsa.KPOOL, rounding_mode="floor"))
+            return dsa.compact_pools(lsel)[0]
+
+        args = [t.to(RT.device(0)) for t in (sc, base_r, start)]
+        max_abs = 0.0
+        for name, fn in (("nki", nki_route), ("torch", torch_route)):
+            cf = RT.compile(fn)
+            max_abs = max(max_abs, mism(cf(*args)))
+            ms = round(RT.device_bench(cf, *args, iters=max(1, iters), warm=3)["total_median_ms"], 4)
+            if name == "nki":
+                device_ms = ms
+            else:
+                meta["torch_device_ms"] = ms
+    else:
+        raise ValueError(f"Unknown backend {backend!r}")
+
+    return KernelRow(
+        kind="dsa_cp_select",
+        args={"batch_size": b, "local_pools": pl, "cp": cp, "topk": dsa.TOPK_POOLS, "dtype": "fp32"},
+        device_ms=device_ms,
+        impl="nki_chunked",
+        backend=backend,
+        provenance=f"kernel_bench:dsa_cp_select:{backend}",
+        skew=skew,
+        parity_max_abs=max_abs,
+        parity_rel_l2=0.0 if max_abs == 0 else 1.0,
+        meta=meta,
+    )
+
+
 OPS = {
     "mhc_pre": _bench_mhc_pre,
     "mhc_post": _bench_mhc_post,
     "moe_decode": _bench_moe_decode,
     "kda_decode": _bench_kda_decode,
+    "dsa_cp_select": _bench_dsa_cp_select,
 }
 
 

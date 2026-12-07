@@ -50,6 +50,8 @@ reference's stable descending sort. Both give the identical set as `ops.indexer_
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -1612,10 +1614,12 @@ def cp_merge_select(cs, cj, k: int = TOPK_POOLS):
 # uc-c1 plan 5: the CP decode site's selections as NKI kernels (`dsa_cp_select_nki`): the local exact top-512 + its
 # compaction (`cp_local_select` + `compact_pools`) and the merge-select over the cp x 512 all-gathered candidates
 # (`cp_merge_select` + this rank's slice), the same rule bit for bit. "torch": the reference functions (the parent
-# revision's graph). The kernels serve a local pool count Pl in (512, CP_SELECT_MAX_POOLS] (the compaction's SBUF
-# tiles: up to the 393,216 bucket at cp 8) and B <= 16 rows; any other shape runs the torch functions.
+# revision's graph). The kernels serve a local pool count Pl in (512, CP_SELECT_MAX_POOLS] and B <= 16 rows; any other
+# shape runs the torch functions. Up to 12288 (the 393,216 bucket at cp 8) the compaction is one nonzero_with_count;
+# GLM_CP_SELECT_CHUNKED=1 (opt-in until the device gate) serves up to dsa_cp_select_nki.NT_MAX * 128 = 32768 (the
+# 1,048,576 bucket at cp 8) with the chunked compaction instead of the torch radix / lift + compact_pools chain.
 CP_SELECT = "nki"
-CP_SELECT_MAX_POOLS = 12288  # dsa_cp_select_nki.NT_MAX * 128
+CP_SELECT_MAX_POOLS = 32768 if os.environ.get("GLM_CP_SELECT_CHUNKED", "0") == "1" else 12288
 CP_SELECT_MAX_ROWS = 16
 _CP_SELECT_OVERRIDE = None  # test hook: (local(sc, base_r, start, cp=, debug=) -> sel [, pick], merge(g, base_r, cp=,
 #   debug=) -> keep fp32 [, keep_all fp32]) in the kernels' contract (`cp_local_select_ref`, `cp_merge_select_ref`)
@@ -1629,7 +1633,7 @@ def _make_cp_select_kernels():
         from . import dsa_cp_select_nki as K
     except ImportError:
         return None
-    assert K.NT_MAX * 128 == CP_SELECT_MAX_POOLS and K.TOPK == TOPK_POOLS == PK_PAGE, (K.NT_MAX, K.TOPK, PK_PAGE)
+    assert CP_SELECT_MAX_POOLS <= K.NT_MAX * 128 and K.TOPK == TOPK_POOLS == PK_PAGE, (K.NT_MAX, K.TOPK, PK_PAGE)
     return wrap_nki(nki.jit(K.cp_local_select_tkg)), wrap_nki(nki.jit(K.cp_merge_select_tkg))
 
 
