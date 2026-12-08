@@ -636,6 +636,12 @@ class NeuronOps:
             self.pools[i] = (torch.zeros(n_pages * PAGE, kvh, D, dtype=mm_dtype, device=device),
                              torch.zeros(n_pages * PAGE, kvh, D, dtype=mm_dtype, device=device))
         self.host: dict = {}
+        # ERGO_HOST_SAVE_ONCE=1 | verify (issue #80, opt-in): host-tier pages replicated in the TP pair sharing a KV head
+        # (attn_tp > KV heads: local pages + replicated global pages) saved once in a /dev/shm slab of the pair
+        # (host_slab.py); default off: the private per-rank dict above, unchanged
+        self.kv_dup = layout.attn_tp // Hkv if layout.attn_tp > Hkv else 1
+        self._hkv_mode = os.environ.get("ERGO_HOST_SAVE_ONCE", "0").strip().lower()
+        self.hkv = None
         self._spec_on = self._spec_verify = False  # dspark: target-layer captures / a verify block (begin)
         self._compile()
 
@@ -684,6 +690,8 @@ class NeuronOps:
             for t in pl:  # K, V (+ the FP8 scales)
                 t.copy_(torch.zeros(t.shape, dtype=t.dtype, device=t.device))
         self.host.clear()
+        if self.__dict__.get("hkv") is not None:
+            self.hkv.reset()
         self.times.clear()
         if getattr(self, "dspark", None) is not None:  # the draft ring too (warm-up / service reset)
             self.dspark.reset()
@@ -863,6 +871,8 @@ class NeuronOps:
 
     # ---------------------------------------------------------------------------------------------- engine API
     def run_ops(self, ops) -> None:
+        if self.__dict__.get("_hkv_mode", "0") not in ("", "0", "off") and self.kv_dup > 1:
+            return self._run_ops_save_once(ops)
         for op in ops:
             if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:  # striped: local page G // ns
                 G = op[2] if op[0] == "spill" else op[3]
@@ -885,6 +895,81 @@ class NeuronOps:
                 self.host.pop(op[1], None)
             elif op[0] == "lsync":
                 ring_sync(self, op, self.r_lsync)
+
+    # ---------------------------------------------------------------------------------------------- save-once host tier
+    def _hkv_get(self):
+        """The pair's shared slab (host_slab.SaveOnceHost), created at the first KV ops (every pair member runs the
+        same op lists, so all of them get here at the same step). ERGO_HOST_SAVE_ONCE_SLOTS: capacity in pages per pool
+        kind (sparse; a full slab sends further pages to the private dicts)."""
+        if self.hkv is None:
+            from .host_slab import SaveOnceHost
+            specs = {}
+            for pool in ("g", "l"):
+                ls = [i for i in self.pools if (self.L[i]["kind"] == "global") == (pool == "g")]
+                specs[pool] = [[((PAGE, *t.shape[1:]), t.dtype) for t in self.pools[i]] for i in ls]
+            n = int(os.environ.get("ERGO_HOST_SAVE_ONCE_SLOTS", "24576"))
+            store = self.__dict__.get("_hkv_store")
+            if store is None:
+                import torch.distributed as dist
+                store = dist.distributed_c10d._get_default_store()
+            u = self.layout.attn_coords(self.rank)[2] % self.kv_dup
+            self.hkv = SaveOnceHost(specs, {p: n for p in specs}, u, self.kv_dup,
+                                    f"ergo/host_save_once/r{self.rank - u}", store, rank=self.rank,
+                                    verify=self._hkv_mode == "verify",
+                                    timeout_s=float(os.environ.get("ERGO_HOST_SAVE_ONCE_TIMEOUT_S", "600")))
+        return self.hkv
+
+    def _run_ops_save_once(self, ops) -> None:
+        """run_ops with the pair-shared host slab: pages replicated in the pair (local pool; global pool below the
+        gated split, ids < cp * R) are spilled once by the owner and filled by every member from the slab; split pages
+        and pages past a full slab use the private dict as run_ops. Every op advances the pair's stream position."""
+        h = self._hkv_get()
+        rep_g = (self.smap.cp * self.smap.R) if self.smap is not None else None
+        for op in ops:
+            h.begin()
+            if op[0] in ("spill", "fill"):
+                pool = op[1]
+                G = op[2] if op[0] == "spill" else op[3]
+                shared = pool == "l" or rep_g is None or G < rep_g
+                if op[1] == "g" and self.cp > 1:  # striped: local page G // ns
+                    loc = self.smap.local_on(G, self.g, self.pair_u)
+                    if loc is None:  # the pair partner's split stripe (same DP group's op list)
+                        h.end()
+                        continue
+                    op = (op[0], "g", loc, op[3]) if op[0] == "spill" else (op[0], "g", op[2], loc)
+                ls = [i for i in self.pools if (self.L[i]["kind"] == "global") == (pool == "g")]
+                if op[0] == "spill":
+                    _, _, page, hid = op
+                    slot = h.spill_slot(pool, hid) if shared else None
+                    if slot is None:  # private (split page, or the slab is full: on every member alike)
+                        h.release(hid)
+                        self.host[hid] = [tuple(t[page * PAGE:(page + 1) * PAGE].to("cpu", copy=True)
+                                                for t in self.pools[i]) for i in ls]
+                    else:
+                        self.host.pop(hid, None)
+                        if h.owner:
+                            h.write(pool, slot, [self.pools[i] for i in ls], page, PAGE)
+                        else:
+                            h.stats["skipped_d2h"] += 1
+                            if h.verify:
+                                h.check(pool, slot, [self.pools[i] for i in ls], page, PAGE)
+                else:
+                    _, _, hid, page = op
+                    e = h.fill_slot(hid)
+                    if e is None:
+                        for i, parts in zip(ls, self.host[hid]):
+                            for t, x in zip(self.pools[i], parts):
+                                t[page * PAGE:(page + 1) * PAGE] = x.to(self.dev)
+                    else:
+                        for i, vs in zip(ls, h.views[pool]):
+                            for t, v in zip(self.pools[i], vs):
+                                t[page * PAGE:(page + 1) * PAGE] = v[e[1]].to(self.dev)
+            elif op[0] == "hfree":
+                if not h.release(op[1]):
+                    self.host.pop(op[1], None)
+            elif op[0] == "lsync":
+                ring_sync(self, op, self.r_lsync)
+            h.end()
 
     def warm_lsync(self) -> None:
         """Compile + load the ring-sync region (one graph, LSYNC_PAGES padded): a no-op sync of scratch pages. Every
