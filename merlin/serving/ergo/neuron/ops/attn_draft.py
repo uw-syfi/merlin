@@ -44,13 +44,16 @@ def ring_attn_kernel(qT, qTf, KT, V, rp, apos, lo, knT, vn, bbias):
     assert nT * PAGE == RT and Q <= PAGE and 2 * Q * 4 <= 2048, (RT, Q)
     f32, bf16 = nl.float32, nl.bfloat16
     _, n_prg, prg = get_verified_program_sharding_info("ring_attn", (0, 1), 2)
+    # Every DMA in ring_attn_kernel is static (no runtime offset): use compile-time descriptors
+    # (dge_mode.none; j961: 0.0926 -> 0.0830 ms/call, -10%, bitwise identical).
+    dge = nisa.dge_mode.none
     out = nl.ndarray((CQ, D), dtype=f32, buffer=nl.shared_hbm)
     ap = nl.ndarray((PAGE, 1), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(ap, apos)
+    nisa.dma_copy(ap, apos, dge_mode=dge)
     lo_sb = nl.ndarray((PAGE, Q), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(lo_sb, lo)
+    nisa.dma_copy(lo_sb, lo, dge_mode=dge)
     bb_sb = nl.ndarray((PAGE, Q), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(bb_sb, bbias)
+    nisa.dma_copy(bb_sb, bbias, dge_mode=dge)
     ones_row = nl.ndarray((1, PAGE), dtype=f32, buffer=nl.sbuf)
     nisa.memset(ones_row, value=1.0)
     ones_sq = nl.ndarray((PAGE, PAGE), dtype=f32, buffer=nl.sbuf)
@@ -61,25 +64,25 @@ def ring_attn_kernel(qT, qTf, KT, V, rp, apos, lo, knT, vn, bbias):
             continue
         cols = slice(c * Q, (c + 1) * Q)
         q_sb = nl.ndarray((D, Q), dtype=bf16, buffer=nl.sbuf)
-        nisa.dma_copy(q_sb, qT[:, cols])
+        nisa.dma_copy(q_sb, qT[:, cols], dge_mode=dge)
         qf_sb = nl.ndarray((D, Q), dtype=f32, buffer=nl.sbuf)
-        nisa.dma_copy(qf_sb, qTf[:, cols])
+        nisa.dma_copy(qf_sb, qTf[:, cols], dge_mode=dge)
         kn_sb = nl.ndarray((D, PAGE), dtype=f32, buffer=nl.sbuf)
-        nisa.dma_copy(kn_sb, knT[c])
+        nisa.dma_copy(kn_sb, knT[c], dge_mode=dge)
         vn_sb = nl.ndarray((PAGE, D), dtype=f32, buffer=nl.sbuf)
-        nisa.dma_copy(vn_sb, vn[:, c * D:(c + 1) * D])
+        nisa.dma_copy(vn_sb, vn[:, c * D:(c + 1) * D], dge_mode=dge)
         st = _State(nl, nisa, Q, D)
         for ci, (t0, t1) in enumerate(chunks):  # online softmax across the chunks (the block tile in the last)
             n = t1 - t0
             last = ci == len(chunks) - 1
             G = n + (1 if last else 0)
             kt_sb = nl.ndarray((D, n * PAGE), dtype=bf16, buffer=nl.sbuf)
-            nisa.dma_copy(kt_sb, KT[c][:, t0 * PAGE:t1 * PAGE])
+            nisa.dma_copy(kt_sb, KT[c][:, t0 * PAGE:t1 * PAGE], dge_mode=dge)
             v_sb = nl.ndarray((PAGE, n, D), dtype=bf16, buffer=nl.sbuf)  # v_sb[p, t] = V[(t0 + t)*128 + p]
             nisa.dma_copy(dst=v_sb, src=V.ap(pattern=[[kvh * D, PAGE], [PAGE * kvh * D, n], [1, D]],
-                                             offset=t0 * PAGE * kvh * D + c * D))
+                                             offset=t0 * PAGE * kvh * D + c * D), dge_mode=dge)
             rp_sb = nl.ndarray((PAGE, n), dtype=f32, buffer=nl.sbuf)
-            nisa.dma_copy(rp_sb, rp[:, t0:t1])
+            nisa.dma_copy(rp_sb, rp[:, t0:t1], dge_mode=dge)
             # mask bias [128, G, Q]: (RP < apos) & (RP > lo[q]) on the ring tiles, the block tile from bbias
             bias = nl.ndarray((PAGE, G, Q), dtype=f32, buffer=nl.sbuf)
             c1 = nl.ndarray((PAGE, n), dtype=f32, buffer=nl.sbuf)
@@ -115,7 +118,7 @@ def ring_attn_kernel(qT, qTf, KT, V, rp, apos, lo, knT, vn, bbias):
         nisa.reciprocal(dst=lsafe, data=lsafe)
         on = nl.ndarray((D, Q), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=on, data1=st.o, data2=lsafe, op=nl.multiply, engine=nisa.engine.vector)
-        nisa.dma_copy(dst=out.ap(pattern=[[1, D], [D, Q]], offset=c * Q * D), src=on)
+        nisa.dma_copy(dst=out.ap(pattern=[[1, D], [D, Q]], offset=c * Q * D), src=on, dge_mode=dge)
     return out
 
 
