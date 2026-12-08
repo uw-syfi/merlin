@@ -35,7 +35,7 @@ All 64 LNC2 cores form a single replica:
 | Setting | `C32` (Throughput) | `C1` (Latency) |
 |---|---|---|
 | Layout | `v1cpsg8-c32` (FP8 global KV, 256k gated split) | `v1cp-c32` (BF16 global KV) |
-| KV Pools (dev / host) | `3600` global (`3900` plain), `128` local / `24576` host | `2050` global, `64` local / `4096` host |
+| KV Pools (dev / host) | `3600` global (`3900` plain), `128` local / `24576` host | `1870` global, `64` local / `4096` host |
 | Engine Options | `block=1`, `cp_fixed_pages=2048`, `moe_decode=nki`, `moe_prefill=nki2`, `local_attn=fused` | `block=16`, `cp_fixed_pages=2048`, `moe_decode=nki`, `moe_prefill=nki2`, `local_attn=fused` |
 | Scheduler | `sp_prefill`, `sp_oldest`, `sp_resume_min=6144`, `admit_hit_first`, `admit_dedup`, `admit_skip_s=600`, `decode_target_ms=600`, `prefill_seqs_per_group=1`, `dspark_n=3`, `dspark_batch=1` (`BatchSpecScheduler`) | `sp_prefill`, `dspark_n=3`, `ERGO_PIPELINE=1`, `ERGO_DSPARK_AHEAD=1`, `ERGO_GATE_PRE=1` |
 | Row Buckets | `ERGO_DECODE_ROWS=8,16,32,64,256,1024`, `ERGO_MOE_DECODE_1PASS=1`, `ERGO_MOE_DECODE_MAX_ROWS=32`, `ERGO_CP_SHARED_S=4` | `ERGO_DECODE_ROWS=1,8,64,256,1024`, `ERGO_DECODE_ATTN_ROWS=8,64,256,1024` |

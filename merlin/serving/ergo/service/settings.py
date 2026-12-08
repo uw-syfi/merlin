@@ -113,8 +113,10 @@ PROFILES: dict[str, Profile] = {
                    min_kv_context=720000),
     # Latency profile (concurrency 1): BF16 CP4 global KV, 16-layer decode blocks, fused local attention,
     # step pipelining, and pipelined DSPARK speculative decoding (n=3, 32k window).
+    # global_pages=1870 (verified j1013/j1017): drops band-2 peak HBM 23.558 -> 23.382 GiB (under 23.44 bar)
+    # with decode |delta| <= 0.63 ms and KV span 956,928 tokens (frontend caps max_tokens at the span).
     "C1": Profile("C1", runner="neuron", layout="v1cp-c32", bench_concurrency=1, max_context=1048576,
-                  global_pages=2050, local_pages=64, host_pages=4096, max_seqs=2, prefill_chunk=1024,
+                  global_pages=1870, local_pages=64, host_pages=4096, max_seqs=2, prefill_chunk=1024,
                   max_decode_rows=1, sp_prefill=True, dspark_n=3,
                   engine_options="block=16;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
                                  "block_prefill=1;local_attn=fused",
