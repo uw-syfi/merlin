@@ -146,20 +146,18 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
         )
     T, Hd = h.shape
     E_L = L["local"].shape[0]
-    if os.environ.get("ERGO_MOE_PREFILL_BALANCE", "1") == "1":
-        t = moe.prefill_tables_det_balanced(ids, w8, L["local"], W)
-        ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
-    elif E_L <= 16:
+    if E_L <= 16:
         lrep = (
             L["local_rep"]
             if "local_rep" in L
             else L["local"].to(torch.float32).view(1, -1).expand(128, -1).contiguous()
         )
+        # In-kernel LNC2 BALANCE (q(t), swap decision, paired scatter; j968 -45 ms/SP step, bitwise 0.0 vs torch).
         ie, isrc, ni, sw = MD._kern("prefill_tables")[2](
-            ids.to(torch.int32), w8.float(), lrep, W=W,
+            ids.to(torch.int32), w8.float(), lrep, W=W, balance=True,
         )
     else:
-        t = moe.prefill_tables_dev(ids, w8, None, None, None, L["local"], 0, 1, W, 0, det=True)
+        t = moe.prefill_tables_det_balanced(ids, w8, L["local"], W)
         ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
     planes = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,

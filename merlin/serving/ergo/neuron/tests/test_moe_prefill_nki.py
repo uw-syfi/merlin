@@ -362,3 +362,62 @@ def test_prefill_routed_bf16_bitwise_sim():
     assert torch.equal(got_bf16, ref_bf16), (got_bf16.float() - ref_bf16.float()).abs().max()
 
 
+def _bal_case(case):
+    """Routing cases for in-kernel BALANCE tables: (T, E_L, ids, w) over 64 experts, local slots [1, 4, 6, 7][:E_L]."""
+    g = torch.Generator().manual_seed(41)
+    E, k = 64, 8
+    spec = {"hot90": (1024, 4), "hot60": (1500, 4), "nogain": (300, 4), "odd3": (1024, 3), "two": (512, 2),
+            "tie": (603, 4), "empty": (400, 4), "sp4096": (4096, 4), "one": (260, 1)}
+    T, E_L = spec[case]
+    local = [1, 4, 6, 7][:E_L]
+    nonloc = torch.tensor([e for e in range(E) if e not in (1, 4, 6, 7)])
+    if case in ("tie", "empty"):  # only non-local routes; (tie) half the rows to slot 0 (id 1), half to slot 2 (id 6)
+        ids = torch.stack([nonloc[torch.randperm(len(nonloc), generator=g)[:k]] for _ in range(T)])
+        if case == "tie":  # two hottest slots, both on program 0 (the swap is taken)
+            ids[:300, 0] = 1
+            ids[300:600, 0] = 6  # (rows 600..602: the pad rows below)
+            ids[::7, 1] = 4  # a cooler odd slot shared by both halves
+    else:
+        frac = {"hot90": 0.9, "hot60": 0.6, "nogain": 0.0, "odd3": 0.8, "two": 0.95, "sp4096": 0.55, "one": 0.7}[case]
+        ids = _skewed(g, T, E, k, 1, frac)
+    w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
+    ids[-3:] = -1
+    w[-3:] = 0.0
+    return T, torch.tensor(local), ids, w
+
+
+@pytest.mark.parametrize("case", ["hot90", "hot60", "nogain", "odd3", "two", "tie", "empty", "one", "sp4096"])
+def test_prefill_tables_nki_balance_kernel_bitwise_sim(case):
+    """prefill_tables_kernel(balance=True): BALANCE inside the kernel (q(t), swap decision, per-program subsets,
+    paired scatter) matches prefill_tables_det_balanced bitwise with no torch prelude: hot slot > 50% (swap taken),
+    no gain (swap not taken: det tables), tied hottest slots, empty rank, odd / one / two local slots, SP chunk T=4096.
+    """
+    from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
+    from merlin.serving.ergo.neuron.ops.moe_prefill_tables_nki import prefill_tables_kernel
+
+    T, local, ids, w = _bal_case(case)
+    E_L = local.shape[0]
+    W, _ = prefill_capacity_static(T, E_L, 1, 1, K=ids.shape[1])
+    ref = moe.prefill_tables_det_balanced(ids, w, local, W)
+    det = moe.prefill_tables_dev(ids, w, None, None, None, local, 0, 1, W, 0, det=True)
+    swapped = not torch.equal(ref["item_src"], det["item_src"])
+    # (two: a hot slot over 90% whose parity split does not shorten the longer program - swap not taken)
+    assert swapped == (case not in ("nogain", "empty", "two")), (case, swapped)
+    lrep = local.float().view(1, E_L).expand(128, E_L).contiguous().numpy()
+    out = nki.simulate(nki.jit(prefill_tables_kernel))[2](
+        ids.to(torch.int32).numpy(), w.numpy(), lrep, W=W, balance=True,
+    )
+    ie, isrc, ni, sw = [torch.from_numpy(np.asarray(x)) for x in out]
+    assert torch.equal(ni, ref["n_items"]), (ni.view(-1).tolist(), ref["n_items"].view(-1).tolist())
+    assert torch.equal(ie, ref["item_e"]), (ie != ref["item_e"]).nonzero()[:8].tolist()
+    assert torch.equal(isrc, ref["item_src"]), (isrc != ref["item_src"]).nonzero()[:8].tolist()
+    assert torch.equal(sw, ref["slot_w"])
+    if case == "hot90":  # (unbalanced kernel on the same rows: det tables unchanged)
+        out = nki.simulate(nki.jit(prefill_tables_kernel))[2](ids.to(torch.int32).numpy(), w.numpy(), lrep, W=W)
+        assert all(
+            torch.equal(torch.from_numpy(np.asarray(x)), det[k_])
+            for x, k_ in zip(out, ("item_e", "item_src", "n_items", "slot_w"))
+        )
+
+
+
