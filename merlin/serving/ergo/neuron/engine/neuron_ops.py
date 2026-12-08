@@ -51,6 +51,12 @@ KEY_BLOCK = 512
 SPCB_TAG = "b"  # shape_key tag on the CP chunk bucket for cp_prefill_flat=2 all-groups chunk regions
 
 
+def _spcb_free(C):
+    """A chunk bucket with cp_prefill_flat=2's tag (C, SPCB_TAG) -> (SPCB_TAG,): the per-chunk all-groups region's
+    graph is one per region kind, whatever the bucket (shape_key tags only C == FLAT_PAGES)."""
+    return (SPCB_TAG,) if isinstance(C, tuple) and len(C) == 2 and C[1] == SPCB_TAG and isinstance(C[0], int) else C
+
+
 def spcb_tagged(key) -> bool:
     """True when a prefill shape_key carries SPCB_TAG on its CP chunk bucket."""
     att = key[0] if key and isinstance(key[0], tuple) else key
@@ -971,12 +977,19 @@ class NeuronOps:
             return {("all",) + k}
         _, B, tq, C, loc = att[:5]
         sp = att[5:]
+        sfx = ()  # shape_key wraps the chunk bucket as (C, "dq") / (C, "pe") (dequant / PE-transpose chunk graphs);
+        # peel first (kept as the chunk parts' suffix) so the gated-split test below sees the bucket itself.
+        while isinstance(C, tuple) and len(C) == 2 and C[1] in ("dq", "pe"):
+            sfx, C = (C[1],) + sfx, C[0]
         # (the local attention and CP qkv / out regions read / write the step's R rows too)
         if isinstance(C, tuple) and len(C) == 3 and C[1] == "spl":  # gated split past the gate (engine2): the split
-            #   part's chunk region (2 tq heads) per its own C; qkv / out run the pair collectives (other graphs)
-            return {("rows", R, Bb, blk), ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R, "spl"), ("cpc", B, tq, C[0]),
-                    ("cpcs", B, tq, C[2])}
-        return {("rows", R, Bb, blk), ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R), ("cpc", B, tq, C)}
+            #   part's chunk region (2 tq heads) per its own C; qkv / out run the pair collectives (other graphs).
+            #   cp_prefill_flat=2's rep part (SPCB-tagged) does not depend on the split part's bucket (j884).
+            c0 = (("cpc", B, tq, _spcb_free(C[0]), "spl") if _spcb_free(C[0]) != C[0] else ("cpc", B, tq, C[0])) + sfx
+            return {("rows", R, Bb, blk), ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R, "spl"), c0,
+                    ("cpcs", B, tq, C[2]) + sfx}
+        return {("rows", R, Bb, blk), ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R),
+                ("cpc", B, tq, _spcb_free(C)) + sfx}
 
     def _check_warm(self, allq) -> None:
         """Log LOUDLY (once per key) a step whose graphs the warm-up did not compile: it compiles on demand now

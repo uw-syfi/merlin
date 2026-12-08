@@ -149,7 +149,7 @@ def plan(prof, ops=None, max_context: int | None = None, decode_buckets=None, ch
         c["key"], c["dups"] = repr(k), []
         seen[k] = c
         out.append(c)
-    cap = int(os.environ.get("ERGO_WARMUP_MAX_CASES", "60"))  # hard cap (uc-c32: 129 cases ran out of HBM for NEFFs)
+    cap = int(os.environ.get("ERGO_WARMUP_MAX_CASES", "68"))  # hard cap (uc-c32: 129 cases ran out of HBM for NEFFs)
     capped = out[cap:]
     if capped:  # keep the plan's order: every ctx's decode first, then prefill; the rest compiles on first use
         out = out[:cap]
@@ -221,7 +221,7 @@ def _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chun
             covered |= parts
             c["key"], c["dups"], c["parts"] = repr(ops.shape_key(c)), [], sorted(parts)
             out.append(c)
-    cap = int(os.environ.get("ERGO_WARMUP_MAX_CASES", "60")) + sum(1 for c in out if any(c is x for x in pgd))
+    cap = int(os.environ.get("ERGO_WARMUP_MAX_CASES", "68")) + sum(1 for c in out if any(c is x for x in pgd))
     capped = out[cap:]
     out = out[:cap]
     summ = dict(cases=len(out), raw_cases=len(cand), decode_buckets=decode_buckets, chunks=ns, ctx=ctx, max_context=maxc,

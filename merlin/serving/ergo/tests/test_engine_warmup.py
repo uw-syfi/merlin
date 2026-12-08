@@ -141,7 +141,7 @@ def test_warmup_plan_bounded():
     fake.ns = 4
     ops.warmup_ctx_cp = functools.partial(NeuronOps.warmup_ctx_cp, fake)
     cases, summ = WU.plan(S.PROFILES["C32"], ops, max_context=16384, groups=4)
-    assert len(cases) <= summ["cap"] and summ["cap"] <= 60, (len(cases), summ)
+    assert len(cases) <= summ["cap"] and summ["cap"] <= 68, (len(cases), summ)
     assert {c["B"] for c in cases if c["kind"] == "decode"} == {1, S.PROFILES["C32"].max_decode_rows}
     assert {c["n"] for c in cases if c["kind"] == "sp_prefill"} <= {S.PROFILES["C32"].prefill_chunk}
     print("C32 warm-up cases", len(cases), summ["raw_cases"])
@@ -312,5 +312,39 @@ def test_spcb_ctx_past_gate_and_transitions(monkeypatch):
     assert any(c["ctx"] == sc for c in cases)
     assert any(c["kind"] == "decode" and c["ctx"] == cxg for c in cases)
     assert not summ["capped"]
+
+
+def test_served_c32_plan_has_no_graphless_sp_cases(monkeypatch):
+    """j884 / 993e43a: served C32 plan with cp_flat_dq + cp_prefill_flat=2 keeps ONE past-gate SP case
+    (266,240; dropping the 4 graphless 270,336..327,680 cases) while covering every SP step end."""
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.runner import _warmup_max_ctx
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    monkeypatch.setattr(CPA, "FLAT_DQ", True)
+    prof = S.get("C32")
+    opts = {}
+    for kv in prof.engine_options.split(";"):
+        k, v = kv.split("=", 1)
+        opts[k] = int(v) if v.lstrip("-").isdigit() else v
+    assert int(opts.get("cp_prefill_flat", 0) or 0) == 2
+    opts["cp_flat_dq"] = 1
+    sm = StripeMap(4, prof.global_pages - 1, 2, 262144 // 128, 3131)  # v1cpsg8-c32
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options=opts)
+    for m in ("shape_key", "shape_parts", "warmup_ctx_cp", "warmup_ctx"):
+        setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
+    cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+    past = [c["ctx"] for c in cases if c["kind"] == "sp_prefill" and c["ctx"] > 262144]
+    assert past == [266240], past
+    assert not summ["capped"]
+    have = {repr(x) for c in cases for x in ops.shape_parts(c)}
+    miss = [cx for cx in range(8192, WU.kv_capacity(ops), 4096)
+            if not {repr(x) for x in ops.shape_parts(WU.case("sp_prefill", 1, 1024, cx))} <= have]
+    assert not miss, miss[:5]
+    parts = ops.shape_parts(WU.case("prefill", 1, 1024, 270336))
+    assert any(p[0] == "cpcs" and p[-1] == "dq" for p in parts) and any(p[0] == "cpq" and p[-1] == "spl" for p in parts)
 
 
