@@ -296,6 +296,25 @@ def test_pipelined_service_exact(tmp_path, tok):
         assert s.stop() == 0, (tmp_path / "service.log").read_text()[-3000:]
 
 
+def test_kv_span_below_max_context(tmp_path, tok):
+    """When one group's KV span is below the profile's max_context (1,048,576): a request without max_tokens defaults
+    to what the KV can hold and runs; one whose prompt + max_tokens fits max_context but not the KV span is refused at
+    once (400), never left waiting."""
+    s = Service(tmp_path, ERGO_PROFILE_OVERRIDES="global_pages=4")
+    try:
+        s.wait_ready()
+        msgs = [{"role": "user", "content": "def g(x):\n    return x + 1\n"}]
+        code, body = post(s.base, "/v1/chat/completions", dict(model=MODEL, messages=msgs, max_completion_tokens=700000))
+        assert code == 400 and "kv capacity" in body.lower(), body
+        code, body = post(s.base, "/v1/chat/completions", dict(model=MODEL, messages=msgs))  # no max_tokens: runs
+        assert code == 200, body
+        code, body = post(s.base, "/v1/chat/completions", dict(model=MODEL, messages=msgs, max_completion_tokens=7,
+                                                               ignore_eos=True))
+        assert code == 200 and json.loads(body)["usage"]["completion_tokens"] == 7, body
+    finally:
+        s.stop()
+
+
 def test_min_kv_context_refuses_start(tmp_path):
     """A profile whose per-group KV capacity is below min_kv_context does not start (exit 6, reason logged)."""
     s = Service(tmp_path, ERGO_PROFILE_OVERRIDES="min_kv_context=1000000000")

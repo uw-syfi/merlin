@@ -456,3 +456,54 @@ def test_prefill_seqs_per_group_caps_pieces():
                 outs.setdefault(rid, []).append(tok)
         assert outs == {rid: expected(p, 5) for rid, p in enumerate(ps)}
         assert (multi > 0) if cap == 0 else (multi == 0), (cap, multi)
+
+
+def test_frontend_absent_max_tokens_defaults_to_kv_span():
+    """Upstream 907671e: when one group's KV span is below max_context (e.g. C32 v4 741,376 < 1,048,576), an absent
+    max_tokens defaults to min(max_context, kv_tokens) - len(prompt) instead of returning 400, while an explicit
+    max_tokens exceeding kv_tokens is still rejected with 400."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.service.frontend import Service
+
+    svc = object.__new__(Service)
+    svc.ready, svc.stopping = True, False
+    svc.prof = replace(S.PROFILES["STUB"], max_context=1_048_576, greedy_default=True)
+    svc.replicas = [SimpleNamespace(info={"kv": {"global_pages": 4, "cp": 1}})]  # kv_tokens = 512
+    svc.tok_pool = None
+    submitted = []
+
+    def fake_encode(chat, body):
+        return list(range(body["_n"])), False
+
+    def fake_submit(ids, max_tokens, ignore_eos, cache_salt):
+        submitted.append((len(ids), max_tokens))
+        return SimpleNamespace()
+
+    async def fake_respond(request, req, chat, p, n_prompt, thinking):
+        return SimpleNamespace(status=200, text="ok")
+
+    svc._encode = fake_encode
+    svc.submit = fake_submit
+    svc._respond = fake_respond
+
+    class FakeReq:
+        def __init__(self, body):
+            self._body = body
+
+        async def json(self):
+            return self._body
+
+    async def run_cases():
+        r_over = await svc._generate(FakeReq({"_n": 20, "max_completion_tokens": 700_000}), chat=True)
+        r_def = await svc._generate(FakeReq({"_n": 20}), chat=True)
+        r_small = await svc._generate(FakeReq({"_n": 20, "max_completion_tokens": 7}), chat=True)
+        r_too_long = await svc._generate(FakeReq({"_n": 600}), chat=True)
+        return r_over, r_def, r_small, r_too_long
+
+    r_over, r_def, r_small, r_too_long = asyncio.run(run_cases())
+    assert r_over.status == 400 and "kv capacity" in r_over.text.lower()
+    assert r_def.status == 200 and r_small.status == 200
+    assert r_too_long.status == 400
+    assert submitted == [(20, 492), (20, 7)]

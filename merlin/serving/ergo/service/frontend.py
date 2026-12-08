@@ -457,11 +457,13 @@ class Service:
             if not ids:
                 raise BadRequest("prompt is empty")
             cap = self.prof.max_context
-            max_tokens = p["max_tokens"] if p["max_tokens"] is not None else cap - len(ids)
+            kv_tokens = min(kv_span_tokens(r.info["kv"]) for r in self.replicas)
+            # A profile's max_context can exceed one attention-DP group's KV span (e.g. C32 v4: 741,376 vs 1,048,576):
+            # an absent max_tokens defaults to what the KV can hold, while an explicit one past kv_tokens is refused.
+            max_tokens = p["max_tokens"] if p["max_tokens"] is not None else min(cap, kv_tokens) - len(ids)
             if max_tokens < 1 or len(ids) + max_tokens > cap:
                 raise BadRequest(f"prompt ({len(ids)} tokens) + max_tokens ({max_tokens}) exceeds the maximum "
                                  f"context of {cap} tokens")
-            kv_tokens = min(kv_span_tokens(r.info["kv"]) for r in self.replicas)
             if len(ids) + max_tokens > kv_tokens:  # could never be admitted: fail now instead of waiting forever
                 raise BadRequest(f"prompt ({len(ids)} tokens) + max_tokens ({max_tokens}) exceeds the KV capacity "
                                  f"of one attention-DP group ({kv_tokens} tokens incl. CP stripes; maximum context {cap})")
