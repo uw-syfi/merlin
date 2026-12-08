@@ -135,12 +135,24 @@ def synth_draft(tcfg, layers: int = 2, inter: int = 256, rank: int = 16, window:
 CH_DEC, CH_PRE = 8, int(os.environ.get("ERGO_DSPARK_CH_PRE", "256"))
 BIG = 1.0e9
 AG_ALIGN = 128  # pad world all-gather payload to 128 fp32 (512 B) alignment
+# j955 / j980 (70aa06c / 7b7d35a): zero padding rows (newpos == EMPTY) written to the shared scratch entry so a
+# non-finite padding capture cannot poison slot 0's ring attention via 0 * NaN in P.V.
+PAD_ZERO = True
+
+
+def _pad_zero(kv, newpos):
+    """kv [dp * CH, L, 2, kvh, D]: zero rows whose newpos is EMPTY when PAD_ZERO is enabled."""
+    if not PAD_ZERO:
+        return kv
+    keep = (newpos != EMPTY).view(-1, *([1] * (kv.dim() - 1)))
+    return torch.where(keep, kv, torch.zeros_like(kv))
 
 
 def _ctx_write(caps, rows, slots, newpos, ccos, csin, fc_s, hn_w, kp, vp, kn, RK, RV, RP, *, eps, kvh, D, mm, ag):
     """This group's `rows` [CH] of the target layers' outputs (caps: one [R, H] per layer) -> K / V of every draft
     layer -> all-gathered over attn_dp -> the ring at `slots` [dp * CH] (scratch for rows not written)."""
-    kv = _ctx_kv(caps, rows, ccos, csin, fc_s, hn_w, kp, vp, kn, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag, dt=RV[0].dtype)
+    kv = _pad_zero(_ctx_kv(caps, rows, ccos, csin, fc_s, hn_w, kp, vp, kn, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag,
+                           dt=RV[0].dtype), newpos)
     for j in range(len(kp)):
         if RK[j].shape == RV[j].shape:                                           # K ring [RT, kvh, D] (kt 0)
             RK[j].index_copy_(0, slots, kv[:, j, 0])

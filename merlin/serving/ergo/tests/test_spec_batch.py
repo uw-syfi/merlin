@@ -6,6 +6,8 @@ from __future__ import annotations
 import random
 from dataclasses import replace
 
+import pytest
+
 from merlin.serving.ergo.dspark.accept import SpecOut, accept_len
 from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE
 from merlin.serving.ergo.service import settings as S
@@ -139,4 +141,50 @@ def test_batched_prefill_skips_early_captures(monkeypatch):
                 saw_spec = True
         sched.complete(b, runner.step(b))
     assert saw_skipped and saw_spec and sched.stats.get("spec_ctx_skips", 0) >= 2
+
+
+@pytest.mark.parametrize("pad_zero", [False, True])
+def test_dspark_pad_zero_stops_nan_scratch_poisoning(monkeypatch, pad_zero):
+    """70aa06c / 7b7d35a (j980): _pad_zero zeroes EMPTY padding rows written to the shared scratch entry so a NaN
+    padding capture cannot poison slot 0 via 0 * NaN in ring attention while leaving real entries untouched."""
+    torch = pytest.importorskip("torch")
+    from merlin.serving.ergo.dspark import drafter as DR
+    from merlin.serving.ergo.neuron.ops import attn_draft as AD
+
+    monkeypatch.setattr(DR, "PAD_ZERO", pad_zero)
+    torch.manual_seed(3)
+    RS, kvh, D, N, gq, window = 384, 1, 128, 3, 4, 256
+    RK = torch.zeros(kvh, D, RS)
+    RV = torch.zeros(RS, kvh, D)
+    RP = torch.full((RS,), DR.EMPTY, dtype=torch.long)
+    p = torch.arange(200)
+    RP[p] = p
+    RK[:, :, p] = torch.randn(kvh, D, 200) * 0.5
+    RV[p] = torch.randn(200, kvh, D)
+    ref_k, ref_v = RK.clone(), RV.clone()
+
+    # Mix one real row (pos 200 -> slot 200) and one NaN padding row (EMPTY -> scratch slot RS - 1)
+    kv = torch.randn(2, 1, 2, kvh, D) * 0.5
+    kv[1] = float("nan")
+    newpos = torch.tensor([200, DR.EMPTY], dtype=torch.long)
+    slots = torch.tensor([200, RS - 1], dtype=torch.long)
+    kv_out = DR._pad_zero(kv, newpos)
+    assert torch.equal(kv_out[0], kv[0])  # real row untouched
+    RK.index_copy_(2, slots, kv_out[:, 0, 0].permute(1, 2, 0))
+    RV.index_copy_(0, slots, kv_out[:, 0, 1])
+    RP.index_copy_(0, slots, newpos)
+
+    qg = torch.randn(N, kvh, gq, D)
+    kk, v = torch.randn(N, kvh, D) * 0.5, torch.randn(N, kvh, D)
+    apos = torch.tensor([201])
+    qpos = apos + torch.arange(N)
+    got = AD.ring_attn_ref(qg, RK, RV, RP, kk, v, apos, qpos, window, D ** -0.5)
+    ref_k[:, :, 200] = kv[0, 0, 0]
+    ref_v[200] = kv[0, 0, 1]
+    want = AD.ring_attn_ref(qg, ref_k, ref_v, RP, kk, v, apos, qpos, window, D ** -0.5)
+    if pad_zero:
+        assert torch.isfinite(got).all() and torch.allclose(got, want, atol=1e-5, rtol=1e-5)
+    else:
+        assert not torch.isfinite(got).all()
+
 

@@ -26,7 +26,8 @@ import torch
 import torch.nn.functional as F
 
 from .accept import SpecOut, accept_len
-from .drafter import AG_ALIGN, BIG, CH_PRE, EMPTY, Drafter, _bucket, _ctx_kv, _ctx_write, _neox, _rms, neox_tables
+from .drafter import AG_ALIGN, BIG, CH_PRE, EMPTY, Drafter, _bucket, _ctx_kv, _ctx_write, _neox, _pad_zero, _rms, \
+    neox_tables
 
 # ERGO_DSPARK_RING8=1 (default off; lead: an HBM lever if C32 is tight): FP8 (E4M3) draft rings with one fp32 scale per
 # token and KV head (kvquant, from the bf16 K / V the bf16 ring stores: no batch-composition noise), dequantized on read.
@@ -78,7 +79,8 @@ def ctx_part_b(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, *, CH: int, dp:
     rows, slots, newpos = ip[0:CH], ip[CH:CH + dp * CH], ip[CH + dp * CH:CH + 2 * dp * CH]
     ccos, csin = fp[0:CH * D].view(CH, D), fp[CH * D:2 * CH * D].view(CH, D)
     if isinstance(RK[0], (tuple, list)):  # FP8 rings (RING8)
-        kv = _ctx_kv(caps, rows, ccos, csin, fc_s, hn_w, kp, vp, kn, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag, dt=mm)
+        kv = _pad_zero(_ctx_kv(caps, rows, ccos, csin, fc_s, hn_w, kp, vp, kn, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag,
+                               dt=mm), newpos)
         _ring_write8(kv, RK, RV, slots)
         RP.index_copy_(0, slots, newpos)
         return RP

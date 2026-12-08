@@ -766,6 +766,7 @@ def decode_gather_flat_kernel(qR, K, V, pagesI, lensI, rowsI, firstI, storeI, tr
     SH = Sg * H
     RH = R * SH
     assert PAGE % R == 0 and TOK * RH <= 512, (R, Sg, RH, TOK)
+    assert PAGE % TOK == 0 and TOK % 8 == 0, f"TOK {TOK} must divide the page and fill whole transpose banks (TRB 8)"
     Pb = PAGE // R
     P = K.shape[0]
     nh = PAGE // TOK

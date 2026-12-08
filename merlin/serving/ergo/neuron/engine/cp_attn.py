@@ -539,7 +539,7 @@ def _flat_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
     Br, h, D = q.shape
     R = ix["rowsI"].shape[1]
     Sg = ix["lensI"].shape[1] // R
-    TOK = min(64, 512 // (R * Sg * h))
+    TOK = 1 << (min(64, 512 // (R * Sg * h)).bit_length() - 1)  # power of 2: PAGE % TOK, TOK % 8 (2f6b6a0: S=6 -> 16)
     qR = torch.cat([q, q[:1].expand(Sg, h, D) * 0], 0).transpose(1, 2).contiguous().to(torch.bfloat16)
     K3, V3 = _pv(Kp), _pv(Vp)
     extra = {} if sc is None else dict(Ks=sc[0].view(-1, PAGE), Vs=sc[1].view(-1, PAGE))

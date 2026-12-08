@@ -341,4 +341,29 @@ def test_begin_fast_launches_identical(monkeypatch, ctx, case):
         _same_tree(a, b_)
 
 
+def test_flat_shared_tok_power_of_two_for_s6(monkeypatch):
+    """2f6b6a0: TOK for flat-shared decode must be a power of 2 (dividing PAGE=128 and TRB=8); S=6, H=4 -> 16."""
+    import torch
+
+    from merlin.serving.ergo.neuron.ops import attn_decode_long as DL
+
+    for R, Sg, h, want in ((1, 4, 4, 32), (1, 4, 8, 16), (1, 6, 4, 16), (1, 6, 8, 8), (1, 1, 4, 64)):
+        tok = 1 << (min(64, 512 // (R * Sg * h)).bit_length() - 1)
+        assert tok == want and 128 % tok == 0 and tok % 8 == 0 and tok * R * Sg * h <= 512
+    # Exercise _flat_partial on CPU with SHARED_S=6
+    monkeypatch.setattr(CPA, "SHARED_S", 6)
+    sm = StripeMap(4, 256)
+    per = [[_seq(0, 0, 500 + t, sm) for t in range(6)], [], [_seq(1, 2, 300, sm)], []]
+    ix = CPA.decode_index(per, B=6, smap=sm, g=0, u=0, gp=256, device=False, fixed_pages=32, spec=True)
+    torch.manual_seed(0)
+    Br = ix["rep"]["ridx"].shape[0]
+    q = torch.randn(Br, 4, 128) * (128 ** -0.5)
+    Kp = torch.randn(256 * 128, 1, 128)
+    Vp = torch.randn(256 * 128, 1, 128)
+    o, m, l = CPA._flat_partial(q, Kp, Vp, ix["rep"], "nki")
+    assert o.shape == (Br, 4, 128) and torch.isfinite(o).all()
+    assert DL.PAGE % 16 == 0
+
+
+
 
