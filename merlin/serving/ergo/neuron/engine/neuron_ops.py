@@ -48,6 +48,32 @@ SP_TQ = 1024  # SP prefill launches pad each piece to at least this many rows (t
 MM = torch.bfloat16  # matmul operand / KV dtype (float32 only in CPU exactness tests)
 KEY_BLOCK = 512
 
+SPCB_TAG = "b"  # shape_key tag on the CP chunk bucket for cp_prefill_flat=2 all-groups chunk regions
+
+
+def spcb_tagged(key) -> bool:
+    """True when a prefill shape_key carries SPCB_TAG on its CP chunk bucket."""
+    att = key[0] if key and isinstance(key[0], tuple) else key
+
+    def has(x):
+        return isinstance(x, tuple) and (
+            (len(x) == 2 and x[1] == SPCB_TAG and isinstance(x[0], int)) or any(has(y) for y in x)
+        )
+    return bool(att) and att[0] == "pre" and has(att[3])
+
+
+FUSED_BATCHED_MSG = (
+    "local_attn={!r} is incorrect at batched DSPARK verify (C32: a rid's verify block runs in consecutive rows of one "
+    "decode launch, and the fused block's in-kernel K/V write is not visible to later rows in the same launch; j803: "
+    "~100/550 fr flips). Use local_attn='torch' (or 'nki') with BatchDrafter."
+)
+
+
+def fused_batched_guard(local_attn, dspark) -> None:
+    """Refuse local_attn=fused/fusedn together with BatchDrafter (j803)."""
+    if str(local_attn) in ("fused", "fusedn") and type(dspark).__name__ == "BatchDrafter":
+        raise ValueError(FUSED_BATCHED_MSG.format(str(local_attn)))
+
 
 def kbucket(n: int) -> int:
     """Key-length bucket of an attention launch: powers of two from KEY_BLOCK to 16k, then multiples of 16k (few
@@ -130,9 +156,10 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
     k = _rms(k, k_norm, eps)
     if local:
         q, k = _rope(q, cos, sin), _rope(k, cos, sin)
-    if slots_w.shape[0] != k.shape[0]:  # SP prefill: every group writes every group's K / V
-        Kp.index_copy_(0, slots_w, ag(k.to(Kp.dtype).contiguous(), "attn_dp"))
-        Vp.index_copy_(0, slots_w, ag(v.to(Vp.dtype).contiguous(), "attn_dp"))
+    if slots_w.shape[0] != k.shape[0]:  # SP prefill: single [k | v] all-gather over attn_dp (bitwise, j793)
+        kv = ag(torch.cat([k.to(Kp.dtype), v.to(Vp.dtype)], -1).contiguous(), "attn_dp")
+        Kp.index_copy_(0, slots_w, kv[..., :D].contiguous())
+        Vp.index_copy_(0, slots_w, kv[..., D:].contiguous())
     else:
         Kp.index_copy_(0, slots_w, k.to(Kp.dtype))
         Vp.index_copy_(0, slots_w, v.to(Vp.dtype))
@@ -611,7 +638,8 @@ class NeuronOps:
             from . import cp_attn as CPA
             CPA.kernels()
             self.cp_bodies = dict(qkv=comp(CPA.cp_pre_qkv_body), chunk=comp(CPA.cp_pre_chunk_body),
-                                  out=comp(CPA.cp_pre_out_body))
+                                  out=comp(CPA.cp_pre_out_body), chunkb=comp(CPA.cp_pre_chunkb_body),
+                                  chunkb0=comp(CPA.cp_pre_chunkb0_body))
 
     def reset(self) -> None:
         """Request-independent state only: zero the KV pools, drop the host store and per-step buffers."""
@@ -628,6 +656,7 @@ class NeuronOps:
         "block": int,
         "block_prefill": int,
         "cp_fixed_pages": int,
+        "cp_prefill_flat": int,
         "cp_flat_dq": int,
         "cp_dyn_flat": int,
         "cp_dyn_flat_shared": int,
@@ -642,12 +671,21 @@ class NeuronOps:
         if key == "profile":
             self.profile = bool(value)
         elif key in ("block", "block_prefill"):
+            if key == "block_prefill" and int(value) > 1 and int(self.options.get("cp_prefill_flat", 0) or 0) == 2:
+                raise ValueError("block_prefill > 1 with cp_prefill_flat=2 is not supported (persistent running state)")
             self.options[key] = max(1, int(value))
             if key == "block_prefill":
                 from . import cp_attn as CPA
                 CPA.BLOCK_SP_C = 1024 if self.options[key] > 1 else 0
         elif key == "cp_fixed_pages":
             self.options[key] = max(0, int(value))
+        elif key == "cp_prefill_flat":
+            v = int(value)
+            if v not in (0, 2):
+                raise ValueError(f"cp_prefill_flat={value!r} (choices 0, 2)")
+            if v == 2 and int(self.options.get("block_prefill", 1)) > 1:
+                raise ValueError("cp_prefill_flat=2 with block_prefill > 1 is not supported (persistent running state)")
+            self.options[key] = v
         elif key == "cp_flat_dq":
             from . import cp_attn as CPA
             self.options[key] = int(value)
@@ -668,6 +706,7 @@ class NeuronOps:
             if value.startswith("fused") and (self.kvh != 1 or self.cfg.head_dim != 128):
                 raise ValueError(f"local_attn=fused needs 1 KV head per rank and head_dim 128 ({self.kvh}, "
                                  f"{self.cfg.head_dim})")
+            fused_batched_guard(value, getattr(self, "dspark", None))
             was = self.options.get(key, "torch").startswith("fused")
             if was != value.startswith("fused"):  # local layers' wqkv [(tq+2)*D, H] <-> [H, (tq+2)*D]
                 for Ld in self.L:
@@ -857,6 +896,7 @@ class NeuronOps:
             from . import cp_attn as CPA
             ns = getattr(self, "ns", self.cp)
             lp_ = -(-(-(-ctx // PAGE)) // ns)  # this rank's pages of the sequence (about)
+            rep_pages = lp_
             fixed = int(self.options.get("cp_fixed_pages", 0) or 0)
             cpre = min(CPA.pow2_at_least(max(1, lp_), 4), CPA.FLAT_PAGES)
             sm = getattr(self, "smap", None)
@@ -864,10 +904,17 @@ class NeuronOps:
                 #   picks C per part from the longest per-rank list: rep (pages before the gate) and spl (after it)
                 last = (ctx - 1) // PAGE
                 rep_p = -(-min(last + 1, sm.j0) // sm.cp)
+                rep_pages = rep_p
                 spl_p = -(-max(0, last + 1 - sm.j0) // sm.ns)
                 cpre = min(CPA.pow2_at_least(max(1, rep_p), 4), CPA.FLAT_PAGES)
                 if spl_p:
                     cpre = (cpre, "spl", min(CPA.pow2_at_least(spl_p, 4), CPA.FLAT_PAGES))
+            if (int(self.options.get("cp_prefill_flat", 0) or 0) == 2 and c.get("kind") == "sp_prefill"
+                    and not c.get("psp") and rep_pages >= CPA.SPCB_MIN_PAGES):
+                if isinstance(cpre, tuple) and len(cpre) == 3 and cpre[0] == CPA.FLAT_PAGES:
+                    cpre = ((cpre[0], SPCB_TAG),) + cpre[1:]
+                elif cpre == CPA.FLAT_PAGES:
+                    cpre = (cpre, SPCB_TAG)
             if int(self.options.get("cp_flat_dq", 0) or 0):
                 cpre = (cpre, "dq")
             cdec = fixed or CPA.pow2_at_least(max(1, lp_), 128)
@@ -891,6 +938,8 @@ class NeuronOps:
             if self.cp > 1:
                 Bt = self.cp * bucket(B, attn_rows())
                 att = att + (1 if (c.get("ng") or self.cp) * B == 1 else Bt,)
+                if sm is not None and sm.sp > 1 and 0 < sm.j0 < (1 << 59) and (ctx - 1) // PAGE >= sm.j0:
+                    att = att + ("spl",)
             return att, R, bucket(B), ("block", nb) + md
         mp = self.options.get("moe_prefill", "torch")
         nbp = int(self.options.get("block_prefill", 1))
@@ -1007,6 +1056,7 @@ class NeuronOps:
                 t = time.perf_counter()
                 bp[name] = bp.get(name, 0.0) + (t - t_b) * 1e3
                 t_b = t
+        fused_batched_guard(self.options.get("local_attn", "torch"), getattr(self, "dspark", None))
         if getattr(self, "warm_keys", None) is not None:
             self._check_warm(allq)
         mark("check_warm")
@@ -1196,12 +1246,13 @@ class NeuronOps:
             if "spl" not in out:
                 out.pop("hsel", None)  # no split keys this step: no pair collectives (the gate)
             return out
-        ix = CPA.prefill_index(per_group, n, self.smap, self.g, self.pair_u, self.gp, dev)
+        ix = CPA.prefill_index(per_group, n, self.smap, self.g, self.pair_u, self.gp, dev,
+                               batch_sp=int(self.options.get("cp_prefill_flat", 0) or 0))
         gi = {g: torch.tensor([g], dtype=torch.long) for g in range(len(per_group))}
         return dict(wslot=ix["wslot"], spl=ix["spl"], rep=ix["rep"],
                     hs_own=torch.arange(self.tq), hs_all=torch.arange(2 * self.tq),
                     chunks=[(name, g, pg, bm, gi[g]) for name, g, pg, bm in ix["chunks"]],
-                    **extra)
+                    **({"spcb": ix["spcb"]} if ix.get("spcb") else {}), **extra)
 
     # ------------------------------------------------------------------- per-step index tensors to the device
     def _ship(self, t):

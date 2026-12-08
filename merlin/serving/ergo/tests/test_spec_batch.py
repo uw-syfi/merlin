@@ -121,3 +121,22 @@ def test_batched_verify_eos_and_cancel():
     assert 0 < len(outs[1]) < mt[1] and outs[1] == ref[1][:len(outs[1])] and 1 not in fins
     assert outs[3] == ref[3] and fins[3] == "length"
     assert sched.idle()
+
+
+def test_batched_prefill_skips_early_captures(monkeypatch):
+    """Tracked prefill chunks ending before L - window - 128 skip drafter spec entries (j731)."""
+    monkeypatch.setenv("ERGO_DSPARK_WINDOW", "256")
+    sched, runner = mk(bad=0)
+    p = [3 + (i % 97) for i in range(1500)]
+    sched.add(0, p, 8, ignore_eos=True)
+    saw_skipped = False
+    saw_spec = False
+    while (b := sched.schedule()) is not None:
+        if b.kind == "prefill":
+            if not b.spec:
+                saw_skipped = True
+            else:
+                saw_spec = True
+        sched.complete(b, runner.step(b))
+    assert saw_skipped and saw_spec and sched.stats.get("spec_ctx_skips", 0) >= 2
+

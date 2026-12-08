@@ -281,3 +281,36 @@ def test_served_c32_plan_builds_every_batch(gp):
             for j, G in enumerate(s_.gpages):
                 sm.check_page(j, G)
 
+
+def test_spcb_ctx_past_gate_and_transitions(monkeypatch):
+    """cp_prefill_flat=2 first all-groups SP step (spcb_ctx), past_gate_ctx, and transition_contexts."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps, spcb_tagged
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    monkeypatch.setattr(CPA, "FLAT_PAGES", 64)
+    monkeypatch.setenv("ERGO_WARMUP_PAST_GATE", "1")
+    sm = StripeMap(4, 3599, 2, 262144 // 128, 3131)
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm,
+                          options={"cp_fixed_pages": 2048, "moe_prefill": "nki2", "cp_prefill_flat": 2})
+    ops.shape_key = NeuronOps.shape_key.__get__(ops)
+    ops.shape_parts = NeuronOps.shape_parts.__get__(ops)
+    for m in ("warmup_ctx_cp", "warmup_ctx"):
+        setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
+    prof = replace(S.PROFILES["C32"], global_pages=3600)
+    sc = WU.spcb_ctx(ops, 4, 1024, WU.kv_capacity(ops))
+    assert sc == 98304 and spcb_tagged(ops.shape_key(WU.case("sp_prefill", 1, 1024, sc)))
+    assert not spcb_tagged(ops.shape_key(WU.case("sp_prefill", 1, 1024, sc - 4096)))
+    cxg = WU.past_gate_ctx(prof, ops)
+    assert cxg > 262144
+    tr = WU.transition_contexts(ops, prof.max_context, 4, 1024)
+    assert sc in tr and any(x > 262144 for x in tr)
+    cases, summ = WU.plan(prof, ops=ops, max_context=16384, groups=4)
+    assert any(c["ctx"] == sc for c in cases)
+    assert any(c["kind"] == "decode" and c["ctx"] == cxg for c in cases)
+    assert not summ["capped"]
+
+

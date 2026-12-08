@@ -18,6 +18,9 @@ import torch
 TABLE_NAMES = ("item_e", "item_src", "item_dst_tok", "n_iter", "row_tok", "row_w", "row_slot")
 DECODE_CTILE = 2
 DECODE_MAX_ROWS = int(os.environ.get("ERGO_MOE_DECODE_MAX_ROWS", "16"))
+# Decode MoE [routed | shared] world reduction in bf16 (half the bytes; verified j815 layer rel 1.4-1.9e-3,
+# j884 C32 v4 fr A 0 / B 1 / C 13, verify step p50 108 -> 99 ms, mean 117.5 -> 110.6 ms). Enabled in C32 profile.
+DECODE_RED_BF16 = os.environ.get("ERGO_MOE_DEC_RED_BF16", "0") == "1"
 
 
 def _no():
@@ -112,7 +115,7 @@ def moe_decode_kl_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int,
         ids = torch.where(rm.view(-1, 1) > 0, ids, torch.full_like(ids, -1))
         w8 = w8 * rm.view(-1, 1)
         routed = MD.moe_decode_ep(h, w8, ids, L, tables="torch", ctile=DECODE_CTILE if MD.DECODE_1PASS else 1)[:T].float()
-    f = _combine(routed, x, h, n, sh_up_T, sh_down, red=red, eps=eps, bf16=False)
+    f = _combine(routed, x, h, n, sh_up_T, sh_down, red=red, eps=eps, bf16=DECODE_RED_BF16)
     return NO._gate(NO._rms(f, n["post_ffn_norm"], eps), x, n["post_ffn_residual"])
 
 

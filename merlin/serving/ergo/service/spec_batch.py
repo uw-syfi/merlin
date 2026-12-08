@@ -20,9 +20,20 @@ the engine / drafter / verify half is dspark's (interface agreed 2026-12-05):
 
 from __future__ import annotations
 
+import os
+
 from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE, RING_PAGES, SeqRows, StepBatch, window_first_page
 
 from .scheduler import Scheduler
+
+
+def draft_window() -> int:
+    """The batched drafter's ring window (ERGO_DSPARK_WINDOW, default 4096). Early prefill rows ending
+    before `L - window - PAGE` fall outside every future draft window and skip target-layer captures."""
+    try:
+        return max(0, int(os.environ.get("ERGO_DSPARK_WINDOW", "4096") or 0))
+    except ValueError:
+        return 0
 
 
 class BatchSpecScheduler(Scheduler):
@@ -75,9 +86,21 @@ class BatchSpecScheduler(Scheduler):
                 seqs.sort(key=lambda s: (s.group, s.rid, s.start))
                 b = StepBatch(b.step, b.kind, seqs, b.ops, feed=b.feed, spec={})
                 self.stats["spec_steps"] += 1
+        win = draft_window()
+        early: dict[int, bool] = {}
+        if win:
+            for s in b.seqs:
+                r = self.reqs.get(s.rid)
+                early[s.rid] = early.get(s.rid, True) and r is not None and s.end <= r.L - win - PAGE
+        skipped = set()
         for s in b.seqs:
+            if s.rid in self.tracked and s.rid not in spec and early.get(s.rid):
+                skipped.add(s.rid)
+                continue
             if s.rid in self.tracked and s.rid not in spec:
                 spec[s.rid] = {"n": n, "drafts": None}
+        if skipped:
+            self.stats["spec_ctx_skips"] = self.stats.get("spec_ctx_skips", 0) + len(skipped)
         b.spec = spec
         return b
 

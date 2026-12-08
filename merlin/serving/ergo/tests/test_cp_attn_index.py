@@ -206,3 +206,59 @@ def test_spec_decode_rows_take_the_warmed_br_on_the_flat_list(monkeypatch):
                             spec=True)["rep"]
     assert lone["ridx"].shape[0] == 1
 
+
+def test_runs_chains_across_dp_groups():
+    """_runs (SHARED_S): chains consecutive verify positions across DP groups (C1) and within one group (C32)."""
+    sm = StripeMap(4, 4096)
+    c1 = [[_seq(0, g, 100 + g, sm)] for g in range(4)]
+    assert CPA._runs(c1, B=1, S=4) == [[0, 1, 2, 3]]
+    c32 = [[_seq(0, 0, 100 + t, sm) for t in range(4)], [], [_seq(1, 2, 200, sm)], []]
+    assert CPA._runs(c32, B=4, S=4) == [[0, 1, 2, 3], [8]]
+
+
+def test_cp_prefill_flat2_spcb_matches_per_group(monkeypatch):
+    """cp_prefill_flat=2 (spcb): produces exact per-chunk all-groups partials matching cp_pre_chunk_body."""
+    import torch
+
+    monkeypatch.setattr(CPA, "FLAT_PAGES", 4)
+    monkeypatch.setattr(CPA, "SPCB_MIN_PAGES", 8)
+    sm = StripeMap(4, 512, sp=2, j0=64, R=300)
+    Tq, tq, D, cp = 8, 2, 16, 4
+    # 4 DP groups prefilling one sequence ending at 4 * 12 * 128 = 6144 (12 local rep pages/rank >= 8)
+    end = 6144
+    npg = -(-end // CPA.PAGE)
+    gp = [sm.page_id(sm.key(j), j // cp) for j in range(npg)]
+    per_group = [SeqRows(0, g, end - (cp - g) * Tq, [3] * Tq,
+                         gp[:(end - (cp - g - 1) * Tq - 1) // CPA.PAGE + 1], 0, [0], g == cp - 1)
+                 for g in range(cp)]
+    ix = CPA.prefill_index(per_group, Tq, sm, g=0, u=0, gp=512, device=False, batch_sp=2)
+    assert "spcb" in ix and ix["spcb"][0][0] == "rep" and len(ix["spcb"][0][1]) == 3
+
+    torch.manual_seed(0)
+    qa = torch.randn(cp, Tq, tq, D)
+    Kp = torch.randn(512 * CPA.PAGE, 1, D)
+    Vp = torch.randn(512 * CPA.PAGE, 1, D)
+    hs = torch.arange(tq)
+    # Reference: per-group cp_pre_chunk_body
+    ref_O, ref_M, ref_L = [], [], []
+    for gg in range(cp):
+        O = torch.zeros(Tq, tq, D)
+        M = torch.full((Tq, tq), CPA.M_EMPTY)
+        L = torch.zeros(Tq, tq)
+        for name, g_, pg, bm in ix["chunks"]:
+            if name == "rep" and g_ == gg:
+                O, M, L = CPA.cp_pre_chunk_body(qa, torch.tensor([gg]), hs, Kp, Vp, pg, bm, O, M, L, impl="torch")
+        ref_O.append(O)
+        ref_M.append(M)
+        ref_L.append(L)
+    # Batched: cp_pre_chunkb0_body / cp_pre_chunkb_body
+    Ob = torch.zeros(cp * Tq, tq, D)
+    Mb = torch.full((cp * Tq, tq), CPA.M_EMPTY)
+    Lb = torch.zeros(cp * Tq, tq)
+    for i, (pg, bm) in enumerate(ix["spcb"][0][1]):
+        fn = CPA.cp_pre_chunkb0_body if i == 0 else CPA.cp_pre_chunkb_body
+        fn(qa, hs, Kp, Vp, pg, bm, Ob, Mb, Lb, impl="torch")
+    assert torch.allclose(Ob, torch.cat(ref_O, 0), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(Lb, torch.cat(ref_L, 0), atol=1e-5, rtol=1e-5)
+
+

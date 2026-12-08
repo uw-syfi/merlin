@@ -86,13 +86,14 @@ PROFILES: dict[str, Profile] = {
                           admit_hit_first=True, prefill_seqs_per_group=1, dspark_n=3, dspark_batch=1,
                           dspark_max_track=8, dspark_batch_rows=16, reasoning_parser=False,
                           engine_options="block=1;cp_fixed_pages=256;moe_decode=nki;moe_prefill=nki2;"
-                                         "block_prefill=1;local_attn=fused",
+                                         "block_prefill=1;local_attn=torch",
                           env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,16,64,256,1024",
                           dspark_batch_env="ERGO_DECODE_ROWS=8,16,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
                                            "ERGO_MOE_DECODE_MAX_ROWS=16;ERGO_CP_SHARED_S=4"),
-    # Throughput profile (concurrency 32): FP8 global KV with 256k gated split, host KV tier,
-    # NKI decode/prefill MoE, fused local decode attention, capacity-aware SP scheduler, and
-    # batched DSPARK speculative decoding (dspark_n=3, dspark_batch=1, BF16 draft rings, 3600 pages).
+    # Throughput profile (concurrency 32, Profile v4 verified j884): FP8 global KV with 256k gated split,
+    # host KV tier, NKI decode/prefill MoE with bf16 decode reduction, batched CP prefill (cp_prefill_flat=2,
+    # FLAT_PAGES=64), warm-up transitions + past-gate warm-up, local_attn=torch (j803: fused breaks batched verify),
+    # and batched DSPARK speculative decoding (dspark_n=3, dspark_batch=1, BF16 draft rings, 3600 pages).
     # Plain decode is one override away: ERGO_PROFILE_OVERRIDES=dspark_n=0 (3900 pages, base scheduler).
     "C32": Profile("C32", runner="neuron", layout="v1cpsg8-c32", bench_concurrency=32, max_context=1048576,
                    global_pages=3900, local_pages=128, host_pages=24576, max_seqs=8, prefill_chunk=1024,
@@ -101,8 +102,9 @@ PROFILES: dict[str, Profile] = {
                    # sp_resume_min=2048 (verified j672 on db6363a: halves TTFT for 3-6k uncached tails, fr clean)
                    sp_resume_min=2048, dspark_n=3, dspark_batch=1,
                    engine_options="block=1;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
-                                  "block_prefill=1;local_attn=fused",
-                   env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,64,256,1024",
+                                  "block_prefill=1;local_attn=torch;cp_prefill_flat=2",
+                   env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,64,256,1024;ERGO_CP_FLAT_PAGES=64;"
+                       "ERGO_WARMUP_TRANSITIONS=1;ERGO_WARMUP_PAST_GATE=1;ERGO_MOE_DEC_RED_BF16=1",
                    dspark_batch_env="ERGO_DECODE_ROWS=8,16,32,64,256,1024;ERGO_MOE_DECODE_1PASS=1;"
                                     "ERGO_MOE_DECODE_MAX_ROWS=32;ERGO_CP_SHARED_S=4",
                    dspark_batch_global_pages=3600,

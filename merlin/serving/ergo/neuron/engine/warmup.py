@@ -174,6 +174,14 @@ def _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chun
             cand.append(case("decode", B, 1, cx))
             if B == 1:
                 cand.append(case("decode", B, 1, cx, 1))
+    pgd = []  # past-gate decode graphs under cp_fixed_pages (ERGO_WARMUP_PAST_GATE=1, j667 / j803)
+    cxg = past_gate_ctx(prof, ops)
+    if fixed and cxg:
+        for B in decode_buckets:
+            pgd.append(case("decode", B, 1, cxg))
+            if B == 1:
+                pgd.append(case("decode", B, 1, cxg, 1))
+        cand += pgd
     ns = [n for n in (16, 64, 128, 256, 512, 1024, 2048, 4096) if n <= prof.prefill_chunk] or [prof.prefill_chunk]
     for n in ns:
         for cx in sorted({n, n + 511} | {x for x in ctx if x >= n}):
@@ -200,7 +208,10 @@ def _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chun
             cand.append(case("prefill", 1, n, cx))
     if sp:  # pieces pad to SP_TQ rows: what varies is the window-key bucket (short prompts) and the chunk bucket C
         far = {600000} if min(prof.max_context, kv_capacity(ops) or prof.max_context) >= 600000 else set()
-        for cx in sorted({8, 600, 1100, 1600, 2100} | {groups * prof.prefill_chunk + 511} | set(ctx) | far | set(gate)):
+        sc = spcb_ctx(ops, groups, prof.prefill_chunk,
+                      min(int(prof.max_context), kv_capacity(ops) or int(prof.max_context)))
+        for cx in sorted({8, 600, 1100, 1600, 2100} | {groups * prof.prefill_chunk + 511} | set(ctx) | far | set(gate)
+                         | ({sc} if sc else set())):
             n = max(2, min(prof.prefill_chunk, cx // groups))
             cand.append(case("sp_prefill", 1, n, cx))
     covered, out = set(), []
@@ -210,7 +221,7 @@ def _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chun
             covered |= parts
             c["key"], c["dups"], c["parts"] = repr(ops.shape_key(c)), [], sorted(parts)
             out.append(c)
-    cap = int(os.environ.get("ERGO_WARMUP_MAX_CASES", "60"))
+    cap = int(os.environ.get("ERGO_WARMUP_MAX_CASES", "60")) + sum(1 for c in out if any(c is x for x in pgd))
     capped = out[cap:]
     out = out[:cap]
     summ = dict(cases=len(out), raw_cases=len(cand), decode_buckets=decode_buckets, chunks=ns, ctx=ctx, max_context=maxc,
@@ -241,8 +252,31 @@ def gated_pages(sm, npg: int, rid: int) -> list:
     return out
 
 
+def spcb_ctx(ops, groups: int, chunk: int, top: int) -> int:
+    """First SP-step end context (multiple of groups * chunk, <= top) that triggers cp_prefill_flat=2's
+    all-groups chunk region (`spcb_tagged`); returns 0 if off or unreachable (j816 / j884)."""
+    from .neuron_ops import spcb_tagged
+    opts = getattr(ops, "options", None) or {}
+    if int(opts.get("cp_prefill_flat", 0) or 0) != 2 or not hasattr(ops, "shape_key") or groups <= 1:
+        return 0
+    step = groups * chunk
+    for end in range(step, int(top) + 1, step):
+        if spcb_tagged(ops.shape_key(case("sp_prefill", 1, chunk, end))):
+            return end
+    return 0
+
+
 def _gated(smap) -> bool:
     return smap is not None and smap.sp > 1 and 0 < smap.j0 < (1 << 59)
+
+
+def past_gate_ctx(prof, ops) -> int:
+    """One decode context past the gated split's gate when ERGO_WARMUP_PAST_GATE=1 (0 if off / unreachable)."""
+    sm = getattr(ops, "smap", None)
+    if not _gated(sm) or os.environ.get("ERGO_WARMUP_PAST_GATE", "0") != "1":
+        return 0
+    cx = sm.j0 * PAGE + 4 * PAGE * sm.ns
+    return cx if cx <= int(getattr(prof, "max_context", 0) or 0) else 0
 
 
 def make_batch(c: dict, step: int, groups: int, global_pages: int, local_pages: int, cp: int = 1,
@@ -252,7 +286,7 @@ def make_batch(c: dict, step: int, groups: int, global_pages: int, local_pages: 
     follow its keys (plain ns-striped ids fail the owner-page key check past / before the gate)."""
     if c["kind"].startswith(("spec_", "specb_")):  # dspark cases (ergo/dspark/drafter.py / batch_drafter.py)
         from merlin.serving.ergo.dspark.drafter import warm_batch
-        return warm_batch(c, step, groups, global_pages, local_pages, cp)
+        return warm_batch(c, step, groups, global_pages, local_pages, cp, smap=smap)
     seqs, rid = [], 0
     gp, lp = max(1, global_pages - 1), max(1, local_pages - 1)
     if c["kind"] == "sp_prefill":  # one request: piece g of n rows in group g, the last piece ending at ctx
@@ -421,6 +455,62 @@ def _probe_cases(cases: list[dict]) -> list[dict]:
     return out
 
 
+WARM_TRANSITIONS = os.environ.get("ERGO_WARMUP_TRANSITIONS", "0") == "1"
+TRANSITION_BEFORE, TRANSITION_AFTER = 3, 2
+
+
+def chunk_pattern(sm, end: int, flat_pages: int) -> tuple:
+    """`(rep_chunks, split_chunks)` per group of an SP step whose longest piece ends at `end`."""
+    from . import cp_attn as CPA
+    out = []
+    for part in ("rep", "spl"):
+        if part == "spl" and sm.sp <= 1:
+            out.append(0)
+            continue
+        span = max(CPA._part_count(sm, end, g, u, part)[0] for g in range(sm.cp) for u in range(max(1, sm.sp)))
+        C = min(CPA.pow2_at_least(max(span, 1), 4), flat_pages)
+        out.append(-(-span // C) if span else 0)
+    return tuple(out)
+
+
+def transition_contexts(ops, prof_max_context: int, groups: int, chunk: int) -> list[int]:
+    """SP-step end contexts where the CP chunk pattern (or cp_prefill_flat=2 activation) changes."""
+    from . import cp_attn as CPA
+    sm = getattr(ops, "smap", None)
+    if sm is None:
+        return []
+    step = groups * chunk
+    top = min(int(prof_max_context), kv_capacity(ops) or int(prof_max_context))
+    sc = spcb_ctx(ops, groups, chunk, top)
+    out, prev = [], None
+    for end in range(step, top + 1, step):
+        pat = chunk_pattern(sm, end, CPA.FLAT_PAGES) + ((end >= sc,) if sc else ())
+        if prev is not None and pat != prev:
+            out.append(end)
+        prev = pat
+    return out
+
+
+def warm_transitions(engine, prof_max_context: int, groups: int, global_pages: int, local_pages: int, cp: int,
+                     chunk: int = 1024, log=print) -> dict:
+    """Run every reachable CP chunk-pattern transition before the headroom probe so the allocator reserve
+    growth (~+0.7-0.9 GiB at C32, j751) happens at warm-up instead of mid-serving."""
+    ops = getattr(engine, "ops", None)
+    ends = transition_contexts(ops, prof_max_context, groups, chunk)
+    t, n = time.perf_counter(), 0
+    for i, b in enumerate(ends):
+        for k in range(-TRANSITION_BEFORE, TRANSITION_AFTER):
+            cx = b + k * groups * chunk
+            if cx <= groups * chunk:
+                continue
+            _forward_case(engine, case("sp_prefill", 1, chunk, cx), 50_000 + 100 * i + k + TRANSITION_BEFORE, groups,
+                          global_pages, local_pages, cp)
+            n += 1
+    out = dict(transitions=ends, steps=n, s=round(time.perf_counter() - t, 2))
+    log(f"warmup transitions: {out}")
+    return out
+
+
 def headroom_probe(engine, cases: list[dict], groups: int, global_pages: int, local_pages: int, cp: int, log=print,
                    margin_gib: float | None = None) -> dict:
     """Warm-up headroom probe (fail-fast floor for over-full plans): with every graph loaded, hold a margin buffer
@@ -476,7 +566,8 @@ def headroom_probe(engine, cases: list[dict], groups: int, global_pages: int, lo
 
 
 def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups: int = 1, global_pages: int = 64,
-               local_pages: int = 64, precompile: bool = True, log=print, barrier=None, progress=None) -> dict:
+               local_pages: int = 64, precompile: bool = True, log=print, barrier=None, progress=None,
+               max_context: int = 0, chunk: int = 1024) -> dict:
     """Phase A (precompile, rank-split) + phase B (lockstep load/run of every case). Returns the report dict."""
     import torch
 
@@ -530,6 +621,9 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
         ops.warm_lsync()
         log(f"warmup B lsync: {time.perf_counter() - t3:.2f} s")
     rep["phase_b_s"] = round(time.perf_counter() - t1, 2)
+    if WARM_TRANSITIONS and groups > 1 and cp > 1:
+        rep["transitions"] = warm_transitions(engine, int(max_context or max((c["ctx"] for c in cases), default=0)),
+                                              groups, global_pages, local_pages, cp, chunk=chunk, log=log)
     rep["headroom"] = headroom_probe(engine, cases, groups, global_pages, local_pages, cp, log=log)
     rep["total_s"] = round(time.perf_counter() - t0, 2)
     rep["per_case"] = per_case

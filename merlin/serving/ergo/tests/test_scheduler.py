@@ -160,7 +160,8 @@ def test_device_profiles_env_and_options():
         rows = [int(x) for x in env["ERGO_DECODE_ROWS"].split(",")]
         assert rows == sorted(rows), name
         opts = dict(o.split("=", 1) for o in S.get(name).engine_options.split(";"))
-        assert opts["local_attn"] == "fused" and opts["moe_decode"] == "nki" and opts["moe_prefill"] == "nki2", name
+        assert opts["moe_decode"] == "nki" and opts["moe_prefill"] == "nki2", name
+        assert opts["local_attn"] == ("fused" if name == "C1" else "torch"), name
     assert min(int(x) for x in _env("C32")["ERGO_DECODE_ROWS"].split(",")) >= 8
 
 
@@ -178,9 +179,12 @@ def test_c1_and_c32_profile_config():
 
     p32 = S.get("C32")
     o32 = dict(o.split("=", 1) for o in p32.engine_options.split(";"))
-    assert o32["block"] == "1" and o32["local_attn"] == "fused"
-    assert _env("C32").get("ERGO_PIPELINE", "0") == "0"
-    assert p32.dspark_n == 3 and p32.dspark_batch == 1 and "ERGO_DSPARK_WINDOW" not in _env("C32")
+    assert o32["block"] == "1" and o32["local_attn"] == "torch" and o32["cp_prefill_flat"] == "2"
+    e32 = _env("C32")
+    assert e32.get("ERGO_PIPELINE", "0") == "0"
+    assert e32["ERGO_CP_FLAT_PAGES"] == "64" and e32["ERGO_MOE_DEC_RED_BF16"] == "1"
+    assert e32["ERGO_WARMUP_TRANSITIONS"] == "1" and e32["ERGO_WARMUP_PAST_GATE"] == "1"
+    assert p32.dspark_n == 3 and p32.dspark_batch == 1 and "ERGO_DSPARK_WINDOW" not in e32
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
     assert isinstance(make_scheduler(p32, 4, 64, 32, host_pages=8, max_seqs=8), BatchSpecScheduler)
 

@@ -817,11 +817,11 @@ def warm_ahead(engine, c: dict, step: int, groups: int, global_pages: int, local
     return h1.result()
 
 
-def warm_batch(c: dict, step: int, groups: int, global_pages: int, local_pages: int, cp: int = 1):
+def warm_batch(c: dict, step: int, groups: int, global_pages: int, local_pages: int, cp: int = 1, smap=None):
     """The StepBatch of a warm_cases case (garbage contents; the pools and the ring are reset after warm-up)."""
     if c["kind"].startswith("specb_"):  # batched DSPARK (batch_drafter.warm_cases_b)
         from .batch_drafter import warm_batch_b
-        return warm_batch_b(c, step, groups, global_pages, local_pages, cp)
+        return warm_batch_b(c, step, groups, global_pages, local_pages, cp, smap=smap)
     from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE, SeqRows, StepBatch, window_first_page
     if c["kind"] == "spec_mirror":  # the plain case's batch, its rid 0 tracked
         from merlin.serving.ergo.neuron.engine.warmup import make_batch

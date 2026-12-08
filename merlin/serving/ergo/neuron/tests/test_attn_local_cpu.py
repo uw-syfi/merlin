@@ -186,3 +186,24 @@ def test_cp_dyn_flat_tokens(tmp_path, monkeypatch, tp, dp, cp, sim):
     errs = sorted(float(ln.split()[0]) for f in glob.glob(log + ".*") for ln in open(f))
     assert errs and errs[-1] < 1e-2, errs[-3:]
     assert toks["0"] == toks["2"]
+
+
+def test_fused_batched_guard():
+    """Refuse local_attn=fused/fusedn with BatchDrafter (j803); allow torch/nki and plain Drafter."""
+    from types import SimpleNamespace
+    from merlin.serving.ergo.dspark.batch_drafter import BatchDrafter
+    from merlin.serving.ergo.neuron.engine.neuron_ops import fused_batched_guard
+
+    bd = object.__new__(BatchDrafter)
+    plain = SimpleNamespace()
+    for bad in ("fused", "fusedn"):
+        with pytest.raises(ValueError, match="j803"):
+            fused_batched_guard(bad, bd)
+        fused_batched_guard(bad, plain)
+        fused_batched_guard(bad, None)
+    for ok in ("torch", "nki"):
+        fused_batched_guard(ok, bd)
+    ops_bad = SimpleNamespace(options={"local_attn": "fused"})
+    with pytest.raises(ValueError, match="j803"):
+        BatchDrafter(ops_bad, None)
+

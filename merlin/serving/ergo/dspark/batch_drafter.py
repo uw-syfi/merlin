@@ -224,6 +224,10 @@ class BatchDrafter(Drafter):
 
     def __init__(self, ops, src, n: int = 3, max_track: int = 32, window: int | None = None, kt: int | None = None,
                  ring8: bool | None = None):
+        from merlin.serving.ergo.neuron.engine.neuron_ops import FUSED_BATCHED_MSG
+        lim = str(getattr(ops, "options", {}).get("local_attn", "torch"))
+        if lim in ("fused", "fusedn"):
+            raise ValueError(FUSED_BATCHED_MSG.format(lim))
         self.max_track = int(max_track)
         self.ring8 = RING8 if ring8 is None else bool(ring8)
         super().__init__(ops, src, n=n, window=window, kt=kt)
@@ -521,17 +525,21 @@ def warm_cases_b(prof, ops, groups: int, ctx: list, plan: list | None = None) ->
     rows = sorted(rows)
     cx = max(ctx[0] if ctx else 1024, 1024)
     out = []
+    from merlin.serving.ergo.neuron.engine.warmup import past_gate_ctx
+    fixed = int((getattr(ops, "options", None) or {}).get("cp_fixed_pages", 0) or 0)
+    cxg = past_gate_ctx(prof, ops) if fixed else 0
     for r in rows:
-        plain = case("decode", r, 1, cx)
-        R = NO.bucket(r, NO.DECODE_ROWS)
-        parts = {repr(x) for x in ops.shape_parts(plain)} | {repr(("dspark", "batch", d.n, "drafter", R))}
-        out.append(dict(kind="specb_verify", B=r, n=1, ctx=cx, label=f"specb_verify-r{r}-ctx{cx}",
-                        key=repr(("dspark", "batch", d.n) + tuple(ops.shape_key(plain))), dups=[],
-                        parts=sorted(parts)))
-        if CA.SHARED_S > 1 and r >= S:  # attn's shared KV read: blocks + plain rows take the other group bucket
-            out.append(dict(kind="specb_verify", B=r, n=1, ctx=cx, mix=True, label=f"specb_verify-r{r}-mix-ctx{cx}",
-                            key=repr(("dspark", "batch", d.n, "mix") + tuple(ops.shape_key(plain))), dups=[],
+        for x in ([cx] + ([cxg] if cxg and r >= S else [])):
+            plain = case("decode", r, 1, x)
+            R = NO.bucket(r, NO.DECODE_ROWS)
+            parts = {repr(y) for y in ops.shape_parts(plain)} | {repr(("dspark", "batch", d.n, "drafter", R))}
+            out.append(dict(kind="specb_verify", B=r, n=1, ctx=x, label=f"specb_verify-r{r}-ctx{x}",
+                            key=repr(("dspark", "batch", d.n) + tuple(ops.shape_key(plain))), dups=[],
                             parts=sorted(parts)))
+            if CA.SHARED_S > 1 and r >= S:  # attn's shared KV read: blocks + plain rows take the other group bucket
+                out.append(dict(kind="specb_verify", B=r, n=1, ctx=x, mix=True, label=f"specb_verify-r{r}-mix-ctx{x}",
+                                key=repr(("dspark", "batch", d.n, "mix") + tuple(ops.shape_key(plain))), dups=[],
+                                parts=sorted(parts)))
     if plan:  # tracked prefill steps: the drafter's context write at each prefill row bucket of the plan
         seen = set()
         for c in plan:
@@ -548,13 +556,15 @@ def warm_cases_b(prof, ops, groups: int, ctx: list, plan: list | None = None) ->
     return out
 
 
-def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages: int, cp: int = 1, n: int = 3):
+def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages: int, cp: int = 1, n: int = 3,
+                 smap=None):
     """The StepBatch of a warm_cases_b case: per group floor(r / S) verify blocks (n + 1 one-token pieces of one rid at
     consecutive positions) + plain decode rows up to r (garbage contents; ops.reset() after warm-up)."""
     from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE, SeqRows, StepBatch, window_first_page
+    from merlin.serving.ergo.neuron.engine.warmup import _gated, gated_pages
     if c["kind"] == "specb_mirror":
         from merlin.serving.ergo.neuron.engine.warmup import make_batch
-        b = make_batch(c["plain"], step, groups, global_pages, local_pages, cp)
+        b = make_batch(c["plain"], step, groups, global_pages, local_pages, cp, smap=smap)
         b.spec = {0: {"n": n, "drafts": None}}
         return b
     gp, lp = max(1, global_pages - 1), max(1, local_pages - 1)
@@ -567,14 +577,16 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
     for g in range(groups):
         nv = max(0, r // S - (1 if c.get("mix") else 0))  # mix: one block fewer, S plain rows (cp_attn's G = Bt / S
         for v in range(nv):  # + ng (S - 1) bucket of ERGO_CP_SHARED_S)
-            gpages = [((j // cp + rid) % gp) * cp + j % cp for j in range(npg)]
+            gpages = (gated_pages(smap, npg, rid) if _gated(smap) else
+                      [((j // cp + rid) % gp) * cp + j % cp for j in range(npg)])
             lpages = [(lbase + i + 7 * rid) % lp for i in range(last - lbase + 1)]
             for t in range(S):
                 seqs.append(SeqRows(rid, g, p + t, [3], gpages, lbase, lpages, True))
             spec[rid] = {"n": n, "drafts": [3] * n}
             rid += 1
         for _ in range(r - nv * S):  # tracked plain decode rows (their context write + proposal)
-            gpages = [((j // cp + rid) % gp) * cp + j % cp for j in range(npg)]
+            gpages = (gated_pages(smap, npg, rid) if _gated(smap) else
+                      [((j // cp + rid) % gp) * cp + j % cp for j in range(npg)])
             seqs.append(SeqRows(rid, g, ctx - 1, [3], gpages, window_first_page(ctx - 1),
                                 [(window_first_page(ctx - 1) + i + 7 * rid) % lp
                                  for i in range((ctx - 1) // PAGE - window_first_page(ctx - 1) + 1)], True))

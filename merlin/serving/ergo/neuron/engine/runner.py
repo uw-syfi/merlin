@@ -339,7 +339,8 @@ def _run_warmup(eng, cases, rank: int, layout, prof, progress):
 
     rep = run_warmup(eng, cases, rank, layout.world, layout.attn_dp, prof.global_pages, prof.local_pages,
                      precompile=os.environ.get("ERGO_WARMUP_PRECOMPILE", "1") != "0", log=lambda *a: None,
-                     barrier=lambda: dist.all_reduce(torch.zeros(1)), progress=progress)
+                     barrier=lambda: dist.all_reduce(torch.zeros(1)), progress=progress,
+                     max_context=prof.max_context, chunk=prof.prefill_chunk)
     d = os.environ.get("ERGO_WARMUP_REPORT_DIR")
     if d:
         os.makedirs(d, exist_ok=True)
