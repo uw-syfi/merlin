@@ -348,3 +348,94 @@ def test_served_c32_plan_has_no_graphless_sp_cases(monkeypatch):
     assert any(p[0] == "cpcs" and p[-1] == "dq" for p in parts) and any(p[0] == "cpq" and p[-1] == "spl" for p in parts)
 
 
+def _c1_ops():
+    """Served C1 profile shape model (v1cp-c32: CP over 4 groups, no KV split)."""
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    prof = S.PROFILES["C1"]
+    opts = dict(kv.split("=", 1) for kv in prof.engine_options.split(";"))
+    for k in ("block", "cp_fixed_pages", "block_prefill"):
+        opts[k] = int(opts[k])
+    ops = SimpleNamespace(cp=4, dp=4, ns=4, smap=StripeMap(4, prof.global_pages - 1, 1, None, None), options=opts)
+    for m in ("shape_key", "shape_parts", "warmup_ctx_cp", "warmup_ctx", "_step_cases", "_prefill_tq", "_past_gate"):
+        setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
+    return prof, ops
+
+
+def _seq(group, start, n, rid=0):
+    from merlin.serving.ergo.neuron.engine.batch import SeqRows
+    return SeqRows(rid=rid, group=group, start=start, tokens=[3] * n, gpages=[], lbase=0, lpages=[], sample=True)
+
+
+def _multi_seq_steps():
+    """C1-reachable prefill steps with two requests prefilling in one DP group (j773 + grid)."""
+    yield [_seq(0, 0, 90, 0), _seq(1, 0, 71, 1), _seq(1, 0, 953, 2), _seq(2, 0, 94, 3), _seq(2, 0, 930, 4),
+           _seq(3, 0, 60, 5)]  # j773 step 3: k=0 at Tq 128, R 1024
+    yield [_seq(0, 64512, 727, 0), _seq(0, 0, 154, 1), _seq(3, 88064, 1024, 2)]  # j773 step 177: k=1 at Tq 256
+    sizes = (2, 60, 128, 129, 154, 256, 257, 400, 512, 513, 727, 953, 1022)
+    starts = (0, 384, 1024, 64512, 300032)
+    for a in sizes:
+        for b in sizes:
+            if a + b > 1024:
+                continue
+            for sa in starts:
+                for other in ([], [_seq(2, 0, 1024, 9)], [_seq(3, 2048, 60, 9)], [_seq(1, 4096, 200, 9)]):
+                    yield [_seq(0, sa, a, 0), _seq(0, 128 * 7, b, 1)] + other
+                    yield [_seq(0, 0, b, 1), _seq(0, sa, a, 0)] + other
+
+
+def test_served_c1_plan_covers_multi_sequence_prefill(monkeypatch):
+    """j773 / de21ab9: MULTI_PAD pads multi-sequence CP prefill launches to tq_floor(R) so every C1 multi-sequence
+    prefill launch runs warmed graphs (0 on-demand compiles); without MULTI_PAD j773's steps are not covered."""
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    from merlin.serving.ergo.neuron.engine.runner import _warmup_max_ctx
+
+    prof, ops = _c1_ops()
+    cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+    cap = WU.kv_capacity(ops)
+    assert cap == (prof.global_pages - 1) * 4 * 128 and not summ["capped"]
+    assert max(c["ctx"] for c in cases) <= cap
+    for c in cases:
+        for s_ in WU.make_batch(c, 1, 4, prof.global_pages, prof.local_pages, cp=4, smap=ops.smap).seqs:
+            assert all(0 <= p_ < prof.local_pages for p_ in s_.lpages), (c["label"], max(s_.lpages))
+            for j, G in enumerate(s_.gpages):
+                ops.smap.check_page(j, G)
+    have = {repr(x) for c in cases for x in ops.shape_parts(c)}
+    n_steps = n_pad = 0
+    for seqs in _multi_seq_steps():
+        per = {}
+        for s_ in seqs:
+            per.setdefault(s_.group, []).append(s_)
+        R = NO.bucket(max(sum(s_.n for s_ in v) for v in per.values()), NO.CP_ROWS)
+        cs = ops._step_cases(seqs)
+        assert len(cs) == max(len(v) for v in per.values())
+        for k, c in enumerate(cs):
+            kth = [v[k] for v in per.values() if k < len(v)]
+            tq = ops._prefill_tq(kth, R)
+            assert ops.shape_key(c)[0][2] == tq and ops.shape_key(c)[1] == R, (seqs, k)
+            n_pad += tq > max(NO.bucket(s_.n, NO.PRE_TQ) for s_ in kth)
+        miss = {repr(x) for c in cs for x in ops.shape_parts(c)} - have
+        assert not miss, ([(s_.group, s_.start, s_.n) for s_ in seqs], sorted(miss))
+        n_steps += 1
+    assert n_steps > 1000 and n_pad > 100, (n_steps, n_pad)
+    monkeypatch.setattr(NO, "MULTI_PAD", False)
+    for seqs in list(_multi_seq_steps())[:2]:
+        assert {repr(x) for c in ops._step_cases(seqs) for x in ops.shape_parts(c)} - have, seqs
+
+
+def test_multi_pad_never_changes_single_sequence_launches():
+    """de21ab9: MULTI_PAD leaves single-sequence prefill launch Tq unchanged."""
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+
+    _, ops = _c1_ops()
+    for n in list(range(2, 1025, 7)) + [16, 17, 64, 65, 128, 129, 256, 257, 512, 513, 1024, 2048, 4096]:
+        R = NO.bucket(n, NO.CP_ROWS)
+        assert ops._prefill_tq([_seq(0, 0, n)], R) == NO.bucket(n, NO.PRE_TQ), n
+        assert ops._prefill_tq([_seq(g, 0, n, g) for g in range(4)], R) == NO.bucket(n, NO.PRE_TQ), n
+    assert [NO.tq_floor(R) for R in NO.CP_ROWS] == [128, 128, 128, 512, 0, 0]
+
+
+

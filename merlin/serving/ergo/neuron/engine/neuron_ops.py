@@ -45,6 +45,21 @@ def attn_rows():
 # decode-only steps' row buckets per DP group (plan_rows); 2-8 rows pad to 8 =
 #   C32's max_decode_rows, so the runtime buckets are the warm-up's (lead: nothing compiles on demand mid-benchmark)
 SP_TQ = 1024  # SP prefill launches pad each piece to at least this many rows (tails: one graph per C bucket, warmed)
+# j773 / de21ab9: pad multi-sequence CP prefill launches to at least tq_floor(R) so they run warmed single-seq graphs
+MULTI_PAD = True
+PRE_TQ = (128, 256, 512, 1024, 2048, 4096)  # prefill launch Tq buckets
+CP_ROWS = (16, 64, 256, 1024, 2048, 4096)  # prefill step row buckets with DP groups (plan_rows)
+
+
+def tq_floor(R: int) -> int:
+    """MULTI_PAD: smallest prefill launch Tq of a single-sequence step whose row bucket is R (R 1024 -> 512);
+    0 when past SP_TQ or when MULTI_PAD is disabled."""
+    if not MULTI_PAD:
+        return 0
+    t = bucket(max((b for b in CP_ROWS if b < R), default=0) + 1, PRE_TQ)
+    return t if t <= SP_TQ else 0
+
+
 MM = torch.bfloat16  # matmul operand / KV dtype (float32 only in CPU exactness tests)
 KEY_BLOCK = 512
 
@@ -896,7 +911,7 @@ class NeuronOps:
         attention launch shapes, the row bucket of the FFN / embed / head, and the block structure for decode."""
         B, n, ctx = c["B"], c["n"], c["ctx"]
         start = ctx - n
-        loc = kbucket(ctx - max(0, start - (WINDOW - 1)))
+        loc = c.get("loc") or kbucket(ctx - max(0, start - (WINDOW - 1)))  # ("loc": _step_cases launch window keys)
         if self.cp > 1:  # CP: the global layers' shapes depend on the context only via page buckets (cp_attn), not
             #             on kbucket(ctx): prefill chunk C (prefill_index) / decode page table n (or the fixed table)
             from . import cp_attn as CPA
@@ -924,7 +939,7 @@ class NeuronOps:
             if int(self.options.get("cp_flat_dq", 0) or 0):
                 cpre = (cpre, "dq")
             cdec = fixed or CPA.pow2_at_least(max(1, lp_), 128)
-        rows = B * n
+        rows = max(B * n, int(c.get("rows", 0) or 0))  # ("rows": _step_cases launch in a step of more rows)
         sm = getattr(self, "smap", None)
         pg = (n > 1 and sm is not None and sm.sp > 1 and 0 < sm.j0 < (1 << 59)
               and (ctx - 1) // PAGE >= sm.j0)  # past-gate prefill padded to a full chunk
@@ -932,7 +947,7 @@ class NeuronOps:
             rows = max(rows, SP_TQ)
         if c.get("kind") == "sp_prefill":
             rows = max(rows, SP_TQ)  # (plan_rows pads SP steps)
-        R = bucket(rows, (16, 64, 256, 1024, 2048, 4096)) if self.dp > 1 else bucket(rows)
+        R = bucket(rows, CP_ROWS) if self.dp > 1 else bucket(rows)
         from . import cp_attn as CPA
         md = (self.options.get("moe_decode", "torch"), self.options.get("moe_prefill", "torch"),
               (CPA.DYN_FLAT, CPA.DYN_FLAT_SHARED))
@@ -955,12 +970,14 @@ class NeuronOps:
             cpre = ("n", -(-max(1, lp_) // CPA.BLOCK_SP_C)) if CPA.BLOCK_SP_C else cpre
             if CPA.BLOCK_SP_C and int(self.options.get("cp_flat_dq", 0) or 0):
                 cpre = (cpre, "dq")
-        tq = bucket(n, (128, 256, 512, 1024, 2048, 4096))
+        tq = bucket(n, PRE_TQ)
         if pg:
             tq = max(tq, SP_TQ)
             loc = max(loc, kbucket(SP_TQ + WINDOW - 1))
         if c.get("kind") == "sp_prefill":
             tq = max(tq, SP_TQ)
+        elif self.cp > 1:
+            tq = max(tq, tq_floor(R))  # (MULTI_PAD, as _prefill_tq)
         att = ("pre", B, tq, cpre if self.cp > 1 else kbucket(ctx), loc)
         if c.get("kind") == "sp_prefill":
             att = att + ("sp",)
@@ -994,6 +1011,18 @@ class NeuronOps:
     def _check_warm(self, allq) -> None:
         """Log LOUDLY (once per key) a step whose graphs the warm-up did not compile: it compiles on demand now
         (minutes on every rank, plus NEFF HBM)."""
+        for c in NeuronOps._step_cases(self, allq):
+            new = {repr(x) for x in self.shape_parts(c)} - self.warm_keys
+            if new:
+                self.warm_keys |= new
+                import logging
+                logging.getLogger("ergo.service").warning("ON-DEMAND GRAPH (not warmed; compiles now): %s %s",
+                                                          c["label"], sorted(new))
+
+    def _step_cases(self, allq) -> list:
+        """Warm-up cases whose graphs a step's seqs run (shape_parts of each): decode rows as one case; prefill as
+        one case (single seq per group or SP pieces) or one case per k-th launch when multiple prefill seqs share a
+        DP group (j773 / de21ab9)."""
         cases = []
         dec = [sq for sq in allq if sq.n == 1]
         if dec:
@@ -1008,15 +1037,38 @@ class NeuronOps:
             from .warmup import case
             rids = {sq.rid for sq in pre}
             kind = "sp_prefill" if len(pre) > 1 and len(rids) == 1 else "prefill"
+            gpre = {}
+            for sq in pre:
+                gpre.setdefault(sq.group, []).append(sq)
+            if kind == "prefill" and max(len(v) for v in gpre.values()) > 1:
+                rows = max(sum(sq.n for sq in allq if sq.group == g) for g in gpre)
+                for k in range(max(len(v) for v in gpre.values())):
+                    kth = [v[k] for v in gpre.values() if k < len(v)]
+                    c = case(kind, 1, max(sq.n for sq in kth), max(sq.end for sq in kth))
+                    c["rows"] = rows
+                    c["loc"] = max(kbucket(sq.end - max(0, sq.start - (WINDOW - 1))) for sq in kth)
+                    cases.append(c)
+                return cases
             n = max(sq.n for sq in pre)
             cases.append(case(kind, 1, n, max(sq.end for sq in pre)))
-        for c in cases:
-            new = {repr(x) for x in self.shape_parts(c)} - self.warm_keys
-            if new:
-                self.warm_keys |= new
+        return cases
+
+    def _prefill_tq(self, kth, R: int) -> int:
+        """Tq of a prefill launch (k-th piece per group, row bucket R): largest piece's bucket, padded to SP_TQ on
+        SP / past-gate launches, and to at least tq_floor(R) on CP multi-sequence launches (MULTI_PAD, de21ab9)."""
+        Tq = max(bucket(sq.n, PRE_TQ) for sq in kth)
+        is_sp = len(kth) > 1 and len({sq.rid for sq in kth}) == 1
+        if self._past_gate(kth) or is_sp:
+            return max(Tq, SP_TQ)
+        if self.cp > 1 and tq_floor(R) > Tq:
+            if (Tq, R) not in self.__dict__.setdefault("_multi_pads", set()):
+                self._multi_pads.add((Tq, R))
                 import logging
-                logging.getLogger("ergo.service").warning("ON-DEMAND GRAPH (not warmed; compiles now): %s %s",
-                                                          c["label"], sorted(new))
+                logging.getLogger("ergo.service").info("MULTI_PAD: prefill launch Tq %d -> %d at row bucket %d "
+                                                       "(rows %s)", Tq, tq_floor(R), R,
+                                                       [(sq.group, sq.start, sq.n) for sq in kth][:8])
+            Tq = tq_floor(R)
+        return Tq
 
     def _past_gate(self, seqs) -> bool:
         """Whether any prefill sequence reaches past the gated split's gate (rank-uniform)."""
@@ -1038,7 +1090,7 @@ class NeuronOps:
             n = max(n, SP_TQ)  # past-gate prefill rows padded as a full chunk (warmed graphs)
         if all(sq.n == 1 for sq in step.batch.seqs):  # decode: small buckets (moe: the NKI decode kernel holds <= 128
             return bucket(n, DECODE_ROWS)             # local routes per call; C1 B1 -> 1 row per group, not 16)
-        return bucket(n, (16, 64, 256, 1024, 2048, 4096)) if self.dp > 1 else bucket(n)
+        return bucket(n, CP_ROWS) if self.dp > 1 else bucket(n)
 
     def begin(self, step, R: int) -> None:
         """Per-step host-side index tensors (built once, shared by the layers); R = the row bucket. Attention launches
@@ -1083,6 +1135,8 @@ class NeuronOps:
             lo = [0 if kind == "global" else max(0, sq.start - (WINDOW - 1)) for sq in sqs]
             return kbucket(max(sq.end - l for sq, l in zip(sqs, lo)))
 
+        from . import cp_attn as _CPA
+
         def build(group, B, Tq, Sks):
             idx = {}
             for kind in (("local",) if self.cp > 1 else ("global", "local")):  # cp: global via cp_attn indices
@@ -1096,7 +1150,34 @@ class NeuronOps:
                 sr = torch.full((B, Sk), scr, dtype=torch.long)
                 kp = torch.full((B, Sk), 1 << 30, dtype=torch.long)  # < 2^31: the device may hold indices as int32
                 pos_all = torch.zeros(B * Tq, dtype=torch.long)
-                for b, ((s, (r0, r1)), l0) in enumerate(zip(group, lo)):
+                loop = group
+                if _CPA.BEGIN_FAST and Tq == 1 and group and all(s.n == 1 for s, _ in group):
+                    # j964 / 8ecfea7: build decode rows in one vectorized pass, converting each distinct page table once
+                    nb = len(group)
+                    tabs, tix = {}, []
+                    for s, _ in group:
+                        pg = s.gpages if kind == "global" else s.lpages
+                        tix.append(tabs.setdefault(id(pg), (len(tabs), pg))[0])
+                    P_ = max(1, max(len(pg) for _, pg in tabs.values()))
+                    ptab = torch.zeros(len(tabs), P_, dtype=torch.long)
+                    for t_, pg in tabs.values():
+                        if pg:
+                            ptab[t_, :len(pg)] = torch.tensor(pg, dtype=torch.long)
+                    ptab = ptab.index_select(0, torch.tensor(tix, dtype=torch.long))
+                    st_ = torch.tensor([s.start for s, _ in group], dtype=torch.long)
+                    en_ = torch.tensor([s.end for s, _ in group], dtype=torch.long)
+                    fi_ = torch.tensor([0 if kind == "global" else s.lbase for s, _ in group], dtype=torch.long)
+                    r0_ = torch.tensor([sp_[0] for _, sp_ in group], dtype=torch.long)
+                    l0_ = torch.tensor(lo, dtype=torch.long)
+                    rows[:nb], orows[:nb], qpos[:nb, 0], pos_all[:nb] = r0_, r0_, st_, st_
+                    sw[:nb] = ptab.gather(1, (st_ // PAGE - fi_).view(nb, 1)).view(nb) * PAGE + st_ % PAGE
+                    kpos = l0_.view(nb, 1) + torch.arange(Sk, dtype=torch.long).view(1, Sk)
+                    ok = kpos < en_.view(nb, 1)
+                    pj = (kpos // PAGE - fi_.view(nb, 1)).clamp(0, P_ - 1)
+                    sr[:nb] = torch.where(ok, ptab.gather(1, pj) * PAGE + kpos % PAGE, sr[:nb])
+                    kp[:nb] = torch.where(ok, kpos, kp[:nb])
+                    loop = []
+                for b, ((s, (r0, r1)), l0) in enumerate(zip(loop, lo)):
                     pages = s.gpages if kind == "global" else s.lpages
                     first = 0 if kind == "global" else s.lbase
                     pos = torch.arange(s.start, s.end)
@@ -1119,13 +1200,9 @@ class NeuronOps:
         launches = []
         for k in range(max(len(v) for v in gpre.values())):
             kth = [gpre[g][k] for g in groups if k < len(gpre[g])]
-            Tq = max(bucket(sq.n, (128, 256, 512, 1024, 2048, 4096)) for sq in kth)
+            Tq = self._prefill_tq(kth, R)
             past_gate = self._past_gate(kth)
-            if past_gate:
-                Tq = max(Tq, SP_TQ)
             is_sp = len(kth) > 1 and len({sq.rid for sq in kth}) == 1  # SP prefill: pieces of one request
-            if is_sp:
-                Tq = max(Tq, SP_TQ)  # a tail's smaller pieces run the warmed full-chunk graphs
             Sks = {kind: max(sk([sq], kind) for sq in kth) for kind in ("global", "local")}
             if past_gate:  # pad local window keys to the full chunk's warmed local graph
                 Sks["local"] = max(Sks["local"], kbucket(SP_TQ + WINDOW - 1))

@@ -262,3 +262,83 @@ def test_cp_prefill_flat2_spcb_matches_per_group(monkeypatch):
     assert torch.allclose(Lb, torch.cat(ref_L, 0), atol=1e-5, rtol=1e-5)
 
 
+def _same_tree(a, b, path=""):
+    import torch
+    if isinstance(a, dict):
+        assert isinstance(b, dict) and sorted(a) == sorted(b), (path, sorted(a), sorted(b) if isinstance(b, dict) else b)
+        for k in a:
+            _same_tree(a[k], b[k], f"{path}.{k}")
+    elif isinstance(a, (list, tuple)):
+        assert isinstance(b, (list, tuple)) and len(a) == len(b), (path, type(b))
+        for i, (x, y) in enumerate(zip(a, b)):
+            _same_tree(x, y, f"{path}[{i}]")
+    elif isinstance(a, torch.Tensor):
+        assert isinstance(b, torch.Tensor) and a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b), path
+    else:
+        assert a == b, (path, a, b)
+
+
+@pytest.mark.parametrize("ctx", [8192, 131072, 393216])
+@pytest.mark.parametrize("case", [(8, False), (16, False), (24, True), (32, False), (32, True), (1, False)])
+@pytest.mark.parametrize("device", [True, False])
+def test_begin_fast_decode_index_identical(monkeypatch, ctx, case, device):
+    """j964 / 8ecfea7: BEGIN_FAST builds identical decode_index tensors on C32 gated split."""
+    from merlin.serving.ergo.dspark.batch_drafter import warm_batch_b
+    monkeypatch.setattr(CPA, "SHARED_S", 4)
+    sm = StripeMap(4, 3599, 2, 262144 // 128, 3131)
+    r, mix = case
+    b = warm_batch_b(dict(kind="specb_verify", B=r, ctx=ctx, mix=mix), 7, 4, 3600, 128, cp=4, n=3, smap=sm)
+    per_group = [[s for s in b.seqs if s.group == g] for g in range(4)]
+    B = max(len(x) for x in per_group)
+    for g, u in ((0, 0), (1, 1), (3, 0)):
+        outs = []
+        for fast in (False, True):
+            monkeypatch.setattr(CPA, "BEGIN_FAST", fast)
+            outs.append(CPA.decode_index(per_group, B, sm, g, u, 3600, device, fixed_pages=2048, spec=True))
+        _same_tree(outs[0], outs[1])
+
+
+@pytest.mark.parametrize("ctx", [8192, 393216])
+@pytest.mark.parametrize("case", [(32, False), (24, True), (1, False)])
+def test_begin_fast_launches_identical(monkeypatch, ctx, case):
+    """j964 / 8ecfea7: NeuronOps.begin vectorized decode launch build matches reference loop exactly."""
+    from types import SimpleNamespace
+    import torch
+    from merlin.serving.ergo.config import tiny_config
+    from merlin.serving.ergo.dspark.batch_drafter import warm_batch_b
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    from merlin.serving.ergo.neuron.engine.layout import get as LG
+    from merlin.serving.ergo.neuron.engine.model import Step
+    from merlin.serving.ergo.neuron.engine.synth import Synth
+
+    monkeypatch.setattr(NO, "MM", NO.MM)
+    monkeypatch.setattr(NO, "EPS", NO.EPS)
+    monkeypatch.setattr(CPA, "SHARED_S", 4)
+    cfg = tiny_config(num_hidden_layers=4, num_experts=64, hidden_size=256, num_attention_heads=16,
+                      num_key_value_heads=8, head_dim=16, first_dense_intermediate_size=256,
+                      moe_intermediate_size=128, shared_intermediate_size=256, vocab_size=512)
+    lay = LG("v1cpsg8-c32")
+    ops = NO.NeuronOps(cfg, lay, 0, Synth(cfg, 3), 3600, 128, SimpleNamespace(), torch.device("cpu"),
+                       log=lambda *a: None, mm_dtype=torch.float32)
+    ops.cp_impl = "nki"
+    ops.set_option("cp_fixed_pages", 2048)
+    r, mix = case
+    b = warm_batch_b(dict(kind="specb_verify", B=r, ctx=ctx, mix=mix), 7, 4, 3600, 128, cp=4, n=3, smap=ops.smap)
+    seqs = [s for s in b.seqs if s.group == ops.g]
+    spans, r0 = [], 0
+    for s in seqs:
+        spans.append((r0, r0 + s.n))
+        r0 += s.n
+    step = Step(b, seqs, spans, {})
+    R = ops.plan_rows(step)
+    outs = []
+    for fast in (False, True):
+        monkeypatch.setattr(CPA, "BEGIN_FAST", fast)
+        ops.begin(step, R)
+        outs.append([dict(B=ln["B"], Tq=ln["Tq"], idx=ln["idx"]) for ln in ops.launches])
+    assert len(outs[0]) == len(outs[1])
+    for a, b_ in zip(*outs):
+        _same_tree(a, b_)
+
+
+

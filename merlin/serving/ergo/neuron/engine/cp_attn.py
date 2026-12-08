@@ -138,6 +138,14 @@ def _part_shape(seqs: list, part: str, smap, Bt: int, device: bool, fixed_pages:
     Bt; n = the bucket of the most pages of any rank; dyn iff decode_gather_dyn's cost on the
     slowest rank beats the static kernel's (the same on every rank at (Br, n))."""
     ranks = [(g, u) for g in range(smap.cp) for u in range(smap.sp if part in ("spl", "mrg") else 1)]
+    if BEGIN_FAST and fixed_pages and len(seqs) > 1:  # same (Br, n, dyn) without rank x row loop (j964/8ecfea7)
+        flat = DYN_FLAT and (not device or CP_DYN)
+        Br = Bt if not (spec and not flat) else min(Bt, pow2_at_least(len(seqs), 1))
+        top = max(seqs, key=lambda s: s.end)
+        n = pow2_at_least(max(1, max(_part_count(smap, top.end, g, u, part)[0] for g, u in ranks)),
+                          128 if device else 4)
+        assert n <= fixed_pages, f"a row needs {n} pages > cp_fixed_pages {fixed_pages}"
+        return Br, fixed_pages, device and CP_DYN
     per = [[_part_count(smap, s.end, g, u, part) for s in seqs] for g, u in ranks]
     real = max(sum(1 for _, k in c if k > 0) for c in per)
     # Br in {1, Bt}: a lone row (C1) attends 1 row; any other step attends all Bt (padding rows l = 0). Intermediate
@@ -203,6 +211,7 @@ def _decode_part(rows: list, locs: list, lens: list, Bt: int, gp: int, device: b
 
 
 RP_MEMO = True  # decode_index: one rank_pages walk per (page table, last page) per step
+BEGIN_FAST = True  # j964 / 8ecfea7: fast host decode index build (device-equal, HBM +0, -7 ms at 32-row verify)
 
 
 def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, device: bool,
@@ -448,13 +457,18 @@ def _decode_part_shared(runs: list, locs: list, lens: list, Bt: int, gp: int, de
     G = Bt // S if len(runs) <= Bt // S else Bt // S + ng * (S - 1)
     assert len(runs) <= G, (len(runs), G)
     sel, dst, lens_s = [], [], []
-    pages = torch.full((G, n), -1, dtype=torch.int32)
+    fast = BEGIN_FAST and device and DYN_FLAT and DYN_FLAT_SHARED and dyn  # device flat path: skip [G, n] pages tensor
+    pages = None if fast else torch.full((G, n), -1, dtype=torch.int32)
+    glead = []  # each group's lead page list (BEGIN_FAST builds flat work list directly from it)
     for j, run in enumerate(runs + [[]] * (G - len(runs))):
+        glead.append([])
         if run:
             lead = max(run, key=lambda r: (lens[r], r))
             if lens[lead] > 0:
                 assert len(locs[lead]) <= n, (len(locs[lead]), n)
-                pages[j, :len(locs[lead])] = torch.tensor(locs[lead], dtype=torch.int32)
+                glead[j] = locs[lead]
+                if pages is not None:
+                    pages[j, :len(locs[lead])] = torch.tensor(locs[lead], dtype=torch.int32)
         for i in range(S):
             real = i < len(run)
             sel.append(run[i] if real else 0)
@@ -465,7 +479,8 @@ def _decode_part_shared(runs: list, locs: list, lens: list, Bt: int, gp: int, de
                lens=torch.tensor(lens_s))
     if DYN_FLAT and DYN_FLAT_SHARED and (dyn or not device):  # flat work list over SHARED_S verify groups
         from merlin.serving.ergo.neuron.ops.attn_decode_long import flat_index
-        glocs = [[int(x) for x in pages[j].tolist() if x >= 0] for j in range(G)]
+        glocs = ([[int(x) for x in gl] for gl in glead] if fast else
+                 [[int(x) for x in pages[j].tolist() if x >= 0] for j in range(G)])
         out.update(flat_index(glocs, lens_s, Br, n, 1, S=S))
         if device:
             _log_kernel("flat-shared", Br, n, S)
