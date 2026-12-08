@@ -532,11 +532,111 @@ def _bench_cp_decode(backend: str, skew: str, tiny: bool, iters: int, seed: int)
     )
 
 
+def _bench_moe_e4m1_probe(backend: str, skew: str, tiny: bool, iters: int, seed: int) -> KernelRow:
+    """6-bit per-channel E4M1 expert probe (issue #46, `docs/E4M1_6BIT_EXPERTS_TRN2.md`): W items of Tb rows through
+    one expert each, verified against the exact MXFP4 fp32 oracle."""
+    import numpy as np
+    import torch
+
+    from merlin.serving.ergo.neuron.ops import moe_e4m1_layout as L
+
+    H, I, Tb, W, E_L = (4096, 4096, 4, 2, 2) if tiny else (8192, 4096, 32, 4, 2)
+    rng = np.random.default_rng(seed)
+    up_q4 = torch.from_numpy(rng.integers(0, 256, (E_L, I, H // 2), dtype=np.uint8))
+    up_s = torch.from_numpy(rng.integers(112, 124, (E_L, I, H // 32), dtype=np.uint8))
+    dn_q4 = torch.from_numpy(rng.integers(0, 256, (E_L, H, I // 2), dtype=np.uint8))
+    dn_s = torch.from_numpy(rng.integers(112, 124, (E_L, H, I // 32), dtype=np.uint8))
+
+    x_t = torch.from_numpy((rng.standard_normal((W, Tb, H)) * 0.3).astype(np.float32)).to(torch.bfloat16)
+    item_e = np.array([[w % E_L] for w in range(W)] + [[0]], dtype=np.int32)
+    n_items = np.array([[W]], dtype=np.int32)
+    ref = np.stack(
+        [
+            L.reference_ffn(x_t[w], up_q4[int(item_e[w, 0])], up_s[int(item_e[w, 0])],
+                            dn_q4[int(item_e[w, 0])], dn_s[int(item_e[w, 0])]).numpy()
+            for w in range(W)
+        ]
+    )
+    args = L.pack_mxfp4_expert_e4m1(up_q4, up_s, dn_q4, dn_s, nprog=2, nk=8, rne=True)
+    dns = args["dns"].numpy()
+
+    device_ms = 0.0
+    got = None
+    if backend == "sim":
+        import ml_dtypes
+        import nki
+
+        from merlin.serving.ergo.neuron.ops.moe_e4m1_probe_nki import expert_ffn_e4m1_6bit
+
+        xk = x_t.float().numpy().astype(ml_dtypes.bfloat16).reshape(W, Tb * H)
+        raw = np.asarray(
+            nki.simulate(nki.jit(expert_ffn_e4m1_6bit))[2](
+                xk, args["upw"].numpy(), args["dnw"].numpy(), args["ups2"].numpy(), item_e, n_items
+            )
+        )
+        got = raw.reshape(2, W, Tb, H).sum(0)
+        for w in range(W):
+            got[w] *= dns[int(item_e[w, 0])][None, :]
+    elif backend == "device":
+        import libtorch_neuronx_lite  # noqa: F401
+
+        from merlin.serving.ergo.neuron.ops import moe_device as MD
+
+        dev = torch.device("neuron:0")
+        fn = MD._kern("e4m1_probe")[2]
+        args_d = (
+            x_t.reshape(W, Tb * H).contiguous().to(dev),
+            args["upw"].to(dev),
+            args["dnw"].to(dev),
+            args["ups2"].to(dev),
+            torch.from_numpy(item_e).to(dev),
+            torch.from_numpy(n_items).to(dev),
+        )
+        raw = fn(*args_d).cpu().float().numpy()
+        got = raw.reshape(2, W, Tb, H).sum(0)
+        for w in range(W):
+            got[w] *= dns[int(item_e[w, 0])][None, :]
+        times: list[float] = []
+        for _ in range(max(1, iters)):
+            t0 = time.perf_counter()
+            fn(*args_d).reshape(-1)[:1].cpu()
+            times.append((time.perf_counter() - t0) * 1e3)
+        device_ms = round(statistics.median(times) / W, 4)
+    elif backend == "birsim":
+        raise ValueError("moe_e4m1_probe supports ref, sim and device backends")
+    elif backend != "ref":
+        raise ValueError(f"Unknown backend {backend!r}")
+
+    max_abs = rel_l2 = 0.0
+    if got is not None:
+        max_abs = float(np.abs(got - ref).max())
+        rel_l2 = float(np.linalg.norm(got - ref) / (np.linalg.norm(ref) + 1e-12))
+    return KernelRow(
+        kind="moe_partial",
+        args={
+            "num_tokens": Tb,
+            "hidden_size": H,
+            "intermediate_size": I,
+            "local_experts": E_L,
+            "items": W,
+            "dtype": "bf16",
+            "weight_dtype": "e4m1_6bit",
+        },
+        device_ms=device_ms,
+        backend=backend,
+        provenance=f"kernel_bench:moe_e4m1_probe:{backend}",
+        skew=skew,
+        parity_max_abs=round(max_abs, 6),
+        parity_rel_l2=round(rel_l2, 6),
+    )
+
+
 OPS = {
     "moe_prefill": _bench_moe_prefill,
     "moe_decode": _bench_moe_decode,
     "moe_router": _bench_moe_router,
     "cp_decode": _bench_cp_decode,
+    "moe_e4m1_probe": _bench_moe_e4m1_probe,
 }
 
 

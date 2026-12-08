@@ -37,6 +37,8 @@ def _kern(name: str):
             from .moe_router_nki import ergo_router_rows as f
         elif name == "ep_tables":
             from .moe_tables_nki import ep_tables_kernel as f
+        elif name == "e4m1_probe":  # standalone 6-bit E4M1 probe (issue #46), used by `sim.kernel_bench`
+            from .moe_e4m1_probe_nki import expert_ffn_e4m1_6bit as f
         elif name == "prefill_tables":
             from .moe_prefill_tables_nki import prefill_tables_kernel as f
         else:
