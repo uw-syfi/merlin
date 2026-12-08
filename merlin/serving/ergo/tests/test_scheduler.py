@@ -505,5 +505,5 @@ def test_frontend_absent_max_tokens_defaults_to_kv_span():
     r_over, r_def, r_small, r_too_long = asyncio.run(run_cases())
     assert r_over.status == 400 and "kv capacity" in r_over.text.lower()
     assert r_def.status == 200 and r_small.status == 200
-    assert r_too_long.status == 400
+    assert r_too_long.status == 400 and "kv capacity" in r_too_long.text.lower() and "max_tokens" not in r_too_long.text
     assert submitted == [(20, 492), (20, 7)]

@@ -308,6 +308,9 @@ def test_kv_span_below_max_context(tmp_path, tok):
         assert code == 400 and "kv capacity" in body.lower(), body
         code, body = post(s.base, "/v1/chat/completions", dict(model=MODEL, messages=msgs))  # no max_tokens: runs
         assert code == 200, body
+        long_msgs = [{"role": "user", "content": "def g(x):\n    return x + 1\n" * 120}]
+        code, body = post(s.base, "/v1/chat/completions", dict(model=MODEL, messages=long_msgs))
+        assert code == 400 and "kv capacity" in body.lower() and "max_tokens" not in body, body
         code, body = post(s.base, "/v1/chat/completions", dict(model=MODEL, messages=msgs, max_completion_tokens=7,
                                                                ignore_eos=True))
         assert code == 200 and json.loads(body)["usage"]["completion_tokens"] == 7, body

@@ -461,6 +461,9 @@ class Service:
             # A profile's max_context can exceed one attention-DP group's KV span (e.g. C32 v4: 741,376 vs 1,048,576):
             # an absent max_tokens defaults to what the KV can hold, while an explicit one past kv_tokens is refused.
             max_tokens = p["max_tokens"] if p["max_tokens"] is not None else min(cap, kv_tokens) - len(ids)
+            if p["max_tokens"] is None and len(ids) >= kv_tokens:
+                raise BadRequest(f"prompt ({len(ids)} tokens) exceeds the KV capacity of one attention-DP group "
+                                 f"({kv_tokens} tokens incl. CP stripes; maximum context {cap})")
             if max_tokens < 1 or len(ids) + max_tokens > cap:
                 raise BadRequest(f"prompt ({len(ids)} tokens) + max_tokens ({max_tokens}) exceeds the maximum "
                                  f"context of {cap} tokens")
