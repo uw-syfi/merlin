@@ -371,7 +371,7 @@ class Service:
                                                          "ERGO_MOE_DECODE_MAX_ROWS", "ERGO_DECODE_ROWS",
                                                          "ERGO_DECODE_ATTN_ROWS", "ERGO_GATE_PRE", "ERGO_PIPELINE",
                                                          "ERGO_CP_SHARED_S", "ERGO_DSPARK_DIR", "ERGO_DSPARK_AHEAD",
-                                                         "ERGO_DSPARK_WINDOW", "ERGO_DSPARK_RING8")
+                                                         "ERGO_DSPARK_WINDOW", "ERGO_DSPARK_RING8", "ERGO_DSPARK_BOARD")
                                 if k in os.environ})
 
     async def h_config(self, request):

@@ -24,6 +24,11 @@ Per step with `batch.spec` (ErgoEngine._forward), v2 (j331: v1's synchronous aft
                anchor g[k] (k-selected positions / RoPE tables built on the host in ONE packed int64 + ONE fp32
                input). Host inputs: 2 transfers per call; no host wait between the target and the drafter.
   after_step() after the target's tokens: one read-back of [drafts | k | g] -> SpecOut.
+Pipelined verify (ERGO_DSPARK_AHEAD=1 + ERGO_PIPELINE=1, the C1 default): step t + 1 is launched before step t is read
+back; the device output [drafts | k | g] of step t is the speculative state it consumes (anchor g[k], drafts, the
+positions' shift k). Its position-dependent inputs are V = n + 1 host-built variants selected by k on device, or with
+ERGO_DSPARK_BOARD=1 (opt-in, issue #81) the k = 0 base once + an exact RoPE span table, the variant derived in-graph
+(`_unpack_board`; host plan and H2D bytes O(1) in V instead of O(V)).
 """
 
 from __future__ import annotations
@@ -207,10 +212,53 @@ def _ctx_kv(caps, rows, ccos, csin, fc_s, hn_w, kp, vp, kn, *, eps, kvh, D, mm, 
     return ag(torch.stack(kv, dim=1).to(dt).contiguous(), "attn_dp")             # [dp * CH, L, 2, kvh, D]
 
 
-def _unpack(ip, fp, *, CH: int, dp: int, S: int, N: int, D: int, V: int = 1, prev=None):
+def board_width(N: int, V: int) -> int:
+    """Rows of the state board's RoPE span table (ERGO_DSPARK_BOARD): positions lo .. lo + N + 2 (V - 1) (context
+    rows: offsets <= 2 (V - 1); query rows: <= N + 2 (V - 1)) + one row for position 0 (padding rows)."""
+    return N + 2 * (V - 1) + 2
+
+
+def _unpack_board(ip, fp, *, CH: int, dp: int, S: int, N: int, D: int, V: int, prev, ring: int):
+    """The state-board form of an ahead verify step's inputs (ERGO_DSPARK_BOARD=1): the host ships the k' = 0 base of
+    every position-dependent input once (not V stacked variants) and an exact host-built RoPE span table; the
+    positions, ring slots and RoPE rows of variant k' (prev[N], the previous step's accept count, on device) are
+    derived here. Bitwise equal to `_unpack`'s V-stacked selection (tests/test_dspark_board.py).
+    ip = [rows CH | slot base dp*CH (scratch = ring for padding) | newpos base dp*CH (EMPTY) | prow S | drafts
+    S-1 (>= 1, unused: prev's) | qpos base N | context RoPE offsets CH (-1: padding) | query RoPE offsets N];
+    fp = [cos table W*D | sin table W*D] (W = board_width: rows lo + j, last row = position 0)."""
+    o = 0
+    rows = ip[o:o + CH]; o += CH
+    sb = ip[o:o + dp * CH]; o += dp * CH
+    nb = ip[o:o + dp * CH]; o += dp * CH
+    prow = ip[o:o + S]; o += S
+    o += max(S - 1, 1)
+    qb = ip[o:o + N]; o += N
+    coff = ip[o:o + CH]; o += CH
+    qoff = ip[o:o + N]
+    W = board_width(N, V)
+    tc, ts = fp[0:W * D].view(W, D), fp[W * D:2 * W * D].view(W, D)
+    kv = prev[N:N + 1]
+    valid = nb != EMPTY
+    s_ = sb + kv
+    slots = torch.where(valid, torch.where(s_ >= ring, s_ - ring, s_), sb)
+    newpos = torch.where(valid, nb + kv, nb)
+    sk = torch.arange(S, device=ip.device, dtype=ip.dtype).view(S, 1)
+    qall = qb.view(1, N) + kv + sk
+    cidx = torch.where(coff >= 0, coff + kv, torch.full_like(coff, W - 1))
+    qidx = (qoff.view(1, N) + kv + sk).reshape(-1)
+    nd = max(S - 1, 1)
+    return (rows, slots, newpos, prow, prev[0:nd], qall, tc.index_select(0, cidx), ts.index_select(0, cidx),
+            tc.index_select(0, qidx).view(S, N, D), ts.index_select(0, qidx).view(S, N, D))
+
+
+def _unpack(ip, fp, *, CH: int, dp: int, S: int, N: int, D: int, V: int = 1, prev=None, board: bool = False,
+            ring: int = 0):
     """The packed inputs; V > 1 (an ahead verify step, pipelined): the position-dependent parts are stacked over the
     previous step's accept count k' = 0 .. V - 1 (its device output `prev` = [drafts N | k' | g]) and variant k' is
-    selected here, and the drafts to accept against are prev's (the previous step's proposal)."""
+    selected here, and the drafts to accept against are prev's (the previous step's proposal). board: the state-board
+    form (`_unpack_board`)."""
+    if board:
+        return _unpack_board(ip, fp, CH=CH, dp=dp, S=S, N=N, D=D, V=V, prev=prev, ring=ring)
     o = 0
     rows = ip[o:o + CH]; o += CH
     slots = ip[o:o + V * dp * CH]; o += V * dp * CH
@@ -235,9 +283,10 @@ def _unpack(ip, fp, *, CH: int, dp: int, S: int, N: int, D: int, V: int = 1, pre
 
 
 def ctx_part(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, prev=None, *, CH: int, dp: int, S: int, N: int,
-             eps: float, kvh: int, D: int, mm, ag, V: int = 1):
+             eps: float, kvh: int, D: int, mm, ag, V: int = 1, board: bool = False):
     """Part 1 of spec_body: the context write of one chunk."""
-    rows, slots, newpos, _, _, _, ccos, csin, _, _ = _unpack(ip, fp, CH=CH, dp=dp, S=S, N=N, D=D, V=V, prev=prev)
+    rows, slots, newpos, _, _, _, ccos, csin, _, _ = _unpack(ip, fp, CH=CH, dp=dp, S=S, N=N, D=D, V=V, prev=prev,
+                                                             board=board, ring=RP.shape[0] - 1)
     sc = RP.shape[0] - 1  # C1's one-slot ring: the scratch is its last entry
     _ctx_write(caps, rows, slots, newpos, ccos, csin, fc_s, hn_w, kp, vp, kn, RK, RV, RP, eps=eps, kvh=kvh, D=D, mm=mm,
                ag=ag, scratch=sc)
@@ -246,12 +295,12 @@ def ctx_part(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, prev=None, *, CH:
 
 def prop_layers(ip, fp, pair, Lw, emb, vlo, w1, RK, RV, RP, prev=None, *, CH: int, dp: int, S: int, N: int,
                 mode: int, world: int, mask_id: int, eps: float, window: int, tq: int, kvh: int, D: int, mm, ar,
-                V: int = 1, rimpl: str = "torch"):
+                V: int = 1, rimpl: str = "torch", board: bool = False):
     """Part 2: the accept on device (tokens g from the head pair, first shard among equal maxima; k = leading drafts
     equal to g) and the block [g[k], <mask> x N-1] through the draft layers -> (x [N, H] fp32, kg [1 + S] int64,
     e [1, r] fp32: the anchor's markov_w1 row for the head, in the embedding's all-reduce when w1 is vocab-sharded)."""
     _, _, _, prow, dr_in, qall, _, _, qcos_all, qsin_all = _unpack(ip, fp, CH=CH, dp=dp, S=S, N=N, D=D, V=V,
-                                                                   prev=prev)
+                                                                   prev=prev, board=board, ring=RP.shape[0] - 1)
     pr = pair.view(world, -1, 2).index_select(1, prow)                          # [world, S, 2]
     vals, ids = pr[..., 0], pr[..., 1]
     m = vals.max(dim=0).values
@@ -358,21 +407,22 @@ def prop_head(x, kg, e, norm_w, out_w, w1, w2s, vlo, *, N: int, world: int, eps:
 
 def spec_body(caps, ip, fp, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w, emb, vlo, out_w, w1, w2s, RK, RV, RP, prev=None,
               *, CH: int, dp: int, S: int, N: int, mode: int, world: int, mask_id: int, eps: float, window: int,
-              tq: int, kvh: int, D: int, mm, ar, ag, V: int = 1, rimpl: str = "torch"):
+              tq: int, kvh: int, D: int, mm, ar, ag, V: int = 1, rimpl: str = "torch", board: bool = False):
     """ONE drafter region per step (dspark v2; launched right after the target's last block, on its device head
     pair, so the host never waits in between): ctx_part, then for mode >= 1 prop_layers + prop_head.
     ip (int64) = [rows CH | slots dp*CH | newpos dp*CH | prow S | drafts S-1 (>= 1) | qpos S*N];
     fp (fp32) = [ccos CH*D | csin CH*D | qcos S*N*D | qsin S*N*D].
     mode 0: context only; 1: + proposal from the sampled row (S = 1); 2: + verify accept over S pieces.
-    V > 1: an ahead verify step (pipelined): `prev` = the previous step's output selects the variant (_unpack).
+    V > 1: an ahead verify step (pipelined): `prev` = the previous step's output selects the variant (_unpack);
+    board: its state-board form (_unpack_board, ERGO_DSPARK_BOARD=1).
     -> int64 [N + 1 + S] = [drafts | k | g] (mode 0: zeros)."""
     ctx_part(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, prev, CH=CH, dp=dp, S=S, N=N, eps=eps, kvh=kvh, D=D,
-             mm=mm, ag=ag, V=V)
+             mm=mm, ag=ag, V=V, board=board)
     if mode == 0:
         return torch.zeros(N + 1 + S, dtype=torch.long, device=ip.device)
     x, kg, e = prop_layers(ip, fp, pair, Lw, emb, vlo, w1, RK, RV, RP, prev, CH=CH, dp=dp, S=S, N=N, mode=mode,
                            world=world, mask_id=mask_id, eps=eps, window=window, tq=tq, kvh=kvh, D=D, mm=mm, ar=ar,
-                           V=V, rimpl=rimpl)
+                           V=V, rimpl=rimpl, board=board)
     return prop_head(x, kg, e, norm_w, out_w, w1, w2s, vlo, N=N, world=world, eps=eps, mm=mm, ag=ag,
                      w1rep=w1.shape[0] != emb.shape[0])
 
@@ -451,6 +501,9 @@ class Drafter:
         self.log = None
         self._t: dict = {}
         self.stats = dict(steps=0, verify=0, accepted=0, proposed=0)
+        # ERGO_DSPARK_BOARD=1 (opt-in): ahead verify steps (ERGO_DSPARK_AHEAD=1) ship the drafter's position-dependent
+        # inputs in state-board form (_unpack_board: base + the previous k on device) instead of V stacked variants
+        self.board = os.environ.get("ERGO_DSPARK_BOARD", "0") == "1"
         self._compile()
 
     def _alloc_ring(self, ring=None):
@@ -580,14 +633,16 @@ class Drafter:
             last = c == nch - 1
             mode = (2 if verify else 1) if (last and samp) else 0
             sl = mine[c * CH:(c + 1) * CH]
+            bd = self.board and V > 1 and mode == 2  # state board (_board_call): no V-stacked variants built here
+            Vs = 1 if bd else V
             rows = torch.zeros(CH, dtype=torch.long)
-            cpos = torch.zeros(V, CH, dtype=torch.long)
+            cpos = torch.zeros(Vs, CH, dtype=torch.long)
             for q, (r, p_) in enumerate(sl):
                 rows[q] = r
-                cpos[:, q] = p_ + torch.arange(V)
-            slots = torch.full((V, dp * CH), self.ring, dtype=torch.long)
-            newpos = torch.full((V, dp * CH), EMPTY, dtype=torch.long)
-            for v in range(V):
+                cpos[:, q] = p_ + torch.arange(Vs)
+            slots = torch.full((Vs, dp * CH), self.ring, dtype=torch.long)
+            newpos = torch.full((Vs, dp * CH), EMPTY, dtype=torch.long)
+            for v in range(Vs):
                 for g in range(dp):
                     for q, (_, p_) in enumerate(rows_g[g][c * CH:(c + 1) * CH]):
                         slots[v, g * CH + q], newpos[v, g * CH + q] = (p_ + v) % self.ring, p_ + v
@@ -606,12 +661,15 @@ class Drafter:
                     drafts = torch.tensor((list(info["drafts"])[:S - 1] if not ahead else [0] * (S - 1)) or [0],
                                           dtype=torch.long)  # (ahead: the previous step's, on device)
                     p0 = pieces[0].start
-                    qpos = torch.stack([torch.stack([torch.arange(p0 + v + k + 1, p0 + v + k + 1 + N)
-                                                     for k in range(S)]) for v in range(V)])  # [V, S, N]
+                    qpos = None if bd else torch.stack([torch.stack([torch.arange(p0 + v + k + 1, p0 + v + k + 1 + N)
+                                                                     for k in range(S)]) for v in range(V)])  # [V,S,N]
                 else:
                     last_s = max(samp, key=lambda s_: s_.end)
                     prow = torch.tensor([where[(rid, last_s.group)]], dtype=torch.long)
                     qpos = torch.arange(last_s.end, last_s.end + N).view(1, N)
+            if bd:  # the state-board form of the ahead step (_unpack_board)
+                calls.append(self._board_call(rows, rows_g, sl, c, pieces, prow, drafts, CH=CH, S=S, V=V))
+                continue
             ccos, csin = neox_tables(cpos.reshape(-1), D, self.theta)
             qcos, qsin = neox_tables(qpos.reshape(-1), D, self.theta)
             ip = torch.cat([rows, slots.reshape(-1), newpos.reshape(-1), prow, drafts, qpos.reshape(-1)])
@@ -619,6 +677,30 @@ class Drafter:
             calls.append((ip, fp, dict(CH=CH, S=S, mode=mode, **(dict(V=V) if V > 1 else {}))))
         self._t["plan_ms"] = (_t.perf_counter() - t0) * 1e3
         return calls
+
+    def _board_call(self, rows, rows_g, sl, c, pieces, prow, drafts, *, CH: int, S: int, V: int):
+        """An ahead verify chunk's inputs in state-board form (ERGO_DSPARK_BOARD=1, `_unpack_board`): the k' = 0 base
+        positions / ring slots once and a RoPE span table of board_width(N, V) rows, instead of V stacked variants of
+        every position-dependent input (host build and H2D bytes O(1) in V instead of O(V))."""
+        dp, D, N, ring = self.ops.layout.attn_dp, self.D, self.n, self.ring
+        lo = pieces[0].start
+        W = board_width(N, V)
+        sb = torch.full((dp * CH,), ring, dtype=torch.long)
+        nb = torch.full((dp * CH,), EMPTY, dtype=torch.long)
+        for g in range(dp):
+            for q, (_, p_) in enumerate(rows_g[g][c * CH:(c + 1) * CH]):
+                sb[g * CH + q], nb[g * CH + q] = p_ % ring, p_
+        coff = torch.full((CH,), -1, dtype=torch.long)
+        for q, (_, p_) in enumerate(sl):
+            assert 0 <= p_ - lo <= V - 1, ("board: a context row outside the verify block", p_, lo, V)
+            coff[q] = p_ - lo
+        qb = torch.arange(lo + 1, lo + 1 + N, dtype=torch.long)
+        qoff = torch.arange(1, 1 + N, dtype=torch.long)
+        tc, ts = neox_tables(torch.cat([torch.arange(lo, lo + W - 1), torch.zeros(1, dtype=torch.long)]), D,
+                             self.theta)
+        ip = torch.cat([rows, sb, nb, prow, drafts, qb, coff, qoff])
+        fp = torch.cat([tc.reshape(-1), ts.reshape(-1)])
+        return ip, fp, dict(CH=CH, S=S, mode=2, V=V, board=True)
 
     def launch(self, eng, batch, step, pair, prev=None):
         """Launch the step's drafter region(s) on the device head pair (no host wait): -> handle for after_step.
@@ -649,7 +731,7 @@ class Drafter:
             rk = dict(rimpl=self.ring_impl) if self.ring_impl != "torch" else {}
             if self.split:  # bench / attribution: the three parts as their own regions (synced profile per part)
                 c_, l_, h_ = self.r_parts
-                vkw = dict(V=V) if V > 1 else {}
+                vkw = dict(V=V, **({"board": True} if meta.get("board") else {})) if V > 1 else {}
                 ops._timed("dspark_ctx", c_, caps, ipd, fpd, self.fc_s, self.hn_w, self.kp, self.vp, self.kn,
                            self.RK, self.RV, self.RP, pv, CH=meta["CH"], S=meta["S"], ag=ops.coll.ag, **vkw, **kw)
                 if not meta["mode"]:

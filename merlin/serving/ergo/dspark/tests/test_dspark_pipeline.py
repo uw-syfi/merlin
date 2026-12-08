@@ -11,7 +11,8 @@ from dataclasses import replace
 import pytest
 
 from merlin.serving.ergo.dspark.sched import DSparkScheduler
-from merlin.serving.ergo.dspark.stub import SpecStubRunner, expected
+from merlin.serving.ergo.dspark.accept import accept_len
+from merlin.serving.ergo.dspark.stub import SpecStubRunner, expected, next_token
 from merlin.serving.ergo.service import settings as S
 from merlin.serving.ergo.service.steploop import StepLoop
 
@@ -135,3 +136,93 @@ def test_pipelined_verify_near_max_context():
     mk = lambda: _mk(max_context=960)  # noqa: E731  (prompt + output hits max_context: drains, serial tail)
     out = _both(mk, lambda: {0: lambda s: s.add(2, p, 200, ignore_eos=True)})
     assert out[True]["outs"][2] == expected(p, 60, stop_on_eos=False) and out[True]["fins"][2] == "length"
+
+
+# ------------------------------------------------------------------ issue #81: randomized serial vs pipelined equality
+RING = 32895  # the drafter's ring slots at the trained 32768 window (drafter._alloc_ring: window + 128 - 1)
+
+
+class _RandStub(SpecStubRunner):
+    """The spec stub with a seeded random acceptance k in [0, n] per anchor position (drafts = the true continuation
+    with draft k corrupted; k = n: all correct), and a trace of every verify block as it EXECUTES (serial, or an ahead
+    step resolved from the previous step's k / g / d'): (anchor position, its drafter-ring slot, drafts, accepted k)."""
+
+    def __init__(self, *a, seed: int = 0, **k):
+        super().__init__(*a, **k)
+        self.seed, self.trace = seed, []
+
+    def _drafts(self, ctx: list) -> list:
+        c, out = list(ctx), []
+        for _ in range(self.n):
+            t = next_token(c, self.eos_at)
+            out.append(t)
+            c.append(t)
+        kk = random.Random(self.seed * 1000003 + len(ctx)).randint(0, self.n)
+        if kk < self.n:
+            out[kk] += 7
+        return out
+
+    def step(self, batch):
+        out = super().step(batch)
+        if batch.spec:
+            rid, info = next(iter(batch.spec.items()))
+            if info.get("drafts") is not None and rid in out:
+                p = min(s.start for s in batch.seqs if s.rid == rid)
+                self.trace.append((p, p % RING, tuple(info["drafts"]), accept_len(info["drafts"], out[rid].tokens)))
+        return out
+
+
+def _mk_rand(seed, gp=64, max_context=16384, n=3):
+    base = dict(global_pages=gp, local_pages=48, max_seqs=3, prefill_chunk=512, max_decode_rows=4,
+                max_context=max_context, host_pages=64, sp_prefill=True, dspark_n=n)
+    prof = replace(S.PROFILES["STUB"], **base)
+    run = _RandStub(G, gp, 48, 3, n=n, seed=seed)
+    sched = DSparkScheduler(prof, G, gp, 48, max_seqs=3, cp=G)
+    sched.ahead = True
+    sched._g0 = sum(len(f) for f in sched.gpool.free)
+    sched._l0 = [len(kv.lfree) for kv in sched.kv]
+    return sched, run
+
+
+RAND_CASES = [  # (seed, prompt length, max_tokens, EOS at output index or None, ignore_eos)
+    (11, 1270, 250, None, True),     # 128-token page crossings at 1280 / 1408 / 1536 inside verify blocks
+    (12, 383, 97, None, True),       # max_tokens cap (97: not a multiple of the block)
+    (13, 900, 160, 41, False),       # EOS inside an accepted run with the next step in flight
+    (14, 900, 160, 2, False),        # EOS in the first verify blocks
+    (15, 640, 1, None, True),        # max_tokens 1: no verify step
+    (16, 32850, 120, None, True),    # the ring (32895 slots) wraps; the 32768 window boundary is crossed
+]
+
+
+@pytest.mark.parametrize("seed,L,mt,eos_j,ign", RAND_CASES)
+def test_pipelined_verify_random_k_equals_serial(monkeypatch, seed, L, mt, eos_j, ign):
+    """Issue #81's equivalence: the pipelined loop (verify step t+1 launched before step t's accept count is known,
+    resolved from it in launch order) and the synchronous loop give bitwise the same tokens, finish reasons and
+    executed verify blocks (anchor positions, ring slots, drafts, k) for random acceptance k in [0, n]."""
+    p = _prompt(seed, L)
+    eos_at = () if eos_j is None else (L + eos_j,)
+    monkeypatch.setenv("ERGO_STUB_EOS_AT", ",".join(str(x) for x in eos_at))
+    big = L > 16000
+    res = {}
+    for pipe in (False, True):
+        sched, run = _mk_rand(seed, gp=128 if big else 64, max_context=65536 if big else 16384)
+        out = drive(sched, run, pipe, {0: lambda s: s.add(0, p, mt, ignore_eos=ign)}, max_ticks=20000)
+        assert sched.out_l == [0] * G and sched.out_g == [0] * G and not sched.hrings
+        res[pipe] = (out, run.trace, dict(sched.stats))
+    (o0, t0, s0), (o1, t1, s1) = res[False], res[True]
+    exp = expected(p, mt, eos_at=set(eos_at), stop_on_eos=not ign)
+    assert o0["outs"][0] == exp and o1["outs"][0] == exp
+    assert o0["fins"] == o1["fins"] == {0: "stop" if (eos_j is not None and eos_j < mt) else "length"}
+    assert t1[:len(t0)] == t0, [(a, b) for a, b in zip(t0, t1) if a != b][:3]
+    # a stop inside step t: step t + 1 was already in flight (speculative) -> it executes and is discarded: at most
+    # one, after the emitted tokens, nothing of it emitted; a length cap never launches one (schedule_ahead's budget)
+    stop = o0["fins"][0] == "stop"
+    assert len(t1) - len(t0) <= (1 if stop else 0), (t0[-2:], t1[-3:])
+    assert all(a[0] >= L + len(exp) - 1 for a in t1[len(t0):])
+    assert s1["spec_tokens"] == s0["spec_tokens"] and s1["spec_accepted"] == s0["spec_accepted"]
+    if len(exp) > 8:
+        assert s1["spec_ahead"] > 0 and s0["spec_ahead"] == 0, (s0, s1)
+    if big:
+        assert any(a[0] + 4 >= RING for a in t0) and any(a[0] < RING for a in t0), "no ring wrap inside the run"
+    if len(exp) >= 97:
+        assert {a[3] for a in t0} == set(range(4)), "every accept count k = 0 .. n"

@@ -8,7 +8,7 @@ Requests, one at a time (every decode step after a prompt is a verify step: long
 that plain greedy emits at its 13th token or earlier (EOS inside an accepted run while the next step is in flight).
 Drafts: oracle (the plain run's continuation with an error pattern by position: k = n, k = 0 and k < n on
 consecutive steps), applied inside the device output so the ahead steps consume them; and the drafter's own (random
-weights: mostly rejected).
+weights: mostly rejected). oracle_board_pipe: the ahead steps' drafter inputs in state-board form (ERGO_DSPARK_BOARD).
 """
 
 from __future__ import annotations
@@ -81,6 +81,7 @@ def _rank(rank, tp, dp, port, out_path, block, mode, ref_path):
         d = attach(ops, n=N, src=synth_draft(cfg, window=_window()))
         if mode.startswith("oracle"):
             d.override = _override(ref["outs"], prompts)
+        d.board = "_board" in mode  # ERGO_DSPARK_BOARD=1: the ahead steps' drafter inputs in state-board form
     g = lay.attn_coords(rank)[0]
     eng = ErgoEngine(cfg, lay, ops, {g: ops}, groups=[g])
     if mode.endswith("_pipehost"):  # the host fallback of an ahead step (an engine that cannot feed on device)
@@ -135,6 +136,8 @@ def _rank(rank, tp, dp, port, out_path, block, mode, ref_path):
         if not plain:
             st["drafter"] = dict(ops.dspark.stats)
             st["feed"] = dict(getattr(eng, "feed_stats", {}))
+            pl = [t["plan_ms"] for t in ops.dspark.timing if "plan_ms" in t]
+            st["plan_ms"] = round(sum(pl) / max(len(pl), 1), 3)
         st["begin_ms"] = {k: (len(v), round(sum(v) / max(len(v), 1), 2)) for k, v in bms.items()}
         res = dict(outs=outs, fins=fins, stats=st)
         if plain:  # rid 1's EOS: a token of the plain run whose first occurrence is at index <= EOS_AT
@@ -166,18 +169,24 @@ def test_pipelined_verify_equals_serial_and_plain(tmp_path):
     ref_path, plain = _run(tmp_path, "plain")
     eos = plain["eos"]
     exp1 = plain["outs"][1][:plain["outs"][1].index(eos) + 1]  # plain greedy with rid 1's EOS
-    runs = {m: _run(tmp_path, m, ref_path)[1] for m in ("oracle_serial", "oracle_pipe", "oracle_pipehost", "real_pipe")}
+    runs = {m: _run(tmp_path, m, ref_path)[1] for m in ("oracle_serial", "oracle_pipe", "oracle_pipehost", "real_pipe",
+                                                         "oracle_board_pipe")}
     for m, r in runs.items():
-        print(m, "begin ms (steps, mean)", r["stats"]["begin_ms"], "drafter", r["stats"]["drafter"],
+        print(m, "begin ms (steps, mean)", r["stats"]["begin_ms"], "plan ms", r["stats"]["plan_ms"],
+              "drafter", r["stats"]["drafter"],
               "feed", r["stats"]["feed"], "spec_ahead", r["stats"].get("spec_ahead"), flush=True)
         assert r["outs"][0] == plain["outs"][0], (m, r["outs"][0], plain["outs"][0])
         assert r["outs"][1] == exp1 and r["fins"][1] == "stop", (m, r["outs"][1], exp1, r["fins"])
         assert r["fins"][0] == "length"
         assert r["stats"]["drafter"].get("accept_mismatch", 0) == 0, (m, r["stats"]["drafter"])
-    assert runs["oracle_serial"]["outs"] == runs["oracle_pipe"]["outs"] == runs["oracle_pipehost"]["outs"]
+    assert runs["oracle_serial"]["outs"] == runs["oracle_pipe"]["outs"] == runs["oracle_pipehost"]["outs"] \
+        == runs["oracle_board_pipe"]["outs"]
     oh = runs["oracle_pipehost"]["stats"]
     assert oh["spec_ahead"] >= 5 and oh["feed"].get("spec_host", 0) == oh["spec_ahead"], oh
     op = runs["oracle_pipe"]["stats"]
     assert op["spec_ahead"] >= 5 and op["feed"].get("spec_device", 0) == op["spec_ahead"], op
     assert set(op["drafter"]["k_hist"]) == set(range(N + 1)), op  # every k-variant ran (k = 0 .. n)
     assert runs["real_pipe"]["stats"]["spec_ahead"] >= 5
+    ob = runs["oracle_board_pipe"]["stats"]  # the state board: the same steps, k histogram and accepted drafts
+    assert ob["feed"].get("spec_device", 0) == ob["spec_ahead"] == op["spec_ahead"], (ob, op)
+    assert ob["drafter"]["k_hist"] == op["drafter"]["k_hist"] and ob["spec_accepted"] == op["spec_accepted"], (ob, op)
