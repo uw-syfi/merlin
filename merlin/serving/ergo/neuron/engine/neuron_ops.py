@@ -224,7 +224,7 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
         part = (o.to(MM) @ wo_T).float()
         a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
         return a_out
-    if local and Tq == 1 and local_impl in ("nki", "nkiv"):  # (nkiv: launches without `lsw` -> the nki kernel)
+    if local and Tq == 1 and local_impl == "nki":  # nkiv without `lsw` falls back to torch core below (95841b9)
         from merlin.serving.ergo.neuron.ops.attn_local import local_decode_attn
         o = local_decode_attn(q, Kp, Vp, slots_r, kpos, qpos, scale).reshape(B * Tq, tq * D)
         part = (o.to(MM) @ wo_T).float()
@@ -1428,10 +1428,18 @@ class NeuronOps:
     def _verify_index(self, ln, mine) -> None:
         """local_attn=nkiv: the decode launch's shared-window index tensors (ops/attn_local.verify_prep: verify blocks
         = consecutive rows of one rid at consecutive positions; per program page lists + per column key bounds), built
-        once per step here and reused by every local layer. Shapes the kernel does not serve: none (nki kernel)."""
+        once per step here and reused by every local layer. Unsupported shapes (rows x tq > 128, kvh != 1, D > 128)
+        fall back to the torch local core (attn_body: no `lsw`), logged once per row bucket (95841b9)."""
         from merlin.serving.ergo.neuron.ops.attn_local import verify_ok, verify_prep
         B = ln["B"]
         if not verify_ok(B, self.tq, self.kvh, self.cfg.head_dim):
+            seen = self.__dict__.setdefault("_nkiv_fallback", set())
+            if B not in seen:
+                seen.add(B)
+                import logging
+                logging.getLogger("ergo.service").warning(
+                    "NKIV FALLBACK: decode launch rows %d x tq %d (kvh %d, D %d) past the verify kernel's limits - "
+                    "using torch local core for this bucket", B, self.tq, self.kvh, self.cfg.head_dim)
             return
         rows = [(sq.rid, sq.start, lambda j, pg=sq.lpages, lb=sq.lbase: pg[j - lb]) for sq, _ in mine]
         ln["idx"]["lsw"] = verify_prep(rows, B, self.tq, self.lp - 1)

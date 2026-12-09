@@ -270,3 +270,51 @@ def test_fused_batched_guard():
     with pytest.raises(ValueError, match="j803"):
         BatchDrafter(ops_bad, None)
 
+
+def test_nkiv_fallback_is_the_torch_core(monkeypatch, caplog):
+    """95841b9: local_attn=nkiv past verify kernel limits (rows x tq > 128: no `lsw` index) falls back to the torch
+    local core (bitwise attn_body torch output, never calling local_decode_attn) and logs NKIV FALLBACK once/bucket."""
+    import logging
+    import types
+
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    from merlin.serving.ergo.neuron.ops import attn_local as AL
+
+    def no_nki(*a, **k):
+        raise AssertionError("local_attn=nki core ran for an nkiv fallback")
+
+    monkeypatch.setattr(AL, "local_decode_attn", no_nki)
+    torch.manual_seed(3)
+    B, H, tq, kvh, D, Sk, P = 40, 64, 4, 1, 32, 24, 256
+    x = torch.randn(B + 2, H)
+    rows, out_rows = torch.arange(B), torch.arange(B)
+    pos = torch.randint(30, 60, (B,))
+    ang = (pos[:, None].float() * torch.rand(D // 2)).repeat_interleave(2, -1)
+    cos, sin = ang.cos(), ang.sin()
+    qpos = pos[:, None]
+    slots_w = torch.randperm(P - 1)[:B]
+    slots_r = torch.randint(0, P - 1, (B, Sk))
+    slots_r[:, -1] = slots_w
+    kpos = (pos[:, None] - torch.arange(Sk - 1, -1, -1)[None]).clamp_min(0)
+    wqkv = (torch.randn((tq + 2 * kvh) * D, H) * 0.2).to(torch.bfloat16)
+    wo_T = (torch.randn(tq * D, H) * 0.2).to(torch.bfloat16)
+    outs = []
+    for impl in ("torch", "nkiv"):
+        torch.manual_seed(9)
+        Kp, Vp = (torch.randn(P, kvh, D) * 0.5).to(torch.bfloat16), (torch.randn(P, kvh, D) * 0.5).to(torch.bfloat16)
+        a_out = torch.zeros(B + 2, H)
+        NO.attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, torch.ones(H), wqkv, torch.ones(D),
+                     torch.ones(D), wo_T, Kp, Vp, a_out, B=B, Tq=1, tq=tq, kvh=kvh, D=D, eps=1e-6, local=True,
+                     scale=D ** -0.5, ar=lambda t, name: t, ag=lambda t, name: t, local_impl=impl)
+        outs.append((Kp, Vp, a_out))
+    for a, b in zip(*outs):
+        assert torch.equal(a, b)
+    ops = types.SimpleNamespace(tq=tq, kvh=kvh, cfg=types.SimpleNamespace(head_dim=128), lp=64)
+    ln = {"B": 64, "idx": {}}
+    with caplog.at_level(logging.WARNING, logger="ergo.service"):
+        for _ in range(3):
+            NO.NeuronOps._verify_index(ops, ln, [])
+    assert "lsw" not in ln["idx"]
+    assert sum("NKIV FALLBACK" in r.message for r in caplog.records) == 1
+
+
