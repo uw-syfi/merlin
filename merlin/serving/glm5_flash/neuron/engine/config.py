@@ -83,6 +83,15 @@ class EngineConfig:
     # shard, `mhc.head_quarter`). Bitwise the full form's TP heads (device probe j25); the full form keeps them (the
     # determinism_spec solo_vs_full A/B control). `head_world_on`.
     head_world: bool = False
+    # The latency layout (engine/l64.py): "dp" decodes on this layout; "l64" prefills on it and decodes on the 64-rank
+    # latency replica over every core of the launch, this layout being one of its `halves` prefill halves of `world`
+    # ranks. l64_rows: the latency decode's row bucket (every step runs this many rows, padded; 1 = C1). The
+    # scheduler's groups are then the `pgroups` = dp x halves (half, group) pairs, interleaved: scheduler group v is
+    # group v // halves of half v % halves, so the least-loaded placement alternates halves and each half prefills its
+    # own requests' chunks.
+    decode_layout: str = "dp"
+    l64_rows: int = 1
+    halves: int = 1
 
     @property
     def head_world_on(self) -> bool:
@@ -139,6 +148,11 @@ class EngineConfig:
     @property
     def dp(self) -> int:
         return self.world // self.tp
+
+    @property
+    def pgroups(self) -> int:
+        """The scheduler's groups: dp per prefill half."""
+        return self.dp * self.halves
 
     def to_dict(self) -> dict:
         d = asdict(self)
