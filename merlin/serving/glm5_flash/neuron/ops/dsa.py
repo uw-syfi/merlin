@@ -1378,6 +1378,13 @@ def front_long_ok(nr: int, C: int) -> bool:
     return nr_p > 0 and (nr_p % 128 == 0 or 128 % nr_p == 0)
 
 
+def front_long_t_ok(nr: int, C: int) -> bool:
+    """`front_long_ok` for the row-packed output (`prefill_front_long(rows_t=True)`, `pack_rows_t`'s layout): also
+    whole 128-row blocks (a block may be shared by the LNC2 programs: nr 128 at TP 8 and T 1024), at least 8 rows
+    per program and P a multiple of 128."""
+    return (front_long_ok(nr, C) and nr % 128 == 0 and nr // PREFILL_PROGS >= 8 and (C // KPOOL) % 128 == 0)
+
+
 def front_long_aux(pos_rows, lay: dict, n_pools: int | None = None):
     """pos_rows [nr] int32 -> aux2 [nr * s2, 2] fp32: per (row, phase-2 segment), row-major, (seg * W - nvis, nvis <=
     512) with nvis = min((pos + 1) // 4, n_pools) (exact: integers < 2^24; clamping to n_pools keeps pad pools >= P
@@ -1391,11 +1398,13 @@ def front_long_aux(pos_rows, lay: dict, n_pools: int | None = None):
     return torch.stack([seg * float(W) - nv, (nv <= TOPK_POOLS).to(torch.float32)], -1).contiguous()
 
 
-def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool = False):
+def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool = False, rows_t: bool = False):
     """The fused long prefill front: q_rows [nr, 32, 128] (the rows' q_idx; rounded once to bf16 as `arena_scores`
     does), w_rows [nr, 32] fp32, pk the bf16 pooled-key arena (or a gathered [P', 128] context at base 0), base [>= 1]
     int32 (the request's arena base), pos_rows [nr] int32 -> (packed [nr, P / 8] bf16 = `pack_pools(select_pools(s,
-    pos, tie="lift"))` of the kernel's scores s, s [nr, P] fp32 when debug else None)."""
+    pos, tie="lift"))` of the kernel's scores s, s [nr, P] fp32 when debug else None). rows_t (`front_long_t_ok`):
+    packed is `pack_rows_t(select_pools(s, pos, tie="lift"))` [nr / 128 * P, 16] bf16 instead (issue #74's
+    row-packed form)."""
     from .dsa_prefill_front_long_nki import front_long_layout
 
     nr = q_rows.shape[0]
@@ -1405,14 +1414,16 @@ def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool =
     args = (q_rows.reshape(nr, IDX_HEADS, IDX_DIM).to(torch.bfloat16).contiguous(),
             w_rows.reshape(nr, IDX_HEADS).to(torch.float32).contiguous(), pkc,
             front_long_aux(pos_rows.reshape(nr), lay, P))
+    kw = dict(n_pools=P, debug=int(debug), **({"rows_t": 1} if rows_t else {}))
     if _PREFILL_FRONT_LONG_OVERRIDE is not None:
-        out = _PREFILL_FRONT_LONG_OVERRIDE(*args, n_pools=P, debug=int(debug))
+        out = _PREFILL_FRONT_LONG_OVERRIDE(*args, **kw)
     elif _PREFILL_FRONT_LONG is None:
         raise RuntimeError("prefill_front_long needs the NKI kernel (nki / libtorch_neuronx_lite not importable)")
     else:
-        out = _PREFILL_FRONT_LONG[PREFILL_PROGS](*args, n_pools=P, debug=int(debug))
+        out = _PREFILL_FRONT_LONG[PREFILL_PROGS](*args, **kw)
     packed, sc = (out[0], out[1]) if debug else (out[0] if isinstance(out, (tuple, list)) else out, None)
-    packed = packed[:, :P // 8].contiguous() if Ppad != P else packed
+    if Ppad != P and not rows_t:  # (the row-packed output holds exactly P pools per block)
+        packed = packed[:, :P // 8].contiguous()
     if sc is not None:
         sc = sc[:, :P]
     return packed, sc
@@ -1798,14 +1809,20 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         return y
     assert B == 1, B
     sel_t = None
-    ut = union_t_on(C) and not rowsplit  # issue #74: the front packs its mask across rows (`pack_rows_t`)
+    ut = union_t_on(C) and not rowsplit  # issue #74: the front packs its mask across rows (`pack_rows_t`; the fused
+    # front of issue #75 emits that form itself where `front_long_t_ok`, else the torch front)
     if split and ut:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
-        sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS).index_select(0, own_rows), pk,
-                          base.expand(nr), P, nr)
-        m_own = select_pools(sc.view(1, nr, P), pos.index_select(1, own_rows), tie="lift").view(nr, P)
-        sel_t = mask_gather(pack_rows_t(m_own)).view(T // 128 * P, 16)
+        wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
+        posr = pos.index_select(1, own_rows)
+        if front_long_t_ok(nr, C):  # issue #75 + #74: the fused front emits the row-packed form itself
+            st_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pk, base, posr.view(nr), P, debug,
+                                            rows_t=True)
+        else:
+            sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pk, base.expand(nr), P, nr)
+            st_own = pack_rows_t(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
+        sel_t = mask_gather(st_own).view(T // 128 * P, 16)
         poolsel, row_tp = None, tp
     elif split:
         tp = T // own_rows.shape[0]
@@ -1831,7 +1848,11 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
             row_tp = tp
         poolsel = poolsel.view(1, T, P // 8)
     else:
-        if ut:  # (the row-packed mask comes from the torch front: issue #75's kernel emits the pool-packed form)
+        if ut and front_long_t_ok(T, C):  # issue #75 + #74: the fused front, row-packed output
+            sel_t, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base,
+                                           pos.view(T), P, debug, rows_t=True)
+            poolsel = None
+        elif ut:  # the torch front (flag off, or a row layout the fused front does not take)
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base.expand(T), P, T)
             sel_t = pack_rows_t(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P))
             poolsel = None
@@ -2463,10 +2484,14 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
         rowsplit = not split_ok(T, tp)
         wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
         posr = pos.index_select(1, own_rows)
-        if union_t_on(C) and not rowsplit:  # issue #74: the row-packed form (from the torch front)
-            sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
-            m_own = select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P)
-            sel_t = mask_gather(pack_rows_t(m_own)).view(T // 128 * P, 16)
+        if union_t_on(C) and not rowsplit:  # issue #74: the row-packed form
+            if front_long_t_ok(nr, C):  # issue #75 + #74: from the fused front
+                st_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P,
+                                                debug, rows_t=True)
+            else:  # from the torch front
+                sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
+                st_own = pack_rows_t(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
+            sel_t = mask_gather(st_own).view(T // 128 * P, 16)
             poolsel = None
         elif front_long_ok(nr, C):  # issue #75
             sel_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P, debug)
@@ -2482,7 +2507,11 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
         else:
             row_tp = tp
     else:
-        if union_t_on(C):  # issue #74: the row-packed form (from the torch front)
+        if union_t_on(C) and front_long_t_ok(T, C):  # issue #75 + #74: the fused front, row-packed output
+            sel_t, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero,
+                                           pos.view(T), P, debug, rows_t=True)
+            poolsel = None
+        elif union_t_on(C):  # issue #74: the row-packed form from the torch front
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
             sel_t, poolsel = pack_rows_t(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P)), None
         elif front_long_ok(T, C):  # issue #75

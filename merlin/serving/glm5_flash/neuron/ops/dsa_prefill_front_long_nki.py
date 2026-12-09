@@ -3,13 +3,15 @@ T > 1, contexts 32k .. 1M) as one NKI kernel: the own rows' scores, the exact to
 pool mask, in place of torch's `arena_scores` + `select_pools(tie="lift")` + `pack_pools`. Plain function: the caller
 applies `nki.jit` and launches it on the LNC2 grid (`[2]`, the rows split over the programs).
 
-`dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0)` -> packed [nr, Ppad / 8] bf16 (+ scores [nr, Ppad] fp32
-when debug):
+`dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, rows_t=0)` -> packed [nr, Ppad / 8] bf16 (rows_t:
+[nr / 128 * P, 16] bf16) (+ scores [nr, Ppad] fp32 when debug):
 
     s[t, j]   = sum_h wts[t, h] * relu((q[t, h] . pkc[j]) * 128^-0.5)       bf16 x bf16 products, fp32 sums; the head
                 sum in order h = 0 .. 31 (`dsa.arena_scores`' expression; its own fp32 rounding of q . k)
     sel[t, j] = `dsa.select_pools(s, pos, tie="lift")[t, j]` exactly          (on the kernel's own scores)
     packed    = `dsa.pack_pools(sel)`                                         (bit j of value m = pool 8 m + j)
+    rows_t: packed = `dsa.pack_rows_t(sel)`  (issue #74's row-packed form: row g P + p, value m, bit j = row
+                128 g + 8 m + j of block g, pool p; needs nr a multiple of 128 and P % 128 == 0)
 
 Inputs (HBM):
     q     [nr, 32, 128] bf16   the own rows' indexer queries rounded once to bf16 (`arena_scores`' operand)
@@ -20,6 +22,7 @@ Inputs (HBM):
                                // 4 (`front_long_aux`: the negated visibility limit of the segment's partition)
     n_pools static int         P = C / 4 (the bucket's pools); `front_long_layout(P, nr, nprog)` fixes Ppad, W, s2
     debug   static int         1: also return the scores [nr, Ppad] fp32 (phase 1's output)
+    rows_t  static int         1: the row-packed output (phase 3 below) instead of the pool-packed one
 
 The [nr, P] fp32 scores do not fit in SBUF at these contexts (64 MiB at nr 256 x 262k), so the kernel runs in two
 phases per program (each program owns nr / nprog consecutive rows; no cross-program dependency):
@@ -39,6 +42,14 @@ phases per program (each program owns nr / nprog consecutive rows; no cross-prog
     <= 512 visible pools keep every visible pool (their k-th forced to -inf, no ties), the 0 / 1 mask weighted by
     2^(j % 8) and summed per 8 pools (`pack_pools`), one DMA per group. `groups` groups share every pass's
     bookkeeping (one matmul for all of them).
+  phase 3 (rows_t only; TensorE + ScalarE): a group's 0 / 1 mask goes unweighted to its unit's HBM slot ([UN rows,
+    Ppad] bf16, two slots alternating, private per program; UN = min(128, nr_p): a 128-row block, or the program's
+    share of one when nr_p < 128, which then writes only its UN / 8 of the 16 values) and, once all groups of a unit
+    are in, the unit is packed across its rows: per chunk of n <= 4096 pools (K = n / 128) K matmuls (stationary = the mask's
+    pool columns c, c + K, ... [128 rows, 128 pools], moving = Wr [128 rows, 16], Wr[r, m] = 2^(r % 8) if r // 8 == m;
+    exact: 0 / 1 x powers of two, sums < 256) into one PSUM bank, ScalarE copy to bf16, one DMA of K * 16 contiguous
+    values per partition (pools c0 + i K .. c0 + i K + K - 1 on partition i). The weighting and 8-wide sum of phase 2
+    are skipped, so VectorE does less than in the pool-packed form.
 
 Integer hazard (as `dsa_prefill_nki`): order-key images are built with bitvec ops on int32 tiles and `.view` bitcasts;
 counts stay below 2^24 in fp32 (per partition <= W, per row <= Ppad).
@@ -57,6 +68,7 @@ TOPK = 512  # selected pools per row (`dsa.TOPK_POOLS`)
 SC = 1024  # pools per phase-1 superchunk (2 fp32 PSUM banks of scores; 8 bf16 key transposes = 1 bank)
 ST = 512  # pools per matmul (one fp32 PSUM bank)
 WMAX = 4096  # phase-2 pools per partition (16 KiB fp32)
+CH3 = 4096  # rows_t: phase-3 pools per chunk (32 matmuls of [128 rows, 128 pools] x [128, 16] = one PSUM bank)
 GROUPS = 4  # phase-2 row groups per radix chain (4: -2.9% vs 2 at nr 256, P 32768)
 INF = float("inf")
 NINF_BITS = -8388608  # 0xFF800000: -inf as int32 bits
@@ -92,7 +104,7 @@ def _rowsum(cnt, mat, n):
     return ps
 
 
-def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS):
+def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, rows_t=0):
     nr, H, D = q.shape
     Ppad_in, D2 = pkc.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
@@ -111,7 +123,16 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS):
     queues = (nisa.engine.sync, nisa.engine.scalar)
     QW = HEADS * IDX_D
 
-    packed = nl.ndarray((nr, Ppad // 8), dtype=bf16, buffer=nl.shared_hbm)
+    UN = min(PMAX, nr_p)  # rows_t: rows per packing unit (a whole block, or the program's share of one)
+    if rows_t:
+        kernel_assert(nr % PMAX == 0 and UN % 8 == 0 and n_pools % PMAX == 0,
+                      f"dsa_prefill_front_long(rows_t=1) needs whole 128-row blocks, >= 8 rows per program and "
+                      f"P % 128 == 0: nr {nr} on {nprog} programs, P {n_pools}")
+        packed = nl.ndarray((nr // PMAX * n_pools, 16), dtype=bf16, buffer=nl.shared_hbm)
+        # a unit's 0 / 1 mask [UN rows, Ppad] bf16, two slots (unit b in slot b % 2; private per program)
+        mslot = [nl.ndarray((UN, Ppad), dtype=bf16, buffer=nl.private_hbm) for _ in range(2)]
+    else:
+        packed = nl.ndarray((nr, Ppad // 8), dtype=bf16, buffer=nl.shared_hbm)
     if debug:
         S = nl.ndarray((nr, Ppad), dtype=f32, buffer=nl.shared_hbm)
     else:
@@ -232,6 +253,57 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS):
     Uf = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=Uf, data=df, op0=nl.greater, operand0=0.0, op1=nl.multiply, operand1=Af)
 
+    if rows_t:
+        # pack_rows_t's weights: Wr[r, m] = 2^(r % 8) if r // 8 == m (row r of the block, value m)
+        rp = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+        nisa.iota(dst=rp, pattern=[[0, 1]], offset=0, channel_multiplier=1)
+        r8 = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=r8, data=rp, op0=nl.right_shift, operand0=3, engine=vec)
+        r8f = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=r8f, src=r8, engine=vec)
+        rb = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=rb, data=rp, op0=nl.bitwise_and, operand0=7, engine=vec)
+        one1 = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+        nisa.memset(dst=one1, value=1)
+        nisa.tensor_tensor(dst=rb, data1=one1, data2=rb, op=nl.left_shift, engine=vec)
+        rbf = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=rbf, src=rb, engine=vec)
+        mc = nl.ndarray((PMAX, 16), dtype=i32, buffer=nl.sbuf)
+        nisa.iota(dst=mc, pattern=[[1, 16]], offset=0, channel_multiplier=0)
+        mcf = nl.ndarray((PMAX, 16), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=mcf, src=mc, engine=vec)
+        Wr = nl.ndarray((PMAX, 16), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=Wr, data=mcf, op0=nl.equal, operand0=r8f, op1=nl.multiply, operand1=rbf, engine=vec)
+        blk_done = [0]
+
+        def pack_block(blk):
+            """Phase 3 for program-local unit blk (its mask complete in mslot[blk % 2]; global rows r0 .. r0 + UN of
+            block g0 = r0 // 128: values m0 .. m0 + UN / 8): per chunk of n <= CH3 pools (K = n / 128 matmuls)
+            partition i gets pools c0 + i K + c, c < K, so each partition stores K runs of UN / 8 values (one run of
+            K * 16 when UN = 128): out[pool, m0 + m] = sum_r mask[r, pool] Wr[r, m] (exact: 0 / 1 x 2^k, sums < 256)."""
+            msrc = mslot[blk % 2]
+            r0 = row0p + blk * UN
+            g0, m0, nm = r0 // PMAX, (r0 % PMAX) // 8, UN // 8
+            for c0 in range(0, n_pools, CH3):
+                n = min(CH3, n_pools - c0)
+                Kc = n // PMAX
+                mt = nl.ndarray((UN, PMAX, Kc), dtype=bf16, buffer=nl.sbuf)
+                nisa.dma_copy(dst=mt, src=msrc.ap(pattern=[[Ppad, UN], [Kc, PMAX], [1, Kc]], offset=c0),
+                              engine=q_eng(), dge_mode=hw)
+                ps = nl.ndarray((PMAX, Kc * nm), dtype=f32, buffer=nl.psum)
+                for c in range(Kc):
+                    nisa.nc_matmul(dst=ps[:, c * nm:(c + 1) * nm], stationary=mt[:, :, c], moving=Wr[0:UN, 0:nm],
+                                   accumulate=False)
+                ob = nl.ndarray((PMAX, Kc * nm), dtype=bf16, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=ob, src=ps, engine=act)
+                if nm == 16:
+                    dpat = [[Kc * 16, PMAX], [1, Kc * 16]]
+                else:
+                    dpat = [[Kc * 16, PMAX], [16, Kc], [1, nm]]
+                nisa.dma_copy(dst=packed.ap(pattern=dpat, offset=(g0 * n_pools + c0) * 16 + m0),
+                              src=ob.reshape((PMAX, Kc, nm)) if nm != 16 else ob, engine=nisa.engine.sync,
+                              dge_mode=hw)
+
     ng = nr_p // R2
     vbuf = [nl.ndarray((PMAX, groups, W), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
     junk = nl.ndarray((PMAX, W), dtype=bf16, buffer=nl.sbuf)
@@ -313,11 +385,19 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS):
                                       op1=nl.multiply, operand1=eqs[gi])
             fin = nl.ndarray((PMAX, W), dtype=bf16, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=fin, data1=gts[gi], data2=kt, op=nl.add, engine=vec)
+            if rows_t:  # the 0 / 1 mask of rows rl .. rl + R2 to the block's slot (partition r s2 + seg: row r)
+                nisa.dma_copy(dst=mslot[(rl // UN) % 2].ap(pattern=[[W, PMAX], [1, W]], offset=(rl % UN) * Ppad),
+                              src=fin, engine=nisa.engine.sync, dge_mode=hw)
+                continue
             nisa.tensor_tensor(dst=fin, data1=fin, data2=wpat, op=nl.multiply, engine=vec)
             pk8 = nl.ndarray((PMAX, W // 8), dtype=bf16, buffer=nl.sbuf)
             nisa.tensor_reduce(dst=pk8, op=nl.add, data=fin.reshape((PMAX, W // 8, 8)), axis=2)
             nisa.dma_copy(dst=packed.ap(pattern=[[W // 8, PMAX], [1, W // 8]], offset=(row0p + rl) * (Ppad // 8)),
                           src=pk8, engine=nisa.engine.sync, dge_mode=hw)
+        if rows_t:
+            while (blk_done[0] + 1) * UN <= (gb + G) * R2:
+                pack_block(blk_done[0])
+                blk_done[0] += 1
     if debug:
         return packed, S
     return packed

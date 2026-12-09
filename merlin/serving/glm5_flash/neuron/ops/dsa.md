@@ -1075,7 +1075,9 @@ Baseline (not measured here: torch_xla does not import on this host). Cited: the
 at long P the cumsum tie step was replaced by binary lifting (j12: kth radix 2.73 ms + scores 0.95 + lift 0.38 for only
 16 rows x 65536 pools, ~3.9 ns per pair at that row count). Extrapolating j49's 0.92 ns / pair linearly (an assumption)
 the torch front costs ~3.9 / 7.7 / 15.4 / 61.7 ms per layer at nr 256 and C 64k / 128k / 256k / 1M against
-1.6 / 3.2 / 6.3 / 25.0 ms here (~2.4x).
+1.6 / 3.2 / 6.3 / 25.0 ms here (~2.4x). (Measured on device since, through the production compile path with
+`pack_rows_t`: 5.5 / 50 / 58 / 330 ms at nr 256 and C 64k / 128k / 256k / 1M; see "Fused long front + row-packed
+union mask" below.)
 
 Projection (`sim.replay`, AGENTX_UC_C32, `--cost-preset agentx`): the extrapolated saving is ~11% of the cost model's
 prefill DSA time at every bucket from 32k to 262k, i.e. `prefill_dsa_scale=0.89`: agentx-long +1.7% tok/s/chip (TTFT
@@ -1106,8 +1108,8 @@ Same opt-in flag (`GLM_DSA_PREFILL_UNION=1`, read at import). Default off every 
 the C 131,072 scan region's output bitwise origin/main's on the same inputs).
 
 With issue #75's `GLM_DSA_PREFILL_FRONT_NKI=1` also on, chunks that take the row-packed form (`union_t_on(C)`, no
-row split) keep the torch indexer front (the fused front emits the pool-packed mask); every other chunk uses the fused
-front as before. Combining the two (the fused front emitting `pack_rows_t`'s layout) is not built.
+row split) now get that form from the fused front itself (`rows_t`, next section) wherever `front_long_t_ok`; the
+torch front remains only for row layouts the kernel does not take (fewer than 128 own rows per LNC2 program).
 
 - **Segmented CP prefill (C > `CP_SEG_FROM_TOKENS`).** `_cp_prefill_segmented`'s attention is now `cp_segmented_attn`:
   per context segment (131,072 tokens) each block's union of selected pools *inside the segment* is compacted and
@@ -1184,3 +1186,96 @@ Not measured / limits: real selections past 131,072 tokens (the union growth the
 it); deeper layers; row_tp > 1 and the CP all-gathers on device (CPU emulation only: `test_dsa_cp`); an engine run end
 to end. Not tried: compacting the union across segments into one call (the issue's bonus item); the segments' latent
 all-gathers are unchanged by this work.
+
+## Fused long front + row-packed union mask (issues #75 + #74: both flags on)
+
+With `GLM_DSA_PREFILL_FRONT_NKI=1` and `GLM_DSA_PREFILL_UNION=1` both on, the chunks that take the row-packed union form
+(`union_t_on(C)`, C >= 65,536, no small-chunk row split) used to keep the torch front (`arena_scores` +
+`select_pools(tie="lift")` + `pack_rows_t`), because the fused front emitted only the pool-packed `[nr, P / 8]` mask.
+`dsa_prefill_front_long(..., rows_t=1)` now emits `pack_rows_t`'s layout `[nr / 128 * P, 16]` itself, and
+`dsa.prefill_front_long(..., rows_t=True)` serves both places the union form is built: `arena_forward` (TP-split own
+rows and the unsplit chunk) and `_cp_prefill_segmented` (the same two, on the all-gathered pooled keys). Either flag
+off: unchanged (no new flag; the gate is `front_long_t_ok(nr, C)`: `front_long_ok`, whole 128-row blocks, at least 8
+rows per LNC2 program, P % 128 == 0; otherwise the torch front as before).
+
+- Kernel (phase 3, see the module docstring). Phase 2's per-group 0 / 1 mask goes unweighted to an HBM slot of its
+  packing unit (a 128-row block, or the program's 64 rows of it when the block is shared by the two LNC2 programs: nr
+  128 = TP 8 at T 1024); when a unit is complete, per 4096-pool chunk one DMA reads `[UN rows, 4096]`, 32 TensorE
+  matmuls (stationary: pool columns c, c + 32, ... of the mask; moving: `Wr[r, m] = 2^(r % 8) if r // 8 == m`) pack
+  across rows into one PSUM bank, ScalarE copies to bf16, and one DMA writes 1 KiB per partition (512 B runs of 8
+  values for a shared block). Exact by construction: 0 / 1 x powers of two, sums < 256. The pool-packed weighting and
+  8-wide sum of phase 2 are skipped, so the VectorE work drops slightly; phase 3 overlaps phase 2 of the next unit.
+- Numerics: the row-packed output equals `pack_rows_t(select_pools(s, pos, tie="lift"))` of the kernel's own fp32
+  scores bit for bit (simulator: 8 shapes incl. designed ties, 0.0 / -0.0 ties, small / 512 / 513-visible rows, padding
+  rows past the context, Ppad > P, a phase-3 tail chunk, nr 128 / 256 / 512, P 131,072 with 4 rows per phase-2 group;
+  device: below), i.e. the same selection as the pool-packed output of the same call. Against the torch front the
+  selection differs only where #75's does (its scores' fp32 rounding: near ties).
+- Tests (`tests/test_dsa_front_long_nki.py` (d)): the kernel cases above; `arena_forward` unsplit and TP-split (tp 2:
+  128 rows per program; tp 4: a block shared by the two programs) and `_cp_prefill_segmented` (2 emulated CP ranks,
+  unsplit and split), each with the union form on, fused front vs torch front: the fused path runs (`rows_t`), the
+  masks agree except near ties, y is bitwise equal when they agree, and (unsplit) the mask is exactly `select_pools`
+  of the kernel's own scores on every row, the padding rows past n_valid included.
+
+Device, production compile path (trn2.3xlarge, one LNC2 core, `runtime.compile` + `runtime.device_bench`, median of 10
+calls, ms). Front = one TP-8 rank's front: nr = T / 8 own rows (`split_rows(T, 8, 0)`) at the bucket's deepest chunk
+(start C - T), random q / w / keys with exact key ties. Torch = `arena_scores` + `select_pools(tie="lift")` +
+`pack_rows_t` (what is served today with both flags on); fused = `prefill_front_long(rows_t=True)` (incl. its
+`arena_pk_ctx` / aux prep). Front + union = the same front plus the row-packed union attention of the whole chunk in
+one region (flat `arena_prefill_attn` at C <= 262,144, segmented `cp_segmented_attn` above; Hl 8, row_tp 1), fed issue
+#74's synthetic real-statistics selection (ufac 1.25); the mask all-gather is not in the region.
+
+| C (T) | torch front | fused front (row-packed) | fused, pool-packed (#75) | torch front + union | fused front + union | gain |
+|---|---|---|---|---|---|---|
+| 65,536 (2048) | 5.48 | 1.57 | 1.58 | 15.20 | 11.31 | 1.34x |
+| 131,072 (2048) | 50.22 | 3.09 | 3.10 | 69.51 | 15.76 | 4.41x |
+| 196,608 (2048) | 80.67 | 4.69 | | 100.10 | 20.46 | 4.89x |
+| 262,144 (2048) | 58.24 | 6.29 | 6.31 | 77.31 | 24.14 | 3.20x |
+| 262,144 (1024, nr 128) | 23.61 | 3.48 | | 39.88 | 12.61 | 3.16x |
+| 524,288 (2048) | 249.37 | 12.71 | 12.68 | 285.83 | 49.33 | 5.79x |
+| 1,048,576 (2048) | 330.11 | 25.38 | 25.28 | 417.00 | 92.54 | 4.51x |
+
+Every output deterministic (two calls bitwise). On device the fused row-packed mask selects exactly the torch front's
+pools on every row at all five T 2048 buckets (0 rows differ) and equals the pool-packed output's selection. The torch
+front is not linear in P on device (5.5 ms at 65k, 50 ms at 131k, 81 ms at 196k, 58 ms at 262k): its compiled
+schedule changes with the shape; the fused front is linear (~0.38 ns per (row, pool)).
+
+Kernel alone (`neuron-bench`, NEFF compiled LNC2, real inputs, p50 us, two interleaved repeats; nr 256 unless noted):
+
+| P | 16,384 | 32,768 | 65,536 | 131,072 | 262,144 | 65,536 at nr 128 |
+|---|---|---|---|---|---|---|
+| pool-packed | 1557 | 3054.5 | 6205 | 12525 | 25085 | 3049 |
+| row-packed | 1540.5 | 3057 | 6203 | 12555 | 25166.5 | 3427.5 |
+
+Phase 3 costs nothing to +0.3% where every program owns whole blocks (it replaces phase 2's packing), +12% when the two
+programs share a block (nr 128): each then writes 8 of a pool's 16 values, 16-byte DMA runs. Device correctness
+(debug NEFFs, which also write the scores): at nr 256 P 16,384 / 65,536 / 262,144 and nr 128 P 65,536 the output equals
+`pack_rows_t(select_pools(s_device, tie="lift"))` on every value, padding rows past the context included; the
+production NEFFs are bitwise the debug runs; 0 rows select differently from CPU torch `arena_scores`' selection
+(scores 1.26e-7 rel_l2 from it).
+
+16-chip projection (`sim.replay`, AGENTX_UC_C32, `agentx-sticky`, seed 42; method of issue #74's PR body). Baseline =
+what is served with both flags on today: #74's union scaling (pos 0.5, its ratios) with the torch front, 3136.4
+tok/s/chip (#74's +16.2% candidate). Candidate: the steps the fused row-packed front takes (C >= 65,536 and T >= 1024:
+at TP 8, T 512 is the small-chunk row split, which keeps PR #67's form and already had the fused front) get their
+post-#74 `dsa_ctx_extra` scaled by r(C, T) = (fused front + union) / (torch front + union) from the table above
+(nearest measured C at or below, same T; deepest chunk). In this trace those are 65,536 / 131,072 / 196,608 at T 2048
+and 262,144 at T 1024 (~7,500 steps); the 393,216 bucket runs T 512 only and is unchanged.
+
+| candidate | tok/s/chip | TTFT p50 | TPOT p50 | interactivity |
+|---|---|---|---|---|
+| today: union + torch front (#74, pos 0.5) | 3136.4 | 18.49 s | 86.6 ms | 11.55 tok/s/u |
+| union + fused row-packed front (ratio) | 3619.8 (+15.4%) | 14.34 s | 74.3 ms | 13.46 |
+| the same, half the gain applied (sensitivity) | 3347.7 (+6.7%) | 16.89 s | 80.0 ms | 12.49 |
+
+The absolute form (subtract 11 layers x the measured torch - fused front time) gives +26.5% but is not usable: at
+131,072 and 196,608 it drives the model's `prefill_dsa` negative (the model prices a 2048 x 131k step at 1160 ms in
+total, j24, which cannot contain 11 x 50 ms of torch front on top of the attention). So the cost model and the isolated
+torch-front region disagree; the ratio form keeps the model's scale and is the figure to use. Either way the torch
+front measured here is far above the #75 section's j49 extrapolation (5.5 / 50 / 58 ms against 3.9 / 7.7 / 15.4 ms at
+65k / 131k / 262k).
+
+Not measured / limits: an engine prefill step (the front inside the full DSA region, where the compiler may schedule
+the torch front differently from the isolated region: the cost-model disagreement above); real selections (the
+fronts' timings do not depend on the selection; the union part uses #74's synthetic one); the TP all-gather of the mask
+(the same bytes in both forms). The shared-block case (nr 128) pays +12% in the kernel for its 16-byte output runs; a
+torch-side interleave of two [P, 8] halves would remove that.

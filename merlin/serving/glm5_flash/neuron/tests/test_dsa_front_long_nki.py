@@ -8,7 +8,12 @@
     power of two, an arena base > 0, nr 64 / 128 / 256), and s equals torch `arena_scores` to fp32 rounding;
 (c) the wiring: `arena_forward` (random weights, torch attention override) with the flag on vs off: the same pool
     selection on every row (or on all but near ties), y equal where the selections are equal, and the flag-on
-    selection exact on the kernel's own scores; the flag is default off and leaves the torch front untouched.
+    selection exact on the kernel's own scores; the flag is default off and leaves the torch front untouched;
+(d) the row-packed output (`rows_t=1`, for issue #74's `GLM_DSA_PREFILL_UNION`): `pack_rows_t(select_pools(s, pos,
+    tie="lift"))` of the kernel's own scores bit for bit (open tails, small / 512 / 513-visible rows, padding rows past
+    the context, ties, Ppad > P, a phase-3 tail chunk, fewer than 8 rows per phase-2 group), and its wiring into
+    `arena_forward` and `_cp_prefill_segmented`, with and without the TP row split, against the torch front's
+    row-packed mask.
 """
 
 from __future__ import annotations
@@ -37,12 +42,17 @@ def _np(t):
     return t.contiguous().numpy() if t.dtype != torch.int32 else t.contiguous().numpy().astype(np.int32)
 
 
-def sim_front(q, wts, pkc, aux2, n_pools, debug=0):
+CALLS = []  # (nr, rows_t) of every simulated call (the wiring tests check which form ran)
+
+
+def sim_front(q, wts, pkc, aux2, n_pools, debug=0, rows_t=0):
     """The kernel under the NKI CPU simulator on the LNC2 grid (the `use_prefill_front_long` override signature)."""
     import numpy as np
 
+    CALLS.append((q.shape[0], rows_t))
     f = nki.simulate(nki.jit(K.dsa_prefill_front_long))[dsa.PREFILL_PROGS]
-    out = f(q=_np(q), wts=_np(wts), pkc=_np(pkc), aux2=_np(aux2), n_pools=n_pools, debug=debug)
+    kw = {"rows_t": rows_t} if rows_t else {}
+    out = f(q=_np(q), wts=_np(wts), pkc=_np(pkc), aux2=_np(aux2), n_pools=n_pools, debug=debug, **kw)
     outs = out if isinstance(out, (tuple, list)) else (out,)
     packed = torch.from_numpy(np.asarray(outs[0]).astype(np.float32)).to(torch.bfloat16)
     if debug:
@@ -204,3 +214,183 @@ def test_arena_forward_flag_on_equals_torch_front(sim_kernel, monkeypatch, split
         pos = (start + torch.arange(T, dtype=torch.int32)).view(1, T)
         sel = dsa.select_pools(on["scores"].view(1, T, P), pos, tie="lift")[0]
         assert torch.equal(sel[:nv], sel_on)
+
+
+# ------------------------------------------------------------------------------------------------ (d) row-packed output
+@pytest.mark.parametrize("nr,P,base,kind", [
+    (256, 2048, 0, "rand"), (256, 8192, 4096, "ties"), (256, 2560, 2048, "mixed"), (512, 9728, 0, "mixed"),
+    (256, 4096, 6144, "zeros"), (128, 4096, 2048, "mixed"), (128, 9728, 0, "ties"),
+])
+def test_kernel_rows_t_exact_on_own_scores(sim_kernel, nr, P, base, kind):
+    q, w, pk, pos = _case(nr, P, base, kind, seed=nr + P + base + 1)
+    if kind == "mixed":  # padding rows past the context (every pool visible; the pad pools [P, Ppad) are not)
+        pos[-5:] = torch.tensor([4 * P, 4 * P + 3, 4 * P + 4, 4 * P + 4096, 8 * P], dtype=torch.int32)
+    bs = torch.tensor([base], dtype=torch.int32)
+    st, sc = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=True, rows_t=True)
+    assert st.shape == (nr // 128 * P, 16) and st.dtype == torch.bfloat16 and sc.shape == (nr, P)
+    sel = dsa.select_pools(sc.view(1, nr, P), pos.view(1, nr), tie="lift").view(nr, P)
+    assert torch.equal(st.float(), dsa.pack_rows_t(sel).float())
+    assert torch.equal(dsa.unpack_rows_t(st, P), sel)
+    # the pool-packed form of the same inputs (same scores, same selection) and the production call (no scores out)
+    packed, sc1 = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=True)
+    assert torch.equal(sc1, sc) and torch.equal(dsa.unpack_pools(packed), sel)
+    st2, sc2 = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=False, rows_t=True)
+    assert sc2 is None and torch.equal(st2.float(), st.float())
+
+
+@pytest.mark.skipif(os.environ.get("GLM_TEST_SLOW", "0") != "1", reason="minutes under the simulator (GLM_TEST_SLOW=1)")
+def test_kernel_rows_t_few_rows_per_group(sim_kernel):
+    """P 131072 (s2 32): 4 rows per phase-2 group, so each 8-row value of a block spans two groups."""
+    nr, P = 256, 131072
+    q, w, pk, pos = _case(nr, P, 0, "mixed", seed=5)
+    st, sc = dsa.prefill_front_long(q, w, pk, torch.zeros(1, dtype=torch.int32), pos, P, debug=True, rows_t=True)
+    sel = dsa.select_pools(sc.view(1, nr, P), pos.view(1, nr), tie="lift").view(nr, P)
+    assert torch.equal(st.float(), dsa.pack_rows_t(sel).float())
+
+
+def test_front_long_t_ok(sim_kernel, monkeypatch):
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
+    assert dsa.front_long_t_ok(256, 65536) and dsa.front_long_t_ok(2048, 1 << 20)
+    assert dsa.front_long_t_ok(128, 65536)  # 64 rows per program: half a block each
+    assert dsa.front_long_ok(64, 65536) and not dsa.front_long_t_ok(64, 65536)  # not a whole block
+    assert dsa.front_long_ok(256, 65536 + 32) and not dsa.front_long_t_ok(256, 65536 + 32)  # P % 128 != 0
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", False)
+    assert not dsa.front_long_t_ok(256, 65536)
+
+
+def _union_on(monkeypatch):
+    from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import _union_t_ref_kernel
+
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG_MIN_C", 0)
+    return dsa.use_arena_union_t_kernel(_union_t_ref_kernel)
+
+
+def _compare_on_off(on, off, nv, T, start, P, split):
+    """The fused front's row-packed mask vs the torch front's: the same selection but for near ties, y equal when the
+    selections are, and (no split: the scores are every row's) exact on the kernel's own scores."""
+    sel_on, sel_off = on["poolsel"][0].bool(), off["poolsel"][0].bool()
+    diff = (sel_on[:nv] != sel_off[:nv]).any(1)
+    assert int(diff.sum()) <= max(1, nv // 64), int(diff.sum())
+    if torch.equal(sel_on, sel_off):
+        assert torch.equal(on["y"], off["y"])
+    rel = float((on["scores"] - off["scores"]).norm() / off["scores"].norm())
+    assert rel <= 1e-6, rel
+    if not split:
+        pos = (start + torch.arange(T, dtype=torch.int32)).view(1, T)
+        sel = dsa.select_pools(on["scores"].view(1, T, P), pos, tie="lift")[0]
+        assert torch.equal(sel, sel_on)  # every row, the padding rows past n_valid included
+
+
+@pytest.mark.parametrize("split,tp", [(False, 1), (True, 2), (True, 4)])
+def test_arena_forward_union_rows_t(sim_kernel, monkeypatch, split, tp):
+    """`arena_forward` with the row-packed union form (#74): the fused front (rows_t) vs the torch front; tp 4: 128 own
+    rows, one block shared by the two LNC2 programs."""
+    w = _weights()
+    g = torch.Generator().manual_seed(23)
+    T, C, start, nv, base, slot = 512, 8192, 7168, 400, 2048, 1  # rows past 400: padding
+    ar0 = dsa.new_arena(16384, 3)
+    for k in ar0:
+        ar0[k] = (torch.randn(ar0[k].shape, generator=g) * 0.5).to(ar0[k].dtype)
+    x = (torch.randn(1, T, dsa.HIDDEN, generator=g) * 0.5).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    args = (i32([slot]), i32([base]), i32([start]), i32([nv]), C)
+    prev = _union_on(monkeypatch)
+
+    def run(on):
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", on)
+        ar = {k: v.clone() for k, v in ar0.items()}
+        if not split:
+            return dsa.arena_forward(x, w, ar["lat"], ar["pk"], ar["rik"], ar["rig"], *args, debug=True)
+        payloads = []
+
+        def record(t):
+            payloads.append(t.clone())
+            return torch.cat([t] * tp)
+
+        for r in range(tp):
+            own = torch.tensor(dsa.split_rows(T, tp, r), dtype=torch.int32)
+            arr = {k: v.clone() for k, v in ar0.items()}
+            dsa.arena_forward(x, w, arr["lat"], arr["pk"], arr["rik"], arr["rig"], *args, own_rows=own,
+                              mask_gather=record, debug=True)
+        full = torch.cat(payloads)
+        own = torch.tensor(dsa.split_rows(T, tp, 0), dtype=torch.int32)
+        return dsa.arena_forward(x, w, ar["lat"], ar["pk"], ar["rik"], ar["rig"], *args, own_rows=own,
+                                 mask_gather=lambda t: full, debug=True)
+
+    try:
+        CALLS.clear()
+        on = run(True)
+        assert CALLS and all(rt == 1 and n == T // (tp if split else 1) for n, rt in CALLS), CALLS
+        CALLS.clear()
+        off = run(False)
+        assert not CALLS
+    finally:
+        dsa.use_arena_union_t_kernel(prev)
+    _compare_on_off(on, off, nv, T, start, C // 4, split)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_cp_prefill_segmented_union_rows_t(sim_kernel, monkeypatch, split):
+    """`_cp_prefill_segmented` (2 emulated CP ranks, segments of 4096 tokens) with the row-packed union form: the fused
+    front (rows_t, on the all-gathered keys) vs the torch front, on every rank."""
+    import threading
+
+    from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import _arena, _Coll, _stripe
+    from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import _weights as cp_weights
+
+    cpw, T, C = 2, 512, 8192
+    monkeypatch.setattr(dsa, "ARENA_CP", cpw)
+    monkeypatch.setattr(dsa, "CP_SEG_FROM_TOKENS", 4096)
+    monkeypatch.setattr(dsa, "CP_SEG_TOKENS", 4096)
+    S = dsa.stripe(cpw)
+    ar = _arena(2 * S + 2 * C, 11)
+    g = torch.Generator().manual_seed(12)
+    x = torch.randn(1, T, 4096, generator=g)
+    x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True))).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    base, start, nv = S + C, C - T, 450
+    stripes = {k: _stripe(ar[k], cpw, dsa.ARENA_PAGE if k == "lat" else dsa.PK_PAGE) for k in ("lat", "pk")}
+    prev = _union_on(monkeypatch)
+
+    def run(on):
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", on)
+        coll = _Coll(cpw)
+        out, err = [None] * cpw, []
+
+        def one(r):
+            try:
+                torch.set_num_threads(2)
+                w = cp_weights(64 // 8, r)
+                lat, pk = stripes["lat"][r].clone(), stripes["pk"][r].clone()
+                rik, rig = ar["rik"].clone(), ar["rig"].clone()
+                kw = {}
+                if split:
+                    kw = dict(own_rows=torch.tensor(dsa.split_rows(T, cpw, r), dtype=torch.int32),
+                              mask_gather=coll.ag(r))
+                out[r] = dsa.arena_forward(x, w, lat, pk, rik, rig, i32([2]), i32([base + r]), i32([start]),
+                                           i32([nv]), C, debug=True, coll=(coll.ag(r), coll.rs(r)), **kw)
+            except BaseException as e:  # noqa: BLE001
+                err.append((r, e))
+                coll.bar.abort()
+                raise
+
+        th = [threading.Thread(target=one, args=(r,)) for r in range(cpw)]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        assert not err, err
+        return out
+
+    try:
+        CALLS.clear()
+        on = run(True)
+        assert len(CALLS) == cpw and all(rt == 1 and n == T // (cpw if split else 1) for n, rt in CALLS), CALLS
+        CALLS.clear()
+        off = run(False)
+        assert not CALLS
+    finally:
+        dsa.use_arena_union_t_kernel(prev)
+    for r in range(cpw):
+        _compare_on_off(on[r], off[r], nv, T, start, C // 4, split)
