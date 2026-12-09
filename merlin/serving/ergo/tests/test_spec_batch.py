@@ -515,9 +515,9 @@ def test_track_per_group_and_spec_owner_group():
     assert "ERGO_DSPARK_TRACK_PER_GROUP=10" in S.get("C32B8").env
 
 
-def test_dp_local_prop_layers_matches_global_bitwise():
+def test_dp_local_prop_layers_matches_global():
     """80fdcd0 / #105: single-process CPU verification that prop_layers_b with DP-local rings (bl=2, dpn=2)
-    matches global prop_layers_b (bl=0, B=4) bitwise across both DP groups."""
+    matches global prop_layers_b (bl=0, B=4) across both DP groups (within FP32 BLAS tile accumulation tol)."""
     import torch
     from merlin.serving.ergo.dspark.batch_drafter import prop_layers_b
 
@@ -575,7 +575,7 @@ def test_dp_local_prop_layers_matches_global_bitwise():
         assert torch.equal(kg_l, kg_ref) and torch.equal(e_l, e_ref)
         local_xs.append(captured["x"])
     x_dp = torch.cat(local_xs, dim=0)
-    assert torch.equal(x_dp, x_ref)
+    torch.testing.assert_close(x_dp, x_ref, atol=1e-6, rtol=1e-6)
 
 
 

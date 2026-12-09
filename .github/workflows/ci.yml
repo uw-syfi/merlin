@@ -114,9 +114,11 @@ jobs:
             merlin/serving/ergo/tests/test_engine_warmup.py \
             merlin/serving/ergo/tests/test_engine_weights.py \
             merlin/serving/ergo/tests/test_ergo_sim.py \
+            merlin/serving/ergo/tests/test_host_state_pregate.py \
             merlin/serving/ergo/dspark/tests/test_accept.py \
             merlin/serving/ergo/dspark/tests/test_dspark_sched.py \
             merlin/serving/ergo/dspark/tests/test_dspark_pipeline.py \
+            merlin/serving/ergo/neuron/tests/test_kv_slab_cpu.py \
             merlin/serving/ergo/neuron/tests/test_moe_route.py \
             merlin/serving/ergo/neuron/tests/test_attn_ref.py \
             merlin/serving/ergo/reference/tests/
