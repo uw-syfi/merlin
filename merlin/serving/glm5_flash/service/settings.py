@@ -37,13 +37,13 @@ DECODE_BUCKETS = (8, 16)  # rows per DP group (TP-divisible buckets; padded when
 CONTEXT_BUCKETS = (2048, 4096, 6144) + tuple(range(6656, CMAX + 1, 512))
 EOS_IDS = (154820, 154827, 154829)  # generation_config.json
 DTYPE = ("bf16 activations, fp8 e4m3 weights (128x128 block scales: dequantized to bf16 in-graph, except the decode MoE "
-         "(<= 64 gathered rows), whose NKI kernel streams the active experts' fp8 bytes once per work item of <= 16 "
+         "(<= 128 gathered rows), whose NKI kernel streams the active experts' fp8 bytes once per work item of <= 16 "
          "routed rows, gathers / scatters the rows exactly on TensorE and applies the block scales to fp32 partial "
          "products); decode mHC (<= 16 rows per rank) as fused NKI kernels (fp32 norm / Sinkhorn, bf16 mix inputs with "
-         "fp32 accumulation); fp32 DSA pooled-key cache and fp32 decode indexer operands; fp32 cross-rank partials "
-         "(round 13: the world and TP reduce-scatters sum fp32, one bf16 rounding in hc_post) except the prefill MoE "
-         "partial (i15 plan 30: born bf16, world reduce-scatter in bf16); MTP k = 1 (checkpoint layer 45, same "
-         "numerics)")
+         "fp32 accumulation); bf16 DSA pooled-key cache (fp32 means of 4 bf16 index keys, rounded once) and bf16 decode "
+         "indexer operands (fp32 sums and scores, exact top-512); fp32 cross-rank partials (round 13: the world and TP "
+         "reduce-scatters sum fp32, one bf16 rounding in hc_post) except the prefill MoE partial (i15 plan 30: born "
+         "bf16, world reduce-scatter in bf16); MTP k = 1 or 3 by profile (checkpoint layer 45, same numerics)")
 
 # Per-DP-group row cap (round 3): after warm-up each replica's rank 0 times CAP_PROBE_STEPS steady full-width decode
 # steps of each CAP_PROBE_SHAPES shape; if both medians are <= C128_MAX_STEP_MS the replica serves up to 16 rows per
