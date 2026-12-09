@@ -1028,8 +1028,9 @@ VectorE / ScalarE per tile and slice), once per slice. `hkeep` (needs xkeep and 
   row) and the SBUF plan.
 - Registry: `fp8_prefill_iprh` (PREFILL_DBUF / PAIR / PAD / XKEEP, ring 16) and its bf16 twin `fp8_prefill_iprbh`
   (PREFILL_HKEEP). Device step 1: `glmflash/neuron/bench/moe_prefill_hkeep_job.sh` (bench `--sh-dtype bf16`, NTFF
-  ingest). Served: PREFILL_BF16 maps the M > 8192 kernel `fp8_prefill_ipr` to `fp8_prefill_iprbh` (engine.PREFILL_PART
-  "bf16"; the self-test case moe_prefill_m16384_bf16 runs it); the fp32 path keeps ipr (iprh measured only -0.02 ms).
+  ingest). Served: PREFILL_BF16 maps the M > 8192 kernel `fp8_prefill_ipr` to `fp8_prefill_iprbh` (the engine's bf16
+  prefill MoE partial; the self-test case moe_prefill_m16384_bf16 runs it); the fp32 path keeps ipr (iprh measured
+  only -0.02 ms).
 
 j80 (one core, layer 3, critical rank 12; bf16 sh unless noted; NRT device ms per call; run 1 / run 2 in reverse impl
 order; every output bitwise its parent's):

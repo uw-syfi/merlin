@@ -175,7 +175,7 @@ Tests (each once per rank; rel err vs the CPU fp32 torch reference <= TOL = 2e-2
                     bit; the value is the routed rel err on sampled routed rows, <= TOL.
                     i15 plan 30: + case moe_prefill_m16384_bf16 (test moe_prefill_m16384, after the pad case): the
                     BF16-partial kernel (`moe.PREFILL_BF16`; i15 plan 35: `moe_fp8_prefill_iprbh`, bitwise plan 30's
-                    `moe_fp8_prefill_iprb`) (engine.PREFILL_PART "bf16": the routed sum added in
+                    `moe_fp8_prefill_iprb`) (the engine's bf16 prefill MoE partial: the routed sum added in
                     place onto a bf16 shared partial, one rounding per touch) on the layer's real router routing. Exact
                     checks (inf on failure): the output is bf16, the device mapping equals the table's, every unrouted
                     row equals bf16(sh) bit for bit, finite; the whole output's rel vs the fp32 kernel on the same
@@ -380,7 +380,7 @@ MOE_PREFILL_SAMPLE = 64  # + evenly spread reference rows (besides every tile's 
 MOE_PREFILL_THREADS = 2  # torch threads for the prefill references (64 ranks share the host CPU)
 MOE_PREFILL_PAD_CASE = "moe_prefill_m16384_pad"  # i15 plan 2: padded rows leave the MoE (case of moe_prefill_m16384)
 MOE_PREFILL_PAD_NS = (4096, 2500, 3900, 0)  # valid rows of the case's four 4096-row groups (full, tails, idle)
-# i15 plan 30: the BF16-partial prefill kernel (`moe.PREFILL_BF16`, engine.PREFILL_PART "bf16"; i15 plan 35:
+# i15 plan 30: the BF16-partial prefill kernel (`moe.PREFILL_BF16`, the engine's bf16 MoE partial; i15 plan 35:
 # `moe_fp8_prefill_iprbh`, bitwise plan 30's `moe_fp8_prefill_iprb`) at the engine's
 # M 16384, a case of moe_prefill_m16384 (its codes), after its pad case
 MOE_PREFILL_BF16_CASE = "moe_prefill_m16384_bf16"
@@ -922,8 +922,7 @@ def moe_prefill_reference(x, w, aff, sh, rows):
     from merlin.serving.glm5_flash.neuron.ops import moe, moe_pc
 
     if moe.is_pc(w):  # per-channel shard: W-only numerics (`moe_pc.emul_routed`, fp32 sums; PREFILL_PC_KERNEL iprbw)
-        mode = "wa" if moe.PREFILL_PC_KERNEL == "fp8_prefill_iprbq" else "w"
-        return moe_pc.emul_routed(x, aff, w, sh.float(), mode, rows=rows, gu_natural=moe.gu_natural)
+        return moe_pc.emul_routed(x, aff, w, sh.float(), rows=rows, gu_natural=moe.gu_natural)
     xs, a = x[rows].float(), aff[rows].float()
     y = sh[rows].float().clone()
     w_gu = moe.gu_natural(w)  # plan 19: the shard's gate|up tiles back to the input-major layout

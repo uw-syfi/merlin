@@ -97,23 +97,18 @@ PREFILL_MHC_IN_ATTN = True
 PAD_ROWS_MASKED = True
 
 # i15 plan 30 (prefill MoE partial in BF16; operator steer 2026-11-22: BF16 activations allowed on the prefill MoE world
-# dispatch / combine): the dtype of the owner-routed prefill MoE layers' FFN partial and its world reduce-scatter
-# (`_ffn_core`'s own_route branch only; decode, the dense FFN layers and every TP collective stay fp32):
-#   "fp32"  the partial fp32, fp32 RS (the parent revision's graphs)
-#   "bf16"  the partial born BF16 (`moe.ffn_fp8_prefill(bf16=True)`: the shared shard's GEMM output and the FP8 prefill
-#           kernel's in-place read-modify-write in bf16, `moe_fp8_prefill_iprb`), BF16 RS, y upcast after the RS
-#   "bf16_fp32rs"  (B') the partial born BF16 as "bf16", upcast exactly to fp32, fp32 world RS: the cross-rank sum
-#           stays fp32 (j69: the in-region RS is not exposed; B's -34.5 ms per step came from the bf16 producers)
-#   "c1" / "c2"  probe diagnostics: the fp32 partial cast to bf16 and back (fp32 RS) / cast to bf16 (bf16 RS)
-# Default "bf16" (B). Plan 30 step 1, service-path prefill steps on one replica (j69 / j73, rank-0 medians of 12 steps):
-# c0 / tail step 754.0 / 740.5 ms (A) -> 720.2 / 706.1 (B, -33.8 / -34.5) vs 780.3 / 766.5 (B', +26: its exact upcast
-# pass of the [16384, 4096] partial lands on the critical rank); C2 (fp32 partial cast to bf16 + bf16 RS) -1.8 ms: the
-# world RS is not exposed, B's gain is the bf16 producers (MoE FFN region 9.94 -> 9.14 ms per layer). Numerics vs A:
-# layer-local rel <= 5.77e-3 (B; B' 2.0e-3), 10 of 10 high-margin greedy ids equal (13 of 16 overall: the 3 flips at A
-# margins 0.31-0.45), repeats (ids + valid rows) and group isolation bitwise. The startup self-test runs the bf16 kernel
-# at M 16384 (selftest MOE_PREFILL_BF16_CASE). "fp32" restores the parent revision's graphs.
-PREFILL_PART = "bf16"
-PREFILL_PARTS = ("fp32", "bf16", "bf16_fp32rs", "c1", "c2")
+# dispatch / combine): the owner-routed prefill MoE layers' FFN partial is born BF16 (`_ffn_core` part "bf16", passed
+# by the prefill step for every MoE layer: `moe.ffn_fp8_prefill(bf16=True)`, the shared shard's GEMM output and the FP8
+# prefill kernel's in-place read-modify-write in bf16, `moe_fp8_prefill_iprb`), BF16 world RS, y upcast after the RS.
+# Decode, the dense FFN layers and every TP collective stay fp32 (part "fp32", the parent revision's graphs).
+# Plan 30 step 1, service-path prefill steps on one replica (j69 / j73, rank-0 medians of 12 steps): c0 / tail step
+# 754.0 / 740.5 ms (A, fp32) -> 720.2 / 706.1 (B, bf16: -33.8 / -34.5) vs 780.3 / 766.5 (B', the bf16 partial upcast
+# to fp32 for an fp32 RS, +26: its exact upcast pass of the [16384, 4096] partial lands on the critical rank); C2 (fp32
+# partial cast to bf16 + bf16 RS) -1.8 ms: the world RS is not exposed, B's gain is the bf16 producers (MoE FFN region
+# 9.94 -> 9.14 ms per layer). Numerics vs A: layer-local rel <= 5.77e-3 (B; B' 2.0e-3), 10 of 10 high-margin greedy ids
+# equal (13 of 16 overall: the 3 flips at A margins 0.31-0.45), repeats (ids + valid rows) and group isolation bitwise.
+# The startup self-test runs the bf16 kernel at M 16384 (selftest MOE_PREFILL_BF16_CASE). (The B' / C1 / C2 probe arms
+# of the former PREFILL_PART switch were removed.)
 
 # Plan 7 (decode multi-layer regions, ./decode_blocks.py): at decode the layers run as one region per layer-pattern
 # period instead of one per layer: the leading KDA(dense) layers, then one block per DSA layer and the KDA layers after
@@ -378,10 +373,11 @@ def _ffn_core(hn, w, impl, own_route=False, keep_own=None, keep_all=None, part="
     0 = a padded row (None: every row valid); a padded row's routing weights become 0 (`moe.keep_routing`) and no
     routed expert computes it. Owner routing applies keep_own before the routing gather; the replicated router takes
     keep_all (gathered from keep_own here when only that is given: not a production combination).
-    part: the owner-routed MoE partial's dtype mode (PREFILL_PART, i15 plan 30); y is fp32 in every mode."""
+    part: the owner-routed MoE partial's dtype, "fp32" or "bf16" (the prefill MoE layers, i15 plan 30); y is fp32 in
+    both."""
     from ..ops import moe
 
-    assert part in PREFILL_PARTS, part
+    assert part in ("fp32", "bf16"), part
 
     rows = _ag(hn, "world")
     if own_route and _owner_routed(impl, rows.shape[0], w["ffn"]):
@@ -389,16 +385,9 @@ def _ffn_core(hn, w, impl, own_route=False, keep_own=None, keep_all=None, part="
         wts = moe.keep_routing(wts, keep_own)
         r = _ag(torch.cat([wts, ids.to(torch.float32)], 1), "world")  # ids < 288: exact in fp32
         kw = {} if keep_all is None else {"keep": keep_all}  # owner routing: keep_own is already in the weights
-        if part in ("bf16", "bf16_fp32rs"):
+        if part == "bf16":
             kw["bf16"] = True  # i15 plan 30: the partial born bf16
-        mode = part
         part = moe.ffn_fp8_prefill(rows, w["ffn"], routing=(r[:, : moe.TOP_K], r[:, moe.TOP_K :]), **kw)
-        if mode == "bf16_fp32rs":
-            part = part.float()  # exact upcast: the world RS sums fp32
-        elif mode == "c1":
-            part = part.to(torch.bfloat16).float()
-        elif mode == "c2":
-            part = part.to(torch.bfloat16)
     else:
         if keep_all is None and keep_own is not None and "gate" in w["ffn"]:
             keep_all = _ag(keep_own, "world")
@@ -460,7 +449,7 @@ def r_attn_dsa_mhc(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb,
 
 def r_ffn_core(hn, w, impl, own_route=False, keep_own=None, part="fp32"):
     """Plan 27: the prefill FFN region without mHC: AG(world) -> partial -> RS(world) -> y fp32 [rows, 4096].
-    keep_own: this rank's rows' validity (i15 plan 2). part: PREFILL_PART (i15 plan 30)."""
+    keep_own: this rank's rows' validity (i15 plan 2). part: "bf16" on the MoE layers (i15 plan 30), else "fp32"."""
     if part == "fp32":
         return _ffn_core(hn, w, impl, own_route, keep_own)
     return _ffn_core(hn, w, impl, own_route, keep_own, part=part)
@@ -894,7 +883,7 @@ class Engine:
             self._throttle(pend, hn)
             y = self._compiled("ffn_core", r_ffn_core)(hn, w, e.ffn_impl, PREFILL_OWNER_ROUTING,
                                                        _keep(meta, "keep_own", w),
-                                                       PREFILL_PART if "gate" in w["ffn"] else "fp32")
+                                                       "bf16" if "gate" in w["ffn"] else "fp32")
             self._throttle(pend, y)
             prev = (y, s2, cf2)
         streams = self._compiled("hc_post", r_hc_post)(*prev)

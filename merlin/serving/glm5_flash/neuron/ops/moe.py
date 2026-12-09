@@ -106,7 +106,7 @@ def _mlp_shard(ck, prefix, inter, rank, world):
 # (`moe_pc.reencode`; the task's precision_allowance `routed_expert_weight_reencoding`): the shard then holds the
 # re-encoded FP8 bytes (one copy, same layout) and the channel scales w_gu_c [E, 2I] / w_dn_c [E, H] instead of the
 # block scales w_gu_s / w_dn_s (PC_COPY_KEYS); every routed kernel reads them (`is_pc`): the prefill kernel
-# `moe_fp8_prefill_iprbq` (e4m3 rows, double-row FP8 matmuls) and the decode kernel `moe_fp8_rows_tkg_pc`.
+# `moe_fp8_prefill_iprbw` (BF16 rows) and the decode kernel `moe_fp8_rows_tkg_pc`.
 # PER_CHANNEL = False builds the block-scaled shard (and runs the parent's kernels).
 # c64-mtp plan 1: False. The c64-mtp contract allows only the checkpoint's FP8 128x128 block-scaled weights (or BF16
 # dequant) and BF16 activations into them: no per-channel re-encode, no e4m3 activation rows. The C64 MTP verify is
@@ -590,7 +590,7 @@ def _make_prefill_kernels():
                                           moe_fp8_prefill_ipye, moe_fp8_prefill_ipz, moe_fp8_prefill_ipp,
                                           moe_fp8_prefill_ipq, moe_fp8_prefill_ipr, moe_fp8_prefill_ipr12,
                                           moe_fp8_prefill_iprb, moe_fp8_prefill_iprh, moe_fp8_prefill_iprbh,
-                                          moe_fp8_prefill_iprbq, moe_fp8_prefill_iprbw,
+                                          moe_fp8_prefill_iprbw,
                                           moe_fp8_prefill_ips, moe_fp8_prefill_ipsq)
         from .moe_prefill_map_nki import prefill_map
     except ImportError:  # CPU-only host
@@ -612,7 +612,6 @@ def _make_prefill_kernels():
             "fp8_prefill_iprb": wrap_nki(nki.jit(moe_fp8_prefill_iprb)),  # i15 plan 30: ipr on a bf16 sh / out
             "fp8_prefill_iprh": wrap_nki(nki.jit(moe_fp8_prefill_iprh)),  # i15 plan 35: ipr, h^T kept (hkeep)
             "fp8_prefill_iprbh": wrap_nki(nki.jit(moe_fp8_prefill_iprbh)),  # i15 plan 35: iprb, h^T kept (hkeep)
-            "fp8_prefill_iprbq": wrap_nki(nki.jit(moe_fp8_prefill_iprbq)),  # i15-gpu plan 1: per-channel W + row A
             "fp8_prefill_iprbw": wrap_nki(nki.jit(moe_fp8_prefill_iprbw)),  # i15-gpu plan 1: per-channel W only
             "fp8_prefill_ips": wrap_nki(nki.jit(moe_fp8_prefill_ips)),  # i15 plan 6: ipr, weight DMAs 2 phases ahead
             "fp8_prefill_ipsq": wrap_nki(nki.jit(moe_fp8_prefill_ipsq)),  # i15 plan 6: ipq + 16-slot ring + lookahead
@@ -669,12 +668,13 @@ PREFILL_XKEEP = ("fp8_prefill_ipz", "fp8_prefill_ipp", "fp8_prefill_ipq", "fp8_p
                  "fp8_prefill_ips", "fp8_prefill_ipsq", "fp8_prefill_iprh")  # plan 16: x^T kept across the gate|up slices (HBM scratch; sbuf_plan xkeep)
 PREFILL_DEFER_H = ("fp8_prefill_ipd", "fp8_prefill_ipx") + PREFILL_DBUF  # + `idh_old` (sbuf_plan)
 # i15 plan 35: the h exchange kept as h^T in HBM (sbuf_plan hkeep: no `hrows` / `vh` / `idh_old`; + `hst`, `ch`, `cdh`)
-PREFILL_HKEEP = ("fp8_prefill_iprh", "fp8_prefill_iprbh", "fp8_prefill_iprbq", "fp8_prefill_iprbw")
-# i15-gpu plan 1: the per-channel kernels (`moe_fp8_prefill_iprbq` "wa": e4m3 rows, double-row FP8 matmuls; `_iprbw`
-# "w": BF16 rows, the microbench's W-only arm). A per-channel shard (`is_pc`) runs PREFILL_PC_KERNEL at every M (in
-# place onto a fp32 or bf16 partial) unless PREFILL_KERNEL names one of PREFILL_PC.
-PREFILL_PC = ("fp8_prefill_iprbq", "fp8_prefill_iprbw")
-PREFILL_PC_KERNEL = "fp8_prefill_iprbw"  # gpu-mtp plan 4: W only (i15-gpu plan 1: iprbq "wa" throttles TensorE)
+PREFILL_HKEEP = ("fp8_prefill_iprh", "fp8_prefill_iprbh", "fp8_prefill_iprbw")
+# i15-gpu plan 1: the per-channel kernel (`moe_fp8_prefill_iprbw` "w": BF16 rows, the microbench's W-only arm). A
+# per-channel shard (`is_pc`) runs PREFILL_PC_KERNEL at every M (in place onto a fp32 or bf16 partial) unless
+# PREFILL_KERNEL names one of PREFILL_PC.
+PREFILL_PC = ("fp8_prefill_iprbw",)
+PREFILL_PC_KERNEL = "fp8_prefill_iprbw"  # gpu-mtp plan 4: W only (i15-gpu plan 1's W8A8 arm, e4m3 rows, throttled
+#   TensorE; removed)
 PREFILL_STATIC_WEIGHTS = ("fp8_prefill_ipw", "fp8_prefill_ipd", "fp8_prefill_ipx") + PREFILL_DBUF  # every slot's
 # weights streamed
 _FP8_PREFILL_OVERRIDE = None  # test hook: a callable taking the prefill kernel's arguments (see use_fp8_prefill_kernel)
