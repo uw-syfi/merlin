@@ -57,7 +57,7 @@ TOPK = 512  # selected pools per row (`dsa.TOPK_POOLS`)
 SC = 1024  # pools per phase-1 superchunk (2 fp32 PSUM banks of scores; 8 bf16 key transposes = 1 bank)
 ST = 512  # pools per matmul (one fp32 PSUM bank)
 WMAX = 4096  # phase-2 pools per partition (16 KiB fp32)
-GROUPS = 2  # phase-2 row groups per radix chain
+GROUPS = 4  # phase-2 row groups per radix chain (4: -2.9% vs 2 at nr 256, P 32768)
 INF = float("inf")
 NINF_BITS = -8388608  # 0xFF800000: -inf as int32 bits
 R_BUFS = 3
@@ -103,7 +103,7 @@ def _rowsum(cnt, mat, n, matf=None):
     return ps
 
 
-def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, cnt_f32=0):
+def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, cnt_f32=1):
     nr, H, D = q.shape
     Ppad_in, D2 = pkc.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1

@@ -1056,6 +1056,16 @@ chunk, p50 per call, us):
 | 128 | 457 | | | 3165 | | 12556 |
 | 64 | 272 | | | 1630 | | 6408 |
 
+(Grid measured with `groups=2` and bf16-split count matmuls. The committed defaults, `GROUPS = 4` and `cnt_f32=1`, which
+uses one fp32 count matmul, measure 818 / 266.5 / 3053 (was 3143, nr 256 P 32768) / 25085 us at nr 256 P 8192 /
+nr 64 P 8192 / nr 256 P 32768 / nr 256 P 262144. That is -0.6..-2.9% at most shapes and +0.25% at 1M. The fp32 count
+matmul alone is neutral: 3142.5 vs 3143.)
+
+Device correctness (debug NEFFs, which also write the scores): at nr 256 P 8192 / 32768 / 262144, nr 128 P 32768 and
+nr 64 P 65536, the mask equals `pack_pools(select_pools(s_device))` on every row. The device scores are 1.26e-7 rel_l2
+and <= 3.1e-7 max rel from CPU torch `arena_scores`. 0 rows select a different set than torch's scores would on these
+inputs. Production NEFFs (no score output) are bitwise equal to the debug runs (P 32768, 262144).
+
 Linear in nr x P: ~0.38 ns per (row, pool) at nr >= 128 (0.39-0.42 at nr 64). Profile (nr 256, P 16384): phase 1 is
 TensorE / ScalarE bound (bf16 score matmuls ~1 ns per moving column, ScalarE relu ~1 ns per element), phase 2 VectorE
 bound (the 32 count passes at ~1.1 ns per element: 0.61 of the 1.6 ms); VectorE is active 99% of the call.
@@ -1080,4 +1090,12 @@ and needs the real-weight recall / margin validation this host cannot run.
 
 Dead end (device, same harness): counting on a bf16 copy of the scores is no faster (`tensor_scalar_reduce`, 32 passes
 over [128, 8192]: fp32 308 us, bf16 312 us; bf16 `tensor_scalar` + `tensor_reduce` 386 us), so a 16-bit truncated-key
-first half of the radix does not pay.
+first half of the radix does not pay. Also ruled out by profile, not built: moving the head sum to GpSimd (phase 1 is
+TensorE bound) and overlapping phase 1 of one row block with phase 2 of another. The overlap is worth up to ~20-28% by
+the engine split, but it needs cross-phase scheduling within one program.
+
+Part 2 notes (not built). There are two candidate approximate fronts. One is a block-coarse prefilter: max-pool the
+pooled keys per 8-16 pools, score the blocks, keep the top blocks, then run the exact top-512 inside them. The other is
+a lower-precision radix: stop after 16 key bits and take the boundary bucket's ties in pool order. The radix version
+removes up to half of phase 2's count passes, but the bf16 microbenchmark above shows the per-pass cost does not drop.
+Both change the selected set and need real-weight recall / logit-margin validation before any flag.
