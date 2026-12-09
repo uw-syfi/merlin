@@ -20,12 +20,11 @@ import math
 import nki.isa as nisa
 import nki.language as nl
 
-from . import moe_dge
-
 P = 128
 K = 8
 SCALE = math.sqrt(8.0)
 BIG = 1.0e9  # match_replace8 marker (scores + bias are O(1))
+
 
 def ergo_router(x, gate, bias_r, reps: int = 1, with_aff: bool = False, local_rep=None, RC: int = 0, rmask=None,
                 private: bool = False, want_xT: bool = False):
@@ -53,11 +52,11 @@ def ergo_router(x, gate, bias_r, reps: int = 1, with_aff: bool = False, local_re
         queues = (nisa.engine.sync, nisa.engine.scalar)
         for c in range(NCH):
             nisa.dma_copy(dst=g_sb[:, c * kc:(c + 1) * kc, :], src=gate[:, c * kc * E:(c + 1) * kc * E],
-                          **moe_dge.sdge(nisa.dge_mode.hwdge, queues[c % 2]))
+                          dge_mode=nisa.dge_mode.hwdge, engine=queues[c % 2])
         x_sb = nl.ndarray((T, H), dtype=bf16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=x_sb, src=x, **moe_dge.sdge())
+        nisa.dma_copy(dst=x_sb, src=x, dge_mode=nisa.dge_mode.none)
         b_sb = nl.ndarray((T, E), dtype=f32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=b_sb, src=bias_r[0:T, :], **moe_dge.sdge())
+        nisa.dma_copy(dst=b_sb, src=bias_r[0:T, :], dge_mode=nisa.dge_mode.none)
         # x^T [128, kb, T]
         Ts = T + T % 2
         tpb = 1024 // Ts
@@ -104,10 +103,10 @@ def ergo_router(x, gate, bias_r, reps: int = 1, with_aff: bool = False, local_re
         # only program 0 writes (both compute the same values; concurrent identical writes of one HBM tensor by
         # the two LNC programs are avoided - j104/j106: a region with this kernel failed with nrta status=5)
         if not tab and (nl.program_id(0) if nl.program_ndim() else 0) == 0:
-            nisa.dma_copy(dst=w_out, src=w8, **moe_dge.sdge())
-            nisa.dma_copy(dst=ids_out, src=ids, **moe_dge.sdge())
+            nisa.dma_copy(dst=w_out, src=w8, dge_mode=nisa.dge_mode.none)
+            nisa.dma_copy(dst=ids_out, src=ids, dge_mode=nisa.dge_mode.none)
             if with_aff:
-                nisa.dma_copy(dst=aff_out, src=aff, **moe_dge.sdge())
+                nisa.dma_copy(dst=aff_out, src=aff, dge_mode=nisa.dge_mode.none)
     if local_rep is not None:
         from .moe_tables_nki import tables_body
         idf = nl.ndarray((T, K), dtype=f32, buffer=nl.sbuf)
@@ -139,16 +138,16 @@ def ergo_router_rows(x, gate, bias_r):
     queues = (nisa.engine.sync, nisa.engine.scalar)
     for c in range(NCH):
         nisa.dma_copy(dst=g_sb[:, c * kc:(c + 1) * kc, :], src=gate[:, c * kc * E:(c + 1) * kc * E],
-                      **moe_dge.sdge(nisa.dge_mode.hwdge, queues[c % 2]))
+                      dge_mode=nisa.dge_mode.hwdge, engine=queues[c % 2])
     b_sb = nl.ndarray((P, E), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=b_sb, src=bias_r[0:P, :], **moe_dge.sdge())
+    nisa.dma_copy(dst=b_sb, src=bias_r[0:P, :], dge_mode=nisa.dge_mode.none)
     ntile = (T + P - 1) // P
     for ti in range(p, ntile, nprog):
         t0 = ti * P
         Tt = min(P, T - t0)
         x_sb = nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=x_sb[0:Tt, :], src=x[t0:t0 + Tt, :],
-                      **moe_dge.sdge(nisa.dge_mode.hwdge, queues[ti % 2]))
+        nisa.dma_copy(dst=x_sb[0:Tt, :], src=x[t0:t0 + Tt, :], dge_mode=nisa.dge_mode.hwdge,
+                      engine=queues[ti % 2])
         Ts = Tt + Tt % 2
         tpb = 1024 // Ts
         xT = nl.ndarray((P, KB, P), dtype=bf16, buffer=nl.sbuf)
@@ -190,6 +189,6 @@ def ergo_router_rows(x, gate, bias_r):
         nisa.nc_n_gather(dst=w8[0:Tt], data=aff[0:Tt], indices=idx[0:Tt])
         ids = nl.ndarray((P, K), dtype=nl.int32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=ids[0:Tt], src=idx[0:Tt])
-        nisa.dma_copy(dst=w_out[t0:t0 + Tt, :], src=w8[0:Tt], **moe_dge.sdge())
-        nisa.dma_copy(dst=ids_out[t0:t0 + Tt, :], src=ids[0:Tt], **moe_dge.sdge())
+        nisa.dma_copy(dst=w_out[t0:t0 + Tt, :], src=w8[0:Tt], dge_mode=nisa.dge_mode.none)
+        nisa.dma_copy(dst=ids_out[t0:t0 + Tt, :], src=ids[0:Tt], dge_mode=nisa.dge_mode.none)
     return w_out, ids_out
