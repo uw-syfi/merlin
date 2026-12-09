@@ -15,6 +15,8 @@ import os
 
 import torch
 
+from merlin.serving.ergo.neuron.ops import moe_e4m1 as _E4
+
 TABLE_NAMES = ("item_e", "item_src", "item_dst_tok", "n_iter", "row_tok", "row_w", "row_slot")
 DECODE_CTILE = 2
 DECODE_MAX_ROWS = int(os.environ.get("ERGO_MOE_DECODE_MAX_ROWS", "16"))
@@ -31,6 +33,10 @@ def _no():
 def kl_experts(Lk, H: int):
     """Kernel-layout layer weights -> canonical (ups, ups_s, downs, downs_s, enorm) views."""
     from merlin.serving.ergo.neuron.ops import moe_layout as ML
+    if _E4.packed(Lk):
+        raise NotImplementedError(
+            "ERGO_MOE_E4M1_6BIT: packed E4M1 expert copies are read by NKI kernels only (no torch MoE fallback)"
+        )
     ups = ML.up_canonical(Lk["up"], H)
     I = ups.shape[2]
     us = Lk["up_sc"] if "up_sc" in Lk else ML.up_scale_canonical(Lk["up_s2t"], I)
@@ -96,6 +102,7 @@ def moe_decode_kl_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int,
             else L["local"].to(torch.float32).view(1, -1).expand(128, -1).contiguous()
         )
         lkw = dict(up_run=8192, nr_up=4, dn_qb=True, dn_run=8192, nr_dn=4) if L.get("lr") else {}
+        lkw.update(_E4.kw(L))
         if L.get("lr") and T <= 128 // DECODE_CTILE:
             lkw["ctile"] = DECODE_CTILE
         rmf = rm.float().reshape(T, 1).contiguous()
@@ -164,7 +171,7 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
         ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
     planes = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
-        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True,
+        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, **_E4.kw(L),
     )
     pv = planes.view(-1, T + 1, Hd)
     # Sum the two bf16 planes directly in bf16 (avoiding a [T, H] fp32 routed tensor before bf16 world reduction;

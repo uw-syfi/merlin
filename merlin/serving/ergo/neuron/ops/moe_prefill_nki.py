@@ -40,6 +40,7 @@ def moe_ep_prefill(
     nr_up: int = NR_UP,
     nr_dn: int = NR_DN,
     dq: int = 1,
+    e4m1: int | bool = False,
 ):
     """Dense-combine EP prefill kernel.
 
@@ -55,7 +56,7 @@ def moe_ep_prefill(
     T1, H = x_all.shape
     W, Tb = item_src.shape
     E_L = up.shape[0]
-    I = up.shape[1] // H
+    I = (up.shape[1] * 2048 // 384 if e4m1 else up.shape[1]) // H  # (e4m1: 384 packed words per 2048-byte row)
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     p = nl.program_id(0) if nl.program_ndim() else 0
     NH = 2
@@ -68,8 +69,12 @@ def moe_ep_prefill(
     assert Tb == P and Ih % P == 0 and NCU <= 4 and H % HQ == 0 and KB % nk == 0 and IBh % nd == 0, (Tb, I, H)
     assert tuple(up_s2t.shape) == (E_L, NH * P * IBh), up_s2t.shape
     fp8, bf16, f32 = nl.float8_e4m3, nl.bfloat16, nl.float32
-    upw = up if up.dtype == fp8 else up.view(fp8)
-    dnw = down if down.dtype == fp8 else down.view(fp8)
+    if e4m1:  # Packed 6-bit rows as uint32 so DMA reinterprets instead of converting int32 -> uint32.
+        upw = up if up.dtype == nl.uint32 else up.view(nl.uint32)
+        dnw = down if down.dtype == nl.uint32 else down.view(nl.uint32)
+    else:
+        upw = up if up.dtype == fp8 else up.view(fp8)
+        dnw = down if down.dtype == fp8 else down.view(fp8)
     hw = nisa.dge_mode.hwdge
     queues = (nisa.engine.sync, nisa.engine.scalar) if dq == 0 else (nisa.engine.sync,)
 
@@ -108,12 +113,26 @@ def moe_ep_prefill(
     hr = nl.ndarray((P, Ih), dtype=f32, buffer=nl.sbuf)
     hb = nl.ndarray((P, I), dtype=bf16, buffer=nl.sbuf)
     hT = nl.ndarray((P, NH * IBh, P), dtype=bf16, buffer=nl.sbuf)
-    w_up = nl.ndarray((P, nr_up, nk * Ih), dtype=fp8, buffer=nl.sbuf)
-    w_dn = (
-        w_up
-        if (nr_dn == nr_up and nd * HQ == nk * Ih)
-        else nl.ndarray((P, nr_dn, nd * HQ), dtype=fp8, buffer=nl.sbuf)
-    )
+    if e4m1:  # FP8 rings viewed from uint32 tiles; packed rows land in words [128, 512) and unpack in place.
+        assert Ih == 2048 and HQ == 2048, ("e4m1 requires Ih == HQ == 2048", Ih, HQ)
+        w_up32 = nl.ndarray((P, nr_up, nk * 512), dtype=nl.uint32, buffer=nl.sbuf)
+        w_up = w_up32.view(fp8)
+        if nr_dn == nr_up and nd == nk:
+            w_dn32, w_dn = w_up32, w_up
+        else:
+            w_dn32 = nl.ndarray((P, nr_dn, nd * 512), dtype=nl.uint32, buffer=nl.sbuf)
+            w_dn = w_dn32.view(fp8)
+        e4t = [nl.ndarray((P, max(nk, nd), 128), dtype=nl.uint32, buffer=nl.sbuf)
+               for _ in range(2 if e4m1 == 2 else 1)]
+        e4t2 = [nl.ndarray((P, max(nk, nd), 128), dtype=nl.uint32, buffer=nl.sbuf)
+                for _ in range(2 if e4m1 == 2 else 1)]
+    else:
+        w_up = nl.ndarray((P, nr_up, nk * Ih), dtype=fp8, buffer=nl.sbuf)
+        w_dn = (
+            w_up
+            if (nr_dn == nr_up and nd * HQ == nk * Ih)
+            else nl.ndarray((P, nr_dn, nd * HQ), dtype=fp8, buffer=nl.sbuf)
+        )
     y_sb = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
     o_sb = nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf)
     ss = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
@@ -159,6 +178,29 @@ def moe_ep_prefill(
             dge_mode=hw,
             engine=eng,
         )
+
+    def e4_load(t32, nslot, r, rows, src, off_rows, rstride_rows):
+        """Load packed rows into words [128, 512) of ring slot r and unpack in place in 8 bitwise ops."""
+        ps, base = nslot * rows * 512, r * rows * 512
+
+        def v(k):
+            return t32.ap(pattern=[[ps, P], [512, rows], [1, 128]], offset=base + k * 128)
+        wdma(t32.ap(pattern=[[ps, P], [512, rows], [1, 384]], offset=base + 128), src, off_rows * 384,
+             [[rstride_rows * 384, P], [384, rows], [1, 384]])
+        k2 = r % 2 if e4m1 == 2 else 0
+        tt, tt2 = e4t[k2][:, 0:rows, :], e4t2[k2][:, 0:rows, :]
+        ve = nisa.engine.gpsimd if (e4m1 == 2 and r % 2 == 1) else nisa.engine.vector
+        nisa.tensor_scalar(dst=v(0), data=v(1), op0=nl.bitwise_and, operand0=0xFCFCFCFC, engine=ve)
+        nisa.tensor_scalar(dst=tt, data=v(1), op0=nl.left_shift, operand0=6, op1=nl.bitwise_and,
+                           operand1=0xC0C0C0C0, engine=ve)
+        nisa.tensor_scalar(dst=v(1), data=v(2), op0=nl.bitwise_and, operand0=0xFCFCFCFC, engine=ve)
+        nisa.tensor_scalar(dst=tt2, data=v(2), op0=nl.left_shift, operand0=4, op1=nl.bitwise_and,
+                           operand1=0x30303030, engine=ve)
+        nisa.tensor_tensor(dst=tt, data1=tt, data2=tt2, op=nl.bitwise_or, engine=ve)
+        nisa.tensor_scalar(dst=v(2), data=v(3), op0=nl.bitwise_and, operand0=0xFCFCFCFC, engine=ve)
+        nisa.tensor_scalar(dst=tt2, data=v(3), op0=nl.left_shift, operand0=2, op1=nl.bitwise_and,
+                           operand1=0x0C0C0C0C, engine=ve)
+        nisa.tensor_tensor(dst=v(3), data1=tt, data2=tt2, op=nl.bitwise_or, engine=ve)
 
     def body(_):
         nisa.dma_copy(
@@ -250,7 +292,10 @@ def moe_ep_prefill(
             for gg in range(KB // nk):
                 r = ring["up"] % nr_up
                 ring["up"] += 1
-                wdma(w_up[:, r, :], upw, hh * H * Ih + gg * nk * Ih, [[KB * Ih, P], [1, nk * Ih]])
+                if e4m1:
+                    e4_load(w_up32, nr_up, r, nk, upw, (hh * H * Ih + gg * nk * Ih) // 2048, KB)
+                else:
+                    wdma(w_up[:, r, :], upw, hh * H * Ih + gg * nk * Ih, [[KB * Ih, P], [1, nk * Ih]])
                 for j in range(nk):
                     kb = gg * nk + j
                     for c in range(NCU):
@@ -288,12 +333,16 @@ def moe_ep_prefill(
                     for gg in range(IBh // nd):
                         r = ring["dn"] % nr_dn
                         ring["dn"] += 1
-                        wdma(
-                            w_dn[:, r, :],
-                            dnw,
-                            ((hp * NQ + q) * P) * IBh * HQ + gg * nd * HQ,
-                            [[IBh * HQ, P], [1, nd * HQ]],
-                        )
+                        if e4m1:
+                            e4_load(w_dn32, nr_dn, r, nd, dnw, (((hp * NQ + q) * P) * IBh * HQ + gg * nd * HQ) // 2048,
+                                    IBh)
+                        else:
+                            wdma(
+                                w_dn[:, r, :],
+                                dnw,
+                                ((hp * NQ + q) * P) * IBh * HQ + gg * nd * HQ,
+                                [[IBh * HQ, P], [1, nd * HQ]],
+                            )
                         for j in range(nd):
                             ib = hp * IBh + gg * nd + j
                             for c in range(HQ // CW):
@@ -307,7 +356,10 @@ def moe_ep_prefill(
                 for ib in range(NH * IBh):
                     r = ring["dn"] % nr_dn
                     ring["dn"] += 1
-                    wdma(w_dn[:, r, :], dnw, ib * P * H + q * HQ, [[H, P], [1, HQ]])
+                    if e4m1:
+                        e4_load(w_dn32, nr_dn, r, 1, dnw, (ib * P * H + q * HQ) // 2048, H // 2048)
+                    else:
+                        wdma(w_dn[:, r, :], dnw, ib * P * H + q * HQ, [[H, P], [1, HQ]])
                     for c in range(HQ // CW):
                         nisa.nc_matmul(
                             dst=ps_y[c],

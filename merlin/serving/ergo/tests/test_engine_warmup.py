@@ -438,4 +438,39 @@ def test_multi_pad_never_changes_single_sequence_launches():
     assert [NO.tq_floor(R) for R in NO.CP_ROWS] == [128, 128, 128, 512, 0, 0]
 
 
+@pytest.mark.parametrize("name,split", [("C32E4", 468), ("C32E4S", 2000)])
+def test_c32e4_profile_plan_builds_every_batch(name, split):
+    """efb0e25 / 420eb02: C32E4 (s468) and C32E4S (s2000) at 10,400 pages with pre-packed E4M1 shards cover every
+    SP step up to min(kv_capacity, max_context) and pass StripeMap.check_page on every planned batch."""
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine.layout import PRESETS
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.runner import SHARDS_FOR, _warmup_max_ctx
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    prof = S.get(name)
+    lay = PRESETS[prof.layout]
+    assert prof.global_pages == 10400 and SHARDS_FOR[lay.name] == "v1-c32-e4m1"
+    assert "ERGO_MOE_ONE_COPY=1" in prof.env
+    sm = StripeMap(lay.attn_dp, prof.global_pages - 1, 2, lay.kv_split_from // 128, lay.kv_split_rep_pages or None)
+    assert sm.R == 10399 - split
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options={"cp_fixed_pages": 2048, "moe_prefill": "nki2"})
+    for m in ("shape_key", "shape_parts", "warmup_ctx_cp", "warmup_ctx"):
+        setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
+    cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+    cap = WU.kv_capacity(ops)
+    assert cap == (2048 + split * 8) * 128 and not summ["capped"]
+    assert max(c["ctx"] for c in cases) <= min(cap, prof.max_context)
+    have = {repr(x) for c in cases for x in ops.shape_parts(c)}
+    miss = [cx for cx in range(8192, min(cap, prof.max_context) + 1, 4096)
+            if not {repr(x) for x in ops.shape_parts(WU.case("sp_prefill", 1, 1024, cx))} <= have]
+    assert not miss, miss[:5]
+    for c in cases:
+        for s_ in WU.make_batch(c, 1, 4, prof.global_pages, prof.local_pages, cp=8, smap=sm).seqs:
+            for j, G in enumerate(s_.gpages):
+                sm.check_page(j, G)
+
+
+
 

@@ -30,6 +30,8 @@ class StripeMap:
         else:
             j0 = 0 if j0 is None else j0
             R = (0 if j0 == 0 else P // 2) if R is None else R
+            if R < 0:  # negative count keeps |R| split pages per rank (replicated region scales with pool size)
+                R = P + R
             assert j0 % self.ns == 0, f"split start {j0} must be a multiple of {self.ns} pages"
             assert (j0 == 0) == (R == 0), "a replicated region iff the split starts later than page 0"
         assert 0 <= R <= P

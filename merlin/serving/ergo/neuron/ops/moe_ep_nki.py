@@ -45,7 +45,7 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
                   nr_up: int = NR_UP, dn_qb: bool = False, dn_run: int = HQ, nr_dn: int = NR_DN, dbg: int = 0,
                   scratch_out: bool = False, fp8_act: bool = False, wide_fin: bool = WIDE_FIN, dq: int = 0,
                   dpf: bool = False, x_pad: bool = True, wide_keep: bool = True, ctile: int = 1,
-                  ctc: bool = False, fp8_up: bool = False, xT_in=None):
+                  ctc: bool = False, fp8_up: bool = False, xT_in=None, e4m1: int | bool = False):
     """up_run / nr_up: bytes per partition of one up row-block DMA and the ring depth (EP: 8192 / 4 -> 8 KiB runs);
     dn_qb: `down` is in the q-blocked layout (`moe_layout.down_qblocked`), so one down DMA moves dn_run / HQ
     intermediate tiles of a pass with dn_run-byte runs per partition (EP: 8192), ring depth nr_dn.
@@ -67,7 +67,7 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
     assert x_pad or allrows
     W, Tb = item_dst.shape
     E_L = up.shape[0]
-    I = up.shape[1] // H
+    I = (up.shape[1] * 2048 // 384 if e4m1 else up.shape[1]) // H  # (e4m1: 384 packed words per 2048-byte row)
     RC = row_tok.shape[0]
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     p = nl.program_id(0) if nl.program_ndim() else 0
@@ -85,10 +85,17 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
     assert T <= P and Tb <= P and W % G == 0 and KB % nk == 0, (T, RC, Tb, W, G)
     assert RC <= P or (finish and allrows and RC % P == 0 and RC <= 4 * P), (RC, finish, allrows)
     assert H % HQ == 0 and Ih % 32 == 0 and (Ih <= P or Ih % P == 0) and NCU <= 4 and Hp % CW == 0, (H, I)
-    assert tuple(down.shape) == (E_L, I * H) and tuple(up_s2t.shape) == (E_L, nprog * P * IBh)
+    assert (tuple(down.shape) == (E_L, I * H * 384 // 2048 if e4m1 else I * H)
+            and tuple(up_s2t.shape) == (E_L, nprog * P * IBh))
     fp8, bf16, f32 = nl.float8_e4m3, nl.bfloat16, nl.float32
-    upw = up if up.dtype == fp8 else up.view(fp8)
-    dnw = down if down.dtype == fp8 else down.view(fp8)
+    # e4m1 (6-bit packed int32 rows via moe_e4m1.e4m1_weight: every 2048-byte row -> 384 words);
+    # rings stay FP8 (viewed from uint32 tiles). View as uint32 so DMA reinterprets rather than converting.
+    if e4m1:
+        upw = up if up.dtype == nl.uint32 else up.view(nl.uint32)
+        dnw = down if down.dtype == nl.uint32 else down.view(nl.uint32)
+    else:
+        upw = up if up.dtype == fp8 else up.view(fp8)
+        dnw = down if down.dtype == fp8 else down.view(fp8)
     hw = nisa.dge_mode.hwdge
     # weight DMA trigger queues. dq 0: SP + ACT alternating; ACT's stream also evacuates PSUM (relu, scales), so its
     # triggers wait behind work that waits on TensorE - DMA and PE serialize (j297: per item ~ DMA side + PE side).
@@ -187,7 +194,13 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
     # for them); the up weights stream through the ring on the Sync queue
     dn_early = Ih <= dn_early_max_ih
     # fp8_act: [P, slot, K block, Ih] (two K blocks of one slot form a double_row moving operand)
-    w_up = nl.ndarray((P, nr_up, nk, Ih) if fu else (P, nr_up, nk * Ih), dtype=fp8, buffer=nl.sbuf)
+    if e4m1:
+        assert (not fu and not use_ws1 and usplit == 1 and Ih == 2048 and HQ == 2048 and allrows
+                and dn_qb), ("e4m1: the served W-moving 1PASS form only", fu, use_ws1, usplit, Ih, HQ, dn_qb)
+        w_up32 = nl.ndarray((P, nr_up, nk * (Ih // 4)), dtype=nl.uint32, buffer=nl.sbuf)
+        w_up = w_up32.view(fp8)
+    else:
+        w_up = nl.ndarray((P, nr_up, nk, Ih) if fu else (P, nr_up, nk * Ih), dtype=fp8, buffer=nl.sbuf)
     upat = [[KB * Ih, P], [Ih, nk], [1, Ih]] if fu else [[KB * Ih, P], [1, nk * Ih]]
     wup_slot = (lambda r: w_up[:, r, :, :]) if fu else (lambda r: w_up[:, r, :])  # noqa: E731
     if dn_early:
@@ -195,7 +208,12 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
     elif dn_qb:
         nd = max(1, min(IBh, dn_run // HQ))  # intermediate tiles per down DMA
         assert Ih % P == 0 and IBh % nd == 0, (Ih, nd)
-        w_dn = nl.ndarray((P, nr_dn, nd, HQ) if fa else (P, nr_dn, nd * HQ), dtype=fp8, buffer=nl.sbuf)
+        if e4m1:
+            assert not fa, "e4m1 with fp8_act"
+            w_dn32 = nl.ndarray((P, nr_dn, nd * (HQ // 4)), dtype=nl.uint32, buffer=nl.sbuf)
+            w_dn = w_dn32.view(fp8)
+        else:
+            w_dn = nl.ndarray((P, nr_dn, nd, HQ) if fa else (P, nr_dn, nd * HQ), dtype=fp8, buffer=nl.sbuf)
     else:
         w_dn = nl.ndarray((P, NR_DN, HQ), dtype=fp8, buffer=nl.sbuf)
     Ts = Tb + Tb % 2
@@ -240,6 +258,40 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
             return
         nisa.dma_copy(dst=dst, src=src_flat.ap(pattern=pattern, offset=offset, scalar_offset=e, indirect_dim=0),
                       dge_mode=hw, engine=eng)
+
+    if e4m1:
+        WR = 512  # uint32 words of one unpacked 2048-byte row
+        PW = 384  # packed words of one row
+        # Per-engine unpack temps (e4m1 == 2 splits even/odd slots across VectorE and GpSimd).
+        e4t = [nl.ndarray((P, max(nk, nd if dn_qb else 1), 128), dtype=nl.uint32, buffer=nl.sbuf)
+               for _ in range(2 if e4m1 == 2 else 1)]
+        e4t2 = [nl.ndarray((P, max(nk, nd if dn_qb else 1), 128), dtype=nl.uint32, buffer=nl.sbuf)
+                for _ in range(2 if e4m1 == 2 else 1)]
+
+    def e4_load(t32, nslot, r, rows, src, off_rows, rstride_rows, e):
+        """Load packed rows into words [128, 512) of ring slot r and unpack in place in 8 bitwise ops:
+        c0..c2 = w0..w2 & 0xFCFCFCFC, c3 = (w0 << 6 & 0xC0..) | (w1 << 4 & 0x30..) | (w2 << 2 & 0x0C..)."""
+        ps = nslot * rows * WR
+        base = r * rows * WR
+
+        def v(k):
+            return t32.ap(pattern=[[ps, P], [WR, rows], [1, 128]], offset=base + k * 128)
+        dst = t32.ap(pattern=[[ps, P], [WR, rows], [1, PW]], offset=base + 128)
+        wdma(dst, src, off_rows * PW, [[rstride_rows * PW, P], [PW, rows], [1, PW]], e)
+        k2 = r % 2 if e4m1 == 2 else 0
+        tt, tt2 = e4t[k2][:, 0:rows, :], e4t2[k2][:, 0:rows, :]
+        ve = nisa.engine.gpsimd if (e4m1 == 2 and r % 2 == 1) else nisa.engine.vector
+        nisa.tensor_scalar(dst=v(0), data=v(1), op0=nl.bitwise_and, operand0=0xFCFCFCFC, engine=ve)
+        nisa.tensor_scalar(dst=tt, data=v(1), op0=nl.left_shift, operand0=6, op1=nl.bitwise_and,
+                           operand1=0xC0C0C0C0, engine=ve)
+        nisa.tensor_scalar(dst=v(1), data=v(2), op0=nl.bitwise_and, operand0=0xFCFCFCFC, engine=ve)
+        nisa.tensor_scalar(dst=tt2, data=v(2), op0=nl.left_shift, operand0=4, op1=nl.bitwise_and,
+                           operand1=0x30303030, engine=ve)
+        nisa.tensor_tensor(dst=tt, data1=tt, data2=tt2, op=nl.bitwise_or, engine=ve)
+        nisa.tensor_scalar(dst=v(2), data=v(3), op0=nl.bitwise_and, operand0=0xFCFCFCFC, engine=ve)
+        nisa.tensor_scalar(dst=tt2, data=v(3), op0=nl.left_shift, operand0=2, op1=nl.bitwise_and,
+                           operand1=0x0C0C0C0C, engine=ve)
+        nisa.tensor_tensor(dst=v(3), data1=tt, data2=tt2, op=nl.bitwise_or, engine=ve)
 
     def item(g):
         b = g % NB
@@ -337,7 +389,10 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
                                                              offset=p * H * Ih + gg * nk * Ih, scalar_offset=e,
                                                              indirect_dim=0), dge_mode=hw, engine=nisa.engine.sync)
             elif not (pfm and gg < NPF):  # the first NPF blocks were prefetched by the previous item / prologue
-                wdma(wup_slot(r), upw, p * H * Ih + gg * nk * Ih, upat, e)
+                if e4m1:
+                    e4_load(w_up32, nr_up, r, nk, upw, (p * H * Ih + gg * nk * Ih) // 2048, KB, e)
+                else:
+                    wdma(wup_slot(r), upw, p * H * Ih + gg * nk * Ih, upat, e)
             if dpf_on and gg == KB // nk - 1:  # right behind the last up block: the down ring's first pass
                 for k_ in range(NDPF):
                     _dn_load(0, k_ * nd, e)
@@ -385,7 +440,9 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
                 nisa.activation(dst=hr[b][:, c * CW:c * CW + cw], op=nl.relu, data=ps_u[c], scale=sx)
             else:
                 nisa.activation(dst=hr[b][:, c * CW:c * CW + cw], op=nl.relu, data=ps_u[c])
-        nisa.tensor_tensor(dst=hb[b], data1=hr[b], data2=hr[b], op=nl.multiply, engine=nisa.engine.vector)
+        # Under e4m1, offload relu^2 square to GpSimd so VectorE stays dedicated to unpacking.
+        nisa.tensor_tensor(dst=hb[b], data1=hr[b], data2=hr[b], op=nl.multiply,
+                           engine=nisa.engine.gpsimd if e4m1 else nisa.engine.vector)
         _h_transposes(b, 0, IBh)
         if fa:
             _h_quant(b)
@@ -424,6 +481,8 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
         r = (ib // nd) % nr_dn
         if fa:
             wdma(w_dn[:, r, :, :], dnw, ((p * NQ + q) * P) * IBh * HQ + ib * HQ, [[IBh * HQ, P], [HQ, nd], [1, HQ]], e)
+        elif e4m1:
+            e4_load(w_dn32, nr_dn, r, nd, dnw, (((p * NQ + q) * P) * IBh * HQ + ib * HQ) // 2048, IBh, e)
         else:
             wdma(w_dn[:, r, :], dnw, ((p * NQ + q) * P) * IBh * HQ + ib * HQ, [[IBh * HQ, P], [1, nd * HQ]], e)
 
@@ -486,9 +545,9 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
                     nisa.tensor_copy(dst=yv, src=ps_y[c][0:Tb, :])
                     for q_ in range(1, CT):
                         nisa.tensor_tensor(dst=yv, data1=yv, data2=ps_y[c][q_ * CD:q_ * CD + Tb, :], op=nl.add)
-                else:
+                else:  # Under e4m1, keep PSUM drains on ScalarE so VectorE stays free for unpacking.
                     nisa.tensor_copy(dst=ys[:, c * CW:(c + 1) * CW], src=ps_y[c],
-                                     engine=nisa.engine.vector if c % 2 == 0 else nisa.engine.scalar)
+                                     engine=nisa.engine.vector if (c % 2 == 0 and not e4m1) else nisa.engine.scalar)
             # scatter the item's rows into the compact plane (pads -> the dump row RC)
             nisa.dma_copy(dst=ycp.ap(pattern=[[H, Tb], [1, HQ]], offset=q * HQ, vector_offset=dst_i[b],
                                      indirect_dim=0), src=ys)
@@ -509,7 +568,10 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
 
     def _load_up_first(e_tile):
         for gg in range(NPF):
-            wdma(wup_slot(gg % nr_up), upw, p * H * Ih + gg * nk * Ih, upat, e_tile)
+            if e4m1:
+                e4_load(w_up32, nr_up, gg % nr_up, nk, upw, (p * H * Ih + gg * nk * Ih) // 2048, KB, e_tile)
+            else:
+                wdma(wup_slot(gg % nr_up), upw, p * H * Ih + gg * nk * Ih, upat, e_tile)
 
     if pfm:
         assert item_e.shape[0] >= W + 1, ("prefetch needs item_e [W+1, 1]", item_e.shape, W)

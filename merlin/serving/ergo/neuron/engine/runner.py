@@ -241,6 +241,8 @@ SHARDS_FOR = {
     "v1cpsg-c32": "v1-c32",
     "v1cpsg-c32-t": "v1-c32",
     "v1cpsg8-c32": "v1-c32",
+    "v1cpsg8-c32-e4m1": "v1-c32-e4m1",
+    "v1cpsg8-c32-e4m1-s2000": "v1-c32-e4m1",
     "v1cpsg8-c32-g64k": "v1-c32",
     "v1cpsg8-c32-t": "v1-c32",
 }

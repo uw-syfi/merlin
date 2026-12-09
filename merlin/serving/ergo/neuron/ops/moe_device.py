@@ -11,7 +11,7 @@ import os
 
 import torch
 
-from . import moe, moe_layout
+from . import moe, moe_e4m1, moe_layout
 
 _K: dict = {}
 
@@ -51,12 +51,31 @@ def build_kernels() -> None:
         _kern(n)
 
 
-def ep_layer_weights(up, up_scale, down, down_scale, expert_norm, gate, bias, local_experts) -> dict:
-    """Canonical per-layer arrays -> this rank's kernel-layout tensors (CPU; move with .to(device))."""
-    u, us, d, dsc = moe_layout.ep_shard(up, up_scale, down, down_scale, local_experts)
-    lr = u.shape[2] // 2 >= 1024  # whole experts: long-run DMA layouts
-    ka = moe_layout.kernel_args(u, us, d, dsc, nprog=2, qblocked=lr)
-    return dict(
+def ep_layer_weights(
+    up, up_scale, down, down_scale, expert_norm, gate, bias, local_experts, e4m1_packed=None,
+) -> dict:
+    """Canonical per-layer arrays -> this rank's kernel-layout tensors (CPU; move with .to(device)).
+
+    When `e4m1_packed=(up_p, down_p, n_rounded)` is provided (pre-packed E4M1 int32 copies from
+    `tools/pack_e4m1.py`), `up` and `down` may be None and shapes are taken from the scales.
+    """
+    if e4m1_packed is not None:
+        idx = torch.as_tensor(local_experts, dtype=torch.long)
+        us, dsc = up_scale[idx], down_scale[idx]
+        (E_L, I), H = us.shape, dsc.shape[1]
+        up_p, dn_p, _ = e4m1_packed
+        n = I * H // moe_e4m1.ROW * moe_e4m1.PWPR
+        assert up_p.dtype == dn_p.dtype == torch.int32 and tuple(up_p.shape) == tuple(dn_p.shape) == (E_L, n), (
+            up_p.dtype, tuple(up_p.shape), tuple(dn_p.shape), (E_L, n),
+        )
+        assert I // 2 == moe_e4m1.ROW and H % moe_e4m1.ROW == 0, ("E4M1 requires long-run Ih == 2048", I, H)
+        lr = True
+        ka = dict(up=up_p.contiguous(), up_s2t=moe_layout.up_s2t(us, 2), down=dn_p.contiguous())
+    else:
+        u, us, d, dsc = moe_layout.ep_shard(up, up_scale, down, down_scale, local_experts)
+        lr = u.shape[2] // 2 >= 1024  # whole experts: long-run DMA layouts
+        ka = moe_layout.kernel_args(u, us, d, dsc, nprog=2, qblocked=lr)
+    out = dict(
         up=ka["up"],
         up_s2t=ka["up_s2t"],
         down=ka["down"],
@@ -68,6 +87,13 @@ def ep_layer_weights(up, up_scale, down, down_scale, expert_norm, gate, bias, lo
         local=torch.as_tensor(local_experts, dtype=torch.int64),
         lr=lr,
     )
+    if e4m1_packed is not None:
+        out["e4m1"], out["e4m1_rounded"] = True, int(e4m1_packed[2])
+    elif moe_e4m1.ENABLED and lr and us.shape[1] // 2 == moe_e4m1.ROW:
+        out["up"], _, nu = moe_e4m1.e4m1_weight(out["up"])
+        out["down"], _, nd = moe_e4m1.e4m1_weight(out["down"])
+        out["e4m1"], out["e4m1_rounded"] = True, nu + nd
+    return out
 
 
 def route(x, L: dict):
@@ -115,6 +141,7 @@ def moe_decode_ep(x_all, w, ids, L: dict, tables: str = "torch", one_pass: bool 
         tables = "torch"
     tb = decode_tables(ids, w, L["local"].to(ids.device), RC, L.get("local_rep"), tables)
     kw = dict(up_run=8192, nr_up=4, dn_qb=True, dn_run=8192, nr_dn=4) if L.get("lr") else {}
+    kw.update(moe_e4m1.kw(L))
     if ctile > 1 and L.get("lr") and T <= 128 // ctile:
         kw["ctile"] = ctile
     if one_pass:

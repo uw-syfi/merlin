@@ -577,14 +577,30 @@ class NeuronOps:
                 Ld["gate"] = to(torch.zeros(1, dtype=torch.bfloat16)) if one_copy else to(synth.full(p + "gate"))
                 Ld["sh_up_T"] = to(synth.rows(p + "shared_up_T", dsh * Fs, (dsh + 1) * Fs))
                 Ld["sh_down"] = to(synth.rows(p + "shared_down", dsh * Fs, (dsh + 1) * Fs))
-                ex = [synth.expert(i, e) for e in range(self.e0, self.e0 + self.e_per)]
-                if one_copy:  # kernel layout built on the host at load: the torch copy never reaches the device
+                pk = synth.expert_e4m1(i) if layout.moe_tp == 1 and hasattr(synth, "expert_e4m1") else None
+                ex = [synth.expert(i, e) for e in range(self.e0, self.e0 + self.e_per)] if pk is None else None
+                if pk is not None and not one_copy:
+                    raise ValueError(
+                        f"layer {i}: pre-packed E4M1 shards require ERGO_MOE_ONE_COPY=1 "
+                        "(the packed kernel copy is the only expert copy; torch MoE cannot read it)"
+                    )
+                if one_copy and pk is not None:  # pre-packed E4M1 shards (tools/pack_e4m1.py)
+                    from merlin.serving.ergo.neuron.ops import moe_device as MD
+                    sc = [synth.expert_scales(i, e) for e in range(self.e0, self.e0 + self.e_per)]
+                    Lk = MD.ep_layer_weights(None, torch.stack([x[0] for x in sc]), None, torch.stack([x[1] for x in sc]),
+                                             en[self.e0:self.e0 + self.e_per].float(),
+                                             synth.full(p + "gate").to(torch.bfloat16), nh["router_bias"].float(),
+                                             list(range(self.e_per)), e4m1_packed=pk)
+                elif one_copy:  # kernel layout built on the host at load: the torch copy never reaches the device
                     from merlin.serving.ergo.neuron.ops import moe_device as MD
                     Lk = MD.ep_layer_weights(torch.stack([x[0] for x in ex]), torch.stack([x[1] for x in ex]),
                                              torch.stack([x[2] for x in ex]), torch.stack([x[3] for x in ex]),
                                              en[self.e0:self.e0 + self.e_per].float(),
                                              synth.full(p + "gate").to(torch.bfloat16), nh["router_bias"].float(),
                                              list(range(self.e_per)))
+                if one_copy:
+                    if Lk.get("e4m1"):
+                        self._e4m1_rounded = getattr(self, "_e4m1_rounded", 0) + Lk["e4m1_rounded"]
                     Lk["local"] = torch.arange(self.e0, self.e0 + self.e_per, dtype=torch.int64)
                     Lk["local_rep"] = Lk["local"].float().view(1, -1).repeat(128, 1).contiguous()
                     self.__dict__.setdefault("_nki_L_load", {})[i] = {

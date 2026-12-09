@@ -79,6 +79,22 @@ def fp8_dir_of(shard_dir: str) -> str:
     return os.path.normpath(os.path.join(shard_dir, m.get("fp8_dir", FP8_DIR_DEFAULT)))
 
 
+def e4m1_dir_of(shard_dir: str) -> str | None:
+    """Pre-packed E4M1 expert dir of a shard dir (`tools/pack_e4m1.py`: `shards.json["e4m1"]`), else None."""
+    import json
+
+    p = os.path.join(shard_dir, "shards.json")
+    if not os.path.exists(p):
+        return None
+    e = json.load(open(p)).get("e4m1")
+    return os.path.join(shard_dir, e["dir"]) if e else None
+
+
+def _no_expert_bytes(pred):
+    """`load_rank(names=...)` predicate filtering out canonical FP8 expert bytes (pre-packed E4M1 replaces them)."""
+    return lambda n: pred(n) and not (n.startswith("L") and (n.endswith(".moe.up") or n.endswith(".moe.down")))
+
+
 # ------------------------------------------------------------------------------------------------ prepare hooks
 def prepare_moe_kernel(layer: int, grp: dict, keep_canonical: bool = False) -> dict:
     """load_rank(prepare=...) hook: the MoE kernels' layouts on the CPU, per layer, delegated to the MoE owner's
@@ -113,13 +129,17 @@ def chain(*hooks):
 
 
 # ------------------------------------------------------------------------------------------------ loading
-def load_shards(shard_dir: str, rank: int, layers=None, device=None, prepare=None, readers: int = 4, log=None):
+def load_shards(shard_dir: str, rank: int, layers=None, device=None, prepare=None, readers: int = 4, log=None,
+                skip_experts: bool = False):
     """{rank-local name: tensor} of `layers` (default all) + the head, through `ergo.weights.shard.load_rank`
-    (mmap page cache -> pooled buffers -> device). Returns (tensors, LoadStats)."""
+    (mmap page cache -> pooled buffers -> device). Returns (tensors, LoadStats). `skip_experts`: skip canonical
+    FP8 expert bytes when pre-packed E4M1 copies replace them."""
     from merlin.serving.ergo.weights.shard import LoadStats, load_rank
 
     st = LoadStats()
     names = None if layers is None else names_pred(layers)
+    if skip_experts:
+        names = _no_expert_bytes(names or (lambda n: True))
     w = load_rank(shard_dir, rank, device=device, names=names, prepare=prepare, readers=readers, stats=st)
     if log:
         d = st.to_dict()
@@ -141,8 +161,10 @@ class ShardWeights:
     full(name), norms(i), expert(i, e), final_norm(). Only the row ranges this rank owns are served (asserted).
     Tensors are kept on the CPU (truncated models; the v0 ops copy them to the device and `release()` drops them)."""
 
+    e4m1: str | None = None
+
     def __init__(self, cfg, layout, rank: int, shard_dir: str, layers=None, fp8_dir: str | None = None, log=None,
-                 readers: int = 8, subset: bool = False, emb=None):
+                 readers: int = 8, subset: bool = False, emb=None, e4m1: str | None = None):
         from merlin.serving.ergo.weights.shard import HostEmbedding
 
         self.cfg, self.layout, self.rank = cfg, layout, rank
@@ -154,7 +176,9 @@ class ShardWeights:
         self.layers = list(range(cfg.num_hidden_layers)) if layers is None else list(layers)
         if not subset:
             assert self.layers == list(range(len(self.layers))), "v0 ops number layers 0..L-1: load a prefix"
-        self.w, self.stats = load_shards(shard_dir, rank, self.layers, device=None, readers=readers, log=log)
+        self.e4m1 = e4m1
+        self.w, self.stats = load_shards(shard_dir, rank, self.layers, device=None, readers=readers, log=log,
+                                         skip_experts=bool(e4m1))
         self.emb_table = emb if emb is not None else HostEmbedding(fp8_dir or fp8_dir_of(shard_dir)).table
         c = cfg
         self.D, self.Hq, self.Hkv, self.H = c.head_dim, c.num_attention_heads, c.num_key_value_heads, c.hidden_size
@@ -250,7 +274,21 @@ class ShardWeights:
     def final_norm(self) -> torch.Tensor:
         return self._rec("norm", self.w["head.norm"])
 
+    def expert_scales(self, layer: int, e: int) -> tuple:
+        """(up_scale, down_scale) of expert e (pre-packed E4M1 path: no canonical FP8 expert bytes loaded)."""
+        j = e - self.e0
+        if not 0 <= j < self.e_per:
+            raise ValueError(f"rank {self.rank} holds experts [{self.e0}, {self.e0 + self.e_per}), asked {e}")
+        L = f"L{layer}.moe."
+        return self.w[L + "up_scale"][j], self.w[L + "down_scale"][j]
+
+    def expert_e4m1(self, layer: int):
+        """Pre-packed E4M1 experts of `layer`: (up_p, down_p, n_rounded) int32, or None without a packed dir."""
+        return e4m1_layer(self.e4m1, self.rank, layer) if self.e4m1 else None
+
     def expert(self, layer: int, e: int) -> tuple:
+        if self.e4m1:
+            raise RuntimeError(f"rank {self.rank}: pre-packed E4M1 shards hold no FP8 expert bytes (use expert_e4m1)")
         j = e - self.e0
         if not 0 <= j < self.e_per:
             raise ValueError(f"rank {self.rank} holds experts [{self.e0}, {self.e0 + self.e_per}), asked {e}")
@@ -267,9 +305,11 @@ class ChunkedShardWeights:
     and copy to the device): host memory per rank stays ~chunk layers instead of the whole model (64 ranks x 18 GB of
     CPU copies would not fit next to the page cache). Head / embedding names come from a head-only load."""
 
-    def __init__(self, cfg, layout, rank: int, shard_dir: str, chunk: int = 4, log=None, readers: int = 8):
+    def __init__(self, cfg, layout, rank: int, shard_dir: str, chunk: int = 4, log=None, readers: int = 8,
+                 e4m1: str | None = None):
         self.cfg, self.layout, self.rank, self.dir, self.chunk, self.log, self.readers = (cfg, layout, rank, shard_dir,
                                                                                          chunk, log, readers)
+        self.e4m1 = e4m1
         self.head = ShardWeights(cfg, layout, rank, shard_dir, [], log=log, readers=readers, subset=True)
         self.cur, self.cur_layers = None, ()
         self.served = self.head.served
@@ -283,7 +323,7 @@ class ChunkedShardWeights:
             c0 = (i // self.chunk) * self.chunk
             lay = list(range(c0, min(c0 + self.chunk, self.cfg.num_hidden_layers)))
             self.cur = ShardWeights(self.cfg, self.layout, self.rank, self.dir, lay, log=self.log,
-                                    readers=self.readers, subset=True, emb=self.head.emb_table)
+                                    readers=self.readers, subset=True, emb=self.head.emb_table, e4m1=self.e4m1)
             self.cur_layers = tuple(lay)
         return self.cur
 
@@ -301,6 +341,12 @@ class ChunkedShardWeights:
     def expert(self, layer, e):
         return self._for_layer(layer).expert(layer, e)
 
+    def expert_scales(self, layer, e):
+        return self._for_layer(layer).expert_scales(layer, e)
+
+    def expert_e4m1(self, layer):
+        return e4m1_layer(self.e4m1, self.rank, layer) if self.e4m1 else None
+
     def final_norm(self):
         return self.head.final_norm()
 
@@ -309,6 +355,16 @@ class ChunkedShardWeights:
             self.served.update(self.cur.served)
             self.cur.release()
         self.head.release()
+
+
+def e4m1_layer(e4m1_dir: str, rank: int, layer: int):
+    """(up_p, down_p, n_rounded) of one layer from `<e4m1_dir>/rank{rank:02d}.safetensors` (`tools/pack_e4m1.py`)."""
+    import json
+    from safetensors import safe_open
+
+    with safe_open(os.path.join(e4m1_dir, f"rank{rank:02d}.safetensors"), "pt") as f:
+        n = json.loads(f.metadata()["rounded"]).get(str(layer), 0)
+        return f.get_tensor(f"L{layer}.moek.up"), f.get_tensor(f"L{layer}.moek.down"), int(n)
 
 
 def tensor_digest(t: torch.Tensor) -> str:
@@ -465,9 +521,14 @@ def rank_weights(spec: str, layout, rank: int, log=None):
     base = ErgoConfig.from_model_dir(cfg_dir)
     cfg = replace(base, num_hidden_layers=len(s["layers"]))
     t0 = time.time()
+    e4 = e4m1_dir_of(s["dir"])
+    if rank == 0:
+        import logging
+        logging.getLogger("ergo.service").warning("weights: shard dir %s (layers %d, E4M1 packed experts: %s)",
+                                                  os.path.realpath(s["dir"]), len(s["layers"]), e4 or "no")
     if len(s["layers"]) > 8 and s["layers"] == list(range(len(s["layers"]))):  # big prefixes: chunked loading
-        sw = ChunkedShardWeights(cfg, layout, rank, s["dir"], log=log)
+        sw = ChunkedShardWeights(cfg, layout, rank, s["dir"], log=log, e4m1=e4)
     else:
-        sw = ShardWeights(cfg, layout, rank, s["dir"], s["layers"], log=log)
+        sw = ShardWeights(cfg, layout, rank, s["dir"], s["layers"], log=log, e4m1=e4)
     return cfg, sw, dict(kind="shards", dir=s["dir"], layers=s["layers"], load_s=time.time() - t0,
                          load=sw.stats.to_dict())

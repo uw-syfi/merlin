@@ -124,6 +124,14 @@ PROFILES: dict[str, Profile] = {
                       "ERGO_GATE_PRE=1;ERGO_PIPELINE=1;ERGO_DSPARK_WINDOW=32768;ERGO_DSPARK_AHEAD=1"),
 }
 
+# Explicit FP8 C32 fallback name plus pre-packed 6-bit E4M1 profiles (-3.94 GiB/core -> 10,400 global pages/rank;
+# verified j1025 prefill x1.010, j1026 decode x1.034 / MoE x0.992, j1027/j1030 fr + needles PASS).
+# C32E4 uses 468 split pages/rank; C32E4S uses 2,000 split pages/rank (8,399 rep + 2,000 split = 6.35M global KV tok).
+PROFILES["C32F8"] = replace(PROFILES["C32"], name="C32F8")
+PROFILES["C32E4"] = replace(PROFILES["C32"], name="C32E4", layout="v1cpsg8-c32-e4m1",
+                            global_pages=10400, dspark_batch_global_pages=10400)
+PROFILES["C32E4S"] = replace(PROFILES["C32E4"], name="C32E4S", layout="v1cpsg8-c32-e4m1-s2000")
+
 
 def get(name: str) -> Profile:
     """A profile by name; env ERGO_PROFILE_OVERRIDES="key=value,..." overrides fields (tests, experiments)."""

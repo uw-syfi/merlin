@@ -149,3 +149,18 @@ def test_real_shards_rank3_against_checkpoint():
     u, us, d, ds = sw.expert(1, e)
     assert torch.equal(u.view(torch.uint8), ck.get("layers.1.feed_forward.up_proj_fp8")[e].view(torch.uint8))
     assert torch.equal(ds, ck.get("layers.1.feed_forward.down_proj_fp8_scale")[e])
+
+
+def test_e4m1_dir_of_and_no_expert_bytes_filter(tmp_path):
+    """efb0e25: e4m1_dir_of reads shards.json['e4m1'] and _no_expert_bytes strips only L{i}.moe.up / down."""
+    import json
+
+    assert W.e4m1_dir_of(str(tmp_path)) is None
+    (tmp_path / "shards.json").write_text(json.dumps({"layout": {}}))
+    assert W.e4m1_dir_of(str(tmp_path)) is None
+    (tmp_path / "shards.json").write_text(json.dumps({"layout": {}, "e4m1": {"dir": "e4m1"}}))
+    assert W.e4m1_dir_of(str(tmp_path)) == os.path.join(str(tmp_path), "e4m1")
+    pred = W._no_expert_bytes(lambda n: True)
+    assert not pred("L1.moe.up") and not pred("L63.moe.down")
+    assert pred("L1.moe.up_scale") and pred("L1.moe.down_scale") and pred("L0.dense.up") and pred("head.lm")
+

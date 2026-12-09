@@ -226,6 +226,17 @@ PRESETS: dict[str, LayoutConfig] = {
                                 dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True, kv_split_from=262144,
                                 kv_split_rep_pages=3131, global_kv_dtype="fp8",
                                 notes="CP4 + gated KV split at 256k with FP8 (E4M3) global KV"),
+    # Pre-packed 6-bit E4M1 expert shards (-3.94 GiB/core; verified j1025/j1026/j1027/j1030):
+    # s468 keeps 468 split pages/rank (741k cap); s2000 keeps 2,000 split pages/rank (8,399 rep + 2,000 split @ 10,400).
+    "v1cpsg8-c32-e4m1": LayoutConfig(name="v1cpsg8-c32-e4m1", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64,
+                                     moe_tp=1, dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True,
+                                     kv_split_from=262144, kv_split_rep_pages=-468, global_kv_dtype="fp8",
+                                     notes="CP4 + gated KV split (468 split pages/rank) on pre-packed E4M1 expert shards"),
+    "v1cpsg8-c32-e4m1-s2000": LayoutConfig(name="v1cpsg8-c32-e4m1-s2000", replicas=1, attn_tp=16, attn_cp=1,
+                                           attn_dp=4, moe_ep=64, moe_tp=1, dense_tp=64, lm_tp=64,
+                                           global_cp_over_dp=True, kv_split=True, kv_split_from=262144,
+                                           kv_split_rep_pages=-2000, global_kv_dtype="fp8",
+                                           notes="CP4 + gated KV split (2,000 split pages/rank) on pre-packed E4M1 shards"),
     "v1cpsg8-c32-g64k": LayoutConfig(name="v1cpsg8-c32-g64k", replicas=1, attn_tp=16, attn_cp=1, attn_dp=4, moe_ep=64,
                                      moe_tp=1, dense_tp=64, lm_tp=64, global_cp_over_dp=True, kv_split=True,
                                      kv_split_from=65536, kv_split_rep_pages=2048, global_kv_dtype="fp8",
