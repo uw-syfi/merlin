@@ -595,7 +595,7 @@ def test_union_t_codes_and_cases():
     assert selftest.describe(111) is None
     others = [selftest.exit_code(t, k) for t in selftest.ALL_TESTS + selftest.DET_TESTS + selftest.PIPE_DET_TESTS
               + selftest.PAIR_TESTS + selftest.SPEC_DET_TESTS + selftest.ARENA_TESTS + selftest.REUSE_TESTS
-              + selftest.MHC_PF_TESTS + selftest.T512_TESTS + getattr(selftest, "L64_TESTS", ()) for k in selftest.KINDS]
+              + selftest.MHC_PF_TESTS + selftest.T512_TESTS + selftest.L64_TESTS for k in selftest.KINDS]
     assert not set(codes) & set(others + [selftest.SETUP_CODE]) and not set(codes) & set(worker.EXIT_CODES.values())
     assert not set(codes) & {frontend.EXIT_OK, frontend.EXIT_ARGS, frontend.EXIT_RANK_DIED, frontend.EXIT_WARMUP_FAILED,
                              frontend.EXIT_WARMUP_STALLED, frontend.EXIT_STARTUP}
@@ -669,3 +669,29 @@ def test_watchdog_scale_per_test(monkeypatch):
     assert code is None and len(out) == 4
     assert armed == [("dsa_t512_union", 200.0), ("dsa_union_t", 100.0)], armed
     assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0, "head_world": 2.0}
+
+
+def test_l64_codes():
+    """The latency decode layout's tests (decode_layout "l64": C1 / C2 / C4; glm5-trn2's 75-89) take 93-107, after
+    selftest_mhc_prefill's 90-92: distinct from every other self-test code (dsa_t512_union's 87-89 and dsa_union_t's
+    108-110 included) and from the worker's / frontend's exit codes."""
+    from merlin.serving.glm5_flash.service import frontend, selftest, worker
+
+    assert selftest.L64_TESTS == ("l64_moe", "l64_kda", "l64_rows", "l64_ar", "l64_mhc") and selftest.L64_CODE_BASE == 93
+    l64 = [selftest.exit_code(t, k) for t in selftest.L64_TESTS for k in selftest.KINDS]
+    assert l64 == list(range(93, 108))
+    assert [selftest.describe(c) for c in l64] == [f"selftest {t} {k}" for t in selftest.L64_TESTS for k in selftest.KINDS]
+    assert selftest.describe(111) is None
+    assert [selftest.describe(c) for c in (87, 88, 89)] == [f"selftest dsa_t512_union {k}" for k in selftest.KINDS]
+    assert [selftest.describe(c) for c in (108, 109, 110)] == [f"selftest dsa_union_t {k}" for k in selftest.KINDS]
+    assert [selftest.describe(c) for c in (90, 91, 92)] == [f"selftest mhc_prefill_vs_torch {k}" for k in selftest.KINDS]
+    others = [selftest.exit_code(t, k) for t in selftest.ALL_TESTS + selftest.DET_TESTS + selftest.PIPE_DET_TESTS
+              + selftest.PAIR_TESTS + selftest.SPEC_DET_TESTS + selftest.ARENA_TESTS + selftest.REUSE_TESTS
+              + selftest.MHC_PF_TESTS + selftest.T512_TESTS + selftest.UNION_T_TESTS for k in selftest.KINDS]
+    others += [selftest.SETUP_CODE]
+    assert sorted(others) == list(range(20, 93)) + [108, 109, 110] and not set(l64) & set(others)
+    assert not set(l64) & set(worker.EXIT_CODES.values())
+    assert not set(l64) & {frontend.EXIT_OK, frontend.EXIT_ARGS, frontend.EXIT_RANK_DIED, frontend.EXIT_WARMUP_FAILED,
+                           frontend.EXIT_WARMUP_STALLED, frontend.EXIT_STARTUP}
+    assert [selftest.tol_of(t) for t in selftest.L64_TESTS] == [selftest.TOL, 1.0, 0.0, 0.0, selftest.TOL]
+    assert not set(selftest.L64_TESTS) & set(selftest.ALL_TESTS)  # device only (latency engines): not the stub's list

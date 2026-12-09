@@ -1,0 +1,158 @@
+"""CPU emulation (no device) of the latency layout's startup self-test cases (`selftest.l64_cases`, `l64_mhc_cases`):
+the same case builders, references and rules, the regions run eagerly on CPU (the packed slice MoE, the Hl-2 KDA and
+the l64 mHC kernels under the NKI simulator; the simulator's communicator is a 1-rank world) on rank 0's latency shards
+of layers 3 / 4 (`L64Decode` in the fake world).
+
+  l64_moe  1 row (3 seeds) and R 2 / 4: pass far below TOL; the rows are isolated; a kernel that drops the shared
+           slice, or an R-row path that mixes rows, FAILs with the test's code (93)
+  l64_kda  B 1 / 2 / 4 / 8 pass against the compiled-torch stand-in (`kda_compiled_torch.gate32`); a partial off by
+           1% FAILs (96)
+  l64_mhc  attn / ffn boundaries pass (streams bitwise hc_post on comb20's coefficients); a Sinkhorn that differs from
+           the kernels' FAILs (105); comb20 is bitwise fused20's coefficients
+
+Needs the checkpoint (GLM_MODEL_DIR, default /model); importorskip-gated on nki and libtorch_neuronx_lite.
+
+    python3 -m pytest -q merlin/serving/glm5_flash/neuron/tests/test_l64_selftest_cpu.py
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("NKI_SIMULATOR", "1")
+os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
+os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+
+import pytest  # noqa: E402
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("nki")
+pytest.importorskip("libtorch_neuronx_lite")
+
+MODEL_DIR = os.environ.get("GLM_MODEL_DIR", "/model")
+if not os.path.exists(os.path.join(MODEL_DIR, "config.json")):
+    pytest.skip(f"no checkpoint at {MODEL_DIR}", allow_module_level=True)
+
+from types import SimpleNamespace  # noqa: E402
+
+from merlin.serving.glm5_flash.neuron.engine import l64 as L  # noqa: E402
+from merlin.serving.glm5_flash.neuron.ops import mhc  # noqa: E402
+from merlin.serving.glm5_flash.neuron.ops import mhc_l64_nki as ML  # noqa: E402
+from merlin.serving.glm5_flash.neuron.tests.kda_compiled_torch import gate32  # noqa: E402
+from merlin.serving.glm5_flash.service import selftest  # noqa: E402
+
+IDENT = lambda f: f  # noqa: E731
+
+
+@pytest.fixture(scope="module")
+def env():
+    from merlin.serving.glm5_flash.reference.config import TextConfig
+    from merlin.serving.glm5_flash.reference.weights import Checkpoint
+
+    mp = pytest.MonkeyPatch()
+    mp.setitem(L._W, "fake", True)
+    mp.setattr(L.rt, "device", lambda i=0: torch.device("cpu"))
+    cfg = TextConfig.from_model_dir(MODEL_DIR)
+    ck = Checkpoint(cfg.model_dir)
+    d = L.L64Decode(0, L.WORLD, slots=3, cmax=9216, layers=(3, 4), log=lambda *a: None, cfg=cfg, ck=ck)
+    eng = SimpleNamespace(l64=d, cfg=cfg, ecfg=SimpleNamespace(l64_rows=1))
+    logs = []
+    cases = selftest.l64_cases(eng, logs.append, compile_fn=IDENT, ck=ck)
+    yield SimpleNamespace(eng=eng, ck=ck, cases=cases, logs=logs)
+    mp.undo()
+
+
+def _run(cases, **kw):
+    lines = []
+    return selftest.run(cases, lines.append, exit=False, **kw), lines
+
+
+def test_case_list(env):
+    names = [c.name for c in env.cases]
+    assert names == ["l64_moe_s11", "l64_moe_s12", "l64_moe_s13", "l64_moe_r2", "l64_moe_r4", "l64_kda_b1",
+                     "l64_kda_b2", "l64_kda_b4", "l64_kda_b8"]  # fake world: no in-kernel-sum mHC case
+    assert {c.test for c in env.cases} == {"l64_moe", "l64_kda"}
+
+
+def test_moe_cases_pass(env):
+    recs, _ = _run([c for c in env.cases if c.test == "l64_moe"])
+    assert all(r["ok"] for r in recs) and max(r["rel_err"] for r in recs) <= 2e-3, recs
+    assert sum("rows isolated (rolled, mates replaced): True" in ln for ln in env.logs) == 2
+
+
+@pytest.mark.parametrize("fault", ["no_shared", "mixed_rows"])
+def test_broken_moe_is_caught(env, monkeypatch, fault):
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    if fault == "no_shared":  # the shared slice's item dropped (its affinity 0)
+        real = MS.route_slice64_partial
+        tab0 = env.eng.l64.w[3]["ffn"]["tab"]
+        E = tab0.shape[0] - 2
+        tab = tab0.clone()
+        tab[E] = 0
+        monkeypatch.setattr(MS, "route_slice64_partial", lambda x, g, b, t: real(x, g, b, tab))
+        cases = [env.cases[0]]
+    else:  # an R-row path whose rows read their batch mates
+        real = L._ffn_partial
+        monkeypatch.setattr(L, "_ffn_partial", lambda x, w: real(x + 0.01 * x.roll(1, 0), w))
+        cases = [c for c in env.cases if c.name == "l64_moe_r2"]
+    with pytest.raises(selftest.SelfTestExit) as ex:
+        _run(cases)
+    assert ex.value.code == selftest.exit_code("l64_moe", "fail") == 93
+
+
+def test_kda_cases_pass(env):
+    with gate32():
+        recs, _ = _run([c for c in env.cases if c.test == "l64_kda"])
+    assert all(r["ok"] for r in recs) and max(r["rel_err"] for r in recs) <= 0.5, recs
+    assert sum("slots outside the batch unchanged True" in ln for ln in env.logs) >= 4
+
+
+def test_broken_kda_is_caught(env, monkeypatch):
+    real = selftest._l64_kda_region
+
+    def off(*a):
+        part, yin = real(*a)
+        return part * 1.01, yin
+
+    monkeypatch.setattr(selftest, "_l64_kda_region", off)
+    from merlin.serving.glm5_flash.reference.weights import Checkpoint  # noqa: F401 (the fixture's)
+
+    cases = selftest.l64_cases(env.eng, lambda *a: None, compile_fn=IDENT, ck=env.ck)
+    with gate32(), pytest.raises(selftest.SelfTestExit) as ex:
+        _run([c for c in cases if c.name == "l64_kda_b2"])
+    assert ex.value.code == selftest.exit_code("l64_kda", "fail") == 96
+
+
+@pytest.fixture
+def world1(monkeypatch):
+    monkeypatch.setattr(ML, "GATHER_WORLD", 1)
+
+
+def test_mhc_cases_pass(env, world1):
+    hcd = env.eng.l64.w[selftest.LAYER]["hc"]
+    logs = []
+    cases = selftest.l64_mhc_cases(hcd, logs.append, compile_fn=IDENT, w_cpu=hcd, dev=torch.device("cpu"))
+    assert [c.name for c in cases] == ["l64_mhc_n1_attn", "l64_mhc_n1_ffn"]
+    recs, _ = _run(cases)
+    assert all(r["ok"] for r in recs) and max(r["rel_err"] for r in recs) <= 1e-2, recs
+    assert all("streams bitwise True" in ln for ln in logs), logs
+
+
+def test_broken_mhc_sinkhorn_is_caught(env, world1, monkeypatch):
+    real = ML.comb20
+    monkeypatch.setattr(ML, "comb20", lambda z: real(z) * torch.tensor([1.0] * 8 + [1.001] * 16))
+    hcd = env.eng.l64.w[selftest.LAYER]["hc"]
+    cases = selftest.l64_mhc_cases(hcd, lambda *a: None, compile_fn=IDENT, w_cpu=hcd, dev=torch.device("cpu"))
+    with pytest.raises(selftest.SelfTestExit) as ex:
+        _run(cases[:1])
+    assert ex.value.code == selftest.exit_code("l64_mhc", "fail") == 105
+
+
+@pytest.mark.parametrize("N", [1, 2, 4])
+def test_comb20_is_fused20s_coefficients(env, N):
+    w = env.eng.l64.w[selftest.LAYER]["hc"]
+    s, _ = selftest.mhc_case_inputs(N, seed=500 + N)
+    _, c0 = mhc.hc_pre_norm20_fused(s, w["attn"], w["in_norm"])
+    _, z = ML.pre_norm_z(s, w["attn"], w["in_norm"])
+    assert torch.equal(ML.comb20(z).view(torch.int32), c0.contiguous().view(torch.int32))
