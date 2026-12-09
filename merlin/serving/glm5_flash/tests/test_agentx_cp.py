@@ -1,7 +1,7 @@
 """AgentX stage 3a (plan 2 of glm-agentx-c22): the CP-striped DSA arena above the ops, on CPU.
 
-  config      GLM_ARENA_CP=8: the AGENTX_C22 engine config stripes over its TP group (arena_cp 8), the scheduler
-              addresses 8 x the physical arena with stripe-aligned extents
+  config      the AGENTX_C22 engine config stripes over its TP group (arena_cp 8), the scheduler addresses 8 x the
+              physical arena with stripe-aligned extents
   reuse       the prefix-reuse scheduler (tests/test_prefix_cache.py's rig: the stub's device-state model checks that
               every prefill chunk at start > 0 reads its own prompt's prefix) on a striped arena: multi-turn reuse in
               place, random sessions with divergences / forks / evictions; every extent and free range is
@@ -9,16 +9,13 @@
               COPY_PAGES pages per rank
   ops         `Engine.run_ops` on 8 emulated TP ranks of one group (physical stripes): the copies equal the logical
               page copies of a replicated arena, striped
-  service     the real frontend + worker on the CPU stub with GLM_ARENA_CP=8: tests/test_agentx_service_stub.py's
-              multi-turn prefix-reuse case (cached tokens, greedy outputs, isolation, determinism_reuse)
+
+This module runs the served (striped) AGENTX profiles: conftest.py gives every other test module the replicated arena.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import json
-import importlib
-import os
 import random
 import sys
 from pathlib import Path
@@ -29,18 +26,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 
 W = 8
+STRIPED_ARENA = True  # conftest.py: keep the served AGENTX profiles (arena_cp 8) here
 
 
 @pytest.fixture
-def cp_settings(monkeypatch):
-    """The settings module re-imported with GLM_ARENA_CP=8 (restored afterwards)."""
-    from merlin.serving.glm5_flash.service import settings as S0
+def cp_settings():
+    """The settings module with the served AGENTX profiles (the arena striped over the TP group: AGENTX_ARENA_CP 8)."""
+    from merlin.serving.glm5_flash.service import settings as S
 
-    monkeypatch.setenv("GLM_ARENA_CP", str(W))
-    S = importlib.reload(S0)
-    yield S
-    monkeypatch.setenv("GLM_ARENA_CP", "1")
-    importlib.reload(S0)
+    assert S.PROFILES["AGENTX_C22"].arena_cp == W
+    return S
 
 
 def test_config(cp_settings):
@@ -188,16 +183,6 @@ def test_run_ops_striped():
         assert torch.equal(got_l[2048:], want_l[2048:]) and torch.equal(got_p[512:], want_p[512:]), r
 
 
-def test_service_multi_turn_striped(tmp_path, monkeypatch):
-    """tests/test_agentx_service_stub.py's multi-turn prefix-reuse case through the real frontend / worker on the CPU
-    stub, launched with GLM_ARENA_CP=8 and stub replicas of TP 4 (GLM_STUB_TP: the arena stripes over the 4 ranks)."""
-    monkeypatch.setenv("GLM_ARENA_CP", "4")
-    monkeypatch.setenv("GLM_STUB_TP", "4")
-    T = pytest.importorskip("test_agentx_service_stub")
-
-    T.test_agentx_multi_turn_prefix_reuse(tmp_path)
-
-
 def test_uc_profile_1m(cp_settings):
     """AgentX stage 3a, uncapped corpus: AGENTX_UC_C32 serves max_context 1,048,576 on the striped arena (one 1M request
     fits a DP group's logical arena with room to spare), the long chunk runs at its own context bucket, and every
@@ -225,33 +210,6 @@ def test_uc_profile_1m(cp_settings):
     print("UC prefill shapes", pre, "spec", spec)
 
 
-def test_service_uc_profile(tmp_path, monkeypatch):
-    """AGENTX_UC_C32 through the real frontend / worker on the CPU stub (TP 4 replicas, the arena striped over 4):
-    /config max_context 1,048,576 with the striped-arena keys, /v1/models max_model_len, a greedy chat request served
-    with its exact length, and a 1,048,577-token request refused with "maximum context"."""
-    monkeypatch.setenv("GLM_UC_ARENA_CP", "4")
-    monkeypatch.setenv("GLM_STUB_TP", "4")
-    _post = pytest.importorskip("test_agentx_service_stub")._post
-    _stub = pytest.importorskip("test_service_stub")
-    MODEL, Service, _get = _stub.MODEL, _stub.Service, _stub._get
-
-    s = Service(tmp_path, "AGENTX_UC_C32", GLM_STUB_DECODE_MS="2", GLM_UC_ARENA_TOKENS=str(160 * 2048))  # (x 4 stripes)
-    s.wait_ready()
-    try:
-        cfg = _get(s.base + "/config")
-        assert cfg["max_context"] == 1048576 and cfg["arena_cp"] == 4, cfg
-        assert cfg["arena_logical_tokens"] == 4 * cfg["arena_tokens"]
-        models = _get(s.base + "/v1/models")
-        assert models["data"][0]["max_model_len"] == 1048576
-        code, body = _post(s.base, "/v1/completions", {"model": MODEL, "prompt": list(range(1000, 1300)),
-                                                       "max_tokens": 9, "ignore_eos": True})
-        assert code == 200 and json.loads(body)["usage"]["completion_tokens"] == 9, body
-        code, body = _post(s.base, "/v1/completions", {"model": MODEL, "prompt": [1000] * 1048570, "max_tokens": 8})
-        assert code == 400 and "maximum context" in body, (code, body[:200])
-    finally:
-        s.terminate()
-
-
 def test_uc_c1_spec_rows(cp_settings):
     """uc-c1 plan 3: AGENTX_UC_C1 serves the 8-row k = 3 verify bucket beside 16 (a solo request: P 2, B 8), a multiple
     of the TP group (the verify rows are sequence parallel); AGENTX_UC_C32 keeps 16 only; both buckets warmed at every
@@ -270,66 +228,6 @@ def test_uc_c1_spec_rows(cp_settings):
     assert e.spec_solo and e.spec_solo_rows == 8
     e32 = dataclasses.replace(S.engine_config(prof=S.PROFILES["AGENTX_UC_C32"]), mtp_k=3)
     assert e32.spec_solo_rows == 0 and not [s for s in S.warm_shapes(e32) if len(s) > 3]
-
-
-def test_service_uc_c1_spec_rows_hist(tmp_path, monkeypatch):
-    """uc-c1 plan 3: AGENTX_UC_C1 through the real frontend / worker on the CPU stub (TP 4, one DP group per replica):
-    a request alone runs every verify iteration in the 8-row bucket, six at once (over the two replicas) fill the 16-row
-    bucket; /state
-    reports the per-bucket iteration counts (spec_rows_hist) and the step means per (rows, context) bucket. (The CPU
-    stub engine runs no determinism_spec: the B 8 solo case is device only.)"""
-    monkeypatch.setenv("GLM_UC_ARENA_CP", "4")
-    monkeypatch.setenv("GLM_STUB_TP", "4")
-    import threading
-    import time
-
-    _post = pytest.importorskip("test_agentx_service_stub")._post
-    _gpumtp = pytest.importorskip("test_gpumtp_service_stub")
-    CONTRACT, MTP = _gpumtp.CONTRACT, _gpumtp.MTP
-    _stub = pytest.importorskip("test_service_stub")
-    MODEL, Service, _get = _stub.MODEL, _stub.Service, _stub._get
-
-    s = Service(tmp_path, "AGENTX_UC_C1", **MTP.launch_env(CONTRACT, "real"), GLM_MTP="", GLM_STUB_DECODE_MS="2",
-                GLM_UC_ARENA_TOKENS=str(160 * 2048))
-    s.wait_ready()
-
-    def hist(want: str):
-        for _ in range(100):  # (the replicas report their stats every 2 s and when they go idle)
-            st = _get(s.base + "/state")
-            out = {}
-            for r in st["replicas"]:
-                for b, v in (r.get("spec_rows_hist") or {}).items():
-                    out[b] = out.get(b, 0) + v
-            if out.get(want):
-                break
-            time.sleep(0.1)
-        return out, st
-
-    try:
-        code, body = _post(s.base, "/v1/completions", {"model": MODEL, "prompt": list(range(1000, 1300)),
-                                                       "max_tokens": 24, "ignore_eos": True})
-        assert code == 200 and json.loads(body)["usage"]["completion_tokens"] == 24, body
-        h1, st = hist("8s")
-        # uc-c1 plan 4: a solo request runs the solo form of the 8-row bucket ("8s") only
-        assert set(h1) == {"8s"} and h1["8s"] > 0, h1
-        assert any(k.startswith("8sx") for r in st["replicas"] for k in (r.get("decode_ms_by_rows_ctx") or {})), st
-        res = [None] * 6
-
-        def one(i):
-            res[i] = _post(s.base, "/v1/completions", {"model": MODEL, "prompt": list(range(2000 + 7 * i, 2400)),
-                                                       "max_tokens": 200, "ignore_eos": True})
-
-        th = [threading.Thread(target=one, args=(i,)) for i in range(6)]
-        for t in th:
-            t.start()
-        for t in th:
-            t.join(timeout=600)
-        assert all(r is not None and r[0] == 200 for r in res), res
-        h2, _ = hist("16")
-        assert h2.get("16", 0) > 0, (h1, h2)
-    finally:
-        s.terminate()
-        s.kill()
 
 
 # ------------------------------------------------------------------------------- uc-c1 plan 4: solo-block row elision

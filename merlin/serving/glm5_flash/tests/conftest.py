@@ -3,13 +3,28 @@ the plain decode path (its warm shapes, cap probe, self-test lists) run with GLM
 tests build their configs with mtp_k = 1 explicitly (tests/test_gpumtp_spec.py) or launch the service with GLM_MTP=1
 (tests/test_gpumtp_service_stub.py)."""
 
+import dataclasses
 import os
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 os.environ.setdefault("GLM_MTP", "0")
-# AgentX stage 3a: the AGENTX profiles stripe the DSA arena over the TP group by default (settings.AGENTX_ARENA_CP);
-# the stage 0-2 tests keep the replicated arena they were written for, tests/test_agentx_cp.py runs the striped one
-os.environ.setdefault("GLM_ARENA_CP", "1")
+
+# AgentX stage 3a: the AGENTX_C22 / AGENTX_C1 profiles stripe the DSA arena over the TP group (settings.AGENTX_ARENA_CP
+# 8, 104 physical pages per rank). The stage 0-2 tests keep the replicated arena they were written for (arena_cp 1, 130
+# pages: one 262,144-token request + the scratch page); tests/test_agentx_cp.py (STRIPED_ARENA) runs the served one.
+REPLICATED_ARENA = {"arena_cp": 1, "arena_tokens": 130 * 2048}
+
+
+@pytest.fixture(autouse=True)
+def _replicated_agentx_arena(request, monkeypatch):
+    if getattr(request.module, "STRIPED_ARENA", False):
+        return
+    from merlin.serving.glm5_flash.service import settings as S
+
+    for name in ("AGENTX_C22", "AGENTX_C1"):
+        monkeypatch.setitem(S.PROFILES, name, dataclasses.replace(S.PROFILES[name], **REPLICATED_ARENA))

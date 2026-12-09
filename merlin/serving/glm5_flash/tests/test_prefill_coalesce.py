@@ -11,6 +11,7 @@ tokens, no chunk waits more than H + 2 iterations, and two scheduler copies fed 
 
 from __future__ import annotations
 
+import dataclasses
 import random
 
 from test_agentx_scheduler import EOS, add, ecfg, step
@@ -238,20 +239,15 @@ def test_uc_c32_replay_g3_h8():
         assert a.arena_free() == base.arena_free()
 
 
-def test_profiles_and_knobs(monkeypatch):
-    monkeypatch.delenv("GLM_PREFILL_COALESCE_GROUPS", raising=False)
-    monkeypatch.delenv("GLM_PREFILL_COALESCE_ITERS", raising=False)
+def test_profiles_and_knobs():
     assert S.coalesce_config(S.PROFILES["AGENTX_C22"]) == (2, 8)  # (j29: H 4 cut steps / token only 5-10%)
     assert S.coalesce_config(S.PROFILES["AGENTX_UC_C32"]) == (3, 8)  # glm-agentx-uc-c32 plan 3
     for name in ("AGENTX_C1", "AGENTX_UC_C1", "C32", "R1"):
         assert S.coalesce_config(S.PROFILES[name]) is None, name
-    monkeypatch.setenv("GLM_PREFILL_COALESCE_ITERS", "0")  # the C22 profile's previous behaviour
-    assert S.coalesce_config(S.PROFILES["AGENTX_C22"]) is None
-    monkeypatch.setenv("GLM_PREFILL_COALESCE_ITERS", "8")
-    monkeypatch.setenv("GLM_PREFILL_COALESCE_GROUPS", "3")
-    assert S.coalesce_config(S.PROFILES["AGENTX_C22"]) == (3, 8)
-    monkeypatch.setenv("GLM_PREFILL_COALESCE_ITERS", "0")
-    assert S.coalesce_config(S.PROFILES["AGENTX_UC_C32"]) is None
+    c22, uc32 = S.PROFILES["AGENTX_C22"], S.PROFILES["AGENTX_UC_C32"]
+    assert S.coalesce_config(dataclasses.replace(c22, coalesce=(2, 0))) is None  # the C22 profile's previous behaviour
+    assert S.coalesce_config(dataclasses.replace(c22, coalesce=(3, 8))) == (3, 8)
+    assert S.coalesce_config(dataclasses.replace(uc32, coalesce=(3, 0))) is None
 
 
 # ------------------------------------------------------------------- glm-agentx-uc-c32 plan 6: with plan 2's host tier

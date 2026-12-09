@@ -132,7 +132,7 @@ class Profile:
     greedy_default: bool = False  # AgentX: a request without a temperature is served greedy (the harness sends none);
     #   the 8k1k contracts refuse it (HTTP 400)
     # AgentX stage 1: prefix reuse inside each DP group's arena (prefix_cache.py) with this many KDA snapshot slots per
-    # DP group (18.4 MB per slot and rank at TP8); 0: no reuse. GLM_PREFIX_CACHE=0 turns it off, GLM_KDA_SNAPS sets it.
+    # DP group (18.4 MB per slot and rank at TP8); 0: no reuse. GLM_PREFIX_CACHE=0 turns it off.
     kda_snaps: int = 0
     # AgentX stage 1b: small prefill row buckets at context buckets >= 32768 (EngineConfig.small_prefill); GLM_SMALL_PREFILL
     # overrides them ("256,512"; "" / "0": none)
@@ -142,7 +142,7 @@ class Profile:
     host_tier_gb: float = 0.0
     # glm-agentx-c22 plan 5: cross-group prefill coalescing (G, H) of a continuous profile (scheduler.py): while a
     # request decodes, a prefill step waits for >= G DP groups with a pending chunk or a chunk held H decode iterations.
-    # H 0: off (the plain prefill / decode alternation). GLM_PREFILL_COALESCE_GROUPS / _ITERS override it.
+    # H 0: off (the plain prefill / decode alternation).
     coalesce: tuple[int, int] = (2, 0)
     # uc-c1 plan 4: the smallest verify bucket's solo form (EngineConfig.spec_solo: only block 0 live in every group ->
     # the attention sites on its rows only)
@@ -184,51 +184,45 @@ AGENTX_CHUNK = 2048
 # front's width; the decode layer costs 4.3 / 5.7 ms at 135k / 256k (j12): coarse ladders cost little.
 # AgentX stage 1b (j23): the 8192 bucket is gone: its 2048-row prefill step cost the 32768 bucket's (759 vs 760 ms), and
 # its NEFFs' HBM is needed by the small prefill buckets (free HBM 0.39-0.47 GiB with 512 rows at every bucket >= 32k)
-AGENTX_CONTEXT_BUCKETS = tuple(int(x) for x in os.environ.get(
-    "GLM_AGENTX_CTX", "32768,65536,131072,196608,262144").split(","))  # (diagnostics: GLM_AGENTX_CTX)
+AGENTX_CONTEXT_BUCKETS = (32768, 65536, 131072, 196608, 262144)
 AGENTX_SPEC_BUCKETS = (32768, 131072, 262144)
 # AgentX stage 1b (j24): 130 pages, the least that holds one 262,144-token request (+ the scratch page): 29 MB per rank
 # back for the 512-row prefill NEFFs (free HBM 0.406-0.422 GiB with them at 131 pages and 6 snapshot slots)
-# AgentX stage 3a (plan 2 of glm-agentx-c22): the arena striped over the TP group (GLM_ARENA_CP=1: replicated). The
-# arena tokens are then each rank's PHYSICAL stripe; a DP group addresses 8 x as many (104 pages: 1,703,936 logical
-# tokens per group, 6.4 x the replicated 266,240, in 2.71 GB per rank instead of 3.47: 0.76 GB back for the prefill's
-# transient context gather, 268 MB + its logical-order copy at the 262,144 bucket)
-AGENTX_ARENA_CP = int(os.environ.get("GLM_ARENA_CP", "8"))
-AGENTX_ARENA_TOKENS = int(os.environ.get("GLM_ARENA_TOKENS", str((104 if AGENTX_ARENA_CP > 1 else 130) * 2048)))
+# AgentX stage 3a (plan 2 of glm-agentx-c22): the arena striped over the TP group. The arena tokens are then each
+# rank's PHYSICAL stripe; a DP group addresses 8 x as many (104 pages: 1,703,936 logical tokens per group, 6.4 x the
+# replicated 266,240, in 2.71 GB per rank instead of 3.47: 0.76 GB back for the prefill's transient context gather,
+# 268 MB + its logical-order copy at the 262,144 bucket)
+AGENTX_ARENA_CP = 8
+AGENTX_ARENA_TOKENS = 104 * 2048
 # AgentX stage 1: KDA snapshot slots per DP group (18.4 MB each per rank: j19 left 0.84-0.92 GiB free)
 # j24: 3 (was 6) on the replicated arena (~2 sessions at 135k per group, so 3 slots rarely bound). Plan 4 of
 # glm-agentx-c22: 12. On the CP-8 arena (1.7M logical tokens per group, ~82% idle at j25) the 3 slots were the
 # retention cap (entries 3 and snap_free 0 in every group, 162 / 214 snapshot evictions per replica, cache read 79.7%);
 # 9 more slots cost 166 MB per rank
-AGENTX_KDA_SNAPS = int(os.environ.get("GLM_KDA_SNAPS", "12"))
+AGENTX_KDA_SNAPS = 12
 # AgentX stage 1b: small prefill buckets (rows per DP group) for short suffixes / prompt tails at long contexts
 AGENTX_SMALL_PREFILL = (512,)  # j23: 256 rows (M 1024 gathered) would route the MoE to dense_local (not this layout)
 # j24: the 512-row NEFFs cost ~0.3 GiB per rank, ~16 MB of it per context bucket: from 131k (where a 2048-row step costs
 # 1.16-1.56 s) the cheapest set that keeps the gain
-AGENTX_SMALL_FROM_CTX = int(os.environ.get("GLM_SMALL_FROM_CTX", "131072"))
+AGENTX_SMALL_FROM_CTX = 131072
 # glm-agentx-c22 plan 5: AGENTX_C22 coalesces prefill chunks of >= 2 DP groups, holding a lone chunk up to 8 decode
-# iterations (GLM_PREFILL_COALESCE_ITERS=0 restores the plain alternation); AGENTX_C1: off
+# iterations; AGENTX_C1: off
 AGENTX_C22_COALESCE = (2, 8)
-AGENTX_SPEC_ROWS = {"AGENTX_C22": (16,), "AGENTX_C1": (8, 16)}
-AGENTX_SPEC_SOLO = {"AGENTX_C22": False, "AGENTX_C1": os.environ.get("GLM_C1_SPEC_SOLO", "1") != "0"}
-AGENTX_DECODE_PRIORITY = {"AGENTX_C22": False,
-                          "AGENTX_C1": os.environ.get("GLM_C1_DECODE_PRIORITY", "1") != "0"}
-for _n, _c in (("AGENTX_C22", 22), ("AGENTX_C1", 1)):
-    PROFILES[_n] = Profile(_n, _c, (8,), 4, slots=5, spec_rows=AGENTX_SPEC_ROWS[_n], mtp_k=3, cmax=AGENTX_CMAX, chunk=AGENTX_CHUNK,
-                           context_buckets=AGENTX_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_SPEC_BUCKETS,
-                           arena_tokens=AGENTX_ARENA_TOKENS, arena_cp=AGENTX_ARENA_CP, continuous=True,
-                           warmup_stall_s=3600.0,
-                           greedy_default=True, long_chunk=1024, long_from=196608, kda_snaps=AGENTX_KDA_SNAPS,
-                           small_prefill=AGENTX_SMALL_PREFILL, small_from_ctx=AGENTX_SMALL_FROM_CTX,
-                           coalesce=AGENTX_C22_COALESCE if _n == "AGENTX_C22" else (2, 0),
-                           spec_solo=AGENTX_SPEC_SOLO[_n], decode_priority=AGENTX_DECODE_PRIORITY[_n])
+_AGENTX = dict(decode_buckets=(8,), rows_per_group=4, slots=5, mtp_k=3, cmax=AGENTX_CMAX, chunk=AGENTX_CHUNK,
+               context_buckets=AGENTX_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_SPEC_BUCKETS,
+               arena_tokens=AGENTX_ARENA_TOKENS, arena_cp=AGENTX_ARENA_CP, continuous=True, warmup_stall_s=3600.0,
+               greedy_default=True, long_chunk=1024, long_from=196608, kda_snaps=AGENTX_KDA_SNAPS,
+               small_prefill=AGENTX_SMALL_PREFILL, small_from_ctx=AGENTX_SMALL_FROM_CTX)
+PROFILES["AGENTX_C22"] = Profile("AGENTX_C22", 22, spec_rows=(16,), coalesce=AGENTX_C22_COALESCE, **_AGENTX)
+# AGENTX_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo) and decode priority
+PROFILES["AGENTX_C1"] = Profile("AGENTX_C1", 1, spec_rows=(8, 16), spec_solo=True, decode_priority=True, **_AGENTX)
 # AgentX stage 3a (operator scope change 2026-11-28): the uncapped corpus (prompts up to ~336k, mean ~219k) with
 # max_context 1,048,576. Only the CP-striped arena holds it (13.1 KB per token replicated = 13.7 GB per rank for one
 # 1M session; striped 1.7 GB): 104 physical pages per rank = 1,703,936 logical tokens per DP group. Prefill above
 # 262,144 tokens of context runs its attention per 131,072-token segment (dsa.CP_SEG_TOKENS); the 1024-row long chunk
 # past 196,608 runs at its own bucket (EngineConfig.long_chunk_bucketed).
 AGENTX_UC_CMAX = 1048576
-AGENTX_UC_ARENA_CP = int(os.environ.get("GLM_UC_ARENA_CP", "8"))  # its stripe width (the attention TP group: 8 now)
+AGENTX_UC_ARENA_CP = 8  # its stripe width (the attention TP group: 8 now)
 # j21 (71df1cf0): with 9 prefill buckets (17 shapes, 1024 rows to the 1M bucket) and spec buckets to 1M, the third
 # prefill NEFF (after 1024 x 1M and 512 x 1M ran) failed to load (HBM, NRT_RESOURCE): past 262,144 the chunk is 512
 # rows (one shape per bucket: no small-bucket family there), no 786,432 bucket, the 393,216 verify bucket (the corpus
@@ -237,10 +231,10 @@ AGENTX_UC_CONTEXT_BUCKETS = (32768, 65536, 131072, 196608, 262144, 393216, 52428
 AGENTX_UC_SPEC_BUCKETS = (32768, 131072, 262144, 393216, 1048576)
 # uc bring-up: 90 physical pages (was 96; 1,474,560 logical tokens per group, still > one 1,048,576 session): the 6
 # pages (~160 MB per rank) pay for 5 more KDA snapshot slots (5 x 18.4 MB) with margin (j3 min free HBM 0.656 GiB)
-AGENTX_UC_ARENA_TOKENS = int(os.environ.get("GLM_UC_ARENA_TOKENS", str(90 * 2048)))
+AGENTX_UC_ARENA_TOKENS = 90 * 2048
 # the uncapped profiles' own KDA snapshot slots per DP group, so their HBM is traded apart from AGENTX_C22's (3 until
 # their ladder loads)
-AGENTX_UC_KDA_SNAPS = int(os.environ.get("GLM_UC_KDA_SNAPS", "8"))  # uc bring-up: 8 (was 3), paid by 6 arena pages
+AGENTX_UC_KDA_SNAPS = 8  # uc bring-up: 8 (was 3), paid by 6 arena pages
 # glm-agentx-uc-c32 plan 2: evicted prefix entries (>= 16k tokens) spill to host DRAM (pages + KDA snapshot) and reload
 # on a hit instead of re-prefilling (prefix_cache.py "Host tier"): 8 GiB per rank (512 GiB for 64 ranks of the 2 TB
 # host; ~5.2M logical tokens per DP group). The CPU replay of j5's requests: cache read 83.7% -> 91.3%.
@@ -248,20 +242,16 @@ AGENTX_UC_HOST_TIER_GB = 8.0
 # glm-agentx-uc-c32 plan 3: AGENTX_UC_C32 coalesces prefill chunks of >= 3 DP groups, holding a lone chunk up to 8
 # decode iterations (glm-agentx-c22 plan 5's mechanism); AGENTX_UC_C1 (one lane): off
 AGENTX_UC_C32_COALESCE = (3, 8)
-AGENTX_UC_SPEC_ROWS = {"AGENTX_UC_C32": (16,), "AGENTX_UC_C1": (8, 16)}
-AGENTX_UC_SPEC_SOLO = {"AGENTX_UC_C32": False,
-                       "AGENTX_UC_C1": os.environ.get("GLM_UC_SPEC_SOLO", "1") != "0"}
-for _n, _c in (("AGENTX_UC_C32", 32), ("AGENTX_UC_C1", 1)):
-    PROFILES[_n] = Profile(_n, _c, (8,), 4, slots=5, spec_rows=AGENTX_UC_SPEC_ROWS[_n], mtp_k=3, cmax=AGENTX_UC_CMAX,
-                           chunk=AGENTX_CHUNK, context_buckets=AGENTX_UC_CONTEXT_BUCKETS,
-                           spec_context_buckets=AGENTX_UC_SPEC_BUCKETS, arena_tokens=AGENTX_UC_ARENA_TOKENS,
-                           arena_cp=AGENTX_UC_ARENA_CP, continuous=True, warmup_stall_s=3600.0,
-                           greedy_default=True, long_chunk=1024, long_from=196608, long_bucketed=True,
-                           huge_chunk=512, huge_from=262144,
-                           kda_snaps=AGENTX_UC_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
-                           small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB,
-                           coalesce=AGENTX_UC_C32_COALESCE if _n == "AGENTX_UC_C32" else (2, 0),
-                           spec_solo=AGENTX_UC_SPEC_SOLO[_n])
+_AGENTX_UC = dict(decode_buckets=(8,), rows_per_group=4, slots=5, mtp_k=3, cmax=AGENTX_UC_CMAX, chunk=AGENTX_CHUNK,
+                  context_buckets=AGENTX_UC_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_UC_SPEC_BUCKETS,
+                  arena_tokens=AGENTX_UC_ARENA_TOKENS, arena_cp=AGENTX_UC_ARENA_CP, continuous=True,
+                  warmup_stall_s=3600.0, greedy_default=True, long_chunk=1024, long_from=196608, long_bucketed=True,
+                  huge_chunk=512, huge_from=262144, kda_snaps=AGENTX_UC_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
+                  small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
+PROFILES["AGENTX_UC_C32"] = Profile("AGENTX_UC_C32", 32, spec_rows=(16,), coalesce=AGENTX_UC_C32_COALESCE,
+                                    **_AGENTX_UC)
+# AGENTX_UC_C1 (one request): the 8-row verify bucket beside 16 and its solo form (spec_solo)
+PROFILES["AGENTX_UC_C1"] = Profile("AGENTX_UC_C1", 1, spec_rows=(8, 16), spec_solo=True, **_AGENTX_UC)
 
 # Single Trainium2 chip (trn2.3xlarge, 4 LNC2 cores / 96 GB HBM) dev bring-up profile:
 # 1 replica x 4 ranks (tp=2, dp=2, ep=4) exercising real CP-2 striped DSA token arena,
@@ -422,10 +412,9 @@ def chunk(prof: Profile | None = None) -> int:
 
 def coalesce_config(prof: Profile | None = None) -> tuple[int, int] | None:
     """Plan 5: the scheduler's prefill coalescing (G groups, H decode iterations), None when off (H 0, or a profile
-    without continuous admission). GLM_PREFILL_COALESCE_GROUPS / GLM_PREFILL_COALESCE_ITERS override the profile's."""
+    without continuous admission)."""
     prof = prof or profile()
-    g = int(os.environ.get("GLM_PREFILL_COALESCE_GROUPS", "") or prof.coalesce[0])
-    h = int(os.environ.get("GLM_PREFILL_COALESCE_ITERS", "") or prof.coalesce[1])
+    g, h = int(prof.coalesce[0]), int(prof.coalesce[1])
     if not prof.continuous or h <= 0:
         return None
     return max(1, g), h
