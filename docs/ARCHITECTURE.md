@@ -24,5 +24,6 @@
 ## VibeSys Integration
 
 - Reproducible task definitions live at repo root in `.vibesys/tasks/<prefix>-<task>/` (matching VibeSys CLI discovery).
+- Tasks of one model may share an evaluator in `.vibesys/evaluators/<name>/`. The CLI versions a task by its own directory only, so each such task pins the shared tree by sha256 (`evaluator.lock`, written by the evaluator's `lock.py` and checked by the task's `run.py` before it starts): an edit to the shared evaluator gives every task that uses it a new version.
 - Never commit `.vibesys-state/`, raw `.pkl`/`.neff`/`.hlo` artifacts, model weights, or private corpora.
 - Commit lightweight JSON scorecards in `merlin/<domain>/<pkg>/bench/results/*.json` and regenerate [`docs/LEADERBOARD.md`](LEADERBOARD.md) via `python3 scripts/render_leaderboard.py`.
