@@ -59,6 +59,13 @@ class Profile:
     env: str = ""  # "K=V;..." environment defaults for workers (explicit env wins)
     dspark_batch_env: str = ""  # "K=V;..." merged over `env` when dspark_batch > 0 and dspark_n > 0
     dspark_adaptive: bool = False  # batched DSPARK: mix long (dspark_n) and short (n=3) verify blocks per group
+    dspark_alloc_time: bool = False  # batched DSPARK (default off): step-time-aware plain -> n=3 -> n=6 split inside
+    #                                  dspark_adaptive while expected tokens/ms rises (env ERGO_DSPARK_ALLOC_TIME=1)
+    dspark_step_ms: float = 96.6  # _alloc_time step-time model: fixed ms per step (j1048 32-row bucket fit)
+    dspark_row_ms: float = 0.761  # _alloc_time step-time model: ms per active decode/verify row across all groups
+    dspark_next_n6: tuple = (2.990, 3.070, 3.271, 3.458, 3.699, 3.960, 6.055, 5.25, 4.269)  # expected tokens at n=6
+    #   by last block: 0..6 = last accepted k, 7 = full n=3 block, 8 = no block yet (j1033 AgentX hour)
+    dspark_next_n3: tuple = (2.463, 2.554, 2.651, 2.751, 2.854, 2.979, 3.728, 3.43, 3.026)  # expected tokens at n=3
     dspark_batch_global_pages: int = 0  # > 0: global_pages override when dspark_batch > 0
     min_kv_context: int = 0  # > 0: refuse startup (exit 6) if per-group KV span (incl. CP stripes) < N tokens
 
@@ -161,9 +168,10 @@ def _env_set(env: str, **kv) -> str:
 
 
 # Default C32 = j1046 verified s16mixk (upstream fbdaee8): C32S16 (16 slots/group, 256 local pages, 9,655 global pages)
-# + ERGO_KV_SLAB=1 v2 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) + ERGO_CP_SHARED_S=7 +
-# ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv. Verified j1046 (fr A=0/B=2/C=22, needles PASS, 159 warmed graphs, 0 on-demand,
-# 192 NKIV ACTIVE / 0 FALLBACK, slab self-check PASS, band-2 hour est. 23.027 GiB vs 23.44 bar; replay ~2,050 tok/s/chip).
+# + ERGO_KV_SLAB=1 (windowed v3 on main, PR #98) + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) +
+# ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv. Verified j1046 (fr A=0/B=2/C=22, needles PASS, 159 warmed
+# graphs, 0 on-demand, 192 NKIV ACTIVE / 0 FALLBACK, slab self-check PASS, band-2 hour est. 23.027 GiB vs 23.44 bar);
+# 1-hour AgentX anchor j1048 scored 1,414.2 tok/s/chip (pre-slab-v3 LIFO flush fix).
 _S16 = PROFILES["C32S16"]
 PROFILES["C32"] = replace(
     _S16, name="C32", dspark_adaptive=True,

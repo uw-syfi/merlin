@@ -61,6 +61,51 @@
   },
   {
     "project": "serving/ergo",
+    "workload": "agentx-uc-c32-1h",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-08",
+    "commit": "2519214",
+    "run_id": "j955",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 1131.4,
+    "sim_predicted": 1190.0,
+    "valid": true,
+    "accuracy_gate": "pass (0 errors, 631 reqs)",
+    "notes": "1-hour AgentX C32 Profile v4 (FP8 KV 3600p, batched DSPARK n=3, cp_prefill_flat=2, local_attn=torch)",
+    "metrics": {"requests": 631, "cache_read_pct": 95.84, "output_tok_s": 117.9, "ttft_p50_s": 22.5, "ttft_p90_s": 171.0, "itl_p50_ms": 104.9, "itl_p90_ms": 194.0, "hbm_peak_gib": 23.421}
+  },
+  {
+    "project": "serving/ergo",
+    "workload": "agentx-uc-c32-1h",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-09",
+    "commit": "55ed1fc",
+    "run_id": "j1033",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 1300.1,
+    "sim_predicted": 1690.0,
+    "valid": true,
+    "accuracy_gate": "pass (0 errors, 635 reqs)",
+    "notes": "1-hour AgentX C32 E4M1 bundle (C32B8: 6-bit E4M1, 10400p s2000, dspark_n=6, block_rows=32:2, pre_rowcoll=1)",
+    "metrics": {"requests": 635, "tpot_p50_ms": 175.5, "tpot_p90_ms": 416.0, "ttft_p50_s": 25.4, "ttft_p90_s": 144.0, "tau": 4.268, "hbm_peak_gib": 22.989}
+  },
+  {
+    "project": "serving/ergo",
+    "workload": "agentx-uc-c32-1h",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-09",
+    "commit": "fbdaee8",
+    "run_id": "j1048",
+    "primary_metric": "tok/s/chip",
+    "primary_value": 1414.2,
+    "sim_predicted": 2050.0,
+    "valid": true,
+    "accuracy_gate": "pass (0 errors, 840 reqs)",
+    "notes": "1-hour AgentX C32 s16mixk (E4M1 9655p, 16 slots/grp, adaptive n=3/6, nkiv; ~900 s slab v2 LIFO flush overhead fixed by PR #98 slab v3)",
+    "metrics": {"requests": 840, "interactivity_p50_tok_s": 5.41, "interactivity_p90_tok_s": 2.61, "tpot_p50_ms": 184.8, "tpot_p90_ms": 382.0, "ttft_p50_s": 14.8, "ttft_p90_s": 102.8, "verify_p50_ms": 184.0, "hbm_peak_gib": 23.426}
+  },
+  {
+    "project": "serving/ergo",
     "workload": "agentx-uc-c1",
     "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
     "date": "2026-12-05",
@@ -86,5 +131,20 @@
     "accuracy_gate": "pass (fr A0/B3)",
     "notes": "C1 pipelined DSPARK (ERGO_DSPARK_AHEAD=1), 99.5% pipelined, 3.1 tok/verify",
     "metrics": {"p50_tok_s": 47.6, "tpot_p50_ms": 21.0, "tpot_p90_ms": 28.5, "requests": 54, "cache_read_pct": 98.8}
+  },
+  {
+    "project": "serving/ergo",
+    "workload": "agentx-uc-c1-1h",
+    "hardware": "trn2.48xlarge (16 chips / 64 LNC2)",
+    "date": "2026-12-09",
+    "commit": "fbdaee8",
+    "run_id": "j1049",
+    "primary_metric": "p90_tok/s/user",
+    "primary_value": 11.5,
+    "sim_predicted": 55.0,
+    "valid": true,
+    "accuracy_gate": "pass (0 errors, 138 reqs)",
+    "notes": "1-hour AgentX C1 (1870p, AHEAD=1); first 900s P90 33.7/med 46.5; full-hour P90 11.5/med 46.7 & 391.9 tok/s/chip due to concurrent subagent fan-out (56% plain decode)",
+    "metrics": {"p50_tok_s": 46.7, "first_900s_p90_tok_s": 33.7, "first_900s_p50_tok_s": 46.5, "tput_tok_s_chip": 391.9, "tpot_p50_ms": 21.4, "tpot_p90_ms": 89.2, "ttft_p50_s": 2.5, "ttft_p90_s": 19.9, "requests": 138, "hbm_peak_gib": 23.306}
   }
 ]

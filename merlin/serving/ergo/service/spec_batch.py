@@ -49,6 +49,11 @@ class BatchSpecScheduler(Scheduler):
         # long (n=dspark_n) and short (n=ADAPT_SHORT) blocks by row budget; rank full-accept rids first.
         self.adaptive = bool(getattr(prof, "dspark_adaptive", False)) or os.environ.get("ERGO_DSPARK_ADAPTIVE", "0") == "1"
         self.full: dict[int, bool] = {}  # rid -> whether its last verify block accepted every draft
+        # dspark_alloc_time / ERGO_DSPARK_ALLOC_TIME=1 (8e6f628, default off): with dspark_adaptive on and n=6,
+        # step-time-aware split (_alloc_time) instead of _adaptive's row table (+2.8% tok/ms on j1048 replay).
+        self.alloc_time = (bool(getattr(prof, "dspark_alloc_time", False))
+                           or os.environ.get("ERGO_DSPARK_ALLOC_TIME", "0") == "1")
+        self.lastk: dict[int, tuple] = {}  # rid -> (n, k) of its last verify block
 
     @property
     def n(self) -> int:
@@ -62,6 +67,7 @@ class BatchSpecScheduler(Scheduler):
 
     def _release(self, r) -> None:
         self.full.pop(r.rid, None)
+        self.lastk.pop(r.rid, None)
         self.tracked.discard(r.rid)
         self.drafts.pop(r.rid, None)
         super()._release(r)
@@ -75,7 +81,10 @@ class BatchSpecScheduler(Scheduler):
         spec = {}
         if b.kind == "decode" and n > ADAPT_SHORT and self.adaptive:
             budget = int(self.prof.dspark_batch_rows or self.prof.max_decode_rows)
-            seqs = self._adaptive(b, n, budget, spec)
+            if self.alloc_time and n == 6:
+                seqs = self._alloc_time(b, n, budget, spec)
+            else:
+                seqs = self._adaptive(b, n, budget, spec)
             if spec:
                 seqs.sort(key=lambda s: (s.group, s.rid, s.start))
                 b = StepBatch(b.step, b.kind, seqs, b.ops, feed=b.feed, spec={})
@@ -157,6 +166,64 @@ class BatchSpecScheduler(Scheduler):
                 self.stats[key] = self.stats.get(key, 0) + 1
         return out
 
+    def _expect(self, rid: int) -> tuple[float, float]:
+        """(expected tokens of the rid's next block at n=3, at n=6) from its last block: profile dspark_next_n3 /
+        dspark_next_n6 at index k (0..6, last accepted drafts), 7 (full n=3 block), or 8 (no block yet)."""
+        last = self.lastk.get(rid)
+        i = 8 if last is None else (7 if last[0] == ADAPT_SHORT and last[1] == last[0] else min(last[1], 6))
+        return float(self.prof.dspark_next_n3[i]), float(self.prof.dspark_next_n6[i])
+
+    def _alloc_time(self, b: StepBatch, n: int, budget: int, spec: dict) -> list[SeqRows]:
+        """Step-time-aware split (dspark_alloc_time): every eligible rid starts as a plain row; upgrades
+        plain -> n=3 (+3 rows) and n=3 -> n=6 (+3 rows) are taken in order of tokens gained per row while the
+        group's rows stay within `budget` and expected tokens / (dspark_step_ms + dspark_row_ms * rows) rises."""
+        import heapq
+        S = ADAPT_SHORT
+        a = float(getattr(self.prof, "dspark_step_ms", 96.6))
+        c = float(getattr(self.prof, "dspark_row_ms", 0.761))
+        rows = len(b.seqs)  # one row each so far; every group's rows count toward step time
+        tok = float(rows)
+        cap: dict[int, int] = {}
+        for s in b.seqs:
+            cap[s.group] = cap.get(s.group, budget) - 1
+        cand, out = [], []
+        for s in b.seqs:
+            r = self.reqs[s.rid]
+            d = self.drafts.get(r.rid) or []
+            room = min(r.max_tokens - len(r.out) - 1, self.prof.max_context - (r.L + len(r.out)) - 1)
+            if r.rid in self.tracked and len(d) >= S and room >= S:
+                e3, e6 = self._expect(r.rid)
+                cand.append([s, r, d, room, 0, e3, e6])
+            else:
+                out.append(s)
+        heap = [(-(e[5] - 1.0) / S, e[1].last_dec, i, S) for i, e in enumerate(cand)]
+        heapq.heapify(heap)
+        while heap:
+            negg, ld, i, to = heapq.heappop(heap)
+            e = cand[i]
+            dr = to - e[4]
+            if cap[e[0].group] < dr:
+                continue
+            dt = -negg * dr
+            if dt * (a + c * rows) <= tok * c * dr:
+                break  # tokens/ms would fall; every later upgrade gains less per row
+            tok, rows = tok + dt, rows + dr
+            cap[e[0].group] -= dr
+            e[4] = to
+            if to == S and len(e[2]) >= n and e[3] >= n:
+                heapq.heappush(heap, (-(e[6] - e[5]) / (n - S), ld, i, n))
+        for s, r, d, room, k, _, _ in cand:
+            if not k:
+                out.append(s)
+                continue
+            out.extend(self._verify_rows(r, s, d[:k]))
+            spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group}
+            self.stats["spec_blocks"] += 1
+            key = "spec_blocks_long" if k == n else "spec_blocks_short"
+            self.stats[key] = self.stats.get(key, 0) + 1
+        self.stats["spec_alloc_time_steps"] = self.stats.get("spec_alloc_time_steps", 0) + 1
+        return out
+
     def _rank(self, rid: int) -> int:
         """Long-block priority: 0 = last block accepted in full, 1 = no block yet, 2 = partial/zero accept."""
         f = self.full.get(rid)
@@ -208,6 +275,7 @@ class BatchSpecScheduler(Scheduler):
             if r.finish is None and isinstance(res, SpecOut):
                 k = accept_len(spec[rid]["drafts"], res.tokens)
                 self.full[rid] = k == len(spec[rid]["drafts"])
+                self.lastk[rid] = (len(spec[rid]["drafts"]), k)
                 self.stats["spec_accepted"] += k
                 got = []
                 for tok in res.tokens[:k + 1]:

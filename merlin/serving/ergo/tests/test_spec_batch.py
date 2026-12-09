@@ -367,5 +367,128 @@ def test_adaptive_off_by_default(monkeypatch):
     assert sched.adaptive
 
 
+def _mk_alloc_time(rows=32, seqs=8, bad=0, groups=2, **costs):
+    prof = replace(S.PROFILES["STUB"], dspark_n=6, dspark_batch=1, dspark_batch_rows=rows, max_seqs=seqs,
+                   max_decode_rows=seqs, prefill_chunk=512, dspark_adaptive=True, dspark_alloc_time=True, **costs)
+    sched = make_scheduler(prof, groups)
+    runner = OracleSpecRunner(groups, prof.global_pages, prof.local_pages, prof.max_seqs, n=6, bad=bad)
+    runner.prefill_s = runner.decode_s = 0.0
+    return sched, runner
+
+
+def _drive(sched, runner, ps, ntok, check=None):
+    outs = {}
+    for i, p in enumerate(ps):
+        sched.add(i, p, ntok(i), ignore_eos=True)
+    for _ in range(20000):
+        b = sched.schedule()
+        if b is None:
+            if not sched.waiting:
+                break
+            continue
+        if check is not None:
+            check(sched, b)
+        for rid, tok, fin in sched.complete(b, runner.step(b)):
+            outs.setdefault(rid, []).append(tok)
+        for kv in sched.kv:
+            kv.check()
+    return outs
+
+
+def test_alloc_time_matches_greedy():
+    """8e6f628: step-time-aware split keeps outputs greedy with rejections and respects per-group row budget."""
+    for bad in (0, 2):
+        sched, runner = _mk_alloc_time(bad=bad)
+        ps = prompts(12, seed=21 + bad)
+        seen = {"k0_long": 0, "full_long": 0}
+
+        def check(sc, b):
+            for g in {s.group for s in b.seqs}:
+                assert sum(1 for s in b.seqs if s.group == g) <= 32
+            for rid, i in (b.spec or {}).items():
+                if i.get("drafts") is None:
+                    continue
+                last = sc.lastk.get(rid)
+                if last is not None and last[1] == 0 and i["n"] == 6:
+                    seen["k0_long"] += 1
+                if last == (6, 6) and i["n"] == 6:
+                    seen["full_long"] += 1
+
+        outs = _drive(sched, runner, ps, lambda i: 40 + i % 5, check)
+        for i, p in enumerate(ps):
+            assert outs[i] == expected(p, 40 + i % 5), (bad, i)
+        st = sched.stats
+        assert st.get("spec_alloc_time_steps", 0) > 0 and st.get("spec_blocks_long", 0) > 0, st
+        assert seen["full_long"] > 0, (bad, seen, st)
+        if bad:
+            assert st.get("spec_blocks_short", 0) > 0, st
+
+
+def test_alloc_time_splits_by_last_block_at_the_bar():
+    """8e6f628: full-accept rids get n=6 while k=0 rids stay at n=3 even when rows remain."""
+    from merlin.serving.ergo.service.scheduler import Scheduler
+
+    sched, runner = _mk_alloc_time(rows=64, seqs=8, groups=1)
+    ps = prompts(8, seed=9)
+    for i, p in enumerate(ps):
+        sched.add(i, p, 200, ignore_eos=True)
+    for _ in range(4000):
+        b = sched.schedule()
+        if b is None:
+            continue
+        sched.complete(b, runner.step(b))
+        if b.kind == "decode" and len({s.rid for s in b.seqs}) == 8 and all(
+            len(sched.drafts.get(i, [])) >= 6 for i in range(8)
+        ):
+            break
+    for i in range(8):
+        sched.lastk[i] = (6, 6) if i < 4 else (6, 0)
+    b = Scheduler.schedule(sched)
+    assert b is not None and b.kind == "decode" and len(b.seqs) == 8
+    spec: dict = {}
+    seqs = sched._alloc_time(b, 6, 64, spec)
+    assert {rid: i["n"] for rid, i in spec.items()} == {**{i: 6 for i in range(4)}, **{i: 3 for i in range(4, 8)}}, spec
+    assert len(seqs) == 4 * 7 + 4 * 4
+
+
+def test_alloc_time_cost_constants_steer_the_split():
+    """8e6f628: free rows upgrade all eligible rids; zero fixed step cost takes no verify blocks."""
+    ps = prompts(6, seed=5)
+    sched, runner = _mk_alloc_time(dspark_row_ms=0.0)
+    outs = _drive(sched, runner, ps, lambda i: 30)
+    assert all(outs[i] == expected(p, 30) for i, p in enumerate(ps))
+    assert sched.stats.get("spec_blocks", 0) > 20, sched.stats
+    sched, runner = _mk_alloc_time(dspark_step_ms=0.0)
+    outs = _drive(sched, runner, ps, lambda i: 30)
+    assert all(outs[i] == expected(p, 30) for i, p in enumerate(ps))
+    assert sched.stats.get("spec_blocks", 0) == 0, sched.stats
+
+
+def test_alloc_time_off_by_default(monkeypatch):
+    monkeypatch.delenv("ERGO_DSPARK_ALLOC_TIME", raising=False)
+    sched, _ = mk()
+    assert not sched.alloc_time and not S.PROFILES["C32"].dspark_alloc_time
+    p = S.PROFILES["C32"]
+    assert (p.dspark_step_ms, p.dspark_row_ms) == (96.6, 0.761) and len(p.dspark_next_n6) == len(p.dspark_next_n3) == 9
+    monkeypatch.setenv("ERGO_DSPARK_ALLOC_TIME", "1")
+    sched, _ = mk()
+    assert sched.alloc_time
+
+
+def test_alloc_time_needs_dspark_adaptive(monkeypatch):
+    """8e6f628: dspark_alloc_time only applies inside dspark_adaptive."""
+    monkeypatch.delenv("ERGO_DSPARK_ADAPTIVE", raising=False)
+    prof = replace(S.PROFILES["STUB"], dspark_n=6, dspark_batch=1, dspark_batch_rows=32, max_seqs=8, max_decode_rows=8,
+                   prefill_chunk=512, dspark_adaptive=False, dspark_alloc_time=True)
+    sched = make_scheduler(prof, 2)
+    runner = OracleSpecRunner(2, prof.global_pages, prof.local_pages, prof.max_seqs, n=6, bad=2)
+    runner.prefill_s = runner.decode_s = 0.0
+    ps = prompts(8, seed=3)
+    outs = _drive(sched, runner, ps, lambda i: 30)
+    assert all(outs[i] == expected(p, 30) for i, p in enumerate(ps))
+    st = sched.stats
+    assert st["spec_blocks"] > 0 and not st.get("spec_alloc_time_steps") and not st.get("spec_blocks_short"), st
+
+
 
 

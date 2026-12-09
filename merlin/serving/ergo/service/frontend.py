@@ -372,7 +372,8 @@ class Service:
                                                          "ERGO_DECODE_ATTN_ROWS", "ERGO_GATE_PRE", "ERGO_PIPELINE",
                                                          "ERGO_CP_SHARED_S", "ERGO_CP_FLAT_BANKS", "ERGO_KV_SLAB",
                                                          "ERGO_DSPARK_DIR", "ERGO_DSPARK_AHEAD", "ERGO_DSPARK_WINDOW",
-                                                         "ERGO_DSPARK_RING8", "ERGO_DSPARK_ADAPTIVE")
+                                                         "ERGO_DSPARK_RING8", "ERGO_DSPARK_ADAPTIVE",
+                                                         "ERGO_DSPARK_ALLOC_TIME")
                                 if k in os.environ})
 
     async def h_config(self, request):
