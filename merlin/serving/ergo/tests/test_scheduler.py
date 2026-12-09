@@ -310,15 +310,18 @@ def test_c32b8_is_the_e4m1_bundle():
 
 
 def test_c32_is_the_c32s16_switch():
-    """j1046 / fbdaee8: default C32 is s16mixk = C32S16 (16 slots/group, 256 local pages, 9,655 global pages) +
-    ERGO_KV_SLAB=1 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) + ERGO_CP_SHARED_S=7 +
-    ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv, differing from C32S16 only in those fields."""
+    """j1046 / fbdaee8 + #105: default C32 is s16mixk = C32S16 (16 slots/group, 256 local pages, 16 DP-local drafter
+    slots/group, 9,525 global pages) + ERGO_KV_SLAB=1 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) +
+    ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv, differing from C32S16 only in those fields."""
     from dataclasses import fields
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
 
     a, s16 = S.PROFILES["C32"], S.PROFILES["C32S16"]
     p, env = S.get("C32"), _env("C32")
-    assert (p.layout, p.global_pages, p.max_seqs, p.local_pages, p.dspark_n) == ("v1cpsg8-c32-e4m1-s2000", 9655, 16, 256, 6)
+    assert (p.layout, p.global_pages, p.max_seqs, p.local_pages, p.dspark_n, p.dspark_track_per_group) == (
+        "v1cpsg8-c32-e4m1-s2000", 9525, 16, 256, 6, 16,
+    )
+    assert p.dspark_track_per_group >= p.max_seqs and env["ERGO_DSPARK_TRACK_PER_GROUP"] == "16"
     assert p.dspark_adaptive and env["ERGO_DSPARK_ADAPTIVE"] == "1"
     assert env["ERGO_KV_SLAB"] == "1" and env["THP_MEM_ALLOC_ENABLE"] == "1"
     assert env["ERGO_CP_SHARED_S"] == "7" and env["ERGO_CP_FLAT_BANKS"] == "2"

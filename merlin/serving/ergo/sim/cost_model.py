@@ -111,6 +111,28 @@ class ErgoCostConfig:
         )
 
     @classmethod
+    def c32_s16mixk(cls) -> "ErgoCostConfig":
+        """Calibrated to j1046/j1048 C32 s16mixk (6-bit E4M1, nkiv, block_rows=32:2, pre_rowcoll=1,
+        ERGO_CP_SHARED_S=7, ERGO_CP_FLAT_BANKS=2, ERGO_KV_SLAB v3 ~1.0 ms/op; override host_kv_* to 3.5 for
+        pre-fix j1048 slab v2 or 0.35 for target bench rate)."""
+        return cls(
+            name="ergo-c32-e4m1-s16mixk",
+            prefill_lnc_balance=True,
+            decode_block_layers=2,
+            decode_a_out_sync_bug=False,
+            decode_local_attn_fused=True,
+            decode_local_ms_per_layer=0.22,
+            decode_moe_1pass=True,
+            decode_cp_shared_s=7,
+            decode_cp_flat_v2=True,
+            dspark_batched=True,
+            host_gap_decode_ms=7.8,
+            host_gap_prefill_ms=7.8,
+            host_kv_fill_ms_per_page=1.0,
+            host_kv_spill_ms_per_page=1.0,
+        )
+
+    @classmethod
     def c1_dspark(cls) -> "ErgoCostConfig":
         return cls(
             name="ergo-c1-bf16-dspark",
@@ -134,6 +156,8 @@ class ErgoCostConfig:
         key = profile_name.upper()
         if key == "C1":
             return cls.c1_dspark()
+        if key in ("C32S16", "C32_S16MIXK"):
+            return cls.c32_s16mixk() if dspark_on else cls.c32_plain()
         if key == "C32":
             return cls.c32_dspark() if dspark_on else cls.c32_plain()
         return cls.c32_dspark() if dspark_on else cls.c32_plain()

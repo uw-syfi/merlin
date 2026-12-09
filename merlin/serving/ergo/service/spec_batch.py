@@ -1,7 +1,8 @@
 """Batched DSPARK verify for concurrent requests (C32; profile dspark_batch, default 0 = off). Scheduler half (scaffold);
 the engine / drafter / verify half is dspark's (interface agreed 2026-12-05):
 
-- Every request becomes dspark-tracked at admission (up to dspark_max_track), so the drafter writes its context from
+- Every request becomes dspark-tracked at admission (up to dspark_max_track, or dspark_track_per_group per DP group
+  when > 0: DP-local drafter slots), so the drafter writes its context from
   its prefill rows on; a tracked request stays tracked for life (its draft ring would restart empty otherwise).
 - A decode step turns some tracked requests' decode rows into verify blocks: the anchor (the last token) plus the
   latest drafts, as n + 1 consecutive one-token rows in the request's OWN DP group (its window is there: no lsync),
@@ -9,7 +10,8 @@ the engine / drafter / verify half is dspark's (interface agreed 2026-12-05):
   dspark_batch_rows (default 32: every decoding sequence at C32; 0 = max_decode_rows) and their max_tokens /
   max_context budget allows n + 1 more tokens;
   the least recently decoded go first. The others decode one row as usual.
-- StepBatch.spec = {rid: {"n": n, "drafts": [...]}} for verify blocks, {rid: {"n": n, "drafts": None}} for tracked
+- StepBatch.spec = {rid: {"n": n, "drafts": [...], "g": owner group}} for verify blocks, {rid: {"n": n, "drafts": None,
+  "g": owner group}} for tracked
   requests' other rows (plain decode, prefill) - the drafter writes their context too.
 - The engine returns SpecOut(tokens, drafts) per tracked request: the target argmax of each sampled piece and the next
   proposal (from the accepted anchor). complete() accepts k = accept_len(drafts, tokens) per request, emits
@@ -61,7 +63,11 @@ class BatchSpecScheduler(Scheduler):
 
     def _place(self, r, g, hit, *a, **k):
         res = super()._place(r, g, hit, *a, **k)
-        if len(self.tracked) < int(self.prof.dspark_max_track):
+        per = int(getattr(self.prof, "dspark_track_per_group", 0) or 0)
+        if per > 0:  # DP-local drafter slots: cap per group (each group holds its own rings)
+            if sum(1 for q in self.tracked if q in self.reqs and self.reqs[q].group == g) < per:
+                self.tracked.add(r.rid)
+        elif len(self.tracked) < int(self.prof.dspark_max_track):
             self.tracked.add(r.rid)
         return res
 
@@ -75,7 +81,13 @@ class BatchSpecScheduler(Scheduler):
     # ------------------------------------------------------------------------------------------ steps
     def schedule(self) -> StepBatch | None:
         b = super().schedule()
-        if b is None or not self.tracked:
+        if b is None:
+            return b
+        if b.kind == "decode":
+            untracked = sum(1 for s in b.seqs if s.rid not in self.tracked)
+            if untracked:
+                self.stats["spec_untracked_decode"] = self.stats.get("spec_untracked_decode", 0) + untracked
+        if not self.tracked:
             return b
         n = self.n
         spec = {}
@@ -122,7 +134,7 @@ class BatchSpecScheduler(Scheduler):
                 skipped.add(s.rid)
                 continue
             if s.rid in self.tracked and s.rid not in spec:
-                spec[s.rid] = {"n": n, "drafts": None}
+                spec[s.rid] = {"n": n, "drafts": None, "g": self.reqs[s.rid].group}
         if skipped:
             self.stats["spec_ctx_skips"] = self.stats.get("spec_ctx_skips", 0) + len(skipped)
         b.spec = spec

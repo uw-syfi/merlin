@@ -106,13 +106,73 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
                 history = history + [rng.randrange(100, 50_000) for _ in range(delta)]
         return events
 
+    if name == "agentx-c1-subagents":
+        # 1 depth-0 lane that fans out concurrent depth-1 subagents (reproducing j1049's subagent overlap
+        # where C1's serial DSparkScheduler drops concurrent sequences to plain decode).
+        history = [rng.randrange(100, 50_000) for _ in range(4096)]
+        prev_rid = None
+        for turn in range(6):
+            d0_rid = rid
+            rid += 1
+            events.append(
+                TraceEvent(
+                    rid=d0_rid,
+                    arrive_s=0.0,
+                    prompt_ids=list(history),
+                    max_tokens=96,
+                    after_rid=prev_rid,
+                    think_s=0.0 if turn == 0 else 0.2,
+                )
+            )
+            if turn in (1, 2, 3, 4):
+                sub_prompt = list(history[:2048]) + [rng.randrange(100, 50_000) for _ in range(1536)]
+                sub_rid = rid
+                rid += 1
+                events.append(
+                    TraceEvent(
+                        rid=sub_rid,
+                        arrive_s=0.0,
+                        prompt_ids=sub_prompt,
+                        max_tokens=80,
+                        after_rid=prev_rid,
+                        think_s=0.25,
+                    )
+                )
+            prev_rid = d0_rid
+            history = history + [rng.randrange(100, 50_000) for _ in range(512)]
+        return events
+
+    if name == "agentx-c32-pressure":
+        # 64-lane returning-turn C32 workload (16 active slots/group across 4 DP groups) exercising
+        # dspark_track_per_group capacity and host-KV eviction/refill waves.
+        shared_sys = [rng.randrange(100, 50_000) for _ in range(2048)]
+        for lane in range(64):
+            history = list(shared_sys) + [rng.randrange(100, 50_000) for _ in range(6144)]
+            prev_rid = None
+            for turn in range(2):
+                events.append(
+                    TraceEvent(
+                        rid=rid,
+                        arrive_s=lane * 0.02 if turn == 0 else 0.0,
+                        prompt_ids=list(history),
+                        max_tokens=40 if turn == 0 else 48,
+                        after_rid=prev_rid,
+                        think_s=0.0 if turn == 0 else 0.5,
+                    )
+                )
+                prev_rid = rid
+                rid += 1
+                history = history + [rng.randrange(100, 50_000) for _ in range(1024)]
+        return events
+
     if name == "agentx-mini":
         n_lanes, turns_per_lane, init_len, delta_len, out_len = 8, 3, 2048, 512, 32
     elif name == "agentx-medium":
         n_lanes, turns_per_lane, init_len, delta_len, out_len = 16, 4, 4096, 1024, 64
     else:
         raise ValueError(
-            f"Unknown trace {name!r}; choices: single-long, agentx-mini, agentx-medium, agentx-long"
+            f"Unknown trace {name!r}; choices: single-long, agentx-mini, agentx-medium, agentx-long, "
+            "agentx-c1-subagents, agentx-c32-pressure"
         )
 
     shared_sys = [rng.randrange(100, 50_000) for _ in range(512)]
@@ -223,7 +283,43 @@ def _parse_kv(items: list[str]) -> dict[str, Any]:
     return out
 
 
-def run_replay(
+@dataclass(frozen=True)
+class ReplayDiagnostics:
+    """Scheduler-level host state-machine diagnostics captured during CPU replay (#106)."""
+
+    decode_seq_steps: int = 0
+    verify_seq_steps: int = 0
+    plain_fallback_seq_steps: int = 0
+    untracked_decode_seq_steps: int = 0
+    max_step_kv_ops: int = 0
+    total_kv_ops: int = 0
+    interactivity_p50_tok_s: float = 0.0
+    interactivity_p90_tok_s: float = 0.0
+
+    @property
+    def plain_decode_pct(self) -> float:
+        return (100.0 * self.plain_fallback_seq_steps / self.decode_seq_steps) if self.decode_seq_steps > 0 else 0.0
+
+    @property
+    def untracked_decode_pct(self) -> float:
+        return (100.0 * self.untracked_decode_seq_steps / self.decode_seq_steps) if self.decode_seq_steps > 0 else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "decode_seq_steps": self.decode_seq_steps,
+            "verify_seq_steps": self.verify_seq_steps,
+            "plain_fallback_seq_steps": self.plain_fallback_seq_steps,
+            "untracked_decode_seq_steps": self.untracked_decode_seq_steps,
+            "plain_decode_pct": round(self.plain_decode_pct, 2),
+            "untracked_decode_pct": round(self.untracked_decode_pct, 2),
+            "max_step_kv_ops": self.max_step_kv_ops,
+            "total_kv_ops": self.total_kv_ops,
+            "interactivity_p50_tok_s": round(self.interactivity_p50_tok_s, 2),
+            "interactivity_p90_tok_s": round(self.interactivity_p90_tok_s, 2),
+        }
+
+
+def run_replay_with_diagnostics(
     profile_name: str,
     trace: list[TraceEvent],
     *,
@@ -232,8 +328,8 @@ def run_replay(
     bench_paths: list[Path | str] | None = None,
     mean_accept_drafts: float = 2.0,
     max_steps: int = 200_000,
-) -> ReplaySummary:
-    """Replay `trace` through Ergo's real scheduler on `ErgoSimRunner`'s virtual clock."""
+) -> tuple[ReplaySummary, ReplayDiagnostics]:
+    """Replay `trace` through Ergo's real scheduler and return both `ReplaySummary` and `ReplayDiagnostics`."""
     prof = S.PROFILES[profile_name]
     if profile_overrides:
         kw = {}
@@ -288,6 +384,12 @@ def run_replay(
         if e.after_rid is not None:
             waiting_dep.setdefault(e.after_rid, []).append(e)
     steps = 0
+    decode_seq_steps = 0
+    verify_seq_steps = 0
+    plain_fallback_seq_steps = 0
+    untracked_decode_seq_steps = 0
+    max_step_kv_ops = 0
+    total_kv_ops = 0
 
     while (ready_queue or waiting_dep or not sched.idle()) and steps < max_steps:
         now = runner.timing.clock.now_s
@@ -302,6 +404,29 @@ def run_replay(
                 runner.timing.clock.advance_to(ready_queue[0].arrive_s)
                 continue
             break
+
+        decode_rids = {s.rid for s in batch.seqs if s.n == 1}
+        if decode_rids:
+            spec = getattr(batch, "spec", None) or {}
+            tracked = getattr(sched, "tracked", None)
+            if tracked is None:
+                t_one = getattr(sched, "track", None)
+                tracked_set = {t_one} if t_one is not None else set()
+            else:
+                tracked_set = tracked
+            for rid in decode_rids:
+                decode_seq_steps += 1
+                info = spec.get(rid)
+                if info is not None and info.get("drafts") is not None:
+                    verify_seq_steps += 1
+                else:
+                    plain_fallback_seq_steps += 1
+                    if dspark_on and rid not in tracked_set:
+                        untracked_decode_seq_steps += 1
+        step_kv_ops = sum(1 for gops in batch.ops for op in gops if op[0] in ("fill", "spill"))
+        total_kv_ops += step_kv_ops
+        if step_kv_ops > max_step_kv_ops:
+            max_step_kv_ops = step_kv_ops
 
         cached_by_rid = {s.rid: sched.reqs[s.rid].cached for s in batch.seqs if s.sample and s.rid in sched.reqs}
         toks = runner.step(batch)
@@ -334,10 +459,44 @@ def run_replay(
             ready_queue.sort(key=lambda e: (e.arrive_s, e.rid))
         steps += 1
 
-    return runner.timing.summary()
+    summary = runner.timing.summary()
+    diag = ReplayDiagnostics(
+        decode_seq_steps=decode_seq_steps,
+        verify_seq_steps=verify_seq_steps,
+        plain_fallback_seq_steps=plain_fallback_seq_steps,
+        untracked_decode_seq_steps=untracked_decode_seq_steps,
+        max_step_kv_ops=max_step_kv_ops,
+        total_kv_ops=total_kv_ops,
+        interactivity_p50_tok_s=(1000.0 / summary.itl_ms_p50) if summary.itl_ms_p50 > 0 else 0.0,
+        interactivity_p90_tok_s=(1000.0 / summary.itl_ms_p90) if summary.itl_ms_p90 > 0 else 0.0,
+    )
+    return summary, diag
 
 
-def _print_single(label: str, s: ReplaySummary) -> None:
+def run_replay(
+    profile_name: str,
+    trace: list[TraceEvent],
+    *,
+    profile_overrides: dict[str, Any] | None = None,
+    cost_overrides: dict[str, Any] | None = None,
+    bench_paths: list[Path | str] | None = None,
+    mean_accept_drafts: float = 2.0,
+    max_steps: int = 200_000,
+) -> ReplaySummary:
+    """Replay `trace` through Ergo's real scheduler on `ErgoSimRunner`'s virtual clock."""
+    summary, _ = run_replay_with_diagnostics(
+        profile_name,
+        trace,
+        profile_overrides=profile_overrides,
+        cost_overrides=cost_overrides,
+        bench_paths=bench_paths,
+        mean_accept_drafts=mean_accept_drafts,
+        max_steps=max_steps,
+    )
+    return summary
+
+
+def _print_single(label: str, s: ReplaySummary, diag: ReplayDiagnostics | None = None) -> None:
     d = s.to_dict()
     print(f"=== {label} ({d['model_name']}) ===")
     print(
@@ -355,6 +514,12 @@ def _print_single(label: str, s: ReplaySummary) -> None:
         f"ITL p50/p90={d['itl_ms_p50']:.1f}/{d['itl_ms_p90']:.1f} ms  "
         f"host_kv fills/spills={d['host_kv_fills']}/{d['host_kv_spills']}"
     )
+    if diag is not None:
+        print(
+            f"  interactivity p50/p90={diag.interactivity_p50_tok_s:.2f}/{diag.interactivity_p90_tok_s:.2f} tok/s/user  "
+            f"plain_decode={diag.plain_decode_pct:.1f}%  untracked={diag.untracked_decode_pct:.1f}%  "
+            f"max_step_kv_ops={diag.max_step_kv_ops}"
+        )
     bd = d.get("breakdown_s") or {}
     tot = sum(bd.values())
     if tot > 0:
@@ -384,7 +549,7 @@ def _print_diff(base: ReplaySummary, cand: ReplaySummary) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Ergo CPU scheduler-in-the-loop replay & A/B projection")
-    ap.add_argument("--profile", default="C32", choices=["C32", "C1"])
+    ap.add_argument("--profile", default="C32", choices=sorted(S.PROFILES))
     ap.add_argument("--trace", default="agentx-mini", help="Built-in trace name or JSON/CSV file path")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--profile-override", action="append", default=[], help="k=v profile override(s)")
@@ -402,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     base_prof_ov = _parse_kv(ns.profile_override)
     base_cost_ov = _parse_kv(ns.cost_override)
 
-    base = run_replay(
+    base, base_diag = run_replay_with_diagnostics(
         ns.profile,
         trace,
         profile_overrides=base_prof_ov,
@@ -410,13 +575,13 @@ def main(argv: list[str] | None = None) -> int:
         bench_paths=ns.bench,
         mean_accept_drafts=ns.mean_accept,
     )
-    _print_single("Baseline", base)
-    out_obj: dict[str, Any] = {"baseline": base.to_dict()}
+    _print_single("Baseline", base, base_diag)
+    out_obj: dict[str, Any] = {"baseline": base.to_dict(), "baseline_diagnostics": base_diag.to_dict()}
 
     if ns.compare_cost or ns.compare_profile or ns.compare_bench:
         cand_prof_ov = {**base_prof_ov, **_parse_kv(ns.compare_profile)}
         cand_cost_ov = {**base_cost_ov, **_parse_kv(ns.compare_cost)}
-        cand = run_replay(
+        cand, cand_diag = run_replay_with_diagnostics(
             ns.profile,
             trace,
             profile_overrides=cand_prof_ov,
@@ -424,9 +589,10 @@ def main(argv: list[str] | None = None) -> int:
             bench_paths=list(ns.bench) + list(ns.compare_bench),
             mean_accept_drafts=ns.mean_accept,
         )
-        _print_single("Candidate", cand)
+        _print_single("Candidate", cand, cand_diag)
         _print_diff(base, cand)
         out_obj["candidate"] = cand.to_dict()
+        out_obj["candidate_diagnostics"] = cand_diag.to_dict()
 
     if ns.json_out is not None:
         ns.json_out.parent.mkdir(parents=True, exist_ok=True)

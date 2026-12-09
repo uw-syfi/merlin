@@ -442,12 +442,12 @@ def test_multi_pad_never_changes_single_sequence_launches():
     ("C32E4", 468, 10400),
     ("C32E4S", 2000, 10400),
     ("C32B8", 2000, 10400),
-    ("C32S16", 2000, 9655),
-    ("C32", 2000, 9655),
+    ("C32S16", 2000, 9525),
+    ("C32", 2000, 9525),
 ])
 def test_c32e4_profile_plan_builds_every_batch(name, split, gp):
-    """efb0e25 / 420eb02 / 55ed1fc / fbdaee8: E4M1 profiles (C32E4, C32E4S, C32B8 at 10,400 pages; C32S16 and
-    flipped C32 at 9,655 pages) cover every SP step up to min(kv_capacity, max_context) and pass check_page."""
+    """efb0e25 / 420eb02 / 55ed1fc / fbdaee8 + #105: E4M1 profiles (C32E4, C32E4S, C32B8 at 10,400 pages; C32S16 and
+    flipped C32 at 9,525 pages with pg=16) cover every SP step up to min(kv_capacity, max_context) and pass check_page."""
     from types import SimpleNamespace
 
     from merlin.serving.ergo.neuron.engine.layout import PRESETS

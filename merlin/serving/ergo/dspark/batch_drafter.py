@@ -111,14 +111,18 @@ def accept_b(pair, prow, dr, *, world: int, B: int, S: int):
 
 
 def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: int, N: int, RS: int, world: int,
-                  mask_id: int, eps: float, window: int, tq: int, kvh: int, D: int, mm, ar):
-    """Batched accept + draft layers. ipb = [prow B*S | drafts B*(S-1) | qpos B*S*N | slot B] (int64),
-    fpb = [qcos B*S*N*D | qsin B*S*N*D] -> (x [B*N, H] fp32, kg [B, 1 + S] int64, e [B, r] fp32)."""
+                  mask_id: int, eps: float, window: int, tq: int, kvh: int, D: int, mm, ar, bl: int = 0, dpn: int = 1,
+                  ag=None):
+    """Batched accept + draft layers. ipb = [prow B*S | drafts B*(S-1) | qpos B*S*N | slot B (| group 1)] (int64),
+    fpb = [qcos B*S*N*D | qsin B*S*N*D] -> (x [B*N, H] fp32, kg [B, 1 + S] int64, e [B, r] fp32).
+    bl > 0: DP-local slots (B = dpn * bl rows, group-major): accept + embedding run globally, the draft layers run
+    this group's bl rows (ipb's last entry: the group) against its own bl-slot ring in place, then x is all-gathered
+    over attn_dp for the vocab-sharded head."""
     o = 0
     prow = ipb[o:o + B * S]; o += B * S
     dr = ipb[o:o + B * (S - 1)].view(B, S - 1); o += B * (S - 1)
     qall = ipb[o:o + B * S * N].view(B, S, N); o += B * S * N
-    slot = ipb[o:o + B]
+    slot = ipb[o:o + B]; o += B
     qcos_all = fpb[0:B * S * N * D].view(B, S, N, D)
     qsin_all = fpb[B * S * N * D:2 * B * S * N * D].view(B, S, N, D)
     dev = ipb.device
@@ -140,7 +144,17 @@ def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: in
     else:
         x = ar(x, "world")
         e = w1.index_select(0, anchor).float()
-    RPs = RP.view(-1, RS).index_select(0, slot)                                  # [B, RS] the rids' slots
+    kg = torch.cat([k.view(B, 1), g], dim=1)
+    Bg = B
+    if bl:  # DP-local slots: slice this group's bl rows (row g * bl + j = local slot j) on its own bl-slot ring
+        gsel = ipb[o:o + 1]
+        sel = lambda t: t.reshape(dpn, bl, *t.shape[1:]).index_select(0, gsel).reshape(bl, *t.shape[1:])  # noqa: E731
+        x = sel(x.view(B, N, H)).reshape(bl * N, H)
+        qpos, qcos, qsin, apos = sel(qpos), sel(qcos), sel(qsin), sel(apos)
+        B = bl
+        RPs = RP.view(bl, RS)
+    else:
+        RPs = RP.view(-1, RS).index_select(0, slot)                               # [B, RS] the rids' slots
     mring = (RPs[:, None, :] < apos[:, None, None]) & (RPs[:, None, :] > qpos[:, :, None] - window)  # [B, N, RS]
     mblk = torch.ones(N, N, dtype=torch.bool, device=dev).tril()
     mask = torch.cat([mring, mblk.view(1, N, N).expand(B, N, N)], dim=2)          # [B, N, RS + N]
@@ -152,7 +166,15 @@ def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: in
         kk = _neox(_rms((h @ W["k"].T).float().view(B, N, kvh, D), W["kn"], eps), qcos, qsin)
         v = (h @ W["v"].T).float().view(B, N, kvh, D)
         qg = q.view(B, N, kvh, gq, D)
-        if isinstance(RK[j], (tuple, list)):  # FP8 rings: the rids' slots dequantized (per-token scales)
+        if bl:  # DP-local BF16 rings: row j reads local slot j directly (no index_select copy)
+            if RK[j].shape != RV[j].shape:
+                Kb = RK[j].view(kvh, D, bl, RS).permute(2, 0, 1, 3)
+                ring_sc = torch.einsum("bnkgd,bkdt->bkgnt", qg.to(mm), Kb).float()
+            else:
+                Kb = RK[j].view(bl, RS, kvh, D)
+                ring_sc = torch.einsum("bnkgd,btkd->bkgnt", qg.to(mm), Kb).float()
+            Vb = RV[j].view(bl, RS, kvh, D)
+        elif isinstance(RK[j], (tuple, list)):  # FP8 rings: the rids' slots dequantized (per-token scales)
             (K8, Ks), (V8, Vs) = RK[j], RV[j]
             if K8.shape == V8.shape:  # kt 0
                 Kb = (_f8(K8.view(-1, RS, kvh, D).index_select(0, slot)) *
@@ -170,7 +192,7 @@ def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: in
         else:                           # [T, kvh, D] (kt 0)
             Kb = RK[j].view(-1, RS, kvh, D).index_select(0, slot)
             ring_sc = torch.einsum("bnkgd,btkd->bkgnt", qg.to(mm), Kb).float()
-        if not isinstance(RV[j], (tuple, list)):
+        if not bl and not isinstance(RV[j], (tuple, list)):
             Vb = RV[j].view(-1, RS, kvh, D).index_select(0, slot)                # [B, RS, kvh, D]
         sc = torch.cat([ring_sc, torch.einsum("bnkgd,bmkd->bkgnm", qg, kk)], dim=-1) * scale
         pmat = torch.softmax(sc.masked_fill(~mask[:, None, None], float("-inf")), dim=-1)
@@ -180,7 +202,9 @@ def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: in
         h2 = _rms(x, W["post"], eps).to(mm)
         a = F.silu((h2 @ W["gate"].T).float()) * (h2 @ W["up"].T).float()
         x = x + ar((a.to(mm) @ W["dT"]).float(), "attn_tp")
-    return x, torch.cat([k.view(B, 1), g], dim=1), e
+    if bl:  # gather every group's rows back (group-major = global slot order) for the vocab-sharded head
+        x = ag(x.contiguous(), "attn_dp").reshape(Bg * N, H)
+    return x, kg, e
 
 
 def prop_head_b(x, kg, e, norm_w, out_w, w1, w2s, vlo, *, B: int, N: int, world: int, eps: float, mm, ag,
@@ -218,14 +242,16 @@ def prop_head_b(x, kg, e, norm_w, out_w, w1, w2s, vlo, *, B: int, N: int, world:
 
 def spec_body_b(caps, ip, fp, ipb, fpb, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w, emb, vlo, out_w, w1, w2s, RK, RV, RP,
                 *, CH: int, dp: int, B: int, S: int, N: int, RS: int, mode: int, world: int, mask_id: int, eps: float,
-                window: int, tq: int, kvh: int, D: int, mm, ar, ag):
-    """ONE batched drafter region per chunk: the context write, then (mode 1) the batched accept + proposal."""
+                window: int, tq: int, kvh: int, D: int, mm, ar, ag, bl: int = 0):
+    """ONE batched drafter region per chunk: the context write, then (mode 1) the batched accept + proposal.
+    bl > 0: DP-local slots (bl per group; other groups' rows map to scratch, draft layers run this group's rows)."""
     ctx_part_b(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, CH=CH, dp=dp, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag,
                scratch=RS - 1)  # slot 0's last ring index is the shared scratch entry
     if mode == 0:
         return torch.zeros(B, N + 1 + S, dtype=torch.long, device=ip.device)
     x, kg, e = prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, B=B, S=S, N=N, RS=RS, world=world,
-                             mask_id=mask_id, eps=eps, window=window, tq=tq, kvh=kvh, D=D, mm=mm, ar=ar)
+                             mask_id=mask_id, eps=eps, window=window, tq=tq, kvh=kvh, D=D, mm=mm, ar=ar,
+                             bl=bl, dpn=dp, ag=ag)
     return prop_head_b(x, kg, e, norm_w, out_w, w1, w2s, vlo, B=B, N=N, world=world, eps=eps, mm=mm, ag=ag,
                        w1rep=w1.shape[0] != emb.shape[0])
 
@@ -233,20 +259,27 @@ def spec_body_b(caps, ip, fp, ipb, fpb, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w
 # ------------------------------------------------------------------------------------------------ the drafter
 class BatchDrafter(Drafter):
     """Drafter for several tracked rids at once (C32). Same weights / sharding as Drafter; rings are `max_track`
-    slots; launch / after_step take every tracked rid of the step (batch.spec)."""
+    slots (or `per_group` DP-local slots per DP group when `per_group > 0`); launch / after_step take every
+    tracked rid of the step (batch.spec)."""
 
     def __init__(self, ops, src, n: int = 3, max_track: int = 32, window: int | None = None, kt: int | None = None,
-                 ring8: bool | None = None):
+                 ring8: bool | None = None, per_group: int | None = None):
         from merlin.serving.ergo.neuron.engine.neuron_ops import FUSED_BATCHED_MSG
         lim = str(getattr(ops, "options", {}).get("local_attn", "torch"))
         if lim in ("fused", "fusedn"):
             raise ValueError(FUSED_BATCHED_MSG.format(lim))
-        self.max_track = int(max_track)
+        # DP-local slots (80fdcd0, verified j732-j1048): pg slots per DP group, each group's ring holds only the
+        # rids it owns (spec[rid]["g"]); slot ids stay global (group g's slot j = g * pg + j = proposal row).
+        self.pg = int(per_group if per_group is not None else os.environ.get("ERGO_DSPARK_TRACK_PER_GROUP", "0") or 0)
+        self.dpn = int(ops.layout.attn_dp)
+        self.max_track = self.dpn * self.pg if self.pg else int(max_track)
         self.ring8 = RING8 if ring8 is None else bool(ring8)
+        assert not (self.pg and self.ring8), "DP-local slots with FP8 rings: not built"
         super().__init__(ops, src, n=n, window=window, kt=kt)
         self.ring_impl = "torch"  # (attn's ring kernel has no slot / batch dimension yet)
         self.slot_of: dict[int, int] = {}
         self.free = list(range(self.max_track))[::-1]
+        self.free_g = self._free_g()
         self.prev: dict[int, list] = {}  # rid -> the drafts the engine last proposed (host accept for stats)
         self.used: dict[int, int] = {}  # rid -> the last step it had rows (LRU eviction of finished rids' slots)
         self._now = 0
@@ -254,7 +287,7 @@ class BatchDrafter(Drafter):
     def _alloc_ring(self, ring=None):
         RS = int(self.window + 128)
         self.RS, self.ring = RS, RS - 1
-        T = self.max_track * RS
+        T = (self.pg or self.max_track) * RS  # DP-local: this group's pg slots only
         L, dev, mm = len(self.Lw), self.ops.dev, self.mm
         kshape = (self.kvh, self.D, T) if self.kt else (T, self.kvh, self.D)
         if self.ring8:  # FP8 rings + per-token scales (allocated as uint8, viewed as float8 off CPU: cp_attn's "f8")
@@ -281,9 +314,20 @@ class BatchDrafter(Drafter):
         from libtorch_neuronx_lite.compile.native_backend import register
         self.r_spec_b = torch.compile(spec_body_b, backend=register(), fullgraph=True, dynamic=False)
 
+    def _free_g(self) -> dict:
+        """DP-local: each group's free global slot ids (group g: g * pg .. g * pg + pg - 1)."""
+        return {g: list(range(g * self.pg, (g + 1) * self.pg))[::-1] for g in range(self.dpn)} if self.pg else {}
+
+    def _lslot(self, s: int) -> int | None:
+        """A global slot id -> this rank's local ring slot (DP-local: None for another group's slot)."""
+        if not self.pg:
+            return s
+        return s % self.pg if s // self.pg == self.ops.g else None
+
     def reset(self):
         super().reset()
         self.slot_of, self.free, self.prev, self.used = {}, list(range(self.max_track))[::-1], {}, {}
+        self.free_g = self._free_g()
 
     def release(self, rid) -> None:
         """A rid stops being tracked (finished / cancelled): its slot is free (positions cleared on device)."""
@@ -293,26 +337,32 @@ class BatchDrafter(Drafter):
         if s is None:
             return
         RS, dev = self.RS, self.RP.device
-        if dev.type == "cpu":
-            self.RP[s * RS:(s + 1) * RS] = EMPTY
+        ls = self._lslot(s)
+        if ls is None:  # DP-local: another group's slot — not held in this rank's ring
+            pass
+        elif dev.type == "cpu":
+            self.RP[ls * RS:(ls + 1) * RS] = EMPTY
         else:  # (device: no eager index_copy_ / slice write on the region-shared ring tensor - j498 "Can't call
             #     ReserveSpace on shared storage"; a whole-tensor copy_ works, as reset's): read back, clear, copy in
             rp = self.RP.cpu()
-            rp[s * RS:(s + 1) * RS] = EMPTY
+            rp[ls * RS:(ls + 1) * RS] = EMPTY
             self.RP.copy_(rp.to(dev))
-        self.free.append(s)
+        (self.free_g[s // self.pg] if self.pg else self.free).append(s)
 
-    def _slot(self, rid, present=()):
+    def _slot(self, rid, present=(), group: int | None = None):
         """rid's slot; a new rid takes a free one, else the least recently used rid's not in this step (the engine
-        does not see requests end: a finished rid's slot lingers until reused; the scheduler tracks <= max_track)."""
+        does not see requests end: a finished rid's slot lingers until reused; the scheduler tracks <= max_track).
+        DP-local: allocates within the rid's owner group (`group`)."""
         s = self.slot_of.get(rid)
         if s is None:
-            if not self.free:
-                old = [r for r in self.slot_of if r not in present]
+            free = self.free_g.get(group, []) if self.pg else self.free
+            if not free:
+                old = [r for r in self.slot_of
+                       if r not in present and (not self.pg or self.slot_of[r] // self.pg == group)]
                 if old:
                     self.release(min(old, key=lambda r: self.used.get(r, -1)))
-            if self.free:
-                s = self.slot_of[rid] = self.free.pop()
+            if free:
+                s = self.slot_of[rid] = free.pop()
         if s is not None:
             self.used[rid] = self._now
         return s
@@ -340,7 +390,15 @@ class BatchDrafter(Drafter):
         S = N + 1
         self._now += 1
         present = {s_.rid for s_ in batch.seqs}
-        tracked = {rid for rid in batch.spec if rid in present and self._slot(rid, present) is not None}
+        own = {}  # DP-local: each tracked rid's owner group (spec["g"]; else its sampled / first row's group)
+        if self.pg:
+            for s_ in batch.seqs:
+                if s_.rid in batch.spec and (s_.sample or s_.rid not in own):
+                    own[s_.rid] = s_.group
+            for rid, info in batch.spec.items():
+                if isinstance(info, dict) and info.get("g") is not None:
+                    own[rid] = int(info["g"])
+        tracked = {rid for rid in batch.spec if rid in present and self._slot(rid, present, own.get(rid)) is not None}
         rows_g = {g: [] for g in range(dp)}
         mx = {}
         r_in_g = {g: 0 for g in range(dp)}
@@ -373,16 +431,22 @@ class BatchDrafter(Drafter):
             Ts = _bucket(max(len(v) for v in ops.samp.values()) or 1)
             where = {(sq.rid, sq.start): (g if dp > 1 else 0) * Ts + j for g, v in ops.samp.items()
                      for j, sq in enumerate(v)}
-            rids = sorted(samp)
-            B = _bb(self.max_track)  # (fixed: padding rids repeat row 0; one graph whatever the number verifying)
-            assert len(rids) <= B, (len(rids), B)
+            if self.pg:  # DP-local: rows in global slot order (B = dp * pg, row b = slot b)
+                B = self.max_track
+                rows = sorted((self.slot_of[rid], rid) for rid in samp)
+            else:
+                B = _bb(self.max_track)  # (fixed: padding rids repeat row 0; one graph whatever the number verifying)
+                rows = list(enumerate(sorted(samp)))
+            assert len(rows) <= B, (len(rows), B)
+            by_row = dict(rows)
+            first = rows[0][1]
             prow = torch.zeros(B, S, dtype=torch.long)
             drs = torch.full((B, S - 1), -1, dtype=torch.long)
             qpos = torch.zeros(B, S, N, dtype=torch.long)
             slot = torch.zeros(B, dtype=torch.long)
             pieces = {}
             for b in range(B):
-                rid = rids[min(b, len(rids) - 1)]
+                rid = by_row.get(b, first)
                 ps = sorted(samp[rid], key=lambda s_: s_.start)
                 info = batch.spec[rid]
                 if info.get("drafts") is not None and 2 <= len(ps) <= S:  # verify block of n_i = len(ps) - 1 <= N drafts
@@ -399,13 +463,14 @@ class BatchDrafter(Drafter):
                     p0 = last.end - 1
                 prow[b] = torch.tensor(rr, dtype=torch.long)
                 qpos[b] = torch.stack([torch.arange(p0 + kk + 1, p0 + kk + 1 + N) for kk in range(S)])
-                slot[b] = self.slot_of[rid]
-                if b < len(rids):
+                slot[b] = b if self.pg else self.slot_of[rid]
+                if b in by_row:
                     pieces[rid] = ps
             qcos, qsin = neox_tables(qpos.reshape(-1), D, self.theta)
-            ipb = torch.cat([prow.reshape(-1), drs.reshape(-1), qpos.reshape(-1), slot])
+            ipb = torch.cat([prow.reshape(-1), drs.reshape(-1), qpos.reshape(-1), slot]
+                            + ([torch.tensor([ops.g], dtype=torch.long)] if self.pg else []))
             fpb = torch.cat([qcos.reshape(-1), qsin.reshape(-1)])
-            prop = (ipb, fpb, B, rids, pieces, prow)
+            prop = (ipb, fpb, B, rows, pieces, prow)
         calls = []
         for c in range(nch):
             mine = rows_g.get(ops.g, [])[c * CH:(c + 1) * CH]
@@ -417,7 +482,10 @@ class BatchDrafter(Drafter):
             newpos = torch.full((dp * CH,), EMPTY, dtype=torch.long)
             for g in range(dp):
                 for q, (_, rid, p_) in enumerate(rows_g[g][c * CH:(c + 1) * CH]):
-                    slots[g * CH + q] = self.slot_of[rid] * RS + p_ % self.ring
+                    ls = self._lslot(self.slot_of[rid])
+                    if ls is None:  # DP-local: another group's rid — its owner group writes it
+                        continue
+                    slots[g * CH + q] = ls * RS + p_ % self.ring
                     newpos[g * CH + q] = p_
             ccos, csin = neox_tables(cpos, D, self.theta)
             ip = torch.cat([rows, slots, newpos])
@@ -437,9 +505,9 @@ class BatchDrafter(Drafter):
         ops = self.ops
         caps = self._caps()
         N, S = self.n, self.n + 1
-        B = _bb(self.max_track)
+        B = self.max_track if self.pg else _bb(self.max_track)
         ipb = self._dev(prop[0]) if prop is not None else \
-            self._dev(torch.zeros(B * (S + S - 1 + S * N + 1), dtype=torch.long))
+            self._dev(torch.zeros(B * (S + S - 1 + S * N + 1) + (1 if self.pg else 0), dtype=torch.long))
         fpb = self._dev(prop[1]) if prop is not None else self._dev(torch.zeros(2 * B * S * N * self.D))
         out = None
         for ip, fp, meta in calls:
@@ -448,7 +516,8 @@ class BatchDrafter(Drafter):
                              ops.out, self.w1, self.w2s, self.RK, self.RV, self.RP, CH=meta["CH"],
                              dp=ops.layout.attn_dp, B=B, S=S, N=N, RS=self.RS, mode=meta["mode"],
                              world=ops.layout.world, mask_id=self.mask_id, eps=self.eps, window=self.window, tq=self.tq,
-                             kvh=self.kvh, D=self.D, mm=self.mm, ar=ops.coll.ar, ag=ops.coll.ag)
+                             kvh=self.kvh, D=self.D, mm=self.mm, ar=ops.coll.ar, ag=ops.coll.ag,
+                             **({"bl": self.pg} if self.pg else {}))
         self._t["launch_ms"] = (_t.perf_counter() - t0) * 1e3
         if prop is None:
             return None
@@ -459,9 +528,9 @@ class BatchDrafter(Drafter):
     def _host_hooks_b(self, batch, prop, out) -> None:
         """CPU tests: log each rid's own proposal and apply `override` (oracle drafts) in the step's output."""
         N = self.n
-        _, _, B, rids, pieces, _ = prop
+        _, _, B, rows, pieces, _ = prop
         res = out.tolist()
-        for b, rid in enumerate(rids):
+        for b, rid in rows:
             k, g = res[b][N], res[b][N + 1:]
             ps = pieces[rid]
             verify = batch.spec[rid].get("drafts") is not None and 2 <= len(ps) <= N + 1
@@ -480,12 +549,12 @@ class BatchDrafter(Drafter):
         if h is None:
             return out
         _, dev_out, prop = h
-        _, _, B, rids, pieces, prow = prop
+        _, _, B, rows, pieces, prow = prop
         res = dev_out.cpu().tolist()
         pt = getattr(self.ops, "pieces_at", {})
         pr = pair.cpu().view(self.ops.layout.world, -1, 2) if pair is not None else None  # (SpecPending: its own pair)
         N = self.n
-        for b, rid in enumerate(rids):
+        for b, rid in rows:
             ps = pieces[rid]
             info = batch.spec[rid]
             verify = info.get("drafts") is not None and 2 <= len(ps) <= N + 1  # block of n_i = len(ps) - 1 drafts
@@ -512,12 +581,13 @@ class BatchDrafter(Drafter):
         return out
 
 
-def attach_batch(ops, n: int = 3, max_track: int = 32, src=None, window: int | None = None) -> BatchDrafter:
+def attach_batch(ops, n: int = 3, max_track: int = 32, src=None, window: int | None = None,
+                 per_group: int | None = None) -> BatchDrafter:
     """The batched drafter (profile dspark_batch > 0; window: ERGO_DSPARK_WINDOW, else 4096 at C32 - 32 slots of the
     trained 32768 would take 2.7 GB per rank)."""
     from .drafter import CheckpointSource
     w = window or int(os.environ.get("ERGO_DSPARK_WINDOW", "4096"))
-    d = BatchDrafter(ops, src or CheckpointSource(), n=n, max_track=max_track, window=w)
+    d = BatchDrafter(ops, src or CheckpointSource(), n=n, max_track=max_track, window=w, per_group=per_group)
     ops.dspark = d
     return d
 
@@ -646,7 +716,7 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
     if c["kind"] == "specb_mirror":
         from merlin.serving.ergo.neuron.engine.warmup import make_batch
         b = make_batch(c["plain"], step, groups, global_pages, local_pages, cp, smap=smap)
-        b.spec = {0: {"n": n, "drafts": None}}
+        b.spec = {0: {"n": n, "drafts": None, "g": 0}}
         return b
     gp, lp = max(1, global_pages - 1), max(1, local_pages - 1)
     if "lay" in c:  # warmup.verify_guard_cases explicit layouts: per-group block sizes (S=n+1, 1=plain), ending at ctx
@@ -662,7 +732,8 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
                 lpages = [(lb + i + 7 * rid) % lp for i in range((ctx - 1) // PAGE - lb + 1)]
                 for t in range(S_):
                     seqs.append(SeqRows(rid, g, p_ + t, [3], gpages, lb, lpages, True))
-                spec[rid] = {"n": S_ - 1, "drafts": [3] * (S_ - 1)} if S_ > 1 else {"n": n, "drafts": None}
+                spec[rid] = ({"n": S_ - 1, "drafts": [3] * (S_ - 1), "g": g} if S_ > 1
+                             else {"n": n, "drafts": None, "g": g})
                 rid += 1
         return StepBatch(step, "decode", seqs, [[] for _ in range(groups)], spec=spec)
     S, r, ctx = n + 1, c["B"], c["ctx"]
@@ -681,7 +752,7 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
             lpages = [(lbase + i + 7 * rid) % lp for i in range(last - lbase + 1)]
             for t in range(S):
                 seqs.append(SeqRows(rid, g, p + t, [3], gpages, lbase, lpages, True))
-            spec[rid] = {"n": n, "drafts": [3] * n}
+            spec[rid] = {"n": n, "drafts": [3] * n, "g": g}
             rid += 1
         for _ in range(int(c["np"]) if "np" in c else r - nv * S):  # tracked plain decode rows (context write + prop)
             gpages = (gated_pages(smap, npg, rid) if _gated(smap) else
@@ -689,6 +760,6 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
             seqs.append(SeqRows(rid, g, ctx - 1, [3], gpages, window_first_page(ctx - 1),
                                 [(window_first_page(ctx - 1) + i + 7 * rid) % lp
                                  for i in range((ctx - 1) // PAGE - window_first_page(ctx - 1) + 1)], True))
-            spec[rid] = {"n": n, "drafts": None}
+            spec[rid] = {"n": n, "drafts": None, "g": g}
             rid += 1
     return StepBatch(step, "decode", seqs, [[] for _ in range(groups)], spec=spec)

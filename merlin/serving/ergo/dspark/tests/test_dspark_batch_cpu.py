@@ -83,10 +83,12 @@ def _rank(rank, tp, dp, port, out_path, mode, ref_path, cp=True, local="torch"):
     ops.set_option("local_attn", local)
     plain = mode == "plain"
     prof = replace(_prof(True), sp_prefill=False, max_seqs=6, max_decode_rows=4, dspark_n=0 if plain else N,
-                   dspark_batch=0 if plain else 1, dspark_batch_rows=8, dspark_max_track=4)
+                   dspark_batch=0 if plain else 1, dspark_batch_rows=8, dspark_max_track=4,
+                   dspark_track_per_group=int(os.environ.get("ERGO_DSPARK_TRACK_PER_GROUP", "0") or 0))
     prompts = _prompts(cfg)
     if not plain:
-        d = BatchDrafter(ops, synth_draft(cfg, window=64), n=N, max_track=4)
+        pg = prof.dspark_track_per_group or None
+        d = BatchDrafter(ops, synth_draft(cfg, window=64), n=N, max_track=4, per_group=pg)
         assert isinstance(d.RK[0], tuple) == (os.environ.get("ERGO_DSPARK_RING8") == "1"), type(d.RK[0])
         ops.dspark = d
         d.log = []  # each rid's own proposals (parity with draft_ref)
@@ -215,6 +217,7 @@ def _ref_drafts(log, prompts, outs, tp, ring8=False):
 @pytest.mark.parametrize("ring8", ["0", "1"])
 def test_batched_verify_equals_plain(tmp_path, monkeypatch, ring8):
     monkeypatch.setenv("ERGO_DSPARK_RING8", ring8)  # FP8 draft rings (the spawned ranks' BatchDrafter reads it)
+    monkeypatch.delenv("ERGO_DSPARK_TRACK_PER_GROUP", raising=False)
     ref_path, plain = _run(tmp_path, "plain")
     assert all(len(plain["outs"][r]) == MAXTOK[r] for r in MAXTOK), {r: len(v) for r, v in plain["outs"].items()}
     for mode in ("oracle", "shared", "real"):
@@ -282,6 +285,7 @@ def test_batched_verify_n5_shared4_equals_plain(tmp_path, monkeypatch, n):
     import sys
     monkeypatch.setenv("ERGO_TEST_DSPARK_N", str(n))
     monkeypatch.setenv("ERGO_TEST_SHARED_S", "4")
+    monkeypatch.delenv("ERGO_DSPARK_TRACK_PER_GROUP", raising=False)
     mod = sys.modules[__name__]
     monkeypatch.setattr(mod, "N", n)
     ref_path, plain = _run(tmp_path, "plain")
@@ -299,6 +303,26 @@ def test_batched_verify_n5_shared4_equals_plain(tmp_path, monkeypatch, n):
             assert len(pairs) >= 10 and same == len(pairs), [p for p in pairs if p[1] != p[2]][:5]
 
 
+def test_batched_verify_per_group_equals_plain(tmp_path, monkeypatch):
+    """80fdcd0 / #105: DP-local drafter slots (ERGO_DSPARK_TRACK_PER_GROUP=2) on 8-rank engine match plain greedy
+    outputs (oracle + real drafts) with 0 accept_mismatch and 100% draft_ref parity."""
+    monkeypatch.delenv("ERGO_DSPARK_RING8", raising=False)
+    monkeypatch.setenv("ERGO_DSPARK_TRACK_PER_GROUP", "2")
+    ref_path, plain = _run(tmp_path, "plain")
+    for mode in ("oracle", "real"):
+        r = _run(tmp_path, mode, ref_path)[1]
+        st = r["stats"]
+        assert r["outs"] == plain["outs"], mode
+        assert st["drafter"].get("accept_mismatch", 0) == 0, st["drafter"]
+        assert st.get("spec_blocks", 0) >= 10, st
+        if mode == "oracle":
+            assert st["spec_accepted"] >= st["spec_blocks"], st
+        else:
+            pairs = _ref_drafts(r["log"], _prompts(_cfg(2)), plain["outs"], 2)
+            same = sum(a == b for _, a, b in pairs)
+            assert len(pairs) >= 20 and same == len(pairs), [p for p in pairs if p[1] != p[2]][:5]
+
+
 def test_batched_verify_adaptive_mix_equals_plain(tmp_path, monkeypatch):
     """dspark_adaptive (5ace5ba): scheduler mixes long (n=6) and short (n=3) verify blocks per rid within a group's
     row budget at SHARED_S=4; drafter handles all lengths in one S=7 graph. Tokens == plain greedy, accept_mismatch==0,
@@ -307,6 +331,7 @@ def test_batched_verify_adaptive_mix_equals_plain(tmp_path, monkeypatch):
     monkeypatch.setenv("ERGO_TEST_DSPARK_N", "6")
     monkeypatch.setenv("ERGO_TEST_SHARED_S", "4")
     monkeypatch.setenv("ERGO_DSPARK_ADAPTIVE", "1")
+    monkeypatch.delenv("ERGO_DSPARK_TRACK_PER_GROUP", raising=False)
     mod = sys.modules[__name__]
     monkeypatch.setattr(mod, "N", 6)
     ref_path, plain = _run(tmp_path, "plain")
@@ -325,3 +350,23 @@ def test_batched_verify_adaptive_mix_equals_plain(tmp_path, monkeypatch):
             pairs = _ref_drafts(r["log"], _prompts(_cfg(2)), plain["outs"], 2)
             same = sum(a == b for _, a, b in pairs)
             assert len(pairs) >= 10 and same == len(pairs), [p for p in pairs if p[1] != p[2]][:5]
+
+
+def test_batched_verify_per_group_equals_plain(tmp_path, monkeypatch):
+    """80fdcd0 / #105: DP-local drafter slots (ERGO_DSPARK_TRACK_PER_GROUP=2) on 8-rank engine match plain greedy
+    outputs (oracle + real drafts) with 0 accept_mismatch and 100% draft_ref parity."""
+    monkeypatch.delenv("ERGO_DSPARK_RING8", raising=False)
+    monkeypatch.setenv("ERGO_DSPARK_TRACK_PER_GROUP", "2")
+    ref_path, plain = _run(tmp_path, "plain")
+    for mode in ("oracle", "real"):
+        r = _run(tmp_path, mode, ref_path)[1]
+        st = r["stats"]
+        assert r["outs"] == plain["outs"], mode
+        assert st["drafter"].get("accept_mismatch", 0) == 0, st["drafter"]
+        assert st.get("spec_blocks", 0) >= 10, st
+        if mode == "oracle":
+            assert st["spec_accepted"] >= st["spec_blocks"], st
+        else:
+            pairs = _ref_drafts(r["log"], _prompts(_cfg(2)), plain["outs"], 2)
+            same = sum(a == b for _, a, b in pairs)
+            assert len(pairs) >= 20 and same == len(pairs), [p for p in pairs if p[1] != p[2]][:5]

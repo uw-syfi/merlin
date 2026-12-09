@@ -47,7 +47,10 @@ class Profile:
     # DSPARK speculative decoding
     dspark_n: int = 0  # draft tokens per verify step (0 = off)
     dspark_batch: int = 0  # > 0 (with dspark_n): batched verify for concurrent requests
-    dspark_max_track: int = 32  # maximum concurrent tracked requests (one draft ring each)
+    dspark_max_track: int = 32  # maximum concurrent tracked requests (global rule when dspark_track_per_group == 0)
+    dspark_track_per_group: int = 0  # > 0: DP-local drafter slots per DP group (replaces dspark_max_track; set
+    #                                  >= max_seqs so every live sequence stays tracked; propagates
+    #                                  ERGO_DSPARK_TRACK_PER_GROUP to workers / BatchDrafter)
     dspark_batch_rows: int = 32  # rows per DP group in a batched verify step (0 = max_decode_rows)
     # API
     greedy_default: bool = True
@@ -108,7 +111,7 @@ PROFILES: dict[str, Profile] = {
                    max_decode_rows=8, sp_prefill=True, prefill_seqs_per_group=1,
                    sp_oldest=True, admit_skip_s=600.0, admit_hit_first=True, admit_dedup=True, decode_target_ms=600.0,
                    # sp_resume_min=2048 (verified j672 on db6363a: halves TTFT for 3-6k uncached tails, fr clean)
-                   sp_resume_min=2048, dspark_n=3, dspark_batch=1,
+                   sp_resume_min=2048, dspark_n=3, dspark_batch=1, dspark_track_per_group=10,
                    engine_options="block=1;cp_fixed_pages=2048;moe_decode=nki;moe_prefill=nki2;"
                                   "block_prefill=1;local_attn=torch;cp_prefill_flat=2",
                    env="ERGO_MOE_ONE_COPY=1;ERGO_DECODE_ROWS=8,64,256,1024;ERGO_CP_FLAT_PAGES=64;"
@@ -144,13 +147,20 @@ PROFILES["C32B8"] = replace(
     PROFILES["C32E4S"], name="C32B8", dspark_n=6,
     engine_options=PROFILES["C32E4S"].engine_options + ";block_rows=32:2;pre_rowcoll=1",
 )
-# C32S16 (3fbd8a1): 16 sequence slots/group + 256 local pages, HBM-neutral by dropping 745 FP8 global pages
-# (+128 local pages * 3 MiB/rank = 0.375 GiB = 745 FP8 global pages -> 9,655 global pages).
+# C32S16 (3fbd8a1 + #105): 16 sequence slots/group + 256 local pages + 16 DP-local drafter slots/group
+# (dspark_track_per_group=16 >= max_seqs so 0% of active sequences fall back to untracked plain decode; j1048 had
+# 8.3% untracked rows at pg=10). Strictly HBM-neutral vs C32B8 (10,400p @ pg=10):
+# - +128 local pages * 3 MiB/rank = 0.375 GiB -> 745 FP8 global pages (LOCAL_PAGE_COST_IN_GLOBAL)
+# - +6 DP-local draft rings * 10.8 MiB/rank = 64.9 MiB -> 130 FP8 global pages (TRACK_EXTRA_PAGE_COST)
+# -> 9,525 global pages/rank (still -173 MiB/rank lighter on draft rings than global 32 slots).
 LOCAL_PAGE_COST_IN_GLOBAL = 745
+TRACK_EXTRA_PAGE_COST = 130
 PROFILES["C32S16"] = replace(
-    PROFILES["C32B8"], name="C32S16", max_seqs=16, local_pages=256,
-    global_pages=PROFILES["C32B8"].global_pages - LOCAL_PAGE_COST_IN_GLOBAL,
-    dspark_batch_global_pages=PROFILES["C32B8"].dspark_batch_global_pages - LOCAL_PAGE_COST_IN_GLOBAL,
+    PROFILES["C32B8"], name="C32S16", max_seqs=16, local_pages=256, dspark_track_per_group=16,
+    global_pages=PROFILES["C32B8"].global_pages - LOCAL_PAGE_COST_IN_GLOBAL - TRACK_EXTRA_PAGE_COST,
+    dspark_batch_global_pages=(
+        PROFILES["C32B8"].dspark_batch_global_pages - LOCAL_PAGE_COST_IN_GLOBAL - TRACK_EXTRA_PAGE_COST
+    ),
 )
 
 
@@ -167,11 +177,12 @@ def _env_set(env: str, **kv) -> str:
     return ";".join(items)
 
 
-# Default C32 = j1046 verified s16mixk (upstream fbdaee8): C32S16 (16 slots/group, 256 local pages, 9,655 global pages)
-# + ERGO_KV_SLAB=1 (windowed v3 on main, PR #98) + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) +
-# ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv. Verified j1046 (fr A=0/B=2/C=22, needles PASS, 159 warmed
-# graphs, 0 on-demand, 192 NKIV ACTIVE / 0 FALLBACK, slab self-check PASS, band-2 hour est. 23.027 GiB vs 23.44 bar);
-# 1-hour AgentX anchor j1048 scored 1,414.2 tok/s/chip (pre-slab-v3 LIFO flush fix).
+# Default C32 = j1046 verified s16mixk (upstream fbdaee8) + #105 DP-local tracking fix: C32S16 (16 slots/group,
+# 256 local pages, 16 DP-local drafter slots/group, 9,525 global pages) + ERGO_KV_SLAB=1 (windowed v3 on main, PR #98)
+# + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) + ERGO_CP_SHARED_S=7 + ERGO_CP_FLAT_BANKS=2 +
+# local_attn=nkiv. Verified j1046 (fr A=0/B=2/C=22, needles PASS, 159 warmed graphs, 0 on-demand, 192 NKIV ACTIVE /
+# 0 FALLBACK, slab self-check PASS, band-2 hour est. 23.027 GiB vs 23.44 bar); 1-hour AgentX anchor j1048 scored
+# 1,414.2 tok/s/chip (pre-slab-v3 LIFO flush fix and pre-pg=16 tracking fix).
 _S16 = PROFILES["C32S16"]
 PROFILES["C32"] = replace(
     _S16, name="C32", dspark_adaptive=True,
@@ -194,6 +205,10 @@ def get(name: str) -> Profile:
         p = replace(p, **kw)
     if p.dspark_batch > 0 and p.dspark_n > 0 and p.dspark_batch_global_pages > 0:
         p = replace(p, global_pages=p.dspark_batch_global_pages)
+    if p.dspark_batch > 0 and p.dspark_n > 0 and p.dspark_track_per_group > 0:
+        env = dict(i.split("=", 1) for i in filter(None, (p.env or "").split(";")))
+        env["ERGO_DSPARK_TRACK_PER_GROUP"] = str(int(p.dspark_track_per_group))
+        p = replace(p, env=";".join(f"{k}={v}" for k, v in env.items()))
     if p.dspark_batch > 0 and p.dspark_n > 0 and p.dspark_batch_env:  # batched DSPARK: its keys replace env's
         env = dict(i.split("=", 1) for i in filter(None, (p.env or "").split(";")))
         env.update(dict(i.split("=", 1) for i in filter(None, p.dspark_batch_env.split(";"))))

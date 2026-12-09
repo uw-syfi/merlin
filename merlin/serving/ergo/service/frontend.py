@@ -373,7 +373,7 @@ class Service:
                                                          "ERGO_CP_SHARED_S", "ERGO_CP_FLAT_BANKS", "ERGO_KV_SLAB",
                                                          "ERGO_DSPARK_DIR", "ERGO_DSPARK_AHEAD", "ERGO_DSPARK_WINDOW",
                                                          "ERGO_DSPARK_RING8", "ERGO_DSPARK_ADAPTIVE",
-                                                         "ERGO_DSPARK_ALLOC_TIME")
+                                                         "ERGO_DSPARK_ALLOC_TIME", "ERGO_DSPARK_TRACK_PER_GROUP")
                                 if k in os.environ})
 
     async def h_config(self, request):

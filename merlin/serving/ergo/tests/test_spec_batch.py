@@ -251,8 +251,12 @@ def test_c32s16_slots_rows_and_local_pool():
     """3fbd8a1: C32S16 scheduling knobs (16 sequence slots/group, 256 local pages, max_decode_rows=8,
     dspark_batch_rows=32, n=6) keep greedy outputs, exceed 8 running/group, and obey row/block/pool bounds."""
     base = S.get("C32S16")
-    assert (base.max_seqs, base.local_pages, base.max_decode_rows, base.dspark_batch_rows) == (16, 256, 8, 32)
-    assert base.global_pages == S.get("C32E4S").global_pages - S.LOCAL_PAGE_COST_IN_GLOBAL == 9655
+    assert (base.max_seqs, base.local_pages, base.max_decode_rows, base.dspark_batch_rows, base.dspark_track_per_group) == (
+        16, 256, 8, 32, 16,
+    )
+    assert (base.global_pages
+            == S.get("C32E4S").global_pages - S.LOCAL_PAGE_COST_IN_GLOBAL - S.TRACK_EXTRA_PAGE_COST
+            == 9525)
     n = 6
     prof = replace(S.PROFILES["STUB"], dspark_n=n, dspark_batch=1, dspark_batch_rows=base.dspark_batch_rows,
                    max_seqs=base.max_seqs, max_decode_rows=base.max_decode_rows, local_pages=base.local_pages,
@@ -488,6 +492,90 @@ def test_alloc_time_needs_dspark_adaptive(monkeypatch):
     assert all(outs[i] == expected(p, 30) for i, p in enumerate(ps))
     st = sched.stats
     assert st["spec_blocks"] > 0 and not st.get("spec_alloc_time_steps") and not st.get("spec_blocks_short"), st
+
+
+def test_track_per_group_and_spec_owner_group():
+    """1461d4a / f7a42a8 / #105: dspark_track_per_group caps tracked rids per DP group independently of
+    dspark_max_track, propagates ERGO_DSPARK_TRACK_PER_GROUP, and every spec entry carries owner group `g`."""
+    prof = replace(S.PROFILES["STUB"], dspark_n=3, dspark_batch=1, dspark_max_track=2, dspark_track_per_group=4,
+                   max_seqs=4, max_decode_rows=4, prefill_chunk=512)
+    sched = make_scheduler(prof, 2)
+    ps = prompts(8, seed=17)
+    for i, p in enumerate(ps):
+        sched.add(i, p, 8, ignore_eos=True)
+    b = sched.schedule()
+    assert b is not None
+    # With 2 groups and dspark_track_per_group=4, all 8 admitted rids are tracked (ignoring dspark_max_track=2).
+    assert len(sched.tracked) == 8
+    for g in range(2):
+        assert sum(1 for r in sched.tracked if sched.reqs[r].group == g) == 4
+    for rid, info in (b.spec or {}).items():
+        assert info.get("g") == sched.reqs[rid].group
+    assert "ERGO_DSPARK_TRACK_PER_GROUP=16" in S.get("C32").env
+    assert "ERGO_DSPARK_TRACK_PER_GROUP=10" in S.get("C32B8").env
+
+
+def test_dp_local_prop_layers_matches_global_bitwise():
+    """80fdcd0 / #105: single-process CPU verification that prop_layers_b with DP-local rings (bl=2, dpn=2)
+    matches global prop_layers_b (bl=0, B=4) bitwise across both DP groups."""
+    import torch
+    from merlin.serving.ergo.dspark.batch_drafter import prop_layers_b
+
+    torch.manual_seed(11)
+    dpn, bl, S, N, RS, world, H, tq, kvh, D, rdim, V = 2, 2, 4, 3, 16, 4, 32, 4, 2, 8, 8, 64
+    B = dpn * bl
+    pair = torch.randn(world, 32, 2)
+    pair[..., 1] = torch.randint(0, V, (world, 32)).float()
+    prow = torch.randint(0, 32, (B, S))
+    dr = torch.randint(0, V, (B, S - 1))
+    qpos = torch.arange(N).view(1, 1, N).expand(B, S, N) + 6
+    slot = torch.arange(B)
+    qcos = torch.randn(B, S, N, D)
+    qsin = torch.randn(B, S, N, D)
+    Lw = [{
+        "in": torch.ones(H), "post": torch.ones(H), "qn": torch.ones(D), "kn": torch.ones(D),
+        "q": torch.randn(tq * D, H) * 0.1, "k": torch.randn(kvh * D, H) * 0.1,
+        "v": torch.randn(kvh * D, H) * 0.1, "oT": torch.randn(tq * D, H) * 0.1,
+        "gate": torch.randn(H, H) * 0.1, "up": torch.randn(H, H) * 0.1, "dT": torch.randn(H, H) * 0.1,
+    }]
+    emb = torch.randn(V, H) * 0.1
+    w1 = torch.randn(V, rdim) * 0.1
+    RK_full = [torch.randn(kvh, D, B * RS) * 0.1]
+    RV_full = [torch.randn(B * RS, kvh, D) * 0.1]
+    RP_full = torch.arange(RS).repeat(B)
+    ipb_g = torch.cat([prow.reshape(-1), dr.reshape(-1), qpos.reshape(-1), slot])
+    fpb = torch.cat([qcos.reshape(-1), qsin.reshape(-1)])
+    ar = lambda t, _name: t  # noqa: E731
+
+    x_ref, kg_ref, e_ref = prop_layers_b(
+        ipb_g, fpb, pair.reshape(-1), Lw, emb, 0, w1, RK_full, RV_full, RP_full,
+        B=B, S=S, N=N, RS=RS, world=world, mask_id=0, eps=1e-6, window=12,
+        tq=tq, kvh=kvh, D=D, mm=torch.float32, ar=ar,
+    )
+    # Run each DP group locally with only its bl-slot slice of RK/RV/RP, then simulate attn_dp all-gather.
+    local_xs = []
+    for g in range(dpn):
+        RK_loc = [RK_full[0][:, :, g * bl * RS:(g + 1) * bl * RS].contiguous()]
+        RV_loc = [RV_full[0][g * bl * RS:(g + 1) * bl * RS].contiguous()]
+        RP_loc = RP_full[g * bl * RS:(g + 1) * bl * RS].contiguous()
+        ipb_l = torch.cat([ipb_g, torch.tensor([g], dtype=torch.long)])
+        # Mock ag that captures this group's local [bl*N, H] output and repeats to shape [B*N, H].
+        captured = {}
+
+        def _ag(t, name):
+            assert name == "attn_dp"
+            captured["x"] = t.clone()
+            return t.unsqueeze(0).expand(dpn, *t.shape).reshape(-1)
+
+        _, kg_l, e_l = prop_layers_b(
+            ipb_l, fpb, pair.reshape(-1), Lw, emb, 0, w1, RK_loc, RV_loc, RP_loc,
+            B=B, S=S, N=N, RS=RS, world=world, mask_id=0, eps=1e-6, window=12,
+            tq=tq, kvh=kvh, D=D, mm=torch.float32, ar=ar, bl=bl, dpn=dpn, ag=_ag,
+        )
+        assert torch.equal(kg_l, kg_ref) and torch.equal(e_l, e_ref)
+        local_xs.append(captured["x"])
+    x_dp = torch.cat(local_xs, dim=0)
+    assert torch.equal(x_dp, x_ref)
 
 
 
