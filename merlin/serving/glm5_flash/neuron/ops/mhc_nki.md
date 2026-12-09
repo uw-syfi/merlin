@@ -291,3 +291,76 @@ region). The self-test (2 cases) passed on device at 3.3e-3 (fault inf). The reg
 production prefill regions with the kernels (attn_kda M 16384: 61.5 s, attn_dsa M 16384 C 8192: 148.6 s), 0 kernel
 spills, layer spills 0 (region SB spills: 23 / 1307 tensors, the XLA tensors of the region). The same gate run
 device-free on the final tree (hc_pre_norm_pf2 in production): both compile, 0 kernel spills (SB spills 26 / 1302).
+
+## Latency layout (l64) boundary kernels (`mhc_l64_nki.py`)
+
+Decode mHC kernels of the 64-rank latency layout (`decode_layout="l64"`, profiles C1 / C2 / C4; wired in a later PR).
+Ported from the glm-8k1k-c1 / glm-8k1k-c1-mtp campaigns (glm5-trn2 00974375) with only the served variants.
+
+**Design.** One mHC launch per site; the cross-rank sum of each attention / FFN partial runs inside the mHC kernel that
+consumes it, and the previous site's Sinkhorn runs under that collective:
+
+| kernel | where | does |
+|---|---|---|
+| `hc_pre_norm20z_tkg` | block entry | fused20's `hc_pre_norm20_tkg` without the Sinkhorn: coefz = pre, post, raw comb logits |
+| `gpost_pre_norm20z_tkg` | every seam (attention -> FFN, FFN -> next attention) | all-reduce + deferred Sinkhorn + hc_post + the next block's hc_pre_norm without its Sinkhorn |
+| `gpost20_tkg` | block end | all-reduce + deferred Sinkhorn + hc_post |
+| `gsum_tkg` | MTP layer | the all-reduce alone |
+
+- The all-reduce is `nki.collectives.all_reduce(add)` over groups of n contiguous ranks: n 32 at attention sites (the
+  two TP32 halves hold the same partials), n 64 at FFN sites. At N > 1 rows it reduces a column-block-major copy of
+  the partial (16-column blocks), so a row's reduction order does not depend on its position or its batch mates.
+- The deferred Sinkhorn has no dependency on the collective's DMAs, so VectorE runs it during the all-reduce. In the
+  XLA graph this overlap never happens: neuronx-cc schedules graph work after an all-gather, never inside it. At N 2..4
+  the Sinkhorn runs once with row n on partitions 32n..32n+31, then an exact selection matmul broadcasts each row's
+  comb to every partition (bitwise the replicated one, whose cost grows with N).
+- hc_post computes the four y-independent products first. The next block's projection reads the bf16 post-mix
+  streams directly, with the RMS scale folded into z = (mix * rs) * scale + base. The block norm takes
+  sum(col^2) = pre^T G pre from the 4 x 4 Gram matrix of the streams, which is built while TensorE runs the
+  projection. Only xn = bf16(col * r) and h = bf16(xn * w) follow the collapse. N 1 uses projection block 8 and
+  takes rs from trace(G). N > 1 uses block 16 (8 above 8 rows), computes rs per row off VectorE, and extracts the
+  diagonal in two stages.
+
+**Numerics.** The new streams and the block-end output are bitwise fused20's on the summed partial. The coefficients
+are within ~5e-7 of the fp32 reference, against ~1e-3 for fused20, whose error comes from rounding the normalized
+streams to bf16. h is within ~2.9e-3 of the reference, the same as fused20. r comes from the fp32 collapsed row; its
+quadratic form loses precision when the streams cancel in the collapse: 1e-4 at |col| / |x| ~ 3e-2. mHC's positive
+mixes do not cancel like that.
+
+**Measured (Trn2, campaign jobs; C1 chained step on 64 ranks at ctx ~8700 unless noted).**
+- glm-8k1k-c1 j14: folding the FFN hc_post into the next layer's boundary: 14.883 -> 14.675 ms.
+- j17: the Sinkhorn as its own kernel between the site kernel and the in-graph all-gather is slower,
+  14.678 -> 16.524 ms. The engines idle through every all-gather, so the collective moved into the kernel.
+- j25: in-kernel collective. Fold baseline 14.665 ms, HBM all-gather 13.982 ms, all-reduce 12.337 ms; the service
+  loop goes 16.40 -> 13.91 ms. Deterministic and rank-equal. The SBUF all-gather crashed with a DGE out-of-bound
+  access.
+- j19-j24 toolchain findings, both handled in the module:
+  - `wrap_nki` reports no collectives, so `install_collective_detection` flags these kernels for lite.
+  - Lite's NKI cache key ignores closures. In j23 every factory `gsum` ran the first one compiled, so each n now gets
+    its own `__qualname__`.
+- j35: post-all-reduce chain on VectorE, 10.959 -> 10.622 ms, ids bitwise. j39: rs folded into z,
+  10.622 -> 10.443 ms; coefficients vs fp32 2.5e-7 on device (fused20 7.0e-4). j41: Gram-form norm with trace rs and
+  projection block 8, 10.457 -> 10.241 ms.
+- glm-8k1k-c1-mtp j10, iteration of the 4-row verify + drafts: the verify's sums moved into these kernels at N 4
+  (21.80 -> 18.21 ms; verify 19.34 -> 15.81 ms), then the MTP layer's sums too (`gsum`, -> 17.92 ms).
+- j18 NTFF: at N 4 the boundary kernel is VectorE-bound, ~59 us per call against ~37 us at N 1; the replicated
+  Sinkhorn alone is 28.9 us against 20.6 us.
+- perf-sim only, not yet measured on device: the spread Sinkhorn takes the N 4 boundary call from 54.6 to 48.0 us;
+  the N > 1 projection and norm forms then take it from 48.0 to 40.6 us.
+
+**Dropped.**
+- The l64 / l64p variants of fused20 (chunked fnT, PSUM Sinkhorn): no change in j12.
+- The split Sinkhorn kernel `comb20` and its z-boundary kernel (j17).
+- The SBUF / HBM all-gather modes and their tree sum (j25).
+- The GpSimd chain and the `_norm_rows` variants (j35).
+- The rs-fold add-ons (j39: no gain) and the norm variants without trace or block 8 (j41).
+- The replicated Sinkhorn at N 2..4.
+- The probe and diagnostic kernels.
+
+**Tests** (`neuron/tests/test_mhc_l64_nki.py`, NKI simulator with a 1-rank all-reduce, plus BIRSim):
+- Entry, block end and boundary streams bitwise against fused20.
+- Coefficients and h against the fp32 reference over 24 seeds.
+- r under cancellation.
+- 4 simulated ranks: exact group sums, and the boundary on the in-kernel sum.
+- Distinct cache keys and collective detection.
+- NEFFs at world 64.
