@@ -10,6 +10,7 @@ UP_RUN = 8192
 DN_RUN = 8192
 NR_UP = 4
 NR_DN = 4
+PIPE_NPF, PIPE_NPF_E4, PIPE_NR_E4 = 2, 4, 8  # pipe: next-item up runs issued before the back-edge; e4m1 ring slots
 EPS = 1e-12
 
 
@@ -37,10 +38,11 @@ def moe_ep_prefill(
     fepi: bool = True,
     up_run: int = UP_RUN,
     dn_run: int = DN_RUN,
-    nr_up: int = NR_UP,
-    nr_dn: int = NR_DN,
+    nr_up: int | None = None,
+    nr_dn: int | None = None,
     dq: int = 1,
     e4m1: int | bool = False,
+    pipe: bool = False,
 ):
     """Dense-combine EP prefill kernel.
 
@@ -52,9 +54,19 @@ def moe_ep_prefill(
     weight ring buffer on the Sync HWDGE queue (`dq=1`) so ScalarE remains free for PSUM evacuations.
     `fepi=True` (default): precomputes per-expert hi+lo norm weights once into per-program HBM scratch and
     DMA-broadcasts `ds`/`nw` over partitions per item (bitwise equal to `fepi=False`).
+    `pipe=True` (dense / x_exact / fepi only): software-pipelines the item loop so item k-1's epilogue and item
+    k+1's x gather + transposes overlap item k's GEMMs (bitwise equal to `pipe=False`; see the loop below).
+    `nr_up` / `nr_dn` default to 4 ring slots (8 with `pipe` and `e4m1`).
     """
     T1, H = x_all.shape
     W, Tb = item_src.shape
+    pipe = bool(pipe)
+    nr_up = nr_up or (PIPE_NR_E4 if pipe and e4m1 else NR_UP)
+    nr_dn = nr_dn or (PIPE_NR_E4 if pipe and e4m1 else NR_DN)
+    # pipe: the next item's first `npf` up-weight runs are issued before the loop back-edge; with e4m1 the plane
+    # zeroing overlaps item 0 (`pz`) and x^T leaves PSUM through ScalarE (VectorE carries the 6-bit unpack).
+    npf = (PIPE_NPF_E4 if e4m1 else PIPE_NPF) if pipe else 0
+    pz = pipe and bool(e4m1)
     E_L = up.shape[0]
     I = (up.shape[1] * 2048 // 384 if e4m1 else up.shape[1]) // H  # (e4m1: 384 packed words per 2048-byte row)
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
@@ -93,9 +105,14 @@ def moe_ep_prefill(
         w_sl = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
         zt = nl.ndarray((P, H), dtype=bf16 if planes_bf16 else f32, buffer=nl.sbuf)
         nisa.memset(dst=zt, value=0.0)
-        for r0 in range(0, T1, P):
-            nr = min(P, T1 - r0)
-            nisa.dma_copy(dst=o[p * T1 + r0 : p * T1 + r0 + nr, :], src=zt[0:nr, :])
+
+        def zero_plane(**dkw):
+            for r0 in range(0, T1, P):
+                nr = min(P, T1 - r0)
+                nisa.dma_copy(dst=o[p * T1 + r0 : p * T1 + r0 + nr, :], src=zt[0:nr, :], **dkw)
+
+        if not pz:
+            zero_plane()
     else:
         o = nl.ndarray((W, Tb * H), dtype=bf16, buffer=nl.shared_hbm)
 
@@ -169,24 +186,25 @@ def moe_ep_prefill(
         nw_hif = nl.ndarray((1, H), dtype=f32, buffer=nl.sbuf)
     ring = dict(up=0, dn=0, q=0)
 
-    def wdma(dst, src_flat, offset, pattern):
+    def wdma(dst, src_flat, offset, pattern, eid_t=None):
         eng = queues[ring["q"] % len(queues)]
         ring["q"] += 1
         nisa.dma_copy(
             dst=dst,
-            src=src_flat.ap(pattern=pattern, offset=offset, scalar_offset=eid, indirect_dim=0),
+            src=src_flat.ap(pattern=pattern, offset=offset, scalar_offset=eid if eid_t is None else eid_t,
+                            indirect_dim=0),
             dge_mode=hw,
             engine=eng,
         )
 
-    def e4_load(t32, nslot, r, rows, src, off_rows, rstride_rows):
+    def e4_load(t32, nslot, r, rows, src, off_rows, rstride_rows, eid_t=None):
         """Load packed rows into words [128, 512) of ring slot r and unpack in place in 8 bitwise ops."""
         ps, base = nslot * rows * 512, r * rows * 512
 
         def v(k):
             return t32.ap(pattern=[[ps, P], [512, rows], [1, 128]], offset=base + k * 128)
         wdma(t32.ap(pattern=[[ps, P], [512, rows], [1, 384]], offset=base + 128), src, off_rows * 384,
-             [[rstride_rows * 384, P], [384, rows], [1, 384]])
+             [[rstride_rows * 384, P], [384, rows], [1, 384]], eid_t)
         k2 = r % 2 if e4m1 == 2 else 0
         tt, tt2 = e4t[k2][:, 0:rows, :], e4t2[k2][:, 0:rows, :]
         ve = nisa.engine.gpsimd if (e4m1 == 2 and r % 2 == 1) else nisa.engine.vector
@@ -202,19 +220,27 @@ def moe_ep_prefill(
                            operand1=0x0C0C0C0C, engine=ve)
         nisa.tensor_tensor(dst=v(3), data1=tt, data2=tt2, op=nl.bitwise_or, engine=ve)
 
-    def body(_):
+    ve_x = nisa.engine.scalar if pz else nisa.engine.vector
+    # pz: the plane zeroing runs on the ScalarE HWDGE queue behind item 0's x gather (overlapping item 0's GEMMs
+    # instead of delaying them), so the per-item metadata / s2 / ds loads use the Sync queue.
+    sq = nisa.engine.sync if pz else nisa.engine.scalar
+
+    def load_meta(pos_t, eid_t):
+        """Item metadata at table row `pos_t`: expert id -> eid_t, token rows -> src_i."""
         nisa.dma_copy(
-            dst=eid,
-            src=item_e.ap(pattern=[[1, 1], [1, 1]], offset=0, scalar_offset=pos, indirect_dim=0),
+            dst=eid_t,
+            src=item_e.ap(pattern=[[1, 1], [1, 1]], offset=0, scalar_offset=pos_t, indirect_dim=0),
             dge_mode=hw,
             engine=nisa.engine.sync,
         )
         nisa.dma_copy(
             dst=src_i,
-            src=item_src.ap(pattern=[[1, P], [1, 1]], offset=0, scalar_offset=pos, indirect_dim=0),
+            src=item_src.ap(pattern=[[1, P], [1, 1]], offset=0, scalar_offset=pos_t, indirect_dim=0),
             dge_mode=hw,
-            engine=nisa.engine.scalar,
+            engine=sq,
         )
+
+    def load_s2():
         nisa.dma_copy(
             dst=s2[:, 0:IBh],
             src=up_s2t.ap(pattern=[[IBh, P], [1, IBh]], offset=0, scalar_offset=eid, indirect_dim=0),
@@ -226,45 +252,39 @@ def moe_ep_prefill(
                 dst=s2[:, hh * IBh : (hh + 1) * IBh],
                 src=up_s2t.ap(pattern=[[IBh, P], [1, IBh]], offset=hh * P * IBh, scalar_offset=eid, indirect_dim=0),
                 dge_mode=hw,
-                engine=nisa.engine.scalar,
+                engine=sq,
             )
-        if fepi:
-            nisa.dma_copy(
-                dst=ds_t,
-                src=ds.ap(pattern=[[0, P], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
-                dge_mode=hw,
-                engine=nisa.engine.sync,
-            )
-            nisa.dma_copy(
-                dst=nw_t,
-                src=nws.ap(pattern=[[0, P], [1, H]], offset=p * E_L * H, scalar_offset=eid, indirect_dim=0),
-                dge_mode=hw,
-                engine=nisa.engine.scalar,
-            )
-        else:
-            nisa.dma_copy(
-                dst=dsr,
-                src=ds.ap(pattern=[[H, 1], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
-                dge_mode=hw,
-                engine=nisa.engine.sync,
-            )
-            nisa.dma_copy(
-                dst=nwr,
-                src=nw.ap(pattern=[[H, 1], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
-                dge_mode=hw,
-                engine=nisa.engine.scalar,
-            )
-        if dense:
-            nisa.tensor_copy(dst=src_f, src=src_i)
-            nisa.tensor_scalar(dst=vld, data=src_f, op0=nl.less, operand0=float(T))
-            nisa.tensor_scalar(dst=src_f, data=src_f, op0=nl.add, operand0=1.0)
-            nisa.tensor_tensor(dst=src_f, data1=src_f, data2=vld, op=nl.multiply)
-            nisa.tensor_scalar(dst=src_f, data=src_f, op0=nl.add, operand0=-1.0)
-            nisa.tensor_copy(dst=d_i, src=src_f)
+
+    def load_ds(eng=nisa.engine.sync):
+        nisa.dma_copy(
+            dst=ds_t,
+            src=ds.ap(pattern=[[0, P], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
+            dge_mode=hw,
+            engine=eng,
+        )
+
+    def load_nw():
+        nisa.dma_copy(
+            dst=nw_t,
+            src=nws.ap(pattern=[[0, P], [1, H]], offset=p * E_L * H, scalar_offset=eid, indirect_dim=0),
+            dge_mode=hw,
+            engine=nisa.engine.scalar,
+        )
+
+    def dest_rows(d_t):
+        """x / plane row per item row: the token id, or -1 (skipped by the DMAs) for a padding row (src >= T)."""
+        nisa.tensor_copy(dst=src_f, src=src_i)
+        nisa.tensor_scalar(dst=vld, data=src_f, op0=nl.less, operand0=float(T))
+        nisa.tensor_scalar(dst=src_f, data=src_f, op0=nl.add, operand0=1.0)
+        nisa.tensor_tensor(dst=src_f, data1=src_f, data2=vld, op=nl.multiply)
+        nisa.tensor_scalar(dst=src_f, data=src_f, op0=nl.add, operand0=-1.0)
+        nisa.tensor_copy(dst=d_t, src=src_f)
+
+    def load_x(d_t):
         if x_exact:
             nisa.dma_copy(
                 dst=x_sb,
-                src=x_all.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=d_i, indirect_dim=0),
+                src=x_all.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=d_t, indirect_dim=0),
                 oob_mode=nisa.oob_mode.skip,
             )
         else:
@@ -272,6 +292,8 @@ def moe_ep_prefill(
                 dst=x_sb,
                 src=x_all.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=src_i, indirect_dim=0),
             )
+
+    def transpose_x():
         for k0 in range(0, KB, 8):
             ps_t = nl.ndarray((P, 8 * P), dtype=bf16, buffer=nl.psum)
             for k in range(8):
@@ -280,22 +302,28 @@ def moe_ep_prefill(
                     data=x_sb[:, (k0 + k) * P : (k0 + k + 1) * P],
                     engine=nisa.engine.tensor,
                 )
-            nisa.tensor_copy(dst=xT[:, k0 : k0 + 8, :], src=ps_t.reshape((P, 8, P)), engine=nisa.engine.vector)
-        if not fepi:
-            nisa.tensor_copy(dst=ds_b, src=dsr)
-            nisa.tensor_copy(dst=nw_hi, src=nwr)
-            nisa.tensor_copy(dst=nw_hif, src=nw_hi)
-            nisa.tensor_tensor(dst=nw_lof, data1=nwr, data2=nw_hif, op=nl.subtract)
-            nisa.tensor_copy(dst=nw_lo, src=nw_lof)
+            nisa.tensor_copy(dst=xT[:, k0 : k0 + 8, :], src=ps_t.reshape((P, 8, P)), engine=ve_x)
+
+    def up_load(hh, gg, r, eid_t=None):
+        if e4m1:
+            e4_load(w_up32, nr_up, r, nk, upw, (hh * H * Ih + gg * nk * Ih) // 2048, KB, eid_t)
+        else:
+            wdma(w_up[:, r, :], upw, hh * H * Ih + gg * nk * Ih, [[KB * Ih, P], [1, nk * Ih]], eid_t)
+
+    def up_prefetch(npf, eid_t):
+        """The next item's first `npf` up-weight runs into the ring slots its up_phase(npf) will read."""
+        for li in range(npf):
+            up_load(li // (KB // nk), li % (KB // nk), li % nr_up, eid_t)
+
+    def up_phase(npf=0):
         for hh in range(NH):
             ps_u = [nl.ndarray((P, UW), dtype=f32, buffer=nl.psum) for _ in range(NCU)]
             for gg in range(KB // nk):
-                r = ring["up"] % nr_up
+                li = hh * (KB // nk) + gg
+                r = (li if npf else ring["up"]) % nr_up  # prefetched runs sit in slots li % nr_up (up_prefetch)
                 ring["up"] += 1
-                if e4m1:
-                    e4_load(w_up32, nr_up, r, nk, upw, (hh * H * Ih + gg * nk * Ih) // 2048, KB)
-                else:
-                    wdma(w_up[:, r, :], upw, hh * H * Ih + gg * nk * Ih, [[KB * Ih, P], [1, nk * Ih]])
+                if li >= npf:
+                    up_load(hh, gg, r)
                 for j in range(nk):
                     kb = gg * nk + j
                     for c in range(NCU):
@@ -310,6 +338,8 @@ def moe_ep_prefill(
             nisa.tensor_tensor(
                 dst=hb[:, hh * Ih : (hh + 1) * Ih], data1=hr, data2=hr, op=nl.multiply, engine=nisa.engine.vector
             )
+
+    def h_phase():
         for i0 in range(0, NH * IBh, 8):
             nt = min(8, NH * IBh - i0)
             ps_h = nl.ndarray((P, nt * P), dtype=bf16, buffer=nl.psum)
@@ -326,6 +356,8 @@ def moe_ep_prefill(
                     data=ps_h[:, i * P : (i + 1) * P],
                     scale=s2[:, i0 + i : i0 + i + 1],
                 )
+
+    def down_phase():
         for q in range(NQ):
             ps_y = [nl.ndarray((P, CW), dtype=f32, buffer=nl.psum) for _ in range(HQ // CW)]
             if dn_qb:
@@ -382,6 +414,18 @@ def moe_ep_prefill(
                 nisa.tensor_tensor(
                     dst=y_sb[:, col : col + CW], data1=yc, data2=ps_b, op=nl.multiply, engine=nisa.engine.vector
                 )
+
+    def load_w(pos_t):
+        nisa.dma_copy(
+            dst=w_sl,
+            src=slot_w.ap(pattern=[[1, P], [1, 1]], offset=0, scalar_offset=pos_t, indirect_dim=0),
+            dge_mode=hw,
+            engine=nisa.engine.scalar,
+        )
+
+    def epilogue(d_t, pos_t=None):
+        """o = bf16(rmsnorm(y_sb) * nw); dense: scale by the slot weights (loaded here from row `pos_t` unless None)
+        and scatter-add into the plane rows `d_t`; else store item row `pos`."""
         nisa.activation_reduce(dst=o_sb, op=nl.square, data=y_sb, reduce_op=nl.add, reduce_res=ss)
         nisa.tensor_scalar(dst=rstd, data=ss, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=EPS)
         nisa.activation(dst=rstd, op=nl.rsqrt, data=rstd)
@@ -403,14 +447,10 @@ def moe_ep_prefill(
                 operand1=ps_n,
             )
         if dense:
-            nisa.dma_copy(
-                dst=w_sl,
-                src=slot_w.ap(pattern=[[1, P], [1, 1]], offset=0, scalar_offset=pos, indirect_dim=0),
-                dge_mode=hw,
-                engine=nisa.engine.scalar,
-            )
+            if pos_t is not None:
+                load_w(pos_t)
             nisa.tensor_scalar(dst=y_sb, data=o_sb, op0=nl.multiply, operand0=w_sl)
-            plane = o.ap(pattern=[[H, P], [1, H]], offset=p * T1 * H, vector_offset=d_i, indirect_dim=0)
+            plane = o.ap(pattern=[[H, P], [1, H]], offset=p * T1 * H, vector_offset=d_t, indirect_dim=0)
             nisa.dma_compute(dst=plane, srcs=[plane, y_sb], reduce_op=nl.add, oob_mode=nisa.oob_mode.skip)
         else:
             nisa.dma_copy(
@@ -419,7 +459,92 @@ def moe_ep_prefill(
                 dge_mode=hw,
                 engine=nisa.engine.sync,
             )
+
+    def body(_):
+        load_meta(pos, eid)
+        load_s2()
+        if fepi:
+            load_ds()
+            load_nw()
+        else:
+            nisa.dma_copy(
+                dst=dsr,
+                src=ds.ap(pattern=[[H, 1], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
+                dge_mode=hw,
+                engine=nisa.engine.sync,
+            )
+            nisa.dma_copy(
+                dst=nwr,
+                src=nw.ap(pattern=[[H, 1], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
+                dge_mode=hw,
+                engine=nisa.engine.scalar,
+            )
+        if dense:
+            dest_rows(d_i)
+        load_x(d_i if dense else None)
+        transpose_x()
+        if not fepi:
+            nisa.tensor_copy(dst=ds_b, src=dsr)
+            nisa.tensor_copy(dst=nw_hi, src=nwr)
+            nisa.tensor_copy(dst=nw_hif, src=nw_hi)
+            nisa.tensor_tensor(dst=nw_lof, data1=nwr, data2=nw_hif, op=nl.subtract)
+            nisa.tensor_copy(dst=nw_lo, src=nw_lof)
+        up_phase()
+        h_phase()
+        down_phase()
+        epilogue(d_i if dense else None, pos)
         nisa.tensor_scalar(dst=pos, data=pos, op0=nl.add, operand0=nprog)
 
-    nl.fori_loop(0, n_reg, body)
+    if not pipe:
+        nl.fori_loop(0, n_reg, body)
+        return o
+
+    # Software-pipelined item loop (`pipe=True`). Iteration k runs the GEMMs of item k while the engines that idle
+    # during the up GEMM finish item k-1 (RMSNorm epilogue + plane scatter) and prefetch item k+1 (metadata, x gather
+    # and its TensorE transposes, which fill the relu^2 bubble between the up and down GEMMs). The loop back-edge
+    # drains every engine, so in the plain loop the epilogue -> scatter -> metadata -> x gather -> transpose chain
+    # (~80 us per item on Trn2) leaves TensorE idle between items. The next item's first `npf` up-weight runs are
+    # issued before the back-edge so its up GEMM starts without waiting on the weight DMA. Same instructions on the
+    # same data: the planes are bitwise equal to `pipe=False`. The last item's epilogue runs after the loop.
+    assert dense and x_exact and fepi, "pipe=True supports the served dense / x_exact / fepi form"
+    assert W >= nprog and npf <= nr_up and npf <= NH * (KB // nk), (W, nprog, npf, nr_up, NH, KB, nk)
+    eid_x = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)   # next item's expert id
+    pos_x = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)   # next item's table row (clamped into the table)
+    d_x = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)     # next item's x rows
+    d_t = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)     # current item's rows, held for its epilogue
+    d_s = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)     # previous item's rows (scatter)
+    nisa.memset(dst=d_s, value=-1)                                # iteration 0 has no previous item: scatter skipped
+    nisa.memset(dst=y_sb, value=0.0)
+    nisa.memset(dst=nw_t, value=0.0)
+    nisa.memset(dst=w_sl, value=0.0)
+    load_meta(pos, eid_x)
+    dest_rows(d_x)
+    load_x(d_x)
+    transpose_x()
+    up_prefetch(npf, eid_x)
+    if pz:
+        zero_plane(dge_mode=hw, engine=nisa.engine.scalar)
+
+    def body_pipe(_):
+        nisa.tensor_scalar(dst=pos_x, data=pos, op0=nl.add, operand0=nprog, op1=nl.minimum, operand1=W - 1)
+        nisa.tensor_copy(dst=eid, src=eid_x)
+        nisa.tensor_copy(dst=d_t, src=d_x)
+        load_s2()
+        load_meta(pos_x, eid_x)
+        dest_rows(d_x)
+        load_x(d_x)
+        epilogue(d_s)
+        nisa.tensor_copy(dst=d_s, src=d_t)
+        load_w(pos)
+        load_nw()
+        up_phase(npf)
+        transpose_x()
+        load_ds(sq)
+        h_phase()
+        down_phase()
+        up_prefetch(npf, eid_x)
+        nisa.tensor_scalar(dst=pos, data=pos, op0=nl.add, operand0=nprog)
+
+    nl.fori_loop(0, n_reg, body_pipe)
+    epilogue(d_s)
     return o

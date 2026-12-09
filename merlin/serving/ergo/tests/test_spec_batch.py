@@ -247,4 +247,125 @@ def test_warm_batch_b_honors_drafter_n(dn):
         assert sum(1 for sr in b.seqs if sr.rid == rid) == dn + 1
 
 
+def test_c32s16_slots_rows_and_local_pool():
+    """3fbd8a1: C32S16 scheduling knobs (16 sequence slots/group, 256 local pages, max_decode_rows=8,
+    dspark_batch_rows=32, n=6) keep greedy outputs, exceed 8 running/group, and obey row/block/pool bounds."""
+    base = S.get("C32S16")
+    assert (base.max_seqs, base.local_pages, base.max_decode_rows, base.dspark_batch_rows) == (16, 256, 8, 32)
+    assert base.global_pages == S.get("C32E4S").global_pages - S.LOCAL_PAGE_COST_IN_GLOBAL == 9655
+    n = 6
+    prof = replace(S.PROFILES["STUB"], dspark_n=n, dspark_batch=1, dspark_batch_rows=base.dspark_batch_rows,
+                   max_seqs=base.max_seqs, max_decode_rows=base.max_decode_rows, local_pages=base.local_pages,
+                   prefill_chunk=512)
+    groups = 4
+    sched = make_scheduler(prof, groups)
+    runner = OracleSpecRunner(groups, prof.global_pages, prof.local_pages, prof.max_seqs, n=n, bad=3)
+    runner.prefill_s = runner.decode_s = 0.0
+    ps = prompts(64, seed=9)
+    for i, p in enumerate(ps):
+        sched.add(i, p, 30 + i % 7, ignore_eos=True)
+    outs, peak_running = {}, 0
+    for _ in range(20000):
+        b = sched.schedule()
+        if b is None:
+            if not sched.waiting:
+                break
+            continue
+        peak_running = max([peak_running] + [len(rs) for rs in sched.running])
+        if b.kind == "decode":
+            for g in range(groups):
+                rows = [s for s in b.seqs if s.group == g]
+                assert len(rows) <= prof.dspark_batch_rows, (g, len(rows))
+                assert len({s.rid for s in rows}) <= prof.max_decode_rows, (g, len({s.rid for s in rows}))
+                blocks = sum(1 for rid, i in (b.spec or {}).items() if i.get("drafts") is not None and i["g"] == g)
+                assert blocks <= (prof.dspark_batch_rows - prof.max_decode_rows) // n, (g, blocks)
+        for rid, tok, fin in sched.complete(b, runner.step(b)):
+            outs.setdefault(rid, []).append(tok)
+        for kv in sched.kv:
+            kv.check()
+    assert peak_running > 8, peak_running
+    for i, p in enumerate(ps):
+        assert outs[i] == expected(p, 30 + i % 7), i
+    st = sched.stats
+    assert st["spec_blocks"] > 50 and st["spec_accepted"] > 0, st
+
+
+def _mk_adaptive(rows=32, seqs=8, n=6, bad=0, groups=1):
+    prof = replace(S.PROFILES["STUB"], dspark_n=n, dspark_batch=1, dspark_batch_rows=rows, max_seqs=seqs,
+                   max_decode_rows=seqs, prefill_chunk=512, dspark_adaptive=True)
+    sched = make_scheduler(prof, groups)
+    runner = OracleSpecRunner(groups, prof.global_pages, prof.local_pages, prof.max_seqs, n=n, bad=bad)
+    runner.prefill_s = runner.decode_s = 0.0
+    return sched, runner
+
+
+def _first_full_decode(sched, runner, k):
+    for _ in range(2000):
+        b = sched.schedule()
+        if b is None:
+            continue
+        blocks = {rid: i["n"] for rid, i in (b.spec or {}).items() if i.get("drafts") is not None}
+        sched.complete(b, runner.step(b))
+        if b.kind == "decode" and len({s.rid for s in b.seqs}) == k and len(blocks) == k:
+            return blocks
+    raise AssertionError("no decode step with every request in a verify block")
+
+
+def test_adaptive_blocks_follow_the_row_table():
+    """8ba765c: dspark_adaptive long/short (n=6/n=3) split matches row-budget table for D=3..8 at budget=32 and D=3 at 16."""
+    for rows, k, want in ((32, 3, (3, 0)), (32, 4, (4, 0)), (32, 5, (4, 1)), (32, 6, (2, 4)), (32, 7, (1, 6)),
+                          (32, 8, (0, 8)), (16, 3, (1, 2))):
+        sched, runner = _mk_adaptive(rows=rows)
+        ps = prompts(k, seed=40 + k)
+        for i, p in enumerate(ps):
+            sched.add(i, p, 60, ignore_eos=True)
+        blocks = _first_full_decode(sched, runner, k)
+        got = (sum(1 for v in blocks.values() if v == 6), sum(1 for v in blocks.values() if v == 3))
+        assert got == want, (rows, k, got, want)
+        assert 7 * got[0] + 4 * got[1] <= rows
+
+
+def test_adaptive_matches_greedy_and_ranks_full_blocks():
+    """8ba765c: mixed blocks keep outputs greedy and assign n=6 to rank-0 (full-accept) rids before rank-2."""
+    for bad in (0, 3):
+        sched, runner = _mk_adaptive(rows=32, seqs=8, bad=bad, groups=2)
+        ps = prompts(12, seed=7 + bad)
+        for i, p in enumerate(ps):
+            sched.add(i, p, 40 + i % 5, ignore_eos=True)
+        outs, seen_mix = {}, False
+        for _ in range(20000):
+            b = sched.schedule()
+            if b is None:
+                if not sched.waiting:
+                    break
+                continue
+            spec = b.spec or {}
+            blk = {rid: i for rid, i in spec.items() if i.get("drafts") is not None}
+            for g in {s.group for s in b.seqs}:
+                assert sum(1 for s in b.seqs if s.group == g) <= 32
+                ns = [(sched._rank(rid), i["n"]) for rid, i in blk.items() if i["g"] == g]
+                if {n for _, n in ns} == {3, 6}:
+                    seen_mix = True
+                    assert max(r for r, n in ns if n == 6) <= min(r for r, n in ns if n == 3), ns
+            for rid, tok, fin in sched.complete(b, runner.step(b)):
+                outs.setdefault(rid, []).append(tok)
+            for kv in sched.kv:
+                kv.check()
+        for i, p in enumerate(ps):
+            assert outs[i] == expected(p, 40 + i % 5), (bad, i)
+        st = sched.stats
+        assert st.get("spec_blocks_long", 0) > 0 and st.get("spec_blocks_short", 0) > 0 and seen_mix, st
+
+
+def test_adaptive_off_by_default(monkeypatch):
+    monkeypatch.delenv("ERGO_DSPARK_ADAPTIVE", raising=False)
+    sched, _ = mk()
+    assert not sched.adaptive and not S.get("C32B8").dspark_adaptive and not S.PROFILES["STUB"].dspark_adaptive
+    assert S.get("C32").dspark_adaptive
+    monkeypatch.setenv("ERGO_DSPARK_ADAPTIVE", "1")
+    sched, _ = mk()
+    assert sched.adaptive
+
+
+
 

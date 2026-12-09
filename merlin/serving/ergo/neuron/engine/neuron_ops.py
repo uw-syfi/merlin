@@ -224,7 +224,7 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
         part = (o.to(MM) @ wo_T).float()
         a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
         return a_out
-    if local and Tq == 1 and local_impl in ("nki", "nkiv"):  # (nkiv: launches without `lsw` -> the nki kernel)
+    if local and Tq == 1 and local_impl == "nki":  # nkiv without `lsw` falls back to torch core below (95841b9)
         from merlin.serving.ergo.neuron.ops.attn_local import local_decode_attn
         o = local_decode_attn(q, Kp, Vp, slots_r, kpos, qpos, scale).reshape(B * Tq, tq * D)
         part = (o.to(MM) @ wo_T).float()
@@ -536,6 +536,123 @@ def spec_feed_ids(prev, tmh, *, N: int):
     return torch.where(tmh[2] > 0, tok, tmh[0])
 
 
+# ERGO_KV_SLAB=1 (e52cf51 / 62cc43b, verified j1046): host-tier spills/fills as one synchronous contiguous slab per
+# batch per pool kind across take()'s hfree interleave — kv_pack_body + one D2H per part into a reused host staging
+# slab + host index_copy_ into a chunked HostArena; fills are the reverse (arena -> staging -> H2D -> kv_unpack_body).
+KV_BATCH_PAGES = (4, 16, 64, 256)
+KV_BATCH_BYTES = int(float(os.environ.get("ERGO_KV_BATCH_MB", "32")) * 2**20)
+KV_SLAB = os.environ.get("ERGO_KV_SLAB", "0") == "1"
+KV_SLAB_CHUNK_BYTES = 64 * 2**20
+
+
+class HostArena:
+    """ERGO_KV_SLAB: one pool kind's host tier on one rank. Per part a list of chunks [L, CH * PAGE, ...] (contiguous
+    pageable host tensors), a slot per host id, and per page bucket a reused contiguous staging slab [L, nb * PAGE, ...].
+    FP8 parts move through uint8 views on the host (byte copies; torch has no CPU fp8 index ops)."""
+
+    def __init__(self, per_page: list, buckets):
+        self.per_page = per_page
+        page_bytes = sum(int(torch.Size(sh).numel()) * torch.empty(0, dtype=dt).element_size() for sh, dt in per_page)
+        self.CH = max(1, KV_SLAB_CHUNK_BYTES // max(1, page_bytes))
+        self.chunks: list = []
+        self.slot: dict = {}
+        self.free: list = []
+        self.next = 0
+        self.hold: list | None = None  # slots released inside an open window (begin_window), freed at end_window
+        self.stage: dict = {}
+        for nb in buckets:
+            self.staging(nb)
+
+    @staticmethod
+    def _u8(t):
+        return t.view(torch.uint8) if t.dtype == torch.float8_e4m3fn else t
+
+    def staging(self, nb: int):
+        if nb not in self.stage:
+            self.stage[nb] = [self._u8(torch.empty((sh[0], nb * sh[1]) + tuple(sh[2:]), dtype=dt)).zero_().view(dt)
+                              for sh, dt in self.per_page]
+        return self.stage[nb]
+
+    def begin_window(self) -> None:
+        self.hold = []
+
+    def end_window(self) -> None:
+        self.free.extend(self.hold or ())
+        self.hold = None
+
+    def _drop(self, s_: int) -> None:
+        (self.free if self.hold is None else self.hold).append(s_)
+
+    def alloc(self, hid) -> int:
+        old = self.slot.pop(hid, None)
+        if old is not None:
+            self._drop(old)
+        s_ = self.free.pop() if self.free else self.next
+        if s_ == self.next:
+            self.next += 1
+        while s_ // self.CH >= len(self.chunks):
+            self.chunks.append([self._u8(torch.empty((sh[0], self.CH * sh[1]) + tuple(sh[2:]), dtype=dt)).zero_().view(dt)
+                                for sh, dt in self.per_page])
+        self.slot[hid] = s_
+        return s_
+
+    def release(self, hid) -> bool:
+        s_ = self.slot.pop(hid, None)
+        if s_ is None:
+            return False
+        self._drop(s_)
+        return True
+
+    def clear(self) -> None:
+        self.slot.clear()
+        self.free = list(range(self.next))[::-1]
+
+    def _groups(self, slots):
+        """{chunk: (batch row index [k * PAGE], chunk row index [k * PAGE])} in batch order."""
+        out: dict = {}
+        ar = torch.arange(PAGE)
+        for j, s_ in enumerate(slots):
+            c, o = divmod(s_, self.CH)
+            out.setdefault(c, ([], []))
+            out[c][0].append(j)
+            out[c][1].append(o)
+        return {c: ((torch.tensor(b)[:, None] * PAGE + ar).reshape(-1), (torch.tensor(r)[:, None] * PAGE + ar).reshape(-1))
+                for c, (b, r) in out.items()}
+
+    def put(self, slots, stg) -> None:
+        for c, (bi, ri) in self._groups(slots).items():
+            for jp, st in enumerate(stg):
+                self._u8(self.chunks[c][jp]).index_copy_(1, ri, self._u8(st).index_select(1, bi))
+
+    def get(self, slots, stg) -> None:
+        for c, (bi, ri) in self._groups(slots).items():
+            for jp, st in enumerate(stg):
+                self._u8(st).index_copy_(1, bi, self._u8(self.chunks[c][jp]).index_select(1, ri))
+
+    def read(self, hid):
+        """(tests / debug) Host copy of one host id as per-layer, per-part [PAGE, ...]."""
+        c, o = divmod(self.slot[hid], self.CH)
+        rows = slice(o * PAGE, (o + 1) * PAGE)
+        L = self.per_page[0][0][0]
+        return [tuple(self.chunks[c][jp][li, rows] for jp in range(len(self.per_page))) for li in range(L)]
+
+
+def kv_pack_body(parts, rows):
+    """Batched spill: rows [n] of every layer's pool parts -> per part index, [L, n, ...] (one host copy each)."""
+    return tuple(torch.stack([t.index_select(0, rows) for t in ts]) for ts in parts)
+
+
+def kv_unpack_body(parts, rows, staged):
+    """Batched fill: staged[j] [L, n, ...] written at rows [n] of every layer's part j (in place)."""
+    for ts, st in zip(parts, staged):
+        for li, t in enumerate(ts):
+            if t.dtype == torch.float8_e4m3fn and t.device.type == "cpu":
+                t.view(torch.uint8).index_copy_(0, rows, st[li].view(torch.uint8))
+            else:
+                t.index_copy_(0, rows, st[li])
+    return rows
+
+
 class NeuronOps:
     """Weights, KV pools and compiled regions of one rank. `coll` maps group names to process groups (functional
     collectives); `device` is the rank's neuron device."""
@@ -730,6 +847,8 @@ class NeuronOps:
             for t in pl:  # K, V (+ the FP8 scales)
                 t.copy_(torch.zeros(t.shape, dtype=t.dtype, device=t.device))
         self.host.clear()
+        for A in self.__dict__.get("_arenas", {}).values():  # ERGO_KV_SLAB host arenas
+            A.clear()
         self.times.clear()
         if getattr(self, "dspark", None) is not None:  # the draft ring too (warm-up / service reset)
             self.dspark.reset()
@@ -923,6 +1042,8 @@ class NeuronOps:
 
     # ---------------------------------------------------------------------------------------------- engine API
     def run_ops(self, ops) -> None:
+        if KV_SLAB:
+            return self._run_ops_slab(ops)
         for op in ops:
             if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:  # striped: local page G // ns
                 G = op[2] if op[0] == "spill" else op[3]
@@ -945,6 +1066,203 @@ class NeuronOps:
                 self.host.pop(op[1], None)
             elif op[0] == "lsync":
                 ring_sync(self, op, self.r_lsync)
+
+    def _kv_parts(self, pool: str):
+        """Per part index (K, V[, Ks, Vs]): tuple of every layer's tensor for pool kind ('g' / 'l')."""
+        ls = [i for i in sorted(self.pools) if (self.L[i]["kind"] == "global") == (pool == "g")]
+        return ls, tuple(tuple(self.pools[i][j] for i in ls) for j in range(len(self.pools[ls[0]])))
+
+    def _kv_buckets(self, pool: str):
+        """Batch page buckets: KV_BATCH_PAGES clamped to pool pages and KV_BATCH_BYTES transient staging."""
+        key = (pool, KV_BATCH_PAGES, KV_BATCH_BYTES)
+        memo = self.__dict__.setdefault("_kvb_memo", {})
+        if key not in memo:
+            ls, parts = self._kv_parts(pool)
+            per = sum(t[:PAGE].numel() * t.element_size() for ts in parts for t in ts) if ls else 1
+            cap = max(1, KV_BATCH_BYTES // max(1, per))
+            memo[key] = sorted({min(b, cap, self.gp if pool == "g" else self.lp) for b in KV_BATCH_PAGES})
+        return memo[key]
+
+    def _kv_rows(self, pages, pool: str):
+        n = len(pages)
+        nb = next((b for b in self._kv_buckets(pool) if b >= n), n)
+        scratch = (self.gp if pool == "g" else self.lp) - 1
+        pg = torch.tensor(list(pages) + [scratch] * (nb - n), dtype=torch.long)
+        return (pg[:, None] * PAGE + torch.arange(PAGE)).reshape(-1), nb
+
+    def _arena(self, pool: str) -> HostArena:
+        """ERGO_KV_SLAB: pool kind's host arena (allocated and touched on first use / warm_kvops)."""
+        ar = self.__dict__.setdefault("_arenas", {})
+        if pool not in ar:
+            ls, parts = self._kv_parts(pool)
+            per_page = [((len(ls), PAGE) + tuple(ts[0].shape[1:]), ts[0].dtype) for ts in parts]
+            ar[pool] = HostArena(per_page, self._kv_buckets(pool))
+        return ar[pool]
+
+    def _slab_flush(self, kind: str, pool: str, run) -> None:
+        """One ERGO_KV_SLAB batch on this rank's local pages: spill [(page, slot)] or fill [(slot, page)] (arena slots,
+        chosen when the op was planned: see _run_ops_slab)."""
+        _, parts = self._kv_parts(pool)
+        A = self._arena(pool)
+        pk = self.__dict__.setdefault("_r_kvpack", kv_pack_body if self.cp_impl == "torch" else self._comp_small(kv_pack_body))
+        uk = self.__dict__.setdefault("_r_kvunpack", kv_unpack_body if self.cp_impl == "torch" else self._comp_small(kv_unpack_body))
+        if kind == "spill":
+            rows, nb = self._kv_rows([pg for pg, _ in run], pool)
+            stg = A.staging(nb)
+            for h, t in zip(stg, pk(parts, rows.to(self.dev))):
+                h.copy_(t)
+            A.put([sl for _, sl in run], stg)
+        else:
+            rows, nb = self._kv_rows([pg for _, pg in run], pool)
+            stg = A.staging(nb)
+            A.get([sl for sl, _ in run], stg)
+            uk(parts, rows.to(self.dev), tuple(h.to(self.dev) for h in stg))
+
+    def _run_ops_slab(self, ops) -> None:
+        """ERGO_KV_SLAB v3: a window of tier ops runs all its spills (per pool kind, one batch each) before all its
+        fills. Bitwise equal to running the ops one by one: a spill takes its arena slot and a fill reads the slot its
+        hid has WHEN IT IS PLANNED, and slots released in the window (hfree, a hid spilled again) go back to the free
+        list only at the window's end, so a hid reused right after its hfree (the real take() stream: spill / fill /
+        hfree alternate on single pages with ids reused at once) no longer forces a flush per page. The window ends
+        first only when a spill would read a device page an earlier fill of the window wrote, when two fills write one
+        page, or at an lsync."""
+        S: dict = {}
+        F: dict = {}
+        targets: dict = {}
+        used: dict = {}  # pool -> arena with an open window
+
+        def arena(pool):
+            if pool not in used:
+                used[pool] = self._arena(pool)
+                used[pool].begin_window()
+            return used[pool]
+
+        def flush():
+            for pool, run in S.items():
+                cap = self._kv_buckets(pool)[-1]
+                for c in range(0, len(run), cap):
+                    self._slab_flush("spill", pool, run[c:c + cap])
+            for pool, run in F.items():
+                cap = self._kv_buckets(pool)[-1]
+                for c in range(0, len(run), cap):
+                    self._slab_flush("fill", pool, run[c:c + cap])
+            for A in used.values():
+                A.end_window()
+            used.clear()
+            S.clear()
+            F.clear()
+            targets.clear()
+
+        for op in ops:
+            if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:
+                G = op[2] if op[0] == "spill" else op[3]
+                loc = self.smap.local_on(G, self.g, self.pair_u)
+                if loc is None:
+                    continue
+                op = (op[0], "g", loc, op[3]) if op[0] == "spill" else (op[0], "g", op[2], loc)
+            if op[0] == "spill":
+                _, pool, page, hid = op
+                if page in targets.get(pool, ()):
+                    flush()
+                S.setdefault(pool, []).append((page, arena(pool).alloc(hid)))
+            elif op[0] == "fill":
+                _, pool, hid, page = op
+                if page in targets.get(pool, ()):
+                    flush()
+                F.setdefault(pool, []).append((arena(pool).slot[hid], page))
+                targets.setdefault(pool, set()).add(page)
+            elif op[0] == "hfree":
+                for A in list(used.values()) or ():
+                    if A.release(op[1]):
+                        break
+                else:
+                    self._slab_release(op[1])
+            elif op[0] == "lsync":
+                flush()
+                ring_sync(self, op, self.r_lsync)
+        flush()
+
+    def _slab_release(self, hid) -> None:
+        for A in self.__dict__.get("_arenas", {}).values():
+            if A.release(hid):
+                break
+
+    def warm_kvops(self) -> None:
+        """ERGO_KV_SLAB: compile + load kv_pack/kv_unpack regions and touch staging slabs for every bucket, then
+        run kv_slab_selfcheck to verify device byte-exact round trips."""
+        if not KV_SLAB:
+            return
+        for pool in ("g", "l"):
+            ls, parts = self._kv_parts(pool)
+            if not ls:
+                continue
+            self._arena(pool)
+            for nb in self._kv_buckets(pool):
+                rows, _ = self._kv_rows([(self.gp if pool == "g" else self.lp) - 1] * nb, pool)
+                pk = self.__dict__.setdefault("_r_kvpack", kv_pack_body if self.cp_impl == "torch" else
+                                              self._comp_small(kv_pack_body))
+                st = pk(parts, rows.to(self.dev))
+                uk = self.__dict__.setdefault("_r_kvunpack", kv_unpack_body if self.cp_impl == "torch" else
+                                              self._comp_small(kv_unpack_body))
+                uk(parts, rows.to(self.dev), tuple(st))
+        self.kv_slab_selfcheck()
+
+    def kv_slab_selfcheck(self) -> None:
+        """ERGO_KV_SLAB startup self-check: spill real pages in two bucket sizes, overwrite device pages and scrub
+        staging slabs, fill back reversed in one batch, and verify byte-exact equality (RuntimeError on mismatch)."""
+        bad = []
+        for pool in ("g", "l"):
+            ls, parts = self._kv_parts(pool)
+            n_pages = self.gp if pool == "g" else self.lp
+            bk = self._kv_buckets(pool)
+            if not ls or n_pages < 3:
+                continue
+            k1 = min(bk[0], n_pages - 2)
+            k2 = min(bk[0] + 1, n_pages - 1 - k1) if len(bk) > 1 else 0
+            k2 = max(0, min(k2, bk[-1] - k1))
+            pages = list(range(k1 + k2))
+            ref = {p_: [tuple(t[p_ * PAGE:(p_ + 1) * PAGE].to("cpu", copy=True) for t in ts) for ts in zip(*parts)]
+                   for p_ in pages}
+            hids = [("kvslab-selfcheck", pool, p_) for p_ in pages]
+            A = self._arena(pool)
+            slots = [A.alloc(h_) for h_ in hids]
+            self._slab_flush("spill", pool, list(zip(pages[:k1], slots[:k1])))
+            self._slab_flush("spill", pool, list(zip(pages[k1:], slots[k1:])))
+            for ts in parts:
+                for t in ts:
+                    for p_ in pages:
+                        t[p_ * PAGE:(p_ + 1) * PAGE] = (
+                            torch.zeros((PAGE,) + tuple(t.shape[1:]), dtype=torch.uint8).view(t.dtype).to(self.dev)
+                            if t.dtype == torch.float8_e4m3fn else
+                            torch.full((PAGE,) + tuple(t.shape[1:]), 7, dtype=t.dtype).to(self.dev)
+                        )
+            for stg in A.stage.values():
+                for st in stg:
+                    A._u8(st).zero_()
+            self._slab_flush("fill", pool, list(zip(slots[::-1], pages[::-1])))
+            for h in hids:
+                self._arena(pool).release(h)
+            for p_ in pages:
+                for li, ts in enumerate(zip(*parts)):
+                    for jp, t in enumerate(ts):
+                        a = t[p_ * PAGE:(p_ + 1) * PAGE].to("cpu", copy=True)
+                        b = ref[p_][li][jp]
+                        av = a.view(torch.uint8) if a.dtype == torch.float8_e4m3fn else a.contiguous().view(torch.uint8)
+                        bv = b.view(torch.uint8) if b.dtype == torch.float8_e4m3fn else b.contiguous().view(torch.uint8)
+                        if not torch.equal(av, bv):
+                            bad.append((pool, p_, li, jp))
+            line = (f"KV_SLAB SELFCHECK {pool}: {len(pages)} pages in batches of {k1} + {k2} "
+                    f"({'PASS' if not [b_ for b_ in bad if b_[0] == pool] else 'FAIL'})")
+            self.log(line)
+            import logging
+            logging.getLogger("ergo.service").warning(line)
+        if bad:
+            raise RuntimeError(f"KV_SLAB SELFCHECK FAIL: {len(bad)} (pool, page, layer, part) differ after slab "
+                               f"round trip, e.g. {bad[:4]}")
+
+    def _comp_small(self, fn):
+        from libtorch_neuronx_lite.compile.native_backend import register
+        return torch.compile(fn, backend=register(), fullgraph=True, dynamic=False)
 
     def warm_lsync(self) -> None:
         """Compile + load the ring-sync region (one graph, LSYNC_PAGES padded): a no-op sync of scratch pages. Every
@@ -1101,9 +1419,12 @@ class NeuronOps:
             #   part's chunk region (2 tq heads) per its own C; qkv / out run the pair collectives (other graphs).
             #   cp_prefill_flat=2's rep part (SPCB-tagged) does not depend on the split part's bucket (j884).
             c0 = (("cpc", B, tq, _spcb_free(C[0]), "spl") if _spcb_free(C[0]) != C[0] else ("cpc", B, tq, C[0])) + sfx
-            return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R, "spl") + rt, c0,
+            ob = (("b",) if _spcb_free(C[0]) != C[0] else ()) + (("bs",) if _spcb_free(C[2]) != C[2] else ())
+            return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R, "spl") + rt + ob, c0,
                     ("cpcs", B, tq, C[2]) + sfx} | dense
-        return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R) + rt,
+        ob = ("b",) if _spcb_free(C) != C else ()  # 83618ca (j1048): long-context SP cp_pre_out takes one all-groups
+        #   partial block (cp_prefill_flat=2) instead of cp per-group blocks — distinct graph at the same Tq
+        return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R) + rt + ob,
                 ("cpc", B, tq, _spcb_free(C)) + sfx} | dense
 
     def _check_warm(self, allq, R: int = 0) -> None:
@@ -1388,6 +1709,8 @@ class NeuronOps:
             self._spec_on = self._spec_verify = False
         if step.batch.spec and ahead is None:  # dspark (docs/perf/dspark.md): verify-block local slots, captures
             self._spec_begin(step, launches, gdec, scratch_l)
+        if self.options.get("local_attn") == "nkiv":
+            self._nkiv_log(launches)
         self.launches = launches  # host index tensors (engine2: shipped once per step, see _dev_launches / block)
         self.__dict__["_pre_step"] = any(ln["Tq"] > 1 for ln in launches)  # (_timed: prefill steps keep old throttle)
         rm = torch.zeros(R, 1)
@@ -1428,13 +1751,40 @@ class NeuronOps:
     def _verify_index(self, ln, mine) -> None:
         """local_attn=nkiv: the decode launch's shared-window index tensors (ops/attn_local.verify_prep: verify blocks
         = consecutive rows of one rid at consecutive positions; per program page lists + per column key bounds), built
-        once per step here and reused by every local layer. Shapes the kernel does not serve: none (nki kernel)."""
+        once per step here and reused by every local layer. Unsupported shapes (rows x tq > 128, kvh != 1, D > 128)
+        skip `lsw` so attn_body runs the torch local core (95841b9; _nkiv_log reports ACTIVE/FALLBACK once/bucket)."""
         from merlin.serving.ergo.neuron.ops.attn_local import verify_ok, verify_prep
         B = ln["B"]
         if not verify_ok(B, self.tq, self.kvh, self.cfg.head_dim):
             return
         rows = [(sq.rid, sq.start, lambda j, pg=sq.lpages, lb=sq.lbase: pg[j - lb]) for sq, _ in mine]
         ln["idx"]["lsw"] = verify_prep(rows, B, self.tq, self.lp - 1)
+
+    def _nkiv_log(self, launches) -> None:
+        """local_attn=nkiv (1d88cf8): log once per (row bucket, path) per process whether local decode layers run
+        'NKIV ACTIVE rows R tq T' or 'NKIV FALLBACK: ...' (torch local core; never unvalidated local_attn=nki)."""
+        import logging
+        seen = self.__dict__.setdefault("_nkiv_seen", set())
+        lg = logging.getLogger("ergo.service")
+        for ln in launches:
+            if ln.get("Tq") != 1:
+                continue
+            B = ln["B"]
+            if int(self.options.get("attn_dbg", 0) or 0) or int(self.options.get("attn_cur_kv", 0) or 0):
+                why = "attn_dbg / attn_cur_kv set"
+            elif ln["idx"].get("lsw") is None:
+                why = ("past the verify kernel's limits" if (B * self.tq > PAGE or self.kvh != 1 or
+                                                             self.cfg.head_dim > PAGE) else "no shared-window index built")
+            else:
+                why = None
+            if (B, why) in seen:
+                continue
+            seen.add((B, why))
+            if why is None:
+                lg.warning("NKIV ACTIVE rows %d tq %d", B, self.tq)
+            else:
+                lg.warning("NKIV FALLBACK: decode launch rows %d x tq %d (kvh %d, D %d): %s - the torch local core for "
+                           "this bucket", B, self.tq, self.kvh, self.cfg.head_dim, why)
 
     def _rowcoll_step(self, allq, launches, R: int) -> bool:
         """Option `pre_rowcoll`: this step runs attention o_proj as RS16 over attn_tp (ROWCOLL_MIN_TQ).

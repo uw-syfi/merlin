@@ -450,7 +450,7 @@ class Drafter:
         self.ctx_only = False  # bench: the context write only
         self.log = None
         self._t: dict = {}
-        self.stats = dict(steps=0, verify=0, accepted=0, proposed=0)
+        self.stats = dict(steps=0, verify=0, accepted=0, proposed=0, accept_mismatch=0)  # (638d586: explicit 0)
         self._compile()
 
     def _alloc_ring(self, ring=None):

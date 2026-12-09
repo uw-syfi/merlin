@@ -171,7 +171,7 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
         ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
     planes = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
-        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, **_E4.kw(L),
+        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, pipe=True, **_E4.kw(L),
     )
     pv = planes.view(-1, T + 1, Hd)
     # Sum the two bf16 planes directly in bf16 (avoiding a [T, H] fp32 routed tensor before bf16 world reduction;
@@ -282,7 +282,7 @@ def moe_prefill_dense_rows_body(x, a_loc, n, gate, rmask, L, sh_up_T, sh_down, *
     h = ag_world(hl)
     planes = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
-        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, **_E4.kw(L),
+        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, pipe=True, **_E4.kw(L),
     )
     pv = planes.view(-1, T + 1, Hd)
     routed = pv[0, :T] + pv[1, :T]

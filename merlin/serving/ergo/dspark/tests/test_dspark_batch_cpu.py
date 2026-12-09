@@ -297,3 +297,31 @@ def test_batched_verify_n5_shared4_equals_plain(tmp_path, monkeypatch, n):
             pairs = _ref_drafts(r["log"], _prompts(_cfg(2)), plain["outs"], 2)
             same = sum(a == b for _, a, b in pairs)
             assert len(pairs) >= 10 and same == len(pairs), [p for p in pairs if p[1] != p[2]][:5]
+
+
+def test_batched_verify_adaptive_mix_equals_plain(tmp_path, monkeypatch):
+    """dspark_adaptive (5ace5ba): scheduler mixes long (n=6) and short (n=3) verify blocks per rid within a group's
+    row budget at SHARED_S=4; drafter handles all lengths in one S=7 graph. Tokens == plain greedy, accept_mismatch==0,
+    both verify_n6 and verify_n3 exercised, and proposals == draft_ref."""
+    import sys
+    monkeypatch.setenv("ERGO_TEST_DSPARK_N", "6")
+    monkeypatch.setenv("ERGO_TEST_SHARED_S", "4")
+    monkeypatch.setenv("ERGO_DSPARK_ADAPTIVE", "1")
+    mod = sys.modules[__name__]
+    monkeypatch.setattr(mod, "N", 6)
+    ref_path, plain = _run(tmp_path, "plain")
+    for mode in ("oracle", "shared", "real"):
+        r = _run(tmp_path, mode, ref_path)[1]
+        st, ds = r["stats"], r["stats"]["drafter"]
+        print("adaptive", mode, {k: st.get(k) for k in ("spec_steps", "spec_blocks", "spec_blocks_long",
+                                                         "spec_blocks_short", "spec_accepted")},
+              {k: v for k, v in ds.items() if k.startswith(("verify_n", "accepted_n"))}, flush=True)
+        assert r["outs"] == plain["outs"], mode
+        assert ds["accept_mismatch"] == 0, ds
+        assert ds.get("verify_n6", 0) > 0 and ds.get("verify_n3", 0) > 0, ds
+        if mode in ("oracle", "shared"):
+            assert st["spec_accepted"] >= st["spec_blocks"], st
+        else:
+            pairs = _ref_drafts(r["log"], _prompts(_cfg(2)), plain["outs"], 2)
+            same = sum(a == b for _, a, b in pairs)
+            assert len(pairs) >= 10 and same == len(pairs), [p for p in pairs if p[1] != p[2]][:5]

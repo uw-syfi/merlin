@@ -85,7 +85,7 @@ def test_moe_ep_prefill_dense_sim(skewed, pb, xe):
     assert err < 5e-3, err
 
 
-def _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det, pb=True, bal=False, fepi=True):
+def _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det, pb=True, bal=False, fepi=True, **kw):
     from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
     T, Hd = x.shape
     tb = (
@@ -97,7 +97,7 @@ def _dense_planes(x, ids, w, local, ka, dn_s, nw, W, det, pb=True, bal=False, fe
                                                   dn_s.numpy(), nw.numpy(), tb["item_e"].numpy(),
                                                   tb["item_src"].numpy(), tb["n_items"].numpy(),
                                                   slot_w=tb["slot_w"].numpy(), planes_bf16=pb, x_exact=True,
-                                                  fepi=fepi)
+                                                  fepi=fepi, **kw)
     o = np.asarray(o)
     if pb:
         o = torch.from_numpy(o.view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16).float()
@@ -332,6 +332,47 @@ def test_prefill_fepi_bitwise_sim(pb, E_L):
     assert torch.equal(a, b), (a - b).abs().max()
     ref = routed_ref(x, ids, w, local, up, up_s, down, dn_s, nw)
     assert ((b - ref).norm() / ref.norm()).item() < 1e-2
+
+
+@pytest.mark.parametrize("case", ["skew_qb", "uni_e3", "one_item", "empty"])
+def test_prefill_pipe_bitwise_sim(case):
+    """Software-pipelined item loop (`pipe=True`) gives BITWISE identical planes (both programs, padding row
+    included) to the plain loop: skewed balanced tables, E_L=3, a single item per program, and no local routes."""
+    from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
+    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
+    g = torch.Generator().manual_seed(53)
+    E_L = 3 if case == "uni_e3" else 4
+    T, Hd, I, E, k = (60 if case == "one_item" else 400), 2048, 256, 16, 4
+    qb = case == "skew_qb"
+    local = torch.tensor([1, 4, 6, 7][:E_L])
+    up, down = rand_fp8(g, E_L, Hd, I), rand_fp8(g, E_L, I, Hd)
+    up_s, dn_s = rand_pow2(g, E_L, I, lo=-12, hi=-8), rand_pow2(g, E_L, Hd, lo=-10, hi=-6)
+    nw = 1 + 0.1 * torch.randn(E_L, Hd, generator=g)
+    ka = moe_layout.kernel_args(up, up_s, down, dn_s, nprog=2, qblocked=qb)
+    x = torch.randn(T, Hd, generator=g).to(torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, generator=g)[:k] for _ in range(T)])
+    if case == "skew_qb":
+        ids[: T // 2, 0] = 4
+    elif case in ("empty", "one_item"):  # no local routes / only local[0] (one item on one program)
+        drop = local if case == "empty" else local[1:]
+        ids = torch.where(torch.isin(ids, drop), torch.full_like(ids, 15), ids)
+    w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
+    W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
+    tb = moe.prefill_tables_det_balanced(ids, w, local, W)
+    sim = nki.simulate(nki.jit(moe_ep_prefill))[2]
+
+    def run(pipe):
+        return np.asarray(sim(bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]), dn_s.numpy(), nw.numpy(),
+                              tb["item_e"].numpy(), tb["item_src"].numpy(), tb["n_items"].numpy(),
+                              slot_w=tb["slot_w"].numpy(), dn_qb=qb, planes_bf16=True, x_exact=True, fepi=True,
+                              pipe=pipe)).view(np.uint16)
+
+    a, b = run(False), run(True)
+    n = int(tb["n_items"][0])
+    assert n == {"one_item": 1, "empty": 0}.get(case, n) and (n > 1 or case in ("one_item", "empty")), n
+    assert np.array_equal(a, b), int((a != b).sum())
+    if case != "empty":
+        assert np.abs(a.astype(np.int32)).sum() > 0
 
 
 def test_prefill_routed_bf16_bitwise_sim():

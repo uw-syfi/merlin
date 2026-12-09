@@ -97,9 +97,11 @@ def test_decode_e4m1_bitwise_vs_fp8_sim(T, ctile, mode):
     assert torch.equal(o, r), float((o - r).abs().max())
 
 
-@pytest.mark.parametrize("fepi,qb,mode", [(True, True, 1), (True, True, 2), (False, False, 2)])
-def test_prefill_e4m1_bitwise_vs_fp8_sim(fepi, qb, mode):
-    """moe_ep_prefill(e4m1=1|2) on packed rows == moe_ep_prefill on E4M1-rounded FP8 weights, bit-exact."""
+@pytest.mark.parametrize("fepi,qb,mode,xkw", [(True, True, 1, {}), (True, True, 2, {}), (False, False, 2, {}),
+                                              (True, True, 2, dict(pipe=True)), (True, True, 1, dict(pipe=True))])
+def test_prefill_e4m1_bitwise_vs_fp8_sim(fepi, qb, mode, xkw):
+    """moe_ep_prefill(e4m1=1|2) on packed rows == moe_ep_prefill on E4M1-rounded FP8 weights, bit-exact (also with
+    the pipelined item loop)."""
     import numpy as np
     nki = pytest.importorskip("nki")
     import ml_dtypes
@@ -130,11 +132,10 @@ def test_prefill_e4m1_bitwise_vs_fp8_sim(fepi, qb, mode):
         ids.to(torch.int32).numpy(), w.numpy(), lrep, W=W, balance=True,
     )
     sim = nki.simulate(nki.jit(moe_ep_prefill))[2]
-    kw = dict(dn_qb=qb, slot_w=sw, planes_bf16=True, x_exact=True, fepi=fepi,
-              up_run=8192, dn_run=8192, nr_up=4, nr_dn=4, dq=1)
+    kw = dict(dn_qb=qb, slot_w=sw, planes_bf16=True, x_exact=True, fepi=fepi, up_run=8192, dn_run=8192, dq=1)
     o_ref = sim(bf(x), f8(upq), ka["up_s2t"].numpy(), f8(dnq), dn_s.numpy(), nw.numpy(), ie, isrc, ni, **kw)
     o_e4 = sim(bf(x), upk.numpy(), ka["up_s2t"].numpy(), dnk.numpy(), dn_s.numpy(), nw.numpy(), ie, isrc, ni,
-               e4m1=mode, **kw)
+               e4m1=mode, **kw, **xkw)
     r = np.asarray(o_ref).view(np.uint16).reshape(2, T + 1, Hd)[:, :T]
     o = np.asarray(o_e4).view(np.uint16).reshape(2, T + 1, Hd)[:, :T]
     assert np.abs(r.astype(np.int32)).sum() > 0

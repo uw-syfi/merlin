@@ -300,8 +300,22 @@ class _State:
             bias = nl.ndarray((PAGE, G), dtype=f32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=bias, data=pos, op0=nl.greater_equal, operand0=thr, op1=nl.multiply, operand1=NEG)
         S = nl.ndarray((PAGE, G, H), dtype=f32, buffer=nl.sbuf)
-        src = s_ps.reshape((PAGE, G, H))
-        if ks is not None:
+        if isinstance(s_ps, (tuple, list)):  # flat banks 2: scores across PSUM banks -> S in SBUF once
+            g0 = 0
+            for part in s_ps:
+                gk = part.shape[1] // H
+                pv = part.reshape((PAGE, gk, H))
+                if ks is not None:
+                    nisa.tensor_tensor(dst=S[:, g0:g0 + gk, :], data1=pv,
+                                       data2=ks[:, g0:g0 + gk].expand_dim(2).broadcast(2, H), op=nl.multiply,
+                                       engine=nisa.engine.vector)
+                else:
+                    nisa.tensor_copy(dst=S[:, g0:g0 + gk, :], src=pv, engine=nisa.engine.vector)
+                g0 += gk
+            src = S
+        else:
+            src = s_ps.reshape((PAGE, G, H))
+        if ks is not None and not isinstance(s_ps, (tuple, list)):
             nisa.tensor_tensor(dst=S, data1=src, data2=ks.expand_dim(2).broadcast(2, H), op=nl.multiply,
                                engine=nisa.engine.vector)
             src = S
@@ -741,7 +755,7 @@ def decode_gather_dyn_kernel(qT, K, V, pagesR, lens, trips=None, Ks=None, Vs=Non
 
 
 def decode_gather_flat_kernel(qR, K, V, pagesI, lensI, rowsI, firstI, storeI, trips, Ks=None, Vs=None, TOK: int = 64,
-                              kt: str = "psum2"):
+                              kt: str = "psum2", banks: int = 1):
     """decode_gather_dyn's work as ONE flat work list per program (j537/j578/j621/j623).
 
     Work: chunks of Pb = 128 / R pages of the rows with keys, in n_prg * R streams (program p, column block r); a row's
@@ -765,7 +779,9 @@ def decode_gather_flat_kernel(qR, K, V, pagesI, lensI, rowsI, firstI, storeI, tr
     Sg = lensI.shape[1] // R
     SH = Sg * H
     RH = R * SH
-    assert PAGE % R == 0 and TOK * RH <= 512, (R, Sg, RH, TOK)
+    # ERGO_CP_FLAT_BANKS (da8b921): banks=2 spans each sub-step's scores across 2 PSUM banks (TOK * RH <= 1024),
+    # keeping TOK=32 at SHARED_S=6/7 instead of falling back to TOK=16.
+    assert PAGE % R == 0 and TOK * RH <= 512 * banks and banks in (1, 2), (R, Sg, RH, TOK, banks)
     assert PAGE % TOK == 0 and TOK % 8 == 0, f"TOK {TOK} must divide the page and fill whole transpose banks (TRB 8)"
     Pb = PAGE // R
     P = K.shape[0]
@@ -861,13 +877,15 @@ def decode_gather_flat_kernel(qR, K, V, pagesI, lensI, rowsI, firstI, storeI, tr
         thr0 = thr0.reshape((PAGE, R * Sg))
         for h in range(nh):
             kg, vg = S["k"][h], S["v"][h]
-            s_ps = nl.ndarray((PAGE, TOK * RH), dtype=f32, buffer=nl.psum)
+            TB = TOK // banks  # tokens per PSUM bank
+            s_pb = [nl.ndarray((PAGE, TB * RH), dtype=f32, buffer=nl.psum) for _ in range(banks)]
+            s_ps = s_pb[0] if banks == 1 else tuple(s_pb)
             for t0 in range(0, TOK, TRB):
                 kT = _k_transposes(nl, nisa, kg, t0, TRB, D)
                 for i in range(TRB):
                     t = t0 + i
-                    nisa.nc_matmul(dst=s_ps[:, t * RH:(t + 1) * RH], stationary=kT[:, i * PAGE:(i + 1) * PAGE],
-                                   moving=S["qb"].reshape((D, RH)))
+                    nisa.nc_matmul(dst=s_pb[t // TB][:, (t % TB) * RH:(t % TB + 1) * RH],
+                                   stationary=kT[:, i * PAGE:(i + 1) * PAGE], moving=S["qb"].reshape((D, RH)))
             bias3 = nl.ndarray((PAGE, TOK, RH), dtype=f32, buffer=nl.sbuf)
             for c in range(R * Sg):
                 thr = nl.ndarray((PAGE, 1), dtype=f32, buffer=nl.sbuf)

@@ -58,6 +58,7 @@ class Profile:
     engine_options: str = ""  # "key=value;..." applied to the engine at start-up
     env: str = ""  # "K=V;..." environment defaults for workers (explicit env wins)
     dspark_batch_env: str = ""  # "K=V;..." merged over `env` when dspark_batch > 0 and dspark_n > 0
+    dspark_adaptive: bool = False  # batched DSPARK: mix long (dspark_n) and short (n=3) verify blocks per group
     dspark_batch_global_pages: int = 0  # > 0: global_pages override when dspark_batch > 0
     min_kv_context: int = 0  # > 0: refuse startup (exit 6) if per-group KV span (incl. CP stripes) < N tokens
 
@@ -131,13 +132,44 @@ PROFILES["C32F8"] = replace(PROFILES["C32"], name="C32F8")
 PROFILES["C32E4"] = replace(PROFILES["C32"], name="C32E4", layout="v1cpsg8-c32-e4m1",
                             global_pages=10400, dspark_batch_global_pages=10400)
 PROFILES["C32E4S"] = replace(PROFILES["C32E4"], name="C32E4S", layout="v1cpsg8-c32-e4m1-s2000")
-# Default C32 = the j1030 E4M1 production bundle (upstream 55ed1fc): C32E4S (6-bit E4M1 shards, 10,400 pages, 2,000
-# split pages/rank) + dspark_n=6 + block_rows=32:2 + pre_rowcoll=1 (WRUN8 and balanced NKI prefill work tables are
-# already unconditional defaults). Verified j1030 (all 6 stages PASS, 0 on-demand, fr A 0/B 1/C 19, band-2 22.821 GiB
-# vs 23.44 bar, ready 505 s, paging 0.3%). FP8 baseline remains available as C32F8.
-PROFILES["C32"] = replace(
-    PROFILES["C32E4S"], name="C32", dspark_n=6,
+# Previous 8-slot E4M1 bundle (j1030/j1033 anchor, upstream 55ed1fc) preserved as C32B8.
+PROFILES["C32B8"] = replace(
+    PROFILES["C32E4S"], name="C32B8", dspark_n=6,
     engine_options=PROFILES["C32E4S"].engine_options + ";block_rows=32:2;pre_rowcoll=1",
+)
+# C32S16 (3fbd8a1): 16 sequence slots/group + 256 local pages, HBM-neutral by dropping 745 FP8 global pages
+# (+128 local pages * 3 MiB/rank = 0.375 GiB = 745 FP8 global pages -> 9,655 global pages).
+LOCAL_PAGE_COST_IN_GLOBAL = 745
+PROFILES["C32S16"] = replace(
+    PROFILES["C32B8"], name="C32S16", max_seqs=16, local_pages=256,
+    global_pages=PROFILES["C32B8"].global_pages - LOCAL_PAGE_COST_IN_GLOBAL,
+    dspark_batch_global_pages=PROFILES["C32B8"].dspark_batch_global_pages - LOCAL_PAGE_COST_IN_GLOBAL,
+)
+
+
+def _env_set(env: str, **kv) -> str:
+    """`env` ("K=V;...") with keys replaced in place or appended if absent."""
+    items = [i for i in filter(None, (env or "").split(";"))]
+    keys = [i.split("=", 1)[0] for i in items]
+    for k, v in kv.items():
+        if k in keys:
+            items[keys.index(k)] = f"{k}={v}"
+        else:
+            items.append(f"{k}={v}")
+            keys.append(k)
+    return ";".join(items)
+
+
+# Default C32 = j1046 verified s16mixk (upstream fbdaee8): C32S16 (16 slots/group, 256 local pages, 9,655 global pages)
+# + ERGO_KV_SLAB=1 v2 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) + ERGO_CP_SHARED_S=7 +
+# ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv. Verified j1046 (fr A=0/B=2/C=22, needles PASS, 159 warmed graphs, 0 on-demand,
+# 192 NKIV ACTIVE / 0 FALLBACK, slab self-check PASS, band-2 hour est. 23.027 GiB vs 23.44 bar; replay ~2,050 tok/s/chip).
+_S16 = PROFILES["C32S16"]
+PROFILES["C32"] = replace(
+    _S16, name="C32", dspark_adaptive=True,
+    env=_env_set(_S16.env, ERGO_KV_SLAB=1, THP_MEM_ALLOC_ENABLE=1, ERGO_DSPARK_ADAPTIVE=1),
+    dspark_batch_env=_env_set(_S16.dspark_batch_env, ERGO_CP_SHARED_S=7, ERGO_CP_FLAT_BANKS=2),
+    engine_options=_env_set(_S16.engine_options, local_attn="nkiv"),
 )
 
 

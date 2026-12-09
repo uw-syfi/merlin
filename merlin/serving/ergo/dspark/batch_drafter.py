@@ -89,18 +89,12 @@ def ctx_part_b(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, *, CH: int, dp:
     return RP
 
 
-def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: int, N: int, RS: int, world: int,
-                  mask_id: int, eps: float, window: int, tq: int, kvh: int, D: int, mm, ar):
-    """Batched accept + draft layers. ipb = [prow B*S | drafts B*(S-1) | qpos B*S*N | slot B] (int64),
-    fpb = [qcos B*S*N*D | qsin B*S*N*D] -> (x [B*N, H] fp32, kg [B, 1 + S] int64, e [B, r] fp32)."""
-    o = 0
-    prow = ipb[o:o + B * S]; o += B * S
-    dr = ipb[o:o + B * (S - 1)].view(B, S - 1); o += B * (S - 1)
-    qall = ipb[o:o + B * S * N].view(B, S, N); o += B * S * N
-    slot = ipb[o:o + B]
-    qcos_all = fpb[0:B * S * N * D].view(B, S, N, D)
-    qsin_all = fpb[B * S * N * D:2 * B * S * N * D].view(B, S, N, D)
-    dev = ipb.device
+def accept_b(pair, prow, dr, *, world: int, B: int, S: int):
+    """Batched device accept: pair [world * T * 2] at the S head rows of each of B rids (prow [B * S]) ->
+    g [B, S] (target argmax, lowest rank on ties), k [B] (leading drafts dr [B, S - 1] matching g), and
+    anchors g[b, k]. A short block (n_i < S - 1) arrives padded with its last row and drafts past n_i = -1,
+    so k <= n_i."""
+    dev = prow.device
     pr = pair.view(world, -1, 2).index_select(1, prow)                          # [world, B*S, 2]
     vals, ids = pr[..., 0], pr[..., 1]
     m = vals.max(dim=0).values
@@ -113,6 +107,22 @@ def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: in
         alive = alive * (dr[:, i] == g[:, i]).long()
         k = k + alive
     anchor = g.gather(1, k.view(B, 1)).view(B)
+    return g, k, anchor
+
+
+def prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, *, B: int, S: int, N: int, RS: int, world: int,
+                  mask_id: int, eps: float, window: int, tq: int, kvh: int, D: int, mm, ar):
+    """Batched accept + draft layers. ipb = [prow B*S | drafts B*(S-1) | qpos B*S*N | slot B] (int64),
+    fpb = [qcos B*S*N*D | qsin B*S*N*D] -> (x [B*N, H] fp32, kg [B, 1 + S] int64, e [B, r] fp32)."""
+    o = 0
+    prow = ipb[o:o + B * S]; o += B * S
+    dr = ipb[o:o + B * (S - 1)].view(B, S - 1); o += B * (S - 1)
+    qall = ipb[o:o + B * S * N].view(B, S, N); o += B * S * N
+    slot = ipb[o:o + B]
+    qcos_all = fpb[0:B * S * N * D].view(B, S, N, D)
+    qsin_all = fpb[B * S * N * D:2 * B * S * N * D].view(B, S, N, D)
+    dev = ipb.device
+    g, k, anchor = accept_b(pair, prow, dr, world=world, B=B, S=S)
     qpos = qall.gather(1, k.view(B, 1, 1).expand(B, 1, N)).view(B, N)
     qcos = qcos_all.gather(1, k.view(B, 1, 1, 1).expand(B, 1, N, D)).view(B, N, D)
     qsin = qsin_all.gather(1, k.view(B, 1, 1, 1).expand(B, 1, N, D)).view(B, N, D)
@@ -375,9 +385,13 @@ class BatchDrafter(Drafter):
                 rid = rids[min(b, len(rids) - 1)]
                 ps = sorted(samp[rid], key=lambda s_: s_.start)
                 info = batch.spec[rid]
-                if info.get("drafts") is not None and len(ps) == S:  # a verify block
+                if info.get("drafts") is not None and 2 <= len(ps) <= S:  # verify block of n_i = len(ps) - 1 <= N drafts
+                    # (dspark_adaptive / 858b2f3: short blocks pad with last row and leave drafts past n_i at -1 so
+                    # device accept stops at k <= n_i; one graph at S = N + 1 handles all block lengths)
                     rr = [where[(rid, s_.start)] for s_ in ps]
-                    drs[b] = torch.tensor(list(info["drafts"])[:S - 1], dtype=torch.long)
+                    rr = rr + [rr[-1]] * (S - len(rr))
+                    ni = len(ps) - 1
+                    drs[b, :ni] = torch.tensor(list(info["drafts"])[:ni], dtype=torch.long)
                     p0 = ps[0].start
                 else:  # one sampled row (plain decode / prefill end): k = 0, the anchor follows it
                     last = ps[-1]
@@ -450,7 +464,7 @@ class BatchDrafter(Drafter):
         for b, rid in enumerate(rids):
             k, g = res[b][N], res[b][N + 1:]
             ps = pieces[rid]
-            verify = batch.spec[rid].get("drafts") is not None and len(ps) == N + 1
+            verify = batch.spec[rid].get("drafts") is not None and 2 <= len(ps) <= N + 1
             anchor = g[k] if verify else g[0]
             apos = (ps[0].start + k + 1) if verify else ps[-1].end
             drafts = [int(x) for x in res[b][:N]]
@@ -474,15 +488,18 @@ class BatchDrafter(Drafter):
         for b, rid in enumerate(rids):
             ps = pieces[rid]
             info = batch.spec[rid]
-            verify = info.get("drafts") is not None and len(ps) == N + 1
+            verify = info.get("drafts") is not None and 2 <= len(ps) <= N + 1  # block of n_i = len(ps) - 1 drafts
+            ni = len(ps) - 1
             if verify and pr is not None:
-                tokens = [int(pr[int(pr[:, r_, 0].argmax()), r_, 1]) for r_ in prow[b].tolist()]  # (host tie rule)
+                tokens = [int(pr[int(pr[:, r_, 0].argmax()), r_, 1]) for r_ in prow[b, :len(ps)].tolist()]
             elif verify:
                 tokens = [int(pt[(rid, s_.start)]) for s_ in ps]
             if verify:
-                k = accept_len(list(info["drafts"])[:N], tokens)
+                k = accept_len(list(info["drafts"])[:ni], tokens)
                 self.stats["verify"] += 1
                 self.stats["accepted"] += k
+                self.stats["verify_n%d" % ni] = self.stats.get("verify_n%d" % ni, 0) + 1
+                self.stats["accepted_n%d" % ni] = self.stats.get("accepted_n%d" % ni, 0) + k
             else:
                 tokens = [int(toks[rid])]
                 k = 0
@@ -534,6 +551,11 @@ def shared_layouts(r: int, S: int, SS: int) -> list:
     return out
 
 
+def _adaptive_on(prof) -> bool:
+    """spec_batch's dspark_adaptive switch (profile field or ERGO_DSPARK_ADAPTIVE=1)."""
+    return bool(getattr(prof, "dspark_adaptive", False)) or os.environ.get("ERGO_DSPARK_ADAPTIVE", "0") == "1"
+
+
 def warm_cases_b(prof, ops, groups: int, ctx: list, plan: list | None = None) -> list:
     """Warm-up cases for batched DSPARK (C32): a verify step at rows per group r for each decode row bucket a verify
     step can hit (r <= the batch row cap; 16 / 32 only when ERGO_DECODE_ATTN_ROWS lists them, else the plain
@@ -574,6 +596,30 @@ def warm_cases_b(prof, ops, groups: int, ctx: list, plan: list | None = None) ->
                 out.append(dict(kind="specb_verify", B=r, n=1, ctx=x, mix=True, label=f"specb_verify-r{r}-mix-ctx{x}",
                                 key=repr(("dspark", "batch", d.n, "mix") + tuple(ops.shape_key(plain))), dups=[],
                                 parts=sorted(parts), dn=d.n, **xb))
+    if CA.SHARED_S > 1 and getattr(ops, "smap", None) is not None and int(getattr(ops, "cp", 1) or 1) > 1:
+        # 9df1a96: batched-verify warm-up guard — record each case's CP index signature (warmup.cp_verify_sig) in its
+        # parts and add an explicit-layout case for any reachable verify-step class (incl. dspark_adaptive n3/n6 mix)
+        # not yet covered below / past the gate.
+        from merlin.serving.ergo.neuron.engine.warmup import cp_verify_sig, make_batch, verify_guard_cases
+        have = set()
+        gpg = int(getattr(prof, "global_pages", 0) or 0) or int(getattr(ops.smap, "P", 0) or 0) + 1
+        lpg = int(getattr(prof, "local_pages", 0) or 0) or 128
+        for c in out:
+            b = warm_batch_b(c, 0, groups, gpg, lpg, cp=int(getattr(ops, "ns", 1) or 1), smap=ops.smap)
+            sig = cp_verify_sig(prof, ops, [[s_ for s_ in b.seqs if s_.group == g] for g in range(groups)])
+            if sig is not None:
+                c["parts"] = sorted(set(c["parts"]) | {sig})
+                have.add(sig)
+        for c in (plan or []):
+            if c.get("kind") == "decode" and not c.get("ng"):
+                b = make_batch(c, 0, groups, gpg, lpg, cp=int(getattr(ops, "ns", 1) or 1), smap=ops.smap)
+                sig = cp_verify_sig(prof, ops, [[s_ for s_ in b.seqs if s_.group == g] for g in range(groups)])
+                if sig is not None:
+                    have.add(sig)
+        from merlin.serving.ergo.service.spec_batch import ADAPT_SHORT
+        sizes = (S,) + ((ADAPT_SHORT + 1,) if _adaptive_on(prof) and d.n > ADAPT_SHORT else ())
+        out += verify_guard_cases(prof, ops, groups, [cx] + ([cxg] if cxg else []), have, sizes, d.n,
+                                  lambda R: repr(("dspark", "batch", d.n, "drafter", R)))
     if plan:  # tracked prefill steps: the drafter's context write at each prefill row bucket of the plan
         seen = set()
         for c in plan:
@@ -603,6 +649,22 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
         b.spec = {0: {"n": n, "drafts": None}}
         return b
     gp, lp = max(1, global_pages - 1), max(1, local_pages - 1)
+    if "lay" in c:  # warmup.verify_guard_cases explicit layouts: per-group block sizes (S=n+1, 1=plain), ending at ctx
+        ctx = c["ctx"]
+        npg = -(-ctx // PAGE)
+        seqs, spec, rid = [], {}, 0
+        for g, sizes in enumerate(c["lay"][:groups]):
+            for S_ in sizes:
+                gpages = (gated_pages(smap, npg, rid) if _gated(smap) else
+                          [((j // cp + rid) % gp) * cp + j % cp for j in range(npg)])
+                p_ = ctx - S_
+                lb = window_first_page(p_)
+                lpages = [(lb + i + 7 * rid) % lp for i in range((ctx - 1) // PAGE - lb + 1)]
+                for t in range(S_):
+                    seqs.append(SeqRows(rid, g, p_ + t, [3], gpages, lb, lpages, True))
+                spec[rid] = {"n": S_ - 1, "drafts": [3] * (S_ - 1)} if S_ > 1 else {"n": n, "drafts": None}
+                rid += 1
+        return StepBatch(step, "decode", seqs, [[] for _ in range(groups)], spec=spec)
     S, r, ctx = n + 1, c["B"], c["ctx"]
     p = ctx - S
     top = ctx

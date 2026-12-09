@@ -36,12 +36,19 @@ def draft_window() -> int:
         return 0
 
 
+ADAPT_SHORT = 3  # dspark_adaptive's short block (n=3: one ERGO_CP_SHARED_S=4 run)
+
+
 class BatchSpecScheduler(Scheduler):
     def __init__(self, prof, groups: int, *a, **k):
         super().__init__(prof, groups, *a, **k)
         self.drafts: dict[int, list] = {}  # rid -> the engine's latest proposal
         self.tracked: set[int] = set()
         self.stats.update(spec_steps=0, spec_tokens=0, spec_accepted=0, spec_blocks=0)
+        # dspark_adaptive / ERGO_DSPARK_ADAPTIVE=1 (8ba765c, verified j1046): split each group's verify rows between
+        # long (n=dspark_n) and short (n=ADAPT_SHORT) blocks by row budget; rank full-accept rids first.
+        self.adaptive = bool(getattr(prof, "dspark_adaptive", False)) or os.environ.get("ERGO_DSPARK_ADAPTIVE", "0") == "1"
+        self.full: dict[int, bool] = {}  # rid -> whether its last verify block accepted every draft
 
     @property
     def n(self) -> int:
@@ -54,6 +61,7 @@ class BatchSpecScheduler(Scheduler):
         return res
 
     def _release(self, r) -> None:
+        self.full.pop(r.rid, None)
         self.tracked.discard(r.rid)
         self.drafts.pop(r.rid, None)
         super()._release(r)
@@ -65,7 +73,14 @@ class BatchSpecScheduler(Scheduler):
             return b
         n = self.n
         spec = {}
-        if b.kind == "decode" and n > 0:
+        if b.kind == "decode" and n > ADAPT_SHORT and self.adaptive:
+            budget = int(self.prof.dspark_batch_rows or self.prof.max_decode_rows)
+            seqs = self._adaptive(b, n, budget, spec)
+            if spec:
+                seqs.sort(key=lambda s: (s.group, s.rid, s.start))
+                b = StepBatch(b.step, b.kind, seqs, b.ops, feed=b.feed, spec={})
+                self.stats["spec_steps"] += 1
+        elif b.kind == "decode" and n > 0:
             budget = int(self.prof.dspark_batch_rows or self.prof.max_decode_rows)
             rows = {}
             for s in b.seqs:
@@ -78,7 +93,7 @@ class BatchSpecScheduler(Scheduler):
                         and r.max_tokens - len(r.out) - 1 >= n and self.prof.max_context - (r.L + len(r.out)) - 1 >= n):
                     rows[s.group] += n
                     seqs.extend(self._verify_rows(r, s, d[:n]))
-                    spec[r.rid] = {"n": n, "drafts": list(d[:n])}
+                    spec[r.rid] = {"n": n, "drafts": list(d[:n]), "g": r.group}
                     self.stats["spec_blocks"] += 1
                 else:
                     seqs.append(s)
@@ -104,6 +119,49 @@ class BatchSpecScheduler(Scheduler):
         b.spec = spec
         return b
 
+    def _adaptive(self, b: StepBatch, n: int, budget: int, spec: dict) -> list[SeqRows]:
+        """Per group, split `budget` rows among D eligible decoders into long (n) and short (ADAPT_SHORT) verify
+        blocks (no plain fallback while short blocks fit). At budget=32, n=6, S=3: <=4 -> all n=6; 5 -> 4+1;
+        6 -> 2+4; 7 -> 1+6; 8 -> all n=3. Rank: full-accept last block, then no block yet, then rest; LRU tie-break."""
+        S = ADAPT_SHORT
+        groups: dict[int, list] = {}
+        for s in b.seqs:
+            groups.setdefault(s.group, []).append(s)
+        out = []
+        for g, ss in groups.items():
+            elig = []
+            for s in ss:
+                r = self.reqs[s.rid]
+                d = self.drafts.get(r.rid) or []
+                room = min(r.max_tokens - len(r.out) - 1, self.prof.max_context - (r.L + len(r.out)) - 1)
+                if r.rid in self.tracked and len(d) >= S and room >= S:
+                    elig.append((self._rank(r.rid), r.last_dec, s, r, d, room))
+                else:
+                    out.append(s)
+            D, R = len(elig), budget - (len(ss) - len(elig))
+            if (S + 1) * D <= R:
+                m, q = min(D, (R - (S + 1) * D) // (n - S)), D
+            else:
+                m, q = 0, max(0, (R - D) // S)
+            elig.sort(key=lambda e: (e[0], e[1]))
+            for i, (_, _, s, r, d, room) in enumerate(elig):
+                if i >= q:
+                    out.append(s)
+                    continue
+                k = n if (m > 0 and len(d) >= n and room >= n) else S
+                m -= k == n
+                out.extend(self._verify_rows(r, s, d[:k]))
+                spec[r.rid] = {"n": k, "drafts": list(d[:k]), "g": r.group}
+                self.stats["spec_blocks"] += 1
+                key = "spec_blocks_long" if k == n else "spec_blocks_short"
+                self.stats[key] = self.stats.get(key, 0) + 1
+        return out
+
+    def _rank(self, rid: int) -> int:
+        """Long-block priority: 0 = last block accepted in full, 1 = no block yet, 2 = partial/zero accept."""
+        f = self.full.get(rid)
+        return 1 if f is None else (0 if f else 2)
+
     def _verify_rows(self, r, s: SeqRows, drafts: list) -> list[SeqRows]:
         """The request's decode row (anchor at r.pos) widened into a verify block of len(drafts) + 1 rows."""
         p = s.start
@@ -116,8 +174,8 @@ class BatchSpecScheduler(Scheduler):
                 r.ring[j] = kv.alloc_l()
         lp = [r.ring[j] for j in range(lbase, last + 1)]
         toks = [s.tokens[0]] + [int(t) for t in drafts]
-        return [SeqRows(r.rid, r.group, p + t, [toks[t]], list(r.gpages), lbase, list(lp), True)
-                for t in range(len(toks))]
+        gp = list(r.gpages)  # share one read-only page table across block rows (cuts pickled step messages ~6x)
+        return [SeqRows(r.rid, r.group, p + t, [toks[t]], gp, lbase, lp, True) for t in range(len(toks))]
 
     def schedule_ahead(self, inflight: StepBatch):
         if inflight.spec:
@@ -149,6 +207,7 @@ class BatchSpecScheduler(Scheduler):
             res = tokens.get(rid)
             if r.finish is None and isinstance(res, SpecOut):
                 k = accept_len(spec[rid]["drafts"], res.tokens)
+                self.full[rid] = k == len(spec[rid]["drafts"])
                 self.stats["spec_accepted"] += k
                 got = []
                 for tok in res.tokens[:k + 1]:
