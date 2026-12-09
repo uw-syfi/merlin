@@ -73,7 +73,7 @@ def _bb(n: int) -> int:
 
 # ------------------------------------------------------------------------------------------------ region bodies
 def ctx_part_b(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, *, CH: int, dp: int, eps: float, kvh: int, D: int,
-               mm, ag):
+               mm, ag, scratch: int = -1):
     """The context write of one chunk: ip = [rows CH | slots dp*CH | newpos dp*CH] (global ring indices),
     fp = [ccos CH*D | csin CH*D] of this group's rows."""
     rows, slots, newpos = ip[0:CH], ip[CH:CH + dp * CH], ip[CH + dp * CH:CH + 2 * dp * CH]
@@ -85,7 +85,7 @@ def ctx_part_b(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, *, CH: int, dp:
         RP.index_copy_(0, slots, newpos)
         return RP
     _ctx_write(caps, rows, slots, newpos, ccos, csin, fc_s, hn_w, kp, vp, kn, RK, RV, RP, eps=eps, kvh=kvh, D=D, mm=mm,
-               ag=ag)
+               ag=ag, scratch=scratch)
     return RP
 
 
@@ -210,7 +210,8 @@ def spec_body_b(caps, ip, fp, ipb, fpb, pair, fc_s, hn_w, kp, vp, kn, Lw, norm_w
                 *, CH: int, dp: int, B: int, S: int, N: int, RS: int, mode: int, world: int, mask_id: int, eps: float,
                 window: int, tq: int, kvh: int, D: int, mm, ar, ag):
     """ONE batched drafter region per chunk: the context write, then (mode 1) the batched accept + proposal."""
-    ctx_part_b(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, CH=CH, dp=dp, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag)
+    ctx_part_b(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, CH=CH, dp=dp, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag,
+               scratch=RS - 1)  # slot 0's last ring index is the shared scratch entry
     if mode == 0:
         return torch.zeros(B, N + 1 + S, dtype=torch.long, device=ip.device)
     x, kg, e = prop_layers_b(ipb, fpb, pair, Lw, emb, vlo, w1, RK, RV, RP, B=B, S=S, N=N, RS=RS, world=world,
@@ -537,11 +538,11 @@ def warm_cases_b(prof, ops, groups: int, ctx: list, plan: list | None = None) ->
             parts = {repr(y) for y in ops.shape_parts(plain)} | {repr(("dspark", "batch", d.n, "drafter", R))}
             out.append(dict(kind="specb_verify", B=r, n=1, ctx=x, label=f"specb_verify-r{r}-ctx{x}",
                             key=repr(("dspark", "batch", d.n) + tuple(ops.shape_key(plain))), dups=[],
-                            parts=sorted(parts)))
+                            parts=sorted(parts), dn=d.n))
             if CA.SHARED_S > 1 and r >= S:  # attn's shared KV read: blocks + plain rows take the other group bucket
                 out.append(dict(kind="specb_verify", B=r, n=1, ctx=x, mix=True, label=f"specb_verify-r{r}-mix-ctx{x}",
                                 key=repr(("dspark", "batch", d.n, "mix") + tuple(ops.shape_key(plain))), dups=[],
-                                parts=sorted(parts)))
+                                parts=sorted(parts), dn=d.n))
     if plan:  # tracked prefill steps: the drafter's context write at each prefill row bucket of the plan
         seen = set()
         for c in plan:
@@ -554,7 +555,7 @@ def warm_cases_b(prof, ops, groups: int, ctx: list, plan: list | None = None) ->
                 pc = {k: v for k, v in c.items() if k in ("kind", "B", "n", "ctx", "ng", "label")}
                 out.append(dict(kind="specb_mirror", B=1, n=c["n"], ctx=c["ctx"], label="specb_" + c["label"],
                                 plain=pc, key=repr(("dspark", "batch", d.n, "prefill", R)), dups=[],
-                                parts=sorted(key | {repr(("dspark", "batch", d.n, "drafter", R))})))
+                                parts=sorted(key | {repr(("dspark", "batch", d.n, "drafter", R))}), dn=d.n))
     return out
 
 
@@ -564,6 +565,7 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
     consecutive positions) + plain decode rows up to r (garbage contents; ops.reset() after warm-up)."""
     from merlin.serving.ergo.neuron.engine.batch import PAGE_TOKENS as PAGE, SeqRows, StepBatch, window_first_page
     from merlin.serving.ergo.neuron.engine.warmup import _gated, gated_pages
+    n = int(c.get("dn", n))  # honor drafter's n carried by warm_cases_b (fixes dspark_n=5/6 missing case-b graphs)
     if c["kind"] == "specb_mirror":
         from merlin.serving.ergo.neuron.engine.warmup import make_batch
         b = make_batch(c["plain"], step, groups, global_pages, local_pages, cp, smap=smap)

@@ -135,24 +135,49 @@ def synth_draft(tcfg, layers: int = 2, inter: int = 256, rank: int = 16, window:
 CH_DEC, CH_PRE = 8, int(os.environ.get("ERGO_DSPARK_CH_PRE", "256"))
 BIG = 1.0e9
 AG_ALIGN = 128  # pad world all-gather payload to 128 fp32 (512 B) alignment
-# j955 / j980 (70aa06c / 7b7d35a): zero padding rows (newpos == EMPTY) written to the shared scratch entry so a
-# non-finite padding capture cannot poison slot 0's ring attention via 0 * NaN in P.V.
+# j955 / j980 / j988 (70aa06c / 7b7d35a / 3aa62a3): PAD_ZERO v2 overwrites only the single shared scratch entry
+# (slot 0's last ring index) with zeros right after the context scatter — O(1) per call instead of v1's full-tensor
+# masked where (+~56 ms/SP step on C1) — so a non-finite padding capture cannot poison slot 0 via 0 * NaN in P.V.
+# The non-served FP8 ring path (`RING8`) retains `_pad_zero`.
 PAD_ZERO = True
 
 
 def _pad_zero(kv, newpos):
-    """kv [dp * CH, L, 2, kvh, D]: zero rows whose newpos is EMPTY when PAD_ZERO is enabled."""
+    """kv [dp * CH, L, 2, kvh, D]: zero rows whose newpos is EMPTY when PAD_ZERO is enabled (FP8 ring path only)."""
     if not PAD_ZERO:
         return kv
     keep = (newpos != EMPTY).view(-1, *([1] * (kv.dim() - 1)))
     return torch.where(keep, kv, torch.zeros_like(kv))
 
 
-def _ctx_write(caps, rows, slots, newpos, ccos, csin, fc_s, hn_w, kp, vp, kn, RK, RV, RP, *, eps, kvh, D, mm, ag):
+def _zero_scratch(RK, RV, scratch: int, *, out_of_place: bool = False):
+    """PAD_ZERO v2: set ring scratch index `scratch` of every layer's K / V to 0 after a context write.
+    RK[j] [kvh, D, T] (kt 1) or [T, kvh, D]; RV[j] [T, kvh, D]. out_of_place: -> new (RK, RV) lists."""
+    if not PAD_ZERO or scratch < 0:
+        return RK, RV
+    dev = RV[0].device
+    sidx = torch.full((1,), int(scratch), dtype=torch.long, device=dev)
+    K2, V2 = [], []
+    for k_, v_ in zip(RK, RV):
+        kt = k_.shape != v_.shape
+        kshape = (tuple(k_.shape[:2]) + (1,)) if kt else ((1,) + tuple(k_.shape[1:]))
+        kz = torch.zeros(kshape, dtype=k_.dtype, device=dev)
+        vz = torch.zeros((1,) + tuple(v_.shape[1:]), dtype=v_.dtype, device=dev)
+        if out_of_place:
+            K2.append(k_.index_copy(2 if kt else 0, sidx, kz))
+            V2.append(v_.index_copy(0, sidx, vz))
+        else:
+            k_.index_copy_(2 if kt else 0, sidx, kz)
+            v_.index_copy_(0, sidx, vz)
+    return (K2, V2) if out_of_place else (RK, RV)
+
+
+def _ctx_write(caps, rows, slots, newpos, ccos, csin, fc_s, hn_w, kp, vp, kn, RK, RV, RP, *, eps, kvh, D, mm, ag,
+               scratch: int = -1):
     """This group's `rows` [CH] of the target layers' outputs (caps: one [R, H] per layer) -> K / V of every draft
-    layer -> all-gathered over attn_dp -> the ring at `slots` [dp * CH] (scratch for rows not written)."""
-    kv = _pad_zero(_ctx_kv(caps, rows, ccos, csin, fc_s, hn_w, kp, vp, kn, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag,
-                           dt=RV[0].dtype), newpos)
+    layer -> all-gathered over attn_dp -> the ring at `slots` [dp * CH] (scratch for rows not written; PAD_ZERO: the
+    scratch entry zeroed after the write)."""
+    kv = _ctx_kv(caps, rows, ccos, csin, fc_s, hn_w, kp, vp, kn, eps=eps, kvh=kvh, D=D, mm=mm, ag=ag, dt=RV[0].dtype)
     for j in range(len(kp)):
         if RK[j].shape == RV[j].shape:                                           # K ring [RT, kvh, D] (kt 0)
             RK[j].index_copy_(0, slots, kv[:, j, 0])
@@ -160,6 +185,7 @@ def _ctx_write(caps, rows, slots, newpos, ccos, csin, fc_s, hn_w, kp, vp, kn, RK
             RK[j].index_copy_(2, slots, kv[:, j, 0].permute(1, 2, 0))
         RV[j].index_copy_(0, slots, kv[:, j, 1])                                 # V ring [RT, kvh, D]
     RP.index_copy_(0, slots, newpos)
+    _zero_scratch(RK, RV, scratch)
 
 
 def _ctx_kv(caps, rows, ccos, csin, fc_s, hn_w, kp, vp, kn, *, eps, kvh, D, mm, ag, dt):
@@ -212,8 +238,9 @@ def ctx_part(caps, ip, fp, fc_s, hn_w, kp, vp, kn, RK, RV, RP, prev=None, *, CH:
              eps: float, kvh: int, D: int, mm, ag, V: int = 1):
     """Part 1 of spec_body: the context write of one chunk."""
     rows, slots, newpos, _, _, _, ccos, csin, _, _ = _unpack(ip, fp, CH=CH, dp=dp, S=S, N=N, D=D, V=V, prev=prev)
+    sc = RP.shape[0] - 1  # C1's one-slot ring: the scratch is its last entry
     _ctx_write(caps, rows, slots, newpos, ccos, csin, fc_s, hn_w, kp, vp, kn, RK, RV, RP, eps=eps, kvh=kvh, D=D, mm=mm,
-               ag=ag)
+               ag=ag, scratch=sc)
     return RP
 
 

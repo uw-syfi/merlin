@@ -145,8 +145,8 @@ def test_batched_prefill_skips_early_captures(monkeypatch):
 
 @pytest.mark.parametrize("pad_zero", [False, True])
 def test_dspark_pad_zero_stops_nan_scratch_poisoning(monkeypatch, pad_zero):
-    """70aa06c / 7b7d35a (j980): _pad_zero zeroes EMPTY padding rows written to the shared scratch entry so a NaN
-    padding capture cannot poison slot 0 via 0 * NaN in ring attention while leaving real entries untouched."""
+    """70aa06c / 7b7d35a / 3aa62a3 (j980 / j988): PAD_ZERO v2 (_zero_scratch) zeroes the shared scratch entry in O(1)
+    after the context scatter so a NaN padding capture cannot poison slot 0 via 0 * NaN while leaving real entries untouched."""
     torch = pytest.importorskip("torch")
     from merlin.serving.ergo.dspark import drafter as DR
     from merlin.serving.ergo.neuron.ops import attn_draft as AD
@@ -168,11 +168,11 @@ def test_dspark_pad_zero_stops_nan_scratch_poisoning(monkeypatch, pad_zero):
     kv[1] = float("nan")
     newpos = torch.tensor([200, DR.EMPTY], dtype=torch.long)
     slots = torch.tensor([200, RS - 1], dtype=torch.long)
-    kv_out = DR._pad_zero(kv, newpos)
-    assert torch.equal(kv_out[0], kv[0])  # real row untouched
-    RK.index_copy_(2, slots, kv_out[:, 0, 0].permute(1, 2, 0))
-    RV.index_copy_(0, slots, kv_out[:, 0, 1])
+    RK.index_copy_(2, slots, kv[:, 0, 0].permute(1, 2, 0))
+    RV.index_copy_(0, slots, kv[:, 0, 1])
     RP.index_copy_(0, slots, newpos)
+    DR._zero_scratch([RK], [RV], RS - 1)
+    assert torch.equal(RK[:, :, 200], kv[0, 0, 0]) and torch.equal(RV[200], kv[0, 0, 1])
 
     qg = torch.randn(N, kvh, gq, D)
     kk, v = torch.randn(N, kvh, D) * 0.5, torch.randn(N, kvh, D)
@@ -186,5 +186,65 @@ def test_dspark_pad_zero_stops_nan_scratch_poisoning(monkeypatch, pad_zero):
         assert torch.isfinite(got).all() and torch.allclose(got, want, atol=1e-5, rtol=1e-5)
     else:
         assert not torch.isfinite(got).all()
+
+
+@pytest.mark.parametrize("kt", [0, 1])
+@pytest.mark.parametrize("oop", [False, True])
+def test_dspark_zero_scratch_layouts(kt, oop):
+    """3aa62a3: _zero_scratch clears only the scratch index for both kt=0 and kt=1, in-place and out-of-place."""
+    torch = pytest.importorskip("torch")
+    from merlin.serving.ergo.dspark import drafter as DR
+
+    T, kvh, D, sc = 16, 2, 8, 7
+    K = torch.ones((kvh, D, T) if kt else (T, kvh, D))
+    V = torch.ones((T, kvh, D))
+    if kt:
+        K[:, :, sc] = float("nan")
+    else:
+        K[sc] = float("nan")
+    V[sc] = float("nan")
+    K2, V2 = DR._zero_scratch([K], [V], sc, out_of_place=oop)
+    k_out, v_out = K2[0], V2[0]
+    if kt:
+        assert torch.equal(k_out[:, :, sc], torch.zeros(kvh, D))
+        assert torch.equal(k_out[:, :, :sc], torch.ones(kvh, D, sc))
+        assert torch.equal(k_out[:, :, sc + 1:], torch.ones(kvh, D, T - sc - 1))
+    else:
+        assert torch.equal(k_out[sc], torch.zeros(kvh, D))
+        assert torch.equal(k_out[:sc], torch.ones(sc, kvh, D))
+        assert torch.equal(k_out[sc + 1:], torch.ones(T - sc - 1, kvh, D))
+    assert torch.equal(v_out[sc], torch.zeros(kvh, D))
+    assert torch.equal(v_out[:sc], torch.ones(sc, kvh, D))
+    assert torch.equal(v_out[sc + 1:], torch.ones(T - sc - 1, kvh, D))
+
+
+@pytest.mark.parametrize("dn", [3, 5, 6])
+def test_warm_batch_b_honors_drafter_n(dn):
+    """55a3b90 (j1006): drafter.warm_batch calls warm_batch_b without n; case['dn'] ensures S = dn + 1 verify blocks."""
+    from types import SimpleNamespace
+    from merlin.serving.ergo.dspark import batch_drafter as BD
+    from merlin.serving.ergo.dspark import drafter as DR
+
+    class _FakeOps:
+        options = {}
+        dspark = SimpleNamespace(n=dn)
+
+        def shape_key(self, c):
+            return ("decode", c["B"], c["ctx"])
+
+        def shape_parts(self, c):
+            return [self.shape_key(c)]
+
+    prof = SimpleNamespace(dspark_batch_rows=16, max_decode_rows=8)
+    cases = BD.warm_cases_b(prof, _FakeOps(), groups=2, ctx=[4096], plan=[])
+    ver_cases = [c for c in cases if c["kind"] == "specb_verify" and c["B"] >= dn + 1]
+    assert ver_cases and all(c["dn"] == dn for c in ver_cases)
+    b = DR.warm_batch(ver_cases[0], step=0, groups=2, global_pages=64, local_pages=32, cp=1)
+    ver_rids = [rid for rid, s in b.spec.items() if s.get("drafts") is not None]
+    assert ver_rids
+    for rid in ver_rids:
+        assert len(b.spec[rid]["drafts"]) == dn
+        assert sum(1 for sr in b.seqs if sr.rid == rid) == dn + 1
+
 
 
