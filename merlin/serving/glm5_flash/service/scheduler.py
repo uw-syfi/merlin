@@ -174,6 +174,8 @@ class Plan:
     spec: dict | None = None  # gpu-mtp plan 4: the spec iteration's per-group pair arrays (see `_plan_spec`)
     ops: list | None = None  # AgentX stage 1: per group the prefix-cache ops to run before this plan's step
     held: bool = False  # plan 5: a decode / spec plan that runs because the coalescing hold kept a pending chunk back
+    need_ids: bool = True  # a prefill step whose head ids are used (a prompt's last token is in it; the latency
+    #   layout's prefill halves skip their cross-half id exchange otherwise)
 
 
 @dataclass
@@ -226,13 +228,16 @@ class ReplicaScheduler:
     def __init__(self, ecfg, eos_ids, *, chunk: int = CHUNK, max_rows: int | None = None, warmed=None,
                  strict: bool = False, on_admit=None, wave_capacity: int | None = None,
                  spec: dict | None = None, continuous: bool = False, prefix: dict | None = None,
-                 coalesce: tuple[int, int] | None = None, defer_steps: int = 0):
+                 coalesce: tuple[int, int] | None = None, defer_steps: int = 0, max_active: int | None = None):
         """spec (gpu-mtp plan 4): {"mode": "real" | "synthetic", "al": float} -> decode as MTP iterations (k =
         ecfg.mtp_k drafts; c8-mtp plan 1: k-generic). continuous (AgentX stage 0): continuous admission and the
         prefill / decode alternation (module docstring); the token arena follows `ecfg.arena_tokens`. prefix (AgentX
         stage 1, continuous + arena only): {"snaps": KDA snapshot slots per group (ecfg.kda_snaps), "copy": bool,
         "sticky": tokens, "align": snapshot alignment} -> prefix reuse (`prefix_cache.PrefixCache`). coalesce (plan 5,
-        continuous only): (G, H) -> cross-group prefill coalescing (module docstring); None or H 0: off."""
+        continuous only): (G, H) -> cross-group prefill coalescing (module docstring); None or H 0: off. max_active
+        (the latency decode layout, settings.max_active): at most this many requests admitted (the rest wait in order).
+        The groups are the engine's `pgroups` (the latency layout: dp per prefill half, group v = DP group v // halves
+        of half v % halves; else dp)."""
         self.e = ecfg
         self.continuous = bool(continuous)
         # AgentX stage 3a: on a CP-striped arena (ecfg.arena_cp > 1) the scheduler addresses the LOGICAL arena of
@@ -245,7 +250,8 @@ class ReplicaScheduler:
         # spell (reset when no prefill is pending); past defer_steps the alternation resumes until the spell ends
         self.defer_steps = int(defer_steps) if continuous else 0
         self.defer_n = 0
-        self.dp = ecfg.dp
+        self.dp = getattr(ecfg, "pgroups", ecfg.dp)
+        self.max_active = max_active
         self.chunk = chunk
         self.max_rows = max_rows or max(ecfg.decode_buckets)
         self.eos = frozenset(eos_ids)
@@ -316,6 +322,8 @@ class ReplicaScheduler:
         and (plan 27, a C<N> profile) by the replica's share of N. Admission itself still fills every group up to
         `max_rows`."""
         full = self.dp * min(self.max_rows, self.e.slots - 1)
+        if self.max_active is not None:
+            full = min(full, self.max_active)
         return full if self.wave_cap is None else min(full, self.wave_cap)
 
     # ------------------------------------------------------------------ events
@@ -571,7 +579,7 @@ class ReplicaScheduler:
         if self.n_admitted() or not self.waiting:
             return
         placed = 0
-        while self.waiting:
+        while self.waiting and (self.max_active is None or placed < self.max_active):
             room = [g for g in range(self.dp) if self.free[g] and len(self.groups[g]) < self.max_rows]
             if not room:
                 break
@@ -617,7 +625,9 @@ class ReplicaScheduler:
                 nxt = s.prompt[s.pos + n] if s.pos + n < len(s.prompt) else 0
                 items.append(PrefillChunk(s.slot, s.pos, s.prompt[s.pos:s.pos + n], nxt, s.base))
             act = [it for it in items if it is not None]
-            plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]))
+            plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]),
+                        need_ids=any(s is not None and s.pre == len(s.prompt) and s.pos + len(it.ids) == s.pre
+                                     for s, it in zip(seqs, items)))
         elif self.n_admitted() and self.spec is not None:
             plan = self._plan_spec(None)
         elif self.n_admitted():

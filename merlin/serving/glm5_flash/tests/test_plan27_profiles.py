@@ -1,5 +1,6 @@
 """Plan 27 (i15): service profiles C1..C128 (`--profile C<N>`: /config profile "C<N>", bench_concurrency N) on today's
-layout and kernels, beside the unchanged default R1.
+layout and kernels, beside the unchanged default R1; C1 / C2 / C4 decode on the 64-rank latency layout (decode_layout
+"l64": one 64-rank replica, two prefill halves; tests/test_l64_service.py).
 
 Static: the profile table (rows per DP group = ceil(N / (replicas x dp)), decode buckets = the existing buckets up to
 the smallest one >= that, today's layout and 64 cores), the warmed shapes (only the profile's decode buckets), the
@@ -52,7 +53,12 @@ def test_profile_table():
             assert p.slots == 5 and p.rows_per_group == 4 and p.decode_buckets == (4, 8)
             assert p.continuous and p.arena_cp == 2 and p.cmax == 16384 and p.mtp_k == 1
             continue
-        assert (p.replicas, p.world, p.tp) == (S.REPLICAS, S.WORLD, S.TP) == (2, 32, 8)
+        if p.decode_layout == "l64":  # C1 / C2 / C4: one 64-rank replica, no MTP, the 4096-row chunk
+            assert name in ("C1", "C2", "C4") and (p.replicas, p.world, p.tp) == (1, 64, 8)
+            assert p.slots == (3 if name == "C1" else 2) and p.mtp_k == 0 and p.chunk == 4096
+            assert p.concurrency == int(name[1:]) and p.rows_per_group == 1 and p.decode_buckets == (8,)
+            continue
+        assert p.decode_layout == "dp" and (p.replicas, p.world, p.tp) == (S.REPLICAS, S.WORLD, S.TP) == (2, 32, 8)
         assert p.slots == (5 if name.startswith("AGENTX") else S.SLOTS) and S.SLOTS == 17  # AgentX stage 0: 4 request slots
         assert p.replicas * p.world == 64
         if name == "R1":
@@ -90,15 +96,20 @@ def test_warm_shapes_per_profile(monkeypatch):
         p = S.PROFILES[f"C{n}"]
         ws = S.warm_shapes(S.engine_config(prof=p))
         assert {s[1] for s in ws if s[0] == "decode"} == set(p.decode_buckets)
+        if p.decode_layout == "l64":  # the 4096-row chunk: 3 prefill shapes + 9 decode shapes
+            assert [s for s in ws if s[0] == "prefill"] == [("prefill", 4096, C) for C in (4096, 8192, 9216)]
+            assert [s for s in ws if s[0] == "decode"] == [s for s in r1 if s[0] == "decode" and s[1] == 8]
+            continue
         assert [s for s in ws if s[0] == "prefill"] == [s for s in r1 if s[0] == "prefill"]
         assert set(ws) <= set(r1) and len(ws) == (20 if n == 128 else 11)
 
 
 def _sched(name):
     p = S.PROFILES[name]
-    e = _Cfg(p).e
-    return ReplicaScheduler(e, S.EOS_IDS, max_rows=p.rows_per_group, warmed=S.warm_shapes(e), strict=True,
-                            wave_capacity=p.wave_capacity(e.dp, p.rows_per_group)), e
+    e = S.engine_config(prof=p) if p.decode_layout == "l64" else _Cfg(p).e
+    return ReplicaScheduler(e, S.EOS_IDS, chunk=p.chunk, max_rows=p.rows_per_group, warmed=S.warm_shapes(e),
+                            strict=True, wave_capacity=p.wave_capacity(e.dp, p.rows_per_group),
+                            max_active=S.max_active(p)), e
 
 
 def _run(sched):
@@ -117,9 +128,9 @@ def _run(sched):
 
 
 @pytest.mark.parametrize("name,n_rep,want_groups,cap", [
-    ("C1", 1, [1, 0, 0, 0], 1),  # one request: group 0 of replica 0; replica 1 idle
-    ("C2", 1, [1, 0, 0, 0], 1),  # one per replica (the frontend balances replicas)
-    ("C4", 2, [1, 1, 0, 0], 2),
+    ("C1", 1, [1] + [0] * 7, 1),  # l64: one replica, 8 scheduler groups (dp 4 x 2 prefill halves): group 0 of half 0
+    ("C2", 2, [1, 1] + [0] * 6, 2),  # l64: one request per prefill half
+    ("C4", 4, [1, 1, 1, 1] + [0] * 4, 4),  # l64: groups 0 / 1 of each half
     ("C8", 4, [1, 1, 1, 1], 4),
     ("C16", 8, [2, 2, 2, 2], 8),
     ("C64", 32, [8, 8, 8, 8], 32),
@@ -137,13 +148,14 @@ def test_scheduler_placement(name, n_rep, want_groups, cap):
 
 
 def test_scheduler_c1_queues_extra_requests():
-    """More requests than the profile's share (the check's 8 concurrent passkeys on a C1 service) still run: the row
-    cap 1 per group admits up to 4 per replica, bucket 8, never an unwarmed shape."""
+    """More requests than the profile's share (the check's 8 concurrent passkeys on a C1 service) still run: the latency
+    layout admits one request at a time (max_active 1), the rest wait in order, bucket 8, never an unwarmed shape."""
     sched, e = _sched("C1")
     sched.apply_events([("add", i + 1, list(range(200, 1200)), 3, True) for i in range(6)])
-    assert [len(g) for g in sched.groups] == [1, 1, 1, 1] and len(sched.waiting) == 2
+    assert [len(g) for g in sched.groups] == [1] + [0] * 7 and len(sched.waiting) == 5
     _run(sched)
-    assert sched.stats.finished == 6 and sched.stats.unwarmed_shapes == 0 and sched.stats.max_rows_per_group == 1
+    assert sched.stats.finished == 6 and sched.stats.waves == 6 and sched.stats.unwarmed_shapes == 0
+    assert sched.stats.max_rows_per_group == 1
 
 
 def test_determinism_cases_follow_the_profile_buckets():
@@ -168,7 +180,7 @@ def stub():
     return pytest.importorskip("test_service_stub")
 
 
-@pytest.mark.parametrize("name,n", [("C1", 1), ("C8", 8), ("C64", 64)])
+@pytest.mark.parametrize("name,n", [("C8", 8), ("C64", 64)])  # (C1: the latency layout, one replica)
 def test_stub_profile_service(tmp_path, stub, name, n):
     import random
 
@@ -261,12 +273,13 @@ def test_spec_warm_shapes_per_profile():
 
 
 def test_profile_mtp_default(monkeypatch):
-    """c16-mtp-r1 plan 2 / c32r1 plan 2 / glm-8k1k-c1 plan 1: with GLM_MTP unset the frontend serves the profile's
-    draft length (C1, C8, C16, C32 k 3, the other 8k1k profiles k 1) and exports it to the ranks; an explicit GLM_MTP
-    wins."""
-    k3 = {"C1", "C8", "C16", "C32"}
+    """c16-mtp-r1 plan 2 / c32r1 plan 2: with GLM_MTP unset the frontend serves the profile's draft length (C8, C16,
+    C32 k 3, the latency layout's C1 / C2 / C4 k 0, the other 8k1k profiles k 1) and exports it to the ranks; an
+    explicit GLM_MTP wins."""
+    k3, k0 = {"C8", "C16", "C32"}, {"C1", "C2", "C4"}
     assert all(S.PROFILES[n].mtp_k == 3 for n in k3)
-    assert all(p.mtp_k == 1 for n, p in S.PROFILES.items() if n not in k3 and not n.startswith("AGENTX"))
+    assert all(S.PROFILES[n].mtp_k == 0 for n in k0)
+    assert all(p.mtp_k == 1 for n, p in S.PROFILES.items() if n not in k3 | k0 and not n.startswith("AGENTX"))
     assert all(p.mtp_k == 3 for n, p in S.PROFILES.items() if n.startswith("AGENTX"))  # AgentX stage 0: k 3
     old = S.MTP_K
     try:
