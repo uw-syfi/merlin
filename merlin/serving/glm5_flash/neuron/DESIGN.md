@@ -56,6 +56,16 @@ device code.
 - **Head**: embedding and lm_head vocab-parallel over the TP group (154880 / 8 = 19360 rows per rank); embedding
   partials all-reduced; greedy = local (max, argmax) all-gathered and combined; sampling = full-vocab fp32 logits
   gathered to the host (exact top-k / top-p on CPU).
+- **Latency decode layout** (`EngineConfig.decode_layout = "l64"`, `engine/l64.py`): the launch's 64 ranks hold two
+  engines of the layout above (prefill halves: each prefills its own scheduler groups, `pgroups = dp x 2`) and ONE
+  decode replica over all 64 ranks: residual streams replicated on every rank, attention at 2 heads per rank (TP32;
+  ranks 32..63 recompute ranks 0..31's partial and stay out of the sums), every MoE / dense FFN as k-64 packed feature
+  slices (rank r: features [32 r, 32 r + 32) of every expert and the shared expert, `ops/moe_slice.py`), the head
+  vocab-parallel over 64 shards. 1 row: the whole step is one launch and each layer's cross-rank sums run inside the
+  mHC boundary kernels (`ops/mhc_l64_nki.py`); R > 1 rows: one fp32 all_reduce per site in a column-block-major
+  layout, the row-position-independent DSA kernel and the torch router, so a row's outputs do not depend on its
+  position or batch mates. At a request's first decode step its KDA state and DSA caches move from its prefill
+  half's pools into the latency pools (`L64Decode.handoff`, exact). No MTP on this layout.
 
 ## Numerics
 
