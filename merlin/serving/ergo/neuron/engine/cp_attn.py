@@ -130,6 +130,40 @@ def _part_count(smap, end: int, g: int, u: int, part: str) -> tuple[int, int]:
     return n, keys
 
 
+def _part_keys(smap, ends: list, g: int, u: int, part: str) -> list:
+    """[_part_count(smap, e, g, u, part)[1] for e in ends] in closed form over all rows at once (BEGIN_FAST2; Python
+    ints, the same values)."""
+    import numpy as np
+    e = np.asarray(ends, dtype=np.int64)
+    if part == "mrg":
+        nr, kr = _part_nk(smap, e, g, u, "rep")
+        nu = np.maximum(0, (nr - u + 1) // 2)
+        ku = nu * PAGE
+        own = (nr > 0) & (kr < nr * PAGE) & ((nr - 1) % 2 == u)
+        ku = np.where(own, ku - (nr * PAGE - kr), ku)
+        ns_, ks_ = _part_nk(smap, e, g, u, "spl")
+        return (ku + ks_).tolist()
+    return _part_nk(smap, e, g, u, part)[1].tolist()
+
+
+def _part_nk(smap, e, g: int, u: int, part: str):
+    """(pages, keys) arrays of _part_count's 'rep' / 'spl' for the ends e (int64 array)."""
+    import numpy as np
+    last = (e - 1) // PAGE
+    if part == "rep":
+        first, stop, step = g, np.minimum(last + 1, smap.j0), smap.cp
+    else:
+        s_ = g + smap.cp * u
+        first = max(smap.j0, 0)
+        first += (s_ - first) % smap.ns
+        stop, step = last + 1, smap.ns
+    n = np.maximum(0, (stop - first + step - 1) // step)
+    keys = n * PAGE
+    part_last = (n > 0) & (first + (n - 1) * step == last)
+    keys = np.where(part_last, keys - (PAGE - ((e - 1) % PAGE + 1)), keys)
+    return n, keys
+
+
 def _part_shape(seqs: list, part: str, smap, Bt: int, device: bool, fixed_pages: int,
                 spec: bool = False) -> tuple[int, int, bool]:
     """The part's index shape and kernel, the SAME on every rank of the region (Br rows, n pages per row, dyn): every
@@ -177,7 +211,11 @@ def _decode_part(rows: list, locs: list, lens: list, Bt: int, gp: int, device: b
     Br, n, dyn = shape
     real = [r for r in rows if lens[r] > 0]
     assert len(real) <= Br and all(len(locs[r]) <= n for r in real), (len(real), Br, n)
-    rest = [r for r in range(Bt) if r not in set(real)]
+    if BEGIN_FAST2:
+        rs = set(real)  # one set, not one per row
+        rest = [r for r in range(Bt) if r not in rs]
+    else:
+        rest = [r for r in range(Bt) if r not in set(real)]
     sel = (real + rest)[:Br]
     ridx = torch.tensor(sel, dtype=torch.long)
     lens_s = torch.tensor([float(lens[r]) for r in sel])
@@ -212,6 +250,7 @@ def _decode_part(rows: list, locs: list, lens: list, Bt: int, gp: int, device: b
 
 RP_MEMO = True  # decode_index: one rank_pages walk per (page table, last page) per step
 BEGIN_FAST = True  # j964 / 8ecfea7: fast host decode index build (device-equal, HBM +0, -7 ms at 32-row verify)
+BEGIN_FAST2 = True  # a85b7f4: decode_index / flat_index whole-array host ops (begin -35..-45%, bit-identical)
 
 
 def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, device: bool,
@@ -240,15 +279,40 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
             v = memo[k] = smap.rank_pages(s.gpages, s.end, g, u)
         return v
 
-    for gg, seqs in enumerate(per_group):
-        for b, s in enumerate(seqs):
-            r = gg * B + b
-            p = s.end - 1
-            rows.append(r)
-            wslot[r] = _owner_slot(smap, s, p, g, u, scratch)
-            rj, rl, sj, sl = rank_pages(s)
-            rloc[r], rlen[r] = rl, _part_count(smap, s.end, g, u, "rep")[1]  # (keys: O(1), == tokens_upto(rj, p))
-            sloc[r], slen[r] = sl, (_part_count(smap, s.end, g, u, "spl")[1] if smap.sp > 1 else 0)
+    fast2 = BEGIN_FAST2 and RP_MEMO
+    # the gate must be the same on every rank (the split part carries collectives): any row reaching a split page
+    spl_on = smap.sp > 1 and (any((s.end - 1) // PAGE >= smap.j0 for s in seqs_all) if force_spl is None
+                              else force_spl)
+    spl_merge = spl_on and SPL_MERGE
+    if fast2:  # BEGIN_FAST2: wslot in one write, key counts over all rows at once
+        ws, ends = [], []
+        for gg, seqs in enumerate(per_group):
+            for b, s in enumerate(seqs):
+                r = gg * B + b
+                e = s.end
+                rows.append(r)
+                ends.append(e)
+                ws.append(_owner_slot(smap, s, e - 1, g, u, scratch))
+                rj, rl, sj, sl = rank_pages(s)
+                rloc[r], sloc[r] = rl, sl
+        if rows:
+            wslot[torch.tensor(rows, dtype=torch.long)] = torch.tensor(ws, dtype=torch.long)
+            if not spl_merge:  # merged part computes its own counts below
+                for r, k in zip(rows, _part_keys(smap, ends, g, u, "rep")):
+                    rlen[r] = k
+                if smap.sp > 1:
+                    for r, k in zip(rows, _part_keys(smap, ends, g, u, "spl")):
+                        slen[r] = k
+    else:
+        for gg, seqs in enumerate(per_group):
+            for b, s in enumerate(seqs):
+                r = gg * B + b
+                p = s.end - 1
+                rows.append(r)
+                wslot[r] = _owner_slot(smap, s, p, g, u, scratch)
+                rj, rl, sj, sl = rank_pages(s)
+                rloc[r], rlen[r] = rl, _part_count(smap, s.end, g, u, "rep")[1]  # (keys: O(1), == tokens_upto(rj, p))
+                sloc[r], slen[r] = sl, (_part_count(smap, s.end, g, u, "spl")[1] if smap.sp > 1 else 0)
     out = dict(wslot=wslot)
     shp = seqs_all if shape_seqs is None else shape_seqs
     # (not for the stacked ahead-verify variants, shape_seqs given: the shared / plain choice would differ per variant)
@@ -263,16 +327,27 @@ def decode_index(per_group: list[list], B: int, smap, g: int, u: int, gp: int, d
             return _decode_part_shared(runs, locs, lens, Bt, gp, device, shape, SHARED_S, len(per_group))
         return _decode_part(rows, locs, lens, Bt, gp, device, shape)
 
-    # the gate must be the same on every rank (the split part carries collectives): any row reaching a split page
-    spl_on = smap.sp > 1 and (any((s.end - 1) // PAGE >= smap.j0 for s in seqs_all) if force_spl is None
-                              else force_spl)
     if spl_on and SPL_MERGE:  # one part (attn): H 8 over the parity half of the rep pages + the split pages
         mloc, mlen = [[]] * Bt, [0] * Bt
-        for gg, seqs in enumerate(per_group):
-            for b, s in enumerate(seqs):
-                r = gg * B + b
-                rj, rl, sj, sl = rank_pages(s)
-                mloc[r], mlen[r] = rl[u::2] + sl, _part_count(smap, s.end, g, u, "mrg")[1]
+        if fast2 and rows:  # each (page table, last page)'s merged list built once, shared by its rows
+            mm: dict = {}
+            for gg, seqs in enumerate(per_group):
+                for b, s in enumerate(seqs):
+                    r = gg * B + b
+                    k = (id(s.gpages), (s.end - 1) // PAGE)
+                    v = mm.get(k)
+                    if v is None:
+                        rj, rl, sj, sl = rank_pages(s)
+                        v = mm[k] = rl[u::2] + sl
+                    mloc[r] = v
+            for r, k in zip(rows, _part_keys(smap, ends, g, u, "mrg")):
+                mlen[r] = k
+        else:
+            for gg, seqs in enumerate(per_group):
+                for b, s in enumerate(seqs):
+                    r = gg * B + b
+                    rj, rl, sj, sl = rank_pages(s)
+                    mloc[r], mlen[r] = rl[u::2] + sl, _part_count(smap, s.end, g, u, "mrg")[1]
         out["spl"] = part(mloc, mlen, _part_shape(shp, "mrg", smap, Bt, device, fixed_pages, spec))
         return out
     if smap.R > 0:
@@ -479,7 +554,7 @@ def _decode_part_shared(runs: list, locs: list, lens: list, Bt: int, gp: int, de
                lens=torch.tensor(lens_s))
     if DYN_FLAT and DYN_FLAT_SHARED and (dyn or not device):  # flat work list over SHARED_S verify groups
         from merlin.serving.ergo.neuron.ops.attn_decode_long import flat_index
-        glocs = ([[int(x) for x in gl] for gl in glead] if fast else
+        glocs = ((glead if BEGIN_FAST2 else [[int(x) for x in gl] for gl in glead]) if fast else
                  [[int(x) for x in pages[j].tolist() if x >= 0] for j in range(G)])
         out.update(flat_index(glocs, lens_s, Br, n, 1, S=S))
         if device:

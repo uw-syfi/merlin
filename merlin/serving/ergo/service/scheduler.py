@@ -73,6 +73,7 @@ class Request:
     hit_step: int = -10**9
     pins: list = field(default_factory=list)  # cached pages the request references beyond gpages (KVGroup.insert)
     lookups: dict = field(default_factory=dict)  # group -> (KVGroup.ver, Hit): Scheduler._lookup's memo
+    page_tuples: list | None = None  # the prompt's page token tuples while it waits (Scheduler._lookup)
 
     @property
     def L(self) -> int:
@@ -176,19 +177,35 @@ class Scheduler:
     def _span_pages(self, r: Request) -> int:
         return -(-min(r.L + r.max_tokens, self.prof.max_context) // PAGE)
 
+    def _hit_keys(self, hit: Hit) -> tuple[list, list]:
+        """Per allocation key: the hit's device pages with refcount 1 (evictable now, held once taken) and its host
+        pages (filled back into the key of their logical page) - one pass over the hit, memoized on the Hit until
+        GlobalPool.nver moves (0fb4bdb)."""
+        gpl, sm = self.gpool, self.smap
+        memo = getattr(hit, "_keys", None)
+        if memo is not None and memo[0] == gpl.nver:
+            return memo[1], memo[2]
+        held, hosted = [0] * sm.nkeys, [0] * sm.nkeys
+        for w, n in hit.nodes:
+            if w == "dev":
+                if gpl.ref[n.page] == 1:
+                    held[sm.key_of(n.page)] += 1
+            else:
+                hosted[sm.key(n.depth - 1)] += 1
+        hit._keys = (gpl.nver, held, hosted)
+        return held, hosted
+
     def _fits(self, g: int, r: Request, hit: Hit) -> bool:
         kv = self.kv[g]
         if self.live(g) >= self.max_seqs:
             return False
         need_l = self.lres + (len(hit.nodes[-1][1].host_window or ()) if hit.nodes else 0)
         if self.cp > 1:  # per allocation key: pages j >= depth of key smap.key(j), plus host fills of the hit's keys
-            gpl, sm = self.gpool, self.smap
+            gpl = self.gpool
             need_k = self._stripe_pages(r, hit.depth)
+            held, hosted = self._hit_keys(hit)
             for st in range(self.nk):
-                held = sum(1 for w, n in hit.nodes if w == "dev" and sm.key_of(n.page) == st and gpl.ref[n.page] == 1)
-                hosted = sum(1 for w, n in hit.nodes if w == "host" and sm.key(n.depth - 1) == st)
-                need = need_k[st] + hosted
-                if gpl.available(st) - held - gpl.out[st] < need:
+                if gpl.available(st) - held[st] - gpl.out[st] < need_k[st] + hosted[st]:
                     return False
             return kv.available_l() - self.out_l[g] >= need_l
         held = sum(1 for w, n in hit.nodes if w == "dev" and kv.gref[n.page] == 1)
@@ -232,6 +249,7 @@ class Scheduler:
     def _place(self, r: Request, g: int, hit: Hit) -> str:
         kv = self.kv[g]
         r.group = g
+        r.page_tuples = None
         if hit.depth:
             r.gpages, window = kv.take(hit)
             first = max(0, hit.depth - len(window))
@@ -245,8 +263,6 @@ class Scheduler:
                 self.gpool.out[st] += k
         self.out_l[g] += self.lres
         self.running[g].append(r)
-        if self.gpool is not None and self.gpool.ev_memo is not None:
-            self.gpool.ev_memo = {}  # (take() changed refcounts)
         self.stats["admitted"] += 1
         r.admit_no = self.stats["admitted"]
         self.admit_waits.append(self._clock() - r.t_add)  # queueing for KV / sequence slots (C32 capacity)
@@ -295,8 +311,6 @@ class Scheduler:
                                         if now_ - q.t_add >= age else (1, 0, 0)))
         keep = deque()
         skip, now = self.prof.admit_skip_s, self._clock()
-        if self.gpool is not None:
-            self.gpool.ev_memo = {}  # evictable pages per stripe: one scan per placement, not per (request, stripe)
         dedup = self.prof.admit_dedup and self.prof.prefix_cache
         while self.waiting:
             r = self.waiting.popleft()
@@ -315,8 +329,6 @@ class Scheduler:
                 else:  # admit_skip_s: smaller requests behind it may go first until it has waited that long
                     self.stats["admit_skips"] = self.stats.get("admit_skips", 0) + 1
         self.waiting = keep
-        if self.gpool is not None:
-            self.gpool.ev_memo = None
 
     # ------------------------------------------------------------------------------------------ steps
     def _alloc_g(self, r: Request, last: int) -> None:
@@ -439,7 +451,9 @@ class Scheduler:
         m = r.lookups.get(g)
         if m is not None and m[0] == kv.ver:
             return m[1]
-        hit = kv.lookup(r.hashes, r.prompt, r.L - 1)
+        if r.page_tuples is None:  # kept while waiting (_place drops them; a0578de)
+            r.page_tuples = [tuple(r.prompt[i:i + PAGE]) for i in range(0, (len(r.hashes) or 0) * PAGE, PAGE)]
+        hit = kv.lookup(r.hashes, r.prompt, r.L - 1, r.page_tuples)
         r.lookups[g] = (kv.ver, hit)
         return hit
 

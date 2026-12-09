@@ -504,16 +504,16 @@ def test_rowcoll_plan_tags_without_twin_graphs(name, gp):
             setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
         prof = replace(S.PROFILES["C32F8"], layout=lay.name, global_pages=gp)
         cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
-        return ops, prof, cases, summ, {x for c in cases for x in ops.shape_parts(c)}
+        return ops, prof, cases, summ, {x for c in cases if c["kind"] != "pre_dec" for x in ops.shape_parts(c)}
 
     _, _, c0, _, p0 = plan(0)
     ops, prof, c1, summ, p1 = plan(1)
-    tagged = [c for c in c1 if "rc" in ops.shape_key(c)[0]]
+    tagged = [c for c in _launch_cases(c1) if "rc" in ops.shape_key(c)[0]]
     assert tagged
-    for c in c1:
+    for c in _launch_cases(c1):
         att, R, _, _ = ops.shape_key(c)
         want = c["kind"] in ("prefill", "sp_prefill") and c["B"] == 1 and att[2] == R \
-            and R >= 1024 and att[0] == "pre"
+            and R >= 1024 and att[0] == "pre" and not c.get("mixed")
         assert ("rc" in att) == want, (c["label"], att, R)
     loc0, loc1 = [x for x in p0 if x[0] == "local"], [x for x in p1 if x[0] == "local"]
     assert len(loc1) - len(loc0) <= 1, (sorted(loc0), sorted(loc1))
@@ -523,6 +523,93 @@ def test_rowcoll_plan_tags_without_twin_graphs(name, gp):
     miss = [cx for cx in range(8192, top + 1, 4096)
             if not {repr(x) for x in ops.shape_parts(WU.case("sp_prefill", 1, 1024, cx))} <= have]
     assert not miss, miss[:5]
+
+
+def _launch_cases(cases):
+    """A plan's cases with each mixed-step case ('pre_dec') expanded into its prefill and decode launches."""
+    from merlin.serving.ergo.neuron.engine.neuron_ops import pre_dec_subcases
+    for c in cases:
+        if c["kind"] == "pre_dec":
+            yield from pre_dec_subcases(c)
+        else:
+            yield c
+
+
+def test_c32_plan_covers_mixed_prefill_steps_with_a_one_row_piece(monkeypatch):
+    """c600780 (j1033's anchor: 4 on-demand compiles at prefill step 11781, pieces (1, 201472, 1024), (2, 109568, 1024),
+    (3, 71552, 1)): a mixed prefill step runs a decode launch at the step's row bucket (1024) and untagged prefill
+    graphs (pre_rowcoll skips steps with decode rows). The served C32 plan's 'pre_dec' cases cover j1033's step and
+    random 1024 + 1-row mixed steps."""
+    import os
+    import random
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+    from merlin.serving.ergo.neuron.engine.batch import SeqRows
+    from merlin.serving.ergo.neuron.engine.layout import PRESETS
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.runner import _warmup_max_ctx
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    prof = S.get("C32")
+    for kv in prof.env.split(";"):  # served env: FLAT_PAGES 64, transitions, past-gate cases
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            monkeypatch.setenv(k, v)
+    monkeypatch.setattr(CPA, "FLAT_PAGES", int(os.environ.get("ERGO_CP_FLAT_PAGES", CPA.FLAT_PAGES)))
+    lay = PRESETS[prof.layout]
+    sm = StripeMap(lay.attn_dp, prof.global_pages - 1, 2, lay.kv_split_from // 128, lay.kv_split_rep_pages or None)
+    opts = {}
+    for kv in prof.engine_options.split(";"):
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            opts[k] = int(v) if v.lstrip("-").isdigit() else v
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options=opts, layout=lay)
+    for m in ("shape_key", "shape_parts", "warmup_ctx_cp", "warmup_ctx", "_step_cases"):
+        setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
+    cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+    assert not summ["capped"] and any(c["kind"] == "pre_dec" for c in cases)
+    have = {repr(x) for c in cases for x in ops.shape_parts(c)}
+
+    def miss(rows, rids):
+        q = [SeqRows(rid=r, group=g, start=s, tokens=[3] * n, gpages=[], lbase=0, lpages=[], sample=True)
+             for r, (g, s, n) in zip(rids, rows)]
+        out = set()
+        for c in ops._step_cases(q, 1024):
+            out |= {repr(x) for x in ops.shape_parts(c)} - have
+        return out
+
+    assert not miss([(1, 201472, 1024), (2, 109568, 1024), (3, 71552, 1)], [0, 1, 2])
+    rng = random.Random(3)
+    for _ in range(200):
+        k = rng.choice([1, 2, 3])
+        gs = rng.sample(range(4), k + 1)
+        if rng.random() < 0.3:  # SP tail: one request's consecutive pieces
+            b = rng.randrange(4096, 800000)
+            rows, rids = [(g, b + i * 1024, 1024) for i, g in enumerate(gs[:k])], [0] * k
+        else:
+            rows, rids = [(g, rng.randrange(0, 900000), 1024) for g in gs[:k]], list(range(k))
+        rows.append((gs[k], rng.randrange(1, 900000), 1))
+        if k < 3 and rng.random() < 0.3:  # a second 1-row piece (its own group or the same one)
+            rows.append((rng.choice(gs[k:] + [g for g in range(4) if g not in gs]), rng.randrange(1, 900000), 1))
+        assert not miss(rows, rids + [9, 10][:len(rows) - k]), rows
+    pd = [c for c in cases if c["kind"] == "pre_dec"]
+    assert {c["dg"] for c in pd} == {1, 2} and {c["sub"] for c in pd} == {"prefill", "sp_prefill"}
+    assert len(pd) <= 9 and len({repr(x) for c in pd for x in ops.shape_parts(c)} - {repr(x) for c in cases if c[
+        "kind"] != "pre_dec" for x in ops.shape_parts(c)}) <= 12
+    for c in pd:
+        b = WU.make_batch(c, 1, 4, prof.global_pages, prof.local_pages, cp=8, smap=sm)
+        one = [s_ for s_ in b.seqs if s_.n == 1]
+        assert b.kind == "prefill" and len({s_.group for s_ in one}) == c["dg"], c["label"]
+        pre_ids, one_ids = [s_.rid for s_ in b.seqs if s_.n > 1], {s_.rid for s_ in one}
+        assert len(one) == len(one_ids) == c["dg"] * c["db"] and not one_ids & set(pre_ids)
+        assert len(set(pre_ids)) == (1 if c["sub"] == "sp_prefill" else len(pre_ids)), c["label"]
+        assert {s_.n for s_ in b.seqs} == {1, c["n"]} and max(s_.end for s_ in b.seqs if s_.n > 1) == c["ctx"]
+        assert all(s_.end == c["dctx"] for s_ in one)
+        for s_ in b.seqs:
+            assert all(0 <= q < prof.local_pages for q in s_.lpages), c["label"]
+            for j, G in enumerate(s_.gpages):
+                sm.check_page(j, G)
 
 
 

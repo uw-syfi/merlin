@@ -926,6 +926,9 @@ def flat_dims(Br: int, n_pages: int, R: int, n_prg: int = 2, S: int = 1) -> tupl
     return J, n_prg * (L + 2)
 
 
+FLAT_VEC = True  # a85b7f4: flat_index per-group fills as whole-array ops (bit-identical)
+
+
 def flat_index(locs, lens, Br: int, n_pages: int, R: int, n_prg: int = 2, S: int = 1) -> dict:
     """Host work list of decode_gather_flat_kernel for Br kernel rows in Br / S groups of S consecutive rows."""
     import numpy as np
@@ -957,6 +960,31 @@ def flat_index(locs, lens, Br: int, n_pages: int, R: int, n_prg: int = 2, S: int
     firstI = np.ones((M, R), dtype=np.float32)
     rowsI = np.full((M, R), Br, dtype=np.int32)
     storeI = np.full((M, R), Br, dtype=np.int32)
+    if FLAT_VEC and plan:  # whole-array fills (every (item, block) written by one group)
+        ks = np.fromiter((x[0] for x in plan), dtype=np.int64, count=len(plan))
+        st0 = np.fromiter((x[1] for x in plan), dtype=np.int64, count=len(plan))
+        js = np.fromiter((x[2] for x in plan), dtype=np.int64, count=len(plan))
+        cn = nch[js].astype(np.int64)
+        T = int(cn.sum())
+        cfirst = np.cumsum(cn) - cn  # each plan entry's first chunk in the concatenation
+        ordc = np.arange(T, dtype=np.int64) - np.repeat(cfirst, cn)  # a chunk's ordinal in its group
+        rj, rr = np.repeat(js, cn), np.repeat(ks % R, cn)
+        its = (np.repeat(st0, cn) + ordc) * n_prg + np.repeat(ks // R, cn)
+        sl = [locs[int(j)][:int(c) * Pb] for j, c in zip(js, cn)]
+        ln_ = np.fromiter((len(x) for x in sl), dtype=np.int64, count=len(sl))
+        flat = np.full(T * Pb, -1, dtype=np.int32)
+        if ln_.sum():
+            from itertools import chain
+            src = np.fromiter(chain.from_iterable(sl), dtype=np.int32, count=int(ln_.sum()))
+            dst = np.repeat(cfirst * Pb, ln_) + (np.arange(int(ln_.sum()), dtype=np.int64) - np.repeat(np.cumsum(ln_) - ln_, ln_))
+            flat[dst] = src
+        pagesI[its, rr] = flat.reshape(T, Pb)
+        lensI[its, rr] = np.clip(ln.reshape(G, S)[rj] - ordc[:, None] * CK, 0, CK)
+        rowsI[its, rr] = (rj * S).astype(np.int32)
+        firstI[its, rr] = (ordc == 0).astype(np.float32)
+        last = ordc == np.repeat(cn - 1, cn)
+        storeI[its[last], rr[last]] = (rj[last] * S).astype(np.int32)
+        plan = []
     for k, j0, j in plan:
         p, r = divmod(k, R)
         c_n = int(nch[j])

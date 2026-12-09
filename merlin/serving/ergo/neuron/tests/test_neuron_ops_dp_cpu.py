@@ -280,6 +280,91 @@ def test_sp_prefill_rowcoll_partial_groups(tmp_path):
     assert res[1][2] >= 3, res[1][2]
 
 
+def _pre_dec_cases(dp):
+    """Mixed prefill steps as the warm-up plan's 'pre_dec' cases build them (warmup.make_batch), at CPU scale."""
+    out = []
+    for sub in ("prefill", "sp_prefill"):
+        for dg, db in ((1, 1), (2, 1), (1, 2)):
+            mult = 1 if sub == "prefill" else dp - dg
+            for dctx in (300, 2500):
+                out.append(dict(kind="pre_dec", sub=sub, B=1, n=512, ctx=mult * 512 + 700, dctx=dctx, R=1024, dg=dg,
+                                db=db, label=f"pre_dec-{sub}-ctx{mult * 512 + 700}-d{dctx}-g{dg}x{db}"))
+    return out
+
+
+def _pre_dec_rank(rank, tp, dp, port, out_path, cp):
+    import torch.distributed as dist
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=tp * dp)
+    from merlin.serving.ergo.neuron.engine import warmup as WU
+    from merlin.serving.ergo.neuron.engine.batch import StepBatch
+    from merlin.serving.ergo.neuron.engine.model import ErgoEngine
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps, make_coll
+    from merlin.serving.ergo.neuron.engine.synth import Synth
+    cfg, lay = _cfg(tp), _layout(tp, dp, cp)
+    ops = NeuronOps(cfg, lay, rank, Synth(cfg, 3), GP + 1, 32, make_coll(lay, rank, cpu=True), torch.device("cpu"),
+                    log=lambda *a: None, mm_dtype=torch.float32)
+    g = lay.attn_coords(rank)[0]
+    eng = ErgoEngine(cfg, lay, ops, {g: ops}, groups=[g])
+    rec, step, mixed_rc = [], 0, 0
+    for sub in ("prefill", "sp_prefill"):
+        for rc in (0, 1):
+            ops.set_option("pre_rowcoll", rc)
+            for c in (c for c in _pre_dec_cases(dp) if c["sub"] == sub):
+                step += 1
+                b = WU.make_batch(c, step, dp, GP + 1, 32, _stripes(dp, cp), smap=getattr(ops, "smap", None))
+                t0 = None
+                if sub == "sp_prefill":
+                    b0 = StepBatch(step=step, kind="prefill", seqs=[s_ for s_ in b.seqs if s_.n > 1],
+                                   ops=[[] for _ in range(dp)])
+                    t0 = eng.forward(b0)
+                n0 = ops.__dict__.get("rc_steps", 0)
+                rec.append((b, eng.forward(b), t0))
+                mixed_rc += ops.__dict__.get("rc_steps", 0) - n0
+    if rank == 0:
+        with open(out_path, "wb") as f:
+            pickle.dump((rec, mixed_rc), f)
+    dist.barrier()
+
+
+@pytest.mark.parametrize("cp", [True, "fp8"])
+def test_pre_dec_warm_batches_match_refops(tmp_path, cp):
+    """537c924: the warm-up plan's mixed prefill steps ('pre_dec') run through multi-rank ops with pre_rowcoll
+    off and on (never adopted). Plain pieces match RefOps; SP pieces match their SP-only step and rc 0 == rc 1."""
+    import torch.multiprocessing as mp
+    from merlin.serving.ergo.neuron.engine.model import ErgoEngine, KVPools, RefOps
+    from merlin.serving.ergo.neuron.engine.synth import Synth, reference_from_synth
+    tp, dp = 2, 4
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    out = str(tmp_path / "pd.pkl")
+    ctx = mp.get_context("spawn")
+    ps = [ctx.Process(target=_pre_dec_rank, args=(r, tp, dp, port, out, cp)) for r in range(tp * dp)]
+    for p in ps:
+        p.start()
+    for p in ps:
+        p.join(timeout=600)
+        assert p.exitcode == 0
+    rec, rc_steps = pickle.load(open(out, "rb"))
+    assert rc_steps == 0
+    assert len(rec) == 2 * len(_pre_dec_cases(dp))
+    cfg = _cfg(tp)
+    pools = {g: KVPools(cfg, (GP + 1) * max(dp, _stripes(dp, cp)), 32, cfg.num_key_value_heads, torch.float32,
+                        fp8_global=cp == "fp8") for g in range(dp)}
+    for g in range(1, dp):
+        pools[g].g = pools[0].g
+    ref = ErgoEngine(cfg, _layout(1, 1), RefOps(reference_from_synth(Synth(cfg, 3))), pools, groups=list(range(dp)))
+    nsp = len([c for c in _pre_dec_cases(dp) if c["sub"] == "sp_prefill"])
+    for b, t, t0 in rec:
+        assert sum(s_.n == 1 for s_ in b.seqs) >= 1 and any(s_.n == 512 for s_ in b.seqs)
+        if t0 is None:
+            assert ref.forward(b) == t, (b.step, [(s_.rid, s_.group, s_.start, s_.n) for s_ in b.seqs])
+        else:
+            assert t[0] == t0[0], (b.step, t, t0)
+    sp = [x for x in rec if x[2] is not None]
+    assert len(sp) == 2 * nsp and [x[1] for x in sp[:nsp]] == [x[1] for x in sp[nsp:]]
+
+
 @pytest.mark.parametrize("tp,dp,cp", [(2, 4, True), (16, 2, "kvsg8")])
 def test_whole_step_decode_equals_blocks(tmp_path, tp, dp, cp, request):
     """C1's whole-step decode region (engine2): a 32-layer model decoded in ONE region (block = layers, embed + head

@@ -214,6 +214,22 @@ def _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chun
                          | ({sc} if sc else set())):
             n = max(2, min(prof.prefill_chunk, cx // groups))
             cand.append(case("sp_prefill", 1, n, cx))
+    if sp and groups > 2:  # c600780 (j1033: 4 on-demand graphs on a mixed step with 1024-row + 1-row pieces):
+        #   warm full pieces + 1-row pieces (decode launch at the step's row bucket; pre_rowcoll does not adopt).
+        n = prof.prefill_chunk
+        R_ = next((b_ for b_ in (16, 64, 256, 1024, 2048, 4096) if b_ >= n), n)
+        g_ = getattr(getattr(ops, "smap", None), "j0", 1 << 60)
+        top = min(int(prof.max_context), kv_capacity(ops) or int(prof.max_context))
+        past = [cx for cx in ((g_ + 64) * PAGE,) if g_ < (1 << 59) and cx + n <= top]
+        for sub in ("prefill", "sp_prefill"):
+            for dg, db in ((1, 1), (2, 1), (1, 2)):  # (groups with 1-row pieces, pieces per group)
+                mult = 1 if sub == "prefill" else groups - dg  # (SP: the request's pieces before ctx)
+                for cx in sorted({mult * n, mult * n + 1535, 131072} | {cx_ + mult * n for cx_ in past}):
+                    if cx > top:
+                        continue
+                    for dcx in sorted({4096} | set(past)):
+                        cand.append(dict(kind="pre_dec", sub=sub, B=1, n=n, ctx=cx, dctx=dcx, R=R_, dg=dg, db=db,
+                                         label=f"pre_dec-{sub}-n{n}-ctx{cx}-d{dcx}-g{dg}x{db}"))
     covered, out = set(), []
     for c in cand:
         parts = {repr(x) for x in ops.shape_parts(c)}
@@ -289,6 +305,36 @@ def make_batch(c: dict, step: int, groups: int, global_pages: int, local_pages: 
         return warm_batch(c, step, groups, global_pages, local_pages, cp, smap=smap)
     seqs, rid = [], 0
     gp, lp = max(1, global_pages - 1), max(1, local_pages - 1)
+
+    def ids(npg_, rid_):
+        return gated_pages(smap, npg_, rid_) if _gated(smap) else [((j // cp + rid_) % gp) * cp + j % cp
+                                                                   for j in range(npg_)]
+
+    if c["kind"] == "pre_dec":  # c600780 (j1033): mixed prefill step (full pieces + 1-row pieces in last dg groups)
+        ctx, n, dctx, dg = c["ctx"], c["n"], c["dctx"], int(c.get("dg", 1))
+        npre = groups - dg
+        assert c["sub"] != "sp_prefill" or ctx >= npre * n, c["label"]
+        if c["sub"] == "sp_prefill":  # one request's SP pieces in groups 0 .. npre-1
+            s0 = ctx - npre * n
+            gpages, lbase = ids(-(-ctx // PAGE), 0), window_first_page(s0)
+            for g in range(npre):
+                a = s0 + g * n
+                seqs.append(SeqRows(rid=0, group=g, start=a, tokens=[3] * n, gpages=gpages[:(a + n - 1) // PAGE + 1],
+                                    lbase=lbase, lpages=[(lbase + i) % lp for i in range((ctx - 1) // PAGE - lbase + 1)],
+                                    sample=g == npre - 1))
+        else:  # plain pieces in groups 0 .. min(2, npre)-1, each ending at ctx
+            for g in range(min(2, npre)):
+                lb = window_first_page(ctx - n)
+                seqs.append(SeqRows(rid=g, group=g, start=ctx - n, tokens=[3] * n, gpages=ids(-(-ctx // PAGE), g),
+                                    lbase=lb, lpages=[(lb + i + g) % lp for i in range((ctx - 1) // PAGE - lb + 1)],
+                                    sample=True))
+        for g in range(npre, groups):
+            for j in range(int(c.get("db", 1))):  # (db: 1-row pieces per group)
+                rd, lb = groups + 2 * g + j, window_first_page(dctx - 1)
+                seqs.append(SeqRows(rid=rd, group=g, start=dctx - 1, tokens=[3], gpages=ids(-(-dctx // PAGE), rd),
+                                    lbase=lb, lpages=[(lb + i + rd) % lp for i in range((dctx - 1) // PAGE - lb + 1)],
+                                    sample=True))
+        return StepBatch(step=step, kind="prefill", seqs=seqs, ops=[[] for _ in range(groups)])
     if c["kind"] == "sp_prefill":  # one request: piece g of n rows in group g, the last piece ending at ctx
         ctx, n = c["ctx"], c["n"]
         s0 = ctx - groups * n

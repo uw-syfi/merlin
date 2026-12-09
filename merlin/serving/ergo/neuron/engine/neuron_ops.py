@@ -117,6 +117,17 @@ def fused_batched_guard(local_attn, dspark) -> None:
         raise ValueError(FUSED_BATCHED_MSG.format(str(local_attn)))
 
 
+def pre_dec_subcases(c: dict) -> tuple:
+    """A warm-up case of kind 'pre_dec' (c600780 / j1033: mixed prefill step with full pieces + 1-row pieces):
+    (prefill case untagged as 'mixed' since pre_rowcoll skips steps with decode rows, decode case at row bucket R)."""
+    from .warmup import case
+    pc = case(c["sub"], 1, c["n"], c["ctx"])
+    pc["mixed"] = True
+    dc = case("decode", int(c.get("db", 1)), 1, c["dctx"], int(c.get("dg", 1)))
+    dc["rows"] = c["R"]
+    return pc, dc
+
+
 def kbucket(n: int) -> int:
     """Key-length bucket of an attention launch: powers of two from KEY_BLOCK to 16k, then multiples of 16k (few
     compiled shapes: engine2's warm-up guidance)."""
@@ -974,6 +985,9 @@ class NeuronOps:
     def shape_key(self, c: dict) -> tuple:
         """The graphs a warm-up case (B sequences of n rows at context ctx, every DP group alike) runs here:
         attention launch shapes, the row bucket of the FFN / embed / head, and the block structure for decode."""
+        if c.get("kind") == "pre_dec":  # mixed prefill step: its prefill and decode launches' keys
+            pc, dc = pre_dec_subcases(c)
+            return ("pre_dec", NeuronOps.shape_key(self, pc), NeuronOps.shape_key(self, dc))
         B, n, ctx = c["B"], c["n"], c["ctx"]
         start = ctx - n
         loc = c.get("loc") or kbucket(ctx - max(0, start - (WINDOW - 1)))  # ("loc": _step_cases launch window keys)
@@ -1055,8 +1069,8 @@ class NeuronOps:
         Tq == R >= ROWCOLL_MIN_TQ, R % attn_tp == 0, per-layer regions."""
         if not int((getattr(self, "options", None) or {}).get("pre_rowcoll", 0) or 0) or self.dp <= 1 or nbp > 1:
             return False
-        if c.get("kind") not in ("prefill", "sp_prefill") or B != 1:
-            return False
+        if c.get("kind") not in ("prefill", "sp_prefill") or B != 1 or c.get("mixed"):
+            return False  # mixed: step with decode rows - _rowcoll_step does not adopt it
         tp_ = getattr(getattr(self, "layout", None), "attn_tp", 16)
         return tq == R and R >= ROWCOLL_MIN_TQ and R % tp_ == 0
 
@@ -1065,6 +1079,9 @@ class NeuronOps:
         part (prefill per-layer regions are shared across cases: rows R -> MoE / dense / embed / head; (Tq, window
         keys) -> local attention; Tq -> CP qkv / out; (Tq, C) -> the CP chunk region). Decode and block regions: the
         whole key (one graph runs everything)."""
+        if c.get("kind") == "pre_dec":
+            pc, dc = pre_dec_subcases(c)
+            return NeuronOps.shape_parts(self, pc) | NeuronOps.shape_parts(self, dc)
         k = self.shape_key(c)
         att, R, Bb, blk = k
         if att[0] == "dec" or blk[1] > 1 or self.cp <= 1:
@@ -1089,10 +1106,10 @@ class NeuronOps:
         return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R) + rt,
                 ("cpc", B, tq, _spcb_free(C)) + sfx} | dense
 
-    def _check_warm(self, allq) -> None:
+    def _check_warm(self, allq, R: int = 0) -> None:
         """Log LOUDLY (once per key) a step whose graphs the warm-up did not compile: it compiles on demand now
         (minutes on every rank, plus NEFF HBM)."""
-        for c in NeuronOps._step_cases(self, allq):
+        for c in NeuronOps._step_cases(self, allq, R):
             new = {repr(x) for x in self.shape_parts(c)} - self.warm_keys
             if new:
                 self.warm_keys |= new
@@ -1100,12 +1117,13 @@ class NeuronOps:
                 logging.getLogger("ergo.service").warning("ON-DEMAND GRAPH (not warmed; compiles now): %s %s",
                                                           c["label"], sorted(new))
 
-    def _step_cases(self, allq) -> list:
+    def _step_cases(self, allq, R: int = 0) -> list:
         """Warm-up cases whose graphs a step's seqs run (shape_parts of each): decode rows as one case; prefill as
         one case (single seq per group or SP pieces) or one case per k-th launch when multiple prefill seqs share a
         DP group (j773 / de21ab9)."""
         cases = []
         dec = [sq for sq in allq if sq.n == 1]
+        pre = [sq for sq in allq if sq.n > 1]
         if dec:
             per = {}
             for sq in dec:
@@ -1113,7 +1131,9 @@ class NeuronOps:
             from .warmup import case
             cases.append(case("decode", max(per.values()), 1, max(sq.end for sq in dec),
                               len(per) if len(per) < self.dp else 0))
-        pre = [sq for sq in allq if sq.n > 1]
+            if pre:  # mixed step (j1033 / c600780): decode launch runs at the step's row bucket, not a decode bucket
+                rows_ = max(sum(sq.n for sq in allq if sq.group == g) for g in {sq.group for sq in allq})
+                cases[-1]["rows"] = int(R) if R else bucket(rows_, CP_ROWS)
         if pre:
             from .warmup import case
             rids = {sq.rid for sq in pre}
@@ -1128,10 +1148,14 @@ class NeuronOps:
                     c = case(kind, 1, max(sq.n for sq in kth), max(sq.end for sq in kth))
                     c["rows"] = rows
                     c["loc"] = max(kbucket(sq.end - max(0, sq.start - (WINDOW - 1))) for sq in kth)
+                    if dec:
+                        c["mixed"] = True
                     cases.append(c)
                 return cases
             n = max(sq.n for sq in pre)
             cases.append(case(kind, 1, n, max(sq.end for sq in pre)))
+            if dec:
+                cases[-1]["mixed"] = True  # decode rows in the step: no pre_rowcoll adoption
         return cases
 
     def _prefill_tq(self, kth, R: int) -> int:
@@ -1228,7 +1252,7 @@ class NeuronOps:
                 t_b = t
         fused_batched_guard(self.options.get("local_attn", "torch"), getattr(self, "dspark", None))
         if getattr(self, "warm_keys", None) is not None:
-            self._check_warm(allq)
+            self._check_warm(allq, R)
         mark("check_warm")
         groups = sorted({sq.group for sq in allq} | {self.g})
         gpre = {g: [sq for sq in allq if sq.group == g and sq.n > 1] for g in groups}

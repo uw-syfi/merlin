@@ -96,25 +96,43 @@ class GlobalPool:
         m = self.smap
         self.free = [[m.page_id(k, i) for i in range(m.size(k) - 1, -1, -1)] for k in range(m.nkeys)]
         self.ref = [0] * m.total_ids()
+        # Evictable pages per key kept incrementally (0fb4bdb; j1033: admission O(cached nodes) scans were ~19 ms/step
+        # at 10,400 pages): `isnode` marks pages holding a cached node; `evc[k]` counts those with refcount 1.
+        self.isnode = bytearray(m.total_ids())
+        self.evc = [0] * m.nkeys
+        self.nver = 0  # bumped when a node page's refcount crosses 1 or a node comes / goes (Scheduler._hit_keys memo)
         self.out = [0] * m.nkeys  # pages reserved (not yet allocated) per key
         self.groups: list = []  # KVGroups sharing the pool (eviction candidates)
         self.epoch = 0  # bumped by the scheduler at every step: eviction order / leaf heaps are kept within one step
         self._order, self._order_epoch = None, -1
-        self.ev_memo: dict | None = None  # evictable pages per stripe, memoized during an admission pass
 
     def stripe(self, page: int) -> int:
         return self.smap.key_of(page)
 
+    def _node_on(self, p: int) -> None:
+        assert not self.isnode[p], p
+        self.isnode[p] = 1
+        self.nver += 1
+        if self.ref[p] == 1:
+            self.evc[self.smap.key_of(p)] += 1
+
+    def _node_off(self, p: int) -> None:
+        assert self.isnode[p], p
+        self.nver += 1
+        if self.ref[p] == 1:
+            self.evc[self.smap.key_of(p)] -= 1
+        self.isnode[p] = 0
+
+    def _ref_moved(self, p: int, old: int, new: int) -> None:
+        if self.isnode[p] and (old == 1) != (new == 1):
+            self.evc[self.smap.key_of(p)] += 1 if new == 1 else -1
+            self.nver += 1
+
     def evictable(self, s: int) -> int:
-        if self.ev_memo is not None:  # the scheduler's admission pass: one scan for every stripe (nothing else
-            if not self.ev_memo:      # changes refcounts between its placements; it resets the memo after each)
-                for kv in self.groups:
-                    for n in kv.nodes.values():
-                        if self.ref[n.page] == 1:
-                            k = self.smap.key_of(n.page)
-                            self.ev_memo[k] = self.ev_memo.get(k, 0) + 1
-                self.ev_memo[-1] = 1  # (computed)
-            return self.ev_memo.get(s, 0)
+        return self.evc[s]
+
+    def evictable_scan(self, s: int) -> int:
+        """(check(): the counter's definition, by a scan of every group's cached nodes)"""
         return sum(1 for kv in self.groups for n in kv.nodes.values()
                    if self.smap.key_of(n.page) == s and self.ref[n.page] == 1)
 
@@ -124,7 +142,7 @@ class GlobalPool:
     def evict_for(self, s: int) -> None:
         if self._order_epoch != self.epoch:  # groups by their least recently used node, once per step (was per page:
             #   an O(cached nodes) scan for every page evicted, ~90 % of j458's prefill-step host time in the replay)
-            self._order = sorted(self.groups, key=lambda k: min((n.used for n in k.nodes.values()), default=1 << 60))
+            self._order = sorted(self.groups, key=lambda k: k.min_used())
             self._order_epoch = self.epoch
         for kv in self._order:
             kv._evict_for("g", stripe=s)
@@ -139,6 +157,7 @@ class KVGroup:
         self.gpool = gpool or GlobalPool(global_pages, 1)
         self.gpool.groups.append(self)
         self.ver = 0  # bumped by every tree / host / window mutation (Scheduler's per-request lookup memo)
+        self._mu = None  # (ver, min used) - min_used's memo
         self._heap, self._heap_epoch, self._heap_seq = [], -1, 0  # _evict_for's leaf heap, kept for one step
         self.cp = self.gpool.cp
         self.gfree = self.gpool.free[0]  # stripe 0 (the whole pool when cp == 1)
@@ -146,6 +165,8 @@ class KVGroup:
         self.gref = self.gpool.ref
         self.src = None  # cp > 1: KV ops are tagged with this group's index (scheduler routes them to owner ranks)
         self.lref = [0] * local_pages
+        self.inwin = [0] * local_pages  # per local page: cached windows holding it (a page can sit in two windows)
+        self.levc = 0  # pages in some window with refcount 1 (evictable: available_l without a scan of every node)
         self.nodes: dict[bytes, Node] = {}  # device index
         self.host: dict[bytes, Node] = {}  # host index
         self.host_cap = host_pages  # in pages (global page = 1, local page = 1; see Settings for bytes)
@@ -190,21 +211,42 @@ class KVGroup:
 
     def incref_g(self, p: int) -> None:
         self.gref[p] += 1
+        self.gpool._ref_moved(p, self.gref[p] - 1, self.gref[p])
 
     def incref_l(self, p: int) -> None:
         self.lref[p] += 1
+        if self.inwin[p] and self.lref[p] == 2:
+            self.levc -= 1  # (a page in a window holds its window's reference: refcount 1 means in exactly one)
 
     def decref_g(self, p: int) -> None:
         self.gref[p] -= 1
         assert self.gref[p] >= 0
+        self.gpool._ref_moved(p, self.gref[p] + 1, self.gref[p])
         if self.gref[p] == 0:
+            assert not self.gpool.isnode[p], p
             self.gpool.free[self.gpool.smap.key_of(p)].append(p)
 
     def decref_l(self, p: int) -> None:
         self.lref[p] -= 1
         assert self.lref[p] >= 0
+        if self.inwin[p] and self.lref[p] == 1:
+            self.levc += 1
         if self.lref[p] == 0:
+            assert not self.inwin[p], p
             self.lfree.append(p)
+
+    def _win_on(self, pages) -> None:
+        for p in pages:
+            if not self.inwin[p] and self.lref[p] == 1:
+                self.levc += 1
+            self.inwin[p] += 1
+
+    def _win_off(self, pages) -> None:
+        for p in pages:
+            self.inwin[p] -= 1
+            assert self.inwin[p] >= 0, p
+            if not self.inwin[p] and self.lref[p] == 1:
+                self.levc -= 1
 
     def free_g(self) -> int:
         return sum(len(f) for f in self.gpool.free)
@@ -220,8 +262,14 @@ class KVGroup:
         return self.gpool.available(s)
 
     def available_l(self) -> int:
-        return len(self.lfree) + sum(1 for n in self.nodes.values() if n.window
-                                     for p in n.window if self.lref[p] == 1)
+        return len(self.lfree) + self.levc
+
+    def min_used(self) -> int:
+        """The least recently used cached node's stamp (GlobalPool.evict_for's group order), rescanned only after the
+        tree changed: `used` is stamped by take / insert only, and they, like _evict, bump `ver`."""
+        if self._mu is None or self._mu[0] != self.ver:
+            self._mu = (self.ver, min((n.used for n in self.nodes.values()), default=1 << 60))
+        return self._mu[1]
 
     # ------------------------------------------------------------------------------------------ eviction
     def _evict_for(self, pool: str, stripe: int | None = None) -> None:
@@ -261,6 +309,7 @@ class KVGroup:
                 self._op(("spill", "l", p, hid))
             n.host_window = ids
             self.stats["spills"] += 1
+        self._win_off(n.window)
         for p in n.window:
             self.decref_l(p)
         n.window = None
@@ -272,6 +321,7 @@ class KVGroup:
     def _evict(self, n: Node) -> None:
         self.ver += 1  # (lookup memo: the tree / host tier / windows changed)
         del self.nodes[n.key]
+        self.gpool._node_off(n.page)
         if n.parent in self.nodes:
             self.nodes[n.parent].children -= 1
         self.stats["evictions"] += 1
@@ -344,8 +394,9 @@ class KVGroup:
             self._host_forget(victim)
 
     # ------------------------------------------------------------------------------------------ lookup / reuse
-    def lookup(self, hashes: list[bytes], tokens, limit: int) -> Hit:
-        """Deepest resumable boundary 128 m <= limit (limit = prompt length - 1)."""
+    def lookup(self, hashes: list[bytes], tokens, limit: int, pages: list | None = None) -> Hit:
+        """Deepest resumable boundary 128 m <= limit (limit = prompt length - 1). `pages`: the prompt's page token
+        tuples (tuple(tokens[128 (m - 1):128 m]) per m), if the caller keeps them while waiting."""
         best, path = Hit(), []
         if not self.prefix:
             return best
@@ -354,7 +405,7 @@ class KVGroup:
             n, where = self.nodes.get(k), "dev"
             if n is None:
                 n, where = self.host.get(k), "host"
-            if n is None or n.tokens != tuple(tokens[(m - 1) * PAGE:m * PAGE]):
+            if n is None or n.tokens != (pages[m - 1] if pages is not None else tuple(tokens[(m - 1) * PAGE:m * PAGE])):
                 break
             path.append((where, n))
             if n.window is not None or n.host_window is not None:
@@ -380,9 +431,10 @@ class KVGroup:
                 n.host_page, n.page = -1, p
                 del self.host[n.key]
                 self.nodes[n.key] = n
+                self.gpool._node_on(p)
                 if n.parent in self.nodes:
                     self.nodes[n.parent].children += 1
-                self.gref[p] += 1  # the request's reference (alloc gave the cache's)
+                self.incref_g(p)  # the request's reference (alloc gave the cache's)
             n.used = stamp
             gpages.append(n.page)
         last = hit.nodes[-1][1]
@@ -395,6 +447,7 @@ class KVGroup:
                 self._host_release(hid)
                 win.append(p)
             last.window = win
+            self._win_on(win)
             self.stats["host_hits"] += 1
         for p in last.window:
             self.incref_l(p)
@@ -424,6 +477,7 @@ class KVGroup:
                 if hn is not None:
                     self._host_forget(hn)
                 n = Node(k, parent, m, tuple(tokens[(m - 1) * PAGE:m * PAGE]), page=gpages[m - 1])
+                self.gpool._node_on(n.page)
                 self.incref_g(n.page)
                 for q in pend:
                     self.incref_g(q)
@@ -446,6 +500,7 @@ class KVGroup:
                     self._host_release(hid)
                 n.host_window = None
             n.window = [ring[j] for j in want]
+            self._win_on(n.window)
             for p in n.window:
                 self.incref_l(p)
         return pins
@@ -466,6 +521,17 @@ class KVGroup:
             par = self.nodes.get(n.parent)  # evictable() counts refcount-1 pages: none may sit above a held page
             assert not (par is not None and self.gref[par.page] == 1 and self.gref[n.page] > 1), \
                 ("refcount-1 cached page above a held page", par.page, n.page)
+        # incremental counters (evictable pages per key, evictable window pages) equal their scans
+        gp = self.gpool
+        assert all(gp.isnode[n.page] for n in self.nodes.values())
+        assert sum(gp.isnode) == sum(len(kv.nodes) for kv in gp.groups), "isnode marks a page no cached node holds"
+        assert gp.evc == [gp.evictable_scan(k) for k in range(gp.smap.nkeys)], (gp.evc, "evictable counters")
+        win = [p for n in self.nodes.values() for p in (n.window or ())]
+        cnt = [0] * self.n_l
+        for p in win:
+            cnt[p] += 1
+        assert cnt == self.inwin, "inwin counts"
+        assert self.levc == sum(1 for p in win if self.lref[p] == 1), (self.levc, "evictable window pages")
 
 
 __all__ = ["GlobalPool", "KVGroup", "Hit", "Node", "OutOfPages", "chain_hashes", "PAGE", "RING_PAGES", "WINDOW_PAGES"]
