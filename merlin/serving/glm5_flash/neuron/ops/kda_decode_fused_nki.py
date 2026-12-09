@@ -286,6 +286,19 @@ def kda_decode_fused_tkg_ip_a(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv
                          stage="A")
 
 
+def kda_decode_fused_tkg_ip_a_chain(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, slots_out, conv_t, f_bt, g_bt, aux,
+                                    o_proj_t):
+    """Stage A (`kda_decode_fused_tkg_ip_a`) in chain mode over all B rows (the latency layout's MTP verify at Hl 2,
+    `kda_hl2.chain_kernel`): the rows are consecutive positions of ONE request. Row 0 reads the conv taps and the state
+    of slots[0, 0] (every slots[0, b] equals it; only read); row b > 0 starts from row b - 1's post-row state (one SBUF
+    state tile, updated row after row) and its conv window's old taps are row b - 1's taps 1..3 (exact bf16 copies);
+    row b's post-row conv taps and state are stored into slots_out[0, b] (the per-row snapshots, distinct from the
+    input slot). Every compute instruction and operand is stage A's for the row; the rows' recurrences run in row order
+    (no software pipelining across rows) -> (part, yq, yinx)."""
+    return _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, True,
+                         stage="A", slots_out=slots_out, chain=x.shape[0])
+
+
 def kda_decode_fused_tkg_ip_p20(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t):
     """Plan 20's in-place kernel, RETAINED (impl "ip_p20": the bench's / probe's / tests' control; not on the
     production path): the same kernel storing the new conv / ssm state straight into the pools at the rows' slots
@@ -365,7 +378,9 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
                   stage=None, q="", slots_out=None, chain=2):
     """stage None: plan 9's body (copy outputs) / plan 20's (in place). stage "A" (in place only): plan 8's I/O
     decoupling (see `kda_decode_fused_tkg_ip`); every compute instruction and operand as stage None. q (stage B only):
-    plan 7's queue / issue-order fixes, letters of Q_LETTERS (see its comment); bitwise stage B."""
+    plan 7's queue / issue-order fixes, letters of Q_LETTERS (see its comment); bitwise stage B. slots_out: chain mode,
+    chains of `chain` rows (stage B: `kda_decode_fused_tkg_ip_q_pair` / `_quad`; stage A: one chain of all B rows,
+    `kda_decode_fused_tkg_ip_a_chain`)."""
     B, HID = x.shape
     NS, CW = conv_rows.shape
     NS2, SW = ssm_rows.shape
@@ -400,11 +415,11 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
     kernel_assert(NT >= RING and Hp <= RING, f"kda_decode_fused_tkg ring: {NT} tiles, {Hp} heads, {RING} slots")
     kernel_assert(stage is None or in_place, "kda_decode_fused_tkg: plan 8's stages are in-place kernels")
     pair = slots_out is not None  # gpu-mtp plan 4: pair mode (`kda_decode_fused_tkg_ip_q_pair`); c8-mtp plan 1: chains
-    NCH = chain if pair else 1  # of NCH rows (2: the pair kernel, 4: `kda_decode_fused_tkg_ip_q_quad`)
-    kernel_assert(not pair or (stage == "B" and NCH >= 2 and B % NCH == 0 and B // NCH <= NSB_ALL
-                               and tuple(slots_out.shape) == (1, B)),
-                  "kda_decode_fused_tkg chain mode: stage B, B a multiple of the chain, B / chain <= NSB_ALL, "
-                  "slots_out [1, B]")
+    NCH = chain if pair else 1  # of NCH rows (2: the pair kernel, 4: `kda_decode_fused_tkg_ip_q_quad`; stage A: B)
+    kernel_assert(not pair or ((stage == "B" or (stage == "A" and NCH == B and B <= NSB_ALL)) and NCH >= 2
+                               and B % NCH == 0 and B // NCH <= NSB_ALL and tuple(slots_out.shape) == (1, B)),
+                  "kda_decode_fused_tkg chain mode: stage B (B a multiple of the chain, B / chain <= NSB_ALL) or stage A "
+                  "(one chain of 2 <= B <= NSB_ALL rows), slots_out [1, B]")
     kernel_assert((not q or stage == "B") and set(q) <= set(Q_LETTERS),
                   "kda_decode_fused_tkg: plan 7's queue fixes apply to stage B")
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
@@ -816,7 +831,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
         # 32 h) and o = (q.k) beta v + qS - (q.k) beta kS into O
         kq = nl.ndarray((D, Hp, 2), dtype=f32, buffer=nl.psum)
         for h in range(Hp):
-            nisa.nc_matmul(dst=kq[:, h, :], stationary=SB[:, b % nsb, h, :], moving=MV[:, h, b, :])
+            nisa.nc_matmul(dst=kq[:, h, :], stationary=SB[:, sidx(b), h, :], moving=MV[:, h, b, :])
         nisa.tensor_tensor(dst=Zv[:, b % NZ, 0:Hp, 0], data1=kq[:, :, 0], data2=WV[:, :, b, 0], op=nl.add,
                            engine=vec)
         nisa.tensor_tensor(dst=O[:, b, :], data1=kq[:, :, 1], data2=WV[:, :, b, 1], op=nl.add, engine=vec)
@@ -832,7 +847,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
         for h in range(Hp):
             p = QUAD * h
             nisa.nc_matmul(dst=pd[:, h, :], stationary=KR[p:p + 1, g2, j, :], moving=UR[p:p + 1, b % 2, :])
-        s_ = b % nsb
+        s_ = sidx(b)
         for h in range(Hp):
             nisa.scalar_tensor_tensor(dst=SB[:, s_, h, :], data=SB[:, s_, h, :], op0=nl.multiply,
                                       operand0=EG[:, h, b:b + 1], op1=nl.add, operand1=pd[:, h, :])
@@ -883,6 +898,16 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
                 u_rows(i + 1)
             if i >= 0:
                 update(i)
+
+    def recurrence_chain():  # stage A chain mode: rows in order, each row's mm1 after the previous row's state update
+        for b in range(B):
+            if b % KG == 0:
+                k_group(b // KG)
+            mm1_uo(b)
+            if b == B - 1:
+                rmsnorm_z()
+            u_rows(b)
+            update(b)
 
     def recurrence_b():  # plan 8 stage B: per row ONE S-moving fp32 matmul and ONE block-diagonal outer product
         # rows in groups of GR = 16 (row j of a group <-> partition 32 h + j of head h's quadrant; 32 h + 16 + j: o)
@@ -1030,6 +1055,8 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
 
     if stage == "B":
         recurrence_b()
+    elif pair:
+        recurrence_chain()
     else:
         recurrence()
 
