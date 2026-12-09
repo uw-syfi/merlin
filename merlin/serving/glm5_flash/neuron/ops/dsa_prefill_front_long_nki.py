@@ -33,7 +33,7 @@ phases per program (each program owns nr / nprog consecutive rows; no cross-prog
     segment seg (pools [seg W, (seg + 1) W)) on partition r s2 + seg (one contiguous DMA), vals = min(s + 0.0,
     +-inf) (-0.0 -> +0.0, invisible pools -inf: `select_pools`' vals), then `dsa._kth_radix(bits=1)`: the sign pass
     and 31 binary passes over the fp32 order key (fused compare + count per partition, `tensor_scalar_reduce`; the
-    row's count = the sum over its s2 partitions by an exact bf16 2-way split and a block-diagonal ones matmul), the
+    row's count = the sum over its s2 partitions by an exact fp32 block-diagonal ones matmul), the
     ties at the k-th value by an inclusive scan along the free axis plus a strictly upper-triangular same-row ones
     matmul over the partitions (the first 512 - #above ties in pool order: `_topk_exact_lift`'s set), rows with
     <= 512 visible pools keep every visible pool (their k-th forced to -inf, no ties), the 0 / 1 mask weighted by
@@ -41,7 +41,7 @@ phases per program (each program owns nr / nprog consecutive rows; no cross-prog
     bookkeeping (one matmul for all of them).
 
 Integer hazard (as `dsa_prefill_nki`): order-key images are built with bitvec ops on int32 tiles and `.view` bitcasts;
-counts stay below 2^24 in fp32 (per partition <= W, per row <= Ppad); matmul operands are exact bf16 integers.
+counts stay below 2^24 in fp32 (per partition <= W, per row <= Ppad).
 DMA forms: static `dma_copy` only (HWDGE), no runtime offset, no dma_transpose, every partition step non-zero.
 """
 
@@ -85,25 +85,14 @@ def front_long_layout(P: int, nr: int, nprog: int = 2) -> dict:
     return dict(nr_p=nr_p, R1=R1, s1=s1, s2=s2, R2=PMAX // s2, W=W, Ppad=s2 * W)
 
 
-def _rowsum(cnt, mat, n, matf=None):
-    """cnt [128, n] fp32 (exact integers < 2^16 per partition) -> PSUM [128, n] fp32: out[m] = sum_p mat[p, m] cnt[p]
-    (bf16 2-way split: the high part's rounding error is an integer <= 128, exact in bf16; fp32 PSUM sums exact).
-    matf (an fp32 copy of mat): one fp32 matmul of the fp32 counts instead (no split)."""
-    if matf is not None:
-        ps = nl.ndarray((PMAX, n), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_matmul(dst=ps, stationary=matf, moving=cnt, accumulate=False)
-        return ps
-    hi = nl.ndarray((PMAX, n), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=hi, src=cnt, engine=nisa.engine.vector)
-    lo = nl.ndarray((PMAX, n), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=lo, data1=cnt, data2=hi, op=nl.subtract, engine=nisa.engine.vector)
+def _rowsum(cnt, mat, n):
+    """cnt [128, n] fp32 (exact integers <= W per partition) -> PSUM [128, n] fp32: out[m] = sum_p mat[p, m] cnt[p]."""
     ps = nl.ndarray((PMAX, n), dtype=nl.float32, buffer=nl.psum)
-    nisa.nc_matmul(dst=ps, stationary=mat, moving=hi, accumulate=False)
-    nisa.nc_matmul(dst=ps, stationary=mat, moving=lo, accumulate=True)
+    nisa.nc_matmul(dst=ps, stationary=mat, moving=cnt, accumulate=False)
     return ps
 
 
-def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, cnt_f32=1):
+def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS):
     nr, H, D = q.shape
     Ppad_in, D2 = pkc.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
@@ -236,19 +225,12 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, c
     nisa.tensor_copy(dst=pf, src=pi, engine=vec)
     Af = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=Af, data=mf, op0=nl.equal, operand0=pf, engine=vec)
-    A = nl.ndarray((PMAX, PMAX), dtype=bf16, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=A, src=Af, engine=vec)
     di = nl.ndarray((PMAX, PMAX), dtype=i32, buffer=nl.sbuf)  # m - p'
     nisa.iota(dst=di, pattern=[[1, PMAX]], offset=0, channel_multiplier=-1)
     df = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=df, src=di, engine=vec)
-    U = nl.ndarray((PMAX, PMAX), dtype=bf16, buffer=nl.sbuf)
-    nisa.scalar_tensor_tensor(dst=U, data=df, op0=nl.greater, operand0=0.0, op1=nl.multiply, operand1=Af)
-    Am = Um = None
-    if cnt_f32:
-        Am = Af
-        Um = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=Um, src=U, engine=vec)
+    Uf = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=Uf, data=df, op0=nl.greater, operand0=0.0, op1=nl.multiply, operand1=Af)
 
     ng = nr_p // R2
     vbuf = [nl.ndarray((PMAX, groups, W), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
@@ -273,7 +255,7 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, c
         for gi in range(G):
             nisa.tensor_scalar_reduce(dst=junk, data=vals[:, gi, :], op0=nl.greater_equal, operand0=0.0,
                                       reduce_op=nl.add, reduce_res=cnt[:, gi:gi + 1])
-        tot = _rowsum(cnt[:, 0:G], A, G, Am)
+        tot = _rowsum(cnt[:, 0:G], Af, G)
         L = nl.ndarray((PMAX, groups), dtype=i32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=L[:, 0:G], data=tot, op0=nl.greater_equal, operand0=float(TOPK), op1=nl.subtract,
                            operand1=1.0, engine=vec)
@@ -285,7 +267,7 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, c
             for gi in range(G):
                 nisa.tensor_scalar_reduce(dst=junk, data=vals[:, gi, :], op0=nl.greater_equal,
                                           operand0=thf[:, gi:gi + 1], reduce_op=nl.add, reduce_res=cnt[:, gi:gi + 1])
-            tot = _rowsum(cnt[:, 0:G], A, G, Am)
+            tot = _rowsum(cnt[:, 0:G], Af, G)
             dig = nl.ndarray((PMAX, groups), dtype=i32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=dig[:, 0:G], data=tot, op0=nl.greater_equal, operand0=float(TOPK), op1=nl.multiply,
                                operand1=float(1 << sh), engine=vec)  # 0 / 2^sh (exact in fp32 and int32)
@@ -310,8 +292,8 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, c
                                       reduce_op=nl.add, reduce_res=cnt2[:, 1, gi:gi + 1])
             gts.append(gt)
             eqs.append(eq)
-        gtot = _rowsum(cnt2[:, 0, 0:G], A, G, Am)
-        ex = _rowsum(cnt2[:, 1, 0:G], U, G, Um)
+        gtot = _rowsum(cnt2[:, 0, 0:G], Af, G)
+        ex = _rowsum(cnt2[:, 1, 0:G], Uf, G)
         limt = nl.ndarray((PMAX, groups), dtype=f32, buffer=nl.sbuf)  # 512 - #above - earlier ties
         nisa.tensor_scalar(dst=limt[:, 0:G], data=gtot, op0=nl.subtract, operand0=float(TOPK), reverse0=True,
                            engine=vec)

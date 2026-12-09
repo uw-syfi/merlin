@@ -1031,8 +1031,8 @@ buckets of at least `dsa.PREFILL_FRONT_LONG_MIN_C` = 32768 tokens) runs `dsa.pre
     VectorE `s = r * w_h + s` (torch's per-element order, heads summed 0 .. 31).
   - phase 2, selection: row r's pools [seg W, (seg + 1) W) on partition r s2 + seg (W <= 4096, one contiguous DMA per
     group of 128 / s2 rows); `vals = min(s + 0.0, +-inf)`; `_kth_radix(bits=1)` with a fused compare + count per
-    partition (`tensor_scalar_reduce`) and the row's count from a block-diagonal ones matmul (exact: bf16 2-way split of
-    the counts); the ties at the k-th value by a free-axis scan plus a strictly triangular same-row matmul (the first
+    partition (`tensor_scalar_reduce`) and the row's count from a block-diagonal ones matmul (exact fp32 count matmul);
+    the ties at the k-th value by a free-axis scan plus a strictly triangular same-row matmul (the first
     512 - #above ties in pool order = `_topk_exact_lift`'s set); rows with <= 512 visible pools keep every visible pool;
     packing by a 2^(j % 8) multiply and an 8-wide sum.
   - `aux2` [nr s2, 2] (`front_long_aux`) carries each partition's negated visibility limit and the small-row flag;

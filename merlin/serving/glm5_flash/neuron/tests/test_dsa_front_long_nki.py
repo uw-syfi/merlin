@@ -133,6 +133,26 @@ def test_flag_default_off():
     assert not dsa.front_long_ok(256, 1 << 20) or dsa.PREFILL_FRONT_LONG
 
 
+def test_front_long_ok_bounds(sim_kernel, monkeypatch):
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
+    assert dsa.front_long_ok(256, 32768)
+    assert dsa.front_long_ok(256, 1 << 20)
+    assert dsa.front_long_ok(256, 1 << 21)
+    assert not dsa.front_long_ok(256, (1 << 21) + 32)  # exceeds s2 <= 128 (2M tokens)
+    assert not dsa.front_long_ok(256, 32768 + 4)  # P not a multiple of 8
+
+
+def test_padding_rows_clamp_past_n_pools(sim_kernel):
+    """When Ppad > P, padding rows with pos >= 4 * P + 3 must keep pad pools [P, Ppad) invisible (matching select_pools)."""
+    nr, P, base = 256, 2560, 2048  # Ppad = 3072 > P = 2560
+    q, w, pk, pos = _case(nr, P, base, "mixed", seed=99)
+    pos[-8:] = torch.tensor([4 * P + 4 * k for k in range(8)], dtype=torch.int32)
+    bs = torch.tensor([base], dtype=torch.int32)
+    packed, sc = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=True)
+    sel = dsa.select_pools(sc.view(1, nr, P), pos.view(1, nr), tie="lift").view(nr, P)
+    assert torch.equal(packed.float(), dsa.pack_pools(sel).float())
+
+
 @pytest.mark.parametrize("split", [False, True])
 def test_arena_forward_flag_on_equals_torch_front(sim_kernel, monkeypatch, split):
     w = _weights()

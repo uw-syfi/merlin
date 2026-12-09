@@ -1363,9 +1363,9 @@ def use_prefill_front_long(fn):
 
 
 def front_long_ok(nr: int, C: int) -> bool:
-    """The fused long front serves nr own rows at bucket C: the flag, C >= PREFILL_FRONT_LONG_MIN_C, a kernel (or a
-    test override), and the kernel's row layout (nr / PREFILL_PROGS a multiple or a divisor of 128)."""
-    if not PREFILL_FRONT_LONG or C < PREFILL_FRONT_LONG_MIN_C:
+    """The fused long front serves nr own rows at bucket C: the flag, C in [PREFILL_FRONT_LONG_MIN_C, 2M] with P % 8
+    == 0, a kernel (or a test override), and the kernel's row layout (nr / PREFILL_PROGS a multiple or divisor of 128)."""
+    if not PREFILL_FRONT_LONG or C < PREFILL_FRONT_LONG_MIN_C or C % 32 or C > 4 * 128 * 4096:
         return False
     if _PREFILL_FRONT_LONG is None and _PREFILL_FRONT_LONG_OVERRIDE is None:
         return False
@@ -1375,12 +1375,15 @@ def front_long_ok(nr: int, C: int) -> bool:
     return nr_p > 0 and (nr_p % 128 == 0 or 128 % nr_p == 0)
 
 
-def front_long_aux(pos_rows, lay: dict):
+def front_long_aux(pos_rows, lay: dict, n_pools: int | None = None):
     """pos_rows [nr] int32 -> aux2 [nr * s2, 2] fp32: per (row, phase-2 segment), row-major, (seg * W - nvis, nvis <=
-    512) with nvis = (pos + 1) // 4 (exact: integers < 2^24)."""
+    512) with nvis = min((pos + 1) // 4, n_pools) (exact: integers < 2^24; clamping to n_pools keeps pad pools >= P
+    invisible on padding rows when Ppad > P)."""
     s2, W = lay["s2"], lay["W"]
-    nv = torch.div(pos_rows.to(torch.int32) + 1, KPOOL, rounding_mode="floor").to(torch.float32)
-    nv = nv.repeat_interleave(s2)
+    nv = torch.div(pos_rows.to(torch.int32) + 1, KPOOL, rounding_mode="floor")
+    if n_pools is not None:
+        nv = torch.clamp(nv, max=int(n_pools))
+    nv = nv.to(torch.float32).repeat_interleave(s2)
     seg = torch.arange(s2, device=pos_rows.device, dtype=torch.float32).repeat(pos_rows.shape[0])
     return torch.stack([seg * float(W) - nv, (nv <= TOPK_POOLS).to(torch.float32)], -1).contiguous()
 
@@ -1397,7 +1400,8 @@ def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool =
     Ppad = lay["Ppad"]
     pkc = arena_pk_ctx(pk, base.reshape(-1)[:1], Ppad)[0].contiguous()  # [Ppad, 128] bf16 (pages past P: invisible)
     args = (q_rows.reshape(nr, IDX_HEADS, IDX_DIM).to(torch.bfloat16).contiguous(),
-            w_rows.reshape(nr, IDX_HEADS).to(torch.float32).contiguous(), pkc, front_long_aux(pos_rows.reshape(nr), lay))
+            w_rows.reshape(nr, IDX_HEADS).to(torch.float32).contiguous(), pkc,
+            front_long_aux(pos_rows.reshape(nr), lay, P))
     if _PREFILL_FRONT_LONG_OVERRIDE is not None:
         out = _PREFILL_FRONT_LONG_OVERRIDE(*args, n_pools=P, debug=int(debug))
     elif _PREFILL_FRONT_LONG is None:
