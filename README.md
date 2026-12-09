@@ -19,7 +19,7 @@ Validated benchmark scorecards across all stacks are tracked in [`docs/LEADERBOA
 
 | Model | Architecture / Precision | Path | Key Features | Hardware | Validated Result |
 |---|---|---|---|---|---|
-| **Amazon Ergo** | 1.1T total / 55B active MoE (64L hybrid local+global, FP8) | [`merlin/serving/ergo/`](merlin/serving/ergo/) | CP4 global attention, FP8 KV + host tier, batched/pipelined DSPARK, fused FP8 CP & local NKI prefill | `trn2.48xlarge` (16 chips) | **505.8 tok/s/chip** (1h C32), **489.9 tok/s/chip** (C32), **35.1 tok/s** P90 (C1) |
+| **Amazon Ergo** | 1.1T total / 55B active MoE (64L hybrid local+global, 6-bit E4M1 / FP8) | [`merlin/serving/ergo/`](merlin/serving/ergo/) | CP4 global attention, FP8 KV + windowed host slab (`ERGO_KV_SLAB v3`), `nkiv` local verify, DP-local adaptive batched/pipelined DSPARK, pipelined prefill MoE | `trn2.48xlarge` (16 chips) | **1,414.2 tok/s/chip** (1h C32 meas.), **~1,875 tok/s/chip** (`main` est.), **35.1 tok/s** P90 (C1) |
 | **GLM-5.3-Flash** | MoE + KDA + DSA (45L + MTP, FP8) | [`merlin/serving/glm5_flash/`](merlin/serving/glm5_flash/) | CP8 1M-context arena, host-DRAM prefix tier, MTP `k=1/3`, NKI DSA/KDA/MoE/mHC kernels | `trn2.48xlarge` (16 chips) | **456.1 tok/s/chip** (8k/1k C64), AgentX 1M C32/C1 |
 | **Qwen3.8-Flash-Next** | 48L GDN + QSA + PLE + HC + 512-expert MoE (BF16) | [`merlin/serving/qwen3_8_flash_next/`](merlin/serving/qwen3_8_flash_next/) | DP8/TP4 + MTP-1, NKI MoE routing & active-expert decode, exact masked-dense QSA prefill | `trn2.48xlarge` (16 chips) | **1,245.1 tok/s** total (**77.8 tok/s/chip**, 3.1× over 12 rounds) |
 | **Qwen3.8-27B** | 64L GDN + FullAttn hybrid (BF16) | [`merlin/serving/qwen3_8_27b/`](merlin/serving/qwen3_8_27b/) | TP4, NKI GDN decode, NKI decode attention, NKI prefill GEMM, pipelined async decode | `trn2.3xlarge` (1 chip) | **860.7 tok/s** (C64 1k/1k, 4.4× over 37 rounds) |
@@ -55,6 +55,25 @@ Standalone single-launch Trainium2 NKI megakernels spanning dense/MoE/quantized 
 | **pi0.5** | Robotics VLA (BF16) | [`merlin/serving/pi05/megakernel/`](merlin/serving/pi05/megakernel/) | 1 NeuronCore | **27.074 ms** | **1.42×** |
 | **FLUX 3 Action (DROID)** | Robotics World Action (7B DiT, BF16) | [`merlin/serving/flux3_action/megakernel/`](merlin/serving/flux3_action/megakernel/) | 1 NeuronCore / `TP=4` | **1,748.8 ms** DiT (`755 ms` e2e `TP=4`) | **5.60×** |
 | **Waypoint-1.5-1B** | World Model (BF16) | [`merlin/serving/waypoint1_5_1b/megakernel/`](merlin/serving/waypoint1_5_1b/megakernel/) | 1 NeuronCore | **612.899 ms** | 0.77× |
+
+---
+
+## AgentX Performance: Amazon Ergo (16× Trainium2 vs. 8× H200)
+
+Comparison of **Amazon Ergo** (`1.1T / 55B` MoE) on AgentX (`semianalysis_cc_traces_weka_062126`) for **16× AWS Trainium2 (`trn2.48xlarge`)** vs. **8× NVIDIA H200 (`p5e.48xlarge`, vLLM Marlin MXFP4 + Ergo-dspark, FP8 KV, `k=8`)**, plotting **P90 interactivity (`tok/s/user`)** against **total tokens per dollar (`M tok / $`)** using the SemiAnalysis InferenceX TCO cost basis (**`$0.58/chip-hr`** Trn2 vs. **`$1.22/chip-hr`** H200, i.e., `47.5%` per-chip cost parity; `Tokens/$ = tok/s/chip × 3,600 ÷ $/chip-hr`):
+
+![Amazon Ergo AgentX Pareto Curve: 16x Trainium2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
+
+| System & Concurrency | P90 / Median Interactivity (`tok/s/user`) | Throughput (`tok/s/chip`) | Total `M tok / $` *(TCO)* | vs. H200 `tok / $` | Notes |
+|---|---:|---:|---:|---:|---|
+| **8× H200 — C32** *(vLLM MXFP4, FP8 KV)* | **50.1** / 73.6 | 8,551.7 | **25.23 M** | 100% | Short-window eval (194 reqs) |
+| **8× H200 — C1** *(vLLM MXFP4, FP8 KV)* | **111.6** / 183.5 | 4,157.7 | **12.27 M** | 100% | Short-window eval (24 reqs) |
+| **16× Trn2 — C32 (`main` est.)** | **~4.1** *(3.8–4.5)* / ~6.5 | **~1,875** *(1,700–1,950)* | **11.64 M** *(10.6–12.1 M)* | **46%** | `j1048`-calibrated (`×0.917` refit) with merged `#98` slab v3, `#102` pipelined prefill MoE, `#108` `pg=16` |
+| **16× Trn2 — C1 (`main` est., 900 s / single-stream)** | **~35.5** / ~47.5 | **~760** | **4.72 M** | **38%** | `j462` (`35.1` P90, `734/chip`) + `#102` prefill MoE |
+| *16× Trn2 — C32 measured (`j1048`, 1 h)* | *2.6 / 5.4* | *1,414.2* | *8.78 M* | *35%* | *Pre-`#98/#102/#108` (~900 s slab v2 LIFO paging overhead)* |
+| *16× Trn2 — C1 measured (`j1049`, 1 h full)* | *11.5 / 46.7* | *391.9* | *2.43 M* | *20%* | *Concurrent subagent fan-out (56% plain decode; first 900 s: `33.7` P90); fix tracked in `#103`* |
+
+> **Methodology & next levers:** Under AWS Capacity Block list rates (`~$2.235/chip-hr` Trn2 vs. `~$5.97/GPU-hr` H200 = `37.4%`), Trn2's relative `tok/$` rises by another `1.27×` (to `~59%` of H200 at C32). Remaining open levers to push C32 past `~2,200–2,350 tok/s/chip` (`~13.7–14.6 M tok/$`) and restore full-hour C1 P90 to `~32–36 tok/s/user` are tracked in [#103](https://github.com/uw-syfi/merlin/issues/103), [#104](https://github.com/uw-syfi/merlin/issues/104), and [#105](https://github.com/uw-syfi/merlin/issues/105). Regenerate the figure with `python3 scripts/render_ergo_pareto.py`.
 
 ---
 
