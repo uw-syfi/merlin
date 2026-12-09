@@ -9,6 +9,8 @@
 - **CPU-First & Single-Chip Contributor Workflow:** Develop and validate schedulers, KV caches, NKI simulator parity, and 1-chip-to-16-chip performance projections on CPU or a single `trn2.3xlarge` chip before running full `trn2.48xlarge` gates (see [`docs/SIMULATOR_WORKFLOW.md`](docs/SIMULATOR_WORKFLOW.md)).
 - **Thin Shared Shell, Self-Contained Stacks:** Each model stack owns its NKI kernels, KV layouts, engine wiring, and tests with strict package isolation enforced in CI by [`scripts/check_boundaries.py`](scripts/check_boundaries.py) — avoiding premature cross-architecture abstraction.
 
+![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
+
 ---
 
 ## Model Support (AWS Trainium2)
@@ -55,21 +57,6 @@ Standalone single-launch Trainium2 NKI megakernels spanning dense/MoE/quantized 
 | **pi0.5** | Robotics VLA (BF16) | [`merlin/serving/pi05/megakernel/`](merlin/serving/pi05/megakernel/) | 1 NeuronCore | **27.074 ms** | **1.42×** |
 | **FLUX 3 Action (DROID)** | Robotics World Action (7B DiT, BF16) | [`merlin/serving/flux3_action/megakernel/`](merlin/serving/flux3_action/megakernel/) | 1 NeuronCore / `TP=4` | **1,748.8 ms** DiT (`755 ms` e2e `TP=4`) | **5.60×** |
 | **Waypoint-1.5-1B** | World Model (BF16) | [`merlin/serving/waypoint1_5_1b/megakernel/`](merlin/serving/waypoint1_5_1b/megakernel/) | 1 NeuronCore | **612.899 ms** | 0.77× |
-
----
-
-## AgentX Performance: Amazon Ergo (16× Trainium2 vs. 8× H200)
-
-![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
-
-| System | Concurrency | P90 Interactivity (`tok/s/user`) | Throughput (`tok/s/chip`) | `M tok / $` |
-|---|---|---:|---:|---:|
-| **8x H200** | C32 | 50.1 | 8,552 | **25.2 M** |
-| **8x H200** | C1 | 111.6 | 4,158 | **12.3 M** |
-| **16x Trn2** *(Merlin `main` est.)* | C32 | ~4.1 | ~1,875 | **11.6 M** |
-| **16x Trn2** *(Merlin `main` est.)* | C1 | ~35.5 | ~760 | **4.7 M** |
-
-*Tokens per dollar computed using SemiAnalysis InferenceX TCO (`$0.58/chip-hr` Trn2 vs. `$1.22/chip-hr` H200, 47.5% ratio).*
 
 ---
 
