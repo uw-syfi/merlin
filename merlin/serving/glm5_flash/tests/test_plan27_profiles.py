@@ -274,3 +274,47 @@ def test_profile_mtp_default(monkeypatch):
         assert S.apply_profile_mtp("C32") == 0 == S.MTP_K
     finally:
         S.MTP_K = old
+
+
+def test_expert_scales_per_profile(tmp_path):
+    """C128 serves per-output-channel routed experts (glm-8k1k-i15-gpu-mtp's C 128 configuration); every other profile,
+    R1 (also the C 64 service) included, the checkpoint's block scales. The engine config carries the choice to
+    `moe.shard_ffn`, /config reports it (expert_scales, dtype); no module-level switch is left."""
+    import argparse
+
+    from merlin.serving.glm5_flash.neuron.ops import moe
+    from merlin.serving.glm5_flash.service import frontend
+
+    assert not hasattr(moe, "PER_CHANNEL")
+    for name, p in S.PROFILES.items():
+        want = "channel" if name == "C128" else "block"
+        assert p.expert_scales == want and want in moe.EXPERT_SCALES, name
+        assert S.engine_config(prof=p).expert_scales == want and S.dtype(p) == S.DTYPES[want], name
+    assert "per output channel" in S.DTYPES["channel"] and "per output channel" not in S.DTYPES["block"]
+    for name in ("C128", "R1", "C64"):
+        args = argparse.Namespace(profile=name, host="127.0.0.1", port=0, log_dir=str(tmp_path))
+        cfg = frontend.Service(args).config()
+        assert cfg["expert_scales"] == S.PROFILES[name].expert_scales and cfg["dtype"] == S.dtype(S.PROFILES[name])
+    with pytest.raises(ValueError):
+        moe.shard_ffn(None, 3, 0, 32, scales="row")
+
+
+def test_mtp_layer_shard_takes_the_expert_scales(monkeypatch):
+    """The MTP layer's MoE (`spec.shard_mtp`, layer 45 on layer 44's tables) is built with the engine's expert scales,
+    as the main layers' (`Engine.__init__` passes EngineConfig.expert_scales to both)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.engine import spec
+    from merlin.serving.glm5_flash.neuron.ops import dsa, moe
+
+    seen = []
+    monkeypatch.setattr(dsa, "shard_dsa", lambda *a, **k: {})
+    monkeypatch.setattr(moe, "shard_ffn", lambda *a, **k: seen.append(k) or {})
+
+    class Ck:
+        def raw(self, name):
+            return torch.zeros((spec.D, 2 * spec.D) if name.endswith("eh_proj.weight") else (spec.D,))
+
+    for scales in moe.EXPERT_SCALES:
+        spec.shard_mtp(Ck(), 0, 0, 8, 32, scales)
+        assert seen[-1]["scales"] == scales and seen[-1]["moe"] is True

@@ -2,9 +2,9 @@
 (`moe_fp8_rows_tkg`, the served M <= 64 kernel, unchanged there) with M_MAX raised to 128 gathered rows, as
 `moe_fp8_rows_tkg_m128` (its own file and qualname: the NKI compile cache keys a kernel by file basename + qualname +
 source). Everything else is the M <= 64 kernel's text; see its docstring. Served since gpu-mtp plan 4:
-`moe._active_kernel` runs it on a block-scaled shard at 64 < M <= 128 gathered rows, i.e. the C128 / R1 MTP k = 1
-verify (spec rows 32 per DP group x dp 4 = M 128); `moe_fp8_rows_tkg_m128_pc` below is the per-channel shard's decode
-kernel (moe.PER_CHANNEL).
+`moe._active_kernel` runs it on a block-scaled shard at 64 < M <= 128 gathered rows, i.e. R1's MTP k = 1 verify at
+row cap 16 (spec rows 32 per DP group x dp 4 = M 128); `moe_fp8_rows_tkg_m128_pc` below is the per-channel shard's
+decode kernel at every M <= 128 (`Profile.expert_scales` "channel": C128).
 
 What changes at M > 64 (all static in M; M <= 64 traces exactly the served kernel's instruction stream):
   down     the PSUM tile of one (ib, window) [128, 8, M] fp32 is 8 M fp32 per partition: above one 2 KiB bank at
