@@ -608,20 +608,31 @@ def decode_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
     return lse_combine(o.float().view(npg, Bt, h, D), m.view(npg, Bt, h), l.view(npg, Bt, h), 0)
 
 
+FLAT_BANKS = int(os.environ.get("ERGO_CP_FLAT_BANKS", "1") or 1)  # flat kernel scores over 2 PSUM banks (SHARED_S 6/7 at TOK=32)
+
+
+def flat_tok(R: int, Sg: int, h: int, banks: int | None = None) -> int:
+    """Power-of-2 TOK for decode_gather_flat_kernel (divisor of PAGE, multiple of TRB=8; S=6/7 -> 16 at 1 bank, 32 at 2)."""
+    b = FLAT_BANKS if banks is None else banks
+    t = min(64 * b, 512 * b // (R * Sg * h), 64 if b == 1 else PAGE // 2)
+    return 1 << (t.bit_length() - 1)
+
+
 def _flat_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
     """decode_partial through decode_gather_flat_kernel (per-row [o | m | l], empty rows masked by flat_finish)."""
     from merlin.serving.ergo.neuron.ops import attn_decode_long as DL
     Br, h, D = q.shape
     R = ix["rowsI"].shape[1]
     Sg = ix["lensI"].shape[1] // R
-    TOK = 1 << (min(64, 512 // (R * Sg * h)).bit_length() - 1)  # power of 2: PAGE % TOK, TOK % 8 (2f6b6a0: S=6 -> 16)
+    TOK = flat_tok(R, Sg, h)
     qR = torch.cat([q, q[:1].expand(Sg, h, D) * 0], 0).transpose(1, 2).contiguous().to(torch.bfloat16)
     K3, V3 = _pv(Kp), _pv(Vp)
     extra = {} if sc is None else dict(Ks=sc[0].view(-1, PAGE), Vs=sc[1].view(-1, PAGE))
     args = dict(qR=qR, pagesI=ix["pagesI"], lensI=ix["lensI"], rowsI=ix["rowsI"], firstI=ix["firstI"],
                 storeI=ix["storeI"], trips=ix["trips"])
     if q.device.type != "cpu":
-        out = kernels()["gather_flat"][2](K=K3, V=V3, TOK=TOK, **args, **extra)
+        out = kernels()["gather_flat"][2](K=K3, V=V3, TOK=TOK, **args, **extra,
+                                          **(dict(banks=FLAT_BANKS) if FLAT_BANKS > 1 else {}))
     else:
         if sc is not None:
             K3, V3 = K3.view(torch.float8_e4m3fn), V3.view(torch.float8_e4m3fn)
@@ -631,7 +642,8 @@ def _flat_partial(q, Kp, Vp, ix: dict, impl: str, sc=None):
 
             from merlin.serving.ergo.neuron.ops.attn_decode import to_numpy
             out = torch.from_numpy(np.asarray(nki.simulate(nki.jit(DL.decode_gather_flat_kernel))[2](
-                **to_numpy(dict(K=K3, V=V3, **args, **extra)), TOK=TOK), dtype=np.float32))
+                **to_numpy(dict(K=K3, V=V3, **args, **extra)), TOK=TOK,
+                **(dict(banks=FLAT_BANKS) if FLAT_BANKS > 1 else {})), dtype=np.float32))
         else:
             out = DL.flat_ref(K=K3, V=V3, **args, **extra)
     res = DL.flat_finish(out, ix["has"])

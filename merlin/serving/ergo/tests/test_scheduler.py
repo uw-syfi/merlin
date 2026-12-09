@@ -161,7 +161,7 @@ def test_device_profiles_env_and_options():
         assert rows == sorted(rows), name
         opts = dict(o.split("=", 1) for o in S.get(name).engine_options.split(";"))
         assert opts["moe_decode"] == "nki" and opts["moe_prefill"] == "nki2", name
-        assert opts["local_attn"] == ("fused" if name == "C1" else "torch"), name
+        assert opts["local_attn"] == ("fused" if name == "C1" else "nkiv"), name
     assert min(int(x) for x in _env("C32")["ERGO_DECODE_ROWS"].split(",")) >= 8
 
 
@@ -287,15 +287,15 @@ def test_c32_profile_gated_split():
     assert p.decode_target_ms == 600 and p.sp_resume_min == 2048 and p.admit_age_s == 0
 
 
-def test_c32_is_the_e4m1_bundle():
-    """j1030 / 55ed1fc: default C32 is the 6-bit E4M1 bundle = C32E4S (v1cpsg8-c32-e4m1-s2000, 10,400 pages, 2,000
-    split pages/rank) + dspark_n=6 + block_rows=32:2 + pre_rowcoll=1, differing from C32F8 in exactly those fields."""
+def test_c32b8_is_the_e4m1_bundle():
+    """j1030 / 55ed1fc: C32B8 preserves the 8-slot 6-bit E4M1 bundle = C32E4S (v1cpsg8-c32-e4m1-s2000, 10,400 pages,
+    2,000 split pages/rank) + dspark_n=6 + block_rows=32:2 + pre_rowcoll=1."""
     from dataclasses import fields
     from merlin.serving.ergo.neuron.engine.runner import SHARDS_FOR
     from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
 
-    a, f8 = S.PROFILES["C32"], S.PROFILES["C32F8"]
-    p, env = S.get("C32"), _env("C32")
+    a, f8 = S.PROFILES["C32B8"], S.PROFILES["C32F8"]
+    p, env = S.get("C32B8"), _env("C32B8")
     assert p.layout == "v1cpsg8-c32-e4m1-s2000" and SHARDS_FOR[p.layout] == "v1-c32-e4m1"
     assert p.global_pages == 10400 and a.global_pages == a.dspark_batch_global_pages == 10400
     assert p.dspark_n == 6 and p.dspark_batch == 1 and "ERGO_DSPARK_WINDOW" not in env
@@ -307,6 +307,33 @@ def test_c32_is_the_e4m1_bundle():
     diff = {x.name for x in fields(a) if getattr(a, x.name) != getattr(f8, x.name)}
     assert diff == {"name", "layout", "global_pages", "dspark_batch_global_pages", "dspark_n", "engine_options"}, diff
     assert isinstance(make_scheduler(p, 4, 64, 32, host_pages=8, max_seqs=8), BatchSpecScheduler)
+
+
+def test_c32_is_the_c32s16_switch():
+    """j1046 / fbdaee8: default C32 is s16mixk = C32S16 (16 slots/group, 256 local pages, 9,655 global pages) +
+    ERGO_KV_SLAB=1 + THP_MEM_ALLOC_ENABLE=1 + dspark_adaptive (n=3/n=6 mix) + ERGO_CP_SHARED_S=7 +
+    ERGO_CP_FLAT_BANKS=2 + local_attn=nkiv, differing from C32S16 only in those fields."""
+    from dataclasses import fields
+    from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
+
+    a, s16 = S.PROFILES["C32"], S.PROFILES["C32S16"]
+    p, env = S.get("C32"), _env("C32")
+    assert (p.layout, p.global_pages, p.max_seqs, p.local_pages, p.dspark_n) == ("v1cpsg8-c32-e4m1-s2000", 9655, 16, 256, 6)
+    assert p.dspark_adaptive and env["ERGO_DSPARK_ADAPTIVE"] == "1"
+    assert env["ERGO_KV_SLAB"] == "1" and env["THP_MEM_ALLOC_ENABLE"] == "1"
+    assert env["ERGO_CP_SHARED_S"] == "7" and env["ERGO_CP_FLAT_BANKS"] == "2"
+    opts = dict(o.split("=", 1) for o in p.engine_options.split(";"))
+    s16_opts = dict(o.split("=", 1) for o in s16.engine_options.split(";"))
+    assert opts["local_attn"] == "nkiv" and s16_opts["local_attn"] == "torch"
+    assert {k: v for k, v in opts.items() if k != "local_attn"} == {k: v for k, v in s16_opts.items() if k != "local_attn"}
+    e16 = _env("C32S16")
+    assert {k: v for k, v in env.items() if k not in ("ERGO_KV_SLAB", "THP_MEM_ALLOC_ENABLE", "ERGO_DSPARK_ADAPTIVE",
+                                                     "ERGO_CP_SHARED_S", "ERGO_CP_FLAT_BANKS")} == \
+        {k: v for k, v in e16.items() if k != "ERGO_CP_SHARED_S"}
+    diff = {x.name for x in fields(a) if getattr(a, x.name) != getattr(s16, x.name)}
+    assert diff == {"name", "dspark_adaptive", "env", "dspark_batch_env", "engine_options"}, diff
+    sched = make_scheduler(p, 4, 64, 32, host_pages=8, max_seqs=16)
+    assert isinstance(sched, BatchSpecScheduler) and sched.adaptive
 
 
 def test_decode_target_raises_decode_share():

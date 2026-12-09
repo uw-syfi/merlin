@@ -41,7 +41,7 @@ def test_warm_layouts_cover_both_shared_buckets(monkeypatch, S, SS):
     ops.shape_parts = lambda c: [ops.shape_key(c)]
     prof = SimpleNamespace(dspark_batch_rows=32, max_decode_rows=8, max_context=1 << 20)
     monkeypatch.setattr("merlin.serving.ergo.neuron.engine.warmup.past_gate_ctx", lambda *a: 0)
-    cases = [c for c in BD.warm_cases_b(prof, ops, 4, [8192]) if c["kind"] == "specb_verify"]
+    cases = [c for c in BD.warm_cases_b(prof, ops, 4, [8192]) if c["kind"] == "specb_verify" and "lay" not in c]
     by_r = {}
     for c in cases:
         b = DR.warm_batch(c, 1, 4, 3600, 128, cp=4, smap=sm)

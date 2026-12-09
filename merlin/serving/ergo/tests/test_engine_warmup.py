@@ -438,10 +438,16 @@ def test_multi_pad_never_changes_single_sequence_launches():
     assert [NO.tq_floor(R) for R in NO.CP_ROWS] == [128, 128, 128, 512, 0, 0]
 
 
-@pytest.mark.parametrize("name,split", [("C32E4", 468), ("C32E4S", 2000), ("C32", 2000)])
-def test_c32e4_profile_plan_builds_every_batch(name, split):
-    """efb0e25 / 420eb02 / 55ed1fc: C32E4 (s468), C32E4S (s2000), and flipped C32 at 10,400 pages with pre-packed
-    E4M1 shards cover every SP step up to min(kv_capacity, max_context) and pass StripeMap.check_page."""
+@pytest.mark.parametrize("name,split,gp", [
+    ("C32E4", 468, 10400),
+    ("C32E4S", 2000, 10400),
+    ("C32B8", 2000, 10400),
+    ("C32S16", 2000, 9655),
+    ("C32", 2000, 9655),
+])
+def test_c32e4_profile_plan_builds_every_batch(name, split, gp):
+    """efb0e25 / 420eb02 / 55ed1fc / fbdaee8: E4M1 profiles (C32E4, C32E4S, C32B8 at 10,400 pages; C32S16 and
+    flipped C32 at 9,655 pages) cover every SP step up to min(kv_capacity, max_context) and pass check_page."""
     from types import SimpleNamespace
 
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
@@ -451,10 +457,10 @@ def test_c32e4_profile_plan_builds_every_batch(name, split):
 
     prof = S.get(name)
     lay = PRESETS[prof.layout]
-    assert prof.global_pages == 10400 and SHARDS_FOR[lay.name] == "v1-c32-e4m1"
+    assert prof.global_pages == gp and SHARDS_FOR[lay.name] == "v1-c32-e4m1"
     assert "ERGO_MOE_ONE_COPY=1" in prof.env
     sm = StripeMap(lay.attn_dp, prof.global_pages - 1, 2, lay.kv_split_from // 128, lay.kv_split_rep_pages or None)
-    assert sm.R == 10399 - split
+    assert sm.R == (gp - 1) - split
     opts = {}
     for kv in prof.engine_options.split(";"):
         if "=" in kv:
@@ -610,6 +616,107 @@ def test_c32_plan_covers_mixed_prefill_steps_with_a_one_row_piece(monkeypatch):
             assert all(0 <= q < prof.local_pages for q in s_.lpages), c["label"]
             for j, G in enumerate(s_.gpages):
                 sm.check_page(j, G)
+
+
+def _c32_ops(prof):
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine.layout import PRESETS
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+    lay = PRESETS[prof.layout]
+    sm = StripeMap(lay.attn_dp, prof.global_pages - 1, 2, lay.kv_split_from // 128, lay.kv_split_rep_pages or None)
+    opts = {}
+    for kv in prof.engine_options.split(";"):
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            opts[k] = int(v) if v.lstrip("-").isdigit() else v
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options=opts, layout=lay)
+    for m in ("shape_key", "shape_parts", "warmup_ctx_cp", "warmup_ctx", "_step_cases"):
+        setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
+    return ops, sm
+
+
+@pytest.mark.parametrize("name,adaptive,n,ss", [
+    ("C32B8", False, 6, 4),
+    ("C32B8", True, 6, 4),
+    ("C32B8", False, 3, 4),
+    ("C32S16", False, 6, 4),
+    ("C32S16", True, 6, 4),
+    ("C32", True, 6, 7),
+])
+def test_batched_verify_plan_covers_every_cp_index_shape(monkeypatch, name, adaptive, n, ss):
+    """9df1a96: every reachable batched-verify step class (n=6, n=3, adaptive n=3/n=6 mix, C32B8/C32S16/C32,
+    SHARED_S=4 and 7, below/past gate) has its CP index shape signature warmed with zero on-demand compiles."""
+    import random
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.dspark.batch_drafter import warm_batch_b, warm_cases_b
+    from merlin.serving.ergo.neuron.engine import cp_attn as CPA
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    from merlin.serving.ergo.neuron.engine.runner import _warmup_max_ctx
+
+    prof = replace(S.get(name), dspark_adaptive=adaptive, dspark_n=n)
+    monkeypatch.setattr(CPA, "SHARED_S", ss)
+    monkeypatch.setenv("ERGO_WARMUP_PAST_GATE", "1")
+    monkeypatch.setattr(NO, "DECODE_ROWS", (8, 16, 32, 64, 256, 1024))
+    monkeypatch.setattr(NO, "DECODE_ATTN_ROWS", None)
+    ops, sm = _c32_ops(prof)
+    plan, _ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+    ops.dspark = SimpleNamespace(n=n, max_track=40)
+    cases = warm_cases_b(prof, ops, 4, [4096], plan=plan)
+    have = {p for c in cases for p in c.get("parts", []) if p.startswith("('cpsig'")}
+    for c in plan:
+        if c.get("kind") == "decode" and not c.get("ng"):
+            b = WU.make_batch(c, 0, 4, prof.global_pages, prof.local_pages, cp=8, smap=sm)
+            have.add(WU.cp_verify_sig(prof, ops, [[s_ for s_ in b.seqs if s_.group == g] for g in range(4)]))
+    ctxs = [4096, WU.past_gate_ctx(prof, ops)]
+    assert ctxs[1] > 0
+    sizes = (n + 1,) + ((4,) if adaptive else ())
+
+    def sig(lay, x):
+        b = warm_batch_b(dict(kind="specb_verify", B=0, n=1, ctx=x, lay=lay, dn=n), 0, 4, prof.global_pages,
+                         prof.local_pages, cp=8, smap=sm)
+        return WU.cp_verify_sig(prof, ops, [[s_ for s_ in b.seqs if s_.group == g] for g in range(4)])
+
+    classes = WU.verify_layout_classes(4, sizes, prof.dspark_batch_rows, prof.max_seqs, ss)
+    for key, lay in classes.items():
+        if key[2]:
+            for x in ctxs:
+                assert sig(lay, x) in have, (key, lay, x)
+    rng = random.Random(3)
+    byclass = {}
+    for _ in range(300):
+        lay = []
+        for _g in range(4):
+            blocks, rows, nseq = [], 0, 0
+            for _ in range(rng.randrange(0, prof.max_seqs + 1)):
+                S_ = rng.choice(sizes + (1, 1))
+                if rows + S_ <= prof.dspark_batch_rows and nseq < prof.max_seqs:
+                    blocks.append(S_)
+                    rows += S_
+                    nseq += 1
+            lay.append(blocks)
+        if not any(S_ > 1 for g_ in lay for S_ in g_):
+            continue
+        mr = max(sum(g_) for g_ in lay)
+        runs = sum(-(-S_ // ss) for g_ in lay for S_ in g_)
+        Bt = 4 * NO.bucket(mr, NO.attn_rows())
+        cls = "a" if runs <= Bt // ss else ("b" if runs <= Bt // ss + 4 * (ss - 1) else "plain")
+        for x in ctxs:
+            s_ = sig(lay, x)
+            assert s_ in have, (lay, x)
+            assert byclass.setdefault((NO.bucket(mr, NO.attn_rows()), cls, x), s_) == s_, (lay, x)
+    for c in (c for c in cases if "lay" in c):
+        b = warm_batch_b(c, 0, 4, prof.global_pages, prof.local_pages, cp=8, smap=sm)
+        for s_ in b.seqs:
+            for j, G in enumerate(s_.gpages):
+                sm.check_page(j, G)
+    if adaptive and ss == 4:
+        base = warm_cases_b(replace(prof, dspark_adaptive=False), ops, 4, [4096], plan=plan)
+        assert len([c for c in cases if c["kind"] == "specb_verify"]) == \
+            len([c for c in base if c["kind"] == "specb_verify"])
 
 
 

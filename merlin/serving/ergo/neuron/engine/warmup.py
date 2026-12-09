@@ -286,6 +286,123 @@ def _gated(smap) -> bool:
     return smap is not None and smap.sp > 1 and 0 < smap.j0 < (1 << 59)
 
 
+def cp_verify_sig(prof, ops, per_group: list) -> str | None:
+    """CP decode index shape signature for a decode/verify step's rows (9df1a96): rank (0, 0), device form, spec,
+    with row buckets. None without a CP stripe map."""
+    import io
+
+    import torch
+
+    from . import cp_attn as CA
+    from .neuron_ops import DECODE_ROWS, attn_rows, bucket
+    sm = getattr(ops, "smap", None)
+    if sm is None or int(getattr(ops, "cp", 1) or 1) <= 1:
+        return None
+    nd = max((len(x) for x in per_group), default=0)
+    if nd == 0:
+        return None
+    Bb = bucket(nd, attn_rows())
+    fixed = int((getattr(ops, "options", None) or {}).get("cp_fixed_pages", 0) or 0)
+    gpg = int(getattr(prof, "global_pages", 0) or 0) or int(getattr(sm, "P", 0) or 0) + 1
+    with contextlib.redirect_stdout(io.StringIO()):
+        ix = CA.decode_index(per_group, Bb, sm, 0, 0, gpg, True, fixed_pages=fixed, spec=True)
+
+    def shp(x):
+        if isinstance(x, torch.Tensor):
+            return tuple(x.shape)
+        if isinstance(x, dict):
+            return tuple(sorted((k, shp(v)) for k, v in x.items()))
+        if isinstance(x, (list, tuple)):
+            return tuple(shp(v) for v in x)
+        return x if isinstance(x, (int, str, bool, type(None))) else type(x).__name__
+    return repr(("cpsig", bucket(nd, DECODE_ROWS), Bb, shp({k: v for k, v in ix.items() if k != "wslot"})))
+
+
+def verify_layout_classes(groups: int, sizes: tuple, budget: int, slots: int, SS: int) -> dict:
+    """Exhaustive batched-verify step classes with one witness layout each (9df1a96): per group any verify blocks of
+    sizes S in `sizes` and plain rows within `budget` rows and `slots` sequences (superset of BatchSpecScheduler,
+    adaptive included), keyed by (decode bucket, shared-run class, has_block)."""
+    from .neuron_ops import attn_rows, bucket
+    opts = {}
+    sizes = tuple(sorted({int(x) for x in sizes if int(x) >= 2}, reverse=True))
+
+    def rec(i, rows, nseq, runs, lay):
+        if i == len(sizes):
+            for p_ in range(0, min(budget - rows, slots - nseq) + 1):
+                key = (rows + p_, runs + p_, bool(lay))
+                if key not in opts:
+                    opts[key] = lay + [1] * p_
+            return
+        S = sizes[i]
+        k = 0
+        while rows + k * S <= budget and nseq + k <= slots:
+            rec(i + 1, rows + k * S, nseq + k, runs + k * (-(-S // SS) if SS > 1 else S), lay + [S] * k)
+            k += 1
+    rec(0, 0, 0, 0, [])
+    states = {(0, 0, False): []}
+    for _ in range(groups):
+        nxt = {}
+        for (mr, tr, hb), lays in states.items():
+            for (rows, runs, blk), lay in opts.items():
+                key = (max(mr, rows), tr + runs, hb or blk)
+                if key not in nxt:
+                    nxt[key] = lays + [lay]
+        states = nxt
+    out = {}
+    for (mr, tr, hb), lays in states.items():
+        if mr == 0:
+            continue
+        Bt = groups * bucket(mr, attn_rows())
+        if not hb or SS <= 1:
+            cls = "plain"
+        elif tr <= Bt // SS:
+            cls = "a"
+        elif tr <= Bt // SS + groups * (SS - 1):
+            cls = "b"
+        else:
+            cls = "plain"
+        key = (bucket(mr, attn_rows()), cls, hb)
+        if key not in out:
+            out[key] = lays
+    return out
+
+
+def verify_guard_cases(prof, ops, groups: int, ctxs: list, have: set, sizes: tuple, n: int, drafter_part) -> list:
+    """Explicit-layout batched-verify warm-up cases for every verify_layout_classes class whose cp_verify_sig is not
+    yet in `have`, across contexts `ctxs` (below / past the gated split's gate) (9df1a96)."""
+    from merlin.serving.ergo.dspark.batch_drafter import warm_batch_b
+
+    from . import cp_attn as CA
+    from .neuron_ops import DECODE_ROWS, bucket
+    budget = int(getattr(prof, "dspark_batch_rows", 0) or 0) or int(getattr(prof, "max_decode_rows", 8) or 8)
+    slots = int(getattr(prof, "max_seqs", 8) or 8)
+    gpg = int(getattr(prof, "global_pages", 0) or 0) or int(getattr(getattr(ops, "smap", None), "P", 0) or 0) + 1
+    lpg = int(getattr(prof, "local_pages", 0) or 0) or 128
+    classes = verify_layout_classes(groups, sizes, budget, slots, int(CA.SHARED_S or 0))
+    if len(sizes) > 1:
+        one = verify_layout_classes(groups, sizes[:1], budget, slots, int(CA.SHARED_S or 0))
+        classes = {k: one.get(k, v) for k, v in classes.items()}
+    sm = getattr(ops, "smap", None)
+    out = []
+    for (Bk, cls, hb), lay in sorted(classes.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+        if not hb:
+            continue
+        rows = max(sum(lay_g) for lay_g in lay)
+        for x in ctxs:
+            c = dict(kind="specb_verify", B=bucket(rows, DECODE_ROWS), n=1, ctx=x, lay=[list(g_) for g_ in lay], dn=n)
+            b = warm_batch_b(c, 0, groups, gpg, lpg, cp=int(getattr(ops, "ns", 1) or 1), smap=sm)
+            sig = cp_verify_sig(prof, ops, [[s_ for s_ in b.seqs if s_.group == g] for g in range(groups)])
+            if sig is None or sig in have:
+                continue
+            have.add(sig)
+            R = bucket(rows, DECODE_ROWS)
+            c.update(label=f"specb_verify-lay{Bk}{cls}-r{rows}-ctx{x}", dups=[],
+                     key=repr(("dspark", "batch", n, "lay", Bk, cls) + (x,)),
+                     parts=sorted({sig, drafter_part(R)}))
+            out.append(c)
+    return out
+
+
 def past_gate_ctx(prof, ops) -> int:
     """One decode context past the gated split's gate when ERGO_WARMUP_PAST_GATE=1 (0 if off / unreachable)."""
     sm = getattr(ops, "smap", None)

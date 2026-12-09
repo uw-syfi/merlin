@@ -309,12 +309,22 @@ def test_nkiv_fallback_is_the_torch_core(monkeypatch, caplog):
         outs.append((Kp, Vp, a_out))
     for a, b in zip(*outs):
         assert torch.equal(a, b)
-    ops = types.SimpleNamespace(tq=tq, kvh=kvh, cfg=types.SimpleNamespace(head_dim=128), lp=64)
-    ln = {"B": 64, "idx": {}}
+    ops = types.SimpleNamespace(tq=tq, kvh=kvh, cfg=types.SimpleNamespace(head_dim=128), lp=64, options={})
+    big = {"B": 64, "Tq": 1, "idx": {}}  # rows x tq > 128: no `lsw`
+    NO.NeuronOps._verify_index(ops, big, [])
+    assert "lsw" not in big["idx"]
+    ok = {"B": 32, "Tq": 1, "idx": {"lsw": {"tab": None}}}
+    ahead = {"B": 16, "Tq": 1, "idx": {}}  # launch without index (e.g. ahead-verify)
+    pre = {"B": 1, "Tq": 1024, "idx": {}}  # prefill: ignored by _nkiv_log
     with caplog.at_level(logging.WARNING, logger="ergo.service"):
         for _ in range(3):
-            NO.NeuronOps._verify_index(ops, ln, [])
-    assert "lsw" not in ln["idx"]
-    assert sum("NKIV FALLBACK" in r.message for r in caplog.records) == 1
+            NO.NeuronOps._nkiv_log(ops, [big, ok, ahead, pre])
+        ops.options["attn_cur_kv"] = 1
+        NO.NeuronOps._nkiv_log(ops, [ok])
+    msgs = [r.message for r in caplog.records]
+    assert [m for m in msgs if m.startswith("NKIV ACTIVE")] == ["NKIV ACTIVE rows 32 tq 4"], msgs
+    fb = [m for m in msgs if m.startswith("NKIV FALLBACK")]
+    assert len(fb) == 3 and "rows 64" in fb[0] and "past the verify kernel's limits" in fb[0], fb
+    assert "rows 16" in fb[1] and "no shared-window index" in fb[1] and "attn_dbg / attn_cur_kv" in fb[2], fb
 
 
