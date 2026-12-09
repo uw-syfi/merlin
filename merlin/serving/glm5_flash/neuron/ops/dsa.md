@@ -1011,3 +1011,73 @@ end run through `arena_forward`; the NEFF at the 262k bucket (built and run at 8
 
 Dead ends: per-block trip counts (union sizes differ per block) hang the device (j21), so trips stay uniform; the next
 tile's gather is not prefetched behind the current tile's compute (exposed, the ~5%).
+
+
+## Long-context prefill indexer front as one NKI kernel (issue #75 part 1, opt-in `GLM_DSA_PREFILL_FRONT_NKI=1`)
+
+With the pool-union attention (above) the arena prefill's torch indexer front (`arena_scores` + `select_pools(tie=
+"lift")` + `pack_pools` on the rank's own rows, `arena_forward` / `_cp_prefill_segmented`) is the next DSA prefill
+piece without a kernel. `GLM_DSA_PREFILL_FRONT_NKI=1` (read at import; default off keeps the torch front, unchanged;
+buckets of at least `dsa.PREFILL_FRONT_LONG_MIN_C` = 32768 tokens) runs `dsa.prefill_front_long` ->
+`dsa_prefill_front_long_nki.dsa_prefill_front_long`: the own rows' scores, the exact top-512 and the bit-packed mask
+`[nr, P / 8]` in one kernel, the same bytes the mask all-gather and the attention kernel already take.
+
+- Layout. The `[nr, P]` fp32 scores do not fit in SBUF at these contexts (64 MiB at nr 256 x 262k), so each LNC2
+  program (its nr / 2 consecutive own rows) runs two phases through an HBM scratch (`private_hbm`, written once and read
+  once; DMA is never the bound).
+  - phase 1, scores: rows on partitions (128-row blocks; at nr / 2 < 128 the block's pools are split into 128 / R1
+    segments side by side on the partitions, the score matmuls placed by `tile_position`), per 1024-pool superchunk
+    8 bf16 TensorE transposes of the keys, per head two bf16 matmuls into fp32 PSUM, ScalarE `relu(x * 128^-0.5)`,
+    VectorE `s = r * w_h + s` (torch's per-element order, heads summed 0 .. 31).
+  - phase 2, selection: row r's pools [seg W, (seg + 1) W) on partition r s2 + seg (W <= 4096, one contiguous DMA per
+    group of 128 / s2 rows); `vals = min(s + 0.0, +-inf)`; `_kth_radix(bits=1)` with a fused compare + count per
+    partition (`tensor_scalar_reduce`) and the row's count from a block-diagonal ones matmul (exact: bf16 2-way split of
+    the counts); the ties at the k-th value by a free-axis scan plus a strictly triangular same-row matmul (the first
+    512 - #above ties in pool order = `_topk_exact_lift`'s set); rows with <= 512 visible pools keep every visible pool;
+    packing by a 2^(j % 8) multiply and an 8-wide sum.
+  - `aux2` [nr s2, 2] (`front_long_aux`) carries each partition's negated visibility limit and the small-row flag;
+    the pooled keys come padded to `Ppad` (`front_long_layout`; the pad pools are invisible) from `arena_pk_ctx`.
+- Numerics. The mask is `pack_pools(select_pools(s, pos, tie="lift"))` of the kernel's own fp32 scores s bit for bit
+  (simulator: 7 shapes incl. designed exact ties across the 512th, 0.0 / -0.0 ties, small / 512 / 513-visible rows,
+  scattered positions, a non-power-of-two P, an arena base > 0, nr 64 / 128 / 256; device: below). s differs from torch
+  `arena_scores` by fp32 rounding only (the q . k sum order inside TensorE): 7.8e-8 rel (CPU), 1.3e-7 rel / 2.2e-7 max
+  (device, vs CPU torch); on the test inputs 0-1 rows per case select a different set than torch's own scores would
+  (near ties), the same effect the plan-14 front had (1 of 4096 rows).
+- Tests: `tests/test_dsa_front_long_nki.py` (layout at every bucket, the simulated kernel through
+  `dsa.prefill_front_long` against the torch chain, `arena_forward` flag on vs off with random weights, with and without
+  the 2-rank row split: same masks / y where the masks agree, scores 1e-6).
+
+Device (trn2.3xlarge, one LNC2 core, `neuron-bench`, NEFF compiled LNC2, real inputs (tgz), the bucket's deepest
+chunk, p50 per call, us):
+
+| nr \ C (P) | 32k (8192) | 64k (16384) | 128k (32768) | 256k (65536) | 512k (131072) | 1M (262144) |
+|---|---|---|---|---|---|---|
+| 256 | 823 | 1603 | 3168 | 6278 | 12523 | 25023 |
+| 128 | 457 | | | 3165 | | 12556 |
+| 64 | 272 | | | 1630 | | 6408 |
+
+Linear in nr x P: ~0.38 ns per (row, pool) at nr >= 128 (0.39-0.42 at nr 64). Profile (nr 256, P 16384): phase 1 is
+TensorE / ScalarE bound (bf16 score matmuls ~1 ns per moving column, ScalarE relu ~1 ns per element), phase 2 VectorE
+bound (the 32 count passes at ~1.1 ns per element: 0.61 of the 1.6 ms); VectorE is active 99% of the call.
+
+Baseline (not measured here: torch_xla does not import on this host). Cited: the torch prefill front at C 8192, T 4096
+(j49, one LNC2 core) took 3.93 ms scores + 3.80 ms select_pools for 4096 x 2048 (row, pool) pairs = ~0.92 ns per pair;
+at long P the cumsum tie step was replaced by binary lifting (j12: kth radix 2.73 ms + scores 0.95 + lift 0.38 for only
+16 rows x 65536 pools, ~3.9 ns per pair at that row count). Extrapolating j49's 0.92 ns / pair linearly (an assumption)
+the torch front costs ~3.9 / 7.7 / 15.4 / 61.7 ms per layer at nr 256 and C 64k / 128k / 256k / 1M against
+1.6 / 3.2 / 6.3 / 25.0 ms here (~2.4x).
+
+Projection (`sim.replay`, AGENTX_UC_C32, `--cost-preset agentx`): the extrapolated saving is ~11% of the cost model's
+prefill DSA time at every bucket from 32k to 262k, i.e. `prefill_dsa_scale=0.89`: agentx-long +1.7% tok/s/chip (TTFT
+p50 -2.8%), agentx-mini +1.0%. Below the ~3% bar, and contingent on the unmeasured torch baseline; the issue's own
+estimate (front = 25-35% of `dsa_ctx_extra`) would give more (0.83: +3.0% on agentx-long).
+
+Not measured / limits: the torch front on device (needs a torch_xla host), an end-to-end prefill step, a startup
+self-test; the CP-segmented 1M path calls the same function on the all-gathered keys (CPU only). Static trip counts:
+every call scores all P pools (the torch front does too); a runtime cap at the chunk's last visible pool would halve the
+average cost over a prompt. Part 2 of the issue (approximate selection) is not built: it changes the model's numerics
+and needs the real-weight recall / margin validation this host cannot run.
+
+Dead end (device, same harness): counting on a bf16 copy of the scores is no faster (`tensor_scalar_reduce`, 32 passes
+over [128, 8192]: fp32 308 us, bf16 312 us; bf16 `tensor_scalar` + `tensor_reduce` 386 us), so a 16-bit truncated-key
+first half of the radix does not pay.

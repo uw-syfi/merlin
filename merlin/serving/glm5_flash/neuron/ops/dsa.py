@@ -1328,6 +1328,89 @@ def use_arena_union_kernel(fn):
     return prev
 
 
+# Issue #75 part 1, the fused long-context prefill indexer front (opt-in, GLM_DSA_PREFILL_FRONT_NKI=1, read at import;
+# default off = torch `arena_scores` + `select_pools(tie="lift")` + `pack_pools`, unchanged): for buckets of at least
+# PREFILL_FRONT_LONG_MIN_C tokens the prefill rows' scores, their exact top-512 and the bit-packed mask come from one
+# kernel (`dsa_prefill_front_long_nki.dsa_prefill_front_long`); the selection is `select_pools` of the kernel's own fp32
+# scores bit for bit (the scores are `arena_scores`' up to fp32 rounding). See dsa.md.
+PREFILL_FRONT_LONG = os.environ.get("GLM_DSA_PREFILL_FRONT_NKI", "0") == "1"
+PREFILL_FRONT_LONG_MIN_C = 32768  # buckets below this keep the torch front (module constant; tests lower it)
+
+
+def _make_prefill_front_long():
+    """`dsa_prefill_front_long_nki.dsa_prefill_front_long` as a `wrap_nki` caller (None without nki / the lite
+    runtime)."""
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .dsa_prefill_front_long_nki import dsa_prefill_front_long
+    except ImportError:
+        return None
+    return wrap_nki(nki.jit(dsa_prefill_front_long))
+
+
+_PREFILL_FRONT_LONG = _make_prefill_front_long() if PREFILL_FRONT_LONG else None
+_PREFILL_FRONT_LONG_OVERRIDE = None  # test hook: fn(q, wts, pkc, aux2, n_pools=, debug=) -> packed (, scores)
+
+
+def use_prefill_front_long(fn):
+    """Route the fused long prefill front to `fn` (tests: the CPU-simulated kernel); None restores the NKI kernel.
+    Returns the previous override."""
+    global _PREFILL_FRONT_LONG_OVERRIDE
+    prev, _PREFILL_FRONT_LONG_OVERRIDE = _PREFILL_FRONT_LONG_OVERRIDE, fn
+    return prev
+
+
+def front_long_ok(nr: int, C: int) -> bool:
+    """The fused long front serves nr own rows at bucket C: the flag, C >= PREFILL_FRONT_LONG_MIN_C, a kernel (or a
+    test override), and the kernel's row layout (nr / PREFILL_PROGS a multiple or a divisor of 128)."""
+    if not PREFILL_FRONT_LONG or C < PREFILL_FRONT_LONG_MIN_C:
+        return False
+    if _PREFILL_FRONT_LONG is None and _PREFILL_FRONT_LONG_OVERRIDE is None:
+        return False
+    if nr % PREFILL_PROGS:
+        return False
+    nr_p = nr // PREFILL_PROGS
+    return nr_p > 0 and (nr_p % 128 == 0 or 128 % nr_p == 0)
+
+
+def front_long_aux(pos_rows, lay: dict):
+    """pos_rows [nr] int32 -> aux2 [nr * s2, 2] fp32: per (row, phase-2 segment), row-major, (seg * W - nvis, nvis <=
+    512) with nvis = (pos + 1) // 4 (exact: integers < 2^24)."""
+    s2, W = lay["s2"], lay["W"]
+    nv = torch.div(pos_rows.to(torch.int32) + 1, KPOOL, rounding_mode="floor").to(torch.float32)
+    nv = nv.repeat_interleave(s2)
+    seg = torch.arange(s2, device=pos_rows.device, dtype=torch.float32).repeat(pos_rows.shape[0])
+    return torch.stack([seg * float(W) - nv, (nv <= TOPK_POOLS).to(torch.float32)], -1).contiguous()
+
+
+def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool = False):
+    """The fused long prefill front: q_rows [nr, 32, 128] (the rows' q_idx; rounded once to bf16 as `arena_scores`
+    does), w_rows [nr, 32] fp32, pk the bf16 pooled-key arena (or a gathered [P', 128] context at base 0), base [>= 1]
+    int32 (the request's arena base), pos_rows [nr] int32 -> (packed [nr, P / 8] bf16 = `pack_pools(select_pools(s,
+    pos, tie="lift"))` of the kernel's scores s, s [nr, P] fp32 when debug else None)."""
+    from .dsa_prefill_front_long_nki import front_long_layout
+
+    nr = q_rows.shape[0]
+    lay = front_long_layout(P, nr, PREFILL_PROGS)
+    Ppad = lay["Ppad"]
+    pkc = arena_pk_ctx(pk, base.reshape(-1)[:1], Ppad)[0].contiguous()  # [Ppad, 128] bf16 (pages past P: invisible)
+    args = (q_rows.reshape(nr, IDX_HEADS, IDX_DIM).to(torch.bfloat16).contiguous(),
+            w_rows.reshape(nr, IDX_HEADS).to(torch.float32).contiguous(), pkc, front_long_aux(pos_rows.reshape(nr), lay))
+    if _PREFILL_FRONT_LONG_OVERRIDE is not None:
+        out = _PREFILL_FRONT_LONG_OVERRIDE(*args, n_pools=P, debug=int(debug))
+    elif _PREFILL_FRONT_LONG is None:
+        raise RuntimeError("prefill_front_long needs the NKI kernel (nki / libtorch_neuronx_lite not importable)")
+    else:
+        out = _PREFILL_FRONT_LONG[PREFILL_PROGS](*args, n_pools=P, debug=int(debug))
+    packed, sc = (out[0], out[1]) if debug else (out[0] if isinstance(out, (tuple, list)) else out, None)
+    packed = packed[:, :P // 8].contiguous() if Ppad != P else packed
+    if sc is not None:
+        sc = sc[:, :P]
+    return packed, sc
+
+
 def pack_pools(mask):
     """Pool mask [..., P] (bool or 0 / 1) -> [..., P / 8] bf16 integer values 0..255, bit j of value m = pool 8 m + j
     (exact: integers < 256 in bf16). The prefill attention kernel unpacks it; 1/16 of the bf16 mask's bytes."""
@@ -1522,12 +1605,15 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         qv = q_idx.view(nr, IDX_HEADS, IDX_DIM)  # projected for the own rows only (`project(idx_rows=...)`)
         wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
         posr = pos.index_select(1, own_rows)
-        sc = arena_scores(qv, wv, pk, base.expand(nr), P, nr)  # one request: one pooled-key read for all own rows
         # the own rows' mask bit-packed into bf16 VALUES 0..255 (j15: a uint8 bitcast of gathered bf16 pairs fed to
         # the kernel failed neuronx-cc; j16: a 268 MB bf16 mask gather left the 256k bucket's NEFF unloadable),
         # gathered over the TP group (P / 8 values per row) and unpacked by the kernel per superblock, in the gathered
         # (rank, block, row) order: no [T, P] mask anywhere
-        sel_own = pack_pools(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
+        if front_long_ok(nr, C):  # issue #75: scores + exact top-512 + packing in one kernel
+            sel_own, sc = prefill_front_long(qv, wv, pk, base, posr.view(nr), P, debug)
+        else:
+            sc = arena_scores(qv, wv, pk, base.expand(nr), P, nr)  # one request: one pooled-key read for all own rows
+            sel_own = pack_pools(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
         poolsel = mask_gather(sel_own).view(T, P // 8)
         if rowsplit:  # gathered row (k, j) is chunk row j tp + k
             t_ = torch.arange(T, device=x.device, dtype=torch.int64)
@@ -1537,8 +1623,13 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
             row_tp = tp
         poolsel = poolsel.view(1, T, P // 8)
     else:
-        sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base.expand(T), P, T)
-        poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift")).view(1, T, P // 8)
+        if front_long_ok(T, C):
+            poolsel, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base,
+                                             pos.view(T), P, debug)
+            poolsel = poolsel.view(1, T, P // 8)
+        else:
+            sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base.expand(T), P, T)
+            poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift")).view(1, T, P // 8)
         row_tp = 1
     o = arena_prefill_attn(q.view(1, T, Hl, QK_DIM), w, lat, base, start, poolsel, pos, C, row_tp)
     y = lin(o.reshape(T, Hl * V_DIM), w["o"]).float().view(1, T, HIDDEN)
@@ -2066,9 +2157,13 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
         rowsplit = not split_ok(T, tp)
-        sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS).index_select(0, own_rows), pkc,
-                          zero.expand(nr), P, nr)
-        sel_own = pack_pools(select_pools(sc.view(1, nr, P), pos.index_select(1, own_rows), tie="lift").view(nr, P))
+        wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
+        posr = pos.index_select(1, own_rows)
+        if front_long_ok(nr, C):  # issue #75
+            sel_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P, debug)
+        else:
+            sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
+            sel_own = pack_pools(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
         poolsel = mask_gather(sel_own).view(T, P // 8)
         if rowsplit:
             t_ = torch.arange(T, device=dev, dtype=torch.int64)
@@ -2077,8 +2172,12 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
         else:
             row_tp = tp
     else:
-        sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
-        poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift"))
+        if front_long_ok(T, C):
+            poolsel, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero,
+                                             pos.view(T), P, debug)
+        else:
+            sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
+            poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift"))
         row_tp = 1
     nsb = C // ARENA_PAGE
     seg = cp_seg_pages(cp)  # superblocks (logical pages) per segment, whole stripes

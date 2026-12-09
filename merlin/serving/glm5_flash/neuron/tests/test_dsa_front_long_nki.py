@@ -1,0 +1,186 @@
+"""CPU tests (NKI simulator) of issue #75 part 1: the fused long-context prefill indexer front
+`dsa_prefill_front_long_nki.dsa_prefill_front_long` (opt-in `GLM_DSA_PREFILL_FRONT_NKI=1`).
+
+(a) the layout helper: Ppad >= P, the phase-1 / phase-2 partition tilings, every bucket 32k .. 1M at nr 64 / 128 / 256;
+(b) the kernel (simulated, LNC2 grid) through `dsa.prefill_front_long`: the packed mask equals
+    `pack_pools(select_pools(s, pos, tie="lift"))` of its own scores s bit for bit (designed exact ties straddling
+    the 512th score, rows with <= 512 / exactly 512 / 513 visible pools, scattered positions, a bucket whose P is not a
+    power of two, an arena base > 0, nr 64 / 128 / 256), and s equals torch `arena_scores` to fp32 rounding;
+(c) the wiring: `arena_forward` (random weights, torch attention override) with the flag on vs off: the same pool
+    selection on every row (or on all but near ties), y equal where the selections are equal, and the flag-on
+    selection exact on the kernel's own scores; the flag is default off and leaves the torch front untouched.
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("NKI_SIMULATOR", "1")
+os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
+os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+
+import pytest  # noqa: E402
+import torch  # noqa: E402
+
+from merlin.serving.glm5_flash.neuron.ops import dsa  # noqa: E402
+
+nki = pytest.importorskip("nki")
+ml_dtypes = pytest.importorskip("ml_dtypes")
+K = pytest.importorskip("merlin.serving.glm5_flash.neuron.ops.dsa_prefill_front_long_nki")
+
+
+def _np(t):
+    import numpy as np
+
+    if t.dtype == torch.bfloat16:
+        return t.contiguous().view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+    return t.contiguous().numpy() if t.dtype != torch.int32 else t.contiguous().numpy().astype(np.int32)
+
+
+def sim_front(q, wts, pkc, aux2, n_pools, debug=0):
+    """The kernel under the NKI CPU simulator on the LNC2 grid (the `use_prefill_front_long` override signature)."""
+    import numpy as np
+
+    f = nki.simulate(nki.jit(K.dsa_prefill_front_long))[dsa.PREFILL_PROGS]
+    out = f(q=_np(q), wts=_np(wts), pkc=_np(pkc), aux2=_np(aux2), n_pools=n_pools, debug=debug)
+    outs = out if isinstance(out, (tuple, list)) else (out,)
+    packed = torch.from_numpy(np.asarray(outs[0]).astype(np.float32)).to(torch.bfloat16)
+    if debug:
+        return packed, torch.from_numpy(np.asarray(outs[1], dtype=np.float32))
+    return packed
+
+
+@pytest.fixture
+def sim_kernel():
+    prev = dsa.use_prefill_front_long(sim_front)
+    yield
+    dsa.use_prefill_front_long(prev)
+
+
+# ------------------------------------------------------------------------------------------------ (a) layout
+@pytest.mark.parametrize("nr", [64, 128, 256, 512])
+@pytest.mark.parametrize("C", [32768, 65536, 131072, 135168, 229376, 262144, 524288, 1048576])
+def test_layout(nr, C):
+    P = C // 4
+    lay = K.front_long_layout(P, nr, 2)
+    assert lay["Ppad"] >= P and lay["Ppad"] == lay["s2"] * lay["W"] and lay["W"] % 64 == 0
+    assert lay["R1"] * lay["s1"] == 128 and lay["R2"] * lay["s2"] == 128
+    assert lay["nr_p"] % lay["R2"] == 0 and lay["nr_p"] % lay["R1"] == 0
+    assert lay["Ppad"] % (lay["s1"] * K.SC) == 0 and lay["W"] <= K.WMAX + 1024
+    assert lay["Ppad"] - P < max(1024 * lay["s1"], P // 4)
+
+
+# ------------------------------------------------------------------------------------------------ (b) the kernel
+def _case(nr, P, base, kind, seed):
+    g = torch.Generator().manual_seed(seed)
+    ntok = base + 4 * P + 8192  # pools past P exist in the arena (garbage, invisible)
+    pk = torch.randn(ntok // 4, 128, generator=g).to(torch.bfloat16)
+    q = (torch.randn(nr, 32, 128, generator=g) * 0.3).to(torch.bfloat16)
+    w = torch.randn(nr, 32, generator=g) * 0.2
+    start = 4 * P - nr - 1
+    pos = (start + torch.arange(nr)).to(torch.int32)
+    if kind == "ties":  # 600 equal pools (the same key) with positive weights: exact ties straddle the 512th score
+        b0 = base // 4
+        pk[b0 + 100:b0 + 700] = pk[b0 + 3]
+        w = w.abs()
+        q[:, :, :] = q[0:1]
+    if kind == "mixed":  # scattered positions: small rows, the 512 / 513 visible-pool edges, pos 0, the last one
+        pos = torch.randint(0, 4 * P, (nr,), generator=g).to(torch.int32)
+        pos[:6] = torch.tensor([0, 2046, 2047, 2051, 2052, 4 * P - 1], dtype=torch.int32)
+    if kind == "zeros":  # many exact 0.0 / -0.0 scores (relu): the k-th value is often 0 with ties
+        w[:, 1:] = 0.0
+        w[: nr // 2, 0] = -w[: nr // 2, 0].abs()
+    return q, w, pk, pos
+
+
+@pytest.mark.parametrize("nr,P,base,kind", [
+    (256, 2048, 0, "rand"), (256, 8192, 4096, "ties"), (128, 4096, 2048, "mixed"), (64, 8192, 0, "rand"),
+    (64, 4096, 6144, "zeros"), (256, 2560, 2048, "mixed"), (128, 9728, 0, "rand"),
+])
+def test_kernel_exact_on_own_scores(sim_kernel, nr, P, base, kind):
+    q, w, pk, pos = _case(nr, P, base, kind, seed=nr + P + base)
+    bs = torch.tensor([base], dtype=torch.int32)
+    packed, sc = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=True)
+    assert packed.shape == (nr, P // 8) and packed.dtype == torch.bfloat16 and sc.shape == (nr, P)
+    sel = dsa.select_pools(sc.view(1, nr, P), pos.view(1, nr), tie="lift").view(nr, P)
+    assert torch.equal(packed.float(), dsa.pack_pools(sel).float())
+    assert torch.equal(dsa.unpack_pools(packed), sel)
+    ref = dsa.arena_scores(q, w, pk, bs.expand(nr), P, nr)
+    rel = float((sc - ref).norm() / ref.norm().clamp_min(1e-30))
+    assert rel <= 1e-6, rel
+    ref_sel = dsa.select_pools(ref.view(1, nr, P), pos.view(1, nr), tie="lift").view(nr, P)
+    assert int((ref_sel != sel).any(1).sum()) <= max(1, nr // 64)  # near ties only (fp32 rounding of q . k)
+    # production call (no scores out): the same mask
+    packed2, sc2 = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=False)
+    assert sc2 is None and torch.equal(packed2.float(), packed.float())
+
+
+# ------------------------------------------------------------------------------------------------ (c) the wiring
+def _weights():
+    from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import _weights as w
+
+    return w(8, 0)
+
+
+def _ref_attn():
+    from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import _prefill_ref_kernel
+
+    return _prefill_ref_kernel
+
+
+def test_flag_default_off():
+    assert os.environ.get("GLM_DSA_PREFILL_FRONT_NKI", "0") == "1" or not dsa.PREFILL_FRONT_LONG
+    assert not dsa.front_long_ok(256, 1 << 20) or dsa.PREFILL_FRONT_LONG
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_arena_forward_flag_on_equals_torch_front(sim_kernel, monkeypatch, split):
+    w = _weights()
+    g = torch.Generator().manual_seed(17)
+    T, tp, C, start, nv, base, slot = 512, 2, 8192, 6144, 512, 2048, 1
+    ar0 = dsa.new_arena(16384, 3)
+    for k in ar0:
+        ar0[k] = (torch.randn(ar0[k].shape, generator=g) * 0.5).to(ar0[k].dtype)
+    x = (torch.randn(1, T, dsa.HIDDEN, generator=g) * 0.5).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    args = (i32([slot]), i32([base]), i32([start]), i32([nv]), C)
+    prev = dsa.use_arena_prefill_kernel(_ref_attn())
+
+    def run(on):
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", on)
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG_MIN_C", 0)
+        ar = {k: v.clone() for k, v in ar0.items()}
+        if not split:
+            return dsa.arena_forward(x, w, ar["lat"], ar["pk"], ar["rik"], ar["rig"], *args, debug=True)
+        payloads = []
+
+        def record(t):
+            payloads.append(t.clone())
+            return torch.cat([t] * tp)
+
+        for r in range(tp):
+            own = torch.tensor(dsa.split_rows(T, tp, r), dtype=torch.int32)
+            arr = {k: v.clone() for k, v in ar0.items()}
+            dsa.arena_forward(x, w, arr["lat"], arr["pk"], arr["rik"], arr["rig"], *args, own_rows=own,
+                              mask_gather=record, debug=True)
+        full = torch.cat(payloads)
+        own = torch.tensor(dsa.split_rows(T, tp, 0), dtype=torch.int32)
+        return dsa.arena_forward(x, w, ar["lat"], ar["pk"], ar["rik"], ar["rig"], *args, own_rows=own,
+                                 mask_gather=lambda t: full, debug=True)
+
+    try:
+        on, off = run(True), run(False)
+    finally:
+        dsa.use_arena_prefill_kernel(prev)
+    P = C // 4
+    sel_on, sel_off = on["poolsel"][0].bool()[:nv], off["poolsel"][0].bool()[:nv]
+    diff = (sel_on != sel_off).any(1)
+    assert int(diff.sum()) <= max(1, nv // 64), int(diff.sum())
+    same = ~diff
+    assert torch.equal(on["y"][0, :nv][same], off["y"][0, :nv][same])
+    rel = float((on["scores"] - off["scores"]).norm() / off["scores"].norm())
+    assert rel <= 1e-6, rel
+    if not split:  # the kernel's selection is select_pools of its own scores
+        pos = (start + torch.arange(T, dtype=torch.int32)).view(1, T)
+        sel = dsa.select_pools(on["scores"].view(1, T, P), pos, tie="lift")[0]
+        assert torch.equal(sel[:nv], sel_on)
