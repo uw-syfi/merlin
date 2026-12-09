@@ -968,7 +968,7 @@ head's logits can start.
 
 The scan above reads every superblock up to the chunk's last row for every 128-row block, although each row keeps only
 512 pools (2048 keys). With `GLM_DSA_PREFILL_UNION=1` (read at import; default off keeps the scan, unchanged; buckets of
-at least `dsa.PREFILL_UNION_MIN_C` = 131072 tokens, a module constant) `dsa.arena_prefill_attn` attends, per block, to the UNION
+at least `dsa.PREFILL_UNION_MIN_C` tokens, a module constant: 131072 here, 65536 since issue #74 below) `dsa.arena_prefill_attn` attends, per block, to the UNION
 of its rows' selected pools:
 
 - `dsa.arena_union_prep` (torch, static shapes, no host sync): per block the union U of the rows' selected pools plus the
@@ -1099,3 +1099,88 @@ pooled keys per 8-16 pools, score the blocks, keep the top blocks, then run the 
 a lower-precision radix: stop after 16 key bits and take the boundary bucket's ties in pool order. The radix version
 removes up to half of phase 2's count passes, but the bf16 microbenchmark above shows the per-pass cost does not drop.
 Both change the selected set and need real-weight recall / logit-margin validation before any flag.
+
+## Pool-union gather, part 2: segmented CP prefill, row-packed mask, 65k threshold (issue #74)
+
+Same opt-in flag (`GLM_DSA_PREFILL_UNION=1`, read at import). Default off every path is the scan's, unchanged (device:
+the C 131,072 scan region's output bitwise origin/main's on the same inputs).
+
+With issue #75's `GLM_DSA_PREFILL_FRONT_NKI=1` also on, chunks that take the row-packed form (`union_t_on(C)`, no
+row split) keep the torch indexer front (the fused front emits the pool-packed mask); every other chunk uses the fused
+front as before. Combining the two (the fused front emitting `pack_rows_t`'s layout) is not built.
+
+- **Segmented CP prefill (C > `CP_SEG_FROM_TOKENS`).** `_cp_prefill_segmented`'s attention is now `cp_segmented_attn`:
+  per context segment (131,072 tokens) each block's union of selected pools *inside the segment* is compacted and
+  `dsa_prefill_long_nki.dsa_prefill_attn_union_t_lse` (the union body with the LSE statistics; `_prefill` no longer
+  forbids `union and lse`) attends to it. A block whose union is empty in a segment runs one all-padding tile: its rows
+  come out keyless (max -1e30 / NaN) and get weight 0 in the log-sum-exp combine (the existing guard). A row whose open
+  pool lies in another segment gets open slot -1 (no tail keys there). Trips stay uniform within a call (the largest
+  block's count; j21); segments are separate calls.
+- **Row-packed mask (`dsa.UNION_T`, on).** PR #67's prep (`arena_union_prep`) unpacks each block's `[128, P]` mask,
+  gathers its columns into slot order and re-packs it: on device 17.1 ms per 2048-row chunk at C 65,536 (19.3 ms at
+  131,072; f955b96's fixes are folded in), more than the kernel saves at 65k. With `UNION_T` the front packs its bool
+  mask ACROSS each block's 128 rows instead (`pack_rows_t`: per (block, pool) 16 bf16 values of 8 row bits, the same
+  bytes as `pack_pools`, one TensorE matmul per block; the TP split all-gathers it as before; the small-chunk row split
+  keeps the PR #67 form). The block union is then a max over 16 values, and the kernel (`dsa_prefill_attn_union_t`)
+  gathers each tile slot's 16 values with the keys' own SWDGE vector-offset gather (`mid_t`: the slots' mask rows, pad
+  slots on an appended zero row), unpacks them to `[slot, row]` bits and transposes them on TensorE (bit-exact) into
+  the `[row, slot]` mask the scan body uses. Simulator: bitwise PR #67's union kernel (same keys, same mask, same order).
+- **Prep (`arena_union_prep_t`)**, vectorized over the blocks: block union, open-pool flags (one 2048-index
+  scatter_add), compaction, and the open pool's slot from a 33-pool window (every union / open pool of a block lies
+  below its largest nvis, which is at most its smallest + 32). `UNION_COMPACT = "nonzero"`: nkilib
+  `find_nonzero_indices` (GpSimd; the decode compaction's call form); "scatter": two-level cumsum + one int64 scatter
+  per block (the fallback without the lite runtime). Device, prep alone, C 65,536, T 2048: union + two-level cumsum
+  0.11 ms; + the 16 scatters 8.76 ms (also 8.76 ms at 131,072: the scatters are nearly all of it, independent of P);
+  with `find_nonzero_indices` 1.86 ms. The front's packing of its own 256 rows (TP 8): `pack_pools` 0.136 ms,
+  `pack_rows_t` 0.097 ms.
+- **Threshold**: `PREFILL_UNION_MIN_C` 131072 -> 65536. At 32,768 the deepest chunk gains 1.47x but a shallow chunk of
+  that bucket would not (the fixed ~1.9 ms prep against a 6-13 ms scan), so 32k keeps the scan.
+
+Device A/B (trn2.3xlarge, one LNC2 core, the production compile path `runtime.compile` + `runtime.device_bench`,
+median of 10 calls; T 2048 at the bucket's deepest chunk, start C - 2048; Hl 8 = TP 8; row_tp 1). Region = what the
+flag changes: flat (C <= 262,144) `arena_prefill_attn` (w_uk / w_uv einsums + prep + kernel); segmented
+`cp_segmented_attn` (per segment prep + LSE kernel, then the combine; the per-segment latent all-gather is the same in
+both arms and not in the region). Inputs: the packed mask as the front leaves it. Selections are synthetic, matched to
+the real-weight statistics of the previous section (per block a hot set uniform over the visible pools; each row keeps
+its last 64 pools, 8 private ones and the rest of its 512 from the hot set; union / visible sized to that table, x1.25
+to match its largest-block tile counts; past 128k, where there is no real data, the union grows at the 32k-128k slope,
++0.0625 pool per visible pool). Parity: rows 0 and 127 of every block against an fp32 reference over the whole
+context; every result bitwise repeatable (two calls).
+
+| bucket C | path | tiles / block (per segment) | scan | union, PR #67 prep | union, row-packed | gain | rel vs fp32 scan / union |
+|---|---|---|---|---|---|---|---|
+| 32,768 | flat | 8 | 12.81 ms | | 8.71 ms | 1.47x | 2.92e-3 / 2.92e-3 |
+| 65,536 | flat | 9 | 25.19 ms | 22.50 ms | 9.79 ms | 2.57x | 2.90e-3 / 2.91e-3 |
+| 131,072 | flat | 12 | 50.20 ms | 29.29 ms | 12.73 ms | 3.94x | 2.92e-3 / 2.92e-3 |
+| 262,144 | flat | 17 | 101.03 ms | | 17.85 ms | 5.66x | 2.89e-3 / 2.90e-3 |
+| 393,216 | segmented, 3 | 8 / 8 / 8 | 153.19 ms | | 30.11 ms | 5.09x | 1.57e-3 / 1.58e-3 |
+| 524,288 | segmented, 4 | 7 / 7 / 7 / 7 | 204.73 ms | | 36.51 ms | 5.61x | 1.52e-3 / 1.53e-3 |
+| 1,048,576 | segmented, 8 | 6 x 8 | 409.61 ms | | 66.85 ms | 6.13x | 1.42e-3 / 1.44e-3 |
+| 131,072, union x2.5 | flat | 24 | 50.20 ms | | 22.92 ms | 2.19x | - / 2.90e-3 |
+| 524,288, union x2.5 | segmented, 4 | 13 x 4 | 204.29 ms | | 57.04 ms | 3.58x | 1.52e-3 / 1.52e-3 |
+
+(x2.5: twice the calibrated union, the sensitivity bound for the extrapolated long-context union.) Prep alone
+(row-packed, nonzero): 1.86 ms at 65,536, 2.22 ms at 131,072 (per segment in the segmented path).
+
+Kernels alone at C 65,536 (prep outputs precomputed): scan 25.19 ms, row-packed union 7.81 ms (9 tiles: 0.87 ms per
+tile against the scan's 0.79 ms per superblock).
+
+16-chip projection (`sim.replay`, AGENTX_UC_C32, `agentx-sticky`, seed 42; `prefill_dsa`'s context term
+`dsa_ctx_extra` scaled per bucket by the measured union / scan ratio above, nearest measured bucket at or below, 196,608
+-> the 131,072 ratio; pos 1.0 = every chunk gets its bucket's deepest-chunk ratio, pos 0.5 = half that gain, for the
+shallower chunks of a bucket). Baseline = the flag off (scan everywhere):
+
+| candidate | tok/s/chip | TTFT p50 | interactivity |
+|---|---|---|---|
+| flag off (scan) | 2698.3 | 21.61 s | 10.06 tok/s/u |
+| PR #67 as merged (131k-262k, its prep: ratio 0.583), pos 1.0 | 2984.7 (+10.6%) | 18.30 s | 11.42 |
+| this change (>= 65k, flat and segmented), pos 0.5 | 3136.4 (+16.2%) | 18.49 s | 11.55 |
+| this change, pos 1.0 | 3764.4 (+39.5%) | 14.88 s | 13.71 |
+
+(Steps re-priced, pos 1.0: 770 at 65,536, 1716 at 131,072, 1881 at 196,608, 3399 at 262,144, 4875 at 393,216. The
+model's DSA term also holds the indexer front, which the union does not shorten, so pos 1.0 is an upper bound.)
+
+Not measured / limits: real selections past 131,072 tokens (the union growth there is extrapolated; the x2.5 row bounds
+it); deeper layers; row_tp > 1 and the CP all-gathers on device (CPU emulation only: `test_dsa_cp`); an engine run end
+to end. Not tried: compacting the union across segments into one call (the issue's bonus item); the segments' latent
+all-gathers are unchanged by this work.

@@ -88,6 +88,30 @@ def dsa_prefill_attn_union(q_lat, lat_sb, sel, aux, trips, ids_t, n_sb, row_tp=1
     return _prefill(q_lat, lat_sb, sel, aux, trips, None, n_sb, row_tp, lse=False, ids_t=ids_t)
 
 
+def dsa_prefill_attn_union_lse(q_lat, lat_sb, sel, aux, trips, ids_t, n_sb, row_tp=1):
+    """The pool-union form with softmax statistics (issue #74: the segmented CP prefill past 262,144 tokens, one context
+    segment per call): `dsa_prefill_attn_union`'s inputs (the segment's union tiles, `dsa.arena_union_prep` on the
+    segment's pools) and `dsa_prefill_attn_arena_lse`'s outputs -> (o_lat [T, Hl, 512] bf16, stats [T, 2, Hl] fp32). A
+    row without a kept key in the segment (an empty block union: one all-padding tile) has max -1e30 / NaN, which the
+    caller drops (weight 0), as for the scan."""
+    return _prefill(q_lat, lat_sb, sel, aux, trips, None, n_sb, row_tp, lse=True, ids_t=ids_t)
+
+
+def dsa_prefill_attn_union_t(q_lat, lat_sb, sel_t, aux, trips, ids_t, mid_t, n_sb, row_tp=1):
+    """Issue #74, the pool-union form reading the row-packed transposed mask (no per-row slot-order mask from the
+    prep): `sel_t` [R, 16] bf16, row `g * P + pool` = the 128 rows of mask block g for that pool, value m bit j = row
+    8 m + j (`dsa.pack_rows_t`; R >= nblk * P + 1, a zero row for the pad slots); `mid_t` [nblk * UT, 512] int32 the
+    tile slots' rows of sel_t in `ids_t`'s layout (pad slots: the zero row). Per tile the kernel gathers the slots' 16
+    values with the same SWDGE vector-offset gathers as the keys, unpacks them to [slot, row] bits and transposes them
+    (TensorE, bit-exact) to the [row, slot] mask the scan body uses. See `dsa.arena_union_prep_t`."""
+    return _prefill(q_lat, lat_sb, sel_t, aux, trips, None, n_sb, row_tp, lse=False, ids_t=ids_t, mid_t=mid_t)
+
+
+def dsa_prefill_attn_union_t_lse(q_lat, lat_sb, sel_t, aux, trips, ids_t, mid_t, n_sb, row_tp=1):
+    """`dsa_prefill_attn_union_t` with the softmax statistics (the segmented CP prefill: one segment per call)."""
+    return _prefill(q_lat, lat_sb, sel_t, aux, trips, None, n_sb, row_tp, lse=True, ids_t=ids_t, mid_t=mid_t)
+
+
 def dsa_prefill_attn_arena_lse(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp=1):
     """AgentX stage 3a (impl rev s3a.1, the segmented CP prefill: one context segment per call): the same attention
     over the superblocks given, plus each (row, head)'s softmax statistics -> (o_lat [T, Hl, 512] bf16 normalised over
@@ -96,17 +120,20 @@ def dsa_prefill_attn_arena_lse(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp
     return _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse=True)
 
 
-def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None):
+def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None, mid_t=None):
     T, Hl, Rq = q_lat.shape
     NSBA, W = lat_sb.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
     kernel_assert(Rq == R and W == SB * R, f"dsa_prefill_attn_arena needs q_lat [T, Hl, {R}] and lat_sb [N, {SB * R}]: "
                                           f"{tuple(q_lat.shape)}, {tuple(lat_sb.shape)}")
-    W_SEL = sel.shape[1]
+    selt = mid_t is not None  # the row-packed transposed mask, gathered per tile
+    W_SEL = SB_POOLS // 8 if selt else sel.shape[1]
     packed = W_SEL == SB_POOLS // 8
     union = ids_t is not None
-    kernel_assert(T % PMAX == 0 and sel.shape[0] == T * n_sb and W_SEL in (SB_POOLS, SB_POOLS // 8)
+    kernel_assert(not selt or (union and sel.shape[1] == PMAX // 8 and tuple(mid_t.shape) == tuple(ids_t.shape)),
+                  f"sel_t [R, {PMAX // 8}], mid_t as ids_t: {tuple(sel.shape)}")
+    kernel_assert(T % PMAX == 0 and (selt or sel.shape[0] == T * n_sb) and W_SEL in (SB_POOLS, SB_POOLS // 8)
                   and tuple(aux.shape) == (T, 4),
                   f"dsa_prefill_attn_arena: T % {PMAX} == 0, sel [T * n_sb, {SB_POOLS} or {SB_POOLS // 8}], aux "
                   f"[T, 4]: T={T}, sel {tuple(sel.shape)}, aux {tuple(aux.shape)}, n_sb={n_sb}")
@@ -115,7 +142,7 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None)
     kernel_assert(tuple(trips.shape) == (nblk, 1) and (union or tuple(sb0.shape) == (1, 1)),
                   f"trips [{nblk}, 1], sb0 [1, 1]: {tuple(trips.shape)}")
     if union:
-        kernel_assert(tuple(ids_t.shape) == (nblk * n_sb, SB_POOLS) and not lse,
+        kernel_assert(tuple(ids_t.shape) == (nblk * n_sb, SB_POOLS),
                       f"ids_t [{nblk * n_sb}, {SB_POOLS}]: {tuple(ids_t.shape)}")
         lat_rows = lat_sb.reshape((NSBA * SB_POOLS, 4 * R))  # the arena as pool rows (4 KiB: 4 tokens)
     f32, bf16, i32 = nl.float32, q_lat.dtype, nl.int32
@@ -190,9 +217,20 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None)
             else:
                 l_sb = nl.ndarray((PMAX, NSUB, R), dtype=bf16, buffer=nl.sbuf)  # keys [key % 128, key // 128, r]
                 idx_sb = vi = None
+            if selt:  # [slot % 128, group, value]: the slots' row bits as gathered, unpacked to [slot, group, row]
+                midx_sb = nl.ndarray((PMAX, 4), dtype=i32, buffer=nl.sbuf)
+                mvi = [nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf) for _ in range(4)]
+                mrd = nl.ndarray((PMAX, 4, PMAX // 8), dtype=sel.dtype, buffer=nl.sbuf)
+                bitT = nl.ndarray((PMAX, 4, PMAX), dtype=bf16, buffer=nl.sbuf)
+            else:
+                midx_sb = mvi = mrd = bitT = None
             lT_sb = nl.ndarray((PMAX, NCH, SB), dtype=bf16, buffer=nl.sbuf)  # keys^T [r % 128, r // 128, key]
             s_rd = nl.ndarray((PMAX, W_SEL), dtype=sel.dtype, buffer=nl.sbuf)  # the superblock's mask rows as read
-            if packed:  # unpacked here: s_sb[p, 8 m + j] = (value m >> j) & 1
+            if selt:
+                s_int = nl.ndarray((PMAX, W_SEL), dtype=i32, buffer=nl.sbuf)
+                s_bit = nl.ndarray((PMAX, W_SEL), dtype=i32, buffer=nl.sbuf)
+                s_sb = nl.ndarray((PMAX, SB_POOLS), dtype=f32, buffer=nl.sbuf)
+            elif packed:  # unpacked here: s_sb[p, 8 m + j] = (value m >> j) & 1
                 s_int = nl.ndarray((PMAX, W_SEL), dtype=i32, buffer=nl.sbuf)
                 s_bit = nl.ndarray((PMAX, W_SEL), dtype=i32, buffer=nl.sbuf)
                 s_sb = nl.ndarray((PMAX, SB_POOLS), dtype=f32, buffer=nl.sbuf)
@@ -216,7 +254,8 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None)
                      opc=opc, code=code, keep=keep, b_sb=b_sb, S_=S_,
                      mx_=mx_, negm_=negm_, P_sb_=P_sb_, rs_=rs_, corr_=corr_, PT_=PT_,
                      acc=acc, m_run=m_run, l_run=l_run,
-                     nvr=nvr, sbc=sbc, sc=sc, qT=qT, idx_sb=idx_sb, vi=vi):
+                     nvr=nvr, sbc=sbc, sc=sc, qT=qT, idx_sb=idx_sb, vi=vi, midx_sb=midx_sb, mvi=mvi, mrd=mrd,
+                     bitT=bitT):
                 # ---- the superblock's keys (arena, counter sbc) and the rows' pool mask (counter sc)
                 if union:  # the tile's slot ids (one HWDGE row read), then 4 gathers of 128 pool rows (software DGE)
                     nisa.dma_copy(dst=idx_sb, src=ids_t.ap(pattern=[[4, PMAX], [1, 4]], offset=0, scalar_offset=sbc,
@@ -230,10 +269,30 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None)
                     nisa.dma_copy(dst=l_sb, src=lat_sb.ap(pattern=[[R, PMAX], [PMAX * R, NSUB], [1, R]], offset=0,
                                                           scalar_offset=sbc, indirect_dim=0),
                                   dge_mode=hw, engine=nisa.engine.sync)
-                nisa.dma_copy(dst=s_rd, src=sel.ap(pattern=[[n_sb * W_SEL, PMAX], [1, W_SEL]],
-                                                   offset=m0 * n_sb * W_SEL, scalar_offset=sc, indirect_dim=0),
-                              dge_mode=hw, engine=nisa.engine.scalar)
-                if packed:  # bit j of value m -> pool 8 m + j (integer ops on int32 tiles; values < 256: exact)
+                if selt:  # the slots' mask rows (same gather form as the keys), bit j of value m -> row 8 m + j
+                    nisa.dma_copy(dst=midx_sb, src=mid_t.ap(pattern=[[4, PMAX], [1, 4]], offset=0, scalar_offset=sbc,
+                                                            indirect_dim=0),
+                                  dge_mode=hw, engine=nisa.engine.scalar)
+                    for g in range(4):
+                        nisa.tensor_copy(dst=mvi[g], src=midx_sb[:, g:g + 1], engine=vec)
+                        nisa.dma_copy(dst=mrd[:, g, :], src=sel.ap(pattern=[[PMAX // 8, PMAX], [1, PMAX // 8]],
+                                                                   offset=0, vector_offset=mvi[g], indirect_dim=0))
+                    nisa.tensor_copy(dst=s_int, src=mrd.reshape((PMAX, W_SEL)), engine=vec)
+                    bv = bitT.reshape((PMAX, W_SEL, 8))
+                    for j in range(8):
+                        nisa.tensor_scalar(dst=s_bit, data=s_int, op0=nl.right_shift, operand0=j, op1=nl.bitwise_and,
+                                           operand1=1, engine=vec)
+                        nisa.tensor_copy(dst=bv[:, :, j], src=s_bit, engine=vec)
+                    pm = nl.ndarray((PMAX, 4 * PMAX), dtype=bf16, buffer=nl.psum)  # [row, slot]: slot = 128 g + p
+                    for g in range(4):
+                        nisa.nc_transpose(dst=pm[:, g * PMAX:(g + 1) * PMAX], data=bitT[:, g, :],
+                                          engine=nisa.engine.tensor)
+                    nisa.tensor_copy(dst=s_sb, src=pm, engine=act)
+                else:
+                    nisa.dma_copy(dst=s_rd, src=sel.ap(pattern=[[n_sb * W_SEL, PMAX], [1, W_SEL]],
+                                                       offset=m0 * n_sb * W_SEL, scalar_offset=sc, indirect_dim=0),
+                                  dge_mode=hw, engine=nisa.engine.scalar)
+                if packed and not selt:  # bit j of value m -> pool 8 m + j (integer ops on int32 tiles; values < 256: exact)
                     nisa.tensor_copy(dst=s_int, src=s_rd, engine=vec)
                     sv = s_sb.reshape((PMAX, W_SEL, 8))
                     for j in range(8):

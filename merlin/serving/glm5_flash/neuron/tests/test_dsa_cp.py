@@ -365,6 +365,67 @@ def test_cp_prefill_segmented_equals_replicated(overrides):
             assert torch.equal(ar_c[k][page:], _stripe(ar_r[k], W, page)[r][page:]), (r, k)
 
 
+def _union_t_ref_kernel(q_lat, lat_sb, sel_p, aux, trips, ids_t, mid_t, n_sb, row_tp=1, lse=True):
+    """`dsa_prefill_attn_union_t(_lse)`'s semantics in fp32: per 128-row block the tiles' slots (pool rows ids_t, mask
+    rows mid_t of the row-packed mask), the open-tail keys of the row's open slot, up to trips[b] tiles."""
+    T, Hl, R = q_lat.shape
+    nblk, UT = T // 128, n_sb
+    rows = lat_sb.reshape(-1, 4 * R).float()
+    o = torch.zeros(T, Hl, R)
+    st = torch.zeros(T, 2, Hl)
+    for b in range(nblk):
+        g = (b % row_tp) * (nblk // row_tp) + b // row_tp
+        ids = ids_t.view(nblk, UT, 128, 4)[g].permute(0, 2, 1).reshape(-1).long()
+        mid = mid_t.view(nblk, UT, 128, 4)[g].permute(0, 2, 1).reshape(-1).long()
+        v = sel_p[mid].to(torch.int32)  # [S, 16]
+        bits = torch.stack([(v >> j) & 1 for j in range(8)], -1).reshape(-1, 128).t() > 0  # [128 rows, S]
+        S = ids.shape[0]
+        rr = slice(b * 128, (b + 1) * 128)
+        slot = torch.arange(S)
+        tail = (slot[None, :] == aux[rr, 0].long()[:, None])[:, :, None] & \
+            (torch.arange(4)[None, None, :] < aux[rr, 1].long()[:, None, None])
+        keep = (bits[:, :, None] | tail) & (slot < int(trips[b, 0]) * 512)[None, :, None]
+        keys = rows[ids].view(S * 4, R)
+        lg = torch.einsum("thr,sr->ths", q_lat[rr].float(), keys).masked_fill(~keep.reshape(128, 1, S * 4),
+                                                                              float("-inf"))
+        has = keep.reshape(128, -1).any(1)
+        mx = torch.where(has[:, None], lg.max(-1).values, torch.full((128, Hl), -1e30))
+        e = torch.exp(lg - mx[..., None]).nan_to_num(0.0)
+        den = torch.where(has[:, None], e.sum(-1), torch.ones(128, Hl))
+        o[rr] = torch.einsum("ths,sr->thr", e, keys) / den[..., None]
+        st[rr] = torch.stack([mx, den], 1)
+    o = o.to(q_lat.dtype)
+    return (o, st) if lse else o
+
+
+def test_cp_prefill_segmented_union_t_equals_scan(overrides, monkeypatch):
+    """Issue #74: the segmented CP prefill (8 emulated ranks, the TP-split front) with GLM_DSA_PREFILL_UNION's
+    row-packed form (`pack_rows_t` all-gathered, per segment `arena_union_prep_t` + the union LSE kernel's fp32
+    semantics) equals the scan form on every rank: the same mask (debug unpack), y within 1e-2 (rel), deterministic."""
+    prev = dsa.use_arena_prefill_lse_kernel(_prefill_lse_ref_kernel)
+    seg0 = (dsa.CP_SEG_FROM_TOKENS, dsa.CP_SEG_TOKENS)
+    dsa.CP_SEG_FROM_TOKENS, dsa.CP_SEG_TOKENS = 32768, 16384
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    try:
+        c = _case("prefill")
+        scan = _striped(c)
+        prev_u = dsa.use_arena_union_t_kernel(_union_t_ref_kernel)
+        try:
+            uni = _striped(c)
+            uni2 = _striped(c)
+        finally:
+            dsa.use_arena_union_t_kernel(prev_u)
+    finally:
+        dsa.CP_SEG_FROM_TOKENS, dsa.CP_SEG_TOKENS = seg0
+        dsa.use_arena_prefill_lse_kernel(prev)
+    for r in range(W):
+        (o_s, _), (o_u, _) = scan[r], uni[r]
+        assert torch.equal(o_u["poolsel"], o_s["poolsel"]), r
+        e = _rel(o_u["y"], o_s["y"])
+        assert e <= 1e-2, (r, e)
+        assert torch.equal(o_u["y"], uni2[r][0]["y"]), r
+
+
 # ------------------------------------------------------------------------------------------------ (c) the kernel
 def _has_nki():
     try:

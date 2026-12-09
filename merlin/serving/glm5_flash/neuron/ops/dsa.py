@@ -1298,11 +1298,14 @@ def use_arena_prefill_kernel(fn):
 
 
 # Issue #16, the pool-union form (opt-in, GLM_DSA_PREFILL_UNION=1, read at import; default off = the superblock scan
-# above, unchanged): for buckets of at least PREFILL_UNION_MIN_C (131072) tokens each 128-row block
+# above, unchanged): for buckets of at least PREFILL_UNION_MIN_C (65536) tokens each 128-row block
 # attends only to the UNION of its rows' selected 4-key pools (`arena_union_prep`), gathered into 512-pool tiles, so a
-# block runs `ceil(|union| / 512)` tiles instead of the bucket's C / ARENA_PAGE superblocks. See dsa.md.
+# block runs `ceil(|union| / 512)` tiles instead of the bucket's C / ARENA_PAGE superblocks. Issue #74: the same flag
+# covers the segmented CP prefill past CP_SEG_FROM_TOKENS (`cp_segmented_attn`, one union per context segment) and,
+# with UNION_T, the row-packed mask whose prep is one vectorized pass (`arena_union_prep_t`). See dsa.md.
 PREFILL_UNION = os.environ.get("GLM_DSA_PREFILL_UNION", "0") == "1"
-PREFILL_UNION_MIN_C = 131072  # buckets below this keep the scan (module constant; tests lower it)
+PREFILL_UNION_MIN_C = 65536  # buckets below this keep the scan (issue #74: 131072 -> 65536 on the device A/B; tests
+#   lower it)
 
 
 def _make_arena_union_kernel():
@@ -1454,6 +1457,22 @@ def arena_prefill_trips(start, T: int, C: int, base, ntok: int):
     return torch.clamp(torch.minimum(tr, room), 1, nsb).to(torch.int32).view(T // 128, 1)
 
 
+def _cumsum_2level(x, L: int = 256):
+    """Inclusive cumsum of a 1-D int32 vector (length a multiple of L) as two short cumsums: the full-length cumsum
+    lowers quadratically on device (PR #67 follow-up f955b96: 29 ms per 32768 pools at C = 131072 vs 0.3 ms)."""
+    w = x.view(-1, L).cumsum(1)
+    tot = w[:, -1]
+    return (w + (tot.cumsum(0) - tot)[:, None]).reshape(-1)
+
+
+def _unpack_u8(packed):
+    """`unpack_pools` as 0 / 1 uint8 in one broadcast shift (f955b96: the int32 stack form was 28 of the prep's 47 ms
+    per 2048-row chunk at C = 131072 on device). int32 bit ops: a uint8 `& 1` fails ISA validation once fused."""
+    sh = torch.arange(8, device=packed.device, dtype=torch.int32)
+    bits = ((packed.to(torch.int32)[..., None] >> sh) & 1).to(torch.uint8)
+    return bits.reshape(*packed.shape[:-1], packed.shape[-1] * 8)
+
+
 def arena_union_prep(poolsel, pos, base, C: int, row_tp: int = 1):
     """The pool-union representation of a chunk's selection (static shapes, no host sync). poolsel [T, P] bool or packed
     [T, P / 8] (`pack_pools`), rows in the kernel's mask order (`row_tp`: the TP split's gathered blocks); pos [T] int32
@@ -1482,21 +1501,26 @@ def arena_union_prep(poolsel, pos, base, C: int, row_tp: int = 1):
     ids_l, mc_l, kslot_l, cnt_l, ucnt_l = [], [], [], [], []
     for g in range(nblk):
         rows = poolsel[g * 128:(g + 1) * 128]
-        sb = unpack_pools(rows) if packed else rows.to(torch.bool)  # [128, P]
+        sb = _unpack_u8(rows) if packed else rows.to(torch.uint8)  # [128, P] 0 / 1
         pos_g = pos[bof[g] * 128:(bof[g] + 1) * 128]
         nvis = torch.div(pos_g + 1, KPOOL, rounding_mode="floor")
         cnt = pos_g + 1 - KPOOL * nvis
-        oi = nvis.clamp(max=P - 1)
-        opened = ((cnt > 0) & (nvis < P)).to(torch.int32)
-        u = sb.any(0) | (torch.zeros(P, dtype=torch.int32, device=dev).scatter_add_(0, oi, opened) > 0)
-        cs = u.to(torch.int32).cumsum(0)
-        dest = torch.where(u, (cs - 1).to(torch.int64), torch.full_like(iota, UMAX))  # unselected: the dump slot
-        ids = torch.zeros(UMAX + 1, dtype=torch.int64, device=dev).scatter_(0, dest, iota)[:UMAX]
+        oi = nvis.clamp(0, P - 1)
+        # the open pool is in range unless the rows lie past (or, segmented, before) these pools
+        op = (cnt > 0) & (nvis >= 0) & (nvis < P)
+        u = (sb.amax(0) > 0) | (torch.zeros(P, dtype=torch.int32, device=dev).scatter_add_(0, oi, op.to(torch.int32))
+                                > 0)
+        cs = _cumsum_2level(u.to(torch.int32)) if P % 256 == 0 else u.to(torch.int32).cumsum(0)
+        # unselected pools: a private dump slot each (f955b96: duplicate scatter indices serialize on device)
+        dest = torch.where(u, (cs - 1).to(torch.int64), UMAX + iota)
+        ids = torch.zeros(UMAX + P, dtype=torch.int64, device=dev).scatter_(0, dest, iota)[:UMAX]
         valid = slots < cs[-1]
-        mc_l.append(pack_pools(sb[:, ids] & valid[None, :]).reshape(128 * UT, ARENA_PAGE // KPOOL // 8))
+        # the rows' bits in slot order: a row gather of the transposed mask (f955b96: the column gather is slow)
+        sbs = sb.t().contiguous().index_select(0, ids).t().contiguous().bool() & valid[None, :]
+        mc_l.append(pack_pools(sbs).reshape(128 * UT, ARENA_PAGE // KPOOL // 8))
         ids_l.append((ids + torch.div(base[0], KPOOL, rounding_mode="floor")).to(torch.int32)
                      .view(UT, 4, 128).permute(0, 2, 1).reshape(UT, 512))
-        kslot_l.append(cs[oi] - 1)
+        kslot_l.append(torch.where(op, cs[oi] - 1, torch.full_like(cs[oi], -1)))  # -1: no open pool here
         cnt_l.append(cnt)
         ucnt_l.append(cs[-1])
     ids_t = torch.cat(ids_l)
@@ -1510,7 +1534,175 @@ def arena_union_prep(poolsel, pos, base, C: int, row_tp: int = 1):
     return ids_t.contiguous(), mc.contiguous(), aux, tiles.expand(nblk).reshape(nblk, 1).contiguous()
 
 
-def arena_prefill_attn(q, w, lat, base, start, poolsel, pos, C: int, row_tp: int = 1):
+# Issue #74: the row-packed transposed mask. The prep above unpacks every block's [128, P] mask, gathers its columns
+# into the union's slot order and re-packs them (f955b96: ~23 ms per 2048-row chunk at C = 131072 on device, more
+# than the kernel saves at 65k). With the selection packed ACROSS a block's 128 rows instead (`pack_rows_t`: per block
+# and pool 16 values of 8 row bits, the same bytes as `pack_pools`, built by the front from its bool mask and
+# all-gathered as before) the block union is a max over 16 values, and the kernel gathers each tile slot's 16 values
+# itself (the keys' gather form) and transposes them to the [row, slot] mask: the prep is one vectorized cumsum +
+# scatter over [nblk, P] (`arena_union_prep_t`), no [128, P] tensor. UNION_T: use it wherever the front's rows are
+# whole 128-row blocks (every split but the small-chunk row split, which keeps `arena_union_prep`).
+UNION_T = True
+
+
+def pack_rows_t(sel):
+    """Pool mask [N, P] (bool / 0 / 1, N a multiple of 128) -> [N / 128 * P, 16] bf16: row g * P + p holds the 128 rows
+    of block g for pool p, value m bit j = row 8 m + j (integers < 256: exact in bf16)."""
+    N, P = sel.shape
+    # one matmul per block, sel^T [P, 128] x W [128, 16] (W[r, m] = 2^(r % 8) if r // 8 == m): the row packing and the
+    # transpose on TensorE (exact: 0 / 1 x powers of two, sums < 256)
+    r = torch.arange(128, device=sel.device)
+    W = torch.where(r[:, None] // 8 == torch.arange(16, device=sel.device)[None, :],
+                    (2.0 ** (r % 8).float())[:, None], torch.zeros(1, device=sel.device)).to(torch.bfloat16)
+    v = torch.einsum("brp,rm->bpm", sel.to(torch.bfloat16).view(N // 128, 128, P), W)
+    return v.reshape(N // 128 * P, 16).to(torch.bfloat16)
+
+
+def unpack_rows_t(st, P: int):
+    """Inverse of `pack_rows_t` -> [N, P] bool (tests / debug)."""
+    nb = st.shape[0] // P
+    v = st[:nb * P].to(torch.int32).view(nb, P, 16)
+    bits = torch.stack([(v >> j) & 1 for j in range(8)], -1)  # [nb, P, 16, 8]
+    return (bits.permute(0, 2, 3, 1).reshape(nb * 128, P) > 0)
+
+
+def arena_union_prep_t(sel_t, pos, base, C: int, row_tp: int = 1):
+    """`arena_union_prep` for the row-packed transposed mask, vectorized over the blocks (no per-block loop, no
+    [128, P] tensor). sel_t [nblk * P, 16] (`pack_rows_t`, mask block order); pos [T] int32 (chunk order, may lie
+    before / past these pools: a segment); base [1] int32. Returns
+      sel_t [nblk * P + 1, 16]: the mask plus a zero row (the pad slots' row),
+      ids_t [nblk UT, 512] int32: the union's arena pool rows (`arena_union_prep`'s layout, pad slots pool 0),
+      mid_t [nblk UT, 512] int32: the same slots' rows of sel_t (pad slots: the zero row),
+      aux [T, 4] fp32 (chunk order): the open pool's slot (-1: not in these pools), the open key count, 0, 0,
+      trips [nblk, 1] int32: the largest block's tile count (uniform)."""
+    T = pos.shape[0]
+    P = C // KPOOL
+    UT = C // ARENA_PAGE
+    UMAX = UT * (ARENA_PAGE // KPOOL)
+    nblk = T // 128
+    dev = sel_t.device
+    gof = [(b % row_tp) * (nblk // row_tp) + b // row_tp for b in range(nblk)]  # chunk block -> mask block
+    bof = [0] * nblk
+    for b, g in enumerate(gof):
+        bof[g] = b
+    m = sel_t.view(nblk, P, 16)
+    pos = pos.to(torch.int64)
+    posm = pos.view(nblk, 128)[torch.tensor(bof, device=dev)]  # mask block g's rows' positions
+    nvis = torch.div(posm + 1, KPOOL, rounding_mode="floor")
+    cnt = posm + 1 - KPOOL * nvis
+    op = (cnt > 0) & (nvis >= 0) & (nvis < P)
+    goff = (torch.arange(nblk, device=dev) * P)[:, None]
+    oi = nvis.clamp(0, P - 1) + goff  # [nblk, 128] flat
+    opened = torch.zeros(nblk * P, dtype=torch.int32, device=dev).scatter_add_(0, oi.reshape(-1),
+                                                                                op.to(torch.int32).reshape(-1))
+    u = (m.amax(-1) > 0) | (opened.view(nblk, P) > 0)  # [nblk, P]
+    if UNION_COMPACT == "nonzero" and (_NONZERO is not None or _COMPACT_OVERRIDE is not None):
+        ids, ucnt = _union_nonzero(u)
+    else:
+        ui = u.to(torch.int32)
+        if P % 256 == 0:  # two-level cumsum (f955b96: a full-length cumsum lowers quadratically)
+            w_ = ui.view(nblk, P // 256, 256).cumsum(2)
+            tot = w_[:, :, -1]
+            cs = (w_ + (tot.cumsum(1) - tot)[:, :, None]).view(nblk, P)
+        else:
+            cs = ui.cumsum(1)
+        iota = torch.arange(P, device=dev)
+        dest = torch.where(u, (cs - 1).to(torch.int64), UMAX + iota[None, :])  # unselected: private dump slots
+        # one scatter per block (a single [nblk * 2P] scatter overflows SBUF in neuronx-cc at C = 65536: NCC_INLA001)
+        ids = torch.stack([torch.zeros(UMAX + P, dtype=torch.int64, device=dev).scatter_(0, dest[g], iota)[:UMAX]
+                           for g in range(nblk)])
+        ucnt = cs[:, -1]
+    valid = torch.arange(UMAX, device=dev)[None, :] < ucnt[:, None]
+    mid = torch.where(valid, ids + goff, torch.full_like(ids, nblk * P))
+
+    def tiles(x):
+        return x.to(torch.int32).view(nblk, UT, 4, 128).permute(0, 1, 3, 2).reshape(nblk * UT, 512).contiguous()
+
+    ids_t = tiles(ids + torch.div(base[0], KPOOL, rounding_mode="floor"))
+    # the open pool's slot = ucnt - (union pools >= it): every union pool and open pool of a block lies below the
+    # block's largest nvis <= its smallest nvis + 32 (128 rows, 4 keys per pool), so a 33-pool window counts them
+    lo = nvis.min(1).values  # [nblk]
+    wp = lo[:, None] + torch.arange(33, device=dev)[None, :]  # [nblk, 33] window pools
+    inw = (wp >= 0) & (wp < P)
+    uw = u.reshape(-1)[(wp.clamp(0, P - 1) + goff).reshape(-1)].view(nblk, 33) & inw
+    above = ((wp[:, None, :] >= nvis[:, :, None]) & uw[:, None, :]).sum(-1)  # [nblk, 128]
+    kslot = torch.where(op, ucnt.to(torch.int64)[:, None] - above, torch.full_like(posm, -1))
+    kslot = kslot[torch.tensor(gof, device=dev)].reshape(T)  # chunk order
+    cntc = (pos + 1 - KPOOL * torch.div(pos + 1, KPOOL, rounding_mode="floor"))
+    aux = torch.stack([kslot.to(torch.float32), cntc.to(torch.float32), torch.zeros(T, device=dev),
+                       torch.zeros(T, device=dev)], -1).contiguous()
+    tr = torch.clamp(torch.div(ucnt.max() + 511, 512, rounding_mode="floor"), 1, UT).to(torch.int32)
+    sel_p = torch.cat([sel_t, torch.zeros(1, 16, dtype=sel_t.dtype, device=dev)]).contiguous()
+    return sel_p, ids_t, tiles(mid), aux, tr.expand(nblk).reshape(nblk, 1).contiguous()
+
+
+# arena_union_prep_t's compaction of the block unions: "nonzero" (nkilib find_nonzero_indices, GpSimd; device, C 65536:
+# 1.86 ms per 2048-row chunk for the whole prep) | "scatter" (two-level cumsum + one int64 scatter per block: 8.76 ms,
+# the 16 scatters are nearly all of it; also the fallback without the nkilib caller, e.g. CPU tests)
+UNION_COMPACT = "nonzero"
+
+
+def _union_nonzero(u):
+    """Block unions u [nblk, P] bool -> (ids [nblk, P] int64 ascending union pools, 0 past the count; ucnt [nblk])
+    by nkilib `find_nonzero_indices` (GpSimd, `compact_pools`' call form, chunks of COMPACT_CHUNK)."""
+    nblk, P = u.shape
+    if _COMPACT_OVERRIDE is not None:
+        idx = torch.stack([torch.nn.functional.pad(r.nonzero().flatten(), (0, P - int(r.sum())), value=-1)
+                           for r in u])
+        return idx.clamp(min=0).to(torch.int64), u.sum(1).to(torch.int32)
+    Be = nblk + nblk % 2
+    Pp = -(-P // COMPACT_CHUNK) * COMPACT_CHUNK if P > COMPACT_CHUNK else -(-P // 128) * 128
+    chunk = min(Pp, COMPACT_CHUNK)
+    mask = u.t().to(torch.float32).contiguous()
+    if (Pp, Be) != (P, nblk):
+        mask = F.pad(mask, (0, Be - nblk, 0, Pp - P))
+    zero = torch.zeros(1, dtype=torch.int32, device=u.device)
+    idx, cnt = _NONZERO[DECODE_PROGS](input_tensor=mask, col_start_id=zero, n_cols=Be, chunk_size=chunk)
+    return idx[:nblk, :P].clamp(min=0).to(torch.int64), cnt[:nblk].reshape(nblk)
+
+
+def _make_union_t_kernels():
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .dsa_prefill_long_nki import dsa_prefill_attn_union_t, dsa_prefill_attn_union_t_lse
+    except ImportError:
+        return None, None
+    return wrap_nki(nki.jit(dsa_prefill_attn_union_t)), wrap_nki(nki.jit(dsa_prefill_attn_union_t_lse))
+
+
+_ARENA_UNION_T, _ARENA_UNION_T_LSE = _make_union_t_kernels() if PREFILL_UNION else (None, None)
+_ARENA_UNION_T_OVERRIDE = None  # test hook: fn(q_lat, lat_sb, sel_t, aux, trips, ids_t, mid_t, n_sb=, row_tp=, lse=)
+
+
+def use_arena_union_t_kernel(fn):
+    """Route the row-packed pool-union attention (both forms, `lse` keyword) to `fn` (tests; also turns the union
+    on); None restores the NKI kernels. Returns the previous."""
+    global _ARENA_UNION_T_OVERRIDE
+    prev, _ARENA_UNION_T_OVERRIDE = _ARENA_UNION_T_OVERRIDE, fn
+    return prev
+
+
+def union_t_on(C: int) -> bool:
+    """Whether a prefill over bucket C runs the row-packed pool-union form (the front then builds `pack_rows_t`)."""
+    return UNION_T and (PREFILL_UNION or _ARENA_UNION_T_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C
+
+
+def union_t_attn(q_lat, lat_sb, sel_t, pos, base, C: int, row_tp: int, lse: bool):
+    """`arena_union_prep_t` + the row-packed union kernel over the pools [0, C / 4) of `lat_sb` from `base`."""
+    sel_p, ids_t, mid_t, aux, trips = arena_union_prep_t(sel_t, pos, base, C, row_tp)
+    args = (q_lat, lat_sb, sel_p, aux, trips, ids_t, mid_t)
+    nsb = C // ARENA_PAGE
+    if _ARENA_UNION_T_OVERRIDE is not None:
+        return _ARENA_UNION_T_OVERRIDE(*args, n_sb=nsb, row_tp=row_tp, lse=lse)
+    k = _ARENA_UNION_T_LSE if lse else _ARENA_UNION_T
+    if k is None:
+        raise RuntimeError("the pool-union prefill attention needs the NKI kernel (nki / libtorch_neuronx_lite)")
+    return k[PREFILL_PROGS](*args, n_sb=nsb, row_tp=row_tp)
+
+
+def arena_prefill_attn(q, w, lat, base, start, poolsel, pos, C: int, row_tp: int = 1, sel_t=None):
     """Prefill attention (B == 1) over the arena: q [1, T, Hl, 256], poolsel [1, T, C/4] (bool, uint8 or bf16 0 / 1)
     or packed [1, T, C/32] (`pack_pools`); row_tp > 1: its rows in the TP split's gathered order (`split_rows`); pos
     [1, T] -> [1, T, Hl, 256]."""
@@ -1519,6 +1711,11 @@ def arena_prefill_attn(q, w, lat, base, start, poolsel, pos, C: int, row_tp: int
     assert C % ARENA_PAGE == 0 and T % 128 == 0, (C, T)
     nsb = C // ARENA_PAGE
     q_lat = (torch.einsum("bthd,hdr->bthr", q, w["w_uk"]) * SCALE)[0]  # [T, Hl, 512]
+    if sel_t is not None:  # issue #74: the row-packed pool-union form (`union_t_on(C)`)
+        lat_sb = lat.view(ntok // ARENA_PAGE, ARENA_PAGE * KV_LORA)
+        o_lat = union_t_attn(q_lat.contiguous(), lat_sb, sel_t, pos[0] if pos.dim() == 2 else pos, base, C, row_tp,
+                             lse=False)
+        return torch.einsum("thr,hvr->thv", o_lat, w["w_uv"]).unsqueeze(0)
     width = ARENA_PAGE // KPOOL // 8 if poolsel.shape[-1] * 8 == C // KPOOL else ARENA_PAGE // KPOOL  # packed?
     if (PREFILL_UNION or _ARENA_UNION_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C:
         ids_t, mc, uaux, utrips = arena_union_prep(poolsel[0], pos[0] if pos.dim() == 2 else pos, base, C, row_tp)
@@ -1603,7 +1800,17 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
             return {"y": y, "scores": sc.view(B, 1, P), "poolsel": poolsel}
         return y
     assert B == 1, B
-    if split:
+    sel_t = None
+    ut = union_t_on(C) and not rowsplit  # issue #74: the front packs its mask across rows (`pack_rows_t`)
+    if split and ut:
+        tp = T // own_rows.shape[0]
+        nr = own_rows.shape[0]
+        sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS).index_select(0, own_rows), pk,
+                          base.expand(nr), P, nr)
+        m_own = select_pools(sc.view(1, nr, P), pos.index_select(1, own_rows), tie="lift").view(nr, P)
+        sel_t = mask_gather(pack_rows_t(m_own)).view(T // 128 * P, 16)
+        poolsel, row_tp = None, tp
+    elif split:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
         qv = q_idx.view(nr, IDX_HEADS, IDX_DIM)  # projected for the own rows only (`project(idx_rows=...)`)
@@ -1627,7 +1834,11 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
             row_tp = tp
         poolsel = poolsel.view(1, T, P // 8)
     else:
-        if front_long_ok(T, C):
+        if ut:  # (the row-packed mask comes from the torch front: issue #75's kernel emits the pool-packed form)
+            sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base.expand(T), P, T)
+            sel_t = pack_rows_t(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P))
+            poolsel = None
+        elif front_long_ok(T, C):  # issue #75
             poolsel, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base,
                                              pos.view(T), P, debug)
             poolsel = poolsel.view(1, T, P // 8)
@@ -1635,10 +1846,10 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base.expand(T), P, T)
             poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift")).view(1, T, P // 8)
         row_tp = 1
-    o = arena_prefill_attn(q.view(1, T, Hl, QK_DIM), w, lat, base, start, poolsel, pos, C, row_tp)
+    o = arena_prefill_attn(q.view(1, T, Hl, QK_DIM), w, lat, base, start, poolsel, pos, C, row_tp, sel_t=sel_t)
     y = lin(o.reshape(T, Hl * V_DIM), w["o"]).float().view(1, T, HIDDEN)
     if debug:
-        poolsel = unpack_pools(poolsel.view(T, P // 8))
+        poolsel = unpack_rows_t(sel_t, P) if sel_t is not None else unpack_pools(poolsel.view(T, P // 8))
         if row_tp > 1:
             poolsel = split_unpermute(poolsel, row_tp)
         elif rowsplit:  # (the scores are the own rows')
@@ -2143,66 +2354,55 @@ def cp_gather_pk(pk, base_r, C: int, ag, cp: int):
     return kg[:C // ARENA_PAGE].reshape(C // KPOOL, IDX_DIM)
 
 
-def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid, C: int, own_rows, mask_gather, ag,
-                          cp: int, debug: bool):
-    """CP prefill above CP_SEG_FROM_TOKENS (contexts past 262,144 tokens, up to 1,048,576): the indexer front as
-    the unsegmented path (on the all-gathered pooled keys: 64 MiB at 1M), then the attention per context segment of
-    `cp_seg_pages` logical pages (its latent all-gathered: 128 MiB at CP_SEG_TOKENS) by `dsa_prefill_attn_arena_lse`
-    (normalised partial + (max, sum) per row and head), the segments combined by log-sum-exp in segment order (fp32)."""
-    T = x2.shape[0]
-    Hl = q.shape[1]
-    P = C // KPOOL
-    dev = x2.device
-    pkc = cp_gather_pk(pk, base_r, C, ag, cp)
+def cp_segmented_attn(q_lat, poolsel, pos, start, C: int, seg: int, row_tp: int, seg_lat, sel_t=None):
+    """The attention of `_cp_prefill_segmented`: q_lat [T, Hl, 512] (scaled), poolsel [T, C / 32] packed (mask order),
+    pos [T] int32, start [1]; per context segment of `seg` superblocks `seg_lat(a, ns)` -> the segment's latent
+    [>= ns * 2048, 512] (logical order from superblock a), one LSE kernel call per segment, the segments combined by
+    log-sum-exp in segment order (fp32) -> o_lat [T, Hl, 512] fp32.
+    Issue #74 (opt-in, GLM_DSA_PREFILL_UNION=1, every segmented bucket: C > CP_SEG_FROM_TOKENS >= PREFILL_UNION_MIN_C):
+    each segment runs the pool-union form (`arena_union_prep` on the segment's pools, `dsa_prefill_attn_union_lse`):
+    a block attends only to the union of its rows' selected pools inside the segment (at least one, all-padding tile
+    when that union is empty: its rows come out keyless and get weight 0 below, as the scan's). sel_t (`pack_rows_t`,
+    `union_t_on(C)`; poolsel then unused): the row-packed form per segment (`union_t_attn`)."""
+    T = q_lat.shape[0]
+    dev = q_lat.device
     zero = torch.zeros(1, dtype=torch.int32, device=dev)
-    pos = start[:, None] + torch.arange(T, device=dev, dtype=torch.int32)[None, :]
-    split = own_rows is not None and mask_gather is not None
-    if split:
-        tp = T // own_rows.shape[0]
-        nr = own_rows.shape[0]
-        rowsplit = not split_ok(T, tp)
-        wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
-        posr = pos.index_select(1, own_rows)
-        if front_long_ok(nr, C):  # issue #75
-            sel_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P, debug)
-        else:
-            sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
-            sel_own = pack_pools(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
-        poolsel = mask_gather(sel_own).view(T, P // 8)
-        if rowsplit:
-            t_ = torch.arange(T, device=dev, dtype=torch.int64)
-            poolsel = poolsel.index_select(0, (t_ % tp) * nr + t_ // tp)
-            row_tp = 1
-        else:
-            row_tp = tp
-    else:
-        if front_long_ok(T, C):
-            poolsel, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero,
-                                             pos.view(T), P, debug)
-        else:
-            sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
-            poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift"))
-        row_tp = 1
     nsb = C // ARENA_PAGE
-    seg = cp_seg_pages(cp)  # superblocks (logical pages) per segment, whole stripes
-    q_lat = (torch.einsum("thd,hdr->thr", q.view(T, Hl, QK_DIM), w["w_uk"]) * SCALE).contiguous()
-    sel3 = poolsel.view(T, nsb, PK_PAGE // 8)
-    aux = prefill_select_aux(pos)[0]
+    sel3 = poolsel.view(T, nsb, PK_PAGE // 8) if sel_t is None else None
+    selt3 = sel_t.view(T // 128, nsb * PK_PAGE, 16) if sel_t is not None else None
+    pos = pos.to(torch.int32)
+    aux = prefill_select_aux(pos.view(1, T))[0]
     full = arena_prefill_trips(start, T, C, zero, C)  # [T / 128, 1] superblocks of the context each block reads
+    union = (PREFILL_UNION or _ARENA_UNION_LSE_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C
     outs, lses = [], []
     for a in range(0, nsb, seg):
         ns = min(seg, nsb - a)
-        lat_s = cp_gather_pages(lat, base_r, a // cp, a // cp + -(-ns // cp), ag, cp)[:ns * ARENA_PAGE]
-        sl = sel3[:, a:a + ns].contiguous().view(T * ns, PK_PAGE // 8)
-        aux_s = torch.stack([aux[:, 0] - float(PK_PAGE * a), aux[:, 1], aux[:, 2], aux[:, 3]], -1).contiguous()
-        tr = torch.clamp(full - a, 1, ns).to(torch.int32)
-        args = (q_lat, lat_s.view(ns, ARENA_PAGE * KV_LORA), sl, aux_s, tr, zero.view(1, 1))
-        if _ARENA_PREFILL_LSE_OVERRIDE is not None:
-            o_s, st = _ARENA_PREFILL_LSE_OVERRIDE(*args, n_sb=ns, row_tp=row_tp)
-        elif _ARENA_PREFILL_LSE is None:
-            raise RuntimeError("the segmented CP prefill needs the NKI kernel (nki / libtorch_neuronx_lite)")
+        lat_s = seg_lat(a, ns)[:ns * ARENA_PAGE].reshape(ns, ARENA_PAGE * KV_LORA)
+        if selt3 is not None:
+            st_s = selt3[:, a * PK_PAGE:(a + ns) * PK_PAGE].reshape(T // 128 * ns * PK_PAGE, 16)
+            o_s, st = union_t_attn(q_lat, lat_s, st_s, pos - a * ARENA_PAGE, zero, ns * ARENA_PAGE, row_tp, lse=True)
+        elif union:
+            sl = sel3[:, a:a + ns].contiguous().view(T * ns, PK_PAGE // 8)
+            ids_t, mc, aux_s, tr = arena_union_prep(sl.view(T, ns * PK_PAGE // 8), pos - a * ARENA_PAGE, zero,
+                                                    ns * ARENA_PAGE, row_tp)
+            args = (q_lat, lat_s, mc, aux_s, tr, ids_t)
+            if _ARENA_UNION_LSE_OVERRIDE is not None:
+                o_s, st = _ARENA_UNION_LSE_OVERRIDE(*args, n_sb=ns, row_tp=row_tp)
+            elif _ARENA_UNION_LSE is None:
+                raise RuntimeError("the segmented pool-union prefill needs the NKI kernel (nki / libtorch_neuronx_lite)")
+            else:
+                o_s, st = _ARENA_UNION_LSE[PREFILL_PROGS](*args, n_sb=ns, row_tp=row_tp)
         else:
-            o_s, st = _ARENA_PREFILL_LSE[PREFILL_PROGS](*args, n_sb=ns, row_tp=row_tp)
+            sl = sel3[:, a:a + ns].contiguous().view(T * ns, PK_PAGE // 8)
+            aux_s = torch.stack([aux[:, 0] - float(PK_PAGE * a), aux[:, 1], aux[:, 2], aux[:, 3]], -1).contiguous()
+            tr = torch.clamp(full - a, 1, ns).to(torch.int32)
+            args = (q_lat, lat_s, sl, aux_s, tr, zero.view(1, 1))
+            if _ARENA_PREFILL_LSE_OVERRIDE is not None:
+                o_s, st = _ARENA_PREFILL_LSE_OVERRIDE(*args, n_sb=ns, row_tp=row_tp)
+            elif _ARENA_PREFILL_LSE is None:
+                raise RuntimeError("the segmented CP prefill needs the NKI kernel (nki / libtorch_neuronx_lite)")
+            else:
+                o_s, st = _ARENA_PREFILL_LSE[PREFILL_PROGS](*args, n_sb=ns, row_tp=row_tp)
         # a row without a kept key in the segment (all its keys in other segments) comes out of the kernel as NaN
         # (device and simulator alike; the unsegmented call never has one: every row keeps its own token): its
         # partial is zeroed and its lse set to -1e30 (weight 0)
@@ -2219,10 +2419,90 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
     o_lat = outs[0].float() * torch.exp(la[0] - lse)[..., None]
     for i in range(1, len(outs)):
         o_lat = o_lat + outs[i].float() * torch.exp(la[i] - lse)[..., None]
+    return o_lat
+
+
+def _make_arena_union_lse_kernel():
+    """`dsa_prefill_long_nki.dsa_prefill_attn_union_lse` as a `wrap_nki` caller (None without nki / the lite runtime)."""
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .dsa_prefill_long_nki import dsa_prefill_attn_union_lse
+    except ImportError:
+        return None
+    return wrap_nki(nki.jit(dsa_prefill_attn_union_lse))
+
+
+_ARENA_UNION_LSE = _make_arena_union_lse_kernel() if PREFILL_UNION else None
+_ARENA_UNION_LSE_OVERRIDE = None  # test hook: fn(q_lat, lat_sb, sel, aux, trips, ids_t, n_sb=, row_tp=) -> (o, stats)
+
+
+def use_arena_union_lse_kernel(fn):
+    """Route the segmented pool-union attention to `fn` (tests; also forces the union form); None restores."""
+    global _ARENA_UNION_LSE_OVERRIDE
+    prev, _ARENA_UNION_LSE_OVERRIDE = _ARENA_UNION_LSE_OVERRIDE, fn
+    return prev
+
+
+def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid, C: int, own_rows, mask_gather, ag,
+                          cp: int, debug: bool):
+    """CP prefill above CP_SEG_FROM_TOKENS (contexts past 262,144 tokens, up to 1,048,576): the indexer front as
+    the unsegmented path (on the all-gathered pooled keys: 64 MiB at 1M), then the attention per context segment of
+    `cp_seg_pages` logical pages (its latent all-gathered: 128 MiB at CP_SEG_TOKENS) by `dsa_prefill_attn_arena_lse`
+    (normalised partial + (max, sum) per row and head), the segments combined by log-sum-exp in segment order (fp32)."""
+    T = x2.shape[0]
+    Hl = q.shape[1]
+    P = C // KPOOL
+    dev = x2.device
+    pkc = cp_gather_pk(pk, base_r, C, ag, cp)
+    zero = torch.zeros(1, dtype=torch.int32, device=dev)
+    pos = start[:, None] + torch.arange(T, device=dev, dtype=torch.int32)[None, :]
+    split = own_rows is not None and mask_gather is not None
+    sel_t = None
+    if split:
+        tp = T // own_rows.shape[0]
+        nr = own_rows.shape[0]
+        rowsplit = not split_ok(T, tp)
+        wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
+        posr = pos.index_select(1, own_rows)
+        if union_t_on(C) and not rowsplit:  # issue #74: the row-packed form (from the torch front)
+            sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
+            m_own = select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P)
+            sel_t = mask_gather(pack_rows_t(m_own)).view(T // 128 * P, 16)
+            poolsel = None
+        elif front_long_ok(nr, C):  # issue #75
+            sel_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P, debug)
+            poolsel = mask_gather(sel_own).view(T, P // 8)
+        else:
+            sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
+            m_own = select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P)
+            poolsel = mask_gather(pack_pools(m_own)).view(T, P // 8)
+        if rowsplit:
+            t_ = torch.arange(T, device=dev, dtype=torch.int64)
+            poolsel = poolsel.index_select(0, (t_ % tp) * nr + t_ // tp)
+            row_tp = 1
+        else:
+            row_tp = tp
+    else:
+        if union_t_on(C):  # issue #74: the row-packed form (from the torch front)
+            sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
+            sel_t, poolsel = pack_rows_t(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P)), None
+        elif front_long_ok(T, C):  # issue #75
+            poolsel, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero,
+                                             pos.view(T), P, debug)
+        else:
+            sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
+            poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P))
+        row_tp = 1
+    q_lat = (torch.einsum("thd,hdr->thr", q.view(T, Hl, QK_DIM), w["w_uk"]) * SCALE).contiguous()
+    o_lat = cp_segmented_attn(q_lat, poolsel, pos[0], start, C, cp_seg_pages(cp), row_tp,
+                              lambda a, ns: cp_gather_pages(lat, base_r, a // cp, a // cp + -(-ns // cp), ag, cp),
+                              sel_t=sel_t)
     o = torch.einsum("thr,hvr->thv", o_lat.to(lat.dtype), w["w_uv"])
     y = lin(o.reshape(T, Hl * V_DIM), w["o"]).float().view(1, T, HIDDEN)
     if debug:
-        pm = unpack_pools(poolsel.view(T, P // 8))
+        pm = unpack_rows_t(sel_t, P) if sel_t is not None else unpack_pools(poolsel.view(T, P // 8))
         if row_tp > 1:
             pm = split_unpermute(pm, row_tp)
         return {"y": y, "scores": sc, "poolsel": pm.unsqueeze(0)}
