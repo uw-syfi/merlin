@@ -10,6 +10,8 @@ A decode block (one launch per mHC site: the FFN block's hc_post folds into the 
     boundary  gpost_pre_norm20z_tkg(part, streams, coefz_prev, fnT, cst, nw) -> (streams2, h, coefz)
     end       gpost20_tkg(part, streams, coefz_prev) -> streams2
     MTP layer gsum_tkg(part) -> y [N, D] fp32: the all-reduce alone
+    self-test comb20_tkg(coefz) -> coef: the deferred Sinkhorn alone (the startup self-test l64_mhc checks the
+              kernels' streams against hc_post on these coefficients)
 coefz [128, N, 24] fp32 (replicated on the partitions) holds pre | post | the RAW comb logits z [i, j]; the kernel that
 consumes it runs the Sinkhorn (`mhc_nki._sinkhorn20`: fused20's instructions on the same values). part [N, D] fp32 is
 this rank's partial of the site's output; `make_gather_kernels(n)` sums ranks 0..n-1 (the attention site n 32: its two
@@ -46,7 +48,7 @@ import nki.language as nl
 from nkilib.core.utils.kernel_assert import kernel_assert
 
 from .mhc_nki import (EPS, HC, HC_EPS, N_MAX, NC, PMAX, _collapse20, _collapse_g, _diag_mask, _load_pre_consts20,
-                      _norm_rows_g, _pre_mix20, _pre_setup20, _sinkhorn20, _split3)
+                      _norm_rows_g, _pre_mix20, _pre_setup20, _sinkhorn20, _split3, _store_coef20)
 
 WORLD = 64
 AR_BQ = 16  # column block of the N > 1 all-reduce buffer (<= the block end's Q: 16 per LNC2 program half)
@@ -585,11 +587,27 @@ def make_gather_kernels(n: int, world: int = WORLD):
     return gpost_pre_norm20z_tkg, gpost20_tkg, gsum_tkg
 
 
+def comb20_tkg(coefz):
+    """The deferred Sinkhorn alone: coefz [128, N, 24] (pre | post | z_comb) -> coef [128, N, 24] fp32 (pre | post |
+    comb), bitwise the coefficients fused20's kernels compute from the same logits (the self-test's view of the
+    Sinkhorn the boundary / end kernels run in-kernel)."""
+    PM, N, nc = coefz.shape
+    nprog = nl.num_programs(0) if nl.program_ndim() else 1
+    p = nl.program_id(0) if nl.program_ndim() else 0
+    kernel_assert(PM == PMAX and nc == NC and 0 < N <= N_MAX and PMAX % nprog == 0,
+                  f"comb20_tkg needs coefz [{PMAX}, N <= {N_MAX}, {NC}]: {tuple(coefz.shape)}")
+    coef = nl.ndarray((PMAX, N, NC), dtype=nl.float32, buffer=nl.shared_hbm)
+    t = _load_coefz(coefz, N)
+    _store_coef20(coef, t, _sink(t, N), N, p, PMAX // nprog)
+    return coef
+
+
 # ------------------------------------------------------------------------------------------- torch entry points
 PROGS = 2  # LNC2 grid
 GATHER_WORLD = WORLD  # the all-reduce's world; tests set 1 (the NKI simulator's communicator is a 1-rank world)
 COLLECTIVE_KERNELS = ("gpost_pre_norm20z_", "gpost20_", "gsum_")  # name prefixes of the in-kernel-collective kernels
 _KZ = []
+_KC = []
 _KG = {}
 
 
@@ -632,6 +650,15 @@ def pre_norm_z_kernel():
     return _KZ[0]
 
 
+def comb20_kernel():
+    """comb20_tkg as a wrap_nki caller on the LNC2 grid, built once outside any traced region."""
+    if not _KC:
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        _KC.append(wrap_nki(nki.jit(comb20_tkg)))
+    return _KC[0]
+
+
 def gather_kernels(n: int):
     """(gpost_pre_norm20z, gpost20, gsum) summing ranks 0..n-1 of the GATHER_WORLD all-reduce, as wrap_nki callers on
     the LNC2 grid, built once outside any traced region (the engine builds n 32 and 64 at startup)."""
@@ -663,6 +690,11 @@ def gpost_pre_norm_z(part, streams, coefz, w, norm_w, n: int, eps=EPS):
 def gpost(part, streams, coefz, n: int):
     """A decode block's end: the sum over ranks 0..n-1 + the deferred Sinkhorn + hc_post -> streams2."""
     return gather_kernels(n)[1][PROGS](part.contiguous(), streams.contiguous(), coefz.contiguous())
+
+
+def comb20(coefz):
+    """The Sinkhorn of a z kernel's coefficients -> coef [128, N, 24] (pre | post | comb; the self-test)."""
+    return comb20_kernel()[PROGS](coefz.contiguous())
 
 
 def gsum(part, n: int):

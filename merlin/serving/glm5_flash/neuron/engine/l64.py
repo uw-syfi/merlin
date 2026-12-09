@@ -292,10 +292,9 @@ def r_handoff_dsa(lat_p, ik_p, ig_p, pk_p, slot_p, src, lat_l, ik_l, ig_l, pk_l,
 
 
 # ------------------------------------------------------------------------------------------- weights
-def _slice64(ck, prefix: str, i0: int):
-    """The packed k-64 row of features [i0, i0 + 32) of the MLP at `prefix` (gate / up rows and down columns read as
-    slices of the checkpoint tensors: no full-tensor dequantization)."""
-    from ..ops import moe_slice as MS
+def slice64_weights(ck, prefix: str, i0: int):
+    """Features [i0, i0 + 32) of the MLP at `prefix` as Trainium e4m3 (gate [32, H], up [32, H], down [H, 32]) with
+    their scale blocks, read as slices of the checkpoint tensors (no full-tensor dequantization)."""
     from ..ops.common import Fp8W, to_trn_e4m3
 
     def part(name, rows):
@@ -307,7 +306,14 @@ def _slice64(ck, prefix: str, i0: int):
         s = s[ib:ib + 1] if rows else s[:, ib:ib + 1]
         return to_trn_e4m3(Fp8W(w.contiguous(), s.contiguous()))
 
-    return MS.slice64_layout(part("gate_proj", True), part("up_proj", True), part("down_proj", False), 0)
+    return part("gate_proj", True), part("up_proj", True), part("down_proj", False)
+
+
+def _slice64(ck, prefix: str, i0: int):
+    """The packed k-64 row of features [i0, i0 + 32) of the MLP at `prefix`."""
+    from ..ops import moe_slice as MS
+
+    return MS.slice64_layout(*slice64_weights(ck, prefix, i0), 0)
 
 
 def shard_ffn64(ck, cfg, L: int, rank: int, moe: bool | None = None) -> dict:

@@ -560,3 +560,26 @@ def test_gpumtp_plan4_pair_and_spec_codes():
     assert selftest.tol_of("determinism_reuse") == 0.0 and "determinism_reuse" not in selftest.ALL_TESTS
     assert selftest.case_names("kda_pair") == ("kda_pair_b16", "kda_pair_b32", "kda_pair_b8")  # c32-mtp plan 1: + B 8
     assert selftest.tol_of("determinism_spec") == 0.0 and selftest.tol_of("kda_pair") == 1.0
+
+
+def test_l64_codes():
+    """The latency decode layout's tests (decode_layout "l64": C1 / C2 / C4; glm5-trn2's 75-89) take 93-107, after
+    selftest_mhc_prefill's 90-92: distinct from every other self-test code and from the worker's / frontend's exit
+    codes; 87-89 stay free."""
+    from merlin.serving.glm5_flash.service import frontend, selftest, worker
+
+    assert selftest.L64_TESTS == ("l64_moe", "l64_kda", "l64_rows", "l64_ar", "l64_mhc") and selftest.L64_CODE_BASE == 93
+    l64 = [selftest.exit_code(t, k) for t in selftest.L64_TESTS for k in selftest.KINDS]
+    assert l64 == list(range(93, 108))
+    assert [selftest.describe(c) for c in l64] == [f"selftest {t} {k}" for t in selftest.L64_TESTS for k in selftest.KINDS]
+    assert [selftest.describe(c) for c in (87, 88, 89, 108)] == [None] * 4
+    assert [selftest.describe(c) for c in (90, 91, 92)] == [f"selftest mhc_prefill_vs_torch {k}" for k in selftest.KINDS]
+    others = [selftest.exit_code(t, k) for t in selftest.ALL_TESTS + selftest.DET_TESTS + selftest.PIPE_DET_TESTS
+              + selftest.PAIR_TESTS + selftest.SPEC_DET_TESTS + selftest.ARENA_TESTS + selftest.REUSE_TESTS
+              + selftest.MHC_PF_TESTS for k in selftest.KINDS] + [selftest.SETUP_CODE]
+    assert sorted(others) == list(range(20, 87)) + [90, 91, 92] and not set(l64) & set(others)
+    assert not set(l64) & set(worker.EXIT_CODES.values())
+    assert not set(l64) & {frontend.EXIT_OK, frontend.EXIT_ARGS, frontend.EXIT_RANK_DIED, frontend.EXIT_WARMUP_FAILED,
+                           frontend.EXIT_WARMUP_STALLED, frontend.EXIT_STARTUP}
+    assert [selftest.tol_of(t) for t in selftest.L64_TESTS] == [selftest.TOL, 1.0, 0.0, 0.0, selftest.TOL]
+    assert not set(selftest.L64_TESTS) & set(selftest.ALL_TESTS)  # device only (latency engines): not the stub's list
