@@ -23,7 +23,7 @@ All 64 LNC2 cores form a single replica:
 
 | Component | Active Implementation |
 |---|---|
-| **Local decode attention** | `local_attn=fused` (`neuron/ops/attn_local.py`): `nkilib` `attention_block_tkg` (interleaved RoPE, in-kernel KV write; `fused_v` for gathered DSPARK verify). |
+| **Local decode attention** | `local_attn=fused` (`neuron/ops/attn_local.py`): `nkilib` `attention_block_tkg` (interleaved RoPE, in-kernel KV write; `fused_v` for gathered DSPARK verify). Batched DSPARK verify (`BatchDrafter`, which refuses `fused` / `fusedn`): opt-in `local_attn=nkiv` (`local_verify_attn_kernel`: each verify block's window pages read once for its S rows, the block's own K / V from SBUF, causal within the block; index tensors built on host once per step in `NeuronOps.begin`; projections stay in torch; launches with B * tq > 128 fall back to the `nki` kernel). |
 | **Global CP decode** | `neuron/engine/cp_attn.py` + `neuron/ops/attn_decode_long.py`: single `[Q \| K \| V]` all-gather, `decode_gather_dyn` / `decode_gather`, merged split step (`SPL_MERGE=True`), shared verify-block KV gather (`ERGO_CP_SHARED_S=4` for batched DSPARK). |
 | **Global CP prefill** | `neuron/engine/cp_attn.py` + `neuron/ops/kv_pages.py` + `attn_prefill_cp.py`: chunked flat attention (`FLAT_PAGES=256`) with in-kernel FP8 page dequant (`cp_flat_dq=1`). |
 | **MoE decode (`moe_decode=nki`)** | `neuron/engine/moe_kl.py` + `neuron/ops/moe_ep_nki.py` + `moe_router_nki.py`: fused NKI router + work tables, column-tiled (`ctile=2`) wide-epilogue EP decode kernel (plus one-pass multi-tile epilogue `ERGO_MOE_DECODE_1PASS=1` for batched verify up to `ERGO_MOE_DECODE_MAX_ROWS=32`). |

@@ -63,6 +63,69 @@ def test_local_attn_nki_tokens(tmp_path, tp, dp, block, cp, mm):
     _ab(tmp_path, tp, dp, block, cp, mm, "nki", exact=True)
 
 
+@pytest.mark.parametrize("tp,dp,block,cp,mm", [(2, 4, 1, False, "float32"), (2, 4, 4, True, "float32")])
+def test_local_attn_nkiv_tokens(tmp_path, tp, dp, block, cp, mm):
+    """local_attn=nkiv (shared-window verify kernel, index tensors from begin) on plain decode launches: the tokens
+    of the torch path (per-layer regions and 4-layer blocks). fp32 pools: the kernel's fp32 math (bf16 pools: bf16 P,
+    ~1e-3 rel, which flips near-tied greedy tokens of the tiny random model; covered by test_local_verify_kernel)."""
+    _ab(tmp_path, tp, dp, block, cp, mm, "nkiv", exact=True)
+
+
+def _verify_case(B, groups, local_pages=64, D=128, tq=4, seed=0):
+    """A launch of verify blocks / plain rows (groups: (p0, S) in row order; rows past sum(S): padding) on random
+    pools; each request's positional pages map to distinct random pool pages; the rows' new K / V written first."""
+    g = torch.Generator().manual_seed(seed)
+    Kp = torch.randn(local_pages * 128, D, generator=g)
+    Kp = (Kp * torch.rsqrt(Kp.pow(2).mean(-1, keepdim=True))).to(torch.bfloat16)
+    Vp = torch.randn(local_pages * 128, D, generator=g).to(torch.bfloat16)
+    free = torch.randperm(local_pages - 1, generator=g).tolist()
+    rows = []
+    for rid, (p0, S) in enumerate(groups):
+        mp = {j: free.pop() for j in range(max(0, p0 - 511) // 128, (p0 + S - 1) // 128 + 1)}
+        rows += [(rid, p0 + t, mp.__getitem__) for t in range(S)]
+    q = torch.randn(B, tq, D, generator=g)
+    q = q * torch.rsqrt(q.pow(2).mean(-1, keepdim=True)) * 1.5
+    q[len(rows):] = float("nan")  # padding rows: garbage must not leak
+    kn = torch.randn(B, D, generator=g)
+    kn = (kn * torch.rsqrt(kn.pow(2).mean(-1, keepdim=True))).to(torch.bfloat16)
+    vn = torch.randn(B, D, generator=g).to(torch.bfloat16)
+    for b, (_, pos, page_of) in enumerate(rows):
+        Kp[page_of(pos // 128) * 128 + pos % 128] = kn[b]
+        Vp[page_of(pos // 128) * 128 + pos % 128] = vn[b]
+    return q, kn, vn, Kp, Vp, rows
+
+
+@pytest.mark.parametrize("B,groups,lp", [
+    (32, [(5000, 7), (70000, 7), (1234, 7), (999, 7), (4100, 1), (777, 1), (90000, 1), (640, 1)], 128),  # S=7 mix
+    (32, [(5000 + 333 * i, 4) for i in range(8)], 128),  # S=4: 8 blocks
+    (16, [(128 * 9 + 122, 7), (128 * 30 + 127, 7), (128 * 4 + 125, 1), (128 * 50 + 124, 1)], 64),  # page cross
+    (16, [(0, 7), (3, 7), (6, 1), (300, 1)], 64),  # short contexts incl. 0 .. 6
+    (32, [(900, 7), (0, 1), (2000, 4), (128 * 7 + 126, 7), (515, 1), (60, 7)], 256),  # + padding rows, ring 256
+    (8, [(700, 1), (800, 1), (3000, 6)], 64),
+])
+def test_local_verify_kernel(B, groups, lp):
+    """local_verify_attn_kernel (NKI simulator) vs attn_body's torch math on the pool after the launch's write, at
+    C32 per-rank shapes (tq 4, D 128): mixed S = 7 / 4 verify blocks, plain rows, padding rows (zero, no NaN), page
+    crossings mid block, short contexts, ring wrap (random pool pages)."""
+    from merlin.serving.ergo.neuron.ops import attn_local as AL
+    q, kn, vn, Kp, Vp, rows = _verify_case(B, groups, local_pages=lp)
+    sc = 128 ** -0.5
+    prep = AL.verify_prep(rows, B, 4, lp - 1)
+    o = AL.local_verify_attn(q, kn.view(B, 1, -1), vn.view(B, 1, -1), Kp.view(-1, 1, 128), Vp.view(-1, 1, 128), prep,
+                             sc)
+    nb = len(rows)
+    ref = torch.zeros_like(o)
+    for b, (_, pos, page_of) in enumerate(rows):
+        sl = torch.tensor([page_of(x // 128) * 128 + x % 128 for x in range(max(0, pos - 511), pos + 1)])
+        ref[b] = torch.softmax(q[b] @ Kp[sl].float().t() * sc, -1) @ Vp[sl].float()
+    e = float((o[:nb] - ref[:nb]).norm() / ref[:nb].norm())
+    assert e < 5e-3, e
+    assert bool(torch.isfinite(o).all()) and float(o[nb:].abs().sum()) == 0.0
+    # the in-SBUF reference (pool keys < block start + the group's own new K / V) is the same math
+    r2 = AL._verify_core_ref(q, kn, vn, Kp, Vp, rows, B, sc)
+    assert float((r2[:nb] - ref[:nb]).norm() / ref[:nb].norm()) < 1e-6
+
+
 @pytest.mark.parametrize("tp,dp,block,cp", [(2, 4, 4, True), (2, 4, 1, False)])
 def test_local_attn_fused_tokens(tmp_path, tp, dp, block, cp):
     """local_attn=fused (nkilib attention_block_tkg per local decode layer, bf16 internals) in the multi-rank engine:
@@ -201,7 +264,7 @@ def test_fused_batched_guard():
             fused_batched_guard(bad, bd)
         fused_batched_guard(bad, plain)
         fused_batched_guard(bad, None)
-    for ok in ("torch", "nki"):
+    for ok in ("torch", "nki", "nkiv"):
         fused_batched_guard(ok, bd)
     ops_bad = SimpleNamespace(options={"local_attn": "fused"})
     with pytest.raises(ValueError, match="j803"):

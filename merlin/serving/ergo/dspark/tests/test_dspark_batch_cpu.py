@@ -64,7 +64,7 @@ def _committed(ops, batch, prompts, outs, rec):
                                             torch.stack([P[2][slot], P[3][slot]]).numpy().copy())
 
 
-def _rank(rank, tp, dp, port, out_path, mode, ref_path, cp=True):
+def _rank(rank, tp, dp, port, out_path, mode, ref_path, cp=True, local="torch"):
     import torch.distributed as dist
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=tp * dp)
     from merlin.serving.ergo.neuron.engine import cp_attn as CA
@@ -79,6 +79,7 @@ def _rank(rank, tp, dp, port, out_path, mode, ref_path, cp=True):
     ops = NeuronOps(cfg, lay, rank, Synth(cfg, 3), GP + 1, 32, make_coll(lay, rank, cpu=True), torch.device("cpu"),
                     log=lambda *a: None, mm_dtype=torch.float32)
     ops.set_option("block", 1)
+    ops.set_option("local_attn", local)
     plain = mode == "plain"
     prof = replace(_prof(True), sp_prefill=False, max_seqs=6, max_decode_rows=4, dspark_n=0 if plain else N,
                    dspark_batch=0 if plain else 1, dspark_batch_rows=8, dspark_max_track=4)
@@ -149,19 +150,21 @@ def _rank(rank, tp, dp, port, out_path, mode, ref_path, cp=True):
         st = dict(sched.stats)
         if not plain:
             st["drafter"] = dict(ops.dspark.stats)
+        from merlin.serving.ergo.neuron.ops import attn_local as AL
         with open(out_path, "wb") as f:
-            pickle.dump(dict(outs=outs, fins=fins, stats=st, log=list(ops.dspark.log) if not plain else [], kv=rec), f)
+            pickle.dump(dict(outs=outs, fins=fins, stats=st, log=list(ops.dspark.log) if not plain else [], kv=rec,
+                             local_calls=AL.CPU_CALLS[0]), f)
     dist.barrier()
 
 
-def _run(tmp_path, mode, ref_path=None, tp=2, dp=4, cp=True):
+def _run(tmp_path, mode, ref_path=None, tp=2, dp=4, cp=True, local="torch"):
     import torch.multiprocessing as mp
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    out = str(tmp_path / f"{mode}-{cp}.pkl")
+    out = str(tmp_path / f"{mode}-{cp}-{local}.pkl")
     ctx = mp.get_context("spawn")
-    ps = [ctx.Process(target=_rank, args=(r, tp, dp, port, out, mode, ref_path, cp)) for r in range(tp * dp)]
+    ps = [ctx.Process(target=_rank, args=(r, tp, dp, port, out, mode, ref_path, cp, local)) for r in range(tp * dp)]
     for p in ps:
         p.start()
     for p in ps:
@@ -232,6 +235,21 @@ def test_batched_verify_equals_plain(tmp_path, monkeypatch, ring8):
             # (FP8 rings: an E4M3 rounding of a context value the reference computes a hair differently may flip)
             assert len(pairs) >= 20 and same >= (len(pairs) if ring8 == "0" else 0.95 * len(pairs)), \
                 [p for p in pairs if p[1] != p[2]][:5]
+
+
+def test_batched_verify_nkiv_equals_plain(tmp_path):
+    """local_attn=nkiv (the shared-window verify kernel in the NKI simulator: each verify block's window pages read
+    once, the block's own K / V from SBUF, causal within the block) on batched verify: the exact tokens of plain
+    greedy decoding with the torch path, for oracle drafts (multi-token accepts) and the drafter's own."""
+    ref_path, plain = _run(tmp_path, "plain")
+    for mode in ("oracle", "real"):
+        r = _run(tmp_path, mode, ref_path, local="nkiv")[1]
+        st = r["stats"]
+        print("nkiv", mode, {k: st.get(k) for k in ("spec_steps", "spec_blocks", "spec_tokens", "spec_accepted")},
+              "kernel calls", r["local_calls"], flush=True)
+        assert r["local_calls"] > 0
+        assert st.get("spec_blocks", 0) >= 10, st
+        assert r["outs"] == plain["outs"], mode
 
 
 def test_batched_verify_fp8_kv_committed_bytes(tmp_path):

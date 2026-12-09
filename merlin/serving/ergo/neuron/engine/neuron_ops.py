@@ -86,12 +86,13 @@ def spcb_tagged(key) -> bool:
 FUSED_BATCHED_MSG = (
     "local_attn={!r} is incorrect at batched DSPARK verify (C32: a rid's verify block runs in consecutive rows of one "
     "decode launch, and the fused block's in-kernel K/V write is not visible to later rows in the same launch; j803: "
-    "~100/550 fr flips). Use local_attn='torch' (or 'nki') with BatchDrafter."
+    "~100/550 fr flips). Use local_attn='torch', 'nki' or 'nkiv' (shared-window verify kernel) with BatchDrafter."
 )
 
 
 def fused_batched_guard(local_attn, dspark) -> None:
-    """Refuse local_attn=fused/fusedn together with BatchDrafter (j803)."""
+    """Refuse local_attn=fused/fusedn together with BatchDrafter (j803); torch / nki / nkiv are verify-safe (the launch
+    writes its K / V before attending: nkiv attends the rows' own new K / V from SBUF, causal within each block)."""
     if str(local_attn) in ("fused", "fusedn") and type(dspark).__name__ == "BatchDrafter":
         raise ValueError(FUSED_BATCHED_MSG.format(str(local_attn)))
 
@@ -184,7 +185,15 @@ def attn_body(x, rows, out_rows, cos, sin, qpos, slots_w, slots_r, kpos, w_norm,
     else:
         Kp.index_copy_(0, slots_w, k.to(Kp.dtype))
         Vp.index_copy_(0, slots_w, v.to(Vp.dtype))
-    if local and Tq == 1 and local_impl == "nki":
+    if local and Tq == 1 and local_impl == "nkiv" and fprep is not None and "tab" in fprep:
+        # shared-window verify core (ops/attn_local.py): each verify block's window pages read once for its rows,
+        # the rows' own K / V from SBUF; index tensors from NeuronOps.begin (`lsw`, host, once per step)
+        from merlin.serving.ergo.neuron.ops.attn_local import local_verify_attn
+        o = local_verify_attn(q, k, v, Kp, Vp, fprep, scale).reshape(B * Tq, tq * D)
+        part = (o.to(MM) @ wo_T).float()
+        a_out.index_copy_(0, out_rows, ar(part, "attn_tp"))
+        return a_out
+    if local and Tq == 1 and local_impl in ("nki", "nkiv"):  # (nkiv: launches without `lsw` -> the nki kernel)
         from merlin.serving.ergo.neuron.ops.attn_local import local_decode_attn
         o = local_decode_attn(q, Kp, Vp, slots_r, kpos, qpos, scale).reshape(B * Tq, tq * D)
         part = (o.to(MM) @ wo_T).float()
@@ -321,6 +330,10 @@ def block_body(x, a_out, ws, pools, idx, rmask, e0, emb_args=None, head_args=Non
             if Tq_ == 1 and "local" in ix_:
                 c_ = ix_["local"]
                 fprep[k_] = fused_local_prep(c_[2], c_[3], c_[4], c_[5], c_[6], tq)
+    if local_impl == "nkiv":  # shared-window verify index tensors (host-built in NeuronOps.begin)
+        for k_, ((_, Tq_), ix_) in enumerate(zip(lns, idx)):
+            if Tq_ == 1 and "lsw" in ix_:
+                fprep[k_] = ix_["lsw"]
     if local_impl != "torch" and D == PAGE:
         from merlin.serving.ergo.neuron.ops.attn_local import local_prefill_prep
         for k_, ((B_, Tq_), ix_) in enumerate(zip(lns, idx)):
@@ -738,8 +751,9 @@ class NeuronOps:
             CPA.DYN_FLAT_SHARED = int(bool(int(value)))
             self.options[key] = CPA.DYN_FLAT_SHARED
         elif key == "local_attn":
-            if value not in ("torch", "nki", "fused", "fusedn"):
-                raise ValueError(f"local_attn={value!r} not available (choices ('torch', 'nki', 'fused', 'fusedn'))")
+            if value not in ("torch", "nki", "nkiv", "fused", "fusedn"):
+                raise ValueError(f"local_attn={value!r} not available (choices ('torch', 'nki', 'nkiv', 'fused', "
+                                 "'fusedn'))")
             if value.startswith("fused") and (self.kvh != 1 or self.cfg.head_dim != 128):
                 raise ValueError(f"local_attn=fused needs 1 KV head per rank and head_dim 128 ({self.kvh}, "
                                  f"{self.cfg.head_dim})")
@@ -1240,6 +1254,8 @@ class NeuronOps:
             # decode launches use the decode row buckets (1, 8, ..): C1's single row per group runs QKV / local
             # attention / the CP gathers / o-proj on 1 row, not 8 (as the MoE / rows bucket R; lead, 2026-12-04)
             launches.append(build(mine, bucket(ndec, attn_rows()), 1, Sks))
+            if self.options.get("local_attn") == "nkiv":
+                self._verify_index(launches[-1], mine)
             mark("build")
             if self.cp > 1:
                 launches[-1]["idx"]["cp"] = self._cp_index("dec", [gdec.get(g, []) for g in range(self.dp)],
@@ -1291,6 +1307,17 @@ class NeuronOps:
         # sampled rows of every DP group, in batch order (the head's gathered row blocks)
         self.samp = {g: [sq for sq in allq if sq.group == g and sq.sample] for g in groups}
         self.ngroups = groups
+
+    def _verify_index(self, ln, mine) -> None:
+        """local_attn=nkiv: the decode launch's shared-window index tensors (ops/attn_local.verify_prep: verify blocks
+        = consecutive rows of one rid at consecutive positions; per program page lists + per column key bounds), built
+        once per step here and reused by every local layer. Shapes the kernel does not serve: none (nki kernel)."""
+        from merlin.serving.ergo.neuron.ops.attn_local import verify_ok, verify_prep
+        B = ln["B"]
+        if not verify_ok(B, self.tq, self.kvh, self.cfg.head_dim):
+            return
+        rows = [(sq.rid, sq.start, lambda j, pg=sq.lpages, lb=sq.lbase: pg[j - lb]) for sq, _ in mine]
+        ln["idx"]["lsw"] = verify_prep(rows, B, self.tq, self.lp - 1)
 
     def _spec_begin(self, step, launches, gdec, scratch: int) -> None:
         """dspark: a verify block (one 1-token piece of the tracked request per DP group) gets local write slots for
@@ -1443,12 +1470,14 @@ class NeuronOps:
                             a2a=self.coll.a2a)
                 continue
             rows, orows, cos, sin, qpos, sw, sr, kp = ln["idx"][Ld["kind"]]
+            lsw = ln["idx"].get("lsw") if local else None
             self._timed(f"attn_{Ld['kind']}_{'dec' if ln['Tq'] == 1 else 'pre'}",
                         self.r_attn, x, rows, orows, cos,
                         sin, qpos, sw, sr, kp, Ld["n"]["attention_norm"], Ld["wqkv"], Ld["n"]["q_norm"],
                         Ld["n"]["k_norm"], Ld["wo_T"], Kp, Vp, self.a_out, B=ln["B"], Tq=ln["Tq"], tq=self.tq,
                         kvh=self.kvh, D=c.head_dim, eps=c.rms_norm_eps, local=local, scale=c.attn_scale,
-                        ar=self.coll.ar, ag=self.coll.ag, local_impl=self._local_impl(ln))
+                        ar=self.coll.ar, ag=self.coll.ag, local_impl=self._local_impl(ln),
+                        **({"fprep": lsw} if lsw is not None else {}))
 
     def _local_impl(self, ln) -> str:
         """The local attention impl of a launch: a dspark verify block's decode launch uses fused_v."""

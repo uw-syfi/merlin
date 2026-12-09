@@ -734,3 +734,310 @@ def _verify_ref(h, wqkv_T, q_norm, cos, sin, qpos, sr, wo_T, Kp, Vp, tq, eps, sc
     p = torch.nan_to_num(torch.softmax(s.masked_fill(~m[:, None, None], float("-inf")), dim=-1))
     o = torch.einsum("bkgts,bskd->btkgd", p, V).reshape(B, tq * D)
     return (o.to(wo_T.dtype) @ wo_T).float()
+
+
+# ----------------------------------------------------------------------------------------------- shared-window verify
+# Engine option local_attn=nkiv: the local decode attention core of a batched DSPARK verify launch (C32: B rows of
+# S-row verify blocks, plain decode rows and padding rows in one Tq = 1 launch), with each block's window gathered
+# ONCE for all of its rows. The engine keeps norm / QKV / QK-norm / RoPE / the pool write / o-proj in torch.
+#
+# Rows of one request at consecutive positions p0 .. p0 + S - 1 (a group; a plain row is a group of 1) attend
+#   pool keys  max(0, p - 511) .. p0 - 1   (the pages of positions max(0, p0 - 511) .. p0 - 1: <= 5 pages, shared)
+#   new keys   rows r0 .. r of this launch (the group's own tokens up to the row's, from SBUF: exact causal order)
+# Host (`verify_prep`, once per step in NeuronOps.begin, reused by every local layer): groups go to the LNC2 program
+# with fewer pages so far; each program's page list (its groups' window pages, page-contiguous) in 4-page chunks; per
+# query column the [lo, hi] key-column bounds (pool part in the owner's page list, new part in launch rows).
+# Kernel (queries on partitions: B * tq <= 128; each program: all columns, its own groups' keys, the rest masked;
+# outputs [2, B * tq, D] summed by the caller): the new-key block first (initialises the online softmax), then ONE
+# runtime loop (nl.fori_loop; the longer program's count: the trip count is shared by the program pair) over PAIRS
+# of 4-page chunks (the next chunk's page reads overlap this chunk's compute): 4 + 4 HWDGE page reads (page id as a
+# scalar offset; K on the SP queue, V on ACT), 4 K transposes, the QK matmuls [B * tq, 512], range_select mask + row
+# max, exp with row sums, 4 P transposes, 4 P.V matmuls, rescale. Work scales with the step's distinct window pages
+# (B = 32, S = 7: ~40 pages), not with B x 512 keys (local_decode_attn_kernel: 128 pages' worth of gathers).
+
+VPPC = 4  # pages per chunk (512 keys: one fp32 PSUM bank of scores)
+_M_FLOOR = -1.0e20  # running-max floor: an all-masked column keeps exp(FP32_MIN - floor) == 0 (no NaN)
+
+
+def local_verify_attn_kernel(q, kn, vn, K, V, tab, bnd, trips, scale: float = 1.0):
+    """q [B*tq, D] fp32 (post-RoPE, unscaled; row b*tq + h), kn / vn [B, D] (this launch's new K / V in the pools'
+    dtype), K / V [n_slots, D] pools (n_slots a multiple of 128; bf16 on device, fp32 in the fp32 CPU engine tests),
+    tab [n_prg * NCH, VPPC] int32 (row p * NCH + i: the pool pages of chunk i of program p; entries past p's pages: any
+    valid page, masked), bnd [B*tq, 4 * n_prg] fp32 (program p: columns 4p .. 4p + 3 = pool lo, pool hi (key columns of
+    p's page list), new lo, new hi (launch rows), per query column of the launch; lo > hi: none), trips [1, 1] int32
+    (iterations of chunk pairs). Returns o [n_prg, B*tq, D] fp32: program p's normalised outputs of its own groups'
+    columns, 0 elsewhere (the caller sums over programs; 0 without keys).
+    Precision (bf16 pools): q as two bf16 terms (hi + lo: two accumulating bf16 matmuls, ~fp32 scores; one term:
+    2.7e-3 rel), P in bf16 (1.2e-3 rel vs attn_body's fp32 math, below the bf16 rounding of o before the o-proj;
+    P as hi + lo too: 4e-6 at +14 % device time, not taken). fp32 pools (CPU engine tests): fp32 throughout."""
+    import nki.isa as nisa
+    import nki.language as nl
+    from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+    BT, D = q.shape
+    B = kn.shape[0]
+    W = VPPC * PAGE
+    f32, bf16, i32 = nl.float32, nl.bfloat16, tab.dtype
+    kdt = K.dtype
+    two = kdt != f32  # hi / lo terms (bf16 pools); fp32 pools: single fp32 terms
+    mdt = bf16 if two else f32  # matmul operand dtype
+    nt = 2 if two else 1  # q terms
+    _, n_prg, prg = get_verified_program_sharding_info("local_verify_attn", (0, 1), 2)
+    Qp = BT  # every query column on partitions (each program: the columns of its own groups; others masked)
+    NCH = tab.shape[0] // n_prg
+    assert Qp <= PAGE and D <= PAGE and B <= PAGE and tab.shape[1] == VPPC, (B, BT, D, n_prg, tab.shape)
+    out = nl.ndarray((n_prg, BT, D), dtype=f32, buffer=nl.shared_hbm)
+    hw = nisa.dge_mode.none
+
+    def split(dst, src):
+        """dst [P, nt, F] (mdt) <- src [P, F] fp32 as hi (+ lo = src - hi)."""
+        nisa.tensor_copy(dst=dst[:, 0, :], src=src, engine=nisa.engine.vector)
+        if two:
+            hf = nl.ndarray(src.shape, dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=hf, src=dst[:, 0, :], engine=nisa.engine.vector)
+            nisa.tensor_tensor(dst=dst[:, 1, :], data1=src, data2=hf, op=nl.subtract, engine=nisa.engine.vector)
+
+    def transposed(src, P_, F_, eng=nisa.engine.vector):
+        """[P_, nt, F_] -> SBUF [F_, nt * P_] (term t at columns t * P_)."""
+        ps = nl.ndarray((F_, nt * P_), dtype=mdt, buffer=nl.psum)
+        for t in range(nt):
+            nisa.nc_transpose(dst=ps[:, t * P_:(t + 1) * P_], data=src[:, t, :], engine=nisa.engine.tensor)
+        sb = nl.ndarray((F_, nt * P_), dtype=mdt, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=sb, src=ps, engine=eng)
+        return sb
+
+    # queries: scaled fp32 -> terms -> qT [D, nt * Qp]
+    q_sb = nl.ndarray((Qp, D), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=q_sb, src=q, dge_mode=hw)
+    nisa.tensor_scalar(dst=q_sb, data=q_sb, op0=nl.multiply, operand0=float(scale))
+    q_t = nl.ndarray((Qp, nt, D), dtype=mdt, buffer=nl.sbuf)
+    split(q_t, q_sb)
+    qT = transposed(q_t, Qp, D)
+    b4 = nl.ndarray((Qp, 4), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=b4, src=bnd[:, nl.ds(prg * 4, 4)], dge_mode=hw)
+
+    def scores(s_ps, kT_, n_):
+        for t in range(nt):
+            nisa.nc_matmul(dst=s_ps, stationary=qT[:, t * Qp:(t + 1) * Qp], moving=kT_, accumulate=t > 0)
+
+
+    # ---- the launch's new keys (all B rows; key column = launch row), from SBUF (written to the pool by the caller)
+    kn_sb = nl.ndarray((B, 1, D), dtype=kdt, buffer=nl.sbuf)
+    nisa.dma_copy(dst=kn_sb[:, 0, :], src=kn, dge_mode=hw)
+    vn_sb = nl.ndarray((B, D), dtype=kdt, buffer=nl.sbuf)
+    nisa.dma_copy(dst=vn_sb, src=vn, dge_mode=hw)
+    knT_ps = nl.ndarray((D, B), dtype=kdt, buffer=nl.psum)
+    nisa.nc_transpose(dst=knT_ps, data=kn_sb[:, 0, :], engine=nisa.engine.tensor)
+    knT = nl.ndarray((D, B), dtype=kdt, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=knT, src=knT_ps, engine=nisa.engine.vector)
+    sn_ps = nl.ndarray((Qp, B), dtype=f32, buffer=nl.psum)
+    scores(sn_ps, knT, B)
+    sn = nl.ndarray((Qp, B), dtype=f32, buffer=nl.sbuf)
+    m = nl.ndarray((Qp, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.range_select(dst=sn, on_true_tile=sn_ps, comp_op0=nl.greater_equal, comp_op1=nl.less_equal,
+                      bound0=b4[:, 2:3], bound1=b4[:, 3:4], reduce_cmd=nisa.reduce_cmd.reset_reduce, reduce_res=m,
+                      reduce_op=nl.maximum, range_start=0, on_false_value=_FP32_MIN)
+    nisa.tensor_scalar(dst=m, data=m, op0=nl.maximum, operand0=_M_FLOOR)
+    negm = nl.ndarray((Qp, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=negm, data=m, op0=nl.multiply, operand0=-1.0)
+    l = nl.ndarray((Qp, 1), dtype=f32, buffer=nl.sbuf)
+    pf = nl.ndarray((Qp, B), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=pf, op=nl.exp, data=sn, bias=negm, reduce_op=nl.add, reduce_res=l,
+                    reduce_cmd=nisa.reduce_cmd.reset_reduce)
+    pn = nl.ndarray((Qp, B), dtype=mdt, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=pn, src=pf, engine=nisa.engine.vector)
+    pnT_ps = nl.ndarray((B, Qp), dtype=mdt, buffer=nl.psum)
+    nisa.nc_transpose(dst=pnT_ps, data=pn, engine=nisa.engine.tensor)
+    pnT = nl.ndarray((B, Qp), dtype=mdt, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=pnT, src=pnT_ps, engine=nisa.engine.vector)
+    on_ps = nl.ndarray((Qp, D), dtype=f32, buffer=nl.psum)
+    nisa.nc_matmul(dst=on_ps, stationary=pnT, moving=vn_sb)
+    o = nl.ndarray((Qp, D), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=o, src=on_ps, engine=nisa.engine.vector)
+
+    # ---- pool chunks: runtime loop of chunk PAIRS (buffers A / B; chunk i + 1's page reads are issued before chunk
+    # i's compute, so they overlap it; the loop's per-iteration DMA drain then finds them done)
+    lohi = nl.ndarray((Qp, 2), dtype=f32, buffer=nl.sbuf)  # pool bounds relative to the current chunk
+    nisa.tensor_copy(dst=lohi, src=b4[:, 0:2], engine=nisa.engine.vector)
+    pid = nl.ndarray((1, NCH * VPPC), dtype=i32, buffer=nl.sbuf)  # this program's page ids; entries 0 .. VPPC - 1:
+    nisa.dma_copy(dst=pid, src=tab.ap(pattern=[[NCH * VPPC, 1], [1, NCH * VPPC]], offset=prg * NCH * VPPC),
+                  dge_mode=hw)  # the next chunk's (shifted by VPPC per chunk, on the idle Pool engine)
+    pid2 = nl.ndarray((1, NCH * VPPC), dtype=i32, buffer=nl.sbuf)
+    kv = [(nl.ndarray((PAGE, VPPC, D), dtype=kdt, buffer=nl.sbuf), nl.ndarray((PAGE, VPPC, D), dtype=kdt,
+                                                                              buffer=nl.sbuf)) for _ in range(2)]
+    tr = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=tr, src=trips[0:1, 0:1], dge_mode=hw)
+    reg = nisa.register_alloc()
+    nisa.register_load(reg, tr)
+    Kpg = K.reshape((K.shape[0] // PAGE, PAGE * D))
+    Vpg = V.reshape((V.shape[0] // PAGE, PAGE * D))
+
+    def load(kb, vb):
+        for j in range(VPPC):  # whole 128-slot pages by HWDGE (page id as a scalar offset): K on SP, V on ACT
+            for buf, src, eng in ((kb, Kpg, nisa.engine.sync), (vb, Vpg, nisa.engine.scalar)):
+                nisa.dma_copy(dst=buf[:, j, :], src=src.ap(pattern=[[D, PAGE], [1, D]], offset=0,
+                                                           scalar_offset=pid.ap(pattern=[[NCH * VPPC, 1], [1, 1]],
+                                                                                offset=j),
+                                                           indirect_dim=0),
+                              dge_mode=nisa.dge_mode.hwdge, engine=eng)
+        nisa.tensor_copy(dst=pid2[:, 0:(NCH - 1) * VPPC], src=pid[:, VPPC:NCH * VPPC], engine=nisa.engine.gpsimd)
+        nisa.tensor_copy(dst=pid[:, 0:(NCH - 1) * VPPC], src=pid2[:, 0:(NCH - 1) * VPPC], engine=nisa.engine.gpsimd)
+
+    def chunk(kb, vb):
+        kT_ps = nl.ndarray((D, W), dtype=kdt, buffer=nl.psum)
+        for j in range(VPPC):
+            nisa.nc_transpose(dst=kT_ps[:, j * PAGE:(j + 1) * PAGE], data=kb[:, j, :], engine=nisa.engine.tensor)
+        kT = nl.ndarray((D, W), dtype=kdt, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=kT, src=kT_ps, engine=nisa.engine.scalar)
+        s_ps = nl.ndarray((Qp, W), dtype=f32, buffer=nl.psum)
+        scores(s_ps, kT, W)
+        s = nl.ndarray((Qp, W), dtype=f32, buffer=nl.sbuf)
+        cm = nl.ndarray((Qp, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.range_select(dst=s, on_true_tile=s_ps, comp_op0=nl.greater_equal, comp_op1=nl.less_equal,
+                          bound0=lohi[:, 0:1], bound1=lohi[:, 1:2], reduce_cmd=nisa.reduce_cmd.reset_reduce,
+                          reduce_res=cm, reduce_op=nl.maximum, range_start=0, on_false_value=_FP32_MIN)
+        nisa.tensor_scalar(dst=lohi, data=lohi, op0=nl.subtract, operand0=float(W))
+        # negm = -max(m, cm); alpha = exp(m - max); m = max
+        nisa.tensor_scalar(dst=negm, data=cm, op0=nl.maximum, operand0=m, op1=nl.multiply, operand1=-1.0)
+        alpha = nl.ndarray((Qp, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.activation(dst=alpha, op=nl.exp, data=m, bias=negm)
+        nisa.tensor_scalar(dst=m, data=negm, op0=nl.multiply, operand0=-1.0)
+        rs = nl.ndarray((Qp, 1), dtype=f32, buffer=nl.sbuf)
+        p = nl.ndarray((Qp, W), dtype=mdt, buffer=nl.sbuf)
+        nisa.activation(dst=p, op=nl.exp, data=s, bias=negm, reduce_op=nl.add, reduce_res=rs,
+                        reduce_cmd=nisa.reduce_cmd.reset_reduce)
+        nisa.scalar_tensor_tensor(dst=l, data=l, op0=nl.multiply, operand0=alpha, op1=nl.add, operand1=rs)
+        pT_ps = nl.ndarray((PAGE, VPPC * Qp), dtype=mdt, buffer=nl.psum)
+        for j in range(VPPC):
+            nisa.nc_transpose(dst=pT_ps[:, j * Qp:(j + 1) * Qp], data=p[:, j * PAGE:(j + 1) * PAGE],
+                              engine=nisa.engine.tensor)
+        pT = nl.ndarray((PAGE, VPPC * Qp), dtype=mdt, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=pT, src=pT_ps, engine=nisa.engine.vector)
+        o_ps = nl.ndarray((Qp, D), dtype=f32, buffer=nl.psum)
+        for j in range(VPPC):
+            nisa.nc_matmul(dst=o_ps, stationary=pT[:, j * Qp:(j + 1) * Qp], moving=vb[:, j, :], accumulate=j > 0)
+        nisa.scalar_tensor_tensor(dst=o, data=o, op0=nl.multiply, operand0=alpha, op1=nl.add, operand1=o_ps)
+
+    def body(_):
+        load(*kv[1])
+        chunk(*kv[0])
+        load(*kv[0])
+        chunk(*kv[1])
+
+    load(*kv[0])
+    nl.fori_loop(0, reg, body)
+    # o / l (rows without keys: l = 0 -> o = 0)
+    nisa.tensor_scalar(dst=l, data=l, op0=nl.maximum, operand0=1e-30)
+    nisa.reciprocal(dst=l, data=l)
+    on = nl.ndarray((Qp, D), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=on, data=o, op0=nl.multiply, operand0=l)
+    nisa.dma_copy(dst=out[prg], src=on, dge_mode=hw)
+    return out
+
+
+def verify_groups(rows):
+    """rows: per launch row (padding rows excluded) (key, pos) -> group id per row (consecutive rows of one key at
+    consecutive positions: a verify block; a plain decode row is its own group)."""
+    gid, prev = [], None
+    for key, pos in rows:
+        if prev is not None and key == prev[0] and pos == prev[1] + 1:
+            gid.append(gid[-1])
+        else:
+            gid.append(gid[-1] + 1 if gid else 0)
+        prev = (key, pos)
+    return gid
+
+
+def verify_nch(B: int, n_prg: int = 2) -> int:
+    """Static tab rows per program of a B-row launch: the balanced page split (<= B groups of <= 5 window pages; a
+    program's share <= half + one group), in chunks of VPPC pages, read in pairs (+1: the last iteration's prefetch)."""
+    pg = WINDOW // PAGE + 1
+    n = -(-(-(-B * pg // n_prg) + pg) // VPPC)
+    return 2 * (-(-n // 2)) + 1
+
+
+def verify_prep(rows, B: int, tq: int, pad_page: int, n_prg: int = 2, window: int = WINDOW):
+    """Host index tensors of local_verify_attn_kernel for one Tq = 1 launch (built once per step, shared by every local
+    layer). rows: per real launch row b (rows past len(rows) are padding) (key, pos, page_of) with page_of(j) = the
+    pool page of the row's positional page j (its lpages[j - lbase]); pad_page: any valid pool page (the scratch page),
+    read by chunk entries past a program's pages (masked). Groups go to the program with fewer pages so far (balanced
+    page reads). Returns dict(tab, bnd, trips) (torch)."""
+    import torch
+
+    assert len(rows) <= B and B * tq <= PAGE, (B, tq, len(rows))
+    NCH = verify_nch(B, n_prg)
+    gid = verify_groups([(k, p) for k, p, _ in rows])
+    members = {}
+    for b, g in enumerate(gid):
+        members.setdefault(g, []).append(b)
+    bnd = [[0.0, -1.0] * (2 * n_prg) for _ in range(B)]  # lo 0 > hi -1: no keys (padding rows; other program's)
+    pages = [[] for _ in range(n_prg)]
+    for bs in members.values():
+        r0 = bs[0]
+        p0 = rows[r0][1]
+        k0 = max(0, p0 - (window - 1)) // PAGE
+        p = min(range(n_prg), key=lambda i: len(pages[i]))
+        cb = len(pages[p]) * PAGE - k0 * PAGE
+        if p0 > 0:
+            pages[p] += [rows[r0][2](j) for j in range(k0, (p0 - 1) // PAGE + 1)]
+        for b in bs:
+            bnd[b][4 * p:4 * p + 4] = [cb + max(0, rows[b][1] - (window - 1)), cb + p0 - 1, r0, b]
+    nmax = max(-(-len(pg) // VPPC) for pg in pages)
+    assert nmax < NCH, (nmax, NCH)
+    tab = [int(x) for pg in pages for x in pg + [pad_page] * (NCH * VPPC - len(pg))]
+    return dict(tab=torch.tensor(tab, dtype=torch.int32).view(n_prg * NCH, VPPC),
+                bnd=torch.tensor(bnd, dtype=torch.float32).repeat_interleave(tq, 0),
+                trips=torch.tensor([[-(-nmax // 2)]], dtype=torch.int32))  # chunk pairs
+
+
+def _verify_core_ref(q, kn, vn, Kp, Vp, rows, B: int, scale: float, window: int = WINDOW):
+    """The launch's local decode attention in torch fp32 (attn_body's math after its pool write: keys of earlier
+    positions from the pool, the group's own tokens from kn / vn). q [B, tq, D], kn / vn [B, D] -> o [B, tq, D]."""
+    import torch
+
+    tq, D = q.shape[1], q.shape[2]
+    o = torch.zeros(B, tq, D)
+    gid = verify_groups([(k, p) for k, p, _ in rows])
+    for b, (key, pos, page_of) in enumerate(rows):
+        r0 = gid.index(gid[b])
+        p0 = rows[r0][1]
+        kp = list(range(max(0, pos - (window - 1)), p0))
+        sl = torch.tensor([page_of(x // PAGE) * PAGE + x % PAGE for x in kp], dtype=torch.long)
+        Kw = torch.cat([Kp.reshape(-1, D).index_select(0, sl).float(), kn[r0:b + 1].float()])
+        Vw = torch.cat([Vp.reshape(-1, D).index_select(0, sl).float(), vn[r0:b + 1].float()])
+        s = (q[b].float() @ Kw.t()) * scale
+        o[b] = torch.softmax(s, -1) @ Vw
+    return o
+
+
+def verify_ok(B: int, tq: int, kvh: int, D: int) -> bool:
+    """Launch shapes local_verify_attn_kernel serves (else the engine runs local_attn=nki's kernel)."""
+    return kvh == 1 and D <= PAGE and B * tq <= PAGE
+
+
+def local_verify_attn(q, k, v, Kp, Vp, prep, scale: float):
+    """The engine call (attn_body, local_attn=nkiv, Tq = 1, after the launch's pool write): q [B, tq, D] (post-RoPE),
+    k / v [B, 1, D] (the rows' new K / V), Kp / Vp [n_slots, 1, D] pools, prep = verify_prep(...) (host, per step) ->
+    o [B, tq, D] fp32."""
+    import torch
+
+    B, tq, D = q.shape
+    Kf, Vf = Kp.reshape(Kp.shape[0], D), Vp.reshape(Vp.shape[0], D)  # (bf16 on device; fp32 CPU tests: fp32 math)
+    if Kf.dtype not in (torch.bfloat16, torch.float32):
+        Kf, Vf = Kf.to(torch.bfloat16), Vf.to(torch.bfloat16)
+    kn, vn = k.reshape(B, D).to(Kf.dtype), v.reshape(B, D).to(Vf.dtype)  # as the pool write rounds them
+    args = dict(q=q.reshape(B * tq, D).float(), kn=kn, vn=vn, K=Kf, V=Vf, tab=prep["tab"], bnd=prep["bnd"],
+                trips=prep["trips"])
+    if q.device.type == "cpu" and not torch.compiler.is_compiling():  # CPU engine tests: the NKI simulator
+        import nki
+        import numpy as np
+
+        from .attn_decode import to_numpy
+        CPU_CALLS[0] += 1
+        o = nki.simulate(nki.jit(local_verify_attn_kernel))[2](**to_numpy(args), scale=scale)
+        return torch.from_numpy(np.asarray(o).astype(np.float32)).sum(0).view(B, tq, D)
+    if "verify" not in _K:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        _K["verify"] = wrap_nki(nki.jit(local_verify_attn_kernel))
+    return _K["verify"][2](**args, scale=scale).sum(0).view(B, tq, D)
