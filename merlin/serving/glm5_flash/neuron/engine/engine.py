@@ -179,6 +179,9 @@ def make_groups(world: int, tp: int, rank: int):
     runtime's mesh registry (as vllm-neuron's NeuronGroupCoordinator; method from the Qwen engine)."""
     import torch.distributed as dist
 
+    W = dist.get_world_size()
+    if W > world:  # the latency layout: this engine is one `world`-rank prefill half of the launch
+        return _make_sub_groups(world, tp, dist.get_rank(), W)
     if tp == world:
         return dist.group.WORLD, dist.group.WORLD
     from libtorch_neuronx_lite.parallel.replica_mesh import register_mesh
@@ -191,6 +194,29 @@ def make_groups(world: int, tp: int, rank: int):
             register_mesh(pg.group_name, mesh)
             mine = pg
     return mine, dist.group.WORLD
+
+
+def _make_sub_groups(world: int, tp: int, grank: int, W: int):
+    """The launch's W ranks hold W / world engines of `world` contiguous ranks each (the latency layout's prefill
+    halves): every rank creates every half's group and every TP cell (in the same order) and registers both
+    partitions -> (my TP cell, my half's group)."""
+    import torch.distributed as dist
+    from libtorch_neuronx_lite.parallel.replica_mesh import register_mesh
+
+    halves = [list(range(r * world, (r + 1) * world)) for r in range(W // world)]
+    cells = [list(range(c * tp, (c + 1) * tp)) for c in range(W // tp)]
+    mine_half = mine_tp = None
+    for cell in halves:
+        pg = dist.new_group(cell, backend="gloo")
+        if grank in cell:
+            register_mesh(pg.group_name, halves)
+            mine_half = pg
+    for cell in cells:
+        pg = dist.new_group(cell, backend="gloo")
+        if grank in cell:
+            register_mesh(pg.group_name, cells)
+            mine_tp = pg
+    return mine_tp, mine_half
 
 
 def _ag(x, scope):
@@ -601,16 +627,21 @@ class StepHandle:
     """A launched step: its greedy-id output (still on device) and every device tensor its launches read, kept
     referenced until `collect` has read the ids back (NOTES.md, "Slot-reset race"). Round 13: `streams` is the last
     layer's output, this rank's residual streams of its rows ([T / tp, 4, 4096] prefill, [B / tp, 4, 4096] decode,
-    bf16, on device): a reference only (no copy, no sync); the startup determinism self-test reads it."""
+    bf16, on device): a reference only (no copy, no sync); the startup determinism self-test reads it. need_ids (the
+    latency layout's prefill halves): False when no group's prefill id is used (the scheduler's `Plan.need_ids`, set
+    by the worker): `collect` then skips the cross-half id exchange."""
 
-    __slots__ = ("kind", "out", "n", "keep", "shape", "groups", "streams")
+    __slots__ = ("kind", "out", "n", "keep", "shape", "groups", "streams", "need_ids")
 
     def __init__(self, kind, out, n, keep, shape, groups, streams=None):
         self.kind, self.out, self.n, self.keep, self.shape, self.groups = kind, out, n, keep, shape, groups
         self.streams = streams
+        self.need_ids = True
 
 
 class Engine:
+    halves, half, l64 = 1, 0, None  # the latency layout (decode_layout "l64"): prefill halves, this rank's, its decode
+
     def __init__(self, ecfg: EngineConfig, rank: int, world: int, device=None, log=print, model_dir=None,
                  defer_pools: bool = False):
         from ..ops import dsa, kda, moe
@@ -649,6 +680,10 @@ class Engine:
             spec.load(self, ck)
         self.weight_bytes = _tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
+        if ecfg.decode_layout == "l64":
+            self._attach_l64(ck)
+        elif ecfg.decode_layout != "dp":
+            raise ValueError(f"decode_layout {ecfg.decode_layout!r}: 'dp' or 'l64'")
         self.pool_bytes = None
         if not defer_pools:
             self.alloc_pools()
@@ -670,6 +705,8 @@ class Engine:
             self.mpools = spec.alloc_pools(self)
         self.pool_bytes = sum(_tree_bytes(p) for p in (self.conv, self.ssm, self.lat, self.ik, self.ig, self.pk,
                                                          list(self.mpools), self.sconv, self.sssm))
+        if self.l64 is not None:
+            self.pool_bytes += self.l64.alloc_pools()
 
     def _alloc_pools(self):
         from ..ops import dsa
@@ -898,6 +935,17 @@ class Engine:
     def collect(self, h: StepHandle) -> list:
         """Read a launched step's ids back. Prefill: per group the greedy token after its chunk (None = idle group);
         decode: per group the greedy next token of each of its rows."""
+        if self.l64 is not None:
+            if h.kind == "decode":
+                toks = h.out.cpu().tolist()  # every rank holds the same ids (the latency head's combine), group order
+                h.keep = None
+                out, o = [], 0
+                for n in h.groups:
+                    out.append(toks[o:o + n])
+                    o += n
+                return out
+            if self.halves > 1:
+                return self._collect_prefill_split(h)
         per_group = h.out.cpu().view(self.world, h.n)[:: self.tp].tolist()  # [dp][n]
         h.keep = None
         if h.kind == "prefill":
@@ -906,10 +954,24 @@ class Engine:
 
     def prefill_launch(self, items: list[PrefillItem | None]) -> StepHandle:
         """Enqueue one chunk per DP group (None = idle group); `collect` returns per group the greedy next token
-        after the chunk's last token (meaningful when the chunk ends the prompt)."""
-        assert len(items) == self.dp
+        after the chunk's last token (meaningful when the chunk ends the prompt).
+
+        The latency layout's prefill halves (ecfg.halves > 1): `items` holds one entry per scheduler group v of the
+        launch (ecfg.pgroups = dp x halves; v = group v // halves of half v % halves) and every rank of the launch
+        passes the same list. Each half prefills only its own groups' chunks (items[half::halves]); the step's shape
+        (T, C) is the whole list's, as the scheduler plans it. A half with no chunk launches nothing (its collectives
+        are the half's own TP / world groups); `collect` gathers both halves' ids over the launch's gloo world."""
+        H = self.halves
+        assert len(items) == self.dp * H, (len(items), self.dp, H)
         e = self.ecfg
         T, Cb = e.prefill_shape([(it.start, len(it.ids)) for it in items if it])
+        groups = [it is not None for it in items]
+        if self.l64 is not None:  # the latency layout re-takes these slots' state before decoding them
+            self._l64_dirty.update((v, it.slot) for v, it in enumerate(items) if it is not None)
+        if H > 1:
+            items = items[self.half::H]  # this half's groups, in group order
+            if not any(it is not None for it in items):
+                return StepHandle("prefill", None, 1, None, ("prefill", T, Cb), groups, None)
         mine = items[self.group]
         if mine is None:
             mine_ids, slot, start, n, base = [0] * T, 0, 0, 0, 0
@@ -935,8 +997,106 @@ class Engine:
 
             spec.mtp_fill(self, streams, mine, T, Cb, meta, pend)
         out = self._launch_head(streams, rows, pend)
-        return StepHandle("prefill", out, 1, (ids, meta, rows, pend), ("prefill", T, Cb),
-                          [it is not None for it in items], streams)
+        return StepHandle("prefill", out, 1, (ids, meta, rows, pend), ("prefill", T, Cb), groups, streams)
+
+    # ------------------------------------------------------------------ the latency layout (decode_layout "l64")
+    def _attach_l64(self, ck) -> None:
+        """The 64-rank latency decode over every rank of the launch (engine/l64.py): this engine is prefill half
+        `half` of `halves` (`world` ranks each); every rank of the launch builds its latency shard (the mHC weights
+        shared with this engine's). Its pools come with `alloc_pools`."""
+        import torch.distributed as dist
+
+        from .l64 import L64Decode
+
+        e = self.ecfg
+        assert e.mtp_k == 0 and not e.arena_tokens and not e.kda_snaps, "the latency layout serves plain decode"
+        self.grank = dist.get_rank()
+        assert dist.get_world_size() == self.world * e.halves, (dist.get_world_size(), self.world, e.halves)
+        self.halves, self.half = e.halves, self.grank // self.world
+        self.l64 = L64Decode(self.grank, dist.get_world_size(), slots=self._l64_slots(), cmax=e.cmax,
+                             layers=self.layers, log=self.log, buckets=tuple(e.context_buckets),
+                             hc={L: self.w[L]["hc"] for L in self.layers}, ck=ck)
+        self.weight_bytes += sum(v for k, v in self.l64.bytes.items() if k != "pools")
+        self._l64_dirty: set = set()  # (group, slot) prefilled since its last handoff to the latency layout
+        self.log(f"latency decode attached: device bytes {self.l64.bytes}; engine weights {self.weight_bytes / 1e9:.2f} GB")
+
+    def _collect_prefill_split(self, h: StepHandle) -> list:
+        """The prefill halves: per scheduler group v the greedy token after its chunk (None = idle). Every rank of a
+        half that launched reads its step's ids (the wait that keeps the step's inputs alive until it ran); rank 0 of
+        each half contributes its groups' ids (+1, 0 = none) to a CPU all_reduce over the launch's gloo world, so every
+        rank of both halves gets every group's id (the scheduler is replicated over the launch)."""
+        import torch.distributed as dist
+
+        if not h.need_ids:  # no one-token prompt ends in this step: wait for the step only
+            if h.out is not None:
+                h.out.cpu()
+            h.keep = None
+            return [None] * len(h.groups)
+        vals = torch.zeros(len(h.groups), dtype=torch.int64)
+        if h.out is not None:
+            per_group = h.out.cpu().view(self.world, h.n)[:: self.tp].tolist()  # [dp][1] of this half
+            if self.rank == 0:
+                for g in range(self.dp):
+                    v = g * self.halves + self.half
+                    if h.groups[v]:
+                        vals[v] = per_group[g][0] + 1
+        h.keep = None
+        dist.all_reduce(vals)
+        return [int(vals[v]) - 1 if h.groups[v] else None for v in range(len(h.groups))]
+
+    def _l64_slots(self) -> int:
+        """The latency layout's pool slots: at 1 row (one request at a time) the engine's slot numbers; a multi-row
+        profile one latency slot per (group, slot) of the prefill layout + scratch slot 0."""
+        e = self.ecfg
+        return e.slots if e.l64_rows == 1 else 1 + e.dp * (e.slots - 1)
+
+    def l64_slot(self, g: int, slot: int) -> int:
+        """The latency slot of scheduler group g's slot (g < pgroups; a wave of at most l64_rows <= dp requests uses
+        groups 0..l64_rows-1, so the latency pools keep 1 + dp x (slots - 1) slots); scratch 0 stays 0."""
+        if self.ecfg.l64_rows == 1 or slot == 0:
+            return slot
+        return 1 + g * (self.ecfg.slots - 1) + (slot - 1)
+
+    def l64_decode_launch(self, batches, fed=None, pend: deque | None = None, src_rows=None,
+                          prev=None) -> StepHandle:
+        """One decode step of the latency layout for the rows of `batches` (per scheduler group lists, up to
+        `ecfg.l64_rows` rows), flattened in group order and padded to the profile's row bucket. A row whose (group,
+        slot) was prefilled since its last handoff first takes the request's state from the prefill layout into its
+        latency slot (group g = group g // halves of the source half g % halves, ranks [half * world, (half + 1) *
+        world)). fed: (1 row) the previous step's on-device id; prev + src_rows (multi-row pipelined launch): the
+        tokens gathered on device from `prev`'s ids, src_rows[g][i] = the index of group g's row i in prev's group-g
+        batch; else the rows' host tokens. Every rank of the launch calls it with the same batches."""
+        rows = [(g, r) for g, b in enumerate(batches) for r in b]
+        R = self.ecfg.l64_rows
+        if not 1 <= len(rows) <= R:
+            raise ValueError(f"the latency decode layout runs 1..{R} rows per step, got {len(rows)}")
+        B, Cb = self.ecfg.decode_shape(max(len(b) for b in batches), max(r.pos for _, r in rows))
+        pend = deque() if pend is None else pend
+        for g, row in rows:
+            if (g, row.slot) in self._l64_dirty:
+                self._l64_dirty.discard((g, row.slot))
+                pools = {L: (self.lat[L], self.ik[L], self.ig[L], self.pk[L]) if self.cfg.is_dsa(L)
+                         else (self.conv[L], self.ssm[L]) for L in self.layers}
+                half, pg = g % self.halves, g // self.halves  # the prefill half and its DP group holding the state
+                self.l64.handoff(pools, half * self.world, pg, row.slot, self.l64_slot(g, row.slot), pend)
+        lrows = [(self.l64_slot(g, r.slot), r.pos) for g, r in rows]
+        keep: list = []
+        fb = None
+        if R == 1:
+            ids = fed if fed is not None else self._i32([rows[0][1].token])
+        elif prev is not None:
+            off, o = [], 0  # each group's first row in prev's flattened rows
+            for n in prev.groups:
+                off.append(o)
+                o += n
+            idx = tuple(off[g] + j for g in range(len(batches)) for j in src_rows[g]) + (R,) * (R - len(rows))
+            fb = (prev.out, self._staged("l64_fb_idx", idx))
+            ids = None
+        else:
+            ids = self._i32([r.token for _, r in rows] + [0] * (R - len(rows)))
+        out_ids, margin, ids = self.l64.launch_rows(ids, lrows, pend, keep=keep, fb=fb)
+        return StepHandle("decode", out_ids, R, ("l64", ids, pend, margin, keep, fb), ("decode", B, Cb),
+                          [len(b) for b in batches], self.l64.last_streams)
 
     def decode_meta(self, rows, B: int, Cb: int) -> dict:
         """A plain decode step's region inputs for this group's rows (padded to B: slot 0, position 0, n_valid 0; with
@@ -955,6 +1115,8 @@ class Engine:
 
     def decode_launch(self, batches: list[list[DecodeRow]]) -> StepHandle:
         """Enqueue one decode step: per DP group a list of rows (one token each)."""
+        if self.l64 is not None:
+            return self.l64_decode_launch(batches)
         assert len(batches) == self.dp
         e = self.ecfg
         B, Cb = e.decode_shape(max(len(b) for b in batches), max((r.pos for b in batches for r in b), default=0))
