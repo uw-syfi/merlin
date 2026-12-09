@@ -518,6 +518,21 @@ class Service:
             "tp": e.tp, "dp": e.dp, "ep": e.world, "prefill_buckets": list(e.prefill_buckets),
             "decode_buckets": list(e.decode_buckets), "context_buckets": list(e.context_buckets), "slots": e.slots,
             "cmax": e.cmax, "chunk": S.chunk(self.prof), "arena_tokens": e.arena_tokens,
+            **({"decode_layout": "l64: prefill on two 32-rank halves of the 64 cores, each the TP8 x DP4 / EP32 layout "
+                                 "above and prefilling its own requests (request i of a wave to DP group i // 2 of half "
+                                 f"i % 2); decode of up to {e.l64_rows} request(s) at a time on all 64 ranks in one "
+                                 f"{e.l64_rows}-row step (padded): residual streams replicated, KDA / DSA at 2 heads per "
+                                 "rank (TP32), every routed and the shared expert in 64 slices of 32 features (rank r "
+                                 "holds slice r of every expert), "
+                                 + ("router fused into the slice kernel, the layer sums inside the mHC boundary kernels"
+                                    if e.l64_rows == 1 else
+                                    "router in fp32 from the bf16 gate, one (row, expert) item per routed pair, one fp32 "
+                                    "all_reduce per layer sum (no op reduces across rows)")
+                                 + "; a request's KDA / DSA state is copied from its prefill half at its first decode "
+                                   "step (merlin/serving/glm5_flash/neuron/engine/l64.py)",
+                "decode_tp": 32, "decode_ep": "64 expert slices", "max_active_requests": S.max_active(self.prof),
+                "decode_rows": e.l64_rows}
+               if getattr(e, "decode_layout", "dp") == "l64" else {}),
             **({"arena_cp": e.arena_cp, "arena_logical_tokens": e.arena_tokens * e.arena_cp,
                 "arena_layout": "AgentX stage 3a: the DSA latent / pooled-key arena striped over the TP group (logical "
                                 "2048-token page p on TP rank p % arena_cp), exact sharded top-2048 indexer (local "

@@ -104,6 +104,10 @@ class Profile:
     world: int = WORLD  # ranks per replica (= EP of the MoE)
     tp: int = TP  # dp = world / tp
     slots: int = SLOTS
+    # "l64" (C1 / C2 / C4): one replica of all 64 ranks whose Engines are two 32-rank prefill halves of the layout above,
+    # each prefilling its own requests, and whose decode runs on the 64-rank latency layout (neuron/engine/l64.py): the
+    # N = concurrency requests of a wave in one N-row step, no MTP (`l64_layout`); "dp": decode on the prefill layout
+    decode_layout: str = "dp"
     # c64-mtp plan 1: the MTP k = 1 verify row buckets per DP group (2 rows per request; used when MTP_K): R1 / C128
     # serve 16 requests per group (32 rows: the gpu-mtp C 128 service), C64 serves 8 (16 rows: routed MoE M 64, the
     # block-scaled served kernel's limit). c32-mtp plan 1: C32 serves 4 requests = 8 verify rows per group (its own
@@ -159,9 +163,11 @@ class Profile:
 
 PROFILES = {
     "R1": Profile("R1", None, DECODE_BUCKETS, None, spec_rows=(16, 32)),
-    "C1": Profile("C1", 1, (8,), 1),
-    "C2": Profile("C2", 2, (8,), 1),
-    "C4": Profile("C4", 4, (8,), 1),
+    # the latency decode layout (glm5-trn2 47f5cc73 / 4940ef4c / d62692f2 / 791dd779), as served there: chunk 4096, no
+    # MTP; C1 3 request slots per group (5f413543), C2 / C4 one per group (the c8 line)
+    "C1": Profile("C1", 1, (8,), 1, replicas=1, world=64, slots=3, mtp_k=0, chunk=4096, decode_layout="l64"),
+    "C2": Profile("C2", 2, (8,), 1, replicas=1, world=64, slots=2, mtp_k=0, chunk=4096, decode_layout="l64"),
+    "C4": Profile("C4", 4, (8,), 1, replicas=1, world=64, slots=2, mtp_k=0, chunk=4096, decode_layout="l64"),
     "C8": Profile("C8", 8, (8,), 1),
     "C16": Profile("C16", 16, (8,), 2),
     # c32r1 plan 2: MTP k = 3 on the c16-mtp-r1 k-generic path: 4 requests x 4 verify rows = 16 per DP group (routed
@@ -400,6 +406,24 @@ def topology(prof: Profile | None = None) -> tuple[int, int]:
     return prof.world, prof.tp
 
 
+def l64_layout(prof: Profile | None = None) -> dict | None:
+    """An "l64" profile's derived layout (None for "dp"): engine_world = world / 2 (the Engines' prefill halves),
+    l64_rows = the latency decode's row bucket = max_active = the admitted requests at a time = concurrency."""
+    prof = prof or profile()
+    if prof.decode_layout == "dp":
+        return None
+    if prof.decode_layout != "l64" or prof.replicas != 1 or prof.world != 64 or not prof.concurrency:
+        raise ValueError(f"profile {prof.name}: decode_layout {prof.decode_layout!r} needs 'l64' on one 64-rank "
+                         f"replica with a fixed concurrency")
+    return {"engine_world": prof.world // 2, "l64_rows": prof.concurrency, "max_active": prof.concurrency}
+
+
+def max_active(prof: Profile | None = None) -> int | None:
+    """The scheduler's admitted-request limit (None: every free slot)."""
+    lay = l64_layout(prof)
+    return None if lay is None else lay["max_active"]
+
+
 def max_context(prof: Profile | None = None) -> int:
     """The served max_context (prompt + output tokens) of the profile."""
     return (prof or profile()).cmax
@@ -474,19 +498,29 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
 
     prof = prof or profile()
     w, t = topology(prof)
-    return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=prof.slots, cmax=prof.cmax,
+    lay = l64_layout(prof)
+    l64 = {}
+    if lay is not None and stub_enabled():  # the CPU stub runs an "l64" profile on its own "dp" layout
+        l64 = dict(slots=SLOTS)
+    elif lay is not None:  # no MTP: an explicit GLM_MTP is refused (unset: k 0, whatever this process's MTP_K)
+        if os.environ.get("GLM_MTP", "") not in ("", "0"):
+            raise ValueError(f"profile {prof.name} (decode_layout l64) serves without MTP: "
+                             f"GLM_MTP={os.environ['GLM_MTP']}")
+        w = lay["engine_world"]
+        l64 = dict(decode_layout="l64", l64_rows=lay["l64_rows"], halves=prof.world // w, mtp_k=0)
+    return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=l64.pop("slots", prof.slots), cmax=prof.cmax,
                         prefill_buckets=((prof.huge_chunk,) if prof.huge_chunk else ())
                         + ((prof.long_chunk,) if prof.long_chunk else ()) + (prof.chunk,),
                         huge_chunk_from=prof.huge_from,
                         long_chunk_from=prof.long_from, long_chunk_bucketed=prof.long_bucketed,
                         decode_buckets=prof.decode_buckets,
-                        context_buckets=prof.context_buckets, mtp_k=MTP_K, spec_rows=prof.spec_rows,
+                        context_buckets=prof.context_buckets, mtp_k=l64.pop("mtp_k", MTP_K), spec_rows=prof.spec_rows,
                         spec_solo=prof.spec_solo,
                         spec_context_buckets=prof.spec_context_buckets or SPEC_CONTEXT_BUCKETS,
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
-                        small_from_ctx=prof.small_from_ctx)
+                        small_from_ctx=prof.small_from_ctx, **l64)
 
 
 def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:

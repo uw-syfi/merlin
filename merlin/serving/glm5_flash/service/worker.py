@@ -91,7 +91,15 @@ def build_engine(ecfg, rank: int, world: int, log):
 
 def full_width_rows(ecfg, B: int, C: int, salt: int = 0) -> list[list[DecodeRow]]:
     """A decode batch filling bucket B in every DP group on scratch slot 0 at position C - 1, every row with a distinct
-    token id (so the MoE routing spreads over the experts as it does under load)."""
+    token id (so the MoE routing spreads over the experts as it does under load). The latency decode layout
+    (decode_layout "l64"): its row bucket (`ecfg.l64_rows`), row i in scheduler group i % pgroups, scratch slot 0."""
+    if getattr(ecfg, "decode_layout", "dp") == "l64":
+        R, G = ecfg.l64_rows, ecfg.pgroups
+        out = [[] for _ in range(G)]
+        for i in range(R):
+            tok = 1000 + (7919 * salt) % 150000 if R == 1 else 1000 + (7919 * i + 104729 * salt) % 150000
+            out[i % G].append(DecodeRow(0, C - 1, tok))
+        return out
     return [[DecodeRow(0, C - 1, 1000 + (7919 * (g * B + i) + 104729 * salt) % 150000) for i in range(B)]
             for g in range(ecfg.dp)]
 
@@ -159,7 +167,7 @@ def warmup(eng, ecfg, link, log, fb=_DEFAULT):
                 st0 = C - X
                 if ecfg.prefill_shape([(st0, X)]) != (X, C):  # AgentX stage 1b: a small bucket below the long range
                     st0 = C - max(ecfg.prefill_buckets)
-                h = eng.prefill_launch([PrefillChunk(0, st0, ids) for _ in range(ecfg.dp)])
+                h = eng.prefill_launch([PrefillChunk(0, st0, ids) for _ in range(getattr(ecfg, "pgroups", ecfg.dp))])
             elif kind == "spec":  # gpu-mtp plan 4: one fresh iteration (verify + acceptance + MTP draft)
                 h = eng.spec_launch(spec_full_plan(ecfg, X, C, salt=rep, solo=solo))
             else:
@@ -201,7 +209,7 @@ def warmup(eng, ecfg, link, log, fb=_DEFAULT):
                 t0 = time.perf_counter()
                 rows = full_width_rows(ecfg, B, Cp, salt=rep)
                 h = eng.decode_launch(rows)
-                h2 = fb(rows, h, [list(range(B)) for _ in range(ecfg.dp)])
+                h2 = fb(rows, h, [list(range(len(r))) for r in rows])
                 if tuple(h2.shape) != ("decode", B, Cp):
                     raise RuntimeError(f"warm-up pipelined launch {h2.shape}")
                 eng.collect(h)
@@ -572,7 +580,8 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
         pcfg["page_bytes"], pcfg["snap_bytes"] = getattr(eng, "host_unit_bytes", lambda: (1 << 20, 1 << 20))()
     sched = ReplicaScheduler(ecfg, S.EOS_IDS, chunk=S.chunk(prof), max_rows=cap, warmed=warmed, on_admit=on_admit,
                              wave_capacity=prof.wave_capacity(ecfg.dp, cap), spec=spec, continuous=prof.continuous,
-                             prefix=pcfg, coalesce=S.coalesce_config(prof), defer_steps=S.prefill_defer_steps(prof))
+                             prefix=pcfg, coalesce=S.coalesce_config(prof), defer_steps=S.prefill_defer_steps(prof),
+                             max_active=S.max_active(prof))
     if sched.cache is not None:
         log(f"prefix reuse on: {ecfg.kda_snaps} KDA snapshot slots per DP group, arena {ecfg.arena_tokens} tokens, "
             f"host tier {sched.cache.host_bytes / 2**30:.2f} GiB per rank (page {sched.cache.page_bytes} B, "
@@ -606,6 +615,8 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
                 t_launch = perf()
                 run_ops(eng, plan, log if (STEP_LOG and lead) else None)
                 h = eng.prefill_launch(plan.items) if plan.kind == "prefill" else eng.decode_launch(plan.items)
+                if plan.kind == "prefill" and getattr(eng, "halves", 1) > 1:  # the latency layout's prefill halves:
+                    h.need_ids = plan.need_ids  # no cross-half id exchange unless a prompt's head id is used
             elif busy:  # the replica just emptied: collect cycles while nothing is in flight
                 busy = False
                 gc.collect()
@@ -734,10 +745,14 @@ def main(argv=None) -> None:
                                 world_size=args.world, timeout=datetime.timedelta(hours=6))
         stage = "engine"
         ecfg = S.engine_config()
-        assert ecfg.world == args.world, (ecfg.world, args.world)
+        # the latency decode layout: the launch's ranks hold args.world / ecfg.world Engines (prefill halves) of
+        # ecfg.world ranks each; rank r is rank r % ecfg.world of its half (erank: the Engine's, the self-tests' rank)
+        assert args.world == ecfg.world * getattr(ecfg, "halves", 1), (ecfg.world, args.world)
+        erank = args.rank % ecfg.world
         t0 = time.time()
-        log(f"core {os.environ.get('NEURON_RT_VISIBLE_CORES')} building engine: {ecfg.to_dict()}")
-        eng = build_engine(ecfg, args.rank, args.world, log)
+        log(f"core {os.environ.get('NEURON_RT_VISIBLE_CORES')} building engine (rank {erank} of {ecfg.world}, launch "
+            f"rank {args.rank} of {args.world}): {ecfg.to_dict()}")
+        eng = build_engine(ecfg, erank, ecfg.world, log)
         total = 2 * len(S.warm_shapes(ecfg))
         if link:
             link.send(("warm", 0, total, "engine constructed", round(time.time() - t0, 1)))
@@ -749,7 +764,7 @@ def main(argv=None) -> None:
                 link.send(("warm", 0, total, f"selftest {rec['name']} PASS rel_err {rec['rel_err']:.2e}",
                            rec["seconds"]))
 
-        st = selftest.run_engine(eng, args.rank, args.world, log, st_progress, stub=S.stub_enabled(),
+        st = selftest.run_engine(eng, erank, ecfg.world, log, st_progress, stub=S.stub_enabled(),
                                  release=None if S.stub_enabled() else _release_quiet)
         _release(log, "self-test")
         if hasattr(eng, "alloc_pools"):
@@ -766,13 +781,13 @@ def main(argv=None) -> None:
         t_det = time.time()
         if not S.stub_enabled():
             _release_quiet()
-        det = selftest.run_determinism(eng, ecfg, args.rank, log, det_progress, combine=replica_failures,
+        det = selftest.run_determinism(eng, ecfg, erank, log, det_progress, combine=replica_failures,
                                        gather=replica_gather, admit=eng.on_admit if S.stub_enabled() else None,
                                        stub=S.stub_enabled(), fb=pipeline_launcher(eng))
         t_det = time.time() - t_det
         prof = S.profile()
         if prof.rows_per_group is None:  # R1: the row cap from the probe
-            cap, basis = cap_probe(eng, ecfg, args.rank, log)
+            cap, basis = cap_probe(eng, ecfg, erank, log)
         else:  # plan 27: a C<N> profile's fixed row cap; no probe (its shapes may be unwarmed, and N is fixed)
             cap = prof.rows_per_group
             basis = dict(row_cap=cap, medians_ms=None, samples_ms=None, rule=f"profile {prof.name}: fixed "
