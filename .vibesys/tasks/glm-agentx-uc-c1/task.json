@@ -1,0 +1,16 @@
+{
+ "suite": "agentx",
+ "profile": "AGENTX_UC_C1",
+ "allowed_chips": [
+  16
+ ],
+ "measurement": {
+  "concurrency": 1,
+  "num_dataset_entries": 8,
+  "benchmark_grace_period_s": 600,
+  "headline": "agentx_uc_c1_p90_intvty",
+  "headline_source": "p90_intvty",
+  "headline_unit": "tok/s/user",
+  "note": "scenario agentx at its defaults (warm-up 10 requests per lane, warm-up grace 1800 s, idle caps 300 s / 10 s, server token counts); no --unsafe-override; the run must come back submission_valid with zero request errors and zero context overflows, else the headline is 0. 900 s (operator rule: a sample stays at 15-20 min of harness time). 8 entries: the first 8 traces by id, i.e. the initial lane of a full run (trace 0) plus 7 for recycling. Grace 600 s: with the harness's 30 s default one long request in flight when the window closes can leave the scenario's 95% metric-coverage rule unmet and void the run at C = 1; the headline is a median TPOT, which a longer grace does not bias. Headline (operator 2026-11-28): P90 interactivity, the AgentX metric the SemiAnalysis brief reports = 1000 / p90 TPOT over the profiled requests, TPOT per request from the harness's inter_token_latency (the same source as the median, which stays a reported metric)."
+ }
+}
