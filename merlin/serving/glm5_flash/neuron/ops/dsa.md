@@ -1116,9 +1116,9 @@ front as before. Combining the two (the fused front emitting `pack_rows_t`'s lay
   come out keyless (max -1e30 / NaN) and get weight 0 in the log-sum-exp combine (the existing guard). A row whose open
   pool lies in another segment gets open slot -1 (no tail keys there). Trips stay uniform within a call (the largest
   block's count; j21); segments are separate calls.
-- **Row-packed mask (`dsa.UNION_T`, on).** PR #67's prep (`arena_union_prep`) unpacks each block's `[128, P]` mask,
+- **Row-packed mask (default when union is enabled).** PR #67's prep (`arena_union_prep`) unpacks each block's `[128, P]` mask,
   gathers its columns into slot order and re-packs it: on device 17.1 ms per 2048-row chunk at C 65,536 (19.3 ms at
-  131,072; f955b96's fixes are folded in), more than the kernel saves at 65k. With `UNION_T` the front packs its bool
+  131,072; f955b96's fixes are folded in), more than the kernel saves at 65k. In the row-packed form the front packs its bool
   mask ACROSS each block's 128 rows instead (`pack_rows_t`: per (block, pool) 16 bf16 values of 8 row bits, the same
   bytes as `pack_pools`, one TensorE matmul per block; the TP split all-gathers it as before; the small-chunk row split
   keeps the PR #67 form). The block union is then a max over 16 values, and the kernel (`dsa_prefill_attn_union_t`)
@@ -1127,9 +1127,9 @@ front as before. Combining the two (the fused front emitting `pack_rows_t`'s lay
   the `[row, slot]` mask the scan body uses. Simulator: bitwise PR #67's union kernel (same keys, same mask, same order).
 - **Prep (`arena_union_prep_t`)**, vectorized over the blocks: block union, open-pool flags (one 2048-index
   scatter_add), compaction, and the open pool's slot from a 33-pool window (every union / open pool of a block lies
-  below its largest nvis, which is at most its smallest + 32). `UNION_COMPACT = "nonzero"`: nkilib
-  `find_nonzero_indices` (GpSimd; the decode compaction's call form); "scatter": two-level cumsum + one int64 scatter
-  per block (the fallback without the lite runtime). Device, prep alone, C 65,536, T 2048: union + two-level cumsum
+  below its largest nvis, which is at most its smallest + 32). Compaction uses nkilib
+  `find_nonzero_indices` (GpSimd; the decode compaction's call form) when available, falling back to two-level cumsum + one int64 scatter
+  per block (without the lite runtime). Device, prep alone, C 65,536, T 2048: union + two-level cumsum
   0.11 ms; + the 16 scatters 8.76 ms (also 8.76 ms at 131,072: the scatters are nearly all of it, independent of P);
   with `find_nonzero_indices` 1.86 ms. The front's packing of its own 256 rows (TP 8): `pack_pools` 0.136 ms,
   `pack_rows_t` 0.097 ms.

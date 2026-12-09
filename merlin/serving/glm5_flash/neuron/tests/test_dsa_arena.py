@@ -340,7 +340,9 @@ def test_union_prep_t_equals_prep(T, C, start, row_tp, seg, compact, monkeypatch
     nkilib find_nonzero_indices compaction (simulator; needs the lite runtime)."""
     if compact == "nonzero" and dsa._NONZERO is None:
         pytest.skip("nkilib find_nonzero_indices caller not available (libtorch_neuronx_lite)")
-    monkeypatch.setattr(dsa, "UNION_COMPACT", compact)
+    if compact == "scatter":
+        monkeypatch.setattr(dsa, "_NONZERO", None)
+        monkeypatch.setattr(dsa, "_COMPACT_OVERRIDE", None)
     sel, selg, pos = _seg_inputs(T, C, start, row_tp, seed=T + start)
     nsb, nblk = C // 2048, T // 128
     st_full = dsa.pack_rows_t(selg)

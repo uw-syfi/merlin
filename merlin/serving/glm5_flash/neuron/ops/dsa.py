@@ -1301,8 +1301,8 @@ def use_arena_prefill_kernel(fn):
 # above, unchanged): for buckets of at least PREFILL_UNION_MIN_C (65536) tokens each 128-row block
 # attends only to the UNION of its rows' selected 4-key pools (`arena_union_prep`), gathered into 512-pool tiles, so a
 # block runs `ceil(|union| / 512)` tiles instead of the bucket's C / ARENA_PAGE superblocks. Issue #74: the same flag
-# covers the segmented CP prefill past CP_SEG_FROM_TOKENS (`cp_segmented_attn`, one union per context segment) and,
-# with UNION_T, the row-packed mask whose prep is one vectorized pass (`arena_union_prep_t`). See dsa.md.
+# covers the segmented CP prefill past CP_SEG_FROM_TOKENS (`cp_segmented_attn`, one union per context segment) using
+# the row-packed mask whose prep is one vectorized pass (`arena_union_prep_t`). See dsa.md.
 PREFILL_UNION = os.environ.get("GLM_DSA_PREFILL_UNION", "0") == "1"
 PREFILL_UNION_MIN_C = 65536  # buckets below this keep the scan (issue #74: 131072 -> 65536 on the device A/B; tests
 #   lower it)
@@ -1540,9 +1540,8 @@ def arena_union_prep(poolsel, pos, base, C: int, row_tp: int = 1):
 # and pool 16 values of 8 row bits, the same bytes as `pack_pools`, built by the front from its bool mask and
 # all-gathered as before) the block union is a max over 16 values, and the kernel gathers each tile slot's 16 values
 # itself (the keys' gather form) and transposes them to the [row, slot] mask: the prep is one vectorized cumsum +
-# scatter over [nblk, P] (`arena_union_prep_t`), no [128, P] tensor. UNION_T: use it wherever the front's rows are
-# whole 128-row blocks (every split but the small-chunk row split, which keeps `arena_union_prep`).
-UNION_T = True
+# scatter over [nblk, P] (`arena_union_prep_t`), no [128, P] tensor. Used wherever the front's rows are whole 128-row
+# blocks (every split except the small-chunk row split, which keeps `arena_union_prep`).
 
 
 def pack_rows_t(sel):
@@ -1596,7 +1595,7 @@ def arena_union_prep_t(sel_t, pos, base, C: int, row_tp: int = 1):
     opened = torch.zeros(nblk * P, dtype=torch.int32, device=dev).scatter_add_(0, oi.reshape(-1),
                                                                                 op.to(torch.int32).reshape(-1))
     u = (m.amax(-1) > 0) | (opened.view(nblk, P) > 0)  # [nblk, P]
-    if UNION_COMPACT == "nonzero" and (_NONZERO is not None or _COMPACT_OVERRIDE is not None):
+    if _NONZERO is not None or _COMPACT_OVERRIDE is not None:
         ids, ucnt = _union_nonzero(u)
     else:
         ui = u.to(torch.int32)
@@ -1636,10 +1635,8 @@ def arena_union_prep_t(sel_t, pos, base, C: int, row_tp: int = 1):
     return sel_p, ids_t, tiles(mid), aux, tr.expand(nblk).reshape(nblk, 1).contiguous()
 
 
-# arena_union_prep_t's compaction of the block unions: "nonzero" (nkilib find_nonzero_indices, GpSimd; device, C 65536:
-# 1.86 ms per 2048-row chunk for the whole prep) | "scatter" (two-level cumsum + one int64 scatter per block: 8.76 ms,
-# the 16 scatters are nearly all of it; also the fallback without the nkilib caller, e.g. CPU tests)
-UNION_COMPACT = "nonzero"
+# arena_union_prep_t compacts block unions with nkilib find_nonzero_indices when available (GpSimd; device C=65536:
+# 1.86 ms per 2048-row chunk for the whole prep), falling back to two-level cumsum + per-block scatter on CPU tests.
 
 
 def _union_nonzero(u):
@@ -1686,7 +1683,7 @@ def use_arena_union_t_kernel(fn):
 
 def union_t_on(C: int) -> bool:
     """Whether a prefill over bucket C runs the row-packed pool-union form (the front then builds `pack_rows_t`)."""
-    return UNION_T and (PREFILL_UNION or _ARENA_UNION_T_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C
+    return (PREFILL_UNION or _ARENA_UNION_T_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C
 
 
 def union_t_attn(q_lat, lat_sb, sel_t, pos, base, C: int, row_tp: int, lse: bool):

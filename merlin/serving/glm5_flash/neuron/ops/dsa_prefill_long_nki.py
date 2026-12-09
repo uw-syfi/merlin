@@ -225,12 +225,8 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None,
             else:
                 midx_sb = mvi = mrd = bitT = None
             lT_sb = nl.ndarray((PMAX, NCH, SB), dtype=bf16, buffer=nl.sbuf)  # keys^T [r % 128, r // 128, key]
-            s_rd = nl.ndarray((PMAX, W_SEL), dtype=sel.dtype, buffer=nl.sbuf)  # the superblock's mask rows as read
-            if selt:
-                s_int = nl.ndarray((PMAX, W_SEL), dtype=i32, buffer=nl.sbuf)
-                s_bit = nl.ndarray((PMAX, W_SEL), dtype=i32, buffer=nl.sbuf)
-                s_sb = nl.ndarray((PMAX, SB_POOLS), dtype=f32, buffer=nl.sbuf)
-            elif packed:  # unpacked here: s_sb[p, 8 m + j] = (value m >> j) & 1
+            s_rd = None if selt else nl.ndarray((PMAX, W_SEL), dtype=sel.dtype, buffer=nl.sbuf)
+            if selt or packed:  # unpacked here: s_sb[p, 8 m + j] = (value m >> j) & 1
                 s_int = nl.ndarray((PMAX, W_SEL), dtype=i32, buffer=nl.sbuf)
                 s_bit = nl.ndarray((PMAX, W_SEL), dtype=i32, buffer=nl.sbuf)
                 s_sb = nl.ndarray((PMAX, SB_POOLS), dtype=f32, buffer=nl.sbuf)
