@@ -8,16 +8,33 @@ nki = pytest.importorskip("nki")
 from merlin.serving.ergo.neuron.ops import moe  # noqa: E402
 
 
-@pytest.mark.parametrize("T,E,E_L,seed", [(1, 256, 32, 0), (8, 256, 32, 1), (32, 256, 4, 2), (5, 64, 8, 3)])
-def test_ep_tables_kernel_matches(T, E, E_L, seed):
+def _rc(T, E_L):
+    """The engine's RC: min(E_L, 8) * T, rounded up to a multiple of 128 past 128 (one-pass multi-tile kernel)."""
+    rc = min(E_L, 8) * T
+    return rc if rc <= 128 else -(-rc // 128) * 128
+
+
+@pytest.mark.parametrize("T,E,E_L,seed,full", [(1, 256, 32, 0, 0), (8, 256, 32, 1, 0), (32, 256, 4, 2, 0),
+                                               (5, 64, 8, 3, 0), (64, 256, 4, 4, 0), (128, 256, 4, 5, 0),
+                                               (96, 256, 4, 6, 1), (128, 256, 4, 7, 1)])
+def test_ep_tables_kernel_matches(T, E, E_L, seed, full):
+    """full: every token routes to every local slot (RC rows all used; compact rows / offsets past 256 need the
+    exact two-part bf16 matmul operands)."""
     from merlin.serving.ergo.neuron.ops.moe_tables_nki import ep_tables_kernel, local_rep
 
     g = torch.Generator().manual_seed(seed)
     ids = torch.stack([torch.randperm(E, generator=g)[:8] for _ in range(T)]).to(torch.int32)
     local = torch.arange(E_L, dtype=torch.int32) * (E // E_L) + 1
     ids[0, 0] = int(local[3])  # at least one local route
+    if full:
+        nonloc = torch.tensor(sorted(set(range(E)) - set(local.tolist())), dtype=torch.int32)
+        ids = torch.stack([torch.cat([local[:8], nonloc[torch.randperm(len(nonloc), generator=g)[:8 - min(E_L, 8)]]])
+                           for _ in range(T)])
+    elif T >= 64:
+        ids[::2, 0] = local[0]
+        ids[1::3, 1] = local[2]
     w = (torch.rand(T, 8, generator=g) + 0.2).to(torch.bfloat16).float()
-    RC = min(128, min(E_L, 8) * T)
+    RC = _rc(T, E_L)
     ref = moe.ep_tables_dev(ids, w, local, RC=RC)
     got = nki.simulate(nki.jit(ep_tables_kernel))[2](ids.numpy(), w.numpy(), local_rep(local).numpy(), RC=RC)
     names = ("item_e", "item_src", "item_dst_tok", "n_iter", "row_tok", "row_w", "row_slot")
@@ -28,8 +45,8 @@ def test_ep_tables_kernel_matches(T, E, E_L, seed):
 
 
 
-@pytest.mark.parametrize("T", [1, 8])
-def test_router_fused_tables_matches(T):
+@pytest.mark.parametrize("T,E_L", [(1, 32), (8, 32), (64, 4), (128, 4)])
+def test_router_fused_tables_matches(T, E_L):
     """ergo_router(local_rep=, RC=) builds the tables from its own routing = ep_tables_dev of the router's output."""
     import ml_dtypes
 
@@ -40,10 +57,9 @@ def test_router_fused_tables_matches(T):
     x = torch.randn(T, moe.H, generator=g).to(torch.bfloat16)
     gate = (torch.randn(moe.H, moe.E, generator=g) * 0.02).to(torch.bfloat16)
     bias = torch.randn(moe.E, generator=g) * 0.05
-    E_L = 32
     local = torch.arange(E_L, dtype=torch.int32) * (moe.E // E_L)
     bias[local[:3].long()] += 0.6  # some local routes
-    RC = min(128, min(E_L, 8) * T)
+    RC = _rc(T, E_L)
     bf = lambda t: t.contiguous().view(torch.uint16).numpy().view(ml_dtypes.bfloat16)  # noqa: E731
     args = (bf(x), bf(moe.router_gate_blocked(gate)), moe.router_bias_rep(bias).numpy())
     w8, ids = nki.simulate(nki.jit(ergo_router))[2](*args)

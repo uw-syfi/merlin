@@ -49,7 +49,7 @@ def _rank(rank, tp, dp, port, out_path, opts):
     ops = NeuronOps(cfg, lay, rank, Synth(cfg, 3), 32, 32, make_coll(lay, rank, cpu=True), torch.device("cpu"),
                     log=lambda *a: None, mm_dtype=torch.bfloat16)
     for k, v in opts:
-        if k in ("one_copy", "top8", "e16", "rows8", "dec_RC", "chunk", "lens"):
+        if k in ("one_copy", "top8", "e16", "rows8", "dec_RC", "chunk", "lens", "no_torch_tb"):
             continue
         ops.set_option(k, v)
     if dict(opts).get("moe_prefill") == "nki2" or dict(opts).get("moe_decode") == "nki":
@@ -87,6 +87,12 @@ def _rank(rank, tp, dp, port, out_path, opts):
             dec_RC[0] = max(dec_RC[0], RC)
             return real_tb(ids, w, local, RC, *a, **k)
         _MD.decode_tables = counted_tb
+    if dict(opts).get("no_torch_tb"):  # every decode MoE builds its tables in the fused NKI router
+        from merlin.serving.ergo.neuron.ops import moe_device as _MD
+
+        def no_tb(*a, **k):
+            raise AssertionError("torch decode_tables fallback")
+        _MD.decode_tables = no_tb
     g = lay.attn_coords(rank)[0]
     eng = ErgoEngine(cfg, lay, ops, {g: ops}, groups=[g])
     eng.keep_hidden = True
@@ -201,16 +207,19 @@ def test_nki_decode_block_rows8_rc128(tmp_path):
                 assert err < 2e-2, (kind, err)
 
 
-@pytest.mark.parametrize("one_pass", [1, 0])
-def test_nki_decode_rows32_max_rows(tmp_path, one_pass, monkeypatch):
-    """ERGO_MOE_DECODE_MAX_ROWS=32 (C32 batched verify): 32-row decode steps run NKI decode MoE."""
+@pytest.mark.parametrize("one_pass,router_mt", [(1, 0), (0, 0), (1, 1)])
+def test_nki_decode_rows32_max_rows(tmp_path, one_pass, router_mt, monkeypatch):
+    """ERGO_MOE_DECODE_MAX_ROWS=32 (C32 batched verify): 32-row decode steps run NKI decode MoE.
+    router_mt (ERGO_MOE_ROUTER_MT=1): RC 256..512 passes build their tables in the fused NKI router (no torch
+    topk + decode_tables fallback)."""
     monkeypatch.setenv("ERGO_DECODE_ROWS", "32")
     monkeypatch.setenv("ERGO_MOE_DECODE_MAX_ROWS", "32")
     monkeypatch.setenv("ERGO_MOE_DECODE_1PASS", str(one_pass))
+    monkeypatch.setenv("ERGO_MOE_ROUTER_MT", str(router_mt))
     base = (("top8", 1), ("e16", 1), ("rows8", 1))
     ref = _run(tmp_path, "ref32", base + (("block", 1),), tp=1, dp=4)
-    got = _run(tmp_path, "dec32", base + (("block", 1), ("one_copy", 1), ("moe_decode", "nki"),
-                                          ("dec_RC", 512 if one_pass else 128)), tp=1, dp=4)
+    chk = (("no_torch_tb", 1),) if router_mt else (("dec_RC", 512 if one_pass else 128),)
+    got = _run(tmp_path, "dec32", base + (("block", 1), ("one_copy", 1), ("moe_decode", "nki")) + chk, tp=1, dp=4)
     assert sum(k == "decode" for k, _, _ in ref) >= 2
     for (kind, t1, h1), (_, t0, h0) in zip(got, ref):
         assert t1 == t0, kind

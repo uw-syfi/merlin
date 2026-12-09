@@ -1,6 +1,7 @@
 """Decode work tables of the allrows EP / expert-TP kernel (`moe_ep_nki.moe_ep_decode`) as ONE NKI kernel: the same
 outputs as `moe.ep_tables_dev` (which is ~40 small torch ops; on the C1 critical path router -> tables -> experts
-they cost ~30 us per layer in a region, j145) for T <= 128 tokens, E_L <= 128 local slots, RC <= 128 compact rows.
+they cost ~30 us per layer in a region, j145) for T <= 128 tokens, E_L <= 128 local slots, RC <= 128 compact rows
+(or, batched verify with the one-pass multi-tile EP kernel, RC = 256 / 384 / 512: a multiple of 128, <= 4 x 128).
 
 `ep_tables_kernel(ids, w, local_rep, RC)`:
     ids [T, 8] int32 (global expert ids), w [T, 8] fp32 (route weights; bf16-representable values, as the router
@@ -9,8 +10,10 @@ they cost ~30 us per layer in a region, j145) for T <= 128 tokens, E_L <= 128 lo
 Returns (item_e [E_L+1, 1], item_src [E_L, T] (zeros: the allrows kernel ignores it), item_dst_tok [E_L, T],
 n_iter [1, NI_W], row_tok [RC, 1] int32, row_w [RC, 1] fp32, row_slot [RC, 1] int32).
 
-All index math is small integers (<= 256) in bf16 matmul operands / fp32 PSUM (exact); prefix sums, permutations and
-transposes are matmuls with triangular / one-hot / identity matrices made with iota.
+All index math is small integers in bf16 matmul operands / fp32 PSUM (exact); prefix sums, permutations and
+transposes are matmuls with triangular / one-hot / identity matrices made with iota. Integers <= 256 are exact in bf16;
+for RC > 256 the row offsets / compact rows (<= RC) enter a matmul as two bf16 parts hi = bf16(v), lo = v - hi (both
+exact) accumulated in one PSUM group, so the fp32 sum is exact again.
 """
 
 import nki.isa as nisa
@@ -52,7 +55,7 @@ def tables_body(idf, wsb, local_rep, RC: int, rmask=None, private: bool = False)
     T, K = idf.shape
     E_L = local_rep.shape[1]
     P = 128
-    assert T <= P and E_L <= P and RC <= P and RC >= 1, (T, E_L, RC)
+    assert T <= P and E_L <= P and RC >= 1 and (RC <= P or (RC % P == 0 and RC <= 4 * P)), (T, E_L, RC)
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
@@ -80,6 +83,31 @@ def tables_body(idf, wsb, local_rep, RC: int, rmask=None, private: bool = False)
     def mm(shape, stationary, moving):
         p_ = ps(shape)
         nisa.nc_matmul(dst=p_, stationary=stationary, moving=moving, accumulate=False)
+        y = sb(shape)
+        nisa.tensor_copy(dst=y, src=p_)
+        return y
+
+    split = RC > 256  # values up to RC no longer exact in one bf16 operand
+
+    def to_bf2(x, shape):
+        """fp32 integers x -> bf16 parts (hi, lo) with hi + lo == x exactly ((hi,) when x <= 256 is exact)."""
+        hi = to_bf(x, shape)
+        if not split:
+            return (hi,)
+        hf = sb(shape)
+        nisa.tensor_copy(dst=hf, src=hi)
+        lo = sb(shape)
+        nisa.tensor_tensor(dst=lo, data1=x, data2=hf, op=nl.subtract)
+        return hi, to_bf(lo, shape)
+
+    def mm2(shape, stationary, moving):
+        """mm with one operand given as bf16 parts (`to_bf2`): the parts' products summed in one PSUM group."""
+        sts = stationary if isinstance(stationary, tuple) else (stationary,)
+        mvs = moving if isinstance(moving, tuple) else (moving,)
+        pairs = [(a, b) for a in sts for b in mvs]
+        p_ = ps(shape)
+        for i, (a, b) in enumerate(pairs):
+            nisa.nc_matmul(dst=p_, stationary=a, moving=b, accumulate=i > 0)
         y = sb(shape)
         nisa.tensor_copy(dst=y, src=p_)
         return y
@@ -140,10 +168,10 @@ def tables_body(idf, wsb, local_rep, RC: int, rmask=None, private: bool = False)
     cnt_o = mm((E_L, 1), pt_b, cnt_b)                                   # counts in item order
     off_o = mm((E_L, 1), ltri_b[0:E_L, 0:E_L], to_bf(cnt_o, (E_L, 1)))  # exclusive prefix over items
     pm = mm((E_L, E_L), pt_b, ident_b[0:E_L, 0:E_L])                    # pm[j, e] = pt[e, j]
-    off_e = mm((E_L, 1), to_bf(pm, (E_L, E_L)), to_bf(off_o, (E_L, 1)))  # row offset of slot e
+    off_e = mm2((E_L, 1), to_bf(pm, (E_L, E_L)), to_bf2(off_o, (E_L, 1)))  # row offset of slot e
     dg = sb((E_L, E_L))
     nisa.tensor_scalar(dst=dg, data=ident[0:E_L, 0:E_L], op0=nl.multiply, operand0=off_e)
-    offrow = mm((T, E_L), ones_b[0:E_L, 0:T], to_bf(dg, (E_L, E_L)))   # [t, e] = off_e[e]
+    offrow = mm2((T, E_L), ones_b[0:E_L, 0:T], to_bf2(dg, (E_L, E_L)))  # [t, e] = off_e[e]
     posn = mm((T, E_L), ltri_b[0:T, 0:T], hit_b)                        # routes of slot e before token t
 
     # compact row of (t, e): hit ? off_e + posn : RC
@@ -152,9 +180,8 @@ def tables_body(idf, wsb, local_rep, RC: int, rmask=None, private: bool = False)
     nisa.tensor_scalar(dst=r, data=r, op0=nl.add, operand0=float(-RC))
     nisa.tensor_tensor(dst=r, data1=r, data2=hit, op=nl.multiply)
     nisa.tensor_scalar(dst=r, data=r, op0=nl.add, operand0=float(RC))
-    r_b = to_bf(r, (T, E_L))
-    rt = mm((E_L, T), r_b, ident_b[0:T, 0:T])                           # r^T [e, t]
-    dst = mm((E_L, T), pt_b, to_bf(rt, (E_L, T)))                      # [j, t] item order
+    rt = mm2((E_L, T), to_bf2(r, (T, E_L)), ident_b[0:T, 0:T])         # r^T [e, t]
+    dst = mm2((E_L, T), pt_b, to_bf2(rt, (E_L, T)))                    # [j, t] item order
 
     # inverse maps over the RC compact rows: one-hot (t -> c) per slot, accumulated over slots in ONE PSUM group
     vall = sb((T, E_L, 4), bf16)                                        # [t, e, :] = (t, wl, e, 1)
@@ -163,17 +190,23 @@ def tables_body(idf, wsb, local_rep, RC: int, rmask=None, private: bool = False)
     nisa.tensor_copy(dst=vall[:, :, 1], src=wl)
     nisa.tensor_copy(dst=vall[:, :, 2], src=iorow[0:T, 0:E_L])
     nisa.memset(dst=vall[:, :, 3], value=1.0)
-    acc = nl.ndarray((P, 512), dtype=f32, buffer=nl.psum)               # a full bank: one multi-matmul group
-    oh = sb((T, RC), bf16)
-    for e in range(E_L):
-        nisa.tensor_scalar(dst=oh, data=iorow[0:T, 0:RC], op0=nl.equal, operand0=r[:, e:e + 1])
-        nisa.nc_matmul(dst=acc[0:RC, 0:4], stationary=oh, moving=vall[:, e, :], accumulate=e > 0)
-    rows = sb((RC, 4))
-    nisa.tensor_copy(dst=rows, src=acc[0:RC, 0:4])
-    rtok = sb((RC, 1))                                                  # tok + (1 - occ) * T
-    nisa.tensor_scalar(dst=rtok, data=rows[:, 3:4], op0=nl.multiply, operand0=float(-T), op1=nl.add,
-                       operand1=float(T))
-    nisa.tensor_tensor(dst=rtok, data1=rtok, data2=rows[:, 0:1], op=nl.add)
+    # RC > 128: one 128-row tile of the compact rows per PSUM group (rows c*128 .. c*128 + 127)
+    RT = min(RC, P)
+    rows_t, rtok_t = [], []
+    for c in range(RC // RT):
+        acc = nl.ndarray((P, 512), dtype=f32, buffer=nl.psum)           # a full bank: one multi-matmul group
+        oh = sb((T, RT), bf16)
+        for e in range(E_L):
+            nisa.tensor_scalar(dst=oh, data=iorow[0:T, c * RT:(c + 1) * RT], op0=nl.equal, operand0=r[:, e:e + 1])
+            nisa.nc_matmul(dst=acc[0:RT, 0:4], stationary=oh, moving=vall[:, e, :], accumulate=e > 0)
+        rows = sb((RT, 4))
+        nisa.tensor_copy(dst=rows, src=acc[0:RT, 0:4])
+        rtok = sb((RT, 1))                                              # tok + (1 - occ) * T
+        nisa.tensor_scalar(dst=rtok, data=rows[:, 3:4], op0=nl.multiply, operand0=float(-T), op1=nl.add,
+                           operand1=float(T))
+        nisa.tensor_tensor(dst=rtok, data1=rtok, data2=rows[:, 0:1], op=nl.add)
+        rows_t.append(rows)
+        rtok_t.append(rtok)
 
     if private or pid == 0:
         def put(dst_hbm, x, shape, dt=i32):
@@ -191,9 +224,11 @@ def tables_body(idf, wsb, local_rep, RC: int, rmask=None, private: bool = False)
         nisa.memset(dst=nrow, value=0.0)
         nisa.tensor_scalar(dst=nrow, data=nrow, op0=nl.add, operand0=nact[0:1, 0:1])
         put(o_nit, nrow, (1, NI_W))
-        put(o_rtok, rtok, (RC, 1))
-        nisa.dma_copy(dst=o_rw, src=rows[:, 1:2])
-        put(o_rsl, rows[:, 2:3], (RC, 1))
+        for c, (rows, rtok) in enumerate(zip(rows_t, rtok_t)):
+            r0, r1 = c * RT, (c + 1) * RT
+            put(o_rtok[r0:r1, :], rtok, (RT, 1))
+            nisa.dma_copy(dst=o_rw[r0:r1, :], src=rows[:, 1:2])
+            put(o_rsl[r0:r1, :], rows[:, 2:3], (RT, 1))
     if private:
         return (o_item_e, o_src, o_dst, o_nit, o_rtok, o_rw, o_rsl), tuple(t_ for st in sets for t_ in st)
     return o_item_e, o_src, o_dst, o_nit, o_rtok, o_rw, o_rsl

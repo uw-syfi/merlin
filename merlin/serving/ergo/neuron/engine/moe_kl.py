@@ -23,6 +23,10 @@ DECODE_MAX_ROWS = int(os.environ.get("ERGO_MOE_DECODE_MAX_ROWS", "16"))
 # Decode MoE [routed | shared] world reduction in bf16 (half the bytes; verified j815 layer rel 1.4-1.9e-3,
 # j884 C32 v4 fr A 0 / B 1 / C 13, verify step p50 108 -> 99 ms, mean 117.5 -> 110.6 ms). Enabled in C32 profile.
 DECODE_RED_BF16 = os.environ.get("ERGO_MOE_DEC_RED_BF16", "0") == "1"
+# Batched verify (with ERGO_MOE_DECODE_1PASS): keep the fused NKI router + work tables for RC = min(E_L, 8) * T in
+# (128, 512] (T = 64..128 gathered rows at E_L 4; RC rounded up to a multiple of 128 as the one-pass EP kernel needs)
+# instead of torch topk + `decode_tables`. Opt-in until device-verified in a full region.
+ROUTER_MT = os.environ.get("ERGO_MOE_ROUTER_MT", "0") == "1"
 
 
 def _no():
@@ -95,7 +99,9 @@ def moe_decode_kl_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int,
     T = h.shape[0]
     E_L = L["local"].shape[0]
     RC = min(E_L, 8) * T
-    if "gate_b" in L and top_k == 8 and abs(scaling - math.sqrt(8.0)) < 1e-6 and RC <= 128:
+    nki_rt = RC <= 128 or (ROUTER_MT and MD.DECODE_1PASS and T <= 128 and RC <= 512)
+    if "gate_b" in L and top_k == 8 and abs(scaling - math.sqrt(8.0)) < 1e-6 and nki_rt:
+        RC = -(-RC // 128) * 128 if RC > 128 else RC
         lrep = (
             L["local_rep"]
             if "local_rep" in L
