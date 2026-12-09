@@ -1269,3 +1269,61 @@ mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster a
   B 8 decode (expected about -0.25 ms: 34 x (2.6 kernel + 4.7 clamp) us), the solo uc-c1 verify (clamp + the B 4
   quad: about 34 x (4.7 + 12) us = -0.57 ms) and the 8k1k prefill step (the KDA kernel ~12 % faster than tkg2: 34 x
   (5479 - 4786) us = -23.6 ms per 8192-row step, if the step runs the kernel at T 8192 per layer).
+
+## Latency layout (l64): the fused decode kernels at Hl 2 (`kda_hl2.py`) and stage A's chain mode
+
+The KDA decode of the 64-rank latency layout (`decode_layout="l64"`, TP32: 2 heads per rank, one per LNC2 program;
+profiles C1 / C2 / C4, wired in a later PR):
+- `kda_hl2.ip_kernel()`: stage A in place, every KDA layer;
+- `kda_hl2.chain_kernel()` + `chain_args`: the C1 MTP verify, the k + 1 rows of one request.
+
+Ported from glm5-trn2 00974375 (`ops/kda_hl2.py` c5cd3cdf; the chain mode afef5453). Stage B and its pair / quad
+chains do not run at Hp 1: their selector matmuls contract over 128 partitions against 32 Hp.
+
+**Hl-2 variant (source patch).** At Hp 1 a program has NT = 5 in-projection tiles, fewer than RING = 6. `REPL`
+patches the module text before the retained round-17 kernel, with three anchors:
+- RING 5;
+- the o_proj^T heads load right behind the last tile (no ring refill follows);
+- x^T's PSUM columns are padded to even at odd B. neuronx-cc rejects the B 1 transposes otherwise (NCC_INLA001
+  "PSUM access must be 4 byte aligned", glm-8k1k-c1 j3 / j4).
+
+Every compute instruction is the production kernel's. All three anchors still match merlin's kernel exactly (after
+#60 / issue 18). The Hl-2 ip kernel makes the same calls as the campaign's at B 1 / 2 / 4 / 8, with bitwise outputs
+and pools: those changes did not touch stage A.
+
+`patched_source` runs at import and raises a RuntimeError naming any anchor that does not occur exactly once. The
+variant lives in a content-addressed file registered as `merlin.serving.glm5_flash.neuron.ops.kda_decode_fused_nki_hl2`,
+so `nki_cache_key.source_salt` hashes its full text. The campaign's anonymous temp module fell back to the entry's
+bytecode, so a change to a helper would have reused a stale NEFF.
+
+**Chain mode** (`kda_decode_fused_tkg_ip_a_chain`, in `kda_decode_fused_nki.py`). Merlin's pair / quad chain
+machinery (stage B) is extended to stage A with one chain of all B rows (2 <= B <= NSB_ALL):
+- one SBUF state tile, updated row after row;
+- row b > 0's conv old taps are row b - 1's taps 1..3;
+- the recurrences run in row order;
+- row b's post-row state and taps go to slots_out[b], distinct from the input slot (read once, unchanged).
+
+It makes the campaign chain kernel's calls except the state tile, [128, 1, Hp, 128] instead of B rows of which the
+campaign used one. Outputs and pools are bitwise equal at B 2 / 4 / 6. Every existing entry of the module (all 18 at
+B 8 / 16, the 14 that build at B 1) makes the same calls as before with bitwise outputs and pools. The NEFFs of the
+served ip_n / ip_q / ip_q_quad (B 8) differ only in debug info and their output path.
+
+**Measured (campaign, Trn2, 64 ranks).**
+- glm-8k1k-c1 j53: the 4-row verify with the chain kernel takes 19.69 ms, against C4's non-chain 4-row step at
+  19.51 ms.
+- glm-8k1k-c1-mtp j3 / j4 (service): the device self-test `mtp_kda` (chain vs sequential one-row calls) passes
+  bitwise.
+- glm-8k1k-c1-mtp j18 NTFF: KDA goes from 1.25 ms in the R1 step to 1.69 ms in the 4-row verify.
+- glm-8k1k-c1-mtp j16: R5 costs most of R6 (the chain runs 5 sequential rows).
+- Not built: double-buffered chain state tiles (perf-sim 46.8 -> 45.3 us: the state store's WAR is not the chain's
+  cost).
+
+**CPU checks (`tests/test_kda_hl2.py`).** Simulator, on synthetic Hl-2 shards and the checkpoint's layer-4 TP32 shards
+(ranks 0 / 21):
+- `ip_kernel()` at B 1 / 2 / 4 / 8 against the compiled-torch stand-in from its own yin: state <= 1e-5, partial
+  <= 5e-4, conv bitwise.
+- The chain is bitwise B sequential `ip_kernel()` steps at the same moving width, at B 2 / 4 / 5 / 6. The campaign
+  compared it against one-row calls within 1e-6, with an xfail, because the simulator's matmuls depend on B.
+- BIRSim: the ip kernel at B 1 and the chain at B 4 against the simulator.
+
+**Dropped.** The Hl-2 copy form (`kernels()`, the stage-1 bench's) and the per-process `mkdtemp` module.
