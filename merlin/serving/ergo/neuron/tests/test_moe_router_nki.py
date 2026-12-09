@@ -82,3 +82,26 @@ def test_ergo_router_rows_kernel(T):
         d = dict(zip(ids_ref[t].tolist(), w_ref[t].tolist()))
         n_diff += sum(abs(float(w8[t, k]) - d[int(ids[t, k])]) > 1e-6 for k in range(8))
     assert n_diff <= max(1, T // 8), n_diff
+
+
+@pytest.mark.parametrize("mode", ["none", "small"])
+def test_ergo_router_static_dge_modes_equal(mode, monkeypatch):
+    """ERGO_MOE_STATIC_DGE (issue #79) changes DMA descriptor generation only: outputs equal the default mode's.
+    (The simulator checks the dma_copy arguments are valid, e.g. no trigger queue with dge_mode=none; the device
+    A/B in moe_dge.py's docstring checked bitwise equality on Trn2.)"""
+    from merlin.serving.ergo.neuron.ops import moe_dge
+    from merlin.serving.ergo.neuron.ops.moe_router_nki import ergo_router, ergo_router_rows
+    import ml_dtypes
+
+    g = torch.Generator().manual_seed(7)
+    bf = lambda t: t.contiguous().view(torch.uint16).numpy().view(ml_dtypes.bfloat16)  # noqa: E731
+    gate = bf(moe.router_gate_blocked((torch.randn(moe.H, moe.E, generator=g) * 0.02).to(torch.bfloat16)))
+    bias = moe.router_bias_rep(torch.randn(moe.E, generator=g) * 0.05).numpy()
+    for fn, T in ((ergo_router, 8), (ergo_router_rows, 256)):
+        x = bf(torch.randn(T, moe.H, generator=g).to(torch.bfloat16))
+        outs = {}
+        for m in ("", mode):
+            monkeypatch.setattr(moe_dge, "STATIC_DGE", m)
+            outs[m] = [np.asarray(o) for o in nki.simulate(nki.jit(fn))[2](x, gate, bias)]
+        for a, b in zip(outs[""], outs[mode]):
+            assert np.array_equal(a, b)

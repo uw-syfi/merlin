@@ -28,6 +28,8 @@ tuple in the simulator: j130.)
 import nki.isa as nisa
 import nki.language as nl
 
+from . import moe_dge
+
 P = 128
 FP8_MAX = 240.0  # E4M3 (trn2 float8_e4m3) largest finite
 WIDE_FIN = True
@@ -128,7 +130,7 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
             if finish else None
 
     n_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=n_sb, src=n_iter[0:1, 0:1])  # n_iter may be [1, k] / [k, 1]: entry (0, 0) is read
+    nisa.dma_copy(dst=n_sb, src=n_iter[0:1, 0:1], **moe_dge.sdge())  # n_iter may be [1, k] / [k, 1]: entry (0, 0) is read
     n_reg = nisa.register_alloc()
     nisa.register_load(dst=n_reg, src=n_sb)
     pos = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -224,7 +226,7 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
         xT[0] = xT_in
     elif allrows and not dbg & 4:
         xa_sb = nl.ndarray((T, H), dtype=bf16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=xa_sb, src=x_all[0:T, :])
+        nisa.dma_copy(dst=xa_sb, src=x_all[0:T, :], **moe_dge.sdge())
         if fu:  # x / (amax / 240) per row, in bf16, then E4M3 at the transpose evacuation
             ax = nl.ndarray((T, 1), dtype=f32, buffer=nl.sbuf)
             xj = nl.ndarray((T, H), dtype=bf16, buffer=nl.sbuf)
@@ -579,7 +581,7 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
         pnx = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.memset(dst=pnx, value=1)
         e0 = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=e0, src=item_e[0:1, :])
+        nisa.dma_copy(dst=e0, src=item_e[0:1, :], **moe_dge.sdge())
         _load_up_first(e0)
     if pf:
         # cross-iteration prefetch: item j+1's up slice is loaded during item j's down phase (the loop's
@@ -590,7 +592,7 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
         pnx = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.memset(dst=pnx, value=1)
         e0 = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=e0, src=item_e[0:1, :])
+        nisa.dma_copy(dst=e0, src=item_e[0:1, :], **moe_dge.sdge())
         _load_up1(e0)
 
     def _item_ws1(g, b, e, xs):
@@ -659,10 +661,10 @@ def moe_ep_decode(x_all, up, up_s2t, down, ds, nw, item_e, item_src, item_dst, n
         Hh = H // nprog
         fa = nl.ndarray((RC, Hh), dtype=f32, buffer=nl.sbuf)
         fb = nl.ndarray((RC, Hh), dtype=f32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=fa, src=yc[0][0:RC, p * Hh:(p + 1) * Hh], dge_mode=hw, engine=nisa.engine.sync)
-        nisa.dma_copy(dst=fb, src=yc[1][0:RC, p * Hh:(p + 1) * Hh], dge_mode=hw, engine=nisa.engine.scalar)
+        nisa.dma_copy(dst=fa, src=yc[0][0:RC, p * Hh:(p + 1) * Hh], **moe_dge.sdge(hw, nisa.engine.sync))
+        nisa.dma_copy(dst=fb, src=yc[1][0:RC, p * Hh:(p + 1) * Hh], **moe_dge.sdge(hw, nisa.engine.scalar))
         nisa.tensor_tensor(dst=fa, data1=fa, data2=fb, op=nl.add, engine=nisa.engine.vector)
-        nisa.dma_copy(dst=yf[0:RC, p * Hh:(p + 1) * Hh], src=fa)
+        nisa.dma_copy(dst=yf[0:RC, p * Hh:(p + 1) * Hh], src=fa, **moe_dge.sdge())
         return (yf, *yc) if scratch_out else yf
     if nprog == 2 and not dbg & 32:
         nisa.core_barrier(yc[0], (0, 1))
@@ -706,7 +708,7 @@ def _finish_prep(RC, H, T, ds, nw, row_tok, row_w, row_slot, gathers: bool = Tru
         nisa.memset(dst=ya, value=0.0, engine=nisa.engine.vector)
         nisa.memset(dst=yb, value=0.0, engine=nisa.engine.gpsimd)
     tk = nl.ndarray((RC, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=tk, src=row_tok[r0:r0 + RC, :])
+    nisa.dma_copy(dst=tk, src=row_tok[r0:r0 + RC, :], **moe_dge.sdge())
     tkf = nl.ndarray((RC, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=tkf, src=tk)
     vld = nl.ndarray((RC, 1), dtype=f32, buffer=nl.sbuf)
@@ -725,7 +727,7 @@ def _finish_prep(RC, H, T, ds, nw, row_tok, row_w, row_slot, gathers: bool = Tru
     ridx = nl.ndarray((RC, 1), dtype=nl.int32, buffer=nl.sbuf)
     masked_index(ridf, ridx)
     sl = nl.ndarray((RC, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=sl, src=row_slot[r0:r0 + RC, :])
+    nisa.dma_copy(dst=sl, src=row_slot[r0:r0 + RC, :], **moe_dge.sdge())
     slf = nl.ndarray((RC, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=slf, src=sl)
     sidx = nl.ndarray((RC, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -736,7 +738,7 @@ def _finish_prep(RC, H, T, ds, nw, row_tok, row_w, row_slot, gathers: bool = Tru
         nisa.dma_copy(dst=nwr, src=nw.ap(pattern=[[H, RC], [1, Hp]], offset=p * Hp, vector_offset=sidx,
                                          indirect_dim=0), oob_mode=skip)
     wr = nl.ndarray((RC, 1), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=wr, src=row_w[r0:r0 + RC, :])
+    nisa.dma_copy(dst=wr, src=row_w[r0:r0 + RC, :], **moe_dge.sdge())
     ioi = nl.ndarray((RC, T), dtype=nl.int32, buffer=nl.sbuf)
     nisa.iota(ioi, pattern=[[1, T]], offset=0, channel_multiplier=0)
     io = nl.ndarray((RC, T), dtype=f32, buffer=nl.sbuf)
@@ -872,10 +874,10 @@ def _finish_w(planes, RC, H, T, out, st, nc):
     nisa.tensor_copy(dst=sr, src=ps_s)
     if nprog > 1:
         ssx = st["ssx"]
-        nisa.dma_copy(dst=ssx[p * Q:(p + 1) * Q, :], src=sr)
+        nisa.dma_copy(dst=ssx[p * Q:(p + 1) * Q, :], src=sr, **moe_dge.sdge())
         nisa.core_barrier(ssx, (0, 1))
         so = nl.ndarray((Q, 1), dtype=f32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=so, src=ssx[(1 - p) * Q:(2 - p) * Q, :])
+        nisa.dma_copy(dst=so, src=ssx[(1 - p) * Q:(2 - p) * Q, :], **moe_dge.sdge())
         nisa.tensor_tensor(dst=sr, data1=sr, data2=so, op=nl.add)
     rstd = nl.ndarray((Q, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=rstd, data=sr, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=EPS)
@@ -889,7 +891,8 @@ def _finish_w(planes, RC, H, T, out, st, nc):
         nisa.tensor_copy(dst=osb[:, c * CW:(c + 1) * CW], src=ps_o,
                          engine=nisa.engine.vector if c % 2 == 0 else nisa.engine.scalar)
     for t in range(T):  # token t's chunks c' = rows t * nc .. t * nc + nc - 1 -> out[t, p * Hp + c' * CWe ...]
-        nisa.dma_copy(dst=out.ap(pattern=[[CWe, nc], [1, CWe]], offset=t * H + p * Hp), src=osb[t * nc:(t + 1) * nc, :])
+        nisa.dma_copy(dst=out.ap(pattern=[[CWe, nc], [1, CWe]], offset=t * H + p * Hp), src=osb[t * nc:(t + 1) * nc, :],
+                      **moe_dge.sdge())
 
 
 def _finish(planes, RC, H, T, out, st, osb=None, acc: bool = False, write: bool = True):
@@ -917,10 +920,10 @@ def _finish(planes, RC, H, T, out, st, osb=None, acc: bool = False, write: bool 
     nisa.activation_reduce(dst=sq, op=nl.square, data=ya, reduce_op=nl.add, reduce_res=ss)
     if nprog > 1:
         ssx = st["ssx"]
-        nisa.dma_copy(dst=ssx[p * RC:(p + 1) * RC, :], src=ss)
+        nisa.dma_copy(dst=ssx[p * RC:(p + 1) * RC, :], src=ss, **moe_dge.sdge())
         nisa.core_barrier(ssx, (0, 1))
         so = nl.ndarray((RC, 1), dtype=f32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=so, src=ssx[(1 - p) * RC:(2 - p) * RC, :])
+        nisa.dma_copy(dst=so, src=ssx[(1 - p) * RC:(2 - p) * RC, :], **moe_dge.sdge())
         nisa.tensor_tensor(dst=ss, data1=ss, data2=so, op=nl.add)
     rstd = nl.ndarray((RC, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=rstd, data=ss, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=EPS)
@@ -939,7 +942,7 @@ def _finish(planes, RC, H, T, out, st, osb=None, acc: bool = False, write: bool 
             nisa.tensor_copy(dst=osb[:, c * CW:(c + 1) * CW], src=ps_o,
                              engine=nisa.engine.vector if c % 2 == 0 else nisa.engine.scalar)
     if write:
-        nisa.dma_copy(dst=out[:, p * Hp:(p + 1) * Hp], src=osb)
+        nisa.dma_copy(dst=out[:, p * Hp:(p + 1) * Hp], src=osb, **moe_dge.sdge())
 
 
 def _finish_tiles(planes, RC, H, T, out, st0, ds, nw, row_tok, row_w, row_slot, gathers: bool = True):
@@ -955,7 +958,7 @@ def _finish_tiles(planes, RC, H, T, out, st0, ds, nw, row_tok, row_w, row_slot, 
     _finish(planes, P, H, T, None, st0, osb=osb, write=False)
     for i in range(1, RC // P):
         t_ = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=t_, src=row_tok[i * P:i * P + 1, 0:1])
+        nisa.dma_copy(dst=t_, src=row_tok[i * P:i * P + 1, 0:1], **moe_dge.sdge())
         tf = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=tf, src=t_)
         nisa.tensor_scalar(dst=tf, data=tf, op0=nl.less, operand0=float(T))  # 1: the tile has routes
@@ -969,7 +972,7 @@ def _finish_tiles(planes, RC, H, T, out, st0, ds, nw, row_tok, row_w, row_slot, 
             _finish(planes, P, H, T, None, st, osb=osb, acc=True, write=False)
 
         nl.fori_loop(0, reg, tile)
-    nisa.dma_copy(dst=out[:, p * Hp:(p + 1) * Hp], src=osb)
+    nisa.dma_copy(dst=out[:, p * Hp:(p + 1) * Hp], src=osb, **moe_dge.sdge())
 
 
 def route_finish(y0, ds, nw, row_tok, row_w, row_slot, T: int, y1=None, reps: int = 1):
