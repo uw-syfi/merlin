@@ -104,10 +104,10 @@ class Profile:
     world: int = WORLD  # ranks per replica (= EP of the MoE)
     tp: int = TP  # dp = world / tp
     slots: int = SLOTS
-    # c64-mtp plan 1: the MTP k = 1 verify row buckets per DP group (2 rows per request; used when MTP_K): R1 / C128
-    # serve 16 requests per group (32 rows: the gpu-mtp C 128 service), C64 serves 8 (16 rows: routed MoE M 64, the
-    # block-scaled served kernel's limit). c32-mtp plan 1: C32 serves 4 requests = 8 verify rows per group (its own
-    # bucket, not padded to 16). Smaller profiles pad to the 16-row bucket.
+    # c64-mtp plan 1: the MTP verify row buckets per DP group (k + 1 rows per request; used when MTP_K): R1 / C128
+    # serve 16 requests per group at k = 1 (32 rows: the gpu-mtp C 128 service), C64 8 (16 rows: routed MoE M 64, the
+    # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 1 (the
+    # 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2). C1 .. C4 (k = 1) pad to the 16-row bucket.
     spec_rows: tuple[int, ...] = (16,)
     # c16-mtp-r1 plan 2: the profile's MTP draft length when GLM_MTP is unset (frontend.main sets it for the ranks)
     mtp_k: int = 1
@@ -162,8 +162,13 @@ PROFILES = {
     "C1": Profile("C1", 1, (8,), 1),
     "C2": Profile("C2", 2, (8,), 1),
     "C4": Profile("C4", 4, (8,), 1),
-    "C8": Profile("C8", 8, (8,), 1),
-    "C16": Profile("C16", 16, (8,), 2),
+    # c8-mtp-r1 plan 2 / c16-mtp-r1 plan 2: MTP k = 3 (AL 3.00) in the 8-row verify bucket: 1 (C8) / 2 (C16) requests x
+    # 4 verify rows per DP group (routed MoE M 32, block-scaled), quad KDA chain, 3 chained drafts, device prefix
+    # acceptance; 350.3 / 605.1 tok/s/chip (4b2aa1c2 / 5eb50b7b). k = 3's verify rows sit on other owner ranks than
+    # k = 1's (order-sensitive world RS sums), so passkey isolation may slip one digit (c8-mtp j4: 62 / 64 placement
+    # cells): the r1 contracts accept the own key or a one-digit slip of it, never another request's key (as C32).
+    "C8": Profile("C8", 8, (8,), 1, spec_rows=(8,), mtp_k=3),
+    "C16": Profile("C16", 16, (8,), 2, spec_rows=(8,), mtp_k=3),
     # c32r1 plan 2: MTP k = 3 on the c16-mtp-r1 k-generic path: 4 requests x 4 verify rows = 16 per DP group (routed
     # MoE M 64, block-scaled), quad KDA chain, 3 chained drafts, device prefix acceptance
     "C32": Profile("C32", 32, (8,), 4, spec_rows=(16,), mtp_k=3),
