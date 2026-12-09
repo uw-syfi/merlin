@@ -506,6 +506,34 @@ def attach_batch(ops, n: int = 3, max_track: int = 32, src=None, window: int | N
 
 
 # ------------------------------------------------------------------------------------------------ warm-up
+def shared_layouts(r: int, S: int, SS: int) -> list:
+    """[(nv, np), ...]: verify blocks and plain rows per group for the two warmed CP shared-index buckets at row bucket
+    r when the verify block (S rows) is no multiple of attn's run size SS (ERGO_CP_SHARED_S): each block is
+    ceil(S / SS) runs, a plain row one; decode_index's group count G is Bt / SS while the runs fit (case a), else
+    Bt / SS + ng * (SS - 1) (case b). Each layout exceeds the next smaller bucket's rows (it launches at r) and has at
+    least one verify block. Returns [] when no such layout exists."""
+    k = -(-S // SS)
+    lo = r // 2 if r > 8 else 0
+    out = []
+    for want in ("a", "b"):
+        best = None
+        for nv in range(r // S, 0, -1):
+            for np_ in range(0, r - nv * S + 1):
+                runs, rows = nv * k + np_, nv * S + np_
+                if rows <= lo:
+                    continue
+                ok = runs <= r // SS if want == "a" else r // SS < runs <= r // SS + SS - 1
+                if ok:
+                    best = (nv, np_)
+                    break
+            if best:
+                break
+        if best is None:
+            return out
+        out.append(best)
+    return out
+
+
 def warm_cases_b(prof, ops, groups: int, ctx: list, plan: list | None = None) -> list:
     """Warm-up cases for batched DSPARK (C32): a verify step at rows per group r for each decode row bucket a verify
     step can hit (r <= the batch row cap; 16 / 32 only when ERGO_DECODE_ATTN_ROWS lists them, else the plain
@@ -536,13 +564,16 @@ def warm_cases_b(prof, ops, groups: int, ctx: list, plan: list | None = None) ->
             plain = case("decode", r, 1, x)
             R = NO.bucket(r, NO.DECODE_ROWS)
             parts = {repr(y) for y in ops.shape_parts(plain)} | {repr(("dspark", "batch", d.n, "drafter", R))}
+            lay_ = shared_layouts(r, S, CA.SHARED_S) if CA.SHARED_S > 1 and CA.SHARED_S != S and r >= S else []
+            xa = dict(nv=lay_[0][0], np=lay_[0][1]) if lay_ else {}
             out.append(dict(kind="specb_verify", B=r, n=1, ctx=x, label=f"specb_verify-r{r}-ctx{x}",
                             key=repr(("dspark", "batch", d.n) + tuple(ops.shape_key(plain))), dups=[],
-                            parts=sorted(parts), dn=d.n))
-            if CA.SHARED_S > 1 and r >= S:  # attn's shared KV read: blocks + plain rows take the other group bucket
+                            parts=sorted(parts), dn=d.n, **xa))
+            if CA.SHARED_S > 1 and r >= S and (not xa or len(lay_) > 1):
+                xb = dict(nv=lay_[1][0], np=lay_[1][1]) if lay_ else {}
                 out.append(dict(kind="specb_verify", B=r, n=1, ctx=x, mix=True, label=f"specb_verify-r{r}-mix-ctx{x}",
                                 key=repr(("dspark", "batch", d.n, "mix") + tuple(ops.shape_key(plain))), dups=[],
-                                parts=sorted(parts), dn=d.n))
+                                parts=sorted(parts), dn=d.n, **xb))
     if plan:  # tracked prefill steps: the drafter's context write at each prefill row bucket of the plan
         seen = set()
         for c in plan:
@@ -580,7 +611,9 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
     seqs, spec, rid = [], {}, 0
     for g in range(groups):
         nv = max(0, r // S - (1 if c.get("mix") else 0))  # mix: one block fewer, S plain rows (cp_attn's G = Bt / S
-        for v in range(nv):  # + ng (S - 1) bucket of ERGO_CP_SHARED_S)
+        if "nv" in c:  # + ng (S - 1) bucket of ERGO_CP_SHARED_S); explicit layouts when S is no run (shared_layouts)
+            nv = int(c["nv"])
+        for v in range(nv):
             gpages = (gated_pages(smap, npg, rid) if _gated(smap) else
                       [((j // cp + rid) % gp) * cp + j % cp for j in range(npg)])
             lpages = [(lbase + i + 7 * rid) % lp for i in range(last - lbase + 1)]
@@ -588,7 +621,7 @@ def warm_batch_b(c: dict, step: int, groups: int, global_pages: int, local_pages
                 seqs.append(SeqRows(rid, g, p + t, [3], gpages, lbase, lpages, True))
             spec[rid] = {"n": n, "drafts": [3] * n}
             rid += 1
-        for _ in range(r - nv * S):  # tracked plain decode rows (their context write + proposal)
+        for _ in range(int(c["np"]) if "np" in c else r - nv * S):  # tracked plain decode rows (context write + prop)
             gpages = (gated_pages(smap, npg, rid) if _gated(smap) else
                       [((j // cp + rid) % gp) * cp + j % cp for j in range(npg)])
             seqs.append(SeqRows(rid, g, ctx - 1, [3], gpages, window_first_page(ctx - 1),

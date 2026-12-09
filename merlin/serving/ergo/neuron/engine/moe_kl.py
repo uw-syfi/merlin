@@ -239,6 +239,95 @@ def kl_block_args(ops, layers, ws) -> dict:
     return dict(moe_fn=block_moe_kl, moe_kw=kw)
 
 
+def moe_prefill_dense_rows_body(x, a_loc, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: int, scaling: float, W: int,
+                                tsel, rm_all, ag_world, rs_world, ag_tp):
+    """SP prefill MoE on each rank's local rows (`pre_rowcoll`: o_proj RS16 + world BF16 AG64 + RS64 + boundary AG16;
+    verified j1018 8.53 vs 11.45 ms/SP layer, MoE-bitwise to `moe_prefill_dense_body`).
+
+    x [R, H]: full layer input; a_loc [R / tp, H]: this rank's block of o_proj after RS16 over attn_tp;
+    tsel [R / tp]: block row indices into x/rmask; rm_all [dp * R, 1]: group-major row mask across all DP groups.
+    """
+    from merlin.serving.ergo.neuron.ops import moe
+    from merlin.serving.ergo.neuron.ops import moe_device as MD
+    NO = _no()
+    MM, eps = NO.MM, NO.eps_g()
+    xl = x.index_select(0, tsel)
+    rm_loc = rmask.index_select(0, tsel)
+    # Zero padding rows of a_loc via where (not product) so empty-group attention launches in partial-group SP steps
+    # cannot leak NaN into the residual or world-gathered activations.
+    a_loc = torch.where(rm_loc.view(-1, 1) > 0, a_loc, torch.zeros_like(a_loc))
+    x1 = NO._gate(NO._rms(a_loc, n["post_attention_norm"], eps), xl, n["post_attention_residual"])
+    hl = NO._rms(x1, n["ffn_norm"], eps).to(MM)
+    Rl, Hd = hl.shape
+    w8l, idsl = MD._kern("router_rows")[2](hl, L["gate_b"], L["bias_r"])
+    # Gather routing first (consumed by work tables before the rows all-gather is issued).
+    rg = ag_world(torch.cat([idsl.float(), w8l.float(), hl.new_zeros(Rl, 16, dtype=torch.float32)], dim=1))
+    rm = rm_all
+    ids = torch.where(rm.view(-1, 1) > 0, rg[:, 0:8].to(torch.int32), torch.full_like(idsl[:1], -1))
+    w8 = rg[:, 8:16] * rm.view(-1, 1)
+    T = rg.shape[0]
+    E_L = L["local"].shape[0]
+    if E_L <= 16:
+        lrep = (
+            L["local_rep"]
+            if "local_rep" in L
+            else L["local"].to(torch.float32).view(1, -1).expand(128, -1).contiguous()
+        )
+        ie, isrc, ni, sw = MD._kern("prefill_tables")[2](
+            ids.to(torch.int32), w8.float(), lrep, W=W, balance=True,
+        )
+    else:
+        t = moe.prefill_tables_det_balanced(ids, w8, L["local"], W)
+        ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
+    h = ag_world(hl)
+    planes = MD._kern("ep_prefill")[2](
+        h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
+        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, **_E4.kw(L),
+    )
+    pv = planes.view(-1, T + 1, Hd)
+    routed = pv[0, :T] + pv[1, :T]
+    f = _combine(routed, x1, h, n, sh_up_T, sh_down, red=rs_world, eps=eps, bf16=True)
+    y = NO._gate(NO._rms(f, n["post_ffn_norm"], eps), x1, n["post_ffn_residual"])
+    return ag_tp(y)
+
+
+def kl_prefill_rows(ops, i: int, x, a_loc):
+    """NeuronOps `pre_rowcoll` hook: runs `moe_prefill_dense_rows_body` on this rank's local rows
+    (`x [R, H]`, `a_loc [R / tp, H]`) -> full `[R, H]` layer output (AG16 included), or `None` to decline
+    so the caller falls back to the AG16 adapter + standard FFN."""
+    import functools
+    if (getattr(ops, "_nki_L", None) is None or ops.options.get("moe_prefill", "torch") != "nki2"
+            or i not in ops._nki_L):
+        return None
+    c, Ld, Lk = ops.cfg, ops.L[i], ops._nki_L[i]
+    if not ("gate_b" in Lk and c.num_experts_per_tok == 8
+            and abs(c.moe_routed_scaling_factor - math.sqrt(8.0)) < 1e-6):
+        return None
+    R = x.shape[0]
+    tp = ops.layout.attn_tp
+    if R % tp or a_loc.shape[0] != R // tp:
+        return None
+    st = ops.__dict__.setdefault("_rows_state", {})
+    if "fn" not in st:
+        if str(ops.dev) == "cpu":
+            st["fn"] = moe_prefill_dense_rows_body
+        else:
+            from libtorch_neuronx_lite.compile.native_backend import register
+            st["fn"] = torch.compile(moe_prefill_dense_rows_body, backend=register(), fullgraph=True, dynamic=False)
+        st["ag_world"] = functools.partial(ops.coll.ag, name="world")
+        st["rs_world"] = functools.partial(ops.coll.rs, name="world")
+        st["ag_tp"] = functools.partial(ops.coll.ag, name="attn_tp")
+    if R not in st:
+        t = ops.layout.attn_coords(ops.rank)[2]
+        st[R] = torch.arange(t * (R // tp), (t + 1) * (R // tp), dtype=torch.long).to(ops.dev)
+    W, _ = prefill_capacity_static(ops.dp * R, ops.e_per, ops.layout.moe_ep, 1)
+    return ops._timed(
+        "moe_nki_rows", st["fn"], x, a_loc, Ld["n"], Ld["gate"], ops.rmask, Lk, Ld["sh_up_T"], Ld["sh_down"],
+        top_k=c.num_experts_per_tok, scaling=c.moe_routed_scaling_factor, W=W, tsel=st[R], rm_all=ops.rmask_all,
+        ag_world=st["ag_world"], rs_world=st["rs_world"], ag_tp=st["ag_tp"],
+    )
+
+
 def kl_prefill_dense(ops, i: int, x, a):
     c, Ld, Lk = ops.cfg, ops.L[i], ops._nki_L[i]
     T = ops.dp * x.shape[0]

@@ -167,6 +167,9 @@ def _sp_requests(sched, cfg, cp, tail=False):
         sched.sp_prompt0 = [rng.randrange(3, cfg.vocab_size) for _ in range(3000)]
         sched.add(0, sched.sp_prompt0, 4, ignore_eos=True)
         return rng
+    if tail == "partial":  # 2 SP steps of 4 x 512, then 900 tokens: 2-of-4-group SP step (empty groups pad)
+        sched.add(0, [rng.randrange(3, cfg.vocab_size) for _ in range(2 * 2048 + 900)], 4, ignore_eos=True)
+        return rng
     if tail:  # 2 SP steps of 4 x 512, then 5 tokens left (pieces would be 2, 1, 1, 1): the owner finishes alone
         sched.add(0, [rng.randrange(3, cfg.vocab_size) for _ in range(2 * 2048 + 5)], 4, ignore_eos=True)
         return rng
@@ -176,7 +179,7 @@ def _sp_requests(sched, cfg, cp, tail=False):
     return rng
 
 
-def _sp_rank(rank, tp, dp, port, out_path, block, cp, sp, tail=False):
+def _sp_rank(rank, tp, dp, port, out_path, block, cp, sp, tail=False, opts=None):
     import torch.distributed as dist
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=tp * dp)
     from merlin.serving.ergo.neuron.engine.model import ErgoEngine
@@ -188,6 +191,8 @@ def _sp_rank(rank, tp, dp, port, out_path, block, cp, sp, tail=False):
                     log=lambda *a: None, mm_dtype=torch.float32)
     ops.set_option("block", block)
     ops.set_option("block_prefill", block)
+    for k_, v_ in (opts or {}).items():
+        ops.set_option(k_, v_)
     g = lay.attn_coords(rank)[0]
     eng = ErgoEngine(cfg, lay, ops, {g: ops}, groups=[g])
     sched = Scheduler(replace(_prof(bool(cp)), sp_prefill=sp), dp, cp=_stripes(dp, cp), **_split_kw(lay))
@@ -208,7 +213,7 @@ def _sp_rank(rank, tp, dp, port, out_path, block, cp, sp, tail=False):
     assert sched.out_l == [0] * dp, sched.out_l
     if rank == 0:
         with open(out_path, "wb") as f:
-            pickle.dump((out, sched.stats), f)
+            pickle.dump((out, sched.stats, ops.__dict__.get("rc_steps", 0)), f)
     dist.barrier()
 
 
@@ -235,6 +240,44 @@ def test_sp_prefill_matches_per_group(tmp_path, tp, dp, block, cp, tail):
     assert res[True][1].get("sp_prefills") == 1, res[True][1]
     assert res[True][0] == res[False][0]
     assert sorted(res[True][0]) == ([0] if isinstance(cp, str) or tail is True else [0, 1])
+
+
+def _rowcoll_runs(tmp_path, tp, dp, cp, tail=False):
+    """Option `pre_rowcoll`: SP prefill steps run attention o_proj as RS16 over attn_tp, then the AG16 adapter
+    (or kl_prefill_rows under nki2); tokens match the all-reduce baseline and adopting steps are counted."""
+    import torch.multiprocessing as mp
+    res = {}
+    for rc in (0, 1):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        out = str(tmp_path / f"rc{rc}.pkl")
+        ctx = mp.get_context("spawn")
+        ps = [ctx.Process(target=_sp_rank, args=(r, tp, dp, port, out, 1, cp, True, tail, {"pre_rowcoll": rc}))
+              for r in range(tp * dp)]
+        for p in ps:
+            p.start()
+        for p in ps:
+            p.join(timeout=900)
+            assert p.exitcode == 0
+        res[rc] = pickle.load(open(out, "rb"))
+    assert res[0][2] == 0 and res[1][2] > 0, (res[0][2], res[1][2])
+    assert res[1][1].get("sp_prefills") == res[0][1].get("sp_prefills") == 1
+    assert res[1][0] == res[0][0]
+    return res
+
+
+@pytest.mark.parametrize("tp,dp,cp", [(2, 4, True), (16, 2, "kvsg8")])
+def test_sp_prefill_rowcoll_matches(tmp_path, tp, dp, cp):
+    """pre_rowcoll vs all-reduce on SP prefill steps: equal tokens."""
+    _rowcoll_runs(tmp_path, tp, dp, cp)
+
+
+def test_sp_prefill_rowcoll_partial_groups(tmp_path):
+    """pre_rowcoll on a partial-group SP step (2 of 4 groups hold pieces, R=1024; empty groups pad):
+    tokens equal the all-reduce run and padding rows do not leak."""
+    res = _rowcoll_runs(tmp_path, 2, 4, True, tail="partial")
+    assert res[1][2] >= 3, res[1][2]
 
 
 @pytest.mark.parametrize("tp,dp,cp", [(2, 4, True), (16, 2, "kvsg8")])
@@ -685,3 +728,90 @@ def test_fr_restarts_match_cold(tmp_path, short, opts):
         res[cache] = pickle.load(open(out, "rb"))
     assert res[True][0] == res[False][0] and len(res[True][0]) == (20 if short else 12), (res[True][0], res[False][0])
     assert res[True][1]["cached_tokens"] > 0 and res[True][1].get("sp_prefills", 0) > 0, res[True][1]
+
+
+def _block_rows_rank(rank, tp, dp, port, out_path, cp, opts):
+    """_rank with NeuronOps.block / decode_block counted."""
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    seen = {"block": 0, "nb": {}}
+    real_b, real_d = NO.NeuronOps.block, NO.NeuronOps.decode_block
+
+    def blk(self, *a, **k):
+        seen["block"] += 1
+        return real_b(self, *a, **k)
+
+    def dec(self, R):
+        nb = real_d(self, R)
+        seen["nb"][int(R)] = nb
+        return nb
+    NO.NeuronOps.block, NO.NeuronOps.decode_block = blk, dec
+    _rank(rank, tp, dp, port, out_path, 1, cp, 4, 0, opts)
+    with open(f"{out_path}.seen.{rank}", "wb") as f:
+        pickle.dump(seen, f)
+
+
+@pytest.mark.parametrize("tp,dp,cp", [(2, 4, True), (2, 4, False)])
+def test_block_rows_per_bucket_matches_refops(tmp_path, tp, dp, cp):
+    """Option block_rows {8: 4} on torch decode MoE: the hard guard (j964) keeps every decode step at block=1
+    (no block region runs), matching RefOps tokens. (NKI decode MoE path tested in test_block_rows_cpu.py.)"""
+    import torch.multiprocessing as mp
+    from merlin.serving.ergo.neuron.engine.model import ErgoEngine, KVPools, RefOps
+    from merlin.serving.ergo.neuron.engine.synth import Synth, reference_from_synth
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    out = str(tmp_path / "rec.pkl")
+    ctx = mp.get_context("spawn")
+    ps = [ctx.Process(target=_block_rows_rank, args=(r, tp, dp, port, out, cp, {"block_rows": {"8": 4}}))
+          for r in range(tp * dp)]
+    for p in ps:
+        p.start()
+    for p in ps:
+        p.join(timeout=600)
+        assert p.exitcode == 0
+    seen = pickle.load(open(f"{out}.seen.0", "rb"))
+    assert seen["nb"].get(8) == 1 and seen["nb"].get(1) == 1 and seen["block"] == 0, seen
+    rec = pickle.load(open(out, "rb"))[0]
+    cfg = _cfg(tp)
+    pools = {g: KVPools(cfg, (GP + 1) * max(dp, _stripes(dp, cp)), 32, cfg.num_key_value_heads, torch.float32)
+             for g in range(dp)}
+    if cp:
+        for g in range(1, dp):
+            pools[g].g = pools[0].g
+    ref = ErgoEngine(cfg, _layout(1, 1), RefOps(reference_from_synth(Synth(cfg, 3))), pools, groups=list(range(dp)))
+    for b, t in rec:
+        assert ref.forward(b) == t, (b.step, b.kind)
+
+
+def test_block_rows_option_and_shape_key():
+    """block_rows: per-bucket layers per decode region (dict or string), hard guard for non-NKI decode MoE,
+    and shape_key tracks the guarded block size."""
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine import moe_kl as MK
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+    keep = MK.DECODE_MAX_ROWS
+    MK.DECODE_MAX_ROWS = 32
+    try:
+        ops = SimpleNamespace(options={"block": 1, "block_rows": {32: 4}, "moe_decode": "nki"})
+        assert NO.NeuronOps.decode_block(ops, 32) == 4 and NO.NeuronOps.decode_block(ops, 8) == 1
+        ops.options["block"] = 2
+        assert NO.NeuronOps.decode_block(ops, 16) == 2
+        # Hard guard (j964): non-NKI decode MoE buckets fall back to block=1
+        for opts in ({"moe_decode": "torch"}, {}):
+            g = SimpleNamespace(options=dict({"block": 1, "block_rows": {32: 4, 24: 2}}, **opts))
+            assert NO.NeuronOps.decode_block(g, 32) == 1, opts
+        # Stand-in string form ("32:2") also parses cleanly
+        g_str = SimpleNamespace(options={"block": 1, "block_rows": "32:2", "moe_decode": "nki"})
+        assert NO.NeuronOps.decode_block(g_str, 32) == 2
+        MK.DECODE_MAX_ROWS = 16
+        g = SimpleNamespace(options={"block": 1, "block_rows": {24: 2, 16: 2}, "moe_decode": "nki"})
+        assert NO.NeuronOps.decode_block(g, 24) == 1 and NO.NeuronOps.decode_block(g, 16) == 2
+    finally:
+        MK.DECODE_MAX_ROWS = keep
+    with pytest.raises(ValueError):
+        NO.NeuronOps.set_option(SimpleNamespace(options={}, OPTIONS=NO.NeuronOps.OPTIONS, profile=False), "block_rows", {0: 2})
+    s = SimpleNamespace(options={}, OPTIONS=NO.NeuronOps.OPTIONS, profile=False)
+    NO.NeuronOps.set_option(s, "block_rows", "32:2,16:4")
+    assert s.options["block_rows"] == {32: 2, 16: 4}

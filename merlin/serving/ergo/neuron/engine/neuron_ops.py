@@ -45,6 +45,26 @@ def attn_rows():
 # decode-only steps' row buckets per DP group (plan_rows); 2-8 rows pad to 8 =
 #   C32's max_decode_rows, so the runtime buckets are the warm-up's (lead: nothing compiles on demand mid-benchmark)
 SP_TQ = 1024  # SP prefill launches pad each piece to at least this many rows (tails: one graph per C bucket, warmed)
+# Option pre_rowcoll (j1018/j1020/j1030): SP prefill o_proj runs as RS16 over attn_tp (each rank keeps R / tp rows in
+# a_loc); MoE layers run moe_kl.kl_prefill_rows (world BF16 AG64 + RS64 + boundary AG16), dense/fallback layers use
+# rc_ag_body (RS then AG = AR, keeping one local-attention graph per key).
+ROWCOLL_MIN_TQ = int(os.environ.get("ERGO_PRE_ROWCOLL_MIN_TQ", str(SP_TQ)) or SP_TQ)
+
+
+def rc_ag_body(a_loc, rm_loc, *, ag):
+    """pre_rowcoll adapter region: zero padding rows in this rank's a_loc [R / tp, H] via where() (not multiply, so
+    an empty-group attention NaN cannot reach the residual) and all-gather over attn_tp -> [R, H]."""
+    return ag(torch.where(rm_loc > 0, a_loc, torch.zeros_like(a_loc)), "attn_tp")
+
+
+class RsAr:
+    """pre_rowcoll: replaces attn_tp all-reduce with reduce-scatter in attention bodies; stable per NeuronOps."""
+
+    def __init__(self, coll):
+        self.coll = coll
+
+    def __call__(self, t, name):
+        return self.coll.rs(t, name) if name == "attn_tp" else self.coll.ar(t, name)
 # j773 / de21ab9: pad multi-sequence CP prefill launches to at least tq_floor(R) so they run warmed single-seq graphs
 MULTI_PAD = True
 PRE_TQ = (128, 256, 512, 1024, 2048, 4096)  # prefill launch Tq buckets
@@ -663,6 +683,7 @@ class NeuronOps:
             self.r_block = block_body
             self.r_cp = cp_attn_body
             self.r_lsync = lsync_body
+            self.r_rc_ag = rc_ag_body
             self.cp_bodies = None
             return
         from libtorch_neuronx_lite.compile.native_backend import register
@@ -675,6 +696,7 @@ class NeuronOps:
         comp = lambda f: torch.compile(f, backend=be, fullgraph=True, dynamic=False)  # noqa: E731
         self.r_attn = comp(attn_body)
         self.r_lsync = comp(lsync_body)
+        self.r_rc_ag = comp(rc_ag_body)
         self.r_dense = comp(ffn_dense_body)
         self.r_moe = comp(ffn_moe_body)
         self.r_embed = comp(embed_body)
@@ -703,8 +725,10 @@ class NeuronOps:
 
     OPTIONS = {
         "profile": bool,
+        "pre_rowcoll": int,
         "block": int,
         "block_prefill": int,
+        "block_rows": dict,
         "cp_fixed_pages": int,
         "cp_prefill_flat": int,
         "cp_flat_dq": int,
@@ -720,6 +744,8 @@ class NeuronOps:
             raise KeyError(f"unknown engine option {key!r}; known: {sorted(self.OPTIONS)}")
         if key == "profile":
             self.profile = bool(value)
+        elif key == "pre_rowcoll":
+            self.options[key] = int(value)
         elif key in ("block", "block_prefill"):
             if key == "block_prefill" and int(value) > 1 and int(self.options.get("cp_prefill_flat", 0) or 0) == 2:
                 raise ValueError("block_prefill > 1 with cp_prefill_flat=2 is not supported (persistent running state)")
@@ -727,6 +753,15 @@ class NeuronOps:
             if key == "block_prefill":
                 from . import cp_attn as CPA
                 CPA.BLOCK_SP_C = 1024 if self.options[key] > 1 else 0
+        elif key == "block_rows":
+            # Per-bucket multi-layer decode block regions (e.g. {32: 2} or "32:2,16:4"); j938/j964/j1030.
+            if isinstance(value, str):
+                value = dict(kv.split(":", 1) for kv in value.split(",") if kv.strip())
+            m = {int(k): max(1, int(v)) for k, v in dict(value or {}).items()}
+            bad = [k for k in m if k < 1]
+            if bad:
+                raise ValueError(f"block_rows: row buckets {bad} must be >= 1")
+            self.options[key] = m
         elif key == "cp_fixed_pages":
             self.options[key] = max(0, int(value))
         elif key == "cp_prefill_flat":
@@ -985,7 +1020,7 @@ class NeuronOps:
             md = md + (self.options.get("local_attn", "torch"),)
             R = bucket(rows, DECODE_ROWS)  # as plan_rows
             att = ("dec", bucket(B, attn_rows()), cdec if self.cp > 1 else kbucket(ctx), loc)
-            nb = int(self.options.get("block", 1))
+            nb = NeuronOps.decode_block(self, R)
             if self.cp > 1:
                 Bt = self.cp * bucket(B, attn_rows())
                 att = att + (1 if (c.get("ng") or self.cp) * B == 1 else Bt,)
@@ -1011,7 +1046,19 @@ class NeuronOps:
         att = ("pre", B, tq, cpre if self.cp > 1 else kbucket(ctx), loc)
         if c.get("kind") == "sp_prefill":
             att = att + ("sp",)
+        if NeuronOps._rc_case(self, c, B, tq, R, nbp):
+            att = att + ("rc",)
         return att, R, bucket(B), ("block", nbp, mp)
+
+    def _rc_case(self, c: dict, B: int, tq: int, R: int, nbp: int) -> bool:
+        """Warm-up / step case adopted by `_rowcoll_step`: at most one prefill piece per DP group (B=1),
+        Tq == R >= ROWCOLL_MIN_TQ, R % attn_tp == 0, per-layer regions."""
+        if not int((getattr(self, "options", None) or {}).get("pre_rowcoll", 0) or 0) or self.dp <= 1 or nbp > 1:
+            return False
+        if c.get("kind") not in ("prefill", "sp_prefill") or B != 1:
+            return False
+        tp_ = getattr(getattr(self, "layout", None), "attn_tp", 16)
+        return tq == R and R >= ROWCOLL_MIN_TQ and R % tp_ == 0
 
     def shape_parts(self, c: dict) -> set:
         """The compiled graphs (regions) a case runs, one element each: a warm-up covers a step when it covers every
@@ -1024,6 +1071,10 @@ class NeuronOps:
             return {("all",) + k}
         _, B, tq, C, loc = att[:5]
         sp = att[5:]
+        rt, dense = (), set()
+        if "rc" in sp:  # pre_rowcoll: tagged rows/cpq for RS16 attention + MoE rows/adapter; untagged rows for dense/embed/head
+            rt = ("rc",)
+            dense = {("rows", R, Bb, blk)}
         sfx = ()  # shape_key wraps the chunk bucket as (C, "dq") / (C, "pe") (dequant / PE-transpose chunk graphs);
         # peel first (kept as the chunk parts' suffix) so the gated-split test below sees the bucket itself.
         while isinstance(C, tuple) and len(C) == 2 and C[1] in ("dq", "pe"):
@@ -1033,10 +1084,10 @@ class NeuronOps:
             #   part's chunk region (2 tq heads) per its own C; qkv / out run the pair collectives (other graphs).
             #   cp_prefill_flat=2's rep part (SPCB-tagged) does not depend on the split part's bucket (j884).
             c0 = (("cpc", B, tq, _spcb_free(C[0]), "spl") if _spcb_free(C[0]) != C[0] else ("cpc", B, tq, C[0])) + sfx
-            return {("rows", R, Bb, blk), ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R, "spl"), c0,
-                    ("cpcs", B, tq, C[2]) + sfx}
-        return {("rows", R, Bb, blk), ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R),
-                ("cpc", B, tq, _spcb_free(C)) + sfx}
+            return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R, "spl") + rt, c0,
+                    ("cpcs", B, tq, C[2]) + sfx} | dense
+        return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R) + rt,
+                ("cpc", B, tq, _spcb_free(C)) + sfx} | dense
 
     def _check_warm(self, allq) -> None:
         """Log LOUDLY (once per key) a step whose graphs the warm-up did not compile: it compiles on demand now
@@ -1121,6 +1172,30 @@ class NeuronOps:
         if all(sq.n == 1 for sq in step.batch.seqs):  # decode: small buckets (moe: the NKI decode kernel holds <= 128
             return bucket(n, DECODE_ROWS)             # local routes per call; C1 B1 -> 1 row per group, not 16)
         return bucket(n, CP_ROWS) if self.dp > 1 else bucket(n)
+
+    def decode_block(self, R: int) -> int:
+        """Layers per decode region for row bucket R: `block_rows[R]` if present and guarded, else `block`.
+        Hard guard (j964): a `block_rows` entry applies only where block MoE takes the NKI decode body
+        (`moe_decode == 'nki'` and `R <= moe_kl.DECODE_MAX_ROWS`); buckets resolving to torch MoE stay at block=1."""
+        m = self.options.get("block_rows") or {}
+        if isinstance(m, str):  # engine_options string not passed through set_option (stand-in ops in tests)
+            m = {int(k): max(1, int(v)) for k, v in (kv.split(":", 1) for kv in m.split(",") if kv.strip())}
+        if int(R) in m:
+            from . import moe_kl as _mk
+            o = self.options
+            if not (o.get("moe_decode") == "nki" and int(R) <= int(getattr(_mk, "DECODE_MAX_ROWS", 0))):
+                seen = self.__dict__.setdefault("_block_rows_guard", set())
+                if int(R) not in seen:
+                    seen.add(int(R))
+                    import logging
+                    logging.getLogger("ergo.service").warning(
+                        "block_rows: bucket %d runs block 1 (its MoE is not the NKI decode body: moe_decode=%r, "
+                        "DECODE_MAX_ROWS=%d)",
+                        int(R), o.get("moe_decode"), int(getattr(_mk, "DECODE_MAX_ROWS", 0)),
+                    )
+                return 1
+            return int(m[int(R)] or 1)
+        return int(self.options.get("block", 1) or 1)
 
     def begin(self, step, R: int) -> None:
         """Per-step host-side index tensors (built once, shared by the layers); R = the row bucket. Attention launches
@@ -1299,6 +1374,24 @@ class NeuronOps:
             ng_ = sum(sq.n for sq in allq if sq.group == gg)
             rma[gg * R:gg * R + min(ng_, R)] = 1.0
         self._rm_all_host = rma
+        self._rc = self._rowcoll_step(allq, launches, R)
+        if self._rc:
+            tp_ = self.layout.attn_tp
+            if getattr(self, "_aloc_R", None) != R:
+                self.a_loc = torch.zeros(R // tp_, self.cfg.hidden_size, dtype=torch.float32, device=dev)
+                self._rc_orows = torch.arange(R // tp_, device=dev)
+                self._aloc_R = R
+            if "_rs_ar" not in self.__dict__:
+                self._rs_ar = RsAr(self.coll)
+            t_ = self.layout.attn_coords(self.rank)[2]
+            self._rc_rm = rm[t_ * (R // tp_):(t_ + 1) * (R // tp_)].to(dev)
+            self.__dict__["rc_steps"] = self.__dict__.get("rc_steps", 0) + 1
+            if self.__dict__["rc_steps"] == 1 and self.rank == 0:
+                import logging
+                msg = (f"pre_rowcoll: first adopting step {getattr(step.batch, 'step', '?')} (R {R}, a_loc "
+                       f"{R // tp_} rows per rank)")
+                self.log(msg)
+                logging.getLogger("ergo.service").warning(msg)
         for k in ("_dl", "_rmask_dev", "_rmask_all_dev"):
             self.__dict__.pop(k, None)
         self.a_out = torch.zeros(R + 1, self.cfg.hidden_size, dtype=torch.float32, device=dev)
@@ -1318,6 +1411,39 @@ class NeuronOps:
             return
         rows = [(sq.rid, sq.start, lambda j, pg=sq.lpages, lb=sq.lbase: pg[j - lb]) for sq, _ in mine]
         ln["idx"]["lsw"] = verify_prep(rows, B, self.tq, self.lp - 1)
+
+    def _rowcoll_step(self, allq, launches, R: int) -> bool:
+        """Option `pre_rowcoll`: this step runs attention o_proj as RS16 over attn_tp (ROWCOLL_MIN_TQ).
+        Rank-uniform: at most one prefill piece per DP group, no decode rows, single launch with B=1 and Tq=R,
+        R >= ROWCOLL_MIN_TQ, R % attn_tp == 0, per-layer regions (block_prefill=1)."""
+        if not int(self.options.get("pre_rowcoll", 0) or 0) or self.dp <= 1:
+            return False
+        if int(self.options.get("block_prefill", 1) or 1) > 1 or len(launches) != 1:
+            return False
+        ln, tp_ = launches[0], self.layout.attn_tp
+        if ln["B"] != 1 or ln["Tq"] != R or R < ROWCOLL_MIN_TQ or R % tp_:
+            return False
+        per = {}
+        for sq in allq:
+            if sq.n == 1:
+                return False
+            per[sq.group] = per.get(sq.group, 0) + 1
+        return bool(per) and all(v == 1 for v in per.values())
+
+    def _rc_path_log(self, path: str) -> None:
+        """Log once per FFN path on rank 0 when `pre_rowcoll` is active."""
+        seen = self.__dict__.setdefault("_rc_paths", set())
+        if path in seen or self.rank != 0:
+            return
+        seen.add(path)
+        import logging
+        msg = f"pre_rowcoll: FFN path {path}"
+        self.log(msg)
+        logging.getLogger("ergo.service").warning(msg)
+
+    def rowcoll_layer(self, i: int) -> bool:
+        """True when `pre_rowcoll` is active on this step (every layer; dense/fallback uses the AG16 adapter)."""
+        return bool(self.__dict__.get("_rc"))
 
     def _spec_begin(self, step, launches, gdec, scratch: int) -> None:
         """dspark: a verify block (one 1-token piece of the tracked request per DP group) gets local write slots for
@@ -1447,19 +1573,23 @@ class NeuronOps:
         return self._ffn(i, x)
 
     def _attn(self, i: int, x):
-        """Layer i's attention launches (their own regions); leaves the rows in self.a_out."""
+        """Layer i's attention launches (their own regions); leaves rows in self.a_out (or self.a_loc under
+        `pre_rowcoll`, where o_proj reduce-scatters R / tp rows per rank over attn_tp)."""
         c, Ld = self.cfg, self.L[i]
         local = Ld["kind"] == "local"
+        rc = self.rowcoll_layer(i)
+        ar_, a_out_ = (self._rs_ar, self.a_loc) if rc else (self.coll.ar, self.a_out)
         Kp, Vp = self.pools[i][0], self.pools[i][1]
         sc = tuple(self.pools[i][2:4]) if len(self.pools[i]) > 2 else None  # FP8 global KV scales
         for ln in self._dev_launches():
             if not local and self.cp > 1 and ln["Tq"] > 1:  # prefill: qkv / per-chunk / out regions
                 from . import cp_attn as CPA
                 cix = dict(ln["idx"]["cp"], bodies=self.cp_bodies)
-                CPA.cp_prefill(x, ln["idx"]["local"][0], ln["idx"]["local"][1], Ld["n"]["attention_norm"],
-                               Ld["wqkv"], Ld["n"]["q_norm"], Ld["n"]["k_norm"], Ld["wo_T"], Kp, Vp, self.a_out, cix,
+                CPA.cp_prefill(x, ln["idx"]["local"][0], self._rc_orows if rc else ln["idx"]["local"][1],
+                               Ld["n"]["attention_norm"], Ld["wqkv"], Ld["n"]["q_norm"], Ld["n"]["k_norm"],
+                               Ld["wo_T"], Kp, Vp, a_out_, cix,
                                Tq=ln["Tq"], tq=self.tq, D=c.head_dim, cp=self.cp, eps=c.rms_norm_eps,
-                               scale=c.attn_scale, impl=self.cp_impl, mm=MM, ar=self.coll.ar, ag=self.coll.ag,
+                               scale=c.attn_scale, impl=self.cp_impl, mm=MM, ar=ar_, ag=self.coll.ag,
                                a2a=self.coll.a2a, run=self._timed, sp=self.sp, sc=sc)
                 continue
             if not local and self.cp > 1:
@@ -1472,11 +1602,11 @@ class NeuronOps:
             rows, orows, cos, sin, qpos, sw, sr, kp = ln["idx"][Ld["kind"]]
             lsw = ln["idx"].get("lsw") if local else None
             self._timed(f"attn_{Ld['kind']}_{'dec' if ln['Tq'] == 1 else 'pre'}",
-                        self.r_attn, x, rows, orows, cos,
+                        self.r_attn, x, rows, self._rc_orows if rc else orows, cos,
                         sin, qpos, sw, sr, kp, Ld["n"]["attention_norm"], Ld["wqkv"], Ld["n"]["q_norm"],
-                        Ld["n"]["k_norm"], Ld["wo_T"], Kp, Vp, self.a_out, B=ln["B"], Tq=ln["Tq"], tq=self.tq,
+                        Ld["n"]["k_norm"], Ld["wo_T"], Kp, Vp, a_out_, B=ln["B"], Tq=ln["Tq"], tq=self.tq,
                         kvh=self.kvh, D=c.head_dim, eps=c.rms_norm_eps, local=local, scale=c.attn_scale,
-                        ar=self.coll.ar, ag=self.coll.ag, local_impl=self._local_impl(ln),
+                        ar=ar_, ag=self.coll.ag, local_impl=self._local_impl(ln),
                         **({"fprep": lsw} if lsw is not None else {}))
 
     def _local_impl(self, ln) -> str:
@@ -1489,6 +1619,16 @@ class NeuronOps:
     def _ffn(self, i: int, x):
         c, Ld = self.cfg, self.L[i]
         a = self.a_out[:x.shape[0]]
+        if self.rowcoll_layer(i):  # pre_rowcoll: rank's local block a_loc [R / tp, H]
+            from . import moe_kl as _mk
+            rows_ffn = getattr(_mk, "kl_prefill_rows", None)
+            if rows_ffn is not None and c.is_moe(i) and self.layout.moe_tp == 1:
+                out = rows_ffn(self, i, x, self.a_loc)
+                if out is not None:
+                    self._rc_path_log("rows")
+                    return out
+            self._rc_path_log("adapter" if c.is_moe(i) else "adapter-dense")
+            a = self._timed("rc_ag", self.r_rc_ag, self.a_loc, self._rc_rm, ag=self.coll.ag)
         if c.is_moe(i) and self.layout.moe_tp == 1:  # one kernel-layout expert copy (moe_kl.py)
             from .moe_kl import kl_active, kl_layer
             if kl_active(self):

@@ -140,10 +140,10 @@ def test_warmup_plan_bounded():
     fake.options["cp_fixed_pages"] = 2048  # the C32 / C1 default: one decode page table whatever the context
     fake.ns = 4
     ops.warmup_ctx_cp = functools.partial(NeuronOps.warmup_ctx_cp, fake)
-    cases, summ = WU.plan(S.PROFILES["C32"], ops, max_context=16384, groups=4)
+    cases, summ = WU.plan(S.PROFILES["C32F8"], ops, max_context=16384, groups=4)
     assert len(cases) <= summ["cap"] and summ["cap"] <= 68, (len(cases), summ)
-    assert {c["B"] for c in cases if c["kind"] == "decode"} == {1, S.PROFILES["C32"].max_decode_rows}
-    assert {c["n"] for c in cases if c["kind"] == "sp_prefill"} <= {S.PROFILES["C32"].prefill_chunk}
+    assert {c["B"] for c in cases if c["kind"] == "decode"} == {1, S.PROFILES["C32F8"].max_decode_rows}
+    assert {c["n"] for c in cases if c["kind"] == "sp_prefill"} <= {S.PROFILES["C32F8"].prefill_chunk}
     print("C32 warm-up cases", len(cases), summ["raw_cases"])
     b = WU.make_batch(WU.case("decode", 1, 1, 1048576, 1), 1, 4, 2050, 64, cp=4)  # (a 1M single-row batch)
     assert len(b.seqs) == 1 and len(b.seqs[0].gpages) == 8192
@@ -267,7 +267,7 @@ def test_served_c32_plan_builds_every_batch(gp):
     ops.shape_parts = NeuronOps.shape_parts.__get__(ops)
     for m in ("warmup_ctx_cp", "warmup_ctx"):
         setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
-    prof = replace(S.PROFILES["C32"], global_pages=gp)
+    prof = replace(S.PROFILES["C32F8"], global_pages=gp)
     cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
     cap = WU.kv_capacity(ops)
     have = {repr(x) for c in cases for x in ops.shape_parts(c)}
@@ -300,7 +300,7 @@ def test_spcb_ctx_past_gate_and_transitions(monkeypatch):
     ops.shape_parts = NeuronOps.shape_parts.__get__(ops)
     for m in ("warmup_ctx_cp", "warmup_ctx"):
         setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
-    prof = replace(S.PROFILES["C32"], global_pages=3600)
+    prof = replace(S.PROFILES["C32F8"], global_pages=3600)
     sc = WU.spcb_ctx(ops, 4, 1024, WU.kv_capacity(ops))
     assert sc == 98304 and spcb_tagged(ops.shape_key(WU.case("sp_prefill", 1, 1024, sc)))
     assert not spcb_tagged(ops.shape_key(WU.case("sp_prefill", 1, 1024, sc - 4096)))
@@ -325,7 +325,7 @@ def test_served_c32_plan_has_no_graphless_sp_cases(monkeypatch):
     from merlin.serving.ergo.neuron.engine.stripes import StripeMap
 
     monkeypatch.setattr(CPA, "FLAT_DQ", True)
-    prof = S.get("C32")
+    prof = S.get("C32F8")
     opts = {}
     for kv in prof.engine_options.split(";"):
         k, v = kv.split("=", 1)
@@ -438,10 +438,10 @@ def test_multi_pad_never_changes_single_sequence_launches():
     assert [NO.tq_floor(R) for R in NO.CP_ROWS] == [128, 128, 128, 512, 0, 0]
 
 
-@pytest.mark.parametrize("name,split", [("C32E4", 468), ("C32E4S", 2000)])
+@pytest.mark.parametrize("name,split", [("C32E4", 468), ("C32E4S", 2000), ("C32", 2000)])
 def test_c32e4_profile_plan_builds_every_batch(name, split):
-    """efb0e25 / 420eb02: C32E4 (s468) and C32E4S (s2000) at 10,400 pages with pre-packed E4M1 shards cover every
-    SP step up to min(kv_capacity, max_context) and pass StripeMap.check_page on every planned batch."""
+    """efb0e25 / 420eb02 / 55ed1fc: C32E4 (s468), C32E4S (s2000), and flipped C32 at 10,400 pages with pre-packed
+    E4M1 shards cover every SP step up to min(kv_capacity, max_context) and pass StripeMap.check_page."""
     from types import SimpleNamespace
 
     from merlin.serving.ergo.neuron.engine.layout import PRESETS
@@ -455,7 +455,12 @@ def test_c32e4_profile_plan_builds_every_batch(name, split):
     assert "ERGO_MOE_ONE_COPY=1" in prof.env
     sm = StripeMap(lay.attn_dp, prof.global_pages - 1, 2, lay.kv_split_from // 128, lay.kv_split_rep_pages or None)
     assert sm.R == 10399 - split
-    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options={"cp_fixed_pages": 2048, "moe_prefill": "nki2"})
+    opts = {}
+    for kv in prof.engine_options.split(";"):
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            opts[k] = int(v) if v.lstrip("-").isdigit() else v
+    ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options=opts, layout=lay)
     for m in ("shape_key", "shape_parts", "warmup_ctx_cp", "warmup_ctx"):
         setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
     cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
@@ -470,6 +475,54 @@ def test_c32e4_profile_plan_builds_every_batch(name, split):
         for s_ in WU.make_batch(c, 1, 4, prof.global_pages, prof.local_pages, cp=8, smap=sm).seqs:
             for j, G in enumerate(s_.gpages):
                 sm.check_page(j, G)
+
+
+@pytest.mark.parametrize("name,gp", [("v1cpsg8-c32", 3600), ("v1cpsg8-c32-e4m1-s2000", 10400)])
+def test_rowcoll_plan_tags_without_twin_graphs(name, gp):
+    """Option `pre_rowcoll`: B=1 prefill cases at Tq=R>=1024 carry the 'rc' tag, local-attention parts are replaced
+    (not doubled), plan grows by <= 3 parts, stays within cap, and covers every SP step."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from merlin.serving.ergo.neuron.engine.layout import PRESETS
+    from merlin.serving.ergo.neuron.engine.neuron_ops import NeuronOps
+    from merlin.serving.ergo.neuron.engine.runner import _warmup_max_ctx
+    from merlin.serving.ergo.neuron.engine.stripes import StripeMap
+
+    lay = PRESETS[name]
+
+    def plan(rc):
+        sm = StripeMap(lay.attn_dp, gp - 1, 2, lay.kv_split_from // 128, lay.kv_split_rep_pages or None)
+        opts = {}
+        for kv in S.get("C32F8").engine_options.split(";"):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                opts[k] = int(v) if v.lstrip("-").isdigit() else v
+        opts["pre_rowcoll"] = rc
+        ops = SimpleNamespace(cp=4, dp=4, ns=8, smap=sm, options=opts, layout=lay)
+        for m in ("shape_key", "shape_parts", "warmup_ctx_cp", "warmup_ctx"):
+            setattr(ops, m, getattr(NeuronOps, m).__get__(ops))
+        prof = replace(S.PROFILES["C32F8"], layout=lay.name, global_pages=gp)
+        cases, summ = WU.plan(prof, ops=ops, max_context=_warmup_max_ctx(prof), groups=4)
+        return ops, prof, cases, summ, {x for c in cases for x in ops.shape_parts(c)}
+
+    _, _, c0, _, p0 = plan(0)
+    ops, prof, c1, summ, p1 = plan(1)
+    tagged = [c for c in c1 if "rc" in ops.shape_key(c)[0]]
+    assert tagged
+    for c in c1:
+        att, R, _, _ = ops.shape_key(c)
+        want = c["kind"] in ("prefill", "sp_prefill") and c["B"] == 1 and att[2] == R \
+            and R >= 1024 and att[0] == "pre"
+        assert ("rc" in att) == want, (c["label"], att, R)
+    loc0, loc1 = [x for x in p0 if x[0] == "local"], [x for x in p1 if x[0] == "local"]
+    assert len(loc1) - len(loc0) <= 1, (sorted(loc0), sorted(loc1))
+    assert len(p1) - len(p0) <= 3 and not summ["capped"], (len(p0), len(p1))
+    have = {repr(x) for x in p1}
+    top = min(WU.kv_capacity(ops), prof.max_context)
+    miss = [cx for cx in range(8192, top + 1, 4096)
+            if not {repr(x) for x in ops.shape_parts(WU.case("sp_prefill", 1, 1024, cx))} <= have]
+    assert not miss, miss[:5]
 
 
 

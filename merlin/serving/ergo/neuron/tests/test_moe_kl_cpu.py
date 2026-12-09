@@ -49,7 +49,7 @@ def _rank(rank, tp, dp, port, out_path, opts):
     ops = NeuronOps(cfg, lay, rank, Synth(cfg, 3), 32, 32, make_coll(lay, rank, cpu=True), torch.device("cpu"),
                     log=lambda *a: None, mm_dtype=torch.bfloat16)
     for k, v in opts:
-        if k in ("one_copy", "top8", "e16", "rows8", "dec_RC", "chunk", "lens"):
+        if k in ("one_copy", "top8", "e16", "rows8", "dec_RC", "chunk", "lens", "rows"):
             continue
         ops.set_option(k, v)
     if dict(opts).get("moe_prefill") == "nki2" or dict(opts).get("moe_decode") == "nki":
@@ -72,6 +72,23 @@ def _rank(rank, tp, dp, port, out_path, opts):
         n_nki[0] += 1
         return real1(*a, **k)
     moe_kl.kl_prefill_dense = counted1
+    n_rows = [0]
+    if dict(opts).get("rows"):  # kl_prefill_rows / moe_prefill_dense_rows_body (pre_rowcoll, RS16 emulated)
+        real_kpd = moe_kl.kl_prefill_dense
+
+        def rows_kl(ops_, i_, x_, a_):
+            if ops_.dp <= 1 or x_.shape[0] % ops_.layout.attn_tp:
+                return real_kpd(ops_, i_, x_, a_)
+            R_, tp_ = x_.shape[0], ops_.layout.attn_tp
+            t_ = ops_.layout.attn_coords(ops_.rank)[2]
+            Rl_ = R_ // tp_
+            tsel_ = torch.arange(t_ * Rl_, (t_ + 1) * Rl_, device=x_.device)
+            n_rows[0] += 1
+            n_nki[0] += 1
+            out_ = moe_kl.kl_prefill_rows(ops_, i_, x_, a_.index_select(0, tsel_))
+            assert out_ is not None
+            return out_
+        moe_kl.kl_prefill_dense = rows_kl
     real_b = moe_kl.moe_prefill_dense_body
 
     def counted_b(*a, **k):
@@ -109,6 +126,7 @@ def _rank(rank, tp, dp, port, out_path, opts):
         rec.append((b.kind, t, None if eng.last_hidden is None else eng.last_hidden.clone()))
         eng.last_hidden = None
     assert (n_nki[0] > 0) == (dict(opts).get("moe_prefill") == "nki2"), n_nki
+    assert (n_rows[0] > 0) == bool(dict(opts).get("rows")), n_rows
     assert dec_RC[0] == dict(opts).get("dec_RC", 0), dec_RC
     assert (n_dec[0] > 0) == (dict(opts).get("moe_decode") == "nki"), n_dec  # the NKI decode path really ran  # the NKI prefill path really ran
     if rank == 0:
@@ -234,3 +252,19 @@ def test_nki2_lone_group_tail_matches_torch(tmp_path, lens, chunk):
         assert t1 == t0, (kind, errs)
     print("lone-group", lens, chunk, "steps", [k for k, _, _ in ref], "errs", [(k, round(e, 5)) for k, e in errs])
     assert all(e < 2e-2 for _, e in errs), errs
+
+
+def test_nki2_prefill_rows_body(tmp_path):
+    """moe_prefill_dense_rows_body via kl_prefill_rows (pre_rowcoll): SP prefill MoE on each rank's local rows
+    (RS16 emulated, world BF16 AG64, RS64 reduction, tail on local rows, AG16 out) is bitwise identical to
+    moe_prefill_dense_body."""
+    base = (("top8", 1), ("moe_prefill", "nki2"))
+    ref = _run(tmp_path, "d", base)
+    got = _run(tmp_path, "r", base + (("rows", 1),))
+    n = 0
+    for (kind, t1, h1), (_, t0, h0) in zip(got, ref):
+        assert t1 == t0, kind
+        if h0 is not None and kind == "prefill":
+            assert torch.equal(h1, h0), (h1.float() - h0.float()).abs().max()
+            n += 1
+    assert n >= 1

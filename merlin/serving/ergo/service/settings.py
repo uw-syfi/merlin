@@ -131,6 +131,14 @@ PROFILES["C32F8"] = replace(PROFILES["C32"], name="C32F8")
 PROFILES["C32E4"] = replace(PROFILES["C32"], name="C32E4", layout="v1cpsg8-c32-e4m1",
                             global_pages=10400, dspark_batch_global_pages=10400)
 PROFILES["C32E4S"] = replace(PROFILES["C32E4"], name="C32E4S", layout="v1cpsg8-c32-e4m1-s2000")
+# Default C32 = the j1030 E4M1 production bundle (upstream 55ed1fc): C32E4S (6-bit E4M1 shards, 10,400 pages, 2,000
+# split pages/rank) + dspark_n=6 + block_rows=32:2 + pre_rowcoll=1 (WRUN8 and balanced NKI prefill work tables are
+# already unconditional defaults). Verified j1030 (all 6 stages PASS, 0 on-demand, fr A 0/B 1/C 19, band-2 22.821 GiB
+# vs 23.44 bar, ready 505 s, paging 0.3%). FP8 baseline remains available as C32F8.
+PROFILES["C32"] = replace(
+    PROFILES["C32E4S"], name="C32", dspark_n=6,
+    engine_options=PROFILES["C32E4S"].engine_options + ";block_rows=32:2;pre_rowcoll=1",
+)
 
 
 def get(name: str) -> Profile:

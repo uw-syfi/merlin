@@ -225,7 +225,8 @@ class ErgoEngine:
             self.ops.begin(step, R)
             opts = getattr(self.ops, "options", {})
             decode_only = all(s.n == 1 for s in batch.seqs)
-            nb = int(opts.get("block", 1)) if decode_only else int(opts.get("block_prefill", 1) or 1)
+            nb = (self.ops.decode_block(R) if hasattr(self.ops, "decode_block") else int(opts.get("block", 1))) \
+                if decode_only else int(opts.get("block_prefill", 1) or 1)
             if not decode_only and nb > 1:  # multi-layer prefill regions only for SP steps
                 pre = [s for s in batch.seqs if s.n > 1]
                 if not (len(pre) > 1 and len({s.rid for s in pre}) == 1):

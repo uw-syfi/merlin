@@ -10,6 +10,7 @@ position, applied inside the drafter's device output), the same with attn's shar
 
 from __future__ import annotations
 
+import os
 import pickle
 import random
 import socket
@@ -21,7 +22,7 @@ torch = pytest.importorskip("torch")
 
 from merlin.serving.ergo.neuron.tests.test_neuron_ops_dp_cpu import GP, _cfg, _layout, _prof, _stripes  # noqa: E402
 
-N = 3
+N = int(os.environ.get("ERGO_TEST_DSPARK_N", "3") or 3)
 LENS = {0: 300, 1: 120, 2: 520, 3: 90, 4: 210}
 MAXTOK = {0: 24, 1: 30, 2: 18, 3: 26, 4: 22}
 ARRIVE = {0: 0, 1: 0, 2: 3, 3: 8, 4: 15}  # scheduler steps
@@ -68,7 +69,7 @@ def _rank(rank, tp, dp, port, out_path, mode, ref_path, cp=True, local="torch"):
     import torch.distributed as dist
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=tp * dp)
     from merlin.serving.ergo.neuron.engine import cp_attn as CA
-    CA.SHARED_S = N + 1 if mode == "shared" else 0  # attn's shared KV read of each verify block (ERGO_CP_SHARED_S)
+    CA.SHARED_S = (int(os.environ.get("ERGO_TEST_SHARED_S", "0") or 0) or N + 1) if mode == "shared" else 0
     from merlin.serving.ergo.dspark.batch_drafter import BatchDrafter
     from merlin.serving.ergo.dspark.drafter import synth_draft
     from merlin.serving.ergo.neuron.engine.model import ErgoEngine
@@ -86,7 +87,6 @@ def _rank(rank, tp, dp, port, out_path, mode, ref_path, cp=True, local="torch"):
     prompts = _prompts(cfg)
     if not plain:
         d = BatchDrafter(ops, synth_draft(cfg, window=64), n=N, max_track=4)
-        import os
         assert isinstance(d.RK[0], tuple) == (os.environ.get("ERGO_DSPARK_RING8") == "1"), type(d.RK[0])
         ops.dspark = d
         d.log = []  # each rid's own proposals (parity with draft_ref)
@@ -273,3 +273,27 @@ def test_batched_verify_fp8_kv_committed_bytes(tmp_path):
         assert len(common) >= 0.9 * len(plain["kv"]), (len(common), len(plain["kv"]))
         assert not b8, sorted(b8)[:10]
         assert max(srel.values(), default=0) < 1e-5, sorted(srel.items(), key=lambda kv: -kv[1])[:5]
+
+
+@pytest.mark.parametrize("n", [5, 6])
+def test_batched_verify_n5_shared4_equals_plain(tmp_path, monkeypatch, n):
+    """dspark_n=5/6 at C32 layout (verify blocks of S=6/7 rows) with attn's shared KV read in runs of 4
+    (ERGO_CP_SHARED_S=4): full warm-up plan (explicit shared_layouts) and serving match plain greedy tokens."""
+    import sys
+    monkeypatch.setenv("ERGO_TEST_DSPARK_N", str(n))
+    monkeypatch.setenv("ERGO_TEST_SHARED_S", "4")
+    mod = sys.modules[__name__]
+    monkeypatch.setattr(mod, "N", n)
+    ref_path, plain = _run(tmp_path, "plain")
+    for mode in ("oracle", "shared", "real"):
+        r = _run(tmp_path, mode, ref_path)[1]
+        st = r["stats"]
+        assert r["outs"] == plain["outs"], mode
+        assert st["drafter"].get("accept_mismatch", 0) == 0, st["drafter"]
+        assert st.get("spec_blocks", 0) >= 5, st
+        if mode in ("oracle", "shared"):
+            assert st["spec_accepted"] >= st["spec_blocks"], st
+        else:
+            pairs = _ref_drafts(r["log"], _prompts(_cfg(2)), plain["outs"], 2)
+            same = sum(a == b for _, a, b in pairs)
+            assert len(pairs) >= 10 and same == len(pairs), [p for p in pairs if p[1] != p[2]][:5]

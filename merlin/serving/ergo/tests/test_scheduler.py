@@ -177,10 +177,10 @@ def test_c1_and_c32_profile_config():
     assert p1.dspark_n == 3 and p1.dspark_batch == 0
     assert e1["ERGO_DSPARK_WINDOW"] == "32768" and e1["ERGO_DSPARK_AHEAD"] == "1"
 
-    p32 = S.get("C32")
+    p32 = S.get("C32F8")
     o32 = dict(o.split("=", 1) for o in p32.engine_options.split(";"))
     assert o32["block"] == "1" and o32["local_attn"] == "torch" and o32["cp_prefill_flat"] == "2"
-    e32 = _env("C32")
+    e32 = _env("C32F8")
     assert e32.get("ERGO_PIPELINE", "0") == "0"
     assert e32["ERGO_CP_FLAT_PAGES"] == "64" and e32["ERGO_MOE_DEC_RED_BF16"] == "1"
     assert e32["ERGO_WARMUP_TRANSITIONS"] == "1" and e32["ERGO_WARMUP_PAST_GATE"] == "1"
@@ -190,19 +190,18 @@ def test_c1_and_c32_profile_config():
 
 
 def test_c32_dspark_batch_row_buckets(monkeypatch):
-    """C32 (batched DSPARK by default): 16 / 32 decode row buckets (attention follows: no ERGO_DECODE_ATTN_ROWS),
-    one-pass decode MoE, shared KV read, BF16 draft rings (no RING8), 3600 global pages; plain decode one override away
-    (dspark_n=0: plain env, 3900 pages, base Scheduler)."""
-    env = _env("C32")
+    """C32F8 (FP8 C32 with batched DSPARK): 16 / 32 decode row buckets, one-pass decode MoE, shared KV read,
+    BF16 draft rings (no RING8), 3600 global pages; plain decode one override away (dspark_n=0 -> 3900 pages)."""
+    env = _env("C32F8")
     assert env["ERGO_DECODE_ROWS"] == "8,16,32,64,256,1024" and "ERGO_DECODE_ATTN_ROWS" not in env
     assert env["ERGO_MOE_DECODE_1PASS"] == "1" and env["ERGO_MOE_DECODE_MAX_ROWS"] == "32"
     assert env["ERGO_CP_SHARED_S"] == "4" and "ERGO_CP_SHARED_LOOP" not in env
     assert "ERGO_DSPARK_RING8" not in env
     assert env["ERGO_MOE_ONE_COPY"] == "1"
-    assert S.get("C32").global_pages == 3600 and S.PROFILES["C32"].global_pages == 3900
+    assert S.get("C32F8").global_pages == 3600 and S.PROFILES["C32F8"].global_pages == 3900
     monkeypatch.setenv("ERGO_PROFILE_OVERRIDES", "dspark_n=0")
-    p = S.get("C32")
-    env = _env("C32")
+    p = S.get("C32F8")
+    env = _env("C32F8")
     assert p.global_pages == 3900 and env["ERGO_DECODE_ROWS"] == "8,64,256,1024"
     assert "ERGO_MOE_DECODE_1PASS" not in env and "ERGO_DSPARK_RING8" not in env and "ERGO_CP_SHARED_S" not in env
     assert type(make_scheduler(p, 4, 64, 32, host_pages=8, max_seqs=8)) is Scheduler
@@ -277,15 +276,37 @@ def test_admit_hit_first_orders_cached_prefixes_first():
 
 
 def test_c32_profile_gated_split():
-    """C32 runs the FP8 gated KV split at 3900 global pages per rank (3600 with batched DSPARK, its default) with a
-    24576-page host tier and capacity-aware SP scheduling."""
+    """C32F8 (FP8 C32 fallback) runs the FP8 gated KV split at 3900 global pages per rank (3600 with batched DSPARK)
+    with a 24576-page host tier and capacity-aware SP scheduling."""
     from merlin.serving.ergo.neuron.engine import layout as LY
-    p = S.get("C32")
+    p = S.get("C32F8")
     lay = LY.get(p.layout)
-    assert p.layout == "v1cpsg8-c32" and S.PROFILES["C32"].global_pages == 3900 and p.global_pages == 3600
+    assert p.layout == "v1cpsg8-c32" and S.PROFILES["C32F8"].global_pages == 3900 and p.global_pages == 3600
     assert lay.kv_split and lay.global_kv_dtype == "fp8"
     assert p.host_pages == 24576 and p.sp_oldest and p.admit_hit_first and p.admit_dedup and p.admit_skip_s == 600
     assert p.decode_target_ms == 600 and p.sp_resume_min == 2048 and p.admit_age_s == 0
+
+
+def test_c32_is_the_e4m1_bundle():
+    """j1030 / 55ed1fc: default C32 is the 6-bit E4M1 bundle = C32E4S (v1cpsg8-c32-e4m1-s2000, 10,400 pages, 2,000
+    split pages/rank) + dspark_n=6 + block_rows=32:2 + pre_rowcoll=1, differing from C32F8 in exactly those fields."""
+    from dataclasses import fields
+    from merlin.serving.ergo.neuron.engine.runner import SHARDS_FOR
+    from merlin.serving.ergo.service.spec_batch import BatchSpecScheduler
+
+    a, f8 = S.PROFILES["C32"], S.PROFILES["C32F8"]
+    p, env = S.get("C32"), _env("C32")
+    assert p.layout == "v1cpsg8-c32-e4m1-s2000" and SHARDS_FOR[p.layout] == "v1-c32-e4m1"
+    assert p.global_pages == 10400 and a.global_pages == a.dspark_batch_global_pages == 10400
+    assert p.dspark_n == 6 and p.dspark_batch == 1 and "ERGO_DSPARK_WINDOW" not in env
+    eo = p.engine_options.split(";")
+    f8_eo = f8.engine_options.split(";")
+    assert eo[:len(f8_eo)] == f8_eo
+    assert eo[len(f8_eo):] == ["block_rows=32:2", "pre_rowcoll=1"]
+    assert env == _env("C32F8")
+    diff = {x.name for x in fields(a) if getattr(a, x.name) != getattr(f8, x.name)}
+    assert diff == {"name", "layout", "global_pages", "dspark_batch_global_pages", "dspark_n", "engine_options"}, diff
+    assert isinstance(make_scheduler(p, 4, 64, 32, host_pages=8, max_seqs=8), BatchSpecScheduler)
 
 
 def test_decode_target_raises_decode_share():
