@@ -586,13 +586,22 @@ def test_c32_plan_covers_mixed_prefill_steps_with_a_one_row_piece(monkeypatch):
         return out
 
     assert not miss([(1, 201472, 1024), (2, 109568, 1024), (3, 71552, 1)], [0, 1, 2])
+    # 83618ca (j1048 cp_pre_out on demand): one request's two 995-row SP pieces at ~97k next to a 1-row piece
+    assert not miss([(0, 96000, 995), (1, 96995, 995), (3, 71552, 1)], [0, 0, 9])
+
+    def cpq(c):
+        return [x for x in ops.shape_parts(c) if x[0] == "cpq"]
+
+    long_, short_ = WU.case("sp_prefill", 1, 995, 97990), WU.case("sp_prefill", 1, 1024, 3072)
+    long_["mixed"] = short_["mixed"] = True
+    assert cpq(long_) != cpq(short_) and all(x[-1] == "b" for x in cpq(long_)), (cpq(long_), cpq(short_))
     rng = random.Random(3)
     for _ in range(200):
         k = rng.choice([1, 2, 3])
         gs = rng.sample(range(4), k + 1)
-        if rng.random() < 0.3:  # SP tail: one request's consecutive pieces
-            b = rng.randrange(4096, 800000)
-            rows, rids = [(g, b + i * 1024, 1024) for i, g in enumerate(gs[:k])], [0] * k
+        if rng.random() < 0.3:  # SP tail: one request's consecutive pieces (full chunk or shorter tail)
+            b, pn = rng.randrange(4096, 800000), rng.choice([1024, 995, 700])
+            rows, rids = [(g, b + i * pn, pn) for i, g in enumerate(gs[:k])], [0] * k
         else:
             rows, rids = [(g, rng.randrange(0, 900000), 1024) for g in gs[:k]], list(range(k))
         rows.append((gs[k], rng.randrange(1, 900000), 1))
@@ -601,8 +610,8 @@ def test_c32_plan_covers_mixed_prefill_steps_with_a_one_row_piece(monkeypatch):
         assert not miss(rows, rids + [9, 10][:len(rows) - k]), rows
     pd = [c for c in cases if c["kind"] == "pre_dec"]
     assert {c["dg"] for c in pd} == {1, 2} and {c["sub"] for c in pd} == {"prefill", "sp_prefill"}
-    assert len(pd) <= 9 and len({repr(x) for c in pd for x in ops.shape_parts(c)} - {repr(x) for c in cases if c[
-        "kind"] != "pre_dec" for x in ops.shape_parts(c)}) <= 12
+    assert len(pd) <= 12 and len({repr(x) for c in pd for x in ops.shape_parts(c)} - {repr(x) for c in cases if c[
+        "kind"] != "pre_dec" for x in ops.shape_parts(c)}) <= 16
     for c in pd:
         b = WU.make_batch(c, 1, 4, prof.global_pages, prof.local_pages, cp=8, smap=sm)
         one = [s_ for s_ in b.seqs if s_.n == 1]

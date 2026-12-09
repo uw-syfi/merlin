@@ -224,7 +224,7 @@ def _plan_parts(prof, ops, ctx, decode_buckets, sp, groups, maxc, full_ctx, chun
         for sub in ("prefill", "sp_prefill"):
             for dg, db in ((1, 1), (2, 1), (1, 2)):  # (groups with 1-row pieces, pieces per group)
                 mult = 1 if sub == "prefill" else groups - dg  # (SP: the request's pieces before ctx)
-                for cx in sorted({mult * n, mult * n + 1535, 131072} | {cx_ + mult * n for cx_ in past}):
+                for cx in sorted({mult * n, mult * n + 1535, 98304, 131072} | {cx_ + mult * n for cx_ in past}):
                     if cx > top:
                         continue
                     for dcx in sorted({4096} | set(past)):

@@ -1402,9 +1402,12 @@ class NeuronOps:
             #   part's chunk region (2 tq heads) per its own C; qkv / out run the pair collectives (other graphs).
             #   cp_prefill_flat=2's rep part (SPCB-tagged) does not depend on the split part's bucket (j884).
             c0 = (("cpc", B, tq, _spcb_free(C[0]), "spl") if _spcb_free(C[0]) != C[0] else ("cpc", B, tq, C[0])) + sfx
-            return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R, "spl") + rt, c0,
+            ob = (("b",) if _spcb_free(C[0]) != C[0] else ()) + (("bs",) if _spcb_free(C[2]) != C[2] else ())
+            return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R, "spl") + rt + ob, c0,
                     ("cpcs", B, tq, C[2]) + sfx} | dense
-        return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R) + rt,
+        ob = ("b",) if _spcb_free(C) != C else ()  # 83618ca (j1048): long-context SP cp_pre_out takes one all-groups
+        #   partial block (cp_prefill_flat=2) instead of cp per-group blocks — distinct graph at the same Tq
+        return {("rows", R, Bb, blk) + rt, ("local", B, tq, loc, R) + sp, ("cpq", B, tq, R) + rt + ob,
                 ("cpc", B, tq, _spcb_free(C)) + sfx} | dense
 
     def _check_warm(self, allq, R: int = 0) -> None:
