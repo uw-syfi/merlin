@@ -420,4 +420,85 @@ def test_prefill_tables_nki_balance_kernel_bitwise_sim(case):
         )
 
 
+@pytest.mark.parametrize("G,frac,E_L", [(2, 0.9, 4), (4, 0.9, 4), (4, 0.3, 3), (2, 0.0, 4)])
+def test_prefill_group_tables(G, frac, E_L):
+    """#45 weight-stationary schedule: same route multiset per program, every group one expert, equal tier counts on
+    both programs, the slot count per program unchanged (fits W)."""
+    from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
+    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import group_tiers
+    g = torch.Generator().manual_seed(43)
+    T, E, k = 1500, 64, 4
+    local = torch.tensor([1, 4, 6, 7][:E_L])
+    ids = _skewed(g, T, E, k, 1, frac)
+    ids[-5:] = -1
+    w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
+    w[-5:] = 0.0
+    W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
+    a = moe.prefill_tables_det_balanced(ids, w, local, W)
+    b = moe.prefill_group_tables(a["item_e"], a["item_src"], a["slot_w"], a["n_items"], G, T)
+    tiers = group_tiers(G)
+    assert b["n_items"].shape == (2, len(tiers)) and torch.equal(b["n_items"][0], b["n_items"][1])
+    n_rows = sum(int(c) * s for c, s in zip(b["n_items"][0], tiers))
+    assert n_rows == int(a["n_items"][0])
+    for p_ in range(2):
+        def items(tb, n):
+            rows = [p_ + 2 * j for j in range(n)]
+            return sorted((int(tb["item_e"][r]), tuple(tb["item_src"][r].tolist()), tuple(tb["slot_w"][r].tolist()))
+                          for r in rows if bool((tb["item_src"][r] < T).any()))
+        assert items(a, int(a["n_items"][p_])) == items(b, n_rows)
+        j = 0
+        for c, s in zip(b["n_items"][0].tolist(), tiers):
+            for _ in range(c):
+                es = {int(b["item_e"][p_ + 2 * (j + i)]) for i in range(s)}
+                assert len(es) == 1, (s, es)
+                j += s
+    if frac >= 0.9:
+        assert int(b["n_items"][0][0]) >= 1  # the hot expert forms full groups
+
+
+@pytest.mark.parametrize("G,fp8x", [(2, False), (4, False), (4, True)])
+def test_prefill_wsg_sim(G, fp8x):
+    """#45 weight-stationary group path (opt-in gsz / fp8x) vs the served kernel on the same balanced tables: BF16
+    matches up to the bf16-plane accumulation order (items reorder into tiers; the per-item math is bitwise),
+    FP8xFP8 double_row is within the E4M3 activation error (~4% rel_l2 here, see KNOWN_DEAD_ENDS.md)."""
+    from merlin.serving.ergo.neuron.engine.moe_kl import prefill_capacity_static
+    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import moe_ep_prefill
+    g = torch.Generator().manual_seed(47)
+    T, Hd, I, E, E_L, k = 1100, 2048, 512, 16, 4, 4
+    local = torch.tensor([1, 4, 6, 7])
+    up, down = rand_fp8(g, E_L, Hd, I), rand_fp8(g, E_L, I, Hd)
+    up_s, dn_s = rand_pow2(g, E_L, I, lo=-12, hi=-8), rand_pow2(g, E_L, Hd, lo=-10, hi=-6)
+    nw = 1 + 0.1 * torch.randn(E_L, Hd, generator=g)
+    ka = moe_layout.kernel_args(up, up_s, down, dn_s, nprog=2, qblocked=True)
+    x = torch.randn(T, Hd, generator=g).to(torch.bfloat16)
+    ids = _skewed(g, T, E, k, 1, 0.9)
+    ids[-4:] = -1
+    w = (torch.rand(T, k, generator=g) + 0.2).to(torch.bfloat16).float()
+    w[-4:] = 0.0
+    W, _ = prefill_capacity_static(T, E_L, 1, 1, K=k)
+    a = moe.prefill_tables_det_balanced(ids, w, local, W)
+
+    def run(tb, **kw):
+        o = nki.simulate(nki.jit(moe_ep_prefill))[2](bf(x), f8(ka["up"]), ka["up_s2t"].numpy(), f8(ka["down"]),
+                                                      dn_s.numpy(), nw.numpy(), tb["item_e"].numpy(),
+                                                      tb["item_src"].numpy(), tb["n_items"].numpy(),
+                                                      slot_w=tb["slot_w"].numpy(), planes_bf16=True, x_exact=True,
+                                                      fepi=True, dn_qb=True, **kw)
+        o = torch.from_numpy(np.asarray(o).view(np.uint16).astype(np.int32)).to(torch.int16).view(torch.bfloat16)
+        o = o.float().view(2, T + 1, Hd)
+        return o[0, :T] + o[1, :T]
+
+    base = run(a)
+    b = moe.prefill_group_tables(a["item_e"], a["item_src"], a["slot_w"], a["n_items"], G, T)
+    assert int(b["n_items"][0][0]) >= 1, b["n_items"]  # at least one full G group per program
+    got = run(b, gsz=G, fp8x=fp8x)
+    ref = routed_ref(x, ids, w, local, up, up_s, down, dn_s, nw)
+    rel_base = ((got - base).norm() / base.norm()).item()
+    rel_ref = ((got - ref).norm() / ref.norm()).item()
+    if fp8x:
+        assert 1e-2 < rel_ref < 6e-2, rel_ref
+    else:
+        assert rel_base < 1e-3 and rel_ref < 5e-3, (rel_base, rel_ref)
+
+
 

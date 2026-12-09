@@ -376,6 +376,64 @@ def prefill_tables_det_balanced(ids, w, local_experts, W: int) -> dict:
                 slot_w=slot_w)
 
 
+def prefill_group_tables(item_e, item_src, slot_w, n_items, G: int, T: int, nprog: int = 2) -> dict:
+    """Weight-stationary group schedule (#45 vehicle, host-side): reorder every LNC program's item list (program p runs
+    table rows p, p + nprog, ...) into tiers of groups of `moe_prefill_nki.group_tiers(G)` = (G, G/2, ..., 1)
+    consecutive same-expert items. A tier takes the same group count on every program (min over programs; j188:
+    the programs must run equal trip counts), the leftovers fall to the next tier; the last tier (singles) is padded
+    to the max over programs with empty items (all slots T = token count, weight 0). Each program's slot count is unchanged, so W
+    still fits. Returns item_e / item_src / slot_w in the input layout and n_items [nprog, tiers] int32."""
+    from merlin.serving.ergo.neuron.ops.moe_prefill_nki import group_tiers
+    tiers = group_tiers(G)
+    W, Tb = item_src.shape
+    ie, isrc, sw = item_e.reshape(W).tolist(), item_src.reshape(W, Tb), slot_w.reshape(W, Tb)
+    n = [int(v) for v in n_items.reshape(-1)[:nprog]]
+    rem = []
+    for p in range(nprog):
+        rows = [p + nprog * k for k in range(n[p])]
+        rem.append([r for r in rows if bool((isrc[r] < T).any())])  # real items, in expert order
+    order = [[] for _ in range(nprog)]
+    counts = []
+    for t, s in enumerate(tiers):
+        if t == len(tiers) - 1:
+            cnt = max(len(rp) for rp in rem)
+            for p in range(nprog):
+                order[p] += rem[p] + [None] * (cnt - len(rem[p]))
+            counts.append(cnt)
+            break
+        groups = []
+        for rp in rem:  # runs of the same expert -> floor(len / s) groups each
+            gp, k = [], 0
+            while k < len(rp):
+                j = k
+                while j < len(rp) and ie[rp[j]] == ie[rp[k]]:
+                    j += 1
+                gp += [rp[k + i * s:k + (i + 1) * s] for i in range((j - k) // s)]
+                k = j
+            groups.append(gp)
+        cnt = min(len(gp) for gp in groups)
+        for p in range(nprog):
+            take = groups[p][:cnt]
+            order[p] += [r for gr in take for r in gr]
+            used = {r for gr in take for r in gr}
+            rem[p] = [r for r in rem[p] if r not in used]
+        counts.append(cnt)
+    L = len(order[0])
+    assert all(len(op) == L for op in order) and L * nprog <= W, (L, W)
+    o_e = torch.zeros(W, dtype=torch.int32)
+    o_src = torch.full((W, Tb), T, dtype=torch.int32)
+    o_w = torch.zeros(W, Tb, dtype=slot_w.dtype)
+    for p in range(nprog):
+        for k, r in enumerate(order[p]):
+            d = p + nprog * k
+            if r is None:
+                o_e[d] = ie[p]
+                continue
+            o_e[d], o_src[d], o_w[d] = ie[r], isrc[r], sw[r]
+    nt = torch.tensor([counts] * nprog, dtype=torch.int32)
+    return dict(item_e=o_e.view(W, 1), item_src=o_src, slot_w=o_w, n_items=nt)
+
+
 def prefill_tables_dev(ids, w, owner, own, own_valid, local_experts, rank: int, world: int, W: int, C: int,
                        det: bool = True) -> dict:
     """Device-friendly option-A prefill tables (`ep_prefill_tables` + `prefill_a2a_tables` in one, no sort / scatter:

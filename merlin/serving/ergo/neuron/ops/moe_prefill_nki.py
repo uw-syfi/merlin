@@ -41,6 +41,8 @@ def moe_ep_prefill(
     nr_dn: int = NR_DN,
     dq: int = 1,
     e4m1: int | bool = False,
+    gsz: int = 1,
+    fp8x: bool = False,
 ):
     """Dense-combine EP prefill kernel.
 
@@ -52,7 +54,14 @@ def moe_ep_prefill(
     weight ring buffer on the Sync HWDGE queue (`dq=1`) so ScalarE remains free for PSUM evacuations.
     `fepi=True` (default): precomputes per-expert hi+lo norm weights once into per-program HBM scratch and
     DMA-broadcasts `ds`/`nw` over partitions per item (bitwise equal to `fepi=False`).
+    `gsz > 1` or `fp8x` (opt-in, #45): the weight-stationary group path `_ep_prefill_wsg` (tables from
+    `moe.prefill_group_tables`, `n_items [nprog, tiers]`).
     """
+    if gsz > 1 or fp8x:
+        assert slot_w is not None and planes_bf16 and x_exact is not False and fepi and dn_qb and not e4m1, (
+            "gsz / fp8x: the served dense bf16-planes x_exact fepi dn_qb FP8-weight form only")
+        return _ep_prefill_wsg(x_all, up, up_s2t, down, ds, nw, item_e, item_src, n_items, slot_w, G=gsz,
+                               fp8x=fp8x, up_run=up_run, dn_run=dn_run, nr_up=nr_up, nr_dn=nr_dn)
     T1, H = x_all.shape
     W, Tb = item_src.shape
     E_L = up.shape[0]
@@ -422,4 +431,325 @@ def moe_ep_prefill(
         nisa.tensor_scalar(dst=pos, data=pos, op0=nl.add, operand0=nprog)
 
     nl.fori_loop(0, n_reg, body)
+    return o
+
+
+FP8_MAX = 240.0  # E4M3 (trn2 float8_e4m3) largest finite
+
+
+def group_tiers(G: int) -> tuple[int, ...]:
+    """Group sizes of the weight-stationary schedule: G, G/2, ..., 1 (`moe.prefill_group_tables` / `n_items` cols)."""
+    assert G in (1, 2, 4), G
+    return tuple(s for s in (4, 2, 1) if s <= G)
+
+
+def _ep_prefill_wsg(x_all, up, up_s2t, down, ds, nw, item_e, item_src, n_items, slot_w, *, G: int, fp8x: bool,
+                    up_run: int, dn_run: int, nr_up: int, nr_dn: int):
+    """Weight-stationary multi-item prefill MoE (#45 vehicle; opt-in, served dense bf16-planes / fepi / dn_qb form).
+
+    The tables (`moe.prefill_group_tables`) put, on every LNC program, `n_items[p, t]` groups of `group_tiers(G)[t]`
+    consecutive same-expert items (program items k, k + 1, ... -> table rows p + nprog * k), tier after tier, equal
+    counts on both programs. One expert weight stream serves all Gc items of a group: each streamed 8 KiB weight block
+    feeds Gc stationaries. To keep Gc x (accumulators) within the 4 PSUM banks the G=1 path uses, the up output
+    columns run in Ih / Gc chunks and the down output columns in HQ / Gd chunks (narrower weight-DMA runs, same
+    bytes; the per-column K-accumulation order is unchanged, so BF16 at any Gc is bitwise the G=1 kernel). The down
+    phase runs per sub-group of Gd = min(Gc, 2) items (Gd fp32 [P, H] y tiles; G=4 with 4 of them spilled SBUF on
+    device), so G=4 streams the up weights once and the down weights twice (24 MiB / item vs 64 at G=1).
+    fp8x: activations in E4M3 with a per-row scale (x: amax over H; h: amax over I after the up scale), TensorE
+    `double_row` (FP8 stationary [128, 2, 128] x FP8 weights moving [128, 2, <=512]: two K blocks per matmul); the
+    row scales are applied to the fp32 PSUM rows (relaxed numerics: see KNOWN_DEAD_ENDS.md, #45)."""
+    T, H = x_all.shape
+    T1 = T + 1
+    W, Tb = item_src.shape
+    E_L = up.shape[0]
+    I = up.shape[1] // H
+    nprog = nl.num_programs(0) if nl.program_ndim() else 1
+    p = nl.program_id(0) if nl.program_ndim() else 0
+    NH = 2
+    Ih = I // NH
+    KB, IBh, NQ = H // P, Ih // P, H // HQ
+    tiers = group_tiers(G)
+    assert Tb == P and Ih % P == 0 and H % HQ == 0 and H % P == 0, (Tb, I, H)
+    assert tuple(n_items.shape) == (nprog, len(tiers)), (n_items.shape, tiers)
+    fp8, bf16, f32 = nl.float8_e4m3, nl.bfloat16, nl.float32
+    upw = up if up.dtype == fp8 else up.view(fp8)
+    dnw = down if down.dtype == fp8 else down.view(fp8)
+    hw = nisa.dge_mode.hwdge
+    HC = H // P
+    dr = nisa.matmul_perf_mode.double_row
+
+    def geom(Gc):
+        Gd = min(Gc, 2)
+        Ic, Hq = min(Ih, 4 * CW // Gc), min(HQ, 4 * CW // Gd)
+        nkc = _largest_divisor_le(KB, max(1, up_run // Ic))
+        ndc = _largest_divisor_le(IBh, max(1, dn_run // Hq))
+        assert Ih % Ic == 0 and HQ % Hq == 0 and (not fp8x or (nkc % 2 == 0 and ndc % 2 == 0)), (Gc, Ic, Hq, nkc, ndc)
+        return Ic, Hq, min(CW, Ic), min(CW, Hq), nkc, ndc, Gd
+
+    RB = max(max(g_[4] * g_[0], g_[5] * g_[1]) for g_ in map(geom, tiers))
+    NR = max(nr_up, nr_dn)
+    ring = nl.ndarray((P, NR, RB), dtype=fp8, buffer=nl.sbuf)  # one weight ring for the up and down streams
+    rs = dict(n=0)
+
+    def slot_ap(r, off, rows, rstride, n):
+        if rows == 1:
+            return ring.ap(pattern=[[NR * RB, P], [1, n]], offset=r * RB + off)
+        return ring.ap(pattern=[[NR * RB, P], [rstride, rows], [1, n]], offset=r * RB + off)
+
+    o = nl.ndarray((nprog * T1, H), dtype=bf16, buffer=nl.shared_hbm)
+    zt = nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.memset(dst=zt, value=0.0)
+    for r0 in range(0, T1, P):
+        nr = min(P, T1 - r0)
+        nisa.dma_copy(dst=o[p * T1 + r0 : p * T1 + r0 + nr, :], src=zt[0:nr, :])
+    # fepi: per-expert hi+lo norm weight sum once into per-program HBM scratch (as `moe_ep_prefill`)
+    nws = nl.ndarray((nprog * E_L, H), dtype=f32, buffer=nl.shared_hbm)
+    nwp = nl.ndarray((P, E_L, HC), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=nwp, src=nw.ap(pattern=[[HC, P], [H, E_L], [1, HC]], offset=0))
+    nhb = nl.ndarray((P, E_L, HC), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=nhb, src=nwp)
+    nhf = nl.ndarray((P, E_L, HC), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=nhf, src=nhb)
+    nlf = nl.ndarray((P, E_L, HC), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=nlf, data1=nwp, data2=nhf, op=nl.subtract)
+    nlb = nl.ndarray((P, E_L, HC), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=nlb, src=nlf)
+    nisa.tensor_copy(dst=nlf, src=nlb)
+    nisa.tensor_tensor(dst=nhf, data1=nhf, data2=nlf, op=nl.add)
+    nisa.dma_copy(dst=nws.ap(pattern=[[HC, P], [H, E_L], [1, HC]], offset=p * E_L * H), src=nhf)
+
+    n_sb = nl.ndarray((1, len(tiers)), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=n_sb, src=n_items[p : p + 1, :])
+    pos = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.memset(dst=pos, value=p)
+    eid = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+    s2 = nl.ndarray((P, NH * IBh), dtype=f32, buffer=nl.sbuf)
+    if fp8x:
+        ones1 = nl.ndarray((1, P), dtype=f32, buffer=nl.sbuf)
+        nisa.memset(dst=ones1, value=1.0)
+
+    def wdma(dst, src_flat, offset, pattern):
+        nisa.dma_copy(dst=dst, src=src_flat.ap(pattern=pattern, offset=offset, scalar_offset=eid, indirect_dim=0),
+                      dge_mode=hw, engine=nisa.engine.sync)
+
+    def h_quant(hT, hT8, sh):
+        """hT8 = E4M3(hT / sh), sh = per-row max of hT (>= 0) over I / 240: the max crosses partitions by one fp32
+        transpose, the reciprocal comes back to every partition by a K = 1 ones matmul (`moe_ep_decode` fp8_act)."""
+        IB = NH * IBh
+        m = nl.ndarray((P, P), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=m, op=nl.max, data=hT.ap(pattern=[[IB * P, P], [1, P], [P, IB]], offset=0), axis=2)
+        pt = nl.ndarray((P, P), dtype=f32, buffer=nl.psum)
+        nisa.nc_transpose(dst=pt, data=m, engine=nisa.engine.tensor)
+        mt = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=mt, op=nl.max, data=pt, axis=1)
+        nisa.tensor_scalar(dst=mt, data=mt, op0=nl.maximum, operand0=1e-30)
+        nisa.tensor_scalar(dst=sh, data=mt, op0=nl.multiply, operand0=1.0 / FP8_MAX)
+        rh = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.activation(dst=rh, op=nl.reciprocal, data=sh)
+        pr = nl.ndarray((1, P), dtype=f32, buffer=nl.psum)
+        nisa.nc_transpose(dst=pr, data=rh, engine=nisa.engine.tensor)
+        row = nl.ndarray((1, P), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=row, src=pr)
+        pb = nl.ndarray((P, P), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(dst=pb, stationary=ones1, moving=row, accumulate=False)
+        bc = nl.ndarray((P, P), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=bc, src=pb)
+        for ib in range(IB):
+            nisa.tensor_tensor(dst=hT8[:, ib, :], data1=hT[:, ib, :], data2=bc, op=nl.multiply,
+                               engine=nisa.engine.vector if ib % 2 == 0 else nisa.engine.gpsimd)
+
+    def make_body(Gc):
+        Ic, Hq, UWc, CWc, nkc, ndc, Gd = geom(Gc)
+        st = 2 if fp8x else 1
+
+        def body(_):
+            nisa.dma_copy(dst=eid, src=item_e.ap(pattern=[[1, 1], [1, 1]], offset=0, scalar_offset=pos,
+                                                 indirect_dim=0), dge_mode=hw, engine=nisa.engine.sync)
+            for hh in range(NH):
+                nisa.dma_copy(dst=s2[:, hh * IBh : (hh + 1) * IBh],
+                              src=up_s2t.ap(pattern=[[IBh, P], [1, IBh]], offset=hh * P * IBh, scalar_offset=eid,
+                                            indirect_dim=0),
+                              dge_mode=hw, engine=nisa.engine.sync if hh == 0 else nisa.engine.scalar)
+            # ---- per item: rows -> x^T (bf16, or E4M3 with a per-row scale)
+            d_i = [nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf) for _ in range(Gc)]
+            w_sl = [nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf) for _ in range(Gc)]
+            xT = [nl.ndarray((P, KB, P), dtype=fp8 if fp8x else bf16, buffer=nl.sbuf) for _ in range(Gc)]
+            sx = [nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf) for _ in range(Gc)] if fp8x else None
+            # row tiles allocated per body and reused item after item (per-item allocations spilled SBUF at G=4);
+            # double-buffered up to Gc = 2 so the next item's gather overlaps this item's transposes
+            NXB = min(Gc, 2) if Gc <= 2 else 1
+            xbs = [nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf) for _ in range(NXB)]
+            xjs = [nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf) for _ in range(NXB)] if fp8x else None
+            for g in range(Gc):
+                x_sb = xbs[g % NXB]
+                xj = xjs[g % NXB] if fp8x else None
+                src_i = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+                nisa.dma_copy(dst=src_i, src=item_src.ap(pattern=[[1, P], [1, 1]], offset=g * nprog * Tb,
+                                                         scalar_offset=pos, indirect_dim=0),
+                              dge_mode=hw, engine=nisa.engine.scalar)
+                nisa.dma_copy(dst=w_sl[g], src=slot_w.ap(pattern=[[1, P], [1, 1]], offset=g * nprog * Tb,
+                                                         scalar_offset=pos, indirect_dim=0),
+                              dge_mode=hw, engine=nisa.engine.scalar)
+                src_f = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                vld = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=src_f, src=src_i)
+                nisa.tensor_scalar(dst=vld, data=src_f, op0=nl.less, operand0=float(T))
+                nisa.tensor_scalar(dst=src_f, data=src_f, op0=nl.add, operand0=1.0)
+                nisa.tensor_tensor(dst=src_f, data1=src_f, data2=vld, op=nl.multiply)
+                nisa.tensor_scalar(dst=src_f, data=src_f, op0=nl.add, operand0=-1.0)
+                nisa.tensor_copy(dst=d_i[g], src=src_f)
+                nisa.dma_copy(dst=x_sb, src=x_all.ap(pattern=[[H, P], [1, H]], offset=0, vector_offset=d_i[g],
+                                                     indirect_dim=0), oob_mode=nisa.oob_mode.skip)
+                xs = x_sb
+                if fp8x:  # x / (amax / 240) per row in bf16, E4M3 at the transpose evacuation
+                    ax = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.activation(dst=xj, op=nl.abs, data=x_sb)
+                    nisa.tensor_reduce(dst=ax, op=nl.max, data=xj, axis=1)
+                    nisa.tensor_scalar(dst=ax, data=ax, op0=nl.maximum, operand0=1e-30)
+                    nisa.tensor_scalar(dst=sx[g], data=ax, op0=nl.multiply, operand0=1.0 / FP8_MAX)
+                    rx = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.activation(dst=rx, op=nl.reciprocal, data=sx[g])
+                    nisa.activation(dst=xj, op=nl.copy, data=x_sb, scale=rx)
+                    xs = xj
+                for k0 in range(0, KB, 8):
+                    nt = min(8, KB - k0)
+                    ps_t = nl.ndarray((P, nt * P), dtype=bf16, buffer=nl.psum)
+                    for k in range(nt):
+                        nisa.nc_transpose(dst=ps_t[:, k * P : (k + 1) * P],
+                                          data=xs[:, (k0 + k) * P : (k0 + k + 1) * P], engine=nisa.engine.tensor)
+                    nisa.tensor_copy(dst=xT[g][:, k0 : k0 + nt, :], src=ps_t.reshape((P, nt, P)),
+                                     engine=nisa.engine.vector)
+            # ---- up: each streamed [P, nkc, Ic] weight block feeds the Gc stationaries
+            hT = [nl.ndarray((P, NH * IBh, P), dtype=bf16, buffer=nl.sbuf) for _ in range(Gc)]
+            hb = [nl.ndarray((P, Ih), dtype=bf16, buffer=nl.sbuf) for _ in range(Gc)]
+            hr = nl.ndarray((P, Ic), dtype=f32, buffer=nl.sbuf)
+            for hh in range(NH):
+                for cc in range(Ih // Ic):
+                    ps_u = [[nl.ndarray((P, UWc), dtype=f32, buffer=nl.psum) for _ in range(Ic // UWc)]
+                            for _ in range(Gc)]
+                    for gg in range(KB // nkc):
+                        r = rs["n"] % nr_up
+                        rs["n"] += 1
+                        wdma(slot_ap(r, 0, nkc, Ic, Ic), upw, hh * H * Ih + gg * nkc * Ih + cc * Ic,
+                             [[KB * Ih, P], [Ih, nkc], [1, Ic]])
+                        for j in range(0, nkc, st):
+                            kb = gg * nkc + j
+                            for g in range(Gc):
+                                for c in range(Ic // UWc):
+                                    if fp8x:
+                                        nisa.nc_matmul(dst=ps_u[g][c], stationary=xT[g][:, kb : kb + 2, :],
+                                                       moving=slot_ap(r, j * Ic + c * UWc, 2, Ic, UWc),
+                                                       accumulate=kb > 0, perf_mode=dr)
+                                    else:
+                                        nisa.nc_matmul(dst=ps_u[g][c], stationary=xT[g][:, kb, :],
+                                                       moving=slot_ap(r, j * Ic + c * UWc, 1, 0, UWc),
+                                                       accumulate=kb > 0)
+                    for g in range(Gc):
+                        for c in range(Ic // UWc):
+                            if fp8x:  # relu(z * sx) = sx * relu(z): the x row scale (> 0) at the evacuation
+                                nisa.activation(dst=hr[:, c * UWc : (c + 1) * UWc], op=nl.relu, data=ps_u[g][c],
+                                                scale=sx[g])
+                            else:
+                                nisa.activation(dst=hr[:, c * UWc : (c + 1) * UWc], op=nl.relu, data=ps_u[g][c])
+                        nisa.tensor_tensor(dst=hb[g][:, cc * Ic : (cc + 1) * Ic], data1=hr, data2=hr,
+                                           op=nl.multiply, engine=nisa.engine.vector)
+                for g in range(Gc):
+                    for i0 in range(0, IBh, 8):
+                        nt = min(8, IBh - i0)
+                        ps_h = nl.ndarray((P, nt * P), dtype=bf16, buffer=nl.psum)
+                        for i in range(nt):
+                            nisa.nc_transpose(dst=ps_h[:, i * P : (i + 1) * P],
+                                              data=hb[g][:, (i0 + i) * P : (i0 + i + 1) * P],
+                                              engine=nisa.engine.tensor)
+                        for i in range(nt):
+                            ib = hh * IBh + i0 + i
+                            nisa.activation(dst=hT[g][:, ib, :], op=nl.copy, data=ps_h[:, i * P : (i + 1) * P],
+                                            scale=s2[:, ib : ib + 1])
+            if fp8x:
+                hT8 = [nl.ndarray((P, NH * IBh, P), dtype=fp8, buffer=nl.sbuf) for _ in range(Gc)]
+                sh = [nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf) for _ in range(Gc)]
+                for g in range(Gc):
+                    h_quant(hT[g], hT8[g], sh[g])
+            # fepi broadcasts in the body, loaded late (SBUF tensors declared outside the item loop stay live across
+            # it): ds after the up phase, the norm weights before each sub-group's epilogue
+            ds_t = nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf)
+            nisa.dma_copy(dst=ds_t, src=ds.ap(pattern=[[0, P], [1, H]], offset=0, scalar_offset=eid, indirect_dim=0),
+                          dge_mode=hw, engine=nisa.engine.scalar)
+            # ---- down, per sub-group of Gd <= 2 items (Gd fp32 [P, H] y tiles fit SBUF; G=4 streams the down
+            # weights twice): each streamed [P, ndc, Hq] block feeds the Gd h^T stationaries
+            ys = [nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf) for _ in range(Gd)]
+            NW = 2 if Gc >= 4 else 1  # G=4 (SBUF-bound): one o_sb tile and the norm weights in two column halves
+            o_sbs = [nl.ndarray((P, H), dtype=bf16, buffer=nl.sbuf) for _ in range(1 if Gc >= 4 else Gd)]
+            nwh = nl.ndarray((P, H // NW), dtype=f32, buffer=nl.sbuf)
+            rstd = [nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf) for _ in range(Gd)]
+            for g0 in range(0, Gc, Gd):
+                gs = range(g0, g0 + Gd)
+                y = {g: ys[g - g0] for g in gs}
+                for q0 in range(NQ):
+                    for qq in range(HQ // Hq):
+                        ps_y = {g: [nl.ndarray((P, CWc), dtype=f32, buffer=nl.psum) for _ in range(Hq // CWc)]
+                                for g in gs}
+                        for hp in range(NH):
+                            for gg in range(IBh // ndc):
+                                r = rs["n"] % nr_dn
+                                rs["n"] += 1
+                                wdma(slot_ap(r, 0, ndc, Hq, Hq), dnw,
+                                     ((hp * NQ + q0) * P) * IBh * HQ + gg * ndc * HQ + qq * Hq,
+                                     [[IBh * HQ, P], [HQ, ndc], [1, Hq]])
+                                for j in range(0, ndc, st):
+                                    ib = hp * IBh + gg * ndc + j
+                                    for g in gs:
+                                        for c in range(Hq // CWc):
+                                            if fp8x:
+                                                nisa.nc_matmul(dst=ps_y[g][c], stationary=hT8[g][:, ib : ib + 2, :],
+                                                               moving=slot_ap(r, j * Hq + c * CWc, 2, Hq, CWc),
+                                                               accumulate=ib > 0, perf_mode=dr)
+                                            else:
+                                                nisa.nc_matmul(dst=ps_y[g][c], stationary=hT[g][:, ib, :],
+                                                               moving=slot_ap(r, j * Hq + c * CWc, 1, 0, CWc),
+                                                               accumulate=ib > 0)
+                        for g in gs:
+                            for c in range(Hq // CWc):
+                                col = q0 * HQ + qq * Hq + c * CWc
+                                if fp8x:  # the h row scale and the down scale at the evacuation
+                                    nisa.scalar_tensor_tensor(dst=y[g][:, col : col + CWc], data=ps_y[g][c],
+                                                              op0=nl.multiply, operand0=sh[g], op1=nl.multiply,
+                                                              operand1=ds_t[:, col : col + CWc])
+                                else:
+                                    nisa.tensor_tensor(dst=y[g][:, col : col + CWc], data1=ps_y[g][c],
+                                                       data2=ds_t[:, col : col + CWc], op=nl.multiply,
+                                                       engine=nisa.engine.vector)
+                # ---- per item epilogue (as `moe_ep_prefill` fepi, elementwise identical): rmsnorm * nw, * slot weight,
+                # plane scatter-add
+                for g in gs:
+                    o_sb = o_sbs[(g - g0) % len(o_sbs)]
+                    ss = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+                    nisa.activation_reduce(dst=o_sb, op=nl.square, data=y[g], reduce_op=nl.add, reduce_res=ss)
+                    nisa.tensor_scalar(dst=rstd[g - g0], data=ss, op0=nl.multiply, operand0=1.0 / H, op1=nl.add,
+                                       operand1=EPS)
+                    nisa.activation(dst=rstd[g - g0], op=nl.rsqrt, data=rstd[g - g0])
+                for hf in range(NW):
+                    cs = slice(hf * (H // NW), (hf + 1) * (H // NW))
+                    nisa.dma_copy(dst=nwh, src=nws.ap(pattern=[[0, P], [1, H // NW]],
+                                                      offset=p * E_L * H + hf * (H // NW), scalar_offset=eid,
+                                                      indirect_dim=0),
+                                  dge_mode=hw, engine=nisa.engine.scalar)
+                    for g in gs:
+                        o_sb = o_sbs[(g - g0) % len(o_sbs)]
+                        nisa.scalar_tensor_tensor(dst=o_sb[:, cs], data=y[g][:, cs], op0=nl.multiply,
+                                                  operand0=rstd[g - g0], op1=nl.multiply, operand1=nwh)
+                        nisa.tensor_scalar(dst=y[g][:, cs], data=o_sb[:, cs], op0=nl.multiply, operand0=w_sl[g])
+                        if hf == NW - 1:
+                            plane = o.ap(pattern=[[H, P], [1, H]], offset=p * T1 * H, vector_offset=d_i[g],
+                                         indirect_dim=0)
+                            nisa.dma_compute(dst=plane, srcs=[plane, y[g]], reduce_op=nl.add,
+                                             oob_mode=nisa.oob_mode.skip)
+            nisa.tensor_scalar(dst=pos, data=pos, op0=nl.add, operand0=Gc * nprog)
+
+        return body
+
+    for t, Gc in enumerate(tiers):
+        reg = nisa.register_alloc()
+        nisa.register_load(dst=reg, src=n_sb[:, t : t + 1])
+        nl.fori_loop(0, reg, make_body(Gc))
     return o
