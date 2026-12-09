@@ -1186,9 +1186,6 @@ def kda_decode_in_place_pair(x, w, conv_pool, ssm_pool, slots, slots_out, with_y
 
 
 _FUSED_K_IP_QUAD = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_q_quad")  # c8-mtp plan 1: k = 3 verify
-# c32r1 plan 2: rows per quad-kernel call (0: one call over all B rows; 8: B = 16 as two calls of 8 rows = 2 chains each,
-# the C8 / C16 k = 3 shape). The calls own disjoint chains, so their in-place pool writes are disjoint (but scratch 0).
-QUAD_SPLIT = 0
 
 
 def kda_decode_in_place_chain(x, w, conv_pool, ssm_pool, slots, slots_out, n: int, with_yin: bool = False,
@@ -1208,18 +1205,12 @@ def kda_decode_in_place_chain(x, w, conv_pool, ssm_pool, slots, slots_out, n: in
         raise RuntimeError("kda_decode_in_place_chain needs the fused NKI kernel (nki / libtorch_neuronx_lite missing)")
     S = conv_pool.shape[0]
     B = x.shape[0]
-    step = QUAD_SPLIT if QUAD_SPLIT and B > QUAD_SPLIT and B % QUAD_SPLIT == 0 and QUAD_SPLIT % n == 0 else B
-    outs = []
-    for r0 in range(0, B, step):
-        sl, so = slots.reshape(-1)[r0:r0 + step], slots_out.reshape(-1)[r0:r0 + step]
-        args = decode_fused_args(x[r0:r0 + step], w, conv_pool, ssm_pool, sl, slots_clamped)
-        args = args[:6] + (decode_slots(so, S, step, slots_clamped),) + args[6:]
-        parts, yq, yinx = chain_kernel(4, step)[DECODE_PROGS](*args)
-        outs.append((sum_parts(parts), yq, yinx))
-    partial = outs[0][0] if len(outs) == 1 else torch.cat([o[0] for o in outs], 0)
+    args = decode_fused_args(x, w, conv_pool, ssm_pool, slots, slots_clamped)
+    args = args[:6] + (decode_slots(slots_out, S, B, slots_clamped),) + args[6:]
+    parts, yq, yinx = chain_kernel(4, B)[DECODE_PROGS](*args)
+    partial = sum_parts(parts)
     if with_yin:
-        yin = [torch.cat([o[1], o[2]], dim=1) for o in outs]
-        return partial, (yin[0] if len(yin) == 1 else torch.cat(yin, 0))
+        return partial, torch.cat([yq, yinx], dim=1)
     return partial
 
 
