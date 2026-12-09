@@ -1279,3 +1279,50 @@ the torch front differently from the isolated region: the cost-model disagreemen
 fronts' timings do not depend on the selection; the union part uses #74's synthetic one); the TP all-gather of the mask
 (the same bytes in both forms). The shared-block case (nr 128) pays +12% in the kernel for its 16-byte output runs; a
 torch-side interleave of two [P, 8] halves would remove that.
+
+## Row-position-independent decode attention for the latency layout (`dsa_decode_tkg_iso`)
+
+The decode attention of the 64-rank latency layout (`decode_layout="l64"`) at R > 1 rows: C2 / C4 and the C1 MTP
+verify. The engine passes `dsa_forward(..., decode_kernel=dsa.decode_iso_kernel())` (wired in a later PR); every
+other caller keeps the production kernel. Ported from glm5-trn2 00974375 (`ops/dsa_decode_iso.py`, bca2d1d9).
+
+**Why.** Row b's open-pool tail tokens sit on partitions 4 b'..4 b' + 3 of its program (b' = its program-local index).
+K1 sums each partition's 17 blocks (16 selection blocks + the tail) before the partition sum, so the rounding of the
+fp32 denominator depends on b'. On device (campaign C2 / C4 plan 1, job j13, C4, 4 rows), rows 1 and 3 differed
+from the same rows decoded alone; rows 0 and 2 were equal.
+
+**Design.** `_decode(iso=True)`, entry `dsa_decode_tkg_iso` (impl rev iso.1). After P = bf16(E), the tail block of E
+is copied out and zeroed (an exact +0.0), so the per-partition sums cover the 16 selection blocks only, with pool p
+on partition p for every b'. The tail weights get their own exact 3-way bf16 split. Their partition sums go into
+the same PSUM denominators after the selection's. Every value a row's denominator adds is then independent of b'
+and of its batch mates. Nothing else changes: o differs from K1's only in the rounding of the denominators.
+
+The campaign built the variant by text replacement of its kernel. That kernel was still the round-8 loop (K0);
+merlin's production entry is K1 (plan 9, above), and the replaced lines no longer exist. Here iso is an explicit
+arm of `_decode`, like K2 / K3 / lse. There is no generated module, and the NKI cache-key salt covers it like every
+arm. Checks of the default paths against the tree before this change:
+- every entry (`dsa_decode_tkg`, K0-K3, lse) makes the same nisa / allocation calls, with bitwise outputs, at Hl 8
+  B 2 / 8 / 16 / 32, Hl 2 B 2 / 4 / 6, and lse at Hl 64;
+- the production NEFF (B 8, Hl 8) differs only in debug info and its output path.
+
+`dsa_forward` and `mla_attention_decode_front` gained only the `decode_kernel` / `kernel` argument (default None).
+`decode_iso_kernel()` builds the kernel on first use. Built at import, it would renumber the wrap_nki registry of
+the kernels registered after it.
+
+**Measured (campaign, Trn2).**
+- j16: with iso, the startup check `l64_rows` finds all 4 C4 rows bitwise equal alone vs joint (C2's 2
+  rows too).
+- j16 TPOT is unchanged: C4 22.17-22.30 ms (j13 without iso: 22.14), C2 16.81-17.20 ms (16.79-17.25).
+- The NKI simulator and BIRSim do not reproduce j13's o_lat difference: the bf16 output rounding absorbs a 1-ulp
+  denominator. A one-layer, one-core sweep (j16) showed every op bitwise equal either way.
+
+**CPU checks (this port, `tests/test_dsa_decode_iso.py`).**
+- Simulator, Hl 2, B 2 / 4 / 6: bitwise the campaign's served kernel (K0 + iso).
+- Each row is bitwise equal at every position and with other batch mates.
+- The fp32 denominators (a test-only lse build) are bitwise equal at every position. The production kernel's move:
+  2 of 16 (row, position) pairs at B 4, 10 of 36 at B 6.
+- Error against the fp32 token-set reference equals the production kernel's (1.8-1.9e-3).
+- BIRSim: rows 1 and 3 are bitwise equal alone at other indices.
+
+**Dropped.** The source-replacement module and its K0 base, and the `l64.DSA_ISO` switch. It was served True: the
+l64 engine uses this kernel at R > 1, and the production kernel at R 1, where the row is always at index 0.
