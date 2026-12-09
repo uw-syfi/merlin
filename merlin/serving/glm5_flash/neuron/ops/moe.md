@@ -1195,3 +1195,45 @@ Device measurements:
 - j81 NTFF at M 16384: 160-170 us per layer, of which `nonzero_with_count` is 84 us, the token-major HBM bounce 19 us and the back half 24 us. That is 7.1 ms per prefill step over 42 layers, about 1.1 % of the step's prefill MoE time.
 - The replay's ceiling for removing the whole kernel (`prefill_moe_scale=0.989`) is +0.1 % (C64 8k1k) to +0.4 % (AGENTX_UC_C32) tok/s/chip.
 - The open lever is balancing the compaction over all 8 GpSimd cores per program: today it uses 5 cores, one per slot, M elements each. Splitting each slot's rows into 8 pieces, with the pieces moved onto partitions 16c by TensorE selection matmuls instead of the HBM bounce, would cut the per-core elements to 5M/8, about -30 us. But the per-piece compacted lists then need an ordered, element-granular merge (dynamic-offset DMAs whose -1 tails overwrite each other in order), and the whole gain is about 0.1 % of a step. Not attempted.
+
+## Latency layout (l64): packed k-64 expert slices (`moe_slice_nki.py`, `moe_slice.py`)
+
+Kernels of the 64-rank latency decode layout (`decode_layout="l64"`, profiles C1 / C2 / C4; wired in a later PR).
+Ported from the glm-8k1k-c1 / glm-8k1k-c1-mtp campaigns (glm5-trn2 00974375) with only the served variants.
+
+**Design.** Every expert's (and the shared expert's) 2048-wide intermediate is cut into 64 slices of 32 features;
+rank r holds slice r of every expert (5.29 GB of slice tables per rank), the dense layers 0-2 six 32-feature slices.
+A rank computes the fp32 partial of the FFN output over its slices for all rows; the cross-rank sum (fixed order,
+fp32) gives the output: no token dispatch, and a rank reads one slice per selected expert. A slice is one HBM row of
+128 x 3264 bytes (417 KB: gate|up, down, scales), loaded by ONE runtime-offset DMA per item; 26 TensorE instructions
+per item (two k-blocks per gate|up stationary, the down quadrants block-diagonal).
+
+| kernel | rows | serves |
+|---|---|---|
+| `moe_route_slice64_tkg` | 1 | the C1 decode step, the MTP drafts: router fused in, latency-ordered |
+| `moe_route_slice64_rows_tkg` | 2..8, even | the MTP verify: each row bitwise the 1-row kernel's |
+| `moe_slice64_tkg` | <= 16 | dense layers; routed MoE at R > 1 elsewhere (C2 / C4) behind the torch router (`route` + `pair_items`) |
+
+**Measured (Trn2, campaign jobs).**
+- glm-8k1k-c1 j3 -> j4 (one LNC2 core): one contiguous output run per partition instead of a [H, R] scatter in
+  4R-byte runs: region 74.6 -> 39.6 us (a trivial region costs 15.5 us).
+- j5-j7 (64 ranks, C1 step, ctx ~8700): 15.16 ms with the torch router -> 14.89 ms with the router fused in.
+  Device self-test `l64_moe` 1.2e-7 of the CPU reference (j9).
+- j46 / j50 (64 ranks, chained C1 step): the latency instruction order -0.32 ms (ids extraction, the static shared /
+  pad item under the router logits, the 4 routed items as one batch) and -0.19 ms more (stationary-gate logits, ids
+  before the routing weights); outputs bitwise the plain item loop's on all ranks.
+- glm-8k1k-c1-mtp j18 (rank 0, isolated regions): MoE R 1 fused 57 us; R 4 through the torch router + 34-item packed
+  kernel 129 us -> 80 us with the rows kernel (~-2.0 ms per verify over 42 layers); 4 / 4 rows bitwise the 1-row
+  kernel on device, deterministic. perf-sim: after routing the rows kernel is DMA-bound (16 routed 417 KB rows per
+  program at ~270 GB/s: 57.5 us vs 35.6 us for the 1-row kernel).
+
+**Dropped.** The generic Is 128 / 256 slice kernel (k 8 / 16 layouts: never served); the plain-order and 22 other
+latency orderings of the 1-row kernel (all bitwise equal, slower); routed batches of 4 / 16 in the rows kernel (8
+served). Running each verify row through the 1-row kernel made verify-path ids equal to the 1-row step's but cost
++2.04 ms per iteration (glm-8k1k-c1-mtp j10). Not built: deduplicating the rows' shared experts (an item's program
+is fixed by the row's own k parity; skipping a load needs a data-dependent trip count; TensorE and the item DMAs are
+both near-saturated after routing).
+
+**Tests** (`neuron/tests/test_moe_slice.py`, `test_moe_slice_lat.py`, `test_moe_route_rows.py`; NKI simulator and
+BIRSim): the packed row against the weights, the kernel against an fp32 reference, the fused kernel bitwise
+`moe_slice64_tkg` on exact routings (simulator and BIRSim), the rows kernel bitwise the 1-row kernel per row.
