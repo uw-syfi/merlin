@@ -507,6 +507,7 @@ def moe_ep_prefill(
     # issued before the back-edge so its up GEMM starts without waiting on the weight DMA. Same instructions on the
     # same data: the planes are bitwise equal to `pipe=False`. The last item's epilogue runs after the loop.
     assert dense and x_exact and fepi, "pipe=True supports the served dense / x_exact / fepi form"
+    assert W >= nprog and npf <= nr_up and npf <= NH * (KB // nk), (W, nprog, npf, nr_up, NH, KB, nk)
     eid_x = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)   # next item's expert id
     pos_x = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)   # next item's table row (clamped into the table)
     d_x = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)     # next item's x rows

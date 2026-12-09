@@ -23,14 +23,6 @@ DECODE_MAX_ROWS = int(os.environ.get("ERGO_MOE_DECODE_MAX_ROWS", "16"))
 # Decode MoE [routed | shared] world reduction in bf16 (half the bytes; verified j815 layer rel 1.4-1.9e-3,
 # j884 C32 v4 fr A 0 / B 1 / C 13, verify step p50 108 -> 99 ms, mean 117.5 -> 110.6 ms). Enabled in C32 profile.
 DECODE_RED_BF16 = os.environ.get("ERGO_MOE_DEC_RED_BF16", "0") == "1"
-# Opt-in software-pipelined `moe_ep_prefill` item loop (bitwise equal; one Trn2 LNC2 core, real inputs: E4M1
-# -10..-15%, FP8 -7..-12% per call at T=1024 / 4096). Default off until verified in the served stack.
-PREFILL_PIPE = os.environ.get("ERGO_MOE_PREFILL_PIPE", "0") == "1"
-
-
-def prefill_kw(L) -> dict:
-    """Extra `moe_ep_prefill` kwargs for layer `L` (empty by default, so default NKI cache keys are unchanged)."""
-    return dict(_E4.kw(L), **({"pipe": True} if PREFILL_PIPE else {}))
 
 
 def _no():
@@ -179,7 +171,7 @@ def moe_prefill_dense_body(x, a, n, gate, rmask, L, sh_up_T, sh_down, *, top_k: 
         ie, isrc, ni, sw = t["item_e"], t["item_src"], t["n_items"], t["slot_w"]
     planes = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
-        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, **prefill_kw(L),
+        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, pipe=True, **_E4.kw(L),
     )
     pv = planes.view(-1, T + 1, Hd)
     # Sum the two bf16 planes directly in bf16 (avoiding a [T, H] fp32 routed tensor before bf16 world reduction;
@@ -290,7 +282,7 @@ def moe_prefill_dense_rows_body(x, a_loc, n, gate, rmask, L, sh_up_T, sh_down, *
     h = ag_world(hl)
     planes = MD._kern("ep_prefill")[2](
         h, L["up"], L["up_s2t"], L["down"], L["ds"], L["nw"], ie, isrc, ni,
-        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, **prefill_kw(L),
+        dn_qb=bool(L.get("lr")), slot_w=sw, planes_bf16=True, x_exact=True, fepi=True, pipe=True, **_E4.kw(L),
     )
     pv = planes.view(-1, T + 1, Hd)
     routed = pv[0, :T] + pv[1, :T]

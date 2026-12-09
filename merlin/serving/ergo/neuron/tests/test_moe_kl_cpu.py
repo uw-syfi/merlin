@@ -49,14 +49,13 @@ def _rank(rank, tp, dp, port, out_path, opts):
     ops = NeuronOps(cfg, lay, rank, Synth(cfg, 3), 32, 32, make_coll(lay, rank, cpu=True), torch.device("cpu"),
                     log=lambda *a: None, mm_dtype=torch.bfloat16)
     for k, v in opts:
-        if k in ("one_copy", "top8", "e16", "rows8", "dec_RC", "chunk", "lens", "rows", "pipe"):
+        if k in ("one_copy", "top8", "e16", "rows8", "dec_RC", "chunk", "lens", "rows"):
             continue
         ops.set_option(k, v)
     if dict(opts).get("moe_prefill") == "nki2" or dict(opts).get("moe_decode") == "nki":
         assert all("ups" not in ops.L[i] for i in range(cfg.num_hidden_layers) if cfg.is_moe(i))  # one copy
     n_nki = [0]
     from merlin.serving.ergo.neuron.engine import moe_kl
-    moe_kl.PREFILL_PIPE = bool(dict(opts).get("pipe"))  # ERGO_MOE_PREFILL_PIPE
     real1 = moe_kl.kl_prefill_dense
 
     n_dec = [0]
@@ -181,18 +180,6 @@ def test_nki_decode_one_copy_matches_torch(tmp_path, block, pre, oc):
         if h0 is not None:
             err = ((h1.float() - h0.float()).norm() / h0.float().norm()).item()
             assert err < 2e-2, (kind, err)
-
-
-def test_nki2_prefill_pipe_bitwise(tmp_path):
-    """ERGO_MOE_PREFILL_PIPE (software-pipelined `moe_ep_prefill` item loop): same tokens and BITWISE identical
-    hidden states as the default nki2 prefill, through the served dense-combine path."""
-    assert "pipe" not in __import__("merlin.serving.ergo.neuron.engine.moe_kl", fromlist=["x"]).prefill_kw({})
-    ref = _run(tmp_path, "nki2", (("top8", 1), ("moe_prefill", "nki2")))
-    got = _run(tmp_path, "nki2pipe", (("top8", 1), ("moe_prefill", "nki2"), ("pipe", 1)))
-    assert [k for k, _, _ in got] == [k for k, _, _ in ref]
-    for (kind, t1, h1), (_, t0, h0) in zip(got, ref):
-        assert t1 == t0, kind
-        assert (h0 is None) == (h1 is None) and (h0 is None or torch.equal(h1, h0)), kind
 
 
 def test_nki2_prefill_nki_router_matches_torch(tmp_path):
