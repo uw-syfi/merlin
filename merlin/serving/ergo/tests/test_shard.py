@@ -9,11 +9,12 @@ import torch
 SHARDS = os.environ.get("ERGO_SHARD_DIR", "/scratch/models/ergo/shards-c32-v0")
 FP8 = os.environ.get("ERGO_FP8_DIR", "/scratch/models/ergo/fp8-row-kn")
 HAVE = os.path.exists(os.path.join(SHARDS, "shards.json")) and os.path.exists(os.path.join(FP8, "fp8_manifest.json"))
-pytestmark = pytest.mark.skipif(not HAVE, reason="shards / fp8 checkpoint not present")
+NEED_FILES = pytest.mark.skipif(not HAVE, reason="shards / fp8 checkpoint not present")
 
 LAYERS = (0, 1, 3, 62)
 
 
+@NEED_FILES
 @pytest.mark.parametrize("rank", [0, 13, 63])  # also run with ERGO_SHARD_DIR=.../shards-v1-c32 and .../shards-v1-c1
 def test_rank_shard_matches_checkpoint(rank):
     from merlin.serving.ergo.neuron.engine.layout import LayoutConfig
@@ -63,6 +64,7 @@ def test_rank_shard_matches_checkpoint(rank):
     assert torch.equal(w["head.norm"], ck.get("norm.weight"))
 
 
+@NEED_FILES
 def test_host_embedding():
     from merlin.serving.ergo.weights.checkpoint import Checkpoint
     from merlin.serving.ergo.weights.shard import HostEmbedding
@@ -72,6 +74,7 @@ def test_host_embedding():
     assert torch.equal(emb.gather(ids), Checkpoint(FP8).get("tok_embeddings.weight")[ids])
 
 
+@NEED_FILES
 def test_hbm_accounting_c32():
     from merlin.serving.ergo.weights.shard import ShardSet
 
@@ -80,3 +83,39 @@ def test_hbm_accounting_c32():
     assert len(set(tot.values())) == 1  # every rank holds the same bytes in this layout
     want = {(8, 1): 19.975e9, (16, 1): 18.901e9, (16, 8): 19.017e9}[(ss.layout["attn_tp"], ss.layout["moe_tp"])]
     assert abs(tot[0] - want) < 2e6
+
+
+def test_load_rank_fails_fast_on_a_missing_file(tmp_path):
+    """f3cfe19: a reader thread that dies (missing pool file) fails the load with that entry's error instead of
+    leaving the consumer waiting forever on its result. The healthy dir loads normally."""
+    import json
+    import threading
+
+    import numpy as np
+
+    from merlin.serving.ergo.weights.shard import load_rank
+
+    a = np.arange(64, dtype=np.float32)
+    (tmp_path / "pool").mkdir()
+    a.tofile(tmp_path / "pool" / "ok.bin")
+    ent = lambda name, f: [name, f, 0, a.nbytes, "F32", [64], "norms"]  # noqa: E731
+    meta = dict(layout={}, ranks={"0": {"entries": [ent(f"L0.n{i}", "pool/ok.bin") for i in range(12)]}})
+    (tmp_path / "shards.json").write_text(json.dumps(meta))
+    out = load_rank(str(tmp_path), 0, readers=4)
+    assert len(out) == 12 and np.array_equal(out["L0.n5"].numpy(), a)
+    meta["ranks"]["0"]["entries"].insert(7, ent("L0.lost", "pool/missing.bin"))
+    (tmp_path / "shards.json").write_text(json.dumps(meta))
+    res = {}
+
+    def go():
+        try:
+            load_rank(str(tmp_path), 0, readers=4)
+            res["ok"] = True
+        except RuntimeError as ex:
+            res["err"] = str(ex)
+
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    th.join(timeout=30)
+    assert not th.is_alive(), "load_rank hung on a dead reader"
+    assert "L0.lost" in res.get("err", "") and "missing.bin" in res["err"], res

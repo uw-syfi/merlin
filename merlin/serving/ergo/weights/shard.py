@@ -363,24 +363,32 @@ def load_rank(shard_dir: str, rank: int, device=None, names=None, prepare=None, 
     consumed = [0]
     results: dict[int, tuple] = {}
     cv = threading.Condition()
+    failed: list = []  # reader exception: fail fast instead of waiting forever on its entry
 
     def reader():
-        while True:
-            with lock:
-                if nxt[0] >= len(ents):
-                    return
-                k = nxt[0]
-                nxt[0] += 1
-            e = ents[k]
-            with cv:  # keep at most queue_depth tensors ahead of the consumer
-                cv.wait_for(lambda: k - consumed[0] < queue_depth)
-            buf = free.get() if pooled else np.empty(e.out_bytes, dtype=np.uint8)
-            t0 = time.perf_counter()
-            t = _fill(ss.path(e), e, buf)
-            dt = time.perf_counter() - t0
+        try:
+            while True:
+                with lock:
+                    if nxt[0] >= len(ents) or failed:
+                        return
+                    k = nxt[0]
+                    nxt[0] += 1
+                e = ents[k]
+                with cv:  # keep at most queue_depth tensors ahead of the consumer
+                    cv.wait_for(lambda: k - consumed[0] < queue_depth or bool(failed))
+                    if failed:
+                        return
+                buf = free.get() if pooled else np.empty(e.out_bytes, dtype=np.uint8)
+                t0 = time.perf_counter()
+                t = _fill(ss.path(e), e, buf)
+                dt = time.perf_counter() - t0
+                with cv:
+                    results[k] = (t, buf)
+                    st.read_s += dt
+                    cv.notify_all()
+        except BaseException as ex:  # noqa: BLE001  (e.g. missing/short pool file: re-raised by consumer)
             with cv:
-                results[k] = (t, buf)
-                st.read_s += dt
+                failed.append((ents[k].name if "k" in locals() else "?", ex))
                 cv.notify_all()
 
     threads = [threading.Thread(target=reader, daemon=True) for _ in range(readers)]
@@ -405,7 +413,11 @@ def load_rank(shard_dir: str, rank: int, device=None, names=None, prepare=None, 
 
     for k in range(len(ents)):
         with cv:
-            cv.wait_for(lambda: k in results)
+            cv.wait_for(lambda: k in results or bool(failed))
+            if failed and k not in results:
+                name, ex = failed[0]
+                raise RuntimeError(f"load_rank({shard_dir!r}, rank {rank}): reading {name} failed: "
+                                   f"{type(ex).__name__}: {ex}") from ex
             t, buf = results.pop(k)
             consumed[0] = k + 1
             cv.notify_all()
