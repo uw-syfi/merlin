@@ -49,6 +49,7 @@ CPU stand-in of the kernel with its interface).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 from pathlib import Path
 
@@ -60,7 +61,7 @@ import pytest  # noqa: E402
 import torch  # noqa: E402
 
 from merlin.serving.glm5_flash.neuron.ops import dsa, kda, mhc, moe  # noqa: E402
-from merlin.serving.glm5_flash.neuron.tests.dsa_compiled_torch import (bf16_q_front, nan_row_front, pk_before_write_front,  # noqa: E402
+from merlin.serving.glm5_flash.neuron.tests.dsa_compiled_torch import (nan_row_front, pk_before_write_front,  # noqa: E402
                                                       qidx32, reversed_ties_front, wrong_slot_front)
 from merlin.serving.glm5_flash.neuron.tests.kda_compiled_torch import (bf16_gate_fused_decode_kernel, bf16_gate_kernel,  # noqa: E402
                                                       gate32)
@@ -72,15 +73,17 @@ NEG = -1.0e30
 
 
 class CpuEngine:
-    """The attributes `device_cases` reads from an Engine, with the rank's layer-3 weights on CPU."""
+    """The attributes `device_cases` reads from an Engine, with the rank's layer-3 weights on CPU. `mtp_k` 0 (the
+    default): the plain engine, whose cases are exactly `case_names` over `ALL_TESTS`; an MTP engine adds its verify
+    cases (test_mtp_engine_adds_its_verify_cases)."""
 
-    def __init__(self, rank: int, world: int = 32, tp: int = 8):
+    def __init__(self, rank: int, world: int = 32, tp: int = 8, mtp_k: int = 0):
         from merlin.serving.glm5_flash.reference.config import TextConfig
         from merlin.serving.glm5_flash.reference.weights import Checkpoint
 
         self.cfg = TextConfig.from_model_dir(MODEL_DIR)
         ck = Checkpoint(self.cfg.model_dir)
-        self.ecfg = S.engine_config(world=world, tp=tp)
+        self.ecfg = dataclasses.replace(S.engine_config(world=world, tp=tp), mtp_k=mtp_k)
         self.tp, self.tp_rank, self.dev = tp, rank % tp, torch.device("cpu")
         L = selftest.LAYER
         self.w = {L: {"ffn": moe.shard_ffn(ck, L, rank, world, self.cfg), "attn": dsa.shard_dsa(ck, L, rank % tp, tp),
@@ -121,6 +124,22 @@ def test_cases_pass_with_margin(cases):
     assert hot and "64 rows per expert" in hot[0]  # the hot expert spans 4 work items of 16 rows
     _record(rank, recs)
 
+
+
+def test_mtp_engine_adds_its_verify_cases():
+    """An MTP k = 1 engine (R1: verify rows 16 / 32 per DP group, 128 gathered MoE rows) adds the M 128 MoE cases after
+    moe_m64 (under its codes) and the KDA pair cases at its verify buckets, last; every other case is the plain
+    engine's, in order."""
+    if not Path(MODEL_DIR, "config.json").exists():
+        pytest.skip(f"checkpoint not mounted at {MODEL_DIR}")
+    eng = CpuEngine(0, mtp_k=1)
+    assert eng.ecfg.spec_rows == (16, 32) and eng.ecfg.dp == 4
+    cs = selftest.device_cases(eng, 0, 32, lambda _: None, compile_fn=lambda f: f)
+    plain = [n for t in selftest.ALL_TESTS for n in selftest.case_names(t)]
+    m128 = [f"moe_m128_{r}" for r in selftest.MOE_ROUTINGS]
+    assert [c.name for c in cs] == plain[:6] + m128 + plain[6:] + ["kda_pair_b16", "kda_pair_b32"]
+    assert {c.test for c in cs if c.name in m128} == {"moe_m64"}
+    assert {c.test for c in cs if c.name.startswith("kda_pair")} == set(selftest.PAIR_TESTS)
 
 def test_dsa_inputs_exercise_selection_and_pool_completion():
     B, nv, S_, cmax = 16, 16, 17, 9216
@@ -208,6 +227,7 @@ def test_dsa_cases_run_the_production_decode_kernel(cases, monkeypatch):
     monkeypatch.setattr(dsa, "_DECODE_ATTN", Count(dsa._DECODE_ATTN, "attn"))
     monkeypatch.setattr(dsa, "_NONZERO", Count(dsa._NONZERO, "compact"))
     monkeypatch.setattr(dsa, "_FRONT", Count(dsa._FRONT, "front"))
+    monkeypatch.setattr(dsa, "_FRONT_B16", Count(dsa._FRONT_B16, "front"))  # plan 6: the bf16 cache's entry
     recs = selftest.run(_dsa_test(cs, "dsa_b8") + _dsa_test(cs, "dsa_b16"), lambda *a: None, exit=False)
     assert [r["ok"] for r in recs] == [True] * 4
     assert calls == [("front", 2), ("attn", 2)] * 4, calls
@@ -733,12 +753,12 @@ def test_dsa_front_vs_torch_cases_pass(cases, standin):
     _record(rank, recs)
 
 
-@pytest.mark.parametrize("fault", ["bf16_q", "reversed_ties", "pk_before_write", "wrong_slot", "nan_row"])
+@pytest.mark.parametrize("fault", ["reversed_ties", "pk_before_write", "wrong_slot", "nan_row"])
 def test_broken_dsa_front_is_caught(cases, monkeypatch, fault):
-    """A front that rounds its q operand to bf16 (against the fp32-q_idx stand-in: on CPU the source's q_idx is bf16
-    already), keeps the higher-index ties, reads the pooled-key cache before the step's own-pool write, reads the next
-    slot, or puts a NaN into a row -> the dsa_front_vs_torch test FAILs with its code (57); every earlier code is
-    unchanged."""
+    """A front that keeps the higher-index ties, reads the pooled-key cache before the step's own-pool write, reads the
+    next slot, or puts a NaN into a row -> the dsa_front_vs_torch test FAILs with its code (57); every earlier code is
+    unchanged. (Round 14's bf16-q fault is the served numerics since plan 6: with the bf16 pooled-key cache the front
+    and `dsa.scores` both round q to bf16 once.)"""
     _, _, cs, _ = cases
     pre = []
     if fault == "pk_before_write":
@@ -750,28 +770,15 @@ def test_broken_dsa_front_is_caught(cases, monkeypatch, fault):
             return out
 
         monkeypatch.setattr(selftest, "dsa_front_inputs", record)
-    broken = {"bf16_q": bf16_q_front, "reversed_ties": reversed_ties_front, "wrong_slot": wrong_slot_front,
+    broken = {"reversed_ties": reversed_ties_front, "wrong_slot": wrong_slot_front,
               "nan_row": nan_row_front, "pk_before_write": lambda: pk_before_write_front(lambda: pre[-1])}[fault]()
     prev = dsa.use_front_kernel(broken)
     try:
-        with (qidx32() if fault == "bf16_q" else contextlib.nullcontext()), \
-                pytest.raises(selftest.SelfTestExit) as ex:
+        with pytest.raises(selftest.SelfTestExit) as ex:
             selftest.run(_front_cases(cs), lambda *a: None, exit=False)
     finally:
         dsa.use_front_kernel(prev)
     assert ex.value.code == selftest.exit_code("dsa_front_vs_torch", "fail") == 57
-
-
-def test_bf16_q_front_passes_without_the_fp32_qidx_standin(cases):
-    """On CPU the source rounds q_idx to bf16, so a bf16-q front cannot be told apart there (the reason for the
-    stand-in above; on device the case compares against the compiled block, whatever it keeps)."""
-    _, _, cs, _ = cases
-    prev = dsa.use_front_kernel(bf16_q_front())
-    try:
-        recs = selftest.run(_front_cases(cs)[:1], lambda *a: None, exit=False)
-    finally:
-        dsa.use_front_kernel(prev)
-    assert recs[0]["ok"]
 
 
 def test_dsa_front_vs_torch_runs_both_blocks(cases, monkeypatch):
@@ -780,16 +787,20 @@ def test_dsa_front_vs_torch_runs_both_blocks(cases, monkeypatch):
     guard reads only its scores)."""
     _, _, cs, _ = cases
     calls = []
-    real_front, real_scores = dsa._FRONT, dsa.scores
+    real_scores = dsa.scores
 
     class Count:
+        def __init__(self, real):
+            self.real = real
+
         def __getitem__(self, grid):
             def run(*a, **kw):
                 calls.append(("front", grid, tuple(a[2].shape), kw["n_pools"], kw["debug"]))
-                return real_front[grid](*a, **kw)
+                return self.real[grid](*a, **kw)
             return run
 
-    monkeypatch.setattr(dsa, "_FRONT", Count())
+    monkeypatch.setattr(dsa, "_FRONT", Count(dsa._FRONT))
+    monkeypatch.setattr(dsa, "_FRONT_B16", Count(dsa._FRONT_B16))  # plan 6: the bf16 cache's entry
     monkeypatch.setattr(dsa, "scores", lambda *a: calls.append(("torch_scores",)) or real_scores(*a))
     recs = selftest.run(_front_cases(cs), lambda *a: None, exit=False)
     assert [r["ok"] for r in recs] == [True] * 5
@@ -826,7 +837,7 @@ def test_dsa_front_inputs_cover_the_handoff_rows():
             for i in info["prefill_rows"]:  # pk as a prefill chunk ending at pos leaves it
                 s = int(slots[i])
                 full = dsa.pool_keys(c["ik"][s:s + 1, :C], c["ig"][s:s + 1, :C], w["idx_ape"])[0]
-                assert torch.equal(c["pk"][s, :C // 4], full)
+                assert torch.equal(c["pk"][s, :C // 4], full.to(c["pk"].dtype))  # plan 6: rounded once on write
         if kind == "c2048":
             assert C == 2048 and 2047 in pos.tolist() and bool(((pos + 1) // 4 <= 512).all())
 
