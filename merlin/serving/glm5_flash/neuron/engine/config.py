@@ -135,6 +135,12 @@ class EngineConfig:
         """The scheduler's groups: dp per prefill half."""
         return self.dp * self.halves
 
+    @property
+    def dp_decode(self) -> bool:
+        """Does this layout decode (decode_layout "dp")? The latency layout decodes on its own shards (engine/l64.py),
+        so its prefill halves load no decode-only weights (the MoE shards' decode copy slots)."""
+        return self.decode_layout == "dp"
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["dp"] = self.dp

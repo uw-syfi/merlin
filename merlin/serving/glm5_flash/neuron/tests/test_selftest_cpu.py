@@ -275,6 +275,29 @@ def test_moe_router_cases_run_the_production_mapping(cases, monkeypatch):
     assert sum("device mapping equals the table: True" in ln for ln in logs) >= 2
 
 
+def test_moe_decode_cases_pass_on_a_shard_without_decode_copies():
+    """The latency layout's prefill halves load no decode copy slots (`EngineConfig.dp_decode`): the MoE decode cases
+    build their CPU reference in the device shard's form (`moe.owner_on`) and pass on the 9-slot shard, without the
+    owner stage."""
+    if not Path(MODEL_DIR, "config.json").exists():
+        pytest.skip(f"checkpoint not mounted at {MODEL_DIR}")
+    from merlin.serving.glm5_flash.reference.weights import Checkpoint
+
+    rank = 16
+    eng = CpuEngine(rank)
+    eng.w[selftest.LAYER]["ffn"] = moe.shard_ffn(Checkpoint(eng.cfg.model_dir), selftest.LAYER, rank, 32, eng.cfg,
+                                                 decode_copies=False)
+    assert not moe.owner_on(eng.w[selftest.LAYER]["ffn"])
+    logs = []
+    cs = [c for c in selftest.device_cases(eng, rank, 32, logs.append, compile_fn=lambda f: f)
+          if c.name.startswith(("moe_m32_", "moe_m64_"))]
+    recs = selftest.run(cs, lambda *a: None, exit=False)
+    assert [(r["name"], r["ok"]) for r in recs] == [(f"moe_m{M}_{r}", True) for M in (32, 64)
+                                                    for r in selftest.MOE_ROUTINGS], recs
+    assert not any("owner stage" in ln for ln in logs)
+    assert sum("device mapping equals the table: True" in ln for ln in logs) == 2
+
+
 @pytest.mark.parametrize("broken", ["contiguous", "slot_order"])
 def test_wrong_slot_mapping_is_caught(cases, monkeypatch, broken):
     """A device mapping on the contiguous placement (slot s = expert 9r + s, round 11's) or on a permuted slot order

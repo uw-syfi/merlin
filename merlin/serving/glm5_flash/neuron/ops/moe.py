@@ -215,7 +215,8 @@ def require_gu_natural(w: dict, who: str) -> None:
                          f"prefill M > AUTO_DENSE_MAX_M); use the FP8 kernels, or moe.gu_natural for a reference")
 
 
-def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = True, moe: bool | None = None) -> dict:
+def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = True, moe: bool | None = None,
+              decode_copies: bool | None = None) -> dict:
     """One rank's FFN weights for `layer` (CPU tensors; move with `common.to_device`).
 
     Dense layers: 1/world of the 12288 intermediate (384 = 3 FP8 blocks at world 32).
@@ -228,7 +229,11 @@ def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = Tru
     table experts, then the rank's copy) as w_gu10 / w_gu_s10 / w_dn10 / w_dn_s10, with the prefill slot tensors
     pf_slot_ids / pf_keep; w_gu / w_gu_s / w_dn / w_dn_s (what decode and every 9-slot path read) are the
     [:9] views of them (`decode_views`). views=False leaves the views out (the engine adds them after the move to the
-    device, so the 9 slots are not stored twice)."""
+    device, so the 9 slots are not stored twice).
+
+    decode_copies (None: DECODE_COPIES): + the 3 decode copy slots and the owner stage's constants (plan 4). False for
+    a layout that never decodes on these shards (the latency layout's prefill halves: 76 MB per MoE layer and rank,
+    3.19 GB over the 42 MoE layers); the decode paths then route over the 9 table slots."""
     if cfg is None:
         from merlin.serving.glm5_flash.reference.config import TextConfig
 
@@ -244,7 +249,7 @@ def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = Tru
     out["gate"] = ck.raw(p + "gate.weight").to(torch.bfloat16).contiguous()
     out["bias"] = ck.raw(p + "gate.e_score_correction_bias").float().contiguous()
     gu, gus, dn, dns = [], [], [], []
-    dec = PREFILL_COPY and DECODE_COPIES
+    dec = PREFILL_COPY and (DECODE_COPIES if decode_copies is None else decode_copies)
     slots = PL.prefill_experts(layer, rank) if PREFILL_COPY else PL.experts(layer, rank)
     if dec:  # plan 4: + the 3 decode copies after the prefill copy (`moe_placement.stack_experts`)
         slots = slots + PL.decode_copies(layer, rank)

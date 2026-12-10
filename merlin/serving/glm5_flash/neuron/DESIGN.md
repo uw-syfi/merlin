@@ -65,7 +65,9 @@ device code.
   mHC boundary kernels (`ops/mhc_l64_nki.py`); R > 1 rows: one fp32 all_reduce per site in a column-block-major
   layout, the row-position-independent DSA kernel and the torch router, so a row's outputs do not depend on its
   position or batch mates. At a request's first decode step its KDA state and DSA caches move from its prefill
-  half's pools into the latency pools (`L64Decode.handoff`, exact). No MTP on this layout.
+  half's pools into the latency pools (`L64Decode.handoff`, exact). No MTP on this layout. The prefill halves never
+  decode, so they load no decode-only weights (`EngineConfig.dp_decode`: no MoE decode copy slots): a rank holds
+  20.91 GB of weights (14.72 GB prefill layout + 6.19 GB latency shards) of its 24 GiB LNC2 HBM.
 
 ## Numerics
 

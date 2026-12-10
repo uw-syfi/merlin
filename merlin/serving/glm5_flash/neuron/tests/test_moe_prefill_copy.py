@@ -19,7 +19,8 @@
 - the 9-slot paths are unchanged: `decode_views` gives the [:9] views (storage shared, no copy), `ffn_auto` keeps
   E_L 9 for its dispatch;
 - real checkpoint (skipped without /model): `shard_ffn` stacks the 9 table experts and the copy (slot 9's FP8 bytes and
-  scales equal those of the copied expert in its owner's shard), w_gu .. are views of the 10-slot stacks.
+  scales equal those of the copied expert in its owner's shard), w_gu .. are views of the 10-slot stacks; with
+  decode_copies=False (the latency layout's prefill halves) the same values without the 3 decode copy slots.
 """
 
 from __future__ import annotations
@@ -326,3 +327,39 @@ def test_shard_ffn_holds_the_copy_in_slot_9(ckpt):
     else:
         assert "w_gu" not in nv and "w_gu10" in nv and "w_gu_sc" in nv
         assert torch.equal(nv["w_gu_sc"], w["w_gu_sc"])
+
+
+def _bits(t):
+    return t.view(torch.uint8) if t.dtype == torch.float8_e4m3fn else t
+
+
+def _nbytes(w: dict) -> int:
+    """Bytes of a shard's distinct tensor storages (views counted once)."""
+    seen, n = set(), 0
+    for v in w.values():
+        if isinstance(v, torch.Tensor) and v.untyped_storage().data_ptr() not in seen:
+            seen.add(v.untyped_storage().data_ptr())
+            n += v.untyped_storage().nbytes()
+    return n
+
+
+def test_shard_ffn_without_decode_copies(ckpt):
+    """decode_copies=False (the latency layout's prefill halves, which never decode on these shards): the 10-slot
+    prefill stacks and their 9-slot views hold exactly the default shard's values, without the 3 decode copy slots and
+    the owner stage's constants (3 experts' bytes per MoE layer less)."""
+    L, r = 4, 3
+    full = moe.shard_ffn(ckpt, L, r, R, views=False)
+    lean = moe.shard_ffn(ckpt, L, r, R, views=False, decode_copies=False)
+    assert moe.owner_on(full) == moe.DECODE_COPIES and not moe.owner_on(lean)
+    assert "w_gu13" not in lean and "dec_slot_ids" not in lean and lean["w_gu10"].shape[0] == PL.PREFILL_SLOTS
+    expert = sum(lean[k + "10"][0].nbytes for k in moe.COPY_KEYS)  # one stacked expert (FP8 bytes + block scales)
+    if moe.DECODE_COPIES:
+        assert _nbytes(full) - _nbytes(lean) >= PL.DECODE_COPIES * expert
+        assert lean["gate_kpx"].shape[1] < full["gate_kpx"].shape[1]  # the routing kernel's 9 slots, not 12
+    moe.decode_views(full)
+    moe.decode_views(lean)
+    for k in moe.COPY_KEYS:
+        assert torch.equal(_bits(lean[k + "10"]), _bits(full[k + "10"])) and lean[k].shape[0] == EL
+        assert lean[k].data_ptr() == lean[k + "10"].data_ptr()  # the 9 slots stay views (no second copy)
+    for k in ("w_gu_sc", "w_dn_sc", "pf_slot_ids", "pf_keep", "slot_ids", "gate", "bias", "sh_gu", "sh_dn"):
+        assert torch.equal(_bits(lean[k]), _bits(full[k])), k

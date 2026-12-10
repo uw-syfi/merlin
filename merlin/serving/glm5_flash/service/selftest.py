@@ -1683,12 +1683,13 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     assert cfg.is_moe(LAYER) and cfg.is_dsa(LAYER) and LAYER in eng.w, LAYER
     ck = Checkpoint(cfg.model_dir)
     t0 = time.time()
-    w_ffn = moe.shard_ffn(ck, LAYER, rank, world, cfg)  # CPU copy of exactly this rank's FFN shard
+    wd_ffn, wd_attn = eng.w[LAYER]["ffn"], eng.w[LAYER]["attn"]
+    # CPU copy of exactly this rank's FFN shard, in the engine's form (with the decode copy slots only if it has them)
+    w_ffn = moe.shard_ffn(ck, LAYER, rank, world, cfg, decode_copies=moe.owner_on(wd_ffn))
     w_attn = dsa.shard_dsa(ck, LAYER, eng.tp_rank, eng.tp)
     norm_w = ck.get(f"layers.{LAYER}.post_attention_layernorm.weight")
     log(f"self-test reference shards loaded in {time.time() - t0:.1f} s")
     dev = eng.dev
-    wd_ffn, wd_attn = eng.w[LAYER]["ffn"], eng.w[LAYER]["attn"]
     EL = w_ffn["w_gu"].shape[0]
     table_ids = PL.experts(LAYER, rank)  # round 13: this rank's 9 experts of the placement table (table order)
     assert EL == PL.EXPERTS_PER_RANK and w_ffn["slot_ids"].tolist() == [float(e) for e in table_ids], (EL, rank)
