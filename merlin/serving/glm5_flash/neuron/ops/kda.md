@@ -1178,9 +1178,16 @@ and 9; the startup self-test kda_decode_in_place runs the served kernel (its log
 
 ## Issue 18: small-batch decode dispatch, the hoisted slot clamp, the decode tail and the paired Schur rounds
 
-**Serving defaults vs. opt-in.** The bitwise-identical kernel wins (`kda_prefill_tkg2_bd` as `PREFILL_KERNEL`,
-`ip_n` at `B <= DECODE_IP_SMALL_B = 8`, and stage B + N chains at `B <= CHAIN_SMALL_B = 4`) are served directly
-without extra env flags (`impl="nki2_as"` and `DECODE_IP_KERNEL` remain available as controls). Only the hoisted
+**Serving defaults vs. opt-in.** The decode wins (`ip_n` at `B <= DECODE_IP_SMALL_B = 8` and stage B + N chains at
+`B <= CHAIN_SMALL_B = 4`) are served directly without extra env flags (`DECODE_IP_KERNEL` remains available as a
+control). The prefill kernel `kda_prefill_tkg2_bd` is **not served**: `PREFILL_KERNEL` stays plan 5's
+`kda_prefill_tkg2`, and tkg2_bd is reachable as impl `"nki2_bd"` only. Bitwise tkg2 in the kernel-alone device runs
+below, it still changed the served model's output on device: on the 8k1k C32 service (two replicas of TP8 x DP4),
+the isolation probe's request 5 (8 concurrent ~2.9k-token passkey prompts) answered `' a 5-digit number in this
+case'` instead of its key in two of two checks, and the same commit with only `PREFILL_KERNEL = "kda_prefill_tkg2"`
+answered `' 19494.</think>The pass'` (the pre-issue-18 text). The AgentX C32 service passed its isolation probe with
+tkg2_bd, so the divergence depends on the prefill shapes; which of the two changes (the VectorE scales or the
+block-diagonal Schur rounds) causes it is open. Only the hoisted
 slot clamp stays opt-in (`GLM_KDA_SLOTS_PRECLAMPED=1`, default off), because multi-layer block regions measured a
 mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster at B 32 in a 4-layer region).
 
@@ -1232,7 +1239,7 @@ mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster a
   ACT 119.7 vs 119.8), and fewer, larger partial stores lose (per 4 / 8 chunks: 119.6 / 121.3 vs 118.8). Not kept.
   (Stage B does not compile for B = 1 with this host's compiler (verifier: checkMatmultOutputs), before and after the
   issue's changes.)
-- **Prefill (item 4).** `kda_prefill_tkg2_bd` (default `PREFILL_KERNEL`), bitwise plan 5's tkg2 (z and the state) on device:
+- **Prefill (item 4).** `kda_prefill_tkg2_bd` (impl `"nki2_bd"`, not served: see above), bitwise plan 5's tkg2 (z and the state) on device:
   T 2048 / 4096 / 8192 1213.1 / 2387.9 / 4786.4 us vs tkg2_vs 1335.8 / 2636.3 / 5250.2 vs tkg2 1384.5 / 2683.0 / 5479.4
   (-12.4 / -11.0 / -12.6 % vs tkg2). Two changes:
   - "vs" (plan 5's per-head beta scales on VectorE instead of ScalarE: fewer activation-table switches): -3.5 / -1.8 /
