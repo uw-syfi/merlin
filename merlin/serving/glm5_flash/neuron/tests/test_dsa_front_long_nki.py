@@ -13,7 +13,9 @@
     tie="lift"))` of the kernel's own scores bit for bit (open tails, small / 512 / 513-visible rows, padding rows past
     the context, ties, Ppad > P, a phase-3 tail chunk, fewer than 8 rows per phase-2 group), and its wiring into
     `arena_forward` and `_cp_prefill_segmented`, with and without the TP row split, against the torch front's
-    row-packed mask.
+    row-packed mask; units smaller than a block (nr 16 .. 128: one contiguous unit per LNC2 program, issue #125);
+(e) issue #125, T 512 at TP 8: `rows_t_blocks`, `split_contig`, `arena_forward` and `_cp_prefill_segmented` on 8
+    emulated ranks with the half-block split (bitwise the unsplit forward), and the rowsplit guard.
 """
 
 from __future__ import annotations
@@ -220,16 +222,25 @@ def test_arena_forward_flag_on_equals_torch_front(sim_kernel, monkeypatch, split
 @pytest.mark.parametrize("nr,P,base,kind", [
     (256, 2048, 0, "rand"), (256, 8192, 4096, "ties"), (256, 2560, 2048, "mixed"), (512, 9728, 0, "mixed"),
     (256, 4096, 6144, "zeros"), (128, 4096, 2048, "mixed"), (128, 9728, 0, "ties"),
+    (64, 4096, 2048, "mixed"), (64, 8192, 4096, "ties"), (64, 9728, 0, "zeros"), (32, 4096, 0, "mixed"),
+    (16, 2048, 2048, "ties"),
 ])
 def test_kernel_rows_t_exact_on_own_scores(sim_kernel, nr, P, base, kind):
+    """nr 128: two 64-row units per block (one per LNC2 program, contiguous writes: issue #125), interleaved by
+    `prefill_front_long`; nr < 128 (issue #125's half-block split): the unit form [2 P, nr / 16]."""
     q, w, pk, pos = _case(nr, P, base, kind, seed=nr + P + base + 1)
     if kind == "mixed":  # padding rows past the context (every pool visible; the pad pools [P, Ppad) are not)
         pos[-5:] = torch.tensor([4 * P, 4 * P + 3, 4 * P + 4, 4 * P + 4096, 8 * P], dtype=torch.int32)
     bs = torch.tensor([base], dtype=torch.int32)
     st, sc = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=True, rows_t=True)
-    assert st.shape == (nr // 128 * P, 16) and st.dtype == torch.bfloat16 and sc.shape == (nr, P)
     sel = dsa.select_pools(sc.view(1, nr, P), pos.view(1, nr), tie="lift").view(nr, P)
-    assert torch.equal(st.float(), dsa.pack_rows_t(sel).float())
+    if nr % 128 == 0:
+        assert st.shape == (nr // 128 * P, 16) and st.dtype == torch.bfloat16 and sc.shape == (nr, P)
+        assert torch.equal(st.float(), dsa.pack_rows_t(sel).float())
+    else:  # one unit per program: pack_rows_t of each program's rows
+        h = nr // 2
+        assert st.shape == (2 * P, nr // 16) and st.dtype == torch.bfloat16
+        assert torch.equal(st.float(), torch.cat([dsa.pack_rows_t(sel[:h]), dsa.pack_rows_t(sel[h:])]).float())
     assert torch.equal(dsa.unpack_rows_t(st, P), sel)
     # the pool-packed form of the same inputs (same scores, same selection) and the production call (no scores out)
     packed, sc1 = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=True)
@@ -252,7 +263,9 @@ def test_front_long_t_ok(sim_kernel, monkeypatch):
     monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
     assert dsa.front_long_t_ok(256, 65536) and dsa.front_long_t_ok(2048, 1 << 20)
     assert dsa.front_long_t_ok(128, 65536)  # 64 rows per program: half a block each
-    assert dsa.front_long_ok(64, 65536) and not dsa.front_long_t_ok(64, 65536)  # not a whole block
+    assert dsa.front_long_t_ok(64, 65536) and dsa.front_long_t_ok(16, 65536)  # issue #125: parts of a block
+    assert not dsa.front_long_t_ok(8, 65536)  # fewer than 8 rows per program
+    assert not dsa.front_long_ok(96, 65536) and not dsa.front_long_t_ok(96, 65536)  # 48 rows per program
     assert dsa.front_long_ok(256, 65536 + 32) and not dsa.front_long_t_ok(256, 65536 + 32)  # P % 128 != 0
     monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", False)
     assert not dsa.front_long_t_ok(256, 65536)
@@ -394,3 +407,225 @@ def test_cp_prefill_segmented_union_rows_t(sim_kernel, monkeypatch, split):
         dsa.use_arena_union_t_kernel(prev)
     for r in range(cpw):
         _compare_on_off(on[r], off[r], nv, T, start, C // 4, split)
+
+
+# ------------------------------------------------------------------------------------------------ (e) T 512 at TP 8
+# Issue #125: the small-chunk row split (T 512 at TP 8: 64 own rows, not whole 128-row blocks) as contiguous halves of a
+# block (`split_contig`, union on): each rank's front emits the unit form, the all-gather lays the units out in row
+# order, `rows_t_blocks` interleaves them into `pack_rows_t`'s rows and the row-packed union form serves the chunk.
+@pytest.mark.parametrize("un", [8, 16, 32, 64, 128])
+def test_rows_t_blocks(un):
+    g = torch.Generator().manual_seed(un)
+    N, P = 512, 1152
+    sel = torch.rand(N, P, generator=g) < 0.3
+    sel[:, :7] = True
+    sel[-3:] = False  # (empty rows)
+    units = torch.cat([dsa.pack_rows_t(sel[u:u + un]) for u in range(0, N, un)])
+    assert units.shape == (N // un * P, min(un, 128) // 8)
+    st = dsa.rows_t_blocks(units, P)
+    assert torch.equal(st.float(), dsa.pack_rows_t(sel).float())
+    assert torch.equal(dsa.unpack_rows_t(units, P), sel) and torch.equal(dsa.unpack_rows_t(st, P), sel)
+
+
+def test_split_contig(monkeypatch):
+    monkeypatch.setattr(dsa, "PREFILL_UNION", False)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", None)
+    assert not dsa.split_contig(512, 8)  # default (union off): the interleaved row split, unchanged
+    monkeypatch.setattr(dsa, "PREFILL_UNION", True)
+    assert dsa.split_contig(512, 8) and dsa.split_contig(256, 8) and dsa.split_contig(512, 16)
+    assert dsa.split_contig_rows(512, 8, 3) == list(range(192, 256))
+    assert not dsa.split_contig(1024, 8)  # the 128-row block split (split_ok)
+    assert not dsa.split_contig(384, 8) and not dsa.split_contig(512, 1) and not dsa.split_contig(1024, 256)  # 4 rows
+
+
+def _project_all_rows(monkeypatch):
+    """The own rows' q_idx from the all-row projection (a CPU bf16 GEMM over a row subset rounds differently, which
+    would move near-tie selections; these tests check the bookkeeping, as test_arena_forward_row_split_emulated)."""
+    proj = dsa.project
+
+    def f(x2, w_, idx_rows=None):
+        q, lat, q_idx, ik, ig, wts = proj(x2, w_)
+        return q, lat, (q_idx if idx_rows is None else q_idx.index_select(0, idx_rows)), ik, ig, wts
+
+    monkeypatch.setattr(dsa, "project", f)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_arena_forward_t512_tp8_contig(sim_kernel, monkeypatch, fused):
+    """T 512 on 8 emulated TP ranks (64 contiguous own rows each, the all-gather the concatenation of every rank's
+    payload), the row-packed union form: the mask and y bitwise the unsplit forward's (row-packed union, the same
+    front) on every row (exact key ties across the 512th, open tails, padding rows past n_valid), and the same mask
+    as the flags-off forward (interleaved row split, torch front, scan) with y within its fp32 tolerance."""
+    _project_all_rows(monkeypatch)
+    w = _weights()
+    g = torch.Generator().manual_seed(125)
+    T, tp, C, start, nv, base, slot = 512, 8, 8192, 7680 - 4, 450, 2048, 1  # start % 2048 != 0: two superblocks
+    ar0 = dsa.new_arena(16384, 3)
+    for k in ar0:
+        ar0[k] = (torch.randn(ar0[k].shape, generator=g) * 0.5).to(ar0[k].dtype)
+    b0 = base // 4
+    ar0["pk"][b0 + 100:b0 + 700] = ar0["pk"][b0 + 3]  # 600 equal keys: exact score ties
+    x = (torch.randn(1, T, dsa.HIDDEN, generator=g) * 0.5).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    args = (i32([slot]), i32([base]), i32([start]), i32([nv]), C)
+    P = C // 4
+
+    def fwd(own=None, gather=None):
+        ar = {k: v.clone() for k, v in ar0.items()}
+        return dsa.arena_forward(x, w, ar["lat"], ar["pk"], ar["rik"], ar["rig"], *args, own_rows=own,
+                                 mask_gather=gather, debug=True)
+
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", fused)
+    prev_s = dsa.use_arena_prefill_kernel(_ref_attn())
+    prev = _union_on(monkeypatch)
+    try:
+        assert dsa.split_contig(T, tp)
+        payloads = []
+
+        def record(t):
+            payloads.append(t.clone())
+            return torch.cat([t] * tp)
+
+        CALLS.clear()
+        for r in range(tp):
+            fwd(torch.tensor(dsa.split_contig_rows(T, tp, r), dtype=torch.int32), record)
+        assert all(p.shape == ((2 * P, 4) if fused else (P, 8)) for p in payloads), [p.shape for p in payloads]
+        if fused:
+            assert CALLS and all(c == (T // tp, 1) for c in CALLS), CALLS
+        full = torch.cat(payloads)
+        sp = fwd(torch.tensor(dsa.split_contig_rows(T, tp, 0), dtype=torch.int32), lambda t: full)
+        un = fwd()
+        dsa.use_arena_union_t_kernel(None)
+        monkeypatch.setattr(dsa, "PREFILL_UNION", False)
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", False)
+        assert not dsa.split_contig(T, tp)
+        payloads.clear()
+        for r in range(tp):
+            fwd(torch.arange(r, T, tp, dtype=torch.int32), record)
+        full = torch.cat(payloads)
+        off = fwd(torch.arange(0, T, tp, dtype=torch.int32), lambda t: full)
+    finally:
+        dsa.use_arena_union_t_kernel(prev)
+        dsa.use_arena_prefill_kernel(prev_s)
+    assert torch.equal(sp["poolsel"], un["poolsel"])
+    assert torch.equal(sp["y"], un["y"])
+    pos = (start + torch.arange(T, dtype=torch.int32)).view(1, T)
+    if fused:  # the kernel's selection is select_pools of its own scores (every row, the padding rows included)
+        sel = dsa.select_pools(un["scores"].view(1, T, P), pos, tie="lift")[0]
+        assert torch.equal(sel, un["poolsel"][0].bool())
+    ties = un["poolsel"][0, :, 100:700].sum(1)
+    assert int(((ties > 0) & (ties < 600)).sum()) > 0  # some rows keep part of the tied pools
+    diff = (sp["poolsel"][0].bool() != off["poolsel"][0].bool()).any(1)
+    assert int(diff.sum()) <= (max(1, T // 64) if fused else 0), int(diff.sum())
+    same = ~diff[:nv]
+    rel = float((sp["y"][0, :nv][same] - off["y"][0, :nv][same]).norm() / off["y"][0, :nv][same].norm())
+    assert rel <= 1e-2, rel
+
+
+def test_cp_prefill_segmented_t512_tp8_contig(sim_kernel, monkeypatch):
+    """`_cp_prefill_segmented` (8 emulated CP = TP ranks, segments of 4096 tokens) at T 512 with the half-block split
+    and the fused front's unit form: y and the mask bitwise the unsplit segmented forward's on every rank."""
+    import threading
+
+    from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import _arena, _Coll, _stripe
+    from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import _weights as cp_weights
+
+    _project_all_rows(monkeypatch)
+    cpw, T, C = 8, 512, 16384
+    monkeypatch.setattr(dsa, "ARENA_CP", cpw)
+    monkeypatch.setattr(dsa, "CP_SEG_FROM_TOKENS", 4096)
+    monkeypatch.setattr(dsa, "CP_SEG_TOKENS", 4096)
+    S = dsa.stripe(cpw)
+    ar = _arena(S + C, 31)
+    g = torch.Generator().manual_seed(32)
+    x = torch.randn(1, T, 4096, generator=g)
+    x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True))).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    base, start, nv = S, C - T - 2048, 480
+    stripes = {k: _stripe(ar[k], cpw, dsa.ARENA_PAGE if k == "lat" else dsa.PK_PAGE) for k in ("lat", "pk")}
+    prev = _union_on(monkeypatch)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
+
+    def run(split):
+        coll = _Coll(cpw)
+        out, err = [None] * cpw, []
+
+        def one(r):
+            try:
+                torch.set_num_threads(1)
+                w = cp_weights(64 // cpw, r)
+                lat, pk = stripes["lat"][r].clone(), stripes["pk"][r].clone()
+                rik, rig = ar["rik"].clone(), ar["rig"].clone()
+                kw = {}
+                if split:
+                    kw = dict(own_rows=torch.tensor(dsa.split_contig_rows(T, cpw, r), dtype=torch.int32),
+                              mask_gather=coll.ag(r))
+                out[r] = dsa.arena_forward(x, w, lat, pk, rik, rig, i32([2]), i32([base + r]), i32([start]),
+                                           i32([nv]), C, debug=True, coll=(coll.ag(r), coll.rs(r)), **kw)
+            except BaseException as e:  # noqa: BLE001
+                err.append((r, e))
+                coll.bar.abort()
+                raise
+
+        th = [threading.Thread(target=one, args=(r,)) for r in range(cpw)]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        assert not err, err
+        return out
+
+    try:
+        CALLS.clear()
+        sp = run(True)
+        assert len(CALLS) == cpw and all(c == (T // cpw, 1) for c in CALLS), CALLS
+        un = run(False)
+    finally:
+        dsa.use_arena_union_t_kernel(prev)
+    for r in range(cpw):
+        assert torch.equal(sp[r]["poolsel"], un[r]["poolsel"]), r
+        assert torch.equal(sp[r]["y"], un[r]["y"]), r
+
+
+def test_rowsplit_union_guard(monkeypatch):
+    """A row split `split_contig` does not take (T 384 at TP 8: 48 own rows) with the union on never reaches PR #67's
+    `arena_union_prep`: the gathered pool-packed mask is re-packed by rows and the row-packed union form runs; the
+    mask and y bitwise the unsplit row-packed forward's."""
+    _project_all_rows(monkeypatch)
+    w = _weights()
+    g = torch.Generator().manual_seed(7)
+    T, tp, C, start, nv, base, slot = 384, 8, 8192, 4096, 300, 2048, 1
+    ar0 = dsa.new_arena(16384, 3)
+    for k in ar0:
+        ar0[k] = (torch.randn(ar0[k].shape, generator=g) * 0.5).to(ar0[k].dtype)
+    x = (torch.randn(1, T, dsa.HIDDEN, generator=g) * 0.5).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    args = (i32([slot]), i32([base]), i32([start]), i32([nv]), C)
+
+    def fwd(own=None, gather=None):
+        ar = {k: v.clone() for k, v in ar0.items()}
+        return dsa.arena_forward(x, w, ar["lat"], ar["pk"], ar["rik"], ar["rig"], *args, own_rows=own,
+                                 mask_gather=gather, debug=True)
+
+    def no_prep(*a, **k):
+        raise AssertionError("arena_union_prep reached")
+
+    prev = _union_on(monkeypatch)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", False)
+    monkeypatch.setattr(dsa, "arena_union_prep", no_prep)
+    try:
+        assert not dsa.split_contig(T, tp)
+        payloads = []
+
+        def record(t):
+            payloads.append(t.clone())
+            return torch.cat([t] * tp)
+
+        for r in range(tp):
+            fwd(torch.arange(r, T, tp, dtype=torch.int32), record)
+        full = torch.cat(payloads)
+        sp = fwd(torch.arange(0, T, tp, dtype=torch.int32), lambda t: full)
+        un = fwd()
+    finally:
+        dsa.use_arena_union_t_kernel(prev)
+    assert torch.equal(sp["poolsel"], un["poolsel"]) and torch.equal(sp["y"], un["y"])

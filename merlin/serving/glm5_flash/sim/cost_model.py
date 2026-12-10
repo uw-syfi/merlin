@@ -91,6 +91,10 @@ def _load_bench_entries(rows_or_path: list[KernelRow] | list[dict[str, Any]] | P
     return out
 
 
+# issue #125: glm-agentx-uc-c32 j7's measured 512-row prefill steps (bucket, ms; `prefill_t512_step_ms`)
+J7_T512_STEP_MS = ((131072, 470.1), (262144, 687.1), (393216, 921.0), (524288, 1079.0), (1048576, 2013.0))
+
+
 @dataclass(frozen=True)
 class Glm5CostConfig:
     """Physical cost parameters for GLM-5.3-Flash on Trainium2 (`trn2.48xlarge` or `trn2.3xlarge`)."""
@@ -175,6 +179,14 @@ class Glm5CostConfig:
     wide_tp_ratio_scale: float = 1.0
     wide_tp_extrapolate: bool = False
 
+    # ── Issue #125 (opt-in, sim-only): 512-row prefill chunks refit to j7 ─────
+    # glm-agentx-uc-c32 check j7 (full node, rank 0, warm pass 1) measured whole 512-row prefill steps of 470.1 / 687.1 /
+    # 921.0 / 1079.0 / 2013.0 ms at the 131,072 / 262,144 / 393,216 / 524,288 / 1,048,576 buckets. With these points
+    # (bucket, step ms) a T <= 512 step's `prefill_dsa` is the interpolated step time (linear in context, held past the
+    # last point) minus the model's non-DSA terms (which do not depend on context); below the first point it runs
+    # linearly from the formula's 32,768 value to the first point. () = the formula (every baseline unchanged).
+    prefill_t512_step_ms: tuple = ()
+
     @classmethod
     def r13_8k1k(cls) -> "Glm5CostConfig":
         """Official R13 (`990cfa2`, C64 8k1k: 419.45 tok/s/chip, TPOT 50.44 ms, 16r cap 62.9 ms)."""
@@ -242,6 +254,11 @@ class Glm5CostConfig:
             prefill_regime="agentx",
             pipelined=True,
         )
+
+    @classmethod
+    def agentx_uc_c32_j7(cls) -> "Glm5CostConfig":
+        """`agentx_uc_c32` with its 512-row prefill steps refit to j7 (issue #125, `prefill_t512_step_ms`)."""
+        return replace(cls.agentx_uc_c32(), name="glm53-agentx-uc-c32-j7", prefill_t512_step_ms=J7_T512_STEP_MS)
 
     @classmethod
     def agentx_c1(cls) -> "Glm5CostConfig":
@@ -441,6 +458,15 @@ class Glm5CostModel:
             # Sum @ T=2048, ctx=32k: 340 + 175 + 55 + 90 + 100 + 30 - 30 overlap = 760 ms!
             overlap = 30.0 * (0.5 + 0.5 * row_factor)
             other_ms = max(0.0, other_ms - overlap)
+            if c.prefill_t512_step_ms and chunk_t <= 512 and eff_ctx > 32768:  # issue #125: the j7 refit (opt-in)
+                rest = moe_ms + kda_ms + mhc_ms + coll_ms + other_ms
+                pts = sorted((float(x), float(y) - rest) for x, y in c.prefill_t512_step_ms)
+                x0, y0 = 32768.0, (100.0 * dsa_row_scale) * c.prefill_dsa_scale
+                for x1, y1 in pts:
+                    if eff_ctx <= x1:
+                        break
+                    x0, y0 = x1, y1
+                dsa_ms = y0 if eff_ctx > x1 else y0 + (y1 - y0) * (eff_ctx - x0) / (x1 - x0)
         else:
             # Calibrated to official R10/R13/R14/R17/R18 8k1k campaign (`ALIGNMENT.md`):
             #   R18 4096 x 8192 = 1650.2 ms (R14 = 1690.9 ms via prefill_moe_scale = 1/0.93)

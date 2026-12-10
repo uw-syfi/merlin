@@ -1278,4 +1278,113 @@ Not measured / limits: an engine prefill step (the front inside the full DSA reg
 the torch front differently from the isolated region: the cost-model disagreement above); real selections (the
 fronts' timings do not depend on the selection; the union part uses #74's synthetic one); the TP all-gather of the mask
 (the same bytes in both forms). The shared-block case (nr 128) pays +12% in the kernel for its 16-byte output runs; a
-torch-side interleave of two [P, 8] halves would remove that.
+torch-side interleave of two [P, 8] halves would remove that (done since: issue #125, next section).
+
+
+## T 512 chunks: half-block TP split + fused front unit form (issue #125: both flags on)
+
+With both flags on, every 512-row chunk at TP 8 (AGENTX_UC_C32's `huge_chunk` past 262,144 and its small suffix
+buckets) missed the row-packed union of the two sections above: `split_ok(512, 8)` is false, so the engine split the
+front by interleaved rows (`range(r, 512, 8)`), `arena_forward` / `_cp_prefill_segmented` saw `rowsplit` and took the
+pool-packed mask into PR #67's `arena_union_prep` (KNOWN_DEAD_ENDS) per call and per segment.
+
+- **Half-block contiguous split (`split_contig`, `split_contig_rows`).** With the union on (`GLM_DSA_PREFILL_UNION=1`;
+  default off: the interleave, unchanged) a chunk that is not whole 128-row blocks per rank but has nr = T / tp own rows
+  dividing 128 (nr a multiple of 8: T 512 at TP 8 -> 64 rows, also T 256 -> 32) gives rank r the chunk rows
+  [r nr, (r + 1) nr). The engine's `_own_rows` and `arena_forward` ask the same function, so they agree. The gathered
+  rows are in chunk order: the pool-packed path (C below the union threshold) needs no `index_select` any more, and the
+  row-packed union path takes the chunk with row_tp 1.
+- **The fused front's unit form.** `dsa_prefill_front_long(rows_t=1)` now writes one packing unit per LNC2 program as
+  its own contiguous rows: `[nr / UN * P, UN / 8]` with UN = min(128, nr / 2), i.e. `pack_rows_t` of the unit's rows.
+  For UN = 128 the bytes are the old layout. For a unit smaller than a block (nr 128 at T 1024: 64 rows; nr 64 at T
+  512: 32 rows) phase 3 now stores K UN / 8 contiguous values per partition (256 B at UN 32, 512 B at UN 64) instead of
+  16-byte runs strided into a shared [P, 16] row. `rows_t_blocks` (torch, a copy) puts a block's units side by side:
+  `prefill_front_long` does it locally when the rank owns whole blocks (nr 128), the arena paths do it after the TP
+  all-gather when a block's units come from several ranks (nr 64). `front_long_t_ok` accepts nr dividing 128 (>= 8
+  rows per program). The torch front (fused kernel unavailable) builds the same unit form with `pack_rows_t` of nr <
+  128 rows.
+- **Rowsplit guard.** A row split `split_contig` does not take (nr not dividing 128, e.g. T 384 at TP 8) with the union
+  on no longer reaches `arena_union_prep`: the gathered pool-packed mask is re-packed by rows (`unpack_pools` +
+  `pack_rows_t`, a [T, P] tensor; logged once per shape) and the row-packed union form runs. No served shape hits it
+  (AGENTX_UC_C32's chunks are 512 / 1024 / 2048).
+
+Numerics: the selection is `select_pools(tie="lift")` exactly (the kernel's own fp32 scores; BF16 caches), the union
+attention is the same kernel on the same `pack_rows_t` bytes. Simulator (`tests/test_dsa_front_long_nki.py` (d), (e)):
+the unit form equals `pack_rows_t` of each program's rows bit for bit (nr 16 / 32 / 64 / 128; exact key ties, 0.0 /
+-0.0 ties, small / 512 / 513-visible rows, padding rows past the context, Ppad > P); `rows_t_blocks` of units of 8 ..
+128 rows equals `pack_rows_t`; `arena_forward` at T 512 on 8 emulated TP ranks (64 contiguous rows each, the gather
+the concatenation of their payloads; fused front and torch front) gives the mask and y bitwise the unsplit forward's on
+every row (ties across the 512th, open tails, a chunk start off the superblock grid, 62 padding rows), and the same
+mask as the flags-off forward (interleaved split, torch front, scan) with y within 1e-2; `_cp_prefill_segmented` at T
+512 on 8 emulated CP = TP ranks (segments of 4096): mask and y bitwise the unsplit segmented forward's on every rank;
+the guard (T 384) never calls `arena_union_prep` and is bitwise the unsplit forward.
+
+Device A/B (trn2.3xlarge, one LNC2 core, production compile path `runtime.compile` + `runtime.device_bench`, median of
+10 calls, ms; the harness is a scratch script, not in the repo). Region = one TP-8 rank's T 512 DSA prefill at the bucket's deepest chunk
+(start C - 512), Hl 8: its front on its 64 own rows plus the attention of the whole chunk (flat `arena_prefill_attn`
+at C <= 262,144, else `cp_segmented_attn`), fed issue #74's synthetic real-statistics selection (ufac 1.25) in the
+form each arm's all-gather delivers (the all-gather, the same bytes up to layout, is not in the region). scan = flags
+off (torch front + scan); fallback = both flags on before this change (fused pool-packed front on interleaved rows,
+`index_select`, `arena_union_prep` + union kernel); new = this change (unit-form front on contiguous rows,
+`rows_t_blocks`, `union_t_attn`).
+
+| bucket C | attention | scan (flags off) | fallback (flags on, before) | new | gain vs fallback | vs scan |
+|---|---|---|---|---|---|---|
+| 131,072 | flat | 22.09 | 7.71 | 4.42 | 1.74x | 5.0x |
+| 262,144 | flat | 41.22 | 19.59 | 6.69 | 2.93x | 6.2x |
+| 393,216 | segmented, 3 | 53.29 | 22.41 | 11.60 | 1.93x | 4.6x |
+| 524,288 | segmented, 4 | 84.86 | 29.29 | 14.51 | 2.02x | 5.8x |
+| 1,048,576 | segmented, 8 | 188.44 | 55.94 | 27.71 | 2.02x | 6.8x |
+| 262,144, T 1024 (nr 128), front alone | | | 3.48 (origin/main) | 3.18 | 1.10x | |
+
+On device the new arm's attention output is bitwise the fallback's at every bucket (same keys, same order), every
+output is deterministic (two calls bitwise), the fronts select exactly CPU torch's pools on every own row (0 rows
+differ), and the attention is 2.9e-3 (flat) / 1.4-1.6e-3 (segmented) from the fp32 reference (rows 0 / 127 of every block). The fronts alone cost the
+same in both forms (fallback / new: 0.90 / 0.92, 1.67 / 1.69, 2.52 / 2.54, 3.28 / 3.30, 6.63 / 6.70 ms at 131k .. 1M); the gain is the prep (`arena_union_prep` -> `arena_union_prep_t`).
+
+Kernel alone (`neuron-bench`, NEFF compiled LNC2, real inputs, p50 us, two interleaved repeats):
+
+| nr, P | origin/main row-packed | row-packed (unit form) | pool-packed |
+|---|---|---|---|
+| 128, 65,536 (shared block) | 3428 / 3429 | 3083 / 3083 | 3049 / 3049 |
+| 256, 65,536 (whole blocks) | 6202 / 6201 | 6203 / 6202.5 | |
+| 64, 32,768 (half a block) | | 846 / 846 | 834 / 837 |
+| 64, 262,144 (half a block) | | 6396 / 6396 | 6333 / 6331 |
+
+The shared-block penalty of the previous section is gone: nr 128 (T 1024, the 262,144-bucket chunk at TP 8, P 65,536)
+3428 -> 3083 us (-10%), within +1.1% of the pool-packed form (3049), and its interleaved output is bitwise the old
+kernel's (device); in the production front region (the table's last row, two interleaved repeats each) 3.48 -> 3.18 ms
+with the same selection on every row. nr 256 is unchanged (whole blocks: the same bytes). At nr 64 the unit form costs +1.0-1.4% over
+the pool-packed form and selects the same pools on every row (device).
+
+Projection (`sim.replay`, AGENTX_UC_C32, 16 chips). Every T <= 512 prefill step at a bucket C >= 131,072 is
+re-priced: the measured fallback -> new saving per layer of the region (table above, nearest bucket at or below C)
+times the 11 DSA layers is taken off its `prefill_dsa` ("abs"). "ratio" instead scales `prefill_dsa` by new / fallback
+(an upper bound: it assumes the cost model's DSA term is all this region). `agentx` is the default preset;
+`agentx_j7` (new, opt-in) refits the T 512 step to issue #125's j7 step times.
+
+| trace | preset | mode | tok/s/chip | interactivity | TPOT p50 | TTFT p50 | completed (base / cand) |
+|---|---|---|---|---|---|---|---|
+| agentx-sticky | agentx | abs | +3.0% | +0.7% | -0.8% | -9.2% | 2304 / 2304 |
+| agentx-sticky | agentx_j7 | abs | -0.1% | +1.4% | -1.4% | +8.0% | 2304 / 2304 |
+| agentx-sticky | agentx_j7 | ratio | +5.3% | +5.0% | -4.7% | +4.7% | 2304 / 2304 |
+| agentx-uncapped (max 740k) | agentx | abs | +20.9% | +14.6% | -12.7% | -13.9% | 2304 / 2304 |
+| agentx-uncapped (max 740k) | agentx_j7 | abs | +20.7% | +11.1% | -10.1% | +4.9% | 2304 / 2113 |
+| agentx-uncapped (default, max 982k) | agentx | abs | +10.9% | +22.5% | -18.4% | -7.1% | 2178 / 2110 |
+| agentx-uncapped (default, max 982k) | agentx_j7 | abs | +8.1% | +25.9% | -20.6% | -8.5% | 2211 / 2148 |
+| agentx-uncapped (default, max 982k) | agentx_j7 | abs x0.5 | +1.4% | +8.3% | -7.7% | +1.3% | 2211 / 2304 |
+| agentx-uncapped (default, max 982k) | agentx_j7 | ratio | +32.0% | +43.7% | -30.4% | -22.3% | 2211 / 2177 |
+
+Read: on agentx-sticky (contexts capped near 400k) only about 5,000 steps per run reach a re-priced bucket and the
+gain is at or under the ~3% bar (+3.0% / -0.1% abs, +5.3% as the ratio upper bound). On the uncapped trace the
+393k-1M buckets take about 18,000 T <= 512 steps and `prefill_dsa` is about 63% of the time, so the gain is large
+(+8..+21% abs). That trace is not clean: with prompts near 1M the replay leaves some requests unfinished (a group
+sits with waiting requests and no plan; seen on the baseline too, independent of this change), so throughput is
+compared over different completed sets. The 740k-capped variant with the agentx preset, where both arms complete
+all 2304, is the cleanest uncapped number (+20.9%). The replay CLI gains `--max-steps` (the default 200,000 cannot
+finish this trace).
+
+Not measured / limits: an engine prefill step and the TP all-gather of the unit form on device (the gathered layout is
+emulated on CPU); real selections at these contexts (issue #74's synthetic one, as before); the j7 step times are
+cited from the issue (whole step, rank 0) and the uncapped trace is synthetic (fitted to the issue's corpus
+quantiles).

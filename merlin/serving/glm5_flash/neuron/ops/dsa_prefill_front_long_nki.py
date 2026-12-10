@@ -4,14 +4,17 @@ pool mask, in place of torch's `arena_scores` + `select_pools(tie="lift")` + `pa
 applies `nki.jit` and launches it on the LNC2 grid (`[2]`, the rows split over the programs).
 
 `dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, rows_t=0)` -> packed [nr, Ppad / 8] bf16 (rows_t:
-[nr / 128 * P, 16] bf16) (+ scores [nr, Ppad] fp32 when debug):
+[nr / UN * P, UN / 8] bf16, UN = min(128, nr / nprog)) (+ scores [nr, Ppad] fp32 when debug):
 
     s[t, j]   = sum_h wts[t, h] * relu((q[t, h] . pkc[j]) * 128^-0.5)       bf16 x bf16 products, fp32 sums; the head
                 sum in order h = 0 .. 31 (`dsa.arena_scores`' expression; its own fp32 rounding of q . k)
     sel[t, j] = `dsa.select_pools(s, pos, tie="lift")[t, j]` exactly          (on the kernel's own scores)
     packed    = `dsa.pack_pools(sel)`                                         (bit j of value m = pool 8 m + j)
     rows_t: packed = `dsa.pack_rows_t(sel)`  (issue #74's row-packed form: row g P + p, value m, bit j = row
-                128 g + 8 m + j of block g, pool p; needs nr a multiple of 128 and P % 128 == 0)
+                128 g + 8 m + j of block g, pool p; P % 128 == 0), per packing UNIT of UN = min(128, nr / nprog)
+                rows: [nr / UN * P, UN / 8], row u P + p, value m, bit j = row UN u + 8 m + j (issue #125: a unit
+                smaller than a block, nr 128 / 64 at TP 8, is written contiguously; `dsa.rows_t_blocks` interleaves
+                the units of a block, which may come from other TP ranks, into `pack_rows_t`'s [P, 16] rows)
 
 Inputs (HBM):
     q     [nr, 32, 128] bf16   the own rows' indexer queries rounded once to bf16 (`arena_scores`' operand)
@@ -44,12 +47,13 @@ phases per program (each program owns nr / nprog consecutive rows; no cross-prog
     bookkeeping (one matmul for all of them).
   phase 3 (rows_t only; TensorE + ScalarE): a group's 0 / 1 mask goes unweighted to its unit's HBM slot ([UN rows,
     Ppad] bf16, two slots alternating, private per program; UN = min(128, nr_p): a 128-row block, or the program's
-    share of one when nr_p < 128, which then writes only its UN / 8 of the 16 values) and, once all groups of a unit
-    are in, the unit is packed across its rows: per chunk of n <= 4096 pools (K = n / 128) K matmuls (stationary = the mask's
-    pool columns c, c + K, ... [128 rows, 128 pools], moving = Wr [128 rows, 16], Wr[r, m] = 2^(r % 8) if r // 8 == m;
-    exact: 0 / 1 x powers of two, sums < 256) into one PSUM bank, ScalarE copy to bf16, one DMA of K * 16 contiguous
-    values per partition (pools c0 + i K .. c0 + i K + K - 1 on partition i). The weighting and 8-wide sum of phase 2
-    are skipped, so VectorE does less than in the pool-packed form.
+    share of one when nr_p < 128) and, once all groups of a unit are in, the unit is packed across its rows: per chunk
+    of n <= 4096 pools (K = n / 128) K matmuls (stationary = the mask's pool columns c, c + K, ... [UN rows, 128
+    pools], moving = Wr [UN rows, UN / 8], Wr[r, m] = 2^(r % 8) if r // 8 == m; exact: 0 / 1 x powers of two, sums
+    < 256) into one PSUM bank, ScalarE copy to bf16, one DMA of K UN / 8 contiguous values per partition (pools c0 +
+    i K .. c0 + i K + K - 1 on partition i; the unit's own [P, UN / 8] rows, so a unit smaller than a block no longer
+    writes 16-byte runs strided into a shared [P, 16] row: issue #125). The weighting and 8-wide sum of phase 2 are
+    skipped, so VectorE does less than in the pool-packed form.
 
 Integer hazard (as `dsa_prefill_nki`): order-key images are built with bitvec ops on int32 tiles and `.view` bitcasts;
 counts stay below 2^24 in fp32 (per partition <= W, per row <= Ppad).
@@ -125,10 +129,10 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, r
 
     UN = min(PMAX, nr_p)  # rows_t: rows per packing unit (a whole block, or the program's share of one)
     if rows_t:
-        kernel_assert(nr % PMAX == 0 and UN % 8 == 0 and n_pools % PMAX == 0,
-                      f"dsa_prefill_front_long(rows_t=1) needs whole 128-row blocks, >= 8 rows per program and "
+        kernel_assert(nr % UN == 0 and UN % 8 == 0 and n_pools % PMAX == 0,
+                      f"dsa_prefill_front_long(rows_t=1) needs whole packing units, >= 8 rows per program and "
                       f"P % 128 == 0: nr {nr} on {nprog} programs, P {n_pools}")
-        packed = nl.ndarray((nr // PMAX * n_pools, 16), dtype=bf16, buffer=nl.shared_hbm)
+        packed = nl.ndarray((nr // UN * n_pools, UN // 8), dtype=bf16, buffer=nl.shared_hbm)
         # a unit's 0 / 1 mask [UN rows, Ppad] bf16, two slots (unit b in slot b % 2; private per program)
         mslot = [nl.ndarray((UN, Ppad), dtype=bf16, buffer=nl.private_hbm) for _ in range(2)]
     else:
@@ -277,13 +281,13 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, r
         blk_done = [0]
 
         def pack_block(blk):
-            """Phase 3 for program-local unit blk (its mask complete in mslot[blk % 2]; global rows r0 .. r0 + UN of
-            block g0 = r0 // 128: values m0 .. m0 + UN / 8): per chunk of n <= CH3 pools (K = n / 128 matmuls)
-            partition i gets pools c0 + i K + c, c < K, so each partition stores K runs of UN / 8 values (one run of
-            K * 16 when UN = 128): out[pool, m0 + m] = sum_r mask[r, pool] Wr[r, m] (exact: 0 / 1 x 2^k, sums < 256)."""
+            """Phase 3 for program-local unit blk (its mask complete in mslot[blk % 2]; global rows r0 .. r0 + UN =
+            unit u0 = r0 / UN): per chunk of n <= CH3 pools (K = n / 128 matmuls) partition i gets pools c0 + i K + c,
+            c < K, and stores them as one contiguous run of K UN / 8 values: out[u0 P + pool, m] = sum_r mask[r, pool]
+            Wr[r, m] (exact: 0 / 1 x 2^k, sums < 256)."""
             msrc = mslot[blk % 2]
             r0 = row0p + blk * UN
-            g0, m0, nm = r0 // PMAX, (r0 % PMAX) // 8, UN // 8
+            u0, nm = r0 // UN, UN // 8
             for c0 in range(0, n_pools, CH3):
                 n = min(CH3, n_pools - c0)
                 Kc = n // PMAX
@@ -296,13 +300,8 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, r
                                    accumulate=False)
                 ob = nl.ndarray((PMAX, Kc * nm), dtype=bf16, buffer=nl.sbuf)
                 nisa.tensor_copy(dst=ob, src=ps, engine=act)
-                if nm == 16:
-                    dpat = [[Kc * 16, PMAX], [1, Kc * 16]]
-                else:
-                    dpat = [[Kc * 16, PMAX], [16, Kc], [1, nm]]
-                nisa.dma_copy(dst=packed.ap(pattern=dpat, offset=(g0 * n_pools + c0) * 16 + m0),
-                              src=ob.reshape((PMAX, Kc, nm)) if nm != 16 else ob, engine=nisa.engine.sync,
-                              dge_mode=hw)
+                nisa.dma_copy(dst=packed.ap(pattern=[[Kc * nm, PMAX], [1, Kc * nm]], offset=(u0 * n_pools + c0) * nm),
+                              src=ob, engine=nisa.engine.sync, dge_mode=hw)
 
     ng = nr_p // R2
     vbuf = [nl.ndarray((PMAX, groups, W), dtype=f32, buffer=nl.sbuf) for _ in range(2)]

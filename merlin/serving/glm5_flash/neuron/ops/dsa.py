@@ -1380,9 +1380,11 @@ def front_long_ok(nr: int, C: int) -> bool:
 
 def front_long_t_ok(nr: int, C: int) -> bool:
     """`front_long_ok` for the row-packed output (`prefill_front_long(rows_t=True)`, `pack_rows_t`'s layout): also
-    whole 128-row blocks (a block may be shared by the LNC2 programs: nr 128 at TP 8 and T 1024), at least 8 rows
-    per program and P a multiple of 128."""
-    return (front_long_ok(nr, C) and nr % 128 == 0 and nr // PREFILL_PROGS >= 8 and (C // KPOOL) % 128 == 0)
+    whole 128-row blocks or a divisor of one (issue #125: nr 64 own rows at TP 8 and T 512, the half-block split
+    `split_contig`; a block may be shared by the LNC2 programs: nr 128 at TP 8 and T 1024), at least 8 rows per
+    program and P a multiple of 128."""
+    return (front_long_ok(nr, C) and (nr % 128 == 0 or 128 % nr == 0) and nr // PREFILL_PROGS >= 8
+            and (C // KPOOL) % 128 == 0)
 
 
 def front_long_aux(pos_rows, lay: dict, n_pools: int | None = None):
@@ -1404,7 +1406,8 @@ def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool =
     int32 (the request's arena base), pos_rows [nr] int32 -> (packed [nr, P / 8] bf16 = `pack_pools(select_pools(s,
     pos, tie="lift"))` of the kernel's scores s, s [nr, P] fp32 when debug else None). rows_t (`front_long_t_ok`):
     packed is `pack_rows_t(select_pools(s, pos, tie="lift"))` [nr / 128 * P, 16] bf16 instead (issue #74's
-    row-packed form)."""
+    row-packed form); nr < 128 (a part of a block, issue #125): its unit form [P, nr / 8] (`pack_rows_t` of nr rows),
+    which `rows_t_blocks` turns into the block's rows after the TP all-gather."""
     from .dsa_prefill_front_long_nki import front_long_layout
 
     nr = q_rows.shape[0]
@@ -1424,6 +1427,8 @@ def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool =
     packed, sc = (out[0], out[1]) if debug else (out[0] if isinstance(out, (tuple, list)) else out, None)
     if Ppad != P and not rows_t:  # (the row-packed output holds exactly P pools per block)
         packed = packed[:, :P // 8].contiguous()
+    if rows_t and nr % 128 == 0:  # the kernel's units are the LNC2 programs' rows (issue #125): whole blocks here
+        packed = rows_t_blocks(packed, P)
     if sc is not None:
         sc = sc[:, :P]
     return packed, sc
@@ -1557,23 +1562,40 @@ def arena_union_prep(poolsel, pos, base, C: int, row_tp: int = 1):
 
 def pack_rows_t(sel):
     """Pool mask [N, P] (bool / 0 / 1, N a multiple of 128) -> [N / 128 * P, 16] bf16: row g * P + p holds the 128 rows
-    of block g for pool p, value m bit j = row 8 m + j (integers < 256: exact in bf16)."""
+    of block g for pool p, value m bit j = row 8 m + j (integers < 256: exact in bf16). N < 128 (a divisor of 128, a
+    multiple of 8; issue #125's half-block split): the unit form [P, N / 8] of those rows (`rows_t_blocks`)."""
     N, P = sel.shape
+    un = min(N, 128)
+    assert N % un == 0 and 128 % un == 0 and un % 8 == 0, N
     # one matmul per block, sel^T [P, 128] x W [128, 16] (W[r, m] = 2^(r % 8) if r // 8 == m): the row packing and the
     # transpose on TensorE (exact: 0 / 1 x powers of two, sums < 256)
-    r = torch.arange(128, device=sel.device)
-    W = torch.where(r[:, None] // 8 == torch.arange(16, device=sel.device)[None, :],
+    r = torch.arange(un, device=sel.device)
+    W = torch.where(r[:, None] // 8 == torch.arange(un // 8, device=sel.device)[None, :],
                     (2.0 ** (r % 8).float())[:, None], torch.zeros(1, device=sel.device)).to(torch.bfloat16)
-    v = torch.einsum("brp,rm->bpm", sel.to(torch.bfloat16).view(N // 128, 128, P), W)
-    return v.reshape(N // 128 * P, 16).to(torch.bfloat16)
+    v = torch.einsum("brp,rm->bpm", sel.to(torch.bfloat16).view(N // un, un, P), W)
+    return v.reshape(N // un * P, un // 8).to(torch.bfloat16)
+
+
+def rows_t_blocks(st, P: int):
+    """Issue #125: the row-packed mask in units of fewer than 128 consecutive rows [nu * P, nm] (nm = rows / 8 < 16;
+    `prefill_front_long(rows_t=True)` of a part of a block, all-gathered in row order) -> `pack_rows_t`'s [nu nm / 16
+    * P, 16] (a copy: the units' values side by side). nm 16: unchanged."""
+    nm = st.shape[1]
+    if nm == 16:
+        return st
+    upb = 16 // nm
+    nu = st.shape[0] // P
+    assert 16 % nm == 0 and nu * P == st.shape[0] and nu % upb == 0, (tuple(st.shape), P)
+    return st.view(nu // upb, upb, P, nm).permute(0, 2, 1, 3).reshape(nu // upb * P, 16).contiguous()
 
 
 def unpack_rows_t(st, P: int):
-    """Inverse of `pack_rows_t` -> [N, P] bool (tests / debug)."""
+    """Inverse of `pack_rows_t` -> [N, P] bool (tests / debug; also the unit form)."""
     nb = st.shape[0] // P
-    v = st[:nb * P].to(torch.int32).view(nb, P, 16)
-    bits = torch.stack([(v >> j) & 1 for j in range(8)], -1)  # [nb, P, 16, 8]
-    return (bits.permute(0, 2, 3, 1).reshape(nb * 128, P) > 0)
+    nm = st.shape[1]
+    v = st[:nb * P].to(torch.int32).view(nb, P, nm)
+    bits = torch.stack([(v >> j) & 1 for j in range(8)], -1)  # [nb, P, nm, 8]
+    return (bits.permute(0, 2, 3, 1).reshape(nb * nm * 8, P) > 0)
 
 
 def arena_union_prep_t(sel_t, pos, base, C: int, row_tp: int = 1):
@@ -1697,6 +1719,43 @@ def union_t_on(C: int) -> bool:
     return (PREFILL_UNION or _ARENA_UNION_T_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C
 
 
+def split_contig(T: int, tp: int) -> bool:
+    """Issue #125: the small-chunk row split (T not a multiple of tp 128-row blocks: T 512 at TP 8) as contiguous
+    parts of a block (rank r owns chunk rows [r nr, (r + 1) nr), nr = T / tp a divisor of 128 and a multiple of 8)
+    instead of the mod-tp interleave, so the gathered row-packed masks (`pack_rows_t` units) form the chunk's blocks in
+    order and the row-packed pool-union form (`union_t_attn`, row_tp 1) serves the chunk. With the union flag only
+    (the engine's `_own_rows` and `arena_forward` both ask); default off: the interleave, unchanged."""
+    if not (PREFILL_UNION or _ARENA_UNION_T_OVERRIDE is not None) or tp <= 1 or split_ok(T, tp):
+        return False
+    if T % 128 or T % tp:
+        return False
+    nr = T // tp
+    return 128 % nr == 0 and nr % 8 == 0
+
+
+def split_contig_rows(T: int, tp: int, rank: int) -> list[int]:
+    """`split_contig`'s rows of TP rank `rank`: [rank nr, (rank + 1) nr)."""
+    assert split_contig(T, tp), (T, tp)
+    nr = T // tp
+    return list(range(rank * nr, (rank + 1) * nr))
+
+
+_ROWSPLIT_WARNED = set()
+
+
+def _rowsplit_union_t(poolsel, T: int, P: int):
+    """Issue #125 guard: a row-split chunk that `split_contig` does not take (nr not a divisor of 128) with the union
+    on gets its row-packed mask from the gathered pool-packed one (chunk order; a [T, P] unpack: correct, not fast)
+    instead of PR #67's `arena_union_prep` (KNOWN_DEAD_ENDS); logged once per shape."""
+    if (T, P) not in _ROWSPLIT_WARNED:
+        _ROWSPLIT_WARNED.add((T, P))
+        import logging
+
+        logging.getLogger(__name__).warning("dsa: row split T %d (P %d) outside split_contig: row-packed mask by "
+                                            "unpack + pack_rows_t", T, P)
+    return pack_rows_t(unpack_pools(poolsel.reshape(T, P // 8)))
+
+
 def union_t_attn(q_lat, lat_sb, sel_t, pos, base, C: int, row_tp: int, lse: bool):
     """`arena_union_prep_t` + the row-packed union kernel over the pools [0, C / 4) of `lat_sb` from `base`."""
     sel_p, ids_t, mid_t, aux, trips = arena_union_prep_t(sel_t, pos, base, C, row_tp)
@@ -1778,6 +1837,9 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
     # splits the front by rows instead: rank k runs rows k, k + tp, ... (the engine's own_rows), and the gathered
     # (rank-major) mask is put back in chunk order for the kernel (row_tp 1)
     rowsplit = split and not split_ok(T, T // own_rows.shape[0])
+    # issue #125: with the union on, the small-chunk split owns contiguous parts of a block (`split_contig`; the
+    # engine's own_rows): the gathered rows are in chunk order and the row-packed union form serves the chunk
+    contig = rowsplit and split_contig(T, T // own_rows.shape[0])
     x2 = x.reshape(B * T, D)
     q, latent, q_idx, k_i, g_i, wts = project(x2, w, own_rows if split else None)
     Hl = q.shape[1]
@@ -1809,8 +1871,8 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         return y
     assert B == 1, B
     sel_t = None
-    ut = union_t_on(C) and not rowsplit  # issue #74: the front packs its mask across rows (`pack_rows_t`; the fused
-    # front of issue #75 emits that form itself where `front_long_t_ok`, else the torch front)
+    ut = union_t_on(C) and (not rowsplit or contig)  # issue #74: the front packs its mask across rows (`pack_rows_t`;
+    # the fused front of issue #75 emits that form itself where `front_long_t_ok`, else the torch front)
     if split and ut:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
@@ -1822,8 +1884,9 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         else:
             sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pk, base.expand(nr), P, nr)
             st_own = pack_rows_t(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
-        sel_t = mask_gather(st_own).view(T // 128 * P, 16)
-        poolsel, row_tp = None, tp
+        # (issue #125, contig: each rank's units of a block, gathered in row order, side by side)
+        sel_t = rows_t_blocks(mask_gather(st_own).view(-1, st_own.shape[1]), P).view(T // 128 * P, 16)
+        poolsel, row_tp = None, (1 if contig else tp)
     elif split:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
@@ -1840,13 +1903,14 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
             sc = arena_scores(qv, wv, pk, base.expand(nr), P, nr)  # one request: one pooled-key read for all own rows
             sel_own = pack_pools(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
         poolsel = mask_gather(sel_own).view(T, P // 8)
-        if rowsplit:  # gathered row (k, j) is chunk row j tp + k
+        if rowsplit and not contig:  # gathered row (k, j) is chunk row j tp + k
             t_ = torch.arange(T, device=x.device, dtype=torch.int64)
             poolsel = poolsel.index_select(0, (t_ % tp) * nr + t_ // tp)
-            row_tp = 1
+        row_tp = 1 if rowsplit else tp
+        if rowsplit and union_t_on(C):  # issue #125 guard: never PR #67's prep (a split `split_contig` does not take)
+            sel_t, poolsel = _rowsplit_union_t(poolsel, T, P), None
         else:
-            row_tp = tp
-        poolsel = poolsel.view(1, T, P // 8)
+            poolsel = poolsel.view(1, T, P // 8)
     else:
         if ut and front_long_t_ok(T, C):  # issue #75 + #74: the fused front, row-packed output
             sel_t, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base,
@@ -1870,9 +1934,7 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         poolsel = unpack_rows_t(sel_t, P) if sel_t is not None else unpack_pools(poolsel.view(T, P // 8))
         if row_tp > 1:
             poolsel = split_unpermute(poolsel, row_tp)
-        elif rowsplit:  # (the scores are the own rows')
-            pass
-        return {"y": y, "scores": sc, "poolsel": poolsel.unsqueeze(0)}
+        return {"y": y, "scores": sc, "poolsel": poolsel.unsqueeze(0)}  # (row split: the scores are the own rows')
     return y
 
 
@@ -2482,16 +2544,17 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
         rowsplit = not split_ok(T, tp)
+        contig = rowsplit and split_contig(T, tp)  # issue #125: contiguous parts of a block (`arena_forward`)
         wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
         posr = pos.index_select(1, own_rows)
-        if union_t_on(C) and not rowsplit:  # issue #74: the row-packed form
+        if union_t_on(C) and (not rowsplit or contig):  # issue #74: the row-packed form
             if front_long_t_ok(nr, C):  # issue #75 + #74: from the fused front
                 st_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P,
                                                 debug, rows_t=True)
             else:  # from the torch front
                 sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
                 st_own = pack_rows_t(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
-            sel_t = mask_gather(st_own).view(T // 128 * P, 16)
+            sel_t = rows_t_blocks(mask_gather(st_own).view(-1, st_own.shape[1]), P).view(T // 128 * P, 16)
             poolsel = None
         elif front_long_ok(nr, C):  # issue #75
             sel_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P, debug)
@@ -2500,12 +2563,12 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
             sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
             m_own = select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P)
             poolsel = mask_gather(pack_pools(m_own)).view(T, P // 8)
-        if rowsplit:
+        if rowsplit and not contig and poolsel is not None:
             t_ = torch.arange(T, device=dev, dtype=torch.int64)
             poolsel = poolsel.index_select(0, (t_ % tp) * nr + t_ // tp)
-            row_tp = 1
-        else:
-            row_tp = tp
+        row_tp = 1 if rowsplit else tp
+        if poolsel is not None and rowsplit and union_t_on(C):  # issue #125 guard (as `arena_forward`)
+            sel_t, poolsel = _rowsplit_union_t(poolsel, T, P), None
     else:
         if union_t_on(C) and front_long_t_ok(T, C):  # issue #75 + #74: the fused front, row-packed output
             sel_t, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero,

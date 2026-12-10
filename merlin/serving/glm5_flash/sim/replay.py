@@ -68,6 +68,9 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     if name == "agentx-sticky":
         # Issue 19: session turnover over-subscribes DP groups -> sticky waits + low-group prefill steps.
         return build_agentx_sticky_trace(seed)
+    if name == "agentx-uncapped":
+        # Issue #125: the sticky workload with uncapped session lengths (the real corpus reaches ~990k).
+        return build_agentx_uncapped_trace(seed)
     if name in ("8k1k-mini", "8k1k-c64", "8k1k-c128"):
         # InferenceX 8k1k closed-loop benchmark: ISL ~ U[0.8*8192, 8192], OSL ~ U[0.8*1024, 1024].
         if name == "8k1k-mini":
@@ -132,7 +135,7 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     else:
         raise ValueError(
             f"Unknown trace {name!r}; choices: 8k1k-mini, 8k1k-c64, 8k1k-c128, "
-            "agentx-mini, agentx-long, agentx-sticky, c1-long, 1chip-mini"
+            "agentx-mini, agentx-long, agentx-sticky, agentx-uncapped, c1-long, 1chip-mini"
         )
 
     rid = 1
@@ -209,6 +212,61 @@ def build_agentx_sticky_trace(
                 prev_rid = rid
                 rid += 1
                 history = history + _prompt_tokens(rng, rng.randint(*delta_len))
+    return events
+
+
+def build_agentx_uncapped_trace(
+    seed: int = 42,
+    *,
+    n_lanes: int = 32,
+    sessions: int = 3,
+    turns: int = 24,
+    long_frac: float = 0.2,
+    short_final: tuple[int, int] = (60_000, 420_000),
+    long_final: tuple[int, int] = (700_000, 990_000),
+    long_init: tuple[int, int] = (200_000, 420_000),
+    init_len: tuple[int, int] = (16_384, 49_152),
+    out_len: tuple[int, int] = (320, 1_280),
+    think_s: tuple[float, float] = (0.5, 6.0),
+) -> list[TraceEvent]:
+    """Issue #125: `build_agentx_sticky_trace`'s closed-loop agent sessions with uncapped lengths. agentx-sticky's
+    histories stop near 345k tokens (p50 164k, p90 274k, none past 524,288); the real AgentX corpus has p50 ~142k,
+    p90 ~550k, 11% of requests past 524,288 and a maximum ~990k. Here a session grows linearly (per turn U[0.5, 1.5] x
+    the mean step) from its task prompt to a final length: with probability `long_frac` a long session (prompt
+    U[long_init], final U[long_final]), else a short one (prompt U[init_len], final U[short_final]); histories are
+    capped at long_final[1]. The defaults (2,304 requests, seed 42) give p50 148k, p90 597k, 12.8% past 524,288, max
+    982k. The replay needs `max_steps` well above the default 200,000 to finish it (CLI `--max-steps 5000000`)."""
+    rng = random.Random(seed)
+    cap = long_final[1]
+    events: list[TraceEvent] = []
+    rid = 1
+    for lane in range(n_lanes):
+        prev_rid: int | None = None
+        for sess in range(sessions):
+            if rng.random() < long_frac:
+                final, init = rng.uniform(*long_final), rng.randint(*long_init)
+            else:
+                final, init = rng.uniform(*short_final), rng.randint(*init_len)
+            step = max(0.0, (final - init) / (turns - 1))
+            history = [100 + (lane * sessions + sess) % 50_000] + _prompt_tokens(rng, init - 1)
+            for turn in range(turns):
+                first = prev_rid is None
+                events.append(
+                    TraceEvent(
+                        rid=rid,
+                        arrive_s=lane * 0.25 if first else 0.0,
+                        prompt_ids=list(history),
+                        max_tokens=rng.randint(*out_len),
+                        after_rid=prev_rid,
+                        think_s=0.0 if first else rng.uniform(*think_s),
+                        safe=len(history) - 64,
+                        session_id=lane * sessions + sess,
+                    )
+                )
+                prev_rid = rid
+                rid += 1
+                grow = min(int(rng.uniform(0.5, 1.5) * step), cap - len(history))
+                history = history + _prompt_tokens(rng, max(0, grow))
     return events
 
 
@@ -359,6 +417,7 @@ def run_replay(
         "r18": Glm5CostConfig.r18_8k1k,
         "r18_mtp": Glm5CostConfig.r18_8k1k_mtp,
         "agentx": Glm5CostConfig.agentx_uc_c32,
+        "agentx_j7": Glm5CostConfig.agentx_uc_c32_j7,  # issue #125: 512-row prefill steps refit to j7 (opt-in)
         "agentx_c1": Glm5CostConfig.agentx_c1,
         "1chip": Glm5CostConfig.trn2_1chip,
     }
@@ -510,7 +569,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-requests", type=int, default=0, help="Optional cap on loaded file trace requests")
     ap.add_argument("--mtp-k", type=int, default=None, choices=[0, 1, 3], help="Override profile MTP draft length")
     ap.add_argument("--mtp-al", type=float, default=None, help="Override synthetic MTP acceptance length")
-    ap.add_argument("--cost-preset", default=None, help="Optional cost preset (r13, r14, r17, r18, r18_mtp, agentx, agentx_c1, 1chip)")
+    ap.add_argument("--cost-preset", default=None, help="Optional cost preset (r13, r14, r17, r18, r18_mtp, agentx, agentx_j7, agentx_c1, 1chip)")
     ap.add_argument("--profile-override", action="append", default=[], help="k=v Profile override(s)")
     ap.add_argument("--cost-override", action="append", default=[], help="k=v Glm5CostConfig override(s)")
     ap.add_argument("--bench", action="append", default=[], help="Baseline 1-chip L1 bench JSONL file(s)")
@@ -521,6 +580,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--compare-xmove", action="store_true", help="Candidate = baseline + --xmove (A/B)")
     ap.add_argument("--option-a", action="store_true", help="Issue 19 option A: TP16 x DP2 layout (OPTION_A_PROFILE / _COST)")
     ap.add_argument("--compare-option-a", action="store_true", help="Candidate = baseline + --option-a (A/B)")
+    ap.add_argument("--max-steps", type=int, default=200_000,
+                    help="Replay loop cap (agentx-uncapped needs more: e.g. 5000000)")
     ap.add_argument("--json-out", type=Path, default=None)
     ns = ap.parse_args(argv)
 
@@ -539,6 +600,7 @@ def main(argv: list[str] | None = None) -> int:
         mtp_k=ns.mtp_k,
         mtp_al=ns.mtp_al,
         xmove=ns.xmove,
+        max_steps=ns.max_steps,
     )
     _print_single("Baseline", base, bstats)
     out_obj: dict[str, Any] = {"baseline": {**base.to_dict(), "scheduler": bstats}}
@@ -557,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
             mtp_k=ns.mtp_k,
             mtp_al=ns.mtp_al,
             xmove=ns.xmove or ns.compare_xmove,
+            max_steps=ns.max_steps,
         )
         _print_single("Candidate", cand, cstats)
         _print_diff(base, bstats, cand, cstats)

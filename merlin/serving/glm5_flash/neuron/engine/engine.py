@@ -759,6 +759,8 @@ class Engine:
             return None
         if not dsa.split_ok(T, self.tp):  # AgentX stage 1b: a small arena chunk splits its front by rows (dsa.arena_forward)
             if self.ecfg.arena_tokens and self.tp > 1 and T % self.tp == 0:
+                if dsa.split_contig(T, self.tp):  # issue #125 (union on): contiguous parts of a block, chunk order
+                    return self._staged(f"own_rows{T}", tuple(dsa.split_contig_rows(T, self.tp, self.tp_rank)))
                 return self._staged(f"own_rows{T}", tuple(range(self.tp_rank, T, self.tp)))
             return None
         return self._staged(f"own_rows{T}", tuple(dsa.split_rows(T, self.tp, self.tp_rank)))
