@@ -2070,10 +2070,10 @@ def cp_merge_select(cs, cj, k: int = TOPK_POOLS):
 CP_SELECT = "nki"
 CP_SELECT_MAX_POOLS = 32768
 CP_SELECT_MAX_ROWS = 16
-_CP_SELECT_OVERRIDE = None  # test hook: (local(sc, base_r, start, cp=, debug=, [cand=]) -> sel [, cand] [, pick],
-#   merge(g, base_r, cp=, debug=) -> keep fp32 [, keep_all fp32] [, local_qk(q, wts, pkc, base_r, start, cp=, debug=) ->
+_CP_SELECT_OVERRIDE = None  # test hook: (local(sc, base_r, start, cp=, debug=[, cand=1]) -> sel [, cand] [, pick],
+#   merge(g, base_r, cp=, debug=) -> keep fp32 [, keep_all fp32][, local_qk(q, wts, pkc, base_r, start, cp=, debug=) ->
 #   (sel, cand [, sc, pick])]) in the kernels' contract (`cp_local_select_ref`, `cp_merge_select_ref`,
-#   `cp_local_select_qk_ref`)
+#   `cp_local_select_qk_ref`; local_qk only at CP_FUSE 2)
 
 
 def _make_cp_select_kernels():
@@ -2085,16 +2085,15 @@ def _make_cp_select_kernels():
     except ImportError:
         return None
     assert CP_SELECT_MAX_POOLS <= K.NT_MAX * 128 and K.TOPK == TOPK_POOLS == PK_PAGE, (K.NT_MAX, K.TOPK, PK_PAGE)
-    return (wrap_nki(nki.jit(K.cp_local_select_tkg)), wrap_nki(nki.jit(K.cp_merge_select_tkg)),
-            wrap_nki(nki.jit(K.cp_local_select_qk_tkg)))
+    return wrap_nki(nki.jit(K.cp_local_select_tkg)), wrap_nki(nki.jit(K.cp_merge_select_tkg))
 
 
 _CP_SELECT = _make_cp_select_kernels()
 
 
 def use_cp_select(fns):
-    """Route the CP select kernels to fns = (local, merge) (tests: `CP_SELECT_REF`, or a CPU-simulated kernel); None
-    restores the NKI kernels. Returns the previous override."""
+    """Route the CP select kernels to fns = (local, merge[, local_qk]) (tests: `CP_SELECT_REF`, or a CPU-simulated
+    kernel); None restores the NKI kernels. Returns the previous override."""
     global _CP_SELECT_OVERRIDE
     prev, _CP_SELECT_OVERRIDE = _CP_SELECT_OVERRIDE, fns
     return prev
@@ -2169,13 +2168,77 @@ CP_SELECT_REF = (cp_local_select_ref, cp_merge_select_ref, cp_local_select_qk_re
 # kernel as -FLT_MAX (j15), so the kernel takes validity from the index and never from the score.)
 
 
-def _cp_select_call(i: int, *args, cp: int, debug: int, **kw):
+# Issue #21: the CP decode site fusion level, set per engine from its profile (EngineConfig.dsa_cp_fuse -> `set_cp_fuse`;
+# 2 on the AgentX C1 profiles, 0 elsewhere). It applies only to one-request `cp_decode` calls on the select kernels
+# (B == n: the C1 solo verify and draft sites, `_fuse_level`); every other call runs the unfused site.
+# - 1 (bitwise the unfused site): the local select kernel also emits the merge candidates [B, 2, 512] (score, global
+#   index: `cp_candidates`, the cs / cj gathers + stack), and the 64-head attention kernel builds its gather list, key
+#   mask, open-pool row and tail mask from (sel, keep, base_r, start) (`dsa_decode_nki.dsa_decode_tkg_lse_cp`: in place
+#   of `decode_kernel_args_cp` and the tail ops).
+# - 2 (not bitwise): level 1 plus the rank-local indexer scores in the local select kernel (`cp_local_select_qk_tkg`, fed
+#   the torch page gather `arena_pk_ctx`): `arena_scores`' expression up to the order of its fp32 sums, the selection
+#   exact on the kernel's own scores (round 14's front contract). Only at CP_FUSE_SCORES_MIN_POOLS <= Pl <=
+#   CP_FUSE_SCORES_MAX_POOLS (`_qk_ok`); level 1 below.
+CP_FUSE = 0
+CP_FUSE_SCORES_MIN_POOLS = 8192  # device (B 4, cp 8): Pl 1024 / 4096 run 5 / 12 us slower per site than level 1
+CP_FUSE_SCORES_MAX_POOLS = 32768  # the select kernel's limit (the 1,048,576 bucket at cp 8)
+_CP_FUSE_KERNELS = None  # (local + candidates, local with the scores, attention) callers: `cp_fuse_kernels`
+
+
+def cp_fuse_kernels():
+    """The fused site's own kernels (`dsa_cp_select_nki.cp_local_select_cand_tkg` / `cp_local_select_qk_tkg`,
+    `dsa_decode_nki.dsa_decode_tkg_lse_cp`) as `wrap_nki` callers, built on first use outside any traced region
+    (`set_cp_fuse`; not at import: registering them would renumber the kernels registered after them, so a level-0
+    engine registers exactly the unfused site's kernels); None on a CPU-only host without nki / libtorch_neuronx_lite."""
+    global _CP_FUSE_KERNELS
+    if _CP_FUSE_KERNELS is None:
+        try:
+            import nki
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from . import dsa_cp_select_nki as K
+            from .dsa_decode_nki import dsa_decode_tkg_lse_cp
+        except ImportError:
+            return None
+        _CP_FUSE_KERNELS = (wrap_nki(nki.jit(K.cp_local_select_cand_tkg)), wrap_nki(nki.jit(K.cp_local_select_qk_tkg)),
+                            wrap_nki(nki.jit(dsa_decode_tkg_lse_cp)))
+    return _CP_FUSE_KERNELS
+
+
+def set_cp_fuse(level: int) -> None:
+    """Set CP_FUSE (0 / 1 / 2). The engine calls it beside `ARENA_CP`, on every rank before any region is traced; a
+    level >= 1 builds the fused site's kernels then (`cp_fuse_kernels`)."""
+    global CP_FUSE
+    assert level in (0, 1, 2), ("dsa_cp_fuse: 0, 1 or 2", level)
+    CP_FUSE = int(level)
+    if CP_FUSE:
+        cp_fuse_kernels()
+
+
+def _cp_select_kernel(i: int, cand: int = 0):
+    """The `wrap_nki` caller of CP select kernel i (0 local, 1 merge, 2 local with the scores; cand=1 with i 0: the local
+    kernel that also emits the merge candidates)."""
+    fused = i == 2 or (i == 0 and cand)
+    ks = _CP_FUSE_KERNELS if fused else _CP_SELECT
+    if ks is None:
+        raise RuntimeError("CP_SELECT 'nki' needs nki / libtorch_neuronx_lite (not importable)"
+                           + (", and CP_FUSE `set_cp_fuse` before tracing" if fused else ""))
+    return ks[i // 2] if fused else ks[i]
+
+
+def _cp_select_call(i: int, *args, cp: int, debug: int, cand: int = 0):
+    """CP select kernel i (`_cp_select_kernel`) on args over the LNC2 grid (1 program for an odd B), or its test
+    override."""
     if _CP_SELECT_OVERRIDE is not None:
-        return _CP_SELECT_OVERRIDE[i](*args, cp=cp, debug=debug, **kw)
-    if _CP_SELECT is None:
-        raise RuntimeError("CP_SELECT 'nki' needs nki / libtorch_neuronx_lite (not importable)")
+        return _CP_SELECT_OVERRIDE[i](*args, cp=cp, debug=debug, **({"cand": 1} if cand else {}))
     B = args[1].shape[0]
-    return _CP_SELECT[i][2 if B % 2 == 0 else 1](*args, cp=cp, debug=debug, **kw)
+    return _cp_select_kernel(i, cand)[2 if B % 2 == 0 else 1](*args, cp=cp, debug=debug)
+
+
+def _fuse_level(fuse: int | None, kern: bool, B: int, n: int) -> int:
+    """Static: the fusion level `cp_decode` runs (fuse None: CP_FUSE): 0 unless the select kernels run (`kern`) on one
+    request's rows (B == n)."""
+    return int(CP_FUSE if fuse is None else fuse) if kern and B == n else 0
 
 
 def _qk_ok(B: int, n: int, Pl: int) -> bool:
@@ -2186,32 +2249,6 @@ def _qk_ok(B: int, n: int, Pl: int) -> bool:
             and CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS)
 
 
-# Issue #21 (opt-in GLM_DSA_CP_FUSE=1, default off until the device gate): the CP decode site's torch glue folded into
-# its kernels, bit for bit the default path. The local select kernel also emits the merge candidates [B, 2, 512] (score,
-# global index: `cp_candidates`, the cs / cj gathers + stack) and the 64-head attention kernel builds its gather list,
-# key mask, open-pool row and tail mask in-kernel from (sel, keep, base_r, start) (`dsa_decode_nki.dsa_decode_tkg_lse_cp`:
-# `decode_kernel_args_cp` and the tail ops). Only where the select kernels run (`cp_select_uses_kernel`).
-CP_FUSE = int(os.environ.get("GLM_DSA_CP_FUSE", "0"))
-# CP_FUSE 2 (issue #21, also opt-in, NOT bitwise): level 1 plus the rank-local indexer scores in the local select kernel
-# (`cp_local_select_qk_tkg`, from the torch page gather `arena_pk_ctx`): the same expression as `arena_scores` up to the
-# order of its fp32 sums, the selection exact on the kernel's own scores (round 14's front contract). One request per
-# call only (`_qk_ok`: the C1 solo verify / draft sites); other shapes run level 1.
-CP_FUSE_SCORES_MIN_POOLS = 8192  # device (B 4, cp 8): Pl 1024 / 4096 run 5 / 13 us slower per site than level 1
-CP_FUSE_SCORES_MAX_POOLS = 32768  # (the 1,048,576 bucket at cp 8: device-measured, 437 vs 548 us at level 1)
-
-
-def _make_decode_lse_cp_kernel():
-    try:
-        import nki
-        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
-        from .dsa_decode_nki import dsa_decode_tkg_lse_cp
-    except ImportError:
-        return None
-    return wrap_nki(nki.jit(dsa_decode_tkg_lse_cp))
-
-
-_DECODE_LSE_CP = _make_decode_lse_cp_kernel()
 _DECODE_LSE_CP_OVERRIDE = None  # test hook: fn(q_lat, lat_rows, sel, keep, base_r, start, cp=) -> (o_lat, stats)
 
 
@@ -2222,27 +2259,26 @@ def use_decode_lse_cp_kernel(fn):
     return prev
 
 
-def decode_cp_tail(base_r, start, cp: int):
-    """The open pool of rows on a striped arena (tokens 4 op .. pos, attended by the rank owning its page): (tail_row [B]
-    float its physical pool row (0 when not owned), tail_cnt [B] float its visible tokens on this rank (0 when not
-    owned)), as `cp_decode` passes them to `decode_kernel_args_cp`."""
-    base, rank = cp_split_base(base_r, cp)
+def decode_cp_tail(base, rank, start, cp: int):
+    """The open pool of rows on a striped arena (tokens 4 op .. pos, attended by the rank owning its page), from (base,
+    rank) = `cp_split_base(base_r, cp)`: (tail_row [B] its physical pool row (0 when not owned), tail_cnt [B] fp32 its
+    visible tokens on this rank (0 when not owned)), as the unfused `cp_decode` passes them to
+    `decode_kernel_args_cp`."""
     op = torch.div(start + 1, KPOOL, rounding_mode="floor")
     t_own, t_tok = cp_phys(base + op * KPOOL, cp)
-    tcnt = torch.where(t_own == rank, (start + 1 - op * KPOOL).to(torch.float32),
-                       torch.zeros_like(start, dtype=torch.float32))
+    tcnt = torch.where(t_own == rank, (start + 1 - op * KPOOL).to(torch.float32), torch.zeros_like(start, dtype=torch.float32))
     trow = torch.where(t_own == rank, torch.div(t_tok, KPOOL, rounding_mode="floor"), torch.zeros_like(t_tok))
-    return trow.to(torch.float32), tcnt
+    return trow, tcnt
 
 
 def decode_lse_cp_args(q_lat, lat, sel, keep, base_r, start, cp: int):
-    """`dsa_decode_tkg_lse_cp`'s inputs -> the `dsa_decode_tkg_lse` arguments it builds in-kernel (torch, the default
-    path's `decode_kernel_args_cp`). lat: the rank's physical arena [NTOK, 512] or its pool-row view [NTOK / 4, 2048]."""
-    base, _ = cp_split_base(base_r, cp)
+    """`dsa_decode_tkg_lse_cp`'s inputs -> the `dsa_decode_tkg_lse` arguments it builds in-kernel (torch, the unfused
+    site's `decode_kernel_args_cp`). lat: the rank's physical arena [NTOK, 512] or its pool-row view [NTOK / 4, 2048]."""
+    base, rank = cp_split_base(base_r, cp)
     pb = torch.div(torch.div(base, stripe(cp), rounding_mode="floor") * ARENA_PAGE, KPOOL,
                    rounding_mode="floor").to(torch.float32)
-    trow, tcnt = decode_cp_tail(base_r, start, cp)
-    return decode_kernel_args_cp(q_lat, lat.view(-1, KV_LORA), pb, sel, keep > 0, trow, tcnt)
+    trow, tcnt = decode_cp_tail(base, rank, start, cp)
+    return decode_kernel_args_cp(q_lat, lat.view(-1, KV_LORA), pb, sel, keep > 0, trow.to(torch.float32), tcnt)
 
 
 def decode_lse_cp_reference(q_lat, lat_rows, sel, keep, base_r, start, cp: int):
@@ -2254,9 +2290,9 @@ def decode_lse_cp_reference(q_lat, lat_rows, sel, keep, base_r, start, cp: int):
 def decode_attn_lse_cp(q_lat, lat_rows, sel, keep, base_r, start, cp: int):
     if _DECODE_LSE_CP_OVERRIDE is not None:
         return _DECODE_LSE_CP_OVERRIDE(q_lat, lat_rows, sel, keep, base_r, start, cp=cp)
-    if _DECODE_LSE_CP is None:
-        raise RuntimeError("CP_FUSE needs the NKI kernel (nki / libtorch_neuronx_lite)")
-    return _DECODE_LSE_CP[DECODE_PROGS](q_lat, lat_rows, sel, keep, base_r, start, cp=cp)
+    if _CP_FUSE_KERNELS is None:
+        raise RuntimeError("CP_FUSE needs the NKI kernels (nki / libtorch_neuronx_lite) and `set_cp_fuse` before tracing")
+    return _CP_FUSE_KERNELS[2][DECODE_PROGS](q_lat, lat_rows, sel, keep, base_r, start, cp=cp)
 
 
 def decode_kernel_args_cp(q_lat, lat, pbase, sel, keep, tail_row, tail_cnt):
@@ -2363,29 +2399,30 @@ def decode_attn_lse(args):
 
 
 def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, rs, cp: int, debug: bool = False,
-              select: str | None = None, fill: float | None = None, fuse: bool | None = None):
+              select: str | None = None, fill: float | None = None, fuse: int | None = None):
     """The CP decode step after the projections and the writes (`arena_forward` T == 1 with ARENA_CP > 1): q [B, Hl,
     256] (this rank's heads), q_idx [B, 32, 128], wts [B, 32], lat / pk the rank's physical arena, base_r = base +
     tp_rank [B], start [B] -> o [B, Hl, 256] (this rank's heads). ag / rs: the TP all-gather / reduce-scatter (sum)
     along dim 0, rank order. select (None: CP_SELECT) / fill (None: -inf, the empty candidate slots' score): the
     self-test `dsa_cp_decode_select` passes them (route "nki" vs "torch", fill -FLT_MAX); no module state switches.
-    fuse (None: CP_FUSE; issue #21; 0 / 1 / 2): with the select kernels, 1: the candidates come from the local kernel
-    and the attention kernel builds its own arguments (the empty slots' score is then -inf whatever `fill`: the merge
-    kernel takes validity from the index), bitwise the unfused path; 2: also the scores in the local kernel (`_qk_ok`
-    shapes; selection exact on the kernel's scores)."""
+    fuse (None: CP_FUSE; issue #21; 0 / 1 / 2), on one request's rows with the select kernels (`_fuse_level`): 1: the
+    candidates come from the local kernel and the attention kernel builds its own arguments (the empty slots' score is
+    then -inf whatever `fill`: the merge kernel takes validity from the index), bitwise the unfused path; 2: also the
+    scores in the local kernel (`_qk_ok` shapes; selection exact on the kernel's scores). Level 0 traces the unfused
+    site's ops unchanged."""
     B, Hl, _ = q.shape
     dev = q.device
     base, rank = cp_split_base(base_r, cp)
     n_loc = cp_local_pages(C, cp)
     Pl = n_loc * PK_PAGE
     pbase_tok = torch.div(base, stripe(cp), rounding_mode="floor") * ARENA_PAGE  # the extent's first physical token
-    gidx = cp_local_pool_index(n_loc, rank, cp)  # [B, Pl]
-    nvis = torch.div(start + 1, KPOOL, rounding_mode="floor")
     kern = cp_select_uses_kernel(B, Pl, cp, select)  # uc-c1 plan 5 (static)
-    lvl = int(CP_FUSE if fuse is None else fuse) if kern else 0  # issue #21 (static)
+    lvl = _fuse_level(fuse, kern, B, n)  # issue #21 (static)
     fz = lvl >= 1
     qk = lvl >= 2 and _qk_ok(B, n, Pl)
     sc = None if qk else arena_scores(q_idx, wts, pk, pbase_tok, Pl, n)  # [B, Pl] this rank's pools
+    gidx = cp_local_pool_index(n_loc, rank, cp)  # [B, Pl]
+    nvis = torch.div(start + 1, KPOOL, rounding_mode="floor")
     if qk:  # the scores in the local select kernel too
         pkc = arena_pk_ctx(pk, pbase_tok[:1], Pl)  # [1, Pl, 128] bf16
         out = _cp_select_call(2, q_idx.to(torch.bfloat16), wts, pkc, base_r, start, cp=cp, debug=int(debug))
@@ -2421,7 +2458,7 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
         keep = keep_all.to(torch.float32).view(B, cp, TOPK_POOLS).gather(
             1, rank.long().view(B, 1, 1).expand(B, 1, TOPK_POOLS))[:, 0] > 0  # (fp32: no bool gather on device)
     if not fz:  # the open pool (tokens 4 op .. pos): attended by the rank owning its page
-        trow, tcnt = decode_cp_tail(base_r, start, cp)
+        trow, tcnt = decode_cp_tail(base, rank, start, cp)
     # q_lat of every head: this rank's [B, Hl, 512] all-gathered -> [B, cp * Hl, 512] (head h = r * Hl + i)
     q_lat = torch.einsum("bhd,hdr->bhr", q, w["w_uk"]) * SCALE
     qa = ag(q_lat.contiguous()).view(cp, B, Hl, KV_LORA).permute(1, 0, 2, 3).reshape(B, cp * Hl, KV_LORA)
@@ -2434,7 +2471,8 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
                 t[i:j] for t in (qa, sel, keepf, base_r, start))
             o_i, st_i = decode_attn_lse_cp(ins[0], lat.view(lat.shape[0] // KPOOL, KPOOL * KV_LORA), *ins[1:], cp)
         else:
-            args = decode_kernel_args_cp(qa[i:j], lat, pb[i:j], sel[i:j], keep[i:j], trow[i:j], tcnt[i:j])
+            args = decode_kernel_args_cp(qa[i:j], lat, pb[i:j], sel[i:j], keep[i:j], trow[i:j].to(torch.float32),
+                                         tcnt[i:j])
             o_i, st_i = decode_attn_lse(args)
         outs.append(o_i)
         sts.append(st_i.view(2, j - i, cp * Hl))

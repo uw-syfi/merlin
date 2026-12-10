@@ -629,6 +629,7 @@ class Engine:
         assert cp in (1, ecfg.tp), ("the CP stripe width must equal the attention TP group (rank encoding, the TP "
                                     "collectives of the merge and combine)", cp, ecfg.tp)
         dsa.ARENA_CP = cp  # AgentX stage 3a (every rank the same value before any region is traced)
+        dsa.set_cp_fuse(int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) if cp > 1 else 0)  # issue #21 (the profile's level)
         self.cp = cp
         self.layers = list(range(self.cfg.num_hidden_layers)) if ecfg.layers is None else list(ecfg.layers)
         ck = Checkpoint(self.cfg.model_dir)

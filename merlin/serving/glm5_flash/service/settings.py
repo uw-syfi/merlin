@@ -150,6 +150,10 @@ class Profile:
     # glm-agentx-c1-p90 plan 3: decode priority (ReplicaScheduler defer_steps): while a request streams, other requests'
     # prefill chunks wait, up to prefill_defer_steps() decode iterations, instead of alternating 1:1 with decode
     decode_priority: bool = False
+    # issue #21: the CP-8 DSA decode site fusion level (EngineConfig.dsa_cp_fuse -> dsa.CP_FUSE; ops/dsa.md "CP decode
+    # site fusion"): 0 the unfused site; 2 on the AgentX C1 profiles, whose every verify step is solo (14 one-request
+    # sites per step). It applies to one-request sites on the CP-striped arena only.
+    dsa_cp_fuse: int = 0
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -219,8 +223,10 @@ _AGENTX = dict(decode_buckets=(8,), rows_per_group=4, slots=5, mtp_k=3, cmax=AGE
                greedy_default=True, long_chunk=1024, long_from=196608, kda_snaps=AGENTX_KDA_SNAPS,
                small_prefill=AGENTX_SMALL_PREFILL, small_from_ctx=AGENTX_SMALL_FROM_CTX)
 PROFILES["AGENTX_C22"] = Profile("AGENTX_C22", 22, spec_rows=(16,), coalesce=AGENTX_C22_COALESCE, **_AGENTX)
-# AGENTX_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo) and decode priority
-PROFILES["AGENTX_C1"] = Profile("AGENTX_C1", 1, spec_rows=(8, 16), spec_solo=True, decode_priority=True, **_AGENTX)
+# AGENTX_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo), decode priority and the fused
+# CP decode site (dsa_cp_fuse 2)
+PROFILES["AGENTX_C1"] = Profile("AGENTX_C1", 1, spec_rows=(8, 16), spec_solo=True, decode_priority=True,
+                                dsa_cp_fuse=2, **_AGENTX)
 # AgentX stage 3a (operator scope change 2026-11-28): the uncapped corpus (prompts up to ~336k, mean ~219k) with
 # max_context 1,048,576. Only the CP-striped arena holds it (13.1 KB per token replicated = 13.7 GB per rank for one
 # 1M session; striped 1.7 GB): 104 physical pages per rank = 1,703,936 logical tokens per DP group. Prefill above
@@ -255,8 +261,9 @@ _AGENTX_UC = dict(decode_buckets=(8,), rows_per_group=4, slots=5, mtp_k=3, cmax=
                   small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
 PROFILES["AGENTX_UC_C32"] = Profile("AGENTX_UC_C32", 32, spec_rows=(16,), coalesce=AGENTX_UC_C32_COALESCE,
                                     **_AGENTX_UC)
-# AGENTX_UC_C1 (one request): the 8-row verify bucket beside 16 and its solo form (spec_solo)
-PROFILES["AGENTX_UC_C1"] = Profile("AGENTX_UC_C1", 1, spec_rows=(8, 16), spec_solo=True, **_AGENTX_UC)
+# AGENTX_UC_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo) and the fused CP decode
+# site (dsa_cp_fuse 2)
+PROFILES["AGENTX_UC_C1"] = Profile("AGENTX_UC_C1", 1, spec_rows=(8, 16), spec_solo=True, dsa_cp_fuse=2, **_AGENTX_UC)
 
 # Single Trainium2 chip (trn2.3xlarge, 4 LNC2 cores / 96 GB HBM) dev bring-up profile:
 # 1 replica x 4 ranks (tp=2, dp=2, ep=4) exercising real CP-2 striped DSA token arena,
@@ -490,6 +497,7 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         spec_context_buckets=prof.spec_context_buckets or SPEC_CONTEXT_BUCKETS,
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
+                        dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
                         small_from_ctx=prof.small_from_ctx)
 

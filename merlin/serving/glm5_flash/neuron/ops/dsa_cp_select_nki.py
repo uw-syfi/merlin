@@ -179,13 +179,12 @@ def _compact_mm(final, seg, CUM, kio, kk, ones_b, ustrict, sel_out, brow, r0, n,
     inclusive pick count along t (CUM) and its Cx / p, and the pick's column is #(t: cum[t] <= k - Cx). Every sum has
     one non-zero term: exact.
 
-    cand (issue #21, `cp_local_select_tkg(cand=1)`): dict(parts = the exact bf16 3-way split of the program's scores
+    cand (issue #21, `cp_local_select_cand_tkg`): dict(parts = the exact bf16 3-way split of the program's scores
     [128, n, NT], rb = the rows' rank on every partition [128, n] fp32, out = the [B, 2, 512] fp32 HBM output, cp) ->
     also writes the rows' merge candidates: out[b, 0, k] = the k-th pick's score (the same one-hot matmul over the
     split, then the pick's column by a masked free-axis sum: one non-zero term, exact; a zero's sign is not kept,
-    the merge reads -0.0 as +0.0), -inf
-    after the last pick; out[b, 1, k] = its global pool index g0(id) + 512 rank, 2^24 after the last pick: `cp_decode`'s
-    (cs, cj) pair, stacked as its all-gather takes it."""
+    the merge reads -0.0 as +0.0), -inf after the last pick; out[b, 1, k] = its global pool index g0(id) + 512 rank,
+    2^24 after the last pick: `cp_decode`'s (cs, cj) pair, stacked as its all-gather takes it."""
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
     vec = nisa.engine.vector
     cumf = nl.ndarray((PMAX, n, NT), dtype=f32, buffer=nl.sbuf)  # inclusive pick count along t
@@ -285,17 +284,22 @@ def _compact_mm(final, seg, CUM, kio, kk, ones_b, ustrict, sel_out, brow, r0, n,
                   src=ci)
 
 
-def cp_local_select_tkg(sc, base_r, start, cp, debug=0, cand=0):
-    """See the module docstring. debug=1 also returns the pick mask [B, Pl] fp32 (0 / 1). cand=1 (issue #21) also
-    returns the merge candidates [B, 2, 512] fp32 (`_compact_mm`): (sel, cand[, pick]).
+def cp_local_select_tkg(sc, base_r, start, cp, debug=0):
+    """See the module docstring. debug=1 also returns the pick mask [B, Pl] fp32 (0 / 1).
 
     All the program's rows are selected at once (Pl <= 128 NT_MAX = 32768: the 1M-token bucket at cp 8 fits SBUF at 8
     rows); the compaction is `_compact_mm` (one-hot matmul compaction, no GpSimd)."""
-    return _local(sc, base_r, start, cp, debug, cand, None)
+    return _local(sc, base_r, start, cp, debug, 0, None)
+
+
+def cp_local_select_cand_tkg(sc, base_r, start, cp, debug=0):
+    """Issue #21 (`dsa.CP_FUSE` >= 1, impl rev i21.1): `cp_local_select_tkg` that also returns the merge candidates
+    [B, 2, 512] fp32 (`_compact_mm`'s cand): (sel, cand[, pick])."""
+    return _local(sc, base_r, start, cp, debug, 1, None)
 
 
 def cp_local_select_qk_tkg(q, wts, pkc, base_r, start, cp, debug=0):
-    """Issue #21 (`dsa.CP_FUSE` 2, impl rev i21.1): `cp_local_select_tkg(cand=1)` with the rank-local indexer scores
+    """Issue #21 (`dsa.CP_FUSE` 2, impl rev i21.1): `cp_local_select_cand_tkg` with the rank-local indexer scores
     computed in the kernel instead of read: q [B, 32, 128] bf16 (the rows' indexer queries, rounded to bf16 as
     `dsa.arena_scores` rounds them), wts [B, 32] fp32, pkc [1, Pl, 128] bf16 the request's local pooled keys
     (`dsa.arena_pk_ctx`: every row of the call is one request, the solo verify block) -> (sel, cand[, sc [B, Pl] fp32,
@@ -360,7 +364,8 @@ def _scores(q, wts, pkc, B, Bp, b0, NT, ones_b):
 
 
 def _local(sc, base_r, start, cp, debug, cand, qk):
-    """The local select body (`cp_local_select_tkg`; qk = (q, wts, pkc): `cp_local_select_qk_tkg`)."""
+    """The local select body (`cp_local_select_tkg`; cand = 1: `cp_local_select_cand_tkg`; qk = (q, wts, pkc):
+    `cp_local_select_qk_tkg`)."""
     if qk is None:
         B, Pl = sc.shape
     else:

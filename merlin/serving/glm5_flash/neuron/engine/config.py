@@ -49,6 +49,10 @@ class EngineConfig:
     # CP-striped arena"). arena_tokens stays the PHYSICAL arena per rank; the scheduler addresses arena_cp x
     # arena_tokens logical tokens per DP group, extents aligned to arena_cp x dsa.ARENA_PAGE.
     arena_cp: int = 1
+    # issue #21: the CP decode site fusion level on a striped arena (dsa.CP_FUSE, set by the Engine beside ARENA_CP;
+    # Profile.dsa_cp_fuse): 0 the unfused site; 1 / 2 fold its torch glue (2: also the indexer scores) into its kernels
+    # on one-request sites (ops/dsa.md "CP decode site fusion")
+    dsa_cp_fuse: int = 0
     # AgentX stage 0 (j17): a prefill step whose deepest chunk start + the full chunk (max(prefill_buckets)) passes
     # this position runs the small chunk (min(prefill_buckets) rows) at the top context bucket; every other step the
     # full chunk at its own bucket (0: the plain bucket rule). The long-context prefill DSA region's scratch is

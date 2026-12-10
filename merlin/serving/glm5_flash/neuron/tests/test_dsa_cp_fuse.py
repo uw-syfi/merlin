@@ -1,6 +1,6 @@
-"""CPU tests (no device) of issue #21's CP decode site fusion (`dsa.CP_FUSE`, opt-in GLM_DSA_CP_FUSE=1 / 2).
+"""CPU tests (no device) of issue #21's CP decode site fusion (`dsa.CP_FUSE`, the profile's `dsa_cp_fuse`).
 
-(a) `cp_local_select_tkg(cand=1)` (NKI simulator): sel bitwise the reference and the merge candidates [B, 2, 512]
+(a) `cp_local_select_cand_tkg` (NKI simulator): sel bitwise the reference and the merge candidates [B, 2, 512]
     bitwise `dsa.cp_candidates` (`cp_decode`'s cs / cj gathers + stack; a zero score's sign aside, which the merge
     reads as +0.0): random scores, few-level ties, +-0.0, rows with few / no visible pools, every Pl regime;
 (b) `cp_local_select_qk_tkg` (the scores in the kernel, level 2): scores within 1e-6 rel of `arena_scores`' expression,
@@ -8,11 +8,14 @@
 (c) `dsa_decode_tkg_lse_cp` (the 64-head attention with its arguments built in-kernel): bitwise `dsa_decode_tkg_lse`
     on `decode_kernel_args_cp`'s arguments, rows whose open pool another rank owns, tail counts 0-3, kept / dropped /
     padded entries, row ids clamped at the arena end;
-(d) `cp_decode` in an 8-rank emulation (threads, barrier collectives; `test_dsa_cp`'s case: B 8 = 2 requests x 4 rows):
-    fuse 1 with the kernels' contracts (reference hooks) bitwise fuse 0 on every rank; fuse 2 on the solo block (B 4 =
-    n) equals the replicated arena's selection and y within 1e-2 (test_dsa_cp's bar);
+(d) `cp_decode` in an 8-rank emulation (threads, barrier collectives; `test_dsa_cp`'s case) with the kernels'
+    contracts (reference hooks): on the solo block (B 4 = n) fuse 1 is bitwise fuse 0 on every rank and fuse 2 equals
+    the replicated arena's selection, y within 1e-2 (test_dsa_cp's bar); two requests per call (B 8, n 4) never take
+    the fused path (bitwise fuse 0 at every level);
 (e) the same with the real kernels under the NKI simulator, one solo verify block (B 4, n 4, C 32768: Pl 1024) on
-    every rank: fuse 1 bitwise fuse 0; fuse 2 bitwise too on these inputs (equal selections).
+    every rank: fuse 1 bitwise fuse 0; fuse 2 bitwise too on these inputs (equal selections);
+(f) the wiring: the fusion level gate (`_fuse_level`, `_qk_ok`), `set_cp_fuse` (CP_FUSE 0 by default, kernels built
+    only at a level >= 1) and the startup self-test `cp_decode_fuse_case_run` in the 8-rank emulation at levels 1 / 2.
 
     python3 -m pytest -q merlin/serving/glm5_flash/neuron/tests/test_dsa_cp_fuse.py   (through runpytest.py / run2.sh)
 """
@@ -32,7 +35,7 @@ import torch  # noqa: E402
 from merlin.serving.glm5_flash.neuron.ops import dsa  # noqa: E402
 
 K = 512
-HAS_NKI = dsa._CP_SELECT is not None and dsa._DECODE_LSE_CP is not None
+HAS_NKI = dsa._CP_SELECT is not None and dsa.cp_fuse_kernels() is not None
 nki_only = pytest.mark.skipif(not HAS_NKI, reason="nki / libtorch_neuronx_lite not importable")
 
 
@@ -131,10 +134,10 @@ def test_decode_lse_cp_bitwise(B, cp, rank):
         start[b] = page * dsa.ARENA_PAGE + 4 * (11 + 5 * b) + (b % 4) - 1
     sel[B - 1, :40] = torch.arange(npg * K - 20, npg * K + 20, dtype=torch.int32)  # past the arena: clamped
     lat_rows = lat.view(ntok // 4, 2048)
-    o, st = dsa._DECODE_LSE_CP[2](q_lat, lat_rows, sel, keep, base_r, start, cp=cp)
+    o, st = dsa.cp_fuse_kernels()[2][2](q_lat, lat_rows, sel, keep, base_r, start, cp=cp)
     args = dsa.decode_lse_cp_args(q_lat, lat, sel, keep, base_r, start, cp)
     e_o, e_st = dsa._DECODE_LSE[2](*args)
-    trow, tcnt = dsa.decode_cp_tail(base_r, start, cp)
+    trow, tcnt = dsa.decode_cp_tail(*dsa.cp_split_base(base_r, cp), start, cp)
     assert set(tcnt.tolist()) - {0.0}, tcnt  # some tails are this rank's
     assert bits_equal(o, e_o) and bits_equal(st, e_st), (B, cp, rank)
 
@@ -165,31 +168,44 @@ def test_decode_lse_cp_args_match_cp_decode():
 # ------------------------------------------------------------------------------------------------ (d) 8-rank emulation
 
 
-def _fuse_overrides(real: bool):
+def _fuse_overrides(real: bool, fused: list | None = None):
     """(restore fn): CP select / attention routed to the kernels' contracts (real=False) or to the simulated kernels
-    one call at a time (real=True); the torch-route pieces to their references."""
+    one call at a time (real=True); the torch-route pieces to their references. `fused` collects a tag per fused-kernel
+    call (the local kernel with cand / scores, the fused attention)."""
     lock = threading.Lock()
+    tag = (lambda t: fused.append(t)) if fused is not None else (lambda t: None)
 
     def sim(i):
-        def f(*args, cp, debug, **kw):
+        def f(*args, cp, debug, cand=0):
             B = args[1].shape[0]
             with lock:
-                return dsa._CP_SELECT[i][2 if B % 2 == 0 else 1](*args, cp=cp, debug=debug, **kw)
+                return dsa._cp_select_kernel(i, cand)[2 if B % 2 == 0 else 1](*args, cp=cp, debug=debug)
+        return f
+
+    def tagged(i, fn):
+        def f(*args, **kw):
+            if i == 2 or kw.get("cand"):
+                tag(("select", i))
+            return fn(*args, **kw)
         return f
 
     def lse_sim(*args):
         with lock:
             return dsa._DECODE_LSE[dsa.DECODE_PROGS](*args)
 
-    def lse_cp_sim(*args, cp):
+    def lse_cp(*args, cp):
+        tag("attn")
+        if not real:
+            return dsa.decode_lse_cp_reference(*args, cp=cp)
         with lock:
-            return dsa._DECODE_LSE_CP[dsa.DECODE_PROGS](*args, cp=cp)
+            return dsa.cp_fuse_kernels()[2][dsa.DECODE_PROGS](*args, cp=cp)
 
+    sel = (sim(0), sim(1), sim(2)) if real else dsa.CP_SELECT_REF
     prev = (dsa.use_decode_kernel(lambda *a: dsa.decode_lse_reference(*a)[0]),
             dsa.use_decode_lse_kernel(lse_sim if real else dsa.decode_lse_reference),
-            dsa.use_decode_lse_cp_kernel(lse_cp_sim if real else dsa.decode_lse_cp_reference),
+            dsa.use_decode_lse_cp_kernel(lse_cp),
             dsa.use_compact(dsa.compact_reference),
-            dsa.use_cp_select((sim(0), sim(1), sim(2)) if real else dsa.CP_SELECT_REF))
+            dsa.use_cp_select(tuple(tagged(i, f) for i, f in enumerate(sel))))
     cp0 = dsa.ARENA_CP
 
     def restore():
@@ -223,24 +239,33 @@ def test_cp_decode_fuse_emulated(solo, monkeypatch):
     from merlin.serving.glm5_flash.neuron.tests import test_dsa_cp as T
 
     monkeypatch.setattr(dsa, "CP_FUSE_SCORES_MIN_POOLS", 0)  # (the case's Pl 2048: level 2 is gated off by default)
-    restore = _fuse_overrides(real=False)
+    fused = []
+    restore = _fuse_overrides(real=False, fused=fused)
     dsa.ARENA_CP = T.W
     try:
         c = T._case("decode")
         if solo:
             c = _solo(c)
         base = _run_level(c, 0, monkeypatch)
+        n_base = len(fused)
         f1 = _run_level(c, 1, monkeypatch)
         f2 = _run_level(c, 2, monkeypatch)
         rep = T._replicated(c)
     finally:
         restore()
+    assert n_base == 0 and bool(fused) == solo, (n_base, len(fused))  # B 8 = 2 requests: the unfused site
+    if solo:  # per site: level 1 the local + candidates kernel and the attention, level 2 the scores kernel instead
+        n1 = fused.count(("select", 0))
+        assert n1 >= T.W and fused.count(("select", 2)) == n1 and fused.count("attn") == 2 * n1, fused
     P = c["C"] // 4
     for r in range(T.W):
         assert bits_equal(f1[r][0]["y"], base[r][0]["y"]), r
         for k in ("lat", "pk", "rik", "rig"):
             assert torch.equal(f1[r][1][k], base[r][1][k]), (r, k)
         assert torch.equal(f1[r][0]["keep_all"], base[r][0]["keep_all"]), r
+        if not solo:
+            assert bits_equal(f2[r][0]["y"], base[r][0]["y"]), r
+            continue
         # level 2: the selection is the replicated arena's (the kernel contract's scores are torch's expression)
         keep, gj = f2[r][0]["keep_all"], f2[r][0]["gj"]
         for b in range(c["B"]):
@@ -250,11 +275,53 @@ def test_cp_decode_fuse_emulated(solo, monkeypatch):
         assert T._rel(f2[r][0]["y"], rep[r][0]["y"]) <= 1e-2, r
 
 
-def test_qk_gate():
-    """Level 2 runs only on one-request calls at CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS."""
+def test_fuse_gates():
+    """The fusion runs only on one-request calls on the select kernels (`_fuse_level`); level 2's scores only at
+    CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS (`_qk_ok`)."""
+    assert dsa._fuse_level(2, True, 4, 4) == 2 and dsa._fuse_level(1, True, 1, 1) == 1
+    assert dsa._fuse_level(2, True, 8, 4) == 0 and dsa._fuse_level(2, True, 16, 4) == 0  # 2 / 4 requests per call
+    assert dsa._fuse_level(2, False, 4, 4) == 0  # the torch route
     assert dsa._qk_ok(4, 4, 12288) and dsa._qk_ok(4, 4, 8192) and dsa._qk_ok(4, 4, 32768)
     assert not dsa._qk_ok(4, 4, 4096) and not dsa._qk_ok(8, 4, 12288) and not dsa._qk_ok(16, 16, 12288)
-    assert dsa.CP_FUSE == int(os.environ.get("GLM_DSA_CP_FUSE", "0"))
+
+
+def test_set_cp_fuse(monkeypatch):
+    """CP_FUSE is 0 until the engine sets the profile's level; only a level >= 1 builds the fused kernels."""
+    assert dsa.CP_FUSE == 0
+    built = []
+    monkeypatch.setattr(dsa, "cp_fuse_kernels", lambda: built.append(1))
+    monkeypatch.setattr(dsa, "CP_FUSE", 0)
+    dsa.set_cp_fuse(0)
+    assert dsa.CP_FUSE == 0 and not built
+    for level in (1, 2):
+        dsa.set_cp_fuse(level)
+        assert dsa.CP_FUSE == level and len(built) == level
+    with pytest.raises(AssertionError):
+        dsa.set_cp_fuse(3)
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_cp_decode_fuse_selftest(level, monkeypatch):
+    """The startup self-test `selftest.cp_decode_fuse_case_run` in the 8-rank emulation (kernels' contracts as the
+    hooks): every rank passes at Pl 1024 (both start sets, bitwise) and, at level 2, at Pl 8192 (the scores in the
+    kernel contract: rel)."""
+    from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import W, _Coll, _run_ranks, _weights
+    from merlin.serving.glm5_flash.service import selftest as ST
+
+    coll = _Coll(W)
+    coll.bar = threading.Barrier(W, timeout=900)
+    logs = []
+    restore = _fuse_overrides(real=False)
+    dsa.ARENA_CP = W
+    try:
+        for C in (ST.CP_DECODE_SELECT_C,) + ((262144,) if level == 2 else ()):
+            res = _run_ranks(lambda r: ST.cp_decode_fuse_case_run(W, r, _weights(64 // W, r), lambda f: f, "cpu",
+                                                                  logs.append, coll.ag(r), coll.rs(r), C, level))
+            exact = C == ST.CP_DECODE_SELECT_C
+            assert all((e == 0.0) if exact else (e <= ST.TOL) for e in res), (C, res)
+    finally:
+        restore()
+    assert len(logs) == W * (1 + (level == 2)) and all(f"fuse {level} vs 0" in m for m in logs), logs[:2]
 
 
 # ------------------------------------------------------------------------------------------------ (e) simulated kernels
