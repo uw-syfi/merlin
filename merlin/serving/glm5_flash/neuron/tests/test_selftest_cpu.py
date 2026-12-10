@@ -294,6 +294,23 @@ def test_wrong_slot_mapping_is_caught(cases, monkeypatch, broken):
     assert any(ln.startswith("SELFTEST FAIL moe_m64_router inf") for ln in lines), lines
 
 
+def test_reference_in_another_encoding_is_a_setup_error():
+    """glm-8k1k-c128 j6: an engine whose layer-3 shard held per-channel experts was checked against a block-scaled CPU
+    reference, and every rank failed moe_m32_router at 4.2-4.8e-2 (the re-encoding's own distance, not a kernel
+    error). `device_cases` now refuses a reference shard whose encoding differs from the device shard's (`moe.is_pc`;
+    run_engine: setup error, exit 38): here the device shard is re-encoded per channel (`moe.to_pc`) and the reference
+    is the checkpoint's block-scaled shard."""
+    if not Path(MODEL_DIR, "config.json").exists():
+        pytest.skip(f"checkpoint not mounted at {MODEL_DIR}")
+    eng = CpuEngine(6)
+    L = selftest.LAYER
+    assert not moe.is_pc(eng.w[L]["ffn"])
+    selftest.device_cases(eng, 6, 32, lambda *a: None, compile_fn=lambda f: f)  # same encoding: builds its cases
+    eng.w[L]["ffn"] = moe.to_pc(eng.w[L]["ffn"])
+    with pytest.raises(ValueError, match="reference shard per-channel False .* shard per-channel True"):
+        selftest.device_cases(eng, 6, 32, lambda *a: None, compile_fn=lambda f: f)
+
+
 def test_mhc_cases_feed_hc_post_the_fp32_y(cases, monkeypatch):
     """Round 13: the mHC cases run hc_post on the production fp32 block output (the engine's fp32 reduce-scatter sum):
     the fused kernel (simulated) receives an fp32 y in every case and the cases pass."""
