@@ -2826,20 +2826,21 @@ def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
                with the rows rolled (another position) and with its batch mates replaced (row isolation)
       l64_kda  (layer 4, B 1 / 2 / 4 / 8) the Hl-2 fused KDA decode kernel in place (`kda_hl2.ip_kernel`) vs the
                compiled torch decode block from its yin (`kda_decode_vs_torch_check`, score <= 1), on the rank's TP32
-               shard; inf if a slot outside the batch changed
+               shard; inf if a slot outside the batch changed. The kernel's pool writes are hidden from torch, so a
+               read of the pools does not wait for the launch that writes them: the pools are read back only after
+               `runtime.wait` on its output (glm-8k1k-c1 j4: read first, B 8 saw unwritten conv slots on 23 / 64 ranks)
       l64_mhc  (1 row, the decode's in-kernel sums: `l64._gather`) the gather kernels at N 1 (`l64_mhc_cases`), a
                64-rank collective: every rank of the launch runs it after the same cases
     compile_fn: how a region is compiled (default `runtime.compile`; CPU tests pass the identity)."""
     import torch
 
+    from merlin.serving.glm5_flash.neuron import runtime as rt
     from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
     from merlin.serving.glm5_flash.neuron.ops import kda
     from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
     from merlin.serving.glm5_flash.neuron.ops.common import to_device
 
     if compile_fn is None:
-        from merlin.serving.glm5_flash.neuron import runtime as rt
-
         compile_fn = rt.compile
     if ck is None:
         from merlin.serving.glm5_flash.reference.weights import Checkpoint
@@ -2894,6 +2895,7 @@ def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
             x, cp, sp, sl = kda_decode_vs_torch_inputs(B, 2, L64_KDA_SLOTS, seed=600 + B, norm_w=norm_k)
             cpd, spd = cp.to(dev, copy=True), sp.to(dev, copy=True)
             part, yin = f_kda(x.to(dev), wd, cpd, spd, sl.to(dev))
+            rt.wait(part)  # the launch done before its (hidden) pool writes are read back
             cpi, spi = cpd.cpu(), spd.cpu()
             idx = sl.long()
             nk = [part.cpu(), cpi[idx], spi[idx], yin.cpu()]
@@ -2904,6 +2906,10 @@ def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
             rf = [t.cpu() for t in r]
             inproj = inproj_check(nk[3], rf[3], x, w_kda["w_in"])
             score, d = kda_decode_vs_torch_check([t.float() for t in nk[:3]], [t.float() for t in rf[:3]], inproj)
+            if not d["conv_equal"]:  # which rows, and did they keep the slot's old taps (an unwritten slot)
+                bad = [b for b in range(B) if not torch.equal(nk[1][b], rf[1][b])]
+                d["conv_rows_differ"] = bad
+                d["conv_rows_old"] = [b for b in bad if torch.equal(nk[1][b], cp[idx[b]])]
             log(f"l64_kda B {B}: {d}, slots outside the batch unchanged {untouched}")
             return score if untouched else float("inf")
         return fn

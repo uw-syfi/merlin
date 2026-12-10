@@ -6,7 +6,8 @@ of layers 3 / 4 (`L64Decode` in the fake world).
   l64_moe  1 row (3 seeds) and R 2 / 4: pass far below TOL; the rows are isolated; a kernel that drops the shared
            slice, or an R-row path that mixes rows, FAILs with the test's code (93)
   l64_kda  B 1 / 2 / 4 / 8 pass against the compiled-torch stand-in (`kda_compiled_torch.gate32`); a partial off by
-           1% FAILs (96)
+           1% FAILs (96); the pools are read back after the launch completes (`runtime.wait`; modelled: pool writes
+           that have not landed FAIL, naming the unwritten rows)
   l64_mhc  attn / ffn boundaries pass (streams bitwise hc_post on comb20's coefficients); a Sinkhorn that differs from
            the kernels' FAILs (105); comb20 is bitwise fused20's coefficients
 
@@ -122,6 +123,44 @@ def test_broken_kda_is_caught(env, monkeypatch):
     with gate32(), pytest.raises(selftest.SelfTestExit) as ex:
         _run([c for c in cases if c.name == "l64_kda_b2"])
     assert ex.value.code == selftest.exit_code("l64_kda", "fail") == 96
+
+
+def test_kda_pools_are_read_after_the_launch_completes(env, monkeypatch):
+    """The device runs a region asynchronously and the Hl-2 kernel's pool writes are hidden from torch, so a read of
+    the pools does not wait for the launch (glm-8k1k-c1 j4: read before the outputs, l64_kda_b8 saw unwritten conv
+    slots on 23 / 64 ranks). Model: a launch's pool writes land at `runtime.wait`; the case passes, and a case whose
+    pools are read before them FAILs with the unwritten rows named."""
+    from merlin.serving.glm5_flash.neuron import runtime as rt
+
+    pending = []
+
+    def deferred(f):  # the l64 KDA region's pool writes held back until its launch is waited on
+        if f is not selftest._l64_kda_region:
+            return f
+
+        def launch(x, w, conv, ssm, slots):
+            c, s = conv.clone(), ssm.clone()
+            out = f(x, w, c, s, slots)
+            pending.append(lambda: (conv.copy_(c), ssm.copy_(s)))
+            return out
+        return launch
+
+    def wait(out):
+        while pending:
+            pending.pop(0)()
+
+    logs = []
+    cases = [c for c in selftest.l64_cases(env.eng, logs.append, compile_fn=deferred, ck=env.ck)
+             if c.name == "l64_kda_b2"]
+    monkeypatch.setattr(rt, "wait", wait)
+    with gate32():
+        recs, _ = _run(cases)
+    assert recs[0]["ok"] and not pending, recs
+    monkeypatch.setattr(rt, "wait", lambda out: None)  # the writes not landed when the pools are read
+    with gate32(), pytest.raises(selftest.SelfTestExit) as ex:
+        _run(cases)
+    assert ex.value.code == selftest.exit_code("l64_kda", "fail") == 96
+    assert "'conv_rows_differ': [0, 1], 'conv_rows_old': [0, 1]" in logs[-1], logs[-1]
 
 
 @pytest.fixture
