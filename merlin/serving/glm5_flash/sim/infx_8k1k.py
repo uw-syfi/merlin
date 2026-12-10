@@ -535,7 +535,7 @@ PRESETS: dict[str, InfxSteps] = {
         name="c128_k0", source=f"{_STORE} glm-8k1k-i15-gpu j31 (607f768b)",
         prefill_ms=_pf(_PF8, 1271.3),
         iter_ms=_rows("decode", 0, 16, {7680: 34.516, 8192: 35.486, 8704: 36.567, 9216: 36.404})),
-    # C128, MTP k=1, B32, per-channel expert scales (excluded from main). The B32 rows are fitted to the run, and
+    # C128, MTP k=1, B32, per-channel expert scales (merlin main C128). The B32 rows are fitted to the run, and
     # the tail's B16 rows are the C64 k=1 block-scaled rows (j13: the scales agree at 16 rows).
     "c128_k1_channel": InfxSteps(
         name="c128_k1_channel", source=f"{_STORE} glm-8k1k-i15-gpu-mtp j21 (b023585e); B16 rows: c64_k1",
@@ -560,8 +560,8 @@ PRESETS: dict[str, InfxSteps] = {
         prefill_ms=_pf(_PF8, C1_DP32_PREFILL_MS), row_credit_ms=0.0,
         iter_ms=_rows("spec", 1, 16, C1_DP32_ITER_MS)),
 }
-# C128 on main: MTP k=1, B32, block-scaled experts. Never measured as a full run: the per-channel table plus the
-# measured block-scaled cost at 32 rows.
+# C128 with block-scaled experts (main before it served per-channel ones): MTP k=1, B32. Never measured as a full
+# run: the per-channel table plus the measured block-scaled cost at 32 rows.
 PRESETS["c128_k1_block"] = PRESETS["c128_k1_channel"].shifted(
     "spec", 1, 32, C128_BLOCK_VS_CHANNEL_MS, name="c128_k1_block",
     source="c128_k1_channel + glm-8k1k-i15-gpu-mtp j13 (69b8641e) block vs per-channel at 32 rows (+9.04 ms)")
@@ -640,8 +640,8 @@ def reproduce(run: str) -> dict[str, Any]:
 # ── Expectations for the final 8k1k measures ──────────────────────────────────────────────────────────────────────────
 # Per task: the served configuration at the expected final code and its preset. `band` is the headline range, as
 # (low, high) relative to the replay's value. It holds the run-to-run spread of the calibration runs and the jitter
-# of the routing order (about +-1%). It also holds what each prediction rests on: C128's block-scaled delta +-25%,
-# and for C1 the port's step against the campaign's (9.71-10.18 ms in-service for l64 C1 runs; 10.44 ms device).
+# of the routing order (about +-1%). It also holds what each prediction rests on: for C1 the port's step against the
+# campaign's (9.71-10.18 ms in-service for l64 C1 runs; 10.44 ms device).
 # The stop line is 0.90 x the replay's value: every calibration and held-out run is within 3.2% of its replay.
 # The bands of main's configurations (calibration-8k1k-001b / 001c) also hold:
 # - C64: the bf16-front shift, -0.5 (front kernel alone) to -1.8 ms (merlin vs campaign checks);
@@ -651,9 +651,9 @@ def reproduce(run: str) -> dict[str, Any]:
 # `glm-8k1k-c1` is main's C1, the two 32-rank replicas. `glm-8k1k-c1@l64` is the latency layout (the l64 C1 band
 # above), if its stack lands.
 EXPECTATIONS: dict[str, dict[str, Any]] = {
-    "glm-8k1k-c128": {"profile": "C128", "overrides": None, "mtp_k": 1, "preset": "c128_k1_block",
-                      "band": (-0.05, 0.05),
-                      "basis": "per-channel run j21 + block-scaled delta at 32 rows (j13); no full block k=1 run"},
+    "glm-8k1k-c128": {"profile": "C128", "overrides": None, "mtp_k": 1, "preset": "c128_k1_channel",
+                      "band": (-0.03, 0.02),
+                      "basis": "i15-gpu-mtp j21 (per-channel experts, as merlin C128 serves them); no merlin run"},
     "glm-8k1k-c64": {"profile": "C64", "overrides": None, "mtp_k": 1, "preset": "c64_k1", "band": (-0.03, 0.02),
                      "basis": "c64-mtp-r1 j2, held-out c64-mtp j5; merlin C64 check j5 warm steps match"},
     "glm-8k1k-c32": {"profile": "C32", "overrides": None, "mtp_k": 3, "preset": "c32_k3", "band": (-0.03, 0.02),
