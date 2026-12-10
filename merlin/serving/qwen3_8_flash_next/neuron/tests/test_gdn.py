@@ -87,9 +87,23 @@ def record(test, **kw):
         f.write(json.dumps(kw) + "\n")
 
 
+def _random_gdn_weights(seed=0, H=2560, hk=16, hv=48, d=128):
+    """Random weights of the real layer shapes and checkpoint dtypes (hosts without the checkpoint)."""
+    g = torch.Generator().manual_seed(seed)
+    rn = lambda *s, sc: (torch.randn(*s, generator=g) * sc).bfloat16()  # noqa: E731
+    C = (2 * hk + hv) * d
+    return {"qkv": rn(C, H, sc=H**-0.5), "z": rn(hv * d, H, sc=H**-0.5), "b": rn(hv, H, sc=H**-0.5),
+            "a": rn(hv, H, sc=H**-0.5), "conv": rn(C, 4, sc=0.3), "A_log": torch.log(torch.rand(hv, generator=g) * 15 + 1),
+            "dt_bias": torch.randn(hv, generator=g) * 0.5, "norm": (1 + 0.1 * torch.randn(d, generator=g)).bfloat16(),
+            "out": rn(H, hv * d, sc=(hv * d) ** -0.5)}
+
+
 @pytest.fixture(scope="module")
 def w_full():
-    return G.load_gdn_weights()
+    try:
+        return G.load_gdn_weights()
+    except FileNotFoundError:
+        return _random_gdn_weights()
 
 
 @pytest.fixture(scope="module")
@@ -498,3 +512,100 @@ def test_tp_decode(w_full, w32, impl, tp):
     errs = dict(rel_y=rel(y_sum, ry), rel_conv=worst["conv"], rel_ssm=worst["ssm"])
     record("tp_decode", impl=impl, B=B, tp=tp, **errs)
     assert errs["rel_y"] < TOL and errs["rel_ssm"] < TOL and errs["rel_conv"] < 1e-2
+
+
+# ------------------------------------------------------------------------------------------------ nki_fused2
+
+
+class _SimKernel:
+    """gdn_decode_fused_tkg through the NKI CPU simulator, launched like the wrap_nki kernel (``k[2](..)``)."""
+
+    def __getitem__(self, grid):
+        import ml_dtypes
+        import nki
+
+        from merlin.serving.qwen3_8_flash_next.neuron.ops.gdn_decode_nki import gdn_decode_fused_tkg
+
+        def np_(t):
+            t = t.detach().cpu().contiguous()
+            return t.float().numpy().astype(ml_dtypes.bfloat16) if t.dtype == torch.bfloat16 else t.numpy()
+
+        def call(*args):
+            outs = nki.simulate(nki.jit(gdn_decode_fused_tkg))[grid](*(np_(a) for a in args))
+            return tuple(torch.from_numpy(o.astype("float32")).to(d) for o, d in
+                         zip(outs, (torch.bfloat16, torch.bfloat16, torch.float32)))
+
+        return call
+
+
+@pytest.fixture
+def fused2_kernel(monkeypatch):
+    if ON_CPU:
+        monkeypatch.setitem(G._K2, "k", _SimKernel())
+
+
+@pytest.mark.parametrize("pad", [False, True])
+def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
+    """impl="nki_fused2" at the profile-A rank shapes (TP4: 4 K / 12 V heads, B=4 x L=2 MTP verify), every rank,
+    partial outputs summed on CPU. vs the fp32 reference AND the torch impl: outputs, both per-position states.
+    pad: the engine's padded row (slot 0, out_slots 0) and a request whose first out slot is its read slot."""
+    tp, B, L = 4, 4, 2
+    nreal = 3 if pad else B
+    conv0, ssm0 = gen_states(w32, B, seed=77)
+    x = hidden((B, L, 2560), 78)
+    ry, rc, rs = ref_decode(x[:nreal], w32, conv0[:nreal], ssm0[:nreal])
+    dims = G.gdn_dims(tp=tp)
+    nslots = 1 + B + B * L
+    slots = torch.arange(1, B + 1)
+    oslots = torch.arange(B + 1, B + 1 + B * L).reshape(B, L)
+    if pad:
+        slots[nreal], oslots[nreal] = 0, 0
+        oslots[1, 0] = slots[1]  # write position 0's state over the slot it was read from
+    sums = {i: torch.zeros(B, L, 2560) for i in ("torch", "nki_fused2")}
+    worst = {}
+    for r in range(tp):
+        c_r = G.shard_conv_channels(conv0, r, tp, dim=1)
+        s_r = ssm0[:, r * dims.hv : (r + 1) * dims.hv]
+        cp, sp = _pools(dims, nslots)
+        cp[slots[:nreal]], sp[slots[:nreal]] = c_r[:nreal], s_r[:nreal]
+        wd = dev_weights(w_full, tp, r, impls=("torch", "nki_fused2"))
+        res = {i: _decode_dev(x, wd, cp, sp, slots, oslots, dims, i) for i in sums}
+        rc_r = G.shard_conv_channels(rc.flatten(0, 1), r, tp, dim=1).reshape(nreal, L, -1, 3)
+        rs_r = rs[:, :, r * dims.hv : (r + 1) * dims.hv]
+        o_r = oslots[:nreal]
+        for i, (y, cpo, spo) in res.items():
+            sums[i] += y.float()
+            for nm, e in (("conv", rel(cpo[o_r], rc_r)), ("ssm", rel(spo[o_r], rs_r))):
+                worst[f"{i}_{nm}"] = max(worst.get(f"{i}_{nm}", 0.0), e)
+        t, f = res["torch"], res["nki_fused2"]
+        worst["vs_torch_conv_equal"] = worst.get("vs_torch_conv_equal", True) and bool(
+            torch.equal(t[1][o_r], f[1][o_r]))
+        worst["vs_torch_ssm"] = max(worst.get("vs_torch_ssm", 0.0), rel(f[2][o_r], t[2][o_r]))
+    errs = dict(rel_y_torch=rel(sums["torch"][:nreal], ry), rel_y_fused2=rel(sums["nki_fused2"][:nreal], ry),
+                rel_y_vs_torch=rel(sums["nki_fused2"][:nreal], sums["torch"][:nreal]), **worst)
+    record("decode_fused2_tp4", B=B, L=L, pad=pad, **errs)
+    assert errs["rel_y_fused2"] < TOL and errs["rel_y_fused2"] <= 1.25 * errs["rel_y_torch"] + 1e-3
+    assert errs["nki_fused2_ssm"] < TOL and errs["nki_fused2_conv"] < 1e-2 and errs["vs_torch_conv_equal"]
+    assert errs["vs_torch_ssm"] < 1e-4 and errs["rel_y_vs_torch"] < 1e-2
+
+
+def test_fused2_self_test(w_full, fused2_kernel):
+    """The engine's startup self-test of nki_fused2 (profile-A rank shard) passes, and catches a faulty kernel."""
+    dims = G.gdn_dims(tp=4)
+    wd = dev_weights(w_full, 4, 1, impls=("torch", "nki_fused2"))
+    eager = None if not ON_CPU else (lambda fn, *a: tree_cpu(fn(*a)))
+    r = G.fused2_self_test(wd, dims, dev(), run=eager)
+    assert r["conv_equal"] and r["rel_ssm"] < 1e-4
+    if ON_CPU:
+        good = G._K2["k"]
+
+        class _Bad:
+            def __getitem__(self, grid):
+                def call(*a):
+                    yh, nc, ns = good[grid](*a)
+                    return yh, nc, ns * 1.01
+                return call
+
+        G._K2["k"] = _Bad()
+        with pytest.raises(RuntimeError):
+            G.fused2_self_test(wd, dims, dev(), run=eager)

@@ -6,7 +6,14 @@ Verified lessons from the 12-round ServingStudio → VibeSys campaign on `trn2.4
    - Eliminating scatter in decode MoE affinities changed floating-point reduction order on 8 of 28 seam cases (causing Round 5 to be rejected under a strict bit-identical gate), while remaining well within BF16 operator tolerance against FP32 reference (accepted in Round 6: `893.2 → 1,057.0 tok/s`, `-6%` TPOT).
 2. **Profile A throughput variance from MTP acceptance tail:**
    - Profile A end-to-end throughput varies by ~±8% across identical runs depending on MTP draft acceptance on the final straggler requests; use per-phase latency (`TTFT`, `TPOT`) alongside matched A/B throughput to decide optimizations.
-3. **See operator-specific design notes and dead ends in:**
+3. **NKI DMA modes in the fused GDN decode kernel (`gdn_decode_nki.py`, `ops/gdn.md`):**
+   - A `vector_offset` (per-partition) gather is rejected on HWDGE (`dma_copy_indirect only supports SWDGE`), and
+     SWDGE (GpSimd descriptor generation) was the slow path: about 40 us per core of serial store issue in v1.
+     Use scalar-offset HWDGE reads per request, and `dge_mode.none` for every static transfer. Each HWDGE DMA costs
+     its issuing engine (SP / ACT) about 0.6-1 us; on ACT that blocks activations.
+   - K=1 fp32 outer-product matmuls (384 moving columns) take about 1 us each on PE. A bf16 hi/lo split with K=4
+     contraction rows does the same work in about 0.2 us (state rel 2.8e-6 vs torch).
+4. **See operator-specific design notes and dead ends in:**
    - [`neuron/ops/gdn.md`](../neuron/ops/gdn.md)
    - [`neuron/ops/moe.md`](../neuron/ops/moe.md)
    - [`neuron/ops/qsa.md`](../neuron/ops/qsa.md)
