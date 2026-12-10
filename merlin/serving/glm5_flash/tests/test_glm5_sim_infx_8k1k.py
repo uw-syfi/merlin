@@ -68,6 +68,20 @@ def test_c64_on_main_moves_every_b16_row_by_the_bf16_front():
     assert X.EXPECTATIONS["glm-8k1k-c64"]["preset"] == "c64_k1_bf16"
 
 
+def test_c16_on_main_is_the_j4_configuration():
+    # main's C16 profile serves k=3 in the 8-row bucket itself, so the expectation needs no overrides and replays
+    # campaign c16-mtp-r1 j4's configuration on that run's own table
+    p = S.PROFILES["C16"]
+    assert (p.spec_rows, p.mtp_k, p.rows_per_group) == ((8,), 3, 2)
+    e = X.EXPECTATIONS["glm-8k1k-c16"]
+    assert (e["preset"], e["overrides"], e["mtp_k"]) == ("c16_k3", None, 3)
+    j4 = X.MEASURED["glm-8k1k-c16-mtp-r1/j4"]
+    main = X.run_infx_8k1k("C16", X.PRESETS["c16_k3"], mtp_k=3)
+    j4_cfg = X.run_infx_8k1k("C16", X.PRESETS["c16_k3"], profile_overrides=j4["overrides"], mtp_k=3)
+    assert main["tput_per_chip"] == pytest.approx(j4_cfg["tput_per_chip"])
+    assert main["tput_per_chip"] == pytest.approx(j4["tput_per_chip"], rel=0.01)
+
+
 def test_c1_on_32_ranks_serves_one_request_at_a_time_on_replica_0():
     # One k=1 request in one DP group of the B16 block: the dead-row credit would price it ~3.4 ms under the
     # measured one-request iteration (30.6 ms), so the preset carries its own rows with no credit.

@@ -500,6 +500,15 @@ PK_BF16_VS_FP32_MS = -1.0
 C1_DP32_ITER_MS = {7680: 30.7, 8704: 30.8, 9216: 30.8}
 C1_DP32_PREFILL_MS = 1050.0
 
+# C16 on main (#115) serves the configuration of campaign c16-mtp-r1 j4 (5eb50b7b): MTP k=3, 2 requests x 4 verify
+# rows in the 8-row bucket, block-scaled experts, the bf16 front, chunk 8192. The two commits have the same Profile,
+# EngineConfig, warm-up shapes and wave capacity, and the same module switches on that path (dsa.PK_BF16, block scales,
+# the tkg2 KDA prefill, the ip_q quad verify chain at B 8). The expectation therefore uses that run's own table,
+# c16_k3, which replays j4 at -0.2%. The C8 table c8_k3 prices j4 at -1.7%.
+# Merlin's k=3 B8 protected checks (814d1388) show the same one-request iterations as the campaign's (p50 29.85-29.95
+# vs 29.95-30.05 ms). Their warm pipelined 8-row pairs read 0.9-1.4 ms longer (70.4-72.9 vs 69.1-70.9 ms), so the
+# band's low side holds +0.7 ms an iteration (-1.8%).
+
 PRESETS: dict[str, InfxSteps] = {
     # C64, MTP k=1, B16, block-scaled experts (merlin main C64)
     "c64_k1": InfxSteps(
@@ -513,7 +522,7 @@ PRESETS: dict[str, InfxSteps] = {
     "c8_k3": InfxSteps(
         name="c8_k3", source=f"{_STORE} glm-8k1k-c8-mtp-r1 j5 (4b2aa1c2)",
         prefill_ms=_pf(_PF8, 1263.15), iter_ms=_rows("spec", 3, 8, {7680: 33.712, 8704: 34.184, 9216: 34.202})),
-    # C16, MTP k=3, B8 (PR #115)
+    # C16, MTP k=3, B8 (PR #115; merlin main C16)
     "c16_k3": InfxSteps(
         name="c16_k3", source=f"{_STORE} glm-8k1k-c16-mtp-r1 j4 (5eb50b7b)",
         prefill_ms=_pf(_PF8, 1256.75), iter_ms=_rows("spec", 3, 8, {7680: 32.772, 8704: 33.557, 9216: 33.672})),
@@ -634,10 +643,11 @@ def reproduce(run: str) -> dict[str, Any]:
 # of the routing order (about +-1%). It also holds what each prediction rests on: C128's block-scaled delta +-25%,
 # and for C1 the port's step against the campaign's (9.71-10.18 ms in-service for l64 C1 runs; 10.44 ms device).
 # The stop line is 0.90 x the replay's value: every calibration and held-out run is within 3.2% of its replay.
-# The bands of main's configurations (calibration-8k1k-001b) also hold:
+# The bands of main's configurations (calibration-8k1k-001b / 001c) also hold:
 # - C64: the bf16-front shift, -0.5 (front kernel alone) to -1.8 ms (merlin vs campaign checks);
 # - C1 on 32 ranks: the context cost of one request, flat as measured (+0.0) up to the full B16 table's (+1.8 / +2.6
-#   ms at 8704 / 9216), and the one-group prefill, 1000-1110 ms.
+#   ms at 8704 / 9216), and the one-group prefill, 1000-1110 ms;
+# - C16: merlin's k=3 B8 warm pairs against the campaign's, up to +0.7 ms an iteration.
 # `glm-8k1k-c1` is main's C1, the two 32-rank replicas. `glm-8k1k-c1@l64` is the latency layout (the l64 C1 band
 # above), if its stack lands.
 EXPECTATIONS: dict[str, dict[str, Any]] = {
@@ -650,6 +660,8 @@ EXPECTATIONS: dict[str, dict[str, Any]] = {
                      "basis": "c32-mtp-r1 j8; merlin C32 checks j4 / j7 warm steps match"},
     "glm-8k1k-c8": {"profile": "C8", "overrides": _B8K3, "mtp_k": 3, "preset": "c8_k3", "band": (-0.03, 0.02),
                     "basis": "c8-mtp-r1 j5 (PR #115 config); cross-check C16 k=3 from the same table"},
+    "glm-8k1k-c16": {"profile": "C16", "overrides": None, "mtp_k": 3, "preset": "c16_k3", "band": (-0.03, 0.02),
+                     "basis": "c16-mtp-r1 j4 (5eb50b7b; main's C16 configuration and switches); c8_k3 prices it -1.7%"},
     "glm-8k1k-c1": {"profile": "C1", "overrides": None, "mtp_k": 1, "preset": "c1_dp32_k1", "band": (-0.045, 0.015),
                     "basis": "no run of main's 32-rank MTP C1: merlin checks' one-request k=1 B16 iterations + "
                              "one-group prefill; accounting checked on campaign C1 j2 (pre-MTP, 32 ranks)"},
