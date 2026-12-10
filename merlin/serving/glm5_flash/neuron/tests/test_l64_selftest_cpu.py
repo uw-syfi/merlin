@@ -10,6 +10,9 @@ of layers 3 / 4 (`L64Decode` in the fake world).
            that have not landed FAIL, naming the unwritten rows)
   l64_mhc  attn / ffn boundaries pass (streams bitwise hc_post on comb20's coefficients); a Sinkhorn that differs from
            the kernels' FAILs (105); comb20 is bitwise fused20's coefficients
+  l64_dsa  1 row at C 4096 / 9216, 2 and 4 rows at C 9216 (the served buckets) pass against the fp32 reference; the
+           kernel each row count runs is l64's (`l64.dsa_decode_kernel`); a front whose scores lose a pool (the 512
+           kept are not the top 512) or an attention output off by 3% FAILs (111)
 
 Needs the checkpoint (GLM_MODEL_DIR, default /model); importorskip-gated on nki and libtorch_neuronx_lite.
 
@@ -71,8 +74,9 @@ def _run(cases, **kw):
 def test_case_list(env):
     names = [c.name for c in env.cases]
     assert names == ["l64_moe_s11", "l64_moe_s12", "l64_moe_s13", "l64_moe_r2", "l64_moe_r4", "l64_kda_b1",
-                     "l64_kda_b2", "l64_kda_b4", "l64_kda_b8"]  # fake world: no in-kernel-sum mHC case
-    assert {c.test for c in env.cases} == {"l64_moe", "l64_kda"}
+                     "l64_kda_b2", "l64_kda_b4", "l64_kda_b8", "l64_dsa_b1_c4096", "l64_dsa_b1_c9216",
+                     "l64_dsa_b2_c9216", "l64_dsa_b4_c9216"]  # fake world: no in-kernel-sum mHC case
+    assert {c.test for c in env.cases} == {"l64_moe", "l64_kda", "l64_dsa"}
 
 
 def test_moe_cases_pass(env):
@@ -195,3 +199,46 @@ def test_comb20_is_fused20s_coefficients(env, N):
     _, c0 = mhc.hc_pre_norm20_fused(s, w["attn"], w["in_norm"])
     _, z = ML.pre_norm_z(s, w["attn"], w["in_norm"])
     assert torch.equal(ML.comb20(z).view(torch.int32), c0.contiguous().view(torch.int32))
+
+
+def test_dsa_cases_pass(env, monkeypatch):
+    """l64_dsa on rank 0's TP32 shard (Hl 2) under the NKI simulator: every served shape within TOL (dsa_b8's rule),
+    each running the kernel l64 serves its row count with (1 row: the default; R > 1: the iso kernel)."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    used = []
+    real = L.dsa_decode_kernel
+    monkeypatch.setattr(L, "dsa_decode_kernel", lambda B: used.append((B, real(B))) or real(B))
+    cases = [c for c in env.cases if c.test == "l64_dsa"]
+    recs, _ = _run(cases)
+    assert all(r["ok"] for r in recs) and max(r["rel_err"] for r in recs) <= 1e-2, recs
+    assert {B for B, _ in used} == {1, 2, 4} and all((k is None) == (B == 1) for B, k in used), used
+    assert all(k is dsa.decode_iso_kernel() for B, k in used if B > 1)
+    assert sum(ln.startswith("l64_dsa B 1 C 4096 positions [2930]: selected pools [512]") for ln in env.logs) == 1
+
+
+@pytest.mark.parametrize("fault", ["lost_pool", "y_off"])
+def test_broken_dsa_is_caught(env, monkeypatch, fault):
+    """A front whose selection is not the top 512 of its scores (the best visible pool dropped for the 513th), or an
+    attention output 3% off, FAILs l64_dsa with its code."""
+    real = selftest._l64_dsa_region
+
+    def broken(x, w, lat, ik, ig, pk, slots, start, n_valid, C):
+        y, sc, sel = real(x, w, lat, ik, ig, pk, slots, start, n_valid, C)
+        if fault == "y_off":
+            return y * 1.03, sc, sel
+        sel = sel.clone()
+        for b in range(sel.shape[0]):
+            s = sc[b].view(-1).float().masked_fill(sel[b].view(-1) == 0, float("-inf"))
+            out = sc[b].view(-1).float().masked_fill(sel[b].view(-1) > 0, float("-inf"))
+            if bool((sel[b] > 0).sum() == 512):
+                sel[b].view(-1)[int(s.argmax())] = 0
+                sel[b].view(-1)[int(out.argmax())] = 1
+        return y, sc, sel
+
+    monkeypatch.setattr(selftest, "_l64_dsa_region", broken)
+    cases = [c for c in selftest.l64_cases(env.eng, lambda *a: None, compile_fn=IDENT, ck=env.ck)
+             if c.name == "l64_dsa_b1_c4096"]
+    with pytest.raises(selftest.SelfTestExit) as ex:
+        _run(cases)
+    assert ex.value.code == selftest.exit_code("l64_dsa", "fail") == 111

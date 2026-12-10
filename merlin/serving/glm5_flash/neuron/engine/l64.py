@@ -191,14 +191,21 @@ def _kda(streams, w, conv, ssm, slots, mix, eps, tpm=None, hcf=None):
     return _site_sum(kda.sum_parts(parts), TP, tpm), cf  # CONTRACT (in place): nothing below reads conv / ssm
 
 
+def dsa_decode_kernel(B: int):
+    """The DSA decode attention kernel of a B-row latency step (`dsa_forward(decode_kernel=)`; the startup self-test
+    l64_dsa runs the same): R > 1, the row-position-independent kernel (each row as if decoded alone); 1 row, None."""
+    from ..ops import dsa
+
+    return dsa.decode_iso_kernel() if B > 1 else None
+
+
 def _dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, Cb, mix, eps, tpm=None, hcf=None):
     from ..ops import dsa
 
     h, cf = hcf if hcf is not None else _hc_pre(streams, w["hc"]["attn"], w["hc"]["in_norm"], mix, eps)
     B = h.shape[0]
-    kern = dsa.decode_iso_kernel() if B > 1 else None  # R > 1: each row as if decoded alone
     part = dsa.dsa_forward(h.view(B, 1, -1), w["attn"], lat, ik, ig, slots, start, n_valid, Cb, pk=pk,
-                           decode_kernel=kern)
+                           decode_kernel=dsa_decode_kernel(B))
     return _site_sum(part.reshape(B, -1), TP, tpm), cf
 
 

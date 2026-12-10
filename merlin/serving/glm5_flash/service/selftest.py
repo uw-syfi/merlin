@@ -254,8 +254,8 @@ Exit codes (the rank exits with the code; the frontend exits with the same one, 
   81-83, determinism_reuse 84-86, dsa_t512_union 87-89 (glm-agentx-uc-c32 plan 1), mhc_prefill_vs_torch 90-92,
   the latency layout's l64_moe, l64_kda, l64_rows, l64_ar, l64_mhc 93-107 (`L64_TESTS`), dsa_union_t 108-110
   (glm-agentx-uc-c32 integration plan 7: the TP-split row-packed union route of the served T >= 1024 chunks,
-  `UNION_T_TESTS`), head_world 120-122 (glm-8k1k-c1 plan 5: the solo form's world-sharded heads against the TP
-  heads, `HEAD_WORLD_TESTS`).
+  `UNION_T_TESTS`), the latency layout's l64_dsa 111-113 (`L64_DSA_TESTS`, glm-8k1k-c1 j5), head_world 120-122
+  (glm-8k1k-c1 plan 5: the solo form's world-sharded heads against the TP heads, `HEAD_WORLD_TESTS`).
 The watchdog (TIMEOUT_S per test, sized for a cold compile of the test's region with every rank waiting on the shared
 compile cache; kda_vs_torch compiles one new region, the torch block, and reuses kda_prefill's; kda_decode_vs_torch
 compiles four small decode regions (NKI and torch at B 8 and 16), well inside 900 s: round 10's cold T 2048 torch
@@ -439,6 +439,11 @@ UNION_T_PAD = 14  # padding rows of the case's chunk (n_valid = T - 14: the last
 #                              the multi-row decode's row isolation
 L64_TESTS = ("l64_moe", "l64_kda", "l64_rows", "l64_ar", "l64_mhc")
 L64_CODE_BASE = 93  # 93-107
+#   l64_dsa                    device case after l64_kda (glm-8k1k-c1 j5): the latency DSA decode (1, 2 and 4 rows) on
+#                              the rank's TP32 shard (Hl 2), which the engine's dsa_b8 / dsa_b16 (TP8, Hl 8) do not run;
+#                              codes 111-113, after dsa_union_t's 108-110
+L64_DSA_TESTS = ("l64_dsa",)
+L64_DSA_CODE_BASE = 111  # 111-113
 ALL_TESTS = TESTS + KDA_TESTS + DSA_FRONT_TESTS + MHC_NORM_TESTS + MOE_PREFILL_TESTS + DSA_PREFILL_TESTS  # every
 #   device test before warm-up, in run order, but PAIR_TESTS (device only: `device_cases` appends them last)
 DSA_FRONT_CASES = {  # case -> (rows B, kind): see `dsa_front_inputs`
@@ -516,6 +521,8 @@ def exit_code(test: str, kind: str) -> int:
         return UNION_T_CODE_BASE + len(KINDS) * UNION_T_TESTS.index(test) + KINDS.index(kind)
     if test in L64_TESTS:
         return L64_CODE_BASE + len(KINDS) * L64_TESTS.index(test) + KINDS.index(kind)
+    if test in L64_DSA_TESTS:
+        return L64_DSA_CODE_BASE + len(KINDS) * L64_DSA_TESTS.index(test) + KINDS.index(kind)
     if test in REUSE_TESTS:
         return REUSE_CODE_BASE + len(KINDS) * REUSE_TESTS.index(test) + KINDS.index(kind)
     if test in ARENA_TESTS:
@@ -593,6 +600,9 @@ def describe(code: int) -> str | None:
     k = code - L64_CODE_BASE
     if 0 <= k < len(L64_TESTS) * len(KINDS):
         return f"selftest {L64_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - L64_DSA_CODE_BASE
+    if 0 <= k < len(L64_DSA_TESTS) * len(KINDS):
+        return f"selftest {L64_DSA_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
     return None
 
 
@@ -3340,6 +3350,18 @@ L64_ROWS_CASES = (2, 4)  # the multi-row latency decode's row buckets (C2 / C4; 
 L64_MOE_SEEDS = (11, 12, 13)
 L64_KDA_ROWS = (1, 2, 4, 8)
 L64_KDA_SLOTS = 17
+# l64_dsa: rows -> the steps of its case, each the positions of the step's rows (None: a padded row, slot 0, n_valid
+# 0), grouped into one case per served shape (rows, the bucket `L64Decode.bucket` serves the step's last position at).
+# One row at C 4096: C1's first decode after a 2930-token prefill (732 visible pools, the top 512: glm-8k1k-c1 j5's
+# isolation prompts) and the pool it completes, exactly 512 / 513 visible pools, the bucket's last position; at C 9216
+# (cmax): the first decode after a pool-aligned 8192-token chunk and mid-pool, a long row, the last position. 2 and 4
+# rows (C2 / C4; every l64 profile runs them, as l64_moe's R cases) at C 9216: rows at every pool phase, 512 visible
+# pools, the first pool, a padded row.
+L64_DSA_STEPS = {
+    1: [[2930], [2931], [2048], [2051], [4095], [8192], [8195], [8999], [9215]],
+    2: [[2930, 9215], [8194, 2047]],
+    4: [[2930, 2931, 6146, 9215], [3, 4099, 8193, None]],
+}
 
 
 def l64_slice_fp32(ck, layer: int, e, rank: int):
@@ -3398,6 +3420,46 @@ def _l64_kda_region(x, w, conv_pool, ssm_pool, slots):
     return kda.sum_parts(parts).contiguous(), torch.cat([yq, yinx], dim=1).contiguous()
 
 
+def l64_dsa_inputs(pos: list, S: int, cmax: int, seed: int, ape, pk_dtype=None):
+    """Host inputs of an l64_dsa step (the contract of `dsa_case_inputs`): row i at position pos[i] in slot i + 1 (None:
+    a padded row, slot 0 at position 0, n_valid 0), random bf16 caches lat / ik / ig [S, cmax, .] (stale data past each
+    row's position), the pooled-key cache (pk_dtype, default the served `dsa.pk_dtype()`) holding pool_keys of every
+    complete pool before the step and garbage elsewhere (the open pool included)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    g = torch.Generator().manual_seed(seed)
+    c = dsa.new_cache(S, cmax, pooled=True)
+    for k in ("lat", "ik", "ig"):
+        c[k] = (torch.randn(c[k].shape, generator=g) * (2.0 if k == "ig" else 1.0)).to(torch.bfloat16)
+    c["pk"] = (torch.randn(S, cmax // dsa.KPOOL, dsa.IDX_DIM, generator=g) * 50.0).to(pk_dtype or dsa.pk_dtype())
+    slots, start, nval = [], [], []
+    for i, p in enumerate(pos):
+        s = 0 if p is None else i + 1
+        slots.append(s)
+        start.append(p or 0)
+        nval.append(int(p is not None))
+        nc = (p or 0) // dsa.KPOOL
+        if nc:
+            c["pk"][s, :nc] = dsa.pool_keys(c["ik"][s:s + 1, :nc * 4], c["ig"][s:s + 1, :nc * 4], ape)[0]
+    B = len(pos)
+    x = _normed_rows(B, dsa.HIDDEN, seed + 1).view(B, 1, dsa.HIDDEN)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    return x, c, i32(slots), i32(start), i32(nval)
+
+
+def _l64_dsa_region(x, w, lat, ik, ig, pk, slots, start, n_valid, C):
+    """The latency layout's DSA decode attention as `l64._dsa` runs it (`dsa_forward` with the pooled-key cache and the
+    attention kernel `l64.dsa_decode_kernel` picks for the row count) + dsa_b8's debug outputs (scores, pool selection)."""
+    from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    out = dsa.dsa_forward(x, w, lat, ik, ig, slots, start, n_valid, C, debug=True, pk=pk,
+                          decode_kernel=L64M.dsa_decode_kernel(x.shape[0]))
+    return out["y"].contiguous(), out["scores"].contiguous(), out["poolsel"].to(x.dtype).contiguous()
+
+
 def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
     """The latency layout's kernels on this rank's latency shard (`eng.l64`), CPU references from the checkpoint:
       l64_moe  (layer 3) 1 row, 3 seeds: the router fused into the packed k-64 slice kernel vs the fp32 reference of the
@@ -3409,6 +3471,11 @@ def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
                shard; inf if a slot outside the batch changed. The kernel's pool writes are hidden from torch, so a
                read of the pools does not wait for the launch that writes them: the pools are read back only after
                `runtime.wait` on its output (glm-8k1k-c1 j4: read first, B 8 saw unwritten conv slots on 23 / 64 ranks)
+      l64_dsa  (layer 3, 1 / 2 / 4 rows: `L64_DSA_STEPS`, one case per served shape) the latency DSA decode attention
+               (`_l64_dsa_region`: the served pooled-key cache dtype, the NKI front it selects and the kernel l64
+               serves the row count with) on the rank's TP32 shard (Hl 2) vs the fp32 reference
+               (`dsa_check`, as dsa_b8: the selection the exact top 512 of the device's scores; scores and y rel
+               err); the engine's dsa_b8 / dsa_b16 run the TP8 shard (Hl 8) at 8 / 16 rows only (glm-8k1k-c1 j5)
       l64_mhc  (1 row, the decode's in-kernel sums: `l64._gather`) the gather kernels at N 1 (`l64_mhc_cases`), a
                64-rank collective: every rank of the launch runs it after the same cases
     compile_fn: how a region is compiled (default `runtime.compile`; CPU tests pass the identity)."""
@@ -3416,7 +3483,7 @@ def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
 
     from merlin.serving.glm5_flash.neuron import runtime as rt
     from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
-    from merlin.serving.glm5_flash.neuron.ops import kda
+    from merlin.serving.glm5_flash.neuron.ops import dsa, kda
     from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
     from merlin.serving.glm5_flash.neuron.ops.common import to_device
 
@@ -3495,6 +3562,38 @@ def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
         return fn
 
     cases += [Case(f"l64_kda_b{B}", "l64_kda", kda_case(B)) for B in L64_KDA_ROWS]
+
+    w_dsa = dsa.shard_dsa(ck, LAYER, rank % L64M.TP, L64M.TP)  # CPU copy of exactly this rank's latency shard
+    wd_dsa = L64.w[LAYER]["attn"]
+    f_dsa = {}
+
+    def dsa_case(B, C, steps):
+        def fn():
+            if (B, C) not in f_dsa:
+                f_dsa[B, C] = compile_fn(functools.partial(_l64_dsa_region, C=C))
+            worst = 0.0
+            for i, pos in enumerate(steps):
+                x, c, sl, st, nv = l64_dsa_inputs(pos, max(L64.S, B + 1), L64.cmax, 7000 + 97 * B + 13 * i,
+                                                  w_dsa["idx_ape"])
+                cd = {k: v.to(dev) for k, v in c.items()}
+                y, sc, sel = f_dsa[B, C](x.to(dev), wd_dsa, cd["lat"], cd["ik"], cd["ig"], cd["pk"], sl.to(dev),
+                                         st.to(dev), nv.to(dev))
+                y, sc, sel = y.cpu().float(), sc.cpu().float(), sel.cpu().float()
+                del cd
+                err = dsa_check(x, c, sl, st, nv, C, y, sc, sel, w_dsa)
+                log(f"l64_dsa B {B} C {C} positions {pos}: selected pools {sel.view(B, -1).sum(1).int().tolist()}, "
+                    f"{err:.3e}")
+                worst = max(worst, err)
+            return worst
+        return fn
+
+    shapes = {}  # (rows, bucket) -> steps
+    for B, steps in L64_DSA_STEPS.items():
+        for pos in steps:
+            last = max(p for p in pos if p is not None)
+            if last < L64.cmax:
+                shapes.setdefault((B, L64.bucket(last)), []).append(pos)
+    cases += [Case(f"l64_dsa_b{B}_c{C}", "l64_dsa", dsa_case(B, C, st)) for (B, C), st in shapes.items()]
     if L64M.gather_on() and eng.ecfg.l64_rows == 1:  # the R > 1 decode runs the fused20 kernels (mhc_norm_vs_torch)
         cases += l64_mhc_cases(L64.w[LAYER]["hc"], log, compile_fn=compile_fn, rank=rank)
     return cases
