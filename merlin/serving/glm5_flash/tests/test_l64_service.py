@@ -58,6 +58,25 @@ def test_engine_config(monkeypatch, name, rows, slots):
     assert (st.decode_layout, st.halves, st.slots, st.pgroups) == ("dp", 1, S.SLOTS, st.dp)
 
 
+def test_dsa_prefill_selftest_runs_the_served_chunk(monkeypatch):
+    """The DSA prefill self-test cases are the served prefill steps' largest shapes (`selftest.dsa_prefill_cases`):
+    T 8192 (the "dp" profiles) keeps its cases; the l64 profiles' 4096-row chunk runs its own (start 4096 at C 8192,
+    the padded tail at C = cmax), every case a shape the scheduler launches (warm_shapes)."""
+    from merlin.serving.glm5_flash.service import selftest
+
+    monkeypatch.delenv("GLM_MTP", raising=False)
+    e = S.engine_config(prof=S.PROFILES["C8"])
+    assert selftest.dsa_prefill_cases(e) == selftest.DSA_PREFILL_CASES
+    for name in L64:
+        e = S.engine_config(prof=S.PROFILES[name])
+        cases = selftest.dsa_prefill_cases(e)
+        assert cases == {"dsa_prefill_c8192": (8192, 4096, 4096), "dsa_prefill_c9216_pad": (9216, 8192, 1000)}
+        for C, start, nv in cases.values():
+            shape = ("prefill",) + e.prefill_shape([(start, nv)])
+            assert shape == ("prefill", 4096, C) and shape in S.warm_shapes(e)
+        assert e.dp * max(e.prefill_buckets) == selftest.MOE_PREFILL_M["moe_prefill_m16384"]  # the served MoE M
+
+
 def test_dp_profiles_keep_their_engine_config(monkeypatch):
     for name, p in S.PROFILES.items():
         if name in L64:
