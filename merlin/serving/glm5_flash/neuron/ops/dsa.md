@@ -1599,3 +1599,59 @@ Not measured / limits:
 - On main (the port): no device run yet. The startup self-tests `dsa_t512_union` (T 512 at 262,144 flat and 1,048,576
   segmented) and `dsa_union_t` (T 2048 x 196,608, T 1024 x 262,144, row_tp 8) run every served variant of the three
   levers against the CPU fp32 reference.
+
+## Issue 127: CP select at B 32 / cp 16 and Hl 4 smoke tests (issue 19 option A, TP16 x DP2)
+
+Option A serves 32 verify rows per DP group (8 requests x 4 rows, MTP k = 3) on a CP-16 arena. The select kernels
+capped B at 16 (`BMAX = 8` rows per program), so `cp_select_uses_kernel(32, Pl, 16)` was False and cp_decode ran the
+torch selection. Two routes, both opt-in (`GLM_DSA_CP_SELECT_B32`, default "0": B > 16 keeps the torch path; B <= 16
+routes exactly as before, odd B > 8 included):
+- "kernel": `dsa_cp_select_nki.BMAX` = 16 rows per program, one launch. The local kernel holds rows x Pl / 128 <=
+  `LOCAL_ELEMS` = 2048 (the SBUF of the proven 8-row 1M bucket at cp 8), i.e. Pl <= 16384: every cp 16 bucket up to
+  1M. The merge kernel needs no bound (NT = 4 cp = 64).
+- "split": `dsa._CpSelectRows` wraps each kernel caller and runs B > 16 as 16-row launches (rows sliced by base_r's
+  length; the merge's flat all-gather by its row axis), any Pl.
+
+The C 32k bucket at cp 16 is Pl = 512 (every visible pool kept): the kernels need Pl > 512, so it stays on the torch
+path at both TP8 (C 16k) and TP16. Parity (`tests/test_tp16_kernels.py`, simulator, both routes): B 32, cp 16, Pl
+1024 / 4096 / 8192 / 16384, random / few-level exact ties / +-0.0 scores, rows on all 16 ranks with 0 / 1 / 511 / 512 /
+513 / all visible pools: the local select (sel + pick mask) and the merge (keep + keep_all) bitwise their torch
+contracts, the merge's composition equal to `select_pools` of the whole row.
+
+Device (one LNC2 core, neuron-bench with real inputs, p50 us of 100, two rounds identical; every output bitwise the
+torch reference). Per layer at the same context C, TP8 = B 16 at cp 8, TP16 = B 32 at cp 16 (Pl halves, rows double):
+
+| C | TP8 local (Pl) | TP16 local "kernel" (Pl) | "split" (2 x B 16) | TP8 merge | TP16 merge kernel / split | local + merge TP16 / TP8 |
+|---|---|---|---|---|---|---|
+| 64k | 88 (2048) | 111 (1024) | 160 | 145 | 381 / 468 | 492 / 233 = 2.11x |
+| 128k | 103 (4096) | 126 (2048) | 176 | 145 | 381 / 468 | 507 / 248 = 2.04x |
+| 512k | 187 (16384) | 209 (8192) | 266 | 145 | 381 / 468 | 590 / 332 = 1.78x |
+| 1M | 279 (32768) | 300 (16384) | 374 | 145 | 381 / 468 | 681 / 424 = 1.61x |
+
+- "kernel" beats "split" everywhere (split = 2 launches of the fixed per-launch cost; host launch overhead not
+  counted): the route to use for option A. Split is a dead end except as cp 8's B 32 route at Pl 32768.
+- The merge dominates at cp 16: 4 cp = 64 candidates per partition and twice the rows make it 2.6x TP8's. It is the
+  first thing to optimize if option A ships (its 20-bit index search runs 7 passes over [128, Bp, 7, NT]).
+- The CP decode attention (`dsa_decode_tkg_lse`, 64 heads = cp x Hl at both layouts, CP_DECODE_ROWS = 4 rows per call):
+  66 us per call, so 264 us per layer at TP8 B 16 and 528 at TP16 B 32 (the same NEFF; inherent to 2x rows).
+- Not measured: the torch selection that TP16 runs today at B 32 (the baseline the kernels replace), host launch costs.
+
+Hl 4 smoke tests (simulator): `dsa_decode_tkg_lse` on a rank's own 4 heads at B 32 (o within 5e-3, log-sum-exp within
+1e-4 of the fp32 token-set reference) and the row-packed union prefill kernel `dsa_prefill_attn_union_t` at Hl 4 (bit
+for bit the union kernel, within 4e-3 of fp32), T 256 / 512. The fused long front does not depend on Hl (32 indexer
+heads); at TP16 its row counts per rank halve: nr 256 / 128 at T 4096 / 2048 keep the row-packed output
+(`front_long_t_ok`), nr 64 (T 1024) does not (whole 128-row blocks needed) and uses the pool-packed front.
+
+Projection (`sim.replay`, AGENTX_UC_C32, agentx-sticky, seed 42). The cost model prices an option A verify step as
+TP8's same per-rank shape x the j41 whole-step ratio (1.111 / 1.154 / 1.105 at 32k / 131k / 393k). Treating the
+measured kernels as having run at that average ratio in j41 and replacing them by their measured ratios (34 KDA layers
+at 186 -> 234 us; 11 DSA layers' local + merge select at the nearest measured C) gives 1.170 / 1.204 / 1.153:
+
+| verify ratios | tok/s/chip | vs TP8 x DP4 (2698.3) | mean decode step | TPOT p50 |
+|---|---|---|---|---|
+| j41 (`--compare-option-a`) | 3129.1 | +16.0% | 75.5 ms | 97.5 ms |
+| j41 + issue 127 kernels | 3094.2 | +14.7% | 78.7 ms | 99.1 ms |
+
+Option A stays at +14.7%: its gain is prefill packing (TTFT p50 -37.5%); the slower verify step (mean decode step
++15.9% over TP8's instead of +11.2%) costs 1.3 points. The adjustment is first order (which KDA / select paths j41 ran
+at TP16 is not recorded).

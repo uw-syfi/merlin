@@ -1269,3 +1269,49 @@ mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster a
   B 8 decode (expected about -0.25 ms: 34 x (2.6 kernel + 4.7 clamp) us), the solo uc-c1 verify (clamp + the B 4
   quad: about 34 x (4.7 + 12) us = -0.57 ms) and the 8k1k prefill step (the KDA kernel ~12 % faster than tkg2: 34 x
   (5479 - 4786) us = -23.6 ms per 8192-row step, if the step runs the kernel at T 8192 per layer).
+
+## Issue 127: TP16 (Hl 4, Hp 2) fused decode and prefill (issue 19 option A, TP16 x DP2)
+
+At TP16 each rank holds Hl = 64 / 16 = 4 heads, Hp = 2 per LNC2 program. Stage B (`ip`, `ip_q`, `ip_n`, the pair /
+quad chains) failed to trace at Hp 2 for two reasons, both fixed with the Hp 4 (TP8) code unchanged:
+- `recurrence_b`'s o selector SELD was allocated on PMAX = 128 partitions, but o_acc's matmul contracts it against
+  URB's NC = 32 Hp = 64 rows (`nc_matmul contraction dimension mismatch: 128 != 64`). SELD is now [NC, GR, NC], built
+  from eye128[0:NC, 0:NC] and SELO[0:NC] (at Hp 4 NC = 128: the same tile and instructions).
+- plan 7 C's exact ACT copies into the gate's sigmoid output gs [128, Hp, B] indexed gs[:, half, 0], one per conv
+  half: 4 halves at B 32 but only 2 head slots at Hp 2. Now gs[:, half % Hp, half // Hp] (unchanged for half < Hp).
+- TP8 stays bitwise: every Hl 8 decode kernel (copy path, ip, ip_q, ip_n, pair, quad; B 8 / 16 / 32, synthetic shard)
+  gives outputs and pools bit for bit origin/main's in the simulator.
+- `kda_prefill_tkg2` needed no change at Hl 4: T 1024 / 2048 / 4096 (one 4096-row token block, BLOCK_HT / Hl) within
+  1.1-1.3e-4 (partial) and 2.4-5.1e-7 (state) of the compiled-torch stand-in, conv bitwise (Hl 8 control: 1.4e-4 /
+  2.9e-7).
+
+Simulator parity (`tests/test_tp16_kernels.py`, synthetic Hl 4 shards, B 8 / 16 / 32): the copy path within the fused
+suite's `tight` bound of the compiled-torch stand-in; stage A bitwise the copy path; ip_q and GR32 within
+DECODE_IN_PLACE_TOL of stage A over two chained steps (bitwise in the simulator); the quad chain (MTP k = 3 verify, ip_q
+and GR32) within 1e-5 of four sequential ip_q steps with the conv snapshots bitwise; resident SBUF = `sbuf_plan(Hl=4,
+gr=)`. Real Hl 4 shards are not checked (no checkpoint on this host).
+
+**GR32 packing study** (`kda_decode_fused_tkg_ip_q_gr32`, `_ip_q_quad_gr32`: `_fused_decode(gr=GR32)`, Hp <= 2 only).
+At Hp 2, stage B's 16-row groups use 64 of the 128 partitions (two groups at B 32). GR32 gives each head a 64-partition
+block (u rows 64 h + j, o rows 64 h + 32 + j), so one 32-row group fills NC = 128: half the group prep / o_out
+transposes, the same per-row matmuls (their cost is the moving side's 256 columns, not the partitions). Bitwise ip_q in
+the simulator and on device (the same output sha after 110 chained steps).
+
+Device (one LNC2 core, neuron-bench with real inputs, synthetic shard, p50 us of 100 after 10 warm-up, two interleaved
+rounds within 1 us; one step against the simulator: partial rel 2.3-7.1e-5, yinx bitwise, yq 5 / 49,152 elements 1
+bf16 ulp apart, the same as the Hl 8 control's 6):
+
+| kernel | TP8 (Hl 8) | TP16 (Hl 4), GR 16 | TP16, GR32 |
+|---|---|---|---|
+| ip_q B 8 | 127 | 98 | - |
+| ip_q B 16 | 155 | 131 | - |
+| ip_q B 32 | - | 237 | 227 (-4.2%) |
+| quad verify: TP8 B 16 / TP16 B 32 | 186 | 234 (1.26x) | 231 (1.24x) |
+
+- At the same B a TP16 rank is faster (8 instead of 14 in-projection tiles, 2 o_proj^T heads), but option A doubles the
+  rows per group, and the verify kernel at TP16 B 32 is 1.26x TP8's B 16 (above the 1.10x bar): the recurrence is
+  serial over rows (one S-moving matmul, outer product, update and store per row) and does not shrink with the heads.
+- GR32 does not pay on the served path: -1.3% on the quad verify kernel (3 us x 34 layers = 0.1 ms of a ~70 ms verify
+  step); -4.2% on plain B 32 decode, which MTP k = 3 does not serve. Kept as probe arms only (KNOWN_DEAD_ENDS).
+- Not measured: real shards; the engine's decode / verify region at TP16 (needs 16 ranks); the pair kernel at Hl 4
+  (covered only through the shared stage B code).

@@ -2154,7 +2154,50 @@ def _make_cp_select_kernels():
     return wrap_nki(nki.jit(K.cp_local_select_tkg)), wrap_nki(nki.jit(K.cp_merge_select_tkg))
 
 
+# issue 127 (issue 19 option A, TP16 x DP2): the select kernels at B in (CP_SELECT_MAX_ROWS, CP_SELECT_B32_ROWS]
+# (the 32-row MTP verify bucket per group at cp 16). GLM_DSA_CP_SELECT_B32: "0" (default: such B run the torch
+# functions, as before), "kernel" (one launch of up to `dsa_cp_select_nki.BMAX` = 16 rows per program; the local kernel
+# holds rows x Pl / 128 <= LOCAL_ELEMS, i.e. Pl <= 16384: the 1M bucket at cp 16), "split" (`_CpSelectRows`: row chunks
+# of CP_SELECT_MAX_ROWS, one launch each, any Pl). Every route is the same exact selection (dsa.md "Issue 127").
+CP_SELECT_B32 = os.environ.get("GLM_DSA_CP_SELECT_B32", "0")
+CP_SELECT_B32_ROWS = 32
+
+
+class _CpSelectRows:
+    """Issue 127: a select kernel caller (`wrap_nki`, indexed by grid) that runs B > `CP_SELECT_MAX_ROWS` rows as row
+    chunks of CP_SELECT_MAX_ROWS (each its own launch) when CP_SELECT_B32 == "split", the outputs concatenated by row.
+    The rows are args[1]'s (base_r for the local / merge kernels); an argument with that many rows is sliced by row, the
+    merge's flat all-gather [cp * B * 2 * 512] by its row axis; any other argument is passed whole."""
+
+    def __init__(self, k):
+        self.k = k
+
+    def __getitem__(self, grid):
+        return lambda *args, **kw: self._call(grid, args, kw)
+
+    def _call(self, grid, args, kw):
+        B = args[1].shape[0]
+        R = CP_SELECT_MAX_ROWS
+        if CP_SELECT_B32 != "split" or B <= R:
+            return self.k[grid](*args, **kw)
+        outs = []
+        for i in range(0, B, R):
+            j = min(B, i + R)
+            sub = []
+            for a in args:
+                if a.dim() >= 1 and a.shape[0] == B:
+                    a = a[i:j]
+                elif a.dim() == 1 and a.numel() % (B * 2 * TOPK_POOLS) == 0:  # the merge's all-gather
+                    a = a.view(-1, B, 2 * TOPK_POOLS)[:, i:j].reshape(-1)
+                sub.append(a.contiguous())
+            outs.append(self.k[2 if (j - i) % 2 == 0 else 1](*sub, **kw))
+        if isinstance(outs[0], tuple):
+            return tuple(torch.cat(o) for o in zip(*outs))
+        return torch.cat(outs)
+
+
 _CP_SELECT = _make_cp_select_kernels()
+_CP_SELECT = None if _CP_SELECT is None else tuple(_CpSelectRows(k) for k in _CP_SELECT)  # issue 127
 
 
 def use_cp_select(fns):
@@ -2167,7 +2210,11 @@ def use_cp_select(fns):
 
 def cp_select_uses_kernel(B: int, Pl: int, cp: int, select: str | None = None) -> bool:
     """Static: does `cp_decode` at B rows, Pl local pools and stripe width cp run the select kernels? select: the
-    route ("nki" | "torch"; None: CP_SELECT)."""
+    route ("nki" | "torch"; None: CP_SELECT). Issue 127: even B in (16, 32] with CP_SELECT_B32 ("kernel": Pl <= 16384)."""
+    if B > CP_SELECT_MAX_ROWS:  # issue 127
+        return ((CP_SELECT if select is None else select) == "nki" and B <= CP_SELECT_B32_ROWS and B % 2 == 0
+                and (CP_SELECT_B32 == "split" or (CP_SELECT_B32 == "kernel" and Pl <= CP_SELECT_MAX_POOLS // 2))
+                and cp_select_uses_kernel(CP_SELECT_MAX_ROWS, Pl, cp, select))
     return ((CP_SELECT if select is None else select) == "nki" and cp > 1 and cp & (cp - 1) == 0
             and TOPK_POOLS < Pl <= CP_SELECT_MAX_POOLS and Pl % TOPK_POOLS == 0
             and 0 < B <= CP_SELECT_MAX_ROWS and (B % 2 == 0 or B <= CP_SELECT_MAX_ROWS // 2))

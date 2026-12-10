@@ -59,7 +59,8 @@ from .dsa_front_nki import INF, PMAX, TOPK, _split3, radix_bits, radix_passes
 CP_BIG = float(1 << 24)  # an invalid candidate's global index (`dsa._CP_BIG`; above every pool index, exact)
 
 NT_MAX = 256  # local pools per partition: Pl <= 32768 (the 1,048,576 bucket at cp 8, 524,288 at cp 16)
-BMAX = 8  # rows per program
+BMAX = 16  # rows per program (issue 127: 16, B <= 32 per call, the cp 16 verify bucket; was 8)
+LOCAL_ELEMS = 8 * NT_MAX  # local select: rows per program x NT <= 2048 (the 8-row 1M bucket's SBUF at cp 8)
 
 IDX_BITS = 20  # global pool indices < 2^20 (`dsa.cp_merge_select`: contexts up to 4M tokens; 2^24 = no candidate)
 IDX_RADIX = 3  # index bits per tie pass in the merge
@@ -381,6 +382,8 @@ def _local(sc, base_r, start, cp, debug, cand, qk):
     kernel_assert(Pl % TOPK == 0 and TOPK < Pl <= PMAX * NT_MAX,
                   f"cp_local_select_tkg needs Pl a multiple of {TOPK} in ({TOPK}, {PMAX * NT_MAX}], got {Pl}")
     kernel_assert(cp > 1 and cp & (cp - 1) == 0, f"cp must be a power of two > 1, got {cp}")
+    kernel_assert(Bp * (Pl // PMAX) <= LOCAL_ELEMS,  # issue 127: 16 rows per program up to Pl 16384 (1M at cp 16)
+                  f"cp_local_select_tkg holds {Bp} rows x {Pl // PMAX} pools per partition, at most {LOCAL_ELEMS}")
     b0 = pid * Bp
     NT = Pl // PMAX
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
