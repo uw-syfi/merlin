@@ -1327,88 +1327,55 @@ the kernels registered after it.
 **Dropped.** The source-replacement module and its K0 base, and the `l64.DSA_ISO` switch. It was served True: the
 l64 engine uses this kernel at R > 1, and the production kernel at R 1, where the row is always at index 0.
 
-## CP decode site fusion (issue #21 item 2, opt-in `GLM_DSA_CP_FUSE=1` / `2`)
+## CP decode site fusion (issue #21 item 2, `Profile.dsa_cp_fuse`)
 
-The AgentX C1 solo verify step runs 14 CP-8 DSA sites (11 verify layers + 3 MTP draft passes), each `cp_decode` on one
-request's 4 verify rows (B 4, n 4, Hl 8). Between its kernels sat torch glue: the merge candidates (`gidx`, two
-gathers, two wheres, the stack), the open pool's tail (`cp_phys`, owner / count / row) and `decode_kernel_args_cp`
-(~15 ops: ids, clamps, transposed id / mask tiles, the tail mask, a cat). `dsa.CP_FUSE` folds them into the kernels;
-default 0 (the graph is unchanged).
+A profile setting: `Profile.dsa_cp_fuse` -> `EngineConfig.dsa_cp_fuse` -> `dsa.set_cp_fuse` (the Engine, beside
+`ARENA_CP`). Level 2 on AGENTX_C1 and AGENTX_UC_C1, 0 on every other profile. It applies only to one-request
+`cp_decode` calls on the select kernels (B == n, `_fuse_level`): the C1 solo verify step's 14 CP-8 DSA sites (11
+verify layers + 3 MTP draft passes; B 4, n 4, Hl 8). Every other call, and every call at level 0, traces the unfused
+site's ops unchanged, and the fused kernels are registered only at a level >= 1 (`cp_fuse_kernels`: registering them
+at import would renumber the kernels registered after them).
 
-- **Level 1 (bitwise).** `cp_local_select_tkg(cand=1)` also writes the merge candidates [B, 2, 512] (score, global
-  index; -inf / 2^24 on the empty slots) in the layout the all-gather takes: the k-th pick's score by the same one-hot
-  matmul the compaction uses, over an exact bf16 3-way split of the scores, and a masked free-axis sum (one non-zero
-  term); the global index `id + (id >> 9) (cp - 1) 512 + 512 rank` (contract: `cp_local_select_ref(cand=1)` =
+It folds the torch glue between the site's kernels into them: the merge candidates (`gidx`, two gathers, two wheres,
+the stack), the open pool's tail (owner / count / row) and `decode_kernel_args_cp` (~15 ops: ids, clamps, transposed
+id / mask tiles, the tail mask, a cat).
+
+- **Level 1 (bitwise the unfused site).** `cp_local_select_cand_tkg` also writes the merge candidates [B, 2, 512]
+  (score, global index; -inf / 2^24 on the empty slots) in the layout the all-gather takes: the k-th pick's score by
+  the compaction's one-hot matmul over an exact bf16 3-way split of the scores and a masked free-axis sum (one non-zero
+  term), the global index `id + (id >> 9) (cp - 1) 512 + 512 rank` (contract: `cp_local_select_ref(cand=1)` =
   `cp_candidates`, a zero score's sign aside). `dsa_decode_nki.dsa_decode_tkg_lse_cp(q_lat, lat_rows, sel, keep,
-  base_r, start, cp)` builds (idxT, orow, bias) in-kernel (`_cp_args`: int32 bitvec ops for base / rank / page / owner,
-  the per-row values broadcast to every partition by an exact split + ones matmul, sel / keep read by a static
-  element-strided pattern) and runs `dsa_decode_tkg_lse`'s instruction stream (contract: `decode_lse_cp_reference`).
-  Output bitwise the unfused site.
-- **Level 2 (not bitwise by construction).** Level 1 plus the rank-local indexer scores inside the local select kernel
+  base_r, start, cp)` builds (idxT, orow, bias) in the kernel (`_cp_args`: int32 bitvec ops for base / rank / page /
+  owner, per-row values broadcast to every partition by an exact split and ones matmuls, sel / keep read by a static
+  element-strided pattern) and then runs `dsa_decode_tkg_lse`'s instruction stream (contract:
+  `decode_lse_cp_reference`). It is a `cpa` arm of `_decode`, never combined with `iso`.
+- **Level 2 (not bitwise by construction).** Level 1 plus the rank-local indexer scores in the local select kernel
   (`cp_local_select_qk_tkg`, fed the torch page gather `arena_pk_ctx`): per 128-pool column a TensorE transpose of the
-  key tile (pool p NT + t on partition p, so the products land in the select's layout), a bf16 matmul with q^T (exact
-  products, fp32 PSUM), relu(x 128^-0.5) on ScalarE, x wts and the head sum on VectorE. Scores within ~7e-8 rel of
-  `arena_scores` (simulator), the selection exact on the kernel's own scores (round 14's front contract). Gated to one
-  request per call (`_qk_ok`: the C1 solo sites) and 8192 <= Pl <= 32768 (`CP_FUSE_SCORES_MIN_POOLS`: below it the
-  torch scores are cheaper); elsewhere level 1 runs.
-- The pk page gather stays in torch: reading the request's local pages straight from the arena would need a
-  scalar-offset DMA spanning several pages (rows), outside the device-proven form (NOTES.md "Device-safety rules").
+  key tile, a bf16 matmul with q^T (exact products, fp32 PSUM), relu(x 128^-0.5) on ScalarE, x wts and the head sum
+  on VectorE. Scores within ~7e-8 rel of `arena_scores` (simulator); the selection is exact on the kernel's own scores
+  (round 14's front contract). Only at 8192 <= Pl <= 32768 (`_qk_ok`; below `CP_FUSE_SCORES_MIN_POOLS` the torch
+  scores are cheaper, KNOWN_DEAD_ENDS.md), level 1 below.
+- The pk page gather stays in torch: reading the request's pages straight from the arena needs a scalar-offset DMA
+  spanning several rows, outside the device-proven form (NOTES.md "Device-safety rules").
 
-Where the time goes (device, one LNC2 core of a trn2.3xlarge, `runtime.compile` + `runtime.device_bench`, median of
-30 calls; each piece compiled as its own region, inputs from the previous region; collectives replaced in every arm by
-the same local stand-ins: all-gather = cp copies concatenated, reduce-scatter = this rank's slice; an empty region costs
-15.6 us):
+Per site on device (one LNC2 core, B 4, n 4, Hl 8, cp 8; the whole site as one compiled region, the collectives
+replaced by the same local stand-ins in every arm; o bitwise the unfused site in every arm on these inputs), the level
+the C1 profiles serve in bold:
 
-| piece (us, minus the 15.6 us empty-region floor) | C 32,768 (Pl 1024) | C 393,216 (Pl 12288) |
-|---|---|---|
-| `arena_scores` (page gather + fp32 scores) | 25.4 | 125.4 (page gather alone 34.1) |
-| local select kernel | 44.3 | 65.5 |
-| candidate pack (cs / cj gathers + stack) | 38.4 | 52.6 |
-| merge-select kernel | 60.7 | 61.0 |
-| q_lat einsum (+ all-gather stand-in) | 11.5 | 11.6 |
-| tail + `decode_kernel_args_cp` | 52.6 | 52.6 |
-| 64-head LSE attention kernel | 58.6 | 59.0 |
-| LSE combine + W_uv | 12.2 | 12.3 |
-| sum of pieces / the whole site as one region | 303.7 / 303.5 | 440.0 / 440.9 |
-
-The whole site, base vs fused, as one compiled region (one NEFF launch per arm in both; NKI kernels per site 3 -> 3;
-torch glue ops removed: ~22 at level 1, the scores' ~6 more at level 2), arms interleaved, o bitwise the base in every
-arm on these inputs, every arm deterministic:
-
-| C (Pl) | base | level 1 | saved | level 2 | saved |
-|---|---|---|---|---|---|
-| 32,768 (1024) | 319.2 us | 248.9 us | 70.3 | 253.9 us (gated off) | 65.3 |
-| 131,072 (4096) | 348.4 us | 273.4 us | 75.0 | 285.8 us (gated off) | 62.6 |
-| 262,144 (8192) | 380.0 us | 309.0 us | 71.0 | 302.8 us | 77.2 |
-| 393,216 (12288) | 456.1 us | 376.4 us | 79.7 | 326.0 us | 130.1 |
-| 1,048,576 (32768) | 634.4 us | 547.8 us | 86.6 | 437.4 us | 197.0 |
-
-Projection (`sim.replay`, seed 42; solo verify steps re-priced: device_ms - 14 x saved(C), saved linear in C between
-the measured buckets; non-solo steps unchanged). `c1-long` = the built-in C1 trace (contexts 24-37k: the 32k / 131k
-buckets); `deep:N` = the same 4-turn session from an N-token first prompt (scratch harness):
-
-| profile, trace | level | decode step ms | tok/s/user median (1000 / TPOT p50) | tok/s/user P90 (1000 / ITL p90) |
+| C (Pl) | unfused | level 1 | level 2 | saved |
 |---|---|---|---|---|
-| AGENTX_UC_C1, c1-long | 1 (= 2) | 31.22 -> 30.20 | 93.94 -> 97.05 (+3.3%) | 92.58 -> 95.68 (+3.4%) |
-| AGENTX_UC_C1, deep:380000 (393k) | 1 | 36.50 -> 35.38 | 80.55 -> 83.05 (+3.1%) | 80.87 -> 83.37 (+3.1%) |
-| AGENTX_UC_C1, deep:380000 (393k) | 2 | 36.50 -> 34.68 | 80.55 -> 84.71 (+5.2%) | 80.87 -> 85.04 (+5.2%) |
-| AGENTX_UC_C1, deep:1000000 (1M) | 1 / 2 | 48.23 -> 47.02 / 45.47 | 61.20 -> 62.76 / 64.86 (+2.6 / +6.0%) | +2.6 / +6.0% |
-| AGENTX_C1, c1-long | 1 (= 2) | 31.22 -> 30.20 | 93.94 -> 97.05 (+3.3%) | +3.4% |
-| AGENTX_C1, deep:245000 (262k) | 2 | 34.15 -> 33.07 | 85.99 -> 88.75 (+3.2%) | 86.33 -> 89.10 (+3.2%) |
+| 32,768 (1,024) | 319.2 us | **248.9 us** | (scores gated off) | 70.3 us |
+| 131,072 (4,096) | 348.4 us | **273.4 us** | (scores gated off) | 75.0 us |
+| 262,144 (8,192) | 380.0 us | 309.0 us | **302.8 us** | 77.2 us |
+| 393,216 (12,288) | 456.1 us | 376.4 us | **326.0 us** | 130.1 us |
+| 1,048,576 (32,768) | 634.4 us | 547.8 us | **437.4 us** | 197.0 us |
 
-tok/s/chip moves <= +0.8% (prefill-dominated traces).
+Tests: `neuron/tests/test_dsa_cp_fuse.py` (simulator: the candidates and the fused attention bitwise their contracts,
+the in-kernel scores within 1e-6 with the selection exact on them; an 8-rank emulation of `cp_decode` and of the
+startup self-test, with the contracts and with the simulated kernels); `tests/test_dsa_cp_fuse_profiles.py` (the
+profile levels, the engine wiring, the self-test registration, no environment flag). Startup self-test at a level >= 1:
+`dsa_cp_decode_fuse_<C>` at the profile's smallest and largest verify buckets (real collectives, fused vs unfused site;
+bitwise where the scores stay in torch, rel <= TOL with them in the kernel).
 
-Tests: `neuron/tests/test_dsa_cp_fuse.py` (simulator: the candidates bitwise the reference over ties / +-0 / few
-visible pools / every Pl regime; the in-kernel scores within 1e-6 and the selection exact on them, Pl up to 32768; the
-fused attention bitwise `dsa_decode_tkg_lse` on `decode_kernel_args_cp`'s arguments with foreign / own open pools, tail
-counts 0-3, clamped ids; an 8-rank emulation of `cp_decode` with the contracts (level 1 bitwise level 0 on every rank,
-level 2 = the replicated arena's selection), and with the simulated kernels on the solo block (both levels bitwise
-level 0)). Startup self-test (with `GLM_DSA_CP_FUSE` set): `dsa_cp_decode_fuse_32768` / `_393216` (real collectives,
-fused vs unfused site; level 1 bitwise, level 2 rel <= TOL).
-
-Not measured: the real CP-8 collectives (identical in both arms by construction: the fusion changes no collective);
-`decode_ms_by_rows_ctx` and a served C1 run (the projection is the cost model's); level 2's selection on real text at
-near-ties (the kernel's scores differ from the compiled torch scores by fp32 summation order, as round 14's front); the
-startup self-test on device; non-solo verify buckets (B 8 / 16: level 1 applies, unmeasured). Not tried: one kernel for
-merge + attention (both run 2 rows per program on the same row split; the merge's serial radix chain could overlap the
-attention's prologue: <= ~15 us per site expected).
+Not measured on device: the real CP-8 collectives (the fusion changes none), a served C1 run, level 2's selection on
+real text at near-ties (the kernel's scores differ from the compiled torch scores by fp32 summation order).

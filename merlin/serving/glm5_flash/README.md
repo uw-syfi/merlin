@@ -15,6 +15,7 @@ Self-contained AWS Trainium2 (`trn2.48xlarge`) serving stack for **GLM-5.3-Flash
   - CP-8 striped DSA token arena supporting up to 1M context (`AGENTX_UC_C32`, `AGENTX_UC_C1`).
   - Page-aligned KDA snapshot prefix cache (`prefix_cache.py`) with a **host-DRAM spill tier** (`host_tier_gb`) for high-concurrency reuse.
   - **Cross-group prefill coalescing** (`coalesce=(G, H)`) for throughput profiles (`AGENTX_C22`, `AGENTX_UC_C32`) and **decode priority with a deferral cap** (`decode_priority`) for low-latency C1 profiles (`AGENTX_C1`).
+  - **Fused CP-8 DSA decode sites** (`dsa_cp_fuse`, `neuron/ops/dsa.md` "CP decode site fusion") on the C1 profiles (`AGENTX_C1`, `AGENTX_UC_C1`).
 
 ## Layout
 

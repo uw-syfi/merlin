@@ -158,7 +158,7 @@ def dsa_decode_tkg_iso(q_lat, lat_rows, idxT, orow, bias):
 
 
 def dsa_decode_tkg_lse_cp(q_lat, lat_rows, sel, keep, base_r, start, cp):
-    """Issue #21 (`dsa.CP_FUSE` >= 1, impl rev i21.1):`dsa_decode_tkg_lse` with its (idxT, orow, bias) built in the
+    """Issue #21 (`dsa.CP_FUSE` >= 1, impl rev i21.1): `dsa_decode_tkg_lse` with its (idxT, orow, bias) built in the
     kernel from the CP decode site's raw selection: sel [B, 512] int32 (the local select kernel's ids, -1 pads), keep
     [B, 512] fp32 0 / 1 (the merge kernel's verdict), base_r / start [B] int32 (the arena keyword base + tp_rank, the
     rows' positions), cp static (a power of two) -> (o_lat, stats), bitwise `dsa_decode_tkg_lse` on
