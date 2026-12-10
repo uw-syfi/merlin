@@ -30,9 +30,16 @@ so a preset (`InfxSteps`) is a measured in-service step table:
 - one decode / spec iteration per (kind, k, row bucket B, context bucket) with all B rows of the bucket live;
 - a credit per dead row of the bucket, per DP group. A wave's requests finish at their own output lengths, so its
   last ~15% of iterations run part-empty, and C8 / C16 never fill their bucket. Fitted across concurrencies: k=1 B8
-  is 31.3 / 28.9 / 27.7 ms at 0.3 / 4.2 / 6.1 dead rows (C32 / C16 / C8), about 0.6 ms a row;
+  is 31.3 / 28.9 / 27.7 ms at 0.3 / 4.2 / 6.1 dead rows (C32 / C16 / C8), about 0.6 ms a row. The credit holds
+  for DP groups that are loaded alike. It does not hold for one request in one group (C1 on the 32-rank layout): a
+  k=1 B16 iteration of one request measures 30.6 ms, and the credit prices it at 27.2. Such presets carry their own
+  rows with no credit (`c1_l64`, `c1_dp32_k1`);
 - the host time before each prefill step, which falls outside the timer. It is 0 in every preset: the calibration
   runs' durations, -0.7% to +0.7% off without it, leave no room to fit it.
+
+A preset prices the serving code of its runs, including the module switches that no Profile field shows. The C64
+k=1 runs served the fp32 pooled-key DSA front (`dsa.PK_BF16` False), but main serves the bf16 front. The C64
+expectation therefore uses `c64_k1_bf16`, which shifts the fitted table by `PK_BF16_VS_FP32_MS`.
 
 `fit_steps` solves the full-row table so that the replay's per-context means equal a measured run's
 (`final_state.replicas[].decode_ms_by_ctx`). `PRESETS` are the tables fitted to the campaign runs of each served
@@ -461,6 +468,38 @@ _C64_K1_B16 = _rows("spec", 1, 16, {7680: 37.535, 8704: 39.366, 9216: 40.151})
 #   At 16 rows the two agree: decode 38.649 vs 38.455, draft 3.383 vs 3.498.
 C128_BLOCK_VS_CHANNEL_MS = round((64.704 - 55.821) + (3.988 - 3.833), 2)  # 9.04 ms per k=1 B32 iteration
 
+# The bf16 pooled-key DSA decode front (`dsa.PK_BF16` True, served on main) vs the fp32 front, per k=1 B16 iteration.
+# The C64 k=1 runs (615848aa, 0e263765; c64-mtp plan 1) served the fp32 front. Their self-test probe lines put torch's
+# scores at the fp32 q_idx reference; merlin's put them at the bf16 reference. The C32 / C8 / C16 / C128 runs served
+# the bf16 front, as main does.
+#   one request, pipelined p50 (protected checks): merlin glm-8k1k-c64 j5 / c8 j4 (80c85c26) 30.65 / 30.55 ms and
+#     campaign i15-gpu-mtp j20 (b023585e) 30.65 ms, vs campaign c64-mtp j4 (0e263765) / c64-mtp-r1 j1 (615848aa)
+#     31.55 ms: -0.95 ms;
+#   16 rows, the warm-up's pipelined pair / 2: measure b023585e j21 79.26 ms (per-channel experts, +0.08 ms vs block
+#     at 16 rows, j13) vs measures 615848aa j2 / 0e263765 j5 81.35 ms: -0.97 ms. Merlin checks 78.59 vs campaign
+#     checks 82.16 ms: -1.79 ms;
+#   the front kernel alone (campaign 86580919, j17): 11 layers x (122.4 - 165.0) us: -0.47 ms.
+# Refitting C128's B32 rows with bf16 B16 tail rows moves main's C128 replay by -0.06%, so c128_k1_channel keeps the
+# fitted table.
+PK_BF16_VS_FP32_MS = -1.0
+
+# C1 on main's two 32-rank replicas (the l64 stack unmerged). The frontend sends every request to replica 0 (ties go to
+# the lower index, as in campaign C1 j2). Each MTP k=1 iteration carries one request (2 verify rows) in one DP group
+# of the B16 block. No 8k1k run of this configuration exists: campaign C1 runs are l64, except j2, which predates MTP,
+# and merlin's glm-8k1k-c1 jobs are l64 checks and probes. The table is assembled from measured pieces:
+# - iteration: the one-request waves of merlin's protected checks on main's k=1 B16 path (glm-8k1k-c64 j5 / c8 j4,
+#   80c85c26; 7 of 8 waves one request). Their pipelined p50 is 30.65 / 30.55 ms at context bucket 7680, with prompts
+#   of tens of tokens. Add 0.12 ms for the live rows' 512 selected pools (DSA decode K1: B16 108.3 vs B8 69.9 us a
+#   layer, 12 layers). Add the bf16 front's bucket cost: 3.1 us a layer per 512 tokens.
+#   One-request iterations have flat context means in both measured C1 layouts (j2 24.11-24.29, l64 j49 9.82-9.96 ms).
+# - prefill: one busy DP group of an 8192-token chunk. One-busy-group steps with tens-of-token prompts take 922 ms
+#   (checks at tkg2 commits: 814d1388 921.3, e16d6fe0 922.6, 615848aa 922.3). Real 7-8k prompts add the attention the
+#   four-group steps add, real 1261 (in-service mean of the c64 / c32 / c8 / c16 presets) vs tiny 1141 ms: +120. That
+#   gives 1042 ms. The pre-MTP C1 j2 ratio gives 1055 ms (one busy group 640.9 vs C16 j4 four busy 766 ms at 4096 rows,
+#   ab21b775, x 1261).
+C1_DP32_ITER_MS = {7680: 30.7, 8704: 30.8, 9216: 30.8}
+C1_DP32_PREFILL_MS = 1050.0
+
 PRESETS: dict[str, InfxSteps] = {
     # C64, MTP k=1, B16, block-scaled experts (merlin main C64)
     "c64_k1": InfxSteps(
@@ -499,12 +538,28 @@ PRESETS: dict[str, InfxSteps] = {
         name="c1_l64", source=f"{_STORE} glm-8k1k-c1 j49 (5f413543)",
         prefill_ms=_pf(_PF4, 640.7), row_credit_ms=0.0,
         iter_ms=_rows("decode", 0, 8, {7168: 9.96, 7680: 9.84, 8192: 9.83, 8704: 9.87, 9216: 9.82})),
+    # C1 on two 32-rank replicas, no MTP, decode B8 at 4096-token chunks: the pre-MTP campaign commit's in-service
+    # table. It checks the layout's accounting (routing, one request at a time, TTFT), not main's step costs.
+    "c1_dp32_j2": InfxSteps(
+        name="c1_dp32_j2", source=f"{_STORE} glm-8k1k-c1 j2 (ab21b775)",
+        prefill_ms=_pf(_PF4, 640.9), row_credit_ms=0.0,
+        iter_ms=_rows("decode", 0, 8, {7168: 24.11, 7680: 24.29, 8192: 24.25, 8704: 24.29, 9216: 24.16})),
+    # C1 on main: two 32-rank replicas, MTP k=1, B16, one request per iteration (C1_DP32_ITER_MS / _PREFILL_MS)
+    "c1_dp32_k1": InfxSteps(
+        name="c1_dp32_k1",
+        source="merlin glm-8k1k-c64 j5 / c8 j4 one-request waves (80c85c26) + tkg2 checks' one-group prefill",
+        prefill_ms=_pf(_PF8, C1_DP32_PREFILL_MS), row_credit_ms=0.0,
+        iter_ms=_rows("spec", 1, 16, C1_DP32_ITER_MS)),
 }
 # C128 on main: MTP k=1, B32, block-scaled experts. Never measured as a full run: the per-channel table plus the
 # measured block-scaled cost at 32 rows.
 PRESETS["c128_k1_block"] = PRESETS["c128_k1_channel"].shifted(
     "spec", 1, 32, C128_BLOCK_VS_CHANNEL_MS, name="c128_k1_block",
     source="c128_k1_channel + glm-8k1k-i15-gpu-mtp j13 (69b8641e) block vs per-channel at 32 rows (+9.04 ms)")
+# C64 on main: the fp32-front C64 table with the bf16 front (PK_BF16_VS_FP32_MS on every B16 row)
+PRESETS["c64_k1_bf16"] = PRESETS["c64_k1"].shifted(
+    "spec", 1, 16, PK_BF16_VS_FP32_MS, name="c64_k1_bf16",
+    source="c64_k1 + the bf16 pooled-key front (-1.0 ms per k=1 B16 iteration)")
 
 # The latency layout's profile at this base (PR #120 settings.PROFILES["C1"]): one 64-rank replica, 4096-token chunks
 L64_C1 = {"replicas": 1, "world": 64, "slots": 3, "mtp_k": 0, "chunk": 4096}
@@ -541,6 +596,8 @@ MEASURED: dict[str, dict[str, Any]] = {f"{r[0]}/{r[1]}": dict(zip(_R, r)) for r 
      50.28, 103.52, 10, 9.68, 1354, 9.71, 11117, 24, 640.8, None),
     ("glm-8k1k-c1", "j44", "123afd35", "C1", L64_C1, 0, "c1_l64", "held-out",
      48.23, 107.91, 10, 10.15, 1356, 10.18, 11117, 24, 640.7, None),
+    ("glm-8k1k-c1", "j2", "ab21b775", "C1", {"mtp_k": 0, "chunk": 4096}, 0, "c1_dp32_j2", "calibration",
+     21.79, 238.90, 10, 24.26, 1348, 24.27, 11117, 24, 640.9, None),
     ("glm-8k1k-c32-mtp-r1", "j2", "d4bf8fdb", "C32", _B8, 1, "c32_k1_b8", "calibration",
      748.95, 220.99, 320, 16.82, 6337, 31.07, 12944, 96, 1252.1, 1.858),
     ("glm-8k1k-c32-mtp", "j9", "46f8fa7b", "C32", _B8, 1, "c32_k1_b8", "held-out",
@@ -558,7 +615,7 @@ def reproduce(run: str) -> dict[str, Any]:
     """Replay one `MEASURED` run with its preset: {component: (replay, measured, residual)}."""
     m = MEASURED[run]
     res = run_infx_8k1k(m["profile"], PRESETS[m["preset"]], profile_overrides=m["overrides"], mtp_k=m["mtp_k"])
-    reps = res["replicas"]
+    reps = [r for r in res["replicas"] if r["steps_decode"]]  # C1 on two replicas: replica 1 serves nothing
     iters = sum(r["steps_decode"] for r in reps)
     pre = sum(r["steps_prefill"] for r in reps)
     sim = {
@@ -577,6 +634,12 @@ def reproduce(run: str) -> dict[str, Any]:
 # of the routing order (about +-1%). It also holds what each prediction rests on: C128's block-scaled delta +-25%,
 # and for C1 the port's step against the campaign's (9.71-10.18 ms in-service for l64 C1 runs; 10.44 ms device).
 # The stop line is 0.90 x the replay's value: every calibration and held-out run is within 3.2% of its replay.
+# The bands of main's configurations (calibration-8k1k-001b) also hold:
+# - C64: the bf16-front shift, -0.5 (front kernel alone) to -1.8 ms (merlin vs campaign checks);
+# - C1 on 32 ranks: the context cost of one request, flat as measured (+0.0) up to the full B16 table's (+1.8 / +2.6
+#   ms at 8704 / 9216), and the one-group prefill, 1000-1110 ms.
+# `glm-8k1k-c1` is main's C1, the two 32-rank replicas. `glm-8k1k-c1@l64` is the latency layout (the l64 C1 band
+# above), if its stack lands.
 EXPECTATIONS: dict[str, dict[str, Any]] = {
     "glm-8k1k-c128": {"profile": "C128", "overrides": None, "mtp_k": 1, "preset": "c128_k1_block",
                       "band": (-0.05, 0.05),
@@ -587,9 +650,17 @@ EXPECTATIONS: dict[str, dict[str, Any]] = {
                      "basis": "c32-mtp-r1 j8; merlin C32 checks j4 / j7 warm steps match"},
     "glm-8k1k-c8": {"profile": "C8", "overrides": _B8K3, "mtp_k": 3, "preset": "c8_k3", "band": (-0.03, 0.02),
                     "basis": "c8-mtp-r1 j5 (PR #115 config); cross-check C16 k=3 from the same table"},
-    "glm-8k1k-c1": {"profile": "C1", "overrides": L64_C1, "mtp_k": 0, "preset": "c1_l64", "band": (-0.06, 0.02),
-                    "basis": "campaign l64 C1 j49 at the served commit the port names (5f413543); no merlin l64 run"},
+    "glm-8k1k-c1": {"profile": "C1", "overrides": None, "mtp_k": 1, "preset": "c1_dp32_k1", "band": (-0.045, 0.015),
+                    "basis": "no run of main's 32-rank MTP C1: merlin checks' one-request k=1 B16 iterations + "
+                             "one-group prefill; accounting checked on campaign C1 j2 (pre-MTP, 32 ranks)"},
+    "glm-8k1k-c1@l64": {"profile": "C1", "overrides": L64_C1, "mtp_k": 0, "preset": "c1_l64", "band": (-0.06, 0.02),
+                        "basis": "campaign l64 C1 j49 at the served commit the port names (5f413543); no merlin l64 "
+                                 "run"},
 }
+# Main's C64 serves the bf16 pooled-key DSA front, and the c64_k1 runs served the fp32 one (PK_BF16_VS_FP32_MS).
+EXPECTATIONS["glm-8k1k-c64"] = {
+    "profile": "C64", "overrides": None, "mtp_k": 1, "preset": "c64_k1_bf16", "band": (-0.03, 0.03),
+    "basis": "c64-mtp-r1 j2, held-out c64-mtp j5 (fp32 DSA front) + main's bf16 front (-1.0 ms)"}
 
 
 def expectation(task: str) -> dict[str, Any]:

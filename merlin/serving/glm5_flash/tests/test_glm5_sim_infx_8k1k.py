@@ -61,6 +61,25 @@ def test_block_scaled_c128_moves_only_the_32_row_bucket():
     assert X.C128_BLOCK_VS_CHANNEL_MS == pytest.approx(9.04)
 
 
+def test_c64_on_main_moves_every_b16_row_by_the_bf16_front():
+    fp32, bf16 = X.PRESETS["c64_k1"], X.PRESETS["c64_k1_bf16"]
+    assert [r[:4] for r in fp32.iter_ms] == [r[:4] for r in bf16.iter_ms]
+    assert all(b[4] - a[4] == pytest.approx(X.PK_BF16_VS_FP32_MS) for a, b in zip(fp32.iter_ms, bf16.iter_ms))
+    assert X.EXPECTATIONS["glm-8k1k-c64"]["preset"] == "c64_k1_bf16"
+
+
+def test_c1_on_32_ranks_serves_one_request_at_a_time_on_replica_0():
+    # One k=1 request in one DP group of the B16 block: the dead-row credit would price it ~3.4 ms under the
+    # measured one-request iteration (30.6 ms), so the preset carries its own rows with no credit.
+    credit_priced = X.InfxCostModel(X.PRESETS["c64_k1_bf16"], dp=4).price_step(_verify(2, 16, c=7680)).total_ms
+    assert credit_priced < X.C1_DP32_ITER_MS[7680] - 3.0
+    assert X.PRESETS["c1_dp32_k1"].row_credit_ms == 0.0
+    res = X.run_infx_8k1k("C1", X.PRESETS["c1_dp32_k1"], mtp_k=1)
+    assert res["completed"] == 10 and res["waves_timed"] == [10, 0]
+    assert [r["waves"] for r in res["replicas"]] == [12, 0]  # ties go to replica 0, as in campaign C1 j2
+    assert res["replicas"][0]["steps_prefill"] == 12  # one 8192-token chunk a prompt
+
+
 def test_client_run_accounting_c8():
     res = X.run_infx_8k1k("C8", X.PRESETS["c8_k3"], profile_overrides={"spec_rows": "8", "mtp_k": 3}, mtp_k=3)
     assert res["completed"] == 80
