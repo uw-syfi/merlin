@@ -1606,7 +1606,7 @@ def arena_union_prep_t(sel_t, pos, base, C: int, row_tp: int = 1):
       ids_t [nblk UT, 512] int32: the union's arena pool rows (`arena_union_prep`'s layout, pad slots pool 0),
       mid_t [nblk UT, 512] int32: the same slots' rows of sel_t (pad slots: the zero row),
       aux [T, 4] fp32 (chunk order): the open pool's slot (-1: not in these pools), the open key count, 0, 0,
-      trips [nblk, 1] int32: the largest block's tile count (uniform)."""
+      trips [nblk, 1] int32: the largest block's tile count (uniform; UNION_BLOCK_TRIPS: `union_block_trips`)."""
     T = pos.shape[0]
     P = C // KPOOL
     UT = C // ARENA_PAGE
@@ -1663,9 +1663,47 @@ def arena_union_prep_t(sel_t, pos, base, C: int, row_tp: int = 1):
     cntc = (pos + 1 - KPOOL * torch.div(pos + 1, KPOOL, rounding_mode="floor"))
     aux = torch.stack([kslot.to(torch.float32), cntc.to(torch.float32), torch.zeros(T, device=dev),
                        torch.zeros(T, device=dev)], -1).contiguous()
-    tr = torch.clamp(torch.div(ucnt.max() + 511, 512, rounding_mode="floor"), 1, UT).to(torch.int32)
     sel_p = torch.cat([sel_t, torch.zeros(1, 16, dtype=sel_t.dtype, device=dev)]).contiguous()
+    if UNION_BLOCK_TRIPS:
+        return sel_p, ids_t, tiles(mid), aux, union_block_trips(ucnt, gof, UT)
+    tr = torch.clamp(torch.div(ucnt.max() + 511, 512, rounding_mode="floor"), 1, UT).to(torch.int32)
     return sel_p, ids_t, tiles(mid), aux, tr.expand(nblk).reshape(nblk, 1).contiguous()
+
+
+# Issue #126 (only with GLM_DSA_PREFILL_UNION=1; the flag off is unchanged; each lever bitwise the #74 / #117 output,
+# read at import, GLM_DSA_UNION_*=0 turns one off):
+#  - UNION_BLOCK_TRIPS: the row-packed union kernel's trips per block instead of the chunk's largest block's
+#    (`union_block_trips`); the kernel already reads trips[b]. j21's hang came from the kernel's two LNC2 programs
+#    running unequal iteration counts, so blocks are paired across the programs (block b runs on program
+#    b % PREFILL_PROGS, `split_blocks_even`): a pair takes its larger count, and both programs run equal counts loop by
+#    loop. The skipped tiles are all-padding tiles (masked keys: bitwise no-ops of the online softmax).
+#  - UNION_T_PIPE: the kernel's cross-tile prefetch (`dsa_prefill_attn_union_t(pipe=1)`: the next tile's gathers
+#    behind the current tile's head loop; bitwise pipe=0).
+#  - UNION_SEG_BATCH: `cp_segmented_attn` preps every segment in one pass (`arena_union_prep_t_seg`: one compaction
+#    over the (segment, block) unions, the full mask passed to every segment's call) instead of one
+#    `arena_union_prep_t` per segment; bitwise the per-segment prep's kernel inputs. On with #125 (T 512 chunks on
+#    `union_t`: 16 segments of one chunk at 1M, where the per-segment fixed costs dominate).
+UNION_BLOCK_TRIPS = os.environ.get("GLM_DSA_UNION_BLOCK_TRIPS", "1") == "1"
+UNION_T_PIPE = os.environ.get("GLM_DSA_UNION_T_PIPE", "1") == "1"
+UNION_SEG_BATCH = os.environ.get("GLM_DSA_UNION_SEG_BATCH", "1") == "1"
+
+
+def union_block_trips(ucnt, gof, UT: int, nprog: int | None = None):
+    """Per-block tile counts of the row-packed union kernel: ucnt [..., nblk] union sizes per MASK block, gof the chunk
+    block -> mask block map -> [..., nblk, 1] int32 in chunk block order, ceil(ucnt / 512) clamped to [1, UT], the
+    blocks of one LNC2 step (chunk blocks i * nprog .. i * nprog + nprog - 1: program p runs chunk block b when
+    b % nprog == p) all taking their largest count (equal iteration counts on both programs)."""
+    nprog = PREFILL_PROGS if nprog is None else nprog
+    nblk = len(gof)
+    tb = torch.clamp(torch.div(ucnt.to(torch.int64) + 511, 512, rounding_mode="floor"), 1, UT)
+    tb = tb[..., torch.tensor(gof, device=ucnt.device)]  # chunk block order
+    full = nblk // nprog * nprog
+    lead = tb.shape[:-1]
+    parts = [tb[..., :full].reshape(*lead, nblk // nprog, nprog).amax(-1, keepdim=True).expand(
+        *lead, nblk // nprog, nprog).reshape(*lead, full)]
+    if full < nblk:  # an incomplete last step: its blocks run alone (the other program has no block there)
+        parts.append(tb[..., full:].amax(-1, keepdim=True).expand(*lead, nblk - full))
+    return torch.cat(parts, -1).to(torch.int32).unsqueeze(-1).contiguous()
 
 
 # arena_union_prep_t compacts block unions with nkilib find_nonzero_indices when available (GpSimd; device C=65536:
@@ -1696,9 +1734,12 @@ def _make_union_t_kernels():
         import nki
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .dsa_prefill_long_nki import dsa_prefill_attn_union_t, dsa_prefill_attn_union_t_lse
+        from .dsa_prefill_long_nki import (dsa_prefill_attn_union_t, dsa_prefill_attn_union_t_lse,
+                                           dsa_prefill_attn_union_tp, dsa_prefill_attn_union_tp_lse)
     except ImportError:
         return None, None
+    if UNION_T_PIPE:  # issue #126: the cross-tile prefetch entries (bitwise the plain ones)
+        return wrap_nki(nki.jit(dsa_prefill_attn_union_tp)), wrap_nki(nki.jit(dsa_prefill_attn_union_tp_lse))
     return wrap_nki(nki.jit(dsa_prefill_attn_union_t)), wrap_nki(nki.jit(dsa_prefill_attn_union_t_lse))
 
 
@@ -2434,6 +2475,109 @@ def cp_gather_pk(pk, base_r, C: int, ag, cp: int):
     return kg[:C // ARENA_PAGE].reshape(C // KPOOL, IDX_DIM)
 
 
+def arena_union_prep_t_seg(sel_t, pos, C: int, seg: int, row_tp: int = 1):
+    """`arena_union_prep_t` of every context segment of `seg` superblocks in one pass (issue #126, UNION_SEG_BATCH):
+    sel_t [nblk * C / 4, 16] the whole chunk's row-packed mask (`pack_rows_t`, mask block order); pos [T] int32 (chunk
+    order, positions in the whole context: segment a sees pos - a * seg * ARENA_PAGE); base 0. Returns
+      sel_p [nblk * C / 4 + 1, 16]: the whole mask plus a zero row, shared by every segment's call,
+      segs: per segment (ids_t, mid_t, aux, trips) as `arena_union_prep_t` returns them for the segment's pools, except
+          that mid_t names rows of the whole mask (sel_p) instead of the segment's copy: the kernel gathers the same
+          16 values per slot (bitwise the per-segment prep's call).
+    One union / open-pool pass over [nblk, C / 4] and ONE compaction over the nseg * nblk (segment, block) unions
+    instead of nseg; no per-segment mask copy."""
+    T = pos.shape[0]
+    P = C // KPOOL
+    nsb = C // ARENA_PAGE
+    nseg = -(-nsb // seg)
+    Ps = seg * (ARENA_PAGE // KPOOL)  # pools per (full) segment
+    nblk = T // 128
+    dev = sel_t.device
+    gof = [(b % row_tp) * (nblk // row_tp) + b // row_tp for b in range(nblk)]  # chunk block -> mask block
+    bof = [0] * nblk
+    for b, g in enumerate(gof):
+        bof[g] = b
+    pos = pos.to(torch.int64)
+    posm = pos.view(nblk, 128)[torch.tensor(bof, device=dev)]  # mask block g's rows' positions
+    nvis = torch.div(posm + 1, KPOOL, rounding_mode="floor")  # in the whole context
+    cnt = posm + 1 - KPOOL * nvis
+    op = (cnt > 0) & (nvis >= 0) & (nvis < P)
+    goff = (torch.arange(nblk, device=dev) * P)[:, None]
+    oi = nvis.clamp(0, P - 1) + goff
+    opened = torch.zeros(nblk * P, dtype=torch.int32, device=dev).scatter_add_(0, oi.reshape(-1),
+                                                                                op.to(torch.int32).reshape(-1))
+    u = (sel_t.view(nblk, P, 16).amax(-1) > 0) | (opened.view(nblk, P) > 0)  # [nblk, P]
+    if nseg * Ps != P:  # a shorter last segment: its missing pools are never in a union
+        u = F.pad(u, (0, nseg * Ps - P))
+    us = u.view(nblk, nseg, Ps).transpose(0, 1).reshape(nseg * nblk, Ps)  # row s * nblk + g
+    if _NONZERO is not None or _COMPACT_OVERRIDE is not None:
+        ids, ucnt = _union_nonzero(us)
+    else:
+        ui = us.to(torch.int32)
+        if Ps % 256 == 0:  # two-level cumsum, as arena_union_prep_t
+            w_ = ui.view(nseg * nblk, Ps // 256, 256).cumsum(2)
+            tot = w_[:, :, -1]
+            cs = (w_ + (tot.cumsum(1) - tot)[:, :, None]).view(nseg * nblk, Ps)
+        else:
+            cs = ui.cumsum(1)
+        iota = torch.arange(Ps, device=dev)
+        dest = torch.where(us, (cs - 1).to(torch.int64), Ps + iota[None, :])
+        ids = torch.stack([torch.zeros(2 * Ps, dtype=torch.int64, device=dev).scatter_(0, dest[r], iota)[:Ps]
+                           for r in range(nseg * nblk)])
+        ucnt = cs[:, -1]
+    a0 = torch.arange(nseg, device=dev) * Ps  # the segments' first pools
+    valid = torch.arange(Ps, device=dev)[None, :] < ucnt[:, None]  # [nseg * nblk, Ps]
+    rbase = (goff + a0[:, None, None]).reshape(nseg * nblk, 1)  # the row's first pool's row of sel_t
+    mid = torch.where(valid, ids + rbase, torch.full_like(ids, nblk * P)).view(nseg, nblk, Ps)
+    ids = ids.view(nseg, nblk, Ps)
+    # the open pool's slot per segment: the 33-pool window of arena_union_prep_t, positions relative to the segment
+    # (flattened to the nseg * nblk (segment, block) rows: arena_union_prep_t's op forms; a 4-D broadcast form failed
+    # to compile, NCC_IIIV902)
+    NR = nseg * nblk
+    nv_s = (nvis[None] - a0[:, None, None]).reshape(NR, 128)  # row s * nblk + g
+    ps_r = torch.clamp(P - a0, max=Ps).repeat_interleave(nblk)[:, None]  # [NR, 1] pools of the row's segment
+    op_s = (cnt > 0).repeat(nseg, 1) & (nv_s >= 0) & (nv_s < ps_r)
+    roff = (torch.arange(NR, device=dev) * Ps)[:, None]
+    lo = nv_s.min(1).values  # [NR]
+    wp = lo[:, None] + torch.arange(33, device=dev)[None, :]  # [NR, 33] window pools
+    inw = (wp >= 0) & (wp < ps_r)
+    uw = us.reshape(-1)[(wp.clamp(0, Ps - 1) + roff).reshape(-1)].view(NR, 33) & inw
+    above = ((wp[:, None, :] >= nv_s[:, :, None]) & uw[:, None, :]).sum(-1)  # [NR, 128]
+    kslot = torch.where(op_s, ucnt.reshape(NR).to(torch.int64)[:, None] - above, torch.full_like(nv_s, -1))
+    kslot = kslot.view(nseg, nblk, 128)[:, torch.tensor(gof, device=dev)].reshape(nseg, T)  # chunk order
+    cntc = (pos + 1 - KPOOL * torch.div(pos + 1, KPOOL, rounding_mode="floor")).to(torch.float32)
+    zt = torch.zeros(T, device=dev)
+    sel_p = torch.cat([sel_t, torch.zeros(1, 16, dtype=sel_t.dtype, device=dev)]).contiguous()
+    ucnt = ucnt.view(nseg, nblk)
+    if UNION_BLOCK_TRIPS:
+        trs = union_block_trips(ucnt, gof, seg)  # [nseg, nblk, 1]
+    else:
+        trs = torch.clamp(torch.div(ucnt.max(1).values + 511, 512, rounding_mode="floor"), 1, seg).to(torch.int32)
+        trs = trs[:, None, None].expand(nseg, nblk, 1)
+    segs = []
+    for s_ in range(nseg):
+        ns = min(seg, nsb - s_ * seg)
+        UT = ns
+
+        def tiles(x, UT=UT):
+            return x[:, :UT * 512].to(torch.int32).reshape(nblk, UT, 4, 128).permute(0, 1, 3, 2) \
+                .reshape(nblk * UT, 512).contiguous()
+
+        aux = torch.stack([kslot[s_].to(torch.float32), cntc, zt, zt], -1).contiguous()
+        tr = torch.clamp(trs[s_], max=UT).contiguous()
+        segs.append((tiles(ids[s_]), tiles(mid[s_]), aux, tr))
+    return sel_p, segs
+
+
+def _union_t_seg_call(q_lat, lat_s, sel_p, aux, trips, ids_t, mid_t, ns: int, row_tp: int):
+    """One segment's row-packed union LSE kernel call (`union_t_attn`'s dispatch, prep done)."""
+    args = (q_lat, lat_s, sel_p, aux, trips, ids_t, mid_t)
+    if _ARENA_UNION_T_OVERRIDE is not None:
+        return _ARENA_UNION_T_OVERRIDE(*args, n_sb=ns, row_tp=row_tp, lse=True)
+    if _ARENA_UNION_T_LSE is None:
+        raise RuntimeError("the pool-union prefill attention needs the NKI kernel (nki / libtorch_neuronx_lite)")
+    return _ARENA_UNION_T_LSE[PREFILL_PROGS](*args, n_sb=ns, row_tp=row_tp)
+
+
 def cp_segmented_attn(q_lat, poolsel, pos, start, C: int, seg: int, row_tp: int, seg_lat, sel_t=None):
     """The attention of `_cp_prefill_segmented`: q_lat [T, Hl, 512] (scaled), poolsel [T, C / 32] packed (mask order),
     pos [T] int32, start [1]; per context segment of `seg` superblocks `seg_lat(a, ns)` -> the segment's latent
@@ -2454,11 +2598,17 @@ def cp_segmented_attn(q_lat, poolsel, pos, start, C: int, seg: int, row_tp: int,
     aux = prefill_select_aux(pos.view(1, T))[0]
     full = arena_prefill_trips(start, T, C, zero, C)  # [T / 128, 1] superblocks of the context each block reads
     union = (PREFILL_UNION or _ARENA_UNION_LSE_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C
+    batch = sel_t is not None and UNION_SEG_BATCH  # issue #126: every segment's prep in one pass
+    if batch:
+        sel_all, preps = arena_union_prep_t_seg(sel_t, pos, C, seg, row_tp)
     outs, lses = [], []
     for a in range(0, nsb, seg):
         ns = min(seg, nsb - a)
         lat_s = seg_lat(a, ns)[:ns * ARENA_PAGE].reshape(ns, ARENA_PAGE * KV_LORA)
-        if selt3 is not None:
+        if batch:
+            ids_s, mid_s, aux_s, tr = preps[a // seg]
+            o_s, st = _union_t_seg_call(q_lat, lat_s, sel_all, aux_s, tr, ids_s, mid_s, ns, row_tp)
+        elif selt3 is not None:
             st_s = selt3[:, a * PK_PAGE:(a + ns) * PK_PAGE].reshape(T // 128 * ns * PK_PAGE, 16)
             o_s, st = union_t_attn(q_lat, lat_s, st_s, pos - a * ARENA_PAGE, zero, ns * ARENA_PAGE, row_tp, lse=True)
         elif union:
