@@ -62,6 +62,8 @@ def test_config():
     assert e.dp == 4 and e.pgroups == 8
     d = EngineConfig()
     assert (d.decode_layout, d.l64_rows, d.halves, d.pgroups) == ("dp", 1, 1, d.dp)
+    # the latency layout's prefill halves never decode, so their MoE shards load no decode copy slots
+    assert d.dp_decode and not e.dp_decode
 
 
 def test_slot_map():

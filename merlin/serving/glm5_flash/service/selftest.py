@@ -1769,16 +1769,17 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     assert cfg.is_moe(LAYER) and cfg.is_dsa(LAYER) and LAYER in eng.w, LAYER
     ck = Checkpoint(cfg.model_dir)
     t0 = time.time()
-    # CPU copy of exactly this rank's FFN shard, in the engine's expert encoding (EngineConfig.expert_scales): the MoE
-    # references emulate the bytes and scales the device holds, so a per-channel engine (C128) is checked against its
-    # re-encoded weights, not the checkpoint's block scales (glm-8k1k-c128 j6)
+    wd_ffn, wd_attn = eng.w[LAYER]["ffn"], eng.w[LAYER]["attn"]
+    # CPU copy of exactly this rank's FFN shard, in the engine's form: its expert encoding (EngineConfig.expert_scales;
+    # the MoE references emulate the bytes and scales the device holds, so a per-channel engine (C128) is checked
+    # against its re-encoded weights, not the checkpoint's block scales: glm-8k1k-c128 j6) and the decode copy slots
+    # only if it has them
     scales = eng.ecfg.expert_scales
-    w_ffn = moe.shard_ffn(ck, LAYER, rank, world, cfg, scales=scales)
+    w_ffn = moe.shard_ffn(ck, LAYER, rank, world, cfg, scales=scales, decode_copies=moe.owner_on(wd_ffn))
     w_attn = dsa.shard_dsa(ck, LAYER, eng.tp_rank, eng.tp)
     norm_w = ck.get(f"layers.{LAYER}.post_attention_layernorm.weight")
     log(f"self-test reference shards loaded in {time.time() - t0:.1f} s (expert scales {scales})")
     dev = eng.dev
-    wd_ffn, wd_attn = eng.w[LAYER]["ffn"], eng.w[LAYER]["attn"]
     # the MoE references emulate the reference shard's encoding (`moe_reference`, `moe_prefill_reference`: block scales
     # or per-channel, `moe.is_pc`): a reference in another encoding than the device shard's is a setup error (38), not
     # a ~4e-2 rel err charged to the kernel (glm-8k1k-c128 j6: per-channel device shard, block reference)

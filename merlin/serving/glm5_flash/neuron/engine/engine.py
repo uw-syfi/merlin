@@ -698,8 +698,11 @@ class Engine:
         for L in self.layers:
             w = {"hc": mhc.shard_hc(ck, L)}
             w["attn"] = (dsa.shard_dsa if self.cfg.is_dsa(L) else kda.shard_kda)(ck, L, self.tp_rank, self.tp)
-            # plan 14: + the prefill copy slot; the profile's expert scales (block / per output channel)
-            w["ffn"] = moe.shard_ffn(ck, L, rank, world, views=False, scales=ecfg.expert_scales)
+            # plan 14: + the prefill copy slot; the profile's expert scales (block / per output channel); the decode
+            # copy slots only where this layout decodes (`dp_decode`: the latency layout's prefill halves never decode
+            # here, and its NEFFs need those 3.19 GB of HBM per rank)
+            w["ffn"] = moe.shard_ffn(ck, L, rank, world, views=False, scales=ecfg.expert_scales,
+                                     decode_copies=ecfg.dp_decode)
             self.w[L] = C.to_device(w, self.dev)
             moe.decode_views(self.w[L]["ffn"])  # the 9 decode slots: views of the device's 10-slot stacks (no copy)
         w_head = mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size)
