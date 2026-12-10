@@ -154,6 +154,8 @@ def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
     e0 = (rank // (ecfg.world // ecfg.ep)) * EL
     ck.expert_rows = list(range(e0, e0 + EL))
     keep_cat = ecfg.impls.get("hc_mix")  # hc weight layout follows the hc_mix impl (_hc)
+    if keep_cat in ("nki", "nki_fused"):  # fail at load, not at the first trace, on a config the kernels lack
+        hc_ops.check_nki_config(cfg.rms_norm_eps, cfg.hc_count)
     P = TEXT_PREFIX
     t0 = time.time()
     tp, t = ecfg.tp, rank % ecfg.tp

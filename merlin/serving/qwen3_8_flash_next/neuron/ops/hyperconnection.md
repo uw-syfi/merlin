@@ -58,6 +58,22 @@ The projection for 48 layers uses the first region, 11 middle regions and the la
 and about 27 ms per prefill step. That gives `1/(1-(0.75*3.3/73 + 0.25*27/225)) - 1` ≈ +6.8%, which still needs an
 e2e confirmation.
 
+Engine-level parity: one process and one engine with identical weights, pools and inputs; profile_a, layers 0-7,
+block regions. Rel L2 of the final streams (`hidden.full`):
+
+| Phase | nki_fused vs torch | torch_cat vs torch | Run-to-run noise (torch / nki) | next_ids agreement |
+|---|---|---|---|---|
+| decode B=4 x 4, C=16384 | 9.1e-3 | 5.9e-3 | 0 / 0 | 256/256 |
+| prefill T=512, C=8192 | 3.5e-2 | 2.2e-2 | 1.1e-2 / 1.1e-2 | 32/32 |
+
+These numbers come from 8 layers with random weights. The prefill stack amplifies small perturbations: even the
+run-to-run noise reaches 1.1e-2.
+
+### Safeguards
+
+- `weights.load_rank_weights` calls `check_nki_config(eps, hc)` under `nki` / `nki_fused`. `prep_nki` rejects hidden sizes, lora ranks or inject row counts the kernels do not support.
+- `Engine.__init__` runs `nki_self_test` on the device before serving. It compares the kernels against torch at 2, 32 and 128 rows: mix, final mix (no inject) and combine+mix. It raises if any output exceeds 2e-2 rel L2 or is non-finite. Measured maximum: 3.6e-3. Cost: ~35 s, mostly compiles.
+
 ### Dead ends
 
 - The torch restructurings (bf16 stats, folded norm, `torch_cat`) are covered in `docs/KNOWN_DEAD_ENDS.md`.

@@ -81,3 +81,10 @@ def test_hc_combine_mix_sim(N):
     bm, bi = hcn.call_mix(hcn.hc_mix_torch, torch_new, hcn.shard_hc_weights(wb))
     assert _rel(mixed, em) < min(TOL, _rel(bm, em) + 1e-3)
     assert _rel(inj, ei) < min(TOL, _rel(bi, ei) + 1e-3)
+
+
+def test_prep_nki_rejects_unsupported_shapes():
+    wb, _, _ = _weights(False)
+    bad = dict(wb, up=wb["up"][:, :256].contiguous())  # lora rank 256: the kernel is built for 320
+    with pytest.raises(ValueError):
+        hcn.prep_nki(hcn.shard_hc_weights(bad), 2)

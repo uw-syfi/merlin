@@ -66,6 +66,9 @@ def prep_nki(w: dict, nprog: int = 2) -> dict:
     H = D // HC
     HH = H // nprog
     JC = HH // 128
+    if D != HC * H or H % (nprog * 128) or up.shape[-1] != 320 or (inj is not None and inj.shape[0] != HC):
+        raise ValueError(f"hc_nki supports hc={HC}, hidden % {nprog * 128} == 0, lora rank 320, {HC} inject rows; "
+                         f"got D={D}, up {tuple(up.shape)}, inject {None if inj is None else tuple(inj.shape)}")
     w1 = 1.0 + norm.float()
     wdf = down.float() if inj is None else torch.cat([down.float(), inj.float()], 0)  # [RP, D]
     RP = wdf.shape[0]
@@ -179,6 +182,63 @@ def _make_nki_kernels():
 
 
 _NKI_MIX, _NKI_COMBINE_MIX = _make_nki_kernels()  # built at import time: defining nki.jit kernels under dynamo fails
+
+
+def check_nki_config(eps: float, hc: int):
+    """Weight-prep guard for hc_mix "nki" / "nki_fused": the kernels hard-code eps 1e-6 and 4 streams."""
+    if _NKI_MIX is None:
+        raise RuntimeError("hc impl nki needs the NKI kernels (nki / libtorch_neuronx_lite not importable)")
+    if hc != HC or eps != EPS:
+        raise ValueError(f"hc_nki is built for hc={HC}, eps={EPS}; the model has hc={hc}, eps={eps}")
+
+
+def nki_self_test(device, hidden: int, rows=(2, 32, 128), run=None, log=print) -> dict:
+    """Device self-test of the hc_nki kernels against the torch ops on fixed random inputs (real shapes: hidden H,
+    lora rank 320): the mix (with and without inject) and the combine+mix, at decode (feature-on-partition path,
+    rows <= SMALL_N) and prefill (row path) row counts. Raises RuntimeError when any output is non-finite or its
+    rel L2 vs torch exceeds 2e-2 (bf16 tolerance; measured ~2.7e-3 decode, ~8e-4 prefill).
+    ``run(fn, *args)``: run one graph and return CPU tensors (default: ``runtime.compile`` on ``device``)."""
+    if run is None:
+        from ..runtime import compile as rt_compile
+
+        def run(fn, *args):
+            return [t.cpu() if t is not None else None for t in rt_compile(fn)(*args)]
+
+    g = torch.Generator().manual_seed(4321)
+    D = HC * hidden
+    rel = lambda a, b: float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30))  # noqa: E731
+    res, bad = {}, []
+    for final in (False, True):
+        w = {"norm": torch.randn(D, generator=g) * 0.1, "down": torch.randn(320, D, generator=g) * 0.02,
+             "up": torch.randn(D, 320, generator=g) * 0.02,
+             "inject": None if final else torch.randn(HC, D, generator=g) * 0.02}
+        w = shard_hc_weights({k: (v.bfloat16() if v is not None else None) for k, v in w.items()})
+        wd = to_device(prep_nki(w, nki_lnc()), device)
+        for n in rows:
+            x = (torch.randn(n, D, generator=g) * 0.5).bfloat16().to(device)
+            y = (torch.randn(n, hidden, generator=g) * 0.5).bfloat16().to(device)
+            ij = torch.randn(n, HC, generator=g).bfloat16().to(device)
+            out = {
+                "mix": (run(lambda x: hc_mix_nki(x, wd), x), run(lambda x: call_mix(hc_mix_torch, x, wd), x)),
+            }
+            if not final:
+                out["combine_mix"] = (run(lambda s, y, i: hc_combine_mix_nki(s, y, i, wd), x, y, ij),
+                                      run(lambda s, y, i: make_combine_mix(hc_mix_torch)(
+                                          s, y, i, wd["norm"], wd["down"], wd["up"], wd["inject"]), x, y, ij))
+            for op, (a, b) in out.items():
+                for j, (ta, tb) in enumerate(zip(a, b)):
+                    if ta is None and tb is None:
+                        continue
+                    key = f"{op}{'_final' if final else ''}[{n}].{j}"
+                    e = rel(ta, tb) if ta is not None and tb is not None else float("inf")
+                    res[key] = e
+                    if not (e < 2e-2 and bool(torch.isfinite(ta.float()).all())):
+                        bad.append(key)
+    log(f"hc_nki self-test {'FAILED ' + str(bad) if bad else 'ok'}: max rel vs torch {max(res.values()):.2e} "
+        f"over {len(res)} outputs")
+    if bad:
+        raise RuntimeError(f"hc_nki self-test failed on {bad}: {res}")
+    return res
 
 
 def _nki_check(w: dict, eps: float, hc: int):
