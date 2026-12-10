@@ -744,10 +744,10 @@ def main(argv=None) -> None:
         stage = "selftest"
         t_st = time.time()
 
-        def st_progress(rec):  # leader: one progress message per passed case (keeps the stall watchdog fed)
+        def st_progress(rec):  # leader: one progress message per case (keeps the stall watchdog fed); `run` sends a
+            # failing case's record too, before the rank exits with its code, so the text carries the verdict
             if link:
-                link.send(("warm", 0, total, f"selftest {rec['name']} PASS rel_err {rec['rel_err']:.2e}",
-                           rec["seconds"]))
+                link.send(("warm", 0, total, selftest.progress_text(rec), rec["seconds"]))
 
         st = selftest.run_engine(eng, args.rank, args.world, log, st_progress, stub=S.stub_enabled(),
                                  release=None if S.stub_enabled() else _release_quiet)

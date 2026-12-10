@@ -530,6 +530,13 @@ class _Watchdog:
             self.timer = None
 
 
+def progress_text(rec: dict) -> str:
+    """The leader's progress line for one case record of `run` (worker `st_progress`): its verdict and value. `run`
+    reports a failing case too, before the rank exits, so the verdict comes from the record (j6 of glm-8k1k-c128: a
+    hard-coded PASS made failing cases read as passing in the service log)."""
+    return f"selftest {rec['name']} {'PASS' if rec['ok'] else 'FAIL'} rel_err {rec['rel_err']:.2e}"
+
+
 def run(cases: list[Case], log, progress=None, timeout_s: float = TIMEOUT_S, exit: bool = True,
         release=None) -> list[dict]:
     """Run the cases in order (grouped by test); log one SELFTEST line per case; on the first failure exit with its

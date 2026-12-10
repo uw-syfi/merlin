@@ -64,6 +64,17 @@ def test_timeout_code():
     assert any("timeout" in ln for ln in lines)
 
 
+def test_progress_reports_the_verdict():
+    """`run` hands the leader's progress callback every case's record, the failing one included (before the exit), so
+    the leader's line must carry the record's verdict (j6 of glm-8k1k-c128: rank 0 logged SELFTEST FAIL moe_m32_router
+    4.565e-02 while the service log read "selftest moe_m32_router PASS rel_err 4.56e-02")."""
+    seen = []
+    cases = [Case("moe_m32_router", "moe_m32", lambda: 1e-3), Case("moe_m32_all9", "moe_m32", lambda: 4.36e-2)]
+    _, code, _ = _run(cases, progress=lambda rec: seen.append(selftest.progress_text(rec)))
+    assert code == selftest.exit_code("moe_m32", "fail") == 20
+    assert seen == ["selftest moe_m32_router PASS rel_err 1.00e-03", "selftest moe_m32_all9 FAIL rel_err 4.36e-02"]
+
+
 def test_boundary_tolerance_passes():
     out, code, _ = _run([Case("dsa_b8", "dsa_b8", lambda: selftest.TOL)])
     assert code is None and out[0]["ok"]
