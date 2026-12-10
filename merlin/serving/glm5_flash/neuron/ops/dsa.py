@@ -493,6 +493,27 @@ def use_decode_kernel(fn):
     return prev
 
 
+_DECODE_ISO = None
+
+
+def decode_iso_kernel():
+    """The row-position-independent decode attention kernel (`dsa_decode_nki.dsa_decode_tkg_iso`) as a `wrap_nki`
+    caller for `dsa_forward(decode_kernel=)` (the latency layout's multi-row decode), built on first use, outside any
+    traced region (not at import: registering it would renumber the kernels registered after it); None on a CPU-only
+    host without nki / libtorch_neuronx_lite."""
+    global _DECODE_ISO
+    if _DECODE_ISO is None:
+        try:
+            import nki
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from .dsa_decode_nki import dsa_decode_tkg_iso
+        except ImportError:
+            return None
+        _DECODE_ISO = wrap_nki(nki.jit(dsa_decode_tkg_iso))
+    return _DECODE_ISO
+
+
 def _make_front_kernel(name: str = "dsa_front_tkg"):
     """The NKI decode front (round 14, `dsa_front_nki.dsa_front_tkg`; plan 6: `name` = the bf16 entry
     `dsa_front_tkg_b16`) as a `wrap_nki` caller, built at import time; None
@@ -636,7 +657,7 @@ def mla_attention_decode(q, w, lat, slots, poolsel, pos):
     return torch.einsum("bhr,hvr->bhv", o_lat, w["w_uv"]).view(B, 1, Hl, V_DIM)
 
 
-def mla_attention_decode_front(q, w, lat, pk, slots, pos, qf, wf, C: int, debug: bool = False):
+def mla_attention_decode_front(q, w, lat, pk, slots, pos, qf, wf, C: int, debug: bool = False, kernel=None):
     """Decode (T == 1) with the NKI front (round 14 default): q [B, 1, Hl, 256] bf16, lat / pk the post-write caches
     [S, Cmax, 512] / [S, Cmax/4, 128], slots / pos [B] int32, qf [B, 32, 128] / wf [B, 1, 32] fp32 (`score_operands`), C
     the static context bucket -> (o [B, 1, Hl, 256], (scores [B, C/4] fp32, sel [B, C/4] fp32) or None).
@@ -644,7 +665,8 @@ def mla_attention_decode_front(q, w, lat, pk, slots, pos, qf, wf, C: int, debug:
     compaction) builds round 8's attention arguments (idxT, orow, bias) on device and `dsa_decode_nki.dsa_decode_tkg`
     attends: no torch scores, selection, compaction or bookkeeping between `project` and the attention kernel. The same
     q_lat / W_uv math as `mla_attention_decode`; an odd B gets one padded row (slot 0, pos 0, zero operands) and B above
-    DECODE_MAX_ROWS runs in static chunks, as there."""
+    DECODE_MAX_ROWS runs in static chunks, as there. kernel: another `wrap_nki` caller with the attention kernel's
+    signature (`decode_iso_kernel()`), else the production kernel."""
     B, T, Hl, _ = q.shape
     assert T == 1, "mla_attention_decode_front is the decode (T == 1) path"
     q_lat = torch.einsum("bhd,hdr->bhr", q.view(B, Hl, QK_DIM), w["w_uk"]) * SCALE  # [B, Hl, 512] bf16
@@ -665,6 +687,8 @@ def mla_attention_decode_front(q, w, lat, pk, slots, pos, qf, wf, C: int, debug:
         args = (q_lat[i:j].contiguous(), lat_rows, idxT, orow, bias)
         if _DECODE_ATTN_OVERRIDE is not None:
             outs.append(_DECODE_ATTN_OVERRIDE(*args))
+        elif kernel is not None:
+            outs.append(kernel[DECODE_PROGS](*args))
         elif _DECODE_ATTN is None:
             raise RuntimeError("mla_attention_decode needs the NKI kernel (nki / libtorch_neuronx_lite not importable)")
         else:
@@ -967,7 +991,8 @@ def mla_attention_prefill(q, w, lat, slots, poolsel, pos, C: int, bias=None):
 
 # ----------------------------------------------------------------------------- the op
 def dsa_forward(x, w, lat, ik, ig, slots, start, n_valid, C: int, select: str = "radix", attn: str = "auto",
-                debug: bool = False, pk=None, front: str = "auto", own_rows=None, mask_gather=None):
+                debug: bool = False, pk=None, front: str = "auto", own_rows=None, mask_gather=None,
+                decode_kernel=None):
     """One DSA step on one TP rank.
 
     x [B, T, 4096] bf16; w = shard_dsa(...) on device; lat/ik/ig caches [S, Cmax, 512|128|128] bf16 (mutated in
@@ -993,6 +1018,8 @@ def dsa_forward(x, w, lat, ik, ig, slots, start, n_valid, C: int, select: str = 
     Plan 17: own_rows (int32 [T / tp], `split_rows` of this TP rank) and mask_gather (the TP all-gather along dim 0)
     from the engine's prefill DSA region: with the fused front and PREFILL_FRONT_SPLIT, the front runs on the own rows
     only and the pool mask is gathered (`prefill_front_split`); the attention is unchanged. Ignored otherwise.
+    decode_kernel: the attention kernel of the NKI decode front path (`mla_attention_decode_front`'s kernel; the latency
+    layout passes `decode_iso_kernel()` at R > 1 rows); None = the production kernel. Ignored on every other path.
     With debug=True returns a dict with `y`, `scores` [B,T,C/4], `poolsel` [B,T,C/4] too.
     """
     B, T, D = x.shape
@@ -1025,7 +1052,8 @@ def dsa_forward(x, w, lat, ik, ig, slots, start, n_valid, C: int, select: str = 
         pk_write(pk, ws, j.view(B, 1), own.view(B, 1, IDX_DIM))
         qf, wf = score_operands(q_idx.view(B, T, IDX_HEADS, IDX_DIM), wts.view(B, T, IDX_HEADS), 0, 1,
                                 pk.dtype == torch.bfloat16)
-        o, dbg = mla_attention_decode_front(q.view(B, T, Hl, QK_DIM), w, lat, pk, slots, start, qf, wf, C, debug)
+        o, dbg = mla_attention_decode_front(q.view(B, T, Hl, QK_DIM), w, lat, pk, slots, start, qf, wf, C, debug,
+                                            kernel=decode_kernel)
         y = lin(o.reshape(B * T, Hl * V_DIM), w["o"]).float().view(B, T, HIDDEN)
         if debug:
             return {"y": y, "scores": dbg[0].view(B, T, -1), "poolsel": dbg[1].view(B, T, -1) > 0}

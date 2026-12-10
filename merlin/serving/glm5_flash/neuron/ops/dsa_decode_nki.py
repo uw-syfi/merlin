@@ -53,8 +53,17 @@ Per program (static unroll, no `fori_loop`):
   arms      K2 (`dsa_decode_tkg_k2`): K1 with softmax groups of 4 rows over the same min(Bp, 8) gather buffers (group
             2's logits can overlap group 1's softmax). K3 (`dsa_decode_tkg_k3`, bench only): K1 + W_uv applied from o^T
             (stationary o^T[:, c, head h's rows] [128 d, G], moving w_uv^T[h, c] [128 d, 256], 4 chunks in fp32 PSUM)
-            -> o [B, Hl, 256]. Every entry is a thin wrapper whose own text names its arm and the impl revision (the NKI
-            compile cache keys on the entry's source only).
+            -> o [B, Hl, 256]. ISO (`dsa_decode_tkg_iso`, the latency layout's multi-row decode): K1 with the
+            row-position-independent denominators below. Every entry is a thin wrapper whose own text names its arm and
+            the impl revision (the NKI compile cache keys on the entry's source only).
+  iso       a row's tail tokens sit on partitions 4 b'..4 b' + 3 (b' = its program-local index), so in the denominators
+            above its tail weights are added into those partitions' 16-block selection sums before the partition sum
+            and their rounding depends on b' (and on nothing else). ISO zeroes the tail block of E once P = bf16(E) is
+            taken (an exact +0.0: the per-partition sums cover the 16 selection blocks, pool p on partition p for
+            every b'), splits the tail weights [128, (row, h)] exactly into 3 bf16 parts of their own and accumulates
+            their partition sums into the same PSUM denominators after the selection's: every value a row's
+            denominator adds is then independent of b' (its 4 tail weights on its own partitions, an exact 0 on every
+            other partition) and of its batch mates. o differs from K1's only in the denominators' rounding.
 Dropped keys get -1e30 added (their exp is exactly 0; every row keeps >= 1 key: the open pool's token pos when
 (pos + 1) % 4 != 0, else the just-completed pool, which is visible and therefore selected).
 
@@ -138,10 +147,17 @@ def dsa_decode_tkg_lse(q_lat, lat_rows, idxT, orow, bias):
     return _decode(q_lat, lat_rows, idxT, orow, bias, flip=True, sgroup=GROUP_MAX, rev="s3a.1", lse=True)
 
 
-def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, lse=False):
+def dsa_decode_tkg_iso(q_lat, lat_rows, idxT, orow, bias):
+    """Arm K1 with row-position-independent denominators (module docstring "iso"; impl rev iso.1): each row's o_lat is
+    bitwise the same at every position in the call and with any batch mates. The latency layout's (l64) decode
+    attention at R > 1 rows (C2 / C4 and the C1 MTP verify), `dsa.decode_iso_kernel`."""
+    return _decode(q_lat, lat_rows, idxT, orow, bias, flip=True, sgroup=GROUP_MAX, rev="iso.1", iso=True)
+
+
+def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, lse=False, iso=False):
     """The kernel body; `flip` (P x lat orientation), `sgroup` (rows per softmax group) and `w_uvT` (in-kernel W_uv)
     pick the arm (module docstring); `rev` only tags the entries' source text; `lse` (AgentX stage 3a) adds the
-    statistics output (`dsa_decode_tkg_lse`)."""
+    statistics output (`dsa_decode_tkg_lse`); `iso` sums the open-pool tail weights apart (`dsa_decode_tkg_iso`)."""
     B, Hl, Rq = q_lat.shape
     NR, W = lat_rows.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
@@ -162,6 +178,7 @@ def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, ls
     kernel_assert(Bp % NB == 0 and NB % G == 0,
                   f"dsa_decode_tkg rows per program {Bp} must be a multiple of the buffers {NB} and of the group {G}")
     kernel_assert(w_uvT is None or flip, "the in-kernel W_uv needs the flipped P x lat (o^T)")
+    kernel_assert(not iso or flip, "the row-position-independent denominators are built on the flipped P x lat (K1)")
     GH = G * Hl
     T4 = KPOOL * Bp  # tail partitions: token i of program row b on partition 4 b + i
     f32, i32, bf16 = nl.float32, nl.int32, q_lat.dtype
@@ -319,10 +336,17 @@ def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, ls
         nisa.activation(dst=E, op=nl.exp, data=E)
         P = nl.ndarray((PMAX, G, NBLK, Hl), dtype=bf16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=P, src=E, engine=nisa.engine.vector)
+        if iso:  # the tail weights apart; the per-partition sums below then cover the 16 selection blocks only
+            et = nl.ndarray((PMAX, G, Hl), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=et, src=E[:, :, NTOK, :], engine=nisa.engine.vector)
+            nisa.memset(dst=E[:, :, NTOK, :], value=0.0)
         rs = nl.ndarray((PMAX, G, Hl), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_reduce(dst=rs, op=nl.add, data=E.permute((0, 1, 3, 2)), axis=3)
         parts = [nl.ndarray((PMAX, G, Hl), dtype=bf16, buffer=nl.sbuf) for _ in range(3)]
         _split3(parts, rs, nl.ndarray((PMAX, G, Hl), dtype=f32, buffer=nl.sbuf))
+        if iso:
+            tparts = [nl.ndarray((PMAX, G, Hl), dtype=bf16, buffer=nl.sbuf) for _ in range(3)]
+            _split3(tparts, et, nl.ndarray((PMAX, G, Hl), dtype=f32, buffer=nl.sbuf))
 
         if not flip:
             ps_d = nl.ndarray((Hl, G), dtype=f32, buffer=nl.psum)  # denominators [h, row]
@@ -352,6 +376,9 @@ def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, ls
         ps_db = nl.ndarray((PMAX, GH), dtype=f32, buffer=nl.psum)
         for k in range(3):
             nisa.nc_matmul(dst=ps_db, stationary=ones_sq, moving=parts[k].reshape((PMAX, GH)), accumulate=k > 0)
+        if iso:  # the tail's partition sums after the selection's, into the same fp32 PSUM denominators
+            for k in range(3):
+                nisa.nc_matmul(dst=ps_db, stationary=ones_sq, moving=tparts[k].reshape((PMAX, GH)), accumulate=True)
         invb = nl.ndarray((PMAX, GH), dtype=f32, buffer=nl.sbuf)
         nisa.reciprocal(dst=invb, data=ps_db)
         if lse:  # AgentX stage 3a: the group's (-max, denominator) per (row, head) column -> stats
