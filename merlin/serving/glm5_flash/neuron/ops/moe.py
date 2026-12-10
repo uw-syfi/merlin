@@ -101,16 +101,16 @@ def _mlp_shard(ck, prefix, inter, rank, world):
     return {"sh_gu": torch.cat([gw, uw], 0), "sh_gu_s": torch.cat([gs, us], 0), "sh_dn": dw, "sh_dn_s": ds}
 
 
-# i15-gpu plan 1: the routed experts' gate|up / down re-encoded once at load to one fp32 scale per output channel
-# (`moe_pc.reencode`; the task's precision_allowance `routed_expert_weight_reencoding`): the shard then holds the
-# re-encoded FP8 bytes (one copy, same layout) and the channel scales w_gu_c [E, 2I] / w_dn_c [E, H] instead of the
-# block scales w_gu_s / w_dn_s (PC_COPY_KEYS); every routed kernel reads them (`is_pc`): the prefill kernel
-# `moe_fp8_prefill_iprbw` (BF16 rows) and the decode kernel `moe_fp8_rows_tkg_pc`.
-# PER_CHANNEL = False builds the block-scaled shard (and runs the parent's kernels).
-# c64-mtp plan 1: False. The c64-mtp contract allows only the checkpoint's FP8 128x128 block-scaled weights (or BF16
-# dequant) and BF16 activations into them: no per-channel re-encode, no e4m3 activation rows. The C64 MTP verify is
-# 16 rows per DP group (M 64), within the served block-scaled kernel's limit (BLOCK_MAX_M).
-PER_CHANNEL = False
+# i15-gpu plan 1: `shard_ffn(scales="channel")` re-encodes the routed experts' gate|up / down once at load to one fp32
+# scale per output channel (`moe_pc.reencode`; the task's precision_allowance `routed_expert_weight_reencoding`): the
+# shard then holds the re-encoded FP8 bytes (one copy, same layout) and the channel scales w_gu_c [E, 2I] / w_dn_c
+# [E, H] instead of the block scales w_gu_s / w_dn_s (PC_COPY_KEYS); every routed kernel reads them (`is_pc`): the
+# prefill kernel `moe_fp8_prefill_iprbw` (BF16 rows) and the decode kernel `moe_fp8_rows_tkg_m128_pc`. scales="block"
+# (the default) builds the block-scaled shard (and runs the parent's kernels). The service picks it per profile
+# (`Profile.expert_scales` -> `EngineConfig.expert_scales`): "channel" only where the contract allows the re-encode
+# (C128); c64-mtp plan 1: the C64 contract allows only the checkpoint's FP8 128x128 block-scaled weights (or BF16
+# dequant) and BF16 activations into them.
+EXPERT_SCALES = ("block", "channel")
 PC_COPY_KEYS = ("w_gu", "w_gu_c", "w_dn", "w_dn_c")
 
 PREFILL_COPY = True  # plan 14: MoE shards carry the prefill copy slot (moe_placement "prefill copy slot"); False: the
@@ -214,7 +214,8 @@ def require_gu_natural(w: dict, who: str) -> None:
                          f"prefill M > AUTO_DENSE_MAX_M); use the FP8 kernels, or moe.gu_natural for a reference")
 
 
-def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = True, moe: bool | None = None) -> dict:
+def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = True, moe: bool | None = None,
+              scales: str = "block") -> dict:
     """One rank's FFN weights for `layer` (CPU tensors; move with `common.to_device`).
 
     Dense layers: 1/world of the 12288 intermediate (384 = 3 FP8 blocks at world 32).
@@ -227,7 +228,13 @@ def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = Tru
     table experts, then the rank's copy) as w_gu10 / w_gu_s10 / w_dn10 / w_dn_s10, with the prefill slot tensors
     pf_slot_ids / pf_keep; w_gu / w_gu_s / w_dn / w_dn_s (what decode and every 9-slot path read) are the
     [:9] views of them (`decode_views`). views=False leaves the views out (the engine adds them after the move to the
-    device, so the 9 slots are not stored twice)."""
+    device, so the 9 slots are not stored twice).
+    scales: the routed experts' FP8 scales, "block" (the checkpoint's 128x128 block scales) or "channel" (i15-gpu
+    plan 1: re-encoded to one fp32 scale per output channel, `moe_pc.reencode`; the shared expert and the dense MLP keep
+    their block scales either way)."""
+    if scales not in EXPERT_SCALES:
+        raise ValueError(f"shard_ffn: expert scales {scales!r} not in {EXPERT_SCALES}")
+    pc = scales == "channel"
     if cfg is None:
         from merlin.serving.glm5_flash.reference.config import TextConfig
 
@@ -257,7 +264,7 @@ def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = Tru
         dn.append(dw.t())
         dns.append(ds.t())
     st = lambda t: torch.stack(t).contiguous()  # noqa: E731
-    if PER_CHANNEL:  # i15-gpu plan 1: per-output-channel re-encoding (one FP8 copy; no block scales kept)
+    if pc:  # i15-gpu plan 1: per-output-channel re-encoding (one FP8 copy; no block scales kept)
         qgu, cgu = moe_pc.reencode(st(gu), st(gus))
         qdn, cdn = moe_pc.reencode(st(dn), st(dns))
         stacked = dict(w_gu=relayout_gu(qgu), w_gu_c=cgu, w_dn=qdn, w_dn_c=cdn)
@@ -265,7 +272,7 @@ def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = Tru
         stacked = dict(w_gu=relayout_gu(st(gu)), w_gu_s=st(gus), w_dn=st(dn), w_dn_s=st(dns))  # plan 19: gate|up tiles
     n9 = PL.EXPERTS_PER_RANK
     if dec:  # plan 4: the 13-row stacks (incl. the scale columns); every narrower tensor is a view (`decode_views`)
-        if PER_CHANNEL:  # plan 4 (gpu-mtp): the per-channel decode kernel's channel-scale columns
+        if pc:  # plan 4 (gpu-mtp): the per-channel decode kernel's channel-scale columns
             stacked.update(w_gu_sc=gu_chan_cols(stacked["w_gu_c"]), w_dn_sc=dn_chan_cols(stacked["w_dn_c"]))
         else:
             stacked.update(w_gu_sc=gu_scale_cols(stacked["w_gu_s"]), w_dn_sc=dn_scale_cols(stacked["w_dn_s"]))
@@ -280,7 +287,7 @@ def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = Tru
     out["slot_ids"] = PL.slot_ids(layer, rank)
     out[GU_TILED] = GU_TILE_ROWS  # plan 19: w_gu (w_gu10) hold the [128 x 4 KiB] tiles
     if not dec:
-        if PER_CHANNEL:  # the decode kernel's channel-scale columns (`moe_fp8_rows_tkg_pc`)
+        if pc:  # the decode kernel's channel-scale columns (`moe_fp8_rows_tkg_m128_pc`)
             out.update(w_gu_sc=gu_chan_cols(stacked["w_gu_c"][:n9]), w_dn_sc=dn_chan_cols(stacked["w_dn_c"][:n9]))
         else:
             out.update(w_gu_sc=gu_scale_cols(stacked["w_gu_s"][:n9]), w_dn_sc=dn_scale_cols(stacked["w_dn_s"][:n9]))

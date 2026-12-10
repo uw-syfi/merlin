@@ -640,7 +640,8 @@ class Engine:
         for L in self.layers:
             w = {"hc": mhc.shard_hc(ck, L)}
             w["attn"] = (dsa.shard_dsa if self.cfg.is_dsa(L) else kda.shard_kda)(ck, L, self.tp_rank, self.tp)
-            w["ffn"] = moe.shard_ffn(ck, L, rank, world, views=False)  # plan 14: + the prefill copy slot
+            # plan 14: + the prefill copy slot; the profile's expert scales (block / per output channel)
+            w["ffn"] = moe.shard_ffn(ck, L, rank, world, views=False, scales=ecfg.expert_scales)
             self.w[L] = C.to_device(w, self.dev)
             moe.decode_views(self.w[L]["ffn"])  # the 9 decode slots: views of the device's 10-slot stacks (no copy)
         self.w_head = C.to_device(mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size), self.dev)

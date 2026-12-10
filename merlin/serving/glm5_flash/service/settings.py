@@ -36,14 +36,25 @@ DECODE_BUCKETS = (8, 16)  # rows per DP group (TP-divisible buckets; padded when
 # 8k1k decode contexts are 6554..9216: a 512-token ladder there; 2048/4096/6144 serve prefill chunks and short prompts.
 CONTEXT_BUCKETS = (2048, 4096, 6144) + tuple(range(6656, CMAX + 1, 512))
 EOS_IDS = (154820, 154827, 154829)  # generation_config.json
-DTYPE = ("bf16 activations, fp8 e4m3 weights (128x128 block scales: dequantized to bf16 in-graph, except the decode MoE "
-         "(<= 128 gathered rows), whose NKI kernel streams the active experts' fp8 bytes once per work item of <= 16 "
-         "routed rows, gathers / scatters the rows exactly on TensorE and applies the block scales to fp32 partial "
-         "products); decode mHC (<= 16 rows per rank) as fused NKI kernels (fp32 norm / Sinkhorn, bf16 mix inputs with "
-         "fp32 accumulation); bf16 DSA pooled-key cache (fp32 means of 4 bf16 index keys, rounded once) and bf16 decode "
-         "indexer operands (fp32 sums and scores, exact top-512); fp32 cross-rank partials (round 13: the world and TP "
-         "reduce-scatters sum fp32, one bf16 rounding in hc_post) except the prefill MoE partial (i15 plan 30: born "
-         "bf16, world reduce-scatter in bf16); MTP k = 1 or 3 by profile (checkpoint layer 45, same numerics)")
+# /config.dtype per Profile.expert_scales (`dtype`): the text after the weights' description is the same for both
+_DTYPE_REST = ("decode mHC (<= 16 rows per rank) as fused NKI kernels (fp32 norm / Sinkhorn, bf16 mix inputs with "
+               "fp32 accumulation); bf16 DSA pooled-key cache (fp32 means of 4 bf16 index keys, rounded once) and bf16 "
+               "decode indexer operands (fp32 sums and scores, exact top-512); fp32 cross-rank partials (round 13: the "
+               "world and TP reduce-scatters sum fp32, one bf16 rounding in hc_post) except the prefill MoE partial "
+               "(i15 plan 30: born bf16, world reduce-scatter in bf16); MTP k = 1 or 3 by profile (checkpoint layer 45, "
+               "same numerics)")
+DTYPES = {
+    "block": ("bf16 activations, fp8 e4m3 weights (128x128 block scales: dequantized to bf16 in-graph, except the "
+              "decode MoE (<= 128 gathered rows), whose NKI kernel streams the active experts' fp8 bytes once per work "
+              "item of <= 16 routed rows, gathers / scatters the rows exactly on TensorE and applies the block scales to "
+              "fp32 partial products); " + _DTYPE_REST),
+    "channel": ("bf16 activations, fp8 e4m3 weights (128x128 block scales, dequantized to bf16 in-graph, except the "
+                "routed experts: re-encoded once at load to one fp32 scale per output channel (i15-gpu plan 1: the "
+                "fp32 product of each byte and its block / channel scale ratio, rounded once to e4m3), one fp8 copy, no "
+                "block scales; their prefill and decode NKI kernels feed the fp8 bytes to TensorE against bf16 rows "
+                "(fp32 PSUM sums over all of K, scaled per channel on the evacuation), the decode kernel streaming the "
+                "active experts' fp8 bytes once per work item of <= 16 routed rows); " + _DTYPE_REST),
+}
 
 # Per-DP-group row cap (round 3): after warm-up each replica's rank 0 times CAP_PROBE_STEPS steady full-width decode
 # steps of each CAP_PROBE_SHAPES shape; if both medians are <= C128_MAX_STEP_MS the replica serves up to 16 rows per
@@ -154,6 +165,11 @@ class Profile:
     # site fusion"): 0 the unfused site; 2 on the AgentX C1 profiles, whose every verify step is solo (14 one-request
     # sites per step). It applies to one-request sites on the CP-striped arena only.
     dsa_cp_fuse: int = 0
+    # The routed experts' FP8 weight scales (EngineConfig.expert_scales -> `moe.shard_ffn`; /config.expert_scales and
+    # /config.dtype report it): "block" = the checkpoint's 128x128 block scales; "channel" = re-encoded once at load to
+    # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
+    # per-channel prefill (`moe_fp8_prefill_iprbw`) and decode (`moe_fp8_rows_tkg_m128_pc`) kernels
+    expert_scales: str = "block"
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -177,7 +193,12 @@ PROFILES = {
     # MoE M 64, block-scaled), quad KDA chain, 3 chained drafts, device prefix acceptance
     "C32": Profile("C32", 32, (8,), 4, spec_rows=(16,), mtp_k=3),
     "C64": Profile("C64", 64, (8,), 8),
-    "C128": Profile("C128", 128, (8, 16), 16, spec_rows=(16, 32)),
+    # glm-8k1k-i15-gpu-mtp (1,351.8 tok/s/chip, b023585e / j21): MTP k = 1, 16 requests x 2 verify rows per DP group,
+    # routed experts per output channel. That task launched R1, whose cap probe gave row cap 16 (C 128); here C128 pins
+    # it and carries the per-channel experts. R1 keeps block scales: it is also the C 64 service (row cap 8), whose
+    # contract allows only the checkpoint's block-scaled FP8 weights (c64-mtp plan 1). The per-channel re-encode (about
+    # 2.4% RMS weight change against the block scales) is allowed for 8k1k C128 by the operator ruling of 2026-12-10.
+    "C128":Profile("C128", 128, (8, 16), 16, spec_rows=(16, 32), expert_scales="channel"),
 }
 
 # AgentX stage 0 (design study 001; tasks glm-agentx-c1 / glm-agentx-c22): contexts up to 262,144 tokens on the 2 x 32
@@ -514,7 +535,12 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
                         dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
-                        small_from_ctx=prof.small_from_ctx)
+                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales)
+
+
+def dtype(prof: Profile | None = None) -> str:
+    """/config.dtype: the numerics of `prof` (its routed experts' FP8 scales, Profile.expert_scales)."""
+    return DTYPES[(prof or profile()).expert_scales]
 
 
 def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:

@@ -74,6 +74,10 @@ class EngineConfig:
     # the step's context bucket is >= small_from_ctx (below it the full chunk is cheap); warmed at every such bucket.
     small_prefill: tuple[int, ...] = ()
     small_from_ctx: int = 32768
+    # The routed experts' FP8 weight scales (`moe.shard_ffn` scales): "block" (the checkpoint's 128x128 block scales) or
+    # "channel" (i15-gpu plan 1: re-encoded at load to one fp32 scale per output channel; the per-channel prefill /
+    # decode kernels). Every MoE shard of the engine, the MTP layer's included, is built with it.
+    expert_scales: str = "block"
 
     @property
     def spec_n(self) -> int:

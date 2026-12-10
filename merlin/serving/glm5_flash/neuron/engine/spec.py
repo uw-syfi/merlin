@@ -64,11 +64,12 @@ MTP_LAYER = 45
 D = 4096
 
 
-def shard_mtp(ck, rank: int, tp_rank: int, tp: int, world: int) -> dict:
+def shard_mtp(ck, rank: int, tp_rank: int, tp: int, world: int, scales: str = "block") -> dict:
     """This rank's MTP layer (checkpoint layers.45, DeepSeek-V3 style, no mHC): the whole eh_proj [4096, 8192] bf16
     (each rank projects its own sequence-parallel rows), the five norms, the DSA attention on TP shard tp_rank (as the
     main DSA layers) and the MoE over the world (`moe.shard_ffn` with layer 44's placement tables, moe_placement
-    MTP_TABLE_LAYER). The head and the embedding are the main model's (`Engine.w_head`)."""
+    MTP_TABLE_LAYER; scales: the routed experts' FP8 scales, as the main layers'). The head and the embedding are the
+    main model's (`Engine.w_head`)."""
     from ..ops import dsa, moe
 
     p = f"layers.{MTP_LAYER}."
@@ -81,7 +82,7 @@ def shard_mtp(ck, rank: int, tp_rank: int, tp: int, world: int) -> dict:
     return {"eh": eh, "enorm": norm("enorm"), "hnorm": norm("hnorm"), "in_norm": norm("input_layernorm"),
             "post_norm": norm("post_attention_layernorm"), "head_norm": norm("shared_head.norm"),
             "attn": dsa.shard_dsa(ck, MTP_LAYER, tp_rank, tp),
-            "ffn": moe.shard_ffn(ck, MTP_LAYER, rank, world, views=False, moe=True)}
+            "ffn": moe.shard_ffn(ck, MTP_LAYER, rank, world, views=False, moe=True, scales=scales)}
 
 
 # ------------------------------------------------------------------------------------------- pure helpers (CPU-tested)
@@ -332,7 +333,7 @@ def load(eng, ck) -> None:
     """Engine construction (mtp_k 1): the MTP layer's weights (its DSA caches: `alloc_pools`, with the main pools)."""
     from ..ops import moe
 
-    eng.wm = C.to_device(shard_mtp(ck, eng.rank, eng.tp_rank, eng.tp, eng.world), eng.dev)
+    eng.wm = C.to_device(shard_mtp(ck, eng.rank, eng.tp_rank, eng.tp, eng.world, eng.ecfg.expert_scales), eng.dev)
     moe.decode_views(eng.wm["ffn"])
 
 

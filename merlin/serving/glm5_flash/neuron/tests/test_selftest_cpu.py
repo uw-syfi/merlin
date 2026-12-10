@@ -75,18 +75,21 @@ NEG = -1.0e30
 class CpuEngine:
     """The attributes `device_cases` reads from an Engine, with the rank's layer-3 weights on CPU. `mtp_k` 0 (the
     default): the plain engine, whose cases are exactly `case_names` over `ALL_TESTS`; an MTP engine adds its verify
-    cases (test_mtp_engine_adds_its_verify_cases)."""
+    cases (test_mtp_engine_adds_its_verify_cases). prof: the service profile (default: this process's); its
+    expert_scales encode the FFN shard as the Engine does (`moe.shard_ffn` scales=EngineConfig.expert_scales: C128 is
+    per-channel)."""
 
-    def __init__(self, rank: int, world: int = 32, tp: int = 8, mtp_k: int = 0):
+    def __init__(self, rank: int, world: int = 32, tp: int = 8, mtp_k: int = 0, prof=None):
         from merlin.serving.glm5_flash.reference.config import TextConfig
         from merlin.serving.glm5_flash.reference.weights import Checkpoint
 
         self.cfg = TextConfig.from_model_dir(MODEL_DIR)
         ck = Checkpoint(self.cfg.model_dir)
-        self.ecfg = dataclasses.replace(S.engine_config(world=world, tp=tp), mtp_k=mtp_k)
+        self.ecfg = dataclasses.replace(S.engine_config(world=world, tp=tp, prof=prof), mtp_k=mtp_k)
         self.tp, self.tp_rank, self.dev = tp, rank % tp, torch.device("cpu")
         L = selftest.LAYER
-        self.w = {L: {"ffn": moe.shard_ffn(ck, L, rank, world, self.cfg), "attn": dsa.shard_dsa(ck, L, rank % tp, tp),
+        ffn = moe.shard_ffn(ck, L, rank, world, self.cfg, scales=self.ecfg.expert_scales)
+        self.w = {L: {"ffn": ffn, "attn": dsa.shard_dsa(ck, L, rank % tp, tp),
                       "hc": mhc.shard_hc(ck, L)},
                   selftest.KDA_LAYER: {"attn": kda.shard_kda(ck, selftest.KDA_LAYER, rank % tp, tp)}}  # round 9
 
@@ -329,6 +332,77 @@ def test_reference_in_another_encoding_is_a_setup_error():
     eng.w[L]["ffn"] = moe.to_pc(eng.w[L]["ffn"])
     with pytest.raises(ValueError, match="reference shard per-channel False .* shard per-channel True"):
         selftest.device_cases(eng, 6, 32, lambda *a: None, compile_fn=lambda f: f)
+
+
+# glm-8k1k-c128 j6 (PR #115, C128 on per-channel experts): every rank failed moe_m32_router at 4.2-4.8e-2 because the
+# self-test's CPU reference shard kept the block scales while the engine served the re-encoded bytes. Rank 6 of
+# replica 0 (its log: "SELFTEST FAIL moe_m32_router 4.360e-02") on the C128 profile, as the Engine builds it.
+PC_RANK = 6
+J6_RANK6_M32_ROUTER = 4.360e-2  # rank_r0_06.log: the 9-slot router case's rel err against the block reference
+
+
+@pytest.fixture(scope="module")
+def pc_cases():
+    if not Path(MODEL_DIR, "config.json").exists():
+        pytest.skip(f"checkpoint not mounted at {MODEL_DIR}")
+    eng = CpuEngine(PC_RANK, mtp_k=S.PROFILES["C128"].mtp_k, prof=S.PROFILES["C128"])  # C128 as served: MTP k = 1
+    logs = []
+    cs = selftest.device_cases(eng, PC_RANK, 32, logs.append, compile_fn=lambda f: f)
+    return eng, cs, logs
+
+
+def test_pc_block_reference_is_the_j6_failure(pc_cases):
+    """The j6 figure is the per-channel re-encoding's own distance from the block-scaled checkpoint numerics, not a
+    kernel error: on rank 6's 9 table experts the fp32 per-channel reference (`moe_pc.emul_decode`, what the device
+    computes) differs from the block-scaled reference by exactly the rel err j6 logged (4.360e-02 > TOL), so a
+    per-channel engine checked against a block reference fails on every rank whatever its kernel does."""
+    from merlin.serving.glm5_flash.neuron.ops import moe_placement as PL
+    from merlin.serving.glm5_flash.reference.weights import Checkpoint
+
+    eng, _, _ = pc_cases
+    L, M = selftest.LAYER, 32
+    w_pc = eng.w[L]["ffn"]
+    w_blk = moe.shard_ffn(Checkpoint(eng.cfg.model_dir), L, PC_RANK, 32, eng.cfg)  # the reference before the fix
+    assert moe.is_pc(w_pc) and not moe.is_pc(w_blk) and eng.ecfg.expert_scales == "channel"
+    norm_w = Checkpoint(eng.cfg.model_dir).get(f"layers.{L}.post_attention_layernorm.weight")
+    x = selftest._normed_rows(M, moe.HIDDEN, seed=1000 + M, norm_w=norm_w)  # the case's rows (moe_case)
+    wts, ids = moe.router(x, w_blk)
+    aff = PL.python_affinities(wts, ids, L, PC_RANK)
+    err = selftest._rel(selftest.moe_reference(x, w_pc, aff), selftest.moe_reference(x, w_blk, aff))
+    assert abs(err - J6_RANK6_M32_ROUTER) < 5e-5 and err > selftest.TOL, err
+
+
+def test_pc_moe_cases_pass_against_the_served_encoding(pc_cases):
+    """The fix: on a per-channel engine the reference shard is per-channel too (`device_cases` builds it with
+    EngineConfig.expert_scales), so the decode MoE cases (the 9-slot router path, the route kernel, the fused 12-slot
+    owner-stage path, all 9 active, a hot expert) at M 32 and 64 pass far below TOL with the per-channel decode kernel
+    (`moe_fp8_rows_tkg_m128_pc`) under the simulator."""
+    _, cs, logs = pc_cases
+    lines = []
+    try:  # before the fix: "SELFTEST FAIL moe_m32_router 4.360e-02", exit 20 (j6's rank_r0_06.log)
+        recs = selftest.run([c for c in cs if c.name.startswith(("moe_m32_", "moe_m64_"))], lines.append, exit=False)
+    except selftest.SelfTestExit as ex:
+        pytest.fail(f"self-test exit {ex.code}: {lines}")
+    print([(r["name"], r["rel_err"]) for r in recs])
+    assert any("expert scales channel" in ln for ln in logs)
+    assert [r["name"] for r in recs] == [f"moe_m{M}_{r}" for M in (32, 64) for r in selftest.MOE_ROUTINGS]
+    assert all(r["ok"] and r["rel_err"] <= 2e-3 for r in recs), recs
+    fused = [ln for ln in logs if "fused 12-slot routed path vs fp32" in ln]
+    assert len(fused) == 2, logs  # the owner-stage path ran at M 32 and 64
+    assert all(float(ln.rsplit(" ", 1)[1]) <= 2e-3 for ln in fused), fused
+
+
+def test_pc_reference_in_another_encoding_is_a_setup_error(pc_cases):
+    """A reference shard whose encoding differs from the device shard's (the j6 bug: EngineConfig says block, the
+    engine's shard is per-channel, or the reverse) raises in `device_cases` (run_engine: setup error, exit 38) instead
+    of scoring the encodings' ~4e-2 distance as a kernel error."""
+    import dataclasses
+
+    eng, _, _ = pc_cases
+    bad = CpuEngine.__new__(CpuEngine)
+    bad.__dict__.update(eng.__dict__, ecfg=dataclasses.replace(eng.ecfg, expert_scales="block"))
+    with pytest.raises(ValueError, match="per-channel False .* per-channel True"):
+        selftest.device_cases(bad, PC_RANK, 32, lambda *a: None, compile_fn=lambda f: f)
 
 
 def test_mhc_cases_feed_hc_post_the_fp32_y(cases, monkeypatch):

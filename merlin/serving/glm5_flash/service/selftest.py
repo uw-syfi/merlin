@@ -14,8 +14,10 @@ Tests (each once per rank; rel err vs the CPU fp32 torch reference <= TOL = 2e-2
                     mapping from the table (`moe_placement.python_affinities`) bit for bit, else the case scores inf;
                     (b) and (c) give the affinities directly (unchanged). Reference: exact FP8 x block-scale dequant in
                     fp32 of this rank's 9 table experts, fp32 matmuls, clamped SwiGLU x routing weight rounded once to
-                    bf16 (the kernel's one rounding), fp32 down + sum. The reference shard must hold the device shard's
-                    expert encoding (block or per-channel scales, `moe.is_pc`): a mismatch is a setup error (38).
+                    bf16 (the kernel's one rounding), fp32 down + sum. The reference shard is built in the engine's
+                    expert encoding (`EngineConfig.expert_scales`): on a per-channel engine (C128) the reference is
+                    the re-encoded bytes x channel scales (`moe_pc.emul_decode`); a reference shard whose encoding
+                    differs from the device shard's (`moe.is_pc`) is a setup error (38).
                     i15 plan 21: moe_m64_router also runs the decode routing kernel (`moe.route_tables`, debug outputs)
                     on its rows with rows 14-15 of every 16 padded (`route_case_check`): the exact top-8 of its own fp32
                     choice values (lower id on ties), padded rows 0, the tables bit for bit `row_items` /
@@ -1749,18 +1751,22 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     assert cfg.is_moe(LAYER) and cfg.is_dsa(LAYER) and LAYER in eng.w, LAYER
     ck = Checkpoint(cfg.model_dir)
     t0 = time.time()
-    w_ffn = moe.shard_ffn(ck, LAYER, rank, world, cfg)  # CPU copy of exactly this rank's FFN shard
+    # CPU copy of exactly this rank's FFN shard, in the engine's expert encoding (EngineConfig.expert_scales): the MoE
+    # references emulate the bytes and scales the device holds, so a per-channel engine (C128) is checked against its
+    # re-encoded weights, not the checkpoint's block scales (glm-8k1k-c128 j6)
+    scales = eng.ecfg.expert_scales
+    w_ffn = moe.shard_ffn(ck, LAYER, rank, world, cfg, scales=scales)
     w_attn = dsa.shard_dsa(ck, LAYER, eng.tp_rank, eng.tp)
     norm_w = ck.get(f"layers.{LAYER}.post_attention_layernorm.weight")
-    log(f"self-test reference shards loaded in {time.time() - t0:.1f} s")
+    log(f"self-test reference shards loaded in {time.time() - t0:.1f} s (expert scales {scales})")
     dev = eng.dev
     wd_ffn, wd_attn = eng.w[LAYER]["ffn"], eng.w[LAYER]["attn"]
     # the MoE references emulate the reference shard's encoding (`moe_reference`, `moe_prefill_reference`: block scales
     # or per-channel, `moe.is_pc`): a reference in another encoding than the device shard's is a setup error (38), not
     # a ~4e-2 rel err charged to the kernel (glm-8k1k-c128 j6: per-channel device shard, block reference)
     if moe.is_pc(w_ffn) != moe.is_pc(wd_ffn):
-        raise ValueError(f"self-test reference shard per-channel {moe.is_pc(w_ffn)} but the engine's layer-{LAYER} "
-                         f"shard per-channel {moe.is_pc(wd_ffn)}")
+        raise ValueError(f"self-test reference shard per-channel {moe.is_pc(w_ffn)} (expert scales {scales!r}) but "
+                         f"the engine's layer-{LAYER} shard per-channel {moe.is_pc(wd_ffn)}")
     EL = w_ffn["w_gu"].shape[0]
     table_ids = PL.experts(LAYER, rank)  # round 13: this rank's 9 experts of the placement table (table order)
     assert EL == PL.EXPERTS_PER_RANK and w_ffn["slot_ids"].tolist() == [float(e) for e in table_ids], (EL, rank)

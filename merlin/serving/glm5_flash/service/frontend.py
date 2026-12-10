@@ -496,7 +496,8 @@ class Service:
         bench, basis = self.bench_concurrency()
         caps = [r.info.get("row_cap") for r in self.replicas]
         return {
-            "profile": self.prof.name, "model": S.MODEL_ID, "dtype": S.DTYPE, "layers": S.LAYERS,
+            "profile": self.prof.name, "model": S.MODEL_ID, "dtype": S.dtype(self.prof), "layers": S.LAYERS,
+            "expert_scales": e.expert_scales,  # the routed experts' FP8 scales: "block" or "channel" (per profile)
             "replicas": self.prof.replicas, "cores": self.prof.replicas * self.world, "world_per_replica": self.world,
             # axu1 chip audit: replica r's ranks sit one per logical core on cores [r * world, (r + 1) * world), so the
             # service occupies exactly cores / 4 whole Trainium2 chips (LNC2: 4 logical cores per chip)

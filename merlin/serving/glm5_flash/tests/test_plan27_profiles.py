@@ -275,3 +275,96 @@ def test_profile_mtp_default(monkeypatch):
         assert S.apply_profile_mtp("C32") == 0 == S.MTP_K
     finally:
         S.MTP_K = old
+
+
+def test_expert_scales_per_profile(tmp_path):
+    """C128 serves per-output-channel routed experts (glm-8k1k-i15-gpu-mtp's C 128 configuration); every other profile,
+    R1 (also the C 64 service) included, the checkpoint's block scales. The engine config carries the choice to
+    `moe.shard_ffn`, /config reports it (expert_scales, dtype); no module-level switch is left."""
+    import argparse
+
+    from merlin.serving.glm5_flash.neuron.ops import moe
+    from merlin.serving.glm5_flash.service import frontend
+
+    assert not hasattr(moe, "PER_CHANNEL")
+    for name, p in S.PROFILES.items():
+        want = "channel" if name == "C128" else "block"
+        assert p.expert_scales == want and want in moe.EXPERT_SCALES, name
+        assert S.engine_config(prof=p).expert_scales == want and S.dtype(p) == S.DTYPES[want], name
+    assert "per output channel" in S.DTYPES["channel"] and "per output channel" not in S.DTYPES["block"]
+    for name in ("C128", "R1", "C64"):
+        args = argparse.Namespace(profile=name, host="127.0.0.1", port=0, log_dir=str(tmp_path))
+        cfg = frontend.Service(args).config()
+        assert cfg["expert_scales"] == S.PROFILES[name].expert_scales and cfg["dtype"] == S.dtype(S.PROFILES[name])
+    with pytest.raises(ValueError):
+        moe.shard_ffn(None, 3, 0, 32, scales="row")
+
+
+def test_mtp_layer_shard_takes_the_expert_scales(monkeypatch):
+    """The MTP layer's MoE (`spec.shard_mtp`, layer 45 on layer 44's tables) is built with the engine's expert scales,
+    as the main layers' (`Engine.__init__` passes EngineConfig.expert_scales to both)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.engine import spec
+    from merlin.serving.glm5_flash.neuron.ops import dsa, moe
+
+    seen = []
+    monkeypatch.setattr(dsa, "shard_dsa", lambda *a, **k: {})
+    monkeypatch.setattr(moe, "shard_ffn", lambda *a, **k: seen.append(k) or {})
+
+    class Ck:
+        def raw(self, name):
+            return torch.zeros((spec.D, 2 * spec.D) if name.endswith("eh_proj.weight") else (spec.D,))
+
+    for scales in moe.EXPERT_SCALES:
+        spec.shard_mtp(Ck(), 0, 0, 8, 32, scales)
+        assert seen[-1]["scales"] == scales and seen[-1]["moe"] is True
+
+
+def test_selftest_moe_reference_takes_the_expert_scales(monkeypatch):
+    """The startup self-test builds its CPU MoE reference shard (`selftest.device_cases`) in the engine's expert
+    encoding (EngineConfig.expert_scales: per channel on C128, block on every other profile), so the decode (M 32 / 64 /
+    128) and prefill cases check the per-channel kernels C128 serves against per-channel numerics. A reference in
+    another encoding than the device shard's is refused (ValueError: run_engine's setup error, exit 38), never scored
+    as a kernel error (glm-8k1k-c128 j6: a block reference failed every rank at 4.2-4.8e-2)."""
+    from types import SimpleNamespace
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa, moe
+    from merlin.serving.glm5_flash.reference import weights
+    from merlin.serving.glm5_flash.service import selftest
+
+    class PastGuard(Exception):
+        """The fake shard's first expert read: `device_cases` got past the encoding guard to build its cases."""
+
+    class Shard(dict):
+        def __getitem__(self, key):
+            if key == "w_gu":
+                raise PastGuard
+            return super().__getitem__(key)
+
+    built = []
+
+    def shard_ffn(ck, layer, rank, world, cfg=None, scales="block", **kw):
+        built.append(scales)
+        return Shard({"w_gu_c" if scales == "channel" else "w_gu_s": None})  # the key `moe.is_pc` reads
+
+    monkeypatch.setattr(weights, "Checkpoint", lambda model_dir: SimpleNamespace(get=lambda name: None))
+    monkeypatch.setattr(moe, "shard_ffn", shard_ffn)
+    monkeypatch.setattr(dsa, "shard_dsa", lambda *a, **k: {})
+    L = selftest.LAYER
+    cfg = SimpleNamespace(is_moe=lambda layer: True, is_dsa=lambda layer: True, model_dir="")
+
+    def device_cases(prof, device_scales):
+        eng = SimpleNamespace(cfg=cfg, ecfg=S.engine_config(prof=prof), tp=8, tp_rank=0, dev="cpu",
+                              w={L: {"ffn": shard_ffn(None, L, 0, 32, scales=device_scales), "attn": {}}})
+        built.clear()
+        selftest.device_cases(eng, 0, 32, lambda *a: None, compile_fn=lambda f: f)
+
+    for name, p in S.PROFILES.items():
+        with pytest.raises(PastGuard):
+            device_cases(p, p.expert_scales)
+        assert built == [p.expert_scales], name
+    with pytest.raises(ValueError, match=r"per-channel True \(expert scales 'channel'\) .* per-channel False"):
+        device_cases(S.PROFILES["C128"], "block")
+    with pytest.raises(ValueError, match=r"per-channel False \(expert scales 'block'\) .* per-channel True"):
+        device_cases(S.PROFILES["C64"], "channel")
