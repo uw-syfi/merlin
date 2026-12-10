@@ -23,6 +23,10 @@ ROOT = Path(__file__).resolve().parents[4]
 TASK_C32 = ROOT / ".vibesys" / "tasks" / "glm-agentx-uc-c32"
 TASK_C1 = ROOT / ".vibesys" / "tasks" / "glm-agentx-uc-c1"
 EVALUATOR = ROOT / ".vibesys" / "evaluators" / "glm5-flash"
+# The lock, contract and CLI tests read the GLM vibesys tasks and their shared evaluator, which are not in every
+# checkout (main has no .vibesys/tasks/glm-agentx-uc-* yet): they skip without them. The parsing tests always run.
+_TASKS_MISSING = [str(p.relative_to(ROOT)) for p in (TASK_C32, TASK_C1, EVALUATOR) if not p.is_dir()]
+needs_tasks = pytest.mark.skipif(bool(_TASKS_MISSING), reason=f"no GLM vibesys task files here: {_TASKS_MISSING}")
 
 
 def _evaluator_module(name: str):
@@ -41,6 +45,7 @@ def contracts():
     return _evaluator_module("contract")
 
 
+@needs_tasks
 def test_both_tasks_pin_the_evaluator_in_this_checkout():
     assert R.verify_lock(TASK_C32) == EVALUATOR
     assert R.verify_lock(TASK_C1) == EVALUATOR
@@ -53,6 +58,7 @@ def _copy_task(tmp_path: Path) -> Path:
     return tmp_path / ".vibesys" / "tasks" / TASK_C32.name
 
 
+@needs_tasks
 def test_a_changed_added_or_removed_evaluator_file_is_refused(tmp_path):
     task = _copy_task(tmp_path)
     ev = tmp_path / ".vibesys" / "evaluators" / "glm5-flash"
@@ -83,6 +89,7 @@ def _strip_run_fields(c: dict) -> dict:
     return c
 
 
+@needs_tasks
 def test_contract_overrides_only_the_run_fields(contracts):
     base = contracts.load(TASK_C32)
     c = R.build_contract(contracts, TASK_C32, profile="AGENTX_UC_C16", concurrency=16, duration_s=3600, entries=80,
@@ -105,6 +112,7 @@ def test_contract_overrides_only_the_run_fields(contracts):
     assert not [a for a in cmd if "unsafe" in a or "scenario" in a]
 
 
+@needs_tasks
 def test_c1_contract_keeps_its_task_headline_and_grace(contracts):
     c = R.build_contract(contracts, TASK_C1, profile=None, concurrency=None, duration_s=3600, entries=16, grace_s=None)
     m = c["measurement"]
@@ -115,6 +123,7 @@ def test_c1_contract_keeps_its_task_headline_and_grace(contracts):
     assert c32["measurement"]["timeout_seconds"] == 10800 and c32["measurement"]["headline"] == "agentx_uc_c32_tput_per_chip"
 
 
+@needs_tasks
 @pytest.mark.parametrize("kw, match", [
     (dict(duration_s=899), "unsafe-override"),
     (dict(concurrency=32), "bench_concurrency 16"),
@@ -128,6 +137,7 @@ def test_contract_refuses_what_the_task_would_refuse(contracts, kw, match):
         R.build_contract(contracts, TASK_C32, **dict(args, **kw))
 
 
+@needs_tasks
 def test_the_module_refuses_a_short_window_after_verifying_and_importing_the_evaluator(tmp_path):
     p = subprocess.run([sys.executable, "-B", "-m", "merlin.serving.glm5_flash.bench.agentx_run", "--task-dir",
                         str(TASK_C32), "--profile", "AGENTX_UC_C16", "--duration-s", "600", "--entries", "80",
@@ -296,6 +306,8 @@ sys.exit(R.main(sys.argv[1:]))
 
 
 def _stub_run_missing() -> str | None:
+    if _TASKS_MISSING:
+        return f"no GLM vibesys task files here: {_TASKS_MISSING}"
     if not AGENTX_BIN.is_file():
         return f"no AgentX harness at {AGENTX_BIN} (ergo-dev:local / the task image has it)"
     if not (MODEL_DIR / "tokenizer_config.json").is_file():
