@@ -12,6 +12,7 @@ Zero PyTorch or Neuron SDK imports required.
 from __future__ import annotations
 
 import dataclasses
+import random
 import statistics
 from dataclasses import dataclass, field
 from typing import Any
@@ -52,6 +53,7 @@ def summarize_plan(
     fills = 0
     spills = 0
     snap_ops = 0
+    dev_snap_ops = 0  # device KDA "snap" (slot -> snapshot) and "restore" (snapshot -> slot) ops
     d2d_copy_pages = 0
     xmove_pages = 0
     xmove_snaps = 0
@@ -65,6 +67,8 @@ def summarize_plan(
                     spills += len(op[3])
                 elif kind in ("fill_snap", "spill_snap"):
                     snap_ops += 1
+                elif kind in ("snap", "restore"):
+                    dev_snap_ops += 1
                 elif kind == "copy":
                     d2d_copy_pages += len(op[1])
                 elif kind == "xexport":  # issue 19: priced once per migrated page (export + import)
@@ -94,6 +98,7 @@ def summarize_plan(
                 "shape_t": int(shape[1]),
                 "shape_c": int(shape[2]),
                 "host_snap_ops": snap_ops,
+                "dev_snap_ops": dev_snap_ops,
                 "d2d_copy_pages": d2d_copy_pages,
                 "xmove_pages": xmove_pages,
                 "xmove_snaps": xmove_snaps,
@@ -126,6 +131,7 @@ def summarize_plan(
                 "solo": solo,
                 "pipelined": pipelined,
                 "host_snap_ops": snap_ops,
+                "dev_snap_ops": dev_snap_ops,
                 "d2d_copy_pages": d2d_copy_pages,
                 "xmove_pages": xmove_pages,
                 "xmove_snaps": xmove_snaps,
@@ -152,11 +158,31 @@ def summarize_plan(
             "shape_c": int(shape[2]),
             "pipelined": pipelined,
             "host_snap_ops": snap_ops,
+            "dev_snap_ops": dev_snap_ops,
             "d2d_copy_pages": d2d_copy_pages,
             "xmove_pages": xmove_pages,
             "xmove_snaps": xmove_snaps,
         },
     )
+
+
+def cold_ttft_s(
+    prof: S.Profile,
+    cost_model: StepCostModel,
+    prompt_len: int,
+    *,
+    mtp_k: int | None = None,
+    seed: int = 1,
+) -> tuple[float, int]:
+    """One cold request of `prompt_len` random tokens alone on fresh replicas: its time to first token on the virtual
+    clock (s; steps only, no host / HTTP time outside them) and the prefill steps it took."""
+    runner = Glm5SimRunner(prof, cost_model=cost_model, mtp_k=mtp_k)
+    rng = random.Random(seed)
+    ids = [7] + [rng.randrange(100, 150_000) for _ in range(prompt_len - 1)]
+    rep = runner.replicas[runner.submit(1, ids, 1, arrive_s=0.0, safe=prompt_len - 64, session_id=1)]
+    while 1 not in runner._first_tok_s and not rep.sched.idle():
+        runner.step_replica(rep)
+    return runner._first_tok_s[1], runner.prefill_steps
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -250,9 +276,12 @@ class Glm5SimRunner:
         wave_quiet_s: float = S.WAVE_QUIET_S,
         wave_cap_s: float = S.WAVE_CAP_S,
         xmove: bool = False,
+        snap_align: int | None = None,
     ) -> None:
         """xmove (issue 19 option B, sim-only): the prefix cache migrates a sticky hit to another DP group with a free
-        slot and room instead of waiting (`PrefixCache(xmove=True)`)."""
+        slot and room instead of waiting (`PrefixCache(xmove=True)`). snap_align: the prefix cache's snapshot alignment
+        instead of the service's (`settings.prefix_config`: SNAP_ALIGN_DEFAULT 2048), for a run whose code set another
+        (glm5-trn2 plan 12, j42: 64)."""
         self.prof = prof
         self.mtp_k = prof.mtp_k if mtp_k is None else int(mtp_k)
         self.cost_model = cost_model or Glm5CostModel(Glm5CostConfig.from_profile(prof.name, mtp_k=self.mtp_k))
@@ -284,6 +313,8 @@ class Glm5SimRunner:
         pcfg = S.prefix_config(ecfg, prof)
         if pcfg is not None and xmove:
             pcfg["xmove"] = True
+        if pcfg is not None and snap_align:
+            pcfg["align"] = int(snap_align)
         if pcfg is not None and pcfg.get("host_bytes"):
             pcfg["page_bytes"], pcfg["snap_bytes"] = host_unit_bytes(tp=ecfg.tp, mtp_k=self.mtp_k)
         coalesce = S.coalesce_config(prof)
@@ -309,6 +340,7 @@ class Glm5SimRunner:
             self.replicas.append(_ReplicaState(replica_id=r, sched=sched))
         # Issue 19: sticky-wait accounting (prefix-cache profiles only)
         self._sticky = [_StickyWaitRecorder(r) for r in self.replicas if r.sched.cache is not None]
+        self.dec_ctx: dict[int, list[float]] = {}  # verify / decode context bucket -> [steps, priced ms] (run_totals)
 
         # Per-request & aggregate metrics
         self._arrived_s: dict[int, float] = {}
@@ -338,6 +370,7 @@ class Glm5SimRunner:
         self.host_kv_fills = 0
         self.host_kv_spills = 0
         self.breakdown_s: dict[str, float] = {}
+        self.busy_by_row: dict[str, float] = {}  # busy seconds per step-table row ("prefill TxC", "verify xC")
         self.last_cost: StepCost | None = None
         self.last_summary: StepSummary | None = None
 
@@ -388,9 +421,10 @@ class Glm5SimRunner:
         safe: int | None = None,
         salt: Any = None,
         session_id: int | None = None,
+        replica: int | None = None,
     ) -> int:
-        """Route an arriving request to a replica and return its replica_id."""
-        r = self.choose_replica(session_id=session_id)
+        """Route an arriving request to a replica (or to `replica`, routed by the caller) and return its replica_id."""
+        r = self.replicas[replica] if replica is not None else self.choose_replica(session_id=session_id)
         if r.sched.idle() and not r.held and arrive_s > r.clock.now_s:
             r.clock.advance_to(arrive_s)
         self._arrived_s[rid] = arrive_s
@@ -489,6 +523,12 @@ class Glm5SimRunner:
         self.host_kv_spills += summary.host_kv_spills
         for k, v in cost.breakdown.items():
             self.breakdown_s[k] = self.breakdown_s.get(k, 0.0) + v / 1e3
+        extra = summary.extra or {}
+        if summary.step_kind == "prefill":
+            row = f"prefill {extra.get('shape_t') or summary.prefill_chunk}x{extra.get('shape_c') or summary.max_context}"
+        else:
+            row = f"{summary.step_kind} x{extra.get('shape_c') or summary.max_context}"
+        self.busy_by_row[row] = self.busy_by_row.get(row, 0.0) + cost.total_ms / 1e3
 
         if plan.kind == "prefill":
             emitted = r.sched.apply_tokens(plan, [1009] * r.sched.dp)
@@ -541,6 +581,11 @@ class Glm5SimRunner:
                 tpot_ms = max(0.0, (now - self._first_tok_s[rid]) * 1e3) / (n_out - 1)
                 self._tpots_ms.append(tpot_ms)
 
+        if summary.step_kind != "prefill":  # the in-run decode table's analogue (a run's decode_ms_by_ctx)
+            d = self.dec_ctx.setdefault(int(extra.get("shape_c") or summary.max_context), [0, 0.0])
+            d[0] += 1
+            d[1] += cost.total_ms
+
         if not self.prof.continuous and r.sched.idle():
             r.idle_since_s = r.clock.now_s
             if r.held:
@@ -549,6 +594,20 @@ class Glm5SimRunner:
 
     def idle(self) -> bool:
         return all(r.sched.idle() and not r.held for r in self.replicas)
+
+    def in_flight(self) -> set[int]:
+        """Request ids submitted and not finished, over all replicas."""
+        return {rid for r in self.replicas for rid in r.active_rids}
+
+    def request_record(self, rid: int) -> dict[str, Any]:
+        """One request's virtual-clock times (s; None before its first token) and its output token count."""
+        return {
+            "arrive_s": self._arrived_s.get(rid),
+            "first_token_s": self._first_tok_s.get(rid),
+            "last_token_s": self._last_tok_s.get(rid),
+            "output_tokens": self._out_counts.get(rid, 0),
+            "cached_tokens": self._cached_by_rid.get(rid, 0),
+        }
 
     @property
     def wall_s(self) -> float:

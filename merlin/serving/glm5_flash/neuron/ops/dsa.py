@@ -50,8 +50,6 @@ reference's stable descending sort. Both give the identical set as `ops.indexer_
 
 from __future__ import annotations
 
-import os
-
 import torch
 import torch.nn.functional as F
 
@@ -884,6 +882,44 @@ def split_unpermute(g, tp: int):
     return g.view(tp, nk, SPLIT_BLOCK, *rest).transpose(0, 1).reshape(tp * n, *rest)
 
 
+# glm-agentx-uc-c32 plan 1: a chunk of fewer than tp whole 128-row blocks (T 512 at TP 8: `split_ok` fails) whose
+# front builds the row-packed union mask (`union_t_on(C)`) gives each TP rank ONE whole block, block rank % (T / 128)
+# (`block_dup_rows`; ranks r and r + T / 128 compute the same block bit for bit), instead of the strided row split
+# (rank r: rows r, r + tp, ...). Whole blocks take PR #117's fused row-packed front (`front_long_t_ok`: nr 128, the
+# T 1024 / TP 8 layout) and the row-packed union attention (`union_t_attn` / `cp_segmented_attn(sel_t=...)`) instead
+# of the strided rows' pool-packed mask + PR #67's per-block `arena_union_prep`. The all-gather then holds tp slabs, of
+# which `arena_forward` / `_cp_prefill_segmented` keep the first T / 128 (blocks 0 .. T / 128 - 1, chunk order: row_tp
+# 1). With the union form off (PREFILL_UNION False: tests and benches only) the engine keeps the strided rows.
+# PREFILL_BLOCK_DUP False: the strided rows everywhere, the A/B control of bench/t512_union.py's "old" arm (= 629d74a
+# with the union form on); no profile or environment sets it.
+PREFILL_BLOCK_DUP = True
+
+
+def block_dup_ok(T: int, tp: int) -> bool:
+    """Chunks the duplicated whole-block split serves: 0 < T / 128 < tp whole blocks with T / 128 dividing tp (every
+    rank one block, every block on tp / (T / 128) ranks), PREFILL_BLOCK_DUP on."""
+    nb = T // SPLIT_BLOCK
+    return PREFILL_BLOCK_DUP and tp > 1 and T % SPLIT_BLOCK == 0 and 0 < nb < tp and tp % nb == 0
+
+
+def block_dup_rows(T: int, tp: int, rank: int) -> list[int]:
+    """The chunk rows of TP rank `rank` in the duplicated whole-block split: block rank % (T / 128), [128] ascending
+    (= `split_rows(T, T / 128, rank % (T / 128))`)."""
+    assert block_dup_ok(T, tp), (T, tp)
+    nb = T // SPLIT_BLOCK
+    return split_rows(T, nb, rank % nb)
+
+
+def _gather_own(t, mask_gather, n_keep: int):
+    """The TP all-gather of the own rows' mask payload t ([n, ...], rank order along dim 0) -> (gathered [n_keep, ...],
+    dup): with the duplicated whole-block split (`block_dup_rows`: the gather is longer than the chunk's n_keep rows)
+    the first n_keep rows, i.e. ranks 0 .. T / 128 - 1 = chunk blocks 0 .. T / 128 - 1 in chunk order; else all (a
+    static shape test: no slice where the gather is exactly the chunk)."""
+    g = mask_gather(t)
+    dup = g.shape[0] > n_keep
+    return (g[:n_keep] if dup else g), dup
+
+
 def prefill_front_split(q_idx, wts, pkc, pos, C: int, start_max: int, T: int, mask_gather, debug: bool = False):
     """Plan 17: this TP rank's share of the prefill front, then the TP all-gather. q_idx [1, n, 32, 128] / wts [1, n,
     32] / pos [1, n] of the rank's own rows (`split_rows` order, n = T / tp), pkc [1, C/4, 128] fp32; mask_gather(t
@@ -1325,13 +1361,15 @@ def use_arena_prefill_kernel(fn):
     return prev
 
 
-# Issue #16, the pool-union form (opt-in, GLM_DSA_PREFILL_UNION=1, read at import; default off = the superblock scan
-# above, unchanged): for buckets of at least PREFILL_UNION_MIN_C (65536) tokens each 128-row block
-# attends only to the UNION of its rows' selected 4-key pools (`arena_union_prep`), gathered into 512-pool tiles, so a
-# block runs `ceil(|union| / 512)` tiles instead of the bucket's C / ARENA_PAGE superblocks. Issue #74: the same flag
-# covers the segmented CP prefill past CP_SEG_FROM_TOKENS (`cp_segmented_attn`, one union per context segment) using
-# the row-packed mask whose prep is one vectorized pass (`arena_union_prep_t`). See dsa.md.
-PREFILL_UNION = os.environ.get("GLM_DSA_PREFILL_UNION", "0") == "1"
+# Issue #16, the pool-union form, the served path of every arena prefill (glm-agentx-uc-c32 integration plan 7: the
+# former opt-in GLM_DSA_PREFILL_UNION=1, now without a flag): for buckets of at least PREFILL_UNION_MIN_C (65536)
+# tokens each 128-row block attends only to the UNION of its rows' selected 4-key pools (`arena_union_prep`), gathered
+# into 512-pool tiles, so a block runs `ceil(|union| / 512)` tiles instead of the bucket's C / ARENA_PAGE superblocks.
+# Issue #74: the same form covers the segmented CP prefill past CP_SEG_FROM_TOKENS (`cp_segmented_attn`, one union per
+# context segment) using the row-packed mask whose prep is one vectorized pass (`arena_union_prep_t`). See dsa.md.
+# PREFILL_UNION False selects the superblock scan above at every bucket: a reference for tests and benches only (no
+# profile or environment variable sets it). The kernels are built by `prefill_long_kernels`.
+PREFILL_UNION = True
 PREFILL_UNION_MIN_C = 65536  # buckets below this keep the scan (issue #74: 131072 -> 65536 on the device A/B; tests
 #   lower it)
 
@@ -1348,7 +1386,7 @@ def _make_arena_union_kernel():
     return wrap_nki(nki.jit(dsa_prefill_attn_union))
 
 
-_ARENA_UNION = _make_arena_union_kernel() if PREFILL_UNION else None
+_ARENA_UNION = None  # `prefill_long_kernels`
 _ARENA_UNION_OVERRIDE = None  # test hook: fn(q_lat, lat_sb, sel, aux, trips, ids_t, n_sb=, row_tp=) -> o_lat
 
 
@@ -1359,12 +1397,15 @@ def use_arena_union_kernel(fn):
     return prev
 
 
-# Issue #75 part 1, the fused long-context prefill indexer front (opt-in, GLM_DSA_PREFILL_FRONT_NKI=1, read at import;
-# default off = torch `arena_scores` + `select_pools(tie="lift")` + `pack_pools`, unchanged): for buckets of at least
-# PREFILL_FRONT_LONG_MIN_C tokens the prefill rows' scores, their exact top-512 and the bit-packed mask come from one
-# kernel (`dsa_prefill_front_long_nki.dsa_prefill_front_long`); the selection is `select_pools` of the kernel's own fp32
-# scores bit for bit (the scores are `arena_scores`' up to fp32 rounding). See dsa.md.
-PREFILL_FRONT_LONG = os.environ.get("GLM_DSA_PREFILL_FRONT_NKI", "0") == "1"
+# Issue #75 part 1, the fused long-context prefill indexer front, the served path of every arena prefill
+# (glm-agentx-uc-c32 integration plan 7: the former opt-in GLM_DSA_PREFILL_FRONT_NKI=1, now without a flag): for
+# buckets of at least PREFILL_FRONT_LONG_MIN_C tokens the prefill rows' scores, their exact top-512 and the bit-packed
+# mask come from one kernel (`dsa_prefill_front_long_nki.dsa_prefill_front_long`); the selection is `select_pools` of
+# the kernel's own fp32 scores bit for bit (the scores are `arena_scores`' up to fp32 rounding). See dsa.md.
+# PREFILL_FRONT_LONG False selects the torch front (`arena_scores` + `select_pools(tie="lift")` + `pack_pools` /
+# `pack_rows_t`): a reference for tests and benches only (no profile or environment variable sets it). Without the
+# kernel (`prefill_long_kernels` not run: a host without nki) the torch front serves, as before.
+PREFILL_FRONT_LONG = True
 PREFILL_FRONT_LONG_MIN_C = 32768  # buckets below this keep the torch front (module constant; tests lower it)
 
 
@@ -1381,7 +1422,7 @@ def _make_prefill_front_long():
     return wrap_nki(nki.jit(dsa_prefill_front_long))
 
 
-_PREFILL_FRONT_LONG = _make_prefill_front_long() if PREFILL_FRONT_LONG else None
+_PREFILL_FRONT_LONG = None  # `prefill_long_kernels`
 _PREFILL_FRONT_LONG_OVERRIDE = None  # test hook: fn(q, wts, pkc, aux2, n_pools=, debug=) -> packed (, scores)
 
 
@@ -1708,7 +1749,7 @@ def _make_union_t_kernels():
     return wrap_nki(nki.jit(dsa_prefill_attn_union_t)), wrap_nki(nki.jit(dsa_prefill_attn_union_t_lse))
 
 
-_ARENA_UNION_T, _ARENA_UNION_T_LSE = _make_union_t_kernels() if PREFILL_UNION else (None, None)
+_ARENA_UNION_T, _ARENA_UNION_T_LSE = None, None  # `prefill_long_kernels`
 _ARENA_UNION_T_OVERRIDE = None  # test hook: fn(q_lat, lat_sb, sel_t, aux, trips, ids_t, mid_t, n_sb=, row_tp=, lse=)
 
 
@@ -1804,7 +1845,9 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
              and (split_ok(T, T // own_rows.shape[0]) or T % own_rows.shape[0] == 0))
     # AgentX stage 1b: a chunk too small for the 128-row block split (T < 128 tp blocks; the small prefill buckets)
     # splits the front by rows instead: rank k runs rows k, k + tp, ... (the engine's own_rows), and the gathered
-    # (rank-major) mask is put back in chunk order for the kernel (row_tp 1)
+    # (rank-major) mask is put back in chunk order for the kernel (row_tp 1). Plan 1: with the row-packed union form
+    # the engine gives such a chunk whole blocks instead (`block_dup_rows`, nr 128: not a row split here); the
+    # gather is then longer than the chunk and keeps its first T / 128 slabs (`_gather_own`, row_tp 1)
     rowsplit = split and not split_ok(T, T // own_rows.shape[0])
     x2 = x.reshape(B * T, D)
     q, latent, q_idx, k_i, g_i, wts = project(x2, w, own_rows if split else None)
@@ -1850,8 +1893,9 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         else:
             sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pk, base.expand(nr), P, nr)
             st_own = pack_rows_t(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
-        sel_t = mask_gather(st_own).view(T // 128 * P, 16)
-        poolsel, row_tp = None, tp
+        sel_t, dup = _gather_own(st_own, mask_gather, T // 128 * P)  # (dup: plan 1's whole blocks, chunk order)
+        sel_t = sel_t.view(T // 128 * P, 16)
+        poolsel, row_tp = None, (1 if dup else tp)
     elif split:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
@@ -1867,13 +1911,14 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         else:
             sc = arena_scores(qv, wv, pk, base.expand(nr), P, nr)  # one request: one pooled-key read for all own rows
             sel_own = pack_pools(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
-        poolsel = mask_gather(sel_own).view(T, P // 8)
+        poolsel, dup = _gather_own(sel_own, mask_gather, T)
+        poolsel = poolsel.view(T, P // 8)
         if rowsplit:  # gathered row (k, j) is chunk row j tp + k
             t_ = torch.arange(T, device=x.device, dtype=torch.int64)
             poolsel = poolsel.index_select(0, (t_ % tp) * nr + t_ // tp)
             row_tp = 1
         else:
-            row_tp = tp
+            row_tp = 1 if dup else tp
         poolsel = poolsel.view(1, T, P // 8)
     else:
         if ut and front_long_t_ok(T, C):  # issue #75 + #74: the fused front, row-packed output
@@ -2569,7 +2614,7 @@ def cp_segmented_attn(q_lat, poolsel, pos, start, C: int, seg: int, row_tp: int,
     pos [T] int32, start [1]; per context segment of `seg` superblocks `seg_lat(a, ns)` -> the segment's latent
     [>= ns * 2048, 512] (logical order from superblock a), one LSE kernel call per segment, the segments combined by
     log-sum-exp in segment order (fp32) -> o_lat [T, Hl, 512] fp32.
-    Issue #74 (opt-in, GLM_DSA_PREFILL_UNION=1, every segmented bucket: C > CP_SEG_FROM_TOKENS >= PREFILL_UNION_MIN_C):
+    Issue #74 (the served path, PREFILL_UNION; every segmented bucket: C > CP_SEG_FROM_TOKENS >= PREFILL_UNION_MIN_C):
     each segment runs the pool-union form (`arena_union_prep` on the segment's pools, `dsa_prefill_attn_union_lse`):
     a block attends only to the union of its rows' selected pools inside the segment (at least one, all-padding tile
     when that union is empty: its rows come out keyless and get weight 0 below, as the scan's). sel_t (`pack_rows_t`,
@@ -2644,8 +2689,28 @@ def _make_arena_union_lse_kernel():
     return wrap_nki(nki.jit(dsa_prefill_attn_union_lse))
 
 
-_ARENA_UNION_LSE = _make_arena_union_lse_kernel() if PREFILL_UNION else None
+_ARENA_UNION_LSE = None  # `prefill_long_kernels`
 _ARENA_UNION_LSE_OVERRIDE = None  # test hook: fn(q_lat, lat_sb, sel, aux, trips, ids_t, n_sb=, row_tp=) -> (o, stats)
+
+
+def prefill_long_kernels() -> bool:
+    """Build the long-context arena prefill kernels as `wrap_nki` callers, once, in this order: the pool-union
+    attention (`_ARENA_UNION`), the fused long front (`_PREFILL_FRONT_LONG`), the row-packed union attention and its
+    LSE form (`_ARENA_UNION_T`, `_ARENA_UNION_T_LSE`), the segmented pool-union attention (`_ARENA_UNION_LSE`). The
+    engine calls it on every rank of an engine with a token arena, before any region is traced (not at import:
+    registering them would renumber the kernels registered after them, so an engine without an arena, the 8k1k
+    profiles, registers none of them and keeps its NEFFs). Benches that trace arena regions without an Engine call it
+    themselves. -> whether every kernel was built (False on a host without nki / libtorch_neuronx_lite)."""
+    global _ARENA_UNION, _PREFILL_FRONT_LONG, _ARENA_UNION_T, _ARENA_UNION_T_LSE, _ARENA_UNION_LSE
+    if _ARENA_UNION is None:
+        _ARENA_UNION = _make_arena_union_kernel()
+    if _PREFILL_FRONT_LONG is None:
+        _PREFILL_FRONT_LONG = _make_prefill_front_long()
+    if _ARENA_UNION_T is None:
+        _ARENA_UNION_T, _ARENA_UNION_T_LSE = _make_union_t_kernels()
+    if _ARENA_UNION_LSE is None:
+        _ARENA_UNION_LSE = _make_arena_union_lse_kernel()
+    return None not in (_ARENA_UNION, _PREFILL_FRONT_LONG, _ARENA_UNION_T, _ARENA_UNION_T_LSE, _ARENA_UNION_LSE)
 
 
 def use_arena_union_lse_kernel(fn):
@@ -2683,21 +2748,24 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
             else:  # from the torch front
                 sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
                 st_own = pack_rows_t(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
-            sel_t = mask_gather(st_own).view(T // 128 * P, 16)
+            sel_t, dup = _gather_own(st_own, mask_gather, T // 128 * P)  # (dup: plan 1's whole blocks)
+            sel_t = sel_t.view(T // 128 * P, 16)
             poolsel = None
         elif front_long_ok(nr, C):  # issue #75
             sel_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P, debug)
-            poolsel = mask_gather(sel_own).view(T, P // 8)
+            poolsel, dup = _gather_own(sel_own, mask_gather, T)
+            poolsel = poolsel.view(T, P // 8)
         else:
             sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
             m_own = select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P)
-            poolsel = mask_gather(pack_pools(m_own)).view(T, P // 8)
+            poolsel, dup = _gather_own(pack_pools(m_own), mask_gather, T)
+            poolsel = poolsel.view(T, P // 8)
         if rowsplit:
             t_ = torch.arange(T, device=dev, dtype=torch.int64)
             poolsel = poolsel.index_select(0, (t_ % tp) * nr + t_ // tp)
             row_tp = 1
         else:
-            row_tp = tp
+            row_tp = 1 if dup else tp
     else:
         if union_t_on(C) and front_long_t_ok(T, C):  # issue #75 + #74: the fused front, row-packed output
             sel_t, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero,

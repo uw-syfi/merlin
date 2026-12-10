@@ -1,15 +1,16 @@
 """CPU tests (NKI simulator) of issue #75 part 1: the fused long-context prefill indexer front
-`dsa_prefill_front_long_nki.dsa_prefill_front_long` (opt-in `GLM_DSA_PREFILL_FRONT_NKI=1`).
+`dsa_prefill_front_long_nki.dsa_prefill_front_long` (the served arena prefill front since plan 7; no flag).
 
 (a) the layout helper: Ppad >= P, the phase-1 / phase-2 partition tilings, every bucket 32k .. 1M at nr 64 / 128 / 256;
 (b) the kernel (simulated, LNC2 grid) through `dsa.prefill_front_long`: the packed mask equals
     `pack_pools(select_pools(s, pos, tie="lift"))` of its own scores s bit for bit (designed exact ties straddling
     the 512th score, rows with <= 512 / exactly 512 / 513 visible pools, scattered positions, a bucket whose P is not a
     power of two, an arena base > 0, nr 64 / 128 / 256), and s equals torch `arena_scores` to fp32 rounding;
-(c) the wiring: `arena_forward` (random weights, torch attention override) with the flag on vs off: the same pool
-    selection on every row (or on all but near ties), y equal where the selections are equal, and the flag-on
-    selection exact on the kernel's own scores; the flag is default off and leaves the torch front untouched;
-(d) the row-packed output (`rows_t=1`, for issue #74's `GLM_DSA_PREFILL_UNION`): `pack_rows_t(select_pools(s, pos,
+(c) the wiring: `arena_forward` (random weights, torch attention override) with the fused front vs the torch front
+    (`dsa.PREFILL_FRONT_LONG` False, the reference selector): the same pool selection on every row (or on all but near
+    ties), y equal where the selections are equal, and the fused front's selection exact on the kernel's own scores;
+    the fused front is the default, without an environment flag;
+(d) the row-packed output (`rows_t=1`, for issue #74's row-packed union form): `pack_rows_t(select_pools(s, pos,
     tie="lift"))` of the kernel's own scores bit for bit (open tails, small / 512 / 513-visible rows, padding rows past
     the context, ties, Ppad > P, a phase-3 tail chunk, fewer than 8 rows per phase-2 group), and its wiring into
     `arena_forward` and `_cp_prefill_segmented`, with and without the TP row split, against the torch front's
@@ -138,9 +139,20 @@ def _ref_attn():
     return _prefill_ref_kernel
 
 
-def test_flag_default_off():
-    assert os.environ.get("GLM_DSA_PREFILL_FRONT_NKI", "0") == "1" or not dsa.PREFILL_FRONT_LONG
-    assert not dsa.front_long_ok(256, 1 << 20) or dsa.PREFILL_FRONT_LONG
+def test_front_served_without_a_flag(monkeypatch):
+    """Plan 7: the fused front is the default (no GLM_DSA_PREFILL_FRONT_NKI read); it serves wherever its kernel is
+    built (`prefill_long_kernels`, an arena engine) or a test override stands in; PREFILL_FRONT_LONG False (tests and
+    benches only) restores the torch front."""
+    import inspect
+
+    assert dsa.PREFILL_FRONT_LONG and "os.environ" not in inspect.getsource(dsa)  # (no environment switch)
+    monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG", None)
+    monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", None)
+    assert not dsa.front_long_ok(256, 1 << 20)  # no kernel (a host without nki): the torch front
+    monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", sim_front)
+    assert dsa.front_long_ok(256, 1 << 20) and dsa.front_long_t_ok(256, 196608) and dsa.front_long_t_ok(128, 262144)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", False)
+    assert not dsa.front_long_ok(256, 1 << 20)
 
 
 def test_front_long_ok_bounds(sim_kernel, monkeypatch):

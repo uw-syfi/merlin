@@ -134,7 +134,7 @@ def test_uniform_trips_bitwise_per_block(T, C, start, base, ntok):
     assert torch.equal(o_u, o_b)
 
 
-# ----------------------------------------------------------------------- (a3) GLM_DSA_PREFILL_UNION (issue #16)
+# ---------------------------------------------------------- (a3) the pool-union form (issue #16; served since plan 7)
 def _union_inputs(T, C, start, seed, row_tp=1):
     """Correlated selection (a hot pool set shared by the rows, plus a sparse random one) in the kernel's mask order."""
     g = torch.Generator().manual_seed(seed)
@@ -372,7 +372,7 @@ def test_union_prep_t_equals_prep(T, C, start, row_tp, seg, compact, monkeypatch
             assert torch.equal(got, bits[g]), (a, g)
 
 
-@pytest.mark.parametrize("T,C,start,row_tp", [(256, 8192, 6016, 1), (512, 8192, 6001, 2)])
+@pytest.mark.parametrize("T,C,start,row_tp", [(256, 8192, 6016, 1), (512, 8192, 6001, 2), (512, 8192, 6001, 1)])
 def test_union_t_kernel_bitwise_union(T, C, start, row_tp):
     """The row-packed union kernel (simulator) gathers the same keys and the same mask as the PR #67 union kernel: its
     output is bit for bit the union kernel's, and within 4e-3 of the fp32 reference."""
@@ -421,11 +421,62 @@ def test_segmented_union_t_matches_reference(T, C, start, row_tp, seg):
     assert torch.equal(o, o2)
 
 
-def test_union_default_off():
-    """Without GLM_DSA_PREFILL_UNION the union caller is not built and arena_prefill_attn takes the scan path."""
-    assert os.environ.get("GLM_DSA_PREFILL_UNION", "0") != "1"
-    assert dsa._ARENA_UNION is None and dsa._ARENA_UNION_OVERRIDE is None
-    assert dsa._ARENA_UNION_LSE is None and dsa._ARENA_UNION_T is None and dsa._ARENA_UNION_T_LSE is None
+@pytest.mark.parametrize("T,C,start,seg", [(512, 16384, 11999, 4), (512, 16384, 15872, 3)])
+def test_segmented_union_t_bitwise_union_t512(T, C, start, seg):
+    """glm-agentx-uc-c32 plan 1: a 512-row chunk's segmented attention (nblk 4, row_tp 1: the whole-block layout's
+    chunk order) in the row-packed form (`pack_rows_t` + `arena_union_prep_t` + `dsa_prefill_attn_union_t_lse`, NKI
+    simulator) is bit for bit PR #67's form (`pack_pools` + `arena_union_prep` + `dsa_prefill_attn_union_lse`) that
+    the strided row split ran, and within 5e-3 of the fp32 reference; keyless segments / blocks, open tails."""
+    from merlin.serving.glm5_flash.neuron.ops.dsa_prefill_long_nki import (dsa_prefill_attn_union_lse,
+                                                                            dsa_prefill_attn_union_t_lse)
+    sel, selg, pos = _seg_inputs(T, C, start, 1, seed=T + start)
+    q, lat, _, _ = _kernel_inputs(T, C, start, 0, C, seed=T)
+    st = torch.tensor([start], dtype=torch.int32)
+    k_t = _np_kernel(dsa_prefill_attn_union_t_lse)
+
+    def kern_t(*args, n_sb, row_tp, lse):
+        assert lse and row_tp == 1
+        return k_t(*args, n_sb=n_sb, row_tp=row_tp)
+
+    def seg_lat(a, ns):
+        return lat[a * 2048:(a + ns) * 2048]
+
+    prev_u = dsa.use_arena_union_lse_kernel(_np_kernel(dsa_prefill_attn_union_lse))
+    min_c, dsa.PREFILL_UNION_MIN_C = dsa.PREFILL_UNION_MIN_C, 8192
+    try:
+        o_u = dsa.cp_segmented_attn(q, dsa.pack_pools(sel), pos, st, C, seg, 1, seg_lat)
+        prev_t = dsa.use_arena_union_t_kernel(kern_t)
+        try:
+            o_t = dsa.cp_segmented_attn(q, None, pos, st, C, seg, 1, seg_lat, sel_t=dsa.pack_rows_t(sel))
+        finally:
+            dsa.use_arena_union_t_kernel(prev_t)
+    finally:
+        dsa.PREFILL_UNION_MIN_C = min_c
+        dsa.use_arena_union_lse_kernel(prev_u)
+    assert torch.isfinite(o_t).all() and torch.equal(o_t, o_u)
+    assert _rel(o_t, _reference(q, lat, sel, pos, 0, C)) <= 5e-3
+
+
+def test_union_default_on(monkeypatch):
+    """Plan 7: the union form is the served path at C >= PREFILL_UNION_MIN_C without a flag (no GLM_DSA_PREFILL_UNION
+    read); its kernels are registered by `prefill_long_kernels` (an arena engine's init), never at import; the scan is
+    reachable only through PREFILL_UNION False (tests and benches)."""
+    import inspect
+
+    assert dsa.PREFILL_UNION and "os.environ" not in inspect.getsource(dsa)  # (no environment switch)
+    assert dsa.union_t_on(65536) and dsa.union_t_on(1 << 20) and not dsa.union_t_on(32768)
+    for name in ("_ARENA_UNION", "_PREFILL_FRONT_LONG", "_ARENA_UNION_T", "_ARENA_UNION_T_LSE", "_ARENA_UNION_LSE"):
+        monkeypatch.setattr(dsa, name, None)
+    built = dsa.prefill_long_kernels()  # (monkeypatch restores the globals: later tests see no kernel)
+    try:
+        import libtorch_neuronx_lite.nki.nki_hop  # noqa: F401
+        import nki  # noqa: F401
+    except ImportError:
+        assert not built
+    else:
+        assert built and None not in (dsa._ARENA_UNION, dsa._PREFILL_FRONT_LONG, dsa._ARENA_UNION_T,
+                                      dsa._ARENA_UNION_T_LSE, dsa._ARENA_UNION_LSE)
+    monkeypatch.setattr(dsa, "PREFILL_UNION", False)
     assert not dsa.union_t_on(1 << 20)
 
 

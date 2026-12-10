@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import random
 
+import pytest
 from test_agentx_scheduler import EOS, add, ecfg, step
 
 from merlin.serving.glm5_flash.service import settings as S
@@ -218,30 +219,75 @@ def test_g3_lone_chunk_released_after_h():
     assert kinds[-1] == "prefill" and len(kinds) <= 8 + 1, kinds  # held at most H iterations, then it runs alone
 
 
-def test_uc_c32_replay_g3_h8():
-    """The AGENTX_UC_C32 profile at its default (3, 8): every request finishes, fewer and fuller prefill steps for the
-    same prefilled rows, no chunk waits more than H + 2 applied iterations, two copies plan identically."""
+def test_g4_three_groups_wait_four_release():
+    """glm-uc32-r1 plan 3 (G 4 = dp): three pending groups are held while something decodes, and a chunk in the fourth
+    group (here the decoding request's group 0) releases one prefill step that carries all four."""
+    sc = _decoding(sched((4, 64), "AGENTX_UC_C32"))
+    for rid in (2, 3, 4):
+        add(sc, rid, 6000, 50)
+    assert sorted(sc.by_rid[r].group for r in (2, 3, 4)) == [1, 2, 3]
+    plan = sc.plan()
+    assert plan.kind == "spec" and plan.held  # 3 < G groups pending: held
+    step(sc, plan, None)
+    add(sc, 5, 6000, 50)
+    assert sc.by_rid[5].group == 0 and sc.prefill_pending()
+    plan = sc.plan()
+    assert plan.kind == "prefill" and sum(it is not None for it in plan.items) == 4
+    step(sc, plan, None)
+    assert sc.stats.prefill_steps_by_groups[3] == 1 and sc.stats.held_iters == 1
+
+
+def test_g4_lone_chunk_held_h_iterations_then_runs_alone():
+    """A lone pending chunk waits exactly H = 64 applied iterations (all held), then runs as a 1-group step."""
+    sc = _decoding(sched((4, 64), "AGENTX_UC_C32"))
+    add(sc, 2, 6000, 50)
+    kinds = []
+    for _ in range(66):
+        plan = sc.plan()
+        kinds.append((plan.kind, plan.held))
+        step(sc, plan, None)
+        if plan.kind == "prefill":
+            break
+        assert sc.by_rid[2].held == len(kinds) and sc.prefill_pending() == (len(kinds) >= 64)
+    assert kinds == [("spec", True)] * 64 + [("prefill", False)], kinds
+    assert sc.stats.held_iters == 64 and sc.stats.prefill_steps_by_groups[0] >= 1 and sc.by_rid[2].held == 0
+
+
+def test_uc_c32_replay_default():
+    """The AGENTX_UC_C32 profile at its default (4, 32; integration plan 7, was (4, 64)): every request finishes, two
+    copies plan identically, no chunk waits more than H + 2 applied iterations, and the same prefilled rows take fewer
+    and fuller prefill steps than with no hold and than glm-agentx-uc-c32 plan 3's (3, 8)."""
+    co = S.coalesce_config(S.PROFILES["AGENTX_UC_C32"])
+    assert co == (4, 32)
     for seed in (11, 1, 2):
         tr = trace(seed)
-        base = sched(None, "AGENTX_UC_C32")
+        base, g3 = sched(None, "AGENTX_UC_C32"), sched((3, 8), "AGENTX_UC_C32")
         _, got0, _ = replay([base], tr)
-        a, b = sched((3, 8), "AGENTX_UC_C32"), sched((3, 8), "AGENTX_UC_C32")
+        _, got3, _ = replay([g3], tr)
+        a, b = sched(co, "AGENTX_UC_C32"), sched(co, "AGENTX_UC_C32")
         _, got1, worst = replay([a, b], tr)
         want = {rid: m for _, rid, _, m in tr}
-        assert got0 == want and got1 == want
+        assert got0 == want and got3 == want and got1 == want
         assert a.stats.__dict__ == b.stats.__dict__  # rank determinism
-        assert a.stats.prefill_rows_real == base.stats.prefill_rows_real
+        assert a.stats.prefill_rows_real == g3.stats.prefill_rows_real == base.stats.prefill_rows_real
         assert a.stats.steps_prefill <= 0.8 * base.stats.steps_prefill, (seed, a.stats.steps_prefill,
                                                                          base.stats.steps_prefill)
-        assert sum(a.stats.prefill_steps_by_groups[2:]) > sum(base.stats.prefill_steps_by_groups[2:])
-        assert worst <= 8 + 2, (seed, worst)
-        assert a.stats.held_iters > 0 and a.stats.unwarmed_shapes == 0
+        assert a.stats.steps_prefill < g3.stats.steps_prefill, (seed, a.stats.steps_prefill, g3.stats.steps_prefill)
+
+        def groups(st):
+            return sum((i + 1) * n for i, n in enumerate(st.prefill_steps_by_groups)) / st.steps_prefill
+
+        assert groups(a.stats) > groups(g3.stats) > groups(base.stats)
+        assert worst <= co[1] + 2, (seed, worst)
+        assert a.stats.held_iters > g3.stats.held_iters > 0 and a.stats.unwarmed_shapes == 0
         assert a.arena_free() == base.arena_free()
 
 
 def test_profiles_and_knobs():
     assert S.coalesce_config(S.PROFILES["AGENTX_C22"]) == (2, 8)  # (j29: H 4 cut steps / token only 5-10%)
-    assert S.coalesce_config(S.PROFILES["AGENTX_UC_C32"]) == (3, 8)  # glm-agentx-uc-c32 plan 3
+    assert S.coalesce_config(S.PROFILES["AGENTX_UC_C32"]) == (4, 32)  # integration plan 7 (glm-uc32-r1 plan 3: (4, 64))
+    assert S.AGENTX_UC_C32_COALESCE == (4, 32) and S.AGENTX_UC_C16_COALESCE == (3, 8)
+    assert S.coalesce_config(S.PROFILES["AGENTX_UC_C16"]) == (3, 8)
     for name in ("AGENTX_C1", "AGENTX_UC_C1", "C32", "R1"):
         assert S.coalesce_config(S.PROFILES[name]) is None, name
     c22, uc32 = S.PROFILES["AGENTX_C22"], S.PROFILES["AGENTX_UC_C32"]
@@ -313,18 +359,20 @@ class _SpecLoop:
         raise AssertionError("did not drain")
 
 
-def test_host_tier_fills_with_coalescing_never_pipelined():
-    """Plan 6 (plan 2's host tier + plan 3's coalescing, G 3 H 8): evicted sessions are spilled, and their next turns
-    arrive while a long request decodes, so they are admitted as host hits during the hold, with the spec iterations
-    pipelined. Their fills (and the spills of the entries their admission evicts) must run before a synchronously
-    planned step, never beside an iteration in flight; every reused token is right (the stub's model), every request
-    gets its tokens, the hold engages, and two copies plan the same steps with the same ops."""
+@pytest.mark.parametrize("coalesce", [(3, 8), S.AGENTX_UC_C32_COALESCE])
+def test_host_tier_fills_with_coalescing_never_pipelined(coalesce):
+    """Plan 6 (plan 2's host tier + plan 3's coalescing: G 3 H 8, and AGENTX_UC_C32's G 4 H 32 since integration
+    plan 7): evicted sessions are spilled, and their next turns arrive while a long request decodes, so they are
+    admitted as host hits during the hold, with the spec iterations pipelined. Their fills (and the spills of the
+    entries their admission evicts) must run before a synchronously planned step, never beside an iteration in flight;
+    every reused token is right (the stub's model), every request gets its tokens, the hold engages, and two copies
+    plan the same steps with the same ops."""
     from test_prefix_cache import greedy, turns
 
     from merlin.serving.glm5_flash.service.scheduler import HOST_COPY_KINDS
 
     sess = [turns(60 + k, 20000, [700]) for k in range(12)]
-    runs = [_SpecLoop((3, 8)), _SpecLoop((3, 8))]
+    runs = [_SpecLoop(coalesce), _SpecLoop(coalesce)]
     for k in range(12):  # turn 0 of 12 sessions, one at a time, pinned to groups 0-2: 4 per group overflow the
         for r in runs:  # 24-page arenas (the evicted ones spill)
             r.sc.apply_events([("add", 1 + k, list(sess[k][0]), 8, True, None, None, k % 3)])

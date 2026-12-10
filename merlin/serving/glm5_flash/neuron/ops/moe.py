@@ -51,7 +51,6 @@ shard blocks above are both handled by `dequant_blk`.
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 import torch.nn.functional as F
@@ -634,16 +633,8 @@ _PREFILL = _make_prefill_kernels()
 PREFILL_AUTO = "fp8_prefill_auto"
 PREFILL_BY_M = ((8192, "fp8_prefill_ipz"), (16384, "fp8_prefill_ipr"),
                 (32768, "fp8_prefill_ipr"))  # (largest M, kernel), ascending; i15 plan 41: M 32768 (one call)
-# Issue 17 item 1 (opt-in until the full-stack gate): GLM_MOE_PREFILL_SMALL_M=1 uses fp8_prefill_ipr (and its bf16
-# twin fp8_prefill_iprbh on bf16 partials, matching M > 8192 numerics) for 2048 < M <= 8192 (the AgentX chunked-prefill
-# regime: 512-2048 rows per group x dp 4). M <= 2048 keeps ipz because ipr/iprbh pair tiles ("pad") and lose below ~12
-# critical-rank tiles (device: 10 tiles ipz 2540 us vs iprbh 2740; 15 tiles 3063 vs 2914; 27 tiles 4270 vs 3710).
-# Recommended for AGENTX_UC_C32 (>= 3 coalesced groups, ~22-27 tiles) only (ops/moe.md "Issue 17").
-PREFILL_SMALL_M = os.environ.get("GLM_MOE_PREFILL_SMALL_M", "0") == "1"
-PREFILL_SMALL_M_MIN = 2048
-PREFILL_SMALL_M_MAX = 8192
-if PREFILL_SMALL_M:
-    PREFILL_BY_M = ((PREFILL_SMALL_M_MIN, "fp8_prefill_ipz"), (PREFILL_SMALL_M_MAX, "fp8_prefill_ipr")) + PREFILL_BY_M[1:]
+# Issue 17 item 1 (GLM_MOE_PREFILL_SMALL_M, deleted in integration plan 7): ipr / iprbh at 2048 < M <= 8192 is a dead
+# end for the served dispatch (docs/KNOWN_DEAD_ENDS.md "Prefill MoE"; ops/moe.md "Issue 17"); ipz serves M <= 8192.
 PREFILL_KERNEL = PREFILL_AUTO
 PREFILL_KERNELS = ("fp8_prefill_ipx", "fp8_prefill", "fp8_prefill_ip", "fp8_prefill_ipw", "fp8_prefill_ipd",
                    "fp8_prefill_ipy", "fp8_prefill_ipye", "fp8_prefill_ipz", "fp8_prefill_ipp",

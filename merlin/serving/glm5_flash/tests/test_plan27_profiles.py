@@ -40,7 +40,8 @@ class _Cfg:  # the engine config surface the scheduler uses (no torch import)
 
 def test_profile_table():
     assert set(S.PROFILES) == (
-        {"R1", "TRN2_1CHIP"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C1"}
+        {"R1", "TRN2_1CHIP"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C16",
+                                                         "AGENTX_UC_C1"}
     ) and S.PROFILE == "R1"
     r1 = S.PROFILES["R1"]
     assert r1.concurrency is None and r1.rows_per_group is None and r1.decode_buckets == S.DECODE_BUCKETS == (8, 16)

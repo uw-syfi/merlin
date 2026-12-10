@@ -630,6 +630,8 @@ class Engine:
                                     "collectives of the merge and combine)", cp, ecfg.tp)
         dsa.ARENA_CP = cp  # AgentX stage 3a (every rank the same value before any region is traced)
         dsa.set_cp_fuse(int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) if cp > 1 else 0)  # issue #21 (the profile's level)
+        if ecfg.arena_tokens:  # plan 7: the served union / fused-front arena prefill kernels (none without an arena)
+            dsa.prefill_long_kernels()
         self.cp = cp
         self.layers = list(range(self.cfg.num_hidden_layers)) if ecfg.layers is None else list(ecfg.layers)
         ck = Checkpoint(self.cfg.model_dir)
@@ -751,15 +753,19 @@ class Engine:
         return {"keep_all": self._valid_rows("keep_all_decode", (B, tuple(counts)),
                                              lambda: torch.cat([torch.arange(B) < c for c in counts]))}
 
-    def _own_rows(self, T: int):
+    def _own_rows(self, T: int, C: int | None = None):
         """Plan 17: this TP rank's rows of a prefill chunk of T rows (`dsa.split_rows`, int32 [T / tp] on device,
-        uploaded once per T) for the DSA prefill front split; None when the split does not apply."""
+        uploaded once per T) for the DSA prefill front split; None when the split does not apply. C: the step's
+        context bucket (glm-agentx-uc-c32 plan 1: a small arena chunk whose bucket takes the row-packed union form,
+        `dsa.union_t_on(C)`, gets one whole 128-row block per rank, `dsa.block_dup_rows`; else the strided rows)."""
         from ..ops import dsa
 
         if not dsa.PREFILL_FRONT_SPLIT:
             return None
         if not dsa.split_ok(T, self.tp):  # AgentX stage 1b: a small arena chunk splits its front by rows (dsa.arena_forward)
             if self.ecfg.arena_tokens and self.tp > 1 and T % self.tp == 0:
+                if C is not None and dsa.union_t_on(C) and dsa.block_dup_ok(T, self.tp):  # plan 1: whole blocks
+                    return self._staged(f"own_rows{T}_blk", tuple(dsa.block_dup_rows(T, self.tp, self.tp_rank)))
                 return self._staged(f"own_rows{T}", tuple(range(self.tp_rank, T, self.tp)))
             return None
         return self._staged(f"own_rows{T}", tuple(dsa.split_rows(T, self.tp, self.tp_rank)))
@@ -924,7 +930,7 @@ class Engine:
             assert start % 4 == 0 and base % (2048 * self.cp) == 0, (start, base, self.cp)
             meta["base"] = self._i32([self.abase(base)])
         meta.update(self._prefill_keep(T, [len(it.ids) if it else 0 for it in items]))
-        meta["own_rows"] = self._own_rows(T)
+        meta["own_rows"] = self._own_rows(T, Cb)
         rows = self._i32([max(n - 1, 0)])
         pend = _Pend()
         pend.lag = PREFILL_LAG

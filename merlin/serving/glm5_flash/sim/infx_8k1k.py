@@ -1,0 +1,649 @@
+"""The InferenceX 8k1k measure on the GLM-5.3-Flash replay: the client's workload and accounting, and in-service step
+tables fitted to measured runs (calibration-8k1k-001).
+
+A `glm-8k1k-c<N>` headline is one InferenceX client run (`.vibesys/evaluators/glm5-flash/inferencex_bench.py`): vLLM's
+`benchmark_serving` with `--dataset-name random --random-input-len 8192 --random-output-len 1024 --random-range-ratio
+0.8 --num-prompts 10C --max-concurrency C --request-rate inf --ignore-eos --num-warmups 2C` against a fresh service.
+The replay reproduces it as follows:
+
+- **Requests.** The dataset is numpy's legacy generator seeded 0: `np.random.seed(0)`, then 10C input lengths from
+  `randint(6553, 8193)` and 10C output lengths from `randint(819, 1025)`. `infx_lens` rebuilds them in pure Python
+  (MT19937 and numpy's masked rejection). Every measured run of a concurrency has exactly these lengths (input sums
+  73,973 at C1 .. 9,454,961 at C128), so the replay serves the measured requests, not a resample.
+- **Closed loop.** 10C requests share one semaphore of C slots and are issued in order: a finished request's slot goes
+  to the next request in the list, not to a fixed lane. Before them come 2C warm-up copies of request 0 at the same
+  concurrency. The timed run starts when the last warm-up request finishes.
+- **Frontend.** A replica empties one pipelined iteration after its last token: the iteration launched before that
+  token was read runs with the finished row as a zombie. The next request reaches the replica `frontend_ms +
+  frontend_ms_per_conc x C` after that. The rank logs' "wave release: N adds (full) X ms after the replica emptied"
+  read X = 33 (C1), 30 (C8), 42 (C32), 46-53 (C64) and 67-79 ms (C128). The replay therefore delivers a request one
+  iteration plus X after the token that freed its slot. The frontend routes it to the replica with the fewest
+  registered requests, ties to the lower index (`frontend.submit`). A request finishing later still counts, even if
+  the replay has already stepped past it.
+- **Headline.** `tput_per_chip` = (input + output tokens of the 10C requests) / (last token - start) / 16 chips.
+  TPOT = (last token - first token) / (output tokens - 1) per request, and `median_intvty` = 1000 / median TPOT.
+
+The cost side is the service's own step timer (`worker.StepTimer`: launch to ids, or a pipelined iteration's period),
+so a preset (`InfxSteps`) is a measured in-service step table:
+
+- the prefill step at its (T, C) shape with every DP group busy;
+- one decode / spec iteration per (kind, k, row bucket B, context bucket) with all B rows of the bucket live;
+- a credit per dead row of the bucket, per DP group. A wave's requests finish at their own output lengths, so its
+  last ~15% of iterations run part-empty, and C8 / C16 never fill their bucket. Fitted across concurrencies: k=1 B8
+  is 31.3 / 28.9 / 27.7 ms at 0.3 / 4.2 / 6.1 dead rows (C32 / C16 / C8), about 0.6 ms a row;
+- the host time before each prefill step, which falls outside the timer. It is 0 in every preset: the calibration
+  runs' durations, -0.7% to +0.7% off without it, leave no room to fit it.
+
+`fit_steps` solves the full-row table so that the replay's per-context means equal a measured run's
+(`final_state.replicas[].decode_ms_by_ctx`). `PRESETS` are the tables fitted to the campaign runs of each served
+configuration (`~/glm5-trn2` store, glm-8k1k-* tasks, with provenance per preset). `EXPECTATIONS` maps each final 8k1k
+measure to its preset. `tests/test_glm5_sim_infx_8k1k.py` reproduces the calibration and held-out runs (`MEASURED`).
+Run `replay.py --trace infx-8k1k --infx-task glm-8k1k-c<N>` (or `--infx-preset <name>` with `--profile`),
+`run_infx_8k1k`, `reproduce` or `expectation`.
+"""
+
+from __future__ import annotations
+
+import heapq
+import random
+import statistics
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+from merlin.serving.glm5_flash.service import settings as S
+from merlin.sim.schema import StepCost, StepSummary
+
+from .sim_runner import Glm5SimRunner
+
+CHIPS = 16
+ISL, OSL, RANGE_RATIO = 8192, 1024, 0.8
+INFX_SEED = 0
+PROMPTS_PER_CONC = 10
+WARMUPS_PER_CONC = 2
+
+
+# ── The InferenceX random dataset (numpy legacy RandomState, seed 0) ─────────────────────────────────────────────────
+def _mt19937(seed: int) -> random.Random:
+    """A `random.Random` whose `getrandbits(32)` draws are MT19937's `genrand_int32` after `init_genrand(seed)`, which
+    is numpy's legacy `np.random.seed(int)`. Python's own `seed()` uses `init_by_array` instead."""
+    mt = [seed & 0xFFFFFFFF]
+    for i in range(1, 624):
+        mt.append((1812433253 * (mt[-1] ^ (mt[-1] >> 30)) + i) & 0xFFFFFFFF)
+    rng = random.Random()
+    rng.setstate((3, tuple(mt) + (624,), None))
+    return rng
+
+
+def _randint(rng: random.Random, low: int, high: int, n: int) -> list[int]:
+    """numpy legacy `RandomState.randint(low, high, size=n)` (int64): masked rejection on 32-bit draws."""
+    span = high - 1 - low
+    mask = (1 << span.bit_length()) - 1
+    out = []
+    for _ in range(n):
+        v = rng.getrandbits(32) & mask
+        while v > span:
+            v = rng.getrandbits(32) & mask
+        out.append(low + v)
+    return out
+
+
+def infx_lens(conc: int, *, prompts: int | None = None, seed: int = INFX_SEED) -> tuple[list[int], list[int]]:
+    """The input and output lengths of the InferenceX 8k1k run at concurrency `conc` (10C prompts), in issue order."""
+    n = PROMPTS_PER_CONC * conc if prompts is None else prompts
+    rng = _mt19937(seed)
+    ins = _randint(rng, int(ISL * RANGE_RATIO), ISL + 1, n)
+    outs = _randint(rng, int(OSL * RANGE_RATIO), OSL + 1, n)
+    return ins, outs
+
+
+# ── In-service step table ─────────────────────────────────────────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class InfxSteps:
+    """The in-service step times of one served 8k1k configuration, in ms, as `worker.StepTimer` measures them."""
+
+    name: str
+    source: str = ""  # the measured runs (store, task, job, commit) the table is fitted to
+    prefill_ms: tuple = ()  # ((T, C, ms), ...): one prefill step, every DP group busy
+    # ((kind, k, B, C, ms), ...): one pipelined iteration, "decode" (k 0) or "spec" (k drafts), with all B rows of the
+    # bucket live, at context bucket C (0: any). A bucket missing from the table is priced from the next larger one.
+    iter_ms: tuple = ()
+    row_credit_ms: float = 0.6  # per dead row of the bucket, per DP group (mean over the replica's groups)
+    idle_group_credit_ms: float = 0.0  # per idle DP group of a prefill step
+    prefill_gap_ms: float = 0.0  # host time before each prefill step (outside the step timer)
+    # a finished request's replacement reaches its replica this long after the replica emptied (client + frontend)
+    frontend_ms: float = 30.0
+    frontend_ms_per_conc: float = 0.3
+    chips: int = CHIPS
+
+    def with_overrides(self, overrides: dict[str, Any]) -> "InfxSteps":
+        kw: dict[str, Any] = {}
+        for k, v in overrides.items():
+            if k not in self.__dataclass_fields__:
+                raise KeyError(f"Unknown InfxSteps field {k!r}; valid: {sorted(self.__dataclass_fields__)}")
+            cur = getattr(self, k)
+            kw[k] = type(cur)(v) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else v
+        return replace(self, **kw)
+
+    def shifted(self, kind: str, k: int, b: int, delta_ms: float, *, name: str, source: str) -> "InfxSteps":
+        """The table with every (kind, k, B) row moved by `delta_ms`: a measured per-step change, such as a kernel
+        swap measured on the device."""
+        rows = tuple((kd, kk, bb, c, ms + delta_ms if (kd, kk, bb) == (kind, k, b) else ms)
+                     for kd, kk, bb, c, ms in self.iter_ms)
+        return replace(self, name=name, source=source, iter_ms=rows)
+
+
+class InfxCostModel:
+    """A `merlin.sim.StepCostModel` that prices the replay's steps from an `InfxSteps` table. `tally` keeps, per
+    (kind, k, priced bucket, context bucket), the steps, their dead rows and their ms (for `fit_steps`)."""
+
+    def __init__(self, steps: InfxSteps, *, dp: int = 4) -> None:
+        self.steps = steps
+        self.dp = dp
+        self.cfg = steps  # Glm5SimRunner reads cfg.chips
+        self._prefill = {(int(t), int(c)): float(ms) for t, c, ms in steps.prefill_ms}
+        self._iter: dict[tuple[str, int, int], dict[int, float]] = {}
+        for kind, k, b, c, ms in steps.iter_ms:
+            self._iter.setdefault((str(kind), int(k), int(b)), {})[int(c)] = float(ms)
+        self.tally: dict[tuple[str, int, int, int], list[float]] = {}
+
+    @property
+    def name(self) -> str:
+        return self.steps.name
+
+    def prefill_step_ms(self, t: int, c: int) -> float:
+        ms = self._prefill.get((t, c))
+        if ms is not None:
+            return ms
+        rows = sorted((cc, v) for (tt, cc), v in self._prefill.items() if tt == t)
+        if not rows:
+            raise KeyError(f"{self.steps.name}: no prefill row with T={t} (rows: {sorted(self._prefill)})")
+        above = [v for cc, v in rows if cc >= c]
+        return above[0] if above else rows[-1][1]
+
+    def bucket(self, kind: str, k: int, b: int) -> int:
+        """The table's row bucket that prices bucket `b`: `b` itself, else the next larger one, else the largest."""
+        have = sorted(bb for kd, kk, bb in self._iter if (kd, kk) == (kind, k))
+        if not have:
+            raise KeyError(f"{self.steps.name}: no {kind} iteration with k={k} (rows: {sorted(self._iter)})")
+        return b if b in have else next((bb for bb in have if bb > b), have[-1])
+
+    def full_ms(self, kind: str, k: int, b: int, c: int) -> float:
+        by_c = self._iter[(kind, k, b)]
+        if c in by_c:
+            return by_c[c]
+        above = sorted(cc for cc in by_c if cc >= c)
+        return by_c[above[0]] if above else by_c[max(by_c)]
+
+    def price_step(self, step: StepSummary) -> StepCost:
+        s = self.steps
+        extra = step.extra or {}
+        if step.step_kind == "prefill":
+            t, c = int(extra.get("shape_t") or step.prefill_chunk), int(extra.get("shape_c") or step.max_context)
+            idle = max(0, self.dp - max(1, step.groups_busy))
+            ms = self.prefill_step_ms(t, c) - s.idle_group_credit_ms * idle
+            return StepCost(device_ms=ms, host_ms=s.prefill_gap_ms,
+                            breakdown={"prefill": ms, "host_gap": s.prefill_gap_ms})
+        kind = "spec" if step.step_kind == "verify" else "decode"
+        k = int(step.draft_tokens) if kind == "spec" else 0
+        b = self.bucket(kind, k, int(extra.get("shape_b") or 8))
+        c = int(extra.get("shape_c") or step.max_context)
+        dead = max(0.0, b - step.decode_rows / self.dp)  # dead rows per DP group (mean)
+        ms = self.full_ms(kind, k, b, c) - s.row_credit_ms * dead
+        t = self.tally.setdefault((kind, k, b, c), [0, 0.0, 0.0])
+        t[0] += 1
+        t[1] += dead
+        t[2] += ms
+        return StepCost(device_ms=ms, breakdown={"decode" if kind == "decode" else "verify": ms})
+
+
+# ── The client run ────────────────────────────────────────────────────────────────────────────────────────────────────
+class _InfxRunner(Glm5SimRunner):
+    """`Glm5SimRunner` with the 8k1k frontend's routing (`frontend.submit`, no prefix cache): the replica with the
+    fewest registered requests, ties to the lower index. A request counts until its finish time, including one the
+    replay stepped past before this arrival."""
+
+    route_t: float = 0.0
+    pending: list[list[float]]
+
+    def choose_replica(self, *, session_id: int | None = None):
+        def load(r) -> int:
+            return r.load + sum(1 for f in self.pending[r.replica_id] if f > self.route_t)
+        return min(self.replicas, key=lambda r: (load(r), r.replica_id))
+
+
+@dataclass
+class _RepStats:
+    """Per-replica counters in the measured service's terms (final_state.replicas[i])."""
+
+    steps_prefill: int = 0
+    steps_decode: int = 0  # decode steps or spec iterations
+    prefill_ms: float = 0.0
+    decode_ms: float = 0.0
+    ctx_hist: dict[int, int] = field(default_factory=dict)
+    ctx_ms: dict[int, float] = field(default_factory=dict)
+    releases_s: list[float] = field(default_factory=list)
+
+    def add(self, summary: StepSummary, total_ms: float) -> None:
+        if summary.step_kind == "prefill":
+            self.steps_prefill += 1
+            self.prefill_ms += total_ms
+            return
+        self.steps_decode += 1
+        self.decode_ms += total_ms
+        c = int((summary.extra or {}).get("shape_c") or 0)
+        self.ctx_hist[c] = self.ctx_hist.get(c, 0) + 1
+        self.ctx_ms[c] = self.ctx_ms.get(c, 0.0) + total_ms
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "steps_prefill": self.steps_prefill, "steps_decode": self.steps_decode,
+            "prefill_step_ms_mean": round(self.prefill_ms / self.steps_prefill, 2) if self.steps_prefill else None,
+            "decode_step_ms_mean": round(self.decode_ms / self.steps_decode, 2) if self.steps_decode else None,
+            "decode_ctx_hist": {str(c): n for c, n in sorted(self.ctx_hist.items())},
+            "decode_ms_by_ctx": {str(c): round(self.ctx_ms[c] / n, 2) for c, n in sorted(self.ctx_hist.items())},
+        }
+
+
+def _pct(xs: list[float], p: float) -> float:
+    ys = sorted(xs)
+    k = (len(ys) - 1) * p / 100.0
+    lo = int(k)
+    hi = min(lo + 1, len(ys) - 1)
+    return ys[lo] + (k - lo) * (ys[hi] - ys[lo])
+
+
+def infx_profile(profile: str, overrides: dict[str, Any] | None = None):
+    from .replay import _apply_profile_overrides  # (replay imports this module)
+
+    prof = S.PROFILES[profile]
+    return _apply_profile_overrides(prof, overrides) if overrides else prof
+
+
+def run_infx_8k1k(
+    profile: str,
+    steps: InfxSteps,
+    *,
+    conc: int | None = None,
+    profile_overrides: dict[str, Any] | None = None,
+    mtp_k: int | None = None,
+    mtp_al: float | None = None,
+    warmup: bool = True,
+    prompts: int | None = None,
+    cost_model: InfxCostModel | None = None,
+) -> dict[str, Any]:
+    """Run one InferenceX 8k1k client against a fresh service of `profile`, priced by `steps`. Return the headline
+    and the measured run's components: duration, requests, TTFT / TPOT / E2EL, AL, and per replica the step counts
+    and means, the waves and their release times."""
+    prof = infx_profile(profile, profile_overrides)
+    conc = int(conc or prof.concurrency)
+    eff_k = prof.mtp_k if mtp_k is None else int(mtp_k)
+    dp = S.engine_config(prof=prof).dp
+    cm = cost_model or InfxCostModel(steps, dp=dp)
+    runner = _InfxRunner(prof, cost_model=cm, mtp_k=eff_k, mtp_al=mtp_al)
+    runner.pending = [[] for _ in runner.replicas]
+    ins, outs = infx_lens(conc, prompts=prompts)
+    gap_s = (steps.frontend_ms + steps.frontend_ms_per_conc * conc) / 1e3
+
+    n_warm = WARMUPS_PER_CONC * conc if warmup else 0
+    reqs = [(ins[0], outs[0])] * n_warm + list(zip(ins, outs))  # rid = index + 1
+    stats = [_RepStats() for _ in runner.replicas]
+    release = Glm5SimRunner._maybe_release_wave
+
+    def logged_release(self, r, now_s, *, force=False):
+        ok = release(self, r, now_s, force=force)
+        if ok:
+            stats[r.replica_id].releases_s.append(r.clock.now_s)
+        return ok
+
+    runner._maybe_release_wave = logged_release.__get__(runner)
+
+    arrivals: list[tuple[float, int]] = []
+    sent_s: dict[int, float] = {}
+    nxt, inflight, t0 = 0, 0, 0.0
+    phase_end = n_warm if n_warm else len(reqs)
+    waves0 = [0] * len(runner.replicas)
+
+    def issue(t: float, zombie_s: float = 0.0) -> None:
+        nonlocal nxt, inflight
+        while inflight < conc and nxt < phase_end:
+            sent_s[nxt + 1] = t
+            heapq.heappush(arrivals, (t + zombie_s + gap_s, nxt + 1))
+            nxt += 1
+            inflight += 1
+
+    issue(0.0)
+    while True:
+        active = [r for r in runner.replicas if not r.sched.idle()]
+        t_step = min((r.clock.now_s for r in active), default=float("inf"))
+        waves = [(t, r) for r in runner.replicas if (t := runner.next_wave_release_s(r)) is not None]
+        t_wave = min((t for t, _ in waves), default=float("inf"))
+        t_arr = arrivals[0][0] if arrivals else float("inf")
+        if min(t_step, t_wave, t_arr) == float("inf"):
+            if nxt < len(reqs) and inflight == 0:  # the warm-up is over: the timed run starts
+                t0 = max(r.clock.now_s for r in runner.replicas)
+                for r in runner.replicas:
+                    r.clock.advance_to(t0)
+                waves0 = [r.sched.stats.waves for r in runner.replicas]
+                phase_end = len(reqs)
+                issue(t0)
+                continue
+            break
+        if t_arr <= min(t_step, t_wave) + 1e-12:
+            t, rid = heapq.heappop(arrivals)
+            runner.route_t = t
+            isl, osl = reqs[rid - 1]
+            runner.submit(rid, [100] * isl, osl, arrive_s=t)
+            continue
+        if t_wave <= t_step + 1e-12:
+            for t, r in waves:
+                if t <= t_wave + 1e-12:
+                    runner._maybe_release_wave(r, now_s=t, force=True)
+            continue
+        rep = min(active, key=lambda r: (r.clock.now_s, r.replica_id))
+        done = runner.step_replica(rep)
+        step_ms = runner.last_cost.total_ms if runner.last_cost is not None else 0.0
+        if runner.last_summary is not None:
+            stats[rep.replica_id].add(runner.last_summary, step_ms)
+        now = rep.clock.now_s
+        if done:
+            pend = runner.pending[rep.replica_id]
+            pend[:] = [f for f in pend if f > runner.route_t] + [now] * len(done)
+            inflight -= len(done)
+            issue(now, step_ms / 1e3)  # (the zombie iteration: about one more step like this one)
+
+    timed = range(n_warm + 1, len(reqs) + 1)
+    recs = {rid: runner.request_record(rid) for rid in timed}
+    duration = max(rec["last_token_s"] for rec in recs.values()) - t0
+    tokens_in = sum(reqs[rid - 1][0] for rid in timed)
+    tokens_out = sum(rec["output_tokens"] for rec in recs.values())
+    tpots, ttfts, e2es = [], [], []
+    for rid, rec in recs.items():
+        ttfts.append((rec["first_token_s"] - sent_s[rid]) * 1e3)
+        e2es.append((rec["last_token_s"] - sent_s[rid]) * 1e3)
+        if rec["output_tokens"] > 1:
+            tpots.append((rec["last_token_s"] - rec["first_token_s"]) * 1e3 / (rec["output_tokens"] - 1))
+    tpot = statistics.median(tpots)
+    sched = [r.sched.stats for r in runner.replicas]
+    verify = sum(s.spec_verify_steps for s in sched)
+    committed = sum(s.spec_committed_tokens for s in sched)
+    first_release = min((st.releases_s[0] for st in stats if st.releases_s), default=0.0)
+    return {
+        "profile": prof.name, "steps": steps.name, "conc": conc, "mtp_k": eff_k,
+        "completed": len(recs), "duration_s": duration,
+        "total_input_tokens": tokens_in, "total_output_tokens": tokens_out,
+        "tput_per_chip": (tokens_in + tokens_out) / duration / steps.chips,
+        "median_tpot_ms": tpot, "median_intvty": 1000.0 / tpot, "p90_tpot_ms": _pct(tpots, 90),
+        "median_ttft_ms": statistics.median(ttfts), "mean_ttft_ms": statistics.fmean(ttfts),
+        "p90_ttft_ms": _pct(ttfts, 90), "median_e2el_ms": statistics.median(e2es),
+        "measured_al": round(committed / verify, 4) if verify else None,
+        "waves_timed": [s.waves - w for s, w in zip(sched, waves0)],
+        "warmup_s": t0 - first_release,
+        "replicas": [{**st.to_dict(), "waves": s.waves, "finished": s.finished,
+                      "wave_release_s": [round(t - first_release, 2) for t in st.releases_s]}
+                     for st, s in zip(stats, sched)],
+    }
+
+
+# ── Fitting a table to a measured run ─────────────────────────────────────────────────────────────────────────────────
+def measured_step_means(final_state: dict[str, Any]) -> tuple[dict[int, tuple[int, float]], float]:
+    """A measured run's in-service iteration means by context bucket ({C: (iterations, mean ms)}, over its replicas)
+    and its prefill step mean, from the evaluator's `final_state`."""
+    reps = [r for r in final_state["replicas"] if r.get("decode_step_ms_mean") is not None]
+    by_ctx: dict[int, list[float]] = {}
+    for rep in reps:
+        for c, n in rep["decode_ctx_hist"].items():
+            a = by_ctx.setdefault(int(c), [0, 0.0])
+            a[0] += n
+            a[1] += n * rep["decode_ms_by_ctx"][c]
+    n_pre = sum(r["steps_prefill"] for r in reps)
+    pre = sum(r["prefill_step_ms_mean"] * r["steps_prefill"] for r in reps) / n_pre
+    return {c: (int(n), s / n) for c, (n, s) in sorted(by_ctx.items())}, pre
+
+
+def fit_steps(
+    profile: str,
+    base: InfxSteps,
+    final_state: dict[str, Any],
+    *,
+    fit: tuple[str, int, int],
+    profile_overrides: dict[str, Any] | None = None,
+    mtp_k: int | None = None,
+    rounds: int = 3,
+    name: str | None = None,
+    source: str = "",
+) -> InfxSteps:
+    """Fit `base` to a measured run. Every prefill row becomes the measured prefill mean, and the full-row ms of
+    bucket `fit` = (kind, k, B) at each context bucket is set so that the replay's mean iteration in that context
+    bucket equals the measured one. Rows of other buckets and the credits are kept."""
+    meas, pre = measured_step_means(final_state)
+    kind, k, b = fit
+    steps = replace(base, name=name or base.name, source=source or base.source,
+                    prefill_ms=tuple((t, c, round(pre, 2)) for t, c, _ in base.prefill_ms))
+    dp = S.engine_config(prof=infx_profile(profile, profile_overrides)).dp
+    for _ in range(rounds):
+        cm = InfxCostModel(steps, dp=dp)
+        run_infx_8k1k(profile, steps, profile_overrides=profile_overrides, mtp_k=mtp_k, cost_model=cm)
+        rows = {(kd, kk, bb, c): ms for kd, kk, bb, c, ms in steps.iter_ms}
+        for c, (_n, ms_meas) in meas.items():
+            mine = cm.tally.get((kind, k, b, c))
+            if not mine:
+                continue
+            others = [v for key, v in cm.tally.items() if key[3] == c and key[:3] != (kind, k, b)]
+            n_all = mine[0] + sum(v[0] for v in others)
+            # the bucket's mean that, with the other buckets' priced steps, gives the measured mean at this context
+            target = (ms_meas * n_all - sum(v[2] for v in others)) / mine[0]
+            rows[(kind, k, b, c)] = round(target + steps.row_credit_ms * mine[1] / mine[0], 3)
+        if any(key[:3] == (kind, k, b) and key[3] != 0 for key in rows):
+            rows.pop((kind, k, b, 0), None)
+        steps = replace(steps, iter_ms=tuple((*key, v) for key, v in sorted(rows.items())))
+    return steps
+
+
+# ── Presets: in-service tables fitted to the campaign's measured runs (calibration-8k1k-001) ─────────────────────────
+_STORE = "~/glm5-trn2 .vibesys-state"
+_PF8 = ((8192, 8192), (8192, 9216))  # 8192-token chunk: every prompt (<= 8192 tokens) is one chunk at context 8192
+_PF4 = ((4096, 4096), (4096, 8192), (4096, 9216))  # 4096-token chunk: two steps a prompt
+
+
+def _pf(shapes: tuple, ms: float) -> tuple:
+    return tuple((t, c, ms) for t, c in shapes)
+
+
+def _rows(kind: str, k: int, b: int, by_ctx: dict[int, float]) -> tuple:
+    return tuple((kind, k, b, c, ms) for c, ms in sorted(by_ctx.items()))
+
+
+_C64_K1_B16 = _rows("spec", 1, 16, {7680: 37.535, 8704: 39.366, 9216: 40.151})
+
+# C128 block-scaled vs per-channel experts at 32 rows per group, pipelined periods on device:
+# glm-8k1k-i15-gpu-mtp j13 (69b8641e), two replicas, both orders.
+#   decode_32x8704 64.704 vs 55.821 ms; draft_32x8704 3.988 vs 3.833 ms.
+#   At 16 rows the two agree: decode 38.649 vs 38.455, draft 3.383 vs 3.498.
+C128_BLOCK_VS_CHANNEL_MS = round((64.704 - 55.821) + (3.988 - 3.833), 2)  # 9.04 ms per k=1 B32 iteration
+
+PRESETS: dict[str, InfxSteps] = {
+    # C64, MTP k=1, B16, block-scaled experts (merlin main C64)
+    "c64_k1": InfxSteps(
+        name="c64_k1", source=f"{_STORE} glm-8k1k-c64-mtp-r1 j2 (615848aa)",
+        prefill_ms=_pf(_PF8, 1270.95), iter_ms=_C64_K1_B16),
+    # C32, MTP k=3, B16 (merlin main C32)
+    "c32_k3": InfxSteps(
+        name="c32_k3", source=f"{_STORE} glm-8k1k-c32-mtp-r1 j8 (664c3cad)",
+        prefill_ms=_pf(_PF8, 1252.9), iter_ms=_rows("spec", 3, 16, {7680: 40.464, 8704: 41.851, 9216: 42.552})),
+    # C8, MTP k=3, B8 (PR #115: C8 / C16 on k=3)
+    "c8_k3": InfxSteps(
+        name="c8_k3", source=f"{_STORE} glm-8k1k-c8-mtp-r1 j5 (4b2aa1c2)",
+        prefill_ms=_pf(_PF8, 1263.15), iter_ms=_rows("spec", 3, 8, {7680: 33.712, 8704: 34.184, 9216: 34.202})),
+    # C16, MTP k=3, B8 (PR #115)
+    "c16_k3": InfxSteps(
+        name="c16_k3", source=f"{_STORE} glm-8k1k-c16-mtp-r1 j4 (5eb50b7b)",
+        prefill_ms=_pf(_PF8, 1256.75), iter_ms=_rows("spec", 3, 8, {7680: 32.772, 8704: 33.557, 9216: 33.672})),
+    # MTP k=1, B8 (C32's k=1 arm; with the dead-row credit it also prices C16 / C8 k=1 B8)
+    "c32_k1_b8": InfxSteps(
+        name="c32_k1_b8", source=f"{_STORE} glm-8k1k-c32-mtp-r1 j2 (d4bf8fdb)",
+        prefill_ms=_pf(_PF8, 1252.1), iter_ms=_rows("spec", 1, 8, {7680: 30.957, 8704: 31.498, 9216: 31.494})),
+    # C128, no MTP, B16, block-scaled experts
+    "c128_k0": InfxSteps(
+        name="c128_k0", source=f"{_STORE} glm-8k1k-i15-gpu j31 (607f768b)",
+        prefill_ms=_pf(_PF8, 1271.3),
+        iter_ms=_rows("decode", 0, 16, {7680: 34.516, 8192: 35.486, 8704: 36.567, 9216: 36.404})),
+    # C128, MTP k=1, B32, per-channel expert scales (excluded from main). The B32 rows are fitted to the run, and
+    # the tail's B16 rows are the C64 k=1 block-scaled rows (j13: the scales agree at 16 rows).
+    "c128_k1_channel": InfxSteps(
+        name="c128_k1_channel", source=f"{_STORE} glm-8k1k-i15-gpu-mtp j21 (b023585e); B16 rows: c64_k1",
+        prefill_ms=_pf(_PF8, 1276.4),
+        iter_ms=_rows("spec", 1, 32, {7680: 52.144, 8704: 53.412, 9216: 55.6}) + _C64_K1_B16),
+    # C1 on the 64-rank latency layout (PRs #111/#112/#116/#119/#120, ported from campaign 00974375; served C1
+    # 5f413543), no MTP. Every iteration has one live row, so the dead-row credit is 0.
+    "c1_l64": InfxSteps(
+        name="c1_l64", source=f"{_STORE} glm-8k1k-c1 j49 (5f413543)",
+        prefill_ms=_pf(_PF4, 640.7), row_credit_ms=0.0,
+        iter_ms=_rows("decode", 0, 8, {7168: 9.96, 7680: 9.84, 8192: 9.83, 8704: 9.87, 9216: 9.82})),
+}
+# C128 on main: MTP k=1, B32, block-scaled experts. Never measured as a full run: the per-channel table plus the
+# measured block-scaled cost at 32 rows.
+PRESETS["c128_k1_block"] = PRESETS["c128_k1_channel"].shifted(
+    "spec", 1, 32, C128_BLOCK_VS_CHANNEL_MS, name="c128_k1_block",
+    source="c128_k1_channel + glm-8k1k-i15-gpu-mtp j13 (69b8641e) block vs per-channel at 32 rows (+9.04 ms)")
+
+# The latency layout's profile at this base (PR #120 settings.PROFILES["C1"]): one 64-rank replica, 4096-token chunks
+L64_C1 = {"replicas": 1, "world": 64, "slots": 3, "mtp_k": 0, "chunk": 4096}
+
+# Measured runs (campaign store ~/glm5-trn2, InferenceX 8k1k, seed 0): the calibration runs of each preset, held-out
+# runs of the same configuration, and cross runs (another concurrency, priced with the dead-row credit). Components
+# from the evaluator's result: duration, requests, medians, and final_state over the replicas (iteration mean,
+# iterations, prefill steps and mean, MTP acceptance length).
+_R = ("task", "job", "commit", "profile", "overrides", "mtp_k", "preset", "role",
+      "tput_per_chip", "duration_s", "completed", "median_tpot_ms", "median_ttft_ms",
+      "iter_ms", "iterations", "prefill_steps", "prefill_ms", "al")
+_B8 = {"spec_rows": "8"}
+_B8K3 = {"spec_rows": "8", "mtp_k": 3}
+MEASURED: dict[str, dict[str, Any]] = {f"{r[0]}/{r[1]}": dict(zip(_R, r)) for r in (
+    ("glm-8k1k-c64-mtp-r1", "j2", "615848aa", "C64", None, 1, "c64_k1", "calibration",
+     1056.37, 314.61, 640, 21.09, 11711, 38.70, 13055, 192, 1270.95, 1.858),
+    ("glm-8k1k-c64-mtp", "j5", "0e263765", "C64", None, 1, "c64_k1", "held-out",
+     1057.02, 314.41, 640, 21.08, 11718, 38.72, 13035, 192, 1270.75, 1.858),
+    ("glm-8k1k-c32-mtp-r1", "j8", "664c3cad", "C32", None, 3, "c32_k3", "calibration",
+     864.09, 191.55, 320, 13.93, 6060, 41.28, 7993, 96, 1252.9, 2.993),
+    ("glm-8k1k-c8-mtp-r1", "j5", "4b2aa1c2", "C8", _B8K3, 3, "c8_k3", "calibration",
+     350.34, 117.54, 80, 10.62, 1555, 31.60, 7850, 24, 1263.15, 2.994),
+    ("glm-8k1k-c16-mtp-r1", "j4", "5eb50b7b", "C16", _B8K3, 3, "c8_k3", "cross",
+     605.11, 136.49, 160, 11.20, 3247, 33.22, 7998, 48, 1256.75, 2.993),
+    ("glm-8k1k-i15-gpu-mtp", "j21", "b023585e", "C128", None, 1, "c128_k1_channel", "calibration",
+     1351.78, 491.61, 1280, 28.46, 22613, 52.45, 13064, 384, 1276.4, 1.858),
+    ("glm-8k1k-i15-gpu", "j31", "607f768b", "C128", {"mtp_k": 0}, 0, "c128_k0", "calibration",
+     1175.23, 565.46, 1280, 36.30, 22721, 35.44, 24100, 384, 1271.3, None),
+    ("glm-8k1k-i15-gpu", "j33", "607f768b", "C128", {"mtp_k": 0}, 0, "c128_k0", "held-out",
+     1173.32, 566.38, 1280, 36.35, 22755, 35.52, 24092, 384, 1272.4, None),
+    ("glm-8k1k-c1", "j49", "5f413543", "C1", L64_C1, 0, "c1_l64", "calibration",
+     49.67, 104.78, 10, 9.81, 1354, 9.84, 11117, 24, 640.7, None),
+    ("glm-8k1k-c1-mtp", "j2", "5200fee5", "C1", L64_C1, 0, "c1_l64", "held-out",
+     50.28, 103.52, 10, 9.68, 1354, 9.71, 11117, 24, 640.8, None),
+    ("glm-8k1k-c1", "j44", "123afd35", "C1", L64_C1, 0, "c1_l64", "held-out",
+     48.23, 107.91, 10, 10.15, 1356, 10.18, 11117, 24, 640.7, None),
+    ("glm-8k1k-c32-mtp-r1", "j2", "d4bf8fdb", "C32", _B8, 1, "c32_k1_b8", "calibration",
+     748.95, 220.99, 320, 16.82, 6337, 31.07, 12944, 96, 1252.1, 1.858),
+    ("glm-8k1k-c32-mtp", "j9", "46f8fa7b", "C32", _B8, 1, "c32_k1_b8", "held-out",
+     751.35, 220.29, 320, 16.85, 6185, 31.10, 12871, 96, 1251.75, 1.858),
+    ("glm-8k1k-c16-mtp-r1", "j2", "b19ee152", "C16", _B8, 1, "c32_k1_b8", "cross",
+     453.06, 182.30, 160, 15.71, 3543, 28.92, 12931, 48, 1258.45, 1.858),
+    ("glm-8k1k-c8-mtp-r1", "j2", "87ca85c0", "C8", _B8, 1, "c32_k1_b8", "cross",
+     256.70, 160.42, 80, 14.99, 1798, 27.70, 12616, 24, 1255.05, 1.858),
+    ("glm-8k1k-c8-mtp", "j6", "7def8bf0", "C8", _B8, 1, "c32_k1_b8", "cross",
+     250.53, 164.37, 80, 15.25, 2014, 28.10, 12788, 24, 1255.4, 1.858),
+)}
+
+
+def reproduce(run: str) -> dict[str, Any]:
+    """Replay one `MEASURED` run with its preset: {component: (replay, measured, residual)}."""
+    m = MEASURED[run]
+    res = run_infx_8k1k(m["profile"], PRESETS[m["preset"]], profile_overrides=m["overrides"], mtp_k=m["mtp_k"])
+    reps = res["replicas"]
+    iters = sum(r["steps_decode"] for r in reps)
+    pre = sum(r["steps_prefill"] for r in reps)
+    sim = {
+        "tput_per_chip": res["tput_per_chip"], "duration_s": res["duration_s"], "completed": res["completed"],
+        "median_tpot_ms": res["median_tpot_ms"], "median_ttft_ms": res["median_ttft_ms"],
+        "iter_ms": sum(r["decode_step_ms_mean"] * r["steps_decode"] for r in reps) / iters, "iterations": iters,
+        "prefill_steps": pre, "prefill_ms": sum(r["prefill_step_ms_mean"] * r["steps_prefill"] for r in reps) / pre,
+        "al": res["measured_al"],
+    }
+    return {k: (v, m[k], (v - m[k]) / m[k] if m[k] else None) for k, v in sim.items() if m.get(k) is not None}
+
+
+# ── Expectations for the final 8k1k measures ──────────────────────────────────────────────────────────────────────────
+# Per task: the served configuration at the expected final code and its preset. `band` is the headline range, as
+# (low, high) relative to the replay's value. It holds the run-to-run spread of the calibration runs and the jitter
+# of the routing order (about +-1%). It also holds what each prediction rests on: C128's block-scaled delta +-25%,
+# and for C1 the port's step against the campaign's (9.71-10.18 ms in-service for l64 C1 runs; 10.44 ms device).
+# The stop line is 0.90 x the replay's value: every calibration and held-out run is within 3.2% of its replay.
+EXPECTATIONS: dict[str, dict[str, Any]] = {
+    "glm-8k1k-c128": {"profile": "C128", "overrides": None, "mtp_k": 1, "preset": "c128_k1_block",
+                      "band": (-0.05, 0.05),
+                      "basis": "per-channel run j21 + block-scaled delta at 32 rows (j13); no full block k=1 run"},
+    "glm-8k1k-c64": {"profile": "C64", "overrides": None, "mtp_k": 1, "preset": "c64_k1", "band": (-0.03, 0.02),
+                     "basis": "c64-mtp-r1 j2, held-out c64-mtp j5; merlin C64 check j5 warm steps match"},
+    "glm-8k1k-c32": {"profile": "C32", "overrides": None, "mtp_k": 3, "preset": "c32_k3", "band": (-0.03, 0.02),
+                     "basis": "c32-mtp-r1 j8; merlin C32 checks j4 / j7 warm steps match"},
+    "glm-8k1k-c8": {"profile": "C8", "overrides": _B8K3, "mtp_k": 3, "preset": "c8_k3", "band": (-0.03, 0.02),
+                    "basis": "c8-mtp-r1 j5 (PR #115 config); cross-check C16 k=3 from the same table"},
+    "glm-8k1k-c1": {"profile": "C1", "overrides": L64_C1, "mtp_k": 0, "preset": "c1_l64", "band": (-0.06, 0.02),
+                    "basis": "campaign l64 C1 j49 at the served commit the port names (5f413543); no merlin l64 run"},
+}
+
+
+def expectation(task: str) -> dict[str, Any]:
+    """The replay's expectation for one final 8k1k measure: the headline with its range and stop line, the
+    components, and per replica the wave release times (s after the first release) to watch the run by."""
+    e = EXPECTATIONS[task]
+    res = run_infx_8k1k(e["profile"], PRESETS[e["preset"]], profile_overrides=e["overrides"], mtp_k=e["mtp_k"])
+    v = res["tput_per_chip"]
+    lo, hi = v * (1 + e["band"][0]), v * (1 + e["band"][1])
+    rel = res["replicas"][0]["wave_release_s"]
+    periods = [b - a for a, b in zip(rel, rel[1:])]
+    warm = periods[:WARMUPS_PER_CONC]
+    timed = periods[WARMUPS_PER_CONC:]
+    return {
+        "task": task, **e, "tput_per_chip": v, "range": (lo, hi), "stop_line": 0.90 * v,
+        "duration_s": res["duration_s"], "median_tpot_ms": res["median_tpot_ms"],
+        "median_intvty": res["median_intvty"], "median_ttft_ms": res["median_ttft_ms"],
+        "measured_al": res["measured_al"], "completed": res["completed"],
+        "iter_ms": res["replicas"][0]["decode_step_ms_mean"], "prefill_ms": res["replicas"][0]["prefill_step_ms_mean"],
+        "wave_release_s": rel, "warmup_wave_s": warm,
+        "timed_wave_s": statistics.fmean(timed) if timed else None,
+        # a timed wave period past this, held over 3 timed waves, puts the headline under the stop line
+        "stop_wave_s": statistics.fmean(timed) / 0.90 if timed else None,
+        "result": res,
+    }
+
+
+def main_cli(ns: Any, profile_overrides: dict[str, Any]) -> int:
+    """`replay.py --trace infx-8k1k`: with `--infx-task`, a final measure's expectation, else one client run of
+    `--profile` on `--infx-preset` (with `--profile-override` / `--mtp-k`)."""
+    import json
+
+    if ns.infx_task:
+        out = expectation(ns.infx_task)
+        lo, hi = out["range"]
+        print(f"{ns.infx_task}: {out['tput_per_chip']:.1f} tok/s/chip (range {lo:.1f}-{hi:.1f}, stop line "
+              f"{out['stop_line']:.1f}); {out['basis']}")
+        print(f"  duration {out['duration_s']:.1f} s, median TPOT {out['median_tpot_ms']:.2f} ms (interactivity "
+              f"{out['median_intvty']:.1f}), median TTFT {out['median_ttft_ms']:.0f} ms, AL {out['measured_al']}")
+        print(f"  wave releases (s after the first, replica 0): {out['wave_release_s']}")
+        print(f"  warm-up waves {[round(x, 2) for x in out['warmup_wave_s']]} s, timed wave {out['timed_wave_s']:.2f} s"
+              f" (stop past {out['stop_wave_s']:.2f} s over 3 timed waves)")
+    else:
+        if not ns.infx_preset:
+            raise SystemExit("--trace infx-8k1k needs --infx-task or --infx-preset")
+        out = run_infx_8k1k(ns.profile, PRESETS[ns.infx_preset], profile_overrides=profile_overrides or None,
+                            mtp_k=ns.mtp_k, mtp_al=ns.mtp_al)
+        print(f"{ns.profile} on {ns.infx_preset}: {out['tput_per_chip']:.1f} tok/s/chip, {out['completed']} requests in "
+              f"{out['duration_s']:.1f} s, median TPOT {out['median_tpot_ms']:.2f} ms, median TTFT "
+              f"{out['median_ttft_ms']:.0f} ms, AL {out['measured_al']}")
+        for i, r in enumerate(out["replicas"]):
+            print(f"  replica {i}: {r['waves']} waves, {r['steps_decode']} iterations at {r['decode_step_ms_mean']} ms, "
+                  f"{r['steps_prefill']} prefill steps at {r['prefill_step_ms_mean']} ms")
+    if ns.json_out is not None:
+        ns.json_out.parent.mkdir(parents=True, exist_ok=True)
+        ns.json_out.write_text(json.dumps(out, indent=2, default=str) + "\n", encoding="utf-8")
+    return 0

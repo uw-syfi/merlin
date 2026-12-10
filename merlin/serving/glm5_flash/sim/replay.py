@@ -15,6 +15,24 @@ Examples:
     # AgentX 1M long-context replay with real PrefixCache + host-DRAM tier + coalescing:
     python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-mini
 
+    # The glm-agentx-uc-c32 headline: the seeded uncapped AgentX trace (corpus statistics, `agentx_uc.py`) in the
+    # harness's warm-up + 900 s window, priced from check j7 (`cost_model.py`); A/B a what-if row of the step table:
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-uc --window 900 --seed 42 \\
+        --compare-cost "prefill_step_ms_override=512x393216:650;512x524288:700;512x1048576:1250"
+
+    # Calibration 002 (the glm-agentx-uc-c32 / -c1 headlines): the agentx-harness run replayed from the pinned corpus
+    # (`agentx_harness.py`: primers at t*, the 10-request-per-lane warm-up, the handoff, recycling, fan-out); a run's own
+    # tables as overrides; or a measured run's request stream, closed loop:
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --profile-override coalesce=3:8 \
+        --trace agentx-corpus --corpus traces.jsonl --window 900
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C1 --trace agentx-corpus --grace 600
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --profile-override coalesce=3:8 \
+        --trace agentx-export --export profile_export.jsonl --corpus traces.jsonl
+
+    # The full-hour runs' predictions (bench/agentx_run.py): the window's running tok/s/chip every 300 s, the lanes
+    # from the profile's bench_concurrency (C1: --grace 600):
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C16 --trace agentx-uc --window 3600 --seed 42
+
     # Project a 1-chip L1 kernel bench JSONL onto full 16-chip serving:
     python -m merlin.serving.glm5_flash.sim.replay --profile C64 --mtp-k 0 --trace 8k1k-mini \\
         --compare-bench /tmp/my_moe.jsonl
@@ -34,6 +52,7 @@ from typing import Any
 from merlin.serving.glm5_flash.service import settings as S
 from merlin.sim.runner import ReplaySummary
 
+from . import agentx_harness, agentx_uc
 from .cost_model import Glm5CostConfig, Glm5CostModel
 from .sim_runner import Glm5SimRunner
 
@@ -68,6 +87,8 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     if name == "agentx-sticky":
         # Issue 19: session turnover over-subscribes DP groups -> sticky waits + low-group prefill steps.
         return build_agentx_sticky_trace(seed)
+    if name == "agentx-uc":
+        raise ValueError("agentx-uc is generated on demand per lane: run it with run_agentx_uc (CLI --trace agentx-uc)")
     if name in ("8k1k-mini", "8k1k-c64", "8k1k-c128"):
         # InferenceX 8k1k closed-loop benchmark: ISL ~ U[0.8*8192, 8192], OSL ~ U[0.8*1024, 1024].
         if name == "8k1k-mini":
@@ -132,7 +153,7 @@ def build_synthetic_trace(name: str, seed: int = 42) -> list[TraceEvent]:
     else:
         raise ValueError(
             f"Unknown trace {name!r}; choices: 8k1k-mini, 8k1k-c64, 8k1k-c128, "
-            "agentx-mini, agentx-long, agentx-sticky, c1-long, 1chip-mini"
+            "agentx-mini, agentx-long, agentx-sticky, agentx-uc, c1-long, 1chip-mini"
         )
 
     rid = 1
@@ -332,6 +353,107 @@ def _apply_profile_overrides(prof: S.Profile, overrides: dict[str, Any]) -> S.Pr
     return replace(prof, **kw)
 
 
+COST_PRESETS = {
+    "r13": Glm5CostConfig.r13_8k1k,
+    "r14": Glm5CostConfig.r14_8k1k,
+    "r17": Glm5CostConfig.r17_8k1k,
+    "r18": Glm5CostConfig.r18_8k1k,
+    "r18_mtp": Glm5CostConfig.r18_8k1k_mtp,
+    "agentx": Glm5CostConfig.agentx_uc_c32,
+    "agentx_merged": Glm5CostConfig.agentx_merged,
+    "agentx_i15": Glm5CostConfig.agentx_i15,
+    "agentx_c1": Glm5CostConfig.agentx_c1,
+    "1chip": Glm5CostConfig.trn2_1chip,
+}
+
+
+def _profile_and_cost_model(
+    profile_name: str,
+    *,
+    profile_overrides: dict[str, Any] | None,
+    cost_preset: str | None,
+    cost_overrides: dict[str, Any] | None,
+    bench_paths: list[Path | str] | None,
+    mtp_k: int | None,
+) -> tuple[S.Profile, Glm5CostModel, int]:
+    prof = S.PROFILES[profile_name]
+    if profile_overrides:
+        prof = _apply_profile_overrides(prof, profile_overrides)
+    eff_mtp_k = prof.mtp_k if mtp_k is None else int(mtp_k)
+    if cost_preset:
+        if cost_preset not in COST_PRESETS:
+            raise KeyError(f"Unknown cost preset {cost_preset!r}; choices: {sorted(COST_PRESETS)}")
+        cost_cfg = COST_PRESETS[cost_preset]()
+    else:
+        cost_cfg = Glm5CostConfig.from_profile(profile_name, mtp_k=eff_mtp_k)
+    if cost_overrides:
+        cost_cfg = cost_cfg.with_overrides(cost_overrides)
+    cost_model = Glm5CostModel(cost_cfg)
+    for bp in bench_paths or ():
+        cost_model = cost_model.with_bench_rows(bp)
+    return prof, cost_model, eff_mtp_k
+
+
+def run_agentx_uc(
+    profile_name: str,
+    *,
+    seed: int = 42,
+    window_s: float = agentx_uc.WINDOW_S,
+    grace_s: float = agentx_uc.GRACE_S,
+    lanes: int | None = None,
+    profile_overrides: dict[str, Any] | None = None,
+    cost_preset: str | None = None,
+    cost_overrides: dict[str, Any] | None = None,
+    bench_paths: list[Path | str] | None = None,
+    mtp_k: int | None = None,
+    mtp_al: float | None = None,
+    xmove: bool = False,
+) -> dict[str, Any]:
+    """The seeded agentx-uc trace in the harness's warm-up + window (`agentx_uc.py`), `lanes` lanes (default: the
+    profile's bench_concurrency): the window's tok/s/chip and its 300 s checkpoints, realized lengths, TTFT, TPOT /
+    interactivity and per-component busy time."""
+    prof, cost_model, eff_mtp_k = _profile_and_cost_model(
+        profile_name, profile_overrides=profile_overrides, cost_preset=cost_preset, cost_overrides=cost_overrides,
+        bench_paths=bench_paths, mtp_k=mtp_k)
+    return agentx_uc.run_agentx_uc_window(prof, cost_model, seed=seed, lanes=lanes, window_s=window_s,
+                                          grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al, xmove=xmove)
+
+
+def run_agentx_corpus(
+    profile_name: str,
+    *,
+    corpus: Path | str | None = None,
+    export: Path | str | None = None,
+    entries: int | None = None,
+    seed: int = 42,
+    window_s: float = agentx_uc.WINDOW_S,
+    grace_s: float = agentx_uc.GRACE_S,
+    lanes: int | None = None,
+    profile_overrides: dict[str, Any] | None = None,
+    cost_preset: str | None = None,
+    cost_overrides: dict[str, Any] | None = None,
+    bench_paths: list[Path | str] | None = None,
+    mtp_k: int | None = None,
+    mtp_al: float | None = None,
+    xmove: bool = False,
+    snap_align: int | None = None,
+) -> dict[str, Any]:
+    """Calibration 002: the agentx-harness run replayed from the pinned corpus (`agentx_harness.run_corpus_window`),
+    or, with `export`, a measured run's request stream (its profile_export.jsonl) closed loop. snap_align: the prefix
+    cache's snapshot alignment, when the served code set another than the service's default (glm5-trn2 j42: 64)."""
+    prof, cost_model, eff_mtp_k = _profile_and_cost_model(
+        profile_name, profile_overrides=profile_overrides, cost_preset=cost_preset, cost_overrides=cost_overrides,
+        bench_paths=bench_paths, mtp_k=mtp_k)
+    if export is not None:
+        res = agentx_harness.run_export_window(prof, cost_model, export, corpus=corpus, window_s=window_s,
+                                               grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al, snap_align=snap_align)
+        res.update(seed=seed, lanes=prof.concurrency)
+        return res
+    return agentx_harness.run_corpus_window(prof, cost_model, corpus=corpus, entries=entries, lanes=lanes, seed=seed,
+                                            window_s=window_s, grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al,
+                                            xmove=xmove, snap_align=snap_align)
+
+
 def run_replay(
     profile_name: str,
     trace: list[TraceEvent],
@@ -347,34 +469,9 @@ def run_replay(
 ) -> tuple[ReplaySummary, dict[str, Any]]:
     """Replay `trace` through GLM-5.3-Flash's real `ReplicaScheduler` on a virtual clock. xmove: issue 19's cross-group
     prefix migration on sticky waits (sim-only, `PrefixCache(xmove=True)`)."""
-    prof = S.PROFILES[profile_name]
-    if profile_overrides:
-        prof = _apply_profile_overrides(prof, profile_overrides)
-
-    eff_mtp_k = prof.mtp_k if mtp_k is None else int(mtp_k)
-    presets = {
-        "r13": Glm5CostConfig.r13_8k1k,
-        "r14": Glm5CostConfig.r14_8k1k,
-        "r17": Glm5CostConfig.r17_8k1k,
-        "r18": Glm5CostConfig.r18_8k1k,
-        "r18_mtp": Glm5CostConfig.r18_8k1k_mtp,
-        "agentx": Glm5CostConfig.agentx_uc_c32,
-        "agentx_c1": Glm5CostConfig.agentx_c1,
-        "1chip": Glm5CostConfig.trn2_1chip,
-    }
-    if cost_preset:
-        if cost_preset not in presets:
-            raise KeyError(f"Unknown cost preset {cost_preset!r}; choices: {sorted(presets)}")
-        cost_cfg = presets[cost_preset]()
-    else:
-        cost_cfg = Glm5CostConfig.from_profile(profile_name, mtp_k=eff_mtp_k)
-    if cost_overrides:
-        cost_cfg = cost_cfg.with_overrides(cost_overrides)
-
-    cost_model = Glm5CostModel(cost_cfg)
-    for bp in bench_paths or ():
-        cost_model = cost_model.with_bench_rows(bp)
-
+    prof, cost_model, eff_mtp_k = _profile_and_cost_model(
+        profile_name, profile_overrides=profile_overrides, cost_preset=cost_preset, cost_overrides=cost_overrides,
+        bench_paths=bench_paths, mtp_k=mtp_k)
     runner = Glm5SimRunner(prof, cost_model=cost_model, mtp_k=eff_mtp_k, mtp_al=mtp_al, xmove=xmove)
 
     ready_queue: list[TraceEvent] = sorted(
@@ -502,15 +599,79 @@ def _print_diff(base: ReplaySummary, bstats: dict[str, Any], cand: ReplaySummary
         print(f"{name:24s} {a:12.2f} {b:12.2f} {pct(a, b):>10s}")
 
 
+def _print_window(label: str, res: dict[str, Any], window_s: float, grace_s: float) -> None:
+    trace = "agentx-corpus" if "handoff_streams" in res else "agentx-uc"
+    print(f"=== {label} ({res['cost_model']}, {trace} seed {res['seed']}, {res['lanes']} lanes, window "
+          f"{window_s:.0f} s + {grace_s:.0f} s grace) ===")
+    if res["window_start_s"] is None:
+        print("  the warm-up did not finish: no window")
+        return
+    print(f"  tok/s/chip={res['tput_per_chip']:.1f}  requests={res['requests']}  duration={res['duration_s']:.1f} s  "
+          f"window opens at t={res['window_start_s']:.0f} s")
+    print(f"  ISL p50/p90={res['isl_p50']:.0f}/{res['isl_p90']:.0f}  >524k={100.0 * res['isl_gt_524k']:.1f}%  "
+          f"OSL p50={res['osl_p50']:.0f}  TTFT p50/p90={res['ttft_ms_p50']:.0f}/{res['ttft_ms_p90']:.0f} ms")
+    print(f"  TPOT p50/p90={res['tpot_ms_p50']:.1f}/{res['tpot_ms_p90']:.1f} ms  interactivity p50/p90="
+          f"{res['median_intvty']:.1f}/{res['p90_intvty']:.1f} tok/s/user")
+    print("  running tok/s/chip (requests, P90 interactivity) at " + "  ".join(
+        f"{c['t_s'] / 60:.0f} min {c['tput_per_chip']:.0f} ({c['requests']}, {c['p90_intvty']:.1f})"
+        for c in res["checkpoints"]))
+    print(f"  in window: prefill steps={res['prefill_steps']} (by busy groups {res['prefill_steps_by_groups']})  "
+          f"verify steps={res['verify_steps']}  spec_al={res['spec_al']}  prefix hits={res['cache_hits']} "
+          f"(host tier {res['host_tier_hits']})")
+    pct = res["breakdown_pct"]
+    groups = {"prefill": [k for k in pct if k.startswith("prefill_")],
+              "verify": [k for k in pct if k.startswith("decode_") or k == "mtp_draft"],
+              "host + KV ops": [k for k in pct if k.startswith("host_")]}
+    for name, keys in groups.items():
+        parts = ", ".join(f"{k.split('_', 1)[1] if k.startswith(('prefill_', 'decode_')) else k} {pct[k]:.1f}"
+                          for k in keys)
+        print(f"  busy {name} {sum(pct[k] for k in keys):.1f}%: {parts}")
+
+
+def _main_agentx_uc(ns: argparse.Namespace, base_prof_ov: dict[str, Any], base_cost_ov: dict[str, Any]) -> int:
+    kw = dict(seed=ns.seed, window_s=ns.window, grace_s=ns.grace, lanes=ns.lanes, cost_preset=ns.cost_preset,
+              mtp_k=ns.mtp_k, mtp_al=ns.mtp_al)
+    run_agentx_uc = globals()["run_agentx_uc"]
+    if ns.trace in ("agentx-corpus", "agentx-export"):
+        if ns.trace == "agentx-export" and ns.export is None:
+            raise SystemExit("--trace agentx-export needs --export <profile_export.jsonl>")
+        extra = dict(corpus=ns.corpus, entries=ns.entries, export=ns.export if ns.trace == "agentx-export" else None,
+                     snap_align=ns.snap_align)
+
+        def run_agentx_uc(profile_name, **k):  # noqa: F811 -- the corpus / export modes share the A/B driver
+            return run_agentx_corpus(profile_name, **extra, **k)
+    base = run_agentx_uc(ns.profile, profile_overrides=base_prof_ov, cost_overrides=base_cost_ov,
+                         bench_paths=ns.bench, xmove=ns.xmove, **kw)
+    _print_window("Baseline", base, ns.window, ns.grace)
+    out_obj: dict[str, Any] = {"baseline": base}
+    if ns.compare_cost or ns.compare_profile or ns.compare_bench or ns.compare_xmove or ns.compare_option_a:
+        a_prof, a_cost = (OPTION_A_PROFILE, OPTION_A_COST) if ns.compare_option_a else ({}, {})
+        cand = run_agentx_uc(
+            ns.profile, profile_overrides={**base_prof_ov, **a_prof, **_parse_kv(ns.compare_profile)},
+            cost_overrides={**base_cost_ov, **a_cost, **_parse_kv(ns.compare_cost)},
+            bench_paths=list(ns.bench) + list(ns.compare_bench), xmove=ns.xmove or ns.compare_xmove, **kw)
+        _print_window("Candidate", cand, ns.window, ns.grace)
+        a, b = base["tput_per_chip"], cand["tput_per_chip"]
+        print(f"\n=== A/B (same seed) ===\n  tok/s/chip {a:.1f} -> {b:.1f} ({100.0 * (b - a) / a:+.1f}%)" if a else "")
+        out_obj["candidate"] = cand
+    if ns.json_out is not None:
+        ns.json_out.parent.mkdir(parents=True, exist_ok=True)
+        ns.json_out.write_text(json.dumps(out_obj, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="GLM-5.3-Flash CPU scheduler-in-the-loop replay & A/B projection")
     ap.add_argument("--profile", default="C64", choices=sorted(S.PROFILES))
-    ap.add_argument("--trace", default="8k1k-mini", help="Built-in trace name or JSON/CSV file path")
+    ap.add_argument("--trace", default="8k1k-mini",
+                    help="Built-in trace name (agentx-corpus / agentx-export: calibration 002's harness replay; "
+                         "agentx-uc: calibration 001's generator; infx-8k1k: the InferenceX 8k1k client run) or "
+                         "JSON/CSV file path")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--max-requests", type=int, default=0, help="Optional cap on loaded file trace requests")
     ap.add_argument("--mtp-k", type=int, default=None, choices=[0, 1, 3], help="Override profile MTP draft length")
     ap.add_argument("--mtp-al", type=float, default=None, help="Override synthetic MTP acceptance length")
-    ap.add_argument("--cost-preset", default=None, help="Optional cost preset (r13, r14, r17, r18, r18_mtp, agentx, agentx_c1, 1chip)")
+    ap.add_argument("--cost-preset", default=None, help="Optional cost preset (r13, r14, r17, r18, r18_mtp, agentx (j7), agentx_merged (j7 + DSA union / plan 1 + base in-run verify), agentx_i15, agentx_c1, 1chip)")
     ap.add_argument("--profile-override", action="append", default=[], help="k=v Profile override(s)")
     ap.add_argument("--cost-override", action="append", default=[], help="k=v Glm5CostConfig override(s)")
     ap.add_argument("--bench", action="append", default=[], help="Baseline 1-chip L1 bench JSONL file(s)")
@@ -521,13 +682,34 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--compare-xmove", action="store_true", help="Candidate = baseline + --xmove (A/B)")
     ap.add_argument("--option-a", action="store_true", help="Issue 19 option A: TP16 x DP2 layout (OPTION_A_PROFILE / _COST)")
     ap.add_argument("--compare-option-a", action="store_true", help="Candidate = baseline + --option-a (A/B)")
+    ap.add_argument("--window", type=float, default=agentx_uc.WINDOW_S, help="agentx-uc: measurement window (s)")
+    ap.add_argument("--grace", type=float, default=agentx_uc.GRACE_S, help="agentx-uc: grace after the window (s)")
+    ap.add_argument("--lanes", type=int, default=None,
+                    help="agentx-uc: harness lanes (default: the profile's bench_concurrency)")
+    ap.add_argument("--corpus", type=Path, default=None,
+                    help="agentx-corpus / agentx-export: the pinned corpus' traces.jsonl (default: the Hugging Face "
+                         "hub cache snapshot, sha256-checked)")
+    ap.add_argument("--entries", type=int, default=None,
+                    help="agentx-corpus: --conversation-num-dataset-entries (default: 48 at C32, 8 at C1)")
+    ap.add_argument("--export", type=Path, default=None, help="agentx-export: a run's agentx/profile_export.jsonl")
+    ap.add_argument("--infx-task", default=None, help="infx-8k1k: a final measure's expectation (glm-8k1k-c<N>)")
+    ap.add_argument("--infx-preset", default=None, help="infx-8k1k: an in-service step table (infx_8k1k.PRESETS)")
+    ap.add_argument("--snap-align", type=int, default=None,
+                    help="agentx-corpus / agentx-export: the prefix cache's snapshot alignment (default: the service's, "
+                         "2048; glm5-trn2 plan 12 runs served 64)")
     ap.add_argument("--json-out", type=Path, default=None)
     ns = ap.parse_args(argv)
 
-    tp = Path(ns.trace)
-    trace = load_trace(tp, max_requests=ns.max_requests) if tp.exists() else build_synthetic_trace(ns.trace, seed=ns.seed)
     base_prof_ov = {**(OPTION_A_PROFILE if ns.option_a else {}), **_parse_kv(ns.profile_override)}
     base_cost_ov = {**(OPTION_A_COST if ns.option_a else {}), **_parse_kv(ns.cost_override)}
+    if ns.trace in ("agentx-uc", "agentx-corpus", "agentx-export"):
+        return _main_agentx_uc(ns, base_prof_ov, base_cost_ov)
+    if ns.trace == "infx-8k1k":  # the InferenceX 8k1k client run on in-service step tables (calibration-8k1k-001)
+        from .infx_8k1k import main_cli
+
+        return main_cli(ns, base_prof_ov)
+    tp = Path(ns.trace)
+    trace = load_trace(tp, max_requests=ns.max_requests) if tp.exists() else build_synthetic_trace(ns.trace, seed=ns.seed)
 
     base, bstats = run_replay(
         ns.profile,

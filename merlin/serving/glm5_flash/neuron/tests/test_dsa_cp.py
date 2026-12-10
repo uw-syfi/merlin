@@ -9,7 +9,10 @@
     partials close (rel <= 1e-2), caches written to the owning rank's pages only (the striped arena equals the striped
     replicated arena), and every rank's result is identical across two runs (determinism);
 (c) the 64-head kernel with statistics (`dsa_decode_nki.dsa_decode_tkg_lse`) under the NKI simulator against
-    `decode_lse_reference` (skipped without nki).
+    `decode_lse_reference` (skipped without nki);
+(d) glm-agentx-uc-c32 plan 1: a 512-row chunk at TP 8 in the whole-block layout (`block_dup_rows`, the row-packed
+    union form) equals the strided row split (PR #67's union form) bit for bit on 8 emulated ranks, flat and segmented,
+    torch and (simulated) fused front; the engine's `_own_rows`; flags off the row split equals the unsplit chunk.
 Kernels in (b) run through their reference overrides (`decode_lse_reference`, a torch prefill attention, torch
 compaction)."""
 
@@ -96,7 +99,8 @@ class _Coll:
     """Barrier collectives for `world` threads: all-gather / reduce-scatter (sum, fixed rank order) along dim 0."""
 
     def __init__(self, world):
-        self.world, self.bar, self.buf = world, threading.Barrier(world), [None] * world
+        # (a timeout: a rank thread that raised breaks the barrier instead of hanging the others)
+        self.world, self.bar, self.buf = world, threading.Barrier(world, timeout=1800), [None] * world
 
     def ag(self, r):
         def f(x):
@@ -306,7 +310,10 @@ def test_cp_decode_select_kernel_route_equals_torch(overrides, monkeypatch):
             assert torch.equal(ar_k[k], ar_t[k]), (r, k)
 
 
-def test_cp_prefill_equals_replicated(overrides):
+def test_cp_prefill_equals_replicated(overrides, monkeypatch):
+    """The scan's CP-striped prefill equals the replicated arena's (PREFILL_UNION False: the scan reference, since plan 7
+    not the served form at C 65,536; the union's CP route: test_cp_prefill_segmented_union_t_equals_scan)."""
+    monkeypatch.setattr(dsa, "PREFILL_UNION", False)
     c = _case("prefill")
     rep = _replicated(c)
     cps = _striped(c)
@@ -344,8 +351,10 @@ def _prefill_lse_ref_kernel(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp=1)
     return o.to(q_lat.dtype), torch.stack([mx, den], 1)
 
 
-def test_cp_prefill_segmented_equals_replicated(overrides):
-    """Segments of 16,384 logical tokens from 32,768: the 64k context in 4 segments, combined by log-sum-exp."""
+def test_cp_prefill_segmented_equals_replicated(overrides, monkeypatch):
+    """Segments of 16,384 logical tokens from 32,768: the 64k context in 4 segments, combined by log-sum-exp (the scan:
+    PREFILL_UNION False, as test_cp_prefill_equals_replicated)."""
+    monkeypatch.setattr(dsa, "PREFILL_UNION", False)
     prev = dsa.use_arena_prefill_lse_kernel(_prefill_lse_ref_kernel)
     seg0 = (dsa.CP_SEG_FROM_TOKENS, dsa.CP_SEG_TOKENS)
     dsa.CP_SEG_FROM_TOKENS, dsa.CP_SEG_TOKENS = 32768, 16384
@@ -365,20 +374,17 @@ def test_cp_prefill_segmented_equals_replicated(overrides):
             assert torch.equal(ar_c[k][page:], _stripe(ar_r[k], W, page)[r][page:]), (r, k)
 
 
-def _union_t_ref_kernel(q_lat, lat_sb, sel_p, aux, trips, ids_t, mid_t, n_sb, row_tp=1, lse=True):
-    """`dsa_prefill_attn_union_t(_lse)`'s semantics in fp32: per 128-row block the tiles' slots (pool rows ids_t, mask
-    rows mid_t of the row-packed mask), the open-tail keys of the row's open slot, up to trips[b] tiles."""
+def _union_blocks_ref(q_lat, lat_sb, aux, trips, n_sb, row_tp, lse, block):
+    """The pool-union kernels' semantics in fp32, either mask form: block(g) -> (ids [S] the tiles' pool rows in slot
+    order, bits [128, S] mask block g's rows' slot bits); per 128-row block the slots' keys, the open-tail keys of the
+    row's open slot, up to trips[b] tiles."""
     T, Hl, R = q_lat.shape
-    nblk, UT = T // 128, n_sb
+    nblk = T // 128
     rows = lat_sb.reshape(-1, 4 * R).float()
     o = torch.zeros(T, Hl, R)
     st = torch.zeros(T, 2, Hl)
     for b in range(nblk):
-        g = (b % row_tp) * (nblk // row_tp) + b // row_tp
-        ids = ids_t.view(nblk, UT, 128, 4)[g].permute(0, 2, 1).reshape(-1).long()
-        mid = mid_t.view(nblk, UT, 128, 4)[g].permute(0, 2, 1).reshape(-1).long()
-        v = sel_p[mid].to(torch.int32)  # [S, 16]
-        bits = torch.stack([(v >> j) & 1 for j in range(8)], -1).reshape(-1, 128).t() > 0  # [128 rows, S]
+        ids, bits = block((b % row_tp) * (nblk // row_tp) + b // row_tp)
         S = ids.shape[0]
         rr = slice(b * 128, (b + 1) * 128)
         slot = torch.arange(S)
@@ -398,8 +404,34 @@ def _union_t_ref_kernel(q_lat, lat_sb, sel_p, aux, trips, ids_t, mid_t, n_sb, ro
     return (o, st) if lse else o
 
 
+def _union_t_ref_kernel(q_lat, lat_sb, sel_p, aux, trips, ids_t, mid_t, n_sb, row_tp=1, lse=True):
+    """`dsa_prefill_attn_union_t(_lse)`'s semantics in fp32: per 128-row block the tiles' slots (pool rows ids_t, mask
+    rows mid_t of the row-packed mask), the open-tail keys of the row's open slot, up to trips[b] tiles."""
+    nblk, UT = q_lat.shape[0] // 128, n_sb
+
+    def block(g):
+        ids = ids_t.view(nblk, UT, 128, 4)[g].permute(0, 2, 1).reshape(-1).long()
+        mid = mid_t.view(nblk, UT, 128, 4)[g].permute(0, 2, 1).reshape(-1).long()
+        v = sel_p[mid].to(torch.int32)  # [S, 16]
+        return ids, torch.stack([(v >> j) & 1 for j in range(8)], -1).reshape(-1, 128).t() > 0  # [128 rows, S]
+
+    return _union_blocks_ref(q_lat, lat_sb, aux, trips, n_sb, row_tp, lse, block)
+
+
+def _union_ref_kernel(q_lat, lat_sb, mc, aux, trips, ids_t, n_sb, row_tp=1, lse=False):
+    """PR #67's `dsa_prefill_attn_union(_lse)` (the `arena_union_prep` form: mc [T UT, 64] each row's slot bits) in
+    the same fp32 semantics as `_union_t_ref_kernel`: the same keys and mask give the same bits."""
+    nblk, UT = q_lat.shape[0] // 128, n_sb
+
+    def block(g):
+        ids = ids_t.view(nblk, UT, 128, 4)[g].permute(0, 2, 1).reshape(-1).long()
+        return ids, dsa.unpack_pools(mc[g * 128 * UT:(g + 1) * 128 * UT].reshape(128, UT * 64))
+
+    return _union_blocks_ref(q_lat, lat_sb, aux, trips, n_sb, row_tp, lse, block)
+
+
 def test_cp_prefill_segmented_union_t_equals_scan(overrides, monkeypatch):
-    """Issue #74: the segmented CP prefill (8 emulated ranks, the TP-split front) with GLM_DSA_PREFILL_UNION's
+    """Issue #74: the segmented CP prefill (8 emulated ranks, the TP-split front) with the union's (served since plan 7)
     row-packed form (`pack_rows_t` all-gathered, per segment `arena_union_prep_t` + the union LSE kernel's fp32
     semantics) equals the scan form on every rank: the same mask (debug unpack), y within 1e-2 (rel), deterministic."""
     prev = dsa.use_arena_prefill_lse_kernel(_prefill_lse_ref_kernel)
@@ -408,7 +440,9 @@ def test_cp_prefill_segmented_union_t_equals_scan(overrides, monkeypatch):
     monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
     try:
         c = _case("prefill")
+        monkeypatch.setattr(dsa, "PREFILL_UNION", False)  # the reference: the scan
         scan = _striped(c)
+        monkeypatch.setattr(dsa, "PREFILL_UNION", True)
         prev_u = dsa.use_arena_union_t_kernel(_union_t_ref_kernel)
         try:
             uni = _striped(c)
@@ -424,6 +458,532 @@ def test_cp_prefill_segmented_union_t_equals_scan(overrides, monkeypatch):
         e = _rel(o_u["y"], o_s["y"])
         assert e <= 1e-2, (r, e)
         assert torch.equal(o_u["y"], uni2[r][0]["y"]), r
+
+
+def test_t2048_tp8_flags_on_takes_row_packed_union(overrides, monkeypatch):
+    """With the union form and the fused front (the served defaults since plan 7, formerly GLM_DSA_PREFILL_UNION=1 and
+    GLM_DSA_PREFILL_FRONT_NKI=1) on AGENTX_UC_C32 (TP 8, the CP-8 striped arena) a 2048-row chunk takes PR #117's
+    row-packed union path at 65k / 131k / 196k, not only T 512: the engine's own rows
+    are `split_rows` (nr 256: 2 blocks per rank, `split_ok`, no whole-block duplication), the fused front runs with
+    `rows_t` (`front_long_t_ok(256, C)`), the flat path (C <= CP_SEG_FROM_TOKENS), `arena_union_prep_t` + the
+    row-packed union attention with row_tp 8, never PR #67's `arena_union_prep`. Predicates at the real buckets; the
+    route itself on 8 emulated ranks at C 65,536 (the deepest-but-one 2048 chunk, 2000 valid rows; the front a
+    recording torch equivalent of the kernel), against the reference scan of the same split (PREFILL_UNION /
+    PREFILL_FRONT_LONG False): the same pool mask, y within 1e-2 (scan and union sum in different orders)."""
+    import functools
+    import types
+
+    from merlin.serving.glm5_flash.neuron.engine import engine as E
+
+    monkeypatch.setattr(dsa, "PREFILL_UNION", True)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
+    monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", lambda *a, **k: None)  # (a kernel: replaced below)
+    for C in (65536, 131072, 196608):
+        assert dsa.split_ok(2048, W) and not dsa.block_dup_ok(2048, W), C
+        assert dsa.union_t_on(C) and dsa.front_long_t_ok(2048 // W, C) and C <= dsa.CP_SEG_FROM_TOKENS, C
+        for r in range(W):
+            eng = E.Engine.__new__(E.Engine)
+            eng.tp, eng.tp_rank, eng.dev, eng._stage = W, r, torch.device("cpu"), {}
+            eng.ecfg = types.SimpleNamespace(arena_tokens=184320)
+            assert eng._own_rows(2048, C).tolist() == dsa.split_rows(2048, W, r)
+    calls = []
+
+    def front(q_rows, w_rows, pk, base, pos_rows, P, debug=False, rows_t=False):
+        nr = q_rows.shape[0]
+        calls.append(("front", nr, bool(rows_t)))
+        sc = dsa.arena_scores(q_rows.view(nr, dsa.IDX_HEADS, dsa.IDX_DIM), w_rows, pk, base.expand(nr), P, nr)
+        sel = dsa.select_pools(sc.view(1, nr, P), pos_rows.view(1, nr), tie="lift").view(nr, P)
+        return (dsa.pack_rows_t(sel) if rows_t else dsa.pack_pools(sel)), (sc.view(nr, P) if debug else None)
+
+    monkeypatch.setattr(dsa, "prefill_front_long", front)
+    for name in ("arena_union_prep", "arena_union_prep_t"):
+        monkeypatch.setattr(dsa, name, functools.partial(lambda f, n, *a, **kw: calls.append((n, a[-1])) or f(*a, **kw),
+                                                         getattr(dsa, name), name))
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", _union_t_ref_kernel)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_OVERRIDE", _union_ref_kernel)
+    c = _case("prefill")
+    assert (c["T"], c["C"]) == (2048, 65536)
+    coll = _Coll(W)
+    stripes = {k: _stripe(c["ar"][k], W, dsa.ARENA_PAGE if k == "lat" else dsa.PK_PAGE) for k in ("lat", "pk")}
+
+    def one(r):
+        own = torch.tensor(dsa.split_rows(2048, W, r), dtype=torch.int32)
+        return dsa.arena_forward(c["x"], _weights(c["Hl"], r), stripes["lat"][r].clone(), stripes["pk"][r].clone(),
+                                 c["ar"]["rik"].clone(), c["ar"]["rig"].clone(), c["slots"], c["base"] + r, c["start"],
+                                 c["nv"], c["C"], debug=True, coll=(coll.ag(r), coll.rs(r)), own_rows=own,
+                                 mask_gather=coll.ag(r))
+
+    on = _run_ranks(one)
+    assert sorted(x for x in calls if x[0] == "front") == [("front", 256, True)] * W, calls
+    assert [x for x in calls if x[0].startswith("arena_union")] == [("arena_union_prep_t", W)] * W, calls
+    calls[:] = []
+    monkeypatch.setattr(dsa, "PREFILL_UNION", False)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", False)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", None)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_OVERRIDE", None)  # (a test override alone turns PR #67's form on)
+    off = _run_ranks(one)
+    assert calls == [], calls  # the flags off: the torch front + the scan
+    for r in range(W):
+        assert torch.equal(on[r]["poolsel"], off[r]["poolsel"]), r
+        e = _rel(on[r]["y"], off[r]["y"])
+        assert e <= 1e-2, (r, e)
+
+
+# ------------------------------------------------------------------------------------------------ (d) T 512 blocks
+# glm-agentx-uc-c32 plan 1: a 512-row chunk at TP 8 (fewer than tp whole blocks) with the row-packed union form gives
+# each rank one whole block (`dsa.block_dup_rows`) instead of the strided row split.
+def test_block_dup_rows(monkeypatch):
+    for r in range(W):
+        rows = dsa.block_dup_rows(512, W, r)
+        assert rows == list(range((r % 4) * 128, (r % 4 + 1) * 128)) == dsa.split_rows(512, 4, r % 4)
+    assert sorted(x for r in range(4) for x in dsa.block_dup_rows(512, W, r)) == list(range(512))
+    assert dsa.block_dup_ok(512, 8) and dsa.block_dup_ok(256, 8) and dsa.block_dup_ok(128, 8)
+    for T, tp in ((1024, 8), (2048, 8), (512, 4), (512, 1), (384, 8), (500, 8), (0, 8)):
+        assert not dsa.block_dup_ok(T, tp), (T, tp)
+    monkeypatch.setattr(dsa, "PREFILL_BLOCK_DUP", False)
+    assert not dsa.block_dup_ok(512, 8)
+
+
+def test_gather_own_slices_only_a_longer_gather():
+    t = torch.arange(6).view(3, 2)
+    g, dup = dsa._gather_own(t, lambda u: torch.cat([u] * 4), 12)
+    assert not dup and g.shape == (12, 2)  # exactly the chunk: as gathered
+    g, dup = dsa._gather_own(t, lambda u: torch.cat([u + 10 * k for k in range(4)]), 6)
+    assert dup and torch.equal(g, torch.cat([t, t + 10]))  # the first ranks' slabs
+
+
+def test_engine_own_rows_t512(monkeypatch):
+    """`Engine._own_rows(T, C)`: whole blocks only for a small chunk whose bucket takes the row-packed union form (the
+    served default since plan 7); the strided rows with the union off (PREFILL_UNION False: the tests' / benches'
+    reference), without C, below PREFILL_UNION_MIN_C or with PREFILL_BLOCK_DUP off; T 1024 / 2048 keep `split_rows`."""
+    import types
+
+    from merlin.serving.glm5_flash.neuron.engine import engine as E
+
+    def own(r, T, C):
+        eng = E.Engine.__new__(E.Engine)
+        eng.tp, eng.tp_rank, eng.dev, eng._stage = W, r, torch.device("cpu"), {}
+        eng.ecfg = types.SimpleNamespace(arena_tokens=184320)
+        return eng._own_rows(T, C).tolist()
+
+    big = 1 << 20
+    assert dsa.union_t_on(big)  # plan 7: the union form is served without a flag
+    monkeypatch.setattr(dsa, "PREFILL_UNION", False)  # the reference: the union off
+    for r in range(W):
+        assert own(r, 512, big) == list(range(r, 512, W))
+        for T in (1024, 2048):
+            assert own(r, T, big) == dsa.split_rows(T, W, r)
+    monkeypatch.setattr(dsa, "PREFILL_UNION", True)
+    for r in range(W):
+        assert own(r, 512, big) == own(r, 512, 131072) == dsa.block_dup_rows(512, W, r)
+        assert own(r, 512, None) == own(r, 512, dsa.PREFILL_UNION_MIN_C // 2) == list(range(r, 512, W))
+        for T in (1024, 2048):
+            assert own(r, T, big) == dsa.split_rows(T, W, r)
+    monkeypatch.setattr(dsa, "PREFILL_BLOCK_DUP", False)
+    assert own(5, 512, big) == list(range(5, 512, W))
+
+
+def _project_all_rows(monkeypatch):
+    """The own rows' q_idx taken from the all-row projection: a CPU bf16 GEMM over a row subset rounds differently per
+    subset, and the two layouts project different subsets (64 strided / 128 block rows); the device's per-row bits are
+    checked on device. Everything else runs as served."""
+    proj = dsa.project
+
+    def f(x2, w_, idx_rows=None):
+        q, lat, q_idx, ik, ig, wts = proj(x2, w_)
+        return q, lat, (q_idx if idx_rows is None else q_idx.index_select(0, idx_rows)), ik, ig, wts
+
+    monkeypatch.setattr(dsa, "project", f)
+
+
+def _t512_case(C, start, seed=41):
+    S = dsa.stripe(W)
+    NL = -(-(2 * S + 2 * C) // S) * S
+    ar = _arena(NL, seed)
+    g = torch.Generator().manual_seed(seed + 1)
+    x = torch.randn(1, 512, 4096, generator=g)
+    x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True))).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    # 450 valid rows (padding rows past them), the last pool open
+    return dict(Hl=64 // W, C=C, ar=ar, x=x, base=i32([S + C]), start=i32([start]), slots=i32([2]), nv=i32([450]))
+
+
+def _t512_striped(c, own_fn):
+    """The 512-row chunk on 8 emulated ranks of the CP-8 striped arena; own_fn(rank) -> own rows (None: unsplit)."""
+    coll = _Coll(W)
+    stripes = {k: _stripe(c["ar"][k], W, dsa.ARENA_PAGE if k == "lat" else dsa.PK_PAGE) for k in ("lat", "pk")}
+
+    def one(r):
+        w = _weights(c["Hl"], r)
+        own = own_fn(r)
+        kw = {} if own is None else dict(own_rows=torch.tensor(own, dtype=torch.int32), mask_gather=coll.ag(r))
+        return dsa.arena_forward(c["x"], w, stripes["lat"][r].clone(), stripes["pk"][r].clone(),
+                                 c["ar"]["rik"].clone(), c["ar"]["rig"].clone(), c["slots"], c["base"] + r, c["start"],
+                                 c["nv"], c["C"], debug=True, coll=(coll.ag(r), coll.rs(r)), **kw)
+    return _run_ranks(one)
+
+
+@pytest.mark.parametrize("path,start", [("flat", 32768 - 512), ("flat", 16384 + 1028), ("segmented", 32768 - 512),
+                                        ("segmented", 16384 + 1028)])
+@pytest.mark.parametrize("front", ["torch", "fused"])
+def test_t512_blocks_equal_row_split(overrides, monkeypatch, path, start, front):
+    """Plan 1: a 512-row chunk (8 emulated ranks, the CP-8 striped arena, barrier collectives, the row-packed union
+    form on) in the whole-block layout (`block_dup_rows`: nr 128 per rank, the fused front's `rows_t` output or the
+    torch front + `pack_rows_t`, the first 4 of 8 gathered slabs, `arena_union_prep_t` + the row-packed union kernel)
+    equals the strided row split (nr 64, the pool-packed mask, the row permute, PR #67's `arena_union_prep` + union
+    kernel) bit for bit on every rank: the chunk-order pool mask and y. Flat: C <= CP_SEG_FROM_TOKENS (the 131k-262k
+    buckets' path); segmented: past it (2 segments, the 393k-1M path). The deepest chunk and a mid-bucket start. Union
+    kernels: their fp32 semantics (`_union_ref_kernel` / `_union_t_ref_kernel`: the same keys and mask give the same
+    bits); fused front: the kernel under the NKI simulator. The selection is the exact top-512 of each rank's own
+    scores on its own block."""
+    import functools
+
+    C = 32768
+    if path == "segmented":
+        monkeypatch.setattr(dsa, "CP_SEG_FROM_TOKENS", C // 2)
+        monkeypatch.setattr(dsa, "CP_SEG_TOKENS", dsa.stripe(W))
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    _project_all_rows(monkeypatch)
+    calls = []
+    if front == "fused":
+        F = pytest.importorskip("merlin.serving.glm5_flash.neuron.tests.test_dsa_front_long_nki")
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG_MIN_C", 0)
+        lock = threading.Lock()
+
+        def sim(q, *a, **kw):
+            calls.append(("front", q.shape[0], kw.get("rows_t", 0)))
+            with lock:  # the NKI simulator's backend is process-global: one simulated call at a time (concurrent
+                return F.sim_front(q, *a, **kw)  # calls from the rank threads raised "No backend set")
+
+        monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", sim)
+    for name in ("arena_union_prep", "arena_union_prep_t"):
+        monkeypatch.setattr(dsa, name, functools.partial(lambda f, n, *a, **kw: calls.append((n,)) or f(*a, **kw),
+                                                         getattr(dsa, name), name))
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", _union_t_ref_kernel)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_OVERRIDE", _union_ref_kernel)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_LSE_OVERRIDE", functools.partial(_union_ref_kernel, lse=True))
+    c = _t512_case(C, start)
+    assert dsa.union_t_on(C) and dsa.block_dup_ok(512, W) and not dsa.split_ok(512, W)
+    new = _t512_striped(c, lambda r: dsa.block_dup_rows(512, W, r))
+    got_new, calls[:] = list(calls), []
+    old = _t512_striped(c, lambda r: list(range(r, 512, W)))
+    got_old = list(calls)
+    nseg = 2 if path == "segmented" else 1
+    assert got_new.count(("arena_union_prep_t",)) == W * nseg and ("arena_union_prep",) not in got_new, got_new
+    assert got_old.count(("arena_union_prep",)) == W * nseg and ("arena_union_prep_t",) not in got_old, got_old
+    if front == "fused":
+        assert sorted(x for x in got_new if x[0] == "front") == [("front", 128, 1)] * W
+        assert sorted(x for x in got_old if x[0] == "front") == [("front", 64, 0)] * W
+    P = C // 4
+    pos = (start + torch.arange(512, dtype=torch.int32)).view(1, 512)
+    for r in range(W):
+        assert torch.equal(new[r]["poolsel"], old[r]["poolsel"]), (r, int((new[r]["poolsel"] ^ old[r]["poolsel"]).sum()))
+        assert torch.equal(new[r]["y"], old[r]["y"]), r
+        own = torch.tensor(dsa.block_dup_rows(512, W, r))
+        sel = dsa.select_pools(new[r]["scores"].view(1, 128, P), pos[:, own], tie="lift")[0]
+        assert torch.equal(sel, new[r]["poolsel"][0, own]), r
+        assert int(new[r]["poolsel"][0, :450].sum(1).max()) == 512
+    assert torch.equal(new[1]["poolsel"], new[6]["poolsel"])
+
+
+def test_t512_flags_off_row_split_equals_unsplit(overrides, monkeypatch):
+    """Plan 1, flags off: the engine keeps the strided rows (`test_engine_own_rows_t512`) and that row split (the
+    torch front, the scan) still gives the unsplit chunk's pool mask and y bit for bit on every rank, segmented path."""
+    prev = dsa.use_arena_prefill_lse_kernel(_prefill_lse_ref_kernel)
+    monkeypatch.setattr(dsa, "CP_SEG_FROM_TOKENS", 16384)
+    monkeypatch.setattr(dsa, "CP_SEG_TOKENS", dsa.stripe(W))
+    _project_all_rows(monkeypatch)
+    try:
+        assert not dsa.union_t_on(32768)
+        c = _t512_case(32768, 32768 - 512)
+        split = _t512_striped(c, lambda r: list(range(r, 512, W)))
+        whole = _t512_striped(c, lambda r: None)
+    finally:
+        dsa.use_arena_prefill_lse_kernel(prev)
+    for r in range(W):
+        assert torch.equal(split[r]["poolsel"], whole[r]["poolsel"]), r
+        assert torch.equal(split[r]["y"], whole[r]["y"]), r
+
+
+@pytest.mark.parametrize("fault", [None, "rotated"])
+def test_selftest_t512_union_case(overrides, monkeypatch, fault):
+    """Plan 1's startup case (`selftest.t512_union_case_run`: its region / inputs / layouts / `t512_union_check`) on 8
+    emulated ranks with barrier collectives (the device all-gather / reduce-scatter and the CPU gather / sum of the TP
+    group) at C 32768 (flat; the union form on through the test kernels; each rank projects its own rows, as served):
+    both layouts pass the fp32 reference gate (exact selection on the own rows, y / scores / latent writes within TOL;
+    new vs old reported, not gated); a whole-block path whose kept slabs are in the wrong block order (rotated by one
+    block) FAILs it on every rank (the own rows' mask is not the top-512 of their own scores: inf)."""
+    from merlin.serving.glm5_flash.service import selftest
+
+    C = 32768
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", _union_t_ref_kernel)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_OVERRIDE", _union_ref_kernel)
+    if fault == "rotated":
+        def bad(t, mask_gather, n_keep):
+            g = mask_gather(t)
+            dup = g.shape[0] > n_keep
+            return (torch.roll(g[:n_keep], n_keep // 4, 0) if dup else g), dup
+        monkeypatch.setattr(dsa, "_gather_own", bad)
+    assert dsa.union_t_on(C) and dsa.block_dup_ok(512, W)
+    coll, cpu = _Coll(W), _Coll(W)
+    logs = [[] for _ in range(W)]
+
+    def one(r):
+        w = _weights(64 // W, r)
+        gather = lambda t: list(cpu.ag(r)(t.unsqueeze(0)).unbind(0))  # noqa: E731
+        total = lambda t: cpu.ag(r)(t.unsqueeze(0)).sum(0)  # noqa: E731
+        return selftest.t512_union_case_run(C, W, r, w, w, lambda f: f, torch.device("cpu"), logs[r].append,
+                                            coll.ag(r), coll.rs(r), gather, total)
+
+    errs = _run_ranks(one)
+    print(errs, *logs[0], sep="\n")
+    if fault is None:
+        assert all(e <= selftest.TOL for e in errs), (errs, logs[0])
+        for lg in logs:
+            assert sum("selection exact on its own scores True, finite True" in ln for ln in lg) == 2, lg
+            assert any("new vs old (reported, not gated)" in ln for ln in lg), lg
+    else:
+        assert all(e == float("inf") for e in errs), errs
+        assert all(any("blocks FAIL rank" in ln for ln in lg) for lg in logs), logs[0]
+        assert all(any("rowsplit (flat" in ln and "exact on its own scores True" in ln for ln in lg)
+                   for lg in logs), logs[0]
+
+
+UNION_T_PROFILES = ("AGENTX_UC_C32", "AGENTX_UC_C16", "AGENTX_UC_C1", "AGENTX_C1", "AGENTX_C22")
+
+
+@pytest.mark.parametrize("T", [2048, 1024])
+def test_union_t_case_takes_the_engine_route(overrides, monkeypatch, T):
+    """Integration plan 7: dsa_union_t's case runs the engine's route for its shape. On every AgentX profile its cases
+    are (2048, 196608) and (1024, 262144) (`union_t_cases`: warmed shapes the TP split takes, the largest flat bucket
+    with the union form), at which the served predicates hold: `Engine._own_rows` is `split_rows` (nr T / 8, no
+    whole-block duplication), the fused front with rows_t (`front_long_t_ok(nr, C)`), the flat path. Then on 8 emulated
+    ranks at C 32768 (PREFILL_UNION_MIN_C lowered; a recording torch equivalent of the fused front; the reference union
+    kernel) the case (`union_t_case_run`, own rows from `Engine._own_rows`) and the engine's own prefill DSA call
+    (`engine._attn_dsa` with the case's inputs and the TP collectives) record the same route (the front at nr T / 8 with
+    rows_t, `arena_union_prep_t` and the row-packed union attention at row_tp 8, never PR #67's prep), the case's
+    served y equals the engine's partial bit for bit, and the case passes TOL."""
+    import types
+
+    from merlin.serving.glm5_flash.neuron.engine import engine as E
+    from merlin.serving.glm5_flash.service import selftest
+    from merlin.serving.glm5_flash.service import settings as S
+
+    C_real = {2048: 196608, 1024: 262144}[T]
+    for name in UNION_T_PROFILES:
+        e = S.engine_config(prof=S.PROFILES[name])
+        cases = selftest.union_t_cases(e, e.tp)
+        assert cases == {"dsa_union_t_t2048_c196608": (2048, 196608), "dsa_union_t_t1024_c262144": (1024, 262144)}, name
+        assert ("prefill", T, C_real) in S.warm_shapes(e), name
+    nr = T // W
+    assert dsa.split_ok(T, W) and not dsa.block_dup_ok(T, W) and C_real <= dsa.CP_SEG_FROM_TOKENS
+    monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", lambda *a, **k: None)  # (a kernel: replaced below)
+    assert dsa.union_t_on(C_real) and dsa.front_long_t_ok(nr, C_real)
+
+    def own_rows(r, C):
+        eng = E.Engine.__new__(E.Engine)
+        eng.tp, eng.tp_rank, eng.dev, eng._stage = W, r, torch.device("cpu"), {}
+        eng.ecfg = types.SimpleNamespace(arena_tokens=184320)
+        return eng._own_rows(T, C)
+
+    for r in range(W):
+        assert own_rows(r, C_real).tolist() == dsa.split_rows(T, W, r)
+    C = 32768
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_OVERRIDE", _union_ref_kernel)
+    rec = [[] for _ in range(W)]
+    tl = threading.local()
+
+    def front(q_rows, w_rows, pk, base, pos_rows, P, debug=False, rows_t=False):
+        n = q_rows.shape[0]
+        rec[tl.r].append(("front", n, bool(rows_t)))
+        sc = dsa.arena_scores(q_rows.view(n, dsa.IDX_HEADS, dsa.IDX_DIM), w_rows, pk, base.expand(n), P, n)
+        sel = dsa.select_pools(sc.view(1, n, P), pos_rows.view(1, n), tie="lift").view(n, P)
+        return (dsa.pack_rows_t(sel) if rows_t else dsa.pack_pools(sel)), (sc.view(n, P) if debug else None)
+
+    def union_t(*a, **k):
+        rec[tl.r].append(("union_t", k["n_sb"], k["row_tp"], k["lse"]))
+        return _union_t_ref_kernel(*a, **k)
+
+    monkeypatch.setattr(dsa, "prefill_front_long", front)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", union_t)
+    for fn_name in ("arena_union_prep", "arena_union_prep_t"):
+        real = getattr(dsa, fn_name)
+        monkeypatch.setattr(dsa, fn_name, lambda *a, _f=real, _n=fn_name, **kw: rec[tl.r].append((_n, a[-1])) or _f(*a, **kw))
+    coll, cpu = _Coll(W), _Coll(W)
+    monkeypatch.setattr(E, "_ag", lambda t, g: t)  # (the engine's hidden all-gather: x is every rank's whole chunk)
+    monkeypatch.setattr(E, "_rs", lambda t, g: t)
+    monkeypatch.setattr(E, "_tp_gather", lambda t: coll.ag(tl.r)(t))
+    monkeypatch.setattr(E, "_cp_coll", lambda: (coll.ag(tl.r), coll.rs(tl.r)))
+    logs = [[] for _ in range(W)]
+
+    def one(r):
+        tl.r = r
+        w = _weights(64 // W, r)
+        own = own_rows(r, C)
+        gather = lambda t: list(cpu.ag(r)(t.unsqueeze(0)).unbind(0))  # noqa: E731
+        total = lambda t: cpu.ag(r)(t.unsqueeze(0)).sum(0)  # noqa: E731
+        err = selftest.union_t_case_run(T, C, W, r, own.tolist(), w, w, lambda f: f, torch.device("cpu"),
+                                        logs[r].append, coll.ag(r), coll.rs(r), gather, total)
+        case_rec = list(rec[r])
+        rec[r].clear()
+        x, c, slots, base, start, nv = selftest.t512_union_case_inputs(C, W, r, 36000 + C + T, n_valid=T - 14, T=T)
+        part, _ = E._attn_dsa(None, {"attn": w}, c["lat"].clone(), c["rik"].clone(), c["rig"].clone(), c["pk"].clone(),
+                              slots, start, nv, 1, T, C, torch.bfloat16, 1e-6, own_rows=own, hc=(x.view(T, -1), None),
+                              base=base)
+        x2, c2 = selftest.t512_union_case_inputs(C, W, r, 36000 + C + T, n_valid=T - 14, T=T)[:2]
+        y_case = selftest._t512_union_region(x2, w, c2["lat"], c2["pk"], c2["rik"], c2["rig"], slots, base, start, nv,
+                                             own, C, coll.ag(r), coll.rs(r))
+        return err, case_rec, list(rec[r]), part, y_case
+
+    res = _run_ranks(one)
+    for r, (err, case_rec, eng_rec, part, y_case) in enumerate(res):
+        served = [("front", nr, True), ("arena_union_prep_t", W), ("union_t", C // dsa.ARENA_PAGE, W, False)]
+        # the case: its debug run, then its served run; the engine's call, then the case's served region alone
+        assert case_rec == served * 2 and eng_rec == served * 2, (r, case_rec, eng_rec)
+        assert torch.equal(part.view(T, -1), y_case.view(T, -1)), r
+        assert err <= selftest.TOL, (r, err, logs[r])
+        assert any("bitwise the debug run's y True" in ln for ln in logs[r]), logs[r]
+
+
+def test_bench_logical_inverts_stripe():
+    """The rung-2 bench's reference reassembles the logical arena from the ranks' stripes (`_stripe`'s inverse)."""
+    from merlin.serving.glm5_flash.bench import t512_union as B
+
+    t = torch.arange(4 * W * 6 * 3, dtype=torch.float32).view(-1, 3)
+    st = _stripe(t, W, 4)
+    assert torch.equal(B._logical([st[r] for r in range(W)], 4, W), t)
+
+
+def test_bench_case_record(overrides, monkeypatch, tmp_path, capsys):
+    """The rung-2 bench's checks on 8 emulated ranks (C 32768, flat, the deepest chunk; the union form on through the
+    test kernels): `case_record` (both layouts' y bitwise, the debug selection exact on the own scores, `_reference_rows`'
+    fp32 reference with the device's selection and the post-write stripes reassembled close to y) and
+    `_selftest_verdict` on its records; `_gather_stripe` over a gloo group; the core list parses
+    NEURON_RT_VISIBLE_CORES."""
+    import functools
+    import json
+
+    import torch.distributed as dist
+
+    from merlin.serving.glm5_flash.bench import t512_union as B
+    from merlin.serving.glm5_flash.service import selftest
+
+    C, nv = 32768, 498
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", _union_t_ref_kernel)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_OVERRIDE", _union_ref_kernel)
+    _project_all_rows(monkeypatch)
+    coll = _Coll(W)
+
+    def one(r):
+        w = _weights(64 // W, r)
+        inputs = selftest.t512_union_case_inputs(C, W, r, 7 + C, C - 512, nv)
+        lay = selftest.t512_union_layouts(W, r)
+        reg = functools.partial(selftest._t512_union_region, C=C, ag=coll.ag(r), rs=coll.rs(r))
+        run = lambda f, k: selftest.t512_union_run_layout(f, w, inputs, lay[k], torch.device("cpu"))  # noqa: E731
+        (y_n, _), (y_o, _) = run(reg, "blocks"), run(reg, "rowsplit")
+        dbg, post = run(functools.partial(reg, rows=B.ROWS), "blocks")
+        return w, inputs, y_n, y_o, dbg, post
+
+    res = _run_ranks(one)
+    post_all = {k: [res[r][5][k] for r in range(W)] for k in ("lat", "pk")}
+    recs = []
+    for r in range(W):
+        w, inputs, y_n, y_o, dbg, _ = res[r]
+        rec = B.case_record(C, C - 512, nv, r, W, inputs[0], w, y_n, y_n, y_o, dbg, post_all)
+        assert rec["bitwise_new_old"] and rec["deterministic"] and rec["debug_equals_prod"] and rec["finite"], rec
+        assert rec["exact_own"] and set(rec["selected"]) == {512} and not rec["segmented"], rec
+        assert sorted(rec["y_new_ref_rel"]) == [t for t in B.ROWS if t < nv]
+        assert rec["y_new_ref_rel_max"] < 1e-2 and rec["y_old_ref_rel_max"] < 1e-2 and rec["scores_rel_max"] < 1e-2, rec
+        recs.append(dict(rec, layer_ms_blocks=1.0, layer_ms_rowsplit=2.0))
+    recs.append(dict(C=C, start=C - 1024, n_valid=512, rank=0, error="RuntimeError: x"))
+    (tmp_path / "selftest.json").write_text(json.dumps(recs))
+    assert B._selftest_verdict(tmp_path) == 3  # (incomplete: 2 of 10 cases, one of them an error)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith(f"RESULT 512x{C} start {C - 512} (8 ranks, flat): bitwise new==old True"), lines
+    assert "ERROR on rank(s) [0]" in lines[1] and lines[-1] == "VERDICT selftest: FAIL", lines
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path}/pg", rank=0, world_size=1)
+    try:
+        t = torch.randn(64, 8).to(torch.bfloat16)
+        assert torch.equal(B._gather_stripe(t, 1)[0], t)
+    finally:
+        dist.destroy_process_group()
+    monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "8,9,10-15")
+    assert B._cores(8) == list(range(8, 16))
+    monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-31")
+    assert B._cores(32) == list(range(32))
+
+
+def test_bench_comm_ports_outside_ephemeral():
+    """The bench's NEURON_RT_ROOT_COMM_ID ports (j13: roots inside the ephemeral range failed the 32-rank bootstrap):
+    the service's, alternating between sequential runs, outside the host's ephemeral range."""
+    from merlin.serving.glm5_flash.bench import t512_union as B
+    from merlin.serving.glm5_flash.service import settings as S
+
+    lo, hi = B.ephemeral_ports()
+    ports = B.comm_ports(3)
+    assert ports == [S.COMM_PORTS[0], S.COMM_PORTS[1], S.COMM_PORTS[0]], ports
+    assert all(not lo <= p <= hi for p in ports) and lo <= 32768 and hi >= 60999 - 1, (lo, hi)
+
+
+def test_bench_arms_select_in_process(monkeypatch):
+    """Plan 7: the bench's arms set dsa's reference selectors in the rank process (no environment flag; the union /
+    fused front are the served defaults): "off" the scan + torch front, "old" the strided T 512 rows, "new" the
+    served path."""
+    import inspect
+
+    from merlin.serving.glm5_flash.bench import t512_union as B
+
+    for name in ("PREFILL_UNION", "PREFILL_FRONT_LONG", "PREFILL_BLOCK_DUP"):
+        monkeypatch.setattr(dsa, name, getattr(dsa, name))  # (restored after the test)
+    assert "GLM_DSA_PREFILL" not in inspect.getsource(B)
+    for arm, want in B.ARMS.items():
+        assert B.select_arm(arm) == want, arm
+    assert B.select_arm("new") == dict(union=True, front_nki=True, block_dup=True)
+    assert (dsa.PREFILL_UNION, dsa.PREFILL_FRONT_LONG, dsa.PREFILL_BLOCK_DUP) == (True, True, True)
+    assert B.select_arm("off") == dict(union=False, front_nki=False, block_dup=True) and not dsa.union_t_on(1 << 20)
+
+
+def test_bench_selftest_case(overrides, monkeypatch):
+    """The rung-2 bench's whole per-case body (`_selftest_case`: both layouts, the debug region, the stripe gather,
+    `case_record`, the timing loop with its CPU barrier) on 8 emulated ranks (CPU regions, the gloo collectives
+    replaced by the threads' barrier collectives): every check passes and both layer times are recorded."""
+    import functools
+    import types
+
+    import torch.distributed as dist
+
+    from merlin.serving.glm5_flash.bench import t512_union as B
+    from merlin.serving.glm5_flash.service import selftest
+
+    C = 32768
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", _union_t_ref_kernel)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_OVERRIDE", _union_ref_kernel)
+    _project_all_rows(monkeypatch)
+    coll, gcoll, tl = _Coll(W), _Coll(W), threading.local()
+    monkeypatch.setattr(B, "_gather_stripe", lambda t, world: list(gcoll.ag(tl.r)(t.unsqueeze(0)).unbind(0)))
+    monkeypatch.setattr(dist, "all_reduce", lambda t: [gcoll.ag(tl.r)(t.view(1, -1))] and None)
+    a = types.SimpleNamespace(seed=7, reps=1)
+    logs = [[] for _ in range(W)]
+
+    def one(r):
+        tl.r = r
+        w = _weights(64 // W, r)
+        reg = functools.partial(selftest._t512_union_region, C=C, ag=coll.ag(r), rs=coll.rs(r))
+        return B._selftest_case(a, C, C - 512, 498, W, r, (w, w), {"blocks": reg, "rowsplit": reg},
+                                functools.partial(reg, rows=B.ROWS), selftest.t512_union_layouts(W, r),
+                                torch.device("cpu"), logs[r].append, 0.0)
+
+    recs = _run_ranks(one)
+    for r, rec in enumerate(recs):
+        assert "timing_error" not in rec and rec["layer_ms_blocks"] > 0 and rec["layer_ms_rowsplit"] > 0, rec.get("timing_error")
+        assert rec["bitwise_new_old"] and rec["deterministic"] and rec["exact_own"], rec
+        assert rec["y_new_ref_rel_max"] < 1e-2 and rec["y_old_ref_rel_max"] < 1e-2, rec
+        assert any("layer ms new" in ln for ln in logs[r]), logs[r]
 
 
 # ------------------------------------------------------------------------------------------------ (c) the kernel

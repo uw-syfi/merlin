@@ -229,7 +229,7 @@ def test_round11_kda_decode_vs_torch_case_and_code_table():
     assert selftest.describe(57) == "selftest dsa_front_vs_torch fail"  # round 14 appended 57-59
     assert selftest.describe(60) == "selftest mhc_norm_vs_torch fail"  # round 17 appended 60-62
     assert selftest.describe(63) == "selftest moe_prefill_m4096 fail"  # round 16's, merged in round 18: 63-68
-    assert selftest.describe(87) is None and selftest.describe(19) is None  # plan 6 appended 69-71, i15 plan 4 72-74
+    assert selftest.describe(87) == "selftest dsa_t512_union fail" and selftest.describe(19) is None  # plan 6 appended 69-71, i15 plan 4 72-74
     codes = [selftest.exit_code(t, k) for t in selftest.ALL_TESTS[:9] for k in selftest.KINDS] + [selftest.SETUP_CODE]
     assert sorted(codes) == list(range(20, 48))  # every code distinct
     assert selftest.case_names("kda_decode_vs_torch") == ("kda_decode_vs_torch_b8", "kda_decode_vs_torch_b16")
@@ -306,7 +306,7 @@ def test_round14_dsa_front_case_and_code_table():
     assert [selftest.exit_code("dsa_front_vs_torch", k) for k in selftest.KINDS] == [57, 58, 59]
     for c, k in zip((57, 58, 59), selftest.KINDS):
         assert selftest.describe(c) == f"selftest dsa_front_vs_torch {k}"
-    assert selftest.describe(87) is None and selftest.describe(19) is None  # plan 6 appended 69-71, i15 plan 4 72-74
+    assert selftest.describe(87) == "selftest dsa_t512_union fail" and selftest.describe(19) is None  # plan 6 appended 69-71, i15 plan 4 72-74
     codes = [selftest.exit_code(t, k) for t in selftest.ALL_TESTS + selftest.DET_TESTS for k in selftest.KINDS]
     assert sorted(codes + [selftest.SETUP_CODE]) == list(range(20, 72))  # every code distinct
     assert selftest.case_names("dsa_front_vs_torch") == (
@@ -336,7 +336,7 @@ def test_round16_moe_prefill_case_and_code_table():
         assert selftest.describe(c) == f"selftest moe_prefill_m4096 {k}"
     for c, k in zip((66, 67, 68), selftest.KINDS):
         assert selftest.describe(c) == f"selftest moe_prefill_m16384 {k}"
-    assert selftest.describe(69) == "selftest dsa_prefill fail" and selftest.describe(87) is None  # plan 6: 69-71
+    assert selftest.describe(69) == "selftest dsa_prefill fail" and selftest.describe(87) == "selftest dsa_t512_union fail"  # plan 6: 69-71
     codes = [selftest.exit_code(t, k) for t in selftest.ALL_TESTS + selftest.DET_TESTS for k in selftest.KINDS]
     assert sorted(codes + [selftest.SETUP_CODE]) == list(range(20, 72))  # every code distinct
     assert selftest.case_names("moe_prefill_m4096") == ("moe_prefill_m4096_router", "moe_prefill_m4096_hot")
@@ -560,7 +560,7 @@ def test_gpumtp_plan4_pair_and_spec_codes():
     assert [selftest.describe(c) for c in range(75, 81)] == [f"selftest {t} {k}" for t in ("kda_pair",
                                                                                           "determinism_spec")
                                                              for k in selftest.KINDS]
-    assert selftest.describe(87) is None and "kda_pair" not in selftest.ALL_TESTS
+    assert selftest.describe(87) == "selftest dsa_t512_union fail" and "kda_pair" not in selftest.ALL_TESTS
     # AgentX stage 0: the token-arena test (device only, arena engines) appended after them
     assert [selftest.exit_code("dsa_arena", k) for k in selftest.KINDS] == [81, 82, 83]
     assert [selftest.describe(c) for c in (81, 82, 83)] == [f"selftest dsa_arena {k}" for k in selftest.KINDS]
@@ -569,5 +569,102 @@ def test_gpumtp_plan4_pair_and_spec_codes():
     assert [selftest.exit_code("determinism_reuse", k) for k in selftest.KINDS] == [84, 85, 86]
     assert [selftest.describe(c) for c in (84, 85, 86)] == [f"selftest determinism_reuse {k}" for k in selftest.KINDS]
     assert selftest.tol_of("determinism_reuse") == 0.0 and "determinism_reuse" not in selftest.ALL_TESTS
+    # glm-agentx-uc-c32 plan 1: the T 512 whole-block test (device only, the union flag on) after them, clear of 90
+    assert [selftest.exit_code("dsa_t512_union", k) for k in selftest.KINDS] == [87, 88, 89]
+    assert [selftest.describe(c) for c in (87, 88, 89)] == [f"selftest dsa_t512_union {k}" for k in selftest.KINDS]
+    assert selftest.describe(90) == "selftest mhc_prefill_vs_torch fail" and "dsa_t512_union" not in selftest.ALL_TESTS
     assert selftest.case_names("kda_pair") == ("kda_pair_b16", "kda_pair_b32", "kda_pair_b8")  # c32-mtp plan 1: + B 8
     assert selftest.tol_of("determinism_spec") == 0.0 and selftest.tol_of("kda_pair") == 1.0
+
+
+def test_union_t_codes_and_cases():
+    """glm-agentx-uc-c32 integration plan 7: dsa_union_t (device only) takes 108-110 (93-107 stay free for the latency
+    layout's), distinct from every other self-test, worker and frontend code. Its cases (`union_t_cases`) are the served T >= 1024
+    chunks the TP row split takes at their largest flat union bucket: on every AgentX profile (a CP-8 striped arena at
+    TP 8) 2048 x 196,608 and 1024 x 262,144, both warmed shapes; none on the 8k1k profiles (no arena), on TRN2_1CHIP
+    (its largest bucket, 16,384, is below the union's 65,536) or on a replicated arena."""
+    import dataclasses
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+    from merlin.serving.glm5_flash.service import frontend, settings as S, worker
+
+    assert selftest.UNION_T_TESTS == ("dsa_union_t",) and selftest.UNION_T_CODE_BASE == 108
+    codes = [selftest.exit_code("dsa_union_t", k) for k in selftest.KINDS]
+    assert codes == [108, 109, 110] and [selftest.describe(c) for c in codes] == [f"selftest dsa_union_t {k}"
+                                                                                 for k in selftest.KINDS]
+    assert selftest.describe(111) is None
+    others = [selftest.exit_code(t, k) for t in selftest.ALL_TESTS + selftest.DET_TESTS + selftest.PIPE_DET_TESTS
+              + selftest.PAIR_TESTS + selftest.SPEC_DET_TESTS + selftest.ARENA_TESTS + selftest.REUSE_TESTS
+              + selftest.MHC_PF_TESTS + selftest.T512_TESTS + getattr(selftest, "L64_TESTS", ()) for k in selftest.KINDS]
+    assert not set(codes) & set(others + [selftest.SETUP_CODE]) and not set(codes) & set(worker.EXIT_CODES.values())
+    assert not set(codes) & {frontend.EXIT_OK, frontend.EXIT_ARGS, frontend.EXIT_RANK_DIED, frontend.EXIT_WARMUP_FAILED,
+                             frontend.EXIT_WARMUP_STALLED, frontend.EXIT_STARTUP}
+    assert selftest.tol_of("dsa_union_t") == selftest.TOL and "dsa_union_t" not in selftest.ALL_TESTS
+    want = {"dsa_union_t_t2048_c196608": (2048, 196608), "dsa_union_t_t1024_c262144": (1024, 262144)}
+    for name, p in S.PROFILES.items():
+        if name in ("AGENTX_C22", "AGENTX_C1"):  # (conftest.py replicates their arena here: the served one)
+            assert selftest.union_t_cases(S.engine_config(prof=p), 8) == {}, name
+            p = dataclasses.replace(p, arena_cp=S.AGENTX_ARENA_CP, arena_tokens=S.AGENTX_ARENA_TOKENS)
+        e = S.engine_config(prof=p)
+        got = selftest.union_t_cases(e, e.tp)
+        if name.startswith("AGENTX"):
+            assert got == want, name
+            for T, C in got.values():
+                assert ("prefill", T, C) in S.warm_shapes(e) and dsa.split_ok(T, e.tp) and dsa.union_t_on(C), name
+                assert C <= dsa.CP_SEG_FROM_TOKENS, name
+            assert selftest.union_t_cases(dataclasses.replace(e, arena_cp=1), e.tp) == {}, name
+        else:
+            assert got == {}, name
+    rows, oi = selftest.union_t_case_rows(2048, dsa.split_rows(2048, 8, 7))
+    assert rows[:3] == (0, 127, 128) and rows[-2:] == (1920, 2033) and len(rows) == 32 and oi == (0, 241)
+    rows, oi = selftest.union_t_case_rows(1024, dsa.split_rows(1024, 8, 7))
+    assert rows[-2:] == (896, 1009) and len(rows) == 16 and oi == (0, 113)
+
+
+def test_8k1k_profiles_never_reach_the_arena_prefill_paths():
+    """Plan 7 folds GLM_DSA_PREFILL_UNION / GLM_DSA_PREFILL_FRONT_NKI into the served path of every profile with a
+    token arena (the CP prefill). The 8k1k profiles (R1, C1 .. C128) have no arena: their DSA layers run `dsa_forward`
+    (per-slot caches), which reaches neither the union form, the fused long front nor their kernels (only the arena
+    functions name them), their prefill buckets end at 9216 (< the front's 32768 and the union's 65536), and their
+    engines register none of the kernels (`prefill_long_kernels` runs only with an arena)."""
+    import ast
+    import inspect
+
+    from merlin.serving.glm5_flash.neuron.engine import engine as E
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+    from merlin.serving.glm5_flash.service import settings as S
+
+    for name in ("R1", "C1", "C2", "C4", "C8", "C16", "C32", "C64", "C128"):
+        e = S.engine_config(prof=S.PROFILES[name])
+        assert not e.arena_tokens, name
+        assert max(sh[2] for sh in S.warm_shapes(e) if sh[0] == "prefill") < dsa.PREFILL_FRONT_LONG_MIN_C, name
+    names = {"PREFILL_UNION", "PREFILL_FRONT_LONG", "union_t_on", "front_long_ok", "front_long_t_ok",
+             "prefill_front_long", "union_t_attn", "arena_union_prep", "arena_union_prep_t", "_ARENA_UNION",
+             "_ARENA_UNION_T", "_ARENA_UNION_T_LSE", "_ARENA_UNION_LSE", "_PREFILL_FRONT_LONG", "arena_prefill_attn",
+             "cp_segmented_attn", "_cp_prefill_segmented"}
+    users = {}
+    for node in ast.walk(ast.parse(inspect.getsource(dsa))):
+        if isinstance(node, ast.FunctionDef):
+            hit = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} & names
+            if hit:
+                users[node.name] = hit
+    assert set(users) <= {"arena_forward", "_cp_prefill_segmented", "cp_segmented_attn", "arena_prefill_attn",
+                          "union_t_attn", "union_t_on", "front_long_ok", "front_long_t_ok", "prefill_front_long",
+                          "prefill_long_kernels", "block_dup_ok"}, users
+    src = inspect.getsource(E.Engine.__init__)
+    assert "if ecfg.arena_tokens:" in src and "dsa.prefill_long_kernels()" in src
+
+
+def test_watchdog_scale_per_test(monkeypatch):
+    """Integration plan 7: `run` arms each test's watchdog once, at TIMEOUT_S times its `TEST_TIMEOUT_SCALE` (dsa_t512_union
+    2: two cold debug regions per bucket, ~480 s on the UC profiles; dsa_union_t and the others 1)."""
+    armed = []
+    monkeypatch.setattr(selftest._Watchdog, "arm", lambda self, test, t: armed.append((test, t)))
+    cases = [Case("dsa_t512_union_c262144", "dsa_t512_union", lambda: 1e-3),
+             Case("dsa_t512_union_c1048576", "dsa_t512_union", lambda: 1e-3),
+             Case("dsa_union_t_t2048_c196608", "dsa_union_t", lambda: 1e-3),
+             Case("dsa_union_t_t1024_c262144", "dsa_union_t", lambda: 1e-3)]
+    out, code, _ = _run(cases, timeout_s=100.0)
+    assert code is None and len(out) == 4
+    assert armed == [("dsa_t512_union", 200.0), ("dsa_union_t", 100.0)], armed
+    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0}

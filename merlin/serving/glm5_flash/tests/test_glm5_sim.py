@@ -1,7 +1,7 @@
 """Pure-CPU unit tests for GLM-5.3-Flash simulator support (`merlin/serving/glm5_flash/sim`).
 
 Runs without Trainium hardware, checkpoints, or the Neuron SDK (`nki` / `neuronx-cc`):
-- Calibrated `Glm5CostModel` across R13/R14/R17/R18/R19 and AgentX (32k/131k/262k + C1 solo)
+- Calibrated `Glm5CostModel` across R13/R14/R17/R18/R19 and AgentX i15 (32k/131k/262k + C1 solo)
 - Real multi-replica `ReplicaScheduler` replay (8k1k waves, R1 cap probe, AgentX PrefixCache +
   host-DRAM spill/fill tier + coalescing + MTP `SynAccept`, `AGENTX_C1` solo, `TRN2_1CHIP`)
 - 1-chip L1 bench row ingestion (`KernelRow` AND flat ServingStudioSim `glm5-trn2` JSONL)
@@ -76,9 +76,12 @@ def test_alignment_report_strict_and_live_model_agreement():
     assert abs(_step_decode(Glm5CostConfig.r18_8k1k(), 8, 8192).device_ms - 40.28) < 0.2
     assert abs(_step_decode(Glm5CostConfig.r18_8k1k(), 16, 8192).device_ms - 52.53) < 0.2
     assert abs(_step_prefill(Glm5CostConfig.r18_8k1k(), 4096, 8192).device_ms - 1650.2) < 1.0
-    assert abs(_step_prefill(Glm5CostConfig.agentx_uc_c32(), 2048, 32768).device_ms - 760.0) < 1.0
-    assert abs(_step_prefill(Glm5CostConfig.agentx_uc_c32(), 2048, 131072).device_ms - 1160.0) < 1.0
-    assert abs(_step_prefill(Glm5CostConfig.agentx_uc_c32(), 2048, 262144).device_ms - 1560.0) < 1.0
+    # the campaign's i15 AgentX anchors (j23 / j24) stay with preset agentx_i15; AGENTX_UC_C32's default is the j7
+    # refit (test_glm5_sim_j7.py)
+    assert abs(_step_prefill(Glm5CostConfig.agentx_i15(), 2048, 32768).device_ms - 760.0) < 1.0
+    assert abs(_step_prefill(Glm5CostConfig.agentx_i15(), 2048, 131072).device_ms - 1160.0) < 1.0
+    assert abs(_step_prefill(Glm5CostConfig.agentx_i15(), 2048, 262144).device_ms - 1560.0) < 1.0
+    assert abs(_step_prefill(Glm5CostConfig.agentx_uc_c32(), 2048, 32768).device_ms - (776.14 - 6.0)) < 1.0  # j7 L416
     assert abs(_step_decode(Glm5CostConfig.agentx_c1(), 8, 262144, verify=True, k=3, solo=True).device_ms - 34.15) < 0.2
 
 

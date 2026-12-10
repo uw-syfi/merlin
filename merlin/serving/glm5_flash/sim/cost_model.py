@@ -8,7 +8,25 @@ Calibrated directly against verified `trn2.48xlarge` (16 chips / 64 LNC2 cores, 
   - R18 (`ce90d05`, C64 8k1k): 456.14 tok/s/chip @ 22.20 tok/s/user, TPOT 45.04 ms, prefill 4096x8k 1650.2 ms
   - R19 MoE what-if (`ALIGNMENT.md`): decode MoE 0.588 ms @ M=32, 0.733 ms @ M=64; 0.8x unlocks C128 @ 633.5
   - AgentX (`j5` / `j12` / `j23` / `j24`): prefill 2048 @ 32k/131k/262k = 760 / 1160 / 1560 ms;
-    C1 solo MTP k=3 @ 262k = 34.15 ms (`spec_solo=True`, CP-8 striped DSA arena)
+    C1 solo MTP k=3 @ 262k = 34.15 ms (`spec_solo=True`, CP-8 striped DSA arena). These are the
+    campaign's i15 anchors: preset `agentx_i15` (prefill regime "agentx").
+
+AgentX UC C32 (`agentx_uc_c32()`, prefill regime "agentx_j7") is fitted to merlin's own check j7
+(e16d6fe, the served code of base 629d74a; `rank_r0_00.log` L405-L446 warm pass 1, `long.json` /
+`vlong.json` cold TTFTs), a provisional timed-run calibration:
+  - prefill: the 12 measured (T, C) step times (`J7_PREFILL_MS`, 4 busy DP groups, chunk ending at
+    the bucket top) minus two credits, fitted (calibration 002) to the 2,734 live prefill steps of
+    glm5-trn2 j37's rank_r0_00.log (125fe29a; rms 23.9 ms): idle DP groups (108.6 ms at T 2048 with 3
+    idle, booked to MoE; calibration 001: 187) and, in every bucket (001: past 262,144 only), the gap
+    between the bucket top and the step's real chunk end (1.019 ms per 1024 tokens per 512 rows; 001:
+    0.837). KDA is the kernel bench (34 x 1.385 ms at T 2048), MoE / mHC / collectives keep the i15
+    rows, DSA is the remainder. `prefill_step_ms_override` replaces rows for what-ifs (a faster
+    kernel's measured or targeted step time), or a run's own warm-up table.
+  - 16-row MTP k=3 verify: `J7_SPEC16_MS` (or `verify_step_ms_override`: a run's own warm-up rows,
+    or its in-run decode_ms_by_ctx + 6.12 ms, which prices the host's collect wait at that context)
+    minus the synchronous host gap (7.12 ms, from the pipelined 1M pair) minus a live-row credit
+    (7 ms x (1 - live rows / 64)), split by the i15 shares.
+  - device KDA "snap" / "restore" ops: 12.9 ms each (`dev_snap_ms`; L432).
 
 Supports overriding individual L1 kernel costs from either:
   1. Merlin `KernelRow` JSONL (`kernel_bench.py --export rows.jsonl`), or
@@ -30,6 +48,112 @@ NUM_KDA_LAYERS = 34
 NUM_DSA_LAYERS = 11
 NUM_DENSE_LAYERS = 3
 NUM_MOE_LAYERS = 42
+
+# ── Check j7 (e16d6fe = base 629d74a's served path), rank_r0_00.log warm pass 1, also result.json
+# final_state.replicas[0].warm_ms; ranks agree within 0.3%. 4 busy DP groups, chunk ending at the bucket top.
+J7_PREFILL_MS: dict[tuple[int, int], float] = {
+    (512, 1048576): 2013.0,  # L405
+    (512, 524288): 1079.01,  # L406
+    (512, 393216): 920.99,  # L407
+    (1024, 262144): 1121.11,  # L408
+    (512, 262144): 687.08,  # L409
+    (2048, 196608): 1590.96,  # L410
+    (1024, 196608): 901.12,  # L411
+    (512, 196608): 575.83,  # L412
+    (2048, 131072): 1184.41,  # L413
+    (512, 131072): 470.12,  # L414
+    (2048, 65536): 851.86,  # L415
+    (2048, 32768): 776.14,  # L416
+}
+# 16-row MTP k=3 verify, synchronous (not pipelined), 64 live rows: L417-L421
+J7_SPEC16_MS: dict[int, float] = {1048576: 80.96, 393216: 69.72, 262144: 61.93, 131072: 58.26, 32768: 57.67}
+J7_SPEC16_PIPE_PAIR_1M_MS = 149.68  # L423: two pipelined 16-row iterations at the 1M bucket
+J7_PREFIX_OPS_MS = 26.13  # L432: copy 1 page + snap + restore
+J7_PREFILL_HOST_GAP_MS = 6.0  # the host share of a measured prefill step (host_gap_prefill_ms of the fit)
+# Calibration 003b: the merged code's DSA prefill (pool union + fused front on, #101 / #117, T 512 union_t #130), merlin
+# plan 1 rung 3 (j14 on d29b6b7, steps_new.json): warm pass 1 at 4 busy groups, slowest of 32 ranks (the flags-off arm
+# matches J7_PREFILL_MS within 0.5% on all six shapes). Prompts are synthetic; real-prompt steps of the fused union end
+# at their warm rows (glm5-trn2 j19 / j21), so the rows are taken as they are (calibration 003b's central case)
+J14_UNION_PREFILL_MS: dict[tuple[int, int], float] = {
+    (512, 1048576): 798.1, (512, 524288): 541.7, (512, 393216): 478.1,
+    (2048, 196608): 705.5, (2048, 131072): 650.9, (2048, 65536): 606.7,
+}
+# Unmeasured union rows, from the DSA remainder (step - the j7 non-DSA terms: 257.1 / 372.0 / 538.1 ms at T 512 / 1024 /
+# 2048) scaled by a measured new / off ratio: T 1024 by T 2048's at 196,608 (0.159) and 0.15 at 262,144 (the T 2048
+# ratios fall 0.219 / 0.175 / 0.159 over 65k-196k); T 512 below 393,216 by #130's region new / scan ratio times the
+# measured step / region ratio at 393k-1M (1.88). 2048x32768 stays a full scan (the union starts at 65,536)
+J14_UNION_DERIVED_MS: dict[tuple[int, int], float] = {
+    (1024, 262144): 484.4, (1024, 196608): 456.1, (512, 262144): 388.5, (512, 196608): 365.9, (512, 131072): 337.4,
+}
+# Chunk-end slopes of the union rows (prefill_end_credit_override units): glm5-trn2 j19 / j20 real-prompt steps
+UNION_END_CREDIT: dict[tuple[int, int], float] = {
+    (2048, 65536): 0.4, (2048, 131072): 0.2, (2048, 196608): 0.1, (1024, 196608): 0.1, (1024, 262144): 0.07,
+    (512, 131072): 0.2, (512, 196608): 0.1, (512, 262144): 0.1, (512, 393216): 0.1, (512, 524288): 0.1,
+    (512, 1048576): 0.1,
+}
+# The base's (main, admission memo #84) in-run 16-row verify + 6.12 ms: merlin checks j7 / j9 rebased on glm5-trn2 j40's
+# C32 run (calibration 003 base_inrun_decode)
+BASE_INRUN_SPEC16_MS: dict[int, float] = {32768: 56.3, 131072: 59.7, 262144: 67.1, 393216: 70.3, 1048576: 82.7}
+J7_SPEC_PIPE_HOST_GAP_MS = 1.0  # the host share of a pipelined verify step (host_gap_decode_pipe_ms of the fit)
+# the host share of a synchronous verify step: the 1M step's pipelining credit (80.96 - 149.68 / 2 = 6.12) + 1.0
+J7_SPEC_SYNC_GAP_MS = J7_SPEC16_MS[1048576] - J7_SPEC16_PIPE_PAIR_1M_MS / 2 + J7_SPEC_PIPE_HOST_GAP_MS
+# KDA prefill kernel per layer (kda.md issue 18 item 4, `kda_prefill_tkg2`, one core): T 2048 / 4096 = 1384.5 / 2683.0 us,
+# linear in T (512 / 1024 extrapolated): ms = 0.0865 + 0.000634 x T
+J7_KDA_PREFILL_LAYER_MS = (0.0865, 0.000634)
+# calibration 002: the real-chunk-end credit applies to every bucket (`prefill_ctx_end_from` 0). j37's live
+# rank_r0_00.log (125fe29a, 2,734 prefill steps without ops) prices 2048x131072 at 4 busy groups 1,134.7 ms with the
+# chunk ending in the bucket's top 15 % and 955.1 ms in its 50-75 % band (-180 ms; 2048x196608: 1,533.4 -> 1,343.5);
+# calibration 001 credited only past 262,144 (J7_CTX_END_FROM_001)
+J7_CTX_END_FROM_001 = 262144
+
+
+def _agentx_row_factor(chunk_t: int) -> float:
+    """The i15 regime's row-bucket factor: small (512) and long (1024) buckets scale sublinearly."""
+    if chunk_t <= 512:
+        return 0.44
+    if chunk_t <= 1024:
+        return 0.68
+    if chunk_t <= 2048:
+        return 1.0
+    if chunk_t <= 4096:
+        return 1.72
+    return 3.10 * (chunk_t / 8192.0)  # 8192 chunk (plan 41): ~1.80x of 4096 = ~3.10x of 2048 (fixed launches once)
+
+
+def _agentx_moe_mhc_coll_ms(chunk_t: int) -> tuple[float, float, float]:
+    """The i15 regime's prefill MoE / mHC / collective times (ms, unscaled) at 4 busy groups:
+    340.0 / 231.2 / 149.6, 55.0 / 38.5 / 30.25 and 90.0 / 71.28 / 57.24 at T 2048 / 1024 / 512."""
+    row_factor = _agentx_row_factor(chunk_t)
+    return 340.0 * row_factor, 55.0 * (0.4 + 0.6 * (chunk_t / 2048.0)), 90.0 * (0.35 + 0.65 * row_factor)
+
+
+def _piecewise_linear(points: list[tuple[int, float]], x: float) -> float:
+    """Linear through sorted (x, y) points; beyond either end, the end segment's slope continues."""
+    if len(points) == 1:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            break
+    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+
+
+def _step_rows(value: Any) -> tuple:
+    """Normalize step-time rows to a sorted ((T, C, ms), ...) tuple. Accepts a dict {(T, C): ms} or {"TxC": ms},
+    an iterable of (T, C, ms), or a string "TxC:ms;TxC:ms" (the CLI form, e.g. "512x393216:650;512x524288:700")."""
+    if isinstance(value, str):
+        items = []
+        for part in value.replace(";", " ").split():
+            shape, _, ms = part.partition(":")
+            t, _, c = shape.partition("x")
+            items.append((int(t), int(c), float(ms)))
+    elif isinstance(value, dict):
+        items = []
+        for shape, ms in value.items():
+            t, c = (shape.split("x") if isinstance(shape, str) else shape)
+            items.append((int(t), int(c), float(ms)))
+    else:
+        items = [(int(t), int(c), float(ms)) for t, c, ms in value]
+    return tuple(sorted(items))
 
 
 def _load_bench_entries(rows_or_path: list[KernelRow] | list[dict[str, Any]] | Path | str) -> list[dict[str, Any]]:
@@ -106,12 +230,39 @@ class Glm5CostConfig:
     # R18 8k1k (ce90d05): 4096x8192 = 1650.2 ms (R14 = 1690.9 ms), 2048x8192 = 1027 ms (R10 = 1052 ms).
     # AgentX i15 (plan-15 NKI prefill mHC + plan-30 BF16 MoE RS + CP-8 arena):
     #   2048x32k = 760 ms (j23), 2048x131k = 1160 ms (j24), 2048x262k = 1560 ms (j24).
-    prefill_regime: str = "r18_8k1k"  # "r18_8k1k" | "agentx"
+    prefill_regime: str = "r18_8k1k"  # "r18_8k1k" | "agentx" (i15) | "agentx_j7"
     prefill_moe_scale: float = 1.0  # R18 vs R14: 0.93 -> 1.0 (R14 sets 1.075)
     prefill_kda_scale: float = 1.0
     prefill_dsa_scale: float = 1.0
     prefill_mhc_scale: float = 1.0
     prefill_coll_scale: float = 1.0
+
+    # ── "agentx_j7" regime (check j7; module docstring) ──────────────────────
+    # ((T, C, ms), ...): replaces or adds step-table rows (4 busy groups, chunk ending at the bucket top), e.g. a
+    # kernel's targeted 512x393216 step; with_overrides takes "TxC:ms;TxC:ms" or a dict {(T, C): ms}
+    prefill_step_ms_override: tuple = ()
+    # calibration 002, fitted jointly with the chunk-end credit on j37's live prefill steps (rank_r0_00.log, T 512 /
+    # 1024 / 2048, 2,734 steps, rms 23.9 ms): 3 idle DP groups save 108.6 ms at T 2048 (x T / 2048, linear in idle
+    # groups). Calibration 001's 187 ms came from j7's 7 cold G=1 TTFTs, which confound it with the chunk-end credit
+    prefill_idle_group_credit_ms: float = 108.6
+    # per 1024 tokens of (bucket - the step's furthest chunk end), per 512 rows, every bucket (same fit; 001: 0.837
+    # past 262,144 only)
+    prefill_ctx_end_credit_ms: float = 1.019
+    prefill_ctx_end_from: int = 0  # the credit applies to buckets past this (calibration 001: J7_CTX_END_FROM_001)
+    # ((T, C, ms), ...): the chunk-end credit of these rows instead of prefill_ctx_end_credit_ms (same units); with_overrides
+    # takes "TxC:ms;TxC:ms". A pool-union DSA prefill row (plan 5) attends to the selected pools' union, which barely
+    # shrinks below the bucket top: real-prompt steps (glm5-trn2 j19 / j20 steps_g*.jsonl) fall 0.19-0.20 per unit
+    # over 2048x131072, 0.09-0.10 over 2048x196608, 0.07 over 1024x262144, against the full scan's 1.019 here
+    prefill_end_credit_override: tuple = ()
+    # ((rows, C, ms), ...): replaces J7_SPEC16_MS rows, a run's own synchronous 16-row verify table (its warm pass 1
+    # "spec 16xC" lines); with_overrides takes "16xC:ms;16xC:ms". 125fe29a-era runs measure 96.8-101.1 ms at 16x1048576
+    # against j7's 80.96
+    verify_step_ms_override: tuple = ()
+    # 16-row verify: 7.0 ms x (1 - live rows / (16 x dp)) (j7 replica 0 served decode_ms_by_rows_ctx, ~5 live rows)
+    verify_live_row_credit_ms: float = 7.0
+    host_gap_spec_sync_ms: float = 7.12  # a synchronous 16-row verify step's host time (J7_SPEC_SYNC_GAP_MS)
+    # device KDA "snap" / "restore" op ((J7_PREFIX_OPS_MS 26.13 - one 0.35 ms page copy) / 2); 0 = not priced
+    dev_snap_ms: float = 0.0
 
     # ── Decode / verify per-layer baselines (R18 ce90d05 @ ctx=8192) ─────────
     # R18 region probe (rank 0, ctx 8192): 8 rows/grp (M=32) = 40.28 ms, 16 rows/grp (M=64) = 52.53 ms.
@@ -231,9 +382,40 @@ class Glm5CostConfig:
 
     @classmethod
     def agentx_uc_c32(cls) -> "Glm5CostConfig":
-        """AgentX uncapped 1M throughput profile (`AGENTX_UC_C32`: CP-8 arena, MTP k=3, host tier, coalesce)."""
+        """AgentX uncapped 1M throughput profile (`AGENTX_UC_C32`: CP-8 arena, MTP k=3, host tier, coalesce), priced
+        from merlin's check j7 (prefill regime "agentx_j7", module docstring)."""
         return cls(
-            name="glm53-agentx-uc-c32",
+            name="glm53-agentx-uc-c32-j7",
+            chips=16,
+            replicas=2,
+            dp=4,
+            tp=8,
+            arena_cp=8,
+            prefill_regime="agentx_j7",
+            pipelined=True,
+            dev_snap_ms=12.9,
+        )
+
+    @classmethod
+    def agentx_merged(cls) -> "Glm5CostConfig":
+        """`agentx_uc_c32()` for the merged code (calibration 003b central case): DSA union / front on with plan 1's
+        T 512 union_t (`J14_UNION_PREFILL_MS` + `J14_UNION_DERIVED_MS`, `UNION_END_CREDIT`) and the base's in-run
+        verify rows (`BASE_INRUN_SPEC16_MS`). The j7 tables stay as they are underneath."""
+        rows = {**J14_UNION_PREFILL_MS, **J14_UNION_DERIVED_MS}
+        return replace(
+            cls.agentx_uc_c32(),
+            name="glm53-agentx-uc-c32-merged",
+            prefill_step_ms_override=tuple((t, c, ms) for (t, c), ms in sorted(rows.items())),
+            prefill_end_credit_override=tuple((t, c, v) for (t, c), v in sorted(UNION_END_CREDIT.items())),
+            verify_step_ms_override=tuple((16, c, ms) for c, ms in sorted(BASE_INRUN_SPEC16_MS.items())),
+        )
+
+    @classmethod
+    def agentx_i15(cls) -> "Glm5CostConfig":
+        """The campaign's i15 AgentX fit (j23 / j24: prefill 2048 @ 32k / 131k / 262k = 760 / 1160 / 1560 ms), the
+        `AGENTX_UC_C32` default before the j7 refit."""
+        return cls(
+            name="glm53-agentx-uc-c32-i15",
             chips=16,
             replicas=2,
             dp=4,
@@ -279,7 +461,7 @@ class Glm5CostConfig:
             return cls.trn2_1chip()
         if key in ("AGENTX_C1", "AGENTX_UC_C1"):
             return cls.agentx_c1()
-        if key in ("AGENTX_C22", "AGENTX_UC_C32"):
+        if key in ("AGENTX_C22", "AGENTX_UC_C32", "AGENTX_UC_C16"):  # C16: C32's layout, shapes and NEFFs
             return cls.agentx_uc_c32()
         if mtp_k == 0:
             return cls.r18_8k1k()
@@ -292,7 +474,9 @@ class Glm5CostConfig:
             if k not in fields:
                 raise KeyError(f"Unknown Glm5CostConfig field {k!r}; valid: {sorted(fields)}")
             cur = getattr(self, k)
-            if isinstance(cur, bool):
+            if k in ("prefill_step_ms_override", "verify_step_ms_override", "prefill_end_credit_override"):
+                kw[k] = _step_rows(v)
+            elif isinstance(cur, bool):
                 kw[k] = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes")
             elif isinstance(cur, int):
                 kw[k] = int(v)
@@ -328,6 +512,23 @@ class Glm5CostModel:
 
     def __init__(self, cfg: Glm5CostConfig | None = None) -> None:
         self.cfg = cfg or Glm5CostConfig.r18_8k1k()
+        self._tp8: Glm5CostModel | None = None  # the TP8 model a tp > 8 layout's steps are priced through
+        self._j7 = self.cfg.prefill_regime == "agentx_j7"
+        if self._j7:
+            table = dict(J7_PREFILL_MS)
+            table.update({(t, c): ms for t, c, ms in self.cfg.prefill_step_ms_override})
+            self._prefill_table = table
+            self._prefill_rows: dict[int, list[tuple[int, float]]] = {}
+            for (t, c), ms in sorted(table.items()):
+                self._prefill_rows.setdefault(t, []).append((c, ms))
+            self._end_credit = {(t, c): ms for t, c, ms in self.cfg.prefill_end_credit_override}
+            self._spec_table = dict(J7_SPEC16_MS)
+            self._spec_table.update({c: ms for _, c, ms in self.cfg.verify_step_ms_override})
+            # the j7 verify keeps the i15 formula's component shares, taken with every decode scale at 1
+            self._i15_shares = Glm5CostModel(
+                replace(self.cfg, prefill_regime="agentx", decode_moe_scale=1.0, decode_dsa_scale=1.0,
+                        decode_kda_scale=1.0, decode_mhc_scale=1.0)
+            )
 
     @property
     def name(self) -> str:
@@ -384,7 +585,7 @@ class Glm5CostModel:
         extra = step.extra or {}
         snaps = int(extra.get("host_snap_ops", 0))
         d2d_pages = int(extra.get("d2d_copy_pages", 0))
-        return (
+        kv_ms = (
             int(extra.get("xmove_pages", 0)) * c.xmove_ms_per_page
             + int(extra.get("xmove_snaps", 0)) * c.xmove_snap_ms
             + step.host_kv_fills * c.host_kv_fill_ms_per_page
@@ -392,9 +593,85 @@ class Glm5CostModel:
             + snaps * c.host_kv_snap_ms
             + d2d_pages * c.d2d_copy_ms_per_page
         )
+        dev_snaps = int(extra.get("dev_snap_ops", 0))
+        if dev_snaps and c.dev_snap_ms:
+            kv_ms += dev_snaps * c.dev_snap_ms
+        return kv_ms
+
+    def prefill_step_ms(self, chunk_t: int, ctx_bucket: int) -> float:
+        """The "agentx_j7" step-table time of a (T, C) prefill step at 4 busy groups with its chunk ending at the
+        bucket top (`J7_PREFILL_MS` with `prefill_step_ms_override` rows). Off the table: linear in C through the
+        rows of the same T, the end segment's slope beyond them."""
+        ms = self._prefill_table.get((chunk_t, ctx_bucket))
+        if ms is not None:
+            return ms
+        rows = self._prefill_rows.get(chunk_t)
+        if not rows:
+            raise ValueError(
+                f"agentx_j7 has no prefill row with T={chunk_t} (rows: {sorted(self._prefill_rows)}); "
+                "price it with prefill_step_ms_override"
+            )
+        return _piecewise_linear(rows, ctx_bucket)
+
+    def _price_prefill_j7(self, step: StepSummary) -> StepCost:
+        """A prefill step = its table time - the idle-group credit - the real-context credit (module docstring)."""
+        c = self.cfg
+        extra = step.extra or {}
+        chunk_t = int(extra.get("shape_t") or step.prefill_chunk or 2048)
+        ctx_bucket = int(extra.get("shape_c") or max(step.max_context, chunk_t))
+        ctx_end = min(ctx_bucket, step.max_context) if step.max_context > 0 else ctx_bucket  # furthest chunk end
+        step_ms = self.prefill_step_ms(chunk_t, ctx_bucket)
+        busy = min(c.dp, max(1, step.groups_busy))
+        idle_credit = c.prefill_idle_group_credit_ms * (chunk_t / 2048.0) * (c.dp - busy) / (c.dp - 1) if c.dp > 1 else 0.0
+        end_credit = 0.0
+        if ctx_bucket > c.prefill_ctx_end_from:
+            per_unit = self._end_credit.get((chunk_t, ctx_bucket), c.prefill_ctx_end_credit_ms)
+            end_credit = per_unit * (chunk_t / 512.0) * (ctx_bucket - ctx_end) / 1024.0
+        moe_ms, mhc_ms, coll_ms = _agentx_moe_mhc_coll_ms(chunk_t)
+        kda_ms = NUM_KDA_LAYERS * (J7_KDA_PREFILL_LAYER_MS[0] + J7_KDA_PREFILL_LAYER_MS[1] * chunk_t)
+        # DSA (indexer + sparse attention) is what the measured step leaves; no device profile splits a j7 step
+        dsa_ms = step_ms - J7_PREFILL_HOST_GAP_MS - (moe_ms + kda_ms + mhc_ms + coll_ms) - end_credit
+        breakdown = {
+            "prefill_moe": (moe_ms - idle_credit) * c.prefill_moe_scale,  # the MoE follows the busiest rank's tiles
+            "prefill_kda": kda_ms * c.prefill_kda_scale,
+            "prefill_dsa": dsa_ms * c.prefill_dsa_scale,
+            "prefill_mhc": mhc_ms * c.prefill_mhc_scale,
+            "prefill_collectives": coll_ms * c.prefill_coll_scale,
+            "prefill_other": 0.0,
+        }
+        device_ms = sum(breakdown.values())
+        kv_ms = self._kv_ops_ms(step)
+        breakdown.update(host_gap=c.host_gap_prefill_ms, host_kv_dma=kv_ms)
+        return StepCost(device_ms=device_ms, host_ms=c.host_gap_prefill_ms, kv_transfer_ms=kv_ms, breakdown=breakdown)
+
+    def _price_verify_j7(self, step: StepSummary) -> StepCost:
+        """A 16-row MTP k=3 verify step: the j7 table time - the synchronous host gap - the live-row credit, split by
+        the i15 formula's component shares at this bucket, each times its decode scale."""
+        c = self.cfg
+        extra = step.extra or {}
+        ctx_bucket = int(extra.get("shape_c") or max(32768, step.max_context))
+        step_ms = self._spec_table.get(ctx_bucket)
+        if step_ms is None:
+            step_ms = _piecewise_linear(sorted(self._spec_table.items()), ctx_bucket)
+        live_credit = c.verify_live_row_credit_ms * max(0.0, 1.0 - step.decode_rows / (16 * c.dp))
+        device_ms = step_ms - J7_SPEC_SYNC_GAP_MS - live_credit
+        shares = self._i15_shares._price_decode_or_verify(step).breakdown
+        parts = {k: v for k, v in shares.items() if k not in ("host_gap", "host_kv_dma")}
+        total = sum(parts.values())
+        scale = {"decode_moe": c.decode_moe_scale, "decode_dsa": c.decode_dsa_scale, "decode_kda": c.decode_kda_scale,
+                 "decode_mhc": c.decode_mhc_scale}
+        breakdown = {k: v * device_ms / total * scale.get(k, 1.0) for k, v in parts.items()}
+        device_ms = sum(breakdown.values())
+        pipelined = c.pipelined and bool(extra.get("pipelined", c.pipelined))
+        host_ms = c.host_gap_decode_pipe_ms if pipelined else c.host_gap_spec_sync_ms
+        kv_ms = self._kv_ops_ms(step)
+        breakdown.update(host_gap=host_ms, host_kv_dma=kv_ms)
+        return StepCost(device_ms=device_ms, host_ms=host_ms, kv_transfer_ms=kv_ms, breakdown=breakdown)
 
     def _price_prefill(self, step: StepSummary) -> StepCost:
         c = self.cfg
+        if self._j7:
+            return self._price_prefill_j7(step)
         extra = step.extra or {}
         # Static compiled shape (T, C) determines most of the prefill forward cost on Trainium2.
         chunk_t = int(extra.get("shape_t") or step.prefill_chunk or 4096)
@@ -485,6 +762,11 @@ class Glm5CostModel:
     def _price_decode_or_verify(self, step: StepSummary) -> StepCost:
         c = self.cfg
         extra = step.extra or {}
+        if (self._j7 and step.step_kind == "verify" and step.draft_tokens == 3 and not extra.get("solo")
+                and int(extra.get("shape_b") or 16) == 16):
+            return self._price_verify_j7(step)
+        # every other decode / verify shape (solo and 8-row verify of the C1 profiles, plain decode, MTP k=1) keeps
+        # the i15 formula below
         is_verify = step.step_kind == "verify" or step.verify_blocks > 0
         is_solo = bool(extra.get("solo", False))
         draft_k = int(step.draft_tokens) if is_verify else 0
@@ -594,17 +876,18 @@ class Glm5CostModel:
             if extra.get("shape_t"):
                 extra["shape_t"] = max(1, int(extra["shape_t"]) // f)
             eq = replace(step, prefill_chunk=max(1, step.prefill_chunk // f), groups_total=step.groups_total * f,
-                         extra=extra)
+                         groups_busy=step.groups_busy * f, extra=extra)
             points = c.wide_tp_prefill_ratio
             ctx = int(extra.get("shape_c") or step.max_context)
         else:
             if extra.get("shape_b"):
                 extra["shape_b"] = max(1, int(extra["shape_b"]) // f)
-            eq = replace(step, groups_total=step.groups_total * f, extra=extra)
+            eq = replace(step, groups_total=step.groups_total * f, groups_busy=step.groups_busy * f, extra=extra)
             points = c.wide_tp_verify_ratio
             ctx = int(extra.get("shape_c") or step.max_context)
-        tp8 = Glm5CostModel(replace(c, tp=8, dp=c.dp * f, arena_cp=max(1, c.arena_cp // f)))
-        base = tp8.price_step(eq)
+        if self._tp8 is None:
+            self._tp8 = Glm5CostModel(replace(c, tp=8, dp=c.dp * f, arena_cp=max(1, c.arena_cp // f)))
+        base = self._tp8.price_step(eq)
         ratio = self._ratio_at(points, max(ctx, 1), c.wide_tp_extrapolate) * c.wide_tp_ratio_scale
         kv_ms = self._kv_ops_ms(step) * 8.0 / c.tp
         bd = {k: v * ratio for k, v in base.breakdown.items() if k not in ("host_gap", "host_kv_dma")}

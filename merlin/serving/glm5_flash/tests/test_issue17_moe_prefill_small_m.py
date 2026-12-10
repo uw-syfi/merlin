@@ -1,37 +1,17 @@
-"""Issue 17 item 1 (CPU, no NKI SDK needed): opt-in `GLM_MOE_PREFILL_SMALL_M=1` for 2048 < M <= 8192 prefill MoE.
-
-Default (unset / "0"): main's dispatch (ipz at M <= 8192 with fp32 kernel + one cast on bf16 partial; ipr / iprbh
-above). `GLM_MOE_PREFILL_SMALL_M=1`: ipr / bf16 twin iprbh at 2048 < M <= 8192 too. M <= 2048 keeps ipz either way.
-The flag is read at import, so the opt-in case runs in a subprocess."""
+"""Issue 17 item 1 (CPU, no NKI SDK needed): the served prefill MoE dispatch by M. Integration plan 7 deleted the
+`GLM_MOE_PREFILL_SMALL_M` opt-in (ipr / iprbh at 2048 < M <= 8192, a dead end: docs/KNOWN_DEAD_ENDS.md "Prefill MoE"),
+so the dispatch has no environment switch: ipz (fp32 kernel + one cast on a bf16 partial) at M <= 8192, ipr / its bf16
+twin iprbh above."""
 
 from __future__ import annotations
 
-import json
-import os
-import subprocess
-import sys
+import inspect
 
 import pytest
 
 from merlin.serving.glm5_flash.neuron.ops import moe
 
 MS = (1025, 2048, 2049, 4096, 8192, 8193, 16384, 32768)
-PROBE = (
-    "import json; from merlin.serving.glm5_flash.neuron.ops import moe; "
-    f"print(json.dumps({{str(M): [moe.prefill_kernel_name(M), moe.prefill_kernel_name(M) in moe.PREFILL_BF16] for M in {MS!r}}}))"
-)
-
-
-def _table(value: str | None) -> dict[int, tuple[str, bool]]:
-    env = dict(os.environ)
-    env.pop("GLM_MOE_PREFILL_SMALL_M", None)
-    if value is not None:
-        env["GLM_MOE_PREFILL_SMALL_M"] = value
-    r = subprocess.run([sys.executable, "-c", PROBE], env=env, capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr[-2000:]
-    return {int(k): tuple(v) for k, v in json.loads(r.stdout.strip().splitlines()[-1]).items()}
-
-
 MAIN = {
     1025: ("fp8_prefill_ipz", False),
     2048: ("fp8_prefill_ipz", False),
@@ -44,21 +24,13 @@ MAIN = {
 }
 
 
-def test_default_is_main():
-    if os.environ.get("GLM_MOE_PREFILL_SMALL_M") == "1":
-        pytest.skip("GLM_MOE_PREFILL_SMALL_M=1 is set in this environment")
-    assert moe.PREFILL_SMALL_M is False
+def test_served_dispatch_without_a_flag():
     assert {M: (moe.prefill_kernel_name(M), moe.prefill_kernel_name(M) in moe.PREFILL_BF16) for M in MS} == MAIN
-    assert _table(None) == MAIN
-    assert _table("0") == MAIN
-
-
-def test_small_m_flag_serves_ipr_and_bf16_twin():
-    t = _table("1")
-    for M in MS:
-        small = moe.PREFILL_SMALL_M_MIN < M <= moe.PREFILL_SMALL_M_MAX
-        assert t[M] == (("fp8_prefill_ipr", True) if small else MAIN[M]), (M, t[M])
+    assert moe.PREFILL_BY_M == ((8192, "fp8_prefill_ipz"), (16384, "fp8_prefill_ipr"), (32768, "fp8_prefill_ipr"))
     assert moe.PREFILL_BF16["fp8_prefill_ipr"] == "fp8_prefill_iprbh"
+    src = inspect.getsource(moe)
+    assert "GLM_MOE_PREFILL_SMALL_M\"" not in src and not hasattr(moe, "PREFILL_SMALL_M")
+    assert "os.environ" not in src
 
 
 def test_explicit_kernel_unchanged(monkeypatch):

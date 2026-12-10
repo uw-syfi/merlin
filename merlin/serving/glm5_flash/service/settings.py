@@ -250,9 +250,15 @@ AGENTX_UC_KDA_SNAPS = 8  # uc bring-up: 8 (was 3), paid by 6 arena pages
 # on a hit instead of re-prefilling (prefix_cache.py "Host tier"): 8 GiB per rank (512 GiB for 64 ranks of the 2 TB
 # host; ~5.2M logical tokens per DP group). The CPU replay of j5's requests: cache read 83.7% -> 91.3%.
 AGENTX_UC_HOST_TIER_GB = 8.0
-# glm-agentx-uc-c32 plan 3: AGENTX_UC_C32 coalesces prefill chunks of >= 3 DP groups, holding a lone chunk up to 8
-# decode iterations (glm-agentx-c22 plan 5's mechanism); AGENTX_UC_C1 (one lane): off
-AGENTX_UC_C32_COALESCE = (3, 8)
+# glm-agentx-uc-c32 plan 3: AGENTX_UC_C32 coalesces prefill chunks across DP groups (glm-agentx-c22 plan 5's
+# mechanism); AGENTX_UC_C1 (one lane): off. glm-uc32-r1 plan 3: all 4 groups, holding a chunk up to 64 decode iterations
+# (was (3, 8)). A deep step costs about the same with 1 busy group as with 4 (check j7: 512 x 1M 2013 ms with 4, ~1966
+# alone), and at (3, 8) the window's prefill steps carried 2.40 busy groups of 4 (idle groups 31.9% of busy time). The
+# calibration-001 replay (agentx-uc, seeds 42-49): 3.43 groups per step, +26.7% tok/s/chip paired; the hold's plateau
+# is H 48-128 (~4-5 s of verify iterations, about the corpus's p50 think time), G 3 tops out at +13.9%.
+# glm-agentx-uc-c32 integration plan 7: H 32, the hold of the final runs (the lead's choice, which the calibration-003
+# replay confirms; was (4, 64)). AGENTX_UC_C16 keeps (3, 8).
+AGENTX_UC_C32_COALESCE = (4, 32)
 _AGENTX_UC = dict(decode_buckets=(8,), rows_per_group=4, slots=5, mtp_k=3, cmax=AGENTX_UC_CMAX, chunk=AGENTX_CHUNK,
                   context_buckets=AGENTX_UC_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_UC_SPEC_BUCKETS,
                   arena_tokens=AGENTX_UC_ARENA_TOKENS, arena_cp=AGENTX_UC_ARENA_CP, continuous=True,
@@ -260,6 +266,15 @@ _AGENTX_UC = dict(decode_buckets=(8,), rows_per_group=4, slots=5, mtp_k=3, cmax=
                   huge_chunk=512, huge_from=262144, kda_snaps=AGENTX_UC_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
                   small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
 PROFILES["AGENTX_UC_C32"] = Profile("AGENTX_UC_C32", 32, spec_rows=(16,), coalesce=AGENTX_UC_C32_COALESCE,
+                                    **_AGENTX_UC)
+# AGENTX_UC_C16 (the operator's full-hour C16 run): AGENTX_UC_C32's layout, buckets and verify rows (so the same warm-up
+# shapes and NEFFs) at bench_concurrency 16, 2 requests per DP group on average (the row cap stays 4; a wave is 8 per
+# replica). Coalescing holds a chunk for 3 busy groups up to 8 decode iterations: C32's (4, 64) (since integration
+# plan 7 (4, 32)) waits for a 4th group that half as many lanes rarely supply. The calibration-001 replay (agentx-uc
+# --lanes 16, 3600 s, seeds 42-49, paired against (4, 64)): (3, 8) +2.1% tok/s/chip (6 of 8 seeds) at half the TTFT
+# (p50 21 s vs 41 s), (2, 8) -5.9%, none -12.1%; (4, 64) keeps the better interactivity (P90 21.8 vs 8.1 tok/s/user).
+AGENTX_UC_C16_COALESCE = (3, 8)
+PROFILES["AGENTX_UC_C16"] = Profile("AGENTX_UC_C16", 16, spec_rows=(16,), coalesce=AGENTX_UC_C16_COALESCE,
                                     **_AGENTX_UC)
 # AGENTX_UC_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo) and the fused CP decode
 # site (dsa_cp_fuse 2)

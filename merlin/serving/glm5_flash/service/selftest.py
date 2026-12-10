@@ -247,6 +247,10 @@ Exit codes (the rank exits with the code; the frontend exits with the same one, 
     dsa_prefill 69 / 70 / 71;
   plan 4 of i15 (PIPE_DET_TESTS, appended after them; the case runs after the round-13 determinism cases, only with the
   worker's pipelined decode loop): determinism_pipeline 72 / 73 / 74.
+  Later tests (device only) take the codes their constants name: kda_pair 75-77, determinism_spec 78-80, dsa_arena
+  81-83, determinism_reuse 84-86, dsa_t512_union 87-89 (glm-agentx-uc-c32 plan 1), mhc_prefill_vs_torch 90-92,
+  dsa_union_t 108-110 (glm-agentx-uc-c32 integration plan 7: the TP-split row-packed union route of the served
+  T >= 1024 chunks, `UNION_T_TESTS`; 93-107 stay free for the latency layout's).
 The watchdog (TIMEOUT_S per test, sized for a cold compile of the test's region with every rank waiting on the shared
 compile cache; kda_vs_torch compiles one new region, the torch block, and reuses kda_prefill's; kda_decode_vs_torch
 compiles four small decode regions (NKI and torch at B 8 and 16), well inside 900 s: round 10's cold T 2048 torch
@@ -255,7 +259,10 @@ B 8, C 2048, and reuses dsa_b8 / dsa_b16's NKI regions; round 17: kda_decode_vs_
 the torch-from-yin region at B 8 and 16, mhc_norm_vs_torch two small mHC regions per N; round 16: moe_prefill_m4096 /
 _m16384 each compile one region, the mapping kernels and the prefill kernel at their M: the device-free
 region-compile gate (scripts/region_compile_gate.py) compiles each in ~1 min on a 4-vCPU host, and the cases run in
-seconds, well inside TIMEOUT_S) runs in a thread: device waits release the GIL.
+seconds, well inside TIMEOUT_S) runs in a thread: device waits release the GIL. A test whose cold compiles need more
+takes a multiple of TIMEOUT_S (`TEST_TIMEOUT_SCALE`, at least twice its expected cold time): integration plan 7's
+dsa_t512_union (two debug regions per bucket, j12: ~130 s at 262,144 and ~350 s at 1,048,576 cold) 2 x; dsa_union_t
+(a debug and a served region per case, ~190-300 s cold for both cases) keeps TIMEOUT_S.
 """
 
 from __future__ import annotations
@@ -363,6 +370,45 @@ ARENA_ROWS = 24  # sampled reference rows of a case (+ the first and last valid 
 REUSE_TESTS = ("determinism_reuse",)
 HOST_RT_CHUNKS = 8  # plan 2: chunks of the host-tier round trip in determinism_reuse (16 pages per rank at HOST_PAGES 2)
 REUSE_CODE_BASE = ARENA_CODE_BASE + len(ARENA_TESTS) * len(KINDS)  # 84
+# glm-agentx-uc-c32 plan 1 (device only, on a CP-striped arena at TP = CP, with the row-packed union form: the served
+# path since plan 7, `dsa.union_t_on`): dsa_t512_union runs a 512-row prefill chunk in the whole-block layout
+# (`dsa.block_dup_rows`: the fused rows_t front on one 128-row block per rank, the row-packed union attention at T 512)
+# and in the strided row split it replaces (PR #67's union form), on every rank of the TP group with the real
+# collectives, at the deepest chunk of the flat path's largest bucket (262,144) and of the largest (1,048,576,
+# segmented). Each layout is checked as `dsa_arena`'s prefill case is (`arena_case_run`): its selection the exact
+# top-512 of its own scores (two own rows per rank), y (this rank's o_proj partial) on T512_UNION_ROWS, those rows'
+# scores and latent writes against the CPU fp32 reference over the device's selection and the post-write context of
+# every rank (the TP group's gloo collectives); value max(y rel, 2 x scores rel, latent rel), inf on a non-exact
+# selection or a non-finite row, <= TOL. The two layouts are not bitwise on device (j12: other kernels and front row
+# layouts, equally accurate): new vs old is reported only (exit codes 87-89; its own watchdog, 2 x TIMEOUT_S
+# (TEST_TIMEOUT_SCALE): four single-layer NEFFs per bucket)
+T512_TESTS = ("dsa_t512_union",)
+T512_CODE_BASE = REUSE_CODE_BASE + len(REUSE_TESTS) * len(KINDS)  # 87
+T512_UNION_CASES = (262144, 1048576)
+T512_UNION_NV = 498  # valid rows of the chunk: 14 padding rows, the last valid row's pool open (2 keys)
+T512_UNION_ROWS = (0, 127, 128, 255, 256, 383, 384, 497)  # y reference rows: the first / last valid row of each block
+T512_UNION_OWN_IDX = {"blocks": (0, 113), "rowsplit": (0, 61)}  # own-row indices of the exact-selection / scores check:
+#   the rank's first own row and its last valid one at n_valid 498 (block b: rows 128 b, 128 b + 113; strided: r, r + 488)
+# glm-agentx-uc-c32 integration plan 7 (device only, on a CP-striped arena at TP = CP): dsa_union_t runs the served
+# TP-split route of the row-packed union form, issue #117's: a chunk of T >= 1024 rows the row split takes (`split_ok`)
+# with the engine's own rows (`Engine._own_rows(T, C)`: nr = T / tp, whole blocks), the fused front with rows_t, the
+# TP all-gather of the row-packed mask, `arena_union_prep_t` and the row-packed union attention at row_tp = tp, on every
+# rank of the TP group with the real collectives, at the deepest chunk (UNION_T_PAD padding rows, the last valid row's
+# pool open) of the largest flat bucket each such T is warmed at (`union_t_cases`; the AgentX profiles: 2048 x 196,608,
+# nr 256, one block per LNC2 program, and 1024 x 262,144, nr 128, a block shared by the two programs). The region is
+# `_t512_union_region` (the engine's prefill DSA call, `dsa.arena_forward` with own_rows and the TP gather), twice: with
+# debug outputs (the front's debug instantiation also writes its scores), checked as `dsa_arena`'s prefill case is
+# (`t512_union_check`: the exact top-512 of its own scores on the rank's first and last valid own rows, their scores, y
+# on the first and last valid row of every block and the latent writes against the CPU fp32 reference over the
+# device's selection; max(y rel, 2 x scores rel, latent rel), inf on a non-exact selection or a non-finite row), and in
+# the served instantiation (no debug outputs: the NKI kernels the warm-up's steps run), whose y on the same rows meets
+# the same bound against that reference (bitwise vs the debug run reported). Value: the worse of the two, <= TOL.
+# Exit codes 108-110 (93-107 stay free for the latency layout's); its own watchdog (TIMEOUT_S): two single-layer NEFFs
+# per case (not the warm-up's: its regions are `_t512_union_region` on a one-stripe + C arena, warm-up's
+# `dsa_attn_mhc2` on the engine's).
+UNION_T_TESTS = ("dsa_union_t",)
+UNION_T_CODE_BASE = 108  # 108-110
+UNION_T_PAD = 14  # padding rows of the case's chunk (n_valid = T - 14: the last valid row's pool open, 2 keys)
 ALL_TESTS = TESTS + KDA_TESTS + DSA_FRONT_TESTS + MHC_NORM_TESTS + MOE_PREFILL_TESTS + DSA_PREFILL_TESTS  # every
 #   device test before warm-up, in run order, but PAIR_TESTS (device only: `device_cases` appends them last)
 DSA_FRONT_CASES = {  # case -> (rows B, kind): see `dsa_front_inputs`
@@ -401,6 +447,8 @@ TEST_TOL.update({t: 0.0 for t in DET_TESTS + PIPE_DET_TESTS + SPEC_DET_TESTS + R
 #   be 0
 TEST_TOL.update({t: 1.0 for t in DSA_FRONT_TESTS + PAIR_TESTS})  # round 14: score max(y rel / 1.5e-3), inf on any exact check
 #   (round 17's mhc_norm_vs_torch passes at rel err <= TOL against the fp32 reference, inf on any exact check)
+TEST_TIMEOUT_SCALE = {"dsa_t512_union": 2.0}  # integration plan 7: a test's watchdog in TIMEOUT_S when not 1 (see the
+#   module docstring: >= 2 x its cold compile time)
 INJECT_ENV = "GLM_SELFTEST_INJECT"  # TEST-ONLY (honored with the CPU stub engine only): "<test>:<kind>"
 
 
@@ -410,6 +458,10 @@ def tol_of(test: str) -> float:
 
 
 def exit_code(test: str, kind: str) -> int:
+    if test in T512_TESTS:
+        return T512_CODE_BASE + len(KINDS) * T512_TESTS.index(test) + KINDS.index(kind)
+    if test in UNION_T_TESTS:
+        return UNION_T_CODE_BASE + len(KINDS) * UNION_T_TESTS.index(test) + KINDS.index(kind)
     if test in REUSE_TESTS:
         return REUSE_CODE_BASE + len(KINDS) * REUSE_TESTS.index(test) + KINDS.index(kind)
     if test in ARENA_TESTS:
@@ -475,6 +527,12 @@ def describe(code: int) -> str | None:
     k = code - REUSE_CODE_BASE
     if 0 <= k < len(REUSE_TESTS) * len(KINDS):
         return f"selftest {REUSE_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - T512_CODE_BASE
+    if 0 <= k < len(T512_TESTS) * len(KINDS):
+        return f"selftest {T512_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - UNION_T_CODE_BASE
+    if 0 <= k < len(UNION_T_TESTS) * len(KINDS):
+        return f"selftest {UNION_T_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
     return None
 
 
@@ -551,7 +609,7 @@ def run(cases: list[Case], log, progress=None, timeout_s: float = TIMEOUT_S, exi
         for case in cases:
             if case.test != cur:
                 cur = case.test
-                dog.arm(cur, timeout_s)
+                dog.arm(cur, timeout_s * TEST_TIMEOUT_SCALE.get(cur, 1.0))
             if release is not None:
                 release()
             t0 = time.monotonic()
@@ -2412,6 +2470,21 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                                       lambda C_f=C_f: cp_decode_fuse_case_run(
                                           cpw, eng.tp_rank, wd_attn, compile_fn, dev, log, E._tp_gather, E._tp_rs,
                                           C_f, lvl_f)))
+            # glm-agentx-uc-c32 plan 1: the T 512 whole-block layout of the row-packed union form vs the row split
+            if E._GROUPS.get("tp") is not None and getattr(eng, "tp", 1) == cpw and _dsa.block_dup_ok(512, cpw):
+                for C in T512_UNION_CASES:
+                    if C in eng.ecfg.context_buckets and _dsa.union_t_on(C):
+                        cases.append(Case(f"dsa_t512_union_c{C}", "dsa_t512_union",
+                                          lambda C=C: t512_union_case_run(
+                                              C, cpw, eng.tp_rank, wd_attn, w_attn, compile_fn, dev, log,
+                                              E._tp_gather, E._tp_rs, *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
+            # integration plan 7: the TP-split row-packed union route of the served T >= 1024 chunks (UNION_T_TESTS)
+            if E._GROUPS.get("tp") is not None and getattr(eng, "tp", 1) == cpw:
+                for name, (T_u, C_u) in union_t_cases(eng.ecfg, cpw).items():
+                    cases.append(Case(name, "dsa_union_t", lambda T_u=T_u, C_u=C_u: union_t_case_run(
+                        T_u, C_u, cpw, eng.tp_rank, eng._own_rows(T_u, C_u).cpu().tolist(), wd_attn, w_attn,
+                        compile_fn, dev, log, E._tp_gather, E._tp_rs,
+                        *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
     return cases
 
 
@@ -2676,6 +2749,260 @@ def cp_lse_case_run(B: int, compile_fn, dev, log, seed: int) -> float:
     log(f"selftest dsa_cp_lse_b{B} (64-head CP decode kernel with statistics vs fp32): o rel {err_o:.3e}, lse abs "
         f"{err_l:.3e}, keyless rows ok {ok}: {score:.3e} (<= {TOL:g})")
     return score
+
+
+def _t512_union_region(x, w, lat, pk, rik, rig, slots, base, start, n_valid, own_rows, C, ag, rs, rows=None,
+                       own_idx=None):
+    """Plan 1: `dsa.arena_forward` of a 512-row chunk with this TP rank's own rows on the CP-striped arena (the
+    engine's prefill DSA call) -> y [1, 512, 4096] fp32 (this rank's o_proj partial). rows (debug): (y, the own rows'
+    scores at own-row indices `own_idx` (default 0 and nr - 1; the bench) [2, P] fp32, the chunk-order pool mask at
+    `rows` [len(rows), P]), and with own_idx also the pool mask at those own rows [len(own_idx), P] (a runtime gather:
+    the graph is rank-invariant)."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    out = dsa.arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C, own_rows=own_rows,
+                            mask_gather=ag, debug=rows is not None, coll=(ag, rs))
+    if rows is None:
+        return out
+    nr = own_rows.shape[0]
+    oi = [0, nr - 1] if own_idx is None else list(own_idx)
+    sc = out["scores"].reshape(nr, -1)
+    ps = out["poolsel"][0]
+    res = (out["y"], sc[oi], ps[list(rows)].to(x.dtype))
+    if own_idx is None:
+        return res
+    return res + (ps.index_select(0, own_rows[oi].long()).to(x.dtype),)
+
+
+def t512_union_layouts(cp: int, rank: int) -> dict:
+    """Plan 1: this rank's own rows of a 512-row chunk: {"blocks": the whole-block layout (`dsa.block_dup_rows`),
+    "rowsplit": the strided row split (rows rank, rank + cp, ..; the engine's layout without plan 1)}."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    return {"blocks": dsa.block_dup_rows(512, cp, rank), "rowsplit": list(range(rank, 512, cp))}
+
+
+def t512_union_case_inputs(C: int, cp: int, rank: int, seed: int, start: int | None = None,
+                           n_valid: int = T512_UNION_NV, T: int = 512):
+    """Plan 1: (x [1, T, 4096] bf16 (the same on every rank), this rank's stripe {lat, pk} of a CP-striped logical
+    arena of one stripe + C tokens holding garbage (a per-rank seed) and the rings {rik, rig} (the same on every rank),
+    slots, base_r (the request at logical base = one stripe, + the rank), start (default: the bucket's deepest chunk),
+    n_valid). T: the chunk's rows (plan 1: 512; plan 7's dsa_union_t: the served chunk)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    S = dsa.stripe(cp)
+    ntok = (S + C) // cp  # this rank's physical tokens
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(1, T, dsa.HIDDEN, generator=g)
+    x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True))).to(torch.bfloat16)
+    c = {k: torch.randn(5, dsa.RING, dsa.IDX_DIM, generator=g).to(torch.bfloat16) for k in ("rik", "rig")}
+    gr = torch.Generator().manual_seed(seed + 1 + rank)
+    c["lat"] = (torch.randn(ntok, dsa.KV_LORA, generator=gr) * 0.5).to(torch.bfloat16)
+    c["pk"] = torch.randn(ntok // dsa.KPOOL, dsa.IDX_DIM, generator=gr).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    st = C - T if start is None else start
+    assert st % dsa.KPOOL == 0 and st + T <= C, (st, C)
+    return x, c, i32([2]), i32([S + rank]), i32([st]), i32([n_valid])
+
+
+def t512_union_run_layout(f, w, inputs, own, dev):
+    """Plan 1: run a compiled `_t512_union_region` (w: this rank's DSA layer weights on device) once on fresh device
+    copies of the case's caches (the chunk writes them) -> (its outputs on the CPU, this rank's post-write stripe
+    {lat, pk} on the CPU)."""
+    import torch
+
+    x, c, slots, base, start, n_valid = inputs
+    cd = {k: v.to(dev, copy=True) for k, v in c.items()}
+    out = f(x.to(dev), w, cd["lat"], cd["pk"], cd["rik"], cd["rig"], slots.to(dev), base.to(dev), start.to(dev),
+            n_valid.to(dev), torch.tensor(own, dtype=torch.int32).to(dev))
+    out = tuple(o.cpu() for o in out) if isinstance(out, tuple) else out.cpu()
+    post = {k: cd[k].cpu() for k in ("lat", "pk")}
+    del cd
+    return out, post
+
+
+def t512_union_cpu_colls(group, world: int):
+    """Plan 1: (gather, total) over a TP group's gloo process group on CPU tensors: gather(t bf16 [n, even]) -> every
+    rank's t (rank order; sent as int32 pairs: gloo has no 16-bit types), total(t fp32) -> the sum over the ranks."""
+    import torch
+    import torch.distributed as dist
+
+    def gather(t):
+        v = t.contiguous().view(torch.int32)
+        out = [torch.empty_like(v) for _ in range(world)]
+        dist.all_gather(out, v, group=group)
+        return [o.view(t.dtype) for o in out]
+
+    def total(t):
+        dist.all_reduce(t, group=group)
+        return t
+
+    return gather, total
+
+
+def _stripes_logical(stripes, page: int, cp: int):
+    """The ranks' stripes [n, D] (rank order) of a CP-striped arena -> the logical-order arena [cp n, D] (logical page
+    k cp + r = rank r's physical page k)."""
+    import torch
+
+    n, D = stripes[0].shape
+    return torch.stack(stripes).view(cp, n // page, page, D).permute(1, 0, 2, 3).reshape(cp * n, D)
+
+
+def t512_union_check(inputs, w_cpu, out, post, own, own_idx, rows, C: int, cp: int, rank: int, gather, total) -> dict:
+    """Plan 1: one layout's debug outputs out = (y, own scores [2, P], mask at `rows`, mask at the own rows) against
+    the CPU fp32 reference (`arena_case_run`'s checks) over the post-write context: the pooled keys of the request's
+    pools (every rank's stripe), the latents of the tokens the sampled rows attend (and their own positions) from their
+    owner rank (`total` of the owners' rows) -> {exact, finite, y (row -> rel), scores, latent, value}."""
+    import torch
+    import torch.nn.functional as F
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    x, _, _, _, start, n_valid = inputs
+    st, nv = int(start[0]), int(n_valid[0])
+    T, P, S = x.shape[1], C // dsa.KPOOL, dsa.stripe(cp)
+    y, sc, sel_rows, sel_own = (o.float() for o in out)
+    y = y.reshape(T, -1)
+    sel_rows, sel_own = sel_rows > 0, sel_own > 0
+    pk = _stripes_logical(gather(post["pk"]), dsa.PK_PAGE, cp)[S // dsa.KPOOL:S // dsa.KPOOL + P]
+    chk_rows = [t for t in rows if t < nv]
+    sel_of = {t: sel_rows[i] for i, t in enumerate(rows)}
+    own_rows = [own[i] for i in own_idx]
+    sel_of.update({t: sel_own[i] for i, t in enumerate(own_rows)})
+    pos_of = {t: st + t for t in sel_of}
+    toks = {t: dsa.token_mask(sel_of[t].view(1, 1, P), torch.tensor([[pos_of[t]]], dtype=torch.int32),
+                              C)[0, 0].nonzero().flatten() for t in chk_rows}
+    need = torch.unique(torch.cat(list(toks.values()) + [torch.tensor([st + t for t in chk_rows])]))
+    lg = need + S  # logical arena tokens: page p on rank p % cp at physical page p // cp
+    page = lg // dsa.ARENA_PAGE
+    mine = page % cp == rank
+    phys = (page // cp) * dsa.ARENA_PAGE + lg % dsa.ARENA_PAGE
+    buf = torch.zeros(len(need), dsa.KV_LORA)
+    buf[mine] = post["lat"][phys[mine]].float()
+    lat = total(buf)  # every row from exactly one owner (exact)
+    at = {int(v): i for i, v in enumerate(need.tolist())}
+    wo = w_cpu["o"]
+    wo = dsa.dequant(wo.w, wo.s, torch.float32) if isinstance(wo, dsa.Fp8W) else wo.float()
+    yr, sr, lr, exact = {}, {}, {}, True
+    for t in sorted(set(chk_rows) | set(own_rows)):
+        q, latent, q_idx, _, _, wts = dsa.project(x[0, t].view(1, -1), w_cpu)
+        if t in own_rows:  # the selection: the exact top-512 of the device's own scores; the scores vs fp32
+            j = own_rows.index(t)
+            pt = torch.tensor([[pos_of[t]]], dtype=torch.int32)
+            exact &= bool(torch.equal(dsa.select_pools(sc[j].view(1, 1, P), pt, tie="lift")[0, 0], sel_of[t]))
+            nvis = min((pos_of[t] + 1) // dsa.KPOOL, P)
+            s_ref = (F.relu(torch.matmul(q_idx.to(torch.bfloat16).float(), pk[:nvis].float().t())
+                            * (dsa.IDX_DIM ** -0.5)) * wts[..., None]).sum(1)[0]
+            sr[t] = _rel(sc[j][:nvis], s_ref)
+        if t in chk_rows:  # y over the device's selection; the row's latent write
+            lsel = lat[[at[int(v)] for v in toks[t].tolist()]]
+            q_lat = torch.einsum("hd,hdr->hr", q[0].float(), w_cpu["w_uk"].float()) * dsa.SCALE
+            o = torch.einsum("hr,hvr->hv", torch.softmax(q_lat @ lsel.t(), -1) @ lsel, w_cpu["w_uv"].float())
+            yr[t] = _rel(y[t], F.linear(o.reshape(1, -1), wo)[0])
+            lr[t] = _rel(lat[at[st + t]], latent[0].float())
+    finite = bool(torch.isfinite(y[:nv]).all() and torch.isfinite(sc).all())
+    err = max(max(yr.values()), max(sr.values()) * 2.0, max(lr.values()))  # as `arena_case_run`
+    return dict(exact=exact, finite=finite, y=yr, scores=max(sr.values()), latent=max(lr.values()),
+                value=err if exact and finite else float("inf"))
+
+
+def t512_union_case_run(C: int, cp: int, rank: int, w, w_cpu, compile_fn, dev, log, ag, rs, gather, total,
+                        seed: int = 35000) -> float:
+    """Plan 1: the T 512 whole-block layout and the strided row split it replaces at bucket C on this TP rank (every
+    rank of the TP group runs it: collectives), each against the fp32 reference (`t512_union_check`) -> the worse
+    layout's value (<= TOL passes; inf on a non-exact selection or a non-finite row); new vs old reported. w: this
+    rank's DSA layer weights on device, w_cpu its CPU shard; gather / total: `t512_union_cpu_colls`."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    T, nv = 512, T512_UNION_NV
+    inputs = t512_union_case_inputs(C, cp, rank, seed + C)
+    seg = "segmented" if C > dsa.CP_SEG_FROM_TOKENS else "flat"
+    ys, res = {}, {}
+    for name, own in t512_union_layouts(cp, rank).items():
+        oi = T512_UNION_OWN_IDX[name]
+        f = compile_fn(functools.partial(_t512_union_region, C=C, ag=ag, rs=rs, rows=T512_UNION_ROWS, own_idx=oi))
+        out, post = t512_union_run_layout(f, w, inputs, own, dev)
+        r = res[name] = t512_union_check(inputs, w_cpu, out, post, own, oi, T512_UNION_ROWS, C, cp, rank, gather,
+                                         total)
+        ys[name] = out[0].float().view(T, -1)
+        log(f"selftest dsa_t512_union_c{C} {name} ({seg}, start {int(inputs[4])}, {nv} valid rows, rank {rank}): "
+            f"selection exact on its own scores {r['exact']}, finite {r['finite']}, y rel max "
+            f"{max(r['y'].values()):.3e}, scores rel max {r['scores']:.3e}, latent write rel max {r['latent']:.3e}: "
+            f"{r['value']:.3e} (<= {TOL:g})")
+        if not r["value"] <= TOL:
+            log(f"selftest dsa_t512_union_c{C} {name} FAIL rank {rank}: y rel per row {r['y']}")
+    y_n, y_o = ys["blocks"], ys["rowsplit"]
+    errs = [_rel(y_n[t], y_o[t]) for t in range(nv)]
+    log(f"selftest dsa_t512_union_c{C} new vs old (reported, not gated) rank {rank}: y bitwise "
+        f"{bool(torch.equal(y_n[:nv], y_o[:nv]))}, rows differing {sum(e > 0 for e in errs)} of {nv}, max row rel "
+        f"{max(errs):.3e}")
+    return max(r["value"] for r in res.values())
+
+
+def union_t_cases(ecfg, tp: int) -> dict:
+    """Integration plan 7: dsa_union_t's cases {name: (T, C)}: for every prefill chunk T >= 1024 warmed on this engine
+    (`settings.warm_shapes`) that the TP row split takes (`dsa.split_ok(T, tp)`), the largest flat bucket C it is warmed
+    at (C <= CP_SEG_FROM_TOKENS) whose prefill takes the row-packed union form (`dsa.union_t_on(C)`); none without a
+    CP-striped arena at tp (arena_cp == tp > 1)."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    from . import settings as _S
+
+    if not getattr(ecfg, "arena_tokens", 0) or tp <= 1 or int(getattr(ecfg, "arena_cp", 1) or 1) != tp:
+        return {}
+    best = {}
+    for kind, T, C, *_ in _S.warm_shapes(ecfg):
+        if (kind == "prefill" and T >= 1024 and dsa.split_ok(T, tp) and dsa.union_t_on(C)
+                and C <= dsa.CP_SEG_FROM_TOKENS and C > best.get(T, 0)):
+            best[T] = C
+    return {f"dsa_union_t_t{T}_c{C}": (T, C) for T, C in sorted(best.items(), reverse=True)}
+
+
+def union_t_case_rows(T: int, own: list[int]) -> tuple[tuple[int, ...], tuple[int, int]]:
+    """Integration plan 7: (the chunk rows whose y is checked: the first and last valid row of each 128-row block, the
+    own-row indices of the exact-selection / scores check: the rank's first own row and its last valid one) at n_valid
+    T - UNION_T_PAD."""
+    nv = T - UNION_T_PAD
+    rows = sorted({t for b in range(T // 128) for t in (128 * b, min(128 * b + 127, nv - 1)) if t < nv})
+    return tuple(rows), (0, max(i for i, t in enumerate(own) if t < nv))
+
+
+def union_t_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cpu, compile_fn, dev, log, ag, rs,
+                     gather, total, seed: int = 36000) -> float:
+    """Integration plan 7: one dsa_union_t case (see UNION_T_TESTS) on this TP rank (every rank of the TP group runs it:
+    collectives). own: this rank's rows of the chunk as the engine gives them (`Engine._own_rows(T, C)`). The debug
+    region against the fp32 reference (`t512_union_check`), then the served region's y against the same reference ->
+    the worse value (<= TOL passes; inf on a non-exact selection or a non-finite row)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    nv = T - UNION_T_PAD
+    assert dsa.split_ok(T, cp) and len(own) == T // cp and dsa.union_t_on(C) and C <= dsa.CP_SEG_FROM_TOKENS, (T, C)
+    rows, oi = union_t_case_rows(T, own)
+    inputs = t512_union_case_inputs(C, cp, rank, seed + C + T, n_valid=nv, T=T)
+    name = f"dsa_union_t_t{T}_c{C}"
+    reg = functools.partial(_t512_union_region, C=C, ag=ag, rs=rs)
+    out, post = t512_union_run_layout(compile_fn(functools.partial(reg, rows=rows, own_idx=oi)), w, inputs, own, dev)
+    r = t512_union_check(inputs, w_cpu, out, post, own, oi, rows, C, cp, rank, gather, total)
+    y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)  # the served instantiation (no debug)
+    y_s = y_s.float().view(T, -1)
+    rs_ = t512_union_check(inputs, w_cpu, (y_s,) + tuple(out[1:]), post_s, own, oi, rows, C, cp, rank, gather, total)
+    bitwise = bool(torch.equal(y_s[:nv], out[0].float().view(T, -1)[:nv]))
+    log(f"selftest {name} (nr {len(own)}, start {int(inputs[4])}, {nv} valid rows, rank {rank}): debug: selection "
+        f"exact on its own scores {r['exact']}, finite {r['finite']}, y rel max {max(r['y'].values()):.3e}, scores rel "
+        f"max {r['scores']:.3e}, latent write rel max {r['latent']:.3e}: {r['value']:.3e}; served: y rel max "
+        f"{max(rs_['y'].values()):.3e}, finite {rs_['finite']}, bitwise the debug run's y {bitwise}: {rs_['value']:.3e} "
+        f"(<= {TOL:g})")
+    value = max(r["value"], rs_["value"])
+    if not value <= TOL:
+        log(f"selftest {name} FAIL rank {rank}: debug y rel per row {r['y']}; served y rel per row {rs_['y']}")
+    return value
 
 
 def _arena_region(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C, n=1):

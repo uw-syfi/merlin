@@ -1140,11 +1140,13 @@ GpSimd 0.71; W1 VectorE 44.60 (-5.1), ScalarE 16.92 (+9.6: ~1.2 us per [128, 512
 ~26 us per item) and that chain, not VectorE, then paces the item: no gain. With W1 the item is near the DMA / stream
 floor (DMA active ~45 us per item): the next lever is the stream or the loop, not the evacuation.
 
-## Issue 17 items 1-2: the 2048 < M <= 8192 prefill kernel (opt-in) and the routing map's ceiling
+## Issue 17 items 1-2: the 2048 < M <= 8192 prefill kernel (not served) and the routing map's ceiling
 
-**Item 1: `GLM_MOE_PREFILL_SMALL_M=1` (opt-in, default off: main's dispatch).**
-- When set to `1`, `2048 < M <= 8192` uses `fp8_prefill_ipr` on fp32 partials and its bf16 twin `fp8_prefill_iprbh` on bf16 partials (as `M > 8192` already does). That is not bitwise main: it rounds once per expert touch rather than one cast at the end. Rel vs fp32 is 1.8e-3 on crit routing and 3.0e-3 on random routing, the same numerics as M 16384.
-- `M <= 2048` keeps `ipz` either way (`PREFILL_SMALL_M_MIN`).
+**Item 1: ipr / iprbh at 2048 < M <= 8192 (the `GLM_MOE_PREFILL_SMALL_M=1` opt-in, deleted in integration plan 7).**
+The served dispatch keeps `fp8_prefill_ipz` at every `M <= 8192` (`PREFILL_BY_M`); the measurements below are the
+record of the form, which never ran by default.
+- The form: `2048 < M <= 8192` uses `fp8_prefill_ipr` on fp32 partials and its bf16 twin `fp8_prefill_iprbh` on bf16 partials (as `M > 8192` already does). That is not bitwise main: it rounds once per expert touch rather than one cast at the end. Rel vs fp32 is 1.8e-3 on crit routing and 3.0e-3 on random routing, the same numerics as M 16384.
+- `M <= 2048` kept `ipz` either way.
 
 Device measurements:
 - Setup: trn2.3xlarge, one LNC2 core, standalone NKI -> NEFF -> nrt.
@@ -1172,7 +1174,7 @@ Device measurements:
 - ipr / iprbh run the row loops two tiles at a time (`pair="pad"`, `peel2`), and an odd remainder's second tile runs on the slot's sentinel, so a one-tile slot costs two.
 - The break-even is between 10 and 15 critical-rank tiles: iprbh +7.9 % at 10, -4.8 % at 15, -13 % to -15 % at 27-46. ipr breaks even near 15 and wins from about 20.
 - `hkeep` needs the two-tile body (`kernel_assert`: "hkeep runs the two-tile body only"), so there is no unpadded hkeep variant (pair=True + hkeep).
-- The kernel is fixed per graph (static in M), so the flag picks by M. M <= 2048 always runs ipz.
+- The kernel is fixed per graph (static in M), so the form picked by M. M <= 2048 always runs ipz.
 
 **Which deployments gain.** A MoE layer waits for its critical rank. AGENTX_UC prefills in 2048-row chunks per DP group, i.e. M 8192 gathered rows; past 196,608 tokens of context the chunk is 1024 rows (M 4096).
 - AGENTX_UC_C32 coalesces >= 3 DP groups per prefill step, so its critical rank sees about 22-27 tiles: iprbh -9.7 % to -13 % (-17 % to -19 % with the cast).
@@ -1187,9 +1189,10 @@ Device measurements:
 | AGENTX_UC_C1 / c1-long | kernel only (10 tiles, r 1.079) | 1.042 | -1.3 % | +1.7 % |
 | AGENTX_UC_C1 / c1-long | + cast | 0.985 | +0.5 % | -0.6 % |
 
-**Recommendation:** `GLM_MOE_PREFILL_SMALL_M=1` for AGENTX_UC_C32. Leave it off for AGENTX_UC_C1 until a step-time A/B settles the cast.
-
-**Not verified on this host** (no torch_xla, checkpoint, or real routing dumps): the self-test on real shards with the flag, real per-layer routing, and step times.
+**Outcome:** the opt-in (recommended for AGENTX_UC_C32 only) was deleted in integration plan 7 with the other opt-in
+flags; no full-stack step-time A/B was run. Re-adding the form for AGENTX_UC_C32 needs that A/B, the self-test on real
+shards and real per-layer routing (none verified on this host: no torch_xla, checkpoint or routing dumps). See
+`docs/KNOWN_DEAD_ENDS.md` "Prefill MoE".
 
 **Item 2: `moe_prefill_map_nki.prefill_map`, ruled out as low value (not changed).**
 - j81 NTFF at M 16384: 160-170 us per layer, of which `nonzero_with_count` is 84 us, the token-major HBM bounce 19 us and the back half 24 us. That is 7.1 ms per prefill step over 42 layers, about 1.1 % of the step's prefill MoE time.
