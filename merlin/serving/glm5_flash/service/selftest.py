@@ -188,11 +188,12 @@ Tests (each once per rank; rel err vs the CPU fp32 torch reference <= TOL = 2e-2
                     plain-Python table mapping: aff, tok and trips bit for bit (value 0, inf on any difference; a shard
                     without the prefill copy slot or an M the kernel does not take: 0, logged as not applicable).
   dsa_prefill       (plan 6, appended after moe_prefill_m16384; DSA_PREFILL_TESTS) the production DSA prefill path ON
-                    DEVICE: `dsa_forward` at the served chunk T 4096 (attn "auto": the NKI prefill attention
+                    DEVICE: `dsa_forward` at the served chunk T (attn "auto": the NKI prefill attention
                     `dsa_prefill_nki.dsa_prefill_attn` over cache[slot, :C] with the exact selection as a bias, the
                     largest shapes the engine runs) on layer 3, this rank's shard, random host caches: cases
-                    dsa_prefill_c8192 (start 4096, C 8192 < cmax: the kernel's key-tile skipping) and
-                    dsa_prefill_c9216_pad (start 8192, C = cmax, 1000 valid rows + padded rows past C: no skipping).
+                    (`dsa_prefill_cases`) dsa_prefill_c8192 (the last full chunk: start 0 at T 8192, 4096 at T 4096;
+                    C 8192 < cmax: the kernel's key-tile skipping) and dsa_prefill_c9216_pad (start 8192, C = cmax,
+                    1000 valid rows + padded rows past C: no skipping).
                     The device's pool selection must be the exact top-512 rule on its own scores (inf otherwise), y
                     finite on every row; the value is the max rel err of the scores and y against the CPU fp32
                     reference (the retained dense masked attention, `dsa.mla_attention`, over the device's
@@ -330,11 +331,13 @@ PIPE_DET_TESTS = ("determinism_pipeline",)
 PIPE_DET_CODE_BASE = DSA_PREFILL_CODE_BASE + len(DSA_PREFILL_TESTS) * len(KINDS)  # 72
 PIPE_DET_ROWS = 8  # decode rows (slots 1..8 of every group) of its first two steps; the last row ends after step 2
 PIPE_DET_STEPS = 4
-DSA_PREFILL_T = 8192  # the served prefill chunk (settings.CHUNK; i15 plan 41: 8192, was 4096)
-# i15 plan 41: c8192 is the served first chunk (start 0, T 8192, C 8192; was start 4096 at T 4096), c9216_pad a second
-# chunk at start 8192 (C = cmax)
+# The DSA prefill cases run the served chunk T (the profile's largest prefill bucket, `dsa_prefill_cases`): its last
+# full chunk at that chunk's context bucket and, when cmax is not a multiple of T, the tail chunk at C = cmax with
+# DSA_PREFILL_PAD_ROWS valid rows. T 8192 (settings.CHUNK, i15 plan 41): c8192 at start 0 and c9216_pad at start 8192
+# (DSA_PREFILL_CASES, also the CPU stub's names); T 4096 (the latency layout): c8192 at start 4096, c9216_pad at 8192
+DSA_PREFILL_PAD_ROWS = 1000
 DSA_PREFILL_CASES = {"dsa_prefill_c8192": (8192, 0, 8192), "dsa_prefill_c9216_pad": (9216, 8192, 1000)}  # case ->
-#   (C, start, n_valid); the second only when C == cmax (the engine's largest bucket), else at C = cmax all the same
+#   (C, start, n_valid) at T 8192, cmax 9216
 DSA_PREFILL_ROWS = 48  # sampled valid rows of the fp32 reference (+ the first and the last valid row)
 # gpu-mtp plan 4 stage 3: the KDA pair kernel of the MTP k = 1 verify (`kda.kda_decode_in_place_pair`) on device
 # against two sequential served in-place steps on copies of the same pools (layer 4, this rank's shard, B 16 / 32):
@@ -419,6 +422,25 @@ INJECT_ENV = "GLM_SELFTEST_INJECT"  # TEST-ONLY (honored with the CPU stub engin
 def tol_of(test: str) -> float:
     """The largest passing value of a test's cases (TOL = 2e-2 rel err; kda_vs_torch: score 1)."""
     return TEST_TOL.get(test, TOL)
+
+
+def dsa_prefill_cases(ecfg) -> dict:
+    """The DSA prefill cases {name: (C, start, n_valid)} of the served chunk T = max(ecfg.prefill_buckets): the last
+    full chunk (start (cmax // T - 1) T, T valid rows) at its step's context bucket, and when cmax is not a multiple
+    of T the tail chunk (start (cmax // T) T, min(DSA_PREFILL_PAD_ROWS, cmax - start) valid rows) at its bucket (cmax),
+    the padded rows past C. The buckets are `ecfg.prefill_shape`'s, the shapes the scheduler launches."""
+    T, cmax = max(ecfg.prefill_buckets), ecfg.cmax
+    out, full = {}, cmax // T
+    if full:
+        start = (full - 1) * T
+        C = ecfg.prefill_shape([(start, T)])[1]
+        out[f"dsa_prefill_c{C}"] = (C, start, T)
+    if cmax % T:
+        start = full * T
+        nv = min(DSA_PREFILL_PAD_ROWS, cmax - start)
+        C = ecfg.prefill_shape([(start, nv)])[1]
+        out[f"dsa_prefill_c{C}_pad"] = (C, start, nv)
+    return out
 
 
 def exit_code(test: str, kind: str) -> int:
@@ -1820,9 +1842,11 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
         return fn
 
     arena = int(getattr(eng.ecfg, "arena_tokens", 0) or 0)  # AgentX stage 0: the retained per-slot DSA cases skipped
-    # the M 32768 prefill MoE and the T 8192 DSA prefill cases: only when the profile serves the 8192-row chunk (the
-    # latency layout's profiles prefill 4096-row chunks: M 16384, which moe_prefill_m16384 covers)
-    big = max(eng.ecfg.prefill_buckets) >= DSA_PREFILL_T
+    # the prefill cases come from the served prefill step: the DSA prefill at the served chunk T (`dsa_prefill_cases`),
+    # the M 32768 prefill MoE cases only when the step's FFN gathers more than one mapping piece (dp x T > 16384: the
+    # 8192-row chunk; the latency layout's 4 x 4096 = 16384 is moe_prefill_m16384's M)
+    T_pf = max(eng.ecfg.prefill_buckets)
+    big = eng.ecfg.dp * T_pf > moe.PREFILL_MAX_M
     if not arena:
         cases.append(Case("dsa_b8", "dsa_b8", dsa_case(8, 7)))
         cases.append(Case("dsa_b8_edge", "dsa_b8", dsa_case(8, 7, edge=True)))
@@ -2289,7 +2313,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
             cases.append(Case(MOE_PREFILL_PAD_CASE, test, moe_prefill_pad_case(test)))
             cases.append(Case(MOE_PREFILL_BF16_CASE, test, moe_prefill_bf16_case(test)))  # i15 plan 30
             cases.append(Case(MOE_PREFILL_MAP_CASE, test, moe_prefill_map_case(test)))  # i15 plan 36
-            if not arena and big:  # AgentX stage 0: 2048-row chunks (M 8192), l64: 4096 (M 16384): no M 32768 case
+            if not arena and big:  # AgentX stage 0 (M 8192) and the latency layout (M 16384): no M 32768 case
                 for routing, cname in zip(MOE_PREFILL_ROUTINGS, MOE_PREFILL_M32_CASES):  # i15 plan 41
                     cases.append(Case(cname, test, moe_prefill_m32_case(routing)))
                 cases.append(Case(MOE_PREFILL_M32_CASES[2], test, moe_prefill_m32_map_case))
@@ -2302,7 +2326,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
             from merlin.serving.glm5_flash.neuron.ops import dsa as D
 
             Cc = min(C, cmax)
-            T = DSA_PREFILL_T
+            T = T_pf  # the served chunk
             x, c, slots, st, n_valid = dsa_prefill_inputs(T, S, cmax, start, nv, 18000 + Cc)
             cd = {k: v.to(dev) for k, v in c.items()}
             # plan 17: in a TP group (the inputs are the same on every rank of it) the engine's split front: this
@@ -2325,7 +2349,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
 
         return fn
 
-    for name, (C, start, nv) in DSA_PREFILL_CASES.items() if not arena and big else ():
+    for name, (C, start, nv) in (dsa_prefill_cases(eng.ecfg) if not arena else {}).items():
         cases.append(Case(name, "dsa_prefill", dsa_prefill_case(name, C, start, nv)))
 
     # gpu-mtp plan 4: the KDA pair kernel (MTP k = 1 verify) vs two sequential served in-place steps (PAIR_TESTS);
