@@ -218,6 +218,12 @@ class _Builder:
         self.imp = ecfg.impls
         self.st: list[Stage] = []
         self.mix_fn = hc_ops.IMPLS["hc_mix"][self.imp["hc_mix"]]
+        # hc_mix "nki_fused": every HC combine is fused into the HC mix that consumes its streams (hc_nki
+        # combine+mix kernel): attn combine + mlp mix inside a layer, and a layer's mlp combine + the next layer's
+        # attn mix when no PLE block sits between them. `pending` holds a deferred mlp combine
+        # (streams, block out, inj, out name, layer, part, seg) until its consumer is known.
+        self.fuse = self.imp["hc_mix"] == "nki_fused"
+        self.pending = None
         # "prefill"-like phases have one chunk per group; "decode"-like have rows = B*L
         self.pre = phase in ("prefill", "mtp_prefill")
         # tp_collective "reduce_scatter_all_gather" (sequence parallel, split DP only): the HC streams are token-
@@ -362,6 +368,18 @@ class _Builder:
         self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [f"{L}.s_ple"], i, "ple")
         return f"{L}.s_ple"
 
+    # ---- deferred HC combine (hc_mix "nki_fused")
+    def flush(self):
+        """Emit the pending mlp combine as a plain torch stage (its consumer is not an HC mix)."""
+        if self.pending is None:
+            return
+        src, yb, inj, out, layer, part, seg = self.pending
+        self.pending = None
+        HC = self.cfg.hc_count
+        self.add(f"{out}.combine", "hc_combine",
+                 lambda env: env.__setitem__(out, hc_ops.hc_combine_torch(env[src], env[yb], env[inj], HC)),
+                 [src, yb, inj], [out], layer, part, seg)
+
     # ---- one decoder layer (GDN or QSA mixer + MoE), with HC mixes / combines
     def layer(self, i, lw, prev):
         cfg, imp, ecfg, phase = self.cfg, self.imp, self.ecfg, self.phase
@@ -369,15 +387,28 @@ class _Builder:
         L = f"L{i}"
         mix_fn, Lt = self.mix_fn, self.L
         if "ple" in lw:
+            self.flush()
             prev = self.ple(i, L, prev)
 
         axn = f"{L}.axs" if self.rsag else f"{L}.ax"
 
-        def attn_mix(env, L=L, src=prev):
-            x, inj = hc_ops.call_mix(mix_fn, env[src], env[f"w.{L}.attn_hc"], eps, HC)
-            env[axn], env[f"{L}.ainj"] = x, inj
+        if self.pending is not None:  # previous layer's mlp combine + this attn mix in one kernel
+            psrc, pyb, pinj, pout, _, _, _ = self.pending
+            self.pending = None
+            assert pout == prev, (pout, prev)
 
-        self.add(f"{L}.attn_mix", "hc_mix", attn_mix, [prev, f"w.{L}.attn_hc"], [axn, f"{L}.ainj"], i, "attn")
+            def attn_cmix(env, L=L):
+                env[pout], env[axn], env[f"{L}.ainj"] = hc_ops.hc_combine_mix_nki(
+                    env[psrc], env[pyb], env[pinj], env[f"w.{L}.attn_hc"], eps, HC)
+
+            self.add(f"{L}.attn_mix", "hc_combine_mix", attn_cmix, [psrc, pyb, pinj, f"w.{L}.attn_hc"],
+                     [pout, axn, f"{L}.ainj"], i, "attn")
+        else:
+            def attn_mix(env, L=L, src=prev):
+                x, inj = hc_ops.call_mix(mix_fn, env[src], env[f"w.{L}.attn_hc"], eps, HC)
+                env[axn], env[f"{L}.ainj"] = x, inj
+
+            self.add(f"{L}.attn_mix", "hc_mix", attn_mix, [prev, f"w.{L}.attn_hc"], [axn, f"{L}.ainj"], i, "attn")
         if self.rsag:
             self.add(f"{L}.attn.ag", "all_gather",
                      lambda env, L=L: env.__setitem__(f"{L}.ax", self.tp_full(env, env[f"{L}.axs"])),
@@ -448,17 +479,25 @@ class _Builder:
         self.add(f"{L}.attn.ar", "all_reduce",
                  lambda env, L=L: env.__setitem__(f"{L}.ay", self.tp_reduce(env, env[f"{L}.ay_part"])),
                  [f"{L}.ay_part"] + self.spr, [f"{L}.ay"], i, "attn", seg)
-        self.add(f"{L}.attn_combine", "hc_combine",
-                 lambda env, L=L, src=prev: env.__setitem__(
-                     f"{L}.s_attn", hc_ops.hc_combine_torch(env[src], env[f"{L}.ay"], env[f"{L}.ainj"], HC)),
-                 [prev, f"{L}.ay", f"{L}.ainj"], [f"{L}.s_attn"], i, "attn", seg)
+        if self.fuse:  # attn combine + mlp mix in one kernel
+            def mlp_cmix(env, L=L, src=prev):
+                env[f"{L}.s_attn"], env[f"{L}.mx"], env[f"{L}.minj"] = hc_ops.hc_combine_mix_nki(
+                    env[src], env[f"{L}.ay"], env[f"{L}.ainj"], env[f"w.{L}.mlp_hc"], eps, HC)
 
-        def mlp_mix(env, L=L):
-            x, inj = hc_ops.call_mix(mix_fn, env[f"{L}.s_attn"], env[f"w.{L}.mlp_hc"], eps, HC)
-            env[f"{L}.mx"], env[f"{L}.minj"] = x, inj
+            self.add(f"{L}.mlp_mix", "hc_combine_mix", mlp_cmix, [prev, f"{L}.ay", f"{L}.ainj", f"w.{L}.mlp_hc"],
+                     [f"{L}.s_attn", f"{L}.mx", f"{L}.minj"], i, "mlp", seg)
+        else:
+            self.add(f"{L}.attn_combine", "hc_combine",
+                     lambda env, L=L, src=prev: env.__setitem__(
+                         f"{L}.s_attn", hc_ops.hc_combine_torch(env[src], env[f"{L}.ay"], env[f"{L}.ainj"], HC)),
+                     [prev, f"{L}.ay", f"{L}.ainj"], [f"{L}.s_attn"], i, "attn", seg)
 
-        self.add(f"{L}.mlp_mix", "hc_mix", mlp_mix, [f"{L}.s_attn", f"w.{L}.mlp_hc"], [f"{L}.mx", f"{L}.minj"], i,
-                 "mlp", seg)
+            def mlp_mix(env, L=L):
+                x, inj = hc_ops.call_mix(mix_fn, env[f"{L}.s_attn"], env[f"w.{L}.mlp_hc"], eps, HC)
+                env[f"{L}.mx"], env[f"{L}.minj"] = x, inj
+
+            self.add(f"{L}.mlp_mix", "hc_mix", mlp_mix, [f"{L}.s_attn", f"w.{L}.mlp_hc"], [f"{L}.mx", f"{L}.minj"],
+                     i, "mlp", seg)
 
         if self.lay.split and getattr(ecfg, "moe_dispatch", "all_gather") == "all_to_all":
             self.moe_a2a(L, i, seg)
@@ -476,6 +515,9 @@ class _Builder:
 
             self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", reads, i, "mlp", seg,
                              x_slice=self.rsag)
+        if self.fuse:  # deferred: fused into the next layer's attn mix, else flushed as a torch stage
+            self.pending = (f"{L}.s_attn", f"{L}.my", f"{L}.minj", f"{L}.out", i, "mlp", seg)
+            return f"{L}.out"
         self.add(f"{L}.mlp_combine", "hc_combine",
                  lambda env, L=L: env.__setitem__(
                      f"{L}.out", hc_ops.hc_combine_torch(env[f"{L}.s_attn"], env[f"{L}.my"], env[f"{L}.minj"], HC)),
@@ -550,6 +592,7 @@ class _Builder:
 
     # ---- final mixer + lm_head (vocab parallel) + greedy argmax (+ world gather of the ids under split DP)
     def head(self, src, hc_w, layer="final", out="next_ids", last_row=True):
+        self.flush()
         cfg, imp = self.cfg, self.imp
         HC, eps = cfg.hc_count, cfg.rms_norm_eps
         mix_fn = self.mix_fn

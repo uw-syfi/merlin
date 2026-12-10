@@ -94,10 +94,14 @@ def _dev(w: dict, device, float_dtype=BF16) -> dict:
     return out
 
 
-def _hc(w: dict, keep_cat: bool, device) -> dict:
+def _hc(w: dict, keep_cat, device) -> dict:
+    """keep_cat: the hc_mix impl name (or a bool: keep the torch_cat stacked weight)."""
     d = hc_ops.shard_hc_weights(w)
-    if not keep_cat:
+    if keep_cat not in (True, "torch_cat"):
         d["down_inject"] = None  # only hc_mix=torch_cat reads it; saves ~6.6 MB per module
+    if keep_cat in ("nki", "nki_fused"):  # kernel layouts only (the plain GEMM weights would double the 13 MB per module)
+        d = {k: v for k, v in hc_ops.prep_nki(d, hc_ops.nki_lnc()).items()
+             if k not in ("down", "up", "inject", "down_inject")}
     return _dev(d, device)
 
 
@@ -149,7 +153,7 @@ def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
     EL = 512 // ecfg.ep
     e0 = (rank // (ecfg.world // ecfg.ep)) * EL
     ck.expert_rows = list(range(e0, e0 + EL))
-    keep_cat = ecfg.impls.get("hc_mix") == "torch_cat"
+    keep_cat = ecfg.impls.get("hc_mix")  # hc weight layout follows the hc_mix impl (_hc)
     P = TEXT_PREFIX
     t0 = time.time()
     tp, t = ecfg.tp, rank % ecfg.tp
