@@ -15,6 +15,8 @@
 
 ![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
 
+*Amazon Ergo tokens per dollar vs. interactivity: AgentX at P90 interactivity, C1 and C32; the 8x H200 baseline runs vLLM (Marlin MXFP4 + Ergo-dspark).*
+
 ---
 
 ## Model Support (AWS Trainium2)
