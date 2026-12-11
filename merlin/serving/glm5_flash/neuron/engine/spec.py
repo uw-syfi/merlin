@@ -175,9 +175,7 @@ def _mtp_pass(toks, h, slots, stc, nv, w_head, wm, lat, ik, ig, pk, B: int, Cb: 
     wq (glm-8k1k-c1 plan 5, the solo form's world-sharded head; None: the TP head): the head runs on EVERY DP group's
     rows (world all-gather of shared_head.norm(z), group-major) over this rank's vocab quarter `wq`, and the pass
     returns (hz of this group's rows (`grows`: g B + j), the packed local pairs [dp B, 2] for `_world_argmax`, None):
-    every value bit for bit the TP form's. (The plan's stage 2, eh_proj by output columns over the TP group, bitwise
-    alone in device probe j25, changed one draft of the determinism_spec solo_vs_full A/B inside the MTP region in
-    glm-8k1k-c1 j26, with both stages; it is not served.)"""
+    every value bit for bit the TP form's. (eh_proj stays on the TP form: its column split changed a draft in j26.)"""
     from ..ops import dsa
 
     bf = torch.bfloat16

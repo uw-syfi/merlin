@@ -420,9 +420,7 @@ UNION_T_CODE_BASE = 108  # 108-110
 # replica, every logit); ties: crafted local pairs with equal maxima on several ranks through both served combine regions
 # (lowest token id, which is not the lowest rank in the world order) and crafted logits with equal maxima through the
 # quarter's masked local_argmax (first index). Value: the number of differing ids / logits / tie results (must be 0).
-# The draft heads (inside spec_mtp4_hw) are checked end to end by determinism_spec solo_vs_full (glm-8k1k-c1 j26: with
-# the plan's stage 2, eh_proj by output columns, too, one group's draft differed there; the head regions passed this
-# test on every rank; stage 2 is not served). Exit codes 120-122.
+# determinism_spec solo_vs_full checks the draft heads (inside spec_mtp4_hw) end to end. Exit codes 120-122.
 HEAD_WORLD_TESTS = ("head_world",)
 HEAD_WORLD_CODE_BASE = 120  # 120-122
 UNION_T_PAD = 14  # padding rows of the case's chunk (n_valid = T - 14: the last valid row's pool open, 2 keys)
