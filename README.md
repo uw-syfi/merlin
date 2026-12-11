@@ -9,11 +9,11 @@
 - **CPU-First & Single-Chip Contributor Workflow:** Develop and validate schedulers, KV caches, NKI simulator parity, and 1-chip-to-16-chip performance projections on CPU or a single `trn2.3xlarge` chip before running full `trn2.48xlarge` gates (see [`docs/SIMULATOR_WORKFLOW.md`](docs/SIMULATOR_WORKFLOW.md)).
 - **Thin Shared Shell, Self-Contained Stacks:** Each model stack owns its NKI kernels, KV layouts, engine wiring, and tests with strict package isolation enforced in CI by [`scripts/check_boundaries.py`](scripts/check_boundaries.py) — avoiding premature cross-architecture abstraction.
 
-![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
-
 ![GLM-5.3-Flash: 16x Trn2 vs. 8x H100 / 8x H200 on 8k/1k and AgentX](docs/assets/glm5_flash_pareto.svg)
 
 *GLM-5.3-Flash tokens per dollar vs. interactivity: 8k/1k at median interactivity (left), AgentX at P90 interactivity (right); 8x H100 / 8x H200 are SemiAnalysis InferenceX baselines.*
+
+![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
 
 ---
 
