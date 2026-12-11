@@ -3,16 +3,17 @@
 `hyperconnection.py` holds the torch ops (grouped Gemma RMSNorm, HC mix, HC combine). `hc_nki.py` holds the fused NKI
 kernels, which are opt-in.
 
-## hc_nki: fused HC mix and HC combine + mix (impl `nki` / `nki_fused`)
+## hc_nki: fused HC mix and HC combine + mix (impl `nki_fused`)
 
 Flags (`EngineConfig.impls["hc_mix"]`; the default stays `torch`):
 
 | Value | What it does |
 |---|---|
-| `nki` | Every HC mix (attention mix, MLP mix and the final mixers) runs the `hc_mix_kernel`. The combines stay in torch. |
-| `nki_fused` | Also fuses every HC combine into the mix that consumes its streams (`hc_combine_mix_kernel`). Within a layer, the attention combine is fused with the MLP mix. Across layers, a layer's MLP combine is fused with the next layer's attention mix. The cross-layer fusion is skipped when a PLE block sits in between: `program._Builder.pending` / `flush`. For 48 layers this is 48 + (47 - PLE) fused stages. |
+| `nki_fused` | Fuses every HC combine into the mix that consumes its streams (`hc_combine_mix_kernel`). Within a layer, the attention combine is fused with the MLP mix. Across layers, a layer's MLP combine is fused with the next layer's attention mix. The cross-layer fusion is skipped when a PLE block sits in between: `program._Builder.pending` / `flush`. For 48 layers this is 48 + (47 - PLE) fused stages. Every other HC mix (the first attention mix, the mix after a PLE block, the final mixers) runs the `hc_mix_kernel`. |
 
-With either value, `weights._hc` keeps only the kernel layouts (`prep_nki`) and drops the plain down/up/inject GEMM
+A mix-only value (`hc_mix_kernel` everywhere, combines in torch) was dropped: it is a strict subset of `nki_fused`.
+
+With `nki_fused`, `weights._hc` keeps only the kernel layouts (`prep_nki`) and drops the plain down/up/inject GEMM
 weights.
 
 One kernel pass per row tile computes the following:
@@ -38,7 +39,7 @@ Each path has its own layout:
 
 Op standalone (`neuron-bench`, real kernel inputs; µs; rel L2 vs fp32 reference with the torch value in parentheses):
 
-| Op | Rows | torch | nki | rel mixed | rel inj |
+| Op | Rows | torch | hc_nki kernel | rel mixed | rel inj |
 |---|---|---|---|---|---|
 | mix | 2 | 78.0 | 45.7 | 1.67e-3 (2.36e-3) | 2.26e-3 (2.07e-3) |
 | mix | 128 | 373.2 | 66.3 | 2.35e-3 (2.35e-3) | 2.31e-3 (2.30e-3) |
@@ -71,7 +72,7 @@ run-to-run noise reaches 1.1e-2.
 
 ### Safeguards
 
-- `weights.load_rank_weights` calls `check_nki_config(eps, hc)` under `nki` / `nki_fused`. `prep_nki` rejects hidden sizes, lora ranks or inject row counts the kernels do not support.
+- `weights.load_rank_weights` calls `check_nki_config(eps, hc)` under `nki_fused`. `prep_nki` rejects hidden sizes, lora ranks or inject row counts the kernels do not support.
 - `Engine.__init__` runs `nki_self_test` on the device before serving. It compares the kernels against torch at 2, 32 and 128 rows: mix, final mix (no inject) and combine+mix. It raises if any output exceeds 2e-2 rel L2 or is non-finite. Measured maximum: 3.6e-3. Cost: ~35 s, mostly compiles.
 
 ### Dead ends

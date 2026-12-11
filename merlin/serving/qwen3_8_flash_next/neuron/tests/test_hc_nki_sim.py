@@ -1,4 +1,4 @@
-"""hc_nki kernels (impl "nki" / "nki_fused") in the NKI CPU simulator vs the fp32 reference and the torch impl.
+"""hc_nki kernels (hc_mix impl "nki_fused") in the NKI CPU simulator vs the fp32 reference and the torch impl.
 
 Host-only (no device): ~/merlin-src/venv/bin/python -m pytest flashnext/neuron/tests/test_hc_nki_sim.py -q
 Random weights / activations at the real shapes (H=2560, HC=4, R=320). Covers both kernel paths (decode rows on the

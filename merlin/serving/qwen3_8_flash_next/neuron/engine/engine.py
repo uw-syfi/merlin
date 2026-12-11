@@ -85,7 +85,7 @@ class Engine:
         W = load_rank_weights(ecfg, rank, self.dev, log=log)
         self.cfg = W["cfg"]
         self.weights = W
-        if ecfg.impls.get("hc_mix") in ("nki", "nki_fused"):  # new kernels: device self-test before serving
+        if ecfg.impls.get("hc_mix") == "nki_fused":  # new kernels: device self-test before serving
             hc_ops.nki_self_test(self.dev, self.cfg.hidden_size, log=log)
         self.state = StateManager(ecfg, self.cfg, W, self.dev, self.n_groups, self.own)
         env = {"w.head": prog.tensors_only(W["head"]), "w.final_hc": prog.tensors_only(W["final_hc"])}

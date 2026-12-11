@@ -1,4 +1,4 @@
-"""Fused HC mix (and HC combine + mix) NKI kernels (hyperconnection impl "nki"; see ops/hyperconnection.md).
+"""Fused HC mix (and HC combine + mix) NKI kernels (hc_mix impl "nki_fused"; see ops/hyperconnection.md).
 
 Plain functions: the caller applies `nki.jit` and launches on the LNC grid ([2] at LNC2, [1] also works).
 

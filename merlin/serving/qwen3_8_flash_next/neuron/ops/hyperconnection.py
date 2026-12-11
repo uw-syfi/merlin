@@ -23,6 +23,8 @@ HC*H GEMM dims instead would need an all-reduce of [N, 324] plus an all-gather o
 Implementations (IMPLS):
     "torch"     plain torch ops (neuronx-cc), separate down and inject GEMMs. Any N.
     "torch_cat" down and inject in one GEMM (weights stacked once in `shard_hc_weights`). Any N.
+    "nki_fused" (opt-in) the fused `hc_nki` kernels on `prep_nki` weights, every HC combine fused into the mix that
+                consumes it (program.py; ops/hyperconnection.md).
 No nkilib kernel fits: the nkilib/vllm-neuron RMSNorm kernels (rmsnorm_residual_prefill, rmsnorm_quant,
 rmsnorm_mx_prefill) take one gamma [1, H] per row; the HC norm needs a different (1+w) slice per stream (a [HC*H]
 affine over 4 groups), and the rest of the module is two thin GEMMs plus elementwise math that neuronx-cc fuses.
@@ -58,7 +60,7 @@ def shard_hc_weights(weights: dict, rank: int = 0, size: int = 1, dtype=torch.bf
 
 
 def prep_nki(w: dict, nprog: int = 2) -> dict:
-    """Add the `hc_nki` kernel weight layouts to a `shard_hc_weights` dict (impl "nki"; see hc_nki.py docstring):
+    """Add the `hc_nki` kernel weight layouts to a `shard_hc_weights` dict (impl "nki_fused"; see hc_nki.py docstring):
     nki_wd [P, 128, NCH*RP] = ([down; inject] * (1 + norm))^T per program, nki_up [P, 128, KC*4*HH] = up^T per program,
     nki_w1 [P, 4*HH] fp32 = 1 + norm per program. P = nprog (the LNC degree the kernel is launched with)."""
     norm, down, up, inj = w["norm"], w["down"], w["up"], w.get("inject")
@@ -156,20 +158,13 @@ def make_combine_mix(mix_fn):
 
 
 def call_mix(fn, streams, w: dict, eps: float = EPS, hc: int = HC):
-    """Convenience: mix with a `shard_hc_weights` dict (a `prep_nki` dict for the "nki" impl)."""
+    """Convenience: mix with a `shard_hc_weights` dict (a `prep_nki` dict for the "nki_fused" impl)."""
     if getattr(fn, "takes_weight_dict", False):
         return fn(streams, w, eps, hc)
     return fn(streams, w["norm"], w["down"], w["up"], w.get("inject"), eps, hc, w.get("down_inject"))
 
 
-# --------------------------------------------------------------------------------------------- NKI (impl "nki")
-def nki_lnc() -> int:
-    """LNC degree the kernels are launched with (= the program grid; prep_nki lays the weights out for it)."""
-    import os
-
-    return int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
-
-
+# --------------------------------------------------------------------------------------------- NKI (impl "nki_fused")
 def _make_nki_kernels():
     try:
         import nki
@@ -185,11 +180,12 @@ _NKI_MIX, _NKI_COMBINE_MIX = _make_nki_kernels()  # built at import time: defini
 
 
 def check_nki_config(eps: float, hc: int):
-    """Weight-prep guard for hc_mix "nki" / "nki_fused": the kernels hard-code eps 1e-6 and 4 streams."""
+    """Guard for hc_mix "nki_fused" (weight prep and every kernel call): the kernels hard-code eps 1e-6 and 4
+    streams."""
     if _NKI_MIX is None:
-        raise RuntimeError("hc impl nki needs the NKI kernels (nki / libtorch_neuronx_lite not importable)")
+        raise RuntimeError("hc impl nki_fused needs the NKI kernels (nki / libtorch_neuronx_lite not importable)")
     if hc != HC or eps != EPS:
-        raise ValueError(f"hc_nki is built for hc={HC}, eps={EPS}; the model has hc={hc}, eps={eps}")
+        raise ValueError(f"hc_nki is built for hc={HC}, eps={EPS}; got hc={hc}, eps={eps}")
 
 
 def nki_self_test(device, hidden: int, rows=(2, 32, 128), run=None, log=print) -> dict:
@@ -198,6 +194,8 @@ def nki_self_test(device, hidden: int, rows=(2, 32, 128), run=None, log=print) -
     rows <= SMALL_N) and prefill (row path) row counts. Raises RuntimeError when any output is non-finite or its
     rel L2 vs torch exceeds 2e-2 (bf16 tolerance; measured ~2.7e-3 decode, ~8e-4 prefill).
     ``run(fn, *args)``: run one graph and return CPU tensors (default: ``runtime.compile`` on ``device``)."""
+    from .head import lnc
+
     if run is None:
         from ..runtime import compile as rt_compile
 
@@ -213,7 +211,7 @@ def nki_self_test(device, hidden: int, rows=(2, 32, 128), run=None, log=print) -
              "up": torch.randn(D, 320, generator=g) * 0.02,
              "inject": None if final else torch.randn(HC, D, generator=g) * 0.02}
         w = shard_hc_weights({k: (v.bfloat16() if v is not None else None) for k, v in w.items()})
-        wd = to_device(prep_nki(w, nki_lnc()), device)
+        wd = to_device(prep_nki(w, lnc()), device)
         for n in rows:
             x = (torch.randn(n, D, generator=g) * 0.5).bfloat16().to(device)
             y = (torch.randn(n, hidden, generator=g) * 0.5).bfloat16().to(device)
@@ -241,18 +239,11 @@ def nki_self_test(device, hidden: int, rows=(2, 32, 128), run=None, log=print) -
     return res
 
 
-def _nki_check(w: dict, eps: float, hc: int):
-    if _NKI_MIX is None:
-        raise RuntimeError("hc impl nki needs the NKI kernels (nki / libtorch_neuronx_lite not importable)")
-    if hc != HC or eps != EPS:
-        raise ValueError(f"hc_nki is built for hc={HC}, eps={EPS}; got {hc}, {eps}")
-    return w["nki_wd"].shape[0]
-
-
 def hc_mix_nki(streams, w: dict, eps: float = EPS, hc: int = HC):
     """`hc_nki.hc_mix_kernel` (one fused NKI kernel: norm, down/inject GEMM, silu, up GEMM, sigmoid mix) on the LNC
     grid. w = `prep_nki(shard_hc_weights(...))`. streams [..., 4H] -> (mixed [..., H], inj [..., 4] | None)."""
-    P = _nki_check(w, eps, hc)
+    check_nki_config(eps, hc)
+    P = w["nki_wd"].shape[0]  # the LNC grid prep_nki laid the weights out for
     lead = streams.shape[:-1]
     x = streams.reshape(-1, streams.shape[-1]).contiguous()
     out = _NKI_MIX[P](x, w["nki_wd"], w["nki_up"], w["nki_w1"], w["nki_w1t"])
@@ -266,7 +257,8 @@ hc_mix_nki.takes_weight_dict = True
 def hc_combine_mix_nki(streams, block_output, injection_logits, w: dict, eps: float = EPS, hc: int = HC):
     """`hc_nki.hc_combine_mix_kernel`: combine the previous block into the streams, then the next module's mix, in
     one kernel. Returns (new streams [N, 4H], mixed [N, H], inj [N, 4] | None). injection_logits must be given."""
-    P = _nki_check(w, eps, hc)
+    check_nki_config(eps, hc)
+    P = w["nki_wd"].shape[0]
     out = _NKI_COMBINE_MIX[P](streams.contiguous(), block_output.contiguous(), injection_logits.contiguous(),
                               w["nki_wd"], w["nki_up"], w["nki_w1"], w["nki_w1t"])
     return tuple(out) if len(out) == 3 else (out[0], out[1], None)
@@ -274,9 +266,8 @@ def hc_combine_mix_nki(streams, block_output, injection_logits, w: dict, eps: fl
 
 IMPLS: dict[str, dict[str, Callable]] = {
     "grouped_norm": {"torch": grouped_gemma_rms_norm},
-    "hc_mix": {"torch": hc_mix_torch, "torch_cat": hc_mix_torch_cat, "nki": hc_mix_nki,
+    "hc_mix": {"torch": hc_mix_torch, "torch_cat": hc_mix_torch_cat,
                "nki_fused": hc_mix_nki},  # nki_fused: plus every combine fused into its consumer mix (program.py)
     "hc_combine": {"torch": hc_combine_torch},
-    "hc_combine_mix": {"torch": make_combine_mix(hc_mix_torch), "torch_cat": make_combine_mix(hc_mix_torch_cat),
-                       "nki": hc_combine_mix_nki},  # nki: (streams, block_output, inj, w_dict, eps, hc)
+    "hc_combine_mix": {"torch": make_combine_mix(hc_mix_torch), "torch_cat": make_combine_mix(hc_mix_torch_cat)},
 }

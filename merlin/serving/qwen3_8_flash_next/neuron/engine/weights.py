@@ -99,8 +99,8 @@ def _hc(w: dict, keep_cat, device) -> dict:
     d = hc_ops.shard_hc_weights(w)
     if keep_cat not in (True, "torch_cat"):
         d["down_inject"] = None  # only hc_mix=torch_cat reads it; saves ~6.6 MB per module
-    if keep_cat in ("nki", "nki_fused"):  # kernel layouts only (the plain GEMM weights would double the 13 MB per module)
-        d = {k: v for k, v in hc_ops.prep_nki(d, hc_ops.nki_lnc()).items()
+    if keep_cat == "nki_fused":  # kernel layouts only (the plain GEMM weights would double the 13 MB per module)
+        d = {k: v for k, v in hc_ops.prep_nki(d, head_ops.lnc()).items()
              if k not in ("down", "up", "inject", "down_inject")}
     return _dev(d, device)
 
@@ -154,7 +154,7 @@ def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
     e0 = (rank // (ecfg.world // ecfg.ep)) * EL
     ck.expert_rows = list(range(e0, e0 + EL))
     keep_cat = ecfg.impls.get("hc_mix")  # hc weight layout follows the hc_mix impl (_hc)
-    if keep_cat in ("nki", "nki_fused"):  # fail at load, not at the first trace, on a config the kernels lack
+    if keep_cat == "nki_fused":  # fail at load, not at the first trace, on a config the kernels lack
         hc_ops.check_nki_config(cfg.rms_norm_eps, cfg.hc_count)
     P = TEXT_PREFIX
     t0 = time.time()
