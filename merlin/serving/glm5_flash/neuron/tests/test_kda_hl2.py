@@ -1,9 +1,8 @@
 """The fused KDA decode kernels at Hl 2 heads per rank (`ops/kda_hl2.py`, the latency layout's KDA decode) under the
 NKI CPU simulator (NKI_SIMULATOR=1) and BIRSim.
 
-(a) the source patch: every anchor of `kda_hl2.REPL` occurs once in today's `kda_decode_fused_nki.py`, a missing or
-    duplicated anchor (or cut marker) raises naming it, and the variant module is registered so the NKI compile-cache
-    salt covers its text;
+(a) the Hl-2 arm: the callers wrap the production kernels of `kda_decode_fused_nki` (no variant module), whose SBUF
+    plan at Hl 2 has one ring slot per in-projection tile (NR = NT = 5) and at Hl 8 the full RING;
 (b) `ip_kernel()` (stage A in place) at B 1 / 2 / 4 / 8 against the compiled-torch stand-in run from the kernel's own
     yin (`selftest.kda_decode_vs_torch_check`, the fused kernel's tight limits: state <= 1e-5, partial <= 5e-4, conv
     bitwise, the in-projection check), every other slot untouched; synthetic Hl-2 shards (and TP32 checkpoint shards
@@ -13,8 +12,8 @@ NKI CPU simulator (NKI_SIMULATOR=1) and BIRSim.
     the other rows on scratch slots; the same moving width B as the chain, since the simulator's numpy matmuls depend
     on it): every row's partial, yin, conv and state snapshot; the input slot and every other slot unchanged, the
     snapshots distinct;
-(d) neuronx-cc + BIRSim: the variant compiles for trn2 at B 1 (x^T's padded PSUM columns) and in chain mode at B 4, its
-    outputs against the simulator's.
+(d) neuronx-cc + BIRSim: the Hl-2 arm compiles for trn2 at B 1 (x^T's padded PSUM columns) and in chain mode at B 4,
+    its outputs against the simulator's.
 
     python3 -m pytest -q merlin/serving/glm5_flash/neuron/tests/test_kda_hl2.py
 """
@@ -22,7 +21,6 @@ NKI CPU simulator (NKI_SIMULATOR=1) and BIRSim.
 from __future__ import annotations
 
 import os
-import sys
 
 os.environ.setdefault("NKI_SIMULATOR", "1")
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
@@ -75,33 +73,15 @@ def inputs(B, seed, nw, n=S):
 KINDS = ["sat", "free"] + (["r0", "r21"] if os.path.exists(os.path.join(MODEL_DIR, "config.json")) else [])
 
 
-# ------------------------------------------------------------------------------------------------ (a) the patch
-def test_anchors_once_and_a_stale_anchor_raises():
-    base = H._BASE.read_text()
-    assert H.patched_source(base) == H.SOURCE
-    body = H.SOURCE[:H.SOURCE.index(H._CUT)]
-    assert all(body.count(b) == 1 for b in H.REPL.values())
-    assert H.SOURCE[H.SOURCE.index(H._CUT):] == base[base.index(H._CUT):]  # round 17's kernel untouched
-    for i, a in enumerate(H.REPL):
-        with pytest.raises(RuntimeError, match=f"anchor {i} of REPL occurs 0 times"):
-            H.patched_source(base.replace(a, ""))
-        with pytest.raises(RuntimeError, match=f"anchor {i} of REPL occurs 2 times"):
-            H.patched_source(base.replace(a, a + a, 1))
-    with pytest.raises(RuntimeError, match="must occur once"):
-        H.patched_source(base.replace(H._CUT, "def renamed("))
-
-
-def test_variant_module_is_salted_by_its_own_text():
-    from merlin.serving.glm5_flash.neuron import nki_cache_key as NK
-
-    m = H.module()
-    assert m.__name__ == H._NAME and sys.modules[H._NAME] is m and open(m.__file__).read() == H.SOURCE
-    assert m.kda_decode_fused_tkg_ip_a.__module__ == H._NAME
-    assert [p for _, p in NK.module_closure(H._NAME)] == [m.__file__]
+# ------------------------------------------------------------------------------------------------ (a) the Hl-2 arm
+def test_callers_wrap_the_production_kernels():
     from merlin.serving.glm5_flash.neuron.ops import kda_decode_fused_nki as KF
 
-    assert NK.source_salt(m.kda_decode_fused_tkg_ip_a) != NK.source_salt(KF.kda_decode_fused_tkg_ip_a)
-    assert m.RING == 5 and KF.RING == 6
+    assert not hasattr(H, "module") and not hasattr(H, "REPL") and KF.RING == 6
+    assert callable(KF.kda_decode_fused_tkg_ip_a) and callable(KF.kda_decode_fused_tkg_ip_a_chain)
+    tile = 4096 * 2  # one [128, 4096] bf16 ring slot: bytes per partition
+    assert KF.sbuf_plan(1, Hl=2, stage="A")["ring"] == (5 + 1) * tile  # NR = NT = 5 + one o_proj^T slot
+    assert KF.sbuf_plan(8, Hl=8, stage="A")["ring"] == (KF.RING + 4) * tile  # Hl 8: RING + 4 o_proj^T slots
 
 
 # ------------------------------------------------------------------------------------------------ (b) ip kernel
@@ -175,6 +155,7 @@ def test_birsim_against_the_simulator(mode, B):
     import ml_dtypes
     import numpy as np
 
+    from merlin.serving.glm5_flash.neuron.ops import kda_decode_fused_nki as KF
     from merlin.serving.glm5_flash.sim.birsim import birsim_run, has_birsim
 
     if not has_birsim():
@@ -182,12 +163,12 @@ def test_birsim_against_the_simulator(mode, B):
     w, _ = shard("free")
     x, conv, ssm = inputs(B, 200 + B, None)
     if mode == "ip":
-        fn, names = H.module().kda_decode_fused_tkg_ip_a, NAMES
+        fn, names = KF.kda_decode_fused_tkg_ip_a, NAMES
         a = K.decode_fused_args(x, w, conv.clone(), ssm.clone(), torch.arange(1, B + 1, dtype=torch.int32))
         sim = H.ip_kernel()[K.DECODE_PROGS](*a)
         a = K.decode_fused_args(x, w, conv.clone(), ssm.clone(), torch.arange(1, B + 1, dtype=torch.int32))
     else:
-        fn, names = H.module().kda_decode_fused_tkg_ip_a_chain, NAMES[:6] + ("slots_out",) + NAMES[6:]
+        fn, names = KF.kda_decode_fused_tkg_ip_a_chain, NAMES[:6] + ("slots_out",) + NAMES[6:]
         mk = lambda: H.chain_args(x, w, conv.clone(), ssm.clone(), torch.tensor([3], dtype=torch.int32),  # noqa: E731
                                   torch.tensor([5, 9, 7, 11], dtype=torch.int32))
         sim = H.chain_kernel()[K.DECODE_PROGS](*mk())

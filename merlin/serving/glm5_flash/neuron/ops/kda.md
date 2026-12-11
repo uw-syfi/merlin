@@ -1273,28 +1273,24 @@ mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster a
 ## Latency layout (l64): the fused decode kernels at Hl 2 (`kda_hl2.py`) and stage A's chain mode
 
 The KDA decode of the 64-rank latency layout (`decode_layout="l64"`, TP32: 2 heads per rank, one per LNC2 program;
-profiles C1 / C2 / C4, wired in a later PR):
+profile C1, wired in a later PR):
 - `kda_hl2.ip_kernel()`: stage A in place, every KDA layer;
 - `kda_hl2.chain_kernel()` + `chain_args`: the C1 MTP verify, the k + 1 rows of one request.
 
 Ported from glm5-trn2 00974375 (`ops/kda_hl2.py` c5cd3cdf; the chain mode afef5453). Stage B and its pair / quad
 chains do not run at Hp 1: their selector matmuls contract over 128 partitions against 32 Hp.
 
-**Hl-2 variant (source patch).** At Hp 1 a program has NT = 5 in-projection tiles, fewer than RING = 6. `REPL`
-patches the module text before the retained round-17 kernel, with three anchors:
-- RING 5;
-- the o_proj^T heads load right behind the last tile (no ring refill follows);
+**Hl-2 arm of the production kernel.** At Hp 1 a program has NT = 5 in-projection tiles, fewer than RING = 6.
+`_fused_decode` then runs its Hl-2 arm, chosen by the shapes alone (no separate kernel, no flag):
+- `NR = min(RING, NT)` ring slots: one per tile, x staged in the last, which its tile refills after the transposes;
+- the o_proj^T heads load right behind the last tile (`NT == NR`: no ring refill follows);
 - x^T's PSUM columns are padded to even at odd B. neuronx-cc rejects the B 1 transposes otherwise (NCC_INLA001
   "PSUM access must be 4 byte aligned", glm-8k1k-c1 j3 / j4).
 
-Every compute instruction is the production kernel's. All three anchors still match merlin's kernel exactly (after
-#60 / issue 18). The Hl-2 ip kernel makes the same calls as the campaign's at B 1 / 2 / 4 / 8, with bitwise outputs
-and pools: those changes did not touch stage A.
-
-`patched_source` runs at import and raises a RuntimeError naming any anchor that does not occur exactly once. The
-variant lives in a content-addressed file registered as `merlin.serving.glm5_flash.neuron.ops.kda_decode_fused_nki_hl2`,
-so `nki_cache_key.source_salt` hashes its full text. The campaign's anonymous temp module fell back to the entry's
-bytecode, so a change to a helper would have reused a stale NEFF.
+Every compute instruction is the one the Hl-8 calls run. For the "dp" layout (Hl 8: NT 14 > RING; even B) none of the
+three applies: `NR == RING`, the o_proj^T load stays behind the last ring refill, and the padded PSUM tile has the
+same B columns, so its calls are unchanged. The campaign (and the first version of this port) built the Hl-2 variant
+by patching the module's source text into a temp-file module; the arm replaces that.
 
 **Chain mode** (`kda_decode_fused_tkg_ip_a_chain`, in `kda_decode_fused_nki.py`). Merlin's pair / quad chain
 machinery (stage B) is extended to stage A with one chain of all B rows (2 <= B <= NSB_ALL):
@@ -1326,4 +1322,4 @@ served ip_n / ip_q / ip_q_quad (B 8) differ only in debug info and their output 
   compared it against one-row calls within 1e-6, with an xfail, because the simulator's matmuls depend on B.
 - BIRSim: the ip kernel at B 1 and the chain at B 4 against the simulator.
 
-**Dropped.** The Hl-2 copy form (`kernels()`, the stage-1 bench's) and the per-process `mkdtemp` module.
+**Dropped.** The Hl-2 copy form (`kernels()`, the stage-1 bench's) and the source-patched variant module.

@@ -39,7 +39,10 @@ x^T [128 k, B] (bit-exact bf16 TensorE transposes of x) the moving, so q | k | v
 
 Streams and SBUF: the in-projection tiles (1 MiB each) stream through a ring of RING = 6 slots [128, 4096] bf16 (48 KiB
 per partition; round 17: 4; x is staged in the last slot for its transposes, before that slot's first tile), each tile's
-DMA issued right after the matmuls of the tile it replaces. Plan 9 iteration 2 (the j53 NTFF: the in-order queues
+DMA issued right after the matmuls of the tile it replaces. At Hl 2 (one head per program: the latency layout's TP32,
+engine/l64.py) a program has NT = 5 tiles, fewer than RING: the ring then has one slot per tile (`NR`), no refill
+follows the last tile, so the o_proj^T heads load right behind it, and x^T's PSUM columns are padded to even at an odd
+B (the 1-row step). At Hl >= 4 and even B (every "dp" call) none of this applies: the same instructions as before. Plan 9 iteration 2 (the j53 NTFF: the in-order queues
 stalled the weight stream at 30-40 us and the o_proj^T loads ran at 146-185 us), with every instruction and operand
 unchanged:
   OPROJ_EARLY  the o_proj^T heads (8 KiB per partition each) load into Hp ring slots of their own (RING + Hp slots,
@@ -181,7 +184,7 @@ def sbuf_plan(B: int, Hl: int = 8, hidden: int = 4096, stage=None, q: str = "") 
     nsb = state_rows(B, stage)
     nh = (B + RH - 1) // RH
     f4, b2, i4 = 4, 2, 4
-    nring = RING + (Hp if OPROJ_EARLY else 0)  # plan 9 it 2: + the o_proj^T slots
+    nring = min(RING, 2 + NSEG * Hp) + (Hp if OPROJ_EARLY else 0)  # plan 9 it 2: + the o_proj^T slots
     plan = dict(ring=nring * KT * D * b2, slots=B * i4, offs=B * i4, stage=nh * NQ * b2, wct=Hp * STG * f4,
                 aux=(2 * Hl + 1) * f4, fbT=Hp * D * b2, gbT=Hp * D * b2, wb=KT * Hp * b2, states=nsb * Hp * D * f4,
                 ones=PMAX * f4, eye=Hp * f4, eye1=Hp * f4, sel=Hp * PMAX * b2, Zk=KG * PMAX * f4,
@@ -398,6 +401,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
     KT = HID // PMAX  # in-projection k-tiles
     TW = KT * D  # one in-projection tile per partition: KT k-tiles x 128 output channels
     NT = 2 + NSEG * Hp
+    NR = min(RING, NT)  # ring slots: RING, or (Hl 2, the latency layout's TP32: NT 5) one per tile
     WB = Hl + 2 * D  # yin's b | f_a | g_a columns
     kernel_assert(HID % PMAX == 0 and tuple(w_in_t.shape) == (nprog, NT, PMAX, TW)
                   and tuple(w_b_t.shape) == (nprog, PMAX, KT * Hp),
@@ -412,7 +416,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
                   f"kda_decode_fused_tkg pools / slots: conv {tuple(conv_rows.shape)}, ssm {tuple(ssm_rows.shape)}, "
                   f"slots {tuple(slots.shape)}")
     kernel_assert(0 < B <= B_MAX, f"kda_decode_fused_tkg needs 1 <= B <= {B_MAX} rows, got B={B}")
-    kernel_assert(NT >= RING and Hp <= RING, f"kda_decode_fused_tkg ring: {NT} tiles, {Hp} heads, {RING} slots")
+    kernel_assert(Hp <= NR, f"kda_decode_fused_tkg ring: {NT} tiles, {Hp} heads, {NR} slots")
     kernel_assert(stage is None or in_place, "kda_decode_fused_tkg: plan 8's stages are in-place kernels")
     pair = slots_out is not None  # gpu-mtp plan 4: pair mode (`kda_decode_fused_tkg_ip_q_pair`); c8-mtp plan 1: chains
     NCH = chain if pair else 1  # of NCH rows (2: the pair kernel, 4: `kda_decode_fused_tkg_ip_q_quad`; stage A: B)
@@ -472,8 +476,8 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
             offs_w.append(ob)
 
     # ================= the weight ring: x staged in the last slot; the first in-projection tiles into the others
-    ring = nl.ndarray((PMAX, RING + (Hp if OPROJ_EARLY else 0), TW), dtype=bf16, buffer=nl.sbuf)  # + o_proj^T slots
-    XS = RING - 1
+    ring = nl.ndarray((PMAX, NR + (Hp if OPROJ_EARLY else 0), TW), dtype=bf16, buffer=nl.sbuf)  # + o_proj^T slots
+    XS = NR - 1
     nisa.dma_copy(dst=ring[0:B, XS, :], src=x.ap(pattern=[[HID, B], [1, HID]], offset=0))
 
     def load_split(dst_slot, src, base, ncol, kw=None):  # issue 18 P: WSPLIT column chunks, each its own DMA
@@ -483,15 +487,15 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
                           src=src.ap(pattern=[[ncol, PMAX], [1, cw]], offset=base + i * cw),
                           **(kw or ({"dge_mode": nisa.dge_mode.none} if P_DGE == "none" else {})))
 
-    def load_tile(t):  # in-projection tile t of this program into ring slot t % RING (8 KiB per partition)
+    def load_tile(t):  # in-projection tile t of this program into ring slot t % NR (8 KiB per partition)
         if "P" in q:
-            load_split(t % RING, w_in_t, (pid * NT + t) * PMAX * TW, TW)
+            load_split(t % NR, w_in_t, (pid * NT + t) * PMAX * TW, TW)
             return
-        nisa.dma_copy(dst=ring[:, t % RING, :], src=w_in_t.ap(pattern=[[TW, PMAX], [1, TW]],
-                                                              offset=(pid * NT + t) * PMAX * TW))
+        nisa.dma_copy(dst=ring[:, t % NR, :], src=w_in_t.ap(pattern=[[TW, PMAX], [1, TW]],
+                                                            offset=(pid * NT + t) * PMAX * TW))
 
-    # o_proj^T of head i: its own slot RING + i (plan 9 it 2), or (round 17) the slot of in-projection tile NT-4+i
-    oslot = [RING + i if OPROJ_EARLY else (NT - RING + i) % RING for i in range(Hp)]
+    # o_proj^T of head i: its own slot NR + i (plan 9 it 2), or (round 17) the slot of in-projection tile NT-4+i
+    oslot = [NR + i if OPROJ_EARLY else (NT - NR + i) % NR for i in range(Hp)]
 
     def load_oproj(i):  # o_proj^T of the program's head i into its slot (8 KiB per partition)
         if "P" in q:
@@ -500,7 +504,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
         nisa.dma_copy(dst=ring[:, oslot[i], :], src=o_proj_t.ap(pattern=[[HID, D], [1, HID]],
                                                                  offset=(h0 + i) * D * HID), **dq("oproj", i))
 
-    for t in range(RING - 1):
+    for t in range(NR - 1):
         load_tile(t)
 
     # ================= conv windows: each row's 3 state taps by one scalar-offset read, token-major staging
@@ -601,12 +605,17 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
     O = nl.ndarray((D, B, Hp), dtype=f32, buffer=nl.sbuf)  # [v, b, h] = o of (b, h)
 
     # ================= x^T (bit-exact bf16 TensorE transposes of the staged rows), then the last first tile
-    pxT = nl.ndarray((PMAX, KT, B), dtype=bf16, buffer=nl.psum)
+    # (B odd, the latency layout's 1-row step: x^T's PSUM columns padded to even, bf16 PSUM transposes must start
+    # 4-byte aligned)
+    pxT = nl.ndarray((PMAX, KT, B + B % 2), dtype=bf16, buffer=nl.psum)
     for kt in range(KT):
-        nisa.nc_transpose(dst=pxT[:, kt, :], data=ring[0:B, XS, kt * D:(kt + 1) * D], engine=tens)
+        nisa.nc_transpose(dst=pxT[:, kt, 0:B], data=ring[0:B, XS, kt * D:(kt + 1) * D], engine=tens)
     xT = nl.ndarray((PMAX, KT, B), dtype=bf16, buffer=nl.sbuf)  # [k, kt, b] = x[b, 128 kt + k]
-    nisa.tensor_copy(dst=xT, src=pxT, engine=vec)
-    load_tile(RING - 1)  # into the staging slot, after the transposes read it
+    nisa.tensor_copy(dst=xT, src=pxT[:, :, 0:B], engine=vec)
+    load_tile(NR - 1)  # into the staging slot, after the transposes read it
+    if OPROJ_EARLY and NT == NR:  # Hl 2: no ring refill follows; o_proj^T right behind the last tile
+        for i in range(Hp):
+            load_oproj(i)
 
     # ================= the conv windows' state taps channel-major (bit-exact bf16 transposes): F[ch, h, b, (t, s)]
     F = nl.ndarray((D, Hp, B, STG), dtype=bf16, buffer=nl.sbuf)
@@ -670,7 +679,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
         nisa.activation(dst=sgt, op=nl.sigmoid, data=gbb)
 
     for t, nm in enumerate(names):
-        slot = t % RING
+        slot = t % NR
         pt = nl.ndarray((PMAX, B), dtype=f32, buffer=nl.psum)
         for kt in range(KT):
             nisa.nc_matmul(dst=pt, stationary=ring[:, slot, kt * D:(kt + 1) * D], moving=xT[:, kt, :])
@@ -681,13 +690,13 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
         else:
             dst = F[:, nm[0], :, NTAP * NSEG + nm[1]]  # tap 3 of the conv window (the current q | k | v)
         nisa.tensor_copy(dst=dst, src=pt, engine=vec)  # yin: one bf16 rounding of the fp32 sum
-        if t + RING < NT:
-            load_tile(t + RING)
-            if OPROJ_EARLY and t + RING == NT - 1 and "G" not in q:
+        if t + NR < NT:
+            load_tile(t + NR)
+            if OPROJ_EARLY and t + NR == NT - 1 and "G" not in q:
                 for i in range(Hp):  # right behind the last in-projection tile in the same queue
                     load_oproj(i)
-        elif not OPROJ_EARLY and t - (NT - RING) < Hp:
-            load_oproj(t - (NT - RING))
+        elif not OPROJ_EARLY and t - (NT - NR) < Hp:
+            load_oproj(t - (NT - NR))
         if nm == "fa":
             gate()
         elif nm == "ga":
