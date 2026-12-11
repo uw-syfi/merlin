@@ -94,10 +94,14 @@ def _dev(w: dict, device, float_dtype=BF16) -> dict:
     return out
 
 
-def _hc(w: dict, keep_cat: bool, device) -> dict:
+def _hc(w: dict, keep_cat, device) -> dict:
+    """keep_cat: the hc_mix impl name (or a bool: keep the torch_cat stacked weight)."""
     d = hc_ops.shard_hc_weights(w)
-    if not keep_cat:
+    if keep_cat not in (True, "torch_cat"):
         d["down_inject"] = None  # only hc_mix=torch_cat reads it; saves ~6.6 MB per module
+    if keep_cat == "nki_fused":  # kernel layouts only (the plain GEMM weights would double the 13 MB per module)
+        d = {k: v for k, v in hc_ops.prep_nki(d, head_ops.lnc()).items()
+             if k not in ("down", "up", "inject", "down_inject")}
     return _dev(d, device)
 
 
@@ -132,7 +136,7 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
         d["qsa"] = _dev(qsa_ops.shard_qsa_weights(lw["qsa"], t, tp), device)
     else:
         g = gdn_ops.shard_gdn_weights(lw["gdn"], t, tp)
-        d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=("torch", "nki"))
+        d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=("torch", "nki", ecfg.impls.get("gdn_decode", "torch")))
     d["moe"] = moe_ops.to_device(shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
                                                   shared_full=ecfg.moe_dispatch == "all_to_all"), device)
     if "ple" in lw:
@@ -149,7 +153,9 @@ def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
     EL = 512 // ecfg.ep
     e0 = (rank // (ecfg.world // ecfg.ep)) * EL
     ck.expert_rows = list(range(e0, e0 + EL))
-    keep_cat = ecfg.impls.get("hc_mix") == "torch_cat"
+    keep_cat = ecfg.impls.get("hc_mix")  # hc weight layout follows the hc_mix impl (_hc)
+    if keep_cat == "nki_fused":  # fail at load, not at the first trace, on a config the kernels lack
+        hc_ops.check_nki_config(cfg.rms_norm_eps, cfg.hc_count)
     P = TEXT_PREFIX
     t0 = time.time()
     tp, t = ecfg.tp, rank % ecfg.tp

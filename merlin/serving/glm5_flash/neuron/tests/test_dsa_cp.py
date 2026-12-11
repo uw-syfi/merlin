@@ -629,8 +629,8 @@ def _t512_striped(c, own_fn):
 def test_t512_blocks_equal_row_split(overrides, monkeypatch, path, start, front):
     """Plan 1: a 512-row chunk (8 emulated ranks, the CP-8 striped arena, barrier collectives, the row-packed union
     form on) in the whole-block layout (`block_dup_rows`: nr 128 per rank, the fused front's `rows_t` output or the
-    torch front + `pack_rows_t`, the first 4 of 8 gathered slabs, `arena_union_prep_t` + the row-packed union kernel)
-    equals the strided row split (nr 64, the pool-packed mask, the row permute, PR #67's `arena_union_prep` + union
+    torch front + `pack_rows_t`, the first 4 of 8 gathered slabs, `arena_union_prep_t` (segmented: one
+    `arena_union_prep_t_seg` for every segment) + the row-packed union kernel) equals the strided row split (nr 64, the pool-packed mask, the row permute, PR #67's `arena_union_prep` + union
     kernel) bit for bit on every rank: the chunk-order pool mask and y. Flat: C <= CP_SEG_FROM_TOKENS (the 131k-262k
     buckets' path); segmented: past it (2 segments, the 393k-1M path). The deepest chunk and a mid-bucket start. Union
     kernels: their fp32 semantics (`_union_ref_kernel` / `_union_t_ref_kernel`: the same keys and mask give the same
@@ -657,7 +657,7 @@ def test_t512_blocks_equal_row_split(overrides, monkeypatch, path, start, front)
                 return F.sim_front(q, *a, **kw)  # calls from the rank threads raised "No backend set")
 
         monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", sim)
-    for name in ("arena_union_prep", "arena_union_prep_t"):
+    for name in ("arena_union_prep", "arena_union_prep_t", "arena_union_prep_t_seg"):
         monkeypatch.setattr(dsa, name, functools.partial(lambda f, n, *a, **kw: calls.append((n,)) or f(*a, **kw),
                                                          getattr(dsa, name), name))
     monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", _union_t_ref_kernel)
@@ -670,8 +670,9 @@ def test_t512_blocks_equal_row_split(overrides, monkeypatch, path, start, front)
     old = _t512_striped(c, lambda r: list(range(r, 512, W)))
     got_old = list(calls)
     nseg = 2 if path == "segmented" else 1
-    assert got_new.count(("arena_union_prep_t",)) == W * nseg and ("arena_union_prep",) not in got_new, got_new
-    assert got_old.count(("arena_union_prep",)) == W * nseg and ("arena_union_prep_t",) not in got_old, got_old
+    prep_t = ("arena_union_prep_t_seg",) if path == "segmented" else ("arena_union_prep_t",)  # one per rank and chunk
+    assert [x for x in got_new if x[0].startswith("arena_union")] == [prep_t] * W, got_new
+    assert [x for x in got_old if x[0].startswith("arena_union")] == [("arena_union_prep",)] * (W * nseg), got_old
     if front == "fused":
         assert sorted(x for x in got_new if x[0] == "front") == [("front", 128, 1)] * W
         assert sorted(x for x in got_old if x[0] == "front") == [("front", 64, 0)] * W

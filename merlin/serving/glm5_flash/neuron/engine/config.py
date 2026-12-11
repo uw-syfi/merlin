@@ -78,6 +78,17 @@ class EngineConfig:
     # "channel" (i15-gpu plan 1: re-encoded at load to one fp32 scale per output channel; the per-channel prefill /
     # decode kernels). Every MoE shard of the engine, the MTP layer's included, is built with it.
     expert_scales: str = "block"
+    # glm-8k1k-c1 plan 5: the solo form (spec_solo_rows) runs the iteration's vocab heads world-sharded (the verify head
+    # and the k MTP passes' draft heads: every rank computes every DP group's rows over a 1/dp quarter of its TP vocab
+    # shard, `mhc.head_quarter`). Bitwise the full form's TP heads (device probe j25); the full form keeps them (the
+    # determinism_spec solo_vs_full A/B control). `head_world_on`.
+    head_world: bool = False
+
+    @property
+    def head_world_on(self) -> bool:
+        """glm-8k1k-c1 plan 5: the engine loads and the solo form runs the world-sharded heads (head_world with MTP, a
+        solo bucket and more than one DP group)."""
+        return bool(self.head_world and self.spec_solo_rows and self.world // self.tp > 1)
 
     @property
     def spec_n(self) -> int:

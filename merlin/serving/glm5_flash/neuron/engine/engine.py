@@ -11,7 +11,9 @@ rows. One compiled region per layer:
 
 plus an embed region (vocab-parallel embedding, reduce_scatter(tp)) and two head regions (final mix + norm +
 vocab-parallel lm_head + local argmax; then all_gather + combine + all_gather(world) of the ids, kept separate as in
-the Qwen engine, where a combined head region intermittently picked the runner-up token).
+the Qwen engine, where a combined head region intermittently picked the runner-up token). glm-8k1k-c1 plan 5: the solo
+verify (`EngineConfig.head_world_on`) runs them world-sharded instead (`r_head_world` / `r_combine_world`: every rank
+computes every DP group's rows over a quarter of its vocab shard; the same ids bit for bit).
 
 Round 13: every cross-rank partial is fp32, produced at the source by the ops (MoE / shared expert / dense FFN partials
 of `moe.ffn_partial`, the KDA and DSA o_proj partials): both reduce_scatters sum fp32 and `hc_post` takes the fp32 sum
@@ -311,8 +313,9 @@ def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix,
     base (AgentX stage 0, EngineConfig.arena_tokens): int32 [B] arena offsets of the rows' requests: the caches are the
     layer's token arena (lat, ik / ig = the slots' ik / ig rings, pk) and the op is `dsa.arena_forward` (nrow: decode
     rows per request, the verify block); None: the per-slot caches and `dsa.dsa_forward`.
-    drows (uc-c1 plan 4, static, decode on the arena only; None: every row): the op runs on the group's first drows
-    rows (the solo verify's live block: drows / nrow requests); the other rows' partial is 0, they write nothing."""
+    drows (uc-c1 plan 4, static, decode on the arena only (`_ar`); None: every row): the op runs on the group's first
+    drows rows (the solo verify's live block: drows / nrow requests); the other rows' partial is 0, they write
+    nothing."""
     from ..ops import dsa
 
     hn, cf = mhc.hc_pre_norm(streams, w["hc"]["attn"], w["hc"]["in_norm"], eps, mix_dtype=mix) if hc is None else hc
@@ -337,8 +340,13 @@ def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix,
 
 def _ar(base, nrow: int = 1, drows=None) -> dict:
     """AgentX stage 0: `_attn_dsa`'s arena keywords, only with an arena (the per-slot call keeps its signature);
-    uc-c1 plan 4: drows only when given."""
-    out = {} if base is None else {"base": base, "nrow": nrow}
+    uc-c1 plan 4: drows when given, and (glm-8k1k-c1 plan 2) only with an arena. On the per-slot caches the solo
+    verify elides its KDA sites only: `dsa.dsa_forward`'s decode kernel (K1) rounds a row's softmax denominators by the
+    row's index in its program, which a drows-row call changes for half the live rows (dsa.md "Row-position-independent
+    decode attention"), so the DSA sites keep every row and the live rows stay bitwise the full form's."""
+    if base is None:
+        return {}
+    out = {"base": base, "nrow": nrow}
     if drows is not None:
         out["drows"] = drows
     return out
@@ -495,6 +503,25 @@ def r_combine(vals, ids):
     return _ag(mhc.combine_argmax(v, i), "world")
 
 
+def r_head_world(streams, w_q):
+    """glm-8k1k-c1 plan 5 (`EngineConfig.head_world`, the solo verify): streams [B/tp, 4, D] -> the packed local (max
+    value, id) [dp * B, 2] of EVERY DP group's rows over this rank's quarter `w_q` of its TP vocab shard
+    (`mhc.head_quarter`). The world all-gather of each rank's own final hidden rows is group-major (row g * B + j, as
+    r_head's TP gather orders a group's rows); each row's logits over the quarter are r_head's columns of it, bit for
+    bit (device probe j25)."""
+    h = _ag(mhc.final_hidden(streams, w_q), "world")
+    return mhc.pack_argmax(*mhc.local_argmax(mhc.lm_head_logits(h, w_q), w_q))
+
+
+def r_combine_world(packed, dp: int, tp: int):
+    """plan 5: [dp * B, 2] packed local pairs -> every group's greedy ids in r_combine's layout [world * B] (rank r's
+    copy of its group's B ids at r * B: an exact expand), on every rank: one world all-gather, `combine_argmax` over the
+    world's shards (max value, lowest token id)."""
+    ids = mhc.combine_packed(_ag(packed.unsqueeze(0), "world"))  # [dp * B]
+    B = ids.shape[0] // dp
+    return ids.view(dp, 1, B).expand(dp, tp, B).reshape(dp * tp * B)
+
+
 def r_head_logits(streams, w_head, rows):
     """Full fp32 logits of the selected rows on every rank of the group: [n, V] (sampling path)."""
     h = _ag(mhc.final_hidden(streams, w_head), "tp")[rows]
@@ -644,14 +671,21 @@ class Engine:
             w["ffn"] = moe.shard_ffn(ck, L, rank, world, views=False, scales=ecfg.expert_scales)
             self.w[L] = C.to_device(w, self.dev)
             moe.decode_views(self.w[L]["ffn"])  # the 9 decode slots: views of the device's 10-slot stacks (no copy)
-        self.w_head = C.to_device(mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size), self.dev)
+        w_head = mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size)
+        self.w_head = C.to_device(w_head, self.dev)
+        # glm-8k1k-c1 plan 5: the solo form's world-sharded heads read quarter `group` of this rank's TP shard (a copy,
+        # +39.6 MB; `r_head_world`, `spec._mtp_pass`)
+        hw = bool(ecfg.mtp_k and ecfg.head_world_on)
+        self.w_head_q = C.to_device(mhc.head_quarter(w_head, self.group, self.dp), self.dev) if hw else None
+        del w_head
         self.wm, self.mpools = None, ()
         if ecfg.mtp_k:  # gpu-mtp plan 4: the MTP layer (checkpoint layers.45) and its DSA caches (engine/spec.py)
             assert ecfg.mtp_k in (1, 3), ("MTP k: the KDA chain kernels serve k = 1 (pairs) and k = 3 (chains of 4)", ecfg.mtp_k)
             from . import spec
 
             spec.load(self, ck)
-        self.weight_bytes = _tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
+        self.weight_bytes = (_tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
+                             + _tree_bytes(self.w_head_q))
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
         self.pool_bytes = None
         if not defer_pools:
@@ -902,6 +936,13 @@ class Engine:
         vals, ids = self._compiled("head", r_head)(streams, self.w_head, rows)
         self._throttle(pend, vals)
         return self._compiled("combine", r_combine)(vals, ids)  # [world * n]: every rank's copy of its group's ids
+
+    def _launch_head_world(self, streams, pend: deque):
+        """glm-8k1k-c1 plan 5: `_launch_head` over every row of the bucket in the world-sharded form (the solo verify,
+        `EngineConfig.head_world_on`): the same [world * B] ids, bit for bit. Kept two regions as `_launch_head`."""
+        packed = self._compiled("head_hw", r_head_world)(streams, self.w_head_q)
+        self._throttle(pend, packed)
+        return self._compiled("combine_hw", r_combine_world)(packed, self.dp, self.tp)
 
     def collect(self, h: StepHandle) -> list:
         """Read a launched step's ids back. Prefill: per group the greedy token after its chunk (None = idle group);

@@ -87,9 +87,23 @@ def record(test, **kw):
         f.write(json.dumps(kw) + "\n")
 
 
+def _random_gdn_weights(seed=0, H=2560, hk=16, hv=48, d=128):
+    """Random weights of the real layer shapes and checkpoint dtypes (hosts without the checkpoint)."""
+    g = torch.Generator().manual_seed(seed)
+    rn = lambda *s, sc: (torch.randn(*s, generator=g) * sc).bfloat16()  # noqa: E731
+    C = (2 * hk + hv) * d
+    return {"qkv": rn(C, H, sc=H**-0.5), "z": rn(hv * d, H, sc=H**-0.5), "b": rn(hv, H, sc=H**-0.5),
+            "a": rn(hv, H, sc=H**-0.5), "conv": rn(C, 4, sc=0.3), "A_log": torch.log(torch.rand(hv, generator=g) * 15 + 1),
+            "dt_bias": torch.randn(hv, generator=g) * 0.5, "norm": (1 + 0.1 * torch.randn(d, generator=g)).bfloat16(),
+            "out": rn(H, hv * d, sc=(hv * d) ** -0.5)}
+
+
 @pytest.fixture(scope="module")
 def w_full():
-    return G.load_gdn_weights()
+    try:
+        return G.load_gdn_weights()
+    except FileNotFoundError:
+        return _random_gdn_weights()
 
 
 @pytest.fixture(scope="module")
@@ -498,3 +512,175 @@ def test_tp_decode(w_full, w32, impl, tp):
     errs = dict(rel_y=rel(y_sum, ry), rel_conv=worst["conv"], rel_ssm=worst["ssm"])
     record("tp_decode", impl=impl, B=B, tp=tp, **errs)
     assert errs["rel_y"] < TOL and errs["rel_ssm"] < TOL and errs["rel_conv"] < 1e-2
+
+
+# ------------------------------------------------------------------------------------------------ nki_fused2
+
+
+class _SimKernel:
+    """gdn_decode_fused_tkg through the NKI CPU simulator, launched like the wrap_nki kernel (``k[2](..)``). The
+    simulator writes the numpy ssm pool (arg 2), copied back into the torch pool view afterwards (the device kernel
+    writes the pool buffer)."""
+
+    def __getitem__(self, grid):
+        import ml_dtypes
+        import nki
+
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_decode_nki as K
+
+        def np_(t):
+            t = t.detach().cpu().contiguous()
+            return t.float().numpy().astype(ml_dtypes.bfloat16) if t.dtype == torch.bfloat16 else t.numpy().copy()
+
+        def call(*args):
+            arrs = [np_(a) for a in args]
+            yh, new_conv = nki.simulate(nki.jit(K.gdn_decode_fused_tkg))[grid](*arrs)
+            args[2].copy_(torch.from_numpy(arrs[2]))
+            return tuple(torch.from_numpy(o.astype("float32")).to(torch.bfloat16) for o in (yh, new_conv))
+
+        return call
+
+
+@pytest.fixture
+def fused2_kernel(monkeypatch):
+    if ON_CPU:
+        monkeypatch.setitem(G._K2, "k", _SimKernel())
+
+
+@pytest.mark.parametrize("pad", [False, True])
+def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
+    """impl="nki_fused2" at the profile-A rank shapes (TP4: 4 K / 12 V heads, B=4 x L=2 MTP verify), every rank,
+    partial outputs summed on CPU. vs the fp32 reference AND the torch impl: outputs, both per-position states, and
+    every slot it does not write unchanged (but scratch slot 0).
+    pad: the engine's padded row (slot 0, out_slots 0) and a request whose first out slot is its read slot."""
+    tp, B, L = 4, 4, 2
+    nreal = 3 if pad else B
+    conv0, ssm0 = gen_states(w32, B, seed=77)
+    x = hidden((B, L, 2560), 78)
+    ry, rc, rs = ref_decode(x[:nreal], w32, conv0[:nreal], ssm0[:nreal])
+    dims = G.gdn_dims(tp=tp)
+    nslots = 1 + B + B * L
+    slots = torch.arange(1, B + 1)
+    oslots = torch.arange(B + 1, B + 1 + B * L).reshape(B, L)
+    if pad:
+        slots[nreal], oslots[nreal] = 0, 0
+        oslots[1, 0] = slots[1]  # write position 0's state over the slot it was read from
+    sums = {i: torch.zeros(B, L, 2560) for i in ("torch", "nki_fused2")}
+    worst = {}
+    for r in range(tp):
+        c_r = G.shard_conv_channels(conv0, r, tp, dim=1)
+        s_r = ssm0[:, r * dims.hv : (r + 1) * dims.hv]
+        cp, sp = _pools(dims, nslots)
+        cp[slots[:nreal]], sp[slots[:nreal]] = c_r[:nreal], s_r[:nreal]
+        wd = dev_weights(w_full, tp, r, impls=("torch", "nki_fused2"))
+        res = {i: _decode_dev(x, wd, cp, sp, slots, oslots, dims, i) for i in sums}
+        rc_r = G.shard_conv_channels(rc.flatten(0, 1), r, tp, dim=1).reshape(nreal, L, -1, 3)
+        rs_r = rs[:, :, r * dims.hv : (r + 1) * dims.hv]
+        o_r = oslots[:nreal]
+        for i, (y, cpo, spo) in res.items():
+            sums[i] += y.float()
+            for nm, e in (("conv", rel(cpo[o_r], rc_r)), ("ssm", rel(spo[o_r], rs_r))):
+                worst[f"{i}_{nm}"] = max(worst.get(f"{i}_{nm}", 0.0), e)
+        t, f = res["torch"], res["nki_fused2"]
+        worst["vs_torch_conv_equal"] = worst.get("vs_torch_conv_equal", True) and bool(
+            torch.equal(t[1][o_r], f[1][o_r]))
+        worst["vs_torch_ssm"] = max(worst.get("vs_torch_ssm", 0.0), rel(f[2][o_r], t[2][o_r]))
+        keep = torch.ones(nslots, dtype=torch.bool)
+        keep[o_r.reshape(-1)] = False
+        keep[0] = False  # scratch slot of the padded row: undefined
+        worst["untouched"] = worst.get("untouched", True) and bool(
+            torch.equal(f[1][keep], cp[keep]) and torch.equal(f[2][keep], sp[keep]))
+    errs = dict(rel_y_torch=rel(sums["torch"][:nreal], ry), rel_y_fused2=rel(sums["nki_fused2"][:nreal], ry),
+                rel_y_vs_torch=rel(sums["nki_fused2"][:nreal], sums["torch"][:nreal]), **worst)
+    record("decode_fused2_tp4", B=B, L=L, pad=pad, **errs)
+    assert errs["rel_y_fused2"] < TOL and errs["rel_y_fused2"] <= 1.25 * errs["rel_y_torch"] + 1e-3
+    assert errs["nki_fused2_ssm"] < TOL and errs["nki_fused2_conv"] < 1e-2 and errs["vs_torch_conv_equal"]
+    assert errs["vs_torch_ssm"] < 1e-4 and errs["rel_y_vs_torch"] < 1e-2
+    assert errs["untouched"]  # the in-place writes land only at out_slots
+
+
+def test_fused2_chained_steps(w_full, fused2_kernel):
+    """nki_fused2 over 3 chained decode steps on the same pools, the engine's MTP slot layout (out_slots = the
+    request's k + 1 candidate slots, one of them the read slot; the next step reads the accepted one) and a padded row
+    on scratch slot 0, against the torch impl on its own copy of the pools: after every step the outputs agree, the
+    written conv states are bitwise equal and the written ssm states within 1e-4 rel; the slot outside the batch is
+    unchanged."""
+    tp, B, L, r = 4, 4, 2, 2
+    dims = G.gdn_dims(tp=tp)
+    wd = dev_weights(w_full, tp, r, impls=("torch", "nki_fused2"))
+    g = torch.Generator().manual_seed(5)
+    nslots = 2 + (B - 1) * L
+    cp, sp = G.new_state_pools(nslots, dims, "cpu")
+    cp.normal_(generator=g)
+    sp.normal_(generator=g).mul_(0.05)
+    cand = [[1 + L * b + j for j in range(L)] for b in range(B - 1)]  # request b's MTP slots; the last slot unused
+    acc = [c[0] for c in cand]
+    pools = {i: (cp.clone().to(dev()), sp.clone().to(dev())) for i in ("torch", "nki_fused2")}
+    live = torch.ones(nslots, dtype=torch.bool)
+    live[0] = False
+    for step in range(3):
+        slots = torch.tensor(acc + [0])
+        oslots = torch.tensor(cand + [[0] * L])
+        x = hidden((B, L, 2560), 90 + step)
+        out = {}
+        for i, (c, s) in pools.items():
+            def f(x, cpool, spool, sl, osl, i=i):
+                return G.gdn_decode(x, wd, cpool, spool, sl, osl, dims, impl=i)
+
+            out[i] = run(f, x.to(dev()), c, s, slots.to(dev()), oslots.to(dev()))
+        (c0, s0), (c1, s1) = (tuple(t.cpu() for t in pools[i]) for i in ("torch", "nki_fused2"))
+        d = dict(step=step, rel_y=rel(out["nki_fused2"][:B - 1], out["torch"][:B - 1]),
+                 conv=bool(torch.equal(c1[live], c0[live])), rel_ssm=rel(s1[live], s0[live]),
+                 untouched=bool(torch.equal(s1[-1], sp[-1]) and torch.equal(c1[-1], cp[-1])),
+                 changed=not bool(torch.equal(s1[1:-1], sp[1:-1])))
+        record("decode_fused2_chained", **d)
+        assert d["rel_y"] < 1e-2 and d["rel_ssm"] < 1e-4 and all(d[k] for k in ("conv", "untouched", "changed")), d
+        acc = [c[(b + step + 1) % L] for b, c in enumerate(cand)]  # accept a different position per request
+
+
+def test_fused2_region_contract():
+    """Consumed-pools contract of nki_fused2 (the kernel writes the ssm pool behind torch's back): in the engine's
+    step program only the GDN stages name the gdn_conv / gdn_ssm pools, and the decode stage does nothing with them
+    after the gdn_decode call; in gdn_decode the nki_fused2 branch returns straight from the kernel call."""
+    import ast
+    import inspect
+    import re
+
+    src = (Path(G.__file__).parents[1] / "engine" / "program.py").read_text()  # (importing it needs torch_xla)
+    assert len(re.findall(r"gdn_(?:conv|ssm)\.", src)) == 8  # prefill and decode stage: call + reads list, each
+    fns = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == "gdn"]
+
+    def calls(node, name):
+        return [c for c in ast.walk(node) if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == name]
+
+    dec = [f for f in fns if calls(f, "gdn_decode")]
+    assert len(dec) == 1
+    body = dec[0].body
+    i = next(k for k, st in enumerate(body) if calls(st, "gdn_decode"))
+    for st in body[i + 1:]:
+        assert "gdn_conv" not in ast.unparse(st) and "gdn_ssm" not in ast.unparse(st), ast.unparse(st)
+    g = inspect.getsource(G.gdn_decode)
+    assert 'if impl == "nki_fused2":\n        return _decode_fused2(' in g
+
+
+def test_fused2_self_test(w_full, fused2_kernel):
+    """The engine's startup self-test of nki_fused2 (profile-A rank shard) passes, and catches a faulty kernel."""
+    dims = G.gdn_dims(tp=4)
+    wd = dev_weights(w_full, 4, 1, impls=("torch", "nki_fused2"))
+    eager = None if not ON_CPU else (lambda fn, *a: tree_cpu(fn(*a)))
+    r = G.fused2_self_test(wd, dims, dev(), run=eager)
+    assert r["conv_equal"] and r["rel_ssm"] < 1e-4 and r["untouched"]
+    if ON_CPU:
+        good = G._K2["k"]
+
+        class _Bad:
+            def __getitem__(self, grid):
+                def call(*a):
+                    yh, nc = good[grid](*a)
+                    a[2].mul_(1.01)  # every ssm state off by 1%, written slots included
+                    return yh, nc
+                return call
+
+        G._K2["k"] = _Bad()
+        with pytest.raises(RuntimeError):
+            G.fused2_self_test(wd, dims, dev(), run=eager)

@@ -117,8 +117,8 @@ class Profile:
     slots: int = SLOTS
     # c64-mtp plan 1: the MTP verify row buckets per DP group (k + 1 rows per request; used when MTP_K): R1 / C128
     # serve 16 requests per group at k = 1 (32 rows: the gpu-mtp C 128 service), C64 8 (16 rows: routed MoE M 64, the
-    # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 1 (the
-    # 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2). C1 .. C4 (k = 1) pad to the 16-row bucket.
+    # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 / C1 1
+    # (the 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2, glm-8k1k-c1 plan 1). C2 / C4 (k = 1) pad to the 16-row bucket.
     spec_rows: tuple[int, ...] = (16,)
     # c16-mtp-r1 plan 2: the profile's MTP draft length when GLM_MTP is unset (frontend.main sets it for the ranks)
     mtp_k: int = 1
@@ -156,8 +156,11 @@ class Profile:
     # H 0: off (the plain prefill / decode alternation).
     coalesce: tuple[int, int] = (2, 0)
     # uc-c1 plan 4: the smallest verify bucket's solo form (EngineConfig.spec_solo: only block 0 live in every group ->
-    # the attention sites on its rows only)
+    # the attention sites on its rows only; on the per-slot caches the KDA sites only, glm-8k1k-c1 plan 2)
     spec_solo: bool = False
+    # glm-8k1k-c1 plan 5: the solo form also world-shards the iteration's vocab heads (EngineConfig.head_world; bitwise
+    # the full form's TP heads, which the full form keeps)
+    head_world: bool = False
     # glm-agentx-c1-p90 plan 3: decode priority (ReplicaScheduler defer_steps): while a request streams, other requests'
     # prefill chunks wait, up to prefill_defer_steps() decode iterations, instead of alternating 1:1 with decode
     decode_priority: bool = False
@@ -179,7 +182,13 @@ class Profile:
 
 PROFILES = {
     "R1": Profile("R1", None, DECODE_BUCKETS, None, spec_rows=(16, 32)),
-    "C1": Profile("C1", 1, (8,), 1),
+    # glm-8k1k-c1 plan 1: C8's MTP settings. One request's k = 3 8-row iteration (~29.97 ms, check p50) costs no more
+    # than its k = 1 16-row one (~30.58 ms) and commits 3.00 tokens instead of 1.86. Plan 2: its solo form (one
+    # request: only block 0 is ever live), the 34 KDA chain sites on its 4 rows (stage B quad + N, 114.5 vs the ip_q
+    # quad's 147.6 us at 8 rows, bitwise), the DSA sites on all 8 (`engine._ar`). Plan 5: its 4 vocab heads an
+    # iteration (verify + 3 drafts) over the replica's 32 ranks, a quarter of each TP shard per rank (0.389 -> 0.120 ms
+    # a call, device probe j25; bitwise, head_world)
+    "C1": Profile("C1", 1, (8,), 1, spec_rows=(8,), mtp_k=3, spec_solo=True, head_world=True),
     "C2": Profile("C2", 2, (8,), 1),
     "C4": Profile("C4", 4, (8,), 1),
     # c8-mtp-r1 plan 2 / c16-mtp-r1 plan 2: MTP k = 3 (AL 3.00) in the 8-row verify bucket: 1 (C8) / 2 (C16) requests x
@@ -529,7 +538,7 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         long_chunk_from=prof.long_from, long_chunk_bucketed=prof.long_bucketed,
                         decode_buckets=prof.decode_buckets,
                         context_buckets=prof.context_buckets, mtp_k=MTP_K, spec_rows=prof.spec_rows,
-                        spec_solo=prof.spec_solo,
+                        spec_solo=prof.spec_solo, head_world=prof.head_world,
                         spec_context_buckets=prof.spec_context_buckets or SPEC_CONTEXT_BUCKETS,
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width

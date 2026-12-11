@@ -23,6 +23,7 @@ import time
 import torch
 
 from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
@@ -45,7 +46,8 @@ def _reset_slot(pools: dict, slot):
 
 
 def _debug_logits(streams, w_final, w_head, rows, eps: float = 1e-6, hc: int = 4):
-    x, _ = hc_ops.hc_mix_torch(streams, w_final["norm"], w_final["down"], w_final["up"], None, eps, hc)
+    fn = hc_ops.hc_mix_nki if "nki_wd" in w_final else hc_ops.hc_mix_torch
+    x, _ = hc_ops.call_mix(fn, streams, w_final, eps, hc)
     return head_ops.lm_head_torch(x.index_select(0, rows), w_head["lm_head"]).contiguous()
 
 
@@ -84,6 +86,11 @@ class Engine:
         W = load_rank_weights(ecfg, rank, self.dev, log=log)
         self.cfg = W["cfg"]
         self.weights = W
+        if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test first
+            gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
+            gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, log=log)
+        if ecfg.impls.get("hc_mix") == "nki_fused":  # new kernels: device self-test before serving
+            hc_ops.nki_self_test(self.dev, self.cfg.hidden_size, log=log)
         self.state = StateManager(ecfg, self.cfg, W, self.dev, self.n_groups, self.own)
         env = {"w.head": prog.tensors_only(W["head"]), "w.final_hc": prog.tensors_only(W["final_hc"])}
         layers = dict(W["layers"])

@@ -28,6 +28,11 @@ Implementations (``IMPLS[op][impl]``):
     "nki"        nkilib.experimental.gdn kernels: gdn_cte (schur) for the prefill core, gdn_tkg for the decode
                  core (incl. l2norm/gating/RMSNorm), gdn_conv1d_prefill/decode for the conv.
     "nki_fused"  gdn_block_tkg decode megakernel (in_proj + conv + GQA + recurrence + norm), out_proj in torch.
+    "nki_fused2" (decode only, opt-in) ``gdn_decode_nki.gdn_decode_fused_tkg``: ONE kernel from the in_proj output
+                 to the out_proj input (conv window gather by slot, conv, l2norm, gating, L-token recurrence with every
+                 per-position state, gated RMSNorm) that stores the new ssm states straight into the pool at out_slots;
+                 in_proj / out_proj GEMMs and the conv-state index_put in torch. Consumed-pools contract: see
+                 ``gdn_decode``.
 
 Flash-Next uses a SIGMOID output gate; the nkilib kernels hard-code SiLU(z). The nki paths neutralise the
 in-kernel gate (see ``_SILU_ONE_Z``) and apply ``w * sigmoid(z)`` outside the kernel.
@@ -162,6 +167,8 @@ def prepare_gdn_weights(w: dict, device, dtype=torch.bfloat16, impls=("torch",))
         pass
     if "nki_fused" in impls:
         d.update(_fused_block_weights(d))
+    if "nki_fused2" in impls:
+        d.update(_fused2_weights(d))
     return {k: v.to(device) for k, v in d.items()}
 
 
@@ -763,11 +770,19 @@ def gdn_decode(x, w, conv_pool, ssm_pool, slots, out_slots, dims: GDNDims, impl:
     request i is written to out_slots[i, j] (for L = 1 pass slots[:, None]; for MTP verify the engine keeps
     L candidate slots and adopts the one of the last accepted token). Padded batch rows should point at a
     scratch slot. Returns y [B, L, H] (TP partial sum).
-    impl: "torch", "nki" (conv decode kernel + gdn_tkg), "nki_fused" (gdn_block_tkg, L = 1 only).
+    impl: "torch", "nki" (conv decode kernel + gdn_tkg), "nki_fused" (gdn_block_tkg, L = 1 only), "nki_fused2" (one
+    NKI kernel from the in_proj output to the out_proj input that writes the ssm pool itself).
+    CONTRACT of "nki_fused2" (consumed pools, as glm5_flash's kda_decode_in_place): the kernel writes ssm_pool behind
+    torch's back (no index_put, so the compiled region does not see a mutation; conv_pool is written by index_put).
+    A region calling it must not read or pass on the two pools after the call (it could see the old values); the next
+    region (next layer / step) sees the new states. Rows must write distinct out_slots, except padded rows, which share
+    scratch slot 0 (its contents are undefined afterwards, as with index_put).
     gather: "index" | "nki"; core_barrier: fusion barriers around the torch decode core; None = the measured
     ``decode_region_policy``. barrier: fusion barrier before the ssm scatter (off: slower for decode).
     """
     B, L, _ = x.shape
+    if impl == "nki_fused2":
+        return _decode_fused2(x, w, conv_pool, ssm_pool, slots, out_slots, dims)
     if gather is None or core_barrier is None:
         # MTP verify (L > 1, all per-position states): the barriers/NKI gather hit compile cliffs (tp=1 L=4
         # B=5: 46 ms with them vs 1.3 ms without), so verify uses the plain path.
@@ -849,6 +864,98 @@ def _block_tkg(x, w, conv_s, ssm_s, dims: GDNDims):
     return core.reshape(B, 1, dims.hv, dims.dv), new_conv[:, :, 1:], S
 
 
+# --------------------------------------------------------------------------------------------- nki_fused2
+
+
+def _fused2_weights(d: dict) -> dict:
+    """gdn_decode_fused_tkg constants: conv taps channel-major [128, C/128, K] fp32 and the aux block
+    [128, 1 + 2 HV] fp32 = [norm weight | dt_bias (replicated) | -exp(A_log) (replicated)]."""
+    conv = d["conv"].float()
+    C, K = conv.shape
+    hv = d["A_log"].shape[0]
+    cm = conv.reshape(C // 128, 128, K).permute(1, 0, 2).contiguous()
+    aux = torch.cat([d["norm"].float().reshape(128, 1), d["dt_bias"].float().reshape(1, hv).expand(128, hv),
+                     (-torch.exp(d["A_log"].float())).reshape(1, hv).expand(128, hv)], dim=1).contiguous()
+    return {"conv_cm": cm, "gdn_aux": aux}
+
+
+_K2: dict = {}
+
+
+def _fused2_kernel():
+    if "k" not in _K2:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import gdn_decode_nki as K
+
+        _K2["k"] = wrap_nki(nki.jit(K.gdn_decode_fused_tkg))
+    return _K2["k"]
+
+
+def _decode_fused2(x, w, conv_pool, ssm_pool, slots, out_slots, dims: GDNDims):
+    """impl="nki_fused2": in_proj GEMM -> gdn_decode_fused_tkg (LNC2 grid) -> out_proj GEMM. The kernel reads the
+    pools by slot and stores the B L new ssm states into ssm_pool at out_slots itself (slots clamped to the pool;
+    consumed-pools contract, see gdn_decode); the B L new conv states go to conv_pool by index_put."""
+    B, L, H = x.shape
+    S = conv_pool.shape[0]
+    yin = F.linear(x.reshape(B * L, H), w["qkvzba"])
+    sl = slots.reshape(1, B).clamp(0, S - 1).to(torch.int32)
+    osl = out_slots.reshape(1, B * L).clamp(0, S - 1).to(torch.int32)
+    yh, new_conv = _fused2_kernel()[2](yin, conv_pool.view(S, -1), ssm_pool.view(S, -1), sl, w["conv_cm"],
+                                       w["gdn_aux"], osl)
+    conv_pool[out_slots.reshape(-1)] = new_conv.reshape(B * L, *conv_pool.shape[1:])
+    return F.linear(yh, w["out"]).reshape(B, L, -1)
+
+
+def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, run=None, log=print) -> dict:
+    """Device self-test of impl "nki_fused2" against "torch" on fixed inputs at the profile-A decode shape (B x L,
+    the engine's padded row on scratch slot 0, one position written over its own read slot). Raises RuntimeError on
+    a mismatch: y rel > 1e-2, a written conv state not bitwise equal, ssm rel > 1e-4, a non-written slot changed, or
+    non-finite output. ``run(fn, *args)``: how to run one region (default: ``runtime.compile`` on ``device``)."""
+    if run is None:
+        from ..runtime import compile as rt_compile
+
+        def run(fn, *args):
+            return rt_compile(fn)(*args).cpu()
+
+    g = torch.Generator().manual_seed(1234)
+    S = 1 + B + B * L
+    cp, sp = new_state_pools(S, dims, "cpu")
+    cp.normal_(generator=g)
+    sp.normal_(generator=g).mul_(0.05)
+    x = torch.randn(B, L, dims.hidden, generator=g).bfloat16()
+    slots = torch.arange(1, B + 1)
+    oslots = torch.arange(B + 1, B + 1 + B * L).reshape(B, L)
+    slots[B - 1], oslots[B - 1] = 0, 0  # padded row
+    oslots[0, 0] = slots[0]  # position 0 written over its own read slot
+    impl = "nki_fused2"
+    res = {}
+    for im in ("torch", impl):
+        c, s = cp.clone().to(device), sp.clone().to(device)
+
+        def fn(x, c, s, sl, osl, im=im):
+            return gdn_decode(x, w, c, s, sl, osl, dims, impl=im).contiguous()
+
+        y = run(fn, x.to(device), c, s, slots.to(device), oslots.to(device))
+        res[im] = (y.float(), c.cpu(), s.cpu())
+    (yt, ct, st), (yf, cf, sf) = res["torch"], res[impl]
+    n = B - 1
+    o = oslots[:n].reshape(-1)
+    keep = torch.ones(S, dtype=torch.bool)
+    keep[o] = False
+    keep[0] = False
+    rel = lambda a, b: float((a - b).norm() / b.norm().clamp_min(1e-30))  # noqa: E731
+    r = dict(rel_y=rel(yf[:n], yt[:n]), conv_equal=bool(torch.equal(cf[o], ct[o])), rel_ssm=rel(sf[o], st[o]),
+             untouched=bool(torch.equal(sf[keep], sp[keep]) and torch.equal(cf[keep], cp[keep])),
+             finite=bool(torch.isfinite(yf[:n]).all()))
+    ok = r["rel_y"] < 1e-2 and r["conv_equal"] and r["rel_ssm"] < 1e-4 and r["untouched"] and r["finite"]
+    log(f"gdn_decode {impl} self-test {'ok' if ok else 'FAILED'}: {r}")
+    if not ok:
+        raise RuntimeError(f"gdn_decode {impl} self-test failed: {r}")
+    return r
+
+
 # --------------------------------------------------------------------------------------------- registry
 
 IMPLS: dict[str, dict] = {
@@ -871,6 +978,7 @@ IMPLS: dict[str, dict] = {
         "torch": lambda *a, **k: gdn_decode(*a, impl="torch", **k),
         "nki": lambda *a, **k: gdn_decode(*a, impl="nki", **k),
         "nki_fused": lambda *a, **k: gdn_decode(*a, impl="nki_fused", **k),
+        "nki_fused2": lambda *a, **k: gdn_decode(*a, impl="nki_fused2", **k),
     },
 }
 

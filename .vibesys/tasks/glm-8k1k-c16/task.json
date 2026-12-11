@@ -1,0 +1,5 @@
+{
+ "suite": "8k1k",
+ "profile": "C16",
+ "concurrency": 16
+}

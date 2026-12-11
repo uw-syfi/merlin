@@ -88,8 +88,9 @@ def test_syn_accept_diffusion():
 AL = {1: 1.86, 3: 3.0}
 # (profile, k): the served k = 1 profiles, C32 at k = 3 (c32r1 plan 2: 4 requests x 4 rows in the 16-row
 # bucket), C16 / C8 at k = 3 (c16-mtp-r1 / c8-mtp-r1 plan 2: 2 / 1 requests x 4 rows in the 8-row bucket) and
-# c8-mtp plan 1's wide k = 3 ladder on R1 (spec_rows 8 .. 64)
-PK = [("R1", 1), ("C64", 1), ("C32", 1), ("C32", 3), ("C16", 3), ("C8", 3), ("R1", 3)]
+# c8-mtp plan 1's wide k = 3 ladder on R1 (spec_rows 8 .. 64); C1 at k = 3 (glm-8k1k-c1 plan 2: one request per
+# group, the 8-row bucket's solo form)
+PK = [("R1", 1), ("C64", 1), ("C32", 1), ("C32", 3), ("C16", 3), ("C8", 3), ("R1", 3), ("C1", 3)]
 
 
 def _engine(mode, profile="R1", k=1):

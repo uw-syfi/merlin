@@ -430,3 +430,36 @@ def combine_argmax(vals, ids):
     best = vals.max(dim=0, keepdim=True).values
     cand = torch.where(vals == best, ids, torch.full_like(ids, 2**31 - 1))
     return cand.min(dim=0).values
+
+
+# glm-8k1k-c1 plan 5 (the world-sharded head, `EngineConfig.head_world`): rank (g, t) of a 32-rank replica computes
+# the logits of EVERY DP group's rows over quarter g of its TP vocab shard t (154880 = 8 x 19360 = 32 x 4840: no
+# padding), so each vocab column is still computed once per row, by the same F.linear at the same precision; one world
+# all-gather of the packed local (max value, id) pairs and `combine_argmax` over the 32 shards (lowest id on ties: a
+# shard's max() returns its first index and the minimum is taken over token ids, not ranks) give every group's ids.
+# Device probe glm-8k1k-c1 j25 (one LNC2 core, the real lm_head): every logit of the 32 quarters on 32 rows is bitwise
+# the TP head's matching columns ([8 x 19360] per group), on random, checkpoint-derived and MTP-form hidden and on
+# planted ties (duplicated lm_head rows tie bit for bit; the lowest id wins in both forms); lm_head_logits +
+# local_argmax 0.3885 ms at [8 x 19360] vs 0.1190-0.1198 ms per [32 x 4840] quarter.
+
+
+def head_quarter(w: dict, part: int, parts: int) -> dict:
+    """The rows [part * Q, (part + 1) * Q) of a TP head shard `w` (`shard_head`; Q = its padded rows / parts) as a head
+    shard of its own: a contiguous copy of those lm_head rows, start + part * Q, valid clamped to [0, Q] (the padded
+    rows of the last shard stay masked), the final norm. CPU tensors (the engine moves the result to the device)."""
+    per = w["lm_head"].shape[0]
+    assert per % parts == 0, ("the quarter split needs a divisible shard", per, parts)
+    q = per // parts
+    valid = torch.clamp(w["valid"] - part * q, 0, q).to(w["valid"].dtype)
+    return {"lm_head": w["lm_head"][part * q:(part + 1) * q].clone(), "start": w["start"] + part * q,
+            "valid": valid, "norm": w["norm"]}
+
+
+def pack_argmax(vals, ids):
+    """Local (max value [N] fp32, id [N] int32) -> [N, 2] fp32 (ids < 2^24 are exact in fp32): one all-gather."""
+    return torch.stack([vals, ids.to(torch.float32)], -1)
+
+
+def combine_packed(packed):
+    """[S, N, 2] packed pairs of S shards -> greedy ids [N] int32 (`combine_argmax`)."""
+    return combine_argmax(packed[..., 0], packed[..., 1].to(torch.int32))
