@@ -11,9 +11,9 @@
 
 ![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
 
-![GLM-5.3-Flash: 16x Trn2 vs. H100 / H200 on 8k/1k and AgentX](docs/assets/glm5_flash_pareto.svg)
+![GLM-5.3-Flash: 16x Trn2 vs. 8x H100 / 8x H200 on 8k/1k and AgentX](docs/assets/glm5_flash_pareto.svg)
 
-*GLM-5.3-Flash tokens per dollar vs. interactivity: 8k/1k at median interactivity (left), AgentX at P90 interactivity (right); H100/H200 are SemiAnalysis InferenceX baselines.*
+*GLM-5.3-Flash tokens per dollar vs. interactivity: 8k/1k at median interactivity (left), AgentX at P90 interactivity (right); 8x H100 / 8x H200 are SemiAnalysis InferenceX baselines.*
 
 ---
 
