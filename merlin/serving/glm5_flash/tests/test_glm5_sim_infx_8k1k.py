@@ -83,15 +83,38 @@ def test_c16_on_main_is_the_j4_configuration():
 
 
 def test_c1_on_32_ranks_serves_one_request_at_a_time_on_replica_0():
-    # One k=1 request in one DP group of the B16 block: the dead-row credit would price it ~3.4 ms under the
-    # measured one-request iteration (30.6 ms), so the preset carries its own rows with no credit.
+    # One k=1 request in one DP group of the B16 block: the dead-row credit would price it ~3 ms under the measured
+    # one-request iteration (30.21 ms in-run at context 7680, j15), so the preset carries its own rows with no credit.
     credit_priced = X.InfxCostModel(X.PRESETS["c64_k1_bf16"], dp=4).price_step(_verify(2, 16, c=7680)).total_ms
-    assert credit_priced < X.C1_DP32_ITER_MS[7680] - 3.0
-    assert X.PRESETS["c1_dp32_k1"].row_credit_ms == 0.0
-    res = X.run_infx_8k1k("C1", X.PRESETS["c1_dp32_k1"], mtp_k=1)
-    assert res["completed"] == 10 and res["waves_timed"] == [10, 0]
-    assert [r["waves"] for r in res["replicas"]] == [12, 0]  # ties go to replica 0, as in campaign C1 j2
-    assert res["replicas"][0]["steps_prefill"] == 12  # one 8192-token chunk a prompt
+    assert credit_priced < X.C1_DP32_ITER_MS[7680] - 2.9
+    assert X.PRESETS["c1_dp32_k1"].row_credit_ms == X.PRESETS["c1_dp32_k3"].row_credit_ms == 0.0
+    for preset, ov, k in (("c1_dp32_k1", X._B16K1, 1), ("c1_dp32_k3", None, 3)):
+        res = X.run_infx_8k1k("C1", X.PRESETS[preset], profile_overrides=ov, mtp_k=k)
+        assert res["completed"] == 10 and res["waves_timed"] == [10, 0]
+        assert [r["waves"] for r in res["replicas"]] == [12, 0]  # ties go to replica 0, as in campaign C1 j2
+        assert res["replicas"][0]["steps_prefill"] == 12  # one 8192-token chunk a prompt
+
+
+def test_c1_on_main_is_k3_in_the_8_row_bucket():
+    # glm-8k1k-c1 plan 1: C1 serves C8's MTP settings, so the expectation needs no overrides. Its table is the
+    # j15-fitted k=1 B16 table moved by the one-request checks' k=3 B8 - k=1 B16 delta; the prefill is j15's.
+    p, c8 = S.PROFILES["C1"], S.PROFILES["C8"]
+    assert (p.spec_rows, p.mtp_k, p.rows_per_group, p.decode_buckets) == ((8,), 3, 1, (8,))
+    assert (c8.spec_rows, c8.mtp_k, c8.rows_per_group, c8.decode_buckets) == (p.spec_rows, p.mtp_k, 1, (8,))
+    e = X.EXPECTATIONS["glm-8k1k-c1"]
+    assert (e["preset"], e["overrides"], e["mtp_k"]) == ("c1_dp32_k3", None, 3)
+    k1, k3 = X.PRESETS["c1_dp32_k1"], X.PRESETS["c1_dp32_k3"]
+    assert X.C1_K3_B8_VS_K1_B16_MS == pytest.approx(-0.613)
+    assert [r[:3] for r in k3.iter_ms] == [("spec", 3, 8)] * 3 and k3.prefill_ms == k1.prefill_ms
+    assert [b[3] for b in k3.iter_ms] == [a[3] for a in k1.iter_ms]
+    assert all(b[4] - a[4] == pytest.approx(X.C1_K3_B8_VS_K1_B16_MS) for a, b in zip(k1.iter_ms, k3.iter_ms))
+    j15 = X.MEASURED["glm-8k1k-c1/j15"]
+    assert (j15["preset"], j15["overrides"], j15["mtp_k"]) == ("c1_dp32_k1", X._B16K1, 1)
+    ex = X.expectation("glm-8k1k-c1")
+    assert ex["tput_per_chip"] == pytest.approx(50.6, abs=0.05)
+    assert (round(ex["range"][0], 1), round(ex["range"][1], 1)) == (49.7, 51.0)
+    assert ex["median_tpot_ms"] == pytest.approx(9.90, abs=0.01) and ex["iter_ms"] == pytest.approx(29.67, abs=0.01)
+    assert ex["result"]["replicas"][0]["steps_decode"] < 0.65 * j15["iterations"]  # AL 3.00 vs 1.86
 
 
 def test_client_run_accounting_c8():

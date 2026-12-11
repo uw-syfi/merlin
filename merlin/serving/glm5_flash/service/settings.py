@@ -117,8 +117,8 @@ class Profile:
     slots: int = SLOTS
     # c64-mtp plan 1: the MTP verify row buckets per DP group (k + 1 rows per request; used when MTP_K): R1 / C128
     # serve 16 requests per group at k = 1 (32 rows: the gpu-mtp C 128 service), C64 8 (16 rows: routed MoE M 64, the
-    # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 1 (the
-    # 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2). C1 .. C4 (k = 1) pad to the 16-row bucket.
+    # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 / C1 1
+    # (the 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2, glm-8k1k-c1 plan 1). C2 / C4 (k = 1) pad to the 16-row bucket.
     spec_rows: tuple[int, ...] = (16,)
     # c16-mtp-r1 plan 2: the profile's MTP draft length when GLM_MTP is unset (frontend.main sets it for the ranks)
     mtp_k: int = 1
@@ -179,7 +179,9 @@ class Profile:
 
 PROFILES = {
     "R1": Profile("R1", None, DECODE_BUCKETS, None, spec_rows=(16, 32)),
-    "C1": Profile("C1", 1, (8,), 1),
+    # glm-8k1k-c1 plan 1: C8's MTP settings. One request's k = 3 8-row iteration (~29.97 ms, check p50) costs no more
+    # than its k = 1 16-row one (~30.58 ms) and commits 3.00 tokens instead of 1.86
+    "C1": Profile("C1", 1, (8,), 1, spec_rows=(8,), mtp_k=3),
     "C2": Profile("C2", 2, (8,), 1),
     "C4": Profile("C4", 4, (8,), 1),
     # c8-mtp-r1 plan 2 / c16-mtp-r1 plan 2: MTP k = 3 (AL 3.00) in the 8-row verify bucket: 1 (C8) / 2 (C16) requests x
