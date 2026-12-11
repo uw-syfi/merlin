@@ -33,7 +33,8 @@ so a preset (`InfxSteps`) is a measured in-service step table:
   is 31.3 / 28.9 / 27.7 ms at 0.3 / 4.2 / 6.1 dead rows (C32 / C16 / C8), about 0.6 ms a row. The credit holds
   for DP groups that are loaded alike. It does not hold for one request in one group (C1 on the 32-rank layout): a
   k=1 B16 iteration of one request measures 30.6 ms, and the credit prices it at 27.2. Such presets carry their own
-  rows with no credit (`c1_l64`, `c1_dp32_k1`, `c1_dp32_k3`, `c1_dp32_k3_solo`);
+  rows with no credit (`c1_l64`, `c1_dp32_k1`, `c1_dp32_k3`, `c1_dp32_k3_solo`, `c1_dp32_k3_solo_j22`,
+  `c1_dp32_k3_solo_hw`);
 - the host time before each prefill step, which falls outside the timer. It is 0 in every preset: the calibration
   runs' durations, -0.7% to +0.7% off without it, leave no room to fit it.
 
@@ -529,6 +530,18 @@ C1_K3_B8_VS_K1_B16_MS = round(29.97 - 30.583, 3)  # -0.613
 # partials cost up to +0.1 ms (uc-c1 plan 4). The DSA sites keep all 8 rows (`engine._ar`). No run yet.
 C1_SOLO_VS_FULL_MS = -1.1
 
+# Plans 1 + 2 in service (ccdb3dd): the one-request solo iteration, replica 0, measures 28.95 ms p50 in glm-8k1k-c1
+# j21's check and 29.01 / 28.97 / 29.02 ms means over three ~7700-token requests in j22's k=3 arm (8704 bucket), flat
+# over contexts as one-request iterations are (j15): 0.4-0.5 ms above c1_dp32_k3_solo's 8s rows (28.50-28.62).
+# c1_dp32_k3_solo_j22 carries the measured 29.0 ms as its 8s rows.
+C1_SOLO_ITER_MS = 29.0
+# Plan 5 (`Profile.head_world`, C1's solo form): the 4 vocab heads an iteration (verify + 3 drafts) world-sharded over
+# the replica's 32 ranks, 0.389 -> 0.120 ms a call (device probe j25, one LNC2 core, the real lm_head; bitwise), less
+# ~0.016 ms for the 4x larger gathers: 4 x 0.269 - 0.016 = 1.06 ms; the plan's central -1.03 (27.97 ms an iteration;
+# low 28.20, high 27.60). The plan's stage 2 (eh_proj by output columns, -0.33 ms) changed a draft of the solo_vs_full
+# A/B in glm-8k1k-c1 j26 and is not served. No run yet.
+C1_HEAD_WORLD_MS = -1.03
+
 # C16 on main (#115) serves the configuration of campaign c16-mtp-r1 j4 (5eb50b7b): MTP k=3, 2 requests x 4 verify
 # rows in the 8-row bucket, block-scaled experts, the bf16 front, chunk 8192. The two commits have the same Profile,
 # EngineConfig, warm-up shapes and wave capacity, and the same module switches on that path (dsa.PK_BF16, block scales,
@@ -610,6 +623,16 @@ PRESETS["c1_dp32_k3_solo"] = replace(
     source="c1_dp32_k3 + the solo form's 34 KDA sites at 4 rows (kda.md issue 18 chain kernels: -1.1 ms)",
     iter_ms=PRESETS["c1_dp32_k3"].iter_ms + tuple(("spec", 3, "8s", c, round(ms + C1_SOLO_VS_FULL_MS, 3))
                                                   for _, _, _, c, ms in PRESETS["c1_dp32_k3"].iter_ms))
+# Plans 1 + 2 as measured (C1_SOLO_ITER_MS on every 8s row), and C1 on main with plan 5 (+ C1_HEAD_WORLD_MS)
+PRESETS["c1_dp32_k3_solo_j22"] = replace(
+    PRESETS["c1_dp32_k3_solo"], name="c1_dp32_k3_solo_j22",
+    source="c1_dp32_k3_solo with its 8s rows at the solo iteration plans 1 + 2 measure in service (glm-8k1k-c1 j21 "
+           "28.95 ms p50, j22 29.0 ms mean, flat)",
+    iter_ms=PRESETS["c1_dp32_k3"].iter_ms + tuple(("spec", 3, "8s", c, C1_SOLO_ITER_MS)
+                                                  for _, _, _, c, _ in PRESETS["c1_dp32_k3"].iter_ms))
+PRESETS["c1_dp32_k3_solo_hw"] = PRESETS["c1_dp32_k3_solo_j22"].shifted(
+    "spec", 3, "8s", C1_HEAD_WORLD_MS, name="c1_dp32_k3_solo_hw",
+    source="c1_dp32_k3_solo_j22 + plan 5's world-sharded vocab heads (device probe j25: -1.03 ms)")
 
 # The latency layout's profile at this base (PR #120 settings.PROFILES["C1"]): one 64-rank replica, 4096-token chunks
 L64_C1 = {"replicas": 1, "world": 64, "slots": 3, "mtp_k": 0, "chunk": 4096}
@@ -692,7 +715,9 @@ def reproduce(run: str) -> dict[str, Any]:
 # - C1 on 32 ranks (k=3 B8, plan 1): an in-run iteration from 0.25 ms under the table's (51.0) up to k=1 B16's j15
 #   iteration (49.7); the checks' k=3 B8 p50 with no check-to-run offset, plus 0.12 ms for the 2 more live rows' 512
 #   pools, gives 49.95. Its solo form (plan 2) adds the KDA sites' saving, from the kernels' 1.125 ms with no pad cost
-#   to 0.7 ms (plan 2's kill line): 52.8 with plan 1's high end, 50.7 with its low end;
+#   to 0.7 ms (plan 2's kill line): 52.8 with plan 1's high end, 50.7 with its low end. Plans 1 + 2 measure 29.0 ms
+#   in service (c1_dp32_k3_solo_j22: 51.65); plan 5 (c1_dp32_k3_solo_hw, 27.97 ms) from its kill line (a 28.40 ms
+#   iteration, 0.6 ms saved: 52.6) to its high end (27.60 ms: 54.0);
 # - C16: merlin's k=3 B8 warm pairs against the campaign's, up to +0.7 ms an iteration.
 # `glm-8k1k-c1` is main's C1, the two 32-rank replicas. `glm-8k1k-c1@l64` is the latency layout (the l64 C1 band
 # above), if its stack lands.
@@ -708,10 +733,10 @@ EXPECTATIONS: dict[str, dict[str, Any]] = {
                     "basis": "c8-mtp-r1 j5 (PR #115 config); cross-check C16 k=3 from the same table"},
     "glm-8k1k-c16": {"profile": "C16", "overrides": None, "mtp_k": 3, "preset": "c16_k3", "band": (-0.03, 0.02),
                      "basis": "c16-mtp-r1 j4 (5eb50b7b; main's C16 configuration and switches); c8_k3 prices it -1.7%"},
-    "glm-8k1k-c1": {"profile": "C1", "overrides": None, "mtp_k": 3, "preset": "c1_dp32_k3_solo",
-                    "band": (-0.031, 0.009),
-                    "basis": "no k=3 run of main's 32-rank C1: merlin C1 j15 (k=1 B16) + the one-request checks' "
-                             "k=3 B8 - k=1 B16 (-0.613 ms) + the solo form's KDA sites at 4 rows (-1.1 ms)"},
+    "glm-8k1k-c1": {"profile": "C1", "overrides": None, "mtp_k": 3, "preset": "c1_dp32_k3_solo_hw",
+                    "band": (-0.014, 0.012),
+                    "basis": "no k=3 run of main's 32-rank C1: plans 1 + 2's solo iteration in service (j21 / j22, "
+                             "29.0 ms) + plan 5's world-sharded vocab heads (j25 probe, -1.03 ms)"},
     "glm-8k1k-c1@l64": {"profile": "C1", "overrides": L64_C1, "mtp_k": 0, "preset": "c1_l64", "band": (-0.06, 0.02),
                         "basis": "campaign l64 C1 j49 at the served commit the port names (5f413543); no merlin l64 "
                                  "run"},

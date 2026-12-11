@@ -120,27 +120,48 @@ def test_c1_on_main_is_k3_in_the_8_row_bucket():
     assert rep["steps_decode"] < 0.65 * j15["iterations"]  # AL 3.00 vs 1.86
 
 
-def test_c1_on_main_is_the_solo_form():
+def test_c1_solo_form_rows():
     # glm-8k1k-c1 plan 2: one request per iteration, so every iteration is the 8-row bucket's solo form ("8s", the 34
-    # KDA sites on block 0's 4 rows): c1_dp32_k3's rows moved by C1_SOLO_VS_FULL_MS. The expectation needs no
-    # overrides.
+    # KDA sites on block 0's 4 rows): c1_dp32_k3's rows moved by C1_SOLO_VS_FULL_MS (plan 2's prediction).
     p = S.PROFILES["C1"]
     assert p.spec_solo and not any(S.PROFILES[n].spec_solo for n in ("C2", "C4", "C8", "C16", "C32", "C64", "C128"))
-    e = X.EXPECTATIONS["glm-8k1k-c1"]
-    assert (e["preset"], e["overrides"], e["mtp_k"]) == ("c1_dp32_k3_solo", None, 3)
     k3, solo = X.PRESETS["c1_dp32_k3"], X.PRESETS["c1_dp32_k3_solo"]
     assert X.C1_SOLO_VS_FULL_MS == pytest.approx(-1.1)
     assert solo.iter_ms[:3] == k3.iter_ms and [r[:3] for r in solo.iter_ms[3:]] == [("spec", 3, "8s")] * 3
     assert [b[3] for b in solo.iter_ms[3:]] == [a[3] for a in k3.iter_ms]
     assert all(b[4] - a[4] == pytest.approx(X.C1_SOLO_VS_FULL_MS) for a, b in zip(k3.iter_ms, solo.iter_ms[3:]))
     assert (solo.prefill_ms, solo.row_credit_ms) == (k3.prefill_ms, 0.0)
-    ex = X.expectation("glm-8k1k-c1")
-    assert ex["tput_per_chip"] == pytest.approx(52.3, abs=0.05)
-    assert (round(ex["range"][0], 1), round(ex["range"][1], 1)) == (50.7, 52.8)
-    assert ex["median_tpot_ms"] == pytest.approx(9.53, abs=0.01) and ex["iter_ms"] == pytest.approx(28.57, abs=0.01)
+    res = X.run_infx_8k1k("C1", solo, mtp_k=3)
+    assert res["tput_per_chip"] == pytest.approx(52.3, abs=0.05)
+    assert res["median_tpot_ms"] == pytest.approx(9.53, abs=0.01)
+    assert res["replicas"][0]["decode_step_ms_mean"] == pytest.approx(28.57, abs=0.01)
     full = X.run_infx_8k1k("C1", k3, mtp_k=3)  # the same schedule, every iteration 1.1 ms shorter
-    assert ex["result"]["replicas"][0]["steps_decode"] == full["replicas"][0]["steps_decode"]
-    assert full["replicas"][0]["decode_step_ms_mean"] - ex["iter_ms"] == pytest.approx(1.1, abs=0.01)
+    assert res["replicas"][0]["steps_decode"] == full["replicas"][0]["steps_decode"]
+    assert full["replicas"][0]["decode_step_ms_mean"] - res["replicas"][0]["decode_step_ms_mean"] == pytest.approx(
+        1.1, abs=0.01)
+
+
+def test_c1_on_main_is_the_solo_form_with_world_heads():
+    # glm-8k1k-c1 plan 5: plans 1 + 2's solo iteration as measured in service (29.0 ms: j21 / j22) and plan 5's
+    # world-sharded vocab heads (C1_HEAD_WORLD_MS, device probe j25) on every 8s row. The expectation needs no
+    # overrides (Profile.head_world is C1's).
+    assert S.PROFILES["C1"].head_world
+    e = X.EXPECTATIONS["glm-8k1k-c1"]
+    assert (e["preset"], e["overrides"], e["mtp_k"]) == ("c1_dp32_k3_solo_hw", None, 3)
+    solo, j22, hw = (X.PRESETS[n] for n in ("c1_dp32_k3_solo", "c1_dp32_k3_solo_j22", "c1_dp32_k3_solo_hw"))
+    assert (X.C1_SOLO_ITER_MS, X.C1_HEAD_WORLD_MS) == (29.0, -1.03)
+    assert j22.iter_ms[:3] == hw.iter_ms[:3] == solo.iter_ms[:3]
+    assert [r[:4] for r in j22.iter_ms[3:]] == [r[:4] for r in hw.iter_ms[3:]] == [r[:4] for r in solo.iter_ms[3:]]
+    assert [r[4] for r in j22.iter_ms[3:]] == [29.0] * 3
+    assert [r[4] for r in hw.iter_ms[3:]] == pytest.approx([27.97] * 3)
+    assert (hw.prefill_ms, hw.row_credit_ms) == (solo.prefill_ms, 0.0)
+    base = X.run_infx_8k1k("C1", j22, mtp_k=3)
+    assert base["tput_per_chip"] == pytest.approx(51.65, abs=0.01)
+    ex = X.expectation("glm-8k1k-c1")
+    assert ex["tput_per_chip"] == pytest.approx(53.35, abs=0.01)
+    assert (round(ex["range"][0], 1), round(ex["range"][1], 1)) == (52.6, 54.0)
+    assert ex["median_tpot_ms"] == pytest.approx(9.32, abs=0.01) and ex["iter_ms"] == pytest.approx(27.97, abs=0.01)
+    assert ex["result"]["replicas"][0]["steps_decode"] == base["replicas"][0]["steps_decode"]
 
 
 def test_cost_model_prices_the_solo_form_from_its_own_rows():

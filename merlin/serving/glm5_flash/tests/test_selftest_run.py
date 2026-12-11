@@ -657,7 +657,8 @@ def test_8k1k_profiles_never_reach_the_arena_prefill_paths():
 
 def test_watchdog_scale_per_test(monkeypatch):
     """Integration plan 7: `run` arms each test's watchdog once, at TIMEOUT_S times its `TEST_TIMEOUT_SCALE` (dsa_t512_union
-    2: two cold debug regions per bucket, ~480 s on the UC profiles; dsa_union_t and the others 1)."""
+    2: two cold debug regions per bucket, ~480 s on the UC profiles; glm-8k1k-c1 plan 5's head_world 2: 9 small
+    regions; dsa_union_t and the others 1)."""
     armed = []
     monkeypatch.setattr(selftest._Watchdog, "arm", lambda self, test, t: armed.append((test, t)))
     cases = [Case("dsa_t512_union_c262144", "dsa_t512_union", lambda: 1e-3),
@@ -667,4 +668,4 @@ def test_watchdog_scale_per_test(monkeypatch):
     out, code, _ = _run(cases, timeout_s=100.0)
     assert code is None and len(out) == 4
     assert armed == [("dsa_t512_union", 200.0), ("dsa_union_t", 100.0)], armed
-    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0}
+    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0, "head_world": 2.0}
