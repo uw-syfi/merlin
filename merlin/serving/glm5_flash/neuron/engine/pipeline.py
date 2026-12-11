@@ -48,7 +48,7 @@ def decode_launch_fb(eng, batches, prev, src_rows: list[list[int]]):
     `prev`'s group-g batch. `prev` must not have been collected yet (its throttle deque is carried on)."""
     assert len(src_rows) == len(batches)
     assert prev.kind == "decode" and prev.keep is not None, "the previous step must be an uncollected decode step"
-    if getattr(eng, "l64", None) is not None:  # the latency layout's rows, fed from the previous step's ids
+    if eng.l64 is not None:  # the latency layout's rows, fed from the previous step's ids
         if eng.ecfg.l64_rows == 1:
             return eng.l64_decode_launch(batches, fed=prev.out, pend=prev.keep[2])
         return eng.l64_decode_launch(batches, pend=prev.keep[2], src_rows=src_rows, prev=prev)

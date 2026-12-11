@@ -18,7 +18,7 @@ of every row), so the mHC kernels, the router and the DSA front run redundantly 
           gate, sigmoid top-8) -> 8 R (row, expert) items + the shared slice -> the packed slice kernel. Dense FFN
           (layers 0-2): rank r's 192 features of the 12288 as 6 packed 32-feature slices, weight 1.
   head    final mix + norm, vocab-parallel lm_head over 64 shards, local (max, id) -> AG(world) -> combine (max value,
-          lowest id): every rank gets the same greedy ids (and the global top-1 minus top-2 logit margin).
+          lowest id): every rank gets the same greedy ids.
 
 Cross-rank sums. 1 row: each layer sum runs inside the next mHC boundary kernel (`mhc_l64_nki.gpost_pre_norm_z` /
 `gpost`: an in-kernel all-reduce within groups of n contiguous ranks while the kernel runs the previous boundary's
@@ -235,23 +235,17 @@ def r_embed_fb(prev_out, idx, w_head, hc: int):
 
 
 def r_head(streams, w_head):
-    """The vocab-parallel lm_head -> (greedy ids [R] int32, global top-1 minus top-2 logit [R] fp32)."""
+    """The vocab-parallel lm_head -> greedy ids [R] int32 (every shard's local (max, id), AG(world), combine)."""
     lg = mhc.lm_head_logits(mhc.final_hidden(streams, w_head), w_head)
     v, i = mhc.local_argmax(lg, w_head)
-    t2 = torch.topk(lg, 2, dim=-1).values  # [R, 2]
     R = v.shape[0]
-    vals = _ag(torch.cat([v.view(1, R), t2.t()], 0)).view(WORLD, 3, R)
-    ids = _ag(i.view(1, R))
-    out = mhc.combine_argmax(vals[:, 0], ids)
-    top = torch.topk(vals[:, 1:].permute(2, 0, 1).reshape(R, -1), 2, dim=-1).values
-    return out, top[:, 0] - top[:, 1]
+    return mhc.combine_argmax(_ag(v.view(1, R)), _ag(i.view(1, R)))
 
 
 def r_step(ids, w_head, hc: int, pattern, ws, pools, slots, start, n_valid, Cb, mix, eps):
-    """One row: the whole decode step (embed, all layers, head) in one launch -> (ids, margin, streams)."""
+    """One row: the whole decode step (embed, all layers, head) in one launch -> (ids, streams)."""
     s = r_block(pattern, r_embed(ids, w_head, hc), ws, pools, slots, start, n_valid, Cb, mix, eps)
-    out, mg = r_head(s, w_head)
-    return out, mg, s
+    return r_head(s, w_head), s
 
 
 # ------------------------------------------------------------------------------------------- state handoff
@@ -478,7 +472,7 @@ class L64Decode:
         <= B; the rest are padding rows on scratch slot 0 at position 0 with n_valid 0). ids [B] int32 (device); or
         fb = (prev_out, idx), the pipelined form (ids None): the tokens gathered on device from the previous step's ids
         inside the embed region (`r_embed_fb`). keep receives the step's input tensors (the caller holds them until
-        collect). -> (ids [B], margins [B], fed ids [B])."""
+        collect). -> (ids [B], fed ids [B])."""
         B = int(ids.shape[0] if fb is None else fb[1].shape[0])
         n = len(rows)
         assert 1 <= n <= B, (n, B)
@@ -502,10 +496,10 @@ class L64Decode:
 
         if B == 1 and fb is None:  # the whole step in one launch
             pat, Ls = self.seg1
-            out = self._f("step_" + pat, r_step)(ids, self.w_head, self.cfg.hc_mult, pat, *args(pat, Ls))
-            self.last_streams = out[2]
-            self._push(out[0], pend)
-            return out[0], out[1], ids
+            out, self.last_streams = self._f("step_" + pat, r_step)(ids, self.w_head, self.cfg.hc_mult, pat,
+                                                                    *args(pat, Ls))
+            self._push(out, pend)
+            return out, ids
         if fb is None:
             streams = self._f("embed", r_embed)(ids, self.w_head, self.cfg.hc_mult)
         else:
@@ -517,5 +511,5 @@ class L64Decode:
             self._push(streams, pend)
         out = self._f("head", r_head)(streams, self.w_head)
         self.last_streams = streams
-        self._push(out[0], pend)
-        return out[0], out[1], ids
+        self._push(out, pend)
+        return out, ids

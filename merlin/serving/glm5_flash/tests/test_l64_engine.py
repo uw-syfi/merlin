@@ -28,8 +28,7 @@ from merlin.serving.glm5_flash.service.scheduler import DecodeRow, PrefillChunk 
 def _ecfg(rows: int, slots: int) -> EngineConfig:
     """A latency-layout engine half: TP8 x DP4 on 32 of the launch's 64 ranks."""
     return EngineConfig(world=32, tp=8, slots=slots, cmax=S.CMAX, prefill_buckets=S.PREFILL_BUCKETS,
-                        decode_buckets=(8,), context_buckets=S.CONTEXT_BUCKETS, decode_layout="l64", l64_rows=rows,
-                        halves=2)
+                        decode_buckets=(rows,), context_buckets=S.CONTEXT_BUCKETS, decode_layout="l64")
 
 
 class FakeL64:
@@ -43,9 +42,8 @@ class FakeL64:
     def launch_rows(self, ids, rows, pend, keep=None, fb=None):
         self.calls.append(dict(ids=None if ids is None else ids.tolist(), rows=list(rows),
                                fb=None if fb is None else fb[1].tolist()))
-        B = len(ids) if fb is None else len(fb[1])
         src = ids if fb is None else torch.cat([fb[0], torch.zeros(1, dtype=fb[0].dtype)])[fb[1].long()]
-        return src + 1, torch.zeros(B), src
+        return src + 1, src
 
 
 def _engine(rows: int = 4, slots: int = 2):
@@ -59,9 +57,9 @@ def _engine(rows: int = 4, slots: int = 2):
 
 def test_config():
     e = _ecfg(4, 2)
-    assert e.dp == 4 and e.pgroups == 8
+    assert e.dp == 4 and e.halves == 2 and e.pgroups == 8 and e.l64_rows == 4  # halves: 64 launch ranks / 32
     d = EngineConfig()
-    assert (d.decode_layout, d.l64_rows, d.halves, d.pgroups) == ("dp", 1, 1, d.dp)
+    assert (d.decode_layout, d.halves, d.pgroups) == ("dp", 1, d.dp)
     # the latency layout's prefill halves never decode, so their MoE shards load no decode copy slots
     assert d.dp_decode and not e.dp_decode
 
@@ -83,7 +81,7 @@ def test_launch_flatten_pad_handoff_collect():
     assert c["ids"] == [11, 12, 13, 0] and c["rows"] == [(1, 8000), (2, 8100), (4, 7000)]
     # scheduler group 1 = DP group 0 of half 1 (launch ranks 32..63), group 3 = DP group 1 of half 1
     assert sorted(eng.l64.handoffs) == [(32, 0, 1, 2), (32, 1, 1, 4)] and not eng._l64_dirty
-    assert h.shape == ("decode", 8, 8192) and h.groups == [1, 1, 0, 1, 0, 0, 0, 0]
+    assert h.shape == ("decode", 4, 8192) and h.groups == [1, 1, 0, 1, 0, 0, 0, 0]  # the 4-row bucket
     # pipelined: group 1's request ended; the rows of groups 0 and 3 fed from h's ids on device
     b2 = [[DecodeRow(1, 8001, -1)], [], [], [DecodeRow(1, 7001, -1)]] + [[]] * 4
     h2 = PL.decode_launch_fb(eng, b2, h, [[0], [], [], [0]] + [[]] * 4)
@@ -97,7 +95,7 @@ def test_launch_flatten_pad_handoff_collect():
 def test_one_row_feeds_the_previous_id():
     eng = _engine(1, 3)
     h = eng.decode_launch([[DecodeRow(2, 8000, 11)]] + [[]] * 7)
-    assert eng.l64.calls[-1] == dict(ids=[11], rows=[(2, 8000)], fb=None)
+    assert eng.l64.calls[-1] == dict(ids=[11], rows=[(2, 8000)], fb=None) and h.shape == ("decode", 1, 8192)
     PL.decode_launch_fb(eng, [[DecodeRow(2, 8001, -1)]] + [[]] * 7, h, [[0]] + [[]] * 7)
     assert eng.l64.calls[-1] == dict(ids=[12], rows=[(2, 8001)], fb=None)  # h's on-device id, no gather
     assert eng.collect(h) == [[12]] + [[]] * 7
@@ -117,8 +115,10 @@ def _decoder(S_=5):
     def fake_f(name, fn):
         def call(*a):
             seen.append((name, a))
-            if name in ("head",) or name.startswith("step_"):
-                return torch.zeros(len(a[0]) if name.startswith("step_") else 3, dtype=torch.int32), None, None
+            if name == "head":
+                return torch.zeros(3, dtype=torch.int32)
+            if name.startswith("step_"):
+                return torch.zeros(len(a[0]), dtype=torch.int32), None
             return torch.zeros(1)
         return call
 

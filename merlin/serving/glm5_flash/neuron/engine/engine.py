@@ -1062,9 +1062,12 @@ class Engine:
 
         e = self.ecfg
         assert e.mtp_k == 0 and not e.arena_tokens and not e.kda_snaps, "the latency layout serves plain decode"
+        assert len(e.decode_buckets) == 1, ("the latency layout's one row bucket", e.decode_buckets)
         self.grank = dist.get_rank()
-        assert dist.get_world_size() == self.world * e.halves, (dist.get_world_size(), self.world, e.halves)
-        self.halves, self.half = e.halves, self.grank // self.world
+        self.halves = dist.get_world_size() // self.world  # the launch's prefill halves
+        assert self.halves == e.halves and self.halves * self.world == dist.get_world_size(), \
+            (dist.get_world_size(), self.world, e.halves)
+        self.half = self.grank // self.world
         self.l64 = L64Decode(self.grank, dist.get_world_size(), slots=self._l64_slots(), cmax=e.cmax,
                              layers=self.layers, log=self.log, buckets=tuple(e.context_buckets),
                              hc={L: self.w[L]["hc"] for L in self.layers}, ck=ck)
@@ -1122,7 +1125,7 @@ class Engine:
         R = self.ecfg.l64_rows
         if not 1 <= len(rows) <= R:
             raise ValueError(f"the latency decode layout runs 1..{R} rows per step, got {len(rows)}")
-        B, Cb = self.ecfg.decode_shape(max(len(b) for b in batches), max(r.pos for _, r in rows))
+        B, Cb = self.ecfg.decode_shape(R, max(r.pos for _, r in rows))  # B = R: the layout's one row bucket
         pend = deque() if pend is None else pend
         for g, row in rows:
             if (g, row.slot) in self._l64_dirty:
@@ -1146,8 +1149,8 @@ class Engine:
             ids = None
         else:
             ids = self._i32([r.token for _, r in rows] + [0] * (R - len(rows)))
-        out_ids, margin, ids = self.l64.launch_rows(ids, lrows, pend, keep=keep, fb=fb)
-        return StepHandle("decode", out_ids, R, ("l64", ids, pend, margin, keep, fb), ("decode", B, Cb),
+        out_ids, ids = self.l64.launch_rows(ids, lrows, pend, keep=keep, fb=fb)
+        return StepHandle("decode", out_ids, R, ("l64", ids, pend, keep, fb), ("decode", B, Cb),
                           [len(b) for b in batches], self.l64.last_streams)
 
     def decode_meta(self, rows, B: int, Cb: int) -> dict:

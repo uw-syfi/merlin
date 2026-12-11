@@ -9,6 +9,9 @@ from dataclasses import asdict, dataclass, field
 # snapshot; the accepted state is stored in place). engine/spec.next_state rotates over kall [P, R]. c8-mtp plan 1:
 # R = k + 1 (`EngineConfig.kda_ring`); KDA_RING is the k = 1 value, kept for old callers.
 KDA_RING = 2
+# The latency layout's launch (engine/l64.py WORLD): its decode replica spans this many ranks, prefilled by
+# L64_WORLD / world Engines (the prefill halves).
+L64_WORLD = 64
 
 
 @dataclass(frozen=True)
@@ -85,13 +88,10 @@ class EngineConfig:
     head_world: bool = False
     # The latency layout (engine/l64.py): "dp" decodes on this layout; "l64" prefills on it and decodes on the 64-rank
     # latency replica over every core of the launch, this layout being one of its `halves` prefill halves of `world`
-    # ranks. l64_rows: the latency decode's row bucket (every step runs this many rows, padded; 1 = C1). The
-    # scheduler's groups are then the `pgroups` = dp x halves (half, group) pairs, interleaved: scheduler group v is
-    # group v // halves of half v % halves, so the least-loaded placement alternates halves and each half prefills its
-    # own requests' chunks.
+    # ranks; its one decode bucket is the latency decode's row bucket (`l64_rows`). The scheduler's groups are then the
+    # `pgroups` = dp x halves (half, group) pairs, interleaved: scheduler group v is group v // halves of half
+    # v % halves, so the least-loaded placement alternates halves and each half prefills its own requests' chunks.
     decode_layout: str = "dp"
-    l64_rows: int = 1
-    halves: int = 1
 
     @property
     def head_world_on(self) -> bool:
@@ -148,6 +148,17 @@ class EngineConfig:
     @property
     def dp(self) -> int:
         return self.world // self.tp
+
+    @property
+    def halves(self) -> int:
+        """The launch's prefill halves: L64_WORLD / world on the latency layout (2 at world 32), else 1."""
+        return L64_WORLD // self.world if self.decode_layout == "l64" else 1
+
+    @property
+    def l64_rows(self) -> int:
+        """The latency decode's row bucket (every step runs this many rows, padded; 1 = C1): the layout's one decode
+        bucket (the profile's concurrency)."""
+        return self.decode_buckets[-1]
 
     @property
     def pgroups(self) -> int:
