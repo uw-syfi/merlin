@@ -405,7 +405,7 @@ class _Builder:
             qnames = [f"{L}.q", f"{L}.gate", f"{L}.kn", f"{L}.vn", f"{L}.groups", f"{L}.valid"]
             if self.pre:
                 def front(env, L=L):
-                    q, gate, k, v, groups, valid = qsa_ops.qsa_prefill_front(
+                    q, gate, k, v, groups, valid = qsa_ops.prefill_front_fn(imp, env, L)(
                         env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"],
                         env["positions"], env["seq_end"], env["block_table"], select_impl=imp["qsa_select"],
                         scores_impl=imp["qsa_scores"])
@@ -417,7 +417,7 @@ class _Builder:
                     attn = imp["qsa_prefill_attn"]
                     if attn == "auto":
                         attn = qsa_ops.prefill_attn_auto(bt.shape[-1] * qsa_ops.BLOCK_SIZE)
-                    env[f"{L}.ay_part"] = qsa_ops.qsa_prefill_back(
+                    env[f"{L}.ay_part"] = qsa_ops.prefill_back_fn(imp, env, L)(
                         env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.kn"], env[f"{L}.vn"], env[f"{L}.groups"],
                         env[f"{L}.valid"], env[f"qsa_cache.{L}"], env["positions"], bt, env[f"w.{L}.qsa"]["o_proj"],
                         attn_impl=attn)

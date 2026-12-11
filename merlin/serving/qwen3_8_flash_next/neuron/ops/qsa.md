@@ -24,7 +24,8 @@ chunk T and the batch B.
 | `indexer_compress` (+ `indexer_compress_write`) | torch | Mean of 4 raw keys (fp32, then bf16), Gemma norm, RoPE at position 4j. The write covers every group that completes in the step. Prefill computes T/4+1 groups from the raw pool, so the open group can straddle chunk boundaries; decode computes one group. Incomplete or padded groups are written to the NULL block. |
 | `indexer_scores` | torch (fp32 matmul), torch_bf16 | `sum_h relu(q_h·k)/sqrt(128)`. The fp32 version is the default because ranking is sensitive to rounding of the dot products; the bf16 version runs at the same speed (scores are not a bottleneck). |
 | `indexer_select` | torch (`torch.topk`; above 16384 groups, an exact two-stage top-k), **nki** (`vllm_neuron.functional.topk`, the rotational NKI top-k kernel) | Returns `groups [B,Tq,513]` and `valid [B,Tq,2052]`. If C/4 ≤ 512, it skips the top-k: the selection is every visible group, i.e. the reference's dense-causal regime. Exact ties: the score is lowered by `col·1e-30`, so zero-ties break toward the lower group, as the reference's stable sort does. The **default** select impl for the mixers is nki. |
-| `qsa_sparse_attention` | torch_dense, torch_sparse, nki | See below. |
+| `indexer_select_mask` | torch (radix), nki (`qsa_select_nki`) | Round 9 (opt-in): the same selection as a group mask `[B, Tq, C/4]`, exact top-512 by radix select, ties to the lower group. |
+| `qsa_sparse_attention` | torch_dense, torch_sparse, nki | See below. Round 9 adds `qsa_prefill_attn_masked` (nki: `qsa_prefill_nki`), prefill over the group mask. |
 | `qsa_output` | torch | `o_proj(attn·sigmoid(gate))`; a row-parallel partial sum at tp>1. |
 | `qsa_prefill` / `qsa_decode` | per attention impl | The whole mixer (project … o_proj, including the cache write, compress, scores and select) as **one region**. |
 | `QSAMixer2` (`qsa_{prefill,decode}_{front,back}`) | per attention impl | The same mixer as **two regions**: front = project + write + compress + scores + select; back = attention + output. See the in-graph gather penalty below. |
@@ -157,6 +158,75 @@ C = 8192 (`[6, 512, 8192]`, 100 MB per QSA layer) spilled to HBM.
     the chunk loop, and `_dense_mask` takes its early return), C = 2048 prefill (nki) and C = 16384 prefill
     (torch_sparse).
   - Later edits should follow the same rule: change lines in place and append new code at the end.
+
+### Round 9: masked prefill (group-mask front + NKI masked flash attention back), opt-in
+
+Engine impl `qsa_prefill_masked` (default `"off"`; `"nki"` turns it on). It applies to prefill chunks with
+2048 < C ≤ 8192, T a multiple of 128 and one KV head per rank (tp ≥ 2); every other case keeps the default path.
+`program.py` calls `qsa.prefill_front_fn` / `prefill_back_fn`, which return the unchanged `qsa_prefill_front` /
+`qsa_prefill_back` unless the rule holds (static on shapes).
+
+- **Front** (`qsa_prefill_front_masked`): the same projections, cache writes, compress and fp32 scores, then the
+  selection as a **group mask** `[1, T, C/4]` bf16 instead of group ids. No top-k:
+  - `qsa_select_nki.qsa_select_mask` (one NKI kernel, `select_impl="nki"`, the engine's `qsa_select` default)
+    finds the exact 512th-largest value per row by radix select on the fp32 order key (a sign pass + 31 binary
+    passes; each pass one fused compare + count per 128-row tile), then keeps everything above it plus the first
+    `512 - #above` exact ties in group order. It is glmflash `dsa_prefill_front_long_nki`'s phase 2 with one row
+    per partition. `indexer_select_mask` is the same algorithm in torch (`select_impl="torch"`; the CPU reference).
+  - The values are `_select`'s: `score - col·1e-30` for visible groups (-0.0 → +0.0), -inf for the rest. Rows with
+    ≤ 512 visible groups keep all of them.
+  - The `groups` / `valid` slots of the region boundary carry the mask and `aux [T, 4]` (nvis, (pos+1) % 4).
+- **Back** (`qsa_prefill_back_masked` → `qsa_prefill_nki.qsa_prefill_attn_masked`): glmflash's DSA scan kernel
+  (`dsa_prefill_long_nki`, scan form) with QSA's operands. Per 128-row block one `fori_loop` over 2048-key
+  superblocks up to the block's last row (`trips`: a chunk early in its bucket does not scan the empty tail); per
+  superblock K / V by scalar-offset HWDGE reads of the gathered context, K^T by TensorE transposes, the token bias
+  (selected group ×4, or the open group's tail) from the mask, and per head (6 at tp4) logits in fp32 PSUM,
+  bias + max, exp with the fused row sum, P^T, P @ V into an fp32 accumulator with online-softmax rescaling.
+  P is bf16, as in torch_dense. No [Hq, T, C] fp32 logits in HBM, no one-hot mask.
+- **Exactness of the selected set.** The mask is the set of `_select`'s group ids whenever the top-512 boundary has
+  no exact non-zero fp32 tie. At such a tie the mask keeps the lower group (the reference's stable sort), while
+  the NKI rotational top-k (today's default) and `torch.topk` give no order: on crafted ties (`tests/
+  test_qsa_masked.py::_scores`, 11 equal non-zero scores straddling the boundary) the rotational top-k differed from
+  the reference set in 2 of 512 rows at C = 8192, the mask in none. Zero ties are ordered by the `col·1e-30`
+  lowering in both. On every random-weight case (no exact ties) the device mask equals the default selection
+  bitwise.
+- **Region A/B** (device, one LNC2 core, profile-A rank shapes: T = 512, tp4 = 6 Q / 1 KV head, random weights and
+  caches, the production front / back regions; median device ms of 20 runs, 3 interleaved rounds, spread ≤ 0.005 ms;
+  `bench` scratch `ab_qsa.py`; y rel err vs the fp32 attention of the default's own selection, o_proj included):
+
+  | bucket, chunk start | front default → masked (torch radix / **NKI select**) | back default → masked | front + back saved | y rel err default / masked (row max) | mask == default selection |
+  |---|---|---|---|---|---|
+  | C = 4096, 3584 | 1.589 → 0.893 / **0.807** | 1.524 → **0.375** | 1.93 | 3.29e-3 / 3.26e-3 (3.6e-3 / 3.5e-3) | yes (bitwise) |
+  | C = 8192, 7680 (4 superblocks) | 1.925 → 1.197 / **0.950** | 2.238 → **0.623** | 2.59 | 3.31e-3 / 3.28e-3 (3.5e-3 / 3.5e-3) | yes |
+  | C = 8192, 4096 (3 superblocks) | 1.929 → 1.197 / **0.950** | 2.240 → **0.505** | 2.71 | 3.31e-3 / 3.27e-3 (3.6e-3 / 3.6e-3) | yes |
+
+  Sub-ops (C = 8192, 7680): fp32 scores 0.32, select = NKI top-k 1.29 → torch radix 0.57 (NKI select: ~0.32 by
+  difference); back = K / V gather 0.04 + kernel 0.52 + o_proj; the kernel is TensorE-bound (per superblock and
+  head 10k PE columns: logits 4k, P^T 2k, P @ V 4k).
+- **Engine step A/B** (device, one core, profile-A engine config with layers 0-7 = 2 QSA layers (3, 7) + the MTP
+  layer, random weights, block granularity, one prefill chunk T = 512 at the end of its bucket; device ms per step,
+  median of 20; arms in separate processes, interleaved off / nki / off / nki):
+
+  | step | off (r1 / r2) | nki (r1 / r2) | saved | per QSA layer |
+  |---|---|---|---|---|
+  | prefill C = 4096 | 41.794 / 41.791 | 37.311 / 37.315 | 4.48 | 2.24 |
+  | MTP prefill C = 4096 | 7.176 / 7.177 | 5.065 / 5.063 | 2.11 | 2.11 |
+  | prefill C = 8192 | 45.503 / 45.516 | 38.160 / 38.167 | 7.35 | 3.67 |
+  | MTP prefill C = 8192 | 9.023 / 9.021 | 5.449 / 5.451 | 3.57 | 3.57 |
+
+  The engine saves more than the standalone regions (2.24 vs 1.93 ms per layer at 4k, 3.67 vs 2.59 at 8k): in the
+  block regions the default's front / back share a NEFF with the GDN / MoE layers, where the dense back's 100 MB
+  fp32 logits and the one-hot mask cost more than alone. (The harness's step outputs are not reproducible across
+  processes even for the default arm, rel 1.3 off vs off, so the step A/B is timing only; parity is from the region
+  checks above and `tests/test_qsa_masked_device.py`.)
+- **Projection** (qwen_ctx convention: prefill step ~225 ms, 25% of device time; 12 QSA layers + MTP per step): an
+  8k prompt's 16 chunks are 4 at C = 2048 (unchanged), 4 at 4096 (12 x 2.24 + 2.11 = 29.0 ms saved) and 8 at 8192
+  (12 x 3.67 + 3.57 = 47.6 ms, measured at the bucket's end; chunks earlier in the bucket run fewer superblocks).
+  Average 31.1 ms per prefill step: 1 / (1 - 0.25 x 31.1 / 225) - 1 = **+3.6%** projected tok/s (+5.6% if every
+  prefill step were a C = 8192 chunk). Decode is unchanged.
+- **Tests**: `tests/test_qsa_masked.py` (CPU + NKI simulator: select == `_select` without non-zero ties, == the
+  reference with ties; both kernels simulated at LNC2; engine dispatch), `tests/test_qsa_masked_device.py` (device
+  parity at C = 4096 / 8192 and the select kernel on crafted ties).
 
 ## Paged KV cache
 
