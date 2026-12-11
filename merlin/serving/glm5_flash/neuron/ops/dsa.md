@@ -1604,16 +1604,16 @@ Not measured / limits:
 
 Option A serves 32 verify rows per DP group (8 requests x 4 rows, MTP k = 3) on a CP-16 arena. The select kernels
 capped B at 16 (`BMAX = 8` rows per program), so `cp_select_uses_kernel(32, Pl, 16)` was False and cp_decode ran the
-torch selection. Two routes, both opt-in (`GLM_DSA_CP_SELECT_B32`, default "0": B > 16 keeps the torch path; B <= 16
-routes exactly as before, odd B > 8 included):
-- "kernel": `dsa_cp_select_nki.BMAX` = 16 rows per program, one launch. The local kernel holds rows x Pl / 128 <=
-  `LOCAL_ELEMS` = 2048 (the SBUF of the proven 8-row 1M bucket at cp 8), i.e. Pl <= 16384: every cp 16 bucket up to
-  1M. The merge kernel needs no bound (NT = 4 cp = 64).
-- "split": `dsa._CpSelectRows` wraps each kernel caller and runs B > 16 as 16-row launches (rows sliced by base_r's
-  length; the merge's flat all-gather by its row axis), any Pl.
+torch selection. Now `dsa_cp_select_nki.BMAX` = 16 rows per program, and `cp_select_uses_kernel` routes even B in
+(16, 32] to one launch of the kernels (no flag; B <= 16 routes exactly as before, odd B > 8 included). The local kernel
+holds rows x Pl / 128 <= `LOCAL_ELEMS` = 2048 (the SBUF of the proven 8-row 1M bucket at cp 8), i.e. Pl <= 16384: every
+cp 16 bucket up to 1M (B 32 at cp 8 Pl 32768 stays on the torch path). The merge kernel needs no bound (NT = 4 cp = 64).
+No served profile reaches B > 16 on the CP arena (the AgentX profiles' decode / verify buckets are <= 16 rows), so the
+route is dormant until a TP16 / CP16 profile exists. A second route measured below, "split" (B > 16 as 16-row launches
+through a row-chunking wrapper), was slower and was removed (KNOWN_DEAD_ENDS).
 
 The C 32k bucket at cp 16 is Pl = 512 (every visible pool kept): the kernels need Pl > 512, so it stays on the torch
-path at both TP8 (C 16k) and TP16. Parity (`tests/test_tp16_kernels.py`, simulator, both routes): B 32, cp 16, Pl
+path at both TP8 (C 16k) and TP16. Parity (`tests/test_tp16_kernels.py`, simulator; both routes when measured): B 32, cp 16, Pl
 1024 / 4096 / 8192 / 16384, random / few-level exact ties / +-0.0 scores, rows on all 16 ranks with 0 / 1 / 511 / 512 /
 513 / all visible pools: the local select (sel + pick mask) and the merge (keep + keep_all) bitwise their torch
 contracts, the merge's composition equal to `select_pools` of the whole row.
@@ -1629,7 +1629,7 @@ torch reference). Per layer at the same context C, TP8 = B 16 at cp 8, TP16 = B 
 | 1M | 279 (32768) | 300 (16384) | 374 | 145 | 381 / 468 | 681 / 424 = 1.61x |
 
 - "kernel" beats "split" everywhere (split = 2 launches of the fixed per-launch cost; host launch overhead not
-  counted): the route to use for option A. Split is a dead end except as cp 8's B 32 route at Pl 32768.
+  counted): the route kept for option A. Split is a dead end (removed).
 - The merge dominates at cp 16: 4 cp = 64 candidates per partition and twice the rows make it 2.6x TP8's. It is the
   first thing to optimize if option A ships (its 20-bit index search runs 7 passes over [128, Bp, 7, NT]).
 - The CP decode attention (`dsa_decode_tkg_lse`, 64 heads = cp x Hl at both layouts, CP_DECODE_ROWS = 4 rows per call):

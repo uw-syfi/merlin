@@ -1286,12 +1286,13 @@ quad chains) failed to trace at Hp 2 for two reasons, both fixed with the Hp 4 (
   2.9e-7).
 
 Simulator parity (`tests/test_tp16_kernels.py`, synthetic Hl 4 shards, B 8 / 16 / 32): the copy path within the fused
-suite's `tight` bound of the compiled-torch stand-in; stage A bitwise the copy path; ip_q and GR32 within
-DECODE_IN_PLACE_TOL of stage A over two chained steps (bitwise in the simulator); the quad chain (MTP k = 3 verify, ip_q
-and GR32) within 1e-5 of four sequential ip_q steps with the conv snapshots bitwise; resident SBUF = `sbuf_plan(Hl=4,
-gr=)`. Real Hl 4 shards are not checked (no checkpoint on this host).
+suite's `tight` bound of the compiled-torch stand-in; stage A bitwise the copy path; ip_q within DECODE_IN_PLACE_TOL
+of stage A over two chained steps (bitwise in the simulator); the quad chain (MTP k = 3 verify) within 1e-5 of four
+sequential ip_q steps with the conv snapshots bitwise; resident SBUF = `sbuf_plan(Hl=4)`. Real Hl 4 shards are not
+checked (no checkpoint on this host). No served profile runs Hl 4 yet: the fix is dormant until a TP16 profile exists.
 
-**GR32 packing study** (`kda_decode_fused_tkg_ip_q_gr32`, `_ip_q_quad_gr32`: `_fused_decode(gr=GR32)`, Hp <= 2 only).
+**GR32 packing study** (probe arms `kda_decode_fused_tkg_ip_q_gr32`, `_ip_q_quad_gr32`, Hp <= 2 only; removed after
+the measurement below, see the last bullet).
 At Hp 2, stage B's 16-row groups use 64 of the 128 partitions (two groups at B 32). GR32 gives each head a 64-partition
 block (u rows 64 h + j, o rows 64 h + 32 + j), so one 32-row group fills NC = 128: half the group prep / o_out
 transposes, the same per-row matmuls (their cost is the moving side's 256 columns, not the partitions). Bitwise ip_q in
@@ -1312,6 +1313,7 @@ bf16 ulp apart, the same as the Hl 8 control's 6):
   rows per group, and the verify kernel at TP16 B 32 is 1.26x TP8's B 16 (above the 1.10x bar): the recurrence is
   serial over rows (one S-moving matmul, outer product, update and store per row) and does not shrink with the heads.
 - GR32 does not pay on the served path: -1.3% on the quad verify kernel (3 us x 34 layers = 0.1 ms of a ~70 ms verify
-  step); -4.2% on plain B 32 decode, which MTP k = 3 does not serve. Kept as probe arms only (KNOWN_DEAD_ENDS).
+  step); -4.2% on plain B 32 decode, which MTP k = 3 does not serve. Recorded in KNOWN_DEAD_ENDS; the probe arms (and
+  `_fused_decode`'s group-size parameter) were removed in PR #129.
 - Not measured: real shards; the engine's decode / verify region at TP16 (needs 16 ranks); the pair kernel at Hl 4
   (covered only through the shared stage B code).

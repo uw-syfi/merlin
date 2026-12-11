@@ -87,7 +87,6 @@ QUAD = 32
 RING = 6  # in-projection ring slots of [128, 4096] bf16 (plan 9 it 2: 6, j76 -5% at B 16; round 17: 4)
 NSB = 8  # state ring rows
 GR = 16  # plan 8 stage B: rows per group (row j <-> partition 32 h + j; its o on 32 h + 16 + j)
-GR32 = 32  # issue 127 probe (Hp <= 2, tp 16): 32 rows per group, head h's block 64 h .. 64 h + 63 (128 partitions)
 NUB = 3  # plan 8 stage B: block-diagonal u-row ring slots
 O_SEL = "pe"  # plan 8 stage B: how each row's o rows reach the group's o tile: "pe" (one selector fp32 matmul per
 #               row accumulating in the group's PSUM tile; j22 kernel B 16 164.7 us) or "vec" (4 masked VectorE
@@ -171,11 +170,11 @@ def nps_slots(q: str, hidden: int = 4096) -> int:
     return hidden // OCH if "N" in q else (4 if "T" in q else 2)
 
 
-def sbuf_plan(B: int, Hl: int = 8, hidden: int = 4096, stage=None, q: str = "", gr: int = GR) -> dict:
+def sbuf_plan(B: int, Hl: int = 8, hidden: int = 4096, stage=None, q: str = "") -> dict:
     """Bytes per partition of every SBUF tile the kernel allocates (all of them; none is freed early): {name: bytes}.
     The tests check the sum against the allocations a traced call makes. stage: None (plan 9 / plan 20's body), "A"
     (plan 8: + the per-row conv write staging, all states resident for B <= 16). q: plan 7's fixes (T: 4 partial
-    staging slots). gr (stage B; issue 127): rows per recurrence group."""
+    staging slots)."""
     Hp = Hl // 2
     NQ = Hp * D
     KT = hidden // PMAX
@@ -198,14 +197,14 @@ def sbuf_plan(B: int, Hl: int = 8, hidden: int = 4096, stage=None, q: str = "", 
         plan["wtap"] = nh * NQ * b2
         plan["F3"] = Hp * B * NTAP * NSEG * b2
     if stage == "B":  # plan 8 stage B: the batched-head recurrence's tiles instead of the per-head ones
-        ng = (B + gr - 1) // gr
-        NC = 2 * gr * Hp
+        ng = (B + GR - 1) // GR
+        NC = QUAD * Hp
         for k in ("Zk", "KR", "Z", "UR"):
             del plan[k]
-        plan.update(sk4=Hp * gr * f4, so4=Hp * gr * f4, SELK=gr * f4, SELO=gr * f4, MS=ng * NC * f4, KC=ng * NC * f4,
+        plan.update(sk4=Hp * GR * f4, so4=Hp * GR * f4, SELK=GR * f4, SELO=GR * f4, MS=ng * NC * f4, KC=ng * NC * f4,
                     WC=ng * NC * f4, KB=B * D * f4, BV2=ng * D * f4, URB=NUB * Hp * D * f4, krg=ng * D * f4)
         if O_SEL == "pe":
-            plan.update(eye128=PMAX * f4, SELD=gr * NC * f4, OBS=Hp * D * f4)
+            plan.update(eye128=PMAX * f4, SELD=GR * NC * f4, OBS=Hp * D * f4)
         else:
             plan["OR"] = 2 * D * f4
     return plan
@@ -362,29 +361,11 @@ def kda_decode_fused_tkg_ip_b_quad(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots,
                          stage="B", q="N", slots_out=slots_out, chain=4)
 
 
-def kda_decode_fused_tkg_ip_q_gr32(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t):
-    """Issue 127 probe arm (tp 16, Hp 2 only): ip_q with stage B's rows in groups of 32 (GR32) instead of GR = 16:
-    head h's block is partitions 64 h .. 64 h + 63 (u rows 64 h + j, o rows 64 h + 32 + j), so one group fills the 128
-    partitions at B 32 (GR 16: two groups of 64). The same per-row products and contractions (bitwise ip_q in the
-    simulator) -> (part, yq, yinx). See kda.md "Issue 127"."""
-    return _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, True,
-                         stage="B", q="TCG", gr=GR32)
-
-
-def kda_decode_fused_tkg_ip_q_quad_gr32(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, slots_out, conv_t, f_bt, g_bt,
-                                        aux, o_proj_t):
-    """Issue 127 probe arm (tp 16, Hp 2 only): `kda_decode_fused_tkg_ip_q_quad` with GR32 row groups (see
-    `kda_decode_fused_tkg_ip_q_gr32`) -> (part, yq, yinx)."""
-    return _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, True,
-                         stage="B", q="TCG", slots_out=slots_out, chain=4, gr=GR32)
-
-
 def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, in_place,
-                  stage=None, q="", slots_out=None, chain=2, gr=GR):
+                  stage=None, q="", slots_out=None, chain=2):
     """stage None: plan 9's body (copy outputs) / plan 20's (in place). stage "A" (in place only): plan 8's I/O
     decoupling (see `kda_decode_fused_tkg_ip`); every compute instruction and operand as stage None. q (stage B only):
-    plan 7's queue / issue-order fixes, letters of Q_LETTERS (see its comment); bitwise stage B. gr (stage B only;
-    issue 127): rows per recurrence group, GR or (Hp <= 2) GR32."""
+    plan 7's queue / issue-order fixes, letters of Q_LETTERS (see its comment); bitwise stage B."""
     B, HID = x.shape
     NS, CW = conv_rows.shape
     NS2, SW = ssm_rows.shape
@@ -426,8 +407,6 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
                   "slots_out [1, B]")
     kernel_assert((not q or stage == "B") and set(q) <= set(Q_LETTERS),
                   "kda_decode_fused_tkg: plan 7's queue fixes apply to stage B")
-    kernel_assert(gr == GR or (stage == "B" and gr == GR32 and 2 * gr * Hp <= PMAX),
-                  f"kda_decode_fused_tkg: {gr}-row recurrence groups need stage B and 2 x {gr} x Hp <= {PMAX} (Hp={Hp})")
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
     tens, vec, act, pool = nisa.engine.tensor, nisa.engine.vector, nisa.engine.scalar, nisa.engine.gpsimd
     hw = nisa.dge_mode.hwdge
@@ -906,23 +885,21 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
                 update(i)
 
     def recurrence_b():  # plan 8 stage B: per row ONE S-moving fp32 matmul and ONE block-diagonal outer product
-        # rows in groups of gr (GR = 16; issue 127: 32 at Hp <= 2): row j of a group <-> partition QB h + j of head h's
-        # block of QB = 2 gr partitions (gr 16: its quadrant 32 h); QB h + gr + j: its o
-        QB = 2 * gr
-        groups = [(r0, min(gr, B - r0)) for r0 in range(0, B, gr)]
+        # rows in groups of GR = 16 (row j of a group <-> partition 32 h + j of head h's quadrant; 32 h + 16 + j: o)
+        groups = [(r0, min(GR, B - r0)) for r0 in range(0, B, GR)]
         ng = len(groups)
-        NC = QB * Hp  # stationary columns / output partitions of mm1 (head h's block: QB h .. QB h + QB - 1)
-        # selectors: SELK[p, j] = (p % QB == j), SELO[p, j] = (p % QB == gr + j) on the Hp blocks (exact 0 / 1)
-        sk4 = nl.ndarray((PMAX, Hp, gr), dtype=f32, buffer=nl.sbuf)
-        so4 = nl.ndarray((PMAX, Hp, gr), dtype=f32, buffer=nl.sbuf)
-        nisa.affine_select(dst=sk4, pattern=[[-QB, Hp], [-1, gr]], channel_multiplier=1,
-                           on_true_tile=ones[:, 0:Hp * gr].reshape((PMAX, Hp, gr)), on_false_value=0.0,
+        NC = QUAD * Hp  # stationary columns / output partitions of mm1 (head h's quadrant: 32 h .. 32 h + 31)
+        # selectors: SELK[p, j] = (p % 32 == j), SELO[p, j] = (p % 32 == 16 + j) on the Hp quadrants (exact 0 / 1)
+        sk4 = nl.ndarray((PMAX, Hp, GR), dtype=f32, buffer=nl.sbuf)
+        so4 = nl.ndarray((PMAX, Hp, GR), dtype=f32, buffer=nl.sbuf)
+        nisa.affine_select(dst=sk4, pattern=[[-QUAD, Hp], [-1, GR]], channel_multiplier=1,
+                           on_true_tile=ones[:, 0:Hp * GR].reshape((PMAX, Hp, GR)), on_false_value=0.0,
                            cmp_op=nl.equal, offset=0)
-        nisa.affine_select(dst=so4, pattern=[[-QB, Hp], [-1, gr]], channel_multiplier=1,
-                           on_true_tile=ones[:, 0:Hp * gr].reshape((PMAX, Hp, gr)), on_false_value=0.0,
-                           cmp_op=nl.equal, offset=-gr)
-        SELK = nl.ndarray((PMAX, gr), dtype=f32, buffer=nl.sbuf)
-        SELO = nl.ndarray((PMAX, gr), dtype=f32, buffer=nl.sbuf)
+        nisa.affine_select(dst=so4, pattern=[[-QUAD, Hp], [-1, GR]], channel_multiplier=1,
+                           on_true_tile=ones[:, 0:Hp * GR].reshape((PMAX, Hp, GR)), on_false_value=0.0,
+                           cmp_op=nl.equal, offset=-GR)
+        SELK = nl.ndarray((PMAX, GR), dtype=f32, buffer=nl.sbuf)
+        SELO = nl.ndarray((PMAX, GR), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=SELK, src=sk4[:, 0, :], engine=vec)
         nisa.tensor_copy(dst=SELO, src=so4[:, 0, :], engine=vec)
         for h in range(1, Hp):
@@ -947,8 +924,8 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
             nisa.affine_select(dst=eye128, pattern=[[-1, PMAX]], channel_multiplier=1, on_true_tile=ones,
                                on_false_value=0.0, cmp_op=nl.equal, offset=0)
             # issue 127: NC partitions (the contraction of o_acc's matmul against URB's NC rows; Hp 2 (tp 16): 64)
-            SELD = nl.ndarray((NC, gr, NC), dtype=f32, buffer=nl.sbuf)
-            for j in range(min(gr, B)):
+            SELD = nl.ndarray((NC, GR, NC), dtype=f32, buffer=nl.sbuf)
+            for j in range(min(GR, B)):
                 nisa.tensor_scalar(dst=SELD[:, j, :], data=eye128[0:NC, 0:NC], op0=nl.multiply,
                                    operand0=SELO[0:NC, j:j + 1], engine=seng)
             OBS = nl.ndarray((NC, Hp * D), dtype=f32, buffer=nl.sbuf)  # the group's o rows (PSUM copy)
@@ -959,13 +936,13 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
 
         def group_prep(g):
             r0, nr = groups[g]
-            msv = MS[:, g, :].reshape((D, Hp, 2, gr))
+            msv = MS[:, g, :].reshape((D, Hp, 2, GR))
             for u in range(2):
                 nisa.tensor_copy(dst=msv[:, :, u, 0:nr], src=MV[:, :, r0:r0 + nr, u], engine=vec)
-            wcv = WC[:, g, :].reshape((D, Hp, 2, gr))
+            wcv = WC[:, g, :].reshape((D, Hp, 2, GR))
             for u in range(2):
                 nisa.tensor_copy(dst=wcv[:, :, u, 0:nr], src=WV[:, :, r0:r0 + nr, u], engine=vec)
-            kcv = KC[:, g, :].reshape((D, Hp, QB))
+            kcv = KC[:, g, :].reshape((D, Hp, QUAD))
             nisa.tensor_copy(dst=kcv[:, :, 0:nr], src=K[:, :, r0:r0 + nr], engine=vec)
             pkr = nl.ndarray((NC, D), dtype=f32, buffer=nl.psum)
             nisa.nc_transpose(dst=pkr, data=KC[:, g, :], engine=tens)
@@ -979,28 +956,28 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
             nisa.tensor_copy(dst=BV2[:, g, :], src=pbv, engine=vec)
 
         def mm1_b(b):  # P [32 h + 16 u + j', (h', v)] = (m_u | m_o of row j')^T S_h' of row b; u / o: rows j, 16 + j
-            g, j = b // gr, b % gr
+            g, j = b // GR, b % GR
             pq = nl.ndarray((NC, Hp * D), dtype=f32, buffer=nl.psum)
             nisa.nc_matmul(dst=pq, stationary=MS[:, g, :], moving=SB[:, sidx(b), :, :].reshape((D, Hp * D)))
             for h in range(Hp):  # u = beta v + m_u^T S, o = (q.k) beta v + m_o^T S on the diagonal block (exact adds)
-                q0 = QB * h
-                nisa.tensor_tensor(dst=URB[q0:q0 + QB, b % NUB, h * D:(h + 1) * D],
-                                   data1=pq[q0:q0 + QB, h * D:(h + 1) * D], data2=BV2[q0:q0 + QB, g, :], op=nl.add,
+                q0 = QUAD * h
+                nisa.tensor_tensor(dst=URB[q0:q0 + QUAD, b % NUB, h * D:(h + 1) * D],
+                                   data1=pq[q0:q0 + QUAD, h * D:(h + 1) * D], data2=BV2[q0:q0 + QUAD, g, :], op=nl.add,
                                    engine=vec)
 
         def o_acc(b):  # o of row b into the group's o rows (x 1 on row 16 + j, x 0 elsewhere: exact); 1-partition
-            g, j = b // gr, b % gr  # accesses must start on a quadrant (neuronx-cc), hence the masked quadrant op
+            g, j = b // GR, b % GR  # accesses must start on a quadrant (neuronx-cc), hence the masked quadrant op
             if O_SEL == "pe":  # rows 32 h + 16 + j of URB (block h: o; other blocks 0) into the group's PSUM tile
                 if j == 0:
                     pos[g] = nl.ndarray((NC, Hp * D), dtype=f32, buffer=nl.psum)
                 nisa.nc_matmul(dst=pos[g], stationary=SELD[:, j, :], moving=URB[:, b % NUB, :])
                 return
             for h in range(Hp):
-                q0 = QB * h
-                nisa.scalar_tensor_tensor(dst=OR[q0:q0 + QB, g % 2, :],
-                                          data=URB[q0:q0 + QB, b % NUB, h * D:(h + 1) * D], op0=nl.multiply,
-                                          operand0=SELO[q0:q0 + QB, j:j + 1], op1=nl.add,
-                                          operand1=OR[q0:q0 + QB, g % 2, :])
+                q0 = QUAD * h
+                nisa.scalar_tensor_tensor(dst=OR[q0:q0 + QUAD, g % 2, :],
+                                          data=URB[q0:q0 + QUAD, b % NUB, h * D:(h + 1) * D], op0=nl.multiply,
+                                          operand0=SELO[q0:q0 + QUAD, j:j + 1], op1=nl.add,
+                                          operand1=OR[q0:q0 + QUAD, g % 2, :])
 
         def o_out(g):  # the group's o rows channel-major into O (one fp32 transpose, exact)
             r0, nr = groups[g]
@@ -1010,13 +987,13 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
                 for h in range(Hp):
                     nisa.nc_transpose(dst=pt[:, h, :], data=OBS[:, h * D:(h + 1) * D], engine=tens)
                 for h in range(Hp):
-                    p = QB * h + gr
+                    p = QUAD * h + GR
                     nisa.tensor_copy(dst=O[:, r0:r0 + nr, h], src=pt[:, h, p:p + nr], engine=vec)
                 return
             po = nl.ndarray((D, NC), dtype=f32, buffer=nl.psum)
             nisa.nc_transpose(dst=po, data=OR[:, g % 2, :], engine=tens)
             nisa.tensor_copy(dst=O[:, r0:r0 + nr, :],
-                             src=po.reshape((D, Hp, QB))[:, :, gr:gr + nr].permute((0, 2, 1)), engine=vec)
+                             src=po.reshape((D, Hp, QUAD))[:, :, GR:GR + nr].permute((0, 2, 1)), engine=vec)
 
         def update_b(b):  # S <- e^g o S + k u^T: ONE outer product for the 4 heads (stationary: row b's k rows)
             pd = nl.ndarray((D, Hp * D), dtype=f32, buffer=nl.psum)
@@ -1038,8 +1015,8 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
                     mm1_b(i + 1)  # the next chain's first row ahead of it (NCH 2: the pair order)
                     if (i + 1) % NCH == NCH - 1 and i + 2 < B:
                         mm1_b(i + 2)
-                if i % gr == gr - 1 or i == B - 1:
-                    o_out(i // gr)
+                if i % GR == GR - 1 or i == B - 1:
+                    o_out(i // GR)
             rmsnorm_z()
             return
         for i in range(-1, B):  # step i: mm1 + u / o rows of row i + 1, outer product + update + store of row i
@@ -1048,8 +1025,8 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
             if i >= 0:
                 o_acc(i)
                 update_b(i)
-                if i % gr == gr - 1 or i == B - 1:
-                    o_out(i // gr)
+                if i % GR == GR - 1 or i == B - 1:
+                    o_out(i // GR)
         rmsnorm_z()
 
     if stage == "B":

@@ -3,18 +3,16 @@
 (a) KDA decode at Hl 4 (Hp 2 heads per program; synthetic shards): stage B's `recurrence_b` with the o selector SELD
     on NC = 64 partitions (it was allocated on 128 and the o_acc matmul's contraction mismatched URB's 64 rows) and the
     plan 7 C gate copies spread over Hp x B (4 conv halves at B 32): the copy path against the compiled-torch stand-in
-    from the kernel's own yin (the fused decode suite's `tight` bound), stage A bitwise the copy path, ip_q and the
-    GR32 probe arm (`kda_decode_fused_tkg_ip_q_gr32`, 32-row groups on 128 partitions) within `DECODE_IN_PLACE_TOL` of
-    stage A over two chained steps, the MTP quad chain (ip_q and GR32) against four sequential ip_q steps, and the
-    resident SBUF of every traced stage B call equal to `sbuf_plan(..., gr=)`; B 8 / 16 / 32;
+    from the kernel's own yin (the fused decode suite's `tight` bound), stage A bitwise the copy path, ip_q within
+    `DECODE_IN_PLACE_TOL` of stage A over two chained steps, the MTP quad chain against four sequential ip_q steps, and
+    the resident SBUF of every traced stage B call equal to `sbuf_plan`; B 8 / 16 / 32;
 (b) KDA prefill (`kda_prefill_tkg2`, impl "nki") at Hl 4, T 1024 / 2048 / 4096 against the compiled-torch stand-in and
     the fp32 reference (the bounds of test_kda_prefill_tkg2);
-(c) the CP select kernels at B 32, cp 16 (`dsa.CP_SELECT_B32` "kernel": one launch of 16 rows per program; "split":
-    2 x 16-row launches), Pl 1024 .. 16384 (C 64k .. 1M; C 32k is Pl 512: every visible pool, the torch path): the
-    local select + compaction and the merge bitwise equal to their torch contracts (`cp_local_select_ref`,
-    `cp_merge_select_ref`) on random scores, few-level exact ties straddling the 512th, +-0.0, rows with 0 / 511 /
-    512 / 513 / all visible pools on all 16 ranks; the route (`cp_select_uses_kernel`) unchanged at B <= 16 and with
-    the flag off;
+(c) the CP select kernels at B 32, cp 16 (one launch of 16 rows per program), Pl 1024 .. 16384 (C 64k .. 1M; C 32k is
+    Pl 512: every visible pool, the torch path): the local select + compaction and the merge bitwise equal to their
+    torch contracts (`cp_local_select_ref`, `cp_merge_select_ref`) on random scores, few-level exact ties straddling
+    the 512th, +-0.0, rows with 0 / 511 / 512 / 513 / all visible pools on all 16 ranks; the route
+    (`cp_select_uses_kernel`) unchanged at B <= 16;
 (d) DSA at Hl 4: the decode attention kernel with the statistics (`dsa_decode_tkg_lse`) at B 32 against the fp32
     token-set reference (o and the log-sum-exp), and the row-packed union prefill kernel (`dsa_prefill_attn_union_t`)
     at Hl 4 bit for bit the union kernel and within 4e-3 of the fp32 reference.
@@ -84,11 +82,10 @@ def test_hl4_copy_path_against_compiled_torch(B):
 
 @needs_kda
 @pytest.mark.parametrize("B", [8, 16, 32])
-@pytest.mark.parametrize("arm", ["ip_q", "ip_q_gr32"])
-def test_hl4_stage_b_within_tolerance_of_stage_a(B, arm):
+def test_hl4_stage_b_within_tolerance_of_stage_a(B):
     """Two chained steps on the same pools: stage A (`retained="a"`) bitwise the copy path (`kda_decode` + the pool
-    writes); ip_q / GR32 (stage B's batched heads) with the conv pool and yin bitwise stage A's, the state and the
-    partial within DECODE_IN_PLACE_TOL, the slots outside the batch unchanged, the state changed."""
+    writes); ip_q (stage B's batched heads) with the conv pool and yin bitwise stage A's, the state and the partial
+    within DECODE_IN_PLACE_TOL, the slots outside the batch unchanged, the state changed."""
     w = _shard()
     S = B + 3
     x0, cp, sp, sl = _decode_inputs(B, S, seed=40 + B)
@@ -102,7 +99,7 @@ def test_hl4_stage_b_within_tolerance_of_stage_a(B, arm):
             cc[sl.long()], sc[sl.long()] = c2, s2
             pa, ya = K.kda_decode_in_place(x, w, ca, sa, sl, with_yin=True, retained="a")
             assert _bits_equal(pa, p) and _bits_equal(ya, yin) and _bits_equal(ca, cc) and _bits_equal(sa, sc), step
-            part, yq, yinx = K.ip_kernel(arm)[K.DECODE_PROGS](*K.decode_fused_args(x, w, cb, sb, sl))
+            part, yq, yinx = K.ip_kernel("ip_q")[K.DECODE_PROGS](*K.decode_fused_args(x, w, cb, sb, sl))
             pb = K.sum_parts(part)
             d = dict(step=step, conv=_bits_equal(cb, ca), yin=_bits_equal(torch.cat([yq, yinx], 1), ya),
                      ssm=_rel(sb, sa), part=_rel(pb, pa), untouched=_bits_equal(cb[rest], cp[rest])
@@ -113,14 +110,10 @@ def test_hl4_stage_b_within_tolerance_of_stage_a(B, arm):
 
 @needs_kda
 @pytest.mark.parametrize("B", [8, 16, 32])
-@pytest.mark.parametrize("gr32", [False, True])
-def test_hl4_quad_equals_four_sequential_steps(B, gr32, monkeypatch):
-    """The MTP k = 3 verify chain kernel (`kda_decode_in_place_chain(n=4)`: ip_q_quad, or the GR32 arm) against four
-    sequential served ip_q steps on working copies of the input slots (`test_kda_quad`'s check): each row's partial
-    and post-row state within 1e-5 rel, the conv snapshots bitwise, the input slots and every other slot unchanged."""
-    if gr32:
-        monkeypatch.setattr(K, "_FUSED_K_IP_QUAD", K._make_fused_decode_kernel_ip_p20(
-            "kda_decode_fused_tkg_ip_q_quad_gr32"))
+def test_hl4_quad_equals_four_sequential_steps(B, monkeypatch):
+    """The MTP k = 3 verify chain kernel (`kda_decode_in_place_chain(n=4)`: ip_q_quad) against four sequential served
+    ip_q steps on working copies of the input slots (`test_kda_quad`'s check): each row's partial and post-row state
+    within 1e-5 rel, the conv snapshots bitwise, the input slots and every other slot unchanged."""
     monkeypatch.setattr(K, "CHAIN_SMALL_B", 0)
     w = _shard()
     n = B // NCH
@@ -156,9 +149,8 @@ def test_hl4_quad_equals_four_sequential_steps(B, gr32, monkeypatch):
 
 @needs_kda
 @pytest.mark.parametrize("B", [8, 16, 32])
-@pytest.mark.parametrize("arm,gr", [("ip_q", 16), ("ip_q_gr32", 32)])
-def test_hl4_resident_sbuf(B, arm, gr):
-    """Every SBUF allocation of a traced Hl 4 stage B call equals `sbuf_plan(B, Hl=4, stage="B", q="TCG", gr=gr)`."""
+def test_hl4_resident_sbuf(B):
+    """Every SBUF allocation of a traced Hl 4 stage B call equals `sbuf_plan(B, Hl=4, stage="B", q="TCG")`."""
     import nki.language as nl
 
     from merlin.serving.glm5_flash.neuron.ops import kda_decode_fused_nki as KF
@@ -180,20 +172,11 @@ def test_hl4_resident_sbuf(B, arm, gr):
     args = K.decode_fused_args(x, w, conv, ssm, slots)
     try:
         nl.ndarray = spy
-        K.ip_kernel(arm)[K.DECODE_PROGS](*args)
+        K.ip_kernel("ip_q")[K.DECODE_PROGS](*args)
     finally:
         nl.ndarray = real
-    plan = sum(KF.sbuf_plan(B, Hl=HL, stage="B", q="TCG", gr=gr).values())
+    plan = sum(KF.sbuf_plan(B, Hl=HL, stage="B", q="TCG").values())
     assert sum(allocs) / 2 == plan, (sum(allocs) / 2, plan)
-
-
-def test_gr32_needs_two_heads_per_program():
-    """GR32 packs 2 x 32 rows per head: only Hp <= 2 fits 128 partitions (the kernel asserts it at TP8's Hp 4)."""
-    from merlin.serving.glm5_flash.neuron.ops import kda_decode_fused_nki as KF
-
-    assert 2 * KF.GR32 * (HL // 2) == 128 and 2 * KF.GR * 4 == 128
-    plan16, plan32 = (sum(KF.sbuf_plan(32, Hl=HL, stage="B", q="TCG", gr=g).values()) for g in (KF.GR, KF.GR32))
-    assert plan32 > plan16  # SELD (gr x NC fp32) grows 4x; MS / KC / WC are the same bytes at B 32
 
 
 # --------------------------------------------------------------------------------------------- (b) KDA prefill, Hl 4
@@ -252,11 +235,9 @@ def _local_case(Pl: int, kind: str, seed: int):
 
 
 @needs_sel
-@pytest.mark.parametrize("mode", ["kernel", "split"])
 @pytest.mark.parametrize("Pl,kind", [(1024, "randn"), (4096, "ties"), (8192, "zeros"), (16384, "randn"),
                                      (16384, "ties")])
-def test_local_select_b32_cp16(mode, Pl, kind, monkeypatch):
-    monkeypatch.setattr(dsa, "CP_SELECT_B32", mode)
+def test_local_select_b32_cp16(Pl, kind):
     assert dsa.cp_select_uses_kernel(B32, Pl, CP)
     sc, (base_r, start) = _local_case(Pl, kind, seed=Pl + len(kind))
     sel, pick = dsa._cp_select_call(0, sc, base_r, start, cp=CP, debug=1)
@@ -267,14 +248,12 @@ def test_local_select_b32_cp16(mode, Pl, kind, monkeypatch):
 
 
 @needs_sel
-@pytest.mark.parametrize("mode", ["kernel", "split"])
 @pytest.mark.parametrize("Pl,kind", [(1024, "randn"), (2048, "ties"), (16384, "zeros")])
-def test_merge_select_b32_cp16(mode, Pl, kind, monkeypatch):
+def test_merge_select_b32_cp16(Pl, kind):
     """Candidates from the reference local select of all 16 ranks of a global score row (exact ties across ranks,
     +-0.0; rows with < 512, exactly 512, 513 valid candidates and none): keep and keep_all bitwise the reference for
     rows on every rank; the composition equals `select_pools` of the whole row."""
     T = _sel_tests()
-    monkeypatch.setattr(dsa, "CP_SELECT_B32", mode)
     g = torch.Generator().manual_seed(Pl + 3)
     P = CP * Pl
     if kind == "randn":
@@ -303,23 +282,21 @@ def test_merge_select_b32_cp16(mode, Pl, kind, monkeypatch):
         assert torch.equal(got, ref[b]), b
 
 
-def test_cp_select_b32_route(monkeypatch):
-    """Off by default (B > 16 runs the torch functions, as before); B <= 16 routes unchanged in every mode; "kernel"
-    up to Pl 16384 (the local kernel's SBUF bound), "split" up to CP_SELECT_MAX_POOLS; odd B > 16 never."""
-    def route(B, Pl, cp):
-        return dsa.cp_select_uses_kernel(B, Pl, cp, select="nki")
+def test_cp_select_b32_route():
+    """B <= 16 routes as before issue 127 (the rule below); even B in (16, 32] runs the kernels up to Pl 16384 (the local
+    kernel's SBUF bound); odd B > 16, B > 32 and the "torch" route never."""
+    def route(B, Pl, cp, select="nki"):
+        return dsa.cp_select_uses_kernel(B, Pl, cp, select=select)
 
-    assert dsa.CP_SELECT_B32 == os.environ.get("GLM_DSA_CP_SELECT_B32", "0")
-    small = [(B, Pl, cp) for B in (1, 3, 8, 9, 16) for Pl in (512, 1024, 16384, 32768) for cp in (8, 16)]
-    monkeypatch.setattr(dsa, "CP_SELECT_B32", "0")
-    base = [route(*a) for a in small]
-    assert not route(32, 16384, 16) and not route(32, 1024, 8)
-    for mode in ("kernel", "split"):
-        monkeypatch.setattr(dsa, "CP_SELECT_B32", mode)
-        assert [route(*a) for a in small] == base
-        assert route(32, 16384, 16) and route(32, 1024, 16) and route(18, 4096, 16)
-        assert not route(32, 512, 16) and not route(31, 4096, 16) and not route(34, 4096, 16)
-        assert route(32, 32768, 8) == (mode == "split")
+    def before(B, Pl, cp):  # the B <= 16 rule (origin/main before issue 127)
+        return (cp > 1 and cp & (cp - 1) == 0 and 512 < Pl <= 32768 and Pl % 512 == 0 and 0 < B <= 16
+                and (B % 2 == 0 or B <= 8))
+
+    small = [(B, Pl, cp) for B in (1, 3, 8, 9, 16) for Pl in (512, 1024, 16384, 32768) for cp in (2, 8, 16)]
+    assert [route(*a) for a in small] == [before(*a) for a in small]
+    assert route(32, 16384, 16) and route(32, 1024, 16) and route(18, 4096, 16) and route(32, 4096, 8)
+    assert not route(32, 512, 16) and not route(31, 4096, 16) and not route(34, 4096, 16)
+    assert not route(32, 32768, 8) and not route(32, 4096, 16, select="torch")
 
 
 # --------------------------------------------------------------------------------------------- (d) DSA at Hl 4
