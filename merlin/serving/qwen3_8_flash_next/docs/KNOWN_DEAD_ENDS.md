@@ -19,7 +19,17 @@ Verified lessons from the 12-round ServingStudio → VibeSys campaign on `trn2.4
      place. Alternating the writes over SP / ACT (0.1802) or moving them to SWDGE (0.1867) is slower than SP alone.
    - libtorch_neuronx_lite's NKI trace cache hashes only the jitted function's source: a kernel body in a helper
      function (or a module-level switch) does not invalidate it, and the device silently runs the stale trace.
-5. **See operator-specific design notes and dead ends in:**
+5. **HC mix torch restructurings (perf/qwen-hc-nki, trn2, op level, 2 / 128 rows):**
+   - bf16 norm statistics: 0.0781 / 0.370 ms vs base 0.0781 / 0.373 (no gain); folding `(1 + norm)` into down/up and a
+     stacked down+inject GEMM (`torch_cat`): 0.150 / 0.454 and 0.175 / 0.505 ms (slower). XLA already fuses the
+     elementwise part; the op is weight-streaming (13 MB / module) plus launch-bound.
+   - The op-level profile overstates prefill HC mix: inside the combine+mix graph the torch mix costs 0.127 ms at 128
+     rows, not 0.373. Measure HC changes at the block region, not per op.
+   - NKI on trn2: `tensor_scalar(op=nl.power)` fails device MLIR verification ("unsupported op0 'pow'"); use
+     `activation(op=nl.rsqrt)`. Hardware-DGE weight loads on the Sync queue are slower than the default GpSimd SWDGE
+     (~1.6 us issue per DMA); ACT-queue DMA issue blocks the Scalar Engine.
+6. **See operator-specific design notes and dead ends in:**
    - [`neuron/ops/gdn.md`](../neuron/ops/gdn.md)
    - [`neuron/ops/moe.md`](../neuron/ops/moe.md)
    - [`neuron/ops/qsa.md`](../neuron/ops/qsa.md)
+   - [`neuron/ops/hyperconnection.md`](../neuron/ops/hyperconnection.md)
