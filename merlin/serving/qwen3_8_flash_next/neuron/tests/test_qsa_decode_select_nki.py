@@ -32,9 +32,9 @@ def _ref(x, k=K):
     return np.sort(np.argsort(-x, axis=-1, kind="stable")[:, :k], axis=-1)
 
 
-def _run(x, grid=2, compact="topk"):
+def _run(x, grid=2):
     g, l = _consts()
-    out = nki.simulate(nki.jit(qsa_topk_radix))[grid](x, g, l, K, compact=compact)
+    out = nki.simulate(nki.jit(qsa_topk_radix))[grid](x, g, l, K)
     return np.sort(np.asarray(out), axis=-1)
 
 
@@ -77,7 +77,7 @@ def test_radix_ties_and_signs():
     x[3] = np.round(x[3] * 4) / 4  # few distinct values
     x[7] = (rng.standard_normal(NG) * 1e3).astype(np.float32)  # negative threshold
     assert np.array_equal(_run(x), _ref(x))
-    assert np.array_equal(_run(x, grid=1, compact="nonzero"), _ref(x))
+    assert np.array_equal(_run(x, grid=1), _ref(x))
 
 
 def test_select_impl_cpu_fallback_matches_torch():

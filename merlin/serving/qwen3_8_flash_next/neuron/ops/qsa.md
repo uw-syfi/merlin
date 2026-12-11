@@ -161,10 +161,12 @@ C = 8192 (`[6, 512, 8192]`, 100 MB per QSA layer) spilled to HBM.
 
 ### Round 9: masked prefill (group-mask front + NKI masked flash attention back), opt-in
 
-Engine impl `qsa_prefill_masked` (default `"off"`; `"nki"` turns it on). It applies to prefill chunks with
-2048 < C ≤ 8192, T a multiple of 128 and one KV head per rank (tp ≥ 2); every other case keeps the default path.
-`program.py` calls `qsa.prefill_front_fn` / `prefill_back_fn`, which return the unchanged `qsa_prefill_front` /
-`qsa_prefill_back` unless the rule holds (static on shapes).
+Engine impl `qsa_prefill_attn="nki_masked"` (opt-in; the default stays `"auto"`). It applies to prefill chunks
+with 2048 < C ≤ 8192, T a multiple of 256 and one KV head per rank (tp ≥ 2) (`qsa.masked_prefill_ok`); every
+other chunk runs the `"auto"` path. T must be a multiple of 256 because the select kernel splits 128-row tiles over
+its 2 LNC2 programs and asserts it. Profile A's T = 128 prefill bucket, which warmup compiles at C = 4096 and 8192,
+therefore keeps the default path. `program.py` calls `qsa.prefill_front_fn` / `prefill_back_fn`, which return the
+unchanged `qsa_prefill_front` / `qsa_prefill_back` unless the rule holds (static on shapes).
 
 - **Front** (`qsa_prefill_front_masked`): the same projections, cache writes, compress and fp32 scores, then the
   selection as a **group mask** `[1, T, C/4]` bf16 instead of group ids. No top-k:
@@ -205,7 +207,8 @@ Engine impl `qsa_prefill_masked` (default `"off"`; `"nki"` turns it on). It appl
   head 10k PE columns: logits 4k, P^T 2k, P @ V 4k).
 - **Engine step A/B** (device, one core, profile-A engine config with layers 0-7 = 2 QSA layers (3, 7) + the MTP
   layer, random weights, block granularity, one prefill chunk T = 512 at the end of its bucket; device ms per step,
-  median of 20; arms in separate processes, interleaved off / nki / off / nki):
+  median of 20; arms in separate processes, interleaved off / nki / off / nki; off = the default `"auto"`, nki =
+  the masked path, now `qsa_prefill_attn="nki_masked"`):
 
   | step | off (r1 / r2) | nki (r1 / r2) | saved | per QSA layer |
   |---|---|---|---|---|

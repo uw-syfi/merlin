@@ -415,7 +415,7 @@ class _Builder:
                 def back(env, L=L):
                     bt = env["block_table"]
                     attn = imp["qsa_prefill_attn"]
-                    if attn == "auto":
+                    if attn in ("auto", "nki_masked"):  # nki_masked: auto where prefill_back_fn keeps the default
                         attn = qsa_ops.prefill_attn_auto(bt.shape[-1] * qsa_ops.BLOCK_SIZE)
                     env[f"{L}.ay_part"] = qsa_ops.prefill_back_fn(imp, env, L)(
                         env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.kn"], env[f"{L}.vn"], env[f"{L}.groups"],

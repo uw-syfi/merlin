@@ -4,8 +4,8 @@
     exact ties; rows with fewer than 512 visible groups; dense buckets);
 (b) the NKI kernel `qsa_prefill_attn_masked` under the NKI CPU simulator (LNC2 grid) through `attn_nki_masked` vs the
     fp32 attention of the same set (`_dense_mask`), and vs `attn_torch_dense` (the engine's impl at these buckets);
-(c) the engine dispatch: default ("off") returns the original front / back functions; "nki" switches only for
-    2048 < C <= 8192.
+(c) the engine dispatch: the default `qsa_prefill_attn` ("auto") returns the original front / back functions;
+    "nki_masked" switches only for 2048 < C <= 8192 and T a multiple of 256 (a T = 128 chunk keeps the default path).
 """
 
 from __future__ import annotations
@@ -95,19 +95,16 @@ def test_select_mask_tie_rule():
 @pytest.mark.skipif(not HAVE_SIM, reason="needs nki (CPU simulator)")
 @pytest.mark.parametrize("C,start,T", [(8192, 7680, 512), (8192, 1000, 512), (4096, 3584, 256), (4096, 0, 512),
                                        (8192, 1900, 256)])
-def test_select_kernel_simulated(C, start, T):
+def test_select_kernel_simulated(C, start, T, monkeypatch):
     """The select kernel (NKI simulator, LNC2) gives `indexer_select_mask`'s set, ties included."""
     from merlin.serving.qwen3_8_flash_next.neuron.ops.qsa_select_nki import qsa_select_mask
 
     pos = torch.arange(start, start + T)[None]
     sc = _scores(T, C // 4, C + start + T)
     f = nki.simulate(nki.jit(qsa_select_mask))[2]
-    prev = Q._SELECT_MASK_OVERRIDE
-    Q._SELECT_MASK_OVERRIDE = lambda v, s: torch.from_numpy(np.asarray(f(v.numpy(), s.numpy())).astype(np.float32))
-    try:
-        m = Q.indexer_select_mask_nki(sc, pos)
-    finally:
-        Q._SELECT_MASK_OVERRIDE = prev
+    monkeypatch.setattr(Q, "_SELECT_MASK", {2: lambda v, s: torch.from_numpy(
+        np.asarray(f(v.numpy(), s.numpy())).astype(np.float32))})
+    m = Q.indexer_select_mask_nki(sc, pos)
     assert torch.equal(m, Q.indexer_select_mask(sc, pos))
     assert torch.equal(m, _reference_group_mask(sc, pos, C))
 
@@ -127,12 +124,26 @@ def test_engine_dispatch():
     for C, on in ((2048, False), (4096, True), (8192, True), (16384, False)):
         env["block_table"] = torch.zeros(C // Q.BLOCK_SIZE, dtype=torch.int32)
         assert Q.prefill_front_fn({}, env, "L3") is Q.qsa_prefill_front
-        assert Q.prefill_back_fn({"qsa_prefill_masked": "off"}, env, "L3") is Q.qsa_prefill_back
-        imp = {"qsa_prefill_masked": "nki"}
+        assert Q.prefill_back_fn({"qsa_prefill_attn": "auto"}, env, "L3") is Q.qsa_prefill_back
+        imp = {"qsa_prefill_attn": "nki_masked"}
         assert (Q.prefill_front_fn(imp, env, "L3") is Q.qsa_prefill_front_masked) == on
         assert (Q.prefill_back_fn(imp, env, "L3") is Q._back_masked_as_back) == on
     env["qsa_cache.L3"] = {"k": torch.zeros(4, Q.BLOCK_SIZE, 2, Q.HEAD_DIM)}  # tp1: 2 KV heads -> off
-    assert Q.prefill_front_fn({"qsa_prefill_masked": "nki"}, env, "L3") is Q.qsa_prefill_front
+    assert Q.prefill_front_fn({"qsa_prefill_attn": "nki_masked"}, env, "L3") is Q.qsa_prefill_front
+
+
+@pytest.mark.parametrize("T,on", [(128, False), (384, False), (256, True), (512, True)])
+@pytest.mark.parametrize("C", [4096, 8192])
+def test_engine_dispatch_chunk_rows(C, T, on):
+    """The select kernel takes T in multiples of 256 (128-row tiles x its 2 LNC2 programs): profile A's T = 128 prefill
+    bucket (warmed up at C = 4096 / 8192) keeps the default front / back under "nki_masked" instead of failing the
+    kernel's assert."""
+    env = {"positions": torch.arange(T), "qsa_cache.L3": {"k": torch.zeros(4, Q.BLOCK_SIZE, 1, Q.HEAD_DIM)},
+           "block_table": torch.zeros(C // Q.BLOCK_SIZE, dtype=torch.int32)}
+    imp = {"qsa_prefill_attn": "nki_masked"}
+    assert Q.masked_prefill_ok(C, T, 1) == on
+    assert Q.prefill_front_fn(imp, env, "L3") is (Q.qsa_prefill_front_masked if on else Q.qsa_prefill_front)
+    assert Q.prefill_back_fn(imp, env, "L3") is (Q._back_masked_as_back if on else Q.qsa_prefill_back)
 
 
 def _np(x):
@@ -144,7 +155,7 @@ def _np(x):
 @pytest.mark.skipif(not HAVE_SIM, reason="needs nki (CPU simulator)")
 @pytest.mark.parametrize("C,T,start", [(4096, 512, 3584), (8192, 512, 7680), (8192, 256, 1000), (8192, 128, 4000),
                                        (4096, 128, 0)])
-def test_masked_kernel_simulated(C, T, start):
+def test_masked_kernel_simulated(C, T, start, monkeypatch):
     from merlin.serving.qwen3_8_flash_next.neuron.ops.qsa_prefill_nki import qsa_prefill_attn_masked
 
     g = torch.Generator().manual_seed(C + T + start)
@@ -161,12 +172,9 @@ def test_masked_kernel_simulated(C, T, start):
     q = torch.randn(T, H, Q.HEAD_DIM, generator=g).to(torch.bfloat16)
 
     f = nki.simulate(nki.jit(qsa_prefill_attn_masked))[2]
-    prev = Q._MASKED_ATTN_OVERRIDE
-    Q._MASKED_ATTN_OVERRIDE = lambda *a: torch.from_numpy(np.asarray(f(*[_np(x) for x in a])).astype(np.float32))
-    try:
-        out = Q.attn_nki_masked(q, cache, bt, pos[0], gmask, Q.masked_aux(pos[0])).float()
-    finally:
-        Q._MASKED_ATTN_OVERRIDE = prev
+    monkeypatch.setattr(Q, "_MASKED_ATTN", {2: lambda *a: torch.from_numpy(
+        np.asarray(f(*[_np(x) for x in a])).astype(np.float32))})
+    out = Q.attn_nki_masked(q, cache, bt, pos[0], gmask, Q.masked_aux(pos[0])).float()
     dense = Q.attn_torch_dense(q[None], cache, bt[None], pos, groups, valid)[0].float()
     dm = Q._dense_mask(pos, groups, valid, C)[0]
     K = Q.gather_context(cache["k"], bt[None])[0, :, 0].float()

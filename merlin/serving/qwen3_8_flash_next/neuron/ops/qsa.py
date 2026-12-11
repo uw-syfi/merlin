@@ -47,8 +47,8 @@ the [N, 2560] output (sum over ranks).
 """
 
 from __future__ import annotations
-
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -823,18 +823,20 @@ def _group_select_mask(idx, NG):
 
 
 # ----------------------------------------------------------------------------- masked prefill (round 9)
-# Appended at the end (compile-cache hygiene, round 8). Opt-in (engine impl `qsa_prefill_masked`, default "off"): for
-# 2048 < C <= 8192 the prefill front returns the group mask itself (exact radix top-512 in torch, no top-k kernel, no
-# group ids) and the back runs `qsa_prefill_nki.qsa_prefill_attn_masked` (one flash-attention NKI kernel; no
-# [Hq, T, C] fp32 logits in HBM, no one-hot mask build). qsa.md "Round 9".
+# Appended at the end (compile-cache hygiene, round 8). Opt-in (engine impl `qsa_prefill_attn="nki_masked"`; the
+# default "auto" never takes it): for 2048 < C <= 8192 the prefill front returns the group mask itself (exact radix
+# top-512, no top-k kernel, no group ids) and the back runs `qsa_prefill_nki.qsa_prefill_attn_masked` (one
+# flash-attention NKI kernel; no [Hq, T, C] fp32 logits in HBM, no one-hot mask build). qsa.md "Round 9".
 MASKED_MAX_C = 8192
 MASKED_SB = 2048  # keys per kernel superblock (C must be a multiple)
+MASKED_T = 256  # chunk rows: a multiple of the select kernel's 128-row tiles x its 2 programs (qsa_select_nki asserts it)
 _INT_MIN = -(2 ** 31)
 
 
 def masked_prefill_ok(C: int, T: int, Hkv: int) -> bool:
-    """Static rule: the masked path covers the sparse buckets up to MASKED_MAX_C, 128-row chunks, one KV head."""
-    return BUDGET < C <= MASKED_MAX_C and C % MASKED_SB == 0 and T % 128 == 0 and Hkv == 1
+    """Static rule: the masked path covers the sparse buckets up to MASKED_MAX_C, chunks of a multiple of MASKED_T
+    rows (what the LNC2 select kernel takes: a T = 128 bucket keeps the default path), one KV head."""
+    return BUDGET < C <= MASKED_MAX_C and C % MASKED_SB == 0 and T % MASKED_T == 0 and Hkv == 1
 
 
 def _order_key(s):
@@ -913,7 +915,6 @@ def _select_kernel():
 
 
 _SELECT_MASK = _select_kernel()
-_SELECT_MASK_OVERRIDE = None  # test hook: fn(vals [T, NG], small [T, 1]) -> mask [T, NG] (0 / 1)
 
 
 def indexer_select_mask_nki(scores, positions):
@@ -924,8 +925,7 @@ def indexer_select_mask_nki(scores, positions):
         return vis
     B, Tq, NG = vals.shape
     small = (visible <= TOPK_GROUPS).to(torch.float32).reshape(B * Tq, 1)
-    fn = _SELECT_MASK_OVERRIDE if _SELECT_MASK_OVERRIDE is not None else _SELECT_MASK[2]
-    return fn(vals.reshape(B * Tq, NG), small).reshape(B, Tq, NG) > 0
+    return _SELECT_MASK[2](vals.reshape(B * Tq, NG), small).reshape(B, Tq, NG) > 0
 
 
 def masked_aux(positions):
@@ -969,7 +969,6 @@ def _masked_kernel():
 
 
 _MASKED_ATTN = _masked_kernel()
-_MASKED_ATTN_OVERRIDE = None  # test hook: fn(q, k_sb, v_sb, sel, aux, trips) -> o [T, H, 256]
 
 
 def masked_trips(positions, nsb: int):
@@ -988,8 +987,6 @@ def attn_nki_masked(q, cache, block_table, positions, gmask, aux):
     qs = (q * (1.0 / math.sqrt(D))).to(q.dtype)  # 1/16: exact in bf16
     args = (qs.contiguous(), K.reshape(nsb, MASKED_SB * D), V.reshape(nsb, MASKED_SB * D),
             gmask.reshape(T * nsb, MASKED_SB // RATIO), aux, masked_trips(positions, nsb))
-    if _MASKED_ATTN_OVERRIDE is not None:
-        return _MASKED_ATTN_OVERRIDE(*args)
     return _MASKED_ATTN[2](*args)
 
 
@@ -998,8 +995,9 @@ def qsa_prefill_back_masked(q, gate, gmask, aux, cache, positions, block_table, 
 
 
 def prefill_masked_on(impls: dict, block_table, positions, cache) -> bool:
-    """Engine rule (static on shapes): impl `qsa_prefill_masked` == "nki" and `masked_prefill_ok` for the bucket."""
-    return impls.get("qsa_prefill_masked", "off") == "nki" and masked_prefill_ok(
+    """Engine rule (static on shapes): impl `qsa_prefill_attn` == "nki_masked" and `masked_prefill_ok` for the chunk
+    (otherwise "nki_masked" runs the default path, as "auto")."""
+    return impls.get("qsa_prefill_attn") == "nki_masked" and masked_prefill_ok(
         block_table.shape[-1] * BLOCK_SIZE, positions.shape[0], cache["k"].shape[2])
 
 
@@ -1029,7 +1027,6 @@ IMPLS["qsa_prefill_attn_masked"] = {"nki": attn_nki_masked}
 # top-512 via the exact radix-select kernel `qsa_decode_select_nki.qsa_topk_radix` (<= RADIX_MAX_ROWS query rows;
 # prefill and larger batches keep the rotational kernel; the masked prefill front treats "nki_radix" as "nki").
 # qsa.md "Round 9b".
-import os as _os  # noqa: E402
 
 
 def _make_radix_kernel():
@@ -1065,7 +1062,7 @@ def _topk_radix(x, k):
     p = torch.arange(128, device=x.device)
     same = (p[:, None] // 16) == (p[None, :] // 16)  # qsa_decode_select_nki.select_consts
     g, l = same.to(torch.bfloat16), (same & (p[:, None] < p[None, :])).to(torch.bfloat16)
-    lnc = int(_os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
     idx = _RADIX[lnc](x.reshape(-1, shp[-1]).float().contiguous(), g, l)
     return idx.reshape(*shp[:-1], k)
 

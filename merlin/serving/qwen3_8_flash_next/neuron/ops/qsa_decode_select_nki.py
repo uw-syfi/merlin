@@ -1,11 +1,10 @@
 """Exact radix top-k selection kernel for the QSA decode front (`qsa.indexer_select_radix`; see ops/qsa.md).
 
-`qsa_topk_radix(x, gmat, lmat, k, compact="topk")`: x [R, NG] fp32 (the masked indexer scores `qsa._select` builds),
-returns idx [R, k] int32 = the column ids of the k largest values of each row as a SET: ties at the k-th value resolve
-to the lowest column ids (the set a stable descending sort keeps). compact="topk" (default) writes the ids in an
-unspecified order; compact="nonzero" writes them ascending (slower). Plain function: the caller applies `nki.jit`
-and launches it on the LNC grid (row tiles of 8 rows are split over the programs). Needs NG / 16 a power of 2 and
-k % 16 == 0.
+`qsa_topk_radix(x, gmat, lmat, k)`: x [R, NG] fp32 (the masked indexer scores `qsa._select` builds), returns
+idx [R, k] int32 = the column ids of the k largest values of each row as a SET: ties at the k-th value resolve to the
+lowest column ids (the set a stable descending sort keeps), written in an unspecified order. Plain function: the
+caller applies `nki.jit` and launches it on the LNC grid (row tiles of 8 rows are split over the programs). Needs
+NG / 16 a power of 2 and k % 16 == 0.
 
 gmat / lmat [128, 128] bf16 constants (`select_consts`): gmat[p, q] = 1 iff p // 16 == q // 16 (sum over a row's
 16 partitions, broadcast back to them); lmat[p, q] = 1 iff same group and p < q (exclusive prefix over a row's
@@ -22,10 +21,10 @@ Algorithm, per tile of 8 rows (layout A: row r on partitions 16r..16r+15, n = NG
 2. mask = (x > t) + (x == t) * (tie rank <= k - count(x > t)), tie rank = inclusive running count of x == t along
    the row (in-partition cumulative count + exclusive prefix over the row's earlier partitions via lmat). Exactly
    k ones per row.
-3. compaction, "topk": GpSimd `nisa.topk` over the bf16 0/1 mask (a row's 16 partitions are its 16-partition
-   snake; exactly k ones, so the top-k is exactly the ones), snake slots mapped back to column ids with bit ops.
-   "nonzero": the mask goes through an HBM scratch to layout B (row r on partition 16r) and
-   `nisa.nonzero_with_count` writes ascending ids (21.8 us for 8 x 4096 on device vs 2.2 us for nisa.topk).
+3. compaction: GpSimd `nisa.topk` over the bf16 0/1 mask (a row's 16 partitions are its 16-partition snake;
+   exactly k ones, so the top-k is exactly the ones), snake slots mapped back to column ids with bit ops.
+   (`nisa.nonzero_with_count` via an HBM scratch to one row per partition gives ascending ids but cost 21.8 us for
+   8 x 4096 on device vs 2.2 us for nisa.topk; removed, qsa.md "Round 9b".)
 """
 
 import nki.isa as nisa
@@ -37,7 +36,7 @@ PPR = 16  # partitions per row in layout A (one GpSimd core's partition group)
 RT = PMAX // PPR  # rows per tile
 
 
-def qsa_topk_radix(x, gmat, lmat, k, compact="topk"):
+def qsa_topk_radix(x, gmat, lmat, k):
     R, NG = x.shape
     kernel_assert(NG % PPR == 0 and k <= NG, f"qsa_topk_radix needs NG % {PPR} == 0 and k <= NG, got {NG}, {k}")
     n = NG // PPR
@@ -123,40 +122,23 @@ def qsa_topk_radix(x, gmat, lmat, k, compact="topk"):
         sel = nl.ndarray((PMAX, n), dtype=nl.float32, buffer=nl.sbuf)
         nisa.scalar_tensor_tensor(dst=sel[0:P, :], data=ecum[0:P, :], op0=nl.less_equal, operand0=allowed[0:P, :],
                                   op1=nl.multiply, operand1=eq[0:P, :])
-        if compact == "topk":
-            # GpSimd nisa.topk over the 0/1 mask (exactly k ones per row): row r's 16 partitions are its snake, so
-            # snake slot s = f * 16 + c is column c * n + f; results land at partition j % 16, column j // 16
-            selb = nl.ndarray((PMAX, n), dtype=nl.bfloat16, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=selb[0:P, :], data1=sel[0:P, :], data2=gt[0:P, :], op=nl.add)
-            kc = k // PPR
-            tv = nl.ndarray((PMAX, k), dtype=nl.bfloat16, buffer=nl.sbuf)
-            ti = nl.ndarray((PMAX, k), dtype=nl.uint32, buffer=nl.sbuf)
-            nisa.topk(val_dst=tv[0:P, :], idx_dst=ti[0:P, :], src=selb[0:P, :], n=NG)
-            si = ti[0:P, 0:kc].view(nl.int32)
-            hi = nl.ndarray((PMAX, kc), dtype=nl.int32, buffer=nl.sbuf)
-            lo = nl.ndarray((PMAX, kc), dtype=nl.int32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=hi[0:P, :], data=si, op0=nl.bitwise_and, operand0=PPR - 1, op1=nl.left_shift,
-                               operand1=log_n)
-            nisa.tensor_scalar(dst=lo[0:P, :], data=si, op0=nl.right_shift, operand0=4)
-            nisa.tensor_tensor(dst=hi[0:P, :], data1=hi[0:P, :], data2=lo[0:P, :], op=nl.bitwise_or)
-            # the output order is free (a set): row r's ids are written as its [16, k / 16] result block
-            nisa.dma_copy(dst=outv[r0 * PPR:r0 * PPR + P, :], src=hi[0:P, :])
-            continue
-        nisa.tensor_tensor(dst=sel[0:P, :], data1=sel[0:P, :], data2=gt[0:P, :], op=nl.add)
-
-        # layout B: row r on partition 16r (all NG columns), then GpSimd compaction
-        mb = nl.ndarray((PMAX, NG), dtype=nl.float32, buffer=nl.sbuf)
-        # via an HBM scratch (an SBUF -> SBUF DMA cannot change the partition count): sel [16 * rows, n] is the
-        # row-major [rows, NG] mask; row r -> mb[16r, :]
-        scr = nl.ndarray((RT * PPR, n), dtype=nl.float32, buffer=nl.private_hbm)
-        nisa.dma_copy(dst=scr[0:P, :], src=sel[0:P, :])
-        scr_rows = scr.reshape((RT, NG))
-        for r in range(rows):
-            nisa.dma_copy(dst=mb[r * PPR:r * PPR + 1, :], src=scr_rows[r:r + 1, :])
-        idx = nl.ndarray((PMAX, NG + 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.nonzero_with_count(dst=idx[0:P, :], src=mb[0:P, :], index_offset=0, padding_val=-1)
-        for r in range(rows):
-            nisa.dma_copy(dst=out[r0 + r:r0 + r + 1, :], src=idx[r * PPR:r * PPR + 1, 0:k])
+        # GpSimd nisa.topk over the 0/1 mask (exactly k ones per row): row r's 16 partitions are its snake, so
+        # snake slot s = f * 16 + c is column c * n + f; results land at partition j % 16, column j // 16
+        selb = nl.ndarray((PMAX, n), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=selb[0:P, :], data1=sel[0:P, :], data2=gt[0:P, :], op=nl.add)
+        kc = k // PPR
+        tv = nl.ndarray((PMAX, k), dtype=nl.bfloat16, buffer=nl.sbuf)
+        ti = nl.ndarray((PMAX, k), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.topk(val_dst=tv[0:P, :], idx_dst=ti[0:P, :], src=selb[0:P, :], n=NG)
+        si = ti[0:P, 0:kc].view(nl.int32)
+        hi = nl.ndarray((PMAX, kc), dtype=nl.int32, buffer=nl.sbuf)
+        lo = nl.ndarray((PMAX, kc), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=hi[0:P, :], data=si, op0=nl.bitwise_and, operand0=PPR - 1, op1=nl.left_shift,
+                           operand1=log_n)
+        nisa.tensor_scalar(dst=lo[0:P, :], data=si, op0=nl.right_shift, operand0=4)
+        nisa.tensor_tensor(dst=hi[0:P, :], data1=hi[0:P, :], data2=lo[0:P, :], op=nl.bitwise_or)
+        # the output order is free (a set): row r's ids are written as its [16, k / 16] result block
+        nisa.dma_copy(dst=outv[r0 * PPR:r0 * PPR + P, :], src=hi[0:P, :])
     return out
 
 
