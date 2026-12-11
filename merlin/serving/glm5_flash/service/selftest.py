@@ -3421,6 +3421,54 @@ def _l64_moe_rows_region(x, gate, bias, tab):
     return L64M._ffn_partial(x, {"gate": gate, "bias": bias, "tab": tab})
 
 
+def _l64_moe_route_rows_region(x, gkp, bias, tab):
+    """An MTP decoder's R-row MoE (`moe_slice.route_rows_parts`: the fused router + packed slice kernel for R rows) ->
+    the raw parts [2, 128, 32 R]."""
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    return MS.route_rows_parts(x, gkp, bias, tab)
+
+
+def _l64_moe_route_one_region(x, gkp, bias, tab):
+    """The 1-row fused kernel's raw parts [2, 128, 32] (`moe_slice.route_parts`, the 1-row decode's MoE)."""
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    return MS.route_parts(x, gkp, bias, tab)
+
+
+L64_MOE_ROWS_CASES = ((2, 31), (4, 32), (4, 33), (4, None))  # (rows, seed; None: zero rows + one random row)
+
+
+def l64_moe_rows_cases(w, dev, norm_w, log, compile_fn=None) -> list[Case]:
+    """l64_moe (an MTP decoder): the fused router + slice kernel for R rows its verify and MTP layer run
+    (`moe_slice.route_rows_parts`) against the 1-row fused kernel (`route_parts`) on each row alone, on this rank's
+    layer-3 slice table: 0 if every row's raw parts are bitwise equal, else inf."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron import runtime as rt
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    comp = compile_fn or rt.compile
+    f_rows, f_one = comp(_l64_moe_route_rows_region), comp(_l64_moe_route_one_region)
+
+    def case(R, seed):
+        def fn():
+            if seed is None:
+                x = torch.cat([torch.zeros(R - 1, 4096, dtype=torch.bfloat16), _normed_rows(1, 4096, 34, norm_w)])
+            else:
+                x = _normed_rows(R, 4096, seed, norm_w)
+            a = f_rows(x.to(dev), w["gkp"], w["bias"], w["tab"]).cpu().view(2, 128, 32, R)
+            bad = [r for r in range(R)
+                   if not bits_equal(a[..., r].contiguous(),
+                                     f_one(x[r:r + 1].to(dev), w["gkp"], w["bias"], w["tab"]).cpu())]
+            log(f"l64_moe rows R {R} seed {seed}: rows differing bitwise from the 1-row kernel {bad}")
+            return 0.0 if not bad else float("inf")
+        return fn
+
+    return [Case(f"l64_moe_rows_r{R}_{s if s is not None else 'zero'}", "l64_moe", case(R, s))
+            for R, s in L64_MOE_ROWS_CASES if MS.rows_ok(R)]
+
+
 def _l64_kda_region(x, w, conv_pool, ssm_pool, slots):
     """The latency layout's KDA decode (`kda_hl2.ip_kernel`: stage A in place at Hl 2) as one region, + yin. CONTRACT as
     `kda.kda_decode_in_place`: the pools are not read after the kernel in this region. -> (partial, yin)."""
@@ -3478,7 +3526,9 @@ def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
       l64_moe  (layer 3) 1 row, 3 seeds: the router fused into the packed k-64 slice kernel vs the fp32 reference of the
                rank's slices of the fp32 router's 8 experts + the shared expert (`l64_moe_reference`); R 2 and 4: the
                multi-row path (`l64._ffn_partial`) vs the per-row reference, inf unless every row is bitwise the same
-               with the rows rolled (another position) and with its batch mates replaced (row isolation)
+               with the rows rolled (another position) and with its batch mates replaced (row isolation); with MTP
+               also the fused rows kernel the verify runs, every row bitwise the 1-row kernel's
+               (`l64_moe_rows_cases`)
       l64_kda  (layer 4, B 1 / 2 / 4 / 8) the Hl-2 fused KDA decode kernel in place (`kda_hl2.ip_kernel`) vs the
                compiled torch decode block from its yin (`kda_decode_vs_torch_check`, score <= 1), on the rank's TP32
                shard; inf if a slot outside the batch changed. The kernel's pool writes are hidden from torch, so a
@@ -3549,6 +3599,8 @@ def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
 
     cases = [Case(f"l64_moe_s{s}", "l64_moe", moe_case(s)) for s in L64_MOE_SEEDS]
     cases += [Case(f"l64_moe_r{R}", "l64_moe", moe_rows_case(R, 20 + R)) for R in L64_ROWS_CASES]
+    if L64.mtp:  # the fused rows kernel an MTP decoder's verify runs (`l64._ffn_partial`)
+        cases += l64_moe_rows_cases(w, dev, norm_w, log, compile_fn)
 
     w_kda = kda.shard_kda(ck, L64_KDA_LAYER, rank % L64M.TP, L64M.TP)
     wd = to_device(w_kda, dev)

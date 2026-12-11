@@ -63,7 +63,8 @@ device code.
   slices (rank r: features [32 r, 32 r + 32) of every expert and the shared expert, `ops/moe_slice.py`), the head
   vocab-parallel over 64 shards. 1 row: the whole step is one launch and each layer's cross-rank sums run inside the
   mHC boundary kernels (`ops/mhc_l64_nki.py`); R > 1 rows: one fp32 all_reduce per site in a column-block-major
-  layout, the row-position-independent DSA kernel and the torch router, so a row's outputs do not depend on its
+  layout, the row-position-independent DSA kernel and the torch router (an MTP decoder: the fused R-row router +
+  slice kernel), so a row's outputs do not depend on its
   position or batch mates. At a request's first decode step its KDA state and DSA caches move from its prefill
   half's pools into the latency pools (`L64Decode.handoff`, exact). MTP (C1, `EngineConfig.l64_mtp_k` = 3,
   `engine/l64_spec.py`): each step is two launches, the verify (`r_vstep`: the k + 1 rows of the request, the KDA

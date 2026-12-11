@@ -15,7 +15,8 @@ of every row), so the mHC kernels, the router and the DSA front run redundantly 
           row-position-independent attention kernel (`dsa.decode_iso_kernel`).
           MoE (ops/moe_slice.py: rank r holds features [32 r, 32 r + 32) of every expert and of the shared expert): at
           1 row the router fused into the packed slice kernel; at R > 1 the torch router (fp32 logits from the bf16
-          gate, sigmoid top-8) -> 8 R (row, expert) items + the shared slice -> the packed slice kernel. Dense FFN
+          gate, sigmoid top-8) -> 8 R (row, expert) items + the shared slice -> the packed slice kernel; an MTP
+          decoder's R rows: the fused router + slice kernel for R rows (each row bitwise the 1-row kernel's). Dense FFN
           (layers 0-2): rank r's 192 features of the 12288 as 6 packed 32-feature slices, weight 1.
   head    final mix + norm, vocab-parallel lm_head over 64 shards, local (max, id) -> AG(world) -> combine (max value,
           lowest id): every rank gets the same greedy ids.
@@ -180,6 +181,10 @@ def _ffn_partial(hn, w):
 
     if "gate" in w and hn.shape[0] == 1:  # MoE, 1 row: router + slices in one kernel
         return MS.route_slice64_partial(hn, w["gkp"], w["bias"], w["tab"])
+    if "gkp" in w and _W.get("mtp") and MS.rows_ok(hn.shape[0]):  # MoE, an MTP decoder's R rows (the verify, the
+        #   MTP layer over its rows): ONE fused router + slice kernel, each row bitwise the 1-row kernel's (glm5-trn2
+        #   MOE_ROWS: the R 4 MoE region 129 -> 80 us, ~-2.0 ms per iteration over the 42 MoE layers)
+        return MS.route_rows_partial(hn, w["gkp"], w["bias"], w["tab"])
     if "gate" in w:  # MoE, R > 1: router (exact fp32 logits) -> (row, expert) items -> packed slice kernel
         E = w["gate"].shape[0]
         wts, ids = MS.route(hn, w["gate"], w["bias"])

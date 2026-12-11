@@ -293,3 +293,20 @@ def test_mhc_cases_at_the_verify_rows(env, world1):
     recs, _ = _run(cases[2:])
     assert all(r["ok"] for r in recs) and max(r["rel_err"] for r in recs) <= 1e-2, recs
     assert sum("N 4" in ln and "streams bitwise True" in ln for ln in logs) == 2, logs
+
+
+def test_mtp_moe_rows_cases(env, monkeypatch):
+    """With MTP: l64_moe adds the fused rows kernel the verify runs, every row bitwise the 1-row kernel's (R 2, 4, a
+    zero-padded R 4); a rows kernel whose rows read their mates FAILs (93)."""
+    cases = [c for c in _mtp_cases(env, monkeypatch, lambda *a: None) if c.name.startswith("l64_moe_rows")]
+    assert [c.name for c in cases] == ["l64_moe_rows_r2_31", "l64_moe_rows_r4_32", "l64_moe_rows_r4_33",
+                                       "l64_moe_rows_r4_zero"]
+    recs, _ = _run(cases)
+    assert all(r["ok"] and r["rel_err"] == 0.0 for r in recs), recs
+    real = selftest._l64_moe_route_rows_region
+    monkeypatch.setattr(selftest, "_l64_moe_route_rows_region",
+                        lambda x, g, b, t: real(x + 0.01 * x.roll(1, 0), g, b, t))
+    cases = [c for c in _mtp_cases(env, monkeypatch, lambda *a: None) if c.name == "l64_moe_rows_r4_32"]
+    with pytest.raises(selftest.SelfTestExit) as ex:
+        _run(cases)
+    assert ex.value.code == selftest.exit_code("l64_moe", "fail") == 93

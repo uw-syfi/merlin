@@ -2,19 +2,21 @@
 CPU simulator on the checkpoint's rank-0 latency shards of layers 2-4 (K with the dense FFN, D and K with the MoE) and
 of the MTP layer (layers.45), in the fake world (`l64._W["fake"]`: a collective's every rank copy is this rank's).
 Run eagerly with the served kernels: the KDA chain kernel (`kda_hl2.chain_kernel`) and the 1-row in-place kernel, the
-DSA decode front with the production / iso attention, the fused 1-row router + slice MoE and the R > 1 torch router +
-packed slice kernel.
+DSA decode front with the production / iso attention, the fused 1-row router + slice MoE and the MTP decoder's fused
+R-row router + slice MoE (`moe_slice.route_rows_partial`).
 
 (a) the verify (k + 1 = 4 rows of one request at consecutive positions, the KDA chain from KDA slot kin with row i's
     state into kout[i]) vs 4 sequential one-row steps (`r_step`, the KDA state in place): each row's streams and
-    every layer's row-i KDA snapshot close to the sequential step's (the paths differ in rounding only: the router's
-    logit sums, DSA denominators); the input KDA slot and every other slot untouched; the DSA caches written at the
-    rows' positions of the request's slot only;
-(b) the MTP layer over 4 rows (`_mtp_core`, the iso DSA kernel, the R > 1 MoE) vs each row alone at R 1: close; its
+    every layer's row-i KDA snapshot close to the sequential step's (the paths differ in rounding only: the R > 1
+    DSA kernel); the input KDA slot and every other slot untouched; the DSA caches written at the rows' positions of
+    the request's slot only;
+(b) the MTP layer over 4 rows (`_mtp_core`, the iso DSA kernel, the rows MoE) vs each row alone at R 1: close; its
     DSA cache writes land in the request's slot at the rows' positions;
 (c) `r_spec_draft` (synthetic a 2 and the real match run) and `r_mtp_first` on the device code path: deterministic,
     the next positions / KDA slots / tokens as specified, the chained steps' cache writes at start + a + i, and
-    `r_mtp_first`'s chain = the same `_mtp_core` steps as `r_spec_draft`'s chain from the same row.
+    `r_mtp_first`'s chain = the same `_mtp_core` steps as `r_spec_draft`'s chain from the same row;
+(d) the MTP decoder's R-row MoE is the fused rows kernel: every row bitwise the 1-row fused kernel's (a decoder
+    without MTP, C2 / C4, keeps the torch router).
 
 Needs the checkpoint (GLM_MODEL_DIR, default /model); importorskip-gated on torch, nki and libtorch_neuronx_lite.
 
@@ -62,10 +64,13 @@ def dec():
 
     mp = pytest.MonkeyPatch()
     mp.setitem(L._W, "fake", True)
+    mp.setitem(L._W, "mtp", False)  # (the decoder sets "mtp" / "rank"; restored after the module)
+    mp.setitem(L._W, "rank", 0)
     mp.setattr(L.rt, "device", lambda i=0: torch.device("cpu"))
     cfg = TextConfig.from_model_dir(MODEL_DIR)
     d = L.L64Decode(0, L.WORLD, slots=S, cmax=9216, layers=LAYERS, log=lambda *a: None, buckets=(2048, 9216), cfg=cfg,
                     mtp_k=K)
+    assert L._W["mtp"] and L._W["rank"] == 0
     d.alloc_pools()
     g = torch.Generator().manual_seed(5)
     for L_ in LAYERS:  # a context of random states / caches in every slot
@@ -215,3 +220,24 @@ def test_spec_draft_and_first(dec, verify, use, a_in):
                               i32([P + a]), K, 2048, d.cmax, d.cfg.rms_norm_eps)
         assert first[1:].tolist() == acc[1:].tolist()
         assert all(torch.equal(x, y) for x, y in zip(p2, pm))
+
+
+@pytest.mark.parametrize("layer", [3, 4])
+def test_mtp_decoder_moe_rows_bitwise_one_row(dec, monkeypatch, layer):
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    w = dec.w[layer]["ffn"]
+    g = torch.Generator().manual_seed(40 + layer)
+    x = (torch.randn(4, 4096, generator=g)).to(torch.bfloat16)
+    used = []
+    real = MS.route_rows_partial
+    monkeypatch.setattr(MS, "route_rows_partial", lambda *a: used.append(1) or real(*a))
+    y4 = L._ffn_partial(x, w)
+    assert used
+    for r in range(4):
+        y1 = L._ffn_partial(x[r:r + 1], w)
+        assert torch.equal(y4[r:r + 1].view(torch.int32), y1.view(torch.int32)), r
+    monkeypatch.setitem(L._W, "mtp", False)  # a decoder without MTP (C2 / C4): the torch router path
+    used.clear()
+    yt = L._ffn_partial(x, w)
+    assert not used and float((yt - y4).norm() / y4.norm()) < 2e-2
