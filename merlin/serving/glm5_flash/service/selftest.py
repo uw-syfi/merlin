@@ -255,8 +255,9 @@ Exit codes (the rank exits with the code; the frontend exits with the same one, 
   the latency layout's l64_moe, l64_kda, l64_rows, l64_ar, l64_mhc 93-107 (`L64_TESTS`), dsa_union_t 108-110
   (glm-agentx-uc-c32 integration plan 7: the TP-split row-packed union route of the served T >= 1024 chunks,
   `UNION_T_TESTS`), the latency layout's l64_dsa 111-113 (`L64_DSA_TESTS`, glm-8k1k-c1 j5), the latency layout's
-  MTP verify KDA chain mtp_kda 114-116 (`MTP_KDA_TESTS`), head_world 120-122 (glm-8k1k-c1 plan 5: the solo form's
-  world-sharded heads against the TP heads, `HEAD_WORLD_TESTS`).
+  MTP verify KDA chain mtp_kda 114-116 (`MTP_KDA_TESTS`), the latency layout's cross-half wavefront prefill
+  xhalf_prefill 117-119 (`XHALF_TESTS`, a determinism-stage case), head_world 120-122 (glm-8k1k-c1 plan 5: the solo
+  form's world-sharded heads against the TP heads, `HEAD_WORLD_TESTS`).
 The watchdog (TIMEOUT_S per test, sized for a cold compile of the test's region with every rank waiting on the shared
 compile cache; kda_vs_torch compiles one new region, the torch block, and reuses kda_prefill's; kda_decode_vs_torch
 compiles four small decode regions (NKI and torch at B 8 and 16), well inside 900 s: round 10's cold T 2048 torch
@@ -451,6 +452,11 @@ L64_DSA_CODE_BASE = 111  # 111-113
 #                              114-116 (glm5-trn2 00974375: 93-95 there)
 MTP_KDA_TESTS = ("mtp_kda",)
 MTP_KDA_CODE_BASE = 114  # 114-116
+#   xhalf_prefill              determinism-stage case with the cross-half wavefront prefill (`settings.prefill_xhalf`,
+#                              C1): the wavefront step equals the sequential two-step prefill bitwise (`xhalf_check`);
+#                              codes 117-119 (glm5-trn2 00974375: 96-98 there)
+XHALF_TESTS = ("xhalf_prefill",)
+XHALF_CODE_BASE = 117  # 117-119
 ALL_TESTS = TESTS + KDA_TESTS + DSA_FRONT_TESTS + MHC_NORM_TESTS + MOE_PREFILL_TESTS + DSA_PREFILL_TESTS  # every
 #   device test before warm-up, in run order, but PAIR_TESTS (device only: `device_cases` appends them last)
 DSA_FRONT_CASES = {  # case -> (rows B, kind): see `dsa_front_inputs`
@@ -489,6 +495,7 @@ TEST_TOL.update({t: 0.0 for t in DET_TESTS + PIPE_DET_TESTS + SPEC_DET_TESTS + R
 #   be 0
 TEST_TOL.update({"l64_rows": 0.0, "l64_ar": 0.0, "l64_kda": 1.0})  # ranks that differ / kda_decode_vs_torch's score
 TEST_TOL["mtp_kda"] = 0.0  # rows whose partial or snapshot differs bitwise (+ 1 if the input slot changed)
+TEST_TOL["xhalf_prefill"] = 0.0  # the number of ranks whose state / ids differ
 TEST_TOL.update({t: 1.0 for t in DSA_FRONT_TESTS + PAIR_TESTS})  # round 14: score max(y rel / 1.5e-3), inf on any exact check
 #   (round 17's mhc_norm_vs_torch passes at rel err <= TOL against the fp32 reference, inf on any exact check)
 TEST_TIMEOUT_SCALE = {"dsa_t512_union": 2.0, "head_world": 2.0}  # integration plan 7: a test's watchdog in TIMEOUT_S
@@ -533,6 +540,8 @@ def exit_code(test: str, kind: str) -> int:
         return L64_DSA_CODE_BASE + len(KINDS) * L64_DSA_TESTS.index(test) + KINDS.index(kind)
     if test in MTP_KDA_TESTS:
         return MTP_KDA_CODE_BASE + len(KINDS) * MTP_KDA_TESTS.index(test) + KINDS.index(kind)
+    if test in XHALF_TESTS:
+        return XHALF_CODE_BASE + len(KINDS) * XHALF_TESTS.index(test) + KINDS.index(kind)
     if test in REUSE_TESTS:
         return REUSE_CODE_BASE + len(KINDS) * REUSE_TESTS.index(test) + KINDS.index(kind)
     if test in ARENA_TESTS:
@@ -616,6 +625,9 @@ def describe(code: int) -> str | None:
     k = code - MTP_KDA_CODE_BASE
     if 0 <= k < len(MTP_KDA_TESTS) * len(KINDS):
         return f"selftest {MTP_KDA_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - XHALF_CODE_BASE
+    if 0 <= k < len(XHALF_TESTS) * len(KINDS):
+        return f"selftest {XHALF_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
     return None
 
 
@@ -4250,6 +4262,8 @@ def determinism_cases_l64(eng, ecfg, rank: int, log, gather, fb=None) -> list[tu
                             (rebuilt on the CPU from the rank seeds). With the latency layout's MTP (1 row): the verify's
                             in-kernel sums instead (`mhc_l64_nki.gsum` on k + 1 rows, n = 64 / 32, rank r's partial =
                             rank r % n's): the same checks
+      xhalf_prefill         (`settings.prefill_xhalf`, C1) the cross-half wavefront prefill vs the sequential two-step
+                            prefill (`xhalf_check`): first token, prefill-layout state, latency state after each handoff
       l64_rows              (R > 1) row isolation of the multi-row decode: R rows (row i = scheduler group i's slot 1,
                             alternating prefill halves, every slot prefilled with the same chunk, distinct first tokens)
                             L64_DET_STEPS synchronous steps together, then each row alone (it then runs at row 0 with
@@ -4448,7 +4462,126 @@ def determinism_cases_l64(eng, ecfg, rank: int, log, gather, fb=None) -> list[tu
             raise ValueError(f"l64_rows {R} needs {R} request slots, the scheduler has {pg} x {n}")
         cases += [("l64_ar", case_ar(Rp, nr)) for Rp in sorted({2, 4, R}) for nr in (L64M.WORLD, L64M.TP)]
         cases.append(("l64_rows", ensure(ensure_rows(case_rows))))
+    from . import settings as _S
+
+    if _S.prefill_xhalf(ecfg):  # the cross-half wavefront prefill vs the sequential one
+        cases.append(("xhalf_prefill", lambda: xhalf_check(eng, ecfg, gather, log)))
     return cases
+
+
+XHALF_TIMEOUT_S = 900.0  # xhalf_prefill: three prefills, two handoffs and the pools' read-back on every rank
+XHALF_N = 2 * 4096 - 293  # its prefilled tokens (two chunks, as an 8k1k prompt[:L - 1])
+
+
+def _digest(tensors) -> tuple[str, str]:
+    """(value digest with -0.0 folded into +0.0, raw-bits digest) of CPU tensors."""
+    import hashlib
+
+    import torch
+
+    hv, hr = hashlib.sha256(), hashlib.sha256()
+    for t in tensors:
+        t = t.detach().contiguous()
+        hr.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+        v = t.float() + 0.0 if t.is_floating_point() else t
+        hv.update(v.numpy().tobytes())
+    return hv.hexdigest()[:16], hr.hexdigest()[:16]
+
+
+def xhalf_engine_state(eng, slot: int, n: int):
+    """This rank's prefill-layout state of `slot` after an n-token prefill, read to the CPU one pool at a time (a
+    generator): every KDA layer's conv taps and recurrent state, every DSA layer's latent / indexer key / compress gate
+    rows [0, n) and pooled keys [0, n // 4), the latency MTP layer's prompt caches over the same ranges and its
+    hidden."""
+    for L in eng.layers:
+        if eng.cfg.is_dsa(L):
+            for p, m in ((eng.lat[L], n), (eng.ik[L], n), (eng.ig[L], n), (eng.pk[L], n // 4)):
+                yield p.cpu()[slot, :m]
+        else:
+            yield eng.conv[L].cpu()[slot]
+            yield eng.ssm[L].cpu()[slot]
+    mp = getattr(eng, "mtp_pre", None)
+    if mp is not None:
+        for p, m in zip(mp["pools"], (n, n, n, n // 4)):
+            yield p.cpu()[slot, :m]
+        yield mp["hb"].cpu()[slot]
+
+
+def xhalf_l64_state(L64, slot: int, n: int):
+    """This rank's latency-layout state of `slot` (after a handoff), as `xhalf_engine_state` (KDA: the request's KDA
+    slot j 0)."""
+    for L in L64.layers:
+        p = L64.pools[L]
+        if L64.cfg.is_dsa(L):
+            for t, m in zip(p, (n, n, n, n // 4)):
+                yield t.cpu()[slot, :m]
+        else:
+            ks = L64.kslot(slot, 0)
+            yield p[0].cpu()[ks]
+            yield p[1].cpu()[ks]
+    if getattr(L64, "pool_mtp", None) is not None:
+        for t, m in zip(L64.pool_mtp, (n, n, n, n // 4)):
+            yield t.cpu()[slot, :m]
+        yield L64.mtp_h.cpu()[slot]
+
+
+def xhalf_check(eng, ecfg, gather, log=None, n: int = XHALF_N, slots=(1, 2), timing: dict | None = None):
+    """xhalf_prefill (`determinism_cases_l64`): one n-token prefill (two chunks) of a synthetic prompt (A)
+    sequentially on scheduler group 0 (half 0) at slots[0], two steps, and (B) as one cross-half wavefront step
+    (chunk 2 on half 1's group 0) at slots[1]. Equal bitwise (values; -0.0 folded): the first token after the prefill
+    (A's second step on half 0 vs B's chunk-2 head on half 1), the prefill-layout state of DP group 0 (every layer's
+    KDA state, DSA caches over [0, n), the MTP prompt caches and hidden) of TP rank t of half 0 (A) and of half 1 (B),
+    and the latency layout's state after the handoff of A (from half 0) and of B (from half 1) into latency slot 1, on
+    every rank. Also both halves hold the same MoE expert placement (rank r and r + 32: equal digests).
+    -> (local failure 0 / 1, detail)."""
+    from collections import deque
+
+    from merlin.serving.glm5_flash.neuron import runtime as rt
+
+    from .scheduler import xhalf_items
+
+    sa, sb = slots
+    W, half = eng.world, getattr(eng, "half", 0)
+    ids = [1000 + (7919 * i + 15485863) % 150000 for i in range(n + 1)]
+    t0 = time.perf_counter()
+    a1, a2 = xhalf_items(ecfg, sa, n, ids, paired=False)
+    eng.collect(eng.prefill_launch(a1))
+    id_a = eng.collect(eng.prefill_launch(a2))[0]
+    t1 = time.perf_counter()
+    id_b = eng.collect(eng.prefill_launch(xhalf_items(ecfg, sb, n, ids)))[1]
+    t2 = time.perf_counter()
+    if timing is not None:
+        timing.update(seq_ms=round((t1 - t0) * 1e3, 2), xhalf_ms=round((t2 - t1) * 1e3, 2))
+    d_eng = _digest(xhalf_engine_state(eng, sa if half == 0 else sb, n)) if eng.group == 0 else ("-", "-")
+    d_plc = _digest(eng.w[L]["ffn"]["slot_ids"].cpu() for L in eng.layers if "slot_ids" in eng.w[L]["ffn"])[1]
+    L64 = eng.l64  # the handoff of each into latency slot 1 (every rank of the launch), then this rank's latency state
+    pools = {L: (eng.lat[L], eng.ik[L], eng.ig[L], eng.pk[L]) if eng.cfg.is_dsa(L) else (eng.conv[L], eng.ssm[L])
+             for L in eng.layers}
+    d_l64 = []
+    for src_half, sl in ((0, sa), (1, sb)):
+        pend: deque = deque()
+        L64.handoff(pools, src_half * W, 0, sl, 1, pend)
+        if getattr(eng, "mtp_pre", None) is not None:
+            L64.handoff_mtp(eng.mtp_pre["pools"], eng.mtp_pre["hb"], src_half * W, 0, sl, 1, pend)
+        while pend:
+            rt.wait(pend.popleft())
+        d_l64.append(_digest(xhalf_l64_state(L64, 1, n)))
+    for v, sl in ((0, sa), (0, sb), (1, sb)):  # (the serving loop re-takes any slot it prefills)
+        eng._l64_dirty.discard((v, sl))
+        eng.__dict__.get("_l64_src", {}).pop((v, sl), None)
+    allv = gather((eng.group, eng.tp_rank, half, d_eng, d_plc))
+    peer = allv[(1 - half) * W + eng.rank]
+    in_g0 = eng.group == 0
+    eng_eq = (not in_g0) or peer[3][0] == d_eng[0]
+    eng_raw = (not in_g0) or peer[3][1] == d_eng[1]
+    plc_eq = peer[4] == d_plc
+    l64_eq = d_l64[0][0] == d_l64[1][0]
+    l64_raw = d_l64[0][1] == d_l64[1][1]
+    ok = id_a == id_b and eng_eq and plc_eq and l64_eq
+    detail = dict(n=n, first_token_seq=id_a, first_token_xhalf=id_b, engine_state_equal=eng_eq,
+                  engine_state_raw_bits_equal=eng_raw, placement_equal=plc_eq, l64_state_equal=l64_eq,
+                  l64_state_raw_bits_equal=l64_raw, rank=half * W + eng.rank, **(timing or {}))
+    return int(not ok), detail
 
 
 def run_determinism(eng, ecfg, rank: int, log, progress=None, *, combine, gather, admit=None, exit: bool = True,
@@ -4479,7 +4612,7 @@ def run_determinism(eng, ecfg, rank: int, log, progress=None, *, combine, gather
     t_all = time.monotonic()
     try:
         for test, fn in cases:
-            dog.arm(test, timeout_s)
+            dog.arm(test, max(timeout_s, XHALF_TIMEOUT_S) if test in XHALF_TESTS else timeout_s)
             t0 = time.monotonic()
             try:
                 if test == bad_test and bad_kind == "error":

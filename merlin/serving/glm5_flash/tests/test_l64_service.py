@@ -214,6 +214,7 @@ def test_config_reports_the_layout(monkeypatch):
         assert cfg["max_active_requests"] == rows and cfg["bench_concurrency"] == rows and cfg["mtp_draft_tokens"] == 0
         assert (cfg["replicas"], cfg["cores"], cfg["chips"], cfg["tp"], cfg["dp"], cfg["chunk"]) == (1, 64, 16, 8, 4, 4096)
         assert ("router fused" in cfg["decode_layout"]) == (rows == 1)
+        assert cfg["prefill_xhalf"] == (rows == 1 and not S.stub_enabled())  # C1's cross-half wavefront prefill
 
 
 def test_prefill_items_cover_both_halves():
@@ -300,9 +301,11 @@ def test_determinism_cases_l64(name):
     want = ["determinism_prefill", "determinism_decode_b8", "determinism_pipeline"]
     if R > 1:
         want += ["l64_ar"] * (2 * len({2, 4, R})) + ["l64_rows"]
+    if S.PROFILES[name].prefill_xhalf:  # C1: the cross-half wavefront prefill (emulated in test_l64_xhalf.py)
+        want += ["xhalf_prefill"]
     assert names == want
     for t, fn in cases:
-        if t == "l64_ar":  # (a 64-rank all_reduce: device only)
+        if t in ("l64_ar", "xhalf_prefill"):  # (a 64-rank all_reduce / both prefill halves: device only)
             continue
         bad, detail = fn()
         assert bad == 0, (t, detail)

@@ -179,6 +179,9 @@ class Profile:
     # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
     # per-channel prefill (`moe_fp8_prefill_iprbw`) and decode (`moe_fp8_rows_tkg_m128_pc`) kernels
     expert_scales: str = "block"
+    # "l64" with one decode row (C1): the cross-half wavefront prefill (`prefill_xhalf`; glm5-trn2 00974375 plan 6:
+    # TTFT 1.343 -> 0.760 s on 7900-token prompts): a two-chunk prompt's chunks run on both prefill halves in one step
+    prefill_xhalf: bool = False
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -195,7 +198,8 @@ PROFILES = {
     # the latency decode layout (glm5-trn2 47f5cc73 / 4940ef4c / d62692f2 / 791dd779), as served there: chunk 4096; C1
     # 3 request slots per group (5f413543) and MTP k = 3 on the latency layout (glm5-trn2 00974375, task
     # glm-8k1k-c1-mtp: AL 3.00), C2 / C4 one per group (the c8 line), no MTP
-    "C1": Profile("C1", 1, (8,), 1, replicas=1, world=64, slots=3, mtp_k=L64_MTP_K, chunk=4096, decode_layout="l64"),
+    "C1": Profile("C1", 1, (8,), 1, replicas=1, world=64, slots=3, mtp_k=L64_MTP_K, chunk=4096, decode_layout="l64",
+                  prefill_xhalf=True),
     "C2": Profile("C2", 2, (8,), 1, replicas=1, world=64, slots=2, mtp_k=0, chunk=4096, decode_layout="l64"),
     "C4": Profile("C4", 4, (8,), 1, replicas=1, world=64, slots=2, mtp_k=0, chunk=4096, decode_layout="l64"),
     # c8-mtp-r1 plan 2 / c16-mtp-r1 plan 2: MTP k = 3 (AL 3.00) in the 8-row verify bucket: 1 (C8) / 2 (C16) requests x
@@ -448,6 +452,17 @@ def warmup_stall_s(prof: Profile | None = None) -> float:
     p = prof or profile()
     return float(p.warmup_stall_s or WARMUP_STALL_S)
 
+
+def prefill_xhalf(ecfg) -> bool:
+    """The cross-half wavefront prefill (`Profile.prefill_xhalf`, carried by `EngineConfig.prefill_xhalf`): on an "l64"
+    engine with two prefill halves and one decode row, a prompt whose prefill is exactly two chunks prefills chunk 1 on
+    half 0 and chunk 2 on half 1 of the same DP group in one step, a layer behind, with an exact per-layer transfer of
+    the slot's KDA state / DSA caches (engine.r_xfer_kda / r_xfer_dsa); the outputs equal the sequential two-step
+    prefill bitwise (startup self-test xhalf_prefill). Off on the CPU stub and every other layout."""
+    return (bool(getattr(ecfg, "prefill_xhalf", False)) and getattr(ecfg, "decode_layout", "dp") == "l64"
+            and getattr(ecfg, "halves", 1) == 2 and getattr(ecfg, "l64_rows", 1) == 1 and not stub_enabled())
+
+
 # Test-only CPU stub engine (never used unless this flag is set explicitly).
 STUB_FLAG = "GLM_SERVICE_TEST_STUB"
 
@@ -575,7 +590,7 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
     elif lay is not None:  # its own MTP (`l64_mtp_k`), never the "dp" verify buckets (mtp_k 0)
         w = lay["engine_world"]
         l64 = dict(decode_layout="l64", l64_rows=lay["l64_rows"], halves=prof.world // w, mtp_k=0,
-                   l64_mtp_k=l64_mtp_k(prof))
+                   l64_mtp_k=l64_mtp_k(prof), prefill_xhalf=prof.prefill_xhalf and lay["l64_rows"] == 1)
     return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=l64.pop("slots", prof.slots), cmax=prof.cmax,
                         prefill_buckets=((prof.huge_chunk,) if prof.huge_chunk else ())
                         + ((prof.long_chunk,) if prof.long_chunk else ()) + (prof.chunk,),

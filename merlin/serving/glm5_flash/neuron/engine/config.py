@@ -96,6 +96,10 @@ class EngineConfig:
     # plain decode). The latency decoder loads the MTP layer and k + 2 KDA slots per request slot; the prefill halves
     # fill the MTP layer's caches over every prompt. Independent of `mtp_k` (the "dp" layout's verify buckets).
     l64_mtp_k: int = 0
+    # The latency layout's cross-half wavefront prefill (C1: `settings.prefill_xhalf`): a two-chunk prompt prefills
+    # chunk 1 on half 0 and chunk 2 on half 1 of the same DP group in ONE step, a layer behind, with an exact per-layer
+    # transfer of the slot's state between the halves (engine.r_xfer_kda / r_xfer_dsa).
+    prefill_xhalf: bool = False
 
     @property
     def head_world_on(self) -> bool:

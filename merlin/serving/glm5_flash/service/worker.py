@@ -48,7 +48,7 @@ import traceback
 from . import selftest
 from . import settings as S
 from .link import LeaderLink
-from .scheduler import DecodeRow, Plan, PrefillChunk, ReplicaScheduler, rows_key
+from .scheduler import DecodeRow, Plan, PrefillChunk, ReplicaScheduler, rows_key, xhalf_items
 
 # Self-test failures exit with selftest.exit_code(test, kind) (20-37; round 9's kda_prefill 39-41; round 10's
 # kda_vs_torch 42-44; round 11's kda_decode_vs_torch 45-47; round 13's determinism_prefill 48-50,
@@ -259,6 +259,19 @@ def warmup(eng, ecfg, link, log, fb=_DEFAULT):
                 log(f"warm host-tier ops (spill / fill 1-{HOST_PAGES} pages, snapshot) pass {rep}: {dt * 1e3:.1f} ms")
                 if link:
                     link.send(("warm", done, total, f"host-tier ops pass {rep}", round(dt, 3)))
+    if S.prefill_xhalf(ecfg):  # the cross-half wavefront prefill's transfer regions (two passes, scratch slot 0)
+        T = ecfg.prefill_buckets[-1]
+        for rep in (0, 1):
+            if rep == 0:  # (the transfer regions' NEFFs load here)
+                _release_quiet()
+            t0 = time.perf_counter()
+            eng.collect(eng.prefill_launch(xhalf_items(ecfg, 0, 2 * T - 1 - 300 * rep)))
+            dt = time.perf_counter() - t0
+            if rep:
+                timing["prefill_xhalf"] = round(dt * 1e3, 2)
+            log(f"warm cross-half wavefront prefill pass {rep}: {dt * 1e3:.1f} ms")
+            if link:
+                link.send(("warm", done, total, f"prefill xhalf pass {rep}", round(dt, 3)))
     return set(shapes), timing
 
 
@@ -594,7 +607,7 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
     sched = ReplicaScheduler(ecfg, S.EOS_IDS, chunk=S.chunk(prof), max_rows=cap, warmed=warmed, on_admit=on_admit,
                              wave_capacity=prof.wave_capacity(ecfg.dp, cap), spec=spec, continuous=prof.continuous,
                              prefix=pcfg, coalesce=S.coalesce_config(prof), defer_steps=S.prefill_defer_steps(prof),
-                             max_active=S.max_active(prof))
+                             max_active=S.max_active(prof), xhalf=S.prefill_xhalf(ecfg))
     if sched.cache is not None:
         log(f"prefix reuse on: {ecfg.kda_snaps} KDA snapshot slots per DP group, arena {ecfg.arena_tokens} tokens, "
             f"host tier {sched.cache.host_bytes / 2**30:.2f} GiB per rank (page {sched.cache.page_bytes} B, "

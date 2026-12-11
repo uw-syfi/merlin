@@ -72,7 +72,12 @@ device code.
   (`r_spec_draft`: the acceptance on device, the MTP layer over the verify rows, k - 1 chained one-row steps on
   shared_head.norm(z), the next ids / positions / KDA slots), one iteration in flight and the host reading the
   acceptance one step late. The prefill halves fill the MTP layer's caches over the prompt (`r_mtp_fill`) and hand
-  them off with the last hidden (`r_handoff_mtp`). C2 / C4 run without MTP. The prefill halves never
+  them off with the last hidden (`r_handoff_mtp`). C2 / C4 run without MTP. C1's two-chunk prompts prefill as one
+  cross-half wavefront step (`EngineConfig.prefill_xhalf`): chunk 1 on half 0, chunk 2 on half 1 of the same DP group,
+  and after each layer's attention region on half 0 one transfer region over the 64-rank launch copies that layer's
+  state of the slot to half 1 (`r_xfer_kda` / `r_xfer_dsa`: an all_reduce in which every non-source rank contributes
+  -0.0, so the copy is exact; also the MTP caches), which runs the layer one region behind; the handoff then reads
+  half 1. The prefill halves never
   decode, so they load no decode-only weights (`EngineConfig.dp_decode`: no MoE decode copy slots): a rank holds
   20.91 GB of weights (14.72 GB prefill layout + 6.19 GB latency shards) of its 24 GiB LNC2 HBM.
 

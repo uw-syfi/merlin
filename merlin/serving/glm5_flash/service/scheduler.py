@@ -60,6 +60,13 @@ token arena.
   and the ops run before the next synchronously planned step (a held decode / spec iteration or the coalesced prefill),
   as with the plain alternation: every fill has landed before the prefill that reads its pages, and the staging copies
   never overlap a step's buffers. A pure function of scheduler state, so every rank decides alike.
+
+The latency layout's cross-half wavefront prefill (`xhalf`; C1, `settings.prefill_xhalf`; glm5-trn2 00974375 plan 6):
+a request on a half-0 group 2 pg whose prefill is exactly two chunks (chunk < pre <= 2 chunk) and has not started,
+while the half-1 group 2 pg + 1 of the same DP group holds no request, prefills both chunks in ONE step: chunk 1 as
+group 2 pg's item and chunk 2 as group 2 pg + 1's item with `follow` set (same slot, the sequential chunk 2's tokens
+and nxt); the engine runs them as a layer wavefront across the halves. Group 2 pg + 1 holds no Seq for it (its plan
+entry is None); the step's shape is the sequential chunk 2's. Stats: xhalf_steps.
 """
 
 from __future__ import annotations
@@ -114,6 +121,7 @@ class PrefillChunk(NamedTuple):  # duck-types engine.PrefillItem
     ids: list
     nxt: int = 0  # gpu-mtp plan 4 stage 3c: the prompt token after the chunk (the MTP fill's last row; 0 if none)
     base: int = 0  # AgentX stage 0: the request's arena offset (0 without an arena)
+    follow: bool = False  # the half-1 chunk of a cross-half wavefront pair (module docstring; engine.PrefillItem)
 
 
 class DecodeRow(NamedTuple):  # duck-types engine.DecodeRow
@@ -217,6 +225,7 @@ class SchedStats:
     spec_rows_hist: dict = field(default_factory=dict)  # uc-c1 plan 3: verify row bucket B (plan 4: "Bs" solo) -> iters
     defer_steps: int = 0  # glm-agentx-c1-p90 plan 3: decode iterations run while a prefill was deferred
     defer_cap_hits: int = 0  # deferral spells that reached the cap (the alternation resumed)
+    xhalf_steps: int = 0  # prefill steps that ran a cross-half wavefront pair (module docstring)
 
 
 def rows_key(shape: tuple):
@@ -232,7 +241,8 @@ class ReplicaScheduler:
     def __init__(self, ecfg, eos_ids, *, chunk: int = CHUNK, max_rows: int | None = None, warmed=None,
                  strict: bool = False, on_admit=None, wave_capacity: int | None = None,
                  spec: dict | None = None, continuous: bool = False, prefix: dict | None = None,
-                 coalesce: tuple[int, int] | None = None, defer_steps: int = 0, max_active: int | None = None):
+                 coalesce: tuple[int, int] | None = None, defer_steps: int = 0, max_active: int | None = None,
+                 xhalf: bool = False):
         """spec (gpu-mtp plan 4): {"mode": "real" | "synthetic", "al": float} -> decode as MTP iterations (k =
         ecfg.mtp_k drafts; c8-mtp plan 1: k-generic). continuous (AgentX stage 0): continuous admission and the
         prefill / decode alternation (module docstring); the token arena follows `ecfg.arena_tokens`. prefix (AgentX
@@ -241,7 +251,8 @@ class ReplicaScheduler:
         continuous only): (G, H) -> cross-group prefill coalescing (module docstring); None or H 0: off. max_active
         (the latency decode layout, settings.max_active): at most this many requests admitted (the rest wait in order).
         The groups are the engine's `pgroups` (the latency layout: dp per prefill half, group v = DP group v // halves
-        of half v % halves; else dp)."""
+        of half v % halves; else dp). xhalf (`settings.prefill_xhalf`, two prefill halves): the cross-half wavefront
+        pairs (module docstring)."""
         self.e = ecfg
         self.continuous = bool(continuous)
         # AgentX stage 3a: on a CP-striped arena (ecfg.arena_cp > 1) the scheduler addresses the LOGICAL arena of
@@ -257,6 +268,7 @@ class ReplicaScheduler:
         self.dp = getattr(ecfg, "pgroups", ecfg.dp)
         self.max_active = max_active
         self.chunk = chunk
+        self.xhalf = bool(xhalf) and getattr(ecfg, "halves", 1) == 2 and not continuous
         self.max_rows = max_rows or max(ecfg.decode_buckets)
         self.eos = frozenset(eos_ids)
         self.warmed = None if warmed is None else frozenset(warmed)
@@ -630,6 +642,8 @@ class ReplicaScheduler:
                 seqs.append(s)
                 nxt = s.prompt[s.pos + n] if s.pos + n < len(s.prompt) else 0
                 items.append(PrefillChunk(s.slot, s.pos, s.prompt[s.pos:s.pos + n], nxt, s.base))
+            if self.xhalf and self._pair(seqs, items) is not None:
+                self.stats.xhalf_steps += 1
             act = [it for it in items if it is not None]
             plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]),
                         need_ids=any(s is not None and s.pre == len(s.prompt) and s.pos + len(it.ids) == s.pre
@@ -653,6 +667,21 @@ class ReplicaScheduler:
             if self.strict:
                 raise UnwarmedShape(plan.shape)
         return plan
+
+    def _pair(self, seqs, items) -> int | None:
+        """The cross-half wavefront: turn the first eligible half-0 request into a pair (its chunk 2 as the follow
+        item of the half-1 group of its DP group, in place in `items`) -> that half-1 group, or None."""
+        for g0 in range(0, self.dp, 2):
+            s, g1 = seqs[g0], g0 + 1
+            if s is None or items[g1] is not None or self.groups[g1] or s.pos != 0 or s.base:
+                continue
+            if not self.chunk < s.pre <= 2 * self.chunk or len(items[g0].ids) != self.chunk:
+                continue
+            e = s.pre
+            items[g1] = PrefillChunk(s.slot, self.chunk, s.prompt[self.chunk:e], s.prompt[e] if e < len(s.prompt) else 0,
+                                     0, True)
+            return g1
+        return None
 
     def plan_next(self, plan: Plan) -> Plan | None:
         """Plan 4: the decode step after the (launched, not yet collected) decode step `plan`, before its ids are
@@ -850,6 +879,9 @@ class ReplicaScheduler:
                 self.rr[g] += 1
                 s.held = 0  # (plan 5: its next chunk, if any, becomes ready now)
                 s.pos += len(plan.items[g].ids)
+                fol = plan.items[g + 1] if g + 1 < len(plan.items) else None
+                if fol is not None and getattr(fol, "follow", False):  # its cross-half pair's chunk 2 ran on half 1
+                    s.pos += len(fol.ids)
                 if self.cache is not None and s.snap_at and s.pos == s.snap_at and not s.done:
                     self._snapshot(s)
                 if s.pos == s.pre:
@@ -920,3 +952,22 @@ class ReplicaScheduler:
             self._release(s)
             self.stats.finished += 1
         return s.rid, tok, fin
+
+
+def xhalf_items(ecfg, slot: int, n: int, ids=None, nxt: int = 0, paired: bool = True) -> list:
+    """The prefill items of an n-token prefill (T < n <= 2 T, T = the served chunk `ecfg.prefill_buckets[-1]`) on
+    scheduler group 0's `slot`: one cross-half wavefront step (paired; chunk 2 as group 1's follow item, as the
+    scheduler pairs it) or (paired=False) the two sequential steps' item lists. ids: the n prefilled tokens and any
+    after them (default: distinct synthetic tokens); nxt: the token after the n (default ids[n], else 0). Warm-up and
+    the startup self-test xhalf_prefill."""
+    T = ecfg.prefill_buckets[-1]
+    assert T < n <= 2 * T, (n, T)
+    ids = [(1000 + 7919 * i) % 150000 for i in range(n + 1)] if ids is None else list(ids)
+    if not nxt and len(ids) > n:
+        nxt = ids[n]
+    G = getattr(ecfg, "pgroups", ecfg.dp)
+    c1 = PrefillChunk(slot, 0, ids[:T], ids[T])
+    c2 = PrefillChunk(slot, T, ids[T:n], nxt, 0, paired)
+    if paired:
+        return [c1, c2] + [None] * (G - 2)
+    return [[c1] + [None] * (G - 1), [c2] + [None] * (G - 1)]

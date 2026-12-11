@@ -689,7 +689,11 @@ def test_l64_codes():
     mtp_kda = [selftest.exit_code("mtp_kda", k) for k in selftest.KINDS]  # the latency layout's MTP verify (C1)
     assert selftest.MTP_KDA_TESTS == ("mtp_kda",) and mtp_kda == [114, 115, 116]
     assert [selftest.describe(c) for c in mtp_kda] == [f"selftest mtp_kda {k}" for k in selftest.KINDS]
-    assert selftest.describe(117) is None and selftest.tol_of("mtp_kda") == 0.0
+    assert selftest.tol_of("mtp_kda") == 0.0
+    xhalf = [selftest.exit_code("xhalf_prefill", k) for k in selftest.KINDS]  # the cross-half wavefront prefill (C1)
+    assert selftest.XHALF_TESTS == ("xhalf_prefill",) and xhalf == [117, 118, 119]
+    assert [selftest.describe(c) for c in xhalf] == [f"selftest xhalf_prefill {k}" for k in selftest.KINDS]
+    assert selftest.describe(120) is None and selftest.tol_of("xhalf_prefill") == 0.0
     assert [selftest.describe(c) for c in (87, 88, 89)] == [f"selftest dsa_t512_union {k}" for k in selftest.KINDS]
     assert [selftest.describe(c) for c in (108, 109, 110)] == [f"selftest dsa_union_t {k}" for k in selftest.KINDS]
     assert [selftest.describe(c) for c in (90, 91, 92)] == [f"selftest mhc_prefill_vs_torch {k}" for k in selftest.KINDS]
@@ -697,12 +701,12 @@ def test_l64_codes():
               + selftest.PAIR_TESTS + selftest.SPEC_DET_TESTS + selftest.ARENA_TESTS + selftest.REUSE_TESTS
               + selftest.MHC_PF_TESTS + selftest.T512_TESTS + selftest.UNION_T_TESTS for k in selftest.KINDS]
     others += [selftest.SETUP_CODE]
-    l64 += l64_dsa + mtp_kda
+    l64 += l64_dsa + mtp_kda + xhalf
     assert sorted(others) == list(range(20, 93)) + [108, 109, 110] and not set(l64) & set(others)
     assert not set(l64) & set(worker.EXIT_CODES.values())
     assert not set(l64) & {frontend.EXIT_OK, frontend.EXIT_ARGS, frontend.EXIT_RANK_DIED, frontend.EXIT_WARMUP_FAILED,
                            frontend.EXIT_WARMUP_STALLED, frontend.EXIT_STARTUP}
     assert [selftest.tol_of(t) for t in selftest.L64_TESTS] == [selftest.TOL, 1.0, 0.0, 0.0, selftest.TOL]
     assert selftest.tol_of("l64_dsa") == selftest.TOL
-    l64_tests = selftest.L64_TESTS + selftest.L64_DSA_TESTS + selftest.MTP_KDA_TESTS
+    l64_tests = selftest.L64_TESTS + selftest.L64_DSA_TESTS + selftest.MTP_KDA_TESTS + selftest.XHALF_TESTS
     assert not set(l64_tests) & set(selftest.ALL_TESTS)  # device only (latency engines): not the stub's list

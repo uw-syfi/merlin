@@ -549,7 +549,7 @@ class Service:
                                  + "; a request's KDA / DSA state is copied from its prefill half at its first decode "
                                    "step (merlin/serving/glm5_flash/neuron/engine/l64.py)",
                 "decode_tp": 32, "decode_ep": "64 expert slices", "max_active_requests": S.max_active(self.prof),
-                "decode_rows": e.l64_rows}
+                "decode_rows": e.l64_rows, "prefill_xhalf": S.prefill_xhalf(e)}
                if getattr(e, "decode_layout", "dp") == "l64" else {}),
             **({"arena_cp": e.arena_cp, "arena_logical_tokens": e.arena_tokens * e.arena_cp,
                 "arena_layout": "AgentX stage 3a: the DSA latent / pooled-key arena striped over the TP group (logical "
@@ -896,7 +896,8 @@ def _replica_state(r: Replica) -> dict:
             "running", "queued", "row_cap", "steps_pipelined", "zombie_rows",  # plan 4 (i15): the last two
             "spec_iterations", "spec_verify_steps", "spec_committed_tokens", "spec_drafted_tokens",  # gpu-mtp plan 4
             "prefill_rows_real", "prefill_rows_shape", "tail_steps", "held_iters",  # glm-agentx-c22 plan 5
-            "defer_steps", "defer_cap_hits")  # glm-agentx-c1-p90 plan 3 (decode priority)
+            "defer_steps", "defer_cap_hits",  # glm-agentx-c1-p90 plan 3 (decode priority)
+            "xhalf_steps")  # the latency layout's cross-half wavefront prefill steps
     out = {k: s.get(k, 0) for k in keys}
     out["prefill_steps_by_groups"] = list(s.get("prefill_steps_by_groups") or [])  # plan 5 (index = groups - 1)
     out["spec_accept_hist"] = list(s.get("spec_accept_hist") or [])
