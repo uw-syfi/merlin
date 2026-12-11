@@ -23,7 +23,7 @@ chunk T and the batch B.
 | `cache_write` | torch | `index_copy_` into the paged pools via flat slots. The write is in place on the graph input (aliased: "Mutated inputs" in the lite backend). It costs 0.19 ms wall and does not depend on pool size (2 MB to 128 MB pools, `probe_qsa_cache.py`). |
 | `indexer_compress` (+ `indexer_compress_write`) | torch | Mean of 4 raw keys (fp32, then bf16), Gemma norm, RoPE at position 4j. The write covers every group that completes in the step. Prefill computes T/4+1 groups from the raw pool, so the open group can straddle chunk boundaries; decode computes one group. Incomplete or padded groups are written to the NULL block. |
 | `indexer_scores` | torch (fp32 matmul), torch_bf16 | `sum_h relu(q_h·k)/sqrt(128)`. The fp32 version is the default because ranking is sensitive to rounding of the dot products; the bf16 version runs at the same speed (scores are not a bottleneck). |
-| `indexer_select` | torch (`torch.topk`; above 16384 groups, an exact two-stage top-k), **nki** (`vllm_neuron.functional.topk`, the rotational NKI top-k kernel) | Returns `groups [B,Tq,513]` and `valid [B,Tq,2052]`. If C/4 ≤ 512, it skips the top-k: the selection is every visible group, i.e. the reference's dense-causal regime. Exact ties: the score is lowered by `col·1e-30`, so zero-ties break toward the lower group, as the reference's stable sort does. The **default** select impl for the mixers is nki. |
+| `indexer_select` | torch (`torch.topk`; above 16384 groups, an exact two-stage top-k), **nki** (`vllm_neuron.functional.topk`, the rotational NKI top-k kernel) | Returns `groups [B,Tq,513]` and `valid [B,Tq,2052]`. If C/4 ≤ 512, it skips the top-k: the selection is every visible group, i.e. the reference's dense-causal regime. Exact ties: the score is lowered by `col·1e-30`, so zero-ties break toward the lower group, as the reference's stable sort does. The **default** select impl for the mixers is nki. **nki_radix** (opt-in, `qsa_select="nki_radix"`): the exact radix-select kernel `qsa_decode_select_nki.qsa_topk_radix` for <= 64 query rows (decode), else nki; see "Round 9b" below. |
 | `indexer_select_mask` | torch (radix), nki (`qsa_select_nki`) | Round 9 (opt-in): the same selection as a group mask `[B, Tq, C/4]`, exact top-512 by radix select, ties to the lower group. |
 | `qsa_sparse_attention` | torch_dense, torch_sparse, nki | See below. Round 9 adds `qsa_prefill_attn_masked` (nki: `qsa_prefill_nki`), prefill over the group mask. |
 | `qsa_output` | torch | `o_proj(attn·sigmoid(gate))`; a row-parallel partial sum at tp>1. |
@@ -227,6 +227,69 @@ Engine impl `qsa_prefill_masked` (default `"off"`; `"nki"` turns it on). It appl
 - **Tests**: `tests/test_qsa_masked.py` (CPU + NKI simulator: select == `_select` without non-zero ties, == the
   reference with ties; both kernels simulated at LNC2; engine dispatch), `tests/test_qsa_masked_device.py` (device
   parity at C = 4096 / 8192 and the select kernel on crafted ties).
+
+### Round 9b: decode radix select (`qsa_select="nki_radix"`, opt-in): exact top-512 for the decode front
+
+The same radix idea as round 9's prefill mask select (`qsa_select_nki.qsa_select_mask`), laid out for a handful of
+decode rows and returning group ids instead of a mask (separate kernel: `ops/qsa_decode_select_nki.py`). The code
+is appended at the end of `qsa.py` (compile-cache hygiene above); `qsa_prefill_front_masked` treats `"nki_radix"`
+as `"nki"`, so the two opt-ins combine.
+
+**Why the default select is slow at decode.** At profile A (8 query rows = B4 x L2, C = 16384, so NG = 4096
+groups per row, 512 kept) the select region is 0.280 ms of the 0.440 ms decode front. The rotational NKI top-k
+(`vllm_neuron.functional.topk`) extracts 8 values per `max8` + `match_replace` round, so 512 of 4096 is 64
+dependent rounds over 8 partitions (one row per partition, 4096 elements each).
+
+**Kernel** (`ops/qsa_decode_select_nki.py`, `qsa_topk_radix`, wrapped as `qsa._RADIX`): rows on 16 partitions each
+(8 rows per 128-partition tile), the k-th largest value t found by an MSB-first binary search on the fp32 bit
+pattern's order-preserving key (32 rounds of one fp32 compare-and-count over [128, NG/16] + a block-ones matmul
+for the row total), then mask = (x > t) + the first (k - count(x > t)) ties x == t in column order, then a GpSimd
+`nisa.topk` over the 0/1 mask (exactly k ones) to turn the mask into ids. Full description in the module docstring.
+
+- **Exactness**: the selected SET equals a stable descending sort's top-512 (ties -> lower group ids, the
+  reference's rule) for any finite fp32 input, including exact ties across the threshold, rows with < 512
+  visible groups (the -1e30 tail) and negative values. The `groups` slot order differs from the rotational
+  kernel's (it is unspecified in both); `valid`, the open group and the token tail are unchanged. Every attention
+  impl is order-free over the selected slots (softmax over the gathered set), so attention outputs agree to fp
+  rounding of the summation order.
+- **Envelope**: `_radix_ok`: k = 512, NG / 16 a power of 2 (C = 4k ... 128k buckets), <= 64 query rows
+  (`RADIX_MAX_ROWS`); otherwise (prefill chunks) the default rotational kernel runs.
+- **Device** (one LNC2 core, profile-A shapes, random-weight indexer scores; interleaved A/B, 3 rounds x 30 iters,
+  medians identical to 0.1 us across rounds; `dm/qsa_ab.py`):
+
+| region | nki (default) | nki_radix | parity |
+| --- | --- | --- | --- |
+| select only (`indexer_select_*`) | 0.2801 ms | 0.0934 ms | 8/8 rows = CPU stable-sort reference (both) |
+| decode front (`qsa_decode_front`) | 0.4398 ms | 0.2577 ms | q / gate bitwise equal; selected sets equal 8/8 rows; open group + tail equal |
+
+  Standalone kernel (neuron-bench, real inputs): 56 us at 8 x 4096, 81 us at 8 x 8192 (8 x 4096 profile: ~9 us
+  launch + input DMA, 32 rounds x 1.2 us, 2.2 us `nisa.topk`, ~3 us tail). Compaction with
+  `nisa.nonzero_with_count` instead (ascending ids) costs 21.8 us of GpSimd + an HBM round trip: 97 us total.
+- **Engine level** (profile-A 8-layer slice 0-7 = QSA layers 3 and 7, random weights, `run_ab.py`, interleaved, 3
+  rounds x 20 iters, device ms per forward; spread across rounds <= 0.03 ms):
+
+| forward | granularity | nki | nki_radix | delta |
+| --- | --- | --- | --- | --- |
+| decode (L=2), 8 layers | op | 10.80 | 10.45 | -0.36 (2 QSA fronts) |
+| decode (L=2), 8 layers | block | 8.577 | 8.190 | -0.387 (2 QSA fronts) |
+| MTP decode | op | 2.394 | 2.212 | -0.182 |
+| MTP decode | block | 2.052 | 1.879 | -0.173 |
+
+  Engine parity (op granularity, pools restored before each variant): next_ids and MTP ids identical; final
+  hidden stream max |diff| 0.0156 (1 bf16 ulp), rel_l2 3.1e-3 (attention summation order over the reordered
+  slots). Ids also repeat bitwise after the interleaved timing runs (target + MTP NEFFs alternating, both
+  variants). The engine startup self-test (`qsa.radix_self_test`, 64 rows x the widest decode bucket, ties and
+  short rows; `Engine.__init__` when `qsa_select="nki_radix"`) passed in 3 s.
+  Re-run on top of round 9 (three random-weight draws, one per process): ids equal in two draws (hidden rel_l2
+  1.6e-4 / 3.1e-3); in the third one of the 8 next-token positions flipped (hidden max |diff| 0.023, rel_l2 4.6e-3)
+  with MTP ids equal. `torch` and `nki` select are bitwise equal to each other (both emit slots in score order);
+  nki_radix keeps the same set (region check 8/8) in a different slot order, so attention sums in a different order.
+  Random-weight logits have tiny margins; this was not checked against a real checkpoint.
+  Per 48-layer step (12 QSA fronts + 1 MTP front, block): ~0.19 x 12 + 0.17 = 2.5 ms of the ~73 ms decode step;
+  projected +2.6 % tok/s with the profile-A convention (decode only; prefill unchanged).
+- **Risk**: `nisa.topk` is a GpSimd library op. vllm-neuron disables its own GpSimd top-k for a draft model at
+  LNC=2 on trn3 (runtime overwrote device memory after draft executions). The engine A/B above re-checks
+  target / MTP ids after many interleaved executions; keep the startup self-test on when enabling.
 
 ## Paged KV cache
 

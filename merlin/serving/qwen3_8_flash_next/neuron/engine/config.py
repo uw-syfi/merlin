@@ -13,7 +13,7 @@ DEFAULT_IMPLS = {
     "qsa_prefill_attn": "auto",    # qsa.prefill_attn_auto: nki <= 2048, torch_dense <= 8192, else torch_sparse (qsa.md)
     "qsa_prefill_masked": "off",   # "nki": 2048 < C <= 8192 mask front + NKI masked flash back (qsa.md round 9; opt-in)
     "qsa_decode_attn": "torch_sparse",
-    "qsa_select": "nki",
+    "qsa_select": "nki",           # opt-in "nki_radix": exact radix-select kernel at decode (qsa.md round 9b)
     "qsa_scores": "torch",
     "moe_router": "torch_topk_first",
     "moe_routed": "auto",

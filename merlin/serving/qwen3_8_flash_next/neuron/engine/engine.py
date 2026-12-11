@@ -100,6 +100,10 @@ class Engine:
         env["rope_tab"] = qsa_ops.make_rope_table(ecfg.max_pos).to(self.dev)
         env["tp_rank"] = torch.tensor([self.tp_rank], dtype=I64).to(self.dev)
         self.static_env = env
+        if ecfg.impls.get("qsa_select") == "nki_radix":
+            # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
+            qsa_ops.radix_self_test(self.dev, max(ecfg.context_buckets) // qsa_ops.RATIO, compile_fn=rt.compile)
+            log(f"[rank {rank}] qsa nki_radix select self-test passed")
         self.last_layer = f"L{list(W['layers'])[-1]}.out"
         rsag = self.lay.split and ecfg.tp_collective == "reduce_scatter_all_gather"
         self.hidden = "hidden.full" if rsag else self.last_layer  # MTP input: target final streams, every row
