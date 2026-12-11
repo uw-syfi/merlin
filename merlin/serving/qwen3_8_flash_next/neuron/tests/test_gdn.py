@@ -518,20 +518,34 @@ def test_tp_decode(w_full, w32, impl, tp):
 
 
 class _SimKernel:
-    """gdn_decode_fused_tkg through the NKI CPU simulator, launched like the wrap_nki kernel (``k[2](..)``)."""
+    """gdn_decode_fused_tkg (in_place: with out_slots) through the NKI CPU simulator, launched like the
+    wrap_nki kernel (``k[2](..)``). In place, the simulator writes the numpy pools (args 1, 2), copied back into the
+    torch pool views afterwards (the device kernel writes the pool buffers)."""
+
+    def __init__(self, in_place=False):
+        self.in_place = in_place
 
     def __getitem__(self, grid):
         import ml_dtypes
         import nki
+        import numpy as np
 
-        from merlin.serving.qwen3_8_flash_next.neuron.ops.gdn_decode_nki import gdn_decode_fused_tkg
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_decode_nki as K
 
         def np_(t):
             t = t.detach().cpu().contiguous()
-            return t.float().numpy().astype(ml_dtypes.bfloat16) if t.dtype == torch.bfloat16 else t.numpy()
+            return t.float().numpy().astype(ml_dtypes.bfloat16) if t.dtype == torch.bfloat16 else t.numpy().copy()
 
         def call(*args):
-            outs = nki.simulate(nki.jit(gdn_decode_fused_tkg))[grid](*(np_(a) for a in args))
+            arrs = [np_(a) for a in args]
+            kern = K.gdn_decode_fused_tkg
+            outs = nki.simulate(nki.jit(kern))[grid](*arrs)
+            if self.in_place:
+                for i in (1, 2):
+                    args[i].copy_(torch.from_numpy(arrs[i].astype("float32")).to(args[i].dtype))
+                if isinstance(outs, (tuple, list)):  # K.IP_CONV off: (yh, new_conv)
+                    return tuple(torch.from_numpy(np.asarray(o).astype("float32")).to(torch.bfloat16) for o in outs)
+                return torch.from_numpy(np.asarray(outs).astype("float32")).to(torch.bfloat16)
             return tuple(torch.from_numpy(o.astype("float32")).to(d) for o, d in
                          zip(outs, (torch.bfloat16, torch.bfloat16, torch.float32)))
 
@@ -542,6 +556,7 @@ class _SimKernel:
 def fused2_kernel(monkeypatch):
     if ON_CPU:
         monkeypatch.setitem(G._K2, "k", _SimKernel())
+        monkeypatch.setitem(G._K2, "ip", _SimKernel(in_place=True))
 
 
 @pytest.mark.parametrize("pad", [False, True])
@@ -561,7 +576,7 @@ def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
     if pad:
         slots[nreal], oslots[nreal] = 0, 0
         oslots[1, 0] = slots[1]  # write position 0's state over the slot it was read from
-    sums = {i: torch.zeros(B, L, 2560) for i in ("torch", "nki_fused2")}
+    sums = {i: torch.zeros(B, L, 2560) for i in ("torch", "nki_fused2", "nki_fused2_ip")}
     worst = {}
     for r in range(tp):
         c_r = G.shard_conv_channels(conv0, r, tp, dim=1)
@@ -570,6 +585,12 @@ def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
         cp[slots[:nreal]], sp[slots[:nreal]] = c_r[:nreal], s_r[:nreal]
         wd = dev_weights(w_full, tp, r, impls=("torch", "nki_fused2"))
         res = {i: _decode_dev(x, wd, cp, sp, slots, oslots, dims, i) for i in sums}
+        ip, cpy = res["nki_fused2_ip"], res["nki_fused2"]
+        live = torch.ones(nslots, dtype=torch.bool)
+        live[0] = False  # scratch slot of the padded row: undefined
+        worst["ip_bitwise"] = worst.get("ip_bitwise", True) and bool(
+            torch.equal(ip[0][:nreal], cpy[0][:nreal]) and torch.equal(ip[1][live], cpy[1][live])
+            and torch.equal(ip[2][live], cpy[2][live]))
         rc_r = G.shard_conv_channels(rc.flatten(0, 1), r, tp, dim=1).reshape(nreal, L, -1, 3)
         rs_r = rs[:, :, r * dims.hv : (r + 1) * dims.hv]
         o_r = oslots[:nreal]
@@ -587,14 +608,83 @@ def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
     assert errs["rel_y_fused2"] < TOL and errs["rel_y_fused2"] <= 1.25 * errs["rel_y_torch"] + 1e-3
     assert errs["nki_fused2_ssm"] < TOL and errs["nki_fused2_conv"] < 1e-2 and errs["vs_torch_conv_equal"]
     assert errs["vs_torch_ssm"] < 1e-4 and errs["rel_y_vs_torch"] < 1e-2
+    assert errs["ip_bitwise"]  # nki_fused2_ip: output and whole pools bitwise the copy path's
 
 
-def test_fused2_self_test(w_full, fused2_kernel):
-    """The engine's startup self-test of nki_fused2 (profile-A rank shard) passes, and catches a faulty kernel."""
+def test_fused2_ip_chained_steps(w_full, fused2_kernel):
+    """nki_fused2_ip over 3 chained decode steps on the same pools, the engine's MTP slot layout (out_slots = the
+    request's k + 1 candidate slots, one of them the read slot; the next step reads the accepted one) and a padded row
+    on scratch slot 0: outputs and both whole pools (but slot 0) bitwise the nki_fused2 copy path's after every step;
+    the slot outside the batch unchanged."""
+    tp, B, L, r = 4, 4, 2, 2
+    dims = G.gdn_dims(tp=tp)
+    wd = dev_weights(w_full, tp, r, impls=("torch", "nki_fused2"))
+    g = torch.Generator().manual_seed(5)
+    nslots = 2 + (B - 1) * L
+    cp, sp = G.new_state_pools(nslots, dims, "cpu")
+    cp.normal_(generator=g)
+    sp.normal_(generator=g).mul_(0.05)
+    cand = [[1 + L * b + j for j in range(L)] for b in range(B - 1)]  # request b's MTP slots; the last slot unused
+    acc = [c[0] for c in cand]
+    pools = {i: (cp.clone().to(dev()), sp.clone().to(dev())) for i in ("nki_fused2", "nki_fused2_ip")}
+    live = torch.ones(nslots, dtype=torch.bool)
+    live[0] = False
+    for step in range(3):
+        slots = torch.tensor(acc + [0])
+        oslots = torch.tensor(cand + [[0] * L])
+        x = hidden((B, L, 2560), 90 + step)
+        out = {}
+        for i, (c, s) in pools.items():
+            def f(x, cpool, spool, sl, osl, i=i):
+                return G.gdn_decode(x, wd, cpool, spool, sl, osl, dims, impl=i)
+
+            out[i] = run(f, x.to(dev()), c, s, slots.to(dev()), oslots.to(dev()))
+        (c0, s0), (c1, s1) = (tuple(t.cpu() for t in pools[i]) for i in ("nki_fused2", "nki_fused2_ip"))
+        d = dict(step=step, y=bool(torch.equal(out["nki_fused2"][:B - 1], out["nki_fused2_ip"][:B - 1])),
+                 conv=bool(torch.equal(c1[live], c0[live])), ssm=bool(torch.equal(s1[live], s0[live])),
+                 untouched=bool(torch.equal(s1[-1], sp[-1]) and torch.equal(c1[-1], cp[-1])),
+                 changed=not bool(torch.equal(s1[1:-1], sp[1:-1])))
+        record("decode_fused2_ip_chained", **d)
+        assert all(d[k] for k in ("y", "conv", "ssm", "untouched", "changed")), d
+        acc = [c[(b + step + 1) % L] for b, c in enumerate(cand)]  # accept a different position per request
+
+
+def test_fused2_ip_region_contract():
+    """Consumed-pools contract of nki_fused2_ip (the kernel writes the pools behind torch's back): in the engine's
+    step program only the GDN stages name the gdn_conv / gdn_ssm pools, and the decode stage does nothing with them
+    after the gdn_decode call; in gdn_decode the nki_fused2_ip branch returns straight from the kernel call."""
+    import ast
+    import inspect
+    import re
+
+    src = (Path(G.__file__).parents[1] / "engine" / "program.py").read_text()  # (importing it needs torch_xla)
+    assert len(re.findall(r"gdn_(?:conv|ssm)\.", src)) == 8  # prefill and decode stage: call + reads list, each
+    fns = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == "gdn"]
+
+    def calls(node, name):
+        return [c for c in ast.walk(node) if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == name]
+
+    dec = [f for f in fns if calls(f, "gdn_decode")]
+    assert len(dec) == 1
+    body = dec[0].body
+    i = next(k for k, st in enumerate(body) if calls(st, "gdn_decode"))
+    for st in body[i + 1:]:
+        assert "gdn_conv" not in ast.unparse(st) and "gdn_ssm" not in ast.unparse(st), ast.unparse(st)
+    g = inspect.getsource(G.gdn_decode)
+    assert 'if impl == "nki_fused2_ip":\n        return _decode_fused2(' in g
+
+
+@pytest.mark.parametrize("impl", ["nki_fused2", "nki_fused2_ip"])
+def test_fused2_self_test(w_full, fused2_kernel, impl):
+    """The engine's startup self-test of nki_fused2 / nki_fused2_ip (profile-A rank shard) passes, and catches a faulty
+    kernel (nki_fused2)."""
     dims = G.gdn_dims(tp=4)
     wd = dev_weights(w_full, 4, 1, impls=("torch", "nki_fused2"))
     eager = None if not ON_CPU else (lambda fn, *a: tree_cpu(fn(*a)))
-    r = G.fused2_self_test(wd, dims, dev(), run=eager)
+    r = G.fused2_self_test(wd, dims, dev(), run=eager, impl=impl)
+    if impl == "nki_fused2_ip":
+        assert r["conv_equal"] and r["rel_ssm"] < 1e-4 and r["untouched"]
+        return
     assert r["conv_equal"] and r["rel_ssm"] < 1e-4
     if ON_CPU:
         good = G._K2["k"]
