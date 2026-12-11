@@ -11,11 +11,9 @@
 
 ![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
 
-![GLM-5.3-Flash on AgentX: 16x Trn2 vs. H100 / H200](docs/assets/glm5_flash_agentx_pareto.svg)
+![GLM-5.3-Flash: 16x Trn2 vs. H100 / H200 on 8k/1k and AgentX](docs/assets/glm5_flash_pareto.svg)
 
-![GLM-5.3-Flash on 8k/1k: 16x Trn2 vs. H100 / H200](docs/assets/glm5_flash_8k1k_pareto.svg)
-
-<sub>The 8k/1k C1 point is a benchmark-only run of the 64-core latency layout: its correctness check is pending and it is not yet on `main`. On `main`, C1 measures 54.73 tok/s/chip (110.0 tok/s/user, [#142](https://github.com/uw-syfi/merlin/pull/142)).</sub>
+*GLM-5.3-Flash tokens per dollar vs. interactivity: 8k/1k at median interactivity (left), AgentX at P90 interactivity (right); H100/H200 are SemiAnalysis InferenceX baselines.*
 
 ---
 
