@@ -47,8 +47,8 @@ the [N, 2560] output (sum over ranks).
 """
 
 from __future__ import annotations
-
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -820,3 +820,286 @@ def _group_select_mask(idx, NG):
     oh_lo = ((idx % L)[..., None] == torch.arange(L, device=idx.device)).to(torch.bfloat16)
     counts = torch.einsum("btkh,btkl->bthl", oh_hi, oh_lo)
     return counts.reshape(B, Tq, H * L)[..., :NG] > 0
+
+
+# ----------------------------------------------------------------------------- masked prefill (round 9)
+# Appended at the end (compile-cache hygiene, round 8). Opt-in (engine impl `qsa_prefill_attn="nki_masked"`; the
+# default "auto" never takes it): for 2048 < C <= 8192 the prefill front returns the group mask itself (exact radix
+# top-512, no top-k kernel, no group ids) and the back runs `qsa_prefill_nki.qsa_prefill_attn_masked` (one
+# flash-attention NKI kernel; no [Hq, T, C] fp32 logits in HBM, no one-hot mask build). qsa.md "Round 9".
+MASKED_MAX_C = 8192
+MASKED_SB = 2048  # keys per kernel superblock (C must be a multiple)
+MASKED_T = 256  # chunk rows: a multiple of the select kernel's 128-row tiles x its 2 programs (qsa_select_nki asserts it)
+_INT_MIN = -(2 ** 31)
+
+
+def masked_prefill_ok(C: int, T: int, Hkv: int) -> bool:
+    """Static rule: the masked path covers the sparse buckets up to MASKED_MAX_C, chunks of a multiple of MASKED_T
+    rows (what the LNC2 select kernel takes: a T = 128 bucket keeps the default path), one KV head."""
+    return BUDGET < C <= MASKED_MAX_C and C % MASKED_SB == 0 and T % MASKED_T == 0 and Hkv == 1
+
+
+def _order_key(s):
+    """fp32 -> int32 with the same total order (-0.0 < +0.0; no NaNs here)."""
+    i = s.view(torch.int32)
+    return torch.where(i < 0, i ^ 0x7FFFFFFF, i)
+
+
+def _key_f32(k):
+    """Inverse of `_order_key`: int32 order key -> fp32."""
+    return torch.where(k < 0, k ^ 0x7FFFFFFF, k).view(torch.float32)
+
+
+def _kth_radix(vals, k: int):
+    """vals fp32 [..., P] (no NaN, no -0.0) -> the exact k-th largest value [...] (glmflash dsa._kth_radix, bits=1).
+
+    lo = the largest order key with count(vals >= key) >= k: the sign first, then 31 binary passes; the counts compare
+    fp32 values against each candidate's fp32 image (the key order is the fp32 order once -0.0 is canonicalised).
+    A row with fewer than k finite values ends at a key below -FLT_MAX (NaN image); callers override those rows."""
+    big = (vals >= 0).to(torch.float32).sum(-1) >= k
+    lo = torch.where(big, torch.zeros_like(big, dtype=torch.int32), torch.full_like(big, _INT_MIN, dtype=torch.int32))
+    for sh in range(30, -1, -1):
+        cand = lo + (1 << sh)
+        c = (vals >= _key_f32(cand)[..., None]).to(torch.float32).sum(-1)
+        lo = torch.where(c >= k, cand, lo)
+    return _key_f32(lo)
+
+
+def _topk_exact(vals, k: int, kth):
+    """Top-k membership given the k-th largest value: everything above kth plus the first (lowest index) k - #above
+    entries equal to kth (fp32 0/1 arithmetic; counts <= P exact)."""
+    kk = kth[..., None]
+    gt = (vals > kk).to(torch.float32)
+    eq = (vals == kk).to(torch.float32)
+    need = k - gt.sum(-1, keepdim=True)
+    rank = torch.cumsum(eq, dim=-1)
+    return (gt + eq * (rank <= need).to(torch.float32)) > 0
+
+
+def indexer_select_mask(scores, positions):
+    """scores [B, Tq, NG] fp32, positions [B, Tq] -> group mask [B, Tq, NG] bool.
+
+    The set `_select` keeps (its group ids with gvalid), as a mask: the top 512 of the same tie-lowered values
+    (score - col * 1e-30 for visible groups); every visible group when at most 512 are visible. Exact ties left after
+    the lowering go to the lower group (the reference's stable sort)."""
+    vis, visible, vals = _select_vals(scores, positions)
+    if vals is None:
+        return vis
+    kth = _kth_radix(vals, TOPK_GROUPS)
+    top = _topk_exact(vals, TOPK_GROUPS, kth)
+    return vis & (top | (visible <= TOPK_GROUPS)[..., None])
+
+
+def _select_vals(scores, positions):
+    """-> (visible mask, visible count, the radix values or None in the dense regime)."""
+    NG = scores.shape[-1]
+    col = torch.arange(NG, device=scores.device)
+    visible = (positions.long() + 1) // RATIO
+    vis = col[None, None, :] < visible[..., None]
+    if NG <= TOPK_GROUPS:
+        return vis, visible, None
+    lowered = scores - col.float()[None, None, :] * _TIE_EPS
+    lowered = torch.where(lowered == 0, torch.zeros_like(lowered), lowered)  # -0.0 -> +0.0
+    return vis, visible, torch.where(vis, lowered, torch.full_like(lowered, float("-inf")))
+
+
+def _select_kernel():
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .qsa_select_nki import qsa_select_mask
+    except ImportError:
+        return None
+    return wrap_nki(nki.jit(qsa_select_mask))
+
+
+_SELECT_MASK = _select_kernel()
+
+
+def indexer_select_mask_nki(scores, positions):
+    """`indexer_select_mask` (same set) with the radix select + ties in one NKI kernel (`qsa_select_nki`). B == 1,
+    Tq a multiple of 256, NG <= 4096."""
+    vis, visible, vals = _select_vals(scores, positions)
+    if vals is None:
+        return vis
+    B, Tq, NG = vals.shape
+    small = (visible <= TOPK_GROUPS).to(torch.float32).reshape(B * Tq, 1)
+    return _SELECT_MASK[2](vals.reshape(B * Tq, NG), small).reshape(B, Tq, NG) > 0
+
+
+def masked_aux(positions):
+    """positions [T] -> [T, 4] fp32 (nvis = (pos + 1) // 4, cnt = (pos + 1) % 4, 0, 0): the kernel's open group."""
+    p1 = positions.long().reshape(-1) + 1
+    z = torch.zeros_like(p1)
+    return torch.stack([p1 // RATIO, p1 % RATIO, z, z], -1).to(torch.float32)
+
+
+def qsa_prefill_front_masked(x, w, cache, rope_tab, positions, seq_end, block_table, select_impl="nki",
+                             scores_impl="torch"):
+    """`qsa_prefill_front` with the selection as a group mask -> q, gate, k_new, v_new, gmask [1, T, NG] bf16 0/1,
+    aux [T, 4] fp32 (`masked_aux`). select_impl "nki" / "nki_radix": the select kernel (`indexer_select_mask_nki`), else the
+    torch radix."""
+    T = x.shape[0]
+    pos = positions.view(1, T)
+    bt = block_table.view(1, -1)
+    cos, sin = rope_lookup(rope_tab, positions)
+    q, k, v, gate = qsa_project(x, w, cos, sin)
+    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    slots = token_slots(bt, pos, pos < seq_end.view(1, 1))
+    cache_write(cache["k"], slots, k)
+    cache_write(cache["v"], slots, v)
+    cache_write(cache["raw"], slots, raw_k)
+    indexer_compress_write(cache, w, rope_tab, bt, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
+    scores = SCORES_IMPLS[scores_impl](q_idx[None], gather_context(cache["comp"], bt))
+    sel = indexer_select_mask_nki if select_impl in ("nki", "nki_radix") else indexer_select_mask
+    gmask = sel(scores, pos).to(torch.bfloat16)
+    return q, gate, k, v, gmask, masked_aux(positions)
+
+
+def _masked_kernel():
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .qsa_prefill_nki import qsa_prefill_attn_masked
+    except ImportError:
+        return None
+    return wrap_nki(nki.jit(qsa_prefill_attn_masked))
+
+
+_MASKED_ATTN = _masked_kernel()
+
+
+def masked_trips(positions, nsb: int):
+    """positions [T] -> [T / 128, 1] int32: the 2048-key superblocks up to each 128-row block's last row."""
+    last = positions.long().reshape(-1, 128).amax(-1)
+    return ((last // MASKED_SB) + 1).clamp(1, nsb).to(torch.int32).view(-1, 1)
+
+
+def attn_nki_masked(q, cache, block_table, positions, gmask, aux):
+    """q [T, Hq, D], gmask [1, T, NG] bf16 0/1, aux [T, 4] -> [T, Hq, D]: `_dense_mask`'s attended set."""
+    T, Hq, D = q.shape
+    K = gather_context(cache["k"], block_table.view(1, -1))[0]  # [C, 1, D]
+    V = gather_context(cache["v"], block_table.view(1, -1))[0]
+    C = K.shape[0]
+    nsb = C // MASKED_SB
+    qs = (q * (1.0 / math.sqrt(D))).to(q.dtype)  # 1/16: exact in bf16
+    args = (qs.contiguous(), K.reshape(nsb, MASKED_SB * D), V.reshape(nsb, MASKED_SB * D),
+            gmask.reshape(T * nsb, MASKED_SB // RATIO), aux, masked_trips(positions, nsb))
+    return _MASKED_ATTN[2](*args)
+
+
+def qsa_prefill_back_masked(q, gate, gmask, aux, cache, positions, block_table, o_w):
+    return qsa_output(attn_nki_masked(q, cache, block_table, positions, gmask, aux), gate, o_w)
+
+
+def prefill_masked_on(impls: dict, block_table, positions, cache) -> bool:
+    """Engine rule (static on shapes): impl `qsa_prefill_attn` == "nki_masked" and `masked_prefill_ok` for the chunk
+    (otherwise "nki_masked" runs the default path, as "auto")."""
+    return impls.get("qsa_prefill_attn") == "nki_masked" and masked_prefill_ok(
+        block_table.shape[-1] * BLOCK_SIZE, positions.shape[0], cache["k"].shape[2])
+
+
+def prefill_front_fn(impls: dict, env: dict, L: str):
+    """The engine's QSA prefill front: `qsa_prefill_front`, or `qsa_prefill_front_masked` (its groups / valid outputs
+    are then the group mask and aux) when `prefill_masked_on`."""
+    on = prefill_masked_on(impls, env["block_table"], env["positions"], env[f"qsa_cache.{L}"])
+    return qsa_prefill_front_masked if on else qsa_prefill_front
+
+
+def _back_masked_as_back(q, gate, k_new, v_new, gmask, aux, cache, positions, block_table, o_w, attn_impl=None):
+    return qsa_prefill_back_masked(q, gate, gmask, aux, cache, positions, block_table, o_w)
+
+
+def prefill_back_fn(impls: dict, env: dict, L: str):
+    """The engine's QSA prefill back, matching `prefill_front_fn` (same signature as `qsa_prefill_back`)."""
+    on = prefill_masked_on(impls, env["block_table"], env["positions"], env[f"qsa_cache.{L}"])
+    return _back_masked_as_back if on else qsa_prefill_back
+
+
+IMPLS["indexer_select_mask"] = {"torch": indexer_select_mask, "nki": indexer_select_mask_nki}
+IMPLS["qsa_prefill_attn_masked"] = {"nki": attn_nki_masked}
+
+
+# ----------------------------------------------------------------------------- decode radix select
+# Appended at the end (compile-cache hygiene). Opt-in (engine impl `qsa_select="nki_radix"`): the decode front's
+# top-512 via the exact radix-select kernel `qsa_decode_select_nki.qsa_topk_radix` (<= RADIX_MAX_ROWS query rows;
+# prefill and larger batches keep the rotational kernel; the masked prefill front treats "nki_radix" as "nki").
+# qsa.md "Round 9b".
+
+
+def _make_radix_kernel():
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .qsa_decode_select_nki import qsa_topk512
+    except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
+        return None
+    return wrap_nki(nki.jit(qsa_topk512))
+
+
+_RADIX = _make_radix_kernel()  # built at import time: defining an nki.jit kernel while dynamo traces fails
+RADIX_MAX_ROWS = 64  # radix kernel: ~70 us per 8-row tile (2 tiles in parallel on LNC2); above, the rotational kernel
+
+
+def _radix_ok(x, k):
+    NG = x.shape[-1]
+    n = NG // 16
+    rows = x.numel() // NG
+    return (_RADIX is not None and k == TOPK_GROUPS and NG % 16 == 0 and n & (n - 1) == 0 and NG >= k
+            and rows <= RADIX_MAX_ROWS)
+
+
+def _topk_radix(x, k):
+    """Exact top-k as a SET (ascending stable-sort tie rule: equal values -> lower ids), unordered ids: the NKI radix
+    select kernel `qsa_decode_select_nki.qsa_topk_radix` (decode front; qsa.md "Round 9b"). Off its envelope
+    (rows > RADIX_MAX_ROWS, odd widths, no kernel) the rotational NKI top-k (`_topk_nki`)."""
+    if not _radix_ok(x, k):
+        return _topk_nki(x, k)
+    shp = x.shape
+    p = torch.arange(128, device=x.device)
+    same = (p[:, None] // 16) == (p[None, :] // 16)  # qsa_decode_select_nki.select_consts
+    g, l = same.to(torch.bfloat16), (same & (p[:, None] < p[None, :])).to(torch.bfloat16)
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+    idx = _RADIX[lnc](x.reshape(-1, shp[-1]).float().contiguous(), g, l)
+    return idx.reshape(*shp[:-1], k)
+
+
+def indexer_select_radix(scores, positions):
+    """Exact radix-select NKI kernel at decode (<= RADIX_MAX_ROWS query rows), else `indexer_select_nki`. Same
+    selected group SET as the stable-sort reference (ties -> lower ids); the slot order of `groups` differs (the
+    attention impls are order-free over the selected slots)."""
+    return _select(scores, positions, _topk_radix)
+
+
+def radix_self_test(device, ng: int, rows: int = RADIX_MAX_ROWS, compile_fn=None):
+    """Device startup check of the radix select kernel at the largest decode shape (rows x ng groups): fixed scores
+    with exact ties across the threshold, zero-score rows and short rows, the selected sets compared with a CPU
+    stable sort. Raises RuntimeError (both selections in the message) on a mismatch; no-op off the kernel envelope."""
+    g = torch.Generator().manual_seed(1234)
+    sc = torch.rand(rows, 1, ng, generator=g) * 3
+    sc[1::4, :, : ng // 2] = 0.0  # zero scores: tie-eps order
+    sc[2::4, :, 100 : 100 + ng // 3] = 0.5  # one long exact tie
+    sc[3::4] = torch.round(sc[3::4] * 4) / 4  # few distinct values
+    pos = (torch.arange(rows) * 97 % (4 * ng - 8) + 7).view(rows, 1)
+    masked = torch.where(torch.arange(ng)[None, None] < ((pos + 1) // RATIO)[..., None],
+                         sc - torch.arange(ng).float() * _TIE_EPS, torch.full_like(sc, _NEG))
+    if not _radix_ok(masked, TOPK_GROUPS):
+        return
+    fn = (compile_fn or (lambda f: f))(indexer_select_radix)
+    grp, val = fn(sc.to(device), pos.to(device))
+    grp, val = grp.cpu(), val.cpu()
+    ref = torch.sort(-masked.reshape(rows, ng), dim=-1, stable=True).indices[:, :TOPK_GROUPS]
+    vis = ((pos.reshape(-1) + 1) // RATIO)
+    for r in range(rows):
+        want = set(ref[r][ref[r] < vis[r]].tolist())
+        v = val[r, 0, : TOPK_GROUPS * RATIO : RATIO]
+        got = set(grp[r, 0, :TOPK_GROUPS][v].tolist())
+        if got != want:
+            raise RuntimeError(f"qsa radix select self-test failed (row {r}, ng {ng}): got {sorted(got)[:16]}... "
+                               f"want {sorted(want)[:16]}... ({len(got ^ want)} ids differ)")
+
+
+SELECT_IMPLS["nki_radix"] = indexer_select_radix

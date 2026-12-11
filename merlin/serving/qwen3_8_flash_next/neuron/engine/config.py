@@ -11,8 +11,10 @@ DEFAULT_IMPLS = {
     "gdn_prefill": "nki",          # gdn_cte + conv kernel; torch cliffs at T=8192 (gdn.md)
     "gdn_decode": "torch",         # torch decode mixer + decode_region_policy (gdn.md)
     "qsa_prefill_attn": "auto",    # qsa.prefill_attn_auto: nki <= 2048, torch_dense <= 8192, else torch_sparse (qsa.md)
+    #                                opt-in "nki_masked": auto, but mask front + NKI masked flash back where
+    #                                qsa.masked_prefill_ok (2048 < C <= 8192, T % 256 == 0; qsa.md round 9)
     "qsa_decode_attn": "torch_sparse",
-    "qsa_select": "nki",
+    "qsa_select": "nki",           # opt-in "nki_radix": exact radix-select kernel at decode (qsa.md round 9b)
     "qsa_scores": "torch",
     "moe_router": "torch_topk_first",
     "moe_routed": "auto",
