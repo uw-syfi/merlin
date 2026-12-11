@@ -166,12 +166,16 @@ def r_spec_prep(vids, st, kin, kout, src_idx, live, w_head, hc: int, cmax: int):
 
 
 def _mtp_pass(toks, h, slots, stc, nv, w_head, wm, lat, ik, ig, pk, B: int, Cb: int, eps: float, impl: str,
-              keep_all=None, base=None, nrow: int = 1, drows=None):
+              keep_all=None, base=None, nrow: int = 1, drows=None, wq=None, grows=None):
     """One MTP-layer pass over the B rows of this rank's group (sequence parallel: this rank's rows of the token
     embedding and of the hidden h [B / tp, D]) -> (hz [B, D] = shared_head.norm(z) of every row of the group (bf16;
     the chained passes' hidden, glm-8k1k-c1-mtp MTP_CHAIN "norm"), local max values [B], local ids [B]).
     drows (uc-c1 plan 4, static, arena only; None: every row): the DSA site runs on the first drows rows (the solo
-    verify's live block), the other rows' attention partial is 0 (`engine._pad_rows`); the rest runs on all B rows."""
+    verify's live block), the other rows' attention partial is 0 (`engine._pad_rows`); the rest runs on all B rows.
+    wq (glm-8k1k-c1 plan 5, the solo form's world-sharded head; None: the TP head): the head runs on EVERY DP group's
+    rows (world all-gather of shared_head.norm(z), group-major) over this rank's vocab quarter `wq`, and the pass
+    returns (hz of this group's rows (`grows`: g B + j), the packed local pairs [dp B, 2] for `_world_argmax`, None):
+    every value bit for bit the TP form's. (eh_proj stays on the TP form: its column split changed a draft in j26.)"""
     from ..ops import dsa
 
     bf = torch.bfloat16
@@ -192,6 +196,10 @@ def _mtp_pass(toks, h, slots, stc, nv, w_head, wm, lat, ik, ig, pk, B: int, Cb: 
     y = (x.float() + E._rs(part.reshape(B, D), "tp")).to(bf)
     f = E._ffn_core(C.rms_norm(y, wm["post_norm"], eps), wm, impl, keep_all=keep_all)
     z = (y.float() + f).to(bf)
+    if wq is not None:  # glm-8k1k-c1 plan 5: every group's rows over this rank's quarter
+        hw = E._ag(C.rms_norm(z, wm["head_norm"], eps), "world")  # [dp B, D]
+        packed = mhc.pack_argmax(*mhc.local_argmax(mhc.lm_head_logits(hw, wq), wq))
+        return hw.index_select(0, grows.long()), packed, None
     hz = E._ag(C.rms_norm(z, wm["head_norm"], eps), "tp")
     vals, ids = mhc.local_argmax(mhc.lm_head_logits(hz, w_head), w_head)
     return hz, vals, ids
@@ -202,9 +210,15 @@ def _group_argmax(vals, ids):
     return mhc.combine_argmax(E._ag(vals.unsqueeze(0), "tp"), E._ag(ids.unsqueeze(0), "tp"))
 
 
+def _world_argmax(packed, grows):
+    """glm-8k1k-c1 plan 5: [dp B, 2] packed local pairs of this rank's vocab quarter (every group's rows) -> this
+    group's greedy ids [B] (`grows`), from one world all-gather and the combine over the world's shards."""
+    return mhc.combine_packed(E._ag(packed.unsqueeze(0), "world")).index_select(0, grows.long())
+
+
 def r_spec_mtp(vids, g_all, gidx, st, stc, nv, slots, a_in, use_in, streams, w_head, wm, lat, ik, ig, pk, lrows,
                B: int, Cb: int, eps: float, impl: str, n: int, cmax: int, keep_all=None, keep_c=None, abase=None,
-               drows=None):
+               drows=None, wq=None, grows=None):
     """Acceptance + the MTP drafts over the verify's B rows of this rank's group (n = k + 1 rows per block) -> (a [P],
     toks [B], d [P, k]: the next k drafts of every block). Pass 1: the MTP layer over every row (row n i + r at
     position c - 1 + r with token toks[n i + r] and the verify's final normed hidden; its cache writes are the
@@ -212,10 +226,18 @@ def r_spec_mtp(vids, g_all, gidx, st, stc, nv, slots, a_in, use_in, streams, w_h
     2 .. k (c8-mtp plan 1, chained as glm-8k1k-c1-mtp's r_spec_draft): one row per block (row n i, the others masked
     to scratch slot 0) at position c - 1 + a + j - 1 with token d'_{j-1} and the previous pass's hz of the block's
     row -> d'_j. keep_all / keep_c: the MoE validity columns of pass 1 (every live block's rows) and of the chained
-    passes (each live block's row n i). drows (uc-c1 plan 4, static; None: every row): the solo verify, only block 0
-    live: every pass's DSA site runs on block 0's n rows (`_mtp_pass`)."""
+    passes (each live block's row n i). drows (uc-c1 plan 4, static, arena only; None: every row): the solo verify,
+    only block 0 live: every pass's DSA site runs on block 0's n rows (`_mtp_pass`). wq / grows (glm-8k1k-c1 plan 5,
+    the solo form with `EngineConfig.head_world_on`; None: the TP form): every pass's draft head world-sharded over the
+    vocab quarter wq (this group's rows of every gathered output: grows), bit for bit the TP form's drafts."""
     i32 = torch.int32
     dk = {} if drows is None else {"drows": drows}
+    if wq is not None:
+        dk.update(wq=wq, grows=grows)
+
+    def group_ids(vals, ids):  # the pass's greedy ids of this group's B rows
+        return _group_argmax(vals, ids) if wq is None else _world_argmax(vals, grows)
+
     P = B // n
     k = n - 1
     g = g_all.index_select(0, gidx.long())
@@ -225,7 +247,7 @@ def r_spec_mtp(vids, g_all, gidx, st, stc, nv, slots, a_in, use_in, streams, w_h
                               n, **dk)
     first = torch.arange(P, dtype=torch.long, device=vids.device) * n
     sel = first + a.long()
-    d = [_group_argmax(vals, ids).index_select(0, sel)]
+    d = [group_ids(vals, ids).index_select(0, sel)]
     if k > 1:
         hprev = hz.index_select(0, sel)  # [P, D]
         on = nv.index_select(0, first)  # live blocks
@@ -249,7 +271,7 @@ def r_spec_mtp(vids, g_all, gidx, st, stc, nv, slots, a_in, use_in, streams, w_h
             h_r = hprev.view(P, 1, D).expand(P, n, D).reshape(B, D)  # (the masked rows' hidden: their block's)
             hz, vals, ids = _mtp_pass(tok_r, h_r.index_select(0, lrows.long()), sl_r, pos_r, nv_r, w_head, wm, lat,
                                       ik, ig, pk, B, Cb, eps, impl, keep_c, bs_r, n, **dk)
-            d.append(_group_argmax(vals, ids).index_select(0, first))
+            d.append(group_ids(vals, ids).index_select(0, first))
             hprev = hz.index_select(0, first)
     return a, toks, torch.stack(d, 1)
 
@@ -367,11 +389,17 @@ def spec_launch(eng, plan, prev: SpecHandle | None = None) -> SpecHandle:
         E.check_kda_slots([v for t in kall for v in t], e.kda_slots)
     live_rows = tuple(v for x in live for v in (x,) * n)
     # uc-c1 plan 4: a solo plan (shape ("spec", B, Cb, "solo"): in every DP group only block 0 can be live) runs the
-    # attention sites (the verify's DSA / KDA layers, every MTP pass's DSA site) on block 0's n rows only
+    # attention sites (the verify's DSA / KDA layers, every MTP pass's DSA site) on block 0's n rows only.
+    # glm-8k1k-c1 plan 2: on the per-slot caches only the verify's KDA sites (the DSA sites keep every row,
+    # `engine._ar`), so the MTP passes, whose one attention site is DSA, keep the full form's region (mdrows None)
     solo = len(plan.shape) > 3 and plan.shape[3] == "solo"
     if solo:
         assert P > 1 and all(not any(grp[1:]) for grp in sp["live"]), ("solo plan with a live block > 0", sp["live"])
     drows = n if solo else None
+    mdrows = drows if e.arena_tokens else None
+    # glm-8k1k-c1 plan 5: the solo form's vocab heads world-sharded (bitwise the full form's, which keeps the TP heads:
+    # the determinism_spec solo_vs_full A/B)
+    hw = bool(solo and e.head_world_on)
     keep: list = []
     if prev is None:
         rows = sp["fresh"][g]  # [P] (c - 1, y, d1 .. dk, kj) per block (dead: zeros)
@@ -413,23 +441,28 @@ def spec_launch(eng, plan, prev: SpecHandle | None = None) -> SpecHandle:
                 [x if r == 0 else 0 for grp in sp["live"] for x in grp for r in range(n)], dtype=torch.float32))
     streams = eng._layers(streams, "decode", meta, pend)
     head_rows = eng._staged("rows", tuple(range(B)))
-    g_all = eng._launch_head(streams, head_rows, pend)
+    g_all = eng._launch_head_world(streams, pend) if hw else eng._launch_head(streams, head_rows, pend)
     gidx = eng._staged(("spec_gidx", B), tuple(g * eng.tp * B + j for j in range(B)))
     lrows = eng._staged(("spec_lrows", B), tuple(range(eng.tp_rank * (B // eng.tp), (eng.tp_rank + 1) * (B // eng.tp))))
     a_in = eng._i32(list(sp["a_in"][g]))  # uploaded every iteration in both modes (zeros in the real mode)
     use_in = eng._staged(("spec_use", B), tuple(sp["use"][g]))  # [P] per block: 1 = a from a_in
-    mtp_name = ("spec_mtp" if n == 2 else f"spec_mtp{n}") + ("" if drows is None else f"_d{drows}")
+    mtp_name = (("spec_mtp" if n == 2 else f"spec_mtp{n}") + ("" if mdrows is None else f"_d{mdrows}")
+                + ("_hw" if hw else ""))
+    tail = () if mdrows is None else (mdrows,)
+    grows = None
+    if hw:  # plan 5: this group's rows of the world-gathered heads (staged: one NEFF for every rank)
+        grows = eng._staged(("spec_grows", B), tuple(g * B + j for j in range(B)))
+        tail = (mdrows, eng.w_head_q, grows)
     a, toks, d = eng._compiled(mtp_name, r_spec_mtp)(
         vids, g_all, gidx, st, stc, nv, meta["slots"], a_in, use_in, streams, eng.w_head, eng.wm, *eng.mpools, lrows,
-        B, Cb, eng.cfg.rms_norm_eps, e.ffn_impl, n, e.cmax, meta.get("keep_all"), keep_c, meta.get("base"),
-        *(() if drows is None else (drows,)))
+        B, Cb, eng.cfg.rms_norm_eps, e.ffn_impl, n, e.cmax, meta.get("keep_all"), keep_c, meta.get("base"), *tail)
     eng._throttle(pend, d)
     kall_t = eng._staged(("spec_kall", B), tuple(tuple(t) for t in kall))  # [P, kda_ring]
     nxt = eng._compiled("spec_next" if n == 2 else f"spec_next{n}", r_spec_next)(a, toks, d, g_all, gidx, st, kout,
                                                                                kall_t, n)
     eng._throttle(pend, nxt[0])
     keep += [src, src_idx, live_t, meta, head_rows, gidx, lrows, a_in, use_in, kall_t, vids, st, stc, nv, kin, kout, a,
-             toks, d, keep_c]
+             toks, d, keep_c, grows]
     h = SpecHandle(nxt[:4], nxt[4], B, ("spec", B, Cb) + (("solo",) if solo else ()), keep, pend, streams, g_all, n)
     h.slots = tuple(slots)
     return h

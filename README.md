@@ -9,9 +9,13 @@
 - **CPU-First & Single-Chip Contributor Workflow:** Develop and validate schedulers, KV caches, NKI simulator parity, and 1-chip-to-16-chip performance projections on CPU or a single `trn2.3xlarge` chip before running full `trn2.48xlarge` gates (see [`docs/SIMULATOR_WORKFLOW.md`](docs/SIMULATOR_WORKFLOW.md)).
 - **Thin Shared Shell, Self-Contained Stacks:** Each model stack owns its NKI kernels, KV layouts, engine wiring, and tests with strict package isolation enforced in CI by [`scripts/check_boundaries.py`](scripts/check_boundaries.py) — avoiding premature cross-architecture abstraction.
 
+![GLM-5.3-Flash: 16x Trn2 vs. 8x H100 / 8x H200 on 8k/1k and AgentX](docs/assets/glm5_flash_pareto.svg)
+
+*GLM-5.3-Flash tokens per dollar vs. interactivity: 8k/1k at median interactivity (left), AgentX at P90 interactivity (right); 8x H100 / 8x H200 are SemiAnalysis InferenceX baselines.*
+
 ![Amazon Ergo on AgentX: 16x Trn2 vs. 8x H200](docs/assets/ergo_agentx_pareto.svg)
 
-![GLM-5.3-Flash on AgentX: 16x Trn2 vs. H100 / H200](docs/assets/glm5_flash_agentx_pareto.svg)
+*Amazon Ergo tokens per dollar vs. interactivity: AgentX at P90 interactivity, C1 and C32; the 8x H200 baseline runs vLLM (Marlin MXFP4 + Ergo-dspark).*
 
 ---
 
@@ -24,7 +28,7 @@ Validated benchmark scorecards across all stacks are tracked in [`docs/LEADERBOA
 | Model | Architecture / Precision | Path | Key Features | Hardware | Validated Result |
 |---|---|---|---|---|---|
 | **Amazon Ergo** | 1.1T total / 55B active MoE (64L hybrid local+global, 6-bit E4M1 / FP8) | [`merlin/serving/ergo/`](merlin/serving/ergo/) | CP4 global attention, FP8 KV + windowed host slab (`ERGO_KV_SLAB v3`), `nkiv` local verify, DP-local adaptive batched/pipelined DSPARK, pipelined prefill MoE | `trn2.48xlarge` (16 chips) | **1,414.2 tok/s/chip** (1h C32 meas.), **~1,875 tok/s/chip** (`main` est.), **35.1 tok/s** P90 (C1) |
-| **GLM-5.3-Flash** | MoE + KDA + DSA (45L + MTP, FP8) | [`merlin/serving/glm5_flash/`](merlin/serving/glm5_flash/) | CP8 1M-context arena, host-DRAM prefix tier, MTP `k=1/3`, NKI DSA/KDA/MoE/mHC kernels | `trn2.48xlarge` (16 chips) | **456.1 tok/s/chip** (8k/1k C64), **3,926 tok/s/chip** (AgentX 1h C32), **54.2 tok/s** P90 (AgentX 1h C1) |
+| **GLM-5.3-Flash** | MoE + KDA + DSA (45L + MTP, FP8) | [`merlin/serving/glm5_flash/`](merlin/serving/glm5_flash/) | CP8 1M-context arena, host-DRAM prefix tier, MTP `k=1/3`, NKI DSA/KDA/MoE/mHC kernels | `trn2.48xlarge` (16 chips) | **1,349 tok/s/chip** (8k/1k C128), **3,926 tok/s/chip** (AgentX 1h C32), **54.2 tok/s** P90 (AgentX 1h C1) |
 | **Qwen3.8-Flash-Next** | 48L GDN + QSA + PLE + HC + 512-expert MoE (BF16) | [`merlin/serving/qwen3_8_flash_next/`](merlin/serving/qwen3_8_flash_next/) | DP8/TP4 + MTP-1, NKI MoE routing & active-expert decode, exact masked-dense QSA prefill | `trn2.48xlarge` (16 chips) | **1,245.1 tok/s** total (**77.8 tok/s/chip**, 3.1× over 12 rounds) |
 | **Qwen3.8-27B** | 64L GDN + FullAttn hybrid (BF16) | [`merlin/serving/qwen3_8_27b/`](merlin/serving/qwen3_8_27b/) | TP4, NKI GDN decode, NKI decode attention, NKI prefill GEMM, pipelined async decode | `trn2.3xlarge` (1 chip) | **860.7 tok/s** (C64 1k/1k, 4.4× over 37 rounds) |
 

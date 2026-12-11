@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 612" width="1020" height="612" role="img" aria-label="GLM-5.3-Flash: 16x Trn2 vs. 8x H100 / 8x H200, tokens per dollar vs. interactivity on 8k/1k (median) and AgentX (P90)">
+<title>GLM-5.3-Flash: 16x Trn2 vs. 8x H100 / 8x H200</title>
+<desc>8k/1k 16x Trn2 C128: median 35.1 tok/s/user, 8.37M tok/$; 8k/1k 16x Trn2 C64: median 49.0 tok/s/user, 6.70M tok/$; 8k/1k 16x Trn2 C16: median 89.2 tok/s/user, 3.74M tok/$; 8k/1k 16x Trn2 C1 (64-core layout): median 203.3 tok/s/user, 0.61M tok/$; 8k/1k 8x H200 MTP: 49.0, 7.50M; 8k/1k 8x H200 MTP: 49.0, 7.32M; 8k/1k 8x H200 MTP: 68.0, 5.90M; 8k/1k 8x H200 MTP: 106.0, 4.96M; 8k/1k 8x H200 MTP: 149.9, 2.95M; 8k/1k 8x H200 MTP: 204.0, 2.45M; 8k/1k 8x H200 MTP: 265.0, 1.59M; 8k/1k 8x H200 MTP: 318.0, 0.94M; 8k/1k 8x H200 no MTP: 20.0, 7.88M; 8k/1k 8x H200 no MTP: 32.0, 6.17M; 8k/1k 8x H200 no MTP: 49.0, 4.96M; 8k/1k 8x H200 no MTP: 68.0, 3.39M; 8k/1k 8x H200 no MTP: 89.0, 2.21M; 8k/1k 8x H200 no MTP: 107.0, 1.33M; 8k/1k 8x H200 no MTP: 126.0, 0.80M; 8k/1k 8x H200 no MTP: 138.0, 0.41M; 8k/1k 8x H100 MTP: 46.0, 7.20M; 8k/1k 8x H100 MTP: 62.0, 5.63M; 8k/1k 8x H100 MTP: 95.0, 4.74M; 8k/1k 8x H100 MTP: 137.0, 2.83M; 8k/1k 8x H100 MTP: 183.0, 2.31M; 8k/1k 8x H100 MTP: 236.0, 1.48M; 8k/1k 8x H100 MTP: 289.9, 0.92M; 8k/1k 8x H100 no MTP: 30.0, 6.22M; 8k/1k 8x H100 no MTP: 45.0, 4.74M; 8k/1k 8x H100 no MTP: 62.0, 3.26M; 8k/1k 8x H100 no MTP: 81.0, 1.91M; 8k/1k 8x H100 no MTP: 99.0, 1.29M; 8k/1k 8x H100 no MTP: 119.0, 0.77M; 8k/1k 8x H100 no MTP: 133.0, 0.43M; AgentX 16x Trn2 C32: P90 20.94 tok/s/user, 24.4M tok/$; AgentX 16x Trn2 C16: P90 22.38 tok/s/user, 14.4M tok/$; AgentX 16x Trn2 C1: P90 54.15 tok/s/user, 3.3M tok/$; AgentX 8x H200: P90 61.5, 56.3M; AgentX 8x H200: P90 78.8, 52.8M; AgentX 8x H200: P90 92.4, 44.1M; AgentX 8x H200: P90 115.2, 27.5M; AgentX 8x H200: P90 147.9, 23.6M; AgentX 8x H200: P90 168.3, 18.8M; AgentX 8x H200: P90 234.7, 10.7M; AgentX 8x H200: P90 242.1, 7.2M; AgentX 8x H100: P90 123.3, 13.7M; AgentX 8x H100: P90 162.9, 11.2M; AgentX 8x H100: P90 186.9, 9.8M; AgentX 8x H100: P90 213.7, 7.3M; AgentX 8x H100: P90 243.3, 6.6M</desc>
+<defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+    .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+    .subtitle { font-size: 12.5px; fill: #475569; }
+    .panel-title { font-size: 13.5px; font-weight: 700; fill: #1e293b; }
+    .axis-title { font-size: 12.5px; font-weight: 600; fill: #1e293b; }
+    .tick { font-size: 11px; fill: #475569; }
+    .lbl-h200 { font-size: 11.5px; font-weight: 600; fill: #0f766e; }
+    .lbl-h100 { font-size: 11.5px; font-weight: 600; fill: #6d28d9; }
+    .lbl-trn2 { font-size: 11.5px; font-weight: 600; fill: #c2410c; }
+    .legend-txt { font-size: 11.5px; font-weight: 600; fill: #1e293b; }
+  </style>
+</defs>
+<rect x="1" y="1" width="1018" height="610" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+<text x="24" y="32" class="title">GLM-5.3-Flash: 16x Trn2 vs. 8x H100 / 8x H200</text>
+<text x="24" y="52" class="subtitle">Pareto curves: tokens per dollar vs. interactivity (up and to the right is better)</text>
+<text x="58" y="84" class="panel-title">8k/1k (8k input, 1k output): median interactivity</text>
+<rect data-role="plot" data-panel="8k1k" x="58" y="96" width="434.0" height="460" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="58" y1="556.0" x2="492.0" y2="556.0" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="50" y="560.0" text-anchor="end" class="tick">0M</text>
+<line x1="58" y1="504.9" x2="492.0" y2="504.9" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="508.9" text-anchor="end" class="tick">1M</text>
+<line x1="58" y1="453.8" x2="492.0" y2="453.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="457.8" text-anchor="end" class="tick">2M</text>
+<line x1="58" y1="402.7" x2="492.0" y2="402.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="406.7" text-anchor="end" class="tick">3M</text>
+<line x1="58" y1="351.6" x2="492.0" y2="351.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="355.6" text-anchor="end" class="tick">4M</text>
+<line x1="58" y1="300.4" x2="492.0" y2="300.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="304.4" text-anchor="end" class="tick">5M</text>
+<line x1="58" y1="249.3" x2="492.0" y2="249.3" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="253.3" text-anchor="end" class="tick">6M</text>
+<line x1="58" y1="198.2" x2="492.0" y2="198.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="202.2" text-anchor="end" class="tick">7M</text>
+<line x1="58" y1="147.1" x2="492.0" y2="147.1" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="151.1" text-anchor="end" class="tick">8M</text>
+<line x1="58" y1="96.0" x2="492.0" y2="96.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50" y="100.0" text-anchor="end" class="tick">9M</text>
+<line x1="58.0" y1="96" x2="58.0" y2="556" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="58.0" y="574" text-anchor="middle" class="tick">0</text>
+<line x1="120.0" y1="96" x2="120.0" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="120.0" y="574" text-anchor="middle" class="tick">50</text>
+<line x1="182.0" y1="96" x2="182.0" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="182.0" y="574" text-anchor="middle" class="tick">100</text>
+<line x1="244.0" y1="96" x2="244.0" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="244.0" y="574" text-anchor="middle" class="tick">150</text>
+<line x1="306.0" y1="96" x2="306.0" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="306.0" y="574" text-anchor="middle" class="tick">200</text>
+<line x1="368.0" y1="96" x2="368.0" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="368.0" y="574" text-anchor="middle" class="tick">250</text>
+<line x1="430.0" y1="96" x2="430.0" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="430.0" y="574" text-anchor="middle" class="tick">300</text>
+<line x1="492.0" y1="96" x2="492.0" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="492.0" y="574" text-anchor="middle" class="tick">350</text>
+<text x="275.0" y="596" text-anchor="middle" class="axis-title">Median Interactivity (tok/s/user = 1000 / median TPOT)</text>
+<text x="19" y="326.0" text-anchor="middle" class="axis-title" transform="rotate(-90 19 326.0)">Tokens per Dollar (M input + output tok / $)</text>
+<text x="568.0" y="84" class="panel-title">AgentX (agentic multi-turn): P90 interactivity</text>
+<rect data-role="plot" data-panel="agentx" x="568.0" y="96" width="434.0" height="460" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="568.0" y1="556.0" x2="1002" y2="556.0" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="560.0" y="560.0" text-anchor="end" class="tick">0M</text>
+<line x1="568.0" y1="479.3" x2="1002" y2="479.3" stroke="#e2e8f0" stroke-width="1"/>
+<text x="560.0" y="483.3" text-anchor="end" class="tick">10M</text>
+<line x1="568.0" y1="402.7" x2="1002" y2="402.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="560.0" y="406.7" text-anchor="end" class="tick">20M</text>
+<line x1="568.0" y1="326.0" x2="1002" y2="326.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="560.0" y="330.0" text-anchor="end" class="tick">30M</text>
+<line x1="568.0" y1="249.3" x2="1002" y2="249.3" stroke="#e2e8f0" stroke-width="1"/>
+<text x="560.0" y="253.3" text-anchor="end" class="tick">40M</text>
+<line x1="568.0" y1="172.7" x2="1002" y2="172.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="560.0" y="176.7" text-anchor="end" class="tick">50M</text>
+<line x1="568.0" y1="96.0" x2="1002" y2="96.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="560.0" y="100.0" text-anchor="end" class="tick">60M</text>
+<line x1="568.0" y1="96" x2="568.0" y2="556" stroke="#94a3b8" stroke-width="1.2"/>
+<text x="568.0" y="574" text-anchor="middle" class="tick">0</text>
+<line x1="601.4" y1="96" x2="601.4" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="601.4" y="574" text-anchor="middle" class="tick">20</text>
+<line x1="634.8" y1="96" x2="634.8" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="634.8" y="574" text-anchor="middle" class="tick">40</text>
+<line x1="668.2" y1="96" x2="668.2" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="668.2" y="574" text-anchor="middle" class="tick">60</text>
+<line x1="701.5" y1="96" x2="701.5" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="701.5" y="574" text-anchor="middle" class="tick">80</text>
+<line x1="734.9" y1="96" x2="734.9" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="734.9" y="574" text-anchor="middle" class="tick">100</text>
+<line x1="768.3" y1="96" x2="768.3" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="768.3" y="574" text-anchor="middle" class="tick">120</text>
+<line x1="801.7" y1="96" x2="801.7" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="801.7" y="574" text-anchor="middle" class="tick">140</text>
+<line x1="835.1" y1="96" x2="835.1" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="835.1" y="574" text-anchor="middle" class="tick">160</text>
+<line x1="868.5" y1="96" x2="868.5" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="868.5" y="574" text-anchor="middle" class="tick">180</text>
+<line x1="901.8" y1="96" x2="901.8" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="901.8" y="574" text-anchor="middle" class="tick">200</text>
+<line x1="935.2" y1="96" x2="935.2" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="935.2" y="574" text-anchor="middle" class="tick">220</text>
+<line x1="968.6" y1="96" x2="968.6" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="968.6" y="574" text-anchor="middle" class="tick">240</text>
+<line x1="1002.0" y1="96" x2="1002.0" y2="556" stroke="#e2e8f0" stroke-width="1"/>
+<text x="1002.0" y="574" text-anchor="middle" class="tick">260</text>
+<text x="785.0" y="596" text-anchor="middle" class="axis-title">P90 Interactivity (tok/s/user)</text>
+<text x="529.0" y="326.0" text-anchor="middle" class="axis-title" transform="rotate(-90 529.0 326.0)">Tokens per Dollar (M input + output tok / $)</text>
+<rect data-role="legend" data-panel="8k1k" x="306.0" y="106" width="176" height="107" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="317.0" y1="122" x2="345.0" y2="122" stroke="#0d9488" stroke-width="2.4"/>
+<rect x="326.0" y="117" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+<text x="353.0" y="126" class="legend-txt">8x H200 MTP</text>
+<line x1="317.0" y1="141" x2="345.0" y2="141" stroke="#0d9488" stroke-width="1.8" stroke-dasharray="5 4"/>
+<rect x="326.75" y="136.75" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"/>
+<text x="353.0" y="145" class="legend-txt">8x H200 (no MTP)</text>
+<line x1="317.0" y1="160" x2="345.0" y2="160" stroke="#7c3aed" stroke-width="2.4"/>
+<polygon points="331.0,153.5 337.5,160 331.0,166.5 324.5,160" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<text x="353.0" y="164" class="legend-txt">8x H100 MTP</text>
+<line x1="317.0" y1="179" x2="345.0" y2="179" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="5 4"/>
+<polygon points="331.0,173 337.0,179 331.0,185 325.0,179" fill="#ffffff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"/>
+<text x="353.0" y="183" class="legend-txt">8x H100 (no MTP)</text>
+<line x1="317.0" y1="198" x2="345.0" y2="198" stroke="#ea580c" stroke-width="2.4"/>
+<circle cx="331.0" cy="198" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.5"/>
+<text x="353.0" y="202" class="legend-txt">16x Trn2 (merlin)</text>
+<rect data-role="legend" data-panel="agentx" x="816" y="106" width="176" height="88" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="827" y1="122" x2="855" y2="122" stroke="#0d9488" stroke-width="2.4"/>
+<rect x="836" y="117" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+<text x="863" y="126" class="legend-txt">8x H200 (SGLang)</text>
+<line x1="827" y1="141" x2="855" y2="141" stroke="#7c3aed" stroke-width="2.4"/>
+<polygon points="841,134.5 847.5,141 841,147.5 834.5,141" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"/>
+<text x="863" y="145" class="legend-txt">8x H100 (SGLang)</text>
+<line x1="827" y1="160" x2="855" y2="160" stroke="#ea580c" stroke-width="2.4"/>
+<circle cx="841" cy="160" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.5"/>
+<text x="863" y="164" class="legend-txt">16x Trn2 (merlin)</text>
+<circle cx="841" cy="179" r="4" fill="#94a3b8"/>
+<circle cx="841" cy="179" r="7.5" fill="none" stroke="#475569" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+<text x="863" y="183" class="legend-txt">KV offload on</text>
+<polyline data-series="h200-nomtp" points="82.8,153.3 97.7,240.8 118.8,302.6 142.3,382.6 168.4,442.9 190.7,488.1 214.2,515.3 229.1,534.9" fill="none" stroke="#0d9488" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline data-series="h100-nomtp" points="95.2,238.1 113.8,313.7 134.9,389.2 158.4,458.4 180.8,489.9 205.6,516.7 222.9,534.0" fill="none" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline data-series="h200" points="118.8,172.9 118.8,182.0 142.3,254.4 189.4,302.6 243.9,405.2 311.0,430.8 386.6,474.6 452.3,507.7" fill="none" stroke="#0d9488" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline data-series="h100" points="115.0,187.8 134.9,268.0 175.8,313.7 227.9,411.2 284.9,438.0 350.6,480.5 417.5,508.8" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline data-series="trn2" points="101.6,128.0 118.7,213.6 168.6,364.7 310.2,524.7" fill="none" stroke="#ea580c" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="78.5" y="149.1" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>8x H200 no MTP: 20.0 tok/s/user, 2,670 tok/s/chip, 7.88M tok/$</title></rect>
+<rect x="93.4" y="236.5" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>8x H200 no MTP: 32.0 tok/s/user, 2,090 tok/s/chip, 6.17M tok/$</title></rect>
+<rect x="114.5" y="298.4" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>8x H200 no MTP: 49.0 tok/s/user, 1,680 tok/s/chip, 4.96M tok/$</title></rect>
+<rect x="138.1" y="378.3" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>8x H200 no MTP: 68.0 tok/s/user, 1,150 tok/s/chip, 3.39M tok/$</title></rect>
+<rect x="164.1" y="438.6" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>8x H200 no MTP: 89.0 tok/s/user, 750 tok/s/chip, 2.21M tok/$</title></rect>
+<rect x="186.4" y="483.9" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>8x H200 no MTP: 107.0 tok/s/user, 450 tok/s/chip, 1.33M tok/$</title></rect>
+<rect x="210.0" y="511.0" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>8x H200 no MTP: 126.0 tok/s/user, 270 tok/s/chip, 0.80M tok/$</title></rect>
+<rect x="224.9" y="530.6" width="8.5" height="8.5" rx="1.5" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>8x H200 no MTP: 138.0 tok/s/user, 140 tok/s/chip, 0.41M tok/$</title></rect>
+<polygon points="95.2,232.1 101.2,238.1 95.2,244.1 89.2,238.1" fill="#ffffff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"><title>8x H100 no MTP: 30.0 tok/s/user, 2,020 tok/s/chip, 6.22M tok/$</title></polygon>
+<polygon points="113.8,307.7 119.8,313.7 113.8,319.7 107.8,313.7" fill="#ffffff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"><title>8x H100 no MTP: 45.0 tok/s/user, 1,540 tok/s/chip, 4.74M tok/$</title></polygon>
+<polygon points="134.9,383.2 140.9,389.2 134.9,395.2 128.9,389.2" fill="#ffffff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"><title>8x H100 no MTP: 62.0 tok/s/user, 1,060 tok/s/chip, 3.26M tok/$</title></polygon>
+<polygon points="158.4,452.4 164.4,458.4 158.4,464.4 152.4,458.4" fill="#ffffff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"><title>8x H100 no MTP: 81.0 tok/s/user, 620 tok/s/chip, 1.91M tok/$</title></polygon>
+<polygon points="180.8,483.9 186.8,489.9 180.8,495.9 174.8,489.9" fill="#ffffff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"><title>8x H100 no MTP: 99.0 tok/s/user, 420 tok/s/chip, 1.29M tok/$</title></polygon>
+<polygon points="205.6,510.7 211.6,516.7 205.6,522.7 199.6,516.7" fill="#ffffff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"><title>8x H100 no MTP: 119.0 tok/s/user, 250 tok/s/chip, 0.77M tok/$</title></polygon>
+<polygon points="222.9,528.0 228.9,534.0 222.9,540.0 216.9,534.0" fill="#ffffff" stroke="#7c3aed" stroke-width="2" stroke-linejoin="round"><title>8x H100 no MTP: 133.0 tok/s/user, 140 tok/s/chip, 0.43M tok/$</title></polygon>
+<rect x="447.3" y="502.7" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 MTP: 318.0 tok/s/user, 320 tok/s/chip, 0.94M tok/$</title></rect>
+<rect x="381.6" y="469.6" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 MTP: 265.0 tok/s/user, 540 tok/s/chip, 1.59M tok/$</title></rect>
+<rect x="306.0" y="425.8" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 MTP: 204.0 tok/s/user, 830 tok/s/chip, 2.45M tok/$</title></rect>
+<rect x="238.9" y="400.2" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 MTP: 149.9 tok/s/user, 1,000 tok/s/chip, 2.95M tok/$</title></rect>
+<rect x="184.4" y="297.6" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 MTP: 106.0 tok/s/user, 1,680 tok/s/chip, 4.96M tok/$</title></rect>
+<rect x="137.3" y="249.4" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 MTP: 68.0 tok/s/user, 2,000 tok/s/chip, 5.90M tok/$</title></rect>
+<rect x="113.8" y="177.0" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 MTP: 49.0 tok/s/user, 2,480 tok/s/chip, 7.32M tok/$</title></rect>
+<rect x="113.8" y="167.9" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 MTP: 49.0 tok/s/user, 2,540 tok/s/chip, 7.50M tok/$</title></rect>
+<polygon points="115.0,180.8 122.0,187.8 115.0,194.8 108.0,187.8" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 MTP: 46.0 tok/s/user, 2,340 tok/s/chip, 7.20M tok/$</title></polygon>
+<polygon points="134.9,261.0 141.9,268.0 134.9,275.0 127.9,268.0" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 MTP: 62.0 tok/s/user, 1,830 tok/s/chip, 5.63M tok/$</title></polygon>
+<polygon points="175.8,306.7 182.8,313.7 175.8,320.7 168.8,313.7" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 MTP: 95.0 tok/s/user, 1,540 tok/s/chip, 4.74M tok/$</title></polygon>
+<polygon points="227.9,404.2 234.9,411.2 227.9,418.2 220.9,411.2" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 MTP: 137.0 tok/s/user, 920 tok/s/chip, 2.83M tok/$</title></polygon>
+<polygon points="284.9,431.0 291.9,438.0 284.9,445.0 277.9,438.0" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 MTP: 183.0 tok/s/user, 750 tok/s/chip, 2.31M tok/$</title></polygon>
+<polygon points="350.6,473.5 357.6,480.5 350.6,487.5 343.6,480.5" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 MTP: 236.0 tok/s/user, 480 tok/s/chip, 1.48M tok/$</title></polygon>
+<polygon points="417.5,501.8 424.5,508.8 417.5,515.8 410.5,508.8" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 MTP: 289.9 tok/s/user, 300 tok/s/chip, 0.92M tok/$</title></polygon>
+<circle cx="101.6" cy="128.0" r="5.5" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C128: 35.1 tok/s/user, 1,349.3 tok/s/chip, 8.37M tok/$</title></circle>
+<circle cx="118.7" cy="213.6" r="5.5" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C64: 49.0 tok/s/user, 1,079.2 tok/s/chip, 6.70M tok/$</title></circle>
+<circle cx="168.6" cy="364.7" r="5.5" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C16: 89.2 tok/s/user, 602.9 tok/s/chip, 3.74M tok/$</title></circle>
+<circle cx="310.2" cy="524.7" r="5.5" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C1 (64-core layout): 203.3 tok/s/user, 98.7 tok/s/chip, 0.61M tok/$</title></circle>
+<polyline data-series="h200" points="670.6,124.0 699.5,151.3 722.3,217.6 760.3,345.0 814.9,375.0 849.0,411.9 959.8,473.8 972.1,500.5" fill="none" stroke="#0d9488" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline data-series="h100" points="773.9,450.8 839.9,470.1 880.0,481.0 924.7,499.9 974.1,505.1" fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline data-series="trn2" points="603.0,369.2 605.4,445.4 658.4,531.0" fill="none" stroke="#ea580c" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="665.6" y="119.0" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 (SGLang): P90 61.5 tok/s/user, 19,094 tok/s/chip, 56.3M tok/$</title></rect>
+<rect x="694.5" y="146.3" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 (SGLang): P90 78.8 tok/s/user, 17,889 tok/s/chip, 52.8M tok/$</title></rect>
+<rect x="717.3" y="212.6" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 (SGLang): P90 92.4 tok/s/user, 14,959 tok/s/chip, 44.1M tok/$</title></rect>
+<rect x="755.3" y="340.0" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 (SGLang): P90 115.2 tok/s/user, 9,328 tok/s/chip, 27.5M tok/$</title></rect>
+<rect x="809.9" y="370.0" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 (SGLang): P90 147.9 tok/s/user, 7,999 tok/s/chip, 23.6M tok/$</title></rect>
+<rect x="844.0" y="406.9" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 (SGLang): P90 168.3 tok/s/user, 6,368 tok/s/chip, 18.8M tok/$</title></rect>
+<rect x="954.8" y="468.8" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 (SGLang): P90 234.7 tok/s/user, 3,632 tok/s/chip, 10.7M tok/$</title></rect>
+<rect x="967.1" y="495.5" width="10" height="10" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="2"><title>8x H200 (SGLang): P90 242.1 tok/s/user, 2,454 tok/s/chip, 7.2M tok/$</title></rect>
+<polygon points="773.9,443.8 780.9,450.8 773.9,457.8 766.9,450.8" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 (SGLang): P90 123.3 tok/s/user, 4,457 tok/s/chip, 13.7M tok/$</title></polygon>
+<polygon points="839.9,463.1 846.9,470.1 839.9,477.1 832.9,470.1" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 (SGLang): P90 162.9 tok/s/user, 3,639 tok/s/chip, 11.2M tok/$</title></polygon>
+<polygon points="880.0,474.0 887.0,481.0 880.0,488.0 873.0,481.0" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 (SGLang): P90 186.9 tok/s/user, 3,179 tok/s/chip, 9.8M tok/$</title></polygon>
+<polygon points="924.7,492.9 931.7,499.9 924.7,506.9 917.7,499.9" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 (SGLang): P90 213.7 tok/s/user, 2,375 tok/s/chip, 7.3M tok/$</title></polygon>
+<polygon points="974.1,498.1 981.1,505.1 974.1,512.1 967.1,505.1" fill="#7c3aed" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"><title>8x H100 (SGLang): P90 243.3 tok/s/user, 2,155 tok/s/chip, 6.6M tok/$</title></polygon>
+<circle cx="603.0" cy="369.2" r="5.5" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C32: P90 20.94 tok/s/user, 3,926.0 tok/s/chip, 24.4M tok/$</title></circle>
+<circle cx="605.4" cy="445.4" r="5.5" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C16: P90 22.38 tok/s/user, 2,325.2 tok/s/chip, 14.4M tok/$</title></circle>
+<circle cx="658.4" cy="531.0" r="5.5" fill="#ea580c" stroke="#ffffff" stroke-width="2"><title>16x Trn2 C1: P90 54.15 tok/s/user, 525.0 tok/s/chip, 3.3M tok/$</title></circle>
+<circle data-role="kv" cx="670.6" cy="124.0" r="10.5" fill="none" stroke="#475569" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+<circle data-role="kv" cx="699.5" cy="151.3" r="10.5" fill="none" stroke="#475569" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+<circle data-role="kv" cx="722.3" cy="217.6" r="10.5" fill="none" stroke="#475569" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+<circle data-role="kv" cx="773.9" cy="450.8" r="10.5" fill="none" stroke="#475569" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+<circle data-role="kv" cx="839.9" cy="470.1" r="10.5" fill="none" stroke="#475569" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+<circle data-role="kv" cx="880.0" cy="481.0" r="10.5" fill="none" stroke="#475569" stroke-width="1.2" stroke-dasharray="3 2.5"/>
+<text data-panel="8k1k" data-lid="1" x="112.6" y="132.0" class="lbl-trn2">C128 (8.4M)</text>
+<line data-role="leader" x1="126.7" y1="213.6" x2="135.7" y2="213.6" stroke="#94a3b8" stroke-width="1"/>
+<text data-panel="8k1k" data-lid="2" x="137.7" y="217.6" class="lbl-trn2">C64 (6.7M)</text>
+<line data-role="leader" x1="174.3" y1="359.2" x2="211.1" y2="324.1" stroke="#94a3b8" stroke-width="1"/>
+<text data-panel="8k1k" data-lid="3" x="212.6" y="321.7" class="lbl-trn2">C16 (3.7M)</text>
+<text data-panel="8k1k" data-lid="4" x="321.2" y="532.7" class="lbl-trn2">C1 (64-core layout)</text>
+<text data-panel="8k1k" data-lid="4" x="321.2" y="546.2" class="lbl-trn2">0.6M</text>
+<text data-panel="8k1k" data-lid="5" x="129.8" y="176.9" class="lbl-h200">7.5M</text>
+<line data-role="leader" x1="452.3" y1="499.7" x2="452.3" y2="491.7" stroke="#94a3b8" stroke-width="1"/>
+<text data-panel="8k1k" data-lid="6" x="452.3" y="489.7" text-anchor="middle" class="lbl-h200">0.9M</text>
+<line data-role="leader" x1="123.0" y1="187.8" x2="132.0" y2="187.8" stroke="#94a3b8" stroke-width="1"/>
+<text data-panel="8k1k" data-lid="7" x="134.0" y="191.8" class="lbl-h100">7.2M</text>
+<line data-role="leader" x1="409.5" y1="508.8" x2="392.5" y2="508.8" stroke="#94a3b8" stroke-width="1"/>
+<text data-panel="8k1k" data-lid="8" x="390.5" y="512.8" text-anchor="end" class="lbl-h100">0.9M</text>
+<line data-role="leader" x1="82.8" y1="145.3" x2="82.8" y2="119.3" stroke="#94a3b8" stroke-width="1"/>
+<text data-panel="8k1k" data-lid="9" x="82.8" y="117.3" text-anchor="middle" class="lbl-h200">7.9M</text>
+<text data-panel="8k1k" data-lid="10" x="240.1" y="538.9" class="lbl-h200">0.4M</text>
+<text data-panel="8k1k" data-lid="11" x="211.9" y="538.0" text-anchor="end" class="lbl-h100">0.4M</text>
+<text data-panel="agentx" data-lid="12" x="614.0" y="373.2" class="lbl-trn2">C32 (24.4M)</text>
+<text data-panel="agentx" data-lid="13" x="616.4" y="449.4" class="lbl-trn2">C16 (14.4M)</text>
+<text data-panel="agentx" data-lid="14" x="669.4" y="535.0" class="lbl-trn2">C1 (3.3M)</text>
+<text data-panel="agentx" data-lid="15" x="655.1" y="128.0" text-anchor="end" class="lbl-h200">56.3M</text>
+<line data-role="leader" x1="966.3" y1="506.0" x2="957.6" y2="514.1" stroke="#94a3b8" stroke-width="1"/>
+<text data-panel="agentx" data-lid="16" x="956.1" y="524.5" text-anchor="end" class="lbl-h200">7.2M</text>
+<text data-panel="agentx" data-lid="17" x="758.4" y="454.8" text-anchor="end" class="lbl-h100">13.7M</text>
+<line data-role="leader" x1="974.1" y1="513.1" x2="974.1" y2="529.1" stroke="#94a3b8" stroke-width="1"/>
+<text data-panel="agentx" data-lid="18" x="974.1" y="540.1" text-anchor="middle" class="lbl-h100">6.6M</text>
+</svg>

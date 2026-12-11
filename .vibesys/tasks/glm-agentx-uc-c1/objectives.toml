@@ -1,0 +1,10 @@
+# Headline objective of glm-agentx-uc-c1 (benchmark output field name). One sample = a fresh service launch, the
+# harness's warm-up and a 900 s AgentX profiling window at C = 1 on the uncapped corpus (about 1-1.5 h with startup).
+samples = 1
+
+[[objective]]
+name = "agentx_uc_c1_p90_intvty"
+direction = "max"
+unit = "tok/s/user"
+relative_noise = 0.1   # PROVISIONAL (the campaign's placeholder, from glm-agentx-c1's p90 spread)
+min_gain = 0.02         # the campaign's retain margin (+2%)

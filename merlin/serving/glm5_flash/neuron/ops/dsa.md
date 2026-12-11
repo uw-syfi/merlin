@@ -1030,6 +1030,8 @@ end run through `arena_forward`; the NEFF at the 262k bucket (built and run at 8
 
 Dead ends: per-block trip counts (union sizes differ per block) hang the device (j21), so trips stay uniform; the next
 tile's gather is not prefetched behind the current tile's compute (exposed, the ~5%).
+(Issue #126 revisits both: trip counts paired across the two LNC2 programs run on device, and the next tile's gather
+is prefetched; see "Pool-union gather, part 3".)
 
 
 ## Long-context prefill indexer front as one NKI kernel (issue #75 part 1; served by default since integration plan 7)
@@ -1470,3 +1472,130 @@ blocks in chunk order: `_gather_own` keeps them (the gather is longer than the c
   collective bootstrap failed at the first collective NEFF (root comm ports 46500 / 48500, inside the host's
   ephemeral range 32768-60999; "old" at 47500 passed). The bench now uses the service's `COMM_PORTS` (61500 / 63500,
   alternating per arm).
+
+## Pool-union gather, part 3: cross-tile prefetch, per-block trips, batched segment prep (issue #126)
+
+Three levers on the row-packed union path (`union_t_on(C)`: the served path at C >= PREFILL_UNION_MIN_C, every
+served chunk size since #132). Each one gives bit-for-bit the #74 / #117 output (simulator, and on device below). They
+are the only path, with no switch (the port onto main deleted #126's `GLM_DSA_UNION_T_PIPE`,
+`GLM_DSA_UNION_BLOCK_TRIPS` and `GLM_DSA_UNION_SEG_BATCH` and the code they selected):
+
+1. the cross-tile prefetch in `dsa_prefill_attn_union_t[_lse]`;
+2. per-block trip counts from `arena_union_prep_t` (and `arena_union_prep_t_seg`);
+3. one batched prep for every segment in `cp_segmented_attn`.
+
+- **1. Prefetch (the row-packed kernels; PR #67's `dsa_prefill_attn_union[_lse]` keeps the old loop).** Before, each
+  tile iteration first read the tile's 512 slot ids (HWDGE), gathered its 2 MiB of keys and its mask rows (8 SWDGE
+  gathers), and only then started the head loop, so the gather latency was exposed on every tile. Now the gathers land in a prefetch buffer `l_pf`
+  (the mask in `mrd`). The block's first tile is gathered before its loop. Each iteration then does four things in
+  order: it copies the tile's mask values to `s_int`; it copies its keys from `l_pf` to the working buffer `l_sb`
+  (one SBUF-to-SBUF DMA, 16 KiB per partition); it transposes the keys from `l_pf`; and it issues the next tile's id
+  read and gathers into `l_pf` / `mrd`. Those gathers wait only for the copies and transposes, then run behind the
+  head loop, which reads only `l_sb`. The prefetch row counter is clamped to the block's last tile row
+  (`min(sbc + 1, last)`), so the last iteration's extra prefetch re-reads a valid row and is never used. Keys, mask
+  and arithmetic order are unchanged. Cost: one extra 16 KiB-per-partition SBUF buffer.
+- **2. Per-block trips (`union_block_trips`).** `trips[b] = ceil(|U_b| / 512)` clamped to [1, UT]. The kernel
+  already read `trips[b]`; the prep broadcast the largest block's count to every block. j21's hang (dsa.md "Chunks off
+  the 2048 grid") came from the two LNC2 programs running unequal iteration counts. So blocks are paired across the
+  programs: chunk blocks 2i and 2i + 1 run as program 0's and program 1's i-th block (`split_blocks_even`), and each
+  pair takes its larger count. Both programs then run equal counts loop by loop. The skipped tiles were all-padding
+  tiles (every key masked: P = 0 and correction exp(0) = 1), so the output is bitwise the uniform form's. Device: no
+  hang in 30+ calls at 65k-1M with heterogeneous counts (e.g. 131k: pair counts 7-16, 85 instead of 128 tiles per
+  program). An empty block union still runs one padding tile (trips >= 1; a 0-trip loop was not tried, see below).
+- **3. Batched segment prep (`arena_union_prep_t_seg`).** Previously `cp_segmented_attn` ran a full
+  `arena_union_prep_t` per 131k segment, plus a copy of the segment's mask slice and of `sel_t + zero row`. The
+  batched prep makes one union / open-pool pass over [nblk, C / 4] and one `find_nonzero_indices` call over the
+  nseg x nblk (segment, block) rows (128 columns at 1M, T 2048). The window / open-slot step works on the flattened
+  rows. A single whole-mask `sel_p` is shared by every segment's call: `mid_t` names rows of the whole mask, so the
+  kernel gathers the same 16 values per slot. ids_t / aux / trips equal the per-segment prep's exactly. A first form
+  with 4-D broadcasts and `torch.gather` failed to compile (neuronx-cc NCC_IIIV902, InferInitValue); the flattened
+  form compiles. `find_nonzero_indices` runs 8 columns per GpSimd round per program, so 128 columns take as many rounds
+  as 8 calls of 16. The saving comes from per-call fixed costs and the per-segment copies, and it still halves the
+  prep (below).
+
+Tests (`tests/test_dsa_arena.py`, issue #126 block; simulator): `test_union_block_trips` (paired counts at T 512 /
+1024 / 2048, row_tp 2, per segment in the batched prep); `test_union_block_trips_equal_per_program_served` (j21's
+condition on every AgentX UC bucket at T 512 / 1024 / 2048, flat and per CP-8 segment, row_tp 1 and 8: the two
+programs' counts equal at every block step, each block's union covered); `test_union_t_block_trips_bitwise` (the
+prefetching kernel at per-block and uniform trips vs PR #67's kernel, bit for bit, LSE statistics included, T 512 /
+1024 / 2048, open-pool tails, row_tp 2, heterogeneous unions down to a one-tile block);
+`test_union_prep_t_seg_equals_per_segment` (both compactions, heterogeneous and empty segment unions, a shorter last
+segment, an open pool on a segment boundary); `test_segmented_union_t_batched_bitwise` (`cp_segmented_attn` batched +
+prefetch + per-block trips vs PR #67's per-segment form, bitwise). Before the port the pipe=0 kernel and the uniform
+trips were the bitwise references; main's `test_union_t_kernel_bitwise_union` and
+`test_segmented_union_t_bitwise_union_t512` (row-packed vs PR #67's form) now cover the served kernels as well.
+
+Device A/B (trn2.3xlarge, one LNC2 core, production compile path `runtime.compile` + `runtime.device_bench`, median of
+10 calls, ms; T 2048 at the bucket's deepest chunk unless noted, Hl 8, row_tp 1). The regions are #74's: flat
+`arena_prefill_attn` (einsums + prep + kernel), segmented `cp_segmented_attn` (prep + LSE kernels + combine). Every arm
+is bitwise the base arm's output (27 compared pairs) and deterministic. rel vs fp32 is unchanged (2.9e-3 flat,
+1.4-1.6e-3 segmented).
+
+Inputs "het" (heterogeneous; built by the issue #126 bench harness, not in the repo) use #74's calibrated union sizes
+(x ufac). Each block's size is scaled by a log-uniform factor in [0.5, 1.5]. Its hot set is half uniform and half one
+cluster of 1/8 of the context. Each block keeps 0 / 4 / 8 private pools per row. Largest / mean block tiles: 1.45-1.67
+(flat). "uni" is #74's own homogeneous synthetic set.
+
+| C (T) | path, input | base | 1 pipe | 2 block trips | 3 seg batch | all | gain (all) |
+|---|---|---|---|---|---|---|---|
+| 65,536 | flat, het | 10.80 | 9.70 | 8.85 | | 8.12 | -24.8% |
+| 131,072 | flat, het | 16.55 | 14.67 | 11.61 | | 10.58 | -36.1% |
+| 262,144 | flat, het | 23.50 | 20.86 | 18.99 | | 17.07 | -27.3% |
+| 262,144 (1024) | flat, het | 11.18 | 9.86 | 8.98 | | 8.17 | -27.0% |
+| 524,288 | 4 segments, het | 65.49 | 58.14 | 41.12 | 61.52 | 33.57 | -48.7% |
+| 1,048,576 | 8 segments, het | 156.77 | 136.52 | 79.46 | 147.29 | 62.82 | -59.9% |
+| 131,072 | flat, uni | 12.80 | | | | 11.61 | -9.3% |
+| 1,048,576 | 8 segments, uni | 67.07 | | | | 52.36 | -21.9% |
+| 131,072, ufac 2.5 | flat, het | 23.33 | | | | 18.63 | -20.1% |
+| 524,288, ufac 2.5 | 4 segments, het | 114.03 | | | | 55.07 | -51.7% |
+
+("all" in the flat rows is pipe + block trips; the batch applies only to the segmented path.) Prep alone:
+the flat `arena_union_prep_t` takes 2.23 / 3.01 ms at 131k / 262k, and per-block trips leave
+it unchanged (2.23 / 3.02). The segmented prep of every segment, the per-segment loop including its mask slices,
+drops from 9.84 to 5.88 ms at 524k (4 segments) and from 19.88 to 9.67 ms at 1M (8 segments) with the batch.
+
+Attribution:
+- Pipe: -9 to -13% of every region. It barely depends on the input (uni 131k, where per-block trips change nothing:
+  12.80 to 11.61 ms, -9.3%), so it is the floor.
+- Per-block trips: the gain scales with block heterogeneity. It is 0 on a homogeneous selection, where every pair has
+  the same count. On het it is -18 to -30% flat, and -37% / -49% at 524k / 1M, where the segment unions are very uneven.
+- Seg batch: -6% at 524k and at 1M (about 1-1.2 ms per segment).
+
+How heterogeneous real blocks are is not measured past 131k. #74's real-weight table only fixes the largest block,
+about 1.25x the typical one, which sits between uni and het.
+
+16-chip projection (`sim.replay`, AGENTX_UC_C32, `agentx-sticky`; #101's method on top of main, i.e. #74 pos 0.5 then
+#117's ratio, the baseline being #117's 3619.8 tok/s/chip at seed 42). The steps the row-packed union serves on main
+(C >= 65,536 and T >= 1024: 65k / 131k / 196k at T 2048 and 262k at T 1024, ~7,000 steps) get their post-#117
+`dsa_ctx_extra` part scaled by r = (fused front + union new) / (fused front + union old). These are the flat het
+regions above, with the #117 table's fused front; 196k takes the 131k ratio. Item 3 changed nothing here: on #126's base
+every segmented chunk in this trace was T 512, which took the small-chunk row split and not `union_t` (issue #125;
+main serves T 512 on `union_t` since #132, so the 393k-1M segmented steps now take all three levers).
+The replay's tok/s/chip moves by +-4% from scheduling alone (seeds 42-44; e.g. pipe only: -3.0 / +0.9 / +0.4%), so the
+table also gives the deterministic device time saved, as a share of the replicas' baseline wall.
+
+| candidate (r per bucket) | tok/s/chip, seeds 42 / 43 / 44 | mean | device time saved |
+|---|---|---|---|
+| 1 pipe (0.90-0.91) | -3.0 / +0.9 / +0.4% | -0.6% | 0.43% |
+| 2 block trips, het (0.75-0.85) | -1.5 / -1.4 / -0.5% | -1.1% | 0.88% |
+| 1 + 2, het (0.70-0.79) | -1.9 / +2.8 / +2.1% | +1.0% | 1.13% |
+| 1 + 2, uni (0.925 everywhere) | -4.3 / +2.5 / +0.5% | -0.4% | 0.34% |
+| 1 + 2, het, absolute (11 layers x the measured ms saved per layer) | +0.1 / +6.9 / +1.7% | +2.9% | 2.67% |
+
+The ratio form, #101's method, gives about +1% at most: the cost model's post-#74 / #117 DSA context term is only
+about a quarter of the measured union region (at 131k: ~57 ms per step against 11 x 19.6 ms). The absolute form uses
+the device numbers directly and gives +2.7% of device time, +2.9% mean tok/s/chip. Both are under the ~3% bar for
+main. They were kept on under the union flag because they are bitwise and the kernel itself is 9-36% faster, and item 3
+opt-in until the segmented `union_t` path was served (#125). On main, where it is (#132), all three are the served path.
+
+Not measured / limits:
+- No real selections past 131k and no real per-block heterogeneity (het / uni bound it).
+- No engine prefill step, and no end-to-end run.
+- row_tp > 1 on device (simulator only).
+- A 0-trip (empty-block fast exit) loop: not tried, for the j21 hang risk. Paired trips >= 1 keep one padding tile per
+  empty block.
+- Cross-block prefetch (the next block's first tile behind the current block's last tile).
+- The T 512 row split's PR #67 form (issue #125; served on `union_t` since #132).
+- On main (the port): no device run yet. The startup self-tests `dsa_t512_union` (T 512 at 262,144 flat and 1,048,576
+  segmented) and `dsa_union_t` (T 2048 x 196,608, T 1024 x 262,144, row_tp 8) run every served variant of the three
+  levers against the CPU fp32 reference.

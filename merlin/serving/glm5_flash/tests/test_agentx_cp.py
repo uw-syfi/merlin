@@ -444,7 +444,8 @@ def test_spec_launch_solo_fake_engine(monkeypatch):
 
     monkeypatch.setattr(SP, "_mtp_pass", fake_pass)
     e = S.engine_config(world=8, tp=8)
-    e = type(e)(**{**e.__dict__, "world": 1, "tp": 1, "mtp_k": 3, "spec_rows": (8, 16), "spec_solo": True})
+    e = type(e)(**{**e.__dict__, "world": 1, "tp": 1, "mtp_k": 3, "spec_rows": (8, 16), "spec_solo": True,
+                   "arena_tokens": 16 * 2048})  # (the per-slot form: tests/test_c1_solo_per_slot.py)
     assert e.spec_solo_rows == 8
     seen = {}
 

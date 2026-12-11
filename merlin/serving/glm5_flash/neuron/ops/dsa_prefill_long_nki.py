@@ -103,7 +103,15 @@ def dsa_prefill_attn_union_t(q_lat, lat_sb, sel_t, aux, trips, ids_t, mid_t, n_s
     8 m + j (`dsa.pack_rows_t`; R >= nblk * P + 1, a zero row for the pad slots); `mid_t` [nblk * UT, 512] int32 the
     tile slots' rows of sel_t in `ids_t`'s layout (pad slots: the zero row). Per tile the kernel gathers the slots' 16
     values with the same SWDGE vector-offset gathers as the keys, unpacks them to [slot, row] bits and transposes them
-    (TensorE, bit-exact) to the [row, slot] mask the scan body uses. See `dsa.arena_union_prep_t`."""
+    (TensorE, bit-exact) to the [row, slot] mask the scan body uses. See `dsa.arena_union_prep_t`.
+
+    Cross-tile prefetch (issue #126): tile t + 1's id reads and key / mask gathers are issued in tile t's iteration,
+    right after tile t's keys have been read for their transposes and their copy to the working buffer, so they run
+    behind tile t's head loop: the gathers land in a prefetch buffer (`l_pf`, `mrd`), each iteration copies its keys to
+    the working buffer (`l_sb`, an SBUF -> SBUF DMA beside the key transposes, which read the prefetch buffer) and the
+    head loop reads only the working buffer. The prefetch row counter stops at the block's last tile (the last
+    iteration's extra prefetch re-reads a valid tile and is never used). Same keys, same mask, same arithmetic in the
+    same order as the gather-then-compute loop of `dsa_prefill_attn_union` (PR #67's form): bitwise its output."""
     return _prefill(q_lat, lat_sb, sel_t, aux, trips, None, n_sb, row_tp, lse=False, ids_t=ids_t, mid_t=mid_t)
 
 
@@ -131,6 +139,7 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None,
     W_SEL = SB_POOLS // 8 if selt else sel.shape[1]
     packed = W_SEL == SB_POOLS // 8
     union = ids_t is not None
+    pipe = selt  # the row-packed union form prefetches the next tile's gathers (issue #126)
     kernel_assert(not selt or (union and sel.shape[1] == PMAX // 8 and tuple(mid_t.shape) == tuple(ids_t.shape)),
                   f"sel_t [R, {PMAX // 8}], mid_t as ids_t: {tuple(sel.shape)}")
     kernel_assert(T % PMAX == 0 and (selt or sel.shape[0] == T * n_sb) and W_SEL in (SB_POOLS, SB_POOLS // 8)
@@ -212,10 +221,13 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None,
             nisa.register_load(dst=n_reg, src=tr_sb)
             if union:  # gathered pool rows [slot % 128, slot // 128, (token, r)]: subtile j = 4 token + group
                 l_sb = nl.ndarray((PMAX, 4, 4 * R), dtype=bf16, buffer=nl.sbuf)
+                # pipe: the gathers' target (the next tile's keys); l_sb is then the current tile's working copy
+                l_pf = nl.ndarray((PMAX, 4, 4 * R), dtype=bf16, buffer=nl.sbuf) if pipe else l_sb
                 idx_sb = nl.ndarray((PMAX, 4), dtype=i32, buffer=nl.sbuf)
                 vi = [nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf) for _ in range(4)]
             else:
                 l_sb = nl.ndarray((PMAX, NSUB, R), dtype=bf16, buffer=nl.sbuf)  # keys [key % 128, key // 128, r]
+                l_pf = l_sb
                 idx_sb = vi = None
             if selt:  # [slot % 128, group, value]: the slots' row bits as gathered, unpacked to [slot, group, row]
                 midx_sb = nl.ndarray((PMAX, 4), dtype=i32, buffer=nl.sbuf)
@@ -246,25 +258,31 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None,
             corr_ = [nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf) for _ in range(HEAD_BUFS)]
             PT_ = [nl.ndarray((PMAX, NSUB, PMAX), dtype=bf16, buffer=nl.sbuf) for _ in range(HEAD_BUFS)]
 
-            def body(_, q0=q0, m0=m0, l_sb=l_sb, lT_sb=lT_sb, s_sb=s_sb, s_rd=s_rd, s_int=s_int, s_bit=s_bit,
-                     opc=opc, code=code, keep=keep, b_sb=b_sb, S_=S_,
-                     mx_=mx_, negm_=negm_, P_sb_=P_sb_, rs_=rs_, corr_=corr_, PT_=PT_,
-                     acc=acc, m_run=m_run, l_run=l_run,
-                     nvr=nvr, sbc=sbc, sc=sc, qT=qT, idx_sb=idx_sb, vi=vi, midx_sb=midx_sb, mvi=mvi, mrd=mrd,
-                     bitT=bitT):
-                # ---- the superblock's keys (arena, counter sbc) and the rows' pool mask (counter sc)
-                if union:  # the tile's slot ids (one HWDGE row read), then 4 gathers of 128 pool rows (software DGE)
-                    nisa.dma_copy(dst=idx_sb, src=ids_t.ap(pattern=[[4, PMAX], [1, 4]], offset=0, scalar_offset=sbc,
-                                                           indirect_dim=0),
-                                  dge_mode=hw, engine=nisa.engine.sync)
-                    for g in range(4):
-                        nisa.tensor_copy(dst=vi[g], src=idx_sb[:, g:g + 1], engine=vec)
-                        nisa.dma_copy(dst=l_sb[:, g, :], src=lat_rows.ap(pattern=[[4 * R, PMAX], [1, 4 * R]], offset=0,
-                                                                         vector_offset=vi[g], indirect_dim=0))
-                else:
-                    nisa.dma_copy(dst=l_sb, src=lat_sb.ap(pattern=[[R, PMAX], [PMAX * R, NSUB], [1, R]], offset=0,
-                                                          scalar_offset=sbc, indirect_dim=0),
-                                  dge_mode=hw, engine=nisa.engine.sync)
+            def transpose_keys(c, src, lT_sb=lT_sb):
+                """lT[r, key] = keys[key, r] for latent chunk c (bit-exact TensorE transposes), keys in src's layout."""
+                for j0 in range(0, NSUB, TR_BANK):
+                    pt = nl.ndarray((PMAX, TR_BANK * PMAX), dtype=bf16, buffer=nl.psum)
+                    for k in range(TR_BANK):
+                        j = j0 + k
+                        kj = src[:, j % 4, (j // 4) * R:(j // 4 + 1) * R] if union else src[:, j, :]
+                        nisa.nc_transpose(dst=pt[:, k * PMAX:(k + 1) * PMAX], data=kj[:, c * PMAX:(c + 1) * PMAX],
+                                          engine=nisa.engine.tensor)
+                    nisa.tensor_copy(dst=lT_sb[:, c, j0 * PMAX:(j0 + TR_BANK) * PMAX], src=pt,
+                                     engine=vec if (c * 2 + j0 // TR_BANK) % 2 == 0 else act)
+
+            last = gblk * n_sb + n_sb - 1  # pipe: the block's last tile row (the prefetch counter's ceiling)
+
+            def gather(idx_sb=idx_sb, vi=vi, midx_sb=midx_sb, mvi=mvi, mrd=mrd, l_pf=l_pf, sbc=sbc, last=last):
+                """The tile's slot ids at row counter sbc (one HWDGE row read), 4 software-DGE gathers of 128 pool rows
+                into l_pf and (selt) the slots' mask rows into mrd (the same gather form); pipe: then sbc + 1, at
+                most the block's last tile row."""
+                nisa.dma_copy(dst=idx_sb, src=ids_t.ap(pattern=[[4, PMAX], [1, 4]], offset=0, scalar_offset=sbc,
+                                                       indirect_dim=0),
+                              dge_mode=hw, engine=nisa.engine.sync)
+                for g in range(4):
+                    nisa.tensor_copy(dst=vi[g], src=idx_sb[:, g:g + 1], engine=vec)
+                    nisa.dma_copy(dst=l_pf[:, g, :], src=lat_rows.ap(pattern=[[4 * R, PMAX], [1, 4 * R]], offset=0,
+                                                                     vector_offset=vi[g], indirect_dim=0))
                 if selt:  # the slots' mask rows (same gather form as the keys), bit j of value m -> row 8 m + j
                     nisa.dma_copy(dst=midx_sb, src=mid_t.ap(pattern=[[4, PMAX], [1, 4]], offset=0, scalar_offset=sbc,
                                                             indirect_dim=0),
@@ -273,7 +291,33 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None,
                         nisa.tensor_copy(dst=mvi[g], src=midx_sb[:, g:g + 1], engine=vec)
                         nisa.dma_copy(dst=mrd[:, g, :], src=sel.ap(pattern=[[PMAX // 8, PMAX], [1, PMAX // 8]],
                                                                    offset=0, vector_offset=mvi[g], indirect_dim=0))
+                if pipe:
+                    nisa.tensor_scalar(dst=sbc, data=sbc, op0=nl.add, operand0=1, op1=nl.minimum, operand1=last)
+
+            if pipe:  # the block's first tile, before its loop
+                gather()
+
+            def body(_, q0=q0, m0=m0, l_sb=l_sb, l_pf=l_pf, lT_sb=lT_sb, s_sb=s_sb, s_rd=s_rd, s_int=s_int,
+                     s_bit=s_bit, opc=opc, code=code, keep=keep, b_sb=b_sb, S_=S_,
+                     mx_=mx_, negm_=negm_, P_sb_=P_sb_, rs_=rs_, corr_=corr_, PT_=PT_,
+                     acc=acc, m_run=m_run, l_run=l_run,
+                     nvr=nvr, sbc=sbc, sc=sc, qT=qT, mrd=mrd, bitT=bitT, gather=gather, transpose_keys=transpose_keys):
+                # ---- the superblock's keys (arena, counter sbc) and the rows' pool mask (counter sc)
+                if union and not pipe:  # the tile's slot ids, then 4 gathers of 128 pool rows (software DGE)
+                    gather()
+                elif not union:
+                    nisa.dma_copy(dst=l_sb, src=lat_sb.ap(pattern=[[R, PMAX], [PMAX * R, NSUB], [1, R]], offset=0,
+                                                          scalar_offset=sbc, indirect_dim=0),
+                                  dge_mode=hw, engine=nisa.engine.sync)
+                if selt:  # this tile's mask rows (gathered above or, pipe, in the previous iteration)
                     nisa.tensor_copy(dst=s_int, src=mrd.reshape((PMAX, W_SEL)), engine=vec)
+                if pipe:  # this tile's keys to the working buffer while the transposes read l_pf, then the next tile's
+                    #   gathers into l_pf / mrd: they wait only for those reads and run behind the head loop
+                    nisa.dma_copy(dst=l_sb, src=l_pf, engine=nisa.engine.sync, dge_mode=hw)
+                    for c in range(NCH):
+                        transpose_keys(c, l_pf)
+                    gather()
+                if selt:
                     bv = bitT.reshape((PMAX, W_SEL, 8))
                     for j in range(8):
                         nisa.tensor_scalar(dst=s_bit, data=s_int, op0=nl.right_shift, operand0=j, op1=nl.bitwise_and,
@@ -295,21 +339,17 @@ def _prefill(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp, lse, ids_t=None,
                         nisa.tensor_scalar(dst=s_bit, data=s_int, op0=nl.right_shift, operand0=j, op1=nl.bitwise_and,
                                            operand1=1, engine=vec)
                         nisa.tensor_copy(dst=sv[:, :, j], src=s_bit, engine=vec)
-                nisa.tensor_scalar(dst=sbc, data=sbc, op0=nl.add, operand0=1)
+                if not pipe:
+                    nisa.tensor_scalar(dst=sbc, data=sbc, op0=nl.add, operand0=1)
                 nisa.tensor_scalar(dst=sc, data=sc, op0=nl.add, operand0=1)
+
                 def lkey(j):
                     return l_sb[:, j % 4, (j // 4) * R:(j // 4 + 1) * R] if union else l_sb[:, j, :]
 
-                # ---- keys^T by bit-exact TensorE transposes: lT[r, key] = l[key, r]
-                for c in range(NCH):
-                    for j0 in range(0, NSUB, TR_BANK):
-                        pt = nl.ndarray((PMAX, TR_BANK * PMAX), dtype=bf16, buffer=nl.psum)
-                        for k in range(TR_BANK):
-                            j = j0 + k
-                            nisa.nc_transpose(dst=pt[:, k * PMAX:(k + 1) * PMAX],
-                                              data=lkey(j)[:, c * PMAX:(c + 1) * PMAX], engine=nisa.engine.tensor)
-                        nisa.tensor_copy(dst=lT_sb[:, c, j0 * PMAX:(j0 + TR_BANK) * PMAX], src=pt,
-                                         engine=vec if (c * 2 + j0 // TR_BANK) % 2 == 0 else act)
+                # ---- keys^T by bit-exact TensorE transposes: lT[r, key] = l[key, r] (pipe: above)
+                if not pipe:
+                    for c in range(NCH):
+                        transpose_keys(c, l_sb)
                 # ---- the token bias of the superblock (dsa_prefill_attn_pooled's construction, pool index relative)
                 nisa.tensor_scalar(dst=opc, data=jl, op0=nl.equal, operand0=nvr[:, 0:1], op1=nl.multiply,
                                    operand1=a_sb[:, 1:2], engine=vec)
