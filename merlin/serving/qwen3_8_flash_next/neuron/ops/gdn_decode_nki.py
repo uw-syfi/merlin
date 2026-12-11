@@ -4,23 +4,24 @@ recurrence with every per-position state, and the sigmoid-gated RMSNorm (``gdn.g
 gdn.md "Fused NKI decode kernel"). Plain function: the caller applies ``nki.jit`` and launches it on the LNC2 grid
 (``[2]``); program p owns V heads [p Hp, (p + 1) Hp) (Hp = HV / 2) and their K heads [p Kp, (p + 1) Kp), of all rows.
 
-``gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux)`` -> (yh [N, HV 128] bf16,
-new_conv [N, 3 C] bf16, new_ssm [N, HV 128 128] fp32), N = B L rows in (request, position) order.
+``gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slots)`` -> (yh [N, HV 128] bf16,
+new_conv [N, 3 C] bf16), N = B L rows in (request, position) order; the new ssm states go straight into ssm_rows.
 
     yin        [N, C + HV 128 + 2 HV] bf16  the fused in-projection output q | k | v | z | b | a (torch GEMM)
     conv_rows  [S, 3 C] bf16                the conv pool [S, C, 3] viewed 2-D (read only)
-    ssm_rows   [S, HV 128 128] fp32          the ssm pool [S, HV, 128(k), 128(v)] viewed 2-D (read only)
+    ssm_rows   [S, HV 128 128] fp32          the ssm pool [S, HV, 128(k), 128(v)] viewed 2-D (read, then written)
     slots      [1, B] int32                 each request's input slot, clamped to [0, S - 1] by the caller
     conv_cm    [128, C / 128, 4] fp32       the conv taps channel-major: conv_cm[d, i, j] = conv[128 i + d, j]
     aux        [128, 1 + 2 HV] fp32         [:, 0] = norm weight (channel-major), [:, 1 + h] = dt_bias[h],
                                             [:, 1 + HV + h] = -exp(A_log[h]) (both replicated on every partition)
+    out_slots  [1, B L] int32               row n's output slot, clamped to [0, S - 1] by the caller
 
     yh         RMSNorm(o) * norm_w * sigmoid(z) in bf16 (the out_proj input), row n = b L + t
-    new_conv   row n = the conv state [C, 3] after token t of request b (the last 3 raw inputs, exact bf16 copies)
-    new_ssm    row n = the ssm state [HV, 128, 128] after token t of request b (fp32)
-    The caller writes new_conv / new_ssm to the pools at out_slots[b, t] (index_put).
-    With out_slots ([1, B L] int32, impl "nki_fused2_ip"): the kernel stores new_ssm row n straight into ssm_rows at
-    out_slots[0, n] and returns (yh, new_conv) (IP_CONV: the conv rows too, returns yh); see gdn.md "In-place".
+    new_conv   row n = the conv state [C, 3] after token t of request b (the last 3 raw inputs, exact bf16 copies);
+               the caller writes it to the conv pool at out_slots (index_put)
+    ssm_rows[out_slots[0, n]] = the ssm state [HV, 128, 128] after token t of request b (fp32), stored by the kernel
+               (one scalar-offset HWDGE write per row and program, on SP). The pool is written behind torch's back:
+               consumed-pools contract, see gdn.gdn_decode and gdn.md "In-place".
 
 Numerics follow the torch decode path (``gdn_conv1d_decode`` + ``gdn_decode_core``): fp32 conv in torch's tap order
 (w0 x0, then + w_j x_j), SiLU, ONE bf16 rounding of the conv output; fp32 l2norm (x rsqrt(ss + 1e-6); the q scale
@@ -40,8 +41,10 @@ TensorE transposes; ONE bf16 K=4 matmul per (request, token, K head) covers the 
 head (moving [4, rep 128]; a K=1 fp32 matmul took ~5x longer), and S_t = a_t S_{t-1} + k u^T is ONE VectorE
 scalar_tensor_tensor per (request, token, head). States vs torch's fp32 path: ~3e-6 rel.
 
-DMA: the slot-offset reads (conv row, state) on the HWDGE queues; every static transfer with dge_mode.none (no
-engine issue cost; SWDGE and ACT-issued HWDGE were the v1 bottlenecks, see gdn.md).
+DMA: the slot-offset reads (conv row, state) on the HWDGE queues and the in-place state writes on SP's; every static
+transfer with dge_mode.none (no engine issue cost; SWDGE and ACT-issued HWDGE were the v1 bottlenecks, see gdn.md).
+Measured on device and fixed here (gdn.md "In-place"): writing the conv rows in place too, alternating the state
+writes over SP / ACT, or issuing them on SWDGE were all slower.
 """
 
 import nki.isa as nisa
@@ -54,10 +57,6 @@ NTAP = KC - 1  # conv state taps
 QUAD = 32
 SPLIT = 4  # outer products k u^T as ONE bf16 K=4 matmul: [kh kh kl kl] x [uh ul uh ul] (x = xh + xl, both bf16)
 EPS = 1e-6  # l2norm eps and RMSNorm eps (rms_norm_eps of the config)
-IP_QUEUE = "hw"  # in-place writes: "hw" (SP HWDGE), "hw2" (SP / ACT alternating), "swdge" (GpSimd software DGE).
-IP_CONV = False  # in place: also the conv states. Off (device, profile-A mixer region): its 3 B L scalar-offset
-# writes per program cost more than the caller's index_put of the 120 KB of conv rows (0.1745 vs 0.1639 ms)
-# (Neither is part of the NKI trace-cache key: changing it needs a fresh NEURON_LIBTORCH_CACHE_ROOT.)
 SB_STATE_BUDGET = 160 * 1024  # bytes per partition for the B (L + 1) Hp resident states
 
 
@@ -70,12 +69,11 @@ def _pairs(L):
     return out
 
 
-def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slots=None):
-    # out_slots None: the copy form, returns (yh, new_conv, new_ssm). Given (int32 [1, B L], clamped by the caller):
-    # the in-place form (impl "nki_fused2_ip"), row n = b L + t's new conv / ssm state stored straight into the pools
-    # at out_slots[0, n] with scalar-offset writes, returns yh only; the pools are WRITTEN behind torch's back
-    # (consumed-pools contract, see gdn.gdn_decode). One function on purpose: libtorch_neuronx_lite's NKI trace cache
-    # keys on the jitted function's source only, so a body in a helper would not invalidate it.
+def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slots):
+    # Row n = b L + t's new ssm state is stored straight into ssm_rows at out_slots[0, n] (int32 [1, B L], clamped by
+    # the caller) with scalar-offset writes; the pool is WRITTEN behind torch's back (consumed-pools contract, see
+    # gdn.gdn_decode). Returns (yh, new_conv). One function on purpose: libtorch_neuronx_lite's NKI trace cache keys
+    # on the jitted function's source only, so a body in a helper would not invalidate it.
     oslots = out_slots
     N, W = yin.shape
     NS, CW = conv_rows.shape
@@ -120,14 +118,9 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
     hw = nisa.dge_mode.hwdge  # dynamic (slot-offset) reads
     st = nisa.dge_mode.none  # static transfers: descriptors prebuilt, no engine issue cost
 
-    in_place = oslots is not None
-    kernel_assert(not in_place or tuple(oslots.shape) == (1, N), "gdn_decode_fused_tkg: out_slots must be [1, B L]")
+    kernel_assert(tuple(oslots.shape) == (1, N), "gdn_decode_fused_tkg: out_slots must be [1, B L]")
     yh = nl.ndarray((N, VD), dtype=bf16, buffer=nl.shared_hbm)
-    conv_ip = in_place and IP_CONV
-    if not conv_ip:
-        new_conv = nl.ndarray((N, NTAP * C), dtype=bf16, buffer=nl.shared_hbm)
-    if not in_place:
-        new_ssm = nl.ndarray((N, HV * D * D), dtype=f32, buffer=nl.shared_hbm)
+    new_conv = nl.ndarray((N, NTAP * C), dtype=bf16, buffer=nl.shared_hbm)
 
     # ================= slots: one [1, 1] offset tile per request
     sl_sb = nl.ndarray((1, B), dtype=i32, buffer=nl.sbuf)
@@ -137,18 +130,13 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
         ob = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=ob, src=sl_sb[0:1, b:b + 1], engine=vec)
         offs.append(ob)
-    offs_w = []  # in place: one [1, 1] offset tile per written row (b, t)
-    if in_place:
-        so_sb = nl.ndarray((1, N), dtype=i32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=so_sb, src=oslots, dge_mode=hw, engine=sp)
-        for n in range(N):
-            ow = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=ow, src=so_sb[0:1, n:n + 1], engine=vec)
-            offs_w.append(ow)
-
-    def wq(i):  # queue of the i-th in-place write
-        return dict(dge_mode=hw, engine=(sp, aq)[i % 2] if IP_QUEUE == "hw2" else sp) if IP_QUEUE != "swdge" \
-            else dict(dge_mode=nisa.dge_mode.swdge)
+    offs_w = []  # one [1, 1] offset tile per written row (b, t)
+    so_sb = nl.ndarray((1, N), dtype=i32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=so_sb, src=oslots, dge_mode=hw, engine=sp)
+    for n in range(N):
+        ow = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=ow, src=so_sb[0:1, n:n + 1], engine=vec)
+        offs_w.append(ow)
 
     # ================= loads. The conv slots token-major (one contiguous run per (request, q | k | v range)), the
     # in-projection rows, then every request's state (one scalar-offset read of its Hp heads); HWDGE on SP / ACT.
@@ -271,20 +259,11 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
         for j in range(NTAP):
             nisa.nc_transpose(dst=pt[:, j, :], data=F[:, l, 1 + j:1 + j + L, :].reshape((D, N)), engine=tens)
         nisa.tensor_copy(dst=NSt[:, l, :, :], src=pt.permute((0, 2, 1)), engine=act)
-    if conv_ip:  # per row (b, t) and q | k | v range: one scalar-offset write into the slot's row
-        for b in range(B):
-            for t in range(L):
-                r = t * B + b
-                for i, (g0, n, l0) in enumerate(ranges):
-                    nisa.dma_copy(dst=conv_rows.ap(pattern=[[CW, 1], [1, n * D * NTAP]], offset=g0 * D * NTAP,
-                                                   scalar_offset=offs_w[b * L + t], indirect_dim=0),
-                                  src=NSt[r:r + 1, l0:l0 + n, :, :], **wq(3 * r + i))
-    else:
-        for t in range(L):
-            for g0, n, l0 in ranges:
-                nisa.dma_copy(dst=new_conv.ap(pattern=[[L * NTAP * C, B], [1, n * D * NTAP]],
-                                              offset=t * NTAP * C + g0 * D * NTAP),
-                              src=NSt[t * B:(t + 1) * B, l0:l0 + n, :, :], dge_mode=st)
+    for t in range(L):
+        for g0, n, l0 in ranges:
+            nisa.dma_copy(dst=new_conv.ap(pattern=[[L * NTAP * C, B], [1, n * D * NTAP]],
+                                          offset=t * NTAP * C + g0 * D * NTAP),
+                          src=NSt[t * B:(t + 1) * B, l0:l0 + n, :, :], dge_mode=st)
     # ================= S0 products: one fp32 matmul per (request, head), S0 the stationary
     PP = nl.ndarray((D, Hp, B, 2 * L), dtype=f32, buffer=nl.psum)  # [v, h, b, (t, k | q)]
     for b in range(B):
@@ -438,7 +417,7 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
             ur_b.append(ur)
         UR.append(ur_b)
 
-    # ================= S_t = a_t S_{t-1} + k_t u_t^T, stored per (request, token)
+    # ================= S_t = a_t S_{t-1} + k_t u_t^T, stored per (request, token) into the pool at its out slot
     for b in range(B):
         sprev = SB0[b]
         for t in range(L):
@@ -453,17 +432,9 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
                     h = kh * rep + r
                     nisa.scalar_tensor_tensor(dst=sn[:, h, :], data=sprev[:, h, :], op0=nl.multiply,
                                               operand0=AG[:, h, b, t:t + 1], op1=nl.add, operand1=po[:, r, :])
-            if in_place:
-                nisa.dma_copy(dst=ssm_rows.ap(pattern=[[D, D], [D * D, Hp], [1, D]], offset=h0 * D * D,
-                                              scalar_offset=offs_w[b * L + t], indirect_dim=0),
-                              src=sn, **wq(b * L + t))
-            else:
-                nisa.dma_copy(dst=new_ssm.ap(pattern=[[D, D], [D * D, Hp], [1, D]],
-                                             offset=((b * L + t) * HV + h0) * D * D), src=sn, dge_mode=st)
+            nisa.dma_copy(dst=ssm_rows.ap(pattern=[[D, D], [D * D, Hp], [1, D]], offset=h0 * D * D,
+                                          scalar_offset=offs_w[b * L + t], indirect_dim=0),
+                          src=sn, dge_mode=hw, engine=sp)
             sprev = sn
 
-    if conv_ip:
-        return yh
-    if in_place:
-        return yh, new_conv
-    return yh, new_conv, new_ssm
+    return yh, new_conv

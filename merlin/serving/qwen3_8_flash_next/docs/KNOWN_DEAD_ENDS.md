@@ -13,7 +13,7 @@ Verified lessons from the 12-round ServingStudio → VibeSys campaign on `trn2.4
      its issuing engine (SP / ACT) about 0.6-1 us; on ACT that blocks activations.
    - K=1 fp32 outer-product matmuls (384 moving columns) take about 1 us each on PE. A bf16 hi/lo split with K=4
      contraction rows does the same work in about 0.2 us (state rel 2.8e-6 vs torch).
-4. **In-place pool writes from the fused GDN decode kernel (`nki_fused2_ip`, `ops/gdn.md`):**
+4. **In-place pool writes from the fused GDN decode kernel (`nki_fused2`, `ops/gdn.md`):**
    - Writing the conv rows in place too (one scalar-offset write per (row, q | k | v range), 24 per program at B 4 x
      L 2) is slower than the caller's index_put of those 120 KB (mixer 0.1745 vs 0.1639 ms); only the ssm rows go in
      place. Alternating the writes over SP / ACT (0.1802) or moving them to SWDGE (0.1867) is slower than SP alone.

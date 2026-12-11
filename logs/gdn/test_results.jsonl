@@ -1,0 +1,45 @@
+{"test": "in_proj", "device": "cpu", "time": "23:18:11", "impl": "torch", "T": 1, "rel": 0.0016875781584531069}
+{"test": "in_proj", "device": "cpu", "time": "23:18:11", "impl": "torch_fused", "T": 1, "rel": 0.0016875781584531069}
+{"test": "in_proj", "device": "cpu", "time": "23:18:11", "impl": "torch", "T": 127, "rel": 0.001684750895947218}
+{"test": "in_proj", "device": "cpu", "time": "23:18:11", "impl": "torch_fused", "T": 127, "rel": 0.0016847507795318961}
+{"test": "in_proj", "device": "cpu", "time": "23:18:12", "impl": "torch", "T": 2048, "rel": 0.001663388218730688}
+{"test": "in_proj", "device": "cpu", "time": "23:18:13", "impl": "torch_fused", "T": 2048, "rel": 0.001663388218730688}
+{"test": "causal_conv1d", "device": "cpu", "time": "23:18:13", "impl": "torch", "T": 1, "rel_y": 0.0017044511623680592, "rel_state": 0.0}
+{"test": "causal_conv1d", "device": "cpu", "time": "23:18:13", "impl": "torch", "T": 127, "rel_y": 0.0016785147599875927, "rel_state": 0.0}
+{"test": "causal_conv1d", "device": "cpu", "time": "23:18:13", "impl": "torch", "T": 128, "rel_y": 0.00167465815320611, "rel_state": 0.0}
+{"test": "causal_conv1d", "device": "cpu", "time": "23:18:14", "impl": "torch", "T": 2048, "rel_y": 0.0016773148672655225, "rel_state": 0.0}
+{"test": "causal_conv1d", "device": "cpu", "time": "23:18:18", "impl": "torch", "T": 8192, "rel_y": 0.00168124889023602, "rel_state": 0.0}
+{"test": "conv1d_decode", "device": "cpu", "time": "23:18:18", "impl": "torch", "B": 1, "L": 1, "ok": true}
+{"test": "conv1d_decode", "device": "cpu", "time": "23:18:18", "impl": "torch", "B": 64, "L": 1, "ok": true}
+{"test": "conv1d_decode", "device": "cpu", "time": "23:18:18", "impl": "torch", "B": 8, "L": 3, "ok": true}
+{"test": "split_gating", "device": "cpu", "time": "23:18:18", "impl": "torch", "T": 300, "q": 0.0, "k": 0.0, "v": 0.0, "g": 0.0, "beta": 0.0}
+{"test": "chunked_core", "device": "cpu", "time": "23:18:19", "impl": "torch", "T": 1, "rel_o": 0.0022565408144146204, "rel_state": 0.002282161731272936}
+{"test": "chunked_core", "device": "cpu", "time": "23:18:19", "impl": "torch", "T": 127, "rel_o": 0.0025747125037014484, "rel_state": 0.0023264726623892784}
+{"test": "chunked_core", "device": "cpu", "time": "23:18:19", "impl": "torch", "T": 128, "rel_o": 0.0025654651690274477, "rel_state": 0.002408206695690751}
+{"test": "chunked_core", "device": "cpu", "time": "23:18:20", "impl": "torch", "T": 512, "rel_o": 0.0026291559915989637, "rel_state": 0.0023387079127132893}
+{"test": "chunked_core", "device": "cpu", "time": "23:18:25", "impl": "torch", "T": 2048, "rel_o": 0.002633589319884777, "rel_state": 0.00243302620947361}
+{"test": "chunked_core", "device": "cpu", "time": "23:18:46", "impl": "torch", "T": 8192, "rel_o": 0.0026175654493272305, "rel_state": 0.0022882362827658653}
+{"test": "decode_core", "device": "cpu", "time": "23:18:47", "impl": "torch", "B": 1, "L": 1, "rel_y": 0.002258569234982133, "rel_state": 7.440703608807553e-09}
+{"test": "decode_core", "device": "cpu", "time": "23:18:47", "impl": "torch", "B": 3, "L": 1, "rel_y": 0.0023284833878278732, "rel_state": 6.365377558381624e-09}
+{"test": "decode_core", "device": "cpu", "time": "23:18:47", "impl": "torch", "B": 8, "L": 1, "rel_y": 0.002346259541809559, "rel_state": 6.701565524735997e-09}
+{"test": "decode_core", "device": "cpu", "time": "23:18:49", "impl": "torch", "B": 64, "L": 1, "rel_y": 0.0023345232475548983, "rel_state": 7.083917896721914e-09}
+{"test": "decode_core", "device": "cpu", "time": "23:18:53", "impl": "torch", "B": 256, "L": 1, "rel_y": 0.0023287800140678883, "rel_state": 6.871521129880875e-09}
+{"test": "decode_core", "device": "cpu", "time": "23:18:55", "impl": "torch", "B": 8, "L": 2, "rel_y": 0.002339204540476203, "rel_state": 7.742396057608403e-09}
+{"test": "decode_core", "device": "cpu", "time": "23:18:55", "impl": "torch", "B": 8, "L": 4, "rel_y": 0.0023317337036132812, "rel_state": 9.977327408705605e-09}
+{"test": "output", "device": "cpu", "time": "23:18:55", "impl": "torch", "T": 200, "rel": 0.0028683473356068134}
+{"test": "prefill_mixer", "device": "cpu", "time": "23:18:56", "impl": "torch", "T": 1, "tp": 1, "untouched": true, "rel_y": 0.0034975185990333557, "rel_conv": 0.0009569231187924743, "rel_ssm": 0.002679849974811077}
+{"test": "prefill_mixer", "device": "cpu", "time": "23:18:56", "impl": "torch", "T": 127, "tp": 1, "untouched": true, "rel_y": 0.004960639402270317, "rel_conv": 0.0016560688382014632, "rel_ssm": 0.003525219392031431}
+{"test": "prefill_mixer", "device": "cpu", "time": "23:18:56", "impl": "torch", "T": 128, "tp": 1, "untouched": true, "rel_y": 0.00517680961638689, "rel_conv": 0.001650171005167067, "rel_ssm": 0.003516320139169693}
+{"test": "prefill_mixer", "device": "cpu", "time": "23:18:58", "impl": "torch", "T": 512, "tp": 1, "untouched": true, "rel_y": 0.0049543133936822414, "rel_conv": 0.001665233401581645, "rel_ssm": 0.0035703256726264954}
+{"test": "decode_fused2_tp4", "device": "cpu", "time": "23:19:02", "B": 4, "L": 2, "pad": false, "rel_y_torch": 0.004246626049280167, "rel_y_fused2": 0.004246626049280167, "rel_y_vs_torch": 0.0, "torch_conv": 0.0011817204067483544, "torch_ssm": 0.0028732612263411283, "nki_fused2_conv": 0.0011817204067483544, "nki_fused2_ssm": 0.0028732612263411283, "vs_torch_conv_equal": true, "vs_torch_ssm": 0.0, "untouched": true}
+{"test": "decode_fused2_tp4", "device": "cpu", "time": "23:19:02", "B": 4, "L": 2, "pad": true, "rel_y_torch": 0.0041635422967374325, "rel_y_fused2": 0.0041635422967374325, "rel_y_vs_torch": 0.0, "torch_conv": 0.0011837907368317246, "torch_ssm": 0.0028707857709378004, "nki_fused2_conv": 0.0011837907368317246, "nki_fused2_ssm": 0.0028707857709378004, "vs_torch_conv_equal": true, "vs_torch_ssm": 0.0, "untouched": true}
+{"test": "decode_fused2_chained", "device": "cpu", "time": "23:19:02", "step": 0, "rel_y": 0.0, "conv": true, "rel_ssm": 0.0, "untouched": true, "changed": true}
+{"test": "decode_fused2_chained", "device": "cpu", "time": "23:19:02", "step": 1, "rel_y": 0.0, "conv": true, "rel_ssm": 0.0, "untouched": true, "changed": true}
+{"test": "decode_fused2_chained", "device": "cpu", "time": "23:19:02", "step": 2, "rel_y": 0.0, "conv": true, "rel_ssm": 0.0, "untouched": true, "changed": true}
+{"test": "prefill_mixer", "device": "cpu", "time": "23:19:04", "impl": "torch", "T": 2048, "tp": 1, "untouched": true, "rel_y": 0.005028560291975737, "rel_conv": 0.0016497921897098422, "rel_ssm": 0.0036661892663687468}
+{"test": "decode_fused2_tp4", "device": "cpu", "time": "23:19:14", "B": 4, "L": 2, "pad": false, "rel_y_torch": 0.004246626049280167, "rel_y_fused2": 0.004246626049280167, "rel_y_vs_torch": 0.0, "torch_conv": 0.0011817204067483544, "torch_ssm": 0.0028732612263411283, "nki_fused2_conv": 0.0011817204067483544, "nki_fused2_ssm": 23.161874771118164, "vs_torch_conv_equal": true, "vs_torch_ssm": 23.133827209472656, "untouched": true}
+{"test": "decode_fused2_tp4", "device": "cpu", "time": "23:19:15", "B": 4, "L": 2, "pad": true, "rel_y_torch": 0.0041635422967374325, "rel_y_fused2": 0.0041635422967374325, "rel_y_vs_torch": 0.0, "torch_conv": 0.0011837907368317246, "torch_ssm": 0.0028707857709378004, "nki_fused2_conv": 0.0011837907368317246, "nki_fused2_ssm": 0.0028707857709378004, "vs_torch_conv_equal": true, "vs_torch_ssm": 0.0, "untouched": false}
+{"test": "decode_fused2_chained", "device": "cpu", "time": "23:19:15", "step": 0, "rel_y": 0.0, "conv": true, "rel_ssm": 15.415817260742188, "untouched": false, "changed": true}
+{"test": "prefill_mixer", "device": "cpu", "time": "23:19:31", "impl": "torch", "T": 8192, "tp": 1, "untouched": true, "rel_y": 0.005014074966311455, "rel_conv": 0.001651814323849976, "rel_ssm": 0.0036049429327249527}
+{"test": "prefill_padding", "device": "cpu", "time": "23:19:32", "impl": "torch", "T_valid": 100, "bucket": 128, "rel_y": 0.005072850733995438, "rel_conv": 0.0016440728213638067, "rel_ssm": 0.003486477304250002, "pad_vs_exact_ssm": 0.0, "pad_vs_exact_conv": 0.0, "finite": true}
+{"test": "prefill_padding", "device": "cpu", "time": "23:19:32", "impl": "torch", "T_valid": 1, "bucket": 128, "rel_y": 0.0035436206962913275, "rel_conv": 0.0009507730137556791, "rel_ssm": 0.002709567081183195, "pad_vs_exact_ssm": 1.233458779559271e-09, "pad_vs_exact_conv": 1.3613661309364034e-09, "finite": true}
