@@ -86,28 +86,41 @@ def build_engine(ecfg, rank: int, world: int, log):
     from merlin.serving.glm5_flash.neuron.engine.engine import Engine
 
     # gpu-mtp plan 4 stage 3d: the request caches come after the startup self-tests (Engine.alloc_pools)
-    return Engine(ecfg, rank, world, log=log, defer_pools=True)
+    spec = S.spec_config() if getattr(ecfg, "l64_mtp_k", 0) else None  # the latency layout's accept protocol
+    return Engine(ecfg, rank, world, log=log, defer_pools=True, spec=spec)
 
 
 def full_width_rows(ecfg, B: int, C: int, salt: int = 0) -> list[list[DecodeRow]]:
     """A decode batch filling bucket B in every DP group on scratch slot 0 at position C - 1, every row with a distinct
     token id (so the MoE routing spreads over the experts as it does under load). The latency decode layout
-    (decode_layout "l64"): its row bucket (`ecfg.l64_rows`), row i in scheduler group i % pgroups, scratch slot 0."""
+    (decode_layout "l64"): its row bucket (`ecfg.l64_rows`), row i in scheduler group i % pgroups, scratch slot 0; with
+    its MTP (`l64_mtp_k` = k) at C - 4k - 3 (`l64_spec_warm_off`), so that the speculative iteration's launches run at
+    bucket C."""
     if getattr(ecfg, "decode_layout", "dp") == "l64":
         R, G = ecfg.l64_rows, ecfg.pgroups
+        pos = C - 1 - l64_spec_warm_off(ecfg)
         out = [[] for _ in range(G)]
         for i in range(R):
             tok = 1000 + (7919 * salt) % 150000 if R == 1 else 1000 + (7919 * i + 104729 * salt) % 150000
-            out[i % G].append(DecodeRow(0, C - 1, tok))
+            out[i % G].append(DecodeRow(0, pos, tok))
         return out
     return [[DecodeRow(0, C - 1, 1000 + (7919 * (g * B + i) + 104729 * salt) % 150000) for i in range(B)]
             for g in range(ecfg.dp)]
 
 
+def l64_spec_warm_off(ecfg) -> int:
+    """How far below a context bucket's last position a latency-layout MTP warm-up row sits: a step at committed
+    length p launches the iteration at p (context bucket from p + 2k - 1, its last MTP position) and the one ahead
+    (from p + 3k), so p = C - 4k - 2 runs both at bucket C. 0 without the latency layout's MTP."""
+    k = int(getattr(ecfg, "l64_mtp_k", 0) or 0)
+    return 4 * k + 2 if k else 0
+
+
 def pipeline_launcher(eng):
     """Plan 4: the pipelined decode launch fb(batches, prev_handle, src_rows) of this engine, or None when the
-    pipeline is off (GLM_DECODE_PIPELINE=0)."""
-    if not S.DECODE_PIPELINE:
+    pipeline is off (GLM_DECODE_PIPELINE=0) or the latency layout runs its speculative loop (one iteration in flight
+    inside the engine; each decode step returns its committed tokens)."""
+    if not S.DECODE_PIPELINE or getattr(eng, "l64spec", None) is not None:
         return None
     if S.stub_enabled():
         return eng.decode_launch_fb
@@ -592,8 +605,13 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
         return serve_spec(eng, sched, rank, link, log, cap)
     if fb is _DEFAULT:
         fb = pipeline_launcher(eng)
+    l64spec = getattr(eng, "l64spec", None)  # the latency layout's MTP: decode steps return token lists
+    if l64spec is not None:  # the synthetic accounting covers the served requests only (not the warm-up / self-tests)
+        l64spec.reset_accounting()
     log(f"serving with a row cap of {cap} per DP group (wave capacity {sched.wave_capacity()}), decode steps "
-        f"{'pipelined' if fb is not None else 'synchronous'}")
+        f"{'pipelined' if fb is not None else 'synchronous'}"
+        + (f", MTP k {l64spec.k} on the latency layout, accept {l64spec.accept}"
+           + (f" (AL {l64spec.al})" if l64spec.accept == "synthetic" else "") if l64spec is not None else ""))
     lead = Leader(link, sched, log) if rank == 0 else None
     exchange = Exchange(rank)
     perf = time.perf_counter
@@ -633,7 +651,10 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
             if tuple(h.shape) != plan.shape:
                 raise RuntimeError(f"engine launched {h.shape}, scheduler planned {plan.shape}")
             h = None
+            cut0 = sched.stats.spec_truncated_tokens
             toks = sched.apply_tokens(plan, ids)
+            if l64spec is not None:  # the synthetic accounting counts only the tokens actually appended
+                l64spec.debit(sched.stats.spec_truncated_tokens - cut0)
             if lead:
                 lead.after_step(plan, toks, t_launch, t_collect, t_ids)
         freed = sched.apply_events(events)

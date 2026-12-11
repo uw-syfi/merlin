@@ -195,6 +195,20 @@ class Replica:
                 self.svc.on_message(self, msg)
 
 
+# /config "mtp" of a latency-layout profile with MTP (C1: EngineConfig.l64_mtp_k, neuron/engine/l64_spec.py)
+L64_MTP_TEXT = ("MTP k = mtp_draft_tokens on the latency layout with the checkpoint's MTP layer (layers.45: eh_proj, "
+                "enorm / hnorm, its DSA attention on its own caches at 2 heads per rank, its MoE in 64 expert slices, "
+                "shared_head.norm; the main embedding and lm_head; hidden = the main model's final normed hidden, "
+                "the chained drafts' shared_head.norm(z)). The prefill halves fill the MTP layer's caches over the "
+                "prompt; a request's first drafts are the MTP step at its last prompt position. One iteration = two "
+                "launches: the verify (k + 1 rows of the request, one launch: the KDA layers chain the rows in one "
+                "kernel and keep every post-row state, the layer sums inside the mHC kernels) and the draft launch "
+                "(acceptance on device: real = the longest prefix of drafts equal to the verify's greedy ids, plus "
+                "the bonus; synthetic = a from deterministic error diffusion to mtp_al; then the MTP layer over the "
+                "verify's rows and k - 1 chained one-row steps); the host reads one iteration late, identically in "
+                "both modes; temperature 0 only")
+
+
 class Service:
     def __init__(self, args):
         self.args = args
@@ -504,6 +518,9 @@ class Service:
             "chips": (self.prof.replicas * self.world) // S.CORES_PER_CHIP,
             "max_context": S.max_context(self.prof), "bench_concurrency": bench, "bench_concurrency_basis": basis,
             **({"mtp_draft_tokens": S.MTP_K, "mtp_al": S.mtp_al(), "mtp_accept": S.MTP_ACCEPT,
+                "mtp": L64_MTP_TEXT, "mtp_verify_rows": S.MTP_K + 1}
+               if S.MTP_K and getattr(e, "l64_mtp_k", 0) else
+               {"mtp_draft_tokens": S.MTP_K, "mtp_al": S.mtp_al(), "mtp_accept": S.MTP_ACCEPT,
                 "mtp": "gpu-mtp plan 4 / c8-mtp plan 1: MTP k = mtp_draft_tokens with the checkpoint's MTP layer "
                        "(layers.45: eh_proj, enorm / hnorm, its DSA attention on its own caches, its MoE (layer 44's "
                        "placement tables), shared_head.norm; the main embedding and lm_head; hidden = the main model's "

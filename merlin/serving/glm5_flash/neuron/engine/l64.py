@@ -38,8 +38,24 @@ State handoff: a request is prefilled on its half's TP8 x DP4 layout; at its fir
 state (TP8 -> TP32 heads) and DSA caches into the latency pools, one all_reduce per tensor over the launch in which
 every element has one nonzero source (exact).
 
-Ported from glm5-trn2 00974375 (`glmflash/neuron/engine/l64.py`; the served C1 at 5f413543, C2 / C4 at 791dd779)
-without the MTP verify / draft paths and the bench arms.
+MTP (C1, `L64Decode(mtp_k=k)`; engine/l64_spec.py drives it): speculative decode with the checkpoint's MTP layer
+(layers.45, `shard_mtp`). An iteration of the one request at committed length p (y = token p - 1, drafts d1..dk):
+  verify  ONE launch (`r_vstep`) of the k + 1 rows y, d1..dk at positions p - 1 .. p + k - 1 of the request's slot: the
+          KDA layers run the chain kernel (`kda_hl2.chain_kernel`: row i continues from row i - 1's state; every
+          post-row state is a snapshot in one of the request's KSNAP = k + 2 KDA slots, so a rejection needs no
+          rollback); the DSA layers write every row's caches before any row reads them; the layer sums run inside the
+          mHC boundary kernels at N = k + 1 (the column-block-major all-reduce buffer: row-position independent); the
+          head gathers the shard ids with the values (one AG)
+  draft   ONE launch (`r_spec_draft`): the acceptance on device (a = the leading run of d_{i+1} == g_i, or the host's
+          synthetic target), the MTP layer over the verify's rows (row i: token d_{i+1} for i < a, else g_a; hidden =
+          the verify's final normed hidden) and k - 1 chained one-row steps from row a (token = the previous draft,
+          hidden = shared_head.norm(z)), and the next iteration's ids [g_a, d1'..dk'], positions and KDA slots.
+The MTP layer's caches over the prompt come from the prefill layout (`l64_spec.r_mtp_fill`, `r_handoff_mtp`: positions
+0 .. L - 2 and the hidden h_{L-2}); a request's first drafts are the MTP step at L - 2 plus k - 1 chained steps
+(`r_mtp_first`), so its first verify already has real drafts.
+
+Ported from glm5-trn2 00974375 (`glmflash/neuron/engine/l64.py`; the served C1 at 5f413543, C2 / C4 at 791dd779, the
+C1 MTP at 00974375: plan 13 and glm-8k1k-c1-mtp plans 2-3) without the bench arms and the unserved MTP variants.
 """
 
 from __future__ import annotations
@@ -56,7 +72,8 @@ from ..ops import mhc
 WORLD = 64
 TP = 32  # attention heads: 2 per rank
 D = 4096
-_W = {}  # "world": the launch's process group; "fake" (CPU tests): every rank's copy of a collective is this rank's
+_W = {}  # "world": the launch's process group; "fake" (CPU tests): every rank's copy of a collective is this rank's;
+#          "mtp": an MTP decoder (its R > 1 regions, the verify's, sum inside the mHC kernels); "rank": this rank
 _LAG = 8  # launches in flight per rank (12 overflowed the NRT execution queue of 63 in the device-chained loop)
 
 
@@ -114,8 +131,10 @@ def gather_on() -> bool:
 
 
 def _gather(R: int) -> bool:
-    """The layer sums run inside the mHC boundary kernels at 1 row; R > 1 keeps `_xsum`."""
-    return R == 1 and gather_on()
+    """The layer sums run inside the mHC boundary kernels at 1 row and in an MTP decoder's verify (its only R > 1 layer
+    regions: the kernels reduce the column-block-major buffer, `mhc_l64_nki.AR_BQ`); a multi-row decode keeps
+    `_xsum`."""
+    return (R == 1 or bool(_W.get("mtp"))) and gather_on()
 
 
 def _site_sum(part, n: int = WORLD, tpm=None):
@@ -182,12 +201,17 @@ def _ffn(streams, y, cf, w, mix, eps, fold=False, tpm=None):
     return _hc_post(yf, s2, cf2), None
 
 
-def _kda(streams, w, conv, ssm, slots, mix, eps, tpm=None, hcf=None):
+def _kda(streams, w, conv, ssm, slots, mix, eps, tpm=None, hcf=None, kslots=None):
+    """kslots (the MTP verify): (slot_in [1], slots_out [R]) int32: the R rows are consecutive tokens of one request;
+    the chain-mode kernel reads slot_in and stores row i's post-row state into slots_out[i]."""
     from ..ops import kda
-    from ..ops.kda_hl2 import ip_kernel
+    from ..ops.kda_hl2 import chain_args, chain_kernel, ip_kernel
 
     h, cf = hcf if hcf is not None else _hc_pre(streams, w["hc"]["attn"], w["hc"]["in_norm"], mix, eps)
-    parts, _yq, _yx = ip_kernel()[kda.DECODE_PROGS](*kda.decode_fused_args(h, w["attn"], conv, ssm, slots))
+    if kslots is not None:
+        parts, _yq, _yx = chain_kernel()[kda.DECODE_PROGS](*chain_args(h, w["attn"], conv, ssm, *kslots))
+    else:
+        parts, _yq, _yx = ip_kernel()[kda.DECODE_PROGS](*kda.decode_fused_args(h, w["attn"], conv, ssm, slots))
     return _site_sum(kda.sum_parts(parts), TP, tpm), cf  # CONTRACT (in place): nothing below reads conv / ssm
 
 
@@ -210,10 +234,10 @@ def _dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, Cb, mix, eps, tpm=N
 
 
 # ------------------------------------------------------------------------------------------- regions
-def r_block(pattern, streams, ws, pools, slots, start, n_valid, Cb, mix, eps, tpm=None):
+def r_block(pattern, streams, ws, pools, slots, start, n_valid, Cb, mix, eps, tpm=None, kslots=None):
     """Decode layers in order (pattern "K" / "D" per layer). Inside the region each layer's FFN hc_post is folded
     into the next layer's boundary kernel (bitwise the unfolded sequence). tpm (R > 1): this rank's [1] fp32 TP mask
-    -> the all_reduce sums."""
+    -> the all_reduce sums. kslots: the MTP verify's KDA chain slots (`_kda`)."""
     pend = None  # the previous layer's (FFN y, streams, coef), its hc_post done by this layer's boundary
     for i, (kind, w, p) in enumerate(zip(pattern, ws, pools)):
         hcf = None
@@ -223,7 +247,7 @@ def r_block(pattern, streams, ws, pools, slots, start, n_valid, Cb, mix, eps, tp
         if kind == "D":
             y, cf = _dsa(streams, w, *p, slots, start, n_valid, Cb, mix, eps, tpm, hcf=hcf)
         else:
-            y, cf = _kda(streams, w, *p, slots, mix, eps, tpm, hcf=hcf)
+            y, cf = _kda(streams, w, *p, slots, mix, eps, tpm, hcf=hcf, kslots=kslots)
         streams, pend = _ffn(streams, y, cf, w, mix, eps, fold=i + 1 < len(pattern), tpm=tpm)
     return streams
 
@@ -241,11 +265,21 @@ def r_embed_fb(prev_out, idx, w_head, hc: int):
     return r_embed(fed, w_head, hc), fed
 
 
-def r_head(streams, w_head):
-    """The vocab-parallel lm_head -> greedy ids [R] int32 (every shard's local (max, id), AG(world), combine)."""
-    lg = mhc.lm_head_logits(mhc.final_hidden(streams, w_head), w_head)
+def r_head(streams, w_head, one: bool = False):
+    """The vocab-parallel lm_head -> greedy ids [R] int32 (`_greedy`)."""
+    return _greedy(mhc.final_hidden(streams, w_head), w_head, one)
+
+
+def _greedy(hn, w_head, one: bool = False):
+    """The vocab-parallel lm_head on the normed hidden hn [R, D] -> greedy ids [R] int32 (every shard's local
+    (max, id), AG(world), combine). one (the MTP decoder's verify and MTP heads): the shard ids travel in the same
+    AG as the values (as fp32: exact, ids < 2^24), one collective instead of two; the same result."""
+    lg = mhc.lm_head_logits(hn, w_head)
     v, i = mhc.local_argmax(lg, w_head)
     R = v.shape[0]
+    if one:
+        g = _ag(torch.cat([v.view(1, R), i.view(1, R).to(torch.float32)], 0)).view(WORLD, 2, R)
+        return mhc.combine_argmax(g[:, 0], g[:, 1].to(torch.int32))
     return mhc.combine_argmax(_ag(v.view(1, R)), _ag(i.view(1, R)))
 
 
@@ -253,6 +287,165 @@ def r_step(ids, w_head, hc: int, pattern, ws, pools, slots, start, n_valid, Cb, 
     """One row: the whole decode step (embed, all layers, head) in one launch -> (ids, streams)."""
     s = r_block(pattern, r_embed(ids, w_head, hc), ws, pools, slots, start, n_valid, Cb, mix, eps)
     return r_head(s, w_head), s
+
+
+def r_vstep(ids, w_head, hc: int, pattern, ws, pools, slots, start, n_valid, Cb, mix, eps, kslots):
+    """The MTP verify: k + 1 rows of one request (embed, all layers with the KDA chain slots, the one-AG head) in one
+    launch -> (ids, streams)."""
+    s = r_block(pattern, r_embed(ids, w_head, hc), ws, pools, slots, start, n_valid, Cb, mix, eps, None, kslots)
+    return r_head(s, w_head, True), s
+
+
+# ------------------------------------------------------------------------------------------- the MTP layer
+def shard_mtp(ck, cfg, rank: int) -> dict:
+    """Rank `rank`'s MTP layer (checkpoint layers.{num_hidden_layers}: DeepSeek-V3 style, no mHC): eh_proj rows
+    [64 rank, 64 rank + 64) (output features; bf16), the norms, the DSA attention on TP32 shard rank % 32 (as the main
+    DSA layers) and the MoE as k-64 packed slices (as `shard_ffn64`). The head and the embedding are the main model's."""
+    from ..ops import dsa
+
+    L = cfg.num_hidden_layers
+    p = f"layers.{L}."
+    n = D // WORLD
+    eh = ck.raw(p + "eh_proj.weight").to(torch.bfloat16)  # [4096, 8192]: input = cat(enorm(emb), hnorm(h))
+    assert tuple(eh.shape) == (D, 2 * D), tuple(eh.shape)
+
+    def norm(name):
+        return ck.raw(p + name + ".weight").to(torch.bfloat16).contiguous()
+
+    return {"eh": eh[rank * n:(rank + 1) * n].contiguous(), "enorm": norm("enorm"), "hnorm": norm("hnorm"),
+            "in_norm": norm("input_layernorm"), "post_norm": norm("post_attention_layernorm"),
+            "head_norm": norm("shared_head.norm"), "attn": dsa.shard_dsa(ck, L, rank % TP, TP),
+            "ffn": shard_ffn64(ck, cfg, L, rank, moe=True)}
+
+
+def shard_mtp_prefill(ck, cfg, tp_rank: int, tp: int) -> dict:
+    """One prefill-layout rank's share of the MTP layer for the prompt's cache fill (`l64_spec.r_mtp_fill`): the whole
+    eh_proj [4096, 8192] bf16 (the rank projects its own sequence-parallel rows), the norms and the DSA layer's cached
+    projections (kv_a + norm, the indexer's key / compress gate + k_norm, the pool ape)."""
+    from ..ops import dsa
+
+    L = cfg.num_hidden_layers
+    p = f"layers.{L}."
+    eh = ck.raw(p + "eh_proj.weight").to(torch.bfloat16).contiguous()
+    assert tuple(eh.shape) == (D, 2 * D), tuple(eh.shape)
+
+    def norm(name):
+        return ck.raw(p + name + ".weight").to(torch.bfloat16).contiguous()
+
+    att = dsa.shard_dsa(ck, L, tp_rank, tp)
+    return {"eh": eh, "enorm": norm("enorm"), "hnorm": norm("hnorm"), "in_norm": norm("input_layernorm"),
+            "attn": {k: att[k] for k in ("kv_a", "kv_a_norm", "idx_kg", "idx_kn_w", "idx_kn_b", "idx_ape")}}
+
+
+def _msum(part, n: int):
+    """The MTP layer's cross-rank sum of the fp32 partial [R, D] over ranks 0..n-1: the in-kernel all-reduce
+    (`mhc_l64_nki.gsum`; R > 1: the column-block-major buffer), or in the CPU fake world AG + local."""
+    if not gather_on():
+        return _gsum(part, n)
+    from ..ops import mhc_l64_nki as ML
+
+    return ML.gsum(part, n)
+
+
+def _mtp_core(ids, h, w_head, wm, pools, slots, start, nv, Cb, eps):
+    """One MTP layer step of R rows: row r at position start[r] with token ids[r] (the token after the hidden's
+    position) and hidden h[r] -> (draft ids [R] int32, z [R, D] bf16).
+        x = eh_proj(cat(enorm(emb(ids)), hnorm(h))); y = x + attn(input_layernorm(x)); z = y + moe(post_norm(y))
+        draft = argmax lm_head(shared_head.norm(z))"""
+    from ..ops import dsa
+
+    R = ids.shape[0]
+    bf = torch.bfloat16
+    e = _msum(mhc.embed_partial(ids, w_head).float(), WORLD).to(bf)  # one nonzero shard per token: exact
+    xin = torch.cat([C.rms_norm(e, wm["enorm"], eps), C.rms_norm(h.to(bf), wm["hnorm"], eps)], -1)
+    xp = torch.nn.functional.linear(xin, wm["eh"])  # [R, 64]: this rank's output features
+    if gather_on():  # its 64 features in their columns of a zero [R, D], summed: exact (one nonzero per element)
+        lo = _W["rank"] * (D // WORLD)
+        x = _msum(torch.nn.functional.pad(xp.float(), (lo, D - D // WORLD - lo)), WORLD).to(bf)
+    else:  # (the CPU fake world: the gather of every rank's features)
+        x = _ag(xp).view(WORLD, R, -1).permute(1, 0, 2).reshape(R, D)
+    lat, ik, ig, pk = pools
+    a = dsa.dsa_forward(C.rms_norm(x, wm["in_norm"], eps).view(R, 1, D), wm["attn"], lat, ik, ig, slots, start, nv,
+                        Cb, pk=pk, decode_kernel=dsa_decode_kernel(R))
+    y = (x.float() + _msum(a.reshape(R, -1), TP)).to(bf)
+    z = (y.float() + _msum(_ffn_partial(C.rms_norm(y, wm["post_norm"], eps), wm["ffn"]), WORLD)).to(bf)
+    return _greedy(C.rms_norm(z, wm["head_norm"], eps), w_head, True), z
+
+
+def _chain_h(z, wm):
+    """The hidden of the next chained draft step: shared_head.norm(z) (glm5-trn2 plan 13: AL 3.34 vs 3.22 with raw z
+    at k 3, scripts/mtp_cpu_accept.py)."""
+    return C.rms_norm(z, wm["head_norm"], 1e-5)
+
+
+def r_spec_draft(vids, g, start, kout, kall, a_in, use_in, streams, w_head, wm, pools, mslots, mslot1, Cb: int,
+                 cmax: int, eps):
+    """The MTP decoder's acceptance + drafts, after a verify of ids vids [k + 1] at positions start [k + 1]
+    (= p - 1 .. p + k - 1) with greedy ids g [k + 1] and final streams `streams`, in ONE launch:
+      a      = use_in ? a_in : the leading run of vids[1 + i] == g[i] (real greedy acceptance) [1] int32
+      toks   = row i's next token: d_{i+1} for i < a, g_a for i >= a (the committed tokens are toks[:a + 1])
+      draft  = the MTP layer over the verify's rows (row i at start[i], token toks[i], hidden = the final normed
+               hidden) + k - 1 one-row steps at start[0] + a + i (i = 1 .. k - 1), the first from row a ->
+               acc = [g_a, d1' .. dk'] (the next verify's ids)
+      next   = start + a + 1, its n_valid (positions >= cmax: 0, never committed), the KDA slot after row a (kout[a])
+               and the request's other k + 1 KDA slots (kall [KSNAP] minus it, in kall's order)
+    -> (acc [k + 1], start_next [k + 1], nv_next [k + 1], kin_next [1], kout_next [k + 1], info [k + 2] = a, toks).
+    The two accept modes differ only in a's source (use_in 1: synthetic, a_in from the host's error diffusion); the
+    launches, shapes and every other input are the same."""
+    i32 = torch.int32
+    k = vids.shape[0] - 1
+    ar = torch.arange(k + 1, dtype=i32, device=vids.device)
+    m = (vids[1:] == g[:k]).to(torch.float32)
+    run, tot = torch.ones(1, dtype=torch.float32, device=vids.device), None
+    for i in range(k):  # the leading run of matches (k is static; no cumprod)
+        run = run * m[i:i + 1]
+        tot = run if tot is None else tot + run
+    a = torch.where(use_in > 0, a_in, tot.to(i32))
+    idx = torch.where(ar < a, ar, a + k)
+    toks = torch.cat([vids[1:], g]).index_select(0, idx.long())
+    al = a.long()
+    big = torch.full_like(start, cmax - 1)
+    out, z = _mtp_core(toks, mhc.final_hidden(streams, w_head), w_head, wm, pools, mslots,
+                       torch.minimum(start, big), (start < cmax).to(i32), Cb, eps)
+    acc = torch.cat([g.index_select(0, al), out.index_select(0, al)])
+    sel = al
+    for i in range(1, k):
+        pos = start[0:1] + a + i
+        out, z = _mtp_core(out.index_select(0, sel), _chain_h(z.index_select(0, sel), wm), w_head, wm, pools,
+                           mslot1, torch.minimum(pos, big[:1]), (pos < cmax).to(i32), Cb, eps)
+        acc = torch.cat([acc, out])
+        sel = torch.zeros(1, dtype=torch.long, device=vids.device)
+    start_next = start + a + 1
+    kin_next = kout.index_select(0, al)
+    ar2 = torch.arange(kall.shape[0], dtype=i32, device=vids.device)
+    j = ((kall == kin_next).to(i32) * ar2).sum()
+    kout_next = kall.index_select(0, (ar + (ar >= j).to(i32)).long())
+    return acc, start_next, (start_next < cmax).to(i32), kin_next, kout_next, torch.cat([a, toks]).to(i32)
+
+
+def r_mtp_first(y, hb, slot, w_head, wm, pools, mslot1, start0, k: int, Cb: int, cmax: int, eps):
+    """A request's first drafts, before its first verify: the MTP step at position start0 [1] (= L - 2, the last
+    prefilled position) with token y [1] (= prompt[L - 1], the first verify's row-0 token) and the hidden hb[slot]
+    (h_{L-2}, handed off from the prefill layout), then k - 1 chained one-row steps at start0 + i (as
+    `r_spec_draft`'s chain) -> acc [k + 1] = [y, d1 .. dk] (the first verify's ids)."""
+    i32 = torch.int32
+    big = torch.full_like(start0, cmax - 1)
+    h = hb.index_select(0, slot.long())  # [1, D] bf16
+    ids, acc = y, [y]
+    for i in range(k):
+        pos = start0 + i
+        out, z = _mtp_core(ids, h, w_head, wm, pools, mslot1, torch.minimum(pos, big), (pos < cmax).to(i32), Cb, eps)
+        acc.append(out)
+        ids, h = out, _chain_h(z, wm)
+    return torch.cat(acc)
+
+
+def r_mtp_reset(lat, ik, ig, pk, hb, slot):
+    """Zero one slot of the MTP layer's DSA caches and its handed-off hidden in-graph (scratch slot 0 before each
+    warm-up / self-test iteration: no state of an earlier one) -> a tiny output to wait on."""
+    for t in (lat, ik, ig, pk, hb):
+        t[slot.long()] = torch.zeros((1,) + tuple(t.shape[1:]), dtype=t.dtype, device=t.device)
+    return lat[slot.long()][0:1, 0, 0:1].float()
 
 
 # ------------------------------------------------------------------------------------------- state handoff
@@ -290,6 +483,17 @@ def r_handoff_dsa(lat_p, ik_p, ig_p, pk_p, slot_p, src, lat_l, ik_l, ig_l, pk_l,
         l_[slot_l] = _allsum(torch.where(src.view(1, 1, 1) > 0, v, z))
         outs.append(l_[slot_l][0:1, 0, 0:1].float())
     return outs[0]
+
+
+def r_handoff_mtp(lat_p, ik_p, ig_p, pk_p, hb_p, slot_p, src, ingrp, lat_l, ik_l, ig_l, pk_l, hb_l, slot_l):
+    """The request's MTP-layer caches (as `r_handoff_dsa`: replicated in the source group, one source rank) and its
+    hidden h_{L-2} (hb_p[slot_p]: nonzero on the one rank of the source group that owns the last prefilled row, zeros
+    on the group's other ranks; ingrp [1] 1.0 on the source group's ranks masks the other groups and the other half)
+    into this layout's slot_l. Exact: one nonzero contribution per element."""
+    out = r_handoff_dsa(lat_p, ik_p, ig_p, pk_p, slot_p, src, lat_l, ik_l, ig_l, pk_l, slot_l)
+    v = hb_p[slot_p]  # [1, D] bf16
+    hb_l[slot_l] = _allsum(torch.where(ingrp.view(1, 1) > 0, v, torch.zeros((), dtype=v.dtype, device=v.device)))
+    return out + hb_l[slot_l][0:1, 0:1].float()
 
 
 # ------------------------------------------------------------------------------------------- weights
@@ -348,26 +552,33 @@ def _tree_bytes(x) -> int:
 # ------------------------------------------------------------------------------------------- the decoder
 class L64Decode:
     """One rank of the 64-rank latency replica (decode only), owned by the rank's `Engine`. Every rank of the launch
-    calls the same methods in the same order."""
+    calls the same methods in the same order. mtp_k > 0 (C1): the MTP layer, KSNAP = mtp_k + 2 KDA slots per request
+    slot and the speculative iteration's regions (`verify`, `spec_draft`, `mtp_first`; engine/l64_spec.py)."""
 
     def __init__(self, rank: int, world: int, slots: int, cmax: int, layers=None, log=print,
-                 buckets=(2048, 4096, 8192, 9216), hc: dict | None = None, ck=None, cfg=None):
+                 buckets=(2048, 4096, 8192, 9216), hc: dict | None = None, ck=None, cfg=None, mtp_k: int = 0):
         import torch.distributed as dist
 
         from ...reference.config import TextConfig
         from ...reference.weights import Checkpoint
         from ..ops import dsa, kda
-        from ..ops.kda_hl2 import ip_kernel
+        from ..ops.kda_hl2 import chain_kernel, ip_kernel
 
         assert world == WORLD or _W.get("fake"), world
         self.rank, self.log, self.S, self.cmax, self.buckets = rank, log, slots, cmax, tuple(buckets)
+        self.k = int(mtp_k)
+        self.mtp = self.k > 0
+        self.ksnap = self.k + 2 if self.mtp else 1  # KDA slots per request slot (the input state + a snapshot per row)
         _W["world"] = dist.group.WORLD if dist.is_initialized() else None
+        _W["mtp"], _W["rank"] = self.mtp, rank
         self.cfg = cfg = cfg or TextConfig.from_model_dir()
         self.dev = rt.device(0)
         self.layers = list(range(cfg.num_hidden_layers)) if layers is None else list(layers)
         # every nki.jit kernel is built here, outside any traced region
         ip_kernel()
         dsa.decode_iso_kernel()
+        if self.mtp:
+            chain_kernel()
         if gather_on():
             from ..ops import mhc_l64_nki as ML
 
@@ -392,6 +603,8 @@ class L64Decode:
             self.w[L] = w
         self.w_head = C.to_device(mhc.shard_head(ck, rank, WORLD, cfg.vocab_size), self.dev)
         self.bytes["head"] = _tree_bytes(self.w_head)
+        self.w_mtp = C.to_device(shard_mtp(ck, cfg, rank), self.dev) if self.mtp else None
+        self.bytes["mtp"] = _tree_bytes(self.w_mtp)
         self.load_s = time.time() - t0
         self.pools = {}
         from .decode_blocks import segments
@@ -412,22 +625,29 @@ class L64Decode:
         self.nv = torch.tensor([1], dtype=torch.int32).to(self.dev)
         self.tpm = torch.tensor([1.0 if rank < TP else 0.0], dtype=torch.float32).to(self.dev)  # `_rsum`
         self.last_streams = None
+        self.pool_mtp = self.mtp_h = None
         log(f"L64 rank {rank}: weights in {self.load_s:.0f} s, device bytes {self.bytes}")
 
     def alloc_pools(self) -> int:
-        """The latency pools (S slots per layer; a fresh slot is zero) -> their bytes."""
+        """The latency pools (S slots per layer, S x KSNAP KDA slots with MTP; a fresh slot is zero) -> their bytes.
+        With MTP also the MTP layer's DSA caches and per request slot its handed-off hidden h_{L-2}."""
         from ..ops import dsa
 
         cfg = self.cfg
+        SK = self.S * self.ksnap
         for L in self.layers:
             if cfg.is_dsa(L):
                 c = dsa.new_cache(self.S, self.cmax, self.dev, pooled=True)
                 self.pools[L] = (c["lat"], c["ik"], c["ig"], c["pk"])
             else:
                 Hl, d = cfg.kda_heads // TP, cfg.kda_head_dim
-                self.pools[L] = (torch.zeros(self.S, cfg.kda_conv - 1, 3 * Hl * d, dtype=torch.bfloat16, device=self.dev),
-                                 torch.zeros(self.S, Hl, d, d, dtype=torch.float32, device=self.dev))
-        self.bytes["pools"] = _tree_bytes(self.pools)
+                self.pools[L] = (torch.zeros(SK, cfg.kda_conv - 1, 3 * Hl * d, dtype=torch.bfloat16, device=self.dev),
+                                 torch.zeros(SK, Hl, d, d, dtype=torch.float32, device=self.dev))
+        if self.mtp:
+            c = dsa.new_cache(self.S, self.cmax, self.dev, pooled=True)
+            self.pool_mtp = (c["lat"], c["ik"], c["ig"], c["pk"])
+            self.mtp_h = torch.zeros(self.S, D, dtype=torch.bfloat16, device=self.dev)
+        self.bytes["pools"] = _tree_bytes(self.pools) + _tree_bytes(self.pool_mtp) + _tree_bytes(self.mtp_h)
         return self.bytes["pools"]
 
     def _f(self, name, fn):
@@ -443,9 +663,14 @@ class L64Decode:
     def bucket(self, pos: int) -> int:
         return next(b for b in self.buckets if pos + 1 <= b)
 
+    def kslot(self, s: int, j: int) -> int:
+        """KDA slot j (0..KSNAP-1) of request slot s: j 0 = s itself (the handoff's), else S + (KSNAP - 1) s + j - 1."""
+        assert 0 <= s < self.S and 0 <= j < self.ksnap, (s, j)
+        return s if j == 0 else self.S + (self.ksnap - 1) * s + j - 1
+
     def slot(self, s: int):
         if s not in self._slots:
-            assert 0 <= s < self.S, (s, self.S)
+            assert 0 <= s < self.S * self.ksnap, (s, self.S)
             self._slots[s] = torch.tensor([s], dtype=torch.int32).to(self.dev)
         return self._slots[s]
 
@@ -467,8 +692,9 @@ class L64Decode:
             if 0 <= r < 8:
                 own8[r] = 1.0
             src = torch.tensor([1.0 if r == 0 else 0.0])
-            self._flags[key] = (own8.to(self.dev), src.to(self.dev))
-        own8, src = self._flags[key]
+            ingrp = torch.tensor([1.0 if 0 <= r < 8 else 0.0])  # this rank is in the source group (`handoff_mtp`)
+            self._flags[key] = (own8.to(self.dev), src.to(self.dev), ingrp.to(self.dev))
+        own8, src, _ = self._flags[key]
         sp, sl = self.slot(slot_p), self.slot(slot_l)
         out = None
         for L in self.layers:
@@ -478,6 +704,64 @@ class L64Decode:
                 out = self._f("handoff_kda", r_handoff_kda)(*eng_pools[L], sp, own8, *self.pools[L], sl, self.h_t,
                                                             self.h_heads, self.h_conv)
             self._push(out, pend)
+        return out
+
+    # ------------------------------------------------------------------ MTP (engine/l64_spec.py drives these)
+    def handoff_mtp(self, pool_p, hb_p, grank0: int, group: int, slot_p: int, slot_l: int, pend: deque):
+        """Copy the request's MTP-layer caches and its hidden h_{L-2} from the prefill layout (pool_p = (lat, ik, ig,
+        pk), hb_p [S, D]: `l64_spec.r_mtp_fill`'s) into this layout's slot_l (after `handoff`, which builds the
+        source flags)."""
+        _, src, ingrp = self._flags[(grank0, group)]
+        out = self._f("handoff_mtp", r_handoff_mtp)(*pool_p, hb_p, self.slot(slot_p), src, ingrp, *self.pool_mtp,
+                                                    self.mtp_h, self.slot(slot_l))
+        self._push(out, pend)
+        return out
+
+    def mtp_reset(self, slot: int, pend: deque):
+        """Zero request slot `slot`'s MTP caches and hidden (scratch slot 0 before a warm-up / self-test iteration)."""
+        out = self._f("mtp_reset", r_mtp_reset)(*self.pool_mtp, self.mtp_h, self.slot(slot))
+        self._push(out, pend)
+        return out
+
+    def mtp_first(self, y, slot: int, p: int, Cb: int, pend: deque, keep: list):
+        """`r_mtp_first` of the request on `slot` at committed length p (y [1] device int32 = the token at p - 1; the
+        MTP step at p - 2 from mtp_h[slot]) -> acc [k + 1] = [y, d1 .. dk] (device)."""
+        start0 = torch.tensor([p - 2], dtype=torch.int32).to(self.dev)
+        mslot1 = self._staged(("mslots", 1), (slot,))
+        keep += [y, start0, mslot1]
+        out = self._f("mtp_first", r_mtp_first)(y, self.mtp_h, self.slot(slot), self.w_head, self.w_mtp,
+                                                 self.pool_mtp, mslot1, start0, self.k, Cb, self.cmax,
+                                                 self.cfg.rms_norm_eps)
+        self._push(out, pend)
+        return out
+
+    def verify(self, vids, slot: int, start, nv, Cb: int, kin, kout, pend: deque, keep: list):
+        """The verify of the request on `slot`: ONE launch (`r_vstep`) of its k + 1 rows vids [k + 1] (device) at
+        positions start (device [k + 1]; n_valid nv: 0 past the cache) in context bucket Cb (a bound on the rows'
+        positions), the KDA layers chained from KDA slot kin [1] with row i's state into kout[i] -> greedy ids [k + 1]
+        (device); the final streams in `last_streams`."""
+        B = vids.shape[0]
+        slots = self._staged("vslots", (slot,) * B)
+        keep += [slots, start, nv, kin, kout]
+        pat, Ls = self.seg1
+        out, self.last_streams = self._f("vstep_" + pat, r_vstep)(vids, self.w_head, self.cfg.hc_mult, pat,
+                                                                  [self.w[L] for L in Ls], [self.pools[L] for L in Ls],
+                                                                  slots, start, nv, Cb, "bf16",
+                                                                  self.cfg.rms_norm_eps, (kin, kout))
+        self._push(out, pend)
+        return out
+
+    def spec_draft(self, vids, g, start, kout, kall, a_in, use_in, slot: int, Cb: int, pend: deque, keep: list):
+        """`r_spec_draft` after the verify just launched (its streams: `last_streams`) -> (acc, start_next, nv_next,
+        kin_next, kout_next, info) (device)."""
+        k = vids.shape[0] - 1
+        mslots = self._staged(("mslots", k + 1), (slot,) * (k + 1))
+        mslot1 = self._staged(("mslots", 1), (slot,))
+        keep += [mslots, mslot1, a_in, use_in, kall]
+        out = self._f("spec_draft", r_spec_draft)(vids, g, start, kout, kall, a_in, use_in, self.last_streams,
+                                                   self.w_head, self.w_mtp, self.pool_mtp, mslots, mslot1, Cb,
+                                                   self.cmax, self.cfg.rms_norm_eps)
+        self._push(out[5], pend)
         return out
 
     def launch_rows(self, ids, rows, pend: deque, keep: list | None = None, fb=None):

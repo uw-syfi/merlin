@@ -202,6 +202,10 @@ class SchedStats:
     spec_drafted_tokens: int = 0
     spec_accept_hist: list = field(default_factory=lambda: [0, 0])
     spec_iterations: int = 0
+    # the latency layout's speculative iterations (a decode row's token LIST, `apply_tokens`): the same counters (a
+    # list = one verify step of l64_mtp_k drafts, committed = its tokens appended), plus the tokens of lists cut by EOS
+    # / max_tokens (the worker debits them from the synthetic acceptance's error diffusion)
+    spec_truncated_tokens: int = 0
     # glm-agentx-c22 plan 5 (prefill coalescing): prefill steps by active DP groups (index = groups - 1), the chunk rows
     # they carried (prefilled tokens) against the shape's rows (T x dp), steps whose longest chunk <= TAIL_ROWS, and
     # decode / spec iterations applied while the hold kept a pending chunk back
@@ -303,6 +307,8 @@ class ReplicaScheduler:
             assert self.k >= 1 and spec.get("k", self.k) == self.k and spec["mode"] in ("real", "synthetic"), (spec, ecfg)
             self.syn = SynAccept(spec["al"], self.k) if spec["mode"] == "synthetic" else None
             self.stats.spec_accept_hist = [0] * (self.k + 1)
+        elif getattr(ecfg, "l64_mtp_k", 0):  # the latency layout's own speculative loop (token lists, `_emit_list`)
+            self.stats.spec_accept_hist = [0] * (ecfg.l64_mtp_k + 1)
 
     def reset_spec_accounting(self) -> None:
         """Start the synthetic error diffusion afresh (the worker calls it when serving starts)."""
@@ -865,6 +871,9 @@ class ReplicaScheduler:
                         continue
                     if s.n_out == 0:
                         first += 1
+                    if isinstance(tok, list):  # the latency layout's speculative iteration: its committed tokens
+                        out += self._emit_list(s, tok)
+                        continue
                     out.append(self._emit(s, tok))
             if first:
                 st.first_tokens_decode += first
@@ -873,6 +882,26 @@ class ReplicaScheduler:
             self._count_held(plan)
         self._count_deferral()  # plan 3 (a prefill step that ends the last pending prompt ends the spell too)
         self._admit()
+        return out
+
+    def _emit_list(self, s: Seq, toks: list) -> list:
+        """One speculative iteration's committed tokens of a decode row (engine/l64_spec.py), emitted in order until
+        the request ends (EOS / max_tokens: the rest are dropped); the next decode row feeds the last emitted token at
+        the next position, as for one token."""
+        out = []
+        for t in toks:
+            out.append(self._emit(s, int(t)))
+            if s.done:
+                break
+        st = self.stats
+        st.spec_verify_steps += 1
+        st.spec_committed_tokens += len(out)
+        st.spec_drafted_tokens += int(getattr(self.e, "l64_mtp_k", 0) or 0)
+        st.spec_truncated_tokens += len(toks) - len(out)
+        a = len(toks) - 1
+        if a >= len(st.spec_accept_hist):
+            st.spec_accept_hist += [0] * (a + 1 - len(st.spec_accept_hist))
+        st.spec_accept_hist[a] += 1
         return out
 
     def _emit(self, s: Seq, tok: int):

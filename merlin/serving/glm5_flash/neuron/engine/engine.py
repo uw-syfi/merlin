@@ -668,9 +668,12 @@ class StepHandle:
 
 class Engine:
     halves, half, l64 = 1, 0, None  # the latency layout (decode_layout "l64"): prefill halves, this rank's, its decode
+    l64spec, mtp_pre = None, None  # the latency layout's speculative loop and MTP prompt fill (engine/l64_spec.py)
 
     def __init__(self, ecfg: EngineConfig, rank: int, world: int, device=None, log=print, model_dir=None,
-                 defer_pools: bool = False):
+                 defer_pools: bool = False, spec: dict | None = None):
+        """spec (the latency layout with `l64_mtp_k`): the accept protocol {"mode": "real" | "synthetic", "al"}
+        (None: real acceptance)."""
         from ..ops import dsa, kda, moe
         from ...reference.config import TextConfig
         from ...reference.weights import Checkpoint
@@ -722,7 +725,7 @@ class Engine:
                              + _tree_bytes(self.w_head_q))
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
         if ecfg.decode_layout == "l64":
-            self._attach_l64(ck)
+            self._attach_l64(ck, spec)
         elif ecfg.decode_layout != "dp":
             raise ValueError(f"decode_layout {ecfg.decode_layout!r}: 'dp' or 'l64'")
         self.pool_bytes = None
@@ -748,6 +751,11 @@ class Engine:
                                                          list(self.mpools), self.sconv, self.sssm))
         if self.l64 is not None:
             self.pool_bytes += self.l64.alloc_pools()
+        if self.mtp_pre is not None:
+            from . import l64_spec
+
+            l64_spec.alloc_prefill_pools(self, self.mtp_pre)
+            self.pool_bytes += _tree_bytes(list(self.mtp_pre["pools"])) + _tree_bytes(self.mtp_pre["hb"])
 
     def _alloc_pools(self):
         from ..ops import dsa
@@ -986,8 +994,13 @@ class Engine:
 
     def collect(self, h: StepHandle) -> list:
         """Read a launched step's ids back. Prefill: per group the greedy token after its chunk (None = idle group);
-        decode: per group the greedy next token of each of its rows."""
+        decode: per group the greedy next token of each of its rows (the latency layout's speculative iteration: ONE
+        list, its committed tokens, for its row)."""
         if self.l64 is not None:
+            if h.kind == "decode" and isinstance(h.keep, tuple) and h.keep[0] == "l64spec":
+                toks = list(h.keep[1])  # host values, equal on every rank
+                h.keep = None
+                return [[toks] if n else [] for n in h.groups]
             if h.kind == "decode":
                 toks = h.out.cpu().tolist()  # every rank holds the same ids (the latency head's combine), group order
                 h.keep = None
@@ -1048,21 +1061,27 @@ class Engine:
             from . import spec
 
             spec.mtp_fill(self, streams, mine, T, Cb, meta, pend)
+        if self.mtp_pre is not None:  # the latency layout's MTP layer caches over the chunk (engine/l64_spec.py)
+            from . import l64_spec
+
+            l64_spec.mtp_fill(self, streams, mine, T, Cb, meta, pend)
         out = self._launch_head(streams, rows, pend)
         return StepHandle("prefill", out, 1, (ids, meta, rows, pend), ("prefill", T, Cb), groups, streams)
 
     # ------------------------------------------------------------------ the latency layout (decode_layout "l64")
-    def _attach_l64(self, ck) -> None:
+    def _attach_l64(self, ck, spec: dict | None = None) -> None:
         """The 64-rank latency decode over every rank of the launch (engine/l64.py): this engine is prefill half
         `half` of `halves` (`world` ranks each); every rank of the launch builds its latency shard (the mHC weights
-        shared with this engine's). Its pools come with `alloc_pools`."""
+        shared with this engine's). Its pools come with `alloc_pools`. With `l64_mtp_k` (1 row): the speculative loop
+        (engine/l64_spec.py) and this half's share of the MTP layer for the prompt fill."""
         import torch.distributed as dist
 
         from .l64 import L64Decode
 
         e = self.ecfg
-        assert e.mtp_k == 0 and not e.arena_tokens and not e.kda_snaps, "the latency layout serves plain decode"
+        assert e.mtp_k == 0 and not e.arena_tokens and not e.kda_snaps, "the latency layout runs its own MTP only"
         assert len(e.decode_buckets) == 1, ("the latency layout's one row bucket", e.decode_buckets)
+        assert not e.l64_mtp_k or e.l64_rows == 1, ("the latency layout's MTP verifies one request", e.l64_rows)
         self.grank = dist.get_rank()
         self.halves = dist.get_world_size() // self.world  # the launch's prefill halves
         assert self.halves == e.halves and self.halves * self.world == dist.get_world_size(), \
@@ -1070,9 +1089,17 @@ class Engine:
         self.half = self.grank // self.world
         self.l64 = L64Decode(self.grank, dist.get_world_size(), slots=self._l64_slots(), cmax=e.cmax,
                              layers=self.layers, log=self.log, buckets=tuple(e.context_buckets),
-                             hc={L: self.w[L]["hc"] for L in self.layers}, ck=ck)
+                             hc={L: self.w[L]["hc"] for L in self.layers}, ck=ck, mtp_k=e.l64_mtp_k)
         self.weight_bytes += sum(v for k, v in self.l64.bytes.items() if k != "pools")
         self._l64_dirty: set = set()  # (group, slot) prefilled since its last handoff to the latency layout
+        self._spec_new: set = set()  # latency slots handed off since their last speculative iteration
+        if e.l64_mtp_k:
+            from . import l64_spec
+
+            sp = spec or {}
+            self.l64spec = l64_spec.SpecDriver(self.l64, accept=sp.get("mode", "real"), al=sp.get("al"))
+            self.mtp_pre = l64_spec.load_prefill(self, ck)
+            self.weight_bytes += _tree_bytes(self.mtp_pre["w"])
         self.log(f"latency decode attached: device bytes {self.l64.bytes}; engine weights {self.weight_bytes / 1e9:.2f} GB")
 
     def _collect_prefill_split(self, h: StepHandle) -> list:
@@ -1134,6 +1161,13 @@ class Engine:
                          else (self.conv[L], self.ssm[L]) for L in self.layers}
                 half, pg = g % self.halves, g // self.halves  # the prefill half and its DP group holding the state
                 self.l64.handoff(pools, half * self.world, pg, row.slot, self.l64_slot(g, row.slot), pend)
+                if self.mtp_pre is not None:  # the MTP layer's prompt caches and h_{L-2}
+                    self.l64.handoff_mtp(self.mtp_pre["pools"], self.mtp_pre["hb"], half * self.world, pg, row.slot,
+                                         self.l64_slot(g, row.slot), pend)
+                if self.l64spec is not None:
+                    self._spec_new.add(self.l64_slot(g, row.slot))
+        if self.l64spec is not None:  # one speculative iteration of the row's request
+            return self._l64_spec_launch(batches, rows, B, Cb, pend)
         lrows = [(self.l64_slot(g, r.slot), r.pos) for g, r in rows]
         keep: list = []
         fb = None
@@ -1152,6 +1186,23 @@ class Engine:
         out_ids, ids = self.l64.launch_rows(ids, lrows, pend, keep=keep, fb=fb)
         return StepHandle("decode", out_ids, R, ("l64", ids, pend, keep, fb), ("decode", B, Cb),
                           [len(b) for b in batches], self.l64.last_streams)
+
+    def _l64_spec_launch(self, batches, rows, B: int, Cb: int, pend: deque) -> StepHandle:
+        """One speculative iteration of the row's request (`l64_spec.SpecDriver.step`: the next iteration launched,
+        this one's committed tokens read back). A request starts its speculative state at its first decode step after
+        the handoff (KDA slot j 0, the handed-off MTP caches); scratch slot 0 (warm-up, self-tests) restarts with zeroed
+        MTP caches every step and runs the same launches. -> a handle whose `collect` returns the committed ids as ONE
+        list for the row (the scheduler emits them in order)."""
+        assert len(rows) == 1, len(rows)
+        g, row = rows[0]
+        ls = self.l64_slot(g, row.slot)
+        p = row.pos + 1
+        if ls in self._spec_new or ls == 0:
+            self._spec_new.discard(ls)
+            self.l64spec.start(ls, p, pend, reset_mtp=ls == 0)
+        toks = self.l64spec.step(ls, p, int(row.token), pend)
+        return StepHandle("decode", None, 1, ("l64spec", toks), ("decode", B, Cb), [len(b) for b in batches],
+                          self.l64.last_streams)
 
     def decode_meta(self, rows, B: int, Cb: int) -> dict:
         """A plain decode step's region inputs for this group's rows (padded to B: slot 0, position 0, n_valid 0; with

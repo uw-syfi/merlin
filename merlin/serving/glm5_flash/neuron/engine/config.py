@@ -92,6 +92,10 @@ class EngineConfig:
     # `pgroups` = dp x halves (half, group) pairs, interleaved: scheduler group v is group v // halves of half
     # v % halves, so the least-loaded placement alternates halves and each half prefills its own requests' chunks.
     decode_layout: str = "dp"
+    # The latency layout's speculative decode (engine/l64_spec.py; 1 row only, C1): MTP draft tokens per verify (0 =
+    # plain decode). The latency decoder loads the MTP layer and k + 2 KDA slots per request slot; the prefill halves
+    # fill the MTP layer's caches over every prompt. Independent of `mtp_k` (the "dp" layout's verify buckets).
+    l64_mtp_k: int = 0
 
     @property
     def head_world_on(self) -> bool:

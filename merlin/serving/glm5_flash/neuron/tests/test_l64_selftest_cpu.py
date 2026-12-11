@@ -242,3 +242,54 @@ def test_broken_dsa_is_caught(env, monkeypatch, fault):
     with pytest.raises(selftest.SelfTestExit) as ex:
         _run(cases)
     assert ex.value.code == selftest.exit_code("l64_dsa", "fail") == 111
+
+
+# ------------------------------------------------------------------------------------------- MTP (C1): mtp_kda, N 4
+def _mtp_cases(env, monkeypatch, log, **kw):
+    monkeypatch.setattr(env.eng.l64, "mtp", True)
+    monkeypatch.setattr(env.eng.l64, "k", 3)
+    return selftest.l64_cases(env.eng, log, compile_fn=kw.get("compile_fn", IDENT), ck=env.ck)
+
+
+def test_mtp_kda_case(env, monkeypatch):
+    """mtp_kda (an MTP decoder: the case list ends with the verify's chain at k + 1 = 4 rows): the chain vs 4 sequential
+    1-row in-place calls. The simulator's numpy matmuls depend on the moving width (the NON-chain kernel at B 4 vs B 1
+    differs by ~1e-7 rel too), so here: every row within 1e-6 rel and the input slot kept; the device checks bitwise."""
+    logs = []
+    cases = _mtp_cases(env, monkeypatch, logs.append)
+    assert cases[-1].name == "mtp_kda_chain_b4" and cases[-1].test == "mtp_kda"
+    val = cases[-1].fn()
+    line = next(ln for ln in logs if ln.startswith("mtp_kda B 4:"))
+    rel = float(line.split("max partial rel ")[1].split(",")[0])
+    assert rel <= 1e-6 and line.endswith("input slot kept True") and val <= 4, line
+
+
+@pytest.mark.parametrize("fault", ["snapshots_swapped", "input_slot_written"])
+def test_broken_mtp_kda_is_caught(env, monkeypatch, fault):
+    """A chain that stores rows 0 / 1's snapshots in each other's slots, or writes its input slot, FAILs (114)."""
+    real = selftest._l64_kda_chain_region
+
+    def broken(x, w, conv, ssm, slot_in, slots_out):
+        if fault == "snapshots_swapped":
+            return real(x, w, conv, ssm, slot_in, slots_out[[1, 0, 2, 3]])
+        return real(x, w, conv, ssm, slot_in, torch.cat([slot_in, slots_out[1:]]))
+
+    monkeypatch.setattr(selftest, "_l64_kda_chain_region", broken)
+    logs = []
+    case = _mtp_cases(env, monkeypatch, logs.append)[-1]
+    assert case.fn() >= 2, logs[-1]
+    with pytest.raises(selftest.SelfTestExit) as ex:
+        _run([case])
+    assert ex.value.code == selftest.exit_code("mtp_kda", "fail") == 114
+
+
+def test_mhc_cases_at_the_verify_rows(env, world1):
+    """l64_mhc with MTP: the gather kernels at N 1 and at the verify's N = k + 1 = 4 rows (the column-block-major
+    all-reduce buffer, the spread Sinkhorn) pass the same checks."""
+    hcd = env.eng.l64.w[selftest.LAYER]["hc"]
+    logs = []
+    cases = selftest.l64_mhc_cases(hcd, logs.append, compile_fn=IDENT, w_cpu=hcd, dev=torch.device("cpu"), ns=(1, 4))
+    assert [c.name for c in cases] == ["l64_mhc_n1_attn", "l64_mhc_n1_ffn", "l64_mhc_n4_attn", "l64_mhc_n4_ffn"]
+    recs, _ = _run(cases[2:])
+    assert all(r["ok"] for r in recs) and max(r["rel_err"] for r in recs) <= 1e-2, recs
+    assert sum("N 4" in ln and "streams bitwise True" in ln for ln in logs) == 2, logs

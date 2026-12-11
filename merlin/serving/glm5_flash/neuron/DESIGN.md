@@ -65,7 +65,13 @@ device code.
   mHC boundary kernels (`ops/mhc_l64_nki.py`); R > 1 rows: one fp32 all_reduce per site in a column-block-major
   layout, the row-position-independent DSA kernel and the torch router, so a row's outputs do not depend on its
   position or batch mates. At a request's first decode step its KDA state and DSA caches move from its prefill
-  half's pools into the latency pools (`L64Decode.handoff`, exact). No MTP on this layout. The prefill halves never
+  half's pools into the latency pools (`L64Decode.handoff`, exact). MTP (C1, `EngineConfig.l64_mtp_k` = 3,
+  `engine/l64_spec.py`): each step is two launches, the verify (`r_vstep`: the k + 1 rows of the request, the KDA
+  chain kernel from the request's input KDA slot with a snapshot per row, k + 2 KDA slots per request) and the draft
+  (`r_spec_draft`: the acceptance on device, the MTP layer over the verify rows, k - 1 chained one-row steps on
+  shared_head.norm(z), the next ids / positions / KDA slots), one iteration in flight and the host reading the
+  acceptance one step late. The prefill halves fill the MTP layer's caches over the prompt (`r_mtp_fill`) and hand
+  them off with the last hidden (`r_handoff_mtp`). C2 / C4 run without MTP. The prefill halves never
   decode, so they load no decode-only weights (`EngineConfig.dp_decode`: no MoE decode copy slots): a rank holds
   20.91 GB of weights (14.72 GB prefill layout + 6.19 GB latency shards) of its 24 GiB LNC2 HBM.
 

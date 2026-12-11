@@ -117,12 +117,14 @@ class Profile:
     slots: int = SLOTS
     # "l64" (C1 / C2 / C4): one replica of all 64 ranks whose Engines are two 32-rank prefill halves of the layout above,
     # each prefilling its own requests, and whose decode runs on the 64-rank latency layout (neuron/engine/l64.py): the
-    # N = concurrency requests of a wave in one N-row step, no MTP (`l64_layout`); "dp": decode on the prefill layout
+    # N = concurrency requests of a wave in one N-row step (`l64_layout`; C1: MTP k = mtp_k on that layout,
+    # neuron/engine/l64_spec.py); "dp": decode on the prefill layout
     decode_layout: str = "dp"
     # c64-mtp plan 1: the MTP verify row buckets per DP group (k + 1 rows per request; used when MTP_K): R1 / C128
     # serve 16 requests per group at k = 1 (32 rows: the gpu-mtp C 128 service), C64 8 (16 rows: routed MoE M 64, the
     # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 1 (the
-    # 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2). C1 .. C4 serve no MTP (decode_layout "l64").
+    # 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2). Unused by the "l64" profiles (C1's verify: k + 1 rows of its one
+    # request).
     spec_rows: tuple[int, ...] = (16,)
     # c16-mtp-r1 plan 2: the profile's MTP draft length when GLM_MTP is unset (frontend.main sets it for the ranks)
     mtp_k: int = 1
@@ -184,11 +186,16 @@ class Profile:
         return full if self.concurrency is None else min(full, -(-self.concurrency // self.replicas))
 
 
+# The latency layout's MTP draft length (C1; neuron/engine/l64_spec.py): k = 3, the KDA chain of 4 verify rows and
+# KSNAP = 5 KDA slots per request slot (glm5-trn2 plan 13: AL 3.34 at k 3 vs 1.86 at k 1 on the real-acceptance probe).
+L64_MTP_K = 3
+
 PROFILES = {
     "R1": Profile("R1", None, DECODE_BUCKETS, None, spec_rows=(16, 32)),
-    # the latency decode layout (glm5-trn2 47f5cc73 / 4940ef4c / d62692f2 / 791dd779), as served there: chunk 4096, no
-    # MTP; C1 3 request slots per group (5f413543), C2 / C4 one per group (the c8 line)
-    "C1": Profile("C1", 1, (8,), 1, replicas=1, world=64, slots=3, mtp_k=0, chunk=4096, decode_layout="l64"),
+    # the latency decode layout (glm5-trn2 47f5cc73 / 4940ef4c / d62692f2 / 791dd779), as served there: chunk 4096; C1
+    # 3 request slots per group (5f413543) and MTP k = 3 on the latency layout (glm5-trn2 00974375, task
+    # glm-8k1k-c1-mtp: AL 3.00), C2 / C4 one per group (the c8 line), no MTP
+    "C1": Profile("C1", 1, (8,), 1, replicas=1, world=64, slots=3, mtp_k=L64_MTP_K, chunk=4096, decode_layout="l64"),
     "C2": Profile("C2", 2, (8,), 1, replicas=1, world=64, slots=2, mtp_k=0, chunk=4096, decode_layout="l64"),
     "C4": Profile("C4", 4, (8,), 1, replicas=1, world=64, slots=2, mtp_k=0, chunk=4096, decode_layout="l64"),
     # c8-mtp-r1 plan 2 / c16-mtp-r1 plan 2: MTP k = 3 (AL 3.00) in the 8-row verify bucket: 1 (C8) / 2 (C16) requests x
@@ -457,6 +464,18 @@ def topology(prof: Profile | None = None) -> tuple[int, int]:
     return prof.world, prof.tp
 
 
+def l64_mtp_k(prof: Profile | None = None) -> int:
+    """An "l64" profile's MTP draft tokens on the latency layout: GLM_MTP, else the profile's mtp_k (the rank processes
+    inherit GLM_MTP from `apply_profile_mtp`); 0 or L64_MTP_K, and 0 unless the profile decodes one row (C1)."""
+    prof = prof or profile()
+    k = int(os.environ.get("GLM_MTP", "") or prof.mtp_k)
+    rows = l64_layout(prof)["l64_rows"]
+    if k not in (0, L64_MTP_K) or (k and rows != 1):
+        raise ValueError(f"profile {prof.name} (decode_layout l64, {rows} row(s)) serves MTP k "
+                         f"{'0 or ' + str(L64_MTP_K) if rows == 1 else '0'}: GLM_MTP={k}")
+    return k
+
+
 def l64_layout(prof: Profile | None = None) -> dict | None:
     """An "l64" profile's derived layout (None for "dp"): engine_world = world / 2 (the Engines' prefill halves),
     l64_rows = the latency decode's row bucket = max_active = the admitted requests at a time = concurrency."""
@@ -553,12 +572,10 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
     l64 = {}
     if lay is not None and stub_enabled():  # the CPU stub runs an "l64" profile on its own "dp" layout
         l64 = dict(slots=SLOTS)
-    elif lay is not None:  # no MTP: an explicit GLM_MTP is refused (unset: k 0, whatever this process's MTP_K)
-        if os.environ.get("GLM_MTP", "") not in ("", "0"):
-            raise ValueError(f"profile {prof.name} (decode_layout l64) serves without MTP: "
-                             f"GLM_MTP={os.environ['GLM_MTP']}")
+    elif lay is not None:  # its own MTP (`l64_mtp_k`), never the "dp" verify buckets (mtp_k 0)
         w = lay["engine_world"]
-        l64 = dict(decode_layout="l64", l64_rows=lay["l64_rows"], halves=prof.world // w, mtp_k=0)
+        l64 = dict(decode_layout="l64", l64_rows=lay["l64_rows"], halves=prof.world // w, mtp_k=0,
+                   l64_mtp_k=l64_mtp_k(prof))
     return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=l64.pop("slots", prof.slots), cmax=prof.cmax,
                         prefill_buckets=((prof.huge_chunk,) if prof.huge_chunk else ())
                         + ((prof.long_chunk,) if prof.long_chunk else ()) + (prof.chunk,),

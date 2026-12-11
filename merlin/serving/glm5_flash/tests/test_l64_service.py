@@ -39,20 +39,26 @@ def test_layout_derivation():
             S.l64_layout(dataclasses.replace(S.PROFILES["C1"], **bad))
 
 
-@pytest.mark.parametrize("name,rows,slots", [("C1", 1, 3), ("C2", 2, 2), ("C4", 4, 2)])
-def test_engine_config(monkeypatch, name, rows, slots):
+@pytest.mark.parametrize("name,rows,slots,k", [("C1", 1, 3, 3), ("C2", 2, 2, 0), ("C4", 4, 2, 0)])
+def test_engine_config(monkeypatch, name, rows, slots, k):
+    """The latency layout runs its own MTP (`l64_mtp_k`: C1 k 3 by default, never the "dp" verify's mtp_k); GLM_MTP
+    may switch C1's off (0) and is refused for any other k, and for C2 / C4 for any k but 0."""
     monkeypatch.delenv("GLM_MTP", raising=False)
     monkeypatch.setattr(S, "MTP_K", 1)  # (the module default without apply_profile_mtp, e.g. the simulator's runner)
     e = S.engine_config(prof=S.PROFILES[name])
     assert (e.world, e.tp, e.dp, e.halves, e.pgroups) == (32, 8, 4, 2, 8)
-    assert (e.decode_layout, e.l64_rows, e.slots, e.mtp_k) == ("l64", rows, slots, 0)
+    assert (e.decode_layout, e.l64_rows, e.slots, e.mtp_k, e.l64_mtp_k) == ("l64", rows, slots, 0, k)
     assert e.prefill_buckets == (4096,) and e.decode_buckets == (8,) and e.context_buckets == S.CONTEXT_BUCKETS
     assert S.topology(S.PROFILES[name]) == (64, 8)  # the frontend launches one 64-rank replica
-    monkeypatch.setenv("GLM_MTP", "1")  # an explicit GLM_MTP on an l64 profile: refused
-    with pytest.raises(ValueError, match="without MTP"):
-        S.engine_config(prof=S.PROFILES[name])
+    for bad in ("1", "2") + (("3",) if rows > 1 else ()):  # an unserved k on an l64 profile: refused
+        monkeypatch.setenv("GLM_MTP", bad)
+        with pytest.raises(ValueError, match="serves MTP k"):
+            S.engine_config(prof=S.PROFILES[name])
     monkeypatch.setenv("GLM_MTP", "0")
-    assert S.engine_config(prof=S.PROFILES[name]).mtp_k == 0
+    assert (S.engine_config(prof=S.PROFILES[name]).mtp_k, S.engine_config(prof=S.PROFILES[name]).l64_mtp_k) == (0, 0)
+    if rows == 1:
+        monkeypatch.setenv("GLM_MTP", "3")
+        assert S.engine_config(prof=S.PROFILES[name]).l64_mtp_k == 3
     monkeypatch.setenv(S.STUB_FLAG, "1")  # the CPU stub serves the profile on its own "dp" layout
     st = S.engine_config(prof=S.PROFILES[name])
     assert (st.decode_layout, st.halves, st.slots, st.pgroups) == ("dp", 1, S.SLOTS, st.dp)

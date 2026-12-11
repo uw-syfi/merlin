@@ -283,7 +283,10 @@ class Glm5SimRunner:
         instead of the service's (`settings.prefix_config`: SNAP_ALIGN_DEFAULT 2048), for a run whose code set another
         (glm5-trn2 plan 12, j42: 64)."""
         self.prof = prof
-        self.mtp_k = prof.mtp_k if mtp_k is None else int(mtp_k)
+        # (a latency-layout profile's own MTP, Profile.mtp_k with decode_layout "l64", is not modelled: its decode is
+        # priced as the "dp" plain step, like its plain decode)
+        own = 0 if prof.decode_layout == "l64" else prof.mtp_k
+        self.mtp_k = own if mtp_k is None else int(mtp_k)
         self.cost_model = cost_model or Glm5CostModel(Glm5CostConfig.from_profile(prof.name, mtp_k=self.mtp_k))
         self.chips = int(getattr(getattr(self.cost_model, "cfg", None), "chips", max(1, prof.replicas * prof.world // S.CORES_PER_CHIP)))
         self.wave_quiet_s = float(wave_quiet_s)

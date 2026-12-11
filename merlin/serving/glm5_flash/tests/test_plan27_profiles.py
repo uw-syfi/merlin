@@ -53,9 +53,9 @@ def test_profile_table():
             assert p.slots == 5 and p.rows_per_group == 4 and p.decode_buckets == (4, 8)
             assert p.continuous and p.arena_cp == 2 and p.cmax == 16384 and p.mtp_k == 1
             continue
-        if p.decode_layout == "l64":  # C1 / C2 / C4: one 64-rank replica, no MTP, the 4096-row chunk
+        if p.decode_layout == "l64":  # C1 / C2 / C4: one 64-rank replica, the 4096-row chunk, MTP k 3 on C1 only
             assert name in ("C1", "C2", "C4") and (p.replicas, p.world, p.tp) == (1, 64, 8)
-            assert p.slots == (3 if name == "C1" else 2) and p.mtp_k == 0 and p.chunk == 4096
+            assert p.slots == (3 if name == "C1" else 2) and p.mtp_k == (3 if name == "C1" else 0) and p.chunk == 4096
             assert p.concurrency == int(name[1:]) and p.rows_per_group == 1 and p.decode_buckets == (8,)
             continue
         assert p.decode_layout == "dp" and (p.replicas, p.world, p.tp) == (S.REPLICAS, S.WORLD, S.TP) == (2, 32, 8)
@@ -274,9 +274,9 @@ def test_spec_warm_shapes_per_profile():
 
 def test_profile_mtp_default(monkeypatch):
     """c16-mtp-r1 plan 2 / c32r1 plan 2: with GLM_MTP unset the frontend serves the profile's draft length (C8, C16,
-    C32 k 3, the latency layout's C1 / C2 / C4 k 0, the other 8k1k profiles k 1) and exports it to the ranks; an
-    explicit GLM_MTP wins."""
-    k3, k0 = {"C8", "C16", "C32"}, {"C1", "C2", "C4"}
+    C32 k 3, the latency layout's C1 k 3 (its own MTP) and C2 / C4 k 0, the other 8k1k profiles k 1) and exports it to
+    the ranks; an explicit GLM_MTP wins."""
+    k3, k0 = {"C8", "C16", "C32", "C1"}, {"C2", "C4"}
     assert all(S.PROFILES[n].mtp_k == 3 for n in k3)
     assert all(S.PROFILES[n].mtp_k == 0 for n in k0)
     assert all(p.mtp_k == 1 for n, p in S.PROFILES.items() if n not in k3 | k0 and not n.startswith("AGENTX"))
@@ -294,6 +294,8 @@ def test_profile_mtp_default(monkeypatch):
         assert S.apply_profile_mtp("C2") == 1 == S.MTP_K and os.environ["GLM_MTP"] == "1"
         monkeypatch.delenv("GLM_MTP", raising=False)
         assert S.apply_profile_mtp("C64") == 1 == S.MTP_K and os.environ["GLM_MTP"] == "1"
+        monkeypatch.delenv("GLM_MTP", raising=False)
+        assert S.apply_profile_mtp("C1") == 3 == S.MTP_K and S.engine_config(prof=S.PROFILES["C1"]).l64_mtp_k == 3
         monkeypatch.setenv("GLM_MTP", "0")
         assert S.apply_profile_mtp("C32") == 0 == S.MTP_K
     finally:
