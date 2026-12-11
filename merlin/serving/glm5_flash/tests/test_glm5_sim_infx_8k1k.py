@@ -142,25 +142,32 @@ def test_c1_solo_form_rows():
 
 
 def test_c1_on_main_is_the_solo_form_with_world_heads():
-    # glm-8k1k-c1 plan 5: plans 1 + 2's solo iteration as measured in service (29.0 ms: j21 / j22) and plan 5's
-    # world-sharded vocab heads (C1_HEAD_WORLD_MS, device probe j25) on every 8s row. The expectation needs no
-    # overrides (Profile.head_world is C1's).
+    # glm-8k1k-c1 plans 1 + 2 + 5 (Profile.head_world is C1's): c1_dp32_k3_solo_hw is fitted to merlin j30, the
+    # configuration's run (C1_HW_ITER_MS / _PREFILL_MS), and the expectation needs no overrides. The plan's prediction
+    # (plans 1 + 2 as measured in service, 29.0 ms: j21 / j22, + C1_HEAD_WORLD_MS from probe j25) priced j30 at -2.5%.
     assert S.PROFILES["C1"].head_world
     e = X.EXPECTATIONS["glm-8k1k-c1"]
     assert (e["preset"], e["overrides"], e["mtp_k"]) == ("c1_dp32_k3_solo_hw", None, 3)
+    j30 = X.MEASURED["glm-8k1k-c1/j30"]
+    assert (j30["preset"], j30["overrides"], j30["mtp_k"]) == ("c1_dp32_k3_solo_hw", None, 3)
     solo, j22, hw = (X.PRESETS[n] for n in ("c1_dp32_k3_solo", "c1_dp32_k3_solo_j22", "c1_dp32_k3_solo_hw"))
     assert (X.C1_SOLO_ITER_MS, X.C1_HEAD_WORLD_MS) == (29.0, -1.03)
+    assert X.C1_HW_ITER_MS == {7680: 27.3, 8704: 27.19, 9216: 26.79} and X.C1_HW_PREFILL_MS == 1006.1
     assert j22.iter_ms[:3] == hw.iter_ms[:3] == solo.iter_ms[:3]
     assert [r[:4] for r in j22.iter_ms[3:]] == [r[:4] for r in hw.iter_ms[3:]] == [r[:4] for r in solo.iter_ms[3:]]
     assert [r[4] for r in j22.iter_ms[3:]] == [29.0] * 3
-    assert [r[4] for r in hw.iter_ms[3:]] == pytest.approx([27.97] * 3)
-    assert (hw.prefill_ms, hw.row_credit_ms) == (solo.prefill_ms, 0.0)
+    assert [r[4] for r in hw.iter_ms[3:]] == [27.3, 27.19, 26.79]
+    assert hw.prefill_ms == X._pf(X._PF8, 1006.1) and hw.row_credit_ms == 0.0
     base = X.run_infx_8k1k("C1", j22, mtp_k=3)
     assert base["tput_per_chip"] == pytest.approx(51.65, abs=0.01)
+    pred = X.run_infx_8k1k("C1", j22.shifted("spec", 3, "8s", X.C1_HEAD_WORLD_MS, name="pred", source=""), mtp_k=3)
+    assert pred["tput_per_chip"] == pytest.approx(53.35, abs=0.01)
+    assert pred["tput_per_chip"] / j30["tput_per_chip"] - 1 == pytest.approx(-0.025, abs=0.001)
     ex = X.expectation("glm-8k1k-c1")
-    assert ex["tput_per_chip"] == pytest.approx(53.35, abs=0.01)
-    assert (round(ex["range"][0], 1), round(ex["range"][1], 1)) == (52.6, 54.0)
-    assert ex["median_tpot_ms"] == pytest.approx(9.32, abs=0.01) and ex["iter_ms"] == pytest.approx(27.97, abs=0.01)
+    assert ex["tput_per_chip"] == pytest.approx(54.66, abs=0.01)
+    assert (round(ex["range"][0], 1), round(ex["range"][1], 1)) == (53.0, 55.8)
+    assert ex["range"][0] < j30["tput_per_chip"] < ex["range"][1]
+    assert ex["median_tpot_ms"] == pytest.approx(9.07, abs=0.01) and ex["iter_ms"] == pytest.approx(27.23, abs=0.01)
     assert ex["result"]["replicas"][0]["steps_decode"] == base["replicas"][0]["steps_decode"]
 
 

@@ -475,7 +475,7 @@ def _pf(shapes: tuple, ms: float) -> tuple:
     return tuple((t, c, ms) for t, c in shapes)
 
 
-def _rows(kind: str, k: int, b: int, by_ctx: dict[int, float]) -> tuple:
+def _rows(kind: str, k: int, b: int | str, by_ctx: dict[int, float]) -> tuple:
     return tuple((kind, k, b, c, ms) for c, ms in sorted(by_ctx.items()))
 
 
@@ -514,8 +514,9 @@ PK_BF16_VS_FP32_MS = -1.0
 C1_DP32_ITER_MS = {7680: 30.21, 8704: 30.33, 9216: 30.25}
 C1_DP32_PREFILL_MS = 1007.2
 
-# k=3 B8 (glm-8k1k-c1 plan 1: C1 on C8's MTP settings): one request's 4 verify rows in the 8-row block. No run yet. The
-# rows are the j15-fitted k=1 B16 rows plus the one-request iteration's k=3 B8 - k=1 B16 delta in the protected checks
+# k=3 B8 (glm-8k1k-c1 plan 1: C1 on C8's MTP settings): one request's 4 verify rows in the 8-row block. Plan 1 alone
+# has no full run (j30 measures plans 1 + 2 + 5: c1_dp32_k3_solo_hw, below), so these rows are its prediction: the
+# j15-fitted k=1 B16 rows plus the one-request iteration's k=3 B8 - k=1 B16 delta in the protected checks
 # (final_state replica 0, pipelined p50 at context bucket 7680, prompts of tens of tokens):
 # - k=1 B16: merlin glm-8k1k-c64 j5 30.65, c8 j4 30.55 (80c85c26), c1 j15's check 30.55 (96e5dd0): mean 30.583 ms;
 # - k=3 B8: merlin glm-8k1k-c8 j6 29.95, c16 j3 29.85 (814d1388), c8 j9's check 30.05 (96e5dd0); campaign c8-mtp-r1 j4
@@ -527,7 +528,8 @@ C1_K3_B8_VS_K1_B16_MS = round(29.97 - 30.583, 3)  # -0.613
 # Its solo form (glm-8k1k-c1 plan 2, `Profile.spec_solo`; the service's "8s" rows): only block 0 is ever live at C1, so
 # the 34 KDA chain sites run on its 4 rows, the stage-B quad + N chain at 114.5 us a layer against the ip_q quad's
 # 147.6 us at 8 rows (kda.md issue 18, one LNC2 core, device; bitwise), -1.125 ms an iteration, and their zero-padded
-# partials cost up to +0.1 ms (uc-c1 plan 4). The DSA sites keep all 8 rows (`engine._ar`). No run yet.
+# partials cost up to +0.1 ms (uc-c1 plan 4). The DSA sites keep all 8 rows (`engine._ar`). Plan 2's prediction: plans
+# 1 + 2 in service follow (C1_SOLO_ITER_MS).
 C1_SOLO_VS_FULL_MS = -1.1
 
 # Plans 1 + 2 in service (ccdb3dd): the one-request solo iteration, replica 0, measures 28.95 ms p50 in glm-8k1k-c1
@@ -537,10 +539,23 @@ C1_SOLO_VS_FULL_MS = -1.1
 C1_SOLO_ITER_MS = 29.0
 # Plan 5 (`Profile.head_world`, C1's solo form): the 4 vocab heads an iteration (verify + 3 drafts) world-sharded over
 # the replica's 32 ranks, 0.389 -> 0.120 ms a call (device probe j25, one LNC2 core, the real lm_head; bitwise), less
-# ~0.016 ms for the 4x larger gathers: 4 x 0.269 - 0.016 = 1.06 ms; the plan's central -1.03 (27.97 ms an iteration;
-# low 28.20, high 27.60). The plan's stage 2 (eh_proj by output columns, -0.33 ms) changed a draft of the solo_vs_full
-# A/B in glm-8k1k-c1 j26 and is not served. No run yet.
+# ~0.016 ms for the 4x larger gathers: 4 x 0.269 - 0.016 = 1.06 ms; the plan's central -1.03 on c1_dp32_k3_solo_j22
+# (27.97 ms an iteration: 53.35 tok/s/chip), which priced j30 (below) at -2.5%. Its eh_proj split is not served (j26).
 C1_HEAD_WORLD_MS = -1.03
+# Plans 1 + 2 + 5 in service: merlin glm-8k1k-c1 j30 (eb898f7 = 455015c + task files), 3720 solo iterations on replica
+# 0 (spec_rows_hist all "8s", AL 2.993): 27.30 / 27.19 / 26.79 ms at context 7680 / 8704 / 9216 (flat, as one-request
+# iterations are), p50 27.25 ms, and 1006.1 ms for the prefill step. c1_dp32_k3_solo_hw carries these rows.
+# The probe's prediction matches the checks (j21 28.95 -> j27 27.95 ms p50: -1.0 ms), but in service plan 5 saves
+# ~1.8 ms (j22's probe arm 29.0 -> j30 27.19 ms at 8704): the run sits further below its check than before. The
+# check-to-run offsets (the check's one-request p50, final_state replica 0: 47-68 iterations of short requests, all at
+# context bucket 7680, against the run's in-run iteration over thousands of iterations of ~8k-token requests):
+# - k=1 B16 (main before plan 1): j15's check 30.55, j15 30.25 ms p50: -0.3 ms;
+# - plans 1 + 2: j21's check 28.95, j22's probe arm 29.0 ms (means over three ~7700-token requests): ~0;
+# - plans 1 + 2 + 5: j27's check 27.95 (47 iterations; mean 28.59), j30 27.25 ms p50: -0.7 ms.
+# The cause of the extra 0.7-0.8 ms in service is not isolated. It is measured, so the preset is fitted to j30 rather
+# than built from the checks' delta.
+C1_HW_ITER_MS = {7680: 27.3, 8704: 27.19, 9216: 26.79}
+C1_HW_PREFILL_MS = 1006.1
 
 # C16 on main (#115) serves the configuration of campaign c16-mtp-r1 j4 (5eb50b7b): MTP k=3, 2 requests x 4 verify
 # rows in the 8-row bucket, block-scaled experts, the bf16 front, chunk 8192. The two commits have the same Profile,
@@ -623,16 +638,17 @@ PRESETS["c1_dp32_k3_solo"] = replace(
     source="c1_dp32_k3 + the solo form's 34 KDA sites at 4 rows (kda.md issue 18 chain kernels: -1.1 ms)",
     iter_ms=PRESETS["c1_dp32_k3"].iter_ms + tuple(("spec", 3, "8s", c, round(ms + C1_SOLO_VS_FULL_MS, 3))
                                                   for _, _, _, c, ms in PRESETS["c1_dp32_k3"].iter_ms))
-# Plans 1 + 2 as measured (C1_SOLO_ITER_MS on every 8s row), and C1 on main with plan 5 (+ C1_HEAD_WORLD_MS)
+# Plans 1 + 2 as measured (C1_SOLO_ITER_MS on every 8s row), and C1 on main (plans 1 + 2 + 5) fitted to j30
 PRESETS["c1_dp32_k3_solo_j22"] = replace(
     PRESETS["c1_dp32_k3_solo"], name="c1_dp32_k3_solo_j22",
     source="c1_dp32_k3_solo with its 8s rows at the solo iteration plans 1 + 2 measure in service (glm-8k1k-c1 j21 "
            "28.95 ms p50, j22 29.0 ms mean, flat)",
     iter_ms=PRESETS["c1_dp32_k3"].iter_ms + tuple(("spec", 3, "8s", c, C1_SOLO_ITER_MS)
                                                   for _, _, _, c, _ in PRESETS["c1_dp32_k3"].iter_ms))
-PRESETS["c1_dp32_k3_solo_hw"] = PRESETS["c1_dp32_k3_solo_j22"].shifted(
-    "spec", 3, "8s", C1_HEAD_WORLD_MS, name="c1_dp32_k3_solo_hw",
-    source="c1_dp32_k3_solo_j22 + plan 5's world-sharded vocab heads (device probe j25: -1.03 ms)")
+PRESETS["c1_dp32_k3_solo_hw"] = replace(
+    PRESETS["c1_dp32_k3_solo"], name="c1_dp32_k3_solo_hw", source="merlin glm-8k1k-c1 j30 (eb898f7)",
+    prefill_ms=_pf(_PF8, C1_HW_PREFILL_MS),
+    iter_ms=PRESETS["c1_dp32_k3"].iter_ms + _rows("spec", 3, "8s", C1_HW_ITER_MS))
 
 # The latency layout's profile at this base (PR #120 settings.PROFILES["C1"]): one 64-rank replica, 4096-token chunks
 L64_C1 = {"replicas": 1, "world": 64, "slots": 3, "mtp_k": 0, "chunk": 4096}
@@ -674,6 +690,8 @@ MEASURED: dict[str, dict[str, Any]] = {f"{r[0]}/{r[1]}": dict(zip(_R, r)) for r 
      21.79, 238.90, 10, 24.26, 1348, 24.27, 11117, 24, 640.9, None),
     ("glm-8k1k-c1", "j15", "96e5dd0", "C1", _B16K1, 1, "c1_dp32_k1", "calibration",
      32.08, 162.26, 10, 16.27, 1092, 30.28, 5988, 12, 1007.2, 1.858),
+    ("glm-8k1k-c1", "j30", "eb898f7", "C1", None, 3, "c1_dp32_k3_solo_hw", "calibration",
+     54.73, 95.09, 10, 9.09, 1090, 27.23, 3720, 12, 1006.1, 2.993),
     ("glm-8k1k-c32-mtp-r1", "j2", "d4bf8fdb", "C32", _B8, 1, "c32_k1_b8", "calibration",
      748.95, 220.99, 320, 16.82, 6337, 31.07, 12944, 96, 1252.1, 1.858),
     ("glm-8k1k-c32-mtp", "j9", "46f8fa7b", "C32", _B8, 1, "c32_k1_b8", "held-out",
@@ -712,12 +730,8 @@ def reproduce(run: str) -> dict[str, Any]:
 # The stop line is 0.90 x the replay's value: every calibration and held-out run is within 3.2% of its replay.
 # The bands of main's configurations (calibration-8k1k-001b / 001c) also hold:
 # - C64: the bf16-front shift, -0.5 (front kernel alone) to -1.8 ms (merlin vs campaign checks);
-# - C1 on 32 ranks (k=3 B8, plan 1): an in-run iteration from 0.25 ms under the table's (51.0) up to k=1 B16's j15
-#   iteration (49.7); the checks' k=3 B8 p50 with no check-to-run offset, plus 0.12 ms for the 2 more live rows' 512
-#   pools, gives 49.95. Its solo form (plan 2) adds the KDA sites' saving, from the kernels' 1.125 ms with no pad cost
-#   to 0.7 ms (plan 2's kill line): 52.8 with plan 1's high end, 50.7 with its low end. Plans 1 + 2 measure 29.0 ms
-#   in service (c1_dp32_k3_solo_j22: 51.65); plan 5 (c1_dp32_k3_solo_hw, 27.97 ms) from its kill line (a 28.40 ms
-#   iteration, 0.6 ms saved: 52.6) to its high end (27.60 ms: 54.0);
+# - C1 on 32 ranks (plans 1 + 2 + 5, c1_dp32_k3_solo_hw): fitted to j30, the configuration's one run; a rerun with
+#   its iteration 0.7 ms longer (the largest check-to-run offset seen on this layout, see C1_HW_ITER_MS) is -2.5%;
 # - C16: merlin's k=3 B8 warm pairs against the campaign's, up to +0.7 ms an iteration.
 # `glm-8k1k-c1` is main's C1, the two 32-rank replicas. `glm-8k1k-c1@l64` is the latency layout (the l64 C1 band
 # above), if its stack lands.
@@ -734,9 +748,8 @@ EXPECTATIONS: dict[str, dict[str, Any]] = {
     "glm-8k1k-c16": {"profile": "C16", "overrides": None, "mtp_k": 3, "preset": "c16_k3", "band": (-0.03, 0.02),
                      "basis": "c16-mtp-r1 j4 (5eb50b7b; main's C16 configuration and switches); c8_k3 prices it -1.7%"},
     "glm-8k1k-c1": {"profile": "C1", "overrides": None, "mtp_k": 3, "preset": "c1_dp32_k3_solo_hw",
-                    "band": (-0.014, 0.012),
-                    "basis": "no k=3 run of main's 32-rank C1: plans 1 + 2's solo iteration in service (j21 / j22, "
-                             "29.0 ms) + plan 5's world-sharded vocab heads (j25 probe, -1.03 ms)"},
+                    "band": (-0.03, 0.02),
+                    "basis": "merlin glm-8k1k-c1 j30 (eb898f7: plans 1 + 2 + 5 at 455015c), replayed at -0.1%"},
     "glm-8k1k-c1@l64": {"profile": "C1", "overrides": L64_C1, "mtp_k": 0, "preset": "c1_l64", "band": (-0.06, 0.02),
                         "basis": "campaign l64 C1 j49 at the served commit the port names (5f413543); no merlin l64 "
                                  "run"},
