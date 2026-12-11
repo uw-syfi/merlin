@@ -40,7 +40,7 @@ LNC=2, Neuron SDK 2.33 image (neuronx-cc 2.28.7631, nki 0.7.0, nkilib in the ima
 | `gdn_output` | torch | sigmoid-gated RMSNorm + out_proj |
 | `gdn_state_gather` / `gdn_state_scatter` | torch (`pool[slots]` / index_put_), plus the NKI indirect-DMA gather `pool_gather_nki` | see the compiler findings below |
 | `gdn_prefill` (whole mixer, one request chunk) | torch, nki | in_proj .. out_proj, with pool gather and scatter, in ONE region |
-| `gdn_decode` (whole mixer, B requests x L tokens) | torch, nki, nki_fused | pool gather and scatter in the region. L = 1 + k is MTP verify; state j goes to `out_slots[:, j]`. The gather and fusion-barrier choice comes from `decode_region_policy`. nki_fused = `gdn_block_tkg`, which needs LNC=1 (see below) |
+| `gdn_decode` (whole mixer, B requests x L tokens) | torch, nki, nki_fused, nki_fused2 | pool gather and scatter in the region. L = 1 + k is MTP verify; state j goes to `out_slots[:, j]`. The gather and fusion-barrier choice comes from `decode_region_policy`. nki_fused = `gdn_block_tkg`, which needs LNC=1 (see below) |
 
 **Padding semantics (prefill).** T is padded to a bucket; tokens at index `n_valid` and above are padding.
 - They get g = 0 and beta = 0, so `S*exp(0) = S` and the update is `beta*(...) = 0`: the recurrence is an exact
@@ -200,6 +200,132 @@ B >= 32 (tp=8 L=2 B=64: 8.8 ms).
 
 `nki_fused` (`gdn_block_tkg`) has no rows, because it cannot run at LNC=2.
 
+## Fused NKI decode kernel (`gdn_decode` impl `nki_fused2`, opt-in)
+
+`gdn_decode_nki.gdn_decode_fused_tkg` is one LNC2 kernel that covers everything from the in_proj output to the
+out_proj input:
+- the conv window gathered by slot (one scalar-offset DMA of each request's whole conv-pool row), the causal conv
+  in torch's tap order, and SiLU;
+- the l2norm of q and k, the gates, and the L-token gated delta recurrence. It reads S0 once: one fp32 matmul per
+  (request, head) gives every S0^T k_t and S0^T q_t, and the rest is [v, head, request] vector algebra;
+- every per-position state S_t = a_t S_{t-1} + k_t u_t^T;
+- the sigmoid-gated RMSNorm.
+
+The in_proj and out_proj GEMMs stay in torch (they are weight-read bound). The kernel stores the B L new ssm states
+straight into the pool at `out_slots` (see "In-place state writes" below) and returns the new conv states, which
+`_decode_fused2` writes with index_put. Program p owns V heads [p Hp, (p+1) Hp) and their K heads. Select it with
+`EngineConfig.impls["gdn_decode"] = "nki_fused2"`; the default stays `torch`. `engine/weights.py` then also builds
+`conv_cm` / `gdn_aux`, and `Engine.__init__` runs `gdn.fused2_self_test` on the first GDN layer. That test compares against torch on device at B 4 x L 2, with a
+padded row on scratch slot 0 and one position written over its own read slot, and raises on a mismatch.
+
+Numerics match the torch decode path step for step:
+- the fp32 conv is rounded to bf16 once, then the fp32 l2norm with eps 1e-6 and the q scale folded in;
+- o is rounded to bf16 before the fp32 RMSNorm.
+
+The one deviation is in the outer products k_t u_t^T. Each is one bf16 matmul with K=4 contraction rows: k and u are
+each split into bf16 hi + lo, and the four rows are [kh kh kl kl] x [uh ul uh ul]. A K=1 fp32 matmul with 384 moving
+columns took about 1 us on PE (fp32 is four passes), and the 24 of them gated the state phase. With the split
+(about 17 mantissa bits) the written states differ from torch's by 2.8e-6 rel. That is about 1000x below torch's
+own error against the fp32 reference (2.9e-3).
+
+### Device numbers (profile-A rank: TP4, B 4 x L 2, random weights, one LNC2 core)
+
+Measured with the kernel's first form, which returned the new ssm states for an index_put copy ("copy form"). That
+form was removed: the in-place form below is bitwise equal to it and faster.
+
+| what | torch | copy form | delta |
+|---|---|---|---|
+| kernel alone (neuron-bench, real slot ids) | - | 70 us | (v1: 100 us) |
+| standalone mixer region, 4 interleaved rounds (median ms) | 0.3260 | 0.1838 | -0.142 |
+| layer region L0 / L1 / L2 (GDN layers; ms, 2 interleaved runs) | 0.819 / 2.009 / 0.873 | 0.667 / 1.797 / 0.716 | -0.152 / -0.212 / -0.157 |
+| block region `s.embed..L3.qsa_front` (3 GDN layers; ms, 2 runs) | 3.634 | 3.119 | -0.515 (-0.172 / layer) |
+| decode step, layers 0-3, gran block (ms) | 5.08 | 4.57 | -0.51 |
+
+Parity on device:
+- vs torch: y rel 3.6e-3, written conv states bitwise equal, ssm rel 2.8e-6, slots not written unchanged (also
+  with the padded row).
+- vs the CPU fp32 reference (`test_decode_fused2_tp4` on device, copy form, all 4 rank shards summed): y rel 4.25e-3 vs
+  torch's 3.86e-3, written ssm 2.869e-3 (= torch), conv 1.18e-3 (= torch). With the padded row: 4.16e-3 vs 3.76e-3.
+
+Projection: decode saving 0.172 ms x 36 GDN layers = 6.2 ms per step. With prefill unchanged,
+gain = 1/(1 - 0.75 x 6.2/73) - 1 = **+6.8%**. From the standalone-mixer delta (0.142 ms) it is 5.1 ms, +5.5%.
+
+### What the time went to (profiles of the 100 -> 70 us steps), and what did not work
+
+- **SWDGE stores (v1).** Default-mode stores ran as GpSimd DMA_DIRECT2D, about 40 us per core of serial issue at
+  the tail. Static transfers now use `dge_mode.none` (descriptors prebuilt, no engine issue cost). Only the
+  slot-offset reads use HWDGE.
+- **HWDGE issue from ACT.** Each HWDGE DMA costs its queue engine about 0.6-1 us of issue time, and on ACT that
+  blocks the activations. The static loads moved to `dge_mode.none` (85 -> 77 us).
+- **Conv window gather.** 6-byte chunk DMAs (v1) took 12-34 us. Contiguous token-major row loads plus stride-3
+  bf16 TensorE transposes (bit-exact) replace them. One DMA per request for the whole row, rather than three per
+  program range, saves the per-DMA register setup.
+- **Dead end: `vector_offset` gather of the conv rows** (one DMA per range for all requests). NKI rejects it on
+  HWDGE (`dma_copy_indirect only supports SWDGE`), and SWDGE is the slow path above.
+- **The b/a gate rows** first went out as 12 DMAs of 2-byte elements. Putting the Hp-element runs innermost made
+  that one DMA.
+- **Remaining time:**
+  - about 11 us of fixed kernel preamble;
+  - the state phase is VectorE-bound: one scalar_tensor_tensor (a S + k u^T) of [128, 128] fp32 per (request,
+    token, head) at about 0.26 us each;
+  - outside the kernel, the index_put pool writes (the kernel's 6.3 MB of new ssm rows copied again; removed by
+    the in-place writes below).
+- **Not done:** fusing in_proj / out_proj (weight-read bound:
+  about 21 MB and 8 MB per rank per call).
+
+### In-place state writes (what `nki_fused2` runs)
+
+`gdn_decode_fused_tkg(..., out_slots)` takes an `out_slots` [1, B L] int32 input. It stores each row's new ssm state
+straight into `ssm_pool` at its out slot (one scalar-offset HWDGE write per (row, program) on SP) and returns
+(yh, new_conv). `_decode_fused2` still writes the 120 KB of conv rows with index_put, and the copy form's 6.3 MB ssm
+copy is gone. The copy form and the in-place form were at first two separate values (`nki_fused2` and
+`nki_fused2_ip`). After review the copy form was removed, because the in-place form is bitwise equal to it and faster.
+`nki_fused2` now names the in-place form.
+
+**Consumed-pools contract** (as glm5_flash's `kda_decode_in_place`): the kernel writes `ssm_pool` behind torch's back,
+so the compiled region does not see the mutation. A region calling it must not read or pass on the pool after the
+call (it could see the old values); the next region (next layer or step) sees the new states. In the engine only the
+GDN stage of a layer names `gdn_conv.L*` / `gdn_ssm.L*`, and nothing follows the `gdn_decode` call in it;
+`test_fused2_region_contract` checks this from the source. Rows write distinct out slots, except padded rows,
+which share scratch slot 0 (undefined afterwards, as with index_put). A row may write its own read slot (the engine's
+MTP candidate slots include it): every state write depends on all of the kernel's state reads through the batched
+recurrence, so the reads come first.
+
+**The NKI trace cache keys on the jitted function's source only** (libtorch_neuronx_lite `nki_cache._hash_kernel_source`).
+A first version put the body in a helper called by two thin entry points; after an edit of the helper the device kept
+running the old trace (the same failing compile came back from the cache). The kernel is therefore one function.
+Module-level switches would not be in the key either, so the measured write choices below (ssm rows only, SP HWDGE)
+are hardcoded in it; the experimental switches (`IP_CONV`, `IP_QUEUE`) were removed.
+
+Parity on device, measured before the copy form was removed:
+- y and both pools (every slot but scratch slot 0) bitwise equal to the copy form's, with and without the padded row
+  and a row writing its read slot (all 4 rank shards);
+- 3 chained steps with the engine's MTP slot layout and a different accepted position per step: bitwise, and the
+  slot outside the batch unchanged;
+- the self-test passes.
+
+The tests now compare against torch instead (`test_decode_fused2_tp4`, `test_fused2_chained_steps`): written conv
+states bitwise equal, ssm within 1e-4 rel, slots not written unchanged. On CPU they run through the NKI simulator.
+
+Device ms (profile-A rank, one LNC2 core, interleaved):
+
+| what | copy form | in place (`nki_fused2`) | delta |
+|---|---|---|---|
+| standalone mixer region (6 rounds, median) | 0.1840 | 0.1745 (conv in place too) | -0.0095 |
+| standalone mixer region (4 rounds), conv by index_put (shipped) | 0.1842 | 0.1639 | -0.0203 |
+| layer region L0 / L1 / L2 (2 runs each) | 0.667 / 1.793 / 0.717 | 0.651 / 1.786 / 0.701 | -0.016 / -0.007 / -0.016 |
+| block region `s.embed..L3.qsa_front` (3 GDN layers, 2 runs) | 3.118 | 3.056 | -0.062 (-0.021 / layer) |
+| decode step layers 0-3, gran block | 4.568 | 4.506 | -0.062 |
+
+Projection: 0.021 ms x 36 GDN layers = 0.74 ms per decode step, gain = 1/(1 - 0.75 x 0.74/73) - 1 = **+0.77%** on top of
+the copy form. Below the ~3% bar on its own.
+
+What did not help (device, standalone mixer region; the removed `IP_CONV` / `IP_QUEUE` switches): the conv rows
+written in place too (3 B L scalar-offset writes per program, one per (row, q | k | v range): 0.1745 vs 0.1639 ms with
+index_put); the writes alternating SP / ACT (0.1802) or on GpSimd's SWDGE (0.1867). One q | k write per row (two runs, HK tiles apart) fails neuronx-cc: the
+single-partition SBUF source reshaped to [1, 2, n] gets a partition step of 0 (`BIR verification failed: Argument
+access pattern illegal partition step`).
+
 ## Open issues
 
 - **Large-batch decode cliffs.** At tp=1 B=256 the decode mixer takes 17.6 ms against 13.6 ms per-op. At
@@ -211,6 +337,7 @@ B >= 32 (tp=8 L=2 B=64: 8.8 ms).
   measured shape except tiny tp=16 T.
 - nki decode (`gdn_tkg`, `gdn_conv1d_decode`) is slower than torch at every measured shape. Use torch for
   decode.
+  The fused `nki_fused2` kernel (above) is faster than torch at the profile-A shape (opt-in).
 - `nki_fused` (`gdn_block_tkg`) is only usable at LNC=1.
 - The bench grid is a subset: prefill T in {16, 128, 256, 512, 1024, 2048, 4096, 8192}; decode B 1..8, 16, 32,
   64, 128, 256. tp=2/4/16 only time the mixer and the core kinds.
