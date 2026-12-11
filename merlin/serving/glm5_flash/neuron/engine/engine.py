@@ -311,8 +311,9 @@ def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix,
     base (AgentX stage 0, EngineConfig.arena_tokens): int32 [B] arena offsets of the rows' requests: the caches are the
     layer's token arena (lat, ik / ig = the slots' ik / ig rings, pk) and the op is `dsa.arena_forward` (nrow: decode
     rows per request, the verify block); None: the per-slot caches and `dsa.dsa_forward`.
-    drows (uc-c1 plan 4, static, decode on the arena only; None: every row): the op runs on the group's first drows
-    rows (the solo verify's live block: drows / nrow requests); the other rows' partial is 0, they write nothing."""
+    drows (uc-c1 plan 4, static, decode on the arena only (`_ar`); None: every row): the op runs on the group's first
+    drows rows (the solo verify's live block: drows / nrow requests); the other rows' partial is 0, they write
+    nothing."""
     from ..ops import dsa
 
     hn, cf = mhc.hc_pre_norm(streams, w["hc"]["attn"], w["hc"]["in_norm"], eps, mix_dtype=mix) if hc is None else hc
@@ -337,8 +338,13 @@ def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix,
 
 def _ar(base, nrow: int = 1, drows=None) -> dict:
     """AgentX stage 0: `_attn_dsa`'s arena keywords, only with an arena (the per-slot call keeps its signature);
-    uc-c1 plan 4: drows only when given."""
-    out = {} if base is None else {"base": base, "nrow": nrow}
+    uc-c1 plan 4: drows when given, and (glm-8k1k-c1 plan 2) only with an arena. On the per-slot caches the solo
+    verify elides its KDA sites only: `dsa.dsa_forward`'s decode kernel (K1) rounds a row's softmax denominators by the
+    row's index in its program, which a drows-row call changes for half the live rows (dsa.md "Row-position-independent
+    decode attention"), so the DSA sites keep every row and the live rows stay bitwise the full form's."""
+    if base is None:
+        return {}
+    out = {"base": base, "nrow": nrow}
     if drows is not None:
         out["drows"] = drows
     return out

@@ -212,8 +212,8 @@ def r_spec_mtp(vids, g_all, gidx, st, stc, nv, slots, a_in, use_in, streams, w_h
     2 .. k (c8-mtp plan 1, chained as glm-8k1k-c1-mtp's r_spec_draft): one row per block (row n i, the others masked
     to scratch slot 0) at position c - 1 + a + j - 1 with token d'_{j-1} and the previous pass's hz of the block's
     row -> d'_j. keep_all / keep_c: the MoE validity columns of pass 1 (every live block's rows) and of the chained
-    passes (each live block's row n i). drows (uc-c1 plan 4, static; None: every row): the solo verify, only block 0
-    live: every pass's DSA site runs on block 0's n rows (`_mtp_pass`)."""
+    passes (each live block's row n i). drows (uc-c1 plan 4, static, arena only; None: every row): the solo verify,
+    only block 0 live: every pass's DSA site runs on block 0's n rows (`_mtp_pass`)."""
     i32 = torch.int32
     dk = {} if drows is None else {"drows": drows}
     P = B // n
@@ -367,11 +367,14 @@ def spec_launch(eng, plan, prev: SpecHandle | None = None) -> SpecHandle:
         E.check_kda_slots([v for t in kall for v in t], e.kda_slots)
     live_rows = tuple(v for x in live for v in (x,) * n)
     # uc-c1 plan 4: a solo plan (shape ("spec", B, Cb, "solo"): in every DP group only block 0 can be live) runs the
-    # attention sites (the verify's DSA / KDA layers, every MTP pass's DSA site) on block 0's n rows only
+    # attention sites (the verify's DSA / KDA layers, every MTP pass's DSA site) on block 0's n rows only.
+    # glm-8k1k-c1 plan 2: on the per-slot caches only the verify's KDA sites (the DSA sites keep every row,
+    # `engine._ar`), so the MTP passes, whose one attention site is DSA, keep the full form's region (mdrows None)
     solo = len(plan.shape) > 3 and plan.shape[3] == "solo"
     if solo:
         assert P > 1 and all(not any(grp[1:]) for grp in sp["live"]), ("solo plan with a live block > 0", sp["live"])
     drows = n if solo else None
+    mdrows = drows if e.arena_tokens else None
     keep: list = []
     if prev is None:
         rows = sp["fresh"][g]  # [P] (c - 1, y, d1 .. dk, kj) per block (dead: zeros)
@@ -418,11 +421,11 @@ def spec_launch(eng, plan, prev: SpecHandle | None = None) -> SpecHandle:
     lrows = eng._staged(("spec_lrows", B), tuple(range(eng.tp_rank * (B // eng.tp), (eng.tp_rank + 1) * (B // eng.tp))))
     a_in = eng._i32(list(sp["a_in"][g]))  # uploaded every iteration in both modes (zeros in the real mode)
     use_in = eng._staged(("spec_use", B), tuple(sp["use"][g]))  # [P] per block: 1 = a from a_in
-    mtp_name = ("spec_mtp" if n == 2 else f"spec_mtp{n}") + ("" if drows is None else f"_d{drows}")
+    mtp_name = ("spec_mtp" if n == 2 else f"spec_mtp{n}") + ("" if mdrows is None else f"_d{mdrows}")
     a, toks, d = eng._compiled(mtp_name, r_spec_mtp)(
         vids, g_all, gidx, st, stc, nv, meta["slots"], a_in, use_in, streams, eng.w_head, eng.wm, *eng.mpools, lrows,
         B, Cb, eng.cfg.rms_norm_eps, e.ffn_impl, n, e.cmax, meta.get("keep_all"), keep_c, meta.get("base"),
-        *(() if drows is None else (drows,)))
+        *(() if mdrows is None else (mdrows,)))
     eng._throttle(pend, d)
     kall_t = eng._staged(("spec_kall", B), tuple(tuple(t) for t in kall))  # [P, kda_ring]
     nxt = eng._compiled("spec_next" if n == 2 else f"spec_next{n}", r_spec_next)(a, toks, d, g_all, gidx, st, kout,

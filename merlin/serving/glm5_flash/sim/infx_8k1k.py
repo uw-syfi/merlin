@@ -33,7 +33,7 @@ so a preset (`InfxSteps`) is a measured in-service step table:
   is 31.3 / 28.9 / 27.7 ms at 0.3 / 4.2 / 6.1 dead rows (C32 / C16 / C8), about 0.6 ms a row. The credit holds
   for DP groups that are loaded alike. It does not hold for one request in one group (C1 on the 32-rank layout): a
   k=1 B16 iteration of one request measures 30.6 ms, and the credit prices it at 27.2. Such presets carry their own
-  rows with no credit (`c1_l64`, `c1_dp32_k1`, `c1_dp32_k3`);
+  rows with no credit (`c1_l64`, `c1_dp32_k1`, `c1_dp32_k3`, `c1_dp32_k3_solo`);
 - the host time before each prefill step, which falls outside the timer. It is 0 in every preset: the calibration
   runs' durations, -0.7% to +0.7% off without it, leave no room to fit it.
 
@@ -113,6 +113,8 @@ class InfxSteps:
     prefill_ms: tuple = ()  # ((T, C, ms), ...): one prefill step, every DP group busy
     # ((kind, k, B, C, ms), ...): one pipelined iteration, "decode" (k 0) or "spec" (k drafts), with all B rows of the
     # bucket live, at context bucket C (0: any). A bucket missing from the table is priced from the next larger one.
+    # B "<B>s" (glm-8k1k-c1 plan 2): bucket B's solo form (the service's `spec_rows_hist` key: a verify with only block
+    # 0 live in every DP group, `Profile.spec_solo`); a solo step of a bucket without such rows is priced from B's.
     iter_ms: tuple = ()
     row_credit_ms: float = 0.6  # per dead row of the bucket, per DP group (mean over the replica's groups)
     idle_group_credit_ms: float = 0.0  # per idle DP group of a prefill step
@@ -139,6 +141,19 @@ class InfxSteps:
         return replace(self, name=name, source=source, iter_ms=rows)
 
 
+def _bucket_key(b: int | str) -> int | str:
+    """An `InfxSteps.iter_ms` row bucket: B (int), or "<B>s" for B's solo form."""
+    if isinstance(b, str) and b.endswith("s"):
+        return f"{int(b[:-1])}s"
+    return int(b)
+
+
+def _row_order(key: tuple) -> tuple:
+    """(kind, k, B, C) rows in table order: B's rows, then its solo form's."""
+    kind, k, b, c = key
+    return kind, k, int(str(b).rstrip("s")), isinstance(b, str), c
+
+
 class InfxCostModel:
     """A `merlin.sim.StepCostModel` that prices the replay's steps from an `InfxSteps` table. `tally` keeps, per
     (kind, k, priced bucket, context bucket), the steps, their dead rows and their ms (for `fit_steps`)."""
@@ -148,10 +163,10 @@ class InfxCostModel:
         self.dp = dp
         self.cfg = steps  # Glm5SimRunner reads cfg.chips
         self._prefill = {(int(t), int(c)): float(ms) for t, c, ms in steps.prefill_ms}
-        self._iter: dict[tuple[str, int, int], dict[int, float]] = {}
+        self._iter: dict[tuple[str, int, int | str], dict[int, float]] = {}
         for kind, k, b, c, ms in steps.iter_ms:
-            self._iter.setdefault((str(kind), int(k), int(b)), {})[int(c)] = float(ms)
-        self.tally: dict[tuple[str, int, int, int], list[float]] = {}
+            self._iter.setdefault((str(kind), int(k), _bucket_key(b)), {})[int(c)] = float(ms)
+        self.tally: dict[tuple[str, int, int | str, int], list[float]] = {}
 
     @property
     def name(self) -> str:
@@ -169,12 +184,12 @@ class InfxCostModel:
 
     def bucket(self, kind: str, k: int, b: int) -> int:
         """The table's row bucket that prices bucket `b`: `b` itself, else the next larger one, else the largest."""
-        have = sorted(bb for kd, kk, bb in self._iter if (kd, kk) == (kind, k))
+        have = sorted(bb for kd, kk, bb in self._iter if (kd, kk) == (kind, k) and isinstance(bb, int))
         if not have:
             raise KeyError(f"{self.steps.name}: no {kind} iteration with k={k} (rows: {sorted(self._iter)})")
         return b if b in have else next((bb for bb in have if bb > b), have[-1])
 
-    def full_ms(self, kind: str, k: int, b: int, c: int) -> float:
+    def full_ms(self, kind: str, k: int, b: int | str, c: int) -> float:
         by_c = self._iter[(kind, k, b)]
         if c in by_c:
             return by_c[c]
@@ -195,6 +210,8 @@ class InfxCostModel:
         b = self.bucket(kind, k, int(extra.get("shape_b") or 8))
         c = int(extra.get("shape_c") or step.max_context)
         dead = max(0.0, b - step.decode_rows / self.dp)  # dead rows per DP group (mean)
+        if extra.get("solo") and (kind, k, f"{b}s") in self._iter:  # the solo form's own rows
+            b = f"{b}s"
         ms = self.full_ms(kind, k, b, c) - s.row_credit_ms * dead
         t = self.tally.setdefault((kind, k, b, c), [0, 0.0, 0.0])
         t[0] += 1
@@ -442,7 +459,8 @@ def fit_steps(
             rows[(kind, k, b, c)] = round(target + steps.row_credit_ms * mine[1] / mine[0], 3)
         if any(key[:3] == (kind, k, b) and key[3] != 0 for key in rows):
             rows.pop((kind, k, b, 0), None)
-        steps = replace(steps, iter_ms=tuple((*key, v) for key, v in sorted(rows.items())))
+        order = sorted(rows, key=_row_order)
+        steps = replace(steps, iter_ms=tuple((*key, rows[key]) for key in order))
     return steps
 
 
@@ -505,6 +523,12 @@ C1_DP32_PREFILL_MS = 1007.2
 # placement are k=1's, so the prefill row is j15's.
 C1_K3_B8_VS_K1_B16_MS = round(29.97 - 30.583, 3)  # -0.613
 
+# Its solo form (glm-8k1k-c1 plan 2, `Profile.spec_solo`; the service's "8s" rows): only block 0 is ever live at C1, so
+# the 34 KDA chain sites run on its 4 rows, the stage-B quad + N chain at 114.5 us a layer against the ip_q quad's
+# 147.6 us at 8 rows (kda.md issue 18, one LNC2 core, device; bitwise), -1.125 ms an iteration, and their zero-padded
+# partials cost up to +0.1 ms (uc-c1 plan 4). The DSA sites keep all 8 rows (`engine._ar`). No run yet.
+C1_SOLO_VS_FULL_MS = -1.1
+
 # C16 on main (#115) serves the configuration of campaign c16-mtp-r1 j4 (5eb50b7b): MTP k=3, 2 requests x 4 verify
 # rows in the 8-row bucket, block-scaled experts, the bf16 front, chunk 8192. The two commits have the same Profile,
 # EngineConfig, warm-up shapes and wave capacity, and the same module switches on that path (dsa.PK_BF16, block scales,
@@ -563,7 +587,7 @@ PRESETS: dict[str, InfxSteps] = {
         name="c1_dp32_k1", source="merlin glm-8k1k-c1 j15 (96e5dd0)",
         prefill_ms=_pf(_PF8, C1_DP32_PREFILL_MS), row_credit_ms=0.0,
         iter_ms=_rows("spec", 1, 16, C1_DP32_ITER_MS)),
-    # C1 on main (glm-8k1k-c1 plan 1): MTP k=3, B8, one request per iteration (c1_dp32_k1 + C1_K3_B8_VS_K1_B16_MS)
+    # C1 at glm-8k1k-c1 plan 1: MTP k=3, B8, one request per iteration (c1_dp32_k1 + C1_K3_B8_VS_K1_B16_MS)
     "c1_dp32_k3": InfxSteps(
         name="c1_dp32_k3",
         source="c1_dp32_k1 (merlin glm-8k1k-c1 j15, 96e5dd0) + the one-request checks' k=3 B8 - k=1 B16 (-0.613 ms)",
@@ -579,6 +603,13 @@ PRESETS["c128_k1_block"] = PRESETS["c128_k1_channel"].shifted(
 PRESETS["c64_k1_bf16"] = PRESETS["c64_k1"].shifted(
     "spec", 1, 16, PK_BF16_VS_FP32_MS, name="c64_k1_bf16",
     source="c64_k1 + the bf16 pooled-key front (-1.0 ms per k=1 B16 iteration)")
+# C1 on main (glm-8k1k-c1 plans 1 + 2): c1_dp32_k3's B8 rows and their solo form, which every one-request iteration
+# takes ("8s": the B8 rows + C1_SOLO_VS_FULL_MS)
+PRESETS["c1_dp32_k3_solo"] = replace(
+    PRESETS["c1_dp32_k3"], name="c1_dp32_k3_solo",
+    source="c1_dp32_k3 + the solo form's 34 KDA sites at 4 rows (kda.md issue 18 chain kernels: -1.1 ms)",
+    iter_ms=PRESETS["c1_dp32_k3"].iter_ms + tuple(("spec", 3, "8s", c, round(ms + C1_SOLO_VS_FULL_MS, 3))
+                                                  for _, _, _, c, ms in PRESETS["c1_dp32_k3"].iter_ms))
 
 # The latency layout's profile at this base (PR #120 settings.PROFILES["C1"]): one 64-rank replica, 4096-token chunks
 L64_C1 = {"replicas": 1, "world": 64, "slots": 3, "mtp_k": 0, "chunk": 4096}
@@ -592,7 +623,7 @@ _R = ("task", "job", "commit", "profile", "overrides", "mtp_k", "preset", "role"
       "iter_ms", "iterations", "prefill_steps", "prefill_ms", "al")
 _B8 = {"spec_rows": "8"}
 _B8K3 = {"spec_rows": "8", "mtp_k": 3}
-_B16K1 = {"spec_rows": "16", "mtp_k": 1}  # C1 before glm-8k1k-c1 plan 1
+_B16K1 = {"spec_rows": "16", "mtp_k": 1, "spec_solo": False}  # C1 before glm-8k1k-c1 plans 1 / 2
 MEASURED: dict[str, dict[str, Any]] = {f"{r[0]}/{r[1]}": dict(zip(_R, r)) for r in (
     ("glm-8k1k-c64-mtp-r1", "j2", "615848aa", "C64", None, 1, "c64_k1", "calibration",
      1056.37, 314.61, 640, 21.09, 11711, 38.70, 13055, 192, 1270.95, 1.858),
@@ -658,9 +689,10 @@ def reproduce(run: str) -> dict[str, Any]:
 # The stop line is 0.90 x the replay's value: every calibration and held-out run is within 3.2% of its replay.
 # The bands of main's configurations (calibration-8k1k-001b / 001c) also hold:
 # - C64: the bf16-front shift, -0.5 (front kernel alone) to -1.8 ms (merlin vs campaign checks);
-# - C1 on 32 ranks (k=3 B8): an in-run iteration from 0.25 ms under the table's (51.0) up to k=1 B16's j15 iteration
-#   (49.7); the checks' k=3 B8 p50 with no check-to-run offset, plus 0.12 ms for the 2 more live rows' 512 pools, gives
-#   49.95;
+# - C1 on 32 ranks (k=3 B8, plan 1): an in-run iteration from 0.25 ms under the table's (51.0) up to k=1 B16's j15
+#   iteration (49.7); the checks' k=3 B8 p50 with no check-to-run offset, plus 0.12 ms for the 2 more live rows' 512
+#   pools, gives 49.95. Its solo form (plan 2) adds the KDA sites' saving, from the kernels' 1.125 ms with no pad cost
+#   to 0.7 ms (plan 2's kill line): 52.8 with plan 1's high end, 50.7 with its low end;
 # - C16: merlin's k=3 B8 warm pairs against the campaign's, up to +0.7 ms an iteration.
 # `glm-8k1k-c1` is main's C1, the two 32-rank replicas. `glm-8k1k-c1@l64` is the latency layout (the l64 C1 band
 # above), if its stack lands.
@@ -676,9 +708,10 @@ EXPECTATIONS: dict[str, dict[str, Any]] = {
                     "basis": "c8-mtp-r1 j5 (PR #115 config); cross-check C16 k=3 from the same table"},
     "glm-8k1k-c16": {"profile": "C16", "overrides": None, "mtp_k": 3, "preset": "c16_k3", "band": (-0.03, 0.02),
                      "basis": "c16-mtp-r1 j4 (5eb50b7b; main's C16 configuration and switches); c8_k3 prices it -1.7%"},
-    "glm-8k1k-c1": {"profile": "C1", "overrides": None, "mtp_k": 3, "preset": "c1_dp32_k3", "band": (-0.018, 0.008),
+    "glm-8k1k-c1": {"profile": "C1", "overrides": None, "mtp_k": 3, "preset": "c1_dp32_k3_solo",
+                    "band": (-0.031, 0.009),
                     "basis": "no k=3 run of main's 32-rank C1: merlin C1 j15 (k=1 B16) + the one-request checks' "
-                             "k=3 B8 - k=1 B16 (-0.613 ms)"},
+                             "k=3 B8 - k=1 B16 (-0.613 ms) + the solo form's KDA sites at 4 rows (-1.1 ms)"},
     "glm-8k1k-c1@l64": {"profile": "C1", "overrides": L64_C1, "mtp_k": 0, "preset": "c1_l64", "band": (-0.06, 0.02),
                         "basis": "campaign l64 C1 j49 at the served commit the port names (5f413543); no merlin l64 "
                                  "run"},

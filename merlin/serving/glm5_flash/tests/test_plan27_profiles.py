@@ -230,16 +230,19 @@ def test_stub_profile_service(tmp_path, stub, name, n):
 def test_spec_warm_shapes_per_profile():
     """c64-mtp plan 1: with MTP k = 1 the C64 profile warms only the 16-row verify (routed MoE M 64, the block-scaled
     kernel's limit) on the spec context ladder, plus its plain 8-row determinism decode shape; R1 / C128 keep 16 / 32,
-    C16 / C8 (c16-mtp-r1 / c8-mtp-r1 plan 2) and C1 (glm-8k1k-c1 plan 1) their 8-row bucket, C2 / C4 the 16-row one."""
+    C16 / C8 (c16-mtp-r1 / c8-mtp-r1 plan 2) and C1 (glm-8k1k-c1 plan 1) their 8-row bucket, C2 / C4 the 16-row one.
+    glm-8k1k-c1 plan 2: C1 also warms its bucket's solo form ("8s", one live block) at every spec context bucket."""
     import dataclasses
 
     for name, rows in (("C64", (16,)), ("C32", (16,)), ("C16", (8,)), ("C8", (8,)), ("C1", (8,)), ("C2", (16,)),
                        ("C4", (16,)), ("R1", (16, 32)), ("C128", (16, 32))):
         p = S.PROFILES[name]
         e = dataclasses.replace(S.engine_config(prof=p), mtp_k=1)
-        assert e.spec_rows == rows
+        assert e.spec_rows == rows and e.spec_solo_rows == (8 if name == "C1" else 0)
         ws = S.warm_shapes(e)
-        assert [s for s in ws if s[0] == "spec"] == [("spec", B, C) for B in rows for C in S.SPEC_CONTEXT_BUCKETS]
+        solo = [("spec", 8, C, "solo") for C in S.SPEC_CONTEXT_BUCKETS] if name == "C1" else []
+        full = [("spec", B, C) for B in rows for C in S.SPEC_CONTEXT_BUCKETS]
+        assert [s for s in ws if s[0] == "spec"] == full + solo
         assert {s[1] for s in ws if s[0] == "decode"} == set(p.decode_buckets)
     e = dataclasses.replace(S.engine_config(prof=S.PROFILES["C64"]), mtp_k=1)
     assert e.dp * max(e.spec_rows) == 64  # the gathered verify rows of one replica's MoE call
@@ -254,6 +257,7 @@ def test_spec_warm_shapes_per_profile():
         assert (e3.spec_n, e3.spec_slots, e3.kda_ring, e3.kda_slots) == (4, 2, 4, e3.slots + 3 * 2)
         assert e3.spec_slots >= S.PROFILES[name].rows_per_group
         assert [e3.kslot(s_, j) for s_ in (1, 2) for j in range(4)] == [1, 17, 19, 21, 2, 18, 20, 22]
+        assert e3.spec_solo_rows == (8 if name == "C1" else 0)  # glm-8k1k-c1 plan 2: 2 blocks of 4, block 0 live
 
 
 def test_profile_mtp_default(monkeypatch):
