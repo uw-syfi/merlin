@@ -1,6 +1,6 @@
 """Plan 27 (i15): service profiles C1..C128 (`--profile C<N>`: /config profile "C<N>", bench_concurrency N) on today's
-layout and kernels, beside the unchanged default R1; C1 / C2 / C4 decode on the 64-rank latency layout (decode_layout
-"l64": one 64-rank replica, two prefill halves; tests/test_l64_service.py).
+layout and kernels, beside the unchanged default R1; C1 decodes on the 64-rank latency layout (decode_layout "l64": one
+64-rank replica, two prefill halves; tests/test_l64_service.py).
 
 Static: the profile table (rows per DP group = ceil(N / (replicas x dp)), decode buckets = the existing buckets up to
 the smallest one >= that, today's layout and 64 cores), the warmed shapes (only the profile's decode buckets), the
@@ -53,10 +53,10 @@ def test_profile_table():
             assert p.slots == 5 and p.rows_per_group == 4 and p.decode_buckets == (4, 8)
             assert p.continuous and p.arena_cp == 2 and p.cmax == 16384 and p.mtp_k == 1
             continue
-        if p.decode_layout == "l64":  # C1 / C2 / C4: one 64-rank replica, the 4096-row chunk, MTP k 3 on C1 only
-            assert name in ("C1", "C2", "C4") and (p.replicas, p.world, p.tp) == (1, 64, 8)
-            assert p.slots == (3 if name == "C1" else 2) and p.mtp_k == (3 if name == "C1" else 0) and p.chunk == 4096
-            assert p.concurrency == int(name[1:]) and p.rows_per_group == 1 and p.decode_buckets == (8,)
+        if p.decode_layout == "l64":  # C1: one 64-rank replica, the 4096-row chunk, its one-row bucket, MTP k 3
+            assert name == "C1" and (p.replicas, p.world, p.tp) == (1, 64, 8)
+            assert p.slots == 3 and p.mtp_k == 3 and p.chunk == 4096
+            assert p.concurrency == 1 and p.rows_per_group == 1 and p.decode_buckets == (1,)
             continue
         assert p.decode_layout == "dp" and (p.replicas, p.world, p.tp) == (S.REPLICAS, S.WORLD, S.TP) == (2, 32, 8)
         assert p.slots == (5 if name.startswith("AGENTX") else S.SLOTS) and S.SLOTS == 17  # AgentX stage 0: 4 request slots
@@ -96,9 +96,9 @@ def test_warm_shapes_per_profile(monkeypatch):
         p = S.PROFILES[f"C{n}"]
         ws = S.warm_shapes(S.engine_config(prof=p))
         assert {s[1] for s in ws if s[0] == "decode"} == set(p.decode_buckets)
-        if p.decode_layout == "l64":  # the 4096-row chunk: 3 prefill shapes + 9 decode shapes
+        if p.decode_layout == "l64":  # the 4096-row chunk: 3 prefill shapes + 9 one-row decode shapes
             assert [s for s in ws if s[0] == "prefill"] == [("prefill", 4096, C) for C in (4096, 8192, 9216)]
-            assert [s for s in ws if s[0] == "decode"] == [s for s in r1 if s[0] == "decode" and s[1] == 8]
+            assert [s for s in ws if s[0] == "decode"] == [("decode", 1, s[2]) for s in r1 if s[:2] == ("decode", 8)]
             continue
         assert [s for s in ws if s[0] == "prefill"] == [s for s in r1 if s[0] == "prefill"]
         assert set(ws) <= set(r1) and len(ws) == (20 if n == 128 else 11)
@@ -108,8 +108,7 @@ def _sched(name):
     p = S.PROFILES[name]
     e = S.engine_config(prof=p) if p.decode_layout == "l64" else _Cfg(p).e
     return ReplicaScheduler(e, S.EOS_IDS, chunk=p.chunk, max_rows=p.rows_per_group, warmed=S.warm_shapes(e),
-                            strict=True, wave_capacity=p.wave_capacity(e.dp, p.rows_per_group),
-                            max_active=S.max_active(p)), e
+                            strict=True, wave_capacity=p.wave_capacity(e.pgroups, p.rows_per_group)), e
 
 
 def _run(sched):
@@ -129,8 +128,8 @@ def _run(sched):
 
 @pytest.mark.parametrize("name,n_rep,want_groups,cap", [
     ("C1", 1, [1] + [0] * 7, 1),  # l64: one replica, 8 scheduler groups (dp 4 x 2 prefill halves): group 0 of half 0
-    ("C2", 2, [1, 1] + [0] * 6, 2),  # l64: one request per prefill half
-    ("C4", 4, [1, 1, 1, 1] + [0] * 4, 4),  # l64: groups 0 / 1 of each half
+    ("C2", 1, [1, 0, 0, 0], 1),  # one per replica (the frontend balances replicas)
+    ("C4", 2, [1, 1, 0, 0], 2),
     ("C8", 4, [1, 1, 1, 1], 4),
     ("C16", 8, [2, 2, 2, 2], 8),
     ("C64", 32, [8, 8, 8, 8], 32),
@@ -142,14 +141,15 @@ def test_scheduler_placement(name, n_rep, want_groups, cap):
     sched.apply_events([("add", i + 1, list(range(100, 100 + 3000 + 50 * i)), 5, True) for i in range(n_rep)])
     assert [len(g) for g in sched.groups] == want_groups
     shapes = _run(sched)
-    want_b = 16 if max(want_groups) > 8 else 8
+    want_b = 16 if max(want_groups) > 8 else 8 if e.decode_layout == "dp" else 1  # (C1: the one-row bucket)
     assert shapes and {s[1] for s in shapes} == {want_b}
     assert sched.stats.unwarmed_shapes == 0 and sched.stats.finished == n_rep and sched.stats.waves == 1
 
 
 def test_scheduler_c1_queues_extra_requests():
     """More requests than the profile's share (the check's 8 concurrent passkeys on a C1 service) still run: the latency
-    layout admits one request at a time (max_active 1), the rest wait in order, bucket 8, never an unwarmed shape."""
+    layout admits one request at a time (its wave capacity 1), the rest wait in order, bucket 1, never an unwarmed
+    shape."""
     sched, e = _sched("C1")
     sched.apply_events([("add", i + 1, list(range(200, 1200)), 3, True) for i in range(6)])
     assert [len(g) for g in sched.groups] == [1] + [0] * 7 and len(sched.waiting) == 5
@@ -242,44 +242,44 @@ def test_stub_profile_service(tmp_path, stub, name, n):
 def test_spec_warm_shapes_per_profile():
     """c64-mtp plan 1: with MTP k = 1 the C64 profile warms only the 16-row verify (routed MoE M 64, the block-scaled
     kernel's limit) on the spec context ladder, plus its plain 8-row determinism decode shape; R1 / C128 keep 16 / 32,
-    C16 / C8 (c16-mtp-r1 / c8-mtp-r1 plan 2) and C1 (glm-8k1k-c1 plan 1) their 8-row bucket, C2 / C4 the 16-row one.
-    glm-8k1k-c1 plan 2: C1 also warms its bucket's solo form ("8s", one live block) at every spec context bucket."""
+    C16 / C8 (c16-mtp-r1 / c8-mtp-r1 plan 2) their 8-row bucket, C2 / C4 the 16-row one. C1 decodes on the latency
+    layout: no "dp" verify shapes (its MTP runs inside the latency decoder)."""
     import dataclasses
 
-    for name, rows in (("C64", (16,)), ("C32", (16,)), ("C16", (8,)), ("C8", (8,)), ("C1", (8,)), ("C2", (16,)),
-                       ("C4", (16,)), ("R1", (16, 32)), ("C128", (16, 32))):
+    for name, rows in (("C64", (16,)), ("C32", (16,)), ("C16", (8,)), ("C8", (8,)), ("C2", (16,)), ("C4", (16,)),
+                       ("R1", (16, 32)), ("C128", (16, 32))):
         p = S.PROFILES[name]
         e = dataclasses.replace(S.engine_config(prof=p), mtp_k=1)
-        assert e.spec_rows == rows and e.spec_solo_rows == (8 if name == "C1" else 0)
+        assert e.spec_rows == rows and e.spec_solo_rows == 0
         ws = S.warm_shapes(e)
-        solo = [("spec", 8, C, "solo") for C in S.SPEC_CONTEXT_BUCKETS] if name == "C1" else []
-        full = [("spec", B, C) for B in rows for C in S.SPEC_CONTEXT_BUCKETS]
-        assert [s for s in ws if s[0] == "spec"] == full + solo
+        assert [s for s in ws if s[0] == "spec"] == [("spec", B, C) for B in rows for C in S.SPEC_CONTEXT_BUCKETS]
         assert {s[1] for s in ws if s[0] == "decode"} == set(p.decode_buckets)
+    e1 = dataclasses.replace(S.engine_config(prof=S.PROFILES["C1"]), mtp_k=3)
+    assert e1.decode_layout == "l64" and not e1.dp_spec and e1.kda_slots == e1.slots and e1.spec_solo_rows == 0
+    assert not [s for s in S.warm_shapes(e1) if s[0] == "spec"]
     e = dataclasses.replace(S.engine_config(prof=S.PROFILES["C64"]), mtp_k=1)
     assert e.dp * max(e.spec_rows) == 64  # the gathered verify rows of one replica's MoE call
     e = dataclasses.replace(S.engine_config(prof=S.PROFILES["C32"]), mtp_k=3)  # c32r1 plan 2: k 3, 4 x 4 rows
     assert e.dp * max(e.spec_rows) == 64 and max(e.spec_rows) // 4 >= S.PROFILES["C32"].rows_per_group
     assert (e.spec_n, e.spec_slots, e.kda_ring, e.kda_slots) == (4, 4, 4, e.slots + 3 * 4)
     assert [e.kslot(s_, j) for s_ in (1, 4) for j in range(4)] == [1, 17, 21, 25, 4, 20, 24, 28]
-    # c16-mtp-r1 / c8-mtp-r1 plan 2, glm-8k1k-c1 plan 1: k 3 = 2 / 1 / 1 requests x 4 rows, ring of 4 KDA slots
-    for name in ("C16", "C8", "C1"):
+    # c16-mtp-r1 / c8-mtp-r1 plan 2: k 3 = 2 / 1 requests x 4 rows, ring of 4 KDA slots
+    for name in ("C16", "C8"):
         e3 = dataclasses.replace(S.engine_config(prof=S.PROFILES[name]), mtp_k=3)
         assert e3.dp * max(e3.spec_rows) == 32  # routed MoE M 32
         assert (e3.spec_n, e3.spec_slots, e3.kda_ring, e3.kda_slots) == (4, 2, 4, e3.slots + 3 * 2)
         assert e3.spec_slots >= S.PROFILES[name].rows_per_group
         assert [e3.kslot(s_, j) for s_ in (1, 2) for j in range(4)] == [1, 17, 19, 21, 2, 18, 20, 22]
-        assert e3.spec_solo_rows == (8 if name == "C1" else 0)  # glm-8k1k-c1 plan 2: 2 blocks of 4, block 0 live
+        assert e3.spec_solo_rows == 0
 
 
 def test_profile_mtp_default(monkeypatch):
     """c16-mtp-r1 plan 2 / c32r1 plan 2: with GLM_MTP unset the frontend serves the profile's draft length (C8, C16,
-    C32 k 3, the latency layout's C1 k 3 (its own MTP) and C2 / C4 k 0, the other 8k1k profiles k 1) and exports it to
-    the ranks; an explicit GLM_MTP wins."""
-    k3, k0 = {"C8", "C16", "C32", "C1"}, {"C2", "C4"}
+    C32 k 3, C1 k 3 on the latency layout, the other 8k1k profiles k 1) and exports it to the ranks; an explicit GLM_MTP
+    wins."""
+    k3 = {"C1", "C8", "C16", "C32"}
     assert all(S.PROFILES[n].mtp_k == 3 for n in k3)
-    assert all(S.PROFILES[n].mtp_k == 0 for n in k0)
-    assert all(p.mtp_k == 1 for n, p in S.PROFILES.items() if n not in k3 | k0 and not n.startswith("AGENTX"))
+    assert all(p.mtp_k == 1 for n, p in S.PROFILES.items() if n not in k3 and not n.startswith("AGENTX"))
     assert all(p.mtp_k == 3 for n, p in S.PROFILES.items() if n.startswith("AGENTX"))  # AgentX stage 0: k 3
     old = S.MTP_K
     try:
@@ -295,7 +295,7 @@ def test_profile_mtp_default(monkeypatch):
         monkeypatch.delenv("GLM_MTP", raising=False)
         assert S.apply_profile_mtp("C64") == 1 == S.MTP_K and os.environ["GLM_MTP"] == "1"
         monkeypatch.delenv("GLM_MTP", raising=False)
-        assert S.apply_profile_mtp("C1") == 3 == S.MTP_K and S.engine_config(prof=S.PROFILES["C1"]).l64_mtp_k == 3
+        assert S.apply_profile_mtp("C1") == 3 == S.MTP_K and S.engine_config(prof=S.PROFILES["C1"]).mtp_k == 3
         monkeypatch.setenv("GLM_MTP", "0")
         assert S.apply_profile_mtp("C32") == 0 == S.MTP_K
     finally:

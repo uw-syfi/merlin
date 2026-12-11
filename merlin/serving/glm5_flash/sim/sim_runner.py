@@ -322,7 +322,7 @@ class Glm5SimRunner:
             pcfg["page_bytes"], pcfg["snap_bytes"] = host_unit_bytes(tp=ecfg.tp, mtp_k=self.mtp_k)
         coalesce = S.coalesce_config(prof)
         defer_steps = S.prefill_defer_steps(prof)
-        wave_cap = prof.wave_capacity(ecfg.dp, cap)
+        wave_cap = prof.wave_capacity(ecfg.pgroups, cap)
 
         self.replicas: list[_ReplicaState] = []
         for r in range(prof.replicas):
@@ -339,7 +339,6 @@ class Glm5SimRunner:
                 prefix=pcfg,
                 coalesce=coalesce,
                 defer_steps=defer_steps,
-                max_active=S.max_active(prof),  # the latency layout (C1 / C2 / C4): N admitted at a time
             )
             self.replicas.append(_ReplicaState(replica_id=r, sched=sched))
         # Issue 19: sticky-wait accounting (prefix-cache profiles only)

@@ -1,4 +1,4 @@
-"""The latency layout's MTP (C1, `EngineConfig.l64_mtp_k`) on the CPU (no device, no model): the speculative loop
+"""The latency layout's MTP (C1, `EngineConfig.mtp_k` on decode_layout "l64") on the CPU (no device, no model): the speculative loop
 (engine/l64_spec.py `SpecDriver`) on a fake latency decoder, the draft region's tensor glue (`l64.r_spec_draft`,
 `r_mtp_first`), the MTP prompt fill (`l64_spec.r_mtp_fill`) and its handoff (`l64.r_handoff_mtp`), the engine's
 speculative launch / collect, the scheduler's token lists, and the service wiring (profile, warm-up rows, /config).
@@ -506,8 +506,8 @@ def test_mtp_fill_launch_rows(monkeypatch):
 
 # ------------------------------------------------------------------------------------------- the engine
 def _engine(k=3):
-    e = EngineConfig(world=32, tp=8, slots=3, cmax=S.CMAX, prefill_buckets=S.PREFILL_BUCKETS, decode_buckets=(8,),
-                     context_buckets=S.CONTEXT_BUCKETS, decode_layout="l64", l64_rows=1, halves=2, l64_mtp_k=k)
+    e = EngineConfig(world=32, tp=8, slots=3, cmax=S.CMAX, prefill_buckets=S.PREFILL_BUCKETS, decode_buckets=(1,),
+                     context_buckets=S.CONTEXT_BUCKETS, decode_layout="l64", mtp_k=k)
     eng = object.__new__(E.Engine)
     eng.ecfg, eng.dev, eng._stage, eng.layers, eng.tp, eng.dp = e, torch.device("cpu"), {}, [], e.tp, e.dp
     eng.world, eng.halves, eng.half = e.world, e.halves, 0
@@ -534,7 +534,7 @@ def test_engine_spec_launch_and_collect():
     rows[3] = [DecodeRow(2, len(prompt) - 1, prompt[-1])]
     h = eng.decode_launch(rows)
     assert handoffs == [("kda/dsa", 32, 1, 2, 2), ("mtp", 32, 1, 2, 2)]
-    assert h.shape == ("decode", 8, 2048) and h.groups == [0, 0, 0, 1, 0, 0, 0, 0]
+    assert h.shape == ("decode", 1, 2048) and h.groups == [0, 0, 0, 1, 0, 0, 0, 0]
     ids = eng.collect(h)
     toks = ids[3][0]
     assert isinstance(toks, list) and ids[:3] == [[], [], []] and toks == plain(prompt, len(toks))
@@ -563,7 +563,7 @@ def _sched_c1(monkeypatch):
     p = S.PROFILES["C1"]
     e = S.engine_config(prof=p)
     return ReplicaScheduler(e, S.EOS_IDS, chunk=p.chunk, max_rows=1, warmed=S.warm_shapes(e), strict=True,
-                            wave_capacity=p.wave_capacity(e.dp, 1), max_active=S.max_active(p))
+                            wave_capacity=p.wave_capacity(e.pgroups, 1))
 
 
 @pytest.mark.parametrize("stop", ["length", "eos"])
@@ -621,8 +621,8 @@ def test_scheduler_chunks_carry_the_next_prompt_token(monkeypatch):
 def test_c1_serves_mtp_k3(monkeypatch):
     monkeypatch.delenv("GLM_MTP", raising=False)
     monkeypatch.delenv(S.STUB_FLAG, raising=False)
-    assert S.PROFILES["C1"].mtp_k == S.L64_MTP_K == 3
-    assert [S.engine_config(prof=S.PROFILES[n]).l64_mtp_k for n in ("C1", "C2", "C4")] == [3, 0, 0]
+    e = S.engine_config(prof=S.PROFILES["C1"])
+    assert S.PROFILES["C1"].mtp_k == e.mtp_k == 3 and e.decode_layout == "l64" and not e.dp_spec
 
 
 def test_warm_rows_and_pipeline(monkeypatch):
@@ -635,13 +635,14 @@ def test_warm_rows_and_pipeline(monkeypatch):
     e = S.engine_config(prof=S.PROFILES["C1"])
     assert W.l64_spec_warm_off(e) == 14
     for C_ in e.context_buckets:
-        b = W.full_width_rows(e, 8, C_)
+        b = W.full_width_rows(e, 1, C_)
         (row,) = b[0]
-        assert row.pos == C_ - 15 and e.decode_shape(1, row.pos) == (8, C_)
+        assert row.pos == C_ - 15 and e.decode_shape(1, row.pos) == (1, C_)
         p = row.pos + 1
         assert max(p + 2 * 3 - 1, p + 3 * 3) <= C_ - 1  # the fresh and the ahead iteration's bounds
-    e0 = S.engine_config(prof=S.PROFILES["C4"])
-    assert W.full_width_rows(e0, 8, 4096)[0][0].pos == 4095
+    monkeypatch.setenv("GLM_MTP", "0")  # (C1 without MTP)
+    e0 = S.engine_config(prof=S.PROFILES["C1"])
+    assert W.l64_spec_warm_off(e0) == 0 and W.full_width_rows(e0, 1, 4096)[0][0].pos == 4095
     monkeypatch.setattr(S, "DECODE_PIPELINE", True)
     assert W.pipeline_launcher(type("Eng", (), {"l64spec": object()})()) is None
 
@@ -662,5 +663,5 @@ def test_config_reports_the_latency_mtp(monkeypatch):
     svc.replicas = [SimpleNamespace(index=0, info={"row_cap": 1})]
     svc.prefix = None
     cfg = svc.config()
-    assert cfg["mtp_draft_tokens"] == 3 and cfg["mtp_verify_rows"] == 4 and cfg["mtp"] == frontend.L64_MTP_TEXT
+    assert cfg["mtp_draft_tokens"] == 3 and cfg["mtp_verify_rows"] == 4 and "latency layout" in cfg["mtp"]
     assert "spec_rows" not in cfg and cfg["decode_rows"] == 1 and cfg["decode_layout"].startswith("l64: ")

@@ -195,20 +195,6 @@ class Replica:
                 self.svc.on_message(self, msg)
 
 
-# /config "mtp" of a latency-layout profile with MTP (C1: EngineConfig.l64_mtp_k, neuron/engine/l64_spec.py)
-L64_MTP_TEXT = ("MTP k = mtp_draft_tokens on the latency layout with the checkpoint's MTP layer (layers.45: eh_proj, "
-                "enorm / hnorm, its DSA attention on its own caches at 2 heads per rank, its MoE in 64 expert slices, "
-                "shared_head.norm; the main embedding and lm_head; hidden = the main model's final normed hidden, "
-                "the chained drafts' shared_head.norm(z)). The prefill halves fill the MTP layer's caches over the "
-                "prompt; a request's first drafts are the MTP step at its last prompt position. One iteration = two "
-                "launches: the verify (k + 1 rows of the request, one launch: the KDA layers chain the rows in one "
-                "kernel and keep every post-row state, the layer sums inside the mHC kernels) and the draft launch "
-                "(acceptance on device: real = the longest prefix of drafts equal to the verify's greedy ids, plus "
-                "the bonus; synthetic = a from deterministic error diffusion to mtp_al; then the MTP layer over the "
-                "verify's rows and k - 1 chained one-row steps); the host reads one iteration late, identically in "
-                "both modes; temperature 0 only")
-
-
 class Service:
     def __init__(self, args):
         self.args = args
@@ -518,8 +504,10 @@ class Service:
             "chips": (self.prof.replicas * self.world) // S.CORES_PER_CHIP,
             "max_context": S.max_context(self.prof), "bench_concurrency": bench, "bench_concurrency_basis": basis,
             **({"mtp_draft_tokens": S.MTP_K, "mtp_al": S.mtp_al(), "mtp_accept": S.MTP_ACCEPT,
-                "mtp": L64_MTP_TEXT, "mtp_verify_rows": S.MTP_K + 1}
-               if S.MTP_K and getattr(e, "l64_mtp_k", 0) else
+                "mtp": "MTP k = mtp_draft_tokens on the latency layout (neuron/engine/l64_spec.py): per iteration "
+                       "one verify launch of the request's k + 1 rows, then on-device acceptance and the next k "
+                       "drafts; temperature 0 only", "mtp_verify_rows": S.MTP_K + 1}
+               if S.MTP_K and e.decode_layout == "l64" else
                {"mtp_draft_tokens": S.MTP_K, "mtp_al": S.mtp_al(), "mtp_accept": S.MTP_ACCEPT,
                 "mtp": "gpu-mtp plan 4 / c8-mtp plan 1: MTP k = mtp_draft_tokens with the checkpoint's MTP layer "
                        "(layers.45: eh_proj, enorm / hnorm, its DSA attention on its own caches, its MoE (layer 44's "
@@ -536,21 +524,10 @@ class Service:
             "tp": e.tp, "dp": e.dp, "ep": e.world, "prefill_buckets": list(e.prefill_buckets),
             "decode_buckets": list(e.decode_buckets), "context_buckets": list(e.context_buckets), "slots": e.slots,
             "cmax": e.cmax, "chunk": S.chunk(self.prof), "arena_tokens": e.arena_tokens,
-            **({"decode_layout": "l64: prefill on two 32-rank halves of the 64 cores, each the TP8 x DP4 / EP32 layout "
-                                 "above and prefilling its own requests (request i of a wave to DP group i // 2 of half "
-                                 f"i % 2); decode of up to {e.l64_rows} request(s) at a time on all 64 ranks in one "
-                                 f"{e.l64_rows}-row step (padded): residual streams replicated, KDA / DSA at 2 heads per "
-                                 "rank (TP32), every routed and the shared expert in 64 slices of 32 features (rank r "
-                                 "holds slice r of every expert), "
-                                 + ("router fused into the slice kernel, the layer sums inside the mHC boundary kernels"
-                                    if e.l64_rows == 1 else
-                                    "router in fp32 from the bf16 gate, one (row, expert) item per routed pair, one fp32 "
-                                    "all_reduce per layer sum (no op reduces across rows)")
-                                 + "; a request's KDA / DSA state is copied from its prefill half at its first decode "
-                                   "step (merlin/serving/glm5_flash/neuron/engine/l64.py)",
-                "decode_tp": 32, "decode_ep": "64 expert slices", "max_active_requests": S.max_active(self.prof),
-                "decode_rows": e.l64_rows, "prefill_xhalf": S.prefill_xhalf(e)}
-               if getattr(e, "decode_layout", "dp") == "l64" else {}),
+            **({"decode_layout": "l64: prefill on two 32-rank halves (the layout above), decode on all 64 ranks "
+                                 "(neuron/engine/l64.py)", "decode_tp": 32, "decode_ep": "64 expert slices",
+                "decode_rows": e.l64_rows, "prefill_xhalf": e.prefill_xhalf}
+               if e.decode_layout == "l64" else {}),
             **({"arena_cp": e.arena_cp, "arena_logical_tokens": e.arena_tokens * e.arena_cp,
                 "arena_layout": "AgentX stage 3a: the DSA latent / pooled-key arena striped over the TP group (logical "
                                 "2048-token page p on TP rank p % arena_cp), exact sharded top-2048 indexer (local "

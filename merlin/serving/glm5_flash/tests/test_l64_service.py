@@ -1,8 +1,9 @@
-"""The latency decode layout's service wiring on the CPU (no device, no model): the "l64" profiles' derived settings
-(settings.l64_layout: engine_world = world / 2, l64_rows = max_active = concurrency) and engine configs, the
-scheduler over both prefill halves (pgroups = dp x 2 groups, request i of a wave to DP group i // 2 of half i % 2, at
-most max_active admitted, `Plan.need_ids` only when a prompt's head id is used), the worker's warm-up rows and
-prefill items, and /config's layout block.
+"""The latency decode layout's service wiring on the CPU (no device, no model): an "l64" profile's engine config
+(settings.l64_config: two prefill halves of world / 2 ranks, the latency decode's rows = its one decode bucket = its
+concurrency), the scheduler over both prefill halves (pgroups = dp x 2 groups, request i of a wave to DP group i // 2
+of half i % 2, at most the wave capacity admitted, `Plan.need_ids` only when a prompt's head id is used), the worker's
+warm-up rows and prefill items, and /config's layout block. C1 is the one "l64" profile; L2 / L4 are the multi-row
+layouts (2 / 4 requests at a time, no MTP) that the latency decoder also serves.
 
     python3 -m pytest -q merlin/serving/glm5_flash/tests/test_l64_service.py
 
@@ -19,7 +20,12 @@ import pytest
 from merlin.serving.glm5_flash.service import settings as S
 from merlin.serving.glm5_flash.service.scheduler import DecodeRow, PrefillChunk, ReplicaScheduler
 
-L64 = ("C1", "C2", "C4")
+def _rows(n: int):
+    """An "l64" profile of n decode rows (no MTP, 2 request slots per prefill group)."""
+    return dataclasses.replace(S.PROFILES["C1"], name=f"L{n}", concurrency=n, decode_buckets=(n,), slots=2, mtp_k=0)
+
+
+PROF = {"C1": S.PROFILES["C1"], "L2": _rows(2), "L4": _rows(4)}
 
 
 @pytest.fixture(autouse=True)
@@ -27,41 +33,41 @@ def _no_stub(monkeypatch):
     monkeypatch.delenv(S.STUB_FLAG, raising=False)
 
 
-def test_layout_derivation():
-    for name, n in zip(L64, (1, 2, 4)):
-        assert S.l64_layout(S.PROFILES[name]) == {"engine_world": 32, "l64_rows": n, "max_active": n}
-        assert S.max_active(S.PROFILES[name]) == n
-    for name, p in S.PROFILES.items():
-        if name not in L64:
-            assert p.decode_layout == "dp" and S.l64_layout(p) is None and S.max_active(p) is None
-    for bad in (dict(decode_layout="tp"), dict(replicas=2), dict(world=32), dict(concurrency=None)):
+def test_l64_config(monkeypatch):
+    monkeypatch.delenv("GLM_MTP", raising=False)
+    for name, n in zip(PROF, (1, 2, 4)):
+        assert S.l64_config(PROF[name]) == {"decode_layout": "l64", "world": 32, "mtp_k": 3 if n == 1 else 0}
+    assert [name for name, p in S.PROFILES.items() if p.decode_layout == "l64"] == ["C1"]
+    for bad in (dict(replicas=2), dict(world=32), dict(decode_buckets=(8,)), dict(concurrency=2)):
         with pytest.raises(ValueError):
-            S.l64_layout(dataclasses.replace(S.PROFILES["C1"], **bad))
+            S.l64_config(dataclasses.replace(S.PROFILES["C1"], **bad))
 
 
-@pytest.mark.parametrize("name,rows,slots,k", [("C1", 1, 3, 3), ("C2", 2, 2, 0), ("C4", 4, 2, 0)])
+@pytest.mark.parametrize("name,rows,slots,k", [("C1", 1, 3, 3), ("L2", 2, 2, 0), ("L4", 4, 2, 0)])
 def test_engine_config(monkeypatch, name, rows, slots, k):
-    """The latency layout runs its own MTP (`l64_mtp_k`: C1 k 3 by default, never the "dp" verify's mtp_k); GLM_MTP
-    may switch C1's off (0) and is refused for any other k, and for C2 / C4 for any k but 0."""
+    """The latency layout's MTP is mtp_k (C1: k 3 by default) and turns the "dp" verify off (`dp_spec`: no ring KDA
+    slots, no verify shapes); GLM_MTP may switch C1's off (0) and is refused for any other k, and for the multi-row
+    layouts for any k but 0."""
     monkeypatch.delenv("GLM_MTP", raising=False)
     monkeypatch.setattr(S, "MTP_K", 1)  # (the module default without apply_profile_mtp, e.g. the simulator's runner)
-    e = S.engine_config(prof=S.PROFILES[name])
+    e = S.engine_config(prof=PROF[name])
     assert (e.world, e.tp, e.dp, e.halves, e.pgroups) == (32, 8, 4, 2, 8)
-    assert (e.decode_layout, e.l64_rows, e.slots, e.mtp_k, e.l64_mtp_k) == ("l64", rows, slots, 0, k)
-    assert e.prefill_buckets == (4096,) and e.decode_buckets == (8,) and e.context_buckets == S.CONTEXT_BUCKETS
-    assert S.topology(S.PROFILES[name]) == (64, 8)  # the frontend launches one 64-rank replica
+    assert (e.decode_layout, e.l64_rows, e.slots, e.mtp_k, e.dp_spec) == ("l64", rows, slots, k, False)
+    assert e.kda_slots == slots and e.prefill_xhalf == (rows == 1)
+    assert e.prefill_buckets == (4096,) and e.decode_buckets == (rows,) and e.context_buckets == S.CONTEXT_BUCKETS
+    assert S.topology(PROF[name]) == (64, 8)  # the frontend launches one 64-rank replica
     for bad in ("1", "2") + (("3",) if rows > 1 else ()):  # an unserved k on an l64 profile: refused
         monkeypatch.setenv("GLM_MTP", bad)
-        with pytest.raises(ValueError, match="serves MTP k"):
-            S.engine_config(prof=S.PROFILES[name])
+        with pytest.raises(ValueError, match="MTP k"):
+            S.engine_config(prof=PROF[name])
     monkeypatch.setenv("GLM_MTP", "0")
-    assert (S.engine_config(prof=S.PROFILES[name]).mtp_k, S.engine_config(prof=S.PROFILES[name]).l64_mtp_k) == (0, 0)
+    assert S.engine_config(prof=PROF[name]).mtp_k == 0
     if rows == 1:
         monkeypatch.setenv("GLM_MTP", "3")
-        assert S.engine_config(prof=S.PROFILES[name]).l64_mtp_k == 3
+        assert S.engine_config(prof=PROF[name]).mtp_k == 3
     monkeypatch.setenv(S.STUB_FLAG, "1")  # the CPU stub serves the profile on its own "dp" layout
-    st = S.engine_config(prof=S.PROFILES[name])
-    assert (st.decode_layout, st.halves, st.slots, st.pgroups) == ("dp", 1, S.SLOTS, st.dp)
+    st = S.engine_config(prof=PROF[name])
+    assert (st.decode_layout, st.halves, st.slots, st.pgroups, st.prefill_xhalf) == ("dp", 1, S.SLOTS, st.dp, False)
 
 
 def test_dsa_prefill_selftest_runs_the_served_chunk(monkeypatch):
@@ -73,8 +79,8 @@ def test_dsa_prefill_selftest_runs_the_served_chunk(monkeypatch):
     monkeypatch.delenv("GLM_MTP", raising=False)
     e = S.engine_config(prof=S.PROFILES["C8"])
     assert selftest.dsa_prefill_cases(e) == selftest.DSA_PREFILL_CASES
-    for name in L64:
-        e = S.engine_config(prof=S.PROFILES[name])
+    for p in PROF.values():
+        e = S.engine_config(prof=p)
         cases = selftest.dsa_prefill_cases(e)
         assert cases == {"dsa_prefill_c8192": (8192, 4096, 4096), "dsa_prefill_c9216_pad": (9216, 8192, 1000)}
         for C, start, nv in cases.values():
@@ -84,23 +90,22 @@ def test_dsa_prefill_selftest_runs_the_served_chunk(monkeypatch):
 
 
 def test_dp_profiles_keep_their_engine_config(monkeypatch):
-    for name, p in S.PROFILES.items():
-        if name in L64:
+    for p in S.PROFILES.values():
+        if p.decode_layout == "l64":
             continue
         e = S.engine_config(prof=p)
-        assert (e.decode_layout, e.l64_rows, e.halves, e.pgroups) == ("dp", 1, 1, e.dp) and e.world == p.world
+        assert (e.decode_layout, e.halves, e.pgroups, e.prefill_xhalf) == ("dp", 1, e.dp, False) and e.world == p.world
 
 
 def _sched(name, **kw):
-    p = S.PROFILES[name]
+    p = PROF[name]
     e = S.engine_config(prof=p)
     return ReplicaScheduler(e, S.EOS_IDS, chunk=p.chunk, max_rows=p.rows_per_group, warmed=S.warm_shapes(e),
-                            strict=True, wave_capacity=p.wave_capacity(e.dp, p.rows_per_group),
-                            max_active=S.max_active(p), **kw), e
+                            strict=True, wave_capacity=p.wave_capacity(e.pgroups, p.rows_per_group), **kw), e
 
 
 def test_scheduler_alternates_halves_and_caps_admission():
-    sched, e = _sched("C4")
+    sched, e = _sched("L4")
     assert sched.dp == e.pgroups == 8 and sched.wave_capacity() == 4
     sched.apply_events([("add", i + 1, list(range(300, 300 + 5000 + 10 * i)), 4, True) for i in range(6)])
     assert [len(g) for g in sched.groups] == [1, 1, 1, 1, 0, 0, 0, 0] and len(sched.waiting) == 2
@@ -120,11 +125,11 @@ def test_scheduler_alternates_halves_and_caps_admission():
         sched.apply_tokens(plan, ids)
         plan = sched.plan()
     assert sched.stats.finished == 6 and sched.stats.waves == 2 and sched.stats.unwarmed_shapes == 0
-    assert {s for s in shapes if s[0] == "decode"} == {("decode", 8, 6144)}
+    assert {s for s in shapes if s[0] == "decode"} == {("decode", 4, 6144)}
 
 
 def test_need_ids_only_when_a_prompt_ends_in_the_step():
-    sched, _ = _sched("C2")
+    sched, _ = _sched("L2")
     sched.apply_events([("add", 1, [5], 3, True), ("add", 2, list(range(100, 5200)), 3, True)])
     plan = sched.plan()  # a one-token prompt (its head id is its first token) and a 5099-token prompt's first chunk
     assert plan.kind == "prefill" and plan.need_ids
@@ -140,15 +145,15 @@ def test_dp_scheduler_unchanged():
     p = S.PROFILES["C8"]
     e = S.engine_config(prof=p)
     sched = ReplicaScheduler(e, S.EOS_IDS, max_rows=p.rows_per_group, wave_capacity=p.wave_capacity(e.dp, 1))
-    assert sched.dp == e.dp == 4 and sched.max_active is None and sched.wave_capacity() == 4
+    assert sched.dp == e.dp == 4 and sched.wave_capacity() == 4
 
 
 def test_full_width_rows():
     from merlin.serving.glm5_flash.service.worker import full_width_rows
 
-    for name, rows in (("C1", 1), ("C2", 2), ("C4", 4)):
-        e = S.engine_config(prof=S.PROFILES[name])
-        b = full_width_rows(e, 8, 9216, salt=1)
+    for name, rows in (("C1", 1), ("L2", 2), ("L4", 4)):
+        e = S.engine_config(prof=PROF[name])
+        b = full_width_rows(e, rows, 9216, salt=1)
         assert len(b) == 8 and [len(g) for g in b] == [1] * rows + [0] * (8 - rows)
         flat = [r for g in b for r in g]
         assert all(r.slot == 0 and r.pos == 9215 for r in flat) and len({r.token for r in flat}) == rows
@@ -157,7 +162,7 @@ def test_full_width_rows():
 
 
 class _WarmEngine:
-    """The launch surface `worker.warmup` drives, recording its calls (an l64 C4 engine: pgroups 8, 4 rows)."""
+    """The launch surface `worker.warmup` drives, recording its calls (an l64 L4 engine: pgroups 8, 4 rows)."""
 
     def __init__(self, ecfg):
         self.e, self.calls = ecfg, []
@@ -178,9 +183,8 @@ class _WarmEngine:
 def test_warmup_drives_the_launch_groups(monkeypatch):
     from merlin.serving.glm5_flash.service import worker
 
+    e = S.engine_config(prof=PROF["L4"])
     monkeypatch.setenv(S.STUB_FLAG, "1")  # (no device cache release)
-    e = dataclasses.replace(S.engine_config(prof=S.PROFILES["C2"]), decode_layout="l64", l64_rows=4, halves=2,
-                            slots=2, prefill_buckets=(4096,))
     eng = _WarmEngine(e)
     seen = []
 
@@ -199,28 +203,27 @@ def test_config_reports_the_layout(monkeypatch):
     pytest.importorskip("aiohttp")
     from merlin.serving.glm5_flash.service import frontend
 
-    for name, rows in (("C1", 1), ("C4", 4), ("C8", None)):
+    for name, rows in (("C1", 1), ("L4", 4), ("C8", None)):
         svc = object.__new__(frontend.Service)
-        svc.prof = S.PROFILES[name]
+        svc.prof = PROF.get(name) or S.PROFILES[name]
         svc.world, _ = S.topology(svc.prof)
         svc.ecfg = S.engine_config(prof=svc.prof)
         svc.replicas = [SimpleNamespace(index=i, info={"row_cap": 1}) for i in range(svc.prof.replicas)]
         svc.prefix = None
         cfg = svc.config()
         if rows is None:
-            assert "decode_layout" not in cfg and "max_active_requests" not in cfg and cfg["replicas"] == 2
+            assert "decode_layout" not in cfg and "decode_rows" not in cfg and cfg["replicas"] == 2
             continue
         assert cfg["decode_layout"].startswith("l64: ") and cfg["decode_tp"] == 32 and cfg["decode_rows"] == rows
-        assert cfg["max_active_requests"] == rows and cfg["bench_concurrency"] == rows and cfg["mtp_draft_tokens"] == 0
+        assert cfg["bench_concurrency"] == rows and cfg["mtp_draft_tokens"] == 0
         assert (cfg["replicas"], cfg["cores"], cfg["chips"], cfg["tp"], cfg["dp"], cfg["chunk"]) == (1, 64, 16, 8, 4, 4096)
-        assert ("router fused" in cfg["decode_layout"]) == (rows == 1)
-        assert cfg["prefill_xhalf"] == (rows == 1 and not S.stub_enabled())  # C1's cross-half wavefront prefill
+        assert cfg["prefill_xhalf"] == (rows == 1)  # C1's cross-half wavefront prefill
 
 
 def test_prefill_items_cover_both_halves():
     """Every rank passes the same pgroups-long item list; group v belongs to half v % 2 (the engine launches
     items[half::2])."""
-    e = S.engine_config(prof=S.PROFILES["C4"])
+    e = S.engine_config(prof=PROF["L4"])
     items = [PrefillChunk(1, 0, [1] * 10) if v < 4 else None for v in range(e.pgroups)]
     assert [v % e.halves for v, it in enumerate(items) if it] == [0, 1, 0, 1]
     assert [items[h::e.halves] for h in (0, 1)][1][:2] == [items[1], items[3]]
@@ -237,7 +240,7 @@ class _DetEngine:
         import torch
 
         self.torch = torch
-        self.ecfg = S.engine_config(prof=S.PROFILES[name])
+        self.ecfg = S.engine_config(prof=PROF[name])
         self.l64 = SimpleNamespace(rank=0, dev=torch.device("cpu"), tpm=torch.ones(1))
         self._l64_dirty, self.pre, self.lat, self.leak = set(), {}, {}, leak
 
@@ -290,7 +293,7 @@ class _DetEngine:
         return out
 
 
-@pytest.mark.parametrize("name", ["C1", "C2", "C4"])
+@pytest.mark.parametrize("name", ["C1", "L2", "L4"])
 def test_determinism_cases_l64(name):
     from merlin.serving.glm5_flash.service import selftest
 
@@ -301,7 +304,7 @@ def test_determinism_cases_l64(name):
     want = ["determinism_prefill", "determinism_decode_b8", "determinism_pipeline"]
     if R > 1:
         want += ["l64_ar"] * (2 * len({2, 4, R})) + ["l64_rows"]
-    if S.PROFILES[name].prefill_xhalf:  # C1: the cross-half wavefront prefill (emulated in test_l64_xhalf.py)
+    if eng.ecfg.prefill_xhalf:  # C1: the cross-half wavefront prefill (emulated in test_l64_xhalf.py)
         want += ["xhalf_prefill"]
     assert names == want
     for t, fn in cases:
@@ -320,13 +323,12 @@ def test_determinism_cases_l64(name):
 
 
 def test_sim_runner_schedules_like_the_service(monkeypatch):
-    """The simulator's replay builds the l64 profiles' scheduler as the service does (its cost model still prices
-    the "dp" decode step: the latency layout's step is not modelled)."""
+    """The simulator's replay builds C1's scheduler as the service does (its cost model still prices the "dp" decode
+    step: neither the latency layout's step nor its MTP is modelled)."""
     from merlin.serving.glm5_flash.sim.sim_runner import Glm5SimRunner
 
     monkeypatch.delenv("GLM_MTP", raising=False)
-    for name, n in zip(L64, (1, 2, 4)):
-        r = Glm5SimRunner(S.PROFILES[name])
-        assert r.mtp_k == 0 and r.ecfg.mtp_k == 0 and r.ecfg.decode_layout == "l64" and r.chips == 16
-        (st,) = r.replicas
-        assert st.sched.max_active == n and st.sched.dp == 8 and st.sched.wave_capacity() == n
+    r = Glm5SimRunner(S.PROFILES["C1"])
+    assert r.mtp_k == 0 and r.ecfg.mtp_k == 0 and r.ecfg.decode_layout == "l64" and r.chips == 16
+    (st,) = r.replicas
+    assert st.sched.dp == 8 and st.sched.wave_capacity() == 1

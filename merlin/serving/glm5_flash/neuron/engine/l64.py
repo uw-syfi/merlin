@@ -1,6 +1,6 @@
 """The 64-rank latency decode layout (`EngineConfig.decode_layout` "l64"): decode only, owned by the rank's `Engine`,
-whose prefill layout is one of the launch's two 32-rank halves. Profiles C1 (1 row) and C2 / C4 (a fixed bucket of
-2 / 4 rows, padding rows on scratch slot 0 with n_valid 0).
+whose prefill layout is one of the launch's two 32-rank halves. Profile C1 (1 row); a fixed bucket of 2 / 4 rows
+(padding rows on scratch slot 0 with n_valid 0) is supported too, served by no profile.
 
 One replica over all 64 ranks with the residual streams REPLICATED on every rank (every rank holds the 4 mHC streams
 of every row), so the mHC kernels, the router and the DSA front run redundantly on every rank and need no collective:

@@ -16,7 +16,7 @@ R-row router + slice MoE (`moe_slice.route_rows_partial`).
     the next positions / KDA slots / tokens as specified, the chained steps' cache writes at start + a + i, and
     `r_mtp_first`'s chain = the same `_mtp_core` steps as `r_spec_draft`'s chain from the same row;
 (d) the MTP decoder's R-row MoE is the fused rows kernel: every row bitwise the 1-row fused kernel's (a decoder
-    without MTP, C2 / C4, keeps the torch router).
+    without MTP keeps the torch router).
 
 Needs the checkpoint (GLM_MODEL_DIR, default /model); importorskip-gated on torch, nki and libtorch_neuronx_lite.
 
@@ -237,7 +237,7 @@ def test_mtp_decoder_moe_rows_bitwise_one_row(dec, monkeypatch, layer):
     for r in range(4):
         y1 = L._ffn_partial(x[r:r + 1], w)
         assert torch.equal(y4[r:r + 1].view(torch.int32), y1.view(torch.int32)), r
-    monkeypatch.setitem(L._W, "mtp", False)  # a decoder without MTP (C2 / C4): the torch router path
+    monkeypatch.setitem(L._W, "mtp", False)  # a decoder without MTP: the torch router path
     used.clear()
     yt = L._ffn_partial(x, w)
     assert not used and float((yt - y4).norm() / y4.norm()) < 2e-2

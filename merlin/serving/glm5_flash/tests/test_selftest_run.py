@@ -658,8 +658,7 @@ def test_8k1k_profiles_never_reach_the_arena_prefill_paths():
 
 def test_watchdog_scale_per_test(monkeypatch):
     """Integration plan 7: `run` arms each test's watchdog once, at TIMEOUT_S times its `TEST_TIMEOUT_SCALE` (dsa_t512_union
-    2: two cold debug regions per bucket, ~480 s on the UC profiles; glm-8k1k-c1 plan 5's head_world 2: 9 small
-    regions; dsa_union_t and the others 1)."""
+    2: two cold debug regions per bucket, ~480 s on the UC profiles; dsa_union_t and the others 1)."""
     armed = []
     monkeypatch.setattr(selftest._Watchdog, "arm", lambda self, test, t: armed.append((test, t)))
     cases = [Case("dsa_t512_union_c262144", "dsa_t512_union", lambda: 1e-3),
@@ -669,11 +668,11 @@ def test_watchdog_scale_per_test(monkeypatch):
     out, code, _ = _run(cases, timeout_s=100.0)
     assert code is None and len(out) == 4
     assert armed == [("dsa_t512_union", 200.0), ("dsa_union_t", 100.0)], armed
-    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0, "head_world": 2.0}
+    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0}
 
 
 def test_l64_codes():
-    """The latency decode layout's tests (decode_layout "l64": C1 / C2 / C4; glm5-trn2's 75-89) take 93-107, after
+    """The latency decode layout's tests (decode_layout "l64": C1; glm5-trn2's 75-89) take 93-107, after
     selftest_mhc_prefill's 90-92, and l64_dsa (glm-8k1k-c1 j5) 111-113, after dsa_union_t's 108-110: distinct from every
     other self-test code (dsa_t512_union's 87-89 included) and from the worker's / frontend's exit codes."""
     from merlin.serving.glm5_flash.service import frontend, selftest, worker

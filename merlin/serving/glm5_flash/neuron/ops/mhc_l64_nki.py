@@ -1,5 +1,5 @@
-"""Decode mHC kernels of the 64-rank latency decode layout (`decode_layout="l64"`, used by the C1 / C2 / C4 profiles
-once the layout is wired in a later PR): every layer-boundary kernel takes the attention / FFN site's fp32 partial,
+"""Decode mHC kernels of the 64-rank latency decode layout (`decode_layout="l64"`, used by the C1 profile once
+the layout is wired in a later PR): every layer-boundary kernel takes the attention / FFN site's fp32 partial,
 sums it over the ranks with an in-kernel all-reduce and, while the all-reduce is in flight, runs the previous boundary's
 deferred Sinkhorn; then hc_post and the next block's hc_pre + RMS norm without its Sinkhorn.
 

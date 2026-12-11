@@ -44,6 +44,8 @@ class _Handle:
 
 
 class StubEngine:
+    halves, l64, l64spec = 1, None, None  # (no latency layout: the CPU stub decodes on its "dp" layout)
+
     def __init__(self, ecfg, rank: int, world: int, log=print):
         assert world == ecfg.world
         self.ecfg, self.rank, self.world, self.dp, self.log = ecfg, rank, world, ecfg.dp, log

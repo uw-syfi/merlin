@@ -1201,7 +1201,7 @@ shards and real per-layer routing (none verified on this host: no torch_xla, che
 
 ## Latency layout (l64): packed k-64 expert slices (`moe_slice_nki.py`, `moe_slice.py`)
 
-Kernels of the 64-rank latency decode layout (`decode_layout="l64"`, profiles C1 / C2 / C4; wired in a later PR).
+Kernels of the 64-rank latency decode layout (`decode_layout="l64"`, profile C1; wired in a later PR).
 Ported from the glm-8k1k-c1 / glm-8k1k-c1-mtp campaigns (glm5-trn2 00974375) with only the served variants.
 
 **Design.** Every expert's (and the shared expert's) 2048-wide intermediate is cut into 64 slices of 32 features;
@@ -1215,7 +1215,7 @@ per item (two k-blocks per gate|up stationary, the down quadrants block-diagonal
 |---|---|---|
 | `moe_route_slice64_tkg` | 1 | the C1 decode step, the MTP drafts: router fused in, latency-ordered |
 | `moe_route_slice64_rows_tkg` | 2..8, even | the MTP verify: each row bitwise the 1-row kernel's |
-| `moe_slice64_tkg` | <= 16 | dense layers; routed MoE at R > 1 elsewhere (C2 / C4) behind the torch router (`route` + `pair_items`) |
+| `moe_slice64_tkg` | <= 16 | dense layers; routed MoE at R > 1 without MTP behind the torch router (`route` + `pair_items`) |
 
 **Measured (Trn2, campaign jobs).**
 - glm-8k1k-c1 j3 -> j4 (one LNC2 core): one contiguous output run per partition instead of a [H, R] scatter in

@@ -1,4 +1,4 @@
-"""The latency layout's speculative decode (C1, `EngineConfig.l64_mtp_k` = k): the host loop over engine/l64.py's MTP
+"""The latency layout's speculative decode (C1, `EngineConfig.mtp_k` = k on decode_layout "l64"): the host loop over engine/l64.py's MTP
 regions and the MTP layer's prompt fill on the prefill layout.
 
 One iteration of the request at committed length p (tokens 0 .. p-1, y = the token at p-1) whose drafts d1..dk sit on

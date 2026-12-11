@@ -1,5 +1,5 @@
-"""The latency layout's cross-half wavefront prefill (C1, `Profile.prefill_xhalf` -> `EngineConfig.prefill_xhalf`) on
-the CPU (no device, no model).
+"""The latency layout's cross-half wavefront prefill (C1, `EngineConfig.prefill_xhalf`) on the CPU (no device, no
+model).
 
 (a) The scheduler (xhalf, two prefill halves) plans a two-chunk prompt on half 0's group 0 as ONE prefill step: chunk 1
     at group 0, chunk 2 at group 1 with `follow` (same slot, the sequential chunk 2's tokens and nxt); the step's shape
@@ -39,10 +39,10 @@ def _c1_cfg():
     return S.engine_config(prof=S.PROFILES["C1"])
 
 
-def _sched(xhalf=True, max_active=1):
+def _sched(xhalf=True, cap=1):
     e = _c1_cfg()
     return ReplicaScheduler(e, S.EOS_IDS, chunk=T, max_rows=1, warmed=set(S.warm_shapes(e)), strict=True,
-                            max_active=max_active, xhalf=xhalf)
+                            wave_capacity=cap, xhalf=xhalf)
 
 
 def _prompt(n):
@@ -50,16 +50,19 @@ def _prompt(n):
 
 
 # ------------------------------------------------------------------------------------------- (a) the scheduler
-def test_profile_field():
+def test_derived_from_the_layout():
+    import dataclasses
+
     e = _c1_cfg()
-    assert S.PROFILES["C1"].prefill_xhalf and e.prefill_xhalf and S.prefill_xhalf(e)
+    assert e.prefill_xhalf and (e.halves, e.l64_rows) == (2, 1)  # two prefill halves, one decode row
+    assert not dataclasses.replace(e, decode_buckets=(2,)).prefill_xhalf  # a multi-row latency decode
     for name in ("C2", "C4", "C8", "R1"):
-        assert not S.prefill_xhalf(S.engine_config(prof=S.PROFILES[name])), name
+        assert not S.engine_config(prof=S.PROFILES[name]).prefill_xhalf, name
 
 
 def test_stub_runs_without_xhalf(monkeypatch):
     monkeypatch.setenv(S.STUB_FLAG, "1")
-    assert not S.prefill_xhalf(S.engine_config(prof=S.PROFILES["C1"]))
+    assert not S.engine_config(prof=S.PROFILES["C1"]).prefill_xhalf
 
 
 @pytest.mark.parametrize("L", [4098, 7900, 8192])
@@ -114,7 +117,7 @@ def test_no_pair(L):
 
 
 def test_no_pair_when_partner_busy():
-    sc = _sched(max_active=2)  # two requests at a time, one per half
+    sc = _sched(cap=2)  # two requests at a time, one per half
     sc.apply_events([("add", 1, _prompt(7900), 4, True), ("add", 2, _prompt(7000), 4, True)])
     plan = sc.plan()
     assert plan.items[0] is not None and plan.items[1] is not None

@@ -256,8 +256,7 @@ Exit codes (the rank exits with the code; the frontend exits with the same one, 
   (glm-agentx-uc-c32 integration plan 7: the TP-split row-packed union route of the served T >= 1024 chunks,
   `UNION_T_TESTS`), the latency layout's l64_dsa 111-113 (`L64_DSA_TESTS`, glm-8k1k-c1 j5), the latency layout's
   MTP verify KDA chain mtp_kda 114-116 (`MTP_KDA_TESTS`), the latency layout's cross-half wavefront prefill
-  xhalf_prefill 117-119 (`XHALF_TESTS`, a determinism-stage case), head_world 120-122 (glm-8k1k-c1 plan 5: the solo
-  form's world-sharded heads against the TP heads, `HEAD_WORLD_TESTS`).
+  xhalf_prefill 117-119 (`XHALF_TESTS`, a determinism-stage case).
 The watchdog (TIMEOUT_S per test, sized for a cold compile of the test's region with every rank waiting on the shared
 compile cache; kda_vs_torch compiles one new region, the torch block, and reuses kda_prefill's; kda_decode_vs_torch
 compiles four small decode regions (NKI and torch at B 8 and 16), well inside 900 s: round 10's cold T 2048 torch
@@ -421,19 +420,8 @@ T512_UNION_OWN_IDX = {"blocks": (0, 113), "rowsplit": (0, 61)}  # own-row indice
 # `dsa_attn_mhc2` on the engine's).
 UNION_T_TESTS = ("dsa_union_t",)
 UNION_T_CODE_BASE = 108  # 108-110
-# glm-8k1k-c1 plan 5 (device only, an engine with `EngineConfig.head_world_on`: C1's solo form): head_world runs the
-# verify head as served in both forms on every rank of the replica with the real collectives, on random final hidden
-# and on real token embeddings (the served embed region): the world-sharded regions' ids (`r_head_world` +
-# `r_combine_world`) bit for bit the TP regions' (`r_head` + `r_combine`), and every logit of this rank's vocab quarter
-# on every DP group's rows bit for bit the TP head's columns of it ([B x V/tp] per group, the TP shape: over the
-# replica, every logit); ties: crafted local pairs with equal maxima on several ranks through both served combine regions
-# (lowest token id, which is not the lowest rank in the world order) and crafted logits with equal maxima through the
-# quarter's masked local_argmax (first index). Value: the number of differing ids / logits / tie results (must be 0).
-# determinism_spec solo_vs_full checks the draft heads (inside spec_mtp4_hw) end to end. Exit codes 120-122.
-HEAD_WORLD_TESTS = ("head_world",)
-HEAD_WORLD_CODE_BASE = 120  # 120-122
 UNION_T_PAD = 14  # padding rows of the case's chunk (n_valid = T - 14: the last valid row's pool open, 2 keys)
-# The latency decode layout (decode_layout "l64": C1 / C2 / C4; glm5-trn2 47f5cc73 / 4940ef4c / 791dd779, codes 75-89
+# The latency decode layout (decode_layout "l64": C1; glm5-trn2 47f5cc73 / 4940ef4c / 791dd779, codes 75-89
 # there): codes from 93, after selftest_mhc_prefill's 90-92. Every rank of the launch runs them in the same order.
 #   l64_moe, l64_kda, l64_mhc  device cases after `device_cases` (`l64_cases`): the latency layout's MoE, KDA and (1 row:
 #                              the in-kernel-sum mHC kernels, a 64-rank collective) kernels on the rank's latency shard
@@ -446,13 +434,13 @@ L64_CODE_BASE = 93  # 93-107
 #                              codes 111-113, after dsa_union_t's 108-110
 L64_DSA_TESTS = ("l64_dsa",)
 L64_DSA_CODE_BASE = 111  # 111-113
-#   mtp_kda                    device case after l64_dsa, with the latency layout's MTP (`l64_mtp_k`): the verify's KDA
+#   mtp_kda                    device case after l64_dsa, with the latency layout's MTP (`mtp_k`): the verify's KDA
 #                              chain kernel (`kda_hl2.chain_kernel`, k + 1 rows of one request) bitwise k + 1
 #                              sequential one-row in-place calls (partials and every row's state snapshot); codes
 #                              114-116 (glm5-trn2 00974375: 93-95 there)
 MTP_KDA_TESTS = ("mtp_kda",)
 MTP_KDA_CODE_BASE = 114  # 114-116
-#   xhalf_prefill              determinism-stage case with the cross-half wavefront prefill (`settings.prefill_xhalf`,
+#   xhalf_prefill              determinism-stage case with the cross-half wavefront prefill (`EngineConfig.prefill_xhalf`,
 #                              C1): the wavefront step equals the sequential two-step prefill bitwise (`xhalf_check`);
 #                              codes 117-119 (glm5-trn2 00974375: 96-98 there)
 XHALF_TESTS = ("xhalf_prefill",)
@@ -491,15 +479,15 @@ MOE_PREFILL_MAP_CASE = "moe_prefill_m16384_map"
 MOE_PREFILL_SERVED_M = 32768
 MOE_PREFILL_M32_CASES = ("moe_prefill_m32768_router", "moe_prefill_m32768_hot", "moe_prefill_m32768_map")
 TEST_TOL = {"kda_vs_torch": 1.0, "kda_decode_vs_torch": 1.0}  # a test's pass bound when it is not TOL (their scores)
-TEST_TOL.update({t: 0.0 for t in DET_TESTS + PIPE_DET_TESTS + SPEC_DET_TESTS + REUSE_TESTS + HEAD_WORLD_TESTS})  # round 13: the number of ranks whose bits differ must
+TEST_TOL.update({t: 0.0 for t in DET_TESTS + PIPE_DET_TESTS + SPEC_DET_TESTS + REUSE_TESTS})  # round 13: the number of ranks whose bits differ must
 #   be 0
 TEST_TOL.update({"l64_rows": 0.0, "l64_ar": 0.0, "l64_kda": 1.0})  # ranks that differ / kda_decode_vs_torch's score
 TEST_TOL["mtp_kda"] = 0.0  # rows whose partial or snapshot differs bitwise (+ 1 if the input slot changed)
 TEST_TOL["xhalf_prefill"] = 0.0  # the number of ranks whose state / ids differ
 TEST_TOL.update({t: 1.0 for t in DSA_FRONT_TESTS + PAIR_TESTS})  # round 14: score max(y rel / 1.5e-3), inf on any exact check
 #   (round 17's mhc_norm_vs_torch passes at rel err <= TOL against the fp32 reference, inf on any exact check)
-TEST_TIMEOUT_SCALE = {"dsa_t512_union": 2.0, "head_world": 2.0}  # integration plan 7: a test's watchdog in TIMEOUT_S
-#   when not 1 (see the module docstring: >= 2 x its cold compile time; glm-8k1k-c1 plan 5's head_world: 9 small regions)
+TEST_TIMEOUT_SCALE = {"dsa_t512_union": 2.0}  # integration plan 7: a test's watchdog in TIMEOUT_S when not 1 (see the
+#   module docstring: >= 2 x its cold compile time)
 INJECT_ENV = "GLM_SELFTEST_INJECT"  # TEST-ONLY (honored with the CPU stub engine only): "<test>:<kind>"
 
 
@@ -528,8 +516,6 @@ def dsa_prefill_cases(ecfg) -> dict:
 
 
 def exit_code(test: str, kind: str) -> int:
-    if test in HEAD_WORLD_TESTS:
-        return HEAD_WORLD_CODE_BASE + len(KINDS) * HEAD_WORLD_TESTS.index(test) + KINDS.index(kind)
     if test in T512_TESTS:
         return T512_CODE_BASE + len(KINDS) * T512_TESTS.index(test) + KINDS.index(kind)
     if test in UNION_T_TESTS:
@@ -613,9 +599,6 @@ def describe(code: int) -> str | None:
     k = code - UNION_T_CODE_BASE
     if 0 <= k < len(UNION_T_TESTS) * len(KINDS):
         return f"selftest {UNION_T_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
-    k = code - HEAD_WORLD_CODE_BASE
-    if 0 <= k < len(HEAD_WORLD_TESTS) * len(KINDS):
-        return f"selftest {HEAD_WORLD_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
     k = code - L64_CODE_BASE
     if 0 <= k < len(L64_TESTS) * len(KINDS):
         return f"selftest {L64_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
@@ -1937,7 +1920,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     for M in (32, 64):
         for routing in MOE_ROUTINGS:
             cases.append(Case(f"moe_m{M}_{routing}", f"moe_m{M}", moe_case(M, routing)))
-    spec_m = eng.ecfg.dp * max(getattr(eng.ecfg, "spec_rows", (0,))) if getattr(eng.ecfg, "mtp_k", 0) else 0
+    spec_m = eng.ecfg.dp * max(getattr(eng.ecfg, "spec_rows", (0,))) if getattr(eng.ecfg, "dp_spec", False) else 0
     if moe.ACTIVE_MAX_M >= 128 and spec_m > moe.BLOCK_MAX_M:  # gpu-mtp plan 4: the MTP verify width (M 128) under the
         # moe_m64 test's exit codes; c64-mtp plan 1: only when the profile's verify gathers more than 64 rows
         for routing in MOE_ROUTINGS:
@@ -2541,16 +2524,12 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
 
         return fn
 
-    if getattr(eng.ecfg, "mtp_k", 0):
+    if getattr(eng.ecfg, "dp_spec", False):
         n = eng.ecfg.spec_n
         # uc-c1 plan 4: the solo verify runs the chain kernel on one block (n rows)
         for B in tuple(eng.ecfg.spec_rows) + ((n,) if getattr(eng.ecfg, "spec_solo_rows", 0) else ()):
             name = f"kda_pair_b{B}" if n == 2 else f"kda_chain{n}_b{B}"
             cases.append(Case(name, "kda_pair", kda_pair_case(B, n)))
-
-    # glm-8k1k-c1 plan 5: the solo form's world-sharded heads against the TP heads (HEAD_WORLD_TESTS; collectives)
-    if getattr(eng, "w_head_q", None) is not None:
-        cases.append(Case("head_world", "head_world", lambda: head_world_case_run(eng, compile_fn, log)))
 
     # AgentX stage 0: the token arena path (ARENA_TESTS)
     def arena_case(name: str, kind: str, C: int):
@@ -2610,153 +2589,6 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                         compile_fn, dev, log, E._tp_gather, E._tp_rs,
                         *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
     return cases
-
-
-def _head_world_hidden_region(streams, w):
-    """glm-8k1k-c1 plan 5: every DP group's final hidden rows [dp B, D] (the world all-gather of each rank's own rows,
-    group-major, as `engine.r_head_world` gathers them)."""
-    from merlin.serving.glm5_flash.neuron.engine import engine as E
-    from merlin.serving.glm5_flash.neuron.ops import mhc
-
-    return E._ag(mhc.final_hidden(streams, w), "world")
-
-
-def _head_logits_region(h, w):
-    """plan 5: `mhc.lm_head_logits` alone (head_world's logit comparison at the TP and the quarter shapes)."""
-    from merlin.serving.glm5_flash.neuron.ops import mhc
-
-    return mhc.lm_head_logits(h, w)
-
-
-def _masked_argmax_region(lg, w):
-    """plan 5: lm_head_logits' padding mask + `mhc.local_argmax` on given fp32 logits (head_world's tie check)."""
-    import torch
-
-    from merlin.serving.glm5_flash.neuron.ops import mhc
-
-    col = torch.arange(lg.shape[-1], device=lg.device)
-    return mhc.local_argmax(torch.where(col < w["valid"], lg, torch.full_like(lg, float("-inf"))), w)
-
-
-def head_world_tie_sets(world: int, rows: int) -> list[tuple[int, ...]]:
-    """plan 5: the shards holding the equal maximum of each crafted row (world ranks for the world combine; reduced
-    mod tp for the TP combine). Row 0: ranks 1 and 8, whose world-order ranks and token ids disagree (rank 8 = (g 1,
-    t 0) holds the lower quarter)."""
-    out = [(1, 8)]
-    for j in range(1, rows):
-        out.append(tuple(sorted({(5 * j + 3) % world, (11 * j + 7) % world, (3 * j) % world})))
-    return out
-
-
-def head_world_tie_inputs(rank: int, tp: int, dp: int, B: int, per: int, q: int):
-    """plan 5: crafted local pairs of this rank (g, t) and the expected combined ids. TP form: vals / ids [B] (rank
-    holds max 2.0 on row j iff t is in tie set j mod tp, rotated by g; its id t per + 13 j mod per), expected [world B]
-    (r_combine's layout). World form: packed [dp B, 2] (max 2.0 on row j iff rank is in tie set j; id t per + g q + j
-    mod q), expected [world B] (r_combine_world's layout). Every value is exact in fp32."""
-    import torch
-
-    world = tp * dp
-    g, t = divmod(rank, tp)
-    sets_w = head_world_tie_sets(world, dp * B)
-    sets_t = [tuple(sorted({(r + gg) % tp for r in s})) for gg in range(dp) for s in head_world_tie_sets(tp, B)]
-
-    def tp_id(t_, j):
-        return t_ * per + (13 * j) % per
-
-    def w_id(r_, j):
-        g_, t_ = divmod(r_, tp)
-        return t_ * per + g_ * q + j % q
-
-    vals_t = torch.tensor([2.0 if t in sets_t[g * B + j] else 1.0 for j in range(B)], dtype=torch.float32)
-    ids_t = torch.tensor([tp_id(t, j) for j in range(B)], dtype=torch.int32)
-    exp_t = torch.tensor([min(tp_id(t_, j) for t_ in sets_t[(r_ // tp) * B + j]) for r_ in range(world)
-                          for j in range(B)], dtype=torch.int32)
-    vals_w = [2.0 if rank in sets_w[j] else 1.0 for j in range(dp * B)]
-    packed = torch.tensor([[v, float(w_id(rank, j))] for j, v in enumerate(vals_w)], dtype=torch.float32)
-    best = [min(w_id(r_, j) for r_ in sets_w[j]) for j in range(dp * B)]
-    exp_w = torch.tensor([best[(r_ // tp) * B + j] for r_ in range(world) for j in range(B)], dtype=torch.int32)
-    return vals_t, ids_t, exp_t, packed, exp_w
-
-
-def head_world_tie_logits(n: int, q: int, seed: int):
-    """plan 5: crafted fp32 logits [n, q] (bf16 values) with equal maxima on 2 or 3 columns of each row (both ends,
-    adjacent, far apart; the last row all equal) and the expected first index of each row's maximum."""
-    import torch
-
-    g = torch.Generator().manual_seed(seed)
-    lg = (torch.randn(n, q, generator=g) * 3).to(torch.bfloat16).float()
-    pats = [(0, q - 1), (q // 2, q // 2 + 1), (7, q // 3, q - 2), (q - 2, q - 1)]
-    for r in range(n):
-        if r == n - 1:
-            lg[r] = 1.0
-            continue
-        for c in pats[r % len(pats)]:
-            lg[r, c] = 40.0
-    exp = torch.tensor([0 if r == n - 1 else min(pats[r % len(pats)]) for r in range(n)], dtype=torch.int32)
-    return lg, exp
-
-
-def _bits_differ(a, b) -> int:
-    import torch
-
-    a, b = a.detach().cpu().contiguous(), b.detach().cpu().contiguous()
-    if a.shape != b.shape or a.dtype != b.dtype:
-        return max(a.numel(), b.numel(), 1)
-    if a.dtype in (torch.float32, torch.int32):
-        return int((a.view(torch.int32) != b.view(torch.int32)).sum())
-    return int((a != b).sum())
-
-
-def head_world_case_run(eng, compile_fn, log, seed: int = 36000) -> float:
-    """glm-8k1k-c1 plan 5: the `head_world` case (HEAD_WORLD_TESTS) on this rank; every rank of the replica runs the
-    same launches (they carry the engine's collectives). -> the number of differing ids, logits and tie results."""
-    import torch
-
-    from merlin.serving.glm5_flash.neuron.engine import engine as E
-
-    e = eng.ecfg
-    dev = eng.dev
-    B = e.spec_solo_rows
-    tp, dp, g = eng.tp, eng.dp, eng.group
-    D, H = eng.cfg.hidden_size, eng.cfg.hc_mult
-    per, q = eng.w_head["lm_head"].shape[0], eng.w_head_q["lm_head"].shape[0]
-    assert q * dp == per and B % tp == 0, (per, q, dp, B, tp)
-    f = {k: compile_fn(fn) for k, fn in (("head", E.r_head), ("combine", E.r_combine), ("head_hw", E.r_head_world),
-                                         ("combine_hw", E.r_combine_world), ("embed", E.r_embed),
-                                         ("hidden", _head_world_hidden_region), ("logits", _head_logits_region),
-                                         ("argmax", _masked_argmax_region))}
-    rows = torch.arange(B, dtype=torch.int32).to(dev)
-    bad, detail = 0, {}
-    for kind in ("random", "embed"):
-        if kind == "random":  # random streams: this rank's own rows of its group
-            gen = torch.Generator().manual_seed(seed + eng.rank)
-            streams = (torch.randn(B // tp, H, D, generator=gen) * 0.5).to(torch.bfloat16).to(dev)
-        else:  # real token embeddings of the group's rows through the served embed region (TP reduce-scatter)
-            ids = torch.tensor([det_token(g, 40 + j) for j in range(B)], dtype=torch.int32)
-            streams = f["embed"](ids.to(dev), eng.w_head, H)
-        g_tp = f["combine"](*f["head"](streams, eng.w_head, rows)).cpu()
-        g_hw = f["combine_hw"](f["head_hw"](streams, eng.w_head_q), dp, tp).cpu()
-        ids_differ = _bits_differ(g_tp, g_hw)
-        h_all = f["hidden"](streams, eng.w_head).cpu()  # [dp B, D]
-        lq = f["logits"](h_all.to(dev), eng.w_head_q).cpu()  # this rank's quarter, every group's rows
-        lg_differ = 0
-        for gg in range(dp):  # the TP head's shape: group gg's rows over this rank's whole shard
-            lt = f["logits"](h_all[gg * B:(gg + 1) * B].contiguous().to(dev), eng.w_head).cpu()
-            lg_differ += _bits_differ(lq[gg * B:(gg + 1) * B], lt[:, g * q:(g + 1) * q])
-        detail[kind] = dict(ids_differ=ids_differ, logits_differ=lg_differ, logits=(dp * B) * q)
-        bad += ids_differ + lg_differ
-    vals_t, ids_t, exp_t, packed, exp_w = head_world_tie_inputs(eng.rank, tp, dp, B, per, q)
-    got_t = f["combine"](vals_t.to(dev), ids_t.to(dev)).cpu()
-    got_w = f["combine_hw"](packed.to(dev), dp, tp).cpu()
-    lg, exp_l = head_world_tie_logits(dp * B, q, seed + 1)
-    _, got_l = f["argmax"](lg.to(dev), eng.w_head_q)
-    start = int(eng.w_head_q["start"].cpu())
-    detail["ties"] = dict(tp_combine_differ=_bits_differ(got_t, exp_t), world_combine_differ=_bits_differ(got_w, exp_w),
-                          first_index_differ=_bits_differ(got_l.cpu(), exp_l + start))
-    bad += sum(detail["ties"].values())
-    log(f"selftest head_world (world-sharded heads vs TP heads, B {B}, quarter {q} of {per}, group {g}): {detail}: "
-        f"{bad} differ")
-    return float(bad)
 
 
 CP_SELECT_KINDS = ("edge", "ties", "small")  # uc-c1 plan 5: B 4 input sets (see `cp_select_case_inputs`)
@@ -3371,7 +3203,7 @@ def arena_case_run(name, kind, C, f, wd, w_cpu, dev, log, seed) -> float:
 
 
 L64_MOE_LAYER, L64_KDA_LAYER = 3, 4
-L64_ROWS_CASES = (2, 4)  # the multi-row latency decode's row buckets (C2 / C4; every l64 profile runs them)
+L64_ROWS_CASES = (2, 4)  # the multi-row latency decode's row buckets (every l64 profile runs them)
 L64_MOE_SEEDS = (11, 12, 13)
 L64_KDA_ROWS = (1, 2, 4, 8)
 L64_KDA_SLOTS = 17
@@ -3380,7 +3212,7 @@ L64_KDA_SLOTS = 17
 # One row at C 4096: C1's first decode after a 2930-token prefill (732 visible pools, the top 512: glm-8k1k-c1 j5's
 # isolation prompts) and the pool it completes, exactly 512 / 513 visible pools, the bucket's last position; at C 9216
 # (cmax): the first decode after a pool-aligned 8192-token chunk and mid-pool, a long row, the last position. 2 and 4
-# rows (C2 / C4; every l64 profile runs them, as l64_moe's R cases) at C 9216: rows at every pool phase, 512 visible
+# rows (every l64 profile runs them, as l64_moe's R cases) at C 9216: rows at every pool phase, 512 visible
 # pools, the first pool, a padded row.
 L64_DSA_STEPS = {
     1: [[2930], [2931], [2048], [2051], [4095], [8192], [8195], [8999], [9215]],
@@ -4225,7 +4057,7 @@ def determinism_cases(eng, ecfg, rank: int, log, gather, admit=None, fb=None) ->
                                                         if B in ecfg.decode_buckets]
     if fb is not None:
         cases.append(("determinism_pipeline", case_pipeline))
-    if E is not None and getattr(ecfg, "mtp_k", 0):
+    if E is not None and getattr(ecfg, "dp_spec", False):
         cases.append(("determinism_spec", case_spec))
         if min(ecfg.spec_rows) != max(ecfg.spec_rows):  # uc-c1 plan 3: the smallest bucket, one live block (solo)
             cases.append(("determinism_spec", functools.partial(case_spec, min(ecfg.spec_rows), 1)))
@@ -4262,7 +4094,7 @@ def determinism_cases_l64(eng, ecfg, rank: int, log, gather, fb=None) -> list[tu
                             (rebuilt on the CPU from the rank seeds). With the latency layout's MTP (1 row): the verify's
                             in-kernel sums instead (`mhc_l64_nki.gsum` on k + 1 rows, n = 64 / 32, rank r's partial =
                             rank r % n's): the same checks
-      xhalf_prefill         (`settings.prefill_xhalf`, C1) the cross-half wavefront prefill vs the sequential two-step
+      xhalf_prefill         (`EngineConfig.prefill_xhalf`, C1) the cross-half wavefront prefill vs the sequential two-step
                             prefill (`xhalf_check`): first token, prefill-layout state, latency state after each handoff
       l64_rows              (R > 1) row isolation of the multi-row decode: R rows (row i = scheduler group i's slot 1,
                             alternating prefill halves, every slot prefilled with the same chunk, distinct first tokens)
@@ -4450,7 +4282,7 @@ def determinism_cases_l64(eng, ecfg, rank: int, log, gather, fb=None) -> list[tu
     cases = [("determinism_prefill", case_prefill), ("determinism_decode_b8", ensure(case_decode))]
     if fb is not None:
         cases.append(("determinism_pipeline", ensure(case_pipeline)))
-    kv = int(getattr(ecfg, "l64_mtp_k", 0) or 0)
+    kv = ecfg.mtp_k
     if kv:  # the MTP verify's k + 1 rows: the in-kernel sums of the mHC boundary kernels
         from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
 
@@ -4462,9 +4294,7 @@ def determinism_cases_l64(eng, ecfg, rank: int, log, gather, fb=None) -> list[tu
             raise ValueError(f"l64_rows {R} needs {R} request slots, the scheduler has {pg} x {n}")
         cases += [("l64_ar", case_ar(Rp, nr)) for Rp in sorted({2, 4, R}) for nr in (L64M.WORLD, L64M.TP)]
         cases.append(("l64_rows", ensure(ensure_rows(case_rows))))
-    from . import settings as _S
-
-    if _S.prefill_xhalf(ecfg):  # the cross-half wavefront prefill vs the sequential one
+    if ecfg.prefill_xhalf:  # the cross-half wavefront prefill vs the sequential one
         cases.append(("xhalf_prefill", lambda: xhalf_check(eng, ecfg, gather, log)))
     return cases
 
