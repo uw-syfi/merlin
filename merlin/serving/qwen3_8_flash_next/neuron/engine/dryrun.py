@@ -9,12 +9,17 @@ at the end collects them:
   shape's NEFFs added per category (code, constants, DMA rings, shared scratchpad, ...) and in loaded NEFFs;
 - the device storages Python holds after construction and what the warm-up added to them (rank 0 lists them by
   name, shape and dtype; the sum against the driver's tensor bytes bounds what only the runtime holds);
-- per timed step the median wall time and peak / final device memory; prefill steps at each --prefill-sync value
-  (Engine.prefill_sync_every, ascending), each first traced region by region (peak and settled tensor bytes);
+- per timed step the median wall time and peak / final device memory; prefill steps at each --prefill-sync mode, in
+  the order given (`N`: a wait every N regions, Engine.prefill_sync_every; `lagL`: after launching region k a wait
+  on region k - L, Engine.prefill_wait_lag), each mode first traced region by region (peak and settled tensor
+  bytes), then timed, then the tensor bytes left after its steps (what the runtime still holds shows as the excess
+  over the first mode's), then one step from a zeroed scratch slot whose next ids and last-layer streams (sha256)
+  must equal the first mode's bit for bit, then rank 0's NRT system profile of a few steps (device time per step);
 - rank 0's NRT system profile (runtime system_profile only) of the PROFILED steps: device time per step and per
   region at the profile's granularity and at "mixer" granularity (attention and MoE in separate regions);
   --profiles served skips the mixer pass (no NEFFs beyond the served ones), --profiles none every profile.
 --prefill-buckets replaces the profile's prefill buckets (e.g. to measure a 1024 chunk next to 2048).
+--profile-grans picks the granularities of the PROFILED steps ("served", "mixer"; empty: none; overrides --profiles).
 --extra phase:n:C[,...] warms and times shapes outside the profile's grid (e.g. prefill:1024:262144) after the
 `DRYRUN` line, so their resident NEFFs change none of the sizing numbers above (one `EXTRA {json}` line each).
 
@@ -312,7 +317,45 @@ def region_trace(eng, key, inp, hbm, wait) -> list:
         wait(eng.run_regions(key, inp)["next_ids"])
     finally:
         eng.progress = None
+    rows.append(("end",) + hbm.take())  # after the step's last wait (lagged waits: after the drain), env dropped
     return rows
+
+
+def prefill_modes(spec: str | None, every: int, lag: int) -> list[tuple[str, int, int]]:
+    """--prefill-sync "1,lag2,lag4,1,2" -> [(label, prefill_sync_every, prefill_wait_lag)] in the given order; a
+    repeated mode gets a "#i" suffix. None: the engine's own setting."""
+    items = [x.strip() for x in spec.split(",") if x.strip()] if spec else [f"lag{lag}" if lag else str(every)]
+    out, seen = [], {}
+    for item in items:
+        mode = (1, int(item[3:])) if item.startswith("lag") else (int(item), 0)
+        assert mode[0] >= 1 and mode[1] >= 0, item
+        label = f"lag={mode[1]}" if mode[1] else f"sync={mode[0]}"
+        seen[label] = seen.get(label, 0) + 1
+        out.append((label + (f" #{seen[label]}" if seen[label] > 1 else ""),) + mode)
+    return out
+
+
+def check_step(eng, key, inp, wait) -> dict:
+    """One step of `key` from a zeroed scratch slot (slot 0, which synthetic inputs use; every step of a shape writes
+    the same KV rows), keeping the last layer's streams: its next ids and the sha256 of the ids and streams bytes,
+    which must not depend on how the step waits."""
+    import hashlib
+
+    import torch
+
+    wait(eng._reset(eng._slot_pools, eng._h2d(torch.tensor([0], dtype=torch.int64))))
+    names = (eng.last_layer, eng.hidden)
+    env = eng.run_regions(key, inp, hold=names)
+    ids = env["next_ids"].cpu()
+    h, out = hashlib.sha256(), dict(ids=ids.reshape(-1).tolist()[:16])
+    h.update(ids.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+    for n in dict.fromkeys(names):
+        if n in env and isinstance(env[n], torch.Tensor):
+            t = env[n].cpu().contiguous()
+            h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+            out[n] = dict(shape=list(t.shape), sum=float(t.double().sum()), abs_sum=float(t.double().abs().sum()))
+    out["sha256"] = h.hexdigest()[:24]
+    return out
 
 
 def profile_step(eng, key, inp, iters: int, rank: int, wait) -> dict | None:
@@ -455,9 +498,10 @@ def rank_main(rank: int, world: int, a) -> None:
         log("HELD_NEW " + json.dumps(dict(groups=groups, unnamed_largest=owners)))
     del held0, held1, new
 
-    timed, hbm_timed, traces = {}, {}, {}
+    timed, hbm_timed, traces, checks, device, held = {}, {}, {}, {}, {}, {}
     warmed = {tuple(s[:3]) for s in shapes} - failed_shapes  # a failed shape would fail its timed step too
-    syncs = sorted(int(x) for x in a.prefill_sync.split(",")) if a.prefill_sync else [eng.prefill_sync_every]
+    own_wait = (eng.prefill_sync_every, eng.prefill_wait_lag)  # the profile's: restored after the timed steps
+    modes = prefill_modes(a.prefill_sync, *own_wait)
     def inputs(phase, n, C):
         """Synthetic step inputs, or None (logged) when the pool has fewer free blocks than C needs (same on every
         rank: the allocators are replicated)."""
@@ -470,18 +514,21 @@ def rank_main(rank: int, world: int, a) -> None:
     for phase, n, C in TIMED:
         if (phase, n, C) not in warmed or (inp := inputs(phase, n, C)) is None:
             continue
-        for sync in syncs if phase == "prefill" else [None]:
-            key = f"{phase} n={n} C={C}" + (f" sync={sync}" if sync is not None else "")
-            if sync is not None:
-                eng.prefill_sync_every = sync
+        first = None  # the shape's first mode: its check and settled tensors are the reference
+        summary = []
+        for mode in modes if phase == "prefill" else [None]:
+            key = f"{phase} n={n} C={C}" + (f" {mode[0]}" if mode is not None else "")
+            if mode is not None:
+                eng.prefill_sync_every, eng.prefill_wait_lag = mode[1:]
                 tr = region_trace(eng, (phase, 1), inp, hbm, rt.wait)
                 pk = max(tr[1:], key=lambda r: r[3])
-                st = max(tr[1:], key=lambda r: r[4])
+                st = max(tr[1:-1], key=lambda r: r[4])
                 traces[key] = dict(start_tensors_mb=round(tr[0][4] / MB), peak_tensors_mb=round(pk[3] / MB),
                                    peak_at=pk[0], max_settled_mb=round(st[4] / MB), settled_at=st[0],
-                                   end_mb=round(tr[-1][4] / MB), peak_total_mb=round(max(r[1] for r in tr) / MB))
+                                   last_region_mb=round(tr[-2][4] / MB), end_mb=round(tr[-1][4] / MB),
+                                   peak_total_mb=round(max(r[1] for r in tr) / MB))
                 log(f"[rank {rank}] trace {key}: " + json.dumps(traces[key]))
-                if rank == 0 and sync == syncs[0]:
+                if rank == 0:
                     log(f"REGIONS {key} " + json.dumps([[r[0]] + mb(r[3], r[4]) for r in tr]))
             hbm.take()
             ms = []
@@ -490,16 +537,48 @@ def rank_main(rank: int, world: int, a) -> None:
                 rt.wait(eng.run_regions((phase, 1), inp)["next_ids"])
                 ms.append((time.perf_counter() - t) * 1e3)
             timed[key], hbm_timed[key] = round(statistics.median(ms), 2), hbm.take()
-            log(f"[rank {rank}] timed {key}: {timed[key]} ms, " +
+            log(f"[rank {rank}] timed {key}: {timed[key]} ms (all {[round(x, 1) for x in ms]}), " +
                 "hbm MB peak/end total {}/{} tensors {}/{}".format(*mb(*hbm_timed[key])))
+            if mode is not None:
+                after = hbm.read()[1]  # what the mode's steps left allocated (the env of every step dropped)
+                chk = check_step(eng, (phase, 1), inp, rt.wait)
+                if first is None:
+                    first = dict(check=chk, after=after, key=key)
+                chk["bitwise_vs_first"] = chk["sha256"] == first["check"]["sha256"] and \
+                    chk["ids"] == first["check"]["ids"]
+                checks[key] = chk
+                held[key] = dict(after_mb=round(after / MB), over_first_mb=round((after - first["after"]) / MB))
+                log(f"[rank {rank}] check {key}: " + json.dumps(dict(chk, **held[key])))
+                barrier()
+                res = profile_step(eng, (phase, 1), inp, a.iters, rank, rt.wait)
+                if res is not None:  # rank 0
+                    device[key] = {k: res.get(k) for k in ("wall_ms", "step_device_ms", "step_span_ms", "executions",
+                                                           "launches", "per_part_ms", "error")}
+                    dev_ms = res.get("step_device_ms")
+                    summary.append(dict(mode=mode[0], wall_ms=timed[key], device_ms=dev_ms,
+                                        wall_minus_device_ms=round(timed[key] - dev_ms, 2) if dev_ms else None,
+                                        profiled_wall_ms=res.get("wall_ms"), span_ms=res.get("step_span_ms"),
+                                        after_mb=held[key]["after_mb"], held_over_first_mb=held[key]["over_first_mb"],
+                                        trace_start_mb=traces[key]["start_tensors_mb"],
+                                        trace_peak_mb=traces[key]["peak_tensors_mb"],
+                                        trace_end_mb=traces[key]["end_mb"], ids=chk["ids"][:4],
+                                        sha256=chk["sha256"], bitwise_vs_first=chk["bitwise_vs_first"]))
             barrier()
-    eng.prefill_sync_every = syncs[0]
-    row.update(step_ms=timed, hbm_timed=hbm_timed, traces=traces, hbm_end=device_memory(core))
+        if summary:
+            log(f"WAITMODES {phase} n={n} C={C} " + json.dumps(summary))
+    eng.prefill_sync_every, eng.prefill_wait_lag = own_wait
+    row.update(step_ms=timed, hbm_timed=hbm_timed, traces=traces, checks=checks, held=held, device=device,
+               hbm_end=device_memory(core))
+    mismatched = sorted(k for k, c in checks.items() if not c["bitwise_vs_first"])
+    if mismatched:
+        log(f"[rank {rank}] BITWISE MISMATCH against each shape's first mode: {mismatched}")
 
     profiles = {}
     served = (ecfg.granularity, getattr(ecfg, "decode_granularity", None))
-    passes = {"all": (served, ("mixer", None)), "served": (served,), "none": ()}[a.profiles]
-    for gran, dec in passes:
+    grans = {"served": served, "mixer": ("mixer", None)}
+    pick = a.profile_grans if a.profile_grans is not None else \
+        {"all": "served,mixer", "served": "served", "none": ""}[a.profiles]
+    for gran, dec in [grans[g] for g in pick.split(",") if g]:
         if dec is None:
             eng.set_granularity(gran)
         else:  # the served pair: prefill at `granularity`, decode at `decode_granularity`
@@ -544,13 +623,16 @@ def rank_main(rank: int, world: int, a) -> None:
             res["error"] = str(e)[:300]
         log("EXTRA " + json.dumps(res))
         barrier()
-    # after the extras: its whole-layer dequant outputs need HBM a full grid may have used (j99: allocation failure
-    # on every rank after the mixer profiles, which then lost the extras)
-    if eng.weights["format"] == "fp8":  # raises with both values on a mismatch
+    # after the extras, synthetic checkpoint only (raises with both values on a mismatch): with the real checkpoint
+    # the engine's startup self-test already ran on its real bytes, and the random experts do not fit beside the
+    # profile's full pool (j99 after the mixer profiles, j104 after the extras: allocation failure on every rank)
+    if eng.weights["format"] == "fp8" and a.synthetic:
         fp8_random_check(eng.weights["layers"][0]["moe"], eng.dev, log)
     barrier()
     if failed:
         raise SystemExit(f"rank {rank}: {len(failed)} warm-up shape(s) failed")
+    if mismatched:
+        raise SystemExit(f"rank {rank}: ids or streams of {mismatched} differ from their shape's first wait mode")
 
 
 def extra_shapes(spec: str | None) -> list[tuple[str, int, int]]:
@@ -579,7 +661,11 @@ def main(argv=None) -> int:
     ap.add_argument("--num-blocks", type=int, default=None,
                     help="QSA cache blocks per rank instead of the profile's (sizing the pool)")
     ap.add_argument("--prefill-sync", default=None,
-                    help="comma list of Engine.prefill_sync_every values to time the prefill steps at")
+                    help="comma list of prefill wait modes, timed in this order: N (Engine.prefill_sync_every N) or "
+                         "lagL (Engine.prefill_wait_lag L), e.g. 1,lag2,lag4,lag8,1,2,1 (default: the profile's)")
+    ap.add_argument("--profile-grans", default=None,
+                    help="comma list of granularities to profile the PROFILED steps at: served, mixer (empty: none); "
+                         "overrides --profiles")
     ap.add_argument("--extra", default=None,
                     help="comma list of phase:n:C shapes outside the profile's grid, warmed and timed after the "
                          "DRYRUN line (e.g. prefill:1024:262144)")

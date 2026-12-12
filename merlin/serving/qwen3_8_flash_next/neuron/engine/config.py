@@ -47,6 +47,7 @@ GRANULARITIES = ("op", "mixer", "layer", "block")
 # [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 regions per step; the 11 middle
 # regions share one graph. Fewest launches; biggest compiles.
 DECODE_PHASES = ("decode", "mtp_decode")  # the forwards EngineConfig.decode_granularity applies to
+MAX_PREFILL_WAIT_LAG = 16  # well under NRT's 63 queued executions per core (lag + 1 are queued at most)
 
 
 @dataclass
@@ -105,6 +106,10 @@ class EngineConfig:
     # GDN conv state pools: "bf16" (profiles A, B, X) or "fp32" (the AgentX contract: GDN conv and recurrent state
     # fp32; the stored values are BF16 activations either way, so the dtype changes storage only).
     gdn_conv_dtype: str = "bf16"
+    # Prefill waits lagged by this many regions (Engine.prefill_wait_lag, program.run_region_list `lag`): after
+    # launching region k the step waits on region k - lag, so the core's queue never empties at a wait. 0 = wait on
+    # the region just launched. At most lag + 1 executions are queued per core (NRT holds at most 63 unsynced).
+    prefill_wait_lag: int = 0
 
     def __post_init__(self):
         assert self.granularity in GRANULARITIES, self.granularity
@@ -115,6 +120,7 @@ class EngineConfig:
         assert self.dp_mode in ("replicate", "split"), self.dp_mode
         assert self.ple_table in ("device", "host"), self.ple_table
         assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype  # nki_fused2 reads either pool dtype
+        assert 0 <= self.prefill_wait_lag <= MAX_PREFILL_WAIT_LAG, self.prefill_wait_lag
         self.layers = tuple(self.layers)
         self.prefill_buckets = tuple(sorted(self.prefill_buckets))
         self.decode_buckets = tuple(sorted(self.decode_buckets))

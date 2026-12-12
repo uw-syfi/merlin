@@ -18,8 +18,8 @@ checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels
 `hc_mix=nki_fused`) and the sharded QSA decode kernels (the kernel set is neuron/engine/config.py
 `AGENTX_2CHIP_IMPLS`), concurrency 16, /config
 with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at block granularity (13 regions per
-step, no mid-step wait), prefill at layer granularity (62 regions, a wait after every region:
-Engine.prefill_sync_every 1).
+step, no mid-step wait), prefill at layer granularity (62 regions, each waited on 4 regions after its launch:
+`prefill_wait_lag` 4).
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
 cores 0.. when unset), `service_cores`.
 """
@@ -82,6 +82,7 @@ class Profile:
     max_num_seqs: int = 16          # running requests per DP group
     min_chunk: int = 64             # seed scheduler: smallest prefill chunk (the AgentX scheduler has none)
     host_kv_bytes: int = 0          # AgentX host-DRAM KV tier per rank (EngineConfig.host_kv_bytes; 0 = off)
+    prefill_wait_lag: int = 0       # prefill waits on region k - lag after launching k (EngineConfig.prefill_wait_lag)
     world: int = WORLD              # SPMD ranks (logical cores) per replica
     replicas: int = REPLICAS
     warmup_stall_s: float = WARMUP_STALL_S  # start-up stall limit (supervisor watchdog)
@@ -128,7 +129,7 @@ class Profile:
             prefill_buckets=tuple(self.prefill_buckets), decode_buckets=tuple(self.decode_buckets),
             context_buckets=tuple(self.context_buckets), num_slots=self.num_slots, num_blocks=self.num_blocks,
             kv_shards=self.kv_shards, snapshot_bank=self.snapshot_bank, sample_k=self.sample_k,
-            host_kv_bytes=self.host_kv_bytes)
+            host_kv_bytes=self.host_kv_bytes, prefill_wait_lag=self.prefill_wait_lag)
 
     def scheduler_knobs(self) -> dict:
         return dict(max_num_seqs=self.max_num_seqs, max_batch_tokens=self.max_batch_tokens,
@@ -251,10 +252,15 @@ class AgentXFP8Profile(AgentXProfile):
     of DMA rings; a request's first chunk and contexts under 16,384 run in the 16,384 bucket); the 1024 chunk only up
     to C = 131,072 (`big_prefill`): at 262,144 it ran 7.8 s per step against 0.74 s for a 512 chunk (j90; its
     compile takes 400 s), so chunks there are 512 tokens.
-    Prefill steps wait after every region (Engine.prefill_sync_every 1): waiting every 2+ regions leaves ~0.95 MB per
-    chunk token allocated in the runtime after the step (~1 GB at 1024; Python holds none of it, and only a step that
-    waits after every region releases it), for 10-15% of the prefill step. Which runtime layer keeps it is open. With
-    it, the runtime holds 27 MB of tensors beyond Python's after warm-up (1.2 GB in j77 with a wait every 8).
+    Prefill steps wait on every region, each 4 regions after its launch (`prefill_wait_lag` 4, Engine.prefill_wait_lag,
+    program.run_region_list): a wait on the region just launched (lag 0) empties the core's queue 62 times per step,
+    ~1.5 ms of idle device each (dry run j105: 1024 at C=65,536 539 ms wall over 445 ms device at lag 0, 446 ms over
+    437 ms at lag 4; 1024 at 16,384 487 -> 391 ms, 512 at 262,144 573 -> 481 ms; lags 2, 4 and 8 within 1 ms of each
+    other). Every region is still waited on, in order, so nothing stays held: the tensor bytes after lag steps equal
+    lag 0's, where a wait every 2 regions (whose skipped regions are never waited on) leaves 197-242 MB in the runtime
+    after the step until a step that waits on every region frees it (j105; ~1 GB at T 1024 before sequence-parallel
+    prefill, j77). Lag 4 keeps up to 4 regions' outputs alive: the step's peak is +24 MB (24,830 MB per rank in j105),
+    within the pool sizing below. The ids and the last layer's streams are bitwise those of lag 0 (j105, all ranks).
     At C16 1,507,328 tokens hold 16 sessions of up to 94,208 tokens each (the corpus median is 89.2k input + output,
     the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py).
     The routed experts are read as FP8 (`moe_routed` "fp8", AGENTX_2CHIP_IMPLS): the MoE regions' shared
@@ -320,7 +326,8 @@ PROFILES = {
         num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
         moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
         replicas=1, chips=2,
-        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}, host_kv_bytes=8 << 30),
+        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}, host_kv_bytes=8 << 30,
+        prefill_wait_lag=4),
 }
 
 

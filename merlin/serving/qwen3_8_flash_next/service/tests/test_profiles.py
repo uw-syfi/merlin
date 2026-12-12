@@ -114,6 +114,9 @@ def test_agentx_2chip_engine_config():
     # the host KV tier: 8 ranks x 8 GiB = 69 GB of the 150 GB private budget (plan 8's rule: other private ~51 GB)
     assert d["host_kv_bytes"] == 8 << 30
     assert P.max_chunk_at(131072) == 1024 and P.max_chunk_at(262144) == 512
+    # prefill waits on region k - 4 after launching region k (dry run j105); the other profiles wait on the region
+    # just launched
+    assert d["prefill_wait_lag"] == 4 and all(PROFILES[k].engine_kwargs()["prefill_wait_lag"] == 0 for k in "ABX")
     # the 2-chip kernel set: FP8-native routed experts, the fused GDN decode kernel on the fp32 conv pools and the
     # fused HC kernels, every other op at its default
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS, DEFAULT_IMPLS

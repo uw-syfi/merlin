@@ -40,6 +40,7 @@ from __future__ import annotations
 import re
 import time
 import types
+from collections import deque
 from dataclasses import dataclass, field
 
 import torch
@@ -917,7 +918,7 @@ def release_schedule(regions: list[Region], final_outputs=("next_ids",)) -> list
 
 
 def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, release=None, protect=(),
-                    hook=None) -> int:
+                    hook=None, lag: int = 0) -> int:
     """Launch `regions` in order, each on its inputs from `env`, adding its outputs to `env`. Every `sync_every`
     regions: wait on the latest region output (NRT caps queued executions at 63 per core; a long prefill would
     otherwise run far ahead), then, with `release` (release_schedule), drop from `env` every output whose last
@@ -926,27 +927,49 @@ def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, rel
     under per-layer regions that is all 48 layers' activations (the HC streams alone are 40 MiB per layer at
     T = 2048), which exhausted HBM in warm-up. Names in `protect` (caller inputs, weights, pools) are never
     dropped. hook(k, region, ms): per-region callback with the region's host time. Returns the number of
-    collective regions."""
+    collective regions.
+
+    lag 0: the wait is on the region just launched, so every wait empties the core's queue (in prefill ~2 ms of
+    idle device per wait: the read-back, the release, the next region's launch, the ranks' skew before its
+    collective). lag L > 0 (sync_every 1): after launching region k, wait on region k - L, so L executions stay
+    queued behind the wait; after the last launch the regions not yet waited on are waited on in order. Every
+    region with outputs is still waited on once and in order, and a tensor is still dropped only once its producer
+    and its last reader were waited on: dropping outputs whose own execution no wait reached (sync_every >= 2)
+    leaves their device memory held by the runtime after the step (~0.95 MB per chunk token, dry run j77). At most
+    L + 1 executions are queued per core."""
+    assert sync_every >= 1 and lag >= 0 and (lag == 0 or sync_every == 1), (sync_every, lag)
     n_coll = 0
-    waitable = None  # (index, outputs) of the latest region with outputs
+    pending = deque()  # (index, outputs) of the regions with outputs that no wait has reached yet, in launch order
+    waitable = None  # (index, outputs) of the latest region with outputs at or before k - lag
+    waited = -1  # index of the region the latest wait was on (a sync with no newer region waits on nothing)
     done = -1  # release[: done + 1] is applied
+
+    def settle(target):
+        nonlocal done, waited
+        wait(target[1])
+        waited = target[0]
+        if release is not None:
+            for j in range(done + 1, target[0] + 1):
+                for n in release[j]:
+                    if n not in protect:
+                        env.pop(n, None)
+            done = target[0]
+
     for k, r in enumerate(regions):
         t = time.perf_counter()
         outs = r.fn(*[env[n] for n in r.inputs])
         env.update(zip(r.outputs, outs))
         n_coll += r.has_collective
         if r.outputs:
-            waitable = (k, outs)
-        if k % sync_every == sync_every - 1 and waitable is not None:
-            wait(waitable[1])
-            if release is not None:
-                for j in range(done + 1, waitable[0] + 1):
-                    for n in release[j]:
-                        if n not in protect:
-                            env.pop(n, None)
-                done = waitable[0]
+            pending.append((k, outs))
+        while pending and pending[0][0] <= k - lag:
+            waitable = pending.popleft()
+        if k % sync_every == sync_every - 1 and waitable is not None and waitable[0] > waited:
+            settle(waitable)
         if hook is not None:
             hook(k, r, (time.perf_counter() - t) * 1e3)
+    while pending:  # lag > 0: the last `lag` regions with outputs, in order (empty at lag 0)
+        settle(pending.popleft())
     return n_coll
 
 

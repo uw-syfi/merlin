@@ -209,6 +209,11 @@ class Engine:
         # j77, AGENTX_2CHIP); the cost is 10-15% of the prefill step (T=1024 at C=65536: 781 ms vs 680 ms at 4)
         self.sync_every = 24
         self.prefill_sync_every = 1
+        # prefill waits lagged by this many regions (prog.run_region_list `lag`; 0: wait on the region just
+        # launched, which empties the core's queue at every wait: ~1.5 ms of idle device per region, 94 ms per
+        # T=1024 step in dry run j105, against 9 ms at lag 4). Every region is still waited on, in order, so lag
+        # holds none of the memory a wait every 2+ regions leaves behind (j105: 0 MB at lag 2-8, 242 MB at 2).
+        self.prefill_wait_lag = ecfg.prefill_wait_lag
         self.timing = None  # when a list, host dispatch time per region is appended
         self.forwards: list = []  # per-forward records of the current step (for the serving timeline)
         self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
@@ -257,10 +262,11 @@ class Engine:
         self.ecfg.granularity = granularity
         self.ecfg.decode_granularity = decode
 
-    def run_regions(self, key, inputs: dict, keep: bool = False) -> dict:
+    def run_regions(self, key, inputs: dict, keep: bool = False, hold=()) -> dict:
         """One forward of `key` on `inputs`: the env of weights, pools, inputs, the final outputs and the outputs
         still live at the end. Intermediate outputs are dropped once their last reader has run
-        (prog.run_region_list); keep: hold every region output (per-layer traces, debug dumps, calibration)."""
+        (prog.run_region_list); keep: hold every region output (per-layer traces, debug dumps, calibration); hold:
+        names of region outputs kept to the end of the step (the dry run's checksum of the last layer's streams)."""
         if isinstance(key, str):  # slice API: "prefill" / "decode"
             key = (key, 1)
         if key[0] in ("prefill", "mtp_prefill") and "moe_live" not in inputs:
@@ -279,7 +285,9 @@ class Engine:
         g = self.ecfg.granularity_for(key[0])  # decode at block granularity: 13 regions, no mid-step wait
         regs = self.regions(key, g)
         release = None if keep or _DEBUG_DUMP else self._release[(g, key)]
-        every = self.prefill_sync_every if key[0] in ("prefill", "mtp_prefill") else self.sync_every
+        prefill = key[0] in ("prefill", "mtp_prefill")
+        every = self.prefill_sync_every if prefill else self.sync_every
+        lag = self.prefill_wait_lag if prefill else 0
 
         def hook(k, r, ms):
             self.launches += 1
@@ -289,7 +297,7 @@ class Engine:
                 tl.append((r.name, ms))
 
         n_coll = prog.run_region_list(regs, env, every, rt.wait, release,
-                                      protect=self.static_env.keys() | inputs.keys(), hook=hook)
+                                      protect=self.static_env.keys() | inputs.keys() | set(hold), hook=hook, lag=lag)
         self._fwd = dict(phase=key[0], L=key[1], granularity=g, n_regions=len(regs), n_coll_regions=n_coll,
                          launch_ms=(time.perf_counter() - t_all) * 1e3)
         return env
