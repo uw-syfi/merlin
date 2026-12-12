@@ -132,7 +132,7 @@ class Supervisor:
         self.comm_ports: list[int] = []
         self.options = options
         self.t0 = time.time()
-        self.log_dir = Path(args.log_dir) / "service"
+        self.log_dir = Path(args.log_dir).resolve() / "service"  # absolute: ranks run in their own temp dirs
         self.stop_signal: int | None = None
         self.exit_code: int | None = None
         self.failure: dict | None = None

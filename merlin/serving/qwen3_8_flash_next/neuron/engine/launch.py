@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+import tempfile
 import time
 
 
@@ -22,6 +23,9 @@ def barrier():
 
 def _worker(main, rank, cores, port, args):
     world = len(cores)
+    # neuronx-cc writes its log into the working directory: a fresh temp dir per rank, never the repository
+    # (neuron-safeguards item 3). Paths a rank reads or writes are absolute.
+    os.chdir(tempfile.mkdtemp(prefix=f"qfn_r{rank}_"))
     os.environ["NEURON_RT_NUM_CORES"] = "1"
     os.environ["NEURON_RT_VISIBLE_CORES"] = str(cores[rank])
     os.environ["LOCAL_RANK"] = str(rank)
