@@ -111,6 +111,8 @@ class Engine:
             if len(ple_layers) > 1:  # one step input ple_emb: the checkpoint has a single PLE layer
                 raise ValueError(f"ple_table 'host' supports one PLE layer, got {ple_layers}")
             self.ple_host = HostNgramTable(ecfg.model_dir, self.cfg, ple_layers[0])
+            if self.tp_rank == 0:  # one reader per TP group: the page cache is shared
+                self.ple_host.prefetch()
         if W["format"] == "fp8":  # in-graph FP8 dequantization: device self-test before serving
             moe_ops.fp8_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, log=log)
         if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test first

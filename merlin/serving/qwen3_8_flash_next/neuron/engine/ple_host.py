@@ -10,12 +10,16 @@ reference/ops/ple.py in int64 numpy; the EOS rule as in ops/ple.py: predecessor 
 occurs in tok[t-s .. t-1]), gathers the rows and decodes them to BF16 (e4m3fn byte value x scale, the fp32 product
 rounded once: the reference's dequantized table row in the model dtype), and feeds the [N, 2560] embedding to the
 step as the region input `ple_emb`. The device runs only the dense rest of the block (ops/ple.py `ple_post`).
+`prefetch` reads the table into the shared page cache in the background at startup (a cold table costs one random
+disk read per row: seconds per long prompt).
 """
 
 from __future__ import annotations
 
 import json
+import mmap
 import struct
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -94,6 +98,17 @@ class HostNgramTable:
         self.multipliers = small(f"{p}.layer_multipliers").long().numpy()
         self.sizes = small(f"{p}.ngram_heads_vocab_sizes").long().numpy()
         self.offsets = small(f"{p}.ngram_heads_offsets").long().numpy()
+
+    def prefetch(self) -> threading.Thread:
+        """Background read of the whole table into the page cache (MADV_WILLNEED on each shard's read-only mapping;
+        file-backed pages, shared by every process that maps the checkpoint)."""
+        def run():
+            for s in self.shards:
+                s._mmap.madvise(mmap.MADV_WILLNEED)
+
+        t = threading.Thread(target=run, name="ple-prefetch", daemon=True)
+        t.start()
+        return t
 
     def ids(self, tokens, ctx) -> np.ndarray:
         c = self.cfg
