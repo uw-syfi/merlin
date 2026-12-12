@@ -15,7 +15,8 @@ AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoin
 chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active
 experts only at decode, grouped dequant at prefill), the PLE n-gram table read from a read-only mapping of the
 checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels (`gdn_decode=nki_fused2`,
-`hc_mix=nki_fused`; the kernel set is neuron/engine/config.py `AGENTX_2CHIP_IMPLS`), concurrency 16, /config
+`hc_mix=nki_fused`) and the sharded QSA decode kernels (the kernel set is neuron/engine/config.py
+`AGENTX_2CHIP_IMPLS`), concurrency 16, /config
 with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at block granularity (13 regions per
 step, no mid-step wait), prefill at layer granularity (62 regions, a wait after every region:
 Engine.prefill_sync_every 1).

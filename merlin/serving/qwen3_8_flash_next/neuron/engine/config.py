@@ -13,9 +13,14 @@ DEFAULT_IMPLS = {
     "qsa_prefill_attn": "auto",    # qsa.prefill_attn_auto: nki <= 2048, torch_dense <= 8192, else torch_sparse (qsa.md)
     #                                opt-in "nki_masked": auto, but mask front + NKI masked flash back where
     #                                qsa.masked_prefill_ok (2048 < C <= 8192, T % 256 == 0; qsa.md round 9)
-    "qsa_decode_attn": "torch_sparse",
+    "qsa_decode_attn": "torch_sparse",  # kv_shards > 1: opt-in "nki", the sharded decode attention kernel
     "qsa_select": "nki",           # opt-in "nki_radix": exact radix-select kernel at decode (qsa.md round 9b)
     "qsa_scores": "torch",
+    # The sharded decode front only (kv_shards > 1, ops/qsa_sharded.decode_front; its prefill fronts and the unsharded
+    # layout read qsa_select / qsa_scores): opt-in select "radix" (radix select kernel + NKI counting) and scores "nki"
+    # (the masked scores kernel, needs select "radix"). ops/qsa.md "Sharded QSA decode kernels".
+    "qsa_decode_select": "nki",
+    "qsa_decode_scores": "torch",
     "moe_router": "torch_topk_first",
     "moe_routed": "auto",
     "moe_shared": "torch",
@@ -30,8 +35,12 @@ DEFAULT_IMPLS = {
 #   routed_auto's EP32-tuned decode choice (nki_tkg at 2-10 rows per rank);
 # - gdn_decode nki_fused2, hc_mix nki_fused: the fused GDN decode kernel and the fused HC mix / combine+mix kernels,
 #   measured at those shapes (ops/gdn.md and ops/hyperconnection.md "2-chip TP8").
+# - qsa_decode_select radix, qsa_decode_scores nki, qsa_decode_attn nki: the sharded QSA decode kernels (ops/qsa.md
+#   "Sharded QSA decode kernels": masked scores, radix select + NKI counting, attention over the selected groups;
+#   j86: decode front + back per layer 2.2x faster at B16 x 90k).
 # Each new kernel self-tests on the device at engine start.
-AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2", hc_mix="nki_fused")
+AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2", hc_mix="nki_fused",
+                          qsa_decode_select="radix", qsa_decode_scores="nki", qsa_decode_attn="nki")
 
 GRANULARITIES = ("op", "mixer", "layer", "block")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
@@ -114,6 +123,11 @@ class EngineConfig:
             assert c % 32 == 0, c
         if self.kv_shards > 1:
             self._check_sharded()
+        else:
+            for k in ("qsa_decode_select", "qsa_decode_scores"):
+                if self.impls.get(k, DEFAULT_IMPLS[k]) != DEFAULT_IMPLS[k]:
+                    raise ValueError(f"{k}={self.impls[k]!r} needs kv_shards > 1: it picks the sharded decode front's "
+                                     "kernels; the unsharded decode reads qsa_select / qsa_scores")
         # the verify step reuses one uniform per request for its k + 1 rows: sampled MTP would bias acceptance
         assert not (self.sample_k and self.mtp_k), "sample_k > 0 needs mtp_k == 0"
 
@@ -143,9 +157,27 @@ class EngineConfig:
             raise ValueError(f"qsa_prefill_attn={imp.get('qsa_prefill_attn')!r} with kv_shards > 1: the unsharded "
                              "prefill backs need a whole KV head's cache per rank, but each rank holds 1/4 of it; "
                              "use 'auto' (sharded NKI masked kernel) or 'torch' (its reference)")
-        if imp.get("qsa_decode_attn") != "torch_sparse":
+        if imp.get("qsa_decode_attn") not in ("torch_sparse", "nki"):
             raise ValueError(f"qsa_decode_attn={imp.get('qsa_decode_attn')!r} with kv_shards > 1: the sharded decode "
-                             "back has one implementation (gathered selected slots); keep 'torch_sparse'")
+                             "back takes 'torch_sparse' (gathered selected slots) or 'nki' (the attention kernel)")
+        sel, sc = imp.get("qsa_decode_select"), imp.get("qsa_decode_scores")
+        if sel not in ("nki", "torch", "radix"):
+            raise ValueError(f"qsa_decode_select={sel!r}: the sharded decode front takes 'nki', 'torch' or 'radix'")
+        if sc not in ("torch", "torch_bf16", "nki"):
+            raise ValueError(f"qsa_decode_scores={sc!r}: the sharded decode front takes 'torch', 'torch_bf16' or 'nki'")
+        if sel == "radix" and any(b != 1 and (b & (b - 1) or b > 64) for b in self.decode_buckets):
+            raise ValueError(f"qsa_decode_select='radix' with decode buckets {self.decode_buckets}: the radix select "
+                             "kernel takes <= 64 rows and the NKI counting kernel 2^k rows per launch (1 or 2 .. 64)")
+        if sc == "nki" and sel != "radix":
+            raise ValueError(f"qsa_decode_scores='nki' needs qsa_decode_select='radix' (got {sel!r}): the masked "
+                             "values feed the int32 radix top-k, which every decode bucket takes")
+
+    @property
+    def sharded_decode_kernels(self) -> bool:
+        """Whether the sharded QSA decode runs any of its NKI kernels (the engine self-tests them at start)."""
+        imp = self.impls
+        return self.kv_shards > 1 and (imp.get("qsa_decode_select") == "radix"
+                                       or imp.get("qsa_decode_scores") == "nki" or imp.get("qsa_decode_attn") == "nki")
 
     def granularity_for(self, phase: str) -> str:
         """Region granularity of a forward of `phase` ("prefill", "decode", "mtp_prefill", "mtp_decode")."""

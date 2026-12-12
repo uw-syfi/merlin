@@ -711,9 +711,52 @@ def test_decode_selection_table():
     assert SH.decode_selection(4, "nki") == (SH.select_count4, SH._topk_nki_vi32, SH.count_threshold_nki)
     assert SH.decode_selection(8, "torch") == (SH.select_count4, SH._topk_torch_vi32, SH.count_threshold)
     assert SH.decode_selection(2, "nki") == (SH.select_count3, Q._topk_nki_vi, SH.count_threshold)
+    for B in (16, 32, 64):
+        assert SH.decode_selection(B, "radix") == (SH.select_count4, SH._topk_radix_vi32, SH.count_threshold_nki)
+    assert SH.decode_selection(1, "radix") == (SH.select_count4, SH._topk_radix_vi32, SH.count_threshold_r16)
     if not SH._COUNT_NKI:  # CPU-only host: no silent fallback
         with pytest.raises(RuntimeError, match="NKI kernel"):
             SH.count_threshold_nki(*_cands(4, 12, 0), 12)
+
+
+# ----------------------------------------------------------------------------- decode kernel arguments
+def _attn_case(B, C, seed, shard, nblk=300, frac=0.3):
+    g = torch.Generator().manual_seed(seed)
+    NLB = C // SH.TOK_PER_SB
+    NL = NLB * SH.GPB
+    cache = Q.new_cache(nblk, 1)
+    for k in ("k", "v"):
+        cache[k].copy_((torch.randn(cache[k].shape, generator=g) * 0.7).to(torch.bfloat16))
+    lbt = torch.randint(0, nblk, (B, NLB), generator=g, dtype=torch.int32)
+    pos = torch.tensor([C - 1 - (r * 997) % 4096 for r in range(B)], dtype=torch.int64)
+    li = torch.stack([torch.randperm(NL, generator=g)[:SH.K_SEL] for _ in range(B)]).to(torch.int32)
+    gvalid = torch.rand(B, SH.K_SEL, generator=g) < frac
+    gvalid[1] = False
+    pos[1] = 4 * 64 * 8 + 3                                            # (p + 1) % 4 == 0: no tail either
+    p1 = pos.to(torch.int32) + 1
+    og = p1 >> 2
+    og_local = ((og >> 2) & -8) + (og & 7)
+    own = ((og >> 3) & 3) == shard
+    tail = torch.where(own, p1 & 3, 0)
+    groups = torch.cat([torch.where(gvalid, li, 0), og_local[:, None]], -1)[:, None]
+    lim = torch.cat([gvalid.int() * Q.RATIO, tail[:, None]], -1)
+    valid = (torch.arange(Q.RATIO, dtype=torch.int32) < lim[..., None]).reshape(B, 1, -1)
+    return cache, lbt, pos, groups, valid
+
+
+
+def test_decode_attn_args_layout():
+    """The attention kernel takes the selection as it is (no layout work in the graph): lbt / groups int32, valid as a
+    0 / 1 bf16 [B, 2052] mask, the pools untouched."""
+    B = 8
+    cache, lbt, pos, groups, valid = _attn_case(B, 16384, seed=3, shard=0, nblk=64)
+    q12 = torch.zeros(B, 12, Q.HEAD_DIM, dtype=torch.bfloat16)
+    q, k, v, lb, gr, vm = SH.decode_attn_args(q12, cache, lbt, groups.long(), valid)
+    assert k is cache["k"] and v is cache["v"] and q.shape == q12.shape
+    assert lb.dtype == torch.int32 and torch.equal(lb, lbt.int())
+    assert gr.dtype == torch.int32 and torch.equal(gr, groups[:, 0].int())
+    assert vm.dtype == torch.bfloat16 and vm.shape == (B, (SH.K_SEL + 1) * Q.RATIO)
+    assert torch.equal(vm > 0.5, valid[:, 0])
 
 
 # ----------------------------------------------------------------------------- the prefill group bias

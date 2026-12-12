@@ -1,5 +1,6 @@
 """CPU: the host allocator of the sharded QSA cache (engine/state.py Alloc with kv_shards = 4: per-shard free lists,
-refcounted shared prefix blocks, owner-only writes), the snapshot bank handles and the slot <-> bank copies."""
+refcounted shared prefix blocks, owner-only writes), the snapshot bank handles and the slot <-> bank copies; the
+sharded engine config's checks and which impl knobs the sharded QSA stages pass (engine/program.py)."""
 
 from __future__ import annotations
 
@@ -141,3 +142,75 @@ def test_engine_config_sharded_validation():
     with pytest.raises(AssertionError, match="sample_k"):
         EngineConfig(tp=4, world=32, ep=32, mtp_k=1, sample_k=64)
     assert EngineConfig().sample_k == 0 and EngineConfig().kv_shards == 1  # profiles A / B: unchanged defaults
+
+
+def test_engine_config_sharded_decode_knobs():
+    """The sharded decode kernels: on through AGENTX_2CHIP_IMPLS (each knob on its own too), scores "nki" only with the
+    radix select, and the decode-only select / scores knobs refused without kv_shards (the unsharded decode reads
+    qsa_select / qsa_scores)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS, DEFAULT_IMPLS, EngineConfig
+
+    kw = dict(tp=8, world=8, ep=8, context_buckets=(2048, 16384), kv_shards=4)
+    assert not EngineConfig(**kw).sharded_decode_kernels
+    assert EngineConfig(**kw, impls=dict(AGENTX_2CHIP_IMPLS)).sharded_decode_kernels
+    for one in (dict(qsa_decode_select="radix"), dict(qsa_decode_attn="nki"),
+                dict(qsa_decode_select="radix", qsa_decode_scores="nki")):
+        assert EngineConfig(**kw, impls=dict(DEFAULT_IMPLS, **one)).sharded_decode_kernels, one
+    for bad, match in ((dict(qsa_decode_scores="nki"), "needs qsa_decode_select='radix'"),
+                       (dict(qsa_decode_select="nki_radix"), "qsa_decode_select"),
+                       (dict(qsa_decode_scores="nki_fused"), "qsa_decode_scores"),
+                       (dict(qsa_decode_attn="nki_masked"), "qsa_decode_attn")):
+        with pytest.raises(ValueError, match=match):
+            EngineConfig(**kw, impls=dict(DEFAULT_IMPLS, **bad))
+    for buckets in ((1, 12), (1, 128)):  # the radix select: 1 or 2^k <= 64 rows
+        with pytest.raises(ValueError, match="decode buckets"):
+            EngineConfig(**kw, decode_buckets=buckets, impls=dict(AGENTX_2CHIP_IMPLS))
+    EngineConfig(**kw, decode_buckets=(1, 2, 4, 8, 16, 32, 64), impls=dict(AGENTX_2CHIP_IMPLS))
+    unsharded = dict(tp=8, world=8, ep=8)
+    assert not EngineConfig(**unsharded, impls=dict(DEFAULT_IMPLS, qsa_decode_attn="nki")).sharded_decode_kernels
+    for k in ("qsa_decode_select", "qsa_decode_scores"):
+        with pytest.raises(ValueError, match=f"{k}=.* needs kv_shards > 1"):
+            EngineConfig(**unsharded, impls=dict(DEFAULT_IMPLS, **{k: AGENTX_2CHIP_IMPLS[k]}))
+
+
+class _AnyEnv(dict):
+    """A stage env whose missing names are a placeholder that also indexes (weight dicts)."""
+
+    class _Any:
+        def __getitem__(self, k):
+            return self
+
+    def __missing__(self, k):
+        return self._Any()
+
+
+@pytest.mark.parametrize("phase", ["decode", "prefill"])
+def test_sharded_qsa_stages_pass_their_knobs(monkeypatch, phase):
+    """program.py's sharded QSA layer: the decode front / back take qsa_decode_select / qsa_decode_scores /
+    qsa_decode_attn; the prefill front / back keep qsa_select / qsa_scores / qsa_prefill_attn."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as P
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS, EngineConfig
+
+    imp = dict(AGENTX_2CHIP_IMPLS, qsa_select="torch", qsa_scores="torch_bf16", qsa_prefill_attn="torch")
+    ecfg = EngineConfig(tp=8, world=8, ep=8, kv_shards=4, context_buckets=(2048, 16384), impls=imp)
+    b = P._Builder(ecfg, SimpleNamespace(hc_count=4, rms_norm_eps=1e-6, hidden_size=2560), phase, 1)
+    b.layer(3, {"kind": "qsa", "moe": {}}, "s.embed")
+    calls = {}
+
+    def fake(name, n_out):
+        def f(*args, **kw):
+            calls[name] = kw
+            return (None,) * n_out if n_out > 1 else None
+        return f
+
+    for name, n in (("prefill_front", 4), ("prefill_back", 1), ("decode_front", 4), ("decode_back", 1)):
+        monkeypatch.setattr(P.qsa_sh, name, fake(name, n))
+    st = {s.name: s for s in b.st}
+    for name in ("L3.qsa_front", "L3.qsa_back"):
+        st[name].fn(_AnyEnv())
+    if phase == "decode":
+        assert (calls["decode_front"]["select_impl"], calls["decode_front"]["scores_impl"]) == ("radix", "nki")
+        assert calls["decode_back"]["attn_impl"] == "nki"
+    else:
+        assert (calls["prefill_front"]["select_impl"], calls["prefill_front"]["scores_impl"]) == ("torch", "torch_bf16")
+        assert calls["prefill_back"]["attn_impl"] == "torch"

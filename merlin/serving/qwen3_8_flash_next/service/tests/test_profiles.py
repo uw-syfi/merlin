@@ -119,7 +119,11 @@ def test_agentx_2chip_engine_config():
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS, DEFAULT_IMPLS
 
     assert d["impls"] == AGENTX_2CHIP_IMPLS == dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2",
-                                                   hc_mix="nki_fused")
+                                                   hc_mix="nki_fused", qsa_decode_select="radix",
+                                                   qsa_decode_scores="nki", qsa_decode_attn="nki")
+    # the sharded QSA decode kernels are on for this profile only (self-tested at engine start)
+    assert EngineConfig(**P.engine_kwargs()).sharded_decode_kernels
+    assert not any(EngineConfig(**p.engine_kwargs()).sharded_decode_kernels for p in (A, B, X))
     # sequence-parallel prefill (one TP group of 8), replicated decode
     from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
 

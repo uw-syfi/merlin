@@ -134,6 +134,15 @@ class Engine:
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
             gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, B=max(ecfg.decode_buckets),
                                      L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, log=log)
+        self.qsa_decode_self_test = None
+        if ecfg.sharded_decode_kernels:  # new kernels: device self-test at the largest decode shape before serving
+            # on one QSA layer's own (still empty) pools: the engine's pool shape and no test pools left allocated
+            # (compiled regions keep their inputs alive); rows >= 9 for the self-test's special rows
+            pools = next(p for k, p in self.state.pools.items() if k.startswith("qsa_cache."))
+            rows = min(qsa_sh.DECODE_KERNEL_ROWS, max(16, max(ecfg.decode_buckets)))
+            self.qsa_decode_self_test = qsa_sh.decode_self_test(
+                self.dev, ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO), rows=rows, compile_fn=rt.compile, log=log,
+                cache=pools)
         env = {"w.head": prog.tensors_only(W["head"]), "w.final_hc": prog.tensors_only(W["final_hc"])}
         layers = dict(W["layers"])
         if "mtp" in W:

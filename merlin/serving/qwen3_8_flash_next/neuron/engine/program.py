@@ -541,8 +541,8 @@ class _Builder:
                 def front(env, L=L):
                     out = qsa_sh.decode_front(
                         env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
-                        env["block_tables"], env["kv_shard"], ag=_ag_kv, gid_tab=env["qsa_gid"], select_impl=sel,
-                        scores_impl=sc)
+                        env["block_tables"], env["kv_shard"], ag=_ag_kv, gid_tab=env["qsa_gid"],
+                        select_impl=imp["qsa_decode_select"], scores_impl=imp["qsa_decode_scores"])
                     for n, t in zip(fw, out):
                         env[n] = t
 
@@ -550,7 +550,7 @@ class _Builder:
                     env[f"{L}.ay_part"] = qsa_sh.decode_back(
                         env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
                         env[f"qsa_cache.{L}"], env["positions"], env["block_tables"], env["kv_shard"],
-                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv)
+                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"])
                 fr = [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard", "qsa_gid"]
             br = fw + [f"qsa_cache.{L}", "positions", bt, "kv_shard", f"w.{L}.qsa"]
             self.add(f"{L}.qsa_front", f"qsa_{qa}_front", front, fr, fw, i, "attn", 0)
