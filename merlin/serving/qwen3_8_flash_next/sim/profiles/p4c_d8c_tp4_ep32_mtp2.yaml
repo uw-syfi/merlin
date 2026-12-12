@@ -1,0 +1,99 @@
+# ServingStudioSim disaggregated P/D profile blueprint for Qwen3.8-Flash-Next-FP8 on trn2.48xlarge.
+# Target architecture: 1x 4-chip Prefill pool (TP4 x DP4 x EP16, varlen T_tot=8192)
+#                    + 1x 8-chip Decode pool  (TP4 x DP8 x EP32, MTP k=2 single-NEFF)
+#                    (plus 1x 4-chip Decode replica to fill all 16 chips of a trn2.48xlarge node).
+#
+# Companion Merlin CPU simulator command (works immediately without external ServingStudioSim):
+#   python3 -m merlin.serving.qwen3_8_flash_next.sim.explore_qwen --trace agentx-mini --tier conservative --tier target
+#   python3 -m merlin.serving.qwen3_8_flash_next.sim.kernel_bench --tp 4 --dp 8 --ep 32 --export /tmp/qwen_l1.jsonl
+#   python3 -m merlin.sim export-sssim --include-hybrid /tmp/qwen_l1.jsonl /tmp/qwen_sssim.jsonl
+#   python3 -m merlin.sim servingstudio-import --sim-repo /path/to/ServingStudioSim --model qwen \
+#       --bench /tmp/qwen_sssim.jsonl --db /tmp/qwen_profile.db --dry-run
+
+deployment: disaggregated
+
+workload:
+  trace_files:
+    - presets/trn2/semianalysis_agentx_256k.csv
+  input_file_format: text-generation-session-execution-v2
+  input_file_tags: [speculative]
+  arrival_mode: trace_timed
+  max_concurrency: 96
+  duration_ms: 3600000
+  grace_ms: 30000
+  run_to_end: true
+
+kv_transfer:
+  link: neuronlink
+  bandwidth_gbs_per_chip: 200.0
+  latency_ms: 0.15
+  pipelined: true
+  kv_bytes_per_token: 29120
+  recurrent_state_bytes: 117000000
+  prefill_indexer_resident: true
+  indexer_bytes_per_token: 3072
+  sparse_kv_fetch_bytes_per_turn: 100000000
+
+pools:
+  prefill:
+    placement: least-loaded
+    groups:
+      - gpu: "AWS Trainium2 LNC2"
+        replicas: 1
+        arch:
+          type: qwen38_flash_next_neuron_fp8
+          model_config: model/config/qwen38_flash_next.json
+          fp8_scope: experts
+          fp8_act_moe: true
+          ple_on_host: true
+          world: 16
+          attn_tp: 4
+          kv_shards: 2
+          moe_ep: 16
+          ep_token_dedup: true
+          hc_sharded: true
+          gdn_wy_prefill: true
+          qsa_gpsimd_topk: true
+          qsa_union_back: true
+          prefill_indexer_only: true
+          prefill_buckets: [2048]
+          max_model_len: 262144
+          lookahead: true
+        worker:
+          type: prefill_only
+          attn_gpu_memory_gb: 25.769803776
+          batch_policy: varlen_pack
+          max_prefill_tokens_per_partition: 2048
+          max_batch_tokens: 8192
+
+  decode:
+    placement: sticky-prefix-affinity
+    groups:
+      - gpu: "AWS Trainium2 LNC2"
+        replicas: 1
+        arch:
+          type: qwen38_flash_next_neuron_fp8_mtp
+          model_config: model/config/qwen38_flash_next.json
+          fp8_scope: experts
+          fp8_act_moe: true
+          ple_on_host: true
+          world: 32
+          attn_tp: 4
+          kv_shards: 2
+          moe_ep: 32
+          ep_token_dedup: true
+          hc_sharded: true
+          qsa_gpsimd_topk: true
+          draft_tokens: 2
+          golden_acceptance_length: 2.06
+          single_neff_mtp: true
+          decode_buckets: [1, 4, 8, 12, 16]
+          max_model_len: 262144
+          lookahead: true
+        worker:
+          type: decode_speculative
+          draft_tokens: 2
+          attn_gpu_memory_gb: 25.769803776
+          batch_policy: decode_only
+          max_requests_per_partition: 16
+          dp_placement: sticky-prefix-least-loaded
