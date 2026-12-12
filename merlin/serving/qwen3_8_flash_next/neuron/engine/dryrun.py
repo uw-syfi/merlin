@@ -127,7 +127,9 @@ def mb(*v) -> list[int]:
 
 def device_tensors(roots: dict, want=()) -> tuple[dict, dict]:
     """Device storages Python objects hold: ({(ptr, bytes): (name, shape, dtype)}, {key in want: one tensor}). name:
-    the first path under `roots` (dicts, lists, tuples and merlin objects) that reaches the storage, else ''."""
+    the first path under `roots` (dicts, lists, tuples and merlin objects) that reaches the storage, else ''. Types
+    are tested with type(o), never isinstance: the heap holds weakref proxies (a dead one raises on any access) and
+    lazy modules (attribute access warns or imports)."""
     import torch
 
     named, seen = {}, set()
@@ -136,26 +138,27 @@ def device_tensors(roots: dict, want=()) -> tuple[dict, dict]:
         if id(o) in seen or depth > 8:
             return
         seen.add(id(o))
-        if isinstance(o, torch.Tensor):
+        t = type(o)
+        if issubclass(t, torch.Tensor):
             if o.device.type != "cpu":
                 st = o.untyped_storage()
                 named.setdefault((st.data_ptr(), st.nbytes()), path)
-        elif isinstance(o, dict):
+        elif issubclass(t, dict):
             for k, v in list(o.items()):
                 walk(v, f"{path}.{k}", depth + 1)
-        elif isinstance(o, (list, tuple)):
-            if o and isinstance(o[0], (int, float, str)):
+        elif t in (list, tuple):
+            if o and type(o[0]) in (int, float, str):
                 return
             for i, v in enumerate(o):
                 walk(v, f"{path}[{i}]", depth + 1)
-        elif type(o).__module__.startswith("merlin.") and hasattr(o, "__dict__"):
+        elif t.__module__.startswith("merlin.") and hasattr(o, "__dict__"):
             walk(vars(o), path, depth + 1)
 
     for k, v in roots.items():
         walk(v, k, 0)
     out, keep = {}, {}
     for o in gc.get_objects():
-        if isinstance(o, torch.Tensor) and o.device.type != "cpu":
+        if issubclass(type(o), torch.Tensor) and o.device.type != "cpu":
             st = o.untyped_storage()
             key = (st.data_ptr(), st.nbytes())
             if key not in out:
@@ -168,10 +171,11 @@ def device_tensors(roots: dict, want=()) -> tuple[dict, dict]:
 def _owner(d: dict, skip: set, depth: int = 3) -> str:
     """The object a dict belongs to, through up to `depth` enclosing dicts ('Type.key...')."""
     for o in gc.get_referrers(d):
-        if id(o) in skip or isinstance(o, (types.FrameType, list)):
+        t = type(o)
+        if id(o) in skip or t in (types.FrameType, list):
             continue
-        if not isinstance(o, dict):
-            return type(o).__name__
+        if not issubclass(t, dict):
+            return t.__name__
         if depth:
             return f"{_owner(o, skip, depth - 1)}.{next((k for k, v in o.items() if v is d), '?')}"
     return "dict"
@@ -181,13 +185,14 @@ def holder(t, skip: set) -> str:
     """What holds tensor t: 'Owner[key]' for a dict (Owner: the object the dict belongs to), 'Type.attr' for an
     object attribute, else the referrer's type."""
     for r in gc.get_referrers(t):
-        if id(r) in skip or isinstance(r, (types.FrameType, types.CellType)):
+        rt_ = type(r)
+        if id(r) in skip or rt_ in (types.FrameType, types.CellType):
             continue
-        if isinstance(r, dict):
+        if issubclass(rt_, dict):
             return f"{_owner(r, skip)}[{next((k for k, v in r.items() if v is t), '?')}]"
-        if hasattr(r, "__dict__") and not isinstance(r, type):
-            return f"{type(r).__name__}.{next((k for k, v in vars(r).items() if v is t), '?')}"
-        return type(r).__name__
+        if not issubclass(rt_, (type, list, tuple)) and hasattr(r, "__dict__"):
+            return f"{rt_.__name__}.{next((k for k, v in vars(r).items() if v is t), '?')}"
+        return rt_.__name__
     return "?"
 
 
