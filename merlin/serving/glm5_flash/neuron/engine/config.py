@@ -32,7 +32,10 @@ class EngineConfig:
     # verify reads the current one, stores the post-row-0 snapshot (a rejected draft's state) into the other and the
     # post-row-1 state back IN PLACE into the current one (stage 3d: was a ring of 3 with the input kept, +0.30 GB per
     # rank that the j16 probe's 8192-row prefill could not afford). The MTP layer (checkpoint layers.45) is loaded
-    # with its own DSA caches, and the verify runs `spec_rows` rows per DP group (2 per request).
+    # with its own DSA caches, and the verify runs `spec_rows` rows per DP group (2 per request) (`dp_spec`). On the
+    # latency layout (decode_layout "l64", 1 row: C1, k = 3) the latency decoder runs its own speculative loop instead
+    # (engine/l64_spec.py): it loads the MTP layer and k + 2 KDA slots per request slot, and the prefill halves fill
+    # the MTP layer's caches over every prompt.
     mtp_k: int = 0
     spec_rows: tuple[int, ...] = (16, 32)  # verify rows per DP group (2 x the pair bucket: 8 / 16 requests)
     # stage 3d: the verify iteration's DSA context buckets (() = context_buckets). Fewer compiled spec shapes: each
@@ -81,11 +84,6 @@ class EngineConfig:
     # "channel" (i15-gpu plan 1: re-encoded at load to one fp32 scale per output channel; the per-channel prefill /
     # decode kernels). Every MoE shard of the engine, the MTP layer's included, is built with it.
     expert_scales: str = "block"
-    # glm-8k1k-c1 plan 5: the solo form (spec_solo_rows) runs the iteration's vocab heads world-sharded (the verify head
-    # and the k MTP passes' draft heads: every rank computes every DP group's rows over a 1/dp quarter of its TP vocab
-    # shard, `mhc.head_quarter`). Bitwise the full form's TP heads (device probe j25); the full form keeps them (the
-    # determinism_spec solo_vs_full A/B control). `head_world_on`.
-    head_world: bool = False
     # The latency layout (engine/l64.py): "dp" decodes on this layout; "l64" prefills on it and decodes on the 64-rank
     # latency replica over every core of the launch, this layout being one of its `halves` prefill halves of `world`
     # ranks; its one decode bucket is the latency decode's row bucket (`l64_rows`). The scheduler's groups are then the
@@ -94,10 +92,10 @@ class EngineConfig:
     decode_layout: str = "dp"
 
     @property
-    def head_world_on(self) -> bool:
-        """glm-8k1k-c1 plan 5: the engine loads and the solo form runs the world-sharded heads (head_world with MTP, a
-        solo bucket and more than one DP group)."""
-        return bool(self.head_world and self.spec_solo_rows and self.world // self.tp > 1)
+    def dp_spec(self) -> bool:
+        """The MTP verify iterations of this layout (engine/spec.py): mtp_k on the "dp" layout. The latency layout's MTP
+        runs inside its own decoder (engine/l64_spec.py)."""
+        return bool(self.mtp_k) and self.dp_decode
 
     @property
     def spec_n(self) -> int:
@@ -108,7 +106,7 @@ class EngineConfig:
     def spec_solo_rows(self) -> int:
         """uc-c1 plan 4: the verify row bucket with a solo form (0: none): min(spec_rows) when spec_solo, MTP is on and
         that bucket holds >= 2 blocks."""
-        if not (self.spec_solo and self.mtp_k and self.spec_rows):
+        if not (self.spec_solo and self.dp_spec and self.spec_rows):
             return 0
         B = min(self.spec_rows)
         return B if B // self.spec_n >= 2 else 0
@@ -117,14 +115,14 @@ class EngineConfig:
     def kda_ring(self) -> int:
         """KDA slots per verify-capable request slot (c8-mtp plan 1: k + 1; KDA_RING = 2 at k = 1): the current state
         plus one post-row snapshot per verify row but the last, whose state is stored in place."""
-        return self.mtp_k + 1 if self.mtp_k else 1
+        return self.mtp_k + 1 if self.dp_spec else 1
 
     @property
     def spec_slots(self) -> int:
         """Request slots that can sit in a verify bucket (1 .. spec_slots): max(spec_rows) / (k + 1), at most slots - 1.
         Only they own KDA ring slots (c8-mtp plan 1: k = 3 with 17 request slots would need 65 KDA slots otherwise;
         the C 128 k = 1 layout, 16 verify slots, keeps its 33)."""
-        return min(self.slots - 1, max(self.spec_rows) // self.spec_n) if self.mtp_k else 0
+        return min(self.slots - 1, max(self.spec_rows) // self.spec_n) if self.dp_spec else 0
 
     @property
     def kda_slots(self) -> int:
@@ -159,6 +157,14 @@ class EngineConfig:
         """The latency decode's row bucket (every step runs this many rows, padded; 1 = C1): the layout's one decode
         bucket (the profile's concurrency)."""
         return self.decode_buckets[-1]
+
+    @property
+    def prefill_xhalf(self) -> bool:
+        """The cross-half wavefront prefill (engine `_prefill_xhalf`): on the latency layout with two prefill halves and
+        one decode row (C1), a two-chunk prompt prefills chunk 1 on half 0 and chunk 2 on half 1 of the same DP group
+        in ONE step, a layer behind, with an exact per-layer transfer of the slot's state between the halves
+        (engine.r_xfer_kda / r_xfer_dsa)."""
+        return self.halves == 2 and self.l64_rows == 1
 
     @property
     def pgroups(self) -> int:

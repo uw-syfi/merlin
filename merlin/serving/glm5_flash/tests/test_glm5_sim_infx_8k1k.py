@@ -90,7 +90,7 @@ def test_c1_on_32_ranks_serves_one_request_at_a_time_on_replica_0():
     credit_priced = X.InfxCostModel(X.PRESETS["c64_k1_bf16"], dp=4).price_step(_verify(2, 16, c=7680)).total_ms
     assert credit_priced < X.C1_DP32_ITER_MS[7680] - 2.9
     assert X.PRESETS["c1_dp32_k1"].row_credit_ms == X.PRESETS["c1_dp32_k3"].row_credit_ms == 0.0
-    for preset, ov, k in (("c1_dp32_k1", X._B16K1, 1), ("c1_dp32_k3", None, 3)):
+    for preset, ov, k in (("c1_dp32_k1", X._B16K1, 1), ("c1_dp32_k3", X.DP_C1, 3)):
         res = X.run_infx_8k1k("C1", X.PRESETS[preset], profile_overrides=ov, mtp_k=k)
         assert res["completed"] == 10 and res["waves_timed"] == [10, 0]
         assert [r["waves"] for r in res["replicas"]] == [12, 0]  # ties go to replica 0, as in campaign C1 j2
@@ -101,7 +101,7 @@ def test_c1_on_main_is_k3_in_the_8_row_bucket():
     # glm-8k1k-c1 plan 1: C1 serves C8's MTP settings. Its table is the j15-fitted k=1 B16 table moved by the
     # one-request checks' k=3 B8 - k=1 B16 delta; the prefill is j15's. (c1_dp32_k3 has no solo rows: its solo
     # iterations are priced as the full form's, plan 1's numbers.)
-    p, c8 = S.PROFILES["C1"], S.PROFILES["C8"]
+    p, c8 = X.infx_profile("C1", X.DP_C1), S.PROFILES["C8"]
     assert (p.spec_rows, p.mtp_k, p.rows_per_group, p.decode_buckets) == ((8,), 3, 1, (8,))
     assert (c8.spec_rows, c8.mtp_k, c8.rows_per_group, c8.decode_buckets) == (p.spec_rows, p.mtp_k, 1, (8,))
     k1, k3 = X.PRESETS["c1_dp32_k1"], X.PRESETS["c1_dp32_k3"]
@@ -112,7 +112,7 @@ def test_c1_on_main_is_k3_in_the_8_row_bucket():
     j15 = X.MEASURED["glm-8k1k-c1/j15"]
     assert (j15["preset"], j15["overrides"], j15["mtp_k"]) == ("c1_dp32_k1", X._B16K1, 1)
     assert X._B16K1["spec_solo"] is False  # j15 served k=1 B16 without the solo form
-    res = X.run_infx_8k1k("C1", k3, mtp_k=3)
+    res = X.run_infx_8k1k("C1", k3, profile_overrides=X.DP_C1, mtp_k=3)
     rep = res["replicas"][0]
     assert res["tput_per_chip"] == pytest.approx(50.6, abs=0.05)
     assert res["median_tpot_ms"] == pytest.approx(9.90, abs=0.01) and rep["decode_step_ms_mean"] == pytest.approx(
@@ -123,7 +123,7 @@ def test_c1_on_main_is_k3_in_the_8_row_bucket():
 def test_c1_solo_form_rows():
     # glm-8k1k-c1 plan 2: one request per iteration, so every iteration is the 8-row bucket's solo form ("8s", the 34
     # KDA sites on block 0's 4 rows): c1_dp32_k3's rows moved by C1_SOLO_VS_FULL_MS (plan 2's prediction).
-    p = S.PROFILES["C1"]
+    p = X.infx_profile("C1", X.DP_C1)
     assert p.spec_solo and not any(S.PROFILES[n].spec_solo for n in ("C2", "C4", "C8", "C16", "C32", "C64", "C128"))
     k3, solo = X.PRESETS["c1_dp32_k3"], X.PRESETS["c1_dp32_k3_solo"]
     assert X.C1_SOLO_VS_FULL_MS == pytest.approx(-1.1)
@@ -131,25 +131,25 @@ def test_c1_solo_form_rows():
     assert [b[3] for b in solo.iter_ms[3:]] == [a[3] for a in k3.iter_ms]
     assert all(b[4] - a[4] == pytest.approx(X.C1_SOLO_VS_FULL_MS) for a, b in zip(k3.iter_ms, solo.iter_ms[3:]))
     assert (solo.prefill_ms, solo.row_credit_ms) == (k3.prefill_ms, 0.0)
-    res = X.run_infx_8k1k("C1", solo, mtp_k=3)
+    res = X.run_infx_8k1k("C1", solo, profile_overrides=X.DP_C1, mtp_k=3)
     assert res["tput_per_chip"] == pytest.approx(52.3, abs=0.05)
     assert res["median_tpot_ms"] == pytest.approx(9.53, abs=0.01)
     assert res["replicas"][0]["decode_step_ms_mean"] == pytest.approx(28.57, abs=0.01)
-    full = X.run_infx_8k1k("C1", k3, mtp_k=3)  # the same schedule, every iteration 1.1 ms shorter
+    # the same schedule, every iteration 1.1 ms shorter
+    full = X.run_infx_8k1k("C1", k3, profile_overrides=X.DP_C1, mtp_k=3)
     assert res["replicas"][0]["steps_decode"] == full["replicas"][0]["steps_decode"]
     assert full["replicas"][0]["decode_step_ms_mean"] - res["replicas"][0]["decode_step_ms_mean"] == pytest.approx(
         1.1, abs=0.01)
 
 
 def test_c1_on_main_is_the_solo_form_with_world_heads():
-    # glm-8k1k-c1 plans 1 + 2 + 5 (Profile.head_world is C1's): c1_dp32_k3_solo_hw is fitted to merlin j30, the
+    # glm-8k1k-c1 plans 1 + 2 + 5 (DP_C1, C1 before plan 4): c1_dp32_k3_solo_hw is fitted to merlin j30, the
     # configuration's run (C1_HW_ITER_MS / _PREFILL_MS), and the expectation needs no overrides. The plan's prediction
     # (plans 1 + 2 as measured in service, 29.0 ms: j21 / j22, + C1_HEAD_WORLD_MS from probe j25) priced j30 at -2.5%.
-    assert S.PROFILES["C1"].head_world
     e = X.EXPECTATIONS["glm-8k1k-c1"]
-    assert (e["preset"], e["overrides"], e["mtp_k"]) == ("c1_dp32_k3_solo_hw", None, 3)
+    assert (e["preset"], e["overrides"], e["mtp_k"]) == ("c1_dp32_k3_solo_hw", X.DP_C1, 3)
     j30 = X.MEASURED["glm-8k1k-c1/j30"]
-    assert (j30["preset"], j30["overrides"], j30["mtp_k"]) == ("c1_dp32_k3_solo_hw", None, 3)
+    assert (j30["preset"], j30["overrides"], j30["mtp_k"]) == ("c1_dp32_k3_solo_hw", X.DP_C1, 3)
     solo, j22, hw = (X.PRESETS[n] for n in ("c1_dp32_k3_solo", "c1_dp32_k3_solo_j22", "c1_dp32_k3_solo_hw"))
     assert (X.C1_SOLO_ITER_MS, X.C1_HEAD_WORLD_MS) == (29.0, -1.03)
     assert X.C1_HW_ITER_MS == {7680: 27.3, 8704: 27.19, 9216: 26.79} and X.C1_HW_PREFILL_MS == 1006.1
@@ -158,9 +158,10 @@ def test_c1_on_main_is_the_solo_form_with_world_heads():
     assert [r[4] for r in j22.iter_ms[3:]] == [29.0] * 3
     assert [r[4] for r in hw.iter_ms[3:]] == [27.3, 27.19, 26.79]
     assert hw.prefill_ms == X._pf(X._PF8, 1006.1) and hw.row_credit_ms == 0.0
-    base = X.run_infx_8k1k("C1", j22, mtp_k=3)
+    base = X.run_infx_8k1k("C1", j22, profile_overrides=X.DP_C1, mtp_k=3)
     assert base["tput_per_chip"] == pytest.approx(51.65, abs=0.01)
-    pred = X.run_infx_8k1k("C1", j22.shifted("spec", 3, "8s", X.C1_HEAD_WORLD_MS, name="pred", source=""), mtp_k=3)
+    pred = X.run_infx_8k1k("C1", j22.shifted("spec", 3, "8s", X.C1_HEAD_WORLD_MS, name="pred", source=""),
+                           profile_overrides=X.DP_C1, mtp_k=3)
     assert pred["tput_per_chip"] == pytest.approx(53.35, abs=0.01)
     assert pred["tput_per_chip"] / j30["tput_per_chip"] - 1 == pytest.approx(-0.025, abs=0.001)
     ex = X.expectation("glm-8k1k-c1")
@@ -193,11 +194,11 @@ def test_fit_steps_recovers_a_solo_table():
     # table B's rows, then its solo form's
     truth = X.PRESETS["c1_dp32_k3_solo"]
     cm = X.InfxCostModel(truth, dp=4)
-    res = X.run_infx_8k1k("C1", truth, mtp_k=3, cost_model=cm)
+    res = X.run_infx_8k1k("C1", truth, profile_overrides=X.DP_C1, mtp_k=3, cost_model=cm)
     assert {key[2] for key in cm.tally} == {"8s"}
     final_state = {"replicas": [r for r in res["replicas"] if r["steps_decode"]]}
     start = dataclasses.replace(truth, iter_ms=truth.iter_ms[:3] + (("spec", 3, "8s", 0, 20.0),))
-    fitted = X.fit_steps("C1", start, final_state, fit=("spec", 3, "8s"), mtp_k=3)
+    fitted = X.fit_steps("C1", start, final_state, fit=("spec", 3, "8s"), profile_overrides=X.DP_C1, mtp_k=3)
     assert fitted.iter_ms[:3] == truth.iter_ms[:3] and [r[:4] for r in fitted.iter_ms[3:]] == [
         r[:4] for r in truth.iter_ms[3:]]
     assert [r[4] for r in fitted.iter_ms[3:]] == pytest.approx([r[4] for r in truth.iter_ms[3:]], abs=0.05)

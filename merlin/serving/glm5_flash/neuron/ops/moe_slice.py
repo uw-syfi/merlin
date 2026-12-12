@@ -1,5 +1,5 @@
 """Host side of the expert-slice decode MoE kernels (`moe_slice_nki.py`) of the 64-rank latency decode layout
-(`decode_layout="l64"`, used by the C1 / C2 / C4 profiles once the layout is wired in a later PR): the load-time packed
+(`decode_layout="l64"`, used by the C1 profile once the layout is wired in a later PR): the load-time packed
 slice rows and router layout, the kernels' per-call arguments, the launches and the sum of the two LNC programs' parts.
 
 Provenance: glm5-trn2 `glmflash/neuron/ops/moe_slice.py` at 00974375, served paths only.

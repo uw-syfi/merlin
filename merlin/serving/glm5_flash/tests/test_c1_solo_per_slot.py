@@ -1,6 +1,7 @@
 """glm-8k1k-c1 plan 2: the solo verify form (uc-c1 plan 4, `Profile.spec_solo`) on the 8k1k per-slot caches, on CPU.
 
-C1 serves one request, so in every verify iteration only block 0 (rows 0 .. 3 of the 8-row bucket) is live. On the
+C1 on two 32-rank replicas (`DP_C1`, its profile before glm-8k1k-c1 plan 4 moved it to the latency layout) serves one
+request, so in every verify iteration only block 0 (rows 0 .. 3 of the 8-row bucket) is live. On the
 per-slot caches the solo form elides the 34 KDA sites only: they run the chain kernel on block 0's 4 rows. The DSA sites
 (the verify's 11 and the 3 MTP passes') keep all 8 rows (`engine._ar`): `dsa.dsa_forward`'s decode kernel (K1) rounds
 a row's softmax denominators by its index in its program, so a 4-row call would move rows 2 and 3 off the full form's
@@ -23,20 +24,21 @@ from merlin.serving.glm5_flash.service import settings as S  # noqa: E402
 from merlin.serving.glm5_flash.service.scheduler import Plan, ReplicaScheduler  # noqa: E402
 
 B, D, N = 8, 64, 4  # the 8-row bucket, k = 3: blocks of N rows; block 0 live, block 1 dead (slot 0)
+DP_C1 = S.Profile("C1", 1, (8,), 1, spec_rows=(8,), mtp_k=3, spec_solo=True)
 
 
 def _c1_engine_config():
-    """C1's engine config at k = 3 (the conftest runs with GLM_MTP=0), one rank (tp 1, world 1)."""
-    e = S.engine_config(prof=S.PROFILES["C1"])
+    """DP_C1's engine config at k = 3 (the conftest runs with GLM_MTP=0), one rank (tp 1, world 1)."""
+    e = S.engine_config(prof=DP_C1)
     return type(e)(**{**e.__dict__, "world": 1, "tp": 1, "mtp_k": 3})
 
 
 def test_c1_serves_the_solo_form_on_the_per_slot_caches():
     e = _c1_engine_config()
-    assert S.PROFILES["C1"].spec_solo and not e.arena_tokens
+    assert DP_C1.spec_solo and not e.arena_tokens
     assert e.spec_solo_rows == 8 and e.spec_n == N
     solo = [n for n, p in S.PROFILES.items() if p.spec_solo and not n.startswith("AGENTX")]
-    assert solo == ["C1"]  # the other 8k1k profiles keep the full form
+    assert solo == []  # the 8k1k profiles keep the full form (C1 decodes on the latency layout)
     base = object()  # (stands for the rows' arena offsets)
     assert E._ar(None, N, N) == {} and E._ar(None) == {}
     assert E._ar(base, N, N) == {"base": base, "nrow": N, "drows": N} and E._ar(base, N) == {"base": base, "nrow": N}
@@ -103,7 +105,7 @@ def test_block_decode_solo_per_slot_live_rows_equal(monkeypatch, fold):
 
 
 def test_spec_launch_solo_per_slot(monkeypatch):
-    """`spec.spec_launch` on a fake one-rank engine with C1's config (per-slot caches, k 3, spec_rows (8,), spec_solo):
+    """`spec.spec_launch` on a fake one-rank engine with DP_C1's config (per-slot caches, k 3, spec_rows (8,), spec_solo):
     the scheduler's one-request plan is the solo form, the layers get drows 4, and the MTP passes keep the full form's
     region (`spec_mtp4`, drows None); a plan with a live block 1 runs the full form."""
     monkeypatch.setattr(E, "_ag", lambda x, scope: x)

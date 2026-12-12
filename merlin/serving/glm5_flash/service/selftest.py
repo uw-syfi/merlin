@@ -191,11 +191,12 @@ Tests (each once per rank; rel err vs the CPU fp32 torch reference <= TOL = 2e-2
                     plain-Python table mapping: aff, tok and trips bit for bit (value 0, inf on any difference; a shard
                     without the prefill copy slot or an M the kernel does not take: 0, logged as not applicable).
   dsa_prefill       (plan 6, appended after moe_prefill_m16384; DSA_PREFILL_TESTS) the production DSA prefill path ON
-                    DEVICE: `dsa_forward` at the served chunk T 4096 (attn "auto": the NKI prefill attention
+                    DEVICE: `dsa_forward` at the served chunk T (attn "auto": the NKI prefill attention
                     `dsa_prefill_nki.dsa_prefill_attn` over cache[slot, :C] with the exact selection as a bias, the
                     largest shapes the engine runs) on layer 3, this rank's shard, random host caches: cases
-                    dsa_prefill_c8192 (start 4096, C 8192 < cmax: the kernel's key-tile skipping) and
-                    dsa_prefill_c9216_pad (start 8192, C = cmax, 1000 valid rows + padded rows past C: no skipping).
+                    (`dsa_prefill_cases`) dsa_prefill_c8192 (the last full chunk: start 0 at T 8192, 4096 at T 4096;
+                    C 8192 < cmax: the kernel's key-tile skipping) and dsa_prefill_c9216_pad (start 8192, C = cmax,
+                    1000 valid rows + padded rows past C: no skipping).
                     The device's pool selection must be the exact top-512 rule on its own scores (inf otherwise), y
                     finite on every row; the value is the max rel err of the scores and y against the CPU fp32
                     reference (the retained dense masked attention, `dsa.mla_attention`, over the device's
@@ -251,10 +252,11 @@ Exit codes (the rank exits with the code; the frontend exits with the same one, 
   worker's pipelined decode loop): determinism_pipeline 72 / 73 / 74.
   Later tests (device only) take the codes their constants name: kda_pair 75-77, determinism_spec 78-80, dsa_arena
   81-83, determinism_reuse 84-86, dsa_t512_union 87-89 (glm-agentx-uc-c32 plan 1), mhc_prefill_vs_torch 90-92,
-  dsa_union_t 108-110 (glm-agentx-uc-c32 integration plan 7: the TP-split row-packed union route of the served
-  T >= 1024 chunks, `UNION_T_TESTS`; 93-107 stay free for the latency layout's), head_world 120-122 (glm-8k1k-c1
-  plan 5: the solo form's world-sharded heads against the TP heads, `HEAD_WORLD_TESTS`; 111-119 are the latency
-  stack's).
+  the latency layout's l64_moe, l64_kda, l64_rows, l64_ar, l64_mhc 93-107 (`L64_TESTS`), dsa_union_t 108-110
+  (glm-agentx-uc-c32 integration plan 7: the TP-split row-packed union route of the served T >= 1024 chunks,
+  `UNION_T_TESTS`), the latency layout's l64_dsa 111-113 (`L64_DSA_TESTS`, glm-8k1k-c1 j5), the latency layout's
+  MTP verify KDA chain mtp_kda 114-116 (`MTP_KDA_TESTS`), the latency layout's cross-half wavefront prefill
+  xhalf_prefill 117-119 (`XHALF_TESTS`, a determinism-stage case).
 The watchdog (TIMEOUT_S per test, sized for a cold compile of the test's region with every rank waiting on the shared
 compile cache; kda_vs_torch compiles one new region, the torch block, and reuses kda_prefill's; kda_decode_vs_torch
 compiles four small decode regions (NKI and torch at B 8 and 16), well inside 900 s: round 10's cold T 2048 torch
@@ -325,6 +327,10 @@ MHC_NORM_H_LIMIT = 1e-2  # block input h vs the compiled torch norm (its rsqrt m
 # coefficients are checked against round 4's on the same streams elementwise, |d| <= MHC_COEF_LIMIT x max(|c|, 1e-2)
 # (CPU simulator: <= 1.4e-6 on layers 3 / 10 / 44, N 1-16), instead of bit for bit
 MHC_COEF_LIMIT = 1e-5
+# the latency layout's boundary kernel (`mhc_l64_nki`, l64_mhc) projects the unrounded normed streams: its coefficients
+# are ~1e-3 from round 4's by design and closer to the fp32 ones; they are checked against the fp32 coefficients of the
+# same streams instead (`mhc_norm_check(coef2_fp32=True)`), within this and no farther than round 4's
+MHC_COEF_FP32_LIMIT = 1e-4
 # round 16: the prefill FP8 MoE kernel on device at the self-test's M 4096 and the engine's M 16384 (round 15's case at
 # both shapes); round 18 (rounds 16 + 17 merged): codes appended after mhc_norm_vs_torch (63-65, 66-68), run last
 MOE_PREFILL_TESTS = ("moe_prefill_m4096", "moe_prefill_m16384")
@@ -338,11 +344,13 @@ PIPE_DET_TESTS = ("determinism_pipeline",)
 PIPE_DET_CODE_BASE = DSA_PREFILL_CODE_BASE + len(DSA_PREFILL_TESTS) * len(KINDS)  # 72
 PIPE_DET_ROWS = 8  # decode rows (slots 1..8 of every group) of its first two steps; the last row ends after step 2
 PIPE_DET_STEPS = 4
-DSA_PREFILL_T = 8192  # the served prefill chunk (settings.CHUNK; i15 plan 41: 8192, was 4096)
-# i15 plan 41: c8192 is the served first chunk (start 0, T 8192, C 8192; was start 4096 at T 4096), c9216_pad a second
-# chunk at start 8192 (C = cmax)
+# The DSA prefill cases run the served chunk T (the profile's largest prefill bucket, `dsa_prefill_cases`): its last
+# full chunk at that chunk's context bucket and, when cmax is not a multiple of T, the tail chunk at C = cmax with
+# DSA_PREFILL_PAD_ROWS valid rows. T 8192 (settings.CHUNK, i15 plan 41): c8192 at start 0 and c9216_pad at start 8192
+# (DSA_PREFILL_CASES, also the CPU stub's names); T 4096 (the latency layout): c8192 at start 4096, c9216_pad at 8192
+DSA_PREFILL_PAD_ROWS = 1000
 DSA_PREFILL_CASES = {"dsa_prefill_c8192": (8192, 0, 8192), "dsa_prefill_c9216_pad": (9216, 8192, 1000)}  # case ->
-#   (C, start, n_valid); the second only when C == cmax (the engine's largest bucket), else at C = cmax all the same
+#   (C, start, n_valid) at T 8192, cmax 9216
 DSA_PREFILL_ROWS = 48  # sampled valid rows of the fp32 reference (+ the first and the last valid row)
 # gpu-mtp plan 4 stage 3: the KDA pair kernel of the MTP k = 1 verify (`kda.kda_decode_in_place_pair`) on device
 # against two sequential served in-place steps on copies of the same pools (layer 4, this rank's shard, B 16 / 32):
@@ -407,23 +415,36 @@ T512_UNION_OWN_IDX = {"blocks": (0, 113), "rowsplit": (0, 61)}  # own-row indice
 # device's selection; max(y rel, 2 x scores rel, latent rel), inf on a non-exact selection or a non-finite row), and in
 # the served instantiation (no debug outputs: the NKI kernels the warm-up's steps run), whose y on the same rows meets
 # the same bound against that reference (bitwise vs the debug run reported). Value: the worse of the two, <= TOL.
-# Exit codes 108-110 (93-107 stay free for the latency layout's); its own watchdog (TIMEOUT_S): two single-layer NEFFs
+# Exit codes 108-110 (93-107 are the latency layout's); its own watchdog (TIMEOUT_S): two single-layer NEFFs
 # per case (not the warm-up's: its regions are `_t512_union_region` on a one-stripe + C arena, warm-up's
 # `dsa_attn_mhc2` on the engine's).
 UNION_T_TESTS = ("dsa_union_t",)
 UNION_T_CODE_BASE = 108  # 108-110
-# glm-8k1k-c1 plan 5 (device only, an engine with `EngineConfig.head_world_on`: C1's solo form): head_world runs the
-# verify head as served in both forms on every rank of the replica with the real collectives, on random final hidden
-# and on real token embeddings (the served embed region): the world-sharded regions' ids (`r_head_world` +
-# `r_combine_world`) bit for bit the TP regions' (`r_head` + `r_combine`), and every logit of this rank's vocab quarter
-# on every DP group's rows bit for bit the TP head's columns of it ([B x V/tp] per group, the TP shape: over the
-# replica, every logit); ties: crafted local pairs with equal maxima on several ranks through both served combine regions
-# (lowest token id, which is not the lowest rank in the world order) and crafted logits with equal maxima through the
-# quarter's masked local_argmax (first index). Value: the number of differing ids / logits / tie results (must be 0).
-# determinism_spec solo_vs_full checks the draft heads (inside spec_mtp4_hw) end to end. Exit codes 120-122.
-HEAD_WORLD_TESTS = ("head_world",)
-HEAD_WORLD_CODE_BASE = 120  # 120-122
 UNION_T_PAD = 14  # padding rows of the case's chunk (n_valid = T - 14: the last valid row's pool open, 2 keys)
+# The latency decode layout (decode_layout "l64": C1; glm5-trn2 47f5cc73 / 4940ef4c / 791dd779, codes 75-89
+# there): codes from 93, after selftest_mhc_prefill's 90-92. Every rank of the launch runs them in the same order.
+#   l64_moe, l64_kda, l64_mhc  device cases after `device_cases` (`l64_cases`): the latency layout's MoE, KDA and (1 row:
+#                              the in-kernel-sum mHC kernels, a 64-rank collective) kernels on the rank's latency shard
+#   l64_ar, l64_rows           determinism stage (`determinism_cases_l64`, R > 1 rows): the all_reduce cross-rank sum and
+#                              the multi-row decode's row isolation
+L64_TESTS = ("l64_moe", "l64_kda", "l64_rows", "l64_ar", "l64_mhc")
+L64_CODE_BASE = 93  # 93-107
+#   l64_dsa                    device case after l64_kda (glm-8k1k-c1 j5): the latency DSA decode (1, 2 and 4 rows) on
+#                              the rank's TP32 shard (Hl 2), which the engine's dsa_b8 / dsa_b16 (TP8, Hl 8) do not run;
+#                              codes 111-113, after dsa_union_t's 108-110
+L64_DSA_TESTS = ("l64_dsa",)
+L64_DSA_CODE_BASE = 111  # 111-113
+#   mtp_kda                    device case after l64_dsa, with the latency layout's MTP (`mtp_k`): the verify's KDA
+#                              chain kernel (`kda_hl2.chain_kernel`, k + 1 rows of one request) bitwise k + 1
+#                              sequential one-row in-place calls (partials and every row's state snapshot); codes
+#                              114-116 (glm5-trn2 00974375: 93-95 there)
+MTP_KDA_TESTS = ("mtp_kda",)
+MTP_KDA_CODE_BASE = 114  # 114-116
+#   xhalf_prefill              determinism-stage case with the cross-half wavefront prefill (`EngineConfig.prefill_xhalf`,
+#                              C1): the wavefront step equals the sequential two-step prefill bitwise (`xhalf_check`);
+#                              codes 117-119 (glm5-trn2 00974375: 96-98 there)
+XHALF_TESTS = ("xhalf_prefill",)
+XHALF_CODE_BASE = 117  # 117-119
 ALL_TESTS = TESTS + KDA_TESTS + DSA_FRONT_TESTS + MHC_NORM_TESTS + MOE_PREFILL_TESTS + DSA_PREFILL_TESTS  # every
 #   device test before warm-up, in run order, but PAIR_TESTS (device only: `device_cases` appends them last)
 DSA_FRONT_CASES = {  # case -> (rows B, kind): see `dsa_front_inputs`
@@ -458,12 +479,15 @@ MOE_PREFILL_MAP_CASE = "moe_prefill_m16384_map"
 MOE_PREFILL_SERVED_M = 32768
 MOE_PREFILL_M32_CASES = ("moe_prefill_m32768_router", "moe_prefill_m32768_hot", "moe_prefill_m32768_map")
 TEST_TOL = {"kda_vs_torch": 1.0, "kda_decode_vs_torch": 1.0}  # a test's pass bound when it is not TOL (their scores)
-TEST_TOL.update({t: 0.0 for t in DET_TESTS + PIPE_DET_TESTS + SPEC_DET_TESTS + REUSE_TESTS + HEAD_WORLD_TESTS})  # round 13: the number of ranks whose bits differ must
+TEST_TOL.update({t: 0.0 for t in DET_TESTS + PIPE_DET_TESTS + SPEC_DET_TESTS + REUSE_TESTS})  # round 13: the number of ranks whose bits differ must
 #   be 0
+TEST_TOL.update({"l64_rows": 0.0, "l64_ar": 0.0, "l64_kda": 1.0})  # ranks that differ / kda_decode_vs_torch's score
+TEST_TOL["mtp_kda"] = 0.0  # rows whose partial or snapshot differs bitwise (+ 1 if the input slot changed)
+TEST_TOL["xhalf_prefill"] = 0.0  # the number of ranks whose state / ids differ
 TEST_TOL.update({t: 1.0 for t in DSA_FRONT_TESTS + PAIR_TESTS})  # round 14: score max(y rel / 1.5e-3), inf on any exact check
 #   (round 17's mhc_norm_vs_torch passes at rel err <= TOL against the fp32 reference, inf on any exact check)
-TEST_TIMEOUT_SCALE = {"dsa_t512_union": 2.0, "head_world": 2.0}  # integration plan 7: a test's watchdog in TIMEOUT_S
-#   when not 1 (see the module docstring: >= 2 x its cold compile time; glm-8k1k-c1 plan 5's head_world: 9 small regions)
+TEST_TIMEOUT_SCALE = {"dsa_t512_union": 2.0}  # integration plan 7: a test's watchdog in TIMEOUT_S when not 1 (see the
+#   module docstring: >= 2 x its cold compile time)
 INJECT_ENV = "GLM_SELFTEST_INJECT"  # TEST-ONLY (honored with the CPU stub engine only): "<test>:<kind>"
 
 
@@ -472,13 +496,38 @@ def tol_of(test: str) -> float:
     return TEST_TOL.get(test, TOL)
 
 
+def dsa_prefill_cases(ecfg) -> dict:
+    """The DSA prefill cases {name: (C, start, n_valid)} of the served chunk T = max(ecfg.prefill_buckets): the last
+    full chunk (start (cmax // T - 1) T, T valid rows) at its step's context bucket, and when cmax is not a multiple
+    of T the tail chunk (start (cmax // T) T, min(DSA_PREFILL_PAD_ROWS, cmax - start) valid rows) at its bucket (cmax),
+    the padded rows past C. The buckets are `ecfg.prefill_shape`'s, the shapes the scheduler launches."""
+    T, cmax = max(ecfg.prefill_buckets), ecfg.cmax
+    out, full = {}, cmax // T
+    if full:
+        start = (full - 1) * T
+        C = ecfg.prefill_shape([(start, T)])[1]
+        out[f"dsa_prefill_c{C}"] = (C, start, T)
+    if cmax % T:
+        start = full * T
+        nv = min(DSA_PREFILL_PAD_ROWS, cmax - start)
+        C = ecfg.prefill_shape([(start, nv)])[1]
+        out[f"dsa_prefill_c{C}_pad"] = (C, start, nv)
+    return out
+
+
 def exit_code(test: str, kind: str) -> int:
-    if test in HEAD_WORLD_TESTS:
-        return HEAD_WORLD_CODE_BASE + len(KINDS) * HEAD_WORLD_TESTS.index(test) + KINDS.index(kind)
     if test in T512_TESTS:
         return T512_CODE_BASE + len(KINDS) * T512_TESTS.index(test) + KINDS.index(kind)
     if test in UNION_T_TESTS:
         return UNION_T_CODE_BASE + len(KINDS) * UNION_T_TESTS.index(test) + KINDS.index(kind)
+    if test in L64_TESTS:
+        return L64_CODE_BASE + len(KINDS) * L64_TESTS.index(test) + KINDS.index(kind)
+    if test in L64_DSA_TESTS:
+        return L64_DSA_CODE_BASE + len(KINDS) * L64_DSA_TESTS.index(test) + KINDS.index(kind)
+    if test in MTP_KDA_TESTS:
+        return MTP_KDA_CODE_BASE + len(KINDS) * MTP_KDA_TESTS.index(test) + KINDS.index(kind)
+    if test in XHALF_TESTS:
+        return XHALF_CODE_BASE + len(KINDS) * XHALF_TESTS.index(test) + KINDS.index(kind)
     if test in REUSE_TESTS:
         return REUSE_CODE_BASE + len(KINDS) * REUSE_TESTS.index(test) + KINDS.index(kind)
     if test in ARENA_TESTS:
@@ -550,9 +599,18 @@ def describe(code: int) -> str | None:
     k = code - UNION_T_CODE_BASE
     if 0 <= k < len(UNION_T_TESTS) * len(KINDS):
         return f"selftest {UNION_T_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
-    k = code - HEAD_WORLD_CODE_BASE
-    if 0 <= k < len(HEAD_WORLD_TESTS) * len(KINDS):
-        return f"selftest {HEAD_WORLD_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - L64_CODE_BASE
+    if 0 <= k < len(L64_TESTS) * len(KINDS):
+        return f"selftest {L64_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - L64_DSA_CODE_BASE
+    if 0 <= k < len(L64_DSA_TESTS) * len(KINDS):
+        return f"selftest {L64_DSA_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - MTP_KDA_CODE_BASE
+    if 0 <= k < len(MTP_KDA_TESTS) * len(KINDS):
+        return f"selftest {MTP_KDA_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - XHALF_CODE_BASE
+    if 0 <= k < len(XHALF_TESTS) * len(KINDS):
+        return f"selftest {XHALF_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
     return None
 
 
@@ -1706,7 +1764,7 @@ def mhc_coef_diff(cf, ref) -> float:
     return float(((a - b).abs() / b.abs().clamp_min(1e-2)).max())
 
 
-def mhc_norm_check(streams, y, y3, wc_a, nw_a, wc_b, nw_b, fused, ref) -> tuple[float, dict]:
+def mhc_norm_check(streams, y, y3, wc_a, nw_a, wc_b, nw_b, fused, ref, coef2_fp32: bool = False) -> tuple[float, dict]:
     """The production block-boundary outputs (h, coef, streams2, h2, coef2, streams3) against the independent device path
     `ref` (same tuple, `_mhc_norm_torch_region`) and the fp32 reference (`reference.ops`; wc_*: the CPU mHC weight sets,
     nw_*: the norm weights). Round 19 (the projection's fp32 summation order differs from round 4's kernel, so the
@@ -1715,19 +1773,34 @@ def mhc_norm_check(streams, y, y3, wc_a, nw_a, wc_b, nw_b, fused, ref) -> tuple[
     the production coefficients (streams2, streams3), a coefficient differs from the round-4 kernel's on the same
     streams by more than MHC_COEF_LIMIT x max(|c|, 1e-2), or h / h2 is farther than MHC_NORM_H_LIMIT from the compiled
     torch norm; else the max rel err against the fp32 reference (h, post, comb, streams2, h2, post2, comb2, streams3),
-    which passes at <= TOL. Returns (value, detail)."""
+    which passes at <= TOL. Returns (value, detail).
+    coef2_fp32 (the latency layout's boundary kernel, l64_mhc): cf2 is checked against the fp32 coefficients
+    (`reference.ops.hc_weights`) of the production streams2 instead of round 4's (mhc_coef_diff's measure): within
+    MHC_COEF_FP32_LIMIT and no farther than the round-4 kernel's coefficients on the same streams (glm5-trn2: CPU
+    simulator 6e-7..1.2e-6 vs round 4's 1e-3..2.4e-3; a 1e-4 fault in the kernel's coefficients: 2.3e-4)."""
     from merlin.serving.glm5_flash.reference import ops as R
 
     h, cf, s2, h2, cf2, s3 = fused
     h_t, cf_t, s2_t, h2_t, cf2_t, s3_t = ref
     finite = all(bool(t.float().isfinite().all()) for t in fused)
-    d = dict(finite=finite, coef_vs_round4=max(mhc_coef_diff(cf, cf_t), mhc_coef_diff(cf2, cf2_t)),
+    c2v = mhc_coef_diff(cf2, cf2_t)
+    if coef2_fp32:
+        import torch
+
+        kw2 = dict(eps_norm=MHC_NORM_EPS, hc_eps=1e-6, iters=20)
+        p2, q2, m2 = R.hc_weights(s2.float(), wc_b["fn"].float(), wc_b["base"], wc_b["scale"], **kw2)
+        f32c = torch.cat([p2, q2, m2.reshape(m2.shape[0], -1)], dim=-1).unsqueeze(0)  # [1, N, 24]
+        d_new, d_r4 = mhc_coef_diff(cf2, f32c), mhc_coef_diff(cf2_t, f32c)
+        c2v = 0.0 if d_new <= min(d_r4, MHC_COEF_FP32_LIMIT) else float("inf")
+    d = dict(finite=finite, coef_vs_round4=max(mhc_coef_diff(cf, cf_t), c2v),
              programs_equal=all(bits_equal(c[0], c[i]) for c in (cf, cf2) for i in range(1, c.shape[0])),
              streams_bitwise=bits_equal(s2, s2_t) and bits_equal(s3, s3_t), h_vs_torch=_rel(h.float(), h_t.float()),
              h2_vs_torch=_rel(h2.float(), h2_t.float()),
              h_max_ulps=float(((h.float() - h_t.float()).abs() / bf16_ulp(h_t.float())).max()),
              h2_max_ulps=float(((h2.float() - h2_t.float()).abs() / bf16_ulp(h2_t.float())).max()))
     d["coef_bitwise"] = d["coef_vs_round4"] == 0.0  # logged (round 17: required; round 19: within MHC_COEF_LIMIT)
+    if coef2_fp32:
+        d.update(coef2_vs_fp32=d_new, coef2_round4_vs_fp32=d_r4, coef2_vs_round4=mhc_coef_diff(cf2, cf2_t))
     s32 = streams.float()
     kw = dict(eps_norm=MHC_NORM_EPS, hc_eps=1e-6, iters=20)
     pre_r, post_r, comb_r = R.hc_weights(s32, wc_a["fn"].float(), wc_a["base"], wc_a["scale"], **kw)
@@ -1847,7 +1920,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     for M in (32, 64):
         for routing in MOE_ROUTINGS:
             cases.append(Case(f"moe_m{M}_{routing}", f"moe_m{M}", moe_case(M, routing)))
-    spec_m = eng.ecfg.dp * max(getattr(eng.ecfg, "spec_rows", (0,))) if getattr(eng.ecfg, "mtp_k", 0) else 0
+    spec_m = eng.ecfg.dp * max(getattr(eng.ecfg, "spec_rows", (0,))) if getattr(eng.ecfg, "dp_spec", False) else 0
     if moe.ACTIVE_MAX_M >= 128 and spec_m > moe.BLOCK_MAX_M:  # gpu-mtp plan 4: the MTP verify width (M 128) under the
         # moe_m64 test's exit codes; c64-mtp plan 1: only when the profile's verify gathers more than 64 rows
         for routing in MOE_ROUTINGS:
@@ -1883,6 +1956,11 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
         return fn
 
     arena = int(getattr(eng.ecfg, "arena_tokens", 0) or 0)  # AgentX stage 0: the retained per-slot DSA cases skipped
+    # the prefill cases come from the served prefill step: the DSA prefill at the served chunk T (`dsa_prefill_cases`),
+    # the M 32768 prefill MoE cases only when the step's FFN gathers more than one mapping piece (dp x T > 16384: the
+    # 8192-row chunk; the latency layout's 4 x 4096 = 16384 is moe_prefill_m16384's M)
+    T_pf = max(eng.ecfg.prefill_buckets)
+    big = eng.ecfg.dp * T_pf > moe.PREFILL_MAX_M
     if not arena:
         cases.append(Case("dsa_b8", "dsa_b8", dsa_case(8, 7)))
         cases.append(Case("dsa_b8_edge", "dsa_b8", dsa_case(8, 7, edge=True)))
@@ -2349,7 +2427,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
             cases.append(Case(MOE_PREFILL_PAD_CASE, test, moe_prefill_pad_case(test)))
             cases.append(Case(MOE_PREFILL_BF16_CASE, test, moe_prefill_bf16_case(test)))  # i15 plan 30
             cases.append(Case(MOE_PREFILL_MAP_CASE, test, moe_prefill_map_case(test)))  # i15 plan 36
-            if not arena:  # AgentX stage 0: 2048-row chunks (M 8192): no M 32768 case
+            if not arena and big:  # AgentX stage 0 (M 8192) and the latency layout (M 16384): no M 32768 case
                 for routing, cname in zip(MOE_PREFILL_ROUTINGS, MOE_PREFILL_M32_CASES):  # i15 plan 41
                     cases.append(Case(cname, test, moe_prefill_m32_case(routing)))
                 cases.append(Case(MOE_PREFILL_M32_CASES[2], test, moe_prefill_m32_map_case))
@@ -2362,7 +2440,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
             from merlin.serving.glm5_flash.neuron.ops import dsa as D
 
             Cc = min(C, cmax)
-            T = DSA_PREFILL_T
+            T = T_pf  # the served chunk
             x, c, slots, st, n_valid = dsa_prefill_inputs(T, S, cmax, start, nv, 18000 + Cc)
             cd = {k: v.to(dev) for k, v in c.items()}
             # plan 17: in a TP group (the inputs are the same on every rank of it) the engine's split front: this
@@ -2385,7 +2463,7 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
 
         return fn
 
-    for name, (C, start, nv) in DSA_PREFILL_CASES.items() if not arena else ():
+    for name, (C, start, nv) in (dsa_prefill_cases(eng.ecfg) if not arena else {}).items():
         cases.append(Case(name, "dsa_prefill", dsa_prefill_case(name, C, start, nv)))
 
     # gpu-mtp plan 4: the KDA pair kernel (MTP k = 1 verify) vs two sequential served in-place steps (PAIR_TESTS);
@@ -2446,16 +2524,12 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
 
         return fn
 
-    if getattr(eng.ecfg, "mtp_k", 0):
+    if getattr(eng.ecfg, "dp_spec", False):
         n = eng.ecfg.spec_n
         # uc-c1 plan 4: the solo verify runs the chain kernel on one block (n rows)
         for B in tuple(eng.ecfg.spec_rows) + ((n,) if getattr(eng.ecfg, "spec_solo_rows", 0) else ()):
             name = f"kda_pair_b{B}" if n == 2 else f"kda_chain{n}_b{B}"
             cases.append(Case(name, "kda_pair", kda_pair_case(B, n)))
-
-    # glm-8k1k-c1 plan 5: the solo form's world-sharded heads against the TP heads (HEAD_WORLD_TESTS; collectives)
-    if getattr(eng, "w_head_q", None) is not None:
-        cases.append(Case("head_world", "head_world", lambda: head_world_case_run(eng, compile_fn, log)))
 
     # AgentX stage 0: the token arena path (ARENA_TESTS)
     def arena_case(name: str, kind: str, C: int):
@@ -2515,153 +2589,6 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                         compile_fn, dev, log, E._tp_gather, E._tp_rs,
                         *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
     return cases
-
-
-def _head_world_hidden_region(streams, w):
-    """glm-8k1k-c1 plan 5: every DP group's final hidden rows [dp B, D] (the world all-gather of each rank's own rows,
-    group-major, as `engine.r_head_world` gathers them)."""
-    from merlin.serving.glm5_flash.neuron.engine import engine as E
-    from merlin.serving.glm5_flash.neuron.ops import mhc
-
-    return E._ag(mhc.final_hidden(streams, w), "world")
-
-
-def _head_logits_region(h, w):
-    """plan 5: `mhc.lm_head_logits` alone (head_world's logit comparison at the TP and the quarter shapes)."""
-    from merlin.serving.glm5_flash.neuron.ops import mhc
-
-    return mhc.lm_head_logits(h, w)
-
-
-def _masked_argmax_region(lg, w):
-    """plan 5: lm_head_logits' padding mask + `mhc.local_argmax` on given fp32 logits (head_world's tie check)."""
-    import torch
-
-    from merlin.serving.glm5_flash.neuron.ops import mhc
-
-    col = torch.arange(lg.shape[-1], device=lg.device)
-    return mhc.local_argmax(torch.where(col < w["valid"], lg, torch.full_like(lg, float("-inf"))), w)
-
-
-def head_world_tie_sets(world: int, rows: int) -> list[tuple[int, ...]]:
-    """plan 5: the shards holding the equal maximum of each crafted row (world ranks for the world combine; reduced
-    mod tp for the TP combine). Row 0: ranks 1 and 8, whose world-order ranks and token ids disagree (rank 8 = (g 1,
-    t 0) holds the lower quarter)."""
-    out = [(1, 8)]
-    for j in range(1, rows):
-        out.append(tuple(sorted({(5 * j + 3) % world, (11 * j + 7) % world, (3 * j) % world})))
-    return out
-
-
-def head_world_tie_inputs(rank: int, tp: int, dp: int, B: int, per: int, q: int):
-    """plan 5: crafted local pairs of this rank (g, t) and the expected combined ids. TP form: vals / ids [B] (rank
-    holds max 2.0 on row j iff t is in tie set j mod tp, rotated by g; its id t per + 13 j mod per), expected [world B]
-    (r_combine's layout). World form: packed [dp B, 2] (max 2.0 on row j iff rank is in tie set j; id t per + g q + j
-    mod q), expected [world B] (r_combine_world's layout). Every value is exact in fp32."""
-    import torch
-
-    world = tp * dp
-    g, t = divmod(rank, tp)
-    sets_w = head_world_tie_sets(world, dp * B)
-    sets_t = [tuple(sorted({(r + gg) % tp for r in s})) for gg in range(dp) for s in head_world_tie_sets(tp, B)]
-
-    def tp_id(t_, j):
-        return t_ * per + (13 * j) % per
-
-    def w_id(r_, j):
-        g_, t_ = divmod(r_, tp)
-        return t_ * per + g_ * q + j % q
-
-    vals_t = torch.tensor([2.0 if t in sets_t[g * B + j] else 1.0 for j in range(B)], dtype=torch.float32)
-    ids_t = torch.tensor([tp_id(t, j) for j in range(B)], dtype=torch.int32)
-    exp_t = torch.tensor([min(tp_id(t_, j) for t_ in sets_t[(r_ // tp) * B + j]) for r_ in range(world)
-                          for j in range(B)], dtype=torch.int32)
-    vals_w = [2.0 if rank in sets_w[j] else 1.0 for j in range(dp * B)]
-    packed = torch.tensor([[v, float(w_id(rank, j))] for j, v in enumerate(vals_w)], dtype=torch.float32)
-    best = [min(w_id(r_, j) for r_ in sets_w[j]) for j in range(dp * B)]
-    exp_w = torch.tensor([best[(r_ // tp) * B + j] for r_ in range(world) for j in range(B)], dtype=torch.int32)
-    return vals_t, ids_t, exp_t, packed, exp_w
-
-
-def head_world_tie_logits(n: int, q: int, seed: int):
-    """plan 5: crafted fp32 logits [n, q] (bf16 values) with equal maxima on 2 or 3 columns of each row (both ends,
-    adjacent, far apart; the last row all equal) and the expected first index of each row's maximum."""
-    import torch
-
-    g = torch.Generator().manual_seed(seed)
-    lg = (torch.randn(n, q, generator=g) * 3).to(torch.bfloat16).float()
-    pats = [(0, q - 1), (q // 2, q // 2 + 1), (7, q // 3, q - 2), (q - 2, q - 1)]
-    for r in range(n):
-        if r == n - 1:
-            lg[r] = 1.0
-            continue
-        for c in pats[r % len(pats)]:
-            lg[r, c] = 40.0
-    exp = torch.tensor([0 if r == n - 1 else min(pats[r % len(pats)]) for r in range(n)], dtype=torch.int32)
-    return lg, exp
-
-
-def _bits_differ(a, b) -> int:
-    import torch
-
-    a, b = a.detach().cpu().contiguous(), b.detach().cpu().contiguous()
-    if a.shape != b.shape or a.dtype != b.dtype:
-        return max(a.numel(), b.numel(), 1)
-    if a.dtype in (torch.float32, torch.int32):
-        return int((a.view(torch.int32) != b.view(torch.int32)).sum())
-    return int((a != b).sum())
-
-
-def head_world_case_run(eng, compile_fn, log, seed: int = 36000) -> float:
-    """glm-8k1k-c1 plan 5: the `head_world` case (HEAD_WORLD_TESTS) on this rank; every rank of the replica runs the
-    same launches (they carry the engine's collectives). -> the number of differing ids, logits and tie results."""
-    import torch
-
-    from merlin.serving.glm5_flash.neuron.engine import engine as E
-
-    e = eng.ecfg
-    dev = eng.dev
-    B = e.spec_solo_rows
-    tp, dp, g = eng.tp, eng.dp, eng.group
-    D, H = eng.cfg.hidden_size, eng.cfg.hc_mult
-    per, q = eng.w_head["lm_head"].shape[0], eng.w_head_q["lm_head"].shape[0]
-    assert q * dp == per and B % tp == 0, (per, q, dp, B, tp)
-    f = {k: compile_fn(fn) for k, fn in (("head", E.r_head), ("combine", E.r_combine), ("head_hw", E.r_head_world),
-                                         ("combine_hw", E.r_combine_world), ("embed", E.r_embed),
-                                         ("hidden", _head_world_hidden_region), ("logits", _head_logits_region),
-                                         ("argmax", _masked_argmax_region))}
-    rows = torch.arange(B, dtype=torch.int32).to(dev)
-    bad, detail = 0, {}
-    for kind in ("random", "embed"):
-        if kind == "random":  # random streams: this rank's own rows of its group
-            gen = torch.Generator().manual_seed(seed + eng.rank)
-            streams = (torch.randn(B // tp, H, D, generator=gen) * 0.5).to(torch.bfloat16).to(dev)
-        else:  # real token embeddings of the group's rows through the served embed region (TP reduce-scatter)
-            ids = torch.tensor([det_token(g, 40 + j) for j in range(B)], dtype=torch.int32)
-            streams = f["embed"](ids.to(dev), eng.w_head, H)
-        g_tp = f["combine"](*f["head"](streams, eng.w_head, rows)).cpu()
-        g_hw = f["combine_hw"](f["head_hw"](streams, eng.w_head_q), dp, tp).cpu()
-        ids_differ = _bits_differ(g_tp, g_hw)
-        h_all = f["hidden"](streams, eng.w_head).cpu()  # [dp B, D]
-        lq = f["logits"](h_all.to(dev), eng.w_head_q).cpu()  # this rank's quarter, every group's rows
-        lg_differ = 0
-        for gg in range(dp):  # the TP head's shape: group gg's rows over this rank's whole shard
-            lt = f["logits"](h_all[gg * B:(gg + 1) * B].contiguous().to(dev), eng.w_head).cpu()
-            lg_differ += _bits_differ(lq[gg * B:(gg + 1) * B], lt[:, g * q:(g + 1) * q])
-        detail[kind] = dict(ids_differ=ids_differ, logits_differ=lg_differ, logits=(dp * B) * q)
-        bad += ids_differ + lg_differ
-    vals_t, ids_t, exp_t, packed, exp_w = head_world_tie_inputs(eng.rank, tp, dp, B, per, q)
-    got_t = f["combine"](vals_t.to(dev), ids_t.to(dev)).cpu()
-    got_w = f["combine_hw"](packed.to(dev), dp, tp).cpu()
-    lg, exp_l = head_world_tie_logits(dp * B, q, seed + 1)
-    _, got_l = f["argmax"](lg.to(dev), eng.w_head_q)
-    start = int(eng.w_head_q["start"].cpu())
-    detail["ties"] = dict(tp_combine_differ=_bits_differ(got_t, exp_t), world_combine_differ=_bits_differ(got_w, exp_w),
-                          first_index_differ=_bits_differ(got_l.cpu(), exp_l + start))
-    bad += sum(detail["ties"].values())
-    log(f"selftest head_world (world-sharded heads vs TP heads, B {B}, quarter {q} of {per}, group {g}): {detail}: "
-        f"{bad} differ")
-    return float(bad)
 
 
 CP_SELECT_KINDS = ("edge", "ties", "small")  # uc-c1 plan 5: B 4 input sets (see `cp_select_case_inputs`)
@@ -3272,6 +3199,462 @@ def arena_case_run(name, kind, C, f, wd, w_cpu, dev, log, seed) -> float:
     return score
 
 
+# ---------------------------------------------------------------------------------------------- the latency layout
+
+
+L64_MOE_LAYER, L64_KDA_LAYER = 3, 4
+L64_ROWS_CASES = (2, 4)  # the multi-row latency decode's row buckets (every l64 profile runs them)
+L64_MOE_SEEDS = (11, 12, 13)
+L64_KDA_ROWS = (1, 2, 4, 8)
+L64_KDA_SLOTS = 17
+# l64_dsa: rows -> the steps of its case, each the positions of the step's rows (None: a padded row, slot 0, n_valid
+# 0), grouped into one case per served shape (rows, the bucket `L64Decode.bucket` serves the step's last position at).
+# One row at C 4096: C1's first decode after a 2930-token prefill (732 visible pools, the top 512: glm-8k1k-c1 j5's
+# isolation prompts) and the pool it completes, exactly 512 / 513 visible pools, the bucket's last position; at C 9216
+# (cmax): the first decode after a pool-aligned 8192-token chunk and mid-pool, a long row, the last position. 2 and 4
+# rows (every l64 profile runs them, as l64_moe's R cases) at C 9216: rows at every pool phase, 512 visible
+# pools, the first pool, a padded row.
+L64_DSA_STEPS = {
+    1: [[2930], [2931], [2048], [2051], [4095], [8192], [8195], [8999], [9215]],
+    2: [[2930, 9215], [8194, 2047]],
+    4: [[2930, 2931, 6146, 9215], [3, 4099, 8193, None]],
+}
+
+
+def l64_slice_fp32(ck, layer: int, e, rank: int):
+    """The fp32 (gate [32, H], up [32, H], down [H, 32]) of k-64 slice `rank` (features [32 rank, 32 rank + 32)) of
+    routed expert e (int) or the shared expert ("shared") of `layer`: the latency loader's checkpoint slices
+    (`l64.slice64_weights`) dequantized by their block scales (no packed layout)."""
+    from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+
+    p = f"layers.{layer}.mlp." + ("shared_experts." if e == "shared" else f"experts.{e}.")
+    g, u, d = L64M.slice64_weights(ck, p, 32 * rank)
+    return (g.w.float() * g.s.repeat_interleave(128, 1), u.w.float() * u.s.repeat_interleave(128, 1),
+            d.w.float() * d.s.repeat_interleave(128, 0))
+
+
+def l64_moe_reference(x, slices: dict, wts, ids):
+    """fp32 CPU reference of a rank's latency MoE partial [R, H]: per row its 8 routed experts' slices (weights wts
+    [R, 8], expert ids [R, 8]) and the shared slice (weight 1): gate / up fp32 sums, the clamped SwiGLU x weight rounded
+    once to bf16 (as the kernel), the down slice, fp32 accumulation. slices: expert (or "shared") -> l64_slice_fp32."""
+    import torch
+
+    xf = x.float()
+    y = torch.zeros(x.shape[0], xf.shape[1])
+    for r in range(x.shape[0]):
+        items = [(int(e), float(w)) for e, w in zip(ids[r], wts[r])] + [("shared", 1.0)]
+        for e, w in items:
+            G, U, D = slices[e]
+            h = torch.nn.functional.silu((xf[r:r + 1] @ G.t()).clamp(max=10.0)) * (xf[r:r + 1] @ U.t()).clamp(-10.0, 10.0)
+            y[r:r + 1] += (h * w).to(torch.bfloat16).float() @ D.t()
+    return y
+
+
+def _l64_moe_region(x, gkp, bias, tab):
+    """The 1-row latency MoE (`moe_slice.route_slice64_partial`: the router fused into the packed slice kernel)."""
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    return MS.route_slice64_partial(x, gkp, bias, tab)
+
+
+def _l64_moe_rows_region(x, gate, bias, tab):
+    """The R-row latency MoE (`l64._ffn_partial`: the torch router, one (row, expert) item per routed pair + the shared
+    slice, the packed slice kernel)."""
+    from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+
+    return L64M._ffn_partial(x, {"gate": gate, "bias": bias, "tab": tab})
+
+
+def _l64_moe_route_rows_region(x, gkp, bias, tab):
+    """An MTP decoder's R-row MoE (`moe_slice.route_rows_parts`: the fused router + packed slice kernel for R rows) ->
+    the raw parts [2, 128, 32 R]."""
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    return MS.route_rows_parts(x, gkp, bias, tab)
+
+
+def _l64_moe_route_one_region(x, gkp, bias, tab):
+    """The 1-row fused kernel's raw parts [2, 128, 32] (`moe_slice.route_parts`, the 1-row decode's MoE)."""
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    return MS.route_parts(x, gkp, bias, tab)
+
+
+L64_MOE_ROWS_CASES = ((2, 31), (4, 32), (4, 33), (4, None))  # (rows, seed; None: zero rows + one random row)
+
+
+def l64_moe_rows_cases(w, dev, norm_w, log, compile_fn=None) -> list[Case]:
+    """l64_moe (an MTP decoder): the fused router + slice kernel for R rows its verify and MTP layer run
+    (`moe_slice.route_rows_parts`) against the 1-row fused kernel (`route_parts`) on each row alone, on this rank's
+    layer-3 slice table: 0 if every row's raw parts are bitwise equal, else inf."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron import runtime as rt
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+
+    comp = compile_fn or rt.compile
+    f_rows, f_one = comp(_l64_moe_route_rows_region), comp(_l64_moe_route_one_region)
+
+    def case(R, seed):
+        def fn():
+            if seed is None:
+                x = torch.cat([torch.zeros(R - 1, 4096, dtype=torch.bfloat16), _normed_rows(1, 4096, 34, norm_w)])
+            else:
+                x = _normed_rows(R, 4096, seed, norm_w)
+            a = f_rows(x.to(dev), w["gkp"], w["bias"], w["tab"]).cpu().view(2, 128, 32, R)
+            bad = [r for r in range(R)
+                   if not bits_equal(a[..., r].contiguous(),
+                                     f_one(x[r:r + 1].to(dev), w["gkp"], w["bias"], w["tab"]).cpu())]
+            log(f"l64_moe rows R {R} seed {seed}: rows differing bitwise from the 1-row kernel {bad}")
+            return 0.0 if not bad else float("inf")
+        return fn
+
+    return [Case(f"l64_moe_rows_r{R}_{s if s is not None else 'zero'}", "l64_moe", case(R, s))
+            for R, s in L64_MOE_ROWS_CASES if MS.rows_ok(R)]
+
+
+def _l64_kda_region(x, w, conv_pool, ssm_pool, slots):
+    """The latency layout's KDA decode (`kda_hl2.ip_kernel`: stage A in place at Hl 2) as one region, + yin. CONTRACT as
+    `kda.kda_decode_in_place`: the pools are not read after the kernel in this region. -> (partial, yin)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import kda
+    from merlin.serving.glm5_flash.neuron.ops.kda_hl2 import ip_kernel
+
+    parts, yq, yinx = ip_kernel()[kda.DECODE_PROGS](*kda.decode_fused_args(x, w, conv_pool, ssm_pool, slots))
+    return kda.sum_parts(parts).contiguous(), torch.cat([yq, yinx], dim=1).contiguous()
+
+
+def l64_dsa_inputs(pos: list, S: int, cmax: int, seed: int, ape, pk_dtype=None):
+    """Host inputs of an l64_dsa step (the contract of `dsa_case_inputs`): row i at position pos[i] in slot i + 1 (None:
+    a padded row, slot 0 at position 0, n_valid 0), random bf16 caches lat / ik / ig [S, cmax, .] (stale data past each
+    row's position), the pooled-key cache (pk_dtype, default the served `dsa.pk_dtype()`) holding pool_keys of every
+    complete pool before the step and garbage elsewhere (the open pool included)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    g = torch.Generator().manual_seed(seed)
+    c = dsa.new_cache(S, cmax, pooled=True)
+    for k in ("lat", "ik", "ig"):
+        c[k] = (torch.randn(c[k].shape, generator=g) * (2.0 if k == "ig" else 1.0)).to(torch.bfloat16)
+    c["pk"] = (torch.randn(S, cmax // dsa.KPOOL, dsa.IDX_DIM, generator=g) * 50.0).to(pk_dtype or dsa.pk_dtype())
+    slots, start, nval = [], [], []
+    for i, p in enumerate(pos):
+        s = 0 if p is None else i + 1
+        slots.append(s)
+        start.append(p or 0)
+        nval.append(int(p is not None))
+        nc = (p or 0) // dsa.KPOOL
+        if nc:
+            c["pk"][s, :nc] = dsa.pool_keys(c["ik"][s:s + 1, :nc * 4], c["ig"][s:s + 1, :nc * 4], ape)[0]
+    B = len(pos)
+    x = _normed_rows(B, dsa.HIDDEN, seed + 1).view(B, 1, dsa.HIDDEN)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    return x, c, i32(slots), i32(start), i32(nval)
+
+
+def _l64_dsa_region(x, w, lat, ik, ig, pk, slots, start, n_valid, C):
+    """The latency layout's DSA decode attention as `l64._dsa` runs it (`dsa_forward` with the pooled-key cache and the
+    attention kernel `l64.dsa_decode_kernel` picks for the row count) + dsa_b8's debug outputs (scores, pool selection)."""
+    from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    out = dsa.dsa_forward(x, w, lat, ik, ig, slots, start, n_valid, C, debug=True, pk=pk,
+                          decode_kernel=L64M.dsa_decode_kernel(x.shape[0]))
+    return out["y"].contiguous(), out["scores"].contiguous(), out["poolsel"].to(x.dtype).contiguous()
+
+
+def l64_cases(eng, log, compile_fn=None, ck=None) -> list[Case]:
+    """The latency layout's kernels on this rank's latency shard (`eng.l64`), CPU references from the checkpoint:
+      l64_moe  (layer 3) 1 row, 3 seeds: the router fused into the packed k-64 slice kernel vs the fp32 reference of the
+               rank's slices of the fp32 router's 8 experts + the shared expert (`l64_moe_reference`); R 2 and 4: the
+               multi-row path (`l64._ffn_partial`) vs the per-row reference, inf unless every row is bitwise the same
+               with the rows rolled (another position) and with its batch mates replaced (row isolation); with MTP
+               also the fused rows kernel the verify runs, every row bitwise the 1-row kernel's
+               (`l64_moe_rows_cases`)
+      l64_kda  (layer 4, B 1 / 2 / 4 / 8) the Hl-2 fused KDA decode kernel in place (`kda_hl2.ip_kernel`) vs the
+               compiled torch decode block from its yin (`kda_decode_vs_torch_check`, score <= 1), on the rank's TP32
+               shard; inf if a slot outside the batch changed. The kernel's pool writes are hidden from torch, so a
+               read of the pools does not wait for the launch that writes them: the pools are read back only after
+               `runtime.wait` on its output (glm-8k1k-c1 j4: read first, B 8 saw unwritten conv slots on 23 / 64 ranks)
+      l64_dsa  (layer 3, 1 / 2 / 4 rows: `L64_DSA_STEPS`, one case per served shape) the latency DSA decode attention
+               (`_l64_dsa_region`: the served pooled-key cache dtype, the NKI front it selects and the kernel l64
+               serves the row count with) on the rank's TP32 shard (Hl 2) vs the fp32 reference
+               (`dsa_check`, as dsa_b8: the selection the exact top 512 of the device's scores; scores and y rel
+               err); the engine's dsa_b8 / dsa_b16 run the TP8 shard (Hl 8) at 8 / 16 rows only (glm-8k1k-c1 j5)
+      l64_mhc  (1 row, the decode's in-kernel sums: `l64._gather`) the gather kernels at N 1 (`l64_mhc_cases`), a
+               64-rank collective: every rank of the launch runs it after the same cases; with MTP also at the
+               verify's N = k + 1 rows
+      mtp_kda  (with MTP, layer 4, B = k + 1) the verify's KDA chain kernel (rows of one request from input slot 3,
+               snapshots into slots 5, 9, 7, 11, ...) vs B sequential one-row in-place calls on a copy of the pools
+               (the 1-row decode's kernel, slot 3): the rows whose partial, conv or ssm snapshot differs bitwise, + 1
+               if the input slot changed (0 passes)
+    compile_fn: how a region is compiled (default `runtime.compile`; CPU tests pass the identity)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron import runtime as rt
+    from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+    from merlin.serving.glm5_flash.neuron.ops import dsa, kda
+    from merlin.serving.glm5_flash.neuron.ops import moe_slice as MS
+    from merlin.serving.glm5_flash.neuron.ops.common import to_device
+
+    if compile_fn is None:
+        compile_fn = rt.compile
+    if ck is None:
+        from merlin.serving.glm5_flash.reference.weights import Checkpoint
+
+        ck = Checkpoint(eng.cfg.model_dir)
+    L64 = eng.l64
+    dev, rank = L64.dev, L64.rank
+    w = L64.w[L64_MOE_LAYER]["ffn"]
+    gate, bias = w["gate"].cpu().float(), w["bias"].cpu().float()
+    norm_w = ck.get(f"layers.{L64_MOE_LAYER}.post_attention_layernorm.weight")
+    f_one, f_rows = compile_fn(_l64_moe_region), compile_fn(_l64_moe_rows_region)
+    slices = {}
+
+    def reference(x):
+        wts, ids = MS.route(x, gate, bias)
+        for e in [int(e) for e in ids.flatten()] + ["shared"]:
+            if e not in slices:
+                slices[e] = l64_slice_fp32(ck, L64_MOE_LAYER, e, rank)
+        return l64_moe_reference(x, slices, wts, ids)
+
+    def moe_case(seed):
+        def fn():
+            x = _normed_rows(1, 4096, seed, norm_w)
+            y = f_one(x.to(dev), w["gkp"], w["bias"], w["tab"]).cpu()
+            rel = _rel(y, reference(x))
+            log(f"l64_moe 1 row seed {seed}: rel {rel:.3e}")
+            return rel
+        return fn
+
+    def moe_rows_case(R, seed):
+        def fn():
+            x = _normed_rows(R, 4096, seed, norm_w)
+            run = lambda xx: f_rows(xx.to(dev), w["gate"], w["bias"], w["tab"]).cpu()  # noqa: E731
+            y, y_roll = run(x), run(torch.roll(x, 1, 0))
+            y_mates = run(torch.cat([x[:1], _normed_rows(R - 1, 4096, seed + 100, norm_w)]))
+            iso = all(bits_equal(y_roll[(r + 1) % R], y[r]) for r in range(R)) and bits_equal(y_mates[0], y[0])
+            rel = _rel(y, reference(x))
+            log(f"l64_moe R {R}: rel {rel:.3e}, rows isolated (rolled, mates replaced): {iso}")
+            return rel if iso else float("inf")
+        return fn
+
+    cases = [Case(f"l64_moe_s{s}", "l64_moe", moe_case(s)) for s in L64_MOE_SEEDS]
+    cases += [Case(f"l64_moe_r{R}", "l64_moe", moe_rows_case(R, 20 + R)) for R in L64_ROWS_CASES]
+    if L64.mtp:  # the fused rows kernel an MTP decoder's verify runs (`l64._ffn_partial`)
+        cases += l64_moe_rows_cases(w, dev, norm_w, log, compile_fn)
+
+    w_kda = kda.shard_kda(ck, L64_KDA_LAYER, rank % L64M.TP, L64M.TP)
+    wd = to_device(w_kda, dev)
+    norm_k = ck.get(f"layers.{L64_KDA_LAYER}.input_layernorm.weight")
+    f_kda, f_ref = compile_fn(_l64_kda_region), compile_fn(_kda_decode_torch_region)
+
+    def kda_case(B):
+        def fn():
+            x, cp, sp, sl = kda_decode_vs_torch_inputs(B, 2, L64_KDA_SLOTS, seed=600 + B, norm_w=norm_k)
+            cpd, spd = cp.to(dev, copy=True), sp.to(dev, copy=True)
+            part, yin = f_kda(x.to(dev), wd, cpd, spd, sl.to(dev))
+            rt.wait(part)  # the launch done before its (hidden) pool writes are read back
+            cpi, spi = cpd.cpu(), spd.cpu()
+            idx = sl.long()
+            nk = [part.cpu(), cpi[idx], spi[idx], yin.cpu()]
+            rest = torch.ones(L64_KDA_SLOTS, dtype=torch.bool)
+            rest[idx] = False
+            untouched = bits_equal(cpi[rest], cp[rest]) and bits_equal(spi[rest], sp[rest])
+            r = f_ref(x.to(dev), yin, wd, cp.to(dev, copy=True), sp.to(dev, copy=True), sl.to(dev))
+            rf = [t.cpu() for t in r]
+            inproj = inproj_check(nk[3], rf[3], x, w_kda["w_in"])
+            score, d = kda_decode_vs_torch_check([t.float() for t in nk[:3]], [t.float() for t in rf[:3]], inproj)
+            if not d["conv_equal"]:  # which rows, and did they keep the slot's old taps (an unwritten slot)
+                bad = [b for b in range(B) if not torch.equal(nk[1][b], rf[1][b])]
+                d["conv_rows_differ"] = bad
+                d["conv_rows_old"] = [b for b in bad if torch.equal(nk[1][b], cp[idx[b]])]
+            log(f"l64_kda B {B}: {d}, slots outside the batch unchanged {untouched}")
+            return score if untouched else float("inf")
+        return fn
+
+    cases += [Case(f"l64_kda_b{B}", "l64_kda", kda_case(B)) for B in L64_KDA_ROWS]
+
+    w_dsa = dsa.shard_dsa(ck, LAYER, rank % L64M.TP, L64M.TP)  # CPU copy of exactly this rank's latency shard
+    wd_dsa = L64.w[LAYER]["attn"]
+    f_dsa = {}
+
+    def dsa_case(B, C, steps):
+        def fn():
+            if (B, C) not in f_dsa:
+                f_dsa[B, C] = compile_fn(functools.partial(_l64_dsa_region, C=C))
+            worst = 0.0
+            for i, pos in enumerate(steps):
+                x, c, sl, st, nv = l64_dsa_inputs(pos, max(L64.S, B + 1), L64.cmax, 7000 + 97 * B + 13 * i,
+                                                  w_dsa["idx_ape"])
+                cd = {k: v.to(dev) for k, v in c.items()}
+                y, sc, sel = f_dsa[B, C](x.to(dev), wd_dsa, cd["lat"], cd["ik"], cd["ig"], cd["pk"], sl.to(dev),
+                                         st.to(dev), nv.to(dev))
+                y, sc, sel = y.cpu().float(), sc.cpu().float(), sel.cpu().float()
+                del cd
+                err = dsa_check(x, c, sl, st, nv, C, y, sc, sel, w_dsa)
+                log(f"l64_dsa B {B} C {C} positions {pos}: selected pools {sel.view(B, -1).sum(1).int().tolist()}, "
+                    f"{err:.3e}")
+                worst = max(worst, err)
+            return worst
+        return fn
+
+    shapes = {}  # (rows, bucket) -> steps
+    for B, steps in L64_DSA_STEPS.items():
+        for pos in steps:
+            last = max(p for p in pos if p is not None)
+            if last < L64.cmax:
+                shapes.setdefault((B, L64.bucket(last)), []).append(pos)
+    cases += [Case(f"l64_dsa_b{B}_c{C}", "l64_dsa", dsa_case(B, C, st)) for (B, C), st in shapes.items()]
+    if L64.mtp:  # the MTP verify's KDA chain kernel at its k + 1 rows
+        cases.append(Case(f"mtp_kda_chain_b{L64.k + 1}", "mtp_kda",
+                          mtp_kda_case(wd, norm_k, L64.k + 1, dev, log, compile_fn)))
+    if L64M.gather_on() and eng.ecfg.l64_rows == 1:  # the R > 1 decode runs the fused20 kernels (mhc_norm_vs_torch)
+        ns = (1, L64.k + 1) if L64.mtp else (1,)  # (MTP: the verify's k + 1 rows run the gather kernels too)
+        cases += l64_mhc_cases(L64.w[LAYER]["hc"], log, compile_fn=compile_fn, rank=rank, ns=ns)
+    return cases
+
+
+def _l64_kda_chain_region(x, w, conv, ssm, slot_in, slots_out):
+    """The MTP verify's chain-mode KDA kernel (in place: nothing reads the pools after it) -> the rank's fp32 partial."""
+    from merlin.serving.glm5_flash.neuron.ops import kda
+    from merlin.serving.glm5_flash.neuron.ops.kda_hl2 import chain_args, chain_kernel
+
+    parts, _yq, _yx = chain_kernel()[kda.DECODE_PROGS](*chain_args(x, w, conv, ssm, slot_in, slots_out))
+    return kda.sum_parts(parts)
+
+
+def _l64_kda_ip1_region(x, w, conv, ssm, slots):
+    """The 1-row latency decode's in-place KDA kernel (stage A, Hl 2) -> the rank's fp32 partial."""
+    from merlin.serving.glm5_flash.neuron.ops import kda
+    from merlin.serving.glm5_flash.neuron.ops.kda_hl2 import ip_kernel
+
+    parts, _yq, _yx = ip_kernel()[kda.DECODE_PROGS](*kda.decode_fused_args(x, w, conv, ssm, slots))
+    return kda.sum_parts(parts)
+
+
+MTP_KDA_SLOTS, MTP_KDA_IN = 16, 3  # the case's pool slots and input slot
+MTP_KDA_OUTS = (5, 9, 7, 11, 13, 15, 4, 6)  # row b's snapshot slot (non-monotone: a misordered store shows)
+
+
+def mtp_kda_case(wd, norm_w, B: int, dev, log, compile_fn=None):
+    """mtp_kda (see `l64_cases`): -> the number of rows whose partial, conv snapshot or ssm snapshot differs bitwise
+    from B sequential one-row calls, + 1 if the chain changed its input slot."""
+    def fn():
+        import torch
+
+        from merlin.serving.glm5_flash.neuron import runtime as rt
+
+        comp = compile_fn or rt.compile
+        outs = list(MTP_KDA_OUTS[:B])
+        x, cp, sp, _ = kda_decode_vs_torch_inputs(B, 2, MTP_KDA_SLOTS, seed=900 + B, norm_w=norm_w)
+        f1, fc = comp(_l64_kda_ip1_region), comp(_l64_kda_chain_region)
+        cs, ss = cp.to(dev, copy=True), sp.to(dev, copy=True)
+        sl = torch.tensor([MTP_KDA_IN], dtype=torch.int32).to(dev)
+        ref_p, snaps = [], []
+        for b in range(B):  # row b continues row b - 1's state in slot MTP_KDA_IN
+            p1 = f1(x[b:b + 1].to(dev), wd, cs, ss, sl)
+            rt.wait(p1)  # (the kernel's pool writes are hidden from torch: read the pools after its output)
+            ref_p.append(p1.cpu())
+            snaps.append((cs.cpu()[MTP_KDA_IN].clone(), ss.cpu()[MTP_KDA_IN].clone()))
+        cc, sc = cp.to(dev, copy=True), sp.to(dev, copy=True)
+        p = fc(x.to(dev), wd, cc, sc, sl, torch.tensor(outs, dtype=torch.int32).to(dev))
+        rt.wait(p)
+        p, cch, sch = p.cpu(), cc.cpu(), sc.cpu()
+        bad = [b for b in range(B) if not (bits_equal(p[b:b + 1], ref_p[b]) and bits_equal(cch[outs[b]], snaps[b][0])
+                                           and bits_equal(sch[outs[b]], snaps[b][1]))]
+        kept = bits_equal(cch[MTP_KDA_IN], cp[MTP_KDA_IN]) and bits_equal(sch[MTP_KDA_IN], sp[MTP_KDA_IN])
+        rel = max(float((p[b:b + 1] - ref_p[b]).norm() / ref_p[b].norm()) for b in range(B))
+        log(f"mtp_kda B {B}: rows differing bitwise {bad}, max partial rel {rel:.3e}, input slot kept {kept}")
+        return float(len(bad) + (0 if kept else 1))
+    return fn
+
+
+def _l64_mhc_region(streams, y, y3, w_a, nw_a, w_b, nw_b, own, n_b: int):
+    """`_mhc_norm_region` with the latency decode's 1-row mHC kernels: the entry (block a's hc_pre_norm, its Sinkhorn
+    deferred), the boundary kernel (its in-kernel sum over ranks 0..n_b-1, block a's Sinkhorn and hc_post, block b's
+    hc_pre_norm), the block end (sum over all 64 ranks, block b's Sinkhorn and hc_post). One rank per summed group
+    contributes y / y3 and every other rank zeros (own [2]: 1.0 where rank % n_b == 0, and on rank 0), so every
+    in-kernel sum is y exactly; the coefficients returned are `comb20` of the z kernels' logits (the Sinkhorn the
+    kernels run in-kernel must match them: the streams are checked bitwise against hc_post on these coefficients)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import mhc_l64_nki as ML
+
+    zero = torch.zeros((), dtype=y.dtype, device=y.device)
+    py, py3 = torch.where(own[0:1] > 0, y, zero), torch.where(own[1:2] > 0, y3, zero)
+    h, cfz = ML.pre_norm_z(streams, w_a, nw_a, MHC_NORM_EPS)
+    s2, h2, cfz2 = ML.gpost_pre_norm_z(py, streams, cfz, w_b, nw_b, n_b, MHC_NORM_EPS)
+    s3 = ML.gpost(py3, s2, cfz2, ML.WORLD)
+    cf, cf2 = ML.comb20(cfz), ML.comb20(cfz2)
+    return h.contiguous(), cf.contiguous(), s2.contiguous(), h2.contiguous(), cf2.contiguous(), s3.contiguous()
+
+
+def l64_mhc_cases(hcd, log, compile_fn=None, w_cpu=None, dev=None, rank: int = 0, ns=(1,)) -> list[Case]:
+    """l64_mhc (N in ns: 1, and the MTP verify's k + 1; attn -> ffn and ffn -> attn): the latency decode's mHC kernels
+    with their in-kernel sums (N > 1: the column-block-major all-reduce buffer, the spread Sinkhorn)
+    (`_l64_mhc_region`; the attention site sums ranks 0..31, the FFN site all 64) checked as mhc_norm_vs_torch checks
+    the engine's (`mhc_norm_check` against the round-4 kernels on the production's intermediate inputs and the fp32
+    reference; inf on any exact check), on layer LAYER's mHC weights (`hcd`: the device set; `w_cpu`: its CPU copy,
+    else from the checkpoint). A 64-rank collective: every rank of the launch runs the same cases in the same order."""
+    import functools
+
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+    from merlin.serving.glm5_flash.neuron.ops import mhc
+    from merlin.serving.glm5_flash.neuron.ops import mhc_l64_nki as ML
+
+    if compile_fn is None:
+        from merlin.serving.glm5_flash.neuron import runtime as rt
+
+        compile_fn = rt.compile
+    ML.pre_norm_z_kernel()  # every wrap_nki caller outside the traced regions
+    ML.comb20_kernel()
+    for n in (L64M.TP, L64M.WORLD):
+        ML.gather_kernels(n)
+    if w_cpu is None:
+        from merlin.serving.glm5_flash.reference.config import TextConfig
+        from merlin.serving.glm5_flash.reference.weights import Checkpoint
+
+        w_cpu = mhc.shard_hc(Checkpoint(TextConfig.from_model_dir().model_dir), LAYER)
+    if dev is None:
+        dev = hcd["in_norm"].device
+    fns = {}
+
+    def case(which: str, N: int = 1):
+        def fn():
+            a, b = ("attn", "ffn") if which == "attn" else ("ffn", "attn")
+            na, nb = ("in_norm", "post_norm") if which == "attn" else ("post_norm", "in_norm")
+            off = 0 if N == 1 else 31 * N  # (N 1: the seeds before the MTP cases)
+            streams, y = mhc_case_inputs(N, seed=21031 + off + (which == "ffn"))
+            _, y3 = mhc_case_inputs(N, seed=23031 + off + (which == "ffn"))
+            n_b = L64M.TP if which == "attn" else L64M.WORLD
+            if n_b not in fns:
+                fns[n_b] = (compile_fn(functools.partial(_l64_mhc_region, n_b=n_b)), compile_fn(_mhc_norm_torch_region))
+            prod, ref = fns[n_b]
+            sd, yd, y3d = streams.to(dev), y.to(dev), y3.to(dev)
+            own = torch.tensor([1.0 if rank % n_b == 0 else 0.0, 1.0 if rank == 0 else 0.0]).to(dev)
+            o = prod(sd, yd, y3d, hcd[a], hcd[na], hcd[b], hcd[nb], own)
+            o_t = ref(sd, yd, y3d, o[1], o[2], o[4], hcd[a], hcd[na], hcd[b], hcd[nb])
+            val, d = mhc_norm_check(streams, y, y3, w_cpu[a], w_cpu[na], w_cpu[b], w_cpu[nb], [t.cpu() for t in o],
+                                    [t.cpu() for t in o_t], coef2_fp32=True)
+            log(f"selftest l64_mhc N {N} {which} ({a} -> {b}, sums over {n_b} / {L64M.WORLD} ranks): coef vs round 4 "
+                f"{d['coef_vs_round4']:.2e}, coef2 vs fp32 {d['coef2_vs_fp32']:.2e} (round 4 "
+                f"{d['coef2_round4_vs_fp32']:.2e}, <= {MHC_COEF_FP32_LIMIT:g}), partitions equal {d['programs_equal']}, "
+                f"streams bitwise "
+                f"{d['streams_bitwise']}, h vs torch norm {d['h_vs_torch']:.2e} / {d['h2_vs_torch']:.2e}, finite "
+                f"{d['finite']}; vs fp32 " + ", ".join(f"{k} {v:.2e}" for k, v in d["vs_fp32"].items())
+                + f": {val:.3e} (<= {TOL:g})")
+            return val
+
+        return fn
+
+    return [Case(f"l64_mhc_n{N}_{which}", "l64_mhc", case(which, N)) for N in ns for which in ("attn", "ffn")]
+
+
 def run_engine(eng, rank: int, world: int, log, progress=None, stub: bool = False, release=None) -> list[dict]:
     """The rank's startup self-test (exits the process with the case's code on any failure)."""
     if stub:
@@ -3279,6 +3662,8 @@ def run_engine(eng, rank: int, world: int, log, progress=None, stub: bool = Fals
     else:
         try:
             cases = device_cases(eng, rank, world, log)
+            if getattr(eng, "l64", None) is not None:  # the latency decode layout's kernels (every rank of the launch)
+                cases += l64_cases(eng, log)
         except BaseException as exc:  # noqa: BLE001
             log(f"SELFTEST FAIL setup error {type(exc).__name__}: {str(exc)[:500]}")
             _exit(SETUP_CODE, log, True)
@@ -3333,6 +3718,8 @@ def determinism_cases(eng, ecfg, rank: int, log, gather, admit=None, fb=None) ->
     ids fed back through the host) and pipelined (step n+1 launched before step n is collected, its tokens gathered on
     device), rows 1..8 then 1..7 (the last row's request ends after step 2, as a finished row leaves the batch); every
     step's streams and ids must be bitwise equal between the two runs."""
+    if getattr(eng, "l64", None) is not None:  # the latency decode layout: its own cases
+        return determinism_cases_l64(eng, ecfg, rank, log, gather, fb=fb)
     import hashlib
 
     import torch
@@ -3670,7 +4057,7 @@ def determinism_cases(eng, ecfg, rank: int, log, gather, admit=None, fb=None) ->
                                                         if B in ecfg.decode_buckets]
     if fb is not None:
         cases.append(("determinism_pipeline", case_pipeline))
-    if E is not None and getattr(ecfg, "mtp_k", 0):
+    if E is not None and getattr(ecfg, "dp_spec", False):
         cases.append(("determinism_spec", case_spec))
         if min(ecfg.spec_rows) != max(ecfg.spec_rows):  # uc-c1 plan 3: the smallest bucket, one live block (solo)
             cases.append(("determinism_spec", functools.partial(case_spec, min(ecfg.spec_rows), 1)))
@@ -3679,6 +4066,352 @@ def determinism_cases(eng, ecfg, rank: int, log, gather, admit=None, fb=None) ->
     if arena and getattr(ecfg, "kda_snaps", 0) and hasattr(eng, "run_ops") and nslots >= 3:
         cases.append(("determinism_reuse", case_reuse))
     return cases
+
+
+L64_DET_STEPS = 4
+L64_AR_REL = 1e-5  # l64_ar's bound on max |all_reduce sum - float64 sum| / max |float64 sum| (fp32 sums of 32 / 64
+#   randn partials)
+
+
+def determinism_cases_l64(eng, ecfg, rank: int, log, gather, fb=None) -> list[tuple]:
+    """The determinism cases of a latency-decode profile (decode_layout "l64"), every rank of the launch running the
+    same launches (their collectives span a prefill half or the whole launch):
+      determinism_prefill   the served chunk into slots 1..slots-1 of every scheduler group (both prefill halves, each
+                            its own groups' chunks, the ids exchanged over the launch): bitwise equal outputs (streams,
+                            ids) every time
+      determinism_decode_b8 the latency decode: L64_DET_STEPS steps of one row from group 0's slot 1 (the handoff of
+                            the prefilled state, then decode), twice from the same handed-off state: streams and ids
+                            bitwise equal; informational: the ids agree on every rank (gather). With the latency
+                            layout's MTP a step is one speculative iteration (its committed token list; the next step
+                            feeds the list's last token at the position after it; the synthetic accounting restarts
+                            with each run)
+      determinism_pipeline  (with fb) the same steps synchronous vs pipelined (each step launched before the previous
+                            one is collected, its token fed on device): bitwise equal
+      l64_ar                (R > 1) the all_reduce cross-rank sum `l64._rsum` on random fp32 partials [R', 4096] (one
+                            case per R' in 2, 4 and R and n = 64 / the TP32-masked 32): every row bitwise equal to the
+                            same row at row 0 with random mates, the call deterministic, the result's digest equal on
+                            every rank (gather), and within L64_AR_REL of the float64 sum of every rank's partial
+                            (rebuilt on the CPU from the rank seeds). With the latency layout's MTP (1 row): the verify's
+                            in-kernel sums instead (`mhc_l64_nki.gsum` on k + 1 rows, n = 64 / 32, rank r's partial =
+                            rank r % n's): the same checks
+      xhalf_prefill         (`EngineConfig.prefill_xhalf`, C1) the cross-half wavefront prefill vs the sequential two-step
+                            prefill (`xhalf_check`): first token, prefill-layout state, latency state after each handoff
+      l64_rows              (R > 1) row isolation of the multi-row decode: R rows (row i = scheduler group i's slot 1,
+                            alternating prefill halves, every slot prefilled with the same chunk, distinct first tokens)
+                            L64_DET_STEPS synchronous steps together, then each row alone (it then runs at row 0 with
+                            padding mates): every row's streams and ids bitwise equal to its rows in the joint run; and
+                            the joint run pipelined (with fb): bitwise equal
+    Only the real rows' decode streams are compared (padding rows read and write the scratch slot 0). `rank` is the
+    Engine's (its prefill half's)."""
+    import hashlib
+
+    import torch
+
+    from .scheduler import DecodeRow, PrefillChunk
+
+    T = ecfg.prefill_buckets[-1]
+    pg = ecfg.pgroups
+    n = ecfg.slots - 1
+    chunk = det_chunk(T)
+    ref = {}
+    R = ecfg.l64_rows
+
+    def outs(h, k: int = 1):
+        streams, ids = det_step_outputs(eng, h)
+        return streams[:k], ids
+
+    def prefill(slots) -> int:
+        diff = 0
+        for s in slots:
+            h = eng.prefill_launch([PrefillChunk(s, 0, chunk) for _ in range(pg)])
+            want = ("prefill",) + ecfg.prefill_shape([(0, T)])
+            if tuple(h.shape) != want:
+                raise RuntimeError(f"determinism prefill launched {h.shape}, expected {want}")
+            out = det_step_outputs(eng, h)
+            if "prefill" not in ref:
+                ref["prefill"] = out
+            elif not det_same(out, ref["prefill"]):
+                diff += 1
+        return diff
+
+    def case_prefill():
+        diff = prefill([1 + i % n for i in range(max(n, 2))])  # at least two runs
+        streams, ids = ref["prefill"]
+        return int(diff > 0), dict(steps=max(n, 2), differing=diff, streams=f"{tuple(streams.shape)} {streams.dtype}",
+                                   ids=ids)
+
+    def rows(k, tok):
+        return [[DecodeRow(1, T + k, tok)]] + [[] for _ in range(pg - 1)]
+
+    def run_sync():
+        eng._l64_dirty.add((0, 1))  # (re)take the prefilled state of group 0's slot 1
+        spec = getattr(eng, "l64spec", None)
+        if spec is not None:  # the synthetic acceptance decides from the run's totals
+            spec.reset_accounting()
+        out, tok, k = [], det_token(0, 1), 0
+        for _ in range(L64_DET_STEPS):
+            o = outs(eng.decode_launch(rows(k, tok)))
+            out.append(o)
+            tok = o[1][0][0]
+            k += 1
+            if isinstance(tok, list):  # the latency layout's MTP: one speculative iteration's committed ids
+                tok, k = tok[-1], k - 1 + len(tok)
+        return out
+
+    def case_decode():
+        a = run_sync()
+        b = run_sync()
+        same = all(det_same(x, y) for x, y in zip(a, b))
+        ids = [x[1][0][0] for x in a]
+        ranks = gather(hashlib.sha256(str(ids).encode()).hexdigest()[:16])  # (MTP: lists of committed ids)
+        return int(not same), dict(steps=L64_DET_STEPS, pos=T, ids=ids, ranks_agree=len(set(ranks)) == 1,
+                                   streams=f"{tuple(a[0][0].shape)} {a[0][0].dtype}")
+
+    def case_pipeline():
+        a = run_sync()
+        eng._l64_dirty.add((0, 1))
+        h = eng.decode_launch(rows(0, det_token(0, 1)))
+        pipe = []
+        for k in range(L64_DET_STEPS):
+            h2 = fb(rows(k + 1, -1), h, [[0]] + [[] for _ in range(pg - 1)]) if k + 1 < L64_DET_STEPS else None
+            pipe.append(outs(h))
+            h = h2
+        same = [det_same(x, y) for x, y in zip(a, pipe)]
+        return int(not all(same)), dict(steps=L64_DET_STEPS, steps_equal=same, ids=[x[1][0][0] for x in pipe])
+
+    prefill_done = {}
+
+    def ensure(fn):
+        def call():
+            if not prefill_done:  # the decode cases need slot 1 prefilled
+                prefill([1])
+                prefill_done[1] = True
+            return fn()
+        return call
+
+    # ---- row isolation of the R-row decode
+    places = [(i % pg, 1 + i // pg) for i in range(R)]  # row i -> (scheduler group, slot): both prefill halves
+
+    def rows_batch(which, k, toks):
+        b = [[] for _ in range(pg)]
+        for i in which:
+            g, s = places[i]
+            b[g].append(DecodeRow(s, T + k, toks[i]))
+        return b
+
+    def flat_rows(which, st, ids):
+        order = sorted(which, key=lambda i: places[i])  # the launch's flattened row order (group order)
+        flat = [t for grp in ids for t in grp]
+        return {i: (st[j:j + 1], flat[j]) for j, i in enumerate(order)}
+
+    def run_rows(which, pipelined: bool = False):
+        """Rows `which` together for L64_DET_STEPS steps -> per step {row: (streams [1, hc, D], id)}."""
+        for i in which:
+            eng._l64_dirty.add(places[i])  # (re)take the prefilled state
+        toks = {i: det_token(*places[i]) for i in which}
+        res = []
+        if not pipelined:
+            for k in range(L64_DET_STEPS):
+                res.append(flat_rows(which, *outs(eng.decode_launch(rows_batch(which, k, toks)), len(which))))
+                toks = {i: res[-1][i][1] for i in which}
+            return res
+        h = eng.decode_launch(rows_batch(which, 0, toks))
+        src = [list(range(len(b))) for b in rows_batch(which, 0, toks)]
+        for k in range(L64_DET_STEPS):
+            h2 = fb(rows_batch(which, k + 1, {i: -1 for i in which}), h, src) if k + 1 < L64_DET_STEPS else None
+            res.append(flat_rows(which, *outs(h, len(which))))
+            h = h2
+        return res
+
+    def same_rows(a, b, which) -> bool:
+        return all(bits_equal(x[i][0], y[i][0]) and x[i][1] == y[i][1] for x, y in zip(a, b) for i in which)
+
+    def case_rows():
+        allr = list(range(R))
+        joint = run_rows(allr)
+        alone = {i: same_rows(joint, run_rows([i]), [i]) for i in allr}
+        piped = same_rows(joint, run_rows(allr, pipelined=True), allr) if fb is not None else None
+        ok = all(alone.values()) and piped is not False
+        ids = [[st[i][1] for i in allr] for st in joint]
+        return int(not ok), dict(rows=R, steps=L64_DET_STEPS, alone_equal=alone, pipelined_equal=piped, ids=ids)
+
+    def ensure_rows(fn):
+        def call():
+            if not prefill_done.get("rows"):  # every place's slot prefilled with the same chunk (all groups)
+                prefill(sorted({s for _, s in places}))
+                prefill_done["rows"] = True
+            return fn()
+        return call
+
+    def case_ar(Rp: int, nr: int, gsum: bool = False):
+        """One (R', n) case: compiles one small all_reduce region (within the case's watchdog). gsum (the MTP verify's
+        sums): the in-kernel all-reduce over groups of nr contiguous ranks, rank r's partial = rank r % nr's (as the
+        TP32 attention sites' halves)."""
+        def fn():
+            from merlin.serving.glm5_flash.neuron import runtime as rt
+            from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+            from merlin.serving.glm5_flash.neuron.ops import mhc_l64_nki as ML
+
+            L = eng.l64
+            f = rt.compile((lambda p, m: ML.gsum(p, nr)) if gsum else (lambda p, m: L64M._rsum(p, nr, m)))
+
+            def part(r: int, k: int):  # rank r's k-th random partial (every rank can rebuild every rank's)
+                r = r % nr if gsum else r
+                g = torch.Generator().manual_seed(81000 + 1000 * Rp + 100 * k + r + (0 if nr == L64M.WORLD else 50000))
+                return torch.randn(Rp, L64M.D, generator=g)
+
+            P, Mt = part(L.rank, 0), part(L.rank, 1)
+            joint = f(P.to(L.dev), L.tpm).cpu()
+            again = f(P.to(L.dev), L.tpm).cpu()
+            rows_ok = []
+            for j in range(Rp):
+                x = Mt.clone()
+                x[0] = P[j]
+                rows_ok.append(bits_equal(f(x.to(L.dev), L.tpm).cpu()[0], joint[j]))
+            want = sum(part(r, 0).double() for r in range(nr))  # ranks nr.. contribute 0 (the TP32 mask)
+            rel = float((joint.double() - want).abs().max() / want.abs().max())
+            det = bits_equal(joint, again)
+            ranks = gather(hashlib.sha256(joint.numpy().tobytes()).hexdigest()[:16])
+            agree = len(set(ranks)) == 1
+            bad = not (all(rows_ok) and det and agree and rel <= L64_AR_REL)
+            return int(bad), dict(sum="in-kernel" if gsum else "all_reduce", rows=Rp, n=nr,
+                                  rows_equal_at_row0_with_mates=rows_ok, deterministic=det, ranks_agree=agree,
+                                  rel_vs_fp64=f"{rel:.2e}")
+        return fn
+
+    cases = [("determinism_prefill", case_prefill), ("determinism_decode_b8", ensure(case_decode))]
+    if fb is not None:
+        cases.append(("determinism_pipeline", ensure(case_pipeline)))
+    kv = ecfg.mtp_k
+    if kv:  # the MTP verify's k + 1 rows: the in-kernel sums of the mHC boundary kernels
+        from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+
+        cases += [("l64_ar", case_ar(kv + 1, nr, gsum=True)) for nr in (L64M.WORLD, L64M.TP)]
+    if R > 1:
+        from merlin.serving.glm5_flash.neuron.engine import l64 as L64M
+
+        if R > pg * n:
+            raise ValueError(f"l64_rows {R} needs {R} request slots, the scheduler has {pg} x {n}")
+        cases += [("l64_ar", case_ar(Rp, nr)) for Rp in sorted({2, 4, R}) for nr in (L64M.WORLD, L64M.TP)]
+        cases.append(("l64_rows", ensure(ensure_rows(case_rows))))
+    if ecfg.prefill_xhalf:  # the cross-half wavefront prefill vs the sequential one
+        cases.append(("xhalf_prefill", lambda: xhalf_check(eng, ecfg, gather, log)))
+    return cases
+
+
+XHALF_TIMEOUT_S = 900.0  # xhalf_prefill: three prefills, two handoffs and the pools' read-back on every rank
+XHALF_N = 2 * 4096 - 293  # its prefilled tokens (two chunks, as an 8k1k prompt[:L - 1])
+
+
+def _digest(tensors) -> tuple[str, str]:
+    """(value digest with -0.0 folded into +0.0, raw-bits digest) of CPU tensors."""
+    import hashlib
+
+    import torch
+
+    hv, hr = hashlib.sha256(), hashlib.sha256()
+    for t in tensors:
+        t = t.detach().contiguous()
+        hr.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+        v = t.float() + 0.0 if t.is_floating_point() else t
+        hv.update(v.numpy().tobytes())
+    return hv.hexdigest()[:16], hr.hexdigest()[:16]
+
+
+def xhalf_engine_state(eng, slot: int, n: int):
+    """This rank's prefill-layout state of `slot` after an n-token prefill, read to the CPU one pool at a time (a
+    generator): every KDA layer's conv taps and recurrent state, every DSA layer's latent / indexer key / compress gate
+    rows [0, n) and pooled keys [0, n // 4), the latency MTP layer's prompt caches over the same ranges and its
+    hidden."""
+    for L in eng.layers:
+        if eng.cfg.is_dsa(L):
+            for p, m in ((eng.lat[L], n), (eng.ik[L], n), (eng.ig[L], n), (eng.pk[L], n // 4)):
+                yield p.cpu()[slot, :m]
+        else:
+            yield eng.conv[L].cpu()[slot]
+            yield eng.ssm[L].cpu()[slot]
+    mp = getattr(eng, "mtp_pre", None)
+    if mp is not None:
+        for p, m in zip(mp["pools"], (n, n, n, n // 4)):
+            yield p.cpu()[slot, :m]
+        yield mp["hb"].cpu()[slot]
+
+
+def xhalf_l64_state(L64, slot: int, n: int):
+    """This rank's latency-layout state of `slot` (after a handoff), as `xhalf_engine_state` (KDA: the request's KDA
+    slot j 0)."""
+    for L in L64.layers:
+        p = L64.pools[L]
+        if L64.cfg.is_dsa(L):
+            for t, m in zip(p, (n, n, n, n // 4)):
+                yield t.cpu()[slot, :m]
+        else:
+            ks = L64.kslot(slot, 0)
+            yield p[0].cpu()[ks]
+            yield p[1].cpu()[ks]
+    if getattr(L64, "pool_mtp", None) is not None:
+        for t, m in zip(L64.pool_mtp, (n, n, n, n // 4)):
+            yield t.cpu()[slot, :m]
+        yield L64.mtp_h.cpu()[slot]
+
+
+def xhalf_check(eng, ecfg, gather, log=None, n: int = XHALF_N, slots=(1, 2), timing: dict | None = None):
+    """xhalf_prefill (`determinism_cases_l64`): one n-token prefill (two chunks) of a synthetic prompt (A)
+    sequentially on scheduler group 0 (half 0) at slots[0], two steps, and (B) as one cross-half wavefront step
+    (chunk 2 on half 1's group 0) at slots[1]. Equal bitwise (values; -0.0 folded): the first token after the prefill
+    (A's second step on half 0 vs B's chunk-2 head on half 1), the prefill-layout state of DP group 0 (every layer's
+    KDA state, DSA caches over [0, n), the MTP prompt caches and hidden) of TP rank t of half 0 (A) and of half 1 (B),
+    and the latency layout's state after the handoff of A (from half 0) and of B (from half 1) into latency slot 1, on
+    every rank. Also both halves hold the same MoE expert placement (rank r and r + 32: equal digests).
+    -> (local failure 0 / 1, detail)."""
+    from collections import deque
+
+    from merlin.serving.glm5_flash.neuron import runtime as rt
+
+    from .scheduler import xhalf_items
+
+    sa, sb = slots
+    W, half = eng.world, getattr(eng, "half", 0)
+    ids = [1000 + (7919 * i + 15485863) % 150000 for i in range(n + 1)]
+    t0 = time.perf_counter()
+    a1, a2 = xhalf_items(ecfg, sa, n, ids, paired=False)
+    eng.collect(eng.prefill_launch(a1))
+    id_a = eng.collect(eng.prefill_launch(a2))[0]
+    t1 = time.perf_counter()
+    id_b = eng.collect(eng.prefill_launch(xhalf_items(ecfg, sb, n, ids)))[1]
+    t2 = time.perf_counter()
+    if timing is not None:
+        timing.update(seq_ms=round((t1 - t0) * 1e3, 2), xhalf_ms=round((t2 - t1) * 1e3, 2))
+    d_eng = _digest(xhalf_engine_state(eng, sa if half == 0 else sb, n)) if eng.group == 0 else ("-", "-")
+    d_plc = _digest(eng.w[L]["ffn"]["slot_ids"].cpu() for L in eng.layers if "slot_ids" in eng.w[L]["ffn"])[1]
+    L64 = eng.l64  # the handoff of each into latency slot 1 (every rank of the launch), then this rank's latency state
+    pools = {L: (eng.lat[L], eng.ik[L], eng.ig[L], eng.pk[L]) if eng.cfg.is_dsa(L) else (eng.conv[L], eng.ssm[L])
+             for L in eng.layers}
+    d_l64 = []
+    for src_half, sl in ((0, sa), (1, sb)):
+        pend: deque = deque()
+        L64.handoff(pools, src_half * W, 0, sl, 1, pend)
+        if getattr(eng, "mtp_pre", None) is not None:
+            L64.handoff_mtp(eng.mtp_pre["pools"], eng.mtp_pre["hb"], src_half * W, 0, sl, 1, pend)
+        while pend:
+            rt.wait(pend.popleft())
+        d_l64.append(_digest(xhalf_l64_state(L64, 1, n)))
+    for v, sl in ((0, sa), (0, sb), (1, sb)):  # (the serving loop re-takes any slot it prefills)
+        eng._l64_dirty.discard((v, sl))
+        eng.__dict__.get("_l64_src", {}).pop((v, sl), None)
+    allv = gather((eng.group, eng.tp_rank, half, d_eng, d_plc))
+    peer = allv[(1 - half) * W + eng.rank]
+    in_g0 = eng.group == 0
+    eng_eq = (not in_g0) or peer[3][0] == d_eng[0]
+    eng_raw = (not in_g0) or peer[3][1] == d_eng[1]
+    plc_eq = peer[4] == d_plc
+    l64_eq = d_l64[0][0] == d_l64[1][0]
+    l64_raw = d_l64[0][1] == d_l64[1][1]
+    ok = id_a == id_b and eng_eq and plc_eq and l64_eq
+    detail = dict(n=n, first_token_seq=id_a, first_token_xhalf=id_b, engine_state_equal=eng_eq,
+                  engine_state_raw_bits_equal=eng_raw, placement_equal=plc_eq, l64_state_equal=l64_eq,
+                  l64_state_raw_bits_equal=l64_raw, rank=half * W + eng.rank, **(timing or {}))
+    return int(not ok), detail
 
 
 def run_determinism(eng, ecfg, rank: int, log, progress=None, *, combine, gather, admit=None, exit: bool = True,
@@ -3709,7 +4442,7 @@ def run_determinism(eng, ecfg, rank: int, log, progress=None, *, combine, gather
     t_all = time.monotonic()
     try:
         for test, fn in cases:
-            dog.arm(test, timeout_s)
+            dog.arm(test, max(timeout_s, XHALF_TIMEOUT_S) if test in XHALF_TESTS else timeout_s)
             t0 = time.monotonic()
             try:
                 if test == bad_test and bad_kind == "error":

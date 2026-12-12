@@ -104,6 +104,7 @@ def test_one_row_feeds_the_previous_id():
 def _decoder(S_=5):
     d = object.__new__(L.L64Decode)
     d.dev, d.S, d.cmax, d.buckets, d._stage, d._slots = torch.device("cpu"), S_, 9216, (2048, 4096, 8704, 9216), {}, {}
+    d.k, d.mtp, d.ksnap = 0, False, 1
     d.nv = torch.tensor([1], dtype=torch.int32)
     d.tpm = torch.tensor([1.0])
     d.segs = [("KKK", (0, 1, 2)), ("DK", (3, 4))]

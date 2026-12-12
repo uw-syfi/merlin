@@ -115,10 +115,15 @@ class Profile:
     world: int = WORLD  # ranks per replica (= EP of the MoE)
     tp: int = TP  # dp = world / tp
     slots: int = SLOTS
+    # "l64" (C1): one replica of all 64 ranks that prefills on two 32-rank halves of the layout above and decodes on the
+    # 64-rank latency layout (neuron/engine/l64.py; `l64_config`), its concurrency in its one decode bucket, MTP k =
+    # mtp_k there (neuron/engine/l64_spec.py); "dp": decode on the prefill layout
+    decode_layout: str = "dp"
     # c64-mtp plan 1: the MTP verify row buckets per DP group (k + 1 rows per request; used when MTP_K): R1 / C128
     # serve 16 requests per group at k = 1 (32 rows: the gpu-mtp C 128 service), C64 8 (16 rows: routed MoE M 64, the
-    # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 / C1 1
-    # (the 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2, glm-8k1k-c1 plan 1). C2 / C4 (k = 1) pad to the 16-row bucket.
+    # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 1 (the
+    # 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2). C2 / C4 (k = 1) pad to the 16-row bucket. Unused by C1 (decode_layout
+    # "l64": its verify is the k + 1 rows of its one request).
     spec_rows: tuple[int, ...] = (16,)
     # c16-mtp-r1 plan 2: the profile's MTP draft length when GLM_MTP is unset (frontend.main sets it for the ranks)
     mtp_k: int = 1
@@ -158,9 +163,6 @@ class Profile:
     # uc-c1 plan 4: the smallest verify bucket's solo form (EngineConfig.spec_solo: only block 0 live in every group ->
     # the attention sites on its rows only; on the per-slot caches the KDA sites only, glm-8k1k-c1 plan 2)
     spec_solo: bool = False
-    # glm-8k1k-c1 plan 5: the solo form also world-shards the iteration's vocab heads (EngineConfig.head_world; bitwise
-    # the full form's TP heads, which the full form keeps)
-    head_world: bool = False
     # glm-agentx-c1-p90 plan 3: decode priority (ReplicaScheduler defer_steps): while a request streams, other requests'
     # prefill chunks wait, up to prefill_defer_steps() decode iterations, instead of alternating 1:1 with decode
     decode_priority: bool = False
@@ -182,13 +184,10 @@ class Profile:
 
 PROFILES = {
     "R1": Profile("R1", None, DECODE_BUCKETS, None, spec_rows=(16, 32)),
-    # glm-8k1k-c1 plan 1: C8's MTP settings. One request's k = 3 8-row iteration (~29.97 ms, check p50) costs no more
-    # than its k = 1 16-row one (~30.58 ms) and commits 3.00 tokens instead of 1.86. Plan 2: its solo form (one
-    # request: only block 0 is ever live), the 34 KDA chain sites on its 4 rows (stage B quad + N, 114.5 vs the ip_q
-    # quad's 147.6 us at 8 rows, bitwise), the DSA sites on all 8 (`engine._ar`). Plan 5: its 4 vocab heads an
-    # iteration (verify + 3 drafts) over the replica's 32 ranks, a quarter of each TP shard per rank (0.389 -> 0.120 ms
-    # a call, device probe j25; bitwise, head_world)
-    "C1": Profile("C1", 1, (8,), 1, spec_rows=(8,), mtp_k=3, spec_solo=True, head_world=True),
+    # glm-8k1k-c1 plan 4: the one request on the latency layout (its one-row decode bucket, MTP k = 3 there: AL 3.00 on
+    # glm-8k1k-c1-mtp; the cross-half prefill of a two-chunk prompt, `EngineConfig.prefill_xhalf`), 3 request slots per
+    # prefill group, the 4096-row chunk
+    "C1": Profile("C1", 1, (1,), 1, replicas=1, world=64, slots=3, mtp_k=3, chunk=4096, decode_layout="l64"),
     "C2": Profile("C2", 2, (8,), 1),
     "C4": Profile("C4", 4, (8,), 1),
     # c8-mtp-r1 plan 2 / c16-mtp-r1 plan 2: MTP k = 3 (AL 3.00) in the 8-row verify bucket: 1 (C8) / 2 (C16) requests x
@@ -457,6 +456,20 @@ def topology(prof: Profile | None = None) -> tuple[int, int]:
     return prof.world, prof.tp
 
 
+def l64_config(prof: Profile) -> dict:
+    """An "l64" profile's EngineConfig fields: two prefill halves of world / 2 ranks each and MTP k = GLM_MTP (as
+    `apply_profile_mtp` sets it for the ranks), else the profile's mtp_k. The profile must be one 64-rank replica whose
+    one decode bucket is its concurrency (the latency decode's rows; `EngineConfig.l64_rows`); MTP 0, or 3 on one row."""
+    from merlin.serving.glm5_flash.neuron.engine.config import L64_WORLD
+
+    k = int(os.environ.get("GLM_MTP", "") or prof.mtp_k)
+    if (prof.replicas, prof.world, prof.decode_buckets) != (1, L64_WORLD, (prof.concurrency,)) \
+            or k not in ((0, 3) if prof.concurrency == 1 else (0,)):
+        raise ValueError(f"profile {prof.name}: decode_layout 'l64' needs one {L64_WORLD}-rank replica whose one decode "
+                         f"bucket is its concurrency, and MTP k 0 (or 3 on one row): {prof}, MTP k {k}")
+    return {"decode_layout": "l64", "world": prof.world // 2, "mtp_k": k}
+
+
 def max_context(prof: Profile | None = None) -> int:
     """The served max_context (prompt + output tokens) of the profile."""
     return (prof or profile()).cmax
@@ -531,20 +544,24 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
 
     prof = prof or profile()
     w, t = topology(prof)
-    return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=prof.slots, cmax=prof.cmax,
+    l64 = {}
+    if prof.decode_layout == "l64":  # (the CPU stub runs it on its own "dp" layout)
+        l64 = dict(slots=SLOTS) if stub_enabled() else l64_config(prof)
+        w = l64.pop("world", w)
+    return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=l64.pop("slots", prof.slots), cmax=prof.cmax,
                         prefill_buckets=((prof.huge_chunk,) if prof.huge_chunk else ())
                         + ((prof.long_chunk,) if prof.long_chunk else ()) + (prof.chunk,),
                         huge_chunk_from=prof.huge_from,
                         long_chunk_from=prof.long_from, long_chunk_bucketed=prof.long_bucketed,
                         decode_buckets=prof.decode_buckets,
-                        context_buckets=prof.context_buckets, mtp_k=MTP_K, spec_rows=prof.spec_rows,
-                        spec_solo=prof.spec_solo, head_world=prof.head_world,
+                        context_buckets=prof.context_buckets, mtp_k=l64.pop("mtp_k", MTP_K), spec_rows=prof.spec_rows,
+                        spec_solo=prof.spec_solo,
                         spec_context_buckets=prof.spec_context_buckets or SPEC_CONTEXT_BUCKETS,
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
                         dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
-                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales)
+                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales, **l64)
 
 
 def dtype(prof: Profile | None = None) -> str:
@@ -579,7 +596,7 @@ def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:
             out.append(("prefill", T, C))
     if getattr(ecfg, "arena_tokens", 0):  # AgentX stage 0: the widest (largest-transient) prefill NEFF loads first
         out.sort(key=lambda sh: -sh[2])
-    if getattr(ecfg, "mtp_k", 0):  # gpu-mtp plan 4: the decode phase runs spec iterations only; the plain decode
+    if getattr(ecfg, "dp_spec", False):  # gpu-mtp plan 4: the decode phase runs spec iterations only; the plain decode
         # shapes of the startup determinism cases (B 16 / 8 at the chunk's next position) stay warmed for them
         out += [("spec", B, C) for B in ecfg.spec_rows
                 for C in (sorted(ecfg.spec_buckets, reverse=True) if getattr(ecfg, "arena_tokens", 0)

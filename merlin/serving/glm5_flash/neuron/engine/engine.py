@@ -11,9 +11,7 @@ rows. One compiled region per layer:
 
 plus an embed region (vocab-parallel embedding, reduce_scatter(tp)) and two head regions (final mix + norm +
 vocab-parallel lm_head + local argmax; then all_gather + combine + all_gather(world) of the ids, kept separate as in
-the Qwen engine, where a combined head region intermittently picked the runner-up token). glm-8k1k-c1 plan 5: the solo
-verify (`EngineConfig.head_world_on`) runs them world-sharded instead (`r_head_world` / `r_combine_world`: every rank
-computes every DP group's rows over a quarter of its vocab shard; the same ids bit for bit).
+the Qwen engine, where a combined head region intermittently picked the runner-up token).
 
 Round 13: every cross-rank partial is fp32, produced at the source by the ops (MoE / shared expert / dense FFN partials
 of `moe.ffn_partial`, the KDA and DSA o_proj partials): both reduce_scatters sum fp32 and `hc_post` takes the fp32 sum
@@ -529,30 +527,67 @@ def r_combine(vals, ids):
     return _ag(mhc.combine_argmax(v, i), "world")
 
 
-def r_head_world(streams, w_q):
-    """glm-8k1k-c1 plan 5 (`EngineConfig.head_world`, the solo verify): streams [B/tp, 4, D] -> the packed local (max
-    value, id) [dp * B, 2] of EVERY DP group's rows over this rank's quarter `w_q` of its TP vocab shard
-    (`mhc.head_quarter`). The world all-gather of each rank's own final hidden rows is group-major (row g * B + j, as
-    r_head's TP gather orders a group's rows); each row's logits over the quarter are r_head's columns of it, bit for
-    bit (device probe j25)."""
-    h = _ag(mhc.final_hidden(streams, w_q), "world")
-    return mhc.pack_argmax(*mhc.local_argmax(mhc.lm_head_logits(h, w_q), w_q))
-
-
-def r_combine_world(packed, dp: int, tp: int):
-    """plan 5: [dp * B, 2] packed local pairs -> every group's greedy ids in r_combine's layout [world * B] (rank r's
-    copy of its group's B ids at r * B: an exact expand), on every rank: one world all-gather, `combine_argmax` over the
-    world's shards (max value, lowest token id)."""
-    ids = mhc.combine_packed(_ag(packed.unsqueeze(0), "world"))  # [dp * B]
-    B = ids.shape[0] // dp
-    return ids.view(dp, 1, B).expand(dp, tp, B).reshape(dp * tp * B)
-
-
 def r_head_logits(streams, w_head, rows):
     """Full fp32 logits of the selected rows on every rank of the group: [n, V] (sampling path)."""
     h = _ag(mhc.final_hidden(streams, w_head), "tp")[rows]
     lg = mhc.lm_head_logits(h, w_head)
     return _ag(lg.t().contiguous(), "tp").t()  # [n, tp * V/tp]
+
+
+# ------------------------------------------------------------------------------------------- cross-half wavefront
+#
+# The latency layout's cross-half wavefront prefill (C1, `EngineConfig.prefill_xhalf`; glm5-trn2 00974375 plan 6): a
+# two-chunk prompt prefills chunk 1 on half 0 and chunk 2 on half 1 (the same DP group and slot) as a layer wavefront.
+# After half 0's attention region of layer L wrote the chunk's state, one transfer region (every rank of the 64-rank
+# launch) copies that layer's state of the slot from half 0's group to half 1's group: the KDA conv taps + recurrent
+# state (TP rank t of half 1 takes TP rank t's heads) or the DSA latent / indexer key / compress gate rows [0, P)
+# (replicated in the group; chunk 2 recomputes the pooled keys over [:C] from them, as the sequential second chunk
+# does). Each transfer is one all_reduce(sum) over the launch world in which every element has exactly one source and
+# every other rank contributes -0.0 (v + -0.0 == v bitwise for every v, +-0 included): a copy. Half 1 then runs layer L
+# of chunk 2 exactly as half 0 would sequentially.
+
+
+def _launch_allsum(t):
+    """all_reduce(sum) over the launch's world (both prefill halves)."""
+    import torch.distributed as dist
+    import torch.distributed._functional_collectives as fc
+
+    return fc.all_reduce(t.contiguous(), "sum", dist.group.WORLD)
+
+
+def _negzero(t):
+    return torch.full((), -0.0, dtype=t.dtype, device=t.device)
+
+
+def r_xfer_kda(conv_pool, ssm_pool, slot, srct, dst, tpi):
+    """One KDA layer's state of `slot` from the source group (half 0) to the same TP rank of the destination group
+    (half 1). srct [tp] fp32: 1.0 at this rank's TP rank on a source rank, else 0; dst [1]: 1.0 on a destination rank;
+    tpi [1] int64: this rank's TP rank. Non-destination ranks write their own values back (no change)."""
+    n = srct.shape[0]
+    c = conv_pool[slot]  # [1, K - 1, 3 Hl d] bf16
+    s = ssm_pool[slot]  # [1, Hl, d, d] fp32
+    fc_ = _launch_allsum(torch.where(srct.view(n, 1, 1) > 0, c, _negzero(c)))  # [tp, ...]
+    fs = _launch_allsum(torch.where(srct.view(n, 1, 1, 1) > 0, s, _negzero(s)))
+    conv_pool[slot] = torch.where(dst.view(1, 1, 1) > 0, fc_.index_select(0, tpi), c)
+    ssm_pool[slot] = torch.where(dst.view(1, 1, 1, 1) > 0, fs.index_select(0, tpi), s)
+    return fs[0:1, 0, 0, 0:1]  # a tiny output to wait on (the region's pool writes complete with it)
+
+
+def r_xfer_dsa(lat, ik, ig, slot, zero, n_p, src, dst, P: int):
+    """One DSA layer's caches of `slot` at positions [0, P) (lat / ik / ig; replicated in the group) from the source
+    group's TP rank 0 (src [1] 1.0 there) to every rank of the destination group (dst [1]). zero [1] / n_p [1] int32:
+    0 and P (`dsa.cache_write`'s start / n_valid: rows [0, P) of the slot). Non-destination ranks write back their
+    own rows."""
+    from ..ops import dsa
+
+    out = None
+    for p in (lat, ik, ig):
+        v = dsa.read_ctx(p, slot, P)  # [1, P, d]
+        f = _launch_allsum(torch.where(src.view(1, 1, 1) > 0, v, _negzero(v)))
+        dsa.cache_write(p, slot, zero, n_p, torch.where(dst.view(1, 1, 1) > 0, f, v))
+        o = f[0, 0:1, 0:1].float()
+        out = o if out is None else out + o
+    return out  # a tiny output to wait on (the region's cache writes complete with it)
 
 
 def r_kda_copy(convs, ssms, convs_to, ssms_to, src, dst):
@@ -640,6 +675,9 @@ class PrefillItem:
     ids: list[int]  # chunk tokens (<= T)
     nxt: int = 0  # gpu-mtp plan 4 stage 3c: the prompt token after the chunk (0 unknown; the MTP fill's last row)
     base: int = 0  # AgentX stage 0: the request's arena offset (EngineConfig.arena_tokens; ignored without an arena)
+    # the cross-half wavefront (EngineConfig.prefill_xhalf): this half-1 item is the next chunk of the request whose
+    # previous chunk is the half-0 item of the same DP group in the same step; same slot
+    follow: bool = False
 
 
 @dataclass
@@ -668,9 +706,12 @@ class StepHandle:
 
 class Engine:
     halves, half, l64 = 1, 0, None  # the latency layout (decode_layout "l64"): prefill halves, this rank's, its decode
+    l64spec, mtp_pre = None, None  # the latency layout's speculative loop and MTP prompt fill (engine/l64_spec.py)
 
     def __init__(self, ecfg: EngineConfig, rank: int, world: int, device=None, log=print, model_dir=None,
-                 defer_pools: bool = False):
+                 defer_pools: bool = False, spec: dict | None = None):
+        """spec (the latency layout with MTP, `mtp_k`): the accept protocol {"mode": "real" | "synthetic", "al"}
+        (None: real acceptance)."""
         from ..ops import dsa, kda, moe
         from ...reference.config import TextConfig
         from ...reference.weights import Checkpoint
@@ -705,24 +746,17 @@ class Engine:
                                      decode_copies=ecfg.dp_decode)
             self.w[L] = C.to_device(w, self.dev)
             moe.decode_views(self.w[L]["ffn"])  # the 9 decode slots: views of the device's 10-slot stacks (no copy)
-        w_head = mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size)
-        self.w_head = C.to_device(w_head, self.dev)
-        # glm-8k1k-c1 plan 5: the solo form's world-sharded heads read quarter `group` of this rank's TP shard (a copy,
-        # +39.6 MB; `r_head_world`, `spec._mtp_pass`)
-        hw = bool(ecfg.mtp_k and ecfg.head_world_on)
-        self.w_head_q = C.to_device(mhc.head_quarter(w_head, self.group, self.dp), self.dev) if hw else None
-        del w_head
+        self.w_head = C.to_device(mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size), self.dev)
         self.wm, self.mpools = None, ()
-        if ecfg.mtp_k:  # gpu-mtp plan 4: the MTP layer (checkpoint layers.45) and its DSA caches (engine/spec.py)
+        if ecfg.dp_spec:  # gpu-mtp plan 4: the MTP layer (checkpoint layers.45) and its DSA caches (engine/spec.py)
             assert ecfg.mtp_k in (1, 3), ("MTP k: the KDA chain kernels serve k = 1 (pairs) and k = 3 (chains of 4)", ecfg.mtp_k)
             from . import spec
 
             spec.load(self, ck)
-        self.weight_bytes = (_tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
-                             + _tree_bytes(self.w_head_q))
+        self.weight_bytes = _tree_bytes(self.w) + _tree_bytes(self.w_head) + _tree_bytes(self.wm)
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
         if ecfg.decode_layout == "l64":
-            self._attach_l64(ck)
+            self._attach_l64(ck, spec)
         elif ecfg.decode_layout != "dp":
             raise ValueError(f"decode_layout {ecfg.decode_layout!r}: 'dp' or 'l64'")
         self.pool_bytes = None
@@ -740,7 +774,7 @@ class Engine:
         if self.pool_bytes is not None:
             return
         self._alloc_pools()
-        if self.ecfg.mtp_k:
+        if self.ecfg.dp_spec:
             from . import spec
 
             self.mpools = spec.alloc_pools(self)
@@ -748,6 +782,11 @@ class Engine:
                                                          list(self.mpools), self.sconv, self.sssm))
         if self.l64 is not None:
             self.pool_bytes += self.l64.alloc_pools()
+        if self.mtp_pre is not None:
+            from . import l64_spec
+
+            l64_spec.alloc_prefill_pools(self, self.mtp_pre)
+            self.pool_bytes += _tree_bytes(list(self.mtp_pre["pools"])) + _tree_bytes(self.mtp_pre["hb"])
 
     def _alloc_pools(self):
         from ..ops import dsa
@@ -943,11 +982,16 @@ class Engine:
     def _layers_mhc_in_attn(self, streams, meta, pend: deque):
         """Plan 27's prefill regions: per layer the attention region with the FFN block's mHC ends (the previous
         layer's hc_post at its head, this layer's hc_post_pre_norm at its tail), then the mHC-free FFN region; one
-        trailing hc_post region. Same ops in the same order as plan 3's split."""
+        trailing hc_post region. Same ops in the same order as plan 3's split.
+        meta["xhalf"] (the cross-half wavefront): the per-layer transfer of the paired slot's state, after the
+        attention region on the source half (0), before it on the destination half (1)."""
         e, eps = self.ecfg, self.cfg.rms_norm_eps
+        xh = meta.get("xhalf")
         prev = None  # (y fp32, s2, cf2) of the previous layer's FFN block
         for L in self.layers:
             w = self.w[L]
+            if xh is not None and not xh["lead"]:
+                self._xfer_layer(L, xh, pend)
             if self.cfg.is_dsa(L):
                 dsa_args = (w, self.lat[L], self.ik[L], self.ig[L], self.pk[L], meta["slots"], meta["start"],
                             meta["n_valid"], meta["B"], meta["T"], meta["C"], e.mix_dtype, eps, meta.get("own_rows"),
@@ -963,6 +1007,8 @@ class Engine:
                 else:
                     s2, hn, cf2 = self._compiled("kda_prefill_attn_mhc2", r_attn_kda_prefill_mhc2)(*prev, *kda_args)
             self._throttle(pend, hn)
+            if xh is not None and xh["lead"]:
+                self._xfer_layer(L, xh, pend)
             y = self._compiled("ffn_core", r_ffn_core)(hn, w, e.ffn_impl, PREFILL_OWNER_ROUTING,
                                                        _keep(meta, "keep_own", w),
                                                        "bf16" if "gate" in w["ffn"] else "fp32")
@@ -972,22 +1018,79 @@ class Engine:
         self._throttle(pend, streams)
         return streams
 
+    def _xhalf_flags(self, pg: int) -> dict:
+        """The cross-half wavefront: this rank's transfer flags for a pair on DP group pg (source = half 0's group
+        pg, destination = half 1's group pg), uploaded once per pg."""
+        key = ("xhalf", pg)
+        cur = self._stage.get(key)
+        if cur is None:
+            ing = self.group == pg
+            srct = torch.zeros(self.tp)
+            if ing and self.half == 0:
+                srct[self.tp_rank] = 1.0
+            f = dict(srct=srct, src=torch.tensor([1.0 if ing and self.half == 0 and self.tp_rank == 0 else 0.0]),
+                     dst=torch.tensor([1.0 if ing and self.half == 1 else 0.0]),
+                     tpi=torch.tensor([self.tp_rank], dtype=torch.int64))
+            cur = self._stage[key] = (None, {k: v.to(self.dev) for k, v in f.items()})
+        return cur[1]
+
+    def _xfer_layer(self, L: int, xh: dict, pend: deque) -> None:
+        """The cross-half wavefront: layer L's transfer region (every rank of the launch)."""
+        f = xh["flags"]
+        if self.cfg.is_dsa(L):
+            out = self._compiled("xfer_dsa", r_xfer_dsa)(self.lat[L], self.ik[L], self.ig[L], xh["slot"], xh["zero"],
+                                                         xh["n_p"], f["src"], f["dst"], xh["P"])
+        else:
+            out = self._compiled("xfer_kda", r_xfer_kda)(self.conv[L], self.ssm[L], xh["slot"], f["srct"], f["dst"],
+                                                         f["tpi"])
+        xh["outs"].append(out)
+        self._throttle(pend, out)
+
+    def _xfer_mtp(self, xh: dict, pend: deque) -> None:
+        """The cross-half wavefront with the latency layout's MTP: the MTP layer's caches of the paired slot at
+        [0, P) (chunk 1's `l64_spec.r_mtp_fill` rows) from half 0 to half 1, after half 0's fill and before half 1's
+        (which recomputes the pooled keys over [:C])."""
+        f = xh["flags"]
+        lat, ik, ig, _ = self.mtp_pre["pools"]
+        out = self._compiled("xfer_dsa", r_xfer_dsa)(lat, ik, ig, xh["slot"], xh["zero"], xh["n_p"], f["src"],
+                                                     f["dst"], xh["P"])
+        xh["outs"].append(out)
+        self._throttle(pend, out)
+
+    def _xhalf_pair(self, items) -> tuple | None:
+        """The cross-half wavefront: (DP group pg, P = the chunk-1 length, slot) when `items` (the whole launch's
+        list) holds a pair (a follow item at scheduler group 2 pg + 1 continuing the half-0 item at 2 pg), else None.
+        At most one pair per step; chunk 1 starts at 0 and fills the step's chunk rows; two prefill halves running
+        the split prefill regions with the FFN block's mHC in the attention region (the transfers sit between a
+        layer's attention and FFN regions)."""
+        fol = [v for v, it in enumerate(items) if it is not None and getattr(it, "follow", False)]
+        if not fol:
+            return None
+        if self.halves != 2 or len(fol) != 1 or fol[0] % 2 != 1 or not (PREFILL_SPLIT and PREFILL_MHC_IN_ATTN):
+            raise ValueError(f"cross-half wavefront: one follow item on a half-1 group per step, got groups {fol} "
+                             f"(halves {self.halves})")
+        v = fol[0]
+        a, b = items[v - 1], items[v]
+        if a is None or a.slot != b.slot or a.start != 0 or b.start != len(a.ids) or \
+                len(a.ids) != self.ecfg.prefill_shape([(0, len(a.ids))])[0]:
+            raise ValueError(f"cross-half wavefront: the follow item at group {v} does not continue group {v - 1}'s "
+                             "full first chunk")
+        return v // 2, len(a.ids), a.slot
+
     def _launch_head(self, streams, rows, pend: deque):
         vals, ids = self._compiled("head", r_head)(streams, self.w_head, rows)
         self._throttle(pend, vals)
         return self._compiled("combine", r_combine)(vals, ids)  # [world * n]: every rank's copy of its group's ids
 
-    def _launch_head_world(self, streams, pend: deque):
-        """glm-8k1k-c1 plan 5: `_launch_head` over every row of the bucket in the world-sharded form (the solo verify,
-        `EngineConfig.head_world_on`): the same [world * B] ids, bit for bit. Kept two regions as `_launch_head`."""
-        packed = self._compiled("head_hw", r_head_world)(streams, self.w_head_q)
-        self._throttle(pend, packed)
-        return self._compiled("combine_hw", r_combine_world)(packed, self.dp, self.tp)
-
     def collect(self, h: StepHandle) -> list:
         """Read a launched step's ids back. Prefill: per group the greedy token after its chunk (None = idle group);
-        decode: per group the greedy next token of each of its rows."""
+        decode: per group the greedy next token of each of its rows (the latency layout's speculative iteration: ONE
+        list, its committed tokens, for its row)."""
         if self.l64 is not None:
+            if h.kind == "decode" and isinstance(h.keep, tuple) and h.keep[0] == "l64spec":
+                toks = list(h.keep[1])  # host values, equal on every rank
+                h.keep = None
+                return [[toks] if n else [] for n in h.groups]
             if h.kind == "decode":
                 toks = h.out.cpu().tolist()  # every rank holds the same ids (the latency head's combine), group order
                 h.keep = None
@@ -1017,13 +1120,25 @@ class Engine:
         assert len(items) == self.dp * H, (len(items), self.dp, H)
         e = self.ecfg
         T, Cb = e.prefill_shape([(it.start, len(it.ids)) for it in items if it])
+        shape = ("prefill", T, Cb)  # the step's shape (the scheduler's); a cross-half pair runs each half at its own
+        pair = self._xhalf_pair(items)  # (DP group, chunk-1 length, slot) of a cross-half wavefront pair, or None
         groups = [it is not None for it in items]
         if self.l64 is not None:  # the latency layout re-takes these slots' state before decoding them
-            self._l64_dirty.update((v, it.slot) for v, it in enumerate(items) if it is not None)
+            src = self.__dict__.setdefault("_l64_src", {})
+            for v, it in enumerate(items):
+                if it is None:
+                    continue
+                if getattr(it, "follow", False):  # the request (group v - 1) now holds its state on half 1 (group v)
+                    src[(v - 1, it.slot)] = v
+                else:
+                    self._l64_dirty.add((v, it.slot))
+                    src.pop((v, it.slot), None)
         if H > 1:
             items = items[self.half::H]  # this half's groups, in group order
             if not any(it is not None for it in items):
-                return StepHandle("prefill", None, 1, None, ("prefill", T, Cb), groups, None)
+                return StepHandle("prefill", None, 1, None, shape, groups, None)
+            if pair is not None:  # a cross-half pair: each half at its own chunk's shape (the sequential steps')
+                T, Cb = e.prefill_shape([(it.start, len(it.ids)) for it in items if it])
         mine = items[self.group]
         if mine is None:
             mine_ids, slot, start, n, base = [0] * T, 0, 0, 0, 0
@@ -1038,31 +1153,47 @@ class Engine:
             meta["base"] = self._i32([self.abase(base)])
         meta.update(self._prefill_keep(T, [len(it.ids) if it else 0 for it in items]))
         meta["own_rows"] = self._own_rows(T, Cb)
+        xh = None
+        if pair is not None:
+            pg, P, pslot = pair
+            xh = meta["xhalf"] = dict(lead=self.half == 0, flags=self._xhalf_flags(pg), slot=self._i32([pslot]),
+                                      zero=self._i32([0]), n_p=self._i32([P]), P=P, outs=[])
         rows = self._i32([max(n - 1, 0)])
         pend = _Pend()
         pend.lag = PREFILL_LAG
         streams = self._compiled("embed", r_embed)(ids, self.w_head, self.cfg.hc_mult)
         self._throttle(pend, streams)
         streams = self._layers(streams, "prefill", meta, pend)
-        if self.ecfg.mtp_k:  # gpu-mtp plan 4 stage 3c: the MTP layer's caches over the chunk (engine/spec.py)
+        if self.ecfg.dp_spec:  # gpu-mtp plan 4 stage 3c: the MTP layer's caches over the chunk (engine/spec.py)
             from . import spec
 
             spec.mtp_fill(self, streams, mine, T, Cb, meta, pend)
+        if self.mtp_pre is not None:  # the latency layout's MTP layer caches over the chunk (engine/l64_spec.py)
+            from . import l64_spec
+
+            if xh is not None and not xh["lead"]:
+                self._xfer_mtp(xh, pend)
+            l64_spec.mtp_fill(self, streams, mine, T, Cb, meta, pend)
+            if xh is not None and xh["lead"]:
+                self._xfer_mtp(xh, pend)
         out = self._launch_head(streams, rows, pend)
-        return StepHandle("prefill", out, 1, (ids, meta, rows, pend), ("prefill", T, Cb), groups, streams)
+        return StepHandle("prefill", out, 1, (ids, meta, rows, pend), shape, groups, streams)
 
     # ------------------------------------------------------------------ the latency layout (decode_layout "l64")
-    def _attach_l64(self, ck) -> None:
+    def _attach_l64(self, ck, spec: dict | None = None) -> None:
         """The 64-rank latency decode over every rank of the launch (engine/l64.py): this engine is prefill half
         `half` of `halves` (`world` ranks each); every rank of the launch builds its latency shard (the mHC weights
-        shared with this engine's). Its pools come with `alloc_pools`."""
+        shared with this engine's). Its pools come with `alloc_pools`. With `mtp_k` (1 row): the speculative loop
+        (engine/l64_spec.py) and this half's share of the MTP layer for the prompt fill."""
         import torch.distributed as dist
 
         from .l64 import L64Decode
 
         e = self.ecfg
-        assert e.mtp_k == 0 and not e.arena_tokens and not e.kda_snaps, "the latency layout serves plain decode"
+        assert not e.arena_tokens and not e.kda_snaps, "the latency layout serves the per-slot caches"
         assert len(e.decode_buckets) == 1, ("the latency layout's one row bucket", e.decode_buckets)
+        assert e.mtp_k in (0, 3) and (not e.mtp_k or e.l64_rows == 1), \
+            ("the latency layout's MTP: k = 3, one request", e.mtp_k, e.l64_rows)
         self.grank = dist.get_rank()
         self.halves = dist.get_world_size() // self.world  # the launch's prefill halves
         assert self.halves == e.halves and self.halves * self.world == dist.get_world_size(), \
@@ -1070,9 +1201,18 @@ class Engine:
         self.half = self.grank // self.world
         self.l64 = L64Decode(self.grank, dist.get_world_size(), slots=self._l64_slots(), cmax=e.cmax,
                              layers=self.layers, log=self.log, buckets=tuple(e.context_buckets),
-                             hc={L: self.w[L]["hc"] for L in self.layers}, ck=ck)
+                             hc={L: self.w[L]["hc"] for L in self.layers}, ck=ck, mtp_k=e.mtp_k)
         self.weight_bytes += sum(v for k, v in self.l64.bytes.items() if k != "pools")
         self._l64_dirty: set = set()  # (group, slot) prefilled since its last handoff to the latency layout
+        self._l64_src: dict = {}  # (group, slot) -> the scheduler group whose half holds its state (cross-half pair)
+        self._spec_new: set = set()  # latency slots handed off since their last speculative iteration
+        if e.mtp_k:
+            from . import l64_spec
+
+            sp = spec or {}
+            self.l64spec = l64_spec.SpecDriver(self.l64, accept=sp.get("mode", "real"), al=sp.get("al"))
+            self.mtp_pre = l64_spec.load_prefill(self, ck)
+            self.weight_bytes += _tree_bytes(self.mtp_pre["w"])
         self.log(f"latency decode attached: device bytes {self.l64.bytes}; engine weights {self.weight_bytes / 1e9:.2f} GB")
 
     def _collect_prefill_split(self, h: StepHandle) -> list:
@@ -1132,8 +1272,16 @@ class Engine:
                 self._l64_dirty.discard((g, row.slot))
                 pools = {L: (self.lat[L], self.ik[L], self.ig[L], self.pk[L]) if self.cfg.is_dsa(L)
                          else (self.conv[L], self.ssm[L]) for L in self.layers}
-                half, pg = g % self.halves, g // self.halves  # the prefill half and its DP group holding the state
+                sv = self.__dict__.get("_l64_src", {}).get((g, row.slot), g)  # (a cross-half pair: half 1)
+                half, pg = sv % self.halves, sv // self.halves  # the prefill half and its DP group holding the state
                 self.l64.handoff(pools, half * self.world, pg, row.slot, self.l64_slot(g, row.slot), pend)
+                if self.mtp_pre is not None:  # the MTP layer's prompt caches and h_{L-2}
+                    self.l64.handoff_mtp(self.mtp_pre["pools"], self.mtp_pre["hb"], half * self.world, pg, row.slot,
+                                         self.l64_slot(g, row.slot), pend)
+                if self.l64spec is not None:
+                    self._spec_new.add(self.l64_slot(g, row.slot))
+        if self.l64spec is not None:  # one speculative iteration of the row's request
+            return self._l64_spec_launch(batches, rows, B, Cb, pend)
         lrows = [(self.l64_slot(g, r.slot), r.pos) for g, r in rows]
         keep: list = []
         fb = None
@@ -1152,6 +1300,23 @@ class Engine:
         out_ids, ids = self.l64.launch_rows(ids, lrows, pend, keep=keep, fb=fb)
         return StepHandle("decode", out_ids, R, ("l64", ids, pend, keep, fb), ("decode", B, Cb),
                           [len(b) for b in batches], self.l64.last_streams)
+
+    def _l64_spec_launch(self, batches, rows, B: int, Cb: int, pend: deque) -> StepHandle:
+        """One speculative iteration of the row's request (`l64_spec.SpecDriver.step`: the next iteration launched,
+        this one's committed tokens read back). A request starts its speculative state at its first decode step after
+        the handoff (KDA slot j 0, the handed-off MTP caches); scratch slot 0 (warm-up, self-tests) restarts with zeroed
+        MTP caches every step and runs the same launches. -> a handle whose `collect` returns the committed ids as ONE
+        list for the row (the scheduler emits them in order)."""
+        assert len(rows) == 1, len(rows)
+        g, row = rows[0]
+        ls = self.l64_slot(g, row.slot)
+        p = row.pos + 1
+        if ls in self._spec_new or ls == 0:
+            self._spec_new.discard(ls)
+            self.l64spec.start(ls, p, pend, reset_mtp=ls == 0)
+        toks = self.l64spec.step(ls, p, int(row.token), pend)
+        return StepHandle("decode", None, 1, ("l64spec", toks), ("decode", B, Cb), [len(b) for b in batches],
+                          self.l64.last_streams)
 
     def decode_meta(self, rows, B: int, Cb: int) -> dict:
         """A plain decode step's region inputs for this group's rows (padded to B: slot 0, position 0, n_valid 0; with

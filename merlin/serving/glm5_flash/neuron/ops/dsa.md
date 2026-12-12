@@ -1303,8 +1303,8 @@ torch-side interleave of two [P, 8] halves would remove that.
 
 ## Row-position-independent decode attention for the latency layout (`dsa_decode_tkg_iso`)
 
-The decode attention of the 64-rank latency layout (`decode_layout="l64"`) at R > 1 rows: C2 / C4 and the C1 MTP
-verify. The engine passes `dsa_forward(..., decode_kernel=dsa.decode_iso_kernel())` (wired in a later PR); every
+The decode attention of the 64-rank latency layout (`decode_layout="l64"`) at R > 1 rows: the C1 MTP verify
+and a multi-row decode. The engine passes `dsa_forward(..., decode_kernel=dsa.decode_iso_kernel())` (wired in a later PR); every
 other caller keeps the production kernel. Ported from glm5-trn2 00974375 (`ops/dsa_decode_iso.py`, bca2d1d9).
 
 **Why.** Row b's open-pool tail tokens sit on partitions 4 b'..4 b' + 3 of its program (b' = its program-local index).

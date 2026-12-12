@@ -294,7 +294,7 @@ device-free on the final tree (hc_pre_norm_pf2 in production): both compile, 0 k
 
 ## Latency layout (l64) boundary kernels (`mhc_l64_nki.py`)
 
-Decode mHC kernels of the 64-rank latency layout (`decode_layout="l64"`, profiles C1 / C2 / C4; wired in a later PR).
+Decode mHC kernels of the 64-rank latency layout (`decode_layout="l64"`, profile C1; wired in a later PR).
 Ported from the glm-8k1k-c1 / glm-8k1k-c1-mtp campaigns (glm5-trn2 00974375) with only the served variants.
 
 **Design.** One mHC launch per site; the cross-rank sum of each attention / FFN partial runs inside the mHC kernel that

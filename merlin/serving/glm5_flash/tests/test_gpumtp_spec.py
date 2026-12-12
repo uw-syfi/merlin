@@ -88,15 +88,16 @@ def test_syn_accept_diffusion():
 AL = {1: 1.86, 3: 3.0}
 # (profile, k): the served k = 1 profiles, C32 at k = 3 (c32r1 plan 2: 4 requests x 4 rows in the 16-row
 # bucket), C16 / C8 at k = 3 (c16-mtp-r1 / c8-mtp-r1 plan 2: 2 / 1 requests x 4 rows in the 8-row bucket) and
-# c8-mtp plan 1's wide k = 3 ladder on R1 (spec_rows 8 .. 64); C1 at k = 3 (glm-8k1k-c1 plan 2: one request per
-# group, the 8-row bucket's solo form)
-PK = [("R1", 1), ("C64", 1), ("C32", 1), ("C32", 3), ("C16", 3), ("C8", 3), ("R1", 3), ("C1", 3)]
+# c8-mtp plan 1's wide k = 3 ladder on R1 (spec_rows 8 .. 64); C1 on two 32-rank replicas at k = 3 ("C1dp", its profile
+# before glm-8k1k-c1 plan 4 moved it to the latency layout; plan 2: one request per group, the 8-row bucket's solo form)
+PK = [("R1", 1), ("C64", 1), ("C32", 1), ("C32", 3), ("C16", 3), ("C8", 3), ("R1", 3), ("C1dp", 3)]
+PROFILES = {**S.PROFILES, "C1dp": S.Profile("C1dp", 1, (8,), 1, spec_rows=(8,), mtp_k=3, spec_solo=True)}
 
 
 def _engine(mode, profile="R1", k=1):
     """c64-mtp plan 1: `profile` picks the spec buckets / row cap (R1: 16 requests = 32 rows per group; C64: 8 = 16);
     c8-mtp plan 1: k drafts (R1 at k 3: spec_rows 8 .. 64)."""
-    prof = S.PROFILES[profile]
+    prof = PROFILES[profile]
     e = S.engine_config(world=32, tp=8, prof=prof)
     rows = (8, 16, 32, 64) if (k > 1 and profile == "R1") else e.spec_rows
     e = type(e)(**{**e.__dict__, "mtp_k": k, "spec_rows": rows})

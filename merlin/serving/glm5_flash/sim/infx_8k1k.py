@@ -650,8 +650,15 @@ PRESETS["c1_dp32_k3_solo_hw"] = replace(
     prefill_ms=_pf(_PF8, C1_HW_PREFILL_MS),
     iter_ms=PRESETS["c1_dp32_k3"].iter_ms + _rows("spec", 3, "8s", C1_HW_ITER_MS))
 
-# The latency layout's profile at this base (PR #120 settings.PROFILES["C1"]): one 64-rank replica, 4096-token chunks
-L64_C1 = {"replicas": 1, "world": 64, "slots": 3, "mtp_k": 0, "chunk": 4096}
+# The C1 configurations the runs served, as overrides of settings.PROFILES["C1"] (since glm-8k1k-c1 plan 4 the latency
+# layout with MTP k = 3, which the sim does not price: sim_runner prices a latency-layout decode as the "dp" plain
+# step). DP_C1: C1 on two 32-rank replicas (glm-8k1k-c1 plans 1 + 2 + 5: k = 3 in the 8-row bucket's solo form).
+# L64_C1: the latency layout without MTP (campaign j49 / j44, glm-8k1k-c1-mtp j2), scheduled as one 64-rank "dp"
+# replica, 4096-token chunks; its plain decode is priced from the c1_l64 rows.
+DP_C1 = {"replicas": 2, "world": 32, "slots": 17, "chunk": 8192, "decode_layout": "dp", "decode_buckets": "8",
+         "spec_rows": "8", "spec_solo": True, "mtp_k": 3}
+L64_C1 = {"replicas": 1, "world": 64, "slots": 3, "mtp_k": 0, "chunk": 4096, "decode_layout": "dp",
+          "decode_buckets": "8"}
 
 # Measured runs (campaign store ~/glm5-trn2, InferenceX 8k1k, seed 0): the calibration runs of each preset, held-out
 # runs of the same configuration, and cross runs (another concurrency, priced with the dead-row credit). Components
@@ -662,7 +669,7 @@ _R = ("task", "job", "commit", "profile", "overrides", "mtp_k", "preset", "role"
       "iter_ms", "iterations", "prefill_steps", "prefill_ms", "al")
 _B8 = {"spec_rows": "8"}
 _B8K3 = {"spec_rows": "8", "mtp_k": 3}
-_B16K1 = {"spec_rows": "16", "mtp_k": 1, "spec_solo": False}  # C1 before glm-8k1k-c1 plans 1 / 2
+_B16K1 = {**DP_C1, "spec_rows": "16", "mtp_k": 1, "spec_solo": False}  # C1 before glm-8k1k-c1 plans 1 / 2
 MEASURED: dict[str, dict[str, Any]] = {f"{r[0]}/{r[1]}": dict(zip(_R, r)) for r in (
     ("glm-8k1k-c64-mtp-r1", "j2", "615848aa", "C64", None, 1, "c64_k1", "calibration",
      1056.37, 314.61, 640, 21.09, 11711, 38.70, 13055, 192, 1270.95, 1.858),
@@ -686,11 +693,11 @@ MEASURED: dict[str, dict[str, Any]] = {f"{r[0]}/{r[1]}": dict(zip(_R, r)) for r 
      50.28, 103.52, 10, 9.68, 1354, 9.71, 11117, 24, 640.8, None),
     ("glm-8k1k-c1", "j44", "123afd35", "C1", L64_C1, 0, "c1_l64", "held-out",
      48.23, 107.91, 10, 10.15, 1356, 10.18, 11117, 24, 640.7, None),
-    ("glm-8k1k-c1", "j2", "ab21b775", "C1", {"mtp_k": 0, "chunk": 4096}, 0, "c1_dp32_j2", "calibration",
+    ("glm-8k1k-c1", "j2", "ab21b775", "C1", {**DP_C1, "mtp_k": 0, "chunk": 4096}, 0, "c1_dp32_j2", "calibration",
      21.79, 238.90, 10, 24.26, 1348, 24.27, 11117, 24, 640.9, None),
     ("glm-8k1k-c1", "j15", "96e5dd0", "C1", _B16K1, 1, "c1_dp32_k1", "calibration",
      32.08, 162.26, 10, 16.27, 1092, 30.28, 5988, 12, 1007.2, 1.858),
-    ("glm-8k1k-c1", "j30", "eb898f7", "C1", None, 3, "c1_dp32_k3_solo_hw", "calibration",
+    ("glm-8k1k-c1", "j30", "eb898f7", "C1", DP_C1, 3, "c1_dp32_k3_solo_hw", "calibration",
      54.73, 95.09, 10, 9.09, 1090, 27.23, 3720, 12, 1006.1, 2.993),
     ("glm-8k1k-c32-mtp-r1", "j2", "d4bf8fdb", "C32", _B8, 1, "c32_k1_b8", "calibration",
      748.95, 220.99, 320, 16.82, 6337, 31.07, 12944, 96, 1252.1, 1.858),
@@ -733,8 +740,9 @@ def reproduce(run: str) -> dict[str, Any]:
 # - C1 on 32 ranks (plans 1 + 2 + 5, c1_dp32_k3_solo_hw): fitted to j30, the configuration's one run; a rerun with
 #   its iteration 0.7 ms longer (the largest check-to-run offset seen on this layout, see C1_HW_ITER_MS) is -2.5%;
 # - C16: merlin's k=3 B8 warm pairs against the campaign's, up to +0.7 ms an iteration.
-# `glm-8k1k-c1` is main's C1, the two 32-rank replicas. `glm-8k1k-c1@l64` is the latency layout (the l64 C1 band
-# above), if its stack lands.
+# `glm-8k1k-c1` is C1 on the two 32-rank replicas (DP_C1), main's C1 before glm-8k1k-c1 plan 4. `glm-8k1k-c1@l64` is
+# the latency layout without MTP (the l64 C1 band above). The C1 served since plan 4 (the latency layout with MTP k = 3
+# and the cross-half prefill; glm-8k1k-c1 j29) has no expectation: the sim does not price the latency layout's MTP.
 EXPECTATIONS: dict[str, dict[str, Any]] = {
     "glm-8k1k-c128": {"profile": "C128", "overrides": None, "mtp_k": 1, "preset": "c128_k1_channel",
                       "band": (-0.03, 0.02),
@@ -747,7 +755,7 @@ EXPECTATIONS: dict[str, dict[str, Any]] = {
                     "basis": "c8-mtp-r1 j5 (PR #115 config); cross-check C16 k=3 from the same table"},
     "glm-8k1k-c16": {"profile": "C16", "overrides": None, "mtp_k": 3, "preset": "c16_k3", "band": (-0.03, 0.02),
                      "basis": "c16-mtp-r1 j4 (5eb50b7b; main's C16 configuration and switches); c8_k3 prices it -1.7%"},
-    "glm-8k1k-c1": {"profile": "C1", "overrides": None, "mtp_k": 3, "preset": "c1_dp32_k3_solo_hw",
+    "glm-8k1k-c1": {"profile": "C1", "overrides": DP_C1, "mtp_k": 3, "preset": "c1_dp32_k3_solo_hw",
                     "band": (-0.03, 0.02),
                     "basis": "merlin glm-8k1k-c1 j30 (eb898f7: plans 1 + 2 + 5 at 455015c), replayed at -0.1%"},
     "glm-8k1k-c1@l64": {"profile": "C1", "overrides": L64_C1, "mtp_k": 0, "preset": "c1_l64", "band": (-0.06, 0.02),

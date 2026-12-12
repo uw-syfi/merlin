@@ -504,6 +504,11 @@ class Service:
             "chips": (self.prof.replicas * self.world) // S.CORES_PER_CHIP,
             "max_context": S.max_context(self.prof), "bench_concurrency": bench, "bench_concurrency_basis": basis,
             **({"mtp_draft_tokens": S.MTP_K, "mtp_al": S.mtp_al(), "mtp_accept": S.MTP_ACCEPT,
+                "mtp": "MTP k = mtp_draft_tokens on the latency layout (neuron/engine/l64_spec.py): per iteration "
+                       "one verify launch of the request's k + 1 rows, then on-device acceptance and the next k "
+                       "drafts; temperature 0 only", "mtp_verify_rows": S.MTP_K + 1}
+               if S.MTP_K and e.decode_layout == "l64" else
+               {"mtp_draft_tokens": S.MTP_K, "mtp_al": S.mtp_al(), "mtp_accept": S.MTP_ACCEPT,
                 "mtp": "gpu-mtp plan 4 / c8-mtp plan 1: MTP k = mtp_draft_tokens with the checkpoint's MTP layer "
                        "(layers.45: eh_proj, enorm / hnorm, its DSA attention on its own caches, its MoE (layer 44's "
                        "placement tables), shared_head.norm; the main embedding and lm_head; hidden = the main model's "
@@ -519,6 +524,10 @@ class Service:
             "tp": e.tp, "dp": e.dp, "ep": e.world, "prefill_buckets": list(e.prefill_buckets),
             "decode_buckets": list(e.decode_buckets), "context_buckets": list(e.context_buckets), "slots": e.slots,
             "cmax": e.cmax, "chunk": S.chunk(self.prof), "arena_tokens": e.arena_tokens,
+            **({"decode_layout": "l64: prefill on two 32-rank halves (the layout above), decode on all 64 ranks "
+                                 "(neuron/engine/l64.py)", "decode_tp": 32, "decode_ep": "64 expert slices",
+                "decode_rows": e.l64_rows, "prefill_xhalf": e.prefill_xhalf}
+               if e.decode_layout == "l64" else {}),
             **({"arena_cp": e.arena_cp, "arena_logical_tokens": e.arena_tokens * e.arena_cp,
                 "arena_layout": "AgentX stage 3a: the DSA latent / pooled-key arena striped over the TP group (logical "
                                 "2048-token page p on TP rank p % arena_cp), exact sharded top-2048 indexer (local "
@@ -864,7 +873,8 @@ def _replica_state(r: Replica) -> dict:
             "running", "queued", "row_cap", "steps_pipelined", "zombie_rows",  # plan 4 (i15): the last two
             "spec_iterations", "spec_verify_steps", "spec_committed_tokens", "spec_drafted_tokens",  # gpu-mtp plan 4
             "prefill_rows_real", "prefill_rows_shape", "tail_steps", "held_iters",  # glm-agentx-c22 plan 5
-            "defer_steps", "defer_cap_hits")  # glm-agentx-c1-p90 plan 3 (decode priority)
+            "defer_steps", "defer_cap_hits",  # glm-agentx-c1-p90 plan 3 (decode priority)
+            "xhalf_steps")  # the latency layout's cross-half wavefront prefill steps
     out = {k: s.get(k, 0) for k in keys}
     out["prefill_steps_by_groups"] = list(s.get("prefill_steps_by_groups") or [])  # plan 5 (index = groups - 1)
     out["spec_accept_hist"] = list(s.get("spec_accept_hist") or [])

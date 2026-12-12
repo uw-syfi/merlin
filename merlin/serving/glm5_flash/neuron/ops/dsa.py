@@ -211,6 +211,14 @@ def project(x2, w, idx_rows=None):
     return q, latent, q_idx, ik, ig, wts
 
 
+def project_kv(x2, w):
+    """The cached projections of `project` alone (the latency layout's MTP prompt fill): x2 [N, 4096] bf16 -> latent
+    [N, 512], ik [N, 128], ig [N, 128] (bf16), the same expressions as `project`'s."""
+    latent = _rms(lin(x2, w["kv_a"]), w["kv_a_norm"])
+    kg = F.linear(x2, w["idx_kg"])
+    return latent, _layer_norm(kg[:, :IDX_DIM], w["idx_kn_w"], w["idx_kn_b"]), kg[:, IDX_DIM:]
+
+
 def cache_write(cache, slots, start, n_valid, vals):
     """cache [S, Cmax, D] (in place), slots/start/n_valid [B] int32, vals [B, T, D].
 
