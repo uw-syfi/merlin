@@ -79,6 +79,41 @@ def test_seed_admit_tuples_and_generate_counts(tmp_path):
     asyncio.run(run())
 
 
+class Writer:
+    def __init__(self):
+        self.data = bytearray()
+
+    def write(self, b):
+        self.data += b
+
+    async def drain(self):
+        pass
+
+
+def test_agentx_generate_without_replica_is_routed(tmp_path):
+    """The AgentX contract's /generate body has no replica (the evaluator's gen_spec): the frontend routes it to the
+    least-loaded replica and streams the NDJSON events back."""
+    async def run():
+        fe = frontend(tmp_path, "AGENTX_2CHIP")
+        fe.ready = True
+        stream(fe, replica=0)  # replica 0 busy -> the request goes to replica 1
+        body = json.dumps(dict(request_id="probe-prefix", token_ids=[1, 2, 3], max_new_tokens=2, ignore_eos=True,
+                               eos_token_ids=[248046, 248044])).encode()
+        w = Writer()
+        task = asyncio.ensure_future(fe._generate(asyncio.StreamReader(), w, body, 0.0))
+        while not fe.inboxes[1]:
+            await asyncio.sleep(0)
+        rec = json.loads(fe.inboxes[1][0])
+        assert rec["request_id"] == "probe-prefix" and not fe.inboxes[0] and fe.counts["rejected"] == 0
+        fe.on_leader(1, "tokens", [(rec["rid"], [7, 8], "length")], 1.0)
+        await task
+        lines = [json.loads(x) for x in bytes(w.data).replace(b"\r", b"").split(b"\n") if x.startswith(b"{")]
+        assert lines[0] == dict(request_id="probe-prefix", token_ids=[7, 8], done=False)
+        assert lines[-1] == dict(request_id="probe-prefix", token_ids=[], done=True, finish_reason="length")
+
+    asyncio.run(run())
+
+
 def test_chat_placement_sticky_then_prefix_hint_then_least_loaded(tmp_path):
     async def run():
         fe = frontend(tmp_path)

@@ -64,7 +64,7 @@ class GenerateRequest:
     max_new_tokens: int
     ignore_eos: bool
     eos_token_ids: list
-    replica: int
+    replica: int | None  # None: the frontend picks the replica (AgentX profiles)
 
 
 def _token_list(name, value, nonempty):
@@ -84,13 +84,15 @@ FIELDS = ("request_id", "token_ids", "max_new_tokens", "ignore_eos", "eos_token_
 
 
 def validate_generate(body, profile: Profile, replicas: int = 2) -> GenerateRequest:
-    """POST /generate body -> GenerateRequest, or InvalidRequest(400/422)."""
+    """POST /generate body -> GenerateRequest, or InvalidRequest(400/422). `replica` is required by the seed
+    contract; under the AgentX contract (CONTRACT-agentx.md) the body has no replica and the service routes the
+    request itself, so for AgentX profiles it is optional (validated when present, else None)."""
     if type(body) is not dict:
         raise InvalidRequest(422, "body must be a JSON object")
     unknown = sorted(set(body) - set(FIELDS))
     if unknown:
         raise InvalidRequest(422, f"unknown fields {unknown}")
-    for name in ("request_id", "token_ids", "max_new_tokens", "replica"):
+    for name in ("request_id", "token_ids", "max_new_tokens") + (() if profile.agentx else ("replica",)):
         if name not in body:
             raise InvalidRequest(422, f"missing field {name!r}")
     request_id = body["request_id"]
@@ -105,8 +107,8 @@ def validate_generate(body, profile: Profile, replicas: int = 2) -> GenerateRequ
         raise InvalidRequest(422, "ignore_eos must be a boolean")
     eos = body.get("eos_token_ids", list(NATURAL_EOS))
     eos = _token_list("eos_token_ids", eos, nonempty=False)
-    replica = body["replica"]
-    if not _is_int(replica) or not 0 <= replica < replicas:
+    replica = body.get("replica")
+    if "replica" in body and (not _is_int(replica) or not 0 <= replica < replicas):
         raise InvalidRequest(422, f"replica must be an integer in [0, {replicas})")
     error = profile.context_error(len(token_ids), max_new)
     if error:

@@ -376,10 +376,11 @@ class Frontend:
             return await self._json(writer, 503, {"error": "service not ready"})
         if req.request_id in self.inflight:
             return await self._json(writer, 409, {"error": "request_id already in flight"})
-        st = self._new_stream("generate", req.request_id, req.replica, len(req.token_ids), req.max_new_tokens,
+        k = self._least_loaded() if req.replica is None else req.replica
+        st = self._new_stream("generate", req.request_id, k, len(req.token_ids), req.max_new_tokens,
                               req.ignore_eos, t_receive)
         self.inflight.add(req.request_id)
-        self.inboxes[req.replica].put(new_record(st.rid, req))  # non-blocking: the queue's feeder thread does IPC
+        self.inboxes[k].put(new_record(st.rid, req))  # non-blocking: the queue's feeder thread does IPC
 
         def render(kind, value) -> bytes:  # one JSON line per engine forward, then the done line
             return token_event(st.request_id, value) if kind == "tokens" else done_event(st.request_id, value)
@@ -470,6 +471,10 @@ class Frontend:
                 self.placement["prefix_hint"] += 1
                 return k
         self.placement["least_loaded"] += 1
+        return self._least_loaded()
+
+    def _least_loaded(self) -> int:
+        """The replica with the fewest open streams (lowest index on ties)."""
         load = [0] * len(self.inboxes)
         for st in self.streams.values():
             load[st.replica] += 1

@@ -47,6 +47,22 @@ def test_invalid_requests_rejected_with_400_or_422(body):
     assert e.value.status in (400, 422)
 
 
+def test_agentx_generate_body_has_no_replica():
+    """CONTRACT-agentx.md: the /generate body is request_id, token_ids, max_new_tokens, ignore_eos, eos_token_ids, and
+    the service routes it; replica stays required by the seed contract (profile A)."""
+    body = {k: v for k, v in VALID.items() if k != "replica"}
+    for P in (X, PROFILES["AGENTX_2CHIP"]):
+        assert validate_generate(dict(body), P, 1).replica is None
+        assert validate_generate(dict(body, replica=0), P, 1).replica == 0
+        for bad in (dict(body, replica=1), dict(body, replica=None), dict(body, replica=True),
+                    dict(body, token_ids=[1] * (P.max_context + 1), max_new_tokens=1)):
+            with pytest.raises(InvalidRequest) as e:
+                validate_generate(bad, P, 1)
+            assert e.value.status in (400, 422)
+    with pytest.raises(InvalidRequest, match="missing field 'replica'"):
+        validate_generate(dict(body), A)
+
+
 @pytest.mark.parametrize("raw", [b"{", b'{"a": NaN}', b'{"a": Infinity}', b'{"a": 1, "a": 2}', b"\xff"])
 def test_malformed_json_is_400(raw):
     with pytest.raises(InvalidRequest) as e:
