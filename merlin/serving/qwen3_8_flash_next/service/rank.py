@@ -1,8 +1,9 @@
 """Production rank target: one process per logical core, exactly one frozen `Engine` per process.
 
-The supervisor spawns 2 x 32 of these (multiprocessing "spawn"). Each sets its replica's NRT root communicator,
-then enters seed `launch._worker`, which applies the seed NRT/thread environment, puts rank r of replica k on core
-32k + r and initializes the replica's gloo world before calling `rank_main`.
+The supervisor spawns the profile's replicas x world of these (multiprocessing "spawn"). Each sets its replica's NRT
+root communicator, then enters seed `launch._worker`, which applies the seed NRT/thread environment, puts rank r of
+replica k on its core (the supervisor's placement: the given cores, replica k's run of world consecutive ones) and
+initializes the replica's gloo world before calling `rank_main`.
 """
 
 from __future__ import annotations

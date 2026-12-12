@@ -75,7 +75,8 @@ class FakeConfig:
                  tp_collective="all_reduce", moe_dispatch="all_gather", moe_a2a_cf=0.0, granularity="layer",
                  prefill_buckets=(128, 512, 2048), decode_buckets=(1, 2, 4, 8, 16, 32, 64),
                  context_buckets=(512, 2048, 4096, 8192, 32768), num_slots=72, num_blocks=2048, pad_token=0,
-                 kv_shards=1, snapshot_bank=0, sample_k=0):
+                 kv_shards=1, snapshot_bank=0, sample_k=0, model_dir="fake", ple_table="device",
+                 gdn_conv_dtype="bf16"):
         self.layers, self.tp, self.ep, self.world = tuple(layers), tp, ep, world or tp
         self.dp_mode, self.mtp_k, self.load_mtp = dp_mode, mtp_k, load_mtp
         self.tp_collective, self.moe_dispatch, self.moe_a2a_cf = tp_collective, moe_dispatch, moe_a2a_cf
@@ -85,6 +86,7 @@ class FakeConfig:
         self.context_buckets = tuple(sorted(context_buckets))
         self.num_slots, self.num_blocks, self.kv_shards = num_slots, num_blocks, kv_shards
         self.snapshot_bank, self.sample_k = snapshot_bank, sample_k
+        self.model_dir, self.ple_table, self.gdn_conv_dtype = model_dir, ple_table, gdn_conv_dtype
         self.impls = {}
 
     @property
@@ -100,13 +102,14 @@ class FakeConfig:
         return self.mtp_k > 0
 
     def to_dict(self):
-        return dict(model_dir="fake", layers=self.layers, tp=self.tp, ep=self.ep, world=self.world,
+        return dict(model_dir=self.model_dir, layers=self.layers, tp=self.tp, ep=self.ep, world=self.world,
                     dp_mode=self.dp_mode, mtp_k=self.mtp_k, load_mtp=self.load_mtp, tp_collective=self.tp_collective,
                     moe_dispatch=self.moe_dispatch, moe_a2a_cf=self.moe_a2a_cf, exec_barrier=False,
                     granularity=self.granularity, impls=dict(self.impls), prefill_buckets=self.prefill_buckets,
                     decode_buckets=self.decode_buckets, context_buckets=self.context_buckets,
                     num_slots=self.num_slots, num_blocks=self.num_blocks, pad_token=self.pad_token,
-                    kv_shards=self.kv_shards, snapshot_bank=self.snapshot_bank, sample_k=self.sample_k)
+                    kv_shards=self.kv_shards, snapshot_bank=self.snapshot_bank, sample_k=self.sample_k,
+                    ple_table=self.ple_table, gdn_conv_dtype=self.gdn_conv_dtype)
 
 
 def fake_alloc(group: int = 0, **cfg) -> Alloc:

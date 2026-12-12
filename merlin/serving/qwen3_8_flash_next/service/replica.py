@@ -17,7 +17,7 @@ from typing import Any
 
 from . import lifecycle
 from .agentx_scheduler import AgentXScheduler
-from .profiles import PROFILES, WORLD
+from .profiles import PROFILES
 from .protocol import join_records, parse_records
 from .scheduler import Scheduler
 
@@ -31,7 +31,7 @@ class RankSpec:
     replica: int
     rank: int
     index: int              # slot in the shared phase array (replica * ranks + rank)
-    ranks: int              # ranks per replica (32 in production)
+    ranks: int              # ranks per replica (the profile's world)
     cores: tuple            # logical core of every rank of this replica
     gloo_port: int
     comm_port: int          # NEURON_RT_ROOT_COMM_ID port of this replica
@@ -40,13 +40,21 @@ class RankSpec:
     timeline: bool
     supervisor_pid: int
     phases: Any             # shared int array, one slot per rank
+    beats: Any = None       # shared double array, one slot per rank: unix time of the rank's last startup progress
     inbox: Any = None       # leader only: frontend -> leader records
     outbox: Any = None      # leader only: leader -> frontend events
     options: Any = None     # options of a programmatic (test harness) rank target; unused in production
 
 
+def beat(spec: RankSpec) -> None:
+    """Startup progress (the supervisor's stall watchdog)."""
+    if spec.beats is not None:
+        spec.beats[spec.index] = time.time()
+
+
 def set_phase(spec: RankSpec, phase: int) -> None:
     spec.phases[spec.index] = phase
+    beat(spec)
 
 
 def rank_logger(spec: RankSpec):
@@ -54,6 +62,7 @@ def rank_logger(spec: RankSpec):
     tag = f"k{spec.replica} r{spec.rank}"
 
     def log(*a):
+        beat(spec)
         print(f"[{time.time() - t0:7.1f}s {tag}]", *a, flush=True, file=sys.stdout)
 
     return log
@@ -163,6 +172,7 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
             failed.append(msg)
         log(msg)
 
+    eng.progress = lambda name: beat(spec)  # every warm-up region call (a cold one compiles first)
     eng.warmup(shapes, log=warm_log)
     if failed:
         raise RuntimeError(f"{len(failed)} warmup shape(s) failed: {failed[:3]}")
@@ -173,6 +183,7 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
     # every rank, so the replicated allocators stay identical and are restored before the first live request).
     for g in range(eng.n_groups):
         eng.release(eng.new_request(group=g, rid=-1 - g))
+    eng.progress = None
     barrier()
     warm_s = time.time() - t_w
     set_phase(spec, lifecycle.PHASE_READY)
@@ -204,7 +215,7 @@ def serve_replica(eng, ecfg, spec: RankSpec, *, block: int, ready: dict) -> None
         header = dict(type="header", name=f"service_{spec.profile}_r{spec.replica}", replica=spec.replica)
         header.update(profile.config_json())
         header.update(profile.scheduler_knobs())
-        header.update(world=WORLD, dp_mode=profile.dp_mode, moe_a2a_cf=profile.moe_a2a_cf,
+        header.update(world=profile.world, dp_mode=profile.dp_mode, moe_a2a_cf=profile.moe_a2a_cf,
                       region_granularity=profile.granularity, max_num_seqs_per_group=sched.max_seqs, kv_block=block,
                       step_structure="decode forward (+MTP) then prefill forward (+MTP)",
                       warmup_s=ready.get("warmup_s"), impls=dict(ecfg.impls),

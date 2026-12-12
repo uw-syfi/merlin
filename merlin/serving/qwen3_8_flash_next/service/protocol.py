@@ -252,13 +252,14 @@ def done_event(request_id: str, reason: str) -> bytes:
 class ChatChunks:
     """SSE `data:` events of one streaming chat completion (one stable id)."""
 
-    def __init__(self, completion_id: str, created: int | None = None):
+    def __init__(self, completion_id: str, created: int | None = None, model: str = MODEL):
         self.id = completion_id
         self.created = int(time.time()) if created is None else created
+        self.model = model
         self.first = True
 
     def _event(self, choices, **extra) -> bytes:
-        obj = {"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": MODEL,
+        obj = {"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
                "choices": choices}
         obj.update(extra)
         return b"data: " + _dumps(obj).encode() + b"\n\n"
@@ -291,9 +292,9 @@ def usage_dict(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -
 
 
 def chat_completion(completion_id: str, text: str, reason: str, prompt_tokens: int, completion_tokens: int,
-                    cached_tokens: int, created: int) -> dict:
+                    cached_tokens: int, created: int, model: str = MODEL) -> dict:
     """Non-streaming response object (stream false)."""
-    return {"id": completion_id, "object": "chat.completion", "created": created, "model": MODEL,
+    return {"id": completion_id, "object": "chat.completion", "created": created, "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "logprobs": None,
                          "finish_reason": reason}],
             "usage": usage_dict(prompt_tokens, completion_tokens, cached_tokens)}

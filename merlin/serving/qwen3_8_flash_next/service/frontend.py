@@ -18,7 +18,7 @@ the replica with the fewest active requests. The DP group inside the replica is 
 correlation id travels in the record as `affinity`).
 
 Chat completions need `transformers` (AutoTokenizer with the checkpoint's chat template) in the supervisor's Python;
-the model directory is reference/config.py's DEFAULT_MODEL_DIR (FLASHNEXT_MODEL_DIR).
+the model directory and id are the profile's (`Profile.model_dir`, `Profile.model`).
 """
 
 from __future__ import annotations
@@ -33,7 +33,6 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ..reference.config import DEFAULT_MODEL_DIR
 from .profiles import BLOCK_SIZE, MODEL, NATURAL_EOS, Profile
 from .protocol import (MAX_BODY_BYTES, ChatChunks, InvalidRequest, cancel_record, chat_budget, chat_completion,
                        chat_record, decode_body, done_event, error_body, new_record, token_event, validate_chat,
@@ -129,7 +128,7 @@ class Stream:
 
 
 class Frontend:
-    def __init__(self, profile: Profile, inboxes: list, log_dir: Path, log=print, model_dir: str = DEFAULT_MODEL_DIR):
+    def __init__(self, profile: Profile, inboxes: list, log_dir: Path, log=print, model_dir: str | None = None):
         self.profile = profile
         self.inboxes = inboxes
         self.log = log
@@ -145,7 +144,8 @@ class Frontend:
         self.sticky: collections.OrderedDict = collections.OrderedDict()
         self.hints: collections.OrderedDict = collections.OrderedDict()
         self.requests_log = open(Path(log_dir) / "requests.jsonl", "a", buffering=1)
-        self.model_dir = model_dir
+        self.model_dir = model_dir or profile.model_dir
+        self.model = profile.model
         self.pool = None
         self.tok_pool: queue_mod.Queue = queue_mod.Queue()
         self.detok_tok = None
@@ -299,8 +299,9 @@ class Frontend:
 
     # ------------------------------------------------------------------------------------------ GET views
     def models_json(self) -> dict:
-        return {"object": "list", "data": [{"id": MODEL, "object": "model", "created": 0, "owned_by": "flashnext",
-                                            "root": MODEL, "max_model_len": self.profile.max_context}]}
+        return {"object": "list", "data": [{"id": self.model, "object": "model", "created": 0,
+                                            "owned_by": "flashnext", "root": self.model,
+                                            "max_model_len": self.profile.max_context}]}
 
     def _waiting_running(self):
         waiting = sum(1 for st in self.streams.values() if st.t_admit is None)
@@ -336,7 +337,7 @@ class Frontend:
         """Prometheus text format 0.0.4. A counter's family is named with its `_total` sample name (as
         prometheus_client exposes counters), so text-format parsers type it `counter`. The flashnext: families come
         from the leaders' scheduler counters (near-end snapshots, snapshot bank, eviction classes)."""
-        m, lab = self.metrics, f'{{model_name="{MODEL}"}}'
+        m, lab = self.metrics, f'{{model_name="{self.model}"}}'
         waiting, running = self._waiting_running()
         pc = self._stats_sum("prefix_cache")
         rows = []
@@ -357,7 +358,7 @@ class Frontend:
         name = "flashnext:prefix_cache_evictions"
         rows += [f"# HELP {name}_total Prefix-cache evictions per eviction class", f"# TYPE {name}_total counter"]
         for cls in ("class1_near_superseded", "class2_ancestor", "class3_near_newest", "class4_leaf"):
-            rows.append(f'{name}_total{{model_name="{MODEL}",class="{cls}"}} {int(pc["evictions_" + cls])}')
+            rows.append(f'{name}_total{{model_name="{self.model}",class="{cls}"}} {int(pc["evictions_" + cls])}')
         for name, value, doc in (("vllm:num_requests_running", running, "Admitted requests not yet released"),
                                  ("vllm:num_requests_waiting", waiting, "Requests waiting for admission"),
                                  ("flashnext:snapshot_bank_used", pc["bank_used"], "Snapshot-bank entries in use")):
@@ -507,7 +508,7 @@ class Frontend:
         st = self._new_stream("chat", request_id, k, len(ids), max_new, req.ignore_eos, t_receive, affinity)
         self.inboxes[k].put(chat_record(st.rid, request_id, ids, max_new, req, affinity))
         await self._respond(reader, writer, st, SSE_HEAD if req.stream else None,
-                            chat_renderer(st, req, Detokenizer(self.detok_tok)))
+                            chat_renderer(st, req, Detokenizer(self.detok_tok), self.model))
 
     # ------------------------------------------------------------------------------------------ leader events
     def set_ready_info(self, replica: int, info: dict) -> None:
@@ -574,11 +575,11 @@ def http_response(status: int, body: bytes, ctype: str) -> bytes:
             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
 
 
-def chat_renderer(st: Stream, req, detok: Detokenizer):
+def chat_renderer(st: Stream, req, detok: Detokenizer, model: str = MODEL):
     """render(kind, value) -> bytes of one chat completion: streaming, one SSE chunk per generated model token, then
     the finish chunk, the usage chunk (stream_options.include_usage) and [DONE]; not streaming, nothing until `done`,
     then the whole JSON response. Token counts exclude the stop token (on_leader drops it)."""
-    chunks = ChatChunks(st.request_id)
+    chunks = ChatChunks(st.request_id, model=model)
     text, count = [], [0]
 
     def render(kind, value) -> bytes:
@@ -594,7 +595,7 @@ def chat_renderer(st: Stream, req, detok: Detokenizer):
         cached = st.cached_tokens or 0
         if not req.stream:
             obj = chat_completion(st.request_id, "".join(text) + tail, reason, st.prompt_len, count[0], cached,
-                                  chunks.created)
+                                  chunks.created, model)
             return http_response(200, json.dumps(obj, separators=(",", ":")).encode(), "application/json")
         out = chunks.finish(reason, tail)
         if req.include_usage:

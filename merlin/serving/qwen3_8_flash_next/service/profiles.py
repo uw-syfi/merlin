@@ -8,23 +8,38 @@ X (`AgentXProfile`, 262k context, /v1/chat/completions + /generate): the AgentX 
   is stored once per attention TP group (`kv_shards` 4, neuron/ops/qsa.md "Sharded QSA cache"): 8,193 local blocks
   per rank (block 0 = NULL) hold 8,192 x 4 x 32 = 1,048,576 tokens per DP group. Prefix snapshots (GDN/PLE state)
   live in a 48-entry on-device snapshot bank per rank, and in free state slots when the bank is full.
-All three: 2 replicas x 32 ranks, MoE EP32 with all-gather dispatch, block regions, reduce-scatter/all-gather TP.
+A, B and X: the BF16 checkpoint, 2 replicas x 32 ranks, MoE EP32 with all-gather dispatch, block regions,
+reduce-scatter/all-gather TP.
+AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8 at
+/model) on ONE replica of 2 chips = 8 ranks, attention TP8 x DP1 (both KV heads' tokens sequence-sharded over their
+chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts dequantized in-graph, the PLE n-gram table read from a
+read-only mapping of the checkpoint on the host, fp32 GDN conv state, concurrency 16, /config with the AgentX
+contract's keys (CONTRACT-agentx.md).
+Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
+cores 0.. when unset), `service_cores`.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import ClassVar, NamedTuple
 
+from merlin.serving.qwen3_8_flash_next.reference.config import DEFAULT_MODEL_DIR
+
 MODEL = "Qwen/Qwen3.8-Flash-Next"
+FP8_MODEL = "Qwen/Qwen3.8-Flash-Next-FP8"
+FP8_MODEL_DIR = "/model"  # the AgentX contract's read-only mount of the FP8 checkpoint
 DTYPE = "bf16"
 LAYERS = 48
 VOCAB_SIZE = 248320
 NATURAL_EOS = (248046, 248044)
 REPLICAS = 2
-WORLD = 32  # SPMD ranks (logical cores) per replica; rank r of replica k runs on core 32k + r
+WORLD = 32  # SPMD ranks (logical cores) per replica of A, B and X; rank r of replica k runs on core 32k + r
 CORES = ("0-31", "32-63")
+CORES_PER_CHIP = 4  # LNC2 logical cores per Trainium2 chip
 BLOCK_SIZE = 32
+WARMUP_STALL_S = 1800.0  # startup without progress (phase, log line or compiled region) for this long: fail
 GENERATION_DEFAULTS = dict(temperature=1.0, top_k=20, top_p=0.95)  # the model's generation_config.json
 
 
@@ -59,6 +74,15 @@ class Profile:
     moe_a2a_cf: float = 0.0
     max_num_seqs: int = 16          # running requests per DP group
     min_chunk: int = 64             # seed scheduler: smallest prefill chunk (the AgentX scheduler has none)
+    world: int = WORLD              # SPMD ranks (logical cores) per replica
+    replicas: int = REPLICAS
+    warmup_stall_s: float = WARMUP_STALL_S  # start-up stall limit (supervisor watchdog)
+
+    model: ClassVar[str] = MODEL
+
+    @property
+    def model_dir(self) -> str:
+        return DEFAULT_MODEL_DIR
 
     @property
     def gdn_tp(self) -> int:  # GDN shares the attention TP group in this engine
@@ -66,7 +90,7 @@ class Profile:
 
     @property
     def moe_tp(self) -> int:
-        return WORLD // self.moe_ep
+        return self.world // self.moe_ep
 
     @property
     def max_context(self) -> int:
@@ -90,7 +114,7 @@ class Profile:
     def engine_kwargs(self) -> dict:
         """EngineConfig kwargs (every other EngineConfig field keeps its default)."""
         return dict(
-            layers=tuple(range(LAYERS)), world=WORLD, tp=self.attn_tp, ep=self.moe_ep, dp_mode=self.dp_mode,
+            layers=tuple(range(LAYERS)), world=self.world, tp=self.attn_tp, ep=self.moe_ep, dp_mode=self.dp_mode,
             moe_dispatch=self.moe_dispatch, tp_collective=self.tp_collective, moe_a2a_cf=self.moe_a2a_cf,
             granularity=self.granularity, mtp_k=self.draft_tokens, prefill_buckets=tuple(self.prefill_buckets),
             decode_buckets=tuple(self.decode_buckets), context_buckets=tuple(self.context_buckets),
@@ -185,6 +209,51 @@ class AgentXProfile(Profile):
         return None
 
 
+@dataclass(frozen=True)
+class AgentXFP8Profile(AgentXProfile):
+    """An AgentX profile of the FP8 checkpoint under the AgentX contract (CONTRACT-agentx.md): `chips` x 4 ranks in
+    one replica, the routed experts FP8 in HBM (dequantized in-graph), the PLE n-gram table on the host (read-only
+    mapping of the checkpoint, engine/ple_host.py), fp32 GDN conv state, no MTP layer, and /config with the
+    contract's keys.
+
+    AGENTX_2CHIP layout (8 ranks = 2 chips): TP8 x DP1 rather than TP4 x DP2. Sharded QSA puts KV head h on chip h
+    (ranks 4h .. 4h + 3, `kv_shards` 4), so every token's K/V is stored once per replica and the per-KV-head
+    collectives stay inside a chip; TP4 x DP2 would store each group's cache on 4 ranks with a whole KV head per
+    rank (twice the KV bytes per token per replica: half the context capacity) and doubles the attention / GDN
+    shards per rank. MoE EP8 (64 experts per rank, moe_tp 1) with the shared expert
+    split over the 8 ranks: one all-reduce of the layer's partial sums per MoE, as the attention TP all-reduce.
+
+    HBM per rank (24 GiB = 25.77 GB): weights 18.07 GB (rank 3, measured on the host from the checkpoint: FP8
+    experts 15.10, GDN 0.90, HyperConnections 1.28 (replicated), embed + lm_head 0.32, QSA 0.21, router 0.13, PLE
+    dense 0.07, shared expert 0.06); QSA cache 8,193 local blocks <= 3.94 GiB (1,048,576 tokens per replica);
+    24 state slots + 24 snapshot-bank entries x 14.9 MB (36 GDN layers: fp32 conv 15 KB + ssm 393 KB; PLE conv
+    184 KB) = 0.72 GB; ~2.7 GB left for the runtime, NEFFs and scratch (the largest: one layer's dequantized
+    experts, 0.63 GB). At C16 1,048,576 tokens hold 11 sessions at the corpus median (88.8k input + output) or 16
+    at <= 65,536 tokens each; admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
+    model: ClassVar[str] = FP8_MODEL
+
+    chips: int = 2
+    bench_concurrency: int = 16
+
+    @property
+    def model_dir(self) -> str:
+        return FP8_MODEL_DIR
+
+    def config_json(self) -> dict:
+        cfg = super().config_json()
+        del cfg["dtype"]
+        cfg.update(
+            model=self.model, weight_dtype="fp8-checkpoint", activation_dtype="bf16", kv_dtype="bf16",
+            chips=self.chips, cores=CORES_PER_CHIP * self.chips, replicas=self.replicas,
+            bench_concurrency=self.bench_concurrency, tp=self.attn_tp, dp=self.attn_dp, ep=self.moe_ep,
+            gdn_state_dtype="fp32", ple_table="host")
+        return cfg
+
+    def engine_kwargs(self) -> dict:
+        return dict(super().engine_kwargs(), model_dir=self.model_dir, ple_table="host", gdn_conv_dtype="fp32",
+                    load_mtp=False)
+
+
 PROFILES = {
     "A": Profile("A", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(128, 256, 512), draft_tokens=1),
     "B": Profile("B", attn_dp=4, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(128, 256, 512, 1024),
@@ -194,9 +263,37 @@ PROFILES = {
                        context_buckets=(2048, 16384, 65536, 131072, 262144), num_blocks=8193, num_slots=32,
                        kv_shards=4, snapshot_bank=48, sample_k=64, max_num_seqs=8,
                        big_prefill={2048: (2048, 16384, 65536)}),
+    # One 2-chip replica (8 ranks) at C16: sizing in the class docstring of AgentXFP8Profile and neuron/README.md.
+    "AGENTX_2CHIP": AgentXFP8Profile(
+        "AGENTX_2CHIP", attn_dp=1, attn_tp=8, max_batch_tokens=2048, prefill_buckets=(128, 512, 2048),
+        draft_tokens=0, decode_buckets=(1, 4, 8, 16), context_buckets=(2048, 16384, 65536, 131072, 262144),
+        num_blocks=8193, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
+        moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="all_reduce", world=8, replicas=1, chips=2,
+        bench_concurrency=16, big_prefill={2048: (2048, 16384, 65536)}),
 }
 
 
-def replica_cores(replica: int, ranks: int = WORLD) -> list[int]:
-    """Logical cores of `replica`: rank r runs on core 32 * replica + r."""
-    return [WORLD * replica + r for r in range(ranks)]
+def parse_cores(value: str) -> list[int]:
+    """NEURON_RT_VISIBLE_CORES syntax: "a", "a-b" or a comma list of those -> sorted logical core ids."""
+    cores = set()
+    for part in value.split(","):
+        a, _, b = part.strip().partition("-")
+        cores.update(range(int(a), int(b or a) + 1))
+    return sorted(cores)
+
+
+def service_cores(n: int, env=None) -> list[int]:
+    """The first n of the cores the service was given (NEURON_RT_VISIBLE_CORES; 0.. when unset). Raises ValueError
+    when it was given fewer."""
+    value = (os.environ if env is None else env).get("NEURON_RT_VISIBLE_CORES", "")
+    cores = parse_cores(value) if value.strip() else list(range(n))
+    if len(cores) < n:
+        raise ValueError(f"NEURON_RT_VISIBLE_CORES={value!r} gives {len(cores)} cores; the profile needs {n}")
+    return cores[:n]
+
+
+def replica_cores(replica: int, ranks: int = WORLD, cores: list[int] | None = None) -> list[int]:
+    """Logical cores of `replica` (ranks consecutive entries of the service's cores, default 0..): rank r runs on
+    cores[ranks * replica + r]."""
+    cores = cores if cores is not None else list(range(ranks * (replica + 1)))
+    return list(cores[ranks * replica:ranks * (replica + 1)])

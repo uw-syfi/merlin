@@ -164,6 +164,7 @@ class Engine:
         self.forwards: list = []  # per-forward records of the current step (for the serving timeline)
         self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
         self.launches = 0  # NEFF executions launched by this rank (profiled-window attribution)
+        self.progress = None  # optional callback(region name) after every region call (service start-up watchdog)
         self._hold: list = []  # CPU sources of in-flight host->device copies
         self._dump: list = []
         self.weight_bytes = _weight_bytes(W)
@@ -225,6 +226,8 @@ class Engine:
             env.update(zip(r.outputs, outs))
             n_coll += r.has_collective
             self.launches += 1
+            if self.progress is not None:
+                self.progress(r.name)
             if k % self.sync_every == self.sync_every - 1:
                 # NRT caps queued executions at 63 per core ("Execution Queue Full"): when the host runs far
                 # ahead (long prefill regions), block on this output before queueing more.

@@ -1,11 +1,16 @@
-"""The profile table: A/B unchanged, profile X's layout, grid, /config keys, EngineConfig kwargs and context limits."""
+"""The profile table: A/B unchanged, profile X's layout, grid, /config keys, EngineConfig kwargs and context limits;
+AGENTX_2CHIP's contract keys and EngineConfig; core placement from NEURON_RT_VISIBLE_CORES. The service-profile
+invariants (moved from reference/tests/test_ops_weightless_cpu.py, where it sat in the protected reference scope and
+pinned the profile set): every profile is checked against its own SPMD world size, so a profile with another world
+(e.g. a 2-chip, 8-rank replica) is allowed."""
 
 import dataclasses
 import json
 
 import pytest
 
-from merlin.serving.qwen3_8_flash_next.service.profiles import BLOCK_SIZE, CORES, PROFILES, WORLD, replica_cores
+from merlin.serving.qwen3_8_flash_next.service.profiles import (BLOCK_SIZE, CORES, PROFILES, WORLD, parse_cores,
+                                                                replica_cores, service_cores)
 
 A, B, X = PROFILES["A"], PROFILES["B"], PROFILES["X"]
 SEED_KEYS = ("profile", "model", "dtype", "layers", "replicas", "cores", "attn_dp", "attn_tp", "gdn_tp", "moe_ep",
@@ -75,6 +80,78 @@ def test_profiles_are_frozen_dataclasses():
     with pytest.raises(dataclasses.FrozenInstanceError):
         X.max_num_seqs = 1
     assert replica_cores(1) == list(range(32, 64)) and replica_cores(0, 4) == [0, 1, 2, 3]
+
+
+# CONTRACT-agentx.md "Endpoints": the keys /config must hold, and the pinned values.
+CONTRACT_KEYS = ("profile", "model", "layers", "weight_dtype", "activation_dtype", "kv_dtype", "chips", "cores",
+                 "replicas", "max_context", "bench_concurrency", "prefix_cache", "tp", "dp", "ep", "prefill_buckets",
+                 "decode_buckets", "context_buckets", "max_num_seqs")
+
+
+def test_agentx_2chip_contract_config():
+    P = PROFILES["AGENTX_2CHIP"]
+    cfg = P.config_json()
+    assert set(CONTRACT_KEYS) <= set(cfg) and "dtype" not in cfg and "mtp_draft_tokens" not in cfg
+    assert list(cfg) == list(json.loads(json.dumps(cfg)))
+    want = dict(profile="AGENTX_2CHIP", model="Qwen/Qwen3.8-Flash-Next-FP8", layers=48, max_context=262144,
+                kv_dtype="bf16", prefix_cache=True, bench_concurrency=16, weight_dtype="fp8-checkpoint",
+                activation_dtype="bf16", chips=2, cores=8, replicas=1, tp=8, dp=1, ep=8, max_num_seqs=16)
+    for k, v in want.items():
+        assert type(cfg[k]) is type(v) and cfg[k] == v, (k, cfg[k], v)
+    assert P.world == P.attn_dp * P.attn_tp == 8 and P.moe_tp == 1 and P.gdn_tp == 8
+    assert max(P.decode_buckets) >= P.max_num_seqs == P.bench_concurrency
+    assert P.model_dir == "/model"
+
+
+def test_agentx_2chip_engine_config():
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+
+    P = PROFILES["AGENTX_2CHIP"]
+    d = EngineConfig(**P.engine_kwargs()).to_dict()
+    assert (d["world"], d["tp"], d["ep"], d["kv_shards"], d["mtp_k"], d["load_mtp"]) == (8, 8, 8, 4, 0, False)
+    assert (d["model_dir"], d["ple_table"], d["gdn_conv_dtype"], d["sample_k"]) == ("/model", "host", "fp32", 64)
+    assert d["layers"] == tuple(range(48)) and d["num_blocks"] == 8193
+    # the fused2 GDN decode kernel reads BF16 conv pools: refused with fp32 conv state
+    with pytest.raises(ValueError, match="nki_fused2"):
+        EngineConfig(**dict(P.engine_kwargs(), impls=dict(EngineConfig().impls, gdn_decode="nki_fused2")))
+    from merlin.serving.qwen3_8_flash_next.service.supervisor import check_engine_report
+
+    info = dict(config=d, n_groups=1)
+    assert check_engine_report(P, info) == []
+    assert check_engine_report(P, dict(info, config=dict(d, load_mtp=True)))
+    assert check_engine_report(X, dict(config=EngineConfig(**X.engine_kwargs()).to_dict(), n_groups=4)) == []
+
+
+def test_cores_from_neuron_rt_visible_cores():
+    assert parse_cores("16-23") == list(range(16, 24)) and parse_cores("3") == [3]
+    assert parse_cores("0-1, 4") == [0, 1, 4]
+    assert service_cores(8, {}) == list(range(8))
+    assert service_cores(8, {"NEURON_RT_VISIBLE_CORES": "16-23"}) == list(range(16, 24))
+    assert service_cores(8, {"NEURON_RT_VISIBLE_CORES": "8-63"}) == list(range(8, 16))
+    with pytest.raises(ValueError, match="gives 4 cores"):
+        service_cores(8, {"NEURON_RT_VISIBLE_CORES": "0-3"})
+    cores = service_cores(64, {"NEURON_RT_VISIBLE_CORES": "0-63"})
+    assert replica_cores(1, 32, cores) == list(range(32, 64))
+    assert replica_cores(0, 8, list(range(16, 24))) == list(range(16, 24))
+
+
+def test_supervisor_places_replicas_on_the_given_cores(monkeypatch, tmp_path):
+    from merlin.serving.qwen3_8_flash_next.service import supervisor as S
+
+    args = S.parse_args(["--profile", "AGENTX_2CHIP", "--port", "40001", "--log-dir", str(tmp_path)])
+    monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "16-23")
+    sup = S.Supervisor(args, None, None, None)
+    sup.place()
+    assert (sup.replicas, sup.ranks, sup.cores) == (1, 8, list(range(16, 24)))
+    assert sup.comm_ports == [S.COMM_PORT_LOW + 1000 * 2] and 0 < sup.gloo_ports[0] < 65536
+    monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-3")
+    with pytest.raises(ValueError):
+        S.Supervisor(args, None, None, None).place()
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES")
+    x = S.Supervisor(S.parse_args(["--profile", "X", "--port", "40001", "--log-dir", str(tmp_path),
+                                   "--gloo-port-base", "63031", "--comm-port-base", "64000"]), None, None, None)
+    x.place()
+    assert (x.replicas, x.ranks, x.gloo_ports, x.comm_ports) == (2, 32, [63031, 63032], [64000, 65000])
 
 
 def profile_world(p) -> int:
