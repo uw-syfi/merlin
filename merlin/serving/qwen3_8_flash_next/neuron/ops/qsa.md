@@ -797,3 +797,138 @@ mixer = one region; mixer2 = front+back regions. sel=nki unless noted; v1 = torc
   change to `runtime.py`: `.cpu().float()`. Not changed here, since that file belongs to another family.
 - The pools and indexer caches are replicated across TP ranks for tp>2 (KV 2x/4x at tp4/tp8). Attention-DP
   would reduce this.
+
+## Fused prefill front selection (plan 20: `select_fused`, `qsa_sharded_front_nki.py`)
+
+The sparse prefill front's selection (select "nki", AGENTX_2CHIP: TP8, kv_shards 4) as three NKI launches around the
+same two collectives. `qsa_sharded.PREFILL_SELECT` picks it: `"fused"` (the code default) runs `select_fused` at
+every sparse shape `fused_ok` takes (T in 128 / 512 / 1024 / 2048, NL = C / 16 in 1,024 .. 16,384) whenever
+prefill_front gets tp_rank / ag_tp; `"rotational"` keeps the control (select_split, or select_count for SPLIT_OFF,
+with the rotational vllm-neuron top-k, the torch masked values and counting and the plan 9 bias kernel). Nothing is
+pinned at launch; the scores and `gdn.fusion_barrier` before the selection are unchanged.
+
+- **K_A `qsa_front_local512`** (per rank, rows R_h = [h T/2, (h + 1) T/2), h = tp_rank // 4 as a runtime DMA row
+  offset): the masked values built in SBUF from the scores, `_masked_values`' exact fp32 bits ((s - gid 1e-30) +
+  b, b = -0.0 visible / -1e30 not; the visible local groups are the prefix lg < nvl); round 9's fp32-image radix
+  (sign pass + 31 `tensor_scalar_reduce` passes, one row per partition, up to 8,192 values per batch sharing each
+  pass's bookkeeping); plan 6's stable tie mask (x > t, then the first 512 - #(x > t) ties in local order, running
+  count carried over 2,048-column chunks); the mask through a per-program private HBM scratch to plan 6's layout A
+  for the GpSimd `nisa.topk` snake compaction; the ids back to one row per partition; the values by in-partition
+  `nc_n_gather`s, one per 2,048-column chunk, masked to each id's chunk (bit copies); gids by int32 math. Output
+  cand [2, T/2, 512] (values, gids). Deviation from the plan: the radix runs in layout B (one row per partition,
+  round 9 / glmflash `_select_final`), not plan 6's layout A with block-ones count matmuls; layout A is used only
+  for the compaction.
+- **K_B `qsa_front_count`**: each rank counts only its quarter of R_h (rows s T/8 .. (s + 1) T/8, a runtime offset)
+  on the "kv" all-gather of the 4 ranks' cand: -0.0 -> +0.0, the radix's 512-th largest (max with -1e30) = thr, on
+  = thr > -1e30, need, tied gids (2^17 fill), G* by 16 bisection passes, the 4 shards' quotas. Output [T/8, 8] =
+  (thr, on, G*, quota_0..3, 0); the TP all-gather of it is the chunk's [T, 8] in row order (rank 4 h' + s').
+- **K_C `qsa_front_bias`**: plan 9's `qsa_group_bias` chunk body (eq, scan rank, kt, ngk, ne on the open column, gb;
+  the quota carried across chunks) on K_A's masked values built from the scores, chunk-outer (one tie term per chunk
+  for the program's row tiles), gb on VectorE. stats per row: (thr, on, quota of this shard, og, nvl, 8 s).
+
+Exactness: every count, column and gid is an exact fp32 integer, every compare exact. With stable local candidates
+the result is the unsharded reference's stable top-512 on every row, the case where one shard holds >= 512 groups
+>= thr included (its lowest-gid ties are all candidates, and the needed ties are a prefix of them); the control's
+rotational top-k has an unspecified tie order exactly there, and equals it elsewhere.
+
+Checks:
+- `front_self_test(device, NL)` (called from `bias_self_test`, which the engine runs at the narrowest and widest
+  sparse NL when qsa_select is "nki"): rows 512 and 1,024 (`FRONT_TEST_ROWS`), TP rank 5 (head 1, shard 1: both
+  runtime offsets nonzero); one compiled region per shape builds crafted scores in-graph (`front_test_scores`:
+  exact ties at the top over a quarter / half of the columns, zero-heavy rows, all-equal rows; positions with 0 /
+  511 / 512 / 513 / ~700 / ~3,000 visible groups and open groups on every shard) and runs `_fused_parts` with the
+  all-gathers emulated by concatenation; K_A's candidates, K_B's stats and K_C's bias are compared bit for bit with
+  host references (stable local top-512, `count_threshold` + quotas, `group_bias(_mask_from(...))`). Raises with
+  both sides on a mismatch.
+- `tests/test_qsa_front.py` (NKI simulator): each kernel against its torch reference at T 64 .. 1,024 and NL 1,024 ..
+  16,384; `select_fused` on the 8 ranks of a TP group (threads) equals `select_split` with the stable local top-k +
+  the served bias on the forced-tie rows (and the unsharded stable reference on every row, the tie-cut rows
+  included) and on two-chunk rows; `prefill_front` dispatches to it with select "nki" and returns the bias of the
+  select "torch" mask; `front_self_test` passes on the simulated kernels.
+- `bench/bench_qsa_front_2chip.py`: the self-test, then the arms (A served select, B plan 6's values kernel in
+  64-row launches, C fused, each kernel alone, the served front with either PREFILL_SELECT) and a bitwise check of
+  the fused kernels run as all 8 ranks would against the served counting on all rows.
+
+Device results (AGENTX_2CHIP layout, rank 0's shard; j123 bench, 4 ranks / one C each; j127 dry run + agreement):
+
+| T @ C | A served select | B plan 6 values kernel | C select_fused | K_A | K_B | K_C | A_front | C_front |
+|---|---|---|---|---|---|---|---|---|
+| 1024 @ 16k | 1.284 | 2.279 | 0.540 | 0.250 | 0.199 | 0.057 | 2.354 | 1.588 |
+| 1024 @ 64k | 2.536 | 3.006 | 0.989 | 0.577 | 0.199 | 0.175 | 3.889 | 2.326 |
+| 1024 @ 128k | 4.076 | 4.206 | 1.577 | 1.012 | 0.198 | 0.326 | 5.692 | 3.257 |
+| 1024 @ 262k | 7.114 | 5.855 | 2.740 | 1.860 | 0.198 | 0.638 | 9.412 | 5.106 |
+| 512 @ 16k | 0.456 | 1.198 | 0.389 | 0.146 | 0.189 | 0.038 | 1.042 | 0.969 |
+| 512 @ 64k | 1.061 | 1.517 | 0.619 | 0.319 | 0.189 | 0.100 | 1.801 | 1.353 |
+| 512 @ 128k | 1.825 | 2.145 | 0.920 | 0.534 | 0.188 | 0.177 | 2.736 | 1.874 |
+| 512 @ 262k | 6.154 | 4.941 | 1.501 | 0.957 | 0.188 | 0.333 | 7.490 | 2.840 |
+
+(device ms, medians of 20.) The self-test passed on every rank at NL 1,024 .. 16,384 (j123) and in the engine
+(j127: 8 ranks x NL 1,024 / 16,384, in the dry run and again in the agreement run). The fused kernels run as all 8
+ranks would equal the served counting bit for bit on every row at all 8 shapes (same scores). Engine (j127 vs j105,
+lag-4 prefill waits, wall ms): 1024@16k 391.2 -> 372.0, 1024@64k 445.8 -> 417.5, 512@262k 480.7 -> 418.3;
+1024@64k step device time 452.5 -> 413.7 with the 12 layers' attn_mix..qsa_front template 56.6 -> 30.6 ms
+(4.71 -> 2.55 ms a layer); 1024@262k (extra) 585.7 ms; warm-up 1,282 s; tensor peaks unchanged (23,777 MB at
+512@262k), peak total +11 MB at every timed shape, decode included (24,841 MB at 512@262k). Greedy ids equal to
+8fe9ab3 (816 / 816 tokens, B1 and B16; a 29-token prompt, so no row reaches the top-512 cut).
+
+Open: at T = 512 (every width) the whole fused front (`prefill_front`, C_front) selects one group differently on
+14 .. 31 of a rank's 64 quarter rows (~2 bias elements a row), deterministic over calls, while the control front
+(A_front) equals the selection on the standalone scores on every row, and at T = 1024 both equal it. The selection
+on identical scores is bitwise, and on CPU the two fronts agree on those rows; bf16 dots in `indexer_scores`
+(`indexer_scores_bf16`) move 18 / 64 rows (38 elements) at 512@16k and 25 / 64 (54) at 512@64k on CPU, while
+summation order or +-64 ulp of noise move none: the fused front's compiled graph most likely computes the
+indexer dots at lower precision at T = 512 (a compiler choice upstream of the barrier). Not yet shown on the
+device: return the front's scores from both graphs and compare them, then force fp32 dots in that graph.
+
+**K_S (fp32 scores kernel).** The fused branch of `prefill_front` takes its scores from K_S (`qsa_front_scores`,
+`front_scores_nki`; no flag): q_idx [T, 512] and the gathered keys [NL, 128] bf16 (exact operands), TensorE
+transposes of both, per head and 512 columns one fp32 PSUM bank, ReLU, the head sum ((h0 + h1) + h2) + h3 and the
+1 / sqrt(128) multiply in fp32 on VectorE, fp32 out; the torch scores and their barrier leave that path. On CPU
+(simulator) K_S is within 2e-7 of the fp64 scores (bf16 dots: 2.7e-3) and bit-identical to the fp32 torch scores on
+`front_test_qk`'s exact-dot inputs. `front_self_test` adds the front past the projections at T = 512
+(`_front_whole_check`): the fused and the control path compiled apart from the same in-graph queries / keys, K_S's
+scores = the host's fp32 scores bit for bit, and on the rank's quarter rows both biases = the host's stable
+selection (a bf16-dot K_S fails it: `test_front_whole_check_catches_bf16_dots`).
+
+Device (j134, e18a515 on b07d198; device ms, medians of 20; j123 C_front in brackets):
+
+| T @ C | K_S | C_front |
+|---|---|---|
+| 1024 @ 16k | 0.043 | 1.546 (1.588) |
+| 1024 @ 64k | 0.113 | 2.062 (2.326) |
+| 1024 @ 128k | 0.202 | 2.726 (3.257) |
+| 1024 @ 262k | 0.388 | 4.069 (5.106) |
+| 512 @ 16k | 0.031 | 0.952 (0.969) |
+| 512 @ 64k | 0.068 | 1.232 (1.353) |
+| 512 @ 128k | 0.114 | 1.603 (1.874) |
+| 512 @ 262k | 0.210 | 2.283 (2.840) |
+
+The other pieces repeat j123 within 0.01 ms (A_front 1024@64k 3.887). K_S and the served standalone torch scores are
+both within 1.6e-7 .. 2.0e-7 (max error / row max) of the host's fp64 scores and equal each other bit for bit at all
+8 shapes (bf16 dots: 2.8e-3 .. 3.5e-3): the served scores are fp32, and so were the dots of the earlier fused graph.
+The self-test (whole-front check included) passed on every rank and width, in the bench and in the engine. Greedy
+ids equal to b07d198 on B1 / B16 (848 / 848) and on the 89,759- and 198,940-token needle prompts (16 / 16 each:
+1,024-row chunks to 131k, 512 above, so the top-512 cut is crossed at both T); last-token margins 8.625 / 9.125
+(base) and 8.875 / 8.875.
+
+**T = 512 resolved: numerics (j139).** The fronts differ in q_idx only: the fused branch's q_idx differs from the
+control's on ~27% of its elements (1 bf16 ulp), while the compressed keys, q, gate and v writes are bit-identical
+(k: 1-2 elements at 128k / 262k). Against a host fp64 reference from the same inputs and weights (`accuracy` piece;
+rel-L2, max error / row max, fraction not correctly rounded; selection: quarter rows that differ from the stable
+selection on the fp64 scores):
+
+| T=512 @ C | q_idx fused / control | comp (both) | scores fused / control | sel rows fused / control (of 64) |
+|---|---|---|---|---|
+| 16k | 2.61e-3 / 2.03e-3 (misround 0.32 / 0.15) | 2.65e-3 | 1.97e-3 / 1.59e-3 | 16 / 11 |
+| 64k | 2.62e-3 / 2.04e-3 | 2.61e-3 | 1.89e-3 / 1.50e-3 | 25 / 23 |
+| 128k | 2.62e-3 / 2.03e-3 | 2.65e-3 | 1.89e-3 / 1.47e-3 | 24 / 26 |
+| 262k | 2.61e-3 / 2.04e-3 | 2.60e-3 | 1.87e-3 / 1.47e-3 | 28 / 18 |
+
+The fused q_idx is the served formula exactly (it equals `indexer_project` run on the host on all but 0.01-0.02% of
+its elements, and its selection matches the host formula's on 63-64 / 64 rows), as is every front at T = 1024 (both
+paths bitwise equal there, q_idx 2.61e-3). The control and the standalone projection at T = 512 are the outliers:
+their compiled graph feeds the indexer linear's fp32 accumulator straight into the Gemma norm, skipping the bf16
+rounding of `F.linear`'s output (on CPU that variant reproduces the device's 2.028e-3 / 6.333e-3 / 0.1548 to four
+digits). That makes them about 22% more accurate than the formula, with no dtype drop on the fused side. The fused
+error is 1.28x the control's on q_idx and 1.24-1.28x on the scores, equal on comp; its selection vs fp64 is mixed
+(worse at 16k / 64k / 262k, better at 128k), so it is accepted as numerics with no fix.

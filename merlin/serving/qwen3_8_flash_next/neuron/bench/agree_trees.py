@@ -20,6 +20,15 @@ control's top-1 / top-2 margin there and its smallest margin before it. A diverg
 or an exact tie is a near-tie, not by itself a fault: read the margin. Exit 1 when a variant fails, 2 when ids differ.
 Safeguards: a watchdog per rank exits 3 with every stack when one step (construction, a compile + first run, one
 decode step) makes no progress for --stall-s.
+
+--long N,M,... adds one long prompt per length (B1, after B16): a deterministic needle-in-a-haystack chat prompt of
+about N tokens (`long_ids`: seeded filler sentences, a secret code at 40% depth, the question last), prefilled in the
+chunks the AgentX scheduler issues (`grid_chunks`: the largest warmed (T, C) per step, so 1024-token chunks while the
+context bucket is <= 131,072 and 512 above on AGENTX_2CHIP), then --long-new greedy tokens. The 16k prompt above runs
+only the 16,384 bucket; these reach the 65k / 131k / 262k buckets (the sparse QSA prefill back at C >= 65,536). Per
+prompt: the ids, the prefill's last-row global top-5 (the debug head on the last layer's streams of the final chunk,
+gathered over the TP group: the first generated token's top-1 / top-2 margin) and the chunk plan; the comparison adds
+per prompt both trees' last-row margins and the top-1 logit difference.
 """
 
 from __future__ import annotations
@@ -106,6 +115,74 @@ def debug_top(eng, env, n_real: int, k: int = 5) -> list | None:
     return [[[round(float(x), 4), int(j)] for x, j in zip(v[b], i[b])] for b in range(n_real)]
 
 
+FILLER_S = ("the", "a", "every", "one", "that", "this")
+FILLER_A = ("quiet", "red", "old", "bright", "narrow", "distant", "heavy", "small", "green", "silver", "warm", "late")
+FILLER_N = ("river", "market", "teacher", "garden", "engine", "letter", "harbor", "village", "window", "mountain",
+            "station", "library", "orchard", "bridge", "lantern", "kitchen")
+FILLER_V = ("crossed", "opened", "painted", "measured", "followed", "repaired", "carried", "watched", "described",
+            "visited", "counted", "remembered")
+NEEDLE_CODE = "48213"
+
+
+def long_ids(model_dir: str, tok, n_tokens: int, seed: int = 1234) -> list[int]:
+    """A chat prompt of about n_tokens tokens: seeded filler sentences with one needle (a secret code) at 40% depth,
+    then the question. Deterministic for (n_tokens, seed), so both trees see the same ids."""
+    import random
+
+    rng = random.Random(seed + n_tokens)
+
+    def sentence():
+        return (f"{rng.choice(FILLER_S).capitalize()} {rng.choice(FILLER_A)} {rng.choice(FILLER_N)} "
+                f"{rng.choice(FILLER_V)} {rng.randint(2, 999)} {rng.choice(FILLER_A)} {rng.choice(FILLER_N)}s.")
+
+    per = max(1, len(tok.encode(" ".join(sentence() for _ in range(200)), add_special_tokens=False).ids) / 200)
+    n_sent = max(10, int((n_tokens - 120) / per))
+    body = [sentence() for _ in range(n_sent)]
+    body.insert(int(0.4 * n_sent), f"Remember this: the secret code is {NEEDLE_CODE}.")
+    q = "\n\nWhat is the secret code mentioned in the text above? Answer with the number only."
+    return chat_ids(model_dir, tok, " ".join(body) + q)
+
+
+def grid_chunks(profile, n: int) -> list[int]:
+    """The chunk lengths the AgentX scheduler issues for one n-token prompt alone (agentx_scheduler.compose's grid
+    rule): per step the largest chunk whose (T bucket, C bucket of the context after it) is a warmed shape."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import pick_bucket
+
+    pre, ctx = sorted(profile.prefill_buckets), sorted(profile.context_buckets)
+    out, d = [], 0
+    while d < n:
+        c = min(max(pre), n - d)
+        while not profile.prefill_ok(pick_bucket(pre, c), pick_bucket(ctx, d + c)):
+            cap = profile.max_chunk_at(pick_bucket(ctx, d + c))
+            assert cap < c, (d, c, cap)
+            c = cap
+        out.append(c)
+        d += c
+    return out
+
+
+def last_row_top(eng, env, row: int, k: int = 5) -> list:
+    """Global top-k [logit, id] of chunk row `row` from a kept prefill env: the last layer's streams (gathered over
+    the TP group when the prefill is sequence parallel, as Engine._trace), the debug head, the vocab shards gathered."""
+    import torch
+    import torch.distributed as dist
+
+    t = env[eng.last_layer]
+    if t.shape[0] * eng.ecfg.tp == env["positions"].shape[0]:  # token-sharded streams
+        t = t.cpu().contiguous()
+        parts = [torch.empty_like(t) for _ in range(eng.ecfg.tp)]
+        dist.all_gather(parts, t, group=eng._tpg)
+        t = torch.cat(parts)
+    last = t[row:row + 1].to(torch.bfloat16).to(eng.dev)
+    rows = torch.zeros(1, dtype=torch.int64).to(eng.dev)
+    lg = eng._dbg(last, eng.static_env["w.final_hc"], eng.static_env["w.head"], rows, eng.cfg.rms_norm_eps,
+                  eng.cfg.hc_count).float().cpu().contiguous()
+    parts = [torch.empty_like(lg) for _ in range(eng.ecfg.tp)]
+    dist.all_gather(parts, lg, group=eng._tpg)
+    v, i = torch.topk(torch.cat(parts, dim=1)[0], k)
+    return [[round(float(x), 4), int(j)] for x, j in zip(v, i)]
+
+
 def rank_main(rank: int, world: int, a) -> None:
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
     from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
@@ -131,9 +208,12 @@ def rank_main(rank: int, world: int, a) -> None:
     run_regions = eng.run_regions
 
     def keep_decode(key, inputs, keep=False):  # decode envs keep their region outputs for the debug head
-        env = run_regions(key, inputs, keep=keep or key[0] == "decode")
+        keep_pre = key[0] == "prefill" and held.get("keep_prefill")
+        env = run_regions(key, inputs, keep=keep or key[0] == "decode" or keep_pre)
         if key[0] == "decode":
             held["env"] = env
+        if keep_pre:
+            held["penv"] = env
         return env
 
     eng.run_regions = keep_decode
@@ -182,6 +262,37 @@ def rank_main(rank: int, world: int, a) -> None:
                b16_ms=round(statistics.median(ms[1:]), 2) if len(ms) > 1 else None, b16_top=tops,
                b16_rows_identical=all(x == rows_ids[0] for x in rows_ids), host_end=host_rss())
     barrier()
+
+    tok = load_tokenizer(a.model_dir) if a.long else None
+    longs = []
+    for n_tok in [int(x) for x in a.long.split(",") if x.strip()]:
+        lids = long_ids(a.model_dir, tok, n_tok)
+        plan = grid_chunks(profile, len(lids))
+        r = eng.new_request(group=0)
+        t1, s0, out = time.time(), 0, None
+        for j, c in enumerate(plan):
+            wd.step(f"long {len(lids)} chunk {j}/{len(plan)} ({c} at {s0})")
+            final = j == len(plan) - 1
+            held["keep_prefill"] = final
+            fol = lids[s0 + c] if s0 + c < len(lids) else None
+            out = eng.prefill_step([(r, lids[s0:s0 + c])], follow=[fol])[0][0]
+            s0 += c
+        held["keep_prefill"] = False
+        pre_s = time.time() - t1
+        wd.step(f"long {len(lids)} last-row top-5")
+        top = last_row_top(eng, held.pop("penv"), plan[-1] - 1)
+        gen, ms = [out], []
+        for i in range(a.long_new - 1):
+            nxt, m, _ = step([r], [gen[-1]], f"long {len(lids)} decode step {i}")
+            gen.append(nxt[0])
+            ms.append(m)
+        eng.release(r)
+        longs.append(dict(target=n_tok, prompt_len=len(lids), chunks={str(c): plan.count(c) for c in sorted(set(plan))},
+                          prefill_s=round(pre_s, 1), ids=gen, text=tok.decode(gen), last_top=top,
+                          decode_ms=round(statistics.median(ms[1:]), 2) if len(ms) > 1 else None))
+        barrier()
+    row["long"] = longs
+    barrier()
     wd.step("done")
     if rank == 0:
         Path(a.row_file).write_text(json.dumps(row))
@@ -222,6 +333,16 @@ def compare(ref: dict, cur: dict) -> dict:
                         ref_margin_there=round(t[0][0] - t[1][0], 4) if t else None,
                         ref_top2_there=t[:2] if t else None,
                         ref_min_margin_before=round(min(margins), 4) if margins else None))
+    for x, y in zip(ref.get("long", []), cur.get("long", [])):  # long prompts: ids, and the last row's margins
+        ta, tb = x["ids"], y["ids"]
+        n = min(len(ta), len(tb))
+        d = next((i for i in range(n) if ta[i] != tb[i]), None)
+        ma, mb = x["last_top"], y["last_top"]
+        per.append(dict(seq=f"long{x['prompt_len']}", compared=n, equal_prefix=n if d is None else d,
+                        first_divergence=d, prompt_ids_equal=x["prompt_len"] == y["prompt_len"],
+                        ref_last_margin=round(ma[0][0] - ma[1][0], 4), cur_last_margin=round(mb[0][0] - mb[1][0], 4),
+                        last_top1_equal=ma[0][1] == mb[0][1], last_top1_logit_diff=round(mb[0][0] - ma[0][0], 4),
+                        ref_text=x["text"], cur_text=y["text"]))
     return dict(per_seq=per, all_equal=all(x["first_divergence"] is None for x in per),
                 tokens_equal=sum(x["equal_prefix"] for x in per), tokens_compared=sum(x["compared"] for x in per))
 
@@ -235,6 +356,8 @@ def main() -> int:
     ap.add_argument("--model-dir", default="/model")
     ap.add_argument("--new", type=int, default=48, help="greedy tokens per sequence")
     ap.add_argument("--stall-s", type=float, default=1800.0)
+    ap.add_argument("--long", default="", help="comma list of long-prompt lengths in tokens (e.g. 90000,200000)")
+    ap.add_argument("--long-new", type=int, default=16, help="greedy tokens per long prompt")
     ap.add_argument("--variant-of", default=None, help=argparse.SUPPRESS)  # child mode: name:index:src:row_file
     a = ap.parse_args()
     if a.variant_of:
@@ -246,7 +369,7 @@ def main() -> int:
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     variants = [(a.control_name, str(Path(a.control).resolve())), (a.name, str(here))]
-    res = dict(prompt=PROMPT, new=a.new, variants={})
+    res = dict(prompt=PROMPT, new=a.new, long=a.long, long_new=a.long_new, variants={})
     path = out / "agree_trees.json"
     rc_all = 0
     for j, (name, src) in enumerate(variants):
@@ -254,7 +377,8 @@ def main() -> int:
         env = dict(os.environ, PYTHONPATH=src)
         t = time.time()
         cmd = [sys.executable, "-P", str(Path(__file__).resolve()), "--control", a.control, "--model-dir",
-               a.model_dir, "--new", str(a.new), "--stall-s", str(a.stall_s), "--variant-of",
+               a.model_dir, "--new", str(a.new), "--stall-s", str(a.stall_s), "--long", a.long, "--long-new",
+               str(a.long_new), "--variant-of",
                f"{name}:{j}:{src}:{row_file}"]
         rc = subprocess.run(cmd, env=env, cwd=tempfile.mkdtemp(prefix=f"agree-{name}-")).returncode
         print(f"variant {name} {'ok' if rc == 0 else f'FAILED (exit {rc})'} after {time.time() - t:.0f}s", flush=True)
@@ -276,6 +400,9 @@ def main() -> int:
         print(f"TIMES {n}: construct {v['construct_s']}s prefill {v['prefill_s']}s B1 {v['b1_ms']} ms (first "
               f"{v['b1_first_s']}s) B16 {v['b16_ms']} ms (first {v['b16_first_s']}s) rows identical "
               f"{v['b16_rows_identical']} RssAnon rank 0 {v['host_end'].get('RssAnon', 0) / 1e9:.2f} GB", flush=True)
+        for x in v.get("long", []):
+            print(f"LONG {n}: prompt {x['prompt_len']} chunks {x['chunks']} prefill {x['prefill_s']}s decode "
+                  f"{x['decode_ms']} ms last top-2 {x['last_top'][:2]} text {x['text']!r}", flush=True)
     return 0 if res["agreement"]["all_equal"] else 2
 
 

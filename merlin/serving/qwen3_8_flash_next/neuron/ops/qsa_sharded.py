@@ -63,6 +63,9 @@ _GID_BIG = 2.0 ** 17                   # tie-gid fill of a candidate that is not
 
 # Static per-shape choices (measured on device at profile X, C = 16k ... 262k):
 SPLIT_OFF = {(128, 262144), (512, 262144)}  # prefill (T, C) whose front keeps select_count (the split costs more)
+PREFILL_SELECT = "fused"               # sparse prefill front selection with select "nki": "fused" (select_fused, 3 NKI
+                                       # kernels) or "rotational" (the control: select_split / select_count above)
+FRONT_TEST_ROWS = (512, 1024)          # prefill rows front_self_test checks at each width (AGENTX_2CHIP's buckets)
 DECODE_R16 = (1,)                      # decode rows whose counting threshold is count_threshold_r16
 DECODE_NKI = (4, 8)                    # decode rows whose counting threshold is the NKI kernel (select "nki")
 DECODE_TAIL4 = (4, 8)                  # decode rows whose selection is select_count4 (int32 tail), else select_count3
@@ -395,6 +398,218 @@ def bias_self_test(device, NL: int, rows=(128, 512), compile_fn=None):
             bad = (got != want).any(dim=-1)[0].nonzero().flatten().tolist()
             raise RuntimeError(f"qsa prefill group-bias kernel self-test failed (rows {R}, groups {NL}): rows "
                                f"{bad[:16]} differ ({int((got != want).sum())} entries)")
+    if PREFILL_SELECT == "fused":  # the fused front (select_fused) replaces this kernel's served input path
+        front_self_test(device, NL, compile_fn=compile_fn)
+
+
+def _ag_tp_repeat(x):
+    """Self-test stand-in of the TP group's all-gather: the rank's tensor 8 times (same shapes as the collective)."""
+    return torch.cat([x] * (2 * KV_SHARDS), 0)
+
+
+def front_test_scores(T: int, NL: int, salt):
+    """[1, T, NL] fp32 synthetic indexer scores, built in-graph from salt [1] fp32 (`_pool_rows`' integer hashes,
+    values in (-0.75, 0.75)) with crafted rows, by row r % 8: 1 an exact tie at the top on a quarter of the columns
+    (thr inside it, partial quotas); 2 the same on half of them (the local top-512 boundary inside the tie); 3 every
+    value <= 0 with exact zeros on a third of the columns (the tie-eps order picks); 6 one value everywhere (every
+    visible group tied). Blends s (1 - m) + v m with m in {0, 1} keep the tie values exact."""
+    dev = salt.device
+    r = torch.arange(T, dtype=torch.float32, device=dev).view(T, 1)
+    c = torch.arange(NL, dtype=torch.float32, device=dev).view(1, NL)
+    h = (torch.remainder(r * 37.0 + c * 101.0 + salt, 251.0) / 251.0
+         + torch.remainder(r * 53.0 + c * 29.0 + 7.0 * salt, 241.0) / 241.0
+         + torch.remainder(r * 7.0 + c * 13.0 + 11.0 * salt, 239.0) / 239.0 - 1.5) * 0.5
+
+    def ind(x, m, j):  # 1.0 where x % m == j, else 0.0 (exact)
+        return 1.0 - (torch.remainder(x, m) - j).abs().clamp_max(1.0)
+
+    m1 = ind(r, 8.0, 1.0) * ind(c, 4.0, 1.0)
+    m2 = ind(r, 8.0, 2.0) * ind(c, 2.0, 0.0)
+    m3 = ind(r, 8.0, 3.0)
+    m6 = ind(r, 8.0, 6.0)
+    s = h * (1.0 - m1) + m1
+    s = s * (1.0 - m2) + m2
+    s = s * (1.0 - m3) + ((-h.abs() - 2.0 ** -8) * (1.0 - ind(c, 3.0, 0.0))) * m3
+    s = s * (1.0 - m6) + 0.25 * m6
+    return s[None]
+
+
+def front_test_positions(T: int, NL: int) -> torch.Tensor:
+    """[T] int64 positions for `front_self_test` (any order: every row is independent): mostly large and varied, plus
+    position 0, 511 / 512 / 513 visible groups (thr = _NEG / the last visible / above it), a few thousand visible
+    groups, and open groups on every shard."""
+    C = NL * Q.RATIO * KV_SHARDS
+    pos = torch.tensor([C - 1 - (r * 997) % (C // 2) for r in range(T)], dtype=torch.int64)
+    special = [0, 4 * 511 + 3, 4 * 512, 4 * 513 + 1, 4 * 700 + 2, 4 * (8 * (4 * 50 + 1) + 3), 4 * 3000 + 1,
+               4 * 2049, 4 * 512 + 3, 4 * 1024 + 1]
+    for i, p in enumerate(special):
+        for j in (i, T // 2 + i):  # in both heads' row halves
+            pos[j] = min(p, C - 1)
+    return pos
+
+
+def front_test_qk(T: int, NL: int, salt):
+    """In-graph indexer queries [T, 4, 128] bf16 and compressed keys [1, NL, 128] bf16 from salt [1] fp32: integer
+    hashes / 64 in [-1, 1) (exact in bf16), so every q . k is an integer / 4096 below 2^19 / 4096: exact in fp32 in
+    any summation order, while a bf16-rounded dot (8 bits) is not. `front_self_test`'s whole-front check."""
+    dev = salt.device
+
+    def grid(n, a, b, c):
+        i = torch.arange(n, dtype=torch.float32, device=dev).view(n, 1)
+        d = torch.arange(Q.IDX_DIM, dtype=torch.float32, device=dev).view(1, Q.IDX_DIM)
+        v = (torch.remainder(i * a + d * b + salt, 61.0) + torch.remainder(i * c + d * 29.0 + 7.0 * salt, 67.0)
+             - 64.0) / 64.0
+        return v.to(torch.bfloat16)
+
+    q = grid(T * Q.IDX_HEADS, 37.0, 101.0, 53.0).view(T, Q.IDX_HEADS, Q.IDX_DIM)
+    k = grid(NL, 13.0, 7.0, 31.0).view(1, NL, Q.IDX_DIM)
+    return q, k
+
+
+FRONT_WHOLE_ROWS = 512  # the whole-front check's prefill rows (j123 / j127: the fused front differed at T = 512)
+
+
+def _front_whole(T: int, NL: int, fused: bool):
+    """A region body (pos [T], shard [1], tp_rank [1], salt [1]) -> the front's group bias [1, T, NL] bf16 from
+    `front_test_qk`'s queries and keys, through either path of `prefill_front` past the projections, the all-gathers
+    emulated by concatenation: fused (K_S scores + `select_fused`; also returns the queries, keys and scores) or the
+    control (torch fp32 scores, the barrier, select_split / select_count with the NKI top-k and `group_bias_nki`)."""
+    def run(pos_d, shard_d, tp_d, salt_d):
+        q, k = front_test_qk(T, NL, salt_d)
+        pos = pos_d.view(1, T)
+        if fused:
+            sc = front_scores_nki(q, k)
+            return q, k, sc, select_fused(sc, pos, shard_d, tp_d, _ag_repeat, _ag_tp_repeat)
+        sc = G.fusion_barrier(Q.indexer_scores(q[None], k))
+        mask_fn = selection_output("nki", pos, shard_d)
+        if (T, NL * Q.RATIO * KV_SHARDS) in SPLIT_OFF:
+            return select_count(sc, pos, shard_d, Q._topk_nki_vi, _ag_repeat, mask_fn)
+        return select_split(sc, pos, shard_d, tp_d, Q._topk_nki_vi, _ag_repeat, _ag_tp_repeat, mask_fn)
+    return run
+
+
+def front_self_test(device, NL: int, rows=FRONT_TEST_ROWS, shard: int = 1, tp_rank: int = 5, compile_fn=None,
+                    log=print) -> dict:
+    """Device startup check of the fused prefill front (`select_fused`'s three kernels and their glue) at each row
+    count of `rows` and NL local groups, as TP rank tp_rank (KV head tp_rank // 4: rows R_h at a runtime offset) and
+    shard `shard` (its quarter of R_h at a runtime offset). One compiled region per shape builds the scores in-graph
+    (`front_test_scores`, from a [1] salt: the region's inputs are small; a compiled region keeps its inputs alive)
+    and runs `_fused_parts` with the two all-gathers emulated by concatenation (`_ag_repeat`, `_ag_tp_repeat`); the
+    scores come back with the results and every reference runs on the host, bit for bit:
+      cand:  K_A's (value, gid) = the stable local top-512 (`_topk_stable_vi32`) of the masked rows R_h, values at
+             their gids;
+      stats: K_B's quarter rows = `count_threshold` (thr, on; G* where on) + the quota of the 4 (emulated) shards;
+      bias:  K_C's output = `group_bias(_mask_from(masked, thr, on, quota), og)` with the emulated exchange's stats.
+    Then the whole front past the projections at FRONT_WHOLE_ROWS rows (`_front_whole`: two regions, as the fused and
+    the control front compile apart): K_S's scores = the host's fp32 `indexer_scores` bit for bit (exact dots), and
+    on this rank's quarter of R_h (the rows both emulations get right) the fused bias = the control's bias = the
+    host's stable selection, bit for bit.
+    Raises RuntimeError with both sides on a mismatch; returns the statistics."""
+    cf = compile_fn or (lambda f: f)
+    s, tp = shard, tp_rank
+    h = tp // KV_SHARDS
+    stats = {}
+    for T in rows:
+        if not fused_ok(T, NL):
+            continue
+        Th, RQ = T // 2, T // 8
+        pos = front_test_positions(T, NL)
+        shard_t = torch.tensor([s], dtype=torch.int64)
+
+        def run(pos_d, shard_d, tp_d, salt_d, T=T):
+            scores = front_test_scores(T, NL, salt_d)
+            cand, stq, _, gb = _fused_parts(scores, pos_d.view(1, T), shard_d, tp_d, _ag_repeat, _ag_tp_repeat)
+            return scores, cand, stq, gb
+
+        outs = cf(run)(pos.to(device), shard_t.to(device), torch.tensor([tp], dtype=torch.int64).to(device),
+                       torch.tensor([float(T + NL % 97)], dtype=torch.float32).to(device))
+        sc, cand, stq, gb = (t.cpu() for t in outs)
+        del outs
+
+        def fail(what, got, want):
+            raise RuntimeError(f"qsa fused prefill front self-test failed ({what}; rows {T}, groups {NL}, tp rank "
+                               f"{tp}, shard {s}):\n  kernel:    {got}\n  reference: {want}")
+
+        masked = _masked_values(sc, pos.view(1, T), shard_t)
+        lv, lgid = _local_candidates(masked[:, h * Th:(h + 1) * Th], shard_t, _topk_stable_vi32)
+        # ---- K_A: the stable local top-512 set and its values, bit for bit
+        gk, ok_ = torch.sort(cand[1], dim=-1)
+        gw, ow = torch.sort(lgid[0], dim=-1)
+        vk, vw = torch.gather(cand[0], -1, ok_), torch.gather(lv[0], -1, ow)
+        bad = ((gk != gw) | (vk.view(torch.int32) != vw.view(torch.int32))).any(-1).nonzero().flatten().tolist()
+        if bad:
+            r = bad[0]
+            fail(f"K_A candidates, R_h row {r} ({len(bad)} rows differ)", (gk[r, :8].tolist(), vk[r, :8].tolist()),
+                 (gw[r, :8].tolist(), vw[r, :8].tolist()))
+        # ---- K_B: threshold, on, G*, quotas of this rank's quarter of R_h
+        cv, cg = _gather_candidates(lv, lgid, _ag_repeat)
+        thr, on, g_star = count_threshold(cv, cg, _gid_bits(NL))
+        quota = Q._count((lv == thr) & on & (lgid <= g_star))
+        qr = slice(s * RQ, (s + 1) * RQ)
+        want = torch.cat([thr[0, qr], on[0, qr].float(), g_star[0, qr]] + [quota[0, qr]] * KV_SHARDS, dim=-1)
+        onq = on[0, qr, 0]
+        diff = ((stq[:, 0].view(torch.int32) != want[:, 0].view(torch.int32)) | (stq[:, 1] != want[:, 1])
+                | (onq & (stq[:, 2] != want[:, 2])) | (stq[:, 3:7] != want[:, 3:7]).any(-1))
+        if bool(diff.any()):
+            r = int(diff.nonzero()[0])
+            fail(f"K_B stats, quarter row {r} ({int(diff.sum())} rows differ)", stq[r, :7].tolist(),
+                 want[r].tolist())
+        # ---- K_C: the group bias with the emulated exchange (every T / 8 row block gets this rank's quarter)
+        full = torch.cat([thr[0, qr], on[0, qr].float(), quota[0, qr]], dim=-1).repeat(2 * KV_SHARDS, 1)[None]
+        og = open_group_local(pos.view(1, T), shard_t)
+        gw_ = group_bias(_mask_from(masked, full[..., 0:1], full[..., 1:2] > 0.5, full[..., 2:3]), og)
+        if not torch.equal(gb, gw_):
+            rr = (gb != gw_).any(-1)[0].nonzero().flatten().tolist()
+            r = rr[0]
+            cols = (gb[0, r] != gw_[0, r]).nonzero().flatten().tolist()
+            fail(f"K_C bias, rows {rr[:16]} ({int((gb != gw_).sum())} entries)",
+                 (cols[:8], gb[0, r, cols[:8]].tolist()), gw_[0, r, cols[:8]].tolist())
+        sel = (gw_ == 0).sum(-1)[0]
+        stats[f"T{T}"] = dict(on_rows=int(on.sum()), tied_quota_rows=int(((quota > 0) & on).sum()),
+                              sel_min=int(sel.min()), sel_max=int(sel.max()))
+    T = FRONT_WHOLE_ROWS
+    if fused_ok(T, NL):
+        stats[f"whole{T}"] = _front_whole_check(device, NL, T, s, tp, cf)
+    log(f"qsa fused prefill front self-test passed (groups {NL}, tp rank {tp}, shard {s}): {stats}")
+    return stats
+
+
+def _front_whole_check(device, NL: int, T: int, s: int, tp: int, cf) -> dict:
+    """`front_self_test`'s whole-front check (see there) -> statistics; RuntimeError on a mismatch."""
+    h = tp // KV_SHARDS
+    pos = front_test_positions(T, NL)
+    shard_t = torch.tensor([s], dtype=torch.int64)
+    args = (pos.to(device), shard_t.to(device), torch.tensor([tp], dtype=torch.int64).to(device),
+            torch.tensor([float(T + NL % 89)], dtype=torch.float32).to(device))
+    outs = cf(_front_whole(T, NL, True))(*args)
+    q, k, sc, gf = (t.cpu() for t in outs)
+    del outs
+    gc = cf(_front_whole(T, NL, False))(*args).cpu()
+    host = Q.indexer_scores(q[None], k)
+
+    def fail(what, got, want):
+        raise RuntimeError(f"qsa fused prefill front self-test failed (whole front, {what}; rows {T}, groups {NL}, "
+                           f"tp rank {tp}, shard {s}):\n  kernel:    {got}\n  reference: {want}")
+
+    bad = sc.view(torch.int32) != host.view(torch.int32)
+    if bool(bad.any()):
+        _, r, c = (int(i) for i in bad.nonzero()[0])
+        fail(f"K_S scores, {int(bad.sum())} entries differ (row {r}, group {c})", sc[0, r, c].item(),
+             host[0, r, c].item())
+    og = open_group_local(pos.view(1, T), shard_t)
+    gh = group_bias(select_count(host, pos.view(1, T), shard_t, _topk_stable_vi32, _ag_repeat), og)
+    r0 = h * (T // 2) + s * (T // 8)
+    qr = slice(r0, r0 + T // 8)
+    for name, g in (("fused", gf), ("control", gc)):
+        d = (g[0, qr] != gh[0, qr]).any(-1)
+        if bool(d.any()):
+            r = int(d.nonzero()[0])
+            cols = (g[0, r0 + r] != gh[0, r0 + r]).nonzero().flatten().tolist()
+            fail(f"{name} front bias vs the host's selection, {int(d.sum())} of {T // 8} quarter rows differ "
+                 f"(row {r0 + r}, groups {cols[:8]})", g[0, r0 + r, cols[:8]].tolist(),
+                 gh[0, r0 + r, cols[:8]].tolist())
+    sel = (gh[0, qr] == 0).sum(-1)
+    return dict(rows=T // 8, sel_min=int(sel.min()), sel_max=int(sel.max()))
 
 
 def select_count(scores, positions, shard, topk_fn, ag, mask_fn=None):
@@ -437,6 +652,116 @@ def select_split(scores, positions, shard, tp_rank, topk_fn, ag, ag_tp, mask_fn=
         own = torch.where(sv == s_, allx[:, s_], own)
     full = torch.cat([own[0], own[1]], dim=1)                            # [B, Tq, 3]: rows R_0, then R_1
     return (mask_fn or _mask_from)(masked, full[..., 0:1], full[..., 1:2] > 0.5, full[..., 2:3])
+
+
+# ----------------------------------------------------------------------------- fused prefill front (plan 20)
+def _make_front_kernels():
+    """{"local": K_A, "count": K_B, "bias": K_C} wrap_nki(nki.jit(kernel)) of `qsa_sharded_front_nki`; {} on a
+    CPU-only host."""
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import qsa_sharded_front_nki as FK
+    except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
+        return {}
+    return {"local": wrap_nki(nki.jit(FK.qsa_front_local512)), "count": wrap_nki(nki.jit(FK.qsa_front_count)),
+            "bias": wrap_nki(nki.jit(FK.qsa_front_bias)), "scores": wrap_nki(nki.jit(FK.qsa_front_scores))}
+
+
+_JIT_FRONT = _make_front_kernels()  # built at import time: defining an nki.jit kernel while dynamo traces fails
+FRONT_PROGRAMS = 2                   # the LNC2 grid the front kernels launch on (rows split over the programs)
+
+
+def _front_kernel(name):
+    kern = _JIT_FRONT.get(name)
+    if kern is None:
+        raise RuntimeError(f"the fused QSA prefill front kernel {name!r} needs nki / libtorch_neuronx_lite (CPU-only "
+                           f"host?)")
+    return kern[FRONT_PROGRAMS]
+
+
+def fused_ok(T: int, NL: int) -> bool:
+    """Shapes the fused front kernels take: T rows (K_A: T / 4 rows per program, <= 128 or a multiple of 128; K_S: T /
+    2 the same; K_B: T / 16 rows per program <= 128) and NL local groups (NL / 16 a power of 2, >= 512). Every sparse
+    prefill shape of the served profiles (T in 128 / 512 / 1024 / 2048, NL = C / 16 in 1,024 .. 16,384)."""
+    q, h = T // 4, T // 2
+    n = NL // 16
+    return (T % 32 == 0 and (q <= 128 or q % 128 == 0) and (h <= 128 or h % 128 == 0) and T // 16 <= 128
+            and NL % 16 == 0 and n & (n - 1) == 0 and NL >= K_SEL)
+
+
+def front_aux(positions, shard, NL: int):
+    """positions [B, Tq], shard [1] -> (nvl [B * Tq, 1] fp32: the row's visible local groups (local group lg is
+    visible iff lg < nvl: gid(lg) < (p + 1) // 4 is a prefix in local order), 8 s [B * Tq, 1] fp32). Exact."""
+    V = (positions.long() + 1) // Q.RATIO                                 # visible global groups
+    s = shard.view(1, 1).long()
+    nvl = (V // (GPB * KV_SHARDS)) * GPB + (V % (GPB * KV_SHARDS) - s * GPB).clamp(0, GPB)
+    nvl = nvl.clamp_max(NL).to(torch.float32).reshape(-1, 1)
+    return nvl, (s * GPB).to(torch.float32).expand(nvl.shape[0], 1)
+
+
+def front_scores_nki(q_idx, ctx):
+    """K_S: q_idx [T, 4, 128] bf16, ctx [1, NL, 128] bf16 -> scores [1, T, NL] fp32 = `qsa.indexer_scores(q_idx[None],
+    ctx)` with fp32 dots by construction (TensorE into fp32 PSUM; no compiler choice of the matmul's precision)."""
+    T, Hi, Dk = q_idx.shape
+    NL = ctx.shape[-2]
+    out = _front_kernel("scores")(q_idx.reshape(T, Hi * Dk).contiguous(), ctx.reshape(NL, Dk).contiguous())
+    return out.view(1, T, NL)
+
+
+def local_topk512_nki(scores, nvl, s8, tp_rank):
+    """K_A: scores [B, Tq, NL] fp32 (the rank's indexer scores) -> cand [2, Tq / 2, 512] fp32, the exact local
+    top-512 (values, gids; ties to the lowest gids) of the masked values of rows R_h, h = tp_rank // 4."""
+    B, Tq, NL = scores.shape
+    aux = torch.cat([nvl, s8, torch.zeros_like(nvl), torch.zeros_like(nvl)], dim=-1)  # [T, 4]
+    rowoff = ((tp_rank.view(1, 1).long() // KV_SHARDS) * (B * Tq // 2)).to(torch.int32)
+    return _front_kernel("local")(scores.reshape(B * Tq, NL).contiguous(), aux.contiguous(), rowoff)
+
+
+def count_stats_nki(cand_all, shard):
+    """K_B: cand_all [4 T, 512] (the "kv" all-gather of the 4 ranks' cand) -> stats [T / 8, 8] fp32 of this rank's
+    quarter of R_h: (thr, on, G*, quota_0 .. quota_3, 0)."""
+    T = cand_all.shape[0] // KV_SHARDS
+    qoff = (shard.view(1, 1).long() * (T // 8)).to(torch.int32)
+    return _front_kernel("count")(cand_all.contiguous(), qoff)
+
+
+def group_bias_scores_nki(scores, st):
+    """K_C: scores [B, Tq, NL] fp32, st [B * Tq, 8] (thr, on, quota, og, nvl, 8 s, 0, 0) -> the masked kernel's group
+    bias [B, Tq, NL] bf16 (`group_bias_nki`'s output, bit for bit)."""
+    B, Tq, NL = scores.shape
+    out = _front_kernel("bias")(scores.reshape(B * Tq, NL).contiguous(), st.contiguous())
+    return out.view(B, Tq, NL)
+
+
+def _fused_parts(scores, positions, shard, tp_rank, ag, ag_tp):
+    """select_fused's pieces -> (cand [2, T/2, 512], this rank's stats [T/8, 8], st [T, 8], gb [1, T, NL] bf16)."""
+    B, Tq, NL = scores.shape
+    T = B * Tq
+    nvl, s8 = front_aux(positions, shard, NL)
+    cand = local_topk512_nki(scores, nvl, s8, tp_rank)
+    stats_q = count_stats_nki(ag(cand).reshape(KV_SHARDS * T, K_SEL), shard)
+    stats = ag_tp(stats_q).reshape(T, 8)                                 # TP rank 4 h' + s' = chunk rows in order
+    sv = shard.view(1, 1).long()
+    quota = stats[:, 3:4]
+    for s_ in range(1, KV_SHARDS):                                       # this shard's quota column
+        quota = torch.where(sv == s_, stats[:, 3 + s_:4 + s_], quota)
+    og = open_group_local(positions, shard).reshape(T, 1)
+    st = torch.cat([stats[:, 0:2], quota, og, nvl, s8, torch.zeros_like(nvl), torch.zeros_like(nvl)], dim=-1)
+    return cand, stats_q, st, group_bias_scores_nki(scores, st)
+
+
+def select_fused(scores, positions, shard, tp_rank, ag, ag_tp):
+    """`select_split` + `group_bias_nki` (the served select "nki" output: the masked kernel's group bias [B, Tq, NL]
+    bf16, the open group included) as three NKI launches around the same two collectives (qsa.md "Fused prefill front
+    selection"): K_A the exact local top-512 of rows R_h from the scores (masked values in the kernel); the "kv"
+    all-gather of (value, gid); K_B the counting threshold and the 4 shards' quotas of this rank's quarter of R_h only
+    (the 4 ranks of a KV head counted all of R_h identically before); the TP all-gather of [T / 8, 8] stats (rank
+    order = row order); K_C the group bias from the scores. Bit-identical to select_split's bias with a stable local
+    top-k (every case, a shard with >= 512 groups >= thr included: its stable candidates hold every needed tie), so
+    to the served path wherever its NKI top-k's tie order does not matter. Needs `fused_ok`."""
+    return _fused_parts(scores, positions, shard, tp_rank, ag, ag_tp)[3]
 
 
 def _open_group_tail(pos, shard):
@@ -1091,7 +1416,9 @@ def prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, kv_sha
     selection runs `select_split` when tp_rank / ag_tp are given (outside SPLIT_OFF), else `select_count`; with
     select_impl "nki" (device) the scores are materialised before it (`gdn.fusion_barrier`), its top-k is an NKI
     kernel and its output is the masked kernel's group bias [1, T, C/16] bf16 (`group_bias_nki`, the open group
-    included) in place of the bool mask."""
+    included) in place of the bool mask. select_impl "nki" with PREFILL_SELECT "fused" (the default; tp_rank / ag_tp
+    given, `fused_ok`, scores_impl "torch"): the scores from K_S (`front_scores_nki`: fp32 dots by construction) and
+    the same bias from `select_fused` at every sparse shape (SPLIT_OFF governs the control only)."""
     T = x.shape[0]
     pos = positions.view(1, T)
     lbt = block_table.view(1, -1)
@@ -1101,7 +1428,11 @@ def prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, kv_sha
     groups, valid = _dummy_selection(1, T, x.device)
     if dense(C):
         return q, gate, groups, valid
-    scores = Q.SCORES_IMPLS[scores_impl](q_idx[None], Q.gather_context(cache["comp"], lbt))
+    ctx = Q.gather_context(cache["comp"], lbt)
+    if (select_impl == "nki" and scores_impl == "torch" and PREFILL_SELECT == "fused" and tp_rank is not None
+            and ag_tp is not None and fused_ok(T, ctx.shape[-2])):  # K_S: fp32 dots whatever the graph (j127)
+        return q, gate, select_fused(front_scores_nki(q_idx, ctx), pos, kv_shard, tp_rank, ag, ag_tp), valid
+    scores = Q.SCORES_IMPLS[scores_impl](q_idx[None], ctx)
     if select_impl == "nki":  # device: materialise the scores (fused into the selection, the T=2048 x 262k front
         scores = G.fusion_barrier(scores)  # compiled to a 1,176 ms program, j18; 18.6 ms with this copy, j53)
     topk_fn = Q._topk_nki_vi if select_impl == "nki" else Q._topk_torch_vi
