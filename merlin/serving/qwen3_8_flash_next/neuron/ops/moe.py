@@ -932,19 +932,160 @@ def routed_fp8_grouped(x, topk_w, topk_ids, w, expert_start=0, groups: int = FP8
     return out.to(x.dtype)
 
 
+# Prefill on FP8 experts, gathered (plan 15): blocks of up to FP8_GATHER_ROWS routed rows of one local expert,
+# straight from the FP8 bytes (ops/moe_prefill_fp8_nki.py). Rows per block: a power of two dividing 128 (T % 128 == 0).
+FP8_GATHER_ROWS = 64
+
+
+def _make_gathered_fp8_kernel():
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from merlin.serving.qwen3_8_flash_next.neuron.ops.moe_prefill_fp8_nki import moe_gathered_fp8
+    except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
+        return None
+    return wrap_nki(nki.jit(moe_gathered_fp8))
+
+
+_GATHERED_FP8 = _make_gathered_fp8_kernel()  # built at import time (as _ACTIVE)
+
+
+def gathered_scales(w_gu_s, w_down_s):
+    """The kernel's per-partition scale tables (torch, broadcasts): (w_gu_sp [E_L, 128 * KH * 2 * nit],
+    w_down_sp [E_L, 128 * nit * KH]) bf16 with KH = H / 128, nit = I / 128. Gate/up: SBUF partition p holds rows
+    h = p * KH + k (k < KH) of the expert's [H, 2I] block, whose scale block is h // 128, so entry (p, k, g, ib) =
+    w_gu_s[e, (p KH + k) // 128, g, ib]: the scales repeated 128 times along H, read as [128, KH]. Down: w_down_s[e]
+    repeated on every partition. Materialized as a broadcast multiply by 1 (exact; `fp8_ops.dequant`'s pattern)."""
+    EL, KH, _, nit = w_gu_s.shape
+    P = fp8_ops.BLOCK
+    one = torch.ones(P, dtype=w_gu_s.dtype, device=w_gu_s.device)
+    sg = (w_gu_s.view(EL, KH, 1, 2, nit) * one.view(1, 1, P, 1, 1)).reshape(EL, P * KH * 2 * nit)  # h = blk*128 + q
+    sd = (w_down_s.view(EL, 1, nit * KH) * one.view(1, P, 1)).reshape(EL, P * nit * KH)
+    return sg, sd
+
+
+def _token_lists_nki_eligible(device, T: int, EL: int) -> bool:
+    """find_nonzero_indices on one chunk of T rows: neuron tensors, T % 128 == 0, T <= 16384, E_L even."""
+    return _MBW is not None and device.type == "neuron" and T % 128 == 0 and 0 < T <= 16384 and EL % 2 == 0
+
+
+def token_lists(mask):
+    """[E, T] int64 for a bool [T, E] assignment mask: row e = the token ids with mask[t, e], ascending, then
+    T (padding). Device: nkilib find_nonzero_indices (-1 padded, replaced by T); host: a sort."""
+    T, EL = mask.shape
+    if _token_lists_nki_eligible(mask.device, T, EL):
+        idx, _ = _wrap_nki(_MBW.find_nonzero_indices_jit)[2](
+            input_tensor=mask.float(), col_start_id=torch.zeros(1, dtype=torch.int32, device=mask.device),
+            n_cols=EL, chunk_size=T)  # [EL, T] int32, ascending ids then -1
+        idx = idx.long()
+        return torch.where(idx >= 0, idx, T)
+    t = torch.arange(T, device=mask.device).view(1, T)
+    return torch.where(mask.t(), t, T).sort(dim=1).values
+
+
+def gathered_rows(aff2, idx, rows: int = FP8_GATHER_ROWS, nprog: int = _FP8_NPROG):
+    """The token lists of `moe_gathered_fp8` for dense affinities aff2 [T, E_L + 2] (last two columns 0) and their
+    `token_lists` idx [E_L + 2, T] (ascending ids, padding T): (tok [NR, rows] int32, tokf [NR, rows] int32, affl
+    [T (E_L + 2), 1] fp32), NR = (E_L + 2) T / rows. Elementwise ops and a free view only.
+
+    tok row e * (T / rows) + j = expert e's routed token ids j * rows .. (j + 1) * rows - 1, padded with nprog * T
+    (out of bounds of the kernel's x-row gather and of every program's partial rows). tokf = the same entries as
+    indices into affl = aff2 flattened (row-major, a view): t * (E_L + 2) + e, so the kernel reads each listed row's
+    weight with an indirect DMA, the pattern of its x-row gather. A pad (t = T) gives T (E_L + 2) + e, out of bounds
+    of affl, so a pad reads nothing. (Replaces a torch index_select lookup of the weights: the schedule graph holding
+    it failed neuronx-cc 2.28, [NCC_IRAC901], j110.) The two empty columns give all-pad rows (from E_L T / rows on)."""
+    T, EL2 = aff2.shape
+    nper = T // rows
+    tok = torch.where(idx < T, idx, nprog * T).reshape(EL2 * nper, rows).to(torch.int32)
+    tokf = (idx * EL2 + torch.arange(EL2, device=aff2.device).view(EL2, 1)).reshape(EL2 * nper, rows).to(torch.int32)
+    return tok, tokf, aff2.reshape(T * EL2, 1)
+
+
+def gathered_blocks(aff2, rows: int = FP8_GATHER_ROWS, nprog: int = _FP8_NPROG):
+    """The block schedule of `moe_gathered_fp8` for dense affinities aff2 [T, E_L + 2] (last two columns 0): (b2e
+    [NB, 1] int32, brow [NB, 1] int32, n_iter [1, 1] int32), built only from the ops of plan 2's on-device
+    `active_list` (comparisons, reductions over dim 0, a cumsum over experts, 0-d floor division).
+
+    Expert e has bpe[e] = ceil(n_e / rows) blocks (a count of the block starts j * rows below n_e, no division);
+    block b < A = sum(bpe) is expert e(b) = #{e' : cum[e'] <= b} (cum = cumsum(bpe)) and its j = b - sum_{e' < e(b)}
+    bpe[e'], so the blocks list every expert's rows exactly once, in expert order; brow[b] = e(b) T / rows + j. A
+    position b >= A gets expert 0 and the first all-pad row (E_L T / rows): no row read, no row written. n_iter =
+    ceil(A / (2 nprog)) trips for every program (two blocks per trip; program 0, which holds ceil(A / 2) of the
+    blocks, needs exactly that many, so the uniform count costs no wall time). NB = the worst-case block count +
+    2 nprog covers every position the loop visits ((2 j + s) nprog + p < 2 nprog n_iter <= A + 2 nprog - 1)."""
+    T, EL2 = aff2.shape
+    EL = EL2 - 2
+    nper = T // rows
+    dev = aff2.device
+    cnt = (aff2 != 0).int().sum(0)  # [EL2] rows per expert
+    starts = torch.arange(nper, device=dev) * rows
+    bpe = (starts.view(nper, 1) < cnt.view(1, EL2)).int().sum(0)  # [EL2] ceil(cnt / rows)
+    cum = torch.cumsum(bpe, 0)
+    A = bpe.sum()
+    NB = min(_worst_case_blocks(T, EL, rows), EL * nper) + 2 * nprog
+    b = torch.arange(NB, device=dev)
+    le = (cum.view(EL2, 1) <= b.view(1, NB)).int()  # [EL2, NB]: e' < e(b)
+    e = le.sum(0)
+    j = b - (bpe.view(EL2, 1) * le).sum(0)
+    a = (b < A).int()
+    brow = a * (e * nper + j) + (1 - a) * (EL * nper)
+    b2e = a * e
+    n_iter = (A + 2 * nprog - 1) // (2 * nprog)
+    return (b2e.to(torch.int32).view(NB, 1), brow.to(torch.int32).view(NB, 1), n_iter.to(torch.int32).view(1, 1))
+
+
+def gathered_mapping(aff2, rows: int = FP8_GATHER_ROWS, nprog: int = _FP8_NPROG):
+    """The mapping operands of `moe_gathered_fp8` (torch, static shapes, no host read, no scatter) for dense
+    affinities aff2 [T, E_L + 2] fp32 whose last two columns are 0 (`_dense_affinities_select(.., E_L + 2)`): (tok,
+    tokf, affl, b2e, brow, n_iter), see `gathered_rows` and `gathered_blocks`."""
+    T = aff2.shape[0]
+    if T % rows:
+        raise ValueError(f"gathered_mapping: T {T} is not a multiple of rows {rows}")
+    return (*gathered_rows(aff2, token_lists(aff2 != 0), rows, nprog), *gathered_blocks(aff2, rows, nprog))
+
+
+def gathered_fp8_inputs(x, topk_w, topk_ids, w, expert_start=0, rows: int = FP8_GATHER_ROWS):
+    """The operands of `moe_gathered_fp8` (torch, static shapes): (x, w_gu, w_gu_sp, w_down, w_down_sp, tok, tokf,
+    affl, b2e, brow, n_iter), weights flattened per expert (free views)."""
+    T, H = x.shape
+    EL, _, _, I = w["w_gu"].shape
+    wl, lid, _ = local_routing(topk_w, topk_ids, expert_start, EL)
+    aff2 = _dense_affinities_select(wl, lid, EL + 2)  # [T, E_L + 2] fp32, the last two columns 0 (lid < E_L)
+    sg, sd = gathered_scales(w["w_gu_s"], w["w_down_s"])
+    return (x.contiguous(), w["w_gu"].reshape(EL, H * 2 * I), sg, w["w_down"].reshape(EL, I * H), sd,
+            *gathered_mapping(aff2, rows))
+
+
+def routed_gathered_fp8(x, topk_w, topk_ids, w, expert_start=0, rows: int = FP8_GATHER_ROWS):
+    """Prefill on FP8 experts without any dequantized copy (`moe_prefill_fp8_nki.moe_gathered_fp8` on the LNC2 grid):
+    every local expert with routed rows runs on blocks of up to `rows` of its rows (gathered by token id), reading
+    its FP8 bytes and block scales once per block; each (token, local expert) assignment is computed exactly once
+    (`gathered_mapping`). Numerics: x * s_gu and h * s_dn each rounded once to BF16, matmuls and the
+    affinity-weighted sums in fp32 (two partials, summed in fp32), the result rounded once to x.dtype. Within the
+    BF16 operator tolerance of the fp32 reference (`fp8_routed_self_test`), not bitwise. Needs T % 128 == 0."""
+    T, H = x.shape
+    if T % 128:
+        raise ValueError(f"routed_gathered_fp8 needs T % 128 == 0, got {T}")
+    if _GATHERED_FP8 is None:
+        raise RuntimeError("routed_gathered_fp8 needs the NKI kernel (nki / libtorch_neuronx_lite not importable)")
+    parts = _GATHERED_FP8[_FP8_NPROG](*gathered_fp8_inputs(x, topk_w, topk_ids, w, expert_start, rows))  # [2T, H]
+    return parts.view(_FP8_NPROG, T, H).sum(0).to(x.dtype)
+
+
 def routed_fp8(x, topk_w, topk_ids, w_gu, w_down=None, expert_start=0):
     """Routed experts of the FP8 checkpoint without the whole-layer dequantization (`moe_block` passes the weight
-    dict as w_gu, attribute `fp8_native`): decode (T <= FP8_ACTIVE_MAX_T) `routed_active_fp8`, prefill
-    `routed_fp8_grouped` (FP8_PREFILL_GROUPS groups). (Two 64-row kernel calls for the 128-row bucket
-    passed the routed-only self-test but fail in neuronx-cc 2.28 inside moe_block: NCC_ILSA902 LegalizeSundaAccess,
-    j81.) Called with BF16 tensors (the BF16 checkpoint, or a caller that dequantized already, e.g. the all-to-all
+    dict as w_gu, attribute `fp8_native`): decode (T <= FP8_ACTIVE_MAX_T) `routed_active_fp8`, prefill with
+    T % 128 == 0 (every prefill bucket of the served profiles) `routed_gathered_fp8` (plan 15: no dequantized copy,
+    3.0-3.4x faster than the grouped dequant at T = 512-1024, 64 MiB shared scratchpad, bench_moe_fp8 j111), any
+    other T, or a host without the NKI kernel, `routed_fp8_grouped` (FP8_PREFILL_GROUPS groups; also the control
+    impl "fp8_grouped"). (Two 64-row active-kernel calls for the 128-row bucket passed the routed-only self-test but
+    fail in neuronx-cc 2.28 inside moe_block: NCC_ILSA902 LegalizeSundaAccess, j81.) Called with BF16 tensors (the BF16 checkpoint, or a caller that dequantized already, e.g. the all-to-all
     MoE stage) it is `routed_auto` with the E_L = 64 decode choice: 2 <= T <= 32 runs `routed_active` (routed_auto
     picks nki_tkg up to T = E_L / 6, which is ~3x slower than `active` at E_L = 64: plan 3 probe, j41)."""
     T = x.shape[0]
     if isinstance(w_gu, dict):
-        if T <= FP8_ACTIVE_MAX_T:
-            return routed_active_fp8(x, topk_w, topk_ids, w_gu, expert_start)
-        return routed_fp8_grouped(x, topk_w, topk_ids, w_gu, expert_start)
+        return routed_fp8_gathered(x, topk_w, topk_ids, w_gu, None, expert_start)
     if 2 <= T <= 32:
         return routed_active(x, topk_w, topk_ids, w_gu, w_down, expert_start)
     return routed_auto(x, topk_w, topk_ids, w_gu, w_down, expert_start)
@@ -952,6 +1093,31 @@ def routed_fp8(x, topk_w, topk_ids, w_gu, w_down=None, expert_start=0):
 
 routed_fp8.fp8_native = True
 IMPLS["routed_experts"]["fp8"] = routed_fp8
+
+
+def routed_fp8_gathered(x, topk_w, topk_ids, w, w_down=None, expert_start=0):
+    """FP8-native impl "fp8_gathered" (= "fp8" on FP8 weights): decode (T <= FP8_ACTIVE_MAX_T) `routed_active_fp8`,
+    prefill with T % 128 == 0 `routed_gathered_fp8`, any other T (or no NKI kernel on this host)
+    `routed_fp8_grouped`."""
+    T = x.shape[0]
+    if T <= FP8_ACTIVE_MAX_T:
+        return routed_active_fp8(x, topk_w, topk_ids, w, expert_start)
+    if T % 128 == 0 and _GATHERED_FP8 is not None:
+        return routed_gathered_fp8(x, topk_w, topk_ids, w, expert_start)
+    return routed_fp8_grouped(x, topk_w, topk_ids, w, expert_start)
+
+
+def routed_fp8_grouped_impl(x, topk_w, topk_ids, w, w_down=None, expert_start=0):
+    """FP8-native impl "fp8_grouped" (the control): decode `routed_active_fp8`, prefill `routed_fp8_grouped`."""
+    if x.shape[0] <= FP8_ACTIVE_MAX_T:
+        return routed_active_fp8(x, topk_w, topk_ids, w, expert_start)
+    return routed_fp8_grouped(x, topk_w, topk_ids, w, expert_start)
+
+
+routed_fp8_gathered.fp8_native = True
+routed_fp8_grouped_impl.fp8_native = True
+IMPLS["routed_experts"]["fp8_gathered"] = routed_fp8_gathered
+IMPLS["routed_experts"]["fp8_grouped"] = routed_fp8_grouped_impl
 
 
 def fp8_self_test_routing(T: int, EL: int, expert_start: int, case: str, seed: int = 0):
@@ -998,7 +1164,9 @@ def fp8_routed_self_test(w: dict, device, rows=(1, 16, 128, 2048), routed: str =
     `routed_fp8_grouped` at prefill) on the rank's real layer weights `w` (FP8 w_gu / w_down + scales, int
     expert_start), fixed random rows and the routings of `fp8_self_test_routing`, against the host fp32 reference
     `routed_fp8_reference` on the same bytes: every row count of `rows` with uniform routing, plus T = 1 with no
-    local expert (the output must be exactly 0) and T = 16 with every local expert active. Pass: finite, rel error
+    local expert (the output must be exactly 0) and T = 16 with every local expert active, and when `rows` has
+    prefill counts (> FP8_ACTIVE_MAX_T) the largest with every local expert active (10 T / E_L rows each) and the
+    smallest with no local expert. Pass: finite, rel error
     (Frobenius) < tol, every row with output within 5 tol, and exactly 0 on every row with no local expert. Raises
     RuntimeError with both values on a mismatch; returns the per-case results. The reference runs on the host so
     the test leaves nothing on the device: a device reference needs the layer dequantized either in-graph (a NEFF
@@ -1023,6 +1191,9 @@ def fp8_routed_self_test(w: dict, device, rows=(1, 16, 128, 2048), routed: str =
         return fn(x, tw, tid, dict(w_gu=a, w_gu_s=b, w_down=c, w_down_s=d), None, es)
 
     cases = [(T, "uniform") for T in rows] + [(1, "none"), (min(16, max(rows)), "all")]
+    pre = [T for T in rows if T > FP8_ACTIVE_MAX_T]
+    if pre:  # prefill: every local expert with many rows (several blocks each), and no local expert at all
+        cases += [(max(pre), "all"), (min(pre), "none")]
     out = []
     for i, (T, case) in enumerate(cases):
         t0 = time.time()

@@ -264,8 +264,9 @@ class AgentXFP8Profile(AgentXProfile):
     At C16 1,507,328 tokens hold 16 sessions of up to 94,208 tokens each (the corpus median is 89.2k input + output,
     the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py).
     The routed experts are read as FP8 (`moe_routed` "fp8", AGENTX_2CHIP_IMPLS): the MoE regions' shared
-    scratchpad is <= 201 MB (prefill, 8-group dequant; 67 MB at decode), where the whole-layer dequant needed
-    0.67-1.54 GB (bench_moe_fp8.py, j81); the j90 numbers above were measured with the whole-layer dequant.
+    scratchpad is 67 MB (prefill: plan 15's gathered FP8 kernel, j111; decode: the active-expert kernel), where the
+    8-group dequant needed <= 201 MB at prefill and the whole-layer dequant 0.67-1.54 GB (bench_moe_fp8.py, j81);
+    the j90 numbers above were measured with the whole-layer dequant.
     The fused HC kernels (`hc_mix` "nki_fused") add 0.13 GB of weights per rank for their layouts (up^T
     zero-padded to 384 rows), also not in j90's numbers.
 

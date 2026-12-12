@@ -1,27 +1,29 @@
-"""Device microbench of the AGENTX_2CHIP MoE region on the real FP8 checkpoint: the current path (the whole layer's
-64 local experts dequantized in-graph every call + routed_auto) against `routed_fp8` (ops/moe.py: the FP8
-active-expert kernel at decode, grouped dequant at prefill), one EP8 rank's experts, one LNC2 core.
+"""Device microbench of the AGENTX_2CHIP MoE region on the real FP8 checkpoint: routed-expert impls of ops/moe.py
+compared per row count T on one EP8 rank's experts, one LNC2 core.
 
     python -m merlin.serving.qwen3_8_flash_next.neuron.bench.bench_moe_fp8 --out $VIBESYS_ARTIFACTS_DIR
 
 Region = `moe.moe_block` (router + routed + shared expert of one rank, before the world all-reduce) compiled as one
-graph, rows x random N(0, 1) BF16, the layer's real router (near-uniform routing on random rows: an upper bound on the
-distinct active experts of real traffic). Paths per row count T:
-  current      moe_routed "auto" (routed_auto on the dequantized layer: torch_gather_w at T = 1, nki_tkg at
-               2 <= T <= 10, routed_active up to 32, nki_cte_hybrid at 2048)
-  sel_active   moe_routed "active" on the dequantized layer (the decode selection fix alone, T in 2..32)
-  new          moe_routed "fp8" (T <= 64: the FP8 kernel; prefill: grouped dequant, moe.fp8_prefill_groups(T))
-  new_g<k>     prefill: grouped dequant with k groups (default k = 2, 8)
-Per (path, T): device time (runtime.device_bench: NRT system profile, no device profile), wall-clock latency, the
-core's device-memory counters before and after compile + load + runs, and the peak total sampled every 2 ms
-(engine/dryrun.HbmPeak); the new path's rel error against current on the same inputs; the active local experts.
-Before any timing the startup self-test (`moe.fp8_routed_self_test`, rows --self-test-rows) runs on the same
-weights and the process exits 1 on a mismatch. In the timing process every NEFF stays loaded (the shared scratchpad
-only grows), so afterwards each measured region is loaded alone in a fresh child process on the second visible core
-(`hbm_one`): its per-category counters (shared scratchpad, tensors, code) are that region's own requirement.
-Safeguards: cwd in a fresh temp dir (neuronx-cc writes there), a watchdog exits 3 with all stacks when one step
-makes no progress for --stall-s, the core pinned to the first visible one with a local NEURON_RT_ROOT_COMM_ID per
-process. Output: moe_fp8_bench.json (+ one JSON line per measurement on stdout).
+graph with the layer's real router. Paths are `moe_routed` impl names: --decode-paths at the --decode row counts,
+--prefill-paths at the --prefill ones (default: "fp8_grouped", the grouped dequant of plan 2's j81, against
+"fp8_gathered", plan 15's gathered FP8 prefill kernel); "fp8_g<k>" adds the grouped dequant with k groups (--groups).
+Each region is compiled once per (path, T) and timed on each routing of --routing:
+  random   rows x ~ N(0, 1) BF16 (near-uniform routing: an upper bound on the distinct active experts)
+  text     a real-text proxy (`text_proxy_rows`: the RMS-normalized token embeddings of the reference package's own
+           source, tokenized with the model tokenizer). No BF16 checkpoint or reference forward runs on this host, so
+           these are not the real layer-1 hidden states; they carry real token statistics into the real router
+           (skewed expert loads), which random rows do not.
+Per (path, T, routing): device time (runtime.device_bench: NRT system profile, no device profile), wall-clock
+latency, the core's device-memory counters before and after compile + load + runs, and the peak total sampled every
+2 ms (engine/dryrun.HbmPeak); the rel error against the first path on the same inputs; the active local experts, the
+local assignments and the largest expert's rows. Before any timing the startup self-test
+(`moe.fp8_routed_self_test` of --self-test-impl at rows --self-test-rows) runs on the same weights against the host
+fp32 reference and the process exits 1 on a mismatch. In the timing process every NEFF stays loaded (the shared
+scratchpad only grows), so afterwards each measured region is loaded alone in a fresh child process on the second
+visible core (`hbm_one`): its per-category counters (shared scratchpad, tensors, code) are that region's own
+requirement. Safeguards: cwd in a fresh temp dir (neuronx-cc writes there), a watchdog exits 3 with all stacks when
+one step makes no progress for --stall-s, the core pinned to the first visible one with a local
+NEURON_RT_ROOT_COMM_ID per process. Output: moe_fp8_bench.json (+ one JSON line per measurement on stdout).
 """
 
 from __future__ import annotations
@@ -43,7 +45,8 @@ from pathlib import Path
 import torch
 
 SRC = Path(__file__).resolve().parents[1]
-KERNEL_FILES = ("ops/moe_active_fp8_nki.py", "ops/moe.py", "ops/moe_active_nki.py", "ops/fp8.py")
+KERNEL_FILES = ("ops/moe_prefill_fp8_nki.py", "ops/moe_active_fp8_nki.py", "ops/moe.py", "ops/moe_active_nki.py",
+                "ops/fp8.py")
 
 
 class Watchdog:
@@ -91,6 +94,36 @@ def load_moe(model_dir: str, layer: int, rank: int, world: int = 8, ep: int = 8)
          "sh_down": ck.get(P + "mlp.shared_expert.down_proj.weight", bf),
          "sh_gate_w": ck.get(P + "mlp.shared_expert_gate.weight", bf)}
     return shard_moe_sliced(m, rank, world, ep)
+
+
+def text_proxy_rows(model_dir: str, n: int) -> torch.Tensor:
+    """[n, H] BF16 real-text routing proxy: the token embeddings (the checkpoint's embed_tokens) of the reference
+    package's own source files (sorted, concatenated, tokenized with the model tokenizer, repeated to n tokens),
+    each row RMS-normalized. A proxy: the real layer-1 MoE input also mixes the layer-0 output and the
+    hyper-connection streams, which need a BF16 checkpoint or a reference forward this host does not have."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.weights import Fp8Checkpoint
+    from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
+    from merlin.serving.qwen3_8_flash_next.reference.weights import TEXT_PREFIX
+
+    files = sorted((SRC.parent / "reference").rglob("*.py"))
+    ids = load_tokenizer(model_dir).encode("\n\n".join(p.read_text() for p in files)).ids
+    while len(ids) < n:
+        ids = ids + ids
+    emb = Fp8Checkpoint(model_dir).get(TEXT_PREFIX + "embed_tokens.weight", torch.float32)
+    x = emb[torch.tensor(ids[:n])]
+    return (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+
+
+def routing_stats(M, host: dict, x: torch.Tensor, rows: int = 64) -> dict:
+    """Local routing of rows x under the layer's router (host): active local experts, local assignments, the largest
+    expert's rows and the gathered kernel's block count at `rows` rows per block."""
+    tw, tid, _ = M.moe_router_torch_topk_first(x.cpu().float(), host["gate"].float())
+    EL = host["w_gu"].shape[0]
+    lid = tid - host["expert_start"]
+    loc = (lid >= 0) & (lid < EL)
+    n_e = torch.bincount(lid[loc], minlength=EL)
+    return dict(active_local_experts=int((n_e > 0).sum()), local_assignments=int(loc.sum()),
+                max_expert_rows=int(n_e.max()), blocks=int(((n_e + rows - 1) // rows).sum()))
 
 
 SYSFS_ROOT = Path("/sys/class/neuron_device")
@@ -187,12 +220,17 @@ def main():
     ap.add_argument("--model-dir", default=os.environ.get("QWEN_MODEL_DIR", "/model"))
     ap.add_argument("--layer", type=int, default=1)
     ap.add_argument("--rank", type=int, default=0)
-    ap.add_argument("--decode", default="1,4,8,16,64")
-    ap.add_argument("--prefill", default="128,512,2048")
-    ap.add_argument("--groups", default="2,8", help="extra grouped-dequant variants at prefill (new_g<k>)")
+    ap.add_argument("--decode", default="")
+    ap.add_argument("--prefill", default="128,512,1024,2048")
+    ap.add_argument("--decode-paths", default="auto,fp8", help="moe_routed impls at decode (the first: reference)")
+    ap.add_argument("--prefill-paths", default="fp8_grouped,fp8_gathered",
+                    help="moe_routed impls at prefill (the first: the reference of rel_vs_first)")
+    ap.add_argument("--routing", default="random,text", help="row sets: random (N(0, 1)), text (text_proxy_rows)")
+    ap.add_argument("--groups", default="", help="register fp8_g<k> (grouped dequant with k groups) for the paths")
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--prefill-iters", type=int, default=10)
-    ap.add_argument("--self-test-rows", default="1,16,128,2048")
+    ap.add_argument("--self-test-impl", default="fp8_gathered")
+    ap.add_argument("--self-test-rows", default="1,16,128,512,1024,2048")
     ap.add_argument("--stall-s", type=float, default=1500.0)
     ap.add_argument("--hbm-one", default=None, help=argparse.SUPPRESS)  # "<routed>:<T>": child mode (hbm_one)
     ap.add_argument("--no-hbm-one", action="store_true", help="skip the per-NEFF device-memory children")
@@ -249,10 +287,12 @@ def main():
     st_rows = tuple(int(t) for t in a.self_test_rows.split(","))
     hbm.take()
     try:
-        res["self_test"] = {"rows": st_rows, "cases": M.fp8_routed_self_test(host, dev, rows=st_rows, log=print),
-                            "passed": True}
+        res["self_test"] = {"rows": st_rows, "impl": a.self_test_impl, "passed": True,
+                            "cases": M.fp8_routed_self_test(host, dev, rows=st_rows, routed=a.self_test_impl,
+                                                            log=print)}
     except Exception as e:  # noqa: BLE001 - record, then exit non-zero
-        res["self_test"] = {"rows": st_rows, "passed": False, "error": f"{type(e).__name__}: {e}"}
+        res["self_test"] = {"rows": st_rows, "impl": a.self_test_impl, "passed": False,
+                            "error": f"{type(e).__name__}: {e}"}
         save()
         traceback.print_exc()
         print("SELF-TEST FAILED", flush=True)
@@ -262,75 +302,77 @@ def main():
     save()
 
     register_groups(M, a.groups)
-
-    def active_count(x):
-        tw, tid, _ = M.moe_router_torch_topk_first(x.cpu().float(), host["gate"].float())
-        lid = tid - host["expert_start"]
-        loc = (lid >= 0) & (lid < 512 // 8)
-        return int(torch.unique(lid[loc]).numel()), int(loc.sum())
-
     shapes = [("decode", int(t)) for t in a.decode.split(",") if t] + \
              [("prefill", int(t)) for t in a.prefill.split(",") if t]
+    routings = [r for r in a.routing.split(",") if r]
+    xtext = None
+    if "text" in routings:
+        wd.step("text proxy rows")
+        xtext = text_proxy_rows(a.model_dir, max(T for _, T in shapes))
+    H = host["gate"].shape[1]
     for phase, T in shapes:
-        g = torch.Generator().manual_seed(T)
-        x = torch.randn(T, host["gate"].shape[1], generator=g).to(torch.bfloat16)
-        n_act, n_loc = active_count(x)
-        xd = x.to(dev)
-        paths = ["current"]
-        if phase == "decode" and 2 <= T <= 32:
-            paths.append("sel_active")
-        paths.append("new")
-        if phase == "prefill":
-            paths += [f"new_g{k}" for k in a.groups.split(",") if k]
-        ref = None
-        for name in paths:
-            routed = {"current": "auto", "sel_active": "active", "new": "fp8"}.get(name, name.replace("new_", "fp8_"))
+        xs = {}
+        for rname in routings:
+            xs[rname] = (torch.randn(T, H, generator=torch.Generator().manual_seed(T)).to(torch.bfloat16)
+                         if rname == "random" else xtext[:T].contiguous())
+        stats = {rname: routing_stats(M, host, x) for rname, x in xs.items()}
+        xd = {rname: x.to(dev) for rname, x in xs.items()}
+        paths = [p for p in (a.decode_paths if phase == "decode" else a.prefill_paths).split(",") if p]
+        ref = {}
+        for routed in paths:
             iters = a.iters if phase == "decode" else a.prefill_iters
-            row = dict(phase=phase, T=T, path=name, routed=routed, active_local_experts=n_act,
-                       local_assignments=n_loc)
-            try:
-                wd.step(f"{phase} T={T} {name}: compile + load")
-                hbm.take()
-                c0 = counters(core)
-                f = region(rt, M, routed)
-                t1 = time.time()
-                y = f(xd, w)
-                rt.wait(y)
-                row["compile_s"] = round(time.time() - t1, 1)
-                yc = y.cpu().float()
-                if ref is None:
-                    ref = yc
-                row["rel_vs_current"] = float((yc - ref).norm() / ref.norm().clamp_min(1e-30))
-                row["finite"] = bool(torch.isfinite(yc).all())
-                wd.step(f"{phase} T={T} {name}: timing")
-                tm = rt.bench(f, xd, w, iters=iters)
-                row.update(latency_ms=round(tm.latency_ms, 4), pipelined_ms=round(tm.pipelined_ms, 4))
+            f = None
+            for rname in routings:
+                row = dict(phase=phase, T=T, path=routed, routed=routed, routing=rname, **stats[rname])
                 try:
-                    db = rt.device_bench(f, xd, w, iters=iters)
-                    row.update(device_ms=round(db["total_median_ms"], 4), device_p90_ms=round(db["p90_ms"], 4),
-                               device_neffs=len(db["neffs"]))
-                    shutil.rmtree(db["prof_dir"], ignore_errors=True)
-                except Exception as e:  # noqa: BLE001 - keep the wall-clock row
-                    row["device_error"] = f"{type(e).__name__}: {str(e)[-300:]}"
-                pk, tot, pk_ten, ten = hbm.take()
-                c1 = counters(core)
-                row.update(hbm_before=c0.get("total"), hbm_after=c1.get("total"), hbm_peak=pk,
-                           hbm_peak_over_before=pk - (c0.get("total") or 0),
-                           hbm_tensors_peak_over_before=pk_ten - (c0.get("tensors") or 0),
-                           hbm_delta={kk: c1.get(kk, 0) - c0.get(kk, 0) for kk in c1 if c1.get(kk) != c0.get(kk)})
-            except Exception as e:  # noqa: BLE001 - keep the other rows
-                row["error"] = f"{type(e).__name__}: {str(e)[-800:]}"
-                res["errors"].append(row["error"])
-                traceback.print_exc()
-            res["rows"].append(row)
-            print("MOEFP8 " + json.dumps(row), flush=True)
-            save()
+                    hbm.take()
+                    c0 = counters(core)
+                    if f is None:
+                        wd.step(f"{phase} T={T} {routed}: compile + load")
+                        f = region(rt, M, routed)
+                    t1 = time.time()
+                    y = f(xd[rname], w)
+                    rt.wait(y)
+                    row["first_call_s"] = round(time.time() - t1, 1)
+                    yc = y.cpu().float()
+                    if rname not in ref:
+                        ref[rname] = yc
+                    row["rel_vs_first"] = float((yc - ref[rname]).norm() / ref[rname].norm().clamp_min(1e-30))
+                    row["finite"] = bool(torch.isfinite(yc).all())
+                    wd.step(f"{phase} T={T} {routed} {rname}: timing")
+                    tm = rt.bench(f, xd[rname], w, iters=iters)
+                    row.update(latency_ms=round(tm.latency_ms, 4), pipelined_ms=round(tm.pipelined_ms, 4))
+                    try:
+                        db = rt.device_bench(f, xd[rname], w, iters=iters)
+                        row.update(device_ms=round(db["total_median_ms"], 4), device_p90_ms=round(db["p90_ms"], 4),
+                                   device_neffs=len(db["neffs"]))
+                        shutil.rmtree(db["prof_dir"], ignore_errors=True)
+                    except Exception as e:  # noqa: BLE001 - keep the wall-clock row
+                        row["device_error"] = f"{type(e).__name__}: {str(e)[-300:]}"
+                    pk, tot, pk_ten, ten = hbm.take()
+                    c1 = counters(core)
+                    row.update(hbm_before=c0.get("total"), hbm_after=c1.get("total"), hbm_peak=pk,
+                               hbm_peak_over_before=pk - (c0.get("total") or 0),
+                               hbm_tensors_peak_over_before=pk_ten - (c0.get("tensors") or 0),
+                               hbm_delta={kk: c1.get(kk, 0) - c0.get(kk, 0) for kk in c1
+                                          if c1.get(kk) != c0.get(kk)})
+                except Exception as e:  # noqa: BLE001 - keep the other rows
+                    row["error"] = f"{type(e).__name__}: {str(e)[-800:]}"
+                    res["errors"].append(row["error"])
+                    traceback.print_exc()
+                res["rows"].append(row)
+                print("MOEFP8 " + json.dumps(row), flush=True)
+                save()
     # ---- per-NEFF device memory: each region alone in a fresh process on the second visible core
     res["hbm_one"] = []
     if not a.no_hbm_one and len(vis_all) > 1:
         import subprocess
 
+        seen = set()
         for r in [r for r in res["rows"] if "error" not in r]:
+            if (r["routed"], r["T"]) in seen:
+                continue
+            seen.add((r["routed"], r["T"]))
             wd.step(f"hbm-one {r['routed']} T={r['T']}")
             env = dict(os.environ, NEURON_RT_VISIBLE_CORES=str(vis_all[1]))
             env.pop("NEURON_RT_ROOT_COMM_ID", None)
@@ -349,13 +391,12 @@ def main():
             print("HBMONE " + json.dumps({k: v for k, v in one.items() if k not in ("empty", "weights")}), flush=True)
             save()
     wd.step("done")
-    bad = [r for r in res["rows"] if r["path"] != "current" and ("error" in r or not r.get("finite", False)
-                                                                   or r.get("rel_vs_current", 1.0) > M_TOL)]
-    res["summary"] = {f"{r['phase']} T={r['T']} {r['path']}": r.get("device_ms") for r in res["rows"]}
+    bad = [r for r in res["rows"] if "error" in r or not r.get("finite", False) or r.get("rel_vs_first", 1.0) > M_TOL]
+    res["summary"] = {f"{r['phase']} T={r['T']} {r['path']} {r['routing']}": r.get("device_ms") for r in res["rows"]}
     save()
     print("SUMMARY " + json.dumps(res["summary"]), flush=True)
     if bad:
-        print(f"FAILED rows: {[(r['T'], r['path'], r.get('error'), r.get('rel_vs_current')) for r in bad]}",
+        print(f"FAILED rows: {[(r['T'], r['path'], r['routing'], r.get('error'), r.get('rel_vs_first')) for r in bad]}",
               flush=True)
         sys.exit(2)
 

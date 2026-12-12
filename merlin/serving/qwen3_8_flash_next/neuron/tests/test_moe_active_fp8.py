@@ -85,9 +85,13 @@ def _rel(a, b):
 
 @pytest.fixture
 def emulated(monkeypatch):
-    """routed_active_fp8 runs on the host through emulate_kernel; routed_auto (the reference / the grouped prefill
-    path's inner impl) through routed_torch_dense, which needs no NKI."""
+    """routed_active_fp8 runs on the host through emulate_kernel, routed_gathered_fp8 through emulate_gathered;
+    routed_auto (the reference / the grouped prefill path's inner impl) through routed_torch_dense, which needs no
+    NKI."""
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_moe_prefill_fp8 import emulate_gathered
+
     monkeypatch.setattr(M, "_ACTIVE_FP8", {2: emulate_kernel})
+    monkeypatch.setattr(M, "_GATHERED_FP8", {2: emulate_gathered})
     monkeypatch.setattr(M, "routed_auto", M.routed_torch_dense)
 
 
@@ -146,10 +150,11 @@ def test_grouped_prefill_matches_whole_layer_dequant(emulated):
         assert _rel(got, whole) < 5e-3, (groups, _rel(got, whole))
 
 
-@pytest.mark.parametrize("T,kernel_calls,grouped_calls", [(16, 1, 0), (64, 1, 0), (65, 0, 1), (128, 0, 1),
-                                                           (300, 0, 1)])
-def test_routed_fp8_dispatch(emulated, monkeypatch, T, kernel_calls, grouped_calls):
-    """T <= 64: one kernel call; larger: grouped dequant (FP8_PREFILL_GROUPS groups)."""
+@pytest.mark.parametrize("T,kernel_calls,grouped_calls,gathered_calls", [
+    (16, 1, 0, 0), (64, 1, 0, 0), (65, 0, 1, 0), (128, 0, 0, 1), (256, 0, 0, 1), (300, 0, 1, 0)])
+def test_routed_fp8_dispatch(emulated, monkeypatch, T, kernel_calls, grouped_calls, gathered_calls):
+    """T <= 64: one active-kernel call; T % 128 == 0: the gathered prefill kernel; any other T: grouped dequant
+    (FP8_PREFILL_GROUPS groups)."""
     EL, H, I, es = 16, 256, 256, 16
     w = _fp8_experts(EL, H, I, seed=4)
     g = torch.Generator().manual_seed(T)
@@ -157,16 +162,33 @@ def test_routed_fp8_dispatch(emulated, monkeypatch, T, kernel_calls, grouped_cal
     tw, tid = M.fp8_self_test_routing(T, EL, es, "uniform", seed=T)
     tw2, tid2 = M.fp8_self_test_routing(T, EL, es, "all", seed=T)
     tid[1::3], tw[1::3] = tid2[1::3], tw2[1::3]
-    calls, grouped = [], []
-    real_k, real_g = M.routed_active_fp8, M.routed_fp8_grouped
+    calls, grouped, gathered = [], [], []
+    real_k, real_g, real_ga = M.routed_active_fp8, M.routed_fp8_grouped, M.routed_gathered_fp8
     monkeypatch.setattr(M, "routed_active_fp8", lambda x, *a: calls.append(x.shape[0]) or real_k(x, *a))
     monkeypatch.setattr(M, "routed_fp8_grouped", lambda *a, **k: grouped.append(1) or real_g(*a, **k))
+    monkeypatch.setattr(M, "routed_gathered_fp8", lambda *a, **k: gathered.append(1) or real_ga(*a, **k))
     got = M.routed_fp8(x, tw, tid, w, None, es)
     whole = M.routed_torch_dense(x, tw, tid, F8.dequant(w["w_gu"], w["w_gu_s"]),
                                  F8.dequant(w["w_down"], w["w_down_s"]), es)
     assert len(calls) == kernel_calls and sum(calls) == (T if kernel_calls else 0) and max(calls or [0]) <= 64
-    assert len(grouped) == grouped_calls
+    assert len(grouped) == grouped_calls and len(gathered) == gathered_calls
     assert got.shape == (T, H) and _rel(got, whole) < M_TOL
+
+
+def test_routed_fp8_falls_back_to_grouped_without_the_gathered_kernel(emulated, monkeypatch):
+    """A host where the NKI kernel cannot be built (_GATHERED_FP8 None) runs every prefill T grouped."""
+    EL, H, I, es, T = 8, 256, 256, 8, 128
+    w = _fp8_experts(EL, H, I, seed=6)
+    x = torch.randn(T, H, generator=torch.Generator().manual_seed(6)).bfloat16()
+    tw, tid = M.fp8_self_test_routing(T, EL, es, "uniform", seed=6)
+    monkeypatch.setattr(M, "_GATHERED_FP8", None)
+    grouped = []
+    real_g = M.routed_fp8_grouped
+    monkeypatch.setattr(M, "routed_fp8_grouped", lambda *a, **k: grouped.append(1) or real_g(*a, **k))
+    got = M.routed_fp8(x, tw, tid, w, None, es)
+    whole = M.routed_torch_dense(x, tw, tid, F8.dequant(w["w_gu"], w["w_gu_s"]),
+                                 F8.dequant(w["w_down"], w["w_down_s"]), es)
+    assert grouped == [1] and _rel(got, whole) < M_TOL
 
 
 def test_moe_block_hook_passes_fp8_weights(emulated):
@@ -200,7 +222,7 @@ def test_self_test_passes_and_catches_a_wrong_kernel(emulated, monkeypatch):
     w = dict(_fp8_experts(EL, H, I, seed=11), expert_start=es)
     res = M.fp8_routed_self_test(w, "cpu", rows=(1, 16, 70), run=lambda fn, *a: fn(*a), log=lambda *a: None)
     assert [(r["T"], r["case"]) for r in res] == [(1, "uniform"), (16, "uniform"), (70, "uniform"), (1, "none"),
-                                                  (16, "all")]
+                                                  (16, "all"), (70, "all"), (70, "none")]
 
     def drops_slot1(*args):  # a kernel that skips every second expert of a trip
         xT, w_gu, w_gu_s, w_down, w_down_s, affT, act, n_iter = args

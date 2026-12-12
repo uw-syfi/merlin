@@ -118,7 +118,9 @@ class Engine:
             moe_ops.fp8_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, log=log)
             routed = ecfg.impls.get("moe_routed")
             if getattr(moe_ops.IMPLS["routed_experts"].get(routed), "fp8_native", False):  # new kernel: self-test
-                rows = sorted({1, max(ecfg.decode_buckets), min(ecfg.prefill_buckets), max(ecfg.prefill_buckets)})
+                # every prefill bucket (each runs the gathered prefill kernel, or the grouped dequant off the 128
+                # grid), the decode edges; host fp32 references, nothing large enters a compiled region
+                rows = sorted({1, max(ecfg.decode_buckets), *ecfg.prefill_buckets})
                 moe_ops.fp8_routed_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, rows=rows,
                                              routed=routed, log=log)
         if ecfg.impls.get("hc_mix") == "nki_fused":  # new kernels: device self-test before serving
