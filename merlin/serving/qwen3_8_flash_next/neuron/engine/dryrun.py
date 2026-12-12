@@ -14,6 +14,8 @@ at the end collects them:
 - rank 0's NRT system profile (runtime system_profile only) of the PROFILED steps: device time per step and per
   region at the profile's granularity and at "mixer" granularity (attention and MoE in separate regions).
 --prefill-buckets replaces the profile's prefill buckets (e.g. to measure a 1024 chunk next to 2048).
+--extra phase:n:C[,...] warms and times shapes outside the profile's grid (e.g. prefill:1024:262144) after the
+`DRYRUN` line, so their resident NEFFs change none of the sizing numbers above (one `EXTRA {json}` line each).
 
     python -m merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun --profile AGENTX_2CHIP --synthetic
 
@@ -42,7 +44,8 @@ from pathlib import Path
 
 SYSFS = "/sys/class/neuron_device/neuron{dev}/neuron_core{pc}/stats/memory_usage/device_mem"
 # timed / profiled when the profile warms them (a shape the grid lacks is skipped, never compiled here)
-TIMED = (("decode", 4, 16384), ("decode", 16, 16384), ("decode", 16, 131072), ("decode", 16, 262144),
+TIMED = (("decode", 4, 16384), ("decode", 16, 16384), ("decode", 4, 131072), ("decode", 16, 131072),
+         ("decode", 4, 262144), ("decode", 16, 262144),
          ("prefill", 1024, 16384), ("prefill", 1024, 65536), ("prefill", 2048, 65536), ("prefill", 512, 262144),
          ("prefill", 1024, 262144))
 PROFILED = (("decode", 16, 131072), ("prefill", 1024, 65536), ("prefill", 2048, 65536))
@@ -420,8 +423,10 @@ def rank_main(rank: int, world: int, a) -> None:
 
     t1 = time.time()
     eng.warmup(shapes, log=warm_log)
-    if profile.agentx:
+    if profile.agentx:  # as replica.warm_and_serve: the copy regions, then the host tier's (when on)
         eng.warm_copy()
+        if hasattr(eng, "warm_host"):
+            eng.warm_host()
     for g in range(eng.n_groups):
         eng.release(eng.new_request(group=g, rid=-1 - g))
     barrier()
@@ -491,8 +496,12 @@ def rank_main(rank: int, world: int, a) -> None:
     row.update(step_ms=timed, hbm_timed=hbm_timed, traces=traces, hbm_end=device_memory(core))
 
     profiles = {}
-    for gran in (ecfg.granularity, "mixer"):
-        eng.set_granularity(gran)
+    served = (ecfg.granularity, getattr(ecfg, "decode_granularity", None))
+    for gran, dec in (served, ("mixer", None)):
+        if dec is None:
+            eng.set_granularity(gran)
+        else:  # the served pair: prefill at `granularity`, decode at `decode_granularity`
+            eng.set_granularity(gran, decode=dec)
         for phase, n, C in PROFILED:
             if (phase, n, C) not in warmed or (inp := inputs(phase, n, C)) is None:
                 continue
@@ -503,7 +512,8 @@ def rank_main(rank: int, world: int, a) -> None:
             barrier()
             if res is not None:
                 res["elapsed_s"] = round(time.time() - t, 1)  # compile + profile
-                key = f"{gran} {phase} n={n} C={C}"
+                g = dec if dec is not None and phase == "decode" else gran
+                key = f"{g} {phase} n={n} C={C}"
                 profiles[key] = res
                 log(f"PROFILE {key} " + json.dumps(res))
     row.update(profiles=profiles)
@@ -511,8 +521,43 @@ def rank_main(rank: int, world: int, a) -> None:
     if eng.weights["format"] == "fp8":  # raises with both values on a mismatch
         fp8_random_check(eng.weights["layers"][0]["moe"], eng.dev, log)
     barrier()
+    if served[1] is not None:  # back to the served granularities (the profiles left them at mixer)
+        eng.set_granularity(*served)
+    else:
+        eng.set_granularity(served[0])
+    for phase, n, C in extra_shapes(a.extra):  # outside the grid: last, so their NEFFs change no number above
+        key = f"{phase} n={n} C={C}"
+        res = dict(shape=key)
+        try:
+            hbm.take()
+            t = time.time()
+            eng.warmup([(phase, n, C)], log=log)
+            res.update(warm_s=round(time.time() - t, 1), hbm_warm=mb(*hbm.take()))
+            if (inp := inputs(phase, n, C)) is not None:
+                ms = []
+                for _ in range(a.iters):
+                    t = time.perf_counter()
+                    rt.wait(eng.run_regions((phase, 1), inp)["next_ids"])
+                    ms.append((time.perf_counter() - t) * 1e3)
+                res.update(step_ms=round(statistics.median(ms), 2), step_ms_all=[round(x, 1) for x in ms],
+                           hbm_timed=mb(*hbm.take()))
+        except RuntimeError as e:  # reported, not fatal: the grid's numbers are already out
+            res["error"] = str(e)[:300]
+        log("EXTRA " + json.dumps(res))
+        barrier()
     if failed:
         raise SystemExit(f"rank {rank}: {len(failed)} warm-up shape(s) failed")
+
+
+def extra_shapes(spec: str | None) -> list[tuple[str, int, int]]:
+    """--extra "prefill:1024:262144,decode:16:262144" -> [("prefill", 1024, 262144), ("decode", 16, 262144)]."""
+    out = []
+    for item in (spec or "").split(","):
+        if item.strip():
+            phase, n, C = item.strip().split(":")
+            assert phase in ("prefill", "decode"), phase
+            out.append((phase, int(n), int(C)))
+    return out
 
 
 def main(argv=None) -> int:
@@ -531,6 +576,9 @@ def main(argv=None) -> int:
                     help="QSA cache blocks per rank instead of the profile's (sizing the pool)")
     ap.add_argument("--prefill-sync", default=None,
                     help="comma list of Engine.prefill_sync_every values to time the prefill steps at")
+    ap.add_argument("--extra", default=None,
+                    help="comma list of phase:n:C shapes outside the profile's grid, warmed and timed after the "
+                         "DRYRUN line (e.g. prefill:1024:262144)")
     ap.add_argument("--prefill-buckets", default=None,
                     help="comma list of prefill buckets replacing the profile's (e.g. 128,512,1024,2048)")
     a = ap.parse_args(argv)
