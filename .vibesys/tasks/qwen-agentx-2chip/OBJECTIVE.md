@@ -89,8 +89,12 @@ is a one-value change). The replica layout (8 x 2 chips) and the per-replica hos
   task, never purge the compile cache (`/opt/neuron-compile-cache` = `/vibesys/cache`), no measure without the
   operator's go-ahead.
 
-**Base:** merlin main at the commit that adds this task; its service cannot pass yet (no OpenAI chat endpoint,
-`max_context` 16384, the BF16 checkpoint, no 2-chip profile). The 2-chip port (profile `AGENTX_2CHIP`: TP8 across
+**Base:** merlin main + this task + the relocation of the misplaced service-profile test out of reference/tests (the
+commit that moves `test_service_profiles_invariants` from the protected
+`merlin/serving/qwen3_8_flash_next/reference/tests/test_ops_weightless_cpu.py` to
+`merlin/serving/qwen3_8_flash_next/service/tests/test_profiles.py`, checked per profile against its own world size,
+so a candidate may add profiles). Its service cannot pass yet (no OpenAI chat endpoint, `max_context` 16384, the BF16
+checkpoint, no 2-chip profile). The 2-chip port (profile `AGENTX_2CHIP`: TP8 across
 both chips, sharded QSA, MoE EP8) is the first candidate; the task's device validation (the base check passes, broken
 candidates fail, repeated samples set the noise floor) follows it.
 
