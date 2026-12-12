@@ -47,6 +47,48 @@ PROFILED = (("decode", 16, 131072), ("prefill", 2048, 65536))
 MB = 1e6
 
 
+PROBE_BYTES = 256 << 20
+
+
+def sysfs_tensors() -> dict:
+    """{(device, physical core): tensor bytes} of every core sysfs lists."""
+    root = Path(SYSFS.split("/neuron{dev}")[0])
+    out = {}
+    for d in root.glob("neuron[0-9]*"):
+        for c in d.glob("neuron_core[0-9]*"):
+            try:
+                out[(int(d.name[6:]), int(c.name[11:]))] = int(
+                    (c / "stats/memory_usage/device_mem/tensors/total").read_text().split()[0])
+            except (OSError, ValueError, IndexError):
+                pass
+    return out
+
+
+def detect_core(dev, rank: int, world: int, barrier, nbytes: int = PROBE_BYTES) -> int | None:
+    """The sysfs logical core (device * 4 + physical core // 2) holding this rank's tensors: the core whose tensor
+    bytes grow by ~nbytes while this rank, alone (ranks take turns between barriers), holds an nbytes probe. The
+    container's NEURON_RT_VISIBLE_CORES index need not be the sysfs one (a probe on visible core 0 grew another
+    core's counters). None when no core grew."""
+    import torch
+
+    core = None
+    for r in range(world):
+        barrier()
+        if r != rank:
+            continue
+        before = sysfs_tensors()
+        probe = torch.ones(nbytes, dtype=torch.uint8).to(dev)
+        probe.reshape(-1)[:1].cpu()
+        after = sysfs_tensors()
+        del probe
+        grew = {k: v - before.get(k, 0) for k, v in after.items() if v - before.get(k, 0) >= 0.9 * nbytes}
+        if grew:
+            dv, pc = min(grew, key=lambda k: abs(grew[k] - nbytes))
+            core = dv * 4 + pc // 2
+    barrier()
+    return core
+
+
 def device_memory(core: int) -> dict:
     """{physical core: {category: bytes}} of logical core `core` (LNC2: physical cores 2 (core % 4) and + 1 of
     device core // 4); categories with a `total` (and the core's `peak`)."""
@@ -328,8 +370,12 @@ def rank_main(rank: int, world: int, a) -> None:
 
     log = logger(rank)
     profile = profiled(PROFILES[a.profile], a)
-    core = int(os.environ["NEURON_RT_VISIBLE_CORES"])
-    row = dict(rank=rank, world=world, core=core, profile=a.profile, model_dir=a.model_dir,
+    visible = int(os.environ["NEURON_RT_VISIBLE_CORES"])
+    core = detect_core(rt.device(0), rank, world, barrier)
+    log(f"[rank {rank}] sysfs core {core} (visible core {visible})")
+    if core is None:
+        raise SystemExit(f"rank {rank}: no sysfs core grew by the {PROBE_BYTES >> 20} MiB probe")
+    row = dict(rank=rank, world=world, core=core, visible_core=visible, profile=a.profile, model_dir=a.model_dir,
                prefill_buckets=list(profile.prefill_buckets))
     t0 = time.time()
     kw = dict(profile.engine_kwargs(), model_dir=a.model_dir)
