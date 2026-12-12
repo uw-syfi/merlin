@@ -48,6 +48,7 @@ import math
 
 import torch
 
+from . import gdn as G
 from . import qsa as Q
 
 KV_SHARDS = 4
@@ -289,20 +290,121 @@ def _mask_from(masked, thr, on, quota):
     return (masked > thr) | (tied & (Q.prefix_count(tied) <= quota))
 
 
-def select_count(scores, positions, shard, topk_fn, ag):
+_JIT_BIAS = []
+
+
+def _bias_kernel():
+    """wrap_nki(nki.jit(qsa_group_bias)) (device image; built on first use, as `_masked_kernel`)."""
+    if not _JIT_BIAS:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .qsa_sharded_mask_nki import qsa_group_bias
+        _JIT_BIAS.append(wrap_nki(nki.jit()(qsa_group_bias)))
+    return _JIT_BIAS[0]
+
+
+def key_tiles(K):
+    """K [S, D] (own context keys, local order) -> kT [S / KB, D, KB] (KB = min(KB_NKI, S)): the masked kernel's key
+    operand (head dim on the partitions)."""
+    S, D = K.shape
+    KB = min(KB_NKI, S)
+    return K.reshape(S // KB, KB, D).transpose(1, 2).contiguous()
+
+
+def open_group_local(positions, shard):
+    """positions [B, Tq] -> fp32 [B, Tq, 1]: the row's open group ((p + 1) // 4) as a local index on this shard, -1
+    when another shard owns it (exact in fp32)."""
+    og_local, owner = gid_to_local((positions.long() + 1) // Q.RATIO)
+    mine = owner == shard.view(1, 1).long()
+    return torch.where(mine, og_local, torch.full_like(og_local, -1)).to(torch.float32)[..., None]
+
+
+def group_bias(gmask, og):
+    """Torch form of the masked kernel's group bias: gmask [B, Tq, NL] bool (`_mask_from`), og [B, Tq, 1]
+    (`open_group_local`) -> [B, Tq, NL] bf16, 0 for a selected group or the row's open group (owner only), else
+    GROUP_BIAS (exact in bf16). As `attention_masked_nki` builds it from a bool mask."""
+    col = torch.arange(gmask.shape[-1], device=gmask.device, dtype=torch.float32)
+    sel = gmask | (col[None, None, :] == og)
+    return (~sel).to(torch.bfloat16) * GROUP_BIAS
+
+
+def group_bias_nki(masked, thr, on, quota, og):
+    """`group_bias(_mask_from(masked, thr, on, quota), og)` as one NKI kernel launch on the LNC2 grid
+    (`qsa_sharded_mask_nki`): one pass over the [B, Tq, NL] fp32 values, the bias written once, instead of the
+    torch running count's [B, Tq, NL] fp32 intermediates and the back's bias build. Bit-identical (exact fp32
+    compares and integer counts, a power-of-two bias). Needs B * Tq a multiple of 2 x min(128, B * Tq / 2) and NL a
+    multiple of min(2048, NL): every sparse prefill shape (T in 128 / 512 / 2048, NL = C / 16 >= 1024)."""
+    B, Tq, NL = masked.shape
+    st = torch.cat([thr.to(torch.float32), on.to(torch.float32), quota.to(torch.float32), og.to(torch.float32)],
+                   dim=-1)
+    out = _bias_kernel()[2](masked.reshape(B * Tq, NL).contiguous(), st.reshape(B * Tq, 4).contiguous())
+    return out.view(B, Tq, NL)
+
+
+def mask_inputs(rows: int, NL: int, seed: int = 1234):
+    """Adversarial `_mask_from` inputs (CPU): masked [1, rows, NL] fp32, (thr, on, quota) [1, rows, 1] and the open
+    group og [1, rows, 1]. Row r % 6: 0 a long exact tie spread over every 2,048-column chunk, quota inside it; 1 the
+    same tie, quota 0; 2 on = False (thr = _NEG: every visible group); 3 a tie with quota above its size; 4 thr = +0.0
+    with -0.0 / +0.0 values tied; 5 a tie in the last chunk only, quota = its size - 1. Invisible groups (_NEG)
+    everywhere; og on a quarter of the rows -1 (not the owner), else a column in any chunk."""
+    g = torch.Generator().manual_seed(seed)
+    v = torch.randn(rows, NL, generator=g)
+    v[:, torch.randperm(NL, generator=g)[: NL // 5]] = Q._NEG
+    thr = torch.zeros(rows, 1)
+    on = torch.ones(rows, 1, dtype=torch.bool)
+    quota = torch.zeros(rows, 1)
+    for r in range(rows):
+        k = r % 6
+        ties = torch.randperm(NL, generator=g)[: NL // 64 + (r * 37) % (NL // 64)]  # 16+ ties, every chunk
+        if k == 5:
+            ties = NL - 1 - (ties % min(NL, 2048))
+        if k == 4:
+            v[r, ties] = torch.where(torch.arange(ties.numel()) % 2 == 0, -0.0, 0.0)
+            thr[r] = 0.0
+        elif k != 2:
+            v[r, ties] = 0.75
+            thr[r] = 0.75
+        n = int((v[r] == thr[r]).sum())
+        if k == 2:
+            thr[r], on[r] = Q._NEG, False
+        quota[r] = {0: n // 2, 1: 0, 2: 0, 3: n + 5, 4: (2 * n) // 3, 5: max(n - 1, 0)}[k]
+    og = torch.randint(0, NL, (rows, 1), generator=g).float()
+    og[::4] = -1.0
+    return v[None], thr[None], on[None], quota[None], og[None]
+
+
+def bias_self_test(device, NL: int, rows=(128, 512), compile_fn=None):
+    """Device startup check of the NKI group bias (`group_bias_nki`) against `group_bias(_mask_from(...))` on
+    `mask_inputs`, bit for bit, at each row count (one row tile of 64 / several of 128 per program) and NL groups.
+    Raises RuntimeError on a mismatch."""
+    fn = (compile_fn or (lambda f: f))(group_bias_nki)
+    for R in rows:
+        v, thr, on, quota, og = mask_inputs(R, NL, seed=R + NL)
+        want = group_bias(_mask_from(v, thr, on, quota), og)
+        got = fn(v.to(device), thr.to(device), on.to(device), quota.to(device), og.to(device)).cpu()
+        if not torch.equal(got, want):
+            bad = (got != want).any(dim=-1)[0].nonzero().flatten().tolist()
+            raise RuntimeError(f"qsa prefill group-bias kernel self-test failed (rows {R}, groups {NL}): rows "
+                               f"{bad[:16]} differ ({int((got != want).sum())} entries)")
+
+
+def select_count(scores, positions, shard, topk_fn, ag, mask_fn=None):
     """Prefill selection as a group mask [B, Tq, NL] bool over the rank's local groups (sparse regime). Selected:
     masked > thr, or masked == thr for the shard's quota q_s = #(its tied candidates with gid <= G*) of tied groups,
     lowest gid first. Every tied group is a candidate unless one shard holds >= 512 groups >= thr (its local top-512
-    boundary inside the tie, where the NKI tie order is unspecified); otherwise this is the reference's stable sort."""
+    boundary inside the tie, where the NKI tie order is unspecified); otherwise this is the reference's stable sort.
+    mask_fn: the output form of the mask formula (default `_mask_from`: the bool mask; prefill_front on device: the
+    masked kernel's group bias from `group_bias_nki`)."""
     masked = _masked_values(scores, positions, shard)
     lv, lgid = _local_candidates(masked, shard, topk_fn)
     cv, cg = _gather_candidates(lv, lgid, ag)
     thr, on, g_star = count_threshold(cv, cg, _gid_bits(scores.shape[-1]))
     quota = Q._count((lv == thr) & on & (lgid <= g_star))                # q_s (0 when not on)
-    return _mask_from(masked, thr, on, quota)
+    return (mask_fn or _mask_from)(masked, thr, on, quota)
 
 
-def select_split(scores, positions, shard, tp_rank, topk_fn, ag, ag_tp):
+def select_split(scores, positions, shard, tp_rank, topk_fn, ag, ag_tp, mask_fn=None):
     """`select_count`'s mask, with the selection work split over the TP group's two KV heads. TP ranks (h, s) and
     (1 - h, s) hold the same compressed keys (shard s of both KV heads) and the replicated indexer, so `select_count`
     would run the identical local top-512, all-gather, threshold and quota on both heads. Here head h runs them on
@@ -326,7 +428,7 @@ def select_split(scores, positions, shard, tp_rank, topk_fn, ag, ag_tp):
     for s_ in range(1, KV_SHARDS):                                       # ranks (h', s) for this shard s
         own = torch.where(sv == s_, allx[:, s_], own)
     full = torch.cat([own[0], own[1]], dim=1)                            # [B, Tq, 3]: rows R_0, then R_1
-    return _mask_from(masked, full[..., 0:1], full[..., 1:2] > 0.5, full[..., 2:3])
+    return (mask_fn or _mask_from)(masked, full[..., 0:1], full[..., 1:2] > 0.5, full[..., 2:3])
 
 
 def _open_group_tail(pos, shard):
@@ -517,8 +619,9 @@ def _partial_own(q12, Kf, Vf, mask):
 
 def attention_masked(q, cache, lbt, positions, gmask, shard, ag, rs):
     """Sparse prefill back, torch (the reference of `attention_masked_nki`). q [1, Tq, 3, D]; gmask [1, Tq, C/16]
-    bool (`select_split` / `select_count`) -> [1, Tq, 3, D] (bf16). Token mask = the group mask broadcast over each
-    group's 4 tokens | the open group's causal tail (own tokens in [4 * visible, p], i.e. only on its owner)."""
+    bool (`select_split` / `select_count`) or the front's group bias -> [1, Tq, 3, D] (bf16). Token mask = the group
+    mask broadcast over each group's 4 tokens | the open group's causal tail (own tokens in [4 * visible, p], i.e.
+    only on its owner)."""
     B, Tq, hl, D = q.shape
     assert B == 1, "prefill: one request chunk"
     q12 = _gather_q(q.reshape(Tq, hl, D), ag)                            # [Tq, 12, D]
@@ -530,6 +633,9 @@ def attention_masked(q, cache, lbt, positions, gmask, shard, ag, rs):
     pos = positions.reshape(Tq).to(torch.int32)                          # positions < 2^31: exact int32 compares
     tail_lo = (pos + 1) // Q.RATIO * Q.RATIO                             # open group's first token
     gm = gmask.reshape(Tq, NL)
+    if gm.dtype != torch.bool:  # the front's group bias: its zeros minus the open group (never a selected group)
+        gm = (gm == 0) & (torch.arange(NL, device=gm.device)[None, :] !=
+                          open_group_local(pos.view(1, Tq), shard).view(Tq, 1))
     ch = Q._row_chunk(Tq, KV_SHARDS * hl * S * 12 + 3 * S, ROW_BUDGET - 2 * S * D * 4)
     ms, ls, os_ = [], [], []
     for i in range(0, Tq, ch):
@@ -571,36 +677,56 @@ def attention_masked_nki(q, cache, lbt, positions, gmask, shard, ag, rs):
     6p .. 6p + 5; `qsa_sharded_masked_nki`): bf16 Q.K^T / P.V operands with fp32 PSUM, fp32 logits / max / sum, p
     rounded to bf16 before P.V, no [rows, 12, S] fp32 logits in HBM and no [T, S] token mask (the kernel broadcasts
     the group mask over each group's 4 tokens and applies the open group's causal tail itself); the fp32 LSE merge
-    is `_merge`."""
+    is `_merge`. gmask: the bool group mask, or the front's group bias (bf16, `group_bias_nki`)."""
     B, Tq, hl, D = q.shape
     assert B == 1, "prefill: one request chunk"
-    q12 = _gather_q(q.reshape(Tq, hl, D), ag)                            # [Tq, 12, D]
-    S = lbt.shape[-1] * TOK_PER_SB // KV_SHARDS
-    NL, KB = S // Q.RATIO, min(KB_NKI, S)
-    nit = S // KB
-    K = Q.gather_context(cache["k"], lbt)[0, :, 0]                       # [S, D] own tokens (local order), bf16
-    V = Q.gather_context(cache["v"], lbt)[0, :, 0]
-    kT = K.reshape(nit, KB, D).transpose(1, 2).contiguous()              # [nit, D, KB]: head dim on partitions
-    vt = V.reshape(nit, KB, D).contiguous()
-    qT = (q12 * (1.0 / math.sqrt(D))).to(q.dtype).permute(1, 2, 0).contiguous()  # [12, D, Tq]; 1/16 exact in bf16
-    pos = positions.reshape(Tq).to(torch.int32)                          # positions < 2^31: exact int32 compares
-    og = (pos + 1) // Q.RATIO                                            # open group (global id)
-    gid = local_group_ids(NL, shard, lbt.device).to(torch.int32)
-    sel = gmask.reshape(Tq, NL) | (gid[None, :] == og[:, None])        # selected groups + the open group (owner)
-    gb = ((~sel).to(q.dtype) * GROUP_BIAS).view(Tq, nit, KB // Q.RATIO)  # 0 / 2^22, exact in bf16
-    prel = (pos - shard.view(1).to(torch.int32) * Q.BLOCK_SIZE).to(torch.float32).view(Tq, 1)  # exact (< 2^24)
-    o, m, l = _masked_kernel()[2](qT, kT, vt, gb, prel, ntile(pos, shard, KB, nit))
+    o, m, l = _masked_kernel()[2](*masked_prep(q[0], cache["k"], cache["v"], lbt, positions, gmask, shard, ag))
     out = _merge(m, l, o, ag, rs)                                        # [Tq, 3, D] fp32
     return out.view(B, Tq, hl, D).to(q.dtype)
 
 
+def masked_prep(q, k_pool, v_pool, lbt, positions, gmask, shard, ag):
+    """The masked kernel's operands (qT, kT, vt, gb, prel, ntile) for q [Tq, 3, D], lbt [1, LB], positions [1, Tq]
+    and gmask (bool group mask or the front's group bias): the 12-head q gather (scaled, [12, D, Tq]), the own K / V
+    tokens in key tiles (kT [nit, D, KB]), the group bias and the rows' positions relative to the shard."""
+    Tq, hl, D = q.shape
+    q12 = _gather_q(q, ag)                                               # [Tq, 12, D]
+    S = lbt.shape[-1] * TOK_PER_SB // KV_SHARDS
+    NL, KB = S // Q.RATIO, min(KB_NKI, S)
+    nit = S // KB
+    K = Q.gather_context(k_pool, lbt)[0, :, 0]                           # [S, D] own tokens (local order), bf16
+    V = Q.gather_context(v_pool, lbt)[0, :, 0]
+    kT = key_tiles(K)                                                    # [nit, D, KB]: head dim on partitions
+    vt = V.reshape(nit, KB, D).contiguous()
+    qT = (q12 * (1.0 / math.sqrt(D))).to(q.dtype).permute(1, 2, 0).contiguous()  # [12, D, Tq]; 1/16 exact in bf16
+    pos = positions.reshape(Tq).to(torch.int32)                          # positions < 2^31: exact int32 compares
+    if gmask.dtype == torch.bool:                                        # else the front's bias (`group_bias_nki`)
+        gmask = group_bias(gmask.reshape(1, Tq, NL), open_group_local(positions.view(1, Tq), shard))
+    gb = gmask.reshape(Tq, nit, KB // Q.RATIO)
+    prel = (pos - shard.view(1).to(torch.int32) * Q.BLOCK_SIZE).to(torch.float32).view(Tq, 1)  # exact (< 2^24)
+    return qT, kT, vt, gb, prel, ntile(pos, shard, KB, nit)
+
+
 # ----------------------------------------------------------------------------- two-region mixer (front | back)
+def selection_output(select_impl, positions, shard):
+    """The prefill selection's output form (select_split / select_count's mask_fn): select_impl "nki" (device) the
+    masked kernel's group bias in one NKI pass (`group_bias_nki`, the rows' open groups included), else the bool
+    mask (`_mask_from`)."""
+    if select_impl != "nki":
+        return _mask_from
+    og = open_group_local(positions, shard)
+    return lambda m, thr, on, quota: group_bias_nki(m, thr, on, quota, og)
+
+
 def prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, *, ag, select_impl="nki",
                   scores_impl="torch", tp_rank=None, ag_tp=None):
     """One request chunk. x [T, 2560]; positions [T] = start + arange(T); seq_end [1]; block_table [C // 128] LOCAL
     table; kv_shard [1]. Owner-only cache writes. -> q [T, 3, D], gate, groups, valid: dense regime placeholders
     ([1, T, 1] / [1, T, 4]); sparse regime the group mask [1, T, C/16] bool and a [1, T, 4] placeholder. The
-    selection runs `select_split` when tp_rank / ag_tp are given (outside SPLIT_OFF), else `select_count`."""
+    selection runs `select_split` when tp_rank / ag_tp are given (outside SPLIT_OFF), else `select_count`; with
+    select_impl "nki" (device) the scores are materialised before it (`gdn.fusion_barrier`), its top-k is an NKI
+    kernel and its output is the masked kernel's group bias [1, T, C/16] bf16 (`group_bias_nki`, the open group
+    included) in place of the bool mask."""
     T = x.shape[0]
     pos = positions.view(1, T)
     lbt = block_table.view(1, -1)
@@ -611,10 +737,13 @@ def prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, kv_sha
     if dense(C):
         return q, gate, groups, valid
     scores = Q.SCORES_IMPLS[scores_impl](q_idx[None], Q.gather_context(cache["comp"], lbt))
+    if select_impl == "nki":  # device: materialise the scores (fused into the selection, the T=2048 x 262k front
+        scores = G.fusion_barrier(scores)  # compiled to a 1,176 ms program, j18; 18.6 ms with this copy, j53)
     topk_fn = Q._topk_nki_vi if select_impl == "nki" else Q._topk_torch_vi
+    mask_fn = selection_output(select_impl, pos, kv_shard)
     if tp_rank is None or ag_tp is None or (T, C) in SPLIT_OFF:
-        return q, gate, select_count(scores, pos, kv_shard, topk_fn, ag), valid
-    return q, gate, select_split(scores, pos, kv_shard, tp_rank, topk_fn, ag, ag_tp), valid
+        return q, gate, select_count(scores, pos, kv_shard, topk_fn, ag, mask_fn), valid
+    return q, gate, select_split(scores, pos, kv_shard, tp_rank, topk_fn, ag, ag_tp, mask_fn), valid
 
 
 def prefill_back(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl="auto"):

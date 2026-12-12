@@ -10,7 +10,10 @@ two-KV-head TP group). Random QSA weights of the real shapes; no checkpoint, no 
 - forced exact ties: every selection variant (`select_count`, `select_split`, `select_count3`, `select_count4`)
   under three exact local top-k tie orders keeps min(visible, 512) groups, equals the reference's stable order
   (lower gid first) whenever every tied group is a candidate, and the variants agree bitwise with each other;
-- the counting forms (`count_threshold`, `count_threshold_r16`) agree bit for bit; `ntile`; local addressing.
+- the counting forms (`count_threshold`, `count_threshold_r16`) agree bit for bit; `ntile`; local addressing;
+- the prefill selection's group-bias form (`group_bias`, what the device front emits): the back on it equals the back
+  on the bool mask bit for bit, it equals the masked kernel's former in-back bias build, and the NKI kernel
+  (`qsa_sharded_mask_nki`) equals it under the CPU simulator (when nki is installed); the key-tile layout.
 """
 
 from __future__ import annotations
@@ -23,6 +26,14 @@ import torch
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as Q
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH
 from merlin.serving.qwen3_8_flash_next.neuron.tests import qsa_harness as H
+
+try:
+    import nki
+    import numpy as np
+
+    HAVE_SIM = True
+except ImportError:  # pragma: no cover
+    HAVE_SIM = False
 
 S = SH.KV_SHARDS
 TP = 2 * S
@@ -263,6 +274,11 @@ def test_prefill_chunk(W, C, start, n, T):
                                                   st.lbt[s][0], shv, ag=ag, select_impl="torch")
         y = SH.prefill_back(q, gate, groups, valid, st.lcache[s], pos, st.lbt[s][0], shv, W["ranks"][s]["o_proj"],
                             ag=ag, rs=rs, attn_impl="torch")
+        if not SH.dense(C):  # the device front's output form (group bias, open group included): the same back
+            gb = SH.group_bias(groups, SH.open_group_local(pos.view(1, T), shv))
+            yb = SH.prefill_back(q, gate, gb, valid, st.lcache[s], pos, st.lbt[s][0], shv, W["ranks"][s]["o_proj"],
+                                 ag=ag, rs=rs, attn_impl="torch")
+            assert torch.equal(yb, y), f"group-bias back differs on shard {s}"
         return y, groups
 
     res = run_shards(shard)
@@ -698,6 +714,58 @@ def test_decode_selection_table():
     if not SH._COUNT_NKI:  # CPU-only host: no silent fallback
         with pytest.raises(RuntimeError, match="NKI kernel"):
             SH.count_threshold_nki(*_cands(4, 12, 0), 12)
+
+
+# ----------------------------------------------------------------------------- the prefill group bias
+def test_group_bias_forms():
+    """group_bias(mask, open_group_local) == the masked kernel's former in-back build from global ids, on every shard,
+    rows whose open group lies on another shard or past the bucket (p = C - 1); the select hook passes it through."""
+    C = 16384
+    NL = C // (4 * S)
+    g = torch.Generator().manual_seed(7)
+    pos = torch.cat([torch.randint(0, C, (60,), generator=g), torch.tensor([C - 1, C - 2, 3, 0])]).view(1, -1)
+    gm = torch.rand(1, pos.shape[1], NL, generator=g) < 0.3
+    for s in range(S):
+        shv = torch.tensor([s])
+        og = ((pos.view(-1) + 1) // Q.RATIO).to(torch.int32)
+        gid = SH.local_group_ids(NL, shv, "cpu").to(torch.int32)
+        old = (~(gm[0] | (gid[None, :] == og[:, None]))).to(torch.bfloat16) * SH.GROUP_BIAS
+        got = SH.group_bias(gm, SH.open_group_local(pos, shv))
+        assert got.dtype == torch.bfloat16 and torch.equal(got[0], old), s
+    assert SH.selection_output("torch", pos, torch.tensor([0])) is SH._mask_from
+
+
+def test_mask_inputs_cover_cases():
+    """The self-test inputs exercise what the kernel's chunked scan must get right (2,048-column chunks)."""
+    v, thr, on, quota, og = SH.mask_inputs(12, 8192)
+    m = SH._mask_from(v, thr, on, quota)[0]
+    tied = ((v == thr) & on)[0]
+    n_tied = tied.sum(-1)
+    assert bool((tied[0].view(4, 2048).sum(-1) > 0).all()), "row 0's tie spans every chunk"
+    assert 0 < int(quota[0, 0, 0]) < int(n_tied[0])
+    assert int((m[1] & tied[1]).sum()) == 0 and bool((~on[0, 2]).all()) and int(n_tied[3]) < int(quota[0, 3, 0])
+    assert bool((v[0, 4][tied[4]] == 0).all()) and bool(torch.signbit(v[0, 4][tied[4]]).any())
+    assert bool(tied[5, :6144].sum() == 0) and int((m[5] & tied[5]).sum()) == int(n_tied[5]) - 1
+    assert bool((og[0, ::4] == -1).all()) and bool((og[0, 1::4] >= 0).all())
+
+
+@pytest.mark.skipif(not HAVE_SIM, reason="needs nki (CPU simulator)")
+@pytest.mark.parametrize("R,NL", [(128, 1024), (512, 4096), (256, 8192)])
+def test_group_bias_kernel_simulated(R, NL):
+    from merlin.serving.qwen3_8_flash_next.neuron.ops.qsa_sharded_mask_nki import qsa_group_bias
+
+    f = nki.simulate(nki.jit(qsa_group_bias))[2]
+    v, thr, on, quota, og = SH.mask_inputs(R, NL, seed=R + NL)
+    st = torch.cat([thr, on.float(), quota, og], dim=-1).reshape(R, 4)
+    out = np.asarray(f(v.reshape(R, NL).numpy(), st.numpy())).astype(np.float32)
+    want = SH.group_bias(SH._mask_from(v, thr, on, quota), og)[0]
+    assert torch.equal(torch.from_numpy(out).to(torch.bfloat16), want)
+
+
+def test_key_tiles_layout():
+    K = torch.randn(8192, Q.HEAD_DIM).to(torch.bfloat16)
+    kT = SH.key_tiles(K)
+    assert tuple(kT.shape) == (4, Q.HEAD_DIM, 2048) and torch.equal(kT[2, 5, 77], K[2 * 2048 + 77, 5])
 
 
 # ----------------------------------------------------------------------------- addressing and helpers

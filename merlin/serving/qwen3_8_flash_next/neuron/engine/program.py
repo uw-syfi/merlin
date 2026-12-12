@@ -19,7 +19,9 @@ the MTP draft layer over target hidden rows (mtp_decode first selects its hidden
 
 Collectives are in-graph torch.distributed._functional_collectives (traced into the NEFF) over two groups: the TP
 group (contiguous `tp` ranks; attention / GDN / embed / lm_head) and the world (MoE experts, PLE table rows):
-  dp_mode "replicate" (or dp == 1): MoE / PLE partials all-reduce over the world (tokens identical everywhere).
+  dp_mode "replicate" (or dp == 1): MoE / PLE partials all-reduce over the world (tokens identical everywhere),
+    except a sequence-parallel prefill of one TP group (`seq_parallel`; world == tp): the MoE all-gathers the
+    ranks' row slices over the world (the chunk in row order) and reduce-scatters its partials back to the slices.
   dp_mode "split" (attention-DP): each TP group has its own tokens. MoE: all-gather the tokens over the world
     ("sliced": every TP rank contributes its 1/tp row slice, needs N % tp == 0; else "dup": the whole group batch,
     tp-fold duplicated), local experts on all gathered rows, reduce-scatter over the world back to the own slice
@@ -154,6 +156,20 @@ def layout_of(ecfg) -> Layout:
     return Layout(ecfg.world, ecfg.tp, ecfg.dp_mode == "split" and ecfg.world > ecfg.tp)
 
 
+def seq_parallel(ecfg, phase: str) -> bool:
+    """tp_collective "reduce_scatter_all_gather" token-shards the HC streams over the TP group (sequence parallel) in
+    this phase. Split DP: every phase. One TP group (world == tp > 1, e.g. AGENTX_2CHIP's TP8 x DP1): the target
+    prefill only, without MTP. Without it every rank runs the replicated HC mixes / combines on all T chunk rows (HC
+    is ~2.3 us per row per mix on device at prefill, 96 mixes per step; ops/hyperconnection.md); with it each rank
+    runs T / tp rows and the step trades its 2 all-reduces per layer for all-gather + reduce-scatter pairs of the
+    same bytes. Decode keeps the all-reduce: a step has <= 16 rows, too few for the 2 extra collectives per layer."""
+    if getattr(ecfg, "tp_collective", "all_reduce") != "reduce_scatter_all_gather":
+        return False
+    if layout_of(ecfg).split:
+        return True
+    return phase == "prefill" and ecfg.world == ecfg.tp > 1 and not getattr(ecfg, "mtp_k", 0)
+
+
 def world_gather_rows(x, lay: Layout, tp_rank):
     """Tokens of every TP group for a world-sharded op (split DP). x [N, ...] replicated within the TP group."""
     N = x.shape[0]
@@ -267,10 +283,10 @@ class _Builder:
         self.pending = None
         # "prefill"-like phases have one chunk per group; "decode"-like have rows = B*L
         self.pre = phase in ("prefill", "mtp_prefill")
-        # tp_collective "reduce_scatter_all_gather" (sequence parallel, split DP only): the HC streams are token-
-        # sharded over the TP group between mixers (each rank holds rows [t*N/tp, (t+1)*N/tp)); the mixer input is
-        # all-gathered, its partial output reduce-scattered. Applies when N % tp == 0, else all-reduce (N = rows).
-        self.rsag = self.lay.split and getattr(ecfg, "tp_collective", "all_reduce") == "reduce_scatter_all_gather"
+        # Sequence parallel (`seq_parallel`): the HC streams are token-sharded over the TP group between mixers (each
+        # rank holds rows [t*N/tp, (t+1)*N/tp)); the mixer input is all-gathered, its partial output reduce-scattered.
+        # Applies when N % tp == 0, else all-reduce (N = rows).
+        self.rsag = seq_parallel(ecfg, phase)
         self.spr = ["positions", "tp_rank"] if self.rsag else []
         self.sharded = getattr(ecfg, "kv_shards", 1) > 1  # QSA cache stored once per TP group (qsa_sharded)
         self.sample_k = getattr(ecfg, "sample_k", 0)      # exact on-device sampling in the target head
@@ -301,23 +317,28 @@ class _Builder:
         and the result stays a slice. dedup: when the gather duplicated the rows (N in DEDUP_ROWS, see
         `dedup_rows`), compute runs on each group's unique rows and its partial is expanded back."""
         lay = self.lay
-        if not lay.split:
+        if not lay.split and not (x_slice and self.rsag):
             self.add(f"{name}", kind, lambda env: env.__setitem__(f"{name}.part", compute(env, env[x_name])),
                      [x_name] + reads, [f"{name}.part"], layer, part, seg)
             self.add(f"{name}.ar", "all_reduce",
                      lambda env: env.__setitem__(out_name, _all_reduce(env[f"{name}.part"], "world")),
                      [f"{name}.part"], [out_name], layer, part, seg)
             return
+        # split DP, or one TP group (world == tp) with a sequence-parallel x: the world gather of the slices is the
+        # chunk in row order, the reduce-scatter returns each rank its own slice of the summed partials
         def gather(env):
             if x_slice and self.sp(env):
                 env[f"{name}.rows"] = _all_gather(env[x_name], "world")
-            else:
+            elif lay.split:
                 env[f"{name}.rows"] = world_gather_rows(env[x_name], lay, env["tp_rank"])
+            else:
+                env[f"{name}.rows"] = env[x_name]
 
         self.add(f"{name}.ag", "all_gather", gather, [x_name, "tp_rank"] + self.spr, [f"{name}.rows"], layer, part,
                  seg)
         def run(env):
-            rows, n = env[f"{name}.rows"], env[x_name].shape[0]
+            rows = env[f"{name}.rows"]
+            n = env[x_name].shape[0] if dedup else 0  # x_name is a declared read only with dedup
             if dedup and not (x_slice and self.sp(env)) and dedup_rows(lay, n):
                 env[f"{name}.part"] = expand_rows(compute(env, unique_rows(rows, n, lay)), n, lay)
             else:
@@ -329,8 +350,10 @@ class _Builder:
         def scatter(env):
             if x_slice and self.sp(env):
                 env[out_name] = _reduce_scatter(env[f"{name}.part"], "world")
-            else:
+            elif lay.split:
                 env[out_name] = world_scatter_rows(env[f"{name}.part"], env[x_name].shape[0], lay)
+            else:
+                env[out_name] = _all_reduce(env[f"{name}.part"], "world")
 
         self.add(f"{name}.rs", "reduce_scatter", scatter, [f"{name}.part", x_name] + self.spr, [out_name], layer,
                  part, seg)
@@ -770,7 +793,8 @@ def build_stages(ecfg, cfg, weights, phase: str, L: int = 1) -> list[Stage]:
     for i, lw in weights["layers"].items():
         prev = b.layer(i, lw, prev)
     b.head(prev, "w.final_hc")
-    if b.rsag and "mtp" in weights:  # the MTP input needs every row of the final streams
+    if b.rsag and b.lay.split and "mtp" in weights:  # the MTP input needs every row of the final streams (one TP
+        # group: sequence parallel only without MTP, `seq_parallel`)
         b.add("hidden.full", "all_gather", lambda env: env.__setitem__("hidden.full", b.tp_full(env, env[prev])),
               [prev] + b.spr, ["hidden.full"], "final", "final")
     return b.st

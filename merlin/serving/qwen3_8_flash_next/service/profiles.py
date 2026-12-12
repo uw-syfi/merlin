@@ -225,6 +225,10 @@ class AgentXFP8Profile(AgentXProfile):
     rank (twice the KV bytes per token per replica: half the context capacity) and doubles the attention / GDN
     shards per rank. MoE EP8 (64 experts per rank, moe_tp 1) with the shared expert
     split over the 8 ranks: one all-reduce of the layer's partial sums per MoE, as the attention TP all-reduce.
+    Prefill is sequence parallel (`tp_collective` "reduce_scatter_all_gather", neuron/engine/program.py
+    `seq_parallel`): each rank mixes T / 8 of a chunk's rows through the HC kernels, the mixers all-gather their
+    input and reduce-scatter their output, and the MoE all-gathers the chunk over the world and reduce-scatters its
+    partials; decode keeps the replicated all-reduce path.
 
     HBM per rank (24 GiB = 25.77 GB; ~25.4 GB allocatable, j51 failed a 40 MiB allocation at 25.43 GB): weights
     17.71 GB (FP8 experts 15.10, HyperConnections 1.26 (replicated), GDN 0.52, embed + lm_head 0.32, QSA 0.21, router
@@ -293,7 +297,8 @@ PROFILES = {
         "AGENTX_2CHIP", attn_dp=1, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(512, 1024),
         draft_tokens=0, decode_buckets=(4, 8, 16), context_buckets=(16384, 65536, 131072, 262144),
         num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
-        moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="all_reduce", world=8, replicas=1, chips=2,
+        moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
+        replicas=1, chips=2,
         bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}),
 }
 

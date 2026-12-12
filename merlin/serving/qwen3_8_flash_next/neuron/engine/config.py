@@ -57,7 +57,8 @@ class EngineConfig:
     dp_mode: str = "replicate"
     mtp_k: int = 0                  # MTP draft tokens per verify step (0 = no speculative decoding)
     load_mtp: bool = True           # load the MTP layer even at k = 0 (same target graphs for every k -> shared cache)
-    tp_collective: str = "all_reduce"  # split DP: "all_reduce" | "reduce_scatter_all_gather" (sequence parallel HC)
+    tp_collective: str = "all_reduce"  # "all_reduce" | "reduce_scatter_all_gather": sequence-parallel HC under split
+    #                                    DP, and in the prefill of one TP group (world == tp; program.seq_parallel)
     moe_dispatch: str = "all_gather"  # split DP: "all_gather" (gather tokens, reduce-scatter partials) | "all_to_all"
     moe_a2a_cf: float = 0.0         # all_to_all capacity: 0 = S rows per destination (exact); cf > 0: min(S, ceil(cf*S*k/world)) (drops tokens: cf=2 dropped real-routing tokens at S=16)
     exec_barrier: bool = False      # NRT per-execution barrier (NEURON_RT_DISABLE_EXECUTION_BARRIER=1 when False)

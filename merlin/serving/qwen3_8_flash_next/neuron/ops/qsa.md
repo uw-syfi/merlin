@@ -379,7 +379,12 @@ stable sort). Every step is a compare-and-count on exact fp32 integers, identica
 - Prefill: a group mask over the rank's local groups, `(masked > thr) | (tied & prefix_count(tied) <= quota_s)`.
   `select_split` runs the top-k / gather / threshold on half the rows per KV head (ranks (h, s) and (1 - h, s) hold
   the same keys) and exchanges per-row (thr, on, quota) over the TP group; `select_count` (no split) at T = 128 /
-  512 x C = 262,144, where the split cost more (`SPLIT_OFF`).
+  512 x C = 262,144, where the split cost more (`SPLIT_OFF`). On device (`qsa_select` "nki") the front
+  materialises the scores before the selection (`gdn.fusion_barrier`: fused, the T = 2,048 x 262,144 front compiled
+  to a 1,176 ms program, 18.6 ms with the copy) and emits the masked kernel's group bias directly
+  (`group_bias_nki`, `qsa_sharded_mask_nki.py`: the mask formula's tie scan, the open group and the 0 / 2^22 bias in
+  one pass, bit-identical to `group_bias(_mask_from(...))`; 1.8 vs 7.5 ms at T = 2,048 x 262,144, and the back no
+  longer builds the bias: its prep 4.2 -> 0.65 ms). The engine self-tests the kernel at startup.
 - Decode: group ids + token flags in `qsa.py`'s format. `select_count3` (B = 1, radix-16 counting
   `count_threshold_r16`); `select_count4` (B = 4 / 8: int32 index math, int32-index NKI top-k and the counting
   threshold as one NKI kernel, `qsa_sharded_count_nki.py`). All counting forms return the same bits.

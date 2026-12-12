@@ -118,6 +118,12 @@ def test_agentx_2chip_engine_config():
 
     assert d["impls"] == AGENTX_2CHIP_IMPLS == dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2",
                                                    hc_mix="nki_fused")
+    # sequence-parallel prefill (one TP group of 8), replicated decode
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+
+    ecfg = EngineConfig(**P.engine_kwargs())
+    assert d["tp_collective"] == "reduce_scatter_all_gather" and d["impls"]["qsa_select"] == "nki"
+    assert prog.seq_parallel(ecfg, "prefill") and not prog.seq_parallel(ecfg, "decode")
     from merlin.serving.qwen3_8_flash_next.service.supervisor import check_engine_report
 
     info = dict(config=d, n_groups=1)

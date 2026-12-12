@@ -153,6 +153,14 @@ class Engine:
             n_local = ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO)
             env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
         self.static_env = env
+        sparse = sorted(C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets if not qsa_sh.dense(C))
+        if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") == "nki" and sparse:
+            # sparse prefill fronts emit the group bias by an NKI kernel: startup self-test at the narrowest (one chunk)
+            # and widest buckets (raises on a mismatch with the torch formula)
+            widths = sorted({sparse[0], sparse[-1]})
+            for nl_ in widths:
+                qsa_sh.bias_self_test(self.dev, nl_, compile_fn=rt.compile)
+            log(f"[rank {rank}] qsa prefill group-bias kernel self-test passed (groups {widths})")
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
             qsa_ops.radix_self_test(self.dev, max(ecfg.context_buckets) // qsa_ops.RATIO, compile_fn=rt.compile)
@@ -528,7 +536,7 @@ class Engine:
             drafts = [[x] if x is not None else None for x in d1]
         trace_out = None
         if trace and own is not None:
-            trace_out = self._trace(env, torch.arange(len(own[1]), dtype=I64).to(self.dev), len(own[1]))
+            trace_out = self._trace(env, torch.arange(len(own[1]), dtype=I64).to(self.dev), len(own[1]), "prefill")
         for g, it in enumerate(items):
             if it is None:
                 continue
@@ -605,7 +613,7 @@ class Engine:
         trace_out = None
         if trace:
             rws = torch.arange(len(rows) * L, dtype=I64).to(self.dev)
-            trace_out = self._trace(env, rws, len(rows) * L)
+            trace_out = self._trace(env, rws, len(rows) * L, "decode")
         # state update: processed = [next_tok, d1..dj]; pending = y_j; current slot = slots[j]
         old = {}
         for g, reqs in enumerate(batches):
@@ -738,16 +746,17 @@ class Engine:
             except RuntimeError as e:
                 (log or self.log)(f"[rank {self.rank}] precompile FAILED ({str(e)[:80]})")
 
-    def _trace(self, env, rows, n_rows: int) -> dict:
+    def _trace(self, env, rows, n_rows: int, phase: str) -> dict:
         """Per-layer HC streams (first n_rows rows) and this rank's local logits at `rows`. Under sequence
-        parallelism the token-sharded streams are gathered over the TP group (gloo, CPU) first."""
+        parallelism (`prog.seq_parallel` in this phase) the token-sharded streams are gathered over the TP group
+        (gloo, CPU) first."""
         import torch.distributed as dist
+
+        sp = prog.seq_parallel(self.ecfg, phase)
 
         def full(t):
             t = t.cpu()
-            if t.shape[0] * self.ecfg.tp == env["positions"].shape[0] and self.hidden == "hidden.full" or (
-                    self.lay.split and self.ecfg.tp_collective == "reduce_scatter_all_gather"
-                    and t.shape[0] * self.ecfg.tp == env["positions"].shape[0]):
+            if sp and t.shape[0] * self.ecfg.tp == env["positions"].shape[0]:
                 parts = [torch.empty_like(t) for _ in range(self.ecfg.tp)]
                 dist.all_gather(parts, t.contiguous(), group=self._tpg)
                 t = torch.cat(parts)
