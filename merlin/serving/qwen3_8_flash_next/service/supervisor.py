@@ -26,17 +26,11 @@ from pathlib import Path
 
 from . import lifecycle, procutil
 from .frontend import STREAM_LIMIT, Frontend
-from .profiles import PROFILES, replica_cores, service_cores
+from .profiles import PROFILES, comm_port, free_port, replica_cores, service_cores
 from .replica import RankSpec
 
-# Ports besides --port: replica k's gloo world on an OS-chosen free port, unless --gloo-port-base (base + k).
-# NEURON_RT_ROOT_COMM_ID: NRT also uses ports above the root port (two groups ~100 apart hung each other at NEFF load,
-# glm5_flash/neuron/NOTES.md), so concurrent groups need >= 1000 between root ports, and an OS-chosen (ephemeral)
-# port does not guarantee that. Replica k's root port is derived from its first logical core, which no concurrent
-# replica on the node shares: COMM_PORT_LOW + 125 * core (1,000 apart for 8-core replicas, below the ephemeral range
-# 32768-60999), unless --comm-port-base (base + 1000 k).
-COMM_PORT_LOW = 20000
-COMM_PORT_PER_CORE = 125
+# Ports besides --port: replica k's gloo world on an OS-chosen free port, unless --gloo-port-base (base + k); its
+# NEURON_RT_ROOT_COMM_ID port from its first core (profiles.comm_port), unless --comm-port-base (base + 1000 k).
 COMM_PORT_STRIDE = 1000
 SHUTDOWN_BUDGET_S = 50.0     # whole stop sequence; the evaluator SIGKILLs the group after 60 s
 RANK_TERM_GRACE_S = 15.0     # after SIGTERM, before SIGKILL (NRT device teardown happens during process exit)
@@ -88,12 +82,6 @@ def source_hashes() -> dict:
     root = Path(__file__).resolve().parent
     return {p.relative_to(root.parent.parent).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(root.rglob("*")) if p.is_file() and "__pycache__" not in p.parts}
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def check_engine_report(profile, info: dict) -> list[str]:
@@ -188,7 +176,7 @@ class Supervisor:
         self.gloo_ports = [a.gloo_port_base + k if a.gloo_port_base is not None else free_port()
                            for k in range(self.replicas)]
         self.comm_ports = [a.comm_port_base + COMM_PORT_STRIDE * k if a.comm_port_base is not None
-                           else COMM_PORT_LOW + COMM_PORT_PER_CORE * c for k, c in enumerate(firsts)]
+                           else comm_port(c) for k, c in enumerate(firsts)]
 
     def spawn(self) -> None:
         ctx = mp.get_context("spawn")

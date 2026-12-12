@@ -143,7 +143,7 @@ def test_supervisor_places_replicas_on_the_given_cores(monkeypatch, tmp_path):
     sup = S.Supervisor(args, None, None, None)
     sup.place()
     assert (sup.replicas, sup.ranks, sup.cores) == (1, 8, list(range(16, 24)))
-    assert sup.comm_ports == [S.COMM_PORT_LOW + 1000 * 2] and 0 < sup.gloo_ports[0] < 65536
+    assert sup.comm_ports == [20000 + 1000 * 2] and 0 < sup.gloo_ports[0] < 65536
     monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-3")
     with pytest.raises(ValueError):
         S.Supervisor(args, None, None, None).place()

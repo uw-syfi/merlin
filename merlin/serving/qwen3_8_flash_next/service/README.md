@@ -14,16 +14,21 @@ python -m flashnext.service --profile A --host 127.0.0.1 --port 8000 --log-dir /
 
 | flag | meaning |
 | --- | --- |
-| `--profile A\|B\|X` | frozen profile (below); required |
+| `--profile A\|B\|X\|AGENTX_2CHIP` | frozen profile (below); required |
 | `--host`, `--port` | HTTP listener (bound before the ranks start) |
 | `--log-dir DIR` | logs go to `DIR/service/` only |
 | `--timeline` | opt-in per-step scheduler/forward rows (seed `serve.py` format) |
-| `--gloo-port-base` (63031), `--comm-port-base` (64000) | replica k uses gloo port base+k and `NEURON_RT_ROOT_COMM_ID=127.0.0.1:(base+1000k)` |
+| `--gloo-port-base`, `--comm-port-base` | replica k uses gloo port base+k and `NEURON_RT_ROOT_COMM_ID=127.0.0.1:(base+1000k)`; default: an OS-chosen gloo port and root port 20000 + 125 x (replica's first core) (`profiles.comm_port`) |
+
+Cores: `NEURON_RT_VISIBLE_CORES` (a range `a-b` or a list) gives the service its cores; replica k's rank r runs on
+the (world k + r)-th of them; unset = cores 0, 1, ... A profile that needs more cores than given exits 10.
 
 Run from the repository root in the task image, as its own process group (the evaluator uses
 `start_new_session=True`). Startup loads 2 x 32 engine ranks and warms every reachable shape; with the persistent
 Neuron cache this takes tens of minutes (much longer on a cold cache). Progress is in the process output (one line
-per rank per warmed shape). Never clear the libtorch/NKI caches.
+per rank per warmed shape). Never clear the libtorch/NKI caches. A rank whose start-up makes no progress (phase
+change, log line, warm-up region call) for the profile's `warmup_stall_s` (1,800 s) fails the service with the
+rank, its phase and the idle time (exit 12/13) instead of waiting out the caller's timeout.
 
 Processes: the supervisor (`supervisor.py`; HTTP frontend + monitor; imports no torch) spawns 64 rank processes
 (multiprocessing "spawn", same process group, full environment inherited, no `-I/-E/-S`). Rank r of replica k sets
@@ -53,6 +58,16 @@ Profile X (AgentX, `AgentXProfile`): attention DP4 x TP8, MTP off, context bucke
 `neuron/ops/qsa.md` "Sharded QSA cache"): 8193 local blocks per rank, 1,048,576 tokens per DP group; 32 state slots
 and a 48-entry on-device snapshot bank per DP group; exact on-device sampling of top_k <= 64 (`sample_k`). X warms
 exactly the shapes its scheduler can issue (`AgentXProfile.grid`) plus the slot/bank copy regions.
+
+Profile AGENTX_2CHIP (`AgentXFP8Profile`, task qwen-agentx-2chip): the FP8 checkpoint
+`Qwen/Qwen3.8-Flash-Next-FP8` at `/model`, ONE replica of 2 chips (8 ranks on the given cores), attention TP8 x DP1
+with the sharded QSA cache (KV head h on chip h), MoE EP8 with the FP8 routed experts dequantized in-graph, the PLE
+n-gram table read from a read-only mapping of the checkpoint on the host (`neuron/engine/ple_host.py`), fp32 GDN
+conv state, no MTP layer, `layer` regions, concurrency 16 (`max_num_seqs` 16, decode buckets [1, 4, 8, 16]), the
+rest as X. Its `/config` has the AgentX contract's keys (`weight_dtype` fp8-checkpoint, `chips` 2, `cores` 8,
+`bench_concurrency` 16, `tp`/`dp`/`ep`, ...). Layout and HBM sizing: the `AgentXFP8Profile` docstring. Device dry
+run without the service (synthetic stand-in checkpoint): `python -m
+merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun --profile AGENTX_2CHIP --synthetic`.
 
 `EngineConfig` gets exactly the keyword set seed `serve.py:main_rank` passes (layers 0-47, world 32, tp, ep 32,
 dp_mode, moe_dispatch, tp_collective, moe_a2a_cf 0, granularity, mtp_k, the three bucket lists, num_slots,

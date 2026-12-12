@@ -22,6 +22,7 @@ cores 0.. when unset), `service_cores`.
 from __future__ import annotations
 
 import os
+import socket
 from dataclasses import dataclass, field
 from typing import ClassVar, NamedTuple
 
@@ -223,13 +224,15 @@ class AgentXFP8Profile(AgentXProfile):
     shards per rank. MoE EP8 (64 experts per rank, moe_tp 1) with the shared expert
     split over the 8 ranks: one all-reduce of the layer's partial sums per MoE, as the attention TP all-reduce.
 
-    HBM per rank (24 GiB = 25.77 GB): weights 18.07 GB (rank 3, measured on the host from the checkpoint: FP8
-    experts 15.10, GDN 0.90, HyperConnections 1.28 (replicated), embed + lm_head 0.32, QSA 0.21, router 0.13, PLE
-    dense 0.07, shared expert 0.06); QSA cache 8,193 local blocks <= 3.94 GiB (1,048,576 tokens per replica);
-    24 state slots + 24 snapshot-bank entries x 14.9 MB (36 GDN layers: fp32 conv 15 KB + ssm 393 KB; PLE conv
-    184 KB) = 0.72 GB; ~2.7 GB left for the runtime, NEFFs and scratch (the largest: one layer's dequantized
-    experts, 0.63 GB). At C16 1,048,576 tokens hold 11 sessions at the corpus median (88.8k input + output) or 16
-    at <= 65,536 tokens each; admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
+    HBM per rank (24 GiB = 25.77 GB): weights 17.69 GB (rank 3, measured on the host from the checkpoint: FP8
+    experts 15.10, HyperConnections 1.28 (replicated), GDN 0.52, embed + lm_head 0.32, QSA 0.21, router 0.13 and
+    PLE dense 0.07 (replicated), shared expert 0.06); QSA cache 8,193 local blocks x 35 KiB x 12 layers = 3.52 GB
+    (k / v, raw-key ring, compressed keys: 26,880 B per replica token; 1,048,576 tokens per replica); 24 state
+    slots + 24 snapshot-bank entries x 14.9 MB (36 GDN layers: fp32 conv 15 KB + ssm 393 KB; PLE conv 184 KB) =
+    0.72 GB; ~3.8 GB left for the runtime, NEFFs and scratch (the largest: one layer's dequantized experts,
+    0.63 GB). The pool is the conservative first size: `neuron/engine/dryrun.py` measures the free HBM after
+    warm-up. At C16 1,048,576 tokens hold 11 sessions at the corpus median (88.8k input + output) or 16 at <= 65,536
+    tokens each; admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
     model: ClassVar[str] = FP8_MODEL
 
     chips: int = 2
@@ -290,6 +293,26 @@ def service_cores(n: int, env=None) -> list[int]:
     if len(cores) < n:
         raise ValueError(f"NEURON_RT_VISIBLE_CORES={value!r} gives {len(cores)} cores; the profile needs {n}")
     return cores[:n]
+
+
+# NEURON_RT_ROOT_COMM_ID: NRT also uses ports above the root port (two groups ~100 apart hung each other at NEFF load,
+# glm5_flash/neuron/NOTES.md), so concurrent groups need >= 1000 between root ports, and an OS-chosen (ephemeral)
+# port does not guarantee that. A replica's root port is derived from its first logical core, which no concurrent
+# replica on the node shares: 1,000 apart for 8-core replicas, below the ephemeral range 32768-60999.
+COMM_PORT_LOW = 20000
+COMM_PORT_PER_CORE = 125
+
+
+def comm_port(first_core: int) -> int:
+    """NEURON_RT_ROOT_COMM_ID port of the replica whose first logical core is first_core."""
+    return COMM_PORT_LOW + COMM_PORT_PER_CORE * first_core
+
+
+def free_port() -> int:
+    """An OS-chosen free TCP port on the loopback interface."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def replica_cores(replica: int, ranks: int = WORLD, cores: list[int] | None = None) -> list[int]:
