@@ -62,7 +62,7 @@ def _setup(phase, n, C, tp, dev, seed=0):
     cache = {
         "k": (torch.randn(nblk, qsa.BLOCK_SIZE, hkv, 256, generator=g) * 0.5).to(torch.bfloat16),
         "v": torch.randn(nblk, qsa.BLOCK_SIZE, hkv, 256, generator=g).to(torch.bfloat16),
-        "raw": torch.randn(nblk, qsa.BLOCK_SIZE, 128, generator=g).to(torch.bfloat16),
+        "raw": torch.randn(nblk, qsa.ring_width(), 128, generator=g).to(torch.bfloat16),
         "comp": torch.randn(nblk, qsa.BLOCK_SIZE // 4, 128, generator=g).to(torch.bfloat16),
     }
     x = torch.randn(n, 2560, generator=g).to(torch.bfloat16)
@@ -102,16 +102,15 @@ def r_indexer_project(x, w, tab, positions):
     return qsa.indexer_project(x, w, cos, sin)
 
 
-def r_cache_write(cache, bt, positions, k, v, raw):
+def r_cache_write(cache, bt, positions, k, v):
     slots = qsa.token_slots(bt, positions)
     qsa.cache_write(cache["k"], slots, k)
     qsa.cache_write(cache["v"], slots, v)
-    qsa.cache_write(cache["raw"], slots, raw)
     return slots
 
 
-def r_compress(cache, w, tab, bt, g_first, seq_end, n_groups):
-    return qsa.indexer_compress_write(cache, w, tab, bt, g_first, n_groups, seq_end)
+def r_compress(cache, w, tab, bt, positions, raw, g_first, seq_end, n_groups):
+    return qsa.indexer_compress_write(cache, w, tab, bt, positions, raw, g_first, n_groups, seq_end)
 
 
 def r_scores(q_idx, cache, bt, impl):
@@ -242,12 +241,12 @@ def run_item(item, dev, tab, wcache):
         fn, args = rt.compile(r_indexer_project), (s["x"], w, tab, s["positions"])
     elif op == "qsa_cache_write":
         fn = rt.compile(r_cache_write)
-        args = (s["cache"], s["bt"], s["positions"].view(B, Tq), rnd(n, hkv, 256), rnd(n, hkv, 256), rnd(n, 128))
+        args = (s["cache"], s["bt"], s["positions"].view(B, Tq), rnd(n, hkv, 256), rnd(n, hkv, 256))
     elif op == "indexer_compress":
         fn = rt.compile(functools.partial(r_compress, n_groups=(n // 4 + 1) if phase == "prefill" else 1))
         pc = s["pos_cpu"].view(B, Tq)
         gf = (pc[:, 0].long() // 4).to(dev)
-        args = (s["cache"], w, tab, s["bt"], gf, (pc[:, -1] + 1).to(dev))
+        args = (s["cache"], w, tab, s["bt"], s["positions"].view(B, Tq), rnd(n, 128), gf, (pc[:, -1] + 1).to(dev))
     elif op == "indexer_scores":
         fn = rt.compile(functools.partial(r_scores, impl=impl))
         args = (rnd(B, Tq, 4, 128), s["cache"], s["bt"])

@@ -5,9 +5,9 @@ tokens). The unsharded path (`ops/qsa.py`, profile A) keeps a whole KV head on e
 stored once per KV head. qsa.md "Sharded QSA cache" has the design notes.
 
 Layout (tp = 8, 2 KV heads): TP rank r holds KV head h = r // 4 as shard s = r % 4 (KV_SHARDS = 4). Logical block j
-of a request (tokens [32j, 32j + 32)) is owned by shard j % 4; its k / v (the rank's KV head) and indexer raw /
-compressed keys live only in the owner's pools (the indexer is therefore stored twice per group: on shard s of
-both KV heads). Global block id = 4 * local + shard; a rank's LOCAL block table for context bucket C has C // 128
+of a request (tokens [32j, 32j + 32)) is owned by shard j % 4; its k / v (the rank's KV head), compressed indexer
+keys and raw-key ring (ops/qsa.py "Paged cache") live only in the owner's pools (the indexer is therefore stored
+twice per group: on shard s of both KV heads). Global block id = 4 * local + shard; a rank's LOCAL block table for context bucket C has C // 128
 entries: local ids of the logical blocks j = s, s + 4, s + 8, ... (0 = NULL block). Pool shapes are those of
 ops/qsa.new_cache with kv_heads = 1. Compressed group gid (4 tokens) lives in logical block gid // 8, i.e. on shard
 (gid // 8) % 4; local group index lg (0 .. C/16 - 1) of shard s <-> gid = (lg // 8) * 32 + s * 8 + lg % 8.
@@ -73,17 +73,18 @@ def dense(C: int) -> bool:
 
 
 # ----------------------------------------------------------------------------- local addressing
-def local_token_slots(lbt, positions, shard, valid=None):
+def local_token_slots(lbt, positions, shard, valid=None, width: int = Q.BLOCK_SIZE):
     """lbt [B, LB] local block table, positions [B, Tq] -> (flat local token slots [B, Tq], owner mask [B, Tq]).
-    Tokens not owned by this shard (or not valid) map to the NULL block (slot p % 32 of block 0)."""
+    Tokens not owned by this shard (or not valid) map to the NULL block (slot p % 32 of block 0).
+    width R: slots of the raw-key ring (block * R + p % R)."""
     LB = lbt.shape[-1]
     pos = positions.long().clamp_min(0)
     blk = pos // Q.BLOCK_SIZE
     own = (blk % KV_SHARDS) == shard.view(1, 1).long()
     phys = torch.gather(lbt.long(), 1, (blk // KV_SHARDS).clamp_max(LB - 1))
-    slots = phys * Q.BLOCK_SIZE + pos % Q.BLOCK_SIZE
+    slots = phys * width + pos % width
     ok = own if valid is None else own & valid
-    return torch.where(ok, slots, pos % Q.BLOCK_SIZE), own
+    return torch.where(ok, slots, pos % width), own
 
 
 def local_group_ids(n_local: int, shard, device):
@@ -111,36 +112,41 @@ def local_positions(n_tok: int, shard, device):
     return j * Q.BLOCK_SIZE + lt % Q.BLOCK_SIZE
 
 
-def compress_write(cache, w, rope_tab, lbt, shard, g_first, n_groups, seq_end):
-    """Owner-only recompute + store of compressed keys of groups [g_first, g_first + n_groups) (global ids).
-    A group is written iff complete (4g + 3 < seq_end) and owned by this shard; else the NULL block."""
+def compress_write(cache, w, rope_tab, lbt, shard, pos, raw_k, g_first, n_groups, seq_end):
+    """Owner-only `Q.indexer_compress_write`: groups [g_first, g_first + n_groups) (global ids) written iff this
+    step completes them (start <= 4g + 3 < seq_end) and this shard owns them, else the NULL block; this step's raw
+    keys pos [B, Tq] / raw_k [B * Tq, 128] then go to the owner's raw-key ring when they are in the open group at
+    seq_end."""
     dev = lbt.device
     g = g_first.long()[:, None] + torch.arange(n_groups, device=dev)[None, :]  # [B, NGn]
     B = g.shape[0]
     tok = (g[..., None] * Q.RATIO + torch.arange(Q.RATIO, device=dev)).reshape(B, -1)
-    tslots, _ = local_token_slots(lbt, tok, shard)
-    raw_flat = cache["raw"].view(-1, Q.IDX_DIM)
-    groups_raw = raw_flat[tslots.reshape(-1)].view(B * n_groups, Q.RATIO, Q.IDX_DIM)
+    R = cache["raw"].shape[1]
+    own, _ = local_token_slots(lbt, pos, shard, width=R)
+    groups_raw = Q.ring_raw(cache["raw"], local_token_slots(lbt, tok, shard, width=R)[0], tok, raw_k, pos, own)
     maxpos = rope_tab.shape[0] - 1
     cos4, sin4 = Q.rope_lookup(rope_tab, (g * Q.RATIO).clamp_max(maxpos))
-    comp = Q.indexer_compress(groups_raw, cos4, sin4, w["idx_k_ln"])
+    comp = Q.indexer_compress(groups_raw.view(B * n_groups, Q.RATIO, Q.IDX_DIM), cos4, sin4, w["idx_k_ln"])
     lg, owner = gid_to_local(g)
-    gvalid = ((g * Q.RATIO + Q.RATIO - 1) < seq_end.long()[:, None]) & (owner == shard.view(1, 1).long())
+    last = g * Q.RATIO + Q.RATIO - 1
+    gvalid = ((last < seq_end.long()[:, None]) & (last >= pos[:, :1].long())
+              & (owner == shard.view(1, 1).long()))
     cslots = Q.group_slots(lbt, lg, gvalid)
     Q.cache_write(cache["comp"], cslots, comp)
+    wslots = torch.where(Q.ring_keep(pos, seq_end), own, pos.long().clamp_min(0) % R)  # else NULL block
+    Q.cache_write(cache["raw"], wslots, raw_k.reshape(-1, Q.IDX_DIM))
     return comp
 
 
 def _project_write(x, w, cache, rope_tab, positions, pos, lbt, shard, tvalid, g_first, n_groups, seq_end):
-    """Projections + owner-only k / v / raw writes + compressed keys -> q, gate, q_idx."""
+    """Projections + owner-only k / v writes, compressed keys and raw-key ring -> q, gate, q_idx."""
     cos, sin = Q.rope_lookup(rope_tab, positions)
     q, k, v, gate = Q.qsa_project(x, w, cos, sin)
     q_idx, raw_k = Q.indexer_project(x, w, cos, sin)
     slots, _ = local_token_slots(lbt, pos, shard, tvalid)
     Q.cache_write(cache["k"], slots, k)
     Q.cache_write(cache["v"], slots, v)
-    Q.cache_write(cache["raw"], slots, raw_k)
-    compress_write(cache, w, rope_tab, lbt, shard, g_first, n_groups, seq_end)
+    compress_write(cache, w, rope_tab, lbt, shard, pos, raw_k, g_first, n_groups, seq_end)
     return q, gate, q_idx
 
 
@@ -649,7 +655,8 @@ def decode_back(q, gate, groups, valid, cache, positions, block_tables, kv_shard
 
 
 # ----------------------------------------------------------------------------- host helpers
-def pool_bytes(num_blocks: int, layers: int = 12) -> int:
-    """KV pool bytes per rank: k, v (1 head x 256), raw (128) and comp (8 x 128) bf16 per 32-token block."""
-    per_block = (2 * Q.BLOCK_SIZE * Q.HEAD_DIM + Q.BLOCK_SIZE * Q.IDX_DIM + GPB * Q.IDX_DIM) * 2
+def pool_bytes(num_blocks: int, layers: int = 12, ring: int = Q.RATIO) -> int:
+    """KV pool bytes per rank: k, v (1 head x 256), the raw-key ring (ring x 128) and comp (8 x 128) bf16 per
+    32-token block."""
+    per_block = (2 * Q.BLOCK_SIZE * Q.HEAD_DIM + ring * Q.IDX_DIM + GPB * Q.IDX_DIM) * 2
     return num_blocks * per_block * layers

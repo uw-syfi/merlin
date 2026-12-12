@@ -3,7 +3,7 @@
 Device pools (per rank, per layer):
   GDN   conv [S, C_rank, 3] bf16 or fp32 (gdn_conv_dtype), ssm [S, HV_rank, 128, 128] fp32 (ops/gdn.py)
   PLE   conv [S, 9, HC*H] bf16 token-major (ops/ple.py ple_short_conv)
-  QSA   k/v [NB, 32, Hkv_rank, 256], raw [NB, 32, 128], comp [NB, 8, 128] (ops/qsa.py new_cache)
+  QSA   k/v [NB, 32, Hkv_rank, 256], raw-key ring [NB, R, 128], comp [NB, 8, 128] (ops/qsa.py new_cache)
 Slot 0 is the scratch slot (padded decode rows read/write it); block 0 is the NULL block.
 Every slot index is shared by all GDN layers and the PLE layer of one request.
 Host bookkeeping: `Request` (seq_len, slot, blocks, n-gram context, token history).
@@ -173,6 +173,7 @@ class Alloc:
         r = Request(rid, slots[0], ngram_ctx=[self.cfg.eos_token_id] * (self.cfg.ngram_size - 1), slots=slots)
         r.group = self.group
         if prefix is not None:
+            # 32-aligned: the shared blocks stay read-only and the raw-key ring (ops/qsa.py) starts a fresh group
             assert prefix.depth % BLOCK == 0 and len(prefix.blocks) == prefix.depth // BLOCK, prefix.depth
             r.blocks = list(prefix.blocks)
             self.incref(r.blocks)
@@ -221,7 +222,8 @@ class StateManager:
                 self.pools[f"gdn_ssm.L{i}"] = ssm
             else:
                 kvh = lw["qsa"]["k_proj"].shape[0] // qsa_ops.HEAD_DIM
-                self.pools[f"qsa_cache.L{i}"] = qsa_ops.new_cache(ecfg.num_blocks, kvh, device)
+                self.pools[f"qsa_cache.L{i}"] = qsa_ops.new_cache(ecfg.num_blocks, kvh, device,
+                                                                  ring=qsa_ops.ring_width(ecfg.mtp_k))
             if "ple" in lw:
                 L = cfg.ple_conv_state_len
                 self.pools[f"ple_conv.L{i}"] = torch.zeros(

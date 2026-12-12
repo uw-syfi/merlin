@@ -148,16 +148,20 @@ class Setup:
         comp = Q.indexer_compress(raw[: ng * 4].view(ng, 4, 128), cos, sin, w["idx_k_ln"])
         pos = torch.arange(L)
         gs = self.gbt[r].long()[pos // 32] * 32 + pos % 32
-        for name, val in (("k", k), ("v", v), ("raw", raw)):
+        for name, val in (("k", k), ("v", v)):
             self.gcache[name].view(-1, *self.gcache[name].shape[2:])[gs] = val
+        ring = pos >= ng * 4  # the raw-key ring holds the open group at L
+        self.gcache["raw"].view(-1, 128)[self.gbt[r].long()[pos[ring] // 32] * 4 + pos[ring] % 4] = raw[ring]
         gg = torch.arange(ng)
         self.gcache["comp"].view(-1, 128)[self.gbt[r].long()[gg // 8] * 8 + gg % 8] = comp
         j = pos // 32
         for s in range(S):  # logical block j -> shard j % 4, local table index j // 4
             m = (j % S) == s
             ls = self.lbt[s][r].long()[(j[m] // S)] * 32 + pos[m] % 32
-            for name, val in (("k", k), ("v", v), ("raw", raw)):
+            for name, val in (("k", k), ("v", v)):
                 self.lcache[s][name].view(-1, *self.lcache[s][name].shape[2:])[ls] = val[m]
+            mr = m & ring
+            self.lcache[s]["raw"].view(-1, 128)[self.lbt[s][r].long()[j[mr] // S] * 4 + pos[mr] % 4] = raw[mr]
             jm = (gg // 8) % S == s
             lgi = (gg[jm] // 32) * 8 + gg[jm] % 8
             self.lcache[s]["comp"].view(-1, 128)[self.lbt[s][r].long()[lgi // 8] * 8 + lgi % 8] = comp[jm]
@@ -228,12 +232,13 @@ def _check_writes(st, rows_pos, n_valid_rows):
                 if j % S != s:
                     continue
                 lb, gb = int(st.lbt[s][r, j // S]), int(st.gbt[r, j])
-                for name in ("k", "v", "raw"):
+                for name in ("k", "v"):
                     got = c[name][lb, p % 32]
                     if p < p0:
                         assert torch.equal(got, c0[name][lb, p % 32]), f"rewrote position {p} below the chunk start"
                     elif p < p0 + n_valid_rows[r]:
                         assert torch.equal(got, st.gcache_after[name][gb, p % 32]), (s, p, name)
+                assert torch.equal(c["raw"][lb], st.gcache_after["raw"][gb]), (s, p, "raw ring")
 
 
 # ----------------------------------------------------------------------------- against the unsharded ops
@@ -318,6 +323,137 @@ def test_shared_prefix_rows_never_written(W):
                 lb = int(st.lbt[s][0, j // S])
                 for name in ("k", "v", "raw", "comp"):
                     assert torch.equal(st.lcache[s][name][lb], st.lcache0[s][name][lb]), (s, j, name)
+
+
+# ----------------------------------------------------------------------------- raw-key ring
+class RingRun:
+    """Drives `Q.indexer_compress_write` (one global cache) and `SH.compress_write` (4 shards) through a request's
+    steps as the engine issues them, keeping the reference: every position's latest raw key. dev: the writes run
+    compiled on that device (test_qsa_ring_device.py), with the same inputs."""
+
+    def __init__(self, W, mtp_k, n_req=2, C=2048, seed=0, dev=None):
+        self.w, self.tab, self.L = W["w"], W["tab"], mtp_k + 1
+        self.g = torch.Generator().manual_seed(seed)
+        nlog, ring = C // 32, Q.ring_width(mtp_k)
+        self.gc = Q.new_cache(n_req * nlog + 1, 1, ring=ring)
+        self.gbt = (torch.randperm(n_req * nlog, generator=self.g) + 1).view(n_req, nlog).to(torch.int32)
+        self.lc = [Q.new_cache(n_req * nlog // S + 1, 1, ring=ring) for _ in range(S)]
+        self.lbt = [(torch.randperm(n_req * nlog // S, generator=self.g) + 1).view(n_req, nlog // S).to(torch.int32)
+                    for _ in range(S)]
+        self.raw = [dict() for _ in range(n_req)]
+        self.seq = [0] * n_req
+        self.dev = dev
+        self.qw, self.sw, self.wd, self.tabd = Q.indexer_compress_write, SH.compress_write, self.w, self.tab
+        if dev is not None:
+            from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+
+            self.rt = rt
+            self.gc = {k: v.to(dev) for k, v in self.gc.items()}
+            self.lc = [{k: v.to(dev) for k, v in c.items()} for c in self.lc]
+            self.qw, self.sw = rt.compile(Q.indexer_compress_write), rt.compile(SH.compress_write)
+            self.wd, self.tabd = {"idx_k_ln": self.w["idx_k_ln"].to(dev)}, self.tab.to(dev)
+
+    def _write(self, rows, pos, raw, g_first, n_groups, seq_end):
+        """rows [N] request per row (-1: padded), pos [N, Tq]."""
+        d = (lambda t: t) if self.dev is None else (lambda t: t.to(self.dev))
+        pad = rows < 0
+        bt = torch.where(pad[:, None], 0, self.gbt[rows.clamp_min(0)])
+        args = (d(pos), d(raw), d(g_first), n_groups, d(seq_end))
+        outs = [self.qw(self.gc, self.wd, self.tabd, d(bt), *args)]
+        for s in range(S):
+            lbt = torch.where(pad[:, None], 0, self.lbt[s][rows.clamp_min(0)])
+            outs.append(self.sw(self.lc[s], self.wd, self.tabd, d(lbt), d(torch.tensor([s])), *args))
+        if self.dev is not None:
+            for o in outs:
+                self.rt.wait(o)
+
+    def chunk(self, r, n, T):
+        """Prefill chunk of n tokens (T >= n rows, padding past n) from the request's current length."""
+        start = self.seq[r]
+        raw = (torch.randn(T, 128, generator=self.g) * 2).to(torch.bfloat16)
+        pos = torch.arange(start, start + T).view(1, T)
+        self._write(torch.tensor([r]), pos, raw, pos[:, 0] // 4, T // 4 + 1, torch.tensor([start + n]))
+        for i in range(n):
+            self.raw[r][start + i] = raw[i]
+        self.seq[r] = start + n
+
+    def verify(self, accept: dict, pad: int = 1):
+        """One decode step: L rows per request at seq .. seq + L - 1 (+ padded requests), then each request keeps
+        accept[r] of them (the rest are rejected drafts: rewritten by a later step)."""
+        rows, pos = [], []
+        for r in accept:
+            rows += [r] * self.L
+            pos += [self.seq[r] + j for j in range(self.L)]
+        rows += [-1] * (self.L * pad)
+        pos += [0] * (self.L * pad)
+        rows, pos = torch.tensor(rows), torch.tensor(pos)
+        raw = (torch.randn(len(rows), 128, generator=self.g) * 2).to(torch.bfloat16)
+        g_first = ((pos + 1) // 4 - 1).clamp_min(0)
+        self._write(rows, pos.view(-1, 1), raw, g_first, 1, pos + 1)
+        for i, (r, p) in enumerate(zip(rows.tolist(), pos.tolist())):
+            if r >= 0:
+                self.raw[r][p] = raw[i]
+        for r, a in accept.items():
+            assert 1 <= a <= self.L
+            self.seq[r] += a
+
+    def check(self, tol: float = 0.0):
+        """Every complete group of every request: global and owner-shard compressed keys == the reference
+        compression of its tokens' latest raw keys (tol 0: bitwise; else per-group max abs error <= tol x the
+        group's max abs value: a wrong raw key moves a group's key by O(1))."""
+        gc = {k: v.cpu() for k, v in self.gc.items()}
+        lc = [{k: v.cpu() for k, v in c.items()} for c in self.lc]
+
+        def same(got, want, tag):
+            if tol == 0.0:
+                assert torch.equal(got, want), (tag, (got != want).any(-1).nonzero().flatten()[:8].tolist())
+                return
+            err = (got.float() - want.float()).abs().amax(-1) / want.float().abs().amax(-1).clamp_min(1e-6)
+            assert bool((err <= tol).all()), (tag, float(err.max()), (err > tol).nonzero().flatten()[:8].tolist())
+
+        for r, n in enumerate(self.seq):
+            ng = n // 4
+            raw = torch.stack([self.raw[r][p] for p in range(ng * 4)]).view(ng, 4, 128)
+            g = torch.arange(ng)
+            cos, sin = Q.rope_lookup(self.tab, g * 4)
+            want = Q.indexer_compress(raw, cos, sin, self.w["idx_k_ln"])
+            same(gc["comp"].view(-1, 128)[self.gbt[r].long()[g // 8] * 8 + g % 8], want, (r, "global"))
+            lg, owner = SH.gid_to_local(g)
+            for s in range(S):
+                m = owner == s
+                same(lc[s]["comp"].view(-1, 128)[self.lbt[s][r].long()[lg[m] // 8] * 8 + lg[m] % 8], want[m],
+                     (r, s))
+
+
+def ring_script(st: RingRun):
+    """The step sequence of test_raw_ring_compressed_keys (also run on the device)."""
+    L = st.L
+    st.chunk(0, 42, 64)                  # ends mid-group: 40, 41 open
+    st.chunk(1, 7, 16)                   # 4, 5, 6 open
+    st.verify({0: 1, 1: L})              # request 0 keeps 1 of L (the rest rejected)
+    st.chunk(0, 10, 16)                  # resumes mid-group at 43: group 10 from the ring + this chunk
+    for i in range(9):
+        st.verify({0: L if i % 2 else 1, 1: 1 if i % 3 else L})
+    st.chunk(1, 61, 64)                  # crosses into the next 32-token block (owner shard changes)
+    for i in range(6):
+        st.verify({0: max(1, L - 1), 1: L}, pad=2)
+    assert min(st.seq) > 64
+
+
+@pytest.mark.parametrize("mtp_k", [0, 1, 3])
+def test_raw_ring_compressed_keys(W, mtp_k):
+    """Compressed keys through the raw-key ring equal the reference compression of every complete group: chunks
+    ending mid-group and the request resuming mid-group (next chunk, decode), decode rows completing groups, MTP
+    verify rows of one request completing a group together, rejected drafts rewritten, padded rows, groups crossing
+    the shards' 32-token blocks."""
+    st = RingRun(W, mtp_k)
+    ring_script(st)
+    st.check()
+
+
+@pytest.mark.parametrize("k,R", [(0, 4), (1, 4), (2, 8), (3, 8), (4, 16), (7, 16), (8, 32), (40, 32)])
+def test_ring_width(k, R):
+    assert Q.ring_width(k) == R
 
 
 # ----------------------------------------------------------------------------- forced ties (synthetic scores)
@@ -592,5 +728,7 @@ def test_local_addressing():
         slots, own = SH.local_token_slots(lbt, torch.tensor([[32 * s, 32 * (s + 4) + 5, 32 * ((s + 1) % S)]]), shv)
         assert own.tolist() == [[True, True, False]]
         assert slots.tolist() == [[7 * 32, 9 * 32 + 5, 0]]
-    assert SH.pool_bytes(8193) == 8193 * 42 * 1024 * 12 and SH.pool_bytes(8193) / 2**30 <= 3.94
+    assert SH.pool_bytes(8193) == 8193 * 35 * 1024 * 12 and SH.pool_bytes(8193) / 2**30 <= 3.29
+    assert sum(t.numel() * t.element_size() for t in Q.new_cache(8193, 1, device="meta").values()) * 12 == \
+        SH.pool_bytes(8193)
     assert not SH.dense(16384) and SH.dense(2048)

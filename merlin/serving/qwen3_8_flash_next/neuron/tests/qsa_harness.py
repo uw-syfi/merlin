@@ -150,7 +150,8 @@ def fill_cache(cache: dict, bt_row: torch.Tensor, k, v, raw, comp, n_tok: int, k
     kk, vv = (k, v) if kv_heads is None else (k[:, kv_heads], v[:, kv_heads])
     cache["k"].view(-1, *cache["k"].shape[2:])[slots] = kk[:n_tok].to(cache["k"].dtype)
     cache["v"].view(-1, *cache["v"].shape[2:])[slots] = vv[:n_tok].to(cache["v"].dtype)
-    cache["raw"].view(-1, 128)[slots] = raw[:n_tok].to(cache["raw"].dtype)
+    ring, R = torch.arange(n_tok // 4 * 4, n_tok), cache["raw"].shape[1]  # the ring holds the open group at n_tok
+    cache["raw"].view(-1, 128)[bt_row.long()[ring // bs] * R + ring % R] = raw[ring].to(cache["raw"].dtype)
     ng = n_tok // 4
     g = torch.arange(ng)
     gpb = bs // 4

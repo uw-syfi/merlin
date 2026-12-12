@@ -4,8 +4,8 @@ Per QSA layer (one request chunk = prefill, or a batch of single tokens = decode
 
     q, k, v, gate   = qsa_project(x, w, cos, sin)          # q/k Gemma norm + partial NeoX RoPE (64 of 256 ch)
     q_idx, raw_k    = indexer_project(x, w, cos, sin)       # 4 heads x 128 (norm+RoPE), raw key (no norm)
-    cache_write(...)                                        # K, V, raw_k -> paged pools via slot mapping
-    comp            = indexer_compress(groups, cos4, sin4)  # mean of 4 raw keys, norm, RoPE at 4j
+    cache_write(...)                                        # K, V -> paged pools via slot mapping
+    comp            = indexer_compress(groups, cos4, sin4)  # mean of 4 raw keys, norm, RoPE at 4j (+ raw ring)
     scores          = indexer_scores(q_idx, comp_ctx)       # sum_h relu(q_h . k) / sqrt(128), fp32
     groups, valid   = indexer_select(scores, positions)     # top-512 groups of 4 + open-group causal tail
     attn            = qsa_sparse_attention(q, pools, ...)   # impls: torch_dense / torch_sparse / nki
@@ -17,11 +17,19 @@ Python control flow). The only static decisions are on shapes (context bucket C,
 Paged cache (per layer, per TP rank)
 ------------------------------------
 - ``k``, ``v``: ``[num_blocks, BLOCK_SIZE, Hkv_rank, 256]`` bf16, post norm/RoPE (V raw).
-- ``raw``: ``[num_blocks, BLOCK_SIZE, 128]`` bf16 indexer raw keys (no norm).
+- ``raw``: ``[num_blocks, R, 128]`` bf16, the raw-key ring: per block, the indexer raw keys (no norm) of its
+  latest tokens, entry p % R. A raw key is read only to compress its group; tokens of a group written in an
+  earlier step (chunk or decode) are read back from the ring, this step's from the projection
+  (``indexer_compress_write``). R = ``ring_width(mtp_k)``: 4 without MTP or with one draft token (1 KiB per
+  block instead of the 8 KiB of all its raw keys: 35 instead of 42 KiB per block of the four pools at
+  kv_heads 1), wider for longer drafts (a rejected draft must not overwrite a key a later step reads).
 - ``comp``: ``[num_blocks, BLOCK_SIZE // 4, 128]`` bf16 compressed keys; group g of a request lives in
   the block that holds its tokens (BLOCK_SIZE % 4 == 0, so a group never straddles blocks).
 - All four pools share one block table per request. Block 0 is the NULL block: padded block-table
-  entries point to it and invalid writes (padding tokens, incomplete groups) land in it.
+  entries point to it and invalid writes (padding tokens, incomplete groups) land in it. A request resumed
+  at a later step (next chunk, decode) finds its open group's earlier raw keys in its own last block; a
+  prefix restore starts at a 32-aligned depth (state.Alloc.new_request asserts it), i.e. at a group
+  boundary, so it never needs them.
 - BLOCK_SIZE = 32 (as vllm-neuron): 32 tokens x 2 heads x 256 x 2 B = 32 KiB per block per K/V pool row
   (large DMA descriptors for block gathers), 8 compressed groups/block, and low internal fragmentation.
   The sparse gather works at 4-token-group granularity (4 x Hkv x 256 x 2 B = 4 KiB contiguous at tp=1),
@@ -230,23 +238,32 @@ def selection_to_token_indices(groups, valid):
 
 
 # ----------------------------------------------------------------------------- paged cache
-def new_cache(num_blocks: int, kv_heads: int, device=None, dtype=torch.bfloat16) -> dict:
+def ring_width(mtp_k: int = 0) -> int:
+    """Raw-key ring entries per block. A step writes positions [s, s + L) (L = mtp_k + 1 verify rows; the MTP
+    layer's catch-up and draft steps reach s + 2 mtp_k - 1) and the next step reads the open group below its start
+    s' >= s + 1, i.e. positions >= s' - 3: entries p % R of those never collide while R >= 2 mtp_k + 2."""
+    return next(r for r in (RATIO, 2 * RATIO, 4 * RATIO, BLOCK_SIZE) if r >= 2 * mtp_k + 2 or r == BLOCK_SIZE)
+
+
+def new_cache(num_blocks: int, kv_heads: int, device=None, dtype=torch.bfloat16, ring: int = RATIO) -> dict:
+    """ring: raw-key ring entries per block (`ring_width`)."""
     return {
         "k": torch.zeros(num_blocks, BLOCK_SIZE, kv_heads, HEAD_DIM, dtype=dtype, device=device),
         "v": torch.zeros(num_blocks, BLOCK_SIZE, kv_heads, HEAD_DIM, dtype=dtype, device=device),
-        "raw": torch.zeros(num_blocks, BLOCK_SIZE, IDX_DIM, dtype=dtype, device=device),
+        "raw": torch.zeros(num_blocks, ring, IDX_DIM, dtype=dtype, device=device),
         "comp": torch.zeros(num_blocks, BLOCK_SIZE // RATIO, IDX_DIM, dtype=dtype, device=device),
     }
 
 
-def token_slots(block_table, positions, valid=None):
-    """block_table [B, MAXB], positions [B, Tq] -> flat token slots [B, Tq] (NULL block where invalid)."""
+def token_slots(block_table, positions, valid=None, width: int = BLOCK_SIZE):
+    """block_table [B, MAXB], positions [B, Tq] -> flat token slots [B, Tq] (NULL block where invalid).
+    width R: slots of the raw-key ring (block * R + p % R)."""
     maxb = block_table.shape[-1]
     pos = positions.long().clamp_min(0)
     blk = torch.gather(block_table.long(), 1, (pos // BLOCK_SIZE).clamp_max(maxb - 1))
-    slots = blk * BLOCK_SIZE + pos % BLOCK_SIZE
+    slots = blk * width + pos % width
     if valid is not None:
-        slots = torch.where(valid, slots, pos % BLOCK_SIZE)  # NULL block 0
+        slots = torch.where(valid, slots, pos % width)  # NULL block 0
     return slots
 
 
@@ -293,25 +310,58 @@ def gather_selected(pool, block_table, groups):
     return out.reshape(B, Tq, G * RATIO, *pool.shape[2:])
 
 
-def indexer_compress_write(cache, w, rope_tab, block_table, g_first, n_groups, seq_end):
-    """Recompute and store compressed keys for groups [g_first, g_first + n_groups) of each request.
+def ring_raw(ring, tok_slots, tok, raw_k, positions, own_slots):
+    """Raw keys of tokens tok [B, N] (ring slots tok_slots [B, N]) -> [B, N, 128]: a token of this step (raw_k
+    [B * Tq, 128] at positions [B, Tq], ring slots own_slots [B, Tq]) from raw_k, any other from the ring (an
+    earlier step's key). Chunk rows (Tq > 1) hold start + arange(Tq); decode rows (Tq == 1) are matched by
+    (ring slot, position), so the L verify rows of one MTP request see each other's keys."""
+    B, Tq = positions.shape
+    if Tq == 1:
+        hit = (tok_slots.reshape(-1, 1) == own_slots.reshape(1, B)) & (tok.reshape(-1, 1) == positions.reshape(1, B))
+        new = hit.to(raw_k.dtype) @ raw_k.reshape(B, IDX_DIM)  # one-hot rows: exact
+        is_new = hit.any(dim=-1, keepdim=True)
+    else:
+        start = positions[:, :1].long()
+        i = (tok - start).clamp(0, Tq - 1) + torch.arange(B, device=tok.device)[:, None] * Tq
+        new = raw_k.reshape(B * Tq, IDX_DIM)[i.reshape(-1)]
+        is_new = (tok >= start).reshape(-1, 1)
+    old = ring.view(-1, IDX_DIM)[tok_slots.reshape(-1)]
+    return torch.where(is_new, new, old).view(B, tok.shape[1], IDX_DIM)
 
-    block_table [B, MAXB]; g_first [B]; seq_end [B] (exclusive end of written tokens). A group is valid
-    (written) iff its last token 4g+3 < seq_end; invalid groups are written to the NULL block.
+
+def ring_keep(positions, seq_end):
+    """This step's tokens the ring keeps: written (< seq_end) and in the open group at seq_end (one writer per ring
+    entry: a scatter with duplicate indices has no defined winner on the device)."""
+    pos = positions.long()
+    end = seq_end.long().view(-1, 1)
+    return (pos < end) & (pos >= end // RATIO * RATIO)
+
+
+def indexer_compress_write(cache, w, rope_tab, block_table, positions, raw_k, g_first, n_groups, seq_end):
+    """Store this step's raw indexer keys and the compressed keys of the groups it completes.
+
+    block_table [B, MAXB]; positions [B, Tq] (a chunk: start + arange(Tq); decode: Tq = 1) and raw_k
+    [B * Tq, 128]: this step's tokens; groups [g_first, g_first + n_groups) of each row; seq_end [B] (exclusive
+    end of written tokens). A group is written iff this step completes it (start <= 4g+3 < seq_end), else to the
+    NULL block. Its keys of earlier steps come from the raw-key ring (cache["raw"], `ring_raw`), read before the
+    ring receives this step's tokens of the open group at seq_end.
     """
     dev = block_table.device
+    B = positions.shape[0]
+    R = cache["raw"].shape[1]
     g = g_first.long()[:, None] + torch.arange(n_groups, device=dev)[None, :]  # [B, NGn]
-    tok = g[..., None] * RATIO + torch.arange(RATIO, device=dev)  # [B, NGn, 4]
-    B = g.shape[0]
-    tslots = token_slots(block_table, tok.reshape(B, -1))
-    raw_flat = cache["raw"].view(-1, IDX_DIM)
-    groups_raw = raw_flat[tslots.reshape(-1)].view(B * n_groups, RATIO, IDX_DIM)
+    tok = (g[..., None] * RATIO + torch.arange(RATIO, device=dev)).reshape(B, -1)  # [B, NGn * 4]
+    own = token_slots(block_table, positions, width=R)
+    groups_raw = ring_raw(cache["raw"], token_slots(block_table, tok, width=R), tok, raw_k, positions, own)
     maxpos = rope_tab.shape[0] - 1
     cos4, sin4 = rope_lookup(rope_tab, (g * RATIO).clamp_max(maxpos))
-    comp = indexer_compress(groups_raw, cos4, sin4, w["idx_k_ln"])
-    gvalid = (g * RATIO + RATIO - 1) < seq_end.long()[:, None]
+    comp = indexer_compress(groups_raw.view(B * n_groups, RATIO, IDX_DIM), cos4, sin4, w["idx_k_ln"])
+    last = g * RATIO + RATIO - 1
+    gvalid = (last < seq_end.long()[:, None]) & (last >= positions[:, :1].long())
     cslots = group_slots(block_table, g, gvalid)
     cache_write(cache["comp"], cslots, comp)
+    wslots = torch.where(ring_keep(positions, seq_end), own, positions.long().clamp_min(0) % R)  # else NULL block
+    cache_write(cache["raw"], wslots, raw_k.reshape(-1, IDX_DIM))
     return comp
 
 
@@ -591,8 +641,7 @@ def qsa_prefill(x, w, cache, rope_tab, positions, seq_end, block_table, attn_imp
     slots = token_slots(bt, pos, tvalid)
     cache_write(cache["k"], slots, k)
     cache_write(cache["v"], slots, v)
-    cache_write(cache["raw"], slots, raw_k)
-    indexer_compress_write(cache, w, rope_tab, bt, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
+    indexer_compress_write(cache, w, rope_tab, bt, pos, raw_k, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
     comp_ctx = gather_context(cache["comp"], bt)  # [1, C/4, 128]
     scores = SCORES_IMPLS[scores_impl](q_idx[None], comp_ctx)
     groups, valid = SELECT_IMPLS[select_impl](scores, pos)
@@ -616,9 +665,8 @@ def qsa_decode(x, w, cache, rope_tab, positions, block_tables, attn_impl="torch_
     slots = token_slots(block_tables, pos)
     cache_write(cache["k"], slots, k)
     cache_write(cache["v"], slots, v)
-    cache_write(cache["raw"], slots, raw_k)
     g_first = ((positions.long() + 1) // RATIO - 1).clamp_min(0)
-    indexer_compress_write(cache, w, rope_tab, block_tables, g_first, 1, positions.long() + 1)
+    indexer_compress_write(cache, w, rope_tab, block_tables, pos, raw_k, g_first, 1, positions.long() + 1)
     comp_ctx = gather_context(cache["comp"], block_tables)  # [B, C/4, 128]
     scores = SCORES_IMPLS[scores_impl](q_idx[:, None], comp_ctx)
     groups, valid = SELECT_IMPLS[select_impl](scores, pos)
@@ -646,8 +694,7 @@ def qsa_prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, se
     slots = token_slots(bt, pos, pos < seq_end.view(1, 1))
     cache_write(cache["k"], slots, k)
     cache_write(cache["v"], slots, v)
-    cache_write(cache["raw"], slots, raw_k)
-    indexer_compress_write(cache, w, rope_tab, bt, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
+    indexer_compress_write(cache, w, rope_tab, bt, pos, raw_k, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
     scores = SCORES_IMPLS[scores_impl](q_idx[None], gather_context(cache["comp"], bt))
     groups, valid = SELECT_IMPLS[select_impl](scores, pos)
     return q, gate, k, v, groups, valid
@@ -671,9 +718,8 @@ def qsa_decode_front(x, w, cache, rope_tab, positions, block_tables, select_impl
     slots = token_slots(block_tables, pos)
     cache_write(cache["k"], slots, k)
     cache_write(cache["v"], slots, v)
-    cache_write(cache["raw"], slots, raw_k)
     g_first = ((positions.long() + 1) // RATIO - 1).clamp_min(0)
-    indexer_compress_write(cache, w, rope_tab, block_tables, g_first, 1, positions.long() + 1)
+    indexer_compress_write(cache, w, rope_tab, block_tables, pos, raw_k, g_first, 1, positions.long() + 1)
     scores = SCORES_IMPLS[scores_impl](q_idx[:, None], gather_context(cache["comp"], block_tables))
     groups, valid = SELECT_IMPLS[select_impl](scores, pos)
     return q, gate, groups, valid
@@ -1000,8 +1046,7 @@ def qsa_prefill_front_masked(x, w, cache, rope_tab, positions, seq_end, block_ta
     slots = token_slots(bt, pos, pos < seq_end.view(1, 1))
     cache_write(cache["k"], slots, k)
     cache_write(cache["v"], slots, v)
-    cache_write(cache["raw"], slots, raw_k)
-    indexer_compress_write(cache, w, rope_tab, bt, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
+    indexer_compress_write(cache, w, rope_tab, bt, pos, raw_k, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
     scores = SCORES_IMPLS[scores_impl](q_idx[None], gather_context(cache["comp"], bt))
     sel = indexer_select_mask_nki if select_impl in ("nki", "nki_radix") else indexer_select_mask
     gmask = sel(scores, pos).to(torch.bfloat16)

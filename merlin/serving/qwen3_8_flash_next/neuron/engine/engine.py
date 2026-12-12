@@ -305,7 +305,9 @@ class Engine:
 
     def snapshot(self, r, bank: bool = False) -> int:
         """Prefix snapshot: a free bank entry (bank=True) or a free slot of r's group receives a copy of r's live
-        GDN/PLE state; returns its state handle (a bank handle is >= num_slots)."""
+        GDN/PLE state; returns its state handle (a bank handle is >= num_slots). Only at a block boundary: a
+        restore shares the request's blocks read-only and starts a fresh indexer group (ops/qsa.py raw-key ring)."""
+        assert r.seq_len % qsa_ops.BLOCK_SIZE == 0, f"snapshot at depth {r.seq_len}, not 32-aligned"
         a = self.state.allocs[r.group]
         h = a.alloc_bank() if bank else a.alloc_slot()
         if r.group == self.own:
