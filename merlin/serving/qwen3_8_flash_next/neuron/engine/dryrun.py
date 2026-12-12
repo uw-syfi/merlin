@@ -125,6 +125,19 @@ def mb(*v) -> list[int]:
     return [round(x / MB) for x in v]
 
 
+def storage_key(t) -> tuple[int, int] | None:
+    """(data pointer, bytes) of a device tensor's storage; None for CPU tensors and for tensors without real device
+    memory (compile-time fake / functional tensors: no storage, or a null pointer)."""
+    try:
+        if t.device.type == "cpu":
+            return None
+        st = t.untyped_storage()
+        ptr = st.data_ptr()
+        return (ptr, st.nbytes()) if ptr else None
+    except Exception:  # noqa: BLE001 - tensor subclasses without a storage
+        return None
+
+
 def device_tensors(roots: dict, want=()) -> tuple[dict, dict]:
     """Device storages Python objects hold: ({(ptr, bytes): (name, shape, dtype)}, {key in want: one tensor}). name:
     the first path under `roots` (dicts, lists, tuples and merlin objects) that reaches the storage, else ''. Types
@@ -140,9 +153,9 @@ def device_tensors(roots: dict, want=()) -> tuple[dict, dict]:
         seen.add(id(o))
         t = type(o)
         if issubclass(t, torch.Tensor):
-            if o.device.type != "cpu":
-                st = o.untyped_storage()
-                named.setdefault((st.data_ptr(), st.nbytes()), path)
+            key = storage_key(o)
+            if key is not None:
+                named.setdefault(key, path)
         elif issubclass(t, dict):
             for k, v in list(o.items()):
                 walk(v, f"{path}.{k}", depth + 1)
@@ -158,9 +171,7 @@ def device_tensors(roots: dict, want=()) -> tuple[dict, dict]:
         walk(v, k, 0)
     out, keep = {}, {}
     for o in gc.get_objects():
-        if issubclass(type(o), torch.Tensor) and o.device.type != "cpu":
-            st = o.untyped_storage()
-            key = (st.data_ptr(), st.nbytes())
+        if issubclass(type(o), torch.Tensor) and (key := storage_key(o)) is not None:
             if key not in out:
                 out[key] = (named.get(key, ""), tuple(o.shape), str(o.dtype).replace("torch.", ""))
                 if key in want:
@@ -387,10 +398,18 @@ def rank_main(rank: int, world: int, a) -> None:
     timed, hbm_timed, traces = {}, {}, {}
     warmed = {tuple(s[:3]) for s in shapes}
     syncs = sorted(int(x) for x in a.prefill_sync.split(",")) if a.prefill_sync else [eng.prefill_sync_every]
+    def inputs(phase, n, C):
+        """Synthetic step inputs, or None (logged) when the pool has fewer free blocks than C needs (same on every
+        rank: the allocators are replicated)."""
+        try:
+            return eng.synthetic_inputs(phase, n, C)
+        except ValueError as e:
+            log(f"[rank {rank}] skip {phase} n={n} C={C}: {e}")
+            return None
+
     for phase, n, C in TIMED:
-        if (phase, n, C) not in warmed:
+        if (phase, n, C) not in warmed or (inp := inputs(phase, n, C)) is None:
             continue
-        inp = eng.synthetic_inputs(phase, n, C)
         for sync in syncs if phase == "prefill" else [None]:
             key = f"{phase} n={n} C={C}" + (f" sync={sync}" if sync is not None else "")
             if sync is not None:
@@ -421,9 +440,8 @@ def rank_main(rank: int, world: int, a) -> None:
     for gran in (ecfg.granularity, "mixer"):
         eng.set_granularity(gran)
         for phase, n, C in PROFILED:
-            if (phase, n, C) not in warmed:
+            if (phase, n, C) not in warmed or (inp := inputs(phase, n, C)) is None:
                 continue
-            inp = eng.synthetic_inputs(phase, n, C)
             t = time.time()
             rt.wait(eng.run_regions((phase, 1), inp)["next_ids"])  # compiles the granularity's regions
             barrier()
