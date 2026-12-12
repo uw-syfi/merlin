@@ -27,10 +27,11 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
 from . import program as prog
 from .config import EngineConfig, pick_bucket
-from .state import Request, StateManager
+from .state import Request, StateManager, bank_to_slot, copy_slot, slot_to_bank
 from .weights import load_rank_weights
 
 I64, I32 = torch.int64, torch.int32
@@ -58,16 +59,27 @@ def make_groups(world: int, tp: int, rank: int):
 
     if tp == world:
         return dist.group.WORLD, dist.group.WORLD
+    return _cells(world, tp, rank), dist.group.WORLD
+
+
+def _cells(world: int, size: int, rank: int):
+    """Contiguous groups of `size` ranks (every rank creates every cell); returns this rank's group."""
+    import torch.distributed as dist
     from libtorch_neuronx_lite.parallel.replica_mesh import register_mesh
 
-    mesh = [list(range(g * tp, (g + 1) * tp)) for g in range(world // tp)]
+    mesh = [list(range(g * size, (g + 1) * size)) for g in range(world // size)]
     mine = None
     for cell in mesh:
         pg = dist.new_group(cell, backend="gloo")
         if rank in cell:
             register_mesh(pg.group_name, mesh)
             mine = pg
-    return mine, dist.group.WORLD
+    return mine
+
+
+def make_kv_groups(world: int, kv_shards: int, rank: int):
+    """Sharded QSA cache: the kv_shards contiguous ranks holding one KV head (4 cores = one chip at tp 8)."""
+    return _cells(world, kv_shards, rank)
 
 
 class Engine:
@@ -76,7 +88,10 @@ class Engine:
         self.ecfg, self.rank, self.world, self.log = ecfg, rank, world, log
         self.dev = device or rt.device(0)
         tpg, wg = make_groups(world, ecfg.tp, rank)
-        prog.set_groups(tpg, wg)
+        self.kv_shards = ecfg.kv_shards
+        self.kv_shard = (rank % ecfg.tp) % self.kv_shards
+        kvg = make_kv_groups(world, self.kv_shards, rank) if self.kv_shards > 1 else None
+        prog.set_groups(tpg, wg, kvg)
         self._tpg = tpg
         self.lay = prog.layout_of(ecfg)
         self.tp_rank = rank % ecfg.tp
@@ -104,8 +119,13 @@ class Engine:
             m["expert_start"] = torch.tensor([m["expert_start"]], dtype=I64).to(self.dev)
             env[f"w.L{i}.moe"] = prog.tensors_only(m)
         env.update(self.state.pools)
-        env["rope_tab"] = qsa_ops.make_rope_table(ecfg.max_pos).to(self.dev)
+        # padded prefill rows run at positions up to start + T - 1 (start + n <= max_pos): pad the table
+        env["rope_tab"] = qsa_ops.make_rope_table(ecfg.max_pos + max(ecfg.prefill_buckets)).to(self.dev)
         env["tp_rank"] = torch.tensor([self.tp_rank], dtype=I64).to(self.dev)
+        env["kv_shard"] = torch.tensor([self.kv_shard], dtype=I64).to(self.dev)
+        if ecfg.kv_shards > 1:  # the rank's fp32 local gid table over the largest context (decode fronts slice it)
+            n_local = ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO)
+            env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
         self.static_env = env
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
@@ -121,6 +141,11 @@ class Engine:
         slot_pools = {k: v for k, v in self.state.pools.items() if k.startswith(("gdn_", "ple_"))}
         self._slot_pools = slot_pools
         self._reset = rt.compile(_reset_slot)
+        self._copy = rt.compile(copy_slot)
+        # snapshot bank (state.py): separate tensors, read and written only by these two copy regions
+        self._bank_pools = self.state.bank
+        self._to_bank = rt.compile(slot_to_bank) if self._bank_pools else None
+        self._from_bank = rt.compile(bank_to_slot) if self._bank_pools else None
         self._dbg = rt.compile(_debug_logits)
         self.sync_every = 24
         self.timing = None  # when a list, host dispatch time per region is appended
@@ -131,8 +156,11 @@ class Engine:
         self._dump: list = []
         self.weight_bytes = _weight_bytes(W)
         self.pool_bytes = self.state.pool_bytes()
+        self.kv_pool_bytes = self.state.kv_pool_bytes()
+        self.bank_bytes = self.state.bank_bytes()
         log(f"[rank {rank}] engine ready ({time.time() - t0:.0f}s): layout {ecfg.layout()} granularity "
-            f"{ecfg.granularity} weights {self.weight_bytes / 2**30:.2f} GiB pools {self.pool_bytes / 2**30:.2f} GiB")
+            f"{ecfg.granularity} weights {self.weight_bytes / 2**30:.2f} GiB pools {self.pool_bytes / 2**30:.2f} GiB "
+            f"snapshot bank {self.bank_bytes / 2**30:.3f} GiB")
 
     # ------------------------------------------------------------------ regions
     def stage_list(self, key):
@@ -225,33 +253,109 @@ class Engine:
     def alloc(self, g: int):
         return self.state.allocs[g]
 
-    def new_request(self, group: int = 0, rid: int | None = None) -> Request:
-        r = self.state.new_request(group, rid)
+    def new_request(self, group: int = 0, rid: int | None = None, prefix=None) -> Request:
+        """prefix: None, or a prefix-cache hit (.blocks global ids of depth // 32 blocks, .depth, .slot snapshot
+        state handle: a slot or a bank entry, .ngram_ctx): the request shares those blocks read-only (incref) and
+        its live slot is a bit-exact COPY of the snapshot (slot copy or bank -> slot copy) instead of the zero
+        reset."""
+        r = self.state.new_request(group, rid, prefix)
         if group == self.own:
-            # Wait for the reset: without it, 48-layer runs intermittently produced wrong tokens for some
-            # requests (~25% of requests, any DP group; never with this wait or with a sync before the next step).
-            # Most likely the slot-index input of this async launch was freed and reused before the NEFF read it,
-            # so the zeroing wrote at a garbage index (logs/engine/full_test_same*.log).
-            self._reset_in = self._h2d(torch.tensor(r.slots, dtype=I64))
-            out = self._reset(self._slot_pools, self._reset_in)
+            if prefix is None:
+                # Wait for the reset: without it, 48-layer runs intermittently produced wrong tokens for some
+                # requests (~25% of requests, any DP group; never with this wait or with a sync before the next
+                # step). Most likely the slot-index input of this async launch was freed and reused before the NEFF
+                # read it, so the zeroing wrote at a garbage index (logs/engine/full_test_same*.log).
+                self._reset_in = self._h2d(torch.tensor(r.slots, dtype=I64))
+                out = self._reset(self._slot_pools, self._reset_in)
+            elif self.state.allocs[group].is_bank(prefix.slot):
+                out = self._from_bank_launch(prefix.slot - self.ecfg.num_slots, r.slot)
+            else:
+                out = self._copy_launch(prefix.slot, r.slot)
             if _SYNC_RESET:
                 rt.wait(out)
             self.launches += 1
         return r
 
+    def _copy_launch(self, src: int, dst: int):
+        self._copy_in = (self._h2d(torch.tensor([src], dtype=I64)), self._h2d(torch.tensor([dst], dtype=I64)))
+        return self._copy(self._slot_pools, *self._copy_in)
+
+    def _to_bank_launch(self, slot: int, entry: int):
+        self._bank_in = (self._h2d(torch.tensor([slot], dtype=I64)), self._h2d(torch.tensor([entry], dtype=I64)))
+        return self._to_bank(self._slot_pools, self._bank_pools, *self._bank_in)
+
+    def _from_bank_launch(self, entry: int, slot: int):
+        self._bank_in = (self._h2d(torch.tensor([entry], dtype=I64)), self._h2d(torch.tensor([slot], dtype=I64)))
+        return self._from_bank(self._bank_pools, self._slot_pools, *self._bank_in)
+
+    def snapshot(self, r, bank: bool = False) -> int:
+        """Prefix snapshot: a free bank entry (bank=True) or a free slot of r's group receives a copy of r's live
+        GDN/PLE state; returns its state handle (a bank handle is >= num_slots)."""
+        a = self.state.allocs[r.group]
+        h = a.alloc_bank() if bank else a.alloc_slot()
+        if r.group == self.own:
+            out = self._to_bank_launch(r.slot, h - self.ecfg.num_slots) if bank else self._copy_launch(r.slot, h)
+            if _SYNC_RESET:
+                rt.wait(out)
+            self.launches += 1
+        return h
+
+    def move_to_bank(self, group: int, slot: int) -> int:
+        """A snapshot held in a state slot moves to a free bank entry (bit-exact copy); the slot is freed. Returns
+        the bank handle."""
+        a = self.state.allocs[group]
+        h = a.alloc_bank()
+        if group == self.own:
+            out = self._to_bank_launch(slot, h - self.ecfg.num_slots)
+            if _SYNC_RESET:
+                rt.wait(out)
+            self.launches += 1
+        a.free_slot(slot)
+        return h
+
+    def free_slot(self, group: int, slot: int):
+        """Free a state handle (slot or bank entry)."""
+        self.state.allocs[group].free_slot(slot)
+
+    def warm_copy(self):
+        """Load the slot reset and copy regions, and the slot <-> bank copy regions (scratch slot 0 and bank entry
+        0, free at startup; no request state touched)."""
+        rt.wait(self._reset(self._slot_pools, self._h2d(torch.tensor([0], dtype=I64))))
+        rt.wait(self._copy_launch(0, 0))
+        self.launches += 2
+        if self._bank_pools:
+            rt.wait(self._to_bank_launch(0, 0))
+            rt.wait(self._from_bank_launch(0, 0))
+            self.launches += 2
+
+    def kv_layout(self) -> dict:
+        S = self.kv_shards
+        nb = self.ecfg.num_blocks
+        return dict(kv_shards=S, block_size=qsa_ops.BLOCK_SIZE, num_blocks=nb, kv_blocks_per_group=(nb - 1) * S,
+                    kv_tokens_per_group=(nb - 1) * S * qsa_ops.BLOCK_SIZE, kv_pool_bytes=self.kv_pool_bytes,
+                    num_slots=self.ecfg.num_slots, sample_k=self.ecfg.sample_k,
+                    snapshot_bank=self.state.allocs[self.own].bank, snapshot_bank_bytes=self.bank_bytes,
+                    state_slot_bytes=self.state.slot_bytes())
+
     def release(self, r):
         self.state.release(r)
 
     # ------------------------------------------------------------------ inputs
-    def _prefill_inputs(self, item, T: int, C: int, mtp_ids=None) -> dict:
+    def _block_table(self, r, C: int) -> list[int]:
+        """Device block table of r (None: all NULL): global ids, or this rank's local ids when sharded."""
+        if r is None:
+            return [qsa_ops.NULL_BLOCK] * (C // (qsa_ops.BLOCK_SIZE * self.kv_shards))
+        return self.state.allocs[r.group].block_table(r, C, self.kv_shard)
+
+    def _prefill_inputs(self, item, T: int, C: int, mtp_ids=None, samp=None) -> dict:
         d, cfg = self.dev, self.cfg
         if item is None:  # idle DP group: a padded chunk that writes nothing
             r, chunk, start = None, [], 0
-            slot, bt, ctx = 0, [qsa_ops.NULL_BLOCK] * (C // qsa_ops.BLOCK_SIZE), [cfg.eos_token_id] * 2
+            slot, bt, ctx = 0, self._block_table(None, C), [cfg.eos_token_id] * 2
         else:
             r, chunk = item[0], item[1]
             start = r.seq_len
-            slot, bt, ctx = r.slot, self.state.allocs[r.group].block_table(r, C), r.ngram_ctx
+            slot, bt, ctx = r.slot, self._block_table(r, C), r.ngram_ctx
         n = len(chunk)
         toks = list(mtp_ids if mtp_ids is not None else chunk)
         inp = {
@@ -267,17 +371,19 @@ class Engine:
             inp.update(ids=ids, n_valid=self._h2d(torch.tensor([n], dtype=I64)),
                        slot=self._h2d(torch.tensor([slot], dtype=I64)),
                        ngram_ctx=self._h2d(torch.tensor([ctx], dtype=I32)))
+            if self.ecfg.sample_k:
+                inp["samp"] = self._h2d(torch.tensor([list(samp or (0.0, 0.0, 0.0, 0.0))], dtype=torch.float32))
         return inp
 
-    def _decode_inputs(self, rows, B: int, L: int, C: int) -> dict:
-        """rows: list of (req, tokens[L]) for this rank's group; padded to B requests."""
+    def _decode_inputs(self, rows, B: int, L: int, C: int, samp=None) -> dict:
+        """rows: list of (req, tokens[L]) for this rank's group; padded to B requests. samp: per row (temperature,
+        top_k, top_p, u) or None (greedy)."""
         d, cfg = self.dev, self.cfg
         k = cfg.ngram_size - 1
         eos = cfg.eos_token_id
-        maxb = C // qsa_ops.BLOCK_SIZE
         ids, pos, bts, ctxs, slots, outs = [], [], [], [], [], []
         for r, toks in rows:
-            bt = self.state.allocs[r.group].block_table(r, C)
+            bt = self._block_table(r, C)
             slots.append(r.slot)
             outs.append(list(r.slots[:L]) if L > 1 else [r.slot])
             for j, t in enumerate(toks):
@@ -291,9 +397,9 @@ class Engine:
             for _ in range(L):
                 ids.append(self.ecfg.pad_token)
                 pos.append(0)
-                bts.append([qsa_ops.NULL_BLOCK] * maxb)
+                bts.append(self._block_table(None, C))
                 ctxs.append([eos] * k)
-        return {
+        inp = {
             "ids": self._h2d(torch.tensor(ids, dtype=I32)),
             "positions": self._h2d(torch.tensor(pos, dtype=I64)),
             "slots": self._h2d(torch.tensor(slots, dtype=I64)),
@@ -301,21 +407,26 @@ class Engine:
             "block_tables": self._h2d(torch.tensor(bts, dtype=I32)),
             "ngram_ctx": self._h2d(torch.tensor(ctxs, dtype=I32)),
         }
+        if self.ecfg.sample_k:  # one row per request (config: sample_k needs mtp_k == 0, so L == 1)
+            sm = [list(x) if x is not None else [0.0] * 4 for x in (samp or [])]
+            sm = [x for x in sm for _ in range(L)][: B * L]
+            sm += [[0.0] * 4] * (B * L - len(sm))
+            inp["samp"] = self._h2d(torch.tensor(sm, dtype=torch.float32))
+        return inp
 
     def _mtp_decode_inputs(self, rows, R: int, C: int, hsrc) -> dict:
         """rows: list of (req, position, token, hidden row) for this rank's group; padded to R rows."""
         d = self.dev
-        maxb = C // qsa_ops.BLOCK_SIZE
         ids, pos, bts, hr = [], [], [], []
         for r, p, t, h in rows:
             ids.append(t)
             pos.append(p)
-            bts.append(self.state.allocs[r.group].block_table(r, C))
+            bts.append(self._block_table(r, C))
             hr.append(h)
         for _ in range(R - len(rows)):
             ids.append(self.ecfg.pad_token)
             pos.append(0)
-            bts.append([qsa_ops.NULL_BLOCK] * maxb)
+            bts.append(self._block_table(None, C))
             hr.append(0)
         return {"mtp.ids": self._h2d(torch.tensor(ids, dtype=I32)), "positions": self._h2d(torch.tensor(pos, dtype=I64)),
                 "block_tables": self._h2d(torch.tensor(bts, dtype=I32)), "mtp.hrows": self._h2d(torch.tensor(hr, dtype=I64)),
@@ -332,9 +443,11 @@ class Engine:
         return pick_bucket(self.ecfg.context_buckets, n)
 
     # ------------------------------------------------------------------ steps
-    def prefill_step(self, items, follow=None, T: int | None = None, C: int | None = None, trace: bool = False):
+    def prefill_step(self, items, follow=None, T: int | None = None, C: int | None = None, trace: bool = False,
+                     sampling=None):
         """items: per DP group None | (req, chunk tokens). follow: per group the token after the chunk when the
-        prompt continues (non-final chunk), else None (the target's output is used). Returns (next ids per group,
+        prompt continues (non-final chunk), else None (the target's output is used). sampling: per group None |
+        (temperature, top_k, top_p, u) of the chunk's last row (None = greedy). Returns (next ids per group,
         MTP drafts per group | None). Final chunks (follow None) set req.next_tok / req.drafts."""
         assert len(items) == self.n_groups
         self._hold = []  # the previous step's outputs were read: its input copies are complete
@@ -344,11 +457,14 @@ class Engine:
         C = C or self._ctx_bucket(max(it[0].seq_len + len(it[1]) for it in items if it is not None))
         for it in items:
             if it is not None:
-                self.state.allocs[it[0].group].ensure_blocks(it[0], it[0].seq_len + len(it[1]))
+                a = self.state.allocs[it[0].group]
+                a.ensure_blocks(it[0], it[0].seq_len + len(it[1]))
+                a.assert_writable(it[0], it[0].seq_len, it[0].seq_len + len(it[1]))
         own = items[self.own]
         # MoE row mask (host-built from items, identical on every rank): idle groups' rows get no routed experts
         live = self._h2d(prog.moe_live_rows(self.lay, [it is not None for it in items], T))
-        env = self.run_regions(("prefill", 1), self._prefill_inputs(own, T, C) | {"moe_live": live})
+        samp = sampling[self.own] if sampling is not None and own is not None else None
+        env = self.run_regions(("prefill", 1), self._prefill_inputs(own, T, C, samp=samp) | {"moe_live": live})
         nxt = [v[0] if it is not None else None
                for v, it in zip(self._group_ids(self._finish(env, "next_ids", T=T, C=C, B=1, rows=T)), items)]
         drafts = None
@@ -399,8 +515,10 @@ class Engine:
             hsrc = menv[self.mtp_hidden]
             hr = list(range(len(groups_reqs[self.own])))
 
-    def decode_step(self, batches, B: int | None = None, C: int | None = None, trace: bool = False):
-        """batches: per DP group a list of requests (each with next_tok, and drafts when mtp_k > 0).
+    def decode_step(self, batches, B: int | None = None, C: int | None = None, trace: bool = False,
+                    sampling=None):
+        """batches: per DP group a list of requests (each with next_tok, and drafts when mtp_k > 0). sampling: per
+        group a list aligned with batches[g] of (temperature, top_k, top_p, u) | None (greedy).
         Returns per group, per request the emitted tokens (1 .. k+1)."""
         assert len(batches) == self.n_groups
         self._hold = []
@@ -411,10 +529,13 @@ class Engine:
         C = C or self._ctx_bucket(max(r.seq_len + L for b in batches for r in b))
         for b in batches:
             for r in b:
-                self.state.allocs[r.group].ensure_blocks(r, r.seq_len + L)
+                a = self.state.allocs[r.group]
+                a.ensure_blocks(r, r.seq_len + L)
+                a.assert_writable(r, r.seq_len, r.seq_len + L)
                 assert len(r.drafts) == k, (r.rid, r.drafts, k)
         rows = [(r, [r.next_tok] + list(r.drafts)) for r in batches[self.own]]
-        env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C))
+        samp = sampling[self.own] if sampling is not None else None
+        env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C, samp=samp))
         ids = self._group_ids(self._finish(env, "next_ids", B=B, rows=B * L, C=C))
         out, acc = [], []
         for g, reqs in enumerate(batches):
