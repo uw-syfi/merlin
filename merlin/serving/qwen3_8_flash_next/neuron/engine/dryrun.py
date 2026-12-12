@@ -12,7 +12,8 @@ at the end collects them:
 - per timed step the median wall time and peak / final device memory; prefill steps at each --prefill-sync value
   (Engine.prefill_sync_every, ascending), each first traced region by region (peak and settled tensor bytes);
 - rank 0's NRT system profile (runtime system_profile only) of the PROFILED steps: device time per step and per
-  region at the profile's granularity and at "mixer" granularity (attention and MoE in separate regions).
+  region at the profile's granularity and at "mixer" granularity (attention and MoE in separate regions);
+  --profiles served skips the mixer pass (no NEFFs beyond the served ones), --profiles none every profile.
 --prefill-buckets replaces the profile's prefill buckets (e.g. to measure a 1024 chunk next to 2048).
 --extra phase:n:C[,...] warms and times shapes outside the profile's grid (e.g. prefill:1024:262144) after the
 `DRYRUN` line, so their resident NEFFs change none of the sizing numbers above (one `EXTRA {json}` line each).
@@ -497,7 +498,8 @@ def rank_main(rank: int, world: int, a) -> None:
 
     profiles = {}
     served = (ecfg.granularity, getattr(ecfg, "decode_granularity", None))
-    for gran, dec in (served, ("mixer", None)):
+    passes = {"all": (served, ("mixer", None)), "served": (served,), "none": ()}[a.profiles]
+    for gran, dec in passes:
         if dec is None:
             eng.set_granularity(gran)
         else:  # the served pair: prefill at `granularity`, decode at `decode_granularity`
@@ -518,9 +520,6 @@ def rank_main(rank: int, world: int, a) -> None:
                 log(f"PROFILE {key} " + json.dumps(res))
     row.update(profiles=profiles)
     print("DRYRUN " + json.dumps(row), flush=True)
-    if eng.weights["format"] == "fp8":  # raises with both values on a mismatch
-        fp8_random_check(eng.weights["layers"][0]["moe"], eng.dev, log)
-    barrier()
     if served[1] is not None:  # back to the served granularities (the profiles left them at mixer)
         eng.set_granularity(*served)
     else:
@@ -545,6 +544,11 @@ def rank_main(rank: int, world: int, a) -> None:
             res["error"] = str(e)[:300]
         log("EXTRA " + json.dumps(res))
         barrier()
+    # after the extras: its whole-layer dequant outputs need HBM a full grid may have used (j99: allocation failure
+    # on every rank after the mixer profiles, which then lost the extras)
+    if eng.weights["format"] == "fp8":  # raises with both values on a mismatch
+        fp8_random_check(eng.weights["layers"][0]["moe"], eng.dev, log)
+    barrier()
     if failed:
         raise SystemExit(f"rank {rank}: {len(failed)} warm-up shape(s) failed")
 
@@ -579,6 +583,9 @@ def main(argv=None) -> int:
     ap.add_argument("--extra", default=None,
                     help="comma list of phase:n:C shapes outside the profile's grid, warmed and timed after the "
                          "DRYRUN line (e.g. prefill:1024:262144)")
+    ap.add_argument("--profiles", default="all", choices=("all", "served", "none"),
+                    help="device profiles after the timed steps: the served granularities and mixer (all), the "
+                         "served ones only (no new NEFFs), or none")
     ap.add_argument("--prefill-buckets", default=None,
                     help="comma list of prefill buckets replacing the profile's (e.g. 128,512,1024,2048)")
     a = ap.parse_args(argv)
