@@ -2,8 +2,10 @@
 compiled on a NeuronCore over test_qsa_sharded's `ring_script` (chunks ending and resuming mid-group, decode and MTP
 verify rows, rejected drafts, padded rows), random weights, no checkpoint.
 
-Run (one core): python -m pytest merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_ring_device.py -q
-from a fresh temp working directory (neuronx-cc writes its log there). Checks:
+Run: python -m pytest merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_ring_device.py -q
+from a fresh temp working directory (neuronx-cc writes its log there). It runs on the first of the given cores
+(NEURON_RT_VISIBLE_CORES) and sets NEURON_RT_ROOT_COMM_ID when unset: NRT loads collectives with every NEFF and
+refuses a NEFF without it (NRT_INVALID). Checks:
   - every complete group's compressed key (global cache and its owner shard) is within bf16 rounding of the CPU
     reference compression of its tokens' latest raw keys (a wrong or stale raw key moves it by O(1));
   - the ring rows of every block a request owns equal the CPU run's bit for bit (pure data movement).
@@ -11,8 +13,16 @@ from a fresh temp working directory (neuronx-cc writes its log there). Checks:
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
+
+from merlin.serving.qwen3_8_flash_next.service.profiles import free_port, service_cores
+
+os.environ["NEURON_RT_VISIBLE_CORES"] = str(service_cores(1)[0])
+os.environ["NEURON_RT_NUM_CORES"] = "1"
+os.environ.setdefault("NEURON_RT_ROOT_COMM_ID", f"127.0.0.1:{free_port()}")
 
 try:
     from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
