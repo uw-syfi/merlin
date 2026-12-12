@@ -146,38 +146,41 @@ def prepare_gdn_weights(w: dict, device, dtype=torch.bfloat16, impls=("torch",))
     """Move (sharded) weights to the device in engine dtypes, plus the derived tensors some impls need.
 
     Matmul weights in ``dtype``; conv weight, A_log, dt_bias and norm weight in fp32 (tiny).
-    ``qkvzba`` is the concatenated in_proj weight ``[qkv; z; b; a]`` (one GEMM). ``nki_fused`` needs the
-    transposed in_proj weights augmented with a constant-one hidden block (see ``_fused_block_weights``).
+    The in_proj weight is stored once, concatenated: ``qkvzba`` = ``[qkv; z; b; a]`` (one GEMM; `in_proj_parts`
+    gives the four row blocks as views). ``nki_fused`` needs the transposed in_proj weights augmented with a
+    constant-one hidden block (see ``_fused_block_weights``).
     """
+    parts = {k: w[k].to(dtype) for k in ("qkv", "z", "b", "a")}
     d = {
-        "qkv": w["qkv"].to(dtype),
-        "z": w["z"].to(dtype),
-        "b": w["b"].to(dtype),
-        "a": w["a"].to(dtype),
+        "qkvzba": torch.cat([parts[k] for k in ("qkv", "z", "b", "a")]).contiguous(),
         "conv": w["conv"].float(),
         "A_log": w["A_log"].float(),
         "dt_bias": w["dt_bias"].float(),
         "norm": w["norm"].float(),
         "out": w["out"].to(dtype),
     }
-    d["qkvzba"] = torch.cat([d["qkv"], d["z"], d["b"], d["a"]]).contiguous()
     try:
         d["mask_pack"] = _mask_pack_cpu()  # gdn_cte constant, passed as a region input
     except ImportError:
         pass
     if "nki_fused" in impls:
-        d.update(_fused_block_weights(d))
+        d.update(_fused_block_weights(parts))
     if "nki_fused2" in impls:
         d.update(_fused2_weights(d))
     return {k: v.to(device) for k, v in d.items()}
+
+
+def in_proj_parts(w_qkvzba: torch.Tensor, conv_dim: int, hv: int, v_dim: int):
+    """The row blocks (qkv [C, H], z [HV dv, H], b [HV, H], a [HV, H]) of the concatenated in_proj weight (views)."""
+    return torch.split(w_qkvzba, [conv_dim, hv * v_dim, hv, hv], dim=0)
 
 
 def dims_from_weights(w: dict, hidden: int | None = None, eps: float = 1e-6) -> GDNDims:
     hv = w["A_log"].shape[0]
     dv = w["norm"].shape[0]
     dk = dv
-    hk = (w["qkv"].shape[0] - hv * dv) // (2 * dk)
-    return GDNDims(hidden or w["qkv"].shape[1], hk, hv, dk, dv, w["conv"].shape[1], eps)
+    hk = (w["conv"].shape[0] - hv * dv) // (2 * dk)
+    return GDNDims(hidden or w["qkvzba"].shape[1], hk, hv, dk, dv, w["conv"].shape[1], eps)
 
 
 # --------------------------------------------------------------------------------------------- nki plumbing
@@ -794,7 +797,8 @@ def gdn_decode(x, w, conv_pool, ssm_pool, slots, out_slots, dims: GDNDims, impl:
     if impl == "nki_fused":
         assert L == 1, "gdn_block_tkg handles one token per request"
         yh, new_conv, S = _block_tkg(x[:, 0], w, conv_s, ssm_s, dims)
-        z = F.linear(x, w["z"]).reshape(B, L, dims.hv, dims.dv)
+        w_z = in_proj_parts(w["qkvzba"], dims.conv_dim, dims.hv, dims.dv)[1]
+        z = F.linear(x, w_z).reshape(B, L, dims.hv, dims.dv)
         yh = (yh.float() * torch.sigmoid(z.float())).to(x.dtype)
         out = F.linear(yh.flatten(-2), w["out"])
         gdn_state_scatter(conv_pool, ssm_pool, out_slots.reshape(-1), new_conv, S, barrier)
@@ -818,7 +822,7 @@ def gdn_decode(x, w, conv_pool, ssm_pool, slots, out_slots, dims: GDNDims, impl:
 # --------------------------------------------------------------------------------------------- nki_fused
 
 
-def _fused_block_weights(d: dict) -> dict:
+def _fused_block_weights(d: dict) -> dict:  # d: the in_proj parts qkv, z, b, a (host)
     """Weights for gdn_block_tkg. The kernel computes z = hidden @ W_in_z and gates with silu(z); to get a
     constant gate we append a 128-wide hidden block that is 1 in its first column (``hidden_aug``) and give
     W_in_z only that row (= z0): in-kernel z == bf16(z0) for every channel. All other weights get zero rows

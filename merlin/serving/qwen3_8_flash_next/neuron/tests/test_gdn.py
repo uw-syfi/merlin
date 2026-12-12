@@ -184,7 +184,7 @@ def test_in_proj(w_full, w32, T):
     wd = dev_weights(w_full)
     ref = R.gdn_in_proj(x.float(), w32["qkv"], w32["z"], w32["b"], w32["a"], 128)
     for impl, fn in [
-        ("torch", lambda x: G.gdn_in_proj(x, wd["qkv"], wd["z"], wd["b"], wd["a"], 128)),
+        ("torch", lambda x: G.gdn_in_proj(x, *G.in_proj_parts(wd["qkvzba"], 10240, 48, 128), 128)),
         ("torch_fused", lambda x: G.gdn_in_proj_fused(x, wd["qkvzba"], 10240, 48, 128)),
     ]:
         out = run(fn, x.to(dev()))
