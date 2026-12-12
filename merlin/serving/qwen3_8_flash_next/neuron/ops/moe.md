@@ -670,13 +670,19 @@ FP8-native impl (attribute `fp8_native`) the weight dict instead of dequantized 
   stream-shuffle broadcast. One accumulation group per 2 KiB PSUM bank at offset 0 (6 banks). Two experts per trip
   in separate buffers so the second expert's weights stream while the first computes. Only the active experts'
   bytes are read: B16 ~17.5 of 64 experts x 4.9 MB FP8 instead of 64 x (4.9 MB read + 9.8 MB written + 9.8 MB read).
-- **Prefill, T > 64: `routed_fp8_grouped`**: at T >= 128 nearly every local expert is active (T = 128: 49 of 64,
-  T >= 512: all 64), so reading only the active experts saves little there; the layer is dequantized in
-  FP8_PREFILL_GROUPS = 8 groups of 8 experts, each run by `routed_auto` with its own expert_start and summed in fp32
-  (same routing, every assignment once). neuronx-cc keeps the groups sequential: the region's shared scratchpad is
-  one group's dequantized experts plus the routed kernel's own (table below). Two 64-row kernel calls for the
-  128-row bucket passed the routed-only self-test but fail to compile inside `moe_block` (neuronx-cc 2.28
-  NCC_ILSA902 LegalizeSundaAccess, j81), so prefill does not use the kernel.
+- **Prefill, T > 64, T % 128 == 0 (every served prefill bucket): `routed_gathered_fp8`** (plan 15), the NKI kernel
+  `moe_prefill_fp8_nki.moe_gathered_fp8`: each local expert's routed rows gathered into blocks of up to 128 rows,
+  the expert's FP8 bytes and block scales read straight from HBM, the rows' running sums scattered back; no
+  dequantized copy exists (64 MiB shared scratchpad, 3.0-3.4x faster than the grouped dequant at T = 512-1024,
+  `bench/bench_moe_fp8.py` j111). Its schedule and numerics are in the kernel's module docstring;
+  `tests/test_moe_prefill_fp8.py` transcribes it in torch.
+- **Prefill, any other T (or a host without the NKI kernel): `routed_fp8_grouped`** (also the control impl
+  "fp8_grouped"): at T >= 128 nearly every local expert is active (T = 128: 49 of 64, T >= 512: all 64); the layer
+  is dequantized in FP8_PREFILL_GROUPS = 8 groups of 8 experts, each run by `routed_auto` with its own expert_start
+  and summed in fp32 (same routing, every assignment once). neuronx-cc keeps the groups sequential: the region's
+  shared scratchpad is one group's dequantized experts plus the routed kernel's own (table below). Two 64-row
+  active-kernel calls for the 128-row bucket passed the routed-only self-test but fail to compile inside
+  `moe_block` (neuronx-cc 2.28 NCC_ILSA902 LegalizeSundaAccess, j81).
 - **BF16 tensors** (BF16 checkpoint, or the all-to-all stage, which dequantizes itself): `routed_auto` with the
   `E_L` = 64 decode choice, `active` for 2 <= T <= 32.
 - Numerics: the FP8 kernel rounds x * s and h * affinity * s to BF16 where the dequant path rounds w * s and
@@ -684,7 +690,7 @@ FP8-native impl (attribute `fp8_native`) the weight dict instead of dequantized 
   reference against the dequant path's 5.1e-3, 5.6-6.0e-3 between the two. Within the BF16 operator tolerance (2e-2),
   not bitwise.
 - Checks: the engine's startup self-test `fp8_routed_self_test` (the rank's real layer weights; rows 1, the largest
-  decode bucket, the smallest and largest prefill buckets (1, 16, 128, 2048 at AGENTX_2CHIP) with uniform routing,
+  decode bucket, the smallest and largest prefill buckets (1, 16, 512, 1024 at AGENTX_2CHIP) with uniform routing,
   T = 1 with no local expert (exact 0), T = 16 with all 64 local experts active; rel < 2e-2, every row < 1e-1, exact
   0 on rows with no local expert; raises on a mismatch), `tests/test_moe_active_fp8.py` (host emulation of the
   kernel's dataflow and schedule), `bench/bench_moe_fp8.py` (device microbench of the region, current vs new, with

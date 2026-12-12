@@ -65,16 +65,9 @@ N_TR_PS = 2  # x^T transpose tiles (bf16), TR_GROUP K-tiles each
 TR_GROUP = 4
 MAX_R = 128  # rows per block (stationary free size of the down projection)
 HS_GPSIMD = (3, 4)  # I-tiles whose hs fold runs on GpSimd (the rest on Vector, which also folds xs and evacuates)
-# Diagnostic switches (`dbg` bit mask, default 0 = the kernel above; bench/probe_moe_gathered_compile.py compiles each
-# to find what neuronx-cc rejects in the graph). Every nonzero value computes a wrong result on purpose.
-DBG_NO_ZERO = 1  # skip zeroing the partials
-DBG_NO_GATHER_OLD = 2  # skip reading the rows' running sums (the scatter still writes)
-DBG_NO_SCATTER = 4  # skip both the read and the write of the partial rows (the output is only zeroed)
-DBG_NO_X_GATHER = 8  # load x rows 0..R-1 directly instead of gathering them by token id
-DBG_STATIC_LOOP = 16  # one static trip instead of nl.fori_loop
 
 
-def moe_gathered_fp8(x, w_gu, w_gu_sp, w_down, w_down_sp, tok, tokf, affl, b2e, brow, n_iter, dbg=0):
+def moe_gathered_fp8(x, w_gu, w_gu_sp, w_down, w_down_sp, tok, tokf, affl, b2e, brow, n_iter):
     T, H = x.shape
     EL = w_gu.shape[0]
     I = w_gu.shape[1] // (2 * H)
@@ -148,7 +141,7 @@ def moe_gathered_fp8(x, w_gu, w_gu_sp, w_down, w_down_sp, tok, tokf, affl, b2e, 
     nisa.register_load(dst=n_reg, src=n_sb)
 
     # ---- zero this program's partial (the running sums start at 0)
-    for c in range(0 if dbg & DBG_NO_ZERO else T // PMAX):
+    for c in range(T // PMAX):
         nisa.dma_copy(dst=parts[p * T + c * PMAX:p * T + (c + 1) * PMAX, 0:H], src=yb[0], dge_mode=hwdge,
                       engine=act_q if c % 2 else sync)
 
@@ -185,12 +178,9 @@ def moe_gathered_fp8(x, w_gu, w_gu_sp, w_down, w_down_sp, tok, tokf, affl, b2e, 
         nisa.dma_copy(dst=af[s][0:R, 0:1], src=affl.ap(pattern=[[1, R], [1, 1]], offset=0,
                                                        vector_offset=tf[s][0:R, 0:1], indirect_dim=0),
                       oob_mode=skip)
-        if dbg & DBG_NO_X_GATHER:
-            nisa.dma_copy(dst=xr[s][0:R, 0:H], src=x[0:R, 0:H])
-        else:
-            nisa.dma_copy(dst=xr[s][0:R, 0:H], src=x.ap(pattern=[[H, R], [1, H]], offset=0,
-                                                         vector_offset=tk[s][0:R, 0:1], indirect_dim=0),
-                          oob_mode=skip)
+        nisa.dma_copy(dst=xr[s][0:R, 0:H], src=x.ap(pattern=[[H, R], [1, H]], offset=0,
+                                                     vector_offset=tk[s][0:R, 0:1], indirect_dim=0),
+                      oob_mode=skip)
 
     def compute(s):
         xT_, hs_ = xT[s % nb], hs[s % nb]
@@ -221,10 +211,9 @@ def moe_gathered_fp8(x, w_gu, w_gu_sp, w_down, w_down_sp, tok, tokf, affl, b2e, 
                                data2=scd[s][:, ib, :].expand_dim(2).broadcast(2, R), op=nl.multiply,
                                engine=nisa.engine.gpsimd if ib in HS_GPSIMD else nisa.engine.vector)
         # the rows' running sums, then down with the tokens stationary: y [R, 128 h] per H-tile
-        if not dbg & (DBG_NO_GATHER_OLD | DBG_NO_SCATTER):
-            nisa.dma_copy(dst=yb[s][0:R, 0:H], src=parts.ap(pattern=[[H, R], [1, H]], offset=p * T * H,
-                                                            vector_offset=tk[s][0:R, 0:1], indirect_dim=0),
-                          oob_mode=skip)
+        nisa.dma_copy(dst=yb[s][0:R, 0:H], src=parts.ap(pattern=[[H, R], [1, H]], offset=p * T * H,
+                                                        vector_offset=tk[s][0:R, 0:1], indirect_dim=0),
+                      oob_mode=skip)
         for hb in range(KH):
             pd = ps_dn[hb % N_DN_PS][0:R, 0:PMAX]
             for it in range(n_it):
@@ -233,10 +222,9 @@ def moe_gathered_fp8(x, w_gu, w_gu_sp, w_down, w_down_sp, tok, tokf, affl, b2e, 
             ysl = yb[s][0:R, hb * PMAX:(hb + 1) * PMAX]
             nisa.scalar_tensor_tensor(dst=ysl, data=pd, op0=nl.multiply, operand0=af[s][0:R, 0:1], op1=nl.add,
                                       operand1=ysl)
-        if not dbg & DBG_NO_SCATTER:
-            nisa.dma_copy(dst=parts.ap(pattern=[[H, R], [1, H]], offset=p * T * H, vector_offset=tk[s][0:R, 0:1],
-                                       indirect_dim=0),
-                          src=yb[s][0:R, 0:H], oob_mode=skip)
+        nisa.dma_copy(dst=parts.ap(pattern=[[H, R], [1, H]], offset=p * T * H, vector_offset=tk[s][0:R, 0:1],
+                                   indirect_dim=0),
+                      src=yb[s][0:R, 0:H], oob_mode=skip)
         nisa.tensor_scalar(dst=pos[s], data=pos[s], op0=nl.add, operand0=2 * nprog)
 
     def body(_):
@@ -245,8 +233,5 @@ def moe_gathered_fp8(x, w_gu, w_gu_sp, w_down, w_down_sp, tok, tokf, affl, b2e, 
         compute(0)
         compute(1)
 
-    if dbg & DBG_STATIC_LOOP:
-        body(0)
-    else:
-        nl.fori_loop(0, n_reg, body)
+    nl.fori_loop(0, n_reg, body)
     return parts

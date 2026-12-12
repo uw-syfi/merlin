@@ -18,6 +18,7 @@ streams, token = target output), giving d1 at the last accepted row; k-1 more si
 
 from __future__ import annotations
 
+import logging
 import time
 
 import numpy as np
@@ -39,6 +40,8 @@ from .state import BLOCK, Request, StateManager, bank_to_slot, copy_slot, slot_t
 from .weights import load_rank_weights
 
 I64, I32 = torch.int64, torch.int32
+# per-copy host tier lines (spill / restore): debug level, off unless logging is configured for it
+_host_log = logging.getLogger(__name__)
 _SYNC_INPUTS = __import__("os").environ.get("FLASHNEXT_SYNC_INPUTS", "0") == "1"
 _SYNC_RESET = __import__("os").environ.get("FLASHNEXT_SYNC_RESET", "1") == "1"
 _DEBUG_DUMP = __import__("os").environ.get("FLASHNEXT_DEBUG_DUMP", "")
@@ -430,11 +433,12 @@ class Engine:
         t = time.perf_counter()
         self.host.spill(pairs, state, bank=bank)
         self.launches += 1
-        if self.rank == 0:
+        if self.rank == 0 and _host_log.isEnabledFor(logging.DEBUG):
             st = self.host.stats
-            self.log(f"host tier spill: {len(pairs)} blocks{' + state' if state is not None else ''} in "
-                     f"{1e3 * (time.perf_counter() - t):.1f} ms (rank 0: {self.host.units_used} of "
-                     f"{self.host.cap_units} units, {st['spill_bytes'] / 1e9:.2f} GB spilled in {st['spill_s']:.1f} s)")
+            _host_log.debug(f"host tier spill: {len(pairs)} blocks{' + state' if state is not None else ''} in "
+                            f"{1e3 * (time.perf_counter() - t):.1f} ms (rank 0: {self.host.units_used} of "
+                            f"{self.host.cap_units} units, {st['spill_bytes'] / 1e9:.2f} GB spilled in "
+                            f"{st['spill_s']:.1f} s)")
 
     def host_free(self, group: int, hbs, hss):
         if group == self.own:
@@ -456,10 +460,10 @@ class Engine:
             t = time.perf_counter()
             self.host.fill(list(zip(prefix.hbs, r.blocks)), (prefix.hs, r.slot))
             self.launches += 1
-            if self.rank == 0:
+            if self.rank == 0 and _host_log.isEnabledFor(logging.DEBUG):
                 st = self.host.stats
-                self.log(f"host tier restore: {d} tokens in {1e3 * (time.perf_counter() - t):.1f} ms (rank 0: "
-                         f"{st['fill_bytes'] / 1e9:.2f} GB filled in {st['fill_s']:.1f} s)")
+                _host_log.debug(f"host tier restore: {d} tokens in {1e3 * (time.perf_counter() - t):.1f} ms (rank 0: "
+                                f"{st['fill_bytes'] / 1e9:.2f} GB filled in {st['fill_s']:.1f} s)")
         return r
 
     def warm_host(self):

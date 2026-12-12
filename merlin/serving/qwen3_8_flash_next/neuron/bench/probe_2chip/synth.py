@@ -1,10 +1,10 @@
-"""Synthetic weights for the 2-chip timing probe: the engine's loaders, fed by a checkpoint that makes up tensors.
+"""Synthetic weights for the 2-chip benches: the engine's loaders, fed by a checkpoint that makes up tensors.
 
-`patch(kv_shards)` replaces `engine.weights.SlicedCheckpoint` with `SyntheticCheckpoint`, so `Engine(...)` loads
+`patch()` replaces `engine.weights.SlicedCheckpoint` with `SyntheticCheckpoint`, so `Engine(...)` loads
 deterministic random weights of the real shapes (dimensions from this directory's config.json, the model's
 text_config) through the unchanged shard_* functions. Every tensor is a function of its name only (seed = sha256 of
 the name; routed experts are seeded per expert row), so every layout shards the same full tensors and two layouts
-compute the same function (the probe's cross-layout self-check relies on it).
+compute the same function.
 
 Scales keep 8 layers numerically tame: projections ~ N(0, 1/fan_in), norm weights 1.0, GDN A_log = log U(1, 16),
 dt_bias 0, router ~ N(0, 0.02) (near-uniform routing: every expert equally likely, unlike real text routing).
@@ -13,15 +13,6 @@ from the checkpoint) and random projections; the n-gram table keeps its real row
 rows, rows / world per rank) but each rank's device slice is a random [PLE_ROWS, 160] table: the gather reads the
 same number of rows (ids outside the slice read row 0 and are zeroed, as in the engine), without 12.8 GB per rank.
 On 2 chips the FP8 table (51.3 GB) is meant to live in host memory, so the device gather is itself a stand-in.
-
-kv_shards == 2 (the sharded QSA math at TP4: each KV head's tokens split over the 2 ranks that hold it) is not an
-engine layout: ops/qsa_sharded.py hard-codes KV_SHARDS = 4 and EngineConfig._check_sharded requires tp == 8. The
-probe rebinds the module constants for that run only (KV_SHARDS 2, TOK_PER_SB 64) and pads the all-gathered
-candidates to the 2,048 the NKI counting kernel takes (padding values are the masked value, gids beyond any real
-gid, so the threshold, the tie quota and the selection are unchanged), and rewrites select_count4's 4-shard bit
-math for 2 shards, and the masked prefill kernel's and its tile-skip count's token layout (32 x KV_SHARDS tokens
-per super-block row, KV_SHARDS x KB positions per key tile). cpu_check.py checks the rebound ops against the unsharded reference. No tracked engine file
-changes.
 """
 
 from __future__ import annotations
@@ -182,117 +173,13 @@ class SyntheticCheckpoint:
         return t
 
 
-# ------------------------------------------------------------------------------------------- kv_shards = 2 patch
-def _patch_kv_shards(ks: int):
-    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as Q
-    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as S
-
-    if ks == S.KV_SHARDS:
-        return
-    if ks != 2:
-        raise ValueError(f"the probe patches kv_shards 2 only, got {ks}")
-    S.KV_SHARDS = ks
-    S.TOK_PER_SB = Q.BLOCK_SIZE * ks
-    orig = S.count_threshold_nki
-
-    def count_threshold_nki_padded(cv, cg, gid_bits):
-        n = cv.shape[-1]
-        if n < 2048:  # pad to the kernel's 2,048 candidates: masked values, gids past every real gid
-            pad = 2048 - n
-            cv = torch.cat([cv, torch.full((*cv.shape[:-1], pad), Q._NEG, dtype=cv.dtype, device=cv.device)], -1)
-            cg = torch.cat([cg, torch.full((*cg.shape[:-1], pad), S._GID_BIG, dtype=cg.dtype, device=cg.device)], -1)
-        return orig(cv, cg, gid_bits)
-
-    S.count_threshold_nki = count_threshold_nki_padded
-    S.select_count4 = _select_count4_any(S, Q)
-
-    def ntile(pos, shard, KB: int, nit: int):  # key tile i holds own positions >= KV_SHARDS * KB * i + 32 * shard
-        top = pos.view(-1, 128).amax(dim=-1, keepdim=True)
-        t = torch.div(top - shard.view(1, 1).to(torch.int32) * Q.BLOCK_SIZE, ks * KB, rounding_mode="floor") + 1
-        return t.clamp(1, nit).to(torch.int32)
-
-    S.ntile = ntile
-    S._masked_kernel = _masked_kernel_any(ks)
-
-
-_MASKED_SUBS = (  # qsa_sharded_masked_nki: the two places its 4-shard token layout enters the kernel
-    ("nisa.iota(dst=pat, pattern=[[128, KB // 32], [1, 32]], offset=0)",
-     "nisa.iota(dst=pat, pattern=[[{tps}, KB // 32], [1, 32]], offset=0)"),
-    ("operand0=float(4 * KB))", "operand0=float({ks} * KB))"),
-)
-
-
-def _masked_kernel_any(ks: int):
-    """The masked prefill kernel with its token layout for KV_SHARDS = ks: own token j of key tile i sits at global
-    position i * ks * KB + 32 * shard + (j // 32) * 32 ks + j % 32 (the kernel source with those two constants
-    substituted, written to a fresh temp file so nki.jit can read its source)."""
-    import importlib.util
-    import tempfile
-
-    src = Path(importlib.util.find_spec(
-        "merlin.serving.qwen3_8_flash_next.neuron.ops.qsa_sharded_masked_nki").origin).read_text()  # no nki import
-    for old, new in _MASKED_SUBS:
-        assert src.count(old) == 1, old
-        src = src.replace(old, new.format(tps=32 * ks, ks=ks))
-    cache = []
-
-    def kernel():
-        if not cache:
-            import nki
-            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
-            d = Path(tempfile.mkdtemp(prefix=f"qsa_masked_ks{ks}_"))
-            f = d / f"qsa_masked_nki_ks{ks}.py"
-            f.write_text(src)
-            spec = importlib.util.spec_from_file_location(f"qsa_masked_nki_ks{ks}", f)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            cache.append(wrap_nki(nki.jit()(mod.qsa_masked_attn)))
-        return cache[0]
-
-    return kernel
-
-
-def _select_count4_any(S, Q):
-    """ops/qsa_sharded.select_count4 with its 4-shard bit math written for KV_SHARDS = 2^b (same ops, same cost):
-    gid[li] = li + (KV_SHARDS - 1) (li & -8) + 8 s, og_local = ((og >> b) & -8) + (og & 7)."""
-    ks = S.KV_SHARDS
-    b = ks.bit_length() - 1
-    assert 1 << b == ks, ks
-
-    def select_count4(scores, positions, shard, gid, topk_fn, ag, count_fn):
-        B, Tq, NL = scores.shape
-        p1 = positions.to(torch.int32) + 1
-        og = torch.bitwise_right_shift(p1, 2)
-        sc, g = scores.view(B * Tq, 128, NL // 128), gid.view(128, NL // 128)
-        masked = (sc - g * Q._TIE_EPS).masked_fill(g >= og.to(torch.float32).view(B * Tq, 1, 1), Q._NEG).view(B, Tq, NL)
-        lv, li = topk_fn(masked, S.K_SEL)
-        s32 = shard.to(torch.int32)
-        lgid = (li + (ks - 1) * torch.bitwise_and(li, -S.GPB) + s32.view(1, 1, 1) * S.GPB).to(torch.float32)
-        cv, cg = S._gather_candidates(lv, lgid, ag)
-        thr, on, g_star = count_fn(cv, cg, S._gid_bits(NL))
-        gvalid = (lv > thr) | ((lv == thr) & on & (lgid <= g_star))
-        og_local = torch.bitwise_and(torch.bitwise_right_shift(og, b), -S.GPB) + torch.bitwise_and(og, S.GPB - 1)
-        own = torch.bitwise_and(torch.bitwise_right_shift(og, 3), ks - 1) == s32.view(1, 1)
-        tail = torch.where(own, torch.bitwise_and(p1, Q.RATIO - 1), 0)
-        groups = torch.cat([torch.where(gvalid, li, 0), og_local[..., None]], dim=-1)
-        lim = torch.cat([gvalid.to(torch.int32) * Q.RATIO, tail[..., None]], dim=-1)
-        slot = torch.arange(Q.RATIO, device=scores.device, dtype=torch.int32)
-        valid = (slot < lim[..., None]).reshape(B, Tq, (S.K_SEL + 1) * Q.RATIO)
-        return groups, valid
-
-    return select_count4
-
-
 def _table_slice(table, rank: int, size: int) -> torch.Tensor:
     return _randn([PLE_ROWS, table.dim], f"ple_table_r{rank}_of_{size}", 0.05)
 
 
-def patch(kv_shards: int = 1):
+def patch():
     from merlin.serving.qwen3_8_flash_next.neuron.engine import weights as W
     from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as P
 
     W.SlicedCheckpoint = SyntheticCheckpoint
     P.load_table_slice = _table_slice
-    if kv_shards > 1:
-        _patch_kv_shards(kv_shards)

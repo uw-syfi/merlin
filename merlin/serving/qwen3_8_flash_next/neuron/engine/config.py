@@ -31,8 +31,9 @@ DEFAULT_IMPLS = {
 # The 2-chip AgentX replica (TP8 / EP8: 16 decode rows and 64 local experts per rank, FP8 checkpoint, fp32 GDN
 # state; the boot profile AGENTX_2CHIP passes these):
 # - moe_routed fp8: the routed experts read their FP8 bytes directly (ops/moe.py `routed_fp8`: the active-expert FP8
-#   kernel at decode, grouped dequant at prefill) instead of dequantizing the whole layer every step; it also replaces
-#   routed_auto's EP32-tuned decode choice (nki_tkg at 2-10 rows per rank);
+#   kernel at decode, the gathered FP8 kernel at prefill; the grouped dequant only for a prefill T off the 128-row
+#   grid) instead of dequantizing the whole layer every step; it also replaces routed_auto's EP32-tuned decode choice
+#   (nki_tkg at 2-10 rows per rank);
 # - gdn_decode nki_fused2, hc_mix nki_fused: the fused GDN decode kernel and the fused HC mix / combine+mix kernels,
 #   measured at those shapes (ops/gdn.md and ops/hyperconnection.md "2-chip TP8").
 # - qsa_decode_select radix, qsa_decode_scores nki, qsa_decode_attn nki: the sharded QSA decode kernels (ops/qsa.md

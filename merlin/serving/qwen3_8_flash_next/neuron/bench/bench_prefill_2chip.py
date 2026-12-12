@@ -113,7 +113,7 @@ def rank_main(rank: int, world: int, pack) -> None:
     if a.model == "real":
         fp8_slice.patch()
     else:
-        synth.patch(4)
+        synth.patch()
     model_dir = fp8_slice.MODEL_DIR if a.model == "real" else synth.MODEL_DIR
     from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import DEFAULT_IMPLS, EngineConfig

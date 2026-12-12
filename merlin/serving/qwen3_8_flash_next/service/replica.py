@@ -189,7 +189,8 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
     barrier()
     warm_s = time.time() - t_w
     # the start-up heap (weights, regions, tables) lives as long as the rank: keep it out of later collections, so a
-    # gen2 pause scans only what serving allocates (the scheduler's tries and requests)
+    # gen2 pause scans only what serving allocates (the scheduler's tries and requests). The freeze runs here, before
+    # serve_replica's make_scheduler, so no serving object (scheduler, trie, request) is ever frozen.
     t_gc = time.perf_counter()
     gc.collect()
     gc.freeze()

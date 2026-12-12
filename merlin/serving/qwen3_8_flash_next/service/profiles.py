@@ -12,14 +12,13 @@ A, B and X: the BF16 checkpoint, 2 replicas x 32 ranks, MoE EP32 with all-gather
 reduce-scatter/all-gather TP.
 AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8 at
 /model) on ONE replica of 2 chips = 8 ranks, attention TP8 x DP1 (both KV heads' tokens sequence-sharded over their
-chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active
-experts only at decode, grouped dequant at prefill), the PLE n-gram table read from a read-only mapping of the
+chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active experts'
+bytes at decode, the gathered FP8 kernel at prefill), the PLE n-gram table read from a read-only mapping of the
 checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels (`gdn_decode=nki_fused2`,
 `hc_mix=nki_fused`) and the sharded QSA decode kernels (the kernel set is neuron/engine/config.py
-`AGENTX_2CHIP_IMPLS`), concurrency 16, /config
-with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at block granularity (13 regions per
-step, no mid-step wait), prefill at layer granularity (62 regions, each waited on 4 regions after its launch:
-`prefill_wait_lag` 4).
+`AGENTX_2CHIP_IMPLS`), concurrency 16, /config with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at
+block granularity (13 regions per step, no mid-step wait), prefill at layer granularity (62 regions, each waited on
+4 regions after its launch: `prefill_wait_lag` 4).
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
 cores 0.. when unset), `service_cores`.
 """
@@ -222,7 +221,8 @@ class AgentXProfile(Profile):
 @dataclass(frozen=True)
 class AgentXFP8Profile(AgentXProfile):
     """An AgentX profile of the FP8 checkpoint under the AgentX contract (CONTRACT-agentx.md): `chips` x 4 ranks in
-    one replica, the routed experts FP8 in HBM (dequantized in-graph), the PLE n-gram table on the host (read-only
+    one replica, the routed experts FP8 in HBM (read as FP8 by the `moe_routed` "fp8" kernels; dequantized in-graph
+    under any other routed impl), the PLE n-gram table on the host (read-only
     mapping of the checkpoint, engine/ple_host.py), fp32 GDN conv state, no MTP layer, and /config with the
     contract's keys.
 
@@ -326,9 +326,8 @@ PROFILES = {
         draft_tokens=0, decode_buckets=(4, 8, 16), context_buckets=(16384, 65536, 131072, 262144),
         num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
         moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
-        replicas=1, chips=2,
-        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}, host_kv_bytes=8 << 30,
-        prefill_wait_lag=4),
+        replicas=1, chips=2, bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)},
+        host_kv_bytes=8 << 30, prefill_wait_lag=4),
 }
 
 

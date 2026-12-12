@@ -126,14 +126,13 @@ class Alloc:
         return freed
 
     def trie_hold(self, blocks):
-        """The prefix trie takes a reference on new node blocks (each on one node only)."""
+        """The prefix trie takes a reference on new node blocks (each on one node only). incref needs a held block
+        (refcount >= 1: the inserting request's), so no block is the trie's alone here and `sole` is unchanged; it
+        moves in incref / decref (a trie-held block's 1 <-> 2 transitions) and trie_release."""
         self.incref(blocks)
         for b in blocks:
             assert b not in self.trie_held, f"block {b} is already on a trie node"
             self.trie_held.add(b)
-            if self.refs[b] == 1:
-                self.sole[b % self.shards] += 1
-                self.sole_version += 1
 
     def trie_release(self, blocks) -> list[int]:
         """The prefix trie drops pruned nodes' references (returns the blocks that went back to the free lists)."""

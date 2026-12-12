@@ -570,7 +570,8 @@ def front_self_test(device, NL: int, rows=FRONT_TEST_ROWS, shard: int = 1, tp_ra
     T = FRONT_WHOLE_ROWS
     if fused_ok(T, NL):
         stats[f"whole{T}"] = _front_whole_check(device, NL, T, s, tp, cf)
-    log(f"qsa fused prefill front self-test passed (groups {NL}, tp rank {tp}, shard {s}): {stats}")
+    log(f"qsa fused prefill front self-test passed (groups {NL}; fixed test offsets tp rank {tp}, shard {s}, not "
+        f"this rank's): {stats}")
     return stats
 
 
