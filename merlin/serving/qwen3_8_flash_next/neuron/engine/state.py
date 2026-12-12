@@ -63,7 +63,7 @@ class Alloc:
         self.bank = ecfg.snapshot_bank
         self.free_bank = list(range(ecfg.num_slots, ecfg.num_slots + self.bank))  # bank entry handles
         self._free = [deque(range(1, ecfg.num_blocks)) for _ in range(self.shards)]  # local ids per shard
-        self._ref: dict[int, int] = {}  # global block id -> refcount (allocated blocks only)
+        self.refs: dict[int, int] = {}  # global block id -> refcount (allocated blocks only)
         self.requests: dict[int, Request] = {}
         self._next = 0
 
@@ -90,21 +90,21 @@ class Alloc:
         return need
 
     def refcount(self, block: int) -> int:
-        return self._ref.get(block, 0)
+        return self.refs.get(block, 0)
 
     def incref(self, blocks):
         for b in blocks:
-            assert self._ref.get(b, 0) >= 1, f"incref of unallocated block {b}"
-            self._ref[b] += 1
+            assert self.refs.get(b, 0) >= 1, f"incref of unallocated block {b}"
+            self.refs[b] += 1
 
     def decref(self, blocks) -> list[int]:
         freed = []
         for b in blocks:
-            n = self._ref[b] - 1
+            n = self.refs[b] - 1
             if n:
-                self._ref[b] = n
+                self.refs[b] = n
             else:
-                del self._ref[b]
+                del self.refs[b]
                 self._free[b % self.shards].append(b // self.shards)
                 freed.append(b)
         return freed
@@ -116,7 +116,7 @@ class Alloc:
             s = len(r.blocks) % S
             assert self._free[s], f"group {self.group}: KV shard {s} has no free block"
             b = self._free[s].popleft() * S + s
-            self._ref[b] = 1
+            self.refs[b] = 1
             r.blocks.append(b)
 
     def assert_writable(self, r: Request, start: int, end: int):
@@ -125,8 +125,8 @@ class Alloc:
             if j >= len(r.blocks):
                 break
             b = r.blocks[j]
-            assert self._ref.get(b, 0) == 1, (
-                f"write to shared block {b} (logical {j}, refcount {self._ref.get(b, 0)}) by request {r.rid}")
+            assert self.refs.get(b, 0) == 1, (
+                f"write to shared block {b} (logical {j}, refcount {self.refs.get(b, 0)}) by request {r.rid}")
 
     def block_table(self, r: Request | None, ctx_bucket: int, shard: int = 0) -> list[int]:
         """Device block table of `r` for context bucket C: global ids (unsharded, C // 32 entries) or this shard's

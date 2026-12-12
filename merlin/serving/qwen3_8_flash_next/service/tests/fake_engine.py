@@ -1,8 +1,13 @@
-"""Test-only stand-in exposing the Engine API surface the service uses, with seed `Alloc` semantics.
+"""Test-only stand-in exposing the Engine API surface the service uses, over the engine's real host allocator.
 
-No torch, no device. Tokens are a deterministic function of (prompt, output index), so the expected output of any
-request is known independently of batching: output token i is `fake_token(prompt_key(prompt), i)`. With mtp_k=1
-a decode forward emits 1 or 2 tokens (a deterministic "draft acceptance"), like the real verify step.
+No device and no forward: the group allocators are the engine's own `state.Alloc` (slots, per-shard KV free lists,
+refcounts, owner-only write asserts, snapshot-bank handles), so every allocation the schedulers make is checked by
+the production bookkeeping. Tokens are a deterministic function of the request's FULL token history: the request key
+is a chained FNV hash of every prompt token processed (a restored request resumes from the key stored with its
+snapshot), so output token i of a greedy request is `fake_token(prompt_key(prompt), i)` however the prompt was
+chunked or restored; a restore from a wrong snapshot (other tokens, blocks or n-gram context) changes the output and
+trips asserts. With mtp_k=1 a decode forward emits 1 or 2 tokens (a deterministic "draft acceptance"), like the real
+verify step. A sampled request (temperature > 0) draws from a salted key, so its tokens differ from greedy ones.
 """
 
 from __future__ import annotations
@@ -10,12 +15,17 @@ from __future__ import annotations
 import json
 import os
 import time
+from types import SimpleNamespace
 
-BLOCK = 32
+from merlin.serving.qwen3_8_flash_next.neuron.engine.state import BLOCK, Alloc
+
 NULL_BLOCK = 0
-EOS_ID = 248044  # TextConfig.eos_token_id (n-gram context padding in the real Alloc)
+EOS_ID = 248044  # TextConfig.eos_token_id (n-gram context padding)
 NGRAM_SIZE = 3
+TEXT_CFG = SimpleNamespace(eos_token_id=EOS_ID, ngram_size=NGRAM_SIZE)  # the TextConfig fields Alloc reads
 MASK = 2**64 - 1
+SAMPLE_SALT = 0x5A5A5A5A5A5A5A5A
+SLOT_BYTES = 36 * (1280 * 3 * 2 + 6 * 128 * 128 * 4) + 9 * 4 * 2560 * 2  # one GDN/PLE state slot per rank (TP 8)
 
 
 def prompt_key(tokens, key: int = 0xCBF29CE484222325) -> int:
@@ -40,9 +50,9 @@ def fake_accept(key: int, i: int) -> bool:
     return _mix(key + 7 * i + 3) % 4 != 0
 
 
-def expected_output(prompt, max_new: int, ignore_eos: bool = True, eos=()):
+def expected_output(prompt, max_new: int, ignore_eos: bool = True, eos=(), sampled: bool = False):
     """(tokens, finish_reason) the service must stream for a request served by the fake engine."""
-    key = prompt_key(prompt)
+    key = prompt_key(prompt) ^ (SAMPLE_SALT if sampled else 0)
     out = [fake_token(key, i) for i in range(max_new)]
     if not ignore_eos:
         for i, t in enumerate(out):
@@ -64,7 +74,8 @@ class FakeConfig:
     def __init__(self, layers=(0, 1, 2, 3), tp=8, ep=8, world=None, dp_mode="replicate", mtp_k=0, load_mtp=True,
                  tp_collective="all_reduce", moe_dispatch="all_gather", moe_a2a_cf=0.0, granularity="layer",
                  prefill_buckets=(128, 512, 2048), decode_buckets=(1, 2, 4, 8, 16, 32, 64),
-                 context_buckets=(512, 2048, 4096, 8192, 32768), num_slots=72, num_blocks=2048, pad_token=0):
+                 context_buckets=(512, 2048, 4096, 8192, 32768), num_slots=72, num_blocks=2048, pad_token=0,
+                 kv_shards=1, snapshot_bank=0, sample_k=0):
         self.layers, self.tp, self.ep, self.world = tuple(layers), tp, ep, world or tp
         self.dp_mode, self.mtp_k, self.load_mtp = dp_mode, mtp_k, load_mtp
         self.tp_collective, self.moe_dispatch, self.moe_a2a_cf = tp_collective, moe_dispatch, moe_a2a_cf
@@ -72,7 +83,8 @@ class FakeConfig:
         self.prefill_buckets = tuple(sorted(prefill_buckets))
         self.decode_buckets = tuple(sorted(decode_buckets))
         self.context_buckets = tuple(sorted(context_buckets))
-        self.num_slots, self.num_blocks = num_slots, num_blocks
+        self.num_slots, self.num_blocks, self.kv_shards = num_slots, num_blocks, kv_shards
+        self.snapshot_bank, self.sample_k = snapshot_bank, sample_k
         self.impls = {}
 
     @property
@@ -93,75 +105,40 @@ class FakeConfig:
                     moe_dispatch=self.moe_dispatch, moe_a2a_cf=self.moe_a2a_cf, exec_barrier=False,
                     granularity=self.granularity, impls=dict(self.impls), prefill_buckets=self.prefill_buckets,
                     decode_buckets=self.decode_buckets, context_buckets=self.context_buckets,
-                    num_slots=self.num_slots, num_blocks=self.num_blocks, pad_token=self.pad_token)
+                    num_slots=self.num_slots, num_blocks=self.num_blocks, pad_token=self.pad_token,
+                    kv_shards=self.kv_shards, snapshot_bank=self.snapshot_bank, sample_k=self.sample_k)
 
 
-class FakeRequest:
-    def __init__(self, rid, slot, slots, group):
-        self.rid, self.slot, self.slots, self.group = rid, slot, slots, group
-        self.seq_len = 0
-        self.blocks: list = []
-        self.ngram_ctx = [EOS_ID] * (NGRAM_SIZE - 1)
-        self.next_tok = None
-        self.drafts: list = []
-        self.key = prompt_key([])
-        self.n_emitted = 0
-        self.follow = None
-        self.prompt_done = False
-
-
-class FakeAlloc:
-    """Seed state.Alloc semantics (slot and block free lists, requests by rid)."""
-
-    def __init__(self, ecfg, group=0):
-        self.ecfg, self.group = ecfg, group
-        self.free_slots = list(range(1, ecfg.num_slots))
-        self.free_blocks = list(range(1, ecfg.num_blocks))
-        self.requests: dict = {}
-        self._next = 0
-
-    def new_request(self, rid=None):
-        n = self.ecfg.slots_per_request
-        slots = [self.free_slots.pop(0) for _ in range(n)]
-        rid = self._next if rid is None else rid
-        r = FakeRequest(rid, slots[0], slots, self.group)
-        self._next += 1
-        self.requests[r.rid] = r
-        return r
-
-    def release(self, r):
-        self.free_slots.extend(r.slots or [r.slot])
-        self.free_blocks.extend(r.blocks)
-        r.blocks = []
-        self.requests.pop(r.rid, None)
-
-    def ensure_blocks(self, r, n_tokens):
-        need = -(-n_tokens // BLOCK)
-        while len(r.blocks) < need:
-            r.blocks.append(self.free_blocks.pop(0))
+def fake_alloc(group: int = 0, **cfg) -> Alloc:
+    """One DP group's real allocator over a FakeConfig(**cfg)."""
+    return Alloc(FakeConfig(**cfg), TEXT_CFG, group)
 
 
 class FakeEngine:
     def __init__(self, ecfg, rank, world, device=None, group=None, log=print, *, n_groups=None, step_s=0.0,
-                 call_log=None, warmup_s=0.0, crash=None, warm_fail=False):
+                 call_log=None, warmup_s=0.0, crash=None, warm_fail=False, grid=None):
         self.ecfg, self.rank, self.world, self.log = ecfg, rank, world, log
         self.n_groups = n_groups or ecfg.dp
         self.own = rank * self.n_groups // max(world, 1)
-        self.allocs = [FakeAlloc(ecfg, g) for g in range(self.n_groups)]
+        self.allocs = [Alloc(ecfg, TEXT_CFG, g) for g in range(self.n_groups)]
+        self.snapshots = [dict() for _ in range(self.n_groups)]  # handle -> (key, depth, blocks, ngram_ctx)
         self.forwards: list = []
         self.launches = 0
         self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
         self.weight_bytes = 0
         self.pool_bytes = 0
         self.step_s, self.warmup_s, self.crash, self.warm_fail = step_s, warmup_s, crash, warm_fail
+        self.grid = grid  # profile Grid: every step shape must be a warmed one
         self.calls: list = []
         self.call_log = call_log
         self.n_forwards = 0
         self.resets = 0
+        self.copies = 0
+        self.bank_copies = 0  # slot -> bank (snapshots, moves) and bank -> slot (restores) copies of the own group
 
     # ---- bookkeeping
     def _alloc_state(self):
-        return [[len(a.free_slots), len(a.free_blocks), len(a.requests)] for a in self.allocs]
+        return [[len(a.free_slots), sum(a.free_counts()), len(a.requests), len(a.free_bank)] for a in self.allocs]
 
     def _record(self, row):
         row["alloc"] = self._alloc_state()
@@ -178,31 +155,82 @@ class FakeEngine:
         return self.allocs[g]
 
     # ---- requests
-    def new_request(self, group=0, rid=None):
-        r = self.allocs[group].new_request(rid)
+    def new_request(self, group=0, rid=None, prefix=None):
+        al = self.allocs[group]
+        if prefix is not None:
+            snap = self.snapshots[group].get(prefix.slot)
+            assert snap is not None, f"restore from handle {prefix.slot} that holds no snapshot"
+            key, depth, blocks, ctx = snap
+            assert prefix.depth == depth, (prefix.depth, depth)
+            assert list(prefix.blocks) == blocks[: depth // BLOCK], "prefix blocks differ from the snapshot's"
+            assert list(prefix.ngram_ctx) == ctx, "n-gram context differs from the snapshot's"
+        r = al.new_request(rid, prefix)
+        r.key = prompt_key([]) if prefix is None else self.snapshots[group][prefix.slot][0]
+        r.n_emitted, r.follow, r.prompt_done, r.sampled = 0, None, False, False
         if group == self.own:
-            self.resets += 1
             self.launches += 1
-        self._record(dict(op="new", group=group, rid=r.rid, slots=list(r.slots)))
+            if prefix is None:
+                self.resets += 1
+            elif al.is_bank(prefix.slot):
+                self.bank_copies += 1
+            else:
+                self.copies += 1
+        self._record(dict(op="new", group=group, rid=r.rid, slots=list(r.slots), depth=r.seq_len,
+                          src_slot=None if prefix is None else prefix.slot))
         return r
 
     def release(self, r):
         self.allocs[r.group].release(r)
         self._record(dict(op="release", group=r.group, rid=r.rid))
 
+    def snapshot(self, r, bank=False):
+        al = self.allocs[r.group]
+        slot = al.alloc_bank() if bank else al.alloc_slot()
+        assert r.seq_len % BLOCK == 0, r.seq_len
+        self.snapshots[r.group][slot] = (r.key, r.seq_len, list(r.blocks[: r.seq_len // BLOCK]), list(r.ngram_ctx))
+        if r.group == self.own:
+            self.launches += 1
+            self.bank_copies += bank
+            self.copies += not bank
+        self._record(dict(op="snapshot", group=r.group, rid=r.rid, slot=slot, depth=r.seq_len, bank=bool(bank)))
+        return slot
+
+    def move_to_bank(self, group, slot):
+        al = self.allocs[group]
+        assert not al.is_bank(slot) and slot in self.snapshots[group], slot
+        handle = al.alloc_bank()
+        self.snapshots[group][handle] = self.snapshots[group].pop(slot)
+        al.free_slot(slot)
+        if group == self.own:
+            self.launches += 1
+            self.bank_copies += 1
+        self._record(dict(op="move_to_bank", group=group, slot=slot, handle=handle))
+        return handle
+
+    def free_slot(self, group, slot):
+        assert slot in self.snapshots[group], f"free of handle {slot} that holds no snapshot"
+        del self.snapshots[group][slot]
+        self.allocs[group].free_slot(slot)
+        self._record(dict(op="free_slot", group=group, slot=slot))
+
     # ---- steps
-    def prefill_step(self, items, follow=None, T=None, C=None, trace=False):
+    def prefill_step(self, items, follow=None, T=None, C=None, trace=False, sampling=None):
         assert len(items) == self.n_groups and not trace
         follow = follow or [None] * self.n_groups
+        sampling = sampling or [None] * self.n_groups
         lens = [len(it[1]) for it in items if it is not None]
         T = T or pick_bucket(self.ecfg.prefill_buckets, max(lens))
-        C = C or pick_bucket(self.ecfg.context_buckets, max(it[0].seq_len + T for it in items if it is not None))
+        C = C or pick_bucket(self.ecfg.context_buckets, max(it[0].seq_len + len(it[1]) for it in items if it is not None))
+        if self.grid is not None:
+            assert (T, C) in self.grid.prefill, f"prefill shape T={T} C={C} is not warmed"
         for g, it in enumerate(items):
             if it is not None:
                 r, chunk = it
                 assert r.group == g and chunk and not r.prompt_done, (g, r.rid)
                 assert r.follow is None or chunk[0] == r.follow, "chunk does not continue the previous follow token"
-                self.allocs[r.group].ensure_blocks(r, r.seq_len + len(chunk))
+                al = self.allocs[r.group]
+                al.ensure_blocks(r, r.seq_len + len(chunk))
+                al.assert_writable(r, r.seq_len, r.seq_len + len(chunk))
         if self.step_s:
             time.sleep(self.step_s)
         nxt = []
@@ -213,11 +241,13 @@ class FakeEngine:
             r, chunk = it
             r.key = prompt_key(chunk, r.key)
             r.seq_len += len(chunk)
+            r.ngram_ctx = (r.ngram_ctx + list(chunk))[-(NGRAM_SIZE - 1):]
             r.follow = follow[g]
             if follow[g] is None:
                 r.prompt_done = True
                 r.n_emitted = 1
-                r.next_tok = fake_token(r.key, 0)
+                r.sampled = bool(sampling[g] is not None and sampling[g][0] > 0)
+                r.next_tok = fake_token(r.key ^ (SAMPLE_SALT if r.sampled else 0), 0)
                 r.drafts = [fake_token(r.key ^ 1, 1)] if self.ecfg.mtp_k else []
                 nxt.append(r.next_tok)
             else:
@@ -228,33 +258,42 @@ class FakeEngine:
         if self.ecfg.mtp_k:
             self.forwards.append(dict(phase="mtp_prefill", L=1, T=T, C=C, B=1, rows=T, n_regions=1, wall_ms=0.0))
             drafts = [None if it is None else [0] for it in items]
-        self._record(dict(op="prefill", T=T, C=C, follow=list(follow),
-                          items=[None if it is None else [it[0].rid, len(it[1]), it[1][0], it[1][-1]] for it in items],
-                          out=nxt))
+        row = dict(op="prefill", T=T, C=C, follow=list(follow),
+                   items=[None if it is None else [it[0].rid, len(it[1]), it[1][0], it[1][-1]] for it in items],
+                   out=nxt)
+        if any(s is not None for s in sampling):
+            row["sampling"] = [None if s is None else list(s) for s in sampling]
+        self._record(row)
         return nxt, drafts
 
-    def decode_step(self, batches, B=None, C=None, trace=False):
+    def decode_step(self, batches, B=None, C=None, trace=False, sampling=None):
         assert len(batches) == self.n_groups and not trace
         k = self.ecfg.mtp_k
         L = k + 1
         B = B or pick_bucket(self.ecfg.decode_buckets, max(len(b) for b in batches))
         C = C or pick_bucket(self.ecfg.context_buckets, max(r.seq_len + L for b in batches for r in b))
+        if self.grid is not None:
+            assert (B, C) in self.grid.decode, f"decode shape B={B} C={C} is not warmed"
         for g, b in enumerate(batches):
             for r in b:
                 assert r.group == g and r.prompt_done, (g, r.rid)
                 assert len(r.drafts) == k
-                self.allocs[r.group].ensure_blocks(r, r.seq_len + L)
+                al = self.allocs[r.group]
+                al.ensure_blocks(r, r.seq_len + L)
+                al.assert_writable(r, r.seq_len, r.seq_len + L)
         if self.step_s:
             time.sleep(self.step_s)
         out = []
-        for g, reqs in enumerate(batches):
+        for reqs in batches:
             og = []
             for r in reqs:
                 i = r.n_emitted
-                toks = [fake_token(r.key, i)]
+                key = r.key ^ (SAMPLE_SALT if r.sampled else 0)
+                toks = [fake_token(key, i)]
                 if k and fake_accept(r.key, i):
-                    toks.append(fake_token(r.key, i + 1))
+                    toks.append(fake_token(key, i + 1))
                 j = len(toks) - 1
+                r.ngram_ctx = (r.ngram_ctx + [r.next_tok] + toks[:j])[-(NGRAM_SIZE - 1):]
                 r.seq_len += 1 + j
                 r.n_emitted += len(toks)
                 if L > 1:
@@ -270,18 +309,33 @@ class FakeEngine:
         self.forwards.append(dict(phase="decode", L=L, B=B, C=C, rows=B * L, n_regions=1, wall_ms=0.0))
         if k:
             self.forwards.append(dict(phase="mtp_decode", L=1, B=B, C=C, rows=B * L, n_regions=1, wall_ms=0.0))
-        self._record(dict(op="decode", B=B, C=C, batches=[[r.rid for r in b] for b in batches], out=out))
+        row = dict(op="decode", B=B, C=C, batches=[[r.rid for r in b] for b in batches], out=out)
+        if sampling is not None:
+            row["sampling"] = [[list(x) if x else None for x in s] for s in sampling]
+        self._record(row)
         return out
 
     def warmup(self, shapes, log=None, compile_only=False):
         log = log or self.log
         if self.crash and self.crash.get("phase") == "warmup":
             os._exit(5)
-        for phase, n, C in shapes:
+        for sh in shapes:
+            phase, n, C = sh[:3]
             msg = "ok"
-            if self.warm_fail and phase == "decode" and n == 16:
+            if self.warm_fail and phase == "decode" and n == max(self.ecfg.decode_buckets):
                 msg = "FAILED (injected)"
             log(f"[rank {self.rank}] warm {phase} n={n} C={C} L={self.ecfg.mtp_k + 1} {msg} (0s)")
         if self.warmup_s:
             time.sleep(self.warmup_s)
         self.forwards.clear()
+
+    def warm_copy(self):
+        self.launches += 4 if self.allocs[0].bank else 2
+        self._record(dict(op="warm_copy", bank=self.allocs[0].bank))
+
+    def kv_layout(self):
+        S, nb, bank = self.ecfg.kv_shards, self.ecfg.num_blocks, self.ecfg.snapshot_bank
+        return dict(kv_shards=S, block_size=BLOCK, num_blocks=nb, kv_blocks_per_group=(nb - 1) * S,
+                    kv_tokens_per_group=(nb - 1) * S * BLOCK, num_slots=self.ecfg.num_slots,
+                    sample_k=self.ecfg.sample_k, snapshot_bank=bank, snapshot_bank_bytes=bank * SLOT_BYTES,
+                    state_slot_bytes=SLOT_BYTES)
