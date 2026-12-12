@@ -52,9 +52,14 @@ The tier is write-through: a host hit (`host_match`: the deepest host entry, dep
 into the request's own fresh blocks and slot (`Engine.new_request_host`) and the host entry stays; the request's
 blocks are linked to the host path when it snapshots (`insert(host_path=...)`), so its own spill later copies only
 what it computed. Budget: per rank, in units of one block's bytes (a state takes `state_units`); every shard's usage
-(its blocks + every entry's state) stays <= `cap_units`; a spill first drops least recently used host entries (never
-`keep`, the entry an admission is restoring), and is skipped when it cannot fit. Dropping a host entry prunes the
-host nodes left without an entry below (`dead`: device links to them are ignored from then on).
+(its blocks + every entry's state) stays <= `cap_units`; a spill first drops host entries, and is skipped when it
+cannot fit even with every host entry but `keep` (the entry an admission is restoring) dropped. Drop order, as on
+the device: never `keep`; first entries no queued request would restore now (`protect`, the scheduler's host
+targets) and that are not shared, then shared ones (restored by SHARED_USES or more requests, on the device before
+the spill or from the host after it: the parent prefix of a fan-out outlives its leaves), least recently used first
+within each; only when nothing else is left a protected entry, by the same order (`host_pinned_evictions`), so a
+spill never stalls. Dropping a host entry prunes the host nodes left without an entry below (`dead`: device links
+to them are ignored from then on).
 
 Pure Python and deterministic: every rank of a replica holds the same tries (same records, same order).
 """
@@ -64,6 +69,7 @@ from __future__ import annotations
 BLOCK = 32
 NGRAM_CTX = 2  # ngram_size - 1 tokens of n-gram context (Flash-Next ngram_size = 3)
 HOST_MIN = 2048  # host tier: evicted entries at least this deep are spilled
+SHARED_USES = 2  # an entry restored by this many requests is a shared prefix (eviction class 4; host drops last)
 CLASS_COUNTERS = {1: "evictions_class1_near_superseded", 2: "evictions_class2_ancestor",
                   3: "evictions_class3_near_newest", 4: "evictions_class4_leaf"}
 
@@ -119,7 +125,7 @@ class Entry:
         main entry (restored by two or more requests)."""
         if self.near:
             return 1 if self.superseded else 3
-        return 2 if self.superseded and self.uses < 2 else 4
+        return 2 if self.superseded and self.uses < SHARED_USES else 4
 
     def __repr__(self):
         return f"Entry(g={self.group}, depth={self.depth}, slot={self.slot}, last_used={self.last_used})"
@@ -183,6 +189,11 @@ class HostEntry:
         """Host block ids of logical blocks 0 .. depth / 32 - 1."""
         return [n.hb for n in self.path]
 
+    @property
+    def shared(self) -> bool:
+        """Restored by SHARED_USES or more requests (its device entry's restores carried over at the spill)."""
+        return self.uses >= SHARED_USES
+
     def __repr__(self):
         return f"HostEntry(depth={self.depth}, hs={self.hs}, last_used={self.last_used})"
 
@@ -208,7 +219,7 @@ class HostTier:
         self.peak_units = 0
         self.counters = dict(host_spills=0, host_spilled_blocks=0, host_spilled_tokens=0, host_dedup_blocks=0,
                              host_refreshes=0, host_spill_skips_small=0, host_spill_skips_budget=0, host_drops=0,
-                             host_restores=0, host_restored_tokens=0)
+                             host_restores=0, host_restored_tokens=0, host_pinned_evictions=0)
 
     # ---------------------------------------------------------------------------------------------- lookup
     def match(self, tokens) -> HostEntry | None:
@@ -255,9 +266,10 @@ class HostTier:
         assert all(n.twin() is None for n in path[j0:]), "host twins are not a prefix of the lineage"
         return j0, not (j0 == len(path) and path[-1].twin().entry is not None)
 
-    def spill(self, path, entry, keep: HostEntry | None = None) -> HostEntry | None:
+    def spill(self, path, entry, keep: HostEntry | None = None, protect=()) -> HostEntry | None:
         """Spill device `entry` (its node path `path`) before the device releases it. Returns its host entry, or None
-        when skipped (too shallow, or no room without dropping `keep`)."""
+        when skipped (too shallow, or no room without dropping `keep`). Room is made by `victim(keep, protect)`:
+        `protect` (host entries queued requests would restore now) only when nothing else is left."""
         c = self.counters
         if entry.depth < self.host_min:
             c["host_spill_skips_small"] += 1
@@ -273,8 +285,10 @@ class HostTier:
             j0, new_entry = self._plan(path)
             if self._fits(self._units_of(j0, n, new_entry)):
                 break
-            victim = self.lru(keep)
+            victim = self.victim(keep, protect)
             assert victim is not None, "the worst-case check promised room"
+            if victim in protect:
+                c["host_pinned_evictions"] += 1
             self.drop(victim)
         hp = path[j0 - 1].twin() if j0 else self.root
         pairs = []
@@ -299,6 +313,7 @@ class HostTier:
         if new_entry:
             he = HostEntry(hp, entry.depth, self._hs, entry.ngram_ctx, entry.last_used, self._seq,
                            getattr(entry, "nxt", None))
+            he.uses = entry.uses  # restores on the device: a shared prefix stays shared on the host
             self._hs += 1
             self._seq += 1
             hp.entry = he
@@ -314,6 +329,7 @@ class HostTier:
         else:
             he = hp.entry
             he.last_used = max(he.last_used, entry.last_used)
+            he.uses = max(he.uses, entry.uses)
             c["host_refreshes"] += 1
         self.peak_units = max(self.peak_units, max(self.used))
         assert all(u <= self.cap_units for u in self.used), (self.used, self.cap_units)
@@ -322,12 +338,14 @@ class HostTier:
         return he
 
     # ---------------------------------------------------------------------------------------------- eviction
-    def lru(self, keep: HostEntry | None = None) -> HostEntry | None:
+    def victim(self, keep: HostEntry | None = None, protect=()) -> HostEntry | None:
+        """The host entry a spill drops next (module docstring, "Host tier"): never `keep`; unprotected before
+        protected, unshared before shared, least recently used first."""
         best = key = None
         for he in self.entries:
             if he is keep:
                 continue
-            k = (he.last_used, he.seq)
+            k = (he in protect, he.shared, he.last_used, he.seq)
             if key is None or k < key:
                 best, key = he, k
         return best
@@ -547,13 +565,14 @@ class PrefixCache:
                 best, key = e, k
         return best
 
-    def evict(self, entry: Entry, keep=None) -> list[int]:
-        """Remove `entry`: spill it to the host tier (if any; never dropping the host entry `keep`), free its state
-        handle, prune nodes with no entry left below; returns the blocks the trie released (they return to the free
-        lists unless a live request still holds them)."""
+    def evict(self, entry: Entry, keep=None, protect=()) -> list[int]:
+        """Remove `entry`: spill it to the host tier (if any; never dropping the host entry `keep`, and the host
+        entries in `protect` only when nothing else is left), free its state handle, prune nodes with no entry left
+        below; returns the blocks the trie released (they return to the free lists unless a live request still holds
+        them)."""
         self.version += 1
         if self.host is not None:
-            self.host.spill(self._path(entry.node), entry, keep)
+            self.host.spill(self._path(entry.node), entry, keep, protect)
         leaf = entry.leaf
         cls = entry.eviction_class
         self.entries.remove(entry)

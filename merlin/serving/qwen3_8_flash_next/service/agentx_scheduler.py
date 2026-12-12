@@ -59,7 +59,10 @@ prefix on the device or the host. Admission takes the deepest host entry instead
 least max(HOST_GAIN_MIN, depth // HOST_GAIN_DIV) tokens of recompute (a host restore copies the whole path; it is
 ~100x cheaper per token than prefill): the request gets fresh blocks for its whole prompt (+ max_new), the evictions
 that make room never drop that host entry, and `eng.new_request_host` fills its blocks [0, depth / 32) and its slot
-from the host (bit-exact copies of what was spilled). The host entry stays (write-through); the request's restored
+from the host (bit-exact copies of what was spilled). As on the device, a spill drops a host entry a queued request
+would restore now (`_host_targets`) only when no other host entry is left (`host_pinned_evictions`), and shared
+entries (restored by two or more requests) after unshared ones: a fan-out's spilled parent prefix stays while the
+rest of the fan-out waits. The host entry stays (write-through); the request's restored
 blocks link their host nodes when it snapshots, so its own spill later copies only what it computed.
 
 The engine is used only through its service API: n_groups, alloc, new_request, release, snapshot, move_to_bank,
@@ -277,6 +280,14 @@ class AgentXScheduler:
         tr = self.tries[g]
         return {e for e in (tr.match(w.prompt) for w in self.waiting) if e is not None}
 
+    def _host_targets(self, g: int) -> set:
+        """The host entries of group g that queued requests would restore now (each one's deepest host match there):
+        a spill drops them only when nothing else is left."""
+        tr = self.tries[g]
+        if tr.host is None:
+            return set()
+        return {h for h in (tr.host_match(w.prompt) for w in self.waiting) if h is not None}
+
     def _try_admit(self, s: Seq, g: int, allow_evict: bool):
         if len(self.running[g]) >= self.max_seqs:
             return None
@@ -298,14 +309,14 @@ class AgentXScheduler:
             rec = tr.reclaimable(pinned)
             if not self._fits([f + r for f, r in zip(al.free_counts(), rec)], need):
                 return None
-            keep = set(pinned) | self._targets(g)
+            keep, hkeep = set(pinned) | self._targets(g), self._host_targets(g)
             while not self._fits(al.free_counts(), need):  # KV-block pressure: least recently used leaves only
                 victim = tr.victim(keep, leaves_only=True)
                 if victim is None:  # only queued requests' targets are left: evict one rather than stall admission
                     victim = tr.victim(pinned, leaves_only=True)
                     assert victim is not None, "reclaimable blocks promised by the trie were not released"
                     self.counters["pinned_evictions"] += 1
-                tr.evict(victim, keep=hent)
+                tr.evict(victim, keep=hent, protect=hkeep)
                 self.counters["evictions_for_admission"] += 1
         if not al.free_slots:  # state-slot pressure: move a slot snapshot into the bank, else evict by class
             if not allow_evict or not self._free_a_slot(g, pinned, hent):
@@ -348,7 +359,7 @@ class AgentXScheduler:
                     return False
                 c["pinned_evictions"] += 1
             in_bank = victim.slot >= self.n_slots
-            tr.evict(victim, keep=keep)
+            tr.evict(victim, keep=keep, protect=self._host_targets(g))
             c["evictions_for_admission"] += 1
             if not in_bank:
                 return True
@@ -552,7 +563,7 @@ class AgentXScheduler:
                 c["snapshots_near_skipped"] += near
                 return
             bank = victim.slot >= self.n_slots
-            tr.evict(victim)
+            tr.evict(victim, protect=self._host_targets(g))
             c["evictions_for_snapshot"] += 1
         slot = eng.snapshot(s.req, bank=bank)
         e = tr.insert(s.req.blocks, s.prompt, t, slot, s.prompt[t - NGRAM_CTX:t], self.step_no, near=near,

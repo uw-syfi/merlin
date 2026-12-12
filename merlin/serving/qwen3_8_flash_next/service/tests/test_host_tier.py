@@ -2,12 +2,15 @@
 
 Unit level (PrefixCache + HostTier over a recording io): spill on eviction, lineage dedup (a child entry shares its
 parent's spilled blocks, an entry already on the host copies nothing), exact host matching (depth < P),
-LRU drops within the per-rank unit budget, `keep`, pruning and dead links.
+LRU drops within the per-rank unit budget, `keep`, pruning and dead links; the drop order (queued requests' host
+targets only when nothing else is left, counted; shared entries after unshared ones).
 Scheduler + fake engine (whose KV blocks and states carry lineage "bits", fake_engine.py): a host restore yields
 bit-identical engine state (KV bits of the path, GDN state lineage, n-gram context, token key) to the resident
 entry; multi-turn AgentX-like sessions with tool gaps under HBM pressure raise the prefix-cache hit rate; the
 budget is never exceeded (asserted per shard inside the fake engine at every spill); replicated determinism holds
-with the tier on.
+with the tier on; a fan-out of 16 continuations whose primed prefix was spilled to the host restores it 16 times
+while unrelated spills need room (the plan-1 isolation failure, j102, on the host side); queued host targets beyond
+the budget still let every request complete.
 """
 
 import itertools
@@ -191,6 +194,37 @@ def test_dead_links_are_respilled():
     assert all(u <= 30 for u in host.used)
 
 
+def test_host_drop_order_spares_queued_targets_then_shared_entries():
+    """A spill makes room by dropping (never `keep`) unprotected unshared entries first, then unprotected shared ones,
+    least recently used first within each; a protected entry (a queued request's host target) only when nothing else
+    is left, counted as host_pinned_evictions, so the spill still goes through."""
+    al, tr, host, io = setup(cap_units=40, state_units=5)  # 4 entries of 16 blocks: 4 + 5 units per shard each
+    ts = [toks(600, 40 + i) for i in range(7)]
+
+    def spill(i, step, restores=0, keep=None, protect=()):
+        r = req(al, 600, rid=i)
+        e = tr.insert(r.blocks, ts[i], 512, i + 1, ts[i][510:512], step=step)
+        for _ in range(restores):  # restored on the device before its eviction
+            tr.touch(e, step)
+        al.release(r)
+        tr.evict(e, keep=keep, protect=protect)
+        return host.match(ts[i])
+
+    h0 = spill(0, 1, restores=2)  # the oldest, shared: its device restores carry over to the host
+    h1, h2, h3 = spill(1, 2), spill(2, 3), spill(3, 4)
+    assert host.used == [36] * 4 and h0.shared and h0.uses == 2 and not h1.shared
+    spill(4, 5, protect={h1})  # unprotected and unshared first: h2 (h0 is older, but shared; h1 a target)
+    assert host.match(ts[2]) is None and h0.node.dead is False and h1.node.dead is False
+    h4 = host.match(ts[4])
+    spill(5, 6, protect={h1, h3, h4})  # only shared h0 is unprotected: it goes, no pinned eviction
+    assert host.match(ts[0]) is None and host.counters["host_pinned_evictions"] == 0
+    h5 = host.match(ts[5])
+    he6 = spill(6, 7, keep=h1, protect={h1, h3, h4, h5})  # all protected: the least recently used but `keep`
+    assert he6 is not None and host.match(ts[3]) is None and host.match(ts[1]) is h1
+    assert host.counters["host_pinned_evictions"] == 1 and host.counters["host_drops"] == 3
+    assert all(u <= 40 for u in host.used) and len(host.entries) == 4
+
+
 # ---------------------------------------------------------------------------------------------- scheduler level
 def replica(num_blocks, host_units=0, num_slots=32, n_groups=1, clock=time.time):
     kw = X.engine_kwargs()
@@ -362,3 +396,51 @@ def test_identical_records_give_identical_engine_calls_with_the_host_tier(seed, 
             continue
         want, _ = expected_output(r["prompt"], r["max_new"], r["ignore_eos"], r["eos"])
         assert out == want[: len(out)], rid
+
+
+def admits(events):
+    return {rid: cached for kind, items in events if kind == "admit" for rid, _, cached in items}
+
+
+def test_fan_out_from_a_spilled_prime_restores_it_every_time():
+    """Plan 1's isolation failure (j102) on the host side: a primed 9,000-token prefix spilled to the host (two
+    unrelated prompts pushed it out of HBM), then 16 continuations of it arrive together behind an unrelated request.
+    That request's admission and every later eviction spill entries into a full host: least recently used alone
+    drops the prime there (all 16 continuations then restore no host entry), while the waiting continuations' host
+    target is never the drop while another host entry is."""
+    sched, eng, ev = replica(97, 250)  # host: the prime and two 7k entries, not a third
+    p = toks(9000, 5)
+    run(sched, [new(0, p)])
+    run(sched, [new(1, toks(7000, 7))])
+    run(sched, [new(2, toks(7000, 8))])
+    tr = sched.tries[0]
+    assert tr.match(p + [1]) is None and tr.host_match(p + [1]).depth == 8992 and len(tr.host.entries) == 3
+    conts = [p + toks(600, 1000 + i) for i in range(16)]
+    run(sched, [new(3, toks(7000, 9), max_new=64)] + [new(10 + i, c) for i, c in enumerate(conts)])
+    cached = admits(ev)
+    assert [cached[10 + i] for i in range(16)] == [8992] * 16
+    for i, c in enumerate(conts):
+        assert tokens_of(ev, 10 + i) == expected_output(c, 8)[0]
+    h = tr.host.counters
+    assert sched.counters["host_hits"] == 16 and h["host_drops"] > 0 and h["host_pinned_evictions"] == 0
+    he = tr.host_match(p + [1])
+    assert he.depth == 8992 and he.uses == 16 and he.shared
+    assert eng.host_peak <= eng.host_cap
+
+
+def test_queued_host_targets_beyond_the_budget_still_complete():
+    """Three 9,000-token primes, two of them on the host, and two continuations of each queued at once: the host holds
+    fewer entries than the queued targets, so a spill drops a protected one (counted) rather than stall, and every
+    request completes with the output its prompt determines."""
+    sched, eng, ev = replica(97, 250)
+    primes = [toks(9000, 60 + i) for i in range(3)]
+    for i, p in enumerate(primes):
+        run(sched, [new(i, p)])
+    tr = sched.tries[0]
+    assert [tr.host_match(p + [1]) is not None for p in primes] == [True, True, False]
+    conts = [p + toks(600, 900 + 10 * i + j) for i, p in enumerate(primes) for j in range(2)]
+    run(sched, [new(100 + k, c) for k, c in enumerate(conts)])
+    for k, c in enumerate(conts):
+        assert tokens_of(ev, 100 + k) == expected_output(c, 8)[0]
+    assert tr.host.counters["host_pinned_evictions"] >= 1 and sched.counters["host_hits"] >= 1
+    assert eng.host_peak <= eng.host_cap
