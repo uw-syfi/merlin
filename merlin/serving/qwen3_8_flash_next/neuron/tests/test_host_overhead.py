@@ -507,7 +507,14 @@ def test_staged_fill_and_int64_spill_are_bitwise_the_parents(chunk):
             stored.append((ids, state))
         else:  # fill a stored path into other blocks (lengths vary: short chunks after long ones)
             ids, state = stored.pop(g.randrange(len(stored)))
-            dst = [4 * g.randint(1, 99) + j % 4 for j in range(len(ids))]
+            # distinct targets, as a real fill's: a block filled twice in one scatter (p[idx] = rows with a repeated
+            # idx) keeps whichever row the threads write last, on either revision
+            dst = []
+            for j in range(len(ids)):
+                d = 4 * g.randint(1, 99) + j % 4
+                while d in dst:
+                    d = 4 * g.randint(1, 99) + j % 4
+                dst.append(d)
             st = (state[1], g.randint(1, 5)) if state else None
             for x in (h, r):
                 x.fill(list(zip(ids, dst)), st)
@@ -515,10 +522,15 @@ def test_staged_fill_and_int64_spill_are_bitwise_the_parents(chunk):
         assert h.blocks == r.blocks and h.states == r.states and h.free == r.free
         for a, b in zip(kv + list(sp.values()), kv_r + list(sp_r.values())):
             assert same(a, b)
-        used = sorted(set(h.blocks.values()) | {u for us in h.states.values() for u in us})
+        used = sorted(h.blocks.values())
         if used:
             idx = torch.tensor(used)
             assert same(h.arena[idx], r.arena[idx])
+        # a state owns its units' first state_bytes bytes only: the tail of its last unit is the arena's torch.empty
+        # memory (never read; nonzero once earlier tests have used the heap), so compare the owned bytes
+        for hs, us in h.states.items():
+            ut = torch.tensor(us)
+            assert same(h.arena[ut].reshape(-1)[:h.state_bytes], r.arena[ut].reshape(-1)[:r.state_bytes]), hs
     assert h._stage[0] is not None
 
 
