@@ -215,7 +215,7 @@ def require_gu_natural(w: dict, who: str) -> None:
 
 
 def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = True, moe: bool | None = None,
-              scales: str = "block") -> dict:
+              scales: str = "block", decode_copies: bool | None = None) -> dict:
     """One rank's FFN weights for `layer` (CPU tensors; move with `common.to_device`).
 
     Dense layers: 1/world of the 12288 intermediate (384 = 3 FP8 blocks at world 32).
@@ -231,7 +231,11 @@ def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = Tru
     device, so the 9 slots are not stored twice).
     scales: the routed experts' FP8 scales, "block" (the checkpoint's 128x128 block scales) or "channel" (i15-gpu
     plan 1: re-encoded to one fp32 scale per output channel, `moe_pc.reencode`; the shared expert and the dense MLP keep
-    their block scales either way)."""
+    their block scales either way).
+
+    decode_copies (None: DECODE_COPIES): + the 3 decode copy slots and the owner stage's constants (plan 4). False for
+    a layout that never decodes on these shards (the latency layout's prefill halves: 76 MB per MoE layer and rank,
+    3.19 GB over the 42 MoE layers); the decode paths then route over the 9 table slots."""
     if scales not in EXPERT_SCALES:
         raise ValueError(f"shard_ffn: expert scales {scales!r} not in {EXPERT_SCALES}")
     pc = scales == "channel"
@@ -250,7 +254,7 @@ def shard_ffn(ck, layer: int, rank: int, world: int, cfg=None, views: bool = Tru
     out["gate"] = ck.raw(p + "gate.weight").to(torch.bfloat16).contiguous()
     out["bias"] = ck.raw(p + "gate.e_score_correction_bias").float().contiguous()
     gu, gus, dn, dns = [], [], [], []
-    dec = PREFILL_COPY and DECODE_COPIES
+    dec = PREFILL_COPY and (DECODE_COPIES if decode_copies is None else decode_copies)
     slots = PL.prefill_experts(layer, rank) if PREFILL_COPY else PL.experts(layer, rank)
     if dec:  # plan 4: + the 3 decode copies after the prefill copy (`moe_placement.stack_experts`)
         slots = slots + PL.decode_copies(layer, rank)
