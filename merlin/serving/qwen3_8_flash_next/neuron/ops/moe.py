@@ -621,8 +621,8 @@ def routed_auto(x, topk_w, topk_ids, w_gu, w_down, expert_start=0):
     T <= E_L/6 (and <= 128): nki_tkg selective (cost ~ T*k expert loads, ~0.15 ms per token at tp 1);
     T <= 32: active (round 12: an NKI loop over only the active local experts); T <= 256: einsum_all (round 4: the
     all-expert work as two expert-layout einsums, faster than the moe_tkg all-expert kernel; see moe.md for both);
-    T <= 512: nki_tkg_all (cost ~ local weight bytes, nearly flat in T); larger: nki_cte_hybrid (round 2: active
-    blocks only instead of nki_cte's static worst-case block count; see moe.md).
+    larger: nki_cte_hybrid (round 2: active blocks only instead of nki_cte's static worst-case block count; since the
+    AgentX port also T in (256, 512], where it took 1.00 ms against nki_tkg_all's 2.88 ms at T = 512; see moe.md).
     Both decode costs scale with I_l, so the crossover depends on E_L only. Capacity-based impls (torch_onehot,
     nki_cte_cf2) are faster for some EP prefill shapes but can drop assignments, so they are not chosen here."""
     T = x.shape[0]
@@ -633,8 +633,6 @@ def routed_auto(x, topk_w, topk_ids, w_gu, w_down, expert_start=0):
         return routed_nki_tkg(x, topk_w, topk_ids, w_gu, w_down, expert_start)
     if T <= 256:
         return (routed_active if T <= 32 else routed_einsum_all)(x, topk_w, topk_ids, w_gu, w_down, expert_start)
-    if T <= 512:
-        return routed_nki_tkg_all(x, topk_w, topk_ids, w_gu, w_down, expert_start)
     return routed_nki_cte_hybrid(x, topk_w, topk_ids, w_gu, w_down, expert_start)
 
 

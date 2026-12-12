@@ -60,7 +60,7 @@ replicated, shared `sh_gate`/`sh_up` [H, I_s], `sh_down` [I_s, H], `sh_gate_w` [
 | routed_experts | `einsum_all` | every local expert on every token as two expert-layout einsums (round 4): gate-up over `w_gu` [E_L, H, 2I], SiLU*up scaled by the fp32 dense local affinities and rounded to BF16, one (e, i) contraction with `w_down` to [T, H] that also sums the experts; the affinities come from the scatter-free `_dense_affinities_select` for T >= 32 (round 6, value-identical) and from the `dense_affinities` scatter below | any T (static shapes); intermediate [E_L, T, 2I]; not bitwise equal to `nki_tkg_all`, nor (T >= 32, round 6) to round 4: within the BF16 operator tolerance |
 | routed_experts | `nki` | kernels only: `nki_tkg` for T <= 128, `nki_cte` above | |
 | routed_experts | `active` | only the rank's active local experts (some token's dense affinity != 0) in the NKI kernel `moe_active_nki.moe_active_tkg` (round 12): a hardware loop of ceil(n/2) trips on each of the two LNC programs, each trip one whole expert loaded as full contiguous rows by hardware-DGE runtime-offset DMAs; fp32 gate/up, h rounded once to BF16, fp32 down and expert sums | T <= 128 (raises above); raises without the kernel (CPU-only host); E_L a multiple of 2, H and I_l multiples of 128; within the BF16 operator tolerance, not bitwise equal to `einsum_all` |
-| routed_experts | `auto` | measured best exact impl: T=1 `torch_gather_w`; T <= E_L/6 `nki_tkg`; T <= 32 `active` (round 12; was `einsum_all`); T <= 256 `einsum_all` (round 4; was `nki_tkg_all`; round 6: scatter-free affinities for T >= 32); T <= 512 `nki_tkg_all`; else `nki_cte_hybrid` (round 2; was `nki_cte`) | engine default |
+| routed_experts | `auto` | measured best exact impl: T=1 `torch_gather_w`; T <= E_L/6 `nki_tkg`; T <= 32 `active` (round 12; was `einsum_all`); T <= 256 `einsum_all` (round 4; was `nki_tkg_all`; round 6: scatter-free affinities for T >= 32); else `nki_cte_hybrid` (round 2; was `nki_cte`; T in (256, 512] since the AgentX port, was `nki_tkg_all`) | engine default |
 | shared_expert | `torch` | 3 matmuls + sigmoid gate | any |
 | shared_expert | `nki` | nkilib core/mlp (`vllm_neuron.functional.mlp`, no norm) + sigmoid gate in torch | `_can_use_kernel` checked (raises, no silent fallback) |
 | moe_block | router/routed/shared impl triple, e.g. `torch_topk_first/auto/torch`; optional fp32 row mask `live` (round 10: the router's top-k weights x `live[:, None]`, idle rows 0) | one region | `live=None` is the retained path |
@@ -630,6 +630,28 @@ affinity 0 for every token) adds exactly 0.
   print('dispatch ok')"
   ```
 
+### AgentX port: `nki_cte_hybrid` for T in (256, 512], decode MoE on unique rows
+Two step-level changes measured at profile X (attention DP4 x TP8, EP32, `E_L` = 16) on the AgentX branch.
+
+- **`auto` takes `nki_cte_hybrid` for 256 < T <= 512** (was `nki_tkg_all`). The reached shape is a T = 128 prefill
+  chunk under split DP at TP 8: 4 groups x 128 sliced rows = 512 gathered rows (profiles B and X; profile A's
+  prefill rows are >= 1,024 and its decode rows <= 256, so it never reaches this range). The kernel table above has
+  `nki_tkg_all` at 2.88 ms and the hybrid at 1.00 ms for T = 512. Both are exact (every assignment computed, nothing
+  dropped, the same routing and fp32 affinities, idle groups' rows masked by `live`), but different kernels: moe_tkg
+  computes every local expert on every row, moe_cte only the active 256-row blocks, so the per-expert tiling and the
+  order of the across-expert accumulation differ. The output is within the BF16 operator tolerance, not bitwise
+  equal to `nki_tkg_all`.
+- **Decode MoE on unique rows** (`program.py` `DEDUP_ROWS`, `world_block(dedup=True)`): under split DP a decode
+  batch of N rows per group with N % tp != 0 is gathered "dup" (every rank's copy: world x N rows, each group's tp
+  copies bitwise equal). For N = 4 (decode B = 4 at TP 8) the MoE block runs on the TP-rank-0 copy of each group
+  (dp x N = 16 rows) and its partial is expanded back to the gathered layout, so the reduce-scatter returns each rank
+  its group's full sum as before. The layout transform itself is exact (a CPU world simulation with a fixed routed
+  impl is bitwise equal: `tests/test_moe_dedup.py`). On device `auto` then picks `active` on 16 rows instead of
+  `einsum_all` on 128 rows: the AgentX branch measured 1 bf16 ulp, within the BF16 operator tolerance, not bitwise.
+  N = 1 (32 rows, already `active`) and sliced batches (N % tp == 0, e.g. B = 8 at TP 8, every B at profile A) keep
+  the original call.
+
+
 ## Kernel limitations (exact errors)
 - **nkilib router_topk (k <= 8)**: `_nki_router_impl` (the public `vllm_neuron.functional.router` has
   `_can_use_kernel` hard-wired to `return False`, "TODO: Remove this after debugging compilation issue on TRN3")
@@ -900,7 +922,7 @@ Full grid (device_ms, real routing; latest row per key):
 ## Open issues
 - **moe_cte prefill is ~20-50x off the weight-streaming + compute bound** (5 GB/layer at ~600 GB/s = 8 ms at ep 1 vs 188 ms
   at T=2048). Candidates: a capacity-aware block count (needs an overflow fallback to stay exact), the
-  shard_on_I hybrid variant (round 2: `nki_cte_hybrid`, active blocks only, `auto` for T > 512), or a custom
+  shard_on_I hybrid variant (round 2: `nki_cte_hybrid`, active blocks only, `auto` for T > 256), or a custom
   blockwise kernel. With the current kernels the engine should prefill with high EP (ep 16: 18 ms per layer at
   T=2048).
 - **Top-10 router in NKI**: nkilib router_topk asserts K <= 8 (needs a second max8/match_replace round); the

@@ -172,6 +172,30 @@ def moe_live_rows(lay: Layout, busy: list[bool], T: int) -> torch.Tensor:
     return torch.tensor([1.0 if b else 0.0 for b in busy], dtype=torch.float32).repeat_interleave(rep)
 
 
+# Per-group row counts N whose duplicated world gather ("dup": N % tp != 0) runs a deduplicated world block: measured
+# at profile X decode B = 4 (128 gathered rows -> 16 unique rows, where routed_auto picks `active` over `einsum_all`).
+DEDUP_ROWS = (4,)
+
+
+def dedup_rows(lay: Layout, n: int) -> bool:
+    """A world block over n rows per group runs on each group's unique rows (static on shapes): split DP, n in
+    DEDUP_ROWS and not sliced, so `world_gather_rows` returned every rank's copy, [world * n] in world rank order."""
+    return lay.split and n in DEDUP_ROWS and not lay.sliced(n)
+
+
+def unique_rows(rows, n: int, lay: Layout):
+    """[world * n, H] gathered copies -> [dp * n, H], the TP-rank-0 copy of each group. TP groups are contiguous
+    ranks, so rows.view(dp, tp, n, H)[g, t] is TP rank t of group g; a group's tp copies are bitwise equal (its
+    replicated streams)."""
+    return rows.view(lay.dp, lay.tp, n, -1)[:, 0].reshape(lay.dp * n, -1)
+
+
+def expand_rows(y, n: int, lay: Layout):
+    """[dp * n, H] partial of the unique rows -> [world * n, H] in the gathered layout: every copy slot of group g
+    carries the group's partial, so `world_scatter_rows` returns each rank its group's full sum, as without dedup."""
+    return y.view(lay.dp, 1, n, -1).expand(lay.dp, lay.tp, n, y.shape[-1]).reshape(lay.world * n, -1)
+
+
 def world_scatter_rows(y, n: int, lay: Layout):
     """Partial sums over the world of world_gather_rows' rows -> this group's n rows (full sum)."""
     r = _reduce_scatter(y, "world")
@@ -268,10 +292,12 @@ class _Builder:
         self.st.append(Stage(name, kind, fn, tuple(reads), tuple(writes), layer, part, seg))
 
     # ---- MoE-style world collectives (replicate: all-reduce; split: gather / scatter)
-    def world_block(self, name, x_name, out_name, compute, kind, reads, layer, part, seg=0, x_slice=False):
+    def world_block(self, name, x_name, out_name, compute, kind, reads, layer, part, seg=0, x_slice=False,
+                    dedup=False):
         """compute(env, rows) -> partial [M, H]; result (summed over the world) -> env[out_name] [N, H].
         x_slice: x is already this rank's token slice (sequence parallel) -> plain world all-gather / reduce-scatter
-        and the result stays a slice."""
+        and the result stays a slice. dedup: when the gather duplicated the rows (N in DEDUP_ROWS, see
+        `dedup_rows`), compute runs on each group's unique rows and its partial is expanded back."""
         lay = self.lay
         if not lay.split:
             self.add(f"{name}", kind, lambda env: env.__setitem__(f"{name}.part", compute(env, env[x_name])),
@@ -288,8 +314,15 @@ class _Builder:
 
         self.add(f"{name}.ag", "all_gather", gather, [x_name, "tp_rank"] + self.spr, [f"{name}.rows"], layer, part,
                  seg)
-        self.add(f"{name}", kind, lambda env: env.__setitem__(f"{name}.part", compute(env, env[f"{name}.rows"])),
-                 [f"{name}.rows"] + reads, [f"{name}.part"], layer, part, seg)
+        def run(env):
+            rows, n = env[f"{name}.rows"], env[x_name].shape[0]
+            if dedup and not (x_slice and self.sp(env)) and dedup_rows(lay, n):
+                env[f"{name}.part"] = expand_rows(compute(env, unique_rows(rows, n, lay)), n, lay)
+            else:
+                env[f"{name}.part"] = compute(env, rows)
+
+        self.add(f"{name}", kind, run, [f"{name}.rows"] + reads + ([x_name] + self.spr if dedup else []),
+                 [f"{name}.part"], layer, part, seg)
 
         def scatter(env):
             if x_slice and self.sp(env):
@@ -570,7 +603,7 @@ class _Builder:
                 reads = [f"w.{L}.moe"]
 
             self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", reads, i, "mlp", seg,
-                             x_slice=self.rsag)
+                             x_slice=self.rsag, dedup=not self.pre)
         if self.fuse:  # deferred: fused into the next layer's attn mix, else flushed as a torch stage
             self.pending = (f"{L}.s_attn", f"{L}.my", f"{L}.minj", f"{L}.out", i, "mlp", seg)
             return f"{L}.out"
