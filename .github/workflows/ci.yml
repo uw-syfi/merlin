@@ -271,6 +271,7 @@ jobs:
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_moe_dedup.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_fp8_checkpoint.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_synth_checkpoint.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_region_release.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_protocol.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_profiles.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_frontend.py \

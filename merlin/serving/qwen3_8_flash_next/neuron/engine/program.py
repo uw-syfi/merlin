@@ -36,6 +36,7 @@ Regions with the same canonical signature (stage kinds + names with layer ids re
 from __future__ import annotations
 
 import re
+import time
 import types
 from dataclasses import dataclass, field
 
@@ -874,6 +875,55 @@ def group_regions(stages: list[Stage], granularity: str, final_outputs=("next_id
         sig = sig + (_canon(inputs, mp), _canon(outputs, mp))
         regions.append(Region(name, g, tuple(inputs), tuple(outputs), kinds=tuple(s.kind for s in g), sig=sig))
     return regions
+
+
+def release_schedule(regions: list[Region], final_outputs=("next_ids",)) -> list[tuple]:
+    """Per region k: the region outputs whose last reader is region k (final outputs excluded); run_region_list
+    drops them from the step's env once a wait covers region k."""
+    last: dict = {}
+    for k, r in enumerate(regions):
+        for n in r.inputs:
+            last[n] = k
+    produced = {n for r in regions for n in r.outputs}
+    out: list[list] = [[] for _ in regions]
+    for n, k in last.items():
+        if n in produced and n not in final_outputs:
+            out[k].append(n)
+    return [tuple(x) for x in out]
+
+
+def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, release=None, protect=(),
+                    hook=None) -> int:
+    """Launch `regions` in order, each on its inputs from `env`, adding its outputs to `env`. Every `sync_every`
+    regions: wait on the latest region output (NRT caps queued executions at 63 per core; a long prefill would
+    otherwise run far ahead), then, with `release` (release_schedule), drop from `env` every output whose last
+    reader is at or before the waited region. A core runs its executions in order, so those readers are done and
+    the dropped tensors' device memory is free again. Without it a step holds every region's outputs to its end:
+    under per-layer regions that is all 48 layers' activations (the HC streams alone are 40 MiB per layer at
+    T = 2048), which exhausted HBM in warm-up. Names in `protect` (caller inputs, weights, pools) are never
+    dropped. hook(k, region, ms): per-region callback with the region's host time. Returns the number of
+    collective regions."""
+    n_coll = 0
+    waitable = None  # (index, outputs) of the latest region with outputs
+    done = -1  # release[: done + 1] is applied
+    for k, r in enumerate(regions):
+        t = time.perf_counter()
+        outs = r.fn(*[env[n] for n in r.inputs])
+        env.update(zip(r.outputs, outs))
+        n_coll += r.has_collective
+        if r.outputs:
+            waitable = (k, outs)
+        if k % sync_every == sync_every - 1 and waitable is not None:
+            wait(waitable[1])
+            if release is not None:
+                for j in range(done + 1, waitable[0] + 1):
+                    for n in release[j]:
+                        if n not in protect:
+                            env.pop(n, None)
+                done = waitable[0]
+        if hook is not None:
+            hook(k, r, (time.perf_counter() - t) * 1e3)
+    return n_coll
 
 
 def _contig(t):

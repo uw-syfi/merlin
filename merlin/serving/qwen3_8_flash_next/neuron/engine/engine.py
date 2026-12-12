@@ -151,6 +151,7 @@ class Engine:
         self.mtp_hidden = "Lmtp.full" if rsag else "Lmtp.out"
         self._stages: dict = {}
         self._region_cache: dict = {}
+        self._release: dict = {}  # per region list: the outputs each region reads last (prog.release_schedule)
         self._templates: dict = {}
         slot_pools = {k: v for k, v in self.state.pools.items() if k.startswith(("gdn_", "ple_"))}
         self._slot_pools = slot_pools
@@ -161,7 +162,10 @@ class Engine:
         self._to_bank = rt.compile(slot_to_bank) if self._bank_pools else None
         self._from_bank = rt.compile(bank_to_slot) if self._bank_pools else None
         self._dbg = rt.compile(_debug_logits)
+        # wait on the latest output every this many regions (NRT's 63-execution queue cap), then drop the outputs
+        # no later region reads (prog.run_region_list); prefill waits more often: its activations are T rows
         self.sync_every = 24
+        self.prefill_sync_every = 8
         self.timing = None  # when a list, host dispatch time per region is appended
         self.forwards: list = []  # per-forward records of the current step (for the serving timeline)
         self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
@@ -199,12 +203,16 @@ class Engine:
             tmpl = self._templates.setdefault(ck, {})
             regs = prog.group_regions(self.stage_list(key), g, self.final_outputs(key))
             self._region_cache[ck] = [prog.compile_region(r, templates=tmpl) for r in regs]
+            self._release[ck] = prog.release_schedule(regs, self.final_outputs(key))
         return self._region_cache[ck]
 
     def set_granularity(self, granularity: str):
         self.ecfg.granularity = granularity
 
-    def run_regions(self, key, inputs: dict) -> dict:
+    def run_regions(self, key, inputs: dict, keep: bool = False) -> dict:
+        """One forward of `key` on `inputs`: the env of weights, pools, inputs, the final outputs and the outputs
+        still live at the end. Intermediate outputs are dropped once their last reader has run
+        (prog.run_region_list); keep: hold every region output (per-layer traces, debug dumps, calibration)."""
         if isinstance(key, str):  # slice API: "prefill" / "decode"
             key = (key, 1)
         if key[0] in ("prefill", "mtp_prefill") and "moe_live" not in inputs:
@@ -220,22 +228,19 @@ class Engine:
         self._keep = inputs  # host->device input copies stay referenced until the next step
         tl = self.timing
         t_all = time.perf_counter()
-        n_coll = 0
         regs = self.regions(key)
-        for k, r in enumerate(regs):
-            t = time.perf_counter() if tl is not None else 0.0
-            outs = r.fn(*[env[n] for n in r.inputs])
-            env.update(zip(r.outputs, outs))
-            n_coll += r.has_collective
+        release = None if keep or _DEBUG_DUMP else self._release[(self.ecfg.granularity, key)]
+        every = self.prefill_sync_every if key[0] in ("prefill", "mtp_prefill") else self.sync_every
+
+        def hook(k, r, ms):
             self.launches += 1
             if self.progress is not None:
                 self.progress(r.name)
-            if k % self.sync_every == self.sync_every - 1:
-                # NRT caps queued executions at 63 per core ("Execution Queue Full"): when the host runs far
-                # ahead (long prefill regions), block on this output before queueing more.
-                rt.wait(outs)
             if tl is not None:
-                tl.append((r.name, (time.perf_counter() - t) * 1e3))
+                tl.append((r.name, ms))
+
+        n_coll = prog.run_region_list(regs, env, every, rt.wait, release,
+                                      protect=self.static_env.keys() | inputs.keys(), hook=hook)
         self._fwd = dict(phase=key[0], L=key[1], n_regions=len(regs), n_coll_regions=n_coll,
                          launch_ms=(time.perf_counter() - t_all) * 1e3)
         return env
@@ -491,7 +496,8 @@ class Engine:
         # MoE row mask (host-built from items, identical on every rank): idle groups' rows get no routed experts
         live = self._h2d(prog.moe_live_rows(self.lay, [it is not None for it in items], T))
         samp = sampling[self.own] if sampling is not None and own is not None else None
-        env = self.run_regions(("prefill", 1), self._prefill_inputs(own, T, C, samp=samp) | {"moe_live": live})
+        env = self.run_regions(("prefill", 1), self._prefill_inputs(own, T, C, samp=samp) | {"moe_live": live},
+                               keep=trace)
         nxt = [v[0] if it is not None else None
                for v, it in zip(self._group_ids(self._finish(env, "next_ids", T=T, C=C, B=1, rows=T)), items)]
         drafts = None
@@ -562,7 +568,7 @@ class Engine:
                 assert len(r.drafts) == k, (r.rid, r.drafts, k)
         rows = [(r, [r.next_tok] + list(r.drafts)) for r in batches[self.own]]
         samp = sampling[self.own] if sampling is not None else None
-        env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C, samp=samp))
+        env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C, samp=samp), keep=trace)
         ids = self._group_ids(self._finish(env, "next_ids", B=B, rows=B * L, C=C))
         out, acc = [], []
         for g, reqs in enumerate(batches):
