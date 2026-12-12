@@ -1,0 +1,17 @@
+{
+ "suite": "agentx",
+ "profile": "AGENTX_C32",
+ "allowed_chips": [
+  2,
+  4,
+  8,
+  16
+ ],
+ "measurement": {
+  "concurrency": 32,
+  "headline": "agentx_c32_tput_per_chip",
+  "headline_source": "tput_per_chip",
+  "headline_unit": "tok/s/chip",
+  "note": "SemiAnalysis's qwen3.8next AgentX settings, like for like (contract.py AGENTX_MEASUREMENT): agentx-harness 1.0.14, scenario agentx at its defaults, the 256k-capped corpus semianalysis_cc_traces_weka_062126_256k (all 393 traces), 3600 s window, 30 s grace, seed 42; no --unsafe-override. The run must come back submission_valid with zero request errors and zero context overflows (and with MTP, the measured AL within 2% of the fixed one), else the headline is 0. Metrics use InferenceX's definitions, recomputed from profile_export.jsonl. tput_per_chip = InferenceX total_tput_tps (input + output tokens over the profiled requests' span) divided by the audited chip count: the chips the service's engine ranks actually occupy (2, 4, 8 or 16; the FP8 checkpoint is 185.5 GB, 134.2 GB without its lookup-only 51.3 GB PLE n-gram table, which may live in host memory), as SemiAnalysis divides by the GPUs a config uses."
+ }
+}
