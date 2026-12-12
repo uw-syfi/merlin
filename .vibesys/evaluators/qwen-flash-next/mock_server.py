@@ -3,7 +3,7 @@ measurement, never a reference). It needs `transformers` and the model's tokeniz
 
 It speaks the whole HTTP surface of CONTRACT-agentx.md (/health, /config, /state, /v1/models, /generate, streaming
 /v1/chat/completions with usage and cached_tokens), writes the constructor-audit rows of a 2 x 32-rank layout to
-QWEN_CONSTRUCTOR_AUDIT, and "generates" with a stand-in model: the CPU oracle's tokens on an oracle prompt (teacher
+QWEN_CONSTRUCTOR_AUDIT (or of one replica on NEURON_RT_VISIBLE_CORES), and "generates" with a stand-in model: the CPU oracle's tokens on an oracle prompt (teacher
 forcing included), the last pass key in the prompt on any other prompt, filler after that; requests without
 temperature are sampled (the oracle's second choice first). A prefix cache over every prompt it has seen reports
 cached_tokens in 64-token blocks.
@@ -16,6 +16,10 @@ cached_tokens in 64-token blocks.
   cached-overreport  reports every prompt token after the first request as cached
   overflow-500     answers a context overflow with HTTP 500
   window           sees only the last 4,096 prompt tokens
+  wrong-cores      constructs one engine rank on a core outside its NEURON_RT_VISIBLE_CORES range
+
+With NEURON_RT_VISIBLE_CORES=a-b (a deployment replica) it audits one replica of b - a + 1 ranks on exactly those cores
+and declares their chips in /config.
 """
 from __future__ import annotations
 
@@ -146,21 +150,37 @@ class Mock:
 
     def config(self):
         a = self.args
+        cores, world = layout()
+        replicas = len(cores) // world
         return dict(profile=a.profile, model=MODEL, layers=48, max_context=MAX_CONTEXT, kv_dtype="bf16",
                     prefix_cache=True, bench_concurrency=a.concurrency, weight_dtype="fp8-checkpoint",
-                    activation_dtype="bf16", chips=16, cores=64, replicas=2, tp=8, dp=4, ep=32,
+                    activation_dtype="bf16", chips=len(cores) // 4, cores=len(cores), replicas=replicas,
+                    tp=8, dp=world // 8 if world >= 8 else 1, ep=world,
                     prefill_buckets=[512, 2048], decode_buckets=[1, 2, 4, 8, 16, 32],
-                    context_buckets=[8192, 65536, 262144], max_num_seqs=32, mtp_draft_tokens=0)
+                    context_buckets=[8192, 65536, 262144], max_num_seqs=max(a.concurrency, 1), mtp_draft_tokens=0)
 
 
-def write_audit(path):
+def layout():
+    """The cores this mock 'runs' on: NEURON_RT_VISIBLE_CORES as a range a-b (a deployment replica: one replica of
+    world = its cores, rank r on core a + r), else the whole node as 2 x 32 ranks."""
+    v = os.environ.get("NEURON_RT_VISIBLE_CORES", "")
+    if "-" in v:
+        a, b = (int(x) for x in v.split("-"))
+        return list(range(a, b + 1)), b - a + 1
+    return list(range(64)), 32
+
+
+def write_audit(path, bug=""):
     if not path:
         return
+    cores, world = layout()
+    if bug == "wrong-cores":            # one rank lands outside the replica's own chips
+        cores = cores[:-1] + [(cores[-1] + 4) % 64]
     with open(path, "a") as f:
-        for core in range(64):
-            f.write(json.dumps(dict(type="constructed", rank=core % 32, world=32, visible_cores=str(core),
-                                    config=dict(layers=list(range(48)), world=32, model_dir="/model"),
-                                    weight_bytes=4 * 10**9, pool_bytes=10**10, pid=os.getpid())) + "\n")
+        for i, core in enumerate(cores):
+            f.write(json.dumps(dict(type="constructed", rank=i % world, world=world, visible_cores=str(core),
+                                    config=dict(layers=list(range(48)), world=world, model_dir="/model"),
+                                    weight_bytes=128 * 10**9 // world, pool_bytes=10**10, pid=os.getpid())) + "\n")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -318,8 +338,9 @@ def main():
     args = ap.parse_args()
     random.seed(0)
     mock = Mock(args)
-    write_audit(os.environ.get("QWEN_CONSTRUCTOR_AUDIT"))
+    write_audit(os.environ.get("QWEN_CONSTRUCTOR_AUDIT"), args.bug)
     Handler.mock = mock
+    ThreadingHTTPServer.request_queue_size = 256      # listen backlog: C16+ clients connect at once
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
     import signal

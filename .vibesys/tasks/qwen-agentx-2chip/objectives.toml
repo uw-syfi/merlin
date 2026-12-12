@@ -1,0 +1,19 @@
+# Headline objective of qwen-agentx-2chip (benchmark output field name). One sample = 8 fresh 2-chip replicas launched
+# side by side on the whole node, the harness's warm-up and a 900 s AgentX profiling window per replica at C = 16 (all
+# eight clients at once, seed 42), on the 256k-capped corpus; the headline is the replicas' summed total tok/s over
+# 16 chips. About 45-90 min with startup and warm-up (`run.py measure --full`, 3600 s, is not this objective's sample).
+#
+# How per-replica variation enters the noise: every replica replays the same seeded workload, so the eight replicas
+# are eight simultaneous repeats of one 2-chip measurement and the headline is their mean (x 8 / 16). Their spread
+# (replica_spread_rel, reported every sample) is timing noise of one replica over a 900 s window; the part that is
+# independent across replicas shrinks by sqrt(8) in the headline (a 6-8% per-replica spread -> 2-3%), the part they
+# share (host CPU / memory contention among the eight replicas and clients, warm-up) does not. The seeded workload
+# itself is the same in every sample, so it adds no sample-to-sample noise.
+samples = 1
+
+[[objective]]
+name = "agentx_2chip_tput_per_chip"
+direction = "max"
+unit = "tok/s/chip"
+relative_noise = 0.04   # PROVISIONAL: set it from >= 3 base samples, max(their CV, mean replica_spread_rel / sqrt(8))
+min_gain = 0.02         # merlin's retain margin (+2%)

@@ -16,6 +16,11 @@ concurrency and the scoring rule. Two scoring rules are expressible without code
                           "headline_unit": "tok/s/chip"}}
   ("min_p90_intvty" also combines with a fixed "concurrency").
 
+A deployment task ("deployment": {"replicas": 8, "chips_per_replica": 2, "host_private_gb_per_replica": 150}) checks
+one replica on the job's allocated cores and measures `replicas` independent replicas side by side, one harness client
+each; its headline deployment_tput_per_chip = the replicas' summed total_tput_tps / (replicas x chips_per_replica).
+"benchmark_duration_s" (900..3600) shortens the window; `measure --full` restores SemiAnalysis's 3600 s.
+
 The returned dict has the shape of the GLM-5.3-Flash evaluator's contract (`model`, `service`, `measurement`, `mtp`).
 """
 from __future__ import annotations
@@ -94,10 +99,19 @@ AGENTX_MEASUREMENT = {
                  "these definitions)",
     "usd_per_chip_hour": 0.58,                    # Trn2 cost basis of merlin's charts
 }
-MEASUREMENT_KEYS = {"concurrency", "allowed_concurrency", "min_p90_intvty", "headline", "headline_source",
-                    "headline_unit", "note"}
-HEADLINE_SOURCES = {"tput_per_chip": "tok/s/chip", "p90_intvty": "tok/s/user"}
+MEASUREMENT_KEYS = {"concurrency", "allowed_concurrency", "min_p90_intvty", "benchmark_duration_s", "headline",
+                    "headline_source", "headline_unit", "note"}
+HEADLINE_SOURCES = {"tput_per_chip": "tok/s/chip", "p90_intvty": "tok/s/user",
+                    "deployment_tput_per_chip": "tok/s/chip"}
 MAX_CHIPS = 16              # one trn2.48xlarge
+CORES_PER_CHIP = 4
+MIN_SCENARIO_DURATION_S = 900   # the agentx scenario's min_benchmark_duration_seconds (valid without an override)
+
+# Probe sizes (checks_agentx). The defaults are the 16-chip tasks'; a deployment task scales capacity and isolation to
+# what one replica must hold at its concurrency (task.json "probes", reasons in its note and OBJECTIVE.md).
+PROBES = {"capacity": {"prompts": 24, "length": 120000, "waves": 1, "workers": 16, "revisit": 4},
+          "isolation": {"conversations": 8, "shared_tokens": 32000}}
+DEPLOYMENT_KEYS = {"replicas", "chips_per_replica", "host_private_gb_per_replica", "note"}
 
 
 def require(ok, message):
@@ -108,7 +122,7 @@ def require(ok, message):
 def load(task_dir: Path) -> dict:
     task_dir = Path(task_dir)
     t = json.loads((task_dir / "task.json").read_text())
-    require(set(t) <= {"suite", "profile", "allowed_chips", "measurement", "note"},
+    require(set(t) <= {"suite", "profile", "allowed_chips", "measurement", "deployment", "probes", "note"},
             f"task.json: unknown keys {sorted(set(t))}")
     require(t.get("suite") == "agentx", f"task.json: suite must be 'agentx', got {t.get('suite')!r}")
     profile = t.get("profile")
@@ -133,6 +147,33 @@ def load(task_dir: Path) -> dict:
     require(m["headline_source"] in HEADLINE_SOURCES and HEADLINE_SOURCES[m["headline_source"]] == m["headline_unit"],
             f"task.json: headline_source/unit must be one of {HEADLINE_SOURCES}, got {m['headline_source']!r} "
             f"{m['headline_unit']!r}")
+    dur = m.get("benchmark_duration_s", AGENTX_MEASUREMENT["benchmark_duration_s"])
+    require(type(dur) is int and MIN_SCENARIO_DURATION_S <= dur <= AGENTX_MEASUREMENT["benchmark_duration_s"],
+            f"task.json: benchmark_duration_s must be an int in {MIN_SCENARIO_DURATION_S}.."
+            f"{AGENTX_MEASUREMENT['benchmark_duration_s']}, got {dur!r}")
+    dep = t.get("deployment")
+    if dep is not None:
+        require(isinstance(dep, dict) and set(dep) <= DEPLOYMENT_KEYS, f"task.json: deployment keys {DEPLOYMENT_KEYS}")
+        n, cpr, gb = dep.get("replicas"), dep.get("chips_per_replica"), dep.get("host_private_gb_per_replica")
+        require(type(n) is int and type(cpr) is int and n >= 1 and cpr >= 1 and n * cpr <= MAX_CHIPS,
+                f"task.json: deployment replicas x chips_per_replica must fit {MAX_CHIPS} chips, got {n} x {cpr}")
+        require(type(gb) in (int, float) and gb > 0, f"task.json: host_private_gb_per_replica must be > 0, got {gb!r}")
+        require(chips == [cpr], f"task.json: a deployment task's allowed_chips must be [chips_per_replica], got {chips}")
+        require(m["headline_source"] in ("deployment_tput_per_chip", "p90_intvty"),
+                "task.json: a deployment task scores deployment_tput_per_chip or p90_intvty")
+        dep = dict(dep, host_private_bytes_per_replica=int(gb * 1e9), chips=n * cpr)
+    else:
+        require(m["headline_source"] != "deployment_tput_per_chip", "deployment_tput_per_chip needs a deployment")
+    probes = copy.deepcopy(PROBES)
+    for group, values in (t.get("probes") or {}).items():
+        if group == "note":
+            require(isinstance(values, str), "task.json: probes.note must be a string")
+            continue
+        require(group in PROBES and isinstance(values, dict) and set(values) <= set(PROBES[group])
+                and all(type(v) is int and v >= 1 for v in values.values()),
+                f"task.json: probes.{group} must set positive ints among {sorted(PROBES.get(group, {}))}")
+        probes[group].update(values)
+    require(probes["capacity"]["revisit"] <= probes["capacity"]["prompts"], "task.json: capacity revisit > prompts")
     expected = dict(profile=profile, model=MODEL["id"], layers=MODEL["layers"], max_context=MODEL["max_context"],
                     kv_dtype="bf16", prefix_cache=True)
     allowed = dict(weight_dtype=list(WEIGHT_DTYPES), activation_dtype=list(ACTIVATION_DTYPES))
@@ -143,5 +184,6 @@ def load(task_dir: Path) -> dict:
     service = dict(profile=profile, readiness_timeout_seconds=14400, expected_config=expected, allowed_values=allowed,
                    required_config_keys=list(CONFIG_KEYS), allowed_chips=sorted(chips))
     measurement = dict(copy.deepcopy(AGENTX_MEASUREMENT), **m)
+    measurement["full_benchmark_duration_s"] = AGENTX_MEASUREMENT["benchmark_duration_s"]   # `measure --full`
     return dict(task=task_dir.name, suite="agentx", model=copy.deepcopy(MODEL), mtp=copy.deepcopy(MTP),
-                service=service, measurement=measurement)
+                service=service, measurement=measurement, deployment=dep, probes=probes)

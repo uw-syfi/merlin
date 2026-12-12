@@ -1,0 +1,36 @@
+{
+ "suite": "agentx",
+ "profile": "AGENTX_2CHIP",
+ "allowed_chips": [
+  2
+ ],
+ "deployment": {
+  "replicas": 8,
+  "chips_per_replica": 2,
+  "host_private_gb_per_replica": 150,
+  "note": "One serving replica = 2 Trainium2 chips = 8 LNC2 logical cores; the measure runs 8 independent replicas side by side on the whole node (replica i on NEURON_RT_VISIBLE_CORES 8i..8i+7), each audited on exactly its own 2 chips and each driven by its own AgentX client. Before launch the host must have MemAvailable >= replicas x host_private_gb_per_replica (a 2 TB trn2.48xlarge: 8 x 150 GB = 1.2 TB); each replica's peak private host memory (anonymous + shmem PSS of its process tree) is recorded and must stay within the budget. The 51.3 GB PLE n-gram table may be host-resident only as a read-only shared mapping of the mounted checkpoint (one page-cache copy for all replicas and concurrent checks), never as per-replica private copies."
+ },
+ "probes": {
+  "capacity": {
+   "prompts": 16,
+   "length": 89000,
+   "waves": 2,
+   "workers": 16,
+   "revisit": 4
+  },
+  "isolation": {
+   "conversations": 16,
+   "shared_tokens": 89000
+  },
+  "note": "Sized to what ONE 2-chip replica must hold at C16 (OBJECTIVE.md, 'Probe sizes'). KV per token (BF16): 12 full-attention layers x 2 KV heads x 256 dims x (K+V) x 2 B = 24,576 B (+2,048 B for the MTP layer's attention, +768 B for the indexer cache: ~27.4 KB). HBM: 2 x 96 GB = 192 GB; FP8 weights without the n-gram table 134.2 GB, so ~58 GB before runtime buffers, ~2.1-2.4 M tokens of KV. C16 at the corpus's typical context (per-request input median 88.8k, mean 101k tokens): 16 x 89k = 1.42 M tokens = ~35 GB (~39 GB with MTP and indexer). Capacity: wave 1 = 16 distinct ~89k prompts sent 16 at a time (the C16 working set, all at once), wave 2 = 16 more, so the distinct set is 2.85 M tokens (~70 GB at 24.6 KB/token) > the ~58 GB left, then the 4 least recently used of wave 1 again: same output as cold after eviction and reload or recompute. Isolation: 16 concurrent conversations on one shared ~89k-token primed prefix. The 16-chip tasks' capacity probe (24 x 120k = 2.88 M tokens, 16 at once = 1.92 M tokens = ~47 GB live) does not fit one 2-chip replica's working set at C16."
+ },
+ "measurement": {
+  "concurrency": 16,
+  "benchmark_duration_s": 900,
+  "headline": "agentx_2chip_tput_per_chip",
+  "headline_source": "deployment_tput_per_chip",
+  "headline_unit": "tok/s/chip",
+  "note": "SemiAnalysis's qwen3.8next AgentX settings (contract.py AGENTX_MEASUREMENT: agentx-harness 1.0.14, scenario agentx at its defaults, the 256k-capped corpus with all 393 traces, 30 s grace, seed 42; no --unsafe-override) with a 900 s profiling window, the scenario's own minimum (valid without an override; the operator's 15-20 minute rule). `run.py measure --full` restores SemiAnalysis's exact 3600 s for a final confirmation, on the operator's go-ahead only. Every replica's client runs at concurrency 16 with seed 42 against its own replica, all at once. agentx_2chip_tput_per_chip = the sum over the 8 replicas of InferenceX total_tput_tps (input + output tokens over each replica's profiled span) divided by 16 chips. Every replica must come back submission_valid with zero request errors and zero context overflows (and with MTP, its AL within 2% of the fixed one), else the headline is 0. Per replica: tok/s/chip, P90 and median interactivity, request count, errors; plus their spread (replica_spread_rel = population stdev / mean of the replicas' tok/s/chip). concurrency is a parameter: 12 instead of 16 is this one value."
+ },
+ "note": "Qwen3.8-Flash-Next-FP8 served as 8 independent 2-chip replicas on one trn2.48xlarge (16 chips), C16 per replica; the evaluator's check runs ONE replica on a job's 8 allocated cores (--gpus 8), so up to eight checks can run on the node at once."
+}

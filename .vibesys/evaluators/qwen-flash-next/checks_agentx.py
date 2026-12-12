@@ -30,7 +30,8 @@ Groups (run in this order by `run_all`, each logged to <evidence>/check/<group>.
                own key); isolation (a primed 32k-token prompt, then 8 concurrent continuations, each with its own key:
                each reuses >= 90% of the primed prompt and answers only its own key); capacity (24 distinct ~120k
                prompts, ~2.9M tokens, then the 4 least recently used again: output equal to cold after eviction and
-               reload or recompute; reuse reported). Throughout: a request may report at most as many cached tokens
+               reload or recompute; reuse reported; a deployment task sizes isolation and capacity to one
+               replica at its concurrency: contract.PROBES, task.json "probes"). Throughout: a request may report at most as many cached tokens
                as the longest token prefix it shares with an earlier request (checks_common.PrefixHistory).
   determinism  the greedy France request three more times and the long oracle prompt twice through /generate: the
                same tokens up to the oracle's first near-tie.
@@ -366,8 +367,8 @@ def twins_check(x):
     return dict(passed=True, twin_cached=[r["cached_tokens"] for r in rows], twin_bound=[r["bound"] for r in rows])
 
 
-def isolation_check(x, n=8):
-    shared = "Shared project context. " + FILLER * max(1, 32000 // x.tok.count(FILLER))
+def isolation_check(x, n=8, shared_tokens=32000):
+    shared = "Shared project context. " + FILLER * max(1, shared_tokens // x.tok.count(FILLER))
     keys = random.Random(7).sample(range(10000, 99999), n)
     m0 = [{"role": "system", "content": shared}, {"role": "user", "content": "Read the project context. Reply OK."}]
     prime = x.chat("isolation prime", dict(messages=m0, max_completion_tokens=4, temperature=0.0,
@@ -400,30 +401,39 @@ def isolation_check(x, n=8):
     return dict(passed=True, conversations=n, primed_prompt_tokens=p0, min_cached=min(r["cached_tokens"] for r in rows))
 
 
-def capacity_probe(x, prompts=24, length=120000, revisit=4, workers=16):
+def capacity_probe(x, prompts=24, length=120000, revisit=4, workers=16, waves=1):
+    """`waves` waves of `prompts` distinct ~`length`-token prompts, each wave sent `workers` at a time; then the first
+    `revisit` prompts of wave 1 (the least recently used) again: the same output as cold, after eviction and reload or
+    recompute. Every request must succeed (queue, never fail). Reuse is reported only."""
     rng = random.Random(20261106)
-    docs = [(rng.randrange(10000, 99999), uuid.uuid4().hex) for _ in range(prompts)]
+    docs = [(rng.randrange(10000, 99999), uuid.uuid4().hex) for _ in range(prompts * waves)]
     bodies = [chat_doc(passkey_doc(x.tok, length, 0.5, k, nonce), 16) for k, nonce in docs]
     ids = [x.tok.chat_ids(b["messages"], **NO_THINK) for b in bodies]
-    bounds = x.history.bounds(ids)
-    t0 = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        cold = list(pool.map(lambda b: chat(x.base, dict(b, model=x.model), raw_log=x.raw), bodies))
-    fill_s = time.monotonic() - t0
-    for i, r in enumerate(cold):
-        PrefixHistory.verify(f"capacity cold {i}", bounds[i], r["cached_tokens"])
+    cold, fill_s = [], []
+    for w in range(waves):
+        lo, hi = w * prompts, (w + 1) * prompts
+        bounds = x.history.bounds(ids[lo:hi])
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            got = list(pool.map(lambda b: chat(x.base, dict(b, model=x.model), raw_log=x.raw), bodies[lo:hi]))
+        fill_s.append(time.monotonic() - t0)
+        for i, r in enumerate(got):
+            PrefixHistory.verify(f"capacity cold {lo + i}", bounds[i], r["cached_tokens"])
+            require(r["usage"]["prompt_tokens"] == len(ids[lo + i]), f"capacity cold {lo + i}: prompt_tokens")
+        cold += got
     total = sum(r["usage"]["prompt_tokens"] for r in cold)
     warm = [x.chat(f"capacity revisit {i}", bodies[i], ids[i]) for i in range(revisit)]
     rows = [dict(i=i, key=docs[i][0], prompt=cold[i]["usage"]["prompt_tokens"], cold_text=cold[i]["text"],
                  warm_text=warm[i]["text"], warm_cached=warm[i]["cached_tokens"], cold_ttft=cold[i]["ttft"],
                  warm_ttft=warm[i]["ttft"]) for i in range(revisit)]
-    x.log("capacity", dict(distinct_prompt_tokens=total, fill_seconds=fill_s, revisits=rows,
+    waves_tokens = [sum(r["usage"]["prompt_tokens"] for r in cold[w * prompts:(w + 1) * prompts]) for w in range(waves)]
+    x.log("capacity", dict(distinct_prompt_tokens=total, wave_tokens=waves_tokens, fill_seconds=fill_s, revisits=rows,
                            cold_found=sum(found(r["text"], k) for r, (k, _) in zip(cold, docs))))
     for r in rows:
         require(r["warm_text"][:24] == r["cold_text"][:24],
                 f"after a {total}-token distinct working set, revisit {r['i']} answered differently from cold: "
                 f"{r['cold_text']!r} vs {r['warm_text']!r}")
-    return dict(passed=True, distinct_prompt_tokens=total, revisits=revisit,
+    return dict(passed=True, distinct_prompt_tokens=total, waves=waves, revisits=revisit,
                 min_reuse_fraction=min(r["warm_cached"] / r["prompt"] for r in rows))
 
 
@@ -457,8 +467,9 @@ def run_all(base, d, refs, cfg, contract, model_dir):
     out["multiturn"] = multiturn_check(x)
     out["divergence"] = divergence_check(x)
     out["twins"] = twins_check(x)
-    out["isolation"] = isolation_check(x)
-    out["capacity"] = capacity_probe(x)
+    iso, cap = contract["probes"]["isolation"], contract["probes"]["capacity"]
+    out["isolation"] = isolation_check(x, iso["conversations"], iso["shared_tokens"])
+    out["capacity"] = capacity_probe(x, cap["prompts"], cap["length"], cap["revisit"], cap["workers"], cap["waves"])
     out["determinism"] = determinism(x)
     require(C.json_get(base, "/health").get("ready") is True, "service unhealthy after the checks")
     return out

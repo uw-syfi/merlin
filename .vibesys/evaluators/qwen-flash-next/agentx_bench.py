@@ -1,12 +1,14 @@
 """The AgentX benchmark run of the Qwen3.8-Flash-Next AgentX tasks: the real SemiAnalysis harness, offline, scored with
 InferenceX's own result definitions.
 
+A deployment task runs one client per replica, all at once, each with these flags against its own replica.
+
 One run = `agentx profile` (agentx-harness 1.0.14, baked into the task image with its corpus) against the service the
 evaluator launched, with the argv InferenceX builds for its qwen3.8next AgentX runs (inferencex-e2e
 infx/bench/agentic/replay.py: replay_argv) plus the scenario defaults written out:
 
     agentx profile --url <service> --model Qwen/Qwen3.8-Flash-Next-FP8 --tokenizer /model --concurrency C
-        --benchmark-duration 3600 --tokenizer-trust-remote-code --output-artifact-dir <evidence>/agentx
+        --benchmark-duration 3600 (task.json benchmark_duration_s) --tokenizer-trust-remote-code --output-artifact-dir <evidence>/agentx
         --public-dataset semianalysis_cc_traces_weka_062126_256k
         --random-seed 42 --num-dataset-entries 393 --benchmark-grace-period 30 --ui-type simple
 
@@ -106,14 +108,19 @@ def harness_env(mmap_dir=None):
     return env
 
 
-def run(base, m, model, tokenizer, d, timeout, chips):
-    """Run the harness once; returns the parsed metrics (raises if the harness fails to produce its exports)."""
+def run(base, m, model, tokenizer, d, timeout, chips, argv=None, corpus_check=None):
+    """Run the harness once; returns the parsed metrics (raises if the harness fails to produce its exports). `argv`
+    and `corpus_check` replace command() and verify_corpus() for the static stage's CPU mock deployment only
+    (selftest: mock_agentx.py, a stand-in that writes exports in the harness's format); check and measure never pass
+    them."""
     import shutil
     import tempfile
+    argv = argv or command
+    corpus_check = corpus_check or verify_corpus
     out_dir = Path(d) / "agentx"
-    corpus = verify_corpus(m)
+    corpus = corpus_check(m)
     mmap_dir = Path(tempfile.mkdtemp(prefix="agentx-mmap-"))
-    cmd = command(base, m, model, tokenizer, out_dir)
+    cmd = argv(base, m, model, tokenizer, out_dir)
     write(Path(d) / "client_launch.json", dict(command=cmd, started_unix=time.time(), hf_home=HF_HOME,
                                                mmap_cache=str(mmap_dir), corpus=corpus))
     t0 = time.time()
@@ -128,7 +135,7 @@ def run(base, m, model, tokenizer, d, timeout, chips):
     require(export.is_file() and records.is_file(),
             f"agentx harness exited {rc} without {export.name} / {records.name}; see {Path(d) / 'client.log'}")
     metrics = parse(json.loads(export.read_text()), records.read_text().splitlines(), m, chips)
-    verify_corpus(m)                                   # unchanged during the run, nothing new in the cache
+    corpus_check(m)                                    # unchanged during the run, nothing new in the cache
     metrics["harness_exit_code"] = rc
     metrics["client_wall_s"] = round(time.time() - t0, 1)
     if rc != 0:

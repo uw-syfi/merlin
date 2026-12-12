@@ -1,4 +1,5 @@
-"""Infrastructure gate (campaign evaluator v7): wait until NeuronCores are released before using them.
+"""Infrastructure gate (campaign evaluator v7): wait until NeuronCores are released before using them. (The GLM
+evaluator's device_gate.py; the Qwen copy can restrict the gate to the job's allocated chips.)
 
 Why (rounds 4 and 6, run round6-opus55-20261028-03): VibeSys cancels an implementer's advisory evaluation when the
 implementer turn reaches its fixed 2 h bound. The killed evaluator releases the shared flock at once, but the
@@ -28,9 +29,16 @@ INTERVAL_S = 5.0
 TIMEOUT_S = 900.0
 
 
-def busy_cores(pattern=PATTERN, idle_bytes=IDLE_BYTES):
-    """(cores_seen, busy core files, max bytes); a value that cannot be read counts as busy."""
-    files = sorted(glob.glob(pattern))
+def _device(f):
+    import re
+    m = re.search(r"/neuron(\d+)/neuron_core\d+/", f)
+    return int(m.group(1)) if m else -1
+
+
+def busy_cores(pattern=PATTERN, idle_bytes=IDLE_BYTES, devices=None):
+    """(cores_seen, busy core files, max bytes); a value that cannot be read counts as busy. `devices` restricts the
+    gate to those chips (the job's allocation; other jobs may hold the rest of the node)."""
+    files = sorted(f for f in glob.glob(pattern) if devices is None or _device(f) in devices)
     busy, peak = [], 0
     for f in files:
         try:
@@ -62,12 +70,13 @@ def busy_devices(pattern=PATTERN, idle_bytes=IDLE_BYTES):
 
 
 def wait_released(record, *, pattern=PATTERN, idle_bytes=IDLE_BYTES, consecutive=CONSECUTIVE,
-                  interval_s=INTERVAL_S, timeout_s=TIMEOUT_S, sleep=time.sleep, clock=time.monotonic):
-    """Wait for idle cores, write `record` (JSON), and return the summary dict. Never raises on busy cores."""
+                  interval_s=INTERVAL_S, timeout_s=TIMEOUT_S, sleep=time.sleep, clock=time.monotonic, devices=None):
+    """Wait for idle cores (of `devices`, default all), write `record` (JSON), and return the summary dict. Never
+    raises on busy cores."""
     t0 = clock()
     streak, samples = 0, []
     while True:
-        seen, busy, peak = busy_cores(pattern, idle_bytes)
+        seen, busy, peak = busy_cores(pattern, idle_bytes, devices)
         samples.append(dict(t_s=round(clock() - t0, 2), cores_seen=seen, busy=len(busy), max_bytes=peak))
         if seen == 0:
             outcome = "counters_unavailable"
@@ -80,7 +89,8 @@ def wait_released(record, *, pattern=PATTERN, idle_bytes=IDLE_BYTES, consecutive
             outcome = "timeout_still_busy"
             break
         sleep(interval_s)
-    summary = dict(gate="device_release_v7", outcome=outcome, waited_s=round(clock() - t0, 2),
+    summary = dict(gate="device_release_v7", devices=None if devices is None else sorted(devices), outcome=outcome,
+                   waited_s=round(clock() - t0, 2),
                    checks=len(samples), idle_bytes=idle_bytes, consecutive=consecutive,
                    busy_at_first_check=samples[0]["busy"], samples=samples[-40:])
     Path(record).write_text(json.dumps(summary, indent=2) + "\n")

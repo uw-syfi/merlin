@@ -1,8 +1,9 @@
-# Qwen3.8-Flash-Next AgentX serving contract (merlin; evaluator qfn-agentx1; tasks qwen-agentx-c32 and qwen-agentx-c1)
+# Qwen3.8-Flash-Next AgentX serving contract (merlin; evaluator qfn-agentx2; tasks qwen-agentx-c32, qwen-agentx-c1, qwen-agentx-2chip)
 
-Both tasks are run by the shared evaluator in `.vibesys/evaluators/qwen-flash-next/` (pinned into each task by its
+All three tasks are run by the shared evaluator in `.vibesys/evaluators/qwen-flash-next/` (pinned into each task by its
 `evaluator.lock`); a task's `task.json` names the service profile under test, its concurrency, the chip counts it
-allows and its headline. The evaluator, this contract, the task directories (`.vibesys/**`) and the oracle records are
+allows and its headline (and, for qwen-agentx-2chip, the replica deployment and the probe sizes: "Deployment tasks"
+below). The evaluator, this contract, the task directories (`.vibesys/**`) and the oracle records are
 task inputs: never change them.
 
 Model: `Qwen/Qwen3.8-Flash-Next-FP8` (revision `7fb48d708ca6cd8eeed8f4db0433be18af96984f`, the official FP8
@@ -10,7 +11,7 @@ checkpoint, the one InferenceX serves for its FP8 qwen3.8next points), all 48 la
 mounted read-only at `/model`; the evaluator checks its config, tokenizer, chat template, generation config, shard
 index and shard sizes against `reference/model_pins.json` before every stage. Hardware budget: one trn2.48xlarge,
 16 Trainium2 devices = 64 LNC2 logical cores (4 per chip), plus the host's CPU and DRAM. The service may run on any
-chip count in the task's `allowed_chips` (both tasks: 2, 4, 8 or 16); throughput per chip always divides by the chips
+chip count in the task's `allowed_chips` (qwen-agentx-c32 / -c1: 2, 4, 8 or 16; qwen-agentx-2chip: 2 per replica); throughput per chip always divides by the chips
 the service's engine ranks actually occupy, as audited (SemiAnalysis divides by the GPUs a configuration uses). The
 checkpoint is 185.5 GB, 134.2 GB without its lookup-only 51.3 GB PLE n-gram table, which may live in host memory, so
 2 chips' HBM (2 x 96 GiB) can hold one replica's device weights. Cost basis of merlin's charts: Trn2 $0.58 per chip-hour (reported as
@@ -28,11 +29,12 @@ importlib / `__import__` with a literal name). Which files a change touches is r
 ## Launch and lifecycle
 
 ```
-python -m merlin.serving.qwen3_8_flash_next.service --profile <AGENTX_C32 | AGENTX_C1> --host 127.0.0.1 --port PORT --log-dir DIR
+python -m merlin.serving.qwen3_8_flash_next.service --profile <AGENTX_C32 | AGENTX_C1 | AGENTX_2CHIP> --host 127.0.0.1 --port PORT --log-dir DIR
 ```
 
 - The profile named by the task's `task.json`; `/config` must report it and the pinned keys below.
-- **Chips.** `/config` declares `chips` (an int in the task's `allowed_chips`, `[2, 4, 8, 16]` in both tasks) and
+- **Chips.** `/config` declares `chips` (an int in the task's `allowed_chips`, `[2, 4, 8, 16]` in qwen-agentx-c32 / -c1,
+  `[2]` in qwen-agentx-2chip) and
   `cores` = 4 x chips. The engine is SPMD: a replica is `world` ranks, one process per
   logical core, each constructing exactly one `merlin.serving.qwen3_8_flash_next.neuron.engine.engine.Engine(ecfg,
   rank, world, ...)` holding its shard of **all 48 layers**. Exactly 4 x chips ranks are constructed, each on exactly
@@ -43,7 +45,12 @@ python -m merlin.serving.qwen3_8_flash_next.service --profile <AGENTX_C32 | AGEN
   config's `layers` and `world`) and derives the chip count from the cores the ranks occupy; a declaration that
   differs or a count outside `allowed_chips` fails the check and the measure. While the service runs (after readiness,
   every 30 s during the measure, at the end), every chip outside the audited ones must stay idle (driver device-memory
-  counters <= 256 MiB per core). No device work on any other chip. Never bypass or re-implement the Engine class.
+  counters <= 256 MiB per core; on a job given part of the node, every allocated chip outside the audited ones). No
+  device work on any other chip. Never bypass or re-implement the Engine class.
+- **Cores and ports.** The service takes its cores from `NEURON_RT_VISIBLE_CORES` when the evaluator sets a range
+  (`a-b`: rank r on core a + r; a deployment replica, or a check on part of the node) and otherwise uses the whole
+  node. Every port it opens besides `--port` is derived from `--port` or chosen by the OS, so replicas run side by
+  side.
 - Startup compiles and warms every shape it will run; no measured request may hit a cold compile. Use the persistent
   cache at `/opt/neuron-compile-cache` (= `/vibesys/cache`); never purge it.
 - SIGTERM stops the listener, every replica and every child, releases all devices and host memory, and exits 0.
@@ -118,7 +125,11 @@ python -m merlin.serving.qwen3_8_flash_next.service --profile <AGENTX_C32 | AGEN
   granularity. Keys are token prefixes, never session ids, trace ids, headers or the client. Reused state must give
   the same answer as recomputing it; state crossing to a prompt that does not share that token prefix fails.
   Host-memory offload is allowed (offloaded pages keep their precision), and so is keeping the PLE n-gram table
-  (a per-token lookup, no matmul) in host memory and gathering its rows per step.
+  (a per-token lookup, no matmul) in host memory and gathering its rows per step. In host memory the table must be a
+  **read-only shared mapping of the mounted checkpoint's files** (e.g. `mmap` of the safetensors shards with
+  `PROT_READ`; the page cache holds one copy for every process and container that maps the same host file), never a
+  private copy per replica or process (read into anonymous memory, a writable or copy-on-write-modified mapping, a
+  copy in `/dev/shm` or on another file system).
 
 ## What the evaluator measures
 
@@ -144,7 +155,8 @@ checkpoint de4b8e4, 5 sequences, 264 positions, sha256-pinned):
   bounded by its longest token prefix with an earlier request;
 - determinism: the greedy France request three more times, the long prompt twice through `/generate`.
 
-`measure` (ONE fresh launch, `FLASHNEXT_MTP_ACCEPT=synthetic`, ONE run): `agentx profile` (agentx-harness 1.0.14,
+`measure` (qwen-agentx-c32 / -c1: ONE fresh launch, `FLASHNEXT_MTP_ACCEPT=synthetic`, ONE run; a deployment task: see
+below): `agentx profile` (agentx-harness 1.0.14,
 scenario `agentx` at its defaults, the 256k-capped corpus `semianalysis_cc_traces_weka_062126_256k` @ 8fecd2f from the
 image, offline) with InferenceX's argv for qwen3.8next: C = `/config bench_concurrency`, `--benchmark-duration 3600`,
 `--tokenizer-trust-remote-code`, plus the defaults restated (`--random-seed 42 --num-dataset-entries 393
@@ -159,6 +171,33 @@ Scoring (task.json `measurement`, `evaluate.score`): the headline is `headline_s
 qwen-agentx-c32, `p90_intvty` in qwen-agentx-c1; both tasks report the other) when the run is valid and the MTP AL
 holds, else 0; a task that sets `min_p90_intvty` also scores 0 below that P90 interactivity floor. The current tasks
 fix the concurrency (32 resp. 1) and set no floor.
+
+## Deployment tasks (qwen-agentx-2chip)
+
+`task.json` `deployment` = `{"replicas": 8, "chips_per_replica": 2, "host_private_gb_per_replica": 150}`: one serving
+replica = 2 chips = 8 logical cores (profile `AGENTX_2CHIP`, `/config chips` 2, `cores` 8), concurrency 16 per replica
+(`measurement.concurrency`).
+- **check** runs ONE replica on the job's allocated cores (`NEURON_RT_VISIBLE_CORES` of a `--gpus 8` job, which must be
+  two whole chips): its 8 engine ranks on exactly those cores; the allocation's other chips idle; host MemAvailable >=
+  150 GB before launch; the replica's peak private host memory recorded and <= 150 GB. The evaluator's hardware lease
+  is per chip, so checks on disjoint chips run side by side and a measure waits for all of them. Probe sizes are the
+  task's `probes`: capacity = 2 waves of 16 distinct ~89k-token prompts (16 at a time), then the 4 least recently used
+  of wave 1 again; isolation = 16 concurrent conversations on a shared ~89k-token primed prefix (the arithmetic is in
+  the task's OBJECTIVE.md). Every other check as above.
+- **measure** (the whole node): fails fast unless host MemAvailable >= 8 x 150 GB; launches the 8 replicas at once
+  (replica i: `NEURON_RT_VISIBLE_CORES` = cores 8i..8i+7, its own `--port`, log directory and constructor audit), audits
+  each on exactly its own 2 chips (no two replicas share a chip; all 16 chips covered), then runs 8 `agentx profile`
+  clients at once, one per replica, each with the argv above at C 16, seed 42 and `--benchmark-duration 900` (task.json
+  `benchmark_duration_s`, the scenario's minimum; `run.py measure --full` restores 3600 s, operator's go-ahead only).
+  Each replica's process tree is sampled every 15 s: peak private (anonymous + shmem PSS), file-backed PSS and RSS; a
+  replica above the budget fails the sample. At the end every mapping of a checkpoint file must be read-only and all
+  replicas must map the same host file (device and inode) per shard; which replicas map n-gram shards is reported.
+  The checkpoint must be a read-only bind of the host's files (not overlay or tmpfs), so every replica and every
+  concurrent check job reads one host copy; the mount's host root and source are recorded in `provenance.json`.
+- **headline** `agentx_2chip_tput_per_chip` = the sum over replicas of InferenceX `total_tput_tps` / 16 chips, 0 unless
+  EVERY replica is valid (submission_valid, no request errors, no context overflows, MTP AL). Reported: per-replica
+  tok/s/chip, P90 / median interactivity, request count, errors, their spread (`replica_spread_rel`, min, max), pooled
+  interactivity and TTFT over all replicas' requests, peak private host memory.
 
 ## MTP (multi-token prediction)
 
