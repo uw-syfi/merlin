@@ -154,6 +154,7 @@ def protocol(x):
         rows.append(dict(case=name, code=code, body=text[:300]))
     # disconnect: /generate and chat streams closed after their first tokens release their state within 10 s
     body = gen_spec("disconnect", ref["prompt_ids"], 512, True, None, x.eos)
+    x.history.bound(ref["prompt_ids"])  # sent raw, so record it: later cached_tokens bounds may count it
     req = urllib.request.Request(x.base + "/generate", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as response:
         event = json.loads(response.readline())
@@ -163,6 +164,7 @@ def protocol(x):
     require(rec["output_ids"] == ref["output_ids"][:6], "valid generation after a disconnect differs")
     chat_body = dict(model=x.model, messages=[{"role": "user", "content": "Write a long story about a lighthouse keeper."}],
                      max_completion_tokens=2000, temperature=0.0, ignore_eos=True, stream=True)
+    x.history.bound(x.tok.chat_ids(chat_body["messages"]))  # same render as Ctx.chat; the service may cache it
     req = urllib.request.Request(x.base + "/v1/chat/completions", data=json.dumps(chat_body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as response:

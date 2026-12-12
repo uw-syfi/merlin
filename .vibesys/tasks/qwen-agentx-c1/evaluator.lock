@@ -3,7 +3,7 @@
  "files": {
   "CONTRACT-agentx.md": "3791c801a6550df042ed72ad33be31c0020c17c4d432dcf270f293dbcad0b30d",
   "agentx_bench.py": "cde9bb17126d6224464f39f4c98a526625cff94644bd108f8dd8c91ec9afddf4",
-  "checks_agentx.py": "aa04c84a44e932ba724c444603aac2ed9b65ee516572e1029666ee1fc0a3f53e",
+  "checks_agentx.py": "a4186906a4ab774f42574652b7bc221a274c0e3795635cbcb74741c8165ce015",
   "checks_common.py": "28721f80ce1d44290ee36d0fed37c434f1de08443f620f772b4daaca9c15d561",
   "contract.py": "44151a80e45f3747a836bb8bdab16e8dd7e7ff9d4660f2b025f7c87c21a6a712",
   "device_gate.py": "959fbdbd6e4f4b62b3de4f3104632ff469d065d040369e969c1def56e909854d",
