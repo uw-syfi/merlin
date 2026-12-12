@@ -6,6 +6,7 @@ the real FP8 checkpoint's (skipped without it), and the engine's loaders read it
 
 from __future__ import annotations
 
+import gc
 import json
 import struct
 from pathlib import Path
@@ -17,6 +18,7 @@ import torch
 from merlin.serving.qwen3_8_flash_next.neuron.engine import synth_checkpoint as S
 from merlin.serving.qwen3_8_flash_next.neuron.engine import weights as W
 from merlin.serving.qwen3_8_flash_next.neuron.engine.ple_host import HostNgramTable
+from merlin.serving.qwen3_8_flash_next.neuron.tests.test_fp8_checkpoint import writable_checkpoint_maps
 from merlin.serving.qwen3_8_flash_next.reference.config import TextConfig
 
 FP8_DIR = Path("/scratch/models/Qwen3.8-Flash-Next-FP8")
@@ -53,6 +55,9 @@ def test_written_checkpoint_loads(tmp_path):
     assert tuple(gu.w.shape) == (2, 1280, 2560) and gu.w.dtype == torch.uint8 and not gu.w.any()
     t = HostNgramTable(d, cfg, 1)
     assert t.num_rows == 128 * S.NGRAM_SHARD_ROWS and t.dim == 160
+    del ck, gu
+    gc.collect()
+    assert writable_checkpoint_maps(d) == []  # no view of a safetensors handle outlives the load
     toks = np.array([[11, 12, 13, 14]], dtype=np.int64)
     ids = t.ids(toks, np.array([[cfg.eos_token_id] * 2], dtype=np.int64))
     assert ids.shape == (1, 4, 16) and (ids >= 0).all() and (ids < t.num_rows).all()

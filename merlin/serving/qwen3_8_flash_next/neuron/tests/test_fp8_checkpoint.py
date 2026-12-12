@@ -8,6 +8,7 @@ The weightless tests run anywhere; the rest read the real Qwen3.8-Flash-Next-FP8
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -153,6 +154,28 @@ def test_layer_experts_dequant_match_checkpoint():
             n_odd += int(odd.sum())
             n_all += odd.numel()
     assert n_odd < 1e-3 * n_all, (n_odd, n_all)  # the halving's only inexact case is rare
+
+
+def writable_checkpoint_maps(model_dir) -> list[str]:
+    """This process's writable mappings of files under model_dir (/proc/self/maps): a tensor kept as a view of a
+    safetensors pt handle maps its whole shard private and writable (the contract's checkpoint mapping audit)."""
+    root = os.path.realpath(model_dir) + os.sep
+    out = []
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        f = line.split(maxsplit=5)
+        if len(f) == 6 and f[5].startswith(root) and "w" in f[1]:
+            out.append(f"{os.path.basename(f[5])}:{f[1]}")
+    return out
+
+
+@needs_ckpt
+def test_host_ngram_table_maps_no_checkpoint_file_writable():
+    """Check j113's audit: HostNgramTable kept its I64 tensors (layer_multipliers, ngram_heads_*) as views of the
+    safetensors handle, i.e. rw-p private mappings of model-00005 / model-00037 for the table's whole life."""
+    cfg = TextConfig.from_model_dir(FP8_DIR)
+    t = HostNgramTable(FP8_DIR, cfg, cfg.ple_layer_ids[0])
+    assert t.multipliers.size and t.sizes.size and t.offsets.size
+    assert writable_checkpoint_maps(FP8_DIR) == []
 
 
 @needs_ckpt

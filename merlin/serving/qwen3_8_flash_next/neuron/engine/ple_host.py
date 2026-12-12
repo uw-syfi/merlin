@@ -90,8 +90,10 @@ class HostNgramTable:
         self.num_rows = sum(s.shape[0] for s in self.shards)
 
         def small(n):
+            # a copy: get_tensor's storage is a private writable mapping of the whole shard, which a view (e.g.
+            # .long().numpy() of an I64 tensor, a no-op) would keep alive for the table's life
             with safe_open(str(model_dir / wm[n]), framework="pt") as f:
-                return f.get_tensor(n)
+                return f.get_tensor(n).clone()
 
         self.scale = float(small(f"{p}.ngram_embedding.weight_scale").float().reshape(-1)[0])
         self.lut = fp8_ops.decode_lut(self.scale)  # byte -> BF16 bits of byte value x scale
