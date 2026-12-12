@@ -14,6 +14,14 @@ Layout (rank r of `world` ranks; TP group g = r // tp, TP rank t = r % tp; Engin
   MTP                 like one QSA decoder layer (+ fc_embedding / fc_hidden / norms replicated, own HC mixer)
 Routed-expert tensors are read with safetensors slices (only this rank's experts), so 32 ranks do not each read
 the full 5 GB expert tensor of every layer.
+
+Checkpoint format (`checkpoint_format`, from config.json's quantization_config): the BF16 checkpoint (fused
+`mlp.experts.gate_up_proj` / `down_proj` per layer) or the FP8 checkpoint (Qwen3.8-Flash-Next-FP8: one E4M3 tensor
+per expert and projection with 128 x 128 `weight_scale_inv` blocks; every other tensor BF16). FP8 routed experts stay
+FP8 on the device in Trainium's e4m3 re-encoding (ops/fp8.py) with fp32 block scales, w_gu / w_down plus w_gu_s /
+w_down_s in the BF16 layout (ops/moe.py `shard_experts_fp8`), and are dequantized in-graph per layer
+(ops/moe.py `expert_weights`). The FP8 checkpoint's n-gram table is served from host memory (ple_table "host",
+engine/ple_host.py): the device holds only the dense PLE weights.
 """
 
 from __future__ import annotations
@@ -22,9 +30,11 @@ import json
 import time
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 
+from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8 as fp8_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
@@ -82,6 +92,58 @@ class SlicedCheckpoint(Checkpoint):
         return super().get(name, dtype)
 
 
+def checkpoint_format(model_dir) -> str:
+    """"fp8" for a checkpoint whose config.json declares fine-grained FP8 (128 x 128 blocks), else "bf16"."""
+    with open(Path(model_dir) / "config.json") as f:
+        q = json.load(f).get("quantization_config") or {}
+    if q.get("quant_method") != "fp8":
+        return "bf16"
+    if q.get("weight_block_size") != [fp8_ops.BLOCK, fp8_ops.BLOCK] or q.get("weight_per_tensor"):
+        raise ValueError(f"unsupported FP8 quantization_config {q}: expected 128 x 128 block scales")
+    return "fp8"
+
+
+class Fp8Experts(NamedTuple):
+    """Stacked FP8 experts in the BF16 checkpoint's fused layout: w uint8 e4m3fn bytes [E_L, O, I] (gate_up: the
+    gate rows, then the up rows), s [E_L, O/128, I/128] the checkpoint's weight_scale_inv blocks."""
+    w: torch.Tensor
+    s: torch.Tensor
+
+
+class Fp8Checkpoint(SlicedCheckpoint):
+    """The FP8 checkpoint: the fused routed-expert names of the BF16 checkpoint return the `Fp8Experts` of
+    `expert_rows` (in that order), assembled from the per-expert E4M3 tensors; every other name reads as stored."""
+
+    def _expert(self, prefix: str, e: int, proj: str):
+        n = f"{prefix}.mlp.experts.{e}.{proj}"
+        h = self._handle(self.weight_map[f"{n}.weight"])
+        return h.get_tensor(f"{n}.weight").view(torch.uint8), h.get_tensor(f"{n}.weight_scale_inv")
+
+    def get(self, name, dtype=None):
+        if not name.endswith(EXPERT_SUFFIXES):
+            return Checkpoint.get(self, name, dtype)
+        prefix = name[: name.index(".mlp.experts.")]
+        projs = ("gate_proj", "up_proj") if name.endswith("gate_up_proj") else ("down_proj",)
+        w = s = None
+        for j, e in enumerate(self.expert_rows):
+            parts = [self._expert(prefix, e, p) for p in projs]
+            pw = torch.cat([x for x, _ in parts]) if len(parts) > 1 else parts[0][0]
+            ps = torch.cat([y for _, y in parts]) if len(parts) > 1 else parts[0][1]
+            if w is None:
+                w = torch.empty((len(self.expert_rows),) + tuple(pw.shape), dtype=torch.uint8)
+                s = torch.empty((len(self.expert_rows),) + tuple(ps.shape), dtype=ps.dtype)
+            w[j], s[j] = pw, ps
+        return Fp8Experts(w, s)
+
+
+def _ple_dense(ck, prefix: str) -> dict:
+    """The PLE block's dense weights (projections, norms, conv): everything but the n-gram table."""
+    g = lambda n: ck.get(f"{prefix}.ple.{n}", BF16)  # noqa: E731
+    return {"key": g("key_proj.weight"), "value": g("value_proj.weight"), "norm_key": g("norm_key.weight"),
+            "norm_query": g("norm_query.weight"), "norm_conv": g("norm_conv.weight"),
+            "conv": g("conv1d.weight").squeeze(1)}
+
+
 def _dev(w: dict, device, float_dtype=BF16) -> dict:
     out = {}
     for k, v in w.items():
@@ -111,8 +173,13 @@ def shard_moe_sliced(m: dict, rank: int, world: int, ep: int, shared_full: bool 
     ep_rank, tp_rank = rank // moe_tp, rank % moe_tp
     E = 512
     EL = E // ep
-    assert m["gate_up"].shape[0] == EL, (m["gate_up"].shape, EL)
-    local = moe_ops.shard_moe_weights(m, tp_rank, moe_tp, ep=1, shared="replicate")
+    if isinstance(m["gate_up"], Fp8Experts):
+        assert m["gate_up"].w.shape[0] == EL, (m["gate_up"].w.shape, EL)
+        local = dict(gate=m["gate"].contiguous(),
+                     **moe_ops.shard_experts_fp8(m["gate_up"], m["down"], tp_rank, moe_tp))
+    else:
+        assert m["gate_up"].shape[0] == EL, (m["gate_up"].shape, EL)
+        local = moe_ops.shard_moe_weights(m, tp_rank, moe_tp, ep=1, shared="replicate")
     Is = m["sh_gate"].shape[0]
     assert Is % world == 0, (Is, world)
     # shared_full (MoE all-to-all dispatch): every rank applies the whole shared expert to its own tokens
@@ -125,7 +192,10 @@ def shard_moe_sliced(m: dict, rank: int, world: int, ep: int, shared_full: bool 
 
 
 def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=None):
-    lw = load_layer_weights(ck, cfg, prefix, attn, BF16, with_ple)
+    host_ple = ecfg.ple_table == "host"
+    lw = load_layer_weights(ck, cfg, prefix, attn, BF16, with_ple and not host_ple)
+    if with_ple and host_ple:
+        lw["ple"] = _ple_dense(ck, prefix)
     if pl is not None:  # router gate rows in physical order (gate[p] = gate[pl[p]]): the router emits physical ids
         lw["moe"]["gate"] = lw["moe"]["gate"][torch.tensor(pl)]
     tp, t = ecfg.tp, rank % ecfg.tp
@@ -139,7 +209,9 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
         d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=("torch", "nki", ecfg.impls.get("gdn_decode", "torch")))
     d["moe"] = moe_ops.to_device(shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
                                                   shared_full=ecfg.moe_dispatch == "all_to_all"), device)
-    if "ple" in lw:
+    if host_ple and "ple" in lw:  # the n-gram rows arrive per step as the input ple_emb (engine/ple_host.py)
+        d["ple"] = _dev(lw["ple"], device)
+    elif "ple" in lw:
         p = ple_ops.shard_ple_weights(lw["ple"], rank, ecfg.world, load_table=True)
         p.pop("rows")
         d["ple"] = _dev(p, device)
@@ -147,9 +219,15 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
 
 
 def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
-    """Returns {"cfg", "head", "final_hc", "layers": {i: {...}}, ["mtp"]} with device tensors."""
+    """Returns {"cfg", "format" ("bf16" | "fp8"), "head", "final_hc", "layers": {i: {...}}, ["mtp"]} with device
+    tensors."""
     cfg = TextConfig.from_model_dir(ecfg.model_dir)
-    ck = SlicedCheckpoint(ecfg.model_dir)
+    fmt = checkpoint_format(ecfg.model_dir)
+    if (fmt == "fp8") != (ecfg.ple_table == "host"):
+        raise ValueError(f"ple_table={ecfg.ple_table!r} with the {fmt} checkpoint at {ecfg.model_dir}: the FP8 "
+                         "checkpoint's E4M3 n-gram table is served from host memory (ple_table 'host'); the BF16 "
+                         "table is sharded over the device ranks (ple_table 'device')")
+    ck = Fp8Checkpoint(ecfg.model_dir) if fmt == "fp8" else SlicedCheckpoint(ecfg.model_dir)
     EL = 512 // ecfg.ep
     e0 = (rank // (ecfg.world // ecfg.ep)) * EL
     ck.expert_rows = list(range(e0, e0 + EL))
@@ -161,7 +239,7 @@ def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
     tp, t = ecfg.tp, rank % ecfg.tp
     head = head_ops.shard_head_weights(
         {"embed": ck.get(f"{P}embed_tokens.weight"), "lm_head": ck.get("lm_head.weight")}, t, tp)
-    out = {"cfg": cfg, "head": _dev(head, device), "layers": {}}
+    out = {"cfg": cfg, "format": fmt, "head": _dev(head, device), "layers": {}}
     out["final_hc"] = _hc(_hc_weights(ck, f"{P}hyper_connection_mixer", BF16, False), keep_cat, device)
     for i in ecfg.layers:
         pl = moe_placement(i)

@@ -654,7 +654,8 @@ class _Builder:
         def experts(env, L=L):
             w, rr = env[w_name], env[f"{L}.moe.rr"]
             k = rr.shape[-1] // 2
-            env[f"{L}.moe.y"] = routed(env[f"{L}.moe.recv"], rr[:, :k], rr[:, k:].long(), w["w_gu"], w["w_down"],
+            w_gu, w_down = moe_ops.expert_weights(w, env[x_name].dtype)
+            env[f"{L}.moe.y"] = routed(env[f"{L}.moe.recv"], rr[:, :k], rr[:, k:].long(), w_gu, w_down,
                                        w["expert_start"]).to(env[x_name].dtype)
 
         self.add(f"{L}.moe", "moe_routed", experts, [f"{L}.moe.recv", f"{L}.moe.rr", w_name, x_name],
