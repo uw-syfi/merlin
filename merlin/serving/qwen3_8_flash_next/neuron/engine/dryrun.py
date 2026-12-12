@@ -87,7 +87,10 @@ class HbmPeak:
 
     def _run(self) -> None:
         while True:
-            now = self.read()
+            try:
+                now = self.read()
+            except (OSError, ValueError, IndexError):  # a counter read mid-update: keep sampling
+                now = (0, 0)
             with self.lock:
                 self.peak = (max(self.peak[0], now[0]), max(self.peak[1], now[1]))
             time.sleep(self.period)
@@ -183,7 +186,7 @@ def _owner(d: dict, skip: set, depth: int = 3) -> str:
     """The object a dict belongs to, through up to `depth` enclosing dicts ('Type.key...')."""
     for o in gc.get_referrers(d):
         t = type(o)
-        if id(o) in skip or t in (types.FrameType, list):
+        if id(o) in skip or t in (types.FrameType, types.CellType, list):
             continue
         if not issubclass(t, dict):
             return t.__name__
@@ -345,7 +348,7 @@ def rank_main(rank: int, world: int, a) -> None:
         log("HELD_LOADED " + json.dumps(tensor_groups(held0)))
 
     shapes = profile.warmup_shapes(BLOCK)
-    failed, hbm_shapes, neff_shapes = [], {}, {}
+    failed, failed_shapes, hbm_shapes, neff_shapes = [], set(), {}, {}
     hbm.take()
     last = counters(core)
 
@@ -354,6 +357,9 @@ def rank_main(rank: int, world: int, a) -> None:
         msg = " ".join(str(x) for x in args)
         if " FAILED (" in msg:
             failed.append(msg)
+            m = re.search(r" warm (\w+) n=(\d+) C=(\d+)", msg)
+            if m:
+                failed_shapes.add((m.group(1), int(m.group(2)), int(m.group(3))))
         if " warm" in msg:
             shape = msg.split(" warm", 1)[1].split(" ok")[0].split(" FAILED")[0].strip()
             hbm_shapes[shape] = h = hbm.take()
@@ -396,7 +402,7 @@ def rank_main(rank: int, world: int, a) -> None:
     del held0, held1, new
 
     timed, hbm_timed, traces = {}, {}, {}
-    warmed = {tuple(s[:3]) for s in shapes}
+    warmed = {tuple(s[:3]) for s in shapes} - failed_shapes  # a failed shape would fail its timed step too
     syncs = sorted(int(x) for x in a.prefill_sync.split(",")) if a.prefill_sync else [eng.prefill_sync_every]
     def inputs(phase, n, C):
         """Synthetic step inputs, or None (logged) when the pool has fewer free blocks than C needs (same on every
