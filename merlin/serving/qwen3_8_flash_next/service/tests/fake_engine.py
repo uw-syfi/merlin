@@ -76,7 +76,7 @@ class FakeConfig:
                  prefill_buckets=(128, 512, 2048), decode_buckets=(1, 2, 4, 8, 16, 32, 64),
                  context_buckets=(512, 2048, 4096, 8192, 32768), num_slots=72, num_blocks=2048, pad_token=0,
                  kv_shards=1, snapshot_bank=0, sample_k=0, model_dir="fake", ple_table="device",
-                 gdn_conv_dtype="bf16"):
+                 gdn_conv_dtype="bf16", impls=None):
         self.layers, self.tp, self.ep, self.world = tuple(layers), tp, ep, world or tp
         self.dp_mode, self.mtp_k, self.load_mtp = dp_mode, mtp_k, load_mtp
         self.tp_collective, self.moe_dispatch, self.moe_a2a_cf = tp_collective, moe_dispatch, moe_a2a_cf
@@ -87,7 +87,7 @@ class FakeConfig:
         self.num_slots, self.num_blocks, self.kv_shards = num_slots, num_blocks, kv_shards
         self.snapshot_bank, self.sample_k = snapshot_bank, sample_k
         self.model_dir, self.ple_table, self.gdn_conv_dtype = model_dir, ple_table, gdn_conv_dtype
-        self.impls = {}
+        self.impls = dict(impls or {})  # AGENTX_2CHIP's engine_kwargs pass its kernel set (the service never reads it)
 
     @property
     def dp(self):
