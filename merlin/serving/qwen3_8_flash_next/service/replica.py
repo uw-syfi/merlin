@@ -6,6 +6,7 @@ torch is imported lazily (it is already loaded by seed `launch._worker` before a
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import queue
@@ -187,6 +188,12 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
     eng.progress = None
     barrier()
     warm_s = time.time() - t_w
+    # the start-up heap (weights, regions, tables) lives as long as the rank: keep it out of later collections, so a
+    # gen2 pause scans only what serving allocates (the scheduler's tries and requests)
+    t_gc = time.perf_counter()
+    gc.collect()
+    gc.freeze()
+    log(f"gc.freeze(): {gc.get_freeze_count()} objects in {1e3 * (time.perf_counter() - t_gc):.0f} ms")
     set_phase(spec, lifecycle.PHASE_READY)
     log(f"warm-up {warm_s:.0f}s ({len(shapes)} shapes); replica ready")
     ready = dict(config=ecfg.to_dict(), n_groups=eng.n_groups, warmup_s=warm_s,

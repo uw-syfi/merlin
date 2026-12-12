@@ -488,30 +488,53 @@ class Engine:
                     state_slot_bytes=self.state.slot_bytes())
 
     def release(self, r):
+        r.__dict__.pop("_bt_cache", None)
         self.state.release(r)
 
     # ------------------------------------------------------------------ inputs
-    def _block_table(self, r, C: int) -> list[int]:
-        """Device block table of r (None: all NULL): global ids, or this rank's local ids when sharded."""
+    def _bt_entry(self, r, C: int):
+        """(list, int32 tensor) device block table of r at context bucket C (None: all NULL; global ids, or this
+        rank's local ids when sharded), cached on the request per C. A request's block list only grows by appends
+        (Alloc.ensure_blocks; AgentX reserves prompt + max_new at admission), so the entry stays valid while the list
+        object and its length are the ones it was built from; release() drops it. The tensor is never written: it is
+        both the h2d source and the cache."""
         if r is None:
-            return [qsa_ops.NULL_BLOCK] * (C // (qsa_ops.BLOCK_SIZE * self.kv_shards))
-        return self.state.allocs[r.group].block_table(r, C, self.kv_shard)
+            cache, key = self.__dict__.setdefault("_bt_null", {}), None
+        else:
+            cache, key = r.__dict__.setdefault("_bt_cache", {}), (r.blocks, len(r.blocks))
+        e = cache.get(C)
+        if e is None or (key is not None and (e[0][0] is not key[0] or e[0][1] != key[1])):
+            if r is None:
+                bt = [qsa_ops.NULL_BLOCK] * (C // (qsa_ops.BLOCK_SIZE * self.kv_shards))
+            else:
+                bt = self.state.allocs[r.group].block_table(r, C, self.kv_shard)
+            e = cache[C] = (key, bt, torch.tensor(bt, dtype=I32))
+        return e[1], e[2]
+
+    def _block_table(self, r, C: int) -> list[int]:
+        """Device block table of r (None: all NULL): global ids, or this rank's local ids when sharded. The cached
+        list (`_bt_entry`): read-only."""
+        return self._bt_entry(r, C)[0]
+
+    def _block_table_t(self, r, C: int) -> torch.Tensor:
+        """The same table as an int32 tensor (cached; read-only)."""
+        return self._bt_entry(r, C)[1]
 
     def _prefill_inputs(self, item, T: int, C: int, mtp_ids=None, samp=None) -> dict:
         d, cfg = self.dev, self.cfg
         if item is None:  # idle DP group: a padded chunk that writes nothing
             r, chunk, start = None, [], 0
-            slot, bt, ctx = 0, self._block_table(None, C), [cfg.eos_token_id] * 2
+            slot, ctx = 0, [cfg.eos_token_id] * 2
         else:
             r, chunk = item[0], item[1]
             start = r.seq_len
-            slot, bt, ctx = r.slot, self._block_table(r, C), r.ngram_ctx
+            slot, ctx = r.slot, r.ngram_ctx
         n = len(chunk)
         toks = list(mtp_ids if mtp_ids is not None else chunk)
         inp = {
             "positions": self._h2d(torch.arange(start, start + T, dtype=I64)),
             "seq_end": self._h2d(torch.tensor([start + n], dtype=I64)),
-            "block_table": self._h2d(torch.tensor(bt, dtype=I32)),
+            "block_table": self._h2d(self._block_table_t(r, C)),
             "last_row": self._h2d(torch.tensor([max(n - 1, 0)], dtype=I64)),
         }
         padded = toks + [self.ecfg.pad_token] * (T - len(toks))
@@ -534,7 +557,7 @@ class Engine:
         eos = cfg.eos_token_id
         ids, pos, bts, ctxs, slots, outs = [], [], [], [], [], []
         for r, toks in rows:
-            bt = self._block_table(r, C)
+            bt = self._block_table_t(r, C)
             slots.append(r.slot)
             outs.append(list(r.slots[:L]) if L > 1 else [r.slot])
             for j, t in enumerate(toks):
@@ -542,20 +565,21 @@ class Engine:
                 pos.append(r.seq_len + j)
                 bts.append(bt)
                 ctxs.append((r.ngram_ctx + list(toks[:j]))[-k:])
+        null = self._block_table_t(None, C)
         for _ in range(B - len(rows)):
             slots.append(0)
             outs.append([0] * L)
             for _ in range(L):
                 ids.append(self.ecfg.pad_token)
                 pos.append(0)
-                bts.append(self._block_table(None, C))
+                bts.append(null)
                 ctxs.append([eos] * k)
         inp = {
             "ids": self._h2d(torch.tensor(ids, dtype=I32)),
             "positions": self._h2d(torch.tensor(pos, dtype=I64)),
             "slots": self._h2d(torch.tensor(slots, dtype=I64)),
             "out_slots": self._h2d(torch.tensor(outs, dtype=I64).reshape(B, L)),
-            "block_tables": self._h2d(torch.tensor(bts, dtype=I32)),
+            "block_tables": self._h2d(torch.stack(bts)),
         }
         inp.update(self._ple_inputs([[t] for t in ids], ctxs))
         if self.ecfg.sample_k:  # one row per request (config: sample_k needs mtp_k == 0, so L == 1)
@@ -572,15 +596,16 @@ class Engine:
         for r, p, t, h in rows:
             ids.append(t)
             pos.append(p)
-            bts.append(self._block_table(r, C))
+            bts.append(self._block_table_t(r, C))
             hr.append(h)
+        null = self._block_table_t(None, C)
         for _ in range(R - len(rows)):
             ids.append(self.ecfg.pad_token)
             pos.append(0)
-            bts.append(self._block_table(None, C))
+            bts.append(null)
             hr.append(0)
         return {"mtp.ids": self._h2d(torch.tensor(ids, dtype=I32)), "positions": self._h2d(torch.tensor(pos, dtype=I64)),
-                "block_tables": self._h2d(torch.tensor(bts, dtype=I32)), "mtp.hrows": self._h2d(torch.tensor(hr, dtype=I64)),
+                "block_tables": self._h2d(torch.stack(bts)), "mtp.hrows": self._h2d(torch.tensor(hr, dtype=I64)),
                 "mtp.hsrc": hsrc}
 
     def _ple_inputs(self, tokens, ctxs) -> dict:

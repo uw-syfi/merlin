@@ -217,6 +217,7 @@ class HostTier:
         self._hs = 0
         self._seq = 0
         self.peak_units = 0
+        self.version = 0  # bumped whenever the host trie's nodes or entries change (host match results change only then)
         self.counters = dict(host_spills=0, host_spilled_blocks=0, host_spilled_tokens=0, host_dedup_blocks=0,
                              host_refreshes=0, host_spill_skips_small=0, host_spill_skips_budget=0, host_drops=0,
                              host_restores=0, host_restored_tokens=0, host_pinned_evictions=0)
@@ -332,6 +333,8 @@ class HostTier:
             he.uses = max(he.uses, entry.uses)
             c["host_refreshes"] += 1
         self.peak_units = max(self.peak_units, max(self.used))
+        if pairs or new_entry:
+            self.version += 1
         assert all(u <= self.cap_units for u in self.used), (self.used, self.cap_units)
         if pairs or state is not None:
             self.io.host_spill(self.group, pairs, state)
@@ -352,6 +355,7 @@ class HostTier:
 
     def drop(self, he: HostEntry) -> None:
         """Remove a host entry: free its state and the host blocks no other host entry's path holds."""
+        self.version += 1
         self.entries.remove(he)
         node = he.node
         node.entry = None
@@ -391,7 +395,14 @@ class PrefixCache:
     def __init__(self, group: int, alloc, free_slot, host: HostTier | None = None):
         self.group, self.alloc, self.free_slot = group, alloc, free_slot
         self.host = host  # host tier of this group (None: off)
-        self.version = 0  # bumped by every insert and eviction (match / host_match results change only then)
+        # the engine allocator keeps this trie's sole-reference counters (state.Alloc trie_hold / trie_release /
+        # sole): reclaimable() is then O(pinned path) instead of a scan of every node. One trie per allocator; any
+        # other allocator (or a second trie on it) takes plain references and the scan.
+        self._counted = hasattr(alloc, "trie_hold") and getattr(alloc, "counted_trie", None) is None
+        if self._counted:
+            alloc.counted_trie = self
+        self._recl = None  # (key, result) of the last counted reclaimable()
+        self.version = 0  # bumped by every insert and eviction (match results change only then)
         self.root = Node(None, None, None, 0)
         if host is not None:
             self.root.host = host.root
@@ -524,7 +535,10 @@ class PrefixCache:
             new.append(blocks[jj])
             node = child
         if new:
-            self.alloc.incref(new)
+            if self._counted:
+                self.alloc.trie_hold(new)
+            else:
+                self.alloc.incref(new)
             self.n_nodes += len(new)
         assert node.entry is None, "an entry at this depth of the lineage has the same tokens (find missed it)"
         e = Entry(self.group, node, depth, slot, ngram_ctx, blocks[:depth // BLOCK], step, self._seq, near, turn)
@@ -594,7 +608,10 @@ class PrefixCache:
             released.append(node.block)
             node = parent
         if released:
-            self.alloc.decref(released)
+            if self._counted:
+                self.alloc.trie_release(released)
+            else:
+                self.alloc.decref(released)
             self.n_nodes -= len(released)
         self.counters["evictions"] += 1
         self.counters["evictions_leaf" if leaf else "evictions_ancestor"] += 1
@@ -627,7 +644,28 @@ class PrefixCache:
 
     def reclaimable(self, pinned=()) -> list[int]:
         """Blocks per shard that evicting every unpinned entry would return to the free lists: nodes off the pinned
-        entries' paths whose block only the trie holds."""
+        entries' paths whose block only the trie holds. With the allocator's counters: its trie-only blocks per shard
+        minus those on the pinned paths (each path node once), memoized on (refcount transitions, trie version,
+        pinned): a blocked admission retried step after step costs nothing until either changes."""
+        if not self._counted:
+            return self.reclaimable_scan(pinned)
+        al = self.alloc
+        key = (al.sole_version, self.version, tuple(id(e) for e in pinned))
+        if self._recl is not None and self._recl[0] == key:
+            return list(self._recl[1])
+        out, refs, S, seen = list(al.sole), al.refs, al.shards, set()
+        for e in pinned:
+            n = e.node
+            while n is not self.root and id(n) not in seen:
+                seen.add(id(n))
+                if refs.get(n.block) == 1:
+                    out[n.block % S] -= 1
+                n = n.parent
+        self._recl = (key, out)
+        return list(out)
+
+    def reclaimable_scan(self, pinned=()) -> list[int]:
+        """reclaimable() by a scan of every node (the reference of the counters; any allocator)."""
         keep = set()
         for e in pinned:
             n = e.node

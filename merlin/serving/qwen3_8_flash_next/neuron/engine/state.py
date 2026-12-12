@@ -66,6 +66,13 @@ class Alloc:
         self.refs: dict[int, int] = {}  # global block id -> refcount (allocated blocks only)
         self.requests: dict[int, Request] = {}
         self._next = 0
+        # prefix-cache counters (service/prefix_cache.py): the blocks the group's trie holds a reference on
+        # (trie_hold / trie_release) and, per shard, how many of them only the trie holds (refcount 1), kept on every
+        # refcount transition so the trie's reclaimable() needs no node scan; sole_version changes with `sole`
+        self.trie_held: set[int] = set()
+        self.sole = [0] * self.shards
+        self.sole_version = 0
+        self.counted_trie = None  # the PrefixCache these counters belong to (one per allocator)
 
     # ---- blocks
     @property
@@ -93,21 +100,49 @@ class Alloc:
         return self.refs.get(block, 0)
 
     def incref(self, blocks):
+        refs, held = self.refs, self.trie_held
         for b in blocks:
-            assert self.refs.get(b, 0) >= 1, f"incref of unallocated block {b}"
-            self.refs[b] += 1
+            n = refs.get(b, 0)
+            assert n >= 1, f"incref of unallocated block {b}"
+            refs[b] = n + 1
+            if n == 1 and b in held:  # a trie-only block gains a holder
+                self.sole[b % self.shards] -= 1
+                self.sole_version += 1
 
     def decref(self, blocks) -> list[int]:
         freed = []
+        refs, held = self.refs, self.trie_held
         for b in blocks:
-            n = self.refs[b] - 1
+            n = refs[b] - 1
             if n:
-                self.refs[b] = n
+                refs[b] = n
+                if n == 1 and b in held:  # only the trie holds it now
+                    self.sole[b % self.shards] += 1
+                    self.sole_version += 1
             else:
-                del self.refs[b]
+                del refs[b]
                 self._free[b % self.shards].append(b // self.shards)
                 freed.append(b)
         return freed
+
+    def trie_hold(self, blocks):
+        """The prefix trie takes a reference on new node blocks (each on one node only)."""
+        self.incref(blocks)
+        for b in blocks:
+            assert b not in self.trie_held, f"block {b} is already on a trie node"
+            self.trie_held.add(b)
+            if self.refs[b] == 1:
+                self.sole[b % self.shards] += 1
+                self.sole_version += 1
+
+    def trie_release(self, blocks) -> list[int]:
+        """The prefix trie drops pruned nodes' references (returns the blocks that went back to the free lists)."""
+        for b in blocks:
+            self.trie_held.remove(b)
+            if self.refs[b] == 1:
+                self.sole[b % self.shards] -= 1
+                self.sole_version += 1
+        return self.decref(blocks)
 
     def ensure_blocks(self, r: Request, n_tokens: int):
         need = -(-n_tokens // BLOCK)

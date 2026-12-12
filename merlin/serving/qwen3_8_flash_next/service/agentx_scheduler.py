@@ -130,7 +130,7 @@ class Seq:
         self.arrival_best = 0
         self.arrival_step = step
         self.host_path = None  # host nodes of the restored prefix (a host-tier hit), linked at its snapshots
-        self.memo: dict = {}  # group -> (trie version, device match, host match) while waiting
+        self.memo: dict = {}  # group -> [device version, device match, host version, host match] while waiting
 
     @property
     def in_prefill(self):
@@ -238,15 +238,21 @@ class AgentXScheduler:
                 loads[s.target] += 1
         return loads
 
-    def _lookup(self, s: Seq, g: int):
-        """(deepest device entry, deepest host entry) of s's prompt in group g, memoized per trie version (a waiting
-        request is looked up every step; the tries change only on inserts and evictions)."""
+    def _lookup(self, s: Seq, g: int, device: bool = True, host: bool = True):
+        """(deepest device entry, deepest host entry) of s's prompt in group g, each memoized on its own trie's
+        version (a waiting request is looked up every step; the device trie changes only on inserts and evictions,
+        the host trie only on spills and drops). device / host False: that part is not refreshed (stale; unused)."""
         tr = self.tries[g]
         m = s.memo.get(g)
-        if m is None or m[0] != tr.version:
-            m = (tr.version, tr.match(s.prompt), tr.host_match(s.prompt))
-            s.memo[g] = m
-        return m[1], m[2]
+        if m is None:
+            m = s.memo[g] = [None, None, None, None]  # device version, device match, host version, host match
+        if device and m[0] != tr.version:
+            m[0], m[1] = tr.version, tr.match(s.prompt)
+        if host:
+            hv = tr.host.version if tr.host is not None else 0
+            if m[2] != hv:
+                m[2], m[3] = hv, tr.host_match(s.prompt)
+        return m[1], m[3]
 
     def _best_depth(self, s: Seq, g: int) -> int:
         """The deepest restorable prefix of s's prompt in group g, on the device or in the host tier."""
@@ -277,16 +283,14 @@ class AgentXScheduler:
 
     def _targets(self, g: int) -> set:
         """The entries of group g that queued requests would restore now (each one's deepest match there)."""
-        tr = self.tries[g]
-        return {e for e in (tr.match(w.prompt) for w in self.waiting) if e is not None}
+        return {e for e in (self._lookup(w, g, host=False)[0] for w in self.waiting) if e is not None}
 
     def _host_targets(self, g: int) -> set:
         """The host entries of group g that queued requests would restore now (each one's deepest host match there):
         a spill drops them only when nothing else is left."""
-        tr = self.tries[g]
-        if tr.host is None:
+        if self.tries[g].host is None:
             return set()
-        return {h for h in (tr.host_match(w.prompt) for w in self.waiting) if h is not None}
+        return {h for h in (self._lookup(w, g, device=False)[1] for w in self.waiting) if h is not None}
 
     def _try_admit(self, s: Seq, g: int, allow_evict: bool):
         if len(self.running[g]) >= self.max_seqs:

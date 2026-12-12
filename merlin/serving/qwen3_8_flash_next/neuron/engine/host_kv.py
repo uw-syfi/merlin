@@ -19,8 +19,10 @@ bf16 tensor; one state row of every pool -> one flat tensor per dtype) read back
 the same layout and runs the inverse scatter region in place. Both are bit-exact (index copies, no arithmetic).
 Short chunks are padded with the NULL block 0 (a write sink; padded rows of a fill write zeros there). Every copy
 is synchronous: a spill has finished reading before its blocks / handle return to the free lists, and a fill has
-landed (and its staging buffer is released) before the request's first forward. `self_test` round-trips random
-bytes through both directions at the regions' only shapes and raises on any mismatch (startup safeguard).
+landed before the request's first forward. Host-side bytes move as int64 views of whole units; a fill stages its
+chunks in two reused buffers, gathering chunk i + 1 on the host while chunk i's h2d and scatter run (a buffer is
+rewritten only after the scatter that read it was waited on). `self_test` round-trips random bytes through both
+directions at the regions' only shapes and raises on any mismatch (startup safeguard).
 """
 
 from __future__ import annotations
@@ -94,6 +96,14 @@ class HostKV:
         assert self.cap_units > self.state_units, (budget_bytes, self.unit_bytes, self.state_units)
         # reserved address space; pages are committed when first written
         self.arena = torch.empty((self.cap_units, self.unit_bytes), dtype=torch.uint8)
+        # whole-unit copies go through int64 views (8 bytes per element instead of a per-byte index copy: a 64-block
+        # chunk's arena gather 35 -> 3 ms, its scatter 15 -> 4 ms on CPU); bf16 pools make unit_bytes even, the
+        # 8-byte view needs unit_bytes % 8 == 0 (else the byte path)
+        self._a64 = self.arena.view(torch.int64) if self.unit_bytes % 8 == 0 else None
+        # two reused fill staging buffers [chunk, unit_bytes] (allocated zeroed on first use): chunk i + 1 is gathered
+        # into one while chunk i's h2d and scatter read the other; _stage_hi[j]: rows of buffer j that may be nonzero
+        self._stage: list = [None, None]
+        self._stage_hi = [0, 0]
         self.free = list(range(self.cap_units - 1, -1, -1))  # pop() -> lowest unit first
         self.blocks: dict[int, int] = {}  # hb -> unit
         self.states: dict[int, list[int]] = {}  # hs -> units
@@ -156,7 +166,11 @@ class HostKV:
             rows = self._gather(self.kv_pools, self._i64(idx)).cpu().view(torch.uint8)  # .cpu() completes it
             self._hold.clear()
             units = self._take(len(part))
-            self.arena[torch.tensor(units, dtype=torch.int64)] = rows[:len(part)]
+            ut = torch.tensor(units, dtype=torch.int64)
+            if self._a64 is not None:
+                self._a64.index_copy_(0, ut, rows.view(torch.int64)[:len(part)])
+            else:
+                self.arena[ut] = rows[:len(part)]
             for (_, hb), u in zip(part, units):
                 assert hb not in self.blocks, hb
                 self.blocks[hb] = u
@@ -183,7 +197,27 @@ class HostKV:
             self.arena[u, :part.numel()] = part
 
     def _get_bytes(self, units, n: int) -> torch.Tensor:
-        return self.arena[torch.tensor(units, dtype=torch.int64)].reshape(-1)[:n]
+        ut = torch.tensor(units, dtype=torch.int64)
+        if self._a64 is not None:
+            return self._a64.index_select(0, ut).view(torch.uint8).reshape(-1)[:n]
+        return self.arena[ut].reshape(-1)[:n]
+
+    def _staged(self, part, j: int) -> torch.Tensor:
+        """Fill staging buffer j holding the arena units of part's host blocks in its leading rows and zeros after
+        them (padded rows scatter zeros into the NULL block, as a fresh zeroed buffer did)."""
+        C, n = self.chunk, len(part)
+        buf = self._stage[j]
+        if buf is None:
+            buf = self._stage[j] = torch.zeros((C, self.unit_bytes), dtype=torch.uint8)
+        ut = torch.tensor([self.blocks[hb] for hb, _ in part], dtype=torch.int64)
+        if self._a64 is not None:
+            torch.index_select(self._a64, 0, ut, out=buf.view(torch.int64)[:n])
+        else:
+            buf[:n] = self.arena[ut]
+        if self._stage_hi[j] > n:
+            buf[n:self._stage_hi[j]].zero_()
+        self._stage_hi[j] = n
+        return buf
 
     # ---------------------------------------------------------------------------------------------- fill
     def fill(self, pairs, state=None) -> None:
@@ -191,13 +225,16 @@ class HostKV:
         t0 = time.perf_counter()
         own = [(hb, lb) for hb, gb in pairs if (lb := self._own(gb)) is not None]
         C = self.chunk
-        for i in range(0, len(own), C):
-            part = own[i:i + C]
-            rows = torch.zeros((C, self.unit_bytes), dtype=torch.uint8)
-            rows[:len(part)] = self.arena[torch.tensor([self.blocks[hb] for hb, _ in part], dtype=torch.int64)]
+        parts = [own[i:i + C] for i in range(0, len(own), C)]
+        nxt = self._staged(parts[0], 0) if parts else None
+        for i, part in enumerate(parts):
+            buf = nxt
             idx = [lb for _, lb in part] + [0] * (C - len(part))
-            src = self._h2d(rows.view(torch.bfloat16))
-            self._sync(self._scatter(self.kv_pools, self._i64(idx), src))  # one staging chunk alive at a time
+            src = self._h2d(buf.view(torch.bfloat16))
+            out = self._scatter(self.kv_pools, self._i64(idx), src)
+            if i + 1 < len(parts):  # the next chunk's host gather overlaps this chunk's copy and scatter
+                nxt = self._staged(parts[i + 1], (i + 1) % 2)
+            self._sync(out)  # buffer i % 2 is free again once the scatter that read it is done
         self.stats["fill_blocks"] += len(own)
         self.stats["fill_bytes"] += len(own) * self.unit_bytes
         if state is not None:

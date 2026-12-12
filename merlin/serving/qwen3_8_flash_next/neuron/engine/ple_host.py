@@ -100,6 +100,36 @@ class HostNgramTable:
         self.multipliers = small(f"{p}.layer_multipliers").long().numpy()
         self.sizes = small(f"{p}.ngram_heads_vocab_sizes").long().numpy()
         self.offsets = small(f"{p}.ngram_heads_offsets").long().numpy()
+        self.self_check()
+
+    def reference_embed(self, tokens, ctx) -> torch.Tensor:
+        """embed() the plain way: every row gathered, decoded by the fancy index lut[raw] (startup check, tests)."""
+        ids = self.ids(np.asarray(tokens, np.int64), np.asarray(ctx, np.int64))
+        raw = self._gather(ids.reshape(-1))
+        out = torch.from_numpy(self.lut[raw].view(np.int16)).view(torch.bfloat16)
+        return out.reshape(-1, ids.shape[-1] * self.dim).contiguous()
+
+    def self_check(self, pad: int = 0) -> None:
+        """Startup check of embed()'s fast path (np.take decode, constant rows of a padded tail) against
+        reference_embed on fixed chunks of this table: a padded chunk (pad and EOS tails, EOS inside the window) and a
+        decode-like batch. Raises RuntimeError naming the first differing row."""
+        g = np.random.default_rng(1234)
+        eos = self.cfg.eos_token_id
+        k = self.cfg.ngram_size - 1
+        real = g.integers(0, 150_000, 20)
+        cases = []
+        for tail in (pad, eos):
+            toks = np.concatenate([real, [eos, 7], np.full(42, tail)]).reshape(1, -1)
+            cases.append((toks, g.integers(0, 150_000, (1, k))))
+        cases.append((np.full((1, 16), pad), np.full((1, k), eos)))
+        cases.append((g.integers(0, 150_000, (5, 1)), g.integers(0, 150_000, (5, k))))
+        for toks, ctx in cases:
+            got, want = self.embed(toks, ctx), self.reference_embed(toks, ctx)
+            if got.shape != want.shape or not torch.equal(got.view(torch.int16), want.view(torch.int16)):
+                bad = (got.view(torch.int16) != want.view(torch.int16)).any(-1).nonzero().reshape(-1)[:4].tolist() \
+                    if got.shape == want.shape else f"shape {tuple(got.shape)} vs {tuple(want.shape)}"
+                raise RuntimeError(f"PLE host embed self-check failed on tokens {toks.shape}: rows {bad} differ from "
+                                   "the reference gather")
 
     def prefetch(self) -> threading.Thread:
         """Background read of the whole table into the page cache (MADV_WILLNEED on each shard's read-only mapping;
@@ -117,9 +147,8 @@ class HostNgramTable:
         return ngram_ids(tokens, ctx, self.multipliers, self.sizes, self.offsets, c.eos_token_id, c.ngram_size,
                          c.heads_per_ngram)
 
-    def rows(self, ids: np.ndarray) -> torch.Tensor:
-        """Row ids [..., heads] -> BF16 [..., heads * dim] (heads concatenated)."""
-        flat = np.asarray(ids, np.int64).reshape(-1)
+    def _gather(self, flat: np.ndarray) -> np.ndarray:
+        """Row ids [n] -> the table's raw E4M3 bytes [n, dim] (one fancy read per shard)."""
         if flat.size and (flat.min() < 0 or flat.max() >= self.num_rows):
             raise IndexError("PLE row id out of range")
         raw = np.empty((flat.size, self.dim), dtype=np.uint8)
@@ -130,10 +159,51 @@ class HostNgramTable:
             sel = order[bounds[s]:bounds[s + 1]]
             if sel.size:
                 raw[sel] = self.shards[s][row[sel]]
-        out = torch.from_numpy(self.lut[raw].view(np.int16)).view(torch.bfloat16)
-        return out.reshape(*np.shape(ids)[:-1], np.shape(ids)[-1] * self.dim)
+        return raw
+
+    def _decode_into(self, raw: np.ndarray, out: np.ndarray) -> None:
+        """BF16 bits of raw E4M3 bytes into `out` (int16, raw's shape): the decode LUT read by np.take, bitwise the
+        fancy index lut[raw] (2.3 ms instead of 5.6 at 1024 rows; uint8 indices < 256 never clip)."""
+        np.take(self.lut.view(np.int16), raw, out=out, mode="clip")
+
+    def rows(self, ids: np.ndarray) -> torch.Tensor:
+        """Row ids [..., heads] -> BF16 [..., heads * dim] (heads concatenated)."""
+        flat = np.asarray(ids, np.int64).reshape(-1)
+        raw = self._gather(flat)
+        out = np.empty(raw.shape, dtype=np.int16)
+        self._decode_into(raw, out)
+        return torch.from_numpy(out).view(torch.bfloat16).reshape(*np.shape(ids)[:-1], np.shape(ids)[-1] * self.dim)
+
+    def _const_row(self, v: int) -> torch.Tensor:
+        """The BF16 row [heads * dim] of a position whose whole n-gram window is token v (cached per v)."""
+        cache = self.__dict__.setdefault("_const", {})
+        if v not in cache:
+            k = self.cfg.ngram_size - 1
+            cache[v] = self.rows(self.ids(np.full((1, 1), v, np.int64), np.full((1, k), v, np.int64)))[0, 0].clone()
+        return cache[v]
 
     def embed(self, tokens, ctx) -> torch.Tensor:
-        """tokens [B, T], ctx [B, ngram_size-1] -> BF16 [B * T, heads * dim]: the PLE embedding rows of a step."""
-        e = self.rows(self.ids(tokens, ctx))
-        return e.reshape(-1, e.shape[-1]).contiguous()
+        """tokens [B, T], ctx [B, ngram_size-1] -> BF16 [B * T, heads * dim]: the PLE embedding rows of a step.
+
+        A one-row batch whose tokens end in a run of one value v (a padded prefill chunk: v = the pad token) computes
+        only rows [0, m), m = run start + ngram_size - 1: every later row's n-gram window is v alone, so its row is
+        the cached row of v's window (bitwise the row the full computation gives, the EOS rule included: it reads
+        only the window)."""
+        tokens = np.asarray(tokens, np.int64)
+        ctx = np.asarray(ctx, np.int64)
+        B, T = tokens.shape
+        D = (self.cfg.ngram_size - 1) * self.cfg.heads_per_ngram * self.dim
+        m = T
+        if B == 1 and T > 1:
+            last = tokens[0, -1]
+            diff = np.flatnonzero(tokens[0] != last)
+            run = 0 if diff.size == 0 else int(diff[-1]) + 1  # first index of the trailing run of `last`
+            m = min(T, run + self.cfg.ngram_size - 1)
+        out = torch.empty((B * T, D), dtype=torch.bfloat16)
+        if m:
+            ids = self.ids(tokens[:, :m], ctx)
+            raw = self._gather(ids.reshape(-1))
+            self._decode_into(raw, out.view(torch.int16).numpy()[:B * m].reshape(raw.shape))
+        if m < T:
+            out[m:] = self._const_row(int(tokens[0, -1]))
+        return out
