@@ -110,7 +110,8 @@ def test_agentx_2chip_engine_config():
     d = EngineConfig(**P.engine_kwargs()).to_dict()
     assert (d["world"], d["tp"], d["ep"], d["kv_shards"], d["mtp_k"], d["load_mtp"]) == (8, 8, 8, 4, 0, False)
     assert (d["model_dir"], d["ple_table"], d["gdn_conv_dtype"], d["sample_k"]) == ("/model", "host", "fp32", 64)
-    assert d["layers"] == tuple(range(48)) and d["num_blocks"] == 8193
+    assert d["layers"] == tuple(range(48)) and d["num_blocks"] == 11777
+    assert P.max_chunk_at(131072) == 1024 and P.max_chunk_at(262144) == 512
     # the fused2 GDN decode kernel reads BF16 conv pools: refused with fp32 conv state
     with pytest.raises(ValueError, match="nki_fused2"):
         EngineConfig(**dict(P.engine_kwargs(), impls=dict(EngineConfig().impls, gdn_decode="nki_fused2")))

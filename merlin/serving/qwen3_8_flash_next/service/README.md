@@ -64,8 +64,8 @@ Profile AGENTX_2CHIP (`AgentXFP8Profile`, task qwen-agentx-2chip): the FP8 check
 with the sharded QSA cache (KV head h on chip h), MoE EP8 with the FP8 routed experts dequantized in-graph, the PLE
 n-gram table read from a read-only mapping of the checkpoint on the host (`neuron/engine/ple_host.py`), fp32 GDN
 conv state, no MTP layer, `layer` regions, concurrency 16 (`max_num_seqs` 16, decode buckets [4, 8, 16]),
-prefill buckets [512, 1024] (max_batch_tokens 1024), context buckets [16384, 65536, 131072, 262144], the rest
-as X. Its `/config` has the AgentX contract's keys (`weight_dtype` fp8-checkpoint, `chips` 2, `cores` 8,
+prefill buckets [512, 1024] with 1024 warmed only at C <= 131072 (max_batch_tokens 1024), context buckets
+[16384, 65536, 131072, 262144], 11777 local QSA blocks per rank (1,507,328 tokens), the rest as X. Its `/config` has the AgentX contract's keys (`weight_dtype` fp8-checkpoint, `chips` 2, `cores` 8,
 `bench_concurrency` 16, `tp`/`dp`/`ep`, ...). Layout and HBM sizing: the `AgentXFP8Profile` docstring. Device dry
 run without the service (synthetic stand-in checkpoint): `python -m
 merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun --profile AGENTX_2CHIP --synthetic`.

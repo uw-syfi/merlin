@@ -226,20 +226,25 @@ class AgentXFP8Profile(AgentXProfile):
 
     HBM per rank (24 GiB = 25.77 GB; ~25.4 GB allocatable, j51 failed a 40 MiB allocation at 25.43 GB): weights
     17.71 GB (FP8 experts 15.10, HyperConnections 1.26 (replicated), GDN 0.52, embed + lm_head 0.32, QSA 0.21, router
-    0.13, PLE dense 0.07, shared expert 0.06); QSA cache 8,193 local blocks x 35 KiB x 12 layers = 3.52 GB (k / v,
-    raw-key ring, compressed keys: 26,880 B per replica token; 1,048,576 tokens per replica); 24 state slots + 24
-    snapshot-bank entries (GDN ssm 0.68 GB, conv and PLE conv states); ~1 GB of tensors the runtime holds beyond
-    those after warm-up; the shared scratchpad (the largest NEFF's scratch: one layer's dequantized experts, 0.63 GB,
-    plus the T-row activations), NEFF code and DMA rings. The bucket grid is what AgentX needs and no more, because
-    every warmed shape keeps its NEFFs resident (dry run j77, per shape): chunks of at most 1024 tokens (a 2048 chunk
-    adds 0.2 GB of scratchpad); no 128 chunk (~42 MB per context bucket); no decode B=1 (its T=1 gather_w MoE path
-    alone raises the scratchpad by 0.47 GB; one row runs padded to 4); no 2048 context bucket (dense-regime decode
-    NEFFs carry 20-70 MB of DMA rings; a request's first chunk and contexts under 16,384 run in the 16,384 bucket).
+    0.13, PLE dense 0.07, shared expert 0.06); QSA cache 11,777 local blocks x 35 KiB x 12 layers = 5.07 GB (k / v,
+    raw-key ring, compressed keys: 26,880 B per replica token; 1,507,328 tokens per replica); 24 state slots + 24
+    snapshot-bank entries (GDN ssm 0.68 GB, conv and PLE conv states); after warm-up 1.47 GB outside tensors: the
+    shared scratchpad 1.01 GB (the largest NEFF's scratch: one layer's dequantized experts, 0.63 GB, plus the T-row
+    activations), collectives 0.15, NEFF code 0.17, DMA rings 0.07. Dry run j90 (8,193 blocks): 23.58 GB peak in
+    warm-up and steps on every rank; each local block adds 430,080 B, so 11,777 blocks peak at 25.12 GB, 0.31 GB
+    under the allocation failure. The bucket grid is what AgentX needs and no more, because every warmed shape keeps
+    its NEFFs resident (dry run j77, per shape): chunks of at most 1024 tokens (a 2048 chunk adds 0.2 GB of
+    scratchpad); no 128 chunk (~42 MB per context bucket); no decode B=1 (its T=1 gather_w MoE path alone raises the
+    scratchpad by 0.47 GB; one row runs padded to 4); no 2048 context bucket (dense-regime decode NEFFs carry 20-70 MB
+    of DMA rings; a request's first chunk and contexts under 16,384 run in the 16,384 bucket); the 1024 chunk only up
+    to C = 131,072 (`big_prefill`): at 262,144 it ran 7.8 s per step against 0.74 s for a 512 chunk (j90; its
+    compile takes 400 s), so chunks there are 512 tokens.
     Prefill steps wait after every region (Engine.prefill_sync_every 1): waiting every 2+ regions leaves ~0.95 MB per
     chunk token allocated in the runtime after the step (~1 GB at 1024; Python holds none of it, and only a step that
-    waits after every region releases it), for 10-15% of the prefill step. Which runtime layer keeps it is open.
-    At C16 1,048,576 tokens hold 11 sessions at the corpus median (88.8k input + output) or 16 at <= 65,536 tokens
-    each; admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
+    waits after every region releases it), for 10-15% of the prefill step. Which runtime layer keeps it is open. With
+    it, the runtime holds 27 MB of tensors beyond Python's after warm-up (1.2 GB in j77 with a wait every 8).
+    At C16 1,507,328 tokens hold 16 sessions of up to 94,208 tokens each (the corpus median is 89.2k input + output,
+    the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
     model: ClassVar[str] = FP8_MODEL
 
     chips: int = 2
@@ -277,9 +282,9 @@ PROFILES = {
     "AGENTX_2CHIP": AgentXFP8Profile(
         "AGENTX_2CHIP", attn_dp=1, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(512, 1024),
         draft_tokens=0, decode_buckets=(4, 8, 16), context_buckets=(16384, 65536, 131072, 262144),
-        num_blocks=8193, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
+        num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
         moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="all_reduce", world=8, replicas=1, chips=2,
-        bench_concurrency=16),
+        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}),
 }
 
 
