@@ -262,13 +262,15 @@ class AgentXFP8Profile(AgentXProfile):
     The fused HC kernels (`hc_mix` "nki_fused") add 0.13 GB of weights per rank for their layouts (up^T
     zero-padded to 384 rows), also not in j90's numbers.
 
-    Host DRAM per rank: a 12 GiB host KV tier (`host_kv_bytes`; engine/host_kv.py, service/prefix_cache.py "Host
+    Host DRAM per rank: an 8 GiB host KV tier (`host_kv_bytes`; engine/host_kv.py, service/prefix_cache.py "Host
     tier") keeps evicted prefix entries (all four QSA block rows of the rank's shard, 430,080 B per block, and the
     entry's 14.9 MB GDN/PLE state) for a restore instead of a recompute. The arena is a hard cap that a busy replica
-    fills within minutes: 96 GiB = 103 GB private per replica. That fits the task's 150 GB private budget while the
-    replica's other private memory stays <= 42 GB (150 - 103 - 5 margin); above that, 8 GiB (a CPU replay of the
-    corpus at C16: prefix hit 0.834 at 8 GiB, 0.847 at 12 GiB, 0.556 without the tier). The PLE table's pages are
-    shared page cache, not private."""
+    fills within minutes (its pages are committed on first write, so it does not show after warm-up). 12 GiB per rank
+    (96 GiB = 103 GB private per replica) fits the task's 150 GB private budget only while the replica's other private
+    memory stays <= 42 GB (150 - 103 - 5 margin); above that, 8 GiB (a CPU replay of the corpus at C16: prefix hit
+    0.834 at 8 GiB, 0.847 at 12 GiB, 0.556 without the tier). The other private memory is ~51 GB per replica (dry run
+    j90: RssAnon 6.2-6.6 GB per rank after warm-up), so 8 GiB: 64 GiB = 69 GB of tier, ~120 GB private in all. The
+    PLE table's pages are shared page cache, not private."""
     model: ClassVar[str] = FP8_MODEL
 
     chips: int = 2
@@ -317,7 +319,7 @@ PROFILES = {
         num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
         moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
         replicas=1, chips=2,
-        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}, host_kv_bytes=12 << 30),
+        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}, host_kv_bytes=8 << 30),
 }
 
 
