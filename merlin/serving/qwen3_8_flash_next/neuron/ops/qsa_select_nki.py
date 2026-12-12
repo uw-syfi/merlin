@@ -1,7 +1,7 @@
 """QSA prefill selection as a group mask, one NKI kernel (qsa.md "Round 9"). Plain function: the caller applies
 `nki.jit` and launches it on the LNC2 grid (`[2]`, the 128-row tiles split over the programs).
 
-`qsa_select_mask(vals, small)` -> mask [T, NG] bf16 0 / 1 = `qsa._topk_exact(vals, 512, qsa._kth_radix(vals, 512))`,
+`qsa_select_mask(vals, small)` -> mask [T, NG] bf16 0 / 1 = `qsa.tie_quota_mask(vals, qsa.kth_largest(vals, 512), 512)`,
 with every row whose `small` flag is 1 (at most 512 visible groups) keeping exactly its finite (visible) entries:
 `qsa.indexer_select_mask`'s set on the same `vals`.
 

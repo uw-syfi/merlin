@@ -822,6 +822,95 @@ def _group_select_mask(idx, NG):
     return counts.reshape(B, Tq, H * L)[..., :NG] > 0
 
 
+# ----------------------------------------------------------------------------- exact top-k by counting
+# One implementation of "the exact k-th largest value and the lower-index-first tie quota", shared by the unsharded
+# masked select (`indexer_select_mask`, the torch reference of `qsa_select_nki`) and the sharded selection
+# (`qsa_sharded`, compiled on device for every long-context front). Every step is a compare-and-count over exact fp32
+# integers (no sort, no scatter, no cumsum), so the result is exact for any accumulation order.
+def _key16(v):
+    """v fp32 (-0.0 already canonicalised to +0.0) -> (hi, lo) fp32 integers in [0, 65,536): the halves of the
+    order-preserving 32-bit key u = hi * 2^16 + lo (u(a) < u(b) iff a < b). Bitwise AND of the int32 bit pattern
+    (bit-pattern ops, exact on every engine; no shift) and fp32 arithmetic on integers below 2^17 (exact)."""
+    b = v.view(torch.int32)
+    hi = (b & -65536).to(torch.float32) * (1.0 / 65536)                 # signed high half: k * 2^16, |k| <= 2^15
+    lo = (b & 65535).to(torch.float32)
+    neg = hi < 0                                                         # negative value: complement the 31 low bits
+    return torch.where(neg, -1.0 - hi, hi + 32768.0), torch.where(neg, 65535.0 - lo, lo)
+
+
+def _count(m):
+    """m [..., N] bool -> [..., 1] fp32 per-row count (exact integers <= N)."""
+    return m.to(torch.float32).sum(dim=-1, keepdim=True)
+
+
+def kth_largest(v, k: int):
+    """v [..., N] fp32 (no NaN, N >= k) -> [..., 1]: max(the exact k-th largest value, _NEG), a zero as +0.0.
+
+    Bisection on the order-preserving key: the largest K with #(key >= K) >= k, 16 steps on the high halves, then 16
+    on the low halves of the keys with that high half; the value is read back from the attained key (amax over a
+    _NEG fill, so a row with fewer than k values above -1e30 gets _NEG)."""
+    v = torch.where(v == 0, torch.zeros_like(v), v)                      # -0.0 -> +0.0 (one key per zero)
+    hi, lo = _key16(v)
+    kh = torch.zeros_like(v[..., :1])                                    # #(hi >= 0) = N >= k
+    for b in range(15, -1, -1):
+        c = kh + float(1 << b)
+        kh = torch.where(_count(hi >= c) >= k, c, kh)                    # kh: the k-th largest high half
+    above = _count(hi > kh)
+    ll = torch.where(hi == kh, lo, torch.full_like(lo, -1.0))           # low halves of the keys with high half kh
+    kl = torch.zeros_like(kh)                                            # above + #(ll >= 0) = #(hi >= kh) >= k
+    for b in range(15, -1, -1):
+        c = kl + float(1 << b)
+        kl = torch.where(above + _count(ll >= c) >= k, c, kl)            # (kh, kl): the k-th largest key
+    return torch.where(ll == kl, v, torch.full_like(v, _NEG)).amax(dim=-1, keepdim=True)
+
+
+PREFIX_W = 128  # block width of the running count (`prefix_count`)
+
+
+def prefix_count(m):
+    """m [..., N] bool (N % 128 == 0) -> inclusive running count along the last dim, fp32 (exact integers): 0/1 bf16
+    times a triangular 128 x 128 matrix within blocks (counts <= 128 are exact in bf16) plus exclusive fp32 block
+    offsets from a strictly triangular matrix. Scatter- and cumsum-free."""
+    *lead, N = m.shape
+    W = PREFIX_W
+    assert N % W == 0, N
+    nb, R = N // W, m.numel() // N
+    a, b = torch.arange(W, device=m.device), torch.arange(nb, device=m.device)
+    tri = (a[:, None] <= a[None, :]).to(torch.bfloat16)                          # [i, j] = 1 for i <= j
+    within = torch.matmul(m.to(torch.bfloat16).reshape(R * nb, W), tri).float().view(R, nb, W)
+    offs = torch.matmul(within[..., W - 1].contiguous(), (b[:, None] < b[None, :]).to(torch.float32))
+    return (within + offs[..., None]).view(*lead, N)
+
+
+def tie_quota_mask(v, thr, k: int):
+    """Exact top-k membership given thr = the k-th largest value (`kth_largest`): everything above thr plus the first
+    (lowest index) k - #(v > thr) entries equal to thr: the set a stable descending sort keeps."""
+    tied = v == thr
+    return (v > thr) | (tied & (prefix_count(tied) <= k - _count(v > thr)))
+
+
+def _topk_torch_vi(x, k):
+    """`_topk_torch` with its values: (values, int64 indices); the values come from torch.topk itself."""
+    NG = x.shape[-1]
+    if NG > TOPK_SPLIT and NG % TOPK_SPLIT == 0:
+        nc = NG // TOPK_SPLIT
+        v, i = torch.topk(x.reshape(*x.shape[:-1], nc, TOPK_SPLIT), k, dim=-1, sorted=False)
+        i = i + (torch.arange(nc, device=x.device) * TOPK_SPLIT)[:, None]
+        vv, j = torch.topk(v.flatten(-2), k, dim=-1, sorted=False)
+        return vv, torch.gather(i.flatten(-2), -1, j)
+    return torch.topk(x, k, dim=-1, sorted=False)
+
+
+def _topk_nki_vi(x, k):
+    """`_topk_nki` with its values: vllm_neuron's NKI top-k -> (values, int64 indices); the values are the kernel's own
+    outputs (no gather by the indices)."""
+    from vllm_neuron.functional.topk import topk
+
+    shp = x.shape
+    val, idx = topk(x.reshape(-1, shp[-1]), k, dim=-1, gather_dim=-1)
+    return val.reshape(*shp[:-1], k), idx.reshape(*shp[:-1], k).long()
+
+
 # ----------------------------------------------------------------------------- masked prefill (round 9)
 # Appended at the end (compile-cache hygiene, round 8). Opt-in (engine impl `qsa_prefill_attn="nki_masked"`; the
 # default "auto" never takes it): for 2048 < C <= 8192 the prefill front returns the group mask itself (exact radix
@@ -830,7 +919,6 @@ def _group_select_mask(idx, NG):
 MASKED_MAX_C = 8192
 MASKED_SB = 2048  # keys per kernel superblock (C must be a multiple)
 MASKED_T = 256  # chunk rows: a multiple of the select kernel's 128-row tiles x its 2 programs (qsa_select_nki asserts it)
-_INT_MIN = -(2 ** 31)
 
 
 def masked_prefill_ok(C: int, T: int, Hkv: int) -> bool:
@@ -839,54 +927,17 @@ def masked_prefill_ok(C: int, T: int, Hkv: int) -> bool:
     return BUDGET < C <= MASKED_MAX_C and C % MASKED_SB == 0 and T % MASKED_T == 0 and Hkv == 1
 
 
-def _order_key(s):
-    """fp32 -> int32 with the same total order (-0.0 < +0.0; no NaNs here)."""
-    i = s.view(torch.int32)
-    return torch.where(i < 0, i ^ 0x7FFFFFFF, i)
-
-
-def _key_f32(k):
-    """Inverse of `_order_key`: int32 order key -> fp32."""
-    return torch.where(k < 0, k ^ 0x7FFFFFFF, k).view(torch.float32)
-
-
-def _kth_radix(vals, k: int):
-    """vals fp32 [..., P] (no NaN, no -0.0) -> the exact k-th largest value [...] (glmflash dsa._kth_radix, bits=1).
-
-    lo = the largest order key with count(vals >= key) >= k: the sign first, then 31 binary passes; the counts compare
-    fp32 values against each candidate's fp32 image (the key order is the fp32 order once -0.0 is canonicalised).
-    A row with fewer than k finite values ends at a key below -FLT_MAX (NaN image); callers override those rows."""
-    big = (vals >= 0).to(torch.float32).sum(-1) >= k
-    lo = torch.where(big, torch.zeros_like(big, dtype=torch.int32), torch.full_like(big, _INT_MIN, dtype=torch.int32))
-    for sh in range(30, -1, -1):
-        cand = lo + (1 << sh)
-        c = (vals >= _key_f32(cand)[..., None]).to(torch.float32).sum(-1)
-        lo = torch.where(c >= k, cand, lo)
-    return _key_f32(lo)
-
-
-def _topk_exact(vals, k: int, kth):
-    """Top-k membership given the k-th largest value: everything above kth plus the first (lowest index) k - #above
-    entries equal to kth (fp32 0/1 arithmetic; counts <= P exact)."""
-    kk = kth[..., None]
-    gt = (vals > kk).to(torch.float32)
-    eq = (vals == kk).to(torch.float32)
-    need = k - gt.sum(-1, keepdim=True)
-    rank = torch.cumsum(eq, dim=-1)
-    return (gt + eq * (rank <= need).to(torch.float32)) > 0
-
-
 def indexer_select_mask(scores, positions):
     """scores [B, Tq, NG] fp32, positions [B, Tq] -> group mask [B, Tq, NG] bool.
 
     The set `_select` keeps (its group ids with gvalid), as a mask: the top 512 of the same tie-lowered values
     (score - col * 1e-30 for visible groups); every visible group when at most 512 are visible. Exact ties left after
-    the lowering go to the lower group (the reference's stable sort)."""
+    the lowering go to the lower group (the reference's stable sort): `kth_largest` + `tie_quota_mask`, the counting
+    primitives the sharded selection (`qsa_sharded`) uses."""
     vis, visible, vals = _select_vals(scores, positions)
     if vals is None:
         return vis
-    kth = _kth_radix(vals, TOPK_GROUPS)
-    top = _topk_exact(vals, TOPK_GROUPS, kth)
+    top = tie_quota_mask(vals, kth_largest(vals, TOPK_GROUPS), TOPK_GROUPS)
     return vis & (top | (visible <= TOPK_GROUPS)[..., None])
 
 
