@@ -16,11 +16,13 @@ from pathlib import Path
 from typing import Any
 
 from . import lifecycle
+from .agentx_scheduler import AgentXScheduler
 from .profiles import PROFILES, WORLD
 from .protocol import join_records, parse_records
 from .scheduler import Scheduler
 
 IDLE_WAIT_S = 0.005  # leader's inbox wait when the replica has no request at all
+STATS_PERIOD_S = 0.5  # AgentX leader -> frontend scheduler statistics (/state, /metrics)
 
 
 @dataclass(frozen=True)
@@ -118,7 +120,7 @@ class Timeline:
         self.t0 = time.perf_counter()
         self.n = 0
 
-    def step(self, ts: float, t_x: float, n_records: int, info, sched: Scheduler) -> None:
+    def step(self, ts: float, t_x: float, n_records: int, info, sched) -> None:
         fw = info.forwards or []
         n_dec, n_pre, L = info.n_dec, info.n_pre, sched.L
         row = dict(
@@ -139,9 +141,16 @@ class Timeline:
         self.n += 1
 
 
+def make_scheduler(profile, eng, ecfg, **kw):
+    """The profile's scheduler: AgentX (prefix cache, sampling) or the seed scheduler."""
+    if profile.agentx:
+        return AgentXScheduler(eng, ecfg, profile=profile, **kw, **profile.scheduler_knobs())
+    return Scheduler(eng, ecfg, **kw, **profile.scheduler_knobs())
+
+
 def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready=None) -> None:
-    """Warm the seed shape grid, load the slot-reset region for every DP group, pass the startup barrier, report
-    readiness (leader) and serve forever. The caller constructed exactly one engine for this rank."""
+    """Warm the profile's shape grid, load the slot-reset (and, AgentX, slot/bank copy) regions, pass the startup
+    barrier, report readiness (leader) and serve forever. The caller constructed exactly one engine for this rank."""
     profile = PROFILES[spec.profile]
     set_phase(spec, lifecycle.PHASE_WARMUP)
     t_w = time.time()
@@ -158,6 +167,8 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
     if failed:
         raise RuntimeError(f"{len(failed)} warmup shape(s) failed: {failed[:3]}")
     set_phase(spec, lifecycle.PHASE_RESET)
+    if profile.agentx:  # prefix restore and snapshots copy slots (and bank entries): load those regions too
+        eng.warm_copy()
     # new_request zeroes the slots of its own group with a compiled reset region: load it now (once per DP group on
     # every rank, so the replicated allocators stay identical and are restored before the first live request).
     for g in range(eng.n_groups):
@@ -167,7 +178,7 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
     set_phase(spec, lifecycle.PHASE_READY)
     log(f"warm-up {warm_s:.0f}s ({len(shapes)} shapes); replica ready")
     ready = dict(config=ecfg.to_dict(), n_groups=eng.n_groups, warmup_s=warm_s,
-                 shapes=[list(s) for s in shapes], weight_bytes=eng.weight_bytes,
+                 shapes=[list(s) for s in shapes], kv_layout=eng.kv_layout(), weight_bytes=eng.weight_bytes,
                  pool_bytes=eng.pool_bytes, pid=os.getpid(),
                  visible_cores=os.environ.get("NEURON_RT_VISIBLE_CORES"),
                  root_comm_id=os.environ.get("NEURON_RT_ROOT_COMM_ID"),
@@ -186,23 +197,26 @@ def serve_replica(eng, ecfg, spec: RankSpec, *, block: int, ready: dict) -> None
         def emit(kind, items, t):
             put((kind, items, t))
 
-    sched = Scheduler(eng, ecfg, block=block, emit=emit, trace=leader and spec.timeline,
-                      **profile.scheduler_knobs())
+    sched = make_scheduler(profile, eng, ecfg, block=block, emit=emit, trace=leader and spec.timeline)
     exch = RecordExchange(leader, spec.inbox if leader else None)
     timeline = None
     if leader and spec.timeline:
         header = dict(type="header", name=f"service_{spec.profile}_r{spec.replica}", replica=spec.replica)
         header.update(profile.config_json())
+        header.update(profile.scheduler_knobs())
         header.update(world=WORLD, dp_mode=profile.dp_mode, moe_a2a_cf=profile.moe_a2a_cf,
-                      region_granularity=profile.granularity, max_num_seqs_per_group=sched.max_seqs,
-                      min_chunk=profile.min_chunk, kv_block=block,
+                      region_granularity=profile.granularity, max_num_seqs_per_group=sched.max_seqs, kv_block=block,
                       step_structure="decode forward (+MTP) then prefill forward (+MTP)",
                       warmup_s=ready.get("warmup_s"), impls=dict(ecfg.impls),
                       exec_barrier=os.environ.get("NEURON_RT_DISABLE_EXECUTION_BARRIER") != "1",
                       start_unix=time.time())
         timeline = Timeline(Path(spec.log_dir) / f"timeline_r{spec.replica}.jsonl", header)
+    stats = leader and profile.agentx
     if leader:
         spec.outbox.put(("ready", ready, time.time()))
+    if stats:
+        emit("stats", sched.stats(), time.time())
+    last_stats = time.monotonic()
     set_phase(spec, lifecycle.PHASE_SERVING)
     while True:
         ts = time.perf_counter()
@@ -211,3 +225,6 @@ def serve_replica(eng, ecfg, spec: RankSpec, *, block: int, ready: dict) -> None
         info = sched.step(records)
         if info is not None and timeline is not None:
             timeline.step(ts, t_x, len(records), info, sched)
+        if stats and time.monotonic() - last_stats >= STATS_PERIOD_S:
+            emit("stats", sched.stats(), time.time())
+            last_stats = time.monotonic()

@@ -1,4 +1,5 @@
-"""Supervisor: the service's main process. No torch, no Neuron and no engine imports here.
+"""Supervisor: the service's main process. No Neuron and no engine imports here (an AgentX profile's frontend loads
+the model's tokenizer through transformers in background threads, which may import CPU torch).
 
 Lifecycle: parse args -> own SIGTERM/SIGINT -> become child subreaper -> bind the HTTP socket -> spawn 2 x 32 rank
 processes -> serve HTTP on one asyncio loop while monitoring every rank -> on SIGTERM (or a fatal rank death):
@@ -48,7 +49,7 @@ class _Parser(argparse.ArgumentParser):
 
 def parse_args(argv=None):
     ap = _Parser(prog="python -m flashnext.service",
-                 description="Live HTTP service around the frozen flashnext-neuron engine (2 replicas x 32 cores).")
+                 description="Live HTTP service around the flashnext-neuron engine (2 replicas x 32 cores).")
     ap.add_argument("--profile", required=True, choices=sorted(PROFILES), help="frozen serving profile")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, required=True)
@@ -244,6 +245,7 @@ class Supervisor:
             self._on_stop_signal(self.stop_signal)
             return self.exit_code
         self.frontend = Frontend(self.profile, self.inboxes, self.log_dir, log=self.log)
+        self.frontend.start()  # AgentX: the tokenizers load while the ranks warm up
         try:
             server = await asyncio.start_server(self.frontend.handle, sock=self.sock, limit=STREAM_LIMIT,
                                                 backlog=1024)
@@ -283,6 +285,7 @@ class Supervisor:
                       + "; ".join(problems), replica=k)
             return
         self.ready[k] = info
+        self.frontend.set_ready_info(k, info)
         self.log(f"replica {k} ready: {info.get('n_groups')} DP groups, warm-up {info.get('warmup_s', 0):.0f}s, "
                  f"{len(info.get('shapes') or [])} shapes, leader pid {info.get('pid')}")
         if all(r is not None for r in self.ready):
