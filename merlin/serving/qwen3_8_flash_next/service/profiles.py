@@ -12,7 +12,8 @@ A, B and X: the BF16 checkpoint, 2 replicas x 32 ranks, MoE EP32 with all-gather
 reduce-scatter/all-gather TP.
 AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8 at
 /model) on ONE replica of 2 chips = 8 ranks, attention TP8 x DP1 (both KV heads' tokens sequence-sharded over their
-chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts dequantized in-graph, the PLE n-gram table read from a
+chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`, neuron/engine/config.py
+`AGENTX_2CHIP_IMPLS`: the active experts only at decode, grouped dequant at prefill), the PLE n-gram table read from a
 read-only mapping of the checkpoint on the host, fp32 GDN conv state, concurrency 16, /config with the AgentX
 contract's keys (CONTRACT-agentx.md).
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
@@ -244,7 +245,10 @@ class AgentXFP8Profile(AgentXProfile):
     waits after every region releases it), for 10-15% of the prefill step. Which runtime layer keeps it is open. With
     it, the runtime holds 27 MB of tensors beyond Python's after warm-up (1.2 GB in j77 with a wait every 8).
     At C16 1,507,328 tokens hold 16 sessions of up to 94,208 tokens each (the corpus median is 89.2k input + output,
-    the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
+    the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py).
+    The routed experts are read as FP8 (`moe_routed` "fp8", AGENTX_2CHIP_IMPLS): the MoE regions' shared
+    scratchpad is <= 201 MB (prefill, 8-group dequant; 67 MB at decode), where the whole-layer dequant needed
+    0.67-1.54 GB (bench_moe_fp8.py, j81); the j90 numbers above were measured with the whole-layer dequant."""
     model: ClassVar[str] = FP8_MODEL
 
     chips: int = 2
@@ -265,8 +269,10 @@ class AgentXFP8Profile(AgentXProfile):
         return cfg
 
     def engine_kwargs(self) -> dict:
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS
+
         return dict(super().engine_kwargs(), model_dir=self.model_dir, ple_table="host", gdn_conv_dtype="fp32",
-                    load_mtp=False)
+                    load_mtp=False, impls=dict(AGENTX_2CHIP_IMPLS))
 
 
 PROFILES = {

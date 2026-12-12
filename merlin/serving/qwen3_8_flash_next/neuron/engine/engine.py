@@ -115,6 +115,11 @@ class Engine:
                 self.ple_host.prefetch()
         if W["format"] == "fp8":  # in-graph FP8 dequantization: device self-test before serving
             moe_ops.fp8_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, log=log)
+            routed = ecfg.impls.get("moe_routed")
+            if getattr(moe_ops.IMPLS["routed_experts"].get(routed), "fp8_native", False):  # new kernel: self-test
+                rows = sorted({1, max(ecfg.decode_buckets), min(ecfg.prefill_buckets), max(ecfg.prefill_buckets)})
+                moe_ops.fp8_routed_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, rows=rows,
+                                             routed=routed, log=log)
         if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test first
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
             gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, log=log)

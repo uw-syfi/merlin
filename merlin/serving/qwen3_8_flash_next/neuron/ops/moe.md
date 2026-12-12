@@ -652,6 +652,89 @@ Two step-level changes measured at profile X (attention DP4 x TP8, EP32, `E_L` =
   the original call.
 
 
+### FP8 experts without the whole-layer dequant: `fp8` (AGENTX_2CHIP, EP8, `E_L` = 64)
+Before: `moe_block` dequantized all 64 local experts of the layer to BF16 in-graph on every call (`expert_weights`,
+0.63 GB written and read again per MoE layer and step, the same bytes as the NEFF's scratch transient), then ran
+`routed_auto` on them. `routed_auto`'s decode thresholds were tuned at EP32 (`E_L` = 16): at `E_L` = 64 it takes
+`nki_tkg` for 2 <= T <= 10, ~3x slower than `active` there (plan 3 probe, j41: 68 ms per 48-layer step at B8).
+
+Now (`moe_routed` "fp8", engine/config.py `AGENTX_2CHIP_IMPLS`, the profile's engine kwargs): `moe_block` hands an
+FP8-native impl (attribute `fp8_native`) the weight dict instead of dequantized tensors.
+- **Decode, T <= 64: `routed_active_fp8`**, the NKI kernel `moe_active_fp8_nki.moe_active_fp8_tkg`: `active`'s
+  on-device active list and loop (static shapes, runtime trip count), but each trip and program computes two experts
+  straight from their FP8 bytes and 128 x 128 block scales. Weights stationary (FP8 [128, 128] tiles, each exactly
+  one scale block), rows moving: the block scale folds into the moving rows (x * s_gu, one BF16 rounding), gate/up
+  come out transposed (I on partitions), which is the down projection's moving layout, so no transposes; h = silu(g)
+  * u * affinity in fp32, then h * s_dn rounded once to BF16 per (I block, H block), down accumulates over I blocks in
+  PSUM and the expert sum in an fp32 SBUF accumulator. Scales and the affinity row reach every partition by a
+  stream-shuffle broadcast. One accumulation group per 2 KiB PSUM bank at offset 0 (6 banks). Two experts per trip
+  in separate buffers so the second expert's weights stream while the first computes. Only the active experts'
+  bytes are read: B16 ~17.5 of 64 experts x 4.9 MB FP8 instead of 64 x (4.9 MB read + 9.8 MB written + 9.8 MB read).
+- **Prefill, T > 64: `routed_fp8_grouped`**: at T >= 128 nearly every local expert is active (T = 128: 49 of 64,
+  T >= 512: all 64), so reading only the active experts saves little there; the layer is dequantized in
+  FP8_PREFILL_GROUPS = 8 groups of 8 experts, each run by `routed_auto` with its own expert_start and summed in fp32
+  (same routing, every assignment once). neuronx-cc keeps the groups sequential: the region's shared scratchpad is
+  one group's dequantized experts plus the routed kernel's own (table below). Two 64-row kernel calls for the
+  128-row bucket passed the routed-only self-test but fail to compile inside `moe_block` (neuronx-cc 2.28
+  NCC_ILSA902 LegalizeSundaAccess, j81), so prefill does not use the kernel.
+- **BF16 tensors** (BF16 checkpoint, or the all-to-all stage, which dequantizes itself): `routed_auto` with the
+  `E_L` = 64 decode choice, `active` for 2 <= T <= 32.
+- Numerics: the FP8 kernel rounds x * s and h * affinity * s to BF16 where the dequant path rounds w * s and
+  h * affinity; on real layer-1 experts (host emulation of the kernel's dataflow) it is 3.1e-3 from the fp32
+  reference against the dequant path's 5.1e-3, 5.6-6.0e-3 between the two. Within the BF16 operator tolerance (2e-2),
+  not bitwise.
+- Checks: the engine's startup self-test `fp8_routed_self_test` (the rank's real layer weights; rows 1, the largest
+  decode bucket, the smallest and largest prefill buckets (1, 16, 128, 2048 at AGENTX_2CHIP) with uniform routing,
+  T = 1 with no local expert (exact 0), T = 16 with all 64 local experts active; rel < 2e-2, every row < 1e-1, exact
+  0 on rows with no local expert; raises on a mismatch), `tests/test_moe_active_fp8.py` (host emulation of the
+  kernel's dataflow and schedule), `bench/bench_moe_fp8.py` (device microbench of the region, current vs new, with
+  each region's shared scratchpad measured alone in a fresh process), `bench/agree_moe_fp8.py` (greedy agreement of
+  the engine). The self-test's reference is the host fp32 sum on the exactly dequantized bytes
+  (`routed_fp8_reference`), so the test leaves nothing on the device. Both device references cost HBM for the
+  process's life: dequantizing in-graph loads a NEFF whose 0.63 GB scratch sizes the shared scratchpad, and
+  dequantizing in a region of its own makes the 0.63 GB layer an input of the compiled reference region, which keeps
+  its inputs alive. In j88 the second form left the constructed engine 629 MB of tensors above the current path's.
+- Device results (j79 / j81, one LNC2 core, layer 1, EP8 rank 0's real FP8 experts, the layer's router on random
+  N(0, 1) rows; MoE region = `moe_block`: router + routed + shared expert, before the all-reduce; device time from
+  the NRT system profile, median of 30 (prefill 10); shared scratchpad of the region loaded alone):
+
+  | rows | active experts | current ms | new ms | speedup | current scratch MB | new scratch MB | new rel vs current |
+  |---|---|---|---|---|---|---|---|
+  | decode 1 | 2 | 10.91 | 0.173 | 63x | 1543 | 67 | 3.9e-3 |
+  | decode 4 | 8 | 4.11 | 0.259 | 15.9x | 1007 | 67 | 4.7e-3 |
+  | decode 8 | 12 | 4.71 | 0.308 | 15.3x | 1007 | 67 | 4.2e-3 |
+  | decode 16 | 10 | 4.07 | 0.312 | 13.1x | 805 | 67 | 3.2e-3 |
+  | decode 64 | 35 | 9.25 | 0.845 | 10.9x | 336 | 67 | 4.0e-3 |
+  | prefill 128 | 49 | 42.70 | 2.26 | 18.9x | 671 | 67 | 2.0e-3 |
+  | prefill 512 | 64 | 7.87 | 7.90 | 1.00x | 805 | 134 | 1.9e-3 |
+  | prefill 2048 | 64 | 8.19 | 9.40 | 0.87x | 805 | 201 | 1.9e-3 |
+
+  The current decode cost is the whole-layer dequant (~3.7 ms of every call): the selection fix alone (`active` on
+  the dequantized layer) changes B4 / B8 / B16 by 0.09 / 0.59 / 0.00 ms. The current T = 128 prefill is
+  `einsum_all` over 64 experts, whose cost grows much faster than E_L (8 groups of 8: 2.26 ms). The process's shared
+  scratchpad is its largest region's: the current MoE regions put it at >= 1.54 GB once a B1 decode region loads
+  (671 MB after the first warm-up shape, prefill 128, as plan 1's dry run saw); the new ones at 201 MB (T = 2048
+  prefill), 67 MB for every decode region. The FP8 kernel's time grows with the active experts: ~0.09 ms fixed
+  (router, shared expert, launch) + ~42 us per expert per program (two programs).
+- Engine results (j91 on this branch's head, j88 before the self-test change; the AgentX FP8 profile's 8 ranks
+  with the real checkpoint, QSA pool 4097 blocks, a 29-token chat prompt; `current` = moe_routed "auto", `new` =
+  "fp8", run one after the other). Greedy tokens agree, all 48 of 48 at B1, in both jobs and identical across them.
+  B16 rows are identical across the batch in both variants. The startup self-test passes on all 8 ranks: rel vs the
+  host fp32 reference 2.8-3.3e-3 at T = 1, 3.0-3.2e-3 at T = 16, 4.7-5.0e-3 at T = 128 and 2048, 2.9-3.1e-3 with
+  all experts active, and exactly 0 with no local expert. Wall time per step (the eager engine's step time, not the
+  served latency): B1 553 -> 34 ms, B16 264 -> 83 ms. Rank 0, MB:
+
+  | point | current tensors | current scratch | current total | new tensors | new scratch | new total |
+  |---|---|---|---|---|---|---|
+  | constructed | 20255 | 0 | 20269 | 20255 | 201 | 20484 |
+  | after prefill | 20386 | 671 | 21254 | 20386 | 201 | 20706 |
+  | after B1 decode | 20278 | 1543 | 22065 | 20278 | 201 | 20636 |
+  | after B16 decode | 20295 | 1543 | 22173 | 20295 | 201 | 20742 |
+
+  Peak during B16: 22259 -> 20827 MB, 1.43 GB freed per rank (shared scratchpad 1342 MB, NEFF code 65 MB). In j88
+  the device self-test reference had kept 629 MB of tensors, and the freed HBM was 0.80 GB.
+
+
 ## Kernel limitations (exact errors)
 - **nkilib router_topk (k <= 8)**: `_nki_router_impl` (the public `vllm_neuron.functional.router` has
   `_can_use_kernel` hard-wired to `return False`, "TODO: Remove this after debugging compilation issue on TRN3")

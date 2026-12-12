@@ -20,8 +20,9 @@ Checkpoint format (`checkpoint_format`, from config.json's quantization_config):
 per expert and projection with 128 x 128 `weight_scale_inv` blocks; every other tensor BF16). FP8 routed experts stay
 FP8 on the device in Trainium's e4m3 re-encoding (ops/fp8.py) with fp32 block scales, w_gu / w_down plus w_gu_s /
 w_down_s in the BF16 layout (ops/moe.py `shard_experts_fp8`), and are dequantized in-graph per layer
-(ops/moe.py `expert_weights`). The FP8 checkpoint's n-gram table is served from host memory (ple_table "host",
-engine/ple_host.py): the device holds only the dense PLE weights.
+(ops/moe.py `expert_weights`), except under an FP8-native routed impl (`moe_routed` "fp8": the active experts' FP8
+bytes read directly at decode, grouped dequant at prefill). The FP8 checkpoint's n-gram table is served from host
+memory (ple_table "host", engine/ple_host.py): the device holds only the dense PLE weights.
 """
 
 from __future__ import annotations

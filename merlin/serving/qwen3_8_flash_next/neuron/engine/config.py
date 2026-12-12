@@ -23,6 +23,12 @@ DEFAULT_IMPLS = {
     "lm_head_argmax": "torch",
 }
 
+# The 2-chip AgentX replica (EP8: 64 local experts per rank, FP8 checkpoint; the boot profile AGENTX_2CHIP passes
+# these): the routed experts read their FP8 bytes directly (ops/moe.py `routed_fp8`: the active-expert FP8 kernel at
+# decode, grouped dequant at prefill) instead of dequantizing the whole layer every step; it also replaces
+# routed_auto's EP32-tuned decode choice (nki_tkg at 2-10 rows per rank). Self-tests on the device at engine start.
+AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8")
+
 GRANULARITIES = ("op", "mixer", "layer", "block")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
 # [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 regions per step; the 11 middle
