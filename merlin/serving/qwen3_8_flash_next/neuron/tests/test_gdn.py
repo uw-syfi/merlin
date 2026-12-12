@@ -326,8 +326,8 @@ def test_unit_lower_inverse_cpu():
 # ------------------------------------------------------------------------------------------------ whole mixer
 
 
-def _pools(dims, n, conv=None, ssm=None):
-    cp, sp = G.new_state_pools(n, dims, "cpu")
+def _pools(dims, n, conv=None, ssm=None, conv_dtype=torch.bfloat16):
+    cp, sp = G.new_state_pools(n, dims, "cpu", conv_dtype)
     if conv is not None:
         cp[: conv.shape[0]] = conv
         sp[: ssm.shape[0]] = ssm
@@ -532,11 +532,15 @@ class _SimKernel:
             t = t.detach().cpu().contiguous()
             return t.float().numpy().astype(ml_dtypes.bfloat16) if t.dtype == torch.bfloat16 else t.numpy().copy()
 
+        def to_torch(o):  # bf16 outputs come back as ml_dtypes arrays; fp32 ones (an fp32 conv pool's) as they are
+            t = torch.from_numpy(o.astype("float32"))
+            return t if o.dtype == "float32" else t.to(torch.bfloat16)
+
         def call(*args):
             arrs = [np_(a) for a in args]
             yh, new_conv = nki.simulate(nki.jit(K.gdn_decode_fused_tkg))[grid](*arrs)
             args[2].copy_(torch.from_numpy(arrs[2]))
-            return tuple(torch.from_numpy(o.astype("float32")).to(torch.bfloat16) for o in (yh, new_conv))
+            return to_torch(yh), to_torch(new_conv)
 
         return call
 
@@ -547,14 +551,13 @@ def fused2_kernel(monkeypatch):
         monkeypatch.setitem(G._K2, "k", _SimKernel())
 
 
-@pytest.mark.parametrize("pad", [False, True])
-def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
-    """impl="nki_fused2" at the profile-A rank shapes (TP4: 4 K / 12 V heads, B=4 x L=2 MTP verify), every rank,
-    partial outputs summed on CPU. vs the fp32 reference AND the torch impl: outputs, both per-position states, and
-    every slot it does not write unchanged (but scratch slot 0).
+def _check_fused2(w_full, w32, tp, B, L, pad, conv_dtype=torch.bfloat16, name="decode_fused2"):
+    """impl="nki_fused2" at one rank layout (tp: 16/tp K and 48/tp V heads per rank), B requests x L tokens, every
+    rank, partial outputs summed on CPU. vs the fp32 reference AND the torch impl: outputs, both per-position states,
+    and every slot it does not write unchanged (but scratch slot 0). conv_dtype: the conv pool's dtype (fp32 = the
+    AgentX contract; it holds BF16 activations).
     pad: the engine's padded row (slot 0, out_slots 0) and a request whose first out slot is its read slot."""
-    tp, B, L = 4, 4, 2
-    nreal = 3 if pad else B
+    nreal = B - 1 if pad else B
     conv0, ssm0 = gen_states(w32, B, seed=77)
     x = hidden((B, L, 2560), 78)
     ry, rc, rs = ref_decode(x[:nreal], w32, conv0[:nreal], ssm0[:nreal])
@@ -570,14 +573,15 @@ def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
     for r in range(tp):
         c_r = G.shard_conv_channels(conv0, r, tp, dim=1)
         s_r = ssm0[:, r * dims.hv : (r + 1) * dims.hv]
-        cp, sp = _pools(dims, nslots)
-        cp[slots[:nreal]], sp[slots[:nreal]] = c_r[:nreal], s_r[:nreal]
+        cp, sp = _pools(dims, nslots, conv_dtype=conv_dtype)
+        cp[slots[:nreal]], sp[slots[:nreal]] = c_r[:nreal].to(conv_dtype), s_r[:nreal]
         wd = dev_weights(w_full, tp, r, impls=("torch", "nki_fused2"))
         res = {i: _decode_dev(x, wd, cp, sp, slots, oslots, dims, i) for i in sums}
         rc_r = G.shard_conv_channels(rc.flatten(0, 1), r, tp, dim=1).reshape(nreal, L, -1, 3)
         rs_r = rs[:, :, r * dims.hv : (r + 1) * dims.hv]
         o_r = oslots[:nreal]
         for i, (y, cpo, spo) in res.items():
+            assert cpo.dtype == conv_dtype
             sums[i] += y.float()
             for nm, e in (("conv", rel(cpo[o_r], rc_r)), ("ssm", rel(spo[o_r], rs_r))):
                 worst[f"{i}_{nm}"] = max(worst.get(f"{i}_{nm}", 0.0), e)
@@ -592,11 +596,26 @@ def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
             torch.equal(f[1][keep], cp[keep]) and torch.equal(f[2][keep], sp[keep]))
     errs = dict(rel_y_torch=rel(sums["torch"][:nreal], ry), rel_y_fused2=rel(sums["nki_fused2"][:nreal], ry),
                 rel_y_vs_torch=rel(sums["nki_fused2"][:nreal], sums["torch"][:nreal]), **worst)
-    record("decode_fused2_tp4", B=B, L=L, pad=pad, **errs)
+    record(name, tp=tp, B=B, L=L, pad=pad, conv=str(conv_dtype), **errs)
     assert errs["rel_y_fused2"] < TOL and errs["rel_y_fused2"] <= 1.25 * errs["rel_y_torch"] + 1e-3
     assert errs["nki_fused2_ssm"] < TOL and errs["nki_fused2_conv"] < 1e-2 and errs["vs_torch_conv_equal"]
     assert errs["vs_torch_ssm"] < 1e-4 and errs["rel_y_vs_torch"] < 1e-2
     assert errs["untouched"]  # the in-place writes land only at out_slots
+
+
+@pytest.mark.parametrize("pad", [False, True])
+def test_decode_fused2_tp4(w_full, w32, fused2_kernel, pad):
+    """Profile-A rank shapes: TP4 (4 K / 12 V heads), B=4 x L=2 MTP verify, bf16 conv pool."""
+    _check_fused2(w_full, w32, 4, 4, 2, pad, name="decode_fused2_tp4")
+
+
+@pytest.mark.parametrize("conv", ["bf16", "fp32"])
+@pytest.mark.parametrize("L", [1, 2, 4])
+def test_decode_fused2_tp8(w_full, w32, fused2_kernel, L, conv):
+    """2-chip replica rank shapes: TP8 (2 K / 6 V heads, one K head per LNC program), B=16 requests x L = 1 + MTP
+    draft tokens (16 / 32 / 64 rows), with the padded row; bf16 and fp32 (AgentX contract) conv pools."""
+    _check_fused2(w_full, w32, 8, 16, L, True, torch.float32 if conv == "fp32" else torch.bfloat16,
+                  name="decode_fused2_tp8")
 
 
 def test_fused2_chained_steps(w_full, fused2_kernel):
@@ -663,12 +682,16 @@ def test_fused2_region_contract():
     assert 'if impl == "nki_fused2":\n        return _decode_fused2(' in g
 
 
-def test_fused2_self_test(w_full, fused2_kernel):
-    """The engine's startup self-test of nki_fused2 (profile-A rank shard) passes, and catches a faulty kernel."""
-    dims = G.gdn_dims(tp=4)
-    wd = dev_weights(w_full, 4, 1, impls=("torch", "nki_fused2"))
+@pytest.mark.parametrize("tp, B, L, conv", [(4, 4, 2, "bf16"), (8, 16, 4, "fp32"), (8, 16, 1, "fp32")])
+def test_fused2_self_test(w_full, fused2_kernel, tp, B, L, conv):
+    """The engine's startup self-test of nki_fused2 passes at the profile-A rank shape (TP4, B 4 x L 2), at the
+    2-chip replica's largest (TP8, B 16 x L 4, fp32 conv pool) and at the step AGENTX_2CHIP runs (B 16 x L 1), and
+    catches a faulty kernel."""
+    dims = G.gdn_dims(tp=tp)
+    wd = dev_weights(w_full, tp, 1, impls=("torch", "nki_fused2"))
     eager = None if not ON_CPU else (lambda fn, *a: tree_cpu(fn(*a)))
-    r = G.fused2_self_test(wd, dims, dev(), run=eager)
+    cd = torch.float32 if conv == "fp32" else torch.bfloat16
+    r = G.fused2_self_test(wd, dims, dev(), B=B, L=L, conv_dtype=cd, run=eager)
     assert r["conv_equal"] and r["rel_ssm"] < 1e-4 and r["untouched"]
     if ON_CPU:
         good = G._K2["k"]
@@ -683,4 +706,4 @@ def test_fused2_self_test(w_full, fused2_kernel):
 
         G._K2["k"] = _Bad()
         with pytest.raises(RuntimeError):
-            G.fused2_self_test(wd, dims, dev(), run=eager)
+            G.fused2_self_test(wd, dims, dev(), B=B, L=L, conv_dtype=cd, run=eager)

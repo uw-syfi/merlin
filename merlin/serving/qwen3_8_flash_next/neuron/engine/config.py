@@ -23,11 +23,15 @@ DEFAULT_IMPLS = {
     "lm_head_argmax": "torch",
 }
 
-# The 2-chip AgentX replica (EP8: 64 local experts per rank, FP8 checkpoint; the boot profile AGENTX_2CHIP passes
-# these): the routed experts read their FP8 bytes directly (ops/moe.py `routed_fp8`: the active-expert FP8 kernel at
-# decode, grouped dequant at prefill) instead of dequantizing the whole layer every step; it also replaces
-# routed_auto's EP32-tuned decode choice (nki_tkg at 2-10 rows per rank). Self-tests on the device at engine start.
-AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8")
+# The 2-chip AgentX replica (TP8 / EP8: 16 decode rows and 64 local experts per rank, FP8 checkpoint, fp32 GDN
+# state; the boot profile AGENTX_2CHIP passes these):
+# - moe_routed fp8: the routed experts read their FP8 bytes directly (ops/moe.py `routed_fp8`: the active-expert FP8
+#   kernel at decode, grouped dequant at prefill) instead of dequantizing the whole layer every step; it also replaces
+#   routed_auto's EP32-tuned decode choice (nki_tkg at 2-10 rows per rank);
+# - gdn_decode nki_fused2, hc_mix nki_fused: the fused GDN decode kernel and the fused HC mix / combine+mix kernels,
+#   measured at those shapes (ops/gdn.md and ops/hyperconnection.md "2-chip TP8").
+# Each new kernel self-tests on the device at engine start.
+AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2", hc_mix="nki_fused")
 
 GRANULARITIES = ("op", "mixer", "layer", "block")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
@@ -90,9 +94,7 @@ class EngineConfig:
         assert self.world % self.tp == 0 and self.world % self.ep == 0, (self.world, self.tp, self.ep)
         assert self.dp_mode in ("replicate", "split"), self.dp_mode
         assert self.ple_table in ("device", "host"), self.ple_table
-        assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype
-        if self.gdn_conv_dtype != "bf16" and self.impls.get("gdn_decode") == "nki_fused2":
-            raise ValueError("gdn_decode 'nki_fused2' reads BF16 conv state pools; use gdn_conv_dtype 'bf16'")
+        assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype  # nki_fused2 reads either pool dtype
         self.layers = tuple(self.layers)
         self.prefill_buckets = tuple(sorted(self.prefill_buckets))
         self.decode_buckets = tuple(sorted(self.decode_buckets))

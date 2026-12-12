@@ -89,10 +89,8 @@ def prep_nki(w: dict, nprog: int = 2) -> dict:
         blocks.append(upt[..., c0:c0 + cw].permute(3, 1, 0, 2, 4).reshape(nprog, 128, KC, HC * cw))
     upk = torch.cat(blocks, -1).reshape(nprog, 128, KC * HC * HH)
     w1k = w1.reshape(HC, nprog, HH).permute(1, 0, 2).reshape(nprog, HC * HH)
-    w1t = w1.reshape(HC, nprog, JC, 128).permute(1, 3, 0, 2).reshape(nprog, 128, HC * JC)  # [k, p, ci]
     out = dict(w)
-    out.update(nki_wd=wd.contiguous(), nki_up=upk.to(up.dtype).contiguous(), nki_w1=w1k.contiguous(),
-               nki_w1t=w1t.contiguous())
+    out.update(nki_wd=wd.contiguous(), nki_up=upk.to(up.dtype).contiguous(), nki_w1=w1k.contiguous())
     return out
 
 
@@ -188,11 +186,15 @@ def check_nki_config(eps: float, hc: int):
         raise ValueError(f"hc_nki is built for hc={HC}, eps={EPS}; got hc={hc}, eps={eps}")
 
 
+SELF_TEST_TOL = 8e-3  # rel L2 vs the torch ops (both bf16)
+
+
 def nki_self_test(device, hidden: int, rows=(2, 32, 128), run=None, log=print) -> dict:
     """Device self-test of the hc_nki kernels against the torch ops on fixed random inputs (real shapes: hidden H,
-    lora rank 320): the mix (with and without inject) and the combine+mix, at decode (feature-on-partition path,
-    rows <= SMALL_N) and prefill (row path) row counts. Raises RuntimeError when any output is non-finite or its
-    rel L2 vs torch exceeds 2e-2 (bf16 tolerance; measured ~2.7e-3 decode, ~8e-4 prefill).
+    lora rank 320): the mix (with and without inject) and the combine+mix, at decode and prefill row counts. Raises
+    RuntimeError when any output is non-finite or its rel L2 vs torch exceeds SELF_TEST_TOL (each is ~2.3e-3 off the
+    fp32 math, as torch is; the removed feature-on-partition decode path was 1.7-3.0e-2 off on the SDK 2.33 image,
+    and the former 2e-2 bound let its combine+mix through).
     ``run(fn, *args)``: run one graph and return CPU tensors (default: ``runtime.compile`` on ``device``)."""
     from .head import lnc
 
@@ -230,7 +232,7 @@ def nki_self_test(device, hidden: int, rows=(2, 32, 128), run=None, log=print) -
                     key = f"{op}{'_final' if final else ''}[{n}].{j}"
                     e = rel(ta, tb) if ta is not None and tb is not None else float("inf")
                     res[key] = e
-                    if not (e < 2e-2 and bool(torch.isfinite(ta.float()).all())):
+                    if not (e < SELF_TEST_TOL and bool(torch.isfinite(ta.float()).all())):
                         bad.append(key)
     log(f"hc_nki self-test {'FAILED ' + str(bad) if bad else 'ok'}: max rel vs torch {max(res.values()):.2e} "
         f"over {len(res)} outputs")
@@ -246,7 +248,7 @@ def hc_mix_nki(streams, w: dict, eps: float = EPS, hc: int = HC):
     P = w["nki_wd"].shape[0]  # the LNC grid prep_nki laid the weights out for
     lead = streams.shape[:-1]
     x = streams.reshape(-1, streams.shape[-1]).contiguous()
-    out = _NKI_MIX[P](x, w["nki_wd"], w["nki_up"], w["nki_w1"], w["nki_w1t"])
+    out = _NKI_MIX[P](x, w["nki_wd"], w["nki_up"], w["nki_w1"])
     mixed, inj = (out, None) if isinstance(out, torch.Tensor) else out
     return mixed.reshape(*lead, -1), (inj.reshape(*lead, -1) if inj is not None else None)
 
@@ -260,7 +262,7 @@ def hc_combine_mix_nki(streams, block_output, injection_logits, w: dict, eps: fl
     check_nki_config(eps, hc)
     P = w["nki_wd"].shape[0]
     out = _NKI_COMBINE_MIX[P](streams.contiguous(), block_output.contiguous(), injection_logits.contiguous(),
-                              w["nki_wd"], w["nki_up"], w["nki_w1"], w["nki_w1t"])
+                              w["nki_wd"], w["nki_up"], w["nki_w1"])
     return tuple(out) if len(out) == 3 else (out[0], out[1], None)
 
 

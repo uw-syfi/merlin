@@ -5,10 +5,13 @@ gdn.md "Fused NKI decode kernel"). Plain function: the caller applies ``nki.jit`
 (``[2]``); program p owns V heads [p Hp, (p + 1) Hp) (Hp = HV / 2) and their K heads [p Kp, (p + 1) Kp), of all rows.
 
 ``gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slots)`` -> (yh [N, HV 128] bf16,
-new_conv [N, 3 C] bf16), N = B L rows in (request, position) order; the new ssm states go straight into ssm_rows.
+new_conv [N, 3 C] in the conv pool's dtype), N = B L rows in (request, position) order; the new ssm states go straight
+into ssm_rows.
 
     yin        [N, C + HV 128 + 2 HV] bf16  the fused in-projection output q | k | v | z | b | a (torch GEMM)
-    conv_rows  [S, 3 C] bf16                the conv pool [S, C, 3] viewed 2-D (read only)
+    conv_rows  [S, 3 C] bf16 or fp32        the conv pool [S, C, 3] viewed 2-D (read only). fp32 pools (the AgentX
+                                            contract) hold BF16 activations; they are read as fp32 rows, transposed
+                                            exactly in fp32 and rounded to bf16 as the torch path does
     ssm_rows   [S, HV 128 128] fp32          the ssm pool [S, HV, 128(k), 128(v)] viewed 2-D (read, then written)
     slots      [1, B] int32                 each request's input slot, clamped to [0, S - 1] by the caller
     conv_cm    [128, C / 128, 4] fp32       the conv taps channel-major: conv_cm[d, i, j] = conv[128 i + d, j]
@@ -17,8 +20,8 @@ new_conv [N, 3 C] bf16), N = B L rows in (request, position) order; the new ssm 
     out_slots  [1, B L] int32               row n's output slot, clamped to [0, S - 1] by the caller
 
     yh         RMSNorm(o) * norm_w * sigmoid(z) in bf16 (the out_proj input), row n = b L + t
-    new_conv   row n = the conv state [C, 3] after token t of request b (the last 3 raw inputs, exact bf16 copies);
-               the caller writes it to the conv pool at out_slots (index_put)
+    new_conv   row n = the conv state [C, 3] after token t of request b (the last 3 raw inputs, exact copies of the
+               bf16 window, in conv_rows' dtype); the caller writes it to the conv pool at out_slots (index_put)
     ssm_rows[out_slots[0, n]] = the ssm state [HV, 128, 128] after token t of request b (fp32), stored by the kernel
                (one scalar-offset HWDGE write per row and program, on SP). The pool is written behind torch's back:
                consumed-pools contract, see gdn.gdn_decode and gdn.md "In-place".
@@ -119,8 +122,9 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
     st = nisa.dge_mode.none  # static transfers: descriptors prebuilt, no engine issue cost
 
     kernel_assert(tuple(oslots.shape) == (1, N), "gdn_decode_fused_tkg: out_slots must be [1, B L]")
+    cdt = conv_rows.dtype  # bf16, or fp32 holding bf16 activations (exact fp32 transposes, one bf16 rounding)
     yh = nl.ndarray((N, VD), dtype=bf16, buffer=nl.shared_hbm)
-    new_conv = nl.ndarray((N, NTAP * C), dtype=bf16, buffer=nl.shared_hbm)
+    new_conv = nl.ndarray((N, NTAP * C), dtype=cdt, buffer=nl.shared_hbm)
 
     # ================= slots: one [1, 1] offset tile per request
     sl_sb = nl.ndarray((1, B), dtype=i32, buffer=nl.sbuf)
@@ -141,7 +145,7 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
     # ================= loads. The conv slots token-major (one contiguous run per (request, q | k | v range)), the
     # in-projection rows, then every request's state (one scalar-offset read of its Hp heads); HWDGE on SP / ACT.
     # (vector_offset gathers would need SWDGE; scalar offsets on the two HWDGE queues instead)
-    CS = nl.ndarray((B, CW), dtype=bf16, buffer=nl.sbuf)  # [b, (channel, tap)]: the whole slot row, one DMA
+    CS = nl.ndarray((B, CW), dtype=cdt, buffer=nl.sbuf)  # [b, (channel, tap)]: the whole slot row, one DMA
     for b in range(B):
         nisa.dma_copy(dst=CS[b:b + 1, :], src=conv_rows.ap(pattern=[[CW, 1], [1, CW]], offset=0,
                                                            scalar_offset=offs[b], indirect_dim=0),
@@ -174,9 +178,10 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
     UZ = nl.ndarray((D, B, rep, NTK, D), dtype=bf16, buffer=nl.sbuf)
     nisa.memset(dst=UZ, value=0.0, engine=pool)
 
-    # ================= channel-major window F[d, tile, b, pos] by bit-exact bf16 TensorE transposes: pos 0..2 =
-    # the slot's taps (stride-3 reads of the token-major rows), pos 3.. = this step's inputs; and z
-    pw = nl.ndarray((D, NTL, NTAP, B), dtype=bf16, buffer=nl.psum)
+    # ================= channel-major window F[d, tile, b, pos] by bit-exact TensorE transposes (in the pool's dtype;
+    # the PSUM -> SBUF copy rounds an fp32 pool's taps to bf16, as torch's conv_state.to(bf16)): pos 0..2 = the
+    # slot's taps (stride-3 reads of the token-major rows), pos 3.. = this step's inputs; and z
+    pw = nl.ndarray((D, NTL, NTAP, B), dtype=cdt, buffer=nl.psum)
     for g0, n, l0 in ranges:
         for i in range(n):
             gl = g0 + i
@@ -253,7 +258,7 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
 
     # ================= the new conv states, token-major: row (b, t) = window positions t+1 .. t+3, interleaved
     # (channel, tap) as the pool row; bf16 transposes back + one ACT copy per channel tile, contiguous stores
-    NSt = nl.ndarray((N, NTL, D, NTAP), dtype=bf16, buffer=nl.sbuf)  # row t B + b
+    NSt = nl.ndarray((N, NTL, D, NTAP), dtype=cdt, buffer=nl.sbuf)  # row t B + b (bf16 values, pool dtype)
     for l in range(NTL):
         pt = nl.ndarray((N, NTAP, D), dtype=bf16, buffer=nl.psum)
         for j in range(NTAP):

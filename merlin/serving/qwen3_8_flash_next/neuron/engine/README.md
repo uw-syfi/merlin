@@ -445,6 +445,10 @@ across all its layers, plus a block list. Its n-gram context (the last 2 tokens,
   is `auto`; decode attention is `torch_sparse`.
 - MoE `torch_topk_first / auto / torch`.
 - `hc_mix=torch`, `lm_head_argmax=torch`.
+- The 2-chip AgentX replica (TP8) runs `config.AGENTX_2CHIP_IMPLS`: these defaults with `gdn_decode=nki_fused2`
+  (1.46x on the GDN decode mixer at B 16, `ops/gdn.md` "2-chip TP8") and `hc_mix=nki_fused` (the HC combine+mix
+  1.23x at 16 rows, `ops/hyperconnection.md` "2-chip TP8"); the service profile `AGENTX_2CHIP` passes them in its
+  `engine_kwargs`.
 
 **Region granularity** (`EngineConfig.granularity`; one stage list, different cut points; `program.py`):
 

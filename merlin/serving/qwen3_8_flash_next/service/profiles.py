@@ -12,10 +12,11 @@ A, B and X: the BF16 checkpoint, 2 replicas x 32 ranks, MoE EP32 with all-gather
 reduce-scatter/all-gather TP.
 AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8 at
 /model) on ONE replica of 2 chips = 8 ranks, attention TP8 x DP1 (both KV heads' tokens sequence-sharded over their
-chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`, neuron/engine/config.py
-`AGENTX_2CHIP_IMPLS`: the active experts only at decode, grouped dequant at prefill), the PLE n-gram table read from a
-read-only mapping of the checkpoint on the host, fp32 GDN conv state, concurrency 16, /config with the AgentX
-contract's keys (CONTRACT-agentx.md).
+chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active
+experts only at decode, grouped dequant at prefill), the PLE n-gram table read from a read-only mapping of the
+checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels (`gdn_decode=nki_fused2`,
+`hc_mix=nki_fused`; the kernel set is neuron/engine/config.py `AGENTX_2CHIP_IMPLS`), concurrency 16, /config
+with the AgentX contract's keys (CONTRACT-agentx.md).
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
 cores 0.. when unset), `service_cores`.
 """
@@ -248,7 +249,9 @@ class AgentXFP8Profile(AgentXProfile):
     the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py).
     The routed experts are read as FP8 (`moe_routed` "fp8", AGENTX_2CHIP_IMPLS): the MoE regions' shared
     scratchpad is <= 201 MB (prefill, 8-group dequant; 67 MB at decode), where the whole-layer dequant needed
-    0.67-1.54 GB (bench_moe_fp8.py, j81); the j90 numbers above were measured with the whole-layer dequant."""
+    0.67-1.54 GB (bench_moe_fp8.py, j81); the j90 numbers above were measured with the whole-layer dequant. The fused HC
+    kernels (`hc_mix` "nki_fused") add 0.13 GB of weights per rank for their layouts (up^T zero-padded to 384
+    rows), also not in j90's numbers."""
     model: ClassVar[str] = FP8_MODEL
 
     chips: int = 2
@@ -269,6 +272,7 @@ class AgentXFP8Profile(AgentXProfile):
         return cfg
 
     def engine_kwargs(self) -> dict:
+        # the 2-chip kernel set (neuron/engine/config.py; imported here so the profile table stays torch-free)
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS
 
         return dict(super().engine_kwargs(), model_dir=self.model_dir, ple_table="host", gdn_conv_dtype="fp32",

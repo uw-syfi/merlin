@@ -1,9 +1,9 @@
 """hc_nki kernels (hc_mix impl "nki_fused") in the NKI CPU simulator vs the fp32 reference and the torch impl.
 
 Host-only (no device): ~/merlin-src/venv/bin/python -m pytest flashnext/neuron/tests/test_hc_nki_sim.py -q
-Random weights / activations at the real shapes (H=2560, HC=4, R=320). Covers both kernel paths (decode rows on the
-feature-on-partition path, > SMALL_N rows on the row path with a partial second row tile), LNC1 and LNC2, the
-combine+mix kernel and the final mixer (no inject). Tolerance: BF16, rel err < 2e-2, and not worse than torch + 1e-3.
+Random weights / activations at the real shapes (H=2560, HC=4, R=320). Covers decode and prefill row counts (one
+row tile, and a partial second row tile), LNC1 and LNC2, the combine+mix kernel and the final mixer (no inject).
+Tolerance: BF16, rel err < 2e-2, and not worse than torch + 1e-3.
 """
 
 from __future__ import annotations
@@ -48,13 +48,15 @@ def _weights(final, seed=0):
     return wb, w32, g
 
 
-@pytest.mark.parametrize("N,P,final", [(2, 2, False), (33, 2, False), (130, 2, False), (7, 1, False), (2, 2, True)])
+# 1 / 16 / 32 / 64: the 2-chip replica's decode rows per rank (B 1, B 16 x L 1 / 2 / 4)
+@pytest.mark.parametrize("N,P,final", [(2, 2, False), (33, 2, False), (130, 2, False), (7, 1, False), (2, 2, True),
+                                       (1, 2, False), (1, 2, True), (16, 2, False), (32, 2, False), (64, 2, False),
+                                       (64, 2, True)])
 def test_hc_mix_sim(N, P, final):
     wb, w32, g = _weights(final)
     wd = hcn.prep_nki(hcn.shard_hc_weights(wb), P)
     x = (torch.randn(N, D, generator=g) * 0.5).bfloat16()
-    o = nki.simulate(nki.jit(K.hc_mix_kernel))[P](_bf(x), _bf(wd["nki_wd"]), _bf(wd["nki_up"]), wd["nki_w1"].numpy(),
-                                                  wd["nki_w1t"].numpy())
+    o = nki.simulate(nki.jit(K.hc_mix_kernel))[P](_bf(x), _bf(wd["nki_wd"]), _bf(wd["nki_up"]), wd["nki_w1"].numpy())
     mixed, inj = (_f32(o), None) if final else (_f32(o[0]), _f32(o[1]))
     em, ei = ref.hc_mix(x.float(), w32["norm"], w32["down"], w32["up"], w32["inject"], 1e-6, 4)
     bm, bi = hcn.call_mix(hcn.hc_mix_torch, x, hcn.shard_hc_weights(wb))
@@ -63,7 +65,7 @@ def test_hc_mix_sim(N, P, final):
         assert _rel(inj, ei) < min(TOL, _rel(bi, ei) + 1e-3)
 
 
-@pytest.mark.parametrize("N", [2, 130])
+@pytest.mark.parametrize("N", [1, 2, 16, 64, 130])
 def test_hc_combine_mix_sim(N):
     wb, w32, g = _weights(False, seed=1)
     wd = hcn.prep_nki(hcn.shard_hc_weights(wb), 2)
@@ -71,7 +73,7 @@ def test_hc_combine_mix_sim(N):
     y = (torch.randn(N, H, generator=g) * 0.5).bfloat16()
     ij = torch.randn(N, 4, generator=g).bfloat16()
     o = nki.simulate(nki.jit(K.hc_combine_mix_kernel))[2](_bf(s), _bf(y), _bf(ij), _bf(wd["nki_wd"]),
-                                                          _bf(wd["nki_up"]), wd["nki_w1"].numpy(), wd["nki_w1t"].numpy())
+                                                          _bf(wd["nki_up"]), wd["nki_w1"].numpy())
     new, mixed, inj = (_f32(a) for a in o)
     torch_new = hcn.hc_combine_torch(s, y, ij)
     ref_new = ref.hc_combine(s.float(), y.float(), ij.float(), 4)

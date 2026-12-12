@@ -120,12 +120,19 @@ class Engine:
                 rows = sorted({1, max(ecfg.decode_buckets), min(ecfg.prefill_buckets), max(ecfg.prefill_buckets)})
                 moe_ops.fp8_routed_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, rows=rows,
                                              routed=routed, log=log)
-        if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test first
-            gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
-            gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, log=log)
         if ecfg.impls.get("hc_mix") == "nki_fused":  # new kernels: device self-test before serving
-            hc_ops.nki_self_test(self.dev, self.cfg.hidden_size, log=log)
+            # at this engine's smallest and largest decode steps and its largest prefill chunk (HC is replicated:
+            # every rank mixes every row)
+            hc_ops.nki_self_test(self.dev, self.cfg.hidden_size, log=log, rows=tuple(sorted({
+                min(ecfg.decode_buckets), max(ecfg.decode_buckets) * (ecfg.mtp_k + 1), max(ecfg.prefill_buckets)})))
         self.state = StateManager(ecfg, self.cfg, W, self.dev, self.n_groups, self.own)
+        if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test before serving
+            # at the largest decode step this engine runs (its largest bucket x 1 + MTP draft tokens) and its own
+            # conv-pool dtype
+            gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
+            conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
+            gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, B=max(ecfg.decode_buckets),
+                                     L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, log=log)
         env = {"w.head": prog.tensors_only(W["head"]), "w.final_hc": prog.tensors_only(W["final_hc"])}
         layers = dict(W["layers"])
         if "mtp" in W:

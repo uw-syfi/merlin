@@ -112,9 +112,12 @@ def test_agentx_2chip_engine_config():
     assert (d["model_dir"], d["ple_table"], d["gdn_conv_dtype"], d["sample_k"]) == ("/model", "host", "fp32", 64)
     assert d["layers"] == tuple(range(48)) and d["num_blocks"] == 11777
     assert P.max_chunk_at(131072) == 1024 and P.max_chunk_at(262144) == 512
-    # the fused2 GDN decode kernel reads BF16 conv pools: refused with fp32 conv state
-    with pytest.raises(ValueError, match="nki_fused2"):
-        EngineConfig(**dict(P.engine_kwargs(), impls=dict(EngineConfig().impls, gdn_decode="nki_fused2")))
+    # the 2-chip kernel set: FP8-native routed experts, the fused GDN decode kernel on the fp32 conv pools and the
+    # fused HC kernels, every other op at its default
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS, DEFAULT_IMPLS
+
+    assert d["impls"] == AGENTX_2CHIP_IMPLS == dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2",
+                                                   hc_mix="nki_fused")
     from merlin.serving.qwen3_8_flash_next.service.supervisor import check_engine_report
 
     info = dict(config=d, n_groups=1)

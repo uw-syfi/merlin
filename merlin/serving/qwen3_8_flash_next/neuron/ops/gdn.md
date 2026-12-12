@@ -214,9 +214,12 @@ out_proj input:
 The in_proj and out_proj GEMMs stay in torch (they are weight-read bound). The kernel stores the B L new ssm states
 straight into the pool at `out_slots` (see "In-place state writes" below) and returns the new conv states, which
 `_decode_fused2` writes with index_put. Program p owns V heads [p Hp, (p+1) Hp) and their K heads. Select it with
-`EngineConfig.impls["gdn_decode"] = "nki_fused2"`; the default stays `torch`. `engine/weights.py` then also builds
-`conv_cm` / `gdn_aux`, and `Engine.__init__` runs `gdn.fused2_self_test` on the first GDN layer. That test compares against torch on device at B 4 x L 2, with a
-padded row on scratch slot 0 and one position written over its own read slot, and raises on a mismatch.
+`EngineConfig.impls["gdn_decode"] = "nki_fused2"`; the default stays `torch`, and the 2-chip AgentX replica selects it
+(`config.AGENTX_2CHIP_IMPLS`, "2-chip TP8" below). `engine/weights.py` then also builds `conv_cm` / `gdn_aux`, and
+`Engine.__init__` runs `gdn.fused2_self_test` on the first GDN layer, after the state pools exist. That test compares
+against torch on device at the engine's largest step (B = the largest decode bucket, L = mtp_k + 1) with the conv pool's
+dtype, a padded row on scratch slot 0 and one position written over its own read slot, and raises on a mismatch. The
+conv pool may be bf16 or fp32 (the kernel reads, convolves and writes back in the pool's dtype).
 
 Numerics match the torch decode path step for step:
 - the fp32 conv is rounded to bf16 once, then the fp32 l2norm with eps 1e-6 and the q scale folded in;
@@ -326,6 +329,28 @@ index_put); the writes alternating SP / ACT (0.1802) or on GpSimd's SWDGE (0.186
 single-partition SBUF source reshaped to [1, 2, n] gets a partition step of 0 (`BIR verification failed: Argument
 access pattern illegal partition step`).
 
+### 2-chip TP8 (the AgentX replica: 2 K / 6 V heads per rank, B 16, fp32 conv pool)
+
+`bench/bench_gdn_hc_2chip.py` times one `gdn_decode` region (in_proj GEMM .. out_proj GEMM, both pools read and
+written by slot) at the TP8 rank-0 shard, synthetic weights of the real shapes, B = 16 requests x L tokens. Device
+microseconds (median of 30 calls, NRT system trace); in parentheses the pipelined wall time. Job j22 (commit de42fb2),
+`gdn_hc_2chip_gdn.jsonl` sha256 ac38f352...c797e.
+
+| L | torch, bf16 conv | torch, fp32 conv | nki_fused2, bf16 conv | nki_fused2, fp32 conv | fp32: torch / fused |
+|---|---|---|---|---|---|
+| 1 | 273.5 (386) | 251.3 (353) | 172.2 (225) | 172.7 (275) | 1.46x |
+| 2 | 477.2 (563) | 494.8 (609) | 233.2 (320) | 229.8 (320) | 2.15x |
+| 4 | 828.4 (950) | 837.5 (991) | 346.7 (465) | 350.6 (450) | 2.39x |
+
+The AgentX FP8 profile serves without MTP (L = 1): 36 GDN layers take 9.05 -> 6.22 ms per decode step (-2.8 ms).
+The engine probe's torch GDN region at TP8 B 16 (j2, op granularity) is 272 us, the same as the bench's.
+
+Device self-test at the largest step this replica could run (B 16 x L 4), both conv dtypes: y rel 3.6e-3 vs torch,
+written conv states bitwise equal, ssm rel 3.5e-6, slots not written unchanged, finite.
+
+The fp32 conv pool (the AgentX contract) used to be rejected at engine config ("nki_fused2 reads BF16 conv state
+pools"): the kernel now takes the pool's dtype for the gathered window, the conv sums and the written-back state.
+
 ## Open issues
 
 - **Large-batch decode cliffs.** At tp=1 B=256 the decode mixer takes 17.6 ms against 13.6 ms per-op. At
@@ -337,7 +362,8 @@ access pattern illegal partition step`).
   measured shape except tiny tp=16 T.
 - nki decode (`gdn_tkg`, `gdn_conv1d_decode`) is slower than torch at every measured shape. Use torch for
   decode.
-  The fused `nki_fused2` kernel (above) is faster than torch at the profile-A shape (opt-in).
+  The fused `nki_fused2` kernel (above) is faster than torch at the profile-A shape (opt-in) and at the 2-chip TP8
+  shape (1.46x at L = 1, the AgentX 2-chip default).
 - `nki_fused` (`gdn_block_tkg`) is only usable at LNC=1.
 - The bench grid is a subset: prefill T in {16, 128, 256, 512, 1024, 2048, 4096, 8192}; decode B 1..8, 16, 32,
   64, 128, 256. tp=2/4/16 only time the mixer and the core kinds.

@@ -900,7 +900,8 @@ def _fused2_kernel():
 def _decode_fused2(x, w, conv_pool, ssm_pool, slots, out_slots, dims: GDNDims):
     """impl="nki_fused2": in_proj GEMM -> gdn_decode_fused_tkg (LNC2 grid) -> out_proj GEMM. The kernel reads the
     pools by slot and stores the B L new ssm states into ssm_pool at out_slots itself (slots clamped to the pool;
-    consumed-pools contract, see gdn_decode); the B L new conv states go to conv_pool by index_put."""
+    consumed-pools contract, see gdn_decode); the B L new conv states (in the conv pool's dtype, bf16 or fp32) go to
+    conv_pool by index_put."""
     B, L, H = x.shape
     S = conv_pool.shape[0]
     yin = F.linear(x.reshape(B * L, H), w["qkvzba"])
@@ -912,11 +913,14 @@ def _decode_fused2(x, w, conv_pool, ssm_pool, slots, out_slots, dims: GDNDims):
     return F.linear(yh, w["out"]).reshape(B, L, -1)
 
 
-def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, run=None, log=print) -> dict:
-    """Device self-test of impl "nki_fused2" against "torch" on fixed inputs at the profile-A decode shape (B x L,
-    the engine's padded row on scratch slot 0, one position written over its own read slot). Raises RuntimeError on
-    a mismatch: y rel > 1e-2, a written conv state not bitwise equal, ssm rel > 1e-4, a non-written slot changed, or
-    non-finite output. ``run(fn, *args)``: how to run one region (default: ``runtime.compile`` on ``device``)."""
+def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, conv_dtype=torch.bfloat16, run=None,
+                     log=print) -> dict:
+    """Device self-test of impl "nki_fused2" against "torch" on fixed inputs at a decode shape (B x L; the engine
+    passes its largest decode bucket and 1 + MTP draft tokens, and its conv-pool dtype), with the engine's padded row on
+    scratch slot 0 and one position written over its own read slot. The conv pool holds BF16 activations (also in an
+    fp32 pool, as the engine's). Raises RuntimeError on a mismatch: y rel > 1e-2, a written conv state not bitwise
+    equal, ssm rel > 1e-4, a non-written slot changed, or non-finite output. ``run(fn, *args)``: how to run one region
+    (default: ``runtime.compile`` on ``device``)."""
     if run is None:
         from ..runtime import compile as rt_compile
 
@@ -925,8 +929,8 @@ def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, run=None,
 
     g = torch.Generator().manual_seed(1234)
     S = 1 + B + B * L
-    cp, sp = new_state_pools(S, dims, "cpu")
-    cp.normal_(generator=g)
+    cp, sp = new_state_pools(S, dims, "cpu", conv_dtype)
+    cp.copy_(torch.randn(cp.shape, generator=g).bfloat16().to(conv_dtype))
     sp.normal_(generator=g).mul_(0.05)
     x = torch.randn(B, L, dims.hidden, generator=g).bfloat16()
     slots = torch.arange(1, B + 1)
@@ -954,7 +958,8 @@ def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, run=None,
              untouched=bool(torch.equal(sf[keep], sp[keep]) and torch.equal(cf[keep], cp[keep])),
              finite=bool(torch.isfinite(yf[:n]).all()))
     ok = r["rel_y"] < 1e-2 and r["conv_equal"] and r["rel_ssm"] < 1e-4 and r["untouched"] and r["finite"]
-    log(f"gdn_decode {impl} self-test {'ok' if ok else 'FAILED'}: {r}")
+    log(f"gdn_decode {impl} self-test (B={B} L={L} conv {str(conv_dtype).split('.')[-1]}) {'ok' if ok else 'FAILED'}: "
+        f"{r}")
     if not ok:
         raise RuntimeError(f"gdn_decode {impl} self-test failed: {r}")
     return r
