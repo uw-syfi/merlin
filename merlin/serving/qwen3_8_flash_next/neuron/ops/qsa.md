@@ -1,4 +1,4 @@
-# QSA (Qwen sparse attention) on Trainium2: `flashnext/neuron/ops/qsa.py`
+# QSA (Qwen sparse attention) on Trainium2: `flashnext/neuron/ops/qsa.py`, `qsa_sharded.py`
 
 QSA layers are every 4th layer (12 of 48). Each layer is gated GQA (24 Q / 2 KV heads, head dim 256, NeoX RoPE on
 the first 64 channels, Gemma q/k norms, sigmoid output gate). A weight-free block indexer selects, per query row,
@@ -9,6 +9,19 @@ the top 512 compressed 4-token groups (2048 tokens) plus the open group's causal
 - Bench: `flashnext/neuron/bench/bench_qsa.py`; `summarize_qsa.py` merges and prints the tables.
 - Probes: `bench/probe_qsa_{kernels,cache,mixer,attn_ctx}.py`.
 - Logs: `logs/qsa/`. Bench rows are in `logs/bench/qsa.jsonl`.
+
+## Which path serves which layout
+
+| layout | QSA module | serving profile | cache per rank |
+| --- | --- | --- | --- |
+| unsharded (`EngineConfig.kv_shards = 1`) | `qsa.py` (this file's sections below) | A (DP8 x TP4, 8k / 1k, MTP-1) and B (DP4 x TP8) | the rank's whole KV head (replicated over its TP ranks) |
+| sharded (`kv_shards = 4`, tp 8) | `qsa_sharded.py` ("Sharded QSA cache" below) | X (AgentX: DP4 x TP8, contexts to 262,144, MTP off) | 1/4 of a KV head: every token stored once per KV head |
+
+Both paths share the projections, cache-write, compress and score ops of `qsa.py` and one exact top-k-by-counting
+implementation (`kth_largest`, `prefix_count`, `tie_quota_mask`). The unsharded opt-ins of rounds 9 / 9b
+(`qsa_prefill_attn="nki_masked"`, `qsa_select="nki_radix"`) need a whole KV head per rank, so `EngineConfig`
+rejects them with `kv_shards > 1`; the sharded path takes `qsa_select` "nki" / "torch" and `qsa_prefill_attn`
+"auto" (its NKI masked kernel) / "torch" (the kernel's torch reference).
 
 ## Ops and implementations (`IMPLS`)
 
@@ -24,7 +37,7 @@ chunk T and the batch B.
 | `indexer_compress` (+ `indexer_compress_write`) | torch | Mean of 4 raw keys (fp32, then bf16), Gemma norm, RoPE at position 4j. The write covers every group that completes in the step. Prefill computes T/4+1 groups from the raw pool, so the open group can straddle chunk boundaries; decode computes one group. Incomplete or padded groups are written to the NULL block. |
 | `indexer_scores` | torch (fp32 matmul), torch_bf16 | `sum_h relu(q_h·k)/sqrt(128)`. The fp32 version is the default because ranking is sensitive to rounding of the dot products; the bf16 version runs at the same speed (scores are not a bottleneck). |
 | `indexer_select` | torch (`torch.topk`; above 16384 groups, an exact two-stage top-k), **nki** (`vllm_neuron.functional.topk`, the rotational NKI top-k kernel) | Returns `groups [B,Tq,513]` and `valid [B,Tq,2052]`. If C/4 ≤ 512, it skips the top-k: the selection is every visible group, i.e. the reference's dense-causal regime. Exact ties: the score is lowered by `col·1e-30`, so zero-ties break toward the lower group, as the reference's stable sort does. The **default** select impl for the mixers is nki. **nki_radix** (opt-in, `qsa_select="nki_radix"`): the exact radix-select kernel `qsa_decode_select_nki.qsa_topk_radix` for <= 64 query rows (decode), else nki; see "Round 9b" below. |
-| `indexer_select_mask` | torch (radix), nki (`qsa_select_nki`) | Round 9 (opt-in): the same selection as a group mask `[B, Tq, C/4]`, exact top-512 by radix select, ties to the lower group. |
+| `indexer_select_mask` | torch (counting: `kth_largest` + `tie_quota_mask`), nki (`qsa_select_nki`) | Round 9 (opt-in): the same selection as a group mask `[B, Tq, C/4]`, exact top-512, ties to the lower group. The torch form was a 31-pass int32 radix + cumsum; since the AgentX port it uses the counting primitives shared with `qsa_sharded.py` (identical set: `tests/test_qsa_select_exact.py`). |
 | `qsa_sparse_attention` | torch_dense, torch_sparse, nki | See below. Round 9 adds `qsa_prefill_attn_masked` (nki: `qsa_prefill_nki`), prefill over the group mask. |
 | `qsa_output` | torch | `o_proj(attn·sigmoid(gate))`; a row-parallel partial sum at tp>1. |
 | `qsa_prefill` / `qsa_decode` | per attention impl | The whole mixer (project … o_proj, including the cache write, compress, scores and select) as **one region**. |
@@ -344,6 +357,57 @@ row-parallel, so the caller must **all-reduce (sum)** the `[N, 2560]` output.
     (256 + 64 B per token) are replicated too.
 - Tested: the shards run on device and the outputs are summed on CPU, which matches the tp1 reference
   (table below).
+
+## Sharded QSA cache (`qsa_sharded.py`, `kv_shards = 4`, profile X)
+
+At tp 8 every TP rank of the unsharded layout stores its KV head's whole cache (4x replication), which caps a DP
+group's context at what one rank holds. The sharded layout stores each token's k / v once per KV head: TP rank r
+holds KV head r // 4 as shard s = r % 4, and logical block j of a request (tokens 32j .. 32j + 31) lives only on
+shard j % 4 (global block id = 4 * local + shard; local block tables of C / 128 entries; host allocator with one
+free list per shard and refcounted blocks, `engine/state.py`). The replicated indexer's raw / compressed keys live
+on the same owners. Profile X: 8,193 local blocks per rank (3.94 GiB of QSA pools over 12 layers) hold 1,048,576
+tokens per DP group. Writes are owner-only (a non-owner writes the NULL block), and a block shared by a prefix-cache
+hit is never written (`Alloc.assert_writable`).
+
+**Exact selection.** The indexer scores of a rank cover its C / 16 local groups (unchanged formula; masked value =
+score - gid * 1e-30 for visible groups). A global top-512 group has fewer than 512 larger values overall, so it is in
+its own shard's local top-512: each rank takes its exact local top-512 with values (NKI top-k), the KV head's 4
+ranks all-gather (value, gid), and `count_threshold` finds by exact counting over the 2,048 candidates the 512th
+value thr and G*, the need-th smallest tied gid (exact fp32 ties at thr go to the lowest gids: the reference's
+stable sort). Every step is a compare-and-count on exact fp32 integers, identical on the 4 ranks.
+
+- Prefill: a group mask over the rank's local groups, `(masked > thr) | (tied & prefix_count(tied) <= quota_s)`.
+  `select_split` runs the top-k / gather / threshold on half the rows per KV head (ranks (h, s) and (1 - h, s) hold
+  the same keys) and exchanges per-row (thr, on, quota) over the TP group; `select_count` (no split) at T = 128 /
+  512 x C = 262,144, where the split cost more (`SPLIT_OFF`).
+- Decode: group ids + token flags in `qsa.py`'s format. `select_count3` (B = 1, radix-16 counting
+  `count_threshold_r16`); `select_count4` (B = 4 / 8: int32 index math, int32-index NKI top-k and the counting
+  threshold as one NKI kernel, `qsa_sharded_count_nki.py`). All counting forms return the same bits.
+- Ties: if one shard holds >= 512 groups >= thr its local top-512 boundary cuts the tie and the NKI top-k's order
+  among equal values decides which of its tied groups are candidates; the count stays exactly 512. Otherwise the
+  selection equals the reference's stable order (`tests/test_qsa_sharded.py`, forced ties under three top-k orders).
+- Dense regime (C <= 2,048): no selection, causal attention over own tokens.
+
+**Attention.** The back all-gathers q over the KV head (12 Q heads); each rank computes fp32 softmax partials
+(max m, sum l, unnormalised o, p rounded to bf16 before P.V) over its own selected tokens; the LSE merge
+all-gathers m and reduce-scatters [o | l] in fp32 so each rank receives its own 3 heads, then the unchanged gate +
+o_proj. Sparse prefill runs masked attention over all own tokens (C / 4) as one NKI kernel per layer
+(`qsa_sharded_masked_nki.py`: 128-row tiles, 2,048-key tiles, heads software-pipelined, a runtime trip count that
+skips key tiles past the row tile's last position); `attention_masked` is its torch reference
+(`qsa_prefill_attn="torch"`). Dense prefill and decode use `attention` (gathered selected slots). Only the order of
+the softmax reduction differs from the unsharded path: per-rank y is within BF16 tolerance of `qsa_prefill` /
+`qsa_decode`, with identical selections.
+
+**MTP is not supported** (`EngineConfig` asserts `mtp_k == 0` with `kv_shards > 1`). What it would need:
+- an MTP QSA pool: profile X's 8,193-block pools already fill the per-rank budget (12 layers = 3.94 GiB; a 13th
+  cache does not fit without fewer blocks);
+- prefix reuse: the MTP layer's KV at position d - 1 depends on token d, beyond a matched prefix of depth d, so a
+  restored request would need that entry recomputed;
+- exact sampling with drafts: one uniform per verify row (the engine now repeats the request's u over its k + 1
+  rows; `sample_k > 0` also requires `mtp_k == 0`);
+- the AgentX scheduler (`service/agentx_scheduler.py`) has no draft bookkeeping;
+- the decode selection tables are keyed by rows per group (MTP-1 doubles them: 2 / 8 / 16).
+The engine side (the MTP layer goes through the same sharded QSA branch with local block tables) needs no change.
 
 ## Kernel limitations and failures (exact text)
 
