@@ -3,7 +3,10 @@ given (NEURON_RT_VISIBLE_CORES, as the service places them), each constructing i
 warm-up sequence (the whole shape grid, the slot / bank copy regions, a slot reset), then timing a few single steps.
 Per rank it prints one `DRYRUN {json}` line: construction and warm-up seconds, failed warm-up shapes, weight and pool
 bytes, peak host memory (VmHWM, RssAnon) and the Neuron driver's device-memory counters of its logical core after
-loading and after warm-up (LNC2: the core's two physical cores), i.e. what HBM is left for larger pools.
+loading and after warm-up (LNC2: the core's two physical cores), i.e. what HBM is left for larger pools; per warm-up
+shape and per timed step the core's peak and final device memory (sampled every 2 ms), so the largest shape's peak
+sizes the pool. --prefill-sync times the prefill steps at each given Engine.prefill_sync_every (cost of waiting
+more often against the activations it releases).
 
     python -m merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun --profile AGENTX_2CHIP --synthetic
 
@@ -21,6 +24,7 @@ import os
 import statistics
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -47,6 +51,30 @@ def device_memory(core: int) -> dict:
                     pass
         out[f"nc{pc}"] = row
     return out
+
+
+class HbmPeak:
+    """The logical core's device-memory total (both physical cores), sampled every `period` s in a thread: take()
+    returns (peak since the previous take, current)."""
+
+    def __init__(self, core: int, period: float = 0.002):
+        pcs = (2 * (core % 4), 2 * (core % 4) + 1)
+        self.paths = [p for p in (Path(SYSFS.format(dev=core // 4, pc=pc)) / "total" for pc in pcs) if p.is_file()]
+        self.period, self.peak = period, self.read()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def read(self) -> int:
+        return sum(int(p.read_text().split()[0]) for p in self.paths)
+
+    def _run(self) -> None:
+        while True:
+            self.peak = max(self.peak, self.read())
+            time.sleep(self.period)
+
+    def take(self) -> tuple[int, int]:
+        now = self.read()
+        peak, self.peak = max(self.peak, now), now
+        return peak, now
 
 
 def host_memory() -> dict:
@@ -98,12 +126,17 @@ def rank_main(rank: int, world: int, a) -> None:
     row.update(construct_s=round(time.time() - t0, 1), weight_bytes=eng.weight_bytes, pool_bytes=eng.pool_bytes,
                kv_layout=eng.kv_layout(), hbm_loaded=device_memory(core), host_loaded=host_memory())
     shapes = profile.warmup_shapes(BLOCK)
-    failed = []
+    failed, hbm_shapes = [], {}
+    hbm = HbmPeak(core)
+    hbm.take()
 
     def warm_log(*args):
         msg = " ".join(str(x) for x in args)
         if " FAILED (" in msg:
             failed.append(msg)
+        if " warm" in msg:
+            shape = msg.split(" warm", 1)[1].split(" ok")[0].split(" FAILED")[0].strip()
+            hbm_shapes[shape] = hbm.take()
         log(msg)
 
     t1 = time.time()
@@ -113,22 +146,28 @@ def rank_main(rank: int, world: int, a) -> None:
     for g in range(eng.n_groups):
         eng.release(eng.new_request(group=g, rid=-1 - g))
     barrier()
-    row.update(warmup_s=round(time.time() - t1, 1), shapes=len(shapes), failed=failed,
+    row.update(warmup_s=round(time.time() - t1, 1), shapes=len(shapes), failed=failed, hbm_shapes=hbm_shapes,
                hbm_warm=device_memory(core), host_warm=host_memory())
-    timed = {}
+    timed, hbm_timed = {}, {}
     warmed = {tuple(s[:3]) for s in shapes}
+    syncs = [int(x) for x in a.prefill_sync.split(",")] if a.prefill_sync else [eng.prefill_sync_every]
     for phase, n, C in TIMED:
         if (phase, n, C) not in warmed:
             continue
         inp = eng.synthetic_inputs(phase, n, C)
-        ms = []
-        for _ in range(a.iters):
-            t = time.perf_counter()
-            rt.wait(eng.run_regions((phase, 1), inp)["next_ids"])
-            ms.append((time.perf_counter() - t) * 1e3)
-        timed[f"{phase} n={n} C={C}"] = round(statistics.median(ms), 2)
-        barrier()
-    row.update(step_ms=timed, hbm_end=device_memory(core))
+        for sync in syncs if phase == "prefill" else [None]:
+            if sync is not None:
+                eng.prefill_sync_every = sync
+            hbm.take()
+            ms = []
+            for _ in range(a.iters):
+                t = time.perf_counter()
+                rt.wait(eng.run_regions((phase, 1), inp)["next_ids"])
+                ms.append((time.perf_counter() - t) * 1e3)
+            key = f"{phase} n={n} C={C}" + (f" sync={sync}" if sync is not None else "")
+            timed[key], hbm_timed[key] = round(statistics.median(ms), 2), hbm.take()
+            barrier()
+    row.update(step_ms=timed, hbm_timed=hbm_timed, hbm_end=device_memory(core))
     print("DRYRUN " + json.dumps(row), flush=True)
     if eng.weights["format"] == "fp8":  # raises with both values on a mismatch
         fp8_random_check(eng.weights["layers"][0]["moe"], eng.dev, log)
@@ -151,6 +190,8 @@ def main(argv=None) -> int:
     ap.add_argument("--iters", type=int, default=5, help="timed calls per step shape")
     ap.add_argument("--num-blocks", type=int, default=None,
                     help="QSA cache blocks per rank instead of the profile's (sizing the pool)")
+    ap.add_argument("--prefill-sync", default=None,
+                    help="comma list of Engine.prefill_sync_every values to time the prefill steps at")
     a = ap.parse_args(argv)
     profile = PROFILES[a.profile]
     if a.synthetic:
