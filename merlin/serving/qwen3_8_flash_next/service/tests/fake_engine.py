@@ -8,6 +8,14 @@ snapshot), so output token i of a greedy request is `fake_token(prompt_key(promp
 chunked or restored; a restore from a wrong snapshot (other tokens, blocks or n-gram context) changes the output and
 trips asserts. With mtp_k=1 a decode forward emits 1 or 2 tokens (a deterministic "draft acceptance"), like the real
 verify step. A sampled request (temperature > 0) draws from a salted key, so its tokens differ from greedy ones.
+
+KV and state bits (plan 8, the host tier): every forward also writes a deterministic per-block "bits" value into each
+KV block it touches (a hash of the request's computation lineage `r.lin`, which mixes every chunk's (start, end,
+tokens): two computations of the same tokens with other chunk cuts give other bits, as BF16 kernel-order effects
+would), and a snapshot records the request's `lin` and the bits of the blocks it attended (`kvsig`). A device restore
+asserts the shared blocks still hold those bits; a host restore (`new_request_host`) writes the spilled bits into
+fresh blocks and asserts they are exactly the bits its state was computed with (a lineage mix-up trips it). The host
+store keeps per-shard unit counts and asserts every shard stays within the budget (`host_kv_bytes`).
 """
 
 from __future__ import annotations
@@ -26,6 +34,9 @@ TEXT_CFG = SimpleNamespace(eos_token_id=EOS_ID, ngram_size=NGRAM_SIZE)  # the Te
 MASK = 2**64 - 1
 SAMPLE_SALT = 0x5A5A5A5A5A5A5A5A
 SLOT_BYTES = 36 * (1280 * 3 * 2 + 6 * 128 * 128 * 4) + 9 * 4 * 2560 * 2  # one GDN/PLE state slot per rank (TP 8)
+UNIT_BYTES = 12 * (2 * 32 * 256 + 8 * 128 + 4 * 128) * 2  # one block's k, v, compressed keys and 4-entry raw-key
+#                                                           ring per rank (12 QSA layers, TP 8, kv_heads 1)
+HOST_CHUNK = 64
 
 
 def prompt_key(tokens, key: int = 0xCBF29CE484222325) -> int:
@@ -43,6 +54,14 @@ def _mix(x: int) -> int:
 
 def fake_token(key: int, i: int) -> int:
     return 1000 + _mix(key ^ (i * 0xD6E8FEB86659FD93 & MASK)) % 199000
+
+
+def bits(*xs) -> int:
+    """Deterministic 64-bit mix of ints (the fake engine's KV / state "bits")."""
+    h = 0x84222325CBF29CE4
+    for x in xs:
+        h = _mix(h ^ (int(x) & MASK))
+    return h
 
 
 def fake_accept(key: int, i: int) -> bool:
@@ -76,7 +95,7 @@ class FakeConfig:
                  prefill_buckets=(128, 512, 2048), decode_buckets=(1, 2, 4, 8, 16, 32, 64),
                  context_buckets=(512, 2048, 4096, 8192, 32768), num_slots=72, num_blocks=2048, pad_token=0,
                  kv_shards=1, snapshot_bank=0, sample_k=0, model_dir="fake", ple_table="device",
-                 gdn_conv_dtype="bf16", impls=None):
+                 gdn_conv_dtype="bf16", host_kv_bytes=0, impls=None):
         self.layers, self.tp, self.ep, self.world = tuple(layers), tp, ep, world or tp
         self.dp_mode, self.mtp_k, self.load_mtp = dp_mode, mtp_k, load_mtp
         self.tp_collective, self.moe_dispatch, self.moe_a2a_cf = tp_collective, moe_dispatch, moe_a2a_cf
@@ -87,6 +106,7 @@ class FakeConfig:
         self.num_slots, self.num_blocks, self.kv_shards = num_slots, num_blocks, kv_shards
         self.snapshot_bank, self.sample_k = snapshot_bank, sample_k
         self.model_dir, self.ple_table, self.gdn_conv_dtype = model_dir, ple_table, gdn_conv_dtype
+        self.host_kv_bytes = host_kv_bytes
         self.impls = dict(impls or {})  # AGENTX_2CHIP's engine_kwargs pass its kernel set (the service never reads it)
 
     @property
@@ -109,7 +129,8 @@ class FakeConfig:
                     decode_buckets=self.decode_buckets, context_buckets=self.context_buckets,
                     num_slots=self.num_slots, num_blocks=self.num_blocks, pad_token=self.pad_token,
                     kv_shards=self.kv_shards, snapshot_bank=self.snapshot_bank, sample_k=self.sample_k,
-                    ple_table=self.ple_table, gdn_conv_dtype=self.gdn_conv_dtype)
+                    ple_table=self.ple_table, gdn_conv_dtype=self.gdn_conv_dtype,
+                    host_kv_bytes=self.host_kv_bytes)
 
 
 def fake_alloc(group: int = 0, **cfg) -> Alloc:
@@ -138,6 +159,16 @@ class FakeEngine:
         self.resets = 0
         self.copies = 0
         self.bank_copies = 0  # slot -> bank (snapshots, moves) and bank -> slot (restores) copies of the own group
+        self.kv = [dict() for _ in range(self.n_groups)]  # global block -> bits of what it holds
+        # host tier: per group hb -> (shard, bits), hs -> snapshot tuple, units per shard
+        hb_ = getattr(ecfg, "host_kv_bytes", 0)
+        self.host_cap = hb_ // UNIT_BYTES if hb_ else 0
+        self.state_units = -(-SLOT_BYTES // UNIT_BYTES)
+        self.host_blocks = [dict() for _ in range(self.n_groups)]
+        self.host_states = [dict() for _ in range(self.n_groups)]
+        self.host_units = [[0] * ecfg.kv_shards for _ in range(self.n_groups)]
+        self.host_peak = 0
+        self.host_restores = 0
 
     # ---- bookkeeping
     def _alloc_state(self):
@@ -157,18 +188,32 @@ class FakeEngine:
     def alloc(self, g):
         return self.allocs[g]
 
+    def _kv_write(self, r, a: int, b: int, digest: int):
+        """Positions [a, b) of r were computed: advance its lineage and rewrite the bits of the blocks touched."""
+        r.lin = bits(r.lin, a, b, digest)
+        kv = self.kv[r.group]
+        for j in range(a // BLOCK, -(-b // BLOCK)):
+            gb = r.blocks[j]
+            kv[gb] = bits(kv.get(gb, 0) if BLOCK * j < a else 0, r.lin, j)
+
+    def _sig(self, group, blocks):
+        kv = self.kv[group]
+        return [kv.get(b) for b in blocks]
+
     # ---- requests
     def new_request(self, group=0, rid=None, prefix=None):
         al = self.allocs[group]
         if prefix is not None:
             snap = self.snapshots[group].get(prefix.slot)
             assert snap is not None, f"restore from handle {prefix.slot} that holds no snapshot"
-            key, depth, blocks, ctx = snap
+            key, depth, blocks, ctx, lin, kvsig = snap
             assert prefix.depth == depth, (prefix.depth, depth)
             assert list(prefix.blocks) == blocks[: depth // BLOCK], "prefix blocks differ from the snapshot's"
             assert list(prefix.ngram_ctx) == ctx, "n-gram context differs from the snapshot's"
+            assert self._sig(group, prefix.blocks) == kvsig, "a shared block no longer holds the snapshot's bits"
         r = al.new_request(rid, prefix)
         r.key = prompt_key([]) if prefix is None else self.snapshots[group][prefix.slot][0]
+        r.lin = bits(0x1234) if prefix is None else self.snapshots[group][prefix.slot][4]
         r.n_emitted, r.follow, r.prompt_done, r.sampled = 0, None, False, False
         if group == self.own:
             self.launches += 1
@@ -190,7 +235,9 @@ class FakeEngine:
         al = self.allocs[r.group]
         slot = al.alloc_bank() if bank else al.alloc_slot()
         assert r.seq_len % BLOCK == 0, r.seq_len
-        self.snapshots[r.group][slot] = (r.key, r.seq_len, list(r.blocks[: r.seq_len // BLOCK]), list(r.ngram_ctx))
+        blocks = list(r.blocks[: r.seq_len // BLOCK])
+        self.snapshots[r.group][slot] = (r.key, r.seq_len, blocks, list(r.ngram_ctx), r.lin,
+                                         self._sig(r.group, blocks))
         if r.group == self.own:
             self.launches += 1
             self.bank_copies += bank
@@ -243,6 +290,7 @@ class FakeEngine:
                 continue
             r, chunk = it
             r.key = prompt_key(chunk, r.key)
+            self._kv_write(r, r.seq_len, r.seq_len + len(chunk), prompt_key(chunk))
             r.seq_len += len(chunk)
             r.ngram_ctx = (r.ngram_ctx + list(chunk))[-(NGRAM_SIZE - 1):]
             r.follow = follow[g]
@@ -296,6 +344,7 @@ class FakeEngine:
                 if k and fake_accept(r.key, i):
                     toks.append(fake_token(key, i + 1))
                 j = len(toks) - 1
+                self._kv_write(r, r.seq_len, r.seq_len + 1 + j, prompt_key([r.next_tok] + toks[:j]))
                 r.ngram_ctx = (r.ngram_ctx + [r.next_tok] + toks[:j])[-(NGRAM_SIZE - 1):]
                 r.seq_len += 1 + j
                 r.n_emitted += len(toks)
@@ -331,6 +380,79 @@ class FakeEngine:
         if self.warmup_s:
             time.sleep(self.warmup_s)
         self.forwards.clear()
+
+    # ---- host tier
+    def host_layout(self):
+        if not self.host_cap:
+            return None
+        return dict(unit_bytes=UNIT_BYTES, state_bytes=SLOT_BYTES, state_units=self.state_units,
+                    cap_units=self.host_cap, chunk=HOST_CHUNK, shards=self.ecfg.kv_shards)
+
+    def _host_check(self, group):
+        units = self.host_units[group]
+        assert all(u <= self.host_cap for u in units), f"host tier over budget: {units} > {self.host_cap}"
+        self.host_peak = max(self.host_peak, max(units))
+
+    def host_spill(self, group, pairs, state=None):
+        S = self.ecfg.kv_shards
+        hbk, hst, units = self.host_blocks[group], self.host_states[group], self.host_units[group]
+        for gb, hb in pairs:
+            assert hb not in hbk and gb in self.kv[group], (hb, gb)
+            assert self.allocs[group].refcount(gb) >= 1, f"spill of free block {gb}"
+            hbk[hb] = (gb % S, self.kv[group][gb])
+            units[gb % S] += 1
+        if state is not None:
+            handle, hs = state
+            assert hs not in hst and handle in self.snapshots[group], (hs, handle)
+            hst[hs] = self.snapshots[group][handle]
+            for s in range(S):
+                units[s] += self.state_units
+        self._host_check(group)
+        if group == self.own:
+            self.launches += 1
+        self._record(dict(op="host_spill", group=group, pairs=[list(p) for p in pairs],
+                          state=None if state is None else list(state)))
+
+    def host_free(self, group, hbs, hss):
+        hbk, hst, units = self.host_blocks[group], self.host_states[group], self.host_units[group]
+        for hb in hbs:
+            s, _ = hbk.pop(hb)
+            units[s] -= 1
+        for hs in hss:
+            del hst[hs]
+            for s in range(len(units)):
+                units[s] -= self.state_units
+        assert all(u >= 0 for u in units), units
+        self._record(dict(op="host_free", group=group, hbs=list(hbs), hss=list(hss)))
+
+    def new_request_host(self, group, rid, prefix):
+        S = self.ecfg.kv_shards
+        al = self.allocs[group]
+        key, depth, _, ctx, lin, kvsig = self.host_states[group][prefix.hs]
+        assert prefix.depth == depth and depth % BLOCK == 0 and len(prefix.hbs) == depth // BLOCK, (prefix.depth, depth)
+        assert list(prefix.ngram_ctx) == ctx, "n-gram context differs from the spilled state's"
+        r = al.new_request(rid)
+        al.ensure_blocks(r, depth)
+        kv, hbk = self.kv[group], self.host_blocks[group]
+        for j, (hb, gb) in enumerate(zip(prefix.hbs, r.blocks)):
+            shard, b = hbk[hb]
+            assert shard == gb % S == j % S, (shard, gb, j)
+            kv[gb] = b
+        assert self._sig(group, r.blocks[: depth // BLOCK]) == kvsig, \
+            "restored KV bits differ from the ones the restored state was computed with (lineage mix-up)"
+        r.seq_len = depth
+        r.ngram_ctx = ([EOS_ID] * (NGRAM_SIZE - 1) + list(ctx))[-(NGRAM_SIZE - 1):]
+        r.key, r.lin = key, lin
+        r.n_emitted, r.follow, r.prompt_done, r.sampled = 0, None, False, False
+        self.host_restores += 1
+        if group == self.own:
+            self.launches += 1
+        self._record(dict(op="new_host", group=group, rid=r.rid, slots=list(r.slots), depth=depth, hs=prefix.hs,
+                          hbs=list(prefix.hbs)))
+        return r
+
+    def warm_host(self):
+        self._record(dict(op="warm_host", on=bool(self.host_cap)))
 
     def warm_copy(self):
         self.launches += 4 if self.allocs[0].bank else 2

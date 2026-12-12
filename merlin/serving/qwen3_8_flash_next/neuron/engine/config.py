@@ -80,6 +80,9 @@ class EngineConfig:
     # Prefix-snapshot bank (state.py): entries per rank (= per DP group), each laid out like one GDN/PLE state slot,
     # in separate device tensors that no forward region reads (only the slot<->bank copy regions); 0 = no bank.
     snapshot_bank: int = 0
+    # Host-DRAM KV tier (host_kv.py, service/prefix_cache.py "Host tier"): bytes of host memory per rank for spilled
+    # prefix KV blocks and GDN/PLE states; a hard cap (one arena allocated at start-up, LRU within it); 0 = off.
+    host_kv_bytes: int = 0
     # PLE n-gram table: "device" = BF16 checkpoint rows split over the world's device ranks (in-graph gather +
     # world collective); "host" = the FP8 checkpoint's table read from host memory once per step (engine/ple_host.py),
     # the step's rows fed as the region input ple_emb. The checkpoint format decides which one loads (weights.py).

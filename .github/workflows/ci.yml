@@ -273,6 +273,7 @@ jobs:
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_synth_checkpoint.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_region_release.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_nki_cache_key.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_host_kv.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_protocol.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_profiles.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_frontend.py \
@@ -281,4 +282,5 @@ jobs:
             merlin/serving/qwen3_8_flash_next/service/tests/test_prefix_cache.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_near_end.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_agentx_scheduler.py \
-            merlin/serving/qwen3_8_flash_next/service/tests/test_agentx_determinism.py
+            merlin/serving/qwen3_8_flash_next/service/tests/test_agentx_determinism.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_host_tier.py

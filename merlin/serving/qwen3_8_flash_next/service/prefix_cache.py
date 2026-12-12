@@ -41,6 +41,21 @@ KV-block pressure evicts least recently used leaves (an entry with nothing deepe
 entry (being restored) is never evicted. A node with no entry in its subtree is never kept, so every cached block is
 reachable from some restorable entry. Without near-end entries only classes 2 and 4 occur (ancestor, then leaf).
 
+Host tier (`HostTier`, plan 8; on when the engine has a host budget, EngineConfig.host_kv_bytes per rank). An
+evicted entry at least HOST_MIN tokens deep is spilled to host DRAM before its blocks and state handle are released:
+its path's KV blocks (every QSA pool row of the block: k, v, compressed indexer keys and the raw indexer keys) and its
+GDN/PLE state, each rank its own shard's blocks and its own TP slice of the state (`Engine.host_spill`). The host keeps a trie of its own whose paths are lineages too: a
+device node that was spilled (or restored from the host) links its host twin (`Node.host`), so a later spill on the
+same lineage copies only the blocks below the deepest linked node (lineage dedup: a child entry shares its parent's
+spilled blocks) and an entry whose node already holds a host entry copies nothing (that host entry is refreshed).
+The tier is write-through: a host hit (`host_match`: the deepest host entry, depth < P as on the device) restores
+into the request's own fresh blocks and slot (`Engine.new_request_host`) and the host entry stays; the request's
+blocks are linked to the host path when it snapshots (`insert(host_path=...)`), so its own spill later copies only
+what it computed. Budget: per rank, in units of one block's bytes (a state takes `state_units`); every shard's usage
+(its blocks + every entry's state) stays <= `cap_units`; a spill first drops least recently used host entries (never
+`keep`, the entry an admission is restoring), and is skipped when it cannot fit. Dropping a host entry prunes the
+host nodes left without an entry below (`dead`: device links to them are ignored from then on).
+
 Pure Python and deterministic: every rank of a replica holds the same tries (same records, same order).
 """
 
@@ -48,12 +63,13 @@ from __future__ import annotations
 
 BLOCK = 32
 NGRAM_CTX = 2  # ngram_size - 1 tokens of n-gram context (Flash-Next ngram_size = 3)
+HOST_MIN = 2048  # host tier: evicted entries at least this deep are spilled
 CLASS_COUNTERS = {1: "evictions_class1_near_superseded", 2: "evictions_class2_ancestor",
                   3: "evictions_class3_near_newest", 4: "evictions_class4_leaf"}
 
 
 class Node:
-    __slots__ = ("key", "block", "parent", "children", "n_children", "entry", "n_below", "depth")
+    __slots__ = ("key", "block", "parent", "children", "n_children", "entry", "n_below", "depth", "host")
 
     def __init__(self, key, block, parent, depth):
         self.key, self.block, self.parent, self.depth = key, block, parent, depth
@@ -61,6 +77,11 @@ class Node:
         self.n_children = 0
         self.entry = None
         self.n_below = 0  # entries in this node's subtree (itself included)
+        self.host = None  # host tier: the HostNode holding the same bits (ignored once dead)
+
+    def twin(self):
+        h = self.host
+        return h if h is not None and not h.dead else None
 
 
 class Entry:
@@ -123,13 +144,239 @@ def _level(frontier, key):
     return [c for n in frontier for c in n.children.get(key, ())]
 
 
+class HostNode:
+    """One spilled 32-token block of a host lineage: `hb` names its bytes on every rank of its shard."""
+    __slots__ = ("key", "hb", "parent", "children", "n_children", "entry", "n_below", "depth", "dead")
+
+    def __init__(self, key, hb, parent, depth):
+        self.key, self.hb, self.parent, self.depth = key, hb, parent, depth
+        self.children: dict = {}  # token tuple -> [HostNode, ...] (one per lineage, insertion order)
+        self.n_children = 0
+        self.entry = None
+        self.n_below = 0
+        self.dead = False
+
+
+class HostEntry:
+    """A restorable prefix in the host tier: its path (HostNodes from the root), depth, state id `hs`, n-gram
+    context, LRU step and insertion seq. `nxt` is the MTP hook: with MTP the next token after the prefix (the
+    device entry's `nxt`) must equal the prompt's for the entry to be taken; None without MTP."""
+    __slots__ = ("node", "depth", "hs", "ngram_ctx", "last_used", "seq", "nxt", "uses")
+
+    def __init__(self, node, depth, hs, ngram_ctx, step, seq, nxt=None):
+        self.node, self.depth, self.hs = node, depth, hs
+        self.ngram_ctx = list(ngram_ctx)
+        self.last_used, self.seq, self.nxt = step, seq, nxt
+        self.uses = 0
+
+    @property
+    def path(self) -> list[HostNode]:
+        out, n = [], self.node
+        while n.parent is not None:
+            out.append(n)
+            n = n.parent
+        out.reverse()
+        return out
+
+    @property
+    def hbs(self) -> list[int]:
+        """Host block ids of logical blocks 0 .. depth / 32 - 1."""
+        return [n.hb for n in self.path]
+
+    def __repr__(self):
+        return f"HostEntry(depth={self.depth}, hs={self.hs}, last_used={self.last_used})"
+
+
+class HostTier:
+    """The host tier of one DP group (module docstring, "Host tier"). Bookkeeping only, identical on every rank;
+    `io` (the rank's engine) moves the bytes: io.host_spill(group, pairs [(global block, hb)], state (handle, hs) |
+    None) copies device -> host before the caller releases the blocks / handle, io.host_free(group, hbs, hss) frees
+    host bytes. Budget per rank in units of one block's bytes: shard s's blocks (logical block j lives on shard
+    j % shards) plus `state_units` per entry stay <= cap_units."""
+
+    def __init__(self, group: int, io, *, shards: int, cap_units: int, state_units: int, host_min: int = HOST_MIN):
+        assert cap_units > 0 and state_units > 0, (cap_units, state_units)
+        self.group, self.io, self.shards = group, io, shards
+        self.cap_units, self.state_units, self.host_min = cap_units, state_units, host_min
+        self.root = HostNode(None, None, None, 0)
+        self.entries: list[HostEntry] = []
+        self.used = [0] * shards  # units per shard (= per rank of that shard)
+        self.n_nodes = 0
+        self._hb = 0
+        self._hs = 0
+        self._seq = 0
+        self.peak_units = 0
+        self.counters = dict(host_spills=0, host_spilled_blocks=0, host_spilled_tokens=0, host_dedup_blocks=0,
+                             host_refreshes=0, host_spill_skips_small=0, host_spill_skips_budget=0, host_drops=0,
+                             host_restores=0, host_restored_tokens=0)
+
+    # ---------------------------------------------------------------------------------------------- lookup
+    def match(self, tokens) -> HostEntry | None:
+        """Deepest host entry over every host lineage whose prefix equals tokens[:depth] exactly, with depth <
+        len(tokens) (and, MTP, nxt == tokens[depth]); ties go to the lowest seq."""
+        n = len(tokens)
+        frontier, best = (self.root,), None
+        for j in range(n // BLOCK):
+            frontier = _level(frontier, _key(tokens, j))
+            if not frontier:
+                break
+            if (j + 1) * BLOCK < n:
+                found = [c.entry for c in frontier
+                         if c.entry is not None and (c.entry.nxt is None or c.entry.nxt == tokens[c.entry.depth])]
+                if found:
+                    best = min(found, key=_seq)
+        return best
+
+    def touch(self, he: HostEntry, step: int) -> None:
+        """he was restored at `step` (write-through: it stays, most recent)."""
+        he.last_used = step
+        he.uses += 1
+        self.counters["host_restores"] += 1
+        self.counters["host_restored_tokens"] += he.depth
+
+    # ---------------------------------------------------------------------------------------------- spill
+    def _units_of(self, j0: int, n: int, state: bool) -> list[int]:
+        """Units per shard of new blocks j0 .. n - 1 (+ one state)."""
+        S, out = self.shards, [self.state_units if state else 0] * self.shards
+        for j in range(j0, n):
+            out[j % S] += 1
+        return out
+
+    def _fits(self, cost) -> bool:
+        return all(u + c <= self.cap_units for u, c in zip(self.used, cost))
+
+    def _plan(self, path) -> tuple[int, bool]:
+        """(number of leading device nodes with a live host twin, whether a new host entry is needed)."""
+        j0 = 0
+        for n in path:
+            if n.twin() is None:
+                break
+            j0 += 1
+        assert all(n.twin() is None for n in path[j0:]), "host twins are not a prefix of the lineage"
+        return j0, not (j0 == len(path) and path[-1].twin().entry is not None)
+
+    def spill(self, path, entry, keep: HostEntry | None = None) -> HostEntry | None:
+        """Spill device `entry` (its node path `path`) before the device releases it. Returns its host entry, or None
+        when skipped (too shallow, or no room without dropping `keep`)."""
+        c = self.counters
+        if entry.depth < self.host_min:
+            c["host_spill_skips_small"] += 1
+            return None
+        n = len(path)
+        worst = self._units_of(0, n, True)
+        if keep is not None:  # decided before anything is dropped: keep's whole path and state may stay
+            worst = [w + k for w, k in zip(worst, self._units_of(0, len(keep.path), True))]
+        if any(w > self.cap_units for w in worst):
+            c["host_spill_skips_budget"] += 1
+            return None
+        while True:
+            j0, new_entry = self._plan(path)
+            if self._fits(self._units_of(j0, n, new_entry)):
+                break
+            victim = self.lru(keep)
+            assert victim is not None, "the worst-case check promised room"
+            self.drop(victim)
+        hp = path[j0 - 1].twin() if j0 else self.root
+        pairs = []
+        for j in range(j0, n):
+            dn = path[j]
+            hn = HostNode(dn.key, self._hb, hp, (j + 1) * BLOCK)
+            self._hb += 1
+            kids = hp.children.get(hn.key)
+            if kids is None:
+                hp.children[hn.key] = [hn]
+            else:
+                kids.append(hn)
+            hp.n_children += 1
+            dn.host = hn
+            pairs.append((dn.block, hn.hb))
+            self.used[j % self.shards] += 1
+            hp = hn
+        self.n_nodes += len(pairs)
+        c["host_dedup_blocks"] += j0
+        c["host_spilled_blocks"] += len(pairs)
+        state = None
+        if new_entry:
+            he = HostEntry(hp, entry.depth, self._hs, entry.ngram_ctx, entry.last_used, self._seq,
+                           getattr(entry, "nxt", None))
+            self._hs += 1
+            self._seq += 1
+            hp.entry = he
+            node = hp
+            while node is not None:
+                node.n_below += 1
+                node = node.parent
+            self.entries.append(he)
+            self.used = [u + self.state_units for u in self.used]
+            state = (entry.slot, he.hs)
+            c["host_spills"] += 1
+            c["host_spilled_tokens"] += entry.depth
+        else:
+            he = hp.entry
+            he.last_used = max(he.last_used, entry.last_used)
+            c["host_refreshes"] += 1
+        self.peak_units = max(self.peak_units, max(self.used))
+        assert all(u <= self.cap_units for u in self.used), (self.used, self.cap_units)
+        if pairs or state is not None:
+            self.io.host_spill(self.group, pairs, state)
+        return he
+
+    # ---------------------------------------------------------------------------------------------- eviction
+    def lru(self, keep: HostEntry | None = None) -> HostEntry | None:
+        best = key = None
+        for he in self.entries:
+            if he is keep:
+                continue
+            k = (he.last_used, he.seq)
+            if key is None or k < key:
+                best, key = he, k
+        return best
+
+    def drop(self, he: HostEntry) -> None:
+        """Remove a host entry: free its state and the host blocks no other host entry's path holds."""
+        self.entries.remove(he)
+        node = he.node
+        node.entry = None
+        n = node
+        while n is not None:
+            n.n_below -= 1
+            n = n.parent
+        self.used = [u - self.state_units for u in self.used]
+        hbs = []
+        while node.parent is not None and node.n_below == 0:
+            assert not node.n_children, "host trie invariant: a node without entries below has no children"
+            parent = node.parent
+            kids = parent.children[node.key]
+            kids.remove(node)
+            if not kids:
+                del parent.children[node.key]
+            parent.n_children -= 1
+            node.dead = True
+            hbs.append(node.hb)
+            self.used[(node.depth // BLOCK - 1) % self.shards] -= 1
+            node = parent
+        self.n_nodes -= len(hbs)
+        self.counters["host_drops"] += 1
+        self.io.host_free(self.group, hbs, [he.hs])
+
+    # ---------------------------------------------------------------------------------------------- diagnostics
+    def stats(self) -> dict:
+        return dict(entries=len(self.entries), nodes=self.n_nodes, cap_units=self.cap_units,
+                    state_units=self.state_units, used_units=list(self.used), peak_units=self.peak_units,
+                    tokens=self.n_nodes * BLOCK, **self.counters)
+
+
 class PrefixCache:
     """The prefix trie of one DP group. `alloc` is the group's engine allocator (incref/decref/refcount);
     `free_slot(slot)` returns an evicted entry's state slot to the group."""
 
-    def __init__(self, group: int, alloc, free_slot):
+    def __init__(self, group: int, alloc, free_slot, host: HostTier | None = None):
         self.group, self.alloc, self.free_slot = group, alloc, free_slot
+        self.host = host  # host tier of this group (None: off)
+        self.version = 0  # bumped by every insert and eviction (match / host_match results change only then)
         self.root = Node(None, None, None, 0)
+        if host is not None:
+            self.root.host = host.root
         self.entries: list[Entry] = []
         self.n_nodes = 0
         self.n_branches = 0  # nodes (the root included) with two or more child nodes
@@ -160,6 +407,15 @@ class PrefixCache:
     def match_depth(self, tokens) -> int:
         e = self.match(tokens)
         return 0 if e is None else e.depth
+
+    def host_match(self, tokens):
+        """The deepest host-tier entry of tokens (HostTier.match), None without a host tier."""
+        return self.host.match(tokens) if self.host is not None else None
+
+    def best_depth(self, tokens) -> int:
+        """The deepest restorable prefix of tokens on the device or in the host tier."""
+        h = self.host_match(tokens)
+        return max(self.match_depth(tokens), 0 if h is None else h.depth)
 
     def find(self, tokens, depth: int) -> Entry | None:
         """An entry (lowest seq) of any lineage whose prefix is exactly tokens[:depth], else None."""
@@ -226,12 +482,13 @@ class PrefixCache:
             self.n_branches -= 1
 
     def insert(self, blocks, tokens, depth: int, slot: int, ngram_ctx, step: int, near: bool = False,
-               turn: list | None = None) -> Entry | None:
+               turn: list | None = None, host_path=None) -> Entry | None:
         """Cache tokens[:depth] (physical blocks blocks[:depth // 32], the request's own lineage) with the state
         snapshot in `slot` (a state handle). `near`: a near-end snapshot (S - 2,048 / S - 512); `turn`: the list
-        shared by every entry of the inserting request (None: a turn of its own). Returns the new entry, or None
-        (nothing inserted, the caller keeps / frees the slot) when some lineage already holds an entry with the same
-        tokens at that depth."""
+        shared by every entry of the inserting request (None: a turn of its own); `host_path`: the host nodes of a
+        request restored from the host tier (its blocks [0, len) hold their bits; new nodes there link them).
+        Returns the new entry, or None (nothing inserted, the caller keeps / frees the slot) when some lineage already
+        holds an entry with the same tokens at that depth."""
         assert depth % BLOCK == 0 and depth > 0, depth
         assert len(blocks) >= depth // BLOCK and len(tokens) >= depth, (len(blocks), len(tokens), depth)
         if self.find(tokens, depth) is not None:
@@ -241,6 +498,10 @@ class PrefixCache:
         new = []
         for jj in range(j, depth // BLOCK):
             child = Node(_key(tokens, jj), blocks[jj], node, (jj + 1) * BLOCK)
+            if host_path is not None and jj < len(host_path) and not host_path[jj].dead:
+                hn = host_path[jj]
+                assert hn.key == child.key and hn.parent is node.twin(), "the host path is not this lineage"
+                child.host = hn
             self._link(node, child)
             new.append(blocks[jj])
             node = child
@@ -255,6 +516,7 @@ class PrefixCache:
             node.n_below += 1
             node = node.parent
         self.entries.append(e)
+        self.version += 1
         self.counters["inserts"] += 1
         if e.near:
             self.counters["inserts_near"] += 1
@@ -285,9 +547,13 @@ class PrefixCache:
                 best, key = e, k
         return best
 
-    def evict(self, entry: Entry) -> list[int]:
-        """Remove `entry`: free its state handle, prune nodes with no entry left below; returns the blocks the trie
-        released (they return to the free lists unless a live request still holds them)."""
+    def evict(self, entry: Entry, keep=None) -> list[int]:
+        """Remove `entry`: spill it to the host tier (if any; never dropping the host entry `keep`), free its state
+        handle, prune nodes with no entry left below; returns the blocks the trie released (they return to the free
+        lists unless a live request still holds them)."""
+        self.version += 1
+        if self.host is not None:
+            self.host.spill(self._path(entry.node), entry, keep)
         leaf = entry.leaf
         cls = entry.eviction_class
         self.entries.remove(entry)
@@ -323,6 +589,15 @@ class PrefixCache:
         self.evict(e)
         return True
 
+    def _path(self, node: Node) -> list[Node]:
+        """The device nodes from the root (excluded) down to `node`."""
+        path = []
+        while node is not self.root:
+            path.append(node)
+            node = node.parent
+        path.reverse()
+        return path
+
     def _nodes(self):
         stack = [c for kids in self.root.children.values() for c in kids]
         while stack:
@@ -356,7 +631,10 @@ class PrefixCache:
         """Entries by class, lineage shape (`lineages`: physical first blocks; `branches`: nodes where paths
         diverge; `siblings`: extra lineages of one block's tokens) and counters; O(entries), no node scan."""
         leaves = sum(1 for e in self.entries if e.node.n_below == 1)
-        return dict(entries=len(self.entries), leaves=leaves, ancestors=len(self.entries) - leaves,
-                    near_entries=self.n_near, lineages=self.root.n_children, branches=self.n_branches,
-                    siblings=self.n_siblings, cached_tokens=self.cached_tokens, nodes=self.n_nodes,
-                    max_entry_depth=max((e.depth for e in self.entries), default=0), **self.counters)
+        out = dict(entries=len(self.entries), leaves=leaves, ancestors=len(self.entries) - leaves,
+                   near_entries=self.n_near, lineages=self.root.n_children, branches=self.n_branches,
+                   siblings=self.n_siblings, cached_tokens=self.cached_tokens, nodes=self.n_nodes,
+                   max_entry_depth=max((e.depth for e in self.entries), default=0), **self.counters)
+        if self.host is not None:
+            out["host"] = self.host.stats()
+        return out

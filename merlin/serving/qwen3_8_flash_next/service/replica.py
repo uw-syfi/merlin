@@ -179,6 +179,7 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
     set_phase(spec, lifecycle.PHASE_RESET)
     if profile.agentx:  # prefix restore and snapshots copy slots (and bank entries): load those regions too
         eng.warm_copy()
+        eng.warm_host()  # host tier (when on): load its copy regions and self-test them before serving
     # new_request zeroes the slots of its own group with a compiled reset region: load it now (once per DP group on
     # every rank, so the replicated allocators stay identical and are restored before the first live request).
     for g in range(eng.n_groups):
@@ -189,7 +190,8 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
     set_phase(spec, lifecycle.PHASE_READY)
     log(f"warm-up {warm_s:.0f}s ({len(shapes)} shapes); replica ready")
     ready = dict(config=ecfg.to_dict(), n_groups=eng.n_groups, warmup_s=warm_s,
-                 shapes=[list(s) for s in shapes], kv_layout=eng.kv_layout(), weight_bytes=eng.weight_bytes,
+                 shapes=[list(s) for s in shapes], kv_layout=eng.kv_layout(), host_layout=eng.host_layout(),
+                 weight_bytes=eng.weight_bytes,
                  pool_bytes=eng.pool_bytes, pid=os.getpid(),
                  visible_cores=os.environ.get("NEURON_RT_VISIBLE_CORES"),
                  root_comm_id=os.environ.get("NEURON_RT_ROOT_COMM_ID"),

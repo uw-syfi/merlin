@@ -111,6 +111,7 @@ def test_agentx_2chip_engine_config():
     assert (d["world"], d["tp"], d["ep"], d["kv_shards"], d["mtp_k"], d["load_mtp"]) == (8, 8, 8, 4, 0, False)
     assert (d["model_dir"], d["ple_table"], d["gdn_conv_dtype"], d["sample_k"]) == ("/model", "host", "fp32", 64)
     assert d["layers"] == tuple(range(48)) and d["num_blocks"] == 11777
+    assert d["host_kv_bytes"] == 12 << 30  # the host KV tier: 8 ranks x 12 GiB = 103 GB of the 150 GB private budget
     assert P.max_chunk_at(131072) == 1024 and P.max_chunk_at(262144) == 512
     # the 2-chip kernel set: FP8-native routed experts, the fused GDN decode kernel on the fp32 conv pools and the
     # fused HC kernels, every other op at its default
