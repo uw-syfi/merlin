@@ -259,7 +259,9 @@ def test_self_test_gathered_passes_and_catches_a_wrong_kernel(emulated, monkeypa
     res = M.fp8_routed_self_test(w, "cpu", rows=(1, 16, 128, 256), routed="fp8_gathered", run=run,
                                  log=lambda *a: None)
     assert [(r["T"], r["case"]) for r in res] == [(1, "uniform"), (16, "uniform"), (128, "uniform"), (256, "uniform"),
-                                                  (1, "none"), (16, "all"), (256, "all"), (128, "none")]
+                                                  (1, "none"), (16, "all"), (256, "all"), (128, "none"),
+                                                  (128, "sparse1"), (128, "sparse3"), (128, "sparse7"),
+                                                  (128, "padded"), (256, "padded")]
 
     def loses_last_trip(*args):  # every program stops one trip early
         n_iter = args[-1].clone()
@@ -345,9 +347,12 @@ def _sim(*args):
 
 
 @pytest.mark.parametrize("T,rows,case", [(256, 64, "skewed"), (128, 32, "uniform"), (256, 128, "one_hot"),
-                                         (128, 64, "none")])
+                                         (128, 64, "none"), (128, 64, "sparse1"), (128, 64, "sparse3"),
+                                         (128, 64, "sparse7"), (256, 64, "padded")])
 def test_simulator_real_shapes(T, rows, case):
-    """The NKI kernel in the CPU simulator at H = 2560, I = 640 vs the emulation and the fp32 reference."""
+    """The NKI kernel in the CPU simulator at H = 2560, I = 640 vs the emulation and the fp32 reference, including
+    the shortest schedules (1, 3, 7 blocks: one or two trips) and a padded chunk (two experts sharing their full
+    blocks' rows), the pattern of plan 15's j121 oracle failure."""
     EL, H, I, es = 8, M.HIDDEN, M.INTER, 16
     w = _fp8_experts(EL, H, I, seed=T + rows)
     x = torch.randn(T, H, generator=torch.Generator().manual_seed(rows)).bfloat16()

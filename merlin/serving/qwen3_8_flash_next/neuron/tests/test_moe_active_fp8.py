@@ -222,7 +222,8 @@ def test_self_test_passes_and_catches_a_wrong_kernel(emulated, monkeypatch):
     w = dict(_fp8_experts(EL, H, I, seed=11), expert_start=es)
     res = M.fp8_routed_self_test(w, "cpu", rows=(1, 16, 70), run=lambda fn, *a: fn(*a), log=lambda *a: None)
     assert [(r["T"], r["case"]) for r in res] == [(1, "uniform"), (16, "uniform"), (70, "uniform"), (1, "none"),
-                                                  (16, "all"), (70, "all"), (70, "none")]
+                                                  (16, "all"), (70, "all"), (70, "none"), (70, "sparse1"),
+                                                  (70, "sparse3"), (70, "sparse7"), (70, "padded")]
 
     def drops_slot1(*args):  # a kernel that skips every second expert of a trip
         xT, w_gu, w_gu_s, w_down, w_down_s, affT, act, n_iter = args
