@@ -8,6 +8,11 @@ Source blog post & campaign archive: [VibeSys on Trainium: Agents Build and Tune
 
 - **Profile A (headline, DP8/TP4, MTP-1, C=64, 8k/1k):** **403.7 → 1,245.1 tok/s** (3.1×; Round 11 peaked at 1,263.2 tok/s; two post-Round-12 re-measurements gave `1,245.1` and `1,246.6 tok/s`, or **`77.8 tok/s/chip`** across 16 chips).
 - **Profile B (DP4/TP8, 128 reqs over 8 s):** TTFT and TPOT significantly reduced across Rounds 8, 10, and 12 (`-12%` TPOT from NKI active-expert decode MoE).
+- **Profile X (AgentX, DP4/TP8, MoE EP32, MTP off, 262k context):** OpenAI streaming chat completions with exact
+  token-ID prefix reuse (`service/prefix_cache.py`, `service/agentx_scheduler.py`; near-end snapshots and a 48-entry
+  on-device snapshot bank), exact on-device top-k sampling (`neuron/ops/sampling.py`), and the QSA cache stored once
+  per TP group (`neuron/ops/qsa_sharded.py`, `kv_shards` 4, exact sparse prefill and decode selection; see
+  `neuron/ops/qsa.md`). Measured at BF16 C32: 1,990.8 total tok/s/chip (253.6 output tok/s per instance).
 - **Key Optimizations (Rounds 1–12):**
   - Round 1: Live HTTP serving stack (`service/`) on top of the native engine (`neuron/`).
   - Round 2–3: Active-expert prefill MoE blocks + bit-identical on-device NKI routing → block mapping (`403.7 → 809.4 tok/s`).
@@ -24,14 +29,17 @@ Source blog post & campaign archive: [VibeSys on Trainium: Agents Build and Tune
 pip install -e ".[dev,qwen3_8_flash_next]"
 pytest -q \
   merlin/serving/qwen3_8_flash_next/reference/tests/test_ops_weightless_cpu.py \
-  merlin/serving/qwen3_8_flash_next/service/tests/test_protocol.py \
-  merlin/serving/qwen3_8_flash_next/service/tests/test_scheduler.py \
-  merlin/serving/qwen3_8_flash_next/service/tests/test_seed_equivalence.py
+  merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_select_exact.py \
+  merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_sharded.py \
+  merlin/serving/qwen3_8_flash_next/neuron/tests/test_sampling.py \
+  merlin/serving/qwen3_8_flash_next/neuron/tests/test_state_sharded.py \
+  merlin/serving/qwen3_8_flash_next/neuron/tests/test_moe_dedup.py \
+  merlin/serving/qwen3_8_flash_next/service/tests
 ```
 
 ### Serving on `trn2.48xlarge` (16 chips / 64 LNC=2 cores)
 
 ```bash
 export FLASHNEXT_MODEL_DIR=/path/to/Qwen3.8-Flash-Next
-python3 -m merlin.serving.qwen3_8_flash_next.service --profile A
+python3 -m merlin.serving.qwen3_8_flash_next.service --profile A   # or B, or X (AgentX chat completions)
 ```
