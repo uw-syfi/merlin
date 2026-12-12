@@ -15,7 +15,10 @@ of the prefill when that costs no prefill step (S - 2,048: no step in a single c
 prefill crosses C = 65,536; S - 512: no step), and S always is. After a chunk ends exactly at a candidate,
 `eng.snapshot` copies the request's GDN/PLE slot into the snapshot bank (a free state slot when the bank is full) and
 its own path blocks [0, t/32) become read-only trie blocks of its lineage. Every snapshot is inserted unless some
-lineage already holds the same tokens at that depth (duplicate) or no state storage can be freed. A later request
+lineage already holds the same tokens at that depth (duplicate) or no state storage can be freed. A request whose S
+adds fewer tokens than the smallest prefill bucket over the depth it restored takes no snapshot (`min_snapshot_gain`:
+it would save less than one chunk of prefill for a state entry); a chain of small turns snapshots once its gain since
+the chain's last snapshot reaches that bucket. A later request
 whose prompt starts with a cached prefix restores the deepest entry of any lineage (depth < its P):
 `eng.new_request(prefix=entry)` copies the snapshot (slot or bank entry) into its slot and shares that entry's own
 blocks; `cached_tokens` = the restored depth.
@@ -33,8 +36,12 @@ entry being restored, and only when eviction can make the request fit): for KV b
 leaves (an entry with nothing cached deeper below it); for a state slot, a snapshot held in a slot moves into a free
 bank entry, else the eviction-class order (prefix_cache.py: superseded near-end, superseded main, newest near-end,
 leaf; LRU within a class) picks the victim, and a bank victim's entry then receives a slot snapshot. A snapshot takes
-a free bank entry, else a free slot, else evicts by the same class order. Blocks are allocated eagerly at admission
-(`ensure_blocks`), so a running request never waits for KV.
+a free bank entry, else a free slot, else evicts by the same class order. An entry a queued request would restore now
+(`_targets`) is never the victim while another one is: subagents fanning out from one parent prefix arrive together,
+and a sibling's snapshot or admission must not evict the prefix the rest still wait to restore. A snapshot that finds
+only such entries is skipped; an admission that needs room evicts the class-order victim among them rather than wait
+(`pinned_evictions`). Blocks are allocated eagerly at admission (`ensure_blocks`), so a running request never waits
+for KV.
 
 Step: `decode_step` for every running request past its prompt, then `prefill_step` with at most one chunk per group
 (the oldest prefilling request): min(remaining, cut at the next cut point), snapped down to 2048 / 512 when at least
@@ -134,6 +141,8 @@ class AgentXScheduler:
         self.max_context = max(self.ctx_buckets)
         self.cap_at = {C: profile.max_chunk_at(C) for C in self.ctx_buckets}  # largest warmed chunk per C bucket
         self.near_end = tuple(sorted(set(int(o) for o in near_end), reverse=True))
+        # a main snapshot must add at least one smallest prefill chunk over the depth its request restored
+        self.min_snapshot_gain = self.pre_buckets[0]
         assert all(o > 0 and o % block == 0 for o in self.near_end), self.near_end
         self.n_slots = ecfg.num_slots  # state handles >= num_slots are snapshot-bank entries
         self.tries = [PrefixCache(g, eng.alloc(g), self._slot_freer(g)) for g in range(self.G)]
@@ -150,10 +159,11 @@ class AgentXScheduler:
                              placed_moved=0,
                              placed_away=0, prefix_lost=0, prefix_cache_queries=0, prefix_cache_hits=0,
                              prompt_tokens=0, generation_tokens=0, snapshots=0, snapshots_skipped=0,
-                             snapshots_skipped_duplicate=0, snapshots_skipped_no_slot=0,
+                             snapshots_skipped_duplicate=0, snapshots_skipped_no_slot=0, snapshots_skipped_gain=0,
                              snapshots_near=0, snapshots_near_skipped=0, near_planned=0, near_unplanned=0,
                              near_missed=0, snapshots_bank=0, restores_bank=0, bank_moves=0,
-                             evictions_for_admission=0, evictions_for_snapshot=0, steps=0, decode_steps=0,
+                             evictions_for_admission=0, evictions_for_snapshot=0, pinned_evictions=0, steps=0,
+                             decode_steps=0,
                              prefill_steps=0, decode_only_steps=0, prefill_carrying_steps=0, prefill_tokens=0)
         # host wall seconds per step kind (StepInfo timestamps; local measurements, never read by a decision)
         self.wall = dict(decode_only=0.0, prefill_carrying=0.0, sched=0.0)
@@ -222,6 +232,11 @@ class AgentXScheduler:
     def _fits(free, need) -> bool:
         return all(f >= n for f, n in zip(free, need))
 
+    def _targets(self, g: int) -> set:
+        """The entries of group g that queued requests would restore now (each one's deepest match there)."""
+        tr = self.tries[g]
+        return {e for e in (tr.match(w.prompt) for w in self.waiting) if e is not None}
+
     def _try_admit(self, s: Seq, g: int, allow_evict: bool):
         if len(self.running[g]) >= self.max_seqs:
             return None
@@ -239,9 +254,13 @@ class AgentXScheduler:
             rec = tr.reclaimable(pinned)
             if not self._fits([f + r for f, r in zip(al.free_counts(), rec)], need):
                 return None
+            keep = set(pinned) | self._targets(g)
             while not self._fits(al.free_counts(), need):  # KV-block pressure: least recently used leaves only
-                victim = tr.victim(pinned, leaves_only=True)
-                assert victim is not None, "reclaimable blocks promised by the trie were not released"
+                victim = tr.victim(keep, leaves_only=True)
+                if victim is None:  # only queued requests' targets are left: evict one rather than stall admission
+                    victim = tr.victim(pinned, leaves_only=True)
+                    assert victim is not None, "reclaimable blocks promised by the trie were not released"
+                    self.counters["pinned_evictions"] += 1
                 tr.evict(victim)
                 self.counters["evictions_for_admission"] += 1
         if not al.free_slots:  # state-slot pressure: move a slot snapshot into the bank, else evict by class
@@ -267,9 +286,12 @@ class AgentXScheduler:
         if not held:
             return False
         if not al.free_bank:
-            victim = tr.victim(pinned)
-            if victim is None:
-                return False
+            victim = tr.victim(set(pinned) | self._targets(g))
+            if victim is None:  # only queued requests' targets are left: evict one rather than stall admission
+                victim = tr.victim(pinned)
+                if victim is None:
+                    return False
+                c["pinned_evictions"] += 1
             in_bank = victim.slot >= self.n_slots
             tr.evict(victim)
             c["evictions_for_admission"] += 1
@@ -306,6 +328,9 @@ class AgentXScheduler:
         S = snapshot_depth(len(s.prompt))
         s.snap_S, s.cuts, s.cands, s.turn = None, [], [], []
         if S <= d0 or S < BLOCK:
+            return
+        if S - d0 < self.min_snapshot_gain:
+            self.counters["snapshots_skipped_gain"] += 1
             return
         s.snap_S = S
         cuts, cands = [S], [S]
@@ -449,7 +474,8 @@ class AgentXScheduler:
         """The chunk that ended at t (S or a near-end depth) just ran: cache prompt[:t] on the request's own lineage
         (its blocks [0, t/32) become read-only trie blocks). The state goes to a free bank entry, else a free slot,
         else to the storage of the eviction-class victim. Skipped only when some lineage already holds these tokens
-        at depth t (duplicate) or when no state storage is free or can be freed."""
+        at depth t (duplicate) or when no state storage is free or can be freed without evicting an entry a queued
+        request would restore."""
         g, near = s.group, t != s.snap_S
         tr, eng, c = self.tries[g], self.eng, self.counters
         al = eng.alloc(g)
@@ -463,7 +489,7 @@ class AgentXScheduler:
         elif al.free_slots:
             bank = False
         else:
-            victim = tr.victim(())
+            victim = tr.victim(self._targets(g))  # never the prefix a queued request waits to restore
             if victim is None:
                 c["snapshots_skipped"] += 1
                 c["snapshots_skipped_no_slot"] += 1
@@ -604,6 +630,7 @@ class AgentXScheduler:
                                       snapshots=c["snapshots"], snapshots_skipped=c["snapshots_skipped"],
                                       snapshots_skipped_duplicate=c["snapshots_skipped_duplicate"],
                                       snapshots_skipped_no_slot=c["snapshots_skipped_no_slot"],
+                                      snapshots_skipped_gain=c["snapshots_skipped_gain"],
                                       snapshots_near=c["snapshots_near"],
                                       snapshots_near_skipped=c["snapshots_near_skipped"],
                                       near_planned=c["near_planned"], near_unplanned=c["near_unplanned"],
@@ -614,6 +641,7 @@ class AgentXScheduler:
                                       **{k: sum(t[k] for t in tc) for k in CLASS_COUNTERS.values()},
                                       evictions_for_admission=c["evictions_for_admission"],
                                       evictions_for_snapshot=c["evictions_for_snapshot"],
+                                      pinned_evictions=c["pinned_evictions"],
                                       entries=sum(len(tr.entries) for tr in self.tries),
                                       near_entries=sum(tr.n_near for tr in self.tries),
                                       restores=sum(t["restores"] for t in tc),

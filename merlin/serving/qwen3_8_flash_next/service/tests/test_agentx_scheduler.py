@@ -11,18 +11,18 @@ from merlin.serving.qwen3_8_flash_next.service.tests.fake_engine import BLOCK, F
 X = PROFILES["X"]
 
 
-def make(n_groups=4, num_blocks=8193, num_slots=32, snapshot_bank=None, **knobs):
-    kw = X.engine_kwargs()
+def make(n_groups=4, num_blocks=8193, num_slots=32, snapshot_bank=None, profile=X, **knobs):
+    kw = profile.engine_kwargs()
     kw.update(num_blocks=num_blocks, num_slots=num_slots)
     if snapshot_bank is not None:
         kw.update(snapshot_bank=snapshot_bank)
     cfg = FakeConfig(**kw)
-    eng = FakeEngine(cfg, 0, 32, n_groups=n_groups, grid=X.grid())
+    eng = FakeEngine(cfg, 0, profile.world, n_groups=n_groups, grid=profile.grid())
     events = []
-    sk = X.scheduler_knobs()
+    sk = profile.scheduler_knobs()
     sk.update(knobs)
-    sched = AgentXScheduler(eng, cfg, profile=X, block=BLOCK, emit=lambda kind, items, t: events.append((kind, items)),
-                      **sk)
+    sched = AgentXScheduler(eng, cfg, profile=profile, block=BLOCK,
+                            emit=lambda kind, items, t: events.append((kind, items)), **sk)
     return sched, eng, events
 
 
@@ -151,7 +151,7 @@ def test_eight_concurrent_continuations_of_one_prefix_land_in_one_group():
     drain(sched, [new(0, prime, 4, affinity="isolation-prime")])
     g0 = admits(ev)[0][0]
     S0 = snapshot_depth(4000)
-    conts = [prime + prompt(50, 100 + i) for i in range(8)]
+    conts = [prime + prompt(200, 100 + i) for i in range(8)]  # each adds >= min_snapshot_gain: all snapshot
     sched.step([new(1 + i, c, 40, affinity=f"isolation-{i}") for i, c in enumerate(conts)])
     adm = admits(ev)
     assert all(adm[1 + i] == (g0, S0) for i in range(8)) and len(sched.running[g0]) == 8
@@ -402,16 +402,133 @@ def test_grid_rule_long_and_short_groups():
     assert out[0]["tokens"] == expected_output(long_p, 2)[0] and out[1]["tokens"] == expected_output(short_p, 2)[0]
 
 
+P2 = PROFILES["AGENTX_2CHIP"]
+
+
+def fill_state(sched, n=60, length=700, rid=0):
+    """Distinct prompts whose snapshots fill the snapshot bank and the free state slots (earlier traffic)."""
+    for i in range(n):
+        drain(sched, [new(rid + i, prompt(length, 100 + i), 4)])
+    return rid + n
+
+
+@pytest.mark.parametrize("extra", [45, 600, 2000])
+def test_fan_out_of_sixteen_restores_the_prime_with_a_full_bank(extra):
+    """The isolation probe (check j102): a primed prefix, then 16 continuations of it with the bank and the slots full,
+    reaching the scheduler in j102's waves (1, 1, 1, 4, 5, 4 per step: the frontend tokenizes them in a pool). Every
+    continuation restores the prime: short ones take no snapshot (min_snapshot_gain); long ones do, and the prime,
+    restored by two or more siblings, stays in the leaf class instead of being evicted as a superseded ancestor."""
+    sched, eng, ev = make(n_groups=1, num_slots=24, snapshot_bank=24, profile=P2, max_num_seqs=16)
+    rid = fill_state(sched)
+    prime = prompt(4000, 7)
+    drain(sched, [new(rid, prime, 4)])
+    S0 = snapshot_depth(4000)
+    conts = [prime + prompt(extra, 1000 + i) for i in range(16)]
+    recs = [new(rid + 1 + i, c, 12) for i, c in enumerate(conts)]
+    k = 0
+    for w in (1, 1, 1, 4, 5, 4):
+        sched.step(recs[k:k + w])
+        k += w
+    drain(sched)
+    adm, out = admits(ev), streams(ev)
+    assert [adm[rid + 1 + i][1] for i in range(16)] == [S0] * 16
+    for i, c in enumerate(conts):
+        assert out[rid + 1 + i]["tokens"] == expected_output(c, 12)[0]
+    c = sched.counters
+    if extra < sched.min_snapshot_gain:
+        assert c["snapshots_skipped_gain"] == 16
+    else:
+        assert c["snapshots_skipped_gain"] == 0 and c["evictions_for_snapshot"] > 0
+        prime_entry = sched.tries[0].find(prime, S0)
+        assert prime_entry.uses == 16 and not prime_entry.leaf and prime_entry.eviction_class == 4
+
+
+def test_a_shared_prefix_is_still_evicted_when_least_recently_used():
+    """A shared main entry (restored by two requests, entries below it) is class 4, not pinned: once newer snapshots
+    need its storage and it is the least recently used entry left, it is evicted like any leaf."""
+    sched, eng, ev = make(n_groups=1, num_slots=4, snapshot_bank=2, profile=P2, max_num_seqs=16)
+    prime = prompt(1500, 11)
+    S0 = snapshot_depth(1500)
+    drain(sched, [new(0, prime, 4)])
+    drain(sched, [new(1, prime + prompt(700, 12), 4)])
+    drain(sched, [new(2, prime + prompt(700, 13), 4)])
+    e = sched.tries[0].find(prime, S0)
+    assert e is not None and e.uses == 2 and not e.leaf and e.eviction_class == 4
+    rid = 3
+    while sched.tries[0].find(prime, S0) is not None:  # newer distinct prompts: their snapshots need storage
+        drain(sched, [new(rid, prompt(1500, 500 + rid), 4)])
+        rid += 1
+        assert rid < 20, "the shared entry was never evicted"
+    assert sched.counters["pinned_evictions"] == 0 and sched.idle()
+
+
+def test_a_chain_ancestor_stays_superseded():
+    """One conversation's turns: each turn restores the previous turn's entry once and supersedes it, so the ancestors
+    stay class 2 (evicted before leaves), as before the shared-prefix rule."""
+    sched, eng, ev = make(n_groups=1, profile=P2, max_num_seqs=16)
+    conv, rid = prompt(3000, 9), 0
+    for turn in range(4):
+        drain(sched, [new(rid, conv, 4)])
+        conv = conv + streams(ev)[rid]["tokens"] + prompt(900, 70 + turn)
+        rid += 1
+    mains = sorted((e for e in sched.tries[0].entries if not e.near), key=lambda e: e.depth)
+    assert len(mains) == 4 and all(e.uses <= 1 for e in mains)
+    assert [e.eviction_class for e in mains] == [2, 2, 2, 4]
+
+
+def test_small_turns_snapshot_once_their_gain_reaches_the_smallest_bucket():
+    """A chain of turns each adding ~150 tokens (< 512, AGENTX_2CHIP's smallest prefill bucket): a turn restores the
+    chain's last snapshot and snapshots only when its S is >= 512 tokens deeper than that."""
+    sched, eng, ev = make(n_groups=1, num_slots=24, snapshot_bank=24, profile=P2, max_num_seqs=16)
+    assert sched.min_snapshot_gain == min(P2.prefill_buckets) == 512
+    conv, last, rid = prompt(2000, 3), 0, 0
+    for turn in range(12):
+        n_snap = sched.counters["snapshots"] - sched.counters["snapshots_near"]
+        drain(sched, [new(rid, conv, 4)])
+        depth = admits(ev)[rid][1]
+        assert depth == last, (turn, depth, last)  # restores the chain's last snapshot
+        took = sched.counters["snapshots"] - sched.counters["snapshots_near"] - n_snap
+        assert took == (snapshot_depth(len(conv)) - depth >= 512), (turn, took)
+        if took:
+            last = snapshot_depth(len(conv))
+        conv = conv + streams(ev)[rid]["tokens"] + prompt(146, 50 + turn)
+        rid += 1
+    assert sched.counters["snapshots_skipped_gain"] >= 6 and last > snapshot_depth(2000)
+
+
+def test_admission_evicts_a_queued_target_rather_than_stall():
+    """More distinct queued targets than state storage: every evictable entry is some queued request's target, yet
+    admission makes progress by evicting one of them (pinned_evictions) and every request completes."""
+    sched, eng, ev = make(n_groups=1, num_slots=4, snapshot_bank=2, profile=P2, max_num_seqs=16)
+    bases = [prompt(1500, 200 + i) for i in range(8)]
+    rid = 0
+    for b in bases:  # 8 cached prefixes; the 5 state handles (3 slots + 2 bank) keep the newest few
+        drain(sched, [new(rid, b, 4)])
+        rid += 1
+    targets = [i for i, b in enumerate(bases) if sched.tries[0].match_depth(b + [1]) > 0]
+    assert len(targets) >= 3
+    conts = [bases[i] + prompt(700, 300 + i) for i in targets] * 2
+    drain(sched, [new(rid + j, c, 6) for j, c in enumerate(conts)])
+    out = streams(ev)
+    for j, c in enumerate(conts):
+        assert out[rid + j]["tokens"] == expected_output(c, 6)[0] and out[rid + j]["reason"] == "length"
+    assert sched.counters["pinned_evictions"] > 0
+    pc = sched.stats()["prefix_cache"]  # exported to /state and /metrics
+    assert pc["pinned_evictions"] == sched.counters["pinned_evictions"]
+    assert pc["snapshots_skipped_gain"] == sched.counters["snapshots_skipped_gain"]
+    assert sched.idle()
+
+
 def test_decode_before_prefill_and_single_tokens():
     sched, eng, ev = make(n_groups=1)
-    a, b = prompt(100, 1), prompt(600, 2)
-    sched.step([new(0, a, 50), new(1, b, 5)])  # a: chunk cut at S = 96, then its last 4 tokens
+    a, b = prompt(200, 1), prompt(600, 2)
+    sched.step([new(0, a, 50), new(1, b, 5)])  # a: chunk cut at S = 192, then its last 8 tokens
     sched.step([])
     sched.step([])
     kinds = [c["op"] for c in eng.calls if c["op"] in ("decode", "prefill")]
     assert kinds == ["prefill", "prefill", "decode", "prefill"]  # decode precedes prefill within a step
     # b: the near-end point S - 512 = 64 is a free cut point ([64, 512] instead of [512, 64])
-    assert [it[1] for it in chunks_of(eng, 0)] == [96, 4] and chunks_of(eng, 1)[0][1] == 64
+    assert [it[1] for it in chunks_of(eng, 0)] == [192, 8] and chunks_of(eng, 1)[0][1] == 64
     drain(sched)
     s = streams(ev)
     assert s[0]["events"] == 50 and s[0]["tokens"] == expected_output(a, 50)[0]

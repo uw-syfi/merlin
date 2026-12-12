@@ -32,9 +32,11 @@ lineage past it): node.n_below > the number of its own turn's entries at its dep
 Eviction is LRU (a logical step counter, identical on every rank) within four classes, lowest class first, for
 state pressure (a snapshot or an admission without free state storage):
   1. near-end entries already superseded by a later turn on their own lineage;
-  2. superseded main entries (ancestors from older turns: frees storage, no KV block);
+  2. superseded main entries (ancestors from older turns: frees storage, no KV block), unless shared;
   3. the newest turn's near-end entries (not superseded);
-  4. leaves (main entries with nothing deeper: frees storage and prunes the private path).
+  4. leaves (main entries with nothing deeper: frees storage and prunes the private path) and shared main entries
+     (restored by two or more requests: a parent prefix that subagents fan out from, or a retried turn; a chain's
+     ancestor is restored once, by the next turn, before that turn supersedes it).
 KV-block pressure evicts least recently used leaves (an entry with nothing deeper in its subtree) only. A pinned
 entry (being restored) is never evicted. A node with no entry in its subtree is never kept, so every cached block is
 reachable from some restorable entry. Without near-end entries only classes 2 and 4 occur (ancestor, then leaf).
@@ -92,10 +94,11 @@ class Entry:
 
     @property
     def eviction_class(self) -> int:
-        """1 superseded near-end, 2 superseded main (ancestor of an older turn), 3 newest near-end, 4 leaf."""
+        """1 superseded near-end, 2 superseded main (ancestor of an older turn), 3 newest near-end, 4 leaf or shared
+        main entry (restored by two or more requests)."""
         if self.near:
             return 1 if self.superseded else 3
-        return 2 if self.superseded else 4
+        return 2 if self.superseded and self.uses < 2 else 4
 
     def __repr__(self):
         return f"Entry(g={self.group}, depth={self.depth}, slot={self.slot}, last_used={self.last_used})"
