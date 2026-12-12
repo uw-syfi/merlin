@@ -224,15 +224,22 @@ class AgentXFP8Profile(AgentXProfile):
     shards per rank. MoE EP8 (64 experts per rank, moe_tp 1) with the shared expert
     split over the 8 ranks: one all-reduce of the layer's partial sums per MoE, as the attention TP all-reduce.
 
-    HBM per rank (24 GiB = 25.77 GB): weights 17.69 GB (rank 3, measured on the host from the checkpoint: FP8
-    experts 15.10, HyperConnections 1.28 (replicated), GDN 0.52, embed + lm_head 0.32, QSA 0.21, router 0.13 and
-    PLE dense 0.07 (replicated), shared expert 0.06); QSA cache 8,193 local blocks x 35 KiB x 12 layers = 3.52 GB
-    (k / v, raw-key ring, compressed keys: 26,880 B per replica token; 1,048,576 tokens per replica); 24 state
-    slots + 24 snapshot-bank entries x 14.9 MB (36 GDN layers: fp32 conv 15 KB + ssm 393 KB; PLE conv 184 KB) =
-    0.72 GB; ~3.8 GB left for the runtime, NEFFs and scratch (the largest: one layer's dequantized experts,
-    0.63 GB). The pool is the conservative first size: `neuron/engine/dryrun.py` measures the free HBM after
-    warm-up. At C16 1,048,576 tokens hold 11 sessions at the corpus median (88.8k input + output) or 16 at <= 65,536
-    tokens each; admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
+    HBM per rank (24 GiB = 25.77 GB; ~25.4 GB allocatable, j51 failed a 40 MiB allocation at 25.43 GB): weights
+    17.71 GB (FP8 experts 15.10, HyperConnections 1.26 (replicated), GDN 0.52, embed + lm_head 0.32, QSA 0.21, router
+    0.13, PLE dense 0.07, shared expert 0.06); QSA cache 8,193 local blocks x 35 KiB x 12 layers = 3.52 GB (k / v,
+    raw-key ring, compressed keys: 26,880 B per replica token; 1,048,576 tokens per replica); 24 state slots + 24
+    snapshot-bank entries (GDN ssm 0.68 GB, conv and PLE conv states); ~1 GB of tensors the runtime holds beyond
+    those after warm-up; the shared scratchpad (the largest NEFF's scratch: one layer's dequantized experts, 0.63 GB,
+    plus the T-row activations), NEFF code and DMA rings. The bucket grid is what AgentX needs and no more, because
+    every warmed shape keeps its NEFFs resident (dry run j77, per shape): chunks of at most 1024 tokens (a 2048 chunk
+    adds 0.2 GB of scratchpad); no 128 chunk (~42 MB per context bucket); no decode B=1 (its T=1 gather_w MoE path
+    alone raises the scratchpad by 0.47 GB; one row runs padded to 4); no 2048 context bucket (dense-regime decode
+    NEFFs carry 20-70 MB of DMA rings; a request's first chunk and contexts under 16,384 run in the 16,384 bucket).
+    Prefill steps wait after every region (Engine.prefill_sync_every 1): waiting every 2+ regions leaves ~0.95 MB per
+    chunk token allocated in the runtime after the step (~1 GB at 1024; Python holds none of it, and only a step that
+    waits after every region releases it), for 10-15% of the prefill step. Which runtime layer keeps it is open.
+    At C16 1,048,576 tokens hold 11 sessions at the corpus median (88.8k input + output) or 16 at <= 65,536 tokens
+    each; admission queues the rest (whole-request KV reservation, agentx_scheduler.py)."""
     model: ClassVar[str] = FP8_MODEL
 
     chips: int = 2
@@ -268,11 +275,11 @@ PROFILES = {
                        big_prefill={2048: (2048, 16384, 65536)}),
     # One 2-chip replica (8 ranks) at C16: sizing in the class docstring of AgentXFP8Profile and neuron/README.md.
     "AGENTX_2CHIP": AgentXFP8Profile(
-        "AGENTX_2CHIP", attn_dp=1, attn_tp=8, max_batch_tokens=2048, prefill_buckets=(128, 512, 2048),
-        draft_tokens=0, decode_buckets=(1, 4, 8, 16), context_buckets=(2048, 16384, 65536, 131072, 262144),
+        "AGENTX_2CHIP", attn_dp=1, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(512, 1024),
+        draft_tokens=0, decode_buckets=(4, 8, 16), context_buckets=(16384, 65536, 131072, 262144),
         num_blocks=8193, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
         moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="all_reduce", world=8, replicas=1, chips=2,
-        bench_concurrency=16, big_prefill={2048: (2048, 16384, 65536)}),
+        bench_concurrency=16),
 }
 
 

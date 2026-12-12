@@ -163,9 +163,12 @@ class Engine:
         self._from_bank = rt.compile(bank_to_slot) if self._bank_pools else None
         self._dbg = rt.compile(_debug_logits)
         # wait on the latest output every this many regions (NRT's 63-execution queue cap), then drop the outputs
-        # no later region reads (prog.run_region_list); prefill waits more often: its activations are T rows
+        # no later region reads (prog.run_region_list). Prefill waits after every region: with a wait every 2+
+        # regions the runtime keeps ~0.95 MB per chunk token allocated after the step (1.95 GB at T=2048, reused by
+        # later steps; released only by a step that waits after every region), against +42 MB peak at 1 (dry run
+        # j77, AGENTX_2CHIP); the cost is 10-15% of the prefill step (T=1024 at C=65536: 781 ms vs 680 ms at 4)
         self.sync_every = 24
-        self.prefill_sync_every = 8
+        self.prefill_sync_every = 1
         self.timing = None  # when a list, host dispatch time per region is appended
         self.forwards: list = []  # per-forward records of the current step (for the serving timeline)
         self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
