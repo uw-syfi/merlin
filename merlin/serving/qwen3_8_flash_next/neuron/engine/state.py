@@ -1,7 +1,7 @@
 """Per-request state: GDN conv/ssm pool slots, QSA paged KV + indexer cache, PLE conv state + n-gram context.
 
 Device pools (per rank, per layer):
-  GDN   conv [S, C_rank, 3] bf16, ssm [S, HV_rank, 128, 128] fp32       (ops/gdn.py new_state_pools)
+  GDN   conv [S, C_rank, 3] bf16 or fp32 (gdn_conv_dtype), ssm [S, HV_rank, 128, 128] fp32 (ops/gdn.py)
   PLE   conv [S, 9, HC*H] bf16 token-major (ops/ple.py ple_short_conv)
   QSA   k/v [NB, 32, Hkv_rank, 256], raw [NB, 32, 128], comp [NB, 8, 128] (ops/qsa.py new_cache)
 Slot 0 is the scratch slot (padded decode rows read/write it); block 0 is the NULL block.
@@ -215,7 +215,8 @@ class StateManager:
         for i, lw in layers.items():
             if lw["kind"] == "gdn":
                 dims = gdn_ops.gdn_dims(cfg, tp)
-                conv, ssm = gdn_ops.new_state_pools(ecfg.num_slots, dims, device)
+                conv_dtype = torch.float32 if ecfg.gdn_conv_dtype == "fp32" else torch.bfloat16
+                conv, ssm = gdn_ops.new_state_pools(ecfg.num_slots, dims, device, conv_dtype)
                 self.pools[f"gdn_conv.L{i}"] = conv
                 self.pools[f"gdn_ssm.L{i}"] = ssm
             else:

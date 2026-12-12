@@ -67,7 +67,7 @@ def test_reencode_dequant_matches_reference_random():
 def test_dequant_layouts():
     """`dequant` broadcasts scales over any layout whose dims are equal or 128-blocked (the device layouts)."""
     w = torch.randint(0, 0x70, (2, 256, 2, 128), dtype=torch.uint8).view(F8.FP8)
-    s = torch.rand(2, 2, 2, 1)
+    s = torch.rand(2, 2, 2, 1).to(torch.bfloat16).float()
     got = F8.dequant(w, s, torch.float32)
     exp = w.float() * s.repeat_interleave(128, 1).repeat_interleave(128, 3)
     assert torch.equal(got, exp)
@@ -119,13 +119,13 @@ def test_layer_experts_dequant_match_checkpoint():
     H, I = cfg.hidden_size, cfg.moe_intermediate_size
     assert loc["w_gu"].dtype == F8.FP8 and tuple(loc["w_gu"].shape) == (EL, H, 2, I)
     assert loc["w_down"].dtype == F8.FP8 and tuple(loc["w_down"].shape) == (EL, I, H)
-    assert tuple(loc["w_gu_s"].shape) == (EL, H // 128, 2, I // 128) and loc["w_gu_s"].dtype == torch.float32
+    assert tuple(loc["w_gu_s"].shape) == (EL, H // 128, 2, I // 128) and loc["w_gu_s"].dtype == torch.bfloat16
     assert tuple(loc["w_down_s"].shape) == (EL, I // 128, H // 128)
     assert loc["expert_start"] == ep_rank * EL and loc["gate"].dtype == torch.bfloat16
     _check_trn_bytes(loc["w_gu"])
     _check_trn_bytes(loc["w_down"])
     dev = moe_ops.to_device(loc, "cpu")
-    assert dev["w_gu"].dtype == F8.FP8 and dev["w_gu_s"].dtype == torch.float32
+    assert dev["w_gu"].dtype == F8.FP8 and dev["w_gu_s"].dtype == torch.bfloat16
     gu, dn = moe_ops.expert_weights(dev)
     assert gu.dtype == dn.dtype == torch.bfloat16
 

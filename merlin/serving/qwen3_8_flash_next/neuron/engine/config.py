@@ -69,6 +69,13 @@ class EngineConfig:
     # Prefix-snapshot bank (state.py): entries per rank (= per DP group), each laid out like one GDN/PLE state slot,
     # in separate device tensors that no forward region reads (only the slot<->bank copy regions); 0 = no bank.
     snapshot_bank: int = 0
+    # PLE n-gram table: "device" = BF16 checkpoint rows split over the world's device ranks (in-graph gather +
+    # world collective); "host" = the FP8 checkpoint's table read from host memory once per step (engine/ple_host.py),
+    # the step's rows fed as the region input ple_emb. The checkpoint format decides which one loads (weights.py).
+    ple_table: str = "device"
+    # GDN conv state pools: "bf16" (profiles A, B, X) or "fp32" (the AgentX contract: GDN conv and recurrent state
+    # fp32; the stored values are BF16 activations either way, so the dtype changes storage only).
+    gdn_conv_dtype: str = "bf16"
 
     def __post_init__(self):
         assert self.granularity in GRANULARITIES, self.granularity
@@ -76,6 +83,10 @@ class EngineConfig:
             self.world = self.tp
         assert self.world % self.tp == 0 and self.world % self.ep == 0, (self.world, self.tp, self.ep)
         assert self.dp_mode in ("replicate", "split"), self.dp_mode
+        assert self.ple_table in ("device", "host"), self.ple_table
+        assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype
+        if self.gdn_conv_dtype != "bf16" and self.impls.get("gdn_decode") == "nki_fused2":
+            raise ValueError("gdn_decode 'nki_fused2' reads BF16 conv state pools; use gdn_conv_dtype 'bf16'")
         self.layers = tuple(self.layers)
         self.prefill_buckets = tuple(sorted(self.prefill_buckets))
         self.decode_buckets = tuple(sorted(self.decode_buckets))
@@ -132,7 +143,8 @@ class EngineConfig:
     def layout(self) -> dict:
         return dict(world=self.world, tp=self.tp, dp=self.dp, dp_mode=self.dp_mode, ep=self.ep,
                     moe_dispatch=self.moe_dispatch, tp_collective=self.tp_collective,
-                    moe_tp=self.world // self.ep, head="vocab/tp", ple_table=f"rows/{self.world}", hc="replicated")
+                    moe_tp=self.world // self.ep, head="vocab/tp", hc="replicated",
+                    ple_table="host" if self.ple_table == "host" else f"rows/{self.world}")
 
     @property
     def max_pos(self) -> int:

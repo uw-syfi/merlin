@@ -24,8 +24,9 @@ group (contiguous `tp` ranks; attention / GDN / embed / lm_head) and the world (
     ("sliced": every TP rank contributes its 1/tp row slice, needs N % tp == 0; else "dup": the whole group batch,
     tp-fold duplicated), local experts on all gathered rows, reduce-scatter over the world back to the own slice
     (+ all-gather over the TP group when sliced); in prefill-like phases the rows of idle groups (step input
-    `moe_live` = 0.0, `moe_live_rows`) get no routed-expert work. PLE: the n-gram ids (int32) are all-gathered the
-    same way, the local table rows gathered, and the partial embeddings reduce-scattered. The step's next ids are
+    `moe_live` = 0.0, `moe_live_rows`) get no routed-expert work. PLE (ple_table "device"): the n-gram ids (int32)
+    are all-gathered the same way, the local table rows gathered, and the partial embeddings reduce-scattered; with
+    ple_table "host" the step input `ple_emb` already holds the group's rows (no PLE collective). The step's next ids are
     all-gathered over the world at the end so every rank (and the SPMD scheduler) sees every group's tokens.
 
 Regions with the same canonical signature (stage kinds + names with layer ids renamed) share one compiled function
@@ -354,11 +355,9 @@ class _Builder:
                      lambda env: env.__setitem__(out_name, self.tp_reduce(env, env[f"{out_name}.part"])),
                      [f"{out_name}.part"] + self.spr, [out_name], layer, part)
 
-    # ---- PLE block
-    def ple(self, i, L, prev):
-        cfg, phase, lay = self.cfg, self.phase, self.lay
-        H, HC, eps = cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps
-        Lt = self.L
+    def _ple_device_gather(self, i, L) -> str:
+        """BF16 table rows split over the world: n-gram ids in-graph, local row gather, world collective."""
+        cfg = self.cfg
 
         def ple_ids(env, L=L):
             w = env[f"w.{L}.ple"]
@@ -380,8 +379,20 @@ class _Builder:
 
         self.world_block(f"{L}.ple_gather", f"{L}.ple_ids", f"{L}.ple_emb", gather, "ple_gather",
                          [f"w.{L}.ple"], i, "ple")
+        return f"{L}.ple_emb"
 
-        def ple_post(env, L=L, src=prev):
+    # ---- PLE block
+    def ple(self, i, L, prev):
+        cfg = self.cfg
+        HC, eps = cfg.hc_count, cfg.rms_norm_eps
+        Lt = self.L
+        if self.ecfg.ple_table == "host":
+            # the host gathered the step's n-gram rows (engine/ple_host.py): input ple_emb [N, 2560] BF16
+            emb_name = "ple_emb"
+        else:
+            emb_name = self._ple_device_gather(i, L)
+
+        def ple_post(env, L=L, src=prev, emb_name=emb_name):
             w = env[f"w.{L}.ple"]
             pool = env[f"ple_conv.{L}"]
             streams = self.tp_full(env, env[src])  # the dilated conv runs along the full chunk
@@ -393,7 +404,7 @@ class _Builder:
                 sl = env["slots"]
                 s3 = streams.view(-1, Lt, C)
             state = pool[sl]  # [B, Ls, C]
-            emb = env[f"{L}.ple_emb"].to(streams.dtype).view(*s3.shape[:2], -1)
+            emb = env[emb_name].to(streams.dtype).view(*s3.shape[:2], -1)
             key, value = ple_ops.ple_project_torch(emb, w["key"], w["value"])
             gated, conv_in = ple_ops.ple_gate_torch(key, value, s3, w["norm_key"], w["norm_query"],
                                                     w["norm_conv"], eps, HC)
@@ -413,7 +424,7 @@ class _Builder:
                 pool[env["out_slots"].reshape(-1)] = states.reshape(-1, Ls, C).to(pool.dtype)
             env[f"{L}.s_ple"] = self.my_slice(env, ple_ops.ple_residual_torch(s3, gated, conv).view_as(streams))
 
-        reads = [prev, f"{L}.ple_emb", f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
+        reads = [prev, emb_name, f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
         reads += ["slot", "n_valid"] if self.pre else ["slots", "out_slots"]
         self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [f"{L}.s_ple"], i, "ple")
         return f"{L}.s_ple"

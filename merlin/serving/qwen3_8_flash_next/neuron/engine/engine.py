@@ -20,17 +20,20 @@ from __future__ import annotations
 
 import time
 
+import numpy as np
 import torch
 
 from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
 from . import program as prog
 from .config import EngineConfig, pick_bucket
+from .ple_host import HostNgramTable
 from .state import Request, StateManager, bank_to_slot, copy_slot, slot_to_bank
 from .weights import load_rank_weights
 
@@ -101,6 +104,15 @@ class Engine:
         W = load_rank_weights(ecfg, rank, self.dev, log=log)
         self.cfg = W["cfg"]
         self.weights = W
+        # host n-gram table (ple_table "host"): the PLE layer's rows are gathered on the host every step
+        ple_layers = [i for i, lw in W["layers"].items() if "ple" in lw]
+        self.ple_host = None
+        if ecfg.ple_table == "host" and ple_layers:
+            if len(ple_layers) > 1:  # one step input ple_emb: the checkpoint has a single PLE layer
+                raise ValueError(f"ple_table 'host' supports one PLE layer, got {ple_layers}")
+            self.ple_host = HostNgramTable(ecfg.model_dir, self.cfg, ple_layers[0])
+        if W["format"] == "fp8":  # in-graph FP8 dequantization: device self-test before serving
+            moe_ops.fp8_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, log=log)
         if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test first
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
             gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, log=log)
@@ -364,13 +376,14 @@ class Engine:
             "block_table": self._h2d(torch.tensor(bt, dtype=I32)),
             "last_row": self._h2d(torch.tensor([max(n - 1, 0)], dtype=I64)),
         }
-        ids = self._h2d(torch.tensor(toks + [self.ecfg.pad_token] * (T - len(toks)), dtype=I32))
+        padded = toks + [self.ecfg.pad_token] * (T - len(toks))
+        ids = self._h2d(torch.tensor(padded, dtype=I32))
         if mtp_ids is not None:
             inp["mtp.ids"] = ids
         else:
             inp.update(ids=ids, n_valid=self._h2d(torch.tensor([n], dtype=I64)),
-                       slot=self._h2d(torch.tensor([slot], dtype=I64)),
-                       ngram_ctx=self._h2d(torch.tensor([ctx], dtype=I32)))
+                       slot=self._h2d(torch.tensor([slot], dtype=I64)))
+            inp.update(self._ple_inputs([padded], [ctx]))
             if self.ecfg.sample_k:
                 inp["samp"] = self._h2d(torch.tensor([list(samp or (0.0, 0.0, 0.0, 0.0))], dtype=torch.float32))
         return inp
@@ -405,8 +418,8 @@ class Engine:
             "slots": self._h2d(torch.tensor(slots, dtype=I64)),
             "out_slots": self._h2d(torch.tensor(outs, dtype=I64).reshape(B, L)),
             "block_tables": self._h2d(torch.tensor(bts, dtype=I32)),
-            "ngram_ctx": self._h2d(torch.tensor(ctxs, dtype=I32)),
         }
+        inp.update(self._ple_inputs([[t] for t in ids], ctxs))
         if self.ecfg.sample_k:  # one row per request (config: sample_k needs mtp_k == 0, so L == 1)
             sm = [list(x) if x is not None else [0.0] * 4 for x in (samp or [])]
             sm = [x for x in sm for _ in range(L)][: B * L]
@@ -431,6 +444,13 @@ class Engine:
         return {"mtp.ids": self._h2d(torch.tensor(ids, dtype=I32)), "positions": self._h2d(torch.tensor(pos, dtype=I64)),
                 "block_tables": self._h2d(torch.tensor(bts, dtype=I32)), "mtp.hrows": self._h2d(torch.tensor(hr, dtype=I64)),
                 "mtp.hsrc": hsrc}
+
+    def _ple_inputs(self, tokens, ctxs) -> dict:
+        """PLE step input: the host-gathered n-gram rows `ple_emb` [rows, 2560] BF16 (ple_table "host"), else the
+        n-gram contexts `ngram_ctx` [rows', 2] int32 for the in-graph hash. tokens: per row of ctxs, its tokens."""
+        if self.ple_host is not None:
+            return {"ple_emb": self._h2d(self.ple_host.embed(np.asarray(tokens, np.int64), np.asarray(ctxs, np.int64)))}
+        return {"ngram_ctx": self._h2d(torch.tensor(ctxs, dtype=I32))}
 
     def _h2d(self, t: torch.Tensor) -> torch.Tensor:
         """Host -> device input copy whose CPU source stays referenced until the next step starts. The copy is
