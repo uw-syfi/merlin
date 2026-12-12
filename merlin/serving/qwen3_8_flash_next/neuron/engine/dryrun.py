@@ -41,9 +41,11 @@ import types
 from pathlib import Path
 
 SYSFS = "/sys/class/neuron_device/neuron{dev}/neuron_core{pc}/stats/memory_usage/device_mem"
-TIMED = (("decode", 1, 2048), ("decode", 16, 2048), ("decode", 16, 131072), ("decode", 16, 262144),
-         ("prefill", 2048, 65536), ("prefill", 1024, 65536), ("prefill", 512, 262144))
-PROFILED = (("decode", 16, 131072), ("prefill", 2048, 65536))
+# timed / profiled when the profile warms them (a shape the grid lacks is skipped, never compiled here)
+TIMED = (("decode", 4, 16384), ("decode", 16, 16384), ("decode", 16, 131072), ("decode", 16, 262144),
+         ("prefill", 1024, 16384), ("prefill", 1024, 65536), ("prefill", 2048, 65536), ("prefill", 512, 262144),
+         ("prefill", 1024, 262144))
+PROFILED = (("decode", 16, 131072), ("prefill", 1024, 65536), ("prefill", 2048, 65536))
 MB = 1e6
 
 
