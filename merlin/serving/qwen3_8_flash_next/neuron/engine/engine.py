@@ -212,8 +212,8 @@ class Engine:
         self.kv_pool_bytes = self.state.kv_pool_bytes()
         self.bank_bytes = self.state.bank_bytes()
         log(f"[rank {rank}] engine ready ({time.time() - t0:.0f}s): layout {ecfg.layout()} granularity "
-            f"{ecfg.granularity} weights {self.weight_bytes / 2**30:.2f} GiB pools {self.pool_bytes / 2**30:.2f} GiB "
-            f"snapshot bank {self.bank_bytes / 2**30:.3f} GiB host tier "
+            f"{ecfg.granularity} (decode {ecfg.granularity_for('decode')}) weights {self.weight_bytes / 2**30:.2f} "
+            f"GiB pools {self.pool_bytes / 2**30:.2f} GiB snapshot bank {self.bank_bytes / 2**30:.3f} GiB host tier "
             f"{(self.host.cap_units * self.host.unit_bytes / 2**30) if self.host else 0:.2f} GiB")
 
     # ------------------------------------------------------------------ regions
@@ -232,7 +232,9 @@ class Engine:
         return ("next_ids", self.hidden) if "mtp" in self.weights else ("next_ids",)
 
     def regions(self, key, granularity=None):
-        g = granularity or self.ecfg.granularity
+        """The compiled region list of forward `key` at `granularity` (default: the phase's, EngineConfig
+        .granularity_for)."""
+        g = granularity or self.ecfg.granularity_for(key[0])
         ck = (g, key)
         if ck not in self._region_cache:
             tmpl = self._templates.setdefault(ck, {})
@@ -241,8 +243,10 @@ class Engine:
             self._release[ck] = prog.release_schedule(regs, self.final_outputs(key))
         return self._region_cache[ck]
 
-    def set_granularity(self, granularity: str):
+    def set_granularity(self, granularity: str, decode: str | None = None):
+        """Every forward at `granularity`, or decode-like forwards at `decode` when given."""
         self.ecfg.granularity = granularity
+        self.ecfg.decode_granularity = decode
 
     def run_regions(self, key, inputs: dict, keep: bool = False) -> dict:
         """One forward of `key` on `inputs`: the env of weights, pools, inputs, the final outputs and the outputs
@@ -263,8 +267,9 @@ class Engine:
         self._keep = inputs  # host->device input copies stay referenced until the next step
         tl = self.timing
         t_all = time.perf_counter()
-        regs = self.regions(key)
-        release = None if keep or _DEBUG_DUMP else self._release[(self.ecfg.granularity, key)]
+        g = self.ecfg.granularity_for(key[0])  # decode at block granularity: 13 regions, no mid-step wait
+        regs = self.regions(key, g)
+        release = None if keep or _DEBUG_DUMP else self._release[(g, key)]
         every = self.prefill_sync_every if key[0] in ("prefill", "mtp_prefill") else self.sync_every
 
         def hook(k, r, ms):
@@ -276,7 +281,7 @@ class Engine:
 
         n_coll = prog.run_region_list(regs, env, every, rt.wait, release,
                                       protect=self.static_env.keys() | inputs.keys(), hook=hook)
-        self._fwd = dict(phase=key[0], L=key[1], n_regions=len(regs), n_coll_regions=n_coll,
+        self._fwd = dict(phase=key[0], L=key[1], granularity=g, n_regions=len(regs), n_coll_regions=n_coll,
                          launch_ms=(time.perf_counter() - t_all) * 1e3)
         return env
 

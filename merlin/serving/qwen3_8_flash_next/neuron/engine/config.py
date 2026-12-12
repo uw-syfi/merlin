@@ -37,6 +37,7 @@ GRANULARITIES = ("op", "mixer", "layer", "block")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
 # [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 regions per step; the 11 middle
 # regions share one graph. Fewest launches; biggest compiles.
+DECODE_PHASES = ("decode", "mtp_decode")  # the forwards EngineConfig.decode_granularity applies to
 
 
 @dataclass
@@ -62,7 +63,12 @@ class EngineConfig:
     moe_dispatch: str = "all_gather"  # split DP: "all_gather" (gather tokens, reduce-scatter partials) | "all_to_all"
     moe_a2a_cf: float = 0.0         # all_to_all capacity: 0 = S rows per destination (exact); cf > 0: min(S, ceil(cf*S*k/world)) (drops tokens: cf=2 dropped real-routing tokens at S=16)
     exec_barrier: bool = False      # NRT per-execution barrier (NEURON_RT_DISABLE_EXECUTION_BARRIER=1 when False)
-    granularity: str = "layer"      # "op" | "mixer" | "layer" (see program.py)
+    granularity: str = "layer"      # "op" | "mixer" | "layer" | "block" (see program.py)
+    # Granularity of the decode-like forwards ("decode", "mtp_decode"); None = `granularity` (every forward alike).
+    # Prefill-like forwards always use `granularity`: their activations are T rows, so their regions stay small
+    # (plus waits every Engine.prefill_sync_every regions), while a decode forward's activations are B rows and its
+    # cost is dominated by per-region overhead (launch, NEFF start, no weight prefetch across a NEFF boundary).
+    decode_granularity: str | None = None
     impls: dict = field(default_factory=lambda: dict(DEFAULT_IMPLS))
     prefill_buckets: tuple[int, ...] = (128, 512, 2048)
     decode_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
@@ -93,6 +99,7 @@ class EngineConfig:
 
     def __post_init__(self):
         assert self.granularity in GRANULARITIES, self.granularity
+        assert self.decode_granularity is None or self.decode_granularity in GRANULARITIES, self.decode_granularity
         if self.world is None:
             self.world = self.tp
         assert self.world % self.tp == 0 and self.world % self.ep == 0, (self.world, self.tp, self.ep)
@@ -139,6 +146,12 @@ class EngineConfig:
         if imp.get("qsa_decode_attn") != "torch_sparse":
             raise ValueError(f"qsa_decode_attn={imp.get('qsa_decode_attn')!r} with kv_shards > 1: the sharded decode "
                              "back has one implementation (gathered selected slots); keep 'torch_sparse'")
+
+    def granularity_for(self, phase: str) -> str:
+        """Region granularity of a forward of `phase` ("prefill", "decode", "mtp_prefill", "mtp_decode")."""
+        if phase in DECODE_PHASES and self.decode_granularity is not None:
+            return self.decode_granularity
+        return self.granularity
 
     @property
     def dp(self) -> int:

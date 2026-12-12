@@ -133,6 +133,24 @@ def test_agentx_2chip_engine_config():
     assert check_engine_report(X, dict(config=EngineConfig(**X.engine_kwargs()).to_dict(), n_groups=4)) == []
 
 
+def test_agentx_2chip_decodes_at_block_granularity():
+    """Decode at block granularity, prefill at layer granularity (plan 11); /config reports both. Every other
+    profile runs every forward at its one granularity."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.supervisor import check_engine_report
+
+    P = PROFILES["AGENTX_2CHIP"]
+    d = EngineConfig(**P.engine_kwargs()).to_dict()
+    assert (d["granularity"], d["decode_granularity"]) == ("layer", "block")
+    e = EngineConfig(**P.engine_kwargs())
+    assert (e.granularity_for("prefill"), e.granularity_for("decode")) == ("layer", "block")
+    assert (P.config_json()["granularity"], P.config_json()["decode_granularity"]) == ("layer", "block")
+    assert check_engine_report(P, dict(config=d, n_groups=1)) == []
+    assert check_engine_report(P, dict(config=dict(d, decode_granularity=None), n_groups=1))
+    for p in (A, B, X):
+        assert p.engine_kwargs()["decode_granularity"] is None and "decode_granularity" not in p.config_json()
+
+
 def test_cores_from_neuron_rt_visible_cores():
     assert parse_cores("16-23") == list(range(16, 24)) and parse_cores("3") == [3]
     assert parse_cores("0-1, 4") == [0, 1, 4]
