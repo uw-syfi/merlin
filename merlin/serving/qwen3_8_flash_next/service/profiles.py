@@ -22,7 +22,7 @@ block granularity (13 regions per step, no mid-step wait), prefill at layer gran
 PD_PREFILL_4C (`PDPrefillProfile`, plan 48): the prefill engine of the 16-chip disaggregated layout, 4 chips = 16 ranks:
 attention TP4 x DP4 (one DP group per chip), MoE EP16 over the 16 ranks (all-gather dispatch, reduce-scatter combine),
 sharded QSA `kv_shards` 2, 4 x 512-row varlen windows per chip (`prefill_varlen` "window": T_chip 2048, 8192 rows per
-step), block regions, the FP8 checkpoint with the 2-chip prefill kernels (`PD_PREFILL_IMPLS`). Prefill only (no
+step), layer regions, the FP8 checkpoint with the 2-chip prefill kernels (`PD_PREFILL_IMPLS`). Prefill only (no
 decode, no /config serving): neuron/bench/bench_pd_prefill.py drives it.
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
 cores 0.. when unset), `service_cores`.
@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import os
 import socket
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import ClassVar, NamedTuple
 
 from merlin.serving.qwen3_8_flash_next.reference.config import DEFAULT_MODEL_DIR
@@ -323,16 +323,23 @@ class PDPrefillProfile(AgentXFP8Profile):
     0.42, router 0.13, shared expert, PLE dense), the KV pool 8,193 local blocks x 430,080 B = 3.52 GB (524,288
     tokens per chip; baked into the NEFFs, so a scratch misestimate shows as a number, not as a partial-OOM hang),
     16 state slots (~0.5 GB at TP4), runtime and scratch ~2.5-3.4 GB; the serving pool is sized later from the
-    measured peak. Region granularity "block" (13 regions per step, the operator's default for the 16-rank entry
-    cost); prefill waits lagged by 4 regions."""
+    measured peak. Region granularity "layer" (63 regions per step): plan 48 j211 at 64k, the integrated kernels,
+    layer 575.5 ms per step vs block 1253.9 (each 4-layer block region ~+50 ms over its own op regions) at the same
+    host + entry cost (wall - busy 32.8 vs 32.1 ms); prefill waits lagged by 4 regions. mtp_export
+    (PD_PREFILL_4C_MTP, the P/D runtime's prefill engine): the head samples y1 on device (sample_k) and the MTP layer
+    runs after every window step (EngineConfig.pd_mtp), so the hand-off record carries the "mtp" layer's KV and drafts
+    [d1]; + the MTP layer's weights and its KV pool (8,193 blocks x 35,840 B = 0.29 GB)."""
     chips: int = 4
     decode_granularity: str | None = None
+    mtp_export: bool = False
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS
 
-        return dict(super().engine_kwargs(), impls=dict(PD_PREFILL_IMPLS), prefill_varlen="window",
-                    prefill_window=512)
+        kw = dict(super().engine_kwargs(), impls=dict(PD_PREFILL_IMPLS), prefill_varlen="window", prefill_window=512)
+        if self.mtp_export:
+            kw.update(load_mtp=True, pd_mtp=True)
+        return kw
 
 
 PROFILES = {
@@ -356,10 +363,13 @@ PROFILES = {
     "PD_PREFILL_4C": PDPrefillProfile(
         "PD_PREFILL_4C", attn_dp=4, attn_tp=4, max_batch_tokens=8192, prefill_buckets=(2048,), draft_tokens=0,
         decode_buckets=(4,), context_buckets=(16384, 65536, 131072, 262144), num_blocks=8193, num_slots=16,
-        kv_shards=2, snapshot_bank=0, sample_k=0, max_num_seqs=16, moe_ep=16, granularity="block", dp_mode="split",
+        kv_shards=2, snapshot_bank=0, sample_k=0, max_num_seqs=16, moe_ep=16, granularity="layer", dp_mode="split",
         tp_collective="reduce_scatter_all_gather", moe_dispatch="all_gather", world=16, replicas=1, chips=4,
         bench_concurrency=0, host_kv_bytes=0, prefill_wait_lag=4),
 }
+# The same engine for the P/D runtime (plan 57): y1 sampled on device, the MTP layer's KV and d1 in the hand-off.
+PROFILES["PD_PREFILL_4C_MTP"] = replace(PROFILES["PD_PREFILL_4C"], name="PD_PREFILL_4C_MTP", sample_k=64,
+                                        mtp_export=True)
 
 
 def parse_cores(value: str) -> list[int]:

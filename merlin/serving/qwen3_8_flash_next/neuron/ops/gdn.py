@@ -167,6 +167,8 @@ def prepare_gdn_weights(w: dict, device, dtype=torch.bfloat16, impls=("torch",))
         d.update(_fused_block_weights(parts))
     if "nki_fused2" in impls:
         d.update(_fused2_weights(d))
+    if "nki_wy" in impls:
+        d.update(_wy_weights(d))
     return {k: v.to(device) for k, v in d.items()}
 
 
@@ -740,8 +742,11 @@ def gdn_prefill(x, w, conv_pool, ssm_pool, slot, n_valid, dims: GDNDims, impl: s
     Padding semantics: padded tokens are masked to g = beta = 0 (state unchanged) and excluded from the conv
     state; their output rows are finite garbage the caller ignores. Returns y [T, H] (TP partial sum) and
     mutates conv_pool[slot], ssm_pool[slot].
-    impl: "torch" (conv + chunked core in torch) or "nki" (gdn_conv1d_prefill + gdn_cte).
+    impl: "torch" (conv + chunked core in torch), "nki" (gdn_conv1d_prefill + gdn_cte) or "nki_wy" (plan 40's fused
+    kernel: `gdn_prefill_windows` with one window; it writes ssm_pool itself, the consumed-pools contract).
     """
+    if impl == "nki_wy":
+        return gdn_prefill_windows(x, w, conv_pool, ssm_pool, n_valid.reshape(1), slot.reshape(1), dims, x.shape[0])
     T = x.shape[0]
     mixed, z, b, a = gdn_in_proj_fused(x, w["qkvzba"], dims.conv_dim, dims.hv, dims.dv)
     conv_s, ssm_s = gdn_state_gather(conv_pool, ssm_pool, slot)
@@ -963,6 +968,459 @@ def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, conv_dtyp
     if not ok:
         raise RuntimeError(f"gdn_decode {impl} self-test failed: {r}")
     return r
+
+
+# --------------------------------------------------------------------------------------------- nki_wy (plan 40)
+# Varlen prefill: NS segments (static count, runtime lengths) packed back to back from token 0 of x [T, H]; tokens
+# past the last segment are padding. The fused NKI kernel (gdn_prefill_nki.gdn_prefill_wy_packed) runs on chunks in
+# which every segment starts a 128-row chunk (NC = T / 128 + NS - 1 static chunks; a segment's last chunk and the
+# trailing chunks are padded). in_proj runs on the packed rows (channel-major output; NS > 1: with PACK_LP = 128
+# zero columns before and 128 after). The kernel reads each chunk at a dynamic column offset and writes its output
+# rows back to their packed rows, so out_proj runs on the packed rows and no row gathers run outside the kernel.
+# NS = 1 uses the aligned layout (identical to the packed one).
+
+# Limit: (HV / 2) x NC <= 128 gate rows per program, e.g. TP4 (12 V heads) T 2048: <= 6 segments (6 x 21 = 126);
+# TP8 (6 V heads) T 2048: <= 27 segments.
+
+
+def _wy_weights(d: dict) -> dict:
+    """gdn_prefill_wy constants: conv taps channel-major [128, C/128, 4] fp32, the norm weight [128, 1], the per-head
+    gate constants [HV, 2] = (dt_bias, -exp(A_log)) and the kernel's mask pack [128, NMASK, 128] fp32."""
+    from .gdn_prefill_nki import wy_masks_np
+
+    conv = d["conv"].float()
+    C, K = conv.shape
+    return {"conv_cm": conv.reshape(C // 128, 128, K).permute(1, 0, 2).contiguous(),
+            "wy_nw": d["norm"].float().reshape(128, 1).contiguous(),
+            "wy_gx": torch.stack([d["dt_bias"].float(), -torch.exp(d["A_log"].float())], dim=1).contiguous(),
+            "wy_masks": torch.from_numpy(wy_masks_np())}
+
+
+_KWY: dict = {}
+
+
+def _wy_kernel():
+    if "k" not in _KWY:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import gdn_prefill_nki as K
+
+        _KWY["k"] = wrap_nki(nki.jit(K.gdn_prefill_wy_packed))
+    return _KWY["k"]
+
+
+def wy_num_chunks(T: int, ns: int) -> int:
+    return T // 128 + ns - 1
+
+
+def _cumsum_small(v: torch.Tensor) -> torch.Tensor:
+    """Inclusive cumsum of a short int64 vector by a triangular compare-and-sum (device regions avoid int64 cumsum)."""
+    n = v.numel()
+    i = torch.arange(n, device=v.device, dtype=torch.int64)
+    return (v.reshape(1, n) * (i.reshape(1, n) <= i.reshape(n, 1)).to(v.dtype)).sum(1)
+
+
+def wy_chunk_plan(seg_len: torch.Tensor, T: int):
+    """Chunk tables of the aligned layout (device-side torch ops, static shapes) for segment lengths seg_len [NS].
+    Returns dict: seg [NC] (segment of each chunk, NS for trailing chunks), within [NC] (chunk index inside its
+    segment), f [NC] bool (first chunk of a segment), nv [NC] (valid rows), last [NC] bool (last chunk of a segment),
+    cst [NS] (first chunk of each segment), sst [NS] (first token), nch [NS]."""
+    ns = seg_len.numel()
+    nc = wy_num_chunks(T, ns)
+    L = seg_len.reshape(-1).to(torch.int64)
+    nch = torch.div(L + 127, 128, rounding_mode="floor")
+    cend = _cumsum_small(nch)
+    cst = cend - nch
+    sst = _cumsum_small(L) - L
+    c = torch.arange(nc, device=L.device, dtype=torch.int64)
+    seg = (cend.reshape(1, ns) <= c.reshape(nc, 1)).to(torch.int64).sum(1)  # [NC]; NS = trailing chunk
+    real = seg < ns
+    segc = seg.clamp(max=ns - 1)
+    within = c - cst[segc]
+    f = (within == 0) & real
+    nv = torch.where(real, (L[segc] - within * 128).clamp(0, 128), torch.zeros_like(within))
+    last = real & (within == nch[segc] - 1)
+    return dict(seg=seg, segc=segc, real=real, within=within, f=f, nv=nv, last=last, cst=cst, sst=sst, nch=nch, L=L,
+                nc=nc)
+
+
+WY_GRID = 2  # the kernel's LNC2 grid (gaux / vmask carry each program's V heads)
+
+
+def wy_kernel_inputs(x, w, conv_pool, ssm_pool, seg_len, seg_slot, dims: GDNDims, pad_side: str = "x"):
+    """in_proj and gdn_prefill_wy_packed's arguments for a packed varlen chunk (see gdn_prefill_varlen); NS > 1: the
+    packed layout, NS = 1: the aligned one. pad_side (packed): the zero columns around the tokens come from zero rows
+    of x ("x": one GEMM with N = T + 256) or from padding the in_proj output ("y": the GEMM at N = T, then a pad).
+    Returns (args, aux): args = (yT, pre, vmask, cf, gaux, wconv, nw, masks, slots, orow, ssm_rows); aux = dict(plan,
+    sl (segment slots), new_conv [NS, C3, 3])."""
+    from .gdn_prefill_nki import PACK_LP, PACK_PAD
+
+    T, H = x.shape
+    assert T % 128 == 0, f"gdn_prefill_varlen needs T a multiple of 128, got {T}"
+    ns = seg_len.numel()
+    plan = wy_chunk_plan(seg_len, T)
+    nc = plan["nc"]
+    hv = w["wy_gx"].shape[0]
+    vp = hv // WY_GRID
+    assert ns >= 1 and vp * nc <= 128, f"gdn_prefill_varlen: {ns} segments at T={T}, {hv} V heads"
+    S = ssm_pool.shape[0]
+    C3 = dims.conv_dim
+    dev = x.device
+    packed = ns > 1
+    sl = seg_slot.reshape(-1).to(torch.int64).clamp(0, S - 1)
+    segc, f, nv = plan["segc"], plan["f"], plan["nv"]
+    t = torch.arange(128, device=dev, dtype=torch.int64)
+    lslot = sl[segc]
+    ff = f.to(torch.float32)
+    cs = conv_pool[lslot].to(torch.bfloat16).permute(1, 0, 2)  # [C3, NC, 3] each chunk's slot conv state
+    # chunk c's first packed token (trailing chunks: 0)
+    tok0 = torch.where(plan["real"], plan["sst"][segc] + plan["within"] * 128, torch.zeros_like(segc))
+    if packed:
+        if pad_side == "x":  # zero rows of x around the tokens -> zero columns of yT
+            yT = torch.matmul(w["qkvzba"], F.pad(x, (0, 0, PACK_LP, PACK_PAD - PACK_LP)).t())
+        else:
+            yT = F.pad(torch.matmul(w["qkvzba"], x.t()), (PACK_LP, PACK_PAD - PACK_LP))  # [Cin, PACK_LP + T + 128]
+        pre = (cs * ff.to(torch.bfloat16).reshape(1, nc, 1)).contiguous()
+        col0 = PACK_LP
+        # output row of chunk c's row t: a valid row its packed token; the k-th padding row (aligned order) the
+        # unused packed row total + k, or T (skipped) once those run out: every yh row is written exactly once
+        ci = torch.arange(nc, device=dev, dtype=torch.int64).reshape(1, nc) * 128 + t.reshape(128, 1)
+        prank = ci - _cumsum_small(nv).reshape(1, nc)
+        total = plan["L"].sum()
+        pad_row = torch.where(total + prank < T, total + prank, torch.full_like(prank, T))
+        orow = torch.where(t.reshape(128, 1) < nv.reshape(1, nc), tok0.reshape(1, nc) + t.reshape(128, 1),
+                           pad_row).to(torch.int32)
+    else:
+        yT = torch.matmul(w["qkvzba"], x.t())  # [Cin, T]: NS = 1, the aligned layout is the packed one
+        y3 = yT[:C3].reshape(C3, nc, 128)
+        prev = torch.cat([y3[:, :1, 125:128], y3[:, :-1, 125:128]], dim=1)
+        pre = torch.where(f.reshape(1, nc, 1), cs, prev).contiguous()
+        col0 = 0
+        orow = torch.zeros((128, nc), device=dev, dtype=torch.int32)
+    # new conv state per segment: the last 3 raw inputs of [old state | segment tokens]
+    old = conv_pool[sl].to(torch.bfloat16)  # [NS, C3, 3]
+    j = plan["L"].reshape(ns, 1) - 3 + torch.arange(3, device=dev, dtype=torch.int64).reshape(1, 3)
+    colx = (col0 + plan["sst"].reshape(ns, 1) + j.clamp(min=0)).reshape(-1).clamp(max=yT.shape[1] - 1)
+    fromx = yT[:C3].index_select(1, colx).reshape(C3, ns, 3).permute(1, 0, 2)
+    oldtap = old.gather(2, (3 + j).clamp(0, 2).reshape(ns, 1, 3).expand(ns, C3, 3))
+    new_conv = torch.where((j >= 0).reshape(ns, 1, 3), fromx, oldtap)
+    # kernel tables
+    vmask = (t.reshape(1, 1, 128) < nv.reshape(nc, 1, 1)).to(torch.float32).expand(nc, vp, 128)
+    vmask = vmask.reshape(nc * vp, 128).contiguous()
+    cf = torch.stack([ff, 1.0 - ff]).reshape(1, 2, nc).expand(128, 2, nc).contiguous()
+    gaux = w["wy_gx"].reshape(WY_GRID, 1, vp, 2).expand(WY_GRID, nc, vp, 2).reshape(WY_GRID, nc * vp, 2)
+    gaux = gaux.contiguous()
+    sslot = torch.where(plan["last"], lslot, torch.zeros_like(lslot))
+    tap0 = tok0 + (PACK_LP - 3) if packed else tok0  # packed: yT column of each chunk's first conv tap
+    tabs = [lslot.clamp(0, S - 1), sslot.clamp(0, S - 1)] + ([tap0] if packed else [])  # width: the kernel's layout
+    slots = torch.cat(tabs).to(torch.int32).reshape(1, len(tabs) * nc)
+    args = (yT, pre, vmask, cf, gaux, w["conv_cm"], w["wy_nw"], w["wy_masks"], slots, orow, ssm_pool.view(S, -1))
+    return args, dict(plan=plan, sl=sl, new_conv=new_conv)
+
+
+def gdn_prefill_varlen(x, w, conv_pool, ssm_pool, seg_len, seg_slot, dims: GDNDims, impl: str = "nki_wy",
+                       pad_side: str = "x"):
+    """Whole GDN mixer for a packed varlen chunk (impl "nki_wy"): x [T, H] bf16 with NS segments packed from token 0
+    (seg_len [NS] int64, lengths at runtime, NS static; a length-0 segment is skipped), seg_slot [NS] int64 each
+    segment's pool slot (its incoming states: zeros for a fresh request, the stored state for a prefix-cached or
+    continuing one; its final states are written there). Returns y [T, H] (TP partial sum; rows past the last
+    segment are finite garbage: padding outputs). The kernel writes ssm_pool behind torch's back (consumed-pools
+    contract, see gdn_decode); conv_pool is written by index_put. Segments must use distinct slots; slot 0 is the
+    scratch slot (the kernel stores every non-final chunk's state there), never a segment's. pad_side: see
+    wy_kernel_inputs."""
+    assert impl == "nki_wy", impl
+    args, aux = wy_kernel_inputs(x, w, conv_pool, ssm_pool, seg_len, seg_slot, dims, pad_side)
+    yh = _wy_kernel()[WY_GRID](*args)  # [T, HV dv] packed rows (rows past the last segment: padding outputs)
+    conv_pool[aux["sl"]] = aux["new_conv"].to(conv_pool.dtype)
+    return F.linear(yh, w["out"])
+
+
+# Window layout (plan 48 PD_PREFILL_4C, EngineConfig.prefill_varlen "window"): the step's T rows are W windows of Tw
+# rows (Tw % 128 == 0); window w holds n_valid[w] tokens of one request from row w Tw (a prefix; the rest is padding)
+# and its slot. A request's chunks sit in consecutive windows and every chunk but its last fills its window
+# (Engine.prefill_windows asserts it for this impl), so a continued request's rows are contiguous. The kernel runs the
+# ALIGNED layout (slots [1, 2 NC], no orow scatter, no dynamic-offset yT reads, no out-of-bounds-skip DMA) with
+# NC = T / 128 chunks mapped statically: chunk c = chunk c % (Tw / 128) of window c // (Tw / 128). A window's chunks
+# past its valid rows are padding chunks (vmask 0: g = beta = 0, an exact identity on the carried state; output rows
+# finite garbage). A window that continues the previous window's request (same non-scratch slot, both live) does not
+# start a segment (f = 0): the state carries in SBUF from the previous window's last chunk and its conv taps are the
+# previous window's last 3 rows (pre = the previous chunk's last 3 tokens). A continued window stores its state and
+# conv to scratch slot 0; the chain's last window stores them to the slot. Pad windows (n_valid 0, scratch slot 0)
+# write slot 0 only.
+
+
+def wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw: int):
+    """gdn_prefill_wy_packed's arguments (aligned layout) for the window layout above (device-side torch ops, static
+    shapes). x [T, H] bf16, n_valid / slot [W] int64. Returns (args, aux): aux = dict(wslot [W] (conv write slots),
+    new_conv [W, C3, 3] in conv_pool's dtype, f / last / nv [NC] (the chunk tables, for tests))."""
+    T, H = x.shape
+    W = n_valid.numel()
+    assert Tw % 128 == 0 and T == W * Tw, f"gdn_prefill_windows: T={T}, {W} windows of {Tw}"
+    cpw, nc = Tw // 128, T // 128
+    hv = w["wy_gx"].shape[0]
+    vp = hv // WY_GRID
+    assert vp * nc <= 128, f"gdn_prefill_windows: {nc} chunks x {vp} V heads per program exceed 128 gate rows"
+    S = ssm_pool.shape[0]
+    C3 = dims.conv_dim
+    dev = x.device
+    nvw = n_valid.reshape(-1).to(torch.int64)
+    slw = slot.reshape(-1).to(torch.int64).clamp(0, S - 1)
+    live = nvw > 0
+    no = torch.zeros(1, dtype=torch.bool, device=dev)
+    cont = live & torch.cat([no, live[:-1]]) & torch.cat([no, slw[1:] == slw[:-1]]) & (slw != 0)  # continues w - 1
+    contn = torch.cat([cont[1:], no])  # continued by w + 1
+    c = torch.arange(nc, device=dev, dtype=torch.int64)
+    wc, j = torch.div(c, cpw, rounding_mode="floor"), c % cpw
+    nv = (nvw[wc] - j * 128).clamp(0, 128)
+    nch = torch.div(nvw + 127, 128, rounding_mode="floor")
+    f = (j == 0) & live[wc] & ~cont[wc]
+    last = live[wc] & (j == nch[wc] - 1) & ~contn[wc]
+    lslot = slw[wc]
+    sslot = torch.where(last, lslot, torch.zeros_like(lslot))
+    yT = torch.matmul(w["qkvzba"], x.t())  # [Cin, T]: the aligned layout (GEMM N = T)
+    y3 = yT[:C3].reshape(C3, nc, 128)
+    prev = torch.cat([y3[:, :1, 125:128], y3[:, :-1, 125:128]], dim=1)  # the previous chunk's last 3 inputs
+    cs = conv_pool[lslot].to(torch.bfloat16).permute(1, 0, 2)  # [C3, NC, 3] each chunk's slot conv state
+    pre = torch.where(f.reshape(1, nc, 1), cs, prev).contiguous()
+    # conv state after each window: the last 3 raw inputs of [slot state | tokens]; a continued window's history is the
+    # previous (full) window's rows
+    jj = nvw.reshape(W, 1) - 3 + torch.arange(3, device=dev, dtype=torch.int64).reshape(1, 3)
+    colx = (torch.arange(W, device=dev, dtype=torch.int64).reshape(W, 1) * Tw + jj).clamp(0, T - 1)
+    fromx = yT[:C3].index_select(1, colx.reshape(-1)).reshape(C3, W, 3).permute(1, 0, 2)
+    oldtap = conv_pool[slw].to(torch.bfloat16).gather(2, (3 + jj).clamp(0, 2).reshape(W, 1, 3).expand(W, C3, 3))
+    new_conv = torch.where(((jj >= 0) | cont.reshape(W, 1)).reshape(W, 1, 3), fromx, oldtap).to(conv_pool.dtype)
+    wr = live & ~contn  # the conv write of a chain's last window; the others write slot 0's own value back (no race)
+    wslot = torch.where(wr, slw, torch.zeros_like(slw))
+    new_conv = torch.where(wr.reshape(W, 1, 1), new_conv, conv_pool[0:1].expand(W, C3, 3))
+    t = torch.arange(128, device=dev, dtype=torch.int64)
+    vmask = (t.reshape(1, 1, 128) < nv.reshape(nc, 1, 1)).to(torch.float32).expand(nc, vp, 128)
+    vmask = vmask.reshape(nc * vp, 128).contiguous()
+    ff = f.to(torch.float32)
+    cf = torch.stack([ff, 1.0 - ff]).reshape(1, 2, nc).expand(128, 2, nc).contiguous()
+    gaux = w["wy_gx"].reshape(WY_GRID, 1, vp, 2).expand(WY_GRID, nc, vp, 2).reshape(WY_GRID, nc * vp, 2).contiguous()
+    slots = torch.cat([lslot, sslot]).to(torch.int32).reshape(1, 2 * nc)
+    orow = torch.zeros((128, nc), device=dev, dtype=torch.int32)  # unused by the aligned layout
+    args = (yT, pre, vmask, cf, gaux, w["conv_cm"], w["wy_nw"], w["wy_masks"], slots, orow, ssm_pool.view(S, -1))
+    return args, dict(wslot=wslot, new_conv=new_conv, f=f, last=last, nv=nv)
+
+
+def gdn_prefill_windows(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw: int):
+    """Whole GDN mixer of a window step (impl "nki_wy", layout above): x [T, H] bf16, n_valid / slot [W] int64.
+    Returns y [T, H] (TP partial sum; padding rows finite garbage). Consumed-pools contract as gdn_prefill_varlen
+    (the kernel writes ssm_pool itself; conv_pool by index_put)."""
+    args, aux = wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims, Tw)
+    yh = _wy_kernel()[WY_GRID](*args)  # [T, HV dv] aligned rows = the window rows
+    conv_pool[aux["wslot"]] = aux["new_conv"]
+    return F.linear(yh, w["out"])
+
+
+# window self-test cases at 4 windows of 512 (n_valid per window, request per window (-1: pad), fresh requests)
+WY_WINDOW_CASES = (
+    ((512, 137, 300, 1), (0, 0, 1, 2), (2,)),     # a continued pair (full + mid-chunk), two singles, one fresh
+    ((512, 512, 129, 0), (0, 0, 0, -1), (0,)),    # a 3-window chain from a fresh state, a pad window
+    ((511, 0, 128, 64), (0, -1, 1, 2), ()),       # a pad window between requests, chunk-exact and short windows
+)
+
+
+def prefill_wy_window_self_test(w, dims: GDNDims, device, T: int = 2048, Tw: int = 512, cases=None, run=None,
+                                log=print, nki_control: bool = True, conv_dtype=torch.bfloat16) -> dict:
+    """Self-test of impl "nki_wy" in the window layout (gdn_prefill_windows) at the engine's step shape (T = 4 Tw;
+    the cases' lengths are for Tw = 512, scaled by Tw / 512 otherwise): per case (continued requests, partial and pad
+    windows, fresh and non-zero incoming states) the fused window step against (a) the fp32 CPU reference per request
+    over its chained tokens and (b) today's path, a per-window loop of impl "nki" gdn_prefill on the same pools (the
+    engine's window program before plan 48 job 2). Gate as prefill_wy_self_test: the fused error vs the fp32 reference
+    (y over valid rows, the written ssm and conv states) at most 1.5x the control's (without the control: y 2e-2,
+    states 1e-2), all output rows finite, no slot but the requests' and scratch slot 0 changed; RuntimeError
+    otherwise. One compiled region serves every case. One window (T = Tw, the non-window prefill): a padded and a
+    full fresh chunk. ``run(fn, *args)``: how to run one region."""
+    if run is None:
+        from ..runtime import compile as rt_compile
+
+        def run(fn, *args):
+            return rt_compile(fn)(*args).cpu()
+
+    rel = lambda a, b: float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30))  # noqa: E731
+    W = T // Tw
+    if cases is None:
+        assert W in (1, 4) and T == W * Tw and Tw % 128 == 0, (T, Tw)
+        cases = WY_WINDOW_CASES if W == 4 else (((T - 58,), (0,), ()), ((T,), (0,), (0,)))
+        sc = (lambda n: n * Tw // 512 if n != 1 else 1) if W == 4 else (lambda n: n)  # noqa: E731
+    else:
+        sc = lambda n: n  # noqa: E731
+    g = torch.Generator().manual_seed(4322)
+    w_cpu = {k: v.detach().cpu() for k, v in w.items()}
+    w32 = {k: v.float() for k, v in w_cpu.items()}
+
+    def fn(x, c, s, nv, sl):
+        return gdn_prefill_windows(x, w, c, s, nv, sl, dims, Tw).contiguous()
+
+    def fn2(x, c, s, slot, nvl):
+        return gdn_prefill(x, w, c, s, slot, nvl, dims, impl="nki").contiguous()
+
+    worst, out, ok = {}, [], True
+    for nv0, rq, fresh in cases:
+        nv = [sc(n) for n in nv0]
+        nreq = max(rq) + 1
+        S = 2 + 2 * nreq
+        cp, sp = new_state_pools(S, dims, "cpu", conv_dtype)
+        cp.copy_(torch.randn(cp.shape, generator=g).to(conv_dtype))
+        sp.normal_(generator=g).mul_(0.05)
+        rslot = [2 + 2 * r for r in range(nreq)]  # gaps between the slots (untouched checks)
+        for r in fresh:
+            cp[rslot[r]], sp[rslot[r]] = 0, 0
+        slots = torch.tensor([0 if r < 0 else rslot[r] for r in rq])
+        x = torch.randn(T, dims.hidden, generator=g).bfloat16()
+        rows = {r: [i for wi in range(W) if rq[wi] == r for i in range(wi * Tw, wi * Tw + nv[wi])] for r in range(nreq)}
+        ref = {r: _prefill_ref_cpu(x[rows[r]], w32, cp[rslot[r]], sp[rslot[r]], dims) for r in range(nreq)}
+        c1, s1 = cp.clone().to(device), sp.clone().to(device)
+        y1 = run(fn, x.to(device), c1, s1, torch.tensor(nv).to(device), slots.to(device)).float()
+        c1, s1 = c1.cpu(), s1.cpu()
+        res = {"nv": nv, "req": list(rq)}
+        yr = torch.cat([ref[r][0] for r in range(nreq)])
+        y1v = torch.cat([y1[rows[r]] for r in range(nreq)])
+        res["rel_y_fused"] = rel(y1v, yr)
+        res["rel_ssm_fused"] = max(rel(s1[rslot[r]], ref[r][2]) for r in range(nreq))
+        res["rel_conv_fused"] = max(rel(c1[rslot[r]], ref[r][1]) for r in range(nreq))
+        keep = torch.ones(S, dtype=torch.bool)
+        keep[torch.tensor(rslot)] = False
+        keep[0] = False
+        res["untouched"] = bool(torch.equal(s1[keep], sp[keep]) and torch.equal(c1[keep], cp[keep]))
+        res["finite"] = bool(torch.isfinite(y1).all() and torch.isfinite(s1).all())
+        cok = res["finite"] and res["untouched"]
+        if nki_control:
+            c2, s2 = cp.clone().to(device), sp.clone().to(device)
+            y2 = torch.zeros(T, dims.hidden)
+            for wi in range(W):
+                y2[wi * Tw:(wi + 1) * Tw] = run(fn2, x[wi * Tw:(wi + 1) * Tw].to(device), c2, s2,
+                                                slots[wi:wi + 1].to(device), torch.tensor([nv[wi]]).to(device)).float()
+            c2, s2 = c2.cpu(), s2.cpu()
+            y2v = torch.cat([y2[rows[r]] for r in range(nreq)])
+            res["rel_y_nki"] = rel(y2v, yr)
+            res["rel_ssm_nki"] = max(rel(s2[rslot[r]], ref[r][2]) for r in range(nreq))
+            res["rel_conv_nki"] = max(rel(c2[rslot[r]], ref[r][1]) for r in range(nreq))
+            res["vs_nki_y"] = rel(y1v, y2v)
+            cok = cok and all(res[f"rel_{k}_fused"] <= 1.5 * res[f"rel_{k}_nki"] for k in ("y", "ssm", "conv"))
+        else:
+            cok = cok and res["rel_y_fused"] < 2e-2 and res["rel_ssm_fused"] < 1e-2 and res["rel_conv_fused"] < 1e-2
+        res["ok"] = bool(cok)
+        ok = ok and cok
+        out.append(res)
+        for k, v in res.items():
+            if k.startswith(("rel_", "vs_")):
+                worst[k] = max(worst.get(k, 0.0), v)
+    log(f"gdn_prefill nki_wy window self-test (T={T} Tw={Tw} tp heads {dims.hk}/{dims.hv}) "
+        f"{'ok' if ok else 'FAILED'}: worst {worst}")
+    if not ok:
+        raise RuntimeError(f"gdn_prefill nki_wy window self-test failed: {out}")
+    return {"ok": bool(ok), "worst": worst, "cases": out}
+
+
+def _prefill_ref_cpu(x, w32, conv0, ssm0, dims: GDNDims):
+    """fp32 CPU reference of one segment (x [L, H]; conv0 [C, 3], ssm0 [HV, dk, dv] its incoming states): in_proj,
+    conv, gating, the chunked delta rule (fp32, exact math of the recurrence), gated norm and out_proj in fp32."""
+    mixed, z, b, a = gdn_in_proj_fused(x.float(), w32["qkvzba"], dims.conv_dim, dims.hv, dims.dv)
+    y, new_conv = gdn_causal_conv1d(mixed, w32["conv"], conv0.float())
+    g, beta = gdn_gating(a, b, w32["A_log"], w32["dt_bias"])
+    q, k, v = gdn_split_qkv(y, dims.hk, dims.hv, dims.dk, dims.dv, expand=False)
+    o, S = gdn_chunked(q, k, v, g, beta, ssm0.float(), dims.scale)
+    out = gdn_output(o, z, w32["norm"], w32["out"], dims.eps, "sigmoid", torch.float32)
+    return out, new_conv, S
+
+
+WY_SELFTEST_SEGS = (1, 63, 64, 65, 300, 1500)  # packed boundaries mid-chunk; the 1993-token pack leaves 55 padding rows
+WY_SELFTEST_SEGS_1 = (1990,)  # one segment: the aligned layout (58 padding rows)
+
+
+def prefill_wy_self_test(w, dims: GDNDims, device, T: int = 2048, segs=WY_SELFTEST_SEGS, run=None, log=print,
+                         nki_control: bool = True) -> dict:
+    """Device self-test of impl "nki_wy" (gdn_prefill_varlen) at the largest prefill shape: one packed chunk of T
+    tokens with the given segment lengths (boundaries mid-chunk, every segment's last chunk padded, padding after the
+    last segment), every segment with non-zero incoming conv / ssm states but one fresh (zero) state (NS > 1),
+    against (a) the fp32 CPU reference per segment and (b) a per-segment loop of today's impl "nki" gdn_prefill on
+    the same pools (the control). The gate: the fused path's error vs the fp32 reference (y, the written ssm and
+    conv states) at most 1.5x the control's own error vs the same reference (without the control: y 2e-2, states
+    1e-2), all output rows finite and no slot outside the call changed; RuntimeError otherwise. Returns the errors,
+    including fused vs control and the planner's lines on it (y <= 8e-3, written states <= 3e-3) as information:
+    both paths round to bf16 (each is ~4e-3 off the fp32 reference), so their mutual difference is bf16 noise, not
+    a bug signal by itself. ``run(fn, *args)``: how to run one region."""
+    if run is None:
+        from ..runtime import compile as rt_compile
+
+        def run(fn, *args):
+            out = rt_compile(fn)(*args)
+            return out.cpu()
+
+    rel = lambda a, b: float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30))  # noqa: E731
+    ns = len(segs)
+    assert sum(segs) <= T
+    g = torch.Generator().manual_seed(4321)
+    S = 2 + 2 * ns
+    cp, sp = new_state_pools(S, dims, "cpu", torch.bfloat16)
+    cp.copy_(torch.randn(cp.shape, generator=g).bfloat16())
+    sp.normal_(generator=g).mul_(0.05)
+    slots = torch.arange(2, 2 + 2 * ns, 2)  # distinct slots, gaps between them (untouched checks)
+    if ns > 1:
+        cp[slots[0]], sp[slots[0]] = 0, 0  # a fresh request
+    x = torch.randn(T, dims.hidden, generator=g).bfloat16()
+    L = torch.tensor(segs, dtype=torch.int64)
+    starts = [sum(segs[:i]) for i in range(ns)]
+    w_cpu = {k: v.detach().cpu() for k, v in w.items()}
+    w32 = {k: v.float() for k, v in w_cpu.items()}
+    ref = [_prefill_ref_cpu(x[s0:s0 + n], w32, cp[sl], sp[sl], dims) for s0, n, sl in zip(starts, segs, slots.tolist())]
+    # fused
+    c1, s1 = cp.clone().to(device), sp.clone().to(device)
+
+    def fn(x, c, s, ln, sl):
+        return gdn_prefill_varlen(x, w, c, s, ln, sl, dims).contiguous()
+
+    y1 = run(fn, x.to(device), c1, s1, L.to(device), slots.to(device)).float()
+    c1, s1 = c1.cpu(), s1.cpu()
+    res = {}
+    if nki_control:
+        c2, s2 = cp.clone().to(device), sp.clone().to(device)
+        y2 = torch.zeros(T, dims.hidden)
+        for s0, n, sl in zip(starts, segs, slots.tolist()):
+            Tb = max(128, (n + 127) // 128 * 128)
+            xs = torch.zeros(Tb, dims.hidden, dtype=torch.bfloat16)
+            xs[:n] = x[s0:s0 + n]
+
+            def fn2(x, c, s, slot, nvl):
+                return gdn_prefill(x, w, c, s, slot, nvl, dims, impl="nki").contiguous()
+
+            ys = run(fn2, xs.to(device), c2, s2, torch.tensor([sl]).to(device), torch.tensor([n]).to(device)).float()
+            y2[s0:s0 + n] = ys[:n]
+        c2, s2 = c2.cpu(), s2.cpu()
+    yr = torch.cat([r[0] for r in ref])
+    tot = sum(segs)
+    sll = slots.tolist()
+    res["rel_y_fused"] = rel(y1[:tot], yr)
+    res["rel_ssm_fused"] = max(rel(s1[sl], r[2]) for sl, r in zip(sll, ref))
+    res["rel_conv_fused"] = max(rel(c1[sl], r[1]) for sl, r in zip(sll, ref))
+    keep = torch.ones(S, dtype=torch.bool)
+    keep[slots] = False
+    keep[0] = False
+    res["untouched"] = bool(torch.equal(s1[keep], sp[keep]) and torch.equal(c1[keep], cp[keep]))
+    res["finite"] = bool(torch.isfinite(y1).all() and torch.isfinite(s1).all())
+    ok = res["finite"] and res["untouched"]
+    if not nki_control:
+        ok = ok and res["rel_y_fused"] < 2e-2 and res["rel_ssm_fused"] < 1e-2 and res["rel_conv_fused"] < 1e-2
+    if nki_control:
+        res["rel_y_nki"] = rel(y2[:tot], yr)
+        res["rel_ssm_nki"] = max(rel(s2[sl], r[2]) for sl, r in zip(sll, ref))
+        res["rel_conv_nki"] = max(rel(c2[sl], r[1]) for sl, r in zip(sll, ref))
+        res["vs_nki_y"] = rel(y1[:tot], y2[:tot])
+        res["vs_nki_ssm"] = max(rel(s1[sl], s2[sl]) for sl in sll)
+        res["vs_nki_conv"] = max(rel(c1[sl], c2[sl]) for sl in sll)
+        res["planner_lines_vs_nki"] = bool(res["vs_nki_y"] <= 8e-3 and res["vs_nki_ssm"] <= 3e-3
+                                           and res["vs_nki_conv"] <= 3e-3)
+        ok = ok and all(res[f"rel_{k}_fused"] <= 1.5 * res[f"rel_{k}_nki"] for k in ("y", "ssm", "conv"))
+    res["ok"] = bool(ok)
+    log(f"gdn_prefill nki_wy self-test (T={T} segs={list(segs)} tp heads {dims.hk}/{dims.hv}) "
+        f"{'ok' if ok else 'FAILED'}: {res}")
+    if not ok:
+        raise RuntimeError(f"gdn_prefill nki_wy self-test failed: {res}")
+    return res
 
 
 # --------------------------------------------------------------------------------------------- registry

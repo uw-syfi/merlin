@@ -666,8 +666,10 @@ def test_fused2_region_contract():
     import re
 
     src = (Path(G.__file__).parents[1] / "engine" / "program.py").read_text()  # (importing it needs torch_xla)
-    # prefill, varlen-window prefill and decode stage: call + reads list, each
-    assert len(re.findall(r"gdn_(?:conv|ssm)\.", src)) == 12
+    # every GDN stage path (prefill, varlen-window prefill per window and fused nki_wy, decode): call + reads list,
+    # 2 pool references each; no other stage names the pools
+    paths = len(re.findall(r"\bdef gdn\(", src))
+    assert paths >= 3 and len(re.findall(r"gdn_(?:conv|ssm)\.", src)) == 4 * paths
     fns = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == "gdn"]
 
     def calls(node, name):

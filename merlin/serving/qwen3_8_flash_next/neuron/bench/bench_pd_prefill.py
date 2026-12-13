@@ -939,19 +939,35 @@ ARMS = {"A": {}, "B": {"moe_shared": "torch_own"}}
 # plan 53's j208 finding; with 3cd6ef4's quota column in every front).
 ARMS["I"] = dict(ARMS["B"], moe_routed="fp8_ws_dq", gdn_prefill="nki_wy", qsa_select="nki_pf",
                  qsa_prefill_attn="union_pd", qsa_front="kv_once")
+# j211: I's 4-layer block regions run ~100 ms against ~50 ms of their own op regions (+50 ms per block; the last
+# region, union back + ws_dq MoE + head, has none; every region with it holds 3 nki_wy GDN layers and one K_A' +
+# kv_once front). Block A/B arms that each take one of those back: Ig (gdn_prefill "nki"), Ik (qsa_select "nki":
+# K_A), Iw (qsa_front "window").
+ARMS["Ig"] = dict(ARMS["I"], gdn_prefill="nki")
+ARMS["Ik"] = dict(ARMS["I"], qsa_select="nki")
+ARMS["Iw"] = dict(ARMS["I"], qsa_front="window")
+# M: I on profile PD_PREFILL_4C_MTP (y1 sampled on device, the MTP window step after every step: its per-step cost)
+ARMS["M"] = dict(ARMS["I"])
+ARM_PROFILE = {"M": "PD_PREFILL_4C_MTP"}  # every other arm: PD_PREFILL_4C
 GRAN_REPS = {"op": "attrib_reps"}  # profiled steps per mode: op a.attrib_reps, every other granularity a.homog_reps
 
 
 def parse_runs(spec: str) -> list[dict]:
-    """--runs "ARM:CTX:GRAN+GRAN:S4,...": one process group per run, e.g. "I:100352:block:all" (construct at the
-    first granularity, S4 "all" groups / "g0" / "none", then each granularity's homogeneous CTX step profiled)."""
+    """--runs "ARM:CTX[@BUCKET]:GRAN+GRAN:S4,...": one process group per run, e.g. "I:100352@131072:block:all"
+    (construct at the first granularity with the one context bucket BUCKET (default CTX), S4 "all" groups / "g0" /
+    "none", then each granularity's homogeneous step at context CTX profiled, served at BUCKET). BUCKET must be a
+    power of two: the sharded fused front's kernels (K_A / K_A', the group bias) take NL / 16 a power of two local
+    groups (j209: 100352 at kv_shards 2, NL 12544, refused), so PD_PREFILL_4C serves a 100k context at 131072."""
     runs = []
     for item in [x for x in spec.split(",") if x]:
-        arm, ctx, grans, s4 = item.split(":")
+        arm, ctx_s, grans, s4 = item.split(":")
+        ctx, _, b = ctx_s.partition("@")
+        ctx, bucket = int(ctx), int(b or ctx)
         assert arm in ARMS and s4 in ("all", "g0", "none"), item
+        assert ctx <= bucket and bucket & (bucket - 1) == 0, f"{item}: the bucket must be a power of two >= CTX"
         g = grans.split("+")
         assert g and all(x in ("op", "mixer", "layer", "block") for x in g), item
-        runs.append(dict(arm=arm, ctx=int(ctx), grans=g, s4=s4, tag=f"{arm}{int(ctx) // 1024}k"))
+        runs.append(dict(arm=arm, ctx=ctx, bucket=bucket, grans=g, s4=s4, tag=f"{arm}{ctx // 1024}k"))
     assert len({r["tag"] for r in runs}) == len(runs), "one run per (arm, ctx)"
     return runs
 
@@ -979,6 +995,8 @@ def _profiled_steps(eng, wins, C, reps, root: Path, prog_) -> tuple[dict, dict]:
     t_l = time.monotonic_ns()
     for e in envs:
         e["next_ids"].cpu()
+        if "mtp.next_ids" in e:
+            e["mtp.next_ids"].cpu()
     t_q = time.monotonic_ns()
     del envs
     marks.append(("queued", t, t_q))
@@ -988,7 +1006,9 @@ def _profiled_steps(eng, wins, C, reps, root: Path, prog_) -> tuple[dict, dict]:
     timing = dict(sync_wall_ms=walls, queued_wall_ms_per_step=(t_q - t) / 1e6 / reps, queued_launch_ms=(t_l - t) / 1e6,
                   launches=launches)
     regs = eng.regions(("prefill", 1))
-    return timing, dict(root=str(root), launches=launches, rec=rec, marks=marks, n_regions=eng._fwd["n_regions"],
+    if eng.ecfg.pd_mtp:  # the MTP window step's regions follow the target step's in every step
+        regs = regs + eng.regions(("mtp_prefill", 1))
+    return timing, dict(root=str(root), launches=launches, rec=rec, marks=marks, n_regions=len(regs),
                         reps=reps, region_names=[r.name for r in regs], region_kinds=[list(r.kinds) for r in regs])
 
 
@@ -999,6 +1019,7 @@ def attrib_rank(rank: int, world: int, a) -> None:
     regions (Engine.set_granularity over the same stage list: the served program's step total) profiled the same way."""
     arm = a.arm
     tag, run_ctx = getattr(a, "tag", arm), getattr(a, "run_ctx", a.ctx)
+    bucket = getattr(a, "run_bucket", None) or run_ctx  # the step's context bucket (>= run_ctx, see parse_runs)
     grans, s4_mode = getattr(a, "grans", ["op", "block"]), getattr(a, "s4", "g0")
     os.chdir(fresh_tmp(f"pd{tag}_r{rank}_"))
     prog_ = Progress(Path(a.hb_dir) / f"pd_{tag}", rank)
@@ -1015,7 +1036,7 @@ def attrib_rank(rank: int, world: int, a) -> None:
     log = _engine_log(rank)
     out = Path(a.out)
     fname = out / f"pd_{tag}_rank{rank}.json"
-    row = dict(rank=rank, arm=arm, tag=tag, ctx=run_ctx, grans=grans, s4_mode=s4_mode, core=a.cores[rank],
+    row = dict(rank=rank, arm=arm, tag=tag, ctx=run_ctx, bucket=bucket, grans=grans, s4_mode=s4_mode, core=a.cores[rank],
                chip=a.cores[rank] // CORES_PER_CHIP)
     fails = []
     if a.cores[rank] // CORES_PER_CHIP != a.cores[4 * (rank // 4)] // CORES_PER_CHIP:
@@ -1024,8 +1045,8 @@ def attrib_rank(rank: int, world: int, a) -> None:
     core = detect_core(dev, rank, world, _barrier)
     hbm = HbmPeak(core) if core is not None else None
     pack = json.loads((Path(a.work) / "pack.json").read_text())
-    kw = dict(PROFILES["PD_PREFILL_4C"].engine_kwargs(), model_dir=a.model_dir, context_buckets=(run_ctx,),
-              granularity=grans[0])
+    kw = dict(PROFILES[ARM_PROFILE.get(arm, "PD_PREFILL_4C")].engine_kwargs(), model_dir=a.model_dir,
+              context_buckets=(bucket,), granularity=grans[0])
     kw["impls"] = dict(kw["impls"], **ARMS[arm])
     prog_(f"pd {arm}: construct + S1 self-tests")
     t0 = time.time()
@@ -1046,7 +1067,7 @@ def attrib_rank(rank: int, world: int, a) -> None:
     W = T // eng.window
     prog_(f"pd {tag}: warm-up ({grans[0]})")
     t0 = time.time()
-    eng.warmup([("prefill", T, C)])
+    eng.warmup([("prefill", T, bucket)])
     row[f"warmup_{grans[0]}_s"] = round(time.time() - t0, 1)
     st = eng.stage_list(("prefill", 1))
     row["stage_kinds"] = sorted({s.kind for s in st})
@@ -1067,7 +1088,7 @@ def attrib_rank(rank: int, world: int, a) -> None:
     if s4_mode == "g0":
         _s4_group0(eng, pack, a, rank, row, fails, log, prog_, tag, G, W)
     _barrier()
-    _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, fname, T, C, G, W)
+    _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, fname, T, C, G, W, bucket)
 
 
 def _s4_group0(eng, pack, a, rank, row, fails, log, prog_, tag, G, W) -> None:
@@ -1183,9 +1204,12 @@ def _s4_all_groups(eng, pack, a, rank, world, log):
     return res, ([] if ok else ["S4 (all groups) failed"])
 
 
-def _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, fname, T, C, G, W) -> None:
+def _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, fname, T, C, G, W,
+                  bucket=None) -> None:
     """Sessions to C (one per chip), then the C homogeneous step profiled at each granularity in `grans` (the engine
-    was built at grans[0]; Engine.set_granularity regroups the same stage list for the others)."""
+    was built at grans[0]; Engine.set_granularity regroups the same stage list for the others), at context bucket
+    `bucket` (default C)."""
+    bucket = bucket or C
     arm = tag
     from types import SimpleNamespace
 
@@ -1225,11 +1249,11 @@ def _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, 
                 prog_(f"pd {arm}: warm-up ({g})")
                 eng.set_granularity(g, g)
                 t0 = time.time()
-                eng.warmup([("prefill", T, C)])
+                eng.warmup([("prefill", T, bucket)])
                 row[f"warmup_{g}_s"] = round(time.time() - t0, 1)
                 _barrier()
-            prog_(f"pd {arm}: homogeneous {C} ({g})")
-            timing[g], profs[g] = _profiled_steps(eng, wins, C, reps, prof_root / g, prog_)
+            prog_(f"pd {arm}: homogeneous {C} at bucket {bucket} ({g})")
+            timing[g], profs[g] = _profiled_steps(eng, wins, bucket, reps, prof_root / g, prog_)
         except Exception as e:  # noqa: BLE001 - the other granularities stand on their own
             if gi == 0:
                 raise
@@ -1497,7 +1521,8 @@ def summarize_attrib(out: Path, world: int, a, rcs: dict) -> dict:
         br = {k[4:]: v for k, v in h42["br"].items()} if h42 else {}
         if h42:
             S["plan42"][str(ctx)] = dict(ms=h42["ms"], br=br)
-        A = dict(ranks=len(have), ctx=ctx, s1_errors=[(d["rank"], d["s1_error"]) for d in have if d.get("s1_error")],
+        A = dict(ranks=len(have), ctx=ctx, bucket=next((d.get("bucket") for d in have if d.get("bucket")), ctx),
+                 s1_errors=[(d["rank"], d["s1_error"]) for d in have if d.get("s1_error")],
                  not_done=[d["rank"] for d in have if d.get("phase") != "done"],
                  fails={d["rank"]: d["fails"] for d in have if d.get("fails")},
                  construct_s=_med([d.get("construct_s") for d in have]),
@@ -1579,6 +1604,7 @@ def main_attrib(a, out: Path) -> int:
     rcs = {}
     for run in runs:
         a.arm, a.tag, a.run_ctx, a.grans, a.s4 = run["arm"], run["tag"], run["ctx"], run["grans"], run["s4"]
+        a.run_bucket = run.get("bucket")
         tag = run["tag"]
         rcs[tag] = spawn_watched(attrib_rank, a.cores, a, Path(a.hb_dir) / f"pd_{tag}", a.stall_s, f"pd_{tag}")
         print(f"ARM {tag} rc={rcs[tag]} after {time.time() - t0:.0f} s", flush=True)

@@ -25,8 +25,9 @@ group (contiguous `tp` ranks; attention / GDN / embed / lm_head) and the world (
   dp_mode "split" (attention-DP): each TP group has its own tokens. MoE: all-gather the tokens over the world
     ("sliced": every TP rank contributes its 1/tp row slice, needs N % tp == 0; else "dup": the whole group batch,
     tp-fold duplicated), local experts on all gathered rows, reduce-scatter over the world back to the own slice
-    (+ all-gather over the TP group when sliced); in prefill-like phases the rows of idle groups (step input
-    `moe_live` = 0.0, `moe_live_rows`) get no routed-expert work. PLE (ple_table "device"): the n-gram ids (int32)
+    (+ all-gather over the TP group when sliced). Padded rows (the rows of idle groups, a chunk's pad tail, a decode
+    batch's padding requests; step input `moe_live` = 0.0, `moe_live_rows`) get no routed-expert work in any phase.
+    PLE (ple_table "device"): the n-gram ids (int32)
     are all-gathered the same way, the local table rows gathered, and the partial embeddings reduce-scattered; with
     ple_table "host" the step input `ple_emb` already holds the group's rows (no PLE collective). The step's next ids are
     all-gathered over the world at the end so every rank (and the SPMD scheduler) sees every group's tokens.
@@ -180,22 +181,40 @@ def world_gather_rows(x, lay: Layout, tp_rank):
     return _all_gather(x, "world")  # [world*N]: every rank's copy
 
 
-def moe_live_rows(lay: Layout, busy: list[bool], T: int) -> torch.Tensor:
-    """Step input `moe_live` of a prefill-like forward: fp32 (CPU) 1.0 / 0.0 per world-gathered MoE row of the T-row
-    chunk, 1.0 for the rows of a DP group with a chunk (busy[g]), 0.0 for an idle group's rows. Rows follow
-    `world_gather_rows`: split DP, group-major T rows per group when sliced (T % tp == 0), else tp copies of each
-    group's T rows; without split DP the group's own T rows (busy[0]). A busy group's pad tail stays 1.0."""
+def moe_live_rows(lay: Layout, live: list, T: int, unique: bool = False) -> torch.Tensor:
+    """Step input `moe_live`: fp32 (CPU) 1.0 / 0.0 per MoE row of a forward with T rows per DP group (a prefill chunk,
+    or decode B * L rows). live[g]: DP group g's real rows, its first n rows (int n), True = all T, False = none (an
+    idle group). Every other row is padding: a chunk's tail past its tokens, a decode batch's padding requests, an
+    idle group's rows. They get 0.0, so they get no routed-expert work and do not enter any expert's row count, block
+    schedule or active list: the routed kernels' fp32 sum order for a real row (moe_gathered_fp8 assigns blocks to
+    programs in expert order, moe_active_fp8_tkg active-list positions) then depends on the real rows only, not on
+    the padded rows' values, which are computed from memory nobody owns (stale KV past seq_end, the NULL block that
+    every non-owner shard writes, scratch slot 0) and change run to run (plan 49). Rows follow
+    `world_gather_rows`: split DP, group-major T rows per group when sliced (T % tp == 0) or `unique` (the rows of a
+    deduplicated decode world block, `dedup_rows`), else tp copies of each group's T rows; without split DP the
+    group's own T rows (live[0])."""
+    n = [T if v is True else int(v) for v in live]  # False -> 0
+    rows = [(torch.arange(T) < k).to(torch.float32) for k in n]
     if not lay.split:
-        return torch.full((T,), 1.0 if busy[0] else 0.0, dtype=torch.float32)
-    rep = T if lay.sliced(T) else lay.tp * T
-    return torch.tensor([1.0 if b else 0.0 for b in busy], dtype=torch.float32).repeat_interleave(rep)
+        return rows[0]
+    if lay.sliced(T) or unique:
+        return torch.cat(rows)
+    return torch.cat([r.repeat(lay.tp) for r in rows])
 
 
-def moe_live_windows(busy: list[list[bool]], Tw: int) -> torch.Tensor:
+def moe_live_windows(busy: list[list], Tw: int) -> torch.Tensor:
     """Step input `moe_live` of a varlen window step (EngineConfig.prefill_varlen "window"): busy[g][w] per DP group
-    and window, 1.0 for the Tw world-gathered rows of a window holding a chunk, 0.0 for a pad window. Every rank's
-    sequence-parallel slice is one window (T = tp x Tw), so the world gather is (group, window)-major."""
-    return torch.tensor([1.0 if b else 0.0 for g in busy for b in g], dtype=torch.float32).repeat_interleave(Tw)
+    and window, the window's real row count n (its chunk's tokens; True: all Tw rows, False / None / 0: a pad window)
+    -> 1.0 for those n world-gathered rows, 0.0 for the window's pad tail and for pad windows (plan 49, 5fa92dc: a
+    padded row must not enter the expert schedule, or it regroups real rows' fp32 sums; moe_block's `live`). Every
+    rank's sequence-parallel slice is one window (T = tp x Tw), so the world gather is (group, window)-major."""
+    rows = []
+    for g in busy:
+        for b in g:
+            n = Tw if b is True else 0 if b in (False, None) else int(b)
+            assert 0 <= n <= Tw, (n, Tw)
+            rows += [1.0] * n + [0.0] * (Tw - n)
+    return torch.tensor(rows, dtype=torch.float32)
 
 
 # Per-group row counts N whose duplicated world gather ("dup": N % tp != 0) runs a deduplicated world block: measured
@@ -298,9 +317,9 @@ class _Builder:
         self.spr = ["positions", "tp_rank"] if self.rsag else []
         self.sharded = getattr(ecfg, "kv_shards", 1) > 1  # QSA cache stored once per TP group (qsa_sharded)
         self.sample_k = getattr(ecfg, "sample_k", 0)      # exact on-device sampling in the target head
-        # varlen window prefill (EngineConfig.prefill_varlen "window"): rows per window, 0 = one chunk per group
-        self.win = ecfg.prefill_window if (phase == "prefill" and getattr(ecfg, "prefill_varlen", "off") == "window") \
-            else 0
+        # varlen window prefill (EngineConfig.prefill_varlen "window"): rows per window, 0 = one chunk per group; the
+        # P/D prefill's MTP step (pd_mtp) runs the same windows
+        self.win = ecfg.prefill_window if (self.pre and getattr(ecfg, "prefill_varlen", "off") == "window") else 0
         # prefill MoE (all-gather dispatch): moe_shared with `own_rows` (plan 52) runs the whole shared expert on the
         # rank's own rows after the reduce-scatter, the routed output reaching the reduce-scatter in BF16 (no fp32
         # round trip); at "op" granularity with the FP8 gathered routed path the block is cut into its pieces
@@ -731,7 +750,13 @@ class _Builder:
         qa = "prefill" if self.pre else "decode"
         if lw["kind"] == "gdn":
             dims = gdn_ops.gdn_dims(cfg, ecfg.tp)
-            if self.win:  # one gdn_prefill per window, its slot / n_valid (state chains through the slot pools)
+            if self.win and imp["gdn_prefill"] == "nki_wy":  # plan 40: one fused kernel over the step's windows
+                def gdn(env, L=L, dims=dims):  # (ops/gdn.py window layout: continued requests chain in the kernel)
+                    env[f"{L}.ay_part"] = gdn_ops.gdn_prefill_windows(
+                        env[f"{L}.ax"], env[f"w.{L}.gdn"], env[f"gdn_conv.{L}"], env[f"gdn_ssm.{L}"], env["n_valid"],
+                        env["slot"], dims, self.win)
+                reads = [f"{L}.ax", f"w.{L}.gdn", f"gdn_conv.{L}", f"gdn_ssm.{L}", "slot", "n_valid"]
+            elif self.win:  # one gdn_prefill per window, its slot / n_valid (state chains through the slot pools)
                 def gdn(env, L=L, dims=dims):
                     x = env[f"{L}.ax"]
                     env[f"{L}.ay_part"] = torch.cat([gdn_ops.gdn_prefill(
@@ -894,12 +919,14 @@ class _Builder:
             if self.moe_own:
                 raise NotImplementedError("moe_shared own_rows: prefill-only engines (decode keeps the slice)")
 
+            # padded rows (step input moe_live = 0.0: idle groups, a chunk's pad tail, decode padding requests) get
+            # no routed-expert work, so real rows' expert schedule and fp32 sums do not depend on them (plan 49)
             def moe(env, rows, L=L):
                 return moe_ops.moe_block(rows, env[f"w.{L}.moe"], imp["moe_router"], imp["moe_routed"],
-                                         imp["moe_shared"])
+                                         imp["moe_shared"], live=env["moe_live"])
 
-            self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", [f"w.{L}.moe"], i, "mlp", seg,
-                             x_slice=self.rsag, dedup=True)
+            self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", [f"w.{L}.moe", "moe_live"], i, "mlp",
+                             seg, x_slice=self.rsag, dedup=True)
         if self.fuse:  # deferred: fused into the next layer's attn mix, else flushed as a torch stage
             self.pending = (f"{L}.s_attn", f"{L}.my", f"{L}.minj", f"{L}.out", i, "mlp", seg)
             return f"{L}.out"
@@ -1054,8 +1081,9 @@ def build_stages(ecfg, cfg, weights, phase: str, L: int = 1) -> list[Stage]:
     for i, lw in weights["layers"].items():
         prev = b.layer(i, lw, prev)
     b.head(prev, "w.final_hc")
-    if b.rsag and b.lay.split and "mtp" in weights:  # the MTP input needs every row of the final streams (one TP
-        # group: sequence parallel only without MTP, `seq_parallel`)
+    if b.rsag and b.lay.split and "mtp" in weights and not b.win:  # the MTP input needs every row of the final
+        # streams (one TP group: sequence parallel only without MTP, `seq_parallel`); window mode's MTP step takes
+        # each rank's own rows (its window)
         b.add("hidden.full", "all_gather", lambda env: env.__setitem__("hidden.full", b.tp_full(env, env[prev])),
               [prev] + b.spr, ["hidden.full"], "final", "final")
     return b.st
@@ -1067,7 +1095,12 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str) -> list[Stage]:
     mtp_prefill: one chunk (hidden = the target prefill's last-layer streams `mtp.hsrc` [T, HC*H], tokens
     `mtp.ids` [T]); outputs `mtp.next_ids` at `last_row` and the MTP streams `Lmtp.out` [T, HC*H].
     mtp_decode: rows R; hidden rows `mtp.hsrc`[mtp.hrows] (target verify rows, or the previous draft step's
-    `Lmtp.out`); tokens `mtp.ids` [R]; outputs `mtp.next_ids` [R] and `Lmtp.out` [R, HC*H]."""
+    `Lmtp.out`); tokens `mtp.ids` [R]; outputs `mtp.next_ids` [R] and `Lmtp.out` [R, HC*H].
+    mtp_prefill in window mode (EngineConfig.pd_mtp): the target window step's inputs (positions, seq_end, last_row
+    [W], block_table [W, .]) and moe_live; `mtp.hsrc` = the rank's own rows of the target's last-layer streams (its
+    window, [Tw, HC*H]); tokens `mtp.ids0` [T] with `mtp.fill` [T] int64: rows >= 0 take the target step's sampled id
+    `next_ids`.flatten()[fill] (a delta's last row: token c1 = y1, without a host round trip); outputs
+    `mtp.next_ids` (per window, d1 at its last row). No `Lmtp.full`: nothing drafts further on the prefill engine."""
     b = _Builder(ecfg, cfg, phase)
     HC, eps = cfg.hc_count, cfg.rms_norm_eps
     mw = weights["mtp"]
@@ -1078,12 +1111,19 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str) -> list[Stage]:
         hname = "mtp.h"
     else:
         hname = "mtp.hsrc"
+    if b.win:
+        def fill(env):
+            ids0, at = env["mtp.ids0"], env["mtp.fill"]
+            y = env["next_ids"].reshape(-1).index_select(0, at.clamp(min=0)).to(ids0.dtype)
+            env["mtp.ids"] = torch.where(at >= 0, y, ids0)
+
+        b.add("mtp.fill", "index_select", fill, ["mtp.ids0", "mtp.fill", "next_ids"], ["mtp.ids"], "mtp", "embed")
     b.embed("mtp.ids", "mtp.e", layer="mtp", expand=False)
 
     def prelude(env):
         w = env["w.Lmtp.pre"]
         e = F.linear(_gemma_norm(env["mtp.e"], w["norm_embedding"], eps), w["fc_embedding"])
-        hid = b.my_slice(env, env[hname])  # this rank's rows under sequence parallelism
+        hid = env[hname] if b.win else b.my_slice(env, env[hname])  # this rank's rows under sequence parallelism
         T = hid.shape[0]
         h = F.linear(_gemma_norm(hid, w["norm_hidden"], eps).view(T, HC, -1), w["fc_hidden"]).flatten(-2)
         env["mtp.s0"] = hc_ops.hc_combine_torch(h, e, None, HC)
@@ -1092,7 +1132,7 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str) -> list[Stage]:
           "embed")
     prev = b.layer("mtp", mw, "mtp.s0")
     b.head(prev, "w.Lmtp.final_hc", layer="mtp_final", out="mtp.next_ids")
-    if b.rsag:
+    if b.rsag and not b.win:
         b.add("Lmtp.full", "all_gather", lambda env: env.__setitem__("Lmtp.full", b.tp_full(env, env[prev])),
               [prev] + b.spr, ["Lmtp.full"], "mtp_final", "final")
     return b.st

@@ -74,8 +74,10 @@ def _rope_tab(n=4096, half=32):
 ROPE = _rope_tab()
 
 
-def _shell(tp_rank: int, own: int = 0, groups: int = 2, ring: int = Q.RATIO) -> SimpleNamespace:
+def _shell(tp_rank: int, own: int = 0, groups: int = 2, ring: int = Q.RATIO, mtp: bool = False) -> SimpleNamespace:
     pools = {f"qsa_cache.L{QSA_LAYER}": Q.new_cache(NB, 1, "cpu", ring=ring)}
+    if mtp:  # EngineConfig.pd_mtp: the MTP layer's sharded pool (a ring of 4 on the prefill engine)
+        pools["qsa_cache.Lmtp"] = Q.new_cache(NB, 1, "cpu", ring=ring)
     for i in GDN_LAYERS:
         pools[f"gdn_conv.L{i}"], pools[f"gdn_ssm.L{i}"] = gdn_ops.new_state_pools(
             NS, DIMS, "cpu", torch.float32 if i == 2 else BF)
@@ -102,6 +104,9 @@ def _chunk(e, r, toks, seed):
         pos = torch.arange(start, start + TW)
         out += list(qsa_sh.prefill_front_proj(x, e.w["qsa"], e.state.pools[f"qsa_cache.L{QSA_LAYER}"], ROPE, pos,
                                               torch.tensor([start + n]), bt, torch.tensor([e.kv_shard])))
+        if "qsa_cache.Lmtp" in e.state.pools:  # the MTP layer's writes (its own rows: another input)
+            out += list(qsa_sh.prefill_front_proj(_x(seed + 500), e.w["qsa"], e.state.pools["qsa_cache.Lmtp"], ROPE,
+                                                  pos, torch.tensor([start + n]), bt, torch.tensor([e.kv_shard])))
         for i in GDN_LAYERS:
             out.append(gdn_ops.gdn_prefill(x, e.w["gdn"][i], e.state.pools[f"gdn_conv.L{i}"],
                                            e.state.pools[f"gdn_ssm.L{i}"], torch.tensor([r.slot]),
@@ -116,8 +121,8 @@ A_CHUNKS, B_TOKS = (128, 128, 46), 100  # A ends at 302: positions 300, 301 open
 NEXT = list(range(9000, 9100))
 
 
-def _source(tp_rank: int, own: int = 0):
-    e = _shell(tp_rank, own)
+def _source(tp_rank: int, own: int = 0, mtp: bool = False):
+    e = _shell(tp_rank, own, mtp=mtp)
     a = e.state.allocs[0]
     ra, rb = a.new_request(), a.new_request()
     t0 = 1000
@@ -130,18 +135,18 @@ def _source(tp_rank: int, own: int = 0):
     return e, ra
 
 
-def _dest(tp_rank: int, ring: int = Q.RATIO):
-    e = _shell(tp_rank, ring=ring)
+def _dest(tp_rank: int, ring: int = Q.RATIO, mtp: bool = False):
+    e = _shell(tp_rank, ring=ring, mtp=mtp)
     a = e.state.allocs[0]
     d = a.new_request()  # another request first: the import gets other block ids and another slot
     a.ensure_blocks(d, 7 * 32)
     return e
 
 
-def _rows(e, r, n_tokens):
+def _rows(e, r, n_tokens, L=QSA_LAYER):
     """The logical view of r on this core: per own logical block its k / v / comp rows, the open group's raw keys
     (ring slot p % R of the engine's ring), the slot's state rows."""
-    cache = e.state.pools[f"qsa_cache.L{QSA_LAYER}"]
+    cache = e.state.pools[f"qsa_cache.L{L}"]
     R = cache["raw"].shape[1]
     blk = {j: {k: cache[k][r.blocks[j] // S].clone() for k in X.KINDS}
            for j in range(-(-n_tokens // 32)) if j % S == e.kv_shard}
@@ -368,3 +373,69 @@ def test_kv_once_writes_the_same_cache(t):
     for k in c0:
         assert torch.equal(c0[k][1:], c1[k][1:]), k
     assert c0["k"][1:].abs().sum() > 0  # the writes happened
+
+
+@pytest.mark.parametrize("t", range(TP))
+def test_pd_record_round_trip(t):
+    """Plan 56's schema (engine/pd_record.py, unchanged from 33a9680): every core's record of A's delta passes
+    pd_record.check (no "mtp" layer: the prefill engine runs none yet), imports bitwise into another engine (other
+    block ids and slot) and the next chunk then matches; a second delta starting mid-block (c0 = 302) merges with the
+    rows the importer holds; a rank of another group exports the meta only and imports bookkeeping only."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
+
+    src, ra = _source(t)
+    end = sum(A_CHUNKS)
+    meta, arrays = X.export_record(src, ra, meta={"session": "s0", "seed": 3}, **ID)
+    lay = X.record_layers(src)
+    assert lay == dict(attn_layers=[str(QSA_LAYER)], mtp=False, gdn_layers=[str(i) for i in GDN_LAYERS],
+                       ple_layers=[str(PLE_LAYER)])
+    assert PR.check(meta, arrays, **lay) == []
+    assert (meta["c0"], meta["c1"], meta["y1"], meta["session"], meta["tp_rank"]) == (0, end, 4242, "s0", t)
+    assert arrays[f"kv.{QSA_LAYER}.blocks"].tolist() == PR.owned_blocks(0, end, t % S, S)
+    assert arrays[f"raw.{QSA_LAYER}.pos"].tolist() == PR.open_positions(end, t % S, S)
+    dst = _dest(t)
+    rd = X.import_record(dst, meta, arrays, group=0, **ID)
+    assert (rd.seq_len, rd.next_tok) == (end, 4242)
+    _assert_same(_rows(src, ra, end), _rows(dst, rd, end), ("record", t))
+    _next_chunk_same(src, ra, dst, rd, ("record next", t))  # A and its copy both advance to 402
+    m2, a2 = X.export_record(src, ra, c0=end, **ID)  # [302, 402): block 9 is partial at both ends
+    assert PR.check(m2, a2, **lay) == []
+    src2, ra2 = _source(t)
+    dst2 = _dest(t)
+    rd2 = X.import_record(dst2, meta, arrays, group=0, **ID)
+    _chunk(src2, ra2, NEXT, seed=77)
+    X.import_record(dst2, m2, a2, group=0, r=rd2, **ID)
+    _assert_same(_rows(src2, ra2, ra2.seq_len), _rows(dst2, rd2, rd2.seq_len), ("record delta 2", t))
+    other = _shell(t, own=1)
+    oa = other.state.allocs[0]
+    ro = oa.new_request()
+    oa.ensure_blocks(ro, end)
+    ro.seq_len, ro.next_tok = end, 4242
+    mo, ao = X.export_record(other, ro, **ID)
+    assert ao is None and other.launches == 0
+    r2 = X.import_record(_shell(t, own=1), mo, None, group=0, **ID)
+    assert r2.seq_len == end and r2.next_tok == 4242
+
+
+@pytest.mark.parametrize("t", range(TP))
+def test_pd_record_mtp_layer(t):
+    """EngineConfig.pd_mtp: the MTP layer's pool travels as pd_record's "mtp" layer (kv.mtp.* / raw.mtp.*, the same
+    owned blocks and open positions) with drafts [d1]; pd_record.check(mtp=True) passes and the import is bitwise for
+    both QSA layers (into a decode-side ring of 8: p % 4 -> p % 8)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
+
+    src, ra = _source(t, mtp=True)
+    ra.drafts = [777]
+    end = sum(A_CHUNKS)
+    meta, arrays = X.export_record(src, ra, **ID)
+    lay = X.record_layers(src)
+    assert lay["mtp"] and lay["attn_layers"] == [str(QSA_LAYER)]
+    assert PR.check(meta, arrays, **lay) == [] and meta["drafts"] == [777] and meta["y1"] == 4242
+    assert arrays["kv.mtp.blocks"].tolist() == PR.owned_blocks(0, end, t % S, S)
+    assert arrays["raw.mtp.pos"].tolist() == PR.open_positions(end, t % S, S)
+    assert not torch.equal(arrays["kv.mtp.k"], arrays[f"kv.{QSA_LAYER}.k"])  # its own rows
+    dst = _dest(t, ring=2 * Q.RATIO, mtp=True)
+    rd = X.import_record(dst, meta, arrays, group=0, **ID)
+    assert rd.drafts == [777] and rd.next_tok == 4242
+    for L in (QSA_LAYER, "mtp"):
+        _assert_same(_rows(src, ra, end, L), _rows(dst, rd, end, L), ("mtp record", t, L))
