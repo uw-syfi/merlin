@@ -50,9 +50,21 @@ AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused
                           qsa_decode_select="radix", qsa_decode_scores="nki", qsa_decode_attn="nki")
 
 # The 4-chip disaggregated prefill engine (PD_PREFILL_4C: attention TP4 x DP4, MoE EP16 over the 16 cores, kv_shards 2,
-# 4 x 512-row varlen windows per chip): the 2-chip prefill kernel set (FP8 routed experts read as FP8, fused HC); its
-# decode impls stay the defaults (the engine never decodes). Kernel swaps enter as one impl value per op here.
-PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", hc_mix="nki_fused")
+# 4 x 512-row varlen windows per chip): plan 48's accepted integration arm "I" (bench_pd_prefill ARMS["I"], ac1e788;
+# j213: 614.5 / 645.3 ms per 8192-token step at 100k) on the fused HC of the 2-chip set; its decode impls stay the
+# defaults (the engine never decodes). Kernel swaps enter as one impl value per op here.
+# - moe_shared torch_own: plan 52's MoE call site (routed BF16 output straight to the reduce-scatter, the whole shared
+#   expert on the rank's own rows after it);
+# - moe_routed fp8_ws_dq: the weights-stationary FP8 prefill experts (plans 44 / 47 / 52, ops/moe_wstat.py; decode-sized
+#   calls keep the active FP8 kernel, as "fp8");
+# - gdn_prefill nki_wy: plan 40's fused varlen GDN prefill mixer;
+# - qsa_select nki_pf: plan 34's K_A' local top-512 (prefilter + 8k-column gathers);
+# - qsa_prefill_attn union_pd: plan 45's union back at the buckets union_pd_ok takes (64k, 131k at kv_shards 2; 262k
+#   keeps the masked scan: the union's packed slots cap the width);
+# - qsa_front kv_once: the window fronts' k / v written once per chunk (plan 53's j208 finding; bit-identical pools).
+# The engine self-tests each kernel on the device at start (every bucket it serves, where the kernel has one).
+PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_shared="torch_own", moe_routed="fp8_ws_dq", gdn_prefill="nki_wy",
+                        qsa_select="nki_pf", qsa_prefill_attn="union_pd", qsa_front="kv_once", hc_mix="nki_fused")
 PREFILL_VARLEN = ("off", "window")
 
 # The 8-chip disaggregated decode engine (PD_DECODE_8C, plan 56: attention TP4 x DP8, MoE EP32 over the 32 cores,

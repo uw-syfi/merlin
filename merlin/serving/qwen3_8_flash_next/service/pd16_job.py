@@ -1,0 +1,1325 @@
+"""Plan 57 job A: the AGENTX_PD16 P/D deployment end to end on the node, one service launch.
+
+    python -m merlin.serving.qwen3_8_flash_next.service.pd16_job --out DIR [--concurrency 144] [--duration 900]
+
+1. **Launch**: the production service, as the evaluator's measure launches it (`python -m
+   merlin.serving.qwen3_8_flash_next.service --profile AGENTX_PD16`, FLASHNEXT_MTP_ACCEPT=synthetic with the frozen
+   AL table), plus FLASHNEXT_PD_DEBUG=1. That env enables the smoke's per-request knobs (/generate "pd": the prefill
+   pool, the decode group, exact acceptance, sampling; protocol.pd_debug_knobs). No served profile, check or measure
+   sets it, and the AgentX phase never sends the knobs. Readiness: /health ready within --ready-timeout (three compile
+   sets: decode cold ~1,000 s with the 262k bucket, prefill in parallel; plus the decode MTP protocol self-test, in
+   --mtp-selftest mode: report by default, a failure recorded and flagged, the smoke's per-group grading decides).
+2. **Smoke**: every request carries knobs (exact acceptance; pd_record.check at import).
+   - S-P2 / S-P3: the evaluator's 5 oracle sequences (264 graded positions) on every decode group (prefill pool g % 2),
+     teacher-forced by resynchronisation. Each sequence is generated greedily; at the first token that differs from
+     the oracle, the request is dropped and restarted from the prompt plus the oracle's tokens through that position.
+     So every graded position is the P/D path's top-1 after the oracle's prefix: a request's first token comes from
+     the prefill head, the rest from decode.
+     - S-P3: the oracle bar per group (0 strong misses at oracle margin >= 4, clear agreement >= 0.95).
+     - S-P2: against the AGENTX_2CHIP control (data/pd16_control_j192.json: per position the control's top-1 and its
+       own top-2 margin), every disagreement must sit where the control's margin is < 1 (the margin protocol).
+       Also y1 (position 0) on every sequence and group, and the cross-group differences with their margins.
+   - Passkeys: 64k (groups 0-3) and 131k (groups 4-7), greedy, >= 64 tokens (a think block may come first). The
+     decoded text must contain the key; the 64k answers are also compared with the control's 24 greedy tokens.
+   - S-P4: 3-turn sessions.
+     - Turn 2 runs on turn 1's pool and group: decode retention (c_d > 0) and a prefill cache hit.
+     - Turn 3 runs on the other pool and another group: a pool migration, c_d = 0.
+     - Turn 3's output is compared with a single-shot of its prompt on a third group.
+   - S-P5: sampled AL on plan 51's natural control (6 thinking-on coding questions, 4 requests per group = 32) x
+     512 tokens (temperature 1, top_k 20, top_p 0.95), twice. S-P5a, real acceptance (the knob; plan 51's natural
+     AL): the aggregate in [1.85, 2.27], every decode group >= 1.85. S-P5b, synthetic (no knob, as AgentX is
+     served): 2.06 +- 2% on every decode group (its stats' counters) and in aggregate (/state spec delta), with
+     synthetic verifies counted on every group (verify_steps > real_verify_steps).
+   - S-P6: isolation. One primed ~89k-token prefix, then 16 conversations on it at once, each asking its own key
+     (96 tokens), placed by the router itself. Bars: prefill reuse >= 90% of the prefix and no answer holding
+     another conversation's key; whether each answer holds its own key is reported (a think block may come first),
+     and decode takes only the delta beyond its retention match.
+   - S-P1: every smoke record passed pd_record.check at import (a failure stops the service), and at drain the arena
+     holds no extent and the router no request.
+3. **AgentX**, only when the smoke settled decode (bench_gate: S-P5 in band on every group, S-P2 passed on every
+   group; else the job stops before it and says why): the evaluator's own agentx_bench.run (its argv, corpus
+   checks and InferenceX metrics) at --concurrency for --duration s. /state is sampled every 10 s, and the spec
+   delta (synthetic AL) is taken around the run. Every sample is appended to state_samples.jsonl as it is taken (a
+   cancelled or hung job keeps them), with each prefill pool's step trace, rank spread and region timeline entries
+   new since the previous sample. With --profile-after S (default 600; 0: off) the driver writes the service's
+   profile trigger S s into AIPerf's warm-up (never once the profiling phase started): --profile-pool's ranks take
+   an NRT system profile (system_profile only) of --profile-steps carrying steps under service/profile_<pool>/; after
+   the service stops, each rank's executions are exported beside its launch record (neuron-explorer) for offline
+   per-region attribution. The neuron driver's device memory counters (sysfs) are read at ready and after AgentX.
+4. **summary.json**:
+   - the frozen prediction (8,382 tok/s/chip at C144 B8 synchronous; go >= 7,500, kill < 6,000);
+   - the smoke per group and readiness;
+   - peak host memory (the service tree's anonymous + shmem PSS) and MemAvailable;
+   - the hand-off (export ms, bytes), decode stalls (import-step ms), admission wait (import queue -> admitted),
+     the KV reserved per request, and chat requests without a token limit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[4]
+EVAL = ROOT / ".vibesys/evaluators/qwen-flash-next"
+ORACLE_DIR = EVAL / "reference/oracle"
+ORACLE_NAMES = ("code", "france", "long", "sky", "story")
+CONTROL = Path(__file__).resolve().parent / "data/pd16_control_j192.json"
+SERVICE_MODULE = "merlin.serving.qwen3_8_flash_next.service"
+STRONG, CLEAR, CONTROL_LOW = 4.0, 1.0, 1.0  # oracle strong / clear margins; the control's low-margin bound (S-P2)
+CLEAR_BAR = 0.95
+PASSKEY = "68417"  # bench_pd_prefill / bench_pd_decode: the same prompt as the j192 control's
+FILLER = "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again. "
+AL_BAND = (1.85, 2.27)
+SAMP = [1.0, 20, 0.95]  # the checkpoint's generation_config (the AgentX request's missing temperature)
+AL_TABLE = {"1": 1.65, "2": 2.06, "3": 2.32, "4": 2.47, "5": 2.59, "6": 2.66}  # the contract's frozen table
+PREDICTION = dict(tput_per_chip=8382.0, go=7500.0, kill=6000.0, concurrency=144, decode_batch=8,
+                  note="plan 57's frozen prediction for job A: C144, B8 per decode chip, synchronous steps")
+STATE_FRESH_S = 1.5  # leaders publish statistics every 0.5 s; the router pushes them every 0.5 s
+NEURON_SYSFS = Path("/sys/devices/virtual/neuron_device")
+
+
+# ---------------------------------------------------------------------------------------------- helpers
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def write(path: Path, obj) -> None:
+    path.write_text(json.dumps(obj, indent=1, default=str) + "\n")
+
+
+class Client:
+    """The service's HTTP surface (stdlib only)."""
+
+    def __init__(self, host: str, port: int):
+        self.host, self.port = host, port
+
+    def get(self, path: str, timeout: float = 30.0):
+        c = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            c.request("GET", path)
+            r = c.getresponse()
+            return r.status, json.loads(r.read() or b"null")
+        finally:
+            c.close()
+
+    def state(self) -> dict:
+        return self.get("/state")[1]
+
+    def generate(self, rid: str, prompt: list, max_new: int, *, pd: dict | None = None, ignore_eos: bool = True,
+                 stop_unless=None, timeout: float = 1800.0) -> dict:
+        """Stream one /generate request. stop_unless(i, token) -> bool: drop the request (close the connection: the
+        service cancels it) at the first token for which it is False. Returns tokens, finish reason, timings."""
+        body = dict(request_id=rid, token_ids=prompt, max_new_tokens=max_new, ignore_eos=ignore_eos)
+        if pd is not None:
+            body["pd"] = pd
+        c = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        t0 = time.monotonic()
+        toks, reason, t_first, dropped = [], None, None, False
+        try:
+            c.request("POST", "/generate", json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            if r.status != 200:
+                raise RuntimeError(f"/generate {rid}: HTTP {r.status} {r.read()[:300]!r}")
+            while True:
+                line = r.readline()
+                if not line:
+                    break
+                ev = json.loads(line)
+                new = ev.get("token_ids") or []
+                if new and t_first is None:
+                    t_first = time.monotonic() - t0
+                for t in new:
+                    toks.append(t)
+                    if stop_unless is not None and not stop_unless(len(toks) - 1, t):
+                        dropped = True
+                        break
+                if dropped:
+                    break
+                if ev.get("done"):
+                    reason = ev.get("finish_reason")
+                    break
+        finally:
+            c.close()
+        return dict(tokens=toks, reason=reason, dropped=dropped, ttft_s=t_first, wall_s=time.monotonic() - t0)
+
+
+def state_delta(a: dict, b: dict) -> dict:
+    """Numeric leaves of b - a (nested dicts), for counter families."""
+    out = {}
+    for k, v in b.items():
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, (int, float)) and isinstance(a.get(k), (int, float)):
+            out[k] = v - a[k]
+        elif isinstance(v, dict) and isinstance(a.get(k), dict):
+            d = state_delta(a[k], v)
+            if d:
+                out[k] = d
+    return out
+
+
+def router_stats(st: dict) -> dict:
+    reps = st.get("replicas") or [{}]
+    return ((reps[0].get("stats") or {}).get("router")) or {}
+
+
+def pool_stats(st: dict, name: str) -> dict:
+    reps = st.get("replicas") or [{}]
+    return (((reps[0].get("stats") or {}).get("pools")) or {}).get(name) or {}
+
+
+def al_per_group(p0: dict, p1: dict, real: bool = True) -> dict:
+    """Each decode chip's AL over a window: the delta of its stats groups[g].spec counters (real: the
+    exact-acceptance requests' only; else all requests')."""
+    out = {}
+    pre = "real_" if real else ""
+    g0 = {x["group"]: x.get("spec") or {} for x in p0.get("groups") or []}
+    for x in p1.get("groups") or []:
+        a, b = g0.get(x["group"], {}), x.get("spec") or {}
+        v = (b.get(pre + "verify_steps") or 0) - (a.get(pre + "verify_steps") or 0)
+        c = (b.get(pre + "committed_tokens") or 0) - (a.get(pre + "committed_tokens") or 0)
+        rv = (b.get("real_verify_steps") or 0) - (a.get("real_verify_steps") or 0)
+        out[str(x["group"])] = dict(verify_steps=v, committed_tokens=c, al=round(c / v, 4) if v else None,
+                                    real_verify_steps=rv)
+    return out
+
+
+ACCEPT_TAG = "PD decode acceptance: "  # pd_rank.ACCEPT_TAG
+
+
+def check_acceptance(log_text: str, n_cores: int, mode: str, table: dict) -> dict:
+    """Every decode core's start-up acceptance line (pd_rank: mode, k, frozen AL) against the configured mode: all
+    n_cores present, all the configured mode, and under synthetic the frozen table's AL for their k."""
+    rows = []
+    for line in log_text.splitlines():
+        i = line.find(ACCEPT_TAG)
+        if i >= 0:
+            head, _, body = line[i + len(ACCEPT_TAG):].partition(" {")
+            try:
+                rows.append(dict(json.loads("{" + body), where=head.strip()))
+            except ValueError:
+                rows.append(dict(where=head.strip(), error="unparsable"))
+    bad = [r for r in rows if r.get("mode") != mode
+           or (mode == "synthetic" and r.get("al") != float(table.get(str(r.get("k")), -1)))]
+    seen = sorted({(r.get("mode"), r.get("k"), r.get("al")) for r in rows})
+    return dict(cores=len(rows), expected=n_cores, mode=mode, seen=[list(x) for x in seen], disagree=bad[:8],
+                ok=len(rows) == n_cores and not bad)
+
+
+PROBE_TAG = "MTP self-test margin probe group "
+
+
+def read_probes(log_text: str) -> dict:
+    """The decode pool's margin-probe lines (pd_rank.mtp_margin_probe, one per DP group) from the service log."""
+    out = {}
+    for line in log_text.splitlines():
+        i = line.find(PROBE_TAG)
+        if i >= 0:
+            g, _, body = line[i + len(PROBE_TAG):].partition(": ")
+            try:
+                out[g.strip()] = json.loads(body)
+            except ValueError:
+                out[g.strip()] = dict(error="unparsable probe line")
+    return out
+
+
+def probe_summary(probes: dict) -> dict:
+    """Every first difference of the traced self-test: between arms of one group (vs exact) and between groups (exact
+    arm vs group 0), with both sides' [token, top1, margin]. Both margins small (< CLEAR): a near-tie; either >= CLEAR
+    (with the token its row's top-1): not explained by numerics."""
+    diffs = []
+    arms = {g: p.get("arms") or {} for g, p in probes.items() if isinstance(p, dict) and p.get("arms")}
+
+    def first(a, b):
+        for i, (x, y) in enumerate(zip(a, b)):
+            if x[0] != y[0]:
+                return i
+        return None
+
+    def row(kind, g, b, i, x, y, ref):
+        m = [x[2] if x[0] == x[1] else None, y[2] if y[0] == y[1] else None]
+        diffs.append(dict(kind=kind, group=g, request=b, i=i, got=x, ref=y, ref_of=ref,
+                          max_margin=max([v for v in m if v is not None], default=None)))
+
+    for g, a in sorted(arms.items()):
+        ex = a.get("exact") or []
+        for name, rs in a.items():
+            if name == "exact":
+                continue
+            for b, (r, e) in enumerate(zip(rs, ex)):
+                i = first(r, e)
+                if i is not None:
+                    row(name, g, b, i, r[i], e[i], "exact")
+    base = (arms.get("0") or {}).get("exact") or []
+    for g, a in sorted(arms.items()):
+        if g == "0":
+            continue
+        for b, (r, e) in enumerate(zip(a.get("exact") or [], base)):
+            i = first(r, e)
+            if i is not None:
+                row("cross_group", g, b, i, r[i], e[i], "group 0 exact")
+    ms = [d["max_margin"] for d in diffs if d["max_margin"] is not None]
+    return dict(groups=sorted(arms), differences=len(diffs), max_margin=max(ms) if ms else None,
+                near_ties_only=bool(diffs) and all(m < CLEAR for m in ms) and len(ms) == len(diffs),
+                errors={g: p.get("error") for g, p in probes.items() if isinstance(p, dict) and p.get("error")},
+                at=diffs[:40])
+
+
+def bench_gate(S: dict) -> str | None:
+    """Plan 57 job A's rule (lead, after job 215): no C144 run unless decode is settled downstream: S-P5's real AL
+    in band on every decode group, and no oracle position where the P/D path differs from the control while the
+    control's own margin is >= 1 (S-P2, per group). Returns the reason to stop, or None."""
+    su = S.get("suites") or {}
+    al, o = su.get("al") or {}, su.get("oracle") or {}
+    why = []
+    if not al or al.get("error") or not al.get("passed"):
+        why.append(f"S-P5: {al.get('error') or 'AL out of band per group: ' + json.dumps(al.get('groups'))}")
+    if not o or o.get("error"):
+        why.append(f"oracle: {o.get('error') or 'not run'}")
+    else:
+        if not o.get("s2_passed", False):  # an oracle miss where the P/D path agrees with the control is not one
+            bad = {g: [x for x in v["s2"].get("at", []) if x["control_margin"] >= CONTROL_LOW][:3]
+                   for g, v in (o.get("groups") or {}).items() if not (v.get("s2") or {}).get("passed", True)}
+            why.append(f"S-P2: differences from the control where the control's margin >= 1: {json.dumps(bad)}")
+    return "; ".join(why) or None
+
+
+def debug_done(st: dict) -> dict:
+    return {d["request_id"]: d for d in router_stats(st).get("debug_done", []) if d.get("request_id")}
+
+
+class Tok:
+    """Text <-> ids: the checkpoint's tokenizer, or (CPU tests) a byte tokenizer."""
+
+    def __init__(self, model_dir: str | None):
+        self.fake = model_dir in (None, "", "bytes")
+        if not self.fake:
+            from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
+
+            self.tok = load_tokenizer(model_dir)
+
+    def encode(self, text: str) -> list[int]:
+        if self.fake:
+            return [b + 3 for b in text.encode()]
+        return list(self.tok.encode(text).ids)  # as bench_pd_prefill.prepare (the control's prompts)
+
+    def decode(self, ids) -> str:
+        if self.fake:
+            return bytes(max(0, min(255, i - 3)) for i in ids).decode(errors="replace")
+        return self.tok.decode(list(ids), skip_special_tokens=False)
+
+
+def passkey_prompt(tok: Tok, ctx: int, key: str = PASSKEY) -> list[int]:
+    """bench_pd_prefill.prepare's passkey prompt for context `ctx` (ctx - 1024 tokens): the j192 control's at 64k."""
+    fill = tok.encode(FILLER)
+    k = tok.encode(f" The pass key is {key}. Remember it. {key} is the pass key.")
+    q = tok.encode(" What is the pass key? The pass key is")
+    n_fill = ctx - 1024 - len(k) - len(q)
+    body = (fill * (n_fill // len(fill) + 1))[:n_fill]
+    return body[:n_fill // 2] + k + body[n_fill // 2:] + q
+
+
+def filler_prompt(tok: Tok, n: int) -> list[int]:
+    fill = tok.encode(FILLER)
+    return (fill * (n // len(fill) + 1))[:n]
+
+
+def load_oracle(oracle_dir: Path) -> dict:
+    out = {}
+    for name in ORACLE_NAMES:
+        d = json.loads((Path(oracle_dir) / f"{name}.json").read_text())
+        out[name] = dict(prompt=d["prompt_ids"], want=d["output_ids"], margins=d["margins"])
+    return out
+
+
+def load_control(path: Path) -> dict:
+    d = json.loads(Path(path).read_text())
+    rows = {(n, i): (got, m) for n, i, got, m in d["oracle"]["rows"]}
+    return dict(rows=rows, passkey=d.get("passkey"), source=d.get("source"))
+
+
+# ---------------------------------------------------------------------------------------------- grading (pure)
+def grade_oracle(rows: list[dict]) -> dict:
+    """bench_pd_prefill.grade: the oracle bar over graded positions (each row: want, got, margin = the oracle's)."""
+    strong = [x for x in rows if x["margin"] >= STRONG]
+    clear = [x for x in rows if x["margin"] >= CLEAR]
+    miss = [x for x in strong if x["got"] != x["want"]]
+    ca = sum(x["got"] == x["want"] for x in clear) / max(len(clear), 1)
+    return dict(positions=len(rows), strong=len(strong), strong_misses=len(miss),
+                strong_miss_at=[(x["name"], x["i"]) for x in miss][:10], clear_agreement=round(ca, 4),
+                all_agreement=round(sum(x["got"] == x["want"] for x in rows) / max(len(rows), 1), 4),
+                passed=not miss and ca >= CLEAR_BAR)
+
+
+def grade_control(rows: list[dict]) -> dict:
+    """The margin protocol against the AGENTX_2CHIP control: every disagreement where the control's own margin is
+    >= CONTROL_LOW fails; y1 = position 0 of each sequence."""
+    dis = [x for x in rows if x.get("control_got") is not None and x["got"] != x["control_got"]]
+    hard = [x for x in dis if x["control_margin"] >= CONTROL_LOW]
+    y1 = [x for x in rows if x["i"] == 0]
+    return dict(compared=sum(x.get("control_got") is not None for x in rows), disagreements=len(dis),
+                high_margin=len(hard),
+                at=[dict(name=x["name"], i=x["i"], got=x["got"], control=x["control_got"],
+                         control_margin=x["control_margin"], oracle_margin=x["margin"], src=x.get("src"))
+                    for x in dis][:24],
+                y1_equal=all(x["got"] == x.get("control_got") for x in y1), passed=not hard)
+
+
+def first_divergence(got: list, ref: list):
+    for i, (a, b) in enumerate(zip(got, ref)):
+        if a != b:
+            return i
+    return None
+
+
+def cross_group(rows_by_group: dict) -> list:
+    """Positions where the decode groups' top-1 differ (identical prompts on every group), with the margins."""
+    by_pos = {}
+    for g, rows in rows_by_group.items():
+        for x in rows:
+            by_pos.setdefault((x["name"], x["i"]), {})[g] = x
+    out = []
+    for (name, i), per in sorted(by_pos.items()):
+        vals = {g: x["got"] for g, x in per.items()}
+        if len(set(vals.values())) > 1:
+            x0 = next(iter(per.values()))
+            out.append(dict(name=name, i=i, got=vals, oracle_margin=x0["margin"],
+                            control_margin=x0.get("control_margin")))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- host memory
+def _tree(sid: int) -> list[int]:
+    pids = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            fields = Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split()
+            if int(fields[3]) == sid:  # session id (the service starts its own session)
+                pids.append(int(p))
+        except (OSError, IndexError, ValueError):
+            continue
+    return pids
+
+
+def _private_bytes(pid: int) -> int:
+    """Anonymous + shmem PSS (the evaluator's host_private definition)."""
+    try:
+        txt = Path(f"/proc/{pid}/smaps_rollup").read_text()
+    except OSError:
+        return 0
+    n = 0
+    for line in txt.splitlines():
+        if line.startswith(("Pss_Anon:", "Pss_Shmem:")):
+            n += int(line.split()[1]) * 1024
+    return n
+
+
+def mem_available() -> int:
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+class Sampler(threading.Thread):
+    """Every `period` s: MemAvailable, the service tree's private PSS, and (when `client` is set) /state; each /state
+    row is appended to `path` (JSONL) when set."""
+
+    def __init__(self, period: float = 15.0, path: Path | None = None):
+        super().__init__(daemon=True)
+        self.period, self.sid, self.client, self.path = period, None, None, path
+        self.trace_step: dict[str, int] = {}  # per prefill pool: the last step trace entry already sampled
+        self.stop_ev = threading.Event()
+        self.mem = dict(mem_available_before=mem_available(), mem_available_min=None, private_peak=0,
+                        private_peak_unix=None, processes_peak=0, samples=0)
+        self.states: list = []
+        self.lock = threading.Lock()
+
+    def run(self):
+        while not self.stop_ev.wait(self.period):
+            try:
+                self.sample()
+            except Exception as e:  # noqa: BLE001 - a sampler never stops the job
+                log(f"sampler: {type(e).__name__}: {e}")
+
+    def sample(self):
+        avail = mem_available()
+        m = self.mem
+        m["samples"] += 1
+        m["mem_available_min"] = avail if m["mem_available_min"] is None else min(m["mem_available_min"], avail)
+        if self.sid is not None:
+            pids = _tree(self.sid)
+            tot = sum(_private_bytes(p) for p in pids)
+            if tot > m["private_peak"]:
+                m.update(private_peak=tot, private_peak_unix=time.time())
+            m["processes_peak"] = max(m["processes_peak"], len(pids))
+        if self.client is not None:
+            st = self.client.state()
+            r, dec = router_stats(st), pool_stats(st, "decode")
+            row = dict(t=time.time(), active=st.get("active_requests"), waiting=st.get("waiting_requests"),
+                       frontend=st.get("frontend"), spec=st.get("spec"), steps=st.get("steps"),
+                       step_wall_s=st.get("step_wall_s"), prefix_cache=st.get("prefix_cache"),
+                       router=dict(counters=r.get("counters"), backlog=r.get("backlog"), inflight=r.get("inflight"),
+                                   arena=r.get("arena"), latency_ms=r.get("latency_ms")),
+                       decode=dict(running=dec.get("running"), waiting=dec.get("waiting"), pd=dec.get("pd"),
+                                   step_wall_s=dec.get("step_wall_s"), latency_ms=dec.get("latency_ms"),
+                                   groups=[(g.get("running"), g.get("queued"), g.get("announced"),
+                                            sum(g.get("free_blocks") or []), sum(g.get("pinned_blocks") or []))
+                                           for g in dec.get("groups", [])],
+                                   retention=dec.get("retention"),
+                                   async_handoff=dec.get("async_handoff"), arena_io=dec.get("arena_io")),
+                       prefill={n: dict(pd=pool_stats(st, n).get("pd"), step_wall_s=pool_stats(st, n).get(
+                           "step_wall_s"), steps=pool_stats(st, n).get("steps"),
+                                        async_export=pool_stats(st, n).get("async_export"),
+                                        arena_io=pool_stats(st, n).get("arena_io"),
+                                        step_trace=self._new_trace(n, pool_stats(st, n).get("step_trace")),
+                                        rank_spread=self._new_trace(n + "/rank", pool_stats(st, n).get(
+                                            "rank_spread")),
+                                        region_trace=self._new_trace(n + "/region", [
+                                            pool_stats(st, n).get("region_trace") or {}]),
+                                        profile=pool_stats(st, n).get("profile"),
+                                        chunk_wall_s=pool_stats(st, n).get("chunk_wall_s"))
+                                for n in ("prefill0", "prefill1")})
+            with self.lock:
+                self.states.append(row)
+            if self.path is not None:
+                with open(self.path, "a") as f:
+                    f.write(json.dumps(row, default=str, separators=(",", ":")) + "\n")
+
+    def _new_trace(self, pool: str, trace) -> list:
+        """The entries of a per-step list (dicts with "step") not sampled before, keyed by `pool`."""
+        last = self.trace_step.get(pool, 0)
+        new = [e for e in (trace or []) if e.get("step", 0) > last]
+        if new:
+            self.trace_step[pool] = new[-1]["step"]
+        return new
+
+
+def device_mem(root: Path = NEURON_SYSFS) -> dict | None:
+    """The neuron driver's device memory counters (sysfs, bytes) of every visible core: present and peak, plus per
+    category present / peak on the first core of each device; None without the sysfs tree."""
+    cores = sorted(root.glob("neuron*/neuron_core*/stats/memory_usage/device_mem"))
+    if not cores:
+        return None
+
+    def num(p: Path):
+        try:
+            return int(p.read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    out = {}
+    for d in cores:
+        core = f"{d.parents[3].name}/{d.parents[2].name}"
+        row = dict(present=num(d / "present"), peak=num(d / "peak"))
+        if d.parents[2].name == "neuron_core0":
+            row["categories"] = {c.name: [num(c / "present"), num(c / "peak")] for c in sorted(d.iterdir())
+                                 if c.is_dir()}
+        out[core] = row
+    present = [v["present"] for v in out.values() if v["present"] is not None]
+    peak = [v["peak"] for v in out.values() if v["peak"] is not None]
+    return dict(cores=len(out), present_max=max(present, default=None), peak_max=max(peak, default=None),
+                per_core=out)
+
+
+class ProfileTrigger(threading.Thread):
+    """Item 6 of the trace (plan 57 job B): once AIPerf's warm-up phase has run `after` s (its client log's "Phase
+    warmup ... started"), write the service's profile trigger (pd_runtime.PROFILE_TRIGGER_ENV), unless the profiling
+    phase has started: the profile's pool stall stays out of the scored window. Once."""
+
+    def __init__(self, client_log: Path, trigger: Path, after: float, steps: int, pool: str, prof_dir: Path,
+                 poll: float = 5.0):
+        super().__init__(daemon=True)
+        self.client_log, self.trigger, self.after, self.steps = client_log, trigger, after, steps
+        self.pool, self.prof_dir, self.poll = pool, prof_dir, poll
+        self.stop_ev = threading.Event()
+        self.result = dict(after_s=after, steps=steps, pool=pool, warmup_seen_unix=None, fired_unix=None,
+                           skipped=None)
+
+    def phases(self) -> tuple:
+        try:
+            text = self.client_log.read_text(errors="replace")
+        except OSError:
+            return False, False
+        return "Phase warmup (warmup) started" in text, "Phase profiling (profiling) started" in text
+
+    def run(self):
+        r = self.result
+        while not self.stop_ev.wait(self.poll):
+            warm, prof = self.phases()
+            if prof:
+                r["skipped"] = "the profiling phase started first"
+                break
+            if warm and r["warmup_seen_unix"] is None:
+                r["warmup_seen_unix"] = time.time()
+            if r["warmup_seen_unix"] is not None and time.time() - r["warmup_seen_unix"] >= self.after:
+                tmp = self.trigger.with_suffix(".tmp")
+                tmp.write_text(json.dumps(dict(pool=self.pool, steps=self.steps, dir=str(self.prof_dir))))
+                os.replace(tmp, self.trigger)
+                r["fired_unix"] = time.time()
+                log(f"profile trigger written: {self.pool}, {self.steps} steps, "
+                    f"{r['fired_unix'] - r['warmup_seen_unix']:.0f} s into the warm-up")
+                break
+        if r["fired_unix"] is None and r["skipped"] is None:
+            r["skipped"] = "the AgentX run ended first"
+
+
+def export_profiles(prof_dir: Path, deadline: float, workers: int = 4) -> dict:
+    """After the service stopped: each rank's NRT system profile (prof_dir/r<rank>) -> its executions (engine.profile.
+    export_executions, neuron-explorer) into prof_dir/r<rank>.json beside the rank's launch record, for analyze_rank-
+    style attribution offline. Never raises."""
+    roots = sorted(p for p in prof_dir.glob("r*") if p.is_dir())
+    if not roots:
+        return dict(ranks=0)
+    try:
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.profile import export_executions
+    except Exception as e:  # noqa: BLE001
+        return dict(ranks=len(roots), error=f"import: {type(e).__name__}: {e}"[:300])
+
+    def one(root: Path):
+        if deadline - time.monotonic() < 300:  # an export takes well under that; never start one past it
+            return root.name, "skipped: out of time"
+        try:
+            ex = export_executions(root)
+            j = root.with_suffix(".json")
+            d = json.loads(j.read_text()) if j.exists() else {}
+            d["executions"] = ex
+            j.write_text(json.dumps(d, default=str))
+            return root.name, len(ex)
+        except Exception as e:  # noqa: BLE001
+            return root.name, f"{type(e).__name__}: {e}"[:200]
+
+    with ThreadPoolExecutor(workers) as ex_:
+        res = dict(ex_.map(one, roots))
+    return dict(ranks=len(roots), executions=res)
+
+
+# ---------------------------------------------------------------------------------------------- service
+class Service:
+    def __init__(self, a, out: Path):
+        self.a, self.out = a, out
+        self.port = a.port or _free_port()
+        self.client = Client("127.0.0.1", self.port)
+        self.proc = None
+
+    def launch(self) -> None:
+        a = self.a
+        (self.out / "service").mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, FLASHNEXT_PD_DEBUG="1", FLASHNEXT_MTP_ACCEPT=a.accept_mode,
+                   FLASHNEXT_MTP_AL_TABLE=json.dumps(AL_TABLE), FLASHNEXT_PD_MTP_SELFTEST=a.mtp_selftest,
+                   FLASHNEXT_PD_ASYNC_HANDOFF="1" if a.async_handoff else "0")
+        if a.profile_after > 0:
+            env["FLASHNEXT_PD_PROFILE_TRIGGER"] = str(self.out / "service" / "profile_trigger.json")
+        env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        for kv in a.env:
+            k, _, v = kv.partition("=")
+            env[k] = v
+        cmd = [sys.executable, "-m", a.service_module, "--profile", a.profile, "--host", "127.0.0.1", "--port",
+               str(self.port), "--log-dir", str(self.out / "service")]
+        write(self.out / "launch.json", dict(command=cmd, env={k: env[k] for k in sorted(env) if k.startswith(
+            ("FLASHNEXT_", "NEURON_RT_VISIBLE", "QWEN_"))}, started_unix=time.time()))
+        self.log = (self.out / "service.log").open("w")
+        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
+                                     env=env, cwd=str(ROOT))
+        log(f"service launched: pid {self.proc.pid}, port {self.port}")
+
+    def wait_ready(self, timeout: float) -> float:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"service exited {self.proc.returncode} before ready; see service.log")
+            try:
+                st, h = self.client.get("/health", timeout=10)
+                if st == 200 and isinstance(h, dict) and h.get("ready") is True:
+                    return time.monotonic() - t0
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            time.sleep(2.0)
+        raise TimeoutError(f"service not ready in {timeout:.0f} s")
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self) -> dict:
+        if self.proc is None:
+            return {}
+        out = dict(returncode_before_stop=self.proc.poll())
+        if self.proc.poll() is None:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait(timeout=30)
+                out["killed"] = True
+        out["returncode"] = self.proc.returncode
+        self.log.close()
+        return out
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+# ---------------------------------------------------------------------------------------------- smoke suites
+class Smoke:
+    def __init__(self, a, svc: Service, tok: Tok, out: Path, groups: int, pools: int):
+        self.a, self.svc, self.cli, self.tok, self.out = a, svc, svc.client, tok, out
+        self.G, self.P = groups, pools
+        self.n = 0
+
+    def rid(self, tag: str) -> str:
+        self.n += 1
+        return f"pd16-{tag}-{self.n}"
+
+    def settle(self) -> dict:
+        """Wait until the router holds no request, then a fresh /state."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 120:
+            st = self.cli.state()
+            if not st.get("active_requests") and not router_stats(st).get("inflight"):
+                break
+            time.sleep(0.5)
+        time.sleep(STATE_FRESH_S)
+        return self.cli.state()
+
+    def pool_of(self, g: int) -> int:
+        return g % self.P
+
+    # -------------------------------------------------------------- S-P2 / S-P3
+    def teacher_forced(self, name: str, o: dict, g: int) -> dict:
+        want, prompt = o["want"], o["prompt"]
+        got, src, restarts, rids, i = [None] * len(want), [None] * len(want), 0, [], 0
+        while i < len(want):
+            rid = self.rid(f"tf-{name}-g{g}")
+            rids.append(rid)
+            base = i
+            res = self.cli.generate(rid, prompt + want[:i], len(want) - i,
+                                    pd=dict(pool=self.pool_of(g), chip=g, accept="real"),
+                                    stop_unless=lambda j, t, b=base: t == want[b + j])
+            toks = res["tokens"]
+            if not toks:
+                raise RuntimeError(f"{rid}: no tokens ({res['reason']})")
+            for j, t in enumerate(toks):
+                got[i + j], src[i + j] = t, ("prefill" if j == 0 else "decode")
+            i += len(toks)
+            if res["dropped"]:
+                restarts += 1
+            elif len(toks) < len(want) - base:
+                raise RuntimeError(f"{rid}: {len(toks)} tokens, finish {res['reason']}")
+        return dict(got=got, src=src, restarts=restarts, rids=rids)
+
+    def s_oracle(self) -> dict:
+        oracle, control = load_oracle(self.a.oracle_dir), load_control(self.a.control)
+        jobs = [(name, g) for g in range(self.G) for name in ORACLE_NAMES]
+        with ThreadPoolExecutor(max_workers=min(len(jobs), self.a.workers)) as ex:
+            res = dict(zip(jobs, ex.map(lambda ng: self.teacher_forced(ng[0], oracle[ng[0]], ng[1]), jobs)))
+        st = self.settle()
+        dd = debug_done(st)
+        by_group, out = {}, dict(groups={})
+        for g in range(self.G):
+            rows = []
+            for name in ORACLE_NAMES:
+                o, r = oracle[name], res[(name, g)]
+                for i, (w, m) in enumerate(zip(o["want"], o["margins"])):
+                    cg = control["rows"].get((name, i))
+                    rows.append(dict(name=name, i=i, want=w, got=r["got"][i], margin=m, src=r["src"][i],
+                                     control_got=cg[0] if cg else None, control_margin=cg[1] if cg else None))
+            by_group[g] = rows
+            placed = [dd[x] for name in ORACLE_NAMES for x in res[(name, g)]["rids"]
+                      if x in dd and dd[x].get("group_d") is not None]
+            s3, s2 = grade_oracle(rows), grade_control(rows)
+            out["groups"][g] = dict(
+                s3=s3, s2=s2, restarts=sum(res[(n, g)]["restarts"] for n in ORACLE_NAMES),
+                decode_graded=sum(x["src"] == "decode" for x in rows),
+                prefill_graded=sum(x["src"] == "prefill" for x in rows),
+                misses=[dict(name=x["name"], i=x["i"], want=x["want"], got=x["got"], oracle_margin=x["margin"],
+                             control_got=x["control_got"], control_margin=x["control_margin"], src=x["src"])
+                        for x in rows if x["got"] != x["want"]][:24],
+                placement_ok=all(p["group_d"] == g and p["pool"] == f"prefill{self.pool_of(g)}" for p in placed),
+                placed=len(placed))
+        out["cross_group"] = cross_group(by_group)
+        out["cross_group_high_control_margin"] = sum(
+            1 for x in out["cross_group"] if (x["control_margin"] or 0) >= CONTROL_LOW)
+        out["s3_passed"] = all(v["s3"]["passed"] for v in out["groups"].values())
+        out["s2_passed"] = all(v["s2"]["passed"] for v in out["groups"].values())
+        out["y1_equal_all"] = all(v["s2"]["y1_equal"] for v in out["groups"].values())
+        out["placement_ok"] = all(v["placement_ok"] for v in out["groups"].values())
+        out["control"] = control["source"]
+        return out
+
+    # -------------------------------------------------------------- passkeys
+    def s_passkey(self) -> dict:
+        control = load_control(self.a.control).get("passkey") or {}
+        ctxs = self.a.passkey_ctx
+        jobs = [(g, ctxs[0] if g < max(1, self.G // 2) else ctxs[-1]) for g in range(self.G)]
+        prompts = {c: passkey_prompt(self.tok, c) for c in set(ctxs)}
+
+        def one(job):
+            g, c = job
+            return self.cli.generate(self.rid(f"pk{c}-g{g}"), prompts[c], self.a.passkey_tokens, ignore_eos=False,
+                                     pd=dict(pool=self.pool_of(g), chip=g, accept="real"))
+
+        with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+            res = list(ex.map(one, jobs))
+        out = dict(groups={}, tokens=self.a.passkey_tokens)
+        for (g, c), r in zip(jobs, res):
+            text = self.tok.decode(r["tokens"])
+            row = dict(ctx=c, prompt=len(prompts[c]), found=PASSKEY in text, text=text[-200:], n=len(r["tokens"]),
+                       reason=r["reason"], ttft_s=round(r["ttft_s"] or 0, 2))
+            if control.get("ctx") == c and control.get("ids"):
+                ref = control["ids"]
+                k = first_divergence(r["tokens"], ref)
+                row["vs_control"] = dict(compared=min(len(ref), len(r["tokens"])), first_divergence=k,
+                                         control_margin_there=None if k is None else control["margins"][k],
+                                         ok=k is None or control["margins"][k] < CONTROL_LOW)
+            out["groups"][g] = row
+        out["passed"] = all(v["found"] for v in out["groups"].values())
+        out["vs_control_ok"] = all(v.get("vs_control", {}).get("ok", True) for v in out["groups"].values())
+        return out
+
+    # -------------------------------------------------------------- S-P4
+    def s_multiturn(self) -> dict:
+        n_out, out = self.a.turn_tokens, dict(sessions=[])
+        sessions = [(0, 1 % self.G, 2 % self.G, 0)]
+        if self.G >= 6:
+            sessions.append((4, 5, 6, 1))
+        for si, (g1, g2, g3, p1) in enumerate(sessions):
+            p2 = (p1 + 1) % self.P
+            base = self.tok.encode(f" Session {si} of the P/D smoke. ") + passkey_prompt(self.tok, self.a.turn_ctx,
+                                                                                         key=f"{7310 + si}")
+            u = [self.tok.encode(f" Turn {t}: continue, and repeat the pass key.") for t in (2, 3)]
+            rows, prompt = [], base
+            for t, (g, p) in enumerate([(g1, p1), (g1, p1), (g2, p2)]):
+                if t:
+                    prompt = prompt + rows[-1]["tokens"] + u[t - 1]
+                rid = self.rid(f"mt{si}-t{t + 1}")
+                r = self.cli.generate(rid, prompt, n_out, pd=dict(pool=p, chip=g, accept="real"))
+                rows.append(dict(rid=rid, group=g, pool=p, prompt=len(prompt), tokens=r["tokens"]))
+                self.settle()
+            rid = self.rid(f"mt{si}-single")
+            single = self.cli.generate(rid, prompt, n_out, pd=dict(pool=p1, chip=g3, accept="real"))
+            dd = debug_done(self.settle())
+            info = [dd.get(x["rid"], {}) for x in rows] + [dd.get(rid, {})]
+            k = first_divergence(rows[-1]["tokens"], single["tokens"])
+            s = dict(groups=[g1, g1, g2, g3], pools=[p1, p1, p2, p1],
+                     c_d=[i.get("c_d") for i in info], cached=[i.get("cached") for i in info],
+                     prompt=[x["prompt"] for x in rows] + [len(prompt)],
+                     turn2_retention=(info[1].get("c_d") or 0) > 0,
+                     turn2_prefill_hit=(info[1].get("cached") or 0) > 0,
+                     turn3_cold_decode=info[2].get("c_d") == 0,
+                     turn3_vs_single_equal=k is None and len(rows[-1]["tokens"]) == len(single["tokens"]),
+                     first_divergence=k)
+            out["sessions"].append(s)
+        out["mechanics_ok"] = all(s["turn2_retention"] and s["turn2_prefill_hit"] and s["turn3_cold_decode"]
+                                  for s in out["sessions"])
+        out["outputs_equal"] = all(s["turn3_vs_single_equal"] for s in out["sessions"])
+        return out
+
+    # -------------------------------------------------------------- S-P5
+    def al_prompts(self) -> list:
+        """Plan 51's natural control (bench_pd_decode.CODING: 6 thinking-on coding questions, rendered by the
+        checkpoint's chat template as the frontend does; plan 51 measured sampled AL_2 1.96-2.16), 4 per group."""
+        from merlin.serving.qwen3_8_flash_next.neuron.bench.bench_pd_decode import CODING
+
+        if self.tok.fake:
+            coding = [self.tok.encode(q) for q in CODING]
+        else:
+            from transformers import AutoTokenizer
+
+            hf = AutoTokenizer.from_pretrained(self.a.model_dir)
+            coding = []
+            for q in CODING:
+                ids = hf.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True,
+                                             tokenize=True)
+                if isinstance(ids, dict) or hasattr(ids, "keys"):
+                    ids = ids["input_ids"]
+                ids = list(ids)
+                coding.append([int(x) for x in (ids[0] if ids and isinstance(ids[0], list) else ids)])
+        return [coding[i % len(coding)] for i in range(4 * self.G)]
+
+    def s_al(self) -> dict:
+        """Two phases on the same 4-per-group prompts (sampled as AgentX): real (exact acceptance, the debug knob:
+        plan 51's natural AL, reported per group, not gating) then synthetic (no accept knob: the pool's frozen
+        acceptance, as the measure serves AgentX). The synthetic AL must be the target +- tol on every decode group and
+        in aggregate (lead, after j217): what the scorer's /state spec check needs, per chip."""
+        prompts = self.al_prompts()
+        out = {}
+        for phase in ("real", "synthetic"):
+            st0 = self.settle()
+
+            def one(i, phase=phase):
+                g = i % self.G
+                pd = dict(pool=self.pool_of(g), chip=g, sample=SAMP, seed=5700 + i + (0 if phase == "real" else 97))
+                if phase == "real":
+                    pd["accept"] = "real"
+                return self.cli.generate(self.rid(f"al-{phase}-g{g}"), prompts[i], self.a.al_tokens, pd=pd)
+
+            with ThreadPoolExecutor(max_workers=len(prompts)) as ex:
+                res = list(ex.map(one, range(len(prompts))))
+            st1 = self.settle()
+            s0, s1 = st0.get("spec") or {}, st1.get("spec") or {}
+            d = {k: (s1.get(k) or 0) - (s0.get(k) or 0) for k in ("verify_steps", "committed_tokens", "drafted_tokens")}
+            al = d["committed_tokens"] / d["verify_steps"] if d["verify_steps"] else None
+            groups = al_per_group(pool_stats(st0, "decode"), pool_stats(st1, "decode"), real=phase == "real")
+            log(f"S-P5 {phase} AL {None if al is None else round(al, 4)}; per decode group: "
+                + ", ".join(f"g{g} {v['al']}" for g, v in sorted(groups.items())))
+            out[phase] = dict(requests=len(res), tokens=sum(len(r["tokens"]) for r in res), spec_delta=d,
+                              accept_mode=s1.get("accept_mode"), al=None if al is None else round(al, 4),
+                              groups=groups)
+        lo, hi = band = tuple(self.a.al_band)
+        r = out["real"]  # S-P5a: the aggregate in plan 51's real-AL band, every group >= its lower edge
+        r.update(band=band, in_band=r["al"] is not None and lo <= r["al"] <= hi,
+                 groups_ok=len(r["groups"]) == self.G and all(v["al"] is not None and v["al"] >= lo
+                                                              for v in r["groups"].values()))
+        tgt, tol = self.a.al_target, self.a.al_tol
+        sy = out["synthetic"]  # S-P5b: the frozen AL on every group and in aggregate, from synthetic verifies
+
+        def ok(v):
+            return v is not None and abs(v / tgt - 1) <= tol
+
+        sy.update(target=tgt, tol=tol, aggregate_ok=ok(sy["al"]),
+                  groups_ok=len(sy["groups"]) == self.G and all(ok(v["al"]) for v in sy["groups"].values()),
+                  synthetic_ran=all(v["verify_steps"] > v["real_verify_steps"] for v in sy["groups"].values()))
+        p5a = r["in_band"] and r["groups_ok"]
+        p5b = (sy["accept_mode"] == "synthetic" and sy["aggregate_ok"] and sy["groups_ok"] and sy["synthetic_ran"]
+               and sy["spec_delta"]["drafted_tokens"] > 0)
+        return dict(real=r, synthetic=sy, al=sy["al"], al_real=r["al"], groups=sy["groups"],
+                    accept_mode=sy["accept_mode"], p5a_passed=p5a, p5b_passed=p5b, passed=p5a and p5b)
+
+    # -------------------------------------------------------------- S-P6
+    def s_isolation(self) -> dict:
+        n, shared = self.a.iso_n, self.a.iso_shared
+        prefix = self.tok.encode(" Shared context of the isolation probe.") + filler_prompt(self.tok, shared)
+        prefix = prefix[:shared]
+        st0 = self.settle()
+        # 2 tokens: a one-token primer would end at the prefill (early finish) and leave decode retention cold
+        primer = self.cli.generate(self.rid("iso-primer"), prefix + self.tok.encode(" Ready?"), 2,
+                                   pd=dict(accept="real"))
+        self.settle()
+        keys = [f"{31000 + 977 * k}" for k in range(n)]
+        rids = [self.rid(f"iso-{k}") for k in range(n)]
+
+        def one(k):
+            q = self.tok.encode(f" Conversation {k}: my own pass key is {keys[k]}. What is my own pass key? It is")
+            return self.cli.generate(rids[k], prefix + q, self.a.iso_tokens, ignore_eos=False, pd=dict(accept="real"))
+
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            res = list(ex.map(one, range(n)))
+        st1 = self.settle()
+        dd = debug_done(st1)
+        rows = []
+        for k, (rid, r) in enumerate(zip(rids, res)):
+            i = dd.get(rid, {})
+            text = self.tok.decode(r["tokens"])
+            rows.append(dict(cached=i.get("cached"), c_d=i.get("c_d"), c1=i.get("c1"), pool=i.get("pool"),
+                             group=i.get("group_d"), own_key=keys[k] in text,
+                             other_key=any(x in text for j, x in enumerate(keys) if j != k), text=text[-120:]))
+        reuse = sum(min(x["cached"] or 0, shared) for x in rows) / (shared * n)
+        dec_delta = [x["c1"] - x["c_d"] for x in rows if x["c1"] is not None and x["c_d"] is not None]
+        return dict(conversations=n, shared=shared, primer_tokens=len(primer["tokens"]),
+                    prefill_reuse=round(reuse, 4), reuse_ok=reuse >= 0.90,
+                    decode_c_d_hits=sum((x["c_d"] or 0) > 0 for x in rows),
+                    decode_delta_tokens=dict(max=max(dec_delta, default=None), min=min(dec_delta, default=None)),
+                    own_key=sum(x["own_key"] for x in rows), other_key=sum(x["other_key"] for x in rows),
+                    pools=sorted({x["pool"] for x in rows if x["pool"]}), rows=rows,
+                    router_delta=state_delta(router_stats(st0).get("counters", {}),
+                                             router_stats(st1).get("counters", {})),
+                    all_own_key=all(x["own_key"] for x in rows),
+                    passed=reuse >= 0.90 and not any(x["other_key"] for x in rows))  # own key: reported (lead, j217)
+
+    # -------------------------------------------------------------- S-P1
+    def s_records(self) -> dict:
+        st = self.settle()
+        r, dec = router_stats(st), pool_stats(st, "decode")
+        arena = r.get("arena") or {}
+        io = dec.get("arena_io") or {}
+        out = dict(router_inflight=r.get("inflight"), backlog=r.get("backlog"),
+                   arena_used_units=arena.get("used_units"), arena_live_extents=arena.get("live_extents"),
+                   arena_peak_units=arena.get("peak_units"),
+                   exports=(r.get("counters") or {}).get("exports"), imports=(r.get("counters") or {}).get("imports"),
+                   cancels=(r.get("counters") or {}).get("cancels"),
+                   decode_rank0_checked=io.get("checked"), decode_rank0_imports=io.get("imports"),
+                   service_alive=self.svc.alive())
+        out["passed"] = (out["service_alive"] and not out["router_inflight"] and not out["backlog"]
+                         and not out["arena_used_units"] and not out["arena_live_extents"]
+                         and (out["decode_rank0_checked"] or 0) > 0)
+        return out
+
+
+# ---------------------------------------------------------------------------------------------- AgentX phase
+def agentx_phase(a, svc: Service, sampler: Sampler, out: Path, deadline: float) -> dict:
+    sys.path.insert(0, str(EVAL))
+    import agentx_bench  # the shared evaluator's harness driver (read-only use)
+    import contract as C
+
+    m = dict(C.AGENTX_MEASUREMENT, concurrency=a.concurrency, benchmark_duration_s=a.duration)
+    d = out / "agentx_run"
+    d.mkdir(parents=True, exist_ok=True)
+    budget = deadline - time.monotonic() - a.stop_margin
+    if budget < a.duration + 600:
+        return dict(skipped=f"{budget:.0f} s left of the job, need >= {a.duration + 600} s")
+    st0 = svc.client.state()
+    sampler.client = svc.client
+    t0 = time.time()
+    trig = None
+    if a.profile_after > 0:
+        trig = ProfileTrigger(d / "client.log", out / "service" / "profile_trigger.json", a.profile_after,
+                              a.profile_steps, a.profile_pool, out / "service" / f"profile_{a.profile_pool}")
+        trig.start()
+    kw = {}
+    if a.agentx_mock:  # CPU tests: the evaluator's mock_agentx stand-in, no corpus check
+        def argv(base, mm, model, tokenizer, odir):
+            return [sys.executable, str(EVAL / "mock_agentx.py"), "profile", "--url", base, "--model", model,
+                    "--tokenizer", tokenizer, "--concurrency", str(mm["concurrency"]), "--benchmark-duration",
+                    str(mm["benchmark_duration_s"]), "--output-artifact-dir", str(odir), "--public-dataset",
+                    mm["public_dataset"], "--random-seed", str(mm["random_seed"]), "--num-dataset-entries",
+                    str(mm["num_dataset_entries"]), "--benchmark-grace-period", str(mm["benchmark_grace_period_s"]),
+                    "--mock-seconds", str(a.agentx_mock)]
+        kw = dict(argv=argv, corpus_check=lambda mm: {})
+    try:
+        metrics = agentx_bench.run(f"http://127.0.0.1:{svc.port}", m, a.model_name, a.model_dir, d, budget,
+                                   a.chips, **kw)
+        err = None
+    except Exception as e:  # noqa: BLE001 - recorded; the service-side numbers below still stand
+        metrics, err = None, f"{type(e).__name__}: {e}"
+        traceback.print_exc()
+    if trig is not None:
+        trig.stop_ev.set()
+        trig.join(timeout=30)
+    sampler.client = None
+    time.sleep(STATE_FRESH_S)
+    st1 = svc.client.state()
+    s0, s1 = st0.get("spec") or {}, st1.get("spec") or {}
+    spec = {k: (s1.get(k) or 0) - (s0.get(k) or 0) for k in ("verify_steps", "committed_tokens", "drafted_tokens")}
+    res = dict(measurement={k: m[k] for k in ("concurrency", "benchmark_duration_s", "public_dataset",
+                                              "num_dataset_entries", "random_seed")},
+               wall_s=round(time.time() - t0, 1), error=err, metrics=metrics, spec_delta=spec,
+               al=round(spec["committed_tokens"] / spec["verify_steps"], 4) if spec["verify_steps"] else None,
+               al_groups=al_per_group(pool_stats(st0, "decode"), pool_stats(st1, "decode"), real=False),
+               accept_mode=s1.get("accept_mode"), state_after=st1, state_before=st0,
+               profile_trigger=trig.result if trig is not None else None,
+               profile={n: pool_stats(st1, n).get("profile") for n in ("prefill0", "prefill1")})
+    per = ", ".join(f"g{g} {v['al']} (real verifies {v['real_verify_steps']})"
+                    for g, v in sorted(res["al_groups"].items()))
+    log(f"AgentX AL {res['al']} (accept {res['accept_mode']}); per decode group: {per}")
+    return res
+
+
+def attribution(states: list, chips: int) -> dict:
+    """Service-side rates over the AgentX window from the /state samples (independent of the harness exports)."""
+    if len(states) < 2:
+        return {}
+    a, b = states[0], states[-1]
+    dt = b["t"] - a["t"]
+    fa, fb = a.get("frontend") or {}, b.get("frontend") or {}
+    gen = (fb.get("generation_tokens") or 0) - (fa.get("generation_tokens") or 0)
+    pro = (fb.get("prompt_tokens") or 0) - (fa.get("prompt_tokens") or 0)
+    out = dict(window_s=round(dt, 1), generation_tps=round(gen / dt, 1), prompt_tps=round(pro / dt, 1),
+               total_tps_per_chip=round((gen + pro) / dt / chips, 1))
+    occ = [s["decode"]["running"] for s in states if s.get("decode", {}).get("running") is not None]
+    if occ:
+        out["decode_running_mean"] = round(sum(occ) / len(occ), 2)
+    wait = [s["decode"]["waiting"] for s in states if s.get("decode", {}).get("waiting") is not None]
+    if wait:
+        out["decode_waiting_mean"] = round(sum(wait) / len(wait), 2)
+    for name in ("prefill0", "prefill1"):
+        wa = (a.get("prefill", {}).get(name) or {}).get("step_wall_s") or {}
+        wb = (b.get("prefill", {}).get(name) or {}).get("step_wall_s") or {}
+        busy = sum(v for v in state_delta(wa, wb).values() if isinstance(v, (int, float)))
+        out[f"{name}_busy_frac"] = round(busy / dt, 3)
+    wa, wb = a.get("decode", {}).get("step_wall_s") or {}, b.get("decode", {}).get("step_wall_s") or {}
+    out["decode_wall_frac"] = {k: round(v / dt, 3) for k, v in state_delta(wa, wb).items()}
+    out["router_latency_ms_end"] = (b.get("router") or {}).get("latency_ms")
+    out["decode_latency_ms_end"] = (b.get("decode") or {}).get("latency_ms")
+    out["router_counters_delta"] = state_delta((a.get("router") or {}).get("counters") or {},
+                                               (b.get("router") or {}).get("counters") or {})
+    out["arena_end"] = (b.get("router") or {}).get("arena")
+    out["async_handoff"] = async_readout(a, b)
+    out["prefill_trace"] = prefill_trace_summary(states)
+    return out
+
+
+def prefill_trace_summary(states: list) -> dict:
+    """Per prefill pool, over the sampled step traces: steps, rows per step, step / sched / export ms, the host tier's
+    spills and restores, and the steps per context bucket (one bucket per step: its deepest window decides)."""
+    out = {}
+    for n in ("prefill0", "prefill1"):
+        tr = [e for s in states for e in ((s.get("prefill") or {}).get(n) or {}).get("step_trace") or []]
+        if not tr:
+            continue
+        ms = sorted(e["step_ms"] for e in tr)
+        by = {}
+        for e in tr:
+            d = by.setdefault(str(e.get("bucket")), dict(steps=0, rows=0, step_ms=0.0))
+            d["steps"] += 1
+            d["rows"] += e["rows"]
+            d["step_ms"] += e["step_ms"]
+        out[n] = dict(steps=len(tr), first_step=tr[0]["step"], last_step=tr[-1]["step"],
+                      rows_mean=round(sum(e["rows"] for e in tr) / len(tr), 1),
+                      step_ms_mean=round(sum(ms) / len(ms), 2), step_ms_p50=ms[len(ms) // 2],
+                      step_ms_p90=ms[min(len(ms) - 1, int(0.9 * len(ms)))],
+                      sched_ms_sum=round(sum(e["sched_ms"] for e in tr), 1),
+                      export_ms_sum=round(sum(e["export_ms"] for e in tr), 1),
+                      spill_blocks=sum(e.get("spill_blocks", 0) for e in tr),
+                      restore_tokens=sum(e.get("restore_tokens", 0) for e in tr),
+                      buckets={k: dict(steps=v["steps"], rows_mean=round(v["rows"] / v["steps"], 1),
+                                       step_ms_mean=round(v["step_ms"] / v["steps"], 2)) for k, v in sorted(by.items())})
+    return out
+
+
+def async_readout(a: dict, b: dict) -> dict | None:
+    """The H2D / D2H concurrency question of the async hand-off (FLASHNEXT_PD_ASYNC_HANDOFF), from two /state samples:
+    decode steps with this rank's own staging vs without (if the copies overlap the step, the two are alike), the
+    staged MB per round, the issue (copy + put launch) and barrier times; per prefill pool, the readback + pack inside
+    the step against the step. None when the service ran the synchronous hand-off."""
+    db = b.get("decode") or {}
+    if not db.get("async_handoff"):
+        return None
+    lat = db.get("latency_ms") or {}
+    pa, pb = (a.get("decode") or {}).get("pd") or {}, db.get("pd") or {}
+    ia, ib = (a.get("decode") or {}).get("arena_io") or {}, db.get("arena_io") or {}
+    rounds = (pb.get("async_rounds") or 0) - (pa.get("async_rounds") or 0)
+    own_rounds = (ib.get("rounds") or 0) - (ia.get("rounds") or 0)
+    p50 = lambda k: (lat.get(k) or {}).get("p50")  # noqa: E731
+    staged, unstaged = p50("decode_step_ms_staged"), p50("decode_step_ms_unstaged")
+    own_mb = ((ib.get("staged_bytes") or 0) - (ia.get("staged_bytes") or 0)) / 1e6 / own_rounds if own_rounds else None
+    out = dict(staging_bytes=db["async_handoff"].get("staging_bytes"), rounds=rounds,
+               pool_mb_per_round=round(((pb.get("async_bytes") or 0) - (pa.get("async_bytes") or 0)) / 1e6 / rounds, 1)
+               if rounds else None, leader_rounds=own_rounds, leader_mb_per_round=None if own_mb is None else
+               round(own_mb, 1), decode_step_ms_p50_staged=staged, decode_step_ms_p50_unstaged=unstaged,
+               ms_per_staged_mb=round((staged - unstaged) / own_mb, 3) if staged and unstaged and own_mb else None,
+               issue_ms=lat.get("issue_ms"), barrier_ms=lat.get("barrier_ms"), join_steps=lat.get("join_steps"))
+    for n in ("prefill0", "prefill1"):
+        ax = ((b.get("prefill") or {}).get(n) or {}).get("async_export") or {}
+        lx = ax.get("latency_ms") or {}
+        out[n] = dict(exports=ax.get("exports"), sync_exports=ax.get("sync_exports"), launch_ms=lx.get("launch_ms"),
+                      finish_ms=lx.get("finish_ms"), step_ms=lx.get("step_ms"), barrier_ms=lx.get("barrier_ms"))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- main
+SUITES = ("oracle", "passkey", "multiturn", "al", "isolation", "records")
+BRIEF = ("passed", "s2_passed", "s3_passed", "y1_equal_all", "error", "seconds", "al", "prefill_reuse",
+         "mechanics_ok", "outputs_equal")
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR") or "pd16_job_out")
+    ap.add_argument("--profile", default="AGENTX_PD16")
+    ap.add_argument("--service-module", default=SERVICE_MODULE)
+    ap.add_argument("--env", action="append", default=[], help="KEY=VALUE for the service (repeatable)")
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--accept-mode", default="synthetic", choices=("synthetic", "real"))
+    ap.add_argument("--mtp-selftest", default="report", choices=("gate", "report", "off"),
+                    help="the decode pool's MTP protocol self-test (FLASHNEXT_PD_MTP_SELFTEST): report = a failure is "
+                         "recorded (ready info, a flag) and the job goes on to the smoke, whose per-group oracle "
+                         "grading by margins judges decode (job 215 died on it at start-up)")
+    ap.add_argument("--model-dir", default=os.environ.get("QWEN_MODEL_DIR", "/model"),
+                    help="the tokenizer's directory; 'bytes' = a byte tokenizer (CPU tests)")
+    ap.add_argument("--model-name", default="Qwen/Qwen3.8-Flash-Next-FP8")
+    ap.add_argument("--oracle-dir", type=Path, default=ORACLE_DIR)
+    ap.add_argument("--control", type=Path, default=CONTROL)
+    ap.add_argument("--suites", default=",".join(SUITES))
+    ap.add_argument("--ready-timeout", type=float, default=3600.0)
+    ap.add_argument("--job-seconds", type=float, default=150 * 60, help="the job's timeout (budget for the bench)")
+    ap.add_argument("--stop-margin", type=float, default=420.0, help="seconds kept for the shutdown and outputs")
+    ap.add_argument("--workers", type=int, default=48)
+    ap.add_argument("--passkey-ctx", type=lambda s: [int(x) for x in s.split(",")], default=[65536, 131072])
+    ap.add_argument("--passkey-tokens", type=int, default=64)
+    ap.add_argument("--turn-ctx", type=int, default=6144)
+    ap.add_argument("--turn-tokens", type=int, default=48)
+    ap.add_argument("--al-tokens", type=int, default=512)
+    ap.add_argument("--al-band", type=lambda v: [float(x) for x in v.split(",")], default=list(AL_BAND),
+                    help="S-P5's band for the real AL (reported, not gating; CPU tests: the stub's 1.0)")
+    ap.add_argument("--al-target", type=float, default=AL_TABLE["2"],
+                    help="S-P5's synthetic AL target (the frozen table's k = 2), per decode group and aggregate")
+    ap.add_argument("--al-tol", type=float, default=0.02, help="S-P5's relative tolerance on the synthetic AL")
+    ap.add_argument("--iso-n", type=int, default=16)
+    ap.add_argument("--iso-shared", type=int, default=89000)
+    ap.add_argument("--iso-tokens", type=int, default=96)
+    ap.add_argument("--concurrency", type=int, default=144)
+    ap.add_argument("--duration", type=int, default=900,
+                    help="AgentX seconds (AIPerf's agentx scenario refuses < 900 without --unsafe-override: j218)")
+    ap.add_argument("--async-handoff", action="store_true",
+                    help="FLASHNEXT_PD_ASYNC_HANDOFF=1: imports in rounds inside the decode steps, exports read back "
+                         "inside the next prefill step (default: the synchronous hand-off)")
+    ap.add_argument("--chips", type=int, default=16)
+    ap.add_argument("--no-bench", action="store_true")
+    ap.add_argument("--agentx-mock", type=float, default=0.0, help="CPU tests: mock_agentx for this many seconds")
+    ap.add_argument("--sample-period", type=float, default=10.0)
+    ap.add_argument("--profile-after", type=float, default=600.0,
+                    help="NRT system profile of --profile-steps carrying steps of --profile-pool's 16 ranks this many "
+                         "seconds into AIPerf's warm-up (never in the profiling phase; 0: off)")
+    ap.add_argument("--profile-steps", type=int, default=10)
+    ap.add_argument("--profile-pool", default="prefill0")
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    a = parse_args(argv)
+    t_start = time.monotonic()
+    deadline = t_start + a.job_seconds
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    S = dict(plan=57, job="A", prediction=PREDICTION, started_unix=time.time(), args=vars(a), suites={}, kills=[],
+             flags=[])
+    sampler = Sampler(a.sample_period, out / "state_samples.jsonl")
+    sampler.start()
+    svc = Service(a, out)
+
+    def save():
+        S["memory"] = dict(sampler.mem)
+        S["elapsed_s"] = round(time.monotonic() - t_start, 1)
+        write(out / "summary.json", S)
+
+    try:
+        svc.launch()
+        sampler.sid = svc.proc.pid
+        S["ready_s"] = round(svc.wait_ready(a.ready_timeout), 1)
+        log(f"service ready in {S['ready_s']} s")
+        S["config"] = svc.client.get("/config")[1]
+        st = svc.client.state()
+        S["ready_info"] = (st.get("replicas") or [{}])[0].get("ready")
+        write(out / "state_ready.json", st)
+        S["device_mem"] = dict(ready=device_mem())
+        svc_log = (out / "service.log").read_text(errors="replace")
+        dec_cfg = next((p for p in S["config"].get("pools", []) if p.get("role") == "decode"), {})
+        S["acceptance"] = check_acceptance(svc_log, int(dec_cfg.get("world") or 0), a.accept_mode, AL_TABLE)
+        log(f"decode acceptance per core: {json.dumps(S['acceptance'])}")
+        if not S["acceptance"]["ok"]:  # refuse: the measure would score a different acceptance than configured
+            raise RuntimeError(f"decode cores disagree with FLASHNEXT_MTP_ACCEPT={a.accept_mode}: "
+                               f"{json.dumps(S['acceptance'])}")
+        probes = read_probes(svc_log)
+        if probes:  # report mode after a failed MTP self-test: the traced re-run's margins, one line per DP group
+            S["mtp_probe"] = dict(summary=probe_summary(probes), groups=probes)
+            write(out / "mtp_probe.json", S["mtp_probe"])
+            brief = {k: v for k, v in S["mtp_probe"]["summary"].items() if k != "at"}
+            log(f"MTP self-test margin probe: {json.dumps(brief)}")
+        dec = next((p for p in S["config"].get("pools", []) if p.get("role") == "decode"), {})
+        groups = int(dec.get("dp") or dec.get("world", 4) // max(1, dec.get("tp") or 4))
+        pools = sum(1 for p in S["config"].get("pools", []) if p.get("role") == "prefill")
+        tok = Tok(a.model_dir)
+        smoke = Smoke(a, svc, tok, out, groups, pools)
+        S["layout"] = dict(decode_groups=groups, prefill_pools=pools)
+        save()
+        for name in [x for x in a.suites.split(",") if x]:
+            if not svc.alive():
+                S["suites"][name] = dict(error="service not alive")
+                continue
+            t0 = time.monotonic()
+            log(f"suite {name}")
+            try:
+                S["suites"][name] = getattr(smoke, f"s_{name}")()
+            except Exception as e:  # noqa: BLE001 - one suite's failure is recorded, the others still run
+                traceback.print_exc()
+                S["suites"][name] = dict(error=f"{type(e).__name__}: {e}")
+            S["suites"][name]["seconds"] = round(time.monotonic() - t0, 1)
+            brief = {k: v for k, v in S["suites"][name].items() if k in BRIEF}
+            log(f"suite {name}: {json.dumps(brief)}")
+            save()
+        gate = bench_gate(S) if not a.no_bench else None
+        if gate:
+            S["agentx"] = dict(skipped=f"decode not settled by the smoke (stop before C144, hand back): {gate}")
+            log(f"AgentX phase SKIPPED: {gate}")
+        elif not a.no_bench and svc.alive():
+            log("AgentX phase")
+            S["agentx"] = agentx_phase(a, svc, sampler, out, deadline)
+            with sampler.lock:
+                states = list(sampler.states)
+            write(out / "state_timeline.json", states)
+            S["attribution"] = attribution(states, a.chips)
+            S.setdefault("device_mem", {})["after_agentx"] = device_mem()
+            save()
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        S["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        try:
+            if svc.alive():
+                write(out / "state_final.json", svc.client.state())
+        except Exception:  # noqa: BLE001
+            pass
+        S["service_stop"] = svc.stop()
+        sampler.stop_ev.set()
+        if a.profile_after > 0 and (out / "service" / f"profile_{a.profile_pool}").is_dir():
+            S["profile_export"] = export_profiles(out / "service" / f"profile_{a.profile_pool}",
+                                                  deadline - a.stop_margin / 2)
+            log(f"profile export: {json.dumps(S['profile_export'])[:400]}")
+        verdict(S)
+        save()
+        log("summary: " + json.dumps(dict(kills=S["kills"], flags=S["flags"], go=S.get("go"),
+                                          tput_per_chip=S.get("tput_per_chip"))))
+    return 0
+
+
+def verdict(S: dict) -> None:
+    """Kill lines and flags (the lead reads them; no number here is a measure)."""
+    kills, flags, su = S["kills"], S["flags"], S["suites"]
+    mst = (((S.get("ready_info") or {}).get("pools") or {}).get("decode") or {}).get("mtp_selftest")
+    if mst and not mst.get("ok"):
+        ps = (S.get("mtp_probe") or {}).get("summary") or {}
+        flags.append(f"decode MTP protocol self-test failed (report mode): {mst.get('error')}; traced re-run: "
+                     f"{ps.get('differences')} differences, max margin {ps.get('max_margin')}, near-ties only "
+                     f"{ps.get('near_ties_only')}")
+    if S.get("error"):
+        kills.append(f"job error: {S['error']}")
+    o = su.get("oracle") or {}
+    if o.get("error") or not o.get("s3_passed", True):
+        bad = [g for g, v in o.get("groups", {}).items() if not v["s3"]["passed"]]
+        kills.append(f"S-P3 oracle bar fails: {o.get('error') or bad}")
+    if o and not o.get("error") and not o.get("s2_passed", True):
+        flags.append("S-P2: a disagreement with the control at control margin >= 1 (see suites.oracle.groups.*.s2)")
+    if o and not o.get("error") and not o.get("y1_equal_all", True):
+        flags.append("S-P2: y1 differs from the control on some sequence / group")
+    pk = su.get("passkey") or {}
+    if pk.get("error") or not pk.get("passed", True):
+        bad = [g for g, v in pk.get("groups", {}).items() if not v["found"]]
+        kills.append(f"passkey missing: {pk.get('error') or bad}")
+    for name, key in (("multiturn", "mechanics_ok"), ("al", "passed"), ("isolation", "passed"), ("records", "passed")):
+        v = su.get(name) or {}
+        if v.get("error") or (v and not v.get(key, True)):
+            kills.append(f"{name}: {v.get('error') or key + ' false'}")
+    mt = su.get("multiturn") or {}
+    if mt and not mt.get("error") and not mt.get("outputs_equal", True):
+        flags.append("S-P4: turn 3 differs from its single-shot (see first_divergence)")
+    ax = S.get("agentx") or {}
+    m = ax.get("metrics") or {}
+    if ax:
+        tpc = m.get("tput_per_chip")
+        S["tput_per_chip"] = tpc
+        if ax.get("skipped") or ax.get("error") or not m:
+            kills.append(f"AgentX phase: {ax.get('skipped') or ax.get('error') or 'no metrics'}")
+        else:
+            if not m.get("valid"):
+                flags.append(f"AgentX run invalid: {m.get('invalid_reasons')}")
+            S["go"] = bool(tpc and tpc >= PREDICTION["go"])
+            if tpc is not None and tpc < PREDICTION["kill"]:
+                kills.append(f"tput_per_chip {tpc:.0f} < kill {PREDICTION['kill']:.0f} (attribute it)")
+            S["vs_prediction"] = None if not tpc else round(tpc / PREDICTION["tput_per_chip"], 4)
+        if ax.get("al") is not None and abs(ax["al"] - 2.06) > 0.02 * 2.06:
+            flags.append(f"AgentX synthetic AL {ax['al']} outside 2% of 2.06")
+    fe = ((ax.get("state_after") or {}).get("frontend") or {})
+    if fe.get("chat_no_limit"):
+        flags.append(f"{fe['chat_no_limit']} chat requests without a token limit (reserved max_context)")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

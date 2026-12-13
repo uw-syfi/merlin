@@ -1,5 +1,5 @@
 """The profile table: A/B unchanged, profile X's layout, grid, /config keys, EngineConfig kwargs and context limits;
-AGENTX_2CHIP's contract keys and EngineConfig; core placement from NEURON_RT_VISIBLE_CORES. The service-profile
+AGENTX_2CHIP's contract keys and EngineConfig; AGENTX_PD16_COLOC = 8 x AGENTX_2CHIP with /config pools; core placement from NEURON_RT_VISIBLE_CORES. The service-profile
 invariants (moved from reference/tests/test_ops_weightless_cpu.py, where it sat in the protected reference scope and
 pinned the profile set): every profile is checked against its own SPMD world size, so a profile with another world
 (e.g. a 2-chip, 8-rank replica) is allowed."""
@@ -191,6 +191,38 @@ def test_supervisor_places_replicas_on_the_given_cores(monkeypatch, tmp_path):
     assert (x.replicas, x.ranks, x.gloo_ports, x.comm_ports) == (2, 32, [63031, 63032], [64000, 65000])
 
 
+def test_agentx_pd16_coloc_is_eight_2chip_replicas_with_pools(monkeypatch, tmp_path):
+    """AGENTX_PD16_COLOC (the qwen-agentx-pd16 base): the AGENTX_2CHIP replica unchanged, x 8 on the whole node at C144, and
+    /config `pools` = one colocated pool per replica on its own two chips (the task's deployment contract)."""
+    from merlin.serving.qwen3_8_flash_next.service import supervisor as S
+
+    P, R = PROFILES["AGENTX_PD16_COLOC"], PROFILES["AGENTX_2CHIP"]
+    assert P.engine_kwargs() == R.engine_kwargs() and P.scheduler_knobs() == R.scheduler_knobs()
+    assert P.warmup_shapes() == R.warmup_shapes() and P.model_dir == R.model_dir
+    monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-63")
+    cfg, rcfg = P.config_json(), R.config_json()
+    assert set(CONTRACT_KEYS) <= set(cfg) and list(cfg) == list(json.loads(json.dumps(cfg)))
+    want = dict(profile="AGENTX_PD16_COLOC", chips=16, cores=64, replicas=8, bench_concurrency=144)
+    for k, v in want.items():
+        assert type(cfg[k]) is type(v) and cfg[k] == v, (k, cfg[k], v)
+    same = {k for k in rcfg if k not in want}
+    assert {k: cfg[k] for k in same} == {k: rcfg[k] for k in same} and set(cfg) == set(rcfg) | {"pools"}
+    pools = cfg["pools"]
+    assert [p["chips"] for p in pools] == [[2 * k, 2 * k + 1] for k in range(8)]
+    assert all(p["role"] == "colocated" and p["world"] == 8 and p["instances"] == 1 for p in pools)
+    assert len({p["name"] for p in pools}) == 8 and sum(4 * len(p["chips"]) for p in pools) == cfg["cores"]
+    # the supervisor places replica k on cores 8k..8k+7 (the chips its pool declares), NRT root ports 1,000 apart
+    sup = S.Supervisor(S.parse_args(["--profile", "AGENTX_PD16_COLOC", "--port", "40001", "--log-dir", str(tmp_path)]),
+                       None, None, None)
+    sup.place()
+    assert (sup.replicas, sup.ranks, sup.cores) == (8, 8, list(range(64)))
+    assert sup.comm_ports == [20000 + 1000 * k for k in range(8)]
+    assert [sorted({c // 4 for c in replica_cores(k, 8, sup.cores)}) for k in range(8)] == [p["chips"] for p in pools]
+    monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-31")
+    with pytest.raises(ValueError, match="needs 64"):
+        P.config_json()
+
+
 def profile_world(p) -> int:
     """The profile's own SPMD world size: the `world` its EngineConfig is built with (and its `world` attribute, when
     it declares one, must say the same)."""
@@ -200,12 +232,31 @@ def profile_world(p) -> int:
     return world
 
 
-@pytest.mark.parametrize("name", sorted(PROFILES))
-def test_service_profile_invariants(name):
+@pytest.mark.parametrize("name", sorted(n for n in PROFILES if not getattr(PROFILES[n], "pd", False)))
+def test_service_profile_invariants(name, monkeypatch):
+    # cores 0..: a test module may pin NEURON_RT_VISIBLE_CORES at import (test_qsa_ring_device); a whole-node
+    # profile's /config places its pools on the service's cores
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
     p = PROFILES[name]
     assert p.attn_dp * p.attn_tp == profile_world(p), name
     cfg = p.config_json()
     assert cfg["profile"] == name
+
+
+def test_pd_prefill_serves_plan_48s_accepted_kernels():
+    """PD_PREFILL_4C(_MTP) serves plan 48's accepted integration arm "I" (bench_pd_prefill ARMS["I"] at ac1e788, j213's
+    614.5 / 645.3 ms per 8192-token step at 100k) on the 2-chip set's fused HC. Job 220 served the j201-era set (routed
+    "fp8", GDN "nki", select "nki", the masked scan back, per-window k / v, the plain shared expert) for want of this
+    pin: any change here is a decision, not drift."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import DEFAULT_IMPLS, PD_PREFILL_IMPLS, EngineConfig
+
+    arm_i = dict(moe_shared="torch_own", moe_routed="fp8_ws_dq", gdn_prefill="nki_wy", qsa_select="nki_pf",
+                 qsa_prefill_attn="union_pd", qsa_front="kv_once")
+    assert PD_PREFILL_IMPLS == dict(DEFAULT_IMPLS, **arm_i, hc_mix="nki_fused")
+    for name in ("PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
+        e = EngineConfig(**PROFILES[name].engine_kwargs())
+        assert e.to_dict()["impls"] == PD_PREFILL_IMPLS, name
+        assert e.prefill_varlen == "window" and e.kv_shards == 2 and e.context_buckets[-1] == 262144
 
 
 def test_pd_decode_8c_engine_config():

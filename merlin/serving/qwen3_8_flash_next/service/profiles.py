@@ -24,12 +24,19 @@ attention TP4 x DP4 (one DP group per chip), MoE EP16 over the 16 ranks (all-gat
 sharded QSA `kv_shards` 2, 4 x 512-row varlen windows per chip (`prefill_varlen` "window": T_chip 2048, 8192 rows per
 step), layer regions, the FP8 checkpoint with the 2-chip prefill kernels (`PD_PREFILL_IMPLS`). Prefill only (no
 decode, no /config serving): neuron/bench/bench_pd_prefill.py drives it.
+AGENTX_PD16_COLOC (`AgentXNodeProfile`, the qwen-agentx-pd16 task's base): AGENTX_2CHIP's replica, unchanged, eight
+times on the whole node (16 chips, cores 0-63) behind one frontend (sticky X-Correlation-ID, then prefix hint, then
+least-loaded), concurrency 144, and /config `pools` (the task's deployment contract): one `colocated` pool per replica.
+AGENTX_PD16 (`AgentXPD16Profile`, plan 57): the disaggregated deployment of the qwen-agentx-pd16 task: pools prefill0
+(chips 0-3) and prefill1 (chips 4-7) of PD_PREFILL_4C_MTP and decode (chips 8-15) of PD_DECODE_8C, one service: three
+gloo / NRT worlds, a torch-free router in the supervisor and host-staged hand-off arenas (service/pd_runtime.py).
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
 cores 0.. when unset), `service_cores`.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import socket
 from dataclasses import dataclass, field, replace
@@ -370,6 +377,177 @@ class PDDecodeProfile(AgentXFP8Profile):
         return dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS), load_mtp=True, kv_sink=True)
 
 
+@dataclass(frozen=True)
+class AgentXNodeProfile(AgentXFP8Profile):
+    """A whole-node deployment of `replicas` identical AgentXFP8Profile replicas (`world` ranks = world / 4 chips each,
+    filling `chips` chips) behind one frontend: the qwen-agentx-pd16 task's base. The engine, scheduler and warm-up
+    grid are the replica's own; /config adds the deployment's `pools` (.vibesys/tasks/qwen-agentx-pd16/OBJECTIVE.md,
+    "Deployment contract"): one `colocated` pool per replica, on the chips of the cores the supervisor gives it
+    (service_cores: replica k on the k-th run of `world` cores)."""
+
+    def pools(self, env=None) -> list[dict]:
+        cores = service_cores(self.replicas * self.world, env)
+        out = []
+        for k in range(self.replicas):
+            chips = sorted({c // CORES_PER_CHIP for c in replica_cores(k, self.world, cores)})
+            out.append(dict(name=f"replica{k}", role="colocated", chips=chips, world=self.world, instances=1,
+                            tp=self.attn_tp, dp=self.attn_dp, ep=self.moe_ep, max_num_seqs=self.max_num_seqs,
+                            kv_tokens_per_group=self.kv_tokens_per_group, host_kv_bytes=self.host_kv_bytes,
+                            draft_tokens=self.draft_tokens))
+        return out
+
+    def config_json(self) -> dict:
+        return dict(super().config_json(), pools=self.pools())
+
+
+def node_of(replica: AgentXFP8Profile, name: str, replicas: int, bench_concurrency: int) -> AgentXNodeProfile:
+    """`replicas` copies of the replica profile `replica` as one whole-node deployment profile (every other field,
+    hence the engine, the scheduler knobs and the warm-up grid, is the replica's)."""
+    kw = {f.name: getattr(replica, f.name) for f in dataclasses.fields(replica)}
+    kw.update(name=name, replicas=replicas, chips=replicas * replica.chips, bench_concurrency=bench_concurrency)
+    return AgentXNodeProfile(**kw)
+
+
+
+@dataclass(frozen=True)
+class PoolSpec:
+    """One pool of a disaggregated deployment: its name, role ("prefill" | "decode"), the PROFILES entry of its
+    engine (or an engine profile object: the test harness's), its chips (consecutive, in pool order from the service's first core) and the fields its engine profile
+    overrides (dataclasses.replace)."""
+    name: str
+    role: str
+    base: str
+    chips: int
+    overrides: tuple = ()
+
+
+@dataclass(frozen=True)
+class AgentXPD16Profile:
+    """The qwen-agentx-pd16 P/D deployment (plan 57): prefill pools hand each request's KV / state / first token to the
+    decode pool through host arenas (service/pd_runtime.py, pd_arena.py). Not an engine profile: every pool runs its
+    own engine profile (`pool_profiles`: the base entry + overrides, resolved when the service starts, so a missing
+    base fails the launch, not the import). /config: the shared contract keys with the deployment's values (chips 16,
+    cores 64, max_context 262144, MTP k 2 at the frozen AL 2.06) and `pools` (the task's pool audit).
+
+    Pool overrides: the prefill pools' host KV tier 16 GiB per rank (32 x 17.2 GB = 550 GB; the session's home between
+    turns). The decode pool is PD_DECODE_8C as it is (context buckets up to the contract's 262,144; its per-chip pool
+    holds 1.18 M tokens = B8 x 131k, so at most 4 requests per chip at full 262k depth: pd_decode_sched admits by
+    reserved KV blocks, not by slots). Hand-off arenas: one per TP rank t of `arena_bytes` (sparse memfds of the
+    supervisor; pages committed on first write)."""
+    agentx: ClassVar[bool] = True
+    pd: ClassVar[bool] = True
+    model: ClassVar[str] = FP8_MODEL
+
+    name: str
+    pool_specs: tuple
+    bench_concurrency: int = 144
+    draft_tokens: int = 2
+    mtp_al: float = 2.06
+    arena_bytes: int = 48 << 30
+    first_token: str = "decode"   # y1 streams at decode admission ("prefill": at prefill end; an A/B knob)
+    replicas: int = 1
+
+    # ------------------------------------------------------------------------------------------ pools
+    def pool_profiles(self) -> list:
+        """[(PoolSpec, engine profile)] in pool order; raises KeyError naming a missing base profile."""
+        out = []
+        for ps in self.pool_specs:
+            if isinstance(ps.base, str) and ps.base not in PROFILES:
+                raise KeyError(f"{self.name}: pool {ps.name} needs engine profile {ps.base}, absent from this "
+                               f"checkout (PROFILES: {sorted(PROFILES)})")
+            base = PROFILES[ps.base] if isinstance(ps.base, str) else ps.base
+            prof = replace(base, name=f"{base.name}@{self.name}.{ps.name}", **dict(ps.overrides))
+            assert prof.world == CORES_PER_CHIP * ps.chips, (ps, prof.world)
+            out.append((ps, prof))
+        return out
+
+    def pool_profile(self, role: str):
+        """The engine profile of the first pool of `role`."""
+        return next(p for ps, p in self.pool_profiles() if ps.role == role)
+
+    @property
+    def chips(self) -> int:
+        return sum(ps.chips for ps in self.pool_specs)
+
+    @property
+    def world(self) -> int:
+        return CORES_PER_CHIP * self.chips
+
+    def groups(self, env=None) -> list[dict]:
+        """The engine groups the supervisor spawns: per pool its name, role, engine profile, world and cores (pool k on
+        the next run of its world's cores of the service's cores, `service_cores`)."""
+        cores = service_cores(self.world, env)
+        out, at = [], 0
+        for ps, prof in self.pool_profiles():
+            mine = tuple(cores[at:at + prof.world])
+            at += prof.world
+            out.append(dict(name=ps.name, role=ps.role, profile=prof, world=prof.world, cores=mine,
+                            chips=sorted({c // CORES_PER_CHIP for c in mine})))
+        return out
+
+    def pools(self, env=None) -> list[dict]:
+        """/config `pools` (the qwen-agentx-pd16 pool audit): one instance per pool."""
+        out = []
+        for g in self.groups(env):
+            p = g["profile"]
+            out.append(dict(name=g["name"], role=g["role"], chips=g["chips"], world=g["world"], instances=1,
+                            engine=p.name, tp=p.attn_tp, dp=p.attn_dp, ep=p.moe_ep, kv_shards=p.kv_shards,
+                            max_num_seqs=p.max_num_seqs, kv_tokens_per_group=p.kv_tokens_per_group,
+                            host_kv_bytes=p.host_kv_bytes, draft_tokens=p.draft_tokens, sample_k=p.sample_k,
+                            prefill_buckets=list(p.prefill_buckets), decode_buckets=list(p.decode_buckets),
+                            context_buckets=list(p.context_buckets)))
+        return out
+
+    # ------------------------------------------------------------------------------------------ serving surface
+    @property
+    def warmup_stall_s(self) -> float:
+        return max(p.warmup_stall_s for _, p in self.pool_profiles())
+
+    @property
+    def model_dir(self) -> str:
+        return FP8_MODEL_DIR
+
+    @property
+    def max_context(self) -> int:
+        """The longest request every pool can hold (prefill: prompt; decode: prompt + output + MTP rows)."""
+        return min(p.max_context for _, p in self.pool_profiles())
+
+    @property
+    def sample_k(self) -> int:
+        """Exact sampling holds for top_k <= the smallest pool head's sample_k (the prefill samples y1, decode the
+        rest)."""
+        return min(p.sample_k for _, p in self.pool_profiles())
+
+    @property
+    def kv_shards(self) -> int:
+        return self.pool_profile("decode").kv_shards
+
+    @property
+    def kv_tokens_per_group(self) -> int:
+        return self.pool_profile("decode").kv_tokens_per_group
+
+    def context_error(self, prompt_len: int, max_new: int) -> str | None:
+        need = prompt_len + max_new + self.draft_tokens + 1
+        if need > self.max_context:
+            return (f"prompt tokens ({prompt_len}) + max_new_tokens ({max_new}) + {self.draft_tokens + 1} "
+                    f"= {need} exceeds the {self.max_context}-token context")
+        return None
+
+    def config_json(self) -> dict:
+        pre, dec = self.pool_profile("prefill"), self.pool_profile("decode")
+        return dict(
+            profile=self.name, model=self.model, layers=LAYERS, weight_dtype="fp8-checkpoint", activation_dtype="bf16",
+            kv_dtype="bf16", gdn_state_dtype="fp32", ple_table="host", chips=self.chips, cores=self.world,
+            replicas=self.replicas, max_context=self.max_context, bench_concurrency=self.bench_concurrency,
+            prefix_cache=True, block_size=BLOCK_SIZE, tp=dec.attn_tp, dp=dec.attn_dp, ep=dec.moe_ep,
+            kv_shards=dec.kv_shards, prefill_buckets=list(pre.prefill_buckets),
+            decode_buckets=list(dec.decode_buckets), context_buckets=list(dec.context_buckets),
+            max_num_seqs=dec.max_num_seqs, kv_tokens_per_group=dec.kv_tokens_per_group,
+            sample_top_k_max=self.sample_k, draft_tokens=self.draft_tokens, mtp_draft_tokens=self.draft_tokens,
+            mtp_al=self.mtp_al, disaggregated=True, first_token=self.first_token, arena_bytes=self.arena_bytes,
+            pools=self.pools())
+
+
 PROFILES = {
     "A": Profile("A", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(128, 256, 512), draft_tokens=1),
     "B": Profile("B", attn_dp=4, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(128, 256, 512, 1024),
@@ -405,6 +583,17 @@ PROFILES = {
 # The same engine for the P/D runtime (plan 57): y1 sampled on device, the MTP layer's KV and d1 in the hand-off.
 PROFILES["PD_PREFILL_4C_MTP"] = replace(PROFILES["PD_PREFILL_4C"], name="PD_PREFILL_4C_MTP", sample_k=64,
                                         mtp_export=True)
+# The qwen-agentx-pd16 base: the AGENTX_2CHIP replica x 8 on the whole node behind one frontend at C144 (18 sessions
+# per replica against max_num_seqs 16: the rest queue at their replica).
+PROFILES["AGENTX_PD16_COLOC"] = node_of(PROFILES["AGENTX_2CHIP"], "AGENTX_PD16_COLOC", replicas=8,
+                                        bench_concurrency=144)
+# The disaggregated deployment (plan 57; AgentXPD16Profile): 2 x 4-chip prefill + 8-chip decode at C144.
+PROFILES["AGENTX_PD16"] = AgentXPD16Profile(
+    "AGENTX_PD16",
+    pool_specs=(PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP", 4, (("host_kv_bytes", 16 << 30),)),
+                PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP", 4, (("host_kv_bytes", 16 << 30),)),
+                PoolSpec("decode", "decode", "PD_DECODE_8C", 8)),
+    bench_concurrency=144)
 
 
 def parse_cores(value: str) -> list[int]:

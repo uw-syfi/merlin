@@ -190,6 +190,9 @@ class AgentXScheduler:
                              prefill_steps=0, decode_only_steps=0, prefill_carrying_steps=0, prefill_tokens=0)
         # host wall seconds per step kind (StepInfo timestamps; local measurements, never read by a decision)
         self.wall = dict(decode_only=0.0, prefill_carrying=0.0, sched=0.0)
+        # host time of the snapshots after prefill chunks (_snapshot): the duplicate check, the eviction of a victim
+        # (its host-tier spill included), the engine's snapshot copy and the trie insert
+        self.chunk_wall = dict(find=0.0, evict=0.0, snapshot=0.0, insert=0.0)
 
     def _slot_freer(self, g):
         eng = self.eng
@@ -548,9 +551,13 @@ class AgentXScheduler:
         at depth t (duplicate) or when no state storage is free or can be freed without evicting an entry a queued
         request would restore."""
         g, near = s.group, t != s.snap_S
-        tr, eng, c = self.tries[g], self.eng, self.counters
+        tr, eng, c, cw = self.tries[g], self.eng, self.counters, self.chunk_wall
         al = eng.alloc(g)
-        if tr.find(s.prompt, t) is not None:
+        t0 = time.perf_counter()
+        dup = tr.find(s.prompt, t) is not None
+        t1 = time.perf_counter()
+        cw["find"] += t1 - t0
+        if dup:
             c["snapshots_skipped"] += 1
             c["snapshots_skipped_duplicate"] += 1
             c["snapshots_near_skipped"] += near
@@ -569,9 +576,14 @@ class AgentXScheduler:
             bank = victim.slot >= self.n_slots
             tr.evict(victim, protect=self._host_targets(g))
             c["evictions_for_snapshot"] += 1
+        t2 = time.perf_counter()
+        cw["evict"] += t2 - t1
         slot = eng.snapshot(s.req, bank=bank)
+        t3 = time.perf_counter()
+        cw["snapshot"] += t3 - t2
         e = tr.insert(s.req.blocks, s.prompt, t, slot, s.prompt[t - NGRAM_CTX:t], self.step_no, near=near,
                       turn=s.turn, host_path=s.host_path)
+        cw["insert"] += time.perf_counter() - t3
         assert e is not None, "snapshot insert failed after the duplicate check"
         c["snapshots"] += 1
         c["snapshots_near"] += near

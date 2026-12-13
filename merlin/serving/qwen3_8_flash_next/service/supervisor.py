@@ -2,10 +2,20 @@
 the model's tokenizer through transformers in background threads, which may import CPU torch).
 
 Lifecycle: parse args -> own SIGTERM/SIGINT -> become child subreaper -> bind the HTTP socket -> spawn the profile's
-replicas x world rank processes on the given cores -> serve HTTP on one asyncio loop while monitoring every rank (a
-startup that makes no progress for the profile's stall limit fails) -> on SIGTERM (or a fatal rank death):
-stop listening, join every rank (SIGKILL after a grace period), stop multiprocessing's resource tracker, kill and
-reap every remaining descendant, write logs, os._exit(code). The exit codes are documented in lifecycle.py/README.
+engine groups (`Group`: replicas x world rank processes, or a P/D deployment's pools) on the given cores -> serve
+HTTP on one asyncio loop while monitoring every rank (a startup that makes no progress for the profile's stall limit
+fails; in a P/D deployment a pool whose leader stops reporting while it holds work fails too) -> on SIGTERM (or a
+fatal rank death): stop listening, join every rank (SIGKILL after a grace period), stop multiprocessing's resource
+tracker, kill and reap every remaining descendant, write logs, os._exit(code). The exit codes are documented in
+lifecycle.py/README.
+
+Groups: an engine group is `world` rank processes with their own gloo world (port: OS-chosen, or --gloo-port-base +
+k) and NRT collective world (NEURON_RT_ROOT_COMM_ID port from the group's first core, or --comm-port-base + 1000 k),
+a leader (rank 0) with an inbox and an outbox, and its own engine profile. A replicated profile's groups are its
+replicas (role "colocated", the profile's engine). A P/D profile (`profiles.AgentXPD16Profile`, plan 57) has one
+group per pool (prefill0, prefill1, decode), each with its own engine profile; the supervisor then also owns the
+hand-off arenas (pd_arena.create: one memfd per TP rank, mapped here, counted in the service's PSS) and runs the
+router (pd_runtime.PDRouter) on its event loop between the frontend and the pools' leaders.
 """
 
 from __future__ import annotations
@@ -22,7 +32,10 @@ import socket
 import sys
 import threading
 import time
+import traceback
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import lifecycle, procutil
 from .frontend import STREAM_LIMIT, Frontend
@@ -102,6 +115,24 @@ def check_engine_report(profile, info: dict) -> list[str]:
     return problems
 
 
+@dataclass
+class Group:
+    """One engine group: `world` ranks on `cores`, its own gloo / NRT worlds, its leader's inbox / outbox."""
+    index: int
+    name: str
+    role: str               # "colocated" | "prefill" | "decode"
+    profile: Any            # the group's engine profile
+    world: int
+    cores: tuple
+    gloo_port: int
+    comm_port: int
+    first: int              # index of its rank 0 in the shared phase / beat arrays
+
+    @property
+    def chips(self) -> list[int]:
+        return sorted({c // 4 for c in self.cores})
+
+
 def write_json(path: Path, value) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(value, indent=2, default=str) + "\n")
@@ -109,16 +140,21 @@ def write_json(path: Path, value) -> None:
 
 
 class Supervisor:
-    def __init__(self, args, rank_target, ranks: int | None, options: dict | None):
+    def __init__(self, args, rank_target, ranks: int | None, options: dict | None, profile=None):
+        """profile: the serving profile object (default PROFILES[args.profile]; the test harness passes its own)."""
         self.args = args
-        self.profile = PROFILES[args.profile]
-        self.replicas = self.profile.replicas
+        self.profile = profile if profile is not None else PROFILES[args.profile]
+        self.pd = bool(getattr(self.profile, "pd", False))
+        self.replicas = len(self.profile.pool_specs) if self.pd else self.profile.replicas  # engine groups
         self.rank_target = rank_target
-        self.ranks = ranks or self.profile.world
-        self.cores: list[int] = []  # the service's logical cores (service_cores), replica k on [ranks k, ranks (k+1))
+        self.ranks = ranks or self.profile.world  # ranks per replica (replicated profiles)
+        self.groups: list[Group] = []
+        self.cores: list[int] = []  # the service's logical cores (service_cores), group k on its own run of them
         self.gloo_ports: list[int] = []
         self.comm_ports: list[int] = []
         self.options = options
+        self.arenas = []  # P/D: the hand-off arenas (pd_arena.Arena), owned by this process
+        self.router = None  # P/D: pd_runtime.PDRouter
         self.t0 = time.time()
         self.log_dir = Path(args.log_dir).resolve() / "service"  # absolute: ranks run in their own temp dirs
         self.stop_signal: int | None = None
@@ -169,32 +205,59 @@ class Supervisor:
 
     # ------------------------------------------------------------------------------------------ startup
     def place(self) -> None:
-        """Cores and ports of every replica (raises ValueError when the given cores are too few)."""
+        """Cores and ports of every group (raises ValueError when the given cores are too few)."""
         a = self.args
-        self.cores = service_cores(self.replicas * self.ranks)
-        firsts = [replica_cores(k, self.ranks, self.cores)[0] for k in range(self.replicas)]
+        if self.pd:
+            specs = [(g["name"], g["role"], g["profile"], g["world"], tuple(g["cores"])) for g in self.profile.groups()]
+            self.cores = [c for *_, cores in specs for c in cores]
+        else:
+            self.cores = service_cores(self.replicas * self.ranks)
+            specs = [(f"replica{k}", "colocated", self.profile, self.ranks,
+                      tuple(replica_cores(k, self.ranks, self.cores))) for k in range(self.replicas)]
         self.gloo_ports = [a.gloo_port_base + k if a.gloo_port_base is not None else free_port()
-                           for k in range(self.replicas)]
+                           for k in range(len(specs))]
         self.comm_ports = [a.comm_port_base + COMM_PORT_STRIDE * k if a.comm_port_base is not None
-                           else comm_port(c) for k, c in enumerate(firsts)]
+                           else comm_port(sp[4][0]) for k, sp in enumerate(specs)]
+        self.groups, first = [], 0
+        for k, (name, role, prof, world, cores) in enumerate(specs):
+            self.groups.append(Group(k, name, role, prof, world, cores, self.gloo_ports[k], self.comm_ports[k], first))
+            first += world
+
+    def make_arenas(self) -> None:
+        """P/D: the hand-off arenas, one per TP rank of the pools (every pool has the same attention TP)."""
+        from . import pd_arena
+
+        tps = {g.profile.attn_tp for g in self.groups}
+        if len(tps) != 1:
+            raise ValueError(f"P/D pools must share one attention TP (the arena of TP rank t), got {sorted(tps)}")
+        nbytes = self.profile.arena_bytes // pd_arena.UNIT * pd_arena.UNIT
+        self.arenas = pd_arena.create(tps.pop(), nbytes)
 
     def spawn(self) -> None:
         ctx = mp.get_context("spawn")
-        self.phases = ctx.RawArray("i", self.replicas * self.ranks)
-        self.beats = ctx.RawArray("d", [time.time()] * (self.replicas * self.ranks))
-        for k in range(self.replicas):
+        n = sum(g.world for g in self.groups)
+        self.phases = ctx.RawArray("i", n)
+        self.beats = ctx.RawArray("d", [time.time()] * n)
+        for _ in self.groups:
             self.inboxes.append(ctx.Queue())
             self.outboxes.append(ctx.Queue())
-        for k in range(self.replicas):
-            cores = tuple(replica_cores(k, self.ranks, self.cores))
-            for r in range(self.ranks):
-                spec = RankSpec(replica=k, rank=r, index=k * self.ranks + r, ranks=self.ranks, cores=cores,
-                                gloo_port=self.gloo_ports[k], comm_port=self.comm_ports[k],
-                                profile=self.profile.name, log_dir=str(self.log_dir), timeline=self.args.timeline,
+        handles = None
+        if self.arenas:
+            from . import pd_arena
+
+            handles = tuple(pd_arena.handles(self.arenas))
+        for g in self.groups:
+            k = g.index
+            for r in range(g.world):
+                spec = RankSpec(replica=k, rank=r, index=g.first + r, ranks=g.world, cores=g.cores,
+                                gloo_port=g.gloo_port, comm_port=g.comm_port,
+                                profile=g.profile.name, log_dir=str(self.log_dir), timeline=self.args.timeline,
                                 supervisor_pid=os.getpid(), phases=self.phases, beats=self.beats,
                                 inbox=self.inboxes[k] if r == 0 else None,
-                                outbox=self.outboxes[k] if r == 0 else None, options=self.options)
-                p = ctx.Process(target=self.rank_target, args=(spec,), name=f"flashnext-k{k}-r{r}")
+                                outbox=self.outboxes[k] if r == 0 else None, options=self.options,
+                                role=g.role, pool=g.name, profile_obj=g.profile if self.pd else None,
+                                arenas=handles)
+                p = ctx.Process(target=self.rank_target, args=(spec,), name=f"flashnext-{g.name}-r{r}")
                 p.start()
                 self.procs.append((spec, p))
                 if self.stop_signal is not None:
@@ -204,12 +267,19 @@ class Supervisor:
         env = {k: v for k, v in sorted(os.environ.items()) if k.startswith(ENV_PREFIXES)}
         return dict(
             service="merlin.serving.qwen3_8_flash_next.service", profile=self.profile.name, config=self.profile.config_json(),
-            engine_kwargs=self.profile.engine_kwargs(), scheduler=self.profile.scheduler_knobs(),
-            ranks_per_replica=self.ranks, rank_target=f"{self.rank_target.__module__}.{self.rank_target.__name__}",
-            replicas=[dict(replica=k, cores=list(replica_cores(k, self.ranks, self.cores)),
-                           gloo_port=self.gloo_ports[k], root_comm_id=f"127.0.0.1:{self.comm_ports[k]}",
-                           rank_pids=[p.pid for spec, p in self.procs if spec.replica == k],
-                           engine=self.ready[k]) for k in range(self.replicas)],
+            engine_kwargs=None if self.pd else self.profile.engine_kwargs(),
+            scheduler=None if self.pd else self.profile.scheduler_knobs(),
+            ranks_per_replica=None if self.pd else self.ranks,
+            rank_target=f"{self.rank_target.__module__}.{self.rank_target.__name__}",
+            replicas=[dict(replica=g.index, name=g.name, role=g.role, engine_profile=g.profile.name,
+                           engine_kwargs=g.profile.engine_kwargs() if self.pd else None,
+                           scheduler=g.profile.scheduler_knobs() if self.pd else None, world=g.world,
+                           cores=list(g.cores), chips=g.chips, gloo_port=g.gloo_port,
+                           root_comm_id=f"127.0.0.1:{g.comm_port}",
+                           rank_pids=[p.pid for spec, p in self.procs if spec.replica == g.index],
+                           engine=self.ready[g.index]) for g in self.groups],
+            arenas=[dict(index=a.index, bytes=a.nbytes, fd=a.fd) for a in self.arenas],
+            router=self.router.stats() if self.router is not None else None,
             supervisor_pid=os.getpid(), pgid=os.getpgrp(), host=self.args.host, port=self.args.port,
             argv=sys.argv, cwd=os.getcwd(), python=sys.executable, python_version=sys.version,
             python_flags=dict(isolated=sys.flags.isolated, ignore_environment=sys.flags.ignore_environment,
@@ -235,12 +305,21 @@ class Supervisor:
             return self.exit_code
         try:
             self.place()
-        except ValueError as e:
+        except (ValueError, KeyError) as e:
             self.fail(lifecycle.EXIT_CONFIG, str(e))
             return self.exit_code
+        if self.pd:
+            try:
+                self.make_arenas()
+            except (OSError, ValueError) as e:
+                self.fail(lifecycle.EXIT_CONFIG, f"hand-off arenas: {type(e).__name__}: {e}")
+                return self.exit_code
         self.log(f"profile {self.profile.name}: listening on {self.args.host}:{self.args.port}; spawning "
-                 f"{self.replicas} x {self.ranks} ranks on cores {self.cores[0]}-{self.cores[-1]} (gloo ports "
-                 f"{self.gloo_ports}, NRT root comm ports {self.comm_ports})")
+                 + ", ".join(f"{g.name} ({g.role}) {g.world} ranks on cores {g.cores[0]}-{g.cores[-1]}"
+                             for g in self.groups)
+                 + f" (gloo ports {self.gloo_ports}, NRT root comm ports {self.comm_ports})"
+                 + (f"; {len(self.arenas)} hand-off arenas of {self.arenas[0].nbytes / 1e9:.1f} GB"
+                    if self.arenas else ""))
         try:
             self.spawn()
         except Exception as e:  # noqa: BLE001
@@ -268,7 +347,16 @@ class Supervisor:
         if self.stop_signal is not None:
             self._on_stop_signal(self.stop_signal)
             return self.exit_code
-        self.frontend = Frontend(self.profile, self.inboxes, self.log_dir, log=self.log)
+        if self.pd:
+            from .pd_runtime import PDRouter
+
+            self.router = PDRouter(self.profile, self.groups, self.arenas, self.inboxes, log=self.log,
+                                   fail=lambda msg, **kw: self.fail(lifecycle.EXIT_INTERNAL, msg, **kw),
+                                   options=self.options)
+            self.frontend = Frontend(self.profile, [self.router.inbox], self.log_dir, log=self.log)
+            self.router.attach(self.frontend, loop)
+        else:
+            self.frontend = Frontend(self.profile, self.inboxes, self.log_dir, log=self.log)
         self.frontend.start()  # AgentX: the tokenizers load while the ranks warm up
         try:
             server = await asyncio.start_server(self.frontend.handle, sock=self.sock, limit=STREAM_LIMIT,
@@ -280,6 +368,8 @@ class Supervisor:
             threading.Thread(target=self._read_outbox, args=(k,), name=f"outbox-{k}", daemon=True).start()
         threading.Thread(target=self._watch_ranks, name="rank-watcher", daemon=True).start()
         loop.create_task(self._watch_startup())
+        if self.router is not None:
+            loop.create_task(self.router.watch(self.stop_event))
         await self.stop_event.wait()
         server.close()
         return self.exit_code if self.exit_code is not None else lifecycle.EXIT_OK
@@ -300,21 +390,38 @@ class Supervisor:
         kind, items, t = msg
         if kind == "ready":
             self._on_ready(k, items)
+        elif self.router is not None:
+            try:
+                self.router.on_leader(k, kind, items, t)
+            except Exception as e:  # noqa: BLE001 - a router fault would strand every request in flight
+                self.log(traceback.format_exc())
+                self.fail(lifecycle.EXIT_INTERNAL, f"router failed on {kind!r} from {self.groups[k].name}: "
+                          f"{type(e).__name__}: {e}", replica=k)
         else:
             self.frontend.on_leader(k, kind, items, t)
 
     def _on_ready(self, k: int, info: dict) -> None:
-        problems = check_engine_report(self.profile, info)
+        g = self.groups[k]
+        problems = check_engine_report(g.profile, info)
         if problems:
-            self.fail(lifecycle.EXIT_CONFIG, f"replica {k} engine differs from profile {self.profile.name}: "
+            self.fail(lifecycle.EXIT_CONFIG, f"{g.name} engine differs from profile {g.profile.name}: "
                       + "; ".join(problems), replica=k)
             return
         self.ready[k] = info
-        self.frontend.set_ready_info(k, info)
-        self.log(f"replica {k} ready: {info.get('n_groups')} DP groups, warm-up {info.get('warmup_s', 0):.0f}s, "
-                 f"{len(info.get('shapes') or [])} shapes, leader pid {info.get('pid')}")
+        if self.router is not None:
+            try:
+                self.router.on_ready(k, info)
+            except Exception as e:  # noqa: BLE001 - a pool whose report the router cannot use
+                self.fail(lifecycle.EXIT_CONFIG, f"{g.name} ready report: {type(e).__name__}: {e}", replica=k)
+                return
+        else:
+            self.frontend.set_ready_info(k, info)
+        self.log(f"{g.name} ({g.role}) ready: {info.get('n_groups')} DP groups, warm-up "
+                 f"{info.get('warmup_s', 0):.0f}s, {len(info.get('shapes') or [])} shapes, leader pid {info.get('pid')}")
         if all(r is not None for r in self.ready):
             self.t_ready = time.time()
+            if self.router is not None:
+                self.router.start_serving()
             self.frontend.ready = True
             self.log(f"service ready after {self.t_ready - self.t0:.0f}s (all {self.replicas} replica(s) loaded and "
                      "warmed)")
@@ -337,7 +444,7 @@ class Supervisor:
                 idle, spec = max(stalled, key=lambda x: x[0])
                 phase = lifecycle.PHASE_NAMES.get(self.phases[spec.index], "?")
                 self.fail(lifecycle.exit_code_for_phase(self.phases[spec.index]),
-                          f"startup stalled: rank {spec.rank} of replica {spec.replica} (core "
+                          f"startup stalled: rank {spec.rank} of {self.groups[spec.replica].name} (core "
                           f"{spec.cores[spec.rank]}) made no progress for {idle:.0f}s in phase {phase} (limit "
                           f"{limit:.0f}s; its last lines are in the service log); {len(stalled)} rank(s) stalled",
                           stalled=[dict(replica=s.replica, rank=s.rank, idle_s=round(i),
@@ -439,14 +546,20 @@ class Supervisor:
         os._exit(code)
 
 
-def main(argv=None, *, rank_target=None, ranks_per_replica: int | None = None, target_options: dict | None = None):
+def main(argv=None, *, rank_target=None, ranks_per_replica: int | None = None, target_options: dict | None = None,
+         profile=None):
     """Run the service until SIGTERM/SIGINT or a fatal error; never returns (os._exit with the exit code).
-    `rank_target`/`ranks_per_replica`/`target_options` are for programmatic callers (the test harness); the
-    command line always runs the production rank target with the profile's ranks per replica."""
+    `rank_target`/`ranks_per_replica`/`target_options`/`profile` are for programmatic callers (the test harness);
+    the command line always runs the production rank target (pd_rank.rank_entry for a P/D profile) with the
+    profile's ranks per replica."""
     args = parse_args(argv)
+    prof = profile if profile is not None else PROFILES[args.profile]
     if rank_target is None:
-        from .rank import rank_entry as rank_target
-    sup = Supervisor(args, rank_target, ranks_per_replica, target_options)
+        if getattr(prof, "pd", False):
+            from .pd_rank import rank_entry as rank_target
+        else:
+            from .rank import rank_entry as rank_target
+    sup = Supervisor(args, rank_target, ranks_per_replica, target_options, profile=profile)
     try:
         code = sup.run()
     except BaseException as e:  # noqa: BLE001

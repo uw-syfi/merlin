@@ -90,9 +90,8 @@ def test_window_step_nki_wy_needs_full_continued_windows():
     import pytest
 
     for wy in (False, True):
-        e, _ = _shell(own=1)
-        if wy:
-            e.ecfg = dataclasses.replace(e.ecfg, impls=dict(e.ecfg.impls, gdn_prefill="nki_wy"))
+        e, _ = _shell(own=1)  # PD_PREFILL_4C serves nki_wy (plan 48's arm I): the other case sets "nki"
+        e.ecfg = dataclasses.replace(e.ecfg, impls=dict(e.ecfg.impls, gdn_prefill="nki_wy" if wy else "nki"))
         A = e.state.allocs[1]
         r1, r2 = A.new_request(), A.new_request()
         ok = [[None] * 4, [(r1, [3] * 512), (r1, [4] * 10), (r2, [5] * 7), None], [None] * 4, [None] * 4]
@@ -151,3 +150,33 @@ def test_window_step_pd_mtp_inputs_and_drafts():
     assert torch.equal(ti["samp"], torch.tensor([[0.0] * 4, [0.0] * 4, [0.7, 20.0, 0.9, 0.25], [0.0] * 4]))
     assert r1.drafts == [5000 * 2 + 512 + 87] and r2.drafts == [5000 * 2 + 1024 + 2] and r3.drafts == []
     assert r1.next_tok == 1000 * 2 + 512 + 87 and "mtp.next_ids" in env
+
+
+def test_run_regions_region_timeline_and_launch_start():
+    """Engine.region_trace (the P/D prefill pool's sampled step): with lag 2 every region records its launch start
+    and the end of its call ("R"), and every wait its span ("W", the lagged waits and the tail's); the forward record
+    carries the launch start t0 (the pool's input-build time before it). None: nothing recorded."""
+    e = Engine.__new__(Engine)
+    e.ecfg = SimpleNamespace(granularity_for=lambda phase: "layer")
+    e.static_env, e.timing, e.progress, e.launches = {}, None, None, 0
+    e.prefill_sync_every, e.sync_every, e.prefill_wait_lag = 1, 1, 2
+    names = [f"r{k}" for k in range(5)]
+    regs = [prog.Region(n, [], ("x",) if k == 0 else (f"y{k - 1}",), (f"y{k}",),
+                        fn=lambda x: (x + 1,)) for k, n in enumerate(names)]
+    e.regions = lambda key, g, extra=(): regs
+    e._release = {("layer", ("prefill", 1)): [[] for _ in regs]}
+    inputs = {"x": torch.zeros(2), "positions": torch.zeros(2), "moe_live": torch.ones(2)}
+    for traced in (False, True):
+        e.region_trace = [] if traced else None
+        t = __import__("time").perf_counter()
+        env = e.run_regions(("prefill", 1), inputs)
+        assert env["y4"].tolist() == [5.0, 5.0] and e._fwd["t0"] >= t
+        if not traced:
+            assert e.region_trace is None
+            continue
+        rs = [ev for ev in e.region_trace if ev[0] == "R"]
+        ws = [ev for ev in e.region_trace if ev[0] == "W"]
+        assert [ev[3] for ev in rs] == names and [ev[2] for ev in rs] == list(range(5))
+        assert all(ev[1] == "prefill" and e._fwd["t0"] <= ev[4] <= ev[5] for ev in rs)
+        assert len(ws) == 5 and all(w[2] <= w[3] for w in ws)  # every region waited on once (lag: 3 + the tail's 2)
+        assert ws[-1][2] >= rs[-1][5]  # the tail's waits after the last launch
