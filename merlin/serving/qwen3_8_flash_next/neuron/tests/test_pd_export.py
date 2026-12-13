@@ -335,3 +335,36 @@ def test_engine_methods_delegate():
         if stub:
             del sys.modules["libtorch_neuronx_lite"]
     assert callable(Engine.export_request) and callable(Engine.import_request)
+
+
+@pytest.mark.parametrize("t", range(TP))
+def test_kv_once_writes_the_same_cache(t):
+    """qsa_front "kv_once" (plan 53's j208 finding): the windows' projections with their k / v deferred and written once
+    for the chunk (`qsa_sharded.write_kv`) leave the cache bit for bit as the per-window writes (the NULL block 0
+    aside: padding rows of every window land there in either order) and return the same q / gate / q_idx. Windows:
+    request A's chunks 0..2 (chained, the last one short) then request B's first chunk."""
+    def run(defer):
+        e = _shell(t)
+        a = e.state.allocs[0]
+        ra, rb = a.new_request(), a.new_request()
+        cache = e.state.pools[f"qsa_cache.L{QSA_LAYER}"]
+        outs, kvs = [], []
+        for w, (r, n) in enumerate([(ra, TW), (ra, TW), (ra, 77), (rb, TW)]):
+            start = r.seq_len
+            a.ensure_blocks(r, start + n)
+            bt = torch.tensor(a.block_table(r, C, e.kv_shard), dtype=torch.int32)
+            o = qsa_sh.prefill_front_proj(_x(50 + w), e.w["qsa"], cache, ROPE, torch.arange(start, start + TW),
+                                          torch.tensor([start + n]), bt, torch.tensor([e.kv_shard]), defer_kv=defer)
+            outs += list(o[:3])
+            if defer:
+                kvs.append(o[3])
+            r.seq_len = start + n
+        if defer:
+            qsa_sh.write_kv(cache, kvs)
+        return outs, cache
+
+    (o0, c0), (o1, c1) = run(False), run(True)
+    assert all(torch.equal(x, y) for x, y in zip(o0, o1))
+    for k in c0:
+        assert torch.equal(c0[k][1:], c1[k][1:]), k
+    assert c0["k"][1:].abs().sum() > 0  # the writes happened

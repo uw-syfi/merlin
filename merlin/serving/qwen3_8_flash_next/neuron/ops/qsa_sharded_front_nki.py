@@ -54,6 +54,8 @@ import nki.isa as nisa
 import nki.language as nl
 from nkilib.core.utils.kernel_assert import kernel_assert
 
+from .qsa_decode_select_nki import K2, pf_candidates, pf_compact, pf_fallback_loops, pf_flag, pf_select
+
 PMAX = 128
 PPR = 16  # partitions per row in layout A (one 16-partition snake)
 RT8 = PMAX // PPR  # rows per layout-A tile
@@ -67,6 +69,11 @@ GID_BIG = 2.0 ** 17  # qsa_sharded._GID_BIG
 GID_BITS = 16  # G* bisection width (gids < C / 4 <= 65,536)
 NCAND = 4 * TOPK  # candidates per row after the "kv" all-gather
 BATCH_ELEMS = 8192  # radix batch: tiles whose passes share the bookkeeping (G x NL <= this, G >= 1)
+# K_A''s candidate gather reads at most this many fp32 per partition per `nc_n_gather` (plan 34 J2, j169): one gather
+# over a [128, 16,384] / [128, 32,768] tile returned 0 (or a stray value) for every index in 512 .. 767 on device in
+# some tiles (which tiles moved with the surrounding code; BIRSim exact; x itself intact), while 2,048- and
+# 8,192-column chunks were exact in every device check (j164 NL 8,192 one-shot; j169 2k / 8k chunks, both row sets)
+PF_GATHER_W = 8192
 
 
 def _queues():
@@ -111,19 +118,21 @@ def _tie(gid0, s8, c, CW):
     return tie
 
 
-def _mask_values(x, tie, jf, nvl, c, CW):
+def _mask_values(x, tie, jf, nvl, c, CW, tt=None):
     """In place: x [P, CW] fp32 scores of chunk c -> the masked values (module docstring). tie: `_tie` of the chunk;
-    jf [P, CW]: chunk-local column; nvl [P, 1]: the row's visible local groups."""
+    jf [P, CW]: chunk-local column; nvl [P, 1]: the row's visible local groups. tt: the engine of the two plain
+    (non-compare, non-broadcast) tensor_tensor ops (VectorE by default; K_C' puts them on GpSimd)."""
     f32 = nl.float32
     vec = nisa.engine.vector
+    tt = vec if tt is None else tt
     P = x.shape[0]
-    nisa.tensor_tensor(dst=x, data1=x, data2=tie, op=nl.subtract, engine=vec)
+    nisa.tensor_tensor(dst=x, data1=x, data2=tie, op=nl.subtract, engine=tt)
     nvc = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)  # nvl - c CW: the chunk's first invisible column
     nisa.tensor_scalar(dst=nvc, data=nvl, op0=nl.subtract, operand0=float(c * CW), engine=vec)
     bias = nl.ndarray((P, CW), dtype=f32, buffer=nl.sbuf)  # -0.0 visible (0 * -1e30), -1e30 not
     nisa.tensor_scalar(dst=bias, data=jf, op0=nl.greater_equal, operand0=nvc, op1=nl.multiply, operand1=NEG,
                        engine=vec)
-    nisa.tensor_tensor(dst=x, data1=x, data2=bias, op=nl.add, engine=vec)
+    nisa.tensor_tensor(dst=x, data1=x, data2=bias, op=nl.add, engine=tt)
 
 
 def _kth_image(vals, junk, k=TOPK):
@@ -157,12 +166,13 @@ def _kth_image(vals, junk, k=TOPK):
 
 
 def _gather_values(x, idb, CW, nch):
-    """[P, 512] fp32 x[p, idb[p, j]], bit copies: one in-partition GpSimd `nc_n_gather` per CW-column chunk of x
-    (the decode kernels' gathers read <= 2,048 elements per partition), each id's own chunk kept by an all-ones /
-    zero int32 mask (plan 6 `_values`' bit masking) and the chunks OR-ed."""
+    """[P, W] fp32 x[p, idb[p, j]] (idb [P, W], W = 512 here), bit copies: one in-partition GpSimd `nc_n_gather` per
+    CW-column chunk of x (the decode kernels' gathers read <= 2,048 elements per partition), each id's own chunk kept
+    by an all-ones / zero int32 mask (plan 6 `_values`' bit masking) and the chunks OR-ed."""
     i32, u32, f32 = nl.int32, nl.uint32, nl.float32
     vec = nisa.engine.vector
     P = x.shape[0]
+    TOPK = idb.shape[1]  # noqa: N806 (the width; 512 for K_A)
     if nch == 1:
         vals = nl.ndarray((P, TOPK), dtype=f32, buffer=nl.sbuf)
         nisa.nc_n_gather(dst=vals, data=x, indices=idb.view(u32))
@@ -201,8 +211,7 @@ def qsa_front_local512(scores, aux, rowoff):
     log_n = n.bit_length() - 1
     kernel_assert(NL % PPR == 0 and n == 1 << log_n and NL >= TOPK,
                   f"qsa_front_local512 needs NL / 16 a power of 2 and NL >= 512, got {NL}")
-    f32, bf16, i32, u32 = nl.float32, nl.bfloat16, nl.int32, nl.uint32
-    vec = nisa.engine.vector
+    f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
     hw = nisa.dge_mode.hwdge
     q = _queues()
     Thp = Th // nprog
@@ -217,8 +226,6 @@ def qsa_front_local512(scores, aux, rowoff):
     out = nl.ndarray((2, Th, TOPK), dtype=f32, buffer=nl.shared_hbm)
     mask_h = nl.ndarray((Thp, NL), dtype=bf16, buffer=nl.private_hbm)  # per-program scratch, layout B
     ids_h = nl.ndarray((Thp, TOPK), dtype=i32, buffer=nl.private_hbm)
-    mask_a = mask_h.reshape((Thp * PPR, n))  # layout A: row r, part c -> row 16 r + c
-    ids_a = ids_h.reshape((Thp * PPR, KC))
     ob = _row_offset(rowoff)
     gid0, jf = _gid_base(RB, CW)
     nd = 0
@@ -245,64 +252,281 @@ def qsa_front_local512(scores, aux, rowoff):
         L = _kth_image(xs, junk)
         tf = L.view(f32)
         for g, b in enumerate(tiles):
-            x = xs[g]
-            t = tf[:, g:g + 1]
-            # ---- the stable mask: x > t, plus the first 512 - #(x > t) ties in local order
-            cgt = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_scalar_reduce(dst=junk, data=x, op0=nl.greater, operand0=t, reduce_op=nl.add,
-                                      reduce_res=cgt)
-            lim = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)  # ties still allowed (512 - #above - earlier ties)
-            nisa.tensor_scalar(dst=lim, data=cgt, op0=nl.subtract, operand0=float(TOPK), reverse0=True, engine=vec)
-            for c in range(nch):
-                xc = x[:, c * CW:(c + 1) * CW]
-                cum = nl.ndarray((RB, CW), dtype=f32, buffer=nl.sbuf)  # inclusive tie count within the chunk
-                nisa.tensor_scalar_cumulative(dst=cum, src=xc, op0=nl.equal, op1=nl.add, imm0=t)
-                eq = nl.ndarray((RB, CW), dtype=f32, buffer=nl.sbuf)
-                nisa.tensor_scalar(dst=eq, data=xc, op0=nl.equal, operand0=t, engine=vec)
-                kt = nl.ndarray((RB, CW), dtype=bf16, buffer=nl.sbuf)
-                nisa.scalar_tensor_tensor(dst=kt, data=cum, op0=nl.less_equal, operand0=lim, op1=nl.multiply,
-                                          operand1=eq)
-                sel = nl.ndarray((RB, CW), dtype=bf16, buffer=nl.sbuf)
-                nisa.tensor_tensor(dst=sel, data1=kt, data2=junk[:, c * CW:(c + 1) * CW], op=nl.add, engine=vec)
-                nisa.dma_copy(dst=mask_h.ap(pattern=[[NL, RB], [1, CW]], offset=b * RB * NL + c * CW), src=sel,
-                              engine=q[(nd + c) % 2], dge_mode=hw)
-                if c + 1 < nch:
-                    nisa.tensor_tensor(dst=lim, data1=lim, data2=cum[:, CW - 1:CW], op=nl.subtract, engine=vec)
-            # ---- compaction (plan 6): layout A, GpSimd top-k over the 0/1 mask, snake slot -> column id
-            for a in range(RB // RT8):
-                ra = b * RB + a * RT8  # first row of the 8-row tile (program-local)
-                ma = nl.ndarray((PMAX, n), dtype=bf16, buffer=nl.sbuf)
-                nisa.dma_copy(dst=ma, src=mask_a[ra * PPR:ra * PPR + PMAX, :], engine=q[a % 2], dge_mode=hw)
-                tv = nl.ndarray((PMAX, TOPK), dtype=bf16, buffer=nl.sbuf)
-                ti = nl.ndarray((PMAX, TOPK), dtype=u32, buffer=nl.sbuf)
-                nisa.topk(val_dst=tv, idx_dst=ti, src=ma, n=NL)
-                si = ti[:, 0:KC].view(i32)
-                hi = nl.ndarray((PMAX, KC), dtype=i32, buffer=nl.sbuf)
-                lo = nl.ndarray((PMAX, KC), dtype=i32, buffer=nl.sbuf)
-                nisa.tensor_scalar(dst=hi, data=si, op0=nl.bitwise_and, operand0=PPR - 1, op1=nl.left_shift,
-                                   operand1=log_n, engine=vec)
-                nisa.tensor_scalar(dst=lo, data=si, op0=nl.right_shift, operand0=4, engine=vec)
-                nisa.tensor_tensor(dst=hi, data1=hi, data2=lo, op=nl.bitwise_or, engine=vec)
-                nisa.dma_copy(dst=ids_a[ra * PPR:ra * PPR + PMAX, :], src=hi, engine=q[(a + 1) % 2], dge_mode=hw)
-            # ---- values (one in-partition gather of x at the row's ids) and gids
-            idb = nl.ndarray((RB, TOPK), dtype=i32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=idb, src=ids_h[b * RB:(b + 1) * RB, :], engine=q[0], dge_mode=hw)
-            vals = _gather_values(x, idb, CW, nch)
-            m8 = nl.ndarray((RB, TOPK), dtype=i32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=m8, data=idb, op0=nl.bitwise_and, operand0=-8, engine=vec)
-            m8f = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=m8f, src=m8, engine=vec)
-            idf = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=idf, src=idb, engine=vec)
-            gid = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)  # id + 3 (id & -8) + 8 s (exact)
-            nisa.scalar_tensor_tensor(dst=gid, data=m8f, op0=nl.multiply, operand0=3.0, op1=nl.add, operand1=idf)
-            nisa.tensor_scalar(dst=gid, data=gid, op0=nl.add, operand0=aus[g][:, 1:2], engine=vec)
-            rb = r0 + b * RB
-            nisa.dma_copy(dst=out.ap(pattern=[[TOPK, RB], [1, TOPK]], offset=rb * TOPK), src=vals, engine=q[0],
-                          dge_mode=hw)
-            nisa.dma_copy(dst=out.ap(pattern=[[TOPK, RB], [1, TOPK]], offset=(Th + rb) * TOPK), src=gid,
-                          engine=q[1], dge_mode=hw)
+            _select_tile(xs[g], tf[:, g:g + 1], junk, aus[g], b, r0 + b * RB, RB, NL, CW, nch, Th, mask_h, ids_h,
+                         out, nd)
     return out
+
+
+def _select_tile(x, t, junk, au, b, rb, RB, NL, CW, nch, Th, mask_h, ids_h, out, nd):
+    """K_A steps 3-5 for one 128-row tile (program-local tile b, global row rb of R_h): x [RB, NL] the masked values,
+    t [RB, 1] their 512-th largest, junk [RB, NL] bf16 scratch; writes the tile's rows of out."""
+    f32, bf16, i32, u32 = nl.float32, nl.bfloat16, nl.int32, nl.uint32
+    vec = nisa.engine.vector
+    hw = nisa.dge_mode.hwdge
+    q = _queues()
+    n = NL // PPR
+    log_n = n.bit_length() - 1
+    Thp = mask_h.shape[0]
+    mask_a = mask_h.reshape((Thp * PPR, n))  # layout A: row r, part c -> row 16 r + c
+    ids_a = ids_h.reshape((Thp * PPR, KC))
+    # ---- the stable mask: x > t, plus the first 512 - #(x > t) ties in local order
+    cgt = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar_reduce(dst=junk, data=x, op0=nl.greater, operand0=t, reduce_op=nl.add,
+                              reduce_res=cgt)
+    lim = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)  # ties still allowed (512 - #above - earlier ties)
+    nisa.tensor_scalar(dst=lim, data=cgt, op0=nl.subtract, operand0=float(TOPK), reverse0=True, engine=vec)
+    for c in range(nch):
+        xc = x[:, c * CW:(c + 1) * CW]
+        cum = nl.ndarray((RB, CW), dtype=f32, buffer=nl.sbuf)  # inclusive tie count within the chunk
+        nisa.tensor_scalar_cumulative(dst=cum, src=xc, op0=nl.equal, op1=nl.add, imm0=t)
+        eq = nl.ndarray((RB, CW), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=eq, data=xc, op0=nl.equal, operand0=t, engine=vec)
+        kt = nl.ndarray((RB, CW), dtype=bf16, buffer=nl.sbuf)
+        nisa.scalar_tensor_tensor(dst=kt, data=cum, op0=nl.less_equal, operand0=lim, op1=nl.multiply,
+                                  operand1=eq)
+        sel = nl.ndarray((RB, CW), dtype=bf16, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=sel, data1=kt, data2=junk[:, c * CW:(c + 1) * CW], op=nl.add, engine=vec)
+        nisa.dma_copy(dst=mask_h.ap(pattern=[[NL, RB], [1, CW]], offset=b * RB * NL + c * CW), src=sel,
+                      engine=q[(nd + c) % 2], dge_mode=hw)
+        if c + 1 < nch:
+            nisa.tensor_tensor(dst=lim, data1=lim, data2=cum[:, CW - 1:CW], op=nl.subtract, engine=vec)
+    # ---- compaction (plan 6): layout A, GpSimd top-k over the 0/1 mask, snake slot -> column id
+    for a in range(RB // RT8):
+        ra = b * RB + a * RT8  # first row of the 8-row tile (program-local)
+        ma = nl.ndarray((PMAX, n), dtype=bf16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=ma, src=mask_a[ra * PPR:ra * PPR + PMAX, :], engine=q[a % 2], dge_mode=hw)
+        tv = nl.ndarray((PMAX, TOPK), dtype=bf16, buffer=nl.sbuf)
+        ti = nl.ndarray((PMAX, TOPK), dtype=u32, buffer=nl.sbuf)
+        nisa.topk(val_dst=tv, idx_dst=ti, src=ma, n=NL)
+        si = ti[:, 0:KC].view(i32)
+        hi = nl.ndarray((PMAX, KC), dtype=i32, buffer=nl.sbuf)
+        lo = nl.ndarray((PMAX, KC), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=hi, data=si, op0=nl.bitwise_and, operand0=PPR - 1, op1=nl.left_shift,
+                           operand1=log_n, engine=vec)
+        nisa.tensor_scalar(dst=lo, data=si, op0=nl.right_shift, operand0=4, engine=vec)
+        nisa.tensor_tensor(dst=hi, data1=hi, data2=lo, op=nl.bitwise_or, engine=vec)
+        nisa.dma_copy(dst=ids_a[ra * PPR:ra * PPR + PMAX, :], src=hi, engine=q[(a + 1) % 2], dge_mode=hw)
+    # ---- values (one in-partition gather of x at the row's ids) and gids
+    idb = nl.ndarray((RB, TOPK), dtype=i32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=idb, src=ids_h[b * RB:(b + 1) * RB, :], engine=q[0], dge_mode=hw)
+    vals = _gather_values(x, idb, CW, nch)
+    m8 = nl.ndarray((RB, TOPK), dtype=i32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=m8, data=idb, op0=nl.bitwise_and, operand0=-8, engine=vec)
+    m8f = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=m8f, src=m8, engine=vec)
+    idf = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=idf, src=idb, engine=vec)
+    gid = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)  # id + 3 (id & -8) + 8 s (exact)
+    nisa.scalar_tensor_tensor(dst=gid, data=m8f, op0=nl.multiply, operand0=3.0, op1=nl.add, operand1=idf)
+    nisa.tensor_scalar(dst=gid, data=gid, op0=nl.add, operand0=au[:, 1:2], engine=vec)
+    nisa.dma_copy(dst=out.ap(pattern=[[TOPK, RB], [1, TOPK]], offset=rb * TOPK), src=vals, engine=q[0],
+                  dge_mode=hw)
+    nisa.dma_copy(dst=out.ap(pattern=[[TOPK, RB], [1, TOPK]], offset=(Th + rb) * TOPK), src=gid,
+                  engine=q[1], dge_mode=hw)
+
+
+def qsa_front_local512pf(scores, aux, rowoff, gather_chunks=True, fallback=True, dump=False, dump_x=False,
+                         gw=PF_GATHER_W, keys_vec=False):
+    """K_A' (plan 34): `qsa_front_local512`'s contract (the same set per row, values and gids in an unspecified order)
+    through the bf16 prefilter of `qsa_decode_select_nki.qsa_topk512pf`. Per 128-row tile (layout B):
+    1. the masked values (as K_A) and their high 16 bits (ScalarE copies of the strided bf16 views: truncation) to a
+       private HBM scratch;
+    2. per 8-row group, read back in layout A: GpSimd `nisa.topk(sorted=True)` keeps the 768 largest keys; column ids
+       via a second scratch to layout B (candidate j at column 48 (j % 16) + j // 16); x gathered there (one
+       `nc_n_gather` over the row, or per 2,048-column chunk with `gather_chunks`);
+    3. `pf_select`: the certificate, the 16 low-bit passes over the 768 candidates and the no-cut check;
+    4. compaction: the 0/1 selection through a scratch to layout A' (16 partitions x 48 per row), GpSimd `nisa.topk`
+       (n = 768, k = 512: exactly 512 ones), snake slot s -> candidate 48 (s % 16) + s // 16, positions through a
+       scratch back to layout B, values and ids gathered from the candidates; gids as K_A;
+    5. a tile with any row uncertified or cut reruns K_A's exact radix and steps (`_kth_image`, `_select_tile`, its
+       masked values rebuilt from the scores) under a 0/1-trip `nl.fori_loop`, rewriting its rows (`fallback=False`:
+       test probe, rows the prefilter did not decide are left wrong). The loops come after every tile's fast path:
+       loop bodies are scheduling boundaries, so the fast paths stay one straight-line block (j159).
+    gather_chunks (default): step 2's gather per gw-column chunk (`_gather_values`, K_A's device-proven form, each id's
+    chunk masked in and OR-ed; gw = `PF_GATHER_W` = 8,192 by default, a power of 2); False: one `nc_n_gather` over
+    the whole [128, NL] tile (wrong on device at NL >= 16k: indices 512 .. 767 read 0, j164 / j169; right in BIRSim).
+    keys_vec: step 1's keys by VectorE integer ops on the fp32 bits ((bits >> 16) & 0xffff to uint16, no strided bf16
+    view) instead of the ScalarE copy.
+    dump (diagnostic probe, fallback off): also returns each stage's data, rows of R_h: kd [Th 16, NL / 16] bf16 the
+    keys as loaded in layout A (= [Th, NL] in row order), khd [Th, NL] bf16 the key scratch after the last tile, cd
+    [Th, 768] int32 the candidate column ids, vd [Th, 768] fp32 x gathered there, od [Th, 1] fp32 the certificate;
+    dump_x: and xd [Th, NL] fp32 the masked values read back after the gather (extends x's lifetime)."""
+    T, NL = scores.shape
+    Th = T // 2
+    nprog = nl.num_programs(0) if nl.program_ndim() else 1
+    pid = nl.program_id(0) if nl.program_ndim() else 0
+    kernel_assert(T % (2 * RT8 * nprog) == 0 and tuple(aux.shape) == (T, 4) and tuple(rowoff.shape) == (1, 1),
+                  f"qsa_front_local512pf: scores {tuple(scores.shape)}, aux {tuple(aux.shape)}, rowoff "
+                  f"{tuple(rowoff.shape)}")
+    n = NL // PPR
+    log_n = n.bit_length() - 1
+    kernel_assert(NL % PPR == 0 and n == 1 << log_n and NL >= 2 * TOPK,
+                  f"qsa_front_local512pf needs NL / 16 a power of 2 and NL >= 1024, got {NL}")
+    f32, bf16, i32, u32 = nl.float32, nl.bfloat16, nl.int32, nl.uint32
+    vec = nisa.engine.vector
+    hw = nisa.dge_mode.hwdge
+    q = _queues()
+    Thp = Th // nprog
+    RB = min(PMAX, Thp)
+    kernel_assert(Thp % RB == 0 and RB % RT8 == 0, f"rows per program {Thp} must be a multiple of {RB}")
+    nbt = Thp // RB
+    CW = min(CH, NL)
+    nch = NL // CW
+    r0 = pid * Thp  # this program's first row of R_h
+
+    out = nl.ndarray((2, Th, TOPK), dtype=f32, buffer=nl.shared_hbm)
+    if dump:  # the diagnostic outputs (docstring)
+        kernel_assert(not fallback, "qsa_front_local512pf: dump is a probe (fallback=False)")
+        kd = nl.ndarray((Th * PPR, n), dtype=bf16, buffer=nl.shared_hbm)
+        khd = nl.ndarray((Th, NL), dtype=bf16, buffer=nl.shared_hbm)
+        cd = nl.ndarray((Th, K2), dtype=i32, buffer=nl.shared_hbm)
+        vd = nl.ndarray((Th, K2), dtype=f32, buffer=nl.shared_hbm)
+        od = nl.ndarray((Th, 1), dtype=f32, buffer=nl.shared_hbm)
+        xd = nl.ndarray((Th, NL), dtype=f32, buffer=nl.shared_hbm) if dump_x else None
+    key_h = nl.ndarray((Thp, NL), dtype=bf16, buffer=nl.private_hbm)  # per-program scratches
+    key_a = key_h.reshape((Thp * PPR, n))
+    cid_h = nl.ndarray((Thp * PPR, K2 // PPR), dtype=i32, buffer=nl.private_hbm)
+    cid_r = cid_h.reshape((Thp, K2))
+    sel_h = nl.ndarray((Thp, K2), dtype=bf16, buffer=nl.private_hbm)
+    pos_h = nl.ndarray((Thp * PPR, KC), dtype=i32, buffer=nl.private_hbm)
+    mask_h = nl.ndarray((Thp, NL), dtype=bf16, buffer=nl.private_hbm)  # the fallback's (K_A's) scratches
+    ids_h = nl.ndarray((Thp, TOPK), dtype=i32, buffer=nl.private_hbm)
+    ob = _row_offset(rowoff)
+    gid0, jf = _gid_base(RB, CW)
+    ones = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.memset(dst=ones, value=1.0)
+    nd = 0
+
+    def load(rb, nd):
+        """K_A's step 1 for rows rb ..: yields (c, x [RB, NL], au [RB, 4]) once chunk c of x is masked."""
+        au = nl.ndarray((RB, 4), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=au, src=aux.ap(pattern=[[4, RB], [1, 4]], offset=rb * 4, scalar_offset=ob,
+                                         indirect_dim=0), engine=q[nd % 2], dge_mode=hw)
+        x = nl.ndarray((RB, NL), dtype=f32, buffer=nl.sbuf)
+        for c in range(nch):
+            nisa.dma_copy(dst=x[:, c * CW:(c + 1) * CW],
+                          src=scores.ap(pattern=[[NL, RB], [1, CW]], offset=rb * NL + c * CW, scalar_offset=ob,
+                                        indirect_dim=0), engine=q[(nd + 1 + c) % 2], dge_mode=hw)
+            tie = _tie(gid0, au[:, 1:2], c, CW)
+            _mask_values(x[:, c * CW:(c + 1) * CW], tie, jf, au[:, 0:1], c, CW)
+            yield c, x, au
+
+    fls, fixes = [], []
+    for b in range(nbt):
+        rb = r0 + b * RB
+        # ---- 1. masked values and their keys
+        for c, x, au in load(rb, nd):
+            if keys_vec:
+                ki = nl.ndarray((RB, CW), dtype=i32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=ki, data=x[:, c * CW:(c + 1) * CW].view(i32), op0=nl.right_shift, operand0=16,
+                                   op1=nl.bitwise_and, operand1=65535, engine=vec)
+                k16 = nl.ndarray((RB, CW), dtype=nl.uint16, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=k16, src=ki, engine=vec)  # < 2^16: exact
+                kc = k16.view(bf16)
+            else:
+                kc = nl.ndarray((RB, CW), dtype=bf16, buffer=nl.sbuf)
+                nisa.activation(dst=kc, data=x.ap(pattern=[[2 * NL, RB], [2, CW]], offset=2 * c * CW + 1,
+                                                  dtype=bf16), op=nl.copy)
+            nisa.dma_copy(dst=key_h.ap(pattern=[[NL, RB], [1, CW]], offset=b * RB * NL + c * CW), src=kc,
+                          engine=q[(nd + c) % 2], dge_mode=hw)
+        nd += 1
+        # ---- 2. sorted prefilter top-768 per 8-row group, candidate ids, x at them
+        for a in range(RB // RT8):
+            ra = b * RB + a * RT8  # first row of the 8-row group (program-local)
+            ka = nl.ndarray((PMAX, n), dtype=bf16, buffer=nl.sbuf)
+            nisa.dma_copy(dst=ka, src=key_a[ra * PPR:ra * PPR + PMAX, :], engine=q[a % 2], dge_mode=hw)
+            if dump:
+                nisa.dma_copy(dst=kd[(r0 + ra) * PPR:(r0 + ra) * PPR + PMAX, :], src=ka, engine=q[(a + 1) % 2],
+                              dge_mode=hw)
+            pf_candidates(ka, RT8, NL, ra, cid_h)
+        cb = nl.ndarray((RB, K2), dtype=i32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=cb, src=cid_r[b * RB:(b + 1) * RB, :], engine=q[0], dge_mode=hw)
+        if gather_chunks:
+            GW = min(gw, NL)
+            cv = _gather_values(x, cb, GW, NL // GW)
+        else:
+            cv = nl.ndarray((RB, K2), dtype=f32, buffer=nl.sbuf)
+            nisa.nc_n_gather(dst=cv, data=x, indices=cb.view(u32))
+        # ---- 3. certificate, low 16 bits, selection; 4. compaction 768 -> 512, values, ids, gids
+        if dump_x:
+            nisa.dma_copy(dst=xd[rb:rb + RB, :], src=x, engine=q[1], dge_mode=hw)
+        sel, ok = pf_select(cv, RB, TOPK, bf16)
+        if dump:
+            nisa.dma_copy(dst=cd[rb:rb + RB, :], src=cb, engine=q[1], dge_mode=hw)
+            nisa.dma_copy(dst=vd[rb:rb + RB, :], src=cv[0:RB, :], engine=q[0], dge_mode=hw)
+            nisa.dma_copy(dst=od[rb:rb + RB, :], src=ok[0:RB, 0:1], engine=q[1], dge_mode=hw)
+        vals, idb = pf_compact(sel, cv, cb, RB, b * RB, sel_h, pos_h, TOPK)
+        m8 = nl.ndarray((RB, TOPK), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=m8, data=idb[0:RB, :], op0=nl.bitwise_and, operand0=-8, engine=vec)
+        m8f = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=m8f, src=m8, engine=vec)
+        idf = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=idf, src=idb[0:RB, :], engine=vec)
+        gid = nl.ndarray((RB, TOPK), dtype=f32, buffer=nl.sbuf)  # id + 3 (id & -8) + 8 s (exact)
+        nisa.scalar_tensor_tensor(dst=gid, data=m8f, op0=nl.multiply, operand0=3.0, op1=nl.add, operand1=idf)
+        nisa.tensor_scalar(dst=gid, data=gid, op0=nl.add, operand0=au[:, 1:2], engine=vec)
+        nisa.dma_copy(dst=out.ap(pattern=[[TOPK, RB], [1, TOPK]], offset=rb * TOPK), src=vals[0:RB, :], engine=q[0],
+                      dge_mode=hw)
+        nisa.dma_copy(dst=out.ap(pattern=[[TOPK, RB], [1, TOPK]], offset=(Th + rb) * TOPK), src=gid,
+                      engine=q[1], dge_mode=hw)
+        if fallback:  # ---- 5. the tile's fallback flag (any row not ok) and exact rerun
+            fls.append(pf_flag(ok, RB, ones))
+
+            def fix(_, b=b, rb=rb, nd=nd):
+                for _c, x, au in load(rb, nd):
+                    pass
+                junk = nl.ndarray((RB, NL), dtype=bf16, buffer=nl.sbuf)
+                L = _kth_image([x], junk)
+                _select_tile(x, L.view(f32)[:, 0:1], junk, au, b, rb, RB, NL, CW, nch, Th, mask_h, ids_h, out, nd)
+            fixes.append(fix)
+    if fallback:
+        pf_fallback_loops(fls, fixes, nbt)
+    if dump:  # the key scratch after the last tile (a DRAM -> DRAM copy ordered after every write)
+        nisa.dma_copy(dst=khd[r0:r0 + Thp, :], src=key_h[0:Thp, :], engine=q[0], dge_mode=hw)
+        return (out, kd, khd, cd, vd, od) + ((xd,) if dump_x else ())
+    return out
+
+
+def qsa_front_local512pf_g1(scores, aux, rowoff):
+    """K_A' with one `nc_n_gather` over the whole tile (j164's form; wrong on device at NL >= 16k)."""
+    return qsa_front_local512pf(scores, aux, rowoff, gather_chunks=False)
+
+
+def qsa_front_local512pf_gw2k(scores, aux, rowoff):
+    """K_A' with the candidate gather per 2,048-column chunk (K_A's width, j169's local_pf; 16 gathers at NL 32k)."""
+    return qsa_front_local512pf(scores, aux, rowoff, gw=2048)
+
+
+def qsa_front_local512pf_vkeys(scores, aux, rowoff):
+    """K_A' (8,192-column gathers) with step 1's keys by VectorE integer ops (no strided bf16 view on ScalarE)."""
+    return qsa_front_local512pf(scores, aux, rowoff, keys_vec=True)
+
+
+def qsa_front_local512pf_probe(scores, aux, rowoff):
+    """K_A' without its fallback loops (test / bench probe: the straight-line fast path, the default chunked gather;
+    rows the prefilter did not decide are left wrong)."""
+    return qsa_front_local512pf(scores, aux, rowoff, fallback=False)
+
+
+def qsa_front_local512pf_probe_g1(scores, aux, rowoff):
+    """The probe with the one-shot gather (j164's failing `local_pf_probe`)."""
+    return qsa_front_local512pf(scores, aux, rowoff, gather_chunks=False, fallback=False)
+
+
+def qsa_front_local512pf_dump(scores, aux, rowoff):
+    """The chunked probe with the stage dumps (`qsa_front_local512pf` dump)."""
+    return qsa_front_local512pf(scores, aux, rowoff, fallback=False, dump=True)
+
+
+def qsa_front_local512pf_dump_g1(scores, aux, rowoff):
+    """The one-shot probe with the stage dumps."""
+    return qsa_front_local512pf(scores, aux, rowoff, gather_chunks=False, fallback=False, dump=True)
+
+
+def qsa_front_local512pf_dumpx_g1(scores, aux, rowoff):
+    """The one-shot probe with the stage dumps and x read back after the gather."""
+    return qsa_front_local512pf(scores, aux, rowoff, gather_chunks=False, fallback=False, dump=True, dump_x=True)
+
 
 
 def qsa_front_count(cand_all, qoff):
@@ -367,6 +591,16 @@ def qsa_front_count(cand_all, qoff):
 
 
 def qsa_front_bias(scores, stats):
+    return _front_bias(scores, stats, pool=False)
+
+
+def qsa_front_bias_pool(scores, stats):
+    """K_C' (plan 34): `qsa_front_bias` with its plain SBUF tensor_tensor ops (x - tie, x + bias, ne * ngk) on GpSimd;
+    every compare (the per-row ones included, NCC_IBIR766) and the scan stay on VectorE. Bit for bit the same."""
+    return _front_bias(scores, stats, pool=True)
+
+
+def _front_bias(scores, stats, pool):
     T, NL = scores.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
@@ -380,6 +614,7 @@ def qsa_front_bias(scores, stats):
     q = _queues()
     hw = nisa.dge_mode.hwdge
     vec = nisa.engine.vector
+    gps = nisa.engine.gpsimd if pool else vec
     f32, bf16 = nl.float32, nl.bfloat16
     nt = Tp // RT
 
@@ -405,7 +640,7 @@ def qsa_front_bias(scores, stats):
             x = nl.ndarray((RT, CW), dtype=f32, buffer=nl.sbuf)
             nisa.dma_copy(dst=x, src=scores.ap(pattern=[[NL, RT], [1, CW]], offset=r0 * NL + c * CW),
                           engine=q[k % 2], dge_mode=hw)
-            _mask_values(x, tie, jf, st[:, 4:5], c, CW)
+            _mask_values(x, tie, jf, st[:, 4:5], c, CW, tt=gps)
             # ---- plan 9's qsa_group_bias chunk body
             eq = nl.ndarray((RT, CW), dtype=f32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=eq, data=x, op0=nl.equal, operand0=st[:, 0:1], op1=nl.multiply,
@@ -424,7 +659,7 @@ def qsa_front_bias(scores, stats):
             nisa.tensor_scalar(dst=ne, data=jf, op0=nl.not_equal, operand0=ogc, op1=nl.multiply, operand1=BIG,
                                engine=vec)  # Pool runs no compare against a per-row operand (j50: NCC_IBIR766)
             gb = nl.ndarray((RT, CW), dtype=bf16, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=gb, data1=ne, data2=ngk, op=nl.multiply, engine=vec)
+            nisa.tensor_tensor(dst=gb, data1=ne, data2=ngk, op=nl.multiply, engine=gps)
             nisa.dma_copy(dst=out.ap(pattern=[[NL, RT], [1, CW]], offset=r0 * NL + c * CW), src=gb,
                           engine=q[(k + 1) % 2], dge_mode=hw)
             if c + 1 < NL // CW:  # ties of this chunk count against the row's quota in the next ones

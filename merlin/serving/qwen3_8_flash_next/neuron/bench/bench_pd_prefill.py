@@ -935,9 +935,10 @@ def pd_rank(rank: int, world: int, a) -> None:
 ARMS = {"A": {}, "B": {"moe_shared": "torch_own"}}
 # Job 3 (integration): B + the accepted kernels: ws_dq routed experts (plan 47 / 52), the fused varlen GDN prefill
 # mixer (plan 40, 25bf6097), K_A' local top-512 with 8k-column gathers (plan 34, 09314c4a) and plan 45's in-bounds
-# union back (round 4, c917b76, KT 1024). Plan 53's packed front stays at its default ("window") here.
+# union back (round 4, c917b76, KT 1024), and the window fronts' k / v written once per chunk (qsa_front "kv_once",
+# plan 53's j208 finding; with 3cd6ef4's quota column in every front).
 ARMS["I"] = dict(ARMS["B"], moe_routed="fp8_ws_dq", gdn_prefill="nki_wy", qsa_select="nki_pf",
-                 qsa_prefill_attn="union_pd")
+                 qsa_prefill_attn="union_pd", qsa_front="kv_once")
 GRAN_REPS = {"op": "attrib_reps"}  # profiled steps per mode: op a.attrib_reps, every other granularity a.homog_reps
 
 

@@ -316,6 +316,8 @@ class _Builder:
         self.front_split = (self.win and self.sharded and ecfg.granularity_for(phase) == "op"
                             and len(ecfg.prefill_buckets) == 1
                             and qsa_sh.front_split_ok(self.imp["qsa_select"], self.imp["qsa_scores"]))
+        # qsa_front "kv_once": the window fronts defer their k / v writes to ONE write for the chunk (qsa_sh.write_kv)
+        self.kv_once = bool(self.win and self.sharded and self.imp.get("qsa_front", "window") == "kv_once")
 
     # ---- sequence-parallel helpers (identity / all-reduce when SP is off for this shape)
     def sp(self, env) -> bool:
@@ -415,32 +417,47 @@ class _Builder:
             rs = slice(w * Tw, (w + 1) * Tw)
             qn, gn, xn, sn, grn, vn = (f"{L}.{k}.w{w}" for k in ("q", "gate", "qidx", "qsc", "groups", "valid"))
 
-            def proj(env, w=w, rs=rs, qn=qn, gn=gn, xn=xn):
+            kvn = [f"{L}.{k}.w{w}" for k in ("kvslots", "k", "v")] if self.kv_once else []
+
+            def proj(env, w=w, rs=rs, qn=qn, gn=gn, xn=xn, kvn=kvn):
                 assert env["positions"].shape[0] == W * Tw, (env["positions"].shape, W, Tw)
-                env[qn], env[gn], env[xn] = qsa_sh.prefill_front_proj(
+                out = qsa_sh.prefill_front_proj(
                     env[f"{L}.ax"][rs], env[f"w.{L}.qsa"], env[cache], env["rope_tab"], env["positions"][rs],
-                    env["seq_end"][w:w + 1], env[bt][w], env["kv_shard"])
+                    env["seq_end"][w:w + 1], env[bt][w], env["kv_shard"], defer_kv=self.kv_once)
+                env[qn], env[gn], env[xn] = out[:3]
+                for n, t in zip(kvn, out[3] if kvn else ()):
+                    env[n] = t
 
             def scores(env, w=w, xn=xn, sn=sn):
                 env[sn] = qsa_sh.prefill_front_scores(env[xn], env[cache], env[bt][w])
 
             def select(env, w=w, rs=rs, sn=sn, grn=grn, vn=vn):
                 env[grn], env[vn] = qsa_sh.prefill_front_select(env[sn], env["positions"][rs], env[bt][w],
-                                                                env["kv_shard"], env["tp_rank"], ag=_ag_kv, ag_tp=_ag_tp)
+                                                                env["kv_shard"], env["tp_rank"], ag=_ag_kv, ag_tp=_ag_tp,
+                                                                select_impl=self.imp["qsa_select"])
 
             self.add(f"{L}.qsa_proj.w{w}", "qsa_proj", proj, [f"{L}.ax", f"w.{L}.qsa", cache, "rope_tab", "positions",
-                                                               "seq_end", bt, "kv_shard"], [qn, gn, xn], i, "attn", 0)
+                                                               "seq_end", bt, "kv_shard"], [qn, gn, xn] + kvn, i,
+                     "attn", 0)
             self.add(f"{L}.qsa_scores.w{w}", "qsa_scores", scores, [xn, cache, bt], [sn], i, "attn", 0)
             self.add(f"{L}.qsa_select.w{w}", "qsa_select", select, [sn, "positions", bt, "kv_shard", "tp_rank"],
                      [grn, vn], i, "attn", 0)
         parts = {k: [f"{L}.{k}.w{w}" for w in range(W)] for k in ("q", "gate", "groups", "valid")}
+        if self.kv_once:  # the windows' k / v: one write per pool for the chunk (after every window's front)
+            kvs = [[f"{L}.{k}.w{w}" for k in ("kvslots", "k", "v")] for w in range(W)]
+
+            def kv(env):
+                qsa_sh.write_kv(env[cache], [tuple(env[n] for n in names) for names in kvs])
+                env[f"{L}.kvdone"] = env[kvs[0][0]][:1] * 0  # orders the write before the concatenation
+
+            self.add(f"{L}.qsa_kv", "qsa_kv", kv, [n for v in kvs for n in v] + [cache], [f"{L}.kvdone"], i, "attn", 0)
 
         def cat(env):
             for k, names in parts.items():
                 env[f"{L}.{k}"] = torch.cat([env[n] for n in names], 0 if k in ("q", "gate") else 1)
 
-        self.add(f"{L}.qsa_cat", "qsa_cat", cat, [n for v in parts.values() for n in v],
-                 [f"{L}.{k}" for k in parts], i, "attn", 0)
+        self.add(f"{L}.qsa_cat", "qsa_cat", cat, [n for v in parts.values() for n in v]
+                 + ([f"{L}.kvdone"] if self.kv_once else []), [f"{L}.{k}" for k in parts], i, "attn", 0)
 
     def moe_prefill(self, L, i, seg):
         """The prefill MoE over the world-gathered rows (all-gather dispatch): `moe_ops.moe_block` (router, routed,
@@ -746,7 +763,10 @@ class _Builder:
                     outs = [qsa_sh.prefill_front(
                         x[rs], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"][rs],
                         env["seq_end"][w:w + 1], env["block_table"][w], env["kv_shard"], ag=_ag_kv, select_impl=sel,
-                        scores_impl=sc, tp_rank=env["tp_rank"], ag_tp=_ag_tp) for w, rs in self.windows(env)]
+                        scores_impl=sc, tp_rank=env["tp_rank"], ag_tp=_ag_tp, defer_kv=self.kv_once)
+                        for w, rs in self.windows(env)]
+                    if self.kv_once:  # every window's k / v in one write, after the last window's projection
+                        qsa_sh.write_kv(env[f"qsa_cache.{L}"], [o[4] for o in outs])
                     for k, n in enumerate(fw):  # q, gate: [Tw, ...] rows; groups, valid: [1, Tw, ...]
                         env[n] = torch.cat([o[k] for o in outs], 0 if k < 2 else 1)
 
