@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from merlin.sim.hardware import Hardware, load_hardware
+from merlin.sim.memory import CoreHbmBudget, HostRamPoolAllocation
 from merlin.sim.roofline import EngineOp, OpRoofline, price_op, trips_expected
 from merlin.sim.schema import KernelRow, KernelTable, StepCost, StepSummary
 
@@ -83,11 +84,17 @@ class QwenDesignConfig:
     single_neff_mtp: bool = True  # fuse k draft steps + verify into 1 NEFF (no inter-draft host sync)
     ep_token_dedup: bool = True  # deduplicate routed tokens per remote destination chip
     coll_span: str = "log"  # "log" | "linear" | "measured" | "bound"
-    # Memory sizing
+    # Memory sizing & conservation guardrails
     use_physical_hbm: bool = True  # 24.0 GiB/core (j90/plan2) vs 22.35 GiB/core conservative
     prefill_indexer_only: bool = False  # Prefill pool holds only compressed indexer keys in HBM
     max_num_seqs_per_group: int = 16
     snapshot_bank_per_group: int = 16
+    measured_non_kv_hbm_gib: float | None = None  # measured (hbm_constructed - weights - kv_pool) per core
+    kv_tokens_override: int | None = None  # pin exact served num_blocks * block_size per DP group
+    host_kv_gib_per_rank: float = 0.0  # per-rank host DRAM KV tier budget
+    staging_gib_per_rank: float = 0.0  # per-rank async handoff / restore staging buffers
+    snapshots_per_session: float = 3.0  # served prefix snapshots per session (S, S-2048, S-512)
+    effective_cache_factor: float = 1.0  # derating for raw units, snapshot placement & fragmentation
     hardware: str = "trn2_48xl"
 
     def with_(self, **kw: Any) -> "QwenDesignConfig":
@@ -134,8 +141,8 @@ class QwenRooflineModel:
         return QwenRooflineModel(self.cfg, bench_rows=rows_or_path)
 
     # ---------------------------------------------------------------------------------------- HBM plan
-    def memory_plan(self) -> dict[str, Any]:
-        """Per-rank HBM budget & KV / indexer token capacity for this pool."""
+    def hbm_budget(self) -> CoreHbmBudget:
+        """Per-logical-core HBM conservation budget (`CoreHbmBudget`) for this pool."""
         c = self.cfg
         lay = c.layout
         hbm_gib = self.hw.hbm_gib_physical_per_core if c.use_physical_hbm else self.hw.hbm_gib_per_core
@@ -156,27 +163,82 @@ class QwenRooflineModel:
             4 if c.role == "prefill" else c.snapshot_bank_per_group
         )
         st_gib = n_slots * st_slot * (1.08 if c.mtp_k > 0 else 1.0) / M.GIB
-        ws_gib = 1.05 + (0.25 + 0.18 * c.mtp_k if c.mtp_k > 0 else 0.0) + (0.60 if c.role == "prefill" else 0.0)
-        room_gib = max(0.0, hbm_gib - w_gib - st_gib - ws_gib)
+        if c.measured_non_kv_hbm_gib is not None:
+            ws_gib = max(0.0, c.measured_non_kv_hbm_gib - st_gib)
+        else:
+            ws_gib = 1.05 + (0.25 + 0.18 * c.mtp_k if c.mtp_k > 0 else 0.0) + (0.60 if c.role == "prefill" else 0.0)
 
         if c.role == "prefill" and c.prefill_indexer_only:
             kv_b_rank = INDEXER_BYTES_12L / lay.tp
         else:
             kv_b_rank = (KV_BYTES_13L if c.mtp_k > 0 else KV_BYTES_12L) / lay.tp
 
-        tok_per_grp = int(room_gib * M.GIB / kv_b_rank) // M.BLOCK * M.BLOCK
-        tok_replica = tok_per_grp * lay.dp
+        if c.kv_tokens_override is not None:
+            tok_per_grp = int(c.kv_tokens_override)
+            kv_gib = tok_per_grp * kv_b_rank / M.GIB
+        else:
+            room_gib = max(0.0, hbm_gib - w_gib - st_gib - ws_gib)
+            tok_per_grp = int(room_gib * M.GIB / kv_b_rank) // M.BLOCK * M.BLOCK
+            kv_gib = tok_per_grp * kv_b_rank / M.GIB
+
         min_tok = 65_536 if c.role == "prefill" else 262_144
+        return CoreHbmBudget(
+            role=c.role,
+            chips_per_replica=int(lay.world // self.hw.logical_cores_per_chip),
+            replicas=lay.replicas,
+            dp=lay.dp,
+            usable_hbm_gib=hbm_gib,
+            weights_gib=w_gib,
+            state_slots_gib=st_gib,
+            runtime_workspace_gib=ws_gib,
+            kv_pool_gib=kv_gib,
+            kv_bytes_per_token_per_core=kv_b_rank,
+            kv_tokens_per_group=tok_per_grp,
+            min_kv_tokens_per_group=min_tok,
+            block_size=M.BLOCK,
+            effective_cache_factor=c.effective_cache_factor,
+        )
+
+    def host_ram_allocation(self) -> HostRamPoolAllocation:
+        """Per-pool host DRAM allocation (rank processes + host KV tier + staging buffers)."""
+        c = self.cfg
+        lay = c.layout
+        kv_b_rank = (KV_BYTES_13L if c.mtp_k > 0 else KV_BYTES_12L) / lay.tp
+        st_slot = STATE_BYTES_TP8 * (8.0 / lay.tp) * (1.08 if c.mtp_k > 0 else 1.0)
+        return HostRamPoolAllocation(
+            role=c.role,
+            replicas=lay.replicas,
+            ranks_per_replica=lay.world,
+            host_kv_gib_per_rank=c.host_kv_gib_per_rank,
+            kv_bytes_per_token_per_rank=kv_b_rank,
+            staging_gib_per_rank=c.staging_gib_per_rank,
+            snapshot_bytes_per_session_per_rank=st_slot,
+            snapshots_per_session=c.snapshots_per_session,
+            effective_cache_factor=c.effective_cache_factor,
+            block_size=M.BLOCK,
+        )
+
+    def memory_plan(self) -> dict[str, Any]:
+        """Per-rank HBM budget & KV / indexer token capacity for this pool."""
+        c = self.cfg
+        lay = c.layout
+        b = self.hbm_budget()
+        ha = self.host_ram_allocation()
+        host_tok_per_grp = ha.effective_tokens_per_rank()
         return {
-            "hbm_gib_per_core": hbm_gib,
-            "weights_gib": round(w_gib, 3),
-            "state_gib": round(st_gib, 3),
-            "workspace_gib": round(ws_gib, 3),
-            "kv_gib": round(room_gib, 3),
-            "kv_tokens_per_group": tok_per_grp,
-            "kv_tokens_replica": tok_replica,
+            "hbm_gib_per_core": b.usable_hbm_gib,
+            "weights_gib": round(b.weights_gib, 3),
+            "state_gib": round(b.state_slots_gib, 3),
+            "workspace_gib": round(b.runtime_workspace_gib, 3),
+            "kv_gib": round(b.kv_pool_gib, 3),
+            "free_gib": round(b.free_gib, 3),
+            "kv_tokens_per_group": b.kv_tokens_per_group,
+            "effective_kv_tokens_per_group": b.effective_kv_tokens_per_group,
+            "kv_tokens_replica": b.kv_tokens_per_group * lay.dp,
+            "host_kv_gib_per_rank": c.host_kv_gib_per_rank,
+            "host_kv_tokens_per_group": host_tok_per_grp,
             "indexer_only": bool(c.role == "prefill" and c.prefill_indexer_only),
-            "fits": room_gib > 0.0 and tok_per_grp >= min_tok,
+            "fits": b.fits,
         }
 
     # ---------------------------------------------------------------------------------------- ops

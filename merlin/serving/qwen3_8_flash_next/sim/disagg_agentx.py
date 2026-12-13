@@ -8,13 +8,15 @@ corpus and accounting rules.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from merlin.sim import agentx_corpus as AC
 from merlin.sim.agentx_harness import AgentXHarness, percentile
-from merlin.sim.disagg import DisaggClusterRunner, LinkSpec, PoolSpec
+from merlin.sim.disagg import DisaggClusterRunner, LinkSpec, PoolSpec, ScaledCostModel
+from merlin.sim.explore import CacheCliffResult
+from merlin.sim.memory import ClusterMemoryAudit, audit_cluster_memory
 from merlin.sim.schema import KernelRow, KernelTable
 
 from .roofline_model import GOLDEN_AL, KV_BYTES_12L, KV_BYTES_13L, QwenDesignConfig, QwenRooflineModel
@@ -34,6 +36,15 @@ class QwenClusterDesign:
     link_pipelined: bool = True
     prefill_indexer_resident: bool = True
     stochastic_mtp: bool = True
+    # Conservation guardrails & joint stress controls
+    shm_arena_gib: float = 0.0  # total POSIX shm P->D handoff arenas across the node
+    rank_rss_gib: float | None = None  # override Hardware.default_rank_rss_gib
+    effective_cache_factor: float = 1.0  # cluster-wide multiplier on effective cache capacity
+    step_time_scale: float = 1.0  # multiplier on all step times (e.g. 1.30 for cliff stress test)
+    strict_memory: bool = True
+
+    def with_(self, **kw: Any) -> "QwenClusterDesign":
+        return replace(self, **kw)
 
     @property
     def total_chips(self) -> int:
@@ -44,6 +55,29 @@ class QwenClusterDesign:
     @property
     def disaggregated(self) -> bool:
         return self.prefill_cfg is not None
+
+
+def audit_qwen_cluster_memory(
+    design: QwenClusterDesign,
+    *,
+    bench_rows: KernelTable | list[KernelRow] | Path | str | None = None,
+) -> ClusterMemoryAudit:
+    """Compute machine-wide chip, per-core HBM, and Host-RAM/PSS conservation audit for `design`."""
+    d_model = QwenRooflineModel(design.decode_cfg, bench_rows=bench_rows)
+    budgets = [d_model.hbm_budget()]
+    allocs = [d_model.host_ram_allocation()]
+    if design.prefill_cfg is not None:
+        p_model = QwenRooflineModel(design.prefill_cfg, bench_rows=bench_rows)
+        budgets.insert(0, p_model.hbm_budget())
+        allocs.insert(0, p_model.host_ram_allocation())
+    return audit_cluster_memory(
+        d_model.hw,
+        hbm_budgets=budgets,
+        host_allocs=allocs,
+        chips_used=design.total_chips,
+        shm_arena_gib=design.shm_arena_gib,
+        rank_rss_gib=design.rank_rss_gib,
+    )
 
 
 class QwenDisaggAgentX(AgentXHarness):
@@ -65,6 +99,8 @@ class QwenDisaggAgentX(AgentXHarness):
         d_cfg = design.decode_cfg
         self.decode_model = QwenRooflineModel(d_cfg, bench_rows=bench_rows)
         self.decode_mem = self.decode_model.memory_plan()
+        d_budget = self.decode_model.hbm_budget()
+        d_host = self.decode_model.host_ram_allocation()
 
         d_spec = PoolSpec(
             role="decode" if design.disaggregated else "unified",
@@ -79,16 +115,27 @@ class QwenDisaggAgentX(AgentXHarness):
             mtp_k=d_cfg.mtp_k,
             al=GOLDEN_AL[d_cfg.mtp_k],
             stochastic_mtp=design.stochastic_mtp,
+            host_kv_gib_per_rank=d_cfg.host_kv_gib_per_rank,
+            host_kv_tokens_per_group=self.decode_mem["host_kv_tokens_per_group"],
+            staging_gib_per_rank=d_cfg.staging_gib_per_rank,
+            effective_cache_factor=d_cfg.effective_cache_factor * design.effective_cache_factor,
+            hbm_budget=d_budget,
         )
 
         p_spec = None
         p_model = None
         self.prefill_mem: dict[str, Any] | None = None
+        hbm_budgets = [d_budget]
+        host_allocs = [d_host]
         if design.disaggregated:
             assert design.prefill_cfg is not None
             p_cfg = design.prefill_cfg
             p_model = QwenRooflineModel(p_cfg, bench_rows=bench_rows)
             self.prefill_mem = p_model.memory_plan()
+            p_budget = p_model.hbm_budget()
+            p_host = p_model.host_ram_allocation()
+            hbm_budgets.insert(0, p_budget)
+            host_allocs.insert(0, p_host)
             p_spec = PoolSpec(
                 role="prefill",
                 chips_per_replica=int(p_cfg.layout.world // 4),
@@ -100,7 +147,21 @@ class QwenDisaggAgentX(AgentXHarness):
                 max_prefill_tokens_per_group=design.max_prefill_tokens_per_group,
                 mtp_k=p_cfg.mtp_k,
                 al=1.0,
+                host_kv_gib_per_rank=p_cfg.host_kv_gib_per_rank,
+                host_kv_tokens_per_group=self.prefill_mem["host_kv_tokens_per_group"],
+                staging_gib_per_rank=p_cfg.staging_gib_per_rank,
+                effective_cache_factor=p_cfg.effective_cache_factor * design.effective_cache_factor,
+                hbm_budget=p_budget,
             )
+
+        self.memory_audit = audit_cluster_memory(
+            self.decode_model.hw,
+            hbm_budgets=hbm_budgets,
+            host_allocs=host_allocs,
+            chips_used=design.total_chips,
+            shm_arena_gib=design.shm_arena_gib,
+            rank_rss_gib=design.rank_rss_gib,
+        )
 
         kv_b = KV_BYTES_13L if d_cfg.mtp_k > 0 else KV_BYTES_12L
         link = LinkSpec(
@@ -111,14 +172,24 @@ class QwenDisaggAgentX(AgentXHarness):
             prefill_indexer_resident=design.prefill_indexer_resident,
             sparse_fetch_bytes_per_turn=100e6,
         )
+        d_cost = ScaledCostModel(self.decode_model, design.step_time_scale) if design.step_time_scale != 1.0 else self.decode_model
+        p_cost = (
+            ScaledCostModel(p_model, design.step_time_scale)
+            if (p_model is not None and design.step_time_scale != 1.0)
+            else p_model
+        )
         runner = DisaggClusterRunner(
             hw=self.decode_model.hw,
             decode_spec=d_spec,
-            decode_cost=self.decode_model,
+            decode_cost=d_cost,
             prefill_spec=p_spec,
-            prefill_cost=p_model,
+            prefill_cost=p_cost,
             link=link,
             seed=seed,
+            memory_audit=self.memory_audit,
+            shm_arena_gib=design.shm_arena_gib,
+            rank_rss_gib=design.rank_rss_gib,
+            strict_memory=design.strict_memory,
         )
         super().__init__(
             runner,
@@ -210,6 +281,7 @@ class QwenDisaggAgentX(AgentXHarness):
             "cache": r.cache_stats(),
             "memory_decode": self.decode_mem,
             "memory_prefill": self.prefill_mem,
+            "memory_audit": self.memory_audit.to_dict(),
             "steps": {k: v - at["steps"].get(k, 0) for k, v in r.steps.items()},
             "breakdown_ms": {k: round(v, 2) for k, v in sorted(br.items()) if v > 0},
         }
@@ -241,3 +313,58 @@ def run_disagg_agentx(
         bench_rows=bench_rows,
     )
     return h.run()
+
+
+def run_cache_cliff_stress(
+    design: QwenClusterDesign,
+    *,
+    lanes: int,
+    rows: list[dict] | None = None,
+    corpus: Path | str | None = None,
+    cache_scale: float = 0.5,
+    step_scale: float = 1.3,
+    window_s: float = 900.0,
+    grace_s: float = 30.0,
+    warmup_per_lane: int = 2,
+    seed: int = AC.SEED,
+    bench_rows: KernelTable | list[KernelRow] | Path | str | None = None,
+    base_result: dict[str, Any] | None = None,
+) -> CacheCliffResult:
+    """Joint `(cache_scale, step_scale)` stress test detecting prefix-cache thrashing cliffs."""
+    if rows is None:
+        rows = AC.load_corpus(corpus, spec=AC.CORPUS_256K if corpus is not None else None)
+    base = base_result or run_disagg_agentx(
+        design,
+        lanes=lanes,
+        rows=rows,
+        window_s=window_s,
+        grace_s=grace_s,
+        warmup_per_lane=warmup_per_lane,
+        seed=seed,
+        bench_rows=bench_rows,
+    )
+    stressed_design = design.with_(
+        effective_cache_factor=design.effective_cache_factor * cache_scale,
+        step_time_scale=design.step_time_scale * step_scale,
+    )
+    stressed = run_disagg_agentx(
+        stressed_design,
+        lanes=lanes,
+        rows=rows,
+        window_s=window_s,
+        grace_s=grace_s,
+        warmup_per_lane=warmup_per_lane,
+        seed=seed,
+        bench_rows=bench_rows,
+    )
+    return CacheCliffResult(
+        name=design.name,
+        cache_scale=cache_scale,
+        step_scale=step_scale,
+        base_tok_s_per_chip=base["total_tok_s_per_chip"],
+        cliff_tok_s_per_chip=stressed["total_tok_s_per_chip"],
+        base_cache_hit=base["cache_hit"],
+        cliff_cache_hit=stressed["cache_hit"],
+        base_ttft_p50_s=base["ttft_p50_s"],
+        cliff_ttft_p50_s=stressed["ttft_p50_s"],
+    )

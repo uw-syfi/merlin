@@ -24,8 +24,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .hardware import Hardware
+from .memory import ClusterMemoryAudit, CoreHbmBudget, HostRamPoolAllocation, audit_cluster_memory
 from .runner import VirtualClock
-from .schema import StepCostModel, StepSummary
+from .schema import StepCost, StepCostModel, StepSummary
 
 BLOCK_TOKENS = 32
 
@@ -47,10 +48,43 @@ class PoolSpec:
     al: float = 1.0  # expected accepted tokens per decode step (1.0 when mtp_k=0)
     stochastic_mtp: bool = True
     block_size: int = BLOCK_TOKENS
+    # Host-tier capacity & effective cache derating (snapshot overhead, raw units, fragmentation)
+    host_kv_gib_per_rank: float = 0.0
+    host_kv_tokens_per_group: int = 0
+    staging_gib_per_rank: float = 0.0
+    effective_cache_factor: float = 1.0
+    hbm_budget: CoreHbmBudget | None = None
 
     @property
     def total_chips(self) -> int:
         return self.chips_per_replica * self.replicas
+
+    @property
+    def effective_cache_tokens_per_group(self) -> int:
+        raw = self.kv_tokens_per_group + self.host_kv_tokens_per_group
+        eff = int(max(self.block_size, raw * self.effective_cache_factor))
+        return max(self.block_size, (eff // self.block_size) * self.block_size)
+
+
+class ScaledCostModel:
+    """Thin `StepCostModel` wrapper that scales step times by `scale` (for joint cache-cliff stress tests)."""
+
+    def __init__(self, base: StepCostModel, scale: float = 1.0) -> None:
+        if scale <= 0.0:
+            raise ValueError(f"step scale must be > 0, got {scale}")
+        self.base = base
+        self.scale = scale
+        self.name = f"{getattr(base, 'name', 'cost')}*x{scale:.2f}"
+
+    def price_step(self, step: StepSummary) -> StepCost:
+        c = self.base.price_step(step)
+        if self.scale == 1.0:
+            return c
+        return StepCost(
+            device_ms=c.device_ms * self.scale,
+            host_ms=c.host_ms * self.scale,
+            breakdown={k: v * self.scale for k, v in c.breakdown.items()},
+        )
 
 
 @dataclass(frozen=True)
@@ -375,7 +409,9 @@ class DecodeReplica:
         self.clock = VirtualClock()
         self.sched = _ReplicaSchedHandle(self)
         self.rng = random.Random(seed + replica_id * 997)
-        self.caches = [_GroupPrefixCache(spec.kv_tokens_per_group, spec.block_size) for _ in range(spec.dp)]
+        self.caches = [
+            _GroupPrefixCache(spec.effective_cache_tokens_per_group, spec.block_size) for _ in range(spec.dp)
+        ]
         self.running: list[list[_DisaggReq]] = [[] for _ in range(spec.dp)]
         self.waiting: list[list[_DisaggReq]] = [[] for _ in range(spec.dp)]
         self.inbound: list[_DisaggReq] = []  # in-flight P->D handoffs sorted/checked by t_ready_s
@@ -547,7 +583,9 @@ class UnifiedReplica:
         self.clock = VirtualClock()
         self.sched = _ReplicaSchedHandle(self)
         self.rng = random.Random(seed + replica_id * 997)
-        self.caches = [_GroupPrefixCache(spec.kv_tokens_per_group, spec.block_size) for _ in range(spec.dp)]
+        self.caches = [
+            _GroupPrefixCache(spec.effective_cache_tokens_per_group, spec.block_size) for _ in range(spec.dp)
+        ]
         self.prefilling: list[list[_DisaggReq]] = [[] for _ in range(spec.dp)]
         self.decoding: list[list[_DisaggReq]] = [[] for _ in range(spec.dp)]
         self.waiting: list[list[_DisaggReq]] = [[] for _ in range(spec.dp)]
@@ -775,12 +813,48 @@ class DisaggClusterRunner:
         prefill_cost: StepCostModel | None = None,
         link: LinkSpec | None = None,
         seed: int = 42,
+        memory_audit: ClusterMemoryAudit | None = None,
+        shm_arena_gib: float = 0.0,
+        rank_rss_gib: float | None = None,
+        strict_memory: bool = True,
     ) -> None:
         self.hw = hw
         self.prefill_spec = prefill_spec
         self.decode_spec = decode_spec
         self.link = link or LinkSpec()
         self.disaggregated = prefill_spec is not None
+
+        self.total_chips = (prefill_spec.total_chips if prefill_spec else 0) + decode_spec.total_chips
+        self.memory_audit: ClusterMemoryAudit | None = memory_audit
+        if self.memory_audit is None:
+            specs = [s for s in (prefill_spec, decode_spec) if s is not None]
+            budgets = [s.hbm_budget for s in specs if s.hbm_budget is not None]
+            has_host_alloc = any(
+                s.host_kv_gib_per_rank > 0.0 or s.staging_gib_per_rank > 0.0 for s in specs
+            ) or shm_arena_gib > 0.0
+            if budgets or has_host_alloc or self.total_chips > hw.chips:
+                allocs = [
+                    HostRamPoolAllocation(
+                        role=s.role,
+                        replicas=s.replicas,
+                        ranks_per_replica=s.chips_per_replica * hw.logical_cores_per_chip,
+                        host_kv_gib_per_rank=s.host_kv_gib_per_rank,
+                        staging_gib_per_rank=s.staging_gib_per_rank,
+                        effective_cache_factor=s.effective_cache_factor,
+                        block_size=s.block_size,
+                    )
+                    for s in specs
+                ]
+                self.memory_audit = audit_cluster_memory(
+                    hw,
+                    hbm_budgets=budgets,
+                    host_allocs=allocs,
+                    chips_used=self.total_chips,
+                    shm_arena_gib=shm_arena_gib,
+                    rank_rss_gib=rank_rss_gib,
+                )
+        if strict_memory and self.memory_audit is not None and not self.memory_audit.fits:
+            raise ValueError(self.memory_audit.format_summary())
 
         self.prefill_replicas: list[PrefillReplica] = []
         self.decode_replicas: list[DecodeReplica] = []
@@ -807,7 +881,6 @@ class DisaggClusterRunner:
                 self.replicas.append(ur)
                 rid_counter += 1
 
-        self.total_chips = (prefill_spec.total_chips if prefill_spec else 0) + decode_spec.total_chips
         self.reqs: dict[int, _DisaggReq] = {}
         self.sticky_replica: OrderedDict[Any, int] = OrderedDict()
         self.breakdown_ms: dict[str, float] = {}

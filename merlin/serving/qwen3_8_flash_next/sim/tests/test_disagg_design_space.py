@@ -10,7 +10,12 @@ import unittest
 from pathlib import Path
 
 from merlin.serving.qwen3_8_flash_next.sim import model as M
-from merlin.serving.qwen3_8_flash_next.sim.disagg_agentx import QwenClusterDesign, run_disagg_agentx
+from merlin.serving.qwen3_8_flash_next.sim.disagg_agentx import (
+    QwenClusterDesign,
+    audit_qwen_cluster_memory,
+    run_cache_cliff_stress,
+    run_disagg_agentx,
+)
 from merlin.serving.qwen3_8_flash_next.sim.explore_qwen import (
     default_candidates,
     evaluate_grid,
@@ -128,6 +133,62 @@ class TestQwenDisaggDesignSpace(unittest.TestCase):
         self.assertTrue(all(p.fits_hbm for p in pts))
         front = pareto_frontier(pts)
         self.assertGreaterEqual(len(front), 1)
+
+    def test_qwen_memory_conservation_override_and_cache_cliff(self):
+        # 1. Measured non-KV HBM + kv_tokens_override pins served capacities accurately
+        served_dec = QwenDesignConfig(
+            layout=M.Layout(tp=4, dp=8, ep=32, replicas=1),
+            role="decode",
+            mtp_k=2,
+            use_physical_hbm=False,
+            measured_non_kv_hbm_gib=3.5,
+            kv_tokens_override=1_179_648,
+            effective_cache_factor=0.80,
+        )
+        m_dec = QwenRooflineModel(served_dec).memory_plan()
+        self.assertTrue(m_dec["fits"])
+        self.assertEqual(m_dec["kv_tokens_per_group"], 1_179_648)
+        self.assertLess(m_dec["effective_kv_tokens_per_group"], 1_179_648)
+
+        # 2. Over-allocating host KV across 2x4c prefill + 8c decode + 192 GiB shm arena trips Host RAM conservation
+        bad_design = QwenClusterDesign(
+            name="over_host_pd16",
+            prefill_cfg=QwenDesignConfig(
+                layout=M.Layout(tp=4, dp=4, ep=16, replicas=2),
+                role="prefill",
+                mtp_k=2,
+                host_kv_gib_per_rank=40.0,  # 32 x 40 = 1,280 GiB + 192 arena + 416 RSS > 1,400 GiB cap
+            ),
+            decode_cfg=served_dec,
+            shm_arena_gib=192.0,
+        )
+        audit = audit_qwen_cluster_memory(bad_design)
+        self.assertFalse(audit.fits_host_ram)
+        rows = synthetic_agentx_rows(n=12, seed=7)
+        with self.assertRaises(ValueError):
+            run_disagg_agentx(bad_design, lanes=16, rows=rows, window_s=40.0, grace_s=10.0, warmup_per_lane=1)
+        pts_bad = evaluate_grid([(bad_design, [16])], rows, window_s=40.0, grace_s=10.0, warmup_per_lane=1)
+        self.assertEqual(len(pts_bad), 1)
+        self.assertFalse(pts_bad[0].fits_host_ram)
+        self.assertEqual(pareto_frontier(pts_bad), [])
+
+        # 3. Feasible design runs cache-cliff stress test (0.5x cache, 1.3x step) cleanly
+        good_design = bad_design.with_(
+            name="feasible_pd16",
+            prefill_cfg=bad_design.prefill_cfg.with_(host_kv_gib_per_rank=24.0),
+            shm_arena_gib=64.0,
+        )
+        self.assertTrue(audit_qwen_cluster_memory(good_design).fits)
+        cliff = run_cache_cliff_stress(
+            good_design, lanes=16, rows=rows, cache_scale=0.5, step_scale=1.3, window_s=60.0, grace_s=15.0, warmup_per_lane=1
+        )
+        self.assertGreater(cliff.base_tok_s_per_chip, 0.0)
+        self.assertGreater(cliff.cliff_tok_s_per_chip, 0.0)
+        self.assertLess(cliff.cliff_tok_s_per_chip, cliff.base_tok_s_per_chip)
+        pts_cliff = evaluate_grid(
+            [(good_design, [16])], rows, window_s=60.0, grace_s=15.0, warmup_per_lane=1, cliff_check=True
+        )
+        self.assertIsNotNone(pts_cliff[0].cliff_retention)
 
 
 if __name__ == "__main__":

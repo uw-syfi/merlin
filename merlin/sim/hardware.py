@@ -26,6 +26,8 @@ class Hardware:
     host_dram_gib: float
     host_fill_gbs_per_rank: float
     host_spill_gbs_per_rank: float
+    host_pss_cap_gib: float = 0.0
+    default_rank_rss_gib: float = 6.5
     collective_alpha_us: dict = field(default_factory=dict)
     collective_beta_gbs: float = 0.0
     usd_per_chip_hour: float = 0.0

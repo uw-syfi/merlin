@@ -17,6 +17,42 @@ from .hardware import Hardware
 
 
 @dataclass(frozen=True)
+class CacheCliffResult:
+    """Joint `(cache_scale, step_scale)` stress test detecting nonlinear prefix-cache thrashing cliffs."""
+
+    name: str
+    cache_scale: float
+    step_scale: float
+    base_tok_s_per_chip: float
+    cliff_tok_s_per_chip: float
+    base_cache_hit: float
+    cliff_cache_hit: float
+    base_ttft_p50_s: float
+    cliff_ttft_p50_s: float
+
+    @property
+    def retention_ratio(self) -> float:
+        return self.cliff_tok_s_per_chip / max(1e-9, self.base_tok_s_per_chip)
+
+    @property
+    def hit_drop(self) -> float:
+        return self.base_cache_hit - self.cliff_cache_hit
+
+    @property
+    def is_cliff(self) -> bool:
+        """True when throughput drops faster than linear `1 / step_scale` (retention < 0.65 at 1.3x step)."""
+        return self.retention_ratio < 0.65
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "retention_ratio": round(self.retention_ratio, 4),
+            "hit_drop": round(self.hit_drop, 4),
+            "is_cliff": self.is_cliff,
+        }
+
+
+@dataclass(frozen=True)
 class DesignPoint:
     """Standardized evaluation result of one candidate serving architecture."""
 
@@ -38,7 +74,13 @@ class DesignPoint:
     decode_pool_util: float = 0.0
     prefill_pack_eff: float = 1.0
     mean_p2d_exposed_ms: float = 0.0
+    fits_host_ram: bool = True
+    cliff_retention: float | None = None
     meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def feasible(self) -> bool:
+        return self.fits_hbm and self.fits_host_ram
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -51,7 +93,7 @@ def pareto_frontier(
     y_attr: str = "mtok_per_usd",
 ) -> list[DesignPoint]:
     """Return non-dominated feasible points maximizing both `x_attr` (interactivity) and `y_attr` (Mtok/$)."""
-    feasible = [p for p in points if p.fits_hbm and getattr(p, y_attr) > 0 and getattr(p, x_attr) > 0]
+    feasible = [p for p in points if p.feasible and getattr(p, y_attr) > 0 and getattr(p, x_attr) > 0]
     # Sort descending by y_attr (tie-break descending by x_attr), sweep keeping strictly increasing x_attr.
     ordered = sorted(feasible, key=lambda p: (-getattr(p, y_attr), -getattr(p, x_attr)))
     frontier: list[DesignPoint] = []
@@ -102,23 +144,35 @@ def format_pareto_table(
     h200_c24_mtok = refs.get("h200_fp8:c24", {}).get("mtok_per_usd", 160.7)
     h200_c64_mtok = refs.get("h200_fp8:c64", {}).get("mtok_per_usd", 221.2)
 
-    lines = [
+    show_cliff = any(p.cliff_retention is not None for p in rows)
+    hdr = (
         f"{'*':1s} {'Design':34s} {'Ch':>2s} {'C':>3s} {'k':>1s} {'Tier':12s} | "
-        f"{'t/s/c':>6s} {'Mtok/$':>6s} {'vsC24':>5s} {'vsC64':>5s} | {'p50':>5s} {'p90':>5s} {'TTFT':>5s} | {'Hit':>4s} {'Pack':>4s}",
-        "-" * 124,
-    ]
+        f"{'t/s/c':>6s} {'Mtok/$':>6s} {'vsC24':>5s} {'vsC64':>5s} | {'p50':>5s} {'p90':>5s} {'TTFT':>5s} | {'Hit':>4s} {'Pack':>4s}"
+        + (" | Cliff" if show_cliff else "")
+    )
+    width = 132 if show_cliff else 124
+    lines = [hdr, "-" * width]
     for p in sorted(rows, key=lambda x: (-x.mtok_per_usd, -x.intvty_p50)):
         star = "*" if (p.name, p.lanes, p.mtp_k, p.eff_tier) in front_names else " "
         if not p.fits_hbm:
             lines.append(f"{'X':1s} {p.name:34s} {p.chips:2d} {p.lanes:3d} {p.mtp_k:1d} {p.eff_tier:12s} | OOM / HBM INFEASIBLE")
             continue
+        if not p.fits_host_ram:
+            lines.append(f"{'X':1s} {p.name:34s} {p.chips:2d} {p.lanes:3d} {p.mtp_k:1d} {p.eff_tier:12s} | OOM / HOST RAM INFEASIBLE")
+            continue
+        cliff_s = (
+            f" | {p.cliff_retention * 100:4.0f}%"
+            if (show_cliff and p.cliff_retention is not None)
+            else (" |   n/a" if show_cliff else "")
+        )
         lines.append(
             f"{star:1s} {p.name:34s} {p.chips:2d} {p.lanes:3d} {p.mtp_k:1d} {p.eff_tier:12s} | "
             f"{p.total_tok_s_per_chip:6.0f} {p.mtok_per_usd:6.1f} {p.mtok_per_usd / h200_c24_mtok:4.2f}x {p.mtok_per_usd / h200_c64_mtok:4.2f}x | "
             f"{p.intvty_p50:5.1f} {p.intvty_p90:5.1f} {p.ttft_p50_s:4.1f}s | {p.cache_hit * 100:3.0f}% {p.prefill_pack_eff * 100:3.0f}%"
+            + cliff_s
         )
     if refs:
-        lines.append("-" * 124)
+        lines.append("-" * width)
         for label, r in refs.items():
             lines.append(
                 f"R {label:34s}  -   - - {'reference':12s} | "

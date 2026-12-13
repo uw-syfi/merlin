@@ -14,16 +14,23 @@ from merlin.sim import (
     ALL_SIM_KINDS,
     HYBRID_KERNEL_KINDS,
     SERVINGSTUDIO_KINDS,
+    CacheCliffResult,
+    CoreHbmBudget,
     DesignPoint,
     DisaggClusterRunner,
     EngineOp,
+    HostRamPoolAllocation,
     KernelRow,
     KernelTable,
     LinkSpec,
     PoolSpec,
+    ScaledCostModel,
     StepCost,
     StepSummary,
+    audit_cluster_memory,
     build_servingstudio_import_cmd,
+    check_cluster_memory,
+    diff_served_capacities,
     filter_servingstudio_rows,
     format_pareto_table,
     load_hardware,
@@ -217,6 +224,101 @@ class TestSimDesignSpace(unittest.TestCase):
             write_explore_report(out, pts, hw)
             data = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(len(data["pareto_frontier"]), 2)
+
+    def test_memory_conservation_guardrails_and_served_diff(self):
+        hw = load_hardware("trn2_48xl")
+
+        # 1. Catch Plan-42-style impossible per-pool host RAM (2 pools x 16 ranks x 62.5 GiB = 2,000 GiB > 1,400 GiB cap)
+        bad_allocs = [
+            HostRamPoolAllocation(role="prefill", replicas=2, ranks_per_replica=16, host_kv_gib_per_rank=62.5),
+            HostRamPoolAllocation(role="decode", replicas=1, ranks_per_replica=32, host_kv_gib_per_rank=0.0),
+        ]
+        audit_bad = audit_cluster_memory(hw, host_allocs=bad_allocs, shm_arena_gib=192.0)
+        self.assertFalse(audit_bad.fits_host_ram)
+        self.assertFalse(audit_bad.fits)
+        with self.assertRaises(ValueError):
+            check_cluster_memory(hw, host_allocs=bad_allocs, shm_arena_gib=192.0)
+
+        # 2. DisaggClusterRunner enforces host-RAM and chip conservation by default
+        p_over = PoolSpec(
+            role="prefill", chips_per_replica=4, replicas=2, dp=4, host_kv_gib_per_rank=45.0
+        )
+        d_ok = PoolSpec(role="decode", chips_per_replica=8, replicas=1, dp=8, kv_tokens_per_group=500_000)
+        with self.assertRaises(ValueError):
+            DisaggClusterRunner(
+                hw=hw,
+                prefill_spec=p_over,
+                prefill_cost=_LinearCost("p"),
+                decode_spec=d_ok,
+                decode_cost=_LinearCost("d"),
+                shm_arena_gib=192.0,
+            )
+
+        # 3. Valid 16-chip P/D allocation fits inside 1,400 GiB PSS cap (26 GiB/rank x 32 + 64 GiB arena + 64x6.5 RSS = 1,316 GiB)
+        ok_allocs = [
+            HostRamPoolAllocation(
+                role="prefill",
+                replicas=2,
+                ranks_per_replica=16,
+                host_kv_gib_per_rank=26.0,
+                kv_bytes_per_token_per_rank=29_120.0 / 4.0,
+                snapshot_bytes_per_session_per_rank=30e6,
+                snapshots_per_session=3.0,
+                effective_cache_factor=0.75,
+            ),
+            HostRamPoolAllocation(role="decode", replicas=1, ranks_per_replica=32, host_kv_gib_per_rank=0.0),
+        ]
+        audit_ok = check_cluster_memory(hw, host_allocs=ok_allocs, shm_arena_gib=64.0)
+        self.assertTrue(audit_ok.fits)
+        self.assertGreater(audit_ok.host_headroom_gib, 0.0)
+        # Snapshot + derating strictly reduces effective tokens vs naive bytes / kv_bytes
+        naive_tok = int(26.0 * (1 << 30) / (29_120.0 / 4.0))
+        self.assertLess(ok_allocs[0].effective_tokens_per_rank(), naive_tok * 0.70)
+
+        # 4. Per-core HBM overflow raises ValueError
+        hbm_bad = CoreHbmBudget(
+            role="decode",
+            chips_per_replica=8,
+            replicas=1,
+            dp=8,
+            usable_hbm_gib=22.35,
+            weights_gib=10.0,
+            state_slots_gib=3.0,
+            runtime_workspace_gib=4.0,
+            kv_pool_gib=8.0,
+            kv_bytes_per_token_per_core=7280.0,
+            kv_tokens_per_group=1_180_000,
+        )
+        self.assertFalse(hbm_bad.fits)
+        with self.assertRaises(ValueError):
+            check_cluster_memory(hw, hbm_budgets=[hbm_bad])
+
+        # 5. diff_served_capacities catches >10% drift
+        mismatches = diff_served_capacities(
+            {"prefill_host_gib": 1000.0, "decode_kv_tok": 2_110_000.0, "max_seqs": 8.0},
+            {"prefill_host_gib": 256.0, "decode_kv_tok": 1_180_000.0, "max_seqs": 8.0},
+        )
+        self.assertEqual(len(mismatches), 2)
+
+        # 6. Pareto frontier excludes host-RAM-infeasible points and renders cliff column
+        pts = [
+            DesignPoint("host_oom", True, "varlen", 16, 144, 2, "target", True, 20000, 124.0, 30.0, 20.0, 5.0, 0.90, fits_host_ram=False),
+            DesignPoint("ok_pt", True, "varlen", 16, 144, 2, "target", True, 12000, 74.5, 25.0, 18.0, 8.0, 0.85, fits_host_ram=True, cliff_retention=0.72),
+        ]
+        self.assertEqual([p.name for p in pareto_frontier(pts)], ["ok_pt"])
+        tbl = format_pareto_table(pts, hw)
+        self.assertIn("OOM / HOST RAM INFEASIBLE", tbl)
+        self.assertIn("Cliff", tbl)
+
+        # 7. ScaledCostModel scales both device and host ms cleanly
+        base_c = _LinearCost("c", pre_ms=10.0, dec_ms=20.0)
+        sc = ScaledCostModel(base_c, 1.3)
+        c1 = sc.price_step(StepSummary(step_kind="decode", groups_total=1, groups_busy=1, decode_rows=4))
+        self.assertAlmostEqual(c1.device_ms, 26.0)
+        self.assertAlmostEqual(c1.host_ms, 0.65)
+        cliff = CacheCliffResult("x", 0.5, 1.3, 10000.0, 5000.0, 0.88, 0.60, 10.0, 80.0)
+        self.assertTrue(cliff.is_cliff)
+        self.assertAlmostEqual(cliff.retention_ratio, 0.5)
 
 
 if __name__ == "__main__":

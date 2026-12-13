@@ -22,7 +22,7 @@ from merlin.sim.hardware import load_hardware
 from merlin.sim.schema import KernelRow, KernelTable
 
 from . import model as M
-from .disagg_agentx import QwenClusterDesign, run_disagg_agentx
+from .disagg_agentx import QwenClusterDesign, audit_qwen_cluster_memory, run_cache_cliff_stress, run_disagg_agentx
 from .roofline_model import QwenDesignConfig, QwenRooflineModel
 
 
@@ -163,18 +163,17 @@ def evaluate_grid(
     warmup_per_lane: int = 2,
     seed: int = AC.SEED,
     bench_rows: KernelTable | list[KernelRow] | Path | str | None = None,
+    cliff_check: bool = False,
+    cliff_cache_scale: float = 0.5,
+    cliff_step_scale: float = 1.3,
 ) -> list[DesignPoint]:
     points: list[DesignPoint] = []
     for design, lane_list in candidates:
-        d_mem = QwenRooflineModel(design.decode_cfg, bench_rows=bench_rows).memory_plan()
-        p_mem = (
-            QwenRooflineModel(design.prefill_cfg, bench_rows=bench_rows).memory_plan()
-            if design.prefill_cfg is not None
-            else {"fits": True}
-        )
-        fits = bool(d_mem["fits"] and p_mem["fits"])
+        audit = audit_qwen_cluster_memory(design, bench_rows=bench_rows)
+        fits_hbm = bool(audit.fits_hbm and audit.fits_chips)
+        fits_host = bool(audit.fits_host_ram)
         for lanes in lane_list:
-            if not fits:
+            if not (fits_hbm and fits_host):
                 points.append(
                     DesignPoint(
                         name=design.name,
@@ -184,13 +183,15 @@ def evaluate_grid(
                         lanes=lanes,
                         mtp_k=design.decode_cfg.mtp_k,
                         eff_tier=design.decode_cfg.eff_tier,
-                        fits_hbm=False,
+                        fits_hbm=fits_hbm,
+                        fits_host_ram=fits_host,
                         total_tok_s_per_chip=0.0,
                         mtok_per_usd=0.0,
                         intvty_p50=0.0,
                         intvty_p90=0.0,
                         ttft_p50_s=0.0,
                         cache_hit=0.0,
+                        meta={"memory_audit": audit.to_dict()},
                     )
                 )
                 continue
@@ -204,6 +205,24 @@ def evaluate_grid(
                 seed=seed,
                 bench_rows=bench_rows,
             )
+            cliff_ret: float | None = None
+            cliff_meta: dict[str, Any] = {}
+            if cliff_check:
+                cr = run_cache_cliff_stress(
+                    design,
+                    lanes=lanes,
+                    rows=rows,
+                    cache_scale=cliff_cache_scale,
+                    step_scale=cliff_step_scale,
+                    window_s=window_s,
+                    grace_s=grace_s,
+                    warmup_per_lane=warmup_per_lane,
+                    seed=seed,
+                    bench_rows=bench_rows,
+                    base_result=res,
+                )
+                cliff_ret = cr.retention_ratio
+                cliff_meta = {"cliff": cr.to_dict()}
             points.append(
                 DesignPoint(
                     name=design.name,
@@ -214,6 +233,8 @@ def evaluate_grid(
                     mtp_k=design.decode_cfg.mtp_k,
                     eff_tier=design.decode_cfg.eff_tier,
                     fits_hbm=True,
+                    fits_host_ram=True,
+                    cliff_retention=cliff_ret,
                     total_tok_s_per_chip=res["total_tok_s_per_chip"],
                     mtok_per_usd=res["mtok_per_usd"],
                     intvty_p50=res["intvty_p50"],
@@ -224,7 +245,7 @@ def evaluate_grid(
                     decode_pool_util=res["decode_pool_util"],
                     prefill_pack_eff=res["p2d"]["prefill_pack_efficiency"],
                     mean_p2d_exposed_ms=res["p2d"]["mean_p2d_exposed_ms"],
-                    meta={"requests": res["requests"], "steps": res["steps"]},
+                    meta={"requests": res["requests"], "steps": res["steps"], "memory_audit": audit.to_dict(), **cliff_meta},
                 )
             )
     return points
@@ -240,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--grace", type=float, default=30.0)
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--frontier-only", action="store_true")
+    ap.add_argument("--cliff-check", action="store_true", help="Run joint (0.5x cache, 1.3x step) cliff stress check")
     ap.add_argument("--json-out", type=Path, default=None)
     args = ap.parse_args(argv)
 
@@ -256,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         grace_s=args.grace,
         warmup_per_lane=args.warmup,
         bench_rows=args.bench,
+        cliff_check=args.cliff_check,
     )
     print(format_pareto_table(pts, hw, frontier_only=args.frontier_only))
     if args.json_out:
