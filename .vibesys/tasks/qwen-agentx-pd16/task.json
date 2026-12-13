@@ -1,0 +1,30 @@
+{
+ "suite": "agentx",
+ "profile": "AGENTX_PD16",
+ "allowed_chips": [
+  16
+ ],
+ "probes": {
+  "capacity": {
+   "prompts": 144,
+   "length": 89000,
+   "waves": 2,
+   "workers": 144,
+   "revisit": 8
+  },
+  "isolation": {
+   "conversations": 16,
+   "shared_tokens": 89000
+  },
+  "note": "Sized to the whole 16-chip deployment at C144 (OBJECTIVE.md, 'Probe sizes'). KV per token (BF16): 12 full-attention layers x 2 KV heads x 256 dims x (K+V) x 2 B = 24,576 B (+2,048 B MTP attention, +768 B indexer: ~27.4 KB). Capacity: wave 1 = 144 distinct ~89k-token prompts (the corpus's per-request input median) sent 144 at a time, i.e. the C144 working set at once (12.8 M tokens, ~350 GB of KV); wave 2 = 144 more (25.6 M distinct tokens, ~700 GB, more than the KV either layout holds: 8 x 2-chip replicas ~12 M tokens on device, an 8-chip decode pool ~22 M); then the 8 least recently used of wave 1 again, which must answer as they did cold after eviction and reload or recompute. Every request must succeed (queue, never fail). Isolation: 16 concurrent conversations on one shared ~89k-token primed prefix, each answering only its own key and reusing >= 90% of the prefix (as qwen-agentx-2chip: the property does not scale with C; the prefix may be computed in one pool and served from another)."
+ },
+ "measurement": {
+  "concurrency": 144,
+  "benchmark_duration_s": 3600,
+  "headline": "agentx_pd16_tput_per_chip",
+  "headline_source": "tput_per_chip",
+  "headline_unit": "tok/s/chip",
+  "note": "SemiAnalysis's qwen3.8next AgentX settings (contract.py AGENTX_MEASUREMENT: agentx-harness 1.0.14, scenario agentx at its defaults, the 256k-capped corpus with all 393 traces, 30 s grace, seed 42, no --unsafe-override) with SemiAnalysis's exact 3600 s window: ONE harness client at concurrency 144 against the deployment's one endpoint. agentx_pd16_tput_per_chip = InferenceX total_tput_tps (input + output tokens over the profiled span; input counts the server's usage.prompt_tokens, so prefix-cache hits count) / 16 audited chips. The second objective, agentx_pd16_median_intvty (1 / p50 inter-token latency), and the rest of the deployment contract are in pd16.json; both objectives are 0 unless the run is valid (submission_valid, no request errors, no context overflows, MTP AL within 2%). The concurrency is fixed so every candidate replays the same workload; 168 instead of 144 is this one value (and pd16.json is unaffected)."
+ },
+ "note": "Qwen3.8-Flash-Next-FP8 served by ONE deployment on all 16 chips of a trn2.48xlarge (colocated replicas or disaggregated prefill/decode pools: the candidate's choice, declared in /config pools and audited), driven by one AgentX client at C144 over a 3600 s window. Check and measure both take the whole node (--gpus 64 for a check). The deployment-level rules (host memory, pools, MTP draft lengths, the two objectives) are in pd16.json and enforced by evaluator/pd16_evaluate.py."
+}
