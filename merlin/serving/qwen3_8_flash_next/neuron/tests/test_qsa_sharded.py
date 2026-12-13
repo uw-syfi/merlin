@@ -745,6 +745,23 @@ def _attn_case(B, C, seed, shard, nblk=300, frac=0.3):
 
 
 
+def test_attn_draws():
+    """Plan 56's self-test patterns: `attn_draw` is seeded, ids distinct per row and in the table, unselected slots
+    group 0 and masked, an open group with 0 .. 3 tail tokens."""
+    NLB, R, nblk = 256, 12, 500
+    q12, lbt, gs, vs = SH.attn_draw(5, R, nblk, NLB)
+    assert all(torch.equal(a, b) for a, b in zip((q12, lbt, gs, vs), SH.attn_draw(5, R, nblk, NLB)))
+    assert not torch.equal(lbt, SH.attn_draw(6, R, nblk, NLB)[1])
+    assert int(lbt.min()) >= 1 and int(lbt.max()) < nblk and int(gs.max()) < NLB * SH.GPB and int(gs.min()) >= 0
+    for r in range(R):
+        sel = vs[r, 0, :SH.K_SEL * Q.RATIO].view(SH.K_SEL, Q.RATIO)
+        nv = int(sel[:, 0].sum())
+        assert bool(sel[:nv].all()) and not bool(sel[nv:].any()) and not bool(gs[r, 0, nv:SH.K_SEL].any())
+        assert len(set(gs[r, 0, :nv].tolist())) == nv
+        tail = vs[r, 0, SH.K_SEL * Q.RATIO:]
+        assert int(tail.sum()) < Q.RATIO and bool(tail[:int(tail.sum())].all())
+
+
 def test_decode_attn_args_layout():
     """The attention kernel takes the selection as it is (no layout work in the graph): lbt / groups int32, valid as a
     0 / 1 bf16 [B, 2052] mask, the pools untouched."""

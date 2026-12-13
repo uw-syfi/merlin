@@ -1147,19 +1147,67 @@ def _fill_pools(pools, cf=None, zero=False):
     out.reshape(-1)[:1].cpu()
 
 
+# plan 56: the attention self-test's seeded selection patterns. The original in-kernel block lookup (one GpSimd
+# `nc_n_gather` over a row's table) read block 0 for some slots on device for some selections (the P/D decode engine
+# at kv_shards 2, j236 / j239 / j242: deterministic per input, simulator exact), so one fixed draw proves little:
+# ATTN_DRAWS draws per start-up.
+ATTN_DRAWS = 32
+ATTN_SEED = 4321
+
+
+def _selftest_draw(g, nblk, rows, NLB, C):
+    """`_decode_self_test`'s inputs (lbt [rows, NLB] int32 over [1, nblk), positions, q_idx, q12) from generator g, in
+    its order (seed ATTN_SEED: the self-test's own draw)."""
+    lbt = torch.randint(1, nblk, (rows, NLB), generator=g, dtype=torch.int32)
+    lbt[:, 1::7] = lbt[:, 0:1]                                           # repeated blocks: exact ties
+    lbt[1, 3::11] = nblk - 1                                             # the pool's last block (rows >= 2^16)
+    lbt[2] = 5
+    lbt[3, :NLB // 2] = lbt[3, 0]
+    pos = torch.tensor([C - 1 - (r * 997) % 4096 for r in range(rows)], dtype=torch.int64)
+    pos[4:9] = torch.tensor([0, 100, 4 * 2047 + 3, 4 * 2048 + 2, 4 * 2049 + 1])  # < / = / > 512 visible per shard
+    q_idx = torch.randn(rows, Q.IDX_HEADS, Q.IDX_DIM, generator=g).to(torch.bfloat16)
+    q12 = torch.randn(rows, 12, Q.HEAD_DIM, generator=g).to(torch.bfloat16)  # the KV head's 12 Q heads (any KV_SHARDS)
+    return lbt, pos, q_idx, q12
+
+
+def attn_draw(seed: int, rows: int, nblk: int, NLB: int):
+    """A seeded attention pattern as the decode selection leaves it (q12 [rows, 12, 256] bf16, lbt [rows, NLB] int32
+    over [1, nblk), groups [rows, 1, 513] int64, valid [rows, 1, 2052] bool): per row nv distinct local groups in
+    random order (nv = 256 for most rows (the 512 split over kv_shards 2), 512 or 1 .. 511 for some), drawn from all
+    8 NLB local groups or a prefix, then the unselected slots as group 0 (`select_masked4`'s fill), an open group with
+    0 .. 3 tail tokens."""
+    g = torch.Generator().manual_seed(seed)
+    NL = NLB * GPB
+    lbt = torch.randint(1, nblk, (rows, NLB), generator=g, dtype=torch.int32)
+    groups = torch.zeros(rows, 1, K_SEL + 1, dtype=torch.int64)
+    valid = torch.zeros(rows, 1, (K_SEL + 1) * Q.RATIO, dtype=torch.bool)
+    for r in range(rows):
+        u = float(torch.rand(1, generator=g))
+        nv = K_SEL // 2 if u < 0.6 else K_SEL if u < 0.8 else int(torch.randint(1, K_SEL, (1,), generator=g))
+        span = NL if u < 0.9 else int(torch.randint(min(nv, NL), NL + 1, (1,), generator=g))
+        nv = min(nv, span)
+        groups[r, 0, :nv] = torch.randperm(span, generator=g)[:nv]
+        groups[r, 0, K_SEL] = int(torch.randint(0, NL, (1,), generator=g))
+        valid[r, 0, :nv * Q.RATIO] = True
+        tail = int(torch.randint(0, Q.RATIO, (1,), generator=g))
+        valid[r, 0, K_SEL * Q.RATIO:K_SEL * Q.RATIO + tail] = True
+    q12 = torch.randn(rows, 12, Q.HEAD_DIM, generator=g).to(torch.bfloat16)
+    return q12, lbt, groups, valid
+
+
 def decode_self_test(device, n_local: int, rows: int = DECODE_KERNEL_ROWS, compile_fn=None, log=print,
-                     cache=None) -> dict:
+                     cache=None, draws: int = ATTN_DRAWS) -> dict:
     """`_decode_self_test` (below); on any failure the statistics of the checks that passed ride on the exception as
     `self_test_stats`."""
     stats = {}
     try:
-        return _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache)
+        return _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache, draws)
     except Exception as e:
         e.self_test_stats = stats
         raise
 
 
-def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache) -> dict:
+def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache, draws=ATTN_DRAWS) -> dict:
     """Device startup check of the decode kernels (`qsa_sharded_decode_nki`) and of the radix + NKI counting selection
     at the largest decode shape (rows x C = 16 n_local, shard 1), on fixed inputs with exact score ties (repeated and
     all-zero comp blocks), rows with fewer than 512 visible groups, position 0 and a row with no key on the rank.
@@ -1179,11 +1227,14 @@ def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache) -> d
               2e-3, m within 1e-3 abs, l within 1e-3 rel; a row with no key: m <= -1e28, l = o = 0; at all rows and at
               the first 6 / 2 rows (3 / 1 rows per program: single-group softmax, no prefetch); block ids up to the
               pool's last (past 2^16 group rows when it has more than 8,192 blocks: the kernel moves group rows as
-              three 8-bit digits).
+              three 8-bit digits);
+      draws:  plan 56: the attention partials (same bounds) on `draws` seeded selection patterns (`attn_draw`) at
+              `rows`: a block-lookup fault is input-pattern dependent (the P/D decode engine's j236 / j239 / j242),
+              so one draw proves little.
     Raises RuntimeError with both sides on a mismatch (an engine pool is then left filled: construction fails anyway);
     returns the statistics."""
     cf = compile_fn or (lambda f: f)
-    g = torch.Generator().manual_seed(4321)
+    g = torch.Generator().manual_seed(ATTN_SEED)
     C = n_local * Q.RATIO * KV_SHARDS
     NLB = C // TOK_PER_SB
     engine_pool = cache is not None
@@ -1193,17 +1244,9 @@ def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache) -> d
     nblk = dv["k"].shape[0]
     _fill_pools(dv, compile_fn)
     host = {k: t.cpu() for k, t in dv.items()}
-    lbt = torch.randint(1, nblk, (rows, NLB), generator=g, dtype=torch.int32)
-    lbt[:, 1::7] = lbt[:, 0:1]                                           # repeated blocks: exact ties
-    lbt[1, 3::11] = nblk - 1                                             # the pool's last block (rows >= 2^16)
-    lbt[2] = 5
-    lbt[3, :NLB // 2] = lbt[3, 0]
-    pos = torch.tensor([C - 1 - (r * 997) % 4096 for r in range(rows)], dtype=torch.int64)
-    pos[4:9] = torch.tensor([0, 100, 4 * 2047 + 3, 4 * 2048 + 2, 4 * 2049 + 1])  # < / = / > 512 visible per shard
+    lbt, pos, q_idx, q12 = _selftest_draw(g, nblk, rows, NLB, C)
     shard = torch.tensor([1], dtype=torch.int64)
     gid = gid_table(n_local, 1)
-    q_idx = torch.randn(rows, Q.IDX_HEADS, Q.IDX_DIM, generator=g).to(torch.bfloat16)
-    q12 = torch.randn(rows, KV_SHARDS * 3, Q.HEAD_DIM, generator=g).to(torch.bfloat16)
     lbt_d, pos_d, shard_d, gid_d = lbt.to(device), pos.to(device), shard.to(device), gid.to(device)
 
     def fail(what, got, want):
@@ -1285,6 +1328,33 @@ def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache) -> d
                 and float(ko[empty].abs().max()) == 0.0):
             fail(f"attention empty row, {n} rows", (km[empty][:3].tolist(), kl[empty].abs().max().item(),
                                                     ko[empty].abs().max().item()), "m = -1e29, l = 0, o = 0")
+    # ---- plan 56: attention over many seeded selection patterns
+    cases = [(f"draw {i}", attn_draw(ATTN_SEED + 1 + i, rows, nblk, NLB)) for i in range(draws)]
+    worst = dict(rel=0.0, dm=0.0, dl=0.0)
+    run_attn = cf(dev_attn)
+    for tag, (q, bt, gr, va) in cases:
+        m, l, o = ref_attn(q, host["k"], host["v"], bt, gr, va)
+        km, kl, ko = (t.cpu() for t in run_attn(q.to(device), dv["k"], dv["v"], bt.to(device), gr.to(device),
+                                                   va.to(device)))
+        ok = l > 0
+        on, kn = o / l.clamp_min(1e-30)[..., None], ko / kl.clamp_min(1e-30)[..., None]
+        bad = {}
+        for r in range(q.shape[0]):
+            if not bool(ok[r].any()):
+                if not (bool((km[r] <= -1e28).all()) and float(kl[r].abs().max()) == 0.0):
+                    bad[r] = (float(km[r].max()), float(kl[r].abs().max()))
+                continue
+            e = dict(rel=float((kn[r] - on[r])[ok[r]].norm() / on[r][ok[r]].norm()),
+                     dm=float((km[r] - m[r])[ok[r]].abs().max()),
+                     dl=float(((kl[r] - l[r]) / l[r])[ok[r]].abs().max()))
+            worst = {k: max(worst[k], e[k]) for k in worst}
+            if not (e["rel"] <= 2e-3 and e["dm"] <= 1e-3 and e["dl"] <= 1e-3):
+                bad[r] = e
+        if bad:
+            fail(f"attention partials, {tag}", f"bad rows {dict(list(bad.items())[:4])} of {q.shape[0]}",
+                 "rel_l2 <= 2e-3, |dm| <= 1e-3, |dl| / l <= 1e-3 per row; a row with no key m = -1e29, l = 0")
+    stats["attn_draws"] = len(cases)
+    stats.update({f"attn_draws_{k}": v for k, v in worst.items()})
     if engine_pool:  # hand the engine its pools back as allocated: all zero
         _fill_pools(dv, compile_fn, zero=True)
         if any(bool(t.cpu().any()) for t in dv.values()):

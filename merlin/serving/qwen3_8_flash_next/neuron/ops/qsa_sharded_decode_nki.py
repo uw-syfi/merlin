@@ -95,6 +95,21 @@ SGROUP = 4                          # rows per softmax group
 NBUF = 8                            # rows of gathered k / v kept (two softmax groups)
 QK_SCALE = 1.0 / 16                 # 1 / sqrt(256): exact in bf16
 FLOOR = 1.0e29                      # -max is clamped to <= FLOOR: a row with no key gets exp(-1e30 + 1e29) = 0
+# the group rows' block lookup lbt[b, g >> 3] (plan 56):
+#   "gather": one GpSimd `nc_n_gather` over the row's [NLB] table in its partition, consumed in place (the original
+#             form: wrong on device at NLB 4,096, kv_shards 2: j246 88 of 102 seeded draws, every wrong slot's table
+#             column 512 read as block 0 (SDK bug B01's columns 512..767); right on all 193 draws at AGENTX_2CHIP's
+#             NLB 2,048; simulator exact);
+#   "sep":    the same gather into tensors of its own, its consumer behind an explicit runtime dependency (j246:
+#             81 of 102 wrong, so not a missed dependency);
+#   "chunk":  one `nc_n_gather` per LOOKUP_CW-column chunk of the table (each chunk its own tile), each id's chunk
+#             masked in and OR-ed (the plan 34 workaround of the wide-row gather fault, SDK bug B01; served: j246
+#             right on every draw, launch +2.7% / +3.2% at 16 / 8 rows of AGENTX_2CHIP);
+#   "dma":    no GpSimd gather: the clamped group ids go to slot-major layout first, then one SWDGE vector-offset
+#             read of 4 B per slot from the table in HBM (the k / v gathers' mechanism; j246: right, +17..32%).
+LOOKUPS = ("gather", "sep", "chunk", "dma")
+LOOKUP = "chunk"
+LOOKUP_CW = 512                     # "chunk": table columns per gather
 
 
 def qsa_decode_scores(q_idx, comp, lbt, gid, og):
@@ -218,7 +233,7 @@ def _split3(dst3, src, tmp):
     nisa.tensor_tensor(dst=c, data1=tmp, data2=b, op=nl.subtract, engine=nisa.engine.vector)
 
 
-def qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask):
+def qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask, lookup=None, dump=False):
     B, Hq, Dq = q12.shape
     NR, W = math.prod(k_pool.shape) // GW, GW
     NLB = lbt.shape[1]
@@ -233,6 +248,8 @@ def qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask):
                   and tuple(vmask.shape) == (B, (NS + 1) * KPOOL) and NR <= 1 << 24,
                   f"lbt / groups / vmask shapes {tuple(lbt.shape)} / {tuple(groups.shape)} / {tuple(vmask.shape)} "
                   f"(B={B}), pool rows {NR}")
+    lookup = lookup or LOOKUP
+    kernel_assert(lookup in LOOKUPS, f"qsa_decode_attn: lookup {lookup!r} not in {LOOKUPS}")
     Bp = B // nprog
     BH = Bp * HQ
     G = min(SGROUP, Bp)
@@ -249,25 +266,78 @@ def qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask):
     stats = nl.ndarray((2, B * HQ), dtype=f32, buffer=nl.shared_hbm)
 
     # ---- the program's rows (row b on partition b): block tables, selected local groups, token validity
-    lbt_sb = nl.ndarray((Bp, NLB), dtype=i32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=lbt_sb, src=lbt.ap(pattern=[[NLB, Bp], [1, NLB]], offset=pid * Bp * NLB))
+    if lookup in ("gather", "sep"):
+        lbt_sb = nl.ndarray((Bp, NLB), dtype=i32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=lbt_sb, src=lbt.ap(pattern=[[NLB, Bp], [1, NLB]], offset=pid * Bp * NLB))
     g_sb = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
     nisa.dma_copy(dst=g_sb, src=groups.ap(pattern=[[NS + 1, Bp], [1, NS + 1]], offset=pid * Bp * (NS + 1)))
     vm_sb = nl.ndarray((Bp, NS + 1, KPOOL), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=vm_sb, src=vmask.ap(pattern=[[(NS + 1) * KPOOL, Bp], [KPOOL, NS + 1], [1, KPOOL]],
                                           offset=pid * Bp * (NS + 1) * KPOOL))
-    # group row = lbt[b, g >> 3] * 8 + (g & 7) (g >= 0, g >> 3 < NLB), clamped into the pool (`qsa.group_slots`; the
-    # block lookup is a GpSimd gather inside each row's partition)
-    nisa.tensor_scalar(dst=g_sb, data=g_sb, op0=nl.maximum, operand0=0, engine=vec)
-    gi = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)  # bit ops: dst dtype == src dtype (MLIR verifier, j78)
-    nisa.tensor_scalar(dst=gi, data=g_sb, op0=nl.right_shift, operand0=3, engine=vec)
-    nisa.tensor_scalar(dst=gi, data=gi, op0=nl.minimum, operand0=NLB - 1, engine=vec)
-    rows = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)  # the block ids, then the group rows (in place)
-    nisa.nc_n_gather(dst=rows, data=lbt_sb, indices=gi.view(u32))
-    g7 = gi                                                      # gi is dead after the gather
-    nisa.tensor_scalar(dst=g7, data=g_sb, op0=nl.bitwise_and, operand0=GPB - 1, engine=vec)
-    nisa.scalar_tensor_tensor(dst=rows, data=rows, op0=nl.left_shift, operand0=3, op1=nl.bitwise_or, operand1=g7)
-    nisa.tensor_scalar(dst=rows, data=rows, op0=nl.maximum, operand0=0, op1=nl.minimum, operand1=NR - 1, engine=vec)
+    # group row = lbt[b, g >> 3] * 8 + (g & 7) (g >= 0, g >> 3 < NLB), clamped into the pool (`qsa.group_slots`); the
+    # block lookup per `lookup` (LOOKUPS above)
+    if lookup == "gather":
+        nisa.tensor_scalar(dst=g_sb, data=g_sb, op0=nl.maximum, operand0=0, engine=vec)
+        gi = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)  # bit ops: dst dtype == src dtype (MLIR verifier, j78)
+        nisa.tensor_scalar(dst=gi, data=g_sb, op0=nl.right_shift, operand0=3, engine=vec)
+        nisa.tensor_scalar(dst=gi, data=gi, op0=nl.minimum, operand0=NLB - 1, engine=vec)
+        rows = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)  # the block ids, then the group rows (in place)
+        nisa.nc_n_gather(dst=rows, data=lbt_sb, indices=gi.view(u32))
+        g7 = gi                                                      # gi is dead after the gather
+        nisa.tensor_scalar(dst=g7, data=g_sb, op0=nl.bitwise_and, operand0=GPB - 1, engine=vec)
+        nisa.scalar_tensor_tensor(dst=rows, data=rows, op0=nl.left_shift, operand0=3, op1=nl.bitwise_or, operand1=g7)
+        nisa.tensor_scalar(dst=rows, data=rows, op0=nl.maximum, operand0=0, op1=nl.minimum, operand1=NR - 1,
+                           engine=vec)
+        di = g_sb                                                    # the group ids are dead here
+    else:  # every intermediate in a tensor of its own
+        gc = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=gc, data=g_sb, op0=nl.maximum, operand0=0, engine=vec)
+        gi = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=gi, data=gc, op0=nl.right_shift, operand0=3, engine=vec)
+        nisa.tensor_scalar(dst=gi, data=gi, op0=nl.minimum, operand0=NLB - 1, engine=vec)
+        g7 = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=g7, data=gc, op0=nl.bitwise_and, operand0=GPB - 1, engine=vec)
+        rows = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
+        if lookup == "dma":  # the clamped group id (gi << 3 | g7) now, its block after the transposes
+            nisa.scalar_tensor_tensor(dst=rows, data=gi, op0=nl.left_shift, operand0=3, op1=nl.bitwise_or,
+                                      operand1=g7)
+        else:
+            blk = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
+            if lookup == "sep":
+                gat = nisa.nc_n_gather(dst=blk, data=lbt_sb, indices=gi.view(u32))
+                use = nisa.scalar_tensor_tensor(dst=rows, data=blk, op0=nl.left_shift, operand0=3,
+                                                op1=nl.bitwise_or, operand1=g7)
+                if use is not None:  # (the CPU simulator's ops return no handle; the tracer a bare operation)
+                    _instr(use).depends_on(_instr(gat), kind=nisa.dependency.runtime)
+            else:  # "chunk"
+                CW = min(NLB, LOOKUP_CW)
+                kernel_assert(NLB % CW == 0 and CW & (CW - 1) == 0, f"qsa_decode_attn: NLB {NLB} vs chunk {CW}")
+                lo = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)   # the column within the id's chunk
+                nisa.tensor_scalar(dst=lo, data=gi, op0=nl.bitwise_and, operand0=CW - 1, engine=vec)
+                ch = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=ch, data=gi, op0=nl.right_shift, operand0=CW.bit_length() - 1, engine=vec)
+                chf = nl.ndarray((Bp, NS + 1), dtype=f32, buffer=nl.sbuf)  # the id's chunk (exact)
+                nisa.tensor_copy(dst=chf, src=ch, engine=vec)
+                for c in range(NLB // CW):
+                    tb = nl.ndarray((Bp, CW), dtype=i32, buffer=nl.sbuf)
+                    nisa.dma_copy(dst=tb, src=lbt.ap(pattern=[[NLB, Bp], [1, CW]], offset=pid * Bp * NLB + c * CW),
+                                  dge_mode=hw, engine=queues[c % 2])
+                    gt = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
+                    nisa.nc_n_gather(dst=gt, data=tb, indices=lo.view(u32))
+                    m = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)  # -1 (all bits) for chunk c's ids, else 0
+                    nisa.tensor_scalar(dst=m, data=chf, op0=nl.equal, operand0=float(c), op1=nl.multiply,
+                                       operand1=-1.0, engine=vec)
+                    if c == 0:
+                        nisa.tensor_tensor(dst=blk, data1=gt, data2=m, op=nl.bitwise_and, engine=vec)
+                    else:
+                        gm = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=gm, data1=gt, data2=m, op=nl.bitwise_and, engine=vec)
+                        nisa.tensor_tensor(dst=blk, data1=blk, data2=gm, op=nl.bitwise_or, engine=vec)
+                nisa.scalar_tensor_tensor(dst=rows, data=blk, op0=nl.left_shift, operand0=3, op1=nl.bitwise_or,
+                                          operand1=g7)
+            nisa.tensor_scalar(dst=rows, data=rows, op0=nl.maximum, operand0=0, op1=nl.minimum, operand1=NR - 1,
+                               engine=vec)
+        di = nl.ndarray((Bp, NS + 1), dtype=i32, buffer=nl.sbuf)
     # rows < 2^24 as three bf16-exact 8-bit digits, the selected flags of the slots (token 0 of each group) and the
     # tail flags: moved to slot-major layout by bit-exact bf16 TensorE transposes (one PSUM bank, single-pass regions)
     # (an even row count Bq in the transposes: PSUM accesses must be 4-byte aligned, j83 at 3 rows per program)
@@ -275,7 +345,6 @@ def qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask):
     dig = nl.ndarray((Bq, 4, NS + KPOOL), dtype=bf16, buffer=nl.sbuf)
     if Bq > Bp:
         nisa.memset(dst=dig, value=0.0)
-    di = g_sb                                                    # the group ids are dead here
     for k, sh in enumerate((16, 8, 0)):
         nisa.tensor_scalar(dst=di, data=rows, op0=nl.right_shift, operand0=sh, op1=nl.bitwise_and, operand1=255,
                            engine=vec)
@@ -299,12 +368,20 @@ def qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask):
     orow_sb = nl.ndarray((1, Bp), dtype=i32, buffer=nl.sbuf)          # the open group's row of each row
     nisa.scalar_tensor_tensor(dst=orow_sb, data=lay[0:1, 1, NT, :], op0=nl.multiply, operand0=256.0, op1=nl.add,
                               operand1=lay[0:1, 2, NT, :])
+    if lookup == "dma":  # idx_sb / orow_sb hold the clamped group ids: each slot's block read from lbt in HBM
+        idx_sb, orow_sb = _lookup_dma(lbt, idx_sb, orow_sb, pid, Bp, NLB, NR)
     bias_sb = nl.ndarray((PMAX, NT, Bp), dtype=f32, buffer=nl.sbuf)   # 0 selected, -1e30 not
     nisa.tensor_scalar(dst=bias_sb, data=pl[:, 3, 0:NT, 0:Bp], op0=nl.subtract, operand0=1.0, op1=nl.multiply,
                        operand1=-NEG, engine=vec)
     tbias = nl.ndarray((KPOOL, Bp), dtype=f32, buffer=nl.sbuf)        # tail token i of row b on partition i
     nisa.tensor_scalar(dst=tbias, data=pl[0:KPOOL, 3, NT, 0:Bp], op0=nl.subtract, operand0=1.0, op1=nl.multiply,
                        operand1=-NEG, engine=vec)
+    if dump:  # debug: the row-major group rows (the group ids for "dma") and the slot-major rows the gathers read
+        dbg = nl.ndarray((B, 2, NS + 1), dtype=i32, buffer=nl.shared_hbm)
+        o0 = pid * Bp * 2 * (NS + 1)
+        nisa.dma_copy(dst=dbg.ap(pattern=[[2 * (NS + 1), Bp], [1, NS + 1]], offset=o0), src=rows)
+        nisa.dma_copy(dst=dbg.ap(pattern=[[1, PMAX], [PMAX, NT], [2 * (NS + 1), Bp]], offset=o0 + NS + 1), src=idx_sb)
+        nisa.dma_copy(dst=dbg.ap(pattern=[[1, 1], [2 * (NS + 1), Bp]], offset=o0 + 2 * NS + 1), src=orow_sb)
     ones_row = nl.ndarray((1, PMAX), dtype=f32, buffer=nl.sbuf)
     nisa.memset(dst=ones_row, value=1.0)
     ones_sq = nl.ndarray((PMAX, PMAX), dtype=bf16, buffer=nl.sbuf)
@@ -452,4 +529,53 @@ def qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask):
                            accumulate=True)
             nisa.tensor_copy(dst=o_g[:, i, :], src=ps_o[0:HQ, 0:HD], engine=act if i % 2 == 0 else vec)
         nisa.dma_copy(dst=o.ap(pattern=[[HD, HQ], [HQ * HD, G], [1, HD]], offset=(pid * Bp + g0) * HQ * HD), src=o_g)
+    if dump:
+        return o, stats, dbg
     return o, stats
+
+
+def _instr(op):
+    """An ISA call's result as an `nisa.NkiInstruction` (some front ends return the bare operation)."""
+    return op if isinstance(op, nisa.NkiInstruction) else nisa.NkiInstruction(op)
+
+
+def _lookup_dma(lbt, gid_sb, ogid_sb, pid, Bp, NLB, NR):
+    """"dma" lookup: gid_sb [128, NT, Bp] / ogid_sb [1, Bp] int32 the slots' clamped group ids (gi << 3 | (g & 7),
+    slot-major) -> their group rows lbt[b, gi] * 8 + (g & 7), clamped into the pool: per (row, tile) one SWDGE
+    vector-offset read of 128 table entries (4 B each) from the row's lbt in HBM, per row one more for the open group
+    (a dedicated [128, 1] / [1, 1] offset tile written by tensor_copy, as the k / v gathers)."""
+    i32 = nl.int32
+    vec = nisa.engine.vector
+    B = lbt.shape[0]
+    lbt_rows = lbt.reshape((B * NLB, 1))
+    out = []
+    for src, P, nt in ((gid_sb, PMAX, NT), (ogid_sb, 1, 1)):
+        hi = nl.ndarray((P, nt, Bp), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=hi.reshape((P, nt * Bp)), data=src.reshape((P, nt * Bp)), op0=nl.right_shift,
+                           operand0=3, engine=vec)
+        lo = nl.ndarray((P, nt, Bp), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=lo.reshape((P, nt * Bp)), data=src.reshape((P, nt * Bp)), op0=nl.bitwise_and,
+                           operand0=GPB - 1, engine=vec)
+        blk = nl.ndarray((P, nt, Bp), dtype=i32, buffer=nl.sbuf)
+        for b in range(Bp):
+            for g in range(nt):
+                vi = nl.ndarray((P, 1), dtype=i32, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=vi, src=hi[:, g, b:b + 1])
+                nisa.dma_copy(dst=blk[:, g, b:b + 1],
+                              src=lbt_rows.ap(pattern=[[1, P], [1, 1]], offset=(pid * Bp + b) * NLB, vector_offset=vi,
+                                              indirect_dim=0))
+        r = nl.ndarray((P, nt, Bp), dtype=i32, buffer=nl.sbuf)
+        nisa.scalar_tensor_tensor(dst=r, data=blk, op0=nl.left_shift, operand0=3, op1=nl.bitwise_or, operand1=lo)
+        nisa.tensor_scalar(dst=r, data=r, op0=nl.maximum, operand0=0, op1=nl.minimum, operand1=NR - 1, engine=vec)
+        out.append(r)
+    return out[0], out[1].reshape((1, Bp))
+
+
+def attn_variant(lookup, dump=False):
+    """`qsa_decode_attn` with a fixed block lookup (LOOKUPS) and optionally the debug dump (a third output, dbg [B, 2,
+    513] int32: the row-major group rows and the slot-major rows the gathers read, back in row order): a plain
+    function for `nki.jit` (bench / probe / tests; the engine launches `qsa_decode_attn` with LOOKUP)."""
+    def kernel(q12, k_pool, v_pool, lbt, groups, vmask):
+        return qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask, lookup=lookup, dump=dump)
+    kernel.__name__ = kernel.__qualname__ = f"qsa_decode_attn_{lookup}" + ("_dump" if dump else "")
+    return kernel
