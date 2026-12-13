@@ -134,7 +134,7 @@ def test_uniform_trips_bitwise_per_block(T, C, start, base, ntok):
     assert torch.equal(o_u, o_b)
 
 
-# ----------------------------------------------------------------------- (a3) GLM_DSA_PREFILL_UNION (issue #16)
+# ---------------------------------------------------------- (a3) the pool-union form (issue #16; served since plan 7)
 def _union_inputs(T, C, start, seed, row_tp=1):
     """Correlated selection (a hot pool set shared by the rows, plus a sparse random one) in the kernel's mask order."""
     g = torch.Generator().manual_seed(seed)
@@ -336,7 +336,8 @@ def test_segmented_union_matches_reference(T, C, start, row_tp, seg):
 def test_union_prep_t_equals_prep(T, C, start, row_tp, seg, compact, monkeypatch):
     """Issue #74: the row-packed prep (`arena_union_prep_t`, vectorized) names the same union as `arena_union_prep`
     on every segment: ids_t equal, the slot bits read through mid_t equal mc's (pad slots on the zero row), the open
-    pool's slot where the row has one in the segment, trips equal; `pack_rows_t` round-trips. compact "nonzero": the
+    pool's slot where the row has one in the segment, the largest trip count equal (PR #67's prep runs it on every
+    block; the row-packed one each block's own, paired: issue #126); `pack_rows_t` round-trips. compact "nonzero": the
     nkilib find_nonzero_indices compaction (simulator; needs the lite runtime)."""
     if compact == "nonzero" and dsa._NONZERO is None:
         pytest.skip("nkilib find_nonzero_indices caller not available (libtorch_neuronx_lite)")
@@ -358,7 +359,8 @@ def test_union_prep_t_equals_prep(T, C, start, row_tp, seg, compact, monkeypatch
                                                      ns * 2048, row_tp)
         st_s = st_full.view(nblk, C // 4, 16)[:, a * 512:a * 512 + Ps].reshape(nblk * Ps, 16)
         sel_p, ids2, mid2, aux2, trips2 = dsa.arena_union_prep_t(st_s, pos - a * 2048, b0, ns * 2048, row_tp)
-        assert torch.equal(ids_t, ids2) and torch.equal(trips, trips2) and torch.equal(aux[:, 1:], aux2[:, 1:])
+        assert torch.equal(ids_t, ids2) and torch.equal(aux[:, 1:], aux2[:, 1:])
+        assert torch.equal(trips, trips2.max().expand_as(trips)) and (trips2 <= trips).all()
         has = aux[:, 1] > 0
         assert torch.equal(aux[has, 0], aux2[has, 0])
         assert sel_p.shape == (nblk * Ps + 1, 16) and not sel_p[-1].any()
@@ -372,7 +374,7 @@ def test_union_prep_t_equals_prep(T, C, start, row_tp, seg, compact, monkeypatch
             assert torch.equal(got, bits[g]), (a, g)
 
 
-@pytest.mark.parametrize("T,C,start,row_tp", [(256, 8192, 6016, 1), (512, 8192, 6001, 2)])
+@pytest.mark.parametrize("T,C,start,row_tp", [(256, 8192, 6016, 1), (512, 8192, 6001, 2), (512, 8192, 6001, 1)])
 def test_union_t_kernel_bitwise_union(T, C, start, row_tp):
     """The row-packed union kernel (simulator) gathers the same keys and the same mask as the PR #67 union kernel: its
     output is bit for bit the union kernel's, and within 4e-3 of the fp32 reference."""
@@ -421,12 +423,304 @@ def test_segmented_union_t_matches_reference(T, C, start, row_tp, seg):
     assert torch.equal(o, o2)
 
 
-def test_union_default_off():
-    """Without GLM_DSA_PREFILL_UNION the union caller is not built and arena_prefill_attn takes the scan path."""
-    assert os.environ.get("GLM_DSA_PREFILL_UNION", "0") != "1"
-    assert dsa._ARENA_UNION is None and dsa._ARENA_UNION_OVERRIDE is None
-    assert dsa._ARENA_UNION_LSE is None and dsa._ARENA_UNION_T is None and dsa._ARENA_UNION_T_LSE is None
+@pytest.mark.parametrize("T,C,start,seg", [(512, 16384, 11999, 4), (512, 16384, 15872, 3)])
+def test_segmented_union_t_bitwise_union_t512(T, C, start, seg):
+    """glm-agentx-uc-c32 plan 1: a 512-row chunk's segmented attention (nblk 4, row_tp 1: the whole-block layout's
+    chunk order) in the row-packed form (`pack_rows_t` + `arena_union_prep_t` + `dsa_prefill_attn_union_t_lse`, NKI
+    simulator) is bit for bit PR #67's form (`pack_pools` + `arena_union_prep` + `dsa_prefill_attn_union_lse`) that
+    the strided row split ran, and within 5e-3 of the fp32 reference; keyless segments / blocks, open tails."""
+    from merlin.serving.glm5_flash.neuron.ops.dsa_prefill_long_nki import (dsa_prefill_attn_union_lse,
+                                                                            dsa_prefill_attn_union_t_lse)
+    sel, selg, pos = _seg_inputs(T, C, start, 1, seed=T + start)
+    q, lat, _, _ = _kernel_inputs(T, C, start, 0, C, seed=T)
+    st = torch.tensor([start], dtype=torch.int32)
+    k_t = _np_kernel(dsa_prefill_attn_union_t_lse)
+
+    def kern_t(*args, n_sb, row_tp, lse):
+        assert lse and row_tp == 1
+        return k_t(*args, n_sb=n_sb, row_tp=row_tp)
+
+    def seg_lat(a, ns):
+        return lat[a * 2048:(a + ns) * 2048]
+
+    prev_u = dsa.use_arena_union_lse_kernel(_np_kernel(dsa_prefill_attn_union_lse))
+    min_c, dsa.PREFILL_UNION_MIN_C = dsa.PREFILL_UNION_MIN_C, 8192
+    try:
+        o_u = dsa.cp_segmented_attn(q, dsa.pack_pools(sel), pos, st, C, seg, 1, seg_lat)
+        prev_t = dsa.use_arena_union_t_kernel(kern_t)
+        try:
+            o_t = dsa.cp_segmented_attn(q, None, pos, st, C, seg, 1, seg_lat, sel_t=dsa.pack_rows_t(sel))
+        finally:
+            dsa.use_arena_union_t_kernel(prev_t)
+    finally:
+        dsa.PREFILL_UNION_MIN_C = min_c
+        dsa.use_arena_union_lse_kernel(prev_u)
+    assert torch.isfinite(o_t).all() and torch.equal(o_t, o_u)
+    assert _rel(o_t, _reference(q, lat, sel, pos, 0, C)) <= 5e-3
+
+
+def test_union_default_on(monkeypatch):
+    """Plan 7: the union form is the served path at C >= PREFILL_UNION_MIN_C without a flag (no GLM_DSA_PREFILL_UNION
+    read); its kernels are registered by `prefill_long_kernels` (an arena engine's init), never at import; the scan is
+    reachable only through PREFILL_UNION False (tests and benches)."""
+    import inspect
+
+    assert dsa.PREFILL_UNION and "os.environ" not in inspect.getsource(dsa)  # (no environment switch)
+    assert dsa.union_t_on(65536) and dsa.union_t_on(1 << 20) and not dsa.union_t_on(32768)
+    for name in ("_ARENA_UNION", "_PREFILL_FRONT_LONG", "_ARENA_UNION_T", "_ARENA_UNION_T_LSE", "_ARENA_UNION_LSE"):
+        monkeypatch.setattr(dsa, name, None)
+    built = dsa.prefill_long_kernels()  # (monkeypatch restores the globals: later tests see no kernel)
+    try:
+        import libtorch_neuronx_lite.nki.nki_hop  # noqa: F401
+        import nki  # noqa: F401
+    except ImportError:
+        assert not built
+    else:
+        assert built and None not in (dsa._ARENA_UNION, dsa._PREFILL_FRONT_LONG, dsa._ARENA_UNION_T,
+                                      dsa._ARENA_UNION_T_LSE, dsa._ARENA_UNION_LSE)
+    monkeypatch.setattr(dsa, "PREFILL_UNION", False)
     assert not dsa.union_t_on(1 << 20)
+
+
+# --------------------------------------------------------------------------------------------- issue #126
+def _het_inputs(T, C, start, row_tp, seed):
+    """Heterogeneous block unions: block b selects inside its own window of the visible context (a random fraction
+    1/16 .. 1 at a random offset, density 0.1 .. 0.6) plus each row's last 8 visible pools; block 0 only in the first
+    eighth (empty unions in the later segments); rows keep >= 1 pool. Returns (sel, selg (mask block order), pos)."""
+    g = torch.Generator().manual_seed(seed)
+    P = C // 4
+    pos = (start + torch.arange(T)).to(torch.int32)
+    nvis = (pos.long() + 1) // 4
+    j = torch.arange(P)
+    nblk = T // 128
+    sel = torch.zeros(T, P, dtype=torch.bool)
+    for b in range(nblk):
+        V = int(nvis[b * 128 + 127])
+        frac = [1 / 16, 1 / 8, 1 / 4, 1 / 2, 1.0][int(torch.randint(0, 5, (1,), generator=g))]
+        w = max(8, int(V * frac))
+        lo = 0 if b == 0 else int(torch.randint(0, max(1, V - w), (1,), generator=g))
+        if b == 0:
+            w = max(8, V // 8)
+        dens = 0.1 + 0.5 * float(torch.rand(1, generator=g))
+        r = slice(b * 128, (b + 1) * 128)
+        inw = (j[None] >= lo) & (j[None] < lo + w)
+        sel[r] = inw & (torch.rand(128, P, generator=g) < dens)
+        if b:
+            sel[r] |= (j[None] >= nvis[r, None] - 8)
+        sel[r] &= j[None] < nvis[r, None]
+    sel[:, 0] |= (nvis > 0) & ~sel.any(1)
+    gof = [(b % row_tp) * (nblk // row_tp) + b // row_tp for b in range(nblk)]
+    selg = torch.zeros_like(sel)
+    for b in range(nblk):
+        selg[gof[b] * 128:(gof[b] + 1) * 128] = sel[b * 128:(b + 1) * 128]
+    return sel, selg, pos
+
+
+def _block_tiles(sel, pos, P0, P1):
+    """per chunk block: ceil(|union of its rows' pools in [P0, P1) incl. open pools| / 512)."""
+    out = []
+    for b in range(sel.shape[0] // 128):
+        u = sel[b * 128:(b + 1) * 128, P0:P1].any(0).clone()
+        pg = pos[b * 128:(b + 1) * 128].long() + 1
+        op = pg[pg % 4 > 0] // 4 - P0
+        u[op[(op >= 0) & (op < P1 - P0)]] = True
+        out.append(-(-int(u.sum()) // 512))
+    return out
+
+
+@pytest.mark.parametrize("T,row_tp", [(512, 1), (1024, 2), (2048, 2)])
+def test_union_block_trips(T, row_tp):
+    """trips[b] = the larger of the two LNC2 programs' blocks of the step (chunk blocks 2 i, 2 i + 1) of
+    ceil(|U_b| / 512) clamped to [1, UT], in `arena_union_prep_t` and per segment in `arena_union_prep_t_seg`."""
+    C, start, seg = 16384, 16384 - T, 2
+    sel, selg, pos = _het_inputs(T, C, start, row_tp, seed=T + 7)
+    st = dsa.pack_rows_t(selg)
+    z = torch.zeros(1, dtype=torch.int32)
+    nsb, nblk = C // 2048, T // 128
+    tr = dsa.arena_union_prep_t(st, pos, z, C, row_tp)[4].view(-1).tolist()
+    tb = [min(max(t, 1), nsb) for t in _block_tiles(sel, pos, 0, C // 4)]
+    want = [max(tb[2 * (b // 2)], tb[2 * (b // 2) + 1]) for b in range(nblk)]
+    assert tr == want and len(set(tr)) > 1, (tr, tb)
+    _, segs = dsa.arena_union_prep_t_seg(st, pos, C, seg, row_tp)
+    for i, a in enumerate(range(0, nsb, seg)):
+        tb = [min(max(t, 1), seg) for t in _block_tiles(sel, pos, a * 512, (a + seg) * 512)]
+        assert segs[i][3].view(-1).tolist() == [max(tb[2 * (b // 2)], tb[2 * (b // 2) + 1]) for b in range(nblk)]
+
+
+@pytest.mark.parametrize("T,C,start,row_tp,lse", [(512, 16384, 16000, 1, False), (1024, 16384, 15359, 2, True),
+                                                  (2048, 16384, 14335, 2, False), (512, 16384, 12286, 2, True)])
+def test_union_t_block_trips_bitwise(T, C, start, row_tp, lse):
+    """The row-packed union kernel (simulator; its cross-tile prefetch) with the per-block trips of
+    `arena_union_prep_t` is bit for bit the same kernel at the uniform count (the largest block's) and PR #67's union
+    kernel (gather then compute in every tile, `arena_union_prep`'s uniform trips), on heterogeneous block unions (a
+    block with a single tile, others with the bucket's), open-pool tails, row_tp 2; the LSE statistics too."""
+    import ml_dtypes
+    import nki
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa_prefill_long_nki as kn
+
+    sel, selg, pos = _het_inputs(T, C, start, row_tp, seed=T + start)
+    base, ntok = 2048, 2048 + C + 2048
+    q, lat, _, _ = _kernel_inputs(T, C, start, base, ntok, seed=T)
+    bs = torch.tensor([base], dtype=torch.int32)
+    lat_sb = lat.view(ntok // dsa.ARENA_PAGE, dsa.ARENA_PAGE * 512)
+    sel_p, ids_t, mid_t, aux, trips = dsa.arena_union_prep_t(dsa.pack_rows_t(selg), pos, bs, C, row_tp)
+    ids_u, mc, aux_u, tr_u = dsa.arena_union_prep(selg, pos, bs, C, row_tp)
+    assert int(trips.min()) < int(trips.max()) and torch.equal(tr_u, trips.max().expand_as(tr_u)), trips.view(-1)
+
+    def nb(x):
+        x = x.contiguous()
+        return x.view(torch.int16).numpy().view(ml_dtypes.bfloat16) if x.dtype == torch.bfloat16 else x.numpy()
+
+    k_u = kn.dsa_prefill_attn_union_lse if lse else kn.dsa_prefill_attn_union
+    k_t = kn.dsa_prefill_attn_union_t_lse if lse else kn.dsa_prefill_attn_union_t
+    outs = []
+    for fn, args in [(k_u, (q, lat_sb, mc, aux_u, tr_u, ids_u)), (k_t, (q, lat_sb, sel_p, aux, tr_u, ids_t, mid_t)),
+                     (k_t, (q, lat_sb, sel_p, aux, trips, ids_t, mid_t))]:
+        f = nki.simulate(nki.jit(fn))[2]
+        o = f(*[nb(x) for x in args], n_sb=C // 2048, row_tp=row_tp)
+        outs.append([o[0].view("uint16"), o[1].view("uint32")] if lse else [o.view("uint16")])
+    for o in outs[1:]:
+        assert all((x == y).all() for x, y in zip(o, outs[0]))
+    o_f = torch.from_numpy(outs[0][0].view(ml_dtypes.bfloat16).astype("float32"))
+    if not lse:
+        assert _rel(o_f, _reference(q, lat, sel, pos, base, C)) <= 4e-3
+
+
+@pytest.mark.parametrize("T,C,start,row_tp,seg", [(256, 16384, 12001, 1, 2), (512, 16384, 11999, 2, 3),
+                                                  (1024, 24576, 22527, 1, 4), (2048, 16384, 14335, 2, 2),
+                                                  (512, 16384, 8191, 1, 4), (512, 20480, 20000, 2, 4)])
+@pytest.mark.parametrize("compact", ["scatter", "nonzero"])
+def test_union_prep_t_seg_equals_per_segment(T, C, start, row_tp, seg, compact, monkeypatch):
+    """Issue #126: `arena_union_prep_t_seg` (every segment in one pass) gives each segment the per-segment
+    `arena_union_prep_t`'s ids_t / aux / trips exactly and, through mid_t into the whole mask, the same 16 mask values
+    per slot (the kernel's inputs bitwise): heterogeneous and empty segment unions, a shorter last segment (C 20480,
+    24576), open pools at a segment boundary (start 8191: pos + 1 = 8192 = segment 1's first pool's first key)."""
+    if compact == "nonzero" and dsa._NONZERO is None:
+        pytest.skip("nkilib find_nonzero_indices caller not available (libtorch_neuronx_lite)")
+    if compact == "scatter":
+        monkeypatch.setattr(dsa, "_NONZERO", None)
+        monkeypatch.setattr(dsa, "_COMPACT_OVERRIDE", None)
+    sel, selg, pos = _het_inputs(T, C, start, row_tp, seed=T + start)
+    nsb, nblk = C // 2048, T // 128
+    st = dsa.pack_rows_t(selg)
+    z = torch.zeros(1, dtype=torch.int32)
+    sel_all, segs = dsa.arena_union_prep_t_seg(st, pos, C, seg, row_tp)
+    assert sel_all.shape == (nblk * C // 4 + 1, 16) and not sel_all[-1].any() and len(segs) == -(-nsb // seg)
+    empty = 0
+    for i, a in enumerate(range(0, nsb, seg)):
+        ns = min(seg, nsb - a)
+        st_s = st.view(nblk, C // 4, 16)[:, a * 512:(a + ns) * 512].reshape(nblk * ns * 512, 16)
+        sel_p, ids_t, mid_t, aux, trips = dsa.arena_union_prep_t(st_s, pos - a * 2048, z, ns * 2048, row_tp)
+        ids_b, mid_b, aux_b, tr_b = segs[i]
+        assert torch.equal(ids_t, ids_b) and torch.equal(aux, aux_b) and torch.equal(trips, tr_b), (i, a)
+        assert mid_b.shape == mid_t.shape and torch.equal(sel_p[mid_t.long()], sel_all[mid_b.long()]), (i, a)
+        empty += sum(t == 0 for t in _block_tiles(sel, pos, a * 512, (a + ns) * 512))
+    if nsb // seg >= 3:  # block 0 keeps nothing past the first eighth of its context (but its open pools)
+        assert empty > 0
+
+
+@pytest.mark.parametrize("T,C,start,row_tp,seg", [(256, 16384, 12001, 1, 2), (512, 16384, 11999, 2, 3)])
+def test_segmented_union_t_batched_bitwise(T, C, start, row_tp, seg, monkeypatch):
+    """`cp_segmented_attn`'s row-packed form (one `arena_union_prep_t_seg` for every segment, per-block trips, the
+    prefetching LSE kernel; simulator) is bit for bit PR #67's per-segment form (`arena_union_prep` +
+    `dsa_prefill_attn_union_lse`, uniform trips) on heterogeneous block unions, keyless segments and blocks included,
+    row_tp 2, and within 5e-3 of the fp32 reference."""
+    import functools
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa_prefill_long_nki as kn
+
+    sel, selg, pos = _het_inputs(T, C, start, row_tp, seed=T + start)
+    q, lat, _, _ = _kernel_inputs(T, C, start, 0, C, seed=T)
+    st = torch.tensor([start], dtype=torch.int32)
+    k_t = _np_kernel(kn.dsa_prefill_attn_union_t_lse)
+
+    def kern_t(*args, n_sb, row_tp, lse):
+        assert lse
+        return k_t(*args, n_sb=n_sb, row_tp=row_tp)
+
+    def seg_lat(a, ns):
+        return lat[a * 2048:(a + ns) * 2048]
+
+    calls = []
+    for name in ("arena_union_prep", "arena_union_prep_t", "arena_union_prep_t_seg"):
+        monkeypatch.setattr(dsa, name, functools.partial(lambda f, n, *a, **kw: calls.append(n) or f(*a, **kw),
+                                                         getattr(dsa, name), name))
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 8192)
+    prev = dsa.use_arena_union_lse_kernel(_np_kernel(kn.dsa_prefill_attn_union_lse))
+    try:
+        o_u = dsa.cp_segmented_attn(q, dsa.pack_pools(selg), pos, st, C, seg, row_tp, seg_lat)
+    finally:
+        dsa.use_arena_union_lse_kernel(prev)
+    nseg = -(-(C // 2048) // seg)
+    assert calls == ["arena_union_prep"] * nseg, calls
+    calls.clear()
+    prev = dsa.use_arena_union_t_kernel(kern_t)
+    try:
+        o_t = dsa.cp_segmented_attn(q, None, pos, st, C, seg, row_tp, seg_lat, sel_t=dsa.pack_rows_t(selg))
+    finally:
+        dsa.use_arena_union_t_kernel(prev)
+    assert calls == ["arena_union_prep_t_seg"], calls
+    assert torch.isfinite(o_t).all() and torch.equal(o_t, o_u)
+    assert _rel(o_t, _reference(q, lat, sel, pos, 0, C)) <= 5e-3
+
+
+@pytest.mark.parametrize("T", [512, 1024, 2048])
+def test_union_block_trips_equal_per_program_served(T, monkeypatch):
+    """j21's hang condition, on every AgentX UC bucket (32k-1M) at the served chunks T 512 / 1024 / 2048: the trip
+    counts the row-packed union kernel gets from its prep (`arena_union_prep_t` flat, `arena_union_prep_t_seg` per
+    CP-8 segment past CP_SEG_FROM_TOKENS; row_tp 1 and the TP split's 8) give the kernel's two LNC2 programs
+    (`split_blocks_even`) equal counts at every block step, cover each block's own union (no slot of it skipped: the
+    count of its slots that are not pads) and differ between steps (heterogeneous unions: block g keeps a window of
+    its visible pools, of width 1/16 .. 1 by g). Below PREFILL_UNION_MIN_C (32k: the scan) every block runs the
+    same count (TRIPS_UNIFORM)."""
+    from merlin.serving.glm5_flash.neuron.ops.dsa_prefill_long_nki import split_blocks_even
+    from merlin.serving.glm5_flash.service import settings as S
+
+    monkeypatch.setattr(dsa, "_NONZERO", None)  # (the scatter compaction: the same union, CPU speed)
+    monkeypatch.setattr(dsa, "_COMPACT_OVERRIDE", None)
+    assert dsa.PREFILL_PROGS == 2
+    nblk = T // 128
+    progs = split_blocks_even(nblk, dsa.PREFILL_PROGS)
+    z = torch.zeros(1, dtype=torch.int32)
+    seg = dsa.cp_seg_pages(S.AGENTX_UC_ARENA_CP)
+    seen = 0
+    for C in S.AGENTX_UC_CONTEXT_BUCKETS:
+        start = C - T - 1  # the bucket's deepest chunk (the last row's pool open)
+        if not dsa.union_t_on(C):
+            assert C < dsa.PREFILL_UNION_MIN_C and dsa.TRIPS_UNIFORM, C
+            tr = dsa.arena_prefill_trips(torch.tensor([start], dtype=torch.int32), T, C, z, C).view(-1)
+            assert (tr == tr[0]).all(), (C, tr)
+            continue
+        P = C // 4
+        pos = (start + torch.arange(T)).to(torch.int32)
+        for row_tp in (1, 8):
+            if nblk % row_tp:
+                continue
+            st = torch.zeros(nblk, P, 16, dtype=torch.bfloat16)
+            for g in range(nblk):  # mask block g: every 3rd pool of a window of width V / 2^(g % 5) at g / nblk
+                V = (start + 1 + 128 * g) // 4
+                w = max(64, V >> (g % 5))
+                lo = (V - w) * g // nblk
+                st[g, lo:lo + w:3, g % 16] = 1.0
+            gof = [(b % row_tp) * (nblk // row_tp) + b // row_tp for b in range(nblk)]
+            if C <= dsa.CP_SEG_FROM_TOKENS:
+                _, _, mid_t, _, trips = dsa.arena_union_prep_t(st.view(nblk * P, 16), pos, z, C, row_tp)
+                parts = [(mid_t, trips, C // 2048)]
+            else:
+                _, segs = dsa.arena_union_prep_t_seg(st.view(nblk * P, 16), pos, C, seg, row_tp)
+                assert len(segs) == -(-(C // 2048) // seg) > 1, C
+                parts = [(mid_t, trips, mid_t.shape[0] // nblk) for _, mid_t, _, trips in segs]
+            for mid_t, trips, UT in parts:
+                tr = trips.view(-1).tolist()
+                assert len(tr) == nblk and all(1 <= t <= UT for t in tr), (C, row_tp, tr)
+                steps = [[tr[b] for b in p] for p in progs]
+                assert all(s == steps[0] for s in steps), (C, row_tp, T, steps)  # equal at every block step
+                slots = (mid_t.view(nblk, UT * 512) != nblk * P).sum(1)  # [mask block] union slots (not pads)
+                need = [-(-int(slots[gof[b]]) // 512) for b in range(nblk)]
+                assert all(t >= n for t, n in zip(tr, need)), (C, row_tp, tr, need)
+                seen += len(set(tr)) > 1
+    assert seen, "no chunk with unequal block counts: the pairing is untested"
 
 
 # --------------------------------------------------------------------------------------------- (d) DMA forms

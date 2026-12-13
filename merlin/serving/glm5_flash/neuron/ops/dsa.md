@@ -842,7 +842,7 @@ against the CPU fp32 reference. Bench: `glmflash/neuron/bench/bench_dsa_long.py`
   4 of 6 texts left the cold run after 12-25 tokens (moved chunk boundaries). Cold runs in different DP groups differ
   as well (j21), as the task's placement ruling says.
 
-## CP select kernel past 393,216 tokens: chunked compaction (issue #15, opt-in `GLM_CP_SELECT_CHUNKED=1`)
+## CP select kernel past 393,216 tokens: chunked compaction (issue #15; its opt-in `GLM_CP_SELECT_CHUNKED` is gone, see "Matmul compaction")
 
 `dsa_cp_select_nki.cp_local_select_tkg` served Pl <= 12288 local pools (the 393,216 bucket at cp 8): its compaction
 ran one GpSimd `nonzero_with_count` over a `[128, Pl]` fp32 source and a `[128, Pl + 1]` int32 destination, 256 KiB per
@@ -961,15 +961,34 @@ head's logits can start.
   head h interleaving the next superblock's DMA, transposes and bias; an odd trip count's extra superblock dropped by a
   zero bias scale, the counters clamped for the prefetch past the end): 185 us per superblock, the same as the head
   pipeline alone (the loop is already PE-bound), for much more code; not kept. A fused compare is irrelevant here.
-- The 4-key pool-union gather of the issue (plan item 1) is the next section (opt-in).
+- The 4-key pool-union gather of the issue (plan item 1) is the next section (the served path since integration plan 7).
 
 
-## Long-context prefill attention: opt-in pool-union gather (issue #16, `GLM_DSA_PREFILL_UNION=1`)
+## Long-context prefill attention: pool-union gather (issue #16; served by default since integration plan 7)
+
+**Integration plan 7 (glm-agentx-uc-c32): the union form and the fused long front are the served path, with no flag.**
+The opt-in environment flags `GLM_DSA_PREFILL_UNION` and `GLM_DSA_PREFILL_FRONT_NKI` are gone: `dsa.PREFILL_UNION` and
+`dsa.PREFILL_FRONT_LONG` are module constants, True, and False only as a test / bench reference selector (no profile or
+environment variable sets them; `bench/t512_union.py`'s "off" arm sets them in its rank processes, `select_arm`). Every
+AgentX profile (a token arena: AGENTX_C22, AGENTX_C1, AGENTX_UC_C32 / C16 / C1) serves the union form at buckets of at
+least `PREFILL_UNION_MIN_C` (65,536) and the fused front at `PREFILL_FRONT_LONG_MIN_C` (32,768) and up; the 8k1k
+profiles (no arena, buckets <= 9,216) run `dsa_forward`, which reaches neither.
+- Kernel registration: the five kernels (`_ARENA_UNION`, `_PREFILL_FRONT_LONG`, `_ARENA_UNION_T` / `_LSE`,
+  `_ARENA_UNION_LSE`) are built by `dsa.prefill_long_kernels()`, which the engine calls once per rank of an engine with
+  an arena, before any region is traced. Not at import: a `wrap_nki` kernel's registry index is in the FX graph, so
+  registering them at import would renumber every later kernel and invalidate the 8k1k profiles' cached NEFFs. Benches
+  that trace arena regions without an Engine call it themselves.
+- Startup self-tests on a CP-striped arena at TP = CP (every AgentX profile): `dsa_union_t` (exit codes 108-110) runs the
+  TP-split row-packed route of the served T >= 1024 chunks at 2048 x 196,608 and 1024 x 262,144 (own rows from
+  `Engine._own_rows`, the fused front with `rows_t`, the mask all-gather, `arena_union_prep_t`, the row-packed union
+  attention at row_tp 8), each in its debug instantiation against the CPU fp32 reference and in the served one;
+  `dsa_t512_union` (87-89, below) runs the T 512 whole-block layout. `PREFILL_BLOCK_DUP` stays for the bench's "old"
+  arm.
 
 The scan above reads every superblock up to the chunk's last row for every 128-row block, although each row keeps only
-512 pools (2048 keys). With `GLM_DSA_PREFILL_UNION=1` (read at import; default off keeps the scan, unchanged; buckets of
-at least `dsa.PREFILL_UNION_MIN_C` tokens, a module constant: 131072 here, 65536 since issue #74 below) `dsa.arena_prefill_attn` attends, per block, to the UNION
-of its rows' selected pools:
+512 pools (2048 keys). On buckets of at least `dsa.PREFILL_UNION_MIN_C` tokens (a module constant: 131072 here, 65536
+since issue #74 below; `PREFILL_UNION` False keeps the scan, the reference) `dsa.arena_prefill_attn` attends, per block,
+to the UNION of its rows' selected pools:
 
 - `dsa.arena_union_prep` (torch, static shapes, no host sync): per block the union U of the rows' selected pools plus the
   pool each row's open tail lies in, compacted ascending into 512-pool tiles (`cumsum` + `scatter`, no sort); `ids_t`
@@ -1011,14 +1030,16 @@ end run through `arena_forward`; the NEFF at the 262k bucket (built and run at 8
 
 Dead ends: per-block trip counts (union sizes differ per block) hang the device (j21), so trips stay uniform; the next
 tile's gather is not prefetched behind the current tile's compute (exposed, the ~5%).
+(Issue #126 revisits both: trip counts paired across the two LNC2 programs run on device, and the next tile's gather
+is prefetched; see "Pool-union gather, part 3".)
 
 
-## Long-context prefill indexer front as one NKI kernel (issue #75 part 1, opt-in `GLM_DSA_PREFILL_FRONT_NKI=1`)
+## Long-context prefill indexer front as one NKI kernel (issue #75 part 1; served by default since integration plan 7)
 
 With the pool-union attention (above) the arena prefill's torch indexer front (`arena_scores` + `select_pools(tie=
 "lift")` + `pack_pools` on the rank's own rows, `arena_forward` / `_cp_prefill_segmented`) is the next DSA prefill
-piece without a kernel. `GLM_DSA_PREFILL_FRONT_NKI=1` (read at import; default off keeps the torch front, unchanged;
-buckets of at least `dsa.PREFILL_FRONT_LONG_MIN_C` = 32768 tokens) runs `dsa.prefill_front_long` ->
+piece without a kernel. On buckets of at least `dsa.PREFILL_FRONT_LONG_MIN_C` = 32768 tokens (`PREFILL_FRONT_LONG`
+False keeps the torch front, the reference) the front runs `dsa.prefill_front_long` ->
 `dsa_prefill_front_long_nki.dsa_prefill_front_long`: the own rows' scores, the exact top-512 and the bit-packed mask
 `[nr, P / 8]` in one kernel, the same bytes the mask all-gather and the attention kernel already take.
 
@@ -1044,7 +1065,7 @@ buckets of at least `dsa.PREFILL_FRONT_LONG_MIN_C` = 32768 tokens) runs `dsa.pre
   (device, vs CPU torch); on the test inputs 0-1 rows per case select a different set than torch's own scores would
   (near ties), the same effect the plan-14 front had (1 of 4096 rows).
 - Tests: `tests/test_dsa_front_long_nki.py` (layout at every bucket, the simulated kernel through
-  `dsa.prefill_front_long` against the torch chain, `arena_forward` flag on vs off with random weights, with and without
+  `dsa.prefill_front_long` against the torch chain, `arena_forward` fused vs torch front with random weights, with and without
   the 2-rank row split: same masks / y where the masks agree, scores 1e-6).
 
 Device (trn2.3xlarge, one LNC2 core, `neuron-bench`, NEFF compiled LNC2, real inputs (tgz), the bucket's deepest
@@ -1075,7 +1096,9 @@ Baseline (not measured here: torch_xla does not import on this host). Cited: the
 at long P the cumsum tie step was replaced by binary lifting (j12: kth radix 2.73 ms + scores 0.95 + lift 0.38 for only
 16 rows x 65536 pools, ~3.9 ns per pair at that row count). Extrapolating j49's 0.92 ns / pair linearly (an assumption)
 the torch front costs ~3.9 / 7.7 / 15.4 / 61.7 ms per layer at nr 256 and C 64k / 128k / 256k / 1M against
-1.6 / 3.2 / 6.3 / 25.0 ms here (~2.4x).
+1.6 / 3.2 / 6.3 / 25.0 ms here (~2.4x). (Measured on device since, through the production compile path with
+`pack_rows_t`: 5.5 / 50 / 58 / 330 ms at nr 256 and C 64k / 128k / 256k / 1M; see "Fused long front + row-packed
+union mask" below.)
 
 Projection (`sim.replay`, AGENTX_UC_C32, `--cost-preset agentx`): the extrapolated saving is ~11% of the cost model's
 prefill DSA time at every bucket from 32k to 262k, i.e. `prefill_dsa_scale=0.89`: agentx-long +1.7% tok/s/chip (TTFT
@@ -1102,12 +1125,12 @@ Both change the selected set and need real-weight recall / logit-margin validati
 
 ## Pool-union gather, part 2: segmented CP prefill, row-packed mask, 65k threshold (issue #74)
 
-Same opt-in flag (`GLM_DSA_PREFILL_UNION=1`, read at import). Default off every path is the scan's, unchanged (device:
-the C 131,072 scan region's output bitwise origin/main's on the same inputs).
+The same selector (`PREFILL_UNION`; until integration plan 7 the opt-in `GLM_DSA_PREFILL_UNION=1`). With it False every
+path is the scan's (device: the C 131,072 scan region's output bitwise origin/main's on the same inputs).
 
-With issue #75's `GLM_DSA_PREFILL_FRONT_NKI=1` also on, chunks that take the row-packed form (`union_t_on(C)`, no
-row split) keep the torch indexer front (the fused front emits the pool-packed mask); every other chunk uses the fused
-front as before. Combining the two (the fused front emitting `pack_rows_t`'s layout) is not built.
+With issue #75's fused front (`PREFILL_FRONT_LONG`) as well, chunks that take the row-packed form (`union_t_on(C)`, no
+row split) now get that form from the fused front itself (`rows_t`, next section) wherever `front_long_t_ok`; the
+torch front remains only for row layouts the kernel does not take (fewer than 128 own rows per LNC2 program).
 
 - **Segmented CP prefill (C > `CP_SEG_FROM_TOKENS`).** `_cp_prefill_segmented`'s attention is now `cp_segmented_attn`:
   per context segment (131,072 tokens) each block's union of selected pools *inside the segment* is compacted and
@@ -1184,3 +1207,395 @@ Not measured / limits: real selections past 131,072 tokens (the union growth the
 it); deeper layers; row_tp > 1 and the CP all-gathers on device (CPU emulation only: `test_dsa_cp`); an engine run end
 to end. Not tried: compacting the union across segments into one call (the issue's bonus item); the segments' latent
 all-gathers are unchanged by this work.
+
+## Fused long front + row-packed union mask (issues #75 + #74: the served path since integration plan 7)
+
+With the fused front and the union form both on (then the opt-in flags; the default since integration plan 7), the chunks that take the row-packed union form
+(`union_t_on(C)`, C >= 65,536, no small-chunk row split) used to keep the torch front (`arena_scores` +
+`select_pools(tie="lift")` + `pack_rows_t`), because the fused front emitted only the pool-packed `[nr, P / 8]` mask.
+`dsa_prefill_front_long(..., rows_t=1)` now emits `pack_rows_t`'s layout `[nr / 128 * P, 16]` itself, and
+`dsa.prefill_front_long(..., rows_t=True)` serves both places the union form is built: `arena_forward` (TP-split own
+rows and the unsplit chunk) and `_cp_prefill_segmented` (the same two, on the all-gathered pooled keys). Either flag
+off: unchanged (no new flag; the gate is `front_long_t_ok(nr, C)`: `front_long_ok`, whole 128-row blocks, at least 8
+rows per LNC2 program, P % 128 == 0; otherwise the torch front as before).
+
+- Kernel (phase 3, see the module docstring). Phase 2's per-group 0 / 1 mask goes unweighted to an HBM slot of its
+  packing unit (a 128-row block, or the program's 64 rows of it when the block is shared by the two LNC2 programs: nr
+  128 = TP 8 at T 1024); when a unit is complete, per 4096-pool chunk one DMA reads `[UN rows, 4096]`, 32 TensorE
+  matmuls (stationary: pool columns c, c + 32, ... of the mask; moving: `Wr[r, m] = 2^(r % 8) if r // 8 == m`) pack
+  across rows into one PSUM bank, ScalarE copies to bf16, and one DMA writes 1 KiB per partition (512 B runs of 8
+  values for a shared block). Exact by construction: 0 / 1 x powers of two, sums < 256. The pool-packed weighting and
+  8-wide sum of phase 2 are skipped, so the VectorE work drops slightly; phase 3 overlaps phase 2 of the next unit.
+- Numerics: the row-packed output equals `pack_rows_t(select_pools(s, pos, tie="lift"))` of the kernel's own fp32
+  scores bit for bit (simulator: 8 shapes incl. designed ties, 0.0 / -0.0 ties, small / 512 / 513-visible rows, padding
+  rows past the context, Ppad > P, a phase-3 tail chunk, nr 128 / 256 / 512, P 131,072 with 4 rows per phase-2 group;
+  device: below), i.e. the same selection as the pool-packed output of the same call. Against the torch front the
+  selection differs only where #75's does (its scores' fp32 rounding: near ties).
+- Tests (`tests/test_dsa_front_long_nki.py` (d)): the kernel cases above; `arena_forward` unsplit and TP-split (tp 2:
+  128 rows per program; tp 4: a block shared by the two programs) and `_cp_prefill_segmented` (2 emulated CP ranks,
+  unsplit and split), each with the union form on, fused front vs torch front: the fused path runs (`rows_t`), the
+  masks agree except near ties, y is bitwise equal when they agree, and (unsplit) the mask is exactly `select_pools`
+  of the kernel's own scores on every row, the padding rows past n_valid included.
+
+Device, production compile path (trn2.3xlarge, one LNC2 core, `runtime.compile` + `runtime.device_bench`, median of 10
+calls, ms). Front = one TP-8 rank's front: nr = T / 8 own rows (`split_rows(T, 8, 0)`) at the bucket's deepest chunk
+(start C - T), random q / w / keys with exact key ties. Torch = `arena_scores` + `select_pools(tie="lift")` +
+`pack_rows_t` (what was served with both flags on before this change); fused = `prefill_front_long(rows_t=True)` (incl. its
+`arena_pk_ctx` / aux prep). Front + union = the same front plus the row-packed union attention of the whole chunk in
+one region (flat `arena_prefill_attn` at C <= 262,144, segmented `cp_segmented_attn` above; Hl 8, row_tp 1), fed issue
+#74's synthetic real-statistics selection (ufac 1.25); the mask all-gather is not in the region.
+
+| C (T) | torch front | fused front (row-packed) | fused, pool-packed (#75) | torch front + union | fused front + union | gain |
+|---|---|---|---|---|---|---|
+| 65,536 (2048) | 5.48 | 1.57 | 1.58 | 15.20 | 11.31 | 1.34x |
+| 131,072 (2048) | 50.22 | 3.09 | 3.10 | 69.51 | 15.76 | 4.41x |
+| 196,608 (2048) | 80.67 | 4.69 | | 100.10 | 20.46 | 4.89x |
+| 262,144 (2048) | 58.24 | 6.29 | 6.31 | 77.31 | 24.14 | 3.20x |
+| 262,144 (1024, nr 128) | 23.61 | 3.48 | | 39.88 | 12.61 | 3.16x |
+| 524,288 (2048) | 249.37 | 12.71 | 12.68 | 285.83 | 49.33 | 5.79x |
+| 1,048,576 (2048) | 330.11 | 25.38 | 25.28 | 417.00 | 92.54 | 4.51x |
+
+Every output deterministic (two calls bitwise). On device the fused row-packed mask selects exactly the torch front's
+pools on every row at all five T 2048 buckets (0 rows differ) and equals the pool-packed output's selection. The torch
+front is not linear in P on device (5.5 ms at 65k, 50 ms at 131k, 81 ms at 196k, 58 ms at 262k): its compiled
+schedule changes with the shape; the fused front is linear (~0.38 ns per (row, pool)).
+
+Kernel alone (`neuron-bench`, NEFF compiled LNC2, real inputs, p50 us, two interleaved repeats; nr 256 unless noted):
+
+| P | 16,384 | 32,768 | 65,536 | 131,072 | 262,144 | 65,536 at nr 128 |
+|---|---|---|---|---|---|---|
+| pool-packed | 1557 | 3054.5 | 6205 | 12525 | 25085 | 3049 |
+| row-packed | 1540.5 | 3057 | 6203 | 12555 | 25166.5 | 3427.5 |
+
+Phase 3 costs nothing to +0.3% where every program owns whole blocks (it replaces phase 2's packing), +12% when the two
+programs share a block (nr 128): each then writes 8 of a pool's 16 values, 16-byte DMA runs. Device correctness
+(debug NEFFs, which also write the scores): at nr 256 P 16,384 / 65,536 / 262,144 and nr 128 P 65,536 the output equals
+`pack_rows_t(select_pools(s_device, tie="lift"))` on every value, padding rows past the context included; the
+production NEFFs are bitwise the debug runs; 0 rows select differently from CPU torch `arena_scores`' selection
+(scores 1.26e-7 rel_l2 from it).
+
+16-chip projection (`sim.replay`, AGENTX_UC_C32, `agentx-sticky`, seed 42; method of issue #74's PR body). Baseline =
+what was served with both flags on before this change: #74's union scaling (pos 0.5, its ratios) with the torch front, 3136.4
+tok/s/chip (#74's +16.2% candidate). Candidate: the steps the fused row-packed front takes (C >= 65,536 and T >= 1024:
+at TP 8, T 512 is the small-chunk row split, which keeps PR #67's form and already had the fused front) get their
+post-#74 `dsa_ctx_extra` scaled by r(C, T) = (fused front + union) / (torch front + union) from the table above
+(nearest measured C at or below, same T; deepest chunk). In this trace those are 65,536 / 131,072 / 196,608 at T 2048
+and 262,144 at T 1024 (~7,500 steps); the 393,216 bucket runs T 512 only and is unchanged.
+
+| candidate | tok/s/chip | TTFT p50 | TPOT p50 | interactivity |
+|---|---|---|---|---|
+| today: union + torch front (#74, pos 0.5) | 3136.4 | 18.49 s | 86.6 ms | 11.55 tok/s/u |
+| union + fused row-packed front (ratio) | 3619.8 (+15.4%) | 14.34 s | 74.3 ms | 13.46 |
+| the same, half the gain applied (sensitivity) | 3347.7 (+6.7%) | 16.89 s | 80.0 ms | 12.49 |
+
+The absolute form (subtract 11 layers x the measured torch - fused front time) gives +26.5% but is not usable: at
+131,072 and 196,608 it drives the model's `prefill_dsa` negative (the model prices a 2048 x 131k step at 1160 ms in
+total, j24, which cannot contain 11 x 50 ms of torch front on top of the attention). So the cost model and the isolated
+torch-front region disagree; the ratio form keeps the model's scale and is the figure to use. Either way the torch
+front measured here is far above the #75 section's j49 extrapolation (5.5 / 50 / 58 ms against 3.9 / 7.7 / 15.4 ms at
+65k / 131k / 262k).
+
+Not measured / limits: an engine prefill step (the front inside the full DSA region, where the compiler may schedule
+the torch front differently from the isolated region: the cost-model disagreement above); real selections (the
+fronts' timings do not depend on the selection; the union part uses #74's synthetic one); the TP all-gather of the mask
+(the same bytes in both forms). The shared-block case (nr 128) pays +12% in the kernel for its 16-byte output runs; a
+torch-side interleave of two [P, 8] halves would remove that.
+
+## Row-position-independent decode attention for the latency layout (`dsa_decode_tkg_iso`)
+
+The decode attention of the 64-rank latency layout (`decode_layout="l64"`) at R > 1 rows: the C1 MTP verify
+and a multi-row decode. The engine passes `dsa_forward(..., decode_kernel=dsa.decode_iso_kernel())` (wired in a later PR); every
+other caller keeps the production kernel. Ported from glm5-trn2 00974375 (`ops/dsa_decode_iso.py`, bca2d1d9).
+
+**Why.** Row b's open-pool tail tokens sit on partitions 4 b'..4 b' + 3 of its program (b' = its program-local index).
+K1 sums each partition's 17 blocks (16 selection blocks + the tail) before the partition sum, so the rounding of the
+fp32 denominator depends on b'. On device (campaign C2 / C4 plan 1, job j13, C4, 4 rows), rows 1 and 3 differed
+from the same rows decoded alone; rows 0 and 2 were equal.
+
+**Design.** `_decode(iso=True)`, entry `dsa_decode_tkg_iso` (impl rev iso.1). After P = bf16(E), the tail block of E
+is copied out and zeroed (an exact +0.0), so the per-partition sums cover the 16 selection blocks only, with pool p
+on partition p for every b'. The tail weights get their own exact 3-way bf16 split. Their partition sums go into
+the same PSUM denominators after the selection's. Every value a row's denominator adds is then independent of b'
+and of its batch mates. Nothing else changes: o differs from K1's only in the rounding of the denominators.
+
+The campaign built the variant by text replacement of its kernel. That kernel was still the round-8 loop (K0);
+merlin's production entry is K1 (plan 9, above), and the replaced lines no longer exist. Here iso is an explicit
+arm of `_decode`, like K2 / K3 / lse. There is no generated module, and the NKI cache-key salt covers it like every
+arm. Checks of the default paths against the tree before this change:
+- every entry (`dsa_decode_tkg`, K0-K3, lse) makes the same nisa / allocation calls, with bitwise outputs, at Hl 8
+  B 2 / 8 / 16 / 32, Hl 2 B 2 / 4 / 6, and lse at Hl 64;
+- the production NEFF (B 8, Hl 8) differs only in debug info and its output path.
+
+`dsa_forward` and `mla_attention_decode_front` gained only the `decode_kernel` / `kernel` argument (default None).
+`decode_iso_kernel()` builds the kernel on first use. Built at import, it would renumber the wrap_nki registry of
+the kernels registered after it.
+
+**Measured (campaign, Trn2).**
+- j16: with iso, the startup check `l64_rows` finds all 4 C4 rows bitwise equal alone vs joint (C2's 2
+  rows too).
+- j16 TPOT is unchanged: C4 22.17-22.30 ms (j13 without iso: 22.14), C2 16.81-17.20 ms (16.79-17.25).
+- The NKI simulator and BIRSim do not reproduce j13's o_lat difference: the bf16 output rounding absorbs a 1-ulp
+  denominator. A one-layer, one-core sweep (j16) showed every op bitwise equal either way.
+
+**CPU checks (this port, `tests/test_dsa_decode_iso.py`).**
+- Simulator, Hl 2, B 2 / 4 / 6: bitwise the campaign's served kernel (K0 + iso).
+- Each row is bitwise equal at every position and with other batch mates.
+- The fp32 denominators (a test-only lse build) are bitwise equal at every position. The production kernel's move:
+  2 of 16 (row, position) pairs at B 4, 10 of 36 at B 6.
+- Error against the fp32 token-set reference equals the production kernel's (1.8-1.9e-3).
+- BIRSim: rows 1 and 3 are bitwise equal alone at other indices.
+
+**Dropped.** The source-replacement module and its K0 base, and the `l64.DSA_ISO` switch. It was served True: the
+l64 engine uses this kernel at R > 1, and the production kernel at R 1, where the row is always at index 0.
+
+## CP decode site fusion (issue #21 item 2, `Profile.dsa_cp_fuse`)
+
+A profile setting: `Profile.dsa_cp_fuse` -> `EngineConfig.dsa_cp_fuse` -> `dsa.set_cp_fuse` (the Engine, beside
+`ARENA_CP`). Level 2 on AGENTX_C1 and AGENTX_UC_C1, 0 on every other profile. It applies only to one-request
+`cp_decode` calls on the select kernels (B == n, `_fuse_level`): the C1 solo verify step's 14 CP-8 DSA sites (11
+verify layers + 3 MTP draft passes; B 4, n 4, Hl 8). Every other call, and every call at level 0, traces the unfused
+site's ops unchanged, and the fused kernels are registered only at a level >= 1 (`cp_fuse_kernels`: registering them
+at import would renumber the kernels registered after them).
+
+It folds the torch glue between the site's kernels into them: the merge candidates (`gidx`, two gathers, two wheres,
+the stack), the open pool's tail (owner / count / row) and `decode_kernel_args_cp` (~15 ops: ids, clamps, transposed
+id / mask tiles, the tail mask, a cat).
+
+- **Level 1 (bitwise the unfused site).** `cp_local_select_cand_tkg` also writes the merge candidates [B, 2, 512]
+  (score, global index; -inf / 2^24 on the empty slots) in the layout the all-gather takes: the k-th pick's score by
+  the compaction's one-hot matmul over an exact bf16 3-way split of the scores and a masked free-axis sum (one non-zero
+  term), the global index `id + (id >> 9) (cp - 1) 512 + 512 rank` (contract: `cp_local_select_ref(cand=1)` =
+  `cp_candidates`, a zero score's sign aside). `dsa_decode_nki.dsa_decode_tkg_lse_cp(q_lat, lat_rows, sel, keep,
+  base_r, start, cp)` builds (idxT, orow, bias) in the kernel (`_cp_args`: int32 bitvec ops for base / rank / page /
+  owner, per-row values broadcast to every partition by an exact split and ones matmuls, sel / keep read by a static
+  element-strided pattern) and then runs `dsa_decode_tkg_lse`'s instruction stream (contract:
+  `decode_lse_cp_reference`). It is a `cpa` arm of `_decode`, never combined with `iso`.
+- **Level 2 (not bitwise by construction).** Level 1 plus the rank-local indexer scores in the local select kernel
+  (`cp_local_select_qk_tkg`, fed the torch page gather `arena_pk_ctx`): per 128-pool column a TensorE transpose of the
+  key tile, a bf16 matmul with q^T (exact products, fp32 PSUM), relu(x 128^-0.5) on ScalarE, x wts and the head sum
+  on VectorE. Scores within ~7e-8 rel of `arena_scores` (simulator); the selection is exact on the kernel's own scores
+  (round 14's front contract). Only at 8192 <= Pl <= 32768 (`_qk_ok`; below `CP_FUSE_SCORES_MIN_POOLS` the torch
+  scores are cheaper, KNOWN_DEAD_ENDS.md), level 1 below.
+- The pk page gather stays in torch: reading the request's pages straight from the arena needs a scalar-offset DMA
+  spanning several rows, outside the device-proven form (NOTES.md "Device-safety rules").
+
+Per site on device (one LNC2 core, B 4, n 4, Hl 8, cp 8; the whole site as one compiled region, the collectives
+replaced by the same local stand-ins in every arm; o bitwise the unfused site in every arm on these inputs), the level
+the C1 profiles serve in bold:
+
+| C (Pl) | unfused | level 1 | level 2 | saved |
+|---|---|---|---|---|
+| 32,768 (1,024) | 319.2 us | **248.9 us** | (scores gated off) | 70.3 us |
+| 131,072 (4,096) | 348.4 us | **273.4 us** | (scores gated off) | 75.0 us |
+| 262,144 (8,192) | 380.0 us | 309.0 us | **302.8 us** | 77.2 us |
+| 393,216 (12,288) | 456.1 us | 376.4 us | **326.0 us** | 130.1 us |
+| 1,048,576 (32,768) | 634.4 us | 547.8 us | **437.4 us** | 197.0 us |
+
+Tests: `neuron/tests/test_dsa_cp_fuse.py` (simulator: the candidates and the fused attention bitwise their contracts,
+the in-kernel scores within 1e-6 with the selection exact on them; an 8-rank emulation of `cp_decode` and of the
+startup self-test, with the contracts and with the simulated kernels); `tests/test_dsa_cp_fuse_profiles.py` (the
+profile levels, the engine wiring, the self-test registration, no environment flag). Startup self-test at a level >= 1:
+`dsa_cp_decode_fuse_<C>` at the profile's smallest and largest verify buckets (real collectives, fused vs unfused site;
+bitwise where the scores stay in torch, rel <= TOL with them in the kernel).
+
+Not measured on device: the real CP-8 collectives (the fusion changes none), a served C1 run, level 2's selection on
+real text at near-ties (the kernel's scores differ from the compiled torch scores by fp32 summation order).
+
+## Whole-block T 512 chunks for the row-packed union form (glm-agentx-uc-c32 plan 1)
+
+At TP 8 a 512-row chunk (every AgentX UC prefill step past 262,144 tokens, and the small chunks from 131,072) has 4
+row blocks of 128, fewer than the ranks: `split_ok(512, 8)` is False, so the engine gave rank k the strided rows k, k +
+8, .. (nr 64, `rowsplit`), and with the union form on that chunk fell back to PR #67's union form (`arena_union_prep`
+in torch, the pool-packed mask, the per-block union kernel), the slow form #74 replaced for T >= 1024. Where the union
+form serves the bucket (`union_t_on(C)`; the default since integration plan 7) the engine now gives each rank one
+whole 128-row block instead
+(`Engine._own_rows(T, C)` -> `block_dup_rows(T, tp, rank)`: rank k runs block k % 4, so ranks k and k + 4 run the same
+block), and the chunk takes the row-packed path of T >= 1024 unchanged: the fused front with `rows_t` output (nr 128,
+`front_long_t_ok`; the torch front + `pack_rows_t` with `PREFILL_FRONT_LONG` False), the mask all-gather, `arena_union_prep_t` +
+the row-packed union attention (`dsa_prefill_attn_union_t` / `_lse`), flat (C <= 262,144) and segmented
+(`_cp_prefill_segmented`, above). The gathered mask holds 8 slabs (rank order) of which the first T / 128 are the 4
+blocks in chunk order: `_gather_own` keeps them (the gather is longer than the chunk only in this layout; row_tp 1). The
+`PREFILL_UNION` False, T >= 1024, and every other path: the same graphs as before (no slice when the gather equals the chunk).
+`dsa.PREFILL_BLOCK_DUP = False` (module constant) restores the strided rows: the A/B control.
+
+- Cost: each block's front runs on two ranks (128 rows per rank instead of 64; the two LNC2 programs share the block:
+  the kernel's +12% shared-block output runs, section above), and the mask all-gather carries 8 x P x 16 bf16 values
+  (64 MiB at 1M) instead of 8 x 64 x P / 8 (32 MiB). In exchange the torch `arena_union_prep` of every DSA layer goes.
+- Numerics: the selection is per row (`select_pools(tie="lift")` of the row's own fp32 scores) and the union attention
+  of a block depends only on its rows' masks, so under the CPU simulator and the kernels' fp32 semantics the
+  chunk-order mask and y equal the strided split's bit for bit. On device they do not (j12, below): a minority of rows
+  differ, both layouts equally close to fp32.
+- Tests: `tests/test_dsa_cp.py` (d): `block_dup_rows` / `_gather_own` / `Engine._own_rows` (union on: blocks;
+  `PREFILL_UNION` or `PREFILL_BLOCK_DUP` False: strided), and a 512-row chunk on 8 emulated ranks of the CP-8 striped arena (barrier
+  collectives), flat and segmented, the deepest chunk and a mid-bucket start, torch front and the fused front under the
+  NKI simulator: the whole-block layout runs the row-packed form (`arena_union_prep_t`, front nr 128 `rows_t`) and
+  equals the strided split (PR #67's form) on every rank, mask and y bitwise; the selection is exact on each rank's
+  own scores; with the reference selectors (the scan, the torch front), the strided split equals the unsplit chunk. `tests/test_dsa_arena.py`: the row-packed union
+  kernel at T 512 equals PR #67's union kernel bitwise (simulator; whole chunk, flat, and segmented with the LSE
+  output). The startup self-test `dsa_t512_union` (exit codes 87-89; on every profile with a CP arena at TP = CP
+  that warms the bucket, since integration plan 7 without a flag; its watchdog is 2 x TIMEOUT_S, `TEST_TIMEOUT_SCALE`) runs layer 3's DSA region (debug) in both layouts on every rank at 512 x 262,144 (flat) and 512 x 1,048,576
+  (segmented) and gates each layout as `dsa_arena`'s prefill case does (`arena_case_run`, TOL 2e-2): the selection
+  exact on two own rows' scores, max(y rel, 2 x scores rel, latent write rel) against the CPU fp32 reference over the
+  device's selection and the post-write context of all ranks (gathered on the TP group's gloo collectives: the
+  request's pooled keys, the attended latents from their owners); new vs old is logged, not gated.
+  `test_selftest_t512_union_case` emulates it (both layouts 3.3e-3 on CPU; a whole-block path with its slabs in the
+  wrong block order is inf on every rank).
+- Device A/B: `bench/t512_union.py` (`selftest`: 8 cores, 512 x {131k .. 1M}, new vs old bitwise, both against an
+  fp32 reference; `steps`: one 32-rank replica per arm, "off" (the scan and the torch front) / "old" (the union and
+  the fused front with the strided rows) / "new" (whole blocks, the served path), warm pass-1 prefill steps at 512 x
+  {393k, 524k, 1M}; "off" and "new" also 2048 x {65k, 131k, 196k}, PR #117's T 2048 row-packed path, which this change
+  does not touch: `test_t2048_tp8_flags_on_takes_row_packed_union`. Since integration plan 7 the arms are dsa's
+  in-process selectors (`bench/t512_union.py` `ARMS` / `select_arm`), not environment flags).
+- **Device (j12 on fd12ea0, `bench/t512_union.py selftest`, 8 cores = one TP group, layer 3; per bucket the deepest
+  chunk (498 valid rows) and a mid-bucket start (512); ranges over ranks and both starts).** Not bitwise: a minority of
+  rows differ (the CPU simulator, where PR #67's and the row-packed union kernels agree bit for bit, does not show
+  it). Both layouts deterministic (two calls bitwise), the selection the exact top-512 of their own scores, equally
+  close to fp32 (at the 9 sampled rows the two layouts' errors agree to 3e-5):
+
+  | 512 x C | rows differing / rank | max row rel new vs old | y vs fp32 new / old | scores vs fp32 (new) | 1 layer ms new / old |
+  |---|---|---|---|---|---|
+  | 131k | 75-113 | 4.0e-2 | 5.8e-3 / 5.8e-3 | 4.8e-3 | 16-20 / 19-23 |
+  | 262k | 23-40 | 5.4e-2 | 4.0e-3 / 4.0e-3 | 4.3e-3 | 27-30 / 30-33 |
+  | 393k | 10-22 | 2.6e-3 | 4.4e-3 / 4.4e-3 | 4.5e-3 | 36-38 / 52-53 |
+  | 524k | 6-23 | 4.8e-2 | 4.7e-3 / 4.7e-3 | 4.5e-3 | 43-46 / 65-67 |
+  | 1M | 11-23 | 1.9e-3 | 4.3e-3 / 4.3e-3 | 4.6e-3 | 69-71 / 94-96 |
+
+- **Acceptance criterion (lead, plan 1).** For T 512 the bitwise criterion is replaced by #117 / #74's standard:
+  deterministic, the selection the exact top-512 of the path's own scores, and accuracy against the fp32 reference no
+  worse than the path it replaces (above); the integration's AgentX check (oracle, needles, isolation) stays the
+  correctness gate. The startup case's gate is `arena_case_run`'s (`TOL = 2e-2` on max(y, 2 x scores, latent)); the
+  served path's own value on device is 1.0e-2 (`dsa_arena_prefill_c32768`, j9: y 3.5e-3, scores 5.0e-3); j12's T 512
+  values give <= 9.5e-3 (2 x 4.75e-3) on the new layout.
+- **Steps (j13 on a4591e4, `bench/t512_union.py steps`, one 32-core replica, warm pass 1 / median of passes 1-5, ms,
+  rank 0).** Arm "old" (flags on, the strided T 512 split): 512 x 1M 1058.4 / 1057.1, 524k 766.8 / 766.5, 393k
+  627.5 / 627.5 (j7, flags off: 2013.0 / 1079.0 / 921.0). Arms "off" and "new" did not run: one rank's 32-rank
+  collective bootstrap failed at the first collective NEFF (root comm ports 46500 / 48500, inside the host's
+  ephemeral range 32768-60999; "old" at 47500 passed). The bench now uses the service's `COMM_PORTS` (61500 / 63500,
+  alternating per arm).
+
+## Pool-union gather, part 3: cross-tile prefetch, per-block trips, batched segment prep (issue #126)
+
+Three levers on the row-packed union path (`union_t_on(C)`: the served path at C >= PREFILL_UNION_MIN_C, every
+served chunk size since #132). Each one gives bit-for-bit the #74 / #117 output (simulator, and on device below). They
+are the only path, with no switch (the port onto main deleted #126's `GLM_DSA_UNION_T_PIPE`,
+`GLM_DSA_UNION_BLOCK_TRIPS` and `GLM_DSA_UNION_SEG_BATCH` and the code they selected):
+
+1. the cross-tile prefetch in `dsa_prefill_attn_union_t[_lse]`;
+2. per-block trip counts from `arena_union_prep_t` (and `arena_union_prep_t_seg`);
+3. one batched prep for every segment in `cp_segmented_attn`.
+
+- **1. Prefetch (the row-packed kernels; PR #67's `dsa_prefill_attn_union[_lse]` keeps the old loop).** Before, each
+  tile iteration first read the tile's 512 slot ids (HWDGE), gathered its 2 MiB of keys and its mask rows (8 SWDGE
+  gathers), and only then started the head loop, so the gather latency was exposed on every tile. Now the gathers land in a prefetch buffer `l_pf`
+  (the mask in `mrd`). The block's first tile is gathered before its loop. Each iteration then does four things in
+  order: it copies the tile's mask values to `s_int`; it copies its keys from `l_pf` to the working buffer `l_sb`
+  (one SBUF-to-SBUF DMA, 16 KiB per partition); it transposes the keys from `l_pf`; and it issues the next tile's id
+  read and gathers into `l_pf` / `mrd`. Those gathers wait only for the copies and transposes, then run behind the
+  head loop, which reads only `l_sb`. The prefetch row counter is clamped to the block's last tile row
+  (`min(sbc + 1, last)`), so the last iteration's extra prefetch re-reads a valid row and is never used. Keys, mask
+  and arithmetic order are unchanged. Cost: one extra 16 KiB-per-partition SBUF buffer.
+- **2. Per-block trips (`union_block_trips`).** `trips[b] = ceil(|U_b| / 512)` clamped to [1, UT]. The kernel
+  already read `trips[b]`; the prep broadcast the largest block's count to every block. j21's hang (dsa.md "Chunks off
+  the 2048 grid") came from the two LNC2 programs running unequal iteration counts. So blocks are paired across the
+  programs: chunk blocks 2i and 2i + 1 run as program 0's and program 1's i-th block (`split_blocks_even`), and each
+  pair takes its larger count. Both programs then run equal counts loop by loop. The skipped tiles were all-padding
+  tiles (every key masked: P = 0 and correction exp(0) = 1), so the output is bitwise the uniform form's. Device: no
+  hang in 30+ calls at 65k-1M with heterogeneous counts (e.g. 131k: pair counts 7-16, 85 instead of 128 tiles per
+  program). An empty block union still runs one padding tile (trips >= 1; a 0-trip loop was not tried, see below).
+- **3. Batched segment prep (`arena_union_prep_t_seg`).** Previously `cp_segmented_attn` ran a full
+  `arena_union_prep_t` per 131k segment, plus a copy of the segment's mask slice and of `sel_t + zero row`. The
+  batched prep makes one union / open-pool pass over [nblk, C / 4] and one `find_nonzero_indices` call over the
+  nseg x nblk (segment, block) rows (128 columns at 1M, T 2048). The window / open-slot step works on the flattened
+  rows. A single whole-mask `sel_p` is shared by every segment's call: `mid_t` names rows of the whole mask, so the
+  kernel gathers the same 16 values per slot. ids_t / aux / trips equal the per-segment prep's exactly. A first form
+  with 4-D broadcasts and `torch.gather` failed to compile (neuronx-cc NCC_IIIV902, InferInitValue); the flattened
+  form compiles. `find_nonzero_indices` runs 8 columns per GpSimd round per program, so 128 columns take as many rounds
+  as 8 calls of 16. The saving comes from per-call fixed costs and the per-segment copies, and it still halves the
+  prep (below).
+
+Tests (`tests/test_dsa_arena.py`, issue #126 block; simulator): `test_union_block_trips` (paired counts at T 512 /
+1024 / 2048, row_tp 2, per segment in the batched prep); `test_union_block_trips_equal_per_program_served` (j21's
+condition on every AgentX UC bucket at T 512 / 1024 / 2048, flat and per CP-8 segment, row_tp 1 and 8: the two
+programs' counts equal at every block step, each block's union covered); `test_union_t_block_trips_bitwise` (the
+prefetching kernel at per-block and uniform trips vs PR #67's kernel, bit for bit, LSE statistics included, T 512 /
+1024 / 2048, open-pool tails, row_tp 2, heterogeneous unions down to a one-tile block);
+`test_union_prep_t_seg_equals_per_segment` (both compactions, heterogeneous and empty segment unions, a shorter last
+segment, an open pool on a segment boundary); `test_segmented_union_t_batched_bitwise` (`cp_segmented_attn` batched +
+prefetch + per-block trips vs PR #67's per-segment form, bitwise). Before the port the pipe=0 kernel and the uniform
+trips were the bitwise references; main's `test_union_t_kernel_bitwise_union` and
+`test_segmented_union_t_bitwise_union_t512` (row-packed vs PR #67's form) now cover the served kernels as well.
+
+Device A/B (trn2.3xlarge, one LNC2 core, production compile path `runtime.compile` + `runtime.device_bench`, median of
+10 calls, ms; T 2048 at the bucket's deepest chunk unless noted, Hl 8, row_tp 1). The regions are #74's: flat
+`arena_prefill_attn` (einsums + prep + kernel), segmented `cp_segmented_attn` (prep + LSE kernels + combine). Every arm
+is bitwise the base arm's output (27 compared pairs) and deterministic. rel vs fp32 is unchanged (2.9e-3 flat,
+1.4-1.6e-3 segmented).
+
+Inputs "het" (heterogeneous; built by the issue #126 bench harness, not in the repo) use #74's calibrated union sizes
+(x ufac). Each block's size is scaled by a log-uniform factor in [0.5, 1.5]. Its hot set is half uniform and half one
+cluster of 1/8 of the context. Each block keeps 0 / 4 / 8 private pools per row. Largest / mean block tiles: 1.45-1.67
+(flat). "uni" is #74's own homogeneous synthetic set.
+
+| C (T) | path, input | base | 1 pipe | 2 block trips | 3 seg batch | all | gain (all) |
+|---|---|---|---|---|---|---|---|
+| 65,536 | flat, het | 10.80 | 9.70 | 8.85 | | 8.12 | -24.8% |
+| 131,072 | flat, het | 16.55 | 14.67 | 11.61 | | 10.58 | -36.1% |
+| 262,144 | flat, het | 23.50 | 20.86 | 18.99 | | 17.07 | -27.3% |
+| 262,144 (1024) | flat, het | 11.18 | 9.86 | 8.98 | | 8.17 | -27.0% |
+| 524,288 | 4 segments, het | 65.49 | 58.14 | 41.12 | 61.52 | 33.57 | -48.7% |
+| 1,048,576 | 8 segments, het | 156.77 | 136.52 | 79.46 | 147.29 | 62.82 | -59.9% |
+| 131,072 | flat, uni | 12.80 | | | | 11.61 | -9.3% |
+| 1,048,576 | 8 segments, uni | 67.07 | | | | 52.36 | -21.9% |
+| 131,072, ufac 2.5 | flat, het | 23.33 | | | | 18.63 | -20.1% |
+| 524,288, ufac 2.5 | 4 segments, het | 114.03 | | | | 55.07 | -51.7% |
+
+("all" in the flat rows is pipe + block trips; the batch applies only to the segmented path.) Prep alone:
+the flat `arena_union_prep_t` takes 2.23 / 3.01 ms at 131k / 262k, and per-block trips leave
+it unchanged (2.23 / 3.02). The segmented prep of every segment, the per-segment loop including its mask slices,
+drops from 9.84 to 5.88 ms at 524k (4 segments) and from 19.88 to 9.67 ms at 1M (8 segments) with the batch.
+
+Attribution:
+- Pipe: -9 to -13% of every region. It barely depends on the input (uni 131k, where per-block trips change nothing:
+  12.80 to 11.61 ms, -9.3%), so it is the floor.
+- Per-block trips: the gain scales with block heterogeneity. It is 0 on a homogeneous selection, where every pair has
+  the same count. On het it is -18 to -30% flat, and -37% / -49% at 524k / 1M, where the segment unions are very uneven.
+- Seg batch: -6% at 524k and at 1M (about 1-1.2 ms per segment).
+
+How heterogeneous real blocks are is not measured past 131k. #74's real-weight table only fixes the largest block,
+about 1.25x the typical one, which sits between uni and het.
+
+16-chip projection (`sim.replay`, AGENTX_UC_C32, `agentx-sticky`; #101's method on top of main, i.e. #74 pos 0.5 then
+#117's ratio, the baseline being #117's 3619.8 tok/s/chip at seed 42). The steps the row-packed union serves on main
+(C >= 65,536 and T >= 1024: 65k / 131k / 196k at T 2048 and 262k at T 1024, ~7,000 steps) get their post-#117
+`dsa_ctx_extra` part scaled by r = (fused front + union new) / (fused front + union old). These are the flat het
+regions above, with the #117 table's fused front; 196k takes the 131k ratio. Item 3 changed nothing here: on #126's base
+every segmented chunk in this trace was T 512, which took the small-chunk row split and not `union_t` (issue #125;
+main serves T 512 on `union_t` since #132, so the 393k-1M segmented steps now take all three levers).
+The replay's tok/s/chip moves by +-4% from scheduling alone (seeds 42-44; e.g. pipe only: -3.0 / +0.9 / +0.4%), so the
+table also gives the deterministic device time saved, as a share of the replicas' baseline wall.
+
+| candidate (r per bucket) | tok/s/chip, seeds 42 / 43 / 44 | mean | device time saved |
+|---|---|---|---|
+| 1 pipe (0.90-0.91) | -3.0 / +0.9 / +0.4% | -0.6% | 0.43% |
+| 2 block trips, het (0.75-0.85) | -1.5 / -1.4 / -0.5% | -1.1% | 0.88% |
+| 1 + 2, het (0.70-0.79) | -1.9 / +2.8 / +2.1% | +1.0% | 1.13% |
+| 1 + 2, uni (0.925 everywhere) | -4.3 / +2.5 / +0.5% | -0.4% | 0.34% |
+| 1 + 2, het, absolute (11 layers x the measured ms saved per layer) | +0.1 / +6.9 / +1.7% | +2.9% | 2.67% |
+
+The ratio form, #101's method, gives about +1% at most: the cost model's post-#74 / #117 DSA context term is only
+about a quarter of the measured union region (at 131k: ~57 ms per step against 11 x 19.6 ms). The absolute form uses
+the device numbers directly and gives +2.7% of device time, +2.9% mean tok/s/chip. Both are under the ~3% bar for
+main. They were kept on under the union flag because they are bitwise and the kernel itself is 9-36% faster, and item 3
+opt-in until the segmented `union_t` path was served (#125). On main, where it is (#132), all three are the served path.
+
+Not measured / limits:
+- No real selections past 131k and no real per-block heterogeneity (het / uni bound it).
+- No engine prefill step, and no end-to-end run.
+- row_tp > 1 on device (simulator only).
+- A 0-trip (empty-block fast exit) loop: not tried, for the j21 hang risk. Paired trips >= 1 keep one padding tile per
+  empty block.
+- Cross-block prefetch (the next block's first tile behind the current block's last tile).
+- The T 512 row split's PR #67 form (issue #125; served on `union_t` since #132).
+- On main (the port): no device run yet. The startup self-tests `dsa_t512_union` (T 512 at 262,144 flat and 1,048,576
+  segmented) and `dsa_union_t` (T 2048 x 196,608, T 1024 x 262,144, row_tp 8) run every served variant of the three
+  levers against the CPU fp32 reference.

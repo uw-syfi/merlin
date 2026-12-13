@@ -1,0 +1,17 @@
+{
+  "oracle": {
+    "source": "CPU FP32 reference of Qwen3.8-Flash-Next (merlin/serving/qwen3_8_flash_next/reference), greedy, chat template with enable_thinking=false; copied byte-identical from the playground AgentX evaluator a5 (reference/oracle_full)",
+    "model_id": "Qwen/Qwen3.8-Flash-Next",
+    "revision": "de4b8e4d43b917e7706784d8bb445c9af86a3540",
+    "weights": "BF16 checkpoint, upcast to FP32",
+    "records": {"france": 8, "sky": 64, "code": 64, "story": 64, "long": 64},
+    "positions": 264,
+    "positions_margin_ge_4": 145,
+    "positions_margin_ge_1": 217
+  },
+  "served_checkpoint": {
+    "model_id": "Qwen/Qwen3.8-Flash-Next-FP8",
+    "revision": "7fb48d708ca6cd8eeed8f4db0433be18af96984f",
+    "note": "Same tokenizer, chat template and generation_config files as the BF16 repository (identical blobs); its chat template renders all five oracle prompts to the oracle's prompt_ids (checked 2026-12-12 with transformers 4.57). Its FP8 tensors (routed experts incl. MTP, PLE n-gram table) are block-quantized versions of the BF16 tensors, so the FP32 oracle's top-1 is the target and the margin grading absorbs the quantization's effect on near-ties."
+  }
+}

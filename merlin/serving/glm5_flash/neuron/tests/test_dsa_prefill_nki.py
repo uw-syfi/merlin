@@ -378,7 +378,7 @@ def test_selftest_dsa_prefill_cases(prefill_cases):
         recs = selftest.run(cs, logs.append, exit=False)
     finally:
         dsa.use_prefill_kernel(prev)
-    assert calls == [4096, 9215]
+    assert calls == [0, 9215]  # C - T at C 8192 (T = the 8192 chunk, i15 plan 41), C - 1 at C = cmax
     print(recs, [ln for ln in logs if "dsa_prefill" in ln])
     _record(dict(kind="selftest", recs=recs))
     assert all(r["ok"] and r["rel_err"] <= 1e-2 for r in recs), recs

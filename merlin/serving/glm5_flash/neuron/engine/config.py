@@ -9,6 +9,9 @@ from dataclasses import asdict, dataclass, field
 # snapshot; the accepted state is stored in place). engine/spec.next_state rotates over kall [P, R]. c8-mtp plan 1:
 # R = k + 1 (`EngineConfig.kda_ring`); KDA_RING is the k = 1 value, kept for old callers.
 KDA_RING = 2
+# The latency layout's launch (engine/l64.py WORLD): its decode replica spans this many ranks, prefilled by
+# L64_WORLD / world Engines (the prefill halves).
+L64_WORLD = 64
 
 
 @dataclass(frozen=True)
@@ -29,7 +32,10 @@ class EngineConfig:
     # verify reads the current one, stores the post-row-0 snapshot (a rejected draft's state) into the other and the
     # post-row-1 state back IN PLACE into the current one (stage 3d: was a ring of 3 with the input kept, +0.30 GB per
     # rank that the j16 probe's 8192-row prefill could not afford). The MTP layer (checkpoint layers.45) is loaded
-    # with its own DSA caches, and the verify runs `spec_rows` rows per DP group (2 per request).
+    # with its own DSA caches, and the verify runs `spec_rows` rows per DP group (2 per request) (`dp_spec`). On the
+    # latency layout (decode_layout "l64", 1 row: C1, k = 3) the latency decoder runs its own speculative loop instead
+    # (engine/l64_spec.py): it loads the MTP layer and k + 2 KDA slots per request slot, and the prefill halves fill
+    # the MTP layer's caches over every prompt.
     mtp_k: int = 0
     spec_rows: tuple[int, ...] = (16, 32)  # verify rows per DP group (2 x the pair bucket: 8 / 16 requests)
     # stage 3d: the verify iteration's DSA context buckets (() = context_buckets). Fewer compiled spec shapes: each
@@ -49,6 +55,10 @@ class EngineConfig:
     # CP-striped arena"). arena_tokens stays the PHYSICAL arena per rank; the scheduler addresses arena_cp x
     # arena_tokens logical tokens per DP group, extents aligned to arena_cp x dsa.ARENA_PAGE.
     arena_cp: int = 1
+    # issue #21: the CP decode site fusion level on a striped arena (dsa.CP_FUSE, set by the Engine beside ARENA_CP;
+    # Profile.dsa_cp_fuse): 0 the unfused site; 1 / 2 fold its torch glue (2: also the indexer scores) into its kernels
+    # on one-request sites (ops/dsa.md "CP decode site fusion")
+    dsa_cp_fuse: int = 0
     # AgentX stage 0 (j17): a prefill step whose deepest chunk start + the full chunk (max(prefill_buckets)) passes
     # this position runs the small chunk (min(prefill_buckets) rows) at the top context bucket; every other step the
     # full chunk at its own bucket (0: the plain bucket rule). The long-context prefill DSA region's scratch is
@@ -70,6 +80,22 @@ class EngineConfig:
     # the step's context bucket is >= small_from_ctx (below it the full chunk is cheap); warmed at every such bucket.
     small_prefill: tuple[int, ...] = ()
     small_from_ctx: int = 32768
+    # The routed experts' FP8 weight scales (`moe.shard_ffn` scales): "block" (the checkpoint's 128x128 block scales) or
+    # "channel" (i15-gpu plan 1: re-encoded at load to one fp32 scale per output channel; the per-channel prefill /
+    # decode kernels). Every MoE shard of the engine, the MTP layer's included, is built with it.
+    expert_scales: str = "block"
+    # The latency layout (engine/l64.py): "dp" decodes on this layout; "l64" prefills on it and decodes on the 64-rank
+    # latency replica over every core of the launch, this layout being one of its `halves` prefill halves of `world`
+    # ranks; its one decode bucket is the latency decode's row bucket (`l64_rows`). The scheduler's groups are then the
+    # `pgroups` = dp x halves (half, group) pairs, interleaved: scheduler group v is group v // halves of half
+    # v % halves, so the least-loaded placement alternates halves and each half prefills its own requests' chunks.
+    decode_layout: str = "dp"
+
+    @property
+    def dp_spec(self) -> bool:
+        """The MTP verify iterations of this layout (engine/spec.py): mtp_k on the "dp" layout. The latency layout's MTP
+        runs inside its own decoder (engine/l64_spec.py)."""
+        return bool(self.mtp_k) and self.dp_decode
 
     @property
     def spec_n(self) -> int:
@@ -80,7 +106,7 @@ class EngineConfig:
     def spec_solo_rows(self) -> int:
         """uc-c1 plan 4: the verify row bucket with a solo form (0: none): min(spec_rows) when spec_solo, MTP is on and
         that bucket holds >= 2 blocks."""
-        if not (self.spec_solo and self.mtp_k and self.spec_rows):
+        if not (self.spec_solo and self.dp_spec and self.spec_rows):
             return 0
         B = min(self.spec_rows)
         return B if B // self.spec_n >= 2 else 0
@@ -89,14 +115,14 @@ class EngineConfig:
     def kda_ring(self) -> int:
         """KDA slots per verify-capable request slot (c8-mtp plan 1: k + 1; KDA_RING = 2 at k = 1): the current state
         plus one post-row snapshot per verify row but the last, whose state is stored in place."""
-        return self.mtp_k + 1 if self.mtp_k else 1
+        return self.mtp_k + 1 if self.dp_spec else 1
 
     @property
     def spec_slots(self) -> int:
         """Request slots that can sit in a verify bucket (1 .. spec_slots): max(spec_rows) / (k + 1), at most slots - 1.
         Only they own KDA ring slots (c8-mtp plan 1: k = 3 with 17 request slots would need 65 KDA slots otherwise;
         the C 128 k = 1 layout, 16 verify slots, keeps its 33)."""
-        return min(self.slots - 1, max(self.spec_rows) // self.spec_n) if self.mtp_k else 0
+        return min(self.slots - 1, max(self.spec_rows) // self.spec_n) if self.dp_spec else 0
 
     @property
     def kda_slots(self) -> int:
@@ -120,6 +146,36 @@ class EngineConfig:
     @property
     def dp(self) -> int:
         return self.world // self.tp
+
+    @property
+    def halves(self) -> int:
+        """The launch's prefill halves: L64_WORLD / world on the latency layout (2 at world 32), else 1."""
+        return L64_WORLD // self.world if self.decode_layout == "l64" else 1
+
+    @property
+    def l64_rows(self) -> int:
+        """The latency decode's row bucket (every step runs this many rows, padded; 1 = C1): the layout's one decode
+        bucket (the profile's concurrency)."""
+        return self.decode_buckets[-1]
+
+    @property
+    def prefill_xhalf(self) -> bool:
+        """The cross-half wavefront prefill (engine `_prefill_xhalf`): on the latency layout with two prefill halves and
+        one decode row (C1), a two-chunk prompt prefills chunk 1 on half 0 and chunk 2 on half 1 of the same DP group
+        in ONE step, a layer behind, with an exact per-layer transfer of the slot's state between the halves
+        (engine.r_xfer_kda / r_xfer_dsa)."""
+        return self.halves == 2 and self.l64_rows == 1
+
+    @property
+    def pgroups(self) -> int:
+        """The scheduler's groups: dp per prefill half."""
+        return self.dp * self.halves
+
+    @property
+    def dp_decode(self) -> bool:
+        """Does this layout decode (decode_layout "dp")? The latency layout decodes on its own shards (engine/l64.py),
+        so its prefill halves load no decode-only weights (the MoE shards' decode copy slots)."""
+        return self.decode_layout == "dp"
 
     def to_dict(self) -> dict:
         d = asdict(self)

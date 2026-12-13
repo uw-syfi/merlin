@@ -1,8 +1,8 @@
 """Test-only: run the ORIGINAL seed scheduler loop (`flashnext.neuron.engine.serve.main_rank`) on the fake engine.
 
-Stand-ins for `flashnext.neuron.runtime`, `flashnext.neuron.engine.engine` and `flashnext.neuron.engine.state`
-are registered before `serve` is imported, so the frozen engine, the device runtime and torch-neuronx are never
-loaded (asserted). One gloo rank (world size 1) carries the seed's broadcast/barrier calls.
+Stand-ins for `flashnext.neuron.runtime` and `flashnext.neuron.engine.engine` are registered before `serve` is
+imported, so the frozen engine, the device runtime and torch-neuronx are never loaded (asserted); the host allocator
+(`state.Alloc`, CPU torch only) is the real one, as in the fake engine. One gloo rank (world size 1) carries the seed's broadcast/barrier calls.
 
     python -m flashnext.service.tests.seed_loop_runner OUT.json '<json config>'
 """
@@ -27,16 +27,13 @@ def main(out_path: str, cfg_json: str) -> None:
             engines.append(self)
 
     stand_ins = {"merlin.serving.qwen3_8_flash_next.neuron.runtime": types.ModuleType("merlin.serving.qwen3_8_flash_next.neuron.runtime"),
-                 "merlin.serving.qwen3_8_flash_next.neuron.engine.engine": types.ModuleType("merlin.serving.qwen3_8_flash_next.neuron.engine.engine"),
-                 "merlin.serving.qwen3_8_flash_next.neuron.engine.state": types.ModuleType("merlin.serving.qwen3_8_flash_next.neuron.engine.state")}
+                 "merlin.serving.qwen3_8_flash_next.neuron.engine.engine": types.ModuleType("merlin.serving.qwen3_8_flash_next.neuron.engine.engine")}
     stand_ins["merlin.serving.qwen3_8_flash_next.neuron.engine.engine"].Engine = SeedLoopFakeEngine
-    stand_ins["merlin.serving.qwen3_8_flash_next.neuron.engine.state"].BLOCK = fe.BLOCK
     for name, mod in stand_ins.items():
         assert name not in sys.modules, name
         sys.modules[name] = mod
     _fn_neuron.runtime = stand_ins["merlin.serving.qwen3_8_flash_next.neuron.runtime"]
     _fn_engine.engine = stand_ins["merlin.serving.qwen3_8_flash_next.neuron.engine.engine"]
-    _fn_engine.state = stand_ins["merlin.serving.qwen3_8_flash_next.neuron.engine.state"]
 
     import torch.distributed as dist
 

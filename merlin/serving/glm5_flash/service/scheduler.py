@@ -60,6 +60,13 @@ token arena.
   and the ops run before the next synchronously planned step (a held decode / spec iteration or the coalesced prefill),
   as with the plain alternation: every fill has landed before the prefill that reads its pages, and the staging copies
   never overlap a step's buffers. A pure function of scheduler state, so every rank decides alike.
+
+The latency layout's cross-half wavefront prefill (`xhalf`; C1, `EngineConfig.prefill_xhalf`; glm5-trn2 00974375 plan 6):
+a request on a half-0 group 2 pg whose prefill is exactly two chunks (chunk < pre <= 2 chunk) and has not started,
+while the half-1 group 2 pg + 1 of the same DP group holds no request, prefills both chunks in ONE step: chunk 1 as
+group 2 pg's item and chunk 2 as group 2 pg + 1's item with `follow` set (same slot, the sequential chunk 2's tokens
+and nxt); the engine runs them as a layer wavefront across the halves. Group 2 pg + 1 holds no Seq for it (its plan
+entry is None); the step's shape is the sequential chunk 2's. Stats: xhalf_steps.
 """
 
 from __future__ import annotations
@@ -114,6 +121,7 @@ class PrefillChunk(NamedTuple):  # duck-types engine.PrefillItem
     ids: list
     nxt: int = 0  # gpu-mtp plan 4 stage 3c: the prompt token after the chunk (the MTP fill's last row; 0 if none)
     base: int = 0  # AgentX stage 0: the request's arena offset (0 without an arena)
+    follow: bool = False  # the half-1 chunk of a cross-half wavefront pair (module docstring; engine.PrefillItem)
 
 
 class DecodeRow(NamedTuple):  # duck-types engine.DecodeRow
@@ -174,6 +182,8 @@ class Plan:
     spec: dict | None = None  # gpu-mtp plan 4: the spec iteration's per-group pair arrays (see `_plan_spec`)
     ops: list | None = None  # AgentX stage 1: per group the prefix-cache ops to run before this plan's step
     held: bool = False  # plan 5: a decode / spec plan that runs because the coalescing hold kept a pending chunk back
+    need_ids: bool = True  # a prefill step whose head ids are used (a prompt's last token is in it; the latency
+    #   layout's prefill halves skip their cross-half id exchange otherwise)
 
 
 @dataclass
@@ -200,6 +210,10 @@ class SchedStats:
     spec_drafted_tokens: int = 0
     spec_accept_hist: list = field(default_factory=lambda: [0, 0])
     spec_iterations: int = 0
+    # the latency layout's speculative iterations (a decode row's token LIST, `apply_tokens`): the same counters (a
+    # list = one verify step of mtp_k drafts, committed = its tokens appended), plus the tokens of lists cut by EOS
+    # / max_tokens (the worker debits them from the synthetic acceptance's error diffusion)
+    spec_truncated_tokens: int = 0
     # glm-agentx-c22 plan 5 (prefill coalescing): prefill steps by active DP groups (index = groups - 1), the chunk rows
     # they carried (prefilled tokens) against the shape's rows (T x dp), steps whose longest chunk <= TAIL_ROWS, and
     # decode / spec iterations applied while the hold kept a pending chunk back
@@ -211,6 +225,7 @@ class SchedStats:
     spec_rows_hist: dict = field(default_factory=dict)  # uc-c1 plan 3: verify row bucket B (plan 4: "Bs" solo) -> iters
     defer_steps: int = 0  # glm-agentx-c1-p90 plan 3: decode iterations run while a prefill was deferred
     defer_cap_hits: int = 0  # deferral spells that reached the cap (the alternation resumed)
+    xhalf_steps: int = 0  # prefill steps that ran a cross-half wavefront pair (module docstring)
 
 
 def rows_key(shape: tuple):
@@ -226,13 +241,17 @@ class ReplicaScheduler:
     def __init__(self, ecfg, eos_ids, *, chunk: int = CHUNK, max_rows: int | None = None, warmed=None,
                  strict: bool = False, on_admit=None, wave_capacity: int | None = None,
                  spec: dict | None = None, continuous: bool = False, prefix: dict | None = None,
-                 coalesce: tuple[int, int] | None = None, defer_steps: int = 0):
+                 coalesce: tuple[int, int] | None = None, defer_steps: int = 0, xhalf: bool = False):
         """spec (gpu-mtp plan 4): {"mode": "real" | "synthetic", "al": float} -> decode as MTP iterations (k =
         ecfg.mtp_k drafts; c8-mtp plan 1: k-generic). continuous (AgentX stage 0): continuous admission and the
         prefill / decode alternation (module docstring); the token arena follows `ecfg.arena_tokens`. prefix (AgentX
         stage 1, continuous + arena only): {"snaps": KDA snapshot slots per group (ecfg.kda_snaps), "copy": bool,
         "sticky": tokens, "align": snapshot alignment} -> prefix reuse (`prefix_cache.PrefixCache`). coalesce (plan 5,
-        continuous only): (G, H) -> cross-group prefill coalescing (module docstring); None or H 0: off."""
+        continuous only): (G, H) -> cross-group prefill coalescing (module docstring); None or H 0: off. The groups are
+        the engine's `pgroups` (the latency layout: dp per prefill half, group v = DP group v // halves of half
+        v % halves; else dp); the latency layout admits at most `wave_capacity()` requests (its one decode bucket; the
+        rest wait in order). xhalf (`EngineConfig.prefill_xhalf`, two prefill halves): the cross-half wavefront pairs
+        (module docstring)."""
         self.e = ecfg
         self.continuous = bool(continuous)
         # AgentX stage 3a: on a CP-striped arena (ecfg.arena_cp > 1) the scheduler addresses the LOGICAL arena of
@@ -245,8 +264,9 @@ class ReplicaScheduler:
         # spell (reset when no prefill is pending); past defer_steps the alternation resumes until the spell ends
         self.defer_steps = int(defer_steps) if continuous else 0
         self.defer_n = 0
-        self.dp = ecfg.dp
+        self.dp = ecfg.pgroups
         self.chunk = chunk
+        self.xhalf = bool(xhalf) and ecfg.halves == 2 and not continuous
         self.max_rows = max_rows or max(ecfg.decode_buckets)
         self.eos = frozenset(eos_ids)
         self.warmed = None if warmed is None else frozenset(warmed)
@@ -297,6 +317,8 @@ class ReplicaScheduler:
             assert self.k >= 1 and spec.get("k", self.k) == self.k and spec["mode"] in ("real", "synthetic"), (spec, ecfg)
             self.syn = SynAccept(spec["al"], self.k) if spec["mode"] == "synthetic" else None
             self.stats.spec_accept_hist = [0] * (self.k + 1)
+        elif ecfg.decode_layout == "l64" and ecfg.mtp_k:  # the latency layout's speculative loop (`_emit_list`)
+            self.stats.spec_accept_hist = [0] * (ecfg.mtp_k + 1)
 
     def reset_spec_accounting(self) -> None:
         """Start the synthetic error diffusion afresh (the worker calls it when serving starts)."""
@@ -571,7 +593,8 @@ class ReplicaScheduler:
         if self.n_admitted() or not self.waiting:
             return
         placed = 0
-        while self.waiting:
+        limit = self.wave_capacity() if self.e.decode_layout == "l64" else None  # its one decode bucket
+        while self.waiting and (limit is None or placed < limit):
             room = [g for g in range(self.dp) if self.free[g] and len(self.groups[g]) < self.max_rows]
             if not room:
                 break
@@ -616,8 +639,12 @@ class ReplicaScheduler:
                 seqs.append(s)
                 nxt = s.prompt[s.pos + n] if s.pos + n < len(s.prompt) else 0
                 items.append(PrefillChunk(s.slot, s.pos, s.prompt[s.pos:s.pos + n], nxt, s.base))
+            if self.xhalf and self._pair(seqs, items) is not None:
+                self.stats.xhalf_steps += 1
             act = [it for it in items if it is not None]
-            plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]))
+            plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]),
+                        need_ids=any(s is not None and s.pre == len(s.prompt) and s.pos + len(it.ids) == s.pre
+                                     for s, it in zip(seqs, items)))
         elif self.n_admitted() and self.spec is not None:
             plan = self._plan_spec(None)
         elif self.n_admitted():
@@ -637,6 +664,21 @@ class ReplicaScheduler:
             if self.strict:
                 raise UnwarmedShape(plan.shape)
         return plan
+
+    def _pair(self, seqs, items) -> int | None:
+        """The cross-half wavefront: turn the first eligible half-0 request into a pair (its chunk 2 as the follow
+        item of the half-1 group of its DP group, in place in `items`) -> that half-1 group, or None."""
+        for g0 in range(0, self.dp, 2):
+            s, g1 = seqs[g0], g0 + 1
+            if s is None or items[g1] is not None or self.groups[g1] or s.pos != 0 or s.base:
+                continue
+            if not self.chunk < s.pre <= 2 * self.chunk or len(items[g0].ids) != self.chunk:
+                continue
+            e = s.pre
+            items[g1] = PrefillChunk(s.slot, self.chunk, s.prompt[self.chunk:e], s.prompt[e] if e < len(s.prompt) else 0,
+                                     0, True)
+            return g1
+        return None
 
     def plan_next(self, plan: Plan) -> Plan | None:
         """Plan 4: the decode step after the (launched, not yet collected) decode step `plan`, before its ids are
@@ -834,6 +876,9 @@ class ReplicaScheduler:
                 self.rr[g] += 1
                 s.held = 0  # (plan 5: its next chunk, if any, becomes ready now)
                 s.pos += len(plan.items[g].ids)
+                fol = plan.items[g + 1] if g + 1 < len(plan.items) else None
+                if fol is not None and getattr(fol, "follow", False):  # its cross-half pair's chunk 2 ran on half 1
+                    s.pos += len(fol.ids)
                 if self.cache is not None and s.snap_at and s.pos == s.snap_at and not s.done:
                     self._snapshot(s)
                 if s.pos == s.pre:
@@ -855,6 +900,9 @@ class ReplicaScheduler:
                         continue
                     if s.n_out == 0:
                         first += 1
+                    if isinstance(tok, list):  # the latency layout's speculative iteration: its committed tokens
+                        out += self._emit_list(s, tok)
+                        continue
                     out.append(self._emit(s, tok))
             if first:
                 st.first_tokens_decode += first
@@ -863,6 +911,26 @@ class ReplicaScheduler:
             self._count_held(plan)
         self._count_deferral()  # plan 3 (a prefill step that ends the last pending prompt ends the spell too)
         self._admit()
+        return out
+
+    def _emit_list(self, s: Seq, toks: list) -> list:
+        """One speculative iteration's committed tokens of a decode row (engine/l64_spec.py), emitted in order until
+        the request ends (EOS / max_tokens: the rest are dropped); the next decode row feeds the last emitted token at
+        the next position, as for one token."""
+        out = []
+        for t in toks:
+            out.append(self._emit(s, int(t)))
+            if s.done:
+                break
+        st = self.stats
+        st.spec_verify_steps += 1
+        st.spec_committed_tokens += len(out)
+        st.spec_drafted_tokens += self.e.mtp_k
+        st.spec_truncated_tokens += len(toks) - len(out)
+        a = len(toks) - 1
+        if a >= len(st.spec_accept_hist):
+            st.spec_accept_hist += [0] * (a + 1 - len(st.spec_accept_hist))
+        st.spec_accept_hist[a] += 1
         return out
 
     def _emit(self, s: Seq, tok: int):
@@ -881,3 +949,22 @@ class ReplicaScheduler:
             self._release(s)
             self.stats.finished += 1
         return s.rid, tok, fin
+
+
+def xhalf_items(ecfg, slot: int, n: int, ids=None, nxt: int = 0, paired: bool = True) -> list:
+    """The prefill items of an n-token prefill (T < n <= 2 T, T = the served chunk `ecfg.prefill_buckets[-1]`) on
+    scheduler group 0's `slot`: one cross-half wavefront step (paired; chunk 2 as group 1's follow item, as the
+    scheduler pairs it) or (paired=False) the two sequential steps' item lists. ids: the n prefilled tokens and any
+    after them (default: distinct synthetic tokens); nxt: the token after the n (default ids[n], else 0). Warm-up and
+    the startup self-test xhalf_prefill."""
+    T = ecfg.prefill_buckets[-1]
+    assert T < n <= 2 * T, (n, T)
+    ids = [(1000 + 7919 * i) % 150000 for i in range(n + 1)] if ids is None else list(ids)
+    if not nxt and len(ids) > n:
+        nxt = ids[n]
+    G = ecfg.pgroups
+    c1 = PrefillChunk(slot, 0, ids[:T], ids[T])
+    c2 = PrefillChunk(slot, T, ids[T:n], nxt, 0, paired)
+    if paired:
+        return [c1, c2] + [None] * (G - 2)
+    return [[c1] + [None] * (G - 1), [c2] + [None] * (G - 1)]

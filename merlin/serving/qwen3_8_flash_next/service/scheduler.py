@@ -49,6 +49,23 @@ class StepInfo:
                  "finished")
 
 
+def clip(s, toks):
+    """Emitted tokens of one forward for `s` (a Seq with max_new, n_out, ignore_eos, eos): clipped to the remaining
+    max_new, then (unless ignore_eos) cut after the first stop id. Returns (tokens, finish_reason | None)."""
+    toks = list(toks[: s.max_new - s.n_out])
+    reason = None
+    if not s.ignore_eos:
+        for i, t in enumerate(toks):
+            if t in s.eos:
+                toks = toks[: i + 1]
+                reason = "eos"
+                break
+    s.n_out += len(toks)
+    if reason is None and s.n_out >= s.max_new:
+        reason = "length"
+    return toks, reason
+
+
 class Scheduler:
     def __init__(self, eng, ecfg, *, max_num_seqs: int, max_batch_tokens: int, min_chunk: int, block: int,
                  emit=None, trace: bool = False, clock=time.time):
@@ -146,23 +163,6 @@ class Scheduler:
             pre_seq.append(p)
         return dec, items, follow, pre_seq
 
-    @staticmethod
-    def clip(s: Seq, toks):
-        """Emitted tokens of one forward for `s`: clipped to the remaining max_new, then (unless ignore_eos) cut
-        after the first stop id. Returns (tokens, finish_reason | None)."""
-        toks = list(toks[: s.max_new - s.n_out])
-        reason = None
-        if not s.ignore_eos:
-            for i, t in enumerate(toks):
-                if t in s.eos:
-                    toks = toks[: i + 1]
-                    reason = "eos"
-                    break
-        s.n_out += len(toks)
-        if reason is None and s.n_out >= s.max_new:
-            reason = "length"
-        return toks, reason
-
     # ------------------------------------------------------------------------------------------ one step
     def step(self, records) -> StepInfo | None:
         """Apply records, admit, and run one engine step. None when nothing was runnable (idle)."""
@@ -192,7 +192,7 @@ class Scheduler:
             out = []
             for g in range(G):
                 for s, toks in zip(dec[g], res[g]):
-                    toks, reason = self.clip(s, toks)
+                    toks, reason = clip(s, toks)
                     out.append((s.rid, toks, reason))
                     emitted += len(toks)
                     if reason is not None:
@@ -208,7 +208,7 @@ class Scheduler:
                     continue
                 s.done_prompt += len(items[g][1])
                 if not s.in_prefill:
-                    toks, reason = self.clip(s, [nxt[g]])
+                    toks, reason = clip(s, [nxt[g]])
                     out.append((s.rid, toks, reason))
                     emitted += len(toks)
                     if reason is not None:

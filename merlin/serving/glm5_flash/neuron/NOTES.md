@@ -687,11 +687,11 @@ First round with on-device measurement by the implementer (SUPERVISOR_GUIDANCE-2
 - **What runs.** The c16-mtp-r1 k = 3 path (632c484a + 5eb50b7b: c8-mtp plan 1's k-generic spec, quad KDA chain kernel,
   chained drafts, device prefix acceptance, KDA ring slots after the request slots) with `--profile C32`: 4 requests x
   4 verify rows = 16 rows per DP group (routed MoE M 64, block-scaled), `dsa.PK_BF16` True (operator ruling
-  2026-11-27). `kda.QUAD_SPLIT` (default 0) can run the 16-row quad call as two 8-row calls.
+  2026-11-27). Arm b below ran the 16-row quad call as two 8-row calls (`kda.QUAD_SPLIT` 8, since removed).
 - **Why not the b1904684 port.** Its k = 3 iteration faulted with nrta status=1006 (vector-DGE out-of-bound access,
   `dsa.py` cache_write scatter, odd physical cores, rank-dependent) in every device-fed iteration and in its chained
   draft passes (j3 / j4 command probes, check j5 of 4ee21ab9), also with the chained passes on a compact 8-row block.
 - **j6 (95bd6376, scripts/c32r1_oob_job.sh).** On this path both arms run clean: host-fed + 2 device-fed iterations
   at ctx 9216 / 8704 x 3 salts, synced per region with every staged index tensor read back and compared (no
   corruption), then async and the service warm-up. Arm a (one 16-row quad call): pipelined spec pair 86.8 ms, async 3
-  iterations ~125 ms; arm b (two 8-row calls): 93.7 / ~138 ms. Served: arm a (QUAD_SPLIT 0).
+  iterations ~125 ms; arm b (two 8-row calls): 93.7 / ~138 ms. Served: arm a (one call).

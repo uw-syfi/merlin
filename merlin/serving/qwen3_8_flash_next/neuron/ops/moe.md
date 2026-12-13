@@ -60,7 +60,7 @@ replicated, shared `sh_gate`/`sh_up` [H, I_s], `sh_down` [I_s, H], `sh_gate_w` [
 | routed_experts | `einsum_all` | every local expert on every token as two expert-layout einsums (round 4): gate-up over `w_gu` [E_L, H, 2I], SiLU*up scaled by the fp32 dense local affinities and rounded to BF16, one (e, i) contraction with `w_down` to [T, H] that also sums the experts; the affinities come from the scatter-free `_dense_affinities_select` for T >= 32 (round 6, value-identical) and from the `dense_affinities` scatter below | any T (static shapes); intermediate [E_L, T, 2I]; not bitwise equal to `nki_tkg_all`, nor (T >= 32, round 6) to round 4: within the BF16 operator tolerance |
 | routed_experts | `nki` | kernels only: `nki_tkg` for T <= 128, `nki_cte` above | |
 | routed_experts | `active` | only the rank's active local experts (some token's dense affinity != 0) in the NKI kernel `moe_active_nki.moe_active_tkg` (round 12): a hardware loop of ceil(n/2) trips on each of the two LNC programs, each trip one whole expert loaded as full contiguous rows by hardware-DGE runtime-offset DMAs; fp32 gate/up, h rounded once to BF16, fp32 down and expert sums | T <= 128 (raises above); raises without the kernel (CPU-only host); E_L a multiple of 2, H and I_l multiples of 128; within the BF16 operator tolerance, not bitwise equal to `einsum_all` |
-| routed_experts | `auto` | measured best exact impl: T=1 `torch_gather_w`; T <= E_L/6 `nki_tkg`; T <= 32 `active` (round 12; was `einsum_all`); T <= 256 `einsum_all` (round 4; was `nki_tkg_all`; round 6: scatter-free affinities for T >= 32); T <= 512 `nki_tkg_all`; else `nki_cte_hybrid` (round 2; was `nki_cte`) | engine default |
+| routed_experts | `auto` | measured best exact impl: T=1 `torch_gather_w`; T <= E_L/6 `nki_tkg`; T <= 32 `active` (round 12; was `einsum_all`); T <= 256 `einsum_all` (round 4; was `nki_tkg_all`; round 6: scatter-free affinities for T >= 32); else `nki_cte_hybrid` (round 2; was `nki_cte`; T in (256, 512] since the AgentX port, was `nki_tkg_all`) | engine default |
 | shared_expert | `torch` | 3 matmuls + sigmoid gate | any |
 | shared_expert | `nki` | nkilib core/mlp (`vllm_neuron.functional.mlp`, no norm) + sigmoid gate in torch | `_can_use_kernel` checked (raises, no silent fallback) |
 | moe_block | router/routed/shared impl triple, e.g. `torch_topk_first/auto/torch`; optional fp32 row mask `live` (round 10: the router's top-k weights x `live[:, None]`, idle rows 0) | one region | `live=None` is the retained path |
@@ -630,6 +630,117 @@ affinity 0 for every token) adds exactly 0.
   print('dispatch ok')"
   ```
 
+### AgentX port: `nki_cte_hybrid` for T in (256, 512], decode MoE on unique rows
+Two step-level changes measured at profile X (attention DP4 x TP8, EP32, `E_L` = 16) on the AgentX branch.
+
+- **`auto` takes `nki_cte_hybrid` for 256 < T <= 512** (was `nki_tkg_all`). The reached shape is a T = 128 prefill
+  chunk under split DP at TP 8: 4 groups x 128 sliced rows = 512 gathered rows (profiles B and X; profile A's
+  prefill rows are >= 1,024 and its decode rows <= 256, so it never reaches this range). The kernel table above has
+  `nki_tkg_all` at 2.88 ms and the hybrid at 1.00 ms for T = 512. Both are exact (every assignment computed, nothing
+  dropped, the same routing and fp32 affinities, idle groups' rows masked by `live`), but different kernels: moe_tkg
+  computes every local expert on every row, moe_cte only the active 256-row blocks, so the per-expert tiling and the
+  order of the across-expert accumulation differ. The output is within the BF16 operator tolerance, not bitwise
+  equal to `nki_tkg_all`.
+- **Decode MoE on unique rows** (`program.py` `DEDUP_ROWS`, `world_block(dedup=True)`): under split DP a decode
+  batch of N rows per group with N % tp != 0 is gathered "dup" (every rank's copy: world x N rows, each group's tp
+  copies bitwise equal). For N = 4 (decode B = 4 at TP 8) the MoE block runs on the TP-rank-0 copy of each group
+  (dp x N = 16 rows) and its partial is expanded back to the gathered layout, so the reduce-scatter returns each rank
+  its group's full sum as before. The layout transform itself is exact (a CPU world simulation with a fixed routed
+  impl is bitwise equal: `tests/test_moe_dedup.py`). On device `auto` then picks `active` on 16 rows instead of
+  `einsum_all` on 128 rows: the AgentX branch measured 1 bf16 ulp, within the BF16 operator tolerance, not bitwise.
+  N = 1 (32 rows, already `active`) and sliced batches (N % tp == 0, e.g. B = 8 at TP 8, every B at profile A) keep
+  the original call.
+
+
+### FP8 experts without the whole-layer dequant: `fp8` (AGENTX_2CHIP, EP8, `E_L` = 64)
+Before: `moe_block` dequantized all 64 local experts of the layer to BF16 in-graph on every call (`expert_weights`,
+0.63 GB written and read again per MoE layer and step, the same bytes as the NEFF's scratch transient), then ran
+`routed_auto` on them. `routed_auto`'s decode thresholds were tuned at EP32 (`E_L` = 16): at `E_L` = 64 it takes
+`nki_tkg` for 2 <= T <= 10, ~3x slower than `active` there (plan 3 probe, j41: 68 ms per 48-layer step at B8).
+
+Now (`moe_routed` "fp8", engine/config.py `AGENTX_2CHIP_IMPLS`, the profile's engine kwargs): `moe_block` hands an
+FP8-native impl (attribute `fp8_native`) the weight dict instead of dequantized tensors.
+- **Decode, T <= 64: `routed_active_fp8`**, the NKI kernel `moe_active_fp8_nki.moe_active_fp8_tkg`: `active`'s
+  on-device active list and loop (static shapes, runtime trip count), but each trip and program computes two experts
+  straight from their FP8 bytes and 128 x 128 block scales. Weights stationary (FP8 [128, 128] tiles, each exactly
+  one scale block), rows moving: the block scale folds into the moving rows (x * s_gu, one BF16 rounding), gate/up
+  come out transposed (I on partitions), which is the down projection's moving layout, so no transposes; h = silu(g)
+  * u * affinity in fp32, then h * s_dn rounded once to BF16 per (I block, H block), down accumulates over I blocks in
+  PSUM and the expert sum in an fp32 SBUF accumulator. Scales and the affinity row reach every partition by a
+  stream-shuffle broadcast. One accumulation group per 2 KiB PSUM bank at offset 0 (6 banks). Two experts per trip
+  in separate buffers so the second expert's weights stream while the first computes. Only the active experts'
+  bytes are read: B16 ~17.5 of 64 experts x 4.9 MB FP8 instead of 64 x (4.9 MB read + 9.8 MB written + 9.8 MB read).
+- **Prefill, T > 64, T % 128 == 0 (every served prefill bucket): `routed_gathered_fp8`** (plan 15), the NKI kernel
+  `moe_prefill_fp8_nki.moe_gathered_fp8`: each local expert's routed rows gathered into blocks of up to 128 rows,
+  the expert's FP8 bytes and block scales read straight from HBM, the rows' running sums scattered back; no
+  dequantized copy exists (64 MiB shared scratchpad, 3.0-3.4x faster than the grouped dequant at T = 512-1024,
+  `bench/bench_moe_fp8.py` j111). Its schedule and numerics are in the kernel's module docstring;
+  `tests/test_moe_prefill_fp8.py` transcribes it in torch.
+- **Prefill, any other T (or a host without the NKI kernel): `routed_fp8_grouped`** (also the control impl
+  "fp8_grouped"): at T >= 128 nearly every local expert is active (T = 128: 49 of 64, T >= 512: all 64); the layer
+  is dequantized in FP8_PREFILL_GROUPS = 8 groups of 8 experts, each run by `routed_auto` with its own expert_start
+  and summed in fp32 (same routing, every assignment once). neuronx-cc keeps the groups sequential: the region's
+  shared scratchpad is one group's dequantized experts plus the routed kernel's own (table below). Two 64-row
+  active-kernel calls for the 128-row bucket passed the routed-only self-test but fail to compile inside
+  `moe_block` (neuronx-cc 2.28 NCC_ILSA902 LegalizeSundaAccess, j81).
+- **BF16 tensors** (BF16 checkpoint, or the all-to-all stage, which dequantizes itself): `routed_auto` with the
+  `E_L` = 64 decode choice, `active` for 2 <= T <= 32.
+- Numerics: the FP8 kernel rounds x * s and h * affinity * s to BF16 where the dequant path rounds w * s and
+  h * affinity; on real layer-1 experts (host emulation of the kernel's dataflow) it is 3.1e-3 from the fp32
+  reference against the dequant path's 5.1e-3, 5.6-6.0e-3 between the two. Within the BF16 operator tolerance (2e-2),
+  not bitwise.
+- Checks: the engine's startup self-test `fp8_routed_self_test` (the rank's real layer weights; rows 1, the largest
+  decode bucket, the smallest and largest prefill buckets (1, 16, 512, 1024 at AGENTX_2CHIP) with uniform routing,
+  T = 1 with no local expert (exact 0), T = 16 with all 64 local experts active; rel < 2e-2, every row < 1e-1, exact
+  0 on rows with no local expert; raises on a mismatch), `tests/test_moe_active_fp8.py` (host emulation of the
+  kernel's dataflow and schedule), `bench/bench_moe_fp8.py` (device microbench of the region, current vs new, with
+  each region's shared scratchpad measured alone in a fresh process), `bench/agree_moe_fp8.py` (greedy agreement of
+  the engine). The self-test's reference is the host fp32 sum on the exactly dequantized bytes
+  (`routed_fp8_reference`), so the test leaves nothing on the device. Both device references cost HBM for the
+  process's life: dequantizing in-graph loads a NEFF whose 0.63 GB scratch sizes the shared scratchpad, and
+  dequantizing in a region of its own makes the 0.63 GB layer an input of the compiled reference region, which keeps
+  its inputs alive. In j88 the second form left the constructed engine 629 MB of tensors above the current path's.
+- Device results (j79 / j81, one LNC2 core, layer 1, EP8 rank 0's real FP8 experts, the layer's router on random
+  N(0, 1) rows; MoE region = `moe_block`: router + routed + shared expert, before the all-reduce; device time from
+  the NRT system profile, median of 30 (prefill 10); shared scratchpad of the region loaded alone):
+
+  | rows | active experts | current ms | new ms | speedup | current scratch MB | new scratch MB | new rel vs current |
+  |---|---|---|---|---|---|---|---|
+  | decode 1 | 2 | 10.91 | 0.173 | 63x | 1543 | 67 | 3.9e-3 |
+  | decode 4 | 8 | 4.11 | 0.259 | 15.9x | 1007 | 67 | 4.7e-3 |
+  | decode 8 | 12 | 4.71 | 0.308 | 15.3x | 1007 | 67 | 4.2e-3 |
+  | decode 16 | 10 | 4.07 | 0.312 | 13.1x | 805 | 67 | 3.2e-3 |
+  | decode 64 | 35 | 9.25 | 0.845 | 10.9x | 336 | 67 | 4.0e-3 |
+  | prefill 128 | 49 | 42.70 | 2.26 | 18.9x | 671 | 67 | 2.0e-3 |
+  | prefill 512 | 64 | 7.87 | 7.90 | 1.00x | 805 | 134 | 1.9e-3 |
+  | prefill 2048 | 64 | 8.19 | 9.40 | 0.87x | 805 | 201 | 1.9e-3 |
+
+  The current decode cost is the whole-layer dequant (~3.7 ms of every call): the selection fix alone (`active` on
+  the dequantized layer) changes B4 / B8 / B16 by 0.09 / 0.59 / 0.00 ms. The current T = 128 prefill is
+  `einsum_all` over 64 experts, whose cost grows much faster than E_L (8 groups of 8: 2.26 ms). The process's shared
+  scratchpad is its largest region's: the current MoE regions put it at >= 1.54 GB once a B1 decode region loads
+  (671 MB after the first warm-up shape, prefill 128, as plan 1's dry run saw); the new ones at 201 MB (T = 2048
+  prefill), 67 MB for every decode region. The FP8 kernel's time grows with the active experts: ~0.09 ms fixed
+  (router, shared expert, launch) + ~42 us per expert per program (two programs).
+- Engine results (j91 on this branch's head, j88 before the self-test change; the AgentX FP8 profile's 8 ranks
+  with the real checkpoint, QSA pool 4097 blocks, a 29-token chat prompt; `current` = moe_routed "auto", `new` =
+  "fp8", run one after the other). Greedy tokens agree, all 48 of 48 at B1, in both jobs and identical across them.
+  B16 rows are identical across the batch in both variants. The startup self-test passes on all 8 ranks: rel vs the
+  host fp32 reference 2.8-3.3e-3 at T = 1, 3.0-3.2e-3 at T = 16, 4.7-5.0e-3 at T = 128 and 2048, 2.9-3.1e-3 with
+  all experts active, and exactly 0 with no local expert. Wall time per step (the eager engine's step time, not the
+  served latency): B1 553 -> 34 ms, B16 264 -> 83 ms. Rank 0, MB:
+
+  | point | current tensors | current scratch | current total | new tensors | new scratch | new total |
+  |---|---|---|---|---|---|---|
+  | constructed | 20255 | 0 | 20269 | 20255 | 201 | 20484 |
+  | after prefill | 20386 | 671 | 21254 | 20386 | 201 | 20706 |
+  | after B1 decode | 20278 | 1543 | 22065 | 20278 | 201 | 20636 |
+  | after B16 decode | 20295 | 1543 | 22173 | 20295 | 201 | 20742 |
+
+  Peak during B16: 22259 -> 20827 MB, 1.43 GB freed per rank (shared scratchpad 1342 MB, NEFF code 65 MB). In j88
+  the device self-test reference had kept 629 MB of tensors, and the freed HBM was 0.80 GB.
+
+
 ## Kernel limitations (exact errors)
 - **nkilib router_topk (k <= 8)**: `_nki_router_impl` (the public `vllm_neuron.functional.router` has
   `_can_use_kernel` hard-wired to `return False`, "TODO: Remove this after debugging compilation issue on TRN3")
@@ -900,7 +1011,7 @@ Full grid (device_ms, real routing; latest row per key):
 ## Open issues
 - **moe_cte prefill is ~20-50x off the weight-streaming + compute bound** (5 GB/layer at ~600 GB/s = 8 ms at ep 1 vs 188 ms
   at T=2048). Candidates: a capacity-aware block count (needs an overflow fallback to stay exact), the
-  shard_on_I hybrid variant (round 2: `nki_cte_hybrid`, active blocks only, `auto` for T > 512), or a custom
+  shard_on_I hybrid variant (round 2: `nki_cte_hybrid`, active blocks only, `auto` for T > 256), or a custom
   blockwise kernel. With the current kernels the engine should prefill with high EP (ep 16: 18 ms per layer at
   T=2048).
 - **Top-10 router in NKI**: nkilib router_topk asserts K <= 8 (needs a second max8/match_replace round); the

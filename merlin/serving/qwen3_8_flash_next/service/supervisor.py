@@ -1,7 +1,9 @@
-"""Supervisor: the service's main process. No torch, no Neuron and no engine imports here.
+"""Supervisor: the service's main process. No Neuron and no engine imports here (an AgentX profile's frontend loads
+the model's tokenizer through transformers in background threads, which may import CPU torch).
 
-Lifecycle: parse args -> own SIGTERM/SIGINT -> become child subreaper -> bind the HTTP socket -> spawn 2 x 32 rank
-processes -> serve HTTP on one asyncio loop while monitoring every rank -> on SIGTERM (or a fatal rank death):
+Lifecycle: parse args -> own SIGTERM/SIGINT -> become child subreaper -> bind the HTTP socket -> spawn the profile's
+replicas x world rank processes on the given cores -> serve HTTP on one asyncio loop while monitoring every rank (a
+startup that makes no progress for the profile's stall limit fails) -> on SIGTERM (or a fatal rank death):
 stop listening, join every rank (SIGKILL after a grace period), stop multiprocessing's resource tracker, kill and
 reap every remaining descendant, write logs, os._exit(code). The exit codes are documented in lifecycle.py/README.
 """
@@ -24,11 +26,11 @@ from pathlib import Path
 
 from . import lifecycle, procutil
 from .frontend import STREAM_LIMIT, Frontend
-from .profiles import PROFILES, REPLICAS, WORLD, replica_cores
+from .profiles import PROFILES, comm_port, free_port, replica_cores, service_cores
 from .replica import RankSpec
 
-GLOO_PORT_BASE = 63031   # replica k: gloo world on 127.0.0.1:(base + k), as the trusted replay tool
-COMM_PORT_BASE = 64000   # replica k: NEURON_RT_ROOT_COMM_ID 127.0.0.1:(base + 1000 k), >= 1000 apart
+# Ports besides --port: replica k's gloo world on an OS-chosen free port, unless --gloo-port-base (base + k); its
+# NEURON_RT_ROOT_COMM_ID port from its first core (profiles.comm_port), unless --comm-port-base (base + 1000 k).
 COMM_PORT_STRIDE = 1000
 SHUTDOWN_BUDGET_S = 50.0     # whole stop sequence; the evaluator SIGKILLs the group after 60 s
 RANK_TERM_GRACE_S = 15.0     # after SIGTERM, before SIGKILL (NRT device teardown happens during process exit)
@@ -47,16 +49,17 @@ class _Parser(argparse.ArgumentParser):
 
 
 def parse_args(argv=None):
-    ap = _Parser(prog="python -m flashnext.service",
-                 description="Live HTTP service around the frozen flashnext-neuron engine (2 replicas x 32 cores).")
+    ap = _Parser(prog="python -m merlin.serving.qwen3_8_flash_next.service",
+                 description="Live HTTP service around the Flash-Next Neuron engine (the profile's replicas x ranks).")
     ap.add_argument("--profile", required=True, choices=sorted(PROFILES), help="frozen serving profile")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--log-dir", type=Path, required=True, help="service logs go to LOG_DIR/service/")
     ap.add_argument("--timeline", action="store_true",
                     help="opt-in per-step scheduler/forward timing rows (LOG_DIR/service/timeline_r<k>.jsonl)")
-    ap.add_argument("--gloo-port-base", type=int, default=GLOO_PORT_BASE)
-    ap.add_argument("--comm-port-base", type=int, default=COMM_PORT_BASE)
+    ap.add_argument("--gloo-port-base", type=int, default=None, help="replica k: gloo port base + k (default: free)")
+    ap.add_argument("--comm-port-base", type=int, default=None,
+                    help="replica k: NEURON_RT_ROOT_COMM_ID port base + 1000 k (default: from its first core)")
     return ap.parse_args(argv)
 
 
@@ -84,14 +87,16 @@ def source_hashes() -> dict:
 def check_engine_report(profile, info: dict) -> list[str]:
     """Differences between the engine's actual EngineConfig (reported by the leader) and the frozen profile."""
     cfg, problems = info.get("config") or {}, []
-    for key, value in profile.engine_kwargs().items():
+    kw = profile.engine_kwargs()
+    for key, value in kw.items():
         got = cfg.get(key)
         if isinstance(value, tuple) and isinstance(got, (list, tuple)):
             got = tuple(got)
         if got != value:
             problems.append(f"{key}: profile {value!r}, engine {got!r}")
-    if cfg.get("load_mtp") is not True:
-        problems.append(f"load_mtp: expected True, engine {cfg.get('load_mtp')!r}")
+    want_mtp = kw.get("load_mtp", True)  # A, B, X load the MTP layer at every k (one graph set)
+    if cfg.get("load_mtp") is not want_mtp:
+        problems.append(f"load_mtp: expected {want_mtp}, engine {cfg.get('load_mtp')!r}")
     if info.get("n_groups") != profile.attn_dp:
         problems.append(f"DP groups: profile {profile.attn_dp}, engine {info.get('n_groups')!r}")
     return problems
@@ -104,25 +109,30 @@ def write_json(path: Path, value) -> None:
 
 
 class Supervisor:
-    def __init__(self, args, rank_target, ranks: int, options: dict | None):
+    def __init__(self, args, rank_target, ranks: int | None, options: dict | None):
         self.args = args
         self.profile = PROFILES[args.profile]
+        self.replicas = self.profile.replicas
         self.rank_target = rank_target
-        self.ranks = ranks
+        self.ranks = ranks or self.profile.world
+        self.cores: list[int] = []  # the service's logical cores (service_cores), replica k on [ranks k, ranks (k+1))
+        self.gloo_ports: list[int] = []
+        self.comm_ports: list[int] = []
         self.options = options
         self.t0 = time.time()
-        self.log_dir = Path(args.log_dir) / "service"
+        self.log_dir = Path(args.log_dir).resolve() / "service"  # absolute: ranks run in their own temp dirs
         self.stop_signal: int | None = None
         self.exit_code: int | None = None
         self.failure: dict | None = None
         self.procs: list[tuple[RankSpec, mp.process.BaseProcess]] = []
         self.inboxes, self.outboxes = [], []
         self.phases = None
+        self.beats = None  # shared double array: last startup progress (unix time) of every rank
         self.sock = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.stop_event: asyncio.Event | None = None
         self.frontend: Frontend | None = None
-        self.ready: list[dict | None] = [None] * REPLICAS
+        self.ready: list[dict | None] = [None] * self.replicas
         self.t_ready: float | None = None
         self.deaths: list[dict] = []  # rank deaths in the order observed (watcher thread)
 
@@ -158,20 +168,30 @@ class Supervisor:
             self.stop_event.set()
 
     # ------------------------------------------------------------------------------------------ startup
+    def place(self) -> None:
+        """Cores and ports of every replica (raises ValueError when the given cores are too few)."""
+        a = self.args
+        self.cores = service_cores(self.replicas * self.ranks)
+        firsts = [replica_cores(k, self.ranks, self.cores)[0] for k in range(self.replicas)]
+        self.gloo_ports = [a.gloo_port_base + k if a.gloo_port_base is not None else free_port()
+                           for k in range(self.replicas)]
+        self.comm_ports = [a.comm_port_base + COMM_PORT_STRIDE * k if a.comm_port_base is not None
+                           else comm_port(c) for k, c in enumerate(firsts)]
+
     def spawn(self) -> None:
         ctx = mp.get_context("spawn")
-        self.phases = ctx.RawArray("i", REPLICAS * self.ranks)
-        for k in range(REPLICAS):
+        self.phases = ctx.RawArray("i", self.replicas * self.ranks)
+        self.beats = ctx.RawArray("d", [time.time()] * (self.replicas * self.ranks))
+        for k in range(self.replicas):
             self.inboxes.append(ctx.Queue())
             self.outboxes.append(ctx.Queue())
-        for k in range(REPLICAS):
-            cores = tuple(replica_cores(k, self.ranks))
+        for k in range(self.replicas):
+            cores = tuple(replica_cores(k, self.ranks, self.cores))
             for r in range(self.ranks):
                 spec = RankSpec(replica=k, rank=r, index=k * self.ranks + r, ranks=self.ranks, cores=cores,
-                                gloo_port=self.args.gloo_port_base + k,
-                                comm_port=self.args.comm_port_base + COMM_PORT_STRIDE * k,
+                                gloo_port=self.gloo_ports[k], comm_port=self.comm_ports[k],
                                 profile=self.profile.name, log_dir=str(self.log_dir), timeline=self.args.timeline,
-                                supervisor_pid=os.getpid(), phases=self.phases,
+                                supervisor_pid=os.getpid(), phases=self.phases, beats=self.beats,
                                 inbox=self.inboxes[k] if r == 0 else None,
                                 outbox=self.outboxes[k] if r == 0 else None, options=self.options)
                 p = ctx.Process(target=self.rank_target, args=(spec,), name=f"flashnext-k{k}-r{r}")
@@ -186,11 +206,10 @@ class Supervisor:
             service="merlin.serving.qwen3_8_flash_next.service", profile=self.profile.name, config=self.profile.config_json(),
             engine_kwargs=self.profile.engine_kwargs(), scheduler=self.profile.scheduler_knobs(),
             ranks_per_replica=self.ranks, rank_target=f"{self.rank_target.__module__}.{self.rank_target.__name__}",
-            replicas=[dict(replica=k, cores=list(replica_cores(k, self.ranks)),
-                           gloo_port=self.args.gloo_port_base + k,
-                           root_comm_id=f"127.0.0.1:{self.args.comm_port_base + COMM_PORT_STRIDE * k}",
+            replicas=[dict(replica=k, cores=list(replica_cores(k, self.ranks, self.cores)),
+                           gloo_port=self.gloo_ports[k], root_comm_id=f"127.0.0.1:{self.comm_ports[k]}",
                            rank_pids=[p.pid for spec, p in self.procs if spec.replica == k],
-                           engine=self.ready[k]) for k in range(REPLICAS)],
+                           engine=self.ready[k]) for k in range(self.replicas)],
             supervisor_pid=os.getpid(), pgid=os.getpgrp(), host=self.args.host, port=self.args.port,
             argv=sys.argv, cwd=os.getcwd(), python=sys.executable, python_version=sys.version,
             python_flags=dict(isolated=sys.flags.isolated, ignore_environment=sys.flags.ignore_environment,
@@ -214,8 +233,14 @@ class Supervisor:
         except OSError as e:
             self.fail(lifecycle.EXIT_FRONTEND, f"cannot listen on {self.args.host}:{self.args.port}: {e}")
             return self.exit_code
+        try:
+            self.place()
+        except ValueError as e:
+            self.fail(lifecycle.EXIT_CONFIG, str(e))
+            return self.exit_code
         self.log(f"profile {self.profile.name}: listening on {self.args.host}:{self.args.port}; spawning "
-                 f"{REPLICAS} x {self.ranks} ranks")
+                 f"{self.replicas} x {self.ranks} ranks on cores {self.cores[0]}-{self.cores[-1]} (gloo ports "
+                 f"{self.gloo_ports}, NRT root comm ports {self.comm_ports})")
         try:
             self.spawn()
         except Exception as e:  # noqa: BLE001
@@ -244,15 +269,17 @@ class Supervisor:
             self._on_stop_signal(self.stop_signal)
             return self.exit_code
         self.frontend = Frontend(self.profile, self.inboxes, self.log_dir, log=self.log)
+        self.frontend.start()  # AgentX: the tokenizers load while the ranks warm up
         try:
             server = await asyncio.start_server(self.frontend.handle, sock=self.sock, limit=STREAM_LIMIT,
                                                 backlog=1024)
         except Exception as e:  # noqa: BLE001
             self.fail(lifecycle.EXIT_FRONTEND, f"HTTP server failed: {type(e).__name__}: {e}")
             return self.exit_code
-        for k in range(REPLICAS):
+        for k in range(self.replicas):
             threading.Thread(target=self._read_outbox, args=(k,), name=f"outbox-{k}", daemon=True).start()
         threading.Thread(target=self._watch_ranks, name="rank-watcher", daemon=True).start()
+        loop.create_task(self._watch_startup())
         await self.stop_event.wait()
         server.close()
         return self.exit_code if self.exit_code is not None else lifecycle.EXIT_OK
@@ -283,14 +310,40 @@ class Supervisor:
                       + "; ".join(problems), replica=k)
             return
         self.ready[k] = info
+        self.frontend.set_ready_info(k, info)
         self.log(f"replica {k} ready: {info.get('n_groups')} DP groups, warm-up {info.get('warmup_s', 0):.0f}s, "
                  f"{len(info.get('shapes') or [])} shapes, leader pid {info.get('pid')}")
         if all(r is not None for r in self.ready):
             self.t_ready = time.time()
             self.frontend.ready = True
-            self.log(f"service ready after {self.t_ready - self.t0:.0f}s (both replicas loaded and warmed)")
+            self.log(f"service ready after {self.t_ready - self.t0:.0f}s (all {self.replicas} replica(s) loaded and "
+                     "warmed)")
             with contextlib.suppress(Exception):
                 write_json(self.log_dir / "provenance.json", self.provenance())
+
+    async def _watch_startup(self) -> None:
+        """Safeguard: until every replica is ready, a rank whose startup made no progress (phase change, log line,
+        loaded weights, compiled or executed warm-up region) for the profile's stall limit fails the service with the
+        rank, its phase and the idle time, instead of waiting out the caller's timeout."""
+        limit = self.profile.warmup_stall_s
+        while self.t_ready is None and not self.stop_event.is_set():
+            await asyncio.sleep(min(10.0, limit / 4))
+            now = time.time()
+            stalled = [(now - self.beats[spec.index], spec) for spec, p in self.procs
+                       if self.ready[spec.replica] is None and p.exitcode is None
+                       and self.phases[spec.index] < lifecycle.PHASE_READY]
+            stalled = [(idle, spec) for idle, spec in stalled if idle > limit]
+            if stalled and self.t_ready is None:
+                idle, spec = max(stalled, key=lambda x: x[0])
+                phase = lifecycle.PHASE_NAMES.get(self.phases[spec.index], "?")
+                self.fail(lifecycle.exit_code_for_phase(self.phases[spec.index]),
+                          f"startup stalled: rank {spec.rank} of replica {spec.replica} (core "
+                          f"{spec.cores[spec.rank]}) made no progress for {idle:.0f}s in phase {phase} (limit "
+                          f"{limit:.0f}s; its last lines are in the service log); {len(stalled)} rank(s) stalled",
+                          stalled=[dict(replica=s.replica, rank=s.rank, idle_s=round(i),
+                                        phase=lifecycle.PHASE_NAMES.get(self.phases[s.index], "?"))
+                                   for i, s in stalled])
+                return
 
     def _watch_ranks(self) -> None:
         """Watcher thread: wake on any rank's exit sentinel (with a polling fallback) and record deaths in the
@@ -386,10 +439,10 @@ class Supervisor:
         os._exit(code)
 
 
-def main(argv=None, *, rank_target=None, ranks_per_replica: int = WORLD, target_options: dict | None = None):
+def main(argv=None, *, rank_target=None, ranks_per_replica: int | None = None, target_options: dict | None = None):
     """Run the service until SIGTERM/SIGINT or a fatal error; never returns (os._exit with the exit code).
     `rank_target`/`ranks_per_replica`/`target_options` are for programmatic callers (the test harness); the
-    command line always runs the production rank target with 32 ranks per replica."""
+    command line always runs the production rank target with the profile's ranks per replica."""
     args = parse_args(argv)
     if rank_target is None:
         from .rank import rank_entry as rank_target

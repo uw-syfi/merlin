@@ -1,16 +1,31 @@
 """Per-request state: GDN conv/ssm pool slots, QSA paged KV + indexer cache, PLE conv state + n-gram context.
 
 Device pools (per rank, per layer):
-  GDN   conv [S, C_rank, 3] bf16, ssm [S, HV_rank, 128, 128] fp32       (ops/gdn.py new_state_pools)
+  GDN   conv [S, C_rank, 3] bf16 or fp32 (gdn_conv_dtype), ssm [S, HV_rank, 128, 128] fp32 (ops/gdn.py)
   PLE   conv [S, 9, HC*H] bf16 token-major (ops/ple.py ple_short_conv)
-  QSA   k/v [NB, 32, Hkv_rank, 256], raw [NB, 32, 128], comp [NB, 8, 128] (ops/qsa.py new_cache)
+  QSA   k/v [NB, 32, Hkv_rank, 256], raw-key ring [NB, R, 128], comp [NB, 8, 128] (ops/qsa.py new_cache)
 Slot 0 is the scratch slot (padded decode rows read/write it); block 0 is the NULL block.
 Every slot index is shared by all GDN layers and the PLE layer of one request.
 Host bookkeeping: `Request` (seq_len, slot, blocks, n-gram context, token history).
+
+Sharded QSA cache (EngineConfig.kv_shards = S > 1, ops/qsa_sharded.py): every rank's pools hold num_blocks LOCAL
+blocks (block 0 = NULL); a DP group's KV capacity is (num_blocks - 1) * S blocks of 32 tokens. Global block id
+gb = S * local + shard; logical block j of a request must live on shard j % S (blocks[j] % S == j % S). The host
+allocator keeps one free list per shard and a refcount per allocated global block: a block is shared by every
+request and prefix-cache entry that references it (incref / decref); it is writable only while its refcount is 1
+(`assert_writable`). With S = 1 (unsharded) global ids are local ids and the behaviour is the seed's.
+No QSA pool is allocated for the MTP layer when mtp_k == 0 (the MTP stages are never built then).
+
+Snapshot bank (EngineConfig.snapshot_bank = B > 0): B prefix-snapshot entries per rank in separate device tensors,
+one per GDN conv/ssm and PLE conv pool, each entry laid out like one slot ([B, ...] instead of [num_slots, ...]).
+No forward region reads them (the forward programs and every pool shape they see are unchanged); only the
+slot -> bank and bank -> slot copy regions (engine.py) do. State handles: slots are 1 .. num_slots - 1 (0 = scratch),
+bank entries are num_slots .. num_slots + B - 1 (`Alloc.is_bank`); a prefix-cache entry stores either kind.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 import torch
@@ -43,44 +58,177 @@ class Alloc:
 
     def __init__(self, ecfg, cfg, group: int = 0):
         self.ecfg, self.cfg, self.group = ecfg, cfg, group
+        self.shards = ecfg.kv_shards
         self.free_slots = list(range(1, ecfg.num_slots))
-        self.free_blocks = list(range(1, ecfg.num_blocks))
+        self.bank = ecfg.snapshot_bank
+        self.free_bank = list(range(ecfg.num_slots, ecfg.num_slots + self.bank))  # bank entry handles
+        self._free = [deque(range(1, ecfg.num_blocks)) for _ in range(self.shards)]  # local ids per shard
+        self.refs: dict[int, int] = {}  # global block id -> refcount (allocated blocks only)
         self.requests: dict[int, Request] = {}
         self._next = 0
+        # prefix-cache counters (service/prefix_cache.py): the blocks the group's trie holds a reference on
+        # (trie_hold / trie_release) and, per shard, how many of them only the trie holds (refcount 1), kept on every
+        # refcount transition so the trie's reclaimable() needs no node scan; sole_version changes with `sole`
+        self.trie_held: set[int] = set()
+        self.sole = [0] * self.shards
+        self.sole_version = 0
+        self.counted_trie = None  # the PrefixCache these counters belong to (one per allocator)
 
-    def new_request(self, rid: int | None = None) -> Request:
+    # ---- blocks
+    @property
+    def free_blocks(self) -> list[int]:
+        """Free global block ids, interleaved over the shards (free_blocks[j] % shards == j % shards), so the first
+        n entries are a valid block list for logical blocks 0..n-1 (calibration / profiling borrow them)."""
+        S = self.shards
+        if S == 1:
+            return list(self._free[0])
+        n = min(len(f) for f in self._free)
+        cols = [list(f)[:n] for f in self._free]
+        return [cols[s][i] * S + s for i in range(n) for s in range(S)]
+
+    def free_counts(self) -> list[int]:
+        return [len(f) for f in self._free]
+
+    def blocks_needed(self, have_blocks: int, n_tokens: int) -> list[int]:
+        """New blocks per shard to grow a block list of `have_blocks` entries to cover n_tokens tokens."""
+        need = [0] * self.shards
+        for j in range(have_blocks, -(-n_tokens // BLOCK)):
+            need[j % self.shards] += 1
+        return need
+
+    def refcount(self, block: int) -> int:
+        return self.refs.get(block, 0)
+
+    def incref(self, blocks):
+        refs, held = self.refs, self.trie_held
+        for b in blocks:
+            n = refs.get(b, 0)
+            assert n >= 1, f"incref of unallocated block {b}"
+            refs[b] = n + 1
+            if n == 1 and b in held:  # a trie-only block gains a holder
+                self.sole[b % self.shards] -= 1
+                self.sole_version += 1
+
+    def decref(self, blocks) -> list[int]:
+        freed = []
+        refs, held = self.refs, self.trie_held
+        for b in blocks:
+            n = refs[b] - 1
+            if n:
+                refs[b] = n
+                if n == 1 and b in held:  # only the trie holds it now
+                    self.sole[b % self.shards] += 1
+                    self.sole_version += 1
+            else:
+                del refs[b]
+                self._free[b % self.shards].append(b // self.shards)
+                freed.append(b)
+        return freed
+
+    def trie_hold(self, blocks):
+        """The prefix trie takes a reference on new node blocks (each on one node only). incref needs a held block
+        (refcount >= 1: the inserting request's), so no block is the trie's alone here and `sole` is unchanged; it
+        moves in incref / decref (a trie-held block's 1 <-> 2 transitions) and trie_release."""
+        self.incref(blocks)
+        for b in blocks:
+            assert b not in self.trie_held, f"block {b} is already on a trie node"
+            self.trie_held.add(b)
+
+    def trie_release(self, blocks) -> list[int]:
+        """The prefix trie drops pruned nodes' references (returns the blocks that went back to the free lists)."""
+        for b in blocks:
+            self.trie_held.remove(b)
+            if self.refs[b] == 1:
+                self.sole[b % self.shards] -= 1
+                self.sole_version += 1
+        return self.decref(blocks)
+
+    def ensure_blocks(self, r: Request, n_tokens: int):
+        need = -(-n_tokens // BLOCK)
+        S = self.shards
+        while len(r.blocks) < need:
+            s = len(r.blocks) % S
+            assert self._free[s], f"group {self.group}: KV shard {s} has no free block"
+            b = self._free[s].popleft() * S + s
+            self.refs[b] = 1
+            r.blocks.append(b)
+
+    def assert_writable(self, r: Request, start: int, end: int):
+        """Owner-only writes: every block covering positions [start, end) is held by `r` alone (refcount 1)."""
+        for j in range(start // BLOCK, -(-end // BLOCK)):
+            if j >= len(r.blocks):
+                break
+            b = r.blocks[j]
+            assert self.refs.get(b, 0) == 1, (
+                f"write to shared block {b} (logical {j}, refcount {self.refs.get(b, 0)}) by request {r.rid}")
+
+    def block_table(self, r: Request | None, ctx_bucket: int, shard: int = 0) -> list[int]:
+        """Device block table of `r` for context bucket C: global ids (unsharded, C // 32 entries) or this shard's
+        LOCAL ids (sharded, C // (32 * shards) entries); NULL padded."""
+        S = self.shards
+        bl = r.blocks if r is not None else []
+        if S == 1:
+            maxb = ctx_bucket // BLOCK
+            bl = bl[:maxb]
+            return bl + [qsa_ops.NULL_BLOCK] * (maxb - len(bl))
+        out = []
+        for j in range(shard, ctx_bucket // BLOCK, S):
+            if j < len(bl):
+                assert bl[j] % S == shard, (j, bl[j], shard)
+                out.append(bl[j] // S)
+            else:
+                out.append(qsa_ops.NULL_BLOCK)
+        return out
+
+    # ---- slots / requests
+    def alloc_slot(self) -> int:
+        return self.free_slots.pop(0)
+
+    def is_bank(self, handle: int) -> bool:
+        """A state handle >= num_slots names snapshot-bank entry handle - num_slots."""
+        return handle >= self.ecfg.num_slots
+
+    def alloc_bank(self) -> int:
+        return self.free_bank.pop(0)
+
+    def free_slot(self, slot: int):
+        """Return a state handle: a slot, or a bank entry (handle >= num_slots)."""
+        if self.is_bank(slot):
+            assert slot < self.ecfg.num_slots + self.bank and slot not in self.free_bank, slot
+            self.free_bank.append(slot)
+            return
+        assert slot != 0 and slot not in self.free_slots, slot
+        self.free_slots.append(slot)
+
+    def new_request(self, rid: int | None = None, prefix=None) -> Request:
         n = self.ecfg.slots_per_request
         slots = [self.free_slots.pop(0) for _ in range(n)]
         rid = self._next if rid is None else rid
         r = Request(rid, slots[0], ngram_ctx=[self.cfg.eos_token_id] * (self.cfg.ngram_size - 1), slots=slots)
         r.group = self.group
+        if prefix is not None:
+            # 32-aligned: the shared blocks stay read-only and the raw-key ring (ops/qsa.py) starts a fresh group
+            assert prefix.depth % BLOCK == 0 and len(prefix.blocks) == prefix.depth // BLOCK, prefix.depth
+            r.blocks = list(prefix.blocks)
+            self.incref(r.blocks)
+            r.seq_len = prefix.depth
+            k = self.cfg.ngram_size - 1
+            r.ngram_ctx = ([self.cfg.eos_token_id] * k + list(prefix.ngram_ctx))[-k:]
         self._next += 1
         self.requests[r.rid] = r
         return r
 
     def release(self, r: Request):
         self.free_slots.extend(r.slots or [r.slot])
-        self.free_blocks.extend(r.blocks)
+        self.decref(r.blocks)
         r.blocks = []
         self.requests.pop(r.rid, None)
 
     # capacity (scheduler admission)
     def can_admit(self, n_tokens: int) -> bool:
+        need = self.blocks_needed(0, n_tokens)
         return (len(self.free_slots) >= self.ecfg.slots_per_request
-                and len(self.free_blocks) >= -(-n_tokens // BLOCK))
-
-    def blocks_needed(self, r: Request, n_tokens: int) -> int:
-        return max(0, -(-n_tokens // BLOCK) - len(r.blocks))
-
-    def ensure_blocks(self, r: Request, n_tokens: int):
-        need = -(-n_tokens // BLOCK)
-        while len(r.blocks) < need:
-            r.blocks.append(self.free_blocks.pop(0))
-
-    def block_table(self, r: Request | None, ctx_bucket: int) -> list[int]:
-        maxb = ctx_bucket // BLOCK
-        bl = (r.blocks if r is not None else [])[:maxb]
-        return bl + [qsa_ops.NULL_BLOCK] * (maxb - len(bl))
+                and all(len(f) >= n for f, n in zip(self._free, need)))
 
     def advance(self, r: Request, tokens: list[int]):
         r.seq_len += len(tokens)
@@ -97,21 +245,27 @@ class StateManager:
         self.pools: dict = {}
         tp = ecfg.tp
         layers = dict(weights["layers"])
-        if "mtp" in weights:
+        if "mtp" in weights and ecfg.mtp:  # MTP off: its QSA cache would never be read or written
             layers["mtp"] = weights["mtp"]
         for i, lw in layers.items():
             if lw["kind"] == "gdn":
                 dims = gdn_ops.gdn_dims(cfg, tp)
-                conv, ssm = gdn_ops.new_state_pools(ecfg.num_slots, dims, device)
+                conv_dtype = torch.float32 if ecfg.gdn_conv_dtype == "fp32" else torch.bfloat16
+                conv, ssm = gdn_ops.new_state_pools(ecfg.num_slots, dims, device, conv_dtype)
                 self.pools[f"gdn_conv.L{i}"] = conv
                 self.pools[f"gdn_ssm.L{i}"] = ssm
             else:
                 kvh = lw["qsa"]["k_proj"].shape[0] // qsa_ops.HEAD_DIM
-                self.pools[f"qsa_cache.L{i}"] = qsa_ops.new_cache(ecfg.num_blocks, kvh, device)
+                self.pools[f"qsa_cache.L{i}"] = qsa_ops.new_cache(ecfg.num_blocks, kvh, device,
+                                                                  ring=qsa_ops.ring_width(ecfg.mtp_k))
             if "ple" in lw:
                 L = cfg.ple_conv_state_len
                 self.pools[f"ple_conv.L{i}"] = torch.zeros(
                     ecfg.num_slots, L, cfg.hc_count * cfg.hidden_size, dtype=torch.bfloat16, device=device)
+        # snapshot bank: one [B, ...] tensor per state pool (never a forward-region input)
+        nb = ecfg.snapshot_bank
+        self.bank = {k: torch.zeros((nb,) + tuple(p.shape[1:]), dtype=p.dtype, device=device)
+                     for k, p in self.pools.items() if k.startswith(("gdn_", "ple_"))} if nb else {}
         self.allocs = [Alloc(ecfg, cfg, g) for g in range(n_groups)]
         self.own = own_group
 
@@ -120,6 +274,20 @@ class StateManager:
         for p in self.pools.values():
             for t in (p.values() if isinstance(p, dict) else [p]):
                 n += t.numel() * t.element_size()
+        return n
+
+    def bank_bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self.bank.values())
+
+    def slot_bytes(self) -> int:
+        """Bytes of one state slot (= one bank entry) on this rank."""
+        return sum(p[0].numel() * p.element_size() for k, p in self.pools.items() if k.startswith(("gdn_", "ple_")))
+
+    def kv_pool_bytes(self) -> int:
+        n = 0
+        for k, p in self.pools.items():
+            if k.startswith("qsa_cache."):
+                n += sum(t.numel() * t.element_size() for t in p.values())
         return n
 
     # ---- single-group (slice / replicate) convenience API
@@ -134,8 +302,8 @@ class StateManager:
     def alloc_of(self, r: Request | None) -> Alloc:
         return self.allocs[getattr(r, "group", self.own) if r is not None else self.own]
 
-    def new_request(self, group: int | None = None, rid: int | None = None) -> Request:
-        return self.allocs[self.own if group is None else group].new_request(rid)
+    def new_request(self, group: int | None = None, rid: int | None = None, prefix=None) -> Request:
+        return self.allocs[self.own if group is None else group].new_request(rid, prefix)
 
     def release(self, r: Request):
         self.alloc_of(r).release(r)
@@ -148,3 +316,25 @@ class StateManager:
 
     def advance(self, r: Request, tokens: list[int]):
         self.allocs[0].advance(r, tokens)
+
+
+# ---- state copies (each compiled as one region by the engine; bit-exact row copies)
+def copy_slot(pools: dict, src, dst):
+    """Prefix snapshot / restore: every GDN conv/ssm and PLE conv pool row src -> dst (bit-exact copy)."""
+    for p in pools.values():
+        p[dst] = p[src]
+    return dst + 0
+
+
+def slot_to_bank(pools: dict, bank: dict, src, dst):
+    """Prefix snapshot into the bank: every GDN conv/ssm and PLE conv pool row src -> bank entry dst (bit-exact)."""
+    for k, p in pools.items():
+        bank[k][dst] = p[src]
+    return dst + 0
+
+
+def bank_to_slot(bank: dict, pools: dict, src, dst):
+    """Prefix restore from the bank: bank entry src -> every GDN conv/ssm and PLE conv pool row dst (bit-exact)."""
+    for k, p in pools.items():
+        p[dst] = bank[k][src]
+    return dst + 0

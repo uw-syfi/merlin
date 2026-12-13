@@ -1,0 +1,34 @@
+version = "0.1"
+backends = ["trainium"]
+metric = "tput_per_chip_8k1k"
+
+[environment]
+needs = ["neuron", "mounts"]
+
+[agent]
+domain = "llm-serving"
+interface = "service"
+
+[accuracy]
+command = ["python", "${PROJECT_ROOT}/.vibesys/tasks/glm-8k1k-c16/run.py", "check"]
+timeout_seconds = 21600
+
+[benchmark]
+command = ["python", "${PROJECT_ROOT}/.vibesys/tasks/glm-8k1k-c16/run.py", "measure"]
+timeout_seconds = 21600
+result_protocol = 2
+
+[workspace]
+unread = ["logs", "evidence"]
+
+[catalogue]
+domain = "llm-serving"
+
+[catalogue.hardware]
+accelerator = "AWS Trainium2"
+count = 16
+vendor = "aws"
+
+[catalogue.model]
+name = "GLM-5.3-Flash"
+maker = "zhipu"

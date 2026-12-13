@@ -264,6 +264,23 @@ jobs:
         run: |
           pytest -q \
             merlin/serving/qwen3_8_flash_next/reference/tests/test_ops_weightless_cpu.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_select_exact.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_sharded.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_sampling.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_state_sharded.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_moe_dedup.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_fp8_checkpoint.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_synth_checkpoint.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_region_release.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_nki_cache_key.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_host_kv.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_protocol.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_profiles.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_frontend.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_scheduler.py \
-            merlin/serving/qwen3_8_flash_next/service/tests/test_seed_equivalence.py
+            merlin/serving/qwen3_8_flash_next/service/tests/test_seed_equivalence.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_prefix_cache.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_near_end.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_agentx_scheduler.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_agentx_determinism.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_host_tier.py

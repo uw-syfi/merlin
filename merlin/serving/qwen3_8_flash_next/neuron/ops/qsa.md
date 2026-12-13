@@ -1,4 +1,4 @@
-# QSA (Qwen sparse attention) on Trainium2: `flashnext/neuron/ops/qsa.py`
+# QSA (Qwen sparse attention) on Trainium2: `flashnext/neuron/ops/qsa.py`, `qsa_sharded.py`
 
 QSA layers are every 4th layer (12 of 48). Each layer is gated GQA (24 Q / 2 KV heads, head dim 256, NeoX RoPE on
 the first 64 channels, Gemma q/k norms, sigmoid output gate). A weight-free block indexer selects, per query row,
@@ -9,6 +9,19 @@ the top 512 compressed 4-token groups (2048 tokens) plus the open group's causal
 - Bench: `flashnext/neuron/bench/bench_qsa.py`; `summarize_qsa.py` merges and prints the tables.
 - Probes: `bench/probe_qsa_{kernels,cache,mixer,attn_ctx}.py`.
 - Logs: `logs/qsa/`. Bench rows are in `logs/bench/qsa.jsonl`.
+
+## Which path serves which layout
+
+| layout | QSA module | serving profile | cache per rank |
+| --- | --- | --- | --- |
+| unsharded (`EngineConfig.kv_shards = 1`) | `qsa.py` (this file's sections below) | A (DP8 x TP4, 8k / 1k, MTP-1) and B (DP4 x TP8) | the rank's whole KV head (replicated over its TP ranks) |
+| sharded (`kv_shards = 4`, tp 8) | `qsa_sharded.py` ("Sharded QSA cache" below) | X (AgentX: DP4 x TP8, contexts to 262,144, MTP off) | 1/4 of a KV head: every token stored once per KV head |
+
+Both paths share the projections, cache-write, compress and score ops of `qsa.py` and one exact top-k-by-counting
+implementation (`kth_largest`, `prefix_count`, `tie_quota_mask`). The unsharded opt-ins of rounds 9 / 9b
+(`qsa_prefill_attn="nki_masked"`, `qsa_select="nki_radix"`) need a whole KV head per rank, so `EngineConfig`
+rejects them with `kv_shards > 1`; the sharded path takes `qsa_select` "nki" / "torch" and `qsa_prefill_attn`
+"auto" (its NKI masked kernel) / "torch" (the kernel's torch reference).
 
 ## Ops and implementations (`IMPLS`)
 
@@ -23,8 +36,9 @@ chunk T and the batch B.
 | `cache_write` | torch | `index_copy_` into the paged pools via flat slots. The write is in place on the graph input (aliased: "Mutated inputs" in the lite backend). It costs 0.19 ms wall and does not depend on pool size (2 MB to 128 MB pools, `probe_qsa_cache.py`). |
 | `indexer_compress` (+ `indexer_compress_write`) | torch | Mean of 4 raw keys (fp32, then bf16), Gemma norm, RoPE at position 4j. The write covers every group that completes in the step. Prefill computes T/4+1 groups from the raw pool, so the open group can straddle chunk boundaries; decode computes one group. Incomplete or padded groups are written to the NULL block. |
 | `indexer_scores` | torch (fp32 matmul), torch_bf16 | `sum_h relu(q_h·k)/sqrt(128)`. The fp32 version is the default because ranking is sensitive to rounding of the dot products; the bf16 version runs at the same speed (scores are not a bottleneck). |
-| `indexer_select` | torch (`torch.topk`; above 16384 groups, an exact two-stage top-k), **nki** (`vllm_neuron.functional.topk`, the rotational NKI top-k kernel) | Returns `groups [B,Tq,513]` and `valid [B,Tq,2052]`. If C/4 ≤ 512, it skips the top-k: the selection is every visible group, i.e. the reference's dense-causal regime. Exact ties: the score is lowered by `col·1e-30`, so zero-ties break toward the lower group, as the reference's stable sort does. The **default** select impl for the mixers is nki. |
-| `qsa_sparse_attention` | torch_dense, torch_sparse, nki | See below. |
+| `indexer_select` | torch (`torch.topk`; above 16384 groups, an exact two-stage top-k), **nki** (`vllm_neuron.functional.topk`, the rotational NKI top-k kernel) | Returns `groups [B,Tq,513]` and `valid [B,Tq,2052]`. If C/4 ≤ 512, it skips the top-k: the selection is every visible group, i.e. the reference's dense-causal regime. Exact ties: the score is lowered by `col·1e-30`, so zero-ties break toward the lower group, as the reference's stable sort does. The **default** select impl for the mixers is nki. **nki_radix** (opt-in, `qsa_select="nki_radix"`): the exact radix-select kernel `qsa_decode_select_nki.qsa_topk_radix` for <= 64 query rows (decode), else nki; see "Round 9b" below. |
+| `indexer_select_mask` | torch (counting: `kth_largest` + `tie_quota_mask`), nki (`qsa_select_nki`) | Round 9 (opt-in): the same selection as a group mask `[B, Tq, C/4]`, exact top-512, ties to the lower group. The torch form was a 31-pass int32 radix + cumsum; since the AgentX port it uses the counting primitives shared with `qsa_sharded.py` (identical set: `tests/test_qsa_select_exact.py`). |
+| `qsa_sparse_attention` | torch_dense, torch_sparse, nki | See below. Round 9 adds `qsa_prefill_attn_masked` (nki: `qsa_prefill_nki`), prefill over the group mask. |
 | `qsa_output` | torch | `o_proj(attn·sigmoid(gate))`; a row-parallel partial sum at tp>1. |
 | `qsa_prefill` / `qsa_decode` | per attention impl | The whole mixer (project … o_proj, including the cache write, compress, scores and select) as **one region**. |
 | `QSAMixer2` (`qsa_{prefill,decode}_{front,back}`) | per attention impl | The same mixer as **two regions**: front = project + write + compress + scores + select; back = attention + output. See the in-graph gather penalty below. |
@@ -158,6 +172,141 @@ C = 8192 (`[6, 512, 8192]`, 100 MB per QSA layer) spilled to HBM.
     (torch_sparse).
   - Later edits should follow the same rule: change lines in place and append new code at the end.
 
+### Round 9: masked prefill (group-mask front + NKI masked flash attention back), opt-in
+
+Engine impl `qsa_prefill_attn="nki_masked"` (opt-in; the default stays `"auto"`). It applies to prefill chunks
+with 2048 < C ≤ 8192, T a multiple of 256 and one KV head per rank (tp ≥ 2) (`qsa.masked_prefill_ok`); every
+other chunk runs the `"auto"` path. T must be a multiple of 256 because the select kernel splits 128-row tiles over
+its 2 LNC2 programs and asserts it. Profile A's T = 128 prefill bucket, which warmup compiles at C = 4096 and 8192,
+therefore keeps the default path. `program.py` calls `qsa.prefill_front_fn` / `prefill_back_fn`, which return the
+unchanged `qsa_prefill_front` / `qsa_prefill_back` unless the rule holds (static on shapes).
+
+- **Front** (`qsa_prefill_front_masked`): the same projections, cache writes, compress and fp32 scores, then the
+  selection as a **group mask** `[1, T, C/4]` bf16 instead of group ids. No top-k:
+  - `qsa_select_nki.qsa_select_mask` (one NKI kernel, `select_impl="nki"`, the engine's `qsa_select` default)
+    finds the exact 512th-largest value per row by radix select on the fp32 order key (a sign pass + 31 binary
+    passes; each pass one fused compare + count per 128-row tile), then keeps everything above it plus the first
+    `512 - #above` exact ties in group order. It is glmflash `dsa_prefill_front_long_nki`'s phase 2 with one row
+    per partition. `indexer_select_mask` is the same algorithm in torch (`select_impl="torch"`; the CPU reference).
+  - The values are `_select`'s: `score - col·1e-30` for visible groups (-0.0 → +0.0), -inf for the rest. Rows with
+    ≤ 512 visible groups keep all of them.
+  - The `groups` / `valid` slots of the region boundary carry the mask and `aux [T, 4]` (nvis, (pos+1) % 4).
+- **Back** (`qsa_prefill_back_masked` → `qsa_prefill_nki.qsa_prefill_attn_masked`): glmflash's DSA scan kernel
+  (`dsa_prefill_long_nki`, scan form) with QSA's operands. Per 128-row block one `fori_loop` over 2048-key
+  superblocks up to the block's last row (`trips`: a chunk early in its bucket does not scan the empty tail); per
+  superblock K / V by scalar-offset HWDGE reads of the gathered context, K^T by TensorE transposes, the token bias
+  (selected group ×4, or the open group's tail) from the mask, and per head (6 at tp4) logits in fp32 PSUM,
+  bias + max, exp with the fused row sum, P^T, P @ V into an fp32 accumulator with online-softmax rescaling.
+  P is bf16, as in torch_dense. No [Hq, T, C] fp32 logits in HBM, no one-hot mask.
+- **Exactness of the selected set.** The mask is the set of `_select`'s group ids whenever the top-512 boundary has
+  no exact non-zero fp32 tie. At such a tie the mask keeps the lower group (the reference's stable sort), while
+  the NKI rotational top-k (today's default) and `torch.topk` give no order: on crafted ties (`tests/
+  test_qsa_masked.py::_scores`, 11 equal non-zero scores straddling the boundary) the rotational top-k differed from
+  the reference set in 2 of 512 rows at C = 8192, the mask in none. Zero ties are ordered by the `col·1e-30`
+  lowering in both. On every random-weight case (no exact ties) the device mask equals the default selection
+  bitwise.
+- **Region A/B** (device, one LNC2 core, profile-A rank shapes: T = 512, tp4 = 6 Q / 1 KV head, random weights and
+  caches, the production front / back regions; median device ms of 20 runs, 3 interleaved rounds, spread ≤ 0.005 ms;
+  `bench` scratch `ab_qsa.py`; y rel err vs the fp32 attention of the default's own selection, o_proj included):
+
+  | bucket, chunk start | front default → masked (torch radix / **NKI select**) | back default → masked | front + back saved | y rel err default / masked (row max) | mask == default selection |
+  |---|---|---|---|---|---|
+  | C = 4096, 3584 | 1.589 → 0.893 / **0.807** | 1.524 → **0.375** | 1.93 | 3.29e-3 / 3.26e-3 (3.6e-3 / 3.5e-3) | yes (bitwise) |
+  | C = 8192, 7680 (4 superblocks) | 1.925 → 1.197 / **0.950** | 2.238 → **0.623** | 2.59 | 3.31e-3 / 3.28e-3 (3.5e-3 / 3.5e-3) | yes |
+  | C = 8192, 4096 (3 superblocks) | 1.929 → 1.197 / **0.950** | 2.240 → **0.505** | 2.71 | 3.31e-3 / 3.27e-3 (3.6e-3 / 3.6e-3) | yes |
+
+  Sub-ops (C = 8192, 7680): fp32 scores 0.32, select = NKI top-k 1.29 → torch radix 0.57 (NKI select: ~0.32 by
+  difference); back = K / V gather 0.04 + kernel 0.52 + o_proj; the kernel is TensorE-bound (per superblock and
+  head 10k PE columns: logits 4k, P^T 2k, P @ V 4k).
+- **Engine step A/B** (device, one core, profile-A engine config with layers 0-7 = 2 QSA layers (3, 7) + the MTP
+  layer, random weights, block granularity, one prefill chunk T = 512 at the end of its bucket; device ms per step,
+  median of 20; arms in separate processes, interleaved off / nki / off / nki; off = the default `"auto"`, nki =
+  the masked path, now `qsa_prefill_attn="nki_masked"`):
+
+  | step | off (r1 / r2) | nki (r1 / r2) | saved | per QSA layer |
+  |---|---|---|---|---|
+  | prefill C = 4096 | 41.794 / 41.791 | 37.311 / 37.315 | 4.48 | 2.24 |
+  | MTP prefill C = 4096 | 7.176 / 7.177 | 5.065 / 5.063 | 2.11 | 2.11 |
+  | prefill C = 8192 | 45.503 / 45.516 | 38.160 / 38.167 | 7.35 | 3.67 |
+  | MTP prefill C = 8192 | 9.023 / 9.021 | 5.449 / 5.451 | 3.57 | 3.57 |
+
+  The engine saves more than the standalone regions (2.24 vs 1.93 ms per layer at 4k, 3.67 vs 2.59 at 8k): in the
+  block regions the default's front / back share a NEFF with the GDN / MoE layers, where the dense back's 100 MB
+  fp32 logits and the one-hot mask cost more than alone. (The harness's step outputs are not reproducible across
+  processes even for the default arm, rel 1.3 off vs off, so the step A/B is timing only; parity is from the region
+  checks above and `tests/test_qsa_masked_device.py`.)
+- **Projection** (qwen_ctx convention: prefill step ~225 ms, 25% of device time; 12 QSA layers + MTP per step): an
+  8k prompt's 16 chunks are 4 at C = 2048 (unchanged), 4 at 4096 (12 x 2.24 + 2.11 = 29.0 ms saved) and 8 at 8192
+  (12 x 3.67 + 3.57 = 47.6 ms, measured at the bucket's end; chunks earlier in the bucket run fewer superblocks).
+  Average 31.1 ms per prefill step: 1 / (1 - 0.25 x 31.1 / 225) - 1 = **+3.6%** projected tok/s (+5.6% if every
+  prefill step were a C = 8192 chunk). Decode is unchanged.
+- **Tests**: `tests/test_qsa_masked.py` (CPU + NKI simulator: select == `_select` without non-zero ties, == the
+  reference with ties; both kernels simulated at LNC2; engine dispatch), `tests/test_qsa_masked_device.py` (device
+  parity at C = 4096 / 8192 and the select kernel on crafted ties).
+
+### Round 9b: decode radix select (`qsa_select="nki_radix"`, opt-in): exact top-512 for the decode front
+
+The same radix idea as round 9's prefill mask select (`qsa_select_nki.qsa_select_mask`), laid out for a handful of
+decode rows and returning group ids instead of a mask (separate kernel: `ops/qsa_decode_select_nki.py`). The code
+is appended at the end of `qsa.py` (compile-cache hygiene above); `qsa_prefill_front_masked` treats `"nki_radix"`
+as `"nki"`, so the two opt-ins combine.
+
+**Why the default select is slow at decode.** At profile A (8 query rows = B4 x L2, C = 16384, so NG = 4096
+groups per row, 512 kept) the select region is 0.280 ms of the 0.440 ms decode front. The rotational NKI top-k
+(`vllm_neuron.functional.topk`) extracts 8 values per `max8` + `match_replace` round, so 512 of 4096 is 64
+dependent rounds over 8 partitions (one row per partition, 4096 elements each).
+
+**Kernel** (`ops/qsa_decode_select_nki.py`, `qsa_topk_radix`, wrapped as `qsa._RADIX`): rows on 16 partitions each
+(8 rows per 128-partition tile), the k-th largest value t found by an MSB-first binary search on the fp32 bit
+pattern's order-preserving key (32 rounds of one fp32 compare-and-count over [128, NG/16] + a block-ones matmul
+for the row total), then mask = (x > t) + the first (k - count(x > t)) ties x == t in column order, then a GpSimd
+`nisa.topk` over the 0/1 mask (exactly k ones) to turn the mask into ids. Full description in the module docstring.
+
+- **Exactness**: the selected SET equals a stable descending sort's top-512 (ties -> lower group ids, the
+  reference's rule) for any finite fp32 input, including exact ties across the threshold, rows with < 512
+  visible groups (the -1e30 tail) and negative values. The `groups` slot order differs from the rotational
+  kernel's (it is unspecified in both); `valid`, the open group and the token tail are unchanged. Every attention
+  impl is order-free over the selected slots (softmax over the gathered set), so attention outputs agree to fp
+  rounding of the summation order.
+- **Envelope**: `_radix_ok`: k = 512, NG / 16 a power of 2 (C = 4k ... 128k buckets), <= 64 query rows
+  (`RADIX_MAX_ROWS`); otherwise (prefill chunks) the default rotational kernel runs.
+- **Device** (one LNC2 core, profile-A shapes, random-weight indexer scores; interleaved A/B, 3 rounds x 30 iters,
+  medians identical to 0.1 us across rounds; `dm/qsa_ab.py`):
+
+| region | nki (default) | nki_radix | parity |
+| --- | --- | --- | --- |
+| select only (`indexer_select_*`) | 0.2801 ms | 0.0934 ms | 8/8 rows = CPU stable-sort reference (both) |
+| decode front (`qsa_decode_front`) | 0.4398 ms | 0.2577 ms | q / gate bitwise equal; selected sets equal 8/8 rows; open group + tail equal |
+
+  Standalone kernel (neuron-bench, real inputs): 56 us at 8 x 4096, 81 us at 8 x 8192 (8 x 4096 profile: ~9 us
+  launch + input DMA, 32 rounds x 1.2 us, 2.2 us `nisa.topk`, ~3 us tail). Compaction with
+  `nisa.nonzero_with_count` instead (ascending ids) costs 21.8 us of GpSimd + an HBM round trip: 97 us total.
+- **Engine level** (profile-A 8-layer slice 0-7 = QSA layers 3 and 7, random weights, `run_ab.py`, interleaved, 3
+  rounds x 20 iters, device ms per forward; spread across rounds <= 0.03 ms):
+
+| forward | granularity | nki | nki_radix | delta |
+| --- | --- | --- | --- | --- |
+| decode (L=2), 8 layers | op | 10.80 | 10.45 | -0.36 (2 QSA fronts) |
+| decode (L=2), 8 layers | block | 8.577 | 8.190 | -0.387 (2 QSA fronts) |
+| MTP decode | op | 2.394 | 2.212 | -0.182 |
+| MTP decode | block | 2.052 | 1.879 | -0.173 |
+
+  Engine parity (op granularity, pools restored before each variant): next_ids and MTP ids identical; final
+  hidden stream max |diff| 0.0156 (1 bf16 ulp), rel_l2 3.1e-3 (attention summation order over the reordered
+  slots). Ids also repeat bitwise after the interleaved timing runs (target + MTP NEFFs alternating, both
+  variants). The engine startup self-test (`qsa.radix_self_test`, 64 rows x the widest decode bucket, ties and
+  short rows; `Engine.__init__` when `qsa_select="nki_radix"`) passed in 3 s.
+  Re-run on top of round 9 (three random-weight draws, one per process): ids equal in two draws (hidden rel_l2
+  1.6e-4 / 3.1e-3); in the third one of the 8 next-token positions flipped (hidden max |diff| 0.023, rel_l2 4.6e-3)
+  with MTP ids equal. `torch` and `nki` select are bitwise equal to each other (both emit slots in score order);
+  nki_radix keeps the same set (region check 8/8) in a different slot order, so attention sums in a different order.
+  Random-weight logits have tiny margins; this was not checked against a real checkpoint.
+  Per 48-layer step (12 QSA fronts + 1 MTP front, block): ~0.19 x 12 + 0.17 = 2.5 ms of the ~73 ms decode step;
+  projected +2.6 % tok/s with the profile-A convention (decode only; prefill unchanged).
+- **Risk**: `nisa.topk` is a GpSimd library op. vllm-neuron disables its own GpSimd top-k for a draft model at
+  LNC=2 on trn3 (runtime overwrote device memory after draft executions). The engine A/B above re-checks
+  target / MTP ids after many interleaved executions; keep the startup self-test on when enabling.
+
 ## Paged KV cache
 
 The cache has four pools per layer and rank. They share one block table per request.
@@ -209,6 +358,161 @@ row-parallel, so the caller must **all-reduce (sum)** the `[N, 2560]` output.
 - Tested: the shards run on device and the outputs are summed on CPU, which matches the tp1 reference
   (table below).
 
+## Sharded QSA cache (`qsa_sharded.py`, `kv_shards = 4`, profile X)
+
+At tp 8 every TP rank of the unsharded layout stores its KV head's whole cache (4x replication), which caps a DP
+group's context at what one rank holds. The sharded layout stores each token's k / v once per KV head: TP rank r
+holds KV head r // 4 as shard s = r % 4, and logical block j of a request (tokens 32j .. 32j + 31) lives only on
+shard j % 4 (global block id = 4 * local + shard; local block tables of C / 128 entries; host allocator with one
+free list per shard and refcounted blocks, `engine/state.py`). The replicated indexer's raw / compressed keys live
+on the same owners. Profile X: 8,193 local blocks per rank (3.94 GiB of QSA pools over 12 layers) hold 1,048,576
+tokens per DP group. Writes are owner-only (a non-owner writes the NULL block), and a block shared by a prefix-cache
+hit is never written (`Alloc.assert_writable`).
+
+**Exact selection.** The indexer scores of a rank cover its C / 16 local groups (unchanged formula; masked value =
+score - gid * 1e-30 for visible groups). A global top-512 group has fewer than 512 larger values overall, so it is in
+its own shard's local top-512: each rank takes its exact local top-512 with values (NKI top-k), the KV head's 4
+ranks all-gather (value, gid), and `count_threshold` finds by exact counting over the 2,048 candidates the 512th
+value thr and G*, the need-th smallest tied gid (exact fp32 ties at thr go to the lowest gids: the reference's
+stable sort). Every step is a compare-and-count on exact fp32 integers, identical on the 4 ranks.
+
+- Prefill: a group mask over the rank's local groups, `(masked > thr) | (tied & prefix_count(tied) <= quota_s)`.
+  `select_split` runs the top-k / gather / threshold on half the rows per KV head (ranks (h, s) and (1 - h, s) hold
+  the same keys) and exchanges per-row (thr, on, quota) over the TP group; `select_count` (no split) at T = 128 /
+  512 x C = 262,144, where the split cost more (`SPLIT_OFF`). On device (`qsa_select` "nki") the front
+  materialises the scores before the selection (`gdn.fusion_barrier`: fused, the T = 2,048 x 262,144 front compiled
+  to a 1,176 ms program, 18.6 ms with the copy) and emits the masked kernel's group bias directly
+  (`group_bias_nki`, `qsa_sharded_mask_nki.py`: the mask formula's tie scan, the open group and the 0 / 2^22 bias in
+  one pass, bit-identical to `group_bias(_mask_from(...))`; 1.8 vs 7.5 ms at T = 2,048 x 262,144, and the back no
+  longer builds the bias: its prep 4.2 -> 0.65 ms). The engine self-tests the kernel at startup.
+- Decode: group ids + token flags in `qsa.py`'s format. `select_count3` (B = 1, radix-16 counting
+  `count_threshold_r16`); `select_count4` (B = 4 / 8: int32 index math, int32-index NKI top-k and the counting
+  threshold as one NKI kernel, `qsa_sharded_count_nki.py`). All counting forms return the same bits. Larger decode
+  batches: "Sharded QSA decode kernels" below.
+- Ties: if one shard holds >= 512 groups >= thr its local top-512 boundary cuts the tie and the NKI top-k's order
+  among equal values decides which of its tied groups are candidates; the count stays exactly 512. Otherwise the
+  selection equals the reference's stable order (`tests/test_qsa_sharded.py`, forced ties under three top-k orders).
+- Dense regime (C <= 2,048): no selection, causal attention over own tokens.
+
+**Attention.** The back all-gathers q over the KV head (12 Q heads); each rank computes fp32 softmax partials
+(max m, sum l, unnormalised o, p rounded to bf16 before P.V) over its own selected tokens; the LSE merge
+all-gathers m and reduce-scatters [o | l] in fp32 so each rank receives its own 3 heads, then the unchanged gate +
+o_proj. Sparse prefill runs masked attention over all own tokens (C / 4) as one NKI kernel per layer
+(`qsa_sharded_masked_nki.py`: 128-row tiles, 2,048-key tiles, heads software-pipelined, a runtime trip count that
+skips key tiles past the row tile's last position); `attention_masked` is its torch reference
+(`qsa_prefill_attn="torch"`). Dense prefill and decode use `attention` (gathered selected slots). Only the order of
+the softmax reduction differs from the unsharded path: per-rank y is within BF16 tolerance of `qsa_prefill` /
+`qsa_decode`, with identical selections.
+
+### Sharded QSA decode kernels (decode batches of 16 .. 64 rows per KV head)
+
+The ported sharded decode (select "nki") is built for B = 1 / 4 / 8: at other B it runs `select_count3` (the
+rotational NKI top-k with int64 index math, the torch bisection count), torch scores over the gathered fp32 context
+and torch attention over the 513 gathered groups. Three opt-in pieces replace it for larger decode batches:
+
+- **select "radix"** (`decode_selection(B, "radix")`): `select_count4` with the radix select kernel's values entry
+  (`qsa_decode_select_nki.qsa_topk512v`: `qsa_topk512`'s exact SET with lower-id ties, <= 64 rows, plus the values
+  x[r, id] gathered bit-exactly in the kernel: the ids spread over the row's 16 partitions by bf16 digit matmuls, a
+  GpSimd `nc_n_gather` inside each partition, the owner partition's fp32 pattern moved as 4 bf16-exact bytes by an
+  indicator matmul; the `torch.gather` it replaces cost 0.06 ms at 16 rows and 0.39 ms at 64, j70) and the
+  NKI counting threshold for B > 1 (`count_threshold_nki`, now in launches of <= 32 rows: the kernel's bf16 partial
+  counts are exact up to 256 per partition, i.e. 32 rows; `count_threshold_r16` at B = 1). The same counting math:
+  identical selected sets.
+- **scores "nki"** (`decode_front(..., scores_impl="nki")` -> `decode_masked_nki` -> `select_masked4`):
+  `qsa_sharded_decode_nki.qsa_decode_scores` returns the masked values `_mask4` builds (score - gid * 1e-30 if
+  visible else -1e30) straight from the comp pool: per (row, 128-block chunk) one SWDGE gather of 128 block rows,
+  8 bit-exact TensorE transposes, 8 single-pass bf16 matmuls into the row's fp32 PSUM tile, the relu / head-sum /
+  scale / tie / mask epilogue in separate fp32 VectorE ops (torch's rounding steps). Only the fp32 summation order of
+  the 128-term dots differs from torch: values within `scores_tolerance` (2^-20 sum |q| . |k| / sqrt(128)), the
+  -1e30 mask identical; the selection runs exactly on the kernel's values.
+- **attn "nki"** (`decode_back(..., attn_impl="nki")` -> `attention_nki` -> `decode_partials_nki`):
+  `qsa_sharded_decode_nki.qsa_decode_attn(q12, k_pool, v_pool, lbt, groups, vmask)`, glm5_flash's device-proven
+  `dsa_decode_nki` K1 design with separate k / v pools: the rank's (m, l, o) over its 512 candidate slots (selected
+  ones unmasked) + the open group's tail, then the unchanged LSE merge. It takes the selection as it leaves
+  `select_masked4` (local block tables, the 513 local group ids, the token validity as a 0 / 1 bf16 mask) and builds
+  the group rows (`group_slots` + clamp: a GpSimd `nc_n_gather` of the block ids) and their slot-major layout (bf16
+  TensorE transposes of three 8-bit digits, exact) in the kernel. The first version took prebuilt [128, B * 4] row ids
+  and a [128, B * 5] bias: building them with torch in the graph (the block-table gather, a permuted int32 copy,
+  strided bool slices, a cat) cost 0.75 ms per call at B = 16, six times the kernel (j70: the kernel alone 0.124 ms,
+  with only q12 built in the graph 0.132, with only `orow` built 0.71).
+
+Both kernels run on the LNC2 grid, rows split over the 2 programs; `decode_kernel_rows` pads a launch to an even
+count with <= 4 or a multiple of 4 rows per program (copies of row 0, dropped), and B > 64 runs several launches.
+`decode_self_test(device, n_local, rows, cache=None)` checks all three on the device at startup on fixed inputs
+(exact score ties, rows with < / = / > 512 visible groups, position 0, a row with no key on the rank, a row with all
+512 candidates on the rank, block ids up to the pool's last, past 2^16 group rows when it has more than 8,192 blocks;
+the radix values bit for bit; attention at all rows and at 3 / 1 rows per program) and raises with both sides on a
+mismatch. Compiled regions keep their inputs alive for the process's life (plan 7 j88: a 629 MB self-test temporary
+stayed allocated), so the test's only large device tensors are the k / v / comp pools: the engine passes one QSA
+layer's own, still empty pools (`cache`; the test runs at the engine's pool shape and zeroes them again after),
+`_fill_pools` writes their contents on the device (`cache_write` of in-graph integer hashes, 8,192 rows per launch,
+a wait every 16 launches: NRT queues at most 63 executions, j98 failed with "Execution Queue Full" without them),
+the pools are read back and every reference (masked scores, CPU top-k and counting, attention partials) runs on the
+host. Without `cache` it allocates pools of its own (standalone bench).
+
+Device lessons: the MLIR verifier (not the CPU simulator) requires a bit op (`bitwise_*`, shifts) to write its
+source's dtype (j78: `tensor_scalar(dst=uint32, data=int32, op0=bitwise_and)` failed to compile); the kernels compute
+in int32 and pass `.view(nl.uint32)` where an instruction needs uint32 (`nc_n_gather` indices). PSUM: one
+accumulation group per 2 KiB bank (a whole-bank tile with explicit flags); single-pass matmuls and transposes share
+tiles.
+
+Timing (j86; `bench/bench_qsa_sharded_decode.py`, per rank and layer, device ms from the NRT system trace,
+`runtime.device_bench`, one LNC2 core; TP8, kv_shards 4, profile X pools, B rows per KV head; ported = select "nki"
++ torch scores + torch attention, new = select "radix" + scores "nki" + attn "nki"; the self-test passed first at
+64 rows x 200k: scores and radix values bitwise, selected sets equal, attention rel-L2 8e-8):
+
+| B | ctx | front ported | front new | back ported | back new | front + back ported | front + back new | speedup |
+|---|---|---|---|---|---|---|---|---|
+| 16 | 16k | 0.623 | 0.361 | 0.646 | 0.178 | 1.270 | 0.539 | 2.36x |
+| 16 | 90k | 0.854 | 0.508 | 0.648 | 0.173 | 1.501 | 0.681 | 2.21x |
+| 16 | 200k | 1.087 | 0.638 | 0.650 | 0.178 | 1.736 | 0.817 | 2.13x |
+| 32 | 16k | 0.669 | 0.468 | 0.895 | 0.278 | 1.564 | 0.746 | 2.10x |
+| 32 | 90k | 1.026 | 0.749 | 0.895 | 0.282 | 1.920 | 1.032 | 1.86x |
+| 32 | 200k | 1.448 | 0.978 | 0.896 | 0.285 | 2.343 | 1.263 | 1.86x |
+| 64 | 16k | 2.260 | 0.825 | 1.907 | 0.562 | 4.168 | 1.387 | 3.00x |
+| 64 | 90k | 4.096 | 1.310 | 1.900 | 0.549 | 5.996 | 1.859 | 3.23x |
+| 64 | 200k | 7.494 | 1.821 | 1.903 | 0.563 | 9.397 | 2.384 | 3.94x |
+
+Sub-regions at 90k, ported -> new (B = 16 / 32 / 64): scores 0.163 -> 0.134 / 0.359 -> 0.232 / 0.618 -> 0.430;
+topk 0.312 -> 0.098 / 0.391 -> 0.180 / 0.571 -> 0.345 (= the radix values kernel alone: the j70 wrapper's torch
+gather is gone); count 0.295 -> 0.093 / 0.306 -> 0.146 / 0.306 -> 0.276; attn 0.531 -> 0.148 / 0.677 -> 0.256 /
+1.144 -> 0.454 (the attention kernel alone 0.132 / 0.231 / 0.447). The standalone `select` region at B = 16 reads
+0.92-1.00 ms (B = 32: 0.32-0.42; j70 with the torch values gather: 0.316) while `front`, which contains the same
+selection, is 0.36-0.64 ms: an artifact of that region's own NEFF (its masked values are a graph input), not on the
+decode path; unexplained (no NTFF profiles on this platform).
+
+Engine integration (`engine/config.py`; on for AGENTX_2CHIP only, through `AGENTX_2CHIP_IMPLS`):
+- decode-only knobs, so the prefill fronts keep `qsa_select` / `qsa_scores` (`Q.SCORES_IMPLS` has no "nki"):
+  `qsa_decode_select` ("nki" | "torch" | "radix") and `qsa_decode_scores` ("torch" | "torch_bf16" | "nki", the
+  latter only with "radix": `select_masked4` takes the int32 radix top-k, which serves every decode bucket), read by
+  the sharded decode front only (`EngineConfig` refuses non-default values without `kv_shards`); `qsa_decode_attn`
+  "nki" is allowed with `kv_shards > 1` and goes to `decode_back`'s `attn_impl` (`program.py`). Defaults: the ported
+  path (select "nki", scores "torch", attn "torch_sparse"); `AGENTX_2CHIP_IMPLS` = radix / nki / nki.
+- startup: when any of the three is on (`EngineConfig.sharded_decode_kernels`), `Engine` runs
+  `decode_self_test(dev, max_pos // 16, rows=min(64, max(16, largest decode bucket)), cache=<first QSA layer's
+  pools>)` on every rank right after the state pools are allocated (rows >= 9 for the special rows) and fails
+  construction on a mismatch; `Engine.qsa_decode_self_test` holds its statistics. Select "radix" needs every decode
+  bucket to be 1 or a power of two <= 64 (the radix and counting kernels' row counts; `EngineConfig` refuses others).
+- `bench/bench_qsa_decode_engine.py`: the whole AGENTX_2CHIP engine (real checkpoint, 8 ranks), ported vs these
+  kernels: the startup self-test and the driver's tensor bytes right before and after it, greedy agreement (short
+  prompts at B = 1 / 16, ~4k-token prompts at B = 16, prefill in 512-token chunks, decode forced to C = 16384) and
+  per-region decode device ms (system profile) at B16 x 131k.
+- call signatures: `decode_front` / `decode_back` / `attention_nki` / `decode_partials_nki` are unchanged; the
+  kernel entry `qsa_decode_attn` takes (q12, k_pool, v_pool, lbt, groups, vmask) (`decode_attn_args` builds them);
+  `qsa.indexer_select_radix` / `qsa_topk512` (engine "nki_radix", unsharded) are unchanged, the decode front uses the
+  values entry `qsa_topk512v` (`_topk_radix_vi32`).
+
+**MTP is not supported** (`EngineConfig` asserts `mtp_k == 0` with `kv_shards > 1`). What it would need:
+- an MTP QSA pool: profile X's 8,193-block pools already fill the per-rank budget (12 layers = 3.94 GiB; a 13th
+  cache does not fit without fewer blocks);
+- prefix reuse: the MTP layer's KV at position d - 1 depends on token d, beyond a matched prefix of depth d, so a
+  restored request would need that entry recomputed;
+- exact sampling with drafts: one uniform per verify row (the engine now repeats the request's u over its k + 1
+  rows; `sample_k > 0` also requires `mtp_k == 0`);
+- the AgentX scheduler (`service/agentx_scheduler.py`) has no draft bookkeeping;
+- the decode selection tables are keyed by rows per group (MTP-1 doubles them: 2 / 8 / 16).
+The engine side (the MTP layer goes through the same sharded QSA branch with local block tables) needs no change.
+
 ## Kernel limitations and failures (exact text)
 
 - **vllm `flash_attention`, `segmented_attention`**: head dim 256 > `MAX_HEAD_DIM = 128`, so they silently fall
@@ -240,7 +544,8 @@ row-parallel, so the caller must **all-reduce (sum)** the `[N, 2560]` output.
 - **`nkilib/experimental/sparse_attention_indexer`** is not usable on Trn2 BF16:
   - It is DeepSeek-V3.2 specific: MX (fp8 block-32) `nc_matmul_mx` Q/K/W projections, LayerNorm with beta
     (not Gemma RMS), a learned per-head weights projection, and `start_pos` as a compile-time int.
-  - Its top-k uses the hardware `nisa.topk`, which is gen3 (Trn3) only.
+  - Its top-k uses the hardware `nisa.topk` (GpSimd; gen3 is Trn2, and `qsa_decode_select_nki.py` runs it here),
+    so the top-k is not the obstacle.
   - QSA's unit-weight relu-sum over *mean-pooled* compressed keys maps to none of its parts except the BF16
     score matmul.
   - The indexer is therefore torch plus the NKI rotational top-k.
@@ -492,3 +797,138 @@ mixer = one region; mixer2 = front+back regions. sel=nki unless noted; v1 = torc
   change to `runtime.py`: `.cpu().float()`. Not changed here, since that file belongs to another family.
 - The pools and indexer caches are replicated across TP ranks for tp>2 (KV 2x/4x at tp4/tp8). Attention-DP
   would reduce this.
+
+## Fused prefill front selection (plan 20: `select_fused`, `qsa_sharded_front_nki.py`)
+
+The sparse prefill front's selection (select "nki", AGENTX_2CHIP: TP8, kv_shards 4) as three NKI launches around the
+same two collectives. `qsa_sharded.PREFILL_SELECT` picks it: `"fused"` (the code default) runs `select_fused` at
+every sparse shape `fused_ok` takes (T in 128 / 512 / 1024 / 2048, NL = C / 16 in 1,024 .. 16,384) whenever
+prefill_front gets tp_rank / ag_tp; `"rotational"` keeps the control (select_split, or select_count for SPLIT_OFF,
+with the rotational vllm-neuron top-k, the torch masked values and counting and the plan 9 bias kernel). Nothing is
+pinned at launch; the scores and `gdn.fusion_barrier` before the selection are unchanged.
+
+- **K_A `qsa_front_local512`** (per rank, rows R_h = [h T/2, (h + 1) T/2), h = tp_rank // 4 as a runtime DMA row
+  offset): the masked values built in SBUF from the scores, `_masked_values`' exact fp32 bits ((s - gid 1e-30) +
+  b, b = -0.0 visible / -1e30 not; the visible local groups are the prefix lg < nvl); round 9's fp32-image radix
+  (sign pass + 31 `tensor_scalar_reduce` passes, one row per partition, up to 8,192 values per batch sharing each
+  pass's bookkeeping); plan 6's stable tie mask (x > t, then the first 512 - #(x > t) ties in local order, running
+  count carried over 2,048-column chunks); the mask through a per-program private HBM scratch to plan 6's layout A
+  for the GpSimd `nisa.topk` snake compaction; the ids back to one row per partition; the values by in-partition
+  `nc_n_gather`s, one per 2,048-column chunk, masked to each id's chunk (bit copies); gids by int32 math. Output
+  cand [2, T/2, 512] (values, gids). Deviation from the plan: the radix runs in layout B (one row per partition,
+  round 9 / glmflash `_select_final`), not plan 6's layout A with block-ones count matmuls; layout A is used only
+  for the compaction.
+- **K_B `qsa_front_count`**: each rank counts only its quarter of R_h (rows s T/8 .. (s + 1) T/8, a runtime offset)
+  on the "kv" all-gather of the 4 ranks' cand: -0.0 -> +0.0, the radix's 512-th largest (max with -1e30) = thr, on
+  = thr > -1e30, need, tied gids (2^17 fill), G* by 16 bisection passes, the 4 shards' quotas. Output [T/8, 8] =
+  (thr, on, G*, quota_0..3, 0); the TP all-gather of it is the chunk's [T, 8] in row order (rank 4 h' + s').
+- **K_C `qsa_front_bias`**: plan 9's `qsa_group_bias` chunk body (eq, scan rank, kt, ngk, ne on the open column, gb;
+  the quota carried across chunks) on K_A's masked values built from the scores, chunk-outer (one tie term per chunk
+  for the program's row tiles), gb on VectorE. stats per row: (thr, on, quota of this shard, og, nvl, 8 s).
+
+Exactness: every count, column and gid is an exact fp32 integer, every compare exact. With stable local candidates
+the result is the unsharded reference's stable top-512 on every row, the case where one shard holds >= 512 groups
+>= thr included (its lowest-gid ties are all candidates, and the needed ties are a prefix of them); the control's
+rotational top-k has an unspecified tie order exactly there, and equals it elsewhere.
+
+Checks:
+- `front_self_test(device, NL)` (called from `bias_self_test`, which the engine runs at the narrowest and widest
+  sparse NL when qsa_select is "nki"): rows 512 and 1,024 (`FRONT_TEST_ROWS`), TP rank 5 (head 1, shard 1: both
+  runtime offsets nonzero); one compiled region per shape builds crafted scores in-graph (`front_test_scores`:
+  exact ties at the top over a quarter / half of the columns, zero-heavy rows, all-equal rows; positions with 0 /
+  511 / 512 / 513 / ~700 / ~3,000 visible groups and open groups on every shard) and runs `_fused_parts` with the
+  all-gathers emulated by concatenation; K_A's candidates, K_B's stats and K_C's bias are compared bit for bit with
+  host references (stable local top-512, `count_threshold` + quotas, `group_bias(_mask_from(...))`). Raises with
+  both sides on a mismatch.
+- `tests/test_qsa_front.py` (NKI simulator): each kernel against its torch reference at T 64 .. 1,024 and NL 1,024 ..
+  16,384; `select_fused` on the 8 ranks of a TP group (threads) equals `select_split` with the stable local top-k +
+  the served bias on the forced-tie rows (and the unsharded stable reference on every row, the tie-cut rows
+  included) and on two-chunk rows; `prefill_front` dispatches to it with select "nki" and returns the bias of the
+  select "torch" mask; `front_self_test` passes on the simulated kernels.
+- `bench/bench_qsa_front_2chip.py`: the self-test, then the arms (A served select, B plan 6's values kernel in
+  64-row launches, C fused, each kernel alone, the served front with either PREFILL_SELECT) and a bitwise check of
+  the fused kernels run as all 8 ranks would against the served counting on all rows.
+
+Device results (AGENTX_2CHIP layout, rank 0's shard; j123 bench, 4 ranks / one C each; j127 dry run + agreement):
+
+| T @ C | A served select | B plan 6 values kernel | C select_fused | K_A | K_B | K_C | A_front | C_front |
+|---|---|---|---|---|---|---|---|---|
+| 1024 @ 16k | 1.284 | 2.279 | 0.540 | 0.250 | 0.199 | 0.057 | 2.354 | 1.588 |
+| 1024 @ 64k | 2.536 | 3.006 | 0.989 | 0.577 | 0.199 | 0.175 | 3.889 | 2.326 |
+| 1024 @ 128k | 4.076 | 4.206 | 1.577 | 1.012 | 0.198 | 0.326 | 5.692 | 3.257 |
+| 1024 @ 262k | 7.114 | 5.855 | 2.740 | 1.860 | 0.198 | 0.638 | 9.412 | 5.106 |
+| 512 @ 16k | 0.456 | 1.198 | 0.389 | 0.146 | 0.189 | 0.038 | 1.042 | 0.969 |
+| 512 @ 64k | 1.061 | 1.517 | 0.619 | 0.319 | 0.189 | 0.100 | 1.801 | 1.353 |
+| 512 @ 128k | 1.825 | 2.145 | 0.920 | 0.534 | 0.188 | 0.177 | 2.736 | 1.874 |
+| 512 @ 262k | 6.154 | 4.941 | 1.501 | 0.957 | 0.188 | 0.333 | 7.490 | 2.840 |
+
+(device ms, medians of 20.) The self-test passed on every rank at NL 1,024 .. 16,384 (j123) and in the engine
+(j127: 8 ranks x NL 1,024 / 16,384, in the dry run and again in the agreement run). The fused kernels run as all 8
+ranks would equal the served counting bit for bit on every row at all 8 shapes (same scores). Engine (j127 vs j105,
+lag-4 prefill waits, wall ms): 1024@16k 391.2 -> 372.0, 1024@64k 445.8 -> 417.5, 512@262k 480.7 -> 418.3;
+1024@64k step device time 452.5 -> 413.7 with the 12 layers' attn_mix..qsa_front template 56.6 -> 30.6 ms
+(4.71 -> 2.55 ms a layer); 1024@262k (extra) 585.7 ms; warm-up 1,282 s; tensor peaks unchanged (23,777 MB at
+512@262k), peak total +11 MB at every timed shape, decode included (24,841 MB at 512@262k). Greedy ids equal to
+8fe9ab3 (816 / 816 tokens, B1 and B16; a 29-token prompt, so no row reaches the top-512 cut).
+
+Open: at T = 512 (every width) the whole fused front (`prefill_front`, C_front) selects one group differently on
+14 .. 31 of a rank's 64 quarter rows (~2 bias elements a row), deterministic over calls, while the control front
+(A_front) equals the selection on the standalone scores on every row, and at T = 1024 both equal it. The selection
+on identical scores is bitwise, and on CPU the two fronts agree on those rows; bf16 dots in `indexer_scores`
+(`indexer_scores_bf16`) move 18 / 64 rows (38 elements) at 512@16k and 25 / 64 (54) at 512@64k on CPU, while
+summation order or +-64 ulp of noise move none: the fused front's compiled graph most likely computes the
+indexer dots at lower precision at T = 512 (a compiler choice upstream of the barrier). Not yet shown on the
+device: return the front's scores from both graphs and compare them, then force fp32 dots in that graph.
+
+**K_S (fp32 scores kernel).** The fused branch of `prefill_front` takes its scores from K_S (`qsa_front_scores`,
+`front_scores_nki`; no flag): q_idx [T, 512] and the gathered keys [NL, 128] bf16 (exact operands), TensorE
+transposes of both, per head and 512 columns one fp32 PSUM bank, ReLU, the head sum ((h0 + h1) + h2) + h3 and the
+1 / sqrt(128) multiply in fp32 on VectorE, fp32 out; the torch scores and their barrier leave that path. On CPU
+(simulator) K_S is within 2e-7 of the fp64 scores (bf16 dots: 2.7e-3) and bit-identical to the fp32 torch scores on
+`front_test_qk`'s exact-dot inputs. `front_self_test` adds the front past the projections at T = 512
+(`_front_whole_check`): the fused and the control path compiled apart from the same in-graph queries / keys, K_S's
+scores = the host's fp32 scores bit for bit, and on the rank's quarter rows both biases = the host's stable
+selection (a bf16-dot K_S fails it: `test_front_whole_check_catches_bf16_dots`).
+
+Device (j134, e18a515 on b07d198; device ms, medians of 20; j123 C_front in brackets):
+
+| T @ C | K_S | C_front |
+|---|---|---|
+| 1024 @ 16k | 0.043 | 1.546 (1.588) |
+| 1024 @ 64k | 0.113 | 2.062 (2.326) |
+| 1024 @ 128k | 0.202 | 2.726 (3.257) |
+| 1024 @ 262k | 0.388 | 4.069 (5.106) |
+| 512 @ 16k | 0.031 | 0.952 (0.969) |
+| 512 @ 64k | 0.068 | 1.232 (1.353) |
+| 512 @ 128k | 0.114 | 1.603 (1.874) |
+| 512 @ 262k | 0.210 | 2.283 (2.840) |
+
+The other pieces repeat j123 within 0.01 ms (A_front 1024@64k 3.887). K_S and the served standalone torch scores are
+both within 1.6e-7 .. 2.0e-7 (max error / row max) of the host's fp64 scores and equal each other bit for bit at all
+8 shapes (bf16 dots: 2.8e-3 .. 3.5e-3): the served scores are fp32, and so were the dots of the earlier fused graph.
+The self-test (whole-front check included) passed on every rank and width, in the bench and in the engine. Greedy
+ids equal to b07d198 on B1 / B16 (848 / 848) and on the 89,759- and 198,940-token needle prompts (16 / 16 each:
+1,024-row chunks to 131k, 512 above, so the top-512 cut is crossed at both T); last-token margins 8.625 / 9.125
+(base) and 8.875 / 8.875.
+
+**T = 512 resolved: numerics (j139).** The fronts differ in q_idx only: the fused branch's q_idx differs from the
+control's on ~27% of its elements (1 bf16 ulp), while the compressed keys, q, gate and v writes are bit-identical
+(k: 1-2 elements at 128k / 262k). Against a host fp64 reference from the same inputs and weights (`accuracy` piece;
+rel-L2, max error / row max, fraction not correctly rounded; selection: quarter rows that differ from the stable
+selection on the fp64 scores):
+
+| T=512 @ C | q_idx fused / control | comp (both) | scores fused / control | sel rows fused / control (of 64) |
+|---|---|---|---|---|
+| 16k | 2.61e-3 / 2.03e-3 (misround 0.32 / 0.15) | 2.65e-3 | 1.97e-3 / 1.59e-3 | 16 / 11 |
+| 64k | 2.62e-3 / 2.04e-3 | 2.61e-3 | 1.89e-3 / 1.50e-3 | 25 / 23 |
+| 128k | 2.62e-3 / 2.03e-3 | 2.65e-3 | 1.89e-3 / 1.47e-3 | 24 / 26 |
+| 262k | 2.61e-3 / 2.04e-3 | 2.60e-3 | 1.87e-3 / 1.47e-3 | 28 / 18 |
+
+The fused q_idx is the served formula exactly (it equals `indexer_project` run on the host on all but 0.01-0.02% of
+its elements, and its selection matches the host formula's on 63-64 / 64 rows), as is every front at T = 1024 (both
+paths bitwise equal there, q_idx 2.61e-3). The control and the standalone projection at T = 512 are the outliers:
+their compiled graph feeds the indexer linear's fp32 accumulator straight into the Gemma norm, skipping the bf16
+rounding of `F.linear`'s output (on CPU that variant reproduces the device's 2.028e-3 / 6.333e-3 / 0.1548 to four
+digits). That makes them about 22% more accurate than the formula, with no dtype drop on the fused side. The fused
+error is 1.28x the control's on q_idx and 1.24-1.28x on the scores, equal on comp; its selection vs fp64 is mixed
+(worse at 16k / 64k / 262k, better at 128k), so it is accepted as numerics with no fix.

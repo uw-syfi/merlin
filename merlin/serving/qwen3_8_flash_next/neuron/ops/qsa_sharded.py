@@ -1,0 +1,1498 @@
+"""QSA with the paged cache stored ONCE per attention TP group (EngineConfig.kv_shards = 4), mirroring ops/qsa.py.
+
+This is the QSA path of the long-context layout (service profile X: attention DP4 x TP8, contexts up to 262,144
+tokens). The unsharded path (`ops/qsa.py`, profile A) keeps a whole KV head on every rank; here every token's k/v is
+stored once per KV head. qsa.md "Sharded QSA cache" has the design notes.
+
+Layout (tp = 8, 2 KV heads): TP rank r holds KV head h = r // 4 as shard s = r % 4 (KV_SHARDS = 4). Logical block j
+of a request (tokens [32j, 32j + 32)) is owned by shard j % 4; its k / v (the rank's KV head), compressed indexer
+keys and raw-key ring (ops/qsa.py "Paged cache") live only in the owner's pools (the indexer is therefore stored
+twice per group: on shard s of both KV heads). Global block id = 4 * local + shard; a rank's LOCAL block table for context bucket C has C // 128
+entries: local ids of the logical blocks j = s, s + 4, s + 8, ... (0 = NULL block). Pool shapes are those of
+ops/qsa.new_cache with kv_heads = 1. Compressed group gid (4 tokens) lives in logical block gid // 8, i.e. on shard
+(gid // 8) % 4; local group index lg (0 .. C/16 - 1) of shard s <-> gid = (lg // 8) * 32 + s * 8 + lg % 8.
+
+Per QSA layer and step, two regions (front | back), as the unsharded two-region mixer:
+
+front: projections (the rank's 3 Q heads + its KV head + the replicated indexer); OWNER-ONLY writes of k / v / raw
+  (a token's non-owners write the NULL block) and of compressed keys; fp32 scores over the rank's C / 16 local groups
+  with the unchanged formula; masked value = score - gid * _TIE_EPS for visible groups (gid < (p + 1) // 4, global
+  id in the tie term), else _NEG. Dense regime (C <= 2,048: at most 512 groups): no selection, every visible group
+  is attended (causal attention over own tokens). Sparse regime: the exact top-512 of the unsharded indexer:
+  - each rank takes its exact local top-512 (a global top-512 group has < 512 larger values overall, hence < 512 in
+    its own shard, so it is in its shard's local top-512) and all-gathers (value, gid) over the 4 ranks of its KV
+    head (collective scope "kv");
+  - `count_threshold` finds, by exact counting over the 2,048 candidates, the row's 512th value thr and the tie
+    quota (exact fp32 ties at thr go to the lowest gids: the reference's stable sort), identically on the 4 ranks;
+  - prefill: the selection is a group mask over the rank's local groups (`select_split` / `select_count`); decode:
+    group ids + token flags in ops/qsa's (groups [B, 1, 513], valid [B, 1, 2052]) format (`select_count3` /
+    `select_count4`). Every rank attends the open group's causal tail only on its owner.
+back: all-gather q over "kv" (the KV head's 12 Q heads); per rank fp32 partial softmax statistics over its own
+  selected tokens (max m, sum l, unnormalised o = sum exp(logit - m) v, p rounded to bf16 before P.V as the unsharded
+  kernels); merge: all-gather m, rescale by exp(m - M), fp32 reduce-scatter of [o | l] so that rank s receives its own
+  3 Q heads, o / l -> bf16 -> unchanged gate + o_proj (row-parallel partial, TP collective by the caller). Only the
+  order of the softmax reduction differs from the unsharded path; partials stay inside the back region.
+  - sparse prefill: masked attention over all own tokens (C / 4), one NKI kernel per layer (`qsa_sharded_masked_nki`;
+    torch reference `attention_masked`);
+  - dense prefill and decode: `attention` (causal over own tokens / the gathered selected slots).
+
+Collectives are injected (`ag`: all-gather along dim 0 over the 4 ranks of the KV head, rank order; `rs`: sum
+reduce-scatter along dim 0; `ag_tp`: all-gather over the TP group), so CPU tests run the shards in threads. The shard
+index and the TP rank are graph INPUT tensors (`kv_shard`, `tp_rank` int64 [1]), so every rank traces the same graph.
+Every per-shape choice below (dense / sparse, split or not, counting form, index width) is static on shapes.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+
+import torch
+
+from . import gdn as G
+from . import qsa as Q
+
+KV_SHARDS = 4
+GPB = Q.BLOCK_SIZE // Q.RATIO          # compressed groups per 32-token block (8)
+TOK_PER_SB = Q.BLOCK_SIZE * KV_SHARDS  # tokens per super-block of 4 blocks (128)
+K_SEL = Q.TOPK_GROUPS                  # 512
+ROW_BUDGET = 1 << 30                   # per-chunk scratch bound of the torch attention (bytes)
+KB_NKI = 2048                          # own keys per masked-kernel loop trip (S = C / 4 is a multiple)
+GROUP_BIAS = 2.0 ** 22                 # qsa_sharded_masked_nki.BIG: position bias of an unselected group
+_GID_BIG = 2.0 ** 17                   # tie-gid fill of a candidate that is not tied (> any gid: C / 4 <= 65,536)
+
+# Static per-shape choices (measured on device at profile X, C = 16k ... 262k):
+SPLIT_OFF = {(128, 262144), (512, 262144)}  # prefill (T, C) whose front keeps select_count (the split costs more)
+PREFILL_SELECT = "fused"               # sparse prefill front selection with select "nki": "fused" (select_fused, 3 NKI
+                                       # kernels) or "rotational" (the control: select_split / select_count above)
+FRONT_TEST_ROWS = (512, 1024)          # prefill rows front_self_test checks at each width (AGENTX_2CHIP's buckets)
+DECODE_R16 = (1,)                      # decode rows whose counting threshold is count_threshold_r16
+DECODE_NKI = (4, 8)                    # decode rows whose counting threshold is the NKI kernel (select "nki")
+DECODE_TAIL4 = (4, 8)                  # decode rows whose selection is select_count4 (int32 tail), else select_count3
+NKI_GID_BITS = (12, 14, 15, 16)        # gid widths of the sparse context buckets C = 16k / 65k / 131k / 262k
+COUNT_NKI_ROWS = 32                    # rows per count_threshold_nki launch (bf16 partial counts stay exact)
+DECODE_KERNEL_ROWS = 64                # decode rows per KV head the decode kernels take (scores / radix / attention)
+
+
+def dense(C: int) -> bool:
+    """Dense regime: the context bucket has <= 512 groups, every visible group is selected (causal)."""
+    return C // Q.RATIO <= Q.TOPK_GROUPS
+
+
+# ----------------------------------------------------------------------------- local addressing
+def local_token_slots(lbt, positions, shard, valid=None, width: int = Q.BLOCK_SIZE):
+    """lbt [B, LB] local block table, positions [B, Tq] -> (flat local token slots [B, Tq], owner mask [B, Tq]).
+    Tokens not owned by this shard (or not valid) map to the NULL block (slot p % 32 of block 0).
+    width R: slots of the raw-key ring (block * R + p % R)."""
+    LB = lbt.shape[-1]
+    pos = positions.long().clamp_min(0)
+    blk = pos // Q.BLOCK_SIZE
+    own = (blk % KV_SHARDS) == shard.view(1, 1).long()
+    phys = torch.gather(lbt.long(), 1, (blk // KV_SHARDS).clamp_max(LB - 1))
+    slots = phys * width + pos % width
+    ok = own if valid is None else own & valid
+    return torch.where(ok, slots, pos % width), own
+
+
+def local_group_ids(n_local: int, shard, device):
+    """Global compressed-group id of each of the rank's n_local local groups -> [n_local] int64."""
+    lg = torch.arange(n_local, device=device)
+    return (lg // GPB) * (GPB * KV_SHARDS) + shard.view(1).long() * GPB + lg % GPB
+
+
+def gid_table(n_local: int, shard: int) -> torch.Tensor:
+    """fp32 [n_local] `local_group_ids` (integers < 2^24, exact in fp32), on CPU. The engine keeps it resident per rank
+    (static env "qsa_gid", n_local = max context / 16) and the decode front slices its first C / 16 entries."""
+    return local_group_ids(n_local, torch.tensor([shard]), "cpu").to(torch.float32)
+
+
+def gid_to_local(gid):
+    """Global group id -> (local group index on its owner, owner shard)."""
+    gid = gid.long()
+    return (gid // (GPB * KV_SHARDS)) * GPB + gid % GPB, (gid // GPB) % KV_SHARDS
+
+
+def local_positions(n_tok: int, shard, device):
+    """Global token position of each of the rank's n_tok local context tokens (local order) -> [n_tok]."""
+    lt = torch.arange(n_tok, device=device)
+    j = (lt // Q.BLOCK_SIZE) * KV_SHARDS + shard.view(1).long()
+    return j * Q.BLOCK_SIZE + lt % Q.BLOCK_SIZE
+
+
+def compress_write(cache, w, rope_tab, lbt, shard, pos, raw_k, g_first, n_groups, seq_end):
+    """Owner-only `Q.indexer_compress_write`: groups [g_first, g_first + n_groups) (global ids) written iff this
+    step completes them (start <= 4g + 3 < seq_end) and this shard owns them, else the NULL block; this step's raw
+    keys pos [B, Tq] / raw_k [B * Tq, 128] then go to the owner's raw-key ring when they are in the open group at
+    seq_end."""
+    dev = lbt.device
+    g = g_first.long()[:, None] + torch.arange(n_groups, device=dev)[None, :]  # [B, NGn]
+    B = g.shape[0]
+    tok = (g[..., None] * Q.RATIO + torch.arange(Q.RATIO, device=dev)).reshape(B, -1)
+    R = cache["raw"].shape[1]
+    own, _ = local_token_slots(lbt, pos, shard, width=R)
+    groups_raw = Q.ring_raw(cache["raw"], local_token_slots(lbt, tok, shard, width=R)[0], tok, raw_k, pos, own)
+    maxpos = rope_tab.shape[0] - 1
+    cos4, sin4 = Q.rope_lookup(rope_tab, (g * Q.RATIO).clamp_max(maxpos))
+    comp = Q.indexer_compress(groups_raw.view(B * n_groups, Q.RATIO, Q.IDX_DIM), cos4, sin4, w["idx_k_ln"])
+    lg, owner = gid_to_local(g)
+    last = g * Q.RATIO + Q.RATIO - 1
+    gvalid = ((last < seq_end.long()[:, None]) & (last >= pos[:, :1].long())
+              & (owner == shard.view(1, 1).long()))
+    cslots = Q.group_slots(lbt, lg, gvalid)
+    Q.cache_write(cache["comp"], cslots, comp)
+    wslots = torch.where(Q.ring_keep(pos, seq_end), own, pos.long().clamp_min(0) % R)  # else NULL block
+    Q.cache_write(cache["raw"], wslots, raw_k.reshape(-1, Q.IDX_DIM))
+    return comp
+
+
+def _project_write(x, w, cache, rope_tab, positions, pos, lbt, shard, tvalid, g_first, n_groups, seq_end):
+    """Projections + owner-only k / v writes, compressed keys and raw-key ring -> q, gate, q_idx."""
+    cos, sin = Q.rope_lookup(rope_tab, positions)
+    q, k, v, gate = Q.qsa_project(x, w, cos, sin)
+    q_idx, raw_k = Q.indexer_project(x, w, cos, sin)
+    slots, _ = local_token_slots(lbt, pos, shard, tvalid)
+    Q.cache_write(cache["k"], slots, k)
+    Q.cache_write(cache["v"], slots, v)
+    compress_write(cache, w, rope_tab, lbt, shard, pos, raw_k, g_first, n_groups, seq_end)
+    return q, gate, q_idx
+
+
+def _dummy_selection(B, Tq, device):
+    """Dense regime: the back builds the causal mask from positions; groups / valid are placeholders."""
+    return (torch.zeros(B, Tq, 1, dtype=torch.int32, device=device),
+            torch.zeros(B, Tq, Q.RATIO, dtype=torch.bool, device=device))
+
+
+# ----------------------------------------------------------------------------- exact counting threshold
+def count_threshold(cv, cg, gid_bits: int):
+    """Exact counting over the all-gathered candidates, cv / cg [B, Tq, 2048] fp32 (values, gids < 2^gid_bits) ->
+    thr [B, Tq, 1] (`Q.kth_largest`: the row's 512th largest value, a zero as +0.0), on [B, Tq, 1] (thr > _NEG: >= 512
+    visible groups) and g_star [B, Tq, 1] fp32 (G*, the need-th smallest gid among the candidates == thr, need = 512 -
+    #(cv > thr)): the largest g with #(tied gid < g) < need, gid_bits bisection steps. Every value compared is an exact
+    fp32 integer below 2^17."""
+    thr = Q.kth_largest(cv, K_SEL)
+    on = thr > Q._NEG
+    need = K_SEL - Q._count(cv > thr)                                    # >= 1 (#(cv > thr) <= 511)
+    tg = torch.where((cv == thr) & on, cg, torch.full_like(cg, _GID_BIG))
+    gs = torch.zeros_like(thr)                                           # #(tg < 0) = 0 < need
+    for b in range(gid_bits - 1, -1, -1):
+        c = gs + float(1 << b)
+        gs = torch.where(Q._count(tg < c) < need, c, gs)                 # gs: the need-th smallest tied gid
+    return thr, on, gs
+
+
+def _digits(bits: int, step: int = 4):
+    """Descending (shift, width) digits covering `bits` bits; the top digit takes the remainder."""
+    top = bits % step or step
+    s = bits - top
+    out = [(s, top)]
+    while s > 0:
+        s -= step
+        out.append((s, step))
+    return out
+
+
+def _count_j(m):
+    """m [B, Tq, J, N] bool -> [B, Tq, J] fp32 per-threshold counts (exact integers <= N)."""
+    return m.to(torch.float32).sum(dim=-1)
+
+
+def count_threshold_r16(cv, cg, gid_bits: int):
+    """`count_threshold`'s (thr, on, g_star), bit for bit, with one compare-and-count pass per 4-bit digit instead of
+    one per bit (4 + 4 + ceil(gid_bits / 4) passes instead of 16 + 16 + gid_bits): each bisection finds the largest
+    value with a predicate monotone in it, so per digit the 2^w - 1 thresholds base + j * 2^shift are counted at once
+    and the number of thresholds whose predicate holds is the digit. Served at decode B = 1."""
+    dev = cv.device
+    cv = torch.where(cv == 0, torch.zeros_like(cv), cv)                  # -0.0 -> +0.0 (one key per zero)
+    hi, lo = Q._key16(cv)
+    kh = torch.zeros_like(cv[..., :1])                                   # #(hi >= 0) = 2048 >= 512
+    for sh, wd in _digits(16):
+        c = kh + torch.arange(1, 1 << wd, device=dev, dtype=torch.float32) * float(1 << sh)  # [B, Tq, J]
+        n = (_count_j(hi[..., None, :] >= c[..., :, None]) >= K_SEL).to(torch.float32).sum(dim=-1, keepdim=True)
+        kh = kh + n * float(1 << sh)                                     # kh: the 512th largest high half
+    above = Q._count(hi > kh)
+    ll = torch.where(hi == kh, lo, torch.full_like(lo, -1.0))           # low halves of the keys with high half kh
+    kl = torch.zeros_like(kh)                                            # above + #(ll >= 0) = #(hi >= kh) >= 512
+    for sh, wd in _digits(16):
+        c = kl + torch.arange(1, 1 << wd, device=dev, dtype=torch.float32) * float(1 << sh)
+        n = ((above + _count_j(ll[..., None, :] >= c[..., :, None])) >= K_SEL).to(torch.float32).sum(dim=-1,
+                                                                                                     keepdim=True)
+        kl = kl + n * float(1 << sh)                                     # (kh, kl): the 512th largest key
+    thr = torch.where(ll == kl, cv, torch.full_like(cv, Q._NEG)).amax(dim=-1, keepdim=True)  # its value (attained)
+    on = thr > Q._NEG
+    need = K_SEL - Q._count(cv > thr)
+    tg = torch.where((cv == thr) & on, cg, torch.full_like(cg, _GID_BIG))
+    gs = torch.zeros_like(kh)
+    for sh, wd in _digits(gid_bits):
+        c = gs + torch.arange(1, 1 << wd, device=dev, dtype=torch.float32) * float(1 << sh)
+        n = (_count_j(tg[..., None, :] < c[..., :, None]) < need).to(torch.float32).sum(dim=-1, keepdim=True)
+        gs = gs + n * float(1 << sh)                                     # gs: the need-th smallest tied gid
+    return thr, on, gs
+
+
+def _make_count_kernels():
+    """{gid_bits: wrap_nki(nki.jit(kernel))} for NKI_GID_BITS; {} on a CPU-only host without nki."""
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import qsa_sharded_count_nki as KC
+    except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
+        return {}
+    return {b: wrap_nki(nki.jit(KC.KERNELS[b])) for b in NKI_GID_BITS}
+
+
+_COUNT_NKI = _make_count_kernels()  # built at import time: defining an nki.jit kernel while dynamo traces fails
+
+
+def count_threshold_nki(cv, cg, gid_bits: int):
+    """`count_threshold`'s (thr, on, g_star), bit for bit, from one NKI kernel launch on the LNC2 grid
+    (`qsa_sharded_count_nki`, radix-16 digits): cv / cg [B, Tq, 2048] fp32. Served at decode B = 4 / 8 (select "nki")
+    and B = 2 ... 64 (select "radix"). At most COUNT_NKI_ROWS rows per launch: the kernel's per-partition partial counts
+    are bf16, exact up to 256 candidates per partition (2,048 / (128 / (rows / 2)) <= 256 for <= 32 rows); more rows
+    run as several launches. A gid width without a kernel (CPU-only host) raises: there is no fallback."""
+    kern = _COUNT_NKI.get(gid_bits)
+    if kern is None:
+        raise RuntimeError(f"count_threshold_nki needs the NKI kernel for gid_bits={gid_bits} (have "
+                           f"{sorted(_COUNT_NKI)}; nki / libtorch_neuronx_lite not importable?)")
+    B, Tq, N = cv.shape
+    R = B * Tq
+    v, g = cv.reshape(R, N), cg.reshape(R, N)
+    n = min(R, COUNT_NKI_ROWS)
+    out = _cat([kern[2](v[r:r + n], g[r:r + n]) for r in range(0, R, n)]).view(B, Tq, 3)
+    return out[..., 0:1], out[..., 1:2] > 0.5, out[..., 2:3]
+
+
+def _gid_bits(NL: int) -> int:
+    return max(1, (NL * KV_SHARDS - 1).bit_length())
+
+
+# ----------------------------------------------------------------------------- exact sharded selection
+def _masked_values(scores, positions, shard):
+    """scores [B, Tq, NL] fp32 over the rank's local groups -> masked values (score - gid * _TIE_EPS for visible
+    groups, else _NEG; the unsharded indexer's value of every group)."""
+    NL = scores.shape[-1]
+    visible = (positions.long() + 1) // Q.RATIO
+    gid = local_group_ids(NL, shard, scores.device)
+    vis = gid.to(torch.int32)[None, None, :] < visible.to(torch.int32)[..., None]  # exact int32 compare
+    return torch.where(vis, scores - gid.float()[None, None, :] * Q._TIE_EPS, torch.full_like(scores, Q._NEG))
+
+
+def _local_candidates(masked, shard, topk_fn):
+    """The rank's exact local top-512 -> (values [B, Tq, 512] from the top-k itself, gids fp32 [B, Tq, 512])."""
+    lv, li = topk_fn(masked, K_SEL)
+    li = li.long()
+    lgid = (li // GPB) * (GPB * KV_SHARDS) + shard.view(1, 1, 1).long() * GPB + li % GPB  # = local_group_ids[li]
+    return lv, lgid.float()                                              # gids < 2^24: exact in fp32
+
+
+def _gather_candidates(lv, lgid, ag):
+    """All-gather (value, gid) over the KV head's 4 ranks -> cv, cg [B, Tq, 2048] (shard-major)."""
+    B, Tq, _ = lv.shape
+    allp = ag(torch.stack([lv, lgid], dim=-1)).view(KV_SHARDS, B, Tq, K_SEL, 2)
+    cand = allp.permute(1, 2, 0, 3, 4).reshape(B, Tq, KV_SHARDS * K_SEL, 2)
+    return cand[..., 0].contiguous(), cand[..., 1].contiguous()
+
+
+def _mask_from(masked, thr, on, quota):
+    """The rank's group mask: every group above thr, and its `quota` lowest-gid tied groups (local order = gid
+    order within the shard)."""
+    tied = (masked == thr) & on                                          # my tied groups (all visible: thr > _NEG)
+    return (masked > thr) | (tied & (Q.prefix_count(tied) <= quota))
+
+
+_JIT_BIAS = []
+
+
+def _bias_kernel():
+    """wrap_nki(nki.jit(qsa_group_bias)) (device image; built on first use, as `_masked_kernel`)."""
+    if not _JIT_BIAS:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .qsa_sharded_mask_nki import qsa_group_bias
+        _JIT_BIAS.append(wrap_nki(nki.jit()(qsa_group_bias)))
+    return _JIT_BIAS[0]
+
+
+def key_tiles(K):
+    """K [S, D] (own context keys, local order) -> kT [S / KB, D, KB] (KB = min(KB_NKI, S)): the masked kernel's key
+    operand (head dim on the partitions)."""
+    S, D = K.shape
+    KB = min(KB_NKI, S)
+    return K.reshape(S // KB, KB, D).transpose(1, 2).contiguous()
+
+
+def open_group_local(positions, shard):
+    """positions [B, Tq] -> fp32 [B, Tq, 1]: the row's open group ((p + 1) // 4) as a local index on this shard, -1
+    when another shard owns it (exact in fp32)."""
+    og_local, owner = gid_to_local((positions.long() + 1) // Q.RATIO)
+    mine = owner == shard.view(1, 1).long()
+    return torch.where(mine, og_local, torch.full_like(og_local, -1)).to(torch.float32)[..., None]
+
+
+def group_bias(gmask, og):
+    """Torch form of the masked kernel's group bias: gmask [B, Tq, NL] bool (`_mask_from`), og [B, Tq, 1]
+    (`open_group_local`) -> [B, Tq, NL] bf16, 0 for a selected group or the row's open group (owner only), else
+    GROUP_BIAS (exact in bf16). As `attention_masked_nki` builds it from a bool mask."""
+    col = torch.arange(gmask.shape[-1], device=gmask.device, dtype=torch.float32)
+    sel = gmask | (col[None, None, :] == og)
+    return (~sel).to(torch.bfloat16) * GROUP_BIAS
+
+
+def group_bias_nki(masked, thr, on, quota, og):
+    """`group_bias(_mask_from(masked, thr, on, quota), og)` as one NKI kernel launch on the LNC2 grid
+    (`qsa_sharded_mask_nki`): one pass over the [B, Tq, NL] fp32 values, the bias written once, instead of the
+    torch running count's [B, Tq, NL] fp32 intermediates and the back's bias build. Bit-identical (exact fp32
+    compares and integer counts, a power-of-two bias). Needs B * Tq a multiple of 2 x min(128, B * Tq / 2) and NL a
+    multiple of min(2048, NL): every sparse prefill shape (T in 128 / 512 / 2048, NL = C / 16 >= 1024)."""
+    B, Tq, NL = masked.shape
+    st = torch.cat([thr.to(torch.float32), on.to(torch.float32), quota.to(torch.float32), og.to(torch.float32)],
+                   dim=-1)
+    out = _bias_kernel()[2](masked.reshape(B * Tq, NL).contiguous(), st.reshape(B * Tq, 4).contiguous())
+    return out.view(B, Tq, NL)
+
+
+def mask_inputs(rows: int, NL: int, seed: int = 1234):
+    """Adversarial `_mask_from` inputs (CPU): masked [1, rows, NL] fp32, (thr, on, quota) [1, rows, 1] and the open
+    group og [1, rows, 1]. Row r % 6: 0 a long exact tie spread over every 2,048-column chunk, quota inside it; 1 the
+    same tie, quota 0; 2 on = False (thr = _NEG: every visible group); 3 a tie with quota above its size; 4 thr = +0.0
+    with -0.0 / +0.0 values tied; 5 a tie in the last chunk only, quota = its size - 1. Invisible groups (_NEG)
+    everywhere; og on a quarter of the rows -1 (not the owner), else a column in any chunk."""
+    g = torch.Generator().manual_seed(seed)
+    v = torch.randn(rows, NL, generator=g)
+    v[:, torch.randperm(NL, generator=g)[: NL // 5]] = Q._NEG
+    thr = torch.zeros(rows, 1)
+    on = torch.ones(rows, 1, dtype=torch.bool)
+    quota = torch.zeros(rows, 1)
+    for r in range(rows):
+        k = r % 6
+        ties = torch.randperm(NL, generator=g)[: NL // 64 + (r * 37) % (NL // 64)]  # 16+ ties, every chunk
+        if k == 5:
+            ties = NL - 1 - (ties % min(NL, 2048))
+        if k == 4:
+            v[r, ties] = torch.where(torch.arange(ties.numel()) % 2 == 0, -0.0, 0.0)
+            thr[r] = 0.0
+        elif k != 2:
+            v[r, ties] = 0.75
+            thr[r] = 0.75
+        n = int((v[r] == thr[r]).sum())
+        if k == 2:
+            thr[r], on[r] = Q._NEG, False
+        quota[r] = {0: n // 2, 1: 0, 2: 0, 3: n + 5, 4: (2 * n) // 3, 5: max(n - 1, 0)}[k]
+    og = torch.randint(0, NL, (rows, 1), generator=g).float()
+    og[::4] = -1.0
+    return v[None], thr[None], on[None], quota[None], og[None]
+
+
+def bias_self_test(device, NL: int, rows=(128, 512), compile_fn=None):
+    """Device startup check of the NKI group bias (`group_bias_nki`) against `group_bias(_mask_from(...))` on
+    `mask_inputs`, bit for bit, at each row count (one row tile of 64 / several of 128 per program) and NL groups.
+    Raises RuntimeError on a mismatch."""
+    fn = (compile_fn or (lambda f: f))(group_bias_nki)
+    for R in rows:
+        v, thr, on, quota, og = mask_inputs(R, NL, seed=R + NL)
+        want = group_bias(_mask_from(v, thr, on, quota), og)
+        got = fn(v.to(device), thr.to(device), on.to(device), quota.to(device), og.to(device)).cpu()
+        if not torch.equal(got, want):
+            bad = (got != want).any(dim=-1)[0].nonzero().flatten().tolist()
+            raise RuntimeError(f"qsa prefill group-bias kernel self-test failed (rows {R}, groups {NL}): rows "
+                               f"{bad[:16]} differ ({int((got != want).sum())} entries)")
+    if PREFILL_SELECT == "fused":  # the fused front (select_fused) replaces this kernel's served input path
+        front_self_test(device, NL, compile_fn=compile_fn)
+
+
+def _ag_tp_repeat(x):
+    """Self-test stand-in of the TP group's all-gather: the rank's tensor 8 times (same shapes as the collective)."""
+    return torch.cat([x] * (2 * KV_SHARDS), 0)
+
+
+def front_test_scores(T: int, NL: int, salt):
+    """[1, T, NL] fp32 synthetic indexer scores, built in-graph from salt [1] fp32 (`_pool_rows`' integer hashes,
+    values in (-0.75, 0.75)) with crafted rows, by row r % 8: 1 an exact tie at the top on a quarter of the columns
+    (thr inside it, partial quotas); 2 the same on half of them (the local top-512 boundary inside the tie); 3 every
+    value <= 0 with exact zeros on a third of the columns (the tie-eps order picks); 6 one value everywhere (every
+    visible group tied). Blends s (1 - m) + v m with m in {0, 1} keep the tie values exact."""
+    dev = salt.device
+    r = torch.arange(T, dtype=torch.float32, device=dev).view(T, 1)
+    c = torch.arange(NL, dtype=torch.float32, device=dev).view(1, NL)
+    h = (torch.remainder(r * 37.0 + c * 101.0 + salt, 251.0) / 251.0
+         + torch.remainder(r * 53.0 + c * 29.0 + 7.0 * salt, 241.0) / 241.0
+         + torch.remainder(r * 7.0 + c * 13.0 + 11.0 * salt, 239.0) / 239.0 - 1.5) * 0.5
+
+    def ind(x, m, j):  # 1.0 where x % m == j, else 0.0 (exact)
+        return 1.0 - (torch.remainder(x, m) - j).abs().clamp_max(1.0)
+
+    m1 = ind(r, 8.0, 1.0) * ind(c, 4.0, 1.0)
+    m2 = ind(r, 8.0, 2.0) * ind(c, 2.0, 0.0)
+    m3 = ind(r, 8.0, 3.0)
+    m6 = ind(r, 8.0, 6.0)
+    s = h * (1.0 - m1) + m1
+    s = s * (1.0 - m2) + m2
+    s = s * (1.0 - m3) + ((-h.abs() - 2.0 ** -8) * (1.0 - ind(c, 3.0, 0.0))) * m3
+    s = s * (1.0 - m6) + 0.25 * m6
+    return s[None]
+
+
+def front_test_positions(T: int, NL: int) -> torch.Tensor:
+    """[T] int64 positions for `front_self_test` (any order: every row is independent): mostly large and varied, plus
+    position 0, 511 / 512 / 513 visible groups (thr = _NEG / the last visible / above it), a few thousand visible
+    groups, and open groups on every shard."""
+    C = NL * Q.RATIO * KV_SHARDS
+    pos = torch.tensor([C - 1 - (r * 997) % (C // 2) for r in range(T)], dtype=torch.int64)
+    special = [0, 4 * 511 + 3, 4 * 512, 4 * 513 + 1, 4 * 700 + 2, 4 * (8 * (4 * 50 + 1) + 3), 4 * 3000 + 1,
+               4 * 2049, 4 * 512 + 3, 4 * 1024 + 1]
+    for i, p in enumerate(special):
+        for j in (i, T // 2 + i):  # in both heads' row halves
+            pos[j] = min(p, C - 1)
+    return pos
+
+
+def front_test_qk(T: int, NL: int, salt):
+    """In-graph indexer queries [T, 4, 128] bf16 and compressed keys [1, NL, 128] bf16 from salt [1] fp32: integer
+    hashes / 64 in [-1, 1) (exact in bf16), so every q . k is an integer / 4096 below 2^19 / 4096: exact in fp32 in
+    any summation order, while a bf16-rounded dot (8 bits) is not. `front_self_test`'s whole-front check."""
+    dev = salt.device
+
+    def grid(n, a, b, c):
+        i = torch.arange(n, dtype=torch.float32, device=dev).view(n, 1)
+        d = torch.arange(Q.IDX_DIM, dtype=torch.float32, device=dev).view(1, Q.IDX_DIM)
+        v = (torch.remainder(i * a + d * b + salt, 61.0) + torch.remainder(i * c + d * 29.0 + 7.0 * salt, 67.0)
+             - 64.0) / 64.0
+        return v.to(torch.bfloat16)
+
+    q = grid(T * Q.IDX_HEADS, 37.0, 101.0, 53.0).view(T, Q.IDX_HEADS, Q.IDX_DIM)
+    k = grid(NL, 13.0, 7.0, 31.0).view(1, NL, Q.IDX_DIM)
+    return q, k
+
+
+FRONT_WHOLE_ROWS = 512  # the whole-front check's prefill rows (j123 / j127: the fused front differed at T = 512)
+
+
+def _front_whole(T: int, NL: int, fused: bool):
+    """A region body (pos [T], shard [1], tp_rank [1], salt [1]) -> the front's group bias [1, T, NL] bf16 from
+    `front_test_qk`'s queries and keys, through either path of `prefill_front` past the projections, the all-gathers
+    emulated by concatenation: fused (K_S scores + `select_fused`; also returns the queries, keys and scores) or the
+    control (torch fp32 scores, the barrier, select_split / select_count with the NKI top-k and `group_bias_nki`)."""
+    def run(pos_d, shard_d, tp_d, salt_d):
+        q, k = front_test_qk(T, NL, salt_d)
+        pos = pos_d.view(1, T)
+        if fused:
+            sc = front_scores_nki(q, k)
+            return q, k, sc, select_fused(sc, pos, shard_d, tp_d, _ag_repeat, _ag_tp_repeat)
+        sc = G.fusion_barrier(Q.indexer_scores(q[None], k))
+        mask_fn = selection_output("nki", pos, shard_d)
+        if (T, NL * Q.RATIO * KV_SHARDS) in SPLIT_OFF:
+            return select_count(sc, pos, shard_d, Q._topk_nki_vi, _ag_repeat, mask_fn)
+        return select_split(sc, pos, shard_d, tp_d, Q._topk_nki_vi, _ag_repeat, _ag_tp_repeat, mask_fn)
+    return run
+
+
+def front_self_test(device, NL: int, rows=FRONT_TEST_ROWS, shard: int = 1, tp_rank: int = 5, compile_fn=None,
+                    log=print) -> dict:
+    """Device startup check of the fused prefill front (`select_fused`'s three kernels and their glue) at each row
+    count of `rows` and NL local groups, as TP rank tp_rank (KV head tp_rank // 4: rows R_h at a runtime offset) and
+    shard `shard` (its quarter of R_h at a runtime offset). One compiled region per shape builds the scores in-graph
+    (`front_test_scores`, from a [1] salt: the region's inputs are small; a compiled region keeps its inputs alive)
+    and runs `_fused_parts` with the two all-gathers emulated by concatenation (`_ag_repeat`, `_ag_tp_repeat`); the
+    scores come back with the results and every reference runs on the host, bit for bit:
+      cand:  K_A's (value, gid) = the stable local top-512 (`_topk_stable_vi32`) of the masked rows R_h, values at
+             their gids;
+      stats: K_B's quarter rows = `count_threshold` (thr, on; G* where on) + the quota of the 4 (emulated) shards;
+      bias:  K_C's output = `group_bias(_mask_from(masked, thr, on, quota), og)` with the emulated exchange's stats.
+    Then the whole front past the projections at FRONT_WHOLE_ROWS rows (`_front_whole`: two regions, as the fused and
+    the control front compile apart): K_S's scores = the host's fp32 `indexer_scores` bit for bit (exact dots), and
+    on this rank's quarter of R_h (the rows both emulations get right) the fused bias = the control's bias = the
+    host's stable selection, bit for bit.
+    Raises RuntimeError with both sides on a mismatch; returns the statistics."""
+    cf = compile_fn or (lambda f: f)
+    s, tp = shard, tp_rank
+    h = tp // KV_SHARDS
+    stats = {}
+    for T in rows:
+        if not fused_ok(T, NL):
+            continue
+        Th, RQ = T // 2, T // 8
+        pos = front_test_positions(T, NL)
+        shard_t = torch.tensor([s], dtype=torch.int64)
+
+        def run(pos_d, shard_d, tp_d, salt_d, T=T):
+            scores = front_test_scores(T, NL, salt_d)
+            cand, stq, _, gb = _fused_parts(scores, pos_d.view(1, T), shard_d, tp_d, _ag_repeat, _ag_tp_repeat)
+            return scores, cand, stq, gb
+
+        outs = cf(run)(pos.to(device), shard_t.to(device), torch.tensor([tp], dtype=torch.int64).to(device),
+                       torch.tensor([float(T + NL % 97)], dtype=torch.float32).to(device))
+        sc, cand, stq, gb = (t.cpu() for t in outs)
+        del outs
+
+        def fail(what, got, want):
+            raise RuntimeError(f"qsa fused prefill front self-test failed ({what}; rows {T}, groups {NL}, tp rank "
+                               f"{tp}, shard {s}):\n  kernel:    {got}\n  reference: {want}")
+
+        masked = _masked_values(sc, pos.view(1, T), shard_t)
+        lv, lgid = _local_candidates(masked[:, h * Th:(h + 1) * Th], shard_t, _topk_stable_vi32)
+        # ---- K_A: the stable local top-512 set and its values, bit for bit
+        gk, ok_ = torch.sort(cand[1], dim=-1)
+        gw, ow = torch.sort(lgid[0], dim=-1)
+        vk, vw = torch.gather(cand[0], -1, ok_), torch.gather(lv[0], -1, ow)
+        bad = ((gk != gw) | (vk.view(torch.int32) != vw.view(torch.int32))).any(-1).nonzero().flatten().tolist()
+        if bad:
+            r = bad[0]
+            fail(f"K_A candidates, R_h row {r} ({len(bad)} rows differ)", (gk[r, :8].tolist(), vk[r, :8].tolist()),
+                 (gw[r, :8].tolist(), vw[r, :8].tolist()))
+        # ---- K_B: threshold, on, G*, quotas of this rank's quarter of R_h
+        cv, cg = _gather_candidates(lv, lgid, _ag_repeat)
+        thr, on, g_star = count_threshold(cv, cg, _gid_bits(NL))
+        quota = Q._count((lv == thr) & on & (lgid <= g_star))
+        qr = slice(s * RQ, (s + 1) * RQ)
+        want = torch.cat([thr[0, qr], on[0, qr].float(), g_star[0, qr]] + [quota[0, qr]] * KV_SHARDS, dim=-1)
+        onq = on[0, qr, 0]
+        diff = ((stq[:, 0].view(torch.int32) != want[:, 0].view(torch.int32)) | (stq[:, 1] != want[:, 1])
+                | (onq & (stq[:, 2] != want[:, 2])) | (stq[:, 3:7] != want[:, 3:7]).any(-1))
+        if bool(diff.any()):
+            r = int(diff.nonzero()[0])
+            fail(f"K_B stats, quarter row {r} ({int(diff.sum())} rows differ)", stq[r, :7].tolist(),
+                 want[r].tolist())
+        # ---- K_C: the group bias with the emulated exchange (every T / 8 row block gets this rank's quarter)
+        full = torch.cat([thr[0, qr], on[0, qr].float(), quota[0, qr]], dim=-1).repeat(2 * KV_SHARDS, 1)[None]
+        og = open_group_local(pos.view(1, T), shard_t)
+        gw_ = group_bias(_mask_from(masked, full[..., 0:1], full[..., 1:2] > 0.5, full[..., 2:3]), og)
+        if not torch.equal(gb, gw_):
+            rr = (gb != gw_).any(-1)[0].nonzero().flatten().tolist()
+            r = rr[0]
+            cols = (gb[0, r] != gw_[0, r]).nonzero().flatten().tolist()
+            fail(f"K_C bias, rows {rr[:16]} ({int((gb != gw_).sum())} entries)",
+                 (cols[:8], gb[0, r, cols[:8]].tolist()), gw_[0, r, cols[:8]].tolist())
+        sel = (gw_ == 0).sum(-1)[0]
+        stats[f"T{T}"] = dict(on_rows=int(on.sum()), tied_quota_rows=int(((quota > 0) & on).sum()),
+                              sel_min=int(sel.min()), sel_max=int(sel.max()))
+    T = FRONT_WHOLE_ROWS
+    if fused_ok(T, NL):
+        stats[f"whole{T}"] = _front_whole_check(device, NL, T, s, tp, cf)
+    log(f"qsa fused prefill front self-test passed (groups {NL}; fixed test offsets tp rank {tp}, shard {s}, not "
+        f"this rank's): {stats}")
+    return stats
+
+
+def _front_whole_check(device, NL: int, T: int, s: int, tp: int, cf) -> dict:
+    """`front_self_test`'s whole-front check (see there) -> statistics; RuntimeError on a mismatch."""
+    h = tp // KV_SHARDS
+    pos = front_test_positions(T, NL)
+    shard_t = torch.tensor([s], dtype=torch.int64)
+    args = (pos.to(device), shard_t.to(device), torch.tensor([tp], dtype=torch.int64).to(device),
+            torch.tensor([float(T + NL % 89)], dtype=torch.float32).to(device))
+    outs = cf(_front_whole(T, NL, True))(*args)
+    q, k, sc, gf = (t.cpu() for t in outs)
+    del outs
+    gc = cf(_front_whole(T, NL, False))(*args).cpu()
+    host = Q.indexer_scores(q[None], k)
+
+    def fail(what, got, want):
+        raise RuntimeError(f"qsa fused prefill front self-test failed (whole front, {what}; rows {T}, groups {NL}, "
+                           f"tp rank {tp}, shard {s}):\n  kernel:    {got}\n  reference: {want}")
+
+    bad = sc.view(torch.int32) != host.view(torch.int32)
+    if bool(bad.any()):
+        _, r, c = (int(i) for i in bad.nonzero()[0])
+        fail(f"K_S scores, {int(bad.sum())} entries differ (row {r}, group {c})", sc[0, r, c].item(),
+             host[0, r, c].item())
+    og = open_group_local(pos.view(1, T), shard_t)
+    gh = group_bias(select_count(host, pos.view(1, T), shard_t, _topk_stable_vi32, _ag_repeat), og)
+    r0 = h * (T // 2) + s * (T // 8)
+    qr = slice(r0, r0 + T // 8)
+    for name, g in (("fused", gf), ("control", gc)):
+        d = (g[0, qr] != gh[0, qr]).any(-1)
+        if bool(d.any()):
+            r = int(d.nonzero()[0])
+            cols = (g[0, r0 + r] != gh[0, r0 + r]).nonzero().flatten().tolist()
+            fail(f"{name} front bias vs the host's selection, {int(d.sum())} of {T // 8} quarter rows differ "
+                 f"(row {r0 + r}, groups {cols[:8]})", g[0, r0 + r, cols[:8]].tolist(),
+                 gh[0, r0 + r, cols[:8]].tolist())
+    sel = (gh[0, qr] == 0).sum(-1)
+    return dict(rows=T // 8, sel_min=int(sel.min()), sel_max=int(sel.max()))
+
+
+def select_count(scores, positions, shard, topk_fn, ag, mask_fn=None):
+    """Prefill selection as a group mask [B, Tq, NL] bool over the rank's local groups (sparse regime). Selected:
+    masked > thr, or masked == thr for the shard's quota q_s = #(its tied candidates with gid <= G*) of tied groups,
+    lowest gid first. Every tied group is a candidate unless one shard holds >= 512 groups >= thr (its local top-512
+    boundary inside the tie, where the NKI tie order is unspecified); otherwise this is the reference's stable sort.
+    mask_fn: the output form of the mask formula (default `_mask_from`: the bool mask; prefill_front on device: the
+    masked kernel's group bias from `group_bias_nki`)."""
+    masked = _masked_values(scores, positions, shard)
+    lv, lgid = _local_candidates(masked, shard, topk_fn)
+    cv, cg = _gather_candidates(lv, lgid, ag)
+    thr, on, g_star = count_threshold(cv, cg, _gid_bits(scores.shape[-1]))
+    quota = Q._count((lv == thr) & on & (lgid <= g_star))                # q_s (0 when not on)
+    return (mask_fn or _mask_from)(masked, thr, on, quota)
+
+
+def select_split(scores, positions, shard, tp_rank, topk_fn, ag, ag_tp, mask_fn=None):
+    """`select_count`'s mask, with the selection work split over the TP group's two KV heads. TP ranks (h, s) and
+    (1 - h, s) hold the same compressed keys (shard s of both KV heads) and the replicated indexer, so `select_count`
+    would run the identical local top-512, all-gather, threshold and quota on both heads. Here head h runs them on
+    the rows R_h = [h T/2, (h + 1) T/2) only and the per-row (thr, on, quota_s) are exchanged over the TP group (one
+    all-gather of [T/2, 3] fp32 per rank); the mask formula on all T rows is unchanged. tp_rank [1]: graph input
+    (KV head h = tp_rank // 4); ag_tp: the TP group's 8-rank all-gather (rank order 4 h' + s')."""
+    B, Tq, NL = scores.shape
+    assert Tq % 2 == 0, Tq
+    masked = _masked_values(scores, positions, shard)
+    th = Tq // 2
+    head = tp_rank.view(1, 1, 1).long() // KV_SHARDS                     # the rank's KV head (runtime)
+    mh = torch.where(head == 0, masked[:, :th], masked[:, th:])        # rows R_h: an exact select, no gather
+    lv, lgid = _local_candidates(mh, shard, topk_fn)
+    cv, cg = _gather_candidates(lv, lgid, ag)
+    thr, on, g_star = count_threshold(cv, cg, _gid_bits(NL))
+    quota = Q._count((lv == thr) & on & (lgid <= g_star))                # q_s on R_h (0 when not on)
+    stats = torch.cat([thr, on.to(torch.float32), quota], dim=-1)       # [B, T/2, 3] fp32: copied bits only
+    allx = ag_tp(stats.reshape(B * th, 3)).view(2, KV_SHARDS, B, th, 3)  # [h', s', ...] = TP rank 4 h' + s'
+    sv = shard.view(1, 1, 1, 1).long()
+    own = allx[:, 0]
+    for s_ in range(1, KV_SHARDS):                                       # ranks (h', s) for this shard s
+        own = torch.where(sv == s_, allx[:, s_], own)
+    full = torch.cat([own[0], own[1]], dim=1)                            # [B, Tq, 3]: rows R_0, then R_1
+    return (mask_fn or _mask_from)(masked, full[..., 0:1], full[..., 1:2] > 0.5, full[..., 2:3])
+
+
+# ----------------------------------------------------------------------------- fused prefill front (plan 20)
+def _make_front_kernels():
+    """{"local": K_A, "count": K_B, "bias": K_C} wrap_nki(nki.jit(kernel)) of `qsa_sharded_front_nki`; {} on a
+    CPU-only host."""
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import qsa_sharded_front_nki as FK
+    except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
+        return {}
+    return {"local": wrap_nki(nki.jit(FK.qsa_front_local512)), "count": wrap_nki(nki.jit(FK.qsa_front_count)),
+            "bias": wrap_nki(nki.jit(FK.qsa_front_bias)), "scores": wrap_nki(nki.jit(FK.qsa_front_scores))}
+
+
+_JIT_FRONT = _make_front_kernels()  # built at import time: defining an nki.jit kernel while dynamo traces fails
+FRONT_PROGRAMS = 2                   # the LNC2 grid the front kernels launch on (rows split over the programs)
+
+
+def _front_kernel(name):
+    kern = _JIT_FRONT.get(name)
+    if kern is None:
+        raise RuntimeError(f"the fused QSA prefill front kernel {name!r} needs nki / libtorch_neuronx_lite (CPU-only "
+                           f"host?)")
+    return kern[FRONT_PROGRAMS]
+
+
+def fused_ok(T: int, NL: int) -> bool:
+    """Shapes the fused front kernels take: T rows (K_A: T / 4 rows per program, <= 128 or a multiple of 128; K_S: T /
+    2 the same; K_B: T / 16 rows per program <= 128) and NL local groups (NL / 16 a power of 2, >= 512). Every sparse
+    prefill shape of the served profiles (T in 128 / 512 / 1024 / 2048, NL = C / 16 in 1,024 .. 16,384)."""
+    q, h = T // 4, T // 2
+    n = NL // 16
+    return (T % 32 == 0 and (q <= 128 or q % 128 == 0) and (h <= 128 or h % 128 == 0) and T // 16 <= 128
+            and NL % 16 == 0 and n & (n - 1) == 0 and NL >= K_SEL)
+
+
+def front_aux(positions, shard, NL: int):
+    """positions [B, Tq], shard [1] -> (nvl [B * Tq, 1] fp32: the row's visible local groups (local group lg is
+    visible iff lg < nvl: gid(lg) < (p + 1) // 4 is a prefix in local order), 8 s [B * Tq, 1] fp32). Exact."""
+    V = (positions.long() + 1) // Q.RATIO                                 # visible global groups
+    s = shard.view(1, 1).long()
+    nvl = (V // (GPB * KV_SHARDS)) * GPB + (V % (GPB * KV_SHARDS) - s * GPB).clamp(0, GPB)
+    nvl = nvl.clamp_max(NL).to(torch.float32).reshape(-1, 1)
+    return nvl, (s * GPB).to(torch.float32).expand(nvl.shape[0], 1)
+
+
+def front_scores_nki(q_idx, ctx):
+    """K_S: q_idx [T, 4, 128] bf16, ctx [1, NL, 128] bf16 -> scores [1, T, NL] fp32 = `qsa.indexer_scores(q_idx[None],
+    ctx)` with fp32 dots by construction (TensorE into fp32 PSUM; no compiler choice of the matmul's precision)."""
+    T, Hi, Dk = q_idx.shape
+    NL = ctx.shape[-2]
+    out = _front_kernel("scores")(q_idx.reshape(T, Hi * Dk).contiguous(), ctx.reshape(NL, Dk).contiguous())
+    return out.view(1, T, NL)
+
+
+def local_topk512_nki(scores, nvl, s8, tp_rank):
+    """K_A: scores [B, Tq, NL] fp32 (the rank's indexer scores) -> cand [2, Tq / 2, 512] fp32, the exact local
+    top-512 (values, gids; ties to the lowest gids) of the masked values of rows R_h, h = tp_rank // 4."""
+    B, Tq, NL = scores.shape
+    aux = torch.cat([nvl, s8, torch.zeros_like(nvl), torch.zeros_like(nvl)], dim=-1)  # [T, 4]
+    rowoff = ((tp_rank.view(1, 1).long() // KV_SHARDS) * (B * Tq // 2)).to(torch.int32)
+    return _front_kernel("local")(scores.reshape(B * Tq, NL).contiguous(), aux.contiguous(), rowoff)
+
+
+def count_stats_nki(cand_all, shard):
+    """K_B: cand_all [4 T, 512] (the "kv" all-gather of the 4 ranks' cand) -> stats [T / 8, 8] fp32 of this rank's
+    quarter of R_h: (thr, on, G*, quota_0 .. quota_3, 0)."""
+    T = cand_all.shape[0] // KV_SHARDS
+    qoff = (shard.view(1, 1).long() * (T // 8)).to(torch.int32)
+    return _front_kernel("count")(cand_all.contiguous(), qoff)
+
+
+def group_bias_scores_nki(scores, st):
+    """K_C: scores [B, Tq, NL] fp32, st [B * Tq, 8] (thr, on, quota, og, nvl, 8 s, 0, 0) -> the masked kernel's group
+    bias [B, Tq, NL] bf16 (`group_bias_nki`'s output, bit for bit)."""
+    B, Tq, NL = scores.shape
+    out = _front_kernel("bias")(scores.reshape(B * Tq, NL).contiguous(), st.contiguous())
+    return out.view(B, Tq, NL)
+
+
+def _fused_parts(scores, positions, shard, tp_rank, ag, ag_tp):
+    """select_fused's pieces -> (cand [2, T/2, 512], this rank's stats [T/8, 8], st [T, 8], gb [1, T, NL] bf16)."""
+    B, Tq, NL = scores.shape
+    T = B * Tq
+    nvl, s8 = front_aux(positions, shard, NL)
+    cand = local_topk512_nki(scores, nvl, s8, tp_rank)
+    stats_q = count_stats_nki(ag(cand).reshape(KV_SHARDS * T, K_SEL), shard)
+    stats = ag_tp(stats_q).reshape(T, 8)                                 # TP rank 4 h' + s' = chunk rows in order
+    sv = shard.view(1, 1).long()
+    quota = stats[:, 3:4]
+    for s_ in range(1, KV_SHARDS):                                       # this shard's quota column
+        quota = torch.where(sv == s_, stats[:, 3 + s_:4 + s_], quota)
+    og = open_group_local(positions, shard).reshape(T, 1)
+    st = torch.cat([stats[:, 0:2], quota, og, nvl, s8, torch.zeros_like(nvl), torch.zeros_like(nvl)], dim=-1)
+    return cand, stats_q, st, group_bias_scores_nki(scores, st)
+
+
+def select_fused(scores, positions, shard, tp_rank, ag, ag_tp):
+    """`select_split` + `group_bias_nki` (the served select "nki" output: the masked kernel's group bias [B, Tq, NL]
+    bf16, the open group included) as three NKI launches around the same two collectives (qsa.md "Fused prefill front
+    selection"): K_A the exact local top-512 of rows R_h from the scores (masked values in the kernel); the "kv"
+    all-gather of (value, gid); K_B the counting threshold and the 4 shards' quotas of this rank's quarter of R_h only
+    (the 4 ranks of a KV head counted all of R_h identically before); the TP all-gather of [T / 8, 8] stats (rank
+    order = row order); K_C the group bias from the scores. Bit-identical to select_split's bias with a stable local
+    top-k (every case, a shard with >= 512 groups >= thr included: its stable candidates hold every needed tie), so
+    to the served path wherever its NKI top-k's tie order does not matter. Needs `fused_ok`."""
+    return _fused_parts(scores, positions, shard, tp_rank, ag, ag_tp)[3]
+
+
+def _open_group_tail(pos, shard):
+    """-> open group local id [B, Tq] (global id (p + 1) // 4 on its owner) and its causal tail flags [B, Tq, 4]
+    (owner only)."""
+    og = (pos + 1) // Q.RATIO
+    og_local, og_owner = gid_to_local(og)
+    tail_n = (pos + 1) % Q.RATIO
+    tail_valid = (torch.arange(Q.RATIO, device=pos.device)[None, None, :] < tail_n[..., None]) & (
+        og_owner == shard.view(1, 1).long())[..., None]
+    return og_local, tail_valid
+
+
+def select_count3(scores, positions, shard, gid, topk_fn, ag, count_fn):
+    """Decode selection in ops/qsa's format: scores [B, Tq, NL] fp32 (sparse regime), gid: the rank's fp32 gid table
+    slice [NL] -> groups [B, Tq, 513] int32 (LOCAL ids: 512 candidate slots + the open group), valid [B, Tq, 2052]."""
+    B, Tq, NL = scores.shape
+    pos = positions.long()
+    visible = (pos + 1) // Q.RATIO
+    vis = gid[None, None, :] < visible.to(torch.float32)[..., None]     # exact: integers < 2^24 in fp32
+    masked = torch.where(vis, scores - gid[None, None, :] * Q._TIE_EPS, torch.full_like(scores, Q._NEG))
+    lv, li = topk_fn(masked, K_SEL)
+    li = li.long()
+    lgid = ((li // GPB) * (GPB * KV_SHARDS) + shard.view(1, 1, 1).long() * GPB + li % GPB).float()
+    cv, cg = _gather_candidates(lv, lgid, ag)
+    thr, on, g_star = count_fn(cv, cg, _gid_bits(NL))
+    gvalid = (lv > thr) | ((lv == thr) & on & (lgid <= g_star))
+    og_local, tail_valid = _open_group_tail(pos, shard)
+    sel = torch.where(gvalid, li, torch.zeros_like(li))
+    groups = torch.cat([sel, og_local[..., None]], dim=-1).to(torch.int32)
+    valid = torch.cat([gvalid[..., None].expand(B, Tq, K_SEL, Q.RATIO).reshape(B, Tq, -1), tail_valid], dim=-1)
+    return groups, valid
+
+
+def _mask4(scores, positions, gid):
+    """select_count4's masked values: scores [B, Tq, NL] fp32, gid the rank's fp32 gid table slice [NL] -> score - gid *
+    _TIE_EPS for the visible groups (gid < (p + 1) // 4), else _NEG, on a 128-row view of the [B, C / 16] mask."""
+    B, Tq, NL = scores.shape
+    og = torch.bitwise_right_shift(positions.to(torch.int32) + 1, 2)    # (p + 1) // 4: open group = #visible groups
+    sc, g = scores.view(B * Tq, 128, NL // 128), gid.view(128, NL // 128)
+    return (sc - g * Q._TIE_EPS).masked_fill(g >= og.to(torch.float32).view(B * Tq, 1, 1), Q._NEG).view(B, Tq, NL)
+
+
+def select_masked4(masked, positions, shard, topk_fn, ag, count_fn):
+    """select_count4's (groups, valid) from the masked values (`_mask4`, or the NKI scores kernel's output) with int32
+    index math (topk_fn: an int32-index top-k): gid[li] = li + 3 (li & -8) + 8 s, the open group by shifts and masks,
+    valid as one compare of the slot index against a per-group limit. Exact integers: local indices < 2^14, gids <
+    2^17, positions < 2^18."""
+    B, Tq, NL = masked.shape
+    p1 = positions.to(torch.int32) + 1                                   # p + 1 < 2^18: exact int32
+    og = torch.bitwise_right_shift(p1, 2)                                # (p + 1) // 4: open group = #visible groups
+    lv, li = topk_fn(masked, K_SEL)                                      # local exact top-512, int32 indices
+    s32 = shard.to(torch.int32)
+    lgid = (li + 3 * torch.bitwise_and(li, -GPB) + s32.view(1, 1, 1) * GPB).to(torch.float32)  # = gid[li], exact
+    cv, cg = _gather_candidates(lv, lgid, ag)
+    thr, on, g_star = count_fn(cv, cg, _gid_bits(NL))
+    gvalid = (lv > thr) | ((lv == thr) & on & (lgid <= g_star))
+    og_local = torch.bitwise_and(torch.bitwise_right_shift(og, 2), -GPB) + torch.bitwise_and(og, GPB - 1)
+    own = torch.bitwise_and(torch.bitwise_right_shift(og, 3), KV_SHARDS - 1) == s32.view(1, 1)  # og's owner shard
+    tail = torch.where(own, torch.bitwise_and(p1, Q.RATIO - 1), 0)      # (p + 1) % 4 own tail tokens, else 0
+    groups = torch.cat([torch.where(gvalid, li, 0), og_local[..., None]], dim=-1)
+    lim = torch.cat([gvalid.to(torch.int32) * Q.RATIO, tail[..., None]], dim=-1)  # valid slots per group
+    slot = torch.arange(Q.RATIO, device=masked.device, dtype=torch.int32)
+    valid = (slot < lim[..., None]).reshape(B, Tq, (K_SEL + 1) * Q.RATIO)
+    return groups, valid
+
+
+def select_count4(scores, positions, shard, gid, topk_fn, ag, count_fn):
+    """`select_count3`'s (groups, valid), bit for bit, with int32 index math: `select_masked4` over `_mask4`. Served at
+    decode B = 4 / 8 (faster there; B = 1 is not) and for every B with select "radix"."""
+    return select_masked4(_mask4(scores, positions, gid), positions, shard, topk_fn, ag, count_fn)
+
+
+def _topk_nki_vi32(x, k):
+    """`Q._topk_nki_vi` with int32 indices (decode): vllm_neuron.functional.topk.topk's single-device path (the same
+    method choice, config builder and wrap_nki(kernel)[programs] call) except that the kernel's uint32 indices
+    (< 2^14) convert to int32 instead of int64; a shape no NKI method takes falls back to torch.topk as topk() does."""
+    import nki.language as nl
+    from libtorch_neuronx_lite.nki.nki_dtype import torch_to_nki_dtype
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    from vllm_neuron.functional import topk as VT
+
+    shp = x.shape
+    x2 = x.reshape(-1, shp[-1])
+    method = VT._select_topk_method(x2, k, 1)
+    if method is None:
+        val, idx = VT._topk_torch(x2, k, 1)
+    else:
+        build, label = VT._TOPK_CONFIG_BUILDERS[method]
+        VT._log_topk_choice(label, x2.shape[0], x2.shape[1], k)
+        cfg = build(x2.shape[0], x2.shape[1], k, getattr(nl, torch_to_nki_dtype(x2.dtype)))
+        val, idx = wrap_nki(VT._TOPK_KERNELS[method])[VT._get_topk_num_programs()](x2, cfg)
+    return val.reshape(*shp[:-1], k), idx.reshape(*shp[:-1], k).to(torch.int32)
+
+
+def _topk_torch_vi32(x, k):
+    val, idx = Q._topk_torch_vi(x, k)
+    return val, idx.to(torch.int32)
+
+
+def _topk_radix_vi32(x, k):
+    """Exact local top-k as a SET with int32 ids (ties -> lower ids: the reference's stable order) and its values:
+    the radix select kernel's values entry `qsa_decode_select_nki.qsa_topk512v` (values gathered in the kernel,
+    bit-exact). Its envelope (`Q._radix_ok`: <= 64 rows, NL / 16 a power of 2, the kernel importable) is required: no
+    fallback."""
+    if not (Q._radix_ok(x, k) and "topkv" in _DECODE_NKI):
+        raise RuntimeError(f"select 'radix' needs the radix kernel's envelope (<= {Q.RADIX_MAX_ROWS} rows, NL / 16 a "
+                           f"power of 2, nki importable): x {tuple(x.shape)}, k {k}")
+    shp = x.shape
+    lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
+    idx, val = _DECODE_NKI["topkv"][lnc](x.reshape(-1, shp[-1]).float().contiguous())
+    return val.reshape(*shp[:-1], k), idx.reshape(*shp[:-1], k)
+
+
+def decode_selection(B: int, select_impl: str):
+    """(selection, top-k, counting form) of a sparse decode front with B rows per group (static). select_impl "radix":
+    select_count4 with the radix select kernel and the NKI counting threshold (B = 1: count_threshold_r16)."""
+    if select_impl == "radix":
+        return select_count4, _topk_radix_vi32, (count_threshold_nki if B > 1 else count_threshold_r16)
+    nki = select_impl == "nki"
+    if B in DECODE_TAIL4:
+        sel, topk = select_count4, (_topk_nki_vi32 if nki else _topk_torch_vi32)
+    else:
+        sel, topk = select_count3, (Q._topk_nki_vi if nki else Q._topk_torch_vi)
+    if B in DECODE_R16:
+        count = count_threshold_r16
+    else:
+        count = count_threshold_nki if nki and B in DECODE_NKI else count_threshold
+    return sel, topk, count
+
+
+# ----------------------------------------------------------------------------- attention partials + merge
+def _partial(q12, K, V, mask):
+    """q12 [n, H, D]; K, V [n | 1, S, D] (one KV head); mask [n, S] -> m, l [n, H], o [n, H, D] (fp32).
+    Logits and accumulation fp32; p rounded to bf16 before P.V as the unsharded kernels do."""
+    D = q12.shape[-1]
+    logits = torch.matmul(q12.float(), K.float().transpose(-1, -2)) * (1.0 / math.sqrt(D))  # [n, H, S]
+    logits = logits.masked_fill(~mask[:, None, :], Q._NEG)
+    m = logits.amax(dim=-1)
+    p = torch.exp(logits - m[..., None]) * mask[:, None, :].to(torch.float32)
+    l = p.sum(dim=-1)
+    o = torch.matmul(p.to(torch.bfloat16).float(), V.float())
+    return m, l, o
+
+
+def _merge(m, l, o, ag, rs):
+    """Per-rank fp32 partials of the KV head's 12 heads -> this rank's 3 heads [N, 3, D] (fp32), LSE merge."""
+    N, H, D = o.shape
+    hl = H // KV_SHARDS
+    M = ag(m).view(KV_SHARDS, N, H).amax(dim=0)
+    sc = torch.exp(m - M)                                                # 0 where the shard had nothing
+    E = D + 8                                                            # [o | l | 0 x 7]: 32-byte rows
+    pack = torch.cat([o * sc[..., None], (l * sc)[..., None], torch.zeros_like(o[..., :7])], dim=-1)
+    pack = pack.view(N, KV_SHARDS, hl, E).permute(1, 0, 2, 3).contiguous().view(KV_SHARDS * N, hl, E)
+    r = rs(pack)                                                         # [N, 3, E]: own heads, summed
+    return r[..., :D] / r[..., D:D + 1].clamp_min(1e-30)
+
+
+def _gather_q(q, ag):
+    """q [N, 3, D] (rank's Q heads) -> [N, 12, D]: the KV head's Q heads in rank order (head 3s + j)."""
+    N, hl, D = q.shape
+    return ag(q.contiguous()).view(KV_SHARDS, N, hl, D).permute(1, 0, 2, 3).reshape(N, KV_SHARDS * hl, D)
+
+
+def _cat(xs):
+    return xs[0] if len(xs) == 1 else torch.cat(xs, 0)
+
+
+def attention(q, cache, lbt, positions, groups, valid, shard, ag, rs):
+    """Dense prefill / decode back. q [B, Tq, 3, D] (rank's Q heads) -> [B, Tq, 3, D] (bf16) for the rank's heads:
+    causal over own tokens (dense regime) or over the gathered selected slots (`select_count3/4`)."""
+    B, Tq, hl, D = q.shape
+    N = B * Tq
+    q12 = _gather_q(q.reshape(N, hl, D), ag).view(B, Tq, KV_SHARDS * hl, D)
+    C = lbt.shape[-1] * TOK_PER_SB
+    pos = positions.long()
+    ms, ls, os_ = [], [], []
+    if dense(C):
+        S = C // KV_SHARDS
+        K = Q.gather_context(cache["k"], lbt)[:, :, 0]                   # [B, S, D] own tokens, local order
+        V = Q.gather_context(cache["v"], lbt)[:, :, 0]
+        gpos = local_positions(S, shard, lbt.device)
+        mask = gpos[None, None, :] <= pos[..., None]                     # [B, Tq, S] causal
+        ch = Q._row_chunk(Tq, KV_SHARDS * hl * S * 4 * 3, ROW_BUDGET)
+        for b in range(B):
+            for i in range(0, Tq, ch):
+                j = min(Tq, i + ch)
+                m, l, o = _partial(q12[b, i:j], K[b:b + 1], V[b:b + 1], mask[b, i:j])
+                ms.append(m), ls.append(l), os_.append(o)
+    else:
+        W = groups.shape[-1] * Q.RATIO
+        ch = Q._row_chunk(Tq, W * D * (2 * 2 + 4 * 2) + KV_SHARDS * hl * W * 4 * 3, ROW_BUDGET)
+        if B > 1 and ch < Tq:
+            raise NotImplementedError("row chunks with B > 1")
+        for i in range(0, Tq, ch):
+            j = min(Tq, i + ch)
+            n = B * (j - i)
+            Kg = Q.gather_selected(cache["k"], lbt, groups[:, i:j]).reshape(n, W, D)
+            Vg = Q.gather_selected(cache["v"], lbt, groups[:, i:j]).reshape(n, W, D)
+            m, l, o = _partial(q12[:, i:j].reshape(n, KV_SHARDS * hl, D), Kg, Vg, valid[:, i:j].reshape(n, W))
+            ms.append(m), ls.append(l), os_.append(o)
+    out = _merge(_cat(ms), _cat(ls), _cat(os_), ag, rs)                  # [N, 3, D] fp32
+    return out.view(B, Tq, hl, D).to(q.dtype)
+
+
+# ----------------------------------------------------------------------------- decode kernels (B <= 64 rows)
+def _make_decode_kernels():
+    """{"scores": ..., "attn": ...} wrap_nki(nki.jit(kernel)) of `qsa_sharded_decode_nki`; {} on a CPU-only host."""
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import qsa_sharded_decode_nki as DK
+    except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
+        return {}
+    from .qsa_decode_select_nki import qsa_topk512v
+
+    return {"scores": wrap_nki(nki.jit(DK.qsa_decode_scores)), "attn": wrap_nki(nki.jit(DK.qsa_decode_attn)),
+            "topkv": wrap_nki(nki.jit(qsa_topk512v))}
+
+
+_DECODE_NKI = _make_decode_kernels()  # built at import time: defining an nki.jit kernel while dynamo traces fails
+DECODE_PROGRAMS = 2                    # the LNC2 grid the decode kernels launch on (rows split over the programs)
+SGROUP_NKI = 4                         # qsa_sharded_decode_nki.SGROUP: rows per softmax group of the attention kernel
+
+
+def _decode_kernel(name):
+    kern = _DECODE_NKI.get(name)
+    if kern is None:
+        raise RuntimeError(f"the sharded QSA decode kernel {name!r} needs nki / libtorch_neuronx_lite (CPU-only host?)")
+    return kern
+
+
+def decode_scores_args(q_idx, comp, lbt, positions, gid):
+    """`qsa_decode_scores`'s arguments: q_idx [B, 4, 128] bf16, comp pool [NBLK, 8, 128], local block tables [B, NLB]
+    (clamped into the pool), positions [B] -> (q_idx, comp (as is: the kernel views it [NBLK, 1024]; a reshape in the
+    graph would cost a copy of the pool), lbt int32, gid [8 NLB] fp32, og [128, B] fp32 = (p + 1) // 4 on every
+    partition)."""
+    B = q_idx.shape[0]
+    NL = lbt.shape[-1] * GPB
+    og = torch.bitwise_right_shift(positions.reshape(B).to(torch.int32) + 1, 2).to(torch.float32)
+    return (q_idx.contiguous(), comp, lbt.clamp(0, comp.shape[0] - 1).to(torch.int32),
+            gid[:NL].contiguous(), og.view(1, B).expand(128, B).contiguous())
+
+
+def decode_kernel_rows(n: int) -> int:
+    """Rows one decode-kernel launch runs for n <= DECODE_KERNEL_ROWS rows: an even count whose rows per program are
+    <= 4 or a multiple of 4 (the attention kernel's softmax groups); the extra rows repeat row 0 and are dropped."""
+    bp = -(-n // DECODE_PROGRAMS)
+    return DECODE_PROGRAMS * (bp if bp <= SGROUP_NKI else -(-bp // SGROUP_NKI) * SGROUP_NKI)
+
+
+def _row_launches(B: int):
+    """(start, rows, padded rows) of the decode-kernel launches covering B rows."""
+    return [(r, min(DECODE_KERNEL_ROWS, B - r), decode_kernel_rows(min(DECODE_KERNEL_ROWS, B - r)))
+            for r in range(0, B, DECODE_KERNEL_ROWS)]
+
+
+def _rows(x, r, n, n_pad):
+    """x[r:r + n] padded to n_pad rows with copies of row r (valid ids: no out-of-range gather)."""
+    x = x[r:r + n]
+    return x if n == n_pad else torch.cat([x, x[:1].expand(n_pad - n, *x.shape[1:])], 0)
+
+
+def decode_masked_nki(q_idx, comp, lbt, positions, gid):
+    """The rank's masked indexer values [B, 1, NL] fp32 (`_mask4` of the fp32 scores) from the NKI scores kernel
+    (`qsa_sharded_decode_nki.qsa_decode_scores`, one launch per 64 rows): no gathered context, no fp32 upcast."""
+    B = q_idx.shape[0]
+    pos = positions.reshape(B)
+    out = [_decode_kernel("scores")[DECODE_PROGRAMS](*decode_scores_args(
+        _rows(q_idx, r, n, m), comp, _rows(lbt, r, n, m), _rows(pos, r, n, m), gid))[:n] for r, n, m in _row_launches(B)]
+    return _cat(out).view(B, 1, -1)
+
+
+def decode_attn_args(q12, cache, lbt, groups, valid):
+    """`qsa_decode_attn`'s arguments from the decode selection: (q12 [B, 12, 256], the k / v pools as is (the kernel
+    views them as group rows [NBLK * 8, 1024]), lbt [B, NLB] int32, groups [B, 513] int32, vmask [B, 2052] bf16 (0 / 1
+    of `valid`)). No layout work in the graph: the kernel builds the group rows and their slot-major layout (j70: the
+    torch form of that layout cost 0.75 ms per call)."""
+    B = q12.shape[0]
+    return (q12.contiguous(), cache["k"], cache["v"], lbt.to(torch.int32).contiguous(),
+            groups.reshape(B, K_SEL + 1).to(torch.int32).contiguous(), valid.reshape(B, -1).to(torch.bfloat16))
+
+
+def decode_partials_nki(q12, cache, lbt, groups, valid):
+    """The rank's softmax partials (m, l [B, 12], o [B, 12, 256] fp32: `_partial` over the selected slots) from the
+    NKI attention kernel (`qsa_sharded_decode_nki.qsa_decode_attn`, one launch per 64 rows; the selected groups are
+    gathered in the kernel). q12 [B, 12, 256] bf16; groups [B, 1, 513]; valid [B, 1, 2052]."""
+    B, H, _ = q12.shape
+    ms, ls, os_ = [], [], []
+    for r, n, m in _row_launches(B):
+        a = decode_attn_args(_rows(q12, r, n, m), cache, _rows(lbt, r, n, m), _rows(groups, r, n, m),
+                             _rows(valid, r, n, m))
+        o, st = _decode_kernel("attn")[DECODE_PROGRAMS](*a)
+        ms.append(st[0].view(m, H)[:n]), ls.append(st[1].view(m, H)[:n]), os_.append(o[:n])
+    return _cat(ms), _cat(ls), _cat(os_)
+
+
+def attention_nki(q, cache, lbt, positions, groups, valid, shard, ag, rs):
+    """`attention`'s sparse decode (Tq = 1) with the rank's partials from the NKI attention kernel
+    (`decode_partials_nki`), then the unchanged LSE merge. q [B, 1, 3, D] -> [B, 1, 3, D] (bf16)."""
+    B, Tq, hl, D = q.shape
+    q12 = _gather_q(q.reshape(B, hl, D), ag)                             # [B, 12, D]
+    m, l, o = decode_partials_nki(q12, cache, lbt, groups, valid)
+    out = _merge(m, l, o, ag, rs)                                        # [B, 3, D] fp32
+    return out.view(B, Tq, hl, D).to(q.dtype)
+
+
+def _ag_repeat(x):
+    """Self-test stand-in of the KV head's all-gather: the rank's tensor 4 times (same shapes as the collective)."""
+    return torch.cat([x] * KV_SHARDS, 0)
+
+
+def _topk_stable_vi32(x, k):
+    """CPU reference of the exact local top-k SET: a stable descending sort (ties -> lower ids), int32 ids."""
+    idx = torch.sort(x, dim=-1, descending=True, stable=True).indices[..., :k]
+    return torch.gather(x, -1, idx), idx.to(torch.int32)
+
+
+def scores_tolerance(q_idx, comp, lbt):
+    """[B, 1, NL] bound on |masked - masked'| between two fp32 summation orders of the indexer dots (bf16 products are
+    exact; each fp32 sum of 128 terms is within 2^-21 sum |terms| of any other order): 2^-20 sum_h |q_h| . |k| / sqrt(128)
+    + one ulp of the tie term. CPU."""
+    absdot = Q.indexer_scores(q_idx.abs()[:, None], Q.gather_context(comp.abs(), lbt))
+    return absdot * 2.0 ** -20 + 1e-36
+
+
+def _selected_sets(groups, valid):
+    """Decode selection [B, 1, 513] / [B, 1, 2052] -> per row (sorted selected candidate ids, open group id, its tail
+    flags): the order-free content of the selection."""
+    g, v = groups[:, 0].long(), valid[:, 0]
+    out = []
+    for r in range(g.shape[0]):
+        sel = g[r, :K_SEL][v[r, :K_SEL * Q.RATIO:Q.RATIO]]
+        out.append((sorted(sel.tolist()), int(g[r, K_SEL]), v[r, K_SEL * Q.RATIO:].tolist()))
+    return out
+
+
+FILL_ROWS = 8192  # pool rows per launch of the self-test's in-graph fill (bounds the fill region's temporaries)
+FILL_WAIT = 16    # fill launches between waits: NRT queues at most 63 executions (j98: "Execution Queue Full" at 66)
+
+
+def _pool_rows(pool, r0, salt, zero, tie_block):
+    """FILL_ROWS rows (r0 [1] int64 on the pool's device) of a pool's [rows, *rest] view, written in place with
+    `Q.cache_write` (the engine's in-place pool write): zero, or deterministic varied values, the sum of three integer
+    hashes of (row, column) mod 251 / 241 / 239 (fp32-exact below 2^24; salt [1] fp32 separates the pools); tie_block:
+    block 5 all zero (comp: exact score ties, the tie-eps order). Rows past the pool's last repeat it (the same
+    value)."""
+    rows = pool.shape[0] * pool.shape[1]
+    slots = (r0 + torch.arange(FILL_ROWS, dtype=torch.int64, device=pool.device)).clamp_max(rows - 1)
+    rest = pool.shape[2:]
+    if zero:
+        return Q.cache_write(pool, slots, torch.zeros(FILL_ROWS, *rest, dtype=pool.dtype, device=pool.device))
+    W = rest.numel()
+    r = slots.to(torch.float32).view(-1, 1)
+    c = torch.arange(W, dtype=torch.float32, device=pool.device).view(1, W)
+    h = (torch.remainder(r * 37.0 + c * 101.0 + salt, 251.0) / 251.0
+         + torch.remainder(r * 53.0 + c * 29.0 + 7.0 * salt, 241.0) / 241.0
+         + torch.remainder(r * 7.0 + c * 13.0 + 11.0 * salt, 239.0) / 239.0 - 1.5) * 0.5
+    if tie_block:
+        h = torch.where((slots // pool.shape[1] == 5).view(-1, 1), torch.zeros_like(h), h)
+    return Q.cache_write(pool, slots, h.view(FILL_ROWS, *rest))
+
+
+def _fill_pools(pools, cf=None, zero=False):
+    """The self-test's k / v / comp pool contents (`_pool_rows`), generated on the pools' device and written in place,
+    so the pools are the self-test's only large device tensors (a compiled region keeps its inputs alive: host data
+    passed in would stay allocated for the process's life); zero: all zero again. cf: the compile wrapper. Waits on
+    the latest launch every FILL_WAIT launches and at the end."""
+    cf = cf or (lambda f: f)
+    fill = cf(_pool_rows)
+    n = 0
+    for name, salt in (("k", 1.0), ("v", 2.0), ("comp", 3.0)):
+        t = pools[name]
+        dev = t.device
+        sd = torch.tensor([salt], dtype=torch.float32).to(dev)
+        for r0 in range(0, t.shape[0] * t.shape[1], FILL_ROWS):
+            out = fill(t, torch.tensor([r0], dtype=torch.int64).to(dev), sd, zero, name == "comp")
+            n += 1
+            if n % FILL_WAIT == 0:
+                out.reshape(-1)[:1].cpu()
+    out.reshape(-1)[:1].cpu()
+
+
+def decode_self_test(device, n_local: int, rows: int = DECODE_KERNEL_ROWS, compile_fn=None, log=print,
+                     cache=None) -> dict:
+    """`_decode_self_test` (below); on any failure the statistics of the checks that passed ride on the exception as
+    `self_test_stats`."""
+    stats = {}
+    try:
+        return _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache)
+    except Exception as e:
+        e.self_test_stats = stats
+        raise
+
+
+def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache) -> dict:
+    """Device startup check of the decode kernels (`qsa_sharded_decode_nki`) and of the radix + NKI counting selection
+    at the largest decode shape (rows x C = 16 n_local, shard 1), on fixed inputs with exact score ties (repeated and
+    all-zero comp blocks), rows with fewer than 512 visible groups, position 0 and a row with no key on the rank.
+    cache: the engine's own QSA pools of one layer (device, still empty: the kernels then run at the engine's pool
+    shape and the test allocates no pool of its own); they are filled on the device (`_fill_pools`), read back for the
+    host references and zeroed again. None: pools of max(C / 128 + 97, 8300) blocks of its own (group rows past 2^16).
+    Every reference runs on the host on the read-back pools, so the compiled regions' inputs are the pools and small
+    tensors only (a compiled region keeps its inputs alive).
+      scores: `decode_masked_nki` vs the masked values it replaces (`_mask4` of the host fp32 scores): the same -1e30
+              mask, every value within `scores_tolerance` (the dots' fp32 summation order may differ; the bitwise
+              mismatch count is reported);
+      topk:   the radix values kernel on the kernel's own values: the CPU stable-sort top-512 set, and its values
+              bit for bit x at its ids;
+      select: radix top-k + `count_threshold_nki` + `select_masked4` on the device vs a CPU stable sort +
+              `count_threshold` on the kernel's own values: the same selected group sets, open groups and tails;
+      attn:   the attention kernel's partials vs the host `_partial` over the gathered slots: o / l within rel-L2
+              2e-3, m within 1e-3 abs, l within 1e-3 rel; a row with no key: m <= -1e28, l = o = 0; at all rows and at
+              the first 6 / 2 rows (3 / 1 rows per program: single-group softmax, no prefetch); block ids up to the
+              pool's last (past 2^16 group rows when it has more than 8,192 blocks: the kernel moves group rows as
+              three 8-bit digits).
+    Raises RuntimeError with both sides on a mismatch (an engine pool is then left filled: construction fails anyway);
+    returns the statistics."""
+    cf = compile_fn or (lambda f: f)
+    g = torch.Generator().manual_seed(4321)
+    C = n_local * Q.RATIO * KV_SHARDS
+    NLB = C // TOK_PER_SB
+    engine_pool = cache is not None
+    if not engine_pool:
+        cache = Q.new_cache(max(NLB + 97, 8300), 1, device=device)
+    dv = {k: cache[k] for k in ("k", "v", "comp")}
+    nblk = dv["k"].shape[0]
+    _fill_pools(dv, compile_fn)
+    host = {k: t.cpu() for k, t in dv.items()}
+    lbt = torch.randint(1, nblk, (rows, NLB), generator=g, dtype=torch.int32)
+    lbt[:, 1::7] = lbt[:, 0:1]                                           # repeated blocks: exact ties
+    lbt[1, 3::11] = nblk - 1                                             # the pool's last block (rows >= 2^16)
+    lbt[2] = 5
+    lbt[3, :NLB // 2] = lbt[3, 0]
+    pos = torch.tensor([C - 1 - (r * 997) % 4096 for r in range(rows)], dtype=torch.int64)
+    pos[4:9] = torch.tensor([0, 100, 4 * 2047 + 3, 4 * 2048 + 2, 4 * 2049 + 1])  # < / = / > 512 visible per shard
+    shard = torch.tensor([1], dtype=torch.int64)
+    gid = gid_table(n_local, 1)
+    q_idx = torch.randn(rows, Q.IDX_HEADS, Q.IDX_DIM, generator=g).to(torch.bfloat16)
+    q12 = torch.randn(rows, KV_SHARDS * 3, Q.HEAD_DIM, generator=g).to(torch.bfloat16)
+    lbt_d, pos_d, shard_d, gid_d = lbt.to(device), pos.to(device), shard.to(device), gid.to(device)
+
+    def fail(what, got, want):
+        raise RuntimeError(f"qsa sharded decode self-test failed ({what}, rows {rows}, C {C}):\n  kernel: {got}\n  "
+                           f"reference: {want}")
+
+    # ---- scores
+    want = _mask4(Q.indexer_scores(q_idx[:, None], Q.gather_context(host["comp"], lbt)), pos.view(-1, 1),
+                  gid[:NLB * GPB])
+    got_d = cf(decode_masked_nki)(q_idx.to(device), dv["comp"], lbt_d, pos_d, gid_d)
+    got = got_d.cpu()
+    negw, negg = want == Q._NEG, got == Q._NEG
+    d = (got - want).abs()
+    tol = scores_tolerance(q_idx, host["comp"], lbt)
+    stats["scores_mismatch"] = int((got != want).sum())
+    stats["scores_max_abs"] = float(d[~negw].max())
+    stats["scores_max_over_tol"] = float((d / tol)[~negw].max())
+    if not torch.equal(negw, negg) or bool((d > tol).any()):
+        i = int(torch.argmax((d - tol).flatten()))
+        fail("scores", f"{got.flatten()[i].item()!r} (-1e30 entries {negg.sum().item()})",
+             f"{want.flatten()[i].item()!r} (-1e30 entries {negw.sum().item()}, tolerance {tol.flatten()[i].item()})")
+
+    # ---- the radix values kernel on the kernel's own values
+    def dev_topk(m):
+        return _topk_radix_vi32(m, K_SEL)
+
+    lv, li = (t.cpu() for t in cf(dev_topk)(got_d))
+    _, ri = _topk_stable_vi32(got, K_SEL)
+    at = torch.gather(got, -1, li.long())
+    stats["topk_values_mismatch"] = int((lv.view(torch.int32) != at.view(torch.int32)).sum())
+    for r in range(rows):
+        if sorted(li[r, 0].tolist()) != sorted(ri[r, 0].tolist()) or stats["topk_values_mismatch"]:
+            fail(f"radix top-512 row {r}", (sorted(li[r, 0].tolist())[:16], lv[r, 0, :8].tolist()),
+                 (sorted(ri[r, 0].tolist())[:16], at[r, 0, :8].tolist()))
+
+    # ---- selection from the kernel's own values
+    def dev_select(m, p, s):
+        return select_masked4(m, p.view(-1, 1), s, _topk_radix_vi32, _ag_repeat, count_threshold_nki)
+
+    gs_d, vs_d = cf(dev_select)(got_d, pos_d, shard_d)
+    gs_c, vs_c = select_masked4(got, pos.view(-1, 1), shard, _topk_stable_vi32, _ag_repeat, count_threshold)
+    sets_d, sets_c = _selected_sets(gs_d.cpu(), vs_d.cpu()), _selected_sets(gs_c, vs_c)
+    for r in range(rows):
+        if sets_d[r] != sets_c[r]:
+            fail(f"selection row {r}", sets_d[r], sets_c[r])
+    stats["selected_per_row_max"] = max(len(x[0]) for x in sets_c)
+
+    # ---- attention partials over that selection
+    def ref_attn(q, k, v, bt, gr, va):
+        W = (K_SEL + 1) * Q.RATIO
+        Kg = Q.gather_selected(k, bt, gr).reshape(q.shape[0], W, Q.HEAD_DIM)
+        Vg = Q.gather_selected(v, bt, gr).reshape(q.shape[0], W, Q.HEAD_DIM)
+        return _partial(q, Kg, Vg, va.reshape(q.shape[0], W))
+
+    def dev_attn(q, k, v, bt, gr, va):
+        return decode_partials_nki(q, {"k": k, "v": v}, bt, gr, va)
+
+    vs_e = vs_c.clone()
+    vs_e[0] = False                                                      # row 0: no key on this rank
+    vs_e[2, 0, :K_SEL * Q.RATIO] = True                                  # row 2: all 512 candidates on this rank
+    for n in (rows, 6, 2):  # all rows, then 3 and 1 rows per program (single-group softmax, no prefetch)
+        if n > rows:
+            continue
+        m, l, o = ref_attn(q12[:n], host["k"], host["v"], lbt[:n], gs_c[:n], vs_e[:n])
+        km, kl, ko = (t.cpu() for t in cf(dev_attn)(q12[:n].to(device), dv["k"], dv["v"], lbt[:n].to(device),
+                                                       gs_c[:n].to(device), vs_e[:n].to(device)))
+        ok = l > 0
+        on, kn = o / l.clamp_min(1e-30)[..., None], ko / kl.clamp_min(1e-30)[..., None]
+        sfx = "" if n == rows else f"_{n}rows"
+        stats["attn_rel_l2" + sfx] = float((kn - on)[ok].norm() / on[ok].norm())
+        stats["attn_m_max_abs" + sfx] = float((km - m)[ok].abs().max())
+        stats["attn_l_max_rel" + sfx] = float(((kl - l) / l.clamp_min(1e-30))[ok].abs().max())
+        if not (stats["attn_rel_l2" + sfx] <= 2e-3 and stats["attn_m_max_abs" + sfx] <= 1e-3
+                and stats["attn_l_max_rel" + sfx] <= 1e-3):
+            fail(f"attention partials, {n} rows", {k: v for k, v in stats.items() if k.startswith("attn")},
+                 "rel_l2 <= 2e-3, |dm| <= 1e-3, |dl| / l <= 1e-3")
+        empty = ~ok
+        if not (bool(empty[0].all()) and bool((km[empty] <= -1e28).all()) and float(kl[empty].abs().max()) == 0.0
+                and float(ko[empty].abs().max()) == 0.0):
+            fail(f"attention empty row, {n} rows", (km[empty][:3].tolist(), kl[empty].abs().max().item(),
+                                                    ko[empty].abs().max().item()), "m = -1e29, l = 0, o = 0")
+    if engine_pool:  # hand the engine its pools back as allocated: all zero
+        _fill_pools(dv, compile_fn, zero=True)
+        if any(bool(t.cpu().any()) for t in dv.values()):
+            raise RuntimeError("qsa sharded decode self-test: the engine's QSA pools are not zero after the test")
+    stats["pool_blocks"] = nblk
+    log(f"qsa sharded decode self-test passed (rows {rows}, C {C}, {nblk}-block "
+        f"{'engine' if engine_pool else 'test'} pools): {stats}")
+    return stats
+
+
+def _partial_own(q12, Kf, Vf, mask):
+    """q12 [n, H, D]; Kf, Vf [S, D] fp32 (the rank's own tokens, upcast once per layer); mask [n, S] ->
+    `_partial`'s statistics over every own token (masked keys get p = 0 exactly)."""
+    D = q12.shape[-1]
+    logits = torch.matmul(q12.float(), Kf.t()) * (1.0 / math.sqrt(D))           # [n, H, S]
+    logits = logits.masked_fill(~mask[:, None, :], Q._NEG)
+    m = logits.amax(dim=-1)
+    p = torch.exp(logits - m[..., None]) * mask[:, None, :].to(torch.float32)
+    l = p.sum(dim=-1)
+    o = torch.matmul(p.to(torch.bfloat16).float(), Vf)
+    return m, l, o
+
+
+def attention_masked(q, cache, lbt, positions, gmask, shard, ag, rs):
+    """Sparse prefill back, torch (the reference of `attention_masked_nki`). q [1, Tq, 3, D]; gmask [1, Tq, C/16]
+    bool (`select_split` / `select_count`) or the front's group bias -> [1, Tq, 3, D] (bf16). Token mask = the group
+    mask broadcast over each group's 4 tokens | the open group's causal tail (own tokens in [4 * visible, p], i.e.
+    only on its owner)."""
+    B, Tq, hl, D = q.shape
+    assert B == 1, "prefill: one request chunk"
+    q12 = _gather_q(q.reshape(Tq, hl, D), ag)                            # [Tq, 12, D]
+    S = lbt.shape[-1] * TOK_PER_SB // KV_SHARDS
+    NL = S // Q.RATIO
+    Kf = Q.gather_context(cache["k"], lbt)[0, :, 0].float()             # [S, D] own tokens (local order), once
+    Vf = Q.gather_context(cache["v"], lbt)[0, :, 0].float()
+    gpos = local_positions(S, shard, lbt.device).to(torch.int32)         # [S] global position of each own token
+    pos = positions.reshape(Tq).to(torch.int32)                          # positions < 2^31: exact int32 compares
+    tail_lo = (pos + 1) // Q.RATIO * Q.RATIO                             # open group's first token
+    gm = gmask.reshape(Tq, NL)
+    if gm.dtype != torch.bool:  # the front's group bias: its zeros minus the open group (never a selected group)
+        gm = (gm == 0) & (torch.arange(NL, device=gm.device)[None, :] !=
+                          open_group_local(pos.view(1, Tq), shard).view(Tq, 1))
+    ch = Q._row_chunk(Tq, KV_SHARDS * hl * S * 12 + 3 * S, ROW_BUDGET - 2 * S * D * 4)
+    ms, ls, os_ = [], [], []
+    for i in range(0, Tq, ch):
+        j = min(Tq, i + ch)
+        tok = gm[i:j, :, None].expand(j - i, NL, Q.RATIO).reshape(j - i, S)
+        tail = (gpos[None, :] >= tail_lo[i:j, None]) & (gpos[None, :] <= pos[i:j, None])
+        m, l, o = _partial_own(q12[i:j], Kf, Vf, tok | tail)
+        ms.append(m), ls.append(l), os_.append(o)
+    out = _merge(_cat(ms), _cat(ls), _cat(os_), ag, rs)                  # [Tq, 3, D] fp32
+    return out.view(B, Tq, hl, D).to(q.dtype)
+
+
+def ntile(pos, shard, KB: int, nit: int):
+    """pos [Tq] int32 (a chunk: start + arange) -> int32 [Tq / 128, 1], the masked kernel's key tiles per 128-row tile.
+    Key tile i holds own positions >= 4 * KB * i + 32 * shard and every attended key of a row is at a position <= the
+    row's own, so tiles past (max row position - 32 * shard) // (4 * KB) hold no visible key for any row of the tile:
+    skipping them leaves (o, m, l) unchanged. Clamped to [1, nit]."""
+    top = pos.view(-1, 128).amax(dim=-1, keepdim=True)                   # the tile's last row position
+    t = torch.div(top - shard.view(1, 1).to(torch.int32) * Q.BLOCK_SIZE, 4 * KB, rounding_mode="floor") + 1
+    return t.clamp(1, nit).to(torch.int32)
+
+
+_JIT_MASKED = []
+
+
+def _masked_kernel():
+    """wrap_nki(nki.jit(qsa_masked_attn)) (device image / NKI simulator; built on first use)."""
+    if not _JIT_MASKED:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .qsa_sharded_masked_nki import qsa_masked_attn
+        _JIT_MASKED.append(wrap_nki(nki.jit()(qsa_masked_attn)))
+    return _JIT_MASKED[0]
+
+
+def attention_masked_nki(q, cache, lbt, positions, gmask, shard, ag, rs):
+    """Sparse prefill back on device: `attention_masked` as one NKI kernel launch on the LNC2 grid (program p: heads
+    6p .. 6p + 5; `qsa_sharded_masked_nki`): bf16 Q.K^T / P.V operands with fp32 PSUM, fp32 logits / max / sum, p
+    rounded to bf16 before P.V, no [rows, 12, S] fp32 logits in HBM and no [T, S] token mask (the kernel broadcasts
+    the group mask over each group's 4 tokens and applies the open group's causal tail itself); the fp32 LSE merge
+    is `_merge`. gmask: the bool group mask, or the front's group bias (bf16, `group_bias_nki`)."""
+    B, Tq, hl, D = q.shape
+    assert B == 1, "prefill: one request chunk"
+    o, m, l = _masked_kernel()[2](*masked_prep(q[0], cache["k"], cache["v"], lbt, positions, gmask, shard, ag))
+    out = _merge(m, l, o, ag, rs)                                        # [Tq, 3, D] fp32
+    return out.view(B, Tq, hl, D).to(q.dtype)
+
+
+def masked_prep(q, k_pool, v_pool, lbt, positions, gmask, shard, ag):
+    """The masked kernel's operands (qT, kT, vt, gb, prel, ntile) for q [Tq, 3, D], lbt [1, LB], positions [1, Tq]
+    and gmask (bool group mask or the front's group bias): the 12-head q gather (scaled, [12, D, Tq]), the own K / V
+    tokens in key tiles (kT [nit, D, KB]), the group bias and the rows' positions relative to the shard."""
+    Tq, hl, D = q.shape
+    q12 = _gather_q(q, ag)                                               # [Tq, 12, D]
+    S = lbt.shape[-1] * TOK_PER_SB // KV_SHARDS
+    NL, KB = S // Q.RATIO, min(KB_NKI, S)
+    nit = S // KB
+    K = Q.gather_context(k_pool, lbt)[0, :, 0]                           # [S, D] own tokens (local order), bf16
+    V = Q.gather_context(v_pool, lbt)[0, :, 0]
+    kT = key_tiles(K)                                                    # [nit, D, KB]: head dim on partitions
+    vt = V.reshape(nit, KB, D).contiguous()
+    qT = (q12 * (1.0 / math.sqrt(D))).to(q.dtype).permute(1, 2, 0).contiguous()  # [12, D, Tq]; 1/16 exact in bf16
+    pos = positions.reshape(Tq).to(torch.int32)                          # positions < 2^31: exact int32 compares
+    if gmask.dtype == torch.bool:                                        # else the front's bias (`group_bias_nki`)
+        gmask = group_bias(gmask.reshape(1, Tq, NL), open_group_local(positions.view(1, Tq), shard))
+    gb = gmask.reshape(Tq, nit, KB // Q.RATIO)
+    prel = (pos - shard.view(1).to(torch.int32) * Q.BLOCK_SIZE).to(torch.float32).view(Tq, 1)  # exact (< 2^24)
+    return qT, kT, vt, gb, prel, ntile(pos, shard, KB, nit)
+
+
+# ----------------------------------------------------------------------------- two-region mixer (front | back)
+def selection_output(select_impl, positions, shard):
+    """The prefill selection's output form (select_split / select_count's mask_fn): select_impl "nki" (device) the
+    masked kernel's group bias in one NKI pass (`group_bias_nki`, the rows' open groups included), else the bool
+    mask (`_mask_from`)."""
+    if select_impl != "nki":
+        return _mask_from
+    og = open_group_local(positions, shard)
+    return lambda m, thr, on, quota: group_bias_nki(m, thr, on, quota, og)
+
+
+def prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, *, ag, select_impl="nki",
+                  scores_impl="torch", tp_rank=None, ag_tp=None):
+    """One request chunk. x [T, 2560]; positions [T] = start + arange(T); seq_end [1]; block_table [C // 128] LOCAL
+    table; kv_shard [1]. Owner-only cache writes. -> q [T, 3, D], gate, groups, valid: dense regime placeholders
+    ([1, T, 1] / [1, T, 4]); sparse regime the group mask [1, T, C/16] bool and a [1, T, 4] placeholder. The
+    selection runs `select_split` when tp_rank / ag_tp are given (outside SPLIT_OFF), else `select_count`; with
+    select_impl "nki" (device) the scores are materialised before it (`gdn.fusion_barrier`), its top-k is an NKI
+    kernel and its output is the masked kernel's group bias [1, T, C/16] bf16 (`group_bias_nki`, the open group
+    included) in place of the bool mask. select_impl "nki" with PREFILL_SELECT "fused" (the default; tp_rank / ag_tp
+    given, `fused_ok`, scores_impl "torch"): the scores from K_S (`front_scores_nki`: fp32 dots by construction) and
+    the same bias from `select_fused` at every sparse shape (SPLIT_OFF governs the control only)."""
+    T = x.shape[0]
+    pos = positions.view(1, T)
+    lbt = block_table.view(1, -1)
+    q, gate, q_idx = _project_write(x, w, cache, rope_tab, positions, pos, lbt, kv_shard, pos < seq_end.view(1, 1),
+                                    pos[:, 0] // Q.RATIO, T // Q.RATIO + 1, seq_end.view(1))
+    C = lbt.shape[-1] * TOK_PER_SB
+    groups, valid = _dummy_selection(1, T, x.device)
+    if dense(C):
+        return q, gate, groups, valid
+    ctx = Q.gather_context(cache["comp"], lbt)
+    if (select_impl == "nki" and scores_impl == "torch" and PREFILL_SELECT == "fused" and tp_rank is not None
+            and ag_tp is not None and fused_ok(T, ctx.shape[-2])):  # K_S: fp32 dots whatever the graph (j127)
+        return q, gate, select_fused(front_scores_nki(q_idx, ctx), pos, kv_shard, tp_rank, ag, ag_tp), valid
+    scores = Q.SCORES_IMPLS[scores_impl](q_idx[None], ctx)
+    if select_impl == "nki":  # device: materialise the scores (fused into the selection, the T=2048 x 262k front
+        scores = G.fusion_barrier(scores)  # compiled to a 1,176 ms program, j18; 18.6 ms with this copy, j53)
+    topk_fn = Q._topk_nki_vi if select_impl == "nki" else Q._topk_torch_vi
+    mask_fn = selection_output(select_impl, pos, kv_shard)
+    if tp_rank is None or ag_tp is None or (T, C) in SPLIT_OFF:
+        return q, gate, select_count(scores, pos, kv_shard, topk_fn, ag, mask_fn), valid
+    return q, gate, select_split(scores, pos, kv_shard, tp_rank, topk_fn, ag, ag_tp, mask_fn), valid
+
+
+def prefill_back(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl="auto"):
+    """Dense regime: `attention` (causal over own tokens). Sparse regime: masked attention over own tokens on the
+    group mask, the NKI kernel (attn_impl "auto") or its torch reference (attn_impl "torch")."""
+    T = q.shape[0]
+    lbt = block_table.view(1, -1)
+    pos = positions.view(1, T)
+    if dense(lbt.shape[-1] * TOK_PER_SB):
+        attn = attention(q[None], cache, lbt, pos, groups, valid, kv_shard, ag, rs)[0]
+    else:
+        fn = attention_masked_nki if attn_impl == "auto" else attention_masked
+        attn = fn(q[None], cache, lbt, pos, groups, kv_shard, ag, rs)[0]
+    return Q.qsa_output(attn, gate, o_w)
+
+
+def decode_front(x, w, cache, rope_tab, positions, block_tables, kv_shard, *, ag, gid_tab, select_impl="nki",
+                 scores_impl="torch"):
+    """B rows, one token each; block_tables [B, C // 128] LOCAL tables (padding rows: all NULL); gid_tab: the rank's
+    resident fp32 gid table (>= C / 16 entries). -> q, gate, groups [B, 1, 513 | 1], valid [B, 1, 2052 | 4].
+    scores_impl "nki": the masked indexer values from the NKI scores kernel (`decode_masked_nki`, B <= 64), then
+    `select_masked4` (int32 top-k: select "radix" or the B = 4 / 8 forms); select_impl "radix": the radix select kernel
+    + NKI counting (`decode_selection`)."""
+    B = x.shape[0]
+    pos = positions.view(B, 1)
+    g_first = ((positions.long() + 1) // Q.RATIO - 1).clamp_min(0)
+    q, gate, q_idx = _project_write(x, w, cache, rope_tab, positions, pos, block_tables, kv_shard, None, g_first, 1,
+                                    positions.long() + 1)
+    if dense(block_tables.shape[-1] * TOK_PER_SB):
+        return (q, gate) + _dummy_selection(B, 1, x.device)
+    sel, topk_fn, count_fn = decode_selection(B, select_impl)
+    if scores_impl == "nki":
+        masked = decode_masked_nki(q_idx, cache["comp"], block_tables, positions, gid_tab)
+        groups, valid = select_masked4(masked, pos, kv_shard, topk_fn, ag, count_fn)
+        return q, gate, groups, valid
+    scores = Q.SCORES_IMPLS[scores_impl](q_idx[:, None], Q.gather_context(cache["comp"], block_tables))
+    groups, valid = sel(scores, pos, kv_shard, gid_tab[:scores.shape[-1]], topk_fn, ag, count_fn)
+    return q, gate, groups, valid
+
+
+def decode_back(q, gate, groups, valid, cache, positions, block_tables, kv_shard, o_w, *, ag, rs, attn_impl="torch"):
+    """attn_impl "nki": the sparse decode attention kernel (`attention_nki`, B even <= 64); the dense regime keeps
+    `attention`."""
+    B = q.shape[0]
+    fn = attention_nki if attn_impl == "nki" and not dense(block_tables.shape[-1] * TOK_PER_SB) else attention
+    attn = fn(q[:, None], cache, block_tables, positions.view(B, 1), groups, valid, kv_shard, ag, rs)
+    return Q.qsa_output(attn[:, 0], gate, o_w)
+
+
+# ----------------------------------------------------------------------------- host helpers
+def pool_bytes(num_blocks: int, layers: int = 12, ring: int = Q.RATIO) -> int:
+    """KV pool bytes per rank: k, v (1 head x 256), the raw-key ring (ring x 128) and comp (8 x 128) bf16 per
+    32-token block."""
+    per_block = (2 * Q.BLOCK_SIZE * Q.HEAD_DIM + ring * Q.IDX_DIM + GPB * Q.IDX_DIM) * 2
+    return num_blocks * per_block * layers

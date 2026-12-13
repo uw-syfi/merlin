@@ -34,6 +34,9 @@ def backend() -> str:
     if _BACKEND is None:
         from libtorch_neuronx_lite.compile.native_backend import register
 
+        from .nki_cache_key import install
+
+        install()  # NKI cache keys cover each kernel's helper modules, before any kernel compiles
         _BACKEND = register()
     return _BACKEND
 

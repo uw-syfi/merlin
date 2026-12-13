@@ -54,7 +54,7 @@ def isolated(eng, phase, inp, k: int):
 
     from .profile import profile_calls
 
-    env = eng.run_regions(phase, inp)
+    env = eng.run_regions(phase, inp, keep=True)
     regs = eng.regions[phase]
     calls = [(r, {n: env[n] for n in r.inputs}) for r in regs]
     labels = [f"{i}#{j}" for i in range(len(regs)) for j in range(k)]

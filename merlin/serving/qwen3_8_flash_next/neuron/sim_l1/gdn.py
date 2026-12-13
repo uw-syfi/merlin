@@ -62,7 +62,7 @@ def _weights(tp: int) -> dict:
             _W["full"] = G.load_gdn_weights()
         W = _W["full"]
         w = G.shard_gdn_weights(W, 0, tp) if tp > 1 else W
-        _W[tp] = G.prepare_gdn_weights(w, rt.device(0), impls=("torch",))
+        _W[tp] = G.prepare_gdn_weights(w, rt.device(0), impls=("torch", "nki_fused2"))
     return _W[tp]
 
 
@@ -195,7 +195,7 @@ def gdn_prefill_mixer(impl, num_tokens, **kw):
 
 @_costed("gdn_decode_mixer")
 def gdn_decode_mixer(impl, batch_size, query_len, **kw):
-    dims, wd, r = _setup(impl, ("torch", "nki"), _common(kw))
+    dims, wd, r = _setup(impl, ("torch", "nki", "nki_fused2"), _common(kw))
     B, L = batch_size, query_len
     _check_decode(B, L)
     if L == 1:  # bench "decode": states from B random slots of 2B, written to the other B

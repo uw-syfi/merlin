@@ -1,0 +1,17 @@
+{
+ "suite": "agentx",
+ "profile": "AGENTX_C1",
+ "allowed_chips": [
+  2,
+  4,
+  8,
+  16
+ ],
+ "measurement": {
+  "concurrency": 1,
+  "headline": "agentx_c1_p90_intvty",
+  "headline_source": "p90_intvty",
+  "headline_unit": "tok/s/user",
+  "note": "SemiAnalysis's qwen3.8next AgentX settings, like for like (contract.py AGENTX_MEASUREMENT): agentx-harness 1.0.14, scenario agentx at its defaults, the 256k-capped corpus semianalysis_cc_traces_weka_062126_256k (all 393 traces), 3600 s window, 30 s grace, seed 42; no --unsafe-override. The run must come back submission_valid with zero request errors and zero context overflows (and with MTP, the measured AL within 2% of the fixed one), else the headline is 0. Metrics use InferenceX's definitions, recomputed from profile_export.jsonl. p90_intvty = InferenceX p90_intvty, 1 / p90 of per-request inter-token latency in seconds (the slow tail). Reported alongside: tput_per_chip over the audited chip count (2, 4, 8 or 16, the chips the service's engine ranks actually occupy)."
+ }
+}

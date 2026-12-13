@@ -46,8 +46,9 @@ def r_block_decode(pattern, streams, ws, pools, slots, start, n_valid, B, T, Cb,
     kernel (`engine._attn_kda_decode`); None: the served one-row kernel on `slots`.
     base / nrow (AgentX stage 0): the rows' arena offsets and rows per request for the DSA layers (`engine._attn_dsa`;
     None: the per-slot caches).
-    drows (uc-c1 plan 4, static; None: every row): the attention sites (DSA and KDA) run on the first drows rows only
-    (the solo verify's live block; `engine._attn_dsa` / `engine._attn_kda_decode`), every other part on all B rows."""
+    drows (uc-c1 plan 4, static; None: every row): the attention sites run on the first drows rows only (the solo
+    verify's live block; `engine._attn_kda_decode`, and `engine._attn_dsa` on the arena only: glm-8k1k-c1 plan 2,
+    `engine._ar`), every other part on all B rows."""
     from . import engine as E
 
     keeps = keeps if keeps is not None else [None] * len(pattern)

@@ -361,7 +361,14 @@ What the serving runs say (all on one 32-core engine unless marked 2 x 32):
   owner and halves the MoE collectives' launch count, but computes the same 4N rows per rank as all_gather. A
   capacity factor (`moe_a2a_cf`, e.g. 2) drops tokens with real routing skew (seen at S=16) and is off by default.
 - Sequence parallel (`reduce_scatter_all_gather`) applies only when rows % 8 == 0 (prefill; decode B*L >= 8);
-  the PLE layer and the head gather the full chunk.
+  the PLE layer and the head gather the full chunk. With one TP group (world == tp, AGENTX_2CHIP's TP8 x DP1) it
+  applies to the target prefill only, without MTP (`program.seq_parallel`): each rank mixes T / 8 rows instead of
+  all T, decode keeps the replicated all-reduce path. Numerics (bench_prefill_2chip on trn2, 8 layers): with
+  hc_mix "nki_fused" the sequence-parallel prefill is bit-identical to the replicated one (T = 512 and 2,048).
+  With hc_mix "torch" the HC mix compiled for T / 8 rows rounds ~1.5% of its outputs differently (rel 7e-4, the
+  first stage that differs; reduce-scatter + all-gather itself is bit-identical to the all-reduce). On the real
+  checkpoint's layers 0-7 that leaves final-logit argmax agreement 0.94-0.98 and top-5 overlap 0.95, against 0.98
+  and 0.97 for a different chunking of the replicated program.
 - Decode and prefill are separate forwards per engine step (two programs); a fused mixed batch would share the MoE
   weight streaming between them.
 - One prefill chunk per DP group per step.
@@ -445,6 +452,10 @@ across all its layers, plus a block list. Its n-gram context (the last 2 tokens,
   is `auto`; decode attention is `torch_sparse`.
 - MoE `torch_topk_first / auto / torch`.
 - `hc_mix=torch`, `lm_head_argmax=torch`.
+- The 2-chip AgentX replica (TP8) runs `config.AGENTX_2CHIP_IMPLS`: these defaults with `gdn_decode=nki_fused2`
+  (1.46x on the GDN decode mixer at B 16, `ops/gdn.md` "2-chip TP8") and `hc_mix=nki_fused` (the HC combine+mix
+  1.23x at 16 rows, `ops/hyperconnection.md` "2-chip TP8"); the service profile `AGENTX_2CHIP` passes them in its
+  `engine_kwargs`.
 
 **Region granularity** (`EngineConfig.granularity`; one stage list, different cut points; `program.py`):
 

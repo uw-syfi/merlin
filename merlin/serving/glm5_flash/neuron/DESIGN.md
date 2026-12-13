@@ -56,6 +56,30 @@ device code.
 - **Head**: embedding and lm_head vocab-parallel over the TP group (154880 / 8 = 19360 rows per rank); embedding
   partials all-reduced; greedy = local (max, argmax) all-gathered and combined; sampling = full-vocab fp32 logits
   gathered to the host (exact top-k / top-p on CPU).
+- **Latency decode layout** (`EngineConfig.decode_layout = "l64"`, `engine/l64.py`): the launch's 64 ranks hold two
+  engines of the layout above (prefill halves: each prefills its own scheduler groups, `pgroups = dp x 2`) and ONE
+  decode replica over all 64 ranks: residual streams replicated on every rank, attention at 2 heads per rank (TP32;
+  ranks 32..63 recompute ranks 0..31's partial and stay out of the sums), every MoE / dense FFN as k-64 packed feature
+  slices (rank r: features [32 r, 32 r + 32) of every expert and the shared expert, `ops/moe_slice.py`), the head
+  vocab-parallel over 64 shards. 1 row: the whole step is one launch and each layer's cross-rank sums run inside the
+  mHC boundary kernels (`ops/mhc_l64_nki.py`); R > 1 rows: one fp32 all_reduce per site in a column-block-major
+  layout, the row-position-independent DSA kernel and the torch router (an MTP decoder: the fused R-row router +
+  slice kernel), so a row's outputs do not depend on its
+  position or batch mates. At a request's first decode step its KDA state and DSA caches move from its prefill
+  half's pools into the latency pools (`L64Decode.handoff`, exact). MTP (C1, `EngineConfig.mtp_k` = 3,
+  `engine/l64_spec.py`): each step is two launches, the verify (`r_vstep`: the k + 1 rows of the request, the KDA
+  chain kernel from the request's input KDA slot with a snapshot per row, k + 2 KDA slots per request) and the draft
+  (`r_spec_draft`: the acceptance on device, the MTP layer over the verify rows, k - 1 chained one-row steps on
+  shared_head.norm(z), the next ids / positions / KDA slots), one iteration in flight and the host reading the
+  acceptance one step late. The prefill halves fill the MTP layer's caches over the prompt (`r_mtp_fill`) and hand
+  them off with the last hidden (`r_handoff_mtp`). R > 1 rows run without MTP. C1's two-chunk prompts prefill as one
+  cross-half wavefront step (`EngineConfig.prefill_xhalf`): chunk 1 on half 0, chunk 2 on half 1 of the same DP group,
+  and after each layer's attention region on half 0 one transfer region over the 64-rank launch copies that layer's
+  state of the slot to half 1 (`r_xfer_kda` / `r_xfer_dsa`: an all_reduce in which every non-source rank contributes
+  -0.0, so the copy is exact; also the MTP caches), which runs the layer one region behind; the handoff then reads
+  half 1. The prefill halves never
+  decode, so they load no decode-only weights (`EngineConfig.dp_decode`: no MoE decode copy slots): a rank holds
+  20.91 GB of weights (14.72 GB prefill layout + 6.19 GB latency shards) of its 24 GiB LNC2 HBM.
 
 ## Numerics
 

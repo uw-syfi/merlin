@@ -38,7 +38,7 @@ class _Rec:
 def test_issue18_defaults():
     import os
     assert kda.DECODE_IP_SMALL_B == 8 and kda.CHAIN_SMALL_B == 4
-    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2_bd"
+    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2"
     assert kda.served_ip_kernel_name(4) == "ip_n" and kda.served_ip_kernel_name(8) == "ip_n"
     assert kda.served_ip_kernel_name(16) == "ip_q"
     if os.environ.get("GLM_KDA_SLOTS_PRECLAMPED", "0") != "1":
@@ -146,13 +146,13 @@ def test_small_b_kernels_are_stage_b_plus_n():
     assert kda.ip_kernel("ip_n") is kda._FUSED_K_IP_N
 
 
-def test_prefill_bd_default_and_slots_opt_in():
-    """Issue 18: impl "nki" serves tkg2_bd by default (nki2_as stays named as control); GLM_KDA_SLOTS_PRECLAMPED=1
-    remains opt-in for the hoisted host slot check."""
+def test_prefill_kernel_and_slots_opt_in():
+    """impl "nki" serves plan 5's tkg2 (issue 18's tkg2_bd stays named, not served: it changed the 8k1k C32 isolation
+    probe's output on device); GLM_KDA_SLOTS_PRECLAMPED=1 remains opt-in for the hoisted host slot check."""
     import os
     import subprocess
     import sys
-    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2_bd"
+    assert kda.PREFILL_KERNEL == "kda_prefill_tkg2"
     assert kda.PREFILL_KERNEL_NAMES["nki2_bd"] == "kda_prefill_tkg2_bd"
     assert kda.PREFILL_KERNEL_NAMES["nki2_vs"] == "kda_prefill_tkg2_vs"
     assert kda.PREFILL_KERNEL_NAMES["nki2_as"] == "kda_prefill_tkg2"

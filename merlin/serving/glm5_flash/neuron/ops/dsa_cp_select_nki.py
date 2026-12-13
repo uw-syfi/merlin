@@ -171,13 +171,20 @@ def _row_vals(base_r, start, B, Bp, b0, cp):
     return r_f, vl
 
 
-def _compact_mm(final, seg, CUM, kio, kk, ones_b, ustrict, sel_out, brow, r0, n, NT, KT):
+def _compact_mm(final, seg, CUM, kio, kk, ones_b, ustrict, sel_out, brow, r0, n, NT, KT, cand=None):
     """The pick masks `final` [128, n, NT] (0 / 1; pool l on partition l // NT, free l % NT) of n rows -> sel_out[brow ..
     brow + n) = the picked pool ids ascending, -1 after the last, without GpSimd: output slot k (KT kp + kt on
     partition kp, column kt) is owned by the partition p whose picks [Cx[p], Cx[p] + cnt[p]) contain k (Cx: exclusive
     prefix of the per-partition picks, a strictly triangular matmul); a one-hot [p, k] matmul gathers that partition's
     inclusive pick count along t (CUM) and its Cx / p, and the pick's column is #(t: cum[t] <= k - Cx). Every sum has
-    one non-zero term: exact."""
+    one non-zero term: exact.
+
+    cand (issue #21, `cp_local_select_cand_tkg`): dict(parts = the exact bf16 3-way split of the program's scores
+    [128, n, NT], rb = the rows' rank on every partition [128, n] fp32, out = the [B, 2, 512] fp32 HBM output, cp) ->
+    also writes the rows' merge candidates: out[b, 0, k] = the k-th pick's score (the same one-hot matmul over the
+    split, then the pick's column by a masked free-axis sum: one non-zero term, exact; a zero's sign is not kept,
+    the merge reads -0.0 as +0.0), -inf after the last pick; out[b, 1, k] = its global pool index g0(id) + 512 rank,
+    2^24 after the last pick: `cp_decode`'s (cs, cj) pair, stacked as its all-gather takes it."""
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
     vec = nisa.engine.vector
     cumf = nl.ndarray((PMAX, n, NT), dtype=f32, buffer=nl.sbuf)  # inclusive pick count along t
@@ -238,6 +245,43 @@ def _compact_mm(final, seg, CUM, kio, kk, ones_b, ustrict, sel_out, brow, r0, n,
     out_i = nl.ndarray((PMAX, n, KT), dtype=i32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=out_i, data=idf.permute((0, 2, 1)), op0=nl.subtract, operand0=1.0, engine=vec)
     nisa.dma_copy(dst=sel_out.ap(pattern=[[KT, PMAX], [TOPK, n], [1, KT]], offset=brow * TOPK), src=out_i)
+    if cand is None:
+        return
+    # ---- issue #21: the merge candidates (score, global index) of every output slot
+    parts, rb, cp = cand["parts"], cand["rb"], cand["cp"]
+    tio = nl.ndarray((PMAX, NT), dtype=f32, buffer=nl.sbuf)  # [., t] = t
+    nisa.iota(dst=tio, pattern=[[1, NT]], offset=0, channel_multiplier=0)
+    cs = nl.ndarray((PMAX, KT, n), dtype=f32, buffer=nl.sbuf)
+    for r in range(n):
+        for kt in range(KT):
+            s_ps = nl.ndarray((PMAX, NT), dtype=f32, buffer=nl.psum)  # the owner partition's scores along t
+            for k3 in range(3):
+                nisa.nc_matmul(dst=s_ps, stationary=oh[:, r, kt, :], moving=parts[k3][:, r0 + r, :],
+                               accumulate=k3 > 0)
+            prod = nl.ndarray((PMAX, NT), dtype=f32, buffer=nl.sbuf)  # (t == column) * score
+            nisa.scalar_tensor_tensor(dst=prod, data=tio, op0=nl.equal, operand0=tcnt[:, kt, r:r + 1],
+                                      op1=nl.multiply, operand1=s_ps)
+            nisa.tensor_reduce(dst=cs[:, kt, r:r + 1], op=nl.add, data=prod, axis=1)
+    valid = exs[:, :, :, 3]  # [128, KT, n] 1 on the slots before the row's last pick
+    ci = nl.ndarray((PMAX, n, 2, KT), dtype=f32, buffer=nl.sbuf)
+    lim = nl.ndarray((PMAX, KT, n), dtype=f32, buffer=nl.sbuf)  # +inf valid, -inf not
+    nisa.tensor_scalar(dst=lim, data=valid, op0=nl.subtract, operand0=0.5, op1=nl.multiply, operand1=INF, engine=vec)
+    nisa.tensor_tensor(dst=ci[:, :, 0, :], data1=cs.permute((0, 2, 1)), data2=lim.permute((0, 2, 1)), op=nl.minimum,
+                       engine=vec)
+    # global index g0(id) + 512 rank = id + (id >> 9) (cp - 1) 512 + 512 rank (exact: < 2^24); 2^24 when not valid
+    pg = nl.ndarray((PMAX, n, KT), dtype=i32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=pg, data=out_i, op0=nl.right_shift, operand0=9, engine=vec)
+    gj = nl.ndarray((PMAX, n, KT), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=gj, data=pg, op0=nl.multiply, operand0=float((cp - 1) * TOPK), engine=vec)
+    nisa.tensor_tensor(dst=gj, data1=gj, data2=out_i, op=nl.add, engine=vec)
+    r512 = nl.ndarray((PMAX, n), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=r512, data=rb[:, r0:r0 + n], op0=nl.multiply, operand0=float(TOPK), engine=vec)
+    nisa.tensor_tensor(dst=gj, data1=gj, data2=r512.expand_dim(2).broadcast(2, KT), op=nl.add, engine=vec)
+    nisa.tensor_scalar(dst=gj, data=gj, op0=nl.subtract, operand0=CP_BIG, engine=vec)  # valid (gj - BIG) + BIG
+    nisa.tensor_tensor(dst=gj, data1=gj, data2=valid.permute((0, 2, 1)), op=nl.multiply, engine=vec)
+    nisa.tensor_scalar(dst=ci[:, :, 1, :], data=gj, op0=nl.add, operand0=CP_BIG, engine=vec)
+    nisa.dma_copy(dst=cand["out"].ap(pattern=[[KT, PMAX], [2 * TOPK, n], [TOPK, 2], [1, KT]], offset=brow * 2 * TOPK),
+                  src=ci)
 
 
 def cp_local_select_tkg(sc, base_r, start, cp, debug=0):
@@ -245,7 +289,92 @@ def cp_local_select_tkg(sc, base_r, start, cp, debug=0):
 
     All the program's rows are selected at once (Pl <= 128 NT_MAX = 32768: the 1M-token bucket at cp 8 fits SBUF at 8
     rows); the compaction is `_compact_mm` (one-hot matmul compaction, no GpSimd)."""
-    B, Pl = sc.shape
+    return _local(sc, base_r, start, cp, debug, 0, None)
+
+
+def cp_local_select_cand_tkg(sc, base_r, start, cp, debug=0):
+    """Issue #21 (`dsa.CP_FUSE` >= 1, impl rev i21.1): `cp_local_select_tkg` that also returns the merge candidates
+    [B, 2, 512] fp32 (`_compact_mm`'s cand): (sel, cand[, pick])."""
+    return _local(sc, base_r, start, cp, debug, 1, None)
+
+
+def cp_local_select_qk_tkg(q, wts, pkc, base_r, start, cp, debug=0):
+    """Issue #21 (`dsa.CP_FUSE` 2, impl rev i21.1): `cp_local_select_cand_tkg` with the rank-local indexer scores
+    computed in the kernel instead of read: q [B, 32, 128] bf16 (the rows' indexer queries, rounded to bf16 as
+    `dsa.arena_scores` rounds them), wts [B, 32] fp32, pkc [1, Pl, 128] bf16 the request's local pooled keys
+    (`dsa.arena_pk_ctx`: every row of the call is one request, the solo verify block) -> (sel, cand[, sc [B, Pl] fp32,
+    pick]). Scores: per 128-pool column t the [128 pools, 128 d] key tile (pool p NT + t on partition p) is transposed
+    on TensorE (bit-exact) and multiplied by q^T (bf16 operands: exact products, fp32 PSUM sums over d), then
+    relu(x 128^-0.5) on ScalarE, x wts and the sum over the 32 heads on VectorE (fp32): `arena_scores` up to the
+    order of the fp32 sums (not bitwise the compiled torch scores); the selection is exact on these scores."""
+    return _local(None, base_r, start, cp, debug, 1, (q, wts, pkc))
+
+
+IDX_H = 32  # indexer heads
+IDX_D = 128  # indexer head dim
+SC_T = 8  # score columns t per PSUM bank (8 x Bp 32 <= 512 fp32 at Bp <= 2; fewer at larger Bp)
+
+
+def _scores(q, wts, pkc, B, Bp, b0, NT, ones_b):
+    """Issue #21: the program's rows' local scores S [128, Bp, NT] fp32 (pool p NT + t on partition p, column t)."""
+    f32, bf16 = nl.float32, nl.bfloat16
+    vec, act = nisa.engine.vector, nisa.engine.scalar
+    BH = Bp * IDX_H
+    kernel_assert(BH <= PMAX, f"cp_local_select_qk_tkg needs (B / programs) * 32 <= 128, got {BH}")
+    pk_sb = nl.ndarray((PMAX, NT, IDX_D), dtype=bf16, buffer=nl.sbuf)  # [p, t, d] = pkc[0, p NT + t, d]
+    h2 = PMAX // 2
+    for half in range(2):  # two partition halves on the two HWDGE queues
+        nisa.dma_copy(dst=pk_sb[half * h2:(half + 1) * h2, :, :],
+                      src=pkc.ap(pattern=[[NT * IDX_D, h2], [1, NT * IDX_D]], offset=half * h2 * NT * IDX_D),
+                      dge_mode=nisa.dge_mode.hwdge, engine=(nisa.engine.sync, nisa.engine.scalar)[half])
+    q_sb = nl.ndarray((BH, IDX_D), dtype=bf16, buffer=nl.sbuf)  # [(b, h), d]
+    nisa.dma_copy(dst=q_sb, src=q.ap(pattern=[[IDX_D, BH], [1, IDX_D]], offset=b0 * IDX_H * IDX_D))
+    ps_q = nl.ndarray((IDX_D, BH), dtype=bf16, buffer=nl.psum)
+    nisa.nc_transpose(dst=ps_q, data=q_sb, engine=nisa.engine.tensor)
+    qT = nl.ndarray((IDX_D, BH), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=qT, src=ps_q, engine=vec)
+    w_row = nl.ndarray((1, BH), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=w_row, src=wts.ap(pattern=[[BH, 1], [1, BH]], offset=b0 * IDX_H))
+    wb = _bcast(w_row, BH, ones_b)  # [128, (b, h)] on every partition
+
+    S = nl.ndarray((PMAX, Bp, NT), dtype=f32, buffer=nl.sbuf)
+    TB = max(1, min(SC_T, 512 // BH))  # columns per PSUM bank
+    TR = 8  # bf16 [128, 128] transposes per PSUM bank
+    n_ev = 0
+    for t0 in range(0, NT, TB):
+        tn = min(TB, NT - t0)
+        ps_s = nl.ndarray((PMAX, TB, BH), dtype=f32, buffer=nl.psum)
+        for c0 in range(t0, t0 + tn, TR):
+            cn = min(TR, t0 + tn - c0)
+            pt = nl.ndarray((IDX_D, TR, PMAX), dtype=bf16, buffer=nl.psum)
+            for k in range(cn):
+                nisa.nc_transpose(dst=pt[:, k, :], data=pk_sb[:, c0 + k, :], engine=nisa.engine.tensor)
+            kT = nl.ndarray((IDX_D, TR, PMAX), dtype=bf16, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=kT[:, 0:cn, :], src=pt[:, 0:cn, :], engine=act if n_ev % 2 else vec)
+            n_ev += 1
+            for k in range(cn):
+                nisa.nc_matmul(dst=ps_s[:, c0 + k - t0, :], stationary=kT[:, k, :], moving=qT)  # [pools, (b, h)]
+        r = nl.ndarray((PMAX, TB, BH), dtype=f32, buffer=nl.sbuf)  # relu(s 128^-0.5)
+        nisa.activation(dst=r[:, 0:tn, :], op=nl.relu, data=ps_s[:, 0:tn, :], scale=IDX_D ** -0.5)
+        nisa.tensor_tensor(dst=r[:, 0:tn, :], data1=r[:, 0:tn, :], data2=wb.expand_dim(1).broadcast(1, tn),
+                           op=nl.multiply, engine=vec)
+        nisa.tensor_reduce(dst=S[:, :, t0:t0 + tn].permute((0, 2, 1)),
+                           data=r[:, 0:tn, :].reshape((PMAX, tn, Bp, IDX_H)), op=nl.add, axis=3)
+    return S
+
+
+def _local(sc, base_r, start, cp, debug, cand, qk):
+    """The local select body (`cp_local_select_tkg`; cand = 1: `cp_local_select_cand_tkg`; qk = (q, wts, pkc):
+    `cp_local_select_qk_tkg`)."""
+    if qk is None:
+        B, Pl = sc.shape
+    else:
+        B = qk[0].shape[0]
+        Pl = qk[2].shape[1]
+        kernel_assert(tuple(qk[0].shape) == (B, IDX_H, IDX_D) and tuple(qk[1].shape) == (B, IDX_H)
+                      and tuple(qk[2].shape) == (1, Pl, IDX_D),
+                      f"q [B, 32, 128], wts [B, 32], pkc [1, Pl, 128]: {tuple(qk[0].shape)}, {tuple(qk[1].shape)}, "
+                      f"{tuple(qk[2].shape)}")
     nprog, pid, Bp = _programs(B)
     kernel_assert(tuple(base_r.shape) == (B,) and tuple(start.shape) == (B,),
                   f"base_r / start must be [B], got {tuple(base_r.shape)}, {tuple(start.shape)}")
@@ -258,8 +387,10 @@ def cp_local_select_tkg(sc, base_r, start, cp, debug=0):
     vec, pool = nisa.engine.vector, nisa.engine.gpsimd
 
     sel_out = nl.ndarray((B, TOPK), dtype=i32, buffer=nl.shared_hbm)
+    cand_out = nl.ndarray((B, 2, TOPK), dtype=f32, buffer=nl.shared_hbm) if cand else None
     if debug:
         pick_out = nl.ndarray((B, Pl), dtype=f32, buffer=nl.shared_hbm)
+        sc_out = nl.ndarray((B, Pl), dtype=f32, buffer=nl.shared_hbm) if qk is not None else None
 
     ones_b = _consts()
     ustrict = nl.ndarray((PMAX, PMAX), dtype=bf16, buffer=nl.sbuf)  # [p', p] = 1 iff p' < p: exclusive prefix
@@ -288,9 +419,14 @@ def cp_local_select_tkg(sc, base_r, start, cp, debug=0):
 
     n, r0 = Bp, 0  # all the program's rows at once
     # ---- the scores: S[p, b, t] = sc[b0 + r0 + b, p * NT + t] (one contiguous NT run per partition and row)
-    S_sb = nl.ndarray((PMAX, n, NT), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=S_sb, src=sc.ap(pattern=[[NT, PMAX], [Pl, n], [1, NT]], offset=(b0 + r0) * Pl))
-    _, vrow = _row_vals(base_r, start, B, n, b0 + r0, cp)
+    if qk is None:
+        S_sb = nl.ndarray((PMAX, n, NT), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=S_sb, src=sc.ap(pattern=[[NT, PMAX], [Pl, n], [1, NT]], offset=(b0 + r0) * Pl))
+    else:  # issue #21: the scores in the kernel
+        S_sb = _scores(qk[0], qk[1], qk[2], B, n, b0 + r0, NT, ones_b)
+        if debug:
+            nisa.dma_copy(dst=sc_out.ap(pattern=[[NT, PMAX], [Pl, n], [1, NT]], offset=(b0 + r0) * Pl), src=S_sb)
+    rrow, vrow = _row_vals(base_r, start, B, n, b0 + r0, cp)
 
     vb = _bcast(vrow, n, ones_b)  # [128, n] vlim on every partition
     vis = nl.ndarray((PMAX, n, NT), dtype=f32, buffer=nl.sbuf)
@@ -341,10 +477,15 @@ def cp_local_select_tkg(sc, base_r, start, cp, debug=0):
     nisa.tensor_tensor(dst=final, data1=pick, data2=dv, op=nl.add, engine=vec)
     if debug:
         nisa.dma_copy(dst=pick_out.ap(pattern=[[NT, PMAX], [Pl, n], [1, NT]], offset=(b0 + r0) * Pl), src=final)
-    _compact_mm(final, seg, CUM, kio, kk, ones_b, ustrict, sel_out, b0 + r0, r0, n, NT, KT)
-    if debug:
-        return sel_out, pick_out
-    return sel_out
+    cd = None
+    if cand:  # issue #21: the scores' exact bf16 split (the candidates' one-hot gather) and the rank on every partition
+        parts = [nl.ndarray((PMAX, n, NT), dtype=bf16, buffer=nl.sbuf) for _ in range(3)]
+        _split3(parts, S_sb, nl.ndarray((PMAX, n, NT), dtype=f32, buffer=nl.sbuf))
+        cd = dict(parts=parts, rb=_bcast(rrow, n, ones_b), out=cand_out, cp=cp)
+    _compact_mm(final, seg, CUM, kio, kk, ones_b, ustrict, sel_out, b0 + r0, r0, n, NT, KT, cand=cd)
+    outs = (sel_out,) + ((cand_out,) if cand else ()) + ((sc_out,) if debug and qk is not None else ()) + (
+        (pick_out,) if debug else ())
+    return outs[0] if len(outs) == 1 else outs
 
 
 def cp_merge_select_tkg(g, base_r, cp, debug=0):

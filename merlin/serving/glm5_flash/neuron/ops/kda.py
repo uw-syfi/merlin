@@ -102,8 +102,8 @@ IMPLS = {
         "nki": "kda_prefill(impl='nki', default from round 9 to plan 22; now the control of 'nki_f'): fused in-proj GEMM + NKI fusion barrier, fp32 "
                "conv/SiLU (plan 5: no barrier after it), one-hot conv-state select, then ONE NKI kernel per token "
                "block (plan 5: kda_prefill_nki.kda_prefill_tkg2, round 10's math software-pipelined across chunks; "
-               "issue 18: its bitwise 'bd' form kda_prefill_tkg2_bd, the per-head scales on "
-               "VectorE and the Schur rounds of each head pair on one block-diagonal [128, 128] operand; "
+               "issue 18's 'bd' form kda_prefill_tkg2_bd is named only, impl 'nki2_bd': not served, see "
+               "PREFILL_KERNEL; "
                "grid 2: l2norm, gate, beta, chunk-64 fp32 WY core with S in SBUF, gated RMSNorm -> bf16 o_proj input; "
                "the gate products f_b(f_a), g_b(g_a) fp32 since round 10, as the compiled torch path) and the o_proj "
                "GEMM (fp32 output since round 13); token blocks of BLOCK_HT // Hl rows",
@@ -316,12 +316,11 @@ def _make_hbm_copy():
 _HBM_COPY = _make_hbm_copy()  # built at import time: defining an nki.jit kernel while dynamo traces fails
 
 
-# issue 18: impl "nki" (and the NKI-front impls' core) serves `kda_prefill_tkg2_bd`, the per-head beta scales on
-# VectorE and the Schur inverse rounds of each head pair on one block-diagonal [128, 128] operand (half the fp32
-# TensorE instructions; the pair blocks written / read in place across partitions 64-127). Bitwise plan 5's tkg2
-# (`impl="nki2_as"`, retained by name) on device (one LNC2 core, kernel alone), T 2048 / 4096 / 8192: 1213.1 / 2387.9
-# / 4786.4 us vs tkg2 1384.5 / 2683.0 / 5479.4 (kda.md "Issue 18")
-PREFILL_KERNEL = "kda_prefill_tkg2_bd"
+# impl "nki" (and the NKI-front impls' core) serves plan 5's `kda_prefill_tkg2`. Issue 18's faster
+# `kda_prefill_tkg2_bd` (impl "nki2_bd": -11 to -13 % kernel time) is not served: bitwise tkg2 in its kernel-alone
+# device runs, it changed the served model's output on the 8k1k C32 isolation probe (request 5 lost its passkey;
+# tkg2 restores it), kda.md "Issue 18"
+PREFILL_KERNEL = "kda_prefill_tkg2"
 
 
 def _make_prefill_kernel(name: str = PREFILL_KERNEL):
@@ -361,9 +360,9 @@ _FRONT_KS = {impl: _make_front_kernel(spec[0]) for impl, spec in FRONT_KERNELS.i
 # bench variants (same contract as impl "nki")
 PREFILL_KERNEL_NAMES = {"nki_r10": "kda_prefill_tkg", "nki2_hi_pair": "kda_prefill_tkg2_hi_pair",
                         "nki2_vs": "kda_prefill_tkg2_vs", "nki3": "kda_prefill_tkg3",
-                        "nki2_as": "kda_prefill_tkg2",  # issue 18: plan 5's served kernel (ScalarE scales), the control
+                        "nki2_as": "kda_prefill_tkg2",  # impl "nki"'s kernel (PREFILL_KERNEL) by name
                         "nki2_s16": "kda_prefill_tkg2_s16",  # issue 18: stacked Schur rounds (bitwise; measured slower)
-                        "nki2_bd": "kda_prefill_tkg2_bd"}  # issue 18: impl "nki"'s kernel by name
+                        "nki2_bd": "kda_prefill_tkg2_bd"}  # issue 18 (not served: see PREFILL_KERNEL)
 CONV_IN_KERNEL = ("nki3",)  # impls whose kernel runs the causal conv + SiLU itself (kda_prefill_tkg3's arguments)
 _PREFILL_KS = {impl: _make_prefill_kernel(n) for impl, n in PREFILL_KERNEL_NAMES.items()}
 PREFILL_PROGS = 2  # LNC2 grid: program p owns heads [p * Hl/2, (p + 1) * Hl/2)
@@ -1186,9 +1185,6 @@ def kda_decode_in_place_pair(x, w, conv_pool, ssm_pool, slots, slots_out, with_y
 
 
 _FUSED_K_IP_QUAD = _make_fused_decode_kernel_ip_p20("kda_decode_fused_tkg_ip_q_quad")  # c8-mtp plan 1: k = 3 verify
-# c32r1 plan 2: rows per quad-kernel call (0: one call over all B rows; 8: B = 16 as two calls of 8 rows = 2 chains each,
-# the C8 / C16 k = 3 shape). The calls own disjoint chains, so their in-place pool writes are disjoint (but scratch 0).
-QUAD_SPLIT = 0
 
 
 def kda_decode_in_place_chain(x, w, conv_pool, ssm_pool, slots, slots_out, n: int, with_yin: bool = False,
@@ -1208,18 +1204,12 @@ def kda_decode_in_place_chain(x, w, conv_pool, ssm_pool, slots, slots_out, n: in
         raise RuntimeError("kda_decode_in_place_chain needs the fused NKI kernel (nki / libtorch_neuronx_lite missing)")
     S = conv_pool.shape[0]
     B = x.shape[0]
-    step = QUAD_SPLIT if QUAD_SPLIT and B > QUAD_SPLIT and B % QUAD_SPLIT == 0 and QUAD_SPLIT % n == 0 else B
-    outs = []
-    for r0 in range(0, B, step):
-        sl, so = slots.reshape(-1)[r0:r0 + step], slots_out.reshape(-1)[r0:r0 + step]
-        args = decode_fused_args(x[r0:r0 + step], w, conv_pool, ssm_pool, sl, slots_clamped)
-        args = args[:6] + (decode_slots(so, S, step, slots_clamped),) + args[6:]
-        parts, yq, yinx = chain_kernel(4, step)[DECODE_PROGS](*args)
-        outs.append((sum_parts(parts), yq, yinx))
-    partial = outs[0][0] if len(outs) == 1 else torch.cat([o[0] for o in outs], 0)
+    args = decode_fused_args(x, w, conv_pool, ssm_pool, slots, slots_clamped)
+    args = args[:6] + (decode_slots(slots_out, S, B, slots_clamped),) + args[6:]
+    parts, yq, yinx = chain_kernel(4, B)[DECODE_PROGS](*args)
+    partial = sum_parts(parts)
     if with_yin:
-        yin = [torch.cat([o[1], o[2]], dim=1) for o in outs]
-        return partial, (yin[0] if len(yin) == 1 else torch.cat(yin, 0))
+        return partial, torch.cat([yq, yinx], dim=1)
     return partial
 
 

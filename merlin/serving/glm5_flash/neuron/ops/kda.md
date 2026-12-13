@@ -1178,9 +1178,16 @@ and 9; the startup self-test kda_decode_in_place runs the served kernel (its log
 
 ## Issue 18: small-batch decode dispatch, the hoisted slot clamp, the decode tail and the paired Schur rounds
 
-**Serving defaults vs. opt-in.** The bitwise-identical kernel wins (`kda_prefill_tkg2_bd` as `PREFILL_KERNEL`,
-`ip_n` at `B <= DECODE_IP_SMALL_B = 8`, and stage B + N chains at `B <= CHAIN_SMALL_B = 4`) are served directly
-without extra env flags (`impl="nki2_as"` and `DECODE_IP_KERNEL` remain available as controls). Only the hoisted
+**Serving defaults vs. opt-in.** The decode wins (`ip_n` at `B <= DECODE_IP_SMALL_B = 8` and stage B + N chains at
+`B <= CHAIN_SMALL_B = 4`) are served directly without extra env flags (`DECODE_IP_KERNEL` remains available as a
+control). The prefill kernel `kda_prefill_tkg2_bd` is **not served**: `PREFILL_KERNEL` stays plan 5's
+`kda_prefill_tkg2`, and tkg2_bd is reachable as impl `"nki2_bd"` only. Bitwise tkg2 in the kernel-alone device runs
+below, it still changed the served model's output on device: on the 8k1k C32 service (two replicas of TP8 x DP4),
+the isolation probe's request 5 (8 concurrent ~2.9k-token passkey prompts) answered `' a 5-digit number in this
+case'` instead of its key in two of two checks, and the same commit with only `PREFILL_KERNEL = "kda_prefill_tkg2"`
+answered `' 19494.</think>The pass'` (the pre-issue-18 text). The AgentX C32 service passed its isolation probe with
+tkg2_bd, so the divergence depends on the prefill shapes; which of the two changes (the VectorE scales or the
+block-diagonal Schur rounds) causes it is open. Only the hoisted
 slot clamp stays opt-in (`GLM_KDA_SLOTS_PRECLAMPED=1`, default off), because multi-layer block regions measured a
 mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster at B 32 in a 4-layer region).
 
@@ -1232,7 +1239,7 @@ mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster a
   ACT 119.7 vs 119.8), and fewer, larger partial stores lose (per 4 / 8 chunks: 119.6 / 121.3 vs 118.8). Not kept.
   (Stage B does not compile for B = 1 with this host's compiler (verifier: checkMatmultOutputs), before and after the
   issue's changes.)
-- **Prefill (item 4).** `kda_prefill_tkg2_bd` (default `PREFILL_KERNEL`), bitwise plan 5's tkg2 (z and the state) on device:
+- **Prefill (item 4).** `kda_prefill_tkg2_bd` (impl `"nki2_bd"`, not served: see above), bitwise plan 5's tkg2 (z and the state) on device:
   T 2048 / 4096 / 8192 1213.1 / 2387.9 / 4786.4 us vs tkg2_vs 1335.8 / 2636.3 / 5250.2 vs tkg2 1384.5 / 2683.0 / 5479.4
   (-12.4 / -11.0 / -12.6 % vs tkg2). Two changes:
   - "vs" (plan 5's per-head beta scales on VectorE instead of ScalarE: fewer activation-table switches): -3.5 / -1.8 /
@@ -1262,3 +1269,57 @@ mixed tradeoff on silicon (issue 18 comment: 16 us slower at B 8, 38 us faster a
   B 8 decode (expected about -0.25 ms: 34 x (2.6 kernel + 4.7 clamp) us), the solo uc-c1 verify (clamp + the B 4
   quad: about 34 x (4.7 + 12) us = -0.57 ms) and the 8k1k prefill step (the KDA kernel ~12 % faster than tkg2: 34 x
   (5479 - 4786) us = -23.6 ms per 8192-row step, if the step runs the kernel at T 8192 per layer).
+
+## Latency layout (l64): the fused decode kernels at Hl 2 (`kda_hl2.py`) and stage A's chain mode
+
+The KDA decode of the 64-rank latency layout (`decode_layout="l64"`, TP32: 2 heads per rank, one per LNC2 program;
+profile C1, wired in a later PR):
+- `kda_hl2.ip_kernel()`: stage A in place, every KDA layer;
+- `kda_hl2.chain_kernel()` + `chain_args`: the C1 MTP verify, the k + 1 rows of one request.
+
+Ported from glm5-trn2 00974375 (`ops/kda_hl2.py` c5cd3cdf; the chain mode afef5453). Stage B and its pair / quad
+chains do not run at Hp 1: their selector matmuls contract over 128 partitions against 32 Hp.
+
+**Hl-2 arm of the production kernel.** At Hp 1 a program has NT = 5 in-projection tiles, fewer than RING = 6.
+`_fused_decode` then runs its Hl-2 arm, chosen by the shapes alone (no separate kernel, no flag):
+- `NR = min(RING, NT)` ring slots: one per tile, x staged in the last, which its tile refills after the transposes;
+- the o_proj^T heads load right behind the last tile (`NT == NR`: no ring refill follows);
+- x^T's PSUM columns are padded to even at odd B. neuronx-cc rejects the B 1 transposes otherwise (NCC_INLA001
+  "PSUM access must be 4 byte aligned", glm-8k1k-c1 j3 / j4).
+
+Every compute instruction is the one the Hl-8 calls run. For the "dp" layout (Hl 8: NT 14 > RING; even B) none of the
+three applies: `NR == RING`, the o_proj^T load stays behind the last ring refill, and the padded PSUM tile has the
+same B columns, so its calls are unchanged. The campaign (and the first version of this port) built the Hl-2 variant
+by patching the module's source text into a temp-file module; the arm replaces that.
+
+**Chain mode** (`kda_decode_fused_tkg_ip_a_chain`, in `kda_decode_fused_nki.py`). Merlin's pair / quad chain
+machinery (stage B) is extended to stage A with one chain of all B rows (2 <= B <= NSB_ALL):
+- one SBUF state tile, updated row after row;
+- row b > 0's conv old taps are row b - 1's taps 1..3;
+- the recurrences run in row order;
+- row b's post-row state and taps go to slots_out[b], distinct from the input slot (read once, unchanged).
+
+It makes the campaign chain kernel's calls except the state tile, [128, 1, Hp, 128] instead of B rows of which the
+campaign used one. Outputs and pools are bitwise equal at B 2 / 4 / 6. Every existing entry of the module (all 18 at
+B 8 / 16, the 14 that build at B 1) makes the same calls as before with bitwise outputs and pools. The NEFFs of the
+served ip_n / ip_q / ip_q_quad (B 8) differ only in debug info and their output path.
+
+**Measured (campaign, Trn2, 64 ranks).**
+- glm-8k1k-c1 j53: the 4-row verify with the chain kernel takes 19.69 ms, against C4's non-chain 4-row step at
+  19.51 ms.
+- glm-8k1k-c1-mtp j3 / j4 (service): the device self-test `mtp_kda` (chain vs sequential one-row calls) passes
+  bitwise.
+- glm-8k1k-c1-mtp j18 NTFF: KDA goes from 1.25 ms in the R1 step to 1.69 ms in the 4-row verify.
+- glm-8k1k-c1-mtp j16: R5 costs most of R6 (the chain runs 5 sequential rows).
+- Not built: double-buffered chain state tiles (perf-sim 46.8 -> 45.3 us: the state store's WAR is not the chain's
+  cost).
+
+**CPU checks (`tests/test_kda_hl2.py`).** Simulator, on synthetic Hl-2 shards and the checkpoint's layer-4 TP32 shards
+(ranks 0 / 21):
+- `ip_kernel()` at B 1 / 2 / 4 / 8 against the compiled-torch stand-in from its own yin: state <= 1e-5, partial
+  <= 5e-4, conv bitwise.
+- The chain is bitwise B sequential `ip_kernel()` steps at the same moving width, at B 2 / 4 / 5 / 6. The campaign
+  compared it against one-row calls within 1e-6, with an xfail, because the simulator's matmuls depend on B.
+- BIRSim: the ip kernel at B 1 and the chain at B 4 against the simulator.
+
+**Dropped.** The Hl-2 copy form (`kernels()`, the stage-1 bench's) and the source-patched variant module.

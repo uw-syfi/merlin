@@ -18,8 +18,8 @@ def upto(x, w, cache, tab, positions, seq_end, block_table, stage, select_impl="
         return q, gate, q_idx
     tvalid = pos < seq_end.view(1, 1)
     slots = qsa.token_slots(bt, pos, tvalid)
-    qsa.cache_write(cache["k"], slots, k); qsa.cache_write(cache["v"], slots, v); qsa.cache_write(cache["raw"], slots, raw_k)
-    qsa.indexer_compress_write(cache, w, tab, bt, pos[:, 0] // 4, T // 4 + 1, seq_end.view(1))
+    qsa.cache_write(cache["k"], slots, k); qsa.cache_write(cache["v"], slots, v)
+    qsa.indexer_compress_write(cache, w, tab, bt, pos, raw_k, pos[:, 0] // 4, T // 4 + 1, seq_end.view(1))
     if stage == "write":
         return q, gate, q_idx
     comp_ctx = qsa.gather_context(cache["comp"], bt)

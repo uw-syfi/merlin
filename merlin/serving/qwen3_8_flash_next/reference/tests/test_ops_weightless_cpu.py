@@ -1,11 +1,10 @@
-"""Weightless Tier-1 CPU unit tests for Qwen3.8-Flash-Next reference ops & service profiles (no weights or SDK)."""
+"""Weightless Tier-1 CPU unit tests for Qwen3.8-Flash-Next reference ops (no weights or SDK)."""
 
 from __future__ import annotations
 
 import torch
 
 from merlin.serving.qwen3_8_flash_next.reference.ops import gdn, moe, norms, rope
-from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES, WORLD
 
 
 def test_gdn_chunked_matches_recurrent():
@@ -53,11 +52,3 @@ def test_norms_and_rope():
     cos, sin = rope.rope_cos_sin(pos, rotary_dim=16, theta=10000.0)
     y = rope.apply_rope_neox(x, cos, sin)
     assert y.shape == x.shape and torch.isfinite(y).all()
-
-
-def test_service_profiles_invariants():
-    assert set(PROFILES) == {"A", "B"}
-    for name, p in PROFILES.items():
-        assert p.attn_dp * p.attn_tp == WORLD, name
-        cfg = p.config_json()
-        assert cfg["profile"] == name

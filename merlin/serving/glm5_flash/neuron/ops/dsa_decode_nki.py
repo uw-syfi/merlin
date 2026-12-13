@@ -53,8 +53,19 @@ Per program (static unroll, no `fori_loop`):
   arms      K2 (`dsa_decode_tkg_k2`): K1 with softmax groups of 4 rows over the same min(Bp, 8) gather buffers (group
             2's logits can overlap group 1's softmax). K3 (`dsa_decode_tkg_k3`, bench only): K1 + W_uv applied from o^T
             (stationary o^T[:, c, head h's rows] [128 d, G], moving w_uv^T[h, c] [128 d, 256], 4 chunks in fp32 PSUM)
-            -> o [B, Hl, 256]. Every entry is a thin wrapper whose own text names its arm and the impl revision (the NKI
-            compile cache keys on the entry's source only).
+            -> o [B, Hl, 256]. ISO (`dsa_decode_tkg_iso`, the latency layout's multi-row decode): K1 with the
+            row-position-independent denominators below. LSE_CP (`dsa_decode_tkg_lse_cp`, the CP-8 decode site at
+            `dsa.CP_FUSE` >= 1): `dsa_decode_tkg_lse` with (idxT, orow, bias) built in the kernel from the raw
+            selection (`_cp_args`, which also clamps the ids). Every entry is a thin wrapper whose own text names its
+            arm and the impl revision (the NKI compile cache keys on the entry's source only).
+  iso       a row's tail tokens sit on partitions 4 b'..4 b' + 3 (b' = its program-local index), so in the denominators
+            above its tail weights are added into those partitions' 16-block selection sums before the partition sum
+            and their rounding depends on b' (and on nothing else). ISO zeroes the tail block of E once P = bf16(E) is
+            taken (an exact +0.0: the per-partition sums cover the 16 selection blocks, pool p on partition p for
+            every b'), splits the tail weights [128, (row, h)] exactly into 3 bf16 parts of their own and accumulates
+            their partition sums into the same PSUM denominators after the selection's: every value a row's
+            denominator adds is then independent of b' (its 4 tail weights on its own partitions, an exact 0 on every
+            other partition) and of its batch mates. o differs from K1's only in the denominators' rounding.
 Dropped keys get -1e30 added (their exp is exactly 0; every row keeps >= 1 key: the open pool's token pos when
 (pos + 1) % 4 != 0, else the just-completed pool, which is visible and therefore selected).
 
@@ -82,6 +93,7 @@ NBLK = NTOK + 1  # + the open pool's tail block
 GROUP_MAX = 8  # rows per softmax group (each row's gathered tiles stay resident: 16 KiB per partition)
 TR_BANK = 8  # bf16 [128, 128] transposes per PSUM bank (2 KiB per partition)
 V_UV = 256  # W_uv output width (V_DIM), arm K3
+TAIL_MASK = 511  # issue #21 (`_cp_args`): the open pool's index inside its page (op & 511)
 NEG = -1.0e30  # additive mask: s + NEG == NEG for every finite logit, exp(NEG - max) == 0
 # DGE of the vector-offset gathers: moe_cte's default form (no dge_mode; neuronx-cc generates the descriptors on the
 # software DGE). HWDGE cannot take a vector offset: the NKI front end rejects it ("dma_copy_indirect only supports
@@ -138,10 +150,143 @@ def dsa_decode_tkg_lse(q_lat, lat_rows, idxT, orow, bias):
     return _decode(q_lat, lat_rows, idxT, orow, bias, flip=True, sgroup=GROUP_MAX, rev="s3a.1", lse=True)
 
 
-def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, lse=False):
+def dsa_decode_tkg_iso(q_lat, lat_rows, idxT, orow, bias):
+    """Arm K1 with row-position-independent denominators (module docstring "iso"; impl rev iso.1): each row's o_lat is
+    bitwise the same at every position in the call and with any batch mates. The latency layout's (l64) decode
+    attention at R > 1 rows (C2 / C4 and the C1 MTP verify), `dsa.decode_iso_kernel`."""
+    return _decode(q_lat, lat_rows, idxT, orow, bias, flip=True, sgroup=GROUP_MAX, rev="iso.1", iso=True)
+
+
+def dsa_decode_tkg_lse_cp(q_lat, lat_rows, sel, keep, base_r, start, cp):
+    """Issue #21 (`dsa.CP_FUSE` >= 1, impl rev i21.1): `dsa_decode_tkg_lse` with its (idxT, orow, bias) built in the
+    kernel from the CP decode site's raw selection: sel [B, 512] int32 (the local select kernel's ids, -1 pads), keep
+    [B, 512] fp32 0 / 1 (the merge kernel's verdict), base_r / start [B] int32 (the arena keyword base + tp_rank, the
+    rows' positions), cp static (a power of two) -> (o_lat, stats), bitwise `dsa_decode_tkg_lse` on
+    `dsa.decode_kernel_args_cp`'s arguments (`_cp_args`)."""
+    return _decode(q_lat, lat_rows, None, None, None, flip=True, sgroup=GROUP_MAX, rev="i21.1", lse=True,
+                   cpa=(sel, keep, base_r, start, cp))
+
+
+def _bcast_row(row, n, ones1):
+    """[1, n] fp32 on partition 0 (values exact in fp32) -> [128, n] fp32 on every partition, exactly: an exact bf16
+    3-way split and K = 1 ones matmuls accumulated in fp32 PSUM (`dsa_cp_select_nki._bcast`)."""
+    f32, bf16 = nl.float32, nl.bfloat16
+    parts = [nl.ndarray((1, n), dtype=bf16, buffer=nl.sbuf) for _ in range(3)]
+    _split3(parts, row, nl.ndarray((1, n), dtype=f32, buffer=nl.sbuf))
+    ps = nl.ndarray((PMAX, n), dtype=f32, buffer=nl.psum)
+    for k in range(3):
+        nisa.nc_matmul(dst=ps, stationary=ones1, moving=parts[k], accumulate=k > 0)
+    out = nl.ndarray((PMAX, n), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=out, src=ps, engine=nisa.engine.vector)
+    return out
+
+
+def _cp_args(cpa, B, Bp, pid, NR):
+    """Issue #21: the program's (idx_sb [128, Bp * NT] int32, bias_sb [128, Bp, NT + 1] fp32, orow_sb [1, Bp] int32)
+    from cpa = (sel, keep, base_r, start, cp), the values `dsa.decode_kernel_args_cp` builds in torch (`cp_decode`):
+
+        pb    = (base_r >> log2(2048 cp)) << 9          the extent's first physical pool row (base = base_r - rank)
+        on    = sel >= 0 and keep > 0                   rows = clamp(on ? pb + sel : pb, 0, NR - 1), bias = on ? 0 : NEG
+        op    = (start + 1) >> 2, pg = (4 op) >> 11     the open pool and its page inside the extent
+        own   = (pg & (cp - 1)) == (base_r & (cp - 1))  this rank holds the open pool's page
+        orow  = clamp(own ? pb + ((pg >> log2 cp) << 9) + (op & 511) : 0, 0, NR - 1)
+        tail  = [p, b] 0 iff p >> 2 == b and (p & 3) < (own ? (start + 1) & 3 : 0), else NEG
+
+    Integers by bitvec ops on int32 tiles, sums through the fp32 ALU (every value < 2^24: exact); the per-row values
+    reach every partition by `_bcast_row`. sel / keep are read with a static element-strided pattern (entry 128 g + p
+    of row b on partition p, column (b, g)): no runtime offset."""
+    sel, keep, base_r, start, cp = cpa
+    f32, i32, bf16 = nl.float32, nl.int32, nl.bfloat16
+    vec = nisa.engine.vector
+    kernel_assert(cp > 1 and cp & (cp - 1) == 0, f"cp must be a power of two > 1, got {cp}")
+    kernel_assert(tuple(sel.shape) == (B, NT * PMAX) and tuple(keep.shape) == (B, NT * PMAX)
+                  and tuple(base_r.shape) == (B,) and tuple(start.shape) == (B,),
+                  f"sel / keep [B, 512], base_r / start [B]: {tuple(sel.shape)}, {tuple(keep.shape)}, "
+                  f"{tuple(base_r.shape)}, {tuple(start.shape)}")
+    lg = cp.bit_length() - 1
+    b0 = pid * Bp
+    last = float(NR - 1)
+    # ---- per-row values on partition 0
+    b_i = nl.ndarray((1, Bp), dtype=i32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=b_i, src=base_r.ap(pattern=[[B, 1], [1, Bp]], offset=b0))
+    s_i = nl.ndarray((1, Bp), dtype=i32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=s_i, src=start.ap(pattern=[[B, 1], [1, Bp]], offset=b0))
+
+    def iop(src, op, v):
+        t = nl.ndarray((1, Bp), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=t, data=src, op0=op, operand0=v, engine=vec)
+        return t
+
+    rk = iop(b_i, nl.bitwise_and, cp - 1)
+    pb = iop(iop(b_i, nl.right_shift, 11 + lg), nl.left_shift, 9)
+    p1 = iop(s_i, nl.add, 1.0)  # start + 1 (fp32 ALU: exact)
+    op_ = iop(p1, nl.right_shift, 2)
+    pg = iop(op_, nl.right_shift, 9)  # (4 op) >> 11
+    own = nl.ndarray((1, Bp), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=own, data1=iop(pg, nl.bitwise_and, cp - 1), data2=rk, op=nl.equal, engine=vec)
+    tr = nl.ndarray((1, Bp), dtype=f32, buffer=nl.sbuf)  # pb + ((pg >> lg) << 9) + (op & 511)
+    nisa.tensor_tensor(dst=tr, data1=iop(iop(pg, nl.right_shift, lg), nl.left_shift, 9),
+                       data2=iop(op_, nl.bitwise_and, TAIL_MASK), op=nl.add, engine=vec)
+    nisa.tensor_tensor(dst=tr, data1=tr, data2=pb, op=nl.add, engine=vec)
+    nisa.tensor_tensor(dst=tr, data1=tr, data2=own, op=nl.multiply, engine=vec)
+    nisa.tensor_scalar(dst=tr, data=tr, op0=nl.maximum, operand0=0.0, op1=nl.minimum, operand1=last, engine=vec)
+    orow_sb = nl.ndarray((1, Bp), dtype=i32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=orow_sb, src=tr, engine=vec)
+    row = nl.ndarray((1, 2 * Bp), dtype=f32, buffer=nl.sbuf)  # [pb | tail count]
+    nisa.tensor_copy(dst=row[:, 0:Bp], src=pb, engine=vec)
+    nisa.tensor_tensor(dst=row[:, Bp:2 * Bp], data1=iop(p1, nl.bitwise_and, KPOOL - 1), data2=own, op=nl.multiply,
+                       engine=vec)
+    ones1 = nl.ndarray((1, PMAX), dtype=bf16, buffer=nl.sbuf)
+    nisa.memset(dst=ones1, value=1.0)
+    rb = _bcast_row(row, 2 * Bp, ones1)  # [128, 2 Bp] on every partition
+
+    # ---- the selection entries: [p, b, g] = entry 128 g + p of program row b
+    sel_sb = nl.ndarray((PMAX, Bp, NT), dtype=i32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=sel_sb, src=sel.ap(pattern=[[1, PMAX], [NT * PMAX, Bp], [PMAX, NT]], offset=b0 * NT * PMAX))
+    kp_sb = nl.ndarray((PMAX, Bp, NT), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=kp_sb, src=keep.ap(pattern=[[1, PMAX], [NT * PMAX, Bp], [PMAX, NT]], offset=b0 * NT * PMAX))
+    sf = nl.ndarray((PMAX, Bp, NT), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=sf, src=sel_sb, engine=vec)
+    on = nl.ndarray((PMAX, Bp, NT), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=on, data=sf, op0=nl.greater_equal, operand0=0.0, engine=vec)
+    k1 = nl.ndarray((PMAX, Bp, NT), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=k1, data=kp_sb, op0=nl.greater, operand0=0.0, engine=vec)
+    nisa.tensor_tensor(dst=on, data1=on, data2=k1, op=nl.multiply, engine=vec)
+    rows = nl.ndarray((PMAX, Bp, NT), dtype=f32, buffer=nl.sbuf)  # pb + on * sel, clamped
+    nisa.tensor_tensor(dst=rows, data1=sf, data2=on, op=nl.multiply, engine=vec)
+    nisa.tensor_tensor(dst=rows, data1=rows, data2=rb[:, 0:Bp].expand_dim(2).broadcast(2, NT), op=nl.add, engine=vec)
+    nisa.tensor_scalar(dst=rows, data=rows, op0=nl.maximum, operand0=0.0, op1=nl.minimum, operand1=last, engine=vec)
+    idx_sb = nl.ndarray((PMAX, Bp * NT), dtype=i32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=idx_sb, src=rows.reshape((PMAX, Bp * NT)), engine=vec)
+    bias_sb = nl.ndarray((PMAX, Bp, NT + 1), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=bias_sb[:, :, 0:NT], data=on, op0=nl.subtract, operand0=1.0, op1=nl.multiply,
+                       operand1=-NEG, engine=vec)
+    # ---- the tail block: partition p holds token p & 3 of program row p >> 2
+    pi = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+    nisa.iota(dst=pi, pattern=[[0, 1]], offset=0, channel_multiplier=1)
+    pqi = nl.ndarray((PMAX, 2), dtype=i32, buffer=nl.sbuf)  # [p >> 2 | p & 3]
+    nisa.tensor_scalar(dst=pqi[:, 0:1], data=pi, op0=nl.right_shift, operand0=2, engine=vec)
+    nisa.tensor_scalar(dst=pqi[:, 1:2], data=pi, op0=nl.bitwise_and, operand0=KPOOL - 1, engine=vec)
+    pq = nl.ndarray((PMAX, 2), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=pq, src=pqi, engine=vec)
+    bcol = nl.ndarray((PMAX, Bp), dtype=f32, buffer=nl.sbuf)  # [., b] = b
+    nisa.iota(dst=bcol, pattern=[[1, Bp]], offset=0, channel_multiplier=0)
+    tk = nl.ndarray((PMAX, Bp), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=tk, data=bcol, op0=nl.equal, operand0=pq[:, 0:1], engine=vec)
+    tl_ = nl.ndarray((PMAX, Bp), dtype=f32, buffer=nl.sbuf)  # (p & 3) < count
+    nisa.tensor_scalar(dst=tl_, data=rb[:, Bp:2 * Bp], op0=nl.greater, operand0=pq[:, 1:2], engine=vec)
+    nisa.tensor_tensor(dst=tk, data1=tk, data2=tl_, op=nl.multiply, engine=vec)
+    nisa.tensor_scalar(dst=bias_sb[:, :, NT], data=tk, op0=nl.subtract, operand0=1.0, op1=nl.multiply,
+                       operand1=-NEG, engine=vec)
+    return idx_sb, bias_sb, orow_sb
+
+
+def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, lse=False, iso=False, cpa=None):
     """The kernel body; `flip` (P x lat orientation), `sgroup` (rows per softmax group) and `w_uvT` (in-kernel W_uv)
     pick the arm (module docstring); `rev` only tags the entries' source text; `lse` (AgentX stage 3a) adds the
-    statistics output (`dsa_decode_tkg_lse`)."""
+    statistics output (`dsa_decode_tkg_lse`); `iso` sums the open-pool tail weights apart (`dsa_decode_tkg_iso`);
+    `cpa` builds (idxT, orow, bias) in the kernel from the CP decode site's selection (`dsa_decode_tkg_lse_cp`,
+    `_cp_args`). No entry combines `iso` with `cpa`."""
     B, Hl, Rq = q_lat.shape
     NR, W = lat_rows.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
@@ -153,15 +298,18 @@ def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, ls
     BH = Bp * Hl
     kernel_assert(0 < BH <= PMAX and 0 < KPOOL * Bp <= PMAX and NCH * BH <= 2 * R,
                   f"dsa_decode_tkg needs (B / {nprog}) * Hl <= 128: B={B}, Hl={Hl}")
-    kernel_assert(tuple(idxT.shape) == (PMAX, B * NT) and tuple(orow.shape) == (1, B)
-                  and tuple(bias.shape) == (PMAX, B * (NT + 1)),
-                  f"idxT / orow / bias shapes {tuple(idxT.shape)} / {tuple(orow.shape)} / {tuple(bias.shape)} "
-                  f"(B={B})")
+    kernel_assert(cpa is not None or (tuple(idxT.shape) == (PMAX, B * NT) and tuple(orow.shape) == (1, B)
+                                      and tuple(bias.shape) == (PMAX, B * (NT + 1))),
+                  "idxT / orow / bias shapes " + ("(in-kernel)" if cpa is not None else
+                                                  f"{tuple(idxT.shape)} / {tuple(orow.shape)} / {tuple(bias.shape)}")
+                  + f" (B={B})")
     NB = min(Bp, GROUP_MAX)  # gather buffers (16 KiB per partition each)
     G = min(sgroup, NB)  # rows per softmax group
     kernel_assert(Bp % NB == 0 and NB % G == 0,
                   f"dsa_decode_tkg rows per program {Bp} must be a multiple of the buffers {NB} and of the group {G}")
     kernel_assert(w_uvT is None or flip, "the in-kernel W_uv needs the flipped P x lat (o^T)")
+    kernel_assert(not iso or flip, "the row-position-independent denominators are built on the flipped P x lat (K1)")
+    kernel_assert(not (iso and cpa is not None), "iso (the l64 decode) and cpa (the CP-8 decode site) never combine")
     GH = G * Hl
     T4 = KPOOL * Bp  # tail partitions: token i of program row b on partition 4 b + i
     f32, i32, bf16 = nl.float32, nl.int32, q_lat.dtype
@@ -185,13 +333,16 @@ def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, ls
     # ---- the program's inputs (static DMAs)
     q_sb = nl.ndarray((BH, R), dtype=bf16, buffer=nl.sbuf)  # [(b, h), r]
     nisa.dma_copy(dst=q_sb, src=q_lat.ap(pattern=[[R, BH], [1, R]], offset=pid * BH * R))
-    idx_sb = nl.ndarray((PMAX, Bp * NT), dtype=i32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=idx_sb, src=idxT.ap(pattern=[[B * NT, PMAX], [1, Bp * NT]], offset=pid * Bp * NT))
-    bias_sb = nl.ndarray((PMAX, Bp, NT + 1), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=bias_sb, src=bias.ap(pattern=[[B * (NT + 1), PMAX], [1, Bp * (NT + 1)]],
-                                           offset=pid * Bp * (NT + 1)))
-    orow_sb = nl.ndarray((1, Bp), dtype=i32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=orow_sb, src=orow.ap(pattern=[[B, 1], [1, Bp]], offset=pid * Bp))
+    if cpa is not None:
+        idx_sb, bias_sb, orow_sb = _cp_args(cpa, B, Bp, pid, NR)
+    else:
+        idx_sb = nl.ndarray((PMAX, Bp * NT), dtype=i32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=idx_sb, src=idxT.ap(pattern=[[B * NT, PMAX], [1, Bp * NT]], offset=pid * Bp * NT))
+        bias_sb = nl.ndarray((PMAX, Bp, NT + 1), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=bias_sb, src=bias.ap(pattern=[[B * (NT + 1), PMAX], [1, Bp * (NT + 1)]],
+                                               offset=pid * Bp * (NT + 1)))
+        orow_sb = nl.ndarray((1, Bp), dtype=i32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=orow_sb, src=orow.ap(pattern=[[B, 1], [1, Bp]], offset=pid * Bp))
     ones_row = nl.ndarray((1, PMAX), dtype=f32, buffer=nl.sbuf)  # broadcast stationary
     nisa.memset(dst=ones_row, value=1.0)
     if flip:
@@ -319,10 +470,17 @@ def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, ls
         nisa.activation(dst=E, op=nl.exp, data=E)
         P = nl.ndarray((PMAX, G, NBLK, Hl), dtype=bf16, buffer=nl.sbuf)
         nisa.tensor_copy(dst=P, src=E, engine=nisa.engine.vector)
+        if iso:  # the tail weights apart; the per-partition sums below then cover the 16 selection blocks only
+            et = nl.ndarray((PMAX, G, Hl), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=et, src=E[:, :, NTOK, :], engine=nisa.engine.vector)
+            nisa.memset(dst=E[:, :, NTOK, :], value=0.0)
         rs = nl.ndarray((PMAX, G, Hl), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_reduce(dst=rs, op=nl.add, data=E.permute((0, 1, 3, 2)), axis=3)
         parts = [nl.ndarray((PMAX, G, Hl), dtype=bf16, buffer=nl.sbuf) for _ in range(3)]
         _split3(parts, rs, nl.ndarray((PMAX, G, Hl), dtype=f32, buffer=nl.sbuf))
+        if iso:
+            tparts = [nl.ndarray((PMAX, G, Hl), dtype=bf16, buffer=nl.sbuf) for _ in range(3)]
+            _split3(tparts, et, nl.ndarray((PMAX, G, Hl), dtype=f32, buffer=nl.sbuf))
 
         if not flip:
             ps_d = nl.ndarray((Hl, G), dtype=f32, buffer=nl.psum)  # denominators [h, row]
@@ -352,6 +510,9 @@ def _decode(q_lat, lat_rows, idxT, orow, bias, flip, sgroup, rev, w_uvT=None, ls
         ps_db = nl.ndarray((PMAX, GH), dtype=f32, buffer=nl.psum)
         for k in range(3):
             nisa.nc_matmul(dst=ps_db, stationary=ones_sq, moving=parts[k].reshape((PMAX, GH)), accumulate=k > 0)
+        if iso:  # the tail's partition sums after the selection's, into the same fp32 PSUM denominators
+            for k in range(3):
+                nisa.nc_matmul(dst=ps_db, stationary=ones_sq, moving=tparts[k].reshape((PMAX, GH)), accumulate=True)
         invb = nl.ndarray((PMAX, GH), dtype=f32, buffer=nl.sbuf)
         nisa.reciprocal(dst=invb, data=ps_db)
         if lse:  # AgentX stage 3a: the group's (-max, denominator) per (row, head) column -> stats

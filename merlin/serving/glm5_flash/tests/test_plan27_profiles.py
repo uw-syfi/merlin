@@ -1,5 +1,6 @@
 """Plan 27 (i15): service profiles C1..C128 (`--profile C<N>`: /config profile "C<N>", bench_concurrency N) on today's
-layout and kernels, beside the unchanged default R1.
+layout and kernels, beside the unchanged default R1; C1 decodes on the 64-rank latency layout (decode_layout "l64": one
+64-rank replica, two prefill halves; tests/test_l64_service.py).
 
 Static: the profile table (rows per DP group = ceil(N / (replicas x dp)), decode buckets = the existing buckets up to
 the smallest one >= that, today's layout and 64 cores), the warmed shapes (only the profile's decode buckets), the
@@ -40,7 +41,8 @@ class _Cfg:  # the engine config surface the scheduler uses (no torch import)
 
 def test_profile_table():
     assert set(S.PROFILES) == (
-        {"R1", "TRN2_1CHIP"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C1"}
+        {"R1", "TRN2_1CHIP"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C16",
+                                                         "AGENTX_UC_C1"}
     ) and S.PROFILE == "R1"
     r1 = S.PROFILES["R1"]
     assert r1.concurrency is None and r1.rows_per_group is None and r1.decode_buckets == S.DECODE_BUCKETS == (8, 16)
@@ -51,7 +53,12 @@ def test_profile_table():
             assert p.slots == 5 and p.rows_per_group == 4 and p.decode_buckets == (4, 8)
             assert p.continuous and p.arena_cp == 2 and p.cmax == 16384 and p.mtp_k == 1
             continue
-        assert (p.replicas, p.world, p.tp) == (S.REPLICAS, S.WORLD, S.TP) == (2, 32, 8)
+        if p.decode_layout == "l64":  # C1: one 64-rank replica, the 4096-row chunk, its one-row bucket, MTP k 3
+            assert name == "C1" and (p.replicas, p.world, p.tp) == (1, 64, 8)
+            assert p.slots == 3 and p.mtp_k == 3 and p.chunk == 4096
+            assert p.concurrency == 1 and p.rows_per_group == 1 and p.decode_buckets == (1,)
+            continue
+        assert p.decode_layout == "dp" and (p.replicas, p.world, p.tp) == (S.REPLICAS, S.WORLD, S.TP) == (2, 32, 8)
         assert p.slots == (5 if name.startswith("AGENTX") else S.SLOTS) and S.SLOTS == 17  # AgentX stage 0: 4 request slots
         assert p.replicas * p.world == 64
         if name == "R1":
@@ -89,15 +96,19 @@ def test_warm_shapes_per_profile(monkeypatch):
         p = S.PROFILES[f"C{n}"]
         ws = S.warm_shapes(S.engine_config(prof=p))
         assert {s[1] for s in ws if s[0] == "decode"} == set(p.decode_buckets)
+        if p.decode_layout == "l64":  # the 4096-row chunk: 3 prefill shapes + 9 one-row decode shapes
+            assert [s for s in ws if s[0] == "prefill"] == [("prefill", 4096, C) for C in (4096, 8192, 9216)]
+            assert [s for s in ws if s[0] == "decode"] == [("decode", 1, s[2]) for s in r1 if s[:2] == ("decode", 8)]
+            continue
         assert [s for s in ws if s[0] == "prefill"] == [s for s in r1 if s[0] == "prefill"]
         assert set(ws) <= set(r1) and len(ws) == (20 if n == 128 else 11)
 
 
 def _sched(name):
     p = S.PROFILES[name]
-    e = _Cfg(p).e
-    return ReplicaScheduler(e, S.EOS_IDS, max_rows=p.rows_per_group, warmed=S.warm_shapes(e), strict=True,
-                            wave_capacity=p.wave_capacity(e.dp, p.rows_per_group)), e
+    e = S.engine_config(prof=p) if p.decode_layout == "l64" else _Cfg(p).e
+    return ReplicaScheduler(e, S.EOS_IDS, chunk=p.chunk, max_rows=p.rows_per_group, warmed=S.warm_shapes(e),
+                            strict=True, wave_capacity=p.wave_capacity(e.pgroups, p.rows_per_group)), e
 
 
 def _run(sched):
@@ -116,7 +127,7 @@ def _run(sched):
 
 
 @pytest.mark.parametrize("name,n_rep,want_groups,cap", [
-    ("C1", 1, [1, 0, 0, 0], 1),  # one request: group 0 of replica 0; replica 1 idle
+    ("C1", 1, [1] + [0] * 7, 1),  # l64: one replica, 8 scheduler groups (dp 4 x 2 prefill halves): group 0 of half 0
     ("C2", 1, [1, 0, 0, 0], 1),  # one per replica (the frontend balances replicas)
     ("C4", 2, [1, 1, 0, 0], 2),
     ("C8", 4, [1, 1, 1, 1], 4),
@@ -130,19 +141,21 @@ def test_scheduler_placement(name, n_rep, want_groups, cap):
     sched.apply_events([("add", i + 1, list(range(100, 100 + 3000 + 50 * i)), 5, True) for i in range(n_rep)])
     assert [len(g) for g in sched.groups] == want_groups
     shapes = _run(sched)
-    want_b = 16 if max(want_groups) > 8 else 8
+    want_b = 16 if max(want_groups) > 8 else 8 if e.decode_layout == "dp" else 1  # (C1: the one-row bucket)
     assert shapes and {s[1] for s in shapes} == {want_b}
     assert sched.stats.unwarmed_shapes == 0 and sched.stats.finished == n_rep and sched.stats.waves == 1
 
 
 def test_scheduler_c1_queues_extra_requests():
-    """More requests than the profile's share (the check's 8 concurrent passkeys on a C1 service) still run: the row
-    cap 1 per group admits up to 4 per replica, bucket 8, never an unwarmed shape."""
+    """More requests than the profile's share (the check's 8 concurrent passkeys on a C1 service) still run: the latency
+    layout admits one request at a time (its wave capacity 1), the rest wait in order, bucket 1, never an unwarmed
+    shape."""
     sched, e = _sched("C1")
     sched.apply_events([("add", i + 1, list(range(200, 1200)), 3, True) for i in range(6)])
-    assert [len(g) for g in sched.groups] == [1, 1, 1, 1] and len(sched.waiting) == 2
+    assert [len(g) for g in sched.groups] == [1] + [0] * 7 and len(sched.waiting) == 5
     _run(sched)
-    assert sched.stats.finished == 6 and sched.stats.unwarmed_shapes == 0 and sched.stats.max_rows_per_group == 1
+    assert sched.stats.finished == 6 and sched.stats.waves == 6 and sched.stats.unwarmed_shapes == 0
+    assert sched.stats.max_rows_per_group == 1
 
 
 def test_determinism_cases_follow_the_profile_buckets():
@@ -167,7 +180,7 @@ def stub():
     return pytest.importorskip("test_service_stub")
 
 
-@pytest.mark.parametrize("name,n", [("C1", 1), ("C8", 8), ("C64", 64)])
+@pytest.mark.parametrize("name,n", [("C8", 8), ("C64", 64)])  # (C1: the latency layout, one replica)
 def test_stub_profile_service(tmp_path, stub, name, n):
     import random
 
@@ -228,29 +241,45 @@ def test_stub_profile_service(tmp_path, stub, name, n):
 
 def test_spec_warm_shapes_per_profile():
     """c64-mtp plan 1: with MTP k = 1 the C64 profile warms only the 16-row verify (routed MoE M 64, the block-scaled
-    kernel's limit) on the spec context ladder, plus its plain 8-row determinism decode shape; R1 / C128 keep 16 / 32."""
+    kernel's limit) on the spec context ladder, plus its plain 8-row determinism decode shape; R1 / C128 keep 16 / 32,
+    C16 / C8 (c16-mtp-r1 / c8-mtp-r1 plan 2) their 8-row bucket, C2 / C4 the 16-row one. C1 decodes on the latency
+    layout: no "dp" verify shapes (its MTP runs inside the latency decoder)."""
     import dataclasses
 
-    for name, rows in (("C64", (16,)), ("C32", (16,)), ("R1", (16, 32)), ("C128", (16, 32))):
+    for name, rows in (("C64", (16,)), ("C32", (16,)), ("C16", (8,)), ("C8", (8,)), ("C2", (16,)), ("C4", (16,)),
+                       ("R1", (16, 32)), ("C128", (16, 32))):
         p = S.PROFILES[name]
         e = dataclasses.replace(S.engine_config(prof=p), mtp_k=1)
-        assert e.spec_rows == rows
+        assert e.spec_rows == rows and e.spec_solo_rows == 0
         ws = S.warm_shapes(e)
         assert [s for s in ws if s[0] == "spec"] == [("spec", B, C) for B in rows for C in S.SPEC_CONTEXT_BUCKETS]
         assert {s[1] for s in ws if s[0] == "decode"} == set(p.decode_buckets)
+    e1 = dataclasses.replace(S.engine_config(prof=S.PROFILES["C1"]), mtp_k=3)
+    assert e1.decode_layout == "l64" and not e1.dp_spec and e1.kda_slots == e1.slots and e1.spec_solo_rows == 0
+    assert not [s for s in S.warm_shapes(e1) if s[0] == "spec"]
     e = dataclasses.replace(S.engine_config(prof=S.PROFILES["C64"]), mtp_k=1)
     assert e.dp * max(e.spec_rows) == 64  # the gathered verify rows of one replica's MoE call
     e = dataclasses.replace(S.engine_config(prof=S.PROFILES["C32"]), mtp_k=3)  # c32r1 plan 2: k 3, 4 x 4 rows
     assert e.dp * max(e.spec_rows) == 64 and max(e.spec_rows) // 4 >= S.PROFILES["C32"].rows_per_group
     assert (e.spec_n, e.spec_slots, e.kda_ring, e.kda_slots) == (4, 4, 4, e.slots + 3 * 4)
     assert [e.kslot(s_, j) for s_ in (1, 4) for j in range(4)] == [1, 17, 21, 25, 4, 20, 24, 28]
+    # c16-mtp-r1 / c8-mtp-r1 plan 2: k 3 = 2 / 1 requests x 4 rows, ring of 4 KDA slots
+    for name in ("C16", "C8"):
+        e3 = dataclasses.replace(S.engine_config(prof=S.PROFILES[name]), mtp_k=3)
+        assert e3.dp * max(e3.spec_rows) == 32  # routed MoE M 32
+        assert (e3.spec_n, e3.spec_slots, e3.kda_ring, e3.kda_slots) == (4, 2, 4, e3.slots + 3 * 2)
+        assert e3.spec_slots >= S.PROFILES[name].rows_per_group
+        assert [e3.kslot(s_, j) for s_ in (1, 2) for j in range(4)] == [1, 17, 19, 21, 2, 18, 20, 22]
+        assert e3.spec_solo_rows == 0
 
 
 def test_profile_mtp_default(monkeypatch):
-    """c16-mtp-r1 plan 2 / c32r1 plan 2: with GLM_MTP unset the frontend serves the profile's draft length (C32 k 3,
-    the others k 1) and exports it to the ranks; an explicit GLM_MTP wins."""
-    assert S.PROFILES["C32"].mtp_k == 3
-    assert all(p.mtp_k == 1 for n, p in S.PROFILES.items() if n != "C32" and not n.startswith("AGENTX"))
+    """c16-mtp-r1 plan 2 / c32r1 plan 2: with GLM_MTP unset the frontend serves the profile's draft length (C8, C16,
+    C32 k 3, C1 k 3 on the latency layout, the other 8k1k profiles k 1) and exports it to the ranks; an explicit GLM_MTP
+    wins."""
+    k3 = {"C1", "C8", "C16", "C32"}
+    assert all(S.PROFILES[n].mtp_k == 3 for n in k3)
+    assert all(p.mtp_k == 1 for n, p in S.PROFILES.items() if n not in k3 and not n.startswith("AGENTX"))
     assert all(p.mtp_k == 3 for n, p in S.PROFILES.items() if n.startswith("AGENTX"))  # AgentX stage 0: k 3
     old = S.MTP_K
     try:
@@ -258,8 +287,109 @@ def test_profile_mtp_default(monkeypatch):
         assert S.apply_profile_mtp("C32") == 3 == S.MTP_K and os.environ["GLM_MTP"] == "3"
         assert S.mtp_al() == 3.0
         monkeypatch.delenv("GLM_MTP", raising=False)
+        assert S.apply_profile_mtp("C8") == 3 == S.MTP_K and os.environ["GLM_MTP"] == "3"
+        monkeypatch.delenv("GLM_MTP", raising=False)
+        assert S.apply_profile_mtp("C1") == 3 == S.MTP_K and os.environ["GLM_MTP"] == "3"
+        monkeypatch.delenv("GLM_MTP", raising=False)
+        assert S.apply_profile_mtp("C2") == 1 == S.MTP_K and os.environ["GLM_MTP"] == "1"
+        monkeypatch.delenv("GLM_MTP", raising=False)
         assert S.apply_profile_mtp("C64") == 1 == S.MTP_K and os.environ["GLM_MTP"] == "1"
+        monkeypatch.delenv("GLM_MTP", raising=False)
+        assert S.apply_profile_mtp("C1") == 3 == S.MTP_K and S.engine_config(prof=S.PROFILES["C1"]).mtp_k == 3
         monkeypatch.setenv("GLM_MTP", "0")
         assert S.apply_profile_mtp("C32") == 0 == S.MTP_K
     finally:
         S.MTP_K = old
+
+
+def test_expert_scales_per_profile(tmp_path):
+    """C128 serves per-output-channel routed experts (glm-8k1k-i15-gpu-mtp's C 128 configuration); every other profile,
+    R1 (also the C 64 service) included, the checkpoint's block scales. The engine config carries the choice to
+    `moe.shard_ffn`, /config reports it (expert_scales, dtype); no module-level switch is left."""
+    import argparse
+
+    from merlin.serving.glm5_flash.neuron.ops import moe
+    from merlin.serving.glm5_flash.service import frontend
+
+    assert not hasattr(moe, "PER_CHANNEL")
+    for name, p in S.PROFILES.items():
+        want = "channel" if name == "C128" else "block"
+        assert p.expert_scales == want and want in moe.EXPERT_SCALES, name
+        assert S.engine_config(prof=p).expert_scales == want and S.dtype(p) == S.DTYPES[want], name
+    assert "per output channel" in S.DTYPES["channel"] and "per output channel" not in S.DTYPES["block"]
+    for name in ("C128", "R1", "C64"):
+        args = argparse.Namespace(profile=name, host="127.0.0.1", port=0, log_dir=str(tmp_path))
+        cfg = frontend.Service(args).config()
+        assert cfg["expert_scales"] == S.PROFILES[name].expert_scales and cfg["dtype"] == S.dtype(S.PROFILES[name])
+    with pytest.raises(ValueError):
+        moe.shard_ffn(None, 3, 0, 32, scales="row")
+
+
+def test_mtp_layer_shard_takes_the_expert_scales(monkeypatch):
+    """The MTP layer's MoE (`spec.shard_mtp`, layer 45 on layer 44's tables) is built with the engine's expert scales,
+    as the main layers' (`Engine.__init__` passes EngineConfig.expert_scales to both)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.engine import spec
+    from merlin.serving.glm5_flash.neuron.ops import dsa, moe
+
+    seen = []
+    monkeypatch.setattr(dsa, "shard_dsa", lambda *a, **k: {})
+    monkeypatch.setattr(moe, "shard_ffn", lambda *a, **k: seen.append(k) or {})
+
+    class Ck:
+        def raw(self, name):
+            return torch.zeros((spec.D, 2 * spec.D) if name.endswith("eh_proj.weight") else (spec.D,))
+
+    for scales in moe.EXPERT_SCALES:
+        spec.shard_mtp(Ck(), 0, 0, 8, 32, scales)
+        assert seen[-1]["scales"] == scales and seen[-1]["moe"] is True
+
+
+def test_selftest_moe_reference_takes_the_expert_scales(monkeypatch):
+    """The startup self-test builds its CPU MoE reference shard (`selftest.device_cases`) in the engine's expert
+    encoding (EngineConfig.expert_scales: per channel on C128, block on every other profile), so the decode (M 32 / 64 /
+    128) and prefill cases check the per-channel kernels C128 serves against per-channel numerics. A reference in
+    another encoding than the device shard's is refused (ValueError: run_engine's setup error, exit 38), never scored
+    as a kernel error (glm-8k1k-c128 j6: a block reference failed every rank at 4.2-4.8e-2)."""
+    from types import SimpleNamespace
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa, moe
+    from merlin.serving.glm5_flash.reference import weights
+    from merlin.serving.glm5_flash.service import selftest
+
+    class PastGuard(Exception):
+        """The fake shard's first expert read: `device_cases` got past the encoding guard to build its cases."""
+
+    class Shard(dict):
+        def __getitem__(self, key):
+            if key == "w_gu":
+                raise PastGuard
+            return super().__getitem__(key)
+
+    built = []
+
+    def shard_ffn(ck, layer, rank, world, cfg=None, scales="block", **kw):
+        built.append(scales)
+        return Shard({"w_gu_c" if scales == "channel" else "w_gu_s": None})  # the key `moe.is_pc` reads
+
+    monkeypatch.setattr(weights, "Checkpoint", lambda model_dir: SimpleNamespace(get=lambda name: None))
+    monkeypatch.setattr(moe, "shard_ffn", shard_ffn)
+    monkeypatch.setattr(dsa, "shard_dsa", lambda *a, **k: {})
+    L = selftest.LAYER
+    cfg = SimpleNamespace(is_moe=lambda layer: True, is_dsa=lambda layer: True, model_dir="")
+
+    def device_cases(prof, device_scales):
+        eng = SimpleNamespace(cfg=cfg, ecfg=S.engine_config(prof=prof), tp=8, tp_rank=0, dev="cpu",
+                              w={L: {"ffn": shard_ffn(None, L, 0, 32, scales=device_scales), "attn": {}}})
+        built.clear()
+        selftest.device_cases(eng, 0, 32, lambda *a: None, compile_fn=lambda f: f)
+
+    for name, p in S.PROFILES.items():
+        with pytest.raises(PastGuard):
+            device_cases(p, p.expert_scales)
+        assert built == [p.expert_scales], name
+    with pytest.raises(ValueError, match=r"per-channel True \(expert scales 'channel'\) .* per-channel False"):
+        device_cases(S.PROFILES["C128"], "block")
+    with pytest.raises(ValueError, match=r"per-channel False \(expert scales 'block'\) .* per-channel True"):
+        device_cases(S.PROFILES["C64"], "channel")

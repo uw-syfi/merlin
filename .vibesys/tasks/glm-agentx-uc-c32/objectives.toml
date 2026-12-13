@@ -1,0 +1,10 @@
+# Headline objective of glm-agentx-uc-c32 (benchmark output field name). One sample = a fresh service launch, the
+# harness's warm-up and a 900 s AgentX profiling window at C = 32 on the uncapped corpus (about 1-1.5 h with startup).
+samples = 1
+
+[[objective]]
+name = "agentx_uc_c32_tput_per_chip"
+direction = "max"
+unit = "tok/s/chip"
+relative_noise = 0.05   # PROVISIONAL (the campaign's placeholder)
+min_gain = 0.02         # the campaign's retain margin (+2%)

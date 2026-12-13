@@ -36,14 +36,25 @@ DECODE_BUCKETS = (8, 16)  # rows per DP group (TP-divisible buckets; padded when
 # 8k1k decode contexts are 6554..9216: a 512-token ladder there; 2048/4096/6144 serve prefill chunks and short prompts.
 CONTEXT_BUCKETS = (2048, 4096, 6144) + tuple(range(6656, CMAX + 1, 512))
 EOS_IDS = (154820, 154827, 154829)  # generation_config.json
-DTYPE = ("bf16 activations, fp8 e4m3 weights (128x128 block scales: dequantized to bf16 in-graph, except the decode MoE "
-         "(<= 64 gathered rows), whose NKI kernel streams the active experts' fp8 bytes once per work item of <= 16 "
-         "routed rows, gathers / scatters the rows exactly on TensorE and applies the block scales to fp32 partial "
-         "products); decode mHC (<= 16 rows per rank) as fused NKI kernels (fp32 norm / Sinkhorn, bf16 mix inputs with "
-         "fp32 accumulation); fp32 DSA pooled-key cache and fp32 decode indexer operands; fp32 cross-rank partials "
-         "(round 13: the world and TP reduce-scatters sum fp32, one bf16 rounding in hc_post) except the prefill MoE "
-         "partial (i15 plan 30: born bf16, world reduce-scatter in bf16); MTP k = 1 (checkpoint layer 45, same "
-         "numerics)")
+# /config.dtype per Profile.expert_scales (`dtype`): the text after the weights' description is the same for both
+_DTYPE_REST = ("decode mHC (<= 16 rows per rank) as fused NKI kernels (fp32 norm / Sinkhorn, bf16 mix inputs with "
+               "fp32 accumulation); bf16 DSA pooled-key cache (fp32 means of 4 bf16 index keys, rounded once) and bf16 "
+               "decode indexer operands (fp32 sums and scores, exact top-512); fp32 cross-rank partials (round 13: the "
+               "world and TP reduce-scatters sum fp32, one bf16 rounding in hc_post) except the prefill MoE partial "
+               "(i15 plan 30: born bf16, world reduce-scatter in bf16); MTP k = 1 or 3 by profile (checkpoint layer 45, "
+               "same numerics)")
+DTYPES = {
+    "block": ("bf16 activations, fp8 e4m3 weights (128x128 block scales: dequantized to bf16 in-graph, except the "
+              "decode MoE (<= 128 gathered rows), whose NKI kernel streams the active experts' fp8 bytes once per work "
+              "item of <= 16 routed rows, gathers / scatters the rows exactly on TensorE and applies the block scales to "
+              "fp32 partial products); " + _DTYPE_REST),
+    "channel": ("bf16 activations, fp8 e4m3 weights (128x128 block scales, dequantized to bf16 in-graph, except the "
+                "routed experts: re-encoded once at load to one fp32 scale per output channel (i15-gpu plan 1: the "
+                "fp32 product of each byte and its block / channel scale ratio, rounded once to e4m3), one fp8 copy, no "
+                "block scales; their prefill and decode NKI kernels feed the fp8 bytes to TensorE against bf16 rows "
+                "(fp32 PSUM sums over all of K, scaled per channel on the evacuation), the decode kernel streaming the "
+                "active experts' fp8 bytes once per work item of <= 16 routed rows); " + _DTYPE_REST),
+}
 
 # Per-DP-group row cap (round 3): after warm-up each replica's rank 0 times CAP_PROBE_STEPS steady full-width decode
 # steps of each CAP_PROBE_SHAPES shape; if both medians are <= C128_MAX_STEP_MS the replica serves up to 16 rows per
@@ -104,10 +115,15 @@ class Profile:
     world: int = WORLD  # ranks per replica (= EP of the MoE)
     tp: int = TP  # dp = world / tp
     slots: int = SLOTS
-    # c64-mtp plan 1: the MTP k = 1 verify row buckets per DP group (2 rows per request; used when MTP_K): R1 / C128
-    # serve 16 requests per group (32 rows: the gpu-mtp C 128 service), C64 serves 8 (16 rows: routed MoE M 64, the
-    # block-scaled served kernel's limit). c32-mtp plan 1: C32 serves 4 requests = 8 verify rows per group (its own
-    # bucket, not padded to 16). Smaller profiles pad to the 16-row bucket.
+    # "l64" (C1): one replica of all 64 ranks that prefills on two 32-rank halves of the layout above and decodes on the
+    # 64-rank latency layout (neuron/engine/l64.py; `l64_config`), its concurrency in its one decode bucket, MTP k =
+    # mtp_k there (neuron/engine/l64_spec.py); "dp": decode on the prefill layout
+    decode_layout: str = "dp"
+    # c64-mtp plan 1: the MTP verify row buckets per DP group (k + 1 rows per request; used when MTP_K): R1 / C128
+    # serve 16 requests per group at k = 1 (32 rows: the gpu-mtp C 128 service), C64 8 (16 rows: routed MoE M 64, the
+    # block-scaled served kernel's limit); at k = 3 C32 serves 4 requests (16 rows, c32r1 plan 2), C16 2 and C8 1 (the
+    # 8-row bucket: c16-mtp-r1 / c8-mtp-r1 plan 2). C2 / C4 (k = 1) pad to the 16-row bucket. Unused by C1 (decode_layout
+    # "l64": its verify is the k + 1 rows of its one request).
     spec_rows: tuple[int, ...] = (16,)
     # c16-mtp-r1 plan 2: the profile's MTP draft length when GLM_MTP is unset (frontend.main sets it for the ranks)
     mtp_k: int = 1
@@ -132,7 +148,7 @@ class Profile:
     greedy_default: bool = False  # AgentX: a request without a temperature is served greedy (the harness sends none);
     #   the 8k1k contracts refuse it (HTTP 400)
     # AgentX stage 1: prefix reuse inside each DP group's arena (prefix_cache.py) with this many KDA snapshot slots per
-    # DP group (18.4 MB per slot and rank at TP8); 0: no reuse. GLM_PREFIX_CACHE=0 turns it off, GLM_KDA_SNAPS sets it.
+    # DP group (18.4 MB per slot and rank at TP8); 0: no reuse. GLM_PREFIX_CACHE=0 turns it off.
     kda_snaps: int = 0
     # AgentX stage 1b: small prefill row buckets at context buckets >= 32768 (EngineConfig.small_prefill); GLM_SMALL_PREFILL
     # overrides them ("256,512"; "" / "0": none)
@@ -142,14 +158,23 @@ class Profile:
     host_tier_gb: float = 0.0
     # glm-agentx-c22 plan 5: cross-group prefill coalescing (G, H) of a continuous profile (scheduler.py): while a
     # request decodes, a prefill step waits for >= G DP groups with a pending chunk or a chunk held H decode iterations.
-    # H 0: off (the plain prefill / decode alternation). GLM_PREFILL_COALESCE_GROUPS / _ITERS override it.
+    # H 0: off (the plain prefill / decode alternation).
     coalesce: tuple[int, int] = (2, 0)
     # uc-c1 plan 4: the smallest verify bucket's solo form (EngineConfig.spec_solo: only block 0 live in every group ->
-    # the attention sites on its rows only)
+    # the attention sites on its rows only; on the per-slot caches the KDA sites only, glm-8k1k-c1 plan 2)
     spec_solo: bool = False
     # glm-agentx-c1-p90 plan 3: decode priority (ReplicaScheduler defer_steps): while a request streams, other requests'
     # prefill chunks wait, up to prefill_defer_steps() decode iterations, instead of alternating 1:1 with decode
     decode_priority: bool = False
+    # issue #21: the CP-8 DSA decode site fusion level (EngineConfig.dsa_cp_fuse -> dsa.CP_FUSE; ops/dsa.md "CP decode
+    # site fusion"): 0 the unfused site; 2 on the AgentX C1 profiles, whose every verify step is solo (14 one-request
+    # sites per step). It applies to one-request sites on the CP-striped arena only.
+    dsa_cp_fuse: int = 0
+    # The routed experts' FP8 weight scales (EngineConfig.expert_scales -> `moe.shard_ffn`; /config.expert_scales and
+    # /config.dtype report it): "block" = the checkpoint's 128x128 block scales; "channel" = re-encoded once at load to
+    # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
+    # per-channel prefill (`moe_fp8_prefill_iprbw`) and decode (`moe_fp8_rows_tkg_m128_pc`) kernels
+    expert_scales: str = "block"
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -159,16 +184,29 @@ class Profile:
 
 PROFILES = {
     "R1": Profile("R1", None, DECODE_BUCKETS, None, spec_rows=(16, 32)),
-    "C1": Profile("C1", 1, (8,), 1),
+    # glm-8k1k-c1 plan 4: the one request on the latency layout (its one-row decode bucket, MTP k = 3 there: AL 3.00 on
+    # glm-8k1k-c1-mtp; the cross-half prefill of a two-chunk prompt, `EngineConfig.prefill_xhalf`), 3 request slots per
+    # prefill group, the 4096-row chunk
+    "C1": Profile("C1", 1, (1,), 1, replicas=1, world=64, slots=3, mtp_k=3, chunk=4096, decode_layout="l64"),
     "C2": Profile("C2", 2, (8,), 1),
     "C4": Profile("C4", 4, (8,), 1),
-    "C8": Profile("C8", 8, (8,), 1),
-    "C16": Profile("C16", 16, (8,), 2),
+    # c8-mtp-r1 plan 2 / c16-mtp-r1 plan 2: MTP k = 3 (AL 3.00) in the 8-row verify bucket: 1 (C8) / 2 (C16) requests x
+    # 4 verify rows per DP group (routed MoE M 32, block-scaled), quad KDA chain, 3 chained drafts, device prefix
+    # acceptance; 350.3 / 605.1 tok/s/chip (4b2aa1c2 / 5eb50b7b). k = 3's verify rows sit on other owner ranks than
+    # k = 1's (order-sensitive world RS sums), so passkey isolation may slip one digit (c8-mtp j4: 62 / 64 placement
+    # cells): the r1 contracts accept the own key or a one-digit slip of it, never another request's key (as C32).
+    "C8": Profile("C8", 8, (8,), 1, spec_rows=(8,), mtp_k=3),
+    "C16": Profile("C16", 16, (8,), 2, spec_rows=(8,), mtp_k=3),
     # c32r1 plan 2: MTP k = 3 on the c16-mtp-r1 k-generic path: 4 requests x 4 verify rows = 16 per DP group (routed
     # MoE M 64, block-scaled), quad KDA chain, 3 chained drafts, device prefix acceptance
     "C32": Profile("C32", 32, (8,), 4, spec_rows=(16,), mtp_k=3),
     "C64": Profile("C64", 64, (8,), 8),
-    "C128": Profile("C128", 128, (8, 16), 16, spec_rows=(16, 32)),
+    # glm-8k1k-i15-gpu-mtp (1,351.8 tok/s/chip, b023585e / j21): MTP k = 1, 16 requests x 2 verify rows per DP group,
+    # routed experts per output channel. That task launched R1, whose cap probe gave row cap 16 (C 128); here C128 pins
+    # it and carries the per-channel experts. R1 keeps block scales: it is also the C 64 service (row cap 8), whose
+    # contract allows only the checkpoint's block-scaled FP8 weights (c64-mtp plan 1). The per-channel re-encode (about
+    # 2.4% RMS weight change against the block scales) is allowed for 8k1k C128 by the operator ruling of 2026-12-10.
+    "C128":Profile("C128", 128, (8, 16), 16, spec_rows=(16, 32), expert_scales="channel"),
 }
 
 # AgentX stage 0 (design study 001; tasks glm-agentx-c1 / glm-agentx-c22): contexts up to 262,144 tokens on the 2 x 32
@@ -184,51 +222,47 @@ AGENTX_CHUNK = 2048
 # front's width; the decode layer costs 4.3 / 5.7 ms at 135k / 256k (j12): coarse ladders cost little.
 # AgentX stage 1b (j23): the 8192 bucket is gone: its 2048-row prefill step cost the 32768 bucket's (759 vs 760 ms), and
 # its NEFFs' HBM is needed by the small prefill buckets (free HBM 0.39-0.47 GiB with 512 rows at every bucket >= 32k)
-AGENTX_CONTEXT_BUCKETS = tuple(int(x) for x in os.environ.get(
-    "GLM_AGENTX_CTX", "32768,65536,131072,196608,262144").split(","))  # (diagnostics: GLM_AGENTX_CTX)
+AGENTX_CONTEXT_BUCKETS = (32768, 65536, 131072, 196608, 262144)
 AGENTX_SPEC_BUCKETS = (32768, 131072, 262144)
 # AgentX stage 1b (j24): 130 pages, the least that holds one 262,144-token request (+ the scratch page): 29 MB per rank
 # back for the 512-row prefill NEFFs (free HBM 0.406-0.422 GiB with them at 131 pages and 6 snapshot slots)
-# AgentX stage 3a (plan 2 of glm-agentx-c22): the arena striped over the TP group (GLM_ARENA_CP=1: replicated). The
-# arena tokens are then each rank's PHYSICAL stripe; a DP group addresses 8 x as many (104 pages: 1,703,936 logical
-# tokens per group, 6.4 x the replicated 266,240, in 2.71 GB per rank instead of 3.47: 0.76 GB back for the prefill's
-# transient context gather, 268 MB + its logical-order copy at the 262,144 bucket)
-AGENTX_ARENA_CP = int(os.environ.get("GLM_ARENA_CP", "8"))
-AGENTX_ARENA_TOKENS = int(os.environ.get("GLM_ARENA_TOKENS", str((104 if AGENTX_ARENA_CP > 1 else 130) * 2048)))
+# AgentX stage 3a (plan 2 of glm-agentx-c22): the arena striped over the TP group. The arena tokens are then each
+# rank's PHYSICAL stripe; a DP group addresses 8 x as many (104 pages: 1,703,936 logical tokens per group, 6.4 x the
+# replicated 266,240, in 2.71 GB per rank instead of 3.47: 0.76 GB back for the prefill's transient context gather,
+# 268 MB + its logical-order copy at the 262,144 bucket)
+AGENTX_ARENA_CP = 8
+AGENTX_ARENA_TOKENS = 104 * 2048
 # AgentX stage 1: KDA snapshot slots per DP group (18.4 MB each per rank: j19 left 0.84-0.92 GiB free)
 # j24: 3 (was 6) on the replicated arena (~2 sessions at 135k per group, so 3 slots rarely bound). Plan 4 of
 # glm-agentx-c22: 12. On the CP-8 arena (1.7M logical tokens per group, ~82% idle at j25) the 3 slots were the
 # retention cap (entries 3 and snap_free 0 in every group, 162 / 214 snapshot evictions per replica, cache read 79.7%);
 # 9 more slots cost 166 MB per rank
-AGENTX_KDA_SNAPS = int(os.environ.get("GLM_KDA_SNAPS", "12"))
+AGENTX_KDA_SNAPS = 12
 # AgentX stage 1b: small prefill buckets (rows per DP group) for short suffixes / prompt tails at long contexts
 AGENTX_SMALL_PREFILL = (512,)  # j23: 256 rows (M 1024 gathered) would route the MoE to dense_local (not this layout)
 # j24: the 512-row NEFFs cost ~0.3 GiB per rank, ~16 MB of it per context bucket: from 131k (where a 2048-row step costs
 # 1.16-1.56 s) the cheapest set that keeps the gain
-AGENTX_SMALL_FROM_CTX = int(os.environ.get("GLM_SMALL_FROM_CTX", "131072"))
+AGENTX_SMALL_FROM_CTX = 131072
 # glm-agentx-c22 plan 5: AGENTX_C22 coalesces prefill chunks of >= 2 DP groups, holding a lone chunk up to 8 decode
-# iterations (GLM_PREFILL_COALESCE_ITERS=0 restores the plain alternation); AGENTX_C1: off
+# iterations; AGENTX_C1: off
 AGENTX_C22_COALESCE = (2, 8)
-AGENTX_SPEC_ROWS = {"AGENTX_C22": (16,), "AGENTX_C1": (8, 16)}
-AGENTX_SPEC_SOLO = {"AGENTX_C22": False, "AGENTX_C1": os.environ.get("GLM_C1_SPEC_SOLO", "1") != "0"}
-AGENTX_DECODE_PRIORITY = {"AGENTX_C22": False,
-                          "AGENTX_C1": os.environ.get("GLM_C1_DECODE_PRIORITY", "1") != "0"}
-for _n, _c in (("AGENTX_C22", 22), ("AGENTX_C1", 1)):
-    PROFILES[_n] = Profile(_n, _c, (8,), 4, slots=5, spec_rows=AGENTX_SPEC_ROWS[_n], mtp_k=3, cmax=AGENTX_CMAX, chunk=AGENTX_CHUNK,
-                           context_buckets=AGENTX_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_SPEC_BUCKETS,
-                           arena_tokens=AGENTX_ARENA_TOKENS, arena_cp=AGENTX_ARENA_CP, continuous=True,
-                           warmup_stall_s=3600.0,
-                           greedy_default=True, long_chunk=1024, long_from=196608, kda_snaps=AGENTX_KDA_SNAPS,
-                           small_prefill=AGENTX_SMALL_PREFILL, small_from_ctx=AGENTX_SMALL_FROM_CTX,
-                           coalesce=AGENTX_C22_COALESCE if _n == "AGENTX_C22" else (2, 0),
-                           spec_solo=AGENTX_SPEC_SOLO[_n], decode_priority=AGENTX_DECODE_PRIORITY[_n])
+_AGENTX = dict(decode_buckets=(8,), rows_per_group=4, slots=5, mtp_k=3, cmax=AGENTX_CMAX, chunk=AGENTX_CHUNK,
+               context_buckets=AGENTX_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_SPEC_BUCKETS,
+               arena_tokens=AGENTX_ARENA_TOKENS, arena_cp=AGENTX_ARENA_CP, continuous=True, warmup_stall_s=3600.0,
+               greedy_default=True, long_chunk=1024, long_from=196608, kda_snaps=AGENTX_KDA_SNAPS,
+               small_prefill=AGENTX_SMALL_PREFILL, small_from_ctx=AGENTX_SMALL_FROM_CTX)
+PROFILES["AGENTX_C22"] = Profile("AGENTX_C22", 22, spec_rows=(16,), coalesce=AGENTX_C22_COALESCE, **_AGENTX)
+# AGENTX_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo), decode priority and the fused
+# CP decode site (dsa_cp_fuse 2)
+PROFILES["AGENTX_C1"] = Profile("AGENTX_C1", 1, spec_rows=(8, 16), spec_solo=True, decode_priority=True,
+                                dsa_cp_fuse=2, **_AGENTX)
 # AgentX stage 3a (operator scope change 2026-11-28): the uncapped corpus (prompts up to ~336k, mean ~219k) with
 # max_context 1,048,576. Only the CP-striped arena holds it (13.1 KB per token replicated = 13.7 GB per rank for one
 # 1M session; striped 1.7 GB): 104 physical pages per rank = 1,703,936 logical tokens per DP group. Prefill above
 # 262,144 tokens of context runs its attention per 131,072-token segment (dsa.CP_SEG_TOKENS); the 1024-row long chunk
 # past 196,608 runs at its own bucket (EngineConfig.long_chunk_bucketed).
 AGENTX_UC_CMAX = 1048576
-AGENTX_UC_ARENA_CP = int(os.environ.get("GLM_UC_ARENA_CP", "8"))  # its stripe width (the attention TP group: 8 now)
+AGENTX_UC_ARENA_CP = 8  # its stripe width (the attention TP group: 8 now)
 # j21 (71df1cf0): with 9 prefill buckets (17 shapes, 1024 rows to the 1M bucket) and spec buckets to 1M, the third
 # prefill NEFF (after 1024 x 1M and 512 x 1M ran) failed to load (HBM, NRT_RESOURCE): past 262,144 the chunk is 512
 # rows (one shape per bucket: no small-bucket family there), no 786,432 bucket, the 393,216 verify bucket (the corpus
@@ -237,31 +271,43 @@ AGENTX_UC_CONTEXT_BUCKETS = (32768, 65536, 131072, 196608, 262144, 393216, 52428
 AGENTX_UC_SPEC_BUCKETS = (32768, 131072, 262144, 393216, 1048576)
 # uc bring-up: 90 physical pages (was 96; 1,474,560 logical tokens per group, still > one 1,048,576 session): the 6
 # pages (~160 MB per rank) pay for 5 more KDA snapshot slots (5 x 18.4 MB) with margin (j3 min free HBM 0.656 GiB)
-AGENTX_UC_ARENA_TOKENS = int(os.environ.get("GLM_UC_ARENA_TOKENS", str(90 * 2048)))
+AGENTX_UC_ARENA_TOKENS = 90 * 2048
 # the uncapped profiles' own KDA snapshot slots per DP group, so their HBM is traded apart from AGENTX_C22's (3 until
 # their ladder loads)
-AGENTX_UC_KDA_SNAPS = int(os.environ.get("GLM_UC_KDA_SNAPS", "8"))  # uc bring-up: 8 (was 3), paid by 6 arena pages
+AGENTX_UC_KDA_SNAPS = 8  # uc bring-up: 8 (was 3), paid by 6 arena pages
 # glm-agentx-uc-c32 plan 2: evicted prefix entries (>= 16k tokens) spill to host DRAM (pages + KDA snapshot) and reload
 # on a hit instead of re-prefilling (prefix_cache.py "Host tier"): 8 GiB per rank (512 GiB for 64 ranks of the 2 TB
 # host; ~5.2M logical tokens per DP group). The CPU replay of j5's requests: cache read 83.7% -> 91.3%.
 AGENTX_UC_HOST_TIER_GB = 8.0
-# glm-agentx-uc-c32 plan 3: AGENTX_UC_C32 coalesces prefill chunks of >= 3 DP groups, holding a lone chunk up to 8
-# decode iterations (glm-agentx-c22 plan 5's mechanism); AGENTX_UC_C1 (one lane): off
-AGENTX_UC_C32_COALESCE = (3, 8)
-AGENTX_UC_SPEC_ROWS = {"AGENTX_UC_C32": (16,), "AGENTX_UC_C1": (8, 16)}
-AGENTX_UC_SPEC_SOLO = {"AGENTX_UC_C32": False,
-                       "AGENTX_UC_C1": os.environ.get("GLM_UC_SPEC_SOLO", "1") != "0"}
-for _n, _c in (("AGENTX_UC_C32", 32), ("AGENTX_UC_C1", 1)):
-    PROFILES[_n] = Profile(_n, _c, (8,), 4, slots=5, spec_rows=AGENTX_UC_SPEC_ROWS[_n], mtp_k=3, cmax=AGENTX_UC_CMAX,
-                           chunk=AGENTX_CHUNK, context_buckets=AGENTX_UC_CONTEXT_BUCKETS,
-                           spec_context_buckets=AGENTX_UC_SPEC_BUCKETS, arena_tokens=AGENTX_UC_ARENA_TOKENS,
-                           arena_cp=AGENTX_UC_ARENA_CP, continuous=True, warmup_stall_s=3600.0,
-                           greedy_default=True, long_chunk=1024, long_from=196608, long_bucketed=True,
-                           huge_chunk=512, huge_from=262144,
-                           kda_snaps=AGENTX_UC_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
-                           small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB,
-                           coalesce=AGENTX_UC_C32_COALESCE if _n == "AGENTX_UC_C32" else (2, 0),
-                           spec_solo=AGENTX_UC_SPEC_SOLO[_n])
+# glm-agentx-uc-c32 plan 3: AGENTX_UC_C32 coalesces prefill chunks across DP groups (glm-agentx-c22 plan 5's
+# mechanism); AGENTX_UC_C1 (one lane): off. glm-uc32-r1 plan 3: all 4 groups, holding a chunk up to 64 decode iterations
+# (was (3, 8)). A deep step costs about the same with 1 busy group as with 4 (check j7: 512 x 1M 2013 ms with 4, ~1966
+# alone), and at (3, 8) the window's prefill steps carried 2.40 busy groups of 4 (idle groups 31.9% of busy time). The
+# calibration-001 replay (agentx-uc, seeds 42-49): 3.43 groups per step, +26.7% tok/s/chip paired; the hold's plateau
+# is H 48-128 (~4-5 s of verify iterations, about the corpus's p50 think time), G 3 tops out at +13.9%.
+# glm-agentx-uc-c32 integration plan 7: H 32, the hold of the final runs (the lead's choice, which the calibration-003
+# replay confirms; was (4, 64)). AGENTX_UC_C16 keeps (3, 8).
+AGENTX_UC_C32_COALESCE = (4, 32)
+_AGENTX_UC = dict(decode_buckets=(8,), rows_per_group=4, slots=5, mtp_k=3, cmax=AGENTX_UC_CMAX, chunk=AGENTX_CHUNK,
+                  context_buckets=AGENTX_UC_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_UC_SPEC_BUCKETS,
+                  arena_tokens=AGENTX_UC_ARENA_TOKENS, arena_cp=AGENTX_UC_ARENA_CP, continuous=True,
+                  warmup_stall_s=3600.0, greedy_default=True, long_chunk=1024, long_from=196608, long_bucketed=True,
+                  huge_chunk=512, huge_from=262144, kda_snaps=AGENTX_UC_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
+                  small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
+PROFILES["AGENTX_UC_C32"] = Profile("AGENTX_UC_C32", 32, spec_rows=(16,), coalesce=AGENTX_UC_C32_COALESCE,
+                                    **_AGENTX_UC)
+# AGENTX_UC_C16 (the operator's full-hour C16 run): AGENTX_UC_C32's layout, buckets and verify rows (so the same warm-up
+# shapes and NEFFs) at bench_concurrency 16, 2 requests per DP group on average (the row cap stays 4; a wave is 8 per
+# replica). Coalescing holds a chunk for 3 busy groups up to 8 decode iterations: C32's (4, 64) (since integration
+# plan 7 (4, 32)) waits for a 4th group that half as many lanes rarely supply. The calibration-001 replay (agentx-uc
+# --lanes 16, 3600 s, seeds 42-49, paired against (4, 64)): (3, 8) +2.1% tok/s/chip (6 of 8 seeds) at half the TTFT
+# (p50 21 s vs 41 s), (2, 8) -5.9%, none -12.1%; (4, 64) keeps the better interactivity (P90 21.8 vs 8.1 tok/s/user).
+AGENTX_UC_C16_COALESCE = (3, 8)
+PROFILES["AGENTX_UC_C16"] = Profile("AGENTX_UC_C16", 16, spec_rows=(16,), coalesce=AGENTX_UC_C16_COALESCE,
+                                    **_AGENTX_UC)
+# AGENTX_UC_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo) and the fused CP decode
+# site (dsa_cp_fuse 2)
+PROFILES["AGENTX_UC_C1"] = Profile("AGENTX_UC_C1", 1, spec_rows=(8, 16), spec_solo=True, dsa_cp_fuse=2, **_AGENTX_UC)
 
 # Single Trainium2 chip (trn2.3xlarge, 4 LNC2 cores / 96 GB HBM) dev bring-up profile:
 # 1 replica x 4 ranks (tp=2, dp=2, ep=4) exercising real CP-2 striped DSA token arena,
@@ -410,6 +456,20 @@ def topology(prof: Profile | None = None) -> tuple[int, int]:
     return prof.world, prof.tp
 
 
+def l64_config(prof: Profile) -> dict:
+    """An "l64" profile's EngineConfig fields: two prefill halves of world / 2 ranks each and MTP k = GLM_MTP (as
+    `apply_profile_mtp` sets it for the ranks), else the profile's mtp_k. The profile must be one 64-rank replica whose
+    one decode bucket is its concurrency (the latency decode's rows; `EngineConfig.l64_rows`); MTP 0, or 3 on one row."""
+    from merlin.serving.glm5_flash.neuron.engine.config import L64_WORLD
+
+    k = int(os.environ.get("GLM_MTP", "") or prof.mtp_k)
+    if (prof.replicas, prof.world, prof.decode_buckets) != (1, L64_WORLD, (prof.concurrency,)) \
+            or k not in ((0, 3) if prof.concurrency == 1 else (0,)):
+        raise ValueError(f"profile {prof.name}: decode_layout 'l64' needs one {L64_WORLD}-rank replica whose one decode "
+                         f"bucket is its concurrency, and MTP k 0 (or 3 on one row): {prof}, MTP k {k}")
+    return {"decode_layout": "l64", "world": prof.world // 2, "mtp_k": k}
+
+
 def max_context(prof: Profile | None = None) -> int:
     """The served max_context (prompt + output tokens) of the profile."""
     return (prof or profile()).cmax
@@ -422,10 +482,9 @@ def chunk(prof: Profile | None = None) -> int:
 
 def coalesce_config(prof: Profile | None = None) -> tuple[int, int] | None:
     """Plan 5: the scheduler's prefill coalescing (G groups, H decode iterations), None when off (H 0, or a profile
-    without continuous admission). GLM_PREFILL_COALESCE_GROUPS / GLM_PREFILL_COALESCE_ITERS override the profile's."""
+    without continuous admission)."""
     prof = prof or profile()
-    g = int(os.environ.get("GLM_PREFILL_COALESCE_GROUPS", "") or prof.coalesce[0])
-    h = int(os.environ.get("GLM_PREFILL_COALESCE_ITERS", "") or prof.coalesce[1])
+    g, h = int(prof.coalesce[0]), int(prof.coalesce[1])
     if not prof.continuous or h <= 0:
         return None
     return max(1, g), h
@@ -485,19 +544,29 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
 
     prof = prof or profile()
     w, t = topology(prof)
-    return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=prof.slots, cmax=prof.cmax,
+    l64 = {}
+    if prof.decode_layout == "l64":  # (the CPU stub runs it on its own "dp" layout)
+        l64 = dict(slots=SLOTS) if stub_enabled() else l64_config(prof)
+        w = l64.pop("world", w)
+    return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=l64.pop("slots", prof.slots), cmax=prof.cmax,
                         prefill_buckets=((prof.huge_chunk,) if prof.huge_chunk else ())
                         + ((prof.long_chunk,) if prof.long_chunk else ()) + (prof.chunk,),
                         huge_chunk_from=prof.huge_from,
                         long_chunk_from=prof.long_from, long_chunk_bucketed=prof.long_bucketed,
                         decode_buckets=prof.decode_buckets,
-                        context_buckets=prof.context_buckets, mtp_k=MTP_K, spec_rows=prof.spec_rows,
+                        context_buckets=prof.context_buckets, mtp_k=l64.pop("mtp_k", MTP_K), spec_rows=prof.spec_rows,
                         spec_solo=prof.spec_solo,
                         spec_context_buckets=prof.spec_context_buckets or SPEC_CONTEXT_BUCKETS,
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
+                        dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
-                        small_from_ctx=prof.small_from_ctx)
+                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales, **l64)
+
+
+def dtype(prof: Profile | None = None) -> str:
+    """/config.dtype: the numerics of `prof` (its routed experts' FP8 scales, Profile.expert_scales)."""
+    return DTYPES[(prof or profile()).expert_scales]
 
 
 def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:
@@ -527,7 +596,7 @@ def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:
             out.append(("prefill", T, C))
     if getattr(ecfg, "arena_tokens", 0):  # AgentX stage 0: the widest (largest-transient) prefill NEFF loads first
         out.sort(key=lambda sh: -sh[2])
-    if getattr(ecfg, "mtp_k", 0):  # gpu-mtp plan 4: the decode phase runs spec iterations only; the plain decode
+    if getattr(ecfg, "dp_spec", False):  # gpu-mtp plan 4: the decode phase runs spec iterations only; the plain decode
         # shapes of the startup determinism cases (B 16 / 8 at the chunk's next position) stay warmed for them
         out += [("spec", B, C) for B in ecfg.spec_rows
                 for C in (sorted(ecfg.spec_buckets, reverse=True) if getattr(ecfg, "arena_tokens", 0)

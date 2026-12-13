@@ -161,9 +161,6 @@ DN_IB_DMA = 2  # down block rows per weight DMA (one ring slot: 2 x 1024 FP8 byt
 RING = 4  # FP8 staging slots
 GU_R = 2  # plan 19: kb rows per [128 x 4 KiB] gate|up tile of w_gu (`moe.GU_TILE_ROWS`)
 PANEL_KIB = 32  # the BF16 weight panel per partition at the production shapes (H 4096, I 2048)
-# i15-gpu plan 1 (pc "wa", `moe_pc`): row scale s = max(amax x fl32(1 / 240), 2^-100) (240: the Trainium e4m3 maximum)
-INV_RANGE = 1.0 / 240.0
-S_FLOOR = 2.0 ** -100
 SBUF_BUDGET = 96 * 1024  # bytes per partition: the hard cap on the kernel's resident SBUF (round 16 handoff)
 # plan 16 (`dbuf`: a second 32 KiB panel): the cap of the double-buffered kernels (~108 KiB at the production shapes;
 # trn2 has 192 KiB per partition; the production FFN / self-test / layer regions compile with it: ops/moe.md "plan 16")
@@ -209,11 +206,9 @@ def shapes(H: int, I: int) -> dict:
 
 
 def pc_shapes(H: int, I: int) -> dict:
-    """i15-gpu plan 1 (pc): CW fp32 channel scales per scale tile (the wider of a gate|up and a down slice), NHB h^T
-    scratch blocks per row (pc "wa": per gate|up slice (program p, slice k) its SGB h^T blocks + 1 row-amax block, at
-    block (p NKG + k)(SGB + 1)), TGQ fp8 transposes per PSUM tile (16 x [128, 128] fp8 = one 2 KiB bank)."""
+    """i15-gpu plan 1 (pc): CW fp32 channel scales per scale tile (the wider of a gate|up and a down slice)."""
     s = shapes(H, I)
-    return dict(CW=max(s["GW"], s["SD"]), NHB=2 * s["NKG"] * (s["SGB"] + 1), TGQ=2 * TG)
+    return dict(CW=max(s["GW"], s["SD"]))
 
 
 def sbuf_plan(H: int, I: int, EL: int = 9, defer_h: bool = False, dbuf: bool = False, xkeep: bool = False,
@@ -268,28 +263,6 @@ def sbuf_plan(H: int, I: int, EL: int = 9, defer_h: bool = False, dbuf: bool = F
         plan["sgu"] = s["GW"] * f32  # the scaled gate|up evacuation
         plan["sg"] = plan["su"] = s["SG"] * f32
         plan["ytmp"] = s["DW"] * f32  # the scaled down evacuation
-        if pc == "wa":
-            plan["xT"] = s["KB"] * PMAX * f8
-            if pair:
-                plan["xTb"] = s["KB"] * PMAX * f8
-            plan["rowsq"] = H * f8  # the next tile's quantized rows
-            plan["rabs"] = H * b16  # |rows| (the amax operand)
-            plan["rowsb"] = H * b16  # gate|up slice 0: the rows two tiles ahead
-            plan["ids_n2"] = i32
-            plan["xam"] = plan["xinv"] = plan["sxa"] = plan["sxb"] = f32  # amax, 1/s, the scales of xT / xTb
-            plan["habs"] = s["SG"] * b16
-            plan["pam"] = f32
-            plan["ones"] = plan["pab"] = PMAX * b16
-            plan["onesf"] = PMAX * f32
-            plan["cq"] = i32
-            plan["hst"] = (s["SGB"] + 1) * PMAX * b16
-            plan["hT"] = q["NHB"] * PMAX * b16
-            if pair:
-                plan["hTb"] = q["NHB"] * PMAX * b16
-            for j in "ab":  # per h^T buffer: its quantized h^T, the row-amax / scale / 1/scale rows, the scale column
-                plan["hq" + j] = s["IB"] * PMAX * f8
-                plan["amr" + j] = plan["invT" + j] = PMAX * f32
-                plan["scol" + j] = plan["sT" + j] = f32
     return plan
 
 
@@ -343,19 +316,12 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
     scalar-offset read (straight into hTb / hT, as xkeep's pair path) instead of the h rows gather + IB transposes +
     their evacuations. The h values, the transposes and so every matmul operand are the same bytes, in the same
     order: the output is bitwise the parent's (`_ipr` / `_iprb`).
-    `pc` (i15-gpu plan 1, `_iprbq` "wa" / `_iprbw` "w"; needs hkeep, no lookahead): the experts are per-output-channel
-    FP8 (`moe_pc.reencode`): w_gu_s / w_dn_s are then the channel scales w_gu_c [E_L, 2I] (natural gate | up column
-    order) / w_dn_c [E_L, H] fp32. Each phase's FP8 bytes stream straight into an FP8 panel (no ring, no dequant) and
-    the slice's channel scales into the panel's scale tile (`cs`, on every partition); TensorE reads the FP8 panel as
-    the moving operand. "w": BF16 x^T / h^T stationaries, every K block of a PSUM tile in one accumulation group,
-    evacuated as psum x c. "wa": the rows are e4m3 with one scale per row (`moe_pc` module docstring): gate|up slice 0
-    quantizes each gathered tile (amax of |x| per row, s = max(amax / 240, 2^-100), x x 1/s -> e4m3, half VectorE /
-    half ScalarE) and builds its x^T by FP8 TensorE transposes; x^T (fp8) and s go to the HBM scratch for slices 1..;
-    the gate|up matmuls run in the double-row FP8 mode (K 256 per instruction, KB / 2 per PSUM tile), evacuated as
-    (psum x s[row]) x c[col]. Each gate|up slice also writes its rows' partial amax of |h| (a [128, 128] broadcast block,
-    transposed with h) beside its h^T blocks; a down tile max-combines the 2 NKG partials (both programs), quantizes its
-    h^T by 1/s_h (a row vector on every partition) to e4m3, runs double-row matmuls over I and evacuates
-    (psum x s_h[row]) x c[col] before the read-modify-write add.
+    `pc` (i15-gpu plan 1, `_iprbw` "w"; needs hkeep, no lookahead): the experts are per-output-channel FP8
+    (`moe_pc.reencode`): w_gu_s / w_dn_s are then the channel scales w_gu_c [E_L, 2I] (natural gate | up column order) /
+    w_dn_c [E_L, H] fp32. Each phase's FP8 bytes stream straight into an FP8 panel (no ring, no dequant) and the slice's
+    channel scales into the panel's scale tile (`cs`, on every partition); TensorE reads the FP8 panel as the moving
+    operand against BF16 x^T / h^T stationaries, every K block of a PSUM tile in one accumulation group, evacuated as
+    psum x c.
     Defaults: round 18's kernel, unchanged."""
     M, H = x.shape
     EL = w_gu.shape[0]
@@ -376,11 +342,10 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
     kernel_assert(Ih % SG == 0 and SG % PMAX == 0 and GW <= PSUM_FMAX and Hh % SD == 0 and SD % PMAX == 0
                   and SD % DW == 0, f"slices: I/2={Ih} % {SG}, H/2={Hh} % {SD}")
     if pc:  # i15-gpu plan 1: per-output-channel scales
-        kernel_assert(pc in ("w", "wa") and hkeep and not lookahead, "pc ('w' / 'wa') needs hkeep, no lookahead")
+        kernel_assert(pc == "w" and hkeep and not lookahead, "pc ('w') needs hkeep, no lookahead")
         kernel_assert(tuple(w_gu_s.shape) == (EL, I2) and tuple(w_dn_s.shape) == (EL, H),
                       f"channel scales must be [E_L, {I2}] / [E_L, {H}], got {tuple(w_gu_s.shape)} / "
                       f"{tuple(w_dn_s.shape)}")
-        kernel_assert(KB % 2 == 0 and IB % 2 == 0, "the double-row FP8 matmuls need KB, IB even")
     else:
         kernel_assert(tuple(w_gu_s.shape) == (EL, KB * 2 * IB) and tuple(w_dn_s.shape) == (EL, IB * NBH),
                       f"scales must be [E_L, {KB * 2 * IB}] / [E_L, {IB * NBH}], got {tuple(w_gu_s.shape)} / "
@@ -422,22 +387,12 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
     # sentinel's index, which the last row iteration prefetches): program p's rows [p NX, (p + 1) NX), one tile per row
     # [128 partitions x (KB x 128)] in xT's SBUF layout
     NX = -(-M // PMAX) + 1
-    wa = pc == "wa"
-    Q = pc_shapes(H, I)
-    CW, NHB, TGQ = Q["CW"], Q["NHB"], Q["TGQ"]
-    RL = NHB * PMAX if wa else I  # h^T scratch elements per partition of one row (pc "wa": + the amax blocks)
+    CW = pc_shapes(H, I)["CW"]
     if hkeep:  # i15 plan 35: h^T planes, row t + 1 = tile t of the slot [128 i x (IB x 128 rows)]; row 0 a dump
-        hs = [nl.ndarray((NX + 1, PMAX * RL), dtype=bf16, buffer=nl.shared_hbm) for _ in range(NSCR)]
+        hs = [nl.ndarray((NX + 1, PMAX * I), dtype=bf16, buffer=nl.shared_hbm) for _ in range(NSCR)]
     else:
         hs = [nl.ndarray((M, I), dtype=bf16, buffer=nl.shared_hbm) for _ in range(NSCR)]  # h scratch planes (docstring)
-    xdt = fp8 if wa else bf16  # x^T stationaries (pc "wa": e4m3)
-    xs = nl.ndarray((2 * NX, PMAX * H), dtype=xdt, buffer=nl.shared_hbm) if xkeep else None
-    # pc "wa": the row scale of every x^T scratch row (program p's rows [p NX, (p + 1) NX), 128 rows each)
-    sxs = nl.ndarray((2 * NX, PMAX), dtype=f32, buffer=nl.shared_hbm) if wa else None
-    # pc "wa" (hqkeep): every tile's e4m3 h^T and its row scales, stored by down slice 0 (program p's rows
-    # [p (NX + 1), (p + 1)(NX + 1)), tile t at row t + 1), read back by the other down slices
-    hqh = nl.ndarray((2 * (NX + 1), PMAX * IB * PMAX), dtype=fp8, buffer=nl.shared_hbm) if wa else None
-    hsc = nl.ndarray((2 * (NX + 1), PMAX), dtype=f32, buffer=nl.shared_hbm) if wa else None
+    xs = nl.ndarray((2 * NX, PMAX * H), dtype=bf16, buffer=nl.shared_hbm) if xkeep else None
 
     # ---- every buffer a loop writes is allocated here, before the loops (`sbuf_plan` lists them; M-independent)
     pdt = fp8 if pc else bf16  # pc: the panel holds the FP8 bytes themselves
@@ -455,25 +410,10 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
         cs = None
     # gate|up phase
     rows = nl.ndarray((PMAX, H), dtype=bf16, buffer=nl.sbuf)  # the next tile's gathered rows
-    xT = nl.ndarray((PMAX, KB, PMAX), dtype=xdt, buffer=nl.sbuf)  # the tile's x^T [h % 128, kb, row]
+    xT = nl.ndarray((PMAX, KB, PMAX), dtype=bf16, buffer=nl.sbuf)  # the tile's x^T [h % 128, kb, row]
     if pc:
         sgu = nl.ndarray((PMAX, GW), dtype=f32, buffer=nl.sbuf)  # the scaled gate | up of the tile's rows
         ytmp = nl.ndarray((PMAX, DW), dtype=f32, buffer=nl.sbuf)  # the scaled down chunk
-    if wa:
-        rowsq = nl.ndarray((PMAX, H), dtype=fp8, buffer=nl.sbuf)  # the tile's rows x 1/s, e4m3
-        rowsb = nl.ndarray((PMAX, H), dtype=bf16, buffer=nl.sbuf)  # gate|up slice 0: rows two tiles ahead (B)
-        ids_n2 = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)  # ... and the row ids two tiles ahead
-        rabs = nl.ndarray((PMAX, H), dtype=bf16, buffer=nl.sbuf)  # |rows|
-        xam = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
-        xinv = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
-        sxa = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)  # the row scales of the tile in xT
-        sxb = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)  # ... in xTb
-        habs = nl.ndarray((PMAX, SG), dtype=bf16, buffer=nl.sbuf)
-        pam = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)  # the slice's partial row amax of |h|
-        ones = nl.ndarray((PMAX, PMAX), dtype=bf16, buffer=nl.sbuf)
-        onesf = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
-        cq = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)  # the quantized h^T scratch row counter
-        pab = nl.ndarray((PMAX, PMAX), dtype=bf16, buffer=nl.sbuf)  # pab[r, :] = pam[r] (transposed with h)
     sg = nl.ndarray((PMAX, SG), dtype=f32, buffer=nl.sbuf)
     su = nl.ndarray((PMAX, SG), dtype=f32, buffer=nl.sbuf)
     hb = nl.ndarray((PMAX, SG), dtype=bf16, buffer=nl.sbuf)  # h of the tile's rows, the slice's columns
@@ -490,22 +430,13 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
     # down phase
     hrows = None if hkeep else nl.ndarray((PMAX, I), dtype=bf16, buffer=nl.sbuf)  # the next tile's h rows (both halves)
     if hkeep:  # i15 plan 35: the previous tile's h^T columns (its deferred write); h^T scratch row counters
-        hst = nl.ndarray((PMAX, SGB + (1 if wa else 0), PMAX), dtype=bf16, buffer=nl.sbuf)  # pc "wa": + amax block
+        hst = nl.ndarray((PMAX, SGB, PMAX), dtype=bf16, buffer=nl.sbuf)
         ch = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)  # gate|up: the row the pending hst goes to
         cdh = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)  # down: the row of the next tile to read
-    NHT = NHB if wa else IB  # blocks of an h^T buffer (pc "wa": the scratch row's layout, amax blocks included)
-    hT = nl.ndarray((PMAX, NHT, PMAX), dtype=bf16, buffer=nl.sbuf)  # the tile's h^T [i % 128, ib, row]
+    hT = nl.ndarray((PMAX, IB, PMAX), dtype=bf16, buffer=nl.sbuf)  # the tile's h^T [i % 128, ib, row]
     if pair:  # plan 16: the second tile of a two-tile row iteration
-        xTb = nl.ndarray((PMAX, KB, PMAX), dtype=xdt, buffer=nl.sbuf)
-        hTb = nl.ndarray((PMAX, NHT, PMAX), dtype=bf16, buffer=nl.sbuf)
-    if wa:  # per h^T buffer (hT, hTb): its e4m3 h^T, the combined row amax / scale / 1/scale rows, the scale column
-        hqs = {}
-        for key in ("a", "b"):
-            hqs[key] = dict(hq=nl.ndarray((PMAX, IB, PMAX), dtype=fp8, buffer=nl.sbuf),
-                            amr=nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf),
-                            sT=nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf),  # 1 / s_h as a column
-                            invT=nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf),
-                            scol=nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf))
+        xTb = nl.ndarray((PMAX, KB, PMAX), dtype=bf16, buffer=nl.sbuf)
+        hTb = nl.ndarray((PMAX, IB, PMAX), dtype=bf16, buffer=nl.sbuf)
     old = nl.ndarray((PMAX, SD), dtype=od, buffer=nl.sbuf)  # the tile's output rows, the slice's columns
     olds = nl.ndarray((PMAX, SD), dtype=od, buffer=nl.sbuf)  # old + y of the previous tile (its deferred write-back)
     idd_cur = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
@@ -549,17 +480,6 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
     if pc:  # the channel scales are written by the static blocks and read by the row loops (the rule above)
         for t_ in cs:
             nisa.memset(dst=t_, value=0.0)
-    if wa:
-        for t_ in (sxa, sxb):
-            nisa.memset(dst=t_, value=1.0)
-        nisa.memset(dst=rowsb, value=0.0)
-        nisa.memset(dst=ids_n2, value=-1)
-        nisa.memset(dst=ones, value=1.0)
-        nisa.memset(dst=onesf, value=1.0)
-        nisa.memset(dst=cq, value=1)
-        for Q_ in hqs.values():  # written by the static blocks (slices 1..: the first tile) and read by the row loops
-            nisa.memset(dst=Q_["hq"], value=0.0)
-            nisa.memset(dst=Q_["scol"], value=1.0)
     for t_ in (ids_cur, ids_nx, idd_cur, idd_nx):  # carried row ids (written by the weight and the row loops)
         nisa.memset(dst=t_, value=-1)
     for c in (cg, cd):
@@ -659,51 +579,6 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
         """pc: the channel-scale tile that goes with panel `pan`."""
         return cs[0] if pan is panels[0] else cs[1]
 
-    def sx_of(xbuf):
-        """pc "wa": the row-scale column that goes with x^T buffer `xbuf` (xT / xTb)."""
-        return sxa if xbuf is xT else sxb
-
-    def quant_x(dst, sxd, rows=rows):
-        """pc "wa": the tile in `rows` -> its row scales sxd [128, 1] and dst = (rows x 1/s)^T in e4m3 [128 h, KB, 128
-        rows]: |rows| (ScalarE), the row amax (VectorE: two halving bf16 max steps, then a max-reduce of the H / 4
-        columns left; exact), s = max(amax x fl32(1/240), 2^-100), 1/s (VectorE reciprocal), rows x 1/s -> e4m3
-        (VectorE), then TG FP8 TensorE transposes per PSUM bank (16-bit PSUM elements), evacuated alternately by
-        VectorE / ScalarE (exact)."""
-        nisa.activation(dst=rabs, op=nl.abs, data=rows)
-        h2, h4 = H // 2, H // 4
-        nisa.tensor_tensor(dst=rabs[:, 0:h2], data1=rabs[:, 0:h2], data2=rabs[:, h2:H], op=nl.maximum, engine=V)
-        nisa.tensor_tensor(dst=rabs[:, 0:h4], data1=rabs[:, 0:h4], data2=rabs[:, h4:h2], op=nl.maximum, engine=V)
-        nisa.tensor_reduce(dst=xam, op=nl.maximum, data=rabs[:, 0:h4], axis=(1,))
-        nisa.tensor_scalar(dst=sxd, data=xam, op0=nl.multiply, operand0=INV_RANGE, op1=nl.maximum, operand1=S_FLOOR,
-                           engine=V)
-        nisa.reciprocal(dst=xinv, data=sxd)
-        nisa.tensor_scalar(dst=rowsq, data=rows, op0=nl.multiply, operand0=xinv, engine=V)
-        for g0 in range(0, KB, TG):
-            n = min(TG, KB - g0)
-            # FP8 transpose mode writes 16-bit PSUM elements (the e4m3 byte, then a zero byte): every other byte of
-            # a [128, TG, 2 x 128] fp8 PSUM tile (one 2 KiB bank)
-            pt = nl.ndarray((PMAX, TG, 2 * PMAX), dtype=fp8, buffer=nl.psum)
-            for j in range(n):
-                b = g0 + j
-                nisa.nc_transpose(dst=pt.ap(pattern=[[TG * 2 * PMAX, PMAX], [2, PMAX]], offset=j * 2 * PMAX),
-                                  data=rowsq[:, b * PMAX:(b + 1) * PMAX], engine=T)
-            nisa.tensor_copy(dst=dst[:, g0:g0 + n, :],
-                             src=pt.ap(pattern=[[TG * 2 * PMAX, PMAX], [2 * PMAX, n], [2, PMAX]], offset=0),
-                             engine=V if (g0 // TG) % 2 == 0 else Sc)
-
-    def make_xT(dst):
-        """The x^T of the tile in `rows` into dst (xT / xTb): bit-accurate bf16 transposes, or pc "wa": quant_x."""
-        if wa:
-            quant_x(dst, sx_of(dst))
-        else:
-            transpose_rows(dst, rows, KB)
-
-    def sxs_ap(c=None):
-        """pc "wa": program p's row-scale scratch row of the tile at counter c (None: the slot's first tile) as
-        [128 partitions, 1] (the `tok` row read form)."""
-        kw = dict(scalar_offset=c, indirect_dim=0) if c is not None else {}
-        return sxs.ap(pattern=[[1, PMAX], [1, 1]], offset=p * NX * PMAX, **kw)
-
     def dequant(eng, dst_off, src_off, sc_col, nblk, panel=panel):
         """panel[:, dst_off + 128 b + c] <- bf16(ring[:, src_off + 128 b + c] x sc[:, sc_col + b]) for b < nblk,
         c < 128: fp8 -> fp32 exact, one fp32 multiply, one rounding (bitwise `moe.dequant_blk(.., bf16)`)."""
@@ -748,13 +623,12 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
                                    indirect_dim=0),
                       src=hb, oob_mode=skip)
 
-    def ht_ap(plane, c=None, ib0=0, nib=NHT):
+    def ht_ap(plane, c=None, ib0=0, nib=IB):
         """h^T plane row at counter c (HWDGE scalar offset; None: row 1, the slot's first tile), ib blocks
-        [ib0, ib0 + nib), as [128 i, nib, 128 rows] (hT's layout: 2 nib x 128 contiguous bytes per partition; pc "wa":
-        the row holds NHB blocks, the slices' h^T blocks and amax blocks)."""
+        [ib0, ib0 + nib), as [128 i, nib, 128 rows] (hT's layout: 2 nib x 128 contiguous bytes per partition)."""
         kw = dict(scalar_offset=c, indirect_dim=0) if c is not None else {}
-        return plane.ap(pattern=[[RL, PMAX], [PMAX, nib], [1, PMAX]],
-                        offset=(0 if c is not None else PMAX * RL) + ib0 * PMAX, **kw)
+        return plane.ap(pattern=[[I, PMAX], [PMAX, nib], [1, PMAX]],
+                        offset=(0 if c is not None else PMAX * I) + ib0 * PMAX, **kw)
 
     def ht_step(c):
         """c <- c + 1, clamped to the h^T plane's last row (NX)."""
@@ -762,28 +636,15 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
 
     def ht_write(plane, k):
         """plane[row ch, ib p IB/2 + k SG/128 ..] <- hst (the previous gate|up tile's h^T columns; row 0: none), ch + 1."""
-        if wa:  # the slice's SGB h^T blocks + its amax block, at block (p NKG + k)(SGB + 1)
-            nisa.dma_copy(dst=ht_ap(plane, ch, (p * NKG + k) * (SGB + 1), SGB + 1), src=hst, dge_mode=hw,
-                          engine=nisa.engine.sync)
-        else:
-            nisa.dma_copy(dst=ht_ap(plane, ch, p * IBh + k * SGB, SGB), src=hst, dge_mode=hw, engine=nisa.engine.sync)
+        nisa.dma_copy(dst=ht_ap(plane, ch, p * IBh + k * SGB, SGB), src=hst, dge_mode=hw, engine=nisa.engine.sync)
         ht_step(ch)
 
     def ht_stage():
-        """hst <- hb^T (the tile's h, the slice's columns: SG / 128 bit-accurate transposes, one ScalarE evacuation).
-        pc "wa": + block SGB = pab^T, pab[r, :] = max_j |hb[r, j]| (the slice's partial row amax of |h|: ScalarE |hb|,
-        VectorE max, ScalarE ones x amax, all exact on bf16 values): every partition of the block holds the row vector."""
-        nst = SGB + (1 if wa else 0)
-        if wa:
-            nisa.activation(dst=habs, op=nl.abs, data=hb)
-            nisa.tensor_reduce(dst=pam, op=nl.maximum, data=habs, axis=(1,))
-            nisa.activation(dst=pab, op=nl.copy, data=ones, scale=pam)
+        """hst <- hb^T (the tile's h, the slice's columns: SG / 128 bit-accurate transposes, one ScalarE evacuation)."""
         pt = nl.ndarray((PMAX, TG, PMAX), dtype=bf16, buffer=nl.psum)
         for j in range(SGB):
             nisa.nc_transpose(dst=pt[:, j, :], data=hb[:, j * PMAX:(j + 1) * PMAX], engine=T)
-        if wa:
-            nisa.nc_transpose(dst=pt[:, SGB, :], data=pab, engine=T)
-        nisa.tensor_copy(dst=hst, src=pt[:, 0:nst, :], engine=Sc)
+        nisa.tensor_copy(dst=hst, src=pt[:, 0:SGB, :], engine=Sc)
 
     GU_UNIT, DN_UNIT = KBD * 2 * SGB, IBD * SDB  # blocks per ring slot (16 / 16 at the production shapes)
     GU_PLAN = dequant_plan(KB // KBD, GU_UNIT)
@@ -792,15 +653,9 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
     # ---------------------------------------------------------------- weight phases (trip count active_e: 0 or 1)
 
     def gu_first(e):
-        """The slot's first two tiles' row ids (the row loop reads one tile ahead) and the first tile's rows. pc "wa"
-        (gate|up slice 0 reads two tiles ahead): + the third tile's ids (the tile after the second) and the second
-        tile's rows into rowsb."""
+        """The slot's first two tiles' row ids (the row loop reads one tile ahead) and the first tile's rows."""
         first_ids(e, ids_cur, ids_nx, cg, cgn)
         gather_rows(rows, x, H, ids_cur, vx, 0)
-        if wa:
-            read_ids(ids_n2, cgn)
-            step(cgn)
-            gather_rows(rowsb, x, H, ids_nx, vx, 0)
 
     def ring_slot(ph, u, units):
         """The ring slot of weight DMA u of phase ph: u % RING (round 16), or rotating over phases (ring != RING)."""
@@ -859,23 +714,11 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
         return body
 
     def dn_first(e, k=0):
-        """The slot's first two tiles' row ids and the first tile's h rows (plane e % 3). pc "wa": slice 0 also starts
-        the quantized h^T scratch counter at row 1; slices 1.. load the first tile's e4m3 h^T + scales (row 1) instead
-        of its h^T and read on from row 2."""
+        """The slot's first two tiles' row ids and the first tile's h rows (plane e % 3)."""
         first_ids(e, idd_cur, idd_nx, cd, cdn)
-        if wa and k > 0:
-            nisa.dma_copy(dst=hqs["a"]["scol"], src=hq_ap("s"), dge_mode=hw, engine=nisa.engine.sync)
-            nisa.dma_copy(dst=hqs["a"]["hq"], src=hq_ap("q"), dge_mode=hw, engine=nisa.engine.sync)
-            nisa.memset(dst=cq, value=2)
-            return
         if hkeep:  # i15 plan 35: the first tile's h^T (row 1), the next read at row 2
             nisa.dma_copy(dst=hT, src=ht_ap(hs[e % NSCR]), dge_mode=hw, engine=nisa.engine.sync)
             nisa.memset(dst=cdh, value=2)
-            if wa:  # slice 0: the first tile quantized here, stored at row 1; the row loop stores from row 2
-                quant_h(hT, hqs["a"])
-                nisa.dma_copy(dst=hq_ap("s"), src=hqs["a"]["scol"], dge_mode=hw, engine=nisa.engine.sync)
-                nisa.dma_copy(dst=hq_ap("q"), src=hqs["a"]["hq"], dge_mode=hw, engine=nisa.engine.sync)
-                nisa.memset(dst=cq, value=2)
         else:
             gather_rows(hrows, hs[e % NSCR], I, idd_cur, vn, 0)
 
@@ -1036,33 +879,21 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
 
         return body
 
-    DR = nisa.matmul_perf_mode.double_row
-
     def gu_rows_pc(e, k, panel=panel, xk=None, xc=None, xn=None):
-        """i15-gpu plan 1: `gu_rows` (hkeep, pair: the two-tile body's halves) on the FP8 panel. "wa": e4m3 x^T
-        (xk "w" also stores the tile's row scales, xk "r" loads them with its x^T), double-row matmuls, the gate|up
-        evacuation (psum x s[row]) x c[col]; "w": BF16 x^T, psum x c[col]. The SwiGLU and the h^T staging as before
-        (+ the partial amax block, "wa")."""
+        """i15-gpu plan 1: `gu_rows` (hkeep, pair: the two-tile body's halves) on the FP8 panel: BF16 x^T, the gate|up
+        evacuation psum x c[col]. The SwiGLU and the h^T staging as before."""
         plane = hs[e % NSCR]
         xc = xT if xc is None else xc
         xn = xT if xn is None else xn
         csl = cs_of(panel)
 
         def body(_):
-            if xk == "r" and xn is not xT:  # pair, first tile: the next tile's x^T (and scales) straight into xTb
-                if wa:
-                    nisa.dma_copy(dst=sx_of(xn), src=sxs_ap(cx), dge_mode=hw, engine=nisa.engine.sync)
+            if xk == "r" and xn is not xT:  # pair, first tile: the next tile's x^T straight into xTb
                 nisa.dma_copy(dst=xn, src=xs_ap(cx), dge_mode=hw, engine=nisa.engine.sync)
                 xs_step()
-            elif xk == "w" and wa:  # two tiles ahead: the rows after the next (A after B, B after A), and the next
-                # tile's x^T quantized now from the rows the previous half gathered (its chain overlaps the matmuls)
-                gather_rows(rows if xn is not xT else rowsb, x, H, ids_n2, vx, 0)
-                quant_x(xn, sx_of(xn), rowsb if xn is not xT else rows)
             elif xk != "r":
                 gather_rows(rows, x, H, ids_nx, vx, 0)  # the next tile's rows (prefetch; the sentinel gathers nothing)
-            if xk == "w":  # this tile's x^T (and row scales) to the scratch, at its index
-                if wa:
-                    nisa.dma_copy(dst=sxs_ap(cx), src=sx_of(xc), dge_mode=hw, engine=nisa.engine.sync)
+            if xk == "w":  # this tile's x^T to the scratch, at its index
                 nisa.dma_copy(dst=xs_ap(cx), src=xc, dge_mode=hw, engine=nisa.engine.sync)
                 xs_step()
             ht_write(plane, k)  # the previous tile's h^T columns, under this tile's matmuls
@@ -1072,26 +903,14 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
             nisa.dma_copy(dst=aw, src=aff.ap(pattern=[[1, PMAX], [1, 1]], offset=0, vector_offset=va, indirect_dim=0),
                           oob_mode=skip)
             nisa.tensor_copy(dst=ids_cur, src=ids_nx)
-            if xk == "w" and wa:  # ids two ahead: cur <- next <- next2 <- tok[cgn]
-                nisa.tensor_copy(dst=ids_nx, src=ids_n2)
-                read_ids(ids_n2, cgn)
-            else:
-                read_ids(ids_nx, cgn)
+            read_ids(ids_nx, cgn)
             step(cgn)
             # gate | up of slice k side by side in one PSUM bank: one accumulation group over all of H
             pgu = nl.ndarray((PMAX, GW), dtype=f32, buffer=nl.psum)
-            if wa:  # double-row FP8: K 256 (kb pair) per instruction
-                for j in range(KB // 2):
-                    nisa.nc_matmul(dst=pgu, stationary=xc[:, 2 * j:2 * j + 2, :],
-                                   moving=panel.ap(pattern=[[PL, PMAX], [GW, 2], [1, GW]], offset=2 * j * GW),
-                                   perf_mode=DR, accumulate=j > 0)
-                nisa.activation(dst=sgu, op=nl.copy, data=pgu, scale=sx_of(xc))  # psum x s[row] (ScalarE)
-                nisa.tensor_tensor(dst=sgu, data1=sgu, data2=csl[:, 0:GW], op=nl.multiply, engine=V)
-            else:
-                for kb in range(KB):
-                    nisa.nc_matmul(dst=pgu, stationary=xc[:, kb, :], moving=panel[:, kb * GW:(kb + 1) * GW],
-                                   accumulate=kb > 0)
-                nisa.tensor_tensor(dst=sgu, data1=pgu, data2=csl[:, 0:GW], op=nl.multiply, engine=V)
+            for kb in range(KB):
+                nisa.nc_matmul(dst=pgu, stationary=xc[:, kb, :], moving=panel[:, kb * GW:(kb + 1) * GW],
+                               accumulate=kb > 0)
+            nisa.tensor_tensor(dst=sgu, data1=pgu, data2=csl[:, 0:GW], op=nl.multiply, engine=V)
             # h = bf16(silu(min(gate, 10)) * clamp(up, -10, 10) * aff), fp32, one rounding
             nisa.tensor_scalar(dst=sg, data=sgu[:, 0:SG], op0=nl.minimum, operand0=LIMIT, engine=V)
             nisa.activation(dst=sg, op=nl.silu, data=sg)
@@ -1102,77 +921,24 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
             ht_stage()
             # the next tile's x^T, LAST in the body (the loop-carried xT; NOTES.md round 16)
             if xk == "r" and xn is xT:  # pair, second tile: the next pair's first tile
-                if wa:
-                    nisa.dma_copy(dst=sxa, src=sxs_ap(cx), dge_mode=hw, engine=nisa.engine.sync)
                 nisa.dma_copy(dst=xT, src=xs_ap(cx), dge_mode=hw, engine=nisa.engine.sync)
                 xs_step()
-            elif xk != "r" and not wa:
-                make_xT(xn)
+            elif xk != "r":
+                transpose_rows(xn, rows, KB)
 
         return body
 
-    def hq_ap(dt, c=None, src=None):
-        """pc "wa": program p's quantized h^T scratch row of the tile at counter c (None: row 1, the slot's first tile)
-        in `hqh` ([128 i, IB, 128 rows] e4m3, hq's layout) or its row-scale column in `hsc` ([128, 1] fp32)."""
-        kw = dict(scalar_offset=c, indirect_dim=0) if c is not None else {}
-        if dt == "q":
-            return hqh.ap(pattern=[[IB * PMAX, PMAX], [PMAX, IB], [1, PMAX]],
-                          offset=p * (NX + 1) * PMAX * IB * PMAX + (0 if c is not None else PMAX * IB * PMAX), **kw)
-        return hsc.ap(pattern=[[1, PMAX], [1, 1]], offset=p * (NX + 1) * PMAX + (0 if c is not None else PMAX), **kw)
-
-    def hq_step():
-        nisa.tensor_scalar(dst=cq, data=cq, op0=nl.add, operand0=1, op1=nl.minimum, operand1=NX, engine=V)
-
-    def quant_h(hc, Qh):
-        """pc "wa": the tile in h^T buffer hc -> Qh["hq"] (e4m3 h^T, ib order) and Qh["scol"] (its row scales as a
-        column): the row amax of |h| = max of the 2 NKG partial blocks (VectorE reduce over the strided blocks; every
-        partition holds the row vector), its column form (one fp32 transpose of partition 0's row), s_h = max(amax x
-        fl32(1/240), 2^-100) and 1/s_h on the column, 1/s_h back as a row on every partition (ScalarE ones x 1/s_h,
-        one fp32 transpose, read from PSUM), h^T x 1/s_h -> e4m3 per slice (VectorE)."""
-        nisa.tensor_reduce(dst=Qh["amr"], op=nl.maximum,
-                           data=hc.ap(pattern=[[NHB * PMAX, PMAX], [1, PMAX], [(SGB + 1) * PMAX, 2 * NKG]],
-                                      offset=SGB * PMAX), axis=(2,))
-        pa = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.psum)
-        nisa.nc_transpose(dst=pa, data=Qh["amr"][0:1, :], engine=T)
-        nisa.tensor_scalar(dst=Qh["scol"], data=pa, op0=nl.multiply, operand0=INV_RANGE, op1=nl.maximum,
-                           operand1=S_FLOOR, engine=V)
-        nisa.reciprocal(dst=Qh["sT"][:, 0:1], data=Qh["scol"])
-        nisa.activation(dst=Qh["invT"], op=nl.copy, data=onesf, scale=Qh["sT"][:, 0:1])
-        pi = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.psum)
-        nisa.nc_transpose(dst=pi, data=Qh["invT"], engine=T)
-        for pk in range(2 * NKG):  # the slices' h^T blocks x 1/s_h[row] -> e4m3, in ib order
-            nisa.tensor_tensor(dst=Qh["hq"][:, pk * SGB:(pk + 1) * SGB, :],
-                               data1=hc[:, pk * (SGB + 1):pk * (SGB + 1) + SGB, :],
-                               data2=pi.expand_dim(1).broadcast(1, SGB), op=nl.multiply, engine=V)
-
     def dn_rows_pc(e, k, panel=panel, hc=None, hn=None):
-        """i15-gpu plan 1: `dn_rows` (hkeep, pair) on the FP8 panel. "wa": down slice 0 quantizes each tile's h^T
-        (`quant_h`) and stores the e4m3 h^T + its row scales to an HBM scratch by tile index (row t + 1); slices 1..
-        load them back by one contiguous HWDGE read each (hqkeep: one quantization per tile); double-row matmuls over I,
-        y = (psum x s_h[row]) x c[col] (ScalarE scale, VectorE channel multiply); "w": BF16 h^T, y = psum x c[col];
-        then olds = old + y (one rounding)."""
+        """i15-gpu plan 1: `dn_rows` (hkeep, pair) on the FP8 panel: BF16 h^T, y = psum x c[col]; then
+        olds = old + y (one rounding)."""
         plane = hs[e % NSCR]
         hc = hT if hc is None else hc
         hn = hT if hn is None else hn
         csl = cs_of(panel)
-        rd = wa and k > 0  # hqkeep: this slice reads the quantized h^T of slice 0
 
         def body(_):
             kernel_assert(hn is not hc, "hkeep runs the two-tile body only")
-            Qc = hqs["a" if hc is hT else "b"] if wa else None
-            Qn = hqs["a" if hn is hT else "b"] if wa else None
-            if wa and rd:  # the next tile's e4m3 h^T + scales (both halves load at the top: a half of slack)
-                nisa.dma_copy(dst=Qn["scol"], src=hq_ap("s", cq), dge_mode=hw, engine=nisa.engine.sync)
-                nisa.dma_copy(dst=Qn["hq"], src=hq_ap("q", cq), dge_mode=hw, engine=nisa.engine.sync)
-                hq_step()
-            elif wa:  # slice 0: the next tile's h^T, quantized now (its chain overlaps this tile's matmuls), stored
-                nisa.dma_copy(dst=hn, src=ht_ap(plane, cdh), dge_mode=hw, engine=nisa.engine.sync)
-                ht_step(cdh)
-                quant_h(hn, Qn)
-                nisa.dma_copy(dst=hq_ap("s", cq), src=Qn["scol"], dge_mode=hw, engine=nisa.engine.sync)
-                nisa.dma_copy(dst=hq_ap("q", cq), src=Qn["hq"], dge_mode=hw, engine=nisa.engine.sync)
-                hq_step()
-            elif hn is not hT:  # the next tile's h^T straight into hTb
+            if hn is not hT:  # the next tile's h^T straight into hTb
                 nisa.dma_copy(dst=hn, src=ht_ap(plane, cdh), dge_mode=hw, engine=nisa.engine.sync)
                 ht_step(cdh)
             gather_rows(old, out, SD, idd_cur, vg, p * Hh + k * SD)  # this tile's output rows, the slice's columns
@@ -1183,24 +949,13 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
             step(cdn)
             for n in range(NCD):
                 py = nl.ndarray((PMAX, DW), dtype=f32, buffer=nl.psum)
-                if wa:
-                    for j in range(IB // 2):
-                        nisa.nc_matmul(dst=py, stationary=Qc["hq"][:, 2 * j:2 * j + 2, :],
-                                       moving=panel.ap(pattern=[[PL, PMAX], [SD, 2], [1, DW]],
-                                                       offset=2 * j * SD + n * DW),
-                                       perf_mode=DR, accumulate=j > 0)
-                    nisa.activation(dst=ytmp, op=nl.copy, data=py, scale=Qc["scol"])  # psum x s_h[row]
-                    nisa.tensor_tensor(dst=ytmp, data1=ytmp, data2=csl[:, n * DW:(n + 1) * DW], op=nl.multiply,
-                                       engine=V)
-                else:
-                    for ib in range(IB):
-                        o = ib * SD + n * DW
-                        nisa.nc_matmul(dst=py, stationary=hc[:, ib, :], moving=panel[:, o:o + DW], accumulate=ib > 0)
-                    nisa.tensor_tensor(dst=ytmp, data1=py, data2=csl[:, n * DW:(n + 1) * DW], op=nl.multiply,
-                                       engine=V)
+                for ib in range(IB):
+                    o = ib * SD + n * DW
+                    nisa.nc_matmul(dst=py, stationary=hc[:, ib, :], moving=panel[:, o:o + DW], accumulate=ib > 0)
+                nisa.tensor_tensor(dst=ytmp, data1=py, data2=csl[:, n * DW:(n + 1) * DW], op=nl.multiply, engine=V)
                 nisa.tensor_tensor(dst=olds[:, n * DW:(n + 1) * DW], data1=old[:, n * DW:(n + 1) * DW], data2=ytmp,
                                    op=nl.add, engine=V)
-            if hn is hT and not wa:  # pair, second tile: the next pair's first tile, last in the body
+            if hn is hT:  # pair, second tile: the next pair's first tile, last in the body
                 nisa.dma_copy(dst=hT, src=ht_ap(plane, cdh), dge_mode=hw, engine=nisa.engine.sync)
                 ht_step(cdh)
 
@@ -1229,9 +984,7 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
             run(j, body, reg)
 
     def load_first():
-        """The slot's first tile's x^T (and pc "wa": its row scales), stored by gate|up slice 0."""
-        if wa:
-            nisa.dma_copy(dst=sxa, src=sxs_ap(), dge_mode=hw, engine=nisa.engine.sync)
+        """The slot's first tile's x^T, stored by gate|up slice 0."""
         nisa.dma_copy(dst=xT, src=xs_ap(), dge_mode=hw, engine=nisa.engine.sync)
 
     if dbuf:  # plan 16: the double-buffered panel and the peeled first tile (module docstring "Plan 16")
@@ -1240,10 +993,9 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
                  write_back, scatter_h, hs, trip_sb, regs, idh_old if defer_h and not hkeep else None, idd_old, xT,
                  rows, hT, hrows, KB, IB, defer_h, early=dbuf == "early",
                  xk=(cx, load_first, first_ids, ids_cur, ids_nx, cg, cgn) if xkeep else None,
-                 make_xT=make_xT,
                  pair=(xTb, hTb) if pair else None, pad=pair == "pad", peel2=peel2, lookahead=lookahead,
                  hk=(lambda: nisa.memset(dst=ch, value=0), ht_write) if hkeep else None)
-        return (out, hs[0], hs[1], hs[2]) + ((xs,) if xkeep else ()) + ((sxs, hqh, hsc) if wa else ())
+        return (out, hs[0], hs[1], hs[2]) + ((xs,) if xkeep else ())
     for s in range(EL + 1):
         if s < EL:
             for k in range(NKG):
@@ -1267,7 +1019,7 @@ def moe_fp8_prefill(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips, in_place
 
 def run_dbuf(EL, NKG, NKD, panels, gu_first, gu_stream, gu_rows, dn_first, dn_stream, dn_rows, transpose_rows,
              write_back, scatter_h, hs, trip_sb, regs, idh_old, idd_old, xT, rows, hT, hrows, KB, IB, defer_h,
-             early=False, xk=None, pair=None, pad=False, peel2=False, lookahead=False, hk=None, make_xT=None):
+             early=False, xk=None, pair=None, pad=False, peel2=False, lookahead=False, hk=None):
     """Plan 16's phase sequence (`dbuf`). The phases are those of the static-weights kernel in the same order (per slot
     s: gate|up slices k of s, the core barrier of plane s % 3, then the down slices of slot s - 1); phase i uses panel
     i % 2. Per phase, one static block: the first tile's ids / rows and their transposes, the peeled first row
@@ -1326,10 +1078,7 @@ def run_dbuf(EL, NKG, NKD, panels, gu_first, gu_stream, gu_rows, dn_first, dn_st
                 nisa.memset(dst=cx, value=1)
             else:
                 gu_first(e)
-                if make_xT is not None:  # (i15-gpu plan 1: pc "wa" quantizes the rows; else the transposes)
-                    make_xT(xT)
-                else:
-                    transpose_rows(xT, rows, KB)
+                transpose_rows(xT, rows, KB)
                 if xk is not None:
                     nisa.memset(dst=xk[0], value=0)
             if hk is not None:
@@ -1534,23 +1283,11 @@ def moe_fp8_prefill_iprbh(x, sh, aff, w_gu, w_gu_s, w_dn, w_dn_s, tok, trips):
                            hkeep=True)
 
 
-def moe_fp8_prefill_iprbq(x, sh, aff, w_gu, w_gu_c, w_dn, w_dn_c, tok, trips):
-    """i15-gpu plan 1: `moe_fp8_prefill_iprbh` (BF16 shared partial in place, h^T kept) on per-output-channel FP8
-    experts with e4m3 rows (`pc="wa"`: one dynamic scale per token row for x and h, double-row FP8 TensorE matmuls,
-    row scale x channel scale applied once on the PSUM evacuation; `moe_pc`). w_gu_c [E_L, 2I] / w_dn_c [E_L, H] fp32
-    channel scales. Returns (sh, hT0, hT1, hT2, xs, sxs), sh bf16."""
-    # i15-gpu plan 1: pc "wa" (FP8 panels read from the [128 x 4 KiB] GU_R gate|up tiles, e4m3 x^T / h^T, double-row
-    # matmuls, channel scales); the NKI compile cache
-    # keys an entry point by ITS OWN source only, so a core change must also change this text (stale NEFFs otherwise)
-    return moe_fp8_prefill(x, sh, aff, w_gu, w_gu_c, w_dn, w_dn_c, tok, trips, in_place=True, static_weights=True,
-                           defer_h=True, split_wdma=True, dbuf="late", xkeep=True, pair="pad", peel2=True, ring=16,
-                           hkeep=True, pc="wa")
-
-
 def moe_fp8_prefill_iprbw(x, sh, aff, w_gu, w_gu_c, w_dn, w_dn_c, tok, trips):
-    """i15-gpu plan 1: `moe_fp8_prefill_iprbq` with BF16 rows (`pc="w"`: the FP8 panel read by TensorE as the moving
-    operand against BF16 x^T / h^T, every K block in one PSUM group, psum x c[col]): the W-only arm of the plan's
-    microbench. Returns (sh, hT0, hT1, hT2, xs), sh bf16."""
+    """i15-gpu plan 1: `moe_fp8_prefill_iprbh` (BF16 shared partial in place, h^T kept) on per-output-channel FP8
+    experts with BF16 rows (`pc="w"`: the FP8 panel read by TensorE as the moving operand against BF16 x^T / h^T, every
+    K block in one PSUM group, psum x c[col]; `moe_pc`): the W-only arm of the plan's microbench. w_gu_c [E_L, 2I] /
+    w_dn_c [E_L, H] fp32 channel scales. Returns (sh, hT0, hT1, hT2, xs), sh bf16."""
     # i15-gpu plan 1: pc "w" (FP8 panels from the GU_R gate|up tiles, BF16 stationaries, channel scales); the NKI compile
     # cache keys an entry
     # point by ITS OWN source only, so a core change must also change this text (stale NEFFs otherwise)

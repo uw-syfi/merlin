@@ -50,8 +50,6 @@ reference's stable descending sort. Both give the identical set as `ops.indexer_
 
 from __future__ import annotations
 
-import os
-
 import torch
 import torch.nn.functional as F
 
@@ -211,6 +209,14 @@ def project(x2, w, idx_rows=None):
     ig = kg[:, IDX_DIM:]
     wts = F.linear(x2.float(), w["idx_wp"].float()) * (IDX_HEADS ** -0.5)
     return q, latent, q_idx, ik, ig, wts
+
+
+def project_kv(x2, w):
+    """The cached projections of `project` alone (the latency layout's MTP prompt fill): x2 [N, 4096] bf16 -> latent
+    [N, 512], ik [N, 128], ig [N, 128] (bf16), the same expressions as `project`'s."""
+    latent = _rms(lin(x2, w["kv_a"]), w["kv_a_norm"])
+    kg = F.linear(x2, w["idx_kg"])
+    return latent, _layer_norm(kg[:, :IDX_DIM], w["idx_kn_w"], w["idx_kn_b"]), kg[:, IDX_DIM:]
 
 
 def cache_write(cache, slots, start, n_valid, vals):
@@ -493,6 +499,27 @@ def use_decode_kernel(fn):
     return prev
 
 
+_DECODE_ISO = None
+
+
+def decode_iso_kernel():
+    """The row-position-independent decode attention kernel (`dsa_decode_nki.dsa_decode_tkg_iso`) as a `wrap_nki`
+    caller for `dsa_forward(decode_kernel=)` (the latency layout's multi-row decode), built on first use, outside any
+    traced region (not at import: registering it would renumber the kernels registered after it); None on a CPU-only
+    host without nki / libtorch_neuronx_lite."""
+    global _DECODE_ISO
+    if _DECODE_ISO is None:
+        try:
+            import nki
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from .dsa_decode_nki import dsa_decode_tkg_iso
+        except ImportError:
+            return None
+        _DECODE_ISO = wrap_nki(nki.jit(dsa_decode_tkg_iso))
+    return _DECODE_ISO
+
+
 def _make_front_kernel(name: str = "dsa_front_tkg"):
     """The NKI decode front (round 14, `dsa_front_nki.dsa_front_tkg`; plan 6: `name` = the bf16 entry
     `dsa_front_tkg_b16`) as a `wrap_nki` caller, built at import time; None
@@ -636,7 +663,7 @@ def mla_attention_decode(q, w, lat, slots, poolsel, pos):
     return torch.einsum("bhr,hvr->bhv", o_lat, w["w_uv"]).view(B, 1, Hl, V_DIM)
 
 
-def mla_attention_decode_front(q, w, lat, pk, slots, pos, qf, wf, C: int, debug: bool = False):
+def mla_attention_decode_front(q, w, lat, pk, slots, pos, qf, wf, C: int, debug: bool = False, kernel=None):
     """Decode (T == 1) with the NKI front (round 14 default): q [B, 1, Hl, 256] bf16, lat / pk the post-write caches
     [S, Cmax, 512] / [S, Cmax/4, 128], slots / pos [B] int32, qf [B, 32, 128] / wf [B, 1, 32] fp32 (`score_operands`), C
     the static context bucket -> (o [B, 1, Hl, 256], (scores [B, C/4] fp32, sel [B, C/4] fp32) or None).
@@ -644,7 +671,8 @@ def mla_attention_decode_front(q, w, lat, pk, slots, pos, qf, wf, C: int, debug:
     compaction) builds round 8's attention arguments (idxT, orow, bias) on device and `dsa_decode_nki.dsa_decode_tkg`
     attends: no torch scores, selection, compaction or bookkeeping between `project` and the attention kernel. The same
     q_lat / W_uv math as `mla_attention_decode`; an odd B gets one padded row (slot 0, pos 0, zero operands) and B above
-    DECODE_MAX_ROWS runs in static chunks, as there."""
+    DECODE_MAX_ROWS runs in static chunks, as there. kernel: another `wrap_nki` caller with the attention kernel's
+    signature (`decode_iso_kernel()`), else the production kernel."""
     B, T, Hl, _ = q.shape
     assert T == 1, "mla_attention_decode_front is the decode (T == 1) path"
     q_lat = torch.einsum("bhd,hdr->bhr", q.view(B, Hl, QK_DIM), w["w_uk"]) * SCALE  # [B, Hl, 512] bf16
@@ -665,6 +693,8 @@ def mla_attention_decode_front(q, w, lat, pk, slots, pos, qf, wf, C: int, debug:
         args = (q_lat[i:j].contiguous(), lat_rows, idxT, orow, bias)
         if _DECODE_ATTN_OVERRIDE is not None:
             outs.append(_DECODE_ATTN_OVERRIDE(*args))
+        elif kernel is not None:
+            outs.append(kernel[DECODE_PROGS](*args))
         elif _DECODE_ATTN is None:
             raise RuntimeError("mla_attention_decode needs the NKI kernel (nki / libtorch_neuronx_lite not importable)")
         else:
@@ -860,6 +890,44 @@ def split_unpermute(g, tp: int):
     return g.view(tp, nk, SPLIT_BLOCK, *rest).transpose(0, 1).reshape(tp * n, *rest)
 
 
+# glm-agentx-uc-c32 plan 1: a chunk of fewer than tp whole 128-row blocks (T 512 at TP 8: `split_ok` fails) whose
+# front builds the row-packed union mask (`union_t_on(C)`) gives each TP rank ONE whole block, block rank % (T / 128)
+# (`block_dup_rows`; ranks r and r + T / 128 compute the same block bit for bit), instead of the strided row split
+# (rank r: rows r, r + tp, ...). Whole blocks take PR #117's fused row-packed front (`front_long_t_ok`: nr 128, the
+# T 1024 / TP 8 layout) and the row-packed union attention (`union_t_attn` / `cp_segmented_attn(sel_t=...)`) instead
+# of the strided rows' pool-packed mask + PR #67's per-block `arena_union_prep`. The all-gather then holds tp slabs, of
+# which `arena_forward` / `_cp_prefill_segmented` keep the first T / 128 (blocks 0 .. T / 128 - 1, chunk order: row_tp
+# 1). With the union form off (PREFILL_UNION False: tests and benches only) the engine keeps the strided rows.
+# PREFILL_BLOCK_DUP False: the strided rows everywhere, the A/B control of bench/t512_union.py's "old" arm (= 629d74a
+# with the union form on); no profile or environment sets it.
+PREFILL_BLOCK_DUP = True
+
+
+def block_dup_ok(T: int, tp: int) -> bool:
+    """Chunks the duplicated whole-block split serves: 0 < T / 128 < tp whole blocks with T / 128 dividing tp (every
+    rank one block, every block on tp / (T / 128) ranks), PREFILL_BLOCK_DUP on."""
+    nb = T // SPLIT_BLOCK
+    return PREFILL_BLOCK_DUP and tp > 1 and T % SPLIT_BLOCK == 0 and 0 < nb < tp and tp % nb == 0
+
+
+def block_dup_rows(T: int, tp: int, rank: int) -> list[int]:
+    """The chunk rows of TP rank `rank` in the duplicated whole-block split: block rank % (T / 128), [128] ascending
+    (= `split_rows(T, T / 128, rank % (T / 128))`)."""
+    assert block_dup_ok(T, tp), (T, tp)
+    nb = T // SPLIT_BLOCK
+    return split_rows(T, nb, rank % nb)
+
+
+def _gather_own(t, mask_gather, n_keep: int):
+    """The TP all-gather of the own rows' mask payload t ([n, ...], rank order along dim 0) -> (gathered [n_keep, ...],
+    dup): with the duplicated whole-block split (`block_dup_rows`: the gather is longer than the chunk's n_keep rows)
+    the first n_keep rows, i.e. ranks 0 .. T / 128 - 1 = chunk blocks 0 .. T / 128 - 1 in chunk order; else all (a
+    static shape test: no slice where the gather is exactly the chunk)."""
+    g = mask_gather(t)
+    dup = g.shape[0] > n_keep
+    return (g[:n_keep] if dup else g), dup
+
+
 def prefill_front_split(q_idx, wts, pkc, pos, C: int, start_max: int, T: int, mask_gather, debug: bool = False):
     """Plan 17: this TP rank's share of the prefill front, then the TP all-gather. q_idx [1, n, 32, 128] / wts [1, n,
     32] / pos [1, n] of the rank's own rows (`split_rows` order, n = T / tp), pkc [1, C/4, 128] fp32; mask_gather(t
@@ -967,7 +1035,8 @@ def mla_attention_prefill(q, w, lat, slots, poolsel, pos, C: int, bias=None):
 
 # ----------------------------------------------------------------------------- the op
 def dsa_forward(x, w, lat, ik, ig, slots, start, n_valid, C: int, select: str = "radix", attn: str = "auto",
-                debug: bool = False, pk=None, front: str = "auto", own_rows=None, mask_gather=None):
+                debug: bool = False, pk=None, front: str = "auto", own_rows=None, mask_gather=None,
+                decode_kernel=None):
     """One DSA step on one TP rank.
 
     x [B, T, 4096] bf16; w = shard_dsa(...) on device; lat/ik/ig caches [S, Cmax, 512|128|128] bf16 (mutated in
@@ -993,6 +1062,8 @@ def dsa_forward(x, w, lat, ik, ig, slots, start, n_valid, C: int, select: str = 
     Plan 17: own_rows (int32 [T / tp], `split_rows` of this TP rank) and mask_gather (the TP all-gather along dim 0)
     from the engine's prefill DSA region: with the fused front and PREFILL_FRONT_SPLIT, the front runs on the own rows
     only and the pool mask is gathered (`prefill_front_split`); the attention is unchanged. Ignored otherwise.
+    decode_kernel: the attention kernel of the NKI decode front path (`mla_attention_decode_front`'s kernel; the latency
+    layout passes `decode_iso_kernel()` at R > 1 rows); None = the production kernel. Ignored on every other path.
     With debug=True returns a dict with `y`, `scores` [B,T,C/4], `poolsel` [B,T,C/4] too.
     """
     B, T, D = x.shape
@@ -1025,7 +1096,8 @@ def dsa_forward(x, w, lat, ik, ig, slots, start, n_valid, C: int, select: str = 
         pk_write(pk, ws, j.view(B, 1), own.view(B, 1, IDX_DIM))
         qf, wf = score_operands(q_idx.view(B, T, IDX_HEADS, IDX_DIM), wts.view(B, T, IDX_HEADS), 0, 1,
                                 pk.dtype == torch.bfloat16)
-        o, dbg = mla_attention_decode_front(q.view(B, T, Hl, QK_DIM), w, lat, pk, slots, start, qf, wf, C, debug)
+        o, dbg = mla_attention_decode_front(q.view(B, T, Hl, QK_DIM), w, lat, pk, slots, start, qf, wf, C, debug,
+                                            kernel=decode_kernel)
         y = lin(o.reshape(B * T, Hl * V_DIM), w["o"]).float().view(B, T, HIDDEN)
         if debug:
             return {"y": y, "scores": dbg[0].view(B, T, -1), "poolsel": dbg[1].view(B, T, -1) > 0}
@@ -1297,13 +1369,15 @@ def use_arena_prefill_kernel(fn):
     return prev
 
 
-# Issue #16, the pool-union form (opt-in, GLM_DSA_PREFILL_UNION=1, read at import; default off = the superblock scan
-# above, unchanged): for buckets of at least PREFILL_UNION_MIN_C (65536) tokens each 128-row block
-# attends only to the UNION of its rows' selected 4-key pools (`arena_union_prep`), gathered into 512-pool tiles, so a
-# block runs `ceil(|union| / 512)` tiles instead of the bucket's C / ARENA_PAGE superblocks. Issue #74: the same flag
-# covers the segmented CP prefill past CP_SEG_FROM_TOKENS (`cp_segmented_attn`, one union per context segment) using
-# the row-packed mask whose prep is one vectorized pass (`arena_union_prep_t`). See dsa.md.
-PREFILL_UNION = os.environ.get("GLM_DSA_PREFILL_UNION", "0") == "1"
+# Issue #16, the pool-union form, the served path of every arena prefill (glm-agentx-uc-c32 integration plan 7: the
+# former opt-in GLM_DSA_PREFILL_UNION=1, now without a flag): for buckets of at least PREFILL_UNION_MIN_C (65536)
+# tokens each 128-row block attends only to the UNION of its rows' selected 4-key pools (`arena_union_prep`), gathered
+# into 512-pool tiles, so a block runs `ceil(|union| / 512)` tiles instead of the bucket's C / ARENA_PAGE superblocks.
+# Issue #74: the same form covers the segmented CP prefill past CP_SEG_FROM_TOKENS (`cp_segmented_attn`, one union per
+# context segment) using the row-packed mask whose prep is one vectorized pass (`arena_union_prep_t`). See dsa.md.
+# PREFILL_UNION False selects the superblock scan above at every bucket: a reference for tests and benches only (no
+# profile or environment variable sets it). The kernels are built by `prefill_long_kernels`.
+PREFILL_UNION = True
 PREFILL_UNION_MIN_C = 65536  # buckets below this keep the scan (issue #74: 131072 -> 65536 on the device A/B; tests
 #   lower it)
 
@@ -1320,7 +1394,7 @@ def _make_arena_union_kernel():
     return wrap_nki(nki.jit(dsa_prefill_attn_union))
 
 
-_ARENA_UNION = _make_arena_union_kernel() if PREFILL_UNION else None
+_ARENA_UNION = None  # `prefill_long_kernels`
 _ARENA_UNION_OVERRIDE = None  # test hook: fn(q_lat, lat_sb, sel, aux, trips, ids_t, n_sb=, row_tp=) -> o_lat
 
 
@@ -1331,12 +1405,15 @@ def use_arena_union_kernel(fn):
     return prev
 
 
-# Issue #75 part 1, the fused long-context prefill indexer front (opt-in, GLM_DSA_PREFILL_FRONT_NKI=1, read at import;
-# default off = torch `arena_scores` + `select_pools(tie="lift")` + `pack_pools`, unchanged): for buckets of at least
-# PREFILL_FRONT_LONG_MIN_C tokens the prefill rows' scores, their exact top-512 and the bit-packed mask come from one
-# kernel (`dsa_prefill_front_long_nki.dsa_prefill_front_long`); the selection is `select_pools` of the kernel's own fp32
-# scores bit for bit (the scores are `arena_scores`' up to fp32 rounding). See dsa.md.
-PREFILL_FRONT_LONG = os.environ.get("GLM_DSA_PREFILL_FRONT_NKI", "0") == "1"
+# Issue #75 part 1, the fused long-context prefill indexer front, the served path of every arena prefill
+# (glm-agentx-uc-c32 integration plan 7: the former opt-in GLM_DSA_PREFILL_FRONT_NKI=1, now without a flag): for
+# buckets of at least PREFILL_FRONT_LONG_MIN_C tokens the prefill rows' scores, their exact top-512 and the bit-packed
+# mask come from one kernel (`dsa_prefill_front_long_nki.dsa_prefill_front_long`); the selection is `select_pools` of
+# the kernel's own fp32 scores bit for bit (the scores are `arena_scores`' up to fp32 rounding). See dsa.md.
+# PREFILL_FRONT_LONG False selects the torch front (`arena_scores` + `select_pools(tie="lift")` + `pack_pools` /
+# `pack_rows_t`): a reference for tests and benches only (no profile or environment variable sets it). Without the
+# kernel (`prefill_long_kernels` not run: a host without nki) the torch front serves, as before.
+PREFILL_FRONT_LONG = True
 PREFILL_FRONT_LONG_MIN_C = 32768  # buckets below this keep the torch front (module constant; tests lower it)
 
 
@@ -1353,7 +1430,7 @@ def _make_prefill_front_long():
     return wrap_nki(nki.jit(dsa_prefill_front_long))
 
 
-_PREFILL_FRONT_LONG = _make_prefill_front_long() if PREFILL_FRONT_LONG else None
+_PREFILL_FRONT_LONG = None  # `prefill_long_kernels`
 _PREFILL_FRONT_LONG_OVERRIDE = None  # test hook: fn(q, wts, pkc, aux2, n_pools=, debug=) -> packed (, scores)
 
 
@@ -1378,6 +1455,13 @@ def front_long_ok(nr: int, C: int) -> bool:
     return nr_p > 0 and (nr_p % 128 == 0 or 128 % nr_p == 0)
 
 
+def front_long_t_ok(nr: int, C: int) -> bool:
+    """`front_long_ok` for the row-packed output (`prefill_front_long(rows_t=True)`, `pack_rows_t`'s layout): also
+    whole 128-row blocks (a block may be shared by the LNC2 programs: nr 128 at TP 8 and T 1024), at least 8 rows
+    per program and P a multiple of 128."""
+    return (front_long_ok(nr, C) and nr % 128 == 0 and nr // PREFILL_PROGS >= 8 and (C // KPOOL) % 128 == 0)
+
+
 def front_long_aux(pos_rows, lay: dict, n_pools: int | None = None):
     """pos_rows [nr] int32 -> aux2 [nr * s2, 2] fp32: per (row, phase-2 segment), row-major, (seg * W - nvis, nvis <=
     512) with nvis = min((pos + 1) // 4, n_pools) (exact: integers < 2^24; clamping to n_pools keeps pad pools >= P
@@ -1391,11 +1475,13 @@ def front_long_aux(pos_rows, lay: dict, n_pools: int | None = None):
     return torch.stack([seg * float(W) - nv, (nv <= TOPK_POOLS).to(torch.float32)], -1).contiguous()
 
 
-def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool = False):
+def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool = False, rows_t: bool = False):
     """The fused long prefill front: q_rows [nr, 32, 128] (the rows' q_idx; rounded once to bf16 as `arena_scores`
     does), w_rows [nr, 32] fp32, pk the bf16 pooled-key arena (or a gathered [P', 128] context at base 0), base [>= 1]
     int32 (the request's arena base), pos_rows [nr] int32 -> (packed [nr, P / 8] bf16 = `pack_pools(select_pools(s,
-    pos, tie="lift"))` of the kernel's scores s, s [nr, P] fp32 when debug else None)."""
+    pos, tie="lift"))` of the kernel's scores s, s [nr, P] fp32 when debug else None). rows_t (`front_long_t_ok`):
+    packed is `pack_rows_t(select_pools(s, pos, tie="lift"))` [nr / 128 * P, 16] bf16 instead (issue #74's
+    row-packed form)."""
     from .dsa_prefill_front_long_nki import front_long_layout
 
     nr = q_rows.shape[0]
@@ -1405,14 +1491,16 @@ def prefill_front_long(q_rows, w_rows, pk, base, pos_rows, P: int, debug: bool =
     args = (q_rows.reshape(nr, IDX_HEADS, IDX_DIM).to(torch.bfloat16).contiguous(),
             w_rows.reshape(nr, IDX_HEADS).to(torch.float32).contiguous(), pkc,
             front_long_aux(pos_rows.reshape(nr), lay, P))
+    kw = dict(n_pools=P, debug=int(debug), **({"rows_t": 1} if rows_t else {}))
     if _PREFILL_FRONT_LONG_OVERRIDE is not None:
-        out = _PREFILL_FRONT_LONG_OVERRIDE(*args, n_pools=P, debug=int(debug))
+        out = _PREFILL_FRONT_LONG_OVERRIDE(*args, **kw)
     elif _PREFILL_FRONT_LONG is None:
         raise RuntimeError("prefill_front_long needs the NKI kernel (nki / libtorch_neuronx_lite not importable)")
     else:
-        out = _PREFILL_FRONT_LONG[PREFILL_PROGS](*args, n_pools=P, debug=int(debug))
+        out = _PREFILL_FRONT_LONG[PREFILL_PROGS](*args, **kw)
     packed, sc = (out[0], out[1]) if debug else (out[0] if isinstance(out, (tuple, list)) else out, None)
-    packed = packed[:, :P // 8].contiguous() if Ppad != P else packed
+    if Ppad != P and not rows_t:  # (the row-packed output holds exactly P pools per block)
+        packed = packed[:, :P // 8].contiguous()
     if sc is not None:
         sc = sc[:, :P]
     return packed, sc
@@ -1573,7 +1661,7 @@ def arena_union_prep_t(sel_t, pos, base, C: int, row_tp: int = 1):
       ids_t [nblk UT, 512] int32: the union's arena pool rows (`arena_union_prep`'s layout, pad slots pool 0),
       mid_t [nblk UT, 512] int32: the same slots' rows of sel_t (pad slots: the zero row),
       aux [T, 4] fp32 (chunk order): the open pool's slot (-1: not in these pools), the open key count, 0, 0,
-      trips [nblk, 1] int32: the largest block's tile count (uniform)."""
+      trips [nblk, 1] int32: each block's tile count, paired across the LNC2 programs (`union_block_trips`)."""
     T = pos.shape[0]
     P = C // KPOOL
     UT = C // ARENA_PAGE
@@ -1630,9 +1718,31 @@ def arena_union_prep_t(sel_t, pos, base, C: int, row_tp: int = 1):
     cntc = (pos + 1 - KPOOL * torch.div(pos + 1, KPOOL, rounding_mode="floor"))
     aux = torch.stack([kslot.to(torch.float32), cntc.to(torch.float32), torch.zeros(T, device=dev),
                        torch.zeros(T, device=dev)], -1).contiguous()
-    tr = torch.clamp(torch.div(ucnt.max() + 511, 512, rounding_mode="floor"), 1, UT).to(torch.int32)
     sel_p = torch.cat([sel_t, torch.zeros(1, 16, dtype=sel_t.dtype, device=dev)]).contiguous()
-    return sel_p, ids_t, tiles(mid), aux, tr.expand(nblk).reshape(nblk, 1).contiguous()
+    return sel_p, ids_t, tiles(mid), aux, union_block_trips(ucnt, gof, UT)
+
+
+# Issue #126: the row-packed union kernel runs each block's own tile count instead of the chunk's largest block's
+# (the kernel reads trips[b]). j21's hang came from the kernel's two LNC2 programs running unequal iteration counts
+# (TRIPS_UNIFORM), so the blocks are paired across the programs (block b runs on program b % PREFILL_PROGS,
+# `split_blocks_even`): a pair takes its larger count, and both programs run equal counts loop by loop. The skipped
+# tiles are all-padding tiles (masked keys: bitwise no-ops of the online softmax).
+def union_block_trips(ucnt, gof, UT: int, nprog: int | None = None):
+    """Per-block tile counts of the row-packed union kernel: ucnt [..., nblk] union sizes per MASK block, gof the chunk
+    block -> mask block map -> [..., nblk, 1] int32 in chunk block order, ceil(ucnt / 512) clamped to [1, UT], the
+    blocks of one LNC2 step (chunk blocks i * nprog .. i * nprog + nprog - 1: program p runs chunk block b when
+    b % nprog == p) all taking their largest count (equal iteration counts on both programs)."""
+    nprog = PREFILL_PROGS if nprog is None else nprog
+    nblk = len(gof)
+    tb = torch.clamp(torch.div(ucnt.to(torch.int64) + 511, 512, rounding_mode="floor"), 1, UT)
+    tb = tb[..., torch.tensor(gof, device=ucnt.device)]  # chunk block order
+    full = nblk // nprog * nprog
+    lead = tb.shape[:-1]
+    parts = [tb[..., :full].reshape(*lead, nblk // nprog, nprog).amax(-1, keepdim=True).expand(
+        *lead, nblk // nprog, nprog).reshape(*lead, full)]
+    if full < nblk:  # an incomplete last step: its blocks run alone (the other program has no block there)
+        parts.append(tb[..., full:].amax(-1, keepdim=True).expand(*lead, nblk - full))
+    return torch.cat(parts, -1).to(torch.int32).unsqueeze(-1).contiguous()
 
 
 # arena_union_prep_t compacts block unions with nkilib find_nonzero_indices when available (GpSimd; device C=65536:
@@ -1669,7 +1779,7 @@ def _make_union_t_kernels():
     return wrap_nki(nki.jit(dsa_prefill_attn_union_t)), wrap_nki(nki.jit(dsa_prefill_attn_union_t_lse))
 
 
-_ARENA_UNION_T, _ARENA_UNION_T_LSE = _make_union_t_kernels() if PREFILL_UNION else (None, None)
+_ARENA_UNION_T, _ARENA_UNION_T_LSE = None, None  # `prefill_long_kernels`
 _ARENA_UNION_T_OVERRIDE = None  # test hook: fn(q_lat, lat_sb, sel_t, aux, trips, ids_t, mid_t, n_sb=, row_tp=, lse=)
 
 
@@ -1686,17 +1796,17 @@ def union_t_on(C: int) -> bool:
     return (PREFILL_UNION or _ARENA_UNION_T_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C
 
 
-def union_t_attn(q_lat, lat_sb, sel_t, pos, base, C: int, row_tp: int, lse: bool):
-    """`arena_union_prep_t` + the row-packed union kernel over the pools [0, C / 4) of `lat_sb` from `base`."""
+def union_t_attn(q_lat, lat_sb, sel_t, pos, base, C: int, row_tp: int):
+    """`arena_union_prep_t` + the row-packed union kernel over the pools [0, C / 4) of `lat_sb` from `base` (the
+    flat path; the segmented one: `cp_segmented_attn`)."""
     sel_p, ids_t, mid_t, aux, trips = arena_union_prep_t(sel_t, pos, base, C, row_tp)
     args = (q_lat, lat_sb, sel_p, aux, trips, ids_t, mid_t)
     nsb = C // ARENA_PAGE
     if _ARENA_UNION_T_OVERRIDE is not None:
-        return _ARENA_UNION_T_OVERRIDE(*args, n_sb=nsb, row_tp=row_tp, lse=lse)
-    k = _ARENA_UNION_T_LSE if lse else _ARENA_UNION_T
-    if k is None:
+        return _ARENA_UNION_T_OVERRIDE(*args, n_sb=nsb, row_tp=row_tp, lse=False)
+    if _ARENA_UNION_T is None:
         raise RuntimeError("the pool-union prefill attention needs the NKI kernel (nki / libtorch_neuronx_lite)")
-    return k[PREFILL_PROGS](*args, n_sb=nsb, row_tp=row_tp)
+    return _ARENA_UNION_T[PREFILL_PROGS](*args, n_sb=nsb, row_tp=row_tp)
 
 
 def arena_prefill_attn(q, w, lat, base, start, poolsel, pos, C: int, row_tp: int = 1, sel_t=None):
@@ -1710,8 +1820,7 @@ def arena_prefill_attn(q, w, lat, base, start, poolsel, pos, C: int, row_tp: int
     q_lat = (torch.einsum("bthd,hdr->bthr", q, w["w_uk"]) * SCALE)[0]  # [T, Hl, 512]
     if sel_t is not None:  # issue #74: the row-packed pool-union form (`union_t_on(C)`)
         lat_sb = lat.view(ntok // ARENA_PAGE, ARENA_PAGE * KV_LORA)
-        o_lat = union_t_attn(q_lat.contiguous(), lat_sb, sel_t, pos[0] if pos.dim() == 2 else pos, base, C, row_tp,
-                             lse=False)
+        o_lat = union_t_attn(q_lat.contiguous(), lat_sb, sel_t, pos[0] if pos.dim() == 2 else pos, base, C, row_tp)
         return torch.einsum("thr,hvr->thv", o_lat, w["w_uv"]).unsqueeze(0)
     width = ARENA_PAGE // KPOOL // 8 if poolsel.shape[-1] * 8 == C // KPOOL else ARENA_PAGE // KPOOL  # packed?
     if (PREFILL_UNION or _ARENA_UNION_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C:
@@ -1765,7 +1874,9 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
              and (split_ok(T, T // own_rows.shape[0]) or T % own_rows.shape[0] == 0))
     # AgentX stage 1b: a chunk too small for the 128-row block split (T < 128 tp blocks; the small prefill buckets)
     # splits the front by rows instead: rank k runs rows k, k + tp, ... (the engine's own_rows), and the gathered
-    # (rank-major) mask is put back in chunk order for the kernel (row_tp 1)
+    # (rank-major) mask is put back in chunk order for the kernel (row_tp 1). Plan 1: with the row-packed union form
+    # the engine gives such a chunk whole blocks instead (`block_dup_rows`, nr 128: not a row split here); the
+    # gather is then longer than the chunk and keeps its first T / 128 slabs (`_gather_own`, row_tp 1)
     rowsplit = split and not split_ok(T, T // own_rows.shape[0])
     x2 = x.reshape(B * T, D)
     q, latent, q_idx, k_i, g_i, wts = project(x2, w, own_rows if split else None)
@@ -1798,15 +1909,22 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         return y
     assert B == 1, B
     sel_t = None
-    ut = union_t_on(C) and not rowsplit  # issue #74: the front packs its mask across rows (`pack_rows_t`)
+    ut = union_t_on(C) and not rowsplit  # issue #74: the front packs its mask across rows (`pack_rows_t`; the fused
+    # front of issue #75 emits that form itself where `front_long_t_ok`, else the torch front)
     if split and ut:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
-        sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS).index_select(0, own_rows), pk,
-                          base.expand(nr), P, nr)
-        m_own = select_pools(sc.view(1, nr, P), pos.index_select(1, own_rows), tie="lift").view(nr, P)
-        sel_t = mask_gather(pack_rows_t(m_own)).view(T // 128 * P, 16)
-        poolsel, row_tp = None, tp
+        wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
+        posr = pos.index_select(1, own_rows)
+        if front_long_t_ok(nr, C):  # issue #75 + #74: the fused front emits the row-packed form itself
+            st_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pk, base, posr.view(nr), P, debug,
+                                            rows_t=True)
+        else:
+            sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pk, base.expand(nr), P, nr)
+            st_own = pack_rows_t(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
+        sel_t, dup = _gather_own(st_own, mask_gather, T // 128 * P)  # (dup: plan 1's whole blocks, chunk order)
+        sel_t = sel_t.view(T // 128 * P, 16)
+        poolsel, row_tp = None, (1 if dup else tp)
     elif split:
         tp = T // own_rows.shape[0]
         nr = own_rows.shape[0]
@@ -1822,16 +1940,21 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         else:
             sc = arena_scores(qv, wv, pk, base.expand(nr), P, nr)  # one request: one pooled-key read for all own rows
             sel_own = pack_pools(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
-        poolsel = mask_gather(sel_own).view(T, P // 8)
+        poolsel, dup = _gather_own(sel_own, mask_gather, T)
+        poolsel = poolsel.view(T, P // 8)
         if rowsplit:  # gathered row (k, j) is chunk row j tp + k
             t_ = torch.arange(T, device=x.device, dtype=torch.int64)
             poolsel = poolsel.index_select(0, (t_ % tp) * nr + t_ // tp)
             row_tp = 1
         else:
-            row_tp = tp
+            row_tp = 1 if dup else tp
         poolsel = poolsel.view(1, T, P // 8)
     else:
-        if ut:  # (the row-packed mask comes from the torch front: issue #75's kernel emits the pool-packed form)
+        if ut and front_long_t_ok(T, C):  # issue #75 + #74: the fused front, row-packed output
+            sel_t, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base,
+                                           pos.view(T), P, debug, rows_t=True)
+            poolsel = None
+        elif ut:  # the torch front (flag off, or a row layout the fused front does not take)
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base.expand(T), P, T)
             sel_t = pack_rows_t(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P))
             poolsel = None
@@ -2021,8 +2144,10 @@ def cp_merge_select(cs, cj, k: int = TOPK_POOLS):
 CP_SELECT = "nki"
 CP_SELECT_MAX_POOLS = 32768
 CP_SELECT_MAX_ROWS = 16
-_CP_SELECT_OVERRIDE = None  # test hook: (local(sc, base_r, start, cp=, debug=) -> sel [, pick], merge(g, base_r, cp=,
-#   debug=) -> keep fp32 [, keep_all fp32]) in the kernels' contract (`cp_local_select_ref`, `cp_merge_select_ref`)
+_CP_SELECT_OVERRIDE = None  # test hook: (local(sc, base_r, start, cp=, debug=[, cand=1]) -> sel [, cand] [, pick],
+#   merge(g, base_r, cp=, debug=) -> keep fp32 [, keep_all fp32][, local_qk(q, wts, pkc, base_r, start, cp=, debug=) ->
+#   (sel, cand [, sc, pick])]) in the kernels' contract (`cp_local_select_ref`, `cp_merge_select_ref`,
+#   `cp_local_select_qk_ref`; local_qk only at CP_FUSE 2)
 
 
 def _make_cp_select_kernels():
@@ -2041,8 +2166,8 @@ _CP_SELECT = _make_cp_select_kernels()
 
 
 def use_cp_select(fns):
-    """Route the CP select kernels to fns = (local, merge) (tests: `CP_SELECT_REF`, or a CPU-simulated kernel); None
-    restores the NKI kernels. Returns the previous override."""
+    """Route the CP select kernels to fns = (local, merge[, local_qk]) (tests: `CP_SELECT_REF`, or a CPU-simulated
+    kernel); None restores the NKI kernels. Returns the previous override."""
     global _CP_SELECT_OVERRIDE
     prev, _CP_SELECT_OVERRIDE = _CP_SELECT_OVERRIDE, fns
     return prev
@@ -2062,15 +2187,29 @@ def cp_local_g0(Pl: int, cp: int, device=None):
     return l + torch.div(l, PK_PAGE, rounding_mode="floor") * ((cp - 1) * PK_PAGE)
 
 
-def cp_local_select_ref(sc, base_r, start, cp: int, debug: int = 0):
+def cp_local_select_ref(sc, base_r, start, cp: int, debug: int = 0, cand: int = 0):
     """`dsa_cp_select_nki.cp_local_select_tkg`'s contract in torch: sc [B, Pl] fp32, base_r / start [B] int32 -> sel
-    [B, 512] int32 (`cp_local_select` + `compact_reference`, exactly as `cp_decode`'s torch path) (+ pick [B, Pl] fp32)."""
+    [B, 512] int32 (`cp_local_select` + `compact_reference`, exactly as `cp_decode`'s torch path) (+ cand [B, 2, 512]
+    fp32 with cand=1: `cp_candidates`) (+ pick [B, Pl] fp32)."""
     B, Pl = sc.shape
     _, rank = cp_split_base(base_r, cp)
     gidx = cp_local_pool_index(Pl // PK_PAGE, rank, cp)
     pick = cp_local_select(sc, gidx, torch.div(start + 1, KPOOL, rounding_mode="floor"))
     sel, _ = compact_reference(pick)
-    return (sel, pick.to(torch.float32)) if debug else sel
+    outs = (sel,) + ((cp_candidates(sc, sel, gidx),) if cand else ()) + ((pick.to(torch.float32),) if debug else ())
+    return outs[0] if len(outs) == 1 else outs
+
+
+def cp_candidates(sc, sel, gidx, fill: float | None = None):
+    """`cp_decode`'s merge candidates of the rank-local selection: sc [B, Pl] fp32, sel [B, 512] int32 (-1 pads), gidx
+    [B, Pl] int32 -> [B, 2, 512] fp32 (score, global pool index; fill (None: -inf) and _CP_BIG on the empty slots), the
+    tensor the CP all-gather takes."""
+    B = sc.shape[0]
+    si = sel.clamp(min=0).long()
+    fill_ = torch.full_like(sc[:, :1], float("-inf") if fill is None else fill).expand(B, TOPK_POOLS)
+    cs = torch.where(sel >= 0, sc.gather(1, si), fill_)
+    cj = torch.where(sel >= 0, gidx.gather(1, si).to(torch.float32), torch.full_like(cs, _CP_BIG))
+    return torch.stack([cs, cj], 1).contiguous()
 
 
 def cp_merge_select_ref(g, base_r, cp: int, debug: int = 0):
@@ -2086,18 +2225,148 @@ def cp_merge_select_ref(g, base_r, cp: int, debug: int = 0):
     return (keep, keep_all) if debug else keep
 
 
-CP_SELECT_REF = (cp_local_select_ref, cp_merge_select_ref)
+def cp_local_select_qk_ref(q, wts, pkc, base_r, start, cp: int, debug: int = 0):
+    """`dsa_cp_select_nki.cp_local_select_qk_tkg`'s contract in torch: q [B, 32, 128] bf16, wts [B, 32] fp32, pkc [1,
+    Pl, 128] bf16 -> (sel, cand[, sc, pick]): `arena_scores`' expression on the gathered keys, then
+    `cp_local_select_ref(cand=1)`."""
+    B = q.shape[0]
+    s = torch.matmul(q.reshape(1, B * IDX_HEADS, IDX_DIM).float(), pkc.transpose(1, 2).float())
+    s = F.relu(s * (IDX_DIM ** -0.5)).view(B, IDX_HEADS, -1)
+    sc = (s * wts.view(B, IDX_HEADS, 1)).sum(1)
+    out = cp_local_select_ref(sc, base_r, start, cp, debug=debug, cand=1)
+    return (out[0], out[1], sc, out[2]) if debug else out
+
+
+CP_SELECT_REF = (cp_local_select_ref, cp_merge_select_ref, cp_local_select_qk_ref)
 # (`cp_decode`'s empty candidate slots carry score -inf and index _CP_BIG. Compiled, that -inf reaches the merge
 # kernel as -FLT_MAX (j15), so the kernel takes validity from the index and never from the score.)
 
 
-def _cp_select_call(i: int, *args, cp: int, debug: int):
+# Issue #21: the CP decode site fusion level, set per engine from its profile (EngineConfig.dsa_cp_fuse -> `set_cp_fuse`;
+# 2 on the AgentX C1 profiles, 0 elsewhere). It applies only to one-request `cp_decode` calls on the select kernels
+# (B == n: the C1 solo verify and draft sites, `_fuse_level`); every other call runs the unfused site.
+# - 1 (bitwise the unfused site): the local select kernel also emits the merge candidates [B, 2, 512] (score, global
+#   index: `cp_candidates`, the cs / cj gathers + stack), and the 64-head attention kernel builds its gather list, key
+#   mask, open-pool row and tail mask from (sel, keep, base_r, start) (`dsa_decode_nki.dsa_decode_tkg_lse_cp`: in place
+#   of `decode_kernel_args_cp` and the tail ops).
+# - 2 (not bitwise): level 1 plus the rank-local indexer scores in the local select kernel (`cp_local_select_qk_tkg`, fed
+#   the torch page gather `arena_pk_ctx`): `arena_scores`' expression up to the order of its fp32 sums, the selection
+#   exact on the kernel's own scores (round 14's front contract). Only at CP_FUSE_SCORES_MIN_POOLS <= Pl <=
+#   CP_FUSE_SCORES_MAX_POOLS (`_qk_ok`); level 1 below.
+CP_FUSE = 0
+CP_FUSE_SCORES_MIN_POOLS = 8192  # device (B 4, cp 8): Pl 1024 / 4096 run 5 / 12 us slower per site than level 1
+CP_FUSE_SCORES_MAX_POOLS = 32768  # the select kernel's limit (the 1,048,576 bucket at cp 8)
+_CP_FUSE_KERNELS = None  # (local + candidates, local with the scores, attention) callers: `cp_fuse_kernels`
+
+
+def cp_fuse_kernels():
+    """The fused site's own kernels (`dsa_cp_select_nki.cp_local_select_cand_tkg` / `cp_local_select_qk_tkg`,
+    `dsa_decode_nki.dsa_decode_tkg_lse_cp`) as `wrap_nki` callers, built on first use outside any traced region
+    (`set_cp_fuse`; not at import: registering them would renumber the kernels registered after them, so a level-0
+    engine registers exactly the unfused site's kernels); None on a CPU-only host without nki / libtorch_neuronx_lite."""
+    global _CP_FUSE_KERNELS
+    if _CP_FUSE_KERNELS is None:
+        try:
+            import nki
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from . import dsa_cp_select_nki as K
+            from .dsa_decode_nki import dsa_decode_tkg_lse_cp
+        except ImportError:
+            return None
+        _CP_FUSE_KERNELS = (wrap_nki(nki.jit(K.cp_local_select_cand_tkg)), wrap_nki(nki.jit(K.cp_local_select_qk_tkg)),
+                            wrap_nki(nki.jit(dsa_decode_tkg_lse_cp)))
+    return _CP_FUSE_KERNELS
+
+
+def set_cp_fuse(level: int) -> None:
+    """Set CP_FUSE (0 / 1 / 2). The engine calls it beside `ARENA_CP`, on every rank before any region is traced; a
+    level >= 1 builds the fused site's kernels then (`cp_fuse_kernels`)."""
+    global CP_FUSE
+    assert level in (0, 1, 2), ("dsa_cp_fuse: 0, 1 or 2", level)
+    CP_FUSE = int(level)
+    if CP_FUSE:
+        cp_fuse_kernels()
+
+
+def _cp_select_kernel(i: int, cand: int = 0):
+    """The `wrap_nki` caller of CP select kernel i (0 local, 1 merge, 2 local with the scores; cand=1 with i 0: the local
+    kernel that also emits the merge candidates)."""
+    fused = i == 2 or (i == 0 and cand)
+    ks = _CP_FUSE_KERNELS if fused else _CP_SELECT
+    if ks is None:
+        raise RuntimeError("CP_SELECT 'nki' needs nki / libtorch_neuronx_lite (not importable)"
+                           + (", and CP_FUSE `set_cp_fuse` before tracing" if fused else ""))
+    return ks[i // 2] if fused else ks[i]
+
+
+def _cp_select_call(i: int, *args, cp: int, debug: int, cand: int = 0):
+    """CP select kernel i (`_cp_select_kernel`) on args over the LNC2 grid (1 program for an odd B), or its test
+    override."""
     if _CP_SELECT_OVERRIDE is not None:
-        return _CP_SELECT_OVERRIDE[i](*args, cp=cp, debug=debug)
-    if _CP_SELECT is None:
-        raise RuntimeError("CP_SELECT 'nki' needs nki / libtorch_neuronx_lite (not importable)")
+        return _CP_SELECT_OVERRIDE[i](*args, cp=cp, debug=debug, **({"cand": 1} if cand else {}))
     B = args[1].shape[0]
-    return _CP_SELECT[i][2 if B % 2 == 0 else 1](*args, cp=cp, debug=debug)
+    return _cp_select_kernel(i, cand)[2 if B % 2 == 0 else 1](*args, cp=cp, debug=debug)
+
+
+def _fuse_level(fuse: int | None, kern: bool, B: int, n: int) -> int:
+    """Static: the fusion level `cp_decode` runs (fuse None: CP_FUSE): 0 unless the select kernels run (`kern`) on one
+    request's rows (B == n)."""
+    return int(CP_FUSE if fuse is None else fuse) if kern and B == n else 0
+
+
+def _qk_ok(B: int, n: int, Pl: int) -> bool:
+    """Static: can `cp_decode` run the in-kernel scores (CP_FUSE 2)? One request per call (B == n: the solo verify
+    block), <= 4 rows per program (the [(row, head), 128] query tile), CP_FUSE_SCORES_MIN_POOLS <= Pl <=
+    CP_FUSE_SCORES_MAX_POOLS (below: slower than the torch scores on device; above: the select kernel's limit)."""
+    return (B == n and (B % 2 == 0 and B // 2 <= 4 or B <= 4)
+            and CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS)
+
+
+_DECODE_LSE_CP_OVERRIDE = None  # test hook: fn(q_lat, lat_rows, sel, keep, base_r, start, cp=) -> (o_lat, stats)
+
+
+def use_decode_lse_cp_kernel(fn):
+    """Route the fused CP decode kernel to `fn` (tests: `decode_lse_cp_reference`); None restores the NKI kernel."""
+    global _DECODE_LSE_CP_OVERRIDE
+    prev, _DECODE_LSE_CP_OVERRIDE = _DECODE_LSE_CP_OVERRIDE, fn
+    return prev
+
+
+def decode_cp_tail(base, rank, start, cp: int):
+    """The open pool of rows on a striped arena (tokens 4 op .. pos, attended by the rank owning its page), from (base,
+    rank) = `cp_split_base(base_r, cp)`: (tail_row [B] its physical pool row (0 when not owned), tail_cnt [B] fp32 its
+    visible tokens on this rank (0 when not owned)), as the unfused `cp_decode` passes them to
+    `decode_kernel_args_cp`."""
+    op = torch.div(start + 1, KPOOL, rounding_mode="floor")
+    t_own, t_tok = cp_phys(base + op * KPOOL, cp)
+    tcnt = torch.where(t_own == rank, (start + 1 - op * KPOOL).to(torch.float32), torch.zeros_like(start, dtype=torch.float32))
+    trow = torch.where(t_own == rank, torch.div(t_tok, KPOOL, rounding_mode="floor"), torch.zeros_like(t_tok))
+    return trow, tcnt
+
+
+def decode_lse_cp_args(q_lat, lat, sel, keep, base_r, start, cp: int):
+    """`dsa_decode_tkg_lse_cp`'s inputs -> the `dsa_decode_tkg_lse` arguments it builds in-kernel (torch, the unfused
+    site's `decode_kernel_args_cp`). lat: the rank's physical arena [NTOK, 512] or its pool-row view [NTOK / 4, 2048]."""
+    base, rank = cp_split_base(base_r, cp)
+    pb = torch.div(torch.div(base, stripe(cp), rounding_mode="floor") * ARENA_PAGE, KPOOL,
+                   rounding_mode="floor").to(torch.float32)
+    trow, tcnt = decode_cp_tail(base, rank, start, cp)
+    return decode_kernel_args_cp(q_lat, lat.view(-1, KV_LORA), pb, sel, keep > 0, trow.to(torch.float32), tcnt)
+
+
+def decode_lse_cp_reference(q_lat, lat_rows, sel, keep, base_r, start, cp: int):
+    """CPU fp32 reference of `dsa_decode_nki.dsa_decode_tkg_lse_cp` (tests): `decode_lse_reference` on
+    `decode_lse_cp_args`."""
+    return decode_lse_reference(*decode_lse_cp_args(q_lat, lat_rows, sel, keep, base_r, start, cp))
+
+
+def decode_attn_lse_cp(q_lat, lat_rows, sel, keep, base_r, start, cp: int):
+    if _DECODE_LSE_CP_OVERRIDE is not None:
+        return _DECODE_LSE_CP_OVERRIDE(q_lat, lat_rows, sel, keep, base_r, start, cp=cp)
+    if _CP_FUSE_KERNELS is None:
+        raise RuntimeError("CP_FUSE needs the NKI kernels (nki / libtorch_neuronx_lite) and `set_cp_fuse` before tracing")
+    return _CP_FUSE_KERNELS[2][DECODE_PROGS](q_lat, lat_rows, sel, keep, base_r, start, cp=cp)
 
 
 def decode_kernel_args_cp(q_lat, lat, pbase, sel, keep, tail_row, tail_cnt):
@@ -2204,23 +2473,41 @@ def decode_attn_lse(args):
 
 
 def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, rs, cp: int, debug: bool = False,
-              select: str | None = None, fill: float | None = None):
+              select: str | None = None, fill: float | None = None, fuse: int | None = None):
     """The CP decode step after the projections and the writes (`arena_forward` T == 1 with ARENA_CP > 1): q [B, Hl,
     256] (this rank's heads), q_idx [B, 32, 128], wts [B, 32], lat / pk the rank's physical arena, base_r = base +
     tp_rank [B], start [B] -> o [B, Hl, 256] (this rank's heads). ag / rs: the TP all-gather / reduce-scatter (sum)
     along dim 0, rank order. select (None: CP_SELECT) / fill (None: -inf, the empty candidate slots' score): the
-    self-test `dsa_cp_decode_select` passes them (route "nki" vs "torch", fill -FLT_MAX); no module state switches."""
+    self-test `dsa_cp_decode_select` passes them (route "nki" vs "torch", fill -FLT_MAX); no module state switches.
+    fuse (None: CP_FUSE; issue #21; 0 / 1 / 2), on one request's rows with the select kernels (`_fuse_level`): 1: the
+    candidates come from the local kernel and the attention kernel builds its own arguments (the empty slots' score is
+    then -inf whatever `fill`: the merge kernel takes validity from the index), bitwise the unfused path; 2: also the
+    scores in the local kernel (`_qk_ok` shapes; selection exact on the kernel's scores). Level 0 traces the unfused
+    site's ops unchanged."""
     B, Hl, _ = q.shape
     dev = q.device
     base, rank = cp_split_base(base_r, cp)
     n_loc = cp_local_pages(C, cp)
     Pl = n_loc * PK_PAGE
     pbase_tok = torch.div(base, stripe(cp), rounding_mode="floor") * ARENA_PAGE  # the extent's first physical token
-    sc = arena_scores(q_idx, wts, pk, pbase_tok, Pl, n)  # [B, Pl] this rank's pools
+    kern = cp_select_uses_kernel(B, Pl, cp, select)  # uc-c1 plan 5 (static)
+    lvl = _fuse_level(fuse, kern, B, n)  # issue #21 (static)
+    fz = lvl >= 1
+    qk = lvl >= 2 and _qk_ok(B, n, Pl)
+    sc = None if qk else arena_scores(q_idx, wts, pk, pbase_tok, Pl, n)  # [B, Pl] this rank's pools
     gidx = cp_local_pool_index(n_loc, rank, cp)  # [B, Pl]
     nvis = torch.div(start + 1, KPOOL, rounding_mode="floor")
-    kern = cp_select_uses_kernel(B, Pl, cp, select)  # uc-c1 plan 5 (static)
-    if kern:  # the local select + compaction kernel (vis: gidx < nvis <=> g0 < nvis - 512 rank)
+    if qk:  # the scores in the local select kernel too
+        pkc = arena_pk_ctx(pk, pbase_tok[:1], Pl)  # [1, Pl, 128] bf16
+        out = _cp_select_call(2, q_idx.to(torch.bfloat16), wts, pkc, base_r, start, cp=cp, debug=int(debug))
+        sel, cand = out[0], out[1]
+        sc = out[2] if debug else None
+        lsel = out[3] > 0 if debug else None
+    elif fz:  # the local select kernel with the merge candidates
+        out = _cp_select_call(0, sc, base_r, start, cp=cp, debug=int(debug), cand=1)
+        sel, cand = out[0], out[1]
+        lsel = out[2] > 0 if debug else None
+    elif kern:  # the local select + compaction kernel (vis: gidx < nvis <=> g0 < nvis - 512 rank)
         # (the kernels take the raw int32 base_r / start and derive rank / nvis themselves by bitvec ops: j12's
         # int32 rank shared with `arena_writes_cp` made neuronx-cc fail ([NCC_ILSA901], solo MTP region); j13's fp32
         # floor(x / cp) form compiled but broke the selection on device (the oracle check))
@@ -2230,27 +2517,22 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     else:
         lsel = cp_local_select(sc, gidx, nvis)
         sel, _ = compact_pools(lsel)  # [B, 512] local ids, -1 pads
-    si = sel.clamp(min=0).long()
-    fill_ = torch.full_like(sc[:, :1], float("-inf") if fill is None else fill).expand(B, TOPK_POOLS)
-    cs = torch.where(sel >= 0, sc.gather(1, si), fill_)
-    cj = torch.where(sel >= 0, gidx.gather(1, si).to(torch.float32), torch.full_like(cs, _CP_BIG))
-    g = ag(torch.stack([cs, cj], 1).contiguous()).view(cp, B, 2, TOPK_POOLS)  # rank order
+    if not fz:
+        cand = cp_candidates(sc, sel, gidx, fill)
+    g = ag(cand).view(cp, B, 2, TOPK_POOLS)  # rank order
     gs = g[:, :, 0].permute(1, 0, 2).reshape(B, cp * TOPK_POOLS)
     gj = g[:, :, 1].permute(1, 0, 2).reshape(B, cp * TOPK_POOLS)
     if kern:  # the merge-select kernel on the all-gather itself, this rank's slice
         out = _cp_select_call(1, g.reshape(-1), base_r, cp=cp, debug=int(debug))
-        keep, keep_all = out if debug else (out, None)
-        keep = keep > 0
+        keepf, keep_all = out if debug else (out, None)
+        keep = keepf > 0
         keep_all = keep_all > 0 if debug else None
     else:
         keep_all = cp_merge_select(gs, gj)  # [B, cp * 512]
         keep = keep_all.to(torch.float32).view(B, cp, TOPK_POOLS).gather(
             1, rank.long().view(B, 1, 1).expand(B, 1, TOPK_POOLS))[:, 0] > 0  # (fp32: no bool gather on device)
-    # the open pool (tokens 4 op .. pos): attended by the rank owning its page
-    op = torch.div(start + 1, KPOOL, rounding_mode="floor")
-    t_own, t_tok = cp_phys(base + op * KPOOL, cp)
-    tcnt = torch.where(t_own == rank, (start + 1 - op * KPOOL).to(torch.float32), torch.zeros_like(start, dtype=torch.float32))
-    trow = torch.where(t_own == rank, torch.div(t_tok, KPOOL, rounding_mode="floor"), torch.zeros_like(t_tok))
+    if not fz:  # the open pool (tokens 4 op .. pos): attended by the rank owning its page
+        trow, tcnt = decode_cp_tail(base, rank, start, cp)
     # q_lat of every head: this rank's [B, Hl, 512] all-gathered -> [B, cp * Hl, 512] (head h = r * Hl + i)
     q_lat = torch.einsum("bhd,hdr->bhr", q, w["w_uk"]) * SCALE
     qa = ag(q_lat.contiguous()).view(cp, B, Hl, KV_LORA).permute(1, 0, 2, 3).reshape(B, cp * Hl, KV_LORA)
@@ -2258,9 +2540,14 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     outs, sts = [], []
     for i in range(0, B, CP_DECODE_ROWS):
         j = min(B, i + CP_DECODE_ROWS)
-        args = decode_kernel_args_cp(qa[i:j], lat, pb[i:j], sel[i:j], keep[i:j], trow[i:j].to(torch.float32),
-                                     tcnt[i:j])
-        o_i, st_i = decode_attn_lse(args)
+        if fz:
+            ins = (qa, sel, keepf, base_r, start) if j - i == B else tuple(
+                t[i:j] for t in (qa, sel, keepf, base_r, start))
+            o_i, st_i = decode_attn_lse_cp(ins[0], lat.view(lat.shape[0] // KPOOL, KPOOL * KV_LORA), *ins[1:], cp)
+        else:
+            args = decode_kernel_args_cp(qa[i:j], lat, pb[i:j], sel[i:j], keep[i:j], trow[i:j].to(torch.float32),
+                                         tcnt[i:j])
+            o_i, st_i = decode_attn_lse(args)
         outs.append(o_i)
         sts.append(st_i.view(2, j - i, cp * Hl))
     o_part = outs[0] if len(outs) == 1 else torch.cat(outs)  # [B, H, 512] bf16, normalised over this rank's keys
@@ -2351,33 +2638,129 @@ def cp_gather_pk(pk, base_r, C: int, ag, cp: int):
     return kg[:C // ARENA_PAGE].reshape(C // KPOOL, IDX_DIM)
 
 
+def arena_union_prep_t_seg(sel_t, pos, C: int, seg: int, row_tp: int = 1):
+    """`arena_union_prep_t` of every context segment of `seg` superblocks in one pass (issue #126, `cp_segmented_attn`):
+    sel_t [nblk * C / 4, 16] the whole chunk's row-packed mask (`pack_rows_t`, mask block order); pos [T] int32 (chunk
+    order, positions in the whole context: segment a sees pos - a * seg * ARENA_PAGE); base 0. Returns
+      sel_p [nblk * C / 4 + 1, 16]: the whole mask plus a zero row, shared by every segment's call,
+      segs: per segment (ids_t, mid_t, aux, trips) as `arena_union_prep_t` returns them for the segment's pools, except
+          that mid_t names rows of the whole mask (sel_p) instead of the segment's copy: the kernel gathers the same
+          16 values per slot (bitwise the per-segment prep's call).
+    One union / open-pool pass over [nblk, C / 4] and ONE compaction over the nseg * nblk (segment, block) unions
+    instead of nseg; no per-segment mask copy."""
+    T = pos.shape[0]
+    P = C // KPOOL
+    nsb = C // ARENA_PAGE
+    nseg = -(-nsb // seg)
+    Ps = seg * (ARENA_PAGE // KPOOL)  # pools per (full) segment
+    nblk = T // 128
+    dev = sel_t.device
+    gof = [(b % row_tp) * (nblk // row_tp) + b // row_tp for b in range(nblk)]  # chunk block -> mask block
+    bof = [0] * nblk
+    for b, g in enumerate(gof):
+        bof[g] = b
+    pos = pos.to(torch.int64)
+    posm = pos.view(nblk, 128)[torch.tensor(bof, device=dev)]  # mask block g's rows' positions
+    nvis = torch.div(posm + 1, KPOOL, rounding_mode="floor")  # in the whole context
+    cnt = posm + 1 - KPOOL * nvis
+    op = (cnt > 0) & (nvis >= 0) & (nvis < P)
+    goff = (torch.arange(nblk, device=dev) * P)[:, None]
+    oi = nvis.clamp(0, P - 1) + goff
+    opened = torch.zeros(nblk * P, dtype=torch.int32, device=dev).scatter_add_(0, oi.reshape(-1),
+                                                                                op.to(torch.int32).reshape(-1))
+    u = (sel_t.view(nblk, P, 16).amax(-1) > 0) | (opened.view(nblk, P) > 0)  # [nblk, P]
+    if nseg * Ps != P:  # a shorter last segment: its missing pools are never in a union
+        u = F.pad(u, (0, nseg * Ps - P))
+    us = u.view(nblk, nseg, Ps).transpose(0, 1).reshape(nseg * nblk, Ps)  # row s * nblk + g
+    if _NONZERO is not None or _COMPACT_OVERRIDE is not None:
+        ids, ucnt = _union_nonzero(us)
+    else:
+        ui = us.to(torch.int32)
+        if Ps % 256 == 0:  # two-level cumsum, as arena_union_prep_t
+            w_ = ui.view(nseg * nblk, Ps // 256, 256).cumsum(2)
+            tot = w_[:, :, -1]
+            cs = (w_ + (tot.cumsum(1) - tot)[:, :, None]).view(nseg * nblk, Ps)
+        else:
+            cs = ui.cumsum(1)
+        iota = torch.arange(Ps, device=dev)
+        dest = torch.where(us, (cs - 1).to(torch.int64), Ps + iota[None, :])
+        ids = torch.stack([torch.zeros(2 * Ps, dtype=torch.int64, device=dev).scatter_(0, dest[r], iota)[:Ps]
+                           for r in range(nseg * nblk)])
+        ucnt = cs[:, -1]
+    a0 = torch.arange(nseg, device=dev) * Ps  # the segments' first pools
+    valid = torch.arange(Ps, device=dev)[None, :] < ucnt[:, None]  # [nseg * nblk, Ps]
+    rbase = (goff + a0[:, None, None]).reshape(nseg * nblk, 1)  # the row's first pool's row of sel_t
+    mid = torch.where(valid, ids + rbase, torch.full_like(ids, nblk * P)).view(nseg, nblk, Ps)
+    ids = ids.view(nseg, nblk, Ps)
+    # the open pool's slot per segment: the 33-pool window of arena_union_prep_t, positions relative to the segment
+    # (flattened to the nseg * nblk (segment, block) rows: arena_union_prep_t's op forms; a 4-D broadcast form failed
+    # to compile, NCC_IIIV902)
+    NR = nseg * nblk
+    nv_s = (nvis[None] - a0[:, None, None]).reshape(NR, 128)  # row s * nblk + g
+    ps_r = torch.clamp(P - a0, max=Ps).repeat_interleave(nblk)[:, None]  # [NR, 1] pools of the row's segment
+    op_s = (cnt > 0).repeat(nseg, 1) & (nv_s >= 0) & (nv_s < ps_r)
+    roff = (torch.arange(NR, device=dev) * Ps)[:, None]
+    lo = nv_s.min(1).values  # [NR]
+    wp = lo[:, None] + torch.arange(33, device=dev)[None, :]  # [NR, 33] window pools
+    inw = (wp >= 0) & (wp < ps_r)
+    uw = us.reshape(-1)[(wp.clamp(0, Ps - 1) + roff).reshape(-1)].view(NR, 33) & inw
+    above = ((wp[:, None, :] >= nv_s[:, :, None]) & uw[:, None, :]).sum(-1)  # [NR, 128]
+    kslot = torch.where(op_s, ucnt.reshape(NR).to(torch.int64)[:, None] - above, torch.full_like(nv_s, -1))
+    kslot = kslot.view(nseg, nblk, 128)[:, torch.tensor(gof, device=dev)].reshape(nseg, T)  # chunk order
+    cntc = (pos + 1 - KPOOL * torch.div(pos + 1, KPOOL, rounding_mode="floor")).to(torch.float32)
+    zt = torch.zeros(T, device=dev)
+    sel_p = torch.cat([sel_t, torch.zeros(1, 16, dtype=sel_t.dtype, device=dev)]).contiguous()
+    trs = union_block_trips(ucnt.view(nseg, nblk), gof, seg)  # [nseg, nblk, 1]
+    segs = []
+    for s_ in range(nseg):
+        ns = min(seg, nsb - s_ * seg)
+        UT = ns
+
+        def tiles(x, UT=UT):
+            return x[:, :UT * 512].to(torch.int32).reshape(nblk, UT, 4, 128).permute(0, 1, 3, 2) \
+                .reshape(nblk * UT, 512).contiguous()
+
+        aux = torch.stack([kslot[s_].to(torch.float32), cntc, zt, zt], -1).contiguous()
+        tr = torch.clamp(trs[s_], max=UT).contiguous()
+        segs.append((tiles(ids[s_]), tiles(mid[s_]), aux, tr))
+    return sel_p, segs
+
+
 def cp_segmented_attn(q_lat, poolsel, pos, start, C: int, seg: int, row_tp: int, seg_lat, sel_t=None):
     """The attention of `_cp_prefill_segmented`: q_lat [T, Hl, 512] (scaled), poolsel [T, C / 32] packed (mask order),
     pos [T] int32, start [1]; per context segment of `seg` superblocks `seg_lat(a, ns)` -> the segment's latent
     [>= ns * 2048, 512] (logical order from superblock a), one LSE kernel call per segment, the segments combined by
     log-sum-exp in segment order (fp32) -> o_lat [T, Hl, 512] fp32.
-    Issue #74 (opt-in, GLM_DSA_PREFILL_UNION=1, every segmented bucket: C > CP_SEG_FROM_TOKENS >= PREFILL_UNION_MIN_C):
+    Issue #74 (the served path, PREFILL_UNION; every segmented bucket: C > CP_SEG_FROM_TOKENS >= PREFILL_UNION_MIN_C):
     each segment runs the pool-union form (`arena_union_prep` on the segment's pools, `dsa_prefill_attn_union_lse`):
     a block attends only to the union of its rows' selected pools inside the segment (at least one, all-padding tile
     when that union is empty: its rows come out keyless and get weight 0 below, as the scan's). sel_t (`pack_rows_t`,
-    `union_t_on(C)`; poolsel then unused): the row-packed form per segment (`union_t_attn`)."""
+    `union_t_on(C)`; poolsel then unused): the row-packed form, every segment's prep in one pass
+    (`arena_union_prep_t_seg`, issue #126), one `dsa_prefill_attn_union_t_lse` call per segment."""
     T = q_lat.shape[0]
     dev = q_lat.device
     zero = torch.zeros(1, dtype=torch.int32, device=dev)
     nsb = C // ARENA_PAGE
     sel3 = poolsel.view(T, nsb, PK_PAGE // 8) if sel_t is None else None
-    selt3 = sel_t.view(T // 128, nsb * PK_PAGE, 16) if sel_t is not None else None
     pos = pos.to(torch.int32)
     aux = prefill_select_aux(pos.view(1, T))[0]
     full = arena_prefill_trips(start, T, C, zero, C)  # [T / 128, 1] superblocks of the context each block reads
     union = (PREFILL_UNION or _ARENA_UNION_LSE_OVERRIDE is not None) and C >= PREFILL_UNION_MIN_C
+    if sel_t is not None:
+        sel_all, preps = arena_union_prep_t_seg(sel_t, pos, C, seg, row_tp)
     outs, lses = [], []
     for a in range(0, nsb, seg):
         ns = min(seg, nsb - a)
         lat_s = seg_lat(a, ns)[:ns * ARENA_PAGE].reshape(ns, ARENA_PAGE * KV_LORA)
-        if selt3 is not None:
-            st_s = selt3[:, a * PK_PAGE:(a + ns) * PK_PAGE].reshape(T // 128 * ns * PK_PAGE, 16)
-            o_s, st = union_t_attn(q_lat, lat_s, st_s, pos - a * ARENA_PAGE, zero, ns * ARENA_PAGE, row_tp, lse=True)
+        if sel_t is not None:
+            ids_t, mid_t, aux_s, tr = preps[a // seg]
+            args = (q_lat, lat_s, sel_all, aux_s, tr, ids_t, mid_t)
+            if _ARENA_UNION_T_OVERRIDE is not None:
+                o_s, st = _ARENA_UNION_T_OVERRIDE(*args, n_sb=ns, row_tp=row_tp, lse=True)
+            elif _ARENA_UNION_T_LSE is None:
+                raise RuntimeError("the pool-union prefill attention needs the NKI kernel (nki / libtorch_neuronx_lite)")
+            else:
+                o_s, st = _ARENA_UNION_T_LSE[PREFILL_PROGS](*args, n_sb=ns, row_tp=row_tp)
         elif union:
             sl = sel3[:, a:a + ns].contiguous().view(T * ns, PK_PAGE // 8)
             ids_t, mc, aux_s, tr = arena_union_prep(sl.view(T, ns * PK_PAGE // 8), pos - a * ARENA_PAGE, zero,
@@ -2431,8 +2814,28 @@ def _make_arena_union_lse_kernel():
     return wrap_nki(nki.jit(dsa_prefill_attn_union_lse))
 
 
-_ARENA_UNION_LSE = _make_arena_union_lse_kernel() if PREFILL_UNION else None
+_ARENA_UNION_LSE = None  # `prefill_long_kernels`
 _ARENA_UNION_LSE_OVERRIDE = None  # test hook: fn(q_lat, lat_sb, sel, aux, trips, ids_t, n_sb=, row_tp=) -> (o, stats)
+
+
+def prefill_long_kernels() -> bool:
+    """Build the long-context arena prefill kernels as `wrap_nki` callers, once, in this order: the pool-union
+    attention (`_ARENA_UNION`), the fused long front (`_PREFILL_FRONT_LONG`), the row-packed union attention and its
+    LSE form (`_ARENA_UNION_T`, `_ARENA_UNION_T_LSE`), the segmented pool-union attention (`_ARENA_UNION_LSE`). The
+    engine calls it on every rank of an engine with a token arena, before any region is traced (not at import:
+    registering them would renumber the kernels registered after them, so an engine without an arena, the 8k1k
+    profiles, registers none of them and keeps its NEFFs). Benches that trace arena regions without an Engine call it
+    themselves. -> whether every kernel was built (False on a host without nki / libtorch_neuronx_lite)."""
+    global _ARENA_UNION, _PREFILL_FRONT_LONG, _ARENA_UNION_T, _ARENA_UNION_T_LSE, _ARENA_UNION_LSE
+    if _ARENA_UNION is None:
+        _ARENA_UNION = _make_arena_union_kernel()
+    if _PREFILL_FRONT_LONG is None:
+        _PREFILL_FRONT_LONG = _make_prefill_front_long()
+    if _ARENA_UNION_T is None:
+        _ARENA_UNION_T, _ARENA_UNION_T_LSE = _make_union_t_kernels()
+    if _ARENA_UNION_LSE is None:
+        _ARENA_UNION_LSE = _make_arena_union_lse_kernel()
+    return None not in (_ARENA_UNION, _PREFILL_FRONT_LONG, _ARENA_UNION_T, _ARENA_UNION_T_LSE, _ARENA_UNION_LSE)
 
 
 def use_arena_union_lse_kernel(fn):
@@ -2463,26 +2866,37 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
         rowsplit = not split_ok(T, tp)
         wv = wts.view(T, IDX_HEADS).index_select(0, own_rows)
         posr = pos.index_select(1, own_rows)
-        if union_t_on(C) and not rowsplit:  # issue #74: the row-packed form (from the torch front)
-            sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
-            m_own = select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P)
-            sel_t = mask_gather(pack_rows_t(m_own)).view(T // 128 * P, 16)
+        if union_t_on(C) and not rowsplit:  # issue #74: the row-packed form
+            if front_long_t_ok(nr, C):  # issue #75 + #74: from the fused front
+                st_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P,
+                                                debug, rows_t=True)
+            else:  # from the torch front
+                sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
+                st_own = pack_rows_t(select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P))
+            sel_t, dup = _gather_own(st_own, mask_gather, T // 128 * P)  # (dup: plan 1's whole blocks)
+            sel_t = sel_t.view(T // 128 * P, 16)
             poolsel = None
         elif front_long_ok(nr, C):  # issue #75
             sel_own, sc = prefill_front_long(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero, posr.view(nr), P, debug)
-            poolsel = mask_gather(sel_own).view(T, P // 8)
+            poolsel, dup = _gather_own(sel_own, mask_gather, T)
+            poolsel = poolsel.view(T, P // 8)
         else:
             sc = arena_scores(q_idx.view(nr, IDX_HEADS, IDX_DIM), wv, pkc, zero.expand(nr), P, nr)
             m_own = select_pools(sc.view(1, nr, P), posr, tie="lift").view(nr, P)
-            poolsel = mask_gather(pack_pools(m_own)).view(T, P // 8)
+            poolsel, dup = _gather_own(pack_pools(m_own), mask_gather, T)
+            poolsel = poolsel.view(T, P // 8)
         if rowsplit:
             t_ = torch.arange(T, device=dev, dtype=torch.int64)
             poolsel = poolsel.index_select(0, (t_ % tp) * nr + t_ // tp)
             row_tp = 1
         else:
-            row_tp = tp
+            row_tp = 1 if dup else tp
     else:
-        if union_t_on(C):  # issue #74: the row-packed form (from the torch front)
+        if union_t_on(C) and front_long_t_ok(T, C):  # issue #75 + #74: the fused front, row-packed output
+            sel_t, sc = prefill_front_long(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero,
+                                           pos.view(T), P, debug, rows_t=True)
+            poolsel = None
+        elif union_t_on(C):  # issue #74: the row-packed form from the torch front
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
             sel_t, poolsel = pack_rows_t(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P)), None
         elif front_long_ok(T, C):  # issue #75

@@ -15,6 +15,7 @@ Self-contained AWS Trainium2 (`trn2.48xlarge`) serving stack for **GLM-5.3-Flash
   - CP-8 striped DSA token arena supporting up to 1M context (`AGENTX_UC_C32`, `AGENTX_UC_C1`).
   - Page-aligned KDA snapshot prefix cache (`prefix_cache.py`) with a **host-DRAM spill tier** (`host_tier_gb`) for high-concurrency reuse.
   - **Cross-group prefill coalescing** (`coalesce=(G, H)`) for throughput profiles (`AGENTX_C22`, `AGENTX_UC_C32`) and **decode priority with a deferral cap** (`decode_priority`) for low-latency C1 profiles (`AGENTX_C1`).
+  - **Fused CP-8 DSA decode sites** (`dsa_cp_fuse`, `neuron/ops/dsa.md` "CP decode site fusion") on the C1 profiles (`AGENTX_C1`, `AGENTX_UC_C1`).
 
 ## Layout
 
@@ -109,6 +110,20 @@ Serve on a full `trn2.48xlarge`:
 python3 -m merlin.serving.glm5_flash.service \
   --profile AGENTX_UC_C32 \
   --host 0.0.0.0 --port 8000
+```
+
+Full-hour AgentX runs (C32, C16, C1) go through the tasks' own evaluator with only the window, concurrency, dataset
+entries and profile changed, as a `vibesys-cli submit command` job; the runner prints a `PROGRESS` line every 300 s to
+compare with the simulator's checkpoints (the job argvs are in its docstring). The simulator replays the harness's own
+run from the pinned corpus (`--trace agentx-corpus`: the seeded snapshots, the 10-request-per-lane warm-up, the handoff,
+subagent fan-out and the frontend's routing; calibration 002, within 10% of glm5-trn2 j17 / j37 / j40 at their own step
+timings), read from the Hugging Face cache or `--corpus`:
+
+```bash
+python3 -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C16 --trace agentx-corpus --entries 80 \
+  --window 3600 --corpus traces.jsonl
+python3 -B -m merlin.serving.glm5_flash.bench.agentx_run --task-dir .vibesys/tasks/glm-agentx-uc-c32 \
+  --profile AGENTX_UC_C16 --concurrency 16 --duration-s 3600 --entries 80 --grace-s 30
 ```
 
 See [`neuron/DESIGN.md`](neuron/DESIGN.md) for the full op and cache layout contract, and [`docs/SIMULATOR_WORKFLOW.md`](../../../docs/SIMULATOR_WORKFLOW.md) for the cross-project hardware-tiered guide.

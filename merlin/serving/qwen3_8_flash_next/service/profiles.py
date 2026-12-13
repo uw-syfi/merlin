@@ -1,44 +1,96 @@
-"""The two frozen round-1 profiles (CANDIDATE_CONTRACT.md; handoff hardware_audit.json, pool4k/mtp1 and
-rate0125/tp8block). One table produces the /config JSON, the EngineConfig kwargs and the scheduler knobs, so the
-three cannot drift apart. No knob here is tunable: both profiles are frozen for round 1.
+"""The frozen serving profiles. One table produces the /config JSON, the EngineConfig kwargs, the scheduler knobs and
+the warm-up grid, so they cannot drift apart. No knob here is tunable.
+
+A and B (`Profile`, 16k context, /generate): the seed scheduler (scheduler.py; whole-request reservation, MTP).
+  A: attention DP8 x TP4, MTP k=1, 512-token chunks.  B: attention DP4 x TP8, no MTP, 1,024-token chunks.
+X (`AgentXProfile`, 262k context, /v1/chat/completions + /generate): the AgentX scheduler (agentx_scheduler.py;
+  exact prefix reuse, affinity admission, near-end snapshots, sampling). Attention DP4 x TP8, MTP off. The QSA cache
+  is stored once per attention TP group (`kv_shards` 4, neuron/ops/qsa.md "Sharded QSA cache"): 8,193 local blocks
+  per rank (block 0 = NULL) hold 8,192 x 4 x 32 = 1,048,576 tokens per DP group. Prefix snapshots (GDN/PLE state)
+  live in a 48-entry on-device snapshot bank per rank, and in free state slots when the bank is full.
+A, B and X: the BF16 checkpoint, 2 replicas x 32 ranks, MoE EP32 with all-gather dispatch, block regions,
+reduce-scatter/all-gather TP.
+AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8 at
+/model) on ONE replica of 2 chips = 8 ranks, attention TP8 x DP1 (both KV heads' tokens sequence-sharded over their
+chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active experts'
+bytes at decode, the gathered FP8 kernel at prefill), the PLE n-gram table read from a read-only mapping of the
+checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels (`gdn_decode=nki_fused2`,
+`hc_mix=nki_fused`) and the sharded QSA decode kernels (the kernel set is neuron/engine/config.py
+`AGENTX_2CHIP_IMPLS`), concurrency 16, /config with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at
+block granularity (13 regions per step, no mid-step wait), prefill at layer granularity (62 regions, each waited on
+4 regions after its launch: `prefill_wait_lag` 4).
+Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
+cores 0.. when unset), `service_cores`.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+import socket
+from dataclasses import dataclass, field
+from typing import ClassVar, NamedTuple
+
+from merlin.serving.qwen3_8_flash_next.reference.config import DEFAULT_MODEL_DIR
 
 MODEL = "Qwen/Qwen3.8-Flash-Next"
+FP8_MODEL = "Qwen/Qwen3.8-Flash-Next-FP8"
+FP8_MODEL_DIR = "/model"  # the AgentX contract's read-only mount of the FP8 checkpoint
 DTYPE = "bf16"
 LAYERS = 48
 VOCAB_SIZE = 248320
 NATURAL_EOS = (248046, 248044)
 REPLICAS = 2
-WORLD = 32  # SPMD ranks (logical cores) per replica; rank r of replica k runs on core 32k + r
+WORLD = 32  # SPMD ranks (logical cores) per replica of A, B and X; rank r of replica k runs on core 32k + r
 CORES = ("0-31", "32-63")
+CORES_PER_CHIP = 4  # LNC2 logical cores per Trainium2 chip
+BLOCK_SIZE = 32
+WARMUP_STALL_S = 1800.0  # startup without progress (phase, log line or compiled region) for this long: fail
+GENERATION_DEFAULTS = dict(temperature=1.0, top_k=20, top_p=0.95)  # the model's generation_config.json
+
+
+class Grid(NamedTuple):
+    """Warmed step shapes: prefill (T, C) and decode (B, C)."""
+    prefill: frozenset
+    decode: frozenset
 
 
 @dataclass(frozen=True)
 class Profile:
+    agentx: ClassVar[bool] = False  # AgentX surface: chat completions, prefix cache, sampling (AgentXProfile)
+
     name: str
     attn_dp: int
     attn_tp: int
     max_batch_tokens: int
     prefill_buckets: tuple[int, ...]
     draft_tokens: int
-    # common to both profiles
     decode_buckets: tuple[int, ...] = (1, 2, 4, 8, 16)
     context_buckets: tuple[int, ...] = (2048, 4096, 8192, 16384)
-    num_blocks: int = 4096
-    num_slots: int = 72
+    num_blocks: int = 4096          # KV blocks per rank and QSA layer (block 0 = NULL); local blocks when sharded
+    num_slots: int = 72             # GDN/PLE state slots per DP group (slot 0 = scratch)
+    kv_shards: int = 1              # ranks sharing one KV head's tokens (sequence-sharded, owner-only writes)
+    snapshot_bank: int = 0          # on-device prefix-snapshot entries per rank
+    sample_k: int = 0               # exact sampling of top_k <= sample_k (0: greedy argmax only)
     moe_ep: int = 32
     moe_dispatch: str = "all_gather"
     tp_collective: str = "reduce_scatter_all_gather"
     granularity: str = "block"
+    decode_granularity: str | None = None  # decode forwards' region granularity (None: granularity)
     dp_mode: str = "split"
     moe_a2a_cf: float = 0.0
-    # seed serve.py scheduler defaults (--max-num-seqs, --min-chunk)
-    max_num_seqs: int = 16
-    min_chunk: int = 64
+    max_num_seqs: int = 16          # running requests per DP group
+    min_chunk: int = 64             # seed scheduler: smallest prefill chunk (the AgentX scheduler has none)
+    host_kv_bytes: int = 0          # AgentX host-DRAM KV tier per rank (EngineConfig.host_kv_bytes; 0 = off)
+    prefill_wait_lag: int = 0       # prefill waits on region k - lag after launching k (EngineConfig.prefill_wait_lag)
+    world: int = WORLD              # SPMD ranks (logical cores) per replica
+    replicas: int = REPLICAS
+    warmup_stall_s: float = WARMUP_STALL_S  # start-up stall limit (supervisor watchdog)
+
+    model: ClassVar[str] = MODEL
+
+    @property
+    def model_dir(self) -> str:
+        return DEFAULT_MODEL_DIR
 
     @property
     def gdn_tp(self) -> int:  # GDN shares the attention TP group in this engine
@@ -46,11 +98,15 @@ class Profile:
 
     @property
     def moe_tp(self) -> int:
-        return WORLD // self.moe_ep
+        return self.world // self.moe_ep
 
     @property
     def max_context(self) -> int:
         return max(self.context_buckets)
+
+    @property
+    def kv_tokens_per_group(self) -> int:
+        return (self.num_blocks - 1) * self.kv_shards * BLOCK_SIZE
 
     def config_json(self) -> dict:
         """GET /config: exactly the contract keys, with the contract's JSON types."""
@@ -64,19 +120,21 @@ class Profile:
             decode_before_prefill=True, max_prefill_chunks_per_group=1)
 
     def engine_kwargs(self) -> dict:
-        """EngineConfig kwargs, the same keyword set seed serve.py:main_rank passes (every other field default)."""
+        """EngineConfig kwargs (every other EngineConfig field keeps its default)."""
         return dict(
-            layers=tuple(range(LAYERS)), world=WORLD, tp=self.attn_tp, ep=self.moe_ep, dp_mode=self.dp_mode,
+            layers=tuple(range(LAYERS)), world=self.world, tp=self.attn_tp, ep=self.moe_ep, dp_mode=self.dp_mode,
             moe_dispatch=self.moe_dispatch, tp_collective=self.tp_collective, moe_a2a_cf=self.moe_a2a_cf,
-            granularity=self.granularity, mtp_k=self.draft_tokens, prefill_buckets=tuple(self.prefill_buckets),
-            decode_buckets=tuple(self.decode_buckets), context_buckets=tuple(self.context_buckets),
-            num_slots=self.num_slots, num_blocks=self.num_blocks)
+            granularity=self.granularity, decode_granularity=self.decode_granularity, mtp_k=self.draft_tokens,
+            prefill_buckets=tuple(self.prefill_buckets), decode_buckets=tuple(self.decode_buckets),
+            context_buckets=tuple(self.context_buckets), num_slots=self.num_slots, num_blocks=self.num_blocks,
+            kv_shards=self.kv_shards, snapshot_bank=self.snapshot_bank, sample_k=self.sample_k,
+            host_kv_bytes=self.host_kv_bytes, prefill_wait_lag=self.prefill_wait_lag)
 
     def scheduler_knobs(self) -> dict:
         return dict(max_num_seqs=self.max_num_seqs, max_batch_tokens=self.max_batch_tokens,
                     min_chunk=self.min_chunk)
 
-    def warmup_shapes(self, block: int) -> list[tuple]:
+    def warmup_shapes(self, block: int = BLOCK_SIZE) -> list[tuple]:
         """Seed serve.py's automatic warmup grid, computed for the largest reachable context (16384): every
         prefill T with C >= T and every decode B x C (the engine adds the MTP regions of each shape)."""
         max_ctx = self.max_context
@@ -110,13 +168,210 @@ class Profile:
         return None
 
 
+@dataclass(frozen=True)
+class AgentXProfile(Profile):
+    """A profile served by the AgentX scheduler. Its warm-up grid is exactly the shapes that scheduler can issue:
+    every prefill (T, C) with C >= T, except that a bucket listed in `big_prefill` is warmed only at its listed
+    context buckets (the scheduler caps every chunk of a step whose C has no warmed shape for its T), and every
+    decode (B, C)."""
+    agentx: ClassVar[bool] = True
+
+    big_prefill: dict = field(default_factory=dict)  # prefill bucket T -> the context buckets T is warmed at
+
+    def config_json(self) -> dict:
+        return dict(
+            super().config_json(), max_context=self.max_context, prefix_cache=True, block_size=BLOCK_SIZE,
+            kv_shards=self.kv_shards, kv_tokens_per_group=self.kv_tokens_per_group, snapshot_bank=self.snapshot_bank,
+            big_prefill={str(k): list(v) for k, v in sorted(self.big_prefill.items())},
+            max_num_seqs=self.max_num_seqs, sample_top_k_max=self.sample_k)
+
+    def scheduler_knobs(self) -> dict:
+        return dict(max_num_seqs=self.max_num_seqs, max_batch_tokens=self.max_batch_tokens)
+
+    def prefill_ok(self, T: int, C: int) -> bool:
+        """(T, C) is a warmed prefill shape."""
+        if T not in self.prefill_buckets or C not in self.context_buckets or C < T:
+            return False
+        return T not in self.big_prefill or C in self.big_prefill[T]
+
+    def max_chunk_at(self, C: int) -> int:
+        """Largest prefill bucket warmed at context bucket C."""
+        return max(T for T in self.prefill_buckets if self.prefill_ok(T, C))
+
+    def grid(self) -> Grid:
+        pre = frozenset((T, C) for T in self.prefill_buckets for C in self.context_buckets if self.prefill_ok(T, C))
+        dec = frozenset((B, C) for B in self.decode_buckets for C in self.context_buckets)
+        return Grid(pre, dec)
+
+    def warmup_shapes(self, block: int = BLOCK_SIZE) -> list[tuple]:
+        """The grid, prefill first, small to large."""
+        g = self.grid()
+        shapes = [("prefill", T, C) for T, C in sorted(g.prefill, key=lambda tc: (tc[1], tc[0]))]
+        return shapes + [("decode", B, C) for B, C in sorted(g.decode, key=lambda bc: (bc[1], bc[0]))]
+
+    def context_error(self, prompt_len: int, max_new: int) -> str | None:
+        """Why a request cannot run inside max_context, else None (AgentX classifies overflow by the phrase
+        'maximum context length'). A chunk's context bucket covers only its real tokens, so no padding term."""
+        if prompt_len + max_new > self.max_context:
+            return (f"This model's maximum context length is {self.max_context} tokens. However, you requested "
+                    f"{prompt_len + max_new} tokens ({prompt_len} in the messages, {max_new} in the completion).")
+        return None
+
+
+@dataclass(frozen=True)
+class AgentXFP8Profile(AgentXProfile):
+    """An AgentX profile of the FP8 checkpoint under the AgentX contract (CONTRACT-agentx.md): `chips` x 4 ranks in
+    one replica, the routed experts FP8 in HBM (read as FP8 by the `moe_routed` "fp8" kernels; dequantized in-graph
+    under any other routed impl), the PLE n-gram table on the host (read-only
+    mapping of the checkpoint, engine/ple_host.py), fp32 GDN conv state, no MTP layer, and /config with the
+    contract's keys.
+
+    AGENTX_2CHIP layout (8 ranks = 2 chips): TP8 x DP1 rather than TP4 x DP2. Sharded QSA puts KV head h on chip h
+    (ranks 4h .. 4h + 3, `kv_shards` 4), so every token's K/V is stored once per replica and the per-KV-head
+    collectives stay inside a chip; TP4 x DP2 would store each group's cache on 4 ranks with a whole KV head per
+    rank (twice the KV bytes per token per replica: half the context capacity) and doubles the attention / GDN
+    shards per rank. MoE EP8 (64 experts per rank, moe_tp 1) with the shared expert
+    split over the 8 ranks: one all-reduce of the layer's partial sums per MoE, as the attention TP all-reduce.
+    Prefill is sequence parallel (`tp_collective` "reduce_scatter_all_gather", neuron/engine/program.py
+    `seq_parallel`): each rank mixes T / 8 of a chunk's rows through the HC kernels, the mixers all-gather their
+    input and reduce-scatter their output, and the MoE all-gathers the chunk over the world and reduce-scatters its
+    partials; decode keeps the replicated all-reduce path.
+
+    HBM per rank (24 GiB = 25.77 GB; ~25.4 GB allocatable, j51 failed a 40 MiB allocation at 25.43 GB): weights
+    17.71 GB (FP8 experts 15.10, HyperConnections 1.26 (replicated), GDN 0.52, embed + lm_head 0.32, QSA 0.21, router
+    0.13, PLE dense 0.07, shared expert 0.06); QSA cache 11,777 local blocks x 35 KiB x 12 layers = 5.07 GB (k / v,
+    raw-key ring, compressed keys: 26,880 B per replica token; 1,507,328 tokens per replica); 24 state slots + 24
+    snapshot-bank entries (GDN ssm 0.68 GB, conv and PLE conv states); after warm-up 1.47 GB outside tensors: the
+    shared scratchpad 1.01 GB (the largest NEFF's scratch: one layer's dequantized experts, 0.63 GB, plus the T-row
+    activations), collectives 0.15, NEFF code 0.17, DMA rings 0.07. Dry run j90 (8,193 blocks): 23.58 GB peak in
+    warm-up and steps on every rank; each local block adds 430,080 B, so 11,777 blocks peak at 25.12 GB, 0.31 GB
+    under the allocation failure. The bucket grid is what AgentX needs and no more, because every warmed shape keeps
+    its NEFFs resident (dry run j77, per shape): chunks of at most 1024 tokens (a 2048 chunk adds 0.2 GB of
+    scratchpad); no 128 chunk (~42 MB per context bucket); no decode B=1 (its T=1 gather_w MoE path alone raises the
+    scratchpad by 0.47 GB; one row runs padded to 4); no 2048 context bucket (dense-regime decode NEFFs carry 20-70 MB
+    of DMA rings; a request's first chunk and contexts under 16,384 run in the 16,384 bucket); the 1024 chunk only up
+    to C = 131,072 (`big_prefill`): at 262,144 it ran 7.8 s per step against 0.74 s for a 512 chunk (j90; its
+    compile takes 400 s), so chunks there are 512 tokens.
+    Prefill steps wait on every region, each 4 regions after its launch (`prefill_wait_lag` 4, Engine.prefill_wait_lag,
+    program.run_region_list): a wait on the region just launched (lag 0) empties the core's queue 62 times per step,
+    ~1.5 ms of idle device each (dry run j105: 1024 at C=65,536 539 ms wall over 445 ms device at lag 0, 446 ms over
+    437 ms at lag 4; 1024 at 16,384 487 -> 391 ms, 512 at 262,144 573 -> 481 ms; lags 2, 4 and 8 within 1 ms of each
+    other). Every region is still waited on, in order, so nothing stays held: the tensor bytes after lag steps equal
+    lag 0's, where a wait every 2 regions (whose skipped regions are never waited on) leaves 197-242 MB in the runtime
+    after the step until a step that waits on every region frees it (j105; ~1 GB at T 1024 before sequence-parallel
+    prefill, j77). Lag 4 keeps up to 4 regions' outputs alive: the step's peak is +24 MB (24,830 MB per rank in j105),
+    within the pool sizing below. The ids and the last layer's streams are bitwise those of lag 0 (j105, all ranks).
+    At C16 1,507,328 tokens hold 16 sessions of up to 94,208 tokens each (the corpus median is 89.2k input + output,
+    the mean 102k); admission queues the rest (whole-request KV reservation, agentx_scheduler.py).
+    The routed experts are read as FP8 (`moe_routed` "fp8", AGENTX_2CHIP_IMPLS): the MoE regions' shared
+    scratchpad is 67 MB (prefill: plan 15's gathered FP8 kernel, j111; decode: the active-expert kernel), where the
+    8-group dequant needed <= 201 MB at prefill and the whole-layer dequant 0.67-1.54 GB (bench_moe_fp8.py, j81);
+    the j90 numbers above were measured with the whole-layer dequant.
+    The fused HC kernels (`hc_mix` "nki_fused") add 0.13 GB of weights per rank for their layouts (up^T
+    zero-padded to 384 rows), also not in j90's numbers.
+
+    Host DRAM per rank: an 8 GiB host KV tier (`host_kv_bytes`; engine/host_kv.py, service/prefix_cache.py "Host
+    tier") keeps evicted prefix entries (all four QSA block rows of the rank's shard, 430,080 B per block, and the
+    entry's 14.9 MB GDN/PLE state) for a restore instead of a recompute. The arena is a hard cap that a busy replica
+    fills within minutes (its pages are committed on first write, so it does not show after warm-up). 12 GiB per rank
+    (96 GiB = 103 GB private per replica) fits the task's 150 GB private budget only while the replica's other private
+    memory stays <= 42 GB (150 - 103 - 5 margin); above that, 8 GiB (a CPU replay of the corpus at C16: prefix hit
+    0.834 at 8 GiB, 0.847 at 12 GiB, 0.556 without the tier). The other private memory is ~51 GB per replica (dry run
+    j90: RssAnon 6.2-6.6 GB per rank after warm-up), so 8 GiB: 64 GiB = 69 GB of tier, ~120 GB private in all. The
+    PLE table's pages are shared page cache, not private."""
+    model: ClassVar[str] = FP8_MODEL
+
+    chips: int = 2
+    bench_concurrency: int = 16
+    # Decode at block granularity (13 regions per step, no mid-step wait; plan 11, decode_bench --profile), prefill at
+    # the profile's `granularity`. A block decode region holds 4 MoE layers, yet the shared scratchpad stays that of
+    # one layer region (0.805 GB at B 8/16 x C 16k-262k with the whole-layer dequant: the compiler reuses the buffer);
+    # each block decode shape loads ~30 MB more NEFF code and DMA rings than its layer regions (j75).
+    decode_granularity: str | None = "block"
+
+    @property
+    def model_dir(self) -> str:
+        return FP8_MODEL_DIR
+
+    def config_json(self) -> dict:
+        cfg = super().config_json()
+        del cfg["dtype"]
+        cfg.update(
+            model=self.model, weight_dtype="fp8-checkpoint", activation_dtype="bf16", kv_dtype="bf16",
+            chips=self.chips, cores=CORES_PER_CHIP * self.chips, replicas=self.replicas,
+            bench_concurrency=self.bench_concurrency, tp=self.attn_tp, dp=self.attn_dp, ep=self.moe_ep,
+            gdn_state_dtype="fp32", ple_table="host", decode_granularity=self.decode_granularity or self.granularity)
+        return cfg
+
+    def engine_kwargs(self) -> dict:
+        # the 2-chip kernel set (neuron/engine/config.py; imported here so the profile table stays torch-free)
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS
+
+        return dict(super().engine_kwargs(), model_dir=self.model_dir, ple_table="host", gdn_conv_dtype="fp32",
+                    load_mtp=False, impls=dict(AGENTX_2CHIP_IMPLS))
+
+
 PROFILES = {
     "A": Profile("A", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(128, 256, 512), draft_tokens=1),
     "B": Profile("B", attn_dp=4, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(128, 256, 512, 1024),
                  draft_tokens=0),
+    "X": AgentXProfile("X", attn_dp=4, attn_tp=8, max_batch_tokens=2048, prefill_buckets=(128, 512, 2048),
+                       draft_tokens=0, decode_buckets=(1, 4, 8),
+                       context_buckets=(2048, 16384, 65536, 131072, 262144), num_blocks=8193, num_slots=32,
+                       kv_shards=4, snapshot_bank=48, sample_k=64, max_num_seqs=8,
+                       big_prefill={2048: (2048, 16384, 65536)}),
+    # One 2-chip replica (8 ranks) at C16: sizing in the class docstring of AgentXFP8Profile and neuron/README.md.
+    "AGENTX_2CHIP": AgentXFP8Profile(
+        "AGENTX_2CHIP", attn_dp=1, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(512, 1024),
+        draft_tokens=0, decode_buckets=(4, 8, 16), context_buckets=(16384, 65536, 131072, 262144),
+        num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
+        moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
+        replicas=1, chips=2, bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)},
+        host_kv_bytes=8 << 30, prefill_wait_lag=4),
 }
 
 
-def replica_cores(replica: int, ranks: int = WORLD) -> list[int]:
-    """Logical cores of `replica`: rank r runs on core 32 * replica + r."""
-    return [WORLD * replica + r for r in range(ranks)]
+def parse_cores(value: str) -> list[int]:
+    """NEURON_RT_VISIBLE_CORES syntax: "a", "a-b" or a comma list of those -> sorted logical core ids."""
+    cores = set()
+    for part in value.split(","):
+        a, _, b = part.strip().partition("-")
+        cores.update(range(int(a), int(b or a) + 1))
+    return sorted(cores)
+
+
+def service_cores(n: int, env=None) -> list[int]:
+    """The first n of the cores the service was given (NEURON_RT_VISIBLE_CORES; 0.. when unset). Raises ValueError
+    when it was given fewer."""
+    value = (os.environ if env is None else env).get("NEURON_RT_VISIBLE_CORES", "")
+    cores = parse_cores(value) if value.strip() else list(range(n))
+    if len(cores) < n:
+        raise ValueError(f"NEURON_RT_VISIBLE_CORES={value!r} gives {len(cores)} cores; the profile needs {n}")
+    return cores[:n]
+
+
+# NEURON_RT_ROOT_COMM_ID: NRT also uses ports above the root port (two groups ~100 apart hung each other at NEFF load,
+# glm5_flash/neuron/NOTES.md), so concurrent groups need >= 1000 between root ports, and an OS-chosen (ephemeral)
+# port does not guarantee that. A replica's root port is derived from its first logical core, which no concurrent
+# replica on the node shares: 1,000 apart for 8-core replicas, below the ephemeral range 32768-60999.
+COMM_PORT_LOW = 20000
+COMM_PORT_PER_CORE = 125
+
+
+def comm_port(first_core: int) -> int:
+    """NEURON_RT_ROOT_COMM_ID port of the replica whose first logical core is first_core."""
+    return COMM_PORT_LOW + COMM_PORT_PER_CORE * first_core
+
+
+def free_port() -> int:
+    """An OS-chosen free TCP port on the loopback interface."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def replica_cores(replica: int, ranks: int = WORLD, cores: list[int] | None = None) -> list[int]:
+    """Logical cores of `replica` (ranks consecutive entries of the service's cores, default 0..): rank r runs on
+    cores[ranks * replica + r]."""
+    cores = cores if cores is not None else list(range(ranks * (replica + 1)))
+    return list(cores[ranks * replica:ranks * (replica + 1)])

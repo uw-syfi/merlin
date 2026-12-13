@@ -1,17 +1,20 @@
-"""Wire formats: strict /generate validation, NDJSON stream events and the leader's record broadcast.
+"""Wire formats: strict /generate and /v1/chat/completions validation, NDJSON / SSE events and the leader's records.
 
 Validation happens in the frontend before any IPC, with exact JSON types: `type(x) is int` (a bool is not an
-int), no coercion. An invalid request never reaches a replica inbox, so it never reaches the engine.
+int), no coercion. An invalid request never reaches a replica inbox, so it never reaches the engine. Chat requests
+(AgentX profiles) are validated in two steps: the body (`validate_chat`, no tokenizer) and, once the prompt is
+tokenized off the event loop, the token budget (`chat_budget`; overflow -> 400 "maximum context length").
 """
 
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 
-from .profiles import NATURAL_EOS, VOCAB_SIZE, Profile
+from .profiles import GENERATION_DEFAULTS, MODEL, NATURAL_EOS, VOCAB_SIZE, Profile
 
-MAX_BODY_BYTES = 16 * 2**20
+MAX_BODY_BYTES = 64 * 2**20  # a 262,144-token chat prompt is ~1-2 MB of JSON; tool-heavy agent turns are larger
 
 
 class InvalidRequest(Exception):
@@ -45,6 +48,15 @@ def decode_body(raw: bytes):
         raise InvalidRequest(400, f"malformed JSON: {e.msg}") from None
 
 
+def _is_int(x) -> bool:
+    return type(x) is int
+
+
+def _is_number(x) -> bool:
+    return type(x) in (int, float)
+
+
+# ---------------------------------------------------------------------------------------- /generate
 @dataclass(frozen=True)
 class GenerateRequest:
     request_id: str
@@ -52,11 +64,7 @@ class GenerateRequest:
     max_new_tokens: int
     ignore_eos: bool
     eos_token_ids: list
-    replica: int
-
-
-def _is_int(x) -> bool:
-    return type(x) is int
+    replica: int | None  # None: the frontend picks the replica (AgentX profiles)
 
 
 def _token_list(name, value, nonempty):
@@ -76,13 +84,15 @@ FIELDS = ("request_id", "token_ids", "max_new_tokens", "ignore_eos", "eos_token_
 
 
 def validate_generate(body, profile: Profile, replicas: int = 2) -> GenerateRequest:
-    """POST /generate body -> GenerateRequest, or InvalidRequest(400/422)."""
+    """POST /generate body -> GenerateRequest, or InvalidRequest(400/422). `replica` is required by the seed
+    contract; under the AgentX contract (CONTRACT-agentx.md) the body has no replica and the service routes the
+    request itself, so for AgentX profiles it is optional (validated when present, else None)."""
     if type(body) is not dict:
         raise InvalidRequest(422, "body must be a JSON object")
     unknown = sorted(set(body) - set(FIELDS))
     if unknown:
         raise InvalidRequest(422, f"unknown fields {unknown}")
-    for name in ("request_id", "token_ids", "max_new_tokens", "replica"):
+    for name in ("request_id", "token_ids", "max_new_tokens") + (() if profile.agentx else ("replica",)):
         if name not in body:
             raise InvalidRequest(422, f"missing field {name!r}")
     request_id = body["request_id"]
@@ -97,13 +107,134 @@ def validate_generate(body, profile: Profile, replicas: int = 2) -> GenerateRequ
         raise InvalidRequest(422, "ignore_eos must be a boolean")
     eos = body.get("eos_token_ids", list(NATURAL_EOS))
     eos = _token_list("eos_token_ids", eos, nonempty=False)
-    replica = body["replica"]
-    if not _is_int(replica) or not 0 <= replica < replicas:
+    replica = body.get("replica")
+    if "replica" in body and (not _is_int(replica) or not 0 <= replica < replicas):
         raise InvalidRequest(422, f"replica must be an integer in [0, {replicas})")
     error = profile.context_error(len(token_ids), max_new)
     if error:
         raise InvalidRequest(422, error)
     return GenerateRequest(request_id, token_ids, max_new, ignore_eos, eos, replica)
+
+
+# ---------------------------------------------------------------------------------------- chat completions
+ROLES = ("system", "user", "assistant", "tool")
+
+
+@dataclass(frozen=True)
+class ChatRequest:
+    messages: list
+    tools: list | None
+    chat_template_kwargs: dict
+    max_tokens: int | None          # None: max_context - prompt_tokens
+    ignore_eos: bool
+    temperature: float
+    top_k: int
+    top_p: float
+    seed: int | None
+    stream: bool
+    include_usage: bool
+
+
+def _check_content(i, msg):
+    content = msg.get("content")
+    if content is None:
+        if msg["role"] == "assistant":
+            return
+        raise InvalidRequest(400, f"messages[{i}].content is required")
+    if type(content) is str:
+        return
+    if type(content) is not list:
+        raise InvalidRequest(400, f"messages[{i}].content must be a string or a list of text parts")
+    for j, part in enumerate(content):
+        if type(part) is not dict or part.get("type") != "text" or type(part.get("text")) is not str:
+            raise InvalidRequest(400, f"messages[{i}].content[{j}] must be {{\"type\": \"text\", \"text\": str}}")
+
+
+def _optional(body, name, default):
+    value = body.get(name)
+    return default if value is None else value
+
+
+def validate_chat(body, profile: Profile) -> ChatRequest:
+    """POST /v1/chat/completions body -> ChatRequest (no tokenizer needed), or InvalidRequest(400).
+    Unknown fields are ignored (OpenAI clients send many)."""
+    if type(body) is not dict:
+        raise InvalidRequest(400, "body must be a JSON object")
+    messages = body.get("messages")
+    if type(messages) is not list or not messages:
+        raise InvalidRequest(400, "messages must be a nonempty list")
+    for i, msg in enumerate(messages):
+        if type(msg) is not dict:
+            raise InvalidRequest(400, f"messages[{i}] must be an object")
+        if msg.get("role") not in ROLES:
+            raise InvalidRequest(400, f"messages[{i}].role must be one of {list(ROLES)}")
+        _check_content(i, msg)
+        calls = msg.get("tool_calls")
+        if calls is not None and (msg["role"] != "assistant" or type(calls) is not list):
+            raise InvalidRequest(400, f"messages[{i}].tool_calls must be a list on an assistant message")
+    tools = body.get("tools")
+    if tools is not None and type(tools) is not list:
+        raise InvalidRequest(400, "tools must be a list")
+    kwargs = _optional(body, "chat_template_kwargs", {})
+    if type(kwargs) is not dict:
+        raise InvalidRequest(400, "chat_template_kwargs must be an object")
+    for bad in ("messages", "tools", "add_generation_prompt", "tokenize", "conversation"):
+        if bad in kwargs:
+            raise InvalidRequest(400, f"chat_template_kwargs may not set {bad!r}")
+    max_tokens = body.get("max_completion_tokens")
+    if max_tokens is None:
+        max_tokens = body.get("max_tokens")
+    if max_tokens is not None and (not _is_int(max_tokens) or max_tokens < 1):
+        raise InvalidRequest(400, "max_completion_tokens / max_tokens must be a positive integer")
+    ignore_eos = _optional(body, "ignore_eos", False)
+    if type(ignore_eos) is not bool:
+        raise InvalidRequest(400, "ignore_eos must be a boolean")
+    temperature = _optional(body, "temperature", GENERATION_DEFAULTS["temperature"])
+    if not _is_number(temperature) or temperature < 0:
+        raise InvalidRequest(400, "temperature must be a non-negative number")
+    top_p = _optional(body, "top_p", GENERATION_DEFAULTS["top_p"])
+    if not _is_number(top_p) or not 0 < top_p <= 1:
+        raise InvalidRequest(400, "top_p must be a number in (0, 1]")
+    top_k = _optional(body, "top_k", GENERATION_DEFAULTS["top_k"])
+    if not _is_int(top_k):
+        raise InvalidRequest(400, "top_k must be an integer")
+    if temperature > 0 and not 1 <= top_k <= profile.sample_k:
+        # sampling is exact (ops/sampling.py: every rank's top-sample_k of its vocab shard, then the exact global
+        # top-k), so a disabled or larger top-k is refused rather than approximated
+        raise InvalidRequest(400, f"top_k must be in [1, {profile.sample_k}] when sampling (temperature > 0); "
+                                  f"got {top_k} (disabled or larger top-k cannot be sampled exactly here)")
+    seed = body.get("seed")
+    if seed is not None and not _is_int(seed):
+        raise InvalidRequest(400, "seed must be an integer")
+    stream = _optional(body, "stream", False)
+    if type(stream) is not bool:
+        raise InvalidRequest(400, "stream must be a boolean")
+    opts = _optional(body, "stream_options", {})
+    if type(opts) is not dict:
+        raise InvalidRequest(400, "stream_options must be an object")
+    include_usage = _optional(opts, "include_usage", False)
+    if type(include_usage) is not bool:
+        raise InvalidRequest(400, "stream_options.include_usage must be a boolean")
+    model = body.get("model")
+    if model is not None and type(model) is not str:
+        raise InvalidRequest(400, "model must be a string")
+    return ChatRequest(messages, tools or None, kwargs, max_tokens, ignore_eos, float(temperature), top_k,
+                       float(top_p), seed, stream, include_usage)
+
+
+def chat_budget(req: ChatRequest, prompt_len: int, profile: Profile) -> int:
+    """max_new for a tokenized chat prompt (default max_context - prompt_tokens); overflow -> 400."""
+    max_new = req.max_tokens if req.max_tokens is not None else profile.max_context - prompt_len
+    error = profile.context_error(prompt_len, max(max_new, 1))
+    if error:
+        raise InvalidRequest(400, error)
+    return max_new
+
+
+def error_body(status: int, message: str) -> dict:
+    """OpenAI-style error object (AgentX matches substrings in the raw body and in error.message)."""
+    kind = "invalid_request_error" if status < 500 else "server_error"
+    return {"error": {"message": message, "type": kind, "code": status}, "message": message}
 
 
 # ---------------------------------------------------------------------------------------- stream events
@@ -120,12 +251,73 @@ def done_event(request_id: str, reason: str) -> bytes:
             + "\n").encode()
 
 
+class ChatChunks:
+    """SSE `data:` events of one streaming chat completion (one stable id)."""
+
+    def __init__(self, completion_id: str, created: int | None = None, model: str = MODEL):
+        self.id = completion_id
+        self.created = int(time.time()) if created is None else created
+        self.model = model
+        self.first = True
+
+    def _event(self, choices, **extra) -> bytes:
+        obj = {"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
+               "choices": choices}
+        obj.update(extra)
+        return b"data: " + _dumps(obj).encode() + b"\n\n"
+
+    def token(self, text: str) -> bytes:
+        """One generated model token (its newly detokenized text, possibly empty)."""
+        delta = {"role": "assistant", "content": text} if self.first else {"content": text}
+        self.first = False
+        return self._event([{"index": 0, "delta": delta, "logprobs": None, "finish_reason": None}])
+
+    def finish(self, reason: str, text: str = "") -> bytes:
+        delta = {"content": text} if text else {}
+        if self.first:
+            delta["role"] = "assistant"
+            self.first = False
+        return self._event([{"index": 0, "delta": delta, "logprobs": None, "finish_reason": reason}])
+
+    def usage(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> bytes:
+        return self._event([], usage=usage_dict(prompt_tokens, completion_tokens, cached_tokens))
+
+    @staticmethod
+    def done() -> bytes:
+        return b"data: [DONE]\n\n"
+
+
+def usage_dict(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> dict:
+    return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": cached_tokens}}
+
+
+def chat_completion(completion_id: str, text: str, reason: str, prompt_tokens: int, completion_tokens: int,
+                    cached_tokens: int, created: int, model: str = MODEL) -> dict:
+    """Non-streaming response object (stream false)."""
+    return {"id": completion_id, "object": "chat.completion", "created": created, "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "logprobs": None,
+                         "finish_reason": reason}],
+            "usage": usage_dict(prompt_tokens, completion_tokens, cached_tokens)}
+
+
 # ---------------------------------------------------------------------------------------- leader records
 def new_record(rid: int, req: GenerateRequest) -> bytes:
-    """One `new` record, pre-encoded by the frontend; the leader joins records without re-encoding them."""
+    """One /generate `new` record (greedy, no affinity), pre-encoded by the frontend; the leader joins records
+    without re-encoding them."""
     return _dumps({"op": "new", "rid": rid, "request_id": req.request_id, "prompt": req.token_ids,
                    "max_new": req.max_new_tokens, "ignore_eos": req.ignore_eos,
                    "eos": req.eos_token_ids}).encode()
+
+
+def chat_record(rid: int, request_id: str, prompt: list, max_new: int, req: ChatRequest,
+                affinity: str | None) -> bytes:
+    """A chat `new` record: the chat-template prompt ids, the token budget, the sampling parameters and the
+    conversation's affinity key (X-Correlation-ID)."""
+    return _dumps({"op": "new", "rid": rid, "request_id": request_id, "prompt": prompt, "max_new": max_new,
+                   "ignore_eos": req.ignore_eos, "eos": list(NATURAL_EOS), "temperature": req.temperature,
+                   "top_k": req.top_k, "top_p": req.top_p, "seed": req.seed, "affinity": affinity}).encode()
 
 
 def cancel_record(rid: int) -> bytes:

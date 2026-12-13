@@ -1,0 +1,10 @@
+# Headline objective of glm-8k1k-c64 (benchmark output field name). One sample = a fresh service launch plus 10C
+# InferenceX 8k1k requests at C = 64 (tens of minutes with startup).
+samples = 1
+
+[[objective]]
+name = "tput_per_chip_8k1k"
+direction = "max"
+unit = "tok/s/chip"
+relative_noise = 0.01   # the campaign's 8k1k same-code spread (0.4% over 9 runs at C 64), rounded up
+min_gain = 0.02         # the campaign's retain margin (+2%)

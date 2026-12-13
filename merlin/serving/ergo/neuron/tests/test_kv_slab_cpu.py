@@ -261,3 +261,24 @@ def test_v2_batches_are_cut_at_the_largest_bucket(monkeypatch):
     monkeypatch.setattr(slab, "_slab_flush", lambda kind, pool, run: (calls.append((kind, len(run))), orig(kind, pool, run)))
     slab.run_ops([("spill", "g", p_, f"s{p_}") for p_ in range(20)])
     assert calls == [("spill", 8), ("spill", 8), ("spill", 4)]
+
+
+def test_v3_error_in_a_flush_or_in_planning_closes_the_window(monkeypatch):
+    from merlin.serving.ergo.neuron.engine import neuron_ops as NO
+
+    monkeypatch.setattr(NO, "KV_SLAB", True)
+    ops = _ops(False)
+    ops.run_ops([("spill", "g", 1, "a")])
+    A = ops._arenas["g"]
+    of = ops._slab_flush
+    monkeypatch.setattr(ops, "_slab_flush", lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        ops.run_ops([("spill", "g", 2, "b"), ("hfree", "a")])
+    assert A.hold is None
+    monkeypatch.setattr(ops, "_slab_flush", of)
+    with pytest.raises(KeyError):  # planning error: a fill of a hid that is not stored
+        ops.run_ops([("spill", "g", 3, "c"), ("fill", "g", "nope", 4)])
+    assert A.hold is None
+    n = len(A.free)
+    ops.run_ops([("hfree", "c")])  # outside a window: freed at once
+    assert len(A.free) == n + 1 and A.hold is None

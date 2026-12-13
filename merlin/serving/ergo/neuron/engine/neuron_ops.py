@@ -24,6 +24,7 @@ masked by position. Restrictions: moe_tp == 1, attn_cp == 1, no KV split (attn_d
 
 from __future__ import annotations
 
+import heapq
 import os
 import time
 from dataclasses import replace
@@ -543,6 +544,11 @@ KV_BATCH_PAGES = (4, 16, 64, 256)
 KV_BATCH_BYTES = int(float(os.environ.get("ERGO_KV_BATCH_MB", "32")) * 2**20)
 KV_SLAB = os.environ.get("ERGO_KV_SLAB", "0") == "1"
 KV_SLAB_CHUNK_BYTES = 64 * 2**20
+# Issue 80 / 104 (opt-in, ERGO_KV_SLAB_RUNS=1): HostArena put / get copy each run of consecutive slots (in one chunk,
+# in batch order) with one slice copy_ per part instead of an index_select (a temporary) + index_copy_ per chunk.
+# The same bytes land in the same places. CPU, C32 FP8 global page shape (16 layers, 4 parts, 528 KiB), 4 threads:
+# 62 pages 9.5 -> 0.7 ms (consecutive slots) / 2.4 ms (LIFO or random slots), 16 pages 2.3 -> 0.2 / 0.6 ms.
+KV_SLAB_RUNS = os.environ.get("ERGO_KV_SLAB_RUNS", "0") == "1"
 
 
 class HostArena:
@@ -559,6 +565,10 @@ class HostArena:
         self.free: list = []
         self.next = 0
         self.hold: list | None = None  # slots released inside an open window (begin_window), freed at end_window
+        # ERGO_KV_SLAB_RUNS, read once here (the one switch alloc / put / get use): the free slots as a min-heap
+        # (smallest first), so a batch's slots come out ascending and mostly consecutive, and put / get copy them as
+        # runs (else LIFO, the last freed slot first, and index_select / index_copy_ per chunk)
+        self.runs = KV_SLAB_RUNS
         self.stage: dict = {}
         for nb in buckets:
             self.staging(nb)
@@ -577,17 +587,26 @@ class HostArena:
         self.hold = []
 
     def end_window(self) -> None:
-        self.free.extend(self.hold or ())
+        if self.runs:
+            for s_ in self.hold or ():
+                heapq.heappush(self.free, s_)
+        else:
+            self.free.extend(self.hold or ())
         self.hold = None
 
     def _drop(self, s_: int) -> None:
-        (self.free if self.hold is None else self.hold).append(s_)
+        if self.hold is not None:
+            self.hold.append(s_)
+        elif self.runs:
+            heapq.heappush(self.free, s_)
+        else:
+            self.free.append(s_)
 
     def alloc(self, hid) -> int:
         old = self.slot.pop(hid, None)
         if old is not None:
             self._drop(old)
-        s_ = self.free.pop() if self.free else self.next
+        s_ = (heapq.heappop(self.free) if self.runs else self.free.pop()) if self.free else self.next
         if s_ == self.next:
             self.next += 1
         while s_ // self.CH >= len(self.chunks):
@@ -605,7 +624,7 @@ class HostArena:
 
     def clear(self) -> None:
         self.slot.clear()
-        self.free = list(range(self.next))[::-1]
+        self.free = list(range(self.next)) if self.runs else list(range(self.next))[::-1]  # (ascending: a heap)
 
     def _groups(self, slots):
         """{chunk: (batch row index [k * PAGE], chunk row index [k * PAGE])} in batch order."""
@@ -619,12 +638,33 @@ class HostArena:
         return {c: ((torch.tensor(b)[:, None] * PAGE + ar).reshape(-1), (torch.tensor(r)[:, None] * PAGE + ar).reshape(-1))
                 for c, (b, r) in out.items()}
 
+    def _runs(self, slots):
+        """[(chunk, page offset in it, batch page index, pages)]: maximal runs of consecutive slots in one chunk."""
+        out: list = []
+        for j, s_ in enumerate(slots):
+            c, o = divmod(s_, self.CH)
+            if out and out[-1][0] == c and out[-1][1] + out[-1][3] == o and out[-1][2] + out[-1][3] == j:
+                out[-1][3] += 1
+            else:
+                out.append([c, o, j, 1])
+        return out
+
     def put(self, slots, stg) -> None:
+        if self.runs:
+            for c, o, j, k in self._runs(slots):
+                for jp, st in enumerate(stg):
+                    self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE].copy_(self._u8(st)[:, j * PAGE:(j + k) * PAGE])
+            return
         for c, (bi, ri) in self._groups(slots).items():
             for jp, st in enumerate(stg):
                 self._u8(self.chunks[c][jp]).index_copy_(1, ri, self._u8(st).index_select(1, bi))
 
     def get(self, slots, stg) -> None:
+        if self.runs:
+            for c, o, j, k in self._runs(slots):
+                for jp, st in enumerate(stg):
+                    self._u8(st)[:, j * PAGE:(j + k) * PAGE].copy_(self._u8(self.chunks[c][jp])[:, o * PAGE:(o + k) * PAGE])
+            return
         for c, (bi, ri) in self._groups(slots).items():
             for jp, st in enumerate(stg):
                 self._u8(st).index_copy_(1, bi, self._u8(self.chunks[c][jp]).index_select(1, ri))
@@ -1137,15 +1177,7 @@ class NeuronOps:
                 used[pool].begin_window()
             return used[pool]
 
-        def flush():
-            for pool, run in S.items():
-                cap = self._kv_buckets(pool)[-1]
-                for c in range(0, len(run), cap):
-                    self._slab_flush("spill", pool, run[c:c + cap])
-            for pool, run in F.items():
-                cap = self._kv_buckets(pool)[-1]
-                for c in range(0, len(run), cap):
-                    self._slab_flush("fill", pool, run[c:c + cap])
+        def close():
             for A in used.values():
                 A.end_window()
             used.clear()
@@ -1153,34 +1185,50 @@ class NeuronOps:
             F.clear()
             targets.clear()
 
-        for op in ops:
-            if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:
-                G = op[2] if op[0] == "spill" else op[3]
-                loc = self.smap.local_on(G, self.g, self.pair_u)
-                if loc is None:
-                    continue
-                op = (op[0], "g", loc, op[3]) if op[0] == "spill" else (op[0], "g", op[2], loc)
-            if op[0] == "spill":
-                _, pool, page, hid = op
-                if page in targets.get(pool, ()):
+        def flush():
+            try:
+                for pool, run in S.items():
+                    cap = self._kv_buckets(pool)[-1]
+                    for c in range(0, len(run), cap):
+                        self._slab_flush("spill", pool, run[c:c + cap])
+                for pool, run in F.items():
+                    cap = self._kv_buckets(pool)[-1]
+                    for c in range(0, len(run), cap):
+                        self._slab_flush("fill", pool, run[c:c + cap])
+            finally:  # an error must not leave a window open (A.hold would keep deferring every later release)
+                close()
+
+        try:
+            for op in ops:
+                if op[0] in ("spill", "fill") and op[1] == "g" and self.cp > 1:
+                    G = op[2] if op[0] == "spill" else op[3]
+                    loc = self.smap.local_on(G, self.g, self.pair_u)
+                    if loc is None:
+                        continue
+                    op = (op[0], "g", loc, op[3]) if op[0] == "spill" else (op[0], "g", op[2], loc)
+                if op[0] == "spill":
+                    _, pool, page, hid = op
+                    if page in targets.get(pool, ()):
+                        flush()
+                    S.setdefault(pool, []).append((page, arena(pool).alloc(hid)))
+                elif op[0] == "fill":
+                    _, pool, hid, page = op
+                    if page in targets.get(pool, ()):
+                        flush()
+                    F.setdefault(pool, []).append((arena(pool).slot[hid], page))
+                    targets.setdefault(pool, set()).add(page)
+                elif op[0] == "hfree":
+                    for A in list(used.values()) or ():
+                        if A.release(op[1]):
+                            break
+                    else:
+                        self._slab_release(op[1])
+                elif op[0] == "lsync":
                     flush()
-                S.setdefault(pool, []).append((page, arena(pool).alloc(hid)))
-            elif op[0] == "fill":
-                _, pool, hid, page = op
-                if page in targets.get(pool, ()):
-                    flush()
-                F.setdefault(pool, []).append((arena(pool).slot[hid], page))
-                targets.setdefault(pool, set()).add(page)
-            elif op[0] == "hfree":
-                for A in list(used.values()) or ():
-                    if A.release(op[1]):
-                        break
-                else:
-                    self._slab_release(op[1])
-            elif op[0] == "lsync":
-                flush()
-                ring_sync(self, op, self.r_lsync)
-        flush()
+                    ring_sync(self, op, self.r_lsync)
+            flush()
+        finally:
+            close()  # an error while planning (e.g. a fill of a hid that is not stored) also closes the windows
 
     def _slab_release(self, hid) -> None:
         for A in self.__dict__.get("_arenas", {}).values():

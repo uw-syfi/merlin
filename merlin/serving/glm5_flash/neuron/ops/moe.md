@@ -1028,8 +1028,9 @@ VectorE / ScalarE per tile and slice), once per slice. `hkeep` (needs xkeep and 
   row) and the SBUF plan.
 - Registry: `fp8_prefill_iprh` (PREFILL_DBUF / PAIR / PAD / XKEEP, ring 16) and its bf16 twin `fp8_prefill_iprbh`
   (PREFILL_HKEEP). Device step 1: `glmflash/neuron/bench/moe_prefill_hkeep_job.sh` (bench `--sh-dtype bf16`, NTFF
-  ingest). Served: PREFILL_BF16 maps the M > 8192 kernel `fp8_prefill_ipr` to `fp8_prefill_iprbh` (engine.PREFILL_PART
-  "bf16"; the self-test case moe_prefill_m16384_bf16 runs it); the fp32 path keeps ipr (iprh measured only -0.02 ms).
+  ingest). Served: PREFILL_BF16 maps the M > 8192 kernel `fp8_prefill_ipr` to `fp8_prefill_iprbh` (the engine's bf16
+  prefill MoE partial; the self-test case moe_prefill_m16384_bf16 runs it); the fp32 path keeps ipr (iprh measured
+  only -0.02 ms).
 
 j80 (one core, layer 3, critical rank 12; bf16 sh unless noted; NRT device ms per call; run 1 / run 2 in reverse impl
 order; every output bitwise its parent's):
@@ -1139,11 +1140,13 @@ GpSimd 0.71; W1 VectorE 44.60 (-5.1), ScalarE 16.92 (+9.6: ~1.2 us per [128, 512
 ~26 us per item) and that chain, not VectorE, then paces the item: no gain. With W1 the item is near the DMA / stream
 floor (DMA active ~45 us per item): the next lever is the stream or the loop, not the evacuation.
 
-## Issue 17 items 1-2: the 2048 < M <= 8192 prefill kernel (opt-in) and the routing map's ceiling
+## Issue 17 items 1-2: the 2048 < M <= 8192 prefill kernel (not served) and the routing map's ceiling
 
-**Item 1: `GLM_MOE_PREFILL_SMALL_M=1` (opt-in, default off: main's dispatch).**
-- When set to `1`, `2048 < M <= 8192` uses `fp8_prefill_ipr` on fp32 partials and its bf16 twin `fp8_prefill_iprbh` on bf16 partials (as `M > 8192` already does). That is not bitwise main: it rounds once per expert touch rather than one cast at the end. Rel vs fp32 is 1.8e-3 on crit routing and 3.0e-3 on random routing, the same numerics as M 16384.
-- `M <= 2048` keeps `ipz` either way (`PREFILL_SMALL_M_MIN`).
+**Item 1: ipr / iprbh at 2048 < M <= 8192 (the `GLM_MOE_PREFILL_SMALL_M=1` opt-in, deleted in integration plan 7).**
+The served dispatch keeps `fp8_prefill_ipz` at every `M <= 8192` (`PREFILL_BY_M`); the measurements below are the
+record of the form, which never ran by default.
+- The form: `2048 < M <= 8192` uses `fp8_prefill_ipr` on fp32 partials and its bf16 twin `fp8_prefill_iprbh` on bf16 partials (as `M > 8192` already does). That is not bitwise main: it rounds once per expert touch rather than one cast at the end. Rel vs fp32 is 1.8e-3 on crit routing and 3.0e-3 on random routing, the same numerics as M 16384.
+- `M <= 2048` kept `ipz` either way.
 
 Device measurements:
 - Setup: trn2.3xlarge, one LNC2 core, standalone NKI -> NEFF -> nrt.
@@ -1171,7 +1174,7 @@ Device measurements:
 - ipr / iprbh run the row loops two tiles at a time (`pair="pad"`, `peel2`), and an odd remainder's second tile runs on the slot's sentinel, so a one-tile slot costs two.
 - The break-even is between 10 and 15 critical-rank tiles: iprbh +7.9 % at 10, -4.8 % at 15, -13 % to -15 % at 27-46. ipr breaks even near 15 and wins from about 20.
 - `hkeep` needs the two-tile body (`kernel_assert`: "hkeep runs the two-tile body only"), so there is no unpadded hkeep variant (pair=True + hkeep).
-- The kernel is fixed per graph (static in M), so the flag picks by M. M <= 2048 always runs ipz.
+- The kernel is fixed per graph (static in M), so the form picked by M. M <= 2048 always runs ipz.
 
 **Which deployments gain.** A MoE layer waits for its critical rank. AGENTX_UC prefills in 2048-row chunks per DP group, i.e. M 8192 gathered rows; past 196,608 tokens of context the chunk is 1024 rows (M 4096).
 - AGENTX_UC_C32 coalesces >= 3 DP groups per prefill step, so its critical rank sees about 22-27 tiles: iprbh -9.7 % to -13 % (-17 % to -19 % with the cast).
@@ -1186,11 +1189,54 @@ Device measurements:
 | AGENTX_UC_C1 / c1-long | kernel only (10 tiles, r 1.079) | 1.042 | -1.3 % | +1.7 % |
 | AGENTX_UC_C1 / c1-long | + cast | 0.985 | +0.5 % | -0.6 % |
 
-**Recommendation:** `GLM_MOE_PREFILL_SMALL_M=1` for AGENTX_UC_C32. Leave it off for AGENTX_UC_C1 until a step-time A/B settles the cast.
-
-**Not verified on this host** (no torch_xla, checkpoint, or real routing dumps): the self-test on real shards with the flag, real per-layer routing, and step times.
+**Outcome:** the opt-in (recommended for AGENTX_UC_C32 only) was deleted in integration plan 7 with the other opt-in
+flags; no full-stack step-time A/B was run. Re-adding the form for AGENTX_UC_C32 needs that A/B, the self-test on real
+shards and real per-layer routing (none verified on this host: no torch_xla, checkpoint or routing dumps). See
+`docs/KNOWN_DEAD_ENDS.md` "Prefill MoE".
 
 **Item 2: `moe_prefill_map_nki.prefill_map`, ruled out as low value (not changed).**
 - j81 NTFF at M 16384: 160-170 us per layer, of which `nonzero_with_count` is 84 us, the token-major HBM bounce 19 us and the back half 24 us. That is 7.1 ms per prefill step over 42 layers, about 1.1 % of the step's prefill MoE time.
 - The replay's ceiling for removing the whole kernel (`prefill_moe_scale=0.989`) is +0.1 % (C64 8k1k) to +0.4 % (AGENTX_UC_C32) tok/s/chip.
 - The open lever is balancing the compaction over all 8 GpSimd cores per program: today it uses 5 cores, one per slot, M elements each. Splitting each slot's rows into 8 pieces, with the pieces moved onto partitions 16c by TensorE selection matmuls instead of the HBM bounce, would cut the per-core elements to 5M/8, about -30 us. But the per-piece compacted lists then need an ordered, element-granular merge (dynamic-offset DMAs whose -1 tails overwrite each other in order), and the whole gain is about 0.1 % of a step. Not attempted.
+
+## Latency layout (l64): packed k-64 expert slices (`moe_slice_nki.py`, `moe_slice.py`)
+
+Kernels of the 64-rank latency decode layout (`decode_layout="l64"`, profile C1; wired in a later PR).
+Ported from the glm-8k1k-c1 / glm-8k1k-c1-mtp campaigns (glm5-trn2 00974375) with only the served variants.
+
+**Design.** Every expert's (and the shared expert's) 2048-wide intermediate is cut into 64 slices of 32 features;
+rank r holds slice r of every expert (5.29 GB of slice tables per rank), the dense layers 0-2 six 32-feature slices.
+A rank computes the fp32 partial of the FFN output over its slices for all rows; the cross-rank sum (fixed order,
+fp32) gives the output: no token dispatch, and a rank reads one slice per selected expert. A slice is one HBM row of
+128 x 3264 bytes (417 KB: gate|up, down, scales), loaded by ONE runtime-offset DMA per item; 26 TensorE instructions
+per item (two k-blocks per gate|up stationary, the down quadrants block-diagonal).
+
+| kernel | rows | serves |
+|---|---|---|
+| `moe_route_slice64_tkg` | 1 | the C1 decode step, the MTP drafts: router fused in, latency-ordered |
+| `moe_route_slice64_rows_tkg` | 2..8, even | the MTP verify: each row bitwise the 1-row kernel's |
+| `moe_slice64_tkg` | <= 16 | dense layers; routed MoE at R > 1 without MTP behind the torch router (`route` + `pair_items`) |
+
+**Measured (Trn2, campaign jobs).**
+- glm-8k1k-c1 j3 -> j4 (one LNC2 core): one contiguous output run per partition instead of a [H, R] scatter in
+  4R-byte runs: region 74.6 -> 39.6 us (a trivial region costs 15.5 us).
+- j5-j7 (64 ranks, C1 step, ctx ~8700): 15.16 ms with the torch router -> 14.89 ms with the router fused in.
+  Device self-test `l64_moe` 1.2e-7 of the CPU reference (j9).
+- j46 / j50 (64 ranks, chained C1 step): the latency instruction order -0.32 ms (ids extraction, the static shared /
+  pad item under the router logits, the 4 routed items as one batch) and -0.19 ms more (stationary-gate logits, ids
+  before the routing weights); outputs bitwise the plain item loop's on all ranks.
+- glm-8k1k-c1-mtp j18 (rank 0, isolated regions): MoE R 1 fused 57 us; R 4 through the torch router + 34-item packed
+  kernel 129 us -> 80 us with the rows kernel (~-2.0 ms per verify over 42 layers); 4 / 4 rows bitwise the 1-row
+  kernel on device, deterministic. perf-sim: after routing the rows kernel is DMA-bound (16 routed 417 KB rows per
+  program at ~270 GB/s: 57.5 us vs 35.6 us for the 1-row kernel).
+
+**Dropped.** The generic Is 128 / 256 slice kernel (k 8 / 16 layouts: never served); the plain-order and 22 other
+latency orderings of the 1-row kernel (all bitwise equal, slower); routed batches of 4 / 16 in the rows kernel (8
+served). Running each verify row through the 1-row kernel made verify-path ids equal to the 1-row step's but cost
++2.04 ms per iteration (glm-8k1k-c1-mtp j10). Not built: deduplicating the rows' shared experts (an item's program
+is fixed by the row's own k parity; skipping a load needs a data-dependent trip count; TensorE and the item DMAs are
+both near-saturated after routing).
+
+**Tests** (`neuron/tests/test_moe_slice.py`, `test_moe_slice_lat.py`, `test_moe_route_rows.py`; NKI simulator and
+BIRSim): the packed row against the weights, the kernel against an fp32 reference, the fused kernel bitwise
+`moe_slice64_tkg` on exact routings (simulator and BIRSim), the rows kernel bitwise the 1-row kernel per row.

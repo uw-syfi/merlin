@@ -1,0 +1,17 @@
+{
+ "suite": "agentx",
+ "profile": "AGENTX_UC_C32",
+ "allowed_chips": [
+  8,
+  16
+ ],
+ "measurement": {
+  "concurrency": 32,
+  "num_dataset_entries": 48,
+  "benchmark_grace_period_s": 30,
+  "headline": "agentx_uc_c32_tput_per_chip",
+  "headline_source": "tput_per_chip",
+  "headline_unit": "tok/s/chip",
+  "note": "scenario agentx at its defaults (warm-up 10 requests per lane, warm-up grace 1800 s, idle caps 300 s / 10 s, server token counts); no --unsafe-override; the run must come back submission_valid with zero request errors and zero context overflows, else the headline is 0. 900 s (operator rule: a sample stays at 15-20 min of harness time). 48 entries: the first 48 traces by id, i.e. the 32 initial lanes of a full run plus 16 for recycling (operator: >= 48 so lanes can recycle). Grace 30 s (the harness default): at C = 32 the window's last seconds always hold completed requests, and a longer grace adds the slowest in-flight request's drain to the throughput denominator. tput_per_chip divides total_token_throughput by the audited chip count (8 or 16)."
+ }
+}

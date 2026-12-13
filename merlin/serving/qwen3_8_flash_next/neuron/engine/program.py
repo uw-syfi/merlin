@@ -19,13 +19,16 @@ the MTP draft layer over target hidden rows (mtp_decode first selects its hidden
 
 Collectives are in-graph torch.distributed._functional_collectives (traced into the NEFF) over two groups: the TP
 group (contiguous `tp` ranks; attention / GDN / embed / lm_head) and the world (MoE experts, PLE table rows):
-  dp_mode "replicate" (or dp == 1): MoE / PLE partials all-reduce over the world (tokens identical everywhere).
+  dp_mode "replicate" (or dp == 1): MoE / PLE partials all-reduce over the world (tokens identical everywhere),
+    except a sequence-parallel prefill of one TP group (`seq_parallel`; world == tp): the MoE all-gathers the
+    ranks' row slices over the world (the chunk in row order) and reduce-scatters its partials back to the slices.
   dp_mode "split" (attention-DP): each TP group has its own tokens. MoE: all-gather the tokens over the world
     ("sliced": every TP rank contributes its 1/tp row slice, needs N % tp == 0; else "dup": the whole group batch,
     tp-fold duplicated), local experts on all gathered rows, reduce-scatter over the world back to the own slice
     (+ all-gather over the TP group when sliced); in prefill-like phases the rows of idle groups (step input
-    `moe_live` = 0.0, `moe_live_rows`) get no routed-expert work. PLE: the n-gram ids (int32) are all-gathered the
-    same way, the local table rows gathered, and the partial embeddings reduce-scattered. The step's next ids are
+    `moe_live` = 0.0, `moe_live_rows`) get no routed-expert work. PLE (ple_table "device"): the n-gram ids (int32)
+    are all-gathered the same way, the local table rows gathered, and the partial embeddings reduce-scattered; with
+    ple_table "host" the step input `ple_emb` already holds the group's rows (no PLE collective). The step's next ids are
     all-gathered over the world at the end so every rank (and the SPMD scheduler) sees every group's tokens.
 
 Regions with the same canonical signature (stage kinds + names with layer ids renamed) share one compiled function
@@ -35,19 +38,22 @@ Regions with the same canonical signature (stage kinds + names with layer ids re
 from __future__ import annotations
 
 import re
+import time
 import types
+from collections import deque
 from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
 
-from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as ple_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+from merlin.serving.qwen3_8_flash_next.neuron.ops import sampling as samp_ops
 
 
 @dataclass
@@ -89,9 +95,11 @@ def set_group(group):
     set_groups(group, group)
 
 
-def set_groups(tp_group, world_group):
+def set_groups(tp_group, world_group, kv_group=None):
     _GROUPS["tp"] = tp_group
     _GROUPS["world"] = world_group
+    if kv_group is not None:  # sharded QSA cache: the kv_shards contiguous ranks of one KV head
+        _GROUPS["kv"] = kv_group
 
 
 def _all_reduce(x, scope="tp"):
@@ -119,6 +127,18 @@ def _reduce_scatter(x, scope="world"):
     return fc.reduce_scatter_tensor(x, "sum", 0, _GROUPS[scope])
 
 
+def _ag_kv(x):
+    return _all_gather(x, "kv")
+
+
+def _rs_kv(x):
+    return _reduce_scatter(x, "kv")
+
+
+def _ag_tp(x):
+    return _all_gather(x, "tp")
+
+
 @dataclass(frozen=True)
 class Layout:
     world: int
@@ -135,6 +155,20 @@ class Layout:
 
 def layout_of(ecfg) -> Layout:
     return Layout(ecfg.world, ecfg.tp, ecfg.dp_mode == "split" and ecfg.world > ecfg.tp)
+
+
+def seq_parallel(ecfg, phase: str) -> bool:
+    """tp_collective "reduce_scatter_all_gather" token-shards the HC streams over the TP group (sequence parallel) in
+    this phase. Split DP: every phase. One TP group (world == tp > 1, e.g. AGENTX_2CHIP's TP8 x DP1): the target
+    prefill only, without MTP. Without it every rank runs the replicated HC mixes / combines on all T chunk rows (HC
+    is ~2.3 us per row per mix on device at prefill, 96 mixes per step; ops/hyperconnection.md); with it each rank
+    runs T / tp rows and the step trades its 2 all-reduces per layer for all-gather + reduce-scatter pairs of the
+    same bytes. Decode keeps the all-reduce: a step has <= 16 rows, too few for the 2 extra collectives per layer."""
+    if getattr(ecfg, "tp_collective", "all_reduce") != "reduce_scatter_all_gather":
+        return False
+    if layout_of(ecfg).split:
+        return True
+    return phase == "prefill" and ecfg.world == ecfg.tp > 1 and not getattr(ecfg, "mtp_k", 0)
 
 
 def world_gather_rows(x, lay: Layout, tp_rank):
@@ -155,6 +189,30 @@ def moe_live_rows(lay: Layout, busy: list[bool], T: int) -> torch.Tensor:
         return torch.full((T,), 1.0 if busy[0] else 0.0, dtype=torch.float32)
     rep = T if lay.sliced(T) else lay.tp * T
     return torch.tensor([1.0 if b else 0.0 for b in busy], dtype=torch.float32).repeat_interleave(rep)
+
+
+# Per-group row counts N whose duplicated world gather ("dup": N % tp != 0) runs a deduplicated world block: measured
+# at profile X decode B = 4 (128 gathered rows -> 16 unique rows, where routed_auto picks `active` over `einsum_all`).
+DEDUP_ROWS = (4,)
+
+
+def dedup_rows(lay: Layout, n: int) -> bool:
+    """A world block over n rows per group runs on each group's unique rows (static on shapes): split DP, n in
+    DEDUP_ROWS and not sliced, so `world_gather_rows` returned every rank's copy, [world * n] in world rank order."""
+    return lay.split and n in DEDUP_ROWS and not lay.sliced(n)
+
+
+def unique_rows(rows, n: int, lay: Layout):
+    """[world * n, H] gathered copies -> [dp * n, H], the TP-rank-0 copy of each group. TP groups are contiguous
+    ranks, so rows.view(dp, tp, n, H)[g, t] is TP rank t of group g; a group's tp copies are bitwise equal (its
+    replicated streams)."""
+    return rows.view(lay.dp, lay.tp, n, -1)[:, 0].reshape(lay.dp * n, -1)
+
+
+def expand_rows(y, n: int, lay: Layout):
+    """[dp * n, H] partial of the unique rows -> [world * n, H] in the gathered layout: every copy slot of group g
+    carries the group's partial, so `world_scatter_rows` returns each rank its group's full sum, as without dedup."""
+    return y.view(lay.dp, 1, n, -1).expand(lay.dp, lay.tp, n, y.shape[-1]).reshape(lay.world * n, -1)
 
 
 def world_scatter_rows(y, n: int, lay: Layout):
@@ -218,13 +276,21 @@ class _Builder:
         self.imp = ecfg.impls
         self.st: list[Stage] = []
         self.mix_fn = hc_ops.IMPLS["hc_mix"][self.imp["hc_mix"]]
+        # hc_mix "nki_fused": every HC combine is fused into the HC mix that consumes its streams (hc_nki
+        # combine+mix kernel): attn combine + mlp mix inside a layer, and a layer's mlp combine + the next layer's
+        # attn mix when no PLE block sits between them. `pending` holds a deferred mlp combine
+        # (streams, block out, inj, out name, layer, part, seg) until its consumer is known.
+        self.fuse = self.imp["hc_mix"] == "nki_fused"
+        self.pending = None
         # "prefill"-like phases have one chunk per group; "decode"-like have rows = B*L
         self.pre = phase in ("prefill", "mtp_prefill")
-        # tp_collective "reduce_scatter_all_gather" (sequence parallel, split DP only): the HC streams are token-
-        # sharded over the TP group between mixers (each rank holds rows [t*N/tp, (t+1)*N/tp)); the mixer input is
-        # all-gathered, its partial output reduce-scattered. Applies when N % tp == 0, else all-reduce (N = rows).
-        self.rsag = self.lay.split and getattr(ecfg, "tp_collective", "all_reduce") == "reduce_scatter_all_gather"
+        # Sequence parallel (`seq_parallel`): the HC streams are token-sharded over the TP group between mixers (each
+        # rank holds rows [t*N/tp, (t+1)*N/tp)); the mixer input is all-gathered, its partial output reduce-scattered.
+        # Applies when N % tp == 0, else all-reduce (N = rows).
+        self.rsag = seq_parallel(ecfg, phase)
         self.spr = ["positions", "tp_rank"] if self.rsag else []
+        self.sharded = getattr(ecfg, "kv_shards", 1) > 1  # QSA cache stored once per TP group (qsa_sharded)
+        self.sample_k = getattr(ecfg, "sample_k", 0)      # exact on-device sampling in the target head
 
     # ---- sequence-parallel helpers (identity / all-reduce when SP is off for this shape)
     def sp(self, env) -> bool:
@@ -245,34 +311,50 @@ class _Builder:
         self.st.append(Stage(name, kind, fn, tuple(reads), tuple(writes), layer, part, seg))
 
     # ---- MoE-style world collectives (replicate: all-reduce; split: gather / scatter)
-    def world_block(self, name, x_name, out_name, compute, kind, reads, layer, part, seg=0, x_slice=False):
+    def world_block(self, name, x_name, out_name, compute, kind, reads, layer, part, seg=0, x_slice=False,
+                    dedup=False):
         """compute(env, rows) -> partial [M, H]; result (summed over the world) -> env[out_name] [N, H].
         x_slice: x is already this rank's token slice (sequence parallel) -> plain world all-gather / reduce-scatter
-        and the result stays a slice."""
+        and the result stays a slice. dedup: when the gather duplicated the rows (N in DEDUP_ROWS, see
+        `dedup_rows`), compute runs on each group's unique rows and its partial is expanded back."""
         lay = self.lay
-        if not lay.split:
+        if not lay.split and not (x_slice and self.rsag):
             self.add(f"{name}", kind, lambda env: env.__setitem__(f"{name}.part", compute(env, env[x_name])),
                      [x_name] + reads, [f"{name}.part"], layer, part, seg)
             self.add(f"{name}.ar", "all_reduce",
                      lambda env: env.__setitem__(out_name, _all_reduce(env[f"{name}.part"], "world")),
                      [f"{name}.part"], [out_name], layer, part, seg)
             return
+        # split DP, or one TP group (world == tp) with a sequence-parallel x: the world gather of the slices is the
+        # chunk in row order, the reduce-scatter returns each rank its own slice of the summed partials
         def gather(env):
             if x_slice and self.sp(env):
                 env[f"{name}.rows"] = _all_gather(env[x_name], "world")
-            else:
+            elif lay.split:
                 env[f"{name}.rows"] = world_gather_rows(env[x_name], lay, env["tp_rank"])
+            else:
+                env[f"{name}.rows"] = env[x_name]
 
         self.add(f"{name}.ag", "all_gather", gather, [x_name, "tp_rank"] + self.spr, [f"{name}.rows"], layer, part,
                  seg)
-        self.add(f"{name}", kind, lambda env: env.__setitem__(f"{name}.part", compute(env, env[f"{name}.rows"])),
-                 [f"{name}.rows"] + reads, [f"{name}.part"], layer, part, seg)
+        def run(env):
+            rows = env[f"{name}.rows"]
+            n = env[x_name].shape[0] if dedup else 0  # x_name is a declared read only with dedup
+            if dedup and not (x_slice and self.sp(env)) and dedup_rows(lay, n):
+                env[f"{name}.part"] = expand_rows(compute(env, unique_rows(rows, n, lay)), n, lay)
+            else:
+                env[f"{name}.part"] = compute(env, rows)
+
+        self.add(f"{name}", kind, run, [f"{name}.rows"] + reads + ([x_name] + self.spr if dedup else []),
+                 [f"{name}.part"], layer, part, seg)
 
         def scatter(env):
             if x_slice and self.sp(env):
                 env[out_name] = _reduce_scatter(env[f"{name}.part"], "world")
-            else:
+            elif lay.split:
                 env[out_name] = world_scatter_rows(env[f"{name}.part"], env[x_name].shape[0], lay)
+            else:
+                env[out_name] = _all_reduce(env[f"{name}.part"], "world")
 
         self.add(f"{name}.rs", "reduce_scatter", scatter, [f"{name}.part", x_name] + self.spr, [out_name], layer,
                  part, seg)
@@ -298,11 +380,9 @@ class _Builder:
                      lambda env: env.__setitem__(out_name, self.tp_reduce(env, env[f"{out_name}.part"])),
                      [f"{out_name}.part"] + self.spr, [out_name], layer, part)
 
-    # ---- PLE block
-    def ple(self, i, L, prev):
-        cfg, phase, lay = self.cfg, self.phase, self.lay
-        H, HC, eps = cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps
-        Lt = self.L
+    def _ple_device_gather(self, i, L) -> str:
+        """BF16 table rows split over the world: n-gram ids in-graph, local row gather, world collective."""
+        cfg = self.cfg
 
         def ple_ids(env, L=L):
             w = env[f"w.{L}.ple"]
@@ -324,8 +404,20 @@ class _Builder:
 
         self.world_block(f"{L}.ple_gather", f"{L}.ple_ids", f"{L}.ple_emb", gather, "ple_gather",
                          [f"w.{L}.ple"], i, "ple")
+        return f"{L}.ple_emb"
 
-        def ple_post(env, L=L, src=prev):
+    # ---- PLE block
+    def ple(self, i, L, prev):
+        cfg = self.cfg
+        HC, eps = cfg.hc_count, cfg.rms_norm_eps
+        Lt = self.L
+        if self.ecfg.ple_table == "host":
+            # the host gathered the step's n-gram rows (engine/ple_host.py): input ple_emb [N, 2560] BF16
+            emb_name = "ple_emb"
+        else:
+            emb_name = self._ple_device_gather(i, L)
+
+        def ple_post(env, L=L, src=prev, emb_name=emb_name):
             w = env[f"w.{L}.ple"]
             pool = env[f"ple_conv.{L}"]
             streams = self.tp_full(env, env[src])  # the dilated conv runs along the full chunk
@@ -337,7 +429,7 @@ class _Builder:
                 sl = env["slots"]
                 s3 = streams.view(-1, Lt, C)
             state = pool[sl]  # [B, Ls, C]
-            emb = env[f"{L}.ple_emb"].to(streams.dtype).view(*s3.shape[:2], -1)
+            emb = env[emb_name].to(streams.dtype).view(*s3.shape[:2], -1)
             key, value = ple_ops.ple_project_torch(emb, w["key"], w["value"])
             gated, conv_in = ple_ops.ple_gate_torch(key, value, s3, w["norm_key"], w["norm_query"],
                                                     w["norm_conv"], eps, HC)
@@ -357,10 +449,22 @@ class _Builder:
                 pool[env["out_slots"].reshape(-1)] = states.reshape(-1, Ls, C).to(pool.dtype)
             env[f"{L}.s_ple"] = self.my_slice(env, ple_ops.ple_residual_torch(s3, gated, conv).view_as(streams))
 
-        reads = [prev, f"{L}.ple_emb", f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
+        reads = [prev, emb_name, f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
         reads += ["slot", "n_valid"] if self.pre else ["slots", "out_slots"]
         self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [f"{L}.s_ple"], i, "ple")
         return f"{L}.s_ple"
+
+    # ---- deferred HC combine (hc_mix "nki_fused")
+    def flush(self):
+        """Emit the pending mlp combine as a plain torch stage (its consumer is not an HC mix)."""
+        if self.pending is None:
+            return
+        src, yb, inj, out, layer, part, seg = self.pending
+        self.pending = None
+        HC = self.cfg.hc_count
+        self.add(f"{out}.combine", "hc_combine",
+                 lambda env: env.__setitem__(out, hc_ops.hc_combine_torch(env[src], env[yb], env[inj], HC)),
+                 [src, yb, inj], [out], layer, part, seg)
 
     # ---- one decoder layer (GDN or QSA mixer + MoE), with HC mixes / combines
     def layer(self, i, lw, prev):
@@ -369,15 +473,28 @@ class _Builder:
         L = f"L{i}"
         mix_fn, Lt = self.mix_fn, self.L
         if "ple" in lw:
+            self.flush()
             prev = self.ple(i, L, prev)
 
         axn = f"{L}.axs" if self.rsag else f"{L}.ax"
 
-        def attn_mix(env, L=L, src=prev):
-            x, inj = hc_ops.call_mix(mix_fn, env[src], env[f"w.{L}.attn_hc"], eps, HC)
-            env[axn], env[f"{L}.ainj"] = x, inj
+        if self.pending is not None:  # previous layer's mlp combine + this attn mix in one kernel
+            psrc, pyb, pinj, pout, _, _, _ = self.pending
+            self.pending = None
+            assert pout == prev, (pout, prev)
 
-        self.add(f"{L}.attn_mix", "hc_mix", attn_mix, [prev, f"w.{L}.attn_hc"], [axn, f"{L}.ainj"], i, "attn")
+            def attn_cmix(env, L=L):
+                env[pout], env[axn], env[f"{L}.ainj"] = hc_ops.hc_combine_mix_nki(
+                    env[psrc], env[pyb], env[pinj], env[f"w.{L}.attn_hc"], eps, HC)
+
+            self.add(f"{L}.attn_mix", "hc_combine_mix", attn_cmix, [psrc, pyb, pinj, f"w.{L}.attn_hc"],
+                     [pout, axn, f"{L}.ainj"], i, "attn")
+        else:
+            def attn_mix(env, L=L, src=prev):
+                x, inj = hc_ops.call_mix(mix_fn, env[src], env[f"w.{L}.attn_hc"], eps, HC)
+                env[axn], env[f"{L}.ainj"] = x, inj
+
+            self.add(f"{L}.attn_mix", "hc_mix", attn_mix, [prev, f"w.{L}.attn_hc"], [axn, f"{L}.ainj"], i, "attn")
         if self.rsag:
             self.add(f"{L}.attn.ag", "all_gather",
                      lambda env, L=L: env.__setitem__(f"{L}.ax", self.tp_full(env, env[f"{L}.axs"])),
@@ -401,11 +518,50 @@ class _Builder:
                     env[f"{L}.ay_part"] = y.reshape(-1, y.shape[-1])
                 reads = [f"{L}.ax", f"w.{L}.gdn", f"gdn_conv.{L}", f"gdn_ssm.{L}", "slots", "out_slots"]
             self.add(f"{L}.gdn", f"gdn_{qa}", gdn, reads, [f"{L}.ay_part"], i, "attn")
+        elif self.sharded:  # QSA cache stored once per TP group (ops/qsa_sharded.py)
+            fw = [f"{L}.q", f"{L}.gate", f"{L}.groups", f"{L}.valid"]
+            bt = "block_table" if self.pre else "block_tables"
+            sel, sc = imp["qsa_select"], imp["qsa_scores"]
+            if self.pre:
+                def front(env, L=L):
+                    out = qsa_sh.prefill_front(
+                        env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
+                        env["seq_end"], env["block_table"], env["kv_shard"], ag=_ag_kv, select_impl=sel,
+                        scores_impl=sc, tp_rank=env["tp_rank"], ag_tp=_ag_tp)
+                    for n, t in zip(fw, out):
+                        env[n] = t
+
+                def back(env, L=L):
+                    env[f"{L}.ay_part"] = qsa_sh.prefill_back(
+                        env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
+                        env[f"qsa_cache.{L}"], env["positions"], env["block_table"], env["kv_shard"],
+                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_prefill_attn"])
+                fr = [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", "seq_end", bt, "kv_shard",
+                      "tp_rank"]
+            else:
+                def front(env, L=L):
+                    out = qsa_sh.decode_front(
+                        env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
+                        env["block_tables"], env["kv_shard"], ag=_ag_kv, gid_tab=env["qsa_gid"],
+                        select_impl=imp["qsa_decode_select"], scores_impl=imp["qsa_decode_scores"])
+                    for n, t in zip(fw, out):
+                        env[n] = t
+
+                def back(env, L=L):
+                    env[f"{L}.ay_part"] = qsa_sh.decode_back(
+                        env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
+                        env[f"qsa_cache.{L}"], env["positions"], env["block_tables"], env["kv_shard"],
+                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"])
+                fr = [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard", "qsa_gid"]
+            br = fw + [f"qsa_cache.{L}", "positions", bt, "kv_shard", f"w.{L}.qsa"]
+            self.add(f"{L}.qsa_front", f"qsa_{qa}_front", front, fr, fw, i, "attn", 0)
+            seg = 1
+            self.add(f"{L}.qsa_back", f"qsa_{qa}_back", back, br, [f"{L}.ay_part"], i, "attn", seg)
         else:
             qnames = [f"{L}.q", f"{L}.gate", f"{L}.kn", f"{L}.vn", f"{L}.groups", f"{L}.valid"]
             if self.pre:
                 def front(env, L=L):
-                    q, gate, k, v, groups, valid = qsa_ops.qsa_prefill_front(
+                    q, gate, k, v, groups, valid = qsa_ops.prefill_front_fn(imp, env, L)(
                         env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"],
                         env["positions"], env["seq_end"], env["block_table"], select_impl=imp["qsa_select"],
                         scores_impl=imp["qsa_scores"])
@@ -415,9 +571,9 @@ class _Builder:
                 def back(env, L=L):
                     bt = env["block_table"]
                     attn = imp["qsa_prefill_attn"]
-                    if attn == "auto":
+                    if attn in ("auto", "nki_masked"):  # nki_masked: auto where prefill_back_fn keeps the default
                         attn = qsa_ops.prefill_attn_auto(bt.shape[-1] * qsa_ops.BLOCK_SIZE)
-                    env[f"{L}.ay_part"] = qsa_ops.qsa_prefill_back(
+                    env[f"{L}.ay_part"] = qsa_ops.prefill_back_fn(imp, env, L)(
                         env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.kn"], env[f"{L}.vn"], env[f"{L}.groups"],
                         env[f"{L}.valid"], env[f"qsa_cache.{L}"], env["positions"], bt, env[f"w.{L}.qsa"]["o_proj"],
                         attn_impl=attn)
@@ -448,17 +604,25 @@ class _Builder:
         self.add(f"{L}.attn.ar", "all_reduce",
                  lambda env, L=L: env.__setitem__(f"{L}.ay", self.tp_reduce(env, env[f"{L}.ay_part"])),
                  [f"{L}.ay_part"] + self.spr, [f"{L}.ay"], i, "attn", seg)
-        self.add(f"{L}.attn_combine", "hc_combine",
-                 lambda env, L=L, src=prev: env.__setitem__(
-                     f"{L}.s_attn", hc_ops.hc_combine_torch(env[src], env[f"{L}.ay"], env[f"{L}.ainj"], HC)),
-                 [prev, f"{L}.ay", f"{L}.ainj"], [f"{L}.s_attn"], i, "attn", seg)
+        if self.fuse:  # attn combine + mlp mix in one kernel
+            def mlp_cmix(env, L=L, src=prev):
+                env[f"{L}.s_attn"], env[f"{L}.mx"], env[f"{L}.minj"] = hc_ops.hc_combine_mix_nki(
+                    env[src], env[f"{L}.ay"], env[f"{L}.ainj"], env[f"w.{L}.mlp_hc"], eps, HC)
 
-        def mlp_mix(env, L=L):
-            x, inj = hc_ops.call_mix(mix_fn, env[f"{L}.s_attn"], env[f"w.{L}.mlp_hc"], eps, HC)
-            env[f"{L}.mx"], env[f"{L}.minj"] = x, inj
+            self.add(f"{L}.mlp_mix", "hc_combine_mix", mlp_cmix, [prev, f"{L}.ay", f"{L}.ainj", f"w.{L}.mlp_hc"],
+                     [f"{L}.s_attn", f"{L}.mx", f"{L}.minj"], i, "mlp", seg)
+        else:
+            self.add(f"{L}.attn_combine", "hc_combine",
+                     lambda env, L=L, src=prev: env.__setitem__(
+                         f"{L}.s_attn", hc_ops.hc_combine_torch(env[src], env[f"{L}.ay"], env[f"{L}.ainj"], HC)),
+                     [prev, f"{L}.ay", f"{L}.ainj"], [f"{L}.s_attn"], i, "attn", seg)
 
-        self.add(f"{L}.mlp_mix", "hc_mix", mlp_mix, [f"{L}.s_attn", f"w.{L}.mlp_hc"], [f"{L}.mx", f"{L}.minj"], i,
-                 "mlp", seg)
+            def mlp_mix(env, L=L):
+                x, inj = hc_ops.call_mix(mix_fn, env[f"{L}.s_attn"], env[f"w.{L}.mlp_hc"], eps, HC)
+                env[f"{L}.mx"], env[f"{L}.minj"] = x, inj
+
+            self.add(f"{L}.mlp_mix", "hc_mix", mlp_mix, [f"{L}.s_attn", f"w.{L}.mlp_hc"], [f"{L}.mx", f"{L}.minj"],
+                     i, "mlp", seg)
 
         if self.lay.split and getattr(ecfg, "moe_dispatch", "all_gather") == "all_to_all":
             self.moe_a2a(L, i, seg)
@@ -475,7 +639,10 @@ class _Builder:
                 reads = [f"w.{L}.moe"]
 
             self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", reads, i, "mlp", seg,
-                             x_slice=self.rsag)
+                             x_slice=self.rsag, dedup=not self.pre)
+        if self.fuse:  # deferred: fused into the next layer's attn mix, else flushed as a torch stage
+            self.pending = (f"{L}.s_attn", f"{L}.my", f"{L}.minj", f"{L}.out", i, "mlp", seg)
+            return f"{L}.out"
         self.add(f"{L}.mlp_combine", "hc_combine",
                  lambda env, L=L: env.__setitem__(
                      f"{L}.out", hc_ops.hc_combine_torch(env[f"{L}.s_attn"], env[f"{L}.my"], env[f"{L}.minj"], HC)),
@@ -523,7 +690,8 @@ class _Builder:
         def experts(env, L=L):
             w, rr = env[w_name], env[f"{L}.moe.rr"]
             k = rr.shape[-1] // 2
-            env[f"{L}.moe.y"] = routed(env[f"{L}.moe.recv"], rr[:, :k], rr[:, k:].long(), w["w_gu"], w["w_down"],
+            w_gu, w_down = moe_ops.expert_weights(w, env[x_name].dtype)
+            env[f"{L}.moe.y"] = routed(env[f"{L}.moe.recv"], rr[:, :k], rr[:, k:].long(), w_gu, w_down,
                                        w["expert_start"]).to(env[x_name].dtype)
 
         self.add(f"{L}.moe", "moe_routed", experts, [f"{L}.moe.recv", f"{L}.moe.rr", w_name, x_name],
@@ -550,6 +718,7 @@ class _Builder:
 
     # ---- final mixer + lm_head (vocab parallel) + greedy argmax (+ world gather of the ids under split DP)
     def head(self, src, hc_w, layer="final", out="next_ids", last_row=True):
+        self.flush()
         cfg, imp = self.cfg, self.imp
         HC, eps = cfg.hc_count, cfg.rms_norm_eps
         mix_fn = self.mix_fn
@@ -566,28 +735,50 @@ class _Builder:
                  [src, hc_w] + (["last_row"] if self.pre and last_row else []) + self.spr, [f"{pre}sample"], layer,
                  "final")
         lm_fn = head_ops.IMPLS["lm_head_argmax"][imp["lm_head_argmax"]]
+        sample_k = self.sample_k if out == "next_ids" else 0  # MTP draft heads stay greedy
+        argmax_fn = head_ops.IMPLS["argmax_local"][imp["lm_head_argmax"]]
+        cand = [f"{pre}top_v", f"{pre}top_i"] if sample_k else []
 
         def lm_head(env):
             w = env["w.head"]
-            env[f"{pre}max_v"], env[f"{pre}max_i"] = lm_fn(env[f"{pre}sample"], w["lm_head"], w["vocab_start"])
+            if not sample_k:
+                env[f"{pre}max_v"], env[f"{pre}max_i"] = lm_fn(env[f"{pre}sample"], w["lm_head"], w["vocab_start"])
+                return
+            logits = F.linear(env[f"{pre}sample"], w["lm_head"])  # bf16, exactly what lm_head_argmax compares
+            env[f"{pre}max_v"], env[f"{pre}max_i"] = argmax_fn(logits, w["vocab_start"])
+            env[f"{pre}top_v"], env[f"{pre}top_i"] = samp_ops.local_topk(logits, sample_k, w["vocab_start"])
 
         self.add(f"{pre}lm_head", "lm_head_argmax", lm_head, [f"{pre}sample", "w.head"],
-                 [f"{pre}max_v", f"{pre}max_i"], layer, "final")
+                 [f"{pre}max_v", f"{pre}max_i"] + cand, layer, "final")
 
         def gather(env):
             env[f"{pre}all_v"] = _all_gather(env[f"{pre}max_v"].reshape(1, -1))
             env[f"{pre}all_i"] = _all_gather(env[f"{pre}max_i"].reshape(1, -1))
+            if sample_k:
+                tv, ti = env[f"{pre}top_v"], env[f"{pre}top_i"]
+                env[f"{pre}all_tv"] = _all_gather(tv.reshape(1, *tv.shape))
+                env[f"{pre}all_ti"] = _all_gather(ti.reshape(1, *ti.shape))
 
         # The gather + combine run in their own region (seg 1) under split DP: inside the head region, with four TP
         # groups gathering concurrently, the combine intermittently read a stale (value, index) pair and picked the
         # runner-up token (identical hidden states, different ids across runs; logs/engine/full_test_dbg*.log).
         hs = 1 if self.lay.split else 0
-        self.add(f"{pre}lm_head.ag", "all_gather", gather, [f"{pre}max_v", f"{pre}max_i"],
-                 [f"{pre}all_v", f"{pre}all_i"], layer, "final", hs)
+        acand = [f"{pre}all_tv", f"{pre}all_ti"] if sample_k else []
+        self.add(f"{pre}lm_head.ag", "all_gather", gather, [f"{pre}max_v", f"{pre}max_i"] + cand,
+                 [f"{pre}all_v", f"{pre}all_i"] + acand, layer, "final", hs)
         tgt = f"{out}.local" if self.lay.split else out
-        self.add(f"{pre}argmax_combine", "argmax_combine",
-                 lambda env: env.__setitem__(tgt, head_ops.argmax_combine(env[f"{pre}all_v"], env[f"{pre}all_i"])),
-                 [f"{pre}all_v", f"{pre}all_i"], [tgt], layer, "final", hs)
+
+        def combine(env):
+            ids = head_ops.argmax_combine(env[f"{pre}all_v"], env[f"{pre}all_i"])
+            if sample_k:
+                tv, ti = env[f"{pre}all_tv"], env[f"{pre}all_ti"]  # [tp, N, K]
+                n = tv.shape[1]
+                ids = samp_ops.sample_rows(tv.permute(1, 0, 2).reshape(n, -1), ti.permute(1, 0, 2).reshape(n, -1),
+                                           env["samp"], ids, sample_k)
+            env[tgt] = ids
+
+        self.add(f"{pre}argmax_combine", "argmax_combine", combine,
+                 [f"{pre}all_v", f"{pre}all_i"] + acand + (["samp"] if sample_k else []), [tgt], layer, "final", hs)
         if self.lay.split:
             # every rank learns every DP group's ids (rows of rank g*tp belong to group g)
             self.add(f"{pre}ids.ag", "all_gather",
@@ -603,7 +794,8 @@ def build_stages(ecfg, cfg, weights, phase: str, L: int = 1) -> list[Stage]:
     for i, lw in weights["layers"].items():
         prev = b.layer(i, lw, prev)
     b.head(prev, "w.final_hc")
-    if b.rsag and "mtp" in weights:  # the MTP input needs every row of the final streams
+    if b.rsag and b.lay.split and "mtp" in weights:  # the MTP input needs every row of the final streams (one TP
+        # group: sequence parallel only without MTP, `seq_parallel`)
         b.add("hidden.full", "all_gather", lambda env: env.__setitem__("hidden.full", b.tp_full(env, env[prev])),
               [prev] + b.spr, ["hidden.full"], "final", "final")
     return b.st
@@ -710,6 +902,77 @@ def group_regions(stages: list[Stage], granularity: str, final_outputs=("next_id
     return regions
 
 
+def release_schedule(regions: list[Region], final_outputs=("next_ids",)) -> list[tuple]:
+    """Per region k: the region outputs whose last reader is region k (final outputs excluded); run_region_list
+    drops them from the step's env once a wait covers region k."""
+    last: dict = {}
+    for k, r in enumerate(regions):
+        for n in r.inputs:
+            last[n] = k
+    produced = {n for r in regions for n in r.outputs}
+    out: list[list] = [[] for _ in regions]
+    for n, k in last.items():
+        if n in produced and n not in final_outputs:
+            out[k].append(n)
+    return [tuple(x) for x in out]
+
+
+def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, release=None, protect=(),
+                    hook=None, lag: int = 0) -> int:
+    """Launch `regions` in order, each on its inputs from `env`, adding its outputs to `env`. Every `sync_every`
+    regions: wait on the latest region output (NRT caps queued executions at 63 per core; a long prefill would
+    otherwise run far ahead), then, with `release` (release_schedule), drop from `env` every output whose last
+    reader is at or before the waited region. A core runs its executions in order, so those readers are done and
+    the dropped tensors' device memory is free again. Without it a step holds every region's outputs to its end:
+    under per-layer regions that is all 48 layers' activations (the HC streams alone are 40 MiB per layer at
+    T = 2048), which exhausted HBM in warm-up. Names in `protect` (caller inputs, weights, pools) are never
+    dropped. hook(k, region, ms): per-region callback with the region's host time. Returns the number of
+    collective regions.
+
+    lag 0: the wait is on the region just launched, so every wait empties the core's queue (in prefill ~2 ms of
+    idle device per wait: the read-back, the release, the next region's launch, the ranks' skew before its
+    collective). lag L > 0 (sync_every 1): after launching region k, wait on region k - L, so L executions stay
+    queued behind the wait; after the last launch the regions not yet waited on are waited on in order. Every
+    region with outputs is still waited on once and in order, and a tensor is still dropped only once its producer
+    and its last reader were waited on: dropping outputs whose own execution no wait reached (sync_every >= 2)
+    leaves their device memory held by the runtime after the step (~0.95 MB per chunk token, dry run j77). At most
+    L + 1 executions are queued per core."""
+    assert sync_every >= 1 and lag >= 0 and (lag == 0 or sync_every == 1), (sync_every, lag)
+    n_coll = 0
+    pending = deque()  # (index, outputs) of the regions with outputs that no wait has reached yet, in launch order
+    waitable = None  # (index, outputs) of the latest region with outputs at or before k - lag
+    waited = -1  # index of the region the latest wait was on (a sync with no newer region waits on nothing)
+    done = -1  # release[: done + 1] is applied
+
+    def settle(target):
+        nonlocal done, waited
+        wait(target[1])
+        waited = target[0]
+        if release is not None:
+            for j in range(done + 1, target[0] + 1):
+                for n in release[j]:
+                    if n not in protect:
+                        env.pop(n, None)
+            done = target[0]
+
+    for k, r in enumerate(regions):
+        t = time.perf_counter()
+        outs = r.fn(*[env[n] for n in r.inputs])
+        env.update(zip(r.outputs, outs))
+        n_coll += r.has_collective
+        if r.outputs:
+            pending.append((k, outs))
+        while pending and pending[0][0] <= k - lag:
+            waitable = pending.popleft()
+        if k % sync_every == sync_every - 1 and waitable is not None and waitable[0] > waited:
+            settle(waitable)
+        if hook is not None:
+            hook(k, r, (time.perf_counter() - t) * 1e3)
+    while pending:  # lag > 0: the last `lag` regions with outputs, in order (empty at lag 0)
+        settle(pending.popleft())
+    return n_coll
+
+
 def _contig(t):
     return t.contiguous() if isinstance(t, torch.Tensor) else t
 
@@ -732,7 +995,11 @@ def compile_region(region: Region, compile_fn=None, templates: dict | None = Non
     nm = "region_" + re.sub(r"\W", "_", region.name)
     code = region_fn.__code__.replace(co_name=nm, co_qualname=nm)
     f = types.FunctionType(code, region_fn.__globals__, nm, None, region_fn.__closure__)
-    region.fn = (compile_fn or rt.compile)(f)
+    if compile_fn is None:  # the device runtime (imported here so the stage builders import on a CPU-only host)
+        from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+
+        compile_fn = rt.compile
+    region.fn = compile_fn(f)
     region.template = region.name
     if templates is not None:
         templates[region.sig] = region

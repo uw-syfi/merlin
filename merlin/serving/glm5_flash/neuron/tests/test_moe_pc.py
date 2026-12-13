@@ -1,19 +1,19 @@
-"""CPU tests (no device) of i15-gpu plan 1: routed experts on per-output-channel FP8 weights (`moe_pc.reencode`) with
-per-token-row e4m3 activations in the prefill kernel (`moe_fp8_prefill_nki.moe_fp8_prefill_iprbq`, pc "wa"; the W-only
-arm `_iprbw`) and the per-channel decode kernel (`moe_fp8_nki.moe_fp8_rows_tkg_pc`), under the NKI CPU simulator:
+"""CPU tests (no device) of i15-gpu plan 1: routed experts on per-output-channel FP8 weights (`moe_pc.reencode`) in the
+prefill kernel (`moe_fp8_prefill_nki.moe_fp8_prefill_iprbw`, pc "w": BF16 rows) and the per-channel decode kernel
+(`moe_fp8_nki.moe_fp8_rows_tkg_pc`), under the NKI CPU simulator:
 
   reencode   c = the max block scale of each output column; the max block's bytes unchanged; |q'| <= 224; every
              element re-rounded once (RNE of the fp32 product); dequant error within half an e4m3 ulp of the column
   prefill    the kernel BIT FOR BIT equal to `moe_pc.emul_rows_sim` (the emulation in the simulator's fp32 order) at
              small shapes over M around the tile edges x routings, and at the production shapes (H 4096, I 2048) at
              E_L 9 / 10: slot tile counts 0..6 (odd / even nt: the pair's sentinel half), a hot expert (every row), a
-             random routing with a partial last tile; both modes; every unrouted row bitwise the partial (bf16 and
-             fp32 partials); and within 2e-4 of the fp64-order emulation `moe_pc.emul_routed`
+             random routing with a partial last tile; every unrouted row bitwise the partial (bf16 and fp32
+             partials); and within 2e-4 of the fp64-order emulation `moe_pc.emul_routed`
   decode     the pc decode kernel at M 8 / 32 / 64 (no item, one item, 9 experts, a hot expert over several items)
              bit for bit equal to a numpy emulation of its dataflow in the simulator's order
   rows       determinism (a repeat is bitwise) and row independence (a row's output is bitwise unchanged when other
-             rows' routing, and so the tile composition, changes; the row scales are row-local)
-  dispatch   a per-channel shard routes prefill to `fp8_prefill_iprbq` (fp32 and bf16 partials) and decode to the pc
+             rows' routing, and so the tile composition, changes)
+  dispatch   a per-channel shard routes prefill to `fp8_prefill_iprbw` (fp32 and bf16 partials) and decode to the pc
              kernel; `shard_ffn`-like dicts keep one FP8 copy and no block scales; the SBUF plan fits
 
     cd /tmp && python3 -m pytest -q -p no:cacheprovider /workspace/glmflash/neuron/tests/test_moe_pc.py
@@ -104,12 +104,9 @@ def test_chan_cols_layouts():
 
 
 def test_sbuf_plan_fits():
-    for pc in ("w", "wa"):
-        plan = K.sbuf_plan(4096, 2048, 10, True, "late", True, "pad", 16, True, pc)
-        assert sum(plan.values()) <= K.sbuf_budget("late"), (pc, sum(plan.values()))
-        assert "ring" not in plan and plan["panel"] == 16 * 1024
-    assert sum(K.sbuf_plan(4096, 2048, 10, True, "late", True, "pad", 16, True, "wa").values()) < \
-        sum(K.sbuf_plan(4096, 2048, 10, True, "late", True, "pad", 16, True).values())
+    plan = K.sbuf_plan(4096, 2048, 10, True, "late", True, "pad", 16, True, "w")
+    assert sum(plan.values()) <= K.sbuf_budget("late"), sum(plan.values())
+    assert "ring" not in plan and plan["panel"] == 16 * 1024
 
 
 # --------------------------------------------------------------------------------------------- prefill (simulator)
@@ -118,17 +115,15 @@ SMALL = [(M, kind) for M in (1, 127, 129, 300, 640) for kind in ("hot", "full", 
 
 
 @needs_nki
-@pytest.mark.parametrize("mode", ["wa", "w"])
 @pytest.mark.parametrize("M,kind", SMALL)
-def test_prefill_small_bitwise_emulation(M, kind, mode):
+def test_prefill_small_bitwise_emulation(M, kind):
     h, i, el = 1024, 512, 9
     w = pc_weights(h, i, el, seed=7)
     x, sh = inputs(M, h, seed=M)
     shb = sh.to(torch.bfloat16)
     aff = routing(M, kind, seed=M + 5, el=el)
-    name = "fp8_prefill_iprbq" if mode == "wa" else "fp8_prefill_iprbw"
-    out = run_kernel(name, x, aff, w, shb)
-    ref = moe_pc.emul_routed(x, aff, w, shb, mode, sim=True)
+    out = run_kernel("fp8_prefill_iprbw", x, aff, w, shb)
+    ref = moe_pc.emul_routed(x, aff, w, shb, sim=True)
     assert out.dtype == torch.bfloat16 and torch.equal(bits(out), bits(ref)), int((bits(out) != bits(ref)).sum())
     unrouted = (aff == 0).all(1)
     assert torch.equal(bits(out[unrouted]), bits(shb[unrouted]))
@@ -152,17 +147,13 @@ def test_prefill_production_shapes_bitwise(el, M, kind):
     x, sh = inputs(M, seed=82)
     aff = _counts_routing(M, el, 81 + el) if kind == "counts" else routing(M, kind, seed=83, el=el)
     for sht in (sh.to(torch.bfloat16), sh):  # the served bf16 partial, and an fp32 partial (in place)
-        out = run_kernel("fp8_prefill_iprbq", x, aff, w, sht)
-        ref = moe_pc.emul_routed(x, aff, w, sht, "wa", sim=True)
+        out = run_kernel("fp8_prefill_iprbw", x, aff, w, sht)
+        ref = moe_pc.emul_routed(x, aff, w, sht, sim=True)
         assert out.dtype == sht.dtype and torch.equal(bits(out), bits(ref)), int((bits(out) != bits(ref)).sum())
-        r64 = moe_pc.emul_routed(x, aff, w, sht, "wa")
+        r64 = moe_pc.emul_routed(x, aff, w, sht)
         routed = (aff != 0).any(1)
         rel = float((out.float() - r64.float())[routed].norm() / (r64.float() - sht.float())[routed].norm())
         assert rel <= 2e-4, rel
-    if el == 10 and kind == "counts":
-        out_w = run_kernel("fp8_prefill_iprbw", x, aff, w, sh.to(torch.bfloat16))
-        ref_w = moe_pc.emul_routed(x, aff, w, sh.to(torch.bfloat16), "w", sim=True)
-        assert torch.equal(bits(out_w), bits(ref_w))
 
 
 @needs_nki
@@ -172,15 +163,15 @@ def test_prefill_deterministic_and_row_independent():
     x, sh = inputs(M, h, seed=6)
     shb = sh.to(torch.bfloat16)
     aff = routing(M, "random", seed=7, el=el)
-    a = run_kernel("fp8_prefill_iprbq", x, aff, w, shb)
-    b = run_kernel("fp8_prefill_iprbq", x, aff, w, shb)
+    a = run_kernel("fp8_prefill_iprbw", x, aff, w, shb)
+    b = run_kernel("fp8_prefill_iprbw", x, aff, w, shb)
     assert torch.equal(bits(a), bits(b))
     aff2 = aff.clone()
     keep = torch.arange(M) < 350
     aff2[~keep] = routing(M, "full", seed=9, el=el)[~keep]  # other rows' routing (tile composition) changes
     x2 = x.clone()
     x2[~keep] = x2[~keep] * 7.0  # and their values (a shared scale would move)
-    c = run_kernel("fp8_prefill_iprbq", x2, aff2, w, shb)
+    c = run_kernel("fp8_prefill_iprbw", x2, aff2, w, shb)
     assert torch.equal(bits(c[keep]), bits(a[keep]))
 
 
@@ -201,7 +192,7 @@ def test_prefill_dispatch_on_pc_shard(monkeypatch):
     for sht in (sh, sh.to(torch.bfloat16)):
         out = moe.routed_fp8_prefill(x, aff, w, sht.clone())
         assert out.dtype == sht.dtype
-        ref = moe_pc.emul_routed(x, aff, w, sht, "w" if moe.PREFILL_PC_KERNEL == "fp8_prefill_iprbw" else "wa", sim=True)
+        ref = moe_pc.emul_routed(x, aff, w, sht, sim=True)
         assert torch.equal(bits(out), bits(ref))
     assert [n for n in seen if n.startswith("fp8_prefill")] == [moe.PREFILL_PC_KERNEL] * 2, seen
 
