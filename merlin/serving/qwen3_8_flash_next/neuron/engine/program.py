@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 
+from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
@@ -325,6 +326,9 @@ class _Builder:
         # round trip); at "op" granularity with the FP8 gathered routed path the block is cut into its pieces
         # (router / mapping / experts / combine / shared / epilogue: one region each, the attribution profile)
         self.moe_own = getattr(moe_ops.IMPLS["shared_expert"][self.imp["moe_shared"]], "own_rows", False)
+        # contiguous row groups of a world-gathered MoE block, each with its live rows first (fused decode MoE's
+        # padded-row fill, decode_pd.fill_padded): the DP groups (split DP), else the one group
+        self.moe_groups = self.lay.dp if self.lay.split else 1
         self.moe_split = (self.pre and ecfg.granularity_for(phase) == "op"
                           and (self.imp["moe_routed"] in ("fp8", "fp8_gathered")
                                or getattr(moe_ops.IMPLS["routed_experts"].get(self.imp["moe_routed"]), "wstat_variant",
@@ -561,6 +565,10 @@ class _Builder:
                     return fn(rows, tw, tid, w, None, w["expert_start"]).to(rows.dtype)
                 w_gu, w_down = moe_ops.expert_weights(w, rows.dtype)
                 return fn(rows, tw, tid, w_gu, w_down, w["expert_start"]).to(rows.dtype)
+        elif imp["moe_routed"] == decode_pd.FUSED_IMPL:  # PD_DECODE_8C's bench prefill: the dense XLA form of the
+            def compute(env, rows):                      # same operands (16 kernel launches in a region: NCC_INLA001)
+                return decode_pd.fused_moe_block(rows, env[w_name], env["moe_live"], self.moe_groups, imp["moe_shared"],
+                                                 routed="dense")
         else:
             def compute(env, rows):  # round 10: rows of idle DP groups (step input moe_live = 0.0) get no routed work
                 return moe_ops.moe_block(rows, env[w_name], imp["moe_router"], imp["moe_routed"], imp["moe_shared"],
@@ -922,6 +930,9 @@ class _Builder:
             # padded rows (step input moe_live = 0.0: idle groups, a chunk's pad tail, decode padding requests) get
             # no routed-expert work, so real rows' expert schedule and fp32 sums do not depend on them (plan 49)
             def moe(env, rows, L=L):
+                if imp["moe_routed"] == decode_pd.FUSED_IMPL:  # PD_DECODE_8C (engine/decode_pd.py)
+                    return decode_pd.fused_moe_block(rows, env[f"w.{L}.moe"], env["moe_live"], self.moe_groups,
+                                                     imp["moe_shared"])
                 return moe_ops.moe_block(rows, env[f"w.{L}.moe"], imp["moe_router"], imp["moe_routed"],
                                          imp["moe_shared"], live=env["moe_live"])
 

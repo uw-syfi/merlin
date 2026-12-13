@@ -342,6 +342,34 @@ class PDPrefillProfile(AgentXFP8Profile):
         return kw
 
 
+@dataclass(frozen=True)
+class PDDecodeProfile(AgentXFP8Profile):
+    """The 8-chip decode engine of the disaggregated layout (plan 56, PD_DECODE_8C): 32 ranks, attention TP4 x DP8
+    (one TP group per chip), MoE EP32 (16 experts per rank) over all 32 ranks with all-gather dispatch (AG of each TP
+    rank's slice of its group's rows over the world -> plan 50's fused decode MoE kernel -> reduce-scatter -> TP
+    all-gather; tp_collective "all_reduce": plan 41's measured 130 us per layer), kv_shards 2 (PD_PREFILL_4C's
+    head / shard mapping, so an imported request's KV needs no re-layout), MTP k = 2 on the sharded QSA path (the MTP
+    layer's QSA pool is the 13th sharded pool), sampled verify with one uniform per verify row (sample_k 20: plan 51's
+    top-20 head), and every discarded KV write to the SINK block (kv_sink).
+    B8 per chip (decode_buckets (8,): 24 verify rows per chip, T = 192 gathered MoE rows, MTP pass 2 T = 64; a B4
+    bucket's 12 rows do not fit the sharded attention kernel's softmax groups of 4 rows per program).
+    HBM per rank (24 GiB = 25.77 GB; plan 56's budget): weights ~8.0 GB (x8pc FP8 experts 3.78 at EP32, HC 1.39
+    replicated, GDN 1.04, embed + lm_head 0.64, QSA 0.42, router + shared + MTP + PLE 0.6), the KV pool 18,433 local
+    blocks x 479,232 B (13 layers x (k, v, a ring of 8 raw keys, 8 compressed keys) per 32-token block) = 8.83 GB
+    (1,179,584 tokens per chip: B8 x 131k; the task's max_context 262,144 is a context bucket, but B8 x 262k does
+    not fit: at most 4 requests per chip at full 262k depth, the scheduler's admission bounds it; baked into the
+    NEFFs, so a scratch misestimate shows as a number, not as a partial-OOM hang), 32 state slots (~0.94 GB at TP4:
+    3 candidate slots per running request), runtime and scratch ~2.4 GB; expected peak ~20.3 GB. Prefill
+    (prefill_buckets (512,), layer regions) only builds bench contexts."""
+    chips: int = 8
+    bench_concurrency: int = 0
+
+    def engine_kwargs(self) -> dict:
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_DECODE_IMPLS
+
+        return dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS), load_mtp=True, kv_sink=True)
+
+
 PROFILES = {
     "A": Profile("A", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(128, 256, 512), draft_tokens=1),
     "B": Profile("B", attn_dp=4, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(128, 256, 512, 1024),
@@ -366,6 +394,13 @@ PROFILES = {
         kv_shards=2, snapshot_bank=0, sample_k=0, max_num_seqs=16, moe_ep=16, granularity="layer", dp_mode="split",
         tp_collective="reduce_scatter_all_gather", moe_dispatch="all_gather", world=16, replicas=1, chips=4,
         bench_concurrency=0, host_kv_bytes=0, prefill_wait_lag=4),
+    # The 8-chip decode engine of the disaggregated P/D layout (plan 56), 32 ranks: sizing in PDDecodeProfile.
+    "PD_DECODE_8C": PDDecodeProfile(
+        "PD_DECODE_8C", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(512,), draft_tokens=2,
+        decode_buckets=(8,), context_buckets=(16384, 65536, 131072, 262144), num_blocks=18433, num_slots=32,
+        kv_shards=2, snapshot_bank=0, sample_k=20, max_num_seqs=8, moe_ep=32, granularity="layer",
+        decode_granularity="block", dp_mode="split", tp_collective="all_reduce", moe_dispatch="all_gather", world=32,
+        replicas=1, chips=8, bench_concurrency=0, host_kv_bytes=0, prefill_wait_lag=4),
 }
 # The same engine for the P/D runtime (plan 57): y1 sampled on device, the MTP layer's KV and d1 in the hand-off.
 PROFILES["PD_PREFILL_4C_MTP"] = replace(PROFILES["PD_PREFILL_4C"], name="PD_PREFILL_4C_MTP", sample_k=64,

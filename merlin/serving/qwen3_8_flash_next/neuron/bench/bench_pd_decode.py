@@ -1,0 +1,976 @@
+"""Standalone benchmark and on-device correctness suites of the 8-chip disaggregated decode engine (plan 56): profile
+PD_DECODE_8C (32 ranks: attention TP4 x DP8, one DP group per chip, MoE EP32 with plan 50's fused decode MoE kernel,
+kv_shards 2 with the SINK block, MTP k = 2 on the sharded QSA path, block decode regions) on the real FP8 checkpoint.
+No scheduler, no service, no task benchmark: a --gpus 32 command job.
+
+    python -m merlin.serving.qwen3_8_flash_next.neuron.bench.bench_pd_decode
+
+One process group of 32 ranks under a progress watchdog (probe_2chip.common.spawn_watched: no progress for --stall-s
+kills the group with every rank's last beat; a warm-up past --cold-max-s is a kill line), every rank in a fresh temp
+working directory, topology checked (chip = core // 4, DP group g = chip g):
+  S1   the engine's startup self-tests at the run's largest shapes (Engine.__init__: plan 50's fused MoE at T = 192 /
+       64 / 256 with garbage padded rows, HC at 24 rows, the fused GDN decode at B8 x L3, the sharded QSA decode
+       kernels + radix select + counting at 24 rows x C 131k, the ks2 masked prefill back); any error -> exit
+       non-zero (kill line 1);
+  warm-up  prefill (512, C) and decode (B8, C) at C 16k / 64k / 131k, each with its MTP forwards;
+  S3'/S4  the task's oracle sequences, identical on all 8 DP groups: the prefill path's logits at the graded rows
+       (S3' control: top-1 and its margin) and the decode path (the prompt prefilled, the output teacher-forced
+       through verify steps of 3 rows, accept-all): decode top-1 graded at the contract's bar (0 strong misses at
+       margin >= 4, clear agreement >= 0.95), decode vs prefill top-1 agreement with the prefill margin of every
+       disagreement (the margin protocol's data), per-group agreement;
+  AL   sampled decoding (T 1.0, top-k 20, top-p 0.95, one uniform per verify row keyed by (seed, rid, position)) of
+       32 short prompts (4 per chip) x --al-tokens tokens, and the same greedy: acceptance length 1 + accepted / verify
+       rows (band 1.85-2.27 flagged outside; greedy < 1.5 is kill line 6);
+  D1/D2  greedy decoding of 8 prompts per chip x --dd-tokens tokens, twice per arm: D1 on zeroed pools, D2 with every
+       KV block but NULL, and every state slot, filled with garbage before the arm (no request live), plus a ragged
+       arm (5 live of B8) in each; per step and request the emitted ids, the MTP drafts and a digest of the verify
+       rows' final streams must be bitwise equal across all passes of the same composition (kill line 3). The verify,
+       MTP pass-1 / pass-2 and MTP prefill masks all run here;
+  passkeys  64k (chips 0-3) and 131k (chips 4-7), greedy, the decoded text must contain the key;
+  timing  one real-text session per chip to 130,048 tokens with state snapshots at 15,872 / 65,024 / 130,048; per
+       bucket (16k / 64k / 131k) 8 forks per chip of the snapshot (shared prefix blocks), primed by a 32-token chunk,
+       then --warm-steps + --steps synced decode steps (verify + host acceptance + MTP pass 1 + pass 2) under every
+       rank's NRT system profile (system_profile only, never device / DGE-notification captures): wall ms per step,
+       device busy per region and per forward, wall - busy (syncs + host); a mixed batch (forks at 16k / 64k / 131k in
+       the 131k bucket) by wall clock; then the 131k step at "op" granularity (the attribution pass: per region device
+       time mapped to the sim's terms), skipped when the job is past --op-after-s.
+Profile analysis (parent): each rank's executions are mapped to its launches in launch order after a count check
+(executions == launches == host records) and an offset check (device start - host launch of every step's first
+region constant within 1 ms). summary.json: the kill lines of plan 56 job 1 (S1 error; S4 below the bar; D1 != D2;
+HBM peak > 24.6 GB, watchdog stall or cold warm-up > --cold-max-s; the 131k step > 1.5 x 59.6 ms (flag < 0.75 x);
+greedy AL < 1.5) and the frozen predictions (50.5 / 54.4 / 59.6 ms at 16k / 64k / 131k).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import statistics
+import time
+from pathlib import Path
+
+from .bench_pd_prefill import ORACLE_DIR, ORACLE_NAMES, PASSKEY, FILLER, Progress, _barrier, _corpus, _engine_log, \
+    grade, rows_logits, top2
+from .probe_2chip.common import CORES_PER_CHIP, chip_layout, env_meta, fresh_tmp, job_cores, main_guard, out_dir, \
+    spawn_watched
+
+WORLD, TP, G = 32, 4, 8
+HBM_KILL = 24.6e9
+BUCKETS = (16384, 65536, 131072)
+DEPTHS = {16384: 15872, 65536: 65024, 131072: 130048}  # snapshot depths: + 32 primed + steps x 3 < bucket
+PRICE = {16384: 50.5, 65536: 54.4, 131072: 59.6}       # plan 56 job 1 matched sim price (ms per step)
+KILL_RATIO, FLAG_RATIO = 1.5, 0.75
+AL_BAND, AL_GREEDY_KILL = (1.85, 2.27), 1.5
+# the sim's job-1 central split at 131k (plan 56 Evidence), ms per step, against the op pass's terms
+SIM_TERMS_131K = {"gdn": 9.15, "hc": 4.95, "qsa": 13.4 - 4.8, "moe": 15.6 + 0.69 + 1.53, "coll": 6.24,
+                  "head": 1.40 + 2.51, "draft": 4.14, "entry_host": 1.61 + 2.68}
+SAMP = (1.0, 20, 0.95)
+
+
+# ------------------------------------------------------------------------------------------- inputs (parent)
+def prepare(a) -> dict:
+    from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
+
+    tok = load_tokenizer(a.model_dir)
+    need = G * (DEPTHS[131072] + 8192) + G * 8 * 2200 + 4096
+    corpus = _corpus(tok, need)
+    off = 0
+    sessions = []
+    for _ in range(G):
+        sessions.append(corpus[off:off + DEPTHS[131072] + 64])
+        off += DEPTHS[131072] + 8192
+    dd = []
+    for g in range(G):
+        row = []
+        for i in range(8):
+            n = 600 + 157 * i + 31 * g
+            row.append(corpus[off:off + n])
+            off += n + 97
+        dd.append(row)
+    oracle = {}
+    for name in ORACLE_NAMES:
+        d = json.loads((ORACLE_DIR / f"{name}.json").read_text())
+        oracle[name] = dict(ids=d["prompt_ids"] + d["output_ids"][:-1], n_prompt=len(d["prompt_ids"]),
+                            want=d["output_ids"], margins=d["margins"])
+    fill = tok.encode(FILLER).ids
+    key = tok.encode(f" The pass key is {PASSKEY}. Remember it. {PASSKEY} is the pass key.").ids
+    q = tok.encode(" What is the pass key? The pass key is").ids
+    passkeys = {}
+    for ctx in (65536, 131072):
+        n_fill = ctx - 1024 - len(key) - len(q)
+        body = (fill * (n_fill // len(fill) + 1))[:n_fill]
+        passkeys[str(ctx)] = body[:n_fill // 2] + key + body[n_fill // 2:] + q
+    al = [oracle[ORACLE_NAMES[i % len(ORACLE_NAMES)]]["ids"][:oracle[ORACLE_NAMES[i % len(ORACLE_NAMES)]]["n_prompt"]]
+          for i in range(4 * G)]
+    pack = dict(sessions=sessions, dd=dd, oracle=oracle, passkeys=passkeys, al=al)
+    (Path(a.work) / "pack.json").write_text(json.dumps(pack))
+    return pack
+
+
+def uniform(seed: int, rid, pos: int) -> float:
+    """The verify row's sampling uniform, keyed by (seed, request, position)."""
+    return random.Random(f"{seed}:{rid}:{pos}").random()
+
+
+def digest(t) -> str:
+    import torch
+
+    return hashlib.sha1(t.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()[:16]
+
+
+# ------------------------------------------------------------------------------------------- rank
+def pd_rank(rank: int, world: int, a) -> None:
+    os.chdir(fresh_tmp(f"pdd_r{rank}_"))
+    prog_ = Progress(Path(a.hb_dir) / "pd", rank)
+    import torch
+    import torch.distributed as dist
+
+    from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun import HbmPeak, counters, detect_core
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    log = _engine_log(rank)
+    out = Path(a.out)
+    row = dict(rank=rank, core=a.cores[rank], chip=a.cores[rank] // CORES_PER_CHIP)
+    fails = []
+
+    def save():
+        (out / f"pd_rank{rank}.json").write_text(json.dumps(row, default=str))
+
+    if a.cores[rank] // CORES_PER_CHIP != a.cores[TP * (rank // TP)] // CORES_PER_CHIP:
+        raise SystemExit(f"rank {rank}: core {a.cores[rank]} is not on its TP group's chip")
+    dev = rt.device(0)
+    core = detect_core(dev, rank, world, _barrier)
+    hbm = HbmPeak(core) if core is not None else None
+    row["sysfs_core"] = core
+    pack = json.loads((Path(a.work) / "pack.json").read_text())
+    P = PROFILES["PD_DECODE_8C"]
+    kw = dict(P.engine_kwargs(), model_dir=a.model_dir)
+    prog_("pd: construct + S1 self-tests")
+    t0 = time.time()
+    try:
+        eng = Engine(EngineConfig(**kw), rank, world, log=log)
+    except Exception as e:  # noqa: BLE001 - kill line 1: report and stop
+        row["s1_error"] = f"{type(e).__name__}: {str(e)[:3000]}"
+        save()
+        raise
+    eng.progress = prog_.region
+    row.update(construct_s=round(time.time() - t0, 1), weight_bytes=eng.weight_bytes, kv_pool_bytes=eng.kv_pool_bytes,
+               s1="pass", fused_moe_self_test=eng.fused_moe_self_test,
+               qsa_decode_self_test=eng.qsa_decode_self_test)
+    if hbm is not None:
+        row["hbm_constructed"] = hbm.take()
+    save()
+    ecfg = eng.ecfg
+    L = ecfg.mtp_k + 1
+    B = max(ecfg.decode_buckets)
+    T = max(ecfg.prefill_buckets)
+    prog_("pd: warm-up")
+    t0 = time.time()
+    warm_failed = []
+
+    def wlog(msg):  # Engine.warmup logs a shape that raised and goes on; here a failed served shape is fatal
+        log(msg)
+        if "FAILED" in msg:
+            warm_failed.append(msg[-400:])
+
+    eng.warmup([("prefill", T, C) for C in BUCKETS] + [("decode", B, C) for C in BUCKETS], log=wlog)
+    row["warmup_s"] = round(time.time() - t0, 1)
+    if warm_failed:
+        row.update(warmup_failed=warm_failed, phase="warm-up failed")
+        save()
+        raise SystemExit(f"rank {rank}: {len(warm_failed)} warm-up shapes failed: {warm_failed[0]}")
+    if row["warmup_s"] > a.cold_max_s:
+        fails.append(f"warm-up {row['warmup_s']} s > {a.cold_max_s} s")
+    if hbm is not None:
+        row["hbm_warm"] = hbm.take()
+    row["phase"] = "warm"
+    save()
+    _barrier()
+    res = {}
+    own = eng.own
+    live_reqs = {}
+    _new_req, _rel_req = eng.new_request, eng.release
+
+    def _track_new(*args, **kw_):
+        r = _new_req(*args, **kw_)
+        live_reqs[id(r)] = r
+        return r
+
+    def _track_rel(r):
+        live_reqs.pop(id(r), None)
+        _rel_req(r)
+
+    eng.new_request, eng.release = _track_new, _track_rel
+
+    def release_all():
+        for r in list(live_reqs.values()):
+            _track_rel(r)
+
+    # ---- host helpers
+    def prefill(reqs, toks, hold_rows=None):
+        """Prefill toks[g] into reqs[g] (None: idle group) in chunks of T with the MTP follow token. hold_rows: per
+        group absolute positions whose logits to return (this rank's group). Returns {pos: logits}."""
+        got = {}
+        n = max(len(t) for t in toks if t is not None)
+        for s in range(0, n, T):
+            items, follow, here = [], [], []
+            for g in range(G):
+                tg = toks[g]
+                if tg is None or s >= len(tg):
+                    items.append(None)
+                    follow.append(None)
+                    continue
+                items.append((reqs[g], tg[s:s + T]))
+                follow.append(tg[s + T] if s + T < len(tg) else None)
+            if hold_rows is not None and toks[own] is not None and s < len(toks[own]):
+                here = [p - s for p in hold_rows if s <= p < s + T]
+            # every rank of a TP group reads logits together (gloo); groups decide alike (same plan on all groups)
+            want = hold_rows is not None and any(s <= p < s + T for p in hold_rows)
+            eng.prefill_step(items, follow=follow, hold=(eng.last_layer,) if want else ())
+            if want:
+                lg = rows_logits(eng, eng.last_env, here, T)
+                for p, x in zip(here, lg):
+                    got[p + s] = x
+        return got
+
+    def tf_verify(reqs, toks):
+        """One teacher-forced verify step: reqs[g] (None: idle) with tokens toks[g] (L each) at r.seq_len ..;
+        accept-all (the request advances by L, its state continues from the last row's slot). Returns this group's
+        ids [n_own_reqs * L] (row j predicts position seq_len + j + 1)."""
+        eng._hold = []  # the previous step's ids were read: its input copies are complete (as decode_step)
+        live_rows = []
+        for g in range(G):
+            n = 0
+            for r in reqs[g]:
+                al_ = eng.state.allocs[g]
+                al_.ensure_blocks(r, r.seq_len + L)
+                al_.assert_writable(r, r.seq_len, r.seq_len + L)
+                n += 1
+            live_rows.append(n * L)
+        C = eng._ctx_bucket(max(r.seq_len + L for rs in reqs for r in rs))
+        rows = [(r, list(t)) for r, t in zip(reqs[own], toks[own])]
+        env = eng.run_regions(("decode", L), eng._decode_inputs(rows, B, L, C) |
+                              {"moe_live": eng._moe_live(live_rows, B * L, "decode")})
+        ids = eng._group_ids(eng._finish(env, "next_ids", B=B, rows=B * L, C=C))
+        for g in range(G):
+            for r, t in zip(reqs[g], toks[g]):
+                eng.state.allocs[g].advance(r, list(t))
+                r.slot = r.slots[L - 1]
+        return ids[own][:len(reqs[own]) * L]
+
+    # ---- S3' / S4: the oracle sequences, identical on all groups
+    def suite_oracle():
+        prog_("pd: S3'/S4 oracle")
+        rows_d, rows_p, agree = [], [], []
+        for name, o in pack["oracle"].items():
+            n0 = o["n_prompt"] - 1
+            graded = list(range(n0, n0 + len(o["want"])))
+            ids = o["ids"]
+            # prefill path (S3' control)
+            rp = [eng.new_request(group=g) for g in range(G)]
+            gotp = prefill(rp, [ids] * G, hold_rows=graded)
+            for r in rp:
+                eng.release(r)
+            # decode path: prompt[:n0] prefilled, then verify steps teacher-forced from position n0
+            rd = [eng.new_request(group=g) for g in range(G)]
+            prefill(rd, [ids[:n0]] * G)
+            dec = {}
+            p = n0
+            last = n0 + len(o["want"])
+            while p < last:
+                tk = [ids[min(p + j, len(ids) - 1)] for j in range(L)]
+                y = tf_verify([[rd[g]] for g in range(G)], [[tk] for _ in range(G)])
+                for j in range(L):
+                    if p + j < last:
+                        dec[p + j] = y[j]
+                p += L
+            for r in rd:
+                eng.release(r)
+            for i, pp in enumerate(graded):
+                t1, m = top2(gotp[pp])
+                rows_p.append(dict(name=name, i=i, want=o["want"][i], got=int(t1), margin=o["margins"][i],
+                                   own_margin=float(m)))
+                rows_d.append(dict(name=name, i=i, want=o["want"][i], got=int(dec[pp]), margin=o["margins"][i],
+                                   prefill_top1=int(t1), prefill_margin=float(m)))
+                agree.append(int(dec[pp]) == int(t1))
+        allr = [None] * world
+        dist.all_gather_object(allr, [x["got"] for x in rows_d])
+        per_group = [allr[g * TP] for g in range(G)]
+        res["oracle"] = dict(
+            decode=grade(rows_d), prefill=grade(rows_p),
+            decode_vs_prefill_top1=sum(agree) / max(len(agree), 1),
+            disagreements=[dict(name=x["name"], i=x["i"], decode=x["got"], prefill=x["prefill_top1"],
+                                prefill_margin=round(x["prefill_margin"], 3), oracle_margin=x["margin"],
+                                want=x["want"]) for x in rows_d if x["got"] != x["prefill_top1"]][:40],
+            groups_identical=all(pg == per_group[0] for pg in per_group),
+            groups_differ_positions=sum(len({pg[i] for pg in per_group}) > 1 for i in range(len(per_group[0]))))
+        if rank == 0:
+            log("S4 " + json.dumps(dict(decode=res["oracle"]["decode"], prefill=res["oracle"]["prefill"],
+                                        agree=res["oracle"]["decode_vs_prefill_top1"],
+                                        groups_identical=res["oracle"]["groups_identical"])))
+        _barrier()
+
+    # ---- decode loop (MTP, host acceptance)
+    def decode_run(reqs, n_tokens, sampled=False, seed=0, on_step=None, max_steps=None):
+        """decode_step until every request emitted n_tokens (or max_steps). Returns per group per request the emitted
+        ids and the step count; AL counters from eng.stats."""
+        emitted = [[[] for _ in reqs[g]] for g in range(G)]
+        a0, v0 = eng.stats["accepted"], eng.stats["verify_rows"]
+        steps = 0
+        while min((len(e) for eg in emitted for e in eg), default=n_tokens) < n_tokens:
+            samp = None
+            if sampled:
+                samp = [[[SAMP + (uniform(seed, f"{g}.{r.rid}", r.seq_len + j),) for j in range(L)] for r in reqs[g]]
+                        for g in range(G)]
+            outs = eng.decode_step(reqs, B=B, sampling=samp)
+            for g in range(G):
+                for b, o in enumerate(outs[g]):
+                    emitted[g][b] += o
+            steps += 1
+            if on_step is not None:
+                on_step(outs)
+            if max_steps and steps >= max_steps:
+                break
+        acc, ver = eng.stats["accepted"] - a0, eng.stats["verify_rows"] - v0
+        return emitted, steps, 1.0 + acc / max(ver, 1)
+
+    def start(reqs_toks):
+        """New requests: per group a list of prompts -> per group the requests, prefilled (one request per group per
+        prefill step), with next_tok and drafts set."""
+        reqs = [[eng.new_request(group=g) for _ in reqs_toks[g]] for g in range(G)]
+        for i in range(max(len(x) for x in reqs_toks)):
+            prefill([reqs[g][i] if i < len(reqs[g]) else None for g in range(G)],
+                    [reqs_toks[g][i] if i < len(reqs_toks[g]) else None for g in range(G)])
+        return reqs
+
+    def suite_al():
+        prog_("pd: AL")
+        out_al = {}
+        for mode in ("sampled", "greedy"):
+            reqs = start([pack["al"][4 * g:4 * g + 4] for g in range(G)])
+            em, steps, al = decode_run(reqs, a.al_tokens, sampled=mode == "sampled", seed=56)
+            out_al[mode] = dict(al=al, steps=steps, ids_head=em[own][0][:24])
+            for rs in reqs:
+                for r in rs:
+                    eng.release(r)
+        res["al"] = out_al
+        if rank == 0:
+            log("AL " + json.dumps({k: round(v["al"], 3) for k, v in out_al.items()}))
+        _barrier()
+
+    # ---- D1 / D2
+    fill_kv = rt.compile(qsa_sh._pool_rows)
+
+    def _dirty_slot(pools: dict, slot):
+        for i, p in enumerate(pools.values()):
+            n = p[0].numel()
+            c = torch.arange(n, dtype=torch.float32, device=p.device)
+            v = torch.remainder(c * 37.0 + slot.to(torch.float32) * 101.0 + float(i) * 13.0, 251.0) / 251.0 - 0.5
+            p[slot] = v.view(1, *p.shape[1:]).to(p.dtype)
+        return slot + 0
+
+    dirty_slot = rt.compile(_dirty_slot)
+
+    def fill_pools(zero: bool):
+        """No request live: every QSA pool row of every block but NULL (block 0) zero or garbage (`_pool_rows`), and
+        every state slot zero (the engine's reset) or garbage."""
+        assert not live_reqs, len(live_reqs)
+        n = 0
+        last = None
+        for k, c in eng.state.pools.items():
+            if not k.startswith("qsa_cache."):
+                continue
+            for name, salt in (("k", 1.0), ("v", 2.0), ("raw", 3.0), ("comp", 4.0)):
+                t = c[name]
+                sd = torch.tensor([salt + 0.37 * n], dtype=torch.float32).to(dev)
+                for r0 in range(t.shape[1], t.shape[0] * t.shape[1], qsa_sh.FILL_ROWS):
+                    last = fill_kv(t, torch.tensor([r0], dtype=torch.int64).to(dev), sd, zero, False)
+                    n += 1
+                    if n % qsa_sh.FILL_WAIT == 0:
+                        last.reshape(-1)[:1].cpu()
+        if last is not None:
+            last.reshape(-1)[:1].cpu()
+        if zero:  # the engine's reset graph at its compiled shape (slots_per_request indices per launch)
+            n_s = ecfg.slots_per_request
+            for i in range(0, ecfg.num_slots, n_s):
+                ch = list(range(i, min(i + n_s, ecfg.num_slots)))
+                o = eng._reset(eng._slot_pools, eng._h2d(torch.tensor(ch + ch[-1:] * (n_s - len(ch)),
+                                                                       dtype=torch.int64)))
+            rt.wait(o)
+        else:
+            for s in range(ecfg.num_slots):
+                o = dirty_slot(eng._slot_pools, eng._h2d(torch.tensor([s], dtype=torch.int64)))
+                if s % qsa_sh.FILL_WAIT == 0:
+                    rt.wait(o)
+            rt.wait(o)
+
+    def dd_pass(n_live: int):
+        """Greedy decoding of the D1/D2 prompts (n_live per group) -> per step: per group per request (ids, drafts)
+        and the digest of this group's live verify rows' final streams."""
+        reqs = start([pack["dd"][g][:n_live] for g in range(G)])
+        trace = []
+        orig = eng.run_regions
+
+        def rr(key, inputs, keep=False, hold=()):
+            env = orig(key, inputs, keep=keep, hold=hold)
+            if key[0] == "decode":
+                trace.append(("streams", digest(env[eng.last_layer].cpu()[:n_live * L])))
+            return env
+
+        eng.run_regions = rr
+        try:
+            def on_step(outs):
+                trace.append(("ids", [[list(o) for o in og] for og in outs],
+                              [[list(r.drafts) for r in rs] for rs in reqs]))
+
+            decode_run(reqs, a.dd_tokens, on_step=on_step)
+        finally:
+            eng.run_regions = orig
+        for rs in reqs:
+            for r in rs:
+                eng.release(r)
+        return trace
+
+    def suite_dd():
+        prog_("pd: D1/D2")
+        traces = {}
+        for arm, zero in (("D1", True), ("D2", False)):
+            release_all()
+            fill_pools(zero)
+            for p in range(2):
+                traces[f"{arm}.full.{p}"] = dd_pass(B)
+            traces[f"{arm}.ragged"] = dd_pass(5)
+        full = [k for k in traces if ".full." in k]
+        rag = [k for k in traces if k.endswith("ragged")]
+
+        def first_diff(x, y):
+            for i, (u, v) in enumerate(zip(x, y)):
+                if u != v:
+                    return i, str(u)[:200], str(v)[:200]
+            return None if len(x) == len(y) else (min(len(x), len(y)), "len", "len")
+
+        diffs = {}
+        for keys in (full, rag):
+            for k in keys[1:]:
+                d = first_diff(traces[keys[0]], traces[k])
+                if d is not None:
+                    diffs[f"{keys[0]} vs {k}"] = d
+        allr = [None] * world
+        dist.all_gather_object(allr, diffs)
+        res["dd"] = dict(equal=not any(allr), diffs={r: d for r, d in enumerate(allr) if d},
+                         steps={k: sum(1 for x in v if x[0] == "ids") for k, v in traces.items()})
+        if rank == 0:
+            log("D1D2 " + json.dumps(dict(equal=res["dd"]["equal"], steps=res["dd"]["steps"])))
+        release_all()
+        fill_pools(True)
+        _barrier()
+
+    def suite_passkey():
+        prog_("pd: passkeys")
+        toks = [pack["passkeys"]["65536" if g < 4 else "131072"] for g in range(G)]
+        reqs = [eng.new_request(group=g) for g in range(G)]
+        prefill(reqs, toks)
+        em, steps, _ = decode_run([[r] for r in reqs], a.passkey_tokens)
+        allr = [None] * world
+        dist.all_gather_object(allr, em[own][0])
+        res["passkey"] = {str(g): dict(ctx=65536 if g < 4 else 131072, ids=allr[g * TP]) for g in range(G)}
+        for r in reqs:
+            eng.release(r)
+        _barrier()
+
+    suites = [("oracle", suite_oracle), ("al", suite_al), ("dd", suite_dd), ("passkey", suite_passkey)]
+    for name, fn in suites:
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 - a suite that raises is a failed suite; timing still runs
+            import traceback
+
+            res[f"{name}_error"] = dict(rank=rank, error=f"{type(e).__name__}: {str(e)[:500]}",
+                                        where=traceback.format_exc()[-1500:])
+            fails.append(f"suite {name} raised: {type(e).__name__}: {str(e)[:200]}")
+            log(f"SUITE_ERROR {name} {type(e).__name__}: {str(e)[:300]}")
+            release_all()
+            _barrier()
+        if rank == 0:
+            (out / "pd_suites.json").write_text(json.dumps(res, default=str))
+
+    if (res.get("dd") or {}).get("equal") is False and not a.time_after_dd_fail:
+        # kill line 3 (plan 56): stop timing, localize the region with plan 49's harness
+        row.update(timing_skipped="kill line 3: D1 != D2", fails=fails, phase="done")
+        if hbm is not None:
+            row["hbm_suites"] = hbm.take()
+            row["hbm_peak_bytes"] = max(row.get(k, (0,))[0] for k in ("hbm_constructed", "hbm_warm", "hbm_suites"))
+        save()
+        _barrier()
+        prog_("pd: done (timing skipped: D1 != D2)")
+        return
+
+    # ---- sessions (one per chip to 130,048 tokens) with snapshots at the bucket depths
+    prog_("pd: sessions")
+    t0 = time.time()
+    sess = [eng.new_request(group=g) for g in range(G)]
+    snaps = {}
+    depth_max = DEPTHS[131072]
+    for s in range(0, depth_max, T):
+        items = [(sess[g], pack["sessions"][g][s:s + T]) for g in range(G)]
+        follow = [pack["sessions"][g][s + T] for g in range(G)]
+        eng.prefill_step(items, follow=follow)
+        d = s + T
+        for C, dp in DEPTHS.items():
+            if d == dp:
+                snaps[dp] = [eng.snapshot(sess[g]) for g in range(G)]
+    row["session_build_s"] = round(time.time() - t0, 1)
+    save()
+    _barrier()
+
+    from types import SimpleNamespace
+
+    def forks(depths_per_row):
+        """8 requests per group forking the session at the given snapshot depths, each primed by a 32-token chunk
+        (sets next_tok and drafts)."""
+        reqs = [[] for _ in range(G)]
+        for d in depths_per_row:
+            for g in range(G):
+                pre = SimpleNamespace(depth=d, blocks=list(sess[g].blocks[:d // 32]), slot=snaps[d][g],
+                                      ngram_ctx=pack["sessions"][g][d - 2:d])
+                reqs[g].append(eng.new_request(group=g, prefix=pre))
+        for i, d in enumerate(depths_per_row):
+            prefill([reqs[g][i] for g in range(G)], [pack["sessions"][g][d:d + 32] for g in range(G)])
+        return reqs
+
+    timing, profs = {}, {}
+    prof_root = Path(fresh_tmp(f"pddprof_r{rank}_"))
+
+    def timed(key, reqs, steps, warm, profile=True):
+        timing_ = dict(wall_ms=[], fwd=[])
+        orig_rr, orig_fin = eng.run_regions, eng._finish
+        rec_fwd = []
+
+        def rr(k, inputs, keep=False, hold=()):
+            t = time.monotonic_ns()
+            env = orig_rr(k, inputs, keep=keep, hold=hold)
+            rec_fwd.append((k[0], t, time.monotonic_ns(), eng._fwd["n_regions"]))
+            return env
+
+        def fin(env, name, **shape):
+            t = time.monotonic_ns()
+            x = orig_fin(env, name, **shape)
+            rec_fwd.append(("sync", t, time.monotonic_ns(), 0))
+            return x
+
+        for _ in range(warm):
+            eng.decode_step(reqs, B=B)
+        eng.run_regions, eng._finish = rr, fin
+        prof = None
+        root = prof_root / key
+        if profile:
+            root.mkdir()
+            prof = torch.classes.neuron.Runtime()
+            prof.start_profiling(str(root), ["system_profile"], [0], None, None)
+        n0 = eng.launches
+        prog_.rec = [] if profile else None
+        try:
+            for _ in range(steps):
+                rec_fwd.clear()
+                t = time.monotonic_ns()
+                eng.decode_step(reqs, B=B)
+                timing_["wall_ms"].append((time.monotonic_ns() - t) / 1e6)
+                timing_["fwd"].append([(k, (b - t) / 1e6, (e - t) / 1e6, n) for k, b, e, n in rec_fwd])
+        finally:
+            eng.run_regions, eng._finish = orig_rr, orig_fin
+            if prof is not None:
+                prof.stop_profiling()
+        launches = eng.launches - n0
+        rec, prog_.rec = prog_.rec, None
+        timing[key] = timing_
+        if profile:
+            profs[key] = dict(root=str(root), launches=launches, rec=rec, reps=steps)
+
+    try:
+        for C in BUCKETS:
+            prog_(f"pd: timing {C}")
+            reqs = forks([DEPTHS[C]] * B)
+            timed(str(C), reqs, a.steps, a.warm_steps)
+            for rs in reqs:
+                for r in rs:
+                    eng.release(r)
+            _barrier()
+        if hbm is not None:
+            row["hbm_timing"] = hbm.take()
+        prog_("pd: mixed")
+        mix = [DEPTHS[16384]] * 3 + [DEPTHS[65536]] * 3 + [DEPTHS[131072]] * 2
+        reqs = forks(mix)
+        timed("mixed", reqs, a.mixed_steps, 3, profile=False)
+        for rs in reqs:
+            for r in rs:
+                eng.release(r)
+        _barrier()
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        res["timing_error"] = dict(rank=rank, error=f"{type(e).__name__}: {str(e)[:500]}",
+                                   where=traceback.format_exc()[-1500:])
+        fails.append(f"timing raised: {type(e).__name__}: {str(e)[:200]}")
+        release_all()
+        _barrier()
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.profile import export_executions
+
+    def export_and_save(keys):
+        prog_("pd: profile export")
+        for k in keys:
+            p = profs[k]
+            try:
+                p["executions"] = export_executions(p["root"])
+            except Exception as e:  # noqa: BLE001
+                p["export_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+        if hbm is not None:
+            row["hbm_after_timing"] = hbm.take()
+            # the served engine's peak (construct, warm-up, suites, block-granularity timing); the op pass loads its
+            # own NEFFs on top and is reported apart (hbm_op)
+            peak = max(row.get(k, (0,))[0] for k in ("hbm_constructed", "hbm_warm", "hbm_timing", "hbm_after_timing"))
+            row["hbm_peak_bytes"] = peak
+            if peak > HBM_KILL and not any(f.startswith("HBM") for f in fails):
+                fails.append(f"HBM peak {peak / 1e9:.2f} GB > 24.6 GB")
+        row.update(timing=timing, profiles=profs, fails=fails, phase="timed")
+        save()
+        if rank == 0:
+            (out / "pd_suites.json").write_text(json.dumps(res, default=str))
+
+    export_and_save(list(profs))
+    _barrier()
+
+    # ---- the attribution pass: the 131k step at "op" granularity (after everything else is saved: a partial failure
+    # of its warm-up can leave ranks out of step until the watchdog)
+    go = [time.time() - a.t_start < a.op_after_s]
+    allr = [None] * world
+    dist.all_gather_object(allr, go[0])
+    if all(allr) and not a.no_op:
+        prog_("pd: op pass warm-up")
+        try:
+            ecfg.decode_granularity = "op"
+            t0 = time.time()
+            warm_failed.clear()
+            eng.warmup([("decode", B, 131072)], log=wlog)
+            row["op_warmup_s"] = round(time.time() - t0, 1)
+            if warm_failed:
+                raise RuntimeError(f"op-granularity warm-up failed: {warm_failed[0]}")
+            reqs = forks([DEPTHS[131072]] * B)
+            prog_("pd: op pass")
+            timed("op131072", reqs, a.op_steps, 2)
+            for rs in reqs:
+                for r in rs:
+                    eng.release(r)
+            row["op_regions"] = {ph: [[r.name, list(r.kinds)] for r in eng.regions(key, "op")]
+                                 for ph, key in (("decode", ("decode", L)), ("mtp_decode", ("mtp_decode", 1)))}
+        except Exception as e:  # noqa: BLE001
+            import traceback
+
+            res["op_error"] = dict(rank=rank, error=f"{type(e).__name__}: {str(e)[:500]}",
+                                   where=traceback.format_exc()[-1500:])
+            release_all()
+        finally:
+            ecfg.decode_granularity = "block"
+        _barrier()
+    else:
+        row["op_skipped"] = "past --op-after-s" if not all(allr) else "--no-op"
+    row["block_regions"] = {ph: [[r.name, list(r.kinds)] for r in eng.regions(key, "block")]
+                            for ph, key in (("decode", ("decode", L)), ("mtp_decode", ("mtp_decode", 1)))}
+    for r in sess:
+        eng.release(r)
+    if "op131072" in profs:
+        export_and_save(["op131072"])
+    if hbm is not None:
+        row.update(hbm_op=hbm.take(), hbm_counters=counters(core))
+    row["phase"] = "done"
+    save()
+    _barrier()
+    prog_("pd: done")
+
+
+# ------------------------------------------------------------------------------------------- analysis (parent)
+def _med(v):
+    v = [x for x in v if x is not None]
+    return statistics.median(v) if v else None
+
+
+COLL_KINDS = ("all_reduce", "all_gather", "reduce_scatter", "all_to_all")  # program.COLLECTIVE_KINDS
+
+
+def decode_term(name: str, kinds, forward: str) -> str:
+    """The sim term of one region of a decode step at op granularity: every MTP forward's region is "draft"; a
+    region of collectives only is "coll"; otherwise its first compute kind decides (moe_* incl. the fused block's
+    router and shared expert, gdn_*, qsa_*, hc_* but the final mix; the rest - embed, PLE, norms, the final mix, the
+    head, sampling - is "head")."""
+    if forward == "mtp_decode":
+        return "draft"
+    ks = [k for k in kinds if k not in COLL_KINDS]
+    if not ks:
+        return "coll"
+    k = ks[0]
+    for pre, term in (("moe", "moe"), ("gdn", "gdn"), ("qsa", "qsa")):
+        if k.startswith(pre):
+            return term
+    if k.startswith("hc_") and k != "hc_mix_final":
+        return "hc"
+    return "head"
+
+
+def analyze_decode(d: dict, key: str) -> dict:
+    """One rank's profiled decode section: executions mapped to launches in launch order (count check: executions ==
+    launches == host records == steps x launches per step; offset check), per step device busy, per region device ms,
+    per forward device ms (verify / MTP pass 1 / pass 2, from the host's per-forward region counts), wall - busy."""
+    p = d["profiles"][key]
+    if p.get("export_error"):
+        return dict(error=p["export_error"])
+    ex, rec, reps = p["executions"], p["rec"], p["reps"]
+    fw = d["timing"][key]["fwd"]
+    per_step = [sum(f[3] for f in s if f[0] != "sync") for s in fw]
+    if len(set(per_step)) != 1:
+        return dict(error=f"launches per step vary: {sorted(set(per_step))}")
+    n = per_step[0]
+    if not (len(ex) == p["launches"] == len(rec) == reps * n):
+        return dict(error=f"count check: {len(ex)} executions, {p['launches']} launches, {len(rec)} host records, "
+                          f"expected {reps * n} (= {reps} steps x {n})")
+    names = [x[2] for x in rec]
+    if names[:n] * reps != names:
+        return dict(error="launch-order check: region names do not repeat per step")
+    steps = [ex[i * n:(i + 1) * n] for i in range(reps)]
+    hosts = [rec[i * n:(i + 1) * n] for i in range(reps)]
+    best = None
+    for ci in (0, 1):
+        off = [s[0][0] - h[0][ci] / 1e6 for s, h in zip(steps, hosts)]
+        m = statistics.median(off)
+        dv = max(abs(o - m) for o in off[1:]) if len(off) > 1 else 0.0
+        if best is None or dv < best[0]:
+            best = (dv, ci)
+    if best[0] > 1.0:
+        return dict(error=f"offset check: device-start - host-launch varies by {best[0]:.3f} ms")
+    bounds, i0 = [], 0
+    for f in fw[0]:
+        if f[0] != "sync":
+            bounds.append((f[0], i0, i0 + f[3]))
+            i0 += f[3]
+    walls = d["timing"][key]["wall_ms"]
+    busy = [sum(x[2] for x in s) for s in steps]
+    fwd_dev = [[sum(x[2] for x in s[b:e]) for _, b, e in bounds] for s in steps]
+    syncs = [sum(f[2] - f[1] for f in s if f[0] == "sync") for s in fw]
+    return dict(
+        n_per_step=n, offset_check_ms=round(best[0], 3), wall_ms=_med(walls[1:]), busy_ms=_med(busy[1:]),
+        wall_minus_busy_ms=_med([w - b for w, b in zip(walls[1:], busy[1:])]), sync_wait_ms=_med(syncs[1:]),
+        span_ms=_med([s[-1][1] - s[0][0] for s in steps[1:]]),
+        forwards=[dict(phase=ph, regions=e - b, device_ms=_med([f[k] for f in fwd_dev[1:]]))
+                  for k, (ph, b, e) in enumerate(bounds)],
+        region_ms=[_med([s[k][2] for s in steps[1:]]) for k in range(n)], region_names=names[:n],
+        forward_of_region=[ph for ph, b, e in bounds for _ in range(b, e)])
+
+
+def summarize(out: Path, rc: int, a) -> dict:
+    ranks = []
+    for r in range(WORLD):
+        f = out / f"pd_rank{r}.json"
+        ranks.append(json.loads(f.read_text()) if f.is_file() else None)
+    S = dict(rc=rc, env=env_meta(), args={k: v for k, v in vars(a).items() if k != "cores"}, cores=a.cores,
+             predictions=dict(step_ms=PRICE, kill_131k_ms=KILL_RATIO * PRICE[131072],
+                              flag_131k_ms=FLAG_RATIO * PRICE[131072], al_band=AL_BAND, sim_terms_131k=SIM_TERMS_131K),
+             kills=[], flags=[])
+    suites = json.loads((out / "pd_suites.json").read_text()) if (out / "pd_suites.json").is_file() else {}
+    S["suites"] = suites
+    have = [d for d in ranks if d]
+    s1_err = [(d["rank"], d["s1_error"][:600]) for d in have if d.get("s1_error")]
+    if s1_err or len(have) < WORLD:
+        S["kills"].append(dict(line=1, why="S1 error" if s1_err else f"{WORLD - len(have)} ranks wrote nothing",
+                               detail=s1_err[:4]))
+    wf = [(d["rank"], d["warmup_failed"][:3]) for d in have if d.get("warmup_failed")]
+    if wf:
+        S["kills"].append(dict(line=1, why=f"warm-up compile error on {len(wf)} ranks (a served shape)",
+                               detail=wf[:2]))
+    if have:
+        d0 = have[0]
+        S["s1"] = dict(fused_moe=d0.get("fused_moe_self_test"),
+                       qsa_decode={k: v for k, v in (d0.get("qsa_decode_self_test") or {}).items()
+                                   if not isinstance(v, (list, dict))})
+    for d in have:  # a rank stopped before its export: the peak of the samples it saved
+        if "hbm_peak_bytes" not in d:
+            d["hbm_peak_bytes"] = max([d[k][0] for k in d if k.startswith("hbm_") and isinstance(d[k], list)
+                                       and d[k]] or [0])
+    S["per_rank"] = [dict(rank=d["rank"], core=d["core"], chip=d["chip"], construct_s=d.get("construct_s"),
+                          warmup_s=d.get("warmup_s"), op_warmup_s=d.get("op_warmup_s"),
+                          session_build_s=d.get("session_build_s"),
+                          hbm_peak_gb=round(d.get("hbm_peak_bytes", 0) / 1e9, 3),
+                          hbm_op_pass_gb=round(d["hbm_op"][0] / 1e9, 3) if d.get("hbm_op") else None,
+                          weight_gb=round(d.get("weight_bytes", 0) / 1e9, 3), phase=d.get("phase"),
+                          fails=d.get("fails")) for d in have]
+    S["hbm_peak_gb_max"] = max((x["hbm_peak_gb"] for x in S["per_rank"]), default=None)
+    S["cold_warmup_s_max"] = max((x["warmup_s"] or 0 for x in S["per_rank"]), default=None)
+    S["construct_s_max"] = max((x["construct_s"] or 0 for x in S["per_rank"]), default=None)
+    for d in have:
+        if d["hbm_peak_bytes"] > HBM_KILL and not any(str(f).startswith("HBM") for f in d.get("fails") or []):
+            d.setdefault("fails", []).append(f"HBM peak {d['hbm_peak_bytes'] / 1e9:.2f} GB > 24.6 GB")
+        for f in d.get("fails") or []:
+            if f.startswith(("HBM", "warm-up")):
+                S["kills"].append(dict(line=4, rank=d["rank"], why=f))
+            else:
+                S["flags"].append(f"rank {d['rank']}: {f}")
+    late = [d["rank"] for d in have if d.get("s1") == "pass" and d.get("phase") not in ("timed", "done")]
+    if late:
+        S["flags"].append(f"ranks {late[:8]} stopped before timing completed (rank logs have the traceback)")
+    if rc == 124:
+        S["kills"].append(dict(line=4, why="watchdog stall (no progress for --stall-s)"))
+    elif rc == 125:
+        S["flags"].append(f"deadline: the group was stopped {a.deadline_s:.0f} s after the spawn; sections not saved "
+                          f"by then are missing (phase per rank in per_rank)")
+    o = suites.get("oracle")
+    if o:
+        g_ = o["decode"]
+        if g_["strong_misses"] or g_["clear_agreement"] < 0.95:
+            S["kills"].append(dict(line=2, why=f"S4 below the bar: {g_} (prefill control: {o['prefill']}; run the "
+                                               f"margin protocol before any kernel change)"))
+    elif suites:
+        S["kills"].append(dict(line=2, why=f"S4 did not complete: {suites.get('oracle_error')}"))
+    dd = suites.get("dd")
+    if dd is not None and not dd["equal"]:
+        S["kills"].append(dict(line=3, why="D1 != D2", detail=dd["diffs"]))
+    elif dd is None and suites:
+        S["flags"].append(f"D1/D2 did not complete: {suites.get('dd_error')}")
+    al = suites.get("al")
+    if al:
+        if al["greedy"]["al"] < AL_GREEDY_KILL:
+            S["kills"].append(dict(line=6, why=f"greedy AL {al['greedy']['al']:.3f} < {AL_GREEDY_KILL}"))
+        if not AL_BAND[0] <= al["sampled"]["al"] <= AL_BAND[1]:
+            S["flags"].append(f"sampled AL {al['sampled']['al']:.3f} outside {AL_BAND}")
+    try:  # the reference's MTP top-1 acceptance on the oracle sequences (context for the AL suite)
+        S["oracle_ref_mtp_top1_acceptance"] = {
+            n: json.loads((ORACLE_DIR / f"{n}.json").read_text()).get("mtp_top1_acceptance") for n in ORACLE_NAMES}
+    except (OSError, ValueError):
+        pass
+    S["timing"] = {}
+    keys = sorted({k for d in have for k in d.get("profiles", {})})
+    al_s = al["sampled"]["al"] if al else 2.06
+    for key in keys:
+        per = {d["rank"]: analyze_decode(d, key) for d in have if key in d.get("profiles", {})}
+        ok = {r: v for r, v in per.items() if "error" not in v}
+        e = dict(ranks_ok=len(ok), problems={r: v["error"] for r, v in per.items() if "error" in v})
+        if ok:
+            r0 = ok[min(ok)]
+            n = r0["n_per_step"]
+            C = int(key[2:]) if key.startswith("op") else int(key)
+            wall = r0["wall_ms"]
+            e.update(bucket=C, price_ms=PRICE.get(C), wall_ms_rank0=wall,
+                     wall_ms_med=_med([v["wall_ms"] for v in ok.values()]),
+                     busy_ms_max=max(v["busy_ms"] for v in ok.values()),
+                     busy_ms_min=min(v["busy_ms"] for v in ok.values()),
+                     busy_ms_med=_med([v["busy_ms"] for v in ok.values()]),
+                     wall_minus_busy_ms_med=_med([v["wall_minus_busy_ms"] for v in ok.values()]),
+                     sync_wait_ms_rank0=r0["sync_wait_ms"],
+                     forwards=[dict(f, device_ms_med=_med([v["forwards"][k]["device_ms"] for v in ok.values()]))
+                               for k, f in enumerate(r0["forwards"])],
+                     tok_s_chip=8 * al_s / wall * 1e3 if wall else None, al_used=al_s,
+                     regions=[dict(name=r0["region_names"][k], forward=r0["forward_of_region"][k],
+                                   device_ms_med=_med([v["region_ms"][k] for v in ok.values()]),
+                                   device_ms_min=min(v["region_ms"][k] for v in ok.values()),
+                                   device_ms_max=max(v["region_ms"][k] for v in ok.values())) for k in range(n)])
+            if key.startswith("op"):
+                kinds = {}
+                for ph, lst in (have[0].get("op_regions") or {}).items():
+                    for nm, kd in lst:
+                        kinds[(ph, nm)] = kd
+                terms = {}
+                for rg in e["regions"]:
+                    kd = kinds.get((rg["forward"], rg["name"]), [rg["name"]])
+                    t = decode_term(rg["name"], kd, rg["forward"])
+                    terms[t] = terms.get(t, 0.0) + (rg["device_ms_med"] or 0.0)
+                terms["entry_host"] = (e["wall_ms_med"] or 0) - (e["busy_ms_med"] or 0)
+                e["terms_ms"] = terms
+                e["vs_sim"] = {t: dict(measured=round(terms.get(t, 0.0), 3), sim=s) for t, s in SIM_TERMS_131K.items()}
+            elif C in PRICE and wall:
+                e["ratio_vs_price"] = wall / PRICE[C]
+        S["timing"][key] = e
+    h = S["timing"].get("131072")
+    if h and h.get("ratio_vs_price"):
+        if h["ratio_vs_price"] > KILL_RATIO:
+            S["kills"].append(dict(line=5, why=f"131k step {h['wall_ms_rank0']:.1f} ms = {h['ratio_vs_price']:.2f}x "
+                                               f"the matched price {PRICE[131072]} ms; check the op pass's "
+                                               f"attribution (timing.op131072.vs_sim) before calling it a sim gap"))
+        elif h["ratio_vs_price"] < FLAG_RATIO:
+            S["flags"].append(f"131k step below {FLAG_RATIO}x the price ({h['ratio_vs_price']:.2f}x)")
+    if have and have[0].get("timing", {}).get("mixed"):
+        m = have[0]["timing"]["mixed"]["wall_ms"]
+        S["mixed"] = dict(wall_ms_med=_med(m), steps=len(m), depths="3 x 15872, 3 x 65024, 2 x 130048 (131k bucket)")
+    pk = suites.get("passkey")
+    if pk:
+        try:
+            from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
+
+            tok = load_tokenizer(a.model_dir)
+            for g, v in pk.items():
+                v["text"] = tok.decode(v["ids"])
+                v["found"] = PASSKEY in v["text"]
+            if not all(v["found"] for v in pk.values()):
+                S["flags"].append("passkey missing in groups " + ",".join(g for g, v in pk.items() if not v["found"]))
+        except Exception as e:  # noqa: BLE001
+            S["flags"].append(f"passkey decode failed: {e}")
+    return S
+
+
+# ------------------------------------------------------------------------------------------- main
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--model-dir", default="/model")
+    ap.add_argument("--steps", type=int, default=50)
+    ap.add_argument("--warm-steps", type=int, default=5)
+    ap.add_argument("--mixed-steps", type=int, default=20)
+    ap.add_argument("--op-steps", type=int, default=8)
+    ap.add_argument("--al-tokens", type=int, default=256)
+    ap.add_argument("--dd-tokens", type=int, default=128)
+    ap.add_argument("--passkey-tokens", type=int, default=24)
+    ap.add_argument("--stall-s", type=float, default=1200.0, help="watchdog: no progress for this long kills the group")
+    ap.add_argument("--cold-max-s", type=float, default=7200.0, help="warm-up longer than this is a kill line")
+    ap.add_argument("--op-after-s", type=float, default=6000.0, help="skip the op pass when the job is past this")
+    ap.add_argument("--deadline-s", type=float, default=8400.0,
+                    help="stop the rank group this long after the spawn and summarize what was saved (job timeout 150 min)")
+    ap.add_argument("--no-op", action="store_true")
+    ap.add_argument("--time-after-dd-fail", action="store_true", help="time even when D1 != D2 (kill line 3)")
+    a = ap.parse_args()
+    a.t_start = time.time()
+    out = out_dir()
+    a.out = str(out)
+    a.hb_dir = str(out / "hb")
+    a.work = fresh_tmp("pddbench_work_")
+    cores = job_cores(WORLD)
+    lay = chip_layout(cores)
+    if len(lay) != G or any(v != CORES_PER_CHIP for v in lay.values()):
+        print(f"TOPOLOGY: cores {cores} are not {G} whole chips ({lay})", flush=True)
+        return 3
+    a.cores = cores
+    print("META " + json.dumps(dict(cores=cores, chips=lay, env=env_meta())), flush=True)
+    prepare(a)
+    rc = spawn_watched(pd_rank, cores, a, Path(a.hb_dir) / "pd", a.stall_s, "pd", deadline_s=a.deadline_s)
+    print(f"PD rc={rc} after {time.time() - a.t_start:.0f} s", flush=True)
+    S = summarize(out, rc, a)
+    (out / "summary.json").write_text(json.dumps(S, indent=1, default=str))
+    brief = dict(kills=S["kills"], flags=S["flags"], hbm_peak_gb_max=S.get("hbm_peak_gb_max"),
+                 cold_warmup_s_max=S.get("cold_warmup_s_max"), construct_s_max=S.get("construct_s_max"),
+                 oracle={k: S["suites"].get("oracle", {}).get(k) for k in ("decode", "prefill",
+                                                                          "decode_vs_prefill_top1",
+                                                                          "groups_identical")},
+                 al={k: v.get("al") for k, v in (S["suites"].get("al") or {}).items()},
+                 dd_equal=(S["suites"].get("dd") or {}).get("equal"),
+                 passkey={g: v.get("found") for g, v in (S["suites"].get("passkey") or {}).items()},
+                 timing={k: {kk: v.get(kk) for kk in ("wall_ms_rank0", "price_ms", "ratio_vs_price", "busy_ms_med",
+                                                       "wall_minus_busy_ms_med", "sync_wait_ms_rank0", "tok_s_chip",
+                                                       "ranks_ok", "terms_ms")}
+                         for k, v in S["timing"].items()}, mixed=S.get("mixed"))
+    print("SUMMARY " + json.dumps(brief, default=str), flush=True)
+    return 1 if (S["kills"] or rc) else 0
+
+
+if __name__ == "__main__":
+    main_guard(main)

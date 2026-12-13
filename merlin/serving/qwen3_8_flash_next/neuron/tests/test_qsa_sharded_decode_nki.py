@@ -122,6 +122,32 @@ def test_scores_kernel(sim_kernels, B, C):
     assert torch.equal(got[0, 0][want[0, 0] != Q._NEG], zero_row) and bool((zero_row <= 0).all())
 
 
+def test_scores_kernel_column_chunks(sim_kernels, monkeypatch):
+    """More local blocks than one launch holds (SCORES_MAX_NLB; kv_shards 2 at C 262k: 4,096 > 2,048) run as column
+    chunks with their gid slices: bitwise the single launch's values, and the reference's within the dot bound."""
+    B, C = 8, 32768
+    q, comp, lbt, pos, gid = _scores_case(B, C, seed=11)
+    one = SH.decode_masked_nki(q, comp, lbt, pos, gid)
+    monkeypatch.setattr(SH, "SCORES_MAX_NLB", lbt.shape[1] // 2)
+    calls = []
+    real = SH._decode_kernel("scores")
+
+    class Count:
+        def __getitem__(self, grid):
+            def call(*a):
+                calls.append(a[2].shape[1])
+                return real[grid](*a)
+            return call
+
+    monkeypatch.setitem(SH._DECODE_NKI, "scores", Count())
+    two = SH.decode_masked_nki(q, comp, lbt, pos, gid)
+    assert calls == [lbt.shape[1] // 2] * 2
+    assert torch.equal(two.view(torch.int32), one.view(torch.int32))
+    want = SH._mask4(Q.indexer_scores(q[:, None], Q.gather_context(comp, lbt)), pos.view(B, 1), gid)
+    assert torch.equal(two == Q._NEG, want == Q._NEG)
+    assert bool(((two - want).abs() <= SH.scores_tolerance(q, comp, lbt)).all())
+
+
 @pytest.mark.parametrize("R,bits", [(16, 12), (32, 16), (16, 15)])
 def test_count_kernel_rows(R, bits):
     from merlin.serving.qwen3_8_flash_next.neuron.tests.test_qsa_sharded import _cands

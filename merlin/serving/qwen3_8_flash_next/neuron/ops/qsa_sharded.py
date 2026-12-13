@@ -15,7 +15,7 @@ ops/qsa.new_cache with kv_heads = 1. Compressed group gid (4 tokens) lives in lo
 Per QSA layer and step, two regions (front | back), as the unsharded two-region mixer:
 
 front: projections (the rank's 3 Q heads + its KV head + the replicated indexer); OWNER-ONLY writes of k / v / raw
-  (a token's non-owners write the NULL block) and of compressed keys; fp32 scores over the rank's C / 16 local groups
+  (a token's non-owners write the SINK block, NULL without a sink) and of compressed keys; fp32 scores over the rank's C / 16 local groups
   with the unchanged formula; masked value = score - gid * _TIE_EPS for visible groups (gid < (p + 1) // 4, global
   id in the tie term), else _NEG. Dense regime (C <= 2,048: at most 512 groups): no selection, every visible group
   is attended (causal attention over own tokens). Sparse regime: the exact top-512 of the unsharded indexer:
@@ -43,8 +43,16 @@ shard r % 2 and 6 Q heads; read 4 as KV_SHARDS everywhere above (global block = 
 2-shard gids do (both by (lg // 8, s, lg % 8)), so its local top-512 is the true one and its gids are remapped to the
 true ones before K_B (`_gid4_to_true`); K_B gets the 2 shards' candidates padded to 4 shard slots (masked values,
 gids past the end: never counted) and runs twice per rank (T / 4 rows); K_C's masked values use the same formula as
-K_A's, so its compares against K_B's threshold are unchanged. The masked back runs `qsa_masked_attn_s2`. Decode is
-not supported at kv_shards 2.
+K_A's, so its compares against K_B's threshold are unchanged. The masked back runs `qsa_masked_attn_s2`. Decode at
+kv_shards 2 (PD_DECODE_8C, plan 56): the decode kernels are shard-count free (they read the rank's gid table and local
+block tables); `select_masked4` takes its gid / open-group arithmetic from KV_SHARDS, and `count_threshold_nki` pads
+the 2 shards' 1,024 candidates to the kernel's 2,048 (values _NEG, never counted) and each launch's rows to a power
+of two (a verify step's B x 3 rows: 24 -> 32).
+
+SINK (`configure(shards, sink=True)`, EngineConfig.kv_sink): every discarded write (a token's non-owner k / v and
+raw-key ring writes, compressed keys of groups the rank does not own, a prefill chunk's pad tail) goes to local block
+SINK_BLOCK = 1 instead of NULL (block 0), so NULL is never written and stays zero; the allocator never hands out
+block 1 and padded rows' block tables are all SINK. With sink False the discarded writes go to NULL (the seed's form).
 
 Collectives are injected (`ag`: all-gather along dim 0 over the 4 ranks of the KV head, rank order; `rs`: sum
 reduce-scatter along dim 0; `ag_tp`: all-gather over the TP group), so CPU tests run the shards in threads. The shard
@@ -64,6 +72,7 @@ from . import gdn as G
 from . import qsa as Q
 
 KV_SHARDS = 4                          # ranks per KV head (process-global: `configure`)
+SINK_BLOCK = 0                         # local block of every discarded write (`configure`: 1 with sink, else NULL)
 GPB = Q.BLOCK_SIZE // Q.RATIO          # compressed groups per 32-token block (8)
 TOK_PER_SB = Q.BLOCK_SIZE * KV_SHARDS  # tokens per super-block of KV_SHARDS blocks (128)
 K_SEL = Q.TOPK_GROUPS                  # 512
@@ -85,15 +94,17 @@ COUNT_NKI_ROWS = 32                    # rows per count_threshold_nki launch (bf
 DECODE_KERNEL_ROWS = 64                # decode rows per KV head the decode kernels take (scores / radix / attention)
 
 
-def configure(shards: int) -> None:
+def configure(shards: int, sink: bool = False) -> None:
     """Set the process-global KV shard count (EngineConfig.kv_shards; the engine calls this before it builds any
-    region): 4 (profile X, AGENTX_2CHIP: tp 8) or 2 (PD_PREFILL_4C: tp 4). Every function here reads KV_SHARDS /
-    TOK_PER_SB at call time, so traced graphs bake the value; one process serves one value."""
-    global KV_SHARDS, TOK_PER_SB
+    region): 4 (profile X, AGENTX_2CHIP: tp 8) or 2 (PD_PREFILL_4C, PD_DECODE_8C: tp 4), and the discarded-write
+    block (EngineConfig.kv_sink: SINK_BLOCK 1, else NULL 0). Every function here reads KV_SHARDS / TOK_PER_SB /
+    SINK_BLOCK at call time, so traced graphs bake the values; one process serves one value."""
+    global KV_SHARDS, TOK_PER_SB, SINK_BLOCK
     if shards not in (2, 4):
         raise ValueError(f"kv_shards {shards}: the sharded QSA cache supports 2 or 4 shards per KV head")
     KV_SHARDS = shards
     TOK_PER_SB = Q.BLOCK_SIZE * shards
+    SINK_BLOCK = 1 if sink else Q.NULL_BLOCK
 
 
 def dense(C: int) -> bool:
@@ -104,8 +115,8 @@ def dense(C: int) -> bool:
 # ----------------------------------------------------------------------------- local addressing
 def local_token_slots(lbt, positions, shard, valid=None, width: int = Q.BLOCK_SIZE):
     """lbt [B, LB] local block table, positions [B, Tq] -> (flat local token slots [B, Tq], owner mask [B, Tq]).
-    Tokens not owned by this shard (or not valid) map to the NULL block (slot p % 32 of block 0).
-    width R: slots of the raw-key ring (block * R + p % R)."""
+    Tokens not owned by this shard (or not valid) map to the SINK block (slot p % width of block SINK_BLOCK: NULL
+    without a sink). width R: slots of the raw-key ring (block * R + p % R)."""
     LB = lbt.shape[-1]
     pos = positions.long().clamp_min(0)
     blk = pos // Q.BLOCK_SIZE
@@ -113,7 +124,7 @@ def local_token_slots(lbt, positions, shard, valid=None, width: int = Q.BLOCK_SI
     phys = torch.gather(lbt.long(), 1, (blk // KV_SHARDS).clamp_max(LB - 1))
     slots = phys * width + pos % width
     ok = own if valid is None else own & valid
-    return torch.where(ok, slots, pos % width), own
+    return torch.where(ok, slots, SINK_BLOCK * width + pos % width), own
 
 
 def local_group_ids(n_local: int, shard, device):
@@ -143,7 +154,7 @@ def local_positions(n_tok: int, shard, device):
 
 def compress_write(cache, w, rope_tab, lbt, shard, pos, raw_k, g_first, n_groups, seq_end):
     """Owner-only `Q.indexer_compress_write`: groups [g_first, g_first + n_groups) (global ids) written iff this
-    step completes them (start <= 4g + 3 < seq_end) and this shard owns them, else the NULL block; this step's raw
+    step completes them (start <= 4g + 3 < seq_end) and this shard owns them, else the SINK block; this step's raw
     keys pos [B, Tq] / raw_k [B * Tq, 128] then go to the owner's raw-key ring when they are in the open group at
     seq_end."""
     dev = lbt.device
@@ -160,9 +171,9 @@ def compress_write(cache, w, rope_tab, lbt, shard, pos, raw_k, g_first, n_groups
     last = g * Q.RATIO + Q.RATIO - 1
     gvalid = ((last < seq_end.long()[:, None]) & (last >= pos[:, :1].long())
               & (owner == shard.view(1, 1).long()))
-    cslots = Q.group_slots(lbt, lg, gvalid)
+    cslots = torch.where(gvalid, Q.group_slots(lbt, lg), SINK_BLOCK * GPB + lg % GPB)  # else the SINK block
     Q.cache_write(cache["comp"], cslots, comp)
-    wslots = torch.where(Q.ring_keep(pos, seq_end), own, pos.long().clamp_min(0) % R)  # else NULL block
+    wslots = torch.where(Q.ring_keep(pos, seq_end), own, SINK_BLOCK * R + pos.long().clamp_min(0) % R)  # else SINK
     Q.cache_write(cache["raw"], wslots, raw_k.reshape(-1, Q.IDX_DIM))
     return comp
 
@@ -279,12 +290,39 @@ def _make_count_kernels():
 _COUNT_NKI = _make_count_kernels()  # built at import time: defining an nki.jit kernel while dynamo traces fails
 
 
+COUNT_NCAND = 2048                     # qsa_sharded_count_nki.NCAND: candidates per row the counting kernel takes
+COUNT_PAD_GID = float(2 ** 17)         # gid of a padded candidate (kv_shards 2): > every real gid, value _NEG
+
+
+def count_pad(v, g, n_pad: int):
+    """Rows v / g [n, N] fp32 (N <= COUNT_NCAND) -> [n_pad, COUNT_NCAND]: the candidates padded with value _NEG / gid
+    COUNT_PAD_GID (kv_shards 2: the 2 shards' 1,024 candidates; a padded candidate is never above or tied with an `on`
+    threshold, which is > _NEG, so thr / on / G* are unchanged), then the rows padded with copies of row 0 (the
+    counting kernel's rows per launch are a power of two; the copies' outputs are dropped)."""
+    n, N = v.shape
+    if N < COUNT_NCAND:
+        v = torch.cat([v, torch.full((n, COUNT_NCAND - N), Q._NEG, dtype=v.dtype, device=v.device)], -1)
+        g = torch.cat([g, torch.full((n, COUNT_NCAND - N), COUNT_PAD_GID, dtype=g.dtype, device=g.device)], -1)
+    if n_pad > n:
+        v = torch.cat([v, v[:1].expand(n_pad - n, -1)], 0)
+        g = torch.cat([g, g[:1].expand(n_pad - n, -1)], 0)
+    return v.contiguous(), g.contiguous()
+
+
+def count_launch_rows(n: int) -> int:
+    """Rows one counting-kernel launch runs for n <= COUNT_NKI_ROWS rows: the next power of two >= max(n, 2) (the
+    kernel splits rows over the 2 programs and each program's rows over 128 / rows-per-program partitions)."""
+    return max(2, 1 << (n - 1).bit_length())
+
+
 def count_threshold_nki(cv, cg, gid_bits: int):
     """`count_threshold`'s (thr, on, g_star), bit for bit, from one NKI kernel launch on the LNC2 grid
-    (`qsa_sharded_count_nki`, radix-16 digits): cv / cg [B, Tq, 2048] fp32. Served at decode B = 4 / 8 (select "nki")
-    and B = 2 ... 64 (select "radix"). At most COUNT_NKI_ROWS rows per launch: the kernel's per-partition partial counts
-    are bf16, exact up to 256 candidates per partition (2,048 / (128 / (rows / 2)) <= 256 for <= 32 rows); more rows
-    run as several launches. A gid width without a kernel (CPU-only host) raises: there is no fallback."""
+    (`qsa_sharded_count_nki`, radix-16 digits): cv / cg [B, Tq, N] fp32 (N = 2,048 at kv_shards 4, 1,024 at 2: padded,
+    `count_pad`). Served at decode B = 4 / 8 (select "nki") and B = 2 ... 64 (select "radix"). At most COUNT_NKI_ROWS
+    rows per launch: the kernel's per-partition partial counts are bf16, exact up to 256 candidates per partition
+    (2,048 / (128 / (rows / 2)) <= 256 for <= 32 rows); more rows run as several launches, each padded to a power of
+    two rows (`count_launch_rows`: an MTP verify step's 24 rows run as 32). A gid width without a kernel (CPU-only
+    host) raises: there is no fallback."""
     kern = _COUNT_NKI.get(gid_bits)
     if kern is None:
         raise RuntimeError(f"count_threshold_nki needs the NKI kernel for gid_bits={gid_bits} (have "
@@ -293,7 +331,12 @@ def count_threshold_nki(cv, cg, gid_bits: int):
     R = B * Tq
     v, g = cv.reshape(R, N), cg.reshape(R, N)
     n = min(R, COUNT_NKI_ROWS)
-    out = _cat([kern[2](v[r:r + n], g[r:r + n]) for r in range(0, R, n)]).view(B, Tq, 3)
+    outs = []
+    for r in range(0, R, n):
+        m = min(n, R - r)
+        vp, gp = count_pad(v[r:r + m], g[r:r + m], count_launch_rows(m))
+        outs.append(kern[2](vp, gp)[:m])
+    out = _cat(outs).view(B, Tq, 3)
     return out[..., 0:1], out[..., 1:2] > 0.5, out[..., 2:3]
 
 
@@ -920,19 +963,21 @@ def _mask4(scores, positions, gid):
 
 def select_masked4(masked, positions, shard, topk_fn, ag, count_fn):
     """select_count4's (groups, valid) from the masked values (`_mask4`, or the NKI scores kernel's output) with int32
-    index math (topk_fn: an int32-index top-k): gid[li] = li + 3 (li & -8) + 8 s, the open group by shifts and masks,
-    valid as one compare of the slot index against a per-group limit. Exact integers: local indices < 2^14, gids <
-    2^17, positions < 2^18."""
+    index math (topk_fn: an int32-index top-k): gid[li] = li + (S - 1) (li & -8) + 8 s (S = KV_SHARDS: the
+    `local_group_ids` formula), the open group's local id ((og >> log2 S) & -8) + (og & 7) by shifts and masks, valid
+    as one compare of the slot index against a per-group limit. Exact integers: local indices < 2^15, gids < 2^17,
+    positions < 2^19."""
     B, Tq, NL = masked.shape
-    p1 = positions.to(torch.int32) + 1                                   # p + 1 < 2^18: exact int32
+    p1 = positions.to(torch.int32) + 1                                   # p + 1 < 2^19: exact int32
     og = torch.bitwise_right_shift(p1, 2)                                # (p + 1) // 4: open group = #visible groups
     lv, li = topk_fn(masked, K_SEL)                                      # local exact top-512, int32 indices
     s32 = shard.to(torch.int32)
-    lgid = (li + 3 * torch.bitwise_and(li, -GPB) + s32.view(1, 1, 1) * GPB).to(torch.float32)  # = gid[li], exact
+    lgid = (li + (KV_SHARDS - 1) * torch.bitwise_and(li, -GPB) + s32.view(1, 1, 1) * GPB).to(torch.float32)  # gid[li]
     cv, cg = _gather_candidates(lv, lgid, ag)
     thr, on, g_star = count_fn(cv, cg, _gid_bits(NL))
     gvalid = (lv > thr) | ((lv == thr) & on & (lgid <= g_star))
-    og_local = torch.bitwise_and(torch.bitwise_right_shift(og, 2), -GPB) + torch.bitwise_and(og, GPB - 1)
+    sh = KV_SHARDS.bit_length() - 1                                      # log2 S: og // (8 S) * 8 = (og >> log2 S) & -8
+    og_local = torch.bitwise_and(torch.bitwise_right_shift(og, sh), -GPB) + torch.bitwise_and(og, GPB - 1)
     own = torch.bitwise_and(torch.bitwise_right_shift(og, 3), KV_SHARDS - 1) == s32.view(1, 1)  # og's owner shard
     tail = torch.where(own, torch.bitwise_and(p1, Q.RATIO - 1), 0)      # (p + 1) % 4 own tail tokens, else 0
     groups = torch.cat([torch.where(gvalid, li, 0), og_local[..., None]], dim=-1)
@@ -986,8 +1031,29 @@ def _topk_radix_vi32(x, k, kernel="topkv"):
                            f"power of 2, nki importable): x {tuple(x.shape)}, k {k}")
     shp = x.shape
     lnc = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
-    idx, val = _DECODE_NKI[kernel][lnc](x.reshape(-1, shp[-1]).float().contiguous())
+    xr = x.reshape(-1, shp[-1]).float()
+    R = xr.shape[0]
+    Rp = radix_launch_rows(R, lnc)
+    if Rp > R:  # copies of row 0, dropped below
+        xr = torch.cat([xr, xr[:1].expand(Rp - R, -1)], 0)
+    idx, val = _DECODE_NKI[kernel][lnc](xr.contiguous())
+    if Rp > R:
+        idx, val = idx[:R], val[:R]
     return val.reshape(*shp[:-1], k), idx.reshape(*shp[:-1], k)
+
+
+RADIX_TILE = 8  # qsa_decode_select_nki.RT: rows per tile of the radix select kernel
+
+
+def radix_launch_rows(R: int, nprog: int = 2) -> int:
+    """Rows the radix select launch runs for R rows: R when its 8-row tiles split evenly over the LNC programs (or
+    fit one tile), else R padded up to the next multiple of 8 nprog (an MTP verify step's 24 rows -> 32: 3 tiles would
+    give the programs 2 and 1; padded, both run 2, the same latency as the busier program's 2)."""
+    tiles = -(-R // RADIX_TILE)
+    if tiles <= 1 or tiles % nprog == 0:
+        return R
+    m = RADIX_TILE * nprog
+    return -(-R // m) * m
 
 
 def decode_selection(B: int, select_impl: str):
@@ -1142,13 +1208,25 @@ def _rows(x, r, n, n_pad):
     return x if n == n_pad else torch.cat([x, x[:1].expand(n_pad - n, *x.shape[1:])], 0)
 
 
+SCORES_MAX_NLB = 2048  # qsa_decode_scores: a row's scores fit one PSUM bank (NLB <= 2,048 local blocks per launch)
+
+
 def decode_masked_nki(q_idx, comp, lbt, positions, gid):
     """The rank's masked indexer values [B, 1, NL] fp32 (`_mask4` of the fp32 scores) from the NKI scores kernel
-    (`qsa_sharded_decode_nki.qsa_decode_scores`, one launch per 64 rows): no gathered context, no fp32 upcast."""
+    (`qsa_sharded_decode_nki.qsa_decode_scores`, one launch per 64 rows): no gathered context, no fp32 upcast. More
+    than SCORES_MAX_NLB local blocks (kv_shards 2 at C 262k: 4,096) run as consecutive column chunks, each with its
+    block-table columns and its slice of the gid table (the kernel masks and tie-breaks by the gid values it is given,
+    and its outputs are the chunk's local groups in order), concatenated: the same values as one launch."""
     B = q_idx.shape[0]
     pos = positions.reshape(B)
-    out = [_decode_kernel("scores")[DECODE_PROGRAMS](*decode_scores_args(
-        _rows(q_idx, r, n, m), comp, _rows(lbt, r, n, m), _rows(pos, r, n, m), gid))[:n] for r, n, m in _row_launches(B)]
+    NLB = lbt.shape[-1]
+    cols = [(c0, min(NLB, c0 + SCORES_MAX_NLB)) for c0 in range(0, NLB, SCORES_MAX_NLB)]
+    out = []
+    for r, n, m in _row_launches(B):
+        q_r, lbt_r, pos_r = _rows(q_idx, r, n, m), _rows(lbt, r, n, m), _rows(pos, r, n, m)
+        parts = [_decode_kernel("scores")[DECODE_PROGRAMS](*decode_scores_args(
+            q_r, comp, lbt_r[:, c0:c1], pos_r, gid[c0 * GPB:c1 * GPB]))[:n] for c0, c1 in cols]
+        out.append(parts[0] if len(parts) == 1 else torch.cat(parts, -1))
     return _cat(out).view(B, 1, -1)
 
 
@@ -1679,7 +1757,7 @@ def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache) -> d
     shard = torch.tensor([1], dtype=torch.int64)
     gid = gid_table(n_local, 1)
     q_idx = torch.randn(rows, Q.IDX_HEADS, Q.IDX_DIM, generator=g).to(torch.bfloat16)
-    q12 = torch.randn(rows, KV_SHARDS * 3, Q.HEAD_DIM, generator=g).to(torch.bfloat16)
+    q12 = torch.randn(rows, 12, Q.HEAD_DIM, generator=g).to(torch.bfloat16)  # the KV head's 12 Q heads (any KV_SHARDS)
     lbt_d, pos_d, shard_d, gid_d = lbt.to(device), pos.to(device), shard.to(device), gid.to(device)
 
     def fail(what, got, want):
