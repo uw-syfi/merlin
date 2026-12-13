@@ -80,13 +80,18 @@ the same allocations). Pool sizes are region input shapes: keep them fixed acros
   C = 16384. Unchanged: the admission bound (`profiles.context_error`: prompt + largest prefill bucket - 1 within
   the largest context bucket; now more than the bucket choice needs, and it still keeps padded rows' positions
   inside the rope table) and the warm-up grid (every prefill T with C ≥ T), so no new shape is compiled.
-- prefill MoE row mask (round 10, `ops/moe.md`): the prefill-like forwards (`prefill`, `mtp_prefill`) take the step
-  input `moe_live` = `program.moe_live_rows(lay, busy, T)`, fp32 with one value per world-gathered MoE row in
-  `world_gather_rows` order. It is 1.0 for the rows of groups with a chunk (a busy group's pad tail included) and
-  0.0 for an idle group's rows. The MoE stage multiplies the router's top-k weights by it, so idle groups' rows get
-  no routed-expert work; busy rows are bitwise unchanged. `prefill_step` builds it once per step on the host from
-  `items` (identical on every rank) and passes it to both forwards. `run_regions` gives a prefill-like forward
-  without it (warm-up, calibration, `decode_bench`) an all-ones mask of the same shape. Decode has no such input.
+- MoE row mask (round 10, `ops/moe.md`; every phase since plan 49): every forward takes the step input `moe_live` =
+  `program.moe_live_rows(lay, live, n)`, fp32 with one value per MoE row in `world_gather_rows` order (decode: the
+  deduplicated world block's order when `dedup_rows` applies). It is 1.0 for real rows and 0.0 for padded ones: an
+  idle group's rows, a chunk's pad tail (rows past its tokens), a decode batch's padding requests. The MoE stage
+  multiplies the router's top-k weights by it, so padded rows get no routed-expert work; real rows' weights are
+  bitwise unchanged. Why the pad rows too (plan 49, j190): padded rows compute on memory nobody owns (stale KV past
+  seq_end, the NULL block every non-owner shard writes, scratch slot 0), and the routed kernels' fp32 sum order for a
+  real row follows the expert schedule of all rows (`moe_gathered_fp8` assigns blocks to its two programs in expert
+  order, `moe_active_fp8_tkg` active-list positions), so a padded row that added an expert block regrouped real rows'
+  sums: greedy ids depended on stale pool contents and drifted between processes. `prefill_step` builds the mask
+  from `items`, `decode_step` and the MTP draft steps from the batches (identical on every rank); `run_regions` gives
+  a forward without it (warm-up, calibration, `decode_bench`) an all-ones mask of the same shape.
 - decode: per group a batch padded to the decode bucket of the largest group batch; L = k+1 rows per request.
 - All groups run the same shapes (SPMD); idle rows point at slot 0 / block 0.
 

@@ -80,3 +80,74 @@ def test_window_step_inputs_and_advance():
     assert seen["positions"][0].item() == 764
     none, env3 = e.prefill_windows([[None] * 4] * 4, advance=False, read=False)
     assert none is None and "next_ids" in env3
+
+
+def test_window_step_nki_wy_needs_full_continued_windows():
+    """gdn_prefill "nki_wy" chains a continued request inside the kernel over contiguous rows: a chunk may only
+    continue its request's full previous window (the other impls take any consecutive chunks)."""
+    import dataclasses
+
+    import pytest
+
+    for wy in (False, True):
+        e, _ = _shell(own=1)
+        if wy:
+            e.ecfg = dataclasses.replace(e.ecfg, impls=dict(e.ecfg.impls, gdn_prefill="nki_wy"))
+        A = e.state.allocs[1]
+        r1, r2 = A.new_request(), A.new_request()
+        ok = [[None] * 4, [(r1, [3] * 512), (r1, [4] * 10), (r2, [5] * 7), None], [None] * 4, [None] * 4]
+        e.prefill_windows(ok, advance=False)
+        for bad in ([(r1, [3] * 300), (r1, [4] * 10), None, None], [(r1, [3] * 512), (r2, [5] * 7), (r1, [4]), None]):
+            wins = [[None] * 4, bad, [None] * 4, [None] * 4]
+            if wy:
+                with pytest.raises(AssertionError, match="nki_wy"):
+                    e.prefill_windows(wins, advance=False)
+            else:
+                e.prefill_windows(wins, advance=False)
+
+
+def test_window_step_pd_mtp_inputs_and_drafts():
+    """EngineConfig.pd_mtp (profile PD_PREFILL_4C_MTP): the MTP window step follows the target step with the same
+    positions / seq_end / last_row / block table and MoE live rows (pad tails out); a chunk's MTP row t takes token
+    t + 1: the chunk's next token, then its request's first token in the next window, then follow[rid] (its delta
+    continues after the step), else the target step's sampled id of that window read on device (`mtp.fill`: index
+    into next_ids [world, W]). Requests whose delta ended get r.drafts = [d1] (the MTP head's id at the window's last
+    row); continuing ones []. The head's samp rows carry each window's request sampling (sample_k)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig as EC
+
+    e, seen = _shell(own=1)
+    e.ecfg = EC(**dict(PROFILES["PD_PREFILL_4C_MTP"].engine_kwargs(), context_buckets=(65536,)))
+    assert e.ecfg.pd_mtp and e.ecfg.sample_k and not e.ecfg.mtp_k
+    e.hidden = "L47.out"
+    calls = []
+
+    def run_regions(key, inputs, keep=False, hold=()):
+        calls.append((key[0], dict(inputs)))
+        W = inputs["last_row"].shape[0]
+        base = 1000 if key[0] == "prefill" else 5000
+        ids = torch.stack([torch.tensor([base * (1 + r // 4)] * W) + inputs["last_row"] for r in range(16)])
+        e._fwd = dict(phase=key[0], launch_ms=0.0)
+        return {"next_ids" if key[0] == "prefill" else "mtp.next_ids": ids, "L47.out": torch.zeros(1)}
+
+    e.run_regions = run_regions
+    A = e.state.allocs[1]
+    r1, r2, r3 = A.new_request(), A.new_request(), A.new_request()
+    t1, t2, t3 = list(range(100, 100 + 600)), [9, 8, 7], list(range(300, 310))
+    wins = [[None] * 4, [(r1, t1[:512]), (r1, t1[512:]), (r2, t2), (r3, t3)], [None] * 4, [None] * 4]
+    out, env = e.prefill_windows(wins, follow={r3.rid: 4242}, sampling={r2.rid: (0.7, 20, 0.9, 0.25)})
+    (tk, ti), (mk, mi) = calls
+    assert (tk, mk) == ("prefill", "mtp_prefill")
+    for k in ("positions", "seq_end", "last_row", "block_table", "moe_live"):
+        assert torch.equal(ti[k], mi[k]), k
+    assert mi["moe_live"].view(4, 4, 512)[1, :, :].sum(-1).tolist() == [512, 88, 3, 10]  # pad tails out
+    assert mi["next_ids"] is not None and "mtp.hsrc" in mi
+    ids0, fill = mi["mtp.ids0"].view(4, 512), mi["mtp.fill"].view(4, 512)
+    assert ids0[0].tolist() == t1[1:512] + [t1[512]]  # continues in window 1
+    assert ids0[1, :87].tolist() == t1[513:] and ids0[2, :2].tolist() == [8, 7]
+    assert ids0[3, :10].tolist() == t3[1:] + [4242]  # follow: its delta continues after this step
+    W = 4
+    assert fill.view(-1).ge(0).nonzero().view(-1).tolist() == [512 + 87, 1024 + 2]  # deltas of r1, r2 end here
+    assert fill[1, 87].item() == 1 * 4 * W + 1 and fill[2, 2].item() == 1 * 4 * W + 2  # own group 1's row g * tp
+    assert torch.equal(ti["samp"], torch.tensor([[0.0] * 4, [0.0] * 4, [0.7, 20.0, 0.9, 0.25], [0.0] * 4]))
+    assert r1.drafts == [5000 * 2 + 512 + 87] and r2.drafts == [5000 * 2 + 1024 + 2] and r3.drafts == []
+    assert r1.next_tok == 1000 * 2 + 512 + 87 and "mtp.next_ids" in env

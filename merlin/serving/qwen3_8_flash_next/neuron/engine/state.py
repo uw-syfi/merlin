@@ -14,7 +14,7 @@ gb = S * local + shard; logical block j of a request must live on shard j % S (b
 allocator keeps one free list per shard and a refcount per allocated global block: a block is shared by every
 request and prefix-cache entry that references it (incref / decref); it is writable only while its refcount is 1
 (`assert_writable`). With S = 1 (unsharded) global ids are local ids and the behaviour is the seed's.
-No QSA pool is allocated for the MTP layer when mtp_k == 0 (the MTP stages are never built then).
+No QSA pool is allocated for the MTP layer when mtp_k == 0 and pd_mtp is off (the MTP stages are never built then).
 
 Snapshot bank (EngineConfig.snapshot_bank = B > 0): B prefix-snapshot entries per rank in separate device tensors,
 one per GDN conv/ssm and PLE conv pool, each entry laid out like one slot ([B, ...] instead of [num_slots, ...]).
@@ -245,7 +245,7 @@ class StateManager:
         self.pools: dict = {}
         tp = ecfg.tp
         layers = dict(weights["layers"])
-        if "mtp" in weights and ecfg.mtp:  # MTP off: its QSA cache would never be read or written
+        if "mtp" in weights and getattr(ecfg, "mtp_pool", ecfg.mtp):  # MTP off: its cache would never be used
             layers["mtp"] = weights["mtp"]
         for i, lw in layers.items():
             if lw["kind"] == "gdn":

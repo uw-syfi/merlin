@@ -19,6 +19,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.engine.config import DEFAULT_IMPLS
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+from merlin.serving.qwen3_8_flash_next.neuron.tests import test_gdn_prefill_wy as WY
 from merlin.serving.qwen3_8_flash_next.neuron.tests import test_prefill_seq_parallel as SP
 
 WORLD, TP, TW, NW = 8, 4, 128, 4
@@ -30,11 +31,12 @@ DIMS = gdn_ops.GDNDims(hidden=H, hk=HK // TP, hv=HV // TP, dk=16, dv=16, kconv=4
 CFG = SimpleNamespace(hidden_size=H, hc_count=HC, rms_norm_eps=1e-6)
 
 
-def _ecfg(granularity="layer", shared="torch", front="window"):
+def _ecfg(granularity="layer", shared="torch", front="window", gdn="nki"):
     return EngineConfig(layers=tuple(LAYERS), tp=TP, ep=WORLD, world=WORLD, dp_mode="split",
                         tp_collective="reduce_scatter_all_gather", kv_shards=2, prefill_buckets=(T,),
                         context_buckets=(2048,), prefill_varlen="window", prefill_window=TW, granularity=granularity,
-                        impls=dict(DEFAULT_IMPLS, moe_routed="einsum_all", moe_shared=shared, qsa_front=front))
+                        impls=dict(DEFAULT_IMPLS, moe_routed="einsum_all", moe_shared=shared, qsa_front=front,
+                                   gdn_prefill=gdn))
 
 
 class Comm(SP.Comm):
@@ -49,7 +51,7 @@ class Comm(SP.Comm):
         return {"tp": self.tp[r // TP], "kv": self.kv[r // 2]}.get(scope, self.world)
 
 
-def _env(rank, shared="split"):
+def _env(rank, shared="split", wy=False):
     g = torch.Generator().manual_seed(1000)
     gr = torch.Generator().manual_seed(rank % TP)  # vocab / TP shards: the same in every DP group
     t = rank % TP
@@ -64,6 +66,8 @@ def _env(rank, shared="split"):
         env[f"w.L{i}.moe"] = moe_ops.shard_moe_weights(moe, rank, WORLD, ep=WORLD, shared=shared)
         if kind == "gdn":
             env[f"w.L{i}.gdn"] = gdn_ops.prepare_gdn_weights(gdn_ops.shard_gdn_weights(gdn, t, TP, HK, HV), "cpu")
+            if wy:  # gdn_prefill "nki_wy" through the torch emulation of its kernel (its weight layout)
+                env[f"w.L{i}.gdn"] = WY.wy_test_weights(env[f"w.L{i}.gdn"])
             env[f"gdn_conv.L{i}"], env[f"gdn_ssm.L{i}"] = gdn_ops.new_state_pools(4, DIMS, "cpu")
         else:
             gq = torch.Generator().manual_seed(77 + i)
@@ -119,11 +123,12 @@ def _front_select_stub(scores, positions, block_table, kv_shard, tp_rank, *, ag,
     return torch.zeros(1, T, 1, dtype=torch.int32), torch.zeros(1, T, 4, dtype=torch.bool)
 
 
-def _run(steps, monkeypatch, granularity="block", own=False, front="window", regroup=None):
+def _run(steps, monkeypatch, granularity="block", own=False, front="window", regroup=None, wy=False):
     """steps: per step, per group, W window entries. -> per rank: per step (next ids [W], last-layer full rows) and
     the final GDN pools. granularity "op": the front as its per-window stages (stand-ins equal to the front's); own: moe_shared
     "torch_own" (the whole shared expert on the rank's own rows after the reduce-scatter); regroup: the stage list
-    built at `granularity` grouped at this granularity (Engine.set_granularity after construction)."""
+    built at `granularity` grouped at this granularity (Engine.set_granularity after construction); wy: gdn_prefill
+    "nki_wy" (one fused call over the windows, its kernel emulated in torch)."""
     comm = Comm()
     comm.patch(monkeypatch)
     monkeypatch.setattr(qsa_sh, "prefill_front", _front_stub)
@@ -135,7 +140,8 @@ def _run(steps, monkeypatch, granularity="block", own=False, front="window", reg
     gdn_prefill = gdn_ops.gdn_prefill
     monkeypatch.setattr(gdn_ops, "gdn_prefill", lambda *a, impl=None, **k: gdn_prefill(*a, impl="torch", **k))
     monkeypatch.setattr(gdn_ops, "gdn_dims", lambda cfg, tp: DIMS)
-    ecfg = _ecfg(granularity, "torch_own" if own else "torch", front)
+    monkeypatch.setitem(gdn_ops._KWY, "k", WY.WyEmul(DIMS))
+    ecfg = _ecfg(granularity, "torch_own" if own else "torch", front, "nki_wy" if wy else "nki")
     weights = {"layers": {i: {"kind": k} for i, k in LAYERS.items()}}
     last = f"L{max(LAYERS)}.out"
     keep = ("next_ids", last)
@@ -153,10 +159,10 @@ def _run(steps, monkeypatch, granularity="block", own=False, front="window", reg
     def rank_main(rank):
         try:
             comm.tls.rank = rank
-            static = _env(rank, "replicate" if own else "split")
+            static = _env(rank, "replicate" if own else "split", wy)
             res = []
             for st in steps:
-                live = P.moe_live_windows([[it is not None for it in grp] for grp in st], TW)
+                live = P.moe_live_windows([[0 if it is None else it[3] for it in grp] for grp in st], TW)
                 env = dict(static) | _step_inputs(st[rank // TP], ids_of) | {"moe_live": live}
                 for r in regions:
                     env.update(zip(r.outputs, r.fn(*[env[k] for k in r.inputs])))
@@ -214,6 +220,7 @@ def test_window_config_checks():
 
     ok = _ecfg()
     assert ok.prefill_varlen == "window" and P.moe_live_windows([[True, False]], 2).tolist() == [1, 1, 0, 0]
+    assert P.moe_live_windows([[1, 0, 2], [None, 2, False]], 2).tolist() == [1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0]
     for bad in (dict(prefill_buckets=(256,)), dict(moe_dispatch="all_to_all"), dict(kv_shards=1, prefill_varlen="window"),
                 dict(dp_mode="replicate")):
         kw = dict(layers=tuple(LAYERS), tp=TP, ep=WORLD, world=WORLD, dp_mode="split",
@@ -221,6 +228,13 @@ def test_window_config_checks():
                   context_buckets=(2048,), prefill_varlen="window", prefill_window=TW) | bad
         with pytest.raises(ValueError):
             EngineConfig(**kw)
+    base = dict(layers=tuple(LAYERS), tp=TP, ep=WORLD, world=WORLD, dp_mode="split",
+                tp_collective="reduce_scatter_all_gather", kv_shards=2, prefill_buckets=(T,), context_buckets=(2048,),
+                prefill_window=TW)
+    assert EngineConfig(**base, prefill_varlen="window", pd_mtp=True).mtp_pool
+    for bad in (dict(prefill_varlen="off", prefill_buckets=(T,), kv_shards=2), dict(prefill_varlen="window", load_mtp=False)):
+        with pytest.raises(ValueError, match="pd_mtp"):
+            EngineConfig(**(base | bad | dict(pd_mtp=True)))
 
 
 def test_window_op_granularity_and_own_rows(monkeypatch):
@@ -281,3 +295,175 @@ def test_window_kv_once_program(monkeypatch):
     with pytest.raises(ValueError, match="kv_once"):
         EngineConfig(layers=tuple(LAYERS), tp=TP, ep=WORLD, world=WORLD, dp_mode="split", kv_shards=2,
                      prefill_buckets=(T,), context_buckets=(2048,), impls=dict(DEFAULT_IMPLS, qsa_front="packed"))
+
+
+def test_window_gdn_nki_wy(monkeypatch):
+    """gdn_prefill "nki_wy" (plan 40's fused kernel over the step's windows, emulated in torch: the window glue's chunk
+    tables, A's and C's chunks chained inside the kernel) gives the per-window program's ids, last-layer rows and final
+    GDN states to BF16 / GEMM rounding, and the same bits at op and block granularity."""
+    packed = [[[_entry("A", 0), _entry("A", 1), _entry("A", 2), _entry("B", 0)],
+               [_entry("C", 0), _entry("C", 1), _entry("C", 2), _entry("C", 3)]]]
+    order = {0: [("A", 0), ("A", 1), ("A", 2), ("B", 0)], 1: [("C", 0), ("C", 1), ("C", 2), ("C", 3)]}
+    runs = {}
+    for key in (("block", False), ("block", True), ("op", True)):
+        with monkeypatch.context() as mp:
+            runs[key] = _run(packed, mp, key[0], wy=key[1])
+    for rank in range(WORLD):
+        (i0, r0), (i1, r1), (i2, r2) = (runs[k][rank][0][0] for k in (("block", False), ("block", True), ("op", True)))
+        assert torch.equal(i1, i2) and torch.equal(r1, r2), rank
+        valid = torch.cat([torch.arange(k * TW, k * TW + CHUNKS[seg][1][c][1])
+                           for k, (seg, c) in enumerate(order[rank // TP])])
+        rel = float((r1[valid].float() - r0[valid].float()).norm() / r0[valid].float().norm())
+        assert rel < 1e-2, (rank, rel)
+        assert float((i0 == i1).float().mean()) >= 0.75, (rank, i0, i1)
+        for name, t in runs[("block", True)][rank][1].items():
+            t0 = runs[("block", False)][rank][1][name][1:3].float()
+            assert float((t[1:3].float() - t0).norm() / t0.norm()) < 1e-2, (rank, name)
+
+
+# ---- EngineConfig.pd_mtp: the MTP layer as a window step after the target step (the P/D record's "mtp" KV and d1)
+def _causal_back(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl):
+    """Causal row mixing (attention's dependence: row t sees rows <= t only), gated, o_proj partial."""
+    return ((SP._causal_mean(q.float()) * torch.sigmoid(gate.float())) @ o_w.float()).to(q.dtype)
+
+
+def _mtp_env(rank):
+    g = torch.Generator().manual_seed(2000)
+    gr = torch.Generator().manual_seed(rank % TP)
+    _, moe = SP._real_layer_weights(9)
+    return {"w.Lmtp.attn_hc": SP._hc_w(g), "w.Lmtp.mlp_hc": SP._hc_w(g), "w.Lmtp.final_hc": SP._hc_w(g, inject=False),
+            "w.Lmtp.moe": moe_ops.shard_moe_weights(moe, rank, WORLD, ep=WORLD, shared="split"),
+            "w.Lmtp.qsa": {"q": torch.randn(H, H, generator=g) / H ** 0.5, "g": torch.randn(H, H, generator=g) / H ** 0.5,
+                           "o_proj": (torch.randn(H, H, generator=gr) / H ** 0.5 / TP).to(SP.BF)},
+            "w.Lmtp.pre": {"fc_embedding": (torch.randn(H, H, generator=g) / H ** 0.5).to(SP.BF),
+                           "fc_hidden": (torch.randn(H, H, generator=g) / H ** 0.5).to(SP.BF),
+                           "norm_embedding": torch.zeros(H, dtype=SP.BF),
+                           "norm_hidden": torch.zeros(HC * H, dtype=SP.BF)},
+           "qsa_cache.Lmtp": {}}
+
+
+def _mtp_inputs(wins, ids_of, g, garbage):
+    """mtp.ids0 / mtp.fill of a group's windows (Engine._mtp_window_inputs' rule; a segment's last chunk takes the
+    target's id at its last row); garbage: a generator filling every padded row's token with random ids."""
+    ids, fill = [], []
+    for w, it in enumerate(wins):
+        row, f = [], [-1] * TW
+        if it is not None:
+            seg, c, start, n, _ = it
+            last = c == len(CHUNKS[seg][1]) - 1
+            row = ids_of[seg][start + 1:start + n + (0 if last else 1)].tolist() + ([0] if last else [])
+            if last:
+                f[n - 1] = g * TP * NW + w
+        pad = TW - len(row)
+        tail = torch.randint(1, V, (pad,), generator=garbage).tolist() if garbage is not None else [0] * pad
+        ids += row + tail
+        fill += f
+    return {"mtp.ids0": torch.tensor(ids, dtype=torch.int32), "mtp.fill": torch.tensor(fill, dtype=torch.int64)}
+
+
+def _run_mtp(steps, monkeypatch, garbage=None):
+    """The target window step then the MTP window step (build_mtp_stages "mtp_prefill" at block granularity) per step,
+    8 threads. garbage: seed of random tokens in the MTP step's padded rows and random values in the padded rows of
+    its hidden input (the rank's own window past its chunk). -> per rank, per step: (target ids [W], MTP ids [W], the
+    MTP layer's full rows, mtp.ids)."""
+    comm = Comm()
+    comm.patch(monkeypatch)
+    monkeypatch.setattr(qsa_sh, "prefill_front", _front_stub)
+    monkeypatch.setattr(qsa_sh, "prefill_back", _causal_back)
+    gdn_prefill = gdn_ops.gdn_prefill
+    monkeypatch.setattr(gdn_ops, "gdn_prefill", lambda *a, impl=None, **k: gdn_prefill(*a, impl="torch", **k))
+    monkeypatch.setattr(gdn_ops, "gdn_dims", lambda cfg, tp: DIMS)
+    ecfg = _ecfg("block")
+    ecfg.load_mtp = ecfg.pd_mtp = True
+    weights = {"layers": {i: {"kind": k} for i, k in LAYERS.items()}, "mtp": {"kind": "qsa"}}
+    last = f"L{max(LAYERS)}.out"
+    stages = P.build_stages(ecfg, CFG, weights, "prefill")
+    assert "hidden.full" not in {s.name for s in stages}  # window mode: the MTP step reads each rank's own rows
+    mst = P.build_mtp_stages(ecfg, CFG, weights, "mtp_prefill")
+    assert "Lmtp.full" not in {s.name for s in mst} and mst[0].name == "mtp.fill"
+    comp = [lambda f: f]
+
+    def regs(st, keep):
+        return [P.compile_region(r, compile_fn=comp[0]) for r in P.group_regions(st, "block", keep)]
+
+    tregs, mregs = regs(stages, ("next_ids", last)), regs(mst, ("mtp.next_ids", "Lmtp.out", "mtp.ids"))
+    g0 = torch.Generator().manual_seed(3)
+    ids_of = {s: torch.randint(1, V, (600,), generator=g0, dtype=torch.int32) for s in "ABC"}
+    out, err = {}, []
+
+    def rank_main(rank):
+        try:
+            comm.tls.rank = rank
+            g, t = rank // TP, rank % TP
+            static = _env(rank) | _mtp_env(rank)
+            res = []
+            for k, st in enumerate(steps):
+                live = P.moe_live_windows([[0 if it is None else it[3] for it in grp] for grp in st], TW)
+                inp = _step_inputs(st[g], ids_of)
+                env = dict(static) | inp | {"moe_live": live}
+                for r in tregs:
+                    env.update(zip(r.outputs, r.fn(*[env[x] for x in r.inputs])))
+                hs = env[last].clone()
+                gen = None
+                if garbage is not None:
+                    gen = torch.Generator().manual_seed(garbage + 10 * k + g)
+                    own = st[g][t]
+                    n = 0 if own is None else own[3]
+                    hs[n:] = (torch.randn(TW - n, hs.shape[1], generator=torch.Generator().manual_seed(garbage + rank))
+                              * 5).to(hs.dtype)
+                menv = dict(static) | {x: inp[x] for x in ("positions", "seq_end", "last_row", "block_table")} | \
+                    _mtp_inputs(st[g], ids_of, g, gen) | {"next_ids": env["next_ids"], "mtp.hsrc": hs, "moe_live": live}
+                for r in mregs:
+                    menv.update(zip(r.outputs, r.fn(*[menv[x] for x in r.inputs])))
+                res.append((env["next_ids"].reshape(WORLD, -1)[g * TP].clone(),
+                            menv["mtp.next_ids"].reshape(WORLD, -1)[g * TP].clone(),
+                            comm.tp[g].all_gather(rank, menv["Lmtp.out"]), menv["mtp.ids"].clone()))
+            out[rank] = res
+        except BaseException as e:  # noqa: BLE001
+            err.append(e)
+            for grp in (comm.world, *comm.tp, *comm.kv):
+                grp.bar.abort()
+
+    th = [threading.Thread(target=rank_main, args=(r,)) for r in range(WORLD)]
+    for t_ in th:
+        t_.start()
+    for t_ in th:
+        t_.join()
+    if err:
+        raise err[0]
+    return out
+
+
+def test_window_mtp_step(monkeypatch):
+    """The MTP window step: a segment's last chunk's last row takes the target step's id (mtp.fill, on device); packed
+    chunks give each chunk the MTP ids and rows of the same chunks run one per step; garbage in every padded row of
+    the MTP step (tokens, and the hidden input past the chunk) leaves the real rows and the drafts bitwise equal (row
+    isolation of the MTP path: own-row hidden alignment, causal mixing, per-row ops; the expert-schedule side of pad
+    rows, plan 49: test_moe_pad_rows_window, and the engine hands the MTP step the target's live rows with pad tails
+    out: test_engine_window_step)."""
+    packed = [[[_entry("A", 0), _entry("A", 1), _entry("A", 2), _entry("B", 0)],
+               [_entry("C", 0), _entry("C", 1), _entry("C", 2), _entry("C", 3)]]]
+    order = {0: [("A", 0), ("A", 1), ("A", 2), ("B", 0)], 1: [("C", 0), ("C", 1), ("C", 2), ("C", 3)]}
+    alone = [[[_entry(*order[g][k])] + [None] * (NW - 1) for g in (0, 1)] for k in range(4)]
+    with monkeypatch.context() as mp:
+        p = _run_mtp(packed, mp)
+    with monkeypatch.context() as mp:
+        pg = _run_mtp(packed, mp, garbage=99)
+    with monkeypatch.context() as mp:
+        a = _run_mtp(alone, mp)
+    for rank in range(WORLD):
+        g = rank // TP
+        tid, mid, rows, mids = p[rank][0]
+        tid_g, mid_g, rows_g, mids_g = pg[rank][0]
+        assert torch.equal(tid, tid_g) and torch.equal(mid, mid_g), rank
+        for w, (seg, c) in enumerate(order[g]):
+            n = CHUNKS[seg][1][c][1]
+            rs = slice(w * TW, w * TW + n)
+            assert torch.equal(rows[rs], rows_g[rs]) and torch.equal(mids[rs], mids_g[rs]), (rank, seg, c)
+            if n < TW:  # garbage went in
+                assert not torch.equal(mids[w * TW + n:(w + 1) * TW], mids_g[w * TW + n:(w + 1) * TW])
+            if c == len(CHUNKS[seg][1]) - 1:  # the delta's last row: token c1 = the target's id of the window
+                assert int(mids[w * TW + n - 1]) == int(tid[w]), (rank, seg)
+            _, mid_a, rows_a, _ = a[rank][order[g].index((seg, c))]
+            assert int(mid[w]) == int(mid_a[0]), (rank, seg, c)
+            torch.testing.assert_close(rows[rs].float(), rows_a[:n].float(), rtol=1e-2, atol=1e-2)

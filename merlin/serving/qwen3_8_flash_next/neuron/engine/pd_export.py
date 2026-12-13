@@ -1,5 +1,12 @@
 """P/D hand-off (Phase 3): per-request, per-core export of the prefill engine's state, and its import.
 
+THE HAND-OFF FORMAT is plan 56's record (engine/pd_record.py, the schema both engines import; copied unchanged from
+sys/qwen-pd-decode-8c 33a9680): `export_record` / `import_record` (Engine.export_request / import_request) produce
+and consume it, with pd_record's names and zero conventions. The layout below (LAYOUT_VERSION) is this module's
+internal form, which those two convert from / to, and which `merge_group` / `split_group` reshard on the host.
+With EngineConfig.pd_mtp (profile PD_PREFILL_4C_MTP) the record carries the "mtp" layer and drafts [d1]; d2 is the
+decode engine's (see "MTP").
+
 When a prefill segment of a request (its delta, positions [c0, c1)) completes, i.e. the step that wrote its last
 token has run, every core (rank) of the request's attention-DP group exports one RECORD: its own share of what the
 decode engine needs to continue the request. Both engines use the same ks2 head / shard mapping (prefill chip p core t
@@ -59,10 +66,13 @@ the importing group, same layout): k / v / comp rows into the local block of eac
 into ring slot p % R_dst, the state into the request's slot, then a wait. Another TP / KV sharding first rebuilds its
 records on the host: `merge_group` (all cores' records of one group -> the logical view) and `split_group`.
 
-MTP (not exported yet): the decode engine cannot draft without the MTP layer's KV for the delta and d1 / d2; the
-prefill engine runs no MTP layer in window mode today (EngineConfig: window needs mtp_k 0). Once it does, the MTP
-layer's pool "qsa_cache.Lmtp" is exported like any QSA layer (kv / open_keys "Lmtp") and meta.drafts carries d1
-(and d2 when computed); plan 48's notes spec what is missing.
+MTP: with EngineConfig.pd_mtp the prefill engine runs the MTP layer as a window step after every target step
+(Engine.prefill_windows: row t = target hidden t + token t + 1; a delta's last row takes the sampled y1 on device), so
+its pool "qsa_cache.Lmtp" (a ring of 4) holds the delta's MTP KV and is exported like any QSA layer (kv / open_keys
+"Lmtp"; pd_record's "mtp"), and r.drafts = [d1] (the MTP head at the delta's last row) travels as meta.drafts. d2 needs
+an MTP decode step over d1 (the sharded decode front at kv_shards 2), which the prefill engine does not run: the
+decode engine's first verify of an imported request runs k = 1, or it drafts d2 itself. Without pd_mtp: no "mtp"
+layer, drafts [].
 """
 
 from __future__ import annotations
@@ -421,3 +431,106 @@ def split_group(logical: dict, tp: int, kv_shards: int) -> list:
         meta_t = dict(m, src=dict(m["src"], tp=tp, kv_shards=S), core=dict(rank=None, tp_rank=t, kv_shard=s, kv_head=h))
         out.append({"meta": meta_t, "kv": kv, "open_keys": open_keys, "gdn": gdn, "ple": ple})
     return out
+
+
+# ---- plan 56's hand-off record (engine/pd_record.py, the schema both sides import; copied unchanged from 33a9680)
+def _rec_layer(L: str) -> str:
+    return L[1:]  # pool layer name "L3" / "Lmtp" -> record key "3" / "mtp"
+
+
+def export_record(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn) -> tuple[dict, dict | None]:
+    """This core's pd_record (meta, arrays) of request r's delta [c0, r.seq_len): the PD_PREFILL_4C side of the
+    hand-off (`export_request`'s copies, then pd_record's names and zero conventions: k / v rows outside [c0, c1) and
+    compressed groups not complete below 4 floor(c1 / 4) (or ending before c0) zeroed). Ranks outside r's group get
+    (meta, None). meta: the fields the engine does not hold (session, sampling: temperature / top_k / top_p, seed).
+    drafts: r.drafts ([d1] with EngineConfig.pd_mtp, whose "qsa_cache.Lmtp" pool exports as layer "mtp"; else [] and
+    no "mtp" layer)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
+
+    rec = export_request(eng, r, c0, compile_fn=compile_fn)
+    m0 = rec["meta"]
+    c1 = m0["c1"]
+    out = dict(version=PR.VERSION, rid=r.rid, session=None, c0=c0, c1=c1, y1=m0["first_token"],
+               drafts=list(m0["drafts"]), ngram_ctx=list(m0["ngram_ctx"]), temperature=0.0, top_k=0, top_p=1.0,
+               seed=0, tp=eng.ecfg.tp, kv_shards=eng.kv_shards, tp_rank=eng.tp_rank)
+    out.update(meta or {})
+    if m0["core"] is None:
+        return out, None
+    arrays = {}
+    for L, d in rec["kv"].items():
+        jb = d["block_pos"]
+        tok = jb[:, None] * BLOCK + torch.arange(BLOCK)[None]
+        tmask = ((tok >= c0) & (tok < c1)).view(len(jb), BLOCK, 1, 1)
+        glast = jb[:, None] * BLOCK + torch.arange(PR.GPB)[None] * RATIO + RATIO - 1
+        gmask = ((glast >= c0) & (glast < c1 // RATIO * RATIO)).view(len(jb), PR.GPB, 1)
+        n = _rec_layer(L)
+        arrays[f"kv.{n}.blocks"] = jb.clone()
+        arrays[f"kv.{n}.k"] = torch.where(tmask, d["k"], torch.zeros_like(d["k"]))
+        arrays[f"kv.{n}.v"] = torch.where(tmask, d["v"], torch.zeros_like(d["v"]))
+        arrays[f"kv.{n}.comp"] = torch.where(gmask, d["comp"], torch.zeros_like(d["comp"]))
+        arrays[f"raw.{n}.pos"] = rec["open_keys"][L]["pos"].clone()
+        arrays[f"raw.{n}.keys"] = rec["open_keys"][L]["raw"].clone()
+    for sec in ("gdn", "ple"):
+        for L, d in rec[sec].items():
+            for field, t in d.items():
+                arrays[f"{sec}.{_rec_layer(L)}.{field}"] = t
+    return out, arrays
+
+
+def record_layers(eng) -> dict:
+    """pd_record.check's layer arguments for this engine's pools (attn_layers, gdn_layers, ple_layers, mtp)."""
+    pools = eng.state.pools
+    qk = [_rec_layer(_layer_name(k)) for k in _qsa_keys(pools)]
+    sk = [_state_slot(k) for k in _state_keys(pools)]
+    return dict(attn_layers=[L for L in qk if L != "mtp"], mtp="mtp" in qk,
+                gdn_layers=sorted({_rec_layer(L) for s, L, _ in sk if s == "gdn"}, key=int),
+                ple_layers=sorted({_rec_layer(L) for s, L, _ in sk if s == "ple"}, key=int))
+
+
+def import_record(eng, meta: dict, arrays: dict | None, *, group: int, r=None, rid=None, prefix=None, compile_fn,
+                  wait_fn=None):
+    """A pd_record into this engine (every rank of the importing engine calls it; `group`: the importing DP group;
+    the group's cores pass their own core's arrays). The record's zeroed rows below c0 in a partial first block are
+    merged owner-only with the rows this engine already holds there (a later delta of an imported request)."""
+    pools, S = eng.state.pools, eng.kv_shards
+    qk = _qsa_keys(pools)
+    c0, c1 = int(meta["c0"]), int(meta["c1"])
+    own = (r.group if r is not None else group) == eng.own
+    model = dict(qsa_layers=[_layer_name(k) for k in qk])
+    m = dict(layout_version=LAYOUT_VERSION, rid=meta["rid"], group=group, c0=c0, c1=c1,
+             blocks=[c0 // BLOCK, -(-c1 // BLOCK)], first_token=meta["y1"], drafts=list(meta["drafts"]),
+             ngram_ctx=list(meta["ngram_ctx"]), tokens=None, src=dict(tp=meta["tp"], kv_shards=meta["kv_shards"]),
+             model=model, core=dict(tp_rank=meta["tp_rank"], kv_shard=meta["tp_rank"] % meta["kv_shards"])
+             if own and arrays is not None else None)
+    rec = {"meta": m}
+    if m["core"] is not None:
+        kv, ok = {}, {}
+        for k in qk:
+            L = _layer_name(k)
+            n = _rec_layer(L)
+            kv[L] = {"block_pos": arrays[f"kv.{n}.blocks"], "k": arrays[f"kv.{n}.k"], "v": arrays[f"kv.{n}.v"],
+                     "comp": arrays[f"kv.{n}.comp"]}
+            pos = arrays[f"raw.{n}.pos"]
+            ok[L] = {"pos": pos, "src_slot": pos % 4, "raw": arrays[f"raw.{n}.keys"]}
+        jb = kv[_layer_name(qk[0])]["block_pos"].tolist() if qk else []
+        if c0 % BLOCK and jb and jb[0] == c0 // BLOCK and r is not None:  # merge the partial first block
+            reg = _regions(eng, compile_fn)
+            loc = r.blocks[jb[0]] // S if S > 1 else r.blocks[jb[0]]
+            idx = eng._h2d(torch.tensor([loc], dtype=torch.int64))
+            _launched(eng)
+            cur = [t.cpu()[0] for t in reg["take"]([pools[k][kind] for k in qk for kind in KINDS], idx)]
+            keep_t = torch.arange(BLOCK) < c0 % BLOCK
+            keep_g = torch.arange(len(cur[2])) * RATIO + RATIO - 1 + jb[0] * BLOCK < c0
+            for i, k in enumerate(qk):
+                d = kv[_layer_name(k)]
+                for j, kind in enumerate(KINDS):
+                    t = d[kind].clone()
+                    keep = keep_g if kind == "comp" else keep_t
+                    t[0][keep] = cur[len(KINDS) * i + j][keep]
+                    d[kind] = t
+        rec.update(kv=kv, open_keys=ok, gdn={}, ple={})
+        for name, t in arrays.items():
+            sec, L, field = name.split(".")
+            if sec in ("gdn", "ple"):
+                rec[sec].setdefault(f"L{L}", {})[field] = t
+    return import_request(eng, rec, group=group, r=r, rid=rid, prefix=prefix, compile_fn=compile_fn, wait_fn=wait_fn)

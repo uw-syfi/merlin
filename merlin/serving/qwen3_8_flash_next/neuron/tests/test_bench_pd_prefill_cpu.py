@@ -88,13 +88,21 @@ def test_summarize_attrib(tmp_path):
 
 
 def test_parse_runs():
-    runs = B.parse_runs("I:100352:block:all,I:65536:op+layer+mixer+block:none,B:100352:block:none")
+    runs = B.parse_runs("I:100352@131072:block:all,I:65536:op+layer+mixer+block:none,B:100352@131072:block:none")
     assert [r["tag"] for r in runs] == ["I98k", "I64k", "B98k"]
     assert runs[1]["grans"] == ["op", "layer", "mixer", "block"] and runs[0]["s4"] == "all"
     with pytest.raises(AssertionError):
         B.parse_runs("I:65536:block:none,I:65536:op:none")  # one run per (arm, ctx)
+    with pytest.raises(AssertionError, match="power of two"):
+        B.parse_runs("I:100352:block:none")
     with pytest.raises(AssertionError):
         B.parse_runs("I:65536:blocks:none")
+    assert [(r["ctx"], r["bucket"]) for r in runs] == [(100352, 131072), (65536, 65536), (100352, 131072)]
+    m = B.parse_runs("M:100352@131072:block:none")[0]  # I on PD_PREFILL_4C_MTP: the MTP window step's per-step cost
+    assert m["tag"] == "M98k" and B.ARMS["M"] == B.ARMS["I"] and B.ARM_PROFILE["M"] == "PD_PREFILL_4C_MTP"
+    assert (m["ctx"], m["bucket"]) == (100352, 131072)
+    with pytest.raises(AssertionError, match="power of two"):
+        B.parse_runs("I:100352@114688:block:none")  # j209: the fused front's kernels need NL / 16 a power of two
 
 
 def test_moe_imbalance_and_region_excess():

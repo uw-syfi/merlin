@@ -146,6 +146,12 @@ class Engine:
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
             gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, B=max(ecfg.decode_buckets),
                                      L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, log=log)
+        if ecfg.impls.get("gdn_prefill") == "nki_wy":  # plan 40's fused prefill kernel: self-test at the step shape
+            gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
+            conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
+            Tp = max(ecfg.prefill_buckets)
+            gdn_ops.prefill_wy_window_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, T=Tp,
+                                                Tw=self.window or Tp, conv_dtype=conv.dtype, log=log)
         self.qsa_decode_self_test = None
         if ecfg.sharded_decode_kernels:  # new kernels: device self-test at the largest decode shape before serving
             # on one QSA layer's own (still empty) pools: the engine's pool shape and no test pools left allocated
@@ -202,8 +208,9 @@ class Engine:
             log(f"[rank {rank}] qsa nki_radix select self-test passed")
         self.last_layer = f"L{list(W['layers'])[-1]}.out"
         rsag = self.lay.split and ecfg.tp_collective == "reduce_scatter_all_gather"
-        self.hidden = "hidden.full" if rsag else self.last_layer  # MTP input: target final streams, every row
-        self.mtp_hidden = "Lmtp.full" if rsag else "Lmtp.out"
+        # MTP input: target final streams, every row; window mode (pd_mtp): each rank's own rows (its window)
+        self.hidden = "hidden.full" if rsag and not self.window else self.last_layer
+        self.mtp_hidden = None if self.window else "Lmtp.full" if rsag else "Lmtp.out"  # None: no draft step follows
         self._stages: dict = {}
         self._region_cache: dict = {}
         self._release: dict = {}  # per region list: the outputs each region reads last (prog.release_schedule)
@@ -267,7 +274,7 @@ class Engine:
 
     def final_outputs(self, key):
         if key[0].startswith("mtp"):
-            return ("mtp.next_ids", self.mtp_hidden)
+            return ("mtp.next_ids",) + ((self.mtp_hidden,) if self.mtp_hidden else ())
         return ("next_ids", self.hidden) if "mtp" in self.weights else ("next_ids",)
 
     def regions(self, key, granularity=None, extra=()):
@@ -312,11 +319,11 @@ class Engine:
         outputs it (`regions(extra=...)`; one more compiled region, the one that makes it)."""
         if isinstance(key, str):  # slice API: "prefill" / "decode"
             key = (key, 1)
-        if key[0] in ("prefill", "mtp_prefill") and "moe_live" not in inputs:
-            # every group live (warm-up idle steps, synthetic / calibration inputs, decode_bench): the same shape,
-            # dtype and device as prefill_step's mask, so warm-up compiles the graphs real steps run
-            inputs = inputs | {"moe_live": self._h2d(prog.moe_live_rows(self.lay, [True] * self.n_groups,
-                                                                        inputs["positions"].shape[0]))}
+        if "moe_live" not in inputs:
+            # every row live (warm-up idle steps, synthetic / calibration inputs, decode_bench): the same shape,
+            # dtype and device as the steps' masks (`_moe_live`), so warm-up compiles the graphs real steps run
+            n = inputs["positions"].shape[0]
+            inputs = inputs | {"moe_live": self._moe_live([True] * self.n_groups, n, key[0])}
         env = dict(self.static_env)
         env.update(inputs)
         if _SYNC_INPUTS:
@@ -345,6 +352,13 @@ class Engine:
         self._fwd = dict(phase=key[0], L=key[1], granularity=g, n_regions=len(regs), n_coll_regions=n_coll,
                          launch_ms=(time.perf_counter() - t_all) * 1e3)
         return env
+
+    def _moe_live(self, live, n: int, phase: str) -> torch.Tensor:
+        """Step input `moe_live` (`prog.moe_live_rows`) of a `phase` forward with n rows per DP group; live[g]: group g's
+        real rows (int), True (all n) or False (idle). Decode-like phases take the layout of their deduplicated world
+        block when `prog.dedup_rows` applies."""
+        unique = phase not in ("prefill", "mtp_prefill") and prog.dedup_rows(self.lay, n)
+        return self._h2d(prog.moe_live_rows(self.lay, live, n, unique=unique))
 
     def _finish(self, env, out_name, **shape):
         """Read the step's ids (completes the forward) and record it."""
@@ -522,17 +536,18 @@ class Engine:
         return out
 
     # ------------------------------------------------------------------ P/D hand-off (pd_export.py, Phase 3)
-    def export_request(self, r, c0: int = 0, sampling=None) -> dict:
-        """This core's record of request r's delta [c0, r.seq_len) (the pd_export.py layout; the meta only outside
-        r's group). Call it after the step that completed the segment; synchronous. No cost on any step: its copy
-        regions are compiled and launched on the first export only."""
-        return pd_export.export_request(self, r, c0, sampling, compile_fn=rt.compile)
+    def export_request(self, r, c0: int = 0, meta: dict | None = None):
+        """This core's P/D hand-off record of request r's delta [c0, r.seq_len) in plan 56's schema
+        (engine/pd_record.py: (meta, {name: array}); (meta, None) outside r's group). Call it after the step that
+        completed the segment; synchronous. No cost on any step: its copy regions are compiled and launched on the
+        first export only. meta: session, sampling (temperature / top_k / top_p), seed."""
+        return pd_export.export_record(self, r, c0, meta, compile_fn=rt.compile)
 
-    def import_request(self, record: dict, group: int | None = None, r=None, rid=None, prefix=None) -> Request:
-        """Import a record of the same layout (pd_export.import_request): every rank calls it for the request, the
-        importing group's cores with their own core's record. Returns the request, ready to decode."""
-        return pd_export.import_request(self, record, group=group, r=r, rid=rid, prefix=prefix,
-                                        compile_fn=rt.compile, wait_fn=rt.wait)
+    def import_request(self, meta: dict, arrays, group: int, r=None, rid=None, prefix=None) -> Request:
+        """Import a pd_record (pd_export.import_record): every rank calls it for the request, the importing group's
+        cores with their own core's arrays. Returns the request, ready to continue."""
+        return pd_export.import_record(self, meta, arrays, group=group, r=r, rid=rid, prefix=prefix,
+                                       compile_fn=rt.compile, wait_fn=rt.wait)
 
     def kv_layout(self) -> dict:
         S = self.kv_shards
@@ -605,7 +620,7 @@ class Engine:
                 inp["samp"] = self._h2d(torch.tensor([list(samp or (0.0, 0.0, 0.0, 0.0))], dtype=torch.float32))
         return inp
 
-    def _window_inputs(self, wins, T: int, C: int) -> dict:
+    def _window_inputs(self, wins, T: int, C: int, sampling=None) -> dict:
         """Varlen window step inputs of this rank's group: wins = W = T / prefill_window entries, each None (a pad
         window: positions 0.., n_valid 0, scratch slot 0, NULL block table, nothing written) or (req, tokens, start,
         ngram ctx before the window). Per-window inputs: slot / n_valid / seq_end / last_row [W] (last_row: the
@@ -642,16 +657,45 @@ class Engine:
             "slot": self._h2d(torch.tensor(sl, dtype=I64)),
         }
         inp.update(self._ple_inputs(toks, ctxs))
-        if self.ecfg.sample_k:  # greedy rows (the window step's head reads W rows)
-            inp["samp"] = self._h2d(torch.zeros(W, 4, dtype=torch.float32))
+        if self.ecfg.sample_k:  # the window step's head reads W rows: each window its request's sampling (or greedy)
+            sm = [list((sampling or {}).get(it[0].rid) or (0.0,) * 4) if it is not None else [0.0] * 4 for it in wins]
+            inp["samp"] = self._h2d(torch.tensor(sm, dtype=torch.float32))
         return inp
 
+    def _mtp_window_inputs(self, gp, tin: dict, follow) -> dict:
+        """The MTP window step's inputs (EngineConfig.pd_mtp) of this rank's group: gp = the target step's windows
+        (None | (req, chunk, start, ctx)), tin = its inputs (positions, seq_end, last_row, block_table reused). Row t of
+        a chunk gets token t + 1: the chunk's next token, then the request's first token in the next window, else
+        follow[rid] (its delta continues after this step), else the target step's sampled id of the window (`mtp.fill`:
+        its index in next_ids [world, W], read on device)."""
+        Tw, W, pad = self.window, len(gp), self.ecfg.pad_token
+        ids, fill = [], [-1] * (W * Tw)
+        for w, it in enumerate(gp):
+            if it is None:
+                ids += [pad] * Tw
+                continue
+            r, chunk = it[0], it[1]
+            nxt = gp[w + 1] if w + 1 < W else None
+            if nxt is not None and nxt[0] is r:
+                tail = [nxt[1][0]]
+            elif (follow or {}).get(r.rid) is not None:
+                tail = [follow[r.rid]]
+            else:
+                tail = [pad]
+                fill[w * Tw + len(chunk) - 1] = self.own * self.ecfg.tp * W + w
+            row = list(chunk[1:]) + tail
+            ids += row + [pad] * (Tw - len(row))
+        return {k: tin[k] for k in ("positions", "seq_end", "last_row", "block_table")} | {
+            "mtp.ids0": self._h2d(torch.tensor(ids, dtype=I32)), "mtp.fill": self._h2d(torch.tensor(fill, dtype=I64))}
+
     def window_live(self, windows) -> torch.Tensor:
-        """Step input `moe_live` of a window step (`prog.moe_live_windows`): pad windows' rows get no routed work."""
-        return prog.moe_live_windows([[it is not None for it in wins] for wins in windows], self.window)
+        """Step input `moe_live` of a window step (`prog.moe_live_windows`): pad windows' rows and every window's pad
+        tail past its chunk get no routed work (out of the expert schedule, plan 49)."""
+        return prog.moe_live_windows([[0 if it is None else len(it[1]) for it in wins] for wins in windows],
+                                     self.window)
 
     def prefill_windows(self, windows, C: int | None = None, keep: bool = False, hold=(), advance: bool = True,
-                        read: bool = True):
+                        read: bool = True, follow=None, sampling=None):
         """One varlen window step (EngineConfig.prefill_varlen "window"). windows: per DP group a list of W = T /
         prefill_window entries, each None (pad) or (req, tokens): one chunk of <= prefill_window tokens of a request
         of that group; a request's chunks sit in consecutive windows in order (its state chains through its slot and
@@ -660,7 +704,12 @@ class Engine:
         last chunk of the step is its r.next_tok. advance False: the same step can run again (the bench's repeats:
         it rewrites the same blocks; the slot state is not restored). read False (queued steps, needs advance
         False): no readback, returns (None, env); the caller reads env["next_ids"] later, and the step's input
-        copies stay held until a reading step starts."""
+        copies stay held until a reading step starts. sampling: {rid: (temperature, top_k, top_p, u)} of the id after
+        a request's last row (EngineConfig.sample_k > 0; absent: greedy). With EngineConfig.pd_mtp the MTP window step
+        follows (queued behind the target step, no host round trip: env["mtp.next_ids"]); follow: {rid: the token after
+        the request's last chunk of this step} for every request whose delta continues after this step (its MTP row
+        takes that token; any other request's delta ends here: its last row takes the sampled id y1, and r.drafts =
+        [d1] when it advances)."""
         assert self.window and len(windows) == self.n_groups
         assert read or not advance
         if read:
@@ -669,6 +718,7 @@ class Engine:
         W = T // self.window
         k = self.cfg.ngram_size - 1
         plan, ends = [], []
+        wy = self.ecfg.impls.get("gdn_prefill") == "nki_wy"  # chains a continued request inside the kernel
         for g, wins in enumerate(windows):
             assert len(wins) == W, (g, len(wins), W)
             done, gp = {}, []
@@ -679,6 +729,9 @@ class Engine:
                 r, chunk = it
                 assert r.group == g, (r.rid, r.group, g)
                 prev = done.get(r.rid, [])
+                assert not (wy and prev) or (gp[-1] is not None and gp[-1][0] is r
+                                             and len(gp[-1][1]) == self.window), \
+                    f"gdn_prefill nki_wy: request {r.rid}'s chunk continues a window that is not its full previous one"
                 start = r.seq_len + len(prev)
                 ctx = (list(r.ngram_ctx) + list(prev))[-k:]
                 a = self.state.allocs[g]
@@ -690,12 +743,21 @@ class Engine:
             plan.append(gp)
         C = C or self._ctx_bucket(max(ends) if ends else 1)
         live = self._h2d(self.window_live(windows))
-        env = self.run_regions(("prefill", 1), self._window_inputs(plan[self.own], T, C) | {"moe_live": live},
-                               keep=keep, hold=hold)
+        tin = self._window_inputs(plan[self.own], T, C, sampling)
+        env = self.run_regions(("prefill", 1), tin | {"moe_live": live}, keep=keep, hold=hold)
+        fwd = self._fwd
+        if self.ecfg.pd_mtp:
+            menv = self.run_regions(("mtp_prefill", 1), self._mtp_window_inputs(plan[self.own], tin, follow) | {
+                "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden], "moe_live": live})
+            env["mtp.next_ids"], mfwd, self._fwd = menv["mtp.next_ids"], self._fwd, fwd
         if not read:
             return None, env
         ids = self._group_ids(self._finish(env, "next_ids", T=T, C=C, B=sum(it is not None for w in windows
                                                                              for it in w), rows=T))
+        d1 = None
+        if self.ecfg.pd_mtp:
+            self._fwd = mfwd
+            d1 = self._group_ids(self._finish(menv, "mtp.next_ids", T=T, C=C, rows=T))
         out = []
         for g, gp in enumerate(plan):
             og = [ids[g][w] if it is not None else None for w, it in enumerate(gp)]
@@ -706,9 +768,11 @@ class Engine:
             for w, it in enumerate(gp):
                 if it is not None:
                     self.state.allocs[g].advance(it[0], it[1])
-                    last[it[0].rid] = (it[0], og[w])
-            for r, t in last.values():
+                    last[it[0].rid] = (it[0], og[w], d1[g][w] if d1 is not None else None)
+            for r, t, d in last.values():
                 r.next_tok = t
+                if d1 is not None:
+                    r.drafts = [] if (follow or {}).get(r.rid) is not None else [d]
             out.append(og)
         return out, env
 
@@ -807,8 +871,9 @@ class Engine:
                 a.ensure_blocks(it[0], it[0].seq_len + len(it[1]))
                 a.assert_writable(it[0], it[0].seq_len, it[0].seq_len + len(it[1]))
         own = items[self.own]
-        # MoE row mask (host-built from items, identical on every rank): idle groups' rows get no routed experts
-        live = self._h2d(prog.moe_live_rows(self.lay, [it is not None for it in items], T))
+        # MoE row mask (host-built from items, identical on every rank): only the chunks' tokens get routed experts,
+        # never the pad tail (past seq_end) or an idle group's rows (plan 49: their values come from stale memory)
+        live = self._moe_live([len(it[1]) if it is not None else 0 for it in items], T, "prefill")
         samp = sampling[self.own] if sampling is not None and own is not None else None
         env = self.run_regions(("prefill", 1), self._prefill_inputs(own, T, C, samp=samp) | {"moe_live": live},
                                keep=trace, hold=hold)
@@ -856,7 +921,8 @@ class Engine:
         hr = hrows_own[0] if hrows_own else []
         for i in range(2, self.ecfg.mtp_k + 1):
             rows = [(r, r.seq_len + i - 2, r.drafts[-1], h) for r, h in zip(groups_reqs[self.own], hr)]
-            menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(rows, R, C, hsrc))
+            menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(rows, R, C, hsrc) |
+                                    {"moe_live": self._moe_live([len(x) for x in groups_reqs], R, "mtp_decode")})
             ids = self._group_ids(self._finish(menv, "mtp.next_ids", B=R, rows=R, C=C))
             for g, reqs in enumerate(groups_reqs):
                 for b, r in enumerate(reqs):
@@ -884,7 +950,9 @@ class Engine:
                 assert len(r.drafts) == k, (r.rid, r.drafts, k)
         rows = [(r, [r.next_tok] + list(r.drafts)) for r in batches[self.own]]
         samp = sampling[self.own] if sampling is not None else None
-        env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C, samp=samp), keep=trace)
+        live = [len(b) * L for b in batches]  # real rows per group (the padding requests' rows get no experts)
+        env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C, samp=samp) |
+                               {"moe_live": self._moe_live(live, B * L, "decode")}, keep=trace)
         ids = self._group_ids(self._finish(env, "next_ids", B=B, rows=B * L, C=C))
         out, acc = [], []
         for g, reqs in enumerate(batches):
@@ -925,7 +993,8 @@ class Engine:
                 y = ids[self.own][b * L : (b + 1) * L]
                 for jj in range(L):
                     mrows.append((r, old[r.rid] + jj, y[jj], b * L + jj))
-            menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(mrows, B * L, C, env[self.hidden]))
+            menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(mrows, B * L, C, env[self.hidden]) |
+                                    {"moe_live": self._moe_live(live, B * L, "mtp_decode")})
             mids = self._group_ids(self._finish(menv, "mtp.next_ids", B=B, rows=B * L, C=C))
             for g, reqs in enumerate(batches):
                 for b, r in enumerate(reqs):
@@ -957,8 +1026,14 @@ class Engine:
             try:
                 with scope:
                     if phase == "prefill" and self.window:  # varlen window step: every window a pad window
-                        env = self.run_regions(("prefill", 1), self._window_inputs([None] * (n // self.window), n, C))
+                        pads = [None] * (n // self.window)
+                        tin = self._window_inputs(pads, n, C)
+                        env = self.run_regions(("prefill", 1), tin)
                         wait(env["next_ids"])
+                        if self.ecfg.pd_mtp:  # and its MTP window step
+                            menv = self.run_regions(("mtp_prefill", 1), self._mtp_window_inputs(pads, tin, None) | {
+                                "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden]})
+                            wait(menv["mtp.next_ids"])
                     elif phase == "prefill":
                         env = self.run_regions(("prefill", 1), self._prefill_inputs(None, n, C))
                         wait(env["next_ids"])
