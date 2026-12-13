@@ -20,6 +20,14 @@ prefill front selection") in the NKI CPU simulator:
 - `front_self_test` passes on the simulated kernels (CPU device, both row counts).
 
     python -m pytest merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_front.py -q
+
+At kv_shards 2 (run the file in a process that called `qsa_sharded.configure(2)` first) the kernel-level checks use
+the glue's conventions: K_A's gids through `_gid4_to_true`, its and K_C's tie tags `_masked_values(kernel_tags=True)`,
+K_B on `ks2_pad_candidates`' 4 slots (2 real, 2 padded: quota columns 2, 3 zero); the selection-level checks
+(fused vs split, the unsharded reference) are unchanged:
+
+    python -c "import sys, pytest; from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH; \
+SH.configure(2); sys.exit(pytest.main(['-q', 'merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_front.py']))"
 """
 from __future__ import annotations
 
@@ -123,12 +131,12 @@ def _rand_rows(T, NL, seed, pos=None):
 def _ka_reference(sc, pos, s, h):
     T = sc.shape[1]
     shard = torch.tensor([s])
-    masked = SH._masked_values(sc, pos.view(1, T), shard)
+    masked = SH._masked_values(sc, pos.view(1, T), shard, kernel_tags=True)  # the kernel's tie tags (ks2: gid4)
     return SH._local_candidates(masked[:, h * T // 2:(h + 1) * T // 2], shard, SH._topk_stable_vi32)
 
 
 def _check_cand(cand, lv, lgid):
-    gk, ok = torch.sort(cand[1], -1)
+    gk, ok = torch.sort(cand[1] if S == 4 else SH._gid4_to_true(cand[1]), -1)
     gw, ow = torch.sort(lgid[0], -1)
     assert torch.equal(gk, gw), int((gk != gw).any(-1).sum())
     vk, vw = torch.gather(cand[0], -1, ok), torch.gather(lv[0], -1, ow)
@@ -138,7 +146,7 @@ def _check_cand(cand, lv, lgid):
 @pytest.mark.parametrize("T,NL", [(64, 1024), (512, 4096), (1024, 1024), (128, 16384)])
 def test_local512(T, NL):
     sc, pos = _rand_rows(T, NL, seed=T + NL)
-    s = 3
+    s = S - 1
     nvl, s8 = SH.front_aux(pos.view(1, T), torch.tensor([s]), NL)
     for h in (0, 1):
         aux = torch.cat([nvl, s8, torch.zeros_like(nvl), torch.zeros_like(nvl)], -1)
@@ -196,13 +204,25 @@ def _cands(T, seed):
     return ca, cv, cg, lv, lg
 
 
+def _kb_input(ca, T):
+    """K_B's [4 T, 512] input: ca itself at 4 shards; at 2, `ks2_pad_candidates` of the K_A form (gids as K_A emits
+    them: the 4-shard formula, from the true gids g as (g // 16) * 32 + g % 16)."""
+    if S == 4:
+        return ca
+    c = ca.view(2, 2, T // 2, 512).clone()
+    c[:, 1] = torch.div(c[:, 1], 16, rounding_mode="floor") * 32 + torch.remainder(c[:, 1], 16)
+    return SH.ks2_pad_candidates(c.reshape(2 * T, 512))
+
+
 @pytest.mark.parametrize("T", [64, 512, 1024])
 def test_count(T):
     ca, cv, cg, lv, lg = _cands(T, seed=T)
     thr, on, gs = SH.count_threshold(cv, cg, SH._gid_bits(4096))
-    quota = torch.cat([Q._count((lv[s][None] == thr) & on & (lg[s][None] <= gs)) for s in range(S)], -1)
+    quota = torch.cat([Q._count((lv[s][None] == thr) & on & (lg[s][None] <= gs)) for s in range(S)]
+                      + [torch.zeros_like(thr)] * (4 - S), -1)
     RQ = T // 8
-    for q_ in range(S):
+    ca = _kb_input(ca, T)
+    for q_ in range(4):                                                  # K_B's quarters (4 slots at ks2 too)
         got = KB[2](ca, torch.tensor([[q_ * RQ]], dtype=torch.int32))
         r = slice(q_ * RQ, (q_ + 1) * RQ)
         assert torch.equal(got[:, 0].view(torch.int32), thr[0, r, 0].view(torch.int32))
@@ -217,9 +237,9 @@ def test_count(T):
 @pytest.mark.parametrize("T,NL", [(256, 2048), (128, 8192)])
 def test_bias_from_scores(T, NL):
     sc, pos = _rand_rows(T, NL, seed=7 * T + NL)
-    s = 2
+    s = min(2, S - 1)
     shard = torch.tensor([s])
-    masked = SH._masked_values(sc, pos.view(1, T), shard)
+    masked = SH._masked_values(sc, pos.view(1, T), shard, kernel_tags=True)  # K_C's tie tags (ks2: gid4)
     lv, _ = SH._topk_stable_vi32(masked, 512)
     thr = lv[..., 383:384].clone()                                       # a value inside the visible range
     on = thr > Q._NEG
@@ -319,7 +339,7 @@ def test_front_whole_check_catches_bf16_dots(sim_front, monkeypatch):
     _cpu_control(monkeypatch)
     monkeypatch.setattr(SH, "front_scores_nki", lambda q, k: Q.indexer_scores_bf16(q[None], k))
     with pytest.raises(RuntimeError, match="K_S scores"):
-        SH._front_whole_check("cpu", 1024, 512, 1, 5, lambda f: f)
+        SH._front_whole_check("cpu", 1024, 512, 1, S + 1, lambda f: f)
 
 
 def test_fused_ok():
@@ -360,3 +380,34 @@ def test_prefill_front_dispatch(sim_front, W, monkeypatch):
     monkeypatch.setattr(SH, "select_split", lambda *a: split.append(a[4]) or torch.zeros(1))
     run_tp8(body)
     assert not called and sum(f is Q._topk_nki_vi for f in split) == 2 * S and len(split) == 4 * S
+
+
+def test_prefill_front_pieces_sim(sim_front, W, monkeypatch):
+    """Plan 48's front stages (`prefill_front_proj` -> `_scores` -> `_select`, the engine's "op" granularity
+    attribution) against `prefill_front` (fused path), with the front kernels simulated: the same q / gate / group
+    bias / valid and the same cache writes on every rank."""
+    monkeypatch.setattr(SH.G, "fusion_barrier", lambda t: t)
+    C, start, T = 16384, 8192, 512
+    st = Setup(W, C, [start], seed=5)
+    pos, seq_end, x = torch.arange(start, start + T), torch.tensor([start + T - 37]), H.make_x(T, seed=6)
+    assert SH.front_split_ok("nki", "torch")
+
+    def body(h, s, ag, ag_tp):
+        shv, tp = torch.tensor([s]), torch.tensor([S * h + s])
+        lbt = st.lbt[s][0]
+        c1 = {k: v.clone() for k, v in st.lcache[s].items()}
+        want = SH.prefill_front(x, W["ranks"][s], c1, st.tab, pos, seq_end, lbt, shv, ag=ag, select_impl="nki",
+                                tp_rank=tp, ag_tp=ag_tp)
+        c2 = {k: v.clone() for k, v in st.lcache[s].items()}
+        q, gate, q_idx = SH.prefill_front_proj(x, W["ranks"][s], c2, st.tab, pos, seq_end, lbt, shv)
+        sc = SH.prefill_front_scores(q_idx, c2, lbt)
+        groups, valid = SH.prefill_front_select(sc, pos, lbt, shv, tp, ag=ag, ag_tp=ag_tp)
+        return want, (q, gate, groups, valid), c1, c2
+
+    for (h, s), (want, got, c1, c2) in run_tp8(body).items():
+        for a, b in zip(want, got):
+            assert a.dtype == b.dtype and torch.equal(a, b), (h, s)
+        for k in c1:  # bitwise past the NULL block 0 (non-owned rows all land there: last writer wins, any order)
+            a, b = c1[k][1:], c2[k][1:]
+            assert torch.equal(a.view(torch.int16 if a.element_size() == 2 else torch.int32),
+                               b.view(torch.int16 if b.element_size() == 2 else torch.int32)), (h, s, k)

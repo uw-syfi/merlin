@@ -139,6 +139,11 @@ def test_engine_config_sharded_validation():
                        (dict(impls=dict(DEFAULT_IMPLS, qsa_prefill_attn="nki_masked")), "whole KV head")):
         with pytest.raises(ValueError, match=match):
             EngineConfig(**(kw | bad))
+    # kv_shards 2 at tp 4 (PD_PREFILL_4C); any other pairing is refused
+    EngineConfig(**(kw | dict(tp=4, world=16, ep=16, kv_shards=2)))
+    for bad in (dict(tp=8, kv_shards=2), dict(tp=4, kv_shards=3), dict(tp=2, kv_shards=1 + 1)):
+        with pytest.raises(ValueError, match="kv_shards=2 at tp=4"):
+            EngineConfig(**(kw | dict(world=16, ep=16) | bad))
     with pytest.raises(AssertionError, match="sample_k"):
         EngineConfig(tp=4, world=32, ep=32, mtp_k=1, sample_k=64)
     assert EngineConfig().sample_k == 0 and EngineConfig().kv_shards == 1  # profiles A / B: unchanged defaults

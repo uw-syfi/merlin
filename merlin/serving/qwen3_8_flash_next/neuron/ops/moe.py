@@ -785,6 +785,17 @@ IMPLS: dict[str, dict[str, Callable]] = {
 }
 
 
+def shared_expert_torch_own(x, sh_gate, sh_up, sh_down, sh_gate_w):
+    """`shared_expert_torch`, placed by the engine on the rank's own rows after the prefill MoE reduce-scatter (the
+    whole shared expert, weights `shared_full`; plan 52: not the I_s / world slice over every gathered row), and the
+    routed output reaches the reduce-scatter in BF16 with no fp32 round trip (program.py `own_rows`)."""
+    return shared_expert_torch(x, sh_gate, sh_up, sh_down, sh_gate_w)
+
+
+shared_expert_torch_own.own_rows = True
+IMPLS["shared_expert"]["torch_own"] = shared_expert_torch_own
+
+
 # --------------------------------------------------------------------------------------------- active-expert decode
 def _make_active_kernel():
     try:
@@ -1243,3 +1254,9 @@ def fp8_routed_self_test(w: dict, device, rows=(1, 16, 128, 2048), routed: str =
     log(f"FP8 routed impl {routed!r} self-test passed vs the host fp32 reference: " +
         ", ".join(f"T={r['T']} {r['case']} rel {r['rel']:.2e} (row max {r['row_rel_max']:.2e})" for r in out))
     return out
+
+
+# plan 48: the weights-stationary FP8 prefill impl "fp8_ws_dq" (ops/moe_wstat.py, plan 44's ws_dq kernel without
+# out-of-bounds skips); it imports this module, so it comes last. Imported here, not at the first call: its NKI kernels
+# must be defined before dynamo traces a region.
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_wstat as _WSTAT  # noqa: E402,F401

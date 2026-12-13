@@ -1,0 +1,1661 @@
+"""Standalone benchmark and on-device correctness suites of the 4-chip disaggregated prefill engine (plan 48):
+profile PD_PREFILL_4C (16 ranks: attention TP4 x DP4, one DP group per chip, MoE EP16 all-gather / reduce-scatter,
+kv_shards 2, 4 x 512-row varlen windows per chip, block regions) on the real FP8 checkpoint. No scheduler, no
+service, no task benchmark: a --gpus 16 command job.
+
+    python -m merlin.serving.qwen3_8_flash_next.neuron.bench.bench_pd_prefill --ctx 65536
+
+Two process groups, one after the other, each under a progress watchdog (probe_2chip.common.spawn_watched: a group
+that makes no progress for --stall-s is killed with every rank's last beat; a rank whose warm-up passes
+--cold-max-s exits non-zero), every rank in a fresh temp working directory, NEURON_RT_ROOT_COMM_ID per group:
+1. control: AGENTX_2CHIP (the served 2-chip engine, TP8, 512 / 1024 chunks) on the first 8 cores, prefill shapes
+   only: the oracle sequences teacher-forced and the 64k passkey (S4's control), 512- vs 1024-chunk noise on 8
+   prompts (S3's bar), and the S5 prompts' last-row logits, GDN states and KV (gathered to the logical layout) ->
+   control.json, control_s5.pt.
+2. pd: PD_PREFILL_4C on all 16 cores (topology checked: chip = core // 4, DP group g = chip g):
+   S1  the engine's startup self-tests at the PD shapes (FP8 routed MoE at the 8192 world-gathered rows, the ks2
+       front at 512-row windows, the ks2 masked back at the context bucket) plus the masked back at --masked-ctx;
+   S2/S3 packed against alone: 8 prompts per chip packed into windows, against each prompt's chunks one per step in
+       window 0: next ids, last-row logits, layer streams (layers 0, first QSA, last), GDN states and KV, bar = the
+       control's 512 / 1024 noise;
+   S4  the task's oracle sequences (teacher-forced, the last output rows graded by the oracle's margins) and a
+       64k passkey (greedy, one token per step), identical on all 4 DP groups, against the control;
+   S5  cross-engine: the S5 prompts' last-row logits, GDN states, KV against the control's;
+   then the router / MoE cost per layer at 8192 rows (rank 0, standalone regions), one real-text session per chip
+   to --ctx with state snapshots, homogeneous steps (one 2048-token segment per chip ending at 16k and at --ctx; the
+   16k one runs in the --ctx bucket), readback-synced and queued, under every rank's NRT system profile
+   (system_profile only), and --mixed steps of plan 42's step list (bench/data/pd_steps_j147.json, stratum <= --ctx)
+   timed by wall clock.
+Profile analysis (parent, every rank): nc_exec_running events carry no model name, so each rank's executions are
+mapped to its launches in launch order, after checking that their count equals the launches the rank made in the
+profiled window (n_regions per step) and that the device-start minus host-launch offset of every step's first
+region is constant (a shifted map moves it by a step); a rank failing either check is not reported. Per step and
+rank: device busy (sum of execution unions), span, host wall; per region the device time and the idle gap before it
+(on the rank's own clock); wall - span = first-region entry + readback (offset-free). Kill lines (plan 48 job 1) in
+summary.json: S1 error, S4 failing where the control passes, HBM peak > 24.6 GB, warm-up stall / > 120 min, the
+--ctx homogeneous step > 1.25x plan 42's price (flag < 0.75x).
+
+Job 2 (--arms A,B: the attribution run, no control and no S2 / S3 / S5): one process group per arm (`ARMS`; A today's
+engine, B A plus plan 52's MoE call-site fixes), each on an engine built at "op" granularity, whose prefill stage list
+cuts the MoE block (router / mapping / experts / combine / shared / epilogue) and the window QSA front (per window:
+projection + cache write / K_S scores / selection; then the concatenation) into stages: S1 (fail fast), S4 on group 0 alone, one session per chip to --ctx, the --ctx
+homogeneous step profiled per region (--attrib-reps steps synced and queued), then the same engine at block
+granularity (the same stage list: the served program's step) profiled the same way. summary.json: per arm the term
+table (median / min / max over ranks of each rank's sum over a term's regions), the terms grouped as plan 42's
+per-part prices with the gap, the block step, and B - A per term.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import statistics
+import threading
+import time
+from pathlib import Path
+
+from .probe_2chip.common import (CORES_PER_CHIP, Beat, chip_layout, env_meta, fresh_tmp, job_cores, main_guard,
+                                 out_dir, spawn_watched)
+
+ROOT = Path(__file__).resolve().parents[5]
+ORACLE_DIR = ROOT / ".vibesys/evaluators/qwen-flash-next/reference/oracle"
+STEPS_FILE = Path(__file__).resolve().parent / "data/pd_steps_j147.json"
+ORACLE_NAMES = ("code", "france", "long", "sky", "story")
+STRONG, CLEAR = 4.0, 1.0
+HBM_KILL = 24.6e9
+S3_LENS = (300, 700, 1000, 1500, 450, 900, 1200, 600)
+PASSKEY = "68417"
+PASSKEY_STEPS = 24  # greedy tokens (j184's control: an empty think block took the first 5)
+FILLER = "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again. "
+ROWS = 256  # rows per `_debug_logits` call (one compiled shape per T)
+
+
+# ------------------------------------------------------------------------------------------- inputs (parent)
+def _corpus(tok, need: int) -> list[int]:
+    """Real text: the repository's Python / Markdown sources in path order, tokenized, repeated to `need` ids."""
+    files = sorted(p for p in (ROOT / "merlin").rglob("*") if p.suffix in (".py", ".md") and p.is_file())
+    ids: list[int] = []
+    for p in files:
+        try:
+            ids += tok.encode(p.read_text(errors="replace")).ids
+        except OSError:
+            continue
+        if len(ids) >= need:
+            break
+    while len(ids) < need:
+        ids = ids + ids
+    return ids[:need]
+
+
+def prepare(a, out: Path) -> dict:
+    from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
+
+    tok = load_tokenizer(a.model_dir)
+    ctx = a.ctx
+    corpus = _corpus(tok, 4 * (ctx + 4096) + 64 * 1500 + max(a.s5_lens) + 4096)
+    off = 0
+    sessions = []
+    for _ in range(4):
+        sessions.append(corpus[off:off + ctx])
+        off += ctx + 4096
+    s3 = []
+    for g in range(4):
+        row = []
+        for n in S3_LENS:
+            row.append(corpus[off:off + n])
+            off += n + 97
+        s3.append(row)
+    s5 = {str(n): corpus[off:off + n] for n in a.s5_lens}
+    oracle = {}
+    for name in ORACLE_NAMES:
+        d = json.loads((ORACLE_DIR / f"{name}.json").read_text())
+        oracle[name] = dict(ids=d["prompt_ids"] + d["output_ids"][:-1], n_prompt=len(d["prompt_ids"]),
+                            want=d["output_ids"], margins=d["margins"])
+    fill = tok.encode(FILLER).ids
+    key = tok.encode(f" The pass key is {PASSKEY}. Remember it. {PASSKEY} is the pass key.").ids
+    q = tok.encode(" What is the pass key? The pass key is").ids
+    n_fill = ctx - 1024 - len(key) - len(q)
+    body = (fill * (n_fill // len(fill) + 1))[:n_fill]
+    passkey = body[:n_fill // 2] + key + body[n_fill // 2:] + q
+    pack = dict(ctx=ctx, sessions=sessions, s3=s3, s5=s5, oracle=oracle, passkey=passkey)
+    (Path(a.work) / "pack.json").write_text(json.dumps(pack))
+    return pack
+
+
+# ------------------------------------------------------------------------------------------- rank helpers
+class Progress:
+    """Rank progress for the parent's watchdog: phase beats, a rate-limited beat per region launch, and a thread
+    that beats while a neuronx-cc child of this rank keeps using CPU (a long compile is progress, a hang is not)."""
+
+    def __init__(self, hb: Path, rank: int):
+        self.beat, self.rank, self.last, self.phase = Beat(hb, rank), rank, 0.0, "start"
+        self.rec = None  # profiled sections: [(monotonic_ns, time_ns, region name)]
+        threading.Thread(target=self._compiler_watch, daemon=True).start()
+
+    def __call__(self, msg: str):
+        self.phase = msg
+        self.beat(msg)
+
+    def region(self, name: str):
+        if self.rec is not None:
+            self.rec.append((time.monotonic_ns(), time.time_ns(), name))
+            return
+        now = time.time()
+        if now - self.last > 20:
+            self.last = now
+            self.beat.path.write_text(f"{now:.0f} {self.phase} / {name}\n")
+
+    @staticmethod
+    def _read_bytes() -> int:
+        try:
+            for ln in Path("/proc/self/io").read_text().splitlines():
+                if ln.startswith("rchar:"):
+                    return int(ln.split()[1])
+        except (OSError, ValueError):
+            pass
+        return 0
+
+    def _compiler_watch(self):
+        me, seen, io0 = os.getpid(), {}, self._read_bytes()
+        while True:
+            time.sleep(60)
+            io1 = self._read_bytes()
+            if io1 - io0 > 100e6:  # loading weights (checkpoint reads) is progress too
+                self.beat.path.write_text(f"{time.time():.0f} {self.phase} / reading ({(io1 - io0) / 1e9:.1f} GB/min)\n")
+            io0 = io1
+            try:
+                par, cpu, cmd = {}, {}, {}
+                for d in Path("/proc").iterdir():
+                    if not d.name.isdigit():
+                        continue
+                    try:
+                        st = (d / "stat").read_text()
+                        f = st[st.rindex(")") + 2:].split()
+                        par[int(d.name)] = int(f[1])
+                        cpu[int(d.name)] = int(f[11]) + int(f[12])
+                        cmd[int(d.name)] = (d / "cmdline").read_bytes()[:200]
+                    except (OSError, ValueError, IndexError):
+                        continue
+                busy = []
+                for pid, c in cpu.items():
+                    if b"neuronx-cc" not in cmd.get(pid, b"") and b"neuron-cc" not in cmd.get(pid, b""):
+                        continue
+                    p, hops = pid, 0
+                    while p not in (0, 1, me) and hops < 20:
+                        p, hops = par.get(p, 0), hops + 1
+                    if p == me and c > seen.get(pid, -1):
+                        busy.append(pid)
+                    seen[pid] = c
+                if busy:
+                    self.beat.path.write_text(f"{time.time():.0f} {self.phase} / neuronx-cc running {busy[:4]}\n")
+            except Exception:  # noqa: BLE001 - diagnostics only
+                pass
+
+
+def _gather_cat(t, group, dim=0):
+    import torch
+    import torch.distributed as dist
+
+    parts = [torch.empty_like(t) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(parts, t.contiguous(), group=group)
+    return torch.cat(parts, dim)
+
+
+def rows_logits(eng, env, rows: list[int], T: int):
+    """Full-vocab fp32 logits [len(rows), V] at rows of the step's T rows (this rank's group) from the held
+    last-layer streams: gathered over the TP group when sequence-parallel, the final mix + vocab-parallel lm_head
+    (`_debug_logits`, one compiled shape per T), then gathered over the TP group (gloo). Every rank of the group
+    calls it, with the same number of row batches."""
+    import torch
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+
+    t = env[eng.last_layer].cpu()
+    if prog.seq_parallel(eng.ecfg, "prefill") and t.shape[0] * eng.ecfg.tp == T:
+        t = _gather_cat(t, eng._tpg)
+    full = t.to(torch.bfloat16).to(eng.dev)
+    outs = []
+    for i in range(0, max(len(rows), 1), ROWS):
+        part = rows[i:i + ROWS]
+        idx = torch.tensor(part + [0] * (ROWS - len(part)), dtype=torch.int64).to(eng.dev)
+        lg = eng._dbg(full, eng.static_env["w.final_hc"], eng.static_env["w.head"], idx, eng.cfg.rms_norm_eps,
+                      eng.cfg.hc_count).cpu().float()
+        outs.append(_gather_cat(lg, eng._tpg, dim=1)[:len(part)])
+    return torch.cat(outs, 0)[:len(rows)]
+
+
+def top2(lg):
+    v, i = lg.topk(2, dim=-1)
+    return i[..., 0], (v[..., 0] - v[..., 1])
+
+
+def gdn_layers(eng) -> list[int]:
+    ls = [int(k.split(".L")[1]) for k in eng.state.pools if k.startswith("gdn_ssm.")]
+    return sorted(ls)
+
+
+def qsa_layers(eng) -> list[int]:
+    return sorted(int(k.split(".L")[1]) for k in eng.state.pools if k.startswith("qsa_cache."))
+
+
+def ssm_state(eng, r, layers) -> dict:
+    return {L: eng.state.pools[f"gdn_ssm.L{L}"][r.slot].cpu().float() for L in layers}
+
+
+def own_kv(eng, r, L: int):
+    """(positions, k, v) of the request's own tokens of QSA layer L on this rank (its KV head, its shard)."""
+    import torch
+
+    S, s = eng.kv_shards, eng.kv_shard
+    cache = eng.state.pools[f"qsa_cache.L{L}"]
+    js = [j for j in range(len(r.blocks)) if j % S == s and j * 32 < r.seq_len]
+    if not js:
+        z = torch.zeros(0, 256)
+        return torch.zeros(0, dtype=torch.int64), z, z
+    loc = torch.tensor([r.blocks[j] // S for j in js], dtype=torch.int64)
+    k = cache["k"].index_select(0, loc.to(eng.dev)).cpu().float().reshape(-1, 256)
+    v = cache["v"].index_select(0, loc.to(eng.dev)).cpu().float().reshape(-1, 256)
+    pos = (torch.tensor(js)[:, None] * 32 + torch.arange(32)[None, :]).reshape(-1)
+    keep = pos < r.seq_len
+    return pos[keep], k[keep], v[keep]
+
+
+def logical_kv(eng, r, L: int):
+    """[n, 2 KV heads, 256] k and v of layer L for the request's n tokens, assembled from the TP group (gloo object
+    gather): rank t holds KV head t // kv_shards, the blocks j with j % kv_shards == t % kv_shards."""
+    import torch
+    import torch.distributed as dist
+
+    pos, k, v = own_kv(eng, r, L)
+    objs = [None] * dist.get_world_size(eng._tpg)
+    dist.all_gather_object(objs, (eng.rank % eng.ecfg.tp, pos, k.to(torch.bfloat16), v.to(torch.bfloat16)),
+                           group=eng._tpg)
+    n = r.seq_len
+    K, Vv = torch.zeros(n, 2, 256), torch.zeros(n, 2, 256)
+    for t, p, kk, vv in objs:
+        h = t // eng.kv_shards
+        K[p, h], Vv[p, h] = kk.float(), vv.float()
+    return K, Vv
+
+
+def full_ssm(eng, r, layers) -> dict:
+    """GDN recurrent state per layer with every head: the TP ranks' head slices gathered (head order)."""
+    return {L: _gather_cat(eng.state.pools[f"gdn_ssm.L{L}"][r.slot].cpu().float(), eng._tpg) for L in layers}
+
+
+def rel(a, b) -> float:
+    a, b = a.float(), b.float()
+    return float((a - b).norm() / a.norm().clamp_min(1e-30))
+
+
+def grade(rows: list[dict]) -> dict:
+    strong = [x for x in rows if x["margin"] >= STRONG]
+    clear = [x for x in rows if x["margin"] >= CLEAR]
+    miss = [x for x in strong if x["got"] != x["want"]]
+    return dict(positions=len(rows), strong=len(strong), strong_misses=len(miss),
+                strong_miss_at=[(x["name"], x["i"]) for x in miss][:10],
+                clear_agreement=sum(x["got"] == x["want"] for x in clear) / max(len(clear), 1),
+                all_agreement=sum(x["got"] == x["want"] for x in rows) / max(len(rows), 1))
+
+
+def _barrier():
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import barrier
+
+    barrier()  # dist.barrier() trips on the PrivateUse1 hooks (j184); a CPU all_reduce over gloo
+
+
+def _engine_log(rank):
+    def log(*args):
+        print(f"[rank {rank}]", *args, flush=True)
+    return log
+
+
+# ------------------------------------------------------------------------------------------- control group
+def control_rank(rank: int, world: int, a) -> None:
+    os.chdir(fresh_tmp(f"pdctl_r{rank}_"))
+    prog_ = Progress(Path(a.hb_dir) / "control", rank)
+    import torch
+    import torch.distributed as dist
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    log = _engine_log(rank)
+    pack = json.loads((Path(a.work) / "pack.json").read_text())
+    P = PROFILES["AGENTX_2CHIP"]
+    kw = dict(P.engine_kwargs(), model_dir=a.model_dir, context_buckets=(16384, a.ctx), host_kv_bytes=0,
+              snapshot_bank=0)
+    prog_("control: construct")
+    t0 = time.time()
+    eng = Engine(EngineConfig(**kw), rank, world, log=log)
+    eng.progress = prog_.region
+    row = dict(construct_s=round(time.time() - t0, 1))
+    prog_("control: warm-up")
+    t0 = time.time()
+    eng.warmup([("prefill", T, C) for C in (16384, a.ctx) for T in (512, 1024)])
+    row["warmup_s"] = round(time.time() - t0, 1)
+    gl, ql = gdn_layers(eng), qsa_layers(eng)
+    sel = [gl[0], gl[len(gl) // 2], gl[-1]]
+    hold = (eng.last_layer,)
+
+    def run(toks, chunk, graded=()):
+        """Prefill toks in chunks on a new request; logits at the graded absolute positions and the last row."""
+        r = eng.new_request(group=0)
+        want = sorted(set(graded) | {len(toks) - 1})
+        got = {}
+        for s in range(0, len(toks), chunk):
+            part = toks[s:s + chunk]
+            here = [p - s for p in want if s <= p < s + len(part)]
+            eng.prefill_step([(r, part)], hold=hold if here else ())
+            if here:
+                T = 512 if len(part) <= 512 else 1024
+                lg = rows_logits(eng, eng.last_env, here, T)
+                for p, x in zip(here, lg):
+                    got[p + s] = x
+        return r, got
+
+    res = {}
+    # S4 control: oracle teacher-forced + passkey greedy (one token per prefill)
+    prog_("control: S4")
+    orows = []
+    for name, o in pack["oracle"].items():
+        n0 = o["n_prompt"] - 1
+        graded = list(range(n0, n0 + len(o["want"])))
+        r, got = run(o["ids"], 1024, graded)
+        for i, p in enumerate(graded):
+            t1, m = top2(got[p])
+            orows.append(dict(name=name, i=i, want=o["want"][i], got=int(t1), margin=o["margins"][i],
+                              own_margin=float(m), want_logit=float(got[p][o["want"][i]])))
+        eng.release(r)
+    res["oracle"] = dict(grade=grade(orows), rows=orows)
+    r, got = run(pack["passkey"], 1024)
+    out = [int(got[len(pack["passkey"]) - 1].argmax())]
+    margins = [float(top2(got[len(pack["passkey"]) - 1])[1])]
+    for _ in range(PASSKEY_STEPS - 1):
+        eng.prefill_step([(r, [out[-1]])], hold=hold)
+        lg = rows_logits(eng, eng.last_env, [0], 512)[0]
+        out.append(int(lg.argmax()))
+        margins.append(float(top2(lg)[1]))
+    eng.release(r)
+    res["passkey"] = dict(ids=out, margins=margins)
+    # S3 bar: 512- vs 1024-chunk noise on group 0's 8 prompts
+    prog_("control: S3 noise")
+    noise = []
+    for i, toks in enumerate(pack["s3"][0]):
+        caps = []
+        for chunk in (512, 1024):
+            r, got = run(toks, chunk)
+            caps.append((got[len(toks) - 1], ssm_state(eng, r, sel), own_kv(eng, r, ql[-1])))
+            eng.release(r)
+        (la, sa, ka), (lb, sb, kb) = caps
+        noise.append(dict(prompt=i, n=len(toks), top1_equal=bool(la.argmax() == lb.argmax()),
+                          logit_max_abs=float((la - lb).abs().max()),
+                          ssm_rel=max(rel(sa[L], sb[L]) for L in sel),
+                          kv_rel=max(rel(ka[1], kb[1]), rel(ka[2], kb[2])) if len(ka[0]) else 0.0))
+    allr = [None] * world
+    dist.all_gather_object(allr, noise)
+    res["s3_noise"] = [dict(n, ssm_rel=max(x[k]["ssm_rel"] for x in allr), kv_rel=max(x[k]["kv_rel"] for x in allr))
+                       for k, n in enumerate(noise)]
+    # S5 control: last-row logits, full GDN states (3 layers), logical KV (first / last QSA layer)
+    prog_("control: S5")
+    s5 = {}
+    for n, toks in pack["s5"].items():
+        r, got = run(toks, 1024)
+        lg = got[len(toks) - 1]
+        st = full_ssm(eng, r, sel)
+        kv = {L: logical_kv(eng, r, L) for L in (ql[0], ql[-1])}
+        s5[n] = dict(logits=lg, ssm=st, kv={L: (k.to(torch.bfloat16), v.to(torch.bfloat16)) for L, (k, v) in kv.items()})
+        eng.release(r)
+    if rank == 0:
+        torch.save(dict(sel=sel, qsa=[ql[0], ql[-1]], s5=s5), Path(a.work) / "control_s5.pt")
+        row.update(res)
+        (Path(a.out) / "control.json").write_text(json.dumps(row))
+        log("CONTROL " + json.dumps(dict(oracle=res["oracle"]["grade"], passkey=res["passkey"],
+                                         s3_noise_max=max(x["logit_max_abs"] for x in res["s3_noise"]))))
+    _barrier()
+    prog_("control: done")
+
+
+# ------------------------------------------------------------------------------------------- PD group
+class Packer:
+    """Window packing of whole segments: per group a queue of (key, request, tokens), cut into <= Tw-token chunks
+    that fill each step's W windows in order (a segment's consecutive chunks in consecutive windows, continuing in
+    the next step). Steps are produced until every group's queue is empty."""
+
+    def __init__(self, n_groups: int, W: int, Tw: int):
+        self.q = [[] for _ in range(n_groups)]
+        self.W, self.Tw = W, Tw
+
+    def add(self, g, key, r, toks):
+        self.q[g] += [(key, r, toks[s:s + self.Tw], s, len(toks)) for s in range(0, len(toks), self.Tw)]
+
+    def steps(self):
+        while any(self.q):
+            st = []
+            for g, q in enumerate(self.q):
+                take, self.q[g] = q[:self.W], q[self.W:]
+                st.append(take + [None] * (self.W - len(take)))
+            yield st
+
+
+def run_packed(eng, packer, want_rows, hold_extra=(), on_step=None):
+    """Run a Packer's steps. want_rows(key, chunk start, chunk len, total len) -> offsets in the chunk whose logits
+    to keep. Returns {(g, key): {abs position: logits}} for this rank's group and the per-window next ids."""
+    T = max(eng.ecfg.prefill_buckets)
+    got, ids = {}, {}
+    for st in packer.steps():
+        wins = [[None if c is None else (c[1], c[2]) for c in grp] for grp in st]
+        rows, where = [], []
+        for w, c in enumerate(st[eng.own]):
+            if c is None:
+                continue
+            key, r, chunk, s, n = c
+            for off in want_rows(key, s, len(chunk), n):
+                rows.append(w * eng.window + off)
+                where.append((key, s + off))
+        out, env = eng.prefill_windows(wins, hold=(eng.last_layer,) + tuple(hold_extra))
+        for g, grp in enumerate(st):
+            for w, c in enumerate(grp):
+                if c is not None and c[3] + len(c[2]) == c[4]:
+                    ids[(g, c[0])] = out[g][w]
+        lg = rows_logits(eng, env, rows, T)  # the group's ranks agree on the rows (gloo within the TP group)
+        for (key, p), x in zip(where, lg):
+            got.setdefault(key, {})[p] = x
+        if on_step is not None:
+            on_step(st, env)
+        del env
+    return got, ids
+
+
+def pd_rank(rank: int, world: int, a) -> None:
+    os.chdir(fresh_tmp(f"pd_r{rank}_"))
+    prog_ = Progress(Path(a.hb_dir) / "pd", rank)
+    import torch
+    import torch.distributed as dist
+
+    from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun import HbmPeak, counters, detect_core
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    log = _engine_log(rank)
+    out = Path(a.out)
+    row = dict(rank=rank, core=a.cores[rank], chip=a.cores[rank] // CORES_PER_CHIP)
+    fails = []
+    # topology: DP group g (ranks 4g .. 4g + 3) = chip g
+    if a.cores[rank] // CORES_PER_CHIP != a.cores[4 * (rank // 4)] // CORES_PER_CHIP:
+        raise SystemExit(f"rank {rank}: core {a.cores[rank]} is not on its TP group's chip")
+    dev = rt.device(0)
+    core = detect_core(dev, rank, world, _barrier)
+    hbm = HbmPeak(core) if core is not None else None
+    row["sysfs_core"] = core
+    pack = json.loads((Path(a.work) / "pack.json").read_text())
+    P = PROFILES["PD_PREFILL_4C"]
+    kw = dict(P.engine_kwargs(), model_dir=a.model_dir, context_buckets=(a.ctx,))
+    prog_("pd: construct + S1 self-tests")
+    t0 = time.time()
+    try:
+        eng = Engine(EngineConfig(**kw), rank, world, log=log)
+        qsa_sh.masked_self_test(dev, a.masked_ctx, T=eng.window, shard=eng.kv_shard, compile_fn=rt.compile,
+                                log=lambda m: log(m))
+    except Exception as e:  # noqa: BLE001 - kill line 1: report and stop
+        row["s1_error"] = f"{type(e).__name__}: {str(e)[:2000]}"
+        (out / f"pd_rank{rank}.json").write_text(json.dumps(row, default=str))
+        raise
+    eng.progress = prog_.region
+    row.update(construct_s=round(time.time() - t0, 1), weight_bytes=eng.weight_bytes,
+               kv_pool_bytes=eng.kv_pool_bytes, s1="pass")
+    if hbm is not None:
+        row["hbm_constructed"] = hbm.take()
+    T, C = max(eng.ecfg.prefill_buckets), a.ctx
+    prog_("pd: warm-up")
+    t0 = time.time()
+    eng.warmup([("prefill", T, C)])
+    row["warmup_s"] = round(time.time() - t0, 1)
+    if row["warmup_s"] > a.cold_max_s:
+        fails.append(f"warm-up {row['warmup_s']} s > {a.cold_max_s} s")
+    if hbm is not None:
+        row["hbm_warm"] = hbm.take()
+    row["phase"] = "warm"  # partial row: S1 and warm-up survive a later crash (summarize: not an S1 kill)
+    (out / f"pd_rank{rank}.json").write_text(json.dumps(row, default=str))
+    _barrier()
+
+    gl, ql = gdn_layers(eng), qsa_layers(eng)
+    sel = [gl[0], gl[len(gl) // 2], gl[-1]]
+    # S2's layer streams: the first and a middle layer output that are region outputs of the served block regions
+    # (the streams between blocks), and the last layer's, which is internal to the last block: holding it runs the
+    # correctness steps on a variant list with one more compiled region (Engine.regions extra; j187: KeyError)
+    outs = eng.region_outputs(("prefill", 1))
+    present = [n for n in (f"L{i}.out" for i in eng.ecfg.layers) if n in outs and n != eng.last_layer]
+    layers_s2 = tuple(dict.fromkeys(present[:1] + present[len(present) // 2:len(present) // 2 + 1]
+                                    + [eng.last_layer]))
+    row["s2_layers"] = layers_s2
+    ctl = json.loads((out / "control.json").read_text()) if (out / "control.json").is_file() else None
+    f5 = Path(a.work) / "control_s5.pt"
+    ctl5 = torch.load(f5, weights_only=False) if f5.is_file() else None
+    res = {}
+    G = eng.n_groups
+    live_reqs = {}  # every request the bench holds: a suite that raises releases its leftovers
+    _new_req, _rel_req = eng.new_request, eng.release
+
+    def _track_new(*args, **kw):
+        r = _new_req(*args, **kw)
+        live_reqs[id(r)] = r
+        return r
+
+    def _track_rel(r):
+        live_reqs.pop(id(r), None)
+        _rel_req(r)
+
+    eng.new_request, eng.release = _track_new, _track_rel
+
+    # ---- router / MoE cost per layer at the 8192 world-gathered rows (rank 0, standalone regions, no collectives)
+    prog_("pd: router microbench")
+    if rank == 0:
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
+
+        w = eng.static_env[f"w.L{gl[0]}.moe"]
+        imp = eng.ecfg.impls
+        x = (torch.randn(T * G, eng.cfg.hidden_size) * 0.5).to(torch.bfloat16).to(dev)
+
+        def router(x):
+            return moe_ops.IMPLS["moe_router"][imp["moe_router"]](x, w["gate"])[:2]
+
+        def router_map(x):
+            tw, tid, _ = moe_ops.IMPLS["moe_router"][imp["moe_router"]](x, w["gate"])
+            return moe_ops.gathered_fp8_inputs(x, tw, tid, w, w["expert_start"])[5:]
+
+        def block(x):
+            return moe_ops.moe_block(x, w, imp["moe_router"], imp["moe_routed"], imp["moe_shared"])
+
+        mb = {}
+        for name, fn in (("router", router), ("router_mapping", router_map), ("moe_block_local", block)):
+            try:
+                t = rt.bench(rt.compile(fn), x, iters=10, warm=2)
+                mb[name] = dict(latency_ms=round(t.latency_ms, 3), pipelined_ms=round(t.pipelined_ms, 3))
+            except Exception as e:  # noqa: BLE001 - diagnostic
+                mb[name] = dict(error=f"{type(e).__name__}: {str(e)[:300]}")
+        res["moe_microbench_8192"] = dict(rows=T * G, impls={k: imp[k] for k in ("moe_router", "moe_routed")},
+                                          note="per layer, one rank, no collectives; the prefill path builds its "
+                                               "mapping without scatters (gathered_mapping) and combines inside the "
+                                               "gathered FP8 kernel", **mb)
+        log("MOE_MICRO " + json.dumps(res["moe_microbench_8192"]))
+    _barrier()
+
+    def _suites():
+        # ---- S2 / S3: packed against alone
+        prog_("pd: S2/S3")
+        keep_rows = (eng.rank % eng.ecfg.tp) == 0
+
+        def last_chunk_rows(store):
+            def on_step(st, env):
+                grp = st[eng.own]
+                for w, c in enumerate(grp):
+                    if c is None or c[3] + len(c[2]) != c[4]:
+                        continue
+                    for nm in layers_s2:  # gloo within the TP group: its ranks see the same windows
+                        t = _gather_cat(env[nm].cpu(), eng._tpg)
+                        if keep_rows:
+                            store[(c[0], nm)] = t[w * eng.window:w * eng.window + len(c[2])].float()
+            return on_step
+
+        def last_row(key, s, n, total):
+            return [n - 1] if s + n == total else []
+
+        packer = Packer(G, T // eng.window, eng.window)
+        reqs = {}
+        for g in range(G):
+            for i, toks in enumerate(pack["s3"][g]):
+                reqs[(g, i)] = eng.new_request(group=g)
+                packer.add(g, i, reqs[(g, i)], toks)
+        s2_p = {}
+        got_p, ids_p = run_packed(eng, packer, last_row, hold_extra=layers_s2[:-1], on_step=last_chunk_rows(s2_p))
+        cap_p = {i: (ssm_state(eng, reqs[(eng.own, i)], sel), own_kv(eng, reqs[(eng.own, i)], ql[-1]))
+                 for i in range(len(S3_LENS))}
+        for r in reqs.values():
+            eng.release(r)
+        s3rows = []
+        for i in range(len(S3_LENS)):
+            rq = {g: eng.new_request(group=g) for g in range(G)}
+            # alone: one chunk per step in window 0 (W - 1 pad windows)
+            chunks = {g: [pack["s3"][g][i][s:s + eng.window] for s in range(0, len(pack["s3"][g][i]), eng.window)]
+                      for g in range(G)}
+            n_steps = max(len(v) for v in chunks.values())
+            s2_a, got_a, ids_a = {}, {}, {}
+            for k in range(n_steps):
+                wins = [[(rq[g], chunks[g][k])] + [None] * (T // eng.window - 1) if k < len(chunks[g])
+                        else [None] * (T // eng.window) for g in range(G)]
+                o, env = eng.prefill_windows(wins, hold=(eng.last_layer,) + layers_s2[:-1])
+                mine = chunks[eng.own]
+                is_last = k == len(mine) - 1
+                lg = rows_logits(eng, env, [len(mine[k]) - 1 if is_last else 0], T)
+                if is_last:
+                    got_a = lg[0]
+                    ids_a = o[eng.own][0]
+                if is_last:
+                    for nm in layers_s2:
+                        t = _gather_cat(env[nm].cpu(), eng._tpg)
+                        if keep_rows:
+                            s2_a[nm] = t[:len(mine[k])].float()
+                del env
+            ssm_a, kv_a = ssm_state(eng, rq[eng.own], sel), own_kv(eng, rq[eng.own], ql[-1])
+            lp = got_p[i][len(pack["s3"][eng.own][i]) - 1]
+            e = dict(prompt=i, n=len(pack["s3"][eng.own][i]), top1_equal=bool(int(lp.argmax()) == int(got_a.argmax())),
+                     ids_equal=ids_p[(eng.own, i)] == ids_a, logit_max_abs=float((lp - got_a).abs().max()),
+                     ssm_rel=max(rel(cap_p[i][0][L], ssm_a[L]) for L in sel),
+                     kv_rel=max(rel(cap_p[i][1][1], kv_a[1]), rel(cap_p[i][1][2], kv_a[2])) if len(kv_a[0]) else 0.0)
+            if keep_rows:
+                for nm in layers_s2:
+                    pa, aa = s2_p[(i, nm)], s2_a[nm]
+                    e[f"s2.{nm}"] = dict(bitwise_rows=float((pa == aa).all(dim=-1).float().mean()),
+                                         max_abs=float((pa - aa).abs().max()), rel=rel(aa, pa))
+            s3rows.append(e)
+            for r in rq.values():
+                eng.release(r)
+        allr = [None] * world
+        dist.all_gather_object(allr, s3rows)
+        if rank == 0:
+            merged = []
+            for g in range(G):
+                for x in allr[4 * g]:
+                    merged.append(dict(x, group=g, ssm_rel=max(allr[4 * g + t][x["prompt"]]["ssm_rel"] for t in range(4)),
+                                       kv_rel=max(allr[4 * g + t][x["prompt"]]["kv_rel"] for t in range(4))))
+            bar = None
+            if ctl:
+                nz = ctl["s3_noise"]
+                bar = dict(logit_max_abs=max(x["logit_max_abs"] for x in nz), ssm_rel=max(x["ssm_rel"] for x in nz),
+                           kv_rel=max(x["kv_rel"] for x in nz))
+            worst = dict(logit_max_abs=max(x["logit_max_abs"] for x in merged), ssm_rel=max(x["ssm_rel"] for x in merged),
+                         kv_rel=max(x["kv_rel"] for x in merged))
+            ok = all(x["top1_equal"] and x["ids_equal"] for x in merged) and (
+                bar is None or all(worst[k] <= bar[k] for k in worst))
+            res["s3"] = dict(rows=merged, worst=worst, control_bar=bar, passed=ok)
+            log("S3 " + json.dumps(dict(worst=worst, bar=bar, passed=ok)))
+        _barrier()
+
+        # ---- S4: oracle teacher-forced + 64k passkey, identical on every group
+        prog_("pd: S4")
+        packer = Packer(G, T // eng.window, eng.window)
+        reqs = {}
+        graded = {}
+        for g in range(G):
+            for name, o in pack["oracle"].items():
+                reqs[(g, name)] = eng.new_request(group=g)
+                packer.add(g, name, reqs[(g, name)], o["ids"])
+            reqs[(g, "passkey")] = eng.new_request(group=g)
+            packer.add(g, "passkey", reqs[(g, "passkey")], pack["passkey"])
+        for name, o in pack["oracle"].items():
+            n0 = o["n_prompt"] - 1
+            graded[name] = (n0, n0 + len(o["want"]))
+        graded["passkey"] = (len(pack["passkey"]) - 1, len(pack["passkey"]))
+
+        def s4_rows(key, s, n, total):
+            lo, hi = graded[key]
+            return [p - s for p in range(max(lo, s), min(hi, s + n))]
+
+        got4, _ = run_packed(eng, packer, s4_rows)
+        orows = []
+        for name, o in pack["oracle"].items():
+            lo, _ = graded[name]
+            for i in range(len(o["want"])):
+                lg = got4[name][lo + i]
+                t1, m = top2(lg)
+                orows.append(dict(name=name, i=i, want=o["want"][i], got=int(t1), margin=o["margins"][i],
+                                  own_margin=float(m)))
+        pk = [int(got4["passkey"][len(pack["passkey"]) - 1].argmax())]
+        for _ in range(PASSKEY_STEPS - 1):
+            # every group feeds its own previous token: gather the groups' last tokens (identical prompts, may differ)
+            allp = [None] * world
+            dist.all_gather_object(allp, pk[-1])
+            wins = [[(reqs[(g, "passkey")], [allp[4 * g]])] + [None] * (T // eng.window - 1) for g in range(G)]
+            o, env = eng.prefill_windows(wins)
+            pk.append(o[eng.own][0])
+            del env
+        for r in reqs.values():
+            eng.release(r)
+        allr = [None] * world
+        dist.all_gather_object(allr, dict(grade=grade(orows), rows=orows, passkey=pk))
+        if rank == 0:
+            from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
+
+            tok = load_tokenizer(a.model_dir)
+            per_group = []
+            for g in range(G):
+                x = allr[4 * g]
+                text = tok.decode(x["passkey"])
+                per_group.append(dict(group=g, grade=x["grade"], passkey_ids=x["passkey"], passkey_text=text,
+                                      passkey_found=PASSKEY in text.replace(" ", "")))
+            ctl_ok = None
+            if ctl:
+                cg = ctl["oracle"]["grade"]
+                ctext = tok.decode(ctl["passkey"]["ids"])
+                ctl_ok = dict(oracle_strict=cg["strong_misses"] == 0 and cg["clear_agreement"] >= 0.95,
+                              oracle_task=cg["strong_misses"] <= 1 and cg["clear_agreement"] >= 0.95,
+                              passkey_found=PASSKEY in ctext.replace(" ", ""), passkey_text=ctext, grade=cg)
+                crow = {(x["name"], x["i"]): x for x in ctl["oracle"]["rows"]}
+                for pg in per_group:  # margin protocol: every miss with the oracle's and the control's view
+                    pg["misses"] = [dict(name=x["name"], i=x["i"], want=x["want"], got=x["got"], oracle_margin=x["margin"],
+                                         control_got=crow[(x["name"], x["i"])]["got"],
+                                         control_own_margin=crow[(x["name"], x["i"])]["own_margin"])
+                                    for x in allr[4 * pg["group"]]["rows"] if x["got"] != x["want"] and x["margin"] >= CLEAR]
+            ok = all(pg["grade"]["strong_misses"] == 0 and pg["grade"]["clear_agreement"] >= 0.95 and pg["passkey_found"]
+                     for pg in per_group)
+            groups_agree = len({tuple(x["got"] for x in allr[4 * g]["rows"]) for g in range(G)}) == 1
+            res["s4"] = dict(groups=per_group, control=ctl_ok, passed=ok, groups_identical=groups_agree)
+            if not ok and (ctl_ok is None or (ctl_ok["oracle_strict"] and ctl_ok["passkey_found"])):
+                fails.append("S4 bar fails where the AGENTX_2CHIP control passes")
+            log("S4 " + json.dumps(dict(passed=ok, groups_identical=groups_agree,
+                                        grades=[pg["grade"] for pg in per_group], control=ctl_ok and ctl_ok["grade"])))
+        _barrier()
+
+        # ---- S5: cross-engine against the control
+        prog_("pd: S5")
+        s5rows = []
+        for n, toks in pack["s5"].items():
+            packer = Packer(G, T // eng.window, eng.window)
+            rq = {g: eng.new_request(group=g) for g in range(G)}
+            for g in range(G):
+                packer.add(g, "s5", rq[g], toks)
+            got5, _ = run_packed(eng, packer, last_row)
+            lg = got5["s5"][len(toks) - 1]
+            st = full_ssm(eng, rq[eng.own], sel)
+            kv = {L: logical_kv(eng, rq[eng.own], L) for L in (ql[0], ql[-1])}
+            if ctl5 is not None and keep_rows:
+                c = ctl5["s5"][n]
+                ct1, cm = top2(c["logits"])
+                e = dict(n=int(n), group=eng.own, top1_equal=int(lg.argmax()) == int(ct1), control_margin=float(cm),
+                         logit_max_abs=float((lg - c["logits"]).abs().max()),
+                         ssm_rel={str(L): rel(c["ssm"][L], st[L]) for L in sel},
+                         kv_rel={str(L): (rel(c["kv"][L][0].float(), kv[L][0]), rel(c["kv"][L][1].float(), kv[L][1]))
+                                 for L in kv})
+                s5rows.append(e)
+            for r in rq.values():
+                eng.release(r)
+        allr = [None] * world
+        dist.all_gather_object(allr, s5rows)
+        if rank == 0:
+            rows5 = [x for y in allr for x in y]
+            res["s5"] = dict(rows=rows5, strong_top1_mismatch=[x for x in rows5 if not x["top1_equal"]
+                                                             and x["control_margin"] >= STRONG])
+            log("S5 " + json.dumps(rows5))
+        _barrier()
+
+    try:
+        _suites()
+    except Exception as e:  # noqa: BLE001 - a suite that raises is a failed suite; timing and HBM still run
+        import traceback
+
+        res["suite_error"] = dict(rank=rank, error=f"{type(e).__name__}: {str(e)[:500]}",
+                                  where=traceback.format_exc()[-1500:])
+        fails.append(f"S2-S5 raised: {type(e).__name__}: {str(e)[:200]}")
+        log(f"[rank {rank}] SUITE_ERROR {type(e).__name__}: {str(e)[:300]}")
+        for r in list(live_reqs.values()):
+            _track_rel(r)
+        _barrier()
+
+    # ---- sessions (one per chip, real text to --ctx) with state snapshots every 8192 tokens
+    prog_("pd: sessions")
+    sess = {g: eng.new_request(group=g) for g in range(G)}
+    snaps = {g: {} for g in range(G)}
+    t0 = time.time()
+    for s in range(0, C, T):
+        wins = [[(sess[g], pack["sessions"][g][s + w * eng.window:s + (w + 1) * eng.window])
+                 for w in range(T // eng.window)] for g in range(G)]
+        eng.prefill_windows(wins)
+        if (s + T) % 8192 == 0 and s + T < C:
+            for g in range(G):
+                snaps[g][s + T] = eng.snapshot(sess[g])
+    row["session_build_s"] = round(time.time() - t0, 1)
+    _barrier()
+
+    from types import SimpleNamespace
+
+    def fork(g, depth):
+        if depth <= 0:
+            return eng.new_request(group=g)
+        d = depth // 32 * 32
+        base = max([k for k in snaps[g] if k <= d], default=None)
+        pre = SimpleNamespace(depth=d, blocks=list(sess[g].blocks[:d // 32]),
+                              slot=snaps[g][base] if base is not None else 0,
+                              ngram_ctx=pack["sessions"][g][max(0, d - 2):d])
+        return eng.new_request(group=g, prefix=pre)
+
+    def plan_step(segs_per_group):
+        """segs_per_group: per group [(ctx_start, n)] -> (windows, requests)."""
+        wins, rs = [], []
+        for g, segs in enumerate(segs_per_group):
+            row_w = []
+            for a0, n in segs:
+                r = fork(g, a0)
+                rs.append(r)
+                d = r.seq_len
+                toks = pack["sessions"][g][d:d + n]
+                row_w += [(r, toks[s:s + eng.window]) for s in range(0, len(toks), eng.window)]
+            wins.append(row_w[:T // eng.window] + [None] * (T // eng.window - len(row_w)))
+        return wins, rs
+
+    # ---- homogeneous steps, synced and queued, under every rank's system profile
+    timing = {}
+    prof_root = Path(fresh_tmp(f"pdprof_r{rank}_"))
+    profs = {}
+    for cend in sorted({16384, C}):
+        prog_(f"pd: homogeneous {cend}")
+        wins, rs = plan_step([[(cend - T, T)] for _ in range(G)])
+        eng.prefill_windows(wins, C=C, advance=False)  # warm (also clears the gloo barrier's release skew)
+        eng.prefill_windows(wins, C=C, advance=False)
+        root = prof_root / f"h{cend}"
+        root.mkdir()
+        prof = torch.classes.neuron.Runtime()
+        prof.start_profiling(str(root), ["system_profile"], [0], None, None)
+        n0 = eng.launches
+        prog_.rec = []
+        marks, walls = [], []
+        for _ in range(a.homog_reps):
+            t = time.monotonic_ns()
+            eng.prefill_windows(wins, C=C, advance=False)
+            walls.append((time.monotonic_ns() - t) / 1e6)
+            marks.append(("sync", t, time.monotonic_ns()))
+        t = time.monotonic_ns()
+        envs = [eng.prefill_windows(wins, C=C, advance=False, read=False)[1] for _ in range(a.homog_reps)]
+        t_l = time.monotonic_ns()
+        for e in envs:
+            e["next_ids"].cpu()
+        t_q = time.monotonic_ns()
+        del envs
+        marks.append(("queued", t, t_q))
+        prof.stop_profiling()
+        launches = eng.launches - n0
+        rec, prog_.rec = prog_.rec, None
+        timing[str(cend)] = dict(sync_wall_ms=walls, queued_wall_ms_per_step=(t_q - t) / 1e6 / a.homog_reps,
+                                 queued_launch_ms=(t_l - t) / 1e6, launches=launches)
+        profs[str(cend)] = dict(root=str(root), launches=launches, rec=rec, marks=marks,
+                                n_regions=eng._fwd["n_regions"], reps=a.homog_reps)
+        for r in rs:
+            eng.release(r)
+        _barrier()
+    regs = eng.regions(("prefill", 1), eng.ecfg.granularity_for("prefill"))
+    row["region_names"] = [r.name for r in regs]
+
+    # ---- mixed steps of plan 42's step list (stratum <= --ctx), wall clock
+    prog_("pd: mixed steps")
+    data = json.loads(STEPS_FILE.read_text())
+    strat = [s for b, v in data["strata"].items() if int(b) <= C for s in v]
+    strat = [s for s in strat if max(x[0] + x[1] for ch in s["chips"] for x in ch) <= C]
+    pick = [strat[int(i * len(strat) / a.mixed)] for i in range(min(a.mixed, len(strat)))]
+    mixed = []
+    for s in pick:
+        wins, rs = plan_step([[(x[0], x[1]) for x in ch] for ch in s["chips"]])
+        ws = []
+        for _ in range(a.mixed_reps):
+            t = time.monotonic_ns()
+            eng.prefill_windows(wins, C=C, advance=False)
+            ws.append((time.monotonic_ns() - t) / 1e6)
+        mixed.append(dict(index=s["index"], plan42_ms=s["ms"], chips=s["chips"], wall_ms=ws,
+                          tokens=sum(x[1] for ch in s["chips"] for x in ch)))
+        for r in rs:
+            eng.release(r)
+    timing["mixed"] = mixed
+    for r in sess.values():
+        eng.release(r)
+    _barrier()
+
+    # ---- export this rank's profiles (parent analyzes every rank)
+    prog_("pd: profile export")
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.profile import export_executions
+
+    for k, p in profs.items():
+        try:
+            p["executions"] = export_executions(p["root"])
+        except Exception as e:  # noqa: BLE001
+            p["export_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+    if hbm is not None:
+        pk_ = hbm.take()
+        row.update(hbm_end=pk_, hbm_counters=counters(core))
+        peak = max(row.get("hbm_constructed", (0,))[0], row.get("hbm_warm", (0,))[0], pk_[0])
+        row["hbm_peak_bytes"] = peak
+        if peak > HBM_KILL:
+            fails.append(f"HBM peak {peak / 1e9:.2f} GB > 24.6 GB")
+    row.update(timing=timing, profiles=profs, fails=fails, phase="done")
+    (out / f"pd_rank{rank}.json").write_text(json.dumps(row, default=str))
+    if rank == 0:
+        (out / "pd_suites.json").write_text(json.dumps(res, default=str))
+    _barrier()
+    prog_("pd: done")
+
+
+# ------------------------------------------------------------------------------------------- attribution (job 2)
+# --arms: one process group per arm, each its own engine at "op" granularity (every stage one region; program.py cuts
+# the prefill MoE block into router / mapping / experts / combine / shared / epilogue and the window QSA front into
+# per-window projection / scores / selection stages and a concatenation). A: today's engine. B: A + plan 52's MoE call-site fixes (moe_shared "torch_own":
+# the routed BF16 output straight to the reduce-scatter, the whole shared expert on the rank's own rows after it).
+ARMS = {"A": {}, "B": {"moe_shared": "torch_own"}}
+# Job 3 (integration): B + the accepted kernels: ws_dq routed experts (plan 47 / 52), the fused varlen GDN prefill
+# mixer (plan 40, 25bf6097), K_A' local top-512 with 8k-column gathers (plan 34, 09314c4a) and plan 45's in-bounds
+# union back (round 4, c917b76, KT 1024). Plan 53's packed front stays at its default ("window") here.
+ARMS["I"] = dict(ARMS["B"], moe_routed="fp8_ws_dq", gdn_prefill="nki_wy", qsa_select="nki_pf",
+                 qsa_prefill_attn="union_pd")
+GRAN_REPS = {"op": "attrib_reps"}  # profiled steps per mode: op a.attrib_reps, every other granularity a.homog_reps
+
+
+def parse_runs(spec: str) -> list[dict]:
+    """--runs "ARM:CTX:GRAN+GRAN:S4,...": one process group per run, e.g. "I:100352:block:all" (construct at the
+    first granularity, S4 "all" groups / "g0" / "none", then each granularity's homogeneous CTX step profiled)."""
+    runs = []
+    for item in [x for x in spec.split(",") if x]:
+        arm, ctx, grans, s4 = item.split(":")
+        assert arm in ARMS and s4 in ("all", "g0", "none"), item
+        g = grans.split("+")
+        assert g and all(x in ("op", "mixer", "layer", "block") for x in g), item
+        runs.append(dict(arm=arm, ctx=int(ctx), grans=g, s4=s4, tag=f"{arm}{int(ctx) // 1024}k"))
+    assert len({r["tag"] for r in runs}) == len(runs), "one run per (arm, ctx)"
+    return runs
+
+
+def _profiled_steps(eng, wins, C, reps, root: Path, prog_) -> tuple[dict, dict]:
+    """reps readback-synced then reps queued steps of `wins` under this rank's NRT system profile (pd_rank's
+    homogeneous section) -> (timing, profile record for analyze_rank)."""
+    import torch
+
+    eng.prefill_windows(wins, C=C, advance=False)  # warm (also clears the gloo barrier's release skew)
+    eng.prefill_windows(wins, C=C, advance=False)
+    root.mkdir(parents=True)
+    prof = torch.classes.neuron.Runtime()
+    prof.start_profiling(str(root), ["system_profile"], [0], None, None)
+    n0 = eng.launches
+    prog_.rec = []
+    marks, walls = [], []
+    for _ in range(reps):
+        t = time.monotonic_ns()
+        eng.prefill_windows(wins, C=C, advance=False)
+        walls.append((time.monotonic_ns() - t) / 1e6)
+        marks.append(("sync", t, time.monotonic_ns()))
+    t = time.monotonic_ns()
+    envs = [eng.prefill_windows(wins, C=C, advance=False, read=False)[1] for _ in range(reps)]
+    t_l = time.monotonic_ns()
+    for e in envs:
+        e["next_ids"].cpu()
+    t_q = time.monotonic_ns()
+    del envs
+    marks.append(("queued", t, t_q))
+    prof.stop_profiling()
+    launches = eng.launches - n0
+    rec, prog_.rec = prog_.rec, None
+    timing = dict(sync_wall_ms=walls, queued_wall_ms_per_step=(t_q - t) / 1e6 / reps, queued_launch_ms=(t_l - t) / 1e6,
+                  launches=launches)
+    regs = eng.regions(("prefill", 1))
+    return timing, dict(root=str(root), launches=launches, rec=rec, marks=marks, n_regions=eng._fwd["n_regions"],
+                        reps=reps, region_names=[r.name for r in regs], region_kinds=[list(r.kinds) for r in regs])
+
+
+def attrib_rank(rank: int, world: int, a) -> None:
+    """One arm (a.arm) on all 16 ranks: construct at "op" granularity + S1 (as pd_rank, fail fast), a quick S4 on
+    group 0 (the oracle sequences teacher-forced and the --ctx passkey, the other groups idle), one real-text session
+    per chip to --ctx, the --ctx homogeneous step profiled per region at "op" granularity, then the same engine's block
+    regions (Engine.set_granularity over the same stage list: the served program's step total) profiled the same way."""
+    arm = a.arm
+    tag, run_ctx = getattr(a, "tag", arm), getattr(a, "run_ctx", a.ctx)
+    grans, s4_mode = getattr(a, "grans", ["op", "block"]), getattr(a, "s4", "g0")
+    os.chdir(fresh_tmp(f"pd{tag}_r{rank}_"))
+    prog_ = Progress(Path(a.hb_dir) / f"pd_{tag}", rank)
+    import torch
+
+    from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun import HbmPeak, counters, detect_core
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.profile import export_executions
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    log = _engine_log(rank)
+    out = Path(a.out)
+    fname = out / f"pd_{tag}_rank{rank}.json"
+    row = dict(rank=rank, arm=arm, tag=tag, ctx=run_ctx, grans=grans, s4_mode=s4_mode, core=a.cores[rank],
+               chip=a.cores[rank] // CORES_PER_CHIP)
+    fails = []
+    if a.cores[rank] // CORES_PER_CHIP != a.cores[4 * (rank // 4)] // CORES_PER_CHIP:
+        raise SystemExit(f"rank {rank}: core {a.cores[rank]} is not on its TP group's chip")
+    dev = rt.device(0)
+    core = detect_core(dev, rank, world, _barrier)
+    hbm = HbmPeak(core) if core is not None else None
+    pack = json.loads((Path(a.work) / "pack.json").read_text())
+    kw = dict(PROFILES["PD_PREFILL_4C"].engine_kwargs(), model_dir=a.model_dir, context_buckets=(run_ctx,),
+              granularity=grans[0])
+    kw["impls"] = dict(kw["impls"], **ARMS[arm])
+    prog_(f"pd {arm}: construct + S1 self-tests")
+    t0 = time.time()
+    try:
+        eng = Engine(EngineConfig(**kw), rank, world, log=log)
+        qsa_sh.masked_self_test(dev, a.masked_ctx, T=eng.window, shard=eng.kv_shard, compile_fn=rt.compile,
+                                log=lambda m: log(m))
+    except Exception as e:  # noqa: BLE001 - S1: report and stop
+        row["s1_error"] = f"{type(e).__name__}: {str(e)[:2000]}"
+        fname.write_text(json.dumps(row, default=str))
+        raise
+    eng.progress = prog_.region
+    row.update(construct_s=round(time.time() - t0, 1), weight_bytes=eng.weight_bytes, s1="pass",
+               impls=dict(eng.ecfg.impls))
+    if hbm is not None:
+        row["hbm_constructed"] = hbm.take()
+    T, C, G = max(eng.ecfg.prefill_buckets), run_ctx, eng.n_groups
+    W = T // eng.window
+    prog_(f"pd {tag}: warm-up ({grans[0]})")
+    t0 = time.time()
+    eng.warmup([("prefill", T, C)])
+    row[f"warmup_{grans[0]}_s"] = round(time.time() - t0, 1)
+    st = eng.stage_list(("prefill", 1))
+    row["stage_kinds"] = sorted({s.kind for s in st})
+    if hbm is not None:
+        row["hbm_warm"] = hbm.take()
+    row["phase"] = "warm"
+    fname.write_text(json.dumps(row, default=str))
+    _barrier()
+
+    if s4_mode == "all":
+        prog_(f"pd {tag}: S4 (all groups)")
+        res4, f4 = _s4_all_groups(eng, pack, a, rank, world, log)
+        fails += f4
+        if res4 is not None:
+            row["s4"] = res4
+        _barrier()
+    # ---- quick S4: group 0 only (the oracle sequences teacher-forced, the passkey greedy), other groups idle
+    if s4_mode == "g0":
+        _s4_group0(eng, pack, a, rank, row, fails, log, prog_, tag, G, W)
+    _barrier()
+    _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, fname, T, C, G, W)
+
+
+def _s4_group0(eng, pack, a, rank, row, fails, log, prog_, tag, G, W) -> None:
+    prog_(f"pd {tag}: S4 (group 0)")
+    packer = Packer(G, W, eng.window)
+    reqs, graded = {}, {}
+    for name, o in pack["oracle"].items():
+        reqs[name] = eng.new_request(group=0)
+        packer.add(0, name, reqs[name], o["ids"])
+        n0 = o["n_prompt"] - 1
+        graded[name] = (n0, n0 + len(o["want"]))
+    reqs["passkey"] = eng.new_request(group=0)
+    packer.add(0, "passkey", reqs["passkey"], pack["passkey"])
+    graded["passkey"] = (len(pack["passkey"]) - 1, len(pack["passkey"]))
+
+    def s4_rows(key, s, n, total):
+        lo, hi = graded[key]
+        return [p - s for p in range(max(lo, s), min(hi, s + n))]
+
+    got4, ids4 = run_packed(eng, packer, s4_rows)
+    pk = [int(ids4[(0, "passkey")])]  # the step's next id (all-gathered: every rank has it)
+    for _ in range(PASSKEY_STEPS - 1):
+        wins = [[(reqs["passkey"], [pk[-1]])] + [None] * (W - 1)] + [[None] * W for _ in range(G - 1)]
+        o, env = eng.prefill_windows(wins)
+        pk.append(int(o[0][0]))
+        del env
+    for r in reqs.values():
+        eng.release(r)
+    if rank == 0:
+        from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
+
+        orows = []
+        for name, o in pack["oracle"].items():
+            lo, _ = graded[name]
+            for i in range(len(o["want"])):
+                t1, m = top2(got4[name][lo + i])
+                orows.append(dict(name=name, i=i, want=o["want"][i], got=int(t1), margin=o["margins"][i],
+                                  own_margin=float(m)))
+        text = load_tokenizer(a.model_dir).decode(pk)
+        gr = grade(orows)
+        found = PASSKEY in text.replace(" ", "")
+        ok = gr["strong_misses"] == 0 and gr["clear_agreement"] >= 0.95 and found
+        row["s4"] = dict(group=0, grade=gr, passkey_text=text, passkey_found=found, passed=ok,
+                         first_logit_vs_id=int(got4["passkey"][len(pack["passkey"]) - 1].argmax()) == pk[0])
+        if not ok:
+            fails.append("S4 (group 0) failed")
+        log("S4 " + json.dumps(row["s4"]))
+
+
+def _s4_all_groups(eng, pack, a, rank, world, log):
+    """S4 on every group at once (pd_rank's suite without the control): the oracle sequences teacher-forced and the
+    passkey greedy on each group -> (result on rank 0 else None, fails)."""
+    import torch.distributed as dist
+
+    T, G = max(eng.ecfg.prefill_buckets), eng.n_groups
+    W = T // eng.window
+    packer = Packer(G, W, eng.window)
+    reqs, graded = {}, {}
+    for g in range(G):
+        for name, o in pack["oracle"].items():
+            reqs[(g, name)] = eng.new_request(group=g)
+            packer.add(g, name, reqs[(g, name)], o["ids"])
+        reqs[(g, "passkey")] = eng.new_request(group=g)
+        packer.add(g, "passkey", reqs[(g, "passkey")], pack["passkey"])
+    for name, o in pack["oracle"].items():
+        n0 = o["n_prompt"] - 1
+        graded[name] = (n0, n0 + len(o["want"]))
+    graded["passkey"] = (len(pack["passkey"]) - 1, len(pack["passkey"]))
+
+    def s4_rows(key, s, n, total):
+        lo, hi = graded[key]
+        return [p - s for p in range(max(lo, s), min(hi, s + n))]
+
+    got4, _ = run_packed(eng, packer, s4_rows)
+    orows = []
+    for name, o in pack["oracle"].items():
+        lo, _ = graded[name]
+        for i in range(len(o["want"])):
+            t1, m = top2(got4[name][lo + i])
+            orows.append(dict(name=name, i=i, want=o["want"][i], got=int(t1), margin=o["margins"][i],
+                              own_margin=float(m)))
+    pk = [int(got4["passkey"][len(pack["passkey"]) - 1].argmax())]
+    for _ in range(PASSKEY_STEPS - 1):
+        allp = [None] * world
+        dist.all_gather_object(allp, pk[-1])
+        wins = [[(reqs[(g, "passkey")], [allp[4 * g]])] + [None] * (W - 1) for g in range(G)]
+        o, env = eng.prefill_windows(wins)
+        pk.append(o[eng.own][0])
+        del env
+    for r in reqs.values():
+        eng.release(r)
+    allr = [None] * world
+    dist.all_gather_object(allr, dict(grade=grade(orows), rows=orows, passkey=pk))
+    if rank != 0:
+        return None, []
+    from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
+
+    tok = load_tokenizer(a.model_dir)
+    per_group = []
+    for g in range(G):
+        x = allr[4 * g]
+        text = tok.decode(x["passkey"])
+        per_group.append(dict(group=g, grade=x["grade"], passkey_text=text,
+                              passkey_found=PASSKEY in text.replace(" ", ""),
+                              misses=[dict(name=r["name"], i=r["i"], want=r["want"], got=r["got"], margin=r["margin"])
+                                      for r in x["rows"] if r["got"] != r["want"] and r["margin"] >= CLEAR]))
+    ok = all(pg["grade"]["strong_misses"] == 0 and pg["grade"]["clear_agreement"] >= 0.95 and pg["passkey_found"]
+             for pg in per_group)
+    agree = len({tuple(r["got"] for r in allr[4 * g]["rows"]) for g in range(G)}) == 1
+    res = dict(groups=per_group, passed=ok, groups_identical=agree, passkey_len=len(pack["passkey"]))
+    log("S4 " + json.dumps(dict(passed=ok, groups_identical=agree, grades=[pg["grade"] for pg in per_group],
+                                passkey_found=[pg["passkey_found"] for pg in per_group])))
+    return res, ([] if ok else ["S4 (all groups) failed"])
+
+
+def _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, fname, T, C, G, W) -> None:
+    """Sessions to C (one per chip), then the C homogeneous step profiled at each granularity in `grans` (the engine
+    was built at grans[0]; Engine.set_granularity regroups the same stage list for the others)."""
+    arm = tag
+    from types import SimpleNamespace
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun import counters
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.profile import export_executions
+
+    # ---- sessions (one per chip, real text to --ctx) with state snapshots every 8192 tokens
+    prog_(f"pd {arm}: sessions")
+    sess = {g: eng.new_request(group=g) for g in range(G)}
+    snaps = {g: {} for g in range(G)}
+    for s in range(0, C, T):
+        wins = [[(sess[g], pack["sessions"][g][s + w * eng.window:s + (w + 1) * eng.window]) for w in range(W)]
+                for g in range(G)]
+        eng.prefill_windows(wins)
+        if (s + T) % 8192 == 0 and s + T < C:
+            for g in range(G):
+                snaps[g][s + T] = eng.snapshot(sess[g])
+    _barrier()
+
+    rs, wins = [], []
+    for g in range(G):  # one 2048-token segment per chip ending at --ctx (pd_rank's plan_step / fork)
+        d = (C - T) // 32 * 32
+        base = max([k for k in snaps[g] if k <= d], default=None)
+        r = eng.new_request(group=g, prefix=SimpleNamespace(
+            depth=d, blocks=list(sess[g].blocks[:d // 32]), slot=snaps[g][base] if base is not None else 0,
+            ngram_ctx=pack["sessions"][g][max(0, d - 2):d]))
+        rs.append(r)
+        toks = pack["sessions"][g][r.seq_len:r.seq_len + T]
+        wins.append([(r, toks[k:k + eng.window]) for k in range(0, T, eng.window)])
+
+    timing, profs = {}, {}
+    prof_root = Path(fresh_tmp(f"pd{arm}prof_r{rank}_"))
+    for gi, g in enumerate(grans):
+        reps = getattr(a, GRAN_REPS.get(g, "homog_reps"))
+        try:
+            if gi:
+                prog_(f"pd {arm}: warm-up ({g})")
+                eng.set_granularity(g, g)
+                t0 = time.time()
+                eng.warmup([("prefill", T, C)])
+                row[f"warmup_{g}_s"] = round(time.time() - t0, 1)
+                _barrier()
+            prog_(f"pd {arm}: homogeneous {C} ({g})")
+            timing[g], profs[g] = _profiled_steps(eng, wins, C, reps, prof_root / g, prog_)
+        except Exception as e:  # noqa: BLE001 - the other granularities stand on their own
+            if gi == 0:
+                raise
+            row[f"{g}_error"] = f"{type(e).__name__}: {str(e)[:500]}"
+            fails.append(f"{g} step raised: {row[f'{g}_error'][:200]}")
+        _barrier()
+    for r in rs + list(sess.values()):
+        eng.release(r)
+    _barrier()
+    prog_(f"pd {arm}: profile export")
+    for k, p in profs.items():
+        try:
+            p["executions"] = export_executions(p["root"])
+        except Exception as e:  # noqa: BLE001
+            p["export_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+    if hbm is not None:
+        pk_ = hbm.take()
+        row.update(hbm_end=pk_, hbm_counters=counters(core))
+        peak = max(row.get("hbm_constructed", (0,))[0], row.get("hbm_warm", (0,))[0], pk_[0])
+        row["hbm_peak_bytes"] = peak
+        if peak > HBM_KILL:
+            fails.append(f"HBM peak {peak / 1e9:.2f} GB > 24.6 GB")
+    row.update(timing=timing, profiles=profs, fails=fails, phase="done")
+    fname.write_text(json.dumps(row, default=str))
+    _barrier()
+    prog_(f"pd {arm}: done")
+
+
+# ------------------------------------------------------------------------------------------- analysis (parent)
+def _med(v):
+    v = [x for x in v if x is not None]
+    return statistics.median(v) if v else None
+
+
+def analyze_rank(d: dict, key: str) -> dict:
+    """One rank's profiled homogeneous section: map executions to launches in launch order, after the count and
+    offset checks; per step device busy / span / gaps and host wall."""
+    p = d["profiles"][key]
+    if p.get("export_error"):
+        return dict(error=p["export_error"])
+    ex = p["executions"]
+    n, reps = p["n_regions"], p["reps"]
+    want = 2 * reps * n
+    if len(ex) != p["launches"] or p["launches"] != want or len(p["rec"]) != want:
+        return dict(error=f"count check: {len(ex)} executions, {p['launches']} launches, {len(p['rec'])} host "
+                          f"records, expected {want} (= 2 x {reps} steps x {n} regions)")
+    names = [x[2] for x in p["rec"]]
+    if names[:n] * (2 * reps) != names:
+        return dict(error="launch-order check: region names do not repeat per step")
+    steps = [ex[i * n:(i + 1) * n] for i in range(2 * reps)]
+    hosts = [p["rec"][i * n:(i + 1) * n] for i in range(2 * reps)]
+    # offset check (sync steps): device start of region 0 minus host launch record of region 0, either clock
+    best = None
+    for ci in (0, 1):
+        off = [s[0][0] - h[0][ci] / 1e6 for s, h in zip(steps[:reps], hosts[:reps])]
+        m = statistics.median(off)
+        dev = max(abs(o - m) for o in off[1:])
+        if best is None or dev < best[0]:
+            best = (dev, ci)
+    if best[0] > 1.0:
+        return dict(error=f"offset check: device-start - host-launch varies by {best[0]:.3f} ms over sync steps")
+    marks = {m[0]: m for m in p["marks"] if m[0] == "queued"}
+    sync = []
+    for i in range(1, reps):  # step 0 after the profiler start dropped
+        s = steps[i]
+        busy = sum(x[2] for x in s)
+        span = s[-1][1] - s[0][0]
+        gaps = [s[k][0] - s[k - 1][1] for k in range(1, n)]
+        wall = d["timing"][key]["sync_wall_ms"][i]
+        sync.append(dict(busy=busy, span=span, gaps=gaps, wall=wall, region=[x[2] for x in s]))
+    q = steps[reps:]
+    qper = [q[i][-1][1] - q[i - 1][-1][1] for i in range(1, reps)]
+    qbusy = [sum(x[2] for x in s) for s in q]
+    return dict(
+        offset_check_ms=round(best[0], 3), clock=("monotonic", "realtime")[best[1]],
+        sync=dict(wall_ms=_med([x["wall"] for x in sync]), busy_ms=_med([x["busy"] for x in sync]),
+                  span_ms=_med([x["span"] for x in sync]),
+                  wall_minus_busy_ms=_med([x["wall"] - x["busy"] for x in sync]),
+                  wall_minus_span_ms=_med([x["wall"] - x["span"] for x in sync]),
+                  gaps_sum_ms=_med([sum(x["gaps"]) for x in sync]),
+                  region_ms=[_med([x["region"][k] for x in sync]) for k in range(n)],
+                  gap_before_ms=[None] + [_med([x["gaps"][k - 1] for x in sync]) for k in range(1, n)]),
+        queued=dict(device_period_ms=_med(qper), busy_ms=_med(qbusy),
+                    host_wall_per_step_ms=d["timing"][key]["queued_wall_ms_per_step"],
+                    host_launch_ms=d["timing"][key]["queued_launch_ms"], marks=bool(marks)))
+
+
+def summarize(out: Path, world: int, rc_ctl: int, rc_pd: int, a) -> dict:
+    data = json.loads(STEPS_FILE.read_text())
+    price = {int(k): v["ms"] for k, v in data["homogeneous"].items() if isinstance(v, dict)}
+    ranks = []
+    for r in range(world):
+        f = out / f"pd_rank{r}.json"
+        ranks.append(json.loads(f.read_text()) if f.is_file() else None)
+    S = dict(rc_control=rc_ctl, rc_pd=rc_pd, env=env_meta(), args=vars(a), kills=[], flags=[])
+    suites = json.loads((out / "pd_suites.json").read_text()) if (out / "pd_suites.json").is_file() else {}
+    ctl = json.loads((out / "control.json").read_text()) if (out / "control.json").is_file() else None
+    S["control"] = ctl and dict(construct_s=ctl["construct_s"], warmup_s=ctl["warmup_s"],
+                                oracle=ctl["oracle"]["grade"], passkey=ctl["passkey"],
+                                s3_noise=ctl["s3_noise"])
+    S["suites"] = {k: (v if k != "s3" else dict(v, rows=v["rows"][:8])) for k, v in suites.items()}
+    have = [d for d in ranks if d]
+    s1_err = [(d["rank"], d["s1_error"]) for d in have if d.get("s1_error")]
+    if s1_err or len(have) < world:
+        S["kills"].append(dict(line=1, why="S1 error" if s1_err else f"{world - len(have)} ranks wrote nothing",
+                               detail=s1_err[:4]))
+    late = [d["rank"] for d in have if d.get("s1") == "pass" and d.get("phase") != "done"]
+    if late:  # S1 passed and the rank wrote its warm row, then stopped (the log has the traceback)
+        S["kills"].append(dict(line=2, why=f"ranks {late} stopped after S1 and warm-up (suites / timing not "
+                                           f"completed)"))
+    S["per_rank"] = [dict(rank=d["rank"], core=d["core"], chip=d["chip"], construct_s=d.get("construct_s"),
+                          warmup_s=d.get("warmup_s"), hbm_peak_gb=round(d.get("hbm_peak_bytes", 0) / 1e9, 3),
+                          weight_gb=round(d.get("weight_bytes", 0) / 1e9, 3), fails=d.get("fails"))
+                     for d in have]
+    for d in have:
+        for f in d.get("fails") or []:
+            line = 3 if f.startswith("HBM") else 4 if f.startswith("warm-up") else 2
+            S["kills"].append(dict(line=line, rank=d["rank"], why=f))
+    if rc_pd == 124:
+        S["kills"].append(dict(line=4, why="watchdog stall (no progress for --stall-s)"))
+    S["timing"] = {}
+    for key in sorted({k for d in have for k in d.get("profiles", {})}, key=int):
+        per = {d["rank"]: analyze_rank(d, key) for d in have if key in d.get("profiles", {})}
+        ok = {r: v for r, v in per.items() if "error" not in v}
+        e = dict(ranks_ok=len(ok), problems={r: v["error"] for r, v in per.items() if "error" in v})
+        if ok:
+            r0 = ok[min(ok)]
+            n = len(r0["sync"]["region_ms"])
+            e.update(
+                bucket=a.ctx, plan42_price_ms=price.get(int(key)),
+                sync_wall_ms_rank0=r0["sync"]["wall_ms"],
+                sync_busy_ms_max=max(v["sync"]["busy_ms"] for v in ok.values()),
+                sync_busy_ms_min=min(v["sync"]["busy_ms"] for v in ok.values()),
+                sync_span_ms_max=max(v["sync"]["span_ms"] for v in ok.values()),
+                wall_minus_busy_ms_med=_med([v["sync"]["wall_minus_busy_ms"] for v in ok.values()]),
+                wall_minus_span_ms_med=_med([v["sync"]["wall_minus_span_ms"] for v in ok.values()]),
+                gaps_sum_ms_med=_med([v["sync"]["gaps_sum_ms"] for v in ok.values()]),
+                queued_wall_ms_per_step=r0["queued"]["host_wall_per_step_ms"],
+                queued_device_period_ms_med=_med([v["queued"]["device_period_ms"] for v in ok.values()]),
+                regions=[dict(name=ranks[min(ok)]["region_names"][k] if ranks[min(ok)].get("region_names") else k,
+                              device_ms_med=_med([v["sync"]["region_ms"][k] for v in ok.values()]),
+                              device_ms_max=max(v["sync"]["region_ms"][k] for v in ok.values()),
+                              gap_before_ms_med=_med([v["sync"]["gap_before_ms"][k] for v in ok.values()]))
+                         for k in range(n)],
+                per_rank={r: dict(busy=v["sync"]["busy_ms"], wall_minus_span=v["sync"]["wall_minus_span_ms"],
+                                  gaps=v["sync"]["gaps_sum_ms"], offset_check_ms=v["offset_check_ms"],
+                                  clock=v["clock"]) for r, v in ok.items()})
+        S["timing"][key] = e
+    if have and have[0].get("timing", {}).get("mixed"):
+        mx = have[0]["timing"]["mixed"]
+        S["mixed"] = [dict(index=m["index"], plan42_ms=m["plan42_ms"], wall_ms=_med(m["wall_ms"][1:] or m["wall_ms"]),
+                           tokens=m["tokens"]) for m in mx]
+        tot_w = sum(x["wall_ms"] for x in S["mixed"])
+        tot_p = sum(x["plan42_ms"] for x in S["mixed"])
+        S["mixed_total"] = dict(wall_ms=tot_w, plan42_ms=tot_p, ratio=tot_w / tot_p if tot_p else None,
+                                ms_per_8192_tokens=tot_w / max(sum(x["tokens"] for x in S["mixed"]), 1) * 8192)
+    h = S["timing"].get(str(a.ctx))
+    if h and h.get("sync_wall_ms_rank0") and h.get("plan42_price_ms"):
+        ratio = h["sync_wall_ms_rank0"] / h["plan42_price_ms"]
+        h["ratio_vs_plan42"] = ratio
+        if ratio > 1.25:
+            S["kills"].append(dict(line=5, why=f"{a.ctx} homogeneous step {h['sync_wall_ms_rank0']:.1f} ms = "
+                                               f"{ratio:.2f}x plan 42's {h['plan42_price_ms']} ms (attribution: "
+                                               f"per-region table)"))
+        elif ratio < 0.75:
+            S["flags"].append(f"{a.ctx} homogeneous step below 0.75x plan 42's price ({ratio:.2f}x)")
+        if (h.get("wall_minus_busy_ms_med") or 0) > 107 * 2:
+            S["flags"].append("wall minus device > 2x the sim's fixed + host (107 ms)")
+    return S
+
+
+# plan 42's per-part prices (pd_steps_j147.json homogeneous[C]["br"], "pre." dropped) <- the op-granularity terms
+PLAN42_TERMS = {"gdn": ("gdn",), "hc": ("hc",), "ple": ("ple",), "qsa_front": ("qsa_front.proj", "qsa_front.scores"),
+                "qsa_sel": ("qsa_sel", "qsa_sel.cat"),
+                "qsa_back": ("qsa_back",), "moe": ("moe.router", "moe.map", "moe.experts", "moe.combine", "moe.shared",
+                                                   "moe.epilogue", "moe.block"),
+                "a2a": ("a2a.ag", "a2a.rs"), "coll": ("coll.ag", "coll.rs"), "fixed": ("embed", "head")}
+
+
+def region_term(name: str, kinds) -> str:
+    """The attribution term of one op-granularity region (its single stage's kind and name)."""
+    k = kinds[0] if len(kinds) == 1 else "+".join(kinds)
+    if k.startswith("moe_"):  # moe_router / _map / _experts / _combine / _shared / _epilogue / _block
+        return "moe." + k[4:]
+    if name.endswith(".moe.ag"):
+        return "a2a.ag"
+    if name.endswith(".moe.rs"):
+        return "a2a.rs"
+    if name.endswith(".attn.ag"):
+        return "coll.ag"
+    if name.endswith(".attn.ar"):
+        return "coll.rs"
+    if k.startswith("gdn_"):
+        return "gdn"
+    if k == "qsa_proj":
+        return "qsa_front.proj"
+    if k in ("qsa_scores", "qsa_prefill_front"):
+        return "qsa_front.scores"
+    if k == "qsa_select":
+        return "qsa_sel"
+    if k == "qsa_cat":
+        return "qsa_sel.cat"
+    if k == "qsa_prefill_back":
+        return "qsa_back"
+    if k.startswith("hc_") and k != "hc_mix_final":
+        return "hc"
+    if k.startswith("ple"):
+        return "ple"
+    if name.startswith("s.embed"):
+        return "embed"
+    return "head"
+
+
+def moe_imbalance(names: list, per_rank: dict) -> dict:
+    """Per layer, the prefill MoE block's compute regions (every ".moe." region but the all-gather / reduce-scatter)
+    summed per rank -> the slowest / median / fastest rank, plus the pure collectives (per-region minimum over ranks):
+    the critical path is pure AG + slowest compute + pure RS."""
+    idx = {}
+    for k, nm in enumerate(names):
+        if ".moe." in nm:
+            idx.setdefault(nm.split(".")[0], {})[nm.split(".moe.", 1)[1]] = k
+    rows, tot = [], dict(ag_min=0.0, rs_min=0.0, comp_min=0.0, comp_med=0.0, comp_max=0.0)
+    for L, m in idx.items():
+        comp = [sum(v[k] for x, k in m.items() if x not in ("ag", "rs")) for v in per_rank.values()]
+        ag = min(v[m["ag"]] for v in per_rank.values()) if "ag" in m else 0.0
+        rs = min(v[m["rs"]] for v in per_rank.values()) if "rs" in m else 0.0
+        r = dict(layer=L, comp_min=min(comp), comp_med=_med(comp), comp_max=max(comp), ag_min=ag, rs_min=rs)
+        rows.append(r)
+        for k in tot:
+            tot[k] += r[k]
+    tot["critical_path"] = tot["ag_min"] + tot["comp_max"] + tot["rs_min"]
+    tot["layers"] = len(rows)
+    return dict(total=tot, layers=rows)
+
+
+def region_excess(op_names: list, op_ms: dict, names: list, ms: dict) -> list:
+    """Each region of a coarser granularity ("first..last" stage names) against the sum of the op regions it holds,
+    per rank, then the median over ranks."""
+    pos = {n: k for k, n in enumerate(op_names)}
+    out = []
+    for j, name in enumerate(names):
+        a_, b_ = (name.split("..") + [name])[:2]
+        if a_ not in pos or b_ not in pos:
+            out.append(dict(name=name, error="stage names not in the op profile"))
+            continue
+        i0, i1 = pos[a_], pos[b_]
+        ranks = [r for r in ms if r in op_ms]
+        opsum = [sum(op_ms[r][i0:i1 + 1]) for r in ranks]
+        reg = [ms[r][j] for r in ranks]
+        out.append(dict(name=name, n_ops=i1 - i0 + 1, op_sum_ms_med=_med(opsum), region_ms_med=_med(reg),
+                        excess_ms_med=_med([x - y for x, y in zip(reg, opsum)])))
+    return out
+
+
+def summarize_attrib(out: Path, world: int, a, rcs: dict) -> dict:
+    """rcs: {run tag: rc}; each run's rank files pd_{tag}_rank{r}.json (tag = arm for --arms runs)."""
+    data = json.loads(STEPS_FILE.read_text())
+    S = dict(env=env_meta(), args=vars(a), rc=rcs, plan42={}, arms={}, fails=[])
+    for arm in rcs:
+        ranks = [json.loads(f.read_text()) if (f := out / f"pd_{arm}_rank{r}.json").is_file() else None
+                 for r in range(world)]
+        have = [d for d in ranks if d]
+        ctx = next((d.get("ctx") for d in have if d.get("ctx")), a.ctx)
+        h42 = data["homogeneous"].get(str(ctx))
+        br = {k[4:]: v for k, v in h42["br"].items()} if h42 else {}
+        if h42:
+            S["plan42"][str(ctx)] = dict(ms=h42["ms"], br=br)
+        A = dict(ranks=len(have), ctx=ctx, s1_errors=[(d["rank"], d["s1_error"]) for d in have if d.get("s1_error")],
+                 not_done=[d["rank"] for d in have if d.get("phase") != "done"],
+                 fails={d["rank"]: d["fails"] for d in have if d.get("fails")},
+                 construct_s=_med([d.get("construct_s") for d in have]),
+                 warmup_s={g: _med([d.get(f"warmup_{g}_s") for d in have])
+                           for g in ("op", "mixer", "layer", "block") if any(f"warmup_{g}_s" in d for d in have)},
+                 hbm_peak_gb=max([round(d.get("hbm_peak_bytes", 0) / 1e9, 3) for d in have], default=None),
+                 impls=have[0].get("impls") if have else None, s4=next((d["s4"] for d in have if "s4" in d), None),
+                 plan42_ms=h42["ms"] if h42 else None)
+        for f in A["fails"].values():
+            S["fails"] += [f"{arm}: {x}" for x in f]
+        keys = list(dict.fromkeys(k for d in have for k in d.get("profiles", {})))
+        op_ok = None
+        for key in sorted(keys, key=lambda k: k != "op"):
+            per = {d["rank"]: analyze_rank(d, key) for d in have if key in d.get("profiles", {})}
+            ok = {r: v for r, v in per.items() if "error" not in v}
+            e = dict(ranks_ok=len(ok), problems={r: v["error"] for r, v in per.items() if "error" in v})
+            if ok:
+                r0 = ranks[min(ok)]["profiles"][key]
+                names, kinds = r0["region_names"], r0["region_kinds"]
+                e.update(wall_ms_med=_med([v["sync"]["wall_ms"] for v in ok.values()]),
+                         busy_ms_med=_med([v["sync"]["busy_ms"] for v in ok.values()]),
+                         busy_ms_max=max(v["sync"]["busy_ms"] for v in ok.values()),
+                         span_ms_med=_med([v["sync"]["span_ms"] for v in ok.values()]),
+                         wall_minus_busy_ms_med=_med([v["sync"]["wall_minus_busy_ms"] for v in ok.values()]),
+                         gaps_sum_ms_med=_med([v["sync"]["gaps_sum_ms"] for v in ok.values()]),
+                         queued_device_period_ms_med=_med([v["queued"]["device_period_ms"] for v in ok.values()]),
+                         queued_wall_ms_per_step=_med([v["queued"]["host_wall_per_step_ms"] for v in ok.values()]),
+                         n_regions=len(names))
+                rms = {r: v["sync"]["region_ms"] for r, v in ok.items()}
+                if key == "op":  # per term: each rank's sum over its regions, then median / min / max over ranks
+                    op_ok = (names, rms)
+                    terms = [region_term(n, k) for n, k in zip(names, kinds)]
+                    tsum = {r: {} for r in ok}
+                    for r, v in ok.items():
+                        for t, ms in zip(terms, v["sync"]["region_ms"]):
+                            tsum[r][t] = tsum[r].get(t, 0.0) + ms
+                    tab = {}
+                    for t in dict.fromkeys(terms):
+                        xs = [tsum[r][t] for r in ok]
+                        # pure: per region the minimum over ranks (no wait on the slowest rank), summed
+                        pure = sum(min(rms[r][k] for r in ok) for k, tt in enumerate(terms) if tt == t)
+                        tab[t] = dict(med=_med(xs), min=min(xs), max=max(xs), pure=pure, n_regions=terms.count(t))
+                    e["terms"] = tab
+                    gaps = {}
+                    for g, members in PLAN42_TERMS.items():
+                        xs = [sum(tsum[r].get(t, 0.0) for t in members) for r in ok]
+                        mins = sum(tab[t]["min"] for t in members if t in tab)
+                        gaps[g] = dict(measured_med=_med(xs), measured_sum_of_term_min=mins, plan42=br.get(g),
+                                       gap_med=_med(xs) - br.get(g, 0.0))
+                    gaps["host+entry"] = dict(measured_med=e["wall_minus_busy_ms_med"],
+                                              plan42=br.get("host", 0) + br.get("entry", 0))
+                    e["vs_plan42"] = gaps
+                    e["moe_imbalance"] = moe_imbalance(names, rms)
+                else:
+                    e["regions"] = [dict(name=names[k], device_ms_med=_med([v["sync"]["region_ms"][k]
+                                                                             for v in ok.values()]))
+                                    for k in range(len(names))]
+                    if op_ok is not None:
+                        e["vs_op"] = region_excess(op_ok[0], op_ok[1], names, rms)
+            A[key] = e
+        S["arms"][arm] = A
+    if "A" in S["arms"] and "B" in S["arms"]:
+        ta, tb = S["arms"]["A"].get("op", {}).get("terms"), S["arms"]["B"].get("op", {}).get("terms")
+        if ta and tb:
+            S["b_minus_a_ms"] = {t: (tb.get(t, {}).get("med") or 0.0) - (ta.get(t, {}).get("med") or 0.0)
+                                 for t in dict.fromkeys(list(ta) + list(tb))}
+        ba, bb = S["arms"]["A"].get("block", {}), S["arms"]["B"].get("block", {})
+        if ba.get("wall_ms_med") and bb.get("wall_ms_med"):
+            S["block_b_minus_a_ms"] = dict(wall=bb["wall_ms_med"] - ba["wall_ms_med"],
+                                           busy=bb["busy_ms_med"] - ba["busy_ms_med"])
+    return S
+
+
+def main_attrib(a, out: Path) -> int:
+    t0 = time.time()
+    runs = a.runs or [dict(arm=x, ctx=a.ctx, grans=["op", "block"], s4="g0", tag=x) for x in a.arms]
+    a.ctx = max(r["ctx"] for r in runs)  # prepare: sessions and the passkey for the longest context
+    prepare(a, out)
+    rcs = {}
+    for run in runs:
+        a.arm, a.tag, a.run_ctx, a.grans, a.s4 = run["arm"], run["tag"], run["ctx"], run["grans"], run["s4"]
+        tag = run["tag"]
+        rcs[tag] = spawn_watched(attrib_rank, a.cores, a, Path(a.hb_dir) / f"pd_{tag}", a.stall_s, f"pd_{tag}")
+        print(f"ARM {tag} rc={rcs[tag]} after {time.time() - t0:.0f} s", flush=True)
+        s1 = [r for r in range(16) if (f := out / f"pd_{tag}_rank{r}.json").is_file()
+              and "s1_error" in json.loads(f.read_text())]
+        if rcs[tag] and (s1 or not any((out / f"pd_{tag}_rank{r}.json").is_file() for r in range(16))):
+            print(f"ARM {tag}: S1 failed or no rank reported: fail fast", flush=True)
+            break
+    S = summarize_attrib(out, 16, a, rcs)
+    (out / "summary.json").write_text(json.dumps(S, indent=1, default=str))
+    brief = {}
+    for tag, v in S["arms"].items():
+        b = dict(s4=(v.get("s4") or {}).get("passed"), hbm_peak_gb=v.get("hbm_peak_gb"), ctx=v.get("ctx"),
+                 plan42_ms=v.get("plan42_ms"))
+        for g in ("op", "layer", "mixer", "block"):
+            if v.get(g, {}).get("wall_ms_med") is not None:
+                b[g] = dict(wall=round(v[g]["wall_ms_med"], 1), busy=round(v[g]["busy_ms_med"], 1))
+        if "moe_imbalance" in v.get("op", {}):
+            b["moe"] = {k: round(x, 1) for k, x in v["op"]["moe_imbalance"]["total"].items()}
+        brief[tag] = b
+    print("SUMMARY " + json.dumps(dict(fails=S["fails"], arms=brief, b_minus_a=S.get("b_minus_a_ms"),
+                                       block_b_minus_a=S.get("block_b_minus_a_ms")), default=str), flush=True)
+    return 1 if (S["fails"] or any(rcs.values())) else 0
+
+
+# ------------------------------------------------------------------------------------------- main
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--model-dir", default="/model")
+    ap.add_argument("--ctx", type=int, default=65536, help="the one context bucket compiled (job 1: 65536)")
+    ap.add_argument("--masked-ctx", type=int, default=131072, help="S1: the ks2 masked back self-test context")
+    ap.add_argument("--s5-lens", default="16384,61440")
+    ap.add_argument("--homog-reps", type=int, default=8)
+    ap.add_argument("--mixed", type=int, default=20)
+    ap.add_argument("--mixed-reps", type=int, default=3)
+    ap.add_argument("--stall-s", type=float, default=1200.0, help="watchdog: no progress for this long kills a group")
+    ap.add_argument("--cold-max-s", type=float, default=7200.0, help="warm-up longer than this is a kill line")
+    ap.add_argument("--no-control", action="store_true")
+    ap.add_argument("--arms", default="", help="job 2: attribution arms (e.g. A,B; see ARMS) in place of job 1's run")
+    ap.add_argument("--attrib-reps", type=int, default=4, help="--arms: profiled steps per mode at op granularity")
+    ap.add_argument("--runs", default="", help='job 3: "ARM:CTX:GRAN+GRAN:S4,..." (parse_runs) in place of --arms')
+    a = ap.parse_args()
+    a.s5_lens = [int(x) for x in a.s5_lens.split(",") if x]
+    a.arms = [x for x in a.arms.split(",") if x]
+    assert all(x in ARMS for x in a.arms), a.arms
+    a.runs = parse_runs(a.runs)
+    out = out_dir()
+    a.out = str(out)
+    a.hb_dir = str(out / "hb")
+    a.work = fresh_tmp("pdbench_work_")  # pack.json, control_s5.pt: too big for the artifacts dir
+    cores = job_cores(16)
+    lay = chip_layout(cores)
+    if len(lay) != 4 or any(v != CORES_PER_CHIP for v in lay.values()):
+        print(f"TOPOLOGY: cores {cores} are not 4 whole chips ({lay})", flush=True)
+        return 3
+    a.cores = cores
+    print("META " + json.dumps(dict(cores=cores, chips=lay, env=env_meta())), flush=True)
+    if a.arms or a.runs:
+        return main_attrib(a, out)
+    t0 = time.time()
+    prepare(a, out)
+    rc_ctl = 0
+    if not a.no_control:
+        rc_ctl = spawn_watched(control_rank, cores[:8], a, Path(a.hb_dir) / "control", a.stall_s, "control")
+        print(f"CONTROL rc={rc_ctl} after {time.time() - t0:.0f} s", flush=True)
+    rc_pd = spawn_watched(pd_rank, cores, a, Path(a.hb_dir) / "pd", a.stall_s, "pd")
+    print(f"PD rc={rc_pd} after {time.time() - t0:.0f} s", flush=True)
+    S = summarize(out, 16, rc_ctl, rc_pd, a)
+    (out / "summary.json").write_text(json.dumps(S, indent=1, default=str))
+    print("SUMMARY " + json.dumps(dict(kills=S["kills"], flags=S["flags"],
+                                       timing={k: {kk: v.get(kk) for kk in ("sync_wall_ms_rank0", "plan42_price_ms",
+                                                                            "ratio_vs_plan42", "sync_busy_ms_max",
+                                                                            "wall_minus_busy_ms_med",
+                                                                            "queued_wall_ms_per_step", "ranks_ok")}
+                                               for k, v in S["timing"].items()},
+                                       mixed=S.get("mixed_total")), default=str), flush=True)
+    return 1 if (S["kills"] or rc_pd) else 0
+
+
+if __name__ == "__main__":
+    main_guard(main)

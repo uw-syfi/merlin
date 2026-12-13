@@ -6,6 +6,9 @@ outside the selection masked: m (max), l (sum of exp(logit - m)) and the unnorma
 caller (`ops/qsa_sharded.attention_masked_nki`) merges the 4 shards with the unchanged fp32 LSE merge (`_merge`). Plain
 function: the caller applies `nki.jit` and launches it on the LNC2 grid (`[2]`); program p computes heads 6p .. 6p + 5.
 
+kv_shards 2 (`qsa_masked_attn_s2`, the PD prefill engine at TP4): the same kernel with each S = C / 2 own tokens laid
+out 32 per 64-token row (below, read 4 as `shards` in every position formula: 4 KB -> shards KB, 128 -> 32 shards).
+
 Inputs (HBM):
     qT    [12, 256, T] bf16      q of the KV head's 12 heads, pre-scaled by 1/16 = 1/sqrt(256) (exact in bf16),
                                  head-major and transposed (head dim on the partitions of the QK stationary operand)
@@ -54,9 +57,23 @@ BIG = 2.0 ** 22          # group bias of an unselected group: pat + BIG > any pr
 
 
 def qsa_masked_attn(qT, kT, vt, gb, prel, ntile=None):
+    """kv_shards 4 (profile X, AGENTX_2CHIP): `_masked_attn` with own token j of key tile i at global position
+    i * 4 KB + 32 * shard + (j // 32) * 128 + j % 32. Body revision 1 (the NKI NEFF cache keys this function's
+    source, not `_masked_attn`'s: bump the revision in both entry points when the body changes)."""
+    return _masked_attn(qT, kT, vt, gb, prel, ntile, 4)
+
+
+def qsa_masked_attn_s2(qT, kT, vt, gb, prel, ntile=None):
+    """kv_shards 2 (PD_PREFILL_4C, attention TP4): `_masked_attn` with own token j of key tile i at global position
+    i * 2 KB + 32 * shard + (j // 32) * 64 + j % 32. Body revision 1 (see `qsa_masked_attn`)."""
+    return _masked_attn(qT, kT, vt, gb, prel, ntile, 2)
+
+
+def _masked_attn(qT, kT, vt, gb, prel, ntile, shards):
     """Per 128-row tile and key tile: the token mask, then the heads software-pipelined: head h + 1's Q.K^T +
     select_reduce is emitted before head h's exp, transposes and P.V (the Tensor Engine does not idle through the
-    statistics), and each head's running statistics follow its own select_reduce and exp."""
+    statistics), and each head's running statistics follow its own select_reduce and exp. shards (static): the KV
+    shard count, the token layout of a key tile (32 x shards positions per 32-token row, shards x KB per tile)."""
     H, D, T = qT.shape
     NIT, Dk, KB = kT.shape
     G = KB // 4
@@ -82,9 +99,9 @@ def qsa_masked_attn(qT, kT, vt, gb, prel, ntile=None):
     m = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
     l = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
 
-    # constant: position offset of own token j inside a key tile, pat[j] = (j // 32) * 128 + j % 32 (fp32, exact)
+    # constant: position offset of own token j inside a key tile, pat[j] = (j // 32) * 32 shards + j % 32 (fp32, exact)
     pat = nl.ndarray((PMAX, KB), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.iota(dst=pat, pattern=[[128, KB // 32], [1, 32]], offset=0)
+    nisa.iota(dst=pat, pattern=[[32 * shards, KB // 32], [1, 32]], offset=0)
 
     for rt in range(T // PMAX):
         r0 = rt * PMAX
@@ -185,7 +202,7 @@ def qsa_masked_attn(qT, kT, vt, gb, prel, ntile=None):
                 if h + 1 < hpp:
                     qk(h + 1)
                 pv(h)
-            nisa.tensor_scalar(dst=pr, data=pr, op0=nl.subtract, operand0=float(4 * KB))
+            nisa.tensor_scalar(dst=pr, data=pr, op0=nl.subtract, operand0=float(shards * KB))
             nisa.tensor_scalar(dst=cnt, data=cnt, op0=nl.add, operand0=1)
 
         if ntile is None:

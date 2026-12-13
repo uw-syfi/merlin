@@ -174,7 +174,7 @@ class Setup:
             mr = m & ring
             self.lcache[s]["raw"].view(-1, 128)[self.lbt[s][r].long()[j[mr] // S] * 4 + pos[mr] % 4] = raw[mr]
             jm = (gg // 8) % S == s
-            lgi = (gg[jm] // 32) * 8 + gg[jm] % 8
+            lgi = (gg[jm] // (8 * S)) * 8 + gg[jm] % 8
             self.lcache[s]["comp"].view(-1, 128)[self.lbt[s][r].long()[lgi // 8] * 8 + lgi % 8] = comp[jm]
 
 
@@ -183,7 +183,7 @@ def _decode_sets(groups_s, valid_s):
     out = None
     for s in range(S):
         gr, va = groups_s[s].reshape(-1, groups_s[s].shape[-1]).long(), valid_s[s].reshape(-1, valid_s[s].shape[-1])
-        gid = (gr // 8) * 32 + s * 8 + gr % 8
+        gid = (gr // 8) * (8 * S) + s * 8 + gr % 8
         toks = (gid[..., None] * 4 + torch.arange(4)).reshape(gr.shape[0], -1)
         rows = [set(t[v].tolist()) for t, v in zip(toks, va)]
         out = rows if out is None else [a | b for a, b in zip(out, rows)]

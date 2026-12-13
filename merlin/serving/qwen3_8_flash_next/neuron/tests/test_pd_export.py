@@ -1,0 +1,337 @@
+"""CPU: the P/D hand-off (engine/pd_export.py) round trip on PD_PREFILL_4C's group layout at small scale: TP4 x
+kv_shards 2 (2 KV heads), one GDN layer with a bf16 and one with an fp32 conv state, one QSA layer (k / v, comp, raw-key
+ring), a PLE conv pool. Each core runs its real per-window writes (qsa_sharded.prefill_front_proj: owner-only k / v,
+compressed keys, raw-key ring; gdn_prefill torch on its pooled state) for a delta of request A interleaved with
+request B, exports its record, and a fresh engine (other block ids and slot; a ring of 4 or 8 slots: the decode
+engine's p % 4 -> p % 8 move) imports it. Checked bitwise: every exported block row, the open group's raw keys and the
+state, the bookkeeping, and the NEXT chunk run on the imported request against the original (its outputs and the
+cache / state it leaves), which compresses the open group from the imported raw keys."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_export as X
+from merlin.serving.qwen3_8_flash_next.neuron.engine.state import Alloc
+from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as Q
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+
+BF = torch.bfloat16
+TP, S, TW, H, C = 4, 2, 128, 64, 2048
+HK, HV, DK, DV = 8, 24, 16, 16
+NB, NS = 48, 6
+GDN_LAYERS, QSA_LAYER, PLE_LAYER = (0, 2), 1, 2
+CFG = SimpleNamespace(eos_token_id=7, ngram_size=3, gdn_num_k_heads=HK, gdn_num_v_heads=HV, gdn_k_dim=DK,
+                      gdn_v_dim=DV)
+ECFG = SimpleNamespace(tp=TP, num_slots=NS, num_blocks=NB, kv_shards=S, snapshot_bank=0, slots_per_request=1)
+DIMS = gdn_ops.GDNDims(hidden=H, hk=HK // TP, hv=HV // TP, dk=DK, dv=DV, kconv=4)
+ID = dict(compile_fn=lambda f: f)
+
+
+@pytest.fixture(autouse=True)
+def _two_shards():
+    old = qsa_sh.KV_SHARDS
+    qsa_sh.configure(S)
+    yield
+    qsa_sh.configure(old)
+
+
+def _rand(g, *s, std=None):
+    return (torch.randn(*s, generator=g) * (std if std is not None else s[-1] ** -0.5)).to(BF)
+
+
+def _weights(tp_rank: int) -> dict:
+    g = torch.Generator().manual_seed(11)  # the full GDN layer, then this rank's slice
+    conv_ch = 2 * HK * DK + HV * DV
+    gdn = {}
+    for i in GDN_LAYERS:
+        full = dict(qkv=_rand(g, conv_ch, H), z=_rand(g, HV * DV, H), b=_rand(g, HV, H), a=_rand(g, HV, H),
+                    conv=_rand(g, conv_ch, 4, std=0.3), A_log=torch.log(1 + 15 * torch.rand(HV, generator=g)),
+                    dt_bias=torch.zeros(HV), norm=torch.ones(DV, dtype=BF), out=_rand(g, H, HV * DV))
+        gdn[i] = gdn_ops.prepare_gdn_weights(gdn_ops.shard_gdn_weights(full, tp_rank, TP, HK, HV), "cpu")
+    gk = torch.Generator().manual_seed(100 + tp_rank // S)  # the rank's KV head (shared by its 2 shards)
+    gq = torch.Generator().manual_seed(200 + tp_rank)
+    gi = torch.Generator().manual_seed(300)  # the indexer: replicated
+    qsa = {"q_proj": _rand(gq, 2 * Q.HEAD_DIM, H), "k_proj": _rand(gk, Q.HEAD_DIM, H),
+           "v_proj": _rand(gk, Q.HEAD_DIM, H),
+           "q_norm": torch.zeros(Q.HEAD_DIM, dtype=BF), "k_norm": torch.zeros(Q.HEAD_DIM, dtype=BF),
+           "idx_qk": _rand(gi, Q.IDX_HEADS * Q.IDX_DIM + Q.IDX_DIM, H),
+           "idx_q_ln": torch.zeros(Q.IDX_DIM, dtype=BF), "idx_k_ln": torch.zeros(Q.IDX_DIM, dtype=BF)}
+    return {"gdn": gdn, "qsa": qsa}
+
+
+def _rope_tab(n=4096, half=32):
+    inv = 1.0 / (10000 ** (torch.arange(half, dtype=torch.float32) / half))
+    ang = torch.arange(n, dtype=torch.float32)[:, None] * inv[None]
+    return torch.cat([ang.cos(), ang.sin()], -1)
+
+
+ROPE = _rope_tab()
+
+
+def _shell(tp_rank: int, own: int = 0, groups: int = 2, ring: int = Q.RATIO) -> SimpleNamespace:
+    pools = {f"qsa_cache.L{QSA_LAYER}": Q.new_cache(NB, 1, "cpu", ring=ring)}
+    for i in GDN_LAYERS:
+        pools[f"gdn_conv.L{i}"], pools[f"gdn_ssm.L{i}"] = gdn_ops.new_state_pools(
+            NS, DIMS, "cpu", torch.float32 if i == 2 else BF)
+    pools[f"ple_conv.L{PLE_LAYER}"] = torch.zeros(NS, 9, 4 * H, dtype=BF)
+    return SimpleNamespace(ecfg=ECFG, cfg=CFG, state=SimpleNamespace(pools=pools, allocs=[Alloc(ECFG, CFG, g)
+                                                                                           for g in range(groups)]),
+                           own=own, kv_shards=S, kv_shard=tp_rank % S, tp_rank=tp_rank, rank=own * TP + tp_rank,
+                           world=TP * groups, n_groups=groups, _h2d=lambda t: t, launches=0, w=_weights(tp_rank))
+
+
+def _x(seed: int) -> torch.Tensor:
+    return torch.randn(TW, H, generator=torch.Generator().manual_seed(seed)).to(BF)
+
+
+def _chunk(e, r, toks, seed):
+    """One window of request r (its next len(toks) tokens) through the core's real writes; -> its outputs."""
+    a = e.state.allocs[r.group]
+    start, n = r.seq_len, len(toks)
+    a.ensure_blocks(r, start + n)
+    out = []
+    if r.group == e.own:
+        x = _x(seed)
+        bt = torch.tensor(a.block_table(r, C, e.kv_shard), dtype=torch.int32)
+        pos = torch.arange(start, start + TW)
+        out += list(qsa_sh.prefill_front_proj(x, e.w["qsa"], e.state.pools[f"qsa_cache.L{QSA_LAYER}"], ROPE, pos,
+                                              torch.tensor([start + n]), bt, torch.tensor([e.kv_shard])))
+        for i in GDN_LAYERS:
+            out.append(gdn_ops.gdn_prefill(x, e.w["gdn"][i], e.state.pools[f"gdn_conv.L{i}"],
+                                           e.state.pools[f"gdn_ssm.L{i}"], torch.tensor([r.slot]),
+                                           torch.tensor([n]), DIMS, impl="torch")[:n])
+        ple = e.state.pools[f"ple_conv.L{PLE_LAYER}"]
+        ple[r.slot] = torch.randn(ple.shape[1:], generator=torch.Generator().manual_seed(seed)).to(BF)
+    a.advance(r, list(toks))
+    return out
+
+
+A_CHUNKS, B_TOKS = (128, 128, 46), 100  # A ends at 302: positions 300, 301 open a group (raw keys in the ring)
+NEXT = list(range(9000, 9100))
+
+
+def _source(tp_rank: int, own: int = 0):
+    e = _shell(tp_rank, own)
+    a = e.state.allocs[0]
+    ra, rb = a.new_request(), a.new_request()
+    t0 = 1000
+    for c, n in enumerate(A_CHUNKS):
+        _chunk(e, ra, list(range(t0, t0 + n)), seed=c)
+        t0 += n
+        if c == 0:
+            _chunk(e, rb, list(range(5000, 5000 + B_TOKS)), seed=50)  # B's blocks interleave with A's
+    ra.next_tok = 4242
+    return e, ra
+
+
+def _dest(tp_rank: int, ring: int = Q.RATIO):
+    e = _shell(tp_rank, ring=ring)
+    a = e.state.allocs[0]
+    d = a.new_request()  # another request first: the import gets other block ids and another slot
+    a.ensure_blocks(d, 7 * 32)
+    return e
+
+
+def _rows(e, r, n_tokens):
+    """The logical view of r on this core: per own logical block its k / v / comp rows, the open group's raw keys
+    (ring slot p % R of the engine's ring), the slot's state rows."""
+    cache = e.state.pools[f"qsa_cache.L{QSA_LAYER}"]
+    R = cache["raw"].shape[1]
+    blk = {j: {k: cache[k][r.blocks[j] // S].clone() for k in X.KINDS}
+           for j in range(-(-n_tokens // 32)) if j % S == e.kv_shard}
+    opos = X.open_positions(n_tokens)
+    ring = {p: cache["raw"][r.blocks[p // 32] // S, p % R].clone() for p in opos if (p // 32) % S == e.kv_shard}
+    st = {k: p[r.slot].clone() for k, p in e.state.pools.items() if k.startswith(("gdn_", "ple_"))}
+    return blk, ring, st
+
+
+def _assert_same(a, b, what):
+    (ba, ra, sa), (bb, rb, sb) = a, b
+    assert ba.keys() == bb.keys() and ra.keys() == rb.keys(), what
+    for j in ba:
+        for k in X.KINDS:
+            assert torch.equal(ba[j][k], bb[j][k]), (what, j, k)
+    for p in ra:
+        assert torch.equal(ra[p], rb[p]), (what, "ring", p)
+    for k in sa:
+        assert torch.equal(sa[k], sb[k]), (what, k)
+
+
+def _next_chunk_same(src, ra, dst, rd, what):
+    o_src, o_dst = _chunk(src, ra, NEXT, seed=77), _chunk(dst, rd, NEXT, seed=77)
+    for i, (u, v) in enumerate(zip(o_src, o_dst)):
+        assert torch.equal(u, v), (what, i)
+    end = ra.seq_len
+    (bs, _, ss), (bd, _, sd) = _rows(src, ra, end), _rows(dst, rd, end)
+    _assert_same((bs, {}, ss), (bd, {}, sd), what)
+
+
+L1 = f"L{QSA_LAYER}"
+
+
+def test_round_trip_and_next_chunk_bitwise():
+    end = sum(A_CHUNKS)
+    for t in range(TP):
+        src, ra = _source(t)
+        rec = X.export_request(src, ra, sampling={"temperature": 0.0}, **ID)
+        m = rec["meta"]
+        assert m["layout_version"] == X.LAYOUT_VERSION and m["blocks"] == [0, -(-end // 32)]
+        assert (m["c0"], m["c1"], m["first_token"], m["drafts"]) == (0, end, 4242, [])
+        assert m["sampling"] == {"temperature": 0.0}
+        assert m["tokens"] == list(range(1000, 1000 + end)) and m["model"]["ring"] == Q.RATIO
+        assert m["core"] == dict(rank=t, tp_rank=t, kv_shard=t % S, kv_head=t // S)
+        assert rec["kv"][L1]["block_pos"].tolist() == [j for j in range(-(-end // 32)) if j % S == t % S]
+        assert rec["kv"][L1]["k"].shape == (len(rec["kv"][L1]["block_pos"]), 32, 1, Q.HEAD_DIM)
+        ok = rec["open_keys"][L1]
+        owner = (300 // 32) % S == t % S  # block 9 holds positions 300, 301
+        assert ok["pos"].tolist() == ([300, 301] if owner else []) and ok["raw"].shape == (2 if owner else 0, 128)
+        assert ok["src_slot"].tolist() == ([0, 1] if owner else [])
+        assert rec["gdn"]["L2"]["conv"].dtype == torch.float32 and rec["gdn"]["L0"]["conv"].dtype == BF
+        assert rec["gdn"]["L0"]["ssm"].shape == (HV // TP, DK, DV)
+        assert rec["ple"][f"L{PLE_LAYER}"]["conv"].shape == (9, 4 * H)
+        assert src.launches == 2 + owner  # one block chunk (+ the open keys) + the state rows
+        dst = _dest(t)
+        rd = X.import_request(dst, rec, **ID)
+        assert rd.slot != ra.slot and rd.blocks != ra.blocks
+        assert (rd.seq_len, rd.next_tok, rd.ngram_ctx, rd.tokens) == (ra.seq_len, ra.next_tok, ra.ngram_ctx, ra.tokens)
+        _assert_same(_rows(src, ra, end), _rows(dst, rd, end), ("import", t))
+        _next_chunk_same(src, ra, dst, rd, ("next chunk", t))
+
+
+def test_ring_moves_to_eight_slots():
+    """The decode engine's ring (8 slots, MTP k 2): the open keys land in slot p % 8 and the next chunk on the
+    imported request is bitwise the original's (4-slot ring), its compressed keys included."""
+    for t in (1, 3):  # the owners of block 9
+        src, ra = _source(t)
+        rec = X.export_request(src, ra, **ID)
+        dst = _dest(t, ring=8)
+        rd = X.import_request(dst, rec, **ID)
+        raw = dst.state.pools[f"qsa_cache.{L1}"]["raw"][rd.blocks[9] // S]
+        assert torch.equal(raw[300 % 8], rec["open_keys"][L1]["raw"][0]) and torch.equal(
+            raw[301 % 8], rec["open_keys"][L1]["raw"][1])
+        _next_chunk_same(src, ra, dst, rd, ("ring 8", t))
+
+
+def test_open_keys_are_needed():
+    """Control: the same import without the open keys gives a different compressed key for the group the next chunk
+    completes (positions 300..303: 300 and 301 are the imported keys), and only for that group."""
+    t = 3  # kv shard 1 owns logical block 9 (positions 288..319)
+    src, ra = _source(t)
+    rec = X.export_request(src, ra, **ID)
+    bad = dict(rec, open_keys={L: {k: v[:0] for k, v in d.items()} for L, d in rec["open_keys"].items()})
+    dst = _dest(t)
+    rd = X.import_request(dst, bad, **ID)
+    _chunk(src, ra, NEXT, seed=77), _chunk(dst, rd, NEXT, seed=77)
+    comp = lambda e, r: e.state.pools[f"qsa_cache.{L1}"]["comp"][r.blocks[9] // S]  # noqa: E731
+    g = 300 // 4 % 8  # group 75 in block 9
+    assert not torch.equal(comp(src, ra)[g], comp(dst, rd)[g])
+    assert torch.equal(comp(src, ra)[g + 1:], comp(dst, rd)[g + 1:])  # groups of the chunk alone agree
+
+
+def test_incremental_deltas_and_other_groups():
+    """Two deltas (the second starts mid-block): the importer continues its request; a rank of another DP group
+    exports the meta only and imports bookkeeping only."""
+    t = 1
+    src, ra = _source(t)
+    first = X.export_request(src, ra, **ID)
+    dst = _dest(t)
+    rd = X.import_request(dst, first, **ID)
+    _chunk(src, ra, NEXT, seed=77)
+    ra.next_tok, ra.drafts = 31, [32, 33]
+    second = X.export_request(src, ra, c0=302, **ID)
+    m2 = second["meta"]
+    assert m2["blocks"] == [302 // 32, -(-402 // 32)] and m2["tokens"] == NEXT and m2["drafts"] == [32, 33]
+    assert second["open_keys"][L1]["pos"].tolist() == ([400, 401] if (400 // 32) % S == t % S else [])
+    X.import_request(dst, second, r=rd, **ID)
+    assert rd.seq_len == 402 and rd.next_tok == 31 and rd.drafts == [32, 33] and rd.tokens == ra.tokens
+    _assert_same(_rows(src, ra, 402), _rows(dst, rd, 402), "two deltas")
+    with pytest.raises(ValueError, match="position"):
+        X.import_request(dst, second, r=rd, **ID)
+    # a rank of DP group 1: the meta only, the same as the owners' (but "core")
+    other = _shell(t, own=1)
+    oa = other.state.allocs[0]
+    ro, rb = oa.new_request(), oa.new_request()
+    oa.ensure_blocks(ro, 128), oa.advance(ro, list(range(1000, 1128)))
+    oa.ensure_blocks(rb, B_TOKS), oa.advance(rb, list(range(5000, 5000 + B_TOKS)))
+    for n in A_CHUNKS[1:]:
+        oa.ensure_blocks(ro, ro.seq_len + n), oa.advance(ro, list(range(1000 + ro.seq_len, 1000 + ro.seq_len + n)))
+    ro.next_tok = 4242
+    ex = X.export_request(other, ro, **ID)
+    assert set(ex) == {"meta"} and ex["meta"]["core"] is None and other.launches == 0
+    drop = ("core", "src")
+    assert {k: v for k, v in ex["meta"].items() if k not in drop} == {
+        k: v for k, v in first["meta"].items() if k not in drop}
+    o2 = _shell(t, own=1)
+    r2 = X.import_request(o2, ex, **ID)
+    assert r2.seq_len == 302 and len(r2.blocks) == -(-302 // 32) and o2.launches == 0
+
+
+def test_merge_split_reshards_bitwise():
+    """All 4 cores' records -> the logical view -> the same 4 records; and through a TP8 x kv_shards 4 layout back to
+    the same logical view (an importer with another sharding)."""
+    recs = [X.export_request(*_source(t), **ID) for t in range(TP)]
+    logical = X.merge_group(recs)
+    end = recs[0]["meta"]["c1"]
+    assert logical["kv"][L1]["k"].shape == (-(-end // 32), 32, 2, Q.HEAD_DIM)
+    assert logical["gdn"]["L0"]["ssm"].shape == (HV, DK, DV) and logical["open_keys"][L1]["pos"].tolist() == [300, 301]
+
+    def same(a, b, what):
+        for L in a["kv"]:
+            for k in ("block_pos",) + X.KINDS:
+                assert torch.equal(a["kv"][L][k], b["kv"][L][k]), (what, L, k)
+            for k in ("pos", "src_slot", "raw"):
+                assert torch.equal(a["open_keys"][L][k], b["open_keys"][L][k]), (what, L, k)
+        for sec in ("gdn", "ple"):
+            for L in a[sec]:
+                for k in a[sec][L]:
+                    assert torch.equal(a[sec][L][k], b[sec][L][k]), (what, sec, L, k)
+
+    back = X.split_group(logical, TP, S)
+    for rec, b in zip(recs, back):
+        assert {k: v for k, v in b["meta"]["core"].items() if k != "rank"} == {
+            k: v for k, v in rec["meta"]["core"].items() if k != "rank"}
+        same(rec, b, "split")
+    eight = X.split_group(logical, 8, 4)
+    assert eight[5]["meta"]["src"]["tp"] == 8 and eight[5]["meta"]["core"]["kv_head"] == 1
+    for rec in eight:  # each core's records are exactly its own blocks and slices
+        rec["meta"]["core"]["rank"] = rec["meta"]["core"]["tp_rank"]
+    same(X.merge_group(eight), logical, "tp8")
+    with pytest.raises(ValueError, match="KV heads"):
+        X.split_group(logical, 8, 2)
+
+
+def test_import_refuses_other_layouts():
+    src, ra = _source(0)
+    rec = X.export_request(src, ra, **ID)
+    with pytest.raises(ValueError, match="TP rank"):
+        X.import_request(_dest(1), rec, **ID)
+    with pytest.raises(ValueError, match="layout"):
+        X.import_request(_dest(0), dict(rec, meta=dict(rec["meta"], layout_version="old")), **ID)
+    with pytest.raises(ValueError, match="reshard"):
+        X.import_request(_dest(0), dict(rec, meta=dict(rec["meta"], src=dict(rec["meta"]["src"], tp=8))), **ID)
+    with pytest.raises(ValueError, match="no core record"):
+        X.import_request(_dest(0), {"meta": dict(rec["meta"], core=None)}, **ID)
+    assert math.isfinite(float(rec["gdn"]["L0"]["ssm"].abs().sum()))
+
+
+def test_engine_methods_delegate():
+    """engine.py imports pd_export and exposes export_request / import_request (device-free check)."""
+    import importlib.util
+    import sys
+    import types
+
+    stub = importlib.util.find_spec("libtorch_neuronx_lite") is None
+    if stub:
+        sys.modules["libtorch_neuronx_lite"] = types.ModuleType("libtorch_neuronx_lite")
+    try:
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
+    finally:
+        if stub:
+            del sys.modules["libtorch_neuronx_lite"]
+    assert callable(Engine.export_request) and callable(Engine.import_request)
