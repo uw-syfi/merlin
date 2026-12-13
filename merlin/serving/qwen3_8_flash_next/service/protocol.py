@@ -9,6 +9,7 @@ tokenized off the event loop, the token budget (`chat_budget`; overflow -> 400 "
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass
 
@@ -65,6 +66,37 @@ class GenerateRequest:
     ignore_eos: bool
     eos_token_ids: list
     replica: int | None  # None: the frontend picks the replica (AgentX profiles)
+    pd: dict | None = None  # the P/D debug knobs (`pd_debug_knobs`); None unless FLASHNEXT_PD_DEBUG=1
+
+
+PD_DEBUG_ENV = "FLASHNEXT_PD_DEBUG"
+
+
+def pd_debug_enabled(env=None) -> bool:
+    """The P/D smoke's debug knobs (plan 57's job driver, service/pd16_job.py): off unless FLASHNEXT_PD_DEBUG=1, which
+    no served profile, check or measure sets."""
+    return (os.environ if env is None else env).get(PD_DEBUG_ENV, "") == "1"
+
+
+def pd_debug_knobs(value, profile: Profile) -> dict:
+    """/generate's optional "pd" object under FLASHNEXT_PD_DEBUG=1 on a P/D profile: {"pool": prefill pool index,
+    "chip": decode DP group, "accept": "real" (exact MTP acceptance for this request under
+    FLASHNEXT_MTP_ACCEPT=synthetic), "sample": [temperature, top_k, top_p], "seed": int}; every key optional."""
+    if not getattr(profile, "pd", False):
+        raise InvalidRequest(422, "pd debug knobs need a P/D profile")
+    if type(value) is not dict or not set(value) <= {"pool", "chip", "accept", "sample", "seed"}:
+        raise InvalidRequest(422, "pd must be an object with keys among pool, chip, accept, sample, seed")
+    for name in ("pool", "chip", "seed"):
+        if name in value and (not _is_int(value[name]) or value[name] < 0):
+            raise InvalidRequest(422, f"pd.{name} must be a non-negative integer")
+    if "accept" in value and value["accept"] != "real":
+        raise InvalidRequest(422, "pd.accept must be 'real'")
+    if "sample" in value:
+        t = value["sample"]
+        if (type(t) is not list or len(t) != 3 or not all(_is_number(x) for x in t) or not t[0] > 0
+                or not _is_int(t[1]) or t[1] < 1 or not 0 < t[2] <= 1):
+            raise InvalidRequest(422, "pd.sample must be [temperature > 0, top_k >= 1, 0 < top_p <= 1]")
+    return dict(value)
 
 
 def _token_list(name, value, nonempty):
@@ -89,7 +121,7 @@ def validate_generate(body, profile: Profile, replicas: int = 2) -> GenerateRequ
     request itself, so for AgentX profiles it is optional (validated when present, else None)."""
     if type(body) is not dict:
         raise InvalidRequest(422, "body must be a JSON object")
-    unknown = sorted(set(body) - set(FIELDS))
+    unknown = sorted(set(body) - set(FIELDS) - ({"pd"} if pd_debug_enabled() else set()))
     if unknown:
         raise InvalidRequest(422, f"unknown fields {unknown}")
     for name in ("request_id", "token_ids", "max_new_tokens") + (() if profile.agentx else ("replica",)):
@@ -113,7 +145,8 @@ def validate_generate(body, profile: Profile, replicas: int = 2) -> GenerateRequ
     error = profile.context_error(len(token_ids), max_new)
     if error:
         raise InvalidRequest(422, error)
-    return GenerateRequest(request_id, token_ids, max_new, ignore_eos, eos, replica)
+    pd = pd_debug_knobs(body["pd"], profile) if "pd" in body else None
+    return GenerateRequest(request_id, token_ids, max_new, ignore_eos, eos, replica, pd)
 
 
 # ---------------------------------------------------------------------------------------- chat completions
@@ -306,9 +339,14 @@ def chat_completion(completion_id: str, text: str, reason: str, prompt_tokens: i
 def new_record(rid: int, req: GenerateRequest) -> bytes:
     """One /generate `new` record (greedy, no affinity), pre-encoded by the frontend; the leader joins records
     without re-encoding them."""
-    return _dumps({"op": "new", "rid": rid, "request_id": req.request_id, "prompt": req.token_ids,
-                   "max_new": req.max_new_tokens, "ignore_eos": req.ignore_eos,
-                   "eos": req.eos_token_ids}).encode()
+    rec = {"op": "new", "rid": rid, "request_id": req.request_id, "prompt": req.token_ids,
+           "max_new": req.max_new_tokens, "ignore_eos": req.ignore_eos, "eos": req.eos_token_ids}
+    if req.pd:  # FLASHNEXT_PD_DEBUG=1 only (pd_debug_knobs): the router and both pools read rec["pd"]
+        rec["pd"] = req.pd
+        if "sample" in req.pd:
+            rec.update(temperature=float(req.pd["sample"][0]), top_k=int(req.pd["sample"][1]),
+                       top_p=float(req.pd["sample"][2]), seed=req.pd.get("seed"))
+    return _dumps(rec).encode()
 
 
 def chat_record(rid: int, request_id: str, prompt: list, max_new: int, req: ChatRequest,

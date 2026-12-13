@@ -195,9 +195,9 @@ class Engine:
         self.static_env = env
         sparse = sorted(C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets if not qsa_sh.dense(C))
         if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") in qsa_sh.SELECT_LOCAL and sparse:
-            # sparse prefill fronts emit the group bias by an NKI kernel: startup self-test at the narrowest (one chunk)
-            # and widest buckets (raises on a mismatch with the torch formula)
-            widths = sorted({sparse[0], sparse[-1]})
+            # sparse prefill fronts emit the group bias by an NKI kernel: startup self-test at every sparse bucket the
+            # engine serves (raises on a mismatch with the torch formula)
+            widths = sorted(set(sparse))
             front_rows = (self.window,) if self.window else None  # varlen windows: the front runs per window
             for nl_ in widths:
                 qsa_sh.bias_self_test(self.dev, nl_, compile_fn=rt.compile, front_rows=front_rows,
@@ -211,8 +211,8 @@ class Engine:
         union_c = [C for C in ecfg.context_buckets if qsa_sh.union_pd_ok(C)]
         if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_prefill_attn") == "union_pd" and union_c:
             # plan 45's union back (sparse prefill back at C >= UNION_PD_MIN_C): startup self-test at the engine's
-            # chunk rows, the narrowest and widest union buckets (raises on a mismatch)
-            qsa_sh.union_pd_self_test(self.dev, self.window or max(ecfg.prefill_buckets), {min(union_c), max(union_c)},
+            # chunk rows and every union bucket it serves (raises on a mismatch)
+            qsa_sh.union_pd_self_test(self.dev, self.window or max(ecfg.prefill_buckets), set(union_c),
                                       compile_fn=rt.compile, log=lambda m: log(f"[rank {rank}] {m}"))
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
@@ -263,6 +263,10 @@ class Engine:
         self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
         self.launches = 0  # NEFF executions launched by this rank (profiled-window attribution)
         self.progress = None  # optional callback(region name) after every region call (service start-up watchdog)
+        # when a list, every forward appends ("R", phase, k, region name, t launch start, t after the region's call
+        # and its wait) per region and ("W", phase, t start, t end) per wait inside run_region_list (perf_counter s):
+        # the P/D prefill pool's sampled region timeline
+        self.region_trace = None
         self._hold: list = []  # CPU sources of in-flight host->device copies
         self._dump: list = []
         self.weight_bytes = _weight_bytes(W)
@@ -352,17 +356,28 @@ class Engine:
         every = self.prefill_sync_every if prefill else self.sync_every
         lag = self.prefill_wait_lag if prefill else 0
 
+        rtr = self.region_trace
+        wait = rt.wait
+        if rtr is not None:
+            def wait(x, _wait=rt.wait, _ph=key[0]):
+                t = time.perf_counter()
+                _wait(x)
+                rtr.append(("W", _ph, t, time.perf_counter()))
+
         def hook(k, r, ms):
             self.launches += 1
             if self.progress is not None:
                 self.progress(r.name)
             if tl is not None:
                 tl.append((r.name, ms))
+            if rtr is not None:
+                t = time.perf_counter()
+                rtr.append(("R", key[0], k, r.name, t - ms / 1e3, t))
 
-        n_coll = prog.run_region_list(regs, env, every, rt.wait, release,
+        n_coll = prog.run_region_list(regs, env, every, wait, release,
                                       protect=self.static_env.keys() | inputs.keys() | set(hold), hook=hook, lag=lag)
         self._fwd = dict(phase=key[0], L=key[1], granularity=g, n_regions=len(regs), n_coll_regions=n_coll,
-                         launch_ms=(time.perf_counter() - t_all) * 1e3)
+                         launch_ms=(time.perf_counter() - t_all) * 1e3, t0=t_all)
         return env
 
     def _moe_live(self, live, n: int, phase: str) -> torch.Tensor:
@@ -555,6 +570,18 @@ class Engine:
         first export only. meta: session, sampling (temperature / top_k / top_p), seed."""
         return pd_export.export_record(self, r, c0, meta, compile_fn=rt.compile)
 
+    def import_stager(self, per_step: int):
+        """The async hand-off's importer (pd_export.ImportStager; its staging buffers are allocated here, once)."""
+        return pd_export.ImportStager(self, per_step, compile_fn=rt.compile, wait_fn=rt.wait)
+
+    def export_request_begin(self, r, c0: int = 0, meta: dict | None = None) -> dict:
+        """export_request's gathers, launched without readback (pd_export.export_record_begin)."""
+        return pd_export.export_record_begin(self, r, c0, meta, compile_fn=rt.compile)
+
+    def export_request_finish(self, begun: dict):
+        """The readback of export_request_begin: export_request's (meta, arrays), bitwise."""
+        return pd_export.export_record_finish(self, begun)
+
     def import_request(self, meta: dict, arrays, group: int, r=None, rid=None, prefix=None) -> Request:
         """Import a pd_record (pd_export.import_record): every rank calls it for the request, the importing group's
         cores with their own core's arrays. Returns the request, ready to continue."""
@@ -709,7 +736,7 @@ class Engine:
                                      self.window)
 
     def prefill_windows(self, windows, C: int | None = None, keep: bool = False, hold=(), advance: bool = True,
-                        read: bool = True, follow=None, sampling=None):
+                        read: bool = True, follow=None, sampling=None, between=None):
         """One varlen window step (EngineConfig.prefill_varlen "window"). windows: per DP group a list of W = T /
         prefill_window entries, each None (pad) or (req, tokens): one chunk of <= prefill_window tokens of a request
         of that group; a request's chunks sit in consecutive windows in order (its state chains through its slot and
@@ -764,6 +791,8 @@ class Engine:
             menv = self.run_regions(("mtp_prefill", 1), self._mtp_window_inputs(plan[self.own], tin, follow) | {
                 "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden], "moe_live": live})
             env["mtp.next_ids"], mfwd, self._fwd = menv["mtp.next_ids"], self._fwd, fwd
+        if between is not None:  # the caller's host work while the step runs (plan 57's async export)
+            between()
         if not read:
             return None, env
         ids = self._group_ids(self._finish(env, "next_ids", T=T, C=C, B=sum(it is not None for w in windows
@@ -891,11 +920,15 @@ class Engine:
         lens = [len(it[1]) for it in items if it is not None]
         T = T or pick_bucket(self.ecfg.prefill_buckets, max(lens))
         C = C or self._ctx_bucket(max(it[0].seq_len + len(it[1]) for it in items if it is not None))
-        for it in items:
+        for g, it in enumerate(items):
             if it is not None:
                 a = self.state.allocs[it[0].group]
-                a.ensure_blocks(it[0], it[0].seq_len + len(it[1]))
-                a.assert_writable(it[0], it[0].seq_len, it[0].seq_len + len(it[1]))
+                # a final chunk's MTP drafts 2..k (`_more_drafts`) write the MTP layer's KV at seq_len .. seq_len + k - 2
+                # past the chunk: their blocks must be the request's own (an unallocated table entry is NULL, and an
+                # owner write through it lands in the NULL block, which must stay zero)
+                extra = self.ecfg.mtp_k - 1 if self.ecfg.mtp and self.ecfg.mtp_k > 1 and follow[g] is None else 0
+                a.ensure_blocks(it[0], it[0].seq_len + len(it[1]) + extra)
+                a.assert_writable(it[0], it[0].seq_len, it[0].seq_len + len(it[1]) + extra)
         own = items[self.own]
         # MoE row mask (host-built from items, identical on every rank): only the chunks' tokens get routed experts,
         # never the pad tail (past seq_end) or an idle group's rows (plan 49: their values come from stale memory)
@@ -957,13 +990,14 @@ class Engine:
             hr = list(range(len(groups_reqs[self.own])))
 
     def decode_step(self, batches, B: int | None = None, C: int | None = None, trace: bool = False,
-                    sampling=None, accept=None):
+                    sampling=None, accept=None, between=None):
         """batches: per DP group a list of requests (each with next_tok, and drafts when mtp_k > 0). sampling: per
         group a list aligned with batches[g] of (temperature, top_k, top_p, u) | None (greedy). accept: None (exact
         acceptance: d_j accepted iff it equals the verify row's y_{j-1}), or per group a list aligned with batches[g]
         of forced accepted-draft counts a (FLASHNEXT_MTP_ACCEPT=synthetic: the measure's frozen acceptance), clamped
         to [0, len(r.drafts)]: the request commits [d1 .. da, y_a] whatever the drafts' values, with its KV, state slot
-        (slots[a]) and MTP pass-1 row (a) those of that commit.
+        (slots[a]) and MTP pass-1 row (a) those of that commit; an entry None keeps that request's exact acceptance
+        (the P/D smoke's debug knob, plan 57). between: called after the step's launches, before its readback.
         Returns per group, per request the emitted tokens (1 .. k+1)."""
         assert len(batches) == self.n_groups
         self._hold = []
@@ -972,11 +1006,15 @@ class Engine:
         nmax = max(len(b) for b in batches)
         B = B or pick_bucket(self.ecfg.decode_buckets, nmax)
         C = C or self._ctx_bucket(max(r.seq_len + L for b in batches for r in b))
+        # positions written this step: verify rows seq_len .. seq_len + k, MTP pass 1 the same, pass i >= 2 at the new
+        # seq_len + i - 2 <= seq_len + 2k - 1 (acceptance a <= k): all in the request's own blocks (an unallocated
+        # table entry is NULL; an owner write through it would land in the NULL block, which must stay zero)
+        span = max(L, 2 * k)
         for b in batches:
             for r in b:
                 a = self.state.allocs[r.group]
-                a.ensure_blocks(r, r.seq_len + L)
-                a.assert_writable(r, r.seq_len, r.seq_len + L)
+                a.ensure_blocks(r, r.seq_len + span)
+                a.assert_writable(r, r.seq_len, r.seq_len + span)
                 assert len(r.drafts) <= k, (r.rid, r.drafts, k)
         # a request with fewer than k drafts (an imported request's first verify: the prefill engine sends y1 and d1
         # only, pd_record) fills its remaining verify rows with its last token repeated: they run as forced rejections
@@ -988,14 +1026,17 @@ class Engine:
         live = [len(b) * L for b in batches]  # real rows per group (the padding requests' rows get no experts)
         env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C, samp=samp) |
                                {"moe_live": self._moe_live(live, B * L, "decode")}, keep=trace)
+        if between is not None:  # the caller's launches while the step runs (plan 57's async import rounds)
+            between()
         ids = self._group_ids(self._finish(env, "next_ids", B=B, rows=B * L, C=C))
         out, acc = [], []
         for g, reqs in enumerate(batches):
             og, ag = [], []
             for b, r in enumerate(reqs):
                 y = ids[g][b * L : (b + 1) * L]
-                if accept is not None:
-                    j = max(0, min(int(accept[g][b]), len(r.drafts)))
+                a = None if accept is None else accept[g][b]
+                if a is not None:
+                    j = max(0, min(int(a), len(r.drafts)))
                 else:
                     j = 0
                     while j < len(r.drafts) and r.drafts[j] == y[j]:
@@ -1029,8 +1070,11 @@ class Engine:
             mrows = []
             for b, r in enumerate(mine):
                 y = ids[self.own][b * L : (b + 1) * L]
+                c = out[self.own][b]  # the commit [d1 .. da, y_a]: the MTP row at old + jj pairs the verify row's
+                # hidden with the token committed at old + jj + 1, which is d_{jj+1} for jj < a (== y_jj under exact
+                # acceptance, not under forced acceptance); rows past a are rejected (rewritten by the next step)
                 for jj in range(L):
-                    mrows.append((r, old[id(r)] + jj, y[jj], b * L + jj))
+                    mrows.append((r, old[id(r)] + jj, c[jj] if jj < len(c) else y[jj], b * L + jj))
             menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(mrows, B * L, C, env[self.hidden]) |
                                     {"moe_live": self._moe_live(live, B * L, "mtp_decode")})
             mids = self._group_ids(self._finish(menv, "mtp.next_ids", B=B, rows=B * L, C=C))

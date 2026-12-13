@@ -288,6 +288,239 @@ def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, r
     return out
 
 
+# ------------------------------------------------------------------------------------------ MTP protocol self-test
+MTP_TEST_ARMS = ("exact", "replay", "zero", "short")
+CLEAR_MARGIN = 1.0  # logits: the oracle's clear bar (checks_agentx); a difference below it is a near-tie
+STRONG_MARGIN = 4.0
+ORACLE_ROWS = 32  # rows per margin-oracle `_debug_logits` call (one compiled shape)
+# Qwen3.8 ids of 128 space-prefixed lowercase words ("Ġwould", "Ġyear", ...; vocab.json ids 1000..1777): a copy
+# period of these has no newline / code / special-token pull (j215: random ids in [1000, 20000) such as
+# "////////////////////////////////" and "MSG" left "\n\n" / "\n" / "<think>" within 1 logit of the copy).
+COPY_WORDS = (
+    1000, 1007, 1010, 1017, 1018, 1028, 1040, 1048, 1056, 1064, 1066, 1067, 1070, 1083, 1092, 1103, 1105, 1118, 1120,
+    1122, 1132, 1133, 1142, 1144, 1151, 1156, 1172, 1179, 1208, 1220, 1228, 1236, 1238, 1245, 1248, 1287, 1301, 1304,
+    1308, 1318, 1319, 1324, 1325, 1331, 1332, 1345, 1350, 1353, 1362, 1366, 1375, 1379, 1387, 1396, 1406, 1412, 1414,
+    1420, 1423, 1428, 1429, 1432, 1438, 1439, 1440, 1441, 1442, 1455, 1472, 1483, 1484, 1495, 1496, 1500, 1503, 1518,
+    1521, 1527, 1528, 1529, 1532, 1534, 1546, 1558, 1562, 1575, 1576, 1578, 1581, 1585, 1593, 1594, 1599, 1602, 1603,
+    1608, 1614, 1622, 1623, 1626, 1627, 1637, 1647, 1654, 1660, 1664, 1669, 1675, 1680, 1683, 1684, 1691, 1696, 1698,
+    1699, 1704, 1716, 1724, 1727, 1732, 1735, 1738, 1744, 1746, 1752, 1754, 1761, 1777,
+)
+
+
+def copy_prompt(period: int, reps: int, seed: int, lo: int = 1000, hi: int = 20000, head: int = 0,
+                pool=None) -> list:
+    """`reps` copies of a seeded period of `period` DISTINCT ids (from `pool`, else from [lo, hi): ordinary text tokens,
+    no specials), then the period's first `head` ids. The greedy continuation copies the period on (an induction
+    pattern; distinct ids make every next-token lookup unambiguous), from mid-period with head > 0 (no period boundary
+    within the next period - head tokens)."""
+    g = torch.Generator().manual_seed(seed)
+    src = list(pool) if pool is not None else list(range(lo, hi))
+    assert period <= len(src), (period, len(src))
+    per = [src[i] for i in torch.randperm(len(src), generator=g)[:period].tolist()]
+    return per * reps + per[:head]
+
+
+def oracle_margins(eng, prompts: list, trajs: list, T: int, C: int) -> list:
+    """The self-test's margin oracle: per group g, per request b, per position j of the trajectory trajs[g][b] (the
+    prefill's y0, then the emitted tokens) the full-vocab (top-1 - top-2 logit margin, top-1 id) of the engine's
+    PREFILL path, teacher-forced: one chunk prompt + trajs[g][b][:-1] per group per step (`prefill_step(hold=)`: the
+    target's final streams, already an output (the MTP prefill's input), so no region recompiles), the final mix +
+    lm_head at rows len(prompt) - 1 + j (`_debug_logits`, ORACLE_ROWS rows per call), each TP rank's local top-2
+    merged over the TP group and every group's margins gathered over the world (gloo: every rank decides alike). Every
+    rank of the engine calls it (collective)."""
+    import torch.distributed as dist
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+
+    G, tp = eng.n_groups, eng.ecfg.tp
+    n = len(trajs[0][0])
+    assert n <= ORACLE_ROWS and all(len(p) + n - 1 <= T for p in prompts), (n, T)
+    dist_on = dist.is_available() and dist.is_initialized()
+    own = torch.zeros(len(prompts), n, 3, dtype=torch.float64)  # this rank's group: (top-1 id, top-1, top-2)
+    for b, p in enumerate(prompts):
+        reqs = [eng.new_request(group=g) for g in range(G)]
+        try:
+            eng.prefill_step([(reqs[g], list(p) + list(trajs[g][b][:n - 1])) for g in range(G)], T=T, C=C,
+                             hold=(eng.hidden,))
+            t = eng.last_env[eng.hidden]
+            if tp > 1 and prog.seq_parallel(eng.ecfg, "prefill") and t.shape[0] * tp == T:  # token-sharded streams
+                parts = [torch.empty_like(t.cpu()) for _ in range(tp)]
+                dist.all_gather(parts, t.cpu().contiguous(), group=eng._tpg)
+                t = torch.cat(parts).to(eng.dev)
+            rows = [len(p) - 1 + j for j in range(n)]
+            idx = torch.tensor(rows + [0] * (ORACLE_ROWS - n), dtype=torch.int64).to(eng.dev)
+            lg = eng._dbg(t, eng.static_env["w.final_hc"], eng.static_env["w.head"], idx, eng.cfg.rms_norm_eps,
+                          eng.cfg.hc_count).float().cpu()[:n]  # [n, V / tp]: this rank's vocab shard
+            v, i = lg.topk(2, dim=-1)
+            cand = torch.stack([v.double(), (i + getattr(eng, "tp_rank", 0) * lg.shape[1]).double()], -1)  # [n,2,2]
+            if tp > 1 and dist_on:
+                parts = [torch.empty_like(cand) for _ in range(tp)]
+                dist.all_gather(parts, cand.contiguous(), group=eng._tpg)
+                cand = torch.cat(parts, 1)  # [n, 2 tp, 2]
+            top = cand[..., 0].topk(2, dim=-1)
+            own[b, :, 0] = cand[..., 1].gather(1, top.indices[:, :1]).squeeze(1)
+            own[b, :, 1:] = top.values
+        finally:
+            eng.last_env = None
+            for r in reqs:
+                eng.release(r)
+    if G > 1 and dist_on:  # rank g * tp holds group g's
+        parts = [torch.empty_like(own) for _ in range(dist.get_world_size())]
+        dist.all_gather(parts, own)
+        grp = [parts[g * tp] for g in range(G)]
+    else:
+        grp = [own] * G
+    return [[[(float(x[j, 1] - x[j, 2]), int(x[j, 0])) for j in range(n)] for x in gm] for gm in grp]
+
+
+def mtp_self_test(eng, n_tokens: int = 24, n_req: int = 2, period: int = 61, reps: int = 7, seed: int = 56,
+                  step=None, log=print, B: int | None = None, head: int = 20, margins="engine") -> dict:
+    """Device check of the MTP decode protocol against exact acceptance, before serving or benchmarking: forced
+    acceptance (`decode_step(accept=)`, FLASHNEXT_MTP_ACCEPT=synthetic) and an imported request's short first verify
+    ([y1, d1]: the prefill engine sends one draft, pd_record). Every DP group decodes the same n_req `copy_prompt`
+    requests (COPY_WORDS, period 61 x 7 + 20: the copy runs mid-period; fresh requests per arm, greedy, until each
+    emitted n_tokens) in four arms:
+      exact:  the served rule (d_j accepted iff it equals y_{j-1});
+      replay: accept= the exact arm's own per-step counts: bitwise the exact arm's tokens AND drafts (same commits);
+      zero:   accept=0 every step (every draft forced out, one token per step): the exact arm's tokens. The drafts
+              it was handed must still be good (d1 == the emitted token at >= the exact arm's rate - 0.25): MTP pass 1
+              drafting from the wrong row would not show in the tokens;
+      short:  the first verify with drafts [d1] only: the exact arm's tokens;
+    and every group's tokens equal group 0's (identical requests). A trajectory is the prefill's y0 then the emitted
+    tokens (token 0 = y0). Greedy tokens do not depend on the acceptance schedule, but they are not bitwise across
+    batch compositions (the fused decode MoE's expert sum order follows the batch's schedule; groups sit at different
+    rows of the gathered batch), so a near-tie can flip: margin-aware, each comparison's first difference is graded
+    by the margin oracle (`oracle_margins`: the prefill path's top-1 - top-2 logit margin at that position, the
+    minimum over both trajectories' groups): a difference at margin >= CLEAR_MARGIN (1 logit) is a protocol failure
+    (wrong KV / state slot / position committed), one below it a near-tie, reported apart (`near_ties`; it ends that
+    comparison). margins: "engine" (the oracle on a real engine; none on an engine without `_debug_logits`), None
+    (no oracle: every difference fails), or a callable (eng, prompts, trajs, T, C) -> oracle_margins' result. The
+    report's `oracle` also grades the exact arm against the oracle's top-1 (clear agreement, misses at margin >=
+    STRONG_MARGIN: report only). Runs on every rank of the engine (collective forwards; every rank sees every group's
+    ids and margins, so every rank decides alike); needs the engine's prefill shape (one chunk at the smallest context
+    bucket) and decode shape (bucket B, default the max decode bucket) warmed. step: the decode step to check (default
+    eng.decode_step; same signature). Returns the report; raises RuntimeError on any failure (the report rides on the
+    exception as `self_test_report`)."""
+    step = step or eng.decode_step
+    G, k = eng.n_groups, eng.ecfg.mtp_k
+    assert k > 0, "mtp_self_test needs MTP (mtp_k > 0)"
+    B = B or max(eng.ecfg.decode_buckets)
+    assert n_req <= B, (n_req, B)
+    T = max(eng.ecfg.prefill_buckets)
+    prompts = [copy_prompt(period, reps, seed + i, head=head, pool=COPY_WORDS) for i in range(n_req)]
+    assert all(len(p) + n_tokens <= T for p in prompts), "one prefill chunk per prompt (and per oracle chunk)"
+    C = min(eng.ecfg.context_buckets)
+    rep = {"n_tokens": n_tokens, "n_req": n_req, "groups": G, "prompt_len": len(prompts[0]), "arms": {}}
+    exact_counts: list = []
+
+    def run(arm):
+        reqs = [[eng.new_request(group=g) for _ in range(n_req)] for g in range(G)]
+        try:
+            for i in range(n_req):  # one request per group per prefill step
+                eng.prefill_step([(reqs[g][i], prompts[i]) for g in range(G)], T=T, C=C)
+            y0 = [[r.next_tok for r in rs] for rs in reqs]
+            if arm == "short":
+                for rs in reqs:
+                    for r in rs:
+                        r.drafts = list(r.drafts[:1])
+            em = [[[] for _ in range(n_req)] for _ in range(G)]
+            drafts, counts, d1_hit, d1_n = [], [], 0, 0
+            n = 0
+            while min(len(e) for eg in em for e in eg) < n_tokens:
+                if n > 4 * n_tokens:
+                    raise RuntimeError(f"mtp_self_test {arm}: no progress after {n} steps")
+                handed = [[list(r.drafts) for r in rs] for rs in reqs]
+                if arm == "replay":
+                    acc = exact_counts[n] if n < len(exact_counts) else [[0] * n_req for _ in range(G)]
+                elif arm == "zero":
+                    acc = [[0] * n_req for _ in range(G)]
+                else:
+                    acc = None
+                out = step(reqs, B=B, accept=acc)
+                counts.append([[len(o) - 1 for o in og] for og in out])
+                drafts.append(handed)
+                for g in range(G):
+                    for b, o in enumerate(out[g]):
+                        if handed[g][b]:
+                            d1_n += 1
+                            d1_hit += int(handed[g][b][0] == o[0])
+                        em[g][b] += o
+                n += 1
+            return dict(tokens=[[[y0[g][b]] + e[:n_tokens] for b, e in enumerate(eg)] for g, eg in enumerate(em)],
+                        steps=n, counts=counts, drafts=drafts, d1_rate=d1_hit / max(d1_n, 1))
+        finally:
+            for rs in reqs:
+                for r in rs:
+                    eng.release(r)
+
+    t0 = time.time()
+    res = {}
+    for arm in MTP_TEST_ARMS:
+        res[arm] = run(arm)
+        if arm == "exact":
+            exact_counts[:] = res[arm]["counts"]
+        rep["arms"][arm] = dict(steps=res[arm]["steps"], d1_rate=round(res[arm]["d1_rate"], 3),
+                                tokens_head=res[arm]["tokens"][0][0][:8])
+    want = res["exact"]["tokens"]
+    if margins == "engine":
+        margins = oracle_margins if getattr(eng, "_dbg", None) is not None else None
+    M = None
+    if margins is not None:
+        t1 = time.time()
+        M = margins(eng, prompts, want, T, C)
+        rep["oracle_seconds"] = round(time.time() - t1, 1)
+    bad, ties = [], []
+
+    def grade(what, got, ref, mg_groups, b):
+        if got == ref:
+            return
+        i = next((i for i, (x, y) in enumerate(zip(got, ref)) if x != y), min(len(got), len(ref)))
+        x, y = (got[i] if i < len(got) else None), (ref[i] if i < len(ref) else None)
+        mg = min(M[g][b][i][0] for g in mg_groups) if M is not None and i < len(M[0][b]) else None
+        if mg is None or mg >= CLEAR_MARGIN:
+            bad.append(f"{what} first differs at token {i}: {x} vs {y}" + ("" if mg is None else
+                                                                             f" (oracle margin {mg:.2f})"))
+        else:
+            ties.append(dict(what=what, token=i, got=x, ref=y, margin=round(mg, 3)))
+
+    for g in range(1, G):
+        for b in range(n_req):
+            grade(f"exact: group {g} request {b} vs group 0", want[g][b], want[0][b], (0, g), b)
+    for arm in MTP_TEST_ARMS[1:]:
+        for g in range(G):
+            for b in range(n_req):
+                grade(f"{arm}: group {g} request {b}", res[arm]["tokens"][g][b], want[g][b], (g,), b)
+    if res["replay"]["drafts"] != res["exact"]["drafts"]:
+        bad.append("replay: drafts differ from the exact arm's (the same commits must give the same drafts)")
+    if res["zero"]["d1_rate"] < res["exact"]["d1_rate"] - 0.25:
+        bad.append(f"zero: d1 hit rate {res['zero']['d1_rate']:.3f} << exact {res['exact']['d1_rate']:.3f} "
+                   "(MTP pass 1 drafts from the wrong row under forced acceptance)")
+    if M is not None:  # the exact arm against the oracle's top-1 (report only: decode vs prefill numerics)
+        pos = [(M[g][b][j], want[g][b][j]) for g in range(G) for b in range(n_req) for j in range(len(want[g][b]))]
+        clear = [(m, t) for m, t in pos if m[0] >= CLEAR_MARGIN]
+        ms = [m[0] for m, _ in pos]
+        rep["oracle"] = dict(min_margin=round(min(ms), 3),
+                             low_margin_positions=f"{sum(x < CLEAR_MARGIN for x in ms)}/{len(ms)}",
+                             clear_agree=f"{sum(m[1] == t for m, t in clear)}/{len(clear)}",
+                             strong_misses=sum(m[1] != t for m, t in pos if m[0] >= STRONG_MARGIN),
+                             margins_g0=[[round(m, 2) for m, _ in M[0][b]] for b in range(n_req)])
+    cs = [c for st in res["exact"]["counts"] for og in st for c in og]
+    rep.update(passed=not bad, problems=bad[:20], near_ties=ties[:40], n_near_ties=len(ties),
+               margin_graded=M is not None, seconds=round(time.time() - t0, 1),
+               exact_al=round(1 + sum(cs) / max(len(cs), 1), 3))
+    if bad:
+        e = RuntimeError("MTP protocol self-test failed: " + "; ".join(bad[:4]))
+        e.self_test_report = rep
+        raise e
+    orc = rep.get("oracle") or {}
+    log(f"MTP protocol self-test passed ({', '.join(MTP_TEST_ARMS)}; {G} groups x {n_req} requests, {n_tokens} "
+        f"tokens; exact AL {rep['exact_al']}, d1 rate exact {rep['arms']['exact']['d1_rate']} zero "
+        f"{rep['arms']['zero']['d1_rate']}; {len(ties)} near-tie differences (margin < {CLEAR_MARGIN}); oracle min "
+        f"margin {orc.get('min_margin')}, low-margin positions {orc.get('low_margin_positions')}) "
+        f"in {rep['seconds']} s")
+    return rep
+
+
 # ------------------------------------------------------------------------------------------ KV / state hand-off record
 def _qsa_layer_keys(pools: dict) -> list:
     """(record layer key, pool name) of every QSA pool: main-stack layers by id, then "mtp"."""

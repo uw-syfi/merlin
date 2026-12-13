@@ -340,6 +340,8 @@ def test_engine_methods_delegate():
         if stub:
             del sys.modules["libtorch_neuronx_lite"]
     assert callable(Engine.export_request) and callable(Engine.import_request)
+    assert callable(Engine.import_stager) and callable(Engine.export_request_begin)
+    assert callable(Engine.export_request_finish)
 
 
 @pytest.mark.parametrize("t", range(TP))
@@ -439,3 +441,137 @@ def test_pd_record_mtp_layer(t):
     assert rd.drafts == [777] and rd.next_tok == 4242
     for L in (QSA_LAYER, "mtp"):
         _assert_same(_rows(src, ra, end, L), _rows(dst, rd, end, L), ("mtp record", t, L))
+
+
+def _pools_equal(a, b, what, null=True):
+    """Every pool tensor of two engines, bit for bit; null=False: the KV caches' NULL block 0 aside (the CPU window
+    writer of a request running between the rounds lands its padding rows there, as in the kv_once test)."""
+    pa, pb = a.state.pools, b.state.pools
+    assert pa.keys() == pb.keys(), what
+    lo = 0 if null else 1
+    for k in pa:
+        if isinstance(pa[k], dict):
+            for kind in pa[k]:
+                assert torch.equal(pa[k][kind][lo:], pb[k][kind][lo:]), (what, k, kind)
+        else:
+            assert torch.equal(pa[k], pb[k]), (what, k)
+
+
+def _staged_import(dst, meta, arrays, *, per_step, chunk, prefix=None, rid=None, between=None):
+    """ImportStager's protocol as the decode scheduler drives it: rounds of per_step chunks (parity = round mod 2),
+    the final round after the last chunk."""
+    st = X.ImportStager(dst, per_step, chunk=chunk, **ID)
+    job = st.begin(meta, arrays, 0, rid=rid, prefix=prefix)
+    nxt, rounds = 0, 0
+    while True:
+        work = [(job, c) for c in range(nxt, min(job.n_chunks, nxt + per_step))]
+        nxt += len(work)
+        fin = [job] if nxt == job.n_chunks else []
+        st.issue(work, fin, rounds % 2)
+        rounds += 1
+        if between is not None:
+            between(rounds)
+        if fin:
+            return job, st, rounds
+
+
+@pytest.mark.parametrize("t", range(TP))
+def test_async_export_halves_are_export_record(t):
+    """export_record_begin / _finish (the prefill pool's async hand-off) return export_record's (meta, arrays) bit for
+    bit, also with another request's chunk written between the two halves; another group's rank gets the meta only."""
+    src, ra = _source(t)
+    meta, arrays = X.export_record(src, ra, meta={"session": "s0", "seed": 3}, **ID)
+    b = X.export_record_begin(src, ra, meta={"session": "s0", "seed": 3}, **ID)
+    rb = src.state.allocs[0].new_request()
+    _chunk(src, rb, list(range(7000, 7000 + TW)), seed=91)  # the next step's writes elsewhere
+    m2, a2 = X.export_record_finish(src, b)
+    assert m2 == meta and a2.keys() == arrays.keys()
+    for k in arrays:
+        assert torch.equal(arrays[k], a2[k]), k
+    other = _shell(t, own=1)
+    oa = other.state.allocs[0]
+    ro = oa.new_request()
+    oa.ensure_blocks(ro, 302)
+    ro.seq_len, ro.next_tok = 302, 4242
+    mo, ao = X.export_record_finish(other, X.export_record_begin(other, ro, **ID))
+    assert ao is None and other.launches == 0 and mo["c1"] == 302
+
+
+def test_import_chunks_is_the_busiest_shard():
+    assert X.import_chunks(0, 302, 2, 2) == 3  # 10 blocks: 5 per shard
+    assert X.import_chunks(32, 302, 2, 2) == 3  # blocks 1..9: shard 1 owns 5, shard 0 owns 4 (+ 1 all-NULL chunk)
+    assert X.import_chunks(0, 1, 2, 64) == 1 and X.import_chunks(0, 64 * 32 * 2, 2, 64) == 1
+    assert X.import_chunks(0, 64 * 32 * 2 + 1, 2, 64) == 2 and X.import_chunks(0, 100, 1, 2) == 2
+
+
+@pytest.mark.parametrize("t", range(TP))
+@pytest.mark.parametrize("per_step, chunk", [(2, 64), (2, 2), (1, 2)])
+def test_staged_import_is_import_record_bitwise(t, per_step, chunk):
+    """ImportStager (the decode pool's async hand-off): rounds of chunk puts through staging buffers, then the open keys
+    and the state, leave every pool of the importing engine bit for bit as import_record does (the NULL block too), with
+    the same bookkeeping, and the next chunk on the imported request matches the original. Between rounds another
+    request's chunk writes elsewhere (the decode steps the rounds overlap). Launches: the chunk count of the busiest
+    shard, one ring_put when c1 opens a group (every core), one state put."""
+    src, ra = _source(t)
+    end = sum(A_CHUNKS)
+    meta, arrays = X.export_record(src, ra, meta={"session": "s0", "seed": 3}, **ID)
+    d1, d2 = _dest(t), _dest(t)
+    o1, o2 = d1.state.allocs[0].new_request(), d2.state.allocs[0].new_request()  # a running request on each
+    rd1 = X.import_record(d1, meta, arrays, group=0, **ID)
+    _chunk(d1, o1, list(range(8000, 8000 + 40)), seed=60)
+
+    def between(rnd):  # the same write into the running request on the staged engine (after the import's blocks)
+        if rnd == 1:
+            _chunk(d2, o2, list(range(8000, 8000 + 40)), seed=60)
+
+    launches0 = d2.launches
+    job, st, rounds = _staged_import(d2, meta, arrays, per_step=per_step, chunk=chunk, between=between)
+    rd2 = job.r
+    assert job.n_chunks == X.import_chunks(0, end, S, chunk) and job.open and rounds == -(-job.n_chunks // per_step)
+    assert d2.launches - launches0 == job.n_chunks + 1 + 1
+    assert (rd2.rid, rd2.slot, rd2.blocks) == (rd1.rid, rd1.slot, rd1.blocks)
+    assert (rd2.seq_len, rd2.next_tok, rd2.ngram_ctx, rd2.drafts) == (rd1.seq_len, rd1.next_tok, rd1.ngram_ctx,
+                                                                      rd1.drafts)
+    _pools_equal(d1, d2, ("staged", t, per_step, chunk), null=False)
+    _assert_same(_rows(src, ra, end), _rows(d2, rd2, end), ("staged vs source", t))
+    assert st.staging_bytes == 2 * (per_step * st.chunk_bytes + st.final_bytes) > 0
+    _next_chunk_same(src, ra, d2, rd2, ("staged next", t))
+
+
+@pytest.mark.parametrize("t", range(TP))
+def test_staged_delta_with_a_prefix_and_an_all_null_chunk(t):
+    """A delta [32, 302) on a 32-token shared prefix (the decode pool's retention hit): 9 blocks, so at chunk 2 shard 0
+    (4 blocks) runs an all-NULL third chunk to match shard 1 (5 blocks); the pools still match import_record's bit for
+    bit."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.state import BLOCK as SB
+
+    src, ra = _source(t)
+    end = sum(A_CHUNKS)
+    m_full, a_full = X.export_record(src, ra, **ID)
+    m_d, a_d = X.export_record(src, ra, c0=32, **ID)
+    engines = []
+    for staged in (False, True):
+        d = _dest(t)
+        base = X.import_record(d, m_full, a_full, group=0, rid=900, **ID)  # holds block 0 (positions 0..31)
+        pre = SimpleNamespace(depth=SB, blocks=base.blocks[:1], ngram_ctx=[1030, 1031])
+        if staged:
+            job, _, _ = _staged_import(d, m_d, a_d, per_step=2, chunk=2, prefix=pre, rid=901)
+            r = job.r
+            assert job.n_chunks == 3 and len(job.local) == (5 if t % S == 1 else 4)
+        else:
+            r = X.import_record(d, m_d, a_d, group=0, rid=901, prefix=pre, **ID)
+        engines.append((d, r))
+    (d1, r1), (d2, r2) = engines
+    assert r1.blocks == r2.blocks and r1.blocks[0] == engines[0][0].state.allocs[0].requests[900].blocks[0]
+    _pools_equal(d1, d2, ("delta", t))
+    _assert_same(_rows(d1, r1, end), _rows(d2, r2, end), ("delta rows", t))
+
+
+def test_staged_import_of_another_group_is_bookkeeping_only():
+    src, ra = _source(0)
+    meta, arrays = X.export_record(src, ra, **ID)
+    other = _shell(0, own=1)
+    st = X.ImportStager(other, 2, **ID)
+    job = st.begin(dict(meta, tp_rank=None), None, 0)
+    assert not job.own and job.local is None and job.r.seq_len == sum(A_CHUNKS) and job.n_chunks == 1
+    assert other.launches == 0

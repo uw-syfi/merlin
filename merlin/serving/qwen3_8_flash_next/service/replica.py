@@ -45,6 +45,15 @@ class RankSpec:
     inbox: Any = None       # leader only: frontend -> leader records
     outbox: Any = None      # leader only: leader -> frontend events
     options: Any = None     # options of a programmatic (test harness) rank target; unused in production
+    role: str = "colocated"  # the group's role: "colocated" | "prefill" | "decode" (P/D pools, plan 57)
+    pool: str = ""          # the group's name (P/D: prefill0 / prefill1 / decode)
+    profile_obj: Any = None  # the group's engine profile object (P/D pools: derived profiles not in PROFILES)
+    arenas: Any = None      # P/D: pd_arena.ArenaHandle per TP rank (the supervisor's hand-off arenas)
+
+
+def spec_profile(spec: RankSpec):
+    """The rank's engine profile: the object the supervisor passed, else PROFILES[spec.profile]."""
+    return spec.profile_obj if spec.profile_obj is not None else PROFILES[spec.profile]
 
 
 def beat(spec: RankSpec) -> None:
@@ -74,12 +83,13 @@ class RecordExchange:
     tensors (like seed `broadcast_now`): one 1-element header broadcast per step, plus one payload broadcast only
     when records exist. Every rank, the leader included, parses the identical payload bytes."""
 
-    def __init__(self, leader: bool, inbox=None, idle_wait: float = IDLE_WAIT_S):
+    def __init__(self, leader: bool, inbox=None, idle_wait: float = IDLE_WAIT_S, parse=parse_records):
         import torch
         import torch.distributed as dist
 
         self.torch, self.dist = torch, dist
         self.leader, self.inbox, self.idle_wait = leader, inbox, idle_wait
+        self.parse = parse
         self.header = torch.zeros(1, dtype=torch.int64, device="cpu")
 
     def _drain(self, may_wait: bool) -> list:
@@ -118,7 +128,7 @@ class RecordExchange:
         else:
             buf = torch.empty(n, dtype=torch.uint8, device="cpu")
         dist.broadcast(buf, 0)
-        return parse_records(payload if self.leader else buf.numpy().tobytes())
+        return self.parse(payload if self.leader else buf.numpy().tobytes())
 
 
 class Timeline:
@@ -161,10 +171,21 @@ def make_scheduler(profile, eng, ecfg, **kw):
 def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready=None) -> None:
     """Warm the profile's shape grid, load the slot-reset (and, AgentX, slot/bank copy) regions, pass the startup
     barrier, report readiness (leader) and serve forever. The caller constructed exactly one engine for this rank."""
-    profile = PROFILES[spec.profile]
+    ready = warm_rank(eng, ecfg, spec, block=block, barrier=barrier, log=log)
+    ready.update(extra_ready or {})
+    serve_replica(eng, ecfg, spec, block=block, ready=ready)
+
+
+def warm_rank(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, shapes=None, copy_regions=None,
+              before_barrier=None) -> dict:
+    """The start-up half of warm_and_serve: warm `shapes` (default: the profile's grid), load the slot-reset (and,
+    copy_regions (default: AgentX profiles), slot/bank copy and host-tier) regions, run `before_barrier()` (its dict
+    joins the ready report: a P/D rank's hand-off self-test), pass the startup barrier; returns the ready report."""
+    profile = spec_profile(spec)
     set_phase(spec, lifecycle.PHASE_WARMUP)
     t_w = time.time()
-    shapes = profile.warmup_shapes(block)
+    shapes = profile.warmup_shapes(block) if shapes is None else list(shapes)
+    copy_regions = profile.agentx if copy_regions is None else copy_regions
     failed = []
 
     def warm_log(*a):
@@ -178,13 +199,14 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
     if failed:
         raise RuntimeError(f"{len(failed)} warmup shape(s) failed: {failed[:3]}")
     set_phase(spec, lifecycle.PHASE_RESET)
-    if profile.agentx:  # prefix restore and snapshots copy slots (and bank entries): load those regions too
+    if copy_regions:  # prefix restore and snapshots copy slots (and bank entries): load those regions too
         eng.warm_copy()
         eng.warm_host()  # host tier (when on): load its copy regions and self-test them before serving
     # new_request zeroes the slots of its own group with a compiled reset region: load it now (once per DP group on
     # every rank, so the replicated allocators stay identical and are restored before the first live request).
     for g in range(eng.n_groups):
         eng.release(eng.new_request(group=g, rid=-1 - g))
+    extra = before_barrier() if before_barrier is not None else None
     eng.progress = None
     barrier()
     warm_s = time.time() - t_w
@@ -204,12 +226,12 @@ def warm_and_serve(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra
                  visible_cores=os.environ.get("NEURON_RT_VISIBLE_CORES"),
                  root_comm_id=os.environ.get("NEURON_RT_ROOT_COMM_ID"),
                  exec_barrier_disabled=os.environ.get("NEURON_RT_DISABLE_EXECUTION_BARRIER") == "1")
-    ready.update(extra_ready or {})
-    serve_replica(eng, ecfg, spec, block=block, ready=ready)
+    ready.update(extra or {})
+    return ready
 
 
 def serve_replica(eng, ecfg, spec: RankSpec, *, block: int, ready: dict) -> None:
-    profile = PROFILES[spec.profile]
+    profile = spec_profile(spec)
     leader = spec.rank == 0
     emit = None
     if leader:

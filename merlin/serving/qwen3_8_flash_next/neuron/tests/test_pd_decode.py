@@ -73,7 +73,8 @@ def test_fill_padded():
     src = DP.fill_sources(live, G)
     assert torch.equal(y.view(torch.int16), x[src].view(torch.int16))
     assert torch.equal(y[live > 0].view(torch.int16), x[live > 0].view(torch.int16))
-    assert src[4:N].tolist() == [0, 0] and src[N:2 * N].tolist() == [0] * N and src[2 * N + 1:3 * N].tolist() == [12] * 5
+    assert src[4:N].tolist() == [0, 0] and src[N:2 * N].tolist() == [0] * N
+    assert src[2 * N + 1:3 * N].tolist() == [12] * 5
     assert bool(torch.isfinite(y.float()).all())
     # no live row at all: zeros
     z = DP.fill_padded(x, torch.zeros(G * N), G)
@@ -325,13 +326,27 @@ def test_bench_analysis_and_kill_lines(tmp_path):
     assert "count check" in BD.analyze_decode(bad, "131072")["error"]
     for r in range(32):
         (tmp_path / f"pd_rank{r}.json").write_text(json.dumps(_fake_rank(r, wall=95.0)))
-    suites = dict(oracle=dict(decode=dict(strong_misses=0, clear_agreement=0.99), prefill={}),
-                  dd=dict(equal=True, diffs={}), al=dict(sampled=dict(al=2.1), greedy=dict(al=1.4)))
+    ok_g = dict(decode=dict(strong_misses=0, clear_agreement=0.99))
+    suites = dict(oracle=dict(decode=dict(strong_misses=0, clear_agreement=0.99), prefill={}, per_group=[ok_g] * 8,
+                              groups_differ_positions=3, groups_differ_strong=0),
+                  dd=dict(equal=True, diffs={}), al=dict(sampled=dict(al=2.1), greedy=dict(al=1.4)),
+                  mtp_self_test=dict(passed=True))
     (tmp_path / "pd_suites.json").write_text(json.dumps(suites))
     a = SimpleNamespace(cores=list(range(32)), model_dir="/nonexistent")
     S = BD.summarize(tmp_path, 0, a)
     lines = sorted(k["line"] for k in S["kills"])
     assert lines == [5, 6], S["kills"]  # 95 ms > 1.5 x 59.6; greedy AL 1.4 < 1.5
+    assert not any("cross-group" in f for f in S["flags"])
+    # every group graded: one group below the bar is kill line 2; a strong cross-group difference is flagged; a failed
+    # MTP protocol self-test is kill line 1
+    suites["oracle"]["per_group"] = [ok_g] * 5 + [dict(decode=dict(strong_misses=1, clear_agreement=0.99))] + [ok_g] * 2
+    suites["oracle"]["groups_differ_strong"] = 1
+    suites["mtp_self_test"] = dict(passed=False, problems=["zero: group 0 request 0 first differs at token 3"])
+    (tmp_path / "pd_suites.json").write_text(json.dumps(suites))
+    S = BD.summarize(tmp_path, 0, a)
+    assert sorted(k["line"] for k in S["kills"]) == [1, 2, 5, 6], S["kills"]
+    assert "groups [5]" in next(k["why"] for k in S["kills"] if k["line"] == 2)
+    assert any("cross-group" in f for f in S["flags"])
     assert S["timing"]["131072"]["tok_s_chip"] == pytest.approx(8 * 2.1 / 95.0 * 1e3)
     assert S["hbm_peak_gb_max"] == pytest.approx(20.1)
     # the op pass's terms
@@ -361,7 +376,7 @@ def _two_group_engine(verify):
     eng.n_groups, eng.world, eng.lay = 2, 2, prog.Layout(2, 1, True)
     eng.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
     eng.hidden, eng.mtp_hidden = "h", "mh"
-    B, L = 8, 3
+    L = 3
     seen = []
 
     def run_regions(key, inputs, keep=False, hold=()):
@@ -491,9 +506,264 @@ def test_decode_step_forced_acceptance():
     key, inp = seen[1]
     assert key == ("mtp_decode", 1) and inp["mtp.hrows"][:L].tolist() == [0, 1, 2]
     assert inp["positions"][:L].tolist() == [96, 97, 98]
+    assert inp["mtp.ids"][:L].tolist() == [11, 12, 52]  # the committed tokens (not the verify's 50, 51)
     assert r0.drafts[0] == 30 + 2  # pass 1's output at row a = 2 (stub ids: 30 + row)
     # a = 0 forced over a matching draft
     eng2, _ = _two_group_engine({0: [11, 5, 5], 1: [21, 4, 4]})
     q0, q1 = _two_reqs(eng2, [(96, 7, [11, 12]), (480, 8, [21, 22])])
     out = eng2.decode_step([[q0], [q1]], B=B, accept=[[0], [0]])
     assert out == [[[11]], [[21]]] and q0.seq_len == 97 and q0.slot == q0.slots[0]
+
+
+def test_decode_step_owns_the_mtp_pass2_block():
+    """MTP pass 2 writes the MTP layer's KV at the new seq_len (old + a + 1, up to old + 2k - 1): at a block boundary
+    that position starts a block the verify rows never touched. decode_step allocates it up front, so the write goes
+    to the request's own block, not through a NULL table entry into the NULL block."""
+    B, L = 8, 3
+    eng, seen = _two_group_engine({0: [11, 12, 52], 1: [21, 22, 62]})  # both drafts accepted: a = 2
+    r0, r1 = _two_reqs(eng, [(125, 7, [11, 12]), (64, 8, [21, 22])])
+    assert len(r0.blocks) == 4  # positions 0 .. 127
+    eng.decode_step([[r0], [r1]], B=B)
+    assert r0.seq_len == 128 and len(r0.blocks) >= 5  # pass 2 at position 128: block 4 is r0's own
+    key, inp = seen[-1]
+    assert key == ("mtp_decode", 1) and int(inp["positions"][0]) == 128
+    assert eng.state.allocs[0].block_table(r0, 16384, 0)[4 // 2] != Q.NULL_BLOCK  # ks2: logical 4 -> shard 0, local 2
+
+
+# ------------------------------------------------------------------------------------------ MTP protocol self-test
+def _oracle_engine(n_req, period=13, reps=3, seed=5, miss=7):
+    """A stub Engine whose model is a copy oracle: request b's token at position p is prompt_b[p % period]
+    (`DP.copy_prompt`). The real Engine.decode_step runs on it; the stubbed forwards answer from the oracle and give a
+    deterministic garbage id whenever a row's input disagrees with the oracle history (a wrong commit, position, KV row
+    or hidden row then shows up in the tokens): verify row (p, t) -> oracle(p + 1) iff t == oracle(p); MTP row (p, t,
+    hidden) -> oracle(p + 2) iff t == oracle(p + 1) and the hidden row is the one at p (verify `h` = positions, MTP `mh`
+    = positions + 1), but a wrong draft whenever (p + 2) % miss == 3 (the exact arm then rejects some drafts)."""
+    eng, _ = _two_group_engine({0: [0, 0, 0], 1: [0, 0, 0]})
+    eng.ecfg.__dict__.update(prefill_buckets=(512,), context_buckets=(16384,))
+    prompts = [DP.copy_prompt(period, reps, seed + b, lo=100, hi=200) for b in range(n_req)]
+
+    def orc(b, p):
+        return prompts[b][p % period]
+
+    def garbage(p, t):
+        return 900 + (7 * p + t) % 50
+
+    last = {}
+
+    def new_request(group=0, rid=None, prefix=None):
+        return eng.state.allocs[group].new_request()
+
+    def release(r):
+        eng._live.remove(r)
+        eng.state.allocs[r.group].release(r)
+
+    def prefill_step(items, follow=None, T=None, C=None, **kw):
+        for g, (r, chunk) in enumerate(items):
+            b = sum(1 for x in eng._live if x.group == g)
+            eng._live.append(r)
+            al = eng.state.allocs[g]
+            al.ensure_blocks(r, r.seq_len + len(chunk))
+            al.advance(r, list(chunk))
+            p = r.seq_len
+            r._b = b
+            r.next_tok = orc(b, p)
+            r.drafts = [orc(b, p + i) + (1 if (p + i) % miss == 3 else 0) for i in (1, 2)]
+        return None, None
+
+    def run_regions(key, inputs, keep=False, hold=()):
+        last[key[0]] = inputs
+        pos = inputs["positions"]
+        if key[0] == "decode":
+            return {"h": pos.clone()}
+        return {"mh": pos.clone() + 1}
+
+    def finish(env, name, **k):
+        rows = k["rows"]
+        own = torch.zeros(rows, dtype=torch.int32)
+        if name == "next_ids":
+            inp = last["decode"]
+            L = rows // k["B"]
+            for i in range(rows):
+                b, p, t = i // L, int(inp["positions"][i]), int(inp["ids"][i])
+                if b < n_req:
+                    own[i] = orc(b, p + 1) if t == orc(b, p) else garbage(p, t)
+        else:
+            inp = last["mtp_decode"]
+            R = rows // k["B"]  # rows per request: L (pass 1) or 1 (pass 2)
+            h = inp["mtp.hsrc"].index_select(0, inp["mtp.hrows"])
+            for i in range(rows):
+                b, p, t = i // R, int(inp["positions"][i]), int(inp["mtp.ids"][i])
+                if b < n_req:
+                    ok = t == orc(b, p + 1) and int(h[i]) == p
+                    own[i] = (orc(b, p + 2) + (1 if (p + 2) % miss == 3 else 0)) if ok else garbage(p, t)
+        return own.repeat(2)  # both groups run identical requests
+
+    def mtp_inputs(rows, R, C, hsrc):
+        n = len(rows)
+        pos = [p for _, p, _, _ in rows] + [0] * (R - n)
+        return {"mtp.ids": torch.tensor([t for _, _, t, _ in rows] + [0] * (R - n)),
+                "positions": torch.tensor(pos), "mtp.hrows": torch.tensor([h for *_, h in rows] + [0] * (R - n)),
+                "mtp.hsrc": hsrc}
+
+    eng._live = []
+    eng.new_request, eng.release, eng.prefill_step = new_request, release, prefill_step
+    eng.run_regions, eng._finish, eng._mtp_decode_inputs = run_regions, finish, mtp_inputs
+    def decode_inputs(rows, B, L, C, samp=None):
+        pad = [0] * ((B - len(rows)) * L)
+        return {"ids": torch.tensor([t for _, ts in rows for t in ts] + pad),
+                "positions": torch.tensor([r.seq_len + j for r, ts in rows for j in range(len(ts))] + pad)}
+
+    eng._decode_inputs = decode_inputs
+    eng._moe_live = lambda live, n, phase: None
+    return eng
+
+
+@pytest.mark.parametrize("n_req", [1, 2])
+def test_mtp_self_test_passes_on_the_engine_protocol(n_req):
+    eng = _oracle_engine(n_req)
+    rep = DP.mtp_self_test(eng, n_tokens=20, n_req=n_req, period=13, reps=3, seed=5, log=lambda m: None)
+    assert rep["passed"] and rep["problems"] == []
+    assert set(rep["arms"]) == set(DP.MTP_TEST_ARMS)
+    assert rep["arms"]["zero"]["steps"] >= 20 > rep["arms"]["exact"]["steps"]  # zero: one token per step
+    assert 1.5 < rep["exact_al"] < 3.0  # the oracle's MTP misses every 7th position: some drafts rejected
+    assert rep["arms"]["zero"]["d1_rate"] >= rep["arms"]["exact"]["d1_rate"] - 0.25
+    assert eng._live == []  # every arm's requests released
+
+
+def test_mtp_self_test_catches_a_wrong_forced_commit():
+    """A decode step that commits one draft more than it was told (a forced-acceptance bug) commits the oracle's
+    wrong drafts: the zero arm's tokens leave the exact arm's and the self-test raises."""
+    eng = _oracle_engine(1)
+    real = eng.decode_step
+
+    def buggy(batches, B=None, accept=None, **kw):
+        if accept is not None:
+            accept = [[a + 1 for a in ag] for ag in accept]
+        return real(batches, B=B, accept=accept, **kw)
+
+    with pytest.raises(RuntimeError, match="MTP protocol self-test failed") as ei:
+        DP.mtp_self_test(eng, n_tokens=20, n_req=1, period=13, reps=3, seed=5, step=buggy, log=lambda m: None)
+    rep = ei.value.self_test_report
+    assert not rep["passed"] and any(p.startswith("zero:") for p in rep["problems"])
+
+
+def test_mtp_pass1_tokens_unchanged_under_exact_acceptance():
+    """efbbdd8 pairs MTP pass 1's row at old + jj with the committed token c[jj] (y_jj before it). Under exact
+    acceptance c = y[:a + 1], so every row's token is still the verify's y_jj: the MTP inputs (hence drafts and the
+    next verify's rows) are bitwise those of the old rule; only forced acceptance differs."""
+    eng = _oracle_engine(2)
+    real_fin, real_mi = eng._finish, eng._mtp_decode_inputs
+    ys, rows_seen = [], []
+
+    def fin(env, name, **k):
+        out = real_fin(env, name, **k)
+        if name == "next_ids":
+            ys.append(out[:k["rows"]].tolist())  # the own group's verify ids
+        return out
+
+    def mi(rows, R, C, hsrc):
+        if R == 8 * 3:  # MTP pass 1 (B x L rows; pass 2 has one row per request)
+            rows_seen.append((len(ys), list(rows)))
+        return real_mi(rows, R, C, hsrc)
+
+    eng._finish, eng._mtp_decode_inputs = fin, mi
+    rep = DP.mtp_self_test(eng, n_tokens=20, n_req=2, period=13, reps=3, seed=5, log=lambda m: None)
+    exact_steps = rep["arms"]["exact"]["steps"]
+    checked = 0
+    for n_ys, rows in rows_seen[:exact_steps]:  # the exact arm (accept=None) runs first: its pass-1 calls
+        y = ys[n_ys - 1]
+        for _, _, tok, h in rows:
+            assert tok == y[h], (n_ys, h, tok, y[h])
+            checked += 1
+    assert checked == exact_steps * 2 * 3 and rep["exact_al"] > 1.5  # drafts were accepted (c had length > 1)
+
+
+def test_copy_prompt_word_pool():
+    p = DP.copy_prompt(61, 7, 56, head=20, pool=DP.COPY_WORDS)
+    per = p[:61]
+    assert len(p) == 61 * 7 + 20 and len(set(per)) == 61 and set(p) <= set(DP.COPY_WORDS)
+    assert p == per * 7 + per[:20] and DP.copy_prompt(61, 7, 57, head=20, pool=DP.COPY_WORDS)[:61] != per
+
+
+@pytest.mark.parametrize("tie", [True, False])
+def test_mtp_self_test_grades_differences_by_oracle_margin(tie):
+    """A flipped token in group 1's exact trajectory (its first emitted token, trajectory index 1) differs from group
+    0's and from every other arm of group 1: below the clear margin these are near-ties (reported apart, the test
+    passes), at or above it protocol failures."""
+    eng = _oracle_engine(1)
+    real = eng.decode_step
+    calls = []
+
+    def flip(batches, B=None, accept=None, **kw):
+        out = real(batches, B=B, accept=accept, **kw)
+        calls.append(1)
+        if len(calls) == 1:  # the exact arm's first step: group 1's first emitted token
+            out[1][0] = [out[1][0][0] + 1000] + out[1][0][1:]
+        return out
+
+    seen = {}
+
+    def margins(eng_, prompts, trajs, T, C):
+        seen.update(T=T, n=len(trajs[0][0]), plen=len(prompts[0]))
+        m = 0.5 if tie else 2.0
+        return [[[(m if j == 1 else 9.0, t) for j, t in enumerate(tr)] for tr in tg] for tg in trajs]
+
+    kw = dict(n_tokens=20, n_req=1, period=13, reps=3, seed=5, step=flip, log=lambda m: None, margins=margins)
+    if tie:
+        rep = DP.mtp_self_test(eng, **kw)
+        assert rep["passed"] and rep["margin_graded"] and rep["n_near_ties"] == 4
+        assert {t["what"].split(":")[0] for t in rep["near_ties"]} == set(DP.MTP_TEST_ARMS)
+        assert all(t["token"] == 1 and t["margin"] == 0.5 for t in rep["near_ties"])
+        assert rep["oracle"]["low_margin_positions"] == "2/42" and rep["oracle"]["strong_misses"] == 0
+    else:
+        with pytest.raises(RuntimeError, match="oracle margin 2.00") as ei:
+            DP.mtp_self_test(eng, **kw)
+        rep = ei.value.self_test_report
+        assert len(rep["problems"]) == 4 and rep["n_near_ties"] == 0
+    assert seen == dict(T=512, n=21, plen=13 * 3 + 13)
+    assert eng._live == []
+
+
+def test_mtp_self_test_without_an_oracle_fails_every_difference():
+    eng = _oracle_engine(1)
+    real = eng.decode_step
+
+    def flip(batches, B=None, accept=None, **kw):
+        out = real(batches, B=B, accept=accept, **kw)
+        if accept is None:
+            out[1][0] = [out[1][0][0] + 1000] + out[1][0][1:]
+        return out
+
+    with pytest.raises(RuntimeError, match="group 1 request 0 vs group 0 first differs at token 1"):
+        DP.mtp_self_test(eng, n_tokens=20, n_req=1, period=13, reps=3, seed=5, step=flip, log=lambda m: None)
+
+
+def test_oracle_margins_rows_and_top2():
+    """oracle_margins on a stub engine (one group, tp 1): the teacher-forced chunk is prompt + trajectory[:-1], and
+    position j's margin and top-1 come from chunk row len(prompt) - 1 + j (the stub's logits there: 3.0 at the
+    row's token + 1, 1.0 at token + 2)."""
+    V = 64
+    rel = []
+
+    def prefill_step(items, T=None, C=None, hold=()):
+        (r, chunk), = items
+        assert hold == ("h",) and len(chunk) <= T
+        t = torch.zeros(T, V)
+        for i, x in enumerate(chunk):
+            t[i, (x + 1) % V], t[i, (x + 2) % V] = 3.0, 1.0
+        eng.last_env = {"h": t}
+
+    def dbg(t, wf, wh, idx, eps, hc):
+        assert idx.numel() == DP.ORACLE_ROWS
+        return t.index_select(0, idx)
+
+    eng = SimpleNamespace(n_groups=1, ecfg=SimpleNamespace(tp=1), hidden="h", dev="cpu", _dbg=dbg, last_env=None,
+                          static_env={"w.final_hc": None, "w.head": None},
+                          cfg=SimpleNamespace(rms_norm_eps=1e-6, hc_count=4), prefill_step=prefill_step,
+                          new_request=lambda group=0: SimpleNamespace(group=group), release=rel.append)
+    prompts = [[5, 6, 7], [9, 10]]
+    trajs = [[[20, 21, 22, 23], [30, 31, 32, 33]]]
+    M = DP.oracle_margins(eng, prompts, trajs, 16, 64)
+    assert [[t for _, t in row] for row in M[0]] == [[8, 21, 22, 23], [11, 31, 32, 33]]
+    assert all(m == 2.0 for row in M[0] for m, _ in row)
+    assert len(rel) == 2 and eng.last_env is None
