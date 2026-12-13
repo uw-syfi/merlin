@@ -59,8 +59,6 @@
 <rect x="569.0" y="229.9" width="11" height="11" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="1.8"><title>H200 C4: 97.7 tok/s/user (P90), 8.41M tok/$</title></rect>
 <rect x="351.5" y="124.2" width="11" height="11" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="1.8"><title>H200 C8: 54.5 tok/s/user (P90), 13.38M tok/$</title></rect>
 <rect x="156.4" y="103.2" width="11" height="11" rx="2" fill="#0d9488" stroke="#ffffff" stroke-width="1.8"><title>H200 C16: 15.9 tok/s/user (P90), 14.37M tok/$</title></rect>
-<rect x="91.7" y="304.9" width="11" height="11" rx="2" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>H200 C32: 3.0 tok/s/user (P90), 4.87M tok/$</title></rect>
-<rect x="92.8" y="333.8" width="11" height="11" rx="2" fill="#ffffff" stroke="#0d9488" stroke-width="2"><title>H200 C64: 3.2 tok/s/user (P90), 3.51M tok/$</title></rect>
 <polygon points="650.5,362.9 657.5,369.9 650.5,376.9 643.5,369.9" fill="#4f46e5" stroke="#ffffff" stroke-width="1.8"><title>H100 C1: 112.7 tok/s/user (P90), 2.08M tok/$</title></polygon>
 <polygon points="521.7,321.1 528.7,328.1 521.7,335.1 514.7,328.1" fill="#4f46e5" stroke="#ffffff" stroke-width="1.8"><title>H100 C4: 87.2 tok/s/user (P90), 4.04M tok/$</title></polygon>
 <polygon points="368.0,263.8 375.0,270.8 368.0,277.8 361.0,270.8" fill="#4f46e5" stroke="#ffffff" stroke-width="1.8"><title>H100 C8: 56.7 tok/s/user (P90), 6.74M tok/$</title></polygon>
@@ -71,8 +69,6 @@
 <text x="583.5" y="227.4" text-anchor="start" class="lbl">C4</text>
 <text x="357.0" y="116.7" text-anchor="middle" class="lbl">C8</text>
 <text x="161.9" y="95.7" text-anchor="middle" class="lbl">C16 (14.4M)</text>
-<text x="108.2" y="314.4" text-anchor="start" class="lbl-dim">C32</text>
-<text x="109.3" y="343.3" text-anchor="start" class="lbl-dim">C64</text>
 <text x="661.5" y="373.9" text-anchor="start" class="lbl">C1</text>
 <text x="530.7" y="320.1" text-anchor="start" class="lbl">C4</text>
 <text x="377.0" y="262.8" text-anchor="start" class="lbl">C8</text>
@@ -89,6 +85,6 @@
 <line x1="676" y1="152" x2="702" y2="152" stroke="#ea580c" stroke-width="2.4"/>
 <circle cx="689" cy="152" r="5" fill="#ea580c"/>
 <text x="710" y="156" class="legend-txt">Trn2</text>
-<text x="32" y="490" class="note">GPU data: SemiAnalysis InferenceX, Amazon Ergo agentic traces (2026-12-11, 2026-12-12); hollow = H200 C32/C64, off the Pareto frontier.</text>
+<text x="32" y="490" class="note">GPU data: SemiAnalysis InferenceX, Amazon Ergo agentic traces (2026-12-11, 2026-12-12); Pareto-frontier points shown.</text>
 <text x="32" y="506" class="note">tok/$ = total tok/s per chip × 3600 / TCO: InferenceX hyperscaler $1.17 (H100) / $1.22 (H200) per GPU-hr; Trn2 $0.58 per chip-hr.</text>
 </svg>
