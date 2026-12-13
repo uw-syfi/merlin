@@ -4,7 +4,8 @@ Device pools (per rank, per layer):
   GDN   conv [S, C_rank, 3] bf16 or fp32 (gdn_conv_dtype), ssm [S, HV_rank, 128, 128] fp32 (ops/gdn.py)
   PLE   conv [S, 9, HC*H] bf16 token-major (ops/ple.py ple_short_conv)
   QSA   k/v [NB, 32, Hkv_rank, 256], raw-key ring [NB, R, 128], comp [NB, 8, 128] (ops/qsa.py new_cache)
-Slot 0 is the scratch slot (padded decode rows read/write it); block 0 is the NULL block.
+Slot 0 is the scratch slot (padded decode rows read/write it); block 0 is the NULL block; with EngineConfig.kv_sink
+(sharded cache) local block 1 is the SINK: every discarded write goes there and it is never allocated.
 Every slot index is shared by all GDN layers and the PLE layer of one request.
 Host bookkeeping: `Request` (seq_len, slot, blocks, n-gram context, token history).
 
@@ -62,7 +63,9 @@ class Alloc:
         self.free_slots = list(range(1, ecfg.num_slots))
         self.bank = ecfg.snapshot_bank
         self.free_bank = list(range(ecfg.num_slots, ecfg.num_slots + self.bank))  # bank entry handles
-        self._free = [deque(range(1, ecfg.num_blocks)) for _ in range(self.shards)]  # local ids per shard
+        # local ids per shard: block 0 = NULL, and with kv_sink block 1 = SINK (qsa_sharded.SINK_BLOCK), never allocated
+        self.first_block = 2 if getattr(ecfg, "kv_sink", False) else 1
+        self._free = [deque(range(self.first_block, ecfg.num_blocks)) for _ in range(self.shards)]
         self.refs: dict[int, int] = {}  # global block id -> refcount (allocated blocks only)
         self.requests: dict[int, Request] = {}
         self._next = 0

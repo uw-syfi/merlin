@@ -129,10 +129,12 @@ def _rank_entry(target, rank, cores, port, args):
             pass
 
 
-def spawn_watched(target, cores: list[int], args, hb_dir: Path, stall_s: float, label: str) -> int:
+def spawn_watched(target, cores: list[int], args, hb_dir: Path, stall_s: float, label: str,
+                  deadline_s: float | None = None) -> int:
     """Run target(rank, world, args) on one process per core. Kill the group when no rank has beaten for stall_s
-    seconds (print every rank's last beat: where it stalled) or when a rank dies. Returns 0, the failing exit code,
-    or 124 on a stall."""
+    seconds (print every rank's last beat: where it stalled), when a rank dies, or deadline_s after the spawn (so the
+    caller can still summarize inside its job's timeout). Returns 0, the failing exit code, 124 on a stall or 125 at
+    the deadline."""
     hb_dir.mkdir(parents=True, exist_ok=True)
     port = free_port()
     os.environ["NEURON_RT_ROOT_COMM_ID"] = f"127.0.0.1:{free_port()}"
@@ -152,6 +154,12 @@ def spawn_watched(target, cores: list[int], args, hb_dir: Path, stall_s: float, 
                 print(f"[watchdog {label}] rank exited with {rc}; stopping the group", flush=True)
                 break
             beats = [f for f in hb_dir.iterdir() if f.is_file()]
+            if deadline_s is not None and time.time() - t0 > deadline_s:
+                rc = 125
+                print(f"[watchdog {label}] DEADLINE: {deadline_s:.0f} s after the spawn. Last beat per rank:", flush=True)
+                for f in sorted(beats):
+                    print(f"  {f.name}: {f.read_text().strip()}", flush=True)
+                break
             newest = max(f.stat().st_mtime for f in beats)
             if time.time() - newest > stall_s:
                 rc = 124

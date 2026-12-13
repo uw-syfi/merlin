@@ -216,8 +216,8 @@ def test_emulated_kernel_matches_fp32_reference(emulated, case, rows):
     assert _rel(got, want) < 1e-2, _rel(got, want)
 
 
-@pytest.mark.parametrize("T,path", [(16, "active"), (64, "active"), (128, "gathered"), (256, "gathered"),
-                                    (200, "grouped")])
+@pytest.mark.parametrize("T,path", [(16, "active"), (64, "active"), (100, "gathered"), (128, "gathered"),
+                                    (192, "gathered"), (200, "gathered"), (256, "gathered")])
 def test_fp8_gathered_dispatch(emulated, monkeypatch, T, path):
     EL, H, I, es = 8, 512, 256, 8
     w = _fp8_experts(EL, H, I, seed=4)
@@ -237,6 +237,41 @@ def test_fp8_gathered_dispatch(emulated, monkeypatch, T, path):
     M.IMPLS["routed_experts"]["fp8_grouped"](x, tw, tid, w, None, es)
     assert calls == ["routed_active_fp8" if T <= 64 else "routed_fp8_grouped"]
     assert _rel(got, _reference_fp32(x, tw, tid, w, es)) < 2e-2
+
+
+@pytest.mark.parametrize("T", [100, 192, 200])
+def test_fp8_gathered_pads_to_128_instead_of_grouped(emulated, T):
+    """A T that is not a multiple of 128 (192: 64 decode slots with MTP k = 2) runs the gathered kernel on T padded
+    with routing-free rows, bitwise the kernel on the explicitly padded input cut back to T; only a host without the
+    kernel falls back to the grouped dequant."""
+    EL, H, I, es = 8, 512, 256, 0  # es = 0: the pad rows' id -1 must still be non-local
+    w = _fp8_experts(EL, H, I, seed=7)
+    x = torch.randn(T, H, generator=torch.Generator().manual_seed(T)).bfloat16()
+    tw, tid = _routing("skewed", T, EL, es, seed=T)
+    got = M.IMPLS["routed_experts"]["fp8"](x, tw, tid, w, None, es)
+    assert got.shape == x.shape and got.dtype == x.dtype
+    n = -T % 128
+    xp = torch.cat([x, torch.randn(n, H, generator=torch.Generator().manual_seed(1)).bfloat16()])  # pad x unused
+    twp = torch.cat([tw, torch.zeros(n, tw.shape[1], dtype=tw.dtype)])
+    tidp = torch.cat([tid, torch.full((n, tid.shape[1]), -1, dtype=tid.dtype)])
+    assert torch.equal(got, M.routed_gathered_fp8(xp, twp, tidp, w, es)[:T])
+    assert _rel(got, _reference_fp32(x, tw, tid, w, es)) < 2e-2
+    px, ptw, ptid = M.pad_rows(x, tw, tid)
+    assert px.shape[0] == T + n and bool((px[T:] == 0).all()) and bool((ptw[T:] == 0).all())
+    assert bool((ptid[T:] == -1).all()) and torch.equal(px[:T], x) and torch.equal(ptid[:T], tid)
+
+
+def test_fp8_gathered_without_kernel_falls_back_to_grouped(emulated, monkeypatch):
+    EL, H, I, es, T = 8, 512, 256, 8, 192
+    w = _fp8_experts(EL, H, I, seed=8)
+    x = torch.randn(T, H, generator=torch.Generator().manual_seed(T)).bfloat16()
+    tw, tid = _routing("uniform", T, EL, es, seed=T)
+    monkeypatch.setattr(M, "_GATHERED_FP8", None)
+    calls = []
+    real = M.routed_fp8_grouped
+    monkeypatch.setattr(M, "routed_fp8_grouped", lambda *a, **k: calls.append(1) or real(*a, **k))
+    got = M.IMPLS["routed_experts"]["fp8_gathered"](x, tw, tid, w, None, es)
+    assert calls == [1] and _rel(got, _reference_fp32(x, tw, tid, w, es)) < 2e-2
 
 
 def test_moe_block_fp8_gathered(emulated):

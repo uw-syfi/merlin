@@ -151,10 +151,10 @@ def test_grouped_prefill_matches_whole_layer_dequant(emulated):
 
 
 @pytest.mark.parametrize("T,kernel_calls,grouped_calls,gathered_calls", [
-    (16, 1, 0, 0), (64, 1, 0, 0), (65, 0, 1, 0), (128, 0, 0, 1), (256, 0, 0, 1), (300, 0, 1, 0)])
+    (16, 1, 0, 0), (64, 1, 0, 0), (65, 0, 0, 1), (128, 0, 0, 1), (256, 0, 0, 1), (300, 0, 0, 1)])
 def test_routed_fp8_dispatch(emulated, monkeypatch, T, kernel_calls, grouped_calls, gathered_calls):
-    """T <= 64: one active-kernel call; T % 128 == 0: the gathered prefill kernel; any other T: grouped dequant
-    (FP8_PREFILL_GROUPS groups)."""
+    """T <= 64: one active-kernel call; any larger T: the gathered prefill kernel (T padded to a multiple of 128);
+    the grouped dequant only without the kernel (test_moe_prefill_fp8)."""
     EL, H, I, es = 16, 256, 256, 16
     w = _fp8_experts(EL, H, I, seed=4)
     g = torch.Generator().manual_seed(T)
