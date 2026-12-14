@@ -29,6 +29,7 @@ def _shell(own=1):
     e = Engine.__new__(Engine)
     e.ecfg, e.cfg, e.window, e.n_groups, e.own, e.kv_shards, e.kv_shard = ecfg, cfg, 512, 4, own, 2, 1
     e.world, e.lay, e.dev, e.ple_host, e._hold, e.forwards = 16, prog.layout_of(ecfg), "cpu", None, [], []
+    e.ple_next, e.ple_prefetch_on = None, False  # Engine.__init__ sets them (plan 57 Job E PLE prefetch)
     e.state = SimpleNamespace(allocs=[Alloc(ecfg, cfg, g) for g in range(4)])
     seen = {}
 
