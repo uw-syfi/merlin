@@ -50,6 +50,15 @@ def pd_fake_rank_main(rank: int, world: int, spec: RankSpec) -> None:
     hang = opts.get("hang")
     if hang and hang.get("pool") == spec.pool and hang.get("rank") == rank:
         _hang_after(eng, "prefill_windows" if spec.role == "prefill" else "decode_step", int(hang["after"]), log)
+    if opts.get("pool_check_fail") and spec.role == "decode" and rank == 1:  # as qsa_sharded.decode_pool_check raises
+
+        def bad_pool_check(log=print):
+            raise RuntimeError("qsa decode pool check failed (rows 24, C 262144): the attention kernel reads wrong "
+                               "keys / values in 1 of 13 QSA layers' pools: qsa_cache.L7: 1 bad 64-block chunks, "
+                               "blocks [24001]")
+
+        eng.decode_pool_check = bad_pool_check
+
     def mtp_selftest(eng, log=None):
         rep = dict(fake=True, groups=eng.n_groups)
         if opts.get("mtp_selftest_fail"):  # a protocol failure as decode_pd.mtp_self_test raises it

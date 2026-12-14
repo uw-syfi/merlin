@@ -12,6 +12,10 @@ boundaries go:
            combine + MoE block): the measured in-graph gather penalty (ops/qsa.md, QSAMixer2).
   "block"  cut only at the QSA front | back boundary: [embed .. L3 front], [L3 back .. L7 front], ...,
            [L47 back .. final head] (13 regions per full-model step).
+  "block_front"  "block" plus a cut before every QSA front: [embed .. L3 attn mix], [L3 front], [L3 back .. L7
+           attn mix], ... (25 regions per full-model step). The engine runs a verify step whose MoE rows are padded
+           (PD_DECODE_8C's B10) at it: neuronx-cc fails NCC_INLA001 on a block region holding a QSA decode front and
+           four fused-MoE launches at T = 256 (Engine.granularity_of).
 
 Phases (`build_stages`): "prefill" = one request chunk of T tokens (per attention-DP group); "decode" = B requests
 x L tokens (L = 1, or k+1 for an MTP verify step; rows are request-major b*L + j); "mtp_prefill" / "mtp_decode" =
@@ -52,6 +56,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as ple_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
@@ -146,6 +151,7 @@ class Layout:
     world: int
     tp: int
     split: bool  # attention-DP with per-group tokens
+    pad: bool = False  # split DP: a group's n rows with n % tp != 0 are padded to a multiple of tp and sliced
 
     @property
     def dp(self) -> int:
@@ -154,9 +160,20 @@ class Layout:
     def sliced(self, n: int) -> bool:
         return n % self.tp == 0
 
+    def padded(self, n: int) -> bool:
+        """A world gather of n rows per group pads them to `slice_rows(n)` and slices them over the TP group
+        (EngineConfig.moe_pad_rows: PD_DECODE_8C's B10, 30 verify rows -> 32 per group, T = 256), instead of
+        gathering every rank's copy ("dup": tp x the bytes, T = world n)."""
+        return self.split and self.pad and n % self.tp != 0
+
+    def slice_rows(self, n: int) -> int:
+        """Rows per group of the world-gathered layout of n rows: n, or n padded to a multiple of tp."""
+        return -(-n // self.tp) * self.tp if self.padded(n) else n
+
 
 def layout_of(ecfg) -> Layout:
-    return Layout(ecfg.world, ecfg.tp, ecfg.dp_mode == "split" and ecfg.world > ecfg.tp)
+    return Layout(ecfg.world, ecfg.tp, ecfg.dp_mode == "split" and ecfg.world > ecfg.tp,
+                  bool(getattr(ecfg, "moe_pad_rows", False)))
 
 
 def seq_parallel(ecfg, phase: str) -> bool:
@@ -174,8 +191,13 @@ def seq_parallel(ecfg, phase: str) -> bool:
 
 
 def world_gather_rows(x, lay: Layout, tp_rank):
-    """Tokens of every TP group for a world-sharded op (split DP). x [N, ...] replicated within the TP group."""
+    """Tokens of every TP group for a world-sharded op (split DP). x [N, ...] replicated within the TP group.
+    Padded (`Layout.padded`): x gets slice_rows(N) - N zero rows (step input moe_live 0.0: the fused decode MoE's fill
+    replaces them by a live row), then is sliced -> [dp * slice_rows(N)] group-major."""
     N = x.shape[0]
+    if lay.padded(N):
+        x = torch.cat([x, x.new_zeros(lay.slice_rows(N) - N, *x.shape[1:])], 0)
+        N = x.shape[0]
     if lay.sliced(N):
         part = x.reshape(lay.tp, N // lay.tp, *x.shape[1:]).index_select(0, tp_rank)[0]
         return _all_gather(part, "world")  # [dp*N] group-major
@@ -192,13 +214,13 @@ def moe_live_rows(lay: Layout, live: list, T: int, unique: bool = False) -> torc
     the padded rows' values, which are computed from memory nobody owns (stale KV past seq_end, the NULL block that
     every non-owner shard writes, scratch slot 0) and change run to run (plan 49). Rows follow
     `world_gather_rows`: split DP, group-major T rows per group when sliced (T % tp == 0) or `unique` (the rows of a
-    deduplicated decode world block, `dedup_rows`), else tp copies of each group's T rows; without split DP the
-    group's own T rows (live[0])."""
+    deduplicated decode world block, `dedup_rows`), group-major slice_rows(T) rows per group when padded, else tp
+    copies of each group's T rows; without split DP the group's own T rows (live[0])."""
     n = [T if v is True else int(v) for v in live]  # False -> 0
-    rows = [(torch.arange(T) < k).to(torch.float32) for k in n]
+    rows = [(torch.arange(lay.slice_rows(T)) < k).to(torch.float32) for k in n]  # padded: the pad rows are 0.0
     if not lay.split:
         return rows[0]
-    if lay.sliced(T) or unique:
+    if lay.sliced(T) or lay.padded(T) or unique:
         return torch.cat(rows)
     return torch.cat([r.repeat(lay.tp) for r in rows])
 
@@ -226,7 +248,7 @@ DEDUP_ROWS = (4,)
 def dedup_rows(lay: Layout, n: int) -> bool:
     """A world block over n rows per group runs on each group's unique rows (static on shapes): split DP, n in
     DEDUP_ROWS and not sliced, so `world_gather_rows` returned every rank's copy, [world * n] in world rank order."""
-    return lay.split and n in DEDUP_ROWS and not lay.sliced(n)
+    return lay.split and n in DEDUP_ROWS and not lay.sliced(n) and not lay.padded(n)
 
 
 def unique_rows(rows, n: int, lay: Layout):
@@ -245,6 +267,8 @@ def expand_rows(y, n: int, lay: Layout):
 def world_scatter_rows(y, n: int, lay: Layout):
     """Partial sums over the world of world_gather_rows' rows -> this group's n rows (full sum)."""
     r = _reduce_scatter(y, "world")
+    if lay.padded(n):
+        return _all_gather(r, "tp")[:n]
     if lay.sliced(n):
         return _all_gather(r, "tp")
     return r
@@ -297,7 +321,7 @@ def _gemma_norm(x, w, eps):
 
 
 class _Builder:
-    def __init__(self, ecfg, cfg, phase: str, L: int = 1):
+    def __init__(self, ecfg, cfg, phase: str, L: int = 1, split_back: bool = False):
         self.ecfg, self.cfg, self.phase, self.L = ecfg, cfg, phase, L
         self.lay = layout_of(ecfg)
         self.imp = ecfg.impls
@@ -341,6 +365,14 @@ class _Builder:
                             and qsa_sh.front_split_ok(self.imp["qsa_select"], self.imp["qsa_scores"]))
         # qsa_front "kv_once": the window fronts defer their k / v writes to ONE write for the chunk (qsa_sh.write_kv)
         self.kv_once = bool(self.win and self.sharded and self.imp.get("qsa_front", "window") == "kv_once")
+        # plan 60's split back (the stage list of a context bucket the union back serves in two key halves,
+        # qsa_sh.union_pd_split; the engine's key ("prefill", 1, "h2")): per window a region per key half
+        # (back_split_stages)
+        self.split_back = bool(split_back)
+        if self.split_back:
+            assert (self.win and self.sharded and self.imp.get("qsa_prefill_attn") == "union_pd"
+                    and ecfg.granularity_for(phase) != "step"), \
+                "split back: sharded window prefill, impl qsa_prefill_attn union_pd, a granularity that cuts regions"
 
     # ---- sequence-parallel helpers (identity / all-reduce when SP is off for this shape)
     def sp(self, env) -> bool:
@@ -369,13 +401,16 @@ class _Builder:
 
     # ---- MoE-style world collectives (replicate: all-reduce; split: gather / scatter)
     def world_block(self, name, x_name, out_name, compute, kind, reads, layer, part, seg=0, x_slice=False,
-                    dedup=False, stages=None):
+                    dedup=False, stages=None, tail=False):
         """compute(env, rows) -> partial [M, H]; result (summed over the world) -> env[out_name] [N, H]. stages
         (split DP / sequence parallel only, no dedup): [(suffix, kind, fn(env), reads, writes)] in place of compute,
         reading env[f"{name}.rows"] and ending with env[f"{name}.part"] (one region each at "op" granularity).
         x_slice: x is already this rank's token slice (sequence parallel) -> plain world all-gather / reduce-scatter
         and the result stays a slice. dedup: when the gather duplicated the rows (N in DEDUP_ROWS, see
-        `dedup_rows`), compute runs on each group's unique rows and its partial is expanded back."""
+        `dedup_rows`), compute runs on each group's unique rows and its partial is expanded back. tail (x_slice with
+        sequence parallelism only): the partial is in the chunk-tail layout (`moe_esplit.out_layout`: each rank's
+        rows, then tail rows, world chunks of equal size), reduce-scattered whole; the rank keeps its chunk's first
+        rows."""
         lay = self.lay
         if not lay.split and not (x_slice and self.rsag):
             self.add(f"{name}", kind, lambda env: env.__setitem__(f"{name}.part", compute(env, env[x_name])),
@@ -405,7 +440,10 @@ class _Builder:
 
         def scatter(env):
             if x_slice and self.sp(env):
-                env[out_name] = _reduce_scatter(env[f"{name}.part"], "world")
+                y = _reduce_scatter(env[f"{name}.part"], "world")
+                env[out_name] = y[:env[x_name].shape[0]] if tail else y
+            elif tail:
+                raise AssertionError(f"{name}: the chunk-tail scatter needs the sequence-parallel world gather")
             elif lay.split:
                 env[out_name] = world_scatter_rows(env[f"{name}.part"], env[x_name].shape[0], lay)
             else:
@@ -482,12 +520,82 @@ class _Builder:
         self.add(f"{L}.qsa_cat", "qsa_cat", cat, [n for v in parts.values() for n in v]
                  + ([f"{L}.kvdone"] if self.kv_once else []), [f"{L}.{k}" for k in parts], i, "attn", 0)
 
+    def back_split_stages(self, L, i, qa) -> int:
+        """Plan 60's split back of the sharded window prefill (`split_back`): per window w two stages, each a region
+        at every granularity (kind *_back: a block cut; a seg of its own: the layer / mixer cuts; "op": every stage),
+        `qsa_sh.prefill_back_h0` (the KV head's q and key half 0's union kernels -> {L}.q12 / o0 / m0 / l0.w{w}) then
+        `qsa_sh.prefill_back_h1` (key half 1's kernels, the exact join, the cross-shard merge and o_proj ->
+        {L}.ay.w{w}); the last window's also concatenates the windows' outputs into {L}.ay_part, `prefill_back`'s
+        per-window output. One union kernel set per region: two sets at identical shapes in one region (one NEFF)
+        share storage (j231 / j235). Window w's stages read and write names suffixed .w{w}: their templates are per
+        window. Returns the last stage's seg (the layer's following stages join its region)."""
+        Tw, W = self.win, max(self.ecfg.prefill_buckets) // self.win
+        cache, bt = f"qsa_cache.{L}", "block_table"
+        ys = [f"{L}.ay.w{w}" for w in range(W)]
+        seg = 1
+        for w in range(W):
+            rs = slice(w * Tw, (w + 1) * Tw)
+            hn = [f"{L}.{k}.w{w}" for k in ("q12", "o0", "m0", "l0")]
+            last = w == W - 1
+
+            def h0(env, w=w, rs=rs, hn=hn):
+                assert env["positions"].shape[0] == W * Tw, (env["positions"].shape, W, Tw)
+                outs = qsa_sh.prefill_back_h0(env[f"{L}.q"][rs], env[f"{L}.groups"][:, rs], env[cache],
+                                              env["positions"][rs], env[bt][w], env["kv_shard"], ag=_ag_kv)
+                for n, t in zip(hn, outs):
+                    env[n] = t
+
+            def h1(env, w=w, rs=rs, hn=hn, last=last):
+                env[ys[w]] = qsa_sh.prefill_back_h1(
+                    *(env[n] for n in hn), env[f"{L}.gate"][rs], env[f"{L}.groups"][:, rs], env[cache],
+                    env["positions"][rs], env[bt][w], env["kv_shard"], env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv,
+                    rs=_rs_kv)
+                if last:
+                    env[f"{L}.ay_part"] = torch.cat([env[n] for n in ys], 0)
+
+            self.add(f"{L}.qsa_back_h0.w{w}", f"qsa_{qa}_back", h0,
+                     [f"{L}.q", f"{L}.groups", cache, "positions", bt, "kv_shard"], hn, i, "attn", seg)
+            self.add(f"{L}.qsa_back_h1.w{w}", f"qsa_{qa}_back", h1,
+                     hn + [f"{L}.gate", f"{L}.groups", cache, "positions", bt, "kv_shard", f"w.{L}.qsa"]
+                     + (ys[:-1] if last else []), [ys[w]] + ([f"{L}.ay_part"] if last else []), i, "attn", seg + 1)
+            seg += 2
+        return seg - 1
+
+    def esplit_pd_stages(self, L, n, w_name):
+        """moe_routed "fp8_esplit_pd" (ops/moe_esplit_pd.py), exchange (a): K1 on the rank's own rows -> the records'
+        world all-gather (weights x moe_live) -> K2's esplit tables -> es_dr on the gathered rows (the chunk-tail
+        partial [T + 256, H] BF16 that world_block(tail=True) reduce-scatters whole)."""
+        x_name, world = f"{L}.mx", self.ecfg.world
+        tn = [f"{n}.es_{k}" for k in moe_esplit_pd.TABLES]
+
+        def router(env):
+            assert self.sp(env), "fp8_esplit_pd: the world gather of sequence-parallel slices"
+            env[f"{n}.rec_own"] = moe_esplit_pd.route(env[x_name], env[w_name])
+
+        def rec_ag(env):
+            env[f"{n}.rec"] = moe_esplit_pd.live_records(_all_gather(env[f"{n}.rec_own"], "world"), env["moe_live"])
+
+        def mapping(env):
+            for k, t in zip(tn, moe_esplit_pd.tables(env[f"{n}.rec"], env[w_name], world)):
+                env[k] = t
+
+        def experts(env):
+            env[f"{n}.part"] = moe_esplit_pd.experts(env[f"{n}.rows"], env[w_name], [env[k] for k in tn])
+
+        return [("router", "moe_router", router, [x_name, w_name] + self.spr, [f"{n}.rec_own"]),
+                ("rec_ag", "all_gather", rec_ag, [f"{n}.rec_own", "moe_live"], [f"{n}.rec"]),
+                ("map", "moe_map", mapping, [f"{n}.rec", w_name], tn),
+                ("experts", "moe_experts", experts, [f"{n}.rows", w_name] + tn, [f"{n}.part"])]
+
     def moe_prefill(self, L, i, seg):
         """The prefill MoE over the world-gathered rows (all-gather dispatch): `moe_ops.moe_block` (router, routed,
         the shared expert's I_s / world slice on every row, fp32 sum, BF16) between the all-gather and the
         reduce-scatter; with an `own_rows` shared impl the routed BF16 output goes to the reduce-scatter as is and
         the whole shared expert runs on the rank's own rows after it ((r + s) in fp32, rounded once, as moe_a2a's
-        combine); at "op" granularity (moe_split) the block's pieces are stages of their own."""
+        combine); at "op" granularity (moe_split) the block's pieces are stages of their own. moe_routed
+        "fp8_esplit_pd" (`esplit_pd_stages`): the block's kernel stages in a segment of their own (at "layer"
+        granularity the block is a region: one layer's three NKI kernels, the self-tested form). Returns the segment
+        the layer's later stages take."""
         imp, n = self.imp, f"{L}.moe"
         own, w_name = self.moe_own, f"w.{L}.moe"
         if own:
@@ -495,7 +603,15 @@ class _Builder:
         sh_fn = moe_ops.IMPLS["shared_expert"][imp["moe_shared"]]
         out_name = f"{L}.my_r" if own else f"{L}.my"
         stages = None
-        if self.moe_split:
+        # .get: a decode pool's prefill program (its warm-up and MTP self-test prefill) has moe_routed "fused_decode",
+        # not a routed_experts impl (the dense branch below takes it); j255's decode ranks raised KeyError here
+        esplit = getattr(moe_ops.IMPLS["routed_experts"].get(imp["moe_routed"]), "esplit_pd", False)
+        if esplit:  # plan 55's arm (ops/moe_esplit_pd.py): the block in a region of its own (one layer's kernels)
+            assert own and self.rsag, "moe_routed fp8_esplit_pd: the sequence-parallel world block, shared own_rows"
+            seg += 1
+            stages = self.esplit_pd_stages(L, n, w_name)
+            compute = None
+        elif self.moe_split:
             maps = [f"{n}.{k}" for k in ("tok", "tokf", "affl", "b2e", "brow", "n_iter")]
             # the weights-stationary impl ("fp8_ws_dq", ops/moe_wstat.py): its mapping (P-row items, the raw block
             # scales), its kernel (partials + touched flags) and its flagged combine; else plan 15's gathered kernel
@@ -574,7 +690,7 @@ class _Builder:
                 return moe_ops.moe_block(rows, env[w_name], imp["moe_router"], imp["moe_routed"], imp["moe_shared"],
                                          live=env["moe_live"])
         self.world_block(n, f"{L}.mx", out_name, compute, "moe_block", [w_name, "moe_live"], i, "mlp", seg,
-                         x_slice=self.rsag, dedup=False, stages=stages)
+                         x_slice=self.rsag, dedup=False, stages=stages, tail=esplit)
         if own:
             def shared_own(env):
                 w = env[w_name]
@@ -586,6 +702,7 @@ class _Builder:
             self.add(f"{n}.shared", "moe_shared", shared_own, [f"{L}.mx", w_name], [f"{n}.sh"], i, "mlp", seg)
             self.add(f"{n}.post", "moe_epilogue", post, [f"{L}.my_r", f"{n}.sh", f"{L}.mx"], [f"{L}.my"], i, "mlp",
                      seg)
+        return seg  # the layer's later stages (the deferred combine) follow the block's region
 
     # ---- embedding (vocab parallel over the TP group)
     def embed(self, ids_name, out_name, layer="embed", part="embed", expand=True):
@@ -645,6 +762,10 @@ class _Builder:
         else:
             emb_name = self._ple_device_gather(i, L)
 
+        pw = getattr(self.ecfg, "ple_window", False)  # the PLE window (decode_pd.ple_window_*)
+        if pw and not self.pre:
+            assert Lt == self.ecfg.mtp_k + 1, (Lt, self.ecfg.mtp_k)  # the window holds Ls + (k + 1) rows
+
         def ple_post(env, L=L, src=prev, emb_name=emb_name):
             w = env[f"w.{L}.ple"]
             pool = env[f"ple_conv.{L}"]
@@ -656,7 +777,12 @@ class _Builder:
             else:
                 sl = env["slots"]
                 s3 = streams.view(-1, Lt, C)
-            state = pool[sl]  # [B, Ls, C]
+            if pw and not self.pre:  # rows [acc, acc + Ls) of the home slot
+                state = decode_pd.ple_window_state(pool, env["ple_rows"], s3.shape[0])
+            elif pw:  # a prefill chunk: rows 0..Ls-1 (acc 0)
+                state = pool[sl][:, :cfg.ple_conv_state_len]
+            else:
+                state = pool[sl]  # [B, Ls, C]
             emb = env[emb_name].to(streams.dtype).view(*s3.shape[:2], -1)
             key, value = ple_ops.ple_project_torch(emb, w["key"], w["value"])
             gated, conv_in = ple_ops.ple_gate_torch(key, value, s3, w["norm_key"], w["norm_query"],
@@ -667,7 +793,11 @@ class _Builder:
                 # state at the last REAL token (padded tail excluded), as gdn_causal_conv1d(n_valid)
                 full = torch.cat([state[0].to(conv_in.dtype), conv_in[0]], dim=0)
                 new_state = gdn_ops._gather_rows(full, env["n_valid"], Ls)[None]
+                if pw:  # rows Ls.. kept (a fresh request's verify reads rows 0..Ls-1)
+                    new_state = torch.cat([new_state.to(pool.dtype), pool[sl][:, Ls:]], 1)
                 pool[sl] = new_state.to(pool.dtype)
+            elif pw:
+                decode_pd.ple_window_write(pool, sl, state, conv_in)
             elif Lt == 1:
                 pool[env["out_slots"].reshape(-1)] = new_state.to(pool.dtype)
             else:
@@ -703,7 +833,9 @@ class _Builder:
 
         reads = [prev, emb_name, f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
         reads += ["slot", "n_valid"] if self.pre else ["slots", "out_slots"]
+        reads += ["ple_rows"] if pw and not self.pre else []
         if self.win:
+            assert not pw, "ple_window: one prefill chunk per group (no varlen windows)"
             self.add(f"{L}.ple_post", "ple_post", ple_post_windows, reads + ["positions"], [f"{L}.s_ple"], i, "ple")
             return f"{L}.s_ple"
         self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [f"{L}.s_ple"], i, "ple")
@@ -768,15 +900,31 @@ class _Builder:
                 def gdn(env, L=L, dims=dims):
                     x = env[f"{L}.ax"]
                     env[f"{L}.ay_part"] = torch.cat([gdn_ops.gdn_prefill(
-                        x[rs], env[f"w.{L}.gdn"], env[f"gdn_conv.{L}"], env[f"gdn_ssm.{L}"], env["slot"][w:w + 1],
+                        x[rs], decode_pd.g1_classic(env[f"w.{L}.gdn"], dims), env[f"gdn_conv.{L}"],
+                        env[f"gdn_ssm.{L}"], env["slot"][w:w + 1],
                         env["n_valid"][w:w + 1], dims, impl=imp["gdn_prefill"]) for w, rs in self.windows(env)], 0)
                 reads = [f"{L}.ax", f"w.{L}.gdn", f"gdn_conv.{L}", f"gdn_ssm.{L}", "slot", "n_valid", "positions"]
             elif self.pre:
-                def gdn(env, L=L, dims=dims):
-                    env[f"{L}.ay_part"] = gdn_ops.gdn_prefill(
-                        env[f"{L}.ax"], env[f"w.{L}.gdn"], env[f"gdn_conv.{L}"], env[f"gdn_ssm.{L}"], env["slot"],
-                        env["n_valid"], dims, impl=imp["gdn_prefill"])
+                g1 = decode_pd.uses_g1(ecfg)
+
+                def gdn(env, L=L, dims=dims, g1=g1):
+                    env[f"{L}.ay_part"] = gdn_ops.gdn_prefill(  # g1_drop_classic: qkvzba / out rebuilt in-graph
+                        env[f"{L}.ax"], decode_pd.g1_classic(env[f"w.{L}.gdn"], dims), env[f"gdn_conv.{L}"],
+                        env[f"gdn_ssm.{L}"], env["slot"], env["n_valid"], dims, impl=imp["gdn_prefill"])
+                    if g1:  # G1: the chunk's final conv taps -> the window's rows 0..2 (the first verify reads them)
+                        decode_pd.g1_window_from_conv(env[f"gdn_win.{L}"], env[f"gdn_conv.{L}"], env["slot"],
+                                                      env[f"w.{L}.gdn"]["g1_perm"])
                 reads = [f"{L}.ax", f"w.{L}.gdn", f"gdn_conv.{L}", f"gdn_ssm.{L}", "slot", "n_valid"]
+                reads += [f"gdn_win.{L}"] if g1 else []
+            elif decode_pd.uses_g1(ecfg):  # plan 46's G1: in_proj + deferred commit + core + out_proj, one kernel
+                assert Lt == ecfg.mtp_k + 1, (Lt, ecfg.mtp_k)  # the window holds 3 + (k + 1) rows
+
+                def gdn(env, L=L):
+                    env[f"{L}.ay_part"] = decode_pd.g1_gdn(
+                        env[f"{L}.ax"], env[f"w.{L}.gdn"], env[f"gdn_win.{L}"], env[f"gdn_ssm.{L}"],
+                        env[f"gdn_pend.{L}"], env["g1_slots"], env["g1_crd"], env["g1_cwr"], env["g1_sel"], Lt)
+                reads = [f"{L}.ax", f"w.{L}.gdn", f"gdn_win.{L}", f"gdn_ssm.{L}", f"gdn_pend.{L}", "g1_slots",
+                         "g1_crd", "g1_cwr", "g1_sel"]
             else:
                 def gdn(env, L=L, dims=dims):
                     x = env[f"{L}.ax"]
@@ -851,7 +999,10 @@ class _Builder:
             else:
                 self.add(f"{L}.qsa_front", f"qsa_{qa}_front", front, fr, fw, i, "attn", 0)
             seg = 1
-            self.add(f"{L}.qsa_back", f"qsa_{qa}_back", back, br, [f"{L}.ay_part"], i, "attn", seg)
+            if self.split_back:
+                seg = self.back_split_stages(L, i, qa)
+            else:
+                self.add(f"{L}.qsa_back", f"qsa_{qa}_back", back, br, [f"{L}.ay_part"], i, "attn", seg)
         else:
             qnames = [f"{L}.q", f"{L}.gate", f"{L}.kn", f"{L}.vn", f"{L}.groups", f"{L}.valid"]
             if self.pre:
@@ -922,7 +1073,7 @@ class _Builder:
         if self.lay.split and getattr(ecfg, "moe_dispatch", "all_gather") == "all_to_all":
             self.moe_a2a(L, i, seg)
         elif self.pre:
-            self.moe_prefill(L, i, seg)
+            seg = self.moe_prefill(L, i, seg)
         else:
             if self.moe_own:
                 raise NotImplementedError("moe_shared own_rows: prefill-only engines (decode keeps the slice)")
@@ -1084,9 +1235,11 @@ class _Builder:
                      [tgt], [out], layer, "final", hs)
 
 
-def build_stages(ecfg, cfg, weights, phase: str, L: int = 1) -> list[Stage]:
-    """Target-model stage list. phase "prefill": one request chunk of T tokens; "decode": B requests x L tokens."""
-    b = _Builder(ecfg, cfg, phase, L)
+def build_stages(ecfg, cfg, weights, phase: str, L: int = 1, split_back: bool = False) -> list[Stage]:
+    """Target-model stage list. phase "prefill": one request chunk of T tokens; "decode": B requests x L tokens.
+    split_back: the sharded window prefill's QSA back in two key halves, a region per half and window (plan 60,
+    `_Builder.back_split_stages`; the engine's stage list for `qsa_sh.union_pd_split` context buckets)."""
+    b = _Builder(ecfg, cfg, phase, L, split_back)
     b.embed("ids", "s.embed")
     prev = "s.embed"
     for i, lw in weights["layers"].items():
@@ -1100,7 +1253,7 @@ def build_stages(ecfg, cfg, weights, phase: str, L: int = 1) -> list[Stage]:
     return b.st
 
 
-def build_mtp_stages(ecfg, cfg, weights, phase: str) -> list[Stage]:
+def build_mtp_stages(ecfg, cfg, weights, phase: str, select_rows: bool = True) -> list[Stage]:
     """MTP draft layer: rows t get (target hidden t, token t+1) at position t (reference/mtp.py).
 
     mtp_prefill: one chunk (hidden = the target prefill's last-layer streams `mtp.hsrc` [T, HC*H], tokens
@@ -1111,11 +1264,12 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str) -> list[Stage]:
     [W], block_table [W, .]) and moe_live; `mtp.hsrc` = the rank's own rows of the target's last-layer streams (its
     window, [Tw, HC*H]); tokens `mtp.ids0` [T] with `mtp.fill` [T] int64: rows >= 0 take the target step's sampled id
     `next_ids`.flatten()[fill] (a delta's last row: token c1 = y1, without a host round trip); outputs
-    `mtp.next_ids` (per window, d1 at its last row). No `Lmtp.full`: nothing drafts further on the prefill engine."""
+    `mtp.next_ids` (per window, d1 at its last row). No `Lmtp.full`: nothing drafts further on the prefill engine.
+    select_rows False: `mtp.hsrc` is already the R hidden rows (the decode chain, `build_chain_stages`)."""
     b = _Builder(ecfg, cfg, phase)
     HC, eps = cfg.hc_count, cfg.rms_norm_eps
     mw = weights["mtp"]
-    if phase == "mtp_decode":
+    if phase == "mtp_decode" and select_rows:
         b.add("mtp.hsel", "index_select",
               lambda env: env.__setitem__("mtp.h", env["mtp.hsrc"].index_select(0, env["mtp.hrows"])),
               ["mtp.hsrc", "mtp.hrows"], ["mtp.h"], "mtp", "embed")
@@ -1149,18 +1303,150 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str) -> list[Stage]:
     return b.st
 
 
+# ------------------------------------------------------------------------------------ decode chain (plan 56 job 2)
+CHAIN_PHASE = "decode_chain"
+
+
+def _renamed(st: Stage, m: dict, prefix: str = "") -> Stage:
+    """Stage `st` over renamed env names (m: old -> new; names not in m keep theirs): its function runs on a sub-env
+    of its declared reads under their old names, and its declared writes are stored back under the new names (a
+    stage reads and writes only what it declares: compiled regions pass exactly those). prefix: on its name and its
+    layer (a later MTP pass is its own layer for the region cuts)."""
+    rmap = tuple((r, m.get(r, r)) for r in st.reads)
+    wmap = tuple((w, m.get(w, w)) for w in st.writes)
+    fn0 = st.fn
+
+    def fn(env, fn0=fn0, rmap=rmap, wmap=wmap):
+        sub = {a: env[b] for a, b in rmap}
+        fn0(sub)
+        for a, b in wmap:
+            env[b] = sub[a]
+
+    return Stage(prefix + st.name, st.kind, fn, tuple(b for _, b in rmap), tuple(b for _, b in wmap),
+                 f"{prefix}{st.layer}" if prefix else st.layer, st.part, st.seg)
+
+
+def chain_accept(y, drafts, ndrafts, force, k: int):
+    """Device-side acceptance of one verify step (the exact one-hot rule of `Engine.decode_step`): y [B, k+1] the
+    verify rows' ids, drafts [B, k] (request b's drafts, padded), ndrafts [B] its real draft count, force [B] a forced
+    count (accept=; clamped to ndrafts) or -1 (exact: d_j accepted while d_j == y_{j-1} and j <= ndrafts). Returns
+    (acc [B] int64, the MTP pass-1 tokens [B, k+1]: the token the commit puts at each row's position + 1, i.e.
+    d_{j+1} for j < acc, else y_j). Elementwise int ops only (no cumprod / sort)."""
+    d = drafts.to(torch.int64)
+    yy = y.to(torch.int64)
+    nd = ndrafts.to(torch.int64)
+    run = torch.ones_like(nd, dtype=torch.bool)
+    acc = torch.zeros_like(nd)
+    for j in range(k):
+        run = run & (d[:, j] == yy[:, j]) & (nd > j)
+        acc = acc + run.to(torch.int64)
+    f = force.to(torch.int64)
+    acc = torch.where(f >= 0, torch.minimum(f, nd), acc)
+    j = torch.arange(k + 1, device=y.device).view(1, -1)
+    dpad = torch.cat([d, yy[:, k:]], dim=1)
+    tok = torch.where(j < acc.view(-1, 1), dpad, yy)
+    return acc, tok
+
+
+def chain_hidden(ecfg, weights) -> tuple:
+    """(the verify's MTP input streams, the MTP layer's output streams): Engine.hidden / Engine.mtp_hidden."""
+    rsag = seq_parallel(ecfg, "decode")
+    hidden = "hidden.full" if rsag and "mtp" in weights else f"L{list(weights['layers'])[-1]}.out"
+    return hidden, ("Lmtp.full" if seq_parallel(ecfg, "mtp_decode") else "Lmtp.out")
+
+
+def build_chain_stages(ecfg, cfg, weights, L: int) -> list[Stage]:
+    """One MTP decode step as ONE device chain (plan 56 job 2 (d)): the verify forward (B requests x L = k+1 rows,
+    `build_stages` "decode"), device-side acceptance (`chain_accept` on the group's sampled ids; step inputs `drafts`
+    [B, k], `ndrafts` [B], `acc_force` [B]), MTP pass 1 on all B x L rows (tokens: the commit's; hidden: the verify's
+    final streams; positions, block tables and the MoE row mask: the verify's), then passes 2..k on one row per
+    request gathered in-graph at the request's acceptance (row b*L + acc of pass 1, row b of a later pass: its id as
+    the token, its MTP streams as the hidden, position seq_len + acc + i - 1, the request's block table; a padded
+    request (verify position 0) stays at position 0; step input `chain.moe_live`: the B-row MoE mask). Pass i >= 2
+    runs pass 1's stages under names prefixed `p{i}.` (`_renamed`). The step's one output `chain.out` [world, B*L +
+    (k+1) B] (every DP group's [y (B*L), acc (B), d1 .. dk (B each)], gathered over the world once) replaces the
+    verify and MTP heads' own id gathers (dropped). Nothing is read by the host between the forwards: at "block"
+    granularity this is the "block-queued" chain (its regions queue back to back), at "step" granularity one region
+    (one NEFF; the target head's gather and combine then share a region, which split DP cut apart once for a
+    stale-pair read: see `_Builder.head`)."""
+    lay = layout_of(ecfg)
+    assert lay.split, "the decode chain gathers each DP group's results over the world (dp_mode split)"
+    k = L - 1
+    assert k >= 1 and getattr(ecfg, "mtp", False), "the decode chain is the MTP step"
+    hidden, mtp_hidden = chain_hidden(ecfg, weights)
+
+    def drop_id_gathers(stages, out):
+        return [s for s in stages if not (s.kind == "all_gather" and tuple(s.writes) == (out,))]
+
+    st = drop_id_gathers(build_stages(ecfg, cfg, weights, "decode", L), "next_ids")
+    y_loc = "next_ids.local"
+
+    def accept(env):
+        acc, tok = chain_accept(env[y_loc].view(-1, L), env["drafts"], env["ndrafts"], env["acc_force"], k)
+        env["chain.acc"] = acc
+        env["mtp.ids"] = tok.reshape(-1).to(env["drafts"].dtype)
+
+    st.append(Stage("chain.accept", "mtp_accept", accept, (y_loc, "drafts", "ndrafts", "acc_force"),
+                    ("chain.acc", "mtp.ids"), "chain", "final"))
+    m1 = drop_id_gathers(build_mtp_stages(ecfg, cfg, weights, "mtp_decode", select_rows=False), "mtp.next_ids")
+    st += [_renamed(s, {"mtp.hsrc": hidden}) for s in m1]
+    made = {w for s in m1 for w in s.writes}
+    prev_ids, prev_h, prev_rows = "mtp.next_ids.local", mtp_hidden, L  # pass 1: B x L rows
+    for i in range(2, k + 1):
+        p = f"p{i}."
+
+        def gather(env, i=i, p=p, prev_ids=prev_ids, prev_h=prev_h, R=prev_rows):
+            acc = env["chain.acc"]
+            B = acc.shape[0]
+            sel = torch.arange(B, device=acc.device) * R + (acc if R > 1 else 0)
+            env[p + "mtp.ids"] = env[prev_ids].index_select(0, sel)
+            env[p + "mtp.hsrc"] = env[prev_h].index_select(0, sel)
+            pos = env["positions"].view(B, L)[:, 0].to(torch.int64)
+            env[p + "positions"] = torch.where(pos > 0, pos + acc + (i - 1), 0).to(env["positions"].dtype)
+            bt = env["block_tables"]
+            env[p + "block_tables"] = bt.view(B, L, bt.shape[-1])[:, 0]
+
+        st.append(Stage(f"{p}chain.gather", "index_select", gather,
+                        ("chain.acc", prev_ids, prev_h, "positions", "block_tables"),
+                        (p + "mtp.ids", p + "mtp.hsrc", p + "positions", p + "block_tables"), "chain", "final"))
+        m = {n: p + n for n in made} | {"mtp.ids": p + "mtp.ids", "mtp.hsrc": p + "mtp.hsrc",
+                                        "positions": p + "positions", "block_tables": p + "block_tables",
+                                        "moe_live": "chain.moe_live"}
+        st += [_renamed(s, m, prefix=p) for s in m1]
+        prev_ids, prev_h, prev_rows = p + "mtp.next_ids.local", p + mtp_hidden, 1
+    later = tuple(f"p{i}.mtp.next_ids.local" for i in range(2, k + 1))
+
+    def pack(env):
+        acc = env["chain.acc"]
+        B = acc.shape[0]
+        y = env[y_loc]
+        sel = torch.arange(B, device=acc.device) * L + acc
+        parts = [y.reshape(-1), acc.to(y.dtype), env["mtp.next_ids.local"].index_select(0, sel).to(y.dtype)]
+        parts += [env[n].reshape(-1).to(y.dtype) for n in later]
+        env["chain.out"] = _all_gather(torch.cat(parts).reshape(1, -1), "world")
+
+    # seg 0: in the last pass's head-combine region (which already holds its id gather and combine)
+    st.append(Stage("chain.out", "all_gather", pack, (y_loc, "chain.acc", "mtp.next_ids.local") + later,
+                    ("chain.out",), "chain", "final"))
+    return st
+
+
 # ------------------------------------------------------------------------------------------ grouping
 def _keys(stages: list[Stage], granularity: str):
     if granularity == "op":
         return list(range(len(stages)))
+    if granularity == "step":  # the whole forward in one region (the decode chain: one NEFF per step)
+        return [0] * len(stages)
     if granularity == "mixer":
         return [(s.layer, s.part, s.seg) for s in stages]
     if granularity == "layer":
         return [(s.layer, s.seg) for s in stages]
-    # block: a new region starts at every QSA back stage (and at a forced head cut, seg 1 of the final head)
+    # block: a new region starts at every QSA back stage (and at a forced head cut, seg 1 of the final head);
+    # block_front: also at every QSA front stage
+    front = granularity == "block_front"
     keys, blk, prev_seg = [], 0, {}
     for s in stages:
-        if s.kind.endswith("_back"):
+        if s.kind.endswith("_back") or (front and s.kind.endswith("_front")):
             blk += 1
         elif s.part == "final" and s.seg != prev_seg.get(s.layer, s.seg):
             blk += 1

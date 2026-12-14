@@ -8,10 +8,16 @@ What a spilled prefix keeps, per rank:
           Restore depths are multiples of 32 (asserted by the engine).
   state   the rank's slice of every GDN conv / ssm and PLE conv pool row (the pools `copy_slot` copies), from a state
           slot or a snapshot-bank entry, restored into the request's live slot.
-Storage: one CPU uint8 arena of cap_units x unit_bytes per rank (unit_bytes = one block's bytes over every layer and
-kind; a state takes state_units units, not necessarily contiguous). It is allocated once and never grows, so the
-tier's private host memory is at most EngineConfig.host_kv_bytes per rank; its pages are committed on first write
-(free units are reused lowest-first, so the resident set tracks the high-water mark of the tier's use). Host ids `hb`
+Storage: one CPU uint8 arena of reserve_units x unit_bytes per rank (unit_bytes = one block's bytes over every layer
+and kind; a state takes state_units units, not necessarily contiguous). It is allocated once and never grows; its
+pages are committed on first write (free units are reused lowest-first, so the resident set tracks the high-water
+mark of the tier's use), so the tier's private host memory is at most cap_units x unit_bytes per rank: cap_units
+starts at EngineConfig.host_kv_bytes and `set_cap` moves it within the reservation (EngineConfig.host_kv_reserve_bytes,
+default the same; the P/D RAM guard at ready, service/host_budget.py). Without raw rows (EngineConfig.host_kv_raw
+False, HOST_KV_KINDS_NORAW) a unit holds k, v and the compressed keys only: a restore starts at a 32-aligned depth, a
+group boundary, so no restored block's raw-key ring is read again (ops/qsa.py "Paged cache"), and a fill leaves the
+fresh blocks' ring rows as they were; a hand-off carries only the open group's raw keys, from the request's own
+last block. Host ids `hb`
 (blocks) and `hs` (states) are the scheduler's; this store maps them to units.
 
 Copies: device -> host is a gather region (CHUNK local blocks of every layer and kind -> one [CHUNK, unit_bytes / 2]
@@ -27,12 +33,21 @@ directions at the regions' only shapes and raises on any mismatch (startup safeg
 
 from __future__ import annotations
 
+import collections
+import os
 import time
 
 import torch
 
 HOST_KV_KINDS = ("k", "v", "comp", "raw")  # per QSA layer: every pool row of a block
+HOST_KV_KINDS_NORAW = ("k", "v", "comp")  # EngineConfig.host_kv_raw False: no raw-key ring rows (plan 62)
 CHUNK = 64  # local blocks per gather / scatter launch (~27-32 MiB at 12 layers, kv_heads 1)
+ASYNC_RESTORE_ENV = "FLASHNEXT_PD_ASYNC_RESTORE"  # "1": P/D prefill restores through RestoreStager (default off)
+RESTORE_BUFS = 3  # RestoreStager staging buffers (CHUNK x unit_bytes each, ~30 MB per rank at PD_PREFILL_4C_MTP)
+
+
+def async_restore_enabled(env=None) -> bool:
+    return (os.environ if env is None else env).get(ASYNC_RESTORE_ENV, "0") == "1"
 
 
 # ---- regions (each compiled once by the engine; pure index copies)
@@ -81,7 +96,8 @@ class HostKV:
     shard / shards: this rank's KV shard. compile_fn: rt.compile (identity on CPU); wait_fn: rt.wait."""
 
     def __init__(self, kv_pools: list, slot_pools: dict, bank_pools: dict, *, shard: int, shards: int,
-                 budget_bytes: int, device, compile_fn, wait_fn, chunk: int = CHUNK, log=print):
+                 budget_bytes: int, device, compile_fn, wait_fn, chunk: int = CHUNK, log=print,
+                 reserve_bytes: int = 0):
         assert all(p.dtype == torch.bfloat16 for p in kv_pools), "the block layout assumes bf16 QSA pools"
         self.kv_pools, self.shard, self.shards, self.dev, self.chunk = kv_pools, shard, shards, device, chunk
         self.keys = list(slot_pools)
@@ -93,9 +109,10 @@ class HostKV:
         self.state_bytes = sum(self.state_parts)
         self.state_units = -(-self.state_bytes // self.unit_bytes)
         self.cap_units = int(budget_bytes) // self.unit_bytes
+        self.reserve_units = max(self.cap_units, int(reserve_bytes) // self.unit_bytes)
         assert self.cap_units > self.state_units, (budget_bytes, self.unit_bytes, self.state_units)
         # reserved address space; pages are committed when first written
-        self.arena = torch.empty((self.cap_units, self.unit_bytes), dtype=torch.uint8)
+        self.arena = torch.empty((self.reserve_units, self.unit_bytes), dtype=torch.uint8)
         # whole-unit copies go through int64 views (8 bytes per element instead of a per-byte index copy: a 64-block
         # chunk's arena gather 35 -> 3 ms, its scatter 15 -> 4 ms on CPU); bf16 pools make unit_bytes even, the
         # 8-byte view needs unit_bytes % 8 == 0 (else the byte path)
@@ -104,7 +121,7 @@ class HostKV:
         # into one while chunk i's h2d and scatter read the other; _stage_hi[j]: rows of buffer j that may be nonzero
         self._stage: list = [None, None]
         self._stage_hi = [0, 0]
-        self.free = list(range(self.cap_units - 1, -1, -1))  # pop() -> lowest unit first
+        self.free = list(range(self.reserve_units - 1, -1, -1))  # pop() -> lowest unit first
         self.blocks: dict[int, int] = {}  # hb -> unit
         self.states: dict[int, list[int]] = {}  # hs -> units
         self._gather = compile_fn(kv_gather)
@@ -119,14 +136,21 @@ class HostKV:
 
     def layout(self) -> dict:
         return dict(unit_bytes=self.unit_bytes, state_bytes=self.state_bytes, state_units=self.state_units,
-                    cap_units=self.cap_units, chunk=self.chunk)
+                    cap_units=self.cap_units, reserve_units=self.reserve_units, chunk=self.chunk)
 
     @property
     def units_used(self) -> int:
-        return self.cap_units - len(self.free)
+        return self.reserve_units - len(self.free)
+
+    def set_cap(self, units: int) -> None:
+        """The serving cap in units (the scheduler has already dropped host entries down to it)."""
+        assert self.state_units < units <= self.reserve_units, (units, self.state_units, self.reserve_units)
+        assert self.units_used <= units, f"host tier holds {self.units_used} units, above the new cap {units}"
+        self.cap_units = int(units)
 
     def _take(self, n: int) -> list[int]:
-        assert len(self.free) >= n, f"host tier over budget: {n} units wanted, {len(self.free)} free"
+        free = self.cap_units - self.units_used
+        assert free >= n, f"host tier over budget: {n} units wanted, {free} free"
         out = [self.free.pop() for _ in range(n)]
         self.stats["units_peak"] = max(self.stats["units_peak"], self.units_used)
         return out
@@ -260,12 +284,14 @@ class HostKV:
         self._give(units)
 
     # ---------------------------------------------------------------------------------------------- self-test
-    def self_test(self, free_local: list[int], slots: tuple[int, int], bank_entry: int | None, to_bank=None) -> dict:
+    def self_test(self, free_local: list[int], slots: tuple[int, int], bank_entry: int | None, to_bank=None,
+                  fill_b=None) -> dict:
         """Startup round trip at the regions' shapes on blocks / state rows no request holds: random bytes ->
         host -> blocks free_local[:CHUNK] -> spill -> fill into free_local[CHUNK:2 CHUNK] -> spill again; the
         same for the state (slot a -> host -> slot b, and via the bank entry when there is a bank: `to_bank(slot,
         entry)` copies slot a there with the engine's own region). Raises RuntimeError on any byte mismatch;
-        leaves the store empty. Returns timings."""
+        leaves the store empty. Returns timings. fill_b(pairs, state): the second fills (into blocks b and slot b) go
+        through it (the engine's RestoreStager path when async restores are on), checked the same way."""
         C = self.chunk
         assert len(free_local) >= 2 * C and len(set(free_local)) == len(free_local) and 0 not in free_local
         S = self.shards
@@ -287,7 +313,7 @@ class HostKV:
         t = time.perf_counter()
         self.spill([(a[k], hb0 - C - k) for k in range(C)])
         out["spill_chunk_ms"] = (time.perf_counter() - t) * 1e3
-        self.fill([(hb0 - C - k, b[k]) for k in range(C)])
+        (fill_b or self.fill)([(hb0 - C - k, b[k]) for k in range(C)])
         self.spill([(b[k], hb0 - 2 * C - k) for k in range(C)])
         bad = []
         for name, off in (("spill of a", C), ("spill of b", 2 * C)):
@@ -314,7 +340,7 @@ class HostKV:
         self.states[-1] = u
         self.fill([], (-1, sa))
         self.spill([], (sa, -2))
-        self.fill([], (-2, sb))
+        (fill_b or self.fill)([], (-2, sb))
         self.spill([], (sb, -3))
         checks = [("slot a", -2), ("slot b", -3)]
         if bank_entry is not None and to_bank is not None:
@@ -336,3 +362,139 @@ class HostKV:
                 self.log(f"host tier self-test MISMATCH: {m}")
             raise RuntimeError(f"host tier self-test failed: {bad[0]}")
         return out
+
+
+class RestoreStager:
+    """Async host restores (plan 62, FLASHNEXT_PD_ASYNC_RESTORE=1): HostKV.fill cut into slices that the P/D prefill
+    scheduler issues between the step's region launches (its `between` pieces, Engine.HostPieces: one piece after
+    each region launch from region `lag` on, after that region's lagged wait), the rest after the step's launches.
+    Admission queues a restore (`add`, from Engine.new_request_host) instead of filling synchronously, and the
+    restored request computes from the next step.
+
+    A slice is one chunk (the host gather of its arena units into a staging buffer, the H2D copy and the scatter
+    launch) or one state (H2D of its parts and the state scatter). Correctness:
+    - a staging buffer is reused only after an explicit wait on the scatter that read it;
+    - nothing else waits. A core runs its executions in order, so every slice issued within a step lands before
+      the next step's regions run, and the restored request is not in a window before then;
+    - the scheduler keeps the restored host entries until the step's end (HostTier.hold_restores), so their units
+      are not reused before the slices read them.
+    Pacing, so that the launch loop never blocks on a restore: a slice issued at piece p is queued behind that
+    piece's region, which is complete once the region after it is, i.e. by piece p + lag + 1. A buffer last used at
+    piece p therefore takes its next slice from piece p + lag + 1 on (`piece` returns without work before that).
+    With RESTORE_BUFS 3 and lag 4 that is 3 chunks per 5 pieces, ~35 chunks of 64 blocks per prefill step of 63
+    layer regions."""
+
+    def __init__(self, host: HostKV, lag: int, nbuf: int = RESTORE_BUFS):
+        self.h, self.lag = host, int(lag)
+        self.q: collections.deque = collections.deque()  # ("kv", [(hb, local block)]) | ("state", hs, slot)
+        self.bufs: list = [None] * nbuf
+        self.hi = [0] * nbuf
+        self.last: list = [None] * nbuf  # per buffer: [piece, scatter output, held tensors] of its last slice
+        self.nxt = 0  # the buffer of the next kv slice (round robin)
+        self.p = 0  # pieces seen this step (`tick`)
+        self.state_held: list = []  # (scatter output, held tensors) of this step's state slices
+        self.stats = dict(restores=0, slices=0, slices_late=0, waits_early=0, steps=0)
+
+    @property
+    def pending(self) -> bool:
+        return bool(self.q)
+
+    def add(self, pairs, state=None) -> None:
+        """Queue HostKV.fill(pairs, state) (other shards' blocks skipped)."""
+        h = self.h
+        own = [(hb, lb) for hb, gb in pairs if (lb := h._own(gb)) is not None]
+        for i in range(0, len(own), h.chunk):
+            self.q.append(("kv", own[i:i + h.chunk]))
+        if state is not None:
+            self.q.append(("state", state[0], state[1]))
+        self.stats["restores"] += 1
+
+    def new_step(self) -> None:
+        """A step boundary: the previous step's slices landed before this step's first region ran (in order), so
+        every buffer is free from piece 0 and the state slices' held inputs go."""
+        self.p = 0
+        self.stats["steps"] += 1
+        for L in self.last:
+            if L is not None:
+                L[0] = -(self.lag + 1)
+        for out, _ in self.state_held:
+            self.h.wait(out)
+        self.state_held.clear()
+
+    def tick(self) -> None:
+        """One `between` piece (a region launch) went by: called on every piece, whoever does its work."""
+        self.p += 1
+
+    def piece(self, paced: bool = True) -> bool:
+        """Issue the next slice (paced: only once its buffer is free by the pacing rule). True while slices remain."""
+        if not self.q:
+            return False
+        h, p = self.h, self.p
+        t0 = time.perf_counter()
+        if self.q[0][0] == "kv":
+            b = self.nxt
+            L = self.last[b]
+            early = L is not None and L[0] + self.lag + 1 > p
+            if early and paced:
+                return True
+            part = self.q.popleft()[1]
+            if L is not None:
+                self.stats["waits_early"] += early
+                h.wait(L[1])  # the scatter that read buffer b (and so its H2D copy) is done
+            buf = self._staged(part, b)
+            idx = torch.tensor([lb for _, lb in part] + [0] * (h.chunk - len(part)), dtype=torch.int64)
+            idx_d, src = idx.to(h.dev), buf.view(torch.bfloat16).to(h.dev)
+            self.last[b] = [p, h._scatter(h.kv_pools, idx_d, src), (idx, idx_d, src)]
+            self.nxt = (b + 1) % len(self.bufs)
+            h.stats["fill_blocks"] += len(part)
+            h.stats["fill_bytes"] += len(part) * h.unit_bytes
+        else:
+            _, hs, slot = self.q.popleft()
+            raw = h._get_bytes(h.states[hs], h.state_bytes)
+            cpu, dev, off = [], [], 0
+            for g, nb in zip(h.slot_groups, h.state_parts):
+                t = raw[off:off + nb].clone().view(g[0].dtype)
+                cpu.append(t)
+                dev.append(t.to(h.dev))
+                off += nb
+            si = torch.tensor([slot], dtype=torch.int64)
+            si_d = si.to(h.dev)
+            self.state_held.append((h._sscatter(h.slot_groups, si_d, dev), cpu + dev + [si, si_d]))
+            h.stats["fill_states"] += 1
+            h.stats["fill_bytes"] += h.state_bytes
+        self.stats["slices"] += 1
+        self.stats["slices_late"] += not paced
+        h.stats["fill_s"] += time.perf_counter() - t0
+        return bool(self.q)
+
+    def drain(self) -> None:
+        """Issue everything queued now (no step to overlap, or the step's launches are over)."""
+        while self.q:
+            self.tick()
+            self.piece(paced=False)
+
+    def fill_now(self, pairs, state=None) -> None:
+        """HostKV.fill through the slices, completed (the startup self-test's path)."""
+        self.add(pairs, state)
+        self.drain()
+        for L in self.last:
+            if L is not None:
+                self.h.wait(L[1])
+        for out, _ in self.state_held:
+            self.h.wait(out)
+
+    def _staged(self, part, j: int) -> torch.Tensor:
+        """HostKV._staged on this stager's buffer j (its own ring: the synchronous fill keeps its two)."""
+        h, n = self.h, len(part)
+        buf = self.bufs[j]
+        if buf is None:
+            buf = self.bufs[j] = torch.zeros((h.chunk, h.unit_bytes), dtype=torch.uint8)
+        ut = torch.tensor([h.blocks[hb] for hb, _ in part], dtype=torch.int64)
+        if h._a64 is not None:
+            torch.index_select(h._a64, 0, ut, out=buf.view(torch.int64)[:n])
+        else:
+            buf[:n] = h.arena[ut]
+        if self.hi[j] > n:
+            buf[n:self.hi[j]].zero_()
+        self.hi[j] = n
+        return buf

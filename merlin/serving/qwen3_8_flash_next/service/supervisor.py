@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import lifecycle, procutil
+from . import host_budget, lifecycle, numa_place, procutil
 from .frontend import STREAM_LIMIT, Frontend
 from .profiles import PROFILES, comm_port, free_port, replica_cores, service_cores
 from .replica import RankSpec
@@ -154,7 +154,10 @@ class Supervisor:
         self.comm_ports: list[int] = []
         self.options = options
         self.arenas = []  # P/D: the hand-off arenas (pd_arena.Arena), owned by this process
+        self.ple_rings = {}  # P/D: group index -> its PLE ring memfds (pd_arena.create_rings), one per DP group
         self.router = None  # P/D: pd_runtime.PDRouter
+        self.numa = numa_place.ServicePlacement(False, "not planned")  # P/D: NUMA placement (numa_place)
+        self.arena_place = None  # P/D: numa_place.ArenaPlacement (its prefault runs while the ranks load)
         self.t0 = time.time()
         self.log_dir = Path(args.log_dir).resolve() / "service"  # absolute: ranks run in their own temp dirs
         self.stop_signal: int | None = None
@@ -230,10 +233,18 @@ class Supervisor:
         tps = {g.profile.attn_tp for g in self.groups}
         if len(tps) != 1:
             raise ValueError(f"P/D pools must share one attention TP (the arena of TP rank t), got {sorted(tps)}")
+        tp = tps.pop()
         nbytes = self.profile.arena_bytes // pd_arena.UNIT * pd_arena.UNIT
-        self.arenas = pd_arena.create(tps.pop(), nbytes)
+        self.arenas = pd_arena.create(tp, nbytes)
+        # the prefill pools' PLE step-row rings (ple_host.SharedEmbed): one empty memfd per DP group of tp ranks
+        self.ple_rings = {g.index: pd_arena.create_rings(g.world // tp, f"flashnext-ple-{g.name}-g")
+                          for g in self.groups if g.role == "prefill" and g.world % tp == 0}
 
     def spawn(self) -> None:
+        with host_budget.malloc_policy(self.profile, log=self.log):  # plan 67: the ranks exec with it
+            self._spawn()
+
+    def _spawn(self) -> None:
         ctx = mp.get_context("spawn")
         n = sum(g.world for g in self.groups)
         self.phases = ctx.RawArray("i", n)
@@ -241,11 +252,10 @@ class Supervisor:
         for _ in self.groups:
             self.inboxes.append(ctx.Queue())
             self.outboxes.append(ctx.Queue())
-        handles = None
-        if self.arenas:
-            from . import pd_arena
+        from . import pd_arena
 
-            handles = tuple(pd_arena.handles(self.arenas))
+        handles = tuple(pd_arena.handles(self.arenas)) if self.arenas else None
+        rings = {k: tuple(pd_arena.handles(v)) for k, v in self.ple_rings.items()}
         for g in self.groups:
             k = g.index
             for r in range(g.world):
@@ -256,7 +266,7 @@ class Supervisor:
                                 inbox=self.inboxes[k] if r == 0 else None,
                                 outbox=self.outboxes[k] if r == 0 else None, options=self.options,
                                 role=g.role, pool=g.name, profile_obj=g.profile if self.pd else None,
-                                arenas=handles)
+                                arenas=handles, placement=self.numa.rank(g.cores[r]), ple_rings=rings.get(k))
                 p = ctx.Process(target=self.rank_target, args=(spec,), name=f"flashnext-{g.name}-r{r}")
                 p.start()
                 self.procs.append((spec, p))
@@ -309,6 +319,7 @@ class Supervisor:
             self.fail(lifecycle.EXIT_CONFIG, str(e))
             return self.exit_code
         if self.pd:
+            self.numa = numa_place.plan_service(self.profile, self.groups, log=self.log)
             try:
                 self.make_arenas()
             except (OSError, ValueError) as e:
@@ -319,12 +330,17 @@ class Supervisor:
                              for g in self.groups)
                  + f" (gloo ports {self.gloo_ports}, NRT root comm ports {self.comm_ports})"
                  + (f"; {len(self.arenas)} hand-off arenas of {self.arenas[0].nbytes / 1e9:.1f} GB"
-                    if self.arenas else ""))
+                    if self.arenas else "")
+                 + (f"; PLE ring memfds per prefill pool: {[len(v) for v in self.ple_rings.values()]}"
+                    if self.ple_rings else ""))
         try:
             self.spawn()
         except Exception as e:  # noqa: BLE001
             self.fail(lifecycle.EXIT_SPAWN, f"spawning rank processes failed: {type(e).__name__}: {e}")
             return self.exit_code
+        if self.arenas and self.numa.arena_nodes:  # bind the halves, prefault them while the ranks load
+            self.arena_place = numa_place.ArenaPlacement(self.arenas, self.numa.arena_nodes, log=self.log)
+            self.arena_place.start()
         with contextlib.suppress(Exception):
             write_json(self.log_dir / "provenance.json", self.provenance())
         if self.stop_signal is not None:
@@ -353,6 +369,8 @@ class Supervisor:
             self.router = PDRouter(self.profile, self.groups, self.arenas, self.inboxes, log=self.log,
                                    fail=lambda msg, **kw: self.fail(lifecycle.EXIT_INTERNAL, msg, **kw),
                                    options=self.options)
+            self.router.arena_top = dict(self.numa.arena_top)  # a prefill pool on the high half's node: top first
+            self.router.numa = self.numa.report()
             self.frontend = Frontend(self.profile, [self.router.inbox], self.log_dir, log=self.log)
             self.router.attach(self.frontend, loop)
         else:
@@ -421,12 +439,41 @@ class Supervisor:
         if all(r is not None for r in self.ready):
             self.t_ready = time.time()
             if self.router is not None:
+                if self.arena_place is not None:  # the arenas' prefault (usually long done: the ranks load for minutes)
+                    self.router.numa["arenas"] = self.arena_place.join()
+                self._host_guard()
                 self.router.start_serving()
             self.frontend.ready = True
             self.log(f"service ready after {self.t_ready - self.t0:.0f}s (all {self.replicas} replica(s) loaded and "
                      "warmed)")
             with contextlib.suppress(Exception):
                 write_json(self.log_dir / "provenance.json", self.provenance())
+
+    def _host_guard(self) -> None:
+        """P/D: size the prefill pools' host tiers from the service tree's private memory now that every pool is
+        ready (host_budget.py) and send the cap before the first request. Off with FLASHNEXT_HOST_GUARD=0 (the
+        profile's starting cap stays)."""
+        tiers = host_budget.pool_tier_layouts(self.groups, self.ready)
+        if not tiers or not host_budget.guard_enabled():
+            return
+        lay = tiers[0][1]
+        if any((h["unit_bytes"], h["state_units"]) != (lay["unit_bytes"], lay["state_units"]) for _, h in tiers):
+            self.log(f"host tier guard: prefill pools report different host layouts {[h for _, h in tiers]}; off")
+            return
+        private, nproc = host_budget.tree_private_bytes()
+        # the arenas' committed pages are in `private` and the arenas term counts them at full size: once only (a
+        # prefaulted arena is fully committed at ready)
+        from .pd_arena import touched_bytes
+
+        private = max(0.0, private - sum(touched_bytes(a) for a in self.arenas))
+        reserve_units = min(h.get("reserve_units", h["cap_units"]) for _, h in tiers)
+        g = host_budget.guard(private, arenas=float(sum(a.nbytes for a in self.arenas)),
+                              tier_ranks=sum(grp.world for grp, _ in tiers), unit_bytes=lay["unit_bytes"],
+                              reservation=reserve_units * lay["unit_bytes"], state_units=lay["state_units"],
+                              **host_budget.guard_params(self.profile))
+        self.log(f"{host_budget.fmt_guard(g)} (private measured over {nproc} processes; starting cap "
+                 f"{lay['cap_units']} units)")
+        self.router.send_host_cap(g["cap_units"], g)
 
     async def _watch_startup(self) -> None:
         """Safeguard: until every replica is ready, a rank whose startup made no progress (phase change, log line,

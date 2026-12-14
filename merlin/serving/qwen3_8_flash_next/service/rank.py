@@ -11,13 +11,17 @@ from __future__ import annotations
 import os
 import signal
 
-from . import lifecycle, procutil
+from . import host_budget, lifecycle, numa_place, pd_arena, procutil
 from .profiles import PROFILES
 from .replica import RankSpec, rank_logger, set_phase, warm_and_serve
 
 
 def prepare_rank_process(spec: RankSpec) -> None:
-    """Common rank-process setup: die with the supervisor, default SIGTERM, replica env."""
+    """Common rank-process setup: NUMA placement first (before any big allocation: numa_place), die with the
+    supervisor, default SIGTERM, replica env (the PLE ring descriptors of a prefill pool: pd_arena.export_rings)."""
+    if getattr(spec, "placement", None) is not None:
+        numa_place.place_rank(spec.placement)
+    pd_arena.export_rings(getattr(spec, "ple_rings", None))
     procutil.set_parent_death_signal(signal.SIGKILL)
     if os.getppid() != spec.supervisor_pid:  # supervisor already gone before the death signal was armed
         os._exit(lifecycle.EXIT_SPAWN)
@@ -26,6 +30,7 @@ def prepare_rank_process(spec: RankSpec) -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)   # interactive Ctrl-C: the supervisor stops the ranks
     set_phase(spec, lifecycle.PHASE_SPAWNED)
     os.environ["NEURON_RT_ROOT_COMM_ID"] = f"127.0.0.1:{spec.comm_port}"
+    host_budget.apply_malloc_env()  # FLASHNEXT_MALLOC_ARENA_MAX / _MMAP_THRESHOLD (the profile's policy; plan 67)
 
 
 def rank_entry(spec: RankSpec) -> None:

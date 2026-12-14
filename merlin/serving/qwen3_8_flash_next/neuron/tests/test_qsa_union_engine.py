@@ -8,13 +8,21 @@
 - `prefill_back`'s dispatch: "union_pd" runs the union at C >= UNION_PD_MIN_C, the NKI masked scan below and the
   dense attention in the dense regime; "auto" never runs the union;
 - the build does not read the module's env overrides; the startup self-test glue tests the union buckets only, at the
-  engine's build.
+  engine's build;
+- the 262,144 bucket (plan 60): the split back (`prefill_back_h0` / `_h1`, a region per key half) runs the kernels
+  twice at exactly the 131,072 bucket's shapes (half 1 on the second block table / group half, its positions shifted
+  by 131,072), `attention_union_pd` refuses two halves in one call and `prefill_back` keeps the scan there; on one
+  window (simulated kernels) the rows below 131,072 equal the 131,072 bucket's one-pass union on the same operands
+  bit for bit after the cross-shard merge, and every row is within the union's tolerance of the host reference;
+- the engine keys the 262k bucket's prefill to the split back's stage list (`Engine.prefill_key`), whose regions
+  hold one key half's back each at every granularity.
 
     python -m pytest merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_union_engine.py -q
 """
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -27,6 +35,9 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as Q  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_union_pd as UP  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.tests import test_qsa_union_pd as TU  # noqa: E402
+from merlin.serving.qwen3_8_flash_next.neuron.tests import test_region_variant as RV  # noqa: E402
+
+Engine, cfg = RV.Engine, RV.cfg  # the engine class on a CPU host, the synthetic text config (fixture)
 
 
 @pytest.fixture
@@ -141,29 +152,178 @@ def test_build_is_fixed_and_self_test_glue(ks2, monkeypatch):
     SH.union_pd_self_test("cpu", 512, {65536, 102400, 16384})
     k = seen["st"]
     assert k["shapes"] == ((512, 131072), (512, 65536)) and k["kts"] == (1024,) and k["shards"] == 2
-    SH.union_pd_self_test("cpu", 512, {102400, 131072, 262144})          # 100k runs the kernels at 131k's shapes
-    assert seen["st"]["shapes"] == ((512, 131072),)
-    assert (k["variant"], k["oob"]) == ("pe", "syncpk")
+    assert (k["variant"], k["oob"], k["halves_mode"], k["windows"]) == ("pe", "syncpk", "split", 1)
+    SH.union_pd_self_test("cpu", 512, {102400, 131072, 262144}, windows=4)  # 100k runs the kernels at 131k's shapes
+    k = seen["st"]
+    assert k["shapes"] == ((512, 262144), (512, 131072)) and (k["halves_mode"], k["windows"]) == ("split", 4)
+    assert SH.union_pd_split(262144) and not SH.union_pd_ok(262144)
+    assert not any(SH.union_pd_split(C) for C in (16384, 65536, 102400, 131072, 2 * 262144))
+
+
+def test_262k_runs_the_131k_kernel_shapes(ks2, monkeypatch):
+    """At the 262,144 bucket the split back runs the union kernels twice at the 131,072 bucket's shapes (its served
+    NEFFs): `prefill_back_h0` half 0 on block table columns [0, 2048) and groups [0, 16384) at the chunk's positions,
+    `prefill_back_h1` half 1 on the rest with the positions shifted by 32 x 2 x 2048 = 131,072, both at the engine's
+    build, h0's q12 and partials passed to h1; `attention_union_pd` refuses the two-half width in one call."""
+    calls = []
+
+    def kout(q12, k, v, lbt, pos, gb, shard, shards, kt, kernels=None, variant=None, oob=None):
+        calls.append(dict(shapes=(tuple(q12.shape), tuple(lbt.shape), tuple(pos.shape), tuple(gb.shape)),
+                          lbt=lbt.clone(), pos=pos.clone(), gb=gb.clone(), build=(shards, kt, variant, oob), q12=q12))
+        rows = UP.prep_geometry(q12.shape[0], gb.shape[-1])[1] + 2
+        return torch.zeros(rows, 120 * 256), torch.full((rows, 120), -1e30), torch.zeros(rows, 120)
+
+    monkeypatch.setattr(UP, "union_kernel_outputs", kout)
+    monkeypatch.setattr(Q, "qsa_output", lambda attn, gate, o_w: attn)
+    T = 30
+    q = torch.randn(1, T, 6, 256).to(torch.bfloat16)
+    pos = torch.arange(130000, 130000 + T).view(1, T)
+    g = torch.Generator().manual_seed(1)
+    for C in (131072, 262144):
+        LB = C // 64
+        lbt = torch.randint(1, 5000, (1, LB), generator=g, dtype=torch.int32)
+        gb = (torch.rand(1, T, C // 8, generator=g) < 0.99).to(torch.bfloat16) * SH.GROUP_BIAS
+        if C == 131072:
+            out = SH.attention_union_pd(q, {"k": None, "v": None}, lbt, pos, gb, torch.tensor([1]), SH._ag_repeat,
+                                        _rs_head_group(0))
+        else:
+            with pytest.raises(AssertionError, match="split back"):
+                SH.attention_union_pd(q, {"k": None, "v": None}, lbt, pos, gb, torch.tensor([1]), SH._ag_repeat,
+                                      _rs_head_group(0))
+            h = SH.prefill_back_h0(q[0], gb, {"k": None, "v": None}, pos.view(T), lbt.view(LB), torch.tensor([1]),
+                                   ag=SH._ag_repeat)
+            assert len(h) == 4 and torch.equal(h[0], SH._gather_q(q[0], SH._ag_repeat))
+            out = SH.prefill_back_h1(*h, q[0], gb, {"k": None, "v": None}, pos.view(T), lbt.view(LB),
+                                     torch.tensor([1]), None, ag=SH._ag_repeat, rs=_rs_head_group(0))
+            out = out[None]
+        assert tuple(out.shape) == (1, T, 6, 256)
+    one, h0, h1 = calls
+    assert one["shapes"] == h0["shapes"] == h1["shapes"] == ((T, 12, 256), (1, 2048), (1, T), (T, 16384))
+    assert one["build"] == h0["build"] == h1["build"] == (2, 1024, "pe", "syncpk")
+    assert torch.equal(h0["lbt"], lbt[:, :2048]) and torch.equal(h1["lbt"], lbt[:, 2048:])
+    assert torch.equal(h0["gb"], gb[0, :, :16384]) and torch.equal(h1["gb"], gb[0, :, 16384:])
+    assert torch.equal(h0["pos"], pos) and torch.equal(h1["pos"], pos - 131072)
+    assert h1["q12"] is h0["q12"]                                      # h1 takes h0's q12 (no second gather)
+
+
+def _window_halves(T, start, shard_i, seed):
+    """`_window` at the 262,144 bucket with the two-half self-test's masks (`halves_selection`)."""
+    C = 262144
+    g = torch.Generator().manual_seed(seed)
+    NL, LB = C // 8, C // 64
+    nblk = LB + 40
+    cache = {k: (torch.randn(nblk, 32, 1, 256, generator=g) * (0.5 if k == "k" else 1.0)).to(torch.bfloat16)
+             for k in ("k", "v")}
+    lbt = (torch.randperm(nblk - 1, generator=g)[:LB] + 1).to(torch.int32).view(1, LB)
+    lbt[0, LB // 2] = nblk - 1                                           # the pool's last block, half 1's first
+    shard = torch.tensor([shard_i])
+    pos = torch.arange(start, start + T).view(1, T)
+    sel = UP.halves_selection(pos, shard, NL, 2, seed)
+    gb = UP.group_bias_ks(sel, pos, shard, 2).view(1, T, NL)
+    q = (torch.randn(1, T, 12 // SH.KV_SHARDS, 256, generator=g) * 2.0).to(torch.bfloat16)
+    return cache, lbt, shard, pos, gb, q
+
+
+@pytest.mark.parametrize("start,shard", [(131072 - 64, 0), (131072 - 32, 1), (245760 - 64 - 1003, 1)])
+def test_union_pd_262k_window(ks2, start, shard):
+    """One 64-row window at the 262,144 bucket (the split back, simulated kernels), per head group: bit for bit the
+    two halves composed in one function (`union_kernel_outputs_halves`); the rows below 131,072 equal the 131,072
+    bucket's one-pass union of the half-0 operands bit for bit after the cross-shard merge (a chunk ending at 131,072
+    on shard 0: its last row's open group is half 1's group 0, with no visible token); every row within the union's
+    tolerance of the host reference merged the same way (`_merge`)."""
+    T, C = 64, 262144
+    cache, lbt, sh, pos, gb, q = _window_halves(T, start, shard, start)
+    assert lbt.shape[-1] * SH.TOK_PER_SB == C
+    Kf = Q.gather_context(cache["k"], lbt)[0, :, 0].float()
+    Vf = Q.gather_context(cache["v"], lbt)[0, :, 0].float()
+    q12 = SH._gather_q(q[0], SH._ag_repeat)
+    rm, rl, ro = UP.sparse_partials_ref(q12, Kf, Vf, gb[0], pos, sh, 2)
+    shallow = pos.view(T) < C // 2
+    h = SH.prefill_back_h0(q[0], gb, cache, pos.view(T), lbt.view(-1), sh, ag=SH._ag_repeat)
+    one_fn = UP.union_kernel_outputs_halves(h[0], cache["k"], cache["v"], lbt, pos, gb[0], sh, 2, 1024, variant="pe",
+                                            oob="syncpk")
+    for k in range(SH.KV_SHARDS):
+        rs = _rs_head_group(k)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(Q, "qsa_output", lambda attn, gate, o_w: attn)
+            got = SH.prefill_back_h1(*h, q[0], gb, cache, pos.view(T), lbt.view(-1), sh, None, ag=SH._ag_repeat,
+                                     rs=rs)[None]
+        alt = UP.union_merge(*one_fn, T, SH._ag_repeat, rs, q.dtype)
+        assert torch.equal(got[0].view(torch.int16), alt.view(torch.int16)), k
+        if bool(shallow.any()):
+            one = SH.attention_union_pd(q, cache, lbt[:, :2048], pos, gb[..., :16384], sh, SH._ag_repeat, rs)
+            assert torch.equal(got[0, shallow].view(torch.int16), one[0, shallow].view(torch.int16)), k
+        ref = SH._merge(rm, rl, ro, SH._ag_repeat, rs).to(torch.bfloat16)[None]
+        g32, r32 = got.float(), ref.float()
+        rel = float((g32 - r32).norm() / r32.norm().clamp_min(1e-30))
+        print(f"262k start {start} shard {shard} head group {k}: rel-L2 {rel:.2e}, shallow rows {int(shallow.sum())}")
+        assert bool(torch.isfinite(g32).all()) and rel < 5e-3, (k, rel)
 
 
 def test_engine_self_test_on_simulated_kernels(ks2):
     """The engine's startup call at its chunk rows on its own pools passes on the simulated kernels (64k: the
-    narrowest union bucket job 2 runs)."""
+    narrowest union bucket job 2 runs), the union prep's draws (fe63d18) at its launch shape included."""
     stats = SH.union_pd_self_test("cpu", 512, [65536], log=lambda *a: None)
-    assert set(stats) == {"512x65536_kt1024"} and stats["512x65536_kt1024"]["rel_l2"] < UP.UNION_TOL["rel_l2"]
+    assert set(stats) == {"512x65536_kt1024", "prep"} and stats["512x65536_kt1024"]["rel_l2"] < UP.UNION_TOL["rel_l2"]
+    assert stats["prep"]["shapes"] == [[512, 65536]], stats["prep"]
 
 
 @pytest.mark.parametrize("C", [32768, 65536, 131072])
 @pytest.mark.parametrize("name", UP.KERNELS)
 def test_engine_build_has_no_oob_skip(name, C, tmp_path):
     """Every kernel of the engine's build (KT 1024, "pe", "syncpk") at the engine's window rows (512) and the kernel
-    shapes of every union bucket (32k, 64k; 131k = the 100k bucket's padded width) lowers with every DMA at oob_mode
-    error (no `oob_is_err=false` in the lowered MLIR) and passes the BIR checks (PSUM blocks, Scalar engine opcodes);
-    the attention at the 100k / 131k shapes compiles to a NEFF with neuronx-cc."""
+    shapes of every union bucket (32k, 64k; 131k = the 100k bucket's padded width and both halves of the 262k
+    bucket: `test_262k_runs_the_131k_kernel_shapes`) lowers with every DMA at oob_mode error (no `oob_is_err=false`
+    in the lowered MLIR) and passes the BIR checks (PSUM blocks, Scalar engine opcodes); every kernel at the 131k
+    shapes compiles to a NEFF with neuronx-cc."""
     assert C == SH.union_pd_width(C // 8) * 8
-    neff = name == "qsa_union_attn_pd" and C == 131072
+    neff = C == 131072
     if neff:
         pytest.importorskip("neuronxcc")
     TU.lower(name, 512, C, SH.UNION_PD_KT, tmp_path, neff=neff, variant=SH.UNION_PD_VARIANT, oob=SH.UNION_PD_OOB)
     mlir = (tmp_path / "module.mlir").read_text()
     assert mlir.count("oob_is_err=false") == 0 and mlir.count("oob_is_err=true") > 0, name
+
+
+@pytest.mark.parametrize("gran", ["layer", "block", "op"])
+def test_engine_262k_split_back_regions(ks2, cfg, gran, monkeypatch):
+    """PD_PREFILL_4C (synthetic config) serving the 131k and 262k buckets: `Engine.prefill_key` keys 262k to the split
+    back's stage list ("prefill", 1, "h2") and 131k to the one-back list; in the split list every QSA layer's back is
+    2 W stages (W windows x half 0 / half 1: prefill_back_h0 / _h1) and at every granularity no region holds more
+    than one of them (one union kernel set per NEFF, j231 / j235): W - 1 + W more regions per QSA layer than the
+    one-back list at "layer" / "block"; the one-back list has none. Every region compiles (identity compile)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    kw = PROFILES["PD_PREFILL_4C"].engine_kwargs()
+    if gran == "block":  # fp8_esplit_pd (served) runs one layer per region: the block program keeps fp8_ws_dq
+        kw["impls"] = dict(kw["impls"], moe_routed="fp8_ws_dq")
+    ecfg = EngineConfig(**dict(kw, context_buckets=(131072, 262144), granularity=gran))
+    assert ecfg.impls["qsa_prefill_attn"] == "union_pd" and ecfg.prefill_varlen == "window"
+    e = Engine.__new__(Engine)
+    e.ecfg, e.cfg, e.weights = ecfg, cfg, RV._weights(cfg)
+    e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}
+    e.window = ecfg.prefill_window
+    real = prog.compile_region
+    monkeypatch.setattr(prog, "compile_region",
+                        lambda r, compile_fn=None, templates=None: real(r, compile_fn=lambda f: f, templates=templates))
+    assert e.prefill_key(262144) == ("prefill", 1, "h2")
+    assert e.prefill_key(131072) == e.prefill_key(65536) == ("prefill", 1)
+    W = max(ecfg.prefill_buckets) // ecfg.prefill_window
+    nq = sum(lw["kind"] == "qsa" for lw in e.weights["layers"].values())
+    base, split = e.regions(("prefill", 1)), e.regions(("prefill", 1, "h2"))
+    halves = [s for s in e.stage_list(("prefill", 1, "h2")) if ".qsa_back_h" in s.name]
+    assert len(halves) == nq * 2 * W and W == 4
+    assert not any(".qsa_back_h" in s.name for s in e.stage_list(("prefill", 1)))
+    for r in split:
+        assert sum(".qsa_back_h" in s.name for s in r.stages) <= 1, (gran, r.name)
+    if gran != "op":
+        assert len(split) == len(base) + nq * (2 * W - 1), (gran, len(base), len(split))
+    first = [r for r in split if r.stages[0].name.startswith(halves[0].name.split(".")[0] + ".qsa_back_h")]
+    assert [r.stages[0].name.split(".", 1)[1] for r in first] == [f"qsa_back_h{h}.w{w}" for w in range(W)
+                                                                   for h in (0, 1)]
+    e.ecfg = SimpleNamespace(kv_shards=2, impls=dict(ecfg.impls, qsa_prefill_attn="auto"))
+    assert e.prefill_key(262144) == ("prefill", 1)                   # the scan engine never splits
+    e.ecfg, e.window = ecfg, 0
+    assert e.prefill_key(262144) == ("prefill", 1)                   # nor one without varlen windows

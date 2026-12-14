@@ -426,6 +426,8 @@ def test_fan_out_from_a_spilled_prime_restores_it_every_time():
     he = tr.host_match(p + [1])
     assert he.depth == 8992 and he.uses == 16 and he.shared
     assert eng.host_peak <= eng.host_cap
+    aw = sched.admit_wall  # admission's synchronous host restores and evictions are timed (the P/D step trace's)
+    assert aw["host_restore"] > 0 and aw["evict"] > 0
 
 
 def test_queued_host_targets_beyond_the_budget_still_complete():
@@ -444,3 +446,51 @@ def test_queued_host_targets_beyond_the_budget_still_complete():
         assert tokens_of(ev, 100 + k) == expected_output(c, 8)[0]
     assert tr.host.counters["host_pinned_evictions"] >= 1 and sched.counters["host_hits"] >= 1
     assert eng.host_peak <= eng.host_cap
+
+
+@pytest.mark.parametrize("seed,num_blocks,units,log", [(3, 129, 2500, None), (5, 129, 600, 2)])
+def test_rematch_equals_the_full_match(monkeypatch, seed, num_blocks, units, log):
+    """Plan 62: HostTier.rematch (a waiting request's memoized host match carried across the host trie's changes,
+    re-walked only when a change can alter it) returns the full walk's entry at every lookup, under spills and drops
+    (log 2: the change log trimmed to 2, so old memos take the full walk)."""
+    from merlin.serving.qwen3_8_flash_next.service import prefix_cache as PC
+
+    if log is not None:
+        monkeypatch.setattr(PC, "HOST_LOG", log)
+    calls = {"rematch": 0, "skipped": 0}
+    orig = PC.HostTier.rematch
+    seen = set()
+
+    def checked(self, tokens, hashes, v, prev):
+        if id(hashes) not in seen:  # each prompt's hashes once (the full walk below runs at every call)
+            assert hashes == PC.prefix_hashes(tokens)
+            seen.add(id(hashes))
+        got = orig(self, tokens, hashes, v, prev)
+        assert got is self.match(tokens), (v, self.version)
+        calls["rematch"] += 1
+        calls["skipped"] += got is prev
+        return got
+
+    monkeypatch.setattr(PC.HostTier, "rematch", checked)
+    sched, eng, _ = replica(num_blocks, units)
+    hit, st = drive(sched, sessions_trace(seed, lanes=16, turns=6))
+    assert st["host"]["host_drops"] > 0 and st["host_hits"] > 0
+    assert calls["rematch"] > 50 and calls["skipped"] > 0
+
+
+def test_host_node_hashes_follow_the_prompt():
+    al, tr, host, io = setup()
+    t = toks(1000, 2)
+    r = req(al, 1000)
+    e = tr.insert(r.blocks, t, 960, 3, t[958:960], step=3)
+    al.release(r)
+    tr.evict(e)
+    from merlin.serving.qwen3_8_flash_next.service.prefix_cache import prefix_hashes
+
+    he = host.match(t)
+    ph = prefix_hashes(t)
+    assert len(ph) == 1000 // BLOCK and [n.ph for n in he.path] == ph[:30]
+    v, n0 = host.version, len(host._log)
+    assert host.rematch(t, ph, v, he) is he  # no change since v: the memo stands
+    host.drop(he)
+    assert len(host._log) == n0 + 1 and host.rematch(t, ph, v, he) is None

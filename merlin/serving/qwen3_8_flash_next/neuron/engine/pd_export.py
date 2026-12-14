@@ -77,7 +77,13 @@ layer, drafts [].
 
 from __future__ import annotations
 
+import collections
+import time
+
 import torch
+
+from . import decode_pd
+from .pd_wire import STATE_POOLS, ple_window_rows
 
 LAYOUT_VERSION = "qwen-pd-export/2"
 BLOCK = 32
@@ -126,7 +132,54 @@ def _qsa_keys(pools: dict) -> list[str]:
 
 
 def _state_keys(pools: dict) -> list[str]:
-    return sorted((k for k in pools if k.startswith(("gdn_", "ple_"))), key=lambda k: (_layer_order(k), k))
+    """The record's state pools (pd_wire.STATE_POOLS: GDN conv / ssm, PLE conv). Decode G1's gdn_win / gdn_pend are
+    the importer's own: the window is rebuilt from the imported conv (`g1_windows`), the pending record starts empty."""
+    return sorted((k for k in pools if k.startswith(STATE_POOLS)), key=lambda k: (_layer_order(k), k))
+
+
+def _record_state(eng, key: str, t):
+    """A pool's state row -> the record's: the PLE window's extra rows (EngineConfig.ple_window) dropped."""
+    w = ple_window_rows(eng.ecfg)
+    return t[:t.shape[0] - w] if w and key.startswith("ple_conv.") else t
+
+
+def _record_shape(eng, key: str, pool) -> tuple:
+    shape = tuple(pool.shape[1:])
+    w = ple_window_rows(eng.ecfg) if key.startswith("ple_conv.") else 0
+    return (shape[0] - w,) + shape[1:]
+
+
+def _pool_state(eng, key: str, t):
+    """The record's state row -> the pool's: the PLE window's rows past the state zero (a fresh request's first verify
+    reads rows [0, Ls) at acc 0: decode_pd.ple_window_rows)."""
+    w = ple_window_rows(eng.ecfg)
+    if w and key.startswith("ple_conv."):
+        return torch.cat([t, t.new_zeros((w,) + tuple(t.shape[1:]))], 0)
+    return t
+
+
+def g1_windows(wins: list, convs: list, slot, perm):
+    """Decode G1 (plan 46): each layer's window rows 0..2 of `slot` [1] from its imported classic conv state
+    (decode_pd.g1_window_from_conv, in place; perm: decode_pd.g1_perm_of, the same for every layer)."""
+    for w, c in zip(wins, convs):
+        decode_pd.g1_window_from_conv(w, c, slot, perm)
+    return slot + 0
+
+
+def _g1_launch(eng, reg, dst):
+    """After a state put into slot dst [1] (device): the G1 windows from the imported conv; None without G1."""
+    pools = eng.state.pools
+    wk = sorted((k for k in pools if k.startswith("gdn_win.")), key=lambda k: (_layer_order(k), k))
+    if not wk:
+        return None
+    perm = eng.__dict__.get("_pd_g1_perm")
+    if perm is None:
+        L = wk[0][len("gdn_win."):]
+        c, ssm = pools[f"gdn_conv.{L}"], pools[f"gdn_ssm.{L}"]
+        perm = eng._pd_g1_perm = eng._h2d(decode_pd.g1_perm_of(c, ssm).to(torch.int64))
+    out = reg["g1_win"]([pools[k] for k in wk], [pools["gdn_conv." + k[len("gdn_win."):]] for k in wk], dst, perm)
+    _launched(eng)
+    return out
 
 
 def _state_slot(key: str) -> tuple[str, str, str]:
@@ -140,7 +193,8 @@ def _regions(eng, compile_fn) -> dict:
     reg = eng.__dict__.get("_pd_regions")
     if reg is None:
         reg = eng._pd_regions = {n: compile_fn(f) for n, f in (("take", rows_take), ("put", rows_put),
-                                                                 ("ring_take", ring_take), ("ring_put", ring_put))}
+                                                                 ("ring_take", ring_take), ("ring_put", ring_put),
+                                                                 ("g1_win", g1_windows))}
     return reg
 
 
@@ -241,7 +295,7 @@ def export_request(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int
     rec = {"meta": m, "kv": kv, "open_keys": open_keys, "gdn": {}, "ple": {}}
     for k, t in zip(sk, reg["take"]([pools[k] for k in sk], src)):
         sec, L, field = _state_slot(k)
-        rec[sec].setdefault(L, {})[field] = t.cpu()[0]
+        rec[sec].setdefault(L, {})[field] = _record_state(eng, k, t.cpu()[0])
     return rec
 
 
@@ -271,8 +325,9 @@ def _check_compatible(eng, rec: dict):
     for k in want:
         sec, L, field = _state_slot(k)
         t, p = rec[sec][L][field], pools[k]
-        if tuple(t.shape) != tuple(p.shape[1:]) or t.dtype != p.dtype:
-            raise ValueError(f"{k}: record state {tuple(t.shape)} {t.dtype}, pool row {tuple(p.shape[1:])} {p.dtype}")
+        if tuple(t.shape) != _record_shape(eng, k, p) or t.dtype != p.dtype:
+            raise ValueError(f"{k}: record state {tuple(t.shape)} {t.dtype}, pool row {_record_shape(eng, k, p)} "
+                             f"{p.dtype}")
 
 
 def _import_book(eng, m: dict, g: int, r, rid, prefix):
@@ -358,9 +413,10 @@ def import_request(eng, rec: dict, *, group: int | None = None, r=None, rid=None
         st = []
         for k in sk:
             sec, L, field = _state_slot(k)
-            st.append(eng._h2d(rec[sec][L][field][None].contiguous()))
+            st.append(eng._h2d(_pool_state(eng, k, rec[sec][L][field])[None].contiguous()))
         out = reg["put"]([pools[k] for k in sk], dst, st)
         _launched(eng)
+        out = _g1_launch(eng, reg, dst) or out
         if wait_fn is not None:
             wait_fn(out)
     return _import_host(r, m)
@@ -461,7 +517,7 @@ class ImportStager:
             job.state = []
             for k in self.sk:
                 sec, L, field = _state_slot(k)
-                job.state.append(rec[sec][L][field][None])
+                job.state.append(_pool_state(eng, k, rec[sec][L][field])[None])
         _import_host(r, m)
         return job
 
@@ -530,6 +586,7 @@ class ImportStager:
                 d.copy_(x)
             out = self.reg["put"](self.st_pools, fin["dst"], fin["st"])
             _launched(eng)
+            out = _g1_launch(eng, self.reg, fin["dst"]) or out
             nbytes += self.final_bytes
         if out is not None:
             self.last = out
@@ -542,11 +599,13 @@ class ImportStager:
         self.last = None
 
 
-def export_begin(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int = CHUNK) -> dict:
+def export_begin(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int = CHUNK, chunks: int | None = None) -> dict:
     """export_request's launches only (the prefill pool's async hand-off, plan 57): every gather into fresh device
     outputs, no readback; `export_finish` reads them back into export_request's record (bitwise the same). The
     request must keep its blocks and slot until export_finish returns. The index rows' host sources are held by the
-    returned job (Engine._h2d's hold ends when the next step starts)."""
+    returned job (Engine._h2d's hold ends when the next step starts). chunks: launch only the first `chunks` KV
+    chunks (with the state and the open keys); `export_more` launches the rest in later rounds, `export_read` reads
+    a round back (its device outputs go), so at most one round's gathers are on the device."""
     m = meta(eng, r, c0, sampling)
     job = {"meta": m, "hold": []}
     if m["core"] is None:
@@ -565,12 +624,9 @@ def export_begin(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int =
     local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own]
     qk = _qsa_keys(pools)
     kv_pools = [pools[k][kind] for k in qk for kind in KINDS]
-    parts = []
-    for c in range(0, len(local), chunk):
-        ids = local[c:c + chunk]
-        idx = h2d(torch.tensor(ids + [0] * (chunk - len(ids)), dtype=torch.int64))
-        _launched(eng)
-        parts.append((len(ids), reg["take"](kv_pools, idx)))
+    job.update(local=local, chunk=chunk, next=0, parts=[], got=[[] for _ in kv_pools], kv_pools=kv_pools,
+               reg=reg, h2d=h2d)
+    export_more(eng, job, -(-len(local) // chunk) if chunks is None else chunks)
     opos = open_positions(r.seq_len)
     ring = None
     if opos and qk and (S == 1 or (opos[0] // BLOCK) % S == s):
@@ -584,23 +640,54 @@ def export_begin(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int =
     sk = _state_keys(pools)
     src = h2d(torch.tensor([r.slot], dtype=torch.int64))
     _launched(eng)
-    job.update(own=own, qk=qk, kv_shapes=[(tuple(p.shape[1:]), p.dtype) for p in kv_pools],
-               raw_meta=[(pools[k]["raw"].shape[2], pools[k]["raw"].dtype) for k in qk], parts=parts, opos=opos,
-               ring=ring, sk=sk, state=reg["take"]([pools[k] for k in sk], src))
+    job.update(eng=eng, own=own, qk=qk, kv_shapes=[(tuple(p.shape[1:]), p.dtype) for p in kv_pools],
+               raw_meta=[(pools[k]["raw"].shape[2], pools[k]["raw"].dtype) for k in qk], opos=opos, ring=ring,
+               sk=sk, state=reg["take"]([pools[k] for k in sk], src))
     return job
 
 
+def export_chunks_left(job: dict) -> int:
+    """KV chunks of export_begin's job not launched yet (0: every gather is out; an other group's core: 0)."""
+    return -(-len(job["local"]) // job["chunk"]) - job["next"] if "local" in job else 0
+
+
+def export_more(eng, job: dict, k: int) -> None:
+    """Launch the job's next k KV chunks (64-block gathers into fresh device outputs; no readback)."""
+    if "local" not in job:
+        return
+    local, chunk = job["local"], job["chunk"]
+    for c in range(job["next"] * chunk, min(len(local), (job["next"] + k) * chunk), chunk):
+        ids = local[c:c + chunk]
+        idx = job["h2d"](torch.tensor(ids + [0] * (chunk - len(ids)), dtype=torch.int64))
+        _launched(eng)
+        job["parts"].append((len(ids), job["reg"]["take"](job["kv_pools"], idx)))
+        job["next"] += 1
+
+
+def export_read(job: dict) -> None:
+    """Read the launched rounds' gathers back to the host (their device outputs go; the first round's state and open
+    keys too)."""
+    if "parts" not in job:
+        return
+    for n, outs in job["parts"]:
+        for g, t in zip(job["got"], outs):
+            g.append(t.cpu()[:n])
+    job["parts"] = []
+    job["state"] = [t.cpu() for t in job["state"]]
+    if job["ring"] is not None:
+        job["ring"] = (job["ring"][0], [t.cpu() for t in job["ring"][1]])
+
+
 def export_finish(job: dict) -> dict:
-    """Read back export_begin's gathers: export_request's record."""
+    """Read back export_begin's gathers (every round launched): export_request's record."""
     m = job["meta"]
     if m["core"] is None:
         return {"meta": m}
+    export_more(job["eng"], job, export_chunks_left(job))  # normally none left: the caller's rounds launched them
+    export_read(job)
     qk = job["qk"]
     names = [_layer_name(k) for k in qk]
-    got = [[] for _ in job["kv_shapes"]]
-    for n, outs in job["parts"]:
-        for g, t in zip(got, outs):
-            g.append(t.cpu()[:n])
+    got = job["got"]
     nk = len(KINDS)
     kv = {}
     for n, L in enumerate(names):
@@ -620,7 +707,7 @@ def export_finish(job: dict) -> dict:
     rec = {"meta": m, "kv": kv, "open_keys": open_keys, "gdn": {}, "ple": {}}
     for k, t in zip(job["sk"], job["state"]):
         sec, L, field = _state_slot(k)
-        rec[sec].setdefault(L, {})[field] = t.cpu()[0]
+        rec[sec].setdefault(L, {})[field] = _record_state(job["eng"], k, t.cpu()[0])
     job.clear()  # the device outputs and the held sources go now
     return rec
 
@@ -726,9 +813,11 @@ def export_record(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn) 
     return _pd_record(eng, r.rid, c0, meta, export_request(eng, r, c0, compile_fn=compile_fn))
 
 
-def export_record_begin(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn) -> dict:
-    """export_record's launches (export_begin); export_record_finish returns the same (meta, arrays)."""
-    job = export_begin(eng, r, c0, compile_fn=compile_fn)
+def export_record_begin(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn, chunks: int | None = None,
+                        chunk: int = CHUNK) -> dict:
+    """export_record's launches (export_begin; chunks: its first round only); export_record_finish returns the same
+    (meta, arrays)."""
+    job = export_begin(eng, r, c0, compile_fn=compile_fn, chunk=chunk, chunks=chunks)
     return {"rid": r.rid, "c0": c0, "extra": meta, "job": job}
 
 
@@ -736,24 +825,39 @@ def export_record_finish(eng, b: dict) -> tuple[dict, dict | None]:
     return _pd_record(eng, b["rid"], b["c0"], b["extra"], export_finish(b["job"]))
 
 
-def _pd_record(eng, rid: int, c0: int, meta: dict | None, rec: dict) -> tuple[dict, dict | None]:
+def _record_meta(eng, rid: int, c0: int, meta: dict | None, m0: dict) -> dict:
+    """pd_record's meta of export meta m0 (pd_export.meta) for the delta [c0, m0's c1)."""
     from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
 
-    m0 = rec["meta"]
-    c1 = m0["c1"]
-    out = dict(version=PR.VERSION, rid=rid, session=None, c0=c0, c1=c1, y1=m0["first_token"],
+    out = dict(version=PR.VERSION, rid=rid, session=None, c0=c0, c1=m0["c1"], y1=m0["first_token"],
                drafts=list(m0["drafts"]), ngram_ctx=list(m0["ngram_ctx"]), temperature=0.0, top_k=0, top_p=1.0,
                seed=0, tp=eng.ecfg.tp, kv_shards=eng.kv_shards, tp_rank=eng.tp_rank)
     out.update(meta or {})
+    return out
+
+
+def _kv_masks(jb, c0: int, c1: int) -> tuple:
+    """pd_record's zero conventions over block rows jb (block positions): the token mask of k / v ([n, 32, 1, 1]: [c0,
+    c1)) and the compressed-group mask of comp ([n, GPB, 1]: groups ending in [c0, 4 floor(c1 / 4)))."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
+
+    tok = jb[:, None] * BLOCK + torch.arange(BLOCK)[None]
+    tmask = ((tok >= c0) & (tok < c1)).view(len(jb), BLOCK, 1, 1)
+    glast = jb[:, None] * BLOCK + torch.arange(PR.GPB)[None] * RATIO + RATIO - 1
+    gmask = ((glast >= c0) & (glast < c1 // RATIO * RATIO)).view(len(jb), PR.GPB, 1)
+    return tmask, gmask
+
+
+def _pd_record(eng, rid: int, c0: int, meta: dict | None, rec: dict) -> tuple[dict, dict | None]:
+    m0 = rec["meta"]
+    c1 = m0["c1"]
+    out = _record_meta(eng, rid, c0, meta, m0)
     if m0["core"] is None:
         return out, None
     arrays = {}
     for L, d in rec["kv"].items():
         jb = d["block_pos"]
-        tok = jb[:, None] * BLOCK + torch.arange(BLOCK)[None]
-        tmask = ((tok >= c0) & (tok < c1)).view(len(jb), BLOCK, 1, 1)
-        glast = jb[:, None] * BLOCK + torch.arange(PR.GPB)[None] * RATIO + RATIO - 1
-        gmask = ((glast >= c0) & (glast < c1 // RATIO * RATIO)).view(len(jb), PR.GPB, 1)
+        tmask, gmask = _kv_masks(jb, c0, c1)
         n = _rec_layer(L)
         arrays[f"kv.{n}.blocks"] = jb.clone()
         arrays[f"kv.{n}.k"] = torch.where(tmask, d["k"], torch.zeros_like(d["k"]))
@@ -766,6 +870,201 @@ def _pd_record(eng, rid: int, c0: int, meta: dict | None, rec: dict) -> tuple[di
             for field, t in d.items():
                 arrays[f"{sec}.{_rec_layer(L)}.{field}"] = t
     return out, arrays
+
+
+class ExportPacker:
+    """export_record_begin's record read back tensor by tensor straight into its wire extent (plan 57's export2: the
+    async export's readback in time-boxed pieces between the step's region launches, no torch.cat, no record dict).
+
+    Work items in launch order: the first round's state rows and open-group raw keys, then every launched KV chunk's
+    39 tensors (13 QSA layers x k / v / comp, ~1 MB each). `piece(budget_s)` reads items (`.cpu()`, pd_record's zero
+    conventions on the chunk's rows, a copy into the array's rows at its pd_wire offset) until the budget is spent,
+    at least one; True while launched items remain. Each item's device output goes as it is read. `finish()` launches
+    any chunk left (normally none), reads the rest and writes the header last (magic last: pd_wire.write_header);
+    returns the record's bytes. The bytes equal pd_wire.pack of export_record_finish's (meta, arrays): the same
+    arrays at the same offsets, the same header (alignment padding untouched, as pack). A rank outside the request's
+    group: no extent work (finish returns None).
+
+    export2's final form (plan 57 Job E): every queued item carries the caller's `tick` of its launch (the begin's
+    for the state and open keys, `queue(tick)` after each export_more), and piece(budget_s, upto) reads only items
+    launched at a tick <= upto: the caller passes the last tick whose launches a waited region follows, so a read never
+    waits behind the step's queued regions. copy_into: a KV item is copied straight from its device output into the
+    extent (`dst.copy_(t)`: no host intermediate) instead of `.cpu()` then a copy."""
+
+    def __init__(self, eng, b: dict, buf, offset: int, cap: int, geom: dict, tick: int = 0, copy_into: bool = False):
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+        self.eng, self.b, self.job = eng, b, b["job"]
+        m0 = self.job["meta"]
+        self.meta = _record_meta(eng, b["rid"], b["c0"], b["extra"], m0)
+        self.items = collections.deque()  # (kind, key, tensor, extra, tick) in launch order
+        self.stats = dict(items=0, pieces=0, read_s=0.0, max_piece_s=0.0, bytes=0)
+        self.total = None
+        self.copy_into = copy_into
+        if m0["core"] is None:
+            return
+        c0, c1 = b["c0"], m0["c1"]
+        specs = pd_wire.array_specs(geom, c0, c1, eng.tp_rank)
+        self.table, total = pd_wire.layout(specs)
+        if total > cap:
+            raise ValueError(f"record of {total} bytes does not fit its {cap}-byte arena extent")
+        self.head = pd_wire.header_bytes(self.meta, self.table)
+        self.total = total
+        self.out = torch.frombuffer(buf, dtype=torch.uint8, count=total, offset=offset)
+        self.at = {name: (pos, nb, dt, tuple(shape)) for name, dt, shape, pos, nb in self.table}
+        self.c0, self.c1 = c0, c1
+        job = self.job
+        self.names = [_rec_layer(_layer_name(k)) for k in job["qk"]]
+        self.own = torch.tensor(job["own"], dtype=torch.int64)
+        self.own_l = list(job["own"])
+        self.rows = {}  # kv array name -> rows written
+        for n in self.names:
+            self._write(f"kv.{n}.blocks", 0, self.own, full=True)
+        if job["ring"] is not None:  # the open group's raw keys (this core owns their block): positions now, keys read
+            R, outs = job["ring"]
+            opos = job["opos"]
+            for n, t in zip(self.names, outs):
+                self._write(f"raw.{n}.pos", 0, torch.tensor(opos, dtype=torch.int64), full=True)
+                self.items.append(("raw", n, t, len(opos), tick))
+            job["ring"] = (R, None)
+        for k, t in zip(job["sk"], job["state"]):
+            self.items.append(("state", k, t, None, tick))
+        job["state"] = []
+        self.row0 = 0  # KV rows of the chunks queued so far
+        self.tick = tick
+        self._take_parts()
+
+    def queue(self, tick: int) -> None:
+        """Queue the KV chunks export_more launched since the last call, launched at `tick`."""
+        self.tick = tick
+        if self.total is not None:
+            self._take_parts()
+
+    def _take_parts(self) -> None:
+        """Queue the KV chunks launched since the last call (export_more appends to the job's parts) at self.tick."""
+        job = self.job
+        nk = len(KINDS)
+        for n, outs in job["parts"]:
+            for i, t in enumerate(outs):
+                self.items.append(("kv", (self.names[i // nk], KINDS[i % nk]), t, (self.row0, n), self.tick))
+            self.row0 += n
+        job["parts"] = []
+
+    def _write(self, name: str, row0: int, x, full: bool = False) -> None:
+        """x's bytes at rows [row0, row0 + len(x)) of the record's array `name` (full: x is the whole array)."""
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_wire import _dtype_name
+
+        pos, nb, dt, shape = self.at[name]
+        if _dtype_name(x.dtype) != dt or (tuple(x.shape) != shape if full else tuple(x.shape[1:]) != shape[1:]):
+            raise ValueError(f"{name}: record rows {_dtype_name(x.dtype)} {tuple(x.shape)}, geometry {dt} {shape}")
+        n = x.numel() * x.element_size()
+        if n == 0:
+            return
+        row_b = nb // shape[0] if shape and shape[0] else nb
+        p = pos + row0 * row_b
+        if p + n > pos + nb:
+            raise ValueError(f"{name}: rows [{row0}, {row0 + x.shape[0]}) past the geometry's {shape[0]}")
+        self.out[p:p + n].copy_(x.contiguous().reshape(-1).view(torch.uint8))
+
+    def _edge(self, row0: int, rows: int) -> tuple[bool, bool]:
+        """Whether rows [row0, row0 + rows) of the own blocks hold a token (k / v) or a compressed group (comp) that
+        pd_record zeroes: only the chunks at the delta's ends do (own is ascending)."""
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
+
+        j0, j1 = self.own_l[row0], self.own_l[row0 + rows - 1]
+        tok = j0 * BLOCK < self.c0 or (j1 + 1) * BLOCK > self.c1
+        grp = j0 * BLOCK + RATIO - 1 < self.c0 or j1 * BLOCK + (PR.GPB - 1) * RATIO + RATIO - 1 >= self.c1 // RATIO * RATIO
+        return tok, grp
+
+    def _rows_view(self, name: str, row0: int, rows: int, like: torch.Tensor) -> torch.Tensor:
+        """The extent's rows [row0, row0 + rows) of array `name` as a host tensor of like's dtype and row shape."""
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_wire import _dtype_name
+
+        pos, nb, dt, shape = self.at[name]
+        if _dtype_name(like.dtype) != dt or tuple(like.shape[1:]) != shape[1:]:
+            raise ValueError(f"{name}: record rows {_dtype_name(like.dtype)} {tuple(like.shape)}, geometry {dt} {shape}")
+        row_b = nb // shape[0]
+        if row0 + rows > shape[0]:
+            raise ValueError(f"{name}: rows [{row0}, {row0 + rows}) past the geometry's {shape[0]}")
+        p = pos + row0 * row_b
+        return self.out[p:p + rows * row_b].view(like.dtype).view(rows, *like.shape[1:])
+
+    def _item(self) -> None:
+        kind, key, t, extra, _ = self.items.popleft()
+        if kind == "kv":
+            (n, k), (row0, rows) = key, extra
+            name = f"kv.{n}.{k}"
+            if self.copy_into:  # the device output straight into the extent's rows
+                self._rows_view(name, row0, rows, t).copy_(t[:rows])
+                x = t[:rows]
+            else:
+                x = t.cpu()[:rows]
+                self._write(name, row0, x)  # one copy into the extent; pd_record's zeros on the edge rows in place
+            self.stats["bytes"] += x.numel() * x.element_size()
+            tok, grp = self._edge(row0, rows)
+            if grp if k == "comp" else tok:
+                tmask, gmask = _kv_masks(self.own[row0:row0 + rows], self.c0, self.c1)
+                m = gmask if k == "comp" else tmask
+                pos = self.at[name][0] + row0 * (x[0].numel() * x.element_size())
+                dst = self.out[pos:pos + x.numel() * x.element_size()].view(rows, m.shape[1], -1)
+                dst.masked_fill_(~m.view(rows, m.shape[1], 1), 0)  # all-zero bytes: torch.where's +0.0
+            self.rows[name] = self.rows.get(name, 0) + rows
+        elif kind == "raw":
+            self._write(f"raw.{key}.keys", 0, t.cpu()[:extra], full=True)
+        else:
+            sec, L, field = _state_slot(key)
+            self._write(f"{sec}.{_rec_layer(L)}.{field}", 0, _record_state(self.eng, key, t.cpu()[0]), full=True)
+        self.stats["items"] += 1
+
+    def pending(self) -> int:
+        """Launched items not read yet."""
+        if self.total is not None:
+            self._take_parts()
+        return len(self.items)
+
+    def ready(self, upto: float = float("inf")) -> bool:
+        """Whether an item launched at a tick <= upto waits to be read."""
+        if self.total is None:
+            return False
+        self._take_parts()
+        return bool(self.items) and self.items[0][4] <= upto
+
+    def piece(self, budget_s: float, upto: float = float("inf")) -> bool:
+        """Read launched items (those launched at a tick <= upto) for up to budget_s, at least one when one is
+        ready; True while launched items remain (ready or not)."""
+        if self.total is None:
+            return False
+        self._take_parts()
+        if not self.items or self.items[0][4] > upto:
+            return bool(self.items)
+        t0 = time.perf_counter()
+        self._item()
+        while self.items and self.items[0][4] <= upto and time.perf_counter() - t0 < budget_s:
+            self._item()
+        d = time.perf_counter() - t0
+        st = self.stats
+        st["pieces"] += 1
+        st["read_s"] += d
+        st["max_piece_s"] = max(st["max_piece_s"], d)
+        return bool(self.items)
+
+    def finish(self) -> int | None:
+        """Launch and read whatever is left, write the header: the record's bytes (None: not this group's rank)."""
+        if self.total is None:
+            self.job.clear()
+            return None
+        job = self.job
+        export_more(job["eng"], job, export_chunks_left(job))  # normally none left: the caller's rounds launched them
+        while self.piece(float("inf")):
+            pass
+        for name, _, shape, _, _ in self.table:
+            if name.startswith("kv.") and not name.endswith(".blocks") and self.rows.get(name, 0) != shape[0]:
+                raise ValueError(f"{name}: {self.rows.get(name, 0)} rows exported, the geometry's {shape[0]}")
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+        pd_wire.write_header(self.out, self.head, self.total)
+        job.clear()  # the held sources go now
+        return self.total
 
 
 def record_layers(eng) -> dict:

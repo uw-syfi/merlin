@@ -151,7 +151,8 @@ def _static_env(rank):
         env[f"w.L{i}.attn_hc"], env[f"w.L{i}.mlp_hc"] = _hc_w(g), _hc_w(g)
         env[f"w.L{i}.moe"] = {"m": m(H, H)}
         if kind == "gdn":
-            env[f"w.L{i}.gdn"] = {"a": m(H, H), "o": m(H, H) / W}
+            # "qkvzba" present: program's decode_pd.g1_classic passes a classic layer as is (cf050c7)
+            env[f"w.L{i}.gdn"] = {"a": m(H, H), "o": m(H, H) / W, "qkvzba": None}
             env[f"gdn_conv.L{i}"], env[f"gdn_ssm.L{i}"] = torch.zeros(2, 1), torch.zeros(2, 1)
         else:
             env[f"w.L{i}.qsa"] = {"q": m(H, H, gen=g), "g": m(H, H, gen=g), "o_proj": (m(H, H) / W).to(BF)}

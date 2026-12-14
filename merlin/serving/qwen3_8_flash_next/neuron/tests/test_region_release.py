@@ -213,3 +213,20 @@ def test_dryrun_wait_modes_keep_their_order():
         ("sync=1 #3", 1, 0)]
     assert prefill_modes(None, 1, 0) == [("sync=1", 1, 0)]
     assert prefill_modes(None, 1, 4) == [("lag=4", 1, 4)]
+
+
+def test_dryrun_times_the_served_prefill_forward():
+    """engine/dryrun times, traces, checks and profiles the forward the service runs: at plan 60's split-back buckets
+    the target prefill's key is Engine.prefill_key(C) ("prefill", 1, "h2"), not ("prefill", 1)'s masked scan; decode
+    and engines without prefill_key keep (phase, 1); rank_main has no literal (phase, 1) key left."""
+    import inspect
+    from types import SimpleNamespace
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import dryrun as D
+
+    eng = SimpleNamespace(prefill_key=lambda C: ("prefill", 1, "h2") if C == 262144 else ("prefill", 1))
+    assert [D.forward_key(eng, "prefill", C) for C in (65536, 262144)] == [("prefill", 1), ("prefill", 1, "h2")]
+    assert D.forward_key(eng, "decode", 262144) == ("decode", 1)
+    assert D.forward_key(SimpleNamespace(), "prefill", 262144) == ("prefill", 1)
+    src = inspect.getsource(D.rank_main)
+    assert "(phase, 1)" not in src and src.count("forward_key(eng, phase, C)") == 3

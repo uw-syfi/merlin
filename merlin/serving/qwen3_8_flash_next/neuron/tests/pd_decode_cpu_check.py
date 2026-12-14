@@ -152,50 +152,52 @@ def main() -> int:
                             err=f"{type(e).__name__}: {str(e)[:300]} {traceback.format_exc()[-600:]}"))
 
     # 2. select_masked4 (generalized to kv_shards 2) == select_count4 on the same rows, counting through count_pad
-    try:
-        g = torch.Generator().manual_seed(77)
-        C = 65536
-        NL = C // (Q.RATIO * S)
-        rows = 24
-        pos = torch.tensor([C - 1 - (r * 1931) % 30000 for r in range(rows)])
-        pos[:6] = torch.tensor([0, 7, 4 * 1023 + 3, 4 * 1024 + 2, 4 * 1025 + 1, 2047 * 4])
-        glob = (torch.randint(-30, 30, (rows, 2 * NL), generator=g).to(torch.float32) / 4)  # exact ties
-        glob[3, 100:400] = 0.0
+    # (B8: 24 verify rows -> 32; B10: 30 -> 32)
+    for n_rows in (24, 30):
+        try:
+            g = torch.Generator().manual_seed(77)
+            C = 65536
+            NL = C // (Q.RATIO * S)
+            rows = n_rows
+            pos = torch.tensor([C - 1 - (r * 1931) % 30000 for r in range(rows)])
+            pos[:6] = torch.tensor([0, 7, 4 * 1023 + 3, 4 * 1024 + 2, 4 * 1025 + 1, 2047 * 4])
+            glob = (torch.randint(-30, 30, (rows, 2 * NL), generator=g).to(torch.float32) / 4)  # exact ties
+            glob[3, 100:400] = 0.0
 
-        def count_padded(cv, cg, bits):
-            B_, Tq, N = cv.shape
-            v, gg = SH.count_pad(cv.reshape(-1, N), cg.reshape(-1, N), SH.count_launch_rows(B_ * Tq))
-            thr, on, gs = SH.count_threshold(v[:, None], gg[:, None], bits)
-            n = B_ * Tq
-            return thr[:n].view(B_, Tq, 1), on[:n].view(B_, Tq, 1), gs[:n].view(B_, Tq, 1)
+            def count_padded(cv, cg, bits):
+                B_, Tq, N = cv.shape
+                v, gg = SH.count_pad(cv.reshape(-1, N), cg.reshape(-1, N), SH.count_launch_rows(B_ * Tq))
+                thr, on, gs = SH.count_threshold(v[:, None], gg[:, None], bits)
+                n = B_ * Tq
+                return thr[:n].view(B_, Tq, 1), on[:n].view(B_, Tq, 1), gs[:n].view(B_, Tq, 1)
 
-        def shard(s, ag, rs):
-            shv = torch.tensor([s])
-            gid = SH.local_group_ids(NL, shv, "cpu")
-            sc = glob[:, gid][:, None, :]                                    # [rows, 1, NL] this shard's groups
-            masked = SH._mask4(sc, pos.view(-1, 1), gid.to(torch.float32))
-            a = SH.select_masked4(masked, pos.view(-1, 1), shv, SH._topk_stable_vi32, ag, count_padded)
-            b = SH.select_count3(sc, pos.view(-1, 1), shv, gid.to(torch.float32), SH._topk_stable_vi32, ag,
-                                 SH.count_threshold)
-            return a, b
+            def shard(s, ag, rs):
+                shv = torch.tensor([s])
+                gid = SH.local_group_ids(NL, shv, "cpu")
+                sc = glob[:, gid][:, None, :]                                    # [rows, 1, NL] this shard's groups
+                masked = SH._mask4(sc, pos.view(-1, 1), gid.to(torch.float32))
+                a = SH.select_masked4(masked, pos.view(-1, 1), shv, SH._topk_stable_vi32, ag, count_padded)
+                b = SH.select_count3(sc, pos.view(-1, 1), shv, gid.to(torch.float32), SH._topk_stable_vi32, ag,
+                                     SH.count_threshold)
+                return a, b
 
-        rr = T.run_shards(shard)
-        sa = T._decode_sets([r[0][0] for r in rr], [r[0][1] for r in rr])
-        sb = T._decode_sets([r[1][0] for r in rr], [r[1][1] for r in rr])
-        bad = [i for i in range(rows) if sa[i] != sb[i]]
-        assert not bad, f"rows {bad[:5]} differ: {sorted(sa[bad[0]] ^ sb[bad[0]])[:12]}"
-        for i in range(rows):  # min(visible, 512) whole groups + the open group's causal tail
-            p1 = int(pos[i]) + 1
-            assert len(sa[i]) == 4 * min(p1 // 4, 512) + p1 % 4, (i, len(sa[i]), p1)
-        res.append(dict(case="select_masked4_ks2", rows=rows, ok=True))
-    except Exception as e:  # noqa: BLE001
-        res.append(dict(case="select_masked4_ks2", ok=False,
-                        err=f"{type(e).__name__}: {str(e)[:300]} {traceback.format_exc()[-600:]}"))
+            rr = T.run_shards(shard)
+            sa = T._decode_sets([r[0][0] for r in rr], [r[0][1] for r in rr])
+            sb = T._decode_sets([r[1][0] for r in rr], [r[1][1] for r in rr])
+            bad = [i for i in range(rows) if sa[i] != sb[i]]
+            assert not bad, f"rows {bad[:5]} differ: {sorted(sa[bad[0]] ^ sb[bad[0]])[:12]}"
+            for i in range(rows):  # min(visible, 512) whole groups + the open group's causal tail
+                p1 = int(pos[i]) + 1
+                assert len(sa[i]) == 4 * min(p1 // 4, 512) + p1 % 4, (i, len(sa[i]), p1)
+            res.append(dict(case="select_masked4_ks2", rows=rows, ok=True))
+        except Exception as e:  # noqa: BLE001
+            res.append(dict(case="select_masked4_ks2", rows=n_rows, ok=False,
+                            err=f"{type(e).__name__}: {str(e)[:300]} {traceback.format_exc()[-600:]}"))
 
     # 3. count padding is exact; launch row counts
     try:
         g = torch.Generator().manual_seed(5)
-        for n in (1, 3, 8, 12, 24, 32):
+        for n in (1, 3, 8, 10, 12, 24, 30, 32):
             v = torch.randint(-50, 50, (n, 1024), generator=g).to(torch.float32)
             v[0, 600:] = Q._NEG                                              # < 512 visible: on false
             gid = torch.stack([torch.randperm(1 << 15, generator=g)[:1024] for _ in range(n)]).to(torch.float32)
@@ -205,7 +207,7 @@ def main() -> int:
             got = SH.count_threshold(vp[:, None], gp[:, None], 17)
             for a, b in zip(want, got):
                 assert torch.equal(a, b[:n]), n
-        assert [SH.count_launch_rows(n) for n in (1, 2, 3, 8, 12, 24, 32)] == [2, 2, 4, 8, 16, 32, 32]
+        assert [SH.count_launch_rows(n) for n in (1, 2, 3, 8, 10, 12, 24, 30, 32)] == [2, 2, 4, 8, 16, 16, 32, 32, 32]
         assert [SH.radix_launch_rows(n) for n in (4, 8, 12, 16, 24, 32, 40)] == [4, 8, 12, 16, 32, 32, 48]
         res.append(dict(case="count_pad", ok=True))
     except Exception as e:  # noqa: BLE001

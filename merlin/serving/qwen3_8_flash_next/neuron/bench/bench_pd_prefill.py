@@ -877,7 +877,7 @@ def pd_rank(rank: int, world: int, a) -> None:
         for r in rs:
             eng.release(r)
         _barrier()
-    regs = eng.regions(("prefill", 1), eng.ecfg.granularity_for("prefill"))
+    regs = eng.regions(eng.prefill_key(C), eng.ecfg.granularity_for("prefill"))
     row["region_names"] = [r.name for r in regs]
 
     # ---- mixed steps of plan 42's step list (stratum <= --ctx), wall clock
@@ -948,6 +948,12 @@ ARMS["Ik"] = dict(ARMS["I"], qsa_select="nki")
 ARMS["Iw"] = dict(ARMS["I"], qsa_front="window")
 # M: I on profile PD_PREFILL_4C_MTP (y1 sampled on device, the MTP window step after every step: its per-step cost)
 ARMS["M"] = dict(ARMS["I"])
+# E: plan 55's routed arm (ops/moe_esplit_pd.py: K1 own-row router -> records all-gather -> K2 tables -> es_dr ->
+# chunk-tail RS, the MoE block a region of its own), served since its switch (A = PD_PREFILL_IMPLS as profiled); W:
+# the weights-stationary experts it replaced (j250's OFF arm). Its startup self-test lands in the rank rows, E{ctx}
+# vs W{ctx} (else A{ctx}) in summary "esplit_vs_served"
+ARMS["E"] = {"moe_routed": "fp8_esplit_pd"}
+ARMS["W"] = {"moe_routed": "fp8_ws_dq"}
 ARM_PROFILE = {"M": "PD_PREFILL_4C_MTP"}  # every other arm: PD_PREFILL_4C
 GRAN_REPS = {"op": "attrib_reps"}  # profiled steps per mode: op a.attrib_reps, every other granularity a.homog_reps
 
@@ -1005,7 +1011,7 @@ def _profiled_steps(eng, wins, C, reps, root: Path, prog_) -> tuple[dict, dict]:
     rec, prog_.rec = prog_.rec, None
     timing = dict(sync_wall_ms=walls, queued_wall_ms_per_step=(t_q - t) / 1e6 / reps, queued_launch_ms=(t_l - t) / 1e6,
                   launches=launches)
-    regs = eng.regions(("prefill", 1))
+    regs = eng.regions(eng.prefill_key(C))  # the bucket's stage list (plan 60: 262k cuts its backs per key half)
     if eng.ecfg.pd_mtp:  # the MTP window step's regions follow the target step's in every step
         regs = regs + eng.regions(("mtp_prefill", 1))
     return timing, dict(root=str(root), launches=launches, rec=rec, marks=marks, n_regions=len(regs),
@@ -1060,7 +1066,7 @@ def attrib_rank(rank: int, world: int, a) -> None:
         raise
     eng.progress = prog_.region
     row.update(construct_s=round(time.time() - t0, 1), weight_bytes=eng.weight_bytes, s1="pass",
-               impls=dict(eng.ecfg.impls))
+               impls=dict(eng.ecfg.impls), esplit_pd_self_test=getattr(eng, "esplit_pd_self_test", None))
     if hbm is not None:
         row["hbm_constructed"] = hbm.take()
     T, C, G = max(eng.ecfg.prefill_buckets), run_ctx, eng.n_groups
@@ -1216,22 +1222,23 @@ def _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, 
     from merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun import counters
     from merlin.serving.qwen3_8_flash_next.neuron.engine.profile import export_executions
 
-    # ---- sessions (one per chip, real text to --ctx) with state snapshots every 8192 tokens
+    # ---- sessions (one per chip, real text to --ctx) with a state snapshot at the last step boundary <= the
+    # fork's depth (one state slot: PD_PREFILL_4C has 16 per group, so one every 8192 tokens ran out past ~114k)
     prog_(f"pd {arm}: sessions")
     sess = {g: eng.new_request(group=g) for g in range(G)}
     snaps = {g: {} for g in range(G)}
+    d = (C - T) // 32 * 32
     for s in range(0, C, T):
         wins = [[(sess[g], pack["sessions"][g][s + w * eng.window:s + (w + 1) * eng.window]) for w in range(W)]
                 for g in range(G)]
         eng.prefill_windows(wins)
-        if (s + T) % 8192 == 0 and s + T < C:
+        if s + T == d // T * T:
             for g in range(G):
                 snaps[g][s + T] = eng.snapshot(sess[g])
     _barrier()
 
     rs, wins = [], []
     for g in range(G):  # one 2048-token segment per chip ending at --ctx (pd_rank's plan_step / fork)
-        d = (C - T) // 32 * 32
         base = max([k for k in snaps[g] if k <= d], default=None)
         r = eng.new_request(group=g, prefix=SimpleNamespace(
             depth=d, blocks=list(sess[g].blocks[:d // 32]), slot=snaps[g][base] if base is not None else 0,
@@ -1260,6 +1267,23 @@ def _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, 
             row[f"{g}_error"] = f"{type(e).__name__}: {str(e)[:500]}"
             fails.append(f"{g} step raised: {row[f'{g}_error'][:200]}")
         _barrier()
+    # ---- the step's outputs (arm E against W / A on the same inputs, summary "esplit_vs_served"): each window's
+    # last-row logits and next id, per group, kept by the group's TP rank 0
+    prog_(f"pd {arm}: step outputs")
+    try:
+        import torch
+
+        o, env = eng.prefill_windows(wins, C=bucket, advance=False, hold=(eng.last_layer,))
+        lg = rows_logits(eng, env, [w * eng.window + eng.window - 1 for w in range(W)], T)
+        del env
+        if eng.tp_rank == 0:
+            torch.save(dict(group=eng.own, ids=list(o[eng.own]), logits=lg.to(torch.bfloat16)),
+                       Path(a.out) / f"pd_{arm}_out_g{eng.own}.pt")
+        row["out_ids"] = [list(x) for x in o]
+    except Exception as e:  # noqa: BLE001 - the timing stands on its own
+        row["out_error"] = f"{type(e).__name__}: {str(e)[:500]}"
+        fails.append(f"step outputs raised: {row['out_error'][:200]}")
+    _barrier()
     for r in rs + list(sess.values()):
         eng.release(r)
     _barrier()
@@ -1531,6 +1555,20 @@ def summarize_attrib(out: Path, world: int, a, rcs: dict) -> dict:
                  hbm_peak_gb=max([round(d.get("hbm_peak_bytes", 0) / 1e9, 3) for d in have], default=None),
                  impls=have[0].get("impls") if have else None, s4=next((d["s4"] for d in have if "s4" in d), None),
                  plan42_ms=h42["ms"] if h42 else None)
+        st = [d["esplit_pd_self_test"] for d in have if d.get("esplit_pd_self_test")]
+        if st:  # the arm's startup self-test (every rank passed it, or construction raised)
+            try:
+                A["esplit_self_test"] = dict(
+                    ranks=len(st), layer_rel_max=max(x["layer"]["rel"] for x in st),
+                    layer_rel_min=min(x["layer"]["rel"] for x in st),
+                    es_dr_rel_max=max(r["rel"] for x in st for r in x["es_dr"]),
+                    es_dr_rel_fp32_max=max(r["rel_fp32"] for x in st for r in x["es_dr"]),
+                    k1_rows_differ_max=max(x["k1"]["rows_differ"] for x in st),
+                    k1_w_maxabs=max(x["k1"]["w_maxabs"] for x in st),
+                    k2_stage_rows_max=max(x["k2"]["stage_rows"] for x in st), nmb=st[0].get("nmb"),
+                    secs_med=_med([x.get("secs") for x in st]))
+            except (KeyError, TypeError, ValueError) as e:
+                A["esplit_self_test"] = dict(error=f"{type(e).__name__}: {e}", raw_rank0=st[0])
         for f in A["fails"].values():
             S["fails"] += [f"{arm}: {x}" for x in f]
         keys = list(dict.fromkeys(k for d in have for k in d.get("profiles", {})))
@@ -1584,6 +1622,26 @@ def summarize_attrib(out: Path, world: int, a, rcs: dict) -> dict:
                         e["vs_op"] = region_excess(op_ok[0], op_ok[1], names, rms)
             A[key] = e
         S["arms"][arm] = A
+    pairs = {}  # arm E (fp8_esplit_pd) against W (fp8_ws_dq; else A, j250's served arm) at one context: ON - OFF
+    for tag, v in S["arms"].items():
+        off = (S["arms"].get("W" + tag[1:]) or S["arms"].get("A" + tag[1:])) if tag.startswith("E") else None
+        if not off:
+            continue
+        pairs[tag[1:]] = {g: dict(on_wall=v[g]["wall_ms_med"], off_wall=off[g]["wall_ms_med"],
+                                  delta_wall=v[g]["wall_ms_med"] - off[g]["wall_ms_med"],
+                                  on_busy=v[g]["busy_ms_med"], off_busy=off[g]["busy_ms_med"],
+                                  delta_busy=v[g]["busy_ms_med"] - off[g]["busy_ms_med"],
+                                  on_busy_max=v[g].get("busy_ms_max"), off_busy_max=off[g].get("busy_ms_max"))
+                          for g in ("op", "mixer", "layer", "block")
+                          if v.get(g, {}).get("wall_ms_med") is not None
+                          and off.get(g, {}).get("wall_ms_med") is not None}
+    for k, pr in pairs.items():
+        off = "W" + k if "W" + k in S["arms"] else "A" + k
+        pr["moe_routed"] = dict(on=(S["arms"]["E" + k].get("impls") or {}).get("moe_routed"),
+                                off=(S["arms"][off].get("impls") or {}).get("moe_routed"))
+        pr["outputs"] = compare_outputs(out, "E" + k, off, world // 4)
+    if pairs:
+        S["esplit_vs_served"] = pairs
     if "A" in S["arms"] and "B" in S["arms"]:
         ta, tb = S["arms"]["A"].get("op", {}).get("terms"), S["arms"]["B"].get("op", {}).get("terms")
         if ta and tb:
@@ -1594,6 +1652,32 @@ def summarize_attrib(out: Path, world: int, a, rcs: dict) -> dict:
             S["block_b_minus_a_ms"] = dict(wall=bb["wall_ms_med"] - ba["wall_ms_med"],
                                            busy=bb["busy_ms_med"] - ba["busy_ms_med"])
     return S
+
+
+def compare_outputs(out: Path, on: str, off: str, groups: int, tol: float = 0.065) -> dict:
+    """Arm `on` against `off` on the same step inputs: per window's last row (`_attrib_steps`' pd_{tag}_out_g{g}.pt),
+    the full-vocab logits' relative difference (Frobenius per row), the next ids, and `off`'s top-1 margin where the
+    ids differ. tol: the arm's layer self-test tolerance (moe_esplit_pd.LAYER_TOL)."""
+    import torch
+
+    rels, agree, n, flips = [], 0, 0, []
+    for g in range(groups):
+        fa, fb = out / f"pd_{on}_out_g{g}.pt", out / f"pd_{off}_out_g{g}.pt"
+        if not (fa.is_file() and fb.is_file()):
+            return dict(error=f"missing {fa.name if not fa.is_file() else fb.name}")
+        a_, b_ = torch.load(fa), torch.load(fb)
+        la, lb = a_["logits"].float(), b_["logits"].float()
+        for w in range(la.shape[0]):
+            rels.append(float((la[w] - lb[w]).norm() / lb[w].norm().clamp_min(1e-30)))
+            n += 1
+            if a_["ids"][w] == b_["ids"][w]:
+                agree += 1
+            else:
+                v = lb[w].topk(2).values
+                flips.append(dict(group=g, window=w, on=a_["ids"][w], off=b_["ids"][w],
+                                  off_margin=float(v[0] - v[1])))
+    return dict(rows=n, logits_rel_max=max(rels), logits_rel_med=_med(rels), ids_agree=agree, flips=flips,
+                tol=tol, within_tol=max(rels) <= tol)
 
 
 def main_attrib(a, out: Path) -> int:
@@ -1625,8 +1709,12 @@ def main_attrib(a, out: Path) -> int:
         if "moe_imbalance" in v.get("op", {}):
             b["moe"] = {k: round(x, 1) for k, x in v["op"]["moe_imbalance"]["total"].items()}
         brief[tag] = b
+    for tag, v in S["arms"].items():
+        if v.get("esplit_self_test"):
+            brief[tag]["esplit_self_test"] = v["esplit_self_test"]
     print("SUMMARY " + json.dumps(dict(fails=S["fails"], arms=brief, b_minus_a=S.get("b_minus_a_ms"),
-                                       block_b_minus_a=S.get("block_b_minus_a_ms")), default=str), flush=True)
+                                       block_b_minus_a=S.get("block_b_minus_a_ms"),
+                                       esplit_vs_served=S.get("esplit_vs_served")), default=str), flush=True)
     return 1 if (S["fails"] or any(rcs.values())) else 0
 
 

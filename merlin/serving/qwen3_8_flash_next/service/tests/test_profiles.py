@@ -245,12 +245,13 @@ def test_service_profile_invariants(name, monkeypatch):
 
 def test_pd_prefill_serves_plan_48s_accepted_kernels():
     """PD_PREFILL_4C(_MTP) serves plan 48's accepted integration arm "I" (bench_pd_prefill ARMS["I"] at ac1e788, j213's
-    614.5 / 645.3 ms per 8192-token step at 100k) on the 2-chip set's fused HC. Job 220 served the j201-era set (routed
-    "fp8", GDN "nki", select "nki", the masked scan back, per-window k / v, the plain shared expert) for want of this
-    pin: any change here is a decision, not drift."""
+    614.5 / 645.3 ms per 8192-token step at 100k) on the 2-chip set's fused HC, with plan 55's routed arm
+    "fp8_esplit_pd" in place of "fp8_ws_dq" (j250: -94 to -106 ms per step on every bucket). Job 220 served the
+    j201-era set (routed "fp8", GDN "nki", select "nki", the masked scan back, per-window k / v, the plain shared
+    expert) for want of this pin: any change here is a decision, not drift."""
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import DEFAULT_IMPLS, PD_PREFILL_IMPLS, EngineConfig
 
-    arm_i = dict(moe_shared="torch_own", moe_routed="fp8_ws_dq", gdn_prefill="nki_wy", qsa_select="nki_pf",
+    arm_i = dict(moe_shared="torch_own", moe_routed="fp8_esplit_pd", gdn_prefill="nki_wy", qsa_select="nki_pf",
                  qsa_prefill_attn="union_pd", qsa_front="kv_once")
     assert PD_PREFILL_IMPLS == dict(DEFAULT_IMPLS, **arm_i, hc_mix="nki_fused")
     for name in ("PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
@@ -259,10 +260,25 @@ def test_pd_prefill_serves_plan_48s_accepted_kernels():
         assert e.prefill_varlen == "window" and e.kv_shards == 2 and e.context_buckets[-1] == 262144
 
 
+def test_agentx_pd16_prefill_host_tier_is_21_gib_per_rank():
+    """Plan 57 job C: the prefill pools' host KV tier PD_HOST_KV_GIB = 21 GiB per rank (job 224: 16; its full tiers
+    put the private peak at 1,115.7 GB, + 34.4 GB per GiB -> ~1,320 GB under the 1,400 GB cap); decode has none."""
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PD_HOST_KV_GIB
+
+    P = PROFILES["AGENTX_PD16"]
+    assert PD_HOST_KV_GIB == 21
+    tiers = {ps.name: dict(ps.overrides).get("host_kv_bytes") for ps in P.pool_specs}
+    raw = {ps.name: dict(ps.overrides).get("host_kv_raw") for ps in P.pool_specs if ps.role == "prefill"}
+    assert raw == {"prefill0": False, "prefill1": False}  # plan 62: host units without raw-key ring rows
+    assert tiers == dict(prefill0=21 << 30, prefill1=21 << 30, decode=None)
+    assert PROFILES["PD_DECODE_8C"].host_kv_bytes == 0
+
+
 def test_pd_decode_8c_engine_config():
     """PD_DECODE_8C (plan 56): 32 ranks, TP4 x DP8, EP32, kv_shards 2 with MTP k = 2 and the SINK block, sampled verify
-    (per-row uniforms), plan 50's fused decode MoE, block decode regions; its EngineConfig builds and the KV pool is
-    the planned 9 GB."""
+    (per-row uniforms), plan 50's fused decode MoE, block decode regions; its EngineConfig builds; plan 57 job C's
+    B8 bucket (B10 out: j230) and 24,000-block (11.5 GB, device-proven in j230) KV pool, whose pin budget is 83% of
+    the chip's blocks."""
     from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import (
         AGENTX_2CHIP_IMPLS, PD_DECODE_IMPLS, EngineConfig)
@@ -275,15 +291,31 @@ def test_pd_decode_8c_engine_config():
     assert (d["dp_mode"], d["moe_dispatch"], d["tp_collective"], d["kv_sink"]) == ("split", "all_gather",
                                                                                   "all_reduce", True)
     assert (d["sample_k"], d["decode_buckets"], d["context_buckets"]) == (20, (8,), (16384, 65536, 131072, 262144))
-    assert d["impls"] == PD_DECODE_IMPLS == dict(AGENTX_2CHIP_IMPLS, moe_routed="fused_decode")
+    assert d["impls"] == PD_DECODE_IMPLS == dict(AGENTX_2CHIP_IMPLS, moe_routed="fused_decode", gdn_decode="g1",
+                                                 qsa_decode_scores="fused_pd")
+    # plan 56 job 2's served set: G1 + the PLE window (one slot per request), classic GDN layouts dropped, block chain
+    # no device chain in Job D (j230's block chain failed its suite, unresolved)
+    assert (d["ple_window"], d["g1_drop_classic"], d["decode_chain"]) == (True, True, None)
+    assert not d["decode_pool_check"]  # opt-in: its fault class (a block / address read wrong) is ruled out by j239
     assert e.sharded_decode_kernels and e.mtp and e.dp == 8 and P.moe_tp == 1
     assert (e.granularity_for("prefill"), e.granularity_for("decode"), e.granularity_for("mtp_decode")) == (
         "layer", "block", "block")
     assert not prog.seq_parallel(e, "decode") and not prog.seq_parallel(e, "prefill")
+    lay = prog.layout_of(e)  # B10's 30 / 10 rows per chip padded and sliced; B8 and the prefill rows unchanged
+    assert d["moe_pad_rows"] and [lay.slice_rows(n) for n in (30, 10, 24, 8, 512)] == [32, 12, 24, 8, 512]
     pool = qsa_sh.pool_bytes(d["num_blocks"], layers=13, ring=8)
-    assert 8.5e9 < pool < 9.0e9, pool
+    assert d["num_blocks"] == 27500 and pool == 27500 * 479232, pool  # Job D: 13.18 GB (j243 / j230 HBM)
     # B8 x 131k tokens per chip fit the pool (2 shards x 32 tokens per local block; NULL and SINK never allocated)
     assert (d["num_blocks"] - 2) * 2 * 32 >= 8 * 131072
-    # the B4 bucket is not offered: 12 verify rows -> 6 per LNC program, not a multiple of the attention kernel's
-    # 4-row softmax groups
-    assert all(b * 3 % 8 == 0 for b in d["decode_buckets"])
+    assert P.max_num_seqs == max(d["decode_buckets"]) == 8 and d["num_slots"] >= 3 * P.max_num_seqs
+    # verify rows as the sharded decode kernels run them: B8 24 rows exactly, B10 (the bench arm) 30 -> 32 (one padded
+    # row per program); the B4 bucket (12 -> 16) is not offered
+    assert [qsa_sh.decode_kernel_rows(b * 3) for b in (8, 10)] == [24, 32]
+    # the decode pin budget (pd_decode_sched): allocatable blocks per shard minus one max-context request's
+    from types import SimpleNamespace
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.state import Alloc
+    al = Alloc(e, SimpleNamespace(eos_token_id=7, ngram_size=3), 0)
+    cap = d["num_blocks"] - al.first_block
+    budget = [cap - r for r in al.blocks_needed(0, max(d["context_buckets"]) + 4)]
+    assert budget == [23401, 23402] and 0.85 < budget[0] / cap < 0.86  # shard 0 holds the 262k request's extra block

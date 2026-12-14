@@ -55,15 +55,21 @@ AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused
 # defaults (the engine never decodes). Kernel swaps enter as one impl value per op here.
 # - moe_shared torch_own: plan 52's MoE call site (routed BF16 output straight to the reduce-scatter, the whole shared
 #   expert on the rank's own rows after it);
-# - moe_routed fp8_ws_dq: the weights-stationary FP8 prefill experts (plans 44 / 47 / 52, ops/moe_wstat.py; decode-sized
-#   calls keep the active FP8 kernel, as "fp8");
+# - moe_routed fp8_esplit_pd: plan 55's arm (ops/moe_esplit_pd.py): K1 routes each rank's own rows on the device, the
+#   records are all-gathered (x moe_live), K2 builds plan 54's expert-split tables, es_dr runs the rank's x8pc experts
+#   (the operands PD_DECODE_8C's fused decode serves) and the chunk-tail RS returns the rank's rows; one layer's block
+#   per region, self-tested on every rank at start. j250: -105.8 ms per step at 131k vs fp8_ws_dq (621.6 -> 515.8),
+#   -97.1 at 16k, -93.9 at 262k; next ids 48 / 48, logits KL median <= 0.005 (x8pc numerics, rel 0.13). It replaces
+#   fp8_ws_dq (plans 44 / 47 / 52, ops/moe_wstat.py: the weights-stationary FP8 experts, kept as an impl; plan 57's
+#   Job D serves the arm);
 # - gdn_prefill nki_wy: plan 40's fused varlen GDN prefill mixer;
-# - qsa_select nki_pf: plan 34's K_A' local top-512 (prefilter + 8k-column gathers);
-# - qsa_prefill_attn union_pd: plan 45's union back at the buckets union_pd_ok takes (64k, 131k at kv_shards 2; 262k
-#   keeps the masked scan: the union's packed slots cap the width);
+# - qsa_select nki_pf: plan 34's K_A' local top-512 (prefilter + 2k-column gathers: plan 56, j249);
+# - qsa_prefill_attn union_pd: plan 45's union back at the buckets union_pd_ok takes (64k, 131k at kv_shards 2) and,
+#   262k, in two key halves of the 131k kernels with an exact merge, a region per half and window (plan 60:
+#   union_pd_split, the engine's split back stage list);
 # - qsa_front kv_once: the window fronts' k / v written once per chunk (plan 53's j208 finding; bit-identical pools).
 # The engine self-tests each kernel on the device at start (every bucket it serves, where the kernel has one).
-PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_shared="torch_own", moe_routed="fp8_ws_dq", gdn_prefill="nki_wy",
+PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_shared="torch_own", moe_routed="fp8_esplit_pd", gdn_prefill="nki_wy",
                         qsa_select="nki_pf", qsa_prefill_attn="union_pd", qsa_front="kv_once", hc_mix="nki_fused")
 PREFILL_VARLEN = ("off", "window")
 
@@ -73,14 +79,19 @@ PREFILL_VARLEN = ("off", "window")
 # experts in one NKI kernel between the all-gather and the reduce-scatter; engine/decode_pd.py) in every decode-like
 # forward (verify, MTP passes); the bench's context-building prefill and MTP prefill run the same x8pc operands as XLA
 # ops (decode_pd.dense_routed; j210: 16 kernel launches in a prefill region failed NCC_INLA001). The experts are held
-# once, re-encoded x8pc.
-PD_DECODE_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fused_decode", gdn_decode="nki_fused2", hc_mix="nki_fused",
-                       qsa_decode_select="radix", qsa_decode_scores="nki", qsa_decode_attn="nki")
+# once, re-encoded x8pc. qsa_decode_scores "fused_pd" (plan 58, ops/qsa_decode_front_pd.py: K_F + kv all-gather + K_S,
+# the "nki" + "radix" selection bit for bit; j216: in-block -0.47 ms per QSA layer at 24 rows x 131k, -0.50 at 262k)
+# is served; decode_self_test checks it on the device at kv_shards 2. gdn_decode "g1" (plan 46's G1 decode core,
+# engine/decode_pd.py: one state slot per request with the profile's ple_window, the classic in / out layouts dropped by
+# g1_drop_classic) is served too; plan 56 job 2 measured the set (PDDecodeProfile).
+PD_DECODE_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fused_decode", gdn_decode="g1", hc_mix="nki_fused",
+                       qsa_decode_select="radix", qsa_decode_scores="fused_pd", qsa_decode_attn="nki")
 
-GRANULARITIES = ("op", "mixer", "layer", "block")
+GRANULARITIES = ("op", "mixer", "layer", "block", "block_front", "step")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
 # [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 regions per step; the 11 middle
 # regions share one graph. Fewest launches; biggest compiles.
+# "step": the whole forward in one region (the decode chain at one NEFF per step: plan 56 job 2).
 DECODE_PHASES = ("decode", "mtp_decode")  # the forwards EngineConfig.decode_granularity applies to
 MAX_PREFILL_WAIT_LAG = 16  # well under NRT's 63 queued executions per core (lag + 1 are queued at most)
 
@@ -106,6 +117,18 @@ class EngineConfig:
     tp_collective: str = "all_reduce"  # "all_reduce" | "reduce_scatter_all_gather": sequence-parallel HC under split
     #                                    DP, and in the prefill of one TP group (world == tp; program.seq_parallel)
     moe_dispatch: str = "all_gather"  # split DP: "all_gather" (gather tokens, reduce-scatter partials) | "all_to_all"
+    # split DP, all-gather dispatch: a group's n MoE rows with n % tp != 0 (PD_DECODE_8C's B10: 30 verify rows, 10 MTP
+    # pass-2 rows) are padded to a multiple of tp and sliced (program.Layout.padded: T = dp x 32 = 256), instead of
+    # the world gather of every rank's copy (T = world x 30, tp x the collective bytes). Divisible n are unchanged.
+    moe_pad_rows: bool = False
+    # PLE conv state as a window like G1's (engine/decode_pd.py): the pool keeps Ls + L rows per slot (the state
+    # before the previous verify step, then its L conv inputs) and a verify reads rows [acc, acc + Ls) of the request's
+    # home slot (acc = Request.g1_acc). With gdn_decode "g1" no state needs candidate slots: slots_per_request 1.
+    ple_window: bool = False
+    # With gdn_decode g1: drop the classic in / out projection layouts (qkvzba, out: 1.04 GB per rank at TP4) once the
+    # G1 layouts are built; the prefill GDN (the bench's context build, the self-tests: the served P/D decode pool
+    # imports its contexts) rebuilds them in-graph from g1_wi / g1_wo (decode_pd.g1_classic_proj, exact).
+    g1_drop_classic: bool = False
     moe_a2a_cf: float = 0.0         # all_to_all capacity: 0 = S rows per destination (exact); cf > 0: min(S, ceil(cf*S*k/world)) (drops tokens: cf=2 dropped real-routing tokens at S=16)
     # Varlen prefill ("window", PD_PREFILL_4C): a prefill step's T rows per DP group are T / prefill_window windows of
     # prefill_window rows, each holding one chunk of one segment (request) or padding (n_valid 0); a segment may fill
@@ -127,6 +150,10 @@ class EngineConfig:
     # (plus waits every Engine.prefill_sync_every regions), while a decode forward's activations are B rows and its
     # cost is dominated by per-region overhead (launch, NEFF start, no weight prefetch across a NEFF boundary).
     decode_granularity: str | None = None
+    # MTP decode step as one device chain (program.build_chain_stages: verify + device-side acceptance + MTP passes,
+    # one host read per step; plan 56 job 2), at this granularity: "block" (the block-queued chain) or "step" (one
+    # region). None: the host-acceptance step (verify, then MTP pass 1, then passes 2..k, each read by the host).
+    decode_chain: str | None = None
     impls: dict = field(default_factory=lambda: dict(DEFAULT_IMPLS))
     prefill_buckets: tuple[int, ...] = (128, 512, 2048)
     decode_buckets: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
@@ -147,6 +174,14 @@ class EngineConfig:
     # Host-DRAM KV tier (host_kv.py, service/prefix_cache.py "Host tier"): bytes of host memory per rank for spilled
     # prefix KV blocks and GDN/PLE states; a hard cap (one arena allocated at start-up, LRU within it); 0 = off.
     host_kv_bytes: int = 0
+    # the tier's arena reservation per rank (0: host_kv_bytes). The arena is address space until written, so a
+    # reservation above host_kv_bytes costs nothing by itself: the P/D supervisor's RAM guard (service/host_budget.py)
+    # sets the serving cap within it at ready (record op host_cap); host_kv_bytes is the cap until then
+    host_kv_reserve_bytes: int = 0
+    # host units keep the raw-key ring rows of a block (True) or only k, v and the compressed keys (False, plan 62:
+    # a restore starts at a 32-aligned depth, a group boundary, so no restored block's ring is read again; 2.9% more
+    # units per byte)
+    host_kv_raw: bool = True
     # PLE n-gram table: "device" = BF16 checkpoint rows split over the world's device ranks (in-graph gather +
     # world collective); "host" = the FP8 checkpoint's table read from host memory once per step (engine/ple_host.py),
     # the step's rows fed as the region input ple_emb. The checkpoint format decides which one loads (weights.py).
@@ -162,15 +197,27 @@ class EngineConfig:
     # write (non-owner k / v / ring / compressed-key writes, padded rows' block tables); NULL (block 0) is then never
     # written and stays zero (plan 56 / plan 49's hygiene item). False: discarded writes go to NULL (the seed's form).
     kv_sink: bool = False
+    # Sharded decode kernels only, opt-in: at ready (after warm-up, before serving: Engine.decode_pool_check), every
+    # block of every QSA layer's k / v pools is read once by the decode attention kernel against a host reference, and
+    # the rank refuses to serve on any mismatch (qsa_sharded.decode_pool_check). It targets a block / address read
+    # fault, which plan 56's j239 ruled out (every block of 18,433- and 24,000-block pools read right while the decode
+    # self-test failed on other input patterns), so it is off in the served profiles. FLASHNEXT_PD_POOL_CHECK=0 skips
+    # it in the service.
+    decode_pool_check: bool = False
 
     def __post_init__(self):
         assert self.granularity in GRANULARITIES, self.granularity
         assert self.decode_granularity is None or self.decode_granularity in GRANULARITIES, self.decode_granularity
+        assert self.decode_chain is None or self.decode_chain in GRANULARITIES, self.decode_chain
+        if self.decode_chain is not None:
+            assert self.mtp and self.mtp_k >= 1 and self.dp_mode == "split", "the decode chain is the split-DP MTP step"
         if self.world is None:
             self.world = self.tp
         assert self.world % self.tp == 0 and self.world % self.ep == 0, (self.world, self.tp, self.ep)
         assert self.dp_mode in ("replicate", "split"), self.dp_mode
         assert self.ple_table in ("device", "host"), self.ple_table
+        assert self.host_kv_reserve_bytes == 0 or self.host_kv_reserve_bytes >= self.host_kv_bytes, \
+            (self.host_kv_reserve_bytes, self.host_kv_bytes)
         assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype  # nki_fused2 reads either pool dtype
         assert 0 <= self.prefill_wait_lag <= MAX_PREFILL_WAIT_LAG, self.prefill_wait_lag
         assert self.prefill_varlen in PREFILL_VARLEN, self.prefill_varlen
@@ -182,6 +229,16 @@ class EngineConfig:
         self.layers = tuple(self.layers)
         self.prefill_buckets = tuple(sorted(self.prefill_buckets))
         self.decode_buckets = tuple(sorted(self.decode_buckets))
+        if self.impls.get("gdn_decode") == "g1":  # plan 46's G1 (engine/decode_pd.py): its window and batch bounds
+            Lv, Bm = self.mtp_k + 1, max(self.decode_buckets)
+            Bp = Bm if Bm <= 4 else -(-Bm // 4) * 4
+            assert self.prefill_varlen == "off", "gdn_decode g1: one prefill chunk per group (no varlen windows)"
+            assert Bp * Lv <= 128 and Bp * (3 + Lv) <= 128 and 4 * Lv <= 32, \
+                f"gdn_decode g1: decode bucket {Bm} x L {Lv} exceeds gdn_core_tkg's tiles"
+        assert not self.g1_drop_classic or self.impls.get("gdn_decode") == "g1", \
+            "g1_drop_classic: with gdn_decode g1 (the classic GDN decode reads qkvzba / out)"
+        assert not self.ple_window or self.impls.get("gdn_decode") == "g1", \
+            "ple_window: with gdn_decode g1 (one state slot per request; the classic GDN decode needs candidates)"
         self.context_buckets = tuple(sorted(self.context_buckets))
         for c in self.context_buckets:
             assert c % 32 == 0, c
@@ -198,6 +255,7 @@ class EngineConfig:
         assert not (self.sample_k and self.mtp_k) or self.kv_shards == 2, \
             "sample_k > 0 with mtp_k > 0 needs per-row uniforms (kv_shards 2: PD_DECODE_8C only)"
         assert not self.kv_sink or self.kv_shards > 1, "kv_sink needs the sharded QSA cache (kv_shards > 1)"
+        assert not self.moe_pad_rows or self.moe_dispatch == "all_gather", "moe_pad_rows: all-gather dispatch only"
 
     def _check_window(self):
         """prefill_varlen "window": split DP with sequence-parallel collectives, every rank's sequence-parallel slice
@@ -263,8 +321,9 @@ class EngineConfig:
         sel, sc = imp.get("qsa_decode_select"), imp.get("qsa_decode_scores")
         if sel not in ("nki", "torch", "radix"):
             raise ValueError(f"qsa_decode_select={sel!r}: the sharded decode front takes 'nki', 'torch' or 'radix'")
-        if sc not in ("torch", "torch_bf16", "nki"):
-            raise ValueError(f"qsa_decode_scores={sc!r}: the sharded decode front takes 'torch', 'torch_bf16' or 'nki'")
+        if sc not in ("torch", "torch_bf16", "nki", "fused_pd"):
+            raise ValueError(f"qsa_decode_scores={sc!r}: the sharded decode front takes 'torch', 'torch_bf16', 'nki' "
+                             "or 'fused_pd'")
         L = self.mtp_k + 1  # rows per request of a verify step (the decode front's rows: B * L)
         if sel == "radix" and self.mtp_k == 0 and any(b != 1 and (b & (b - 1) or b > 64) for b in self.decode_buckets):
             raise ValueError(f"qsa_decode_select='radix' with decode buckets {self.decode_buckets}: the radix select "
@@ -276,17 +335,45 @@ class EngineConfig:
         if sc == "nki" and sel != "radix":
             raise ValueError(f"qsa_decode_scores='nki' needs qsa_decode_select='radix' (got {sel!r}): the masked "
                              "values feed the int32 radix top-k, which every decode bucket takes")
+        if sc == "fused_pd":
+            self._check_front_pd(sel, imp.get("qsa_decode_attn"))
+
+    def _check_front_pd(self, sel, attn):
+        """qsa_decode_scores "fused_pd" (plan 58, ops/qsa_decode_front_pd.py): kv_shards 2, the radix / NKI attention
+        decode set it replaces bit for bit, front rows (verify / MTP pass 1: bucket x (k + 1), sequence-major; MTP pass
+        2 and plain decode: bucket) in its row table, sparse context buckets with C / 128 a power of 2."""
+        from ..ops.qsa_decode_front_pd import ROWS_L1, ROWS_L3
+
+        if self.kv_shards != 2 or sel != "radix" or attn != "nki":
+            raise ValueError("qsa_decode_scores='fused_pd' needs kv_shards 2, qsa_decode_select 'radix' and "
+                             f"qsa_decode_attn 'nki' (got {self.kv_shards}, {sel!r}, {attn!r})")
+        L = self.mtp_k + 1
+        if L not in (1, 3):
+            raise ValueError(f"qsa_decode_scores='fused_pd' takes 1 or 3 rows per request (mtp_k 0 or 2), got {L}")
+        verify = {b * L for b in self.decode_buckets} - set(ROWS_L3 if L == 3 else ROWS_L1)
+        pass2 = {b for b in self.decode_buckets if self.mtp_k} - set(ROWS_L1)
+        bad = sorted(verify | pass2)
+        if bad:
+            raise ValueError(f"qsa_decode_scores='fused_pd': front rows {bad} (decode buckets {self.decode_buckets}, "
+                             f"L {L}) are not in its row table (L 3: {ROWS_L3}, L 1: {ROWS_L1})")
+        for c in self.context_buckets:
+            if c // 4 > 512 and ((c // 128) & (c // 128 - 1) or c % 8192):
+                raise ValueError(f"qsa_decode_scores='fused_pd': context bucket {c} needs C / 128 a power of 2 and "
+                                 "C / 64 a multiple of 128")
 
     @property
     def sharded_decode_kernels(self) -> bool:
         """Whether the sharded QSA decode runs any of its NKI kernels (the engine self-tests them at start)."""
         imp = self.impls
         return self.kv_shards > 1 and (imp.get("qsa_decode_select") == "radix"
-                                       or imp.get("qsa_decode_scores") == "nki" or imp.get("qsa_decode_attn") == "nki")
+                                       or imp.get("qsa_decode_scores") in ("nki", "fused_pd")
+                                       or imp.get("qsa_decode_attn") == "nki")
 
     def granularity_for(self, phase: str) -> str:
         """Region granularity of a forward of `phase` ("prefill", "decode", "mtp_prefill", "mtp_decode")."""
-        if phase in DECODE_PHASES and self.decode_granularity is not None:
+        if phase == "decode_chain" and self.decode_chain is not None:
+            return self.decode_chain
+        if phase in DECODE_PHASES + ("decode_chain",) and self.decode_granularity is not None:
             return self.decode_granularity
         return self.granularity
 
@@ -296,7 +383,9 @@ class EngineConfig:
 
     @property
     def slots_per_request(self) -> int:
-        return self.mtp_k + 1
+        """State slots a request holds: k + 1 MTP candidate slots (the verify writes the state after each of its
+        rows), or 1 with every state windowed (ple_window with G1: a verify folds its committed count at entry)."""
+        return 1 if self.ple_window else self.mtp_k + 1
 
     @property
     def mtp(self) -> bool:

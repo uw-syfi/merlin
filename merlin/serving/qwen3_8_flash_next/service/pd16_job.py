@@ -25,6 +25,11 @@
      - Turn 2 runs on turn 1's pool and group: decode retention (c_d > 0) and a prefill cache hit.
      - Turn 3 runs on the other pool and another group: a pool migration, c_d = 0.
      - Turn 3's output is compared with a single-shot of its prompt on a third group.
+     - The pair is run again --turn-repeats times (same prompt and placement; the caches hold the earlier runs):
+       per repeat the pair's divergence and each side's against its original, with token digests.
+     - At the first divergence (the original pair's, else a repeat's): both sides' tokens around it, digests, and
+       each side's top-1 / top-2 logit margin there (probe_margin: teacher-forced one-token requests, greedy and
+       top_k 2 sampled with a known uniform, bisection on the temperature). Report only: the flag carries them.
    - S-P5: sampled AL on plan 51's natural control (6 thinking-on coding questions, 4 requests per group = 32) x
      512 tokens (temperature 1, top_k 20, top_p 0.95), twice. S-P5a, real acceptance (the knob; plan 51's natural
      AL): the aggregate in [1.85, 2.27], every decode group >= 1.85. S-P5b, synthetic (no knob, as AgentX is
@@ -57,9 +62,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
+import math
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -75,6 +83,7 @@ ORACLE_DIR = EVAL / "reference/oracle"
 ORACLE_NAMES = ("code", "france", "long", "sky", "story")
 CONTROL = Path(__file__).resolve().parent / "data/pd16_control_j192.json"
 SERVICE_MODULE = "merlin.serving.qwen3_8_flash_next.service"
+PD_GEOMETRY_MODULE = "merlin.serving.qwen3_8_flash_next.service.pd_geometry"
 STRONG, CLEAR, CONTROL_LOW = 4.0, 1.0, 1.0  # oracle strong / clear margins; the control's low-margin bound (S-P2)
 CLEAR_BAR = 0.95
 PASSKEY = "68417"  # bench_pd_prefill / bench_pd_decode: the same prompt as the j192 control's
@@ -85,6 +94,9 @@ AL_TABLE = {"1": 1.65, "2": 2.06, "3": 2.32, "4": 2.47, "5": 2.59, "6": 2.66}  #
 PREDICTION = dict(tput_per_chip=8382.0, go=7500.0, kill=6000.0, concurrency=144, decode_batch=8,
                   note="plan 57's frozen prediction for job A: C144, B8 per decode chip, synchronous steps")
 STATE_FRESH_S = 1.5  # leaders publish statistics every 0.5 s; the router pushes them every 0.5 s
+TURN_REPEATS = 3  # S-P4: each turn-3 / single-shot pair is run again this many times (same prompt and placement)
+MARGIN_LO, MARGIN_HI, MARGIN_STEPS = 1e-3, 32.0, 8  # S-P4 margin probe: bracket (logits) and bisection steps
+MARGIN_SEED_BASE = 9_100_000  # seeds scanned for the probe's uniform
 NEURON_SYSFS = Path("/sys/devices/virtual/neuron_device")
 
 
@@ -382,6 +394,74 @@ def first_divergence(got: list, ref: list):
     return None
 
 
+def pair_divergence(a: list, b: list):
+    """First differing index of two token lists, or the shorter length when one is a strict prefix; None if equal."""
+    k = first_divergence(a, b)
+    return k if k is not None or len(a) == len(b) else min(len(a), len(b))
+
+
+def digest(tokens: list) -> str:
+    return hashlib.sha256(json.dumps(list(tokens)).encode()).hexdigest()[:16]
+
+
+def output_uniform(seed: int, n: int = 0) -> float:
+    """The scheduler's uniform for output index n of a request with this seed (AgentXScheduler.sampling,
+    PDDecodeScheduler.sampling_rows: random.Random(f"s{seed}:{n}"))."""
+    return random.Random(f"s{seed}:{n}").random()
+
+
+def margin_seed(base: int = MARGIN_SEED_BASE, n: int = 4096) -> tuple[int, float]:
+    """A seed whose output-0 uniform u has logit(u) = ln(u / (1 - u)) closest to 1: (seed, logit)."""
+    best = None
+    for seed in range(base, base + n):
+        u = output_uniform(seed)
+        if 0.0 < u < 1.0:
+            ell = math.log(u / (1.0 - u))
+            if best is None or abs(ell - 1.0) < abs(best[1] - 1.0):
+                best = (seed, ell)
+    return best
+
+
+def probe_margin(greedy, draw, ell: float, lo: float = MARGIN_LO, hi: float = MARGIN_HI,
+                 steps: int = MARGIN_STEPS) -> dict:
+    """The top-1 / top-2 logit margin m of one position, from token ids only. greedy() -> the position's greedy id
+    (top-1); draw(T) -> the id sampled at temperature T with top_k 2, top_p 1 and a seed whose uniform has logit
+    ell. ops/sampling.sample_rows keeps the two candidates and inverts their CDF, so the draw is top-1 iff
+    sigmoid(m / T) > u, i.e. iff m > T * ell: a draw at T = tau / ell tests m > tau. Bisection (geometric) on tau
+    in [lo, hi]. Returns top1, top2 (the one other id seen; None if none or several, see other_ids), the bracket
+    margin_lo < m <= margin_hi (an open side None: m > hi or m <= lo), margin (the bracket's geometric middle),
+    near_tie (m <= CLEAR; None if the bracket straddles it), consistent (at most one other id, and the draws are
+    monotone in tau: a repeatable position) and the draws [tau, id]."""
+    top1, draws = greedy(), []
+
+    def above(tau: float) -> bool:
+        tok = draw(tau / ell)
+        draws.append([float(f"{tau:.6g}"), tok])
+        return tok == top1
+
+    a = b = None
+    if above(hi):
+        a = hi
+    elif not above(lo):
+        b = lo
+    else:
+        a, b = lo, hi
+        for _ in range(steps):
+            c = math.sqrt(a * b)
+            if above(c):
+                a = c
+            else:
+                b = c
+    others = {t for _, t in draws if t != top1}
+    ups = sorted(draws)
+    monotone = all(not (x[1] != top1 and y[1] == top1) for x, y in zip(ups, ups[1:]))
+    rnd = (lambda x: None if x is None else float(f"{x:.4g}"))
+    near = True if b is not None and b <= CLEAR else (False if a is not None and a >= CLEAR else None)
+    return dict(top1=top1, top2=next(iter(others)) if len(others) == 1 else None, other_ids=sorted(others),
+                margin_lo=rnd(a), margin_hi=rnd(b), margin=rnd(math.sqrt(a * b)) if a and b else None,
+                near_tie=near, consistent=len(others) <= 1 and monotone, draws=draws)
+
+
 def cross_group(rows_by_group: dict) -> list:
     """Positions where the decode groups' top-1 differ (identical prompts on every group), with the margins."""
     by_pos = {}
@@ -426,6 +506,42 @@ def _private_bytes(pid: int) -> int:
     return n
 
 
+def _descendants(root: int, exclude_sid: int | None = None) -> list[int]:
+    """Every live descendant of `root` (by parent pid), leaves first, except processes of session `exclude_sid` and
+    their descendants (the service's own session)."""
+    kids: dict[int, list[int]] = {}
+    sids: dict[int, int] = {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            fields = Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split()
+            kids.setdefault(int(fields[1]), []).append(int(p))
+            sids[int(p)] = int(fields[3])
+        except (OSError, IndexError, ValueError):
+            continue
+    out, stack = [], list(kids.get(root, []))
+    while stack:
+        q = stack.pop()
+        if exclude_sid is not None and sids.get(q) == exclude_sid:
+            continue
+        out.append(q)
+        stack.extend(kids.get(q, []))
+    return out[::-1]
+
+
+def kill_client_tree(exclude_sid: int | None, root: int | None = None) -> list[int]:
+    """SIGKILL every descendant of this driver (`root`) outside the service's session: the AgentX client (AIPerf and
+    its workers). The service itself keeps running (its requests are cancelled by the disconnects). The pids killed."""
+    pids = _descendants(os.getpid() if root is None else root, exclude_sid)
+    for q in pids:
+        try:
+            os.kill(q, signal.SIGKILL)
+        except OSError:
+            pass
+    return pids
+
+
 def mem_available() -> int:
     for line in Path("/proc/meminfo").read_text().splitlines():
         if line.startswith("MemAvailable:"):
@@ -444,8 +560,13 @@ class Sampler(threading.Thread):
         self.stop_ev = threading.Event()
         self.mem = dict(mem_available_before=mem_available(), mem_available_min=None, private_peak=0,
                         private_peak_unix=None, processes_peak=0, samples=0)
+        # the host memory guard: the service tree's private bytes above guard_bytes (0: off) -> guard_hit (once) and
+        # on_guard(guard_hit) (the driver: stop the AgentX client); checked every sample
+        self.guard_bytes, self.guard_hit, self.on_guard = 0, None, None
+        self.private_now = None
         self.states: list = []
         self.lock = threading.Lock()
+        self.pools: list | None = None  # /config's pools: each sample then reads their device memory (sysfs)
 
     def run(self):
         while not self.stop_ev.wait(self.period):
@@ -462,13 +583,25 @@ class Sampler(threading.Thread):
         if self.sid is not None:
             pids = _tree(self.sid)
             tot = sum(_private_bytes(p) for p in pids)
+            self.private_now = tot
             if tot > m["private_peak"]:
                 m.update(private_peak=tot, private_peak_unix=time.time())
             m["processes_peak"] = max(m["processes_peak"], len(pids))
+            if self.guard_bytes and tot > self.guard_bytes and self.guard_hit is None:
+                self.guard_hit = dict(private_bytes=tot, guard_bytes=self.guard_bytes, unix=time.time(),
+                                      mem_available=avail, processes=len(pids))
+                log(f"MEMORY GUARD: service private {tot / 1e9:.1f} GB > {self.guard_bytes / 1e9:.1f} GB")
+                if self.on_guard is not None:
+                    self.on_guard(self.guard_hit)
+        hbm = None
+        if self.pools:
+            dm = device_mem(pools=self.pools, categories=False)
+            hbm = {n: v["max_gb"] for n, v in (dm or {}).get("pools", {}).items()} or None
         if self.client is not None:
             st = self.client.state()
             r, dec = router_stats(st), pool_stats(st, "decode")
-            row = dict(t=time.time(), active=st.get("active_requests"), waiting=st.get("waiting_requests"),
+            row = dict(t=time.time(), hbm=hbm, mem=dict(private=self.private_now, avail=avail),
+                       active=st.get("active_requests"), waiting=st.get("waiting_requests"),
                        frontend=st.get("frontend"), spec=st.get("spec"), steps=st.get("steps"),
                        step_wall_s=st.get("step_wall_s"), prefix_cache=st.get("prefix_cache"),
                        router=dict(counters=r.get("counters"), backlog=r.get("backlog"), inflight=r.get("inflight"),
@@ -478,7 +611,7 @@ class Sampler(threading.Thread):
                                    groups=[(g.get("running"), g.get("queued"), g.get("announced"),
                                             sum(g.get("free_blocks") or []), sum(g.get("pinned_blocks") or []))
                                            for g in dec.get("groups", [])],
-                                   retention=dec.get("retention"),
+                                   retention=dec.get("retention"), gc=dec.get("gc"),
                                    async_handoff=dec.get("async_handoff"), arena_io=dec.get("arena_io")),
                        prefill={n: dict(pd=pool_stats(st, n).get("pd"), step_wall_s=pool_stats(st, n).get(
                            "step_wall_s"), steps=pool_stats(st, n).get("steps"),
@@ -490,7 +623,10 @@ class Sampler(threading.Thread):
                                         region_trace=self._new_trace(n + "/region", [
                                             pool_stats(st, n).get("region_trace") or {}]),
                                         profile=pool_stats(st, n).get("profile"),
-                                        chunk_wall_s=pool_stats(st, n).get("chunk_wall_s"))
+                                        chunk_wall_s=pool_stats(st, n).get("chunk_wall_s"),
+                                        admit_wall_s=pool_stats(st, n).get("admit_wall_s"),
+                                        prefix_cache=pool_stats(st, n).get("prefix_cache"),
+                                        gc=pool_stats(st, n).get("gc"))
                                 for n in ("prefill0", "prefill1")})
             with self.lock:
                 self.states.append(row)
@@ -507,31 +643,60 @@ class Sampler(threading.Thread):
         return new
 
 
-def device_mem(root: Path = NEURON_SYSFS) -> dict | None:
-    """The neuron driver's device memory counters (sysfs, bytes) of every visible core: present and peak, plus per
-    category present / peak on the first core of each device; None without the sysfs tree."""
-    cores = sorted(root.glob("neuron*/neuron_core*/stats/memory_usage/device_mem"))
-    if not cores:
+def device_mem(root: Path = NEURON_SYSFS, pools: list | None = None, categories: bool = True) -> dict | None:
+    """The neuron driver's current device memory (sysfs bytes) per logical core and per pool; None without the sysfs
+    tree. Read from each counter's `total`: the current bytes neuron/engine/dryrun.HbmPeak samples for
+    bench_pd_decode's hbm_phase_gb (`present` read ~4 KB on a core holding 25 GB of tensors and `peak` is the
+    driver's lifetime peak: job 224). A logical core (LNC2) sums physical cores 2 (c % 4) and 2 (c % 4) + 1 of device
+    c // 4. `pools` ([{name, chips}], /config's): per pool, the max over its chips' logical cores of the total and of
+    the tensor bytes, and (with `categories`) the per-category bytes of its fullest core."""
+    dirs = sorted(root.glob("neuron*/neuron_core*/stats/memory_usage/device_mem"))
+    if not dirs:
         return None
 
-    def num(p: Path):
+    def num(p: Path) -> int:
         try:
             return int(p.read_text().split()[0])
         except (OSError, ValueError, IndexError):
-            return None
+            return 0
 
-    out = {}
-    for d in cores:
-        core = f"{d.parents[3].name}/{d.parents[2].name}"
-        row = dict(present=num(d / "present"), peak=num(d / "peak"))
-        if d.parents[2].name == "neuron_core0":
-            row["categories"] = {c.name: [num(c / "present"), num(c / "peak")] for c in sorted(d.iterdir())
-                                 if c.is_dir()}
-        out[core] = row
-    present = [v["present"] for v in out.values() if v["present"] is not None]
-    peak = [v["peak"] for v in out.values() if v["peak"] is not None]
-    return dict(cores=len(out), present_max=max(present, default=None), peak_max=max(peak, default=None),
-                per_core=out)
+    cores: dict[int, dict] = {}
+    for d in dirs:
+        dev, pc = int(d.parents[3].name[len("neuron"):]), int(d.parents[2].name[len("neuron_core"):])
+        row = cores.setdefault(dev * 4 + pc // 2, dict(total=0, tensors=0, cat={}))
+        row["total"] += num(d / "total")
+        row["tensors"] += num(d / "tensors" / "total")
+        if categories:
+            for c in d.iterdir():
+                if c.is_dir():
+                    row["cat"][c.name] = row["cat"].get(c.name, 0) + num(c / "total")
+
+    def gb(x: int) -> float:
+        return round(x / 1e9, 3)
+
+    out = dict(cores=len(cores), max_gb=gb(max(r["total"] for r in cores.values())), pools={})
+    for p in pools or []:
+        mine = {c: cores[c] for ch in p.get("chips") or [] for c in range(4 * ch, 4 * ch + 4) if c in cores}
+        if not mine:
+            continue
+        top = max(mine, key=lambda c: mine[c]["total"])
+        out["pools"][p["name"]] = dict(cores=len(mine), max_gb=gb(mine[top]["total"]), core=top,
+                                       tensors_max_gb=gb(max(r["tensors"] for r in mine.values())),
+                                       min_gb=gb(min(r["total"] for r in mine.values())))
+        if categories:
+            out["pools"][p["name"]]["categories_gb"] = {k: gb(v) for k, v in sorted(mine[top]["cat"].items()) if v}
+    return out
+
+
+def hbm_window_max(states: list, t0: float | None = None) -> dict:
+    """Per pool, the max over the sampler's rows (from unix time t0) of its fullest logical core's device memory."""
+    out: dict = {}
+    for row in states:
+        if t0 is not None and row.get("t", 0) < t0:
+            continue
+        for name, v in (row.get("hbm") or {}).items():
+            out[name] = max(out.get(name, 0.0), v)
+    return out
 
 
 class ProfileTrigger(threading.Thread):
@@ -619,7 +784,8 @@ class Service:
         (self.out / "service").mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, FLASHNEXT_PD_DEBUG="1", FLASHNEXT_MTP_ACCEPT=a.accept_mode,
                    FLASHNEXT_MTP_AL_TABLE=json.dumps(AL_TABLE), FLASHNEXT_PD_MTP_SELFTEST=a.mtp_selftest,
-                   FLASHNEXT_PD_ASYNC_HANDOFF="1" if a.async_handoff else "0")
+                   FLASHNEXT_PD_ASYNC_HANDOFF="1" if a.async_handoff else "0", FLASHNEXT_PD_ANNOUNCE=a.announce,
+                   FLASHNEXT_PD_GC_SYNC=a.gc_sync)
         if a.profile_after > 0:
             env["FLASHNEXT_PD_PROFILE_TRIGGER"] = str(self.out / "service" / "profile_trigger.json")
         env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -826,11 +992,87 @@ class Smoke:
                      turn3_cold_decode=info[2].get("c_d") == 0,
                      turn3_vs_single_equal=k is None and len(rows[-1]["tokens"]) == len(single["tokens"]),
                      first_divergence=k)
+            first = dict(turn3=rows[-1]["tokens"], single=single["tokens"])
+            sides = dict(turn3=dict(pool=p2, chip=g2), single=dict(pool=p1, chip=g3))
+            s["digests"] = {name: digest(t) for name, t in first.items()}
+            reps, pairs = self.turn_repeats(si, prompt, n_out, sides, first)
+            s["repeats"] = reps
+            s["repeats_equal"] = all(r["equal"] for r in reps)
+            s["self_consistent"] = {name: all(r[name]["vs_first"] is None for r in reps) for name in sides}
+            # the divergence the probe reads: the original pair's, else the first repeat pair's that differs
+            kd = src = a = b = None
+            for src_i, (a_i, b_i) in [("original", (first["turn3"], first["single"]))] + [
+                    (f"repeat {i + 1}", x) for i, x in enumerate(pairs)]:
+                kd = pair_divergence(a_i, b_i)
+                if kd is not None:
+                    src, a, b = src_i, a_i, b_i
+                    break
+            s["at_divergence"] = None if kd is None else dict(
+                k=kd, source=src, prefix_digest=digest(a[:kd]), turn3_digest=digest(a), single_digest=digest(b),
+                turn3=a[max(0, kd - 2):kd + 4], single=b[max(0, kd - 2):kd + 4], window_from=max(0, kd - 2))
+            s["margin_probe"] = None
+            if kd is not None and self.a.margin_steps > 0:
+                s["margin_probe"] = self.margin_probe(si, prompt, kd, sides, dict(turn3=a, single=b))
             out["sessions"].append(s)
         out["mechanics_ok"] = all(s["turn2_retention"] and s["turn2_prefill_hit"] and s["turn3_cold_decode"]
                                   for s in out["sessions"])
         out["outputs_equal"] = all(s["turn3_vs_single_equal"] for s in out["sessions"])
+        out["repeats_equal"] = all(s["repeats_equal"] for s in out["sessions"])
+        out["probes"] = [dict(session=i, k=s["margin_probe"]["k"], source=s["at_divergence"]["source"],
+                              **{n: {x: s["margin_probe"][n][x] for x in ("top1", "top2", "margin", "near_tie")}
+                                 for n in ("turn3", "single")})
+                         for i, s in enumerate(out["sessions"]) if s["margin_probe"]]
         return out
+
+    def turn_repeats(self, si: int, prompt: list, n_out: int, sides: dict, first: dict) -> tuple[list, list]:
+        """S-P4's pair (turn 3 on its pool and group; the single-shot on turn 1's pool and a third group) run again
+        --turn-repeats times with the same prompt and placement. The prefix cache and decode retention hold the
+        earlier runs, so a repeat's cached / c_d differ from the original's (recorded per side). Per repeat: the
+        pair's own divergence and each side's divergence from its original (None: equal), digests, cached, c_d."""
+        reps, pairs = [], []
+        for r in range(self.a.turn_repeats):
+            got, rids = {}, {}
+            for name, v in sides.items():
+                rids[name] = self.rid(f"mt{si}-r{r + 1}-{name}")
+                got[name] = self.cli.generate(rids[name], prompt, n_out,
+                                              pd=dict(pool=v["pool"], chip=v["chip"], accept="real"))["tokens"]
+                self.settle()
+            dd = debug_done(self.cli.state())
+            kd = pair_divergence(got["turn3"], got["single"])
+            reps.append(dict(equal=kd is None, first_divergence=kd,
+                             **{name: dict(digest=digest(t), vs_first=pair_divergence(t, first[name]),
+                                           cached=dd.get(rids[name], {}).get("cached"),
+                                           c_d=dd.get(rids[name], {}).get("c_d"))
+                                for name, t in got.items()}))
+            pairs.append((got["turn3"], got["single"]))
+        return reps, pairs
+
+    def margin_probe(self, si: int, prompt: list, k: int, sides: dict, toks: dict) -> dict:
+        """Each side's top-1 / top-2 logit margin at output position k (probe_margin): teacher-forced requests of
+        prompt + the common tokens [:k], one output token each (the prefill head's y1 on the side's pool, as
+        decode_pd.oracle_margins reads the prefill path), greedy for top-1, then sampled with top_k 2 at the
+        bisection's temperatures and one fixed seed (margin_seed). Both sides run at once."""
+        seed, ell = margin_seed()
+        pre = prompt + toks["turn3"][:k]
+
+        def side(name: str, pool: int, chip: int) -> dict:
+            n = [0]
+
+            def one(**knobs):
+                n[0] += 1
+                r = self.cli.generate(f"pd16-mt{si}-mp-{name}-{n[0]}", pre, 1,
+                                      pd=dict(pool=pool, chip=chip, accept="real", **knobs))
+                return (r["tokens"] or [None])[0]
+
+            res = probe_margin(one, lambda T: one(sample=[T, 2, 1.0], seed=seed), ell, steps=self.a.margin_steps)
+            gen = toks[name][k] if k < len(toks[name]) else None
+            return dict(res, generated=gen, generated_is_top1=gen == res["top1"], requests=n[0])
+
+        with ThreadPoolExecutor(len(sides)) as ex:
+            futs = {name: ex.submit(side, name, v["pool"], v["chip"]) for name, v in sides.items()}
+            res = {name: f.result() for name, f in futs.items()}
+        self.settle()
+        return dict(k=k, seed=seed, logit_u=round(ell, 6), **res)
 
     # -------------------------------------------------------------- S-P5
     def al_prompts(self) -> list:
@@ -1010,7 +1252,7 @@ def agentx_phase(a, svc: Service, sampler: Sampler, out: Path, deadline: float) 
     spec = {k: (s1.get(k) or 0) - (s0.get(k) or 0) for k in ("verify_steps", "committed_tokens", "drafted_tokens")}
     res = dict(measurement={k: m[k] for k in ("concurrency", "benchmark_duration_s", "public_dataset",
                                               "num_dataset_entries", "random_seed")},
-               wall_s=round(time.time() - t0, 1), error=err, metrics=metrics, spec_delta=spec,
+               started_unix=t0, wall_s=round(time.time() - t0, 1), error=err, metrics=metrics, spec_delta=spec,
                al=round(spec["committed_tokens"] / spec["verify_steps"], 4) if spec["verify_steps"] else None,
                al_groups=al_per_group(pool_stats(st0, "decode"), pool_stats(st1, "decode"), real=False),
                accept_mode=s1.get("accept_mode"), state_after=st1, state_before=st0,
@@ -1020,6 +1262,21 @@ def agentx_phase(a, svc: Service, sampler: Sampler, out: Path, deadline: float) 
                     for g, v in sorted(res["al_groups"].items()))
     log(f"AgentX AL {res['al']} (accept {res['accept_mode']}); per decode group: {per}")
     return res
+
+
+def numa_summary(st: dict) -> dict:
+    """The service's NUMA placement at ready (numa_place): the supervisor's plan and arena prefault (router stats
+    `numa`) and per pool its ranks' nodes, allowed CPUs, memory policies and placement errors (ready info `numa`)."""
+    rep = (st.get("replicas") or [{}])[0]
+    ready = (rep.get("ready") or {}).get("pools") or {}
+    router = ((rep.get("stats") or {}).get("router") or rep.get("router") or {}).get("numa")
+    pools = {}
+    for name, info in ready.items():
+        nm = (info or {}).get("numa") or {}
+        nodes = [n for n in nm.get("node") or [] if n is not None]
+        pools[name] = dict(ranks=len(nm.get("node") or []), nodes=sorted(set(nodes)), cpus=nm.get("cpus"),
+                           policy=nm.get("policy"), errors=nm.get("errors"))
+    return dict(plan=router, pools=pools)
 
 
 def attribution(states: list, chips: int) -> dict:
@@ -1051,8 +1308,71 @@ def attribution(states: list, chips: int) -> dict:
     out["router_counters_delta"] = state_delta((a.get("router") or {}).get("counters") or {},
                                                (b.get("router") or {}).get("counters") or {})
     out["arena_end"] = (b.get("router") or {}).get("arena")
+    out["arena"] = arena_readout(a, b)
     out["async_handoff"] = async_readout(a, b)
     out["prefill_trace"] = prefill_trace_summary(states)
+    out["rank_skew"] = rank_skew_summary(states)
+    return out
+
+
+def rank_skew_summary(states: list) -> dict:
+    """Per prefill pool, the cross-rank host skew per step from the sampled rank_spread entries that carry plan 57
+    Job E's fields (pd_prefill_sched.rank_skew), means over the steps:
+    - host_skew_ms: host_max - host_med (host = pre + build + between + after-chunk wall of a rank), with p50 / p90;
+      pre_skew_ms: pre_max - pre_med (the boundary before prefill_windows, what the other ranks wait out at their
+      first collective);
+    - skew_ms: per host op (pd_prefill_sched.SKEW_OPS) max - median over the ranks;
+    - slow_op: per op, the share of steps whose slowest rank (by host time) was slowest in it (its largest excess
+      over that op's median) and the mean excess on those steps;
+    - between_max_ms / between_med_ms, build_ple_max_ms, build_h2d_max_ms, ple_wait_max_ms: the means of the maxima;
+    - with the per-rank detail (pd_prefill_sched.rank_lists): ple_split_max_ms (ids / gather / decode, the mean of the
+      per-step maxima), minflt (per-step max over ranks: mean / p90 / max; median rank's mean), majflt_max,
+      export_steps (share of steps with an exporting rank), export_host_max_ms (on those steps: the mean of the top
+      exporter's host time) and export_mb_max (its mean MB written), and build_rank_spread_ms (mean of per-step
+      max - min build over the ranks);
+    - numa_balance: the leader's /proc/vmstat NUMA balancing rates (hint faults, migrated pages per second: means).
+    Empty for a pool whose entries predate the fields."""
+    out = {}
+    for n in ("prefill0", "prefill1"):
+        es = [e for s in states for e in ((s.get("prefill") or {}).get(n) or {}).get("rank_spread") or []
+              if "skew" in e]
+        if not es:
+            continue
+        mean = (lambda xs: round(sum(xs) / len(xs), 2) if xs else None)
+        hs = sorted(e["host_max"] - e["host_med"] for e in es)
+        slow = {}
+        for e in es:
+            slow.setdefault(e["slow_op"], []).append(e["slow_op_ms"])
+        out[n] = dict(steps=len(es), host_skew_ms=mean(hs), host_skew_ms_p50=round(hs[len(hs) // 2], 2),
+                      host_skew_ms_p90=round(hs[min(len(hs) - 1, int(0.9 * len(hs)))], 2),
+                      pre_skew_ms=mean([e["pre_max"] - e["pre_med"] for e in es]),
+                      skew_ms={k: mean([e["skew"][k] for e in es]) for k in es[0]["skew"]},
+                      slow_op={k: dict(share=round(len(v) / len(es), 3), excess_ms=mean(v))
+                               for k, v in sorted(slow.items(), key=lambda kv: -len(kv[1]))},
+                      between_max_ms=mean([e["between_max"] for e in es]),
+                      between_med_ms=mean([e["between_med"] for e in es]),
+                      build_ple_max_ms=mean([e["build_ple_max"] for e in es]),
+                      build_h2d_max_ms=mean([e["build_h2d_max"] for e in es]),
+                      ple_wait_max_ms=mean([e["ple_wait_max"] for e in es]))
+        pr = [e for e in es if "per_rank" in e]
+        if pr:
+            fl = sorted(e["minflt_max"] for e in pr)
+            ex = [e for e in pr if e["exporters"]]
+            out[n].update(
+                ple_split_max_ms={k: mean([max(e["per_rank"][f"ple_{k}"]) for e in pr]) for k in ("ids", "gather",
+                                                                                                  "decode")},
+                minflt=dict(max_mean=mean(fl), max_p90=fl[min(len(fl) - 1, int(0.9 * len(fl)))], max=fl[-1],
+                            med_mean=mean([e["minflt_med"] for e in pr])),
+                majflt_max=max(e["majflt_max"] for e in pr), export_steps=round(len(ex) / len(pr), 3),
+                export_host_max_ms=mean([e["exporters"][0][2] for e in ex]),
+                export_mb_max=mean([e["export_mb_max"] for e in ex]),
+                build_rank_spread_ms=mean([max(e["per_rank"]["build"]) - min(e["per_rank"]["build"]) for e in pr]))
+        nb = list({x["t"]: x for s in states  # each sample repeats the last intervals: one per interval
+                   for x in ((s.get("prefill") or {}).get(n) or {}).get("numa_balance") or []}.values())
+        if nb:
+            out[n]["numa_balance"] = dict(intervals=len(nb), hint_faults_per_s=mean([x["hint_faults_per_s"] for x in nb]),
+                                          migrated_per_s=mean([x["migrated_per_s"] for x in nb]),
+                                          pte_updates_per_s=mean([x["pte_updates_per_s"] for x in nb]))
     return out
 
 
@@ -1084,6 +1404,26 @@ def prefill_trace_summary(states: list) -> dict:
     return out
 
 
+def arena_readout(a: dict, b: dict) -> dict | None:
+    """The hand-off arenas over the AgentX window (router state at its first and last sample): capacity and high water
+    (units and GB per TP rank's arena), the allocator's refusals (an extent that did not fit: the request waited in
+    the router's backlog, in prefill HBM; backpressure, never a failure) at the end and in the window, the router's
+    backpressure count in the window and the backlog wait (ms percentiles). None without a router arena."""
+    ra, rb = a.get("router") or {}, b.get("router") or {}
+    end = rb.get("arena")
+    if not end:
+        return None
+    start = ra.get("arena") or {}
+    unit = end.get("unit_bytes") or 0
+    cap, high = end.get("capacity_units") or 0, end.get("high_water_units") or 0
+    return dict(capacity_units=cap, capacity_gb=round(cap * unit / 1e9, 2), high_water_units=high,
+                high_water_gb=round(high * unit / 1e9, 2), high_water_frac=round(high / cap, 3) if cap else None,
+                refused=end.get("refused", 0), refused_window=end.get("refused", 0) - start.get("refused", 0),
+                backpressure_window=(rb.get("counters") or {}).get("backpressure", 0)
+                - (ra.get("counters") or {}).get("backpressure", 0),
+                backlog_ms=(rb.get("latency_ms") or {}).get("backlog_ms"))
+
+
 def async_readout(a: dict, b: dict) -> dict | None:
     """The H2D / D2H concurrency question of the async hand-off (FLASHNEXT_PD_ASYNC_HANDOFF), from two /state samples:
     decode steps with this rank's own staging vs without (if the copies overlap the step, the two are alike), the
@@ -1109,21 +1449,168 @@ def async_readout(a: dict, b: dict) -> dict | None:
     for n in ("prefill0", "prefill1"):
         ax = ((b.get("prefill") or {}).get(n) or {}).get("async_export") or {}
         lx = ax.get("latency_ms") or {}
-        out[n] = dict(exports=ax.get("exports"), sync_exports=ax.get("sync_exports"), launch_ms=lx.get("launch_ms"),
-                      finish_ms=lx.get("finish_ms"), step_ms=lx.get("step_ms"), barrier_ms=lx.get("barrier_ms"))
+        x0 = ((a.get("prefill") or {}).get(n) or {}).get("async_export") or {}
+        ne, nr = ax.get("exports") or 0, ax.get("rounds")  # cumulative (as j243's), then the window's own (plan 57 D)
+        win = {k: (ax.get(k) or 0) - (x0.get(k) or 0) for k in ("exports", "sync_exports", "rounds", "spilled",
+                                                                 "pieces", "exposed_s")}
+        out[n] = dict(exports=ax.get("exports"), sync_exports=ax.get("sync_exports"), max_chunks=ax.get("max_chunks"),
+                      rounds=nr, rounds_per_export=round(nr / ne, 3) if nr is not None and ne else None,
+                      spilled_exports=ax.get("spilled"), max_rounds=ax.get("max_rounds"),
+                      window=dict(win, rounds_per_export=round(win["rounds"] / win["exports"], 3) if win["exports"]
+                                  else None),
+                      launch_ms=lx.get("launch_ms"), finish_ms=lx.get("finish_ms"), step_ms=lx.get("step_ms"),
+                      barrier_ms=lx.get("barrier_ms"),
+                      # export2 (plan 57): the readback in time-boxed pieces between the step's region launches
+                      piece_ms=ax.get("piece_ms"), max_piece_ms=ax.get("max_piece_ms"),
+                      pieces_per_round=round(win["pieces"] / win["rounds"], 2) if win["rounds"] else None,
+                      exposed_ms=lx.get("exposed_ms"), pieces_per_step=lx.get("pieces"))
+        out[n]["window"]["exposed_s"] = round(out[n]["window"]["exposed_s"], 3)
     return out
 
 
 # ---------------------------------------------------------------------------------------------- main
 SUITES = ("oracle", "passkey", "multiturn", "al", "isolation", "records")
 BRIEF = ("passed", "s2_passed", "s3_passed", "y1_equal_all", "error", "seconds", "al", "prefill_reuse",
-         "mechanics_ok", "outputs_equal")
+         "mechanics_ok", "outputs_equal", "repeats_equal", "probes")
+
+
+def sp4_detail(mt: dict) -> str:
+    """The flag's tail: per differing session, the divergence, both sides' probed margins and the repeats."""
+    out = []
+    for i, s in enumerate(mt.get("sessions") or []):
+        if s.get("turn3_vs_single_equal", True):
+            continue
+        mp = s.get("margin_probe") or {}
+        m = {n: (mp.get(n) or {}).get("margin") for n in ("turn3", "single")}
+        out.append(f"session {i} at token {s.get('first_divergence')}: margins turn3 {m['turn3']} single "
+                   f"{m['single']}, repeats equal {s.get('repeats_equal')}, self-consistent {s.get('self_consistent')}")
+    return f" [{'; '.join(out)}]" if out else ""
+
+
+def decode_shape_gate(a, S: dict) -> None:
+    """Before launch: the decode pool's self-test shape (decode_shapes.check) into S["decode_shape"]; with no device
+    pass on record, refuse raises (the job ends before the service starts: j233 lost its slot to a decode self-test
+    that failed at Engine construct on an untested pool shape) and warn adds a flag."""
+    mode = a.decode_shape_check
+    if mode == "auto":
+        mode = "refuse" if a.service_module == SERVICE_MODULE else "off"
+    if mode == "off":
+        S["decode_shape"] = dict(mode=mode)
+        return
+    from .decode_shapes import check
+    from .profiles import PROFILES
+
+    ds = dict(check(PROFILES[a.profile]), mode=mode)
+    S["decode_shape"] = ds
+    if ds["gap"] is None:
+        if ds["key"] is not None:
+            log(f"decode self-test shape {ds['key']}: device-validated by {ds['validated_by']}")
+        return
+    log("!" * 100 + f"\nDECODE SHAPE NOT DEVICE-VALIDATED ({mode}): {ds['gap']}\n" + "!" * 100)
+    if ds["failed_by"] is not None:  # a known device failure: warn does not run it (off does not check)
+        raise RuntimeError(ds["gap"])
+    if mode == "refuse":
+        raise RuntimeError(f"{ds['gap']} (--decode-shape-check warn runs it anyway)")
+    S["flags"].append(f"decode shape not device-validated: {ds['gap']}")
+
+
+SIM_SELFTEST_MODULE = "merlin.serving.qwen3_8_flash_next.service.sim_selftest"
+
+
+def sim_self_test_gate(a, S: dict, timeout: float = 900.0) -> None:
+    """Before launch: the served decode self-test in the NKI CPU simulator (service/sim_selftest.py, ~45 s, a
+    subprocess: the simulator and the kernels' import never live in the driver) into S["sim_self_test"]. A kernel
+    mismatch refuses the launch (a logic regression at the served shape); a skip (no nki) or a crash of the check
+    itself is a flag, not a refusal. It cannot catch a device-only fault (j233, j236 pass it)."""
+    mode = a.sim_self_test
+    if mode == "auto":
+        mode = "on" if a.service_module == SERVICE_MODULE else "off"
+    if mode == "off":
+        S["sim_self_test"] = dict(status="off")
+        return
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run([sys.executable, "-m", a.sim_self_test_module, "--profile", a.profile],
+                           capture_output=True, text=True, timeout=timeout)
+        lines = [ln for ln in p.stdout.splitlines() if ln.startswith("{")]
+        res = json.loads(lines[-1]) if lines else dict(status="error", returncode=p.returncode,
+                                                        tail=(p.stdout + p.stderr)[-2000:])
+    except subprocess.TimeoutExpired:
+        res = dict(status="error", reason=f"timed out after {timeout:.0f} s")
+    res["wall_s"] = round(time.monotonic() - t0, 1)
+    S["sim_self_test"] = res
+    log(f"simulated served decode self-test: {res['status']} ({res['wall_s']} s) "
+        f"{res.get('key') or res.get('reason') or ''}")
+    if res["status"] == "fail":
+        raise RuntimeError(f"simulated served decode self-test failed: {res.get('error')}")
+    if res["status"] != "pass":
+        S["flags"].append(f"simulated decode self-test {res['status']}: "
+                          f"{res.get('reason') or res.get('tail', '')[-300:]}")
+
+
+def pd_geometry_gate(a, S: dict, timeout: float = 600.0) -> None:
+    """Before launch: the P/D record-geometry check of the profile on the CPU (service/pd_geometry.py, a subprocess:
+    the engine modules' import never lives in the driver) into S["pd_geometry"]. A mismatch between the prefill's
+    export geometry and the decode's refuses the launch (j238 passed construct and compiled for 20 min, then the
+    router's ready check refused the decode's G1 / PLE-window state rows); warn runs it anyway with a flag. A crash
+    of the check itself is a flag, not a refusal. The same check builds every pool's warm-up programs (stage lists
+    and region groupings, no compile: pd_geometry.programs); one that cannot be built refuses the launch the same
+    way (j255: every decode rank raised KeyError 'fused_decode' building its MTP self-test's prefill program, 7 min
+    into start-up)."""
+    mode = a.pd_geometry_check
+    if mode == "auto":
+        mode = "refuse" if a.service_module == SERVICE_MODULE else "off"
+    if mode == "off":
+        S["pd_geometry"] = dict(status="off")
+        return
+    t0 = time.monotonic()
+    cmd = [sys.executable, "-m", a.pd_geometry_module, "--profile", a.profile]
+    if a.model_dir and os.path.isfile(os.path.join(a.model_dir, "config.json")):
+        cmd += ["--model-dir", a.model_dir]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        lines = [ln for ln in p.stdout.splitlines() if ln.startswith("{")]
+        res = json.loads(lines[-1]) if lines else dict(status="error", returncode=p.returncode,
+                                                        tail=(p.stdout + p.stderr)[-2000:])
+    except subprocess.TimeoutExpired:
+        res = dict(status="error", reason=f"timed out after {timeout:.0f} s")
+    res["wall_s"], res["mode"] = round(time.monotonic() - t0, 1), mode
+    S["pd_geometry"] = res
+    log(f"P/D record geometry check: {res['status']} ({res['wall_s']} s, model config "
+        f"{res.get('model_config')}, state entries {res.get('state_entries')}, warm-up programs "
+        f"{res.get('programs')})")
+    if res["status"] == "fail":
+        diff = "; ".join(f"{d.get('name') or d['field']}: " + (f"program {d['error']}" if "error" in d else
+                                                               f"prefill {d.get('prefill')} decode {d.get('decode')}")
+                         for d in res["diff"][:6]) + (f"; ... {len(res['diff'])} entries" if len(res["diff"]) > 6
+                                                     else "")
+        log("!" * 100 + f"\nP/D RECORD GEOMETRY MISMATCH ({mode}): {diff}\n" + "!" * 100)
+        if mode == "refuse":
+            raise RuntimeError(f"P/D record geometry mismatch (the decode would refuse the prefill's records at "
+                               f"ready): {diff} (--pd-geometry-check warn runs it anyway)")
+        S["flags"].append(f"P/D record geometry mismatch: {diff}")
+    elif res["status"] != "pass":
+        S["flags"].append(f"P/D record geometry check {res['status']}: "
+                          f"{res.get('reason') or res.get('tail', '')[-300:]}")
 
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR") or "pd16_job_out")
     ap.add_argument("--profile", default="AGENTX_PD16")
+    ap.add_argument("--decode-shape-check", choices=("auto", "refuse", "warn", "off"), default="auto",
+                    help="the decode pool's self-test shape against decode_shapes.VALIDATED before launch: refuse "
+                         "(no launch) or warn (a flag) when no device run passed it; auto: refuse for the real "
+                         "service module, off for any other (a fake engine runs no device self-test)")
+    ap.add_argument("--sim-self-test", choices=("auto", "on", "off"), default="auto",
+                    help="before launch, the served decode self-test in the NKI CPU simulator (service/sim_selftest, "
+                         "~45 s; a mismatch refuses the launch): auto = on for the real service module")
+    ap.add_argument("--sim-self-test-module", default=SIM_SELFTEST_MODULE, help=argparse.SUPPRESS)
+    ap.add_argument("--pd-geometry-check", choices=("auto", "refuse", "warn", "off"), default="auto",
+                    help="before launch, the prefill's and the decode's P/D record geometry from the profile on the "
+                         "CPU (service/pd_geometry, ~1 min): refuse (no launch) or warn (a flag) on a mismatch; "
+                         "auto: refuse for the real service module, off for any other")
+    ap.add_argument("--pd-geometry-module", default=PD_GEOMETRY_MODULE, help=argparse.SUPPRESS)
     ap.add_argument("--service-module", default=SERVICE_MODULE)
     ap.add_argument("--env", action="append", default=[], help="KEY=VALUE for the service (repeatable)")
     ap.add_argument("--port", type=int, default=0)
@@ -1146,6 +1633,10 @@ def parse_args(argv=None):
     ap.add_argument("--passkey-tokens", type=int, default=64)
     ap.add_argument("--turn-ctx", type=int, default=6144)
     ap.add_argument("--turn-tokens", type=int, default=48)
+    ap.add_argument("--turn-repeats", type=int, default=TURN_REPEATS,
+                    help="S-P4: run each turn-3 / single-shot pair again this many times (0: off)")
+    ap.add_argument("--margin-steps", type=int, default=MARGIN_STEPS,
+                    help="S-P4: bisection steps of the margin probe at the first divergence (0: no probe)")
     ap.add_argument("--al-tokens", type=int, default=512)
     ap.add_argument("--al-band", type=lambda v: [float(x) for x in v.split(",")], default=list(AL_BAND),
                     help="S-P5's band for the real AL (reported, not gating; CPU tests: the stub's 1.0)")
@@ -1161,6 +1652,17 @@ def parse_args(argv=None):
     ap.add_argument("--async-handoff", action="store_true",
                     help="FLASHNEXT_PD_ASYNC_HANDOFF=1: imports in rounds inside the decode steps, exports read back "
                          "inside the next prefill step (default: the synchronous hand-off)")
+    ap.add_argument("--mem-guard-gb", type=float, default=1370.0,
+                    help="host memory guard: the service tree's private memory (anon + shmem PSS, the evaluator's "
+                         "host_private) above this many GB stops the AgentX client and records why (0: off; the task's "
+                         "cap is 1,400 GB)")
+    ap.add_argument("--gc-sync", default="",
+                    help="FLASHNEXT_PD_GC_SYNC (pd_rank.SyncGc): '' off (job 224), 1 (128 / 1024 executed steps "
+                         "between full collections in prefill / decode pools, on every rank at once) or 'P,D'")
+    ap.add_argument("--announce", choices=("arrival", "prefilled", "soft"), default="arrival",
+                    help="FLASHNEXT_PD_ANNOUNCE: when the router announces a request to the decode pool (which pins "
+                         "its retention match until the import): at arrival (job 224) or once its prefill is done "
+                         "(job C: prefilled; soft: plus an eviction-priority hint of the match at arrival, no pin)")
     ap.add_argument("--chips", type=int, default=16)
     ap.add_argument("--no-bench", action="store_true")
     ap.add_argument("--agentx-mock", type=float, default=0.0, help="CPU tests: mock_agentx for this many seconds")
@@ -1170,6 +1672,10 @@ def parse_args(argv=None):
                          "seconds into AIPerf's warm-up (never in the profiling phase; 0: off)")
     ap.add_argument("--profile-steps", type=int, default=10)
     ap.add_argument("--profile-pool", default="prefill0")
+    ap.add_argument("--job", default="A", help="the plan's job letter, recorded in summary.json")
+    ap.add_argument("--prediction", default="",
+                    help="JSON over the frozen PREDICTION (job A's): tput_per_chip, go, kill and a note, e.g. job C's "
+                         "simulator prediction frozen in its submit note")
     return ap.parse_args(argv)
 
 
@@ -1179,9 +1685,18 @@ def main(argv=None) -> int:
     deadline = t_start + a.job_seconds
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    S = dict(plan=57, job="A", prediction=PREDICTION, started_unix=time.time(), args=vars(a), suites={}, kills=[],
+    pred = dict(PREDICTION, **json.loads(a.prediction)) if a.prediction else dict(PREDICTION)
+    S = dict(plan=57, job=a.job, prediction=pred, started_unix=time.time(), args=vars(a), suites={}, kills=[],
              flags=[])
     sampler = Sampler(a.sample_period, out / "state_samples.jsonl")
+    sampler.guard_bytes = int(a.mem_guard_gb * 1e9)
+
+    def on_guard(hit):  # during AgentX (the sampler polls the service only then): stop the client, keep the service
+        if sampler.client is not None:
+            hit["killed_client_pids"] = kill_client_tree(sampler.sid)
+            log(f"MEMORY GUARD: AgentX client stopped ({len(hit['killed_client_pids'])} processes)")
+
+    sampler.on_guard = on_guard
     sampler.start()
     svc = Service(a, out)
 
@@ -1191,6 +1706,9 @@ def main(argv=None) -> int:
         write(out / "summary.json", S)
 
     try:
+        decode_shape_gate(a, S)
+        pd_geometry_gate(a, S)
+        sim_self_test_gate(a, S)
         svc.launch()
         sampler.sid = svc.proc.pid
         S["ready_s"] = round(svc.wait_ready(a.ready_timeout), 1)
@@ -1198,8 +1716,13 @@ def main(argv=None) -> int:
         S["config"] = svc.client.get("/config")[1]
         st = svc.client.state()
         S["ready_info"] = (st.get("replicas") or [{}])[0].get("ready")
+        S["numa"] = numa_summary(st)
+        log(f"NUMA placement: {json.dumps(S['numa'])}")
         write(out / "state_ready.json", st)
-        S["device_mem"] = dict(ready=device_mem())
+        S["device_mem"] = dict(ready=device_mem(pools=S["config"].get("pools")))
+        sampler.pools = S["config"].get("pools")
+        at_ready = {k: v.get("max_gb") for k, v in (S["device_mem"]["ready"] or {}).get("pools", {}).items()}
+        log(f"device memory at ready (GB, fullest core per pool): {json.dumps(at_ready)}")
         svc_log = (out / "service.log").read_text(errors="replace")
         dec_cfg = next((p for p in S["config"].get("pools", []) if p.get("role") == "decode"), {})
         S["acceptance"] = check_acceptance(svc_log, int(dec_cfg.get("world") or 0), a.accept_mode, AL_TABLE)
@@ -1236,17 +1759,36 @@ def main(argv=None) -> int:
             log(f"suite {name}: {json.dumps(brief)}")
             save()
         gate = bench_gate(S) if not a.no_bench else None
-        if gate:
+        if sampler.guard_hit is not None:
+            S["agentx"] = dict(skipped=f"memory guard before AgentX: {json.dumps(sampler.guard_hit)}")
+            log("AgentX phase SKIPPED: memory guard")
+        elif gate:
             S["agentx"] = dict(skipped=f"decode not settled by the smoke (stop before C144, hand back): {gate}")
             log(f"AgentX phase SKIPPED: {gate}")
         elif not a.no_bench and svc.alive():
             log("AgentX phase")
             S["agentx"] = agentx_phase(a, svc, sampler, out, deadline)
+            if sampler.guard_hit is not None:  # the guard stopped the client mid-run: the result is not a number
+                S["agentx"]["memory_guard"] = sampler.guard_hit
             with sampler.lock:
                 states = list(sampler.states)
             write(out / "state_timeline.json", states)
             S["attribution"] = attribution(states, a.chips)
-            S.setdefault("device_mem", {})["after_agentx"] = device_mem()
+            if (S["attribution"] or {}).get("arena"):
+                log("arena: " + json.dumps(S["attribution"]["arena"]))
+            ah = (S["attribution"] or {}).get("async_handoff") or {}
+            for n in ("prefill0", "prefill1"):
+                if ah.get(n):
+                    log(f"async export {n}: " + json.dumps({k: ah[n].get(k) for k in (
+                        "max_chunks", "exports", "sync_exports", "rounds", "rounds_per_export", "spilled_exports",
+                        "max_rounds", "piece_ms", "pieces_per_round", "max_piece_ms", "exposed_ms", "window")}))
+            for n, v in ((S["attribution"] or {}).get("rank_skew") or {}).items():
+                log(f"rank skew {n}: " + json.dumps({k: v.get(k) for k in (
+                    "steps", "host_skew_ms", "pre_skew_ms", "skew_ms", "slow_op", "between_max_ms", "build_ple_max_ms",
+                    "build_h2d_max_ms", "ple_wait_max_ms")}))
+            S.setdefault("device_mem", {})["after_agentx"] = device_mem(pools=S["config"].get("pools"))
+            S["device_mem"]["agentx_max_gb"] = hbm_window_max(states, S["agentx"].get("started_unix"))
+            log(f"device memory over AgentX (max per pool): {json.dumps(S['device_mem']['agentx_max_gb'])}")
             save()
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
@@ -1299,21 +1841,27 @@ def verdict(S: dict) -> None:
             kills.append(f"{name}: {v.get('error') or key + ' false'}")
     mt = su.get("multiturn") or {}
     if mt and not mt.get("error") and not mt.get("outputs_equal", True):
-        flags.append("S-P4: turn 3 differs from its single-shot (see first_divergence)")
+        flags.append("S-P4: turn 3 differs from its single-shot (see first_divergence)" + sp4_detail(mt))
     ax = S.get("agentx") or {}
     m = ax.get("metrics") or {}
     if ax:
         tpc = m.get("tput_per_chip")
         S["tput_per_chip"] = tpc
-        if ax.get("skipped") or ax.get("error") or not m:
+        g = ax.get("memory_guard")
+        if g:
+            kills.append(f"memory guard: service private {g['private_bytes'] / 1e9:.1f} GB > "
+                         f"{g['guard_bytes'] / 1e9:.1f} GB; AgentX client stopped (no number)")
+            S["go"] = False
+        elif ax.get("skipped") or ax.get("error") or not m:
             kills.append(f"AgentX phase: {ax.get('skipped') or ax.get('error') or 'no metrics'}")
         else:
             if not m.get("valid"):
                 flags.append(f"AgentX run invalid: {m.get('invalid_reasons')}")
-            S["go"] = bool(tpc and tpc >= PREDICTION["go"])
-            if tpc is not None and tpc < PREDICTION["kill"]:
-                kills.append(f"tput_per_chip {tpc:.0f} < kill {PREDICTION['kill']:.0f} (attribute it)")
-            S["vs_prediction"] = None if not tpc else round(tpc / PREDICTION["tput_per_chip"], 4)
+            pred = S.get("prediction") or PREDICTION
+            S["go"] = bool(tpc and tpc >= pred["go"])
+            if tpc is not None and tpc < pred["kill"]:
+                kills.append(f"tput_per_chip {tpc:.0f} < kill {pred['kill']:.0f} (attribute it)")
+            S["vs_prediction"] = None if not tpc else round(tpc / pred["tput_per_chip"], 4)
         if ax.get("al") is not None and abs(ax["al"] - 2.06) > 0.02 * 2.06:
             flags.append(f"AgentX synthetic AL {ax['al']} outside 2% of 2.06")
     fe = ((ax.get("state_after") or {}).get("frontend") or {})

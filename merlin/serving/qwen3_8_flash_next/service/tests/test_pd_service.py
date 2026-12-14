@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from merlin.serving.qwen3_8_flash_next.service import lifecycle
+from merlin.serving.qwen3_8_flash_next.service.pd_rank import EXPORT_ASYNC_CHUNKS
 
 from .pd_fake_engine import pd_expected
 
@@ -112,13 +113,18 @@ def prompt_of(seed, n):
     return [rnd.randrange(100, 50000) for _ in range(n)]
 
 
-@pytest.fixture(scope="module", params=["sync", "async"])
+@pytest.fixture(scope="module", params=["sync", "async", "async-prefilled"])
 def service(tmp_path_factory, request):
     """One service per hand-off mode: the synchronous one and FLASHNEXT_PD_ASYNC_HANDOFF=1 (imports in rounds inside
-    the decode steps, exports read back inside the next prefill step); the tests below hold for both."""
+    the decode steps, exports read back inside the next prefill step), the latter also with
+    FLASHNEXT_PD_ANNOUNCE=prefilled (job C's: the decode pool hears of a request once its prompt is done); the tests
+    below hold for all three."""
+    mode, _, announce = request.param.partition("-")
+    gc_sync = "2,3" if announce else ""  # job C's variant also collects in step with the pool (pd_rank.SyncGc)
     svc = Service(tmp_path_factory.mktemp("pd_service"), options=dict(arena_units=48),
-                  env=dict(FLASHNEXT_PD_ASYNC_HANDOFF="1" if request.param == "async" else "0"))
-    svc.mode = request.param
+                  env=dict(FLASHNEXT_PD_ASYNC_HANDOFF="1" if mode == "async" else "0",
+                           FLASHNEXT_PD_ANNOUNCE=announce or "arrival", FLASHNEXT_PD_GC_SYNC=gc_sync))
+    svc.mode, svc.announce, svc.gc_sync = mode, announce or "arrival", gc_sync
     try:
         svc.wait_ready()
         yield svc
@@ -143,11 +149,13 @@ def test_config_reports_the_pools(service):
         assert info["pd"]["role"] == ("decode" if name == "decode" else "prefill")
         assert info["pd_selftest"]["ok"] and info["pd"]["kv_shards"] == 2 and info["pd"]["tp"] == 2
         assert info["impls"] == {}  # every pool states its EngineConfig.impls in full (the fake profiles set none)
+    assert ready["announce"] == service.announce
     dec = ready["pools"]["decode"]
     pre = [ready["pools"][n] for n in ("prefill0", "prefill1")]
     if service.mode == "async":  # the staging buffers, the staged import's and the export halves' self-tests
         assert dec["pd"]["async_handoff"]["staging_bytes"] > 0 and dec["pd_selftest"]["async"]["chunks"] >= 1
-        assert all(p["pd"]["async_handoff"]["max_chunks"] == 16 and p["pd_selftest"]["async"] for p in pre)
+        assert all(p["pd"]["async_handoff"]["max_chunks"] == EXPORT_ASYNC_CHUNKS == 21 for p in pre)
+        assert all(p["pd_selftest"]["async"]["spill"] and p["pd_selftest"]["async"]["max_chunks"] == 21 for p in pre)
     else:
         assert dec["pd"]["async_handoff"] is None and "async" not in dec["pd_selftest"]
         assert all(p["pd"]["async_handoff"] is None and "async" not in p["pd_selftest"] for p in pre)
@@ -177,6 +185,29 @@ def test_concurrent_requests_are_exact(service):
         assert d["latency_ms"]["import_step_ms"].get("n", 0) == 0
     else:
         assert "async_handoff" not in d and d["latency_ms"]["import_step_ms"].get("n", 0) > 0
+
+
+def test_pools_report_their_gc_pauses(service):
+    """Every pool's leader reports its process's GC pauses since start (histogram, full collections); with
+    FLASHNEXT_PD_GC_SYNC the automatic collector is off and full collections ran at the step intervals."""
+    for i in range(3):
+        p = prompt_of(700 + i, 1500)
+        assert service.generate(f"gc{i}", p, 8)[0] == pd_expected(p, 8)
+    pools = service.router()["replicas"][0]["stats"]["pools"]
+    fulls = 0
+    for name in ("prefill0", "prefill1", "decode"):
+        g, total = pools[name]["gc"], pools[name]["steps"]["total"]  # the same stats() call: consistent
+        assert sum(g["hist"].values()) == g["n"] and g["frozen"] > 0, (name, g)  # warm_rank froze the start-up heap
+        if service.gc_sync:  # one full collection per crossing of the executed-step count (>=: start-up ones)
+            every = 3 if name == "decode" else 2
+            assert g["sync_every"] == every and not g["auto"] and g["full_n"] >= total // every, (name, g, total)
+            fulls += g["full_n"]
+            if name != "decode":  # every rank collected at the same executed steps: equal counts at every gather
+                sp = pools[name]["rank_spread"]
+                assert all(e["gc_full_agree"] and e["ranks"] == 4 for e in sp), sp
+        else:
+            assert g["sync_every"] == 0 and g["auto"], (name, g)
+    assert fulls >= 1 or not service.gc_sync
 
 
 def test_multi_turn_reuses_decode_retention(service):
@@ -236,6 +267,20 @@ def test_a_hung_pool_fails_the_whole_service(tmp_path):
         svc.stop()
 
 
+def test_a_failed_decode_pool_check_refuses_to_serve(tmp_path):
+    """Plan 56's whole-pool check at ready (Engine.decode_pool_check) failing on one decode rank: start-up fails in
+    warm-up with the bad layer and blocks in the log (the service never serves wrong keys). The check is opt-in
+    (EngineConfig.decode_pool_check, off in the served profiles: test_a_failed_mtp_self_test_gates_or_reports)."""
+    svc = Service(tmp_path, options=dict(pool_check_fail=True))
+    try:
+        code = svc.proc.wait(180)
+        out = svc.output()
+        assert code == lifecycle.EXIT_WARMUP, (code, out[-3000:])
+        assert "qsa decode pool check failed" in out and "qsa_cache.L7" in out and "24001" in out, out[-3000:]
+    finally:
+        svc.stop()
+
+
 @pytest.mark.parametrize("mode", ["gate", "report"])
 def test_a_failed_mtp_self_test_gates_or_reports(tmp_path, mode):
     """Plan 56's decode MTP protocol self-test failing (as on jobs 215 and 217): gate fails start-up with the report in
@@ -253,7 +298,63 @@ def test_a_failed_mtp_self_test_gates_or_reports(tmp_path, mode):
         assert ready["ok"] is False and ready["mode"] == "report" and "group 1 tokens differ" in ready["error"]
         assert ready["report"]["passed"] is False
         assert "probe" not in ready  # the traced re-run is opt-in (FLASHNEXT_PD_MTP_PROBE=1)
+        assert svc.get("/state")[1]["replicas"][0]["ready"]["pools"]["decode"]["pool_check"] is None  # opt-in: off
         toks, _ = svc.generate("m", prompt_of(710, 120), 16)
         assert toks == pd_expected(prompt_of(710, 120), 16)
     finally:
         svc.stop()
+
+
+def test_numa_placement_end_to_end(tmp_path):
+    """Plan 57 Job E: with the profile's numa_place on (the fake's option) and a core table (a fake neuron-ls: the
+    first prefill chip on the node whose CPUs this test may use, the second prefill chip on another node when the
+    host has one, the decode chip with the first), the real supervisor places every rank at spawn: the ready info
+    reports each pool's ranks' nodes, CPUs and MPOL_PREFERRED policies (a rank whose node's CPUs are not allowed is
+    reported, not moved: node None, what it got); the arenas' halves are bound to the two prefill pools' nodes and prefaulted before serving,
+    the second pool allocating from the top. Outputs exact."""
+    from merlin.serving.qwen3_8_flash_next.service import numa_place as NP
+
+    from .test_numa_place import fake_neuron_ls, online_nodes
+
+    allowed = os.sched_getaffinity(0)
+    nodes = online_nodes()
+    a = next(n for n in nodes if set(NP.node_cpus(n)) & allowed)
+    b = next((n for n in nodes if n != a), a)
+    exe = fake_neuron_ls(tmp_path, [(range(0, 4), a), (range(4, 8), b), (range(8, 12), a)])
+    svc = Service(tmp_path, options=dict(arena_units=48, numa_place=True), env=dict(FLASHNEXT_NEURON_LS=exe))
+    try:
+        svc.wait_ready()
+        rng = random.Random(3)
+        reqs = {f"n{i}": (prompt_of(4000 + i, rng.choice([300, 900, 1500])), 5) for i in range(10)}
+        with ThreadPoolExecutor(5) as ex:
+            got = dict(zip(reqs, ex.map(lambda kv: svc.generate(kv[0], *kv[1]), reqs.items())))
+        for rid, (p, m) in reqs.items():
+            assert got[rid] == (pd_expected(p, m), "length"), rid
+        st = svc.router()
+        rep = st["replicas"][0]
+        pools = rep["ready"]["pools"]
+        assert pools["prefill0"]["numa"]["node"] == [a] * 4 and pools["prefill0"]["numa"]["policy"] == [f"preferred:{a}"]
+        assert pools["decode"]["numa"]["policy"] == [f"preferred:{a}"] and not pools["decode"]["numa"]["errors"]
+        p1 = pools["prefill1"]["numa"]
+        if b != a:  # prefill1's node: its CPUs are not this test's to use, reported and left alone (on no node)
+            assert p1["node"] == [None] * 4 and len(p1["errors"]) == 4 and p1["policy"] == ["default"], p1
+        else:
+            assert p1["node"] == [b] * 4, p1
+        r = rep["stats"]["router"]
+        plan = r["numa"]
+        assert plan["on"] and plan["pools"] == dict(prefill0=[a], prefill1=[b], decode=[a]), plan
+        if b != a:
+            ar = plan["arenas"]
+            assert plan["arena_top"] == dict(prefill0=False, prefill1=True) and ar["bound"] and not ar["errors"], ar
+            assert ar["populated"] == ar["bytes"] > 0 and ar["s"] is not None, ar
+            assert r["arena_touched_bytes"] == [48 * pd_arena_unit()] * len(r["arena_touched_bytes"])
+            assert r["arena"]["top_water_units"] > 0 and r["arena"]["high_water_units"] > 0, r["arena"]
+    finally:
+        code = svc.stop()
+        assert code == lifecycle.EXIT_OK, (code, svc.output()[-3000:])
+
+
+def pd_arena_unit() -> int:
+    from merlin.serving.qwen3_8_flash_next.service.pd_arena import UNIT
+
+    return UNIT
