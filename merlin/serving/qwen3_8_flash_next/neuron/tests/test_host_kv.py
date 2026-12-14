@@ -8,7 +8,8 @@ import torch
 from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
 
 
-def pools(nb=300, slots=6, bank=3, layers=3, ring=4, seed=0):
+def pools(nb=300, slots=6, bank=3, layers=3, ring=4, seed=0, kinds=H.HOST_KV_KINDS, caches=None):
+    """caches: a list that receives each layer's whole cache dict (raw rows included whatever `kinds` is)."""
     g = torch.Generator().manual_seed(seed)
 
     def rnd(*shape, dtype=torch.bfloat16):
@@ -18,7 +19,9 @@ def pools(nb=300, slots=6, bank=3, layers=3, ring=4, seed=0):
     for _ in range(layers):
         cache = {"k": rnd(nb, 32, 1, 256), "v": rnd(nb, 32, 1, 256), "raw": rnd(nb, ring, 128),
                  "comp": rnd(nb, 8, 128)}
-        kv += [cache[k] for k in H.HOST_KV_KINDS]
+        kv += [cache[k] for k in kinds]
+        if caches is not None:
+            caches.append(cache)
     sp = {"gdn_conv.L0": rnd(slots, 160, 3, dtype=torch.float32), "gdn_ssm.L0": rnd(slots, 2, 16, 16, dtype=torch.float32),
           "gdn_conv.L1": rnd(slots, 160, 3, dtype=torch.float32), "gdn_ssm.L1": rnd(slots, 2, 16, 16, dtype=torch.float32),
           "ple_conv.L1": rnd(slots, 9, 64)}
@@ -26,10 +29,11 @@ def pools(nb=300, slots=6, bank=3, layers=3, ring=4, seed=0):
     return kv, sp, bp
 
 
-def store(kv, sp, bp, shard=1, shards=4, units=400, chunk=8):
+def store(kv, sp, bp, shard=1, shards=4, units=400, chunk=8, reserve=0):
     unit = sum(p[0].numel() for p in kv) * 2
     return H.HostKV(kv, sp, bp, shard=shard, shards=shards, budget_bytes=units * unit, device="cpu",
-                    compile_fn=lambda f: f, wait_fn=lambda x: None, chunk=chunk, log=lambda *a: None)
+                    compile_fn=lambda f: f, wait_fn=lambda x: None, chunk=chunk, log=lambda *a: None,
+                    reserve_bytes=reserve * unit)
 
 
 def block_rows(kv, lb):
@@ -117,3 +121,146 @@ def test_self_test_passes_and_catches_a_corrupt_copy(monkeypatch):
     h2._scatter = bad_scatter
     with pytest.raises(RuntimeError, match="self-test failed"):
         h2.self_test(list(range(1, 17)), (1, 2), None)
+
+
+def test_reservation_and_set_cap():
+    """The arena is the reservation; cap_units (the serving budget) moves within it: a hard cap either way."""
+    kv, sp, bp = pools()
+    h = store(kv, sp, bp, shard=0, shards=1, units=20, chunk=8, reserve=40)
+    assert h.cap_units == 20 and h.reserve_units == 40 and h.arena.shape[0] == 40
+    assert h.layout()["reserve_units"] == 40
+    h.spill([(10 + j, j) for j in range(20)])
+    with pytest.raises(AssertionError, match="over budget"):
+        h.spill([(40, 99)])
+    h.set_cap(30)
+    h.spill([(40 + j, 100 + j) for j in range(10)])
+    assert h.units_used == 30 and h.blocks[109] == 29
+    with pytest.raises(AssertionError, match="above the new cap"):
+        h.set_cap(25)
+    with pytest.raises(AssertionError):
+        h.set_cap(41)  # beyond the reservation
+    h.free_ids(list(range(100, 110)) + list(range(18)), [])
+    h.set_cap(h.state_units + 1)  # 2 units (state_units 1 here), both held
+    with pytest.raises(AssertionError, match="over budget"):
+        h.spill([(40, 200)])
+    assert store(kv, sp, bp, units=20).reserve_units == 20  # default: the reservation is the budget
+
+
+def test_no_raw_units_round_trip_and_leave_raw_rows_alone():
+    """EngineConfig.host_kv_raw False: units of k, v and compressed keys only (2.9% smaller at the served layout); a
+    round trip is bit-exact for those and a fill never writes the destination blocks' raw-key ring rows."""
+    caches = []
+    kv, sp, bp = pools(kinds=H.HOST_KV_KINDS_NORAW, caches=caches)
+    h = store(kv, sp, bp, shard=0, shards=1, chunk=8)
+    assert h.unit_bytes == 3 * (2 * 32 * 256 + 8 * 128) * 2 and len(kv) == 9
+    # PD_PREFILL_4C_MTP per rank: 13 QSA pools (one KV head each) of k, v (2 x 32 x 256), comp (8 x 128) and a raw ring
+    # of 4 x 128 bf16 rows per block
+    served_raw, served_noraw = 465_920, 452_608
+    assert served_noraw == 13 * (2 * 32 * 256 + 8 * 128) * 2 and served_raw - served_noraw == 13 * 4 * 128 * 2
+    src, dst = list(range(1, 21)), list(range(101, 121))
+    want = {lb: [c[k][lb].clone() for c in caches for k in H.HOST_KV_KINDS_NORAW] for lb in src}
+    raw_before = [c["raw"].clone() for c in caches]
+    h.spill([(gb, 500 + j) for j, gb in enumerate(src)])
+    h.fill([(500 + j, gb) for j, gb in enumerate(dst)])
+    for j, gb in enumerate(dst):
+        assert all(torch.equal(p[gb], w) for p, w in zip(kv, want[src[j]]))
+    assert all(torch.equal(c["raw"], r) for c, r in zip(caches, raw_before))
+    h.free_ids([500 + j for j in range(len(src))], [])
+    h.self_test(list(range(150, 166)), (1, 2), 0, to_bank=lambda s_, e: [bp[k].__setitem__(e, sp[k][s_]) for k in sp])
+    assert all(torch.equal(c["raw"], r) for c, r in zip(caches, raw_before))
+
+
+def test_restore_at_a_32_aligned_depth_never_reads_the_raw_ring():
+    """Why no-raw units are exact: a request restored to a 32-aligned depth from k, v and compressed keys only (its
+    blocks' raw-key ring rows garbage) and continued with chunks that end mid-group, resume mid-group and complete
+    groups writes the same compressed keys, bit for bit, as the same request computed whole (ops/qsa.py
+    `indexer_compress_write`). Control: resuming at a depth that is not a group boundary does read the ring."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as Q
+
+    g = torch.Generator().manual_seed(7)
+    w = {"idx_k_ln": (1 + 0.1 * torch.randn(128, generator=g)).to(torch.bfloat16)}
+    tab = Q.make_rope_table(1024)
+    ring = Q.ring_width(2)
+    cache = Q.new_cache(64, 1, ring=ring)
+    raw = (torch.randn(256, 128, generator=g) * 2).to(torch.bfloat16)
+
+    def run(bt, chunks, start=0):
+        bt = torch.tensor([bt], dtype=torch.int32)
+        for n, T in chunks:
+            pos = torch.arange(start, start + T).view(1, T)
+            Q.indexer_compress_write(cache, w, tab, bt, pos, raw[start:start + T], pos[:, 0] // 4,
+                                     T // 4 + 1, torch.tensor([start + n]))
+            start += n
+
+    whole, src, dst = [1, 2, 3, 4, 5, 6], [11, 12, 13, 14], [21, 22, 23, 24, 25, 26]
+    tail = [(42, 48), (22, 32), (60, 64)]  # 64 -> 106 (ends mid-group) -> 128 (resumes mid-group) -> 188
+    run(whole, [(64, 64)] + tail)
+    run(src, [(64, 64)])
+    for a, b in zip(src[:2], dst[:2]):  # the restore: k, v, comp copied (here: comp), the ring left as garbage
+        cache["comp"][b] = cache["comp"][a]
+        cache["raw"][b] = (torch.randn(ring, 128, generator=g) * 50).to(torch.bfloat16)
+    run(dst, tail, start=64)
+    for a, b in zip(whole, dst):
+        assert torch.equal(cache["comp"][a], cache["comp"][b]), (a, b)
+    # control: a resume at 62 (inside group 15) reads tokens 60, 61 from the ring of a garbage block
+    ctl = [31, 32, 33, 34]
+    run(ctl[:2], [(32, 32)])
+    cache["comp"][ctl[1]] = cache["comp"][2]
+    cache["raw"][ctl[1]] = (torch.randn(ring, 128, generator=g) * 50).to(torch.bfloat16)
+    run(ctl, [(2, 4)], start=60)  # tokens 60, 61 again (fresh) would match; resume at 62 instead:
+    cache["raw"][ctl[1]] = (torch.randn(ring, 128, generator=g) * 50).to(torch.bfloat16)
+    run(ctl, [(10, 16)], start=62)
+    assert not torch.equal(cache["comp"][ctl[1]][7], cache["comp"][2][7])  # group 15 = block 1's last group
+
+
+def test_restore_stager_matches_fill_and_paces_its_buffers(monkeypatch):
+    """RestoreStager (FLASHNEXT_PD_ASYNC_RESTORE): queued restores issued one slice per `between` piece write the same
+    bytes as HostKV.fill; a staging buffer last used at piece p takes its next slice from piece p + lag + 1 on (3
+    buffers, lag 4: 3 chunks per 5 pieces, no early wait), the state slice needs no buffer; drain issues the rest at
+    once; a new step frees every buffer from piece 0."""
+    kv, sp, bp = pools(nb=600, slots=6)
+    ref = [p.clone() for p in kv]
+    h = store(kv, sp, bp, shard=0, shards=1, units=500, chunk=8)
+    src = list(range(1, 81))  # 10 chunks of 8
+    h.spill([(gb, 1000 + j) for j, gb in enumerate(src)], (3, 7))
+    want_state = {k: p[3].clone() for k, p in sp.items()}
+    waits = []
+    h.wait = lambda out: waits.append(out)
+    st = H.RestoreStager(h, lag=4, nbuf=3)
+    dst = list(range(201, 281))
+    st.add([(1000 + j, gb) for j, gb in enumerate(dst)], (7, 5))
+    st.new_step()
+    issued = []
+    for p in range(40):
+        st.tick()
+        n0 = st.stats["slices"]
+        more = st.piece()
+        if st.stats["slices"] > n0:
+            issued.append(p + 1)  # tick() counted this piece
+        if not more:
+            break
+    # pieces 1, 2, 3 (buffers 0, 1, 2), then buffer 0 is free at 1 + 5 = 6, ...; the state slice right after the last
+    assert issued[:6] == [1, 2, 3, 6, 7, 8] and len(issued) == 11 and st.stats["waits_early"] == 0
+    assert not st.pending and st.stats["slices"] == 11
+    for j, gb in enumerate(dst):
+        assert all(torch.equal(p[gb], r[src[j]]) for p, r in zip(kv, ref))
+    assert all(torch.equal(sp[k][5], want_state[k]) for k in sp)
+    # a second restore: drained at once (unpaced, the waits may be early), new step frees the buffers
+    st.add([(1000 + j, gb) for j, gb in enumerate(range(301, 381))])
+    st.drain()
+    assert not st.pending and st.stats["slices_late"] == 10 and st.stats["waits_early"] > 0
+    assert all(torch.equal(p[300 + j + 1], r[src[j]]) for j in range(80) for p, r in zip(kv, ref))
+    st.new_step()
+    st.add([(1000, 400)])
+    st.tick()
+    assert st.piece() is False and st.stats["slices"] == 22  # piece 1 of a new step: buffer free at once
+
+
+def test_self_test_runs_the_stager_path():
+    kv, sp, bp = pools()
+    h = store(kv, sp, bp, shard=1, shards=4, chunk=8)
+    st = H.RestoreStager(h, lag=4)
+    h.self_test(list(range(1, 17)), (1, 2), 0, to_bank=lambda s, e: [bp[k].__setitem__(e, sp[k][s]) for k in sp],
+                fill_b=st.fill_now)
+    assert st.stats["restores"] == 2 and st.stats["slices"] == 2  # the 8 blocks (one chunk), then the state
+    assert H.async_restore_enabled({"FLASHNEXT_PD_ASYNC_RESTORE": "1"}) and not H.async_restore_enabled({})

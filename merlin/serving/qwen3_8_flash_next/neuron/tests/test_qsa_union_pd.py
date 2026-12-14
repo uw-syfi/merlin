@@ -17,6 +17,12 @@ kv_shards 4:
   outputs carry its sink row (NTP + 1 rows; NTP for r3); the diagnostic entries (compute only,
   gathers only) run;
 - the self-test on an engine's (empty) pools passes on the simulated kernels and leaves them all zero;
+- two key halves (plan 60, the 262,144 bucket): `merge_halves` is the exact LSE join and returns half 0's (o, m, l)
+  bit for bit where half 1 saw nothing (half 1's where half 0 did); the host reference split into halves (half 1's
+  positions shifted) and merged equals the full-width reference, shallow rows bit for bit; the plan kernel with a
+  negative pbase (half 1 of a chunk below C / 2); the two-half self-test (`union_pd_self_test` at C 262,144:
+  shallow, straddling and deep chunks on both shards, the halves vs the host reference at HALF_TOL and the shallow
+  rows bitwise the one-pass union of the 131,072 bucket) passes on the simulated kernels;
 - the mask generators: j94's re-shard to kv_shards 2 keeps every bit, and the fitted masks' per-tile unions follow
   the fit;
 - every kernel lowers to BIR and compiles with neuronx-cc (trn2, LNC2) at the engine's shapes, in a fresh temp dir:
@@ -159,6 +165,21 @@ def test_prep_kernel(T, NL):
         assert U[0] == 0 and U[1] == 3 and U[3] == min(NL, 5130)
 
 
+@pytest.mark.parametrize("lookup", UK.PREP_LOOKUPS)
+@pytest.mark.parametrize("T,NL", [(128, 16384), (512, 8192)])
+def test_prep_kernel_lookups(lookup, T, NL):
+    """Plan 56: every block lookup of the prep kernel (the original gather, separate tensors with an explicit
+    dependency, 512-column chunks) gives the reference records on random selections and tables (several chunks:
+    NL / 8 = 2,048 / 1,024 table entries)."""
+    rng = np.random.default_rng(7 * T + NL)
+    sel = rng.random((T, NL)) < 0.03
+    sel[20:30, rng.integers(0, NL, 600)] = True
+    lbt = torch.from_numpy(rng.integers(1, 30000, (1, NL // 8)).astype(np.int32))
+    gb = torch.from_numpy(np.where(sel, 0.0, 2.0 ** 22).astype(np.float32)).to(torch.bfloat16)
+    rec, ucnt = Sim(UK.prep_variant(lookup))[2](gb, lbt)
+    _check_prep(sel, lbt.numpy(), rec.numpy(), ucnt.numpy())
+
+
 def _plan_model(ucnt, RT, U, NSUB):
     """Python model of qsa_union_plan_pd's streams: per program [(trip row, tile, keep, o / m / l row)] over KF
     positions, and n_iter."""
@@ -187,10 +208,13 @@ def _vtile(pk, base, NSUB):
     return V.reshape(10, -1)
 
 
-@pytest.mark.parametrize("KT", [1024, 2048])
-def test_plan_kernel(KT):
+@pytest.mark.parametrize("KT,pbase", [(1024, 100003.0 - 32), (2048, 100003.0 - 32), (1024, -288.0)])
+def test_plan_kernel(KT, pbase):
+    """The plan kernel's streams, recG and V tiles vs the python model; pbase -288 (start -256, shard 1: half 1 of
+    a chunk straddling C / 2 at the 262,144 bucket, plan 60) gives tiles with negative and positive bases."""
     rng = np.random.default_rng(KT)
     U, NSUB = UK.RINGS[KT], KT // 512
+    seen = 0.0
     for NTP, NL in ((4, 1024), (14, 4096), (206, 16384)):
         _, _, K, RT = UK.prep_geometry(NTP * 10, NL)
         ucnt = rng.integers(0, K + 1, NTP).astype(np.int32)
@@ -203,7 +227,6 @@ def test_plan_kernel(KT):
         wd = rng.integers(0, 1024, (NTP, RT * 128))
         rec[..., 1] = (g << 10) | wd
         rec = rec.reshape(NTP * RT, 256).astype(np.int32)
-        pbase = 100003.0 - 32
         recG, metaF, Vf, n_iter = SIM["qsa_union_plan_pd"](torch.from_numpy(rec), torch.from_numpy(ucnt).view(-1, 1),
                                                           torch.tensor([[pbase]]), UP.geom_arg(2, KT, "cpu"))
         NJ, TMX, NIT, KF = UK.plan_geometry(NTP, RT, U, NSUB)
@@ -227,8 +250,10 @@ def test_plan_kernel(KT):
             vf = Vf.float().numpy()[p * KF:p * KF + npos]
             for k in list(range(0, npos, 7)) + [npos - 1]:
                 t = want[p][k][1]
-                assert np.array_equal(vf[k].reshape(10, -1), _vtile(recT[rows[k]][:, 1], pbase + 10 * t, NSUB)), \
-                    (NTP, p, k)
+                vt = _vtile(recT[rows[k]][:, 1], pbase + 10 * t, NSUB)
+                assert np.array_equal(vf[k].reshape(10, -1), vt), (NTP, p, k)
+                seen += vt.sum()
+    assert seen > 0                                          # some keys visible (also with the negative pbase)
 
 
 def _case(C, T, start, shard_i, seed, shards=2):
@@ -327,10 +352,205 @@ def test_self_test_on_engine_pools(monkeypatch):
     monkeypatch.setattr(UP, "_JIT", SIMS)
     pools = Q.new_cache(300, 1)
     stats = UP.union_pd_self_test("cpu", ((128, 16384), (40, 16384)), kts=(1024, 2048), log=lambda *a: None,
-                                  cache=pools)
+                                  cache=pools, prep_draws=4)
+    assert stats.pop("prep") == dict(prep_draws=8, shapes=[[128, 16384], [40, 16384]])
     assert set(stats) == {f"{s}_kt{k}" for s in ("128x16384", "40x16384") for k in (1024, 2048)}
     assert all(s["rel_l2"] < 3e-3 for s in stats.values())
     assert not any(bool(t.any()) for t in pools.values())
+
+
+@pytest.fixture
+def ks2():
+    """qsa_sharded at kv_shards 2 (the windows check's q gather and cross-shard merge are its); restored after."""
+    prev = SH.KV_SHARDS
+    SH.configure(2)
+    yield
+    SH.configure(prev)
+
+
+def test_windows_self_test_on_simulated_kernels(ks2, monkeypatch):
+    """The served window back's region shape (`_windows_check`, the engine's startup call with windows > 1): three
+    40-row windows at 16,384 in one region (simulated kernels, the engine's build), each window's merged output within
+    WINDOWS_TOL of the host reference; the widest one-pass shape is the one taken."""
+    monkeypatch.setattr(UP, "_JIT", SIMS)
+    stats = UP.union_pd_self_test("cpu", ((40, 16384), (40, 8192)), kts=(1024,), log=lambda *a: None, variant="pe",
+                                  oob="syncpk", windows=3)
+    assert set(stats) == {"40x16384_kt1024", "40x8192_kt1024", "3x40x16384_kt1024_windows", "prep"}
+    assert stats["prep"]["shapes"] == [[40, 16384], [40, 8192]]  # plan 56's prep draws at each one-pass shape
+    st = stats["3x40x16384_kt1024_windows"]
+    assert set(st["windows"]) == {"w0", "w1", "w2"} and st["key_rows_differ"] == 0
+    print({k: round(v["rel_l2"], 6) for k, v in st["windows"].items()})
+    assert st["rel_l2"] < 3e-3, st                       # bf16 output: far inside WINDOWS_TOL
+
+
+def test_windows_check_catches_a_shared_window(ks2):
+    """`_windows_check` fails a region whose window outputs are another window's (the j231 sharing) or empty."""
+    T, C, W, shards = 40, 16384, 2, 2
+    pools = Q.new_cache(C // 64 + 9, 1)
+    g0 = torch.Generator().manual_seed(4)
+    pools["k"].copy_(torch.randn(pools["k"].shape, generator=g0).to(torch.bfloat16))
+    pools["v"].copy_(torch.randn(pools["v"].shape, generator=g0).to(torch.bfloat16))
+    host = {k: pools[k] for k in ("k", "v")}
+    nblk = pools["k"].shape[0]
+
+    def run_right(q, k, v, lbt, pos, bits, shard):  # the host composition, window by window
+        ag = lambda t: torch.cat([t] * shards, 0)  # noqa: E731
+        rs = lambda t: t[: t.shape[0] // shards] * 1.0  # noqa: E731
+        ys = []
+        for w in range(q.shape[0]):
+            Kf = Q.gather_context(k, lbt[w:w + 1])[0, :, 0].float()
+            Vf = Q.gather_context(v, lbt[w:w + 1])[0, :, 0].float()
+            rm, rl, ro = UP.sparse_partials_ref(SH._gather_q(q[w], ag), Kf, Vf, UP._unpack_bias(bits[w]),
+                                                pos[w:w + 1], shard, shards)
+            ys.append(SH._merge(rm, rl, ro, ag, rs).to(q.dtype))
+        return torch.cat(ys, 0)
+
+    st = UP._windows_check(T, C, W, shards, run_right, pools, host, nblk, torch.Generator().manual_seed(1), "cpu",
+                           "host")
+    assert st["rel_l2"] < 3e-3, st
+    for bad in (lambda y: torch.cat([y[:T], y[:T]], 0), lambda y: torch.cat([y[:T], y[:T] * 0], 0)):
+        with pytest.raises(RuntimeError, match="window 1"):
+            UP._windows_check(T, C, W, shards, lambda *a, bad=bad: bad(run_right(*a)), pools, host, nblk,
+                              torch.Generator().manual_seed(1), "cpu", "shared")
+
+
+def _partials_kernel_layout(o, m, l):
+    """Reference partials o [T, 12, D], m, l [T, 12] (T a multiple of 10) -> the kernels' layout o [T / 10, 120 *
+    256], m, l [T / 10, 120] (`merge_halves`' operands)."""
+    T = m.shape[0]
+    return o.reshape(T // 10, -1), m.reshape(T // 10, -1), l.reshape(T // 10, -1)
+
+
+def _bits(t):
+    return t.contiguous().view(torch.int32)
+
+
+def test_merge_halves_exact_and_bitwise():
+    """`merge_halves`: half 0's (o, m, l) bit for bit where l1 == 0 (also -0.0 / subnormal o, m0 = NEG with l0 = 0),
+    half 1's where l0 == 0, both empty -> m = NEG, l = o = 0, a sink row's NaN stays in its row; else the LSE join
+    in float64 within fp32 rounding."""
+    g = torch.Generator().manual_seed(5)
+    N = 6
+    m0, m1 = torch.randn(N, 120, generator=g) * 4, torch.randn(N, 120, generator=g) * 4
+    l0, l1 = torch.rand(N, 120, generator=g) * 50 + 1, torch.rand(N, 120, generator=g) * 50 + 1
+    o0, o1 = torch.randn(N, 120 * 256, generator=g) * 9, torch.randn(N, 120 * 256, generator=g) * 9
+    o0.view(N, 120, 256)[0, 0, :4] = torch.tensor([-0.0, 1e-41, -1e-41, 0.0])     # -0.0 and subnormals survive
+    m1[0], l1[0], o1[0] = -1e30, 0.0, 0.0                                            # row 0: half 1 empty
+    m0[1], l0[1], o0[1] = -1e30, 0.0, 0.0                                            # row 1: half 0 empty
+    m0[2], l0[2], o0[2], m1[2], l1[2], o1[2] = -1e30, 0.0, 0.0, -1e30, 0.0, 0.0      # row 2: both empty
+    m0[3, :60] = m1[3, :60]                                                          # row 3: ties
+    o1[5], m1[5], l1[5] = float("nan"), float("nan"), float("nan")                   # row 5: garbage (a sink row)
+    o, m, l = UP.merge_halves(o0, m0, l0, o1, m1, l1)
+    assert torch.equal(_bits(o[0]), _bits(o0[0])) and torch.equal(_bits(m[0]), _bits(m0[0]))
+    assert torch.equal(_bits(l[0]), _bits(l0[0]))
+    assert torch.equal(o[1], o1[1]) and torch.equal(m[1], m1[1]) and torch.equal(l[1], l1[1])
+    assert bool((m[2] == -1e30).all()) and float(l[2].abs().sum()) == 0 and float(o[2].abs().sum()) == 0
+    M = torch.maximum(m0, m1).double()
+    a0, a1 = torch.exp(m0.double() - M), torch.exp(m1.double() - M)
+    wl = l0.double() * a0 + l1.double() * a1
+    wo = (o0.double().view(N, 120, 256) * a0[..., None] + o1.double().view(N, 120, 256) * a1[..., None]).view(N, -1)
+    for r in (3, 4):
+        assert torch.equal(m[r].double(), M[r])
+        assert torch.allclose(l[r].double(), wl[r], rtol=2e-6, atol=0)
+        assert torch.allclose(o[r].double(), wo[r], rtol=1e-5, atol=1e-4)
+    assert bool(torch.isfinite(o[:5]).all()) and bool(torch.isnan(o[5]).all())
+
+
+@pytest.mark.parametrize("name", [c[0] for c in UP.halves_cases(60, 262144)])
+def test_reference_halves_merge_to_the_full_reference(name):
+    """The host reference split as the kernels split it (columns, block table halves, half 1's positions shifted by
+    32 shards LB / 2) and merged with `merge_halves` == the full-width reference: rows below C / 2 bit for bit (their
+    half 1 is empty), the others within HALF_TOL (p rounded to bf16 at each half's max)."""
+    C, T, shards = 262144, 60, 2
+    _, start, shard_i = next(c for c in UP.halves_cases(T, C) if c[0] == name)
+    g = torch.Generator().manual_seed(start)
+    NL, LB = C // (4 * shards), C // (32 * shards)
+    shard = torch.tensor([shard_i])
+    pos = torch.arange(start, start + T).view(1, T)
+    sel = UP.halves_selection(pos, shard, NL, shards, seed=3)
+    gb = UP.group_bias_ks(sel, pos, shard, shards)
+    q12 = (torch.randn(T, 12, 256, generator=g) * 2).to(torch.bfloat16)
+    Kf = (torch.randn(LB * 32, 256, generator=g) * 0.5).to(torch.bfloat16).float()
+    Vf = torch.randn(LB * 32, 256, generator=g).to(torch.bfloat16).float()
+    rm, rl, ro = UP.sparse_partials_ref(q12, Kf, Vf, gb, pos, shard, shards)
+    Sh = LB * 16
+    h0 = UP.sparse_partials_ref(q12, Kf[:Sh], Vf[:Sh], gb[:, :NL // 2], pos, shard, shards)
+    h1 = UP.sparse_partials_ref(q12, Kf[Sh:], Vf[Sh:], gb[:, NL // 2:], pos - 32 * shards * (LB // 2), shard, shards)
+    lay = [_partials_kernel_layout(o_, m_, l_) for m_, l_, o_ in (h0, h1)]
+    o, m, l = UP.merge_halves(*lay[0], *lay[1])
+    o, m, l = o.view(T, 12, 256), m.view(T, 12), l.view(T, 12)
+    shallow = pos.view(T) < C // 2
+    assert torch.equal(h1[1][shallow], torch.zeros_like(h1[1][shallow]))           # half 1 holds nothing for them
+    if bool(shallow.all()):  # whole chunks below C / 2: the same chunked reference, so bit for bit
+        assert torch.equal(_bits(o), _bits(ro)) and torch.equal(_bits(m), _bits(rm)) and torch.equal(_bits(l), _bits(rl))
+    st = UP.partials_stats(o, m, l, ro, rm, rl)
+    assert st["key_rows_differ"] == 0 and all(st[k] <= v for k, v in UP.HALF_TOL.items()), st
+    if name.startswith(("deep", "end")):  # deep chunks: both halves hold keys of the same rows
+        assert bool(((h1[1] > 0) & (h0[1] > 0)).any())
+
+
+def test_halves_selection_cases():
+    """The two-half self-test's masks: tile 1 of a deep chunk splits its largest union between the halves (2,560 +
+    2,560 groups), tile 4 holds half-1 groups only, nothing beyond each row's visible groups, <= 512 per row."""
+    C, shards = 262144, 2
+    NL = C // 8
+    for name, start, sh in UP.halves_cases(60, C):
+        pos = torch.arange(start, start + 60).view(1, 60)
+        shard = torch.tensor([sh])
+        sel = UP.halves_selection(pos, shard, NL, shards)
+        gid = UP.local_group_ids_ks(NL, shard, shards)
+        assert not bool((sel & (4 * gid[None, :] + 3 > pos.view(60, 1))).any()) and int(sel.sum(1).max()) <= 512
+        u = [int(sel[10:20, h * NL // 2:(h + 1) * NL // 2].any(0).sum()) for h in (0, 1)]
+        if name.startswith("deep") or name == "end_s1":
+            assert u == [2560, 2560] and int(sel[40:50, :NL // 2].sum()) == 0 and int(sel[40:50].sum()) == 5120, name
+        elif name.startswith("shallow"):
+            assert u == [5120, 0] and int(sel[:, NL // 2:].sum()) == 0, name
+
+
+@pytest.mark.parametrize("mode", ["split", "one"])
+def test_halves_self_test_on_simulated_kernels(mode, monkeypatch):
+    """`union_pd_self_test` at (60, 262,144) (the engine's build: KT 1024, "pe", "syncpk") on the simulated kernels,
+    split (the engine's form: half 0's kernels in a region, half 1's and the join in a second) and as one region (the
+    diagnostics' form): every two-half case within HALF_TOL, the rows below 131,072 bitwise the one-pass union of the
+    131,072 bucket."""
+    monkeypatch.setattr(UP, "_JIT", SIMS)
+    stats = UP.union_pd_self_test("cpu", ((60, 262144),), kts=(1024,), log=lambda *a: None, variant="pe",
+                                  oob="syncpk", halves_mode=mode)
+    cases = [c[0] for c in UP.halves_cases(60, 262144)]
+    assert set(stats) == {f"60x262144_kt1024_{c}" for c in cases} | {"prep"}
+    assert stats["prep"]["shapes"] == [[60, 131072]]  # the prep draws at the halves' kernel shape (NL <= MAX_NL)
+    for c in cases:
+        st = stats[f"60x262144_kt1024_{c}"]
+        assert st["rel_l2"] <= UP.HALF_TOL["rel_l2"] and st["key_rows_differ"] == 0, (c, st)
+        want = {"shallow": 60, "straddle": 30}.get(c.split("_")[0], 0)
+        assert st["shallow_rows"] in (want, want - 7) and st.get("shallow_bit_diff", 0) == 0, (c, st)
+
+
+def test_prep_pass_shapes_halve_the_split_contexts():
+    """Plan 56's prep draws on plan 60's split back: 262,144 at kv_shards 2 (32,768 local groups > MAX_NL) launches
+    its prep at 131,072, once with a 131,072 bucket of the same rows; the one-pass shapes stay."""
+    assert UP.pass_shapes(((512, 262144), (512, 131072), (512, 65536)), 2) == ((512, 131072), (512, 65536))
+    assert UP.pass_shapes(((60, 262144),), 2) == ((60, 131072),)
+    assert UP.pass_shapes(((128, 16384),), 2) == ((128, 16384),)
+    assert all(C // (Q.RATIO * 2) <= UP.MAX_NL for _, C in UP.pass_shapes(((512, 262144),), 2))
+
+
+def test_prep_self_test_names_a_faulty_draw(monkeypatch):
+    """Plan 56: the prep self-test's draws catch a lookup that reads block 0 for one table column on one draw (the
+    decode attention's device fault): the error names the draw; the numpy check counts the rows read as g & 7."""
+    calls = []
+
+    def faulty(gb, lbt):
+        calls.append(1)
+        if len(calls) == 3:
+            lbt = lbt.clone()
+            lbt[0, 5] = 0
+        return SIM["qsa_union_prep_pd"](gb, lbt)
+
+    with pytest.raises(RuntimeError, match=r"draw T128xC16384\.d2k2 .*'rows_g7': [1-9]"):
+        UP.prep_self_test("cpu", ((128, 16384),), draws=4, prep=faulty, log=lambda *a: None)
+    out = UP.prep_self_test("cpu", ((128, 16384),), draws=4, prep=SIM["qsa_union_prep_pd"], log=lambda *a: None)
+    assert out["prep_draws"] == 4
 
 
 def test_geometry_mirrors():
@@ -340,6 +560,8 @@ def test_geometry_mirrors():
         for KT, U in UK.RINGS.items():
             assert UP.plan_geometry(NTP, RT, U, KT // 512) == UK.plan_geometry(NTP, RT, U, KT // 512)
     assert UP.RINGS == UK.RINGS and UP.MF == UK.MF and UP.KMAX == UK.KMAX
+    assert UP.MAX_NL == SH.UNION_PD_MAX_NL == 1 << (24 - UK.WBITS)
+    assert UP.BIG == UK.BIG and UP.PADROW == UK.PADROW
 
 
 J94 = Path(__file__).resolve().parents[1] / "bench" / "data" / "qsa_masks_j94.npz"
@@ -498,6 +720,15 @@ SHAPES = [(2048, 131072), (2048, 65536), (1024, 131072), (128, 65536)]
 BUILDS = [("qsa_union_prep_pd", 1024, "full"), ("qsa_union_plan_pd", 1024, "full"), ("qsa_union_plan_pd", 2048, "full"),
           ("qsa_union_attn_pd", 1024, "full"), ("qsa_union_attn_pd", 2048, "full"),
           ("qsa_union_attn_pd", 1024, "slots"), ("qsa_union_attn_pd", 1024, "pe")]
+
+
+@pytest.mark.parametrize("lookup", ["sep", "chunk"])
+@pytest.mark.parametrize("T,C", [(2048, 131072), (128, 65536)])
+def test_prep_lookups_compile(lookup, T, C, tmp_path, monkeypatch):
+    """Plan 56: the prep kernel with each block lookup lowers and compiles with neuronx-cc at the served shapes (C
+    <= 131k: the union's packed slot values; 262k runs as two 131k halves, plan 60)."""
+    monkeypatch.setattr(UK, "PREP_LOOKUP", lookup)
+    lower("qsa_union_prep_pd", T, C, 1024, tmp_path, neff=True)
 
 
 @pytest.mark.parametrize("oob", ["sink", "r3", "act", "actel", "syncpk"])

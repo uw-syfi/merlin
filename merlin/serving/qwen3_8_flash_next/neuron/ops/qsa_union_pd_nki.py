@@ -106,6 +106,17 @@ PADROW = (1 << 24) - 1  # group row of a slot past the union (clamped to the poo
 MF = 4                  # metaF fields per trip (int32): tile, keep, o / m / l row, pad
 RINGS = {1024: 4, 2048: 2}  # trips per iteration by KT: 4 MiB of K + V in flight per set either way
 SHARDS = (2, 4)
+# qsa_union_prep_pd's block lookup lbt[g >> 3] (plan 56; qsa_sharded_decode_nki.LOOKUPS): "gather" one GpSimd
+# nc_n_gather over the [128, NLB] broadcast table, its index tile rewritten in place after it (the original: the
+# decode attention's same form read block 0 for some selections on device, j236 / j239 / j242); "sep" the same gather
+# into tensors of its own, its consumer behind an explicit runtime dependency; "chunk" one gather per
+# LOOKUP_CW-column table tile (each its own tile), each id's chunk masked in and OR-ed (SDK bug B01's workaround).
+# j248: all three right on 96 seeded draws each (gather on two cores) at the 2,048 / 1,024-entry tables of 131k / 64k;
+# "chunk" served anyway (+6.8% prep time at 2048 x 131k): B01's trigger is not characterised (the decode attention's
+# 4,096-entry table read column 512 as 0 in j246) and a silent wrong union costs far more than 0.07 ms per launch
+PREP_LOOKUPS = ("gather", "sep", "chunk")
+PREP_LOOKUP = "chunk"
+LOOKUP_CW = 512
 
 
 def prep_geometry(T: int, NL: int):
@@ -128,7 +139,7 @@ def plan_geometry(NTP: int, RT: int, U: int, NSUB: int):
     return NJ, TMX, KF // U, KF
 
 
-def qsa_union_prep_pd(gb, lbt):
+def qsa_union_prep_pd(gb, lbt, lookup=None):
     T, NL = gb.shape
     NLB = lbt.shape[1]
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
@@ -143,6 +154,8 @@ def qsa_union_prep_pd(gb, lbt):
                   f"lbt {tuple(lbt.shape)}")
     kernel_assert(K % 16 == 0 and NL <= (1 << (24 - WBITS)),
                   f"qsa_union_prep_pd: K {K} % 16, NL {NL} <= 2^{24 - WBITS} (packed slot values < 2^24)")
+    lookup = lookup or PREP_LOOKUP
+    kernel_assert(lookup in PREP_LOOKUPS, f"qsa_union_prep_pd: lookup {lookup!r} not in {PREP_LOOKUPS}")
     NCK = K // 16           # snake columns topk writes
     NC = RT * 8             # snake columns of a tile's records (RT rows x 128 slots)
     NCH = (w + 511) // 512  # 512-column matmul chunks of a snake
@@ -186,9 +199,18 @@ def qsa_union_prep_pd(gb, lbt):
     nisa.iota(dst=pix, pattern=[[0, 1]], offset=0, channel_multiplier=1)
     qq = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=qq, data=pix, op0=nl.right_shift, operand0=4, engine=vec)
-    # the local block table on every partition (nc_n_gather reads within a partition)
-    lbt_b = nl.ndarray((PMAX, NLB), dtype=i32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=lbt_b, src=lbt.ap(pattern=[[0, PMAX], [1, NLB]], offset=0))
+    # the local block table on every partition (nc_n_gather reads within a partition); "chunk": one tile per chunk
+    CW = min(NLB, LOOKUP_CW)
+    if lookup == "chunk":
+        kernel_assert(NLB % CW == 0 and CW & (CW - 1) == 0, f"qsa_union_prep_pd: NLB {NLB} vs chunk {CW}")
+        lbt_c = []
+        for c in range(NLB // CW):
+            tb = nl.ndarray((PMAX, CW), dtype=i32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=tb, src=lbt.ap(pattern=[[0, PMAX], [1, CW]], offset=c * CW))
+            lbt_c.append(tb)
+    else:
+        lbt_b = nl.ndarray((PMAX, NLB), dtype=i32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=lbt_b, src=lbt.ap(pattern=[[0, PMAX], [1, NLB]], offset=0))
 
     for j in range(NG8):
         if nprog > 1 and j % nprog != pid:
@@ -248,10 +270,43 @@ def qsa_union_prep_pd(gb, lbt):
         hi = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=hi, data=g, op0=nl.right_shift, operand0=3, engine=vec)
         blk = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
-        nisa.nc_n_gather(dst=blk, data=lbt_b, indices=hi.view(u32))
-        nisa.tensor_scalar(dst=hi, data=g, op0=nl.bitwise_and, operand0=7, engine=vec)
-        rowv = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
-        nisa.scalar_tensor_tensor(dst=rowv, data=blk, op0=nl.left_shift, operand0=3, op1=nl.bitwise_or, operand1=hi)
+        if lookup == "gather":  # the original instruction stream
+            nisa.nc_n_gather(dst=blk, data=lbt_b, indices=hi.view(u32))
+            nisa.tensor_scalar(dst=hi, data=g, op0=nl.bitwise_and, operand0=7, engine=vec)
+            rowv = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
+            nisa.scalar_tensor_tensor(dst=rowv, data=blk, op0=nl.left_shift, operand0=3, op1=nl.bitwise_or,
+                                      operand1=hi)
+        else:
+            rowv = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
+            g7 = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=g7, data=g, op0=nl.bitwise_and, operand0=7, engine=vec)
+            if lookup == "sep":
+                gat = nisa.nc_n_gather(dst=blk, data=lbt_b, indices=hi.view(u32))
+                use = nisa.scalar_tensor_tensor(dst=rowv, data=blk, op0=nl.left_shift, operand0=3,
+                                                op1=nl.bitwise_or, operand1=g7)
+                if use is not None:  # (the CPU simulator's ops return no handle; the tracer a bare operation)
+                    _instr(use).depends_on(_instr(gat), kind=nisa.dependency.runtime)
+            else:  # "chunk"
+                lo = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)   # the column within the id's chunk
+                nisa.tensor_scalar(dst=lo, data=hi, op0=nl.bitwise_and, operand0=CW - 1, engine=vec)
+                ch = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=ch, data=hi, op0=nl.right_shift, operand0=CW.bit_length() - 1, engine=vec)
+                chf = nl.ndarray((PMAX, NCK), dtype=f32, buffer=nl.sbuf)  # the id's chunk (exact)
+                nisa.tensor_copy(dst=chf, src=ch, engine=vec)
+                for c, tb in enumerate(lbt_c):
+                    gt = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
+                    nisa.nc_n_gather(dst=gt, data=tb, indices=lo.view(u32))
+                    mk = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)  # -1 (all bits) for chunk c's ids
+                    nisa.tensor_scalar(dst=mk, data=chf, op0=nl.equal, operand0=float(c), op1=nl.multiply,
+                                       operand1=-1.0, engine=vec)
+                    if c == 0:
+                        nisa.tensor_tensor(dst=blk, data1=gt, data2=mk, op=nl.bitwise_and, engine=vec)
+                    else:
+                        gm = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
+                        nisa.tensor_tensor(dst=gm, data1=gt, data2=mk, op=nl.bitwise_and, engine=vec)
+                        nisa.tensor_tensor(dst=blk, data1=blk, data2=gm, op=nl.bitwise_or, engine=vec)
+                nisa.scalar_tensor_tensor(dst=rowv, data=blk, op0=nl.left_shift, operand0=3, op1=nl.bitwise_or,
+                                          operand1=g7)
         pk = nl.ndarray((PMAX, NCK), dtype=i32, buffer=nl.sbuf)
         nisa.scalar_tensor_tensor(dst=pk, data=g, op0=nl.left_shift, operand0=WBITS, op1=nl.bitwise_or,
                                   operand1=word)
@@ -817,3 +872,17 @@ def qsa_union_attn_pd(q, k_pool, v_pool, recG, metaF, Vf, n_iter, variant):
         nisa.dma_copy(dst=jsink.ap(pattern=[[4, PMAX], [1, 4]], offset=pid * PMAX * 4), src=junk)
         return jsink
     return o, m, l
+
+
+def _instr(op):
+    """An ISA call's result as an `nisa.NkiInstruction` (some front ends return the bare operation)."""
+    return op if isinstance(op, nisa.NkiInstruction) else nisa.NkiInstruction(op)
+
+
+def prep_variant(lookup):
+    """`qsa_union_prep_pd` with a fixed block lookup (PREP_LOOKUPS): a plain function for `nki.jit` (probe / tests;
+    the engine launches `qsa_union_prep_pd` with PREP_LOOKUP)."""
+    def kernel(gb, lbt):
+        return qsa_union_prep_pd(gb, lbt, lookup=lookup)
+    kernel.__name__ = kernel.__qualname__ = f"qsa_union_prep_pd_{lookup}"
+    return kernel

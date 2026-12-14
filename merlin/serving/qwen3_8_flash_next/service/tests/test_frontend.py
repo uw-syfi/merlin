@@ -1,5 +1,5 @@
 """Frontend logic without sockets or a real tokenizer: routes per profile, chat rendering (SSE and JSON), the stop
-token, leader events (2- and 3-tuple admits), chat replica placement, /state and /metrics."""
+token, leader events (2-, 3- and 4-tuple admits), chat replica placement, /state and /metrics."""
 
 import asyncio
 import json
@@ -75,6 +75,25 @@ def test_seed_admit_tuples_and_generate_counts(tmp_path):
         assert st.group == 5 and st.cached_tokens == 0 and fe.metrics["prefix_queries"] == 10
         fe.on_leader(0, "tokens", [(st.rid, [7, NATURAL_EOS[0]], "eos")], 2.0)
         assert st.n_tokens == 2  # /generate keeps the stop token
+
+    asyncio.run(run())
+
+
+def test_pd_admit_place_is_logged(tmp_path):
+    """P/D: the router's 4-tuple admit carries the placement record; the request's log row keeps it as `place` (rows
+    of 2- and 3-tuple admits have no `place` key)."""
+    async def run():
+        fe = frontend(tmp_path)
+        st, plain = stream(fe), stream(fe)
+        place = dict(pool="prefill1", chip=5, group=1, route="sticky", why="moved", dev=0, host=4096, restore=4096)
+        fe.on_leader(0, "admit", [(st.rid, 5, 4096, place), (plain.rid, 3, 0)], 1.0)
+        assert st.place == place and st.cached_tokens == 4096 and plain.place is None
+        for s in (st, plain):
+            s.closed = True
+        fe.on_leader(0, "tokens", [(st.rid, [7], "length"), (plain.rid, [8], "length")], 2.0)
+        fe.requests_log.flush()
+        rows = [json.loads(x) for x in (tmp_path / "requests.jsonl").read_text().splitlines()]
+        assert rows[0]["place"] == place and rows[0]["cached_tokens"] == 4096 and "place" not in rows[1]
 
     asyncio.run(run())
 

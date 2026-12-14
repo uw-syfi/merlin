@@ -1281,3 +1281,6 @@ def fp8_routed_self_test(w: dict, device, rows=(1, 16, 128, 2048), routed: str =
 # out-of-bounds skips); it imports this module, so it comes last. Imported here, not at the first call: its NKI kernels
 # must be defined before dynamo traces a region.
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_wstat as _WSTAT  # noqa: E402,F401
+# plan 55: the PD prefill engine's routed arm "fp8_esplit_pd" (ops/moe_esplit_pd.py: plan 54's expert-split kernel on
+# plan 55's device router and table prep); its NKI kernels are defined at import, like moe_wstat's.
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd as _ESPLIT_PD  # noqa: E402,F401

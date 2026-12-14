@@ -69,6 +69,7 @@ from __future__ import annotations
 BLOCK = 32
 NGRAM_CTX = 2  # ngram_size - 1 tokens of n-gram context (Flash-Next ngram_size = 3)
 HOST_MIN = 2048  # host tier: evicted entries at least this deep are spilled
+HOST_LOG = 4096  # HostTier.rematch: changes kept (an older memo is re-matched in full)
 SHARED_USES = 2  # an entry restored by this many requests is a shared prefix (eviction class 4; host drops last)
 CLASS_COUNTERS = {1: "evictions_class1_near_superseded", 2: "evictions_class2_ancestor",
                   3: "evictions_class3_near_newest", 4: "evictions_class4_leaf"}
@@ -143,6 +144,16 @@ def _seq(e: Entry):
     return e.seq
 
 
+def prefix_hashes(tokens) -> list[int]:
+    """Chained hashes of tokens' whole 32-token blocks: entry j covers blocks 0 .. j (HostNode.ph of that path). Python's
+    int / tuple hashing is unsalted, so every rank computes the same values."""
+    h, out = 0, []
+    for j in range(len(tokens) // BLOCK):
+        h = hash((h, _key(tokens, j)))
+        out.append(h)
+    return out
+
+
 def _level(frontier, key):
     """The nodes one block below `frontier` whose block tokens equal `key`, over every lineage (read-only list)."""
     if len(frontier) == 1:
@@ -152,10 +163,11 @@ def _level(frontier, key):
 
 class HostNode:
     """One spilled 32-token block of a host lineage: `hb` names its bytes on every rank of its shard."""
-    __slots__ = ("key", "hb", "parent", "children", "n_children", "entry", "n_below", "depth", "dead")
+    __slots__ = ("key", "hb", "parent", "children", "n_children", "entry", "n_below", "depth", "dead", "ph")
 
     def __init__(self, key, hb, parent, depth):
         self.key, self.hb, self.parent, self.depth = key, hb, parent, depth
+        self.ph = 0 if parent is None else hash((parent.ph, key))  # prefix_hashes of its path, last entry
         self.children: dict = {}  # token tuple -> [HostNode, ...] (one per lineage, insertion order)
         self.n_children = 0
         self.entry = None
@@ -218,6 +230,12 @@ class HostTier:
         self._seq = 0
         self.peak_units = 0
         self.version = 0  # bumped whenever the host trie's nodes or entries change (host match results change only then)
+        # the changes behind the bumps, for `rematch`: (version, "add" | "drop" | "any", entry)
+        self._log: list = []
+        self._log_floor = 0  # memos older than this re-match in full (their changes left the log)
+        # P/D async restores (plan 62): entries restored this step, never dropped before release_restores
+        self.hold_restores = False
+        self.restoring: list[HostEntry] = []
         self.counters = dict(host_spills=0, host_spilled_blocks=0, host_spilled_tokens=0, host_dedup_blocks=0,
                              host_refreshes=0, host_spill_skips_small=0, host_spill_skips_budget=0, host_drops=0,
                              host_restores=0, host_restored_tokens=0, host_pinned_evictions=0)
@@ -239,10 +257,42 @@ class HostTier:
                     best = min(found, key=_seq)
         return best
 
+    def rematch(self, tokens, hashes, v: int, prev: HostEntry | None) -> HostEntry | None:
+        """match(tokens), given prev = match(tokens) at version v and hashes = prefix_hashes(tokens): the full walk
+        runs only when a change since v can alter the result. A drop alters it only when it drops prev; an added
+        entry only when it is deeper than prev, shorter than tokens and its path hash equals the prompt's at its
+        depth (new entries have larger seqs, so a tie keeps prev). Unequal hashes mean unequal paths, so skipping
+        is exact; an equal hash runs the exact walk."""
+        if v == self.version:
+            return prev
+        if v < self._log_floor:
+            return self.match(tokens)
+        n, d0 = len(tokens), (prev.depth if prev is not None else 0)
+        for ver, kind, he in reversed(self._log):
+            if ver <= v:
+                break
+            if kind == "add":
+                d = he.depth
+                if d0 < d < n and hashes[d // BLOCK - 1] == he.node.ph:
+                    return self.match(tokens)
+            elif kind == "any" or he is prev:
+                return self.match(tokens)
+        return prev
+
+    def _changed(self, kind: str, he: HostEntry | None) -> None:
+        self.version += 1
+        self._log.append((self.version, kind, he))
+        if len(self._log) > 2 * HOST_LOG:
+            self._log_floor = self._log[-HOST_LOG - 1][0]
+            del self._log[:-HOST_LOG]
+
     def touch(self, he: HostEntry, step: int) -> None:
-        """he was restored at `step` (write-through: it stays, most recent)."""
+        """he was restored at `step` (write-through: it stays, most recent). With hold_restores (P/D async restores:
+        the fill is issued later in the step) it is also never dropped before `release_restores`."""
         he.last_used = step
         he.uses += 1
+        if self.hold_restores:
+            self.restoring.append(he)
         self.counters["host_restores"] += 1
         self.counters["host_restored_tokens"] += he.depth
 
@@ -278,7 +328,10 @@ class HostTier:
         n = len(path)
         worst = self._units_of(0, n, True)
         if keep is not None:  # decided before anything is dropped: keep's whole path and state may stay
-            worst = [w + k for w, k in zip(worst, self._units_of(0, len(keep.path), True))]
+            worst = [w + k for w, k in zip(worst, self._units_of(0, keep.node.depth // BLOCK, True))]
+        for he in self.restoring:  # held until the step's end (async restores read them later in the step)
+            if he is not keep:
+                worst = [w + k for w, k in zip(worst, self._units_of(0, he.node.depth // BLOCK, True))]
         if any(w > self.cap_units for w in worst):
             c["host_spill_skips_budget"] += 1
             return None
@@ -334,7 +387,7 @@ class HostTier:
             c["host_refreshes"] += 1
         self.peak_units = max(self.peak_units, max(self.used))
         if pairs or new_entry:
-            self.version += 1
+            self._changed("add" if new_entry else "any", he)
         assert all(u <= self.cap_units for u in self.used), (self.used, self.cap_units)
         if pairs or state is not None:
             self.io.host_spill(self.group, pairs, state)
@@ -345,8 +398,9 @@ class HostTier:
         """The host entry a spill drops next (module docstring, "Host tier"): never `keep`; unprotected before
         protected, unshared before shared, least recently used first."""
         best = key = None
+        held = self.restoring
         for he in self.entries:
-            if he is keep:
+            if he is keep or (held and any(he is r for r in held)):
                 continue
             k = (he in protect, he.shared, he.last_used, he.seq)
             if key is None or k < key:
@@ -355,7 +409,7 @@ class HostTier:
 
     def drop(self, he: HostEntry) -> None:
         """Remove a host entry: free its state and the host blocks no other host entry's path holds."""
-        self.version += 1
+        self._changed("drop", he)
         self.entries.remove(he)
         node = he.node
         node.entry = None
@@ -380,6 +434,24 @@ class HostTier:
         self.n_nodes -= len(hbs)
         self.counters["host_drops"] += 1
         self.io.host_free(self.group, hbs, [he.hs])
+
+    def release_restores(self) -> None:
+        """The step's async restores are issued (and land before the next step's regions): their entries may go."""
+        self.restoring.clear()
+
+    def set_cap(self, cap_units: int) -> int:
+        """A new budget per rank (the P/D RAM guard's record op host_cap): drop host entries in victim order until
+        every shard fits, then take it. Returns the number dropped."""
+        assert cap_units > self.state_units, (cap_units, self.state_units)
+        n = 0
+        while max(self.used) > cap_units:
+            victim = self.victim()
+            assert victim is not None, (self.used, cap_units)
+            self.drop(victim)
+            n += 1
+        self.cap_units = int(cap_units)
+        self._changed("any", None)
+        return n
 
     # ---------------------------------------------------------------------------------------------- diagnostics
     def stats(self) -> dict:

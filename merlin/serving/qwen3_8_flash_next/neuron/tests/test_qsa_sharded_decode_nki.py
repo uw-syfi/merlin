@@ -274,39 +274,45 @@ def test_attention_kernel_ids(sim_kernels):
 
 
 @pytest.mark.parametrize("lookup", DK.LOOKUPS)
-def test_attention_lookups_on_draws(lookup):
-    """Plan 56: every block lookup of the attention kernel on seeded `attn_draw`s at the AGENTX_2CHIP layout (kv_shards
-    4, C 262k: NLB 2,048) in a 3,000-block pool: the group rows the kernel builds (the debug dump, row-major and back
-    from slot-major) equal the host's `group_slots` + clamp, the partials match the host's. The simulator cannot show
-    the device fault the original "gather" had on the P/D decode engine's kv_shards 2 tables (j236 / j239 / j242: some
-    slots read block 0, deterministic per input; the simulator exact on those inputs): it runs every instruction to
-    completion in program order, with no model of the GpSimd gather's implementation; the start-up self-test's many
-    draws are the device check."""
-    n_local, N = 262144 // (SH.KV_SHARDS * Q.RATIO), 3000
-    NLB = n_local * Q.RATIO * SH.KV_SHARDS // SH.TOK_PER_SB
-    pools = Q.new_cache(N, 1)
-    SH._fill_pools(pools)
-    kern = Sim(DK.attn_variant(lookup, dump=True))
-    W = (SH.K_SEL + 1) * Q.RATIO
-    for i, R in enumerate((6, 16)):
-        q12, lbt, gs, vs = SH.attn_draw(7 + i, R, N, NLB)
-        want = Q.group_slots(lbt, gs[:, 0]).clamp(0, N * SH.GPB - 1)
-        gid = (gs[:, 0].clamp_min(0) >> 3).clamp_max(lbt.shape[1] - 1) * 8 + (gs[:, 0].clamp_min(0) & 7)
-        (_, n, m), = SH._row_launches(R)
-        a = SH.decode_attn_args(*(SH._rows(t, 0, n, m) for t in (q12,)), pools,
-                                *(SH._rows(t, 0, n, m) for t in (lbt, gs, vs)))
-        ko, st, dbg = kern[SH.DECODE_PROGRAMS](*a)
-        dbg = dbg[:R].long()
-        assert torch.equal(dbg[:, 1], want.long()), int((dbg[:, 1] != want).sum())
-        assert torch.equal(dbg[:, 0], (gid if lookup == "dma" else want).long())
-        m_, l_, o_ = _partial64(q12, Q.gather_selected(pools["k"], lbt, gs).reshape(R, W, Q.HEAD_DIM),
-                                Q.gather_selected(pools["v"], lbt, gs).reshape(R, W, Q.HEAD_DIM), vs.reshape(R, W))
-        km, kl, ko = st[0].view(m, 12)[:R], st[1].view(m, 12)[:R], ko[:R]
-        ok = l_ > 0
-        assert float((km - m_)[ok].abs().max()) <= 1e-5
-        assert float(((kl - l_) / l_.clamp_min(1e-30))[ok].abs().max()) <= 1e-5
-        on, kn = o_ / l_.clamp_min(1e-30)[..., None], ko / kl.clamp_min(1e-30)[..., None]
-        assert float((kn - on)[ok].norm() / on[ok].norm()) <= 2e-4
+def test_attention_lookups_on_failing_draws(lookup):
+    """Plan 56: every block lookup of the attention kernel on the device-failing draws (the self-test's seed-4321
+    inputs at (24,000 blocks, 24 rows) and (18,433, 30) at kv_shards 2, C 262k: NLB 4,096; the original "gather" read
+    block 0 for some slots of one row of each on device, j236 / j239 / j242), their block ids folded into a 3,000-block
+    pool (the same table columns and selection), and on seeded `attn_draw`s: the group rows the kernel builds (the
+    debug dump, row-major and back from slot-major) equal the host's `group_slots` + clamp, the partials match the
+    host's. The simulator cannot show the device fault: it runs every instruction to completion in program order,
+    with no engine concurrency and no model of the GpSimd gather's implementation (j242: exact on the failing
+    inputs); the start-up self-test's many draws are the device check."""
+    SH.configure(2, sink=True)
+    try:
+        n_local, N = 262144 // (SH.KV_SHARDS * Q.RATIO), 3000
+        pools = Q.new_cache(N, 1)
+        SH._fill_pools(pools, names=("k", "v"))
+        kern = Sim(DK.attn_variant(lookup, dump=True))
+        W = (SH.K_SEL + 1) * Q.RATIO
+        draws = [SH.regression_draw(nb, R, n_local, N) for nb, R in SH.ATTN_REGRESSION]
+        draws += [SH.attn_draw(7 + i, R, N, 4096) for i, R in enumerate((6, 16))]
+        for q12, lbt, gs, vs in draws:
+            R = q12.shape[0]
+            want = Q.group_slots(lbt, gs[:, 0]).clamp(0, N * SH.GPB - 1)
+            gid = (gs[:, 0].clamp_min(0) >> 3).clamp_max(lbt.shape[1] - 1) * 8 + (gs[:, 0].clamp_min(0) & 7)
+            (_, n, m), = SH._row_launches(R)
+            a = SH.decode_attn_args(*(SH._rows(t, 0, n, m) for t in (q12,)), pools,
+                                    *(SH._rows(t, 0, n, m) for t in (lbt, gs, vs)))
+            ko, st, dbg = kern[SH.DECODE_PROGRAMS](*a)
+            dbg = dbg[:R].long()
+            assert torch.equal(dbg[:, 1], want.long()), int((dbg[:, 1] != want).sum())
+            assert torch.equal(dbg[:, 0], (gid if lookup == "dma" else want).long())
+            m_, l_, o_ = _partial64(q12, Q.gather_selected(pools["k"], lbt, gs).reshape(R, W, Q.HEAD_DIM),
+                                    Q.gather_selected(pools["v"], lbt, gs).reshape(R, W, Q.HEAD_DIM), vs.reshape(R, W))
+            km, kl, ko = st[0].view(m, 12)[:R], st[1].view(m, 12)[:R], ko[:R]
+            ok = l_ > 0
+            assert float((km - m_)[ok].abs().max()) <= 1e-5
+            assert float(((kl - l_) / l_.clamp_min(1e-30))[ok].abs().max()) <= 1e-5
+            on, kn = o_ / l_.clamp_min(1e-30)[..., None], ko / kl.clamp_min(1e-30)[..., None]
+            assert float((kn - on)[ok].norm() / on[ok].norm()) <= 2e-4
+    finally:
+        SH.configure(4)
 
 
 def test_attention_nki_merge(sim_kernels):
@@ -388,11 +394,27 @@ def test_self_test_on_engine_pools(sim_kernels, monkeypatch):
     assert not any(bool(t.any()) for t in pools.values())
 
 
+def test_sim_selftest_served_shape():
+    """service/sim_selftest (pd16_job's pre-launch check) at AGENTX_PD16's decode shape, in its own process (it swaps
+    the module-global kernels for simulated ones): decode_self_test passes at the profile's rows / C / pool."""
+    import json
+    import subprocess
+    import sys
+
+    from merlin.serving.qwen3_8_flash_next.service.decode_shapes import shape_key
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    p = subprocess.run([sys.executable, "-m", "merlin.serving.qwen3_8_flash_next.service.sim_selftest", "--profile",
+                        "AGENTX_PD16"], capture_output=True, text=True, timeout=1200)
+    res = json.loads([ln for ln in p.stdout.splitlines() if ln.startswith("{")][-1])
+    assert p.returncode == 0 and res["status"] == "pass", (res, p.stderr[-2000:])
+    assert res["key"] == list(shape_key(PROFILES["AGENTX_PD16"])) and res["stats"]["attn_rel_l2"] <= 2e-3
+
+
 def test_self_test_draws_catch_a_pattern_fault(sim_kernels, monkeypatch):
     """Plan 56: a lookup fault that the self-test's fixed draw does not hit (here: the 5th attention launch, the
     second seeded draw, reads the NULL block for two rows' first table columns) fails the start-up self-test,
-    naming the draw; without it the draws pass."""
-
+    naming the draw; at kv_shards 2 the known failing draws run too (ids folded into the 300-block pool)."""
     monkeypatch.setitem(SH._DECODE_NKI, "topkv", _TOPKV_SIM)
     monkeypatch.setattr(Q, "_RADIX", Q._RADIX or object())
     real, calls = SH._DECODE_NKI["attn"], []
@@ -411,5 +433,10 @@ def test_self_test_draws_catch_a_pattern_fault(sim_kernels, monkeypatch):
         SH.decode_self_test("cpu", 1024, rows=16, log=lambda *a: None, cache=Q.new_cache(300, 1), draws=3)
     assert len(calls) == 5
     monkeypatch.setitem(SH._DECODE_NKI, "attn", real)
-    stats = SH.decode_self_test("cpu", 1024, rows=16, log=lambda *a: None, cache=Q.new_cache(300, 1), draws=2)
-    assert stats["attn_draws"] == 2 and stats["attn_draws_rel"] <= 2e-3
+    SH.configure(2, sink=True)
+    try:
+        monkeypatch.setattr(SH._FPD, "front_pd_self_test", lambda *a, **k: {})
+        stats = SH.decode_self_test("cpu", 2048, rows=24, log=lambda *a: None, cache=Q.new_cache(300, 1), draws=1)
+        assert stats["attn_draws"] == 1 + len(SH.ATTN_REGRESSION) and stats["attn_draws_rel"] <= 2e-3
+    finally:
+        SH.configure(4)

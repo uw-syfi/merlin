@@ -54,9 +54,21 @@ def _dtype_name(dt) -> str:
     return s.split(".")[-1]
 
 
-def geometry_from_pools(pools: dict, kv_shards: int) -> dict:
+STATE_POOLS = ("gdn_conv.", "gdn_ssm.", "ple_conv.")  # the record's state pools (pd_export._state_keys)
+
+
+def ple_window_rows(ecfg) -> int:
+    """The PLE conv pool's rows past the record's state (EngineConfig.ple_window: the previous verify's mtp_k + 1 conv
+    inputs; decode_pd.ple_window_*): 0 without it."""
+    return ecfg.mtp_k + 1 if getattr(ecfg, "ple_window", False) else 0
+
+
+def geometry_from_pools(pools: dict, kv_shards: int, ple_window: int = 0) -> dict:
     """Record geometry of an engine's pools (engine/state.py names: qsa_cache.L<i> {k, v, comp, raw}, gdn_conv.L<i>,
-    gdn_ssm.L<i>, ple_conv.L<i>): per QSA layer the block-row tails and dtypes, the state rows."""
+    gdn_ssm.L<i>, ple_conv.L<i>): per QSA layer the block-row tails and dtypes, the state rows. The record's state is
+    STATE_POOLS only (decode G1's gdn_win / gdn_pend pools are rebuilt on import, plan 56); ple_window
+    (`ple_window_rows` of the EngineConfig): the PLE pool's extra rows, not in the record (plan 57's j238: a decode with
+    G1 and the PLE window reported 145 state entries against the prefill's 73 at ready)."""
     kv = []
     for name in pools:
         if name.startswith("qsa_cache.L"):
@@ -70,11 +82,14 @@ def geometry_from_pools(pools: dict, kv_shards: int) -> dict:
     kv = main + [x for x in kv if x[0] == "mtp"]
     state = []
     for name in sorted(pools):
-        if name.startswith(("gdn_", "ple_")):  # pd_export._state_slot: gdn_conv.L0 -> record gdn.0.conv
+        if name.startswith(STATE_POOLS):  # pd_export._state_slot: gdn_conv.L0 -> record gdn.0.conv
             kind, L = name.split(".", 1)
             sec, field = kind.split("_", 1)
             p = pools[name]
-            state.append([f"{sec}.{L[1:]}.{field}", list(p.shape[1:]), _dtype_name(p.dtype)])
+            shape = list(p.shape[1:])
+            if sec == "ple":
+                shape[0] -= ple_window
+            state.append([f"{sec}.{L[1:]}.{field}", shape, _dtype_name(p.dtype)])
     state.sort(key=lambda s: (s[0].split(".")[0], int(s[0].split(".")[1]), s[0]))
     return dict(kv_shards=int(kv_shards), kv_layers=[L for L, _ in kv], kv_rows={L: r for L, r in kv}, state=state)
 
@@ -84,7 +99,7 @@ def geometry(eng) -> dict:
     g = getattr(eng, "pd_geometry", None)
     if callable(g):
         return g()
-    return geometry_from_pools(eng.state.pools, eng.kv_shards)
+    return geometry_from_pools(eng.state.pools, eng.kv_shards, ple_window_rows(eng.ecfg))
 
 
 def layer_args(geom: dict) -> dict:
@@ -158,30 +173,49 @@ def pack(buf, offset: int, cap: int, meta: dict, arrays: dict, geom: dict) -> in
         miss = sorted({s[0] for s in specs} - set(arrays))
         extra = sorted(set(arrays) - {s[0] for s in specs})
         raise ValueError(f"record arrays differ from the geometry's: missing {miss[:4]}, extra {extra[:4]}")
-    table, pos = [], HEADER
+    table, total = layout(specs)
     views = []
-    for name, dt, shape in specs:
+    for (name, dt, shape), (_, _, _, pos, nb) in zip(specs, table):
         v, have_dt, have_shape = _as_bytes_view(arrays[name])
         if have_dt != dt or tuple(have_shape) != tuple(shape):
             raise ValueError(f"{name}: record array {have_dt} {tuple(have_shape)}, geometry {dt} {tuple(shape)}")
-        nb = _numel(shape) * ITEMSIZE[dt]
-        table.append([name, dt, list(shape), pos, nb])
         views.append((pos, nb, v))
-        pos += _align(nb)
-    total = pos
     if total > cap:
         raise ValueError(f"record of {total} bytes does not fit its {cap}-byte arena extent")
-    head = json.dumps(dict(meta=meta, arrays=table), separators=(",", ":")).encode()
-    if PREFIX + len(head) > HEADER:
-        raise ValueError(f"record header of {len(head)} bytes exceeds the {HEADER - PREFIX}-byte reserve")
+    head = header_bytes(meta, table)
     out = torch.frombuffer(buf, dtype=torch.uint8, count=total, offset=offset)
     for p, nb, v in views:
         if nb:
             out[p:p + nb].copy_(torch.as_tensor(v) if not isinstance(v, torch.Tensor) else v)
+    write_header(out, head, total)
+    return total
+
+
+def layout(specs: list) -> tuple[list, int]:
+    """The array table ([name, dtype, shape, offset, nbytes] per array_specs entry, offsets from the record start) and
+    the record's bytes."""
+    table, pos = [], HEADER
+    for name, dt, shape in specs:
+        nb = _numel(shape) * ITEMSIZE[dt]
+        table.append([name, dt, list(shape), pos, nb])
+        pos += _align(nb)
+    return table, pos
+
+
+def header_bytes(meta: dict, table: list) -> bytes:
+    head = json.dumps(dict(meta=meta, arrays=table), separators=(",", ":")).encode()
+    if PREFIX + len(head) > HEADER:
+        raise ValueError(f"record header of {len(head)} bytes exceeds the {HEADER - PREFIX}-byte reserve")
+    return head
+
+
+def write_header(out, head: bytes, total: int) -> None:
+    """The header, then the prefix (magic last: a reader sees a record only once its arrays and header are in)."""
+    import torch
+
     out[PREFIX:PREFIX + len(head)].copy_(torch.frombuffer(bytearray(head), dtype=torch.uint8))
     out[:PREFIX].copy_(torch.frombuffer(bytearray(MAGIC + struct.pack("<QQQ", len(head), total, 0)),
                                         dtype=torch.uint8))
-    return total
 
 
 def read_header(buf, offset: int) -> tuple[dict, list]:

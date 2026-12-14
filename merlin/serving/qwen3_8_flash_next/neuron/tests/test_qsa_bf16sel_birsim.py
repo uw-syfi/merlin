@@ -5,8 +5,8 @@ against the CPU references (no device):
   (the 16-chip layout: TP4, kv_shards 2, 262k bucket): the stable-sort set and the values bit for bit on every row
   class of test_qsa_bf16sel (fallback tiles and fast tiles in one launch); its probe's ok flags are `pf_decided`'s and
   its decided rows exact; today's `qsa_topk512v` at 24 x 32,768 (three id digits in `_values` past 16,384);
-- K_A' `qsa_front_local512pf` (8,192-column gather chunks: 1 / 2 / 4 per row) at (T, NL) = (512, 4,096),
-  (1,024, 16,384) and (2,048, 32,768):
+- K_A' `qsa_front_local512pf` (`PF_GATHER_W`-column gather chunks, 2,048 since plan 56: 2 / 8 / 16 per row) at
+  (T, NL) = (512, 4,096), (1,024, 16,384) and (2,048, 32,768):
   K_A's set and values, both heads; its dump probe at (2,048, 16,384): every stage matches the host
   (`qsa_sharded.pf_dump_diff` clean);
 - K_C' `qsa_front_bias_pool` at (512, 4,096) and (2,048, 32,768): the CPU group bias bit for bit;

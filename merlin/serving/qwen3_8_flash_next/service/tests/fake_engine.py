@@ -139,6 +139,38 @@ def fake_alloc(group: int = 0, **cfg) -> Alloc:
     return Alloc(FakeConfig(**cfg), TEXT_CFG, group)
 
 
+class FakeStager:
+    """host_kv.RestoreStager's interface over deferred fake fills: one fill per piece, no pacing."""
+
+    def __init__(self):
+        self.q = []
+        self.stats = dict(restores=0, slices=0, steps=0, pieces=0)
+
+    @property
+    def pending(self):
+        return bool(self.q)
+
+    def add(self, fn):
+        self.q.append(fn)
+        self.stats["restores"] += 1
+
+    def new_step(self):
+        self.stats["steps"] += 1
+
+    def tick(self):
+        self.stats["pieces"] += 1
+
+    def piece(self, paced=True):
+        if self.q:
+            self.q.pop(0)()
+            self.stats["slices"] += 1
+        return bool(self.q)
+
+    def drain(self):
+        while self.q:
+            self.piece(paced=False)
+
+
 class FakeEngine:
     def __init__(self, ecfg, rank, world, device=None, group=None, log=print, *, n_groups=None, step_s=0.0,
                  call_log=None, warmup_s=0.0, crash=None, warm_fail=False, grid=None):
@@ -389,6 +421,12 @@ class FakeEngine:
         return dict(unit_bytes=UNIT_BYTES, state_bytes=SLOT_BYTES, state_units=self.state_units,
                     cap_units=self.host_cap, chunk=HOST_CHUNK, shards=self.ecfg.kv_shards)
 
+    def host_set_cap(self, units):
+        """Engine.host_set_cap: the scheduler dropped host entries down to the cap first (asserted for every group)."""
+        assert all(u <= units for us in self.host_units for u in us), (self.host_units, units)
+        self.host_cap = int(units)
+        self._record(dict(op="host_set_cap", units=int(units)))
+
     def _host_check(self, group):
         units = self.host_units[group]
         assert all(u <= self.host_cap for u in units), f"host tier over budget: {units} > {self.host_cap}"
@@ -426,6 +464,15 @@ class FakeEngine:
         assert all(u >= 0 for u in units), units
         self._record(dict(op="host_free", group=group, hbs=list(hbs), hss=list(hss)))
 
+    def host_stager(self):
+        """Engine.host_stager: with FLASHNEXT_PD_ASYNC_RESTORE=1 and a host tier, new_request_host defers its block
+        copies to FakeStager pieces (a window that read the blocks before them would read other bits)."""
+        if os.environ.get("FLASHNEXT_PD_ASYNC_RESTORE") != "1" or not self.host_cap:
+            return None
+        if getattr(self, "stager", None) is None:
+            self.stager = FakeStager()
+        return self.stager
+
     def new_request_host(self, group, rid, prefix):
         S = self.ecfg.kv_shards
         al = self.allocs[group]
@@ -435,12 +482,23 @@ class FakeEngine:
         r = al.new_request(rid)
         al.ensure_blocks(r, depth)
         kv, hbk = self.kv[group], self.host_blocks[group]
-        for j, (hb, gb) in enumerate(zip(prefix.hbs, r.blocks)):
-            shard, b = hbk[hb]
-            assert shard == gb % S == j % S, (shard, gb, j)
-            kv[gb] = b
-        assert self._sig(group, r.blocks[: depth // BLOCK]) == kvsig, \
-            "restored KV bits differ from the ones the restored state was computed with (lineage mix-up)"
+        pairs = [(hbk[hb], gb, j) for j, (hb, gb) in enumerate(zip(prefix.hbs, r.blocks))]  # read the host now
+        blocks = list(r.blocks[: depth // BLOCK])
+
+        def fill():
+            for (shard, b), gb, j in pairs:
+                assert shard == gb % S == j % S, (shard, gb, j)
+                kv[gb] = b
+            assert self._sig(group, blocks) == kvsig, \
+                "restored KV bits differ from the ones the restored state was computed with (lineage mix-up)"
+
+        stager = getattr(self, "stager", None)
+        if stager is not None:
+            for gb in blocks:  # until the pieces run, the fresh blocks hold no bits
+                kv.pop(gb, None)
+            stager.add(fill)
+        else:
+            fill()
         r.seq_len = depth
         r.ngram_ctx = ([EOS_ID] * (NGRAM_SIZE - 1) + list(ctx))[-(NGRAM_SIZE - 1):]
         r.key, r.lin = key, lin

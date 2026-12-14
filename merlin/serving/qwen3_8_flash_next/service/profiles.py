@@ -339,11 +339,16 @@ class PDPrefillProfile(AgentXFP8Profile):
     chips: int = 4
     decode_granularity: str | None = None
     mtp_export: bool = False
+    # the host tier's arena reservation per rank (EngineConfig.host_kv_reserve_bytes; 0: host_kv_bytes): the P/D RAM
+    # guard (host_budget.py) sets the serving cap within it at ready
+    host_kv_reserve_bytes: int = 0
+    host_kv_raw: bool = True  # host units with the raw-key ring rows (EngineConfig.host_kv_raw)
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS
 
-        kw = dict(super().engine_kwargs(), impls=dict(PD_PREFILL_IMPLS), prefill_varlen="window", prefill_window=512)
+        kw = dict(super().engine_kwargs(), impls=dict(PD_PREFILL_IMPLS), prefill_varlen="window", prefill_window=512,
+                  host_kv_reserve_bytes=self.host_kv_reserve_bytes, host_kv_raw=self.host_kv_raw)
         if self.mtp_export:
             kw.update(load_mtp=True, pd_mtp=True)
         return kw
@@ -358,23 +363,47 @@ class PDDecodeProfile(AgentXFP8Profile):
     head / shard mapping, so an imported request's KV needs no re-layout), MTP k = 2 on the sharded QSA path (the MTP
     layer's QSA pool is the 13th sharded pool), sampled verify with one uniform per verify row (sample_k 20: plan 51's
     top-20 head), and every discarded KV write to the SINK block (kv_sink).
-    B8 per chip (decode_buckets (8,): 24 verify rows per chip, T = 192 gathered MoE rows, MTP pass 2 T = 64; a B4
-    bucket's 12 rows do not fit the sharded attention kernel's softmax groups of 4 rows per program).
+    B8 per chip (decode_buckets PD_DECODE_BUCKETS = (8,), max_num_seqs 8): 24 verify rows per chip (T = 192
+    gathered MoE rows, MTP pass 2 T = 64). B10 (plan 57 job C's lever: 30 rows, padded to 32 per group by moe_pad_rows, T = 256 / 96) is not served:
+    plan 56 job 2 (j230) measured it at 148.1 ms per step at 131k vs B8's 70.5 (each block region 10.1 ms vs 4.07),
+    2.1x the time for 1.25x the requests. The engine still takes it (EngineConfig decode_buckets (8, 10)) for the
+    bench's B10 arm; a B4 bucket (12 rows -> 16) is not offered.
     HBM per rank (24 GiB = 25.77 GB; plan 56's budget): weights ~8.0 GB (x8pc FP8 experts 3.78 at EP32, HC 1.39
-    replicated, GDN 1.04, embed + lm_head 0.64, QSA 0.42, router + shared + MTP + PLE 0.6), the KV pool 18,433 local
-    blocks x 479,232 B (13 layers x (k, v, a ring of 8 raw keys, 8 compressed keys) per 32-token block) = 8.83 GB
-    (1,179,584 tokens per chip: B8 x 131k; the task's max_context 262,144 is a context bucket, but B8 x 262k does
-    not fit: at most 4 requests per chip at full 262k depth, the scheduler's admission bounds it; baked into the
-    NEFFs, so a scratch misestimate shows as a number, not as a partial-OOM hang), 32 state slots (~0.94 GB at TP4:
-    3 candidate slots per running request), runtime and scratch ~2.4 GB; expected peak ~20.3 GB. Prefill
-    (prefill_buckets (512,), layer regions) only builds bench contexts."""
+    replicated, GDN 1.04, embed + lm_head 0.64, QSA 0.42, router + shared + MTP + PLE 0.6), the KV pool 24,000 local
+    blocks x 479,232 B (13 layers x (k, v, a ring of 8 raw keys, 8 compressed keys) per 32-token block) = 11.50 GB
+    (1,535,872 tokens per chip: B10 x 153k, B8 x 192k; the task's max_context 262,144 is a context bucket: at most 5
+    requests per chip at full 262k depth, the scheduler's admission bounds it; job A's 18,433 blocks were 8.83 GB;
+    baked into the NEFFs, so a scratch misestimate shows as a number, not as a partial-OOM hang), 32 state slots
+    (~0.94 GB at TP4: 3 candidate slots per running request, 30 at B10), runtime and scratch ~2.4 GB plus the B10
+    programs. 24,000 blocks is device-proven (plan 56 job 2, j230: the engine's QSA decode self-test passed at rows 30 x
+    C 262,144 on all 32 ranks, attn_rel_l2 9.8e-6; HBM peak 21.81 GB with the B8, block-chain and B10 programs).
+    j233 (24,577) and j236 (rows 24 x 24,000) failed that self-test with the "gather" lookup: B01, a pattern-dependent
+    fault, not the pool size (plan 56: the "chunk" lookup, 062ee5c, passed at 18,433 / 24,000 / 24,577 in j246).
+    Job D serves 27,500 blocks (13.18 GB): j243's decode at 18,433 blocks peaked at 18.744 GB per core with an 8.83 GB
+    pool, so 9.91 GB besides the pool (j224's set; G1's state slots +0.12 GB); j230's G1 set with the B10, chain and
+    front A/B programs had 10.45 GB besides its 11.50 GB pool. 10.45 + 27,500 x 479,232 B = 23.63 GB <= 24 GiB - 0.8 GB
+    = 24.97 GB (30,294 blocks would reach it). The startup self-test runs at this pool (rows 24, 32 draws + the
+    regression draws); the shape has no device pass yet (decode_shapes: pd16_job warns). Pin budget 23,401 of 27,498
+    blocks per shard (85.1%). Prefill (prefill_buckets (512,), layer regions) only builds bench contexts.
+    Served set (plan 56 job 2, j221's S1 on device): G1 GDN decode with the PLE window (one state slot per request,
+    the classic GDN in / out layouts dropped: -1.04 GB), plan 58's fused QSA front (fused_pd); no device chain in
+    Job D (j230's block chain failed its suite, unresolved; the one-region "step" chain fails neuronx-cc with
+    NCC_INLA001; EngineConfig decode_chain "block" is the bench's arm), and
+    B10's verify steps and chains at "block_front" (Engine.granularity_of: a cut before every QSA front, 25 regions;
+    a front with four fused-MoE launches at T = 256 in one region fails NCC_INLA001)."""
     chips: int = 8
     bench_concurrency: int = 0
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_DECODE_IMPLS
 
-        return dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS), load_mtp=True, kv_sink=True)
+        # moe_pad_rows: a B10 bucket's 30 rows per chip are padded to 32 and sliced (T = 256); B8 is unchanged.
+        # G1 with the PLE window (one state slot per request) and the classic GDN layouts dropped. No device chain
+        # (plan 57's Job D): j230's "block" chain failed its suite (al.greedy / al.sampled / dd / oracle.greedy
+        # unequal), unresolved, and a chain region holds several layers' kernels (j231 / j235's shape); the decode
+        # does not bind in Job D, so its ~5 ms per step costs nothing
+        return dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS), load_mtp=True, kv_sink=True,
+                    moe_pad_rows=True, ple_window=True, g1_drop_classic=True)
 
 
 @dataclass(frozen=True)
@@ -429,11 +458,13 @@ class AgentXPD16Profile:
     base fails the launch, not the import). /config: the shared contract keys with the deployment's values (chips 16,
     cores 64, max_context 262144, MTP k 2 at the frozen AL 2.06) and `pools` (the task's pool audit).
 
-    Pool overrides: the prefill pools' host KV tier 16 GiB per rank (32 x 17.2 GB = 550 GB; the session's home between
+    Pool overrides: the prefill pools' host KV tier PD_HOST_KV_GIB (21) GiB per rank (32 x 22.5 GB = 722 GB; job 224's
+    16 GiB tiers were full at its 1,115.7 GB private peak, so the peak scales by 34.4 GB per GiB: ~1,320 GB at 21,
+    under the task's 1,400 GB host-private cap with pd16_job's 1,370 GB memory guard; the session's home between
     turns). The decode pool is PD_DECODE_8C as it is (context buckets up to the contract's 262,144; its per-chip pool
     holds 1.18 M tokens = B8 x 131k, so at most 4 requests per chip at full 262k depth: pd_decode_sched admits by
-    reserved KV blocks, not by slots). Hand-off arenas: one per TP rank t of `arena_bytes` (sparse memfds of the
-    supervisor; pages committed on first write)."""
+    reserved KV blocks, not by slots). Hand-off arenas: one per TP rank t of `arena_bytes` (20 GB; sparse memfds of
+    the supervisor; pages committed on first write)."""
     agentx: ClassVar[bool] = True
     pd: ClassVar[bool] = True
     model: ClassVar[str] = FP8_MODEL
@@ -443,9 +474,24 @@ class AgentXPD16Profile:
     bench_concurrency: int = 144
     draft_tokens: int = 2
     mtp_al: float = 2.06
-    arena_bytes: int = 48 << 30
+    # 20 GB per TP rank's arena (Job D, was 48 GiB): j243's high water was 19,162 units x 452,608 B = 8.7 GB, so >= 2x
+    # that for spilled exports holding records longer; the RAM guard subtracts the arenas at full size, so 126 GB
+    # less (4 x 31.5) is +3.9 GB of host tier per prefill rank. A refused extent backpressures (the router's backlog).
+    arena_bytes: int = 20 * 10**9
     first_token: str = "decode"   # y1 streams at decode admission ("prefill": at prefill end; an A/B knob)
     replicas: int = 1
+    # NUMA placement (numa_place, plan 57 Job E): each rank on its Neuron device's node (CPUs + MPOL_PREFERRED: no
+    # NUMA-balancing hint faults), arena halves bound to the prefill pools' nodes and prefaulted before serving.
+    # FLASHNEXT_NUMA_PLACE=0 turns it off for an A/B.
+    numa_place: bool = True
+    # the RAM guard's reserve for serving-time growth (host_budget.guard_params; FLASHNEXT_HOST_RESERVE_GB overrides):
+    # None keeps host_budget.RESERVE_GB; AGENTX_PD16 95 GB (plan 67: j243's growth 82-90 GB plus the bigger tier's
+    # +2.6 GB of host-trie nodes)
+    host_reserve_gb: float | None = None
+    # plan 67: glibc malloc policy of every rank process (host_budget.malloc_policy: GLIBC_TUNABLES from the spawn,
+    # gc + malloc_trim after each warm-up shape); None: glibc's defaults (a dynamic threshold, 8 arenas per CPU)
+    malloc_arena_max: int | None = None
+    malloc_mmap_threshold: int | None = None
 
     # ------------------------------------------------------------------------------------------ pools
     def pool_profiles(self) -> list:
@@ -548,6 +594,10 @@ class AgentXPD16Profile:
             pools=self.pools())
 
 
+# PD_DECODE_8C's decode buckets (max_num_seqs follows the largest): the one-line B10 switch of plan 57 job C. (8, 10)
+# serves B10 while a chip holds 9-10 requests; (8,) is job A's B8 (j221: the B10 block region hit neuronx-cc INTERNAL,
+# so B10 ships only with a variant proven to compile)
+PD_DECODE_BUCKETS = (8,)  # B10 out (j230: 148 ms per step at 131k vs B8's 70.5)
 PROFILES = {
     "A": Profile("A", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(128, 256, 512), draft_tokens=1),
     "B": Profile("B", attn_dp=4, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(128, 256, 512, 1024),
@@ -575,8 +625,9 @@ PROFILES = {
     # The 8-chip decode engine of the disaggregated P/D layout (plan 56), 32 ranks: sizing in PDDecodeProfile.
     "PD_DECODE_8C": PDDecodeProfile(
         "PD_DECODE_8C", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(512,), draft_tokens=2,
-        decode_buckets=(8,), context_buckets=(16384, 65536, 131072, 262144), num_blocks=18433, num_slots=32,
-        kv_shards=2, snapshot_bank=0, sample_k=20, max_num_seqs=8, moe_ep=32, granularity="layer",
+        decode_buckets=PD_DECODE_BUCKETS, context_buckets=(16384, 65536, 131072, 262144), num_blocks=27500,
+        num_slots=32, kv_shards=2, snapshot_bank=0, sample_k=20, max_num_seqs=max(PD_DECODE_BUCKETS), moe_ep=32,
+        granularity="layer",
         decode_granularity="block", dp_mode="split", tp_collective="all_reduce", moe_dispatch="all_gather", world=32,
         replicas=1, chips=8, bench_concurrency=0, host_kv_bytes=0, prefill_wait_lag=4),
 }
@@ -588,12 +639,20 @@ PROFILES["PD_PREFILL_4C_MTP"] = replace(PROFILES["PD_PREFILL_4C"], name="PD_PREF
 PROFILES["AGENTX_PD16_COLOC"] = node_of(PROFILES["AGENTX_2CHIP"], "AGENTX_PD16_COLOC", replicas=8,
                                         bench_concurrency=144)
 # The disaggregated deployment (plan 57; AgentXPD16Profile): 2 x 4-chip prefill + 8-chip decode at C144.
+PD_HOST_KV_GIB = 21  # the prefill pools' host KV tier per rank (plan 57 job C; job 224: 16)
+# plan 62: the tiers' arena reservation; the supervisor's RAM guard (host_budget.py) sets the serving cap within it at
+# ready from the measured private memory (PD_HOST_KV_GIB until then, and with FLASHNEXT_HOST_GUARD=0)
+PD_HOST_RESERVE_GIB = 32
+# host units without the raw-key ring rows (EngineConfig.host_kv_raw False: 452,608 instead of 465,920 B per block, 2.9%
+# more units in the same bytes; restores start at 32-aligned depths, so no restored ring row is ever read)
+PD_HOST_TIER = (("host_kv_bytes", PD_HOST_KV_GIB << 30), ("host_kv_reserve_bytes", PD_HOST_RESERVE_GIB << 30),
+                ("host_kv_raw", False))
 PROFILES["AGENTX_PD16"] = AgentXPD16Profile(
     "AGENTX_PD16",
-    pool_specs=(PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP", 4, (("host_kv_bytes", 16 << 30),)),
-                PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP", 4, (("host_kv_bytes", 16 << 30),)),
+    pool_specs=(PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER),
+                PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER),
                 PoolSpec("decode", "decode", "PD_DECODE_8C", 8)),
-    bench_concurrency=144)
+    bench_concurrency=144, host_reserve_gb=95.0, malloc_arena_max=4, malloc_mmap_threshold=4 << 20)
 
 
 def parse_cores(value: str) -> list[int]:

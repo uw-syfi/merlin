@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import json
 import mmap
+import os
 import struct
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +30,10 @@ from safetensors import safe_open
 
 from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8 as fp8_ops
 from merlin.serving.qwen3_8_flash_next.reference.weights import TEXT_PREFIX
+
+
+MADV_POPULATE_READ = 22  # Linux >= 5.14 (not in Python's mmap constants): prefault a mapping's page tables
+PREFETCH_CHECKS = 2  # builds with reused rows whose whole output is also embedded afresh and compared bitwise
 
 
 def _header(path: Path) -> tuple[int, dict]:
@@ -142,6 +148,48 @@ class HostNgramTable:
         t.start()
         return t
 
+    def make_resident(self, lock: bool, log=print) -> dict:
+        """Keep the table's pages resident for the step gathers (plan 57, Job E; best effort, a startup background
+        thread): MADV_WILLNEED, then MADV_POPULATE_READ on every shard (this process's page tables filled: no minor
+        fault per row on the gather path; file-backed pages, no private copy), and with `lock` mlock (the pages
+        pinned in RAM: host-tier or page-cache pressure cannot evict them; one locking process per host is enough,
+        the pages are shared). A lock first raises RLIMIT_MEMLOCK's soft limit to its hard limit when that covers
+        the table. Returns (and logs) bytes populated / locked, the time and any error; never raises."""
+        out = dict(bytes=int(sum(s.nbytes for s in self.shards)), populated=0, locked=0, errors=[], lock=lock)
+        t0 = time.perf_counter()
+        for s in self.shards:
+            mm = s._mmap
+            try:
+                mm.madvise(mmap.MADV_WILLNEED)
+                mm.madvise(MADV_POPULATE_READ)
+                out["populated"] += s.nbytes
+            except (OSError, ValueError) as e:
+                out["errors"].append(f"populate: {e}")
+                break
+        if lock:
+            import ctypes
+            import resource
+
+            try:
+                soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+                inf = resource.RLIM_INFINITY
+                if soft != inf and soft < out["bytes"] and (hard == inf or hard >= out["bytes"]):
+                    resource.setrlimit(resource.RLIMIT_MEMLOCK, (hard, hard))
+                out["memlock_limit"] = [soft, hard]
+            except (OSError, ValueError) as e:
+                out["errors"].append(f"rlimit: {e}")
+            libc = ctypes.CDLL(None, use_errno=True)
+            for s in self.shards:
+                if libc.mlock(ctypes.c_void_p(s.ctypes.data), ctypes.c_size_t(s.nbytes)) != 0:
+                    out["errors"].append(f"mlock: {os.strerror(ctypes.get_errno())}")
+                    break
+                out["locked"] += s.nbytes
+        out["seconds"] = round(time.perf_counter() - t0, 1)
+        log(f"PLE table resident: {out['populated'] / 1e9:.1f} of {out['bytes'] / 1e9:.1f} GB populated, "
+            f"{out['locked'] / 1e9:.1f} GB locked ({'lock' if lock else 'no lock'}) in {out['seconds']} s"
+            + (f"; {'; '.join(out['errors'])}" if out["errors"] else ""))
+        return out
+
     def ids(self, tokens, ctx) -> np.ndarray:
         c = self.cfg
         return ngram_ids(tokens, ctx, self.multipliers, self.sizes, self.offsets, c.eos_token_id, c.ngram_size,
@@ -183,7 +231,12 @@ class HostNgramTable:
         return cache[v]
 
     def embed(self, tokens, ctx) -> torch.Tensor:
-        """tokens [B, T], ctx [B, ngram_size-1] -> BF16 [B * T, heads * dim]: the PLE embedding rows of a step.
+        """tokens [B, T], ctx [B, ngram_size-1] -> BF16 [B * T, heads * dim]: the PLE embedding rows of a step
+        (_embed; the engine's build timers, `timers`, while it builds a step: Engine._ple_inputs)."""
+        return self._embed(tokens, ctx, self.__dict__.get("timers"))
+
+    def _embed(self, tokens, ctx, tm=None) -> torch.Tensor:
+        """embed's rows, `tm`: timers (ids / gather / decode seconds added) or None (the prefetch thread).
 
         A one-row batch whose tokens end in a run of one value v (a padded prefill chunk: v = the pad token) computes
         only rows [0, m), m = run start + ngram_size - 1: every later row's n-gram window is v alone, so its row is
@@ -201,9 +254,234 @@ class HostNgramTable:
             m = min(T, run + self.cfg.ngram_size - 1)
         out = torch.empty((B * T, D), dtype=torch.bfloat16)
         if m:
+            t0 = time.perf_counter()
             ids = self.ids(tokens[:, :m], ctx)
+            t1 = time.perf_counter()
             raw = self._gather(ids.reshape(-1))
+            t2 = time.perf_counter()
             self._decode_into(raw, out.view(torch.int16).numpy()[:B * m].reshape(raw.shape))
+            if tm is not None:
+                tm["ids"] = tm.get("ids", 0.0) + t1 - t0
+                tm["gather"] = tm.get("gather", 0.0) + t2 - t1
+                tm["decode"] = tm.get("decode", 0.0) + time.perf_counter() - t2
         if m < T:
             out[m:] = self._const_row(int(tokens[0, -1]))
         return out
+
+
+    # ---- step N+1's window rows embedded ahead, on a background thread (plan 57 Job E, PLE prefetch) ----
+    def prefetch_windows(self, tokens, ctx) -> None:
+        """Embed windows tokens [n, T] / ctx [n, ngram_size-1] on the prefetch thread, each window alone (rows of a
+        window read only its own tokens and context: bitwise its rows in any batch). The next embed_windows call
+        takes them (waiting for the job if it still runs: the same work it would do itself); a later prefetch before
+        that replaces nothing, it queues behind (one worker)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        st = self.__dict__.get("_pf")
+        if st is None:
+            st = self._pf = dict(ex=ThreadPoolExecutor(1, thread_name_prefix="ple-prefetch"), futs=[], rows={},
+                                 checks=PREFETCH_CHECKS)
+            self.pf_stats = dict(jobs=0, windows=0, hits=0, misses=0, wait_s=0.0, max_wait_s=0.0, job_s=0.0,
+                                 checked=0)
+        toks, cx = np.array(tokens, np.int64, ndmin=2), np.array(ctx, np.int64, ndmin=2)
+        if not toks.shape[0]:
+            return
+        self.pf_stats["jobs"] += 1
+        self.pf_stats["windows"] += toks.shape[0]
+        st["futs"].append(st["ex"].submit(self._pf_job, toks, cx))
+
+    def _pf_job(self, toks: np.ndarray, cx: np.ndarray) -> tuple:
+        t0 = time.perf_counter()
+        out = {}
+        for i in range(toks.shape[0]):
+            out[toks[i].tobytes() + cx[i].tobytes()] = self._embed(toks[i:i + 1], cx[i:i + 1]).view(torch.int16).numpy()
+        return out, time.perf_counter() - t0
+
+    def embed_windows(self, tokens, ctx) -> torch.Tensor:
+        """embed(tokens [B windows, T], ctx [B, k]) reusing the prefetched rows of every window whose tokens and context
+        are exactly a prefetched window's (the key is their bytes); the others are embedded here. The first
+        PREFETCH_CHECKS builds that reuse rows also embed the whole step afresh and raise on any bitwise difference
+        (the self-test). Without prefetches: embed."""
+        st = self.__dict__.get("_pf")
+        if st is None:
+            return self.embed(tokens, ctx)
+        tm, ps = self.__dict__.get("timers"), self.pf_stats
+        if st["futs"]:  # the jobs queued since the last build: their windows replace the previous ones
+            t0 = time.perf_counter()
+            rows = {}
+            for f in st["futs"]:
+                r, js = f.result()
+                rows.update(r)
+                ps["job_s"] += js
+            st["futs"].clear()
+            st["rows"] = rows
+            w = time.perf_counter() - t0
+            ps["wait_s"] += w
+            ps["max_wait_s"] = max(ps["max_wait_s"], w)
+            if tm is not None:
+                tm["pf_wait"] = tm.get("pf_wait", 0.0) + w
+        tokens, ctx = np.asarray(tokens, np.int64), np.asarray(ctx, np.int64)
+        B, T = tokens.shape
+        got = [st["rows"].get(tokens[i].tobytes() + ctx[i].tobytes()) for i in range(B)]
+        miss = [i for i in range(B) if got[i] is None]
+        ps["hits"] += B - len(miss)
+        ps["misses"] += len(miss)
+        if tm is not None:
+            tm["pf_hits"] = tm.get("pf_hits", 0) + B - len(miss)
+            tm["pf_misses"] = tm.get("pf_misses", 0) + len(miss)
+        if len(miss) == B:
+            return self.embed(tokens, ctx)
+        D = (self.cfg.ngram_size - 1) * self.cfg.heads_per_ngram * self.dim
+        out = torch.empty((B * T, D), dtype=torch.bfloat16)
+        o16 = out.view(torch.int16).numpy().reshape(B, T, D)
+        for i in range(B):
+            if got[i] is not None:
+                o16[i] = got[i].reshape(T, D)
+        if miss:
+            m = np.asarray(miss)
+            o16[m] = self.embed(tokens[m], ctx[m]).view(torch.int16).numpy().reshape(len(miss), T, D)
+        if st["checks"] > 0:
+            st["checks"] -= 1
+            want = self._embed(tokens, ctx).view(torch.int16)
+            if not torch.equal(out.view(torch.int16), want):
+                bad = (out.view(torch.int16) != want).any(-1).nonzero().reshape(-1)[:4].tolist()
+                raise RuntimeError(f"PLE prefetch: reused rows {bad} of a {B} x {T} window step differ from a fresh "
+                                   "embed")
+            ps["checked"] += 1
+        return out
+
+
+# ---------------------------------------------------------------------------------------------- shared step rows
+SHARED_SLOTS = 3  # step rows ring per TP group: a slot is rewritten 3 steps later (lockstep: long after its H2D)
+SHARED_FIRST_WAIT_S = 60.0  # the first call (check) waits out the TP group's start skew: ~1 s in j273, so a peer
+#                             missing for this long is not coming (j273 waited 900 s for ranks dead of SIGBUS)
+SHARED_WAIT_S = 300.0  # later calls: a peer missing for this long raises (steps are lockstep; the worst host stall
+#                        seen at a step boundary is ~2.6 s, j258's final pack)
+SHARED_BEAT_S = 30.0  # while waiting: one log line per this many seconds (the supervisor's startup watchdog)
+RING_FDS_ENV = "FLASHNEXT_PLE_RING_FDS"  # the rank's ring descriptors, per DP group (service pd_arena.PLE_RING_ENV)
+
+
+class SharedEmbed:
+    """embed() of a TP group's step rows computed once per group instead of once per TP rank (plan 57, Job E).
+
+    The tp ranks of a DP group build the same window step inputs, so each embedded the same [W x Tw] rows: ~29 ms
+    of host gather + decode per rank, four at once per chip (j258). Here rank r embeds only windows
+    np.array_split(range(W), tp)[r] into a shared-memory ring (SHARED_SLOTS slots of `rows` rows), publishes the
+    step's sequence number in its header cell, waits until every peer's cell holds it, and returns the whole slot as
+    a BF16 view (no copy). Rows are per window (a window's rows read only its own tokens and n-gram context), so the
+    rows are bitwise the local embed's; `check` verifies it on fixed batches at the first call (padded windows, EOS,
+    a pad-only window) and raises on any difference.
+
+    The ring is the memfd `fd` that every rank of the group shares: the supervisor creates one per DP group
+    (service pd_arena.create_rings) and the spawn passes the descriptors (RING_FDS_ENV). Never a /dev/shm file: a
+    container's /dev/shm is a 64 MiB tmpfs, which j273's 8 rings of 30 MiB overflowed (SIGBUS in warm-up). The first
+    rank to get here sizes the memfd (ftruncate; the others see the size or grow it to the same).
+
+    Ring safety: the returned view is the step's H2D source (Engine._h2d keeps it referenced until the next step
+    starts). A slot is written again SHARED_SLOTS calls later, which a peer reaches only after the steps in between
+    (their collectives need this rank), so this rank's copy of it completed long before."""
+
+    def __init__(self, table: "HostNgramTable", fd: int, tp: int, tp_rank: int, rows: int, log=print,
+                 slots: int = SHARED_SLOTS, wait_s: float = SHARED_WAIT_S, first_wait_s: float = SHARED_FIRST_WAIT_S,
+                 label: str = ""):
+        self.table, self.tp, self.tp_rank, self.rows, self.slots, self.log = table, tp, tp_rank, rows, slots, log
+        self.wait_s, self.first_wait_s = wait_s, first_wait_s
+        self.width = (table.cfg.ngram_size - 1) * table.cfg.heads_per_ngram * table.dim  # BF16 per row
+        self.fd = int(fd)
+        self.path = f"PLE ring {label or 'fd ' + str(self.fd)} ({os.readlink(f'/proc/self/fd/{self.fd}')})"
+        head = 4096  # slots x tp int64 sequence cells, one page
+        assert slots * tp * 8 <= head
+        size = head + slots * rows * self.width * 2
+        if os.fstat(self.fd).st_size < size:
+            os.ftruncate(self.fd, size)
+        self._mm = mmap.mmap(self.fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        self.seqs = np.frombuffer(self._mm, dtype=np.int64, count=slots * tp).reshape(slots, tp)
+        self.data = np.frombuffer(self._mm, dtype=np.int16, offset=head).reshape(slots, rows, self.width)
+        self.seq = 0
+        self.checked = False
+        self.stats = dict(calls=0, wait_s=0.0, max_wait_s=0.0, local=0)
+        self.last_wait_s = 0.0
+
+    def _publish_and_wait(self, slot: int, seq: int) -> None:
+        self.seqs[slot, self.tp_rank] = seq  # after this rank's rows (x86 stores are not reordered with stores)
+        limit = self.wait_s if self.checked else self.first_wait_s  # the check's calls: the first-call limit
+        t0 = time.perf_counter()
+        beat = t0 + SHARED_BEAT_S
+        while True:
+            cells = self.seqs[slot]
+            if (cells == seq).all():
+                break
+            if (cells > seq).any():
+                raise RuntimeError(f"PLE shared rows {self.path}: a peer is at step {int(cells.max())}, this rank "
+                                   f"at {seq} (slot {slot}): the TP group's ranks embed different step sequences")
+            now = time.perf_counter()
+            if now > beat:
+                beat = now + SHARED_BEAT_S
+                self.log(f"PLE shared rows: rank {self.tp_rank} waiting for TP peers at step {seq} "
+                         f"({now - t0:.0f} s; cells {cells.tolist()})")
+            if now - t0 > limit:
+                raise RuntimeError(f"PLE shared rows {self.path}: TP peers missing at step {seq} after "
+                                   f"{now - t0:.0f} s (cells {cells.tolist()})")
+            time.sleep(0 if now - t0 < 0.002 else 2e-5)
+        w = time.perf_counter() - t0
+        self.last_wait_s = w
+        self.stats["wait_s"] += w
+        self.stats["max_wait_s"] = max(self.stats["max_wait_s"], w)
+
+    def _shared(self, tokens: np.ndarray, ctx: np.ndarray) -> torch.Tensor:
+        B, T = tokens.shape
+        self.seq += 1
+        seq, slot = self.seq, self.seq % self.slots
+        part = np.array_split(np.arange(B), self.tp)[self.tp_rank]
+        if part.size:
+            lo, hi = int(part[0]), int(part[-1]) + 1
+            rows = self.table.embed_windows(tokens[lo:hi], ctx[lo:hi])  # the prefetched windows' rows reused
+            self.data[slot, lo * T:hi * T] = rows.view(torch.int16).numpy()
+        self._publish_and_wait(slot, seq)
+        return torch.from_numpy(self.data[slot, :B * T]).view(torch.bfloat16)
+
+    def embed(self, tokens, ctx) -> torch.Tensor:
+        """HostNgramTable.embed of a window step's rows [B windows, T], shared over the TP group. Every rank of the
+        group must call it for the same steps in the same order (the replicated window inputs). A step larger than
+        the ring's rows is embedded locally (no exchange: every rank does the same)."""
+        tokens = np.asarray(tokens, np.int64)
+        ctx = np.asarray(ctx, np.int64)
+        if not self.checked:
+            self.check(T=tokens.shape[1])
+        self.stats["calls"] += 1
+        if tokens.shape[0] * tokens.shape[1] > self.rows:
+            self.stats["local"] += 1
+            self.last_wait_s = 0.0
+            return self.table.embed_windows(tokens, ctx)
+        return self._shared(tokens, ctx)
+
+    def check(self, T: int | None = None) -> None:
+        """First-call check (every TP rank, in step): fixed batches through the shared path against this rank's own
+        full embed, bitwise; raises RuntimeError naming the first differing rows. Its waits for peers time out after
+        first_wait_s (a peer that never comes: j273), later steps' after wait_s."""
+        cfg, k = self.table.cfg, self.table.cfg.ngram_size - 1
+        T = T or max(1, self.rows // max(self.tp, 4))
+        W = max(1, self.rows // T)
+        g = np.random.default_rng(57)
+        eos, pad = cfg.eos_token_id, 0
+        real = g.integers(0, 150_000, (W, T))
+        cases = [(real, g.integers(0, 150_000, (W, k)))]
+        mixed = real.copy()
+        mixed[0, T // 2:] = pad  # a chunk with a padded tail
+        mixed[-1] = pad  # a pad window (EOS context)
+        if W > 2:
+            mixed[1, 3] = eos
+        ctx = g.integers(0, 150_000, (W, k))
+        ctx[-1] = eos
+        cases.append((mixed, ctx))
+        for toks, cx in cases:
+            got = self._shared(toks, cx).view(torch.int16)
+            want = self.table.embed(toks, cx).view(torch.int16)
+            if got.shape != want.shape or not torch.equal(got, want):
+                bad = (got != want).any(-1).nonzero().reshape(-1)[:4].tolist() if got.shape == want.shape else \
+                    f"shape {tuple(got.shape)} vs {tuple(want.shape)}"
+                raise RuntimeError(f"PLE shared rows check failed on {toks.shape} windows: rows {bad} differ from "
+                                   "this rank's own embed")
+        self.checked = True
+        self.log(f"PLE shared rows: check passed (tp {self.tp}, {W} x {T} rows, bitwise the local embed); "
+                 f"ring {self.slots} x {self.rows} rows, {self.path}")

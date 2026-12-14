@@ -2,6 +2,7 @@
 
 Device pools (per rank, per layer):
   GDN   conv [S, C_rank, 3] bf16 or fp32 (gdn_conv_dtype), ssm [S, HV_rank, 128, 128] fp32 (ops/gdn.py)
+        G1 (gdn_decode "g1"): + window [S, 3 + L, C_rank], pend [S, 2 128 PW] fp32 (engine/decode_pd.py)
   PLE   conv [S, 9, HC*H] bf16 token-major (ops/ple.py ple_short_conv)
   QSA   k/v [NB, 32, Hkv_rank, 256], raw-key ring [NB, R, 128], comp [NB, 8, 128] (ops/qsa.py new_cache)
 Slot 0 is the scratch slot (padded decode rows read/write it); block 0 is the NULL block; with EngineConfig.kv_sink
@@ -31,6 +32,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 
@@ -50,6 +52,7 @@ class Request:
     drafts: list = field(default_factory=list)  # MTP draft tokens for the next verify step
     group: int = 0                # attention-DP group
     next_tok: int | None = None   # pending input token (last emitted, not yet processed)
+    g1_acc: int = 0               # G1 (gdn_decode "g1"): tokens the previous verify step committed (0: fresh)
 
 
 class Alloc:
@@ -257,12 +260,16 @@ class StateManager:
                 conv, ssm = gdn_ops.new_state_pools(ecfg.num_slots, dims, device, conv_dtype)
                 self.pools[f"gdn_conv.L{i}"] = conv
                 self.pools[f"gdn_ssm.L{i}"] = ssm
+                if decode_pd.uses_g1(ecfg):  # G1's window and pending record (engine/decode_pd.py); ssm is shared
+                    win, pend = decode_pd.g1_new_pools(ecfg.num_slots, dims, ecfg.mtp_k + 1, device, conv_dtype)
+                    self.pools[f"gdn_win.L{i}"] = win
+                    self.pools[f"gdn_pend.L{i}"] = pend
             else:
                 kvh = lw["qsa"]["k_proj"].shape[0] // qsa_ops.HEAD_DIM
                 self.pools[f"qsa_cache.L{i}"] = qsa_ops.new_cache(ecfg.num_blocks, kvh, device,
                                                                   ring=qsa_ops.ring_width(ecfg.mtp_k))
-            if "ple" in lw:
-                L = cfg.ple_conv_state_len
+            if "ple" in lw:  # ple_window: + the previous verify's L conv inputs (decode_pd.ple_window_*)
+                L = cfg.ple_conv_state_len + (ecfg.mtp_k + 1 if getattr(ecfg, "ple_window", False) else 0)
                 self.pools[f"ple_conv.L{i}"] = torch.zeros(
                     ecfg.num_slots, L, cfg.hc_count * cfg.hidden_size, dtype=torch.bfloat16, device=device)
         # snapshot bank: one [B, ...] tensor per state pool (never a forward-region input)

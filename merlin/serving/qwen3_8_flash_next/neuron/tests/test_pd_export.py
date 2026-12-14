@@ -497,6 +497,150 @@ def test_async_export_halves_are_export_record(t):
     assert ao is None and other.launches == 0 and mo["c1"] == 302
 
 
+@pytest.mark.parametrize("t", range(TP))
+def test_async_export_in_rounds_is_export_record(t):
+    """Plan 57 Job D's spill: export_begin's first round (chunks=1, with the state and the open keys), each round read
+    back (export_read: no device output left) before the next is launched (export_more), another request's chunk
+    written between rounds as the next prefill step would, a round asking past the end taking the rest only:
+    export_finish's record is export_request's bit for bit (2-block chunks: 3 per core)."""
+    src, ra = _source(t)
+    want = X.export_request(src, ra, chunk=2, **ID)
+    job = X.export_begin(src, ra, chunk=2, chunks=1, **ID)
+    assert (len(job["parts"]), X.export_chunks_left(job)) == (1, 2)
+    X.export_read(job)
+    assert job["parts"] == [] and len(job["got"][0]) == 1
+    rb = src.state.allocs[0].new_request()
+    _chunk(src, rb, list(range(7000, 7000 + TW)), seed=92)  # the next step's writes elsewhere
+    X.export_more(src, job, 1)
+    assert (len(job["parts"]), X.export_chunks_left(job)) == (1, 1)
+    X.export_read(job)
+    X.export_more(src, job, 5)
+    assert (len(job["parts"]), X.export_chunks_left(job)) == (1, 0)
+    got = X.export_finish(job)
+    assert got["meta"] == want["meta"] and got["kv"].keys() == want["kv"].keys()
+    for L, d in want["kv"].items():
+        for k, v in d.items():
+            assert torch.equal(v, got["kv"][L][k]), (L, k)
+    for L, d in want["open_keys"].items():
+        assert all(torch.equal(v, got["open_keys"][L][k]) for k, v in d.items()), L
+    for sec in ("gdn", "ple"):
+        for L, d in want[sec].items():
+            assert all(torch.equal(v, got[sec][L][k]) for k, v in d.items()), (sec, L)
+
+
+class _ShellEngine:
+    """The Engine's hand-off methods (engine.py) over a CPU shell: eager regions, `chunk`-block export gathers; logs
+    the export rounds as (first, *more)."""
+
+    def __init__(self, sh, chunk: int):
+        self.sh, self.chunk, self.rounds = sh, chunk, []
+        self.tp_rank, self.n_groups, self.own = sh.tp_rank, sh.n_groups, sh.own
+
+    def import_request(self, meta, arrays, group, r=None, rid=None, prefix=None):
+        return X.import_record(self.sh, meta, arrays, group=group, r=r, rid=rid, prefix=prefix, **ID)
+
+    def export_request_begin(self, r, c0=0, meta=None, chunks=None):
+        self.rounds.append(chunks)
+        return X.export_record_begin(self.sh, r, c0, meta, chunks=chunks, chunk=self.chunk, **ID)
+
+    def export_request_more(self, b, k):
+        self.rounds.append(k)
+        X.export_more(self.sh, b["job"], k)
+
+    def export_request_read(self, b):
+        X.export_read(b["job"])
+
+    def export_request_finish(self, b):
+        return X.export_record_finish(self.sh, b)
+
+    def export_request_packer(self, b, buf, offset, cap, geom, tick=0, copy_into=False):
+        return X.ExportPacker(self.sh, b, buf, offset, cap, geom, tick=tick, copy_into=copy_into)
+
+    def release(self, r):
+        self.sh.state.allocs[r.group].release(r)
+
+
+@pytest.mark.parametrize("t", range(TP))
+@pytest.mark.parametrize("cap", [2, 3])
+@pytest.mark.parametrize("piece_s, copy_into", [(0.0, False), (1e-9, False), (0.004, False), (1e-9, True)])
+def test_selftest_export_rounds_round_trips_a_spilled_record(t, cap, piece_s, copy_into):
+    """pd_rank.selftest_export_rounds (the prefill's start-up check of Job D's export rounds) on a CPU shell at cap
+    units (2-block chunks): a synthetic record of cap chunks per core imported into both groups, exported as two steps'
+    rounds (cap - 1 chunks with the state, then 1) and compared bitwise; every block is free again after. A read that
+    returns wrong rows for a round (here: zeros) fails it. export2 (piece_s > 0): the same rounds again through the
+    piecewise packer (1e-9: one tensor per piece), its wire bytes unpacked bitwise the imported record; then export2's
+    final form (a begin with no chunk, a chunk per piece, reads behind the launches, carried over a step; copy_into:
+    device -> extent copies), bitwise too, and a wrong row in it fails the check."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+    from merlin.serving.qwen3_8_flash_next.service import pd_rank
+
+    def setup():
+        eng = _ShellEngine(_shell(t), 2)
+        io = SimpleNamespace(wire=pd_wire, geom=pd_wire.geometry_from_pools(eng.sh.state.pools, S), S=S, tp=TP)
+        ax = SimpleNamespace(max_chunks=cap, chunk=2, chunks=lambda c0, c1: X.import_chunks(c0, c1, S, 2),
+                             piece_s=piece_s, copy_into=copy_into)
+        return eng, io, ax
+
+    eng, io, ax = setup()
+    free = [a.free_counts() for a in eng.sh.state.allocs]
+    out = pd_rank.selftest_export_rounds(eng, io, ax)
+    assert out["rounds_test"] == [cap - 1, 1] and out["rounds_chunks"] == cap
+    assert eng.rounds == ([cap - 1, 1] * 2 + [0] + [1] * cap if piece_s else [cap - 1, 1])
+    if piece_s:
+        assert out["final_form_items"] in (3 * cap + 5, 3 * cap + 6) and out["final_form_copy_into"] is copy_into
+        items = 3 * cap + 5  # 3 KV tensors a chunk; 2 GDN layers x (conv, ssm) + the PLE conv state rows
+        assert out["pieces_items"] in (items, items + 1), out  # + the open keys on the core owning their block
+        # one tensor per piece but the last round's (finish reads its 3 in one piece); else a piece per round
+        assert out["pieces_test"] >= (out["pieces_items"] - 2 if piece_s < 1e-6 else 2), out
+    else:
+        assert "pieces_test" not in out
+    assert out["rounds_tokens"] == cap * 2 * S * 32 - 30
+    assert [a.free_counts() for a in eng.sh.state.allocs] == free
+    eng, io, ax = setup()
+    real = X.export_read
+    calls = []
+
+    def lossy(job):
+        calls.append(1)
+        real(job)
+        if len(calls) == 1:  # the first round's rows read back wrong
+            for g in job["got"]:
+                g[0].zero_()
+    import unittest.mock as um
+
+    with um.patch.object(X, "export_read", lossy), pytest.raises(RuntimeError, match=r"in rounds \[.*\] differs"):
+        pd_rank.selftest_export_rounds(eng, io, ax)
+    if piece_s:  # a piece that writes wrong rows (here: the first KV tensor zeroed) fails the piecewise check
+        eng, io, ax = setup()
+        real_write = X.ExportPacker._write
+        hit = []
+
+        def zeroing(self, name, row0, x, full=False):
+            if name.startswith("kv.") and not name.endswith(".blocks") and not hit:
+                hit.append(1)
+                x = torch.zeros_like(x)
+            return real_write(self, name, row0, x, full)
+        with um.patch.object(X.ExportPacker, "_write", zeroing), \
+                pytest.raises(RuntimeError, match=r"piecewise export in rounds \[.*\] differs in \['kv\."):
+            pd_rank.selftest_export_rounds(eng, io, ax)
+        # the final form's check alone: its first KV item's rows are negated (the earlier checks pass)
+        eng, io, ax = setup()
+        real_item = X.ExportPacker._item
+        packers, hit = [], []
+
+        def shifted(self):
+            if not packers or packers[-1] is not self:
+                packers.append(self)
+            if len(packers) == 2 and not hit and self.items[0][0] == "kv":
+                hit.append(1)
+                kind, key, t, extra, tick = self.items[0]
+                self.items[0] = (kind, key, -t - 1, extra, tick)
+            return real_item(self)
+        with um.patch.object(X.ExportPacker, "_item", shifted), \
+                pytest.raises(RuntimeError, match=r"export2's final form .* differs in \['kv\."):
+            pd_rank.selftest_export_rounds(eng, io, ax)
+
+
 def test_import_chunks_is_the_busiest_shard():
     assert X.import_chunks(0, 302, 2, 2) == 3  # 10 blocks: 5 per shard
     assert X.import_chunks(32, 302, 2, 2) == 3  # blocks 1..9: shard 1 owns 5, shard 0 owns 4 (+ 1 all-NULL chunk)
@@ -575,3 +719,187 @@ def test_staged_import_of_another_group_is_bookkeeping_only():
     job = st.begin(dict(meta, tp_rank=None), None, 0)
     assert not job.own and job.local is None and job.r.seq_len == sum(A_CHUNKS) and job.n_chunks == 1
     assert other.launches == 0
+
+
+D128 = gdn_ops.GDNDims(hidden=H, hk=2, hv=6, dk=128, dv=128, kconv=4)  # G1's 128-wide heads (decode_pd.g1_perm_of)
+
+
+def _g1_shell(t: int, decode: bool):
+    """An engine shell with 128-wide GDN heads; decode: the P/D decode engine's state pools (plan 46's G1 window and
+    pending record per GDN layer; the PLE window, mtp_k 2: 9 + 3 PLE rows), filled with stale values."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
+
+    e = _shell(t)
+    g = torch.Generator().manual_seed(31 + t + 10 * decode)
+    pools = e.state.pools
+    for i in GDN_LAYERS:
+        conv, ssm = gdn_ops.new_state_pools(NS, D128, "cpu", torch.float32 if i == 2 else BF)
+        pools[f"gdn_conv.L{i}"], pools[f"gdn_ssm.L{i}"] = conv, ssm
+        if decode:
+            win, pend = DP.g1_new_pools(NS, D128, 3, "cpu", conv.dtype)
+            pools[f"gdn_win.L{i}"] = torch.randn(win.shape, generator=g).to(win.dtype)
+            pools[f"gdn_pend.L{i}"] = torch.randn(pend.shape, generator=g)
+    if decode:
+        e.ecfg = SimpleNamespace(**vars(ECFG), ple_window=True, mtp_k=2)
+        pools[f"ple_conv.L{PLE_LAYER}"] = torch.randn(NS, 12, 4 * H, generator=g).to(BF)
+    for k, p in pools.items():  # every state row and cache row stale / random
+        for x in (p.values() if isinstance(p, dict) else [p]):
+            if not k.startswith(("gdn_win", "gdn_pend", "ple_conv")) or not decode:
+                x.copy_(torch.randn(x.shape, generator=g).to(x.dtype))
+    return e
+
+
+@pytest.mark.parametrize("t", range(TP))
+def test_decode_g1_and_ple_window_import_the_prefill_record(t):
+    """Plan 57's j238 (refused at ready: decode state 145 entries against the prefill's 73): a decode engine with G1
+    (gdn_win / gdn_pend pools) and the PLE window (12 PLE rows against 9) reports the prefill's record geometry
+    (pd_wire.geometry_from_pools with ple_window_rows: STATE_POOLS only, the PLE record rows) and imports the prefill's
+    record: conv / ssm bitwise, PLE rows 0..8 the record's and 9..11 zero, each G1 window's rows 0..2 rebuilt from the
+    imported conv (decode_pd.g1_window_from_conv) and its rows 3.. kept, the pending record untouched; the staged
+    import (ImportStager) leaves the same pools; exported back, the state is the record's bit for bit
+    (pd_rank.selftest_import's round trip)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire as W
+
+    src = _g1_shell(t, decode=False)
+    a = src.state.allocs[0]
+    r = a.new_request()
+    a.ensure_blocks(r, 98)
+    a.advance(r, list(range(1000, 1098)))
+    r.next_tok = 4242
+    meta, arrays = X.export_record(src, r, **ID)
+    dsts = [_g1_shell(t, decode=True) for _ in range(2)]
+    pg, dg = W.geometry(src), W.geometry(dsts[0])
+    assert (pg["kv_layers"], pg["kv_shards"], pg["state"]) == (dg["kv_layers"], dg["kv_shards"], dg["state"])
+    assert W.geometry_from_pools(dsts[0].state.pools, S)["state"][-1][1] == [12, 4 * H]  # the pool's PLE rows
+    lay = X.record_layers(dsts[0])
+    assert PR.check(meta, arrays, **lay) == []
+    before = {k: p.clone() for k, p in dsts[0].state.pools.items() if not isinstance(p, dict)}
+    for d in dsts:
+        d.state.allocs[0].new_request()  # another request first: another slot
+    rd = X.import_record(dsts[0], meta, arrays, group=0, **ID)
+    job, _, _ = _staged_import(dsts[1], meta, arrays, per_step=2, chunk=2)
+    assert job.r.slot == rd.slot != r.slot
+    _pools_equal(dsts[0], dsts[1], ("staged", t), null=False)  # padding chunks write zeros into block 0
+    p = dsts[0].state.pools
+    for i in GDN_LAYERS:
+        for f in ("conv", "ssm"):
+            assert torch.equal(p[f"gdn_{f}.L{i}"][rd.slot], src.state.pools[f"gdn_{f}.L{i}"][r.slot]), (t, i, f)
+        win = before[f"gdn_win.L{i}"].clone()
+        conv = p[f"gdn_conv.L{i}"]
+        DP.g1_window_from_conv(win, conv, torch.tensor([rd.slot]), DP.g1_perm_of(conv, p[f"gdn_ssm.L{i}"]))
+        assert torch.equal(p[f"gdn_win.L{i}"], win) and not torch.equal(win, before[f"gdn_win.L{i}"]), (t, i)
+        assert torch.equal(p[f"gdn_pend.L{i}"], before[f"gdn_pend.L{i}"]), (t, i)
+    ple = p[f"ple_conv.L{PLE_LAYER}"]
+    assert torch.equal(ple[rd.slot, :9], src.state.pools[f"ple_conv.L{PLE_LAYER}"][r.slot])
+    assert not ple[rd.slot, 9:].any()
+    others = [s for s in range(NS) if s != rd.slot]
+    assert torch.equal(ple[others], before[f"ple_conv.L{PLE_LAYER}"][others])
+    m2, back = X.export_record(dsts[0], rd, **ID)
+    st = [k for k in arrays if k.startswith(("gdn.", "ple."))]
+    assert st and all(torch.equal(arrays[k], back[k]) for k in st), t
+    assert PR.check(m2, back, **lay) == []
+
+
+# ---- export2: the async export's readback in time-boxed pieces straight into the wire extent (pd_export.ExportPacker)
+def _garbage(n: int, seed: int) -> bytearray:
+    return bytearray(torch.randint(0, 256, (n,), generator=torch.Generator().manual_seed(seed),
+                                   dtype=torch.uint8).numpy().tobytes())
+
+
+def _packed_want(src, ra, geom, off, cap, seed):
+    """pd_wire.pack of export_record's (meta, arrays) into a garbage-filled buffer (the old path's bytes)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+    m, arrays = X.export_record(src, ra, meta={"session": "s0", "seed": 3}, **ID)
+    buf = _garbage(off + cap, seed)
+    n = pd_wire.pack(buf, off, cap, m, arrays, geom)
+    return buf, n
+
+
+@pytest.mark.parametrize("t", range(TP))
+@pytest.mark.parametrize("budget", [0.0, 1e-4, 1.0])
+def test_export_packer_is_pack_of_export_record(t, budget):
+    """Plan 57 export2: an export in rounds (2-block chunks, 3 per core: 1 + 1 + the rest), each round's launched
+    tensors read back by the packer in pieces of `budget` s (0: one tensor per piece; 1: a round per piece) while
+    another request's chunk is written between rounds (the next step), then finish (the header last): the extent's
+    bytes equal pd_wire.pack of export_record's record into the same garbage-filled buffer, padding included; no
+    device output is left with the job; a piece reads at least one tensor and the pieces count the items."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+    src, ra = _source(t)
+    geom = pd_wire.geometry_from_pools(src.state.pools, S)
+    cap = pd_wire.record_nbytes(geom, 0, ra.seq_len, t) + 4096
+    off = 128
+    want, n = _packed_want(src, ra, geom, off, cap, seed=t)
+    buf = _garbage(off + cap, seed=t)
+    b = X.export_record_begin(src, ra, meta={"session": "s0", "seed": 3}, chunks=1, chunk=2, **ID)
+    pk = X.ExportPacker(src, b, buf, off, cap, geom)
+    pieces = 0
+    for k in (1, 5):
+        while pk.piece(budget):
+            pieces += 1
+        pieces += 1
+        assert pk.pending() == 0 and b["job"]["parts"] == []
+        rb = src.state.allocs[0].new_request()
+        _chunk(src, rb, list(range(7000 + k, 7000 + k + TW)), seed=93 + k)  # the next step's writes elsewhere
+        X.export_more(src, b["job"], k)
+    assert pk.finish() == n and b["job"] == {}
+    # one tensor per piece at budget 0 but the last round's 3 (finish reads them in one piece); else one a round
+    assert pk.stats["pieces"] >= (pk.stats["items"] - 2 if budget == 0.0 else 3)
+    assert bytes(buf) == bytes(want)
+    m2, a2 = pd_wire.unpack(buf, off)
+    assert m2["c1"] == ra.seq_len and m2["session"] == "s0" and pd_wire.check(m2, a2, geom) == []
+
+
+@pytest.mark.parametrize("t", [0, 1])
+def test_export_packer_cancel_mid_round_leaves_no_record(t):
+    """A request cancelled mid-round (its export dropped after a few pieces, as pd_prefill_sched.apply drops an export
+    in flight): the extent holds no record (the prefix is written last: read_header refuses it), the packer took the
+    round's device outputs off the job, and the next export into the same extent is pack's bytes exactly."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+    src, ra = _source(t)
+    geom = pd_wire.geometry_from_pools(src.state.pools, S)
+    cap = pd_wire.record_nbytes(geom, 0, ra.seq_len, t)
+    buf = _garbage(cap, seed=5)  # as _packed_want's: the header reserve past the JSON is left as it was
+    b = X.export_record_begin(src, ra, chunks=1, chunk=2, **ID)
+    pk = X.ExportPacker(src, b, buf, 0, cap, geom)
+    assert pk.piece(0.0) and pk.piece(0.0)  # two tensors of the first round read, more launched
+    assert b["job"]["parts"] == [] and pk.pending() > 0
+    with pytest.raises(ValueError, match="no hand-off record"):
+        pd_wire.read_header(buf, 0)
+    del pk, b  # cancelled: the export is dropped with its packer
+    want, n = _packed_want(src, ra, geom, 0, cap, seed=5)
+    b = X.export_record_begin(src, ra, meta={"session": "s0", "seed": 3}, chunk=2, **ID)
+    pk = X.ExportPacker(src, b, buf, 0, cap, geom)
+    assert pk.finish() == n == cap
+    assert bytes(buf) == bytes(want)
+
+
+def test_export_packer_other_group_writes_nothing():
+    """A rank outside the request's group: no extent work (piece False, finish None), the buffer untouched."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+    other = _shell(0, own=1)
+    oa = other.state.allocs[0]
+    ro = oa.new_request()
+    oa.ensure_blocks(ro, 302)
+    ro.seq_len, ro.next_tok = 302, 4242
+    geom = pd_wire.geometry_from_pools(other.state.pools, S)
+    buf = _garbage(1 << 20, 3)
+    keep = bytes(buf)
+    pk = X.ExportPacker(other, X.export_record_begin(other, ro, **ID), buf, 0, len(buf), geom)
+    assert pk.piece(1.0) is False and pk.pending() == 0 and pk.finish() is None
+    assert bytes(buf) == keep and other.launches == 0
+
+
+def test_export_packer_refuses_a_short_extent():
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+    src, ra = _source(0)
+    geom = pd_wire.geometry_from_pools(src.state.pools, S)
+    n = pd_wire.record_nbytes(geom, 0, ra.seq_len, 0)
+    with pytest.raises(ValueError, match="does not fit"):
+        X.ExportPacker(src, X.export_record_begin(src, ra, **ID), bytearray(n), 0, n - 64, geom)

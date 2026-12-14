@@ -6,7 +6,10 @@ pool's own gloo world and NRT collective world (the supervisor's group placement
 
 - **Warm-up** of the role's shapes only (prefill: the window step (+ the MTP window step) at every context bucket;
   decode: every decode (B, C) with its MTP regions), the slot-reset regions, and (prefill) the snapshot / host-tier
-  copy regions; then the **hand-off self-test** (safeguard 1, before the startup barrier, on by default): the prefill
+  copy regions; then (decode, opt-in EngineConfig.decode_pool_check) the **whole-pool check**: every block of every QSA
+  layer's k / v pools read once by the decode attention kernel against a host reference, the rank refusing to serve
+  on any mismatch (FLASHNEXT_PD_POOL_CHECK=0 skips it); then the **hand-off self-test** (safeguard 1, before the
+  startup barrier, on by default): the prefill
   exports a request of every DP group through the compiled export regions, packs and unpacks it through the wire
   format and compares the bytes and the pd_record schema; the decode imports a synthetic record of its own geometry
   into every DP group and, where the engine can export, exports it back and compares it bitwise; then (decode, MTP)
@@ -26,19 +29,22 @@ pool's own gloo world and NRT collective world (the supervisor's group placement
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import time
 
-from . import lifecycle
+from . import lifecycle, numa_place
 from .pd_decode_sched import PDDecodeScheduler, check_accept_hook, mtp_accept_mode, mtp_al
-from .pd_prefill_sched import PDPrefillScheduler
+from .pd_prefill_sched import GcMeter, PDPrefillScheduler
 from .rank import prepare_rank_process
 from .replica import (STATS_PERIOD_S, RankSpec, RecordExchange, rank_logger, set_phase, spec_profile, warm_rank)
 
-PD_OPS = ("new", "cancel", "export", "import", "profile")
+PD_OPS = ("new", "cancel", "export", "import", "profile", "host_cap", "hint")  # hint: ANNOUNCE=soft (decode)
 CHECK_RECORDS = os.environ.get("FLASHNEXT_PD_CHECK_RECORDS", "") == "1"  # pd_record.check on every import
 SELFTEST = os.environ.get("FLASHNEXT_PD_SELFTEST", "1") != "0"
+# the decode engine's whole-pool check at ready (EngineConfig.decode_pool_check, on in PD_DECODE_8C): "0" skips it
+POOL_CHECK = os.environ.get("FLASHNEXT_PD_POOL_CHECK", "1") != "0"
 # plan 56's MTP protocol self-test on decode pools (under SELFTEST): "report" (default: a failure is logged with its
 # report and recorded in the ready info, start-up continues), "gate" (a failure fails start-up) or "off". Report by
 # default since job 217: the self-test's arms and groups differ at positions where one side's margin is up to 5.6
@@ -52,9 +58,22 @@ MTP_PROBE_ENV = "FLASHNEXT_PD_MTP_PROBE"  # "1": after a reported failure, mtp_m
 # exports with the gathers' readback inside the next prefill step; default off (the synchronous hand-off)
 ASYNC_HANDOFF_ENV = "FLASHNEXT_PD_ASYNC_HANDOFF"
 IMPORT_CHUNKS_PER_STEP = 2  # per chip and decode step: 2 x 64 blocks per core = 8,192 tokens at kv_shards 2
-# prefill: the gathers of one step's async exports stay on the device until the step's readback; exports beyond this
-# many 64-block chunks per core per step (~29 MB each: 464 MB transient) run synchronously at the boundary instead
-EXPORT_ASYNC_CHUNKS = 16
+# prefill: the gathers of one step's async export rounds stay on the device until their readback inside the step. At
+# most this many units per core per step: a 64-block KV chunk (13 QSA layers x 64 x 34,816 B = 28.97 MB) or a new
+# export's state slot (29.60 MB). From j243's device memory (prefill cores, GB = 1e9): ready 17.594; the step's own
+# transient +0.368 (the plateau of 60 samples with no export in flight); the two highest samples +0.524 / +0.515 =
+# that + ~5 units. 17.594 + 0.368 + 21 x 0.0296 = 18.584 <= 18.6 (22: 18.613). An export larger than what is left of
+# a step's units continues in the next steps' rounds (pd_prefill_sched.begin_exports; AsyncExport.spill).
+EXPORT_ASYNC_CHUNKS = 21
+# export2: an async export's readback in time-boxed pieces between the step's region launches (pd_export.ExportPacker:
+# one tensor read ~1 MB / ~0.5 ms, packed straight into the arena extent), at most this long per piece (ms; one item
+# past it at most). 0 or FLASHNEXT_PD_EXPORT_PIECE_MS=0: a round's whole readback in one piece (export_request_read /
+# export_request_finish + pd_wire.pack, as plan 57's Job D)
+EXPORT_PIECE_MS = 4.0
+# export2's final form: KV items are read from their device output straight into the arena extent (dst.copy_(t): no
+# host intermediate, no fresh mmap of a > 4 MiB temporary under plan 67's malloc policy). j267: 0.18 ms per MiB vs
+# 0.23 for .cpu() then a copy (p50), a whole chunk tensor by tensor 7.26 vs 7.59 ms. "0": .cpu() then a copy (A/B)
+EXPORT_COPY_INTO_ENV = "FLASHNEXT_PD_EXPORT_COPY_INTO"
 
 
 # the prefill pools' one-shot profile (record op "profile"): "nrt" (default: NrtProfiler) or "dry" (CPU tests: no
@@ -106,6 +125,17 @@ def gather_rows(rows: list) -> list:
     parts = [torch.empty_like(t) for _ in range(dist.get_world_size())]
     dist.all_gather(parts, t)
     return [p.tolist() for p in parts]
+
+
+def agree_flags(flags: list) -> list:
+    """Every rank's 0/1 flags AND-ed over the pool's gloo world (one all_reduce MIN; also the barrier the export
+    release needs): the prefill scheduler's `agree` (export2's final form)."""
+    import torch
+    import torch.distributed as dist
+
+    t = torch.tensor([int(f) for f in flags], dtype=torch.int64)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    return [int(x) for x in t.tolist()]
 
 
 def async_handoff(env=None) -> bool:
@@ -218,31 +248,108 @@ class ArenaIO:
 class AsyncExport:
     """The prefill scheduler's `exporter_async` (FLASHNEXT_PD_ASYNC_HANDOFF): `begin` launches the export's gathers at
     the step boundary (Engine.export_request_begin), `finish` reads them back and packs the record into the arena
-    inside the next prefill step (Engine.prefill_windows between=). Other groups' ranks: no-ops."""
+    inside the next prefill step (Engine.prefill_windows between=). spill (the default): an export of more chunks than
+    a step's max_chunks units launches in rounds (`begin` with its first round's chunks, `more` at each later step's
+    boundary, `read` back inside that step; `finish` after its final round); False: such orders export synchronously
+    at the boundary (pd_prefill_sched.run_exports). Other groups' ranks: no-ops. export2 (piece_s > 0, the default:
+    EXPORT_PIECE_MS): `begin` also starts the record's ExportPacker on its arena extent; `piece` reads a round's
+    launched tensors back for up to a budget (the scheduler's time-boxed pieces between the step's region launches),
+    `read` drains a round, `finish` reads what is left and writes the header (no record dict, no pd_wire.pack).
 
-    def __init__(self, io: ArenaIO, max_chunks: int = EXPORT_ASYNC_CHUNKS):
+    export2's final form (piece_s > 0; plan 57 Job E): the scheduler calls `begin(s, rec, 0, tick)` and `launch(b,
+    1, tick)` inside its pieces too (no export launch at the step boundary), and `piece(b, budget, upto)` reads only
+    what was launched at a tick <= upto (behind a waited region). Counters: launches, launch time, the longest launch
+    and piece."""
+
+    def __init__(self, io: ArenaIO, max_chunks: int = EXPORT_ASYNC_CHUNKS, spill: bool = True,
+                 piece_ms: float | None = None):
         from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_export
 
-        self.io, self.eng, self.max_chunks = io, io.eng, max_chunks
-        self.chunks = lambda c0, c1: pd_export.import_chunks(c0, c1, io.S)  # per core, the busiest shard's
-        io.counters.update(export_launch_s=0.0, export_read_s=0.0)
+        self.io, self.eng, self.max_chunks, self.spill = io, io.eng, max_chunks, spill
+        self.chunk = pd_export.CHUNK  # blocks per gather (the engine's export_begin chunk)
+        self.chunks = lambda c0, c1: pd_export.import_chunks(c0, c1, io.S, self.chunk)  # per core: the busiest shard's
+        if piece_ms is None:
+            env = os.environ.get("FLASHNEXT_PD_EXPORT_PIECE_MS")
+            piece_ms = EXPORT_PIECE_MS if env in (None, "") else float(env)
+        self.piece_s = piece_ms / 1e3 if piece_ms > 0 and hasattr(io.eng, "export_request_packer") else 0.0
+        self.copy_into = os.environ.get(EXPORT_COPY_INTO_ENV, "1") != "0"
+        io.counters.update(export_launch_s=0.0, export_read_s=0.0, export_pieces=0, export_max_piece_s=0.0,
+                           export_launches=0, export_max_launch_s=0.0)
 
-    def begin(self, s, rec):
+    def _launched(self, t0: float, n: int) -> None:
+        d = time.perf_counter() - t0
+        c = self.io.counters
+        c["export_launch_s"] += d
+        c["export_launches"] += n
+        c["export_max_launch_s"] = max(c["export_max_launch_s"], d)
+
+    def begin(self, s, rec, chunks: int | None = None, tick: int = 0):
         if s.req.group != self.eng.own:
             return None
         t0 = time.perf_counter()
-        b = self.eng.export_request_begin(s.req, rec["c0"], self.io.export_meta(s))
-        self.io.counters["export_launch_s"] += time.perf_counter() - t0
+        io = self.io
+        b = self.eng.export_request_begin(s.req, rec["c0"], io.export_meta(s), chunks=chunks)
+        if self.piece_s:  # export2: read back in pieces straight into the record's extent
+            kw = dict(tick=tick, copy_into=True) if self.copy_into else dict(tick=tick)
+            b["packer"] = self.eng.export_request_packer(b, io.arena.view, rec["offset"], rec["nbytes"], io.geom,
+                                                         **kw)
+        self._launched(t0, 1 + (chunks or 0))
         return b
+
+    def launch(self, b, k: int, tick: int) -> None:
+        """export2's final form: launch b's next k KV chunks (one piece) and queue them at `tick`."""
+        if b is not None:
+            t0 = time.perf_counter()
+            self.eng.export_request_more(b, k)
+            if "packer" in b:
+                b["packer"].queue(tick)
+            self._launched(t0, k)
+
+    def ready(self, b, upto: float) -> bool:
+        return b is not None and "packer" in b and b["packer"].ready(upto)
+
+    def piece(self, b, budget_s: float, upto: float = float("inf")) -> bool:
+        """export2: one time-boxed piece of b's launched readback (items launched at a tick <= upto); True while
+        launched items remain."""
+        if b is None or "packer" not in b:
+            return False
+        t0 = time.perf_counter()
+        more = b["packer"].piece(budget_s, upto)
+        d = time.perf_counter() - t0
+        c = self.io.counters
+        c["export_read_s"] += d
+        c["export_pieces"] += 1
+        c["export_max_piece_s"] = max(c["export_max_piece_s"], d)
+        return more
+
+    def more(self, b, k: int) -> None:
+        if b is not None:
+            t0 = time.perf_counter()
+            self.eng.export_request_more(b, k)
+            self._launched(t0, k)
+
+    def read(self, b) -> None:
+        if b is not None:
+            t0 = time.perf_counter()
+            if "packer" in b:
+                while b["packer"].piece(float("inf")):
+                    pass
+            else:
+                self.eng.export_request_read(b)
+            self.io.counters["export_read_s"] += time.perf_counter() - t0
 
     def finish(self, s, rec, b) -> int | None:
         if b is None:
             return None
         io = self.io
         t0 = time.perf_counter()
-        m, arrays = self.eng.export_request_finish(b)
-        t1 = time.perf_counter()
-        n = io.wire.pack(io.arena.view, rec["offset"], rec["nbytes"], m, arrays, io.geom)
+        if "packer" in b:
+            n = b.pop("packer").finish()
+            t1 = time.perf_counter()
+        else:
+            m, arrays = self.eng.export_request_finish(b)
+            t1 = time.perf_counter()
+            n = io.wire.pack(io.arena.view, rec["offset"], rec["nbytes"], m, arrays, io.geom)
         c = io.counters
         c["exports"] += 1
         c["export_bytes"] += n
@@ -298,7 +405,7 @@ def _bitwise_equal(a, b) -> bool:
 def selftest_export(eng, io: ArenaIO, log, aexp: AsyncExport | None = None) -> dict:
     """Prefill: export a 3-block request of every DP group through the compiled regions, wire round trip, schema.
     With the async hand-off (aexp): the export's two halves (gathers launched, then read back) give the same record
-    bit for bit."""
+    bit for bit, and `selftest_export_rounds` (an export in rounds at the served cap)."""
     c0, c1 = 32, 98  # a fresh partial-group tail: the open raw keys are exported too
     t0 = time.perf_counter()
     reqs = []
@@ -329,31 +436,124 @@ def selftest_export(eng, io: ArenaIO, log, aexp: AsyncExport | None = None) -> d
     finally:
         for r in reqs:
             eng.release(r)
+    if aexp is not None:  # the engine's import writes the record (the CPU stand-in engines have none)
+        rounds = selftest_export_rounds(eng, io, aexp) if hasattr(eng, "import_request") else dict(rounds_test=None)
     out = dict(selftest="export", ok=True, bytes=n, ms=round(1e3 * (time.perf_counter() - t0), 1))
     if aexp is not None:
-        out["async"] = dict(max_chunks=aexp.max_chunks)
+        out["async"] = dict(max_chunks=aexp.max_chunks, spill=aexp.spill, **rounds)
     log(f"hand-off self-test passed: {out}")
     return out
 
 
-def selftest_import(eng, io: ArenaIO, log, aimp: AsyncImport | None = None) -> dict:
-    """Decode: import a synthetic record of the engine's own geometry into every DP group; export it back where the
-    engine can, and compare bitwise. With the async hand-off (aimp): the same record again through the staging rounds
-    (ImportStager, its buffers and launches), exported back and compared bitwise too."""
+def selftest_export_rounds(eng, io: ArenaIO, aexp: AsyncExport) -> dict:
+    """Prefill, async hand-off: a synthetic record of max_chunks chunks per core (seeded rows, the open group's raw
+    keys, the state) imported into every DP group, then exported as pd_prefill_sched.begin_exports spills it over two
+    steps: the step's full units (max_chunks - 1 chunks + the state slot) launched and read back, then the last chunk
+    (launched after the readback, as at the next step's boundary) and export_request_finish; the record bitwise the
+    imported one. export2 (aexp.piece_s): the same rounds again through the piecewise packer (engine
+    export_request_packer: each round read back in pieces of piece_s at most, straight into a scratch extent; the
+    header last) and the unpacked record bitwise the imported one, its meta export_request_finish's; then export2's
+    final form (a chunk launched per piece, reads only behind earlier launches, carried across a step; copy_into
+    when AsyncExport has it), bitwise too."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_export import BLOCK
+
+    k = aexp.max_chunks
+    c0, c1 = 0, k * aexp.chunk * io.S * BLOCK - 30  # k chunks per core; the open group's 2 raw keys
+    t0 = time.perf_counter()
+    meta, arrays = synthetic_record(io, eng.tp_rank, c0, c1, 4321 + eng.tp_rank, -4000)
+    reqs = [engine_import(eng, meta if g == eng.own else dict(meta, tp_rank=None), arrays if g == eng.own else None,
+                          g, -4000 - g, None) for g in range(eng.n_groups)]
+    piece_s = getattr(aexp, "piece_s", 0.0) if hasattr(eng, "export_request_packer") else 0.0
+    out = {}
+    try:
+        n = aexp.chunks(c0, c1)
+
+        def in_rounds(packer=None):
+            rounds = [k - 1]
+            b = eng.export_request_begin(reqs[eng.own], c0, dict(session=None), chunks=k - 1)
+            pk = None if packer is None else packer(b)
+            while sum(rounds) < n:
+                if pk is None:
+                    eng.export_request_read(b)
+                else:
+                    while pk.piece(piece_s):
+                        pass
+                rounds.append(min(k, n - sum(rounds)))
+                eng.export_request_more(b, rounds[-1])
+            return rounds, b, pk
+
+        rounds, b, _ = in_rounds()
+        m_back, back = eng.export_request_finish(b)
+        bad = [key for key in arrays if not _bitwise_equal(arrays[key], back[key])]
+        if bad:
+            raise RuntimeError(f"hand-off self-test: import -> export in rounds {rounds} differs in {bad[:4]}")
+        del back
+        if piece_s:
+            t1 = time.perf_counter()
+            nb = io.wire.record_nbytes(io.geom, c0, c1, eng.tp_rank)
+            buf = bytearray(nb)
+            pieces, b, pk = in_rounds(lambda b: eng.export_request_packer(b, buf, 0, nb, io.geom))
+            got = pk.finish()
+            m2, a2 = io.wire.unpack(buf, 0)
+            bad = [key for key in arrays if not _bitwise_equal(arrays[key], a2[key])]
+            if got != nb or bad or m2 != json.loads(json.dumps(m_back)):
+                raise RuntimeError(f"hand-off self-test: the piecewise export in rounds {pieces} differs in "
+                                   f"{bad[:4] or ['meta' if got == nb else f'bytes {got} != {nb}']}")
+            del a2
+            st = pk.stats
+            out = dict(pieces_test=st["pieces"], pieces_items=st["items"],
+                       pieces_max_ms=round(1e3 * st["max_piece_s"], 3),
+                       pieces_ms=round(1e3 * (time.perf_counter() - t1), 1))
+            # export2's final form, as pd_prefill_sched's pieces run it: the begin launches no chunk, then one chunk
+            # per piece, each piece reading only what earlier pieces launched (ticks), over two steps' rounds (the
+            # first step's unread items carried into the second's); AsyncExport's copy mode (copy_into: device ->
+            # extent). The unpacked record bitwise the imported one, its meta export_request_finish's.
+            t2 = time.perf_counter()
+            buf2 = bytearray(nb)
+            b = eng.export_request_begin(reqs[eng.own], c0, dict(session=None), chunks=0)
+            kw = dict(copy_into=True) if getattr(aexp, "copy_into", False) else {}
+            pk = eng.export_request_packer(b, buf2, 0, nb, io.geom, tick=0, **kw)
+            for tick in range(1, n + 1):
+                eng.export_request_more(b, 1)
+                pk.queue(tick)
+                if tick != k - 1:  # the first round's last piece reads nothing: its items carry
+                    pk.piece(piece_s, tick - 1)
+            while pk.piece(piece_s):
+                pass
+            got = pk.finish()
+            m3, a3 = io.wire.unpack(buf2, 0)
+            bad = [key for key in arrays if not _bitwise_equal(arrays[key], a3[key])]
+            if got != nb or bad or m3 != json.loads(json.dumps(m_back)):
+                raise RuntimeError(f"hand-off self-test: export2's final form (a chunk per piece, reads behind "
+                                   f"launches, copy_into {bool(kw)}) differs in "
+                                   f"{bad[:4] or ['meta' if got == nb else f'bytes {got} != {nb}']}")
+            del a3
+            st = pk.stats
+            out.update(final_form_pieces=st["pieces"], final_form_items=st["items"], final_form_copy_into=bool(kw),
+                       final_form_max_ms=round(1e3 * st["max_piece_s"], 3),
+                       final_form_ms=round(1e3 * (time.perf_counter() - t2), 1))
+    finally:
+        for r in reqs:
+            eng.release(r)
+    return dict(rounds_test=rounds, rounds_chunks=n, rounds_tokens=c1 - c0,
+                rounds_ms=round(1e3 * (time.perf_counter() - t0), 1), **out)
+
+
+def synthetic_record(io: ArenaIO, tp_rank: int, c0: int, c1: int, seed: int, rid: int) -> tuple[dict, dict]:
+    """A pd_record (meta, arrays) of the rank's geometry over [c0, c1): seeded random rows, pd_record's zero
+    conventions (+0.0: a bitwise round trip)."""
     import torch
 
     from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
 
-    c0, c1 = 0, 98
-    t0 = time.perf_counter()
-    gen = torch.Generator().manual_seed(1234 + eng.tp_rank)
+    gen = torch.Generator().manual_seed(seed)
     arrays = {}
-    for name, dt, shape in io.wire.array_specs(io.geom, c0, c1, eng.tp_rank):
+    for name, dt, shape in io.wire.array_specs(io.geom, c0, c1, tp_rank):
         dtype = getattr(torch, dt)
         if name.endswith(".blocks"):
-            arrays[name] = torch.tensor(PR.owned_blocks(c0, c1, eng.tp_rank % io.S, io.S), dtype=torch.int64)
+            arrays[name] = torch.tensor(PR.owned_blocks(c0, c1, tp_rank % io.S, io.S), dtype=torch.int64)
         elif name.endswith(".pos"):
-            arrays[name] = torch.tensor(PR.open_positions(c1, eng.tp_rank % io.S, io.S), dtype=torch.int64)
+            arrays[name] = torch.tensor(PR.open_positions(c1, tp_rank % io.S, io.S), dtype=torch.int64)
         else:
             arrays[name] = (torch.rand(shape, generator=gen) - 0.5).to(dtype)
     for L in io.geom["kv_layers"]:  # pd_record's zero conventions (+0.0: a bitwise round trip): rows past c1,
@@ -365,8 +565,17 @@ def selftest_import(eng, io: ArenaIO, log, aimp: AsyncImport | None = None) -> d
         glast = jb[:, None] * PR.BLOCK + torch.arange(PR.GPB)[None] * PR.RATIO + PR.RATIO - 1
         a = arrays[f"kv.{L}.comp"]
         a.masked_fill_(~(glast < c1 // PR.RATIO * PR.RATIO).view(len(jb), PR.GPB, 1).expand_as(a), 0)
-    meta = dict(version=PR.VERSION, rid=-2000, session=None, c0=c0, c1=c1, y1=0, drafts=[0], ngram_ctx=[0, 0],
-                temperature=0.0, top_k=0, top_p=1.0, seed=0, tp=io.tp, kv_shards=io.S, tp_rank=eng.tp_rank)
+    return dict(version=PR.VERSION, rid=rid, session=None, c0=c0, c1=c1, y1=0, drafts=[0], ngram_ctx=[0, 0],
+                temperature=0.0, top_k=0, top_p=1.0, seed=0, tp=io.tp, kv_shards=io.S, tp_rank=tp_rank), arrays
+
+
+def selftest_import(eng, io: ArenaIO, log, aimp: AsyncImport | None = None) -> dict:
+    """Decode: import a synthetic record of the engine's own geometry into every DP group; export it back where the
+    engine can, and compare bitwise. With the async hand-off (aimp): the same record again through the staging rounds
+    (ImportStager, its buffers and launches), exported back and compared bitwise too."""
+    c0, c1 = 0, 98
+    t0 = time.perf_counter()
+    meta, arrays = synthetic_record(io, eng.tp_rank, c0, c1, 1234 + eng.tp_rank, -2000)
     reqs, back = [], None
     for g in range(eng.n_groups):
         own = g == eng.own
@@ -501,6 +710,51 @@ def mtp_margin_probe(eng, mtp_fn, n_tokens: int = 24) -> dict:
     return res
 
 
+GC_SYNC_ENV = "FLASHNEXT_PD_GC_SYNC"
+GC_SYNC_EVERY = dict(prefill=128, decode=1024)  # executed steps between full collections: ~2 min each (j224's pace)
+
+
+def gc_sync_every(role: str, env=None) -> int:
+    """FLASHNEXT_PD_GC_SYNC: "" or "0" (off: CPython's automatic collector, job 224), "1" (GC_SYNC_EVERY) or "P,D"
+    (executed steps between full collections in prefill / decode pools)."""
+    v = (os.environ if env is None else env).get(GC_SYNC_ENV, "").strip()
+    if v in ("", "0"):
+        return 0
+    if v == "1":
+        return GC_SYNC_EVERY[role]
+    p, _, d = v.partition(",")
+    n = int(p if role == "prefill" else (d or p))
+    if n < 1:
+        raise ValueError(f"{GC_SYNC_ENV}={v!r}: steps must be >= 1")
+    return n
+
+
+class SyncGc:
+    """Job 224: CPython's full collections paused one rank at a time (up to ~700 ms as the serving heap grew; the
+    steps' slowest-rank pauses summed to 2.3-2.6% of the prefill pools' wall) and each stalled its pool's collectives.
+    With FLASHNEXT_PD_GC_SYNC the automatic collector is off once serving starts (replica.warm_rank froze the start-up
+    heap): after every serve-loop iteration a young collection (generation 0: what the iteration allocated), and when
+    the scheduler's executed-step count (counters["steps"], replicated: equal on every rank after every iteration)
+    crosses a multiple of `every`, a full collection on every rank at once, between steps: one pool stall per interval
+    instead of one per rank. Idle iterations execute no step, so an idle pool never runs a full collection."""
+
+    def __init__(self, every: int, log=None):
+        self.every, self.last = every, 0
+        gc.disable()
+        if log is not None:
+            log(f"gc: automatic collection off; young collection per iteration, full every {every} executed steps")
+
+    def after_step(self, steps: int) -> bool:
+        """True when this call ran a full collection."""
+        full = steps // self.every != self.last // self.every
+        self.last = steps
+        if full:
+            gc.collect()
+        else:
+            gc.collect(0)
+        return full
+
+
 def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready=None, mtp_selftest="default") -> None:
     """mtp_selftest: "default" (decode pools with MTP, under FLASHNEXT_PD_SELFTEST: plan 56's
     decode_pd.mtp_self_test, with its prefill shape warmed), None (off) or a callable (eng, log=) -> report.
@@ -533,10 +787,22 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
         else:
             mtp_fn = mtp_selftest
 
+    def pool_check():
+        """Every QSA layer's k / v pools read through the decode kernel (Engine.decode_pool_check), first: it leaves
+        the pools zero and needs no request live. A mismatch raises: the rank refuses to serve."""
+        if role != "decode" or not POOL_CHECK:
+            return dict(pool_check=None)
+        rep = eng.decode_pool_check(log=log)
+        if rep is None:
+            return dict(pool_check=None)
+        return dict(pool_check=dict(ok=rep["ok"], s=rep["s"], rows=rep["rows"], C=rep["C"],
+                                    layers=len(rep["layers"]), blocks=max(r["blocks"] for r in rep["layers"].values())))
+
     def selftest():
+        pc = pool_check()
         if not SELFTEST:
-            return dict(pd_selftest=None)
-        out = dict(pd_selftest=selftest_export(eng, io, log, aexp) if role == "prefill" else
+            return dict(pd_selftest=None, **pc)
+        out = dict(pc, pd_selftest=selftest_export(eng, io, log, aexp) if role == "prefill" else
                    selftest_import(eng, io, log, aimp))
         if mtp_fn is not None:
             t0 = time.perf_counter()
@@ -576,10 +842,13 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                        arena_index=eng.tp_rank, arena_bytes=io.arena.nbytes if io.arena else None,
                        window=getattr(ecfg, "prefill_window", None), pd_mtp=bool(getattr(ecfg, "pd_mtp", False)),
                        mtp_k=ecfg.mtp_k, sample_k=ecfg.sample_k, accept=accept,
+                       host_test_released=getattr(eng, "host_test_released", None),
                        async_handoff=dict(per_step=aimp.per_step, chunk_bytes=aimp.chunk_bytes,
                                           final_bytes=aimp.final_bytes, staging_bytes=aimp.staging_bytes)
                        if aimp is not None else dict(max_chunks=aexp.max_chunks) if aexp is not None else None)
     ready.update(extra_ready or {})
+    # every rank's NUMA placement (node, allowed CPUs, memory policy: numa_place.place_rank at spawn), gathered once
+    ready["numa"] = numa_place.pool_report(log)
     leader = spec.rank == 0
     emit = None
     if leader:
@@ -593,7 +862,8 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
         sched = PDPrefillScheduler(eng, ecfg, profile=profile, max_num_seqs=profile.max_num_seqs,
                                    max_batch_tokens=profile.max_batch_tokens, block=block, emit=emit, trace=trace,
                                    exporter=io.export_to_arena, sync=barrier, exporter_async=aexp,
-                                   gather=gather_rows, profiler=make_profiler(), rank=spec.rank, log=log)
+                                   gather=gather_rows, profiler=make_profiler(), rank=spec.rank, log=log,
+                                   agree=agree_flags)
     else:
         sched = PDDecodeScheduler(eng, ecfg, profile=profile, max_num_seqs=profile.max_num_seqs, block=block,
                                   emit=emit, trace=trace, importer=io.import_from_arena, sync=barrier, stager=aimp)
@@ -604,9 +874,14 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     if leader:
         spec.outbox.put(("ready", ready, time.time()))
 
+    gcm = GcMeter.get()  # this process's GC pauses since start (stats "gc"); SyncGc: FLASHNEXT_PD_GC_SYNC
+    every = gc_sync_every(role)
+    sgc = SyncGc(every, log=log if leader else None) if every else None
+
     def stats():
         st = sched.stats()
         st["arena_io"] = dict(io.counters)
+        st["gc"] = dict(gcm.summary(), sync_every=every)
         return st
 
     if leader:
@@ -616,6 +891,8 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     while True:
         records = exch.exchange(sched.idle())
         sched.step(records)
+        if sgc is not None:
+            sgc.after_step(sched.counters["steps"])
         if leader and time.monotonic() - last >= STATS_PERIOD_S:
             emit("stats", stats(), time.time())
             last = time.monotonic()
