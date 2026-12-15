@@ -371,7 +371,8 @@ class Engine:
             kv = [caches[k][kind] for k in sorted(caches) for kind in kinds]
             self.host = HostKV(kv, slot_pools, self._bank_pools, shard=self.kv_shard, shards=self.kv_shards,
                                budget_bytes=ecfg.host_kv_bytes, reserve_bytes=ecfg.host_kv_reserve_bytes,
-                               device=self.dev, compile_fn=rt.compile, wait_fn=rt.wait, log=log)
+                               device=self.dev, compile_fn=rt.compile, wait_fn=rt.wait, log=log,
+                               thp=ecfg.host_kv_thp)
         self._stager = None  # host_stager: async host restores (plan 62, FLASHNEXT_PD_ASYNC_RESTORE)
         # wait on the latest output every this many regions (NRT's 63-execution queue cap), then drop the outputs
         # no later region reads (prog.run_region_list). Prefill waits after every region: with a wait every 2+

@@ -494,7 +494,7 @@ class PDPrefillScheduler(AgentXScheduler):
         self.restoring = {}
         self.restore_counters = dict(batches=0, multi_step=0, forced=0, max_steps=0, carried_slices=0)
         thr = self.stager is not None and getattr(self.stager, "threaded", False)
-        if thr and H.PLANE_SPILL and hasattr(self.stager, "attach_spills"):  # stage 2: spills read on the worker
+        if thr and H.plane_spill_enabled() and hasattr(self.stager, "attach_spills"):  # stage 2: spills on worker
             self.stager.attach_spills()
         self.xplane = self.stager.plane if thr and H.PLANE_EXPORT else None  # stage 3: export reads on the worker
         self.xworker = dict(jobs=0, items=0, read_s=0.0, waits=0, wait_s=0.0)

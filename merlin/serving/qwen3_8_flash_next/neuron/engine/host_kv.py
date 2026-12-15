@@ -81,8 +81,14 @@ SPIN_PAUSE_S = 5e-4
 # the host stall against the 50% line: most export reads already overlapped the device); the A/B turns them on per
 # arm. Stage 1 and the multi-step restores do not depend on them.
 PLANE_SPILL = False
+PLANE_SPILL_ENV = "FLASHNEXT_PLANE_SPILL"  # "1": spill readbacks & puts on the host-plane worker (A/B knob)
 PLANE_EXPORT = False
 SPILL_INFLIGHT = 8
+
+
+def plane_spill_enabled(env=None) -> bool:
+    v = (os.environ if env is None else env).get(PLANE_SPILL_ENV, "").strip()
+    return (v == "1") if v else bool(PLANE_SPILL)
 
 
 def async_restore_enabled(env=None) -> bool:
@@ -122,8 +128,11 @@ def spill_stage_enabled(env=None) -> bool:
     return (os.environ if env is None else env).get(SPILL_STAGE_ENV, "1") != "0"
 
 
-def thp_enabled(env=None) -> bool:
-    return (os.environ if env is None else env).get(THP_ENV, "0") == "1"
+def thp_enabled(env=None, default: bool = False) -> bool:
+    v = (os.environ if env is None else env).get(THP_ENV, "").strip()
+    if v:
+        return v == "1"
+    return bool(default)
 
 
 def advise_hugepages(t: torch.Tensor) -> str:
@@ -217,7 +226,7 @@ class HostKV:
 
     def __init__(self, kv_pools: list, slot_pools: dict, bank_pools: dict, *, shard: int, shards: int,
                  budget_bytes: int, device, compile_fn, wait_fn, chunk: int = CHUNK, log=print,
-                 reserve_bytes: int = 0, coded: bool | None = None):
+                 reserve_bytes: int = 0, coded: bool | None = None, thp: bool | None = None):
         assert kv_pools and all(p.dtype in (torch.bfloat16, torch.float8_e4m3fn) for p in kv_pools), (
             f"unsupported QSA pool dtypes: {sorted({str(p.dtype) for p in kv_pools})}")
         self.kv_pools, self.shard, self.shards, self.dev, self.chunk = kv_pools, shard, shards, device, chunk
@@ -247,8 +256,9 @@ class HostKV:
         # chunk's arena gather 35 -> 3 ms, its scatter 15 -> 4 ms on CPU); bf16 pools make unit_bytes even, the
         # 8-byte view needs unit_bytes % 8 == 0 (else the byte path)
         self._a64 = self.arena.view(torch.int64) if self.codec is None and self.unit_bytes % 8 == 0 else None
-        # FLASHNEXT_HOST_KV_THP: huge pages for the reservation, advised before anything writes it (raw or coded)
-        self.thp = advise_hugepages(self.arena) if thp_enabled() else "off"
+        # FLASHNEXT_HOST_KV_THP (or EngineConfig.host_kv_thp): huge pages for the reservation, advised before first write
+        use_thp = thp_enabled(default=bool(thp)) if thp is not None else thp_enabled()
+        self.thp = advise_hugepages(self.arena) if use_thp else "off"
         if self.thp != "off":
             log(f"host tier: MADV_HUGEPAGE on the {self.arena.numel() * self.arena.element_size() / 2**30:.2f} GiB "
                 f"reservation: {self.thp}")
@@ -283,13 +293,14 @@ class HostKV:
 
     def _init_coded(self, log) -> None:
         """Plan 71 (host_codec.py): the reservation becomes the coded store's page heap. Units stay the scheduler's
-        logical currency: cap_units / reserve_units are logical (physical x r, r from R0 and at most R_MAX), the
-        physical budget (`phys_units`, the RAM guard's) caps the heap's pages."""
+        logical currency: cap_units / reserve_units are logical (physical x r, r from r0_for(kv_groups) and at most
+        R_MAX), the physical budget (`phys_units`, the RAM guard's) caps the heap's pages."""
+        kv_groups = [(g[0].element_size(), nb) for g, nb in zip(self.kv_groups, self.kv_parts)]
+        self._r0 = host_codec.r0_for(kv_groups)
         self.phys_units, self.phys_reserve_units = self.cap_units, self.reserve_units
-        self.cap_units = int(self.phys_units * host_codec.R0)
+        self.cap_units = int(self.phys_units * self._r0)
         self.reserve_units = int(self.phys_reserve_units * host_codec.R_MAX)
         self.arena = torch.empty(self.phys_reserve_units * self.unit_bytes, dtype=torch.uint8)
-        kv_groups = [(g[0].element_size(), nb) for g, nb in zip(self.kv_groups, self.kv_parts)]
         groups = [(g[0].element_size(), nb) for g, nb in zip(self.slot_groups, self.state_parts)]
         self.codec = host_codec.CodedStore(self.arena.numpy(), self.unit_bytes, groups,
                                            limit_bytes=self.phys_units * self.unit_bytes, log=log,
@@ -302,7 +313,7 @@ class HostKV:
         if self.codec is not None:  # the RAM guard sizes the physical tier: it sees the physical reservation
             out.update(reserve_units=self.phys_reserve_units,
                        codec=dict(phys_units=self.phys_units, reserve_units=self.reserve_units,
-                                  r=round(self.cap_units / self.phys_units, 4), r0=host_codec.R0,
+                                  r=round(self.cap_units / self.phys_units, 4), r0=self._r0,
                                   r_max=host_codec.R_MAX, page=host_codec.PAGE))
         return out
 
@@ -450,7 +461,7 @@ class HostKV:
         self.stats["spill_s"] += time.perf_counter() - t0
 
     # ---- plan 87 stage 2: spills read back and put by the host-plane worker
-    def _spill_async(self, pairs, state=None) -> None:
+    def _spill_async(self, pairs, state=None, bank: bool = False) -> None:
         """The launch thread's half of a spill: the units and the entries' bookkeeping now (the entries are pending
         until their job is done: every reader of the store waits for them, `flush_spills`; a threaded restore's job
         runs after them on the same worker), each chunk's gather launch, its job (urgent) for the worker: the
@@ -479,7 +490,8 @@ class HostKV:
             row, hs = state
             ri = torch.tensor([row], dtype=torch.int64)
             self._spill_room()
-            flats = self._sgather(self.slot_groups, self.to_dev(ri))
+            groups = self.bank_groups if bank else self.slot_groups
+            flats = self._sgather(groups, self.to_dev(ri))
             units = self._take(self.state_units)
             assert hs not in self.states, hs
             self.states[hs] = units
@@ -668,6 +680,20 @@ class HostKV:
             self.codec.get_state(src, out)
             return torch.from_numpy(out)
         return self._get_bytes(src, self.state_bytes)
+
+    def state_from_into(self, src, buf: torch.Tensor) -> torch.Tensor:
+        """`state_from` into a caller-owned reusable uint8 [>= state_units * unit_bytes] buffer (zero fresh mmap /
+        first-touch minor faults on 15.45 MB state restores under AGENTX_PD16's 4 MiB mmap threshold)."""
+        if self.codec is not None:
+            self.codec.get_state(src, buf[:self.state_bytes].numpy())
+            return buf[:self.state_bytes]
+        ut = torch.tensor(src, dtype=torch.int64)
+        n = len(ut)
+        if self._a64 is not None:
+            torch.index_select(self._a64, 0, ut, out=buf[:n * self.unit_bytes].view(torch.int64).view(n, -1))
+        else:
+            torch.index_select(self.arena, 0, ut, out=buf[:n * self.unit_bytes].view(n, self.unit_bytes))
+        return buf[:self.state_bytes]
 
     def _put_bytes(self, units, raw: torch.Tensor) -> None:
         U = self.unit_bytes
@@ -985,12 +1011,12 @@ def _stage_kv(h: HostKV, bufs: list, hi: list, slot: int, n: int, src, idx: torc
     return idx_d, (dev if h._kv_single else (dev, cpu)), t1 - t0, time.perf_counter() - t1
 
 
-def _stage_state(h: HostKV, src, si: torch.Tensor, h2d: bool):
-    """The worker's half of a state slice: the state's bytes (a fresh buffer, held until the scatter that reads its
-    copies was waited on) split per slot dtype group, then (plane) their H2D copies and the slot index's.
-    Returns (CPU flats, (device flats, slot index on the device) or None, read s, H2D s)."""
+def _stage_state(h: HostKV, src, si: torch.Tensor, h2d: bool, buf: torch.Tensor | None = None):
+    """The worker's half of a state slice: the state's bytes into a pooled buffer (or fresh buffer when None; held
+    until the scatter that reads its copies was waited on) split per slot dtype group, then (plane) their H2D copies
+    and the slot index's. Returns (CPU flats, (device flats, slot index on the device) or None, read s, H2D s)."""
     t0 = time.perf_counter()
-    raw = h.state_from(src)
+    raw = h.state_from_into(src, buf) if buf is not None else h.state_from(src)
     cpu, off = [], 0
     for g, nb in zip(h.slot_groups, h.state_parts):
         part = raw[off:off + nb]
@@ -1098,8 +1124,11 @@ class RestoreStager:
         self.last: list = [None] * nbuf  # loop, per buffer: [piece, scatter output, held tensors] of its last slice
         self.nxt = 0  # loop: the buffer of the next kv slice (round robin)
         self.p = 0  # pieces seen this step (`tick`)
-        self.state_held: list = []  # (scatter output, held tensors) of this step's state slices
-        self.stats = dict(restores=0, slices=0, slices_late=0, waits_early=0, steps=0)
+        self.state_held: list = []  # (scatter output, held tensors, reusable raw buf or None) of this step's states
+        self._state_pool: list[torch.Tensor] = []  # reusable [state_units * unit_bytes] uint8 state restore buffers
+        self._state_pool_max = 4
+        self.stats = dict(restores=0, slices=0, slices_late=0, waits_early=0, steps=0,
+                          state_buf_allocs=0, state_buf_reuses=0)
         self.added = self.issued = 0  # slices queued / issued so far (`drain(upto)` counts in these)
         self.plane = None
         self._own_plane = False
@@ -1162,9 +1191,23 @@ class RestoreStager:
         for L in self.last:
             if L is not None:
                 L[0] = -(self.lag + 1)
-        for out, _ in self.state_held:
+        for out, _, buf in self.state_held:
             self.h.wait(out)
+            self._release_state_buf(buf)
         self.state_held.clear()
+
+    def _borrow_state_buf(self) -> torch.Tensor | None:
+        if not self.h.spill_stage:
+            return None
+        if self._state_pool:
+            self.stats["state_buf_reuses"] += 1
+            return self._state_pool.pop()
+        self.stats["state_buf_allocs"] += 1
+        return torch.empty(self.h.state_units * self.h.unit_bytes, dtype=torch.uint8)
+
+    def _release_state_buf(self, buf: torch.Tensor | None) -> None:
+        if buf is not None and len(self._state_pool) < self._state_pool_max:
+            self._state_pool.append(buf)
 
     def tick(self) -> None:
         """One `between` piece (a region launch) went by: called on every piece, whoever does its work."""
@@ -1204,16 +1247,19 @@ class RestoreStager:
             h.stats["fill_bytes"] += len(part) * h.unit_bytes
         else:
             _, hs, slot = self.q.popleft()
-            raw = h._state_raw(hs)
+            buf = self._borrow_state_buf()
+            raw = h.state_from_into(h.state_src(hs), buf) if buf is not None else h._state_raw(hs)
             cpu, dev, off = [], [], 0
             for g, nb in zip(h.slot_groups, h.state_parts):
-                t = raw[off:off + nb].clone().view(g[0].dtype)
+                part = raw[off:off + nb]
+                t = (part.view(g[0].dtype) if (buf is not None and off % g[0].element_size() == 0)
+                     else part.clone().view(g[0].dtype))
                 cpu.append(t)
                 dev.append(h.to_dev(t))
                 off += nb
             si = torch.tensor([slot], dtype=torch.int64)
             si_d = h.to_dev(si)
-            self.state_held.append((h._sscatter(h.slot_groups, si_d, dev), cpu + dev + [si, si_d]))
+            self.state_held.append((h._sscatter(h.slot_groups, si_d, dev), cpu + dev + [si, si_d], buf))
             h.stats["fill_states"] += 1
             h.stats["fill_bytes"] += h.state_bytes
         self.stats["slices"] += 1
@@ -1246,8 +1292,9 @@ class RestoreStager:
             for L in self.last:
                 if L is not None:
                     self.h.wait(L[1])
-        for out, _ in self.state_held:
+        for out, _, buf in self.state_held:
             self.h.wait(out)
+            self._release_state_buf(buf)
         self.state_held.clear()
 
     def fill_now(self, pairs, state=None) -> None:
@@ -1301,8 +1348,9 @@ class RestoreStager:
                 self.stats["slots_max"] = max(self.stats["slots_max"], len(self.bufs) - len(self.free_slots))
             else:
                 self.q.popleft()
-                job = plane.submit(_stage_state, h, it[1], it[2], h2d, name="restore state")
-                self.staging.append(("state", job, None, it[2]))
+                buf = self._borrow_state_buf()
+                job = plane.submit(_stage_state, h, it[1], it[2], h2d, buf, name="restore state")
+                self.staging.append(("state", job, None, (it[2], buf)))
 
     def _launch(self, kind: str, slot, meta, value) -> None:
         """Launch a finished slice's scatter (t0: after its H2D copies, here)."""
@@ -1323,13 +1371,13 @@ class RestoreStager:
             h.stats["fill_blocks"] += n
             h.stats["fill_bytes"] += n * h.unit_bytes
         else:
-            si = meta
+            si, buf = meta
             cpu, dev, ts, th = value
             if dev is None:
                 dev = ([h.to_dev(t) for t in cpu], h.to_dev(si))
             t1 = time.perf_counter()
             flats, si_d = dev
-            self.state_held.append((h._sscatter(h.slot_groups, si_d, flats), cpu + flats + [si, si_d]))
+            self.state_held.append((h._sscatter(h.slot_groups, si_d, flats), cpu + flats + [si, si_d], buf))
             h.stats["fill_states"] += 1
             h.stats["fill_bytes"] += h.state_bytes
         t2 = time.perf_counter()

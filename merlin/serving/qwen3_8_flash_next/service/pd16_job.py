@@ -194,11 +194,11 @@ def _prefill_pools_from_state(st: dict) -> tuple[str, ...]:
 
 
 def _prefill_pools_from_samples(states: list) -> tuple[str, ...]:
-    """Prefill pool names across sampled state rows (keeps prefill0/prefill1 defaults plus any extra pools)."""
-    names = {"prefill0", "prefill1"}
+    """Prefill pool names across sampled state rows (supports 1x8P, 2x4P, and 3x4P topologies)."""
+    names: set[str] = set()
     for s in states:
         names.update((s.get("prefill") or {}).keys())
-    return tuple(sorted(names))
+    return tuple(sorted(names)) if names else ("prefill0", "prefill1")
 
 
 def pool_stats(st: dict, name: str) -> dict:
@@ -823,7 +823,9 @@ JOB_F_SWITCHES = dict(FLASHNEXT_QSA_CHUNK="1", FLASHNEXT_UNION_PAD_ROWS="1", FLA
                       FLASHNEXT_PD_MOE_X8="0", FLASHNEXT_HOST_SPILL_STAGE="1", FLASHNEXT_HOST_KV_THP="0",
                       FLASHNEXT_PD_ARENA_GB=None, FLASHNEXT_HOST_RESERVE_GB=None,
                       # Job G: plan 81's front-only MTP step on non-final prefill steps (on unless "0")
-                      FLASHNEXT_MTP_FRONT_ONLY="1")
+                      FLASHNEXT_MTP_FRONT_ONLY="1",
+                      # Track A: NUMA per-role CPU split & host-plane spill toggle
+                      FLASHNEXT_NUMA_SPLIT_ROLES=None, FLASHNEXT_PLANE_SPILL="0")
 # Job G's decode-batch switch (--decode-batch 16): the profile it serves; summary["switches"]["profile"] records it
 B16_PROFILE = "AGENTX_PD16_B16"
 B16_V2G_PROFILE = "AGENTX_PD16_B16_V2G"  # --decode-moe v2g: plan 86 stage 2's hook, off by default
@@ -1026,7 +1028,7 @@ class Smoke:
         n_out, out = self.a.turn_tokens, dict(sessions=[])
         sessions = [(0, 1 % self.G, 2 % self.G, 0)]
         if self.G >= 6:
-            sessions.append((4, 5, 6, 1))
+            sessions.append((4, 5, 6, 1 % self.P))
         for si, (g1, g2, g3, p1) in enumerate(sessions):
             p2 = (p1 + 1) % self.P
             base = self.tok.encode(f" Session {si} of the P/D smoke. ") + passkey_prompt(self.tok, self.a.turn_ctx,

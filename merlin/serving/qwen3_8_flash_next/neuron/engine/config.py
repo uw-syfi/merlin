@@ -273,6 +273,9 @@ class EngineConfig:
     # a restore starts at a 32-aligned depth, a group boundary, so no restored block's ring is read again; 2.9% more
     # units per byte)
     host_kv_raw: bool = True
+    # MADV_HUGEPAGE on the host KV arena reservation before its first write (cuts NUMA-balancing hint faults 512x;
+    # FLASHNEXT_HOST_KV_THP=0/1 overrides when set; default False preserves legacy profiles).
+    host_kv_thp: bool = False
     # PLE n-gram table: "device" = BF16 checkpoint rows split over the world's device ranks (in-graph gather +
     # world collective); "host" = the FP8 checkpoint's table read from host memory once per step (engine/ple_host.py),
     # the step's rows fed as the region input ple_emb. The checkpoint format decides which one loads (weights.py).

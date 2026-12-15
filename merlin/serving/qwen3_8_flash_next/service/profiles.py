@@ -353,13 +353,15 @@ class PDPrefillProfile(AgentXFP8Profile):
     # guard (host_budget.py) sets the serving cap within it at ready
     host_kv_reserve_bytes: int = 0
     host_kv_raw: bool = True  # host units with the raw-key ring rows (EngineConfig.host_kv_raw)
+    host_kv_thp: bool = False  # MADV_HUGEPAGE on host KV reservation (EngineConfig.host_kv_thp)
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import pd_prefill_impls
 
         # plan 70's chunk QSA front / back (PD_PREFILL_IMPLS); FLASHNEXT_QSA_CHUNK=0: the window path
         kw = dict(super().engine_kwargs(), impls=pd_prefill_impls(), prefill_varlen="window", prefill_window=512,
-                  host_kv_reserve_bytes=self.host_kv_reserve_bytes, host_kv_raw=self.host_kv_raw)
+                  host_kv_reserve_bytes=self.host_kv_reserve_bytes, host_kv_raw=self.host_kv_raw,
+                  host_kv_thp=self.host_kv_thp)
         if self.mtp_export:
             kw.update(load_mtp=True, pd_mtp=True)
         return kw
@@ -515,6 +517,9 @@ class AgentXPD16Profile:
     # NUMA-balancing hint faults), arena halves bound to the prefill pools' nodes and prefaulted before serving.
     # FLASHNEXT_NUMA_PLACE=0 turns it off for an A/B.
     numa_place: bool = True
+    # Optional disjoint per-role CPU split on shared NUMA nodes (numa_place.SPLIT_ROLES_ENV; Track A): gives decode
+    # and prefill separate physical/SMT cores so prefill host work never preempts decode ranks.
+    numa_split_roles: bool = False
     # the RAM guard's reserve for serving-time growth (host_budget.guard_params; FLASHNEXT_HOST_RESERVE_GB overrides):
     # None keeps host_budget.RESERVE_GB; AGENTX_PD16 95 GB (plan 67: j243's growth 82-90 GB plus the bigger tier's
     # +2.6 GB of host-trie nodes)
@@ -852,6 +857,54 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
         PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B24_K3",
         draft_tokens=3, mtp_al=2.32, bench_concurrency=256,
         pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))
+    # Track A (j506 prefill-cache + 1x8P unified prefill + host RAM reallocation + NUMA CPU split):
+    # - Prefill HBM (j506 measured 17.07 GB / 24.6 GB cap -> 7.53 GB unused on 2x4P, ~11.1 GB on 1x8P EP32):
+    #   * PD_PREFILL_4C_MTP_FP8KV_V2 (2x4P): num_blocks=34,000 (+4.31 GB -> 2.176M tok/chip = 2.13x), num_slots=24
+    #     (+0.12 GB), snapshot_bank=64 (+0.99 GB -> zero skipped_no_slot), host_kv_thp=True -> ~22.50 GB peak (<23.5).
+    #   * PD_PREFILL_8C_MTP_FP8KV (1x8P TP4xDP8xEP32): EP32 cuts experts -3.775 GB (+0.213 GB MoE buf = -3.56 GB net),
+    #     unlocking num_blocks=48,000 (+7.67 GB -> 3.072M tok/chip = 3.0x), num_slots=24, snapshot_bank=64 -> ~22.29 GB
+    #     peak, AND eliminates prefill0/prefill1 pool-split misses (all 8 DP groups visible to one AgentXScheduler).
+    # - Host RAM (strictly <= 1,350 GB < 1,400 GB cap; j506 arena high_water was 9.84 GB / 28 GB = 35%):
+    #   * arena_bytes = 4 x 16 GB = 64 GB (-48 GB freed from arenas), host_reserve_gb = 85.0 GB (C256 growth safety),
+    #     PD_HOST_TIER_V2 = 24 GiB start / 36 GiB reserve + host_kv_raw=False + host_prune=True (reclaims dead ancestor
+    #     GDN states). Under raw FP8KV (recommended --env FLASHNEXT_HOST_CODEC=0), RAM guard grants ~27.5 GiB/rank
+    #     (~945 GB host tier = 8.35M host tok/chip + 2.18-3.07M HBM = 10.5-11.4M tok/chip) with ~1,340 GB worst peak.
+    PD_HOST_KV_V2_GIB = 24
+    PD_HOST_RESERVE_V2_GIB = 36
+    PD_HOST_TIER_V2 = (
+        ("host_kv_bytes", PD_HOST_KV_V2_GIB << 30),
+        ("host_kv_reserve_bytes", PD_HOST_RESERVE_V2_GIB << 30),
+        ("host_kv_raw", False),
+        ("host_prune", True),
+    )
+    PROFILES["PD_PREFILL_4C_MTP_FP8KV_V2"] = replace(
+        PROFILES["PD_PREFILL_4C_MTP_FP8KV"], name="PD_PREFILL_4C_MTP_FP8KV_V2",
+        num_blocks=34000, num_slots=24, snapshot_bank=64, host_kv_thp=True)
+    PROFILES["PD_PREFILL_8C_MTP_FP8KV"] = replace(
+        PROFILES["PD_PREFILL_4C_MTP_FP8KV_V2"], name="PD_PREFILL_8C_MTP_FP8KV",
+        chips=8, world=32, attn_dp=8, attn_tp=4, moe_ep=32, max_batch_tokens=16384,
+        num_blocks=48000, num_slots=24, snapshot_bank=64, host_kv_thp=True)
+    _PREFILL_FP8KV_V2_POOLS = (
+        PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV_V2", 4, PD_HOST_TIER_V2 + PD_PREFILL_SNAPSHOTS),
+        PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV_V2", 4, PD_HOST_TIER_V2 + PD_PREFILL_SNAPSHOTS),
+    )
+    _PREFILL_FP8KV_1X8P_POOLS = (
+        PoolSpec("prefill0", "prefill", "PD_PREFILL_8C_MTP_FP8KV", 8, PD_HOST_TIER_V2 + PD_PREFILL_SNAPSHOTS),
+    )
+    PROFILES["AGENTX_PD16_200M_B16_K3_V2"] = replace(
+        PROFILES["AGENTX_PD16_200M_B16_K3"], name="AGENTX_PD16_200M_B16_K3_V2",
+        arena_bytes=16 * 10**9, host_reserve_gb=85.0, numa_split_roles=True,
+        pool_specs=_PREFILL_FP8KV_V2_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_K3_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B16_K3_1X8P"] = replace(
+        PROFILES["AGENTX_PD16_200M_B16_K3_V2"], name="AGENTX_PD16_200M_B16_K3_1X8P",
+        pool_specs=_PREFILL_FP8KV_1X8P_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_K3_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B24_K3_V2"] = replace(
+        PROFILES["AGENTX_PD16_200M_B24_K3"], name="AGENTX_PD16_200M_B24_K3_V2",
+        arena_bytes=16 * 10**9, host_reserve_gb=85.0, numa_split_roles=True,
+        pool_specs=_PREFILL_FP8KV_V2_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B24_K3_1X8P"] = replace(
+        PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_1X8P",
+        pool_specs=_PREFILL_FP8KV_1X8P_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))
 
 
 def parse_cores(value: str) -> list[int]:
