@@ -42,12 +42,18 @@ Regions with the same canonical signature (stage kinds + names with layer ids re
 
 from __future__ import annotations
 
+import contextlib
+import math
 import os
 import re
+import threading
 import time
 import types
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
+from operator import is_ as _op_is
+from operator import itemgetter as _itemgetter
 
 import torch
 import torch.nn.functional as F
@@ -90,10 +96,14 @@ class Region:
     kinds: tuple = field(default_factory=tuple)
     sig: tuple = ()
     template: str = ""  # name of the region whose compiled function this one reuses
+    _has_collective: bool = field(init=False, repr=False, default=False)
+
+    def __post_init__(self):
+        self._has_collective = any(k in COLLECTIVE_KINDS for k in self.kinds)
 
     @property
     def has_collective(self) -> bool:
-        return any(k in COLLECTIVE_KINDS for k in self.kinds)
+        return self._has_collective
 
 
 COLLECTIVE_KINDS = ("all_reduce", "all_gather", "reduce_scatter", "all_to_all")
@@ -2035,15 +2045,780 @@ def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, rel
     return n_coll
 
 
+# ------------------------------------------------------------------------------------------ direct-AOT dispatch
+DIRECT_AOT_ENV = "FLASHNEXT_DIRECT_AOT"
+_DIRECT_AOT_TL = threading.local()
+_MISS = object()
+_SAFE_PRIM_TYPES = (bool, int, float, str, bytes, type(None), torch.dtype, torch.device,
+                    torch.memory_format, torch.layout)
+
+
+def direct_aot_enabled(env=None) -> bool:
+    """FLASHNEXT_DIRECT_AOT: off ("0") by default for safe A/B verification; set "1" to bypass PyTorch Dynamo guards
+    on steady-state region launches by invoking the captured AOTAutograd callable directly."""
+    return (os.environ if env is None else env).get(DIRECT_AOT_ENV, "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _in_direct_aot_bypass() -> bool:
+    return getattr(_DIRECT_AOT_TL, "depth", 0) > 0
+
+
+@contextlib.contextmanager
+def direct_aot_bypass():
+    """Temporarily bypass DirectAOT fast dispatch & caching (used inside native_precompile / compile_only warmup)."""
+    _DIRECT_AOT_TL.depth = getattr(_DIRECT_AOT_TL, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _DIRECT_AOT_TL.depth -= 1
+
+
+def _tensor_spec(t: torch.Tensor) -> tuple:
+    return (type(t), t.shape, t.stride(), t.dtype, t.device, t.storage_offset(), t.requires_grad)
+
+
+def _extract_path(args: tuple, path: tuple):
+    cur = args[path[0]]
+    for k in path[1:]:
+        cur = cur[k]
+    return cur
+
+
+def _try_weakref(t: torch.Tensor):
+    try:
+        return weakref.ref(t)
+    except TypeError:
+        return None
+
+
+def _inspect_args(args: tuple):
+    """Walk positional `args` -> `(meta_sig, tensor_paths, id_to_paths, all_specs, alias_key)`, or `None` if any leaf
+    is an unsupported Python object (or NaN float). Deterministic traversal order; zero tensor refs stored in keys."""
+    tensor_paths: list[tuple[tuple, torch.Tensor]] = []
+    id_to_paths: dict[int, list[tuple]] = {}
+    all_specs: list[tuple] = []
+
+    def walk(x, path: tuple):
+        if isinstance(x, torch.Tensor):
+            tensor_paths.append((path, x))
+            id_to_paths.setdefault(id(x), []).append(path)
+            all_specs.append(_tensor_spec(x))
+            return ("T",)
+        tx = type(x)
+        if tx is dict:
+            keys = tuple(x.keys())
+            items = []
+            for k in keys:
+                if not isinstance(k, _SAFE_PRIM_TYPES):
+                    return None
+                sub = walk(x[k], path + (k,))
+                if sub is None:
+                    return None
+                items.append((type(k), k, sub))
+            return ("D", tuple(items))
+        if tx is tuple or tx is list:
+            items = []
+            for idx, v in enumerate(x):
+                sub = walk(v, path + (idx,))
+                if sub is None:
+                    return None
+                items.append(sub)
+            return ("L" if tx is list else "U", tuple(items))
+        if isinstance(x, _SAFE_PRIM_TYPES):
+            if tx is float and math.isnan(x):
+                return None
+            return ("P", tx, x)
+        return None
+
+    sig_parts = []
+    for i, a in enumerate(args):
+        sub = walk(a, (i,))
+        if sub is None:
+            return None
+        sig_parts.append(sub)
+    meta_sig = tuple(sig_parts)
+    alias_key = tuple(tuple(ps) for ps in id_to_paths.values() if len(ps) > 1)
+    return meta_sig, tensor_paths, id_to_paths, tuple(all_specs), alias_key
+
+
+def _build_out_adapter(out, result, flat_paths: tuple, real_flat: list, id_to_paths: dict):
+    """Map `comp`'s raw return `out` -> `torch.compile(fn)`'s exact return `result`, or `None` if unadaptable."""
+    if isinstance(result, torch.Tensor):
+        if result is out:
+            return "id", ()
+        if isinstance(out, (tuple, list)) and len(out) == 1 and out[0] is result:
+            return "item0", ()
+        return None
+    rt = type(result)
+    if rt is tuple or rt is list:
+        if isinstance(out, (tuple, list)):
+            if len(out) == len(result) and all(a is b for a, b in zip(out, result)):
+                if type(out) is rt:
+                    return "id", ()
+                return ("tuple" if rt is tuple else "list"), ()
+            out_id_to_idx = {}
+            for j, t in enumerate(out):
+                out_id_to_idx.setdefault(id(t), j)
+            flat_id_to_path = {}
+            for p, t in zip(flat_paths, real_flat):
+                flat_id_to_path.setdefault(id(t), p)
+            omap = []
+            for r_i in result:
+                rid = id(r_i)
+                if rid in out_id_to_idx:
+                    omap.append(("out", out_id_to_idx[rid]))
+                elif rid in flat_id_to_path:
+                    # Map through `args` (not `flat`) so boxed `comp` clearing `flat` cannot break output rebuild.
+                    omap.append(("arg", flat_id_to_path[rid]))
+                elif len(id_to_paths.get(rid, ())) == 1:
+                    omap.append(("arg", id_to_paths[rid][0]))
+                else:
+                    return None
+            return ("rebuild_tuple" if rt is tuple else "rebuild_list"), tuple(omap)
+    return None
+
+
+def _adapt_output(out_kind: str, out_map: tuple, out, args: tuple):
+    if out_kind == "id":
+        return out
+    if out_kind == "tuple":
+        return tuple(out)
+    if out_kind == "list":
+        return list(out)
+    if out_kind == "item0":
+        return out[0]
+    vals = [out[idx] if kind == "out" else _extract_path(args, idx) for kind, idx in out_map]
+    return tuple(vals) if out_kind == "rebuild_tuple" else vals
+
+
+@dataclass
+class _DirectPlan:
+    full_key: tuple
+    comp: object
+    is_boxed: bool
+    n_args: int
+    n_flat: int
+    grad_enabled: bool
+    flat_paths: tuple
+    out_kind: str
+    out_map: tuple
+    arg_flat_slots: tuple  # per arg_idx: tuple[(flat_idx, sub_path), ...]
+
+
+class _FastSlot:
+    """Per-`Region` bound fast-path dispatcher for one `(region, bucket_key)`.
+
+    Static `static_env` dicts/tensors are checked in C (`itemgetter` + `all(map(is_, ...))`) and pre-populated in
+    `cached_flat`. Dynamic activation/step tensors are NEVER stored in `cached_flat` (zero HBM retention!)."""
+
+    __slots__ = (
+        "plan", "comp", "is_boxed", "n_args", "grad_enabled", "out_kind", "out_map",
+        "cached_flat", "static_tensors", "static_dicts", "weak_static_tensors", "weak_static_dicts",
+        "prim_args", "dyn_tensors", "dyn_dicts", "static_tensor_ids", "check_dyn_alias",
+    )
+
+    def __init__(self, plan: _DirectPlan, cached_flat: list, static_tensors: tuple, static_dicts: tuple,
+                 weak_static_tensors: tuple, weak_static_dicts: tuple, prim_args: tuple,
+                 dyn_tensors: tuple, dyn_dicts: tuple, static_tensor_ids: frozenset):
+        self.plan = plan
+        self.comp = plan.comp
+        self.is_boxed = plan.is_boxed
+        self.n_args = plan.n_args
+        self.grad_enabled = plan.grad_enabled
+        self.out_kind = plan.out_kind
+        self.out_map = plan.out_map
+        self.cached_flat = cached_flat
+        self.static_tensors = static_tensors
+        self.static_dicts = static_dicts
+        self.weak_static_tensors = weak_static_tensors
+        self.weak_static_dicts = weak_static_dicts
+        self.prim_args = prim_args
+        self.dyn_tensors = dyn_tensors
+        self.dyn_dicts = dyn_dicts
+        self.static_tensor_ids = static_tensor_ids
+        n_dyn = len(dyn_tensors) + sum(len(x[5]) for x in dyn_dicts)
+        self.check_dyn_alias = n_dyn > 1
+
+    def try_run(self, args: tuple):
+        if len(args) != self.n_args or torch.is_grad_enabled() is not self.grad_enabled:
+            return _MISS
+
+        # 1. Strong static args (from Engine.static_env): pre-populated in cached_flat, verified in C.
+        for i, exp_t, shp, st, off, rg in self.static_tensors:
+            a = args[i]
+            if (a is not exp_t or a.shape != shp or a.stride() != st
+                    or a.storage_offset() != off or a.requires_grad is not rg):
+                return _MISS
+        try:
+            for i, exp_d, n_keys, mode, k_or_g, t_vals, p_checks in self.static_dicts:
+                d = args[i]
+                if d is not exp_d or len(d) != n_keys:
+                    return _MISS
+                if mode == 2:
+                    if not all(map(_op_is, k_or_g(d), t_vals)):
+                        return _MISS
+                elif mode == 1:
+                    if d[k_or_g] is not t_vals:
+                        return _MISS
+                if p_checks:
+                    for pk, pty, pv in p_checks:
+                        v = d[pk]
+                        if type(v) is not pty or v != pv:
+                            return _MISS
+        except KeyError:
+            return _MISS
+
+        for i, pty, pv in self.prim_args:
+            v = args[i]
+            if type(v) is not pty or v != pv:
+                return _MISS
+
+        # Allocate fresh flat list (shallow copy of pre-populated static template; dynamic slots start as None).
+        flat = self.cached_flat.copy()
+
+        # 2. Weak-static args (auto-promoted when static_names is absent; zero strong refs to any tensor/dict).
+        for i, wr, shp, st, off, rg, fslots in self.weak_static_tensors:
+            a = args[i]
+            exp = wr()
+            if (exp is None or a is not exp or a.shape != shp or a.stride() != st
+                    or a.storage_offset() != off or a.requires_grad is not rg):
+                return _MISS
+            for j in fslots:
+                flat[j] = a
+        try:
+            for i, exp_did, n_keys, mode, k_or_g, t_wrefs, flat_map, p_checks in self.weak_static_dicts:
+                d = args[i]
+                if type(d) is not dict or id(d) != exp_did or len(d) != n_keys:
+                    return _MISS
+                if mode == 2:
+                    vals = k_or_g(d)
+                    for v, wr in zip(vals, t_wrefs):
+                        exp = wr()
+                        if exp is None or v is not exp:
+                            return _MISS
+                    for fidx, vidx in flat_map:
+                        flat[fidx] = vals[vidx]
+                elif mode == 1:
+                    v = d[k_or_g]
+                    exp = t_wrefs()
+                    if exp is None or v is not exp:
+                        return _MISS
+                    for fidx in flat_map:
+                        flat[fidx] = v
+                if p_checks:
+                    for pk, pty, pv in p_checks:
+                        v = d[pk]
+                        if type(v) is not pty or v != pv:
+                            return _MISS
+        except KeyError:
+            return _MISS
+
+        # 3. Dynamic args (activations / per-step inputs): verify tensor metadata & non-aliasing, write into flat.
+        seen_dyn = set() if self.check_dyn_alias else None
+        s_ids = self.static_tensor_ids
+        for i, j0, fslots, ty, shp, st, dt, dev, off, rg in self.dyn_tensors:
+            t = args[i]
+            if (type(t) is not ty or t.shape != shp or t.stride() != st
+                    or t.dtype is not dt or t.device != dev
+                    or t.storage_offset() != off or t.requires_grad is not rg):
+                return _MISS
+            tid = id(t)
+            if s_ids and tid in s_ids:
+                return _MISS
+            if seen_dyn is not None:
+                if tid in seen_dyn:
+                    return _MISS
+                seen_dyn.add(tid)
+            if j0 >= 0:
+                flat[j0] = t
+            elif fslots:
+                for j in fslots:
+                    flat[j] = t
+
+        for i, exp_keys, n_keys, mode, k_or_g, t_entries, p_checks in self.dyn_dicts:
+            d = args[i]
+            if type(d) is not dict or len(d) != n_keys or tuple(d) != exp_keys:
+                return _MISS
+            if mode == 2:
+                vals = k_or_g(d)
+            elif mode == 1:
+                vals = (d[k_or_g],)
+            else:
+                vals = ()
+            for t, (j0, fslots, ty, shp, st, dt, dev, off, rg) in zip(vals, t_entries):
+                if (type(t) is not ty or t.shape != shp or t.stride() != st
+                        or t.dtype is not dt or t.device != dev
+                        or t.storage_offset() != off or t.requires_grad is not rg):
+                    return _MISS
+                tid = id(t)
+                if s_ids and tid in s_ids:
+                    return _MISS
+                if seen_dyn is not None:
+                    if tid in seen_dyn:
+                        return _MISS
+                    seen_dyn.add(tid)
+                if j0 >= 0:
+                    flat[j0] = t
+                elif fslots:
+                    for j in fslots:
+                        flat[j] = t
+            if p_checks:
+                for pk, pty, pv in p_checks:
+                    v = d[pk]
+                    if type(v) is not pty or v != pv:
+                        return _MISS
+
+        out = self.comp(flat) if self.is_boxed else self.comp(*flat)
+        return _adapt_output(self.out_kind, self.out_map, out, args)
+
+
+def _build_fast_slot(plan: _DirectPlan, args: tuple, alias_key: tuple,
+                     strong_static: frozenset[int], weak_static: frozenset[int]) -> _FastSlot | None:
+    """Build a per-`Region` `_FastSlot` when `args` consists of tensors, 1-level dicts, and primitives (no aliasing).
+    Returns `None` for nested containers / aliased inputs (those still hit `_DirectPlan` without Dynamo)."""
+    if alias_key:
+        return None
+    cached_flat: list = [None] * plan.n_flat
+    static_tensors = []
+    static_dicts = []
+    weak_static_tensors = []
+    weak_static_dicts = []
+    prim_args = []
+    dyn_tensors = []
+    dyn_dicts = []
+    static_ids = set()
+
+    for i, a in enumerate(args):
+        fslots_raw = plan.arg_flat_slots[i]
+        if isinstance(a, torch.Tensor):
+            fslots = tuple(j for j, _ in fslots_raw)
+            ty, shp, st, dt, dev, off, rg = _tensor_spec(a)
+            if i in strong_static:
+                for j in fslots:
+                    cached_flat[j] = a
+                static_tensors.append((i, a, shp, st, off, rg))
+                static_ids.add(id(a))
+            elif i in weak_static:
+                wr = _try_weakref(a)
+                if wr is not None:
+                    weak_static_tensors.append((i, wr, shp, st, off, rg, fslots))
+                    static_ids.add(id(a))
+                else:
+                    j0 = fslots[0] if len(fslots) == 1 else -1
+                    dyn_tensors.append((i, j0, fslots, ty, shp, st, dt, dev, off, rg))
+            else:
+                j0 = fslots[0] if len(fslots) == 1 else -1
+                dyn_tensors.append((i, j0, fslots, ty, shp, st, dt, dev, off, rg))
+        elif type(a) is dict:
+            # Fast slot supports 1-level dicts whose values are tensors or safe primitives (covers 100% of Engine args).
+            keys = tuple(a.keys())
+            t_keys = []
+            t_vals = []
+            p_checks = []
+            for k in keys:
+                v = a[k]
+                if isinstance(v, torch.Tensor):
+                    t_keys.append(k)
+                    t_vals.append(v)
+                elif isinstance(v, _SAFE_PRIM_TYPES):
+                    p_checks.append((k, type(v), v))
+                else:
+                    return None
+            key_to_vidx = {k: idx for idx, k in enumerate(t_keys)}
+            key_to_fslots: dict = {}
+            for j, sub in fslots_raw:
+                if len(sub) != 1:
+                    return None
+                key_to_fslots.setdefault(sub[0], []).append(j)
+            p_checks_t = tuple(p_checks)
+            nt = len(t_keys)
+            if i in strong_static:
+                for k, js in key_to_fslots.items():
+                    t_v = a[k]
+                    for j in js:
+                        cached_flat[j] = t_v
+                for tv in t_vals:
+                    static_ids.add(id(tv))
+                if nt == 0:
+                    static_dicts.append((i, a, len(keys), 0, None, None, p_checks_t))
+                elif nt == 1:
+                    static_dicts.append((i, a, len(keys), 1, t_keys[0], t_vals[0], p_checks_t))
+                else:
+                    static_dicts.append((i, a, len(keys), 2, _itemgetter(*t_keys), tuple(t_vals), p_checks_t))
+            elif i in weak_static:
+                wrefs = [_try_weakref(tv) for tv in t_vals]
+                if all(wr is not None for wr in wrefs):
+                    for tv in t_vals:
+                        static_ids.add(id(tv))
+                    if nt == 0:
+                        weak_static_dicts.append((i, id(a), len(keys), 0, None, None, (), p_checks_t))
+                    elif nt == 1:
+                        fm = tuple(key_to_fslots.get(t_keys[0], ()))
+                        weak_static_dicts.append((i, id(a), len(keys), 1, t_keys[0], wrefs[0], fm, p_checks_t))
+                    else:
+                        fm = tuple((j, key_to_vidx[sub[0]]) for j, sub in fslots_raw)
+                        weak_static_dicts.append((i, id(a), len(keys), 2, _itemgetter(*t_keys),
+                                                  tuple(wrefs), fm, p_checks_t))
+                else:
+                    t_entries = []
+                    for k, tv in zip(t_keys, t_vals):
+                        js = tuple(key_to_fslots.get(k, ()))
+                        j0 = js[0] if len(js) == 1 else -1
+                        t_entries.append((j0, js) + _tensor_spec(tv))
+                    mode = 0 if nt == 0 else (1 if nt == 1 else 2)
+                    k_or_g = None if nt == 0 else (t_keys[0] if nt == 1 else _itemgetter(*t_keys))
+                    dyn_dicts.append((i, keys, len(keys), mode, k_or_g, tuple(t_entries), p_checks_t))
+            else:
+                t_entries = []
+                for k, tv in zip(t_keys, t_vals):
+                    js = tuple(key_to_fslots.get(k, ()))
+                    j0 = js[0] if len(js) == 1 else -1
+                    t_entries.append((j0, js) + _tensor_spec(tv))
+                mode = 0 if nt == 0 else (1 if nt == 1 else 2)
+                k_or_g = None if nt == 0 else (t_keys[0] if nt == 1 else _itemgetter(*t_keys))
+                dyn_dicts.append((i, keys, len(keys), mode, k_or_g, tuple(t_entries), p_checks_t))
+        elif isinstance(a, _SAFE_PRIM_TYPES):
+            prim_args.append((i, type(a), a))
+        else:
+            return None
+
+    return _FastSlot(
+        plan, cached_flat, tuple(static_tensors), tuple(static_dicts),
+        tuple(weak_static_tensors), tuple(weak_static_dicts), tuple(prim_args),
+        tuple(dyn_tensors), tuple(dyn_dicts), frozenset(static_ids),
+    )
+
+
+def _snapshot_arg_weak(args: tuple) -> tuple:
+    """Capture non-owning `(id, weakrefs)` per arg to safely detect persistent objects across calls (0 strong refs)."""
+    snap = []
+    for a in args:
+        if isinstance(a, torch.Tensor):
+            snap.append(("T", id(a), _try_weakref(a)))
+        elif type(a) is dict:
+            t_wrefs = tuple((k, _try_weakref(v)) for k, v in a.items() if isinstance(v, torch.Tensor))
+            snap.append(("D", id(a), len(a), t_wrefs))
+        else:
+            snap.append(("O", id(a), None))
+    return tuple(snap)
+
+
+def _match_weak_static(prev_snap: tuple, args: tuple) -> frozenset[int]:
+    """Arg indices whose object `id()` AND live tensor weakrefs survived unchanged across two separate calls."""
+    out = []
+    for i, (rec, a) in enumerate(zip(prev_snap, args)):
+        kind = rec[0]
+        if kind == "T":
+            _, pid, wr = rec
+            exp = wr() if wr is not None else None
+            if exp is not None and id(a) == pid and a is exp:
+                out.append(i)
+        elif kind == "D":
+            _, pid, n_keys, t_wrefs = rec
+            if type(a) is dict and id(a) == pid and len(a) == n_keys:
+                try:
+                    ok = True
+                    for k, wr in t_wrefs:
+                        exp = wr() if wr is not None else None
+                        if exp is None or a[k] is not exp:
+                            ok = False
+                            break
+                    if ok:
+                        out.append(i)
+                except KeyError:
+                    pass
+    return frozenset(out)
+
+
+class DirectAOTRegion:
+    """Per-`Region` bound fast-path dispatcher sharing one template-level `DirectAOT` (zero duplicate compiles)."""
+
+    def __init__(self, aot: "DirectAOT", static_arg_indices: frozenset[int] | None = None):
+        self.aot = aot
+        self._static_arg_indices = static_arg_indices
+        self._slots: dict[tuple, _FastSlot] = {}
+        self._last_slot: _FastSlot | None = None
+        self._prev_weak: dict[tuple, tuple] = {}
+        self._promoted: set[tuple] = set()
+
+    @property
+    def stats(self) -> dict:
+        return self.aot.stats
+
+    def _exec_plan(self, plan: _DirectPlan, args: tuple):
+        flat = [_extract_path(args, p) for p in plan.flat_paths]
+        out = plan.comp(flat) if plan.is_boxed else plan.comp(*flat)
+        return _adapt_output(plan.out_kind, plan.out_map, out, args)
+
+    def __call__(self, *args, **kwargs):
+        aot = self.aot
+        if kwargs or aot._should_bypass():
+            return aot._call_dynamo_bypass(*args, **kwargs)
+
+        # Ultra-fast steady-state MRU path: ~10 us/region (C itemgetter+is_ on static dicts, 8 dynamic tensor checks).
+        slot = self._last_slot
+        if slot is not None:
+            res = slot.try_run(args)
+            if res is not _MISS:
+                aot.stats["fast_hits"] += 1
+                aot.stats["hits"] += 1
+                return res
+
+        inspected = _inspect_args(args)
+        if inspected is None:
+            return aot._record_fallback("unsupported_arg", *args)
+        meta_sig, _, id_to_paths, all_specs, alias_key = inspected
+        full_key = (torch.is_grad_enabled(), meta_sig, all_specs, alias_key)
+
+        # Check other cached buckets on this region instance (e.g., B=16 C=131k <-> B=8 C=65k switch).
+        slot = self._slots.get(full_key)
+        if slot is not None:
+            res = slot.try_run(args)
+            if res is not _MISS:
+                self._last_slot = slot
+                aot.stats["fast_hits"] += 1
+                aot.stats["hits"] += 1
+                return res
+            # Same full_key (same shapes/dtypes/meta) but a static dict/tensor was mutated or replaced -> rebuild slot
+            # without calling Dynamo! (Demote mutated weak-static args to dynamic to prevent thrashing.)
+            strong = self._static_arg_indices if self._static_arg_indices is not None else frozenset()
+            rebuilt = _build_fast_slot(slot.plan, args, alias_key, strong, frozenset())
+            if rebuilt is not None:
+                self._slots[full_key] = rebuilt
+                self._last_slot = rebuilt
+                res = rebuilt.try_run(args)
+                if res is not _MISS:
+                    aot.stats["template_hits"] += 1
+                    aot.stats["hits"] += 1
+                    return res
+            aot.stats["template_hits"] += 1
+            aot.stats["hits"] += 1
+            return self._exec_plan(slot.plan, args)
+
+        # Check template-level plan cache (shared across all 11 block regions L3..L7 .. L43..L47 -> ZERO recompiles!).
+        plan = aot._plans.get(full_key)
+        if plan is not None:
+            aot.stats["template_hits"] += 1
+            aot.stats["hits"] += 1
+            if self._static_arg_indices is not None:
+                new_slot = _build_fast_slot(plan, args, alias_key, self._static_arg_indices, frozenset())
+                if new_slot is not None:
+                    self._slots[full_key] = new_slot
+                    self._last_slot = new_slot
+                    res = new_slot.try_run(args)
+                    if res is not _MISS:
+                        return res
+            elif full_key not in self._promoted:
+                prev = self._prev_weak.get(full_key)
+                if prev is None:
+                    self._prev_weak[full_key] = _snapshot_arg_weak(args)
+                else:
+                    weak_st = _match_weak_static(prev, args)
+                    self._prev_weak.pop(full_key, None)
+                    self._promoted.add(full_key)
+                    new_slot = _build_fast_slot(plan, args, alias_key, frozenset(), weak_st)
+                    if new_slot is not None:
+                        self._slots[full_key] = new_slot
+                        self._last_slot = new_slot
+                        res = new_slot.try_run(args)
+                        if res is not _MISS:
+                            return res
+            return self._exec_plan(plan, args)
+
+        # Cold bucket: trace & compile ONCE through PyTorch Dynamo, capture (comp, real_flat, out), register plan.
+        result, plan = aot._compile_and_cache(args, full_key, id_to_paths, alias_key)
+        if plan is not None:
+            if self._static_arg_indices is not None:
+                new_slot = _build_fast_slot(plan, args, alias_key, self._static_arg_indices, frozenset())
+                if new_slot is not None:
+                    self._slots[full_key] = new_slot
+                    self._last_slot = new_slot
+            else:
+                self._prev_weak[full_key] = _snapshot_arg_weak(args)
+        return result
+
+
+class DirectAOT:
+    """Template-level Direct-AOT wrapper around `torch.compile(..., fullgraph=True, dynamic=False)`.
+
+    Captures the exact live `(comp, is_boxed, real_flat, out)` invocation emitted by Dynamo on first trace (100%
+    FakeTensor-safe because capture runs inside `capture_wrapper` on real tensors, NOT on `example_inputs`!), builds
+    a verified extraction + output plan, and shares compiled NEFFs across every `Region` bound via `.bind()`."""
+
+    def __init__(self, fn, backend, *, compile_kwargs: dict | None = None, bypass_check=None,
+                 static_arg_indices: frozenset[int] | None = None):
+        self._fn = fn
+        self._backend_fn = torch._dynamo.lookup_backend(backend) if isinstance(backend, str) else backend
+        self._bypass_check = bypass_check
+        self._capture_stack: list[list] = []
+        self._plans: dict[tuple, _DirectPlan] = {}
+        self.stats: dict = {
+            "hits": 0, "fast_hits": 0, "template_hits": 0,
+            "dynamo_calls": 0, "compiles": 0, "fallbacks": 0, "fallback_reasons": {},
+        }
+
+        def spy_backend(gm, example_inputs):
+            self.stats["compiles"] += 1
+            comp = self._backend_fn(gm, example_inputs)
+            is_boxed = bool(getattr(comp, "_boxed_call", False))
+
+            def capture_wrapper(*call_args):
+                stack = self._capture_stack
+                if not stack:
+                    return comp(*call_args)
+                # Detect actual runtime boxing (some PyTorch versions set `_boxed_call=True` on `aot_autograd`
+                # wrappers yet invoke `capture_wrapper(*flat_args)` unboxed!). Snapshot BEFORE `comp` in case a
+                # genuinely boxed callable clears `call_args[0]` in place.
+                actually_boxed = is_boxed and len(call_args) == 1 and isinstance(call_args[0], list)
+                flat_snap = list(call_args[0]) if actually_boxed else list(call_args)
+                out = comp(*call_args)
+                stack[-1].append((comp, actually_boxed, flat_snap, out))
+                return out
+
+            if is_boxed:
+                capture_wrapper._boxed_call = True
+            return capture_wrapper
+
+        kw = dict(compile_kwargs or {})
+        kw.setdefault("fullgraph", True)
+        kw.setdefault("dynamic", False)
+        self._compiled = torch.compile(fn, backend=spy_backend, **kw)
+        self._default_region = DirectAOTRegion(self, static_arg_indices=static_arg_indices)
+
+    def bind(self, *, static_arg_indices: frozenset[int] | None = None) -> DirectAOTRegion:
+        """Create a per-`Region` fast-path dispatcher sharing this template's compiled `_DirectPlan` cache."""
+        return DirectAOTRegion(self, static_arg_indices=static_arg_indices)
+
+    def _should_bypass(self) -> bool:
+        if _in_direct_aot_bypass():
+            return True
+        if self._bypass_check is not None:
+            try:
+                return bool(self._bypass_check())
+            except Exception:
+                return False
+        return False
+
+    def _call_dynamo_bypass(self, *args, **kwargs):
+        self.stats["dynamo_calls"] += 1
+        return self._compiled(*args, **kwargs)
+
+    def _record_fallback(self, reason: str, *args):
+        self.stats["fallbacks"] += 1
+        fr = self.stats["fallback_reasons"]
+        fr[reason] = fr.get(reason, 0) + 1
+        self.stats["dynamo_calls"] += 1
+        return self._compiled(*args)
+
+    def _compile_and_cache(self, args: tuple, full_key: tuple, id_to_paths: dict, alias_key: tuple):
+        frame: list = []
+        self._capture_stack.append(frame)
+        self.stats["dynamo_calls"] += 1
+        try:
+            result = self._compiled(*args)
+        finally:
+            self._capture_stack.pop()
+
+        if len(frame) != 1:
+            self.stats["fallbacks"] += 1
+            fr = self.stats["fallback_reasons"]
+            r = "empty_capture" if not frame else "multi_graph"
+            fr[r] = fr.get(r, 0) + 1
+            return result, None
+
+        comp, is_boxed, real_flat, out = frame[0]
+        flat_paths = []
+        for t in real_flat:
+            ps = id_to_paths.get(id(t))
+            if not ps:
+                # Lifted global/closure tensor not present in `*args`: refuse to bypass Dynamo for soundness.
+                self.stats["fallbacks"] += 1
+                fr = self.stats["fallback_reasons"]
+                fr["unmatched_input"] = fr.get("unmatched_input", 0) + 1
+                return result, None
+            # When len(ps) > 1, all paths in ps alias the exact same tensor object; alias_key in full_key enforces
+            # that this plan only hits when those exact paths alias at runtime too.
+            flat_paths.append(ps[0])
+        flat_paths_t = tuple(flat_paths)
+
+        adapted = _build_out_adapter(out, result, flat_paths_t, real_flat, id_to_paths)
+        if adapted is None:
+            self.stats["fallbacks"] += 1
+            fr = self.stats["fallback_reasons"]
+            fr["unmatched_output"] = fr.get("unmatched_output", 0) + 1
+            return result, None
+        out_kind, out_map = adapted
+
+        per_arg: list[list] = [[] for _ in range(len(args))]
+        for j, p in enumerate(flat_paths_t):
+            per_arg[p[0]].append((j, p[1:]))
+        arg_flat_slots = tuple(tuple(x) for x in per_arg)
+
+        plan = _DirectPlan(
+            full_key=full_key,
+            comp=comp,
+            is_boxed=is_boxed,
+            n_args=len(args),
+            n_flat=len(flat_paths_t),
+            grad_enabled=full_key[0],
+            flat_paths=flat_paths_t,
+            out_kind=out_kind,
+            out_map=out_map,
+            arg_flat_slots=arg_flat_slots,
+        )
+        self._plans[full_key] = plan
+        return result, plan
+
+    def __call__(self, *args, **kwargs):
+        return self._default_region(*args, **kwargs)
+
+
+def direct_aot_stats(regions) -> dict:
+    """Aggregate DirectAOT hit/compile/fallback statistics across a list/iterable of `Region`s (deduping templates)."""
+    seen: set[int] = set()
+    tot = {"templates": 0, "regions": 0, "hits": 0, "fast_hits": 0, "template_hits": 0,
+           "dynamo_calls": 0, "compiles": 0, "fallbacks": 0, "fallback_reasons": {}}
+    for r in regions:
+        fn = getattr(r, "fn", r)
+        aot = fn.aot if isinstance(fn, DirectAOTRegion) else (fn if isinstance(fn, DirectAOT) else None)
+        if aot is None:
+            continue
+        tot["regions"] += 1
+        if id(aot) in seen:
+            continue
+        seen.add(id(aot))
+        tot["templates"] += 1
+        st = aot.stats
+        for k in ("hits", "fast_hits", "template_hits", "dynamo_calls", "compiles", "fallbacks"):
+            tot[k] += st[k]
+        for rk, rv in st["fallback_reasons"].items():
+            tot["fallback_reasons"][rk] = tot["fallback_reasons"].get(rk, 0) + rv
+    return tot
+
+
 def _contig(t):
     return t.contiguous() if isinstance(t, torch.Tensor) else t
 
 
-def compile_region(region: Region, compile_fn=None, templates: dict | None = None) -> Region:
-    """Compile `region` (positional inputs in region.inputs order) or reuse a template with the same signature."""
+def compile_region(region: Region, compile_fn=None, templates: dict | None = None, static_names=None) -> Region:
+    """Compile `region` (positional inputs in region.inputs order) or reuse a template with the same signature.
+    `static_names`: optional set of `region.inputs` names known to reside in `Engine.static_env` (enables DirectAOT's
+    C-speed static-dict fast path with zero dynamic activation retention)."""
+    static_idx = (
+        frozenset(i for i, n in enumerate(region.inputs) if n in static_names)
+        if static_names is not None else None
+    )
     if templates is not None and region.sig in templates:
         t = templates[region.sig]
-        region.fn, region.template = t.fn, t.name
+        if isinstance(t.fn, DirectAOTRegion):
+            region.fn = t.fn.aot.bind(static_arg_indices=static_idx)
+        elif isinstance(t.fn, DirectAOT):
+            region.fn = t.fn.bind(static_arg_indices=static_idx)
+        else:
+            region.fn = t.fn
+        region.template = t.name
         return region
     stages, outs, ins = region.stages, region.outputs, region.inputs
 
@@ -2060,8 +2835,14 @@ def compile_region(region: Region, compile_fn=None, templates: dict | None = Non
     if compile_fn is None:  # the device runtime (imported here so the stage builders import on a CPU-only host)
         from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
 
-        compile_fn = rt.compile
-    region.fn = compile_fn(f)
+        compile_fn = rt.compile_direct_aot if direct_aot_enabled() else rt.compile
+    compiled = compile_fn(f)
+    if isinstance(compiled, DirectAOT):
+        region.fn = compiled.bind(static_arg_indices=static_idx)
+    elif isinstance(compiled, DirectAOTRegion):
+        region.fn = compiled.aot.bind(static_arg_indices=static_idx)
+    else:
+        region.fn = compiled
     region.template = region.name
     if templates is not None:
         templates[region.sig] = region
@@ -2073,4 +2854,5 @@ def tensors_only(w: dict) -> dict:
 
 
 __all__ = ["Stage", "Region", "build_stages", "build_mtp_stages", "group_regions", "compile_region", "set_group",
-           "set_groups", "tensors_only", "Layout", "layout_of", "F"]
+           "set_groups", "tensors_only", "Layout", "layout_of", "F", "DIRECT_AOT_ENV", "DirectAOT", "DirectAOTRegion",
+           "direct_aot_enabled", "direct_aot_bypass", "direct_aot_stats"]

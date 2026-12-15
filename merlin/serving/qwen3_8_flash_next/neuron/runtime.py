@@ -45,8 +45,58 @@ def device(index: int = 0) -> torch.device:
     return torch.device(f"neuron:{index}")
 
 
+DIRECT_AOT_ENV = "FLASHNEXT_DIRECT_AOT"
+
+
+def direct_aot_enabled(env=None) -> bool:
+    """FLASHNEXT_DIRECT_AOT: off ("0") by default for A/B verification; set "1" to dispatch compiled regions
+    directly to the captured AOTAutograd callable without PyTorch Dynamo guard overhead."""
+    return (os.environ if env is None else env).get(DIRECT_AOT_ENV, "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _is_native_precompile() -> bool:
+    """True while `libtorch_neuronx_lite.compile.native_backend.native_precompile()` is active."""
+    try:
+        from libtorch_neuronx_lite.compile import native_backend as nb
+    except ImportError:
+        return False
+    for attr in ("is_native_precompile", "is_precompiling", "is_precompile_enabled"):
+        fn = getattr(nb, attr, None)
+        if callable(fn):
+            try:
+                if fn():
+                    return True
+            except Exception:
+                pass
+    for attr in ("_PRECOMPILE", "_PRECOMPILE_MODE", "_IN_PRECOMPILE", "_native_precompile", "PRECOMPILE"):
+        val = getattr(nb, attr, None)
+        if val is True:
+            return True
+        if hasattr(val, "get"):
+            try:
+                if val.get():
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def compile(fn, **kwargs):  # noqa: A001 - mirrors torch.compile
     return torch.compile(fn, backend=backend(), fullgraph=True, dynamic=False, **kwargs)
+
+
+def compile_direct_aot(fn, *, static_arg_indices=None, **kwargs):
+    """Compile `fn` with the native Neuron backend wrapped in `DirectAOT` (captures the AOTAutograd callable on first
+    Dynamo trace and dispatches directly on steady-state hits; bypasses cleanly under `native_precompile()`)."""
+    from .engine.program import DirectAOT
+
+    orig_backend = torch._dynamo.lookup_backend(backend())
+    return DirectAOT(
+        fn, orig_backend, compile_kwargs=kwargs, bypass_check=_is_native_precompile,
+        static_arg_indices=static_arg_indices,
+    )
 
 
 def _first(out):

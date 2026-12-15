@@ -280,6 +280,7 @@ class Engine:
             n_local = ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO)
             env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
         self.static_env = env
+        self._static_keys = frozenset(env)
         kv_dt = torch.float8_e4m3fn if ecfg.kv_dtype == "fp8" else torch.bfloat16
         comp_dt = torch.float8_e4m3fn if ecfg.comp_dtype == "fp8" else torch.bfloat16
         sparse = sorted(C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets if not qsa_sh.dense(C))
@@ -541,9 +542,16 @@ class Engine:
                 moe_esplit_pd.check_regions(regs)
             if moe_prefill_v2.uses(self.ecfg):  # one layer's V2 kernels per region (j231)
                 moe_prefill_v2.check_regions(regs)
-            self._region_cache[ck] = [prog.compile_region(r, templates=tmpl) for r in regs]
+            self._region_cache[ck] = [
+                prog.compile_region(r, templates=tmpl, static_names=getattr(self, "_static_keys", None))
+                for r in regs
+            ]
             self._release[ck] = prog.release_schedule(regs, fo)
         return self._region_cache[ck]
+
+    def direct_aot_stats(self) -> dict:
+        """Aggregate DirectAOT hit/compile/fallback statistics across all compiled regions in this engine."""
+        return prog.direct_aot_stats(r for regs in self._region_cache.values() for r in regs)
 
     def granularity_of(self, key, n: int) -> str:
         """The region granularity of forward `key` on n rows per group: the phase's (EngineConfig.granularity_for),
@@ -640,8 +648,14 @@ class Engine:
                 if rtr is not None:
                     rtr.append(("B", key[0], t, time.perf_counter()))
 
-        n_coll = prog.run_region_list(regs, env, every, wait, release,
-                                      protect=self.static_env.keys() | inputs.keys() | set(hold), hook=hook, lag=lag)
+        will_release = release is not None and (lag > 0 or len(regs) >= every)
+        if will_release:
+            sk = getattr(self, "_static_keys", None)
+            base_k = sk if sk is not None else self.static_env.keys()
+            protect = (base_k | inputs.keys() | set(hold)) if hold else (base_k | inputs.keys())
+        else:
+            protect = ()
+        n_coll = prog.run_region_list(regs, env, every, wait, release, protect=protect, hook=hook, lag=lag)
         self._fwd = dict(phase=key[0], L=key[1], granularity=g, n_regions=len(regs), n_coll_regions=n_coll,
                          launch_ms=(time.perf_counter() - t_all) * 1e3, t0=t_all)
         return env
@@ -1739,9 +1753,11 @@ class Engine:
             phase, n, C = sh[:3]
             L = sh[3] if len(sh) > 3 else (self.ecfg.mtp_k + 1)
             t0 = time.time()
-            scope = precompile_scope() if compile_only else contextlib.nullcontext()
             try:
-                with scope:
+                with contextlib.ExitStack() as stack:
+                    if compile_only:
+                        stack.enter_context(precompile_scope())
+                        stack.enter_context(prog.direct_aot_bypass())
                     if phase == "prefill" and self.window:  # varlen window step: every window a pad window
                         pads = [None] * (n // self.window)
                         tin = self._window_inputs(pads, n, C)
@@ -1840,7 +1856,7 @@ class Engine:
 
         for phase, n, C in shapes:
             try:
-                with precompile_scope():
+                with precompile_scope(), prog.direct_aot_bypass():
                     self.run_regions(phase, self.synthetic_inputs(phase, n, C))
             except RuntimeError as e:
                 (log or self.log)(f"[rank {self.rank}] precompile FAILED ({str(e)[:80]})")
