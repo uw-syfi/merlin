@@ -66,30 +66,38 @@ def pkt_cols(H: int) -> int:
 
 
 # ==================================================================================================== K1_v2
-def _route_pack_v2(x, gate_t):
+def _route_pack_v2(x, gate_t, v24=False, pw_override=None):
     R, H = x.shape
     E = gate_t.shape[1]
     KH = H // PMAX
-    PW = pkt_cols(H)
+    PW = pkt_cols(H) if pw_override is None else int(pw_override)
     ROUTE_OFF = H // 2 + 2
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     p = nl.program_id(0) if nl.program_ndim() else 0
     kernel_assert(R % (nprog * PMAX) == 0 and H % PMAX == 0 and H % 4 == 0
+                  and PW >= pkt_cols(H) and PW % 16 == 0
                   and tuple(gate_t.shape) == (H, E) and 16 <= E <= 512,
                   "x [R, H] (R % 256 == 0, H % 128 == 0), gate_t [H, E <= 512]")
     fp8, bf16, f32, i32, u32 = nl.float8_e4m3, nl.bfloat16, nl.float32, nl.int32, nl.uint32
-    hw = nisa.dge_mode.hwdge
+    hw, st = nisa.dge_mode.hwdge, nisa.dge_mode.none
     sync, actq = nisa.engine.sync, nisa.engine.scalar
     vec, act, pe = nisa.engine.vector, nisa.engine.scalar, nisa.engine.tensor
 
     pkt = nl.ndarray((R, PW), dtype=bf16, buffer=nl.shared_hbm)
     RP = R // nprog
     gT = nl.ndarray((PMAX, KH, E), dtype=bf16, buffer=nl.sbuf)
-    for i, k0 in enumerate(range(0, KH, GT_CH)):
-        n = min(GT_CH, KH - k0)
-        nisa.dma_copy(dst=gT[:, k0:k0 + n, :],
-                      src=gate_t.ap(pattern=[[E, PMAX], [PMAX * E, n], [1, E]], offset=k0 * PMAX * E),
-                      dge_mode=hw, engine=actq if i % 2 else sync)
+    if v24:
+        for k0 in range(0, KH, GT_CH):
+            n = min(GT_CH, KH - k0)
+            nisa.dma_copy(dst=gT[:, k0:k0 + n, :],
+                          src=gate_t.ap(pattern=[[E, PMAX], [PMAX * E, n], [1, E]], offset=k0 * PMAX * E),
+                          dge_mode=st)
+    else:
+        for i, k0 in enumerate(range(0, KH, GT_CH)):
+            n = min(GT_CH, KH - k0)
+            nisa.dma_copy(dst=gT[:, k0:k0 + n, :],
+                          src=gate_t.ap(pattern=[[E, PMAX], [PMAX * E, n], [1, E]], offset=k0 * PMAX * E),
+                          dge_mode=hw, engine=actq if i % 2 else sync)
 
     xr = [nl.ndarray((PMAX, H), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
     xT = [nl.ndarray((PMAX, KH, PMAX), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
@@ -112,13 +120,23 @@ def _route_pack_v2(x, gate_t):
         nisa.memset(dst=pt8[s][:, ROUTE_OFF:PW], value=0.0)
 
     TPB = X_BANK // PMAX
-    for c in range(RP // PMAX):
+    NC_R = RP // PMAX
+    if v24 and NC_R > 0:
+        r0_0 = p * RP
+        nisa.dma_copy(dst=xr[0], src=x[r0_0:r0_0 + PMAX, 0:H], dge_mode=st)
+
+    for c in range(NC_R):
         s = c % 2
         r0 = p * RP + c * PMAX
-        for h2 in range(2):
-            nisa.dma_copy(dst=xr[s][:, h2 * (H // 2):(h2 + 1) * (H // 2)],
-                          src=x[r0:r0 + PMAX, h2 * (H // 2):(h2 + 1) * (H // 2)],
-                          dge_mode=hw, engine=sync if h2 == 0 else actq)
+        if v24:
+            if c + 1 < NC_R:
+                r0_n = p * RP + (c + 1) * PMAX
+                nisa.dma_copy(dst=xr[(c + 1) % 2], src=x[r0_n:r0_n + PMAX, 0:H], dge_mode=st)
+        else:
+            for h2 in range(2):
+                nisa.dma_copy(dst=xr[s][:, h2 * (H // 2):(h2 + 1) * (H // 2)],
+                              src=x[r0:r0 + PMAX, h2 * (H // 2):(h2 + 1) * (H // 2)],
+                              dge_mode=hw, engine=sync if h2 == 0 else actq)
         # 1. Exact top-10 routing (BF16 natural K order into fp32 PSUM; identical to K1 / XLA router)
         for k0 in range(0, KH, TPB):
             n = min(TPB, KH - k0)
@@ -127,8 +145,22 @@ def _route_pack_v2(x, gate_t):
                 nisa.nc_transpose(dst=pt[:, j, :], data=xr[s][:, (k0 + j) * PMAX:(k0 + j + 1) * PMAX], engine=pe)
             nisa.tensor_copy(dst=xT[s][:, k0:k0 + n, :], src=pt[:, 0:n, :], engine=act)
         plg = nl.ndarray((PMAX, 512), dtype=f32, buffer=nl.psum)
-        for k in range(KH):
-            nisa.nc_matmul(dst=plg[:, 0:E], stationary=xT[s][:, k, :], moving=gT[:, k, :], accumulate=k > 0)
+        if v24:
+            # Overlap VectorE/ScalarE x_quant with TensorE router GEMM
+            kh_mid = KH // 2
+            for k in range(kh_mid):
+                nisa.nc_matmul(dst=plg[:, 0:E], stationary=xT[s][:, k, :], moving=gT[:, k, :], accumulate=k > 0)
+            nisa.tensor_scalar_reduce(dst=xab, data=xr[s], op0=nl.abs, operand0=0.0,
+                                      reduce_op=nl.maximum, reduce_res=amx)
+            token_scales(sa_, sia, amx, stx)
+            nisa.activation(dst=xq, op=nl.copy, data=xr[s], scale=sia)
+            for k in range(kh_mid, KH):
+                nisa.nc_matmul(dst=plg[:, 0:E], stationary=xT[s][:, k, :], moving=gT[:, k, :], accumulate=k > 0)
+            nisa.tensor_copy(dst=pt8[s].view(fp8)[:, 0:H], src=xq, engine=act)
+            nisa.tensor_copy(dst=pt8[s].view(f32)[:, H // 4:H // 4 + 1], src=sa_, engine=vec)
+        else:
+            for k in range(KH):
+                nisa.nc_matmul(dst=plg[:, 0:E], stationary=xT[s][:, k, :], moving=gT[:, k, :], accumulate=k > 0)
         nisa.tensor_copy(dst=lg, src=plg[:, 0:E], engine=vec)
         nisa.max8(dst=v8[0], src=lg)
         nisa.nc_match_replace8(dst=lg2, data=lg, vals=v8[0], imm=-3.0e38, dst_idx=i8[0])
@@ -142,13 +174,14 @@ def _route_pack_v2(x, gate_t):
         nisa.reciprocal(dst=sm[:, 2:3], data=sm[:, 1:2])
         nisa.tensor_scalar(dst=wf, data=ex, op0=nl.multiply, operand0=sm[:, 2:3], engine=vec)
 
-        # 2. Pack FP8 x/A + scale A + int32 ids + (w_hi, w_lo) BF16 into ONE packet row
-        nisa.tensor_scalar_reduce(dst=xab, data=xr[s], op0=nl.abs, operand0=0.0,
-                                  reduce_op=nl.maximum, reduce_res=amx)
-        token_scales(sa_, sia, amx, stx)
-        nisa.activation(dst=xq, op=nl.copy, data=xr[s], scale=sia)
-        nisa.tensor_copy(dst=pt8[s].view(fp8)[:, 0:H], src=xq, engine=act)
-        nisa.tensor_copy(dst=pt8[s].view(f32)[:, H // 4:H // 4 + 1], src=sa_, engine=vec)
+        if not v24:
+            # 2. Pack FP8 x/A + scale A + int32 ids + (w_hi, w_lo) BF16 into ONE packet row
+            nisa.tensor_scalar_reduce(dst=xab, data=xr[s], op0=nl.abs, operand0=0.0,
+                                      reduce_op=nl.maximum, reduce_res=amx)
+            token_scales(sa_, sia, amx, stx)
+            nisa.activation(dst=xq, op=nl.copy, data=xr[s], scale=sia)
+            nisa.tensor_copy(dst=pt8[s].view(fp8)[:, 0:H], src=xq, engine=act)
+            nisa.tensor_copy(dst=pt8[s].view(f32)[:, H // 4:H // 4 + 1], src=sa_, engine=vec)
         # uint32/int32 ids (exact, zero NaN/Inf BF16 patterns!)
         p_u32 = pt8[s].view(u32)
         nisa.tensor_copy(dst=p_u32[:, H // 4 + 1:H // 4 + 9], src=i8[0], engine=vec)
@@ -159,14 +192,26 @@ def _route_pack_v2(x, gate_t):
         nisa.tensor_tensor(dst=wlo_f, data1=wf, data2=whi_f, op=nl.subtract, engine=vec)
         nisa.tensor_copy(dst=pt8[s][:, ROUTE_OFF + 2 * TOP_K:ROUTE_OFF + 3 * TOP_K], src=whi, engine=vec)
         nisa.tensor_copy(dst=pt8[s][:, ROUTE_OFF + 3 * TOP_K:ROUTE_OFF + 4 * TOP_K], src=wlo_f, engine=vec)
-        nisa.dma_copy(dst=pkt[r0:r0 + PMAX, 0:PW], src=pt8[s], dge_mode=hw, engine=sync if s == 0 else actq)
+        if v24:
+            nisa.dma_copy(dst=pkt[r0:r0 + PMAX, 0:PW], src=pt8[s], dge_mode=st)
+        else:
+            nisa.dma_copy(dst=pkt[r0:r0 + PMAX, 0:PW], src=pt8[s], dge_mode=hw, engine=sync if s == 0 else actq)
     return pkt
 
 
 # ==================================================================================================== K2_v2
-def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
-    """Unified V2 table prep kernel on LNC2 (`packed=True`: src_in is `pkt [T, PW]` BF16 + `live_in [T, 1]` fp32;
-    `packed=False`: src_in is `rec [T, 20]` fp32, `live_in` is `[T, 1]` fp32)."""
+def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0, v24=False, flat_out=False,
+             skip_zt=False, m4=False, route_off=None):
+    """Unified V2/V2.4 table prep kernel on LNC2 (`packed=True`: src_in is `pkt [T, PW]` BF16 + `live_in [T, 1]` fp32;
+    `packed=False`: src_in is `rec [T, 20]` fp32, `live_in` is `[T, 1]` fp32).
+
+    V2.4 flags (all False by default so `k2_v2` is untouched, while EP32 T=16384 SBUF fix applies unconditionally):
+      - `v24=True`: static `dge_mode.none` (`st`) for ALL static DMAs (only `gather2` uses SWDGE).
+      - `flat_out=True`: identity `out_row(t) = t` with junk rows at `T + p*128 + q` -> exact power-of-2 `RS(buf[:T])`.
+      - `skip_zt=True`: skip `zt` SWDGE gathers when `moe_prefill_v24` uses `zero_mode="static_pre"`.
+      - `m4=True`: 3-bucket `M4 (4-block weight reuse, even n_m4_c -> zero tail1!) + M2 + S1`; emits `m4_e` into
+        `hot_meta [nprog * MAX_M4, 1]` and partitions `blk` as `[B_M4=0 | B_M2=4*MAX_M4 | B_S1=B_M2+2*MAX_M2]`.
+    """
     T = src_in.shape[0]
     W, EL = wd.shape
     NMB = sdim.shape[1]
@@ -178,17 +223,19 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     NC = T // (nprog * PMAX)
     TH = T // nprog
     C, J = T // W, nprog * PMAX // W
-    NL = EL + 1 + NG  # unified lists: EL expert lists + zero + NG phase-2 classes (37 at EL=32!)
-    NGRP = (NL + 7) // 8  # 5 groups of 8 (vs 9 in old K2!)
+    NL = EL + 1 + NG  # unified lists: EL expert lists + zero + NG phase-2 classes (37 at EL=32, 21 at EL=16!)
+    NGRP = (NL + 7) // 8  # 5 groups of 8 at EL=32, 3 at EL=16, 2 at EL=8
     NGS = EL // 8
     LHW = TH + 2 * FP
     CNT_OFF = NL * nprog * LHW
 
-    MAX_M2 = max(EL // 2, (T * K + (PMAX - 1) * EL) // (4 * PMAX) + 2)
+    MAX_M2_FULL = max(EL // 2, (T * K + (PMAX - 1) * EL) // (4 * PMAX) + 2)
+    MAX_M4 = max(2, MAX_M2_FULL // 2 + 2) if m4 else 1
+    MAX_M2 = (EL // 2 + 4) if m4 else MAX_M2_FULL
     MAX_S1 = EL // 2 + 1
-    MAX_HOT = 1
-    B_M2 = 0
-    B_S1 = 2 * MAX_M2
+    B_M4 = 0
+    B_M2 = 4 * MAX_M4 if m4 else 0
+    B_S1 = B_M2 + 2 * MAX_M2
     MAX_BLK = B_S1 + MAX_S1
     NZR = NC
     NMTG = NC
@@ -196,35 +243,39 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     STAGE_BASE = T + nprog * PMAX
     ZR = STAGE_BASE + NMB * PMAX
     LZ, CL0 = EL, EL + 1
-    MLW = PMAX + 8
+    MLW = PMAX + max(8, NGRP)
     LJ, LC, LM = J.bit_length() - 1, C.bit_length() - 1, NMTG.bit_length() - 1
 
     kernel_assert(nprog == 2 and T % (nprog * PMAX) == 0 and EL % 8 == 0 and NL <= 8 * 16
                   and 1 + NG <= 8 and T % W == 0 and (nprog * PMAX) % W == 0
                   and C & (C - 1) == 0 and J & (J - 1) == 0 and NC & (NC - 1) == 0
                   and tuple(e0.shape) == (1, 1) and tuple(live_in.shape) == (T, 1)
-                  and CNT_OFF + nprog * PMAX < 2 ** 24 and MAX_M2 >= 2 and MAX_S1 <= PMAX and MAX_HOT <= PMAX,
+                  and CNT_OFF + nprog * PMAX < 2 ** 24 and MAX_M2 >= 2 and MAX_S1 <= PMAX,
                   "K2_v2 shape constraints")
     if packed:
         PW = src_in.shape[1]
-        # Infer H from PW? No: ROUTE_OFF is PW - ROUTE_BF16 - pad; enforce standard H = 2560 or pass exact ROUTE_OFF.
-        # Derive H = (PW - 48) * 2 when PW == pkt_cols(H): for any H % 128 == 0, H // 2 % 64 == 0,
-        # so raw = H // 2 + 42 -> padded to mult of 16 adds 6 -> PW = H // 2 + 48 -> ROUTE_OFF = PW - 46!
-        ROUTE_OFF = PW - ROUTE_BF16 - 6
-        kernel_assert(PW % 16 == 0 and ROUTE_OFF > 0 and ROUTE_OFF % 2 == 0, f"packed pkt width {PW}")
+        ROUTE_OFF = (PW - ROUTE_BF16 - 6) if route_off is None else int(route_off)
+        kernel_assert(PW % 16 == 0 and ROUTE_OFF > 0 and ROUTE_OFF % 2 == 0 and ROUTE_OFF + ROUTE_BF16 <= PW,
+                      f"packed pkt width {PW} route_off {ROUTE_OFF}")
     else:
         kernel_assert(tuple(src_in.shape) == (T, REC), f"rec shape {tuple(src_in.shape)}")
 
     bf16, f32, i32, u32, u8 = nl.bfloat16, nl.float32, nl.int32, nl.uint32, nl.uint8
-    hw = nisa.dge_mode.hwdge
+    hw, st = nisa.dge_mode.hwdge, nisa.dge_mode.none
     sync, actq = nisa.engine.sync, nisa.engine.scalar
     vec, act, pe = nisa.engine.vector, nisa.engine.scalar, nisa.engine.tensor
     qs = (sync, actq)
 
-    # Outputs (matching moe_prefill_v2_nki exact table shapes)
+    def sdma(dst, src, q=sync):
+        if v24:
+            nisa.dma_copy(dst=dst, src=src, dge_mode=st)
+        else:
+            nisa.dma_copy(dst=dst, src=src, dge_mode=hw, engine=q)
+
+    # Outputs (matching moe_prefill_v2_nki / moe_prefill_v24_nki exact table shapes)
     m2_e = nl.ndarray((nprog * MAX_M2, 1), dtype=i32, buffer=nl.shared_hbm)
     s1_e = nl.ndarray((nprog * MAX_S1, 1), dtype=i32, buffer=nl.shared_hbm)
-    hot_meta = nl.ndarray((MAX_HOT, 3), dtype=i32, buffer=nl.shared_hbm)
+    hot_meta = nl.ndarray((nprog * MAX_M4, 1) if m4 else (1, 3), dtype=i32, buffer=nl.shared_hbm)
     blk = nl.ndarray((nprog * MAX_BLK, PMAX, 2), dtype=i32, buffer=nl.shared_hbm)
     tt = nl.ndarray((TT + nprog * PMAX + 1, 2), dtype=i32, buffer=nl.shared_hbm)
     zt = nl.ndarray((nprog * NZR, PMAX), dtype=i32, buffer=nl.shared_hbm)
@@ -237,16 +288,14 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     wf = nl.ndarray((PMAX, nprog, NC, TOP_K), dtype=f32, buffer=nl.sbuf)
     lv = nl.ndarray((PMAX, nprog, NC), dtype=f32, buffer=nl.sbuf)
     for h in range(nprog):
-        nisa.dma_copy(dst=lv[:, h, :],
-                      src=live_in.ap(pattern=[[NC, PMAX], [1, NC]], offset=h * TH),
-                      dge_mode=hw, engine=qs[h])
+        sdma(lv[:, h, :], live_in.ap(pattern=[[NC, PMAX], [1, NC]], offset=h * TH), qs[h])
     if packed:
         raw = [nl.ndarray((PMAX, NC, ROUTE_BF16), dtype=bf16, buffer=nl.sbuf) for _ in range(nprog)]
         for h in range(nprog):
-            nisa.dma_copy(dst=raw[h],
-                          src=src_in.ap(pattern=[[NC * PW, PMAX], [PW, NC], [1, ROUTE_BF16]],
-                                        offset=h * TH * PW + ROUTE_OFF),
-                          dge_mode=hw, engine=qs[h])
+            sdma(raw[h],
+                 src_in.ap(pattern=[[NC * PW, PMAX], [PW, NC], [1, ROUTE_BF16]],
+                           offset=h * TH * PW + ROUTE_OFF),
+                 qs[h])
             nisa.tensor_copy(dst=ids_f[:, h, :, :], src=raw[h].view(u32)[:, :, 0:TOP_K], engine=vec)
             nisa.tensor_tensor(dst=wf[:, h, :, :], data1=raw[h][:, :, 2 * TOP_K:3 * TOP_K],
                                data2=raw[h][:, :, 3 * TOP_K:4 * TOP_K], op=nl.add, engine=vec)
@@ -255,15 +304,15 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     else:
         rs = [nl.ndarray((PMAX, NC, REC), dtype=f32, buffer=nl.sbuf) for _ in range(nprog)]
         for h in range(nprog):
-            nisa.dma_copy(dst=rs[h],
-                          src=src_in.ap(pattern=[[NC * REC, PMAX], [REC, NC], [1, REC]], offset=h * TH * REC),
-                          dge_mode=hw, engine=qs[h])
+            sdma(rs[h],
+                 src_in.ap(pattern=[[NC * REC, PMAX], [REC, NC], [1, REC]], offset=h * TH * REC),
+                 qs[h])
             nisa.tensor_copy(dst=ids_f[:, h, :, :], src=rs[h][:, :, 0:TOP_K], engine=vec)
             nisa.tensor_tensor(dst=wf[:, h, :, :], data1=rs[h][:, :, TOP_K:REC],
                                data2=lv[:, h, :].expand_dim(2).broadcast(2, TOP_K), op=nl.multiply, engine=vec)
 
     e0i = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=e0i, src=e0.ap(pattern=[[0, PMAX], [1, 1]], offset=0), dge_mode=hw, engine=sync)
+    sdma(e0i, e0.ap(pattern=[[0, PMAX], [1, 1]], offset=0), sync)
     e0f = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=e0f, src=e0i, engine=vec)
 
@@ -339,13 +388,16 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     sing = nl.ndarray((PMAX, NC), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=sing, data1=GE[:, p, :, gi[1]], data2=GE[:, p, :, gi[2]], op=nl.subtract, engine=vec)
 
-    # Own-half out_row(t) = t + (t >> LC) * J (for S tokens' direct buf writes!)
+    # Own-half out_row(t): identity when flat_out=True, else t + (t >> LC) * J (for S tokens' direct buf writes!)
     t_own = nl.ndarray((PMAX, NC), dtype=i32, buffer=nl.sbuf)
     nisa.iota(dst=t_own, pattern=[[1, NC]], offset=p * TH, channel_multiplier=NC)
-    tq_own = nl.ndarray((PMAX, NC), dtype=i32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=tq_own, data=t_own, op0=nl.right_shift, operand0=LC)
     out_own = nl.ndarray((PMAX, NC), dtype=f32, buffer=nl.sbuf)
-    nisa.scalar_tensor_tensor(dst=out_own, data=tq_own, op0=nl.multiply, operand0=float(J), op1=nl.add, operand1=t_own)
+    if flat_out:
+        nisa.tensor_copy(dst=out_own, src=t_own, engine=vec)
+    else:
+        tq_own = nl.ndarray((PMAX, NC), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=tq_own, data=t_own, op0=nl.right_shift, operand0=LC)
+        nisa.scalar_tensor_tensor(dst=out_own, data=tq_own, op0=nl.multiply, operand0=float(J), op1=nl.add, operand1=t_own)
 
     # cpos(t, e) along e -> unified dst_row = min((m_base + cpos) * Mm, ZR - 1) + out_own * (Ms * sing)
     rse = nl.ndarray((PMAX, NC, EL), dtype=f32, buffer=nl.sbuf)
@@ -369,38 +421,39 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     nisa.tensor_scalar(dst=tts[:, :, EL, 0], data=m_base, op0=nl.minimum, operand0=float(ZR - K), engine=vec)
     nisa.tensor_copy(dst=tts[:, :, EL, 1], src=nloc[:, p, :], engine=vec)
     TR = NC * (EL + 1) * 2
-    nisa.dma_copy(dst=tt.ap(pattern=[[TR, PMAX], [1, TR]], offset=p * TH * (EL + 1) * 2),
-                  src=tts.reshape((PMAX, TR)), dge_mode=hw, engine=actq)
+    sdma(tt.ap(pattern=[[TR, PMAX], [1, TR]], offset=p * TH * (EL + 1) * 2), tts.reshape((PMAX, TR)), actq)
 
-    # Program p's chunk-tail junk rows (jrc [PMAX, PMAX] and tt tail rows TT + p*128 + q = (0, jr[p][q]))
+    # Program p's junk rows (jrc [PMAX, PMAX] and tt tail rows TT + p*128 + q = (0, jr[p][q]))
     jrc = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
-    jri = nl.ndarray((PMAX, 3, PMAX), dtype=i32, buffer=nl.sbuf)
-    nisa.iota(dst=jri[:, 0, :], pattern=[[1, PMAX]], offset=p * PMAX)
-    nisa.tensor_scalar(dst=jri[:, 1, :], data=jri[:, 0, :], op0=nl.bitwise_and, operand0=J - 1)
-    nisa.tensor_scalar(dst=jri[:, 2, :], data=jri[:, 0, :], op0=nl.right_shift, operand0=LJ)
-    nisa.scalar_tensor_tensor(dst=jrc, data=jri[:, 2, :], op0=nl.multiply, operand0=float(C + J), op1=nl.add,
-                              operand1=jri[:, 1, :])
-    nisa.tensor_scalar(dst=jrc, data=jrc, op0=nl.add, operand0=float(C), engine=vec)
-    # Write this program's 128 compute-pad tail rows of tt: (0, jr[p][q])
     tlt = nl.ndarray((PMAX, 2), dtype=i32, buffer=nl.sbuf)
     nisa.memset(dst=tlt[:, 0:1], value=0)
-    # jr[p][q] on partition q: copy column q -> partition q via iota+shift/and (1 column!)
-    jrp = nl.ndarray((PMAX, 3), dtype=i32, buffer=nl.sbuf)
-    nisa.iota(dst=jrp[:, 0:1], pattern=[[0, 1]], offset=p * PMAX, channel_multiplier=1)
-    nisa.tensor_scalar(dst=jrp[:, 1:2], data=jrp[:, 0:1], op0=nl.bitwise_and, operand0=J - 1)
-    nisa.tensor_scalar(dst=jrp[:, 2:3], data=jrp[:, 0:1], op0=nl.right_shift, operand0=LJ)
-    jrf = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
-    nisa.scalar_tensor_tensor(dst=jrf, data=jrp[:, 2:3], op0=nl.multiply, operand0=float(C + J), op1=nl.add,
-                              operand1=jrp[:, 1:2])
-    nisa.tensor_scalar(dst=tlt[:, 1:2], data=jrf, op0=nl.add, operand0=float(C), engine=vec)
-    nisa.dma_copy(dst=tt[TT + p * PMAX:TT + (p + 1) * PMAX, 0:2], src=tlt, dge_mode=hw, engine=sync)
+    if flat_out:
+        nisa.iota(dst=jrc, pattern=[[1, PMAX]], offset=T + p * PMAX)
+        nisa.iota(dst=tlt[:, 1:2], pattern=[[0, 1]], offset=T + p * PMAX, channel_multiplier=1)
+    else:
+        jri = nl.ndarray((PMAX, 3, PMAX), dtype=i32, buffer=nl.sbuf)
+        nisa.iota(dst=jri[:, 0, :], pattern=[[1, PMAX]], offset=p * PMAX)
+        nisa.tensor_scalar(dst=jri[:, 1, :], data=jri[:, 0, :], op0=nl.bitwise_and, operand0=J - 1)
+        nisa.tensor_scalar(dst=jri[:, 2, :], data=jri[:, 0, :], op0=nl.right_shift, operand0=LJ)
+        nisa.scalar_tensor_tensor(dst=jrc, data=jri[:, 2, :], op0=nl.multiply, operand0=float(C + J), op1=nl.add,
+                                  operand1=jri[:, 1, :])
+        nisa.tensor_scalar(dst=jrc, data=jrc, op0=nl.add, operand0=float(C), engine=vec)
+        jrp = nl.ndarray((PMAX, 3), dtype=i32, buffer=nl.sbuf)
+        nisa.iota(dst=jrp[:, 0:1], pattern=[[0, 1]], offset=p * PMAX, channel_multiplier=1)
+        nisa.tensor_scalar(dst=jrp[:, 1:2], data=jrp[:, 0:1], op0=nl.bitwise_and, operand0=J - 1)
+        nisa.tensor_scalar(dst=jrp[:, 2:3], data=jrp[:, 0:1], op0=nl.right_shift, operand0=LJ)
+        jrf = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.scalar_tensor_tensor(dst=jrf, data=jrp[:, 2:3], op0=nl.multiply, operand0=float(C + J), op1=nl.add,
+                                  operand1=jrp[:, 1:2])
+        nisa.tensor_scalar(dst=tlt[:, 1:2], data=jrf, op0=nl.add, operand0=float(C), engine=vec)
+    sdma(tt[TT + p * PMAX:TT + (p + 1) * PMAX, 0:2], tlt, sync)
     # Phase-2 pad row TT + 256 = (ZR, 0): written identically by both programs (plan 79 sink_both)
     tz = nl.ndarray((1, 2), dtype=i32, buffer=nl.sbuf)
     nisa.memset(dst=tz[:, 0:1], value=ZR)
     nisa.memset(dst=tz[:, 1:2], value=0)
-    nisa.dma_copy(dst=tt[TT + nprog * PMAX:TT + nprog * PMAX + 1, 0:2], src=tz, dge_mode=hw, engine=sync)
+    sdma(tt[TT + nprog * PMAX:TT + nprog * PMAX + 1, 0:2], tz, sync)
 
-    # ---------------------------------------------------------------- Phase B: ONLY NL = EL + 1 + NG = 37 lists!
+    # ---------------------------------------------------------------- Phase B: ONLY NL = EL + 1 + NG lists!
     ML = nl.ndarray((PMAX, NC, MLW), dtype=bf16, buffer=nl.sbuf)
     nisa.memset(dst=ML, value=0.0)
     mlp = [[NC * MLW, PMAX], [MLW, NC], [16, 8], [1, NGS]]
@@ -425,44 +478,42 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
         nisa.nc_matmul(dst=pcn[:, 0:PMAX], stationary=ones_b, moving=ML[:, c, 0:PMAX], accumulate=c > 0)
     hci = nl.ndarray((PMAX, PMAX), dtype=i32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=hci, src=pcn[:, 0:PMAX], engine=vec)
-    nisa.dma_copy(dst=LH.ap(pattern=[[PMAX, 1], [1, PMAX]], offset=CNT_OFF + p * PMAX),
-                  src=hci[0:1, :], dge_mode=hw, engine=sync)
+    sdma(LH.ap(pattern=[[PMAX, 1], [1, PMAX]], offset=CNT_OFF + p * PMAX), hci[0:1, :], sync)
 
     # Zero pads around this program's NL half-lists
     zp = nl.ndarray((NL, FP), dtype=i32, buffer=nl.sbuf)
     nisa.memset(dst=zp, value=0)
     for i, off in enumerate((0, FP + TH)):
-        nisa.dma_copy(dst=LH.ap(pattern=[[nprog * LHW, NL], [1, FP]], offset=p * LHW + off),
-                      src=zp, dge_mode=hw, engine=qs[i])
+        sdma(LH.ap(pattern=[[nprog * LHW, NL], [1, FP]], offset=p * LHW + off), zp, qs[i])
 
-    # Shifted PE transposes + nonzero_with_count for ONLY NGRP groups of 8 lists!
-    # Allocate srb / dsb here (after Phase A dies) and single-buffer at TH > 4096 (T = 16384 for 1x8P EP32) so
-    # Phase B peak SBUF stays ~84 KiB << 192 KiB while T <= 8192 stays 100% double-buffered.
-    NB_COMP = 1 if TH > 4096 else 2
-    srb = [nl.ndarray((PMAX, TH), dtype=f32, buffer=nl.sbuf) for _ in range(NB_COMP)]
-    dsb = [nl.ndarray((PMAX, TH + 1), dtype=i32, buffer=nl.sbuf) for _ in range(NB_COMP)]
+    # Phase B SBUF compaction buffers (allocated strictly AFTER Phase A tensors are dead -> fits EP32 T=16384!)
+    NB_SRB = 1 if TH > 4096 else 2
+    NB_DSB = 1 if TH > 8192 else 2
+    srb = [nl.ndarray((PMAX, TH), dtype=f32, buffer=nl.sbuf) for _ in range(NB_SRB)]
+    dsb = [nl.ndarray((PMAX, TH + 1), dtype=i32, buffer=nl.sbuf) for _ in range(NB_DSB)]
+
+    # Shifted PE transposes + nonzero_with_count for NGRP groups of 8 lists
     TPB = min(X_BANK // PMAX, NC)
     for g in range(NGRP):
-        sg_b = srb[g % NB_COMP]
+        sg_b = srb[g % NB_SRB]
         for b0 in range(0, NC, TPB):
             ptr = nl.ndarray((PMAX, TPB, PMAX), dtype=bf16, buffer=nl.psum)
             for j in range(TPB):
                 nisa.nc_transpose(dst=ptr[:, j, :], data=ML[:, b0 + j, g:g + PMAX], engine=pe)
             nisa.tensor_copy(dst=sg_b[:, b0 * PMAX:(b0 + TPB) * PMAX].reshape_dim(1, (TPB, PMAX)),
                              src=ptr, engine=act)
-        dg = dsb[g % NB_COMP]
+        dg = dsb[g % NB_DSB]
         nisa.nonzero_with_count(dst=dg, src=sg_b, index_offset=p * TH, padding_val=0)
         for k in range(8):
             l = 8 * g + k
             if l < NL:
-                nisa.dma_copy(dst=LH.ap(pattern=[[TH, 1], [1, TH]], offset=(l * nprog + p) * LHW + FP),
-                              src=dg[16 * k:16 * k + 1, 0:TH], dge_mode=hw, engine=qs[(k + 1) % 2])
+                sdma(LH.ap(pattern=[[TH, 1], [1, TH]], offset=(l * nprog + p) * LHW + FP),
+                     dg[16 * k:16 * k + 1, 0:TH], qs[(k + 1) % 2])
     nisa.core_barrier(data=LH, cores=(0, 1))
 
-    # ---------------------------------------------------------------- Phase C: 2-bucket unified schedule (M2 + S1) + tables
+    # ---------------------------------------------------------------- Phase C: unified schedule (M2+S1 or M4+M2+S1)
     cn = nl.ndarray((PMAX, nprog, PMAX), dtype=i32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=cn, src=LH.ap(pattern=[[0, PMAX], [PMAX, nprog], [1, PMAX]], offset=CNT_OFF),
-                  dge_mode=hw, engine=sync)
+    sdma(cn, LH.ap(pattern=[[0, PMAX], [PMAX, nprog], [1, PMAX]], offset=CNT_OFF), sync)
     cnf = nl.ndarray((PMAX, nprog, PMAX), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=cnf, src=cn, engine=vec)
     ntot = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
@@ -477,23 +528,59 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     nisa.tensor_copy(dst=n0_e.ap(pattern=[[EL, PMAX], [8, NGS], [1, 8]], offset=0),
                      src=cnf.ap(pattern=[[nprog * PMAX, PMAX]] + ep, offset=0), engine=vec)
 
-    # b_e = ceil(n_e / 128) = (n_e + 127) >> 7; V2.3 pure 2-bucket (M2 + S1, zero HotRes):
-    #   All b_half = b_e >> 1 pairs of every expert go to M2 (round-robin across cores);
-    #   if sum(b_half) is odd, split 1 pair from the last expert with b_half >= 1 into 2 S1 blocks.
+    # b_e = ceil(n_e / 128) = (n_e + 127) >> 7
     b_i = nl.ndarray((PMAX, EL), dtype=i32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=b_i, data=n_e, op0=nl.add, operand0=float(PMAX - 1), engine=vec)
     nisa.tensor_scalar(dst=b_i, data=b_i, op0=nl.right_shift, operand0=7)
+    ones_e = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+    nisa.memset(dst=ones_e, value=1.0)
+
+    if m4:
+        # 3-bucket M4 (4-block weight reuse, sum(m4_cnt) % 4 == 0 -> n_m4_c EVEN, zero m4_tail1!) + M2 + S1
+        b_q_i = nl.ndarray((PMAX, EL), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=b_q_i, data=b_i, op0=nl.right_shift, operand0=2)
+        b_q = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=b_q, src=b_q_i, engine=vec)
+        pref_m4_raw = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor_scan(dst=pref_m4_raw, data0=ones_e, data1=b_q, initial=0.0, op0=nl.multiply, op1=nl.add)
+        n_m4_raw = pref_m4_raw[:, EL - 1:EL]
+        n_m4_raw_i = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=n_m4_raw_i, src=n_m4_raw, engine=vec)
+        m4_rem_i = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=m4_rem_i, data=n_m4_raw_i, op0=nl.bitwise_and, operand0=3)
+        m4_rem = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=m4_rem, src=m4_rem_i, engine=vec)
+        n_m4 = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=n_m4, data1=n_m4_raw, data2=m4_rem, op=nl.subtract, engine=vec)
+        prev_m4_raw = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=prev_m4_raw, data1=pref_m4_raw, data2=b_q, op=nl.subtract, engine=vec)
+        m4_end = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        m4_start = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=m4_end, data=pref_m4_raw, op0=nl.minimum, operand0=n_m4, engine=vec)
+        nisa.tensor_scalar(dst=m4_start, data=prev_m4_raw, op0=nl.minimum, operand0=n_m4, engine=vec)
+        m4_cnt = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=m4_cnt, data1=m4_end, data2=m4_start, op=nl.subtract, engine=vec)
+        m2_b0 = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=m2_b0, data=m4_cnt, op0=nl.multiply, operand0=4.0, engine=vec)
+        b_f = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=b_f, src=b_i, engine=vec)
+        b_rem_f = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=b_rem_f, data1=b_f, data2=m2_b0, op=nl.subtract, engine=vec)
+        b_rem_i = nl.ndarray((PMAX, EL), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=b_rem_i, src=b_rem_f, engine=vec)
+        b_src_i = b_rem_i
+    else:
+        b_src_i = b_i
+
     b_odd_i = nl.ndarray((PMAX, EL), dtype=i32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=b_odd_i, data=b_i, op0=nl.bitwise_and, operand0=1)
+    nisa.tensor_scalar(dst=b_odd_i, data=b_src_i, op0=nl.bitwise_and, operand0=1)
     b_odd = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=b_odd, src=b_odd_i, engine=vec)
     b_half_i = nl.ndarray((PMAX, EL), dtype=i32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=b_half_i, data=b_i, op0=nl.right_shift, operand0=1)
+    nisa.tensor_scalar(dst=b_half_i, data=b_src_i, op0=nl.right_shift, operand0=1)
     b_half = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=b_half, src=b_half_i, engine=vec)
 
-    ones_e = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
-    nisa.memset(dst=ones_e, value=1.0)
     has_m2 = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=has_m2, data=b_half, op0=nl.greater_equal, operand0=1.0, engine=vec)
 
@@ -521,7 +608,7 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     nisa.tensor_tensor(dst=m2_start, data1=m2_end, data2=m2_cnt, op=nl.subtract, engine=vec)
     n_m2 = m2_end[:, EL - 1:EL]  # guaranteed even!
 
-    # S1: s1_cnt[e] = b_odd[e] + 2 * is_split[e]; s1_b0[e] = 2 * m2_cnt[e]
+    # S1: s1_cnt[e] = b_odd[e] + 2 * is_split[e]; s1_b0[e] = 4 * m4_cnt[e] + 2 * m2_cnt[e]
     s1_cnt = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=s1_cnt, data=is_split, op0=nl.multiply, operand0=2.0, op1=nl.add, operand1=b_odd)
     s1_end = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
@@ -530,16 +617,22 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
     nisa.tensor_tensor(dst=s1_start, data1=s1_end, data2=s1_cnt, op=nl.subtract, engine=vec)
     n_s1 = s1_end[:, EL - 1:EL]
     s1_b0 = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=s1_b0, data=m2_cnt, op0=nl.multiply, operand0=2.0, engine=vec)
+    if m4:
+        nisa.scalar_tensor_tensor(dst=s1_b0, data=m2_cnt, op0=nl.multiply, operand0=2.0, op1=nl.add, operand1=m2_b0)
+    else:
+        nisa.tensor_scalar(dst=s1_b0, data=m2_cnt, op0=nl.multiply, operand0=2.0, engine=vec)
 
-    # Per-expert lookup pack SV [P, 5, EL]: n_e, n0_e, m2_start, s1_start, s1_b0
-    NSV = 5
+    # Per-expert lookup pack SV [P, NSV, EL]: n_e, n0_e, m2_start, s1_start, s1_b0 [, m4_start, m2_b0]
+    NSV = 7 if m4 else 5
     SV = nl.ndarray((PMAX, NSV, EL), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=SV[:, 0, :], src=n_e, engine=vec)
     nisa.tensor_copy(dst=SV[:, 1, :], src=n0_e, engine=vec)
     nisa.tensor_copy(dst=SV[:, 2, :], src=m2_start, engine=vec)
     nisa.tensor_copy(dst=SV[:, 3, :], src=s1_start, engine=vec)
     nisa.tensor_copy(dst=SV[:, 4, :], src=s1_b0, engine=vec)
+    if m4:
+        nisa.tensor_copy(dst=SV[:, 5, :], src=m4_start, engine=vec)
+        nisa.tensor_copy(dst=SV[:, 6, :], src=m2_b0, engine=vec)
 
     iota_ef = nl.ndarray((PMAX, EL), dtype=f32, buffer=nl.sbuf)
     nisa.iota(dst=iota_ef, pattern=[[1, EL]], offset=0)
@@ -603,9 +696,12 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
         nisa.tensor_copy(dst=tf, src=ti[:, 0:w_], engine=vec)
 
     def out_rows_fn(w_):
-        q = nl.ndarray((PMAX, PMAX), dtype=i32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=q[:, 0:w_], data=ti[:, 0:w_], op0=nl.right_shift, operand0=LC)
-        nisa.scalar_tensor_tensor(dst=cf, data=q[:, 0:w_], op0=nl.multiply, operand0=float(J), op1=nl.add, operand1=tf)
+        if flat_out:
+            nisa.tensor_copy(dst=cf, src=tf, engine=vec)
+        else:
+            q = nl.ndarray((PMAX, PMAX), dtype=i32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=q[:, 0:w_], data=ti[:, 0:w_], op0=nl.right_shift, operand0=LC)
+            nisa.scalar_tensor_tensor(dst=cf, data=q[:, 0:w_], op0=nl.multiply, operand0=float(J), op1=nl.add, operand1=tf)
 
     def choose(dst, val, pad, v):
         nisa.tensor_tensor(dst=dst, data1=val, data2=pad, op=nl.subtract, engine=vec)
@@ -637,9 +733,55 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
         choose(cg, cf, ttp, vv)
         nisa.tensor_copy(dst=dst_ix[:, :, 1], src=cg, engine=vec)
 
+    def build_blk_pair(e_col, valid_col, pos0_col, dst_ix0, dst_ix1):
+        """Fused 2-block gather (width = 256): ONE gather2 SWDGE pair instead of TWO (bit-exact!)."""
+        gather2(e_col, pos0_col, gv[:, 1:2], 2 * PMAX)
+        for jh, (dst_ix, off_p) in enumerate(((dst_ix0, 0), (dst_ix1, PMAX))):
+            rho_to_t(sel[:, off_p:off_p + PMAX], PMAX)
+            if jh == 0:
+                nisa.tensor_tensor(dst=sc[:, 5:6], data1=gv[:, 0:1], data2=pos0_col, op=nl.subtract, engine=vec)
+            else:
+                nisa.tensor_scalar(dst=sc[:, 5:6], data=sc[:, 5:6], op0=nl.subtract, operand0=float(PMAX), engine=vec)
+            nisa.tensor_scalar(dst=sc[:, 6:7], data=sc[:, 5:6], op0=nl.maximum, operand0=0.0,
+                               op1=nl.minimum, operand1=float(PMAX), engine=vec)
+            nisa.tensor_tensor(dst=sc[:, 6:7], data1=sc[:, 6:7], data2=valid_col, op=nl.multiply, engine=vec)
+            nisa.tensor_scalar(dst=vv, data=jrow[:, 0:PMAX], op0=nl.less, operand0=sc[:, 6:7], engine=vec)
+            nisa.tensor_tensor(dst=dst_ix[:, :, 0], data1=tf, data2=vv, op=nl.multiply, engine=vec)
+            nisa.tensor_scalar(dst=cf, data=tf, op0=nl.multiply, operand0=float(EL + 1),
+                               op1=nl.add, operand1=e_col, engine=vec)
+            choose(cg, cf, ttp, vv)
+            nisa.tensor_copy(dst=dst_ix[:, :, 1], src=cg, engine=vec)
+
     ix0 = nl.ndarray((PMAX, PMAX, 2), dtype=i32, buffer=nl.sbuf)
     ix1 = nl.ndarray((PMAX, PMAX, 2), dtype=i32, buffer=nl.sbuf)
     hv = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+
+    # 0. M4 table when m4=True (4 blocks per unit -> hot_meta [nprog*MAX_M4, 1], blk[B_M4..])
+    if m4:
+        for u0 in range(0, MAX_M4, PMAX):
+            nr = min(PMAX, MAX_M4 - u0)
+            nisa.iota(dst=sc[:, 0:1], pattern=[[0, 1]], offset=2 * u0 + p, channel_multiplier=2)
+            lookup_sv(m4_end, sc[:, 0:1], n_m4)
+            nisa.tensor_tensor(dst=hv, data1=sc[:, 1:2], data2=sc[:, 2:3], op=nl.multiply, engine=vec)
+            sdma(hot_meta[p * MAX_M4 + u0:p * MAX_M4 + u0 + nr, 0:1], hv[0:nr, :], sync)
+            nisa.tensor_tensor(dst=sc[:, 3:4], data1=sc[:, 0:1], data2=gv[:, 5:6], op=nl.subtract, engine=vec)
+            nisa.tensor_scalar(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.multiply, operand0=float(4 * PMAX), engine=vec)
+            for bp in (0, 2):
+                if bp > 0:
+                    nisa.tensor_scalar(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.add, operand0=float(2 * PMAX),
+                                       engine=vec)
+                build_blk_pair(sc[:, 1:2], sc[:, 2:3], sc[:, 3:4], ix0, ix1)
+                sdma(blk.ap(pattern=[[4 * PMAX * 2, nr], [2, PMAX], [1, 2]],
+                            offset=(p * MAX_BLK + B_M4 + 4 * u0 + bp + 0) * PMAX * 2),
+                     ix0[0:nr, :, :], sync)
+                sdma(blk.ap(pattern=[[4 * PMAX * 2, nr], [2, PMAX], [1, 2]],
+                            offset=(p * MAX_BLK + B_M4 + 4 * u0 + bp + 1) * PMAX * 2),
+                     ix1[0:nr, :, :], actq)
+    elif p == 0:
+        # HotRes stub (V2.3 pure 2-bucket M2 + S1: hot_meta is a [1, 3] zero stub for signature compatibility)
+        hm_out = nl.ndarray((1, 3), dtype=i32, buffer=nl.sbuf)
+        nisa.memset(dst=hm_out, value=0)
+        sdma(hot_meta[0:1, 0:3], hm_out, sync)
 
     # 1. M2 table (tiled in PMAX chunks up to MAX_M2; 2 blocks per unit -> even/odd rows of blk[B_M2..])
     for u0 in range(0, MAX_M2, PMAX):
@@ -647,38 +789,39 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
         nisa.iota(dst=sc[:, 0:1], pattern=[[0, 1]], offset=2 * u0 + p, channel_multiplier=2)  # k = 2*(u0+r) + p
         lookup_sv(m2_end, sc[:, 0:1], n_m2)
         nisa.tensor_tensor(dst=hv, data1=sc[:, 1:2], data2=sc[:, 2:3], op=nl.multiply, engine=vec)
-        nisa.dma_copy(dst=m2_e[p * MAX_M2 + u0:p * MAX_M2 + u0 + nr, 0:1], src=hv[0:nr, :], dge_mode=hw, engine=sync)
-        # pair j = k - m2_start[e] -> blocks 2*j (pos0 = 256*j) and 2*j + 1 (pos1 = pos0 + 128)
+        sdma(m2_e[p * MAX_M2 + u0:p * MAX_M2 + u0 + nr, 0:1], hv[0:nr, :], sync)
+        # pair j = k - m2_start[e] -> blocks m2_b0 + 2*j and m2_b0 + 2*j + 1
         nisa.tensor_tensor(dst=sc[:, 3:4], data1=sc[:, 0:1], data2=gv[:, 2:3], op=nl.subtract, engine=vec)
-        nisa.tensor_scalar(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.multiply, operand0=float(2 * PMAX), engine=vec)
-        build_blk_tile(sc[:, 1:2], sc[:, 2:3], sc[:, 3:4], ix0)
-        nisa.tensor_scalar(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.add, operand0=float(PMAX), engine=vec)
-        build_blk_tile(sc[:, 1:2], sc[:, 2:3], sc[:, 3:4], ix1)
-        nisa.dma_copy(dst=blk.ap(pattern=[[2 * PMAX * 2, nr], [2, PMAX], [1, 2]],
-                                 offset=(p * MAX_BLK + B_M2 + 2 * u0 + 0) * PMAX * 2),
-                      src=ix0[0:nr, :, :], dge_mode=hw, engine=sync)
-        nisa.dma_copy(dst=blk.ap(pattern=[[2 * PMAX * 2, nr], [2, PMAX], [1, 2]],
-                                 offset=(p * MAX_BLK + B_M2 + 2 * u0 + 1) * PMAX * 2),
-                      src=ix1[0:nr, :, :], dge_mode=hw, engine=actq)
+        if m4:
+            nisa.scalar_tensor_tensor(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.multiply, operand0=2.0,
+                                      op1=nl.add, operand1=gv[:, 6:7])
+            nisa.tensor_scalar(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.multiply, operand0=float(PMAX), engine=vec)
+        else:
+            nisa.tensor_scalar(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.multiply, operand0=float(2 * PMAX), engine=vec)
+        if v24:
+            build_blk_pair(sc[:, 1:2], sc[:, 2:3], sc[:, 3:4], ix0, ix1)
+        else:
+            build_blk_tile(sc[:, 1:2], sc[:, 2:3], sc[:, 3:4], ix0)
+            nisa.tensor_scalar(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.add, operand0=float(PMAX), engine=vec)
+            build_blk_tile(sc[:, 1:2], sc[:, 2:3], sc[:, 3:4], ix1)
+        sdma(blk.ap(pattern=[[2 * PMAX * 2, nr], [2, PMAX], [1, 2]],
+                    offset=(p * MAX_BLK + B_M2 + 2 * u0 + 0) * PMAX * 2),
+             ix0[0:nr, :, :], sync)
+        sdma(blk.ap(pattern=[[2 * PMAX * 2, nr], [2, PMAX], [1, 2]],
+                    offset=(p * MAX_BLK + B_M2 + 2 * u0 + 1) * PMAX * 2),
+             ix1[0:nr, :, :], actq)
 
     # 2. S1 table (1 tile of MAX_S1 <= 128 rows; 1 block per unit -> blk[B_S1..])
     nisa.iota(dst=sc[:, 0:1], pattern=[[0, 1]], offset=p, channel_multiplier=2)
     lookup_sv(s1_end, sc[:, 0:1], n_s1)
     nisa.tensor_tensor(dst=hv, data1=sc[:, 1:2], data2=sc[:, 2:3], op=nl.multiply, engine=vec)
-    nisa.dma_copy(dst=s1_e[p * MAX_S1:(p + 1) * MAX_S1, 0:1], src=hv[0:MAX_S1, :], dge_mode=hw, engine=sync)
+    sdma(s1_e[p * MAX_S1:(p + 1) * MAX_S1, 0:1], hv[0:MAX_S1, :], sync)
     # bi = s1_b0[e] + (k - s1_start[e]); pos0 = 128 * bi
     nisa.tensor_tensor(dst=sc[:, 3:4], data1=sc[:, 0:1], data2=gv[:, 3:4], op=nl.subtract, engine=vec)
     nisa.tensor_tensor(dst=sc[:, 3:4], data1=sc[:, 3:4], data2=gv[:, 4:5], op=nl.add, engine=vec)
     nisa.tensor_scalar(dst=sc[:, 3:4], data=sc[:, 3:4], op0=nl.multiply, operand0=float(PMAX), engine=vec)
     build_blk_tile(sc[:, 1:2], sc[:, 2:3], sc[:, 3:4], ix0)
-    nisa.dma_copy(dst=blk[p * MAX_BLK + B_S1:p * MAX_BLK + B_S1 + MAX_S1, :, :],
-                  src=ix0[0:MAX_S1, :, :], dge_mode=hw, engine=actq)
-
-    # 3. HotRes stub (V2.3 pure 2-bucket M2 + S1: hot_meta is a [1, 3] zero stub for signature compatibility)
-    if p == 0:
-        hm_out = nl.ndarray((1, 3), dtype=i32, buffer=nl.sbuf)
-        nisa.memset(dst=hm_out, value=0)
-        nisa.dma_copy(dst=hot_meta[0:1, 0:3], src=hm_out, dge_mode=hw, engine=sync)
+    sdma(blk[p * MAX_BLK + B_S1:p * MAX_BLK + B_S1 + MAX_S1, :, :], ix0[0:MAX_S1, :, :], actq)
 
     # 4. Zero tiles zt [nprog * NZR, 128]
     def colv(off):
@@ -686,20 +829,26 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
                 cnf.ap(pattern=[[nprog * PMAX, PMAX], [1, 1]], offset=off))
 
     zo = nl.ndarray((PMAX, PMAX), dtype=i32, buffer=nl.sbuf)
-    nzc, n0z = colv(16 * (LZ % 8) + LZ // 8)
-    lzf = sc[:, 8:9]
-    nisa.memset(dst=lzf, value=float(LZ))
-    for r0 in range(0, NZR, PMAX):
-        nr = min(PMAX, NZR - r0)
-        nisa.iota(dst=sc[:, 6:7], pattern=[[0, 1]], offset=(2 * r0 + p) * PMAX, channel_multiplier=2 * PMAX)
-        gather2(lzf, sc[:, 6:7], n0z, PMAX)
-        rho_to_t(sel[:, 0:PMAX], PMAX)
-        nisa.tensor_tensor(dst=sc[:, 7:8], data1=nzc, data2=sc[:, 6:7], op=nl.subtract, engine=vec)
-        nisa.tensor_scalar(dst=vv, data=jrow[:, 0:PMAX], op0=nl.less, operand0=sc[:, 7:8], engine=vec)
-        out_rows_fn(PMAX)
-        choose(cg, cf, jrc, vv)
-        nisa.tensor_copy(dst=zo, src=cg, engine=vec)
-        nisa.dma_copy(dst=zt[p * NZR + r0:p * NZR + r0 + nr, :], src=zo[0:nr, :], dge_mode=hw, engine=actq)
+    if skip_zt:
+        nisa.tensor_copy(dst=zo, src=jrc, engine=vec)
+        for r0 in range(0, NZR, PMAX):
+            nr = min(PMAX, NZR - r0)
+            sdma(zt[p * NZR + r0:p * NZR + r0 + nr, :], zo[0:nr, :], actq)
+    else:
+        nzc, n0z = colv(16 * (LZ % 8) + LZ // 8)
+        lzf = sc[:, 8:9]
+        nisa.memset(dst=lzf, value=float(LZ))
+        for r0 in range(0, NZR, PMAX):
+            nr = min(PMAX, NZR - r0)
+            nisa.iota(dst=sc[:, 6:7], pattern=[[0, 1]], offset=(2 * r0 + p) * PMAX, channel_multiplier=2 * PMAX)
+            gather2(lzf, sc[:, 6:7], n0z, PMAX)
+            rho_to_t(sel[:, 0:PMAX], PMAX)
+            nisa.tensor_tensor(dst=sc[:, 7:8], data1=nzc, data2=sc[:, 6:7], op=nl.subtract, engine=vec)
+            nisa.tensor_scalar(dst=vv, data=jrow[:, 0:PMAX], op0=nl.less, operand0=sc[:, 7:8], engine=vec)
+            out_rows_fn(PMAX)
+            choose(cg, cf, jrc, vv)
+            nisa.tensor_copy(dst=zo, src=cg, engine=vec)
+            sdma(zt[p * NZR + r0:p * NZR + r0 + nr, :], zo[0:nr, :], actq)
 
     # 5. Phase-2 tiles mt [nprog * NG * NMTG, 128, 2]
     mo = nl.ndarray((PMAX, PMAX, 2), dtype=i32, buffer=nl.sbuf)
@@ -739,13 +888,13 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
         choose(cg, cf, ttz, vv)
         nisa.tensor_copy(dst=mo[:, :, 1], src=cg, engine=vec)
         r1 = p * NG * NMTG + r0
-        nisa.dma_copy(dst=mt[r1:r1 + nr, :, :], src=mo[0:nr, :, :], dge_mode=hw, engine=sync)
+        sdma(mt[r1:r1 + nr, :, :], mo[0:nr, :, :], sync)
 
     # 6. Shared count row cnt [1, 14 + K] (written by program 0, followed by hand-off core_barriers)
     if p == 0:
         cr = nl.ndarray((1, CNT_FIXED + K), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=cr, value=0.0)
-        # Compute per-core counts N_m2 = n_m2 >> 1, N_s1 = (n_s1 + 1) >> 1, N_hot = 0
+        # Compute per-core counts N_m2 = n_m2 >> 1, N_s1 = (n_s1 + 1) >> 1, N_m4 = n_m4 >> 1 (0 if not m4)
         ns = nl.ndarray((1, 3), dtype=i32, buffer=nl.sbuf)
         n_m2_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
         n_s1_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
@@ -753,7 +902,12 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
         nisa.tensor_scalar(dst=ns[:, 0:1], data=n_m2_i, op0=nl.right_shift, operand0=1)
         nisa.tensor_scalar(dst=n_s1_i, data=n_s1[0:1, :], op0=nl.add, operand0=1.0, engine=vec)
         nisa.tensor_scalar(dst=ns[:, 1:2], data=n_s1_i, op0=nl.right_shift, operand0=1)
-        nisa.memset(dst=ns[:, 2:3], value=0)
+        if m4:
+            n_m4_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=n_m4_i, src=n_m4[0:1, :], engine=vec)
+            nisa.tensor_scalar(dst=ns[:, 2:3], data=n_m4_i, op0=nl.right_shift, operand0=1)
+        else:
+            nisa.memset(dst=ns[:, 2:3], value=0)
 
         nf = nl.ndarray((1, 3), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=nf, src=ns, engine=vec)
@@ -777,13 +931,15 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
             nisa.tensor_copy(dst=cr[:, 4 * bi + 2:4 * bi + 3], src=t2_f[:, bi:bi + 1], engine=vec)
             nisa.tensor_copy(dst=cr[:, 4 * bi + 3:4 * bi + 4], src=t1_f[:, bi:bi + 1], engine=vec)
         # Zero tiles ceil(n_zero / 256) and Phase-2 tiles ceil(n_class / 256)
+        cz = 16 * (LZ % 8) + LZ // 8
         ci = nl.ndarray((1, 1 + NG), dtype=i32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=ci[:, 0:1], data=ntot[0:1, cz:cz + 1], op0=nl.add, operand0=float(2 * PMAX - 1),
                            engine=vec)
         nisa.tensor_scalar(dst=ci[:, 1:1 + NG], data=clc[0:1, 0, :], op0=nl.add,
                            operand0=float(2 * PMAX - 1), engine=vec)
         nisa.tensor_scalar(dst=ci, data=ci, op0=nl.right_shift, operand0=8)
-        nisa.tensor_copy(dst=cr[:, 12:13], src=ci[:, 0:1], engine=vec)
+        if not skip_zt:
+            nisa.tensor_copy(dst=cr[:, 12:13], src=ci[:, 0:1], engine=vec)
         nisa.tensor_copy(dst=cr[:, 13:14], src=mrv[0:1, :], engine=vec)
         nisa.tensor_copy(dst=cr[:, CNT_FIXED:CNT_FIXED + NG], src=ci[:, 1:1 + NG], engine=vec)
         if delay:
@@ -796,9 +952,9 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
             nisa.tensor_tensor(dst=cr, data1=cr, data2=zf, op=nl.add, engine=vec)
         cri = nl.ndarray((1, CNT_FIXED + K), dtype=i32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=cri, src=cr, engine=vec)
-        nisa.dma_copy(dst=cnt[0:1, 0:CNT_FIXED + K], src=cri, dge_mode=hw, engine=sync)
+        sdma(cnt[0:1, 0:CNT_FIXED + K], cri, sync)
 
-    # Plan 62 hand-off barriers: ensure Program 1 never reads stale cnt / tt / hot_meta in moe_prefill_v2
+    # Plan 62 hand-off barriers: ensure Program 1 never reads stale cnt / tt / hot_meta in moe_prefill_v2/v24
     if nprog > 1:
         nisa.core_barrier(data=cnt, cores=(0, 1))
         nisa.core_barrier(data=tt, cores=(0, 1))
@@ -817,9 +973,9 @@ def _src_tag() -> str:
 SRC_TAG = _src_tag()
 
 
-def _route_variant(name):
+def _route_variant(name, **kw):
     def kern(x, gate_t):
-        return _route_pack_v2(x, gate_t)
+        return _route_pack_v2(x, gate_t, **kw)
 
     kern.__name__ = kern.__qualname__ = f"moe_prep_v2_{name}_{SRC_TAG}"
     return kern
@@ -833,10 +989,32 @@ def _prep_variant(name, **kw):
     return kern
 
 
-ROUTE_VARIANTS = {"k1_v2": _route_variant("k1_v2")}
+ROUTE_VARIANTS = {
+    "k1_v2": _route_variant("k1_v2"),
+    "k1_v24": _route_variant("k1_v24", v24=True),
+    "k1_v24_p1408": _route_variant("k1_v24_p1408", v24=True, pw_override=1408),
+}
 PREP_SPECS = {
     "k2_v2": dict(packed=True),
     "k2_v2_d": dict(packed=True, delay=HANDOFF_DELAY_OPS),
     "k2_v2_rec": dict(packed=False),
+    "k2_v24": dict(packed=True, v24=True),
+    "k2_v24_flat": dict(packed=True, v24=True, flat_out=True),
+    "k2_v24_pre": dict(packed=True, v24=True, flat_out=True, skip_zt=True),
+    "k2_v24_pre_ct": dict(packed=True, v24=True, flat_out=False, skip_zt=True),
+    "k2_v24_pre_ct_d": dict(packed=True, v24=True, flat_out=False, skip_zt=True, delay=HANDOFF_DELAY_OPS),
+    "k2_v24_pre_d": dict(packed=True, v24=True, flat_out=True, skip_zt=True, delay=HANDOFF_DELAY_OPS),
+    "k2_v24_m4": dict(packed=True, v24=True, flat_out=True, skip_zt=False, m4=True),
+    "k2_v24_m4_pre": dict(packed=True, v24=True, flat_out=True, skip_zt=True, m4=True),
+    "k2_v24_m4_pre_ct": dict(packed=True, v24=True, flat_out=False, skip_zt=True, m4=True),
+    "k2_v24_m4_pre_ct_d": dict(packed=True, v24=True, flat_out=False, skip_zt=True, m4=True, delay=HANDOFF_DELAY_OPS),
+    "k2_v24_m4_pre_d": dict(packed=True, v24=True, flat_out=True, skip_zt=True, m4=True, delay=HANDOFF_DELAY_OPS),
+    "k2_v24_p1408": dict(packed=True, v24=True, flat_out=True, skip_zt=True, route_off=1282),
+    "k2_v24_m4_p1408": dict(packed=True, v24=True, flat_out=True, skip_zt=True, m4=True, route_off=1282),
+    "k2_v24_m4_p1408_d": dict(packed=True, v24=True, flat_out=True, skip_zt=True, m4=True, route_off=1282,
+                              delay=HANDOFF_DELAY_OPS),
+    "k2_v24_m4_p1408_ct": dict(packed=True, v24=True, flat_out=False, skip_zt=True, m4=True, route_off=1282),
+    "k2_v24_m4_p1408_ct_d": dict(packed=True, v24=True, flat_out=False, skip_zt=True, m4=True, route_off=1282,
+                                 delay=HANDOFF_DELAY_OPS),
 }
 PREP_VARIANTS = {n: _prep_variant(n, **kw) for n, kw in PREP_SPECS.items()}

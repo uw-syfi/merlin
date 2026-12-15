@@ -757,7 +757,7 @@ def test_v2_world_block_8ranks_threads(monkeypatch):
     wpc_of = {r * EL: ws[r][1] for r in range(WORLD)}
     router = M.IMPLS["moe_router"]["torch_topk_first"]
 
-    def stub_route_pack(x_own, w):
+    def stub_route_pack(x_own, w, variant="k1_v2"):
         tw, tid, _ = router(x_own, w["f_gate_t"].t())
         return V2.pack_x8_routes_ref(x_own, tw, tid)
 
@@ -766,11 +766,11 @@ def test_v2_world_block_8ranks_threads(monkeypatch):
         tabs = V2.prep_v2_tables_ref(pkt, live, es, EL, world=world, nmb_=V2.nmb(T, EL), packed=True)
         return tuple(tabs[n] for n in V2.TABLE_NAMES)
 
-    def stub_experts_v2(pkt, w, tabs, variant="v2_fp8_r1"):
+    def stub_experts_v2(pkt, w, tabs, variant="v2_fp8_r1", flat_out=False):
         tab_d = dict(zip(V2.TABLE_NAMES, tabs))
         buf = _emulate_v2_kernel(pkt, w["f_w_gu"], w["f_c_gu"], w["f_w_dn"], w["f_c_dn"],
                                  tab_d, H, I, x_mode="fp8", wlay="r1")
-        return buf[:T + 256]
+        return buf[:T] if flat_out else buf[:T + 256]
 
     monkeypatch.setattr(V2, "route_pack", stub_route_pack)
     monkeypatch.setattr(V2, "tables_v2", stub_tables_v2)
@@ -1087,3 +1087,475 @@ def test_v2_nki_lowering_and_oob(tmp_path, monkeypatch):
     wd_sh = np.zeros((16, EL), np.int32)
     _, mlir2 = TE._lower(KPV2.PREP_VARIANTS["k2_v2"], [pkt, live, e0, sdim, wd_sh], d_k2, monkeypatch)
     assert mlir2.count("oob_is_err=true") > 0 and mlir2.count("oob_is_err=false") == 0
+
+
+# ==================================================================================================== 9. Track B2 V2.4 & EP32
+@pytest.mark.parametrize("T,EL,world,case,dead_tail", [
+    (16384, 16, 32, "uniform", False),
+    (16384, 16, 32, "hot", False),
+    (16384, 16, 32, "skew", True),
+    (16384, 16, 32, "none", False),
+    (16384, 8, 32, "uniform", False),
+    (16384, 8, 32, "hot", True),
+    (8192, 32, 16, "hot", True),
+])
+def test_ep32_and_v24_tables_bitwise(T, EL, world, case, dead_tail):
+    """Bitwise equality of `v2_tables` vs `prep_v2_tables_ref` across EP32 (T=16384, EL=16 & EL=8) and EP16,
+    for V2.3 baseline, V2.4 `flat_out + skip_zt`, and V2.4 `m4 + flat_out + skip_zt` (with n_m4_c always EVEN!)."""
+    es = 2 * EL
+    x = _edge_rows(T, M.HIDDEN, seed=T + EL + 5)
+    tw, tid = E.self_test_routing(T, EL, es, case, seed=T + EL + 7)
+    live = (torch.arange(T) < (T * 3 // 4 + 13)).float() if dead_tail else torch.ones(T, dtype=torch.float32)
+    pkt = V2.pack_x8_routes_ref(x, tw, tid)
+    _, _, _, w_unp = V2.unpack_x8_routes_ref(pkt, M.HIDDEN)
+    aff = E.local_affinities(w_unp * live[:, None], tid, es, EL)
+    nmb_ = V2.nmb(T, EL)
+
+    assert V2.v2_layout(T, EL, world, nmb_, m4=True)["MAX_M2"] == EL // 2 + 4
+    wloads_2b, wloads_m4 = None, None
+    for flat_out, skip_zt, m4 in (
+        (False, False, False), (True, True, False), (True, True, True), (False, True, True),
+    ):
+        want, st = V2.v2_tables(aff, world=world, nmb_=nmb_, flat_out=flat_out, skip_zt=skip_zt, m4=m4)
+        got = V2.prep_v2_tables_ref(pkt, live, es, EL, world=world, nmb_=nmb_, packed=True,
+                                    flat_out=flat_out, skip_zt=skip_zt, m4=m4)
+        diff = P.tables_equal(got, want, names=V2.TABLE_NAMES)
+        assert all(v is None for v in diff.values()), (T, EL, world, case, flat_out, skip_zt, m4, diff)
+        if skip_zt:
+            assert int(want["cnt"][0, 12]) == 0
+        if m4:
+            # Guaranteed EVEN n_m4_c -> zero m4_tail1 (cnt[0, 11] == 0)!
+            assert int(want["cnt"][0, 11]) == 0 and st["n_m4_c"] % 2 == 0
+            assert st["n_m2_c"] <= EL // 2 + 3 < V2.v2_layout(T, EL, world, nmb_, m4=True)["MAX_M2"]
+            wloads_m4 = st["weight_loads_per_core"]
+        elif not flat_out:
+            wloads_2b = st["weight_loads_per_core"]
+    # Verify 1408-col padded packet with explicit route_off matches bit-for-bit (both flat_out=True and ct!)
+    pkt1408 = V2.pack_x8_routes_ref(x, tw, tid, pw_override=1408)
+    for flat_1408 in (True, False):
+        want1408, _ = V2.v2_tables(aff, world=world, nmb_=nmb_, flat_out=flat_1408, skip_zt=True, m4=True)
+        got1408 = V2.prep_v2_tables_ref(pkt1408, live, es, EL, world=world, nmb_=nmb_, packed=True,
+                                        flat_out=flat_1408, skip_zt=True, m4=True, route_off=M.HIDDEN // 2 + 2)
+        diff1408 = P.tables_equal(got1408, want1408, names=V2.TABLE_NAMES)
+        assert all(v is None for v in diff1408.values()), (flat_1408, diff1408)
+    if case == "hot":
+        assert wloads_m4 < wloads_2b, f"M4 should cut weight loads on hot routing: {wloads_m4} vs {wloads_2b}"
+
+
+def _emulate_v24_kernel(x_in, w_gu_v2, c_gu, w_dn_v2, c_dn, tabs, H, I, x_mode="fp8", wlay="r1",
+                        m4=False, static_pre=True):
+    """Exact CPU emulation of moe_prefill_v24_nki._prefill_v24 (M4 + M2 + S1, static_pre, Phase-2)."""
+    EL = w_gu_v2.shape[0]
+    KH, KD = H // PMAX, I // PMAX
+    if wlay == "v2":
+        wg = w_gu_v2.view(torch.uint8).reshape(EL, PMAX, KH, 2 * I).permute(0, 2, 1, 3).reshape(EL, H, 2 * I).view(FD.F8)
+        wd = w_dn_v2.view(torch.uint8).reshape(EL, PMAX, KD, H).permute(0, 2, 1, 3).reshape(EL, I, H).view(FD.F8)
+    else:
+        wg = w_gu_v2.view(EL, H, 2 * I)
+        wd = w_dn_v2.view(EL, I, H)
+
+    T = x_in.shape[0]
+    q_x, A_x = (V2.unpack_x8_routes_ref(x_in, H)[:2] if x_mode == "fp8" else (None, None))
+    NMB = tabs["sdim"].shape[1]
+    ZR = T + (NPROG + NMB) * PMAX
+    buf = torch.full((ZR + 1, H), 123.0, dtype=torch.bfloat16)
+    if static_pre:
+        buf[:T + NPROG * PMAX] = 0.0
+    buf[ZR] = 0.0
+
+    m2_e, s1_e, hot_meta, blk = tabs["m2_e"], tabs["s1_e"], tabs["hot_meta"], tabs["blk"]
+    tt, zt, mt, cnt = tabs["tt"], tabs["zt"], tabs["mt"], tabs["cnt"]
+    MAX_M2, MAX_S1, MAX_HOT, MAX_BLK = (m2_e.shape[0] // NPROG, s1_e.shape[0] // NPROG,
+                                        hot_meta.shape[0] // NPROG, blk.shape[0] // NPROG)
+    B_M4 = 0
+    B_M2 = 4 * MAX_HOT if m4 else 0
+    B_S1 = B_M2 + 2 * MAX_M2
+    NZR = zt.shape[0] // NPROG
+    K = cnt.shape[1] - V2.CNT_FIXED
+    KGS = E.k_groups(K)
+    NG = len(KGS)
+    NMTG = (mt.shape[0] // NPROG) // NG
+
+    def run_blk(e: int, r: int):
+        xs = blk[r, :, 0].long()
+        ts = blk[r, :, 1].long()
+        aff_b = tt[ts, 0].view(torch.float32)
+        dst_b = tt[ts, 1].long()
+        if x_mode == "fp8":
+            G = (q_x[xs] @ wg[e].float()) * (c_gu[e].float().repeat_interleave(PMAX)[None, :] * A_x[xs, None])
+            h = torch.nn.functional.silu(G[:, :I]) * G[:, I:]
+            B, iB = FD.token_scale(h.abs().amax(-1, keepdim=True))
+            ye = (FD.q8(h * iB) @ wd[e].float()) * (
+                (aff_b[:, None] * B) * c_dn[e].float().repeat_interleave(PMAX)[None, :])
+        else:
+            ye = FD.expert_pcb_tok(x_in[xs], wg[e].float().t(), c_gu[e], wd[e].float().t(), c_dn[e], aff_b)
+        buf[dst_b] = ye.bfloat16()
+
+    for p in range(NPROG):
+        if m4 and int(cnt[0, 8]):
+            assert int(cnt[0, 11]) == 0
+            n_m4 = 2 * int(cnt[0, 9]) + 2 * int(cnt[0, 10])
+            for u in range(n_m4):
+                e = int(hot_meta[p * MAX_HOT + u, 0])
+                for q in range(4):
+                    run_blk(e, p * MAX_BLK + B_M4 + 4 * u + q)
+        if int(cnt[0, 0]):
+            n_m2 = 2 * int(cnt[0, 1]) + 2 * int(cnt[0, 2]) + int(cnt[0, 3])
+            for u in range(n_m2):
+                e = int(m2_e[p * MAX_M2 + u, 0])
+                run_blk(e, p * MAX_BLK + B_M2 + 2 * u + 0)
+                run_blk(e, p * MAX_BLK + B_M2 + 2 * u + 1)
+        if int(cnt[0, 4]):
+            n_s1 = 2 * int(cnt[0, 5]) + 2 * int(cnt[0, 6]) + int(cnt[0, 7])
+            for u in range(n_s1):
+                e = int(s1_e[p * MAX_S1 + u, 0])
+                run_blk(e, p * MAX_BLK + B_S1 + u)
+        if not static_pre:
+            for i in range(int(cnt[0, 12])):
+                buf[zt[p * NZR + i].long()] = 0.0
+
+    for p in range(NPROG):
+        for g, kg in enumerate(KGS):
+            for c in range(int(cnt[0, V2.CNT_FIXED + g])):
+                row = (p * NG + g) * NMTG + c
+                orows = mt[row, :, 0].long()
+                trows = mt[row, :, 1].long()
+                s0 = tt[trows, 0].long()
+                nl_ = tt[trows, 1].long()
+                acc = torch.zeros(PMAX, H, dtype=torch.float32)
+                for i in range(kg):
+                    idx_i = torch.where(i < nl_, s0 + i, torch.full_like(s0, ZR))
+                    acc += buf[idx_i].float()
+                buf[orows] = acc.bfloat16()
+    return buf
+
+
+@pytest.mark.parametrize("case,world,m4,flat_out,static_pre,x_mode", [
+    ("uniform", 16, False, True, True, "fp8"),
+    ("hot", 16, True, True, True, "fp8"),
+    ("skew", 32, True, True, True, "fp8"),
+    ("hot", 32, True, False, True, "fp8"),
+    ("all", 16, True, True, True, "fp8"),
+    ("padded", 16, True, True, True, "fp8"),
+    ("none", 32, True, False, True, "fp8"),
+    ("sparse3", 16, True, True, True, "fp8"),
+    ("hot", 16, True, True, True, "bf16"),
+    ("skew", 16, False, False, False, "fp8"),
+])
+def test_v24_end_to_end_numerical_emulation(case, world, m4, flat_out, static_pre, x_mode):
+    T = 1024 if world == 32 else 512
+    EL, es = 8, 16
+    H, I = M.HIDDEN, M.INTER
+    w = _fp8_experts(EL, H, I, seed=142 + world)
+    pc = FD.pc_weights(w)
+    wg, cg, wd, cd = V2.v2_pc_forms(pc, wlay="r1")
+    x = _edge_rows(T, H, seed=155 + world)
+    tw, tid = E.self_test_routing(T, EL, es, case, seed=155 + world)
+    x_in = V2.pack_x8_routes_ref(x, tw, tid, pw_override=1408 if (world == 16 and flat_out) else None) if x_mode == "fp8" else x
+    tw_eff = V2.unpack_x8_routes_ref(x_in, H)[3] if x_mode == "fp8" else tw
+    aff = E.local_affinities(tw_eff, tid, es, EL)
+    nmb_ = V2.nmb(T, EL) if case != "all" else E.stage_buckets(T, EL)[-1]
+    tabs, _ = V2.v2_tables(aff, world=world, nmb_=nmb_, flat_out=flat_out, skip_zt=static_pre, m4=m4)
+    buf = _emulate_v24_kernel(x_in, wg, cg, wd, cd, tabs, H, I, x_mode=x_mode, wlay="r1",
+                              m4=m4, static_pre=static_pre)
+    got = buf[:T] if flat_out else E.routed_rows(buf[:T + 256], T, world)
+    ref = V2.routed_v2_reference(x, tw_eff, tid, pc, es)
+    dead = ref.norm(dim=1) == 0
+    assert bool(torch.isfinite(got).all()) and bool((got[dead] == 0).all())
+    if not bool(dead.all()):
+        assert _rel(got, ref) < 3e-3
+
+
+def test_v24_p1408_packet_and_shared_own_add():
+    T, H, IS = 512, M.HIDDEN, 640
+    x = _edge_rows(T, H, seed=211)
+    tw, tid = E.self_test_routing(T, 16, 0, "skew", seed=212)
+    pkt1408 = V2.pack_x8_routes_ref(x, tw, tid, pw_override=1408)
+    assert tuple(pkt1408.shape) == (T, 1408)
+    assert bool((pkt1408[:, V2.pkt_cols(H):].view(torch.uint16) == 0).all())
+    bits = pkt1408.view(torch.int16).int() & 0xFFFF
+    assert not bool(((bits & 0x7F80) == 0x7F80).any())
+    pkt0 = V2.pack_x8_routes_ref(x, tw, tid)
+    assert torch.equal(pkt1408[:, :V2.pkt_cols(H)], pkt0)
+
+    # Shared expert CPU fallback + IMPLS registration
+    g = torch.Generator().manual_seed(213)
+    sg = (torch.randn(H, IS, generator=g) / H ** 0.5).bfloat16()
+    su = (torch.randn(H, IS, generator=g) / H ** 0.5).bfloat16()
+    sd = (torch.randn(IS, H, generator=g) / IS ** 0.5).bfloat16()
+    sgw = (torch.randn(1, H, generator=g) / H ** 0.5).bfloat16()
+    routed = torch.randn(T, H, generator=g).bfloat16()
+    ref_sh = M.shared_expert_torch(x, sg, su, sd, sgw)
+    ref_add = (routed.float() + ref_sh.float()).to(torch.bfloat16)
+    got_sh = V2.shared_own_nki(x, sg, su, sd, sgw)
+    got_add = V2.shared_own_add(x, routed, sg, su, sd, sgw)
+    assert torch.equal(got_sh, ref_sh) and torch.equal(got_add, ref_add)
+    fn_reg = M.IMPLS["shared_expert"]["nki_own"]
+    assert getattr(fn_reg, "own_rows", False) is True and getattr(fn_reg, "nki_own_add", False) is True
+    assert V2.IMPL_V24 in M.IMPLS["routed_experts"]
+
+
+def test_v24_env_switch_and_program_b05(monkeypatch):
+    monkeypatch.delenv(CFG_MOD.PREFILL_MOE_ENV, raising=False)
+    monkeypatch.delenv(CFG_MOD.MOE_X8_ENV, raising=False)
+    assert CFG_MOD.pd_prefill_impls()["moe_routed"] == "fp8_esplit_pd"
+    assert CFG_MOD.pd_prefill_impls()["moe_shared"] == "torch_own"
+
+    monkeypatch.setenv(CFG_MOD.PREFILL_MOE_ENV, "v24")
+    im = CFG_MOD.pd_prefill_impls()
+    # V2.5 keeps torch_own (beat nki_own by 6-9 us on j513/j514)
+    assert im["moe_routed"] == V2.IMPL_V24 and im["moe_shared"] == "torch_own"
+
+    cfg = SimpleNamespace(hidden_size=256, hc_count=4, rms_norm_eps=1e-6)
+    for world in (16, 32):
+        ecfg = CFG_MOD.EngineConfig(
+            layers=(0, 1), tp=4, ep=world, world=world, dp_mode="split",
+            tp_collective="reduce_scatter_all_gather", prefill_buckets=(2048,),
+            context_buckets=(2048,), granularity="layer",
+            impls=dict(CFG_MOD.DEFAULT_IMPLS, moe_routed=V2.IMPL_V24, moe_shared="torch_own"),
+        )
+        assert V2.uses_v24(ecfg) and V2.uses(ecfg)
+        b = PG._Builder(ecfg, cfg, "prefill")
+        b.moe_prefill("L0", 0, 1)
+        b.moe_prefill("L1", 1, 1)
+        expected = ["moe_router", "all_gather", "moe_map", "moe_experts", "reduce_scatter", "moe_shared", "moe_epilogue"]
+        assert [s.kind for s in b.st] == expected * 2
+        regs = PG.group_regions(b.st, "layer", final_outputs=("L0.my", "L1.my"))
+        V2.check_regions(regs)
+        r0 = regs[0].stages
+        ag_idx = [i for i, s in enumerate(r0) if s.kind == "all_gather"]
+        rs_idx = [i for i, s in enumerate(r0) if s.kind == "reduce_scatter"]
+        assert len(ag_idx) == 1 and len(rs_idx) == 1 and ag_idx[0] < rs_idx[0]
+        assert not (set(r0[ag_idx[0]].writes) & {rd for s in r0[rs_idx[0]:] for rd in s.reads})
+
+    # Opt-in nki_own still fuses moe_epilogue into moe_shared (6 stages/layer)
+    ecfg_nki = CFG_MOD.EngineConfig(
+        layers=(0,), tp=4, ep=16, world=16, dp_mode="split",
+        tp_collective="reduce_scatter_all_gather", prefill_buckets=(2048,),
+        context_buckets=(2048,), granularity="layer",
+        impls=dict(CFG_MOD.DEFAULT_IMPLS, moe_routed=V2.IMPL_V24, moe_shared="nki_own"),
+    )
+    b_nki = PG._Builder(ecfg_nki, cfg, "prefill")
+    b_nki.moe_prefill("L0", 0, 1)
+    assert [s.kind for s in b_nki.st] == ["moe_router", "all_gather", "moe_map", "moe_experts", "reduce_scatter", "moe_shared"]
+
+
+def test_v24_nki_sdk233_static_audit_and_bir_budget():
+    v24_src = (OPS_DIR / "moe_prefill_v24_nki.py").read_text()
+    prep_src = (OPS_DIR / "moe_prep_v2_nki.py").read_text()
+    tree = ast.parse(v24_src, filename="moe_prefill_v24_nki.py")
+    attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    assert "skip" not in attrs
+    assert "nc_n_gather" not in attrs and "nc_n_gather" not in names
+    assert "power" not in attrs and "abs_max" not in attrs
+    assert "SRC_TAG" in names and "__qualname__" in attrs
+    assert "/dev/shm" not in v24_src
+    assert not re.search(r"\bif\s+p\s*==", v24_src)
+    n_fori = sum(1 for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "fori_loop")
+    n_pair = sum(1 for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "compute_pair")
+    n_single = sum(1 for n in ast.walk(tree)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "compute_single")
+    assert n_fori <= 12, f"V2.4 BIR bloat risk: {n_fori} fori_loops"
+    assert 2 * n_pair + n_single <= 18, f"V2.4 BIR bloat risk: {2 * n_pair + n_single} GEMM sites"
+    assert '"dn": 0' in v24_src
+    # Verify EP32 SBUF OOM fix + V2.5 tight MAX_M2 & fused build_blk_pair in moe_prep_v2_nki.py
+    assert "NB_SRB = 1 if TH > 4096 else 2" in prep_src and "NB_DSB = 1 if TH > 8192 else 2" in prep_src
+    assert "def build_blk_pair(" in prep_src and "MAX_M2 = (EL // 2 + 4) if m4 else MAX_M2_FULL" in prep_src
+
+
+def test_bench_moe_prefill_v24_smoke(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_moe_prefill_v24 as B24
+
+    src = Path(B24.__file__).read_text()
+    tree = ast.parse(src, filename=B24.__file__)
+    strs = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            and not n.value.startswith("Track B2")]
+    assert not any("/dev/shm" in s or "NEURON_RT_ENABLE_DGE_NOTIFICATIONS=1" in s for s in strs)
+
+    h = B24._add_synthetic_shared({"gate": torch.zeros(M.N_EXPERTS, M.HIDDEN)}, 1)
+    assert tuple(h["sh_gate"].shape) == (M.HIDDEN, B24.I_SHARED)
+
+    rows = [
+        dict(name="selftest_k1_v24", part="selftest", key="L1", ok=True),
+        dict(name="ag_pkt", part="time", set="one", max_us=340.0, med_us=335.0),
+        dict(name="rs_exact", part="time", set="one", max_us=510.0, med_us=500.0),
+        dict(name="v2_fp8_r1", part="time", set="L15 text", max_us=2250.0, med_us=1900.0),
+        dict(name="v24_pre_r1", part="time", set="L15 text", max_us=1550.0, med_us=1300.0),
+        dict(name="v24_m4_pre_r1", part="time", set="L15 text", max_us=1420.0, med_us=1200.0),
+        dict(name="v25_m4_pre_r1", part="time", set="L15 text", max_us=1350.0, med_us=1150.0),
+        dict(name="composed_v2", part="time", set="L15 text", max_us=3300.0, med_us=2950.0),
+        dict(name="composed_v24_pre", part="time", set="L15 text", max_us=2400.0, med_us=2150.0),
+        dict(name="composed_v24_m4_pre", part="time", set="L15 text", max_us=2280.0, med_us=2050.0),
+        dict(name="composed_v25_opt", part="time", set="L15 text", max_us=2150.0, med_us=1950.0),
+    ]
+    (tmp_path / B24.ROWS_FILE).write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    S = B24.summarize(tmp_path)
+    assert S["selftest_ok"] is True
+    assert S["per_set"]["L15 text"]["save_composed_v24_pre_48L_ms"] == round(48 * 900.0 / 1e3, 2)
+    assert S["per_set"]["L15 text"]["save_composed_v25_opt_48L_ms"] == round(48 * 1150.0 / 1e3, 2)
+    cp = subprocess.run([sys.executable, "-m",
+                         "merlin.serving.qwen3_8_flash_next.neuron.bench.bench_moe_prefill_v24",
+                         "--summarize", str(tmp_path)],
+                        capture_output=True, text=True, check=True)
+    assert "V24_MOE_SUMMARY" in cp.stdout
+
+
+@pytest.mark.skipif(not _has_nki(), reason="nki not installed on CPU-only host")
+@pytest.mark.parametrize("variant,T,case,world,flat_out,m4,pw", [
+    ("v24_pre_r1", 256, "uniform", 16, True, False, None),
+    ("v24_m4_pre_r1", 1024, "hot", 16, True, True, None),
+    ("v25_base_r1", 256, "uniform", 16, False, False, None),
+    ("v25_base_pre_r1", 256, "uniform", 16, True, False, None),
+    ("v25_m4_pre_r1", 1024, "hot", 16, True, True, 1408),
+    ("v25_m4_pre_r1", 512, "skew", 32, False, True, None),
+    ("v25_kouter_pre_r1", 256, "uniform", 16, True, False, None),
+    ("v24_bf16_pre_r1", 256, "uniform", 16, True, False, None),
+])
+def test_v24_experts_nki_simulator(variant, T, case, world, flat_out, m4, pw):
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prefill_v24_nki as KV24
+
+    EL, es = 8, 16
+    w = _fp8_experts(EL, M.HIDDEN, M.INTER, seed=T + 191)
+    pc = FD.pc_weights(w)
+    x = _edge_rows(T, M.HIDDEN, seed=T + 191)
+    tw, tid = E.self_test_routing(T, EL, es, case, seed=T + 191)
+    x_in = V2.pack_x8_routes_ref(x, tw, tid, pw_override=pw) if V2.XMODE[variant] == "fp8" else x
+    tw_eff = V2.unpack_x8_routes_ref(x_in, M.HIDDEN)[3] if V2.XMODE[variant] == "fp8" else tw
+    skip_zt = V2.V24_ZMODE[variant] == "static_pre"
+    tabs, _ = V2.v2_tables(E.local_affinities(tw_eff, tid, es, EL), world=world,
+                           flat_out=flat_out, skip_zt=skip_zt, m4=m4)
+    forms = V2.v2_pc_forms(pc, wlay=V2.WLAY[variant])
+    raw = _sim_v2_raw(KV24.V24_VARIANTS[variant], (x_in, *forms, *V2.table_args(tabs)))
+    buf = torch.from_numpy(np.asarray(raw, dtype=np.float32))
+    got = buf[:T] if flat_out else E.routed_rows(buf[:T + 256], T, world)
+    ref = V2.routed_v2_reference(x, tw_eff, tid, pc, es)
+    dead = ref.norm(dim=1) == 0
+    assert bool(torch.isfinite(got).all()) and bool((got[dead] == 0).all())
+    if not bool(dead.all()):
+        assert _rel(got, ref) < 5e-3
+
+
+@pytest.mark.skipif(not _has_nki(), reason="nki not installed on CPU-only host")
+def test_v24_k1_k2_shared_nki_simulator():
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prefill_v24_nki as KV24
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prep_v2_nki as KPV2
+
+    S, H, IS = 256, M.HIDDEN, 640
+    x = _edge_rows(S, H, seed=301)
+    gate = (torch.randn(M.N_EXPERTS, H, generator=torch.Generator().manual_seed(302)) * 0.1).bfloat16()
+    gt = P.gate_t(gate)
+    p0 = torch.from_numpy(np.asarray(_sim_v2_raw(KPV2.ROUTE_VARIANTS["k1_v2"], (x, gt))).view(np.uint16).copy())
+    p24 = torch.from_numpy(np.asarray(_sim_v2_raw(KPV2.ROUTE_VARIANTS["k1_v24"], (x, gt))).view(np.uint16).copy())
+    assert torch.equal(p0, p24)
+    p1408 = torch.from_numpy(
+        np.asarray(_sim_v2_raw(KPV2.ROUTE_VARIANTS["k1_v24_p1408"], (x, gt))).view(np.uint16).copy())
+    assert p1408.shape == (S, 1408) and torch.equal(p1408[:, :p0.shape[1]], p0) and bool((p1408[:, p0.shape[1]:] == 0).all())
+
+    # K2_v24_pre & K2_v24_m4_pre bitwise vs v2_tables
+    T, EL, es, world = 512, 16, 16, 16
+    x2 = _edge_rows(T, H, seed=303)
+    tw, tid = E.self_test_routing(T, EL, es, "hot", seed=303)
+    live = (torch.arange(T) < 420).float().view(T, 1)
+    src = V2.pack_x8_routes_ref(x2, tw, tid)
+    _, _, _, w_unp = V2.unpack_x8_routes_ref(src, H)
+    aff = E.local_affinities(w_unp * live, tid, es, EL)
+    nmb_ = V2.nmb(T, EL)
+    e0 = torch.tensor([[es]], dtype=torch.int32)
+    sdim = torch.zeros(1, nmb_, dtype=torch.int32)
+    wd_sh = torch.zeros(world, EL, dtype=torch.int32)
+    src1408 = V2.pack_x8_routes_ref(x2, tw, tid, pw_override=1408)
+    for kname, src_in, flat_o, m4 in (
+        ("k2_v24_pre", src, True, False),
+        ("k2_v24_pre_ct", src, False, False),
+        ("k2_v24_m4_pre", src, True, True),
+        ("k2_v24_m4_pre_ct", src, False, True),
+        ("k2_v24_m4_p1408", src1408, True, True),
+        ("k2_v24_m4_p1408_ct", src1408, False, True),
+    ):
+        want, _ = V2.v2_tables(aff, world=world, nmb_=nmb_, flat_out=flat_o, skip_zt=True, m4=m4)
+        outs = _sim_v2_raw(KPV2.PREP_VARIANTS[kname], (src_in, live, e0, sdim, wd_sh))
+        got = {n: torch.from_numpy(np.asarray(outs[i], dtype=np.int32).copy()) for i, n in enumerate(V2.TABLE_NAMES[:8])}
+        diff = P.tables_equal(got, want, names=V2.TABLE_NAMES[:8])
+        assert all(v is None for v in diff.values()), (kname, diff)
+
+    # shared_own_add NKI simulator
+    g = torch.Generator().manual_seed(305)
+    sg = (torch.randn(H, IS, generator=g) / H ** 0.5).bfloat16()
+    su = (torch.randn(H, IS, generator=g) / H ** 0.5).bfloat16()
+    sd = (torch.randn(IS, H, generator=g) / IS ** 0.5).bfloat16()
+    sgw = (torch.randn(1, H, generator=g) / H ** 0.5).bfloat16()
+    routed = torch.randn(S, H, generator=g).bfloat16()
+    raw_sh = _sim_v2_raw(KV24.SHARED_VARIANTS["shared_own_add"], (x, routed, sg, su, sd, sgw))
+    got_sh = torch.from_numpy(np.asarray(raw_sh, dtype=np.float32))
+    ref_sh = (routed.float() + M.shared_expert_torch(x, sg, su, sd, sgw).float())
+    assert bool(torch.isfinite(got_sh).all()) and _rel(got_sh, ref_sh) < 5e-3
+
+
+@pytest.mark.skipif(not _has_nki(), reason="nki not installed on CPU-only host")
+@pytest.mark.parametrize("T,EL,world", [(8192, 32, 16), (16384, 16, 32)], ids=["EP16_T8192", "EP32_T16384"])
+def test_v24_and_ep32_nki_lowering_and_oob(T, EL, world, tmp_path, monkeypatch):
+    """Compile V2.4 + EP32 kernels at served shapes (EP16 T=8192 EL=32 AND EP32 T=16384 EL=16); assert 0 oob_is_err=false."""
+    import ml_dtypes
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prefill_v24_nki as KV24
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prep_v2_nki as KPV2
+    from merlin.serving.qwen3_8_flash_next.neuron.tests import test_moe_esplit as TE
+
+    H, I, IS = M.HIDDEN, M.INTER, 640
+    PW = V2.pkt_cols(H)
+    pkt = np.zeros((T, PW), ml_dtypes.bfloat16)
+    wg = np.zeros((EL, H * 2 * I), np.uint8).view(ml_dtypes.float8_e4m3)
+    wd = np.zeros((EL, I * H), np.uint8).view(ml_dtypes.float8_e4m3)
+    cg = np.ones((EL, 2 * I // PMAX), np.float32)
+    cd = np.ones((EL, H // PMAX), np.float32)
+    tw, tid = E.self_test_routing(T, EL, 0, "uniform", seed=1)
+    live = np.ones((T, 1), np.float32)
+    e0 = np.array([[0]], np.int32)
+    sdim = np.zeros((1, V2.nmb(T, EL)), np.int32)
+    wd_sh = np.zeros((world, EL), np.int32)
+
+    pkt1408 = np.zeros((T, 1408), ml_dtypes.bfloat16)
+    for kname, p_in in (
+        ("k2_v2", pkt), ("k2_v24_pre", pkt), ("k2_v24_pre_ct", pkt), ("k2_v24_m4_pre", pkt),
+        ("k2_v24_m4_pre_ct", pkt), ("k2_v24_m4_p1408", pkt1408), ("k2_v24_m4_p1408_ct", pkt1408),
+    ):
+        d = tmp_path / f"{kname}_{T}"
+        d.mkdir(parents=True, exist_ok=True)
+        _, mlir = TE._lower(KPV2.PREP_VARIANTS[kname], [p_in, live, e0, sdim, wd_sh], d, monkeypatch)
+        assert mlir.count("oob_is_err=true") > 0 and mlir.count("oob_is_err=false") == 0
+
+    for vname, m4, p_in in (
+        ("v25_base_pre_r1", False, pkt), ("v25_m4_pre_r1", True, pkt),
+        ("v25_m4_kouter_pre_r1", True, pkt1408 if world == 16 else pkt),
+    ):
+        tabs, _ = V2.v2_tables(E.local_affinities(tw, tid, 0, EL), world=world, nmb_=V2.nmb(T, EL),
+                               flat_out=(world != 16), skip_zt=True, m4=m4)
+        tab_np = [v.numpy() for v in V2.table_args(tabs)]
+        d = tmp_path / f"{vname}_{T}"
+        d.mkdir(parents=True, exist_ok=True)
+        _, mlir = TE._lower(KV24.V24_VARIANTS[vname], [p_in, wg, cg, wd, cd] + tab_np, d, monkeypatch)
+        assert mlir.count("oob_is_err=true") > 0 and mlir.count("oob_is_err=false") == 0
+
+    if world == 16:
+        for k1name in ("k1_v24", "k1_v24_p1408"):
+            d_k1 = tmp_path / k1name
+            d_k1.mkdir(parents=True, exist_ok=True)
+            _, mlir1 = TE._lower(KPV2.ROUTE_VARIANTS[k1name],
+                                 [np.zeros((512, H), ml_dtypes.bfloat16), np.zeros((H, M.N_EXPERTS), ml_dtypes.bfloat16)],
+                                 d_k1, monkeypatch)
+            assert mlir1.count("oob_is_err=true") > 0 and mlir1.count("oob_is_err=false") == 0
+
+        d_sh = tmp_path / "shared_own_add"
+        d_sh.mkdir(parents=True, exist_ok=True)
+        _, mlirs = TE._lower(KV24.SHARED_VARIANTS["shared_own_add"],
+                             [np.zeros((512, H), ml_dtypes.bfloat16), np.zeros((512, H), ml_dtypes.bfloat16),
+                              np.zeros((H, IS), ml_dtypes.bfloat16), np.zeros((H, IS), ml_dtypes.bfloat16),
+                              np.zeros((IS, H), ml_dtypes.bfloat16), np.zeros((1, H), ml_dtypes.bfloat16)],
+                             d_sh, monkeypatch)
+        assert mlirs.count("oob_is_err=false") == 0

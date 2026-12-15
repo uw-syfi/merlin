@@ -87,18 +87,20 @@ QSA_PREFILL_V2_ENV = "FLASHNEXT_QSA_PREFILL_V2"
 # Plan 57 Job F, plan 72 stage 1: "1" serves moe_routed "fp8_esplit_pd8" on the prefill pools (K1 v2's FP8 payload
 # gathered after the records, K2 v2, es_dr8; bitwise the fp8_esplit_pd arm, self-tested at start: self_test_x8)
 MOE_X8_ENV = "FLASHNEXT_PD_MOE_X8"
-# Track 2C: opt-in clean-slate prefill MoE V2 ("v2" -> fp8_prefill_v2 single-AG FP8 dispatch + unified 3-bucket kernel;
-# "v2_bf16" -> fp8_prefill_v2_bf16). Default unset keeps served fp8_esplit_pd untouched.
+# Track 2C / Track B2: opt-in clean-slate prefill MoE V2 / V2.5 ("v2" -> fp8_prefill_v2, "v2_bf16" -> fp8_prefill_v2_bf16,
+# "v24" -> fp8_prefill_v24 with torch_own shared expert). Default unset keeps served fp8_esplit_pd untouched.
 PREFILL_MOE_ENV = "FLASHNEXT_PREFILL_MOE"
+# Track B2: opt-in prefill GDN WY V2 ("nki_wy_v2" drop-in or "nki_wy_fused" full fused in_proj+WY+out_proj; pure BF16).
+GDN_PREFILL_ENV = "FLASHNEXT_GDN_PREFILL"
 
 
 def pd_prefill_impls() -> dict:
     """The P/D prefill engine's impls: PD_PREFILL_IMPLS (plan 70's chunk front / back), or PD_PREFILL_WINDOW_IMPLS
     with FLASHNEXT_QSA_CHUNK=0 (an A/B against the window path); FLASHNEXT_QSA_PREFILL_V2=1 selects clean-slate V2
     QSA prefill front & back (`qsa_front='chunk_v2'`, `qsa_back='chunk_v2'`, `qsa_prefill_attn='union_v2'`);
-    FLASHNEXT_PD_MOE_X8=1 takes plan 72's fp8_esplit_pd8 routed MoE; FLASHNEXT_PREFILL_MOE=v2 (or v2_bf16) takes
-    Track 2C's unified prefill MoE V2. Read where the engine config is built, so the supervisor and its rank
-    processes agree through the inherited environment."""
+    FLASHNEXT_PD_MOE_X8=1 takes plan 72's fp8_esplit_pd8 routed MoE; FLASHNEXT_PREFILL_MOE=v2 / v2_bf16 / v24 takes
+    Track 2C/B2's unified prefill MoE V2/V2.4; FLASHNEXT_GDN_PREFILL=nki_wy_v2 / nki_wy_fused selects GDN prefill V2.
+    Read where the engine config is built, so the supervisor and its rank processes agree through the inherited env."""
     out = dict(PD_PREFILL_WINDOW_IMPLS if os.environ.get(QSA_CHUNK_ENV, "1") == "0" else PD_PREFILL_IMPLS)
     if os.environ.get(QSA_PREFILL_V2_ENV, "0") == "1":
         out.update(qsa_front="chunk_v2", qsa_back="chunk_v2", qsa_prefill_attn="union_v2")
@@ -107,10 +109,17 @@ def pd_prefill_impls() -> dict:
         out["moe_routed"] = "fp8_prefill_v2"
     elif pm == "v2_bf16":
         out["moe_routed"] = "fp8_prefill_v2_bf16"
+    elif pm == "v24":
+        out["moe_routed"] = "fp8_prefill_v24"
     elif pm not in ("", "es_dr", "esplit"):
-        raise ValueError(f"{PREFILL_MOE_ENV}={pm!r}: expected '', 'es_dr', 'v2' or 'v2_bf16'")
+        raise ValueError(f"{PREFILL_MOE_ENV}={pm!r}: expected '', 'es_dr', 'v2', 'v2_bf16' or 'v24'")
     elif os.environ.get(MOE_X8_ENV, "0") == "1":  # plan 72 stage 1 (FLASHNEXT_PD_MOE_X8)
         out["moe_routed"] = "fp8_esplit_pd8"
+    gp = os.environ.get(GDN_PREFILL_ENV, "").strip().lower()
+    if gp in ("nki_wy", "nki_wy_v2", "nki_wy_fused"):
+        out["gdn_prefill"] = gp
+    elif gp != "":
+        raise ValueError(f"{GDN_PREFILL_ENV}={gp!r}: expected '', 'nki_wy', 'nki_wy_v2' or 'nki_wy_fused'")
     return out
 PREFILL_VARLEN = ("off", "window")
 

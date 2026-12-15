@@ -184,13 +184,13 @@ class Engine:
             freed = self.host_test_released = decode_pd.release_host_test()  # not needed again (plan 62 residual)
             gc.collect()
             log(f"[rank {rank}] fused MoE self-test host operands released: {freed / 1e9:.2f} GB")
-        elif moe_prefill_v2.uses(ecfg):  # Track 2C unified prefill MoE V2: device self-test on every rank
+        elif moe_prefill_v2.uses(ecfg):  # Track 2C/B2 unified prefill MoE V2/V2.4: device self-test on every rank
             assert self.window, "moe_routed fp8_prefill_v2: the varlen window prefill (prefill_varlen 'window')"
             self.prefill_v2_self_test = moe_prefill_v2.self_test(
                 W["layers"][next(iter(W["layers"]))]["moe"], self.dev, world, rank,
                 max(ecfg.prefill_buckets) // ecfg.tp * world, ag=lambda x: prog._all_gather(x, "world"),
                 rs=lambda x: prog._reduce_scatter(x, "world"), ar=lambda x: prog._all_reduce(x, "world"),
-                log=lambda m: log(f"[rank {rank}] {m}"))
+                log=lambda m: log(f"[rank {rank}] {m}"), v24=moe_prefill_v2.uses_v24(ecfg))
             freed = self.host_test_released = decode_pd.release_host_test()
             log(f"[rank {rank}] prefill_v2 MoE self-test host operands released: {freed / 1e9:.2f} GB")
         elif moe_esplit_pd.uses(ecfg):  # plan 55's prefill MoE arm: device self-test at the step's world rows
@@ -239,14 +239,14 @@ class Engine:
             ssm = next(p for k, p in self.state.pools.items() if k.startswith("gdn_ssm."))
             gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, B=max(ecfg.decode_buckets),
                                      L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, ssm_dtype=ssm.dtype, log=log)
-        if ecfg.impls.get("gdn_prefill") == "nki_wy":  # plan 40's fused prefill kernel: self-test at the step shape
+        if ecfg.impls.get("gdn_prefill") in ("nki_wy", "nki_wy_v2", "nki_wy_fused"):  # plan 40 / B2: self-test at step shape
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
             ssm = next(p for k, p in self.state.pools.items() if k.startswith("gdn_ssm."))
             Tp = max(ecfg.prefill_buckets)
             gdn_ops.prefill_wy_window_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, T=Tp,
                                                 Tw=self.window or Tp, conv_dtype=conv.dtype, ssm_dtype=ssm.dtype,
-                                                log=log)
+                                                impl=ecfg.impls.get("gdn_prefill"), log=log)
         self.g1_self_test = None
         if decode_pd.uses_g1(ecfg):  # plan 46's G1 decode core: device self-test at this engine's batch and pool dtypes
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
@@ -1109,7 +1109,7 @@ class Engine:
         W = T // self.window
         k = self.cfg.ngram_size - 1
         plan, ends = [], []
-        wy = self.ecfg.impls.get("gdn_prefill") == "nki_wy"  # chains a continued request inside the kernel
+        wy = self.ecfg.impls.get("gdn_prefill") in ("nki_wy", "nki_wy_v2", "nki_wy_fused")  # chains a continued request inside the kernel
         for g, wins in enumerate(windows):
             assert len(wins) == W, (g, len(wins), W)
             done, gp = {}, []

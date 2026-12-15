@@ -117,7 +117,7 @@ def test_moe_prefill_v2_layout_and_tables_at_1x8p_t16384():
 
     # Static SBUF check on moe_prep_v2_nki.py: srb/dsb must be allocated in Phase B (after Phase A), single-buffered >4096
     src = (Path(MV2.__file__).resolve().parent / "moe_prep_v2_nki.py").read_text()
-    assert "NB_COMP = 1 if TH > 4096 else 2" in src
+    assert ("NB_COMP = 1 if TH > 4096 else 2" in src) or ("NB_SRB = 1 if TH > 4096 else 2" in src)
     assert src.index("srb = [nl.ndarray((PMAX, TH)") > src.index("# ---------------------------------------------------------------- Phase B:")
 
 
