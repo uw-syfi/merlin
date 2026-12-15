@@ -292,11 +292,14 @@ def prefill_front_v2_select(q_idx, cache, positions, seq_end, block_table, kv_sh
 
 
 def prefill_front_v2(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, *, ag, ag_tp, tp_rank,
-                     window: int, kv_once: bool = True, kernels: dict | None = None):
+                     window: int, kv_once: bool = True, kernels: dict | None = None, cache_only: bool = False):
     """Complete V2 QSA prefill front: proj (no comp gather) + K_SA_V2 + K_B2_EMIT_V2 -> (q, gate, sel_gid, valid)."""
     q, gate, q_idx = prefill_front_v2_proj(
         x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, window=window, kv_once=kv_once
     )
+    if cache_only:
+        sel_gid, valid = S._dummy_selection(1, positions.shape[0], positions.device)
+        return q, gate, sel_gid, valid
     sel_gid, valid = prefill_front_v2_select(
         q_idx, cache, positions, seq_end, block_table, kv_shard, tp_rank,
         ag=ag, ag_tp=ag_tp, window=window, kernels=kernels,

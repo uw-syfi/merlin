@@ -83,7 +83,10 @@ PD_PREFILL_IMPLS = dict(PD_PREFILL_WINDOW_IMPLS, qsa_front="chunk", qsa_back="ch
 QSA_CHUNK_ENV = "FLASHNEXT_QSA_CHUNK"
 # Clean-slate V2 QSA prefill front & back (ops/qsa_prefill_v2.py): fused streaming context-true dynamic front +
 # compact sel_gid hand-off (no 128 MB dense gb, no K_C2) + single-pass lean union back up to 262k (no 2-half split).
+# Set FLASHNEXT_QSA_PREFILL_V2=27 (or FLASHNEXT_QSA_PREFILL_V27=1) for Production Hybrid V2.7 (ops/qsa_prefill_v27.py):
+# fused qkv_idx_proj GEMM + dynamic p2 K_SA_V27 + fast 16k masked_chunk + V2.6 TR=10 union + zero-copy a2a merge+gate.
 QSA_PREFILL_V2_ENV = "FLASHNEXT_QSA_PREFILL_V2"
+QSA_PREFILL_V27_ENV = "FLASHNEXT_QSA_PREFILL_V27"
 # Plan 57 Job F, plan 72 stage 1: "1" serves moe_routed "fp8_esplit_pd8" on the prefill pools (K1 v2's FP8 payload
 # gathered after the records, K2 v2, es_dr8; bitwise the fp8_esplit_pd arm, self-tested at start: self_test_x8)
 MOE_X8_ENV = "FLASHNEXT_PD_MOE_X8"
@@ -102,7 +105,10 @@ def pd_prefill_impls() -> dict:
     Track 2C/B2's unified prefill MoE V2/V2.4; FLASHNEXT_GDN_PREFILL=nki_wy_v2 / nki_wy_fused selects GDN prefill V2.
     Read where the engine config is built, so the supervisor and its rank processes agree through the inherited env."""
     out = dict(PD_PREFILL_WINDOW_IMPLS if os.environ.get(QSA_CHUNK_ENV, "1") == "0" else PD_PREFILL_IMPLS)
-    if os.environ.get(QSA_PREFILL_V2_ENV, "0") == "1":
+    v2_env = os.environ.get(QSA_PREFILL_V2_ENV, "0").strip().lower()
+    if v2_env in ("27", "v27", "2.7") or os.environ.get(QSA_PREFILL_V27_ENV, "0").strip() == "1":
+        out.update(qsa_front="chunk_v27", qsa_back="chunk_v27", qsa_prefill_attn="union_v27")
+    elif v2_env == "1":
         out.update(qsa_front="chunk_v2", qsa_back="chunk_v2", qsa_prefill_attn="union_v2")
     pm = os.environ.get(PREFILL_MOE_ENV, "").strip().lower()
     if pm == "v2":
@@ -436,13 +442,15 @@ class EngineConfig:
             if t % 128:
                 raise ValueError(f"prefill bucket {t}: the sharded masked-attention kernel takes 128-row tiles")
         imp = self.impls
-        if imp.get("qsa_front", "window") not in ("window", "kv_once", "chunk", "chunk_v2"):
-            raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window', 'kv_once', 'chunk' or 'chunk_v2'")
+        if imp.get("qsa_front", "window") not in ("window", "kv_once", "chunk", "chunk_v2", "chunk_v27"):
+            raise ValueError(
+                f"qsa_front={imp.get('qsa_front')!r}: 'window', 'kv_once', 'chunk', 'chunk_v2' or 'chunk_v27'"
+            )
         # plan 70's chunk front / back (ops/qsa_chunk_pd.py; opt-in, not in DEFAULT_IMPLS: "window" when absent): the
         # step's varlen windows as ONE chunk front (its k / v written once, K_SW / K_A' / K_B2 / K_C2 over the chunk)
         # and ONE union back (one kernel set over the windows; the split buckets: 2 regions)
-        if imp.get("qsa_back", "window") not in ("window", "chunk", "chunk_v2"):
-            raise ValueError(f"qsa_back={imp.get('qsa_back')!r}: 'window', 'chunk' or 'chunk_v2'")
+        if imp.get("qsa_back", "window") not in ("window", "chunk", "chunk_v2", "chunk_v27"):
+            raise ValueError(f"qsa_back={imp.get('qsa_back')!r}: 'window', 'chunk', 'chunk_v2' or 'chunk_v27'")
         chunk = [k for k in ("qsa_front", "qsa_back") if imp.get(k) == "chunk"]
         if chunk and (self.kv_shards != 2 or self.prefill_varlen != "window"):
             raise ValueError(f"{'/'.join(chunk)} 'chunk' (plan 70): the varlen window prefill at kv_shards 2")
@@ -457,6 +465,17 @@ class EngineConfig:
                                  "qsa_prefill_attn='union_v2' together (compact sel_gid hand-off)")
             if self.context_buckets and max(self.context_buckets) > 262144:
                 raise ValueError(f"QSA prefill V2 supports context buckets <= 262144, got {max(self.context_buckets)}")
+        v27_keys = [k for k in ("qsa_front", "qsa_back", "qsa_prefill_attn")
+                    if imp.get(k) in ("chunk_v27", "union_v27")]
+        if v27_keys:
+            if self.kv_shards != 2 or self.prefill_varlen != "window":
+                raise ValueError("QSA prefill V2.7 ('chunk_v27'/'union_v27') requires varlen window prefill at kv_shards=2")
+            if not (imp.get("qsa_front") == "chunk_v27" and imp.get("qsa_back") == "chunk_v27"
+                    and imp.get("qsa_prefill_attn") == "union_v27"):
+                raise ValueError("QSA prefill V2.7 requires qsa_front='chunk_v27', qsa_back='chunk_v27', "
+                                 "qsa_prefill_attn='union_v27' together (compact sel_gid hand-off)")
+            if self.context_buckets and max(self.context_buckets) > 262144:
+                raise ValueError(f"QSA prefill V2.7 supports context buckets <= 262144, got {max(self.context_buckets)}")
         if imp.get("qsa_front") == "chunk" and (imp.get("qsa_select") not in ("nki", "nki_pf")
                                                 or imp.get("qsa_scores", "torch") != "torch"):
             raise ValueError("qsa_front 'chunk' (plan 70): qsa_select 'nki' / 'nki_pf' and qsa_scores 'torch' (the "
@@ -475,11 +494,11 @@ class EngineConfig:
                     raise ValueError(f"context bucket {c}: the sharded prefill front's kernels (K_A / K_A', group "
                                      f"bias) take NL / 16 a power of two local groups, got NL {nl} at kv_shards "
                                      f"{self.kv_shards}: use a power-of-two bucket")
-        if imp.get("qsa_prefill_attn") not in ("auto", "torch", "union_pd", "union_v2"):
+        if imp.get("qsa_prefill_attn") not in ("auto", "torch", "union_pd", "union_v2", "union_v27"):
             raise ValueError(f"qsa_prefill_attn={imp.get('qsa_prefill_attn')!r} with kv_shards > 1: the unsharded "
                              "prefill backs need a whole KV head's cache per rank, but each rank holds 1/4 of it; "
                              "use 'auto' (sharded NKI masked kernel), 'torch' (its reference), 'union_pd' (plan 45's "
-                             "union back, kv_shards 2) or 'union_v2' (clean-slate V2 union back, kv_shards 2)")
+                             "union back, kv_shards 2), 'union_v2' (V2 union back), or 'union_v27' (V2.7 hybrid back)")
         if imp.get("qsa_prefill_attn") == "union_pd" and self.kv_shards != 2:
             raise ValueError("qsa_prefill_attn='union_pd' (plan 45's union back) is built for kv_shards 2")
         if imp.get("qsa_decode_attn") not in ("torch_sparse", "nki"):
