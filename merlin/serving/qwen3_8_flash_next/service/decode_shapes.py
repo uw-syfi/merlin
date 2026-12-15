@@ -22,6 +22,7 @@ VALIDATED = {
     (2, 262144, 24, 27500): "j288 j299",  # Jobs E / F: AGENTX_PD16's B8 decode pool, all 32 decode ranks passed
     (2, 262144, 48, 27500): "j302 j305",  # PD_DECODE_8C_B16 (Job G's B16 decode); j305: D1 == D2 at B16 too
     (2, 262144, 64, 27500): "j330",  # PD_DECODE_8C_B16_V2G_K3: all 32 decode ranks passed S1
+    (2, 262144, 64, 48000): "j521",  # PD_DECODE_8C_B24_V2G_K3_FP8KV_LA (48k blks): all 32 decode ranks passed S1
     (2, 262144, 64, 52000): "j336",  # PD_DECODE_8C_B24_V2G_K3_FP8KV_LA: all 32 decode ranks passed S1 (FP8 KV)
 }
 FAILED = {
