@@ -227,7 +227,8 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
                           shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
                               moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]], "own_rows", False))
     mr = ecfg.impls.get("moe_routed")
-    if decode_pd.uses_fused(ecfg) or mr in ("fp8_esplit_pd", "fp8_esplit_pd8", "fp8_prefill_v2", "fp8_prefill_v2_bf16"):
+    if decode_pd.uses_fused(ecfg) or mr in ("fp8_esplit_pd", "fp8_esplit_pd8", "fp8_prefill_v2", "fp8_prefill_v2_bf16",
+                                            "fp8_prefill_v24"):
         # PD_DECODE_8C's fused decode MoE and the PD prefill arms fp8_esplit_pd / fp8_prefill_v2: the experts
         # re-encoded x8pc once (the same operands f_*), block-scaled bytes dropped
         if "w_gu_s" not in sm:

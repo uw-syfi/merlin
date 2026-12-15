@@ -755,31 +755,43 @@ class _Builder:
                 ("map", "moe_map", mapping, [f"{n}.rec", w_name], tn),
                 ("experts", "moe_experts", experts, [f"{n}.rows", w_name] + tn, [f"{n}.part"])]
 
-    def prefill_v2_stages(self, L, n, w_name, x8=True):
-        """Track 2C moe_routed "fp8_prefill_v2" (ops/moe_prefill_v2.py):
-        x8=True (default V2.3): K1_v2 routes & quantizes own rows into ONE packed BF16 packet [S, 1328] -> ONE world
-        all_gather -> K2_v2 builds unified 2-bucket (M2+S1) V2.3 tables -> moe_prefill_v2 (`v2_fp8_r1`, native
-        contiguous K-major weights) runs unified experts returning chunk-tail [T + 256, H] BF16 for
-        world_block(tail=True, gather=False) reduce_scatter. Only ONE collective before experts and ONE strictly
-        after (pkt dead before RS -> zero B05 / j298 multi-collective clobber!).
-        x8=False ("fp8_prefill_v2_bf16"): BF16 rows from world_block(gather=True) + K1 + rec_ag + K2_v2_rec + v2_bf16_r1."""
+    def prefill_v2_stages(self, L, n, w_name, x8=True, v24=False):
+        """Track 2C / B2 moe_routed "fp8_prefill_v2" / "fp8_prefill_v24" (ops/moe_prefill_v2.py):
+        x8=True, v24=False (V2.3): K1_v2 -> AG -> K2_v2 -> v2_fp8_r1 -> chunk-tail [T + 256, H] RS[:S].
+        x8=True, v24=True  (V2.4): K1_v24 -> AG -> K2_v24_pre (flat_out) -> v24_pre_r1 -> exact power-of-2 [T, H] RS.
+        x8=False ("fp8_prefill_v2_bf16"): BF16 rows + K1 + rec_ag + K2_v2_rec + v2_bf16_r1."""
         x_name, world = f"{L}.mx", self.ecfg.world
         tn = [f"{n}.v2_{k}" for k in moe_prefill_v2.TABLE_NAMES]
         if x8:
-            def router_v2(env):
+            # V2.6 silicon-verified per-world winners (j523 EP16 & j524 EP32, torch_own shared):
+            #   EP16 (world=16): k1_v24 + ag_pkt + k2_v24_pre_ct + v25_base_pre_r1 (flat_out=False) + rs_buf
+            #   EP32 (world=32): k1_v24 + ag_pkt + k2_v24_m4_pre + v25_m4_pre_r1   (flat_out=True)  + rs_exact
+            use_m4 = bool(v24 and world != 16)
+            flat_v = bool(v24 and world != 16)
+            k1_v = "k1_v24" if v24 else "k1_v2"
+            k2_v = ("k2_v24_m4_pre" if use_m4 else "k2_v24_pre_ct") if v24 else "k2_v2"
+            exp_v = ("v25_m4_pre_r1" if use_m4 else "v25_base_pre_r1") if v24 else "v2_fp8_r1"
+
+            def router_v2(env, k1_v=k1_v, v24=v24):
                 assert self.sp(env), "fp8_prefill_v2: the world gather of sequence-parallel slices"
-                env[f"{n}.pkt_own"] = moe_prefill_v2.route_pack(env[x_name], env[w_name])
+                env[f"{n}.pkt_own"] = (moe_prefill_v2.route_pack(env[x_name], env[w_name], variant=k1_v)
+                                       if v24 else moe_prefill_v2.route_pack(env[x_name], env[w_name]))
 
             def pkt_ag(env):
                 env[f"{n}.pkt"] = _all_gather(env[f"{n}.pkt_own"], "world")
 
-            def mapping_v2(env):
-                for k, t in zip(tn, moe_prefill_v2.tables_v2(env[f"{n}.pkt"], env["moe_live"], env[w_name], world)):
+            def mapping_v2(env, k2_v=k2_v):
+                for k, t in zip(tn, moe_prefill_v2.tables_v2(env[f"{n}.pkt"], env["moe_live"], env[w_name], world,
+                                                             variant=k2_v)):
                     env[k] = t
 
-            def experts_v2(env):
-                env[f"{n}.part"] = moe_prefill_v2.experts_v2(env[f"{n}.pkt"], env[w_name], [env[k] for k in tn],
-                                                             variant="v2_fp8_r1")
+            def experts_v2(env, exp_v=exp_v, flat_out=flat_v):
+                env[f"{n}.part"] = (
+                    moe_prefill_v2.experts_v2(env[f"{n}.pkt"], env[w_name], [env[k] for k in tn],
+                                              variant=exp_v, flat_out=True)
+                    if flat_out else
+                    moe_prefill_v2.experts_v2(env[f"{n}.pkt"], env[w_name], [env[k] for k in tn], variant=exp_v)
+                )
 
             return [("router", "moe_router", router_v2, [x_name, w_name] + self.spr, [f"{n}.pkt_own"]),
                     ("ag", "all_gather", pkt_ag, [f"{n}.pkt_own"], [f"{n}.pkt"]),
@@ -830,10 +842,11 @@ class _Builder:
         x8 = getattr(routed_fn, "esplit_x8", False)
         prefill_v2 = getattr(routed_fn, "prefill_v2", False)
         v2_x8 = getattr(routed_fn, "prefill_v2_x8", False)
-        if prefill_v2:  # Track 2C unified prefill MoE V2: one layer's V2 kernels per region
+        v24 = getattr(routed_fn, "prefill_v24", False)
+        if prefill_v2:  # Track 2C/B2 unified prefill MoE V2/V2.4: one layer's V2 kernels per region
             assert own and self.rsag, "moe_routed fp8_prefill_v2: the sequence-parallel world block, shared own_rows"
             seg += 1
-            stages = self.prefill_v2_stages(L, n, w_name, x8=v2_x8)
+            stages = self.prefill_v2_stages(L, n, w_name, x8=v2_x8, v24=v24)
             compute = None
         elif esplit:  # plan 55's arm (ops/moe_esplit_pd.py): the block in a region of its own (one layer's kernels)
             assert own and self.rsag, "moe_routed fp8_esplit_pd: the sequence-parallel world block, shared own_rows"
@@ -921,19 +934,29 @@ class _Builder:
                 return moe_ops.moe_block(rows, env[w_name], imp["moe_router"], imp["moe_routed"], imp["moe_shared"],
                                          live=env["moe_live"])
         self.world_block(n, f"{L}.mx", out_name, compute, "moe_block", [w_name, "moe_live"], i, "mlp", seg,
-                         x_slice=self.rsag, dedup=False, stages=stages, tail=(esplit or prefill_v2),
+                         x_slice=self.rsag, dedup=False, stages=stages,
+                         tail=(esplit or (prefill_v2 and not (v24 and self.ecfg.world != 16))),
                          gather=not ((esplit and x8) or (prefill_v2 and v2_x8)))
         if own:
-            def shared_own(env):
-                w = env[w_name]
-                env[f"{n}.sh"] = sh_fn(env[f"{L}.mx"], w["sh_gate"], w["sh_up"], w["sh_down"], w["sh_gate_w"])
+            if getattr(sh_fn, "nki_own_add", False):
+                def shared_own_fused(env):
+                    w = env[w_name]
+                    env[f"{L}.my"] = moe_prefill_v2.shared_own_add(
+                        env[f"{L}.mx"], env[f"{L}.my_r"], w["sh_gate"], w["sh_up"], w["sh_down"], w["sh_gate_w"])
 
-            def post(env):
-                env[f"{L}.my"] = (env[f"{L}.my_r"].float() + env[f"{n}.sh"].float()).to(env[f"{L}.mx"].dtype)
+                self.add(f"{n}.shared", "moe_shared", shared_own_fused,
+                         [f"{L}.mx", f"{L}.my_r", w_name], [f"{L}.my"], i, "mlp", seg)
+            else:
+                def shared_own(env):
+                    w = env[w_name]
+                    env[f"{n}.sh"] = sh_fn(env[f"{L}.mx"], w["sh_gate"], w["sh_up"], w["sh_down"], w["sh_gate_w"])
 
-            self.add(f"{n}.shared", "moe_shared", shared_own, [f"{L}.mx", w_name], [f"{n}.sh"], i, "mlp", seg)
-            self.add(f"{n}.post", "moe_epilogue", post, [f"{L}.my_r", f"{n}.sh", f"{L}.mx"], [f"{L}.my"], i, "mlp",
-                     seg)
+                def post(env):
+                    env[f"{L}.my"] = (env[f"{L}.my_r"].float() + env[f"{n}.sh"].float()).to(env[f"{L}.mx"].dtype)
+
+                self.add(f"{n}.shared", "moe_shared", shared_own, [f"{L}.mx", w_name], [f"{n}.sh"], i, "mlp", seg)
+                self.add(f"{n}.post", "moe_epilogue", post, [f"{L}.my_r", f"{n}.sh", f"{L}.mx"], [f"{L}.my"], i, "mlp",
+                         seg)
         return seg  # the layer's later stages (the deferred combine) follow the block's region
 
     # ---- embedding (vocab parallel over the TP group)
@@ -1143,11 +1166,13 @@ class _Builder:
         qa = "prefill" if self.pre else "decode"
         if lw["kind"] == "gdn":
             dims = gdn_ops.gdn_dims(cfg, ecfg.tp)
-            if self.win and imp["gdn_prefill"] == "nki_wy":  # plan 40: one fused kernel over the step's windows
-                def gdn(env, L=L, dims=dims):  # (ops/gdn.py window layout: continued requests chain in the kernel)
+            if self.win and imp["gdn_prefill"] in ("nki_wy", "nki_wy_v2", "nki_wy_fused"):  # plan 40 / B2: fused window kernel
+                gp_impl = imp["gdn_prefill"]
+
+                def gdn(env, L=L, dims=dims, gp_impl=gp_impl):  # (ops/gdn.py window layout: continued requests chain in the kernel)
                     env[f"{L}.ay_part"] = gdn_ops.gdn_prefill_windows(
                         env[f"{L}.ax"], env[f"w.{L}.gdn"], env[f"gdn_conv.{L}"], env[f"gdn_ssm.{L}"], env["n_valid"],
-                        env["slot"], dims, self.win)
+                        env["slot"], dims, self.win, impl=gp_impl)
                 reads = [f"{L}.ax", f"w.{L}.gdn", f"gdn_conv.{L}", f"gdn_ssm.{L}", "slot", "n_valid"]
             elif self.win:  # one gdn_prefill per window, its slot / n_valid (state chains through the slot pools)
                 def gdn(env, L=L, dims=dims):

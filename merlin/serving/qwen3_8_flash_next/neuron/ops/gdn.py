@@ -167,8 +167,12 @@ def prepare_gdn_weights(w: dict, device, dtype=torch.bfloat16, impls=("torch",))
         d.update(_fused_block_weights(parts))
     if "nki_fused2" in impls:
         d.update(_fused2_weights(d))
-    if "nki_wy" in impls:
+    if any(x in impls for x in ("nki_wy", "nki_wy_v2", "nki_wy_fused", "nki_wy_fused_in")):
         d.update(_wy_weights(d))
+    if "nki_wy_fused_in" in impls:
+        d.update(wy_fused_weights(d))
+    elif "nki_wy_fused" in impls:
+        d.update(wy_post_weights(d))
     return {k: v.to(device) for k, v in d.items()}
 
 
@@ -745,8 +749,9 @@ def gdn_prefill(x, w, conv_pool, ssm_pool, slot, n_valid, dims: GDNDims, impl: s
     impl: "torch" (conv + chunked core in torch), "nki" (gdn_conv1d_prefill + gdn_cte) or "nki_wy" (plan 40's fused
     kernel: `gdn_prefill_windows` with one window; it writes ssm_pool itself, the consumed-pools contract).
     """
-    if impl == "nki_wy":
-        return gdn_prefill_windows(x, w, conv_pool, ssm_pool, n_valid.reshape(1), slot.reshape(1), dims, x.shape[0])
+    if impl in ("nki_wy", "nki_wy_v2", "nki_wy_fused"):
+        return gdn_prefill_windows(x, w, conv_pool, ssm_pool, n_valid.reshape(1), slot.reshape(1), dims, x.shape[0],
+                                   impl=impl)
     T = x.shape[0]
     mixed, z, b, a = gdn_in_proj_fused(x, w["qkvzba"], dims.conv_dim, dims.hv, dims.dv)
     conv_s, ssm_s = gdn_state_gather(conv_pool, ssm_pool, slot)
@@ -984,17 +989,100 @@ def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, conv_dtyp
 # TP8 (6 V heads) T 2048: <= 27 segments.
 
 
+def wy_masks_np():
+    """Constant WY mask pack [128, 11, 128] fp32 (pure numpy, matches gdn_prefill_nki.wy_masks_np; zero nki import)."""
+    import numpy as np
+
+    D = 128
+    levels = (1, 2, 4, 8, 16, 32, 64)
+    r = np.arange(D)[:, None]
+    c = np.arange(D)[None, :]
+    m = np.zeros((4 + len(levels), D, D), dtype=np.float32)
+    m[0] = r == c
+    m[1] = r > c
+    m[2] = np.where(c >= r, 0.0, -1.0e30)
+    m[3] = 1.0
+    for li, bs in enumerate(levels):
+        offt = ((r // (2 * bs)) == (c // (2 * bs))) & ((r % (2 * bs)) < bs) & ((c % (2 * bs)) >= bs)
+        m[4 + li] = (r == c).astype(np.float32) - offt.astype(np.float32)
+    return np.ascontiguousarray(m.transpose(1, 0, 2))
+
+
 def _wy_weights(d: dict) -> dict:
     """gdn_prefill_wy constants: conv taps channel-major [128, C/128, 4] fp32, the norm weight [128, 1], the per-head
     gate constants [HV, 2] = (dt_bias, -exp(A_log)) and the kernel's mask pack [128, NMASK, 128] fp32."""
-    from .gdn_prefill_nki import wy_masks_np
-
     conv = d["conv"].float()
     C, K = conv.shape
     return {"conv_cm": conv.reshape(C // 128, 128, K).permute(1, 0, 2).contiguous(),
             "wy_nw": d["norm"].float().reshape(128, 1).contiguous(),
             "wy_gx": torch.stack([d["dt_bias"].float(), -torch.exp(d["A_log"].float())], dim=1).contiguous(),
             "wy_masks": torch.from_numpy(wy_masks_np())}
+
+
+def wy_post_weights(d: dict) -> dict:
+    """Pure-BF16 LNC2-split out_proj weight (`wy_wo [2, 128, HV, H//2]`, own VP heads first) for
+    `gdn_prefill_post_wy_v2` (ZERO extra in_proj weight copies; only 7.8 MB/layer at TP4!)."""
+    out_w = d["out"].to(torch.bfloat16)
+    H = out_w.shape[0]
+    HO = H // WY_GRID
+    HV = d["A_log"].shape[0]
+    VP = HV // WY_GRID
+    assert H % (WY_GRID * 128) == 0 and HV % WY_GRID == 0, (H, HV)
+    wo = []
+    for p in range(WY_GRID):
+        op = out_w[p * HO:(p + 1) * HO].reshape(HO, HV, 128)
+        if p == 1:
+            op = torch.cat([op[:, VP:, :], op[:, :VP, :]], dim=1)
+        wo.append(op.permute(2, 1, 0).contiguous())
+    return {"wy_wo": torch.stack(wo, dim=0).contiguous()}
+
+
+def wy_fused_weights(d: dict) -> dict:
+    """Pure-BF16 LNC2-split weight tensors for `gdn_prefill_fused_wy_v2` (Track B2; zero FP8 weight quantization).
+    Re-packs `qkvzba` and `out` offline into program-major tile layouts:
+      - `wy_wi_qkvba`: `[2, 128, KH, NTL*128 + 2*BA_PAD]` BF16 (`q | k | v | b_pad8 | a_pad8`)
+      - `wy_wi_z`    : `[2, 128, KH, VP*128]` BF16
+      - `wy_wo`      : `[2, 128, HV, H//2]` BF16 (program p's own VP heads first, then peer's VP heads)."""
+    BA_PAD = 8
+    qkvzba = d["qkvzba"].to(torch.bfloat16)
+    out_w = d["out"].to(torch.bfloat16)
+    H = qkvzba.shape[1]
+    KH = H // 128
+    HO = H // WY_GRID
+    HV = d["A_log"].shape[0]
+    VP = HV // WY_GRID
+    C3 = d["conv"].shape[0]
+    HK = (C3 - HV * 128) // (2 * 128)
+    KP = HK // WY_GRID
+    assert VP <= BA_PAD and HK % WY_GRID == 0 and H % (WY_GRID * 128) == 0, (H, HK, HV)
+
+    q_w = qkvzba[0:HK * 128].reshape(HK, 128, H)
+    k_w = qkvzba[HK * 128:2 * HK * 128].reshape(HK, 128, H)
+    v_w = qkvzba[2 * HK * 128:C3].reshape(HV, 128, H)
+    z_w = qkvzba[C3:C3 + HV * 128].reshape(HV, 128, H)
+    b_w = qkvzba[C3 + HV * 128:C3 + HV * 128 + HV]
+    a_w = qkvzba[C3 + HV * 128 + HV:C3 + HV * 128 + 2 * HV]
+
+    wi_qkvba, wi_z, wo = [], [], []
+    for p in range(WY_GRID):
+        qp = q_w[p * KP:(p + 1) * KP].reshape(KP * 128, H)
+        kp = k_w[p * KP:(p + 1) * KP].reshape(KP * 128, H)
+        vp = v_w[p * VP:(p + 1) * VP].reshape(VP * 128, H)
+        bp = F.pad(b_w[p * VP:(p + 1) * VP], (0, 0, 0, BA_PAD - VP))
+        ap = F.pad(a_w[p * VP:(p + 1) * VP], (0, 0, 0, BA_PAD - VP))
+        cat = torch.cat([qp, kp, vp, bp, ap], dim=0)
+        wi_qkvba.append(cat.reshape(-1, KH, 128).permute(2, 1, 0).contiguous())
+        zp = z_w[p * VP:(p + 1) * VP].reshape(VP * 128, H)
+        wi_z.append(zp.reshape(-1, KH, 128).permute(2, 1, 0).contiguous())
+        op = out_w[p * HO:(p + 1) * HO].reshape(HO, HV, 128)
+        if p == 1:
+            op = torch.cat([op[:, VP:, :], op[:, :VP, :]], dim=1)
+        wo.append(op.permute(2, 1, 0).contiguous())
+    return {
+        "wy_wi_qkvba": torch.stack(wi_qkvba, dim=0).contiguous(),
+        "wy_wi_z": torch.stack(wi_z, dim=0).contiguous(),
+        "wy_wo": torch.stack(wo, dim=0).contiguous(),
+    }
 
 
 _KWY: dict = {}
@@ -1009,6 +1097,39 @@ def _wy_kernel():
 
         _KWY["k"] = wrap_nki(nki.jit(K.gdn_prefill_wy_packed))
     return _KWY["k"]
+
+
+def _wy_v2_kernel(name: str = "wy_v2_cpw4"):
+    if name not in _KWY:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import gdn_prefill_v2_nki as KV2
+
+        _KWY[name] = wrap_nki(nki.jit(KV2.WY_V2_VARIANTS[name]))
+    return _KWY[name]
+
+
+def _wy_post_kernel(name: str = "wy_post_cpw4"):
+    if name not in _KWY:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import gdn_prefill_v2_nki as KV2
+
+        _KWY[name] = wrap_nki(nki.jit(KV2.WY_POST_VARIANTS[name]))
+    return _KWY[name]
+
+
+def _wy_fused_kernel(name: str = "wy_fused_cpw4"):
+    if name not in _KWY:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import gdn_prefill_v2_nki as KV2
+
+        _KWY[name] = wrap_nki(nki.jit(KV2.WY_FUSED_VARIANTS[name]))
+    return _KWY[name]
 
 
 def wy_num_chunks(T: int, ns: int) -> int:
@@ -1151,10 +1272,13 @@ def gdn_prefill_varlen(x, w, conv_pool, ssm_pool, seg_len, seg_slot, dims: GDNDi
 # write slot 0 only.
 
 
-def wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw: int):
-    """gdn_prefill_wy_packed's arguments (aligned layout) for the window layout above (device-side torch ops, static
-    shapes). x [T, H] bf16, n_valid / slot [W] int64. Returns (args, aux): aux = dict(wslot [W] (conv write slots),
-    new_conv [W, C3, 3] in conv_pool's dtype, f / last / nv [NC] (the chunk tables, for tests))."""
+def wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw: int,
+                     ssm_at_window_end: bool = False):
+    """gdn_prefill_wy_packed / gdn_prefill_wy_v2 arguments (aligned layout) for the window layout above (device-side
+    torch ops, static shapes). x [T, H] bf16, n_valid / slot [W] int64. Returns (args, aux): aux = dict(wslot [W],
+    new_conv [W, C3, 3] in conv_pool's dtype, f / last / nv [NC]).
+    When `ssm_at_window_end=True` (for `nki_wy_v2` with `cpw > 1`), `sslot` carries `wslot` at `j == cpw - 1`
+    instead of `last`, matching the kernel's static 75% SSM store skip (exact FP32 identity across pad chunks)."""
     T, H = x.shape
     W = n_valid.numel()
     assert Tw % 128 == 0 and T == W * Tw, f"gdn_prefill_windows: T={T}, {W} windows of {Tw}"
@@ -1171,6 +1295,8 @@ def wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw
     no = torch.zeros(1, dtype=torch.bool, device=dev)
     cont = live & torch.cat([no, live[:-1]]) & torch.cat([no, slw[1:] == slw[:-1]]) & (slw != 0)  # continues w - 1
     contn = torch.cat([cont[1:], no])  # continued by w + 1
+    wr = live & ~contn  # the conv / ssm write of a chain's last window
+    wslot = torch.where(wr, slw, torch.zeros_like(slw))
     c = torch.arange(nc, device=dev, dtype=torch.int64)
     wc, j = torch.div(c, cpw, rounding_mode="floor"), c % cpw
     nv = (nvw[wc] - j * 128).clamp(0, 128)
@@ -1178,21 +1304,23 @@ def wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw
     f = (j == 0) & live[wc] & ~cont[wc]
     last = live[wc] & (j == nch[wc] - 1) & ~contn[wc]
     lslot = slw[wc]
-    sslot = torch.where(last, lslot, torch.zeros_like(lslot))
+    if ssm_at_window_end:
+        sslot = torch.where((j == cpw - 1) & wr[wc], slw[wc], torch.zeros_like(lslot))
+    else:
+        sslot = torch.where(last, lslot, torch.zeros_like(lslot))
     yT = torch.matmul(w["qkvzba"], x.t())  # [Cin, T]: the aligned layout (GEMM N = T)
     y3 = yT[:C3].reshape(C3, nc, 128)
     prev = torch.cat([y3[:, :1, 125:128], y3[:, :-1, 125:128]], dim=1)  # the previous chunk's last 3 inputs
-    cs = conv_pool[lslot].to(torch.bfloat16).permute(1, 0, 2)  # [C3, NC, 3] each chunk's slot conv state
+    # Gather conv_pool[slw] ONCE ([W, C3, 3]) and reuse for both `cs` and `oldtap`!
+    cs_w = conv_pool[slw].to(torch.bfloat16)  # [W, C3, 3]
+    cs = cs_w.unsqueeze(1).expand(W, cpw, C3, 3).reshape(nc, C3, 3).permute(1, 0, 2)  # [C3, NC, 3]
     pre = torch.where(f.reshape(1, nc, 1), cs, prev).contiguous()
-    # conv state after each window: the last 3 raw inputs of [slot state | tokens]; a continued window's history is the
-    # previous (full) window's rows
+    # conv state after each window: the last 3 raw inputs of [slot state | tokens]
     jj = nvw.reshape(W, 1) - 3 + torch.arange(3, device=dev, dtype=torch.int64).reshape(1, 3)
     colx = (torch.arange(W, device=dev, dtype=torch.int64).reshape(W, 1) * Tw + jj).clamp(0, T - 1)
     fromx = yT[:C3].index_select(1, colx.reshape(-1)).reshape(C3, W, 3).permute(1, 0, 2)
-    oldtap = conv_pool[slw].to(torch.bfloat16).gather(2, (3 + jj).clamp(0, 2).reshape(W, 1, 3).expand(W, C3, 3))
+    oldtap = cs_w.gather(2, (3 + jj).clamp(0, 2).reshape(W, 1, 3).expand(W, C3, 3))
     new_conv = torch.where(((jj >= 0) | cont.reshape(W, 1)).reshape(W, 1, 3), fromx, oldtap).to(conv_pool.dtype)
-    wr = live & ~contn  # the conv write of a chain's last window; the others write slot 0's own value back (no race)
-    wslot = torch.where(wr, slw, torch.zeros_like(slw))
     new_conv = torch.where(wr.reshape(W, 1, 1), new_conv, conv_pool[0:1].expand(W, C3, 3))
     t = torch.arange(128, device=dev, dtype=torch.int64)
     vmask = (t.reshape(1, 1, 128) < nv.reshape(nc, 1, 1)).to(torch.float32).expand(nc, vp, 128)
@@ -1206,10 +1334,134 @@ def wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw
     return args, dict(wslot=wslot, new_conv=new_conv, f=f, last=last, nv=nv)
 
 
-def gdn_prefill_windows(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw: int):
-    """Whole GDN mixer of a window step (impl "nki_wy", layout above): x [T, H] bf16, n_valid / slot [W] int64.
-    Returns y [T, H] (TP partial sum; padding rows finite garbage). Consumed-pools contract as gdn_prefill_varlen
-    (the kernel writes ssm_pool itself; conv_pool by index_put)."""
+def wy_fused_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw: int):
+    """Arguments for `gdn_prefill_fused_wy_v2` (Track B2: ZERO `yT`, ZERO `x.t()`, ZERO `index_select`)."""
+    T, H = x.shape
+    W = n_valid.numel()
+    assert Tw % 128 == 0 and T == W * Tw, f"gdn_prefill_fused_wy_v2: T={T}, {W} windows of {Tw}"
+    cpw, nc = Tw // 128, T // 128
+    hb = min(2, cpw)
+    hb_per_w = cpw // hb
+    nhb = nc // hb
+    t_hb = hb * 128
+    hv = w["wy_gx"].shape[0]
+    vp = hv // WY_GRID
+    S = ssm_pool.shape[0]
+    dev = x.device
+    nvw = n_valid.reshape(-1).to(torch.int64)
+    slw = slot.reshape(-1).to(torch.int64).clamp(0, S - 1)
+    live = nvw > 0
+    no = torch.zeros(1, dtype=torch.bool, device=dev)
+    cont = live & torch.cat([no, live[:-1]]) & torch.cat([no, slw[1:] == slw[:-1]]) & (slw != 0)
+    contn = torch.cat([cont[1:], no])
+    wr = live & ~contn
+    wslot = torch.where(wr, slw, torch.zeros_like(slw))
+    fw = live & ~cont  # [W]
+    c = torch.arange(nc, device=dev, dtype=torch.int64)
+    wc, j = torch.div(c, cpw, rounding_mode="floor"), c % cpw
+    nv = (nvw[wc] - j * 128).clamp(0, 128)
+    t = torch.arange(128, device=dev, dtype=torch.int64)
+    vmask = (t.reshape(1, 1, 128) < nv.reshape(1, nc, 1)).to(torch.float32).expand(vp, nc, 128).contiguous()
+    ffw = fw.to(torch.float32)
+    cf = torch.stack([ffw, 1.0 - ffw]).reshape(1, 2, W).expand(128, 2, W).contiguous()
+    gaux = w["wy_gx"].reshape(WY_GRID, vp, 2).contiguous()
+    hb_idx = torch.arange(nhb, device=dev, dtype=torch.int64)
+    hw_idx = torch.div(hb_idx, hb_per_w, rounding_mode="floor")
+    hj_idx = hb_idx % hb_per_w
+    nv_hb = (nvw[hw_idx] - hj_idx * t_hb).clamp(0, t_hb)
+    pos = torch.arange(t_hb + 3, device=dev, dtype=torch.int64).reshape(1, 1, t_hb + 3)
+    tap = torch.arange(3, device=dev, dtype=torch.int64).reshape(1, 3, 1)
+    cmask = (pos == (nv_hb.reshape(nhb, 1, 1) + tap)).to(torch.bfloat16).contiguous()
+    slots = torch.cat([slw, wslot]).to(torch.int32).reshape(1, 2 * W)
+    args = (x.contiguous(), w["wy_wi_qkvba"], w["wy_wi_z"], w["wy_wo"], conv_pool, ssm_pool.view(S, -1),
+            vmask, cf, gaux, w["conv_cm"], w["wy_nw"], w["wy_masks"], cmask, slots)
+    return args, dict(wslot=wslot, wr=wr, fw=fw, nv=nv, cpw=cpw)
+
+
+def wy_post_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw: int):
+    """Arguments for V4 `gdn_prefill_post_wy_v2` (XLA `in_proj` `yT` + fused NKI 6-col new_conv/WY_V4/out_proj).
+    ZERO `pre`, ZERO `index_select`, ZERO XLA `conv_pool[slw]` gather, ZERO `yh` HBM round-trip!"""
+    T, H = x.shape
+    W = n_valid.numel()
+    assert Tw % 128 == 0 and T == W * Tw, f"gdn_prefill_post_wy_v2: T={T}, {W} windows of {Tw}"
+    cpw, nc = Tw // 128, T // 128
+    hv = w["wy_gx"].shape[0]
+    vp = hv // WY_GRID
+    assert vp * nc <= 128, f"gdn_prefill_post_wy_v2: {nc} chunks x {vp} V heads exceed 128 gate rows"
+    S = ssm_pool.shape[0]
+    dev = x.device
+    nvw = n_valid.reshape(-1).to(torch.int64)
+    slw = slot.reshape(-1).to(torch.int64).clamp(0, S - 1)
+    live = nvw > 0
+    no = torch.zeros(1, dtype=torch.bool, device=dev)
+    cont = live & torch.cat([no, live[:-1]]) & torch.cat([no, slw[1:] == slw[:-1]]) & (slw != 0)
+    contn = torch.cat([cont[1:], no])
+    wr = live & ~contn
+    wslot = torch.where(wr, slw, torch.zeros_like(slw))
+    fw = live & ~cont  # [W]
+    c = torch.arange(nc, device=dev, dtype=torch.int64)
+    wc, j = torch.div(c, cpw, rounding_mode="floor"), c % cpw
+    nv = (nvw[wc] - j * 128).clamp(0, 128)
+    t = torch.arange(128, device=dev, dtype=torch.int64)
+    vmask = (t.reshape(1, 1, 128) < nv.reshape(nc, 1, 1)).to(torch.float32).expand(nc, vp, 128)
+    vmask = vmask.reshape(nc * vp, 128).contiguous()
+    ffw = fw.to(torch.float32)
+    cf = torch.stack([ffw, 1.0 - ffw]).reshape(1, 2, W).expand(128, 2, W).contiguous()
+    gaux = w["wy_gx"].reshape(WY_GRID, 1, vp, 2).expand(WY_GRID, nc, vp, 2).reshape(WY_GRID, nc * vp, 2).contiguous()
+    # Exact 6-col new_conv blend [win_pre (0..2) | yT[:, conv_off : conv_off + 3] (3..5)]
+    conv_off = torch.arange(W, device=dev, dtype=torch.int64) * Tw + (nvw - 3).clamp(min=0)
+    eff = nvw.clamp(max=3)
+    j6 = torch.arange(6, device=dev, dtype=torch.int64).reshape(1, 1, 6)
+    tap = torch.arange(3, device=dev, dtype=torch.int64).reshape(1, 3, 1)
+    cmask = (j6 == (eff.reshape(W, 1, 1) + tap)).to(torch.float32).contiguous()
+    slots = torch.cat([slw, wslot, conv_off]).to(torch.int32).reshape(1, 3 * W)
+    yT = torch.matmul(w["qkvzba"], x.t())  # fast XLA in_proj (~361 us, loads 21.1 MB weight ONCE)
+    args = (yT, w["wy_wo"], conv_pool, ssm_pool.view(S, -1), vmask, cf, gaux, w["conv_cm"],
+            w["wy_nw"], w["wy_masks"], cmask, slots)
+    return args, dict(wslot=wslot, wr=wr, fw=fw, nv=nv, cpw=cpw, conv_off=conv_off)
+
+
+def gdn_prefill_windows(x, w, conv_pool, ssm_pool, n_valid, slot, dims: GDNDims, Tw: int,
+                        impl: str = "nki_wy"):
+    """Whole GDN mixer of a window step (impl "nki_wy" | "nki_wy_v2" | "nki_wy_fused"):
+    x [T, H] bf16, n_valid / slot [W] int64. Returns y [T, H] (TP partial sum)."""
+    cpw = Tw // 128
+    if impl in ("nki_wy_fused", "nki_wy_post_base", "nki_wy_post_ilv", "nki_wy_post_q64", "nki_wy_post_q64tr"):
+        assert cpw in (1, 4), f"{impl} supports Tw in (128, 512) (cpw in (1, 4)), got Tw={Tw}"
+        if cpw == 1:
+            kname = "wy_post_cpw1"
+        elif impl == "nki_wy_post_base":
+            kname = "wy_post_base_cpw4"
+        elif impl == "nki_wy_post_q64":
+            kname = "wy_post_q64_cpw4"
+        elif impl == "nki_wy_post_q64tr":
+            kname = "wy_post_q64tr_cpw4"
+        else:
+            kname = "wy_post_ilv_cpw4"
+        args, aux = wy_post_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims, Tw)
+        y_out, new_conv_raw = _wy_post_kernel(kname)[WY_GRID](*args)
+        conv_pool[aux["wslot"]] = new_conv_raw.to(conv_pool.dtype)
+        return y_out
+    if impl == "nki_wy_fused_in":
+        assert cpw in (1, 4), f"nki_wy_fused_in supports Tw in (128, 512) (cpw in (1, 4)), got Tw={Tw}"
+        kname = f"wy_fused_cpw{cpw}"
+        args, aux = wy_fused_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims, Tw)
+        y_out, new_conv_raw = _wy_fused_kernel(kname)[WY_GRID](*args)
+        conv_pool[aux["wslot"]] = new_conv_raw.to(conv_pool.dtype)
+        return y_out
+    if impl in ("nki_wy_v2", "nki_wy_v2_q64", "nki_wy_v2_q64tr"):
+        use_cpw = cpw if cpw in (1, 4) else 1
+        args, aux = wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims, Tw,
+                                     ssm_at_window_end=(use_cpw > 1))
+        if use_cpw == 4 and impl == "nki_wy_v2_q64":
+            kname = "wy_v2_q64_cpw4"
+        elif use_cpw == 4 and impl == "nki_wy_v2_q64tr":
+            kname = "wy_v2_q64tr_cpw4"
+        else:
+            kname = f"wy_v2_cpw{use_cpw}"
+        yh = _wy_v2_kernel(kname)[WY_GRID](*args)
+        conv_pool[aux["wslot"]] = aux["new_conv"]
+        return F.linear(yh, w["out"])
     args, aux = wy_window_inputs(x, w, conv_pool, ssm_pool, n_valid, slot, dims, Tw)
     yh = _wy_kernel()[WY_GRID](*args)  # [T, HV dv] aligned rows = the window rows
     conv_pool[aux["wslot"]] = aux["new_conv"]
@@ -1226,7 +1478,7 @@ WY_WINDOW_CASES = (
 
 def prefill_wy_window_self_test(w, dims: GDNDims, device, T: int = 2048, Tw: int = 512, cases=None, run=None,
                                 log=print, nki_control: bool = True, conv_dtype=torch.bfloat16,
-                                ssm_dtype=torch.float32) -> dict:
+                                ssm_dtype=torch.float32, impl: str = "nki_wy") -> dict:
     """Self-test of impl "nki_wy" in the window layout (gdn_prefill_windows) at the engine's step shape (T = 4 Tw;
     the cases' lengths are for Tw = 512, scaled by Tw / 512 otherwise): per case (continued requests, partial and pad
     windows, fresh and non-zero incoming states) the fused window step against (a) the fp32 CPU reference per request
@@ -1255,7 +1507,7 @@ def prefill_wy_window_self_test(w, dims: GDNDims, device, T: int = 2048, Tw: int
     w32 = {k: v.float() for k, v in w_cpu.items()}
 
     def fn(x, c, s, nv, sl):
-        return gdn_prefill_windows(x, w, c, s, nv, sl, dims, Tw).contiguous()
+        return gdn_prefill_windows(x, w, c, s, nv, sl, dims, Tw, impl=impl).contiguous()
 
     def fn2(x, c, s, slot, nvl):
         return gdn_prefill(x, w, c, s, slot, nvl, dims, impl="nki").contiguous()
@@ -1311,10 +1563,10 @@ def prefill_wy_window_self_test(w, dims: GDNDims, device, T: int = 2048, Tw: int
         for k, v in res.items():
             if k.startswith(("rel_", "vs_")):
                 worst[k] = max(worst.get(k, 0.0), v)
-    log(f"gdn_prefill nki_wy window self-test (T={T} Tw={Tw} tp heads {dims.hk}/{dims.hv} "
+    log(f"gdn_prefill {impl} window self-test (T={T} Tw={Tw} tp heads {dims.hk}/{dims.hv} "
         f"ssm {str(ssm_dtype).split('.')[-1]}) {'ok' if ok else 'FAILED'}: worst {worst}")
     if not ok:
-        raise RuntimeError(f"gdn_prefill nki_wy window self-test failed: {out}")
+        raise RuntimeError(f"gdn_prefill {impl} window self-test failed: {out}")
     return {"ok": bool(ok), "worst": worst, "cases": out}
 
 
@@ -1442,6 +1694,9 @@ IMPLS: dict[str, dict] = {
     "gdn_prefill": {
         "torch": lambda *a, **k: gdn_prefill(*a, impl="torch", **k),
         "nki": lambda *a, **k: gdn_prefill(*a, impl="nki", **k),
+        "nki_wy": lambda *a, **k: gdn_prefill(*a, impl="nki_wy", **k),
+        "nki_wy_v2": lambda *a, **k: gdn_prefill(*a, impl="nki_wy_v2", **k),
+        "nki_wy_fused": lambda *a, **k: gdn_prefill(*a, impl="nki_wy_fused", **k),
     },
     "gdn_decode": {
         "torch": lambda *a, **k: gdn_decode(*a, impl="torch", **k),
