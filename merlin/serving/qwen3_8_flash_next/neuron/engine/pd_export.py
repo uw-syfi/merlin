@@ -83,7 +83,7 @@ import time
 import torch
 
 from . import decode_pd
-from .pd_wire import STATE_POOLS, ple_window_rows
+from .pd_wire import STATE_POOLS, ple_shard_factor, ple_window_rows
 
 LAYOUT_VERSION = "qwen-pd-export/2"
 BLOCK = 32
@@ -118,6 +118,27 @@ def ring_put(rings: list, blk, slot, rows: list):
     return blk + 0
 
 
+def comp_slot_put(cs_pools: list, slot_idx, lb_idx, rows: list):
+    """In-place 2-index put into F3 `comp_slot [S_COMP, MAX_NLB, 8, 128]`: `cs_pools[i][slot_idx, lb_idx] = rows[i]`.
+    Padding entries use `slot_idx = 0, lb_idx = 0` (pad slot 0) with zero rows (never aliases via `.view(-1)`)."""
+    for p, x in zip(cs_pools, rows):
+        p[slot_idx, lb_idx] = x
+    return lb_idx + 0
+
+
+def comp_slot_fill(comp_pools: list, cs_pools: list, src_idx, dst_slot, dst_lb):
+    """Device-to-device gather `comp_pools[i][src_idx] -> cs_pools[i][dst_slot, dst_lb]` (zero host copy).
+    Used for retained-prefix hits (`c0 > 0`), prefix forks, and decode-engine prefill chunks."""
+    for cp, cs in zip(comp_pools, cs_pools):
+        cs[dst_slot, dst_lb] = cp[src_idx]
+    return dst_lb + 0
+
+
+def _has_comp_slot(pools: dict) -> bool:
+    qk = _qsa_keys(pools)
+    return bool(qk) and ("comp_slot" in pools[qk[0]])
+
+
 def _layer_name(key: str) -> str:
     return key.split(".", 1)[1]  # "qsa_cache.L3" -> "L3"
 
@@ -137,24 +158,49 @@ def _state_keys(pools: dict) -> list[str]:
     return sorted((k for k in pools if k.startswith(STATE_POOLS)), key=lambda k: (_layer_order(k), k))
 
 
+def _ple_shard(eng) -> int:
+    return ple_shard_factor(eng.ecfg, getattr(getattr(eng, "cfg", None), "hc_count", 4))
+
+
 def _record_state(eng, key: str, t):
-    """A pool's state row -> the record's: the PLE window's extra rows (EngineConfig.ple_window) dropped."""
-    w = ple_window_rows(eng.ecfg)
-    return t[:t.shape[0] - w] if w and key.startswith("ple_conv.") else t
+    """A pool's state row -> the record's: the PLE window's extra rows (EngineConfig.ple_window) dropped, and a
+    TP-stream-sharded PLE conv pool placed in its rank's stream slice of the full wire tensor (zeros elsewhere)."""
+    if key.startswith("ple_conv."):
+        w = ple_window_rows(eng.ecfg)
+        if w:
+            t = t[:t.shape[0] - w]
+        f = _ple_shard(eng)
+        if f > 1:
+            c_loc = t.shape[-1]
+            out = t.new_zeros(tuple(t.shape[:-1]) + (c_loc * f,))
+            s = eng.tp_rank * c_loc
+            out[..., s:s + c_loc] = t
+            return out
+    return t
 
 
 def _record_shape(eng, key: str, pool) -> tuple:
-    shape = tuple(pool.shape[1:])
-    w = ple_window_rows(eng.ecfg) if key.startswith("ple_conv.") else 0
-    return (shape[0] - w,) + shape[1:]
+    shape = list(pool.shape[1:])
+    if key.startswith("ple_conv."):
+        shape[0] -= ple_window_rows(eng.ecfg)
+        f = _ple_shard(eng)
+        if f > 1 and len(shape) >= 2:
+            shape[-1] *= f
+    return tuple(shape)
 
 
 def _pool_state(eng, key: str, t):
-    """The record's state row -> the pool's: the PLE window's rows past the state zero (a fresh request's first verify
-    reads rows [0, Ls) at acc 0: decode_pd.ple_window_rows)."""
-    w = ple_window_rows(eng.ecfg)
-    if w and key.startswith("ple_conv."):
-        return torch.cat([t, t.new_zeros((w,) + tuple(t.shape[1:]))], 0)
+    """The record's state row -> the pool's: slices a TP-stream-sharded PLE conv state to this rank's streams, then
+    pads the PLE window's extra rows with zeros (a fresh request's first verify reads rows [0, Ls) at acc 0)."""
+    if key.startswith("ple_conv."):
+        f = _ple_shard(eng)
+        if f > 1:
+            c_loc = t.shape[-1] // f
+            s = eng.tp_rank * c_loc
+            t = t[..., s:s + c_loc].contiguous()
+        w = ple_window_rows(eng.ecfg)
+        if w:
+            return torch.cat([t, t.new_zeros((w,) + tuple(t.shape[1:]))], 0)
     return t
 
 
@@ -194,8 +240,45 @@ def _regions(eng, compile_fn) -> dict:
     if reg is None:
         reg = eng._pd_regions = {n: compile_fn(f) for n, f in (("take", rows_take), ("put", rows_put),
                                                                  ("ring_take", ring_take), ("ring_put", ring_put),
-                                                                 ("g1_win", g1_windows))}
+                                                                 ("g1_win", g1_windows),
+                                                                 ("cs_put", comp_slot_put),
+                                                                 ("cs_fill", comp_slot_fill))}
     return reg
+
+
+def sync_comp_slot_from_paged(eng, r, j0: int, j1: int, *, compile_fn, wait_fn=None, chunk: int = CHUNK) -> None:
+    """Populate `comp_slot[r.comp_slot, j // S]` from paged `comp[r.blocks[j] // S]` for this shard's logical blocks
+    `j in [j0, j1)` via compiled fixed-chunk D2D `cs_fill` (zero host copies; no-op if `comp_slot` is off)."""
+    if r.group != eng.own or not getattr(r, "comp_slot", 0):
+        return
+    pools = eng.state.pools
+    if not _has_comp_slot(pools):
+        return
+    S, s = eng.kv_shards, eng.kv_shard
+    own = _own_blocks(j0, j1, S, s)
+    if not own:
+        return
+    qk = _qsa_keys(pools)
+    comp_pools = [pools[k]["comp"] for k in qk]
+    cs_pools = [pools[k]["comp_slot"] for k in qk]
+    max_nlb = cs_pools[0].shape[1]
+    local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own]
+    lbs = [j // S if S > 1 else j for j in own]
+    assert lbs[-1] < max_nlb, f"sync_comp_slot_from_paged: lb {lbs[-1]} >= MAX_NLB {max_nlb}"
+    reg = _regions(eng, compile_fn)
+    out = None
+    for ci, c in enumerate(range(0, len(local), chunk)):
+        ids = local[c:c + chunk]
+        lb_c = lbs[c:c + chunk]
+        n = len(ids)
+        pad = chunk - n
+        src_idx = eng._h2d(torch.tensor(ids + [0] * pad, dtype=torch.int64))
+        dst_slot = eng._h2d(torch.tensor([r.comp_slot] * n + [0] * pad, dtype=torch.int64))
+        dst_lb = eng._h2d(torch.tensor(lb_c + [0] * pad, dtype=torch.int64))
+        out = reg["cs_fill"](comp_pools, cs_pools, src_idx, dst_slot, dst_lb)
+        _launched(eng)
+        if wait_fn is not None and ((ci + 1) % 16 == 0 or c + chunk >= len(local)):
+            wait_fn(out)
 
 
 def _launched(eng):
@@ -382,6 +465,12 @@ def import_request(eng, rec: dict, *, group: int | None = None, r=None, rid=None
         pools = eng.state.pools
         reg = _regions(eng, compile_fn)
         qk, names, local, rows = _import_rows(eng, rec, r)
+        has_cs = _has_comp_slot(pools) and getattr(r, "comp_slot", 0) > 0
+        cs_pools = [pools[k]["comp_slot"] for k in qk] if has_cs else []
+        own_lb = ([j // S if S > 1 else j for j in rec["kv"][names[0]]["block_pos"].tolist()]
+                  if (has_cs and names) else [])
+        if has_cs and prefix is not None and m["c0"] > 0:
+            sync_comp_slot_from_paged(eng, r, 0, m["c0"] // BLOCK, compile_fn=compile_fn, wait_fn=wait_fn, chunk=chunk)
         kv_pools = [pools[k][kind] for k in qk for kind in KINDS]
         for c in range(0, len(local), chunk):
             ids = local[c:c + chunk]
@@ -392,6 +481,11 @@ def import_request(eng, rec: dict, *, group: int | None = None, r=None, rid=None
                              x[c:c + n].contiguous()) for x in rows]
             out = reg["put"](kv_pools, idx, part)
             _launched(eng)
+            if has_cs:
+                slot_v = eng._h2d(torch.tensor([r.comp_slot] * n + [0] * pad, dtype=torch.int64))
+                lb_v = eng._h2d(torch.tensor(own_lb[c:c + n] + [0] * pad, dtype=torch.int64))
+                out = reg["cs_put"](cs_pools, slot_v, lb_v, part[2::3])
+                _launched(eng)
             if wait_fn is not None:
                 wait_fn(out)  # the staged rows stay referenced until the scatter has read them
         ok = rec["open_keys"]
@@ -434,7 +528,8 @@ class ImportJob:
     """One request's import under ImportStager (engine-owned; the caller schedules its chunks 0 .. n_chunks - 1 and
     then its final round)."""
 
-    __slots__ = ("r", "own", "n_chunks", "open", "local", "rows", "opos", "olb", "oraws", "state")
+    __slots__ = ("r", "own", "n_chunks", "n_pre_chunks", "open", "local", "own_lb", "pre_local", "pre_lb", "rows",
+                 "opos", "olb", "oraws", "state")
 
 
 class ImportStager:
@@ -465,6 +560,9 @@ class ImportStager:
         self.qk = _qsa_keys(pools)
         self.names = [_layer_name(k) for k in self.qk]
         self.kv_pools = [pools[k][kind] for k in self.qk for kind in KINDS]
+        self.has_cs = _has_comp_slot(pools)
+        self.comp_pools = [pools[k]["comp"] for k in self.qk] if self.has_cs else []
+        self.cs_pools = [pools[k]["comp_slot"] for k in self.qk] if self.has_cs else []
         self.sk = _state_keys(pools)
         self.st_pools = [pools[k] for k in self.sk]
         self.raw_pools = [pools[k]["raw"] for k in self.qk]
@@ -479,7 +577,9 @@ class ImportStager:
         self.sets = []
         for _ in range(2):
             chunks = [dict(idx=dz((C,), torch.int64), rows=[dz((C,) + tuple(p.shape[1:]), p.dtype)
-                                                              for p in self.kv_pools]) for _ in range(per_step)]
+                                                              for p in self.kv_pools],
+                           **({"cs_slot": dz((C,), torch.int64), "cs_lb": dz((C,), torch.int64)}
+                              if self.has_cs else {})) for _ in range(per_step)]
             fin = dict(dst=dz((1,), torch.int64), st=[dz((1,) + tuple(p.shape[1:]), p.dtype) for p in self.st_pools],
                        blk=dz((OPEN_MAX,), torch.int64), slot=dz((OPEN_MAX,), torch.int64),
                        raws=[dz((OPEN_MAX, p.shape[2]), p.dtype) for p in self.raw_pools])
@@ -488,7 +588,8 @@ class ImportStager:
         self.pad_hi = [[0] * per_step for _ in range(2)]
         self.hold = [[], []]
         self.last = None
-        self.chunk_bytes = sum(C * p[0].numel() * p.element_size() for p in self.kv_pools) + 8 * C
+        self.chunk_bytes = sum(C * p[0].numel() * p.element_size() for p in self.kv_pools) + (
+            24 * C if self.has_cs else 8 * C)
         self.final_bytes = (sum(p[0].numel() * p.element_size() for p in self.st_pools) + 8 * (1 + 2 * OPEN_MAX)
                             + sum(OPEN_MAX * p.shape[2] * p.element_size() for p in self.raw_pools))
         self.staging_bytes = 2 * (per_step * self.chunk_bytes + self.final_bytes)
@@ -502,12 +603,25 @@ class ImportStager:
         r = _import_book(eng, m, group, None, rid, prefix)
         job = ImportJob()
         job.r, job.own = r, r.group == eng.own
-        job.n_chunks = import_chunks(m["c0"], m["c1"], eng.kv_shards, self.chunk)
+        n_delta = import_chunks(m["c0"], m["c1"], eng.kv_shards, self.chunk)
+        n_pre = import_chunks(0, m["c0"], eng.kv_shards, self.chunk) if (self.has_cs and m["c0"] > 0) else 0
+        job.n_pre_chunks = n_pre
+        job.n_chunks = n_pre + n_delta
         job.open = bool(open_positions(m["c1"]))
-        job.local = job.rows = job.opos = job.olb = job.oraws = job.state = None
+        job.local = job.own_lb = job.pre_local = job.pre_lb = job.rows = None
+        job.opos = job.olb = job.oraws = job.state = None
         if job.own:
             S = eng.kv_shards
             _, names, job.local, job.rows = _import_rows(eng, rec, r)
+            if self.has_cs:
+                own_delta = rec["kv"][names[0]]["block_pos"].tolist() if names else []
+                job.own_lb = [j // S if S > 1 else j for j in own_delta]
+                if n_pre > 0:
+                    pre_own = _own_blocks(0, m["c0"] // BLOCK, S, eng.kv_shard)
+                    job.pre_local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in pre_own]
+                    job.pre_lb = [j // S if S > 1 else j for j in pre_own]
+                else:
+                    job.pre_local, job.pre_lb = [], []
             ok = rec["open_keys"]
             job.opos = ok[names[0]]["pos"].tolist() if names else []
             if job.opos:
@@ -548,20 +662,45 @@ class ImportStager:
         for i, (job, c) in enumerate(work):
             assert job.own and 0 <= c < job.n_chunks, (job.own, c, job.n_chunks)
             slot = st["chunks"][i]
-            ids = job.local[c * C:(c + 1) * C]
+            if c < job.n_pre_chunks:
+                # Retained-prefix D2D gather into F3 `comp_slot` (zero host KV copy; equal launches across cores)
+                ids = job.pre_local[c * C:(c + 1) * C]
+                lbs = job.pre_lb[c * C:(c + 1) * C]
+                n = len(ids)
+                idx = torch.tensor(ids + [0] * (C - n), dtype=torch.int64)
+                cs_sl = torch.tensor([job.r.comp_slot] * n + [0] * (C - n), dtype=torch.int64)
+                cs_lb = torch.tensor(lbs + [0] * (C - n), dtype=torch.int64)
+                hold += [idx, cs_sl, cs_lb]
+                slot["idx"].copy_(idx)
+                slot["cs_slot"].copy_(cs_sl)
+                slot["cs_lb"].copy_(cs_lb)
+                out = self.reg["cs_fill"](self.comp_pools, self.cs_pools, slot["idx"], slot["cs_slot"], slot["cs_lb"])
+                _launched(eng)
+                continue
+            dc = c - job.n_pre_chunks
+            ids = job.local[dc * C:(dc + 1) * C]
             n = len(ids)
             idx = torch.tensor(ids + [0] * (C - n), dtype=torch.int64)  # padding: zeros into the NULL block
             hold.append(idx)
             slot["idx"].copy_(idx)
             if n == C:
-                src = [x[c * C:(c + 1) * C] for x in job.rows]
+                src = [x[dc * C:(dc + 1) * C] for x in job.rows]
             else:  # a short chunk, or an all-NULL one (this core's shard owns fewer blocks)
-                src = self._padded(parity, i, [x[c * C:c * C + n] for x in job.rows], n)
+                src = self._padded(parity, i, [x[dc * C:dc * C + n] for x in job.rows], n)
             hold.append(src)
             for d, x in zip(slot["rows"], src):
                 d.copy_(x)
             out = self.reg["put"](self.kv_pools, slot["idx"], slot["rows"])
             _launched(eng)
+            if self.has_cs:
+                lbs = job.own_lb[dc * C:(dc + 1) * C]
+                cs_sl = torch.tensor([job.r.comp_slot] * n + [0] * (C - n), dtype=torch.int64)
+                cs_lb = torch.tensor(lbs + [0] * (C - n), dtype=torch.int64)
+                hold += [cs_sl, cs_lb]
+                slot["cs_slot"].copy_(cs_sl)
+                slot["cs_lb"].copy_(cs_lb)
+                out = self.reg["cs_put"](self.cs_pools, slot["cs_slot"], slot["cs_lb"], slot["rows"][2::3])
+                _launched(eng)
             nbytes += self.chunk_bytes
         fin = st["fin"]
         for job in finals:

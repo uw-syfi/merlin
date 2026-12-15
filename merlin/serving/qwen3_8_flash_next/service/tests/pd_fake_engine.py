@@ -286,15 +286,36 @@ class FakePDPrefillEngine(FakeEngine):
             # calls (a step with fewer region launches than the export's pieces: the rest carries / drains)
             self.in_pw = True
             try:
-                while self.BETWEEN_MAX is None or self.bcalls < self.BETWEEN_MAX:
-                    self.bcalls += 1
-                    if between() is not True:
-                        break
+                if self.REGIONS is None:
+                    while self.BETWEEN_MAX is None or self.bcalls < self.BETWEEN_MAX:
+                        self.bcalls += 1
+                        if between() is not True:
+                            break
+                else:  # Engine.prefill_windows: a piece after each of REGIONS region launches (Engine.launches
+                    # counts them), then `while bw.more: bw.step()` (no launch): post_calls counts that loop's
+                    # calls, POST_MAX fails a loop that spins (j314)
+                    more, post = True, 0
+                    for _ in range(self.REGIONS):
+                        self.launches += 1
+                        if more:
+                            self.bcalls += 1
+                            more = between() is True
+                    st = getattr(self, "stager", None)
+                    if st is not None and st.pending:  # a restore outlasted the launches
+                        self.post_pending = getattr(self, "post_pending", 0) + 1
+                    while more:
+                        post += 1
+                        assert post <= self.POST_MAX, f"the post-launch loop spun ({post} calls)"
+                        self.bcalls += 1
+                        more = between() is True
+                    self.post_calls_max = max(getattr(self, "post_calls_max", 0), post)
             finally:
                 self.in_pw = False
         return out, {}
 
     BETWEEN_MAX = None
+    REGIONS = None
+    POST_MAX = 2000
 
     def export_request_begin(self, r, c0=0, meta=None, chunks=None):
         """Engine.export_request_begin on the stub: the record is built at export_request_finish, from the blocks the
@@ -442,6 +463,7 @@ class FakePDDecodeEngine:
         self.weight_bytes = self.pool_bytes = 0
         self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
         self.imports = 0
+        self.lookahead_stats = dict(prepared=0, prep_hit=0, prep_miss=0, unprepared=0, launches=0)
 
     # ---- the service API
     def alloc(self, g):
@@ -456,8 +478,9 @@ class FakePDDecodeEngine:
         self.allocs[r.group].release(r)
 
     def warmup(self, shapes, log=None, compile_only=False):
-        for s in shapes:
-            assert s[0] == "decode", s
+        for s in shapes:  # the decode shapes, and the self-tests' prefill shape (pd_rank.role_shapes)
+            assert s[0] == "decode" or (s[0] == "prefill" and s[1:] == (max(self.ecfg.prefill_buckets),
+                                                                           min(self.ecfg.context_buckets))), s
 
     def decode_pool_check(self, log=print):
         """Engine.decode_pool_check's surface: None when off (EngineConfig.decode_pool_check), else a passing report
@@ -576,7 +599,34 @@ class FakePDDecodeEngine:
         return x
 
     def decode_step(self, batches, B=None, C=None, trace=False, sampling=None, accept=None, between=None):
-        assert len(batches) == self.n_groups and not trace
+        assert not trace
+        h = self.decode_launch(batches, sampling=sampling, accept=accept, B=B, C=C)
+        if between is not None:  # Engine.decode_step: after the launches (the KV of this batch is read at launch)
+            between()
+        return self.decode_complete(h)
+
+    # Engine's lookahead halves (plan 68, neuron/engine/decode_lookahead.py): prepare (nothing static here; the
+    # counters of a prepared step's use), launch (reads the KV and state the step attends), complete (the collective,
+    # the commit and the KV writes)
+    def decode_prepare(self, batches, B=None, C=None, pending=None):
+        st = self.lookahead_stats
+        st["prepared"] += 1
+        return dict(key=[[id(r) for r in b] for b in batches])
+
+    def decode_launch(self, batches, sampling=None, accept=None, prep=None, B=None, C=None):
+        st = self.lookahead_stats
+        st["launches"] += 1
+        if prep is None:
+            st["unprepared"] += 1
+        else:
+            st["prep_hit" if prep["key"] == [[id(r) for r in b] for b in batches] else "prep_miss"] += 1
+        return self._decode_read(batches, sampling, accept, C)
+
+    def decode_complete(self, h):
+        return self._decode_commit(h)
+
+    def _decode_read(self, batches, sampling, accept, C):
+        assert len(batches) == self.n_groups
         k = self.ecfg.mtp_k
         L = k + 1
         nmax = max(len(b) for b in batches)
@@ -601,9 +651,13 @@ class FakePDDecodeEngine:
                             assert v is not None, f"request {r.rid}: no KV at position {p} (shard {self.kv_shard})"
                             s += v[0] & M31
                     x[g, b, 2] = s & M31
-        if between is not None:  # Engine.decode_step: after the launches (the KV of this batch is read above)
-            between()
-        x = self._allreduce(x)
+        return dict(batches=batches, x=x, sampling=sampling, accept=accept, C=C, nmax=nmax)
+
+    def _decode_commit(self, h):
+        batches, sampling, accept, C, nmax = h["batches"], h["sampling"], h["accept"], h["C"], h["nmax"]
+        k = self.ecfg.mtp_k
+        L = k + 1
+        x = self._allreduce(h["x"])
         out = []
         for g, reqs in enumerate(batches):
             og = []

@@ -174,8 +174,9 @@ class FakeStager:
 class FakePlaneStager:
     """host_kv.RestoreStager's threaded modes (plan 87: "plane" / "t0") over deferred fake fills: a host-plane worker
     stages each fill (stage_s of sleep: the gather / decode / H2D), a piece applies the fills the worker finished, in
-    order, never waiting for it; drain waits (the launch thread's scatter launches). A failing stage (fail_at: the
-    restore index) raises on the worker, and the launch thread's next piece / drain raises HostPlaneError."""
+    order, never waiting for it; drain(upto) waits (the launch thread's scatter launches) for the fills up to fill
+    `upto` (plan 87 multi-step: the rest go on in the next step). A failing stage (fail_at: the restore index) raises
+    on the worker, and the launch thread's next piece / drain raises HostPlaneError."""
 
     threaded = True
 
@@ -185,6 +186,8 @@ class FakePlaneStager:
         self.mode, self.stage_s, self.fail_at = mode, stage_s, fail_at
         self.plane = HostPlane(name="fake-host-plane")
         self.staging = []
+        self.added = self.issued = 0
+        self.carried = 0  # fills still staged at a step boundary (multi-step restores)
         self.stats = dict(restores=0, slices=0, steps=0, pieces=0, slices_late=0, ready_wait_s=0.0,
                           worker_busy_s=0.0)
 
@@ -204,9 +207,10 @@ class FakePlaneStager:
         k = self.stats["restores"]
         self.staging.append(self.plane.submit(self._stage, fn, self.stage_s, k == self.fail_at, name=f"fake {k}"))
         self.stats["restores"] += 1
+        self.added += 1
 
     def new_step(self):
-        assert not self.staging, "a restore crossed a step boundary"
+        self.carried += len(self.staging)
         self.stats["steps"] += 1
 
     def tick(self):
@@ -223,14 +227,18 @@ class FakePlaneStager:
                 self.stats["slices_late"] += 1
             fn()
             self.stats["slices"] += 1
+            self.issued += 1
             if not paced:
                 break
         self.stats["worker_busy_s"] = self.plane.stats["busy_s"]
         return self.pending
 
-    def drain(self):
-        while self.staging:
+    def drain(self, upto=None):
+        while self.staging and (upto is None or self.issued < upto):
             self.piece(paced=False)
+
+    def close(self):
+        self.plane.close()
 
 
 class FakeEngine:

@@ -85,9 +85,13 @@ def lm_head_torch(x, w):
 
 
 def argmax_local_torch(logits, vocab_start):
-    """logits [N, Vl] -> (value [N] fp32, global index [N] int32). First occurrence on ties."""
-    v, i = torch.max(logits.float(), dim=-1)
-    return v, i.to(torch.int32) + vocab_start
+    """logits [N, Vl] -> (value [N] fp32, global index [N] int32). First occurrence on ties.
+
+    Compares BF16 directly without upcasting the full [N, Vl] matrix to fp32 (BF16 total order == fp32 order),
+    casting only the [N] winning values to fp32 (bit-exact)."""
+    x = logits if logits.dtype in (torch.bfloat16, torch.float32) else logits.float()
+    v, i = torch.max(x, dim=-1)
+    return v.float(), i.to(torch.int32) + vocab_start
 
 
 _CMAX = None
@@ -151,9 +155,30 @@ def make_lm_head_argmax(argmax_fn):
     return lm_head_argmax
 
 
+def lm_head_argmax_nki_fused(x, w, vocab_start, variant: str | None = None):
+    """Fused LNC2 NKI `lm_head + local argmax` (`lm_head_nki.py`, pure BF16 weights, exact lowest-ID ties).
+    Accepts either pre-transposed `w_t [H, Vl]` (default `wt_v2048`) or direct `w [Vl, H]` (`direct`)."""
+    from . import lm_head as lm_head_ops
+
+    m = lm_head_ops.mode() if variant is None else variant
+    H = x.shape[1]
+    if w.shape[0] == H and w.shape[1] != H:
+        use_var = m if m in lm_head_ops.ARGMAX_ENTRIES and m != "direct" else "wt_v2048"
+        if lm_head_ops.can_use_argmax(x, w, use_var, w_is_transposed=True):
+            return lm_head_ops.lm_head_argmax_nki(x, w, vocab_start, variant=use_var, w_is_transposed=True)
+        return argmax_local_torch(torch.matmul(x, w), vocab_start)
+    if lm_head_ops.can_use_argmax(x, w, "direct", w_is_transposed=False):
+        return lm_head_ops.lm_head_argmax_nki(x, w, vocab_start, variant="direct", w_is_transposed=False)
+    return argmax_local_torch(F.linear(x, w), vocab_start)
+
+
 IMPLS: dict[str, dict[str, Callable]] = {
     "embed": {"torch": embed_torch},
     "lm_head": {"torch": lm_head_torch},
     "argmax_local": {"torch": argmax_local_torch, "nki": argmax_local_nki},
-    "lm_head_argmax": {"torch": make_lm_head_argmax(argmax_local_torch), "nki": make_lm_head_argmax(argmax_local_nki)},
+    "lm_head_argmax": {
+        "torch": make_lm_head_argmax(argmax_local_torch),
+        "nki": make_lm_head_argmax(argmax_local_nki),
+        "nki_fused": lm_head_argmax_nki_fused,
+    },
 }

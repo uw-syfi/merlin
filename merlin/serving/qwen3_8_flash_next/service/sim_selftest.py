@@ -27,7 +27,11 @@ def _sim(nki, kernel):
     k = nki.simulate(nki.jit(kernel))
 
     def np_(t):
-        return t.float().numpy().astype(ml_dtypes.bfloat16) if t.dtype == torch.bfloat16 else t.contiguous().numpy()
+        if t.dtype == torch.bfloat16:
+            return t.contiguous().view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+        if t.dtype == torch.float8_e4m3fn:
+            return t.contiguous().view(torch.uint8).numpy().view(ml_dtypes.float8_e4m3fn)
+        return t.contiguous().numpy()
 
     class Grid:
         def __getitem__(self, grid):
@@ -49,6 +53,7 @@ def run(profile_name: str) -> dict:
     os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
     from ..neuron.engine.config import EngineConfig
     from ..neuron.ops import qsa as Q
+    from ..neuron.ops import qsa_decode_attn_q32_fast_nki as QF
     from ..neuron.ops import qsa_sharded as SH
     from ..neuron.ops import qsa_sharded_count_nki as KC
     from ..neuron.ops import qsa_sharded_decode_nki as DK
@@ -62,8 +67,16 @@ def run(profile_name: str) -> dict:
         return dict(status="skipped", reason="no decode pool with the sharded decode kernels")
     e = EngineConfig(**p.pool_profile("decode").engine_kwargs())
     SH.configure(e.kv_shards, sink=e.kv_sink)
-    SH._DECODE_NKI = {"scores": _sim(nki, DK.qsa_decode_scores), "attn": _sim(nki, DK.qsa_decode_attn),
-                      "topkv": _sim(nki, qsa_topk512v)}
+    SH._DECODE_NKI = {
+        "scores": _sim(nki, DK.qsa_decode_scores),
+        "attn": _sim(nki, DK.qsa_decode_attn),
+        "attn_gc": _sim(nki, DK.attn_variant(None, dump=False, with_g_count=True)),
+        "topkv": _sim(nki, qsa_topk512v),
+    }
+    SH._DECODE_ATTN_FAST = {
+        "attn_fast": _sim(nki, QF.qsa_decode_attn_q32_fast_320_nogc),
+        "attn_fast_gc": _sim(nki, QF.qsa_decode_attn_q32_fast_320),
+    }
     SH._COUNT_NKI = {b: _sim(nki, KC.KERNELS[b]) for b in SH.NKI_GID_BITS}
     Q._RADIX = Q._RADIX or object()  # the radix envelope's "kernel importable" (the values entry above runs it)
     SH._FPD.front_pd_self_test = lambda *a, **k: dict(skipped="front_pd: its own simulator tests")

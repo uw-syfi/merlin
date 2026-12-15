@@ -174,11 +174,11 @@ def group_bias_ks(sel, positions, shard, shards: int):
 
 
 # ----------------------------------------------------------------------------- glue and launches
-def union_glue(q12, lbt, positions, gmask, shard, shards: int | None = None):
+def union_glue(q12, lbt, positions, gmask, shard, shards: int | None = None, k_scale: float = 1.0):
     """The kernels' torch operands for q12 [Tq, 12, D] (the KV head's gathered q), lbt [1, LB], positions [1, Tq]
     (consecutive) and gmask (bool group mask or the front's group bias): gb [Tq, NL] bf16, lbt [1, LB] int32, q
-    [NTP, 120 * 256] bf16 (scaled by 1/16, zero rows past Tq; tile t = rows 10 t .. 10 t + 9) and pbase [1, 1] fp32
-    (prel of row 0: position - 32 * shard)."""
+    [NTP, 120 * 256] bf16 (scaled by k_scale/16, zero rows past Tq; tile t = rows 10 t .. 10 t + 9) and pbase [1, 1]
+    fp32 (prel of row 0: position - 32 * shard)."""
     shards = shards or S.KV_SHARDS
     Tq, H, Dh = q12.shape
     NL = lbt.shape[-1] * 8
@@ -186,7 +186,7 @@ def union_glue(q12, lbt, positions, gmask, shard, shards: int | None = None):
     if gmask.dtype == torch.bool:
         gmask = S.group_bias(gmask.reshape(1, Tq, NL), open_group_local_ks(positions.view(1, Tq), shard, shards))
     gb = gmask.reshape(Tq, NL).to(torch.bfloat16)
-    qs = (q12 * (1.0 / math.sqrt(Dh))).to(q12.dtype)                     # 1/16: exact in bf16
+    qs = (q12 * (k_scale / math.sqrt(Dh))).to(q12.dtype)                 # 1/16: exact in bf16 when k_scale == 1.0
     pad = NTP * TR - Tq
     if pad:
         qs = torch.cat([qs, torch.zeros(pad, H, Dh, dtype=qs.dtype, device=qs.device)], 0)
@@ -281,14 +281,14 @@ def pad_mask_self_test(device, T: int, W: int, NL: int, compile_fn=None, log=pri
 
 def union_kernel_outputs(q12, k_pool, v_pool, lbt, positions, gmask, shard, shards: int | None = None,
                          kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None,
-                         seq_end=None):
+                         seq_end=None, k_scale: float = 1.0):
     """glue + prep + plan + attention: the kernel's o [NTP + s, 120 * 256], m, l [NTP + s, 120] (fp32; rows past Tq
     of tiles 0 .. NTP - 1 empty: m = NEG, l = o = 0; rows NTP .. the kernel's sink rows, garbage: s = 2 for the
     per-program forms act / actel / syncpk, 1 for sink / gskip, 0 for r3) for q12 [Tq, 12, D]. seq_end [1] (plan 62
     (g), `pad_rows_unselected`): rows at positions >= seq_end select nothing; None: every row as given."""
     shards = shards or S.KV_SHARDS
     K = kernels or union_kernels()
-    gb, lb, qx, pbase = union_glue(q12, lbt, positions, gmask, shard, shards)
+    gb, lb, qx, pbase = union_glue(q12, lbt, positions, gmask, shard, shards, k_scale=k_scale)
     if seq_end is not None:
         gb = pad_rows_unselected(gb, positions, seq_end)
     rec, ucnt = K["qsa_union_prep_pd"](gb, lb)
@@ -323,9 +323,11 @@ def union_back(q, cache, lbt, positions, gmask, shard, ag, rs, shards: int | Non
     row addresses: its o / m / l stores no longer skip out of bounds (qsa_union_pd_nki's module docstring)."""
     B, Tq, hl, Dh = q.shape
     assert B == 1, "prefill: one request chunk"
+    ks = Q.KV_K_SCALE if cache["k"].dtype == Q.FP8 else 1.0
+    vs = Q.KV_V_SCALE if cache["v"].dtype == Q.FP8 else 1.0
     o, m, l = union_kernel_outputs(S._gather_q(q[0], ag), cache["k"], cache["v"], lbt, positions, gmask, shard,
-                                   shards, kt, variant=variant)
-    return union_merge(o, m, l, Tq, ag, rs, q.dtype, out_barrier).view(B, Tq, hl, Dh)
+                                   shards, kt, variant=variant, k_scale=ks)
+    return union_merge(o, m, l, Tq, ag, rs, q.dtype, out_barrier, v_scale=vs).view(B, Tq, hl, Dh)
 
 
 def half_operands(lbt, positions, gb, shards: int, half: int):
@@ -418,12 +420,15 @@ def merge_halves(o0, m0, l0, o1, m1, l1):
     return torch.where(e[..., None], o0v, o).view(o0.shape), torch.where(e, m0, m), torch.where(e, l0, l)
 
 
-def union_merge(o, m, l, Tq: int, ag, rs, dtype, out_barrier: bool = PD_OUT_BARRIER):
+def union_merge(o, m, l, Tq: int, ag, rs, dtype, out_barrier: bool = PD_OUT_BARRIER, v_scale: float = 1.0):
     """The kernel's padded o / m / l -> this rank's heads [Tq, hl, D] in dtype: `qsa_sharded._merge` on all of their
     rows ((NTP + s) * 10 with the s sink rows, views), cut to Tq, then (device, out_barrier) an NKI HBM copy
     (`union_back`)."""
     N = o.shape[0] * TR
-    out = S._merge(m.view(N, HQ), l.view(N, HQ), o.view(N, HQ, D), ag, rs)[:Tq].to(dtype)  # [Tq, hl, D]
+    out = S._merge(m.view(N, HQ), l.view(N, HQ), o.view(N, HQ, D), ag, rs)[:Tq]
+    if v_scale != 1.0:
+        out = out * v_scale
+    out = out.to(dtype)  # [Tq, hl, D]
     if out_barrier and G._HBM_COPY is not None and out.device.type != "cpu":
         out = G.fusion_barrier(out)
     return out
@@ -928,7 +933,7 @@ def pass_shapes(shapes, shards: int = 2) -> tuple:
 def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD_KT,), compile_fn=None, log=print,
                        cache=None, variant: str | None = None, oob: str | None = None,
                        halves_mode: str = "split", windows: int = 1, prep_draws: int = PREP_DRAWS,
-                       pad_rows: bool = False) -> dict:
+                       pad_rows: bool = False, kv_dtype=torch.bfloat16) -> dict:
     """Device startup check of the union back (prep, plan and attention at each KT of `kts`) at each (T, C) of
     `shapes` against the host fp32 reference (`sparse_partials_ref`) on adversarial causal selections
     (`union_selection`: an empty tile union on the shard, the largest union (10 disjoint 512-group sets), one 512-set
@@ -958,7 +963,7 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
     g = torch.Generator().manual_seed(2468)
     engine_pool = cache is not None
     if not engine_pool:
-        cache = Q.new_cache(max(C // (Q.BLOCK_SIZE * shards) for _, C in shapes) + 97, 1, device=device)
+        cache = Q.new_cache(max(C // (Q.BLOCK_SIZE * shards) for _, C in shapes) + 97, 1, device=device, dtype=kv_dtype)
     dv = {k: cache[k] for k in ("k", "v", "comp")}
     nblk = dv["k"].shape[0]
     S._fill_pools(dv, compile_fn)

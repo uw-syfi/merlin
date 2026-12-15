@@ -40,9 +40,11 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8 as fp8_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import lm_head as lm_head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as ple_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_write as qsa_dw_ops
 from merlin.serving.qwen3_8_flash_next.reference.config import TextConfig
 from merlin.serving.qwen3_8_flash_next.reference.model import _hc_weights, load_layer_weights
 from merlin.serving.qwen3_8_flash_next.reference.weights import TEXT_PREFIX, Checkpoint
@@ -150,7 +152,7 @@ def _dev(w: dict, device, float_dtype=BF16) -> dict:
     out = {}
     for k, v in w.items():
         if isinstance(v, torch.Tensor):
-            if v.is_floating_point() and float_dtype is not None and v.dtype != torch.float32:
+            if v.is_floating_point() and float_dtype is not None and v.dtype not in (torch.float32, torch.float8_e4m3fn):
                 v = v.to(float_dtype)
             out[k] = v.contiguous().to(device)
         elif v is not None:
@@ -205,7 +207,13 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
     d["attn_hc"] = _hc(lw["attn_hc"], keep_cat, device)
     d["mlp_hc"] = _hc(lw["mlp_hc"], keep_cat, device)
     if attn:
-        d["qsa"] = _dev(qsa_ops.shard_qsa_weights(lw["qsa"], t, tp), device)
+        qw = qsa_ops.prepare_qsa_weights(qsa_ops.shard_qsa_weights(lw["qsa"], t, tp))
+        if (ecfg.impls.get("qsa_decode_scores") == "fused_pd"
+                and qsa_dw_ops.qkv_gemm_mode() in ("matmul_wt", "nki")
+                and "qkv_idx_proj" in qw):
+            # HBM-neutral pre-transpose for decode `torch.matmul(x, qkv_idx_proj_t)` (-9.3 us/L vs F.linear, 0 extra B)
+            qw["qkv_idx_proj_t"] = qw.pop("qkv_idx_proj").t().contiguous()
+        d["qsa"] = _dev(qw, device)
     else:
         g = gdn_ops.shard_gdn_weights(lw["gdn"], t, tp)
         gi = ("torch", "nki", ecfg.impls.get("gdn_decode", "torch"), ecfg.impls.get("gdn_prefill", "nki"))
@@ -218,20 +226,23 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
     sm = shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
                           shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
                               moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]], "own_rows", False))
-    if decode_pd.uses_fused(ecfg) or ecfg.impls.get("moe_routed") in ("fp8_esplit_pd", "fp8_esplit_pd8"):
-        # PD_DECODE_8C's fused decode MoE and the PD prefill's arm fp8_esplit_pd (ops/moe_esplit_pd.py): the experts
+    mr = ecfg.impls.get("moe_routed")
+    if decode_pd.uses_fused(ecfg) or mr in ("fp8_esplit_pd", "fp8_esplit_pd8", "fp8_prefill_v2", "fp8_prefill_v2_bf16"):
+        # PD_DECODE_8C's fused decode MoE and the PD prefill arms fp8_esplit_pd / fp8_prefill_v2: the experts
         # re-encoded x8pc once (the same operands f_*), block-scaled bytes dropped
         if "w_gu_s" not in sm:
-            raise ValueError(f"moe_routed {ecfg.impls['moe_routed']!r} needs the FP8 checkpoint (block-scaled experts)")
-        d["moe"] = decode_pd.fused_device_weights(sm, device, keep_host=True, v2g=decode_pd.uses_v2g(ecfg))
+            raise ValueError(f"moe_routed {mr!r} needs the FP8 checkpoint (block-scaled experts)")
+        d["moe"] = decode_pd.fused_device_weights(sm, device, keep_host=True, v2g=decode_pd.uses_v2g(ecfg),
+                                                  v2_layout=decode_pd.uses_v2_layout(ecfg))
     else:
         d["moe"] = moe_ops.to_device(sm, device)
+    ple_shard = getattr(ecfg, "ple_tp_shard", False)
     if host_ple and "ple" in lw:  # the n-gram rows arrive per step as the input ple_emb (engine/ple_host.py)
-        d["ple"] = _dev(lw["ple"], device)
+        d["ple"] = _dev(ple_ops.shard_ple_dense(lw["ple"], t, tp, cfg.hc_count, enabled=ple_shard), device)
     elif "ple" in lw:
         p = ple_ops.shard_ple_weights(lw["ple"], rank, ecfg.world, load_table=True)
         p.pop("rows")
-        d["ple"] = _dev(p, device)
+        d["ple"] = _dev(ple_ops.shard_ple_dense(p, t, tp, cfg.hc_count, enabled=ple_shard), device)
     return d
 
 
@@ -256,6 +267,8 @@ def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
     tp, t = ecfg.tp, rank % ecfg.tp
     head = head_ops.shard_head_weights(
         {"embed": ck.get(f"{P}embed_tokens.weight"), "lm_head": ck.get("lm_head.weight")}, t, tp)
+    if lm_head_ops.mode().startswith("wt_") and "lm_head" in head:
+        head["lm_head_t"] = lm_head_ops.prepare_weight_t(head.pop("lm_head"))
     out = {"cfg": cfg, "format": fmt, "head": _dev(head, device), "layers": {}}
     out["final_hc"] = _hc(_hc_weights(ck, f"{P}hyper_connection_mixer", BF16, False), keep_cat, device)
     for i in ecfg.layers:

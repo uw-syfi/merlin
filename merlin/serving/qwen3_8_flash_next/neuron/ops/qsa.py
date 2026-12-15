@@ -69,6 +69,7 @@ ROTARY_DIM = 64
 ROPE_THETA = 1.0e7
 IDX_HEADS = 4
 IDX_DIM = 128
+IDX_PROJ_ROWS = (IDX_HEADS + 1) * IDX_DIM  # 640: [q_idx (4*128) | raw_k (128)]
 RATIO = 4
 BUDGET = 2048
 TOPK_GROUPS = BUDGET // RATIO  # 512
@@ -80,6 +81,31 @@ NULL_BLOCK = 0
 _NEG = -1.0e30
 _TIE_EPS = 1.0e-30  # lowers score by col*1e-30: breaks exact (zero) ties towards the lower group, like the
 # reference's stable sort; invisible for any score > ~1e-20.
+FP8 = torch.float8_e4m3fn
+TRN_FP8_MAX = 240.0  # Trainium2 IEEE-style float8_e4m3 largest finite value (exponent 15 is Inf/NaN)
+KV_K_SCALE = 1.0     # optional static K scale for FP8 KV pools (1.0 = unscaled; >1 extends dynamic range)
+KV_V_SCALE = 1.0     # optional static V scale for FP8 KV pools (1.0 = unscaled; e.g. 2.0 covers [-480, 480])
+
+
+def configure_kv_scales(k_scale: float = 1.0, v_scale: float = 1.0) -> None:
+    """Set process-global static FP8 KV quantization scales (called by Engine.__init__ before tracing)."""
+    global KV_K_SCALE, KV_V_SCALE
+    if k_scale <= 0 or v_scale <= 0:
+        raise ValueError(f"kv scales must be > 0, got k_scale={k_scale}, v_scale={v_scale}")
+    KV_K_SCALE = float(k_scale)
+    KV_V_SCALE = float(v_scale)
+
+
+def to_pool_dtype(values: torch.Tensor, dtype: torch.dtype, scale: float = 1.0) -> torch.Tensor:
+    """Cast tensor to a KV/comp pool storage dtype. For Trainium FP8 E4M3, divides by `scale` (when != 1.0)
+    and clamps to [-240.0, 240.0] before casting so no Trainium Inf/NaN byte (exponent 15) can enter the pool."""
+    if dtype == FP8:
+        if values.dtype == FP8 and scale == 1.0:
+            return values
+        x = values if scale == 1.0 else (values.float() * (1.0 / scale)).to(
+            values.dtype if values.dtype != FP8 else torch.float32)
+        return x.clamp(-TRN_FP8_MAX, TRN_FP8_MAX).to(FP8)
+    return values.to(dtype)
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -113,16 +139,62 @@ def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor
 
 
 # ----------------------------------------------------------------------------- projections
+def qkv_idx_splits(w: dict) -> tuple[int, int, int]:
+    """Row sizes ``(q_half, kv_rows, idx_rows)`` of a packed ``w["qkv_idx_proj"]`` (or transposed
+    ``w["qkv_idx_proj_t"]``) tensor.
+
+    Layout of ``qkv_idx_proj`` along dim 0 (or ``qkv_idx_proj_t`` along dim 1; all blocks multiples of 128,
+    HBM-neutral vs the 4 separate weights):
+      ``[q (q_half) | gate (q_half) | k (kv_rows) | v (kv_rows) | idx_qk (640)]``.
+    De-interleaving ``[q_0, g_0, ...]`` -> ``[q_0..q_{Hq-1}, g_0..g_{Hq-1}]`` makes ``q`` and ``gate`` contiguous
+    slices (zero strided de-interleave copy in XLA) while keeping every 256-row head block 128-row aligned.
+    """
+    q_half = w["o_proj"].shape[1]
+    idx_rows = IDX_PROJ_ROWS
+    out_dim = w["qkv_idx_proj"].shape[0] if "qkv_idx_proj" in w else w["qkv_idx_proj_t"].shape[1]
+    rem = out_dim - 2 * q_half - idx_rows
+    assert rem > 0 and rem % (2 * HEAD_DIM) == 0, (out_dim, w["o_proj"].shape)
+    return q_half, rem // 2, idx_rows
+
+
+def prepare_qsa_weights(w: dict) -> dict:
+    """HBM-neutral packing of ``q_proj``, ``k_proj``, ``v_proj``, ``idx_qk`` into ONE contiguous ``qkv_idx_proj``
+    tensor (0 extra bytes: drops the 4 separate tensors). Idempotent; leaves all other keys untouched."""
+    if "qkv_idx_proj" in w or "qkv_idx_proj_t" in w:
+        return dict(w)
+    qp = w["q_proj"]
+    hq = qp.shape[0] // (2 * HEAD_DIM)
+    qg = qp.view(hq, 2, HEAD_DIM, -1)
+    q_only = qg[:, 0].contiguous().reshape(hq * HEAD_DIM, -1)
+    g_only = qg[:, 1].contiguous().reshape(hq * HEAD_DIM, -1)
+    packed = torch.cat([q_only, g_only, w["k_proj"], w["v_proj"], w["idx_qk"]], dim=0).contiguous()
+    out = {k: v for k, v in w.items() if k not in ("q_proj", "k_proj", "v_proj", "idx_qk")}
+    out["qkv_idx_proj"] = packed
+    return out
+
+
 def qsa_project(x, w, cos, sin, eps: float = EPS):
     """x [N, 2560] -> q [N, Hq, 256], k [N, Hkv, 256], v [N, Hkv, 256], gate [N, Hq, 256] (pre-sigmoid).
 
-    Per-rank weights: q_proj [Hq*512, 2560] (per head [q | gate]), k_proj/v_proj [Hkv*256, 2560].
+    Accepts packed ``qkv_idx_proj``, pre-transposed ``qkv_idx_proj_t``, or separate ``q_proj`` / ``k_proj`` /
+    ``v_proj``.
     """
     N = x.shape[0]
-    qg = F.linear(x, w["q_proj"]).view(N, -1, 2 * HEAD_DIM)
-    q, gate = qg[..., :HEAD_DIM], qg[..., HEAD_DIM:]
-    k = F.linear(x, w["k_proj"]).view(N, -1, HEAD_DIM)
-    v = F.linear(x, w["v_proj"]).view(N, -1, HEAD_DIM)
+    if "qkv_idx_proj" in w or "qkv_idx_proj_t" in w:
+        q_half, kv_rows, idx_rows = qkv_idx_splits(w)
+        if "qkv_idx_proj_t" in w:
+            qkv = torch.matmul(x, w["qkv_idx_proj_t"][:, :-idx_rows])
+        else:
+            qkv = F.linear(x, w["qkv_idx_proj"][:-idx_rows])
+        q = qkv[:, :q_half].view(N, -1, HEAD_DIM)
+        gate = qkv[:, q_half : 2 * q_half].view(N, -1, HEAD_DIM)
+        k = qkv[:, 2 * q_half : 2 * q_half + kv_rows].view(N, -1, HEAD_DIM)
+        v = qkv[:, 2 * q_half + kv_rows :].view(N, -1, HEAD_DIM)
+    else:
+        qg = F.linear(x, w["q_proj"]).view(N, -1, 2 * HEAD_DIM)
+        q, gate = qg[..., :HEAD_DIM], qg[..., HEAD_DIM:]
+        k = F.linear(x, w["k_proj"]).view(N, -1, HEAD_DIM)
+        v = F.linear(x, w["v_proj"]).view(N, -1, HEAD_DIM)
     q = _rope(_gemma_norm(q, w["q_norm"], eps), cos, sin)
     k = _rope(_gemma_norm(k, w["k_norm"], eps), cos, sin)
     return q, k, v, gate
@@ -131,11 +203,48 @@ def qsa_project(x, w, cos, sin, eps: float = EPS):
 def indexer_project(x, w, cos, sin, eps: float = EPS):
     """x [N, 2560] -> q_idx [N, 4, 128] (Gemma norm + RoPE), raw_k [N, 128] (no norm)."""
     N = x.shape[0]
-    qk = F.linear(x, w["idx_qk"])
+    if "qkv_idx_proj_t" in w:
+        qk = torch.matmul(x, w["qkv_idx_proj_t"][:, -IDX_PROJ_ROWS:])
+    else:
+        idx_w = w["qkv_idx_proj"][-IDX_PROJ_ROWS:] if "qkv_idx_proj" in w else w["idx_qk"]
+        qk = F.linear(x, idx_w)
     q = qk[:, : IDX_HEADS * IDX_DIM].reshape(N, IDX_HEADS, IDX_DIM)
     raw_k = qk[:, IDX_HEADS * IDX_DIM :]
     q = _rope(_gemma_norm(q, w["idx_q_ln"], eps), cos, sin)
     return q, raw_k
+
+
+def qsa_and_indexer_project(x, w, cos, sin, eps: float = EPS):
+    """Fused ``qsa_project`` + ``indexer_project`` -> ``(q, k, v, gate, q_idx, raw_k)``.
+
+    With ``w["qkv_idx_proj"]`` or pre-transposed ``w["qkv_idx_proj_t"]``: ONE GEMM ``[N, 2560] @ [2560, 4224]``
+    (at TP4) instead of 4 separate GEMMs, with contiguous slices for every output. Falls back seamlessly to separate
+    ``qsa_project`` + ``indexer_project`` when called with an unpacked weight dict.
+    """
+    if "qkv_idx_proj" not in w and "qkv_idx_proj_t" not in w:
+        q, k, v, gate = qsa_project(x, w, cos, sin, eps)
+        q_idx, raw_k = indexer_project(x, w, cos, sin, eps)
+        return q, k, v, gate, q_idx, raw_k
+    N = x.shape[0]
+    q_half, kv_rows, idx_rows = qkv_idx_splits(w)
+    if "qkv_idx_proj_t" in w:
+        all_out = torch.matmul(x, w["qkv_idx_proj_t"])
+    else:
+        all_out = F.linear(x, w["qkv_idx_proj"])
+    o1 = 2 * q_half
+    o2 = o1 + kv_rows
+    o3 = o2 + kv_rows
+    q = all_out[:, :q_half].view(N, -1, HEAD_DIM)
+    gate = all_out[:, q_half:o1].view(N, -1, HEAD_DIM)
+    k = all_out[:, o1:o2].view(N, -1, HEAD_DIM)
+    v = all_out[:, o2:o3].view(N, -1, HEAD_DIM)
+    qk_idx = all_out[:, o3 : o3 + idx_rows]
+    q_idx = qk_idx[:, : IDX_HEADS * IDX_DIM].reshape(N, IDX_HEADS, IDX_DIM)
+    raw_k = qk_idx[:, IDX_HEADS * IDX_DIM :]
+    q = _rope(_gemma_norm(q, w["q_norm"], eps), cos, sin)
+    k = _rope(_gemma_norm(k, w["k_norm"], eps), cos, sin)
+    q_idx = _rope(_gemma_norm(q_idx, w["idx_q_ln"], eps), cos, sin)
+    return q, k, v, gate, q_idx, raw_k
 
 
 def indexer_compress(raw_groups, first_cos, first_sin, k_ln_w, eps: float = EPS):
@@ -148,9 +257,12 @@ def indexer_compress(raw_groups, first_cos, first_sin, k_ln_w, eps: float = EPS)
 def indexer_scores(q_idx, comp):
     """q_idx [B, Tq, 4, 128], comp [B, NG, 128] -> [B, Tq, NG] fp32 = sum_h relu(q_h.k)/sqrt(128).
 
-    fp32 matmul (bf16 inputs are exact in fp32): the ranking is sensitive to rounding of the dots.
+    fp32 matmul (bf16/fp8 inputs are exact in bf16 and fp32): cast fp8 through bf16 so XLA takes the exact
+    bf16->fp32 TensorE path (j336: direct fp8.float() in XLA flipped 3/2048 control groups while NKI K_S was bitwise).
     """
     B, Tq, Hi, Dk = q_idx.shape
+    if comp.dtype == torch.float8_e4m3fn:
+        comp = comp.to(torch.bfloat16)
     dots = torch.matmul(q_idx.reshape(B, Tq * Hi, Dk).float(), comp.float().transpose(1, 2))
     return dots.view(B, Tq, Hi, -1).clamp_min(0).sum(dim=2) * (1.0 / math.sqrt(Dk))
 
@@ -158,7 +270,8 @@ def indexer_scores(q_idx, comp):
 def indexer_scores_bf16(q_idx, comp):
     """bf16 matmul variant (fp32 accumulate, bf16 dots): faster, more selection flips."""
     B, Tq, Hi, Dk = q_idx.shape
-    dots = torch.matmul(q_idx.reshape(B, Tq * Hi, Dk), comp.transpose(1, 2)).float()
+    c = comp if comp.dtype == q_idx.dtype else comp.to(q_idx.dtype)
+    dots = torch.matmul(q_idx.reshape(B, Tq * Hi, Dk), c.transpose(1, 2)).float()
     return dots.view(B, Tq, Hi, -1).clamp_min(0).sum(dim=2) * (1.0 / math.sqrt(Dk))
 
 
@@ -245,13 +358,17 @@ def ring_width(mtp_k: int = 0) -> int:
     return next(r for r in (RATIO, 2 * RATIO, 4 * RATIO, BLOCK_SIZE) if r >= 2 * mtp_k + 2 or r == BLOCK_SIZE)
 
 
-def new_cache(num_blocks: int, kv_heads: int, device=None, dtype=torch.bfloat16, ring: int = RATIO) -> dict:
-    """ring: raw-key ring entries per block (`ring_width`)."""
+def new_cache(num_blocks: int, kv_heads: int, device=None, dtype=torch.bfloat16, ring: int = RATIO,
+              comp_dtype=None) -> dict:
+    """ring: raw-key ring entries per block (`ring_width`). `dtype` sets k/v pool dtype (bf16 or float8_e4m3fn);
+    `comp_dtype` independently sets the compressed indexer key pool dtype (defaults to `dtype`); `raw` always stays
+    bf16 because open-group compression averages 4 raw keys in full precision."""
+    cdt = dtype if comp_dtype is None else comp_dtype
     return {
         "k": torch.zeros(num_blocks, BLOCK_SIZE, kv_heads, HEAD_DIM, dtype=dtype, device=device),
         "v": torch.zeros(num_blocks, BLOCK_SIZE, kv_heads, HEAD_DIM, dtype=dtype, device=device),
-        "raw": torch.zeros(num_blocks, ring, IDX_DIM, dtype=dtype, device=device),
-        "comp": torch.zeros(num_blocks, BLOCK_SIZE // RATIO, IDX_DIM, dtype=dtype, device=device),
+        "raw": torch.zeros(num_blocks, ring, IDX_DIM, dtype=torch.bfloat16, device=device),
+        "comp": torch.zeros(num_blocks, BLOCK_SIZE // RATIO, IDX_DIM, dtype=cdt, device=device),
     }
 
 
@@ -281,7 +398,7 @@ def group_slots(block_table, groups, valid=None):
     return slots
 
 
-def cache_write(pool, slots, values):
+def cache_write(pool, slots, values, scale: float = 1.0):
     """pool [NBLK, BS', *rest] (in place), slots [N] flat, values [N, *rest].
 
     Written as a 2-index index_put_ on the pool itself. The former `pool.view(-1, ...).index_copy_` (same
@@ -290,7 +407,7 @@ def cache_write(pool, slots, values):
     this form is flat in pool size (engine step 3, 2026-10-25)."""
     s = slots.reshape(-1).long()
     bs = pool.shape[1]
-    pool[s // bs, s % bs] = values.reshape(-1, *pool.shape[2:]).to(pool.dtype)
+    pool[s // bs, s % bs] = to_pool_dtype(values.reshape(-1, *pool.shape[2:]), pool.dtype, scale)
     return pool
 
 
@@ -325,7 +442,11 @@ def ring_raw(ring, tok_slots, tok, raw_k, positions, own_slots):
         i = (tok - start).clamp(0, Tq - 1) + torch.arange(B, device=tok.device)[:, None] * Tq
         new = raw_k.reshape(B * Tq, IDX_DIM)[i.reshape(-1)]
         is_new = (tok >= start).reshape(-1, 1)
-    old = ring.view(-1, IDX_DIM)[tok_slots.reshape(-1)]
+    # 2-index gather (matching cache_write above): ring.view(-1, IDX_DIM)[slots] forces neuronx-cc to copy the
+    # entire aliased cache["raw"] pool (~106 MB at NBLK=52000) every call (+353 us/L = +4.70 ms/step in j388).
+    s = tok_slots.reshape(-1).long()
+    rs = ring.shape[1]
+    old = ring[s // rs, s % rs]
     return torch.where(is_new, new, old).view(B, tok.shape[1], IDX_DIM)
 
 
@@ -393,17 +514,20 @@ def _dense_mask(positions, groups, valid, C):
     return tok | ((s[None, None, :] >= tail_start) & (s[None, None, :] <= pos))
 
 
-def _sdpa_rows(q, K, V, mask):
+def _sdpa_rows(q, K, V, mask, k_scale: float = 1.0, v_scale: float = 1.0):
     """q [N, Hkv, rep, D]; K, V [N, S, Hkv, D] (or [1, S, Hkv, D] shared); mask [N, S] -> [N, Hkv*rep, D].
 
-    fp32 logits/softmax, bf16 P @ V.
+    fp32 logits/softmax, bf16 P @ V (V upcast from FP8 to q.dtype when needed).
     """
     N, Hkv, rep, D = q.shape
     Kt = K.permute(0, 2, 3, 1).float()  # [N|1, Hkv, D, S]
-    logits = torch.matmul(q.float(), Kt) * (1.0 / math.sqrt(D))  # [N, Hkv, rep, S]
+    logits = torch.matmul(q.float(), Kt) * (k_scale / math.sqrt(D))  # [N, Hkv, rep, S]
     logits = logits.masked_fill(~mask[:, None, None, :], _NEG)
-    p = torch.softmax(logits, dim=-1).to(V.dtype)
-    out = torch.matmul(p, V.permute(0, 2, 1, 3))  # [N, Hkv, rep, D]
+    p = torch.softmax(logits, dim=-1).to(q.dtype)
+    V_ = V if V.dtype == q.dtype else V.to(q.dtype)
+    out = torch.matmul(p, V_.permute(0, 2, 1, 3))  # [N, Hkv, rep, D]
+    if v_scale != 1.0:
+        out = (out.float() * v_scale).to(q.dtype)
     return out.reshape(N, Hkv * rep, D)
 
 
@@ -415,12 +539,15 @@ def attn_torch_dense(q, cache, block_table, positions, groups, valid):
     B, Tq, Hq, D = q.shape
     K = gather_context(cache["k"], block_table)  # [B, C, Hkv, D]
     V = gather_context(cache["v"], block_table)
+    ks = KV_K_SCALE if K.dtype == FP8 else 1.0
+    vs = KV_V_SCALE if V.dtype == FP8 else 1.0
     C, Hkv = K.shape[1], K.shape[2]
     mask = _dense_mask(positions, groups, valid, C)
     qq = q.view(B, Tq, Hkv, Hq // Hkv, D)
     if Tq == 1:
-        return _sdpa_rows(qq[:, 0], K, V, mask[:, 0]).view(B, 1, Hq, D)
+        return _sdpa_rows(qq[:, 0], K, V, mask[:, 0], ks, vs).view(B, 1, Hq, D)
     assert B == 1
+    V_ = V if V.dtype == q.dtype else V.to(q.dtype)
     ch = min(Tq, DENSE_ROW_CHUNK)
     outs = []
     for i in range(0, Tq, ch):
@@ -428,10 +555,12 @@ def attn_torch_dense(q, cache, block_table, positions, groups, valid):
         # treat the chunk's rows as N with a shared (broadcast) K/V
         qr = qq[0, i:j].permute(1, 2, 0, 3).reshape(1, Hkv, (Hq // Hkv) * (j - i), D)
         Kt = K.permute(0, 2, 3, 1).float()
-        logits = torch.matmul(qr.float(), Kt) * (1.0 / math.sqrt(D))  # [1, Hkv, rep*rows, C]
+        logits = torch.matmul(qr.float(), Kt) * (ks / math.sqrt(D))  # [1, Hkv, rep*rows, C]
         logits = logits.view(1, Hkv, Hq // Hkv, j - i, C).masked_fill(~mask[0, i:j][None, None, None], _NEG)
-        p = torch.softmax(logits, dim=-1).to(V.dtype).view(1, Hkv, -1, C)
-        o = torch.matmul(p, V.permute(0, 2, 1, 3)).view(Hkv, Hq // Hkv, j - i, D)
+        p = torch.softmax(logits, dim=-1).to(q.dtype).view(1, Hkv, -1, C)
+        o = torch.matmul(p, V_.permute(0, 2, 1, 3)).view(Hkv, Hq // Hkv, j - i, D)
+        if vs != 1.0:
+            o = (o.float() * vs).to(q.dtype)
         outs.append(o.permute(2, 0, 1, 3).reshape(j - i, Hq, D))
     return torch.cat(outs, 0)[None]
 
@@ -447,6 +576,8 @@ def attn_torch_sparse(q, cache, block_table, positions, groups, valid):
     if C // RATIO <= TOPK_GROUPS:
         return attn_torch_dense(q, cache, block_table, positions, groups, valid)
     Hkv = cache["k"].shape[2]
+    ks = KV_K_SCALE if cache["k"].dtype == FP8 else 1.0
+    vs = KV_V_SCALE if cache["v"].dtype == FP8 else 1.0
     rep = Hq // Hkv
     ch = _row_chunk(Tq, SEL_WIDTH * Hkv * D * 2 * 2 + Hq * SEL_WIDTH * 4 * 3)
     outs = []
@@ -460,6 +591,7 @@ def attn_torch_sparse(q, cache, block_table, positions, groups, valid):
             Kg.reshape(n, SEL_WIDTH, Hkv, D),
             Vg.reshape(n, SEL_WIDTH, Hkv, D),
             valid[:, i:j].reshape(n, SEL_WIDTH),
+            ks, vs,
         )
         outs.append(o.view(B, j - i, Hq, D))
     return outs[0] if len(outs) == 1 else torch.cat(outs, 1)
@@ -570,6 +702,8 @@ def attn_nki(q, cache, block_table, positions, groups, valid, k_new=None, v_new=
     """
     B, Tq, Hq, D = q.shape
     Hkv = cache["k"].shape[2]
+    ks = KV_K_SCALE if cache["k"].dtype == FP8 else 1.0
+    vs = KV_V_SCALE if cache["v"].dtype == FP8 else 1.0
     rep = Hq // Hkv
     C = block_table.shape[1] * BLOCK_SIZE
     dense = C // RATIO <= TOPK_GROUPS
@@ -577,21 +711,32 @@ def attn_nki(q, cache, block_table, positions, groups, valid, k_new=None, v_new=
         assert B == 1 and k_new is not None
         K = gather_context(cache["k"], block_table)[0].transpose(0, 1).contiguous()  # [Hkv, C, D]
         V = gather_context(cache["v"], block_table)[0].transpose(0, 1).contiguous()
+        if K.dtype != q.dtype:
+            K = K.to(q.dtype) if ks == 1.0 else (K.float() * ks).to(q.dtype)
+        if V.dtype != q.dtype:
+            V = V.to(q.dtype) if vs == 1.0 else (V.float() * vs).to(q.dtype)
         used = positions[0, :1].to(torch.int32)
         o = _cte_prefix_attention(
             q[0].transpose(0, 1).contiguous(), k_new.transpose(0, 1).contiguous(),
             v_new.transpose(0, 1).contiguous(), K, V, used,
         )
         return o.transpose(0, 1)[None]
+    q_eff = q if ks == 1.0 else (q.float() * ks).to(q.dtype)
     if dense:
         K = gather_context(cache["k"], block_table)  # [B, C, Hkv, D]
         V = gather_context(cache["v"], block_table)
+        if K.dtype != q.dtype:
+            K = K.to(q.dtype)
+        if V.dtype != q.dtype:
+            V = V.to(q.dtype)
         S = -(-C // TKG_PAD) * TKG_PAD
         m = _dense_mask(positions, groups, valid, C)[:, 0]  # [B, C]
         Kf = _pad_slots(K.permute(0, 2, 1, 3), S, 2).reshape(B * Hkv, S, D)
         Vf = _pad_slots(V.permute(0, 2, 1, 3), S, 2).reshape(B * Hkv, S, D)
         mf = _pad_slots(m, S, 1)[:, None, :].expand(B, Hkv, S).reshape(B * Hkv, S)
-        o = _tkg_gathered_attention(q[:, 0].reshape(B * Hkv, rep, D), Kf, Vf, mf)
+        o = _tkg_gathered_attention(q_eff[:, 0].reshape(B * Hkv, rep, D), Kf, Vf, mf)
+        if vs != 1.0:
+            o = (o.float() * vs).to(q.dtype)
         return o.reshape(B, 1, Hq, D)
     S = -(-SEL_WIDTH // TKG_PAD) * TKG_PAD  # 2304
     ch = _row_chunk(Tq, S * Hkv * D * 2 * 4)
@@ -601,10 +746,16 @@ def attn_nki(q, cache, block_table, positions, groups, valid, k_new=None, v_new=
         n = B * (j - i)
         Kg = gather_selected(cache["k"], block_table, groups[:, i:j]).reshape(n, SEL_WIDTH, Hkv, D)
         Vg = gather_selected(cache["v"], block_table, groups[:, i:j]).reshape(n, SEL_WIDTH, Hkv, D)
+        if Kg.dtype != q.dtype:
+            Kg = Kg.to(q.dtype)
+        if Vg.dtype != q.dtype:
+            Vg = Vg.to(q.dtype)
         Kf = _pad_slots(Kg.permute(0, 2, 1, 3), S, 2).reshape(n * Hkv, S, D)
         Vf = _pad_slots(Vg.permute(0, 2, 1, 3), S, 2).reshape(n * Hkv, S, D)
         mf = _pad_slots(valid[:, i:j].reshape(n, SEL_WIDTH), S, 1)[:, None, :].expand(n, Hkv, S)
-        o = _tkg_gathered_attention(q[:, i:j].reshape(n * Hkv, rep, D), Kf, Vf, mf.reshape(n * Hkv, S))
+        o = _tkg_gathered_attention(q_eff[:, i:j].reshape(n * Hkv, rep, D), Kf, Vf, mf.reshape(n * Hkv, S))
+        if vs != 1.0:
+            o = (o.float() * vs).to(q.dtype)
         outs.append(o.reshape(B, j - i, Hq, D))
     return outs[0] if len(outs) == 1 else torch.cat(outs, 1)
 
@@ -635,12 +786,11 @@ def qsa_prefill(x, w, cache, rope_tab, positions, seq_end, block_table, attn_imp
     pos = positions.view(1, T)
     bt = block_table.view(1, -1)
     cos, sin = rope_lookup(rope_tab, positions)
-    q, k, v, gate = qsa_project(x, w, cos, sin)
-    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    q, k, v, gate, q_idx, raw_k = qsa_and_indexer_project(x, w, cos, sin)
     tvalid = pos < seq_end.view(1, 1)
     slots = token_slots(bt, pos, tvalid)
-    cache_write(cache["k"], slots, k)
-    cache_write(cache["v"], slots, v)
+    cache_write(cache["k"], slots, k, KV_K_SCALE)
+    cache_write(cache["v"], slots, v, KV_V_SCALE)
     indexer_compress_write(cache, w, rope_tab, bt, pos, raw_k, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
     comp_ctx = gather_context(cache["comp"], bt)  # [1, C/4, 128]
     scores = SCORES_IMPLS[scores_impl](q_idx[None], comp_ctx)
@@ -660,11 +810,10 @@ def qsa_decode(x, w, cache, rope_tab, positions, block_tables, attn_impl="torch_
     B = x.shape[0]
     pos = positions.view(B, 1)
     cos, sin = rope_lookup(rope_tab, positions)
-    q, k, v, gate = qsa_project(x, w, cos, sin)
-    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    q, k, v, gate, q_idx, raw_k = qsa_and_indexer_project(x, w, cos, sin)
     slots = token_slots(block_tables, pos)
-    cache_write(cache["k"], slots, k)
-    cache_write(cache["v"], slots, v)
+    cache_write(cache["k"], slots, k, KV_K_SCALE)
+    cache_write(cache["v"], slots, v, KV_V_SCALE)
     g_first = ((positions.long() + 1) // RATIO - 1).clamp_min(0)
     indexer_compress_write(cache, w, rope_tab, block_tables, pos, raw_k, g_first, 1, positions.long() + 1)
     comp_ctx = gather_context(cache["comp"], block_tables)  # [B, C/4, 128]
@@ -689,11 +838,10 @@ def qsa_prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, se
     pos = positions.view(1, T)
     bt = block_table.view(1, -1)
     cos, sin = rope_lookup(rope_tab, positions)
-    q, k, v, gate = qsa_project(x, w, cos, sin)
-    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    q, k, v, gate, q_idx, raw_k = qsa_and_indexer_project(x, w, cos, sin)
     slots = token_slots(bt, pos, pos < seq_end.view(1, 1))
-    cache_write(cache["k"], slots, k)
-    cache_write(cache["v"], slots, v)
+    cache_write(cache["k"], slots, k, KV_K_SCALE)
+    cache_write(cache["v"], slots, v, KV_V_SCALE)
     indexer_compress_write(cache, w, rope_tab, bt, pos, raw_k, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
     scores = SCORES_IMPLS[scores_impl](q_idx[None], gather_context(cache["comp"], bt))
     groups, valid = SELECT_IMPLS[select_impl](scores, pos)
@@ -713,11 +861,10 @@ def qsa_decode_front(x, w, cache, rope_tab, positions, block_tables, select_impl
     B = x.shape[0]
     pos = positions.view(B, 1)
     cos, sin = rope_lookup(rope_tab, positions)
-    q, k, v, gate = qsa_project(x, w, cos, sin)
-    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    q, k, v, gate, q_idx, raw_k = qsa_and_indexer_project(x, w, cos, sin)
     slots = token_slots(block_tables, pos)
-    cache_write(cache["k"], slots, k)
-    cache_write(cache["v"], slots, v)
+    cache_write(cache["k"], slots, k, KV_K_SCALE)
+    cache_write(cache["v"], slots, v, KV_V_SCALE)
     g_first = ((positions.long() + 1) // RATIO - 1).clamp_min(0)
     indexer_compress_write(cache, w, rope_tab, block_tables, pos, raw_k, g_first, 1, positions.long() + 1)
     scores = SCORES_IMPLS[scores_impl](q_idx[:, None], gather_context(cache["comp"], block_tables))
@@ -1041,11 +1188,10 @@ def qsa_prefill_front_masked(x, w, cache, rope_tab, positions, seq_end, block_ta
     pos = positions.view(1, T)
     bt = block_table.view(1, -1)
     cos, sin = rope_lookup(rope_tab, positions)
-    q, k, v, gate = qsa_project(x, w, cos, sin)
-    q_idx, raw_k = indexer_project(x, w, cos, sin)
+    q, k, v, gate, q_idx, raw_k = qsa_and_indexer_project(x, w, cos, sin)
     slots = token_slots(bt, pos, pos < seq_end.view(1, 1))
-    cache_write(cache["k"], slots, k)
-    cache_write(cache["v"], slots, v)
+    cache_write(cache["k"], slots, k, KV_K_SCALE)
+    cache_write(cache["v"], slots, v, KV_V_SCALE)
     indexer_compress_write(cache, w, rope_tab, bt, pos, raw_k, pos[:, 0] // RATIO, T // RATIO + 1, seq_end.view(1))
     scores = SCORES_IMPLS[scores_impl](q_idx[None], gather_context(cache["comp"], bt))
     sel = indexer_select_mask_nki if select_impl in ("nki", "nki_radix") else indexer_select_mask
@@ -1078,12 +1224,19 @@ def attn_nki_masked(q, cache, block_table, positions, gmask, aux):
     T, Hq, D = q.shape
     K = gather_context(cache["k"], block_table.view(1, -1))[0]  # [C, 1, D]
     V = gather_context(cache["v"], block_table.view(1, -1))[0]
+    ks = KV_K_SCALE if K.dtype == FP8 else 1.0
+    vs = KV_V_SCALE if V.dtype == FP8 else 1.0
+    if K.dtype != q.dtype:
+        K = K.to(q.dtype)
+    if V.dtype != q.dtype:
+        V = V.to(q.dtype)
     C = K.shape[0]
     nsb = C // MASKED_SB
-    qs = (q * (1.0 / math.sqrt(D))).to(q.dtype)  # 1/16: exact in bf16
+    qs = (q * (ks / math.sqrt(D))).to(q.dtype)  # 1/16: exact in bf16 when ks == 1.0
     args = (qs.contiguous(), K.reshape(nsb, MASKED_SB * D), V.reshape(nsb, MASKED_SB * D),
             gmask.reshape(T * nsb, MASKED_SB // RATIO), aux, masked_trips(positions, nsb))
-    return _MASKED_ATTN[2](*args)
+    out = _MASKED_ATTN[2](*args)
+    return out if vs == 1.0 else (out.float() * vs).to(q.dtype)
 
 
 def qsa_prefill_back_masked(q, gate, gmask, aux, cache, positions, block_table, o_w):

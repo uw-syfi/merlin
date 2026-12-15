@@ -693,7 +693,9 @@ def qsa_front_scores(q_idx, ctx):
     Tp = T // nprog
     RB = min(PMAX, Tp)
     kernel_assert(Tp % RB == 0, f"rows per program {Tp} must be a multiple of {RB}")
-    f32, bf16 = nl.float32, nl.bfloat16
+    f32, bf16, fp8 = nl.float32, nl.bfloat16, nl.float8_e4m3
+    cdt = fp8 if ctx.dtype != bf16 else bf16
+    ctx_in = ctx if ctx.dtype in (bf16, fp8) else ctx.view(fp8)  # e4m3fn bytes (<= 240) read as Trainium e4m3
     vec, act = nisa.engine.vector, nisa.engine.scalar
     hw = nisa.dge_mode.hwdge
     q = _queues()
@@ -704,9 +706,14 @@ def qsa_front_scores(q_idx, ctx):
     nsub = NL // PMAX
     for j0 in range(0, nsub, TRB):
         n = min(TRB, nsub - j0)
-        kin = nl.ndarray((PMAX, n, PMAX), dtype=bf16, buffer=nl.sbuf)  # [group % 128, block, d]
-        nisa.dma_copy(dst=kin, src=ctx.ap(pattern=[[PMAX, PMAX], [PMAX * PMAX, n], [1, PMAX]], offset=j0 * PMAX * PMAX),
+        kin = nl.ndarray((PMAX, n, PMAX), dtype=cdt, buffer=nl.sbuf)  # [group % 128, block, d]
+        nisa.dma_copy(dst=kin, src=ctx_in.ap(pattern=[[PMAX, PMAX], [PMAX * PMAX, n], [1, PMAX]],
+                                             offset=j0 * PMAX * PMAX),
                       engine=q[(j0 // TRB) % 2], dge_mode=hw)
+        if cdt != bf16:  # Trainium E4M3 -> BF16 (exact) before TensorE transpose
+            kin_b = nl.ndarray((PMAX, n, PMAX), dtype=bf16, buffer=nl.sbuf)
+            nisa.activation(dst=kin_b.reshape((PMAX, n * PMAX)), op=nl.copy, data=kin.reshape((PMAX, n * PMAX)))
+            kin = kin_b
         pt = nl.ndarray((PMAX, TRB * PMAX), dtype=bf16, buffer=nl.psum)
         for kk in range(n):
             nisa.nc_transpose(dst=pt[:, kk * PMAX:(kk + 1) * PMAX], data=kin[:, kk, :], engine=nisa.engine.tensor)

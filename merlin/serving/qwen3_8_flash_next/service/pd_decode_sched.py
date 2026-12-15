@@ -503,6 +503,8 @@ class PDDecodeScheduler:
         al, tr = self.eng.alloc(g), self.tries[g]
         if len(al.free_slots) < self.ecfg.slots_per_request:
             return False
+        if getattr(al, "comp_slots", 0) > 0 and not al.free_comp_slots:
+            return False
         total = s.imp["c1"] + s.max_new + self.span
         need = al.blocks_needed(s.c_d // BLOCK, total)
         if not self._fits(al.free_counts(), need):
@@ -630,12 +632,15 @@ class PDDecodeScheduler:
         self._round = dict(step=self.step_no, pool_bytes=pool, own_bytes=own,
                            issue_ms=round(1e3 * (time.perf_counter() - t0), 3), barrier_ms=0.0)
 
-    def _retire(self, joined: list, first: list, decoded: bool) -> None:
+    def _retire(self, joined: list, first: list, decoded: bool, dead=None, rd=None) -> None:
         """After the step's readback: the launches issued before this step's decode step have run (executions retire in
         order), so the joined requests' extents and the cancelled ones can go. Barrier (as the synchronous import's),
-        then the leader emits imported + their first tokens, and the deferred cancel acks."""
-        dead, self.dead = self.dead, []
-        rd = self._round
+        then the leader emits imported + their first tokens, and the deferred cancel acks. dead / rd: the step's
+        cancelled-while-importing requests and round record (default: the scheduler's current ones; the lookahead
+        loop, pd_decode_lookahead, passes those it captured when it scheduled the step)."""
+        if dead is None:
+            dead, self.dead = self.dead, []
+        rd = self._round if rd is None else rd
         if joined or dead:
             t0 = time.perf_counter()
             if not decoded:  # no decode step was read back: complete this rank's launches explicitly

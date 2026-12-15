@@ -14,9 +14,14 @@ What runs on the worker (stage 1, host_kv.RestoreStager):
   mode "t0"     (the fallback: H2D from a second thread unsafe or serialized) the gather / decode only; the main
                 thread does the H2D copies and the scatter.
 
+Stage 2 / 3 (plan 87, PLANE_SPILL / PLANE_EXPORT in host_kv, parked off after j310): the readbacks of admission
+spills (and their arena / codec puts) and of the async export's records, submitted `urgent`: they run before any
+queued restore slice (a restore may span steps; a spill or export read is due in its step).
+
 Contract:
-- jobs run one at a time, in submission order (FIFO), on one daemon thread. The thread starts at the first submit
-  and stops at `close`, or when its owner is collected (RestoreStager registers a finalizer).
+- jobs run one at a time on one daemon thread: urgent jobs first, each class in submission order (FIFO). The thread
+  starts at the first submit and stops at `close`, or when its owner is collected (RestoreStager registers a
+  finalizer).
 - A job does native work (torch / numpy / ctypes, which release the GIL), with a few Python calls per job. A thread
   that holds the GIL in bytecode stalls the launch thread's GIL-releasing calls (impl-57's j267).
 - The submitter owns every buffer a job touches until the job is done. Jobs take no locks.
@@ -62,7 +67,9 @@ class HostPlane:
     def __init__(self, name: str = "host-plane", stall_s: float = PLANE_STALL_S):
         self.name, self.stall_s = name, float(stall_s)
         self.cv = threading.Condition()
-        self.q: collections.deque = collections.deque()  # submitted jobs not done yet (the running one first)
+        self.q: collections.deque = collections.deque()  # queued jobs, not started
+        self.hi: collections.deque = collections.deque()  # queued urgent jobs (run first)
+        self.running: Job | None = None
         self.th: threading.Thread | None = None
         self.closed = False
         self.error = None  # (job name, exception, traceback text) of the first failed job
@@ -70,14 +77,14 @@ class HostPlane:
         self.stats = dict(jobs=0, busy_s=0.0, wait_s=0.0, waits=0, max_queue=0, errors=0)
 
     # ---------------------------------------------------------------------------------------- main thread
-    def submit(self, fn, *args, name: str = "job") -> Job:
+    def submit(self, fn, *args, name: str = "job", urgent: bool = False) -> Job:
         job = Job(fn, args, name)
         with self.cv:
             if self.closed:
                 raise HostPlaneError(f"{self.name}: submit after close ({name})")
             self._raise_locked()
-            self.q.append(job)
-            self.stats["max_queue"] = max(self.stats["max_queue"], len(self.q))
+            (self.hi if urgent else self.q).append(job)
+            self.stats["max_queue"] = max(self.stats["max_queue"], self.queued)
             if self.th is None:
                 self.th = threading.Thread(target=self._run, name=self.name, daemon=True)
                 self.th.start()
@@ -102,7 +109,7 @@ class HostPlane:
                     if left <= 0:
                         raise HostPlaneError(
                             f"{self.name} stalled: {job.name} not done {time.perf_counter() - t0:.1f} s after the main "
-                            f"thread started waiting (running {self.current}, {len(self.q)} queued, worker alive "
+                            f"thread started waiting (running {self.current}, {self.queued} queued, worker alive "
                             f"{self.th is not None and self.th.is_alive()})")
                     self.cv.wait(min(left, 1.0))
             self.stats["wait_s"] += time.perf_counter() - t0
@@ -114,7 +121,8 @@ class HostPlane:
 
     @property
     def queued(self) -> int:
-        return len(self.q)
+        """Jobs not done: queued (both classes) and running."""
+        return len(self.q) + len(self.hi) + (self.running is not None)
 
     def close(self, timeout: float = 10.0) -> None:
         with self.cv:
@@ -128,25 +136,24 @@ class HostPlane:
         if self.error is not None:
             name, e, tb = self.error
             raise HostPlaneError(f"{self.name} worker failed in {name}: {type(e).__name__}: {e}\n{tb}") from e
-        if self.q and self.th is not None and not self.th.is_alive() and not self.closed:
-            raise HostPlaneError(f"{self.name} worker exited with {len(self.q)} jobs queued")
+        if self.queued and self.th is not None and not self.th.is_alive() and not self.closed:
+            raise HostPlaneError(f"{self.name} worker exited with {self.queued} jobs queued")
 
     # ---------------------------------------------------------------------------------------- worker
     def _run(self) -> None:
         while True:
             with self.cv:
-                while not self.q and not self.closed:
+                while not self.q and not self.hi and not self.closed:
                     self.cv.wait()
-                if not self.q:
+                if not self.q and not self.hi:
                     return  # closed, nothing queued
-                job = self.q[0]
+                job = (self.hi or self.q).popleft()
                 if self.error is not None:  # stopped by an earlier failure: fail the rest, run nothing
                     job.error = (HostPlaneError(f"not run: the worker stopped after {self.error[0]} failed"), "")
                     job.done = True
-                    self.q.popleft()
                     self.cv.notify_all()
                     continue
-                self.current = job.name
+                self.running, self.current = job, job.name
             job.t_start = time.perf_counter()
             err = None
             try:
@@ -155,7 +162,7 @@ class HostPlane:
                 value, err = None, (e, traceback.format_exc())
             job.t_end = time.perf_counter()
             with self.cv:
-                self.q.popleft()
+                self.running = None
                 if err is not None:
                     job.error = err
                     self.error = (job.name, err[0], err[1])
@@ -179,7 +186,9 @@ def restore_self_test(h, lag: int, free_local: list, slots: list, modes=("plane"
       mode  RestoreStager(mode) into its own blocks / slot, issued as the step's launch loop does: per piece one
             filler region launch (the host tier's own scatter of zeros into blocks no restore touches), the lagged
             wait, tick, piece; then drain and every wait.
-    Each destination is read back through HostKV.spill and compared with the source and with S, bit for bit.
+    Each destination is read back through HostKV.spill and compared with the source and with S, bit for bit; S's is
+    also spilled through a threaded stager's worker (plan 87 stage 2: the gather launched here, the readback and the
+    put on the worker) and compared with the source.
     free_local: local blocks no request holds (>= (len(modes) + 1) x chunks x CHUNK + CHUNK, block 0 excluded);
     slots: state rows no request holds (>= len(modes) + 1). Raises RuntimeError naming the mode and what differs;
     leaves the store empty and every block used zeroed. Returns per mode its slices, waits and split timings."""
@@ -254,26 +263,50 @@ def restore_self_test(h, lag: int, free_local: list, slots: list, modes=("plane"
         hb1 = hb0 - (i + 1) * 2 * K
         h.spill([(lb * S + h.shard, hb1 - k) for k, lb in enumerate(bl)], (slot_of[m], hs0 - 1 - i))
         got[m] = (h._get_rows([hb1 - k for k in range(K)]), h._state_raw(hs0 - 1 - i))
+    thr = [m for m in modes if m != "loop"]
+    hb2, hs2 = hb0 - (dests + 1) * 2 * K, hs0 - 1 - dests
+    if thr:  # stage 2: the spill readback and put on the worker
+        st = RestoreStager(h, lag, mode=thr[0])
+        st.attach_spills()
+        t = time.perf_counter()
+        h.spill([(lb * S + h.shard, hb2 - k) for k, lb in enumerate(blocks["S"])], (slot_of["S"], hs2))
+        out["spill_launch_ms"] = round((time.perf_counter() - t) * 1e3, 3)
+        pend, k = [], 0
+        while h._spills and k < 400:  # the launch thread goes on launching (and waiting) while the worker reads back
+            pend.append(h._scatter(h.kv_pools, fidx, zeros))
+            if len(pend) > lag:
+                h.wait(pend.pop(0))
+            h._retire_spills()
+            k += 1
+        for x in pend:
+            h.wait(x)
+        out["spill_regions"] = k
+        st.close()  # waits for the worker's puts
+        out["spill_ms"] = round((time.perf_counter() - t) * 1e3, 3)
+        got["worker spill"] = (h._get_rows([hb2 - k for k in range(K)]), h._state_raw(hs2))
     for m, (rows, state) in got.items():
         for what, a, ref in (("kv", rows, src), ("state", state, sref)):
             if not torch.equal(a, ref):
                 d = (a != ref).reshape(a.shape[0], -1).any(dim=1) if a.dim() == 2 else (a != ref)
                 bad.append(f"{m} {what}: {int(d.sum())} of {d.numel()} {'blocks' if a.dim() == 2 else 'bytes'} "
                            f"differ from the source")
-        if m != "S":
+        if m not in ("S", "worker spill"):
             if not torch.equal(rows, got["S"][0]) or not torch.equal(state, got["S"][1]):
                 bad.append(f"{m}: restored bytes differ from the synchronous fill's")
     # leave the store empty and the blocks / filler zeroed (fresh pools)
-    h.free_ids([hb0 - k for k in range(K)] + [hb0 - (i + 1) * 2 * K - k for i in range(dests) for k in range(K)],
-               [hs0] + [hs0 - 1 - i for i in range(dests)])
+    h.free_ids([hb0 - k for k in range(K)] + [hb0 - (i + 1) * 2 * K - k for i in range(dests) for k in range(K)]
+               + ([hb2 - k for k in range(K)] if thr else []), [hs0] + [hs0 - 1 - i for i in range(dests)]
+               + ([hs2] if thr else []))
     zero_ids = [lb for bl in blocks.values() for lb in bl] + filler
     for i in range(0, len(zero_ids), C):
         part = zero_ids[i:i + C]
         h._sync(h._scatter(h.kv_pools, h._i64(part + [0] * (C - len(part))), zeros))
     assert h.units_used == 0 and not h.blocks and not h.states, (h.units_used, len(h.blocks), len(h.states))
-    for k in ("spill_blocks", "spill_states", "fill_blocks", "fill_states", "spill_bytes", "fill_bytes"):
+    for k in ("spill_blocks", "spill_states", "fill_blocks", "fill_states", "spill_bytes", "fill_bytes",
+              "spill_async_chunks", "spill_async_states", "spill_waits"):
         h.stats[k] = 0
-    h.stats["spill_s"] = h.stats["fill_s"] = 0.0
+    for k in ("spill_s", "fill_s", "spill_wait_s", "spill_worker_s"):
+        h.stats[k] = 0.0
     if bad:
         for b in bad:
             log(f"host plane restore self-test MISMATCH: {b}")

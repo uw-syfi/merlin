@@ -3,7 +3,7 @@ RestoreStager and plan 87's host-plane worker against synchronous fills. The poo
 PD_PREFILL_4C_MTP: 16 ranks, 4 chips, the async hand-off's exports, no-raw host units, the coded tier with --codec 1
 as Job F serves it) with its real PDPrefillScheduler, driven by a restore-heavy AgentX-like session workload.
 
-    python -m merlin.serving.qwen3_8_flash_next.neuron.bench.bench_pd_restore_ab [--arms S,T,S,T,A]
+    python -m merlin.serving.qwen3_8_flash_next.neuron.bench.bench_pd_restore_ab [--arms S,T,S,T,S1,T1]
 
 One process group of 16 ranks (probe_2chip.common.spawn_watched: progress watchdog, deadline), every rank in a fresh
 temp working directory. Each rank builds the pool's engine (EngineConfig of AGENTX_PD16's prefill pool profile, with a
@@ -12,12 +12,22 @@ bucket, the copy regions, the host tier's self-test THROUGH THE RESTORE STAGER (
 default), plan 57's hand-off self-test with the async export). Then, before any timing, every rank runs plan 87's
 startup self-test (host_plane.restore_self_test): a 5-chunk restore and a state through the worker (T), the fallback
 (T0) and the in-loop stager (A), issued between filler region launches as the step's launch loop does, read back and
-compared bit for bit with the synchronous fill (S) and the source. A mismatch or an error on any rank stops every rank
-(exit non-zero) before the arms. Then the arms run in one process, one after the other, each from the same start:
+compared bit for bit with the synchronous fill (S) and the source; and S's blocks spilled through the worker (stage 2:
+the gathers launched, the readbacks and puts on the worker while filler regions launch), compared with the source. A
+mismatch or an error on any rank stops every rank (exit non-zero) before the arms. Restores span 1-3 steps in the
+multi-step arms (S1 / T1: plan 87 multi-step, PDPrefillScheduler._plan_restores with host_kv RESTORE_MAX_STEPS
+MULTI_STEPS and RESTORE_STEP_SLICES MULTI_STEP_SLICES, frozen); every other arm drains each restore in its admission
+step (RESTORE_MAX_STEPS 1, stage 1's default). Stages 2-3 (PLANE_SPILL / PLANE_EXPORT) are parked (j310): off in
+every arm. Then the arms run in one process, one after the other, each from the same start:
   S   synchronous fills, scheduled as the async ones (PDPrefillScheduler.defer_sync_restores: a restored request
-      computes from the next step, its host entries held until the step's end): the control, same windows as A / T;
-  T   plan 87: FLASHNEXT_PD_ASYNC_RESTORE=1 with host_kv RESTORE_MODE "plane": the host-plane worker gathers /
-      decodes each chunk and copies it to the device; the step's between pieces only launch the scatters;
+      computes from the next step, its host entries held until the step's end): the control of T / T0 / A (the
+      same windows);
+  T   plan 87 stage 1 with j314's post-launch fix: FLASHNEXT_PD_ASYNC_RESTORE=1 with host_kv RESTORE_MODE "plane":
+      the host-plane worker gathers / decodes each chunk and copies it to the device, the step's between pieces
+      only launch the scatters; after the step's last launch the scheduler stops asking for pieces (no launch since
+      the previous call) and drains what is left, blocking on the worker (the j314 busy-poll: gone);
+  S1  S with the multi-step rule: the control of T1 (the same windows);
+  T1  T with the multi-step rule (a restore's slices go on over up to MULTI_STEPS steps);
   T0  plan 87's fallback, RESTORE_MODE "t0": the worker gathers / decodes, the pieces copy and launch;
   A   plan 62: RESTORE_MODE "loop": whole slices in the step's between pieces, on the launch thread;
   P   synchronous fills as served today (no deferral): wall time only (its windows differ, so do its numerics).
@@ -26,38 +36,58 @@ block zeroed (the host tier's own scatter region), the same device-pool holder t
 
 Workload (the parent builds it once; every rank loads the same file): --sessions conversations of real text (the
 repository's sources through the checkpoint's tokenizer, a unique header per session), turn 0 a cold prompt of
---p0-min..--p0-max tokens, then --turns - 1 turns each adding --delta-min..--delta-max tokens (j224's replay: host
-restores of median 83k / mean 97k tokens, deltas median 2.5k). The requests go in turn-major round-robin order, at
+--p0-min..--p0-max tokens, then --turns - 1 turns each adding --delta-min..--delta-max tokens. Sized to served
+restores (j314): its restore steps that outlasted the forward held a median 55-57 slices of 64 blocks (4,096
+tokens), and plan 87 is judged at 40-90 slices per restore step; the defaults (12 sessions x 4 turns, p0 160k-224k,
+deltas 1-4k) make every restore 40-58 slices, and --device-tokens 262,144 per chip holds one such session per group,
+so every later turn restores from the host tier (j307 / j312's 16 x 6 at p0 32k-98k: at most 34 slices per step,
+inside the forward). The requests go in turn-major round-robin order, at
 most --inflight at once (closed loop: the next turn of a session only after its previous one was exported). Every
 request is greedy. The router's part runs on every rank from replicated scheduler state only: a request's export
-order (c0 0: the whole request, as 89 % of job C's hand-offs) follows the step it became ready in. The pool keeps
+order (c0 0: the whole request, as 89 % of job C's hand-offs) follows the step it became ready in, into the request's
+own arena extent (one per request in flight, as the router gives each record its own: export2 writes a record piece
+by piece over steps). The pool keeps
 only --device-tokens per chip free for the prefix cache (the rest of the KV blocks are taken out of the allocators
 before the arm), so the sessions of a chip do not fit on its device: their returns restore from the host tier.
 
 Recorded per arm and rank (DIR/ab_<i>_<arm>_r<rank>.json): every loop iteration's wall, the scheduler's step trace
 row (plan 87: restore_issue_ms, the drain after the step's launches; restore_slices; plane_wait_ms, the waits for the
-worker; plane_busy_ms), the synchronous restore wall (admit_wall), restores and restored tokens, the stager's
+worker; plane_busy_ms; restore_tail_slices / plane_tail_ms, the slices that drain issued and the worker's busy time
+during it), the synchronous restore wall (admit_wall), restores and restored tokens, the stager's
 counters (per slice: the worker's gather / decode and H2D, the launch thread's H2D and scatter launches, its waits);
 per request y1, d1, its placement; the fingerprint (sha256) of every hand-off record this rank exported (pd_record
-arrays: KV of the whole request, restored blocks included; the GDN / PLE state; open raw keys) and of the first-token
+arrays: KV of the whole request, restored blocks included; the GDN / PLE state; open raw keys; export2's packed
+records are copied out of the arena after AsyncExport.finish and unpacked: hash_tap_s) and of the first-token
 logits (the head's top-64 values and ids of the rank's vocab shard: the step's `top_v` / `top_i` region outputs,
 held); rank 0 also the sampled region timelines (`B` = a between piece: an async export or a restore launch).
 summary.json (parent):
-  bitwise  every exact arm (S, T, T0, A) against the first S arm: y1 / d1 per request, record fingerprints per (rank,
-           request), first-token logits per (rank, request), and the step compositions (they must match for the
-           pairing);
-  stall    sync restore stall = per iteration the slowest rank's synchronous fill wall (S); per (S, X) pair (adjacent
-           in --arms, else the nearest S) saved = sum of rank 0's iteration walls S - X (same iterations); hidden =
-           saved / stall; pooled per arm kind over its steady pairs (pairs without arm 0, whose first-arm warm-up
-           inflates S: j294's S spread 4.05 s, arm 0 against arm 2), all pairs as well;
+  bitwise  every exact arm against the first arm of its control (S for S, T, T0, A; S1 for S1, T1): y1 / d1 per
+           request, record fingerprints per (rank, request; per-array digests name the arrays that differ),
+           first-token logits per (rank, request), and the step compositions (they must match for the pairing);
+           S1 against S as information only (S1_vs_S: the two schedules' own numerics);
+  stall    sync restore stall = per iteration the slowest rank's synchronous fill wall (S); per (control, X) pair
+           (adjacent in --arms, else the nearest) saved = sum of rank 0's iteration walls control - X (same
+           iterations); hidden = saved / stall; pooled per arm kind over its steady pairs (pairs without arm 0, whose
+           first-arm warm-up inflates S: j294's S spread 4.05 s, arm 0 against arm 2), all pairs as well;
+  steps    the restore-step wall: rank 0's iteration walls summed over the restore steps (the control restored on any
+           rank, or X issued a slice on any rank), X / control (j314's regression showed here: steps held open);
   forward  per restore iteration the fastest rank's prefill_windows wall less its restore drain (X) against the
            fastest rank's prefill_windows wall (S: the restoring chip's, the last into the step), summed: the
            forward's slowdown on restore steps; the same over quiet iterations (the noise);
   stager   per arm the sum over the DP groups' leaders (each rank's stager restores its own group's requests: rank 0's
            alone counted 8 of j294's 45);
-  verdict  plan 87, frozen: KILL-BITS on any output difference or rank disagreement; GO when T hides >= 60 % of S's
-           stall with its forward on restore steps <= 5 % slower; KILL when T hides < 35 % or its forward is > 10 %
-           slower; NO-GO otherwise.
+  slices   per threaded arm over the DP groups' leaders (slice_split): the worker's ms per slice inside the step
+           (admission to the last launch) and after the launches (the drain), their ratio (j314: ~190 vs ~20 ms),
+           j314's per-step split (steps whose drain took >= 1 ms vs the rest), and the slices per restore step (p10 /
+           p50 / p90, the share in 40-90);
+  host     host_pair: S's host stall = per iteration the slowest rank's restores + admission evictions (spills) +
+           export host time (information: stages 2-3 are off);
+  verdict  plan 87, frozen (j314 resize; steady pairs): KILL-BITS on any output difference (exports included) or rank
+           disagreement; KILL when T's restore-step wall exceeds S's (the hard line), T hides < 30 % of S's restore
+           stall, its forward on restore-active steps is > 10 % slower, or its worker ms per slice after the launches
+           is > 3x that inside the step; GO when T hides >= 50 %, its forward is <= 5 % slower and that ratio is
+           <= 1.5 (and the hard line holds); NO-GO otherwise. multi_step: GO when T1 hides >= 70 % of S1's restore
+           stall with T1's forward <= 5 % slower and its restore-step wall <= S1's, else NO-GO (RESTORE_MAX_STEPS 1).
 Exit status: 0 GO, NO-GO or KILL with complete arms; 1 KILL-BITS, a failed rank (a failed self-test included) or an
 incomplete arm.
 """
@@ -82,18 +112,30 @@ from .probe_2chip.common import (CORES_PER_CHIP, chip_layout, env_meta, fresh_tm
 ROOT = Path(__file__).resolve().parents[5]
 ASYNC_ENV = "FLASHNEXT_PD_ASYNC_RESTORE"
 CODEC_ENV = "FLASHNEXT_HOST_CODEC"
-# arm -> its restore path: sync_defer (S), the stager in host_kv RESTORE_MODE plane (T) / t0 (T0) / loop (A), sync (P)
-MODES = {"S": "sync_defer", "T": "plane", "T0": "t0", "A": "loop", "P": "sync"}
+# arm -> its restore path: sync_defer (S, S1), the stager in host_kv RESTORE_MODE plane (T, T1) / t0 (T0) / loop (A),
+# sync (P)
+MODES = {"S": "sync_defer", "S1": "sync_defer", "T": "plane", "T1": "plane", "T0": "t0", "A": "loop", "P": "sync"}
 ASYNC_MODES = ("plane", "t0", "loop")
+# plan 87 multi-step restores (S1 / T1; frozen for the A/B: about one forward's worth of worker slices per step, j314's
+# ~20 ms per slice inside a ~630 ms forward); every other arm: one-step restores (RESTORE_MAX_STEPS 1)
+MULTI_ARMS = ("S1", "T1")
+MULTI_STEPS, MULTI_STEP_SLICES = 3, 32
+CONTROL = {"S1": "S1", "T1": "S1"}  # an arm's control (same restore rule: the same windows); every other arm's: S
 LOGIT_NAMES = ("top_v", "top_i")  # the target head's local top-k (region outputs of final_mix..lm_head: no variant)
-# plan 87's frozen lines (the T arm): GO when it hides >= GO_HIDE of S's stall and its forward on restore steps is at
-# most GO_FWD slower; KILL when it hides < KILL_HIDE or its forward is more than KILL_FWD slower
-GO_HIDE, KILL_HIDE, GO_FWD, KILL_FWD = 0.60, 0.35, 0.05, 0.10
+# plan 87's frozen lines (j314 resize: T = stage 1 + the post-launch fix, one-step restores, against S; steady pairs).
+# Of S's restore stall hidden: GO >= GO_HIDE, KILL < KILL_HIDE; the forward on restore-active steps: GO <= GO_FWD
+# slower, KILL > KILL_FWD; the hard line: T's restore-step wall <= STEP_WALL_MAX x S's, else KILL; the worker's ms per
+# slice after the step's launches / inside the step (j314's GIL starvation: ~10x): GO <= GO_TAIL, KILL > KILL_TAIL
+GO_HIDE, KILL_HIDE, GO_FWD, KILL_FWD = 0.50, 0.30, 0.05, 0.10
+STEP_WALL_MAX = 1.0
+GO_TAIL, KILL_TAIL = 1.5, 3.0
+GO_HIDE_RESTORE = 0.70  # T1 against S1: S1's restore stall hidden (multi_step sub-line)
 SELFTEST_MODES = ("plane", "t0", "loop")
 TRACE_KEYS = ("step", "rows", "segs", "reqs", "windows", "ctx_max", "C", "bucket", "step_ms", "sched_ms", "export_ms",
               "exports", "admitted", "ready", "restores", "restore_tokens", "restore_ms", "spill_blocks", "pw_ms",
               "build_ms", "tgt_launch_ms", "tgt_wait_ms", "mtp_launch_ms", "mtp_wait_ms", "between_ms", "ac_ms",
-              "gc_ms", "restore_issue_ms", "restore_slices", "plane_wait_ms", "plane_busy_ms")
+              "gc_ms", "restore_issue_ms", "restore_slices", "plane_wait_ms", "plane_busy_ms", "admit_evict_ms",
+              "export_host_ms", "restore_tail_slices", "plane_tail_ms")
 COMPOSITION = ("step", "rows", "segs", "reqs", "windows", "ctx_max", "C", "admitted", "ready", "restores",
                "restore_tokens", "exports")
 
@@ -162,8 +204,9 @@ class Workload:
 
 # ---------------------------------------------------------------------------------------------- fingerprints
 def fingerprint(arrays, per_array: dict | None = None) -> str:
-    """sha256 over a record's arrays in name order (name, dtype, shape, bytes); per_array (a dict) also receives each
-    array's own digest (the tail diagnosis: which arrays differ)."""
+    """sha256 over a record's arrays in name order (name, dtype, shape, bytes); per_array (a dict) receives each
+    array's own digest instead (the tail diagnosis: which arrays differ), and the record's is then the sha256 of the
+    names and digests (one pass over the bytes either way)."""
     import torch
 
     h = hashlib.sha256()
@@ -171,6 +214,8 @@ def fingerprint(arrays, per_array: dict | None = None) -> str:
         a = arrays[name]
         if per_array is not None:
             per_array[name] = fingerprint({name: a})
+            h.update(f"{name}:{per_array[name]};".encode())
+            continue
         h.update(name.encode())
         if isinstance(a, torch.Tensor):
             t = a.detach().contiguous().reshape(-1)
@@ -192,6 +237,7 @@ class Hasher:
         self.out: dict = {}
         self.err: list = []
         self.blocked_s = 0.0  # the step loop's wait for a full queue (timing distortion: reported per arm)
+        self.tap_s = 0.0  # the export2 tap's copy of each record out of the arena (timing distortion, per arm)
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
 
@@ -228,11 +274,40 @@ class Hasher:
         self.th.join(timeout=60)
 
 
-def install_taps(eng, hasher: Hasher, logits: dict, notes: list) -> None:
+def install_taps(eng, hasher: Hasher, logits: dict, notes: list, aexp=None, io=None) -> None:
     """Wrap the engine instance's export calls (fingerprint every record this rank exports) and prefill_windows (hold
     the head's top-k outputs and fingerprint the rows of the requests whose prompt ends in the step). The served code
-    paths run unchanged inside the wrappers."""
+    paths run unchanged inside the wrappers. export2 (AsyncExport with a packer, fce697f8's served hand-off: no
+    export_request call): `aexp.finish` is wrapped instead, and the record it wrote is copied out of the arena and
+    unpacked for the hasher (plan 87: j307 captured no export fingerprint)."""
     exp, fin, pw = eng.export_request, eng.export_request_finish, eng.prefill_windows
+    packing = [False]  # inside a packed finish: the record is tapped from the arena (a stub packer's finish calls
+    # export_request_finish; the engine's does not)
+    if aexp is not None and io is not None and getattr(io, "arena", None) is not None:
+        afin = aexp.finish
+
+        def finish(s, rec, b):
+            packed = b is not None and "packer" in b
+            packing[0] = packed
+            try:
+                n = afin(s, rec, b)
+            finally:
+                packing[0] = False
+            if packed and n:
+                import numpy as np
+
+                from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+                t = time.perf_counter()
+                raw = np.frombuffer(io.arena.view, dtype=np.uint8, count=n, offset=rec["offset"]).copy()
+                m, arrays = pd_wire.unpack(memoryview(raw), 0)
+                hasher.tap_s += time.perf_counter() - t
+                info = dict(rid=int(m["rid"]), c0=int(m["c0"]), c1=int(m["c1"]), y1=m.get("y1"),
+                            drafts=list(m.get("drafts") or []), via="arena")
+                hasher.submit(int(m["rid"]), info, arrays)  # views of `raw` (they keep it alive); padding unhashed
+            return n
+
+        aexp.finish = finish
 
     def tap(m, arrays):
         if arrays is not None:
@@ -247,7 +322,8 @@ def install_taps(eng, hasher: Hasher, logits: dict, notes: list) -> None:
 
     def export_request_finish(b):
         m, arrays = fin(b)
-        tap(m, arrays)
+        if not packing[0]:
+            tap(m, arrays)
         return m, arrays
 
     hold = ()
@@ -307,8 +383,13 @@ class Driver:
     """One arm's closed loop, identical on every rank: decisions come from replicated scheduler state only (the
     scheduler's `ready` and `live`), never from time or rank-local state."""
 
-    def __init__(self, sched, work: Workload, inflight: int, extent_bytes, eos: int):
+    def __init__(self, sched, work: Workload, inflight: int, extent_bytes, eos: int, slot_bytes: int = 0):
         self.sched, self.work, self.K, self.extent_bytes, self.eos = sched, work, inflight, extent_bytes, eos
+        # each request in flight writes its record into its own arena extent (slot k at k x slot_bytes) until it
+        # leaves the scheduler: export2 writes a record piece by piece over steps, so two exports in flight must not
+        # share an extent (j310: one shared extent, the overlapping exports' records clobbered each other)
+        self.slot_bytes, self.free_slots, self.slot_of = slot_bytes, list(range(inflight)), {}
+        self.slots_max = 0
         self.queue = collections.deque(work.order)
         self.next_rid = 1
         self.of = {}  # rid -> (session, turn)
@@ -342,7 +423,11 @@ class Driver:
                 continue
             seq = sched.ready[rid]
             c1 = len(seq.prompt)
-            self.pending.append(dict(op="export", rid=rid, c0=0, offset=0, nbytes=self.extent_bytes(c1)))
+            assert self.free_slots, f"no free arena extent for request {rid} ({len(self.slot_of)} in flight)"
+            slot = self.slot_of[rid] = self.free_slots.pop(0)
+            self.slots_max = max(self.slots_max, len(self.slot_of))
+            self.pending.append(dict(op="export", rid=rid, c0=0, offset=slot * self.slot_bytes,
+                                     nbytes=self.extent_bytes(c1)))
             self.ordered.add(rid)
             adm = dict(seq.adm or {})
             s, t = self.of[rid]
@@ -354,6 +439,7 @@ class Driver:
         for rid in sorted(self.inflight):
             if rid in self.ordered and rid not in sched.live:
                 self.inflight.discard(rid)
+                self.free_slots = sorted(self.free_slots + [self.slot_of.pop(rid)])  # its record was released
                 s, t = self.of[rid]
                 self.done_turn[s] = t
                 self.outputs[rid]["done_step"] = sched.step_no
@@ -404,6 +490,9 @@ def reset_engine(eng, cap_units: int, log=print) -> dict:
         old.close()
     eng._stager = None
     h = eng.host
+    if hasattr(h, "flush_spills"):  # plan 87 stage 2: the closed stager flushed and detached its spills
+        h.flush_spills()
+        assert getattr(h, "plane", None) is None, "a host-plane worker is still attached to the host tier"
     h.free = list(range(h.reserve_units - 1, -1, -1))
     h.cap_units = cap_units
     h.blocks.clear()
@@ -432,7 +521,7 @@ def reset_engine(eng, cap_units: int, log=print) -> dict:
 # ---------------------------------------------------------------------------------------------- one arm
 def run_arm(eng, ecfg, profile, work: Workload, arm: str, *, rank: int, a, barrier=None, gather=None, io=None,
             aexp=None, hasher: Hasher | None = None, logits: dict | None = None, log=print, block: int = 32,
-            extent_bytes=None, eos: int = 248044, gc_every: int = 0, beat=None) -> dict:
+            extent_bytes=None, eos: int = 248044, gc_every: int = 0, beat=None, slot_bytes: int = 0) -> dict:
     """One arm on an engine in its start state (reset, holder taken). Returns this rank's record of it."""
     from merlin.serving.qwen3_8_flash_next.service.pd_prefill_sched import PDPrefillScheduler
 
@@ -442,6 +531,11 @@ def run_arm(eng, ecfg, profile, work: Workload, arm: str, *, rank: int, a, barri
     os.environ[ASYNC_ENV] = "1" if mode in ASYNC_MODES else "0"
     if mode in ASYNC_MODES:
         H.set_restore_mode(mode)  # the stager Engine.host_stager makes for this arm
+    rule = (MULTI_STEPS, MULTI_STEP_SLICES) if arm in MULTI_ARMS else (1, MULTI_STEP_SLICES)
+    saved = (H.PLANE_SPILL, H.PLANE_EXPORT, H.RESTORE_MAX_STEPS, H.RESTORE_STEP_SLICES)
+    # read by the scheduler's setup: stages 2-3 parked (j310), the arm's restore rule
+    H.PLANE_SPILL = H.PLANE_EXPORT = False
+    H.RESTORE_MAX_STEPS, H.RESTORE_STEP_SLICES = rule
     for attr in ("_stager", "stager"):  # Engine's / the CPU fakes' cached stager: each arm builds its own
         old = getattr(eng, attr, None)
         if old is not None:
@@ -452,6 +546,9 @@ def run_arm(eng, ecfg, profile, work: Workload, arm: str, *, rank: int, a, barri
                                max_batch_tokens=profile.max_batch_tokens, block=block, emit=None, trace=False,
                                exporter=io.export_to_arena if io is not None else None, sync=barrier,
                                exporter_async=aexp, gather=gather, profiler=None, rank=rank, log=log)
+    H.PLANE_SPILL, H.PLANE_EXPORT, H.RESTORE_MAX_STEPS, H.RESTORE_STEP_SLICES = saved
+    if (sched.restore_max_steps, sched.restore_step_slices) != rule:
+        raise RuntimeError(f"arm {arm}: restore rule {(sched.restore_max_steps, sched.restore_step_slices)}, not {rule}")
     if mode == "sync_defer":
         sched.defer_sync_restores()
     smode = getattr(sched.stager, "mode", "loop") if sched.stager is not None else None
@@ -464,10 +561,11 @@ def run_arm(eng, ecfg, profile, work: Workload, arm: str, *, rank: int, a, barri
         from merlin.serving.qwen3_8_flash_next.service.pd_rank import SyncGc
 
         sgc = SyncGc(gc_every)
-    drv = Driver(sched, work, a.inflight, extent_bytes or (lambda c1: 0), eos)
+    drv = Driver(sched, work, a.inflight, extent_bytes or (lambda c1: 0), eos, slot_bytes=slot_bytes)
     rows, regions = [], []
     idle, it = 0, 0
     st0 = dict(sched.stager.stats) if sched.stager is not None else None
+    hs0 = dict(getattr(getattr(eng, "host", None), "stats", None) or {})
     t_arm = time.perf_counter()
     while not drv.finished:
         t0 = time.perf_counter()
@@ -511,7 +609,13 @@ def run_arm(eng, ecfg, profile, work: Workload, arm: str, *, rank: int, a, barri
             beat(f"arm {arm} iteration {it}: {len(drv.outputs)} ready, {len(drv.queue)} queued")
     wall_s = time.perf_counter() - t_arm
     out = dict(arm=arm, mode=mode, rank=rank, own=getattr(eng, "own", None), tp_rank=getattr(eng, "tp_rank", None),
-               stager_mode=smode, iterations=it, wall_s=round(wall_s, 3), rows=rows,
+               stager_mode=smode, plane_stages=dict(spill=getattr(getattr(eng, "host", None), "plane", None) is not None,
+                                                    export=getattr(sched, "xplane", None) is not None),
+               restore_plan=dict(getattr(sched, "restore_counters", {}) or {}), restore_rule=list(rule),
+               export_worker=dict(getattr(sched, "xworker", {}) or {}),
+               spill_stats={k: v - hs0.get(k, 0) for k, v in
+                            (getattr(getattr(eng, "host", None), "stats", None) or {}).items() if k.startswith("spill")},
+               extent_slots=drv.slots_max, iterations=it, wall_s=round(wall_s, 3), rows=rows,
                outputs={str(k): v for k, v in drv.outputs.items()}, regions=regions,
                counters=dict(sched.counters), admit_wall=dict(sched.admit_wall), wall=dict(sched.wall),
                host=sched.host_stats() if hasattr(sched, "host_stats") else None)
@@ -526,8 +630,9 @@ def run_arm(eng, ecfg, profile, work: Workload, arm: str, *, rank: int, a, barri
         out["hash_wait_s"] = round(time.perf_counter() - t, 3)
         out["hash_errors"] = list(hasher.err)
         out["hash_blocked_s"] = round(hasher.blocked_s, 3)
+        out["hash_tap_s"] = round(hasher.tap_s, 3)
         hasher.err.clear()
-        hasher.blocked_s = 0.0
+        hasher.blocked_s = hasher.tap_s = 0.0
     if logits is not None:
         out["logits"] = {str(k): v for k, v in logits.items()}
         logits.clear()
@@ -587,10 +692,13 @@ def ab_rank(rank: int, world: int, a) -> None:
     st_out = restore_selftest(eng, rank, world, cap0, log)  # every rank, bitwise, before any timing; raises
     work = Workload(Path(a.work))
     cap = pd_wire_extent(io, work.max_len)
-    scratch = bytearray(cap)
-    io.arena = SimpleNamespace(view=memoryview(scratch), nbytes=cap)  # the arena pack's cost, into one extent
-    hasher, logits, notes = Hasher(), {}, []
-    install_taps(eng, hasher, logits, notes)
+    scratch = bytearray(cap * a.inflight)  # one extent per request in flight (Driver: slots)
+    import numpy as np
+
+    np.frombuffer(scratch, dtype=np.uint8)[::4096] = 0  # every page touched now, not in arm 0
+    io.arena = SimpleNamespace(view=memoryview(scratch), nbytes=len(scratch))
+    hasher, logits, notes = Hasher(per_array=True), {}, []  # per-array digests: a difference names its arrays
+    install_taps(eng, hasher, logits, notes, aexp=aexp, io=io)
     head = dict(rank=rank, core=a.cores[rank], chip=a.cores[rank] // CORES_PER_CHIP, own=eng.own, tp_rank=eng.tp_rank,
                 kv_shard=eng.kv_shard, host_layout=eng.host_layout(), kv_layout=eng.kv_layout(),
                 warmup_s=ready.get("warmup_s"), shapes=ready.get("shapes"), host_mem=ready.get("host_mem"),
@@ -618,7 +726,7 @@ def ab_rank(rank: int, world: int, a) -> None:
         try:
             res = run_arm(eng, ecfg, profile, work, arm, rank=rank, a=a, barrier=barrier, gather=PR.gather_rows,
                           io=io, aexp=aexp, hasher=hasher, logits=logits, log=log, block=BLOCK,
-                          extent_bytes=lambda c1: pd_wire_extent(io, c1),
+                          extent_bytes=lambda c1: pd_wire_extent(io, c1), slot_bytes=cap,
                           eos=eng.cfg.eos_token_id, gc_every=every, beat=prog_ if rank == 0 else None)
         except Exception as e:
             err = dict(arm=arm, rank=rank, error=f"{type(e).__name__}: {e}")
@@ -725,8 +833,14 @@ def compare(ref: list, got: list) -> dict:
                     d[km] += 1
                 elif y.get("fp") != x.get("fp"):
                     d[kd] += 1
+                    xa, ya = x.get("arrays") or {}, y.get("arrays") or {}
+                    names = sorted(n for n in set(xa) | set(ya) if xa.get(n) != ya.get(n))
+                    for n in names:  # per-array digests: which arrays differ, over every differing record
+                        d.setdefault("arrays_differ", {})[n] = d.setdefault("arrays_differ", {}).get(n, 0) + 1
                     if len(d["first"]) < 8:
-                        d["first"].append(dict(rid=rid, rank=r0["rank"], what=key, ref=x, got=y))
+                        d["first"].append(dict(rid=rid, rank=r0["rank"], what=key, arrays=names[:16],
+                                               ref={k: v for k, v in x.items() if k != "arrays"},
+                                               got={k: v for k, v in y.items() if k != "arrays"}))
             d[km] += sum(1 for rid in a1 if rid not in a0)
     d["exports_checked"] = sum(len(r.get("exports") or {}) for r in ref)
     d["logits_checked"] = sum(len(r.get("logits") or {}) for r in ref)
@@ -763,6 +877,9 @@ def stall_pair(S: list, A: list) -> dict:
     saved = sum(ws) - sum(wa)
     rest = [i for i in range(n) if sync_ms[i] == 0 and not any(r["rows"][i]["restores"] for r in S)]
     quiet = set(rest)
+    # the restore steps: the control restored on any rank, or A issued a slice on any rank (multi-step: later steps)
+    xs = [i for i in range(n) if i not in quiet
+          or any(((r["rows"][i].get("trace") or {}).get("restore_slices") or 0) for r in A)]
     out = dict(iterations=n, carrying=carrying, wall_sync_s=round(sum(ws) / 1e3, 3),
                wall_async_s=round(sum(wa) / 1e3, 3),
                sync_stall_s=round(stall_s / 1e3, 3), saved_s=round(saved / 1e3, 3),
@@ -775,7 +892,9 @@ def stall_pair(S: list, A: list) -> dict:
                restore_iterations=n - len(rest),
                # iterations without a restore in S: S - A there is noise plus the async arm's leftovers
                quiet_diff_s=round(sum(ws[i] - wa[i] for i in rest) / 1e3, 3),
-               restore_diff_s=round(sum(ws[i] - wa[i] for i in range(n) if i not in quiet) / 1e3, 3))
+               restore_diff_s=round(sum(ws[i] - wa[i] for i in range(n) if i not in quiet) / 1e3, 3),
+               restore_steps=len(xs), restore_wall_sync_s=round(sum(ws[i] for i in xs) / 1e3, 3),
+               restore_wall_async_s=round(sum(wa[i] for i in xs) / 1e3, 3))
     return out
 
 
@@ -792,7 +911,9 @@ def fwd_pair(S: list, X: list) -> dict:
     def tr(arm, r, i, k):
         return ((arm[r]["rows"][i].get("trace") or {}).get(k)) or 0.0
 
-    rest = [i for i in range(n) if any(r["rows"][i]["restores"] or r["rows"][i]["restore_ms"] for r in S)]
+    # restore-active iterations: S restored, or X issued restore slices (multi-step restores go on after admission)
+    rest = [i for i in range(n) if any(r["rows"][i]["restores"] or r["rows"][i]["restore_ms"] for r in S)
+            or any(tr(X, r, i, "restore_slices") for r in range(len(X)))]
     quiet = [i for i in range(n) if i not in set(rest) and S[0]["rows"][i].get("trace")]
     out = {}
     for name, its in (("restore", rest), ("quiet", quiet)):
@@ -809,6 +930,46 @@ def fwd_pair(S: list, X: list) -> dict:
     out["slowdown"] = None if r is None else round(r - 1, 4)
     out["slowdown_vs_quiet"] = None if r is None or q is None else round(r - q, 4)
     return out
+
+
+def host_pair(S: list, X: list) -> dict:
+    """Plan 87 stages 1-3, X against S over every iteration. S's host stall per iteration: the slowest rank's
+    launch-thread host work that stages 1-3 move to the worker: its synchronous restores and admission evictions
+    (host spills included) at the boundary (restore_ms + admit_evict_ms), plus its export host time (export_host_ms:
+    the export launches, the readback pieces and the finish; the launches stay on the launch thread, so the hidden
+    fraction is a lower bound). saved = rank 0's wall S - X; hidden = saved / stall. moved = 1 - X's launch-thread
+    host time / S's (the same sums on X). launch_ratio: the slowest rank's target launch time X / S (the worker's
+    GIL share shows here); net_ratio: the fastest rank's prefill_windows (less X's restore drain) X / S."""
+    n = len(S[0]["rows"])
+
+    def tr(arm, r, i, k):
+        return ((arm[r]["rows"][i].get("trace") or {}).get(k)) or 0.0
+
+    def sums(A):
+        R = range(len(A))
+        bnd = sum(max(A[r]["rows"][i]["restore_ms"] + tr(A, r, i, "admit_evict_ms") for r in R) for i in range(n))
+        exh = sum(max(tr(A, r, i, "export_host_ms") for r in R) for i in range(n))
+        both = sum(max(A[r]["rows"][i]["restore_ms"] + tr(A, r, i, "admit_evict_ms") + tr(A, r, i, "export_host_ms")
+                       for r in R) for i in range(n))
+        rst = sum(max(A[r]["rows"][i]["restore_ms"] for r in R) for i in range(n))
+        ev = sum(max(tr(A, r, i, "admit_evict_ms") for r in R) for i in range(n))
+        dr = sum(max(tr(A, r, i, "restore_issue_ms") for r in R) for i in range(n))
+        la = sum(max(tr(A, r, i, "tgt_launch_ms") for r in R) for i in range(n))
+        pw = sum(min(tr(A, r, i, "pw_ms") - tr(A, r, i, "restore_issue_ms") for r in R) for i in range(n))
+        return dict(stall=both, boundary=bnd, export_host=exh, restore=rst, evict=ev, drain=dr, launch=la, pw=pw)
+
+    s_, x_ = sums(S), sums(X)
+    ws, wx = sum(x["wall_ms"] for x in S[0]["rows"]), sum(x["wall_ms"] for x in X[0]["rows"])
+    saved = ws - wx
+
+    def q(a, b):
+        return round(a / b, 4) if b > 0 else None
+
+    return dict(iterations=n, host_stall_s=round(s_["stall"] / 1e3, 3), saved_s=round(saved / 1e3, 3),
+                hidden=q(saved, s_["stall"]), hidden_of_restore=q(saved, s_["restore"]),
+                moved=None if s_["stall"] <= 0 else round(1 - x_["stall"] / s_["stall"], 4),
+                launch_ratio=q(x_["launch"], s_["launch"]), net_ratio=q(x_["pw"], s_["pw"]),
+                sync={k: round(v / 1e3, 3) for k, v in s_.items()}, asyn={k: round(v / 1e3, 3) for k, v in x_.items()})
 
 
 def b_pieces(arm: list) -> dict:
@@ -849,16 +1010,77 @@ def group_stager(arm: list) -> dict:
     return out
 
 
+def slice_split(arm: list) -> dict:
+    """j314: over the DP groups' leaders' step traces, the worker's busy ms per slice inside the step (admission to
+    its last launch) and after its launches (restore_tail_slices / plane_tail_ms: the drain), their ratio; j314's
+    per-step split (steps whose drain took >= 1 ms: the restore outlasted the launches; the others); the slices per
+    restore step (the resize's check: 40-90). Raw sums in `sums` (pooled over arms by pool_split)."""
+    lead: dict = {}
+    for r in arm:
+        lead.setdefault(r.get("own") if r.get("own") is not None else r["rank"], r)
+    t = dict(slices=0, busy_ms=0.0, tail_slices=0, tail_ms=0.0, out_steps=0, out_slices=0, out_ms=0.0, in_steps=0,
+             in_slices=0, in_ms=0.0)
+    steps = []
+    for r in lead.values():
+        for x in r.get("rows") or []:
+            tr = x.get("trace") or {}
+            n, b = tr.get("restore_slices") or 0, tr.get("plane_busy_ms")
+            if not n or b is None:
+                continue
+            steps.append(n)
+            t["slices"] += n
+            t["busy_ms"] += b
+            t["tail_slices"] += tr.get("restore_tail_slices") or 0
+            t["tail_ms"] += tr.get("plane_tail_ms") or 0.0
+            k = "out" if (tr.get("restore_issue_ms") or 0.0) >= 1.0 else "in"
+            t[k + "_steps"] += 1
+            t[k + "_slices"] += n
+            t[k + "_ms"] += b
+    out = pool_split([dict(sums=t, steps=steps)])
+    return out
+
+
+def pool_split(splits: list) -> dict:
+    """slice_split's readings over the sums of several arms'."""
+    t: dict = {}
+    steps: list = []
+    for sp in splits:
+        for k, v in sp["sums"].items():
+            t[k] = t.get(k, 0) + v
+        steps += sp["steps"]
+
+    def ms(b, n):
+        return round(b / n, 3) if n else None
+
+    inside = ms(t.get("busy_ms", 0.0) - t.get("tail_ms", 0.0), t.get("slices", 0) - t.get("tail_slices", 0))
+    after = ms(t.get("tail_ms", 0.0), t.get("tail_slices", 0))
+    q = sorted(steps)
+
+    def pct(p):
+        return q[int(p * (len(q) - 1))] if q else None
+
+    return dict(restore_steps=len(q), slices=t.get("slices", 0), tail_slices=t.get("tail_slices", 0),
+                inside_ms=inside, after_ms=after,
+                ratio=round(after / inside, 3) if after is not None and inside else None,
+                steps_outlasting=t.get("out_steps", 0), steps_inside=t.get("in_steps", 0),
+                outlasting_ms=ms(t.get("out_ms", 0.0), t.get("out_slices", 0)),
+                inside_steps_ms=ms(t.get("in_ms", 0.0), t.get("in_slices", 0)),
+                step_slices=dict(p10=pct(0.1), p50=pct(0.5), p90=pct(0.9), max=q[-1] if q else None),
+                in_40_90=round(sum(40 <= n <= 90 for n in q) / len(q), 3) if q else None,
+                sums={k: round(v, 3) if isinstance(v, float) else v for k, v in t.items()}, steps=q)
+
+
 def pair_arms(arms: list, done: dict) -> list:
-    """(S index, X index) for every X in (T, T0, A): each adjacent S, else the nearest S (X runs the same windows as
-    any S: the compositions are checked)."""
+    """(control index, X index) for every X in (T, T1, T0, A): each adjacent arm of X's control (S; S1 for T1),
+    else the nearest (X runs the same windows as its control: the compositions are checked)."""
     out = []
     for i, x in enumerate(arms):
         if i not in done or MODES[x] not in ASYNC_MODES:
             continue
-        adj = [j for j in (i - 1, i + 1) if j in done and arms[j] == "S"]
+        c = CONTROL.get(x, "S")
+        adj = [j for j in (i - 1, i + 1) if j in done and arms[j] == c]
         if not adj:
-            ss = sorted((abs(j - i), j) for j in done if arms[j] == "S")
+            ss = sorted((abs(j - i), j) for j in done if arms[j] == c)
             adj = [ss[0][1]] if ss else []
         out += [(j, i) for j in adj]
     return sorted(out, key=lambda p: (p[1], p[0]))
@@ -893,6 +1115,8 @@ def summarize(out: Path, a, world: int, rc: int) -> dict:
                           sync_restore_ms_max_rank=round(sum(max(r["rows"][k]["restore_ms"] for r in v)
                                                              for k in range(len(r0["rows"]))), 1),
                           stager=group_stager(v), stager_rank0=r0.get("stager") or {}, b=b_pieces(v),
+                          slices=slice_split(v) if MODES[a.arms[i]] in ("plane", "t0") else None,
+                          restore_rule=r0.get("restore_rule"),
                           hash_wait_s=max(r.get("hash_wait_s") or 0 for r in v),
                           hash_blocked_s=max(r.get("hash_blocked_s") or 0 for r in v),
                           hash_errors=[e for r in v for e in r.get("hash_errors") or []][:4],
@@ -902,24 +1126,30 @@ def summarize(out: Path, a, world: int, rc: int) -> dict:
                           rank_disagree=rank_agreement(v))
     S["per_arm"] = per_arm
     exact = [i for i in done if MODES[a.arms[i]] == "sync_defer" or MODES[a.arms[i]] in ASYNC_MODES]
-    ref = next((i for i in exact if a.arms[i] == "S"), None)
+    refs = {c: next((i for i in exact if a.arms[i] == c), None) for c in ("S", "S1")}
+    ref = refs["S"]
     S["bitwise"] = {}
     S["composition"] = {}
-    if ref is not None:
-        for i in exact:
-            if i == ref:
-                continue
-            S["bitwise"][i] = compare(done[ref], done[i])
-            S["composition"][i] = compositions(done[ref], done[i])
+    for i in exact:  # against the first arm of its control (S1's: T1's windows)
+        r_ = refs[CONTROL.get(a.arms[i], "S")]
+        if r_ is None or i == r_:
+            continue
+        S["bitwise"][i] = compare(done[r_], done[i])
+        S["composition"][i] = compositions(done[r_], done[i])
+    S["S1_vs_S"] = None  # information: the two schedules' own numerics (not a plan 87 bit)
+    if refs["S"] is not None and refs["S1"] is not None:
+        d_ = compare(done[refs["S"]], done[refs["S1"]])
+        S["S1_vs_S"] = {k: d_.get(k) for k in ("equal", "requests", "y1", "d1", "exports", "logits")}
     pairs = []
     for s_i, x_i in pair_arms(a.arms, done):
         p = stall_pair(done[s_i], done[x_i])
         p.update(sync_arm=s_i, async_arm=x_i, kind=a.arms[x_i], steady=0 not in (s_i, x_i),
-                 composition=compositions(done[s_i], done[x_i]), forward=fwd_pair(done[s_i], done[x_i]))
+                 composition=compositions(done[s_i], done[x_i]), forward=fwd_pair(done[s_i], done[x_i]),
+                 host=host_pair(done[s_i], done[x_i]))
         pairs.append(p)
     S["pairs"] = pairs
     kinds = {}
-    for x in ("T", "T0", "A"):
+    for x in ("T", "T1", "T0", "A"):
         px = [p for p in pairs if p["kind"] == x]
         if not px:
             continue
@@ -930,14 +1160,25 @@ def summarize(out: Path, a, world: int, rc: int) -> dict:
             rs_ = sum(p["restore_diff_s"] for p in ps)
             fs, fx = sum(p["forward"]["restore"]["pw_sync_s"] for p in ps), \
                 sum(p["forward"]["restore"]["fwd_async_s"] for p in ps)
+            ww = [sum(p[k] for p in ps) for k in ("restore_wall_sync_s", "restore_wall_async_s")]
+            hs_ = sum(p["host"]["host_stall_s"] for p in ps)
+            hx_ = sum(p["host"]["asyn"]["stall"] for p in ps)
+            la = [sum(p["host"][w]["launch"] for p in ps) for w in ("sync", "asyn")]
             k[name] = dict(pairs=[(p["sync_arm"], p["async_arm"]) for p in ps], sync_stall_s=round(st_, 3),
                            saved_s=round(sv, 3), hidden=round(sv / st_, 4) if st_ > 0 else None,
                            hidden_restore_iters=round(rs_ / st_, 4) if st_ > 0 else None,
-                           fwd_slowdown=round(fx / fs - 1, 4) if fs > 0 else None)
+                           fwd_slowdown=round(fx / fs - 1, 4) if fs > 0 else None,
+                           restore_wall_sync_s=round(ww[0], 3), restore_wall_async_s=round(ww[1], 3),
+                           step_wall_ratio=round(ww[1] / ww[0], 4) if ww[0] > 0 else None,
+                           host_stall_s=round(hs_, 3), hidden_host=round(sv / hs_, 4) if hs_ > 0 else None,
+                           host_moved=round(1 - hx_ / hs_, 4) if hs_ > 0 else None,
+                           launch_ratio=round(la[1] / la[0], 4) if la[0] > 0 else None,
+                           **{f"{w}_{c}_s": round(sum(p["host"][w][c] for p in ps), 3) for w in ("sync", "asyn")
+                              for c in ("restore", "evict", "export_host", "drain")})
         kinds[x] = k
     S["kinds"] = kinds
     noise = {}
-    for x in ("S", "T", "T0", "A"):
+    for x in ("S", "S1", "T", "T1", "T0", "A"):
         idx = [i for i in done if a.arms[i] == x]
         if len(idx) >= 2:
             w = [sum(r["wall_ms"] for r in done[i][0]["rows"]) / 1e3 for i in idx]
@@ -956,39 +1197,68 @@ def summarize(out: Path, a, world: int, rc: int) -> dict:
     logits_checked = min((v["logits_checked"] for v in S["bitwise"].values()), default=0)
     exports_checked = min((v["exports_checked"] for v in S["bitwise"].values()), default=0)
     t = kinds.get("T", {}).get("steady") or {}
-    hide, slow = t.get("hidden"), t.get("fwd_slowdown")
+    t1 = kinds.get("T1", {}).get("steady") or {}
+    hide = t.get("hidden")  # T: S's restore stall hidden (paired wall saved / stall)
+    slow, wall = t.get("fwd_slowdown"), t.get("step_wall_ratio")
+    # the worker's ms per slice after the launches / inside the step, pooled over T's steady arms (j314: ~10x)
+    t_arms = sorted({p["async_arm"] for p in pairs if p["kind"] == "T" and p["steady"]}) or \
+        sorted({p["async_arm"] for p in pairs if p["kind"] == "T"})
+    sl = pool_split([per_arm[i]["slices"] for i in t_arms if per_arm[i].get("slices")]) if t_arms else None
+    tail = sl["ratio"] if sl else None  # None: no slice drained after the launches (nothing to starve)
+    spins = sum((per_arm[i]["stager"] or {}).get("spin_pauses", 0) for i in t_arms)
     if (S["bitwise"] and not bit_ok) or disagree:
         verdict = "KILL-BITS"
-    elif not t or not comp_ok or hide is None or slow is None or not logits_checked or not exports_checked:
+    elif not t or not comp_ok or hide is None or slow is None or wall is None or not logits_checked \
+            or not exports_checked:
         verdict = "INCOMPLETE"
-    elif hide < KILL_HIDE or slow > KILL_FWD:
+    elif wall > STEP_WALL_MAX or hide < KILL_HIDE or slow > KILL_FWD or (tail is not None and tail > KILL_TAIL):
         verdict = "KILL"
-    elif hide >= GO_HIDE and slow <= GO_FWD:
+    elif hide >= GO_HIDE and slow <= GO_FWD and (tail is None or tail <= GO_TAIL):
         verdict = "GO"
     else:
         verdict = "NO-GO"
+    multi = None
+    if t1 and t1.get("hidden") is not None:
+        ok = t1["hidden"] >= GO_HIDE_RESTORE and (t1.get("fwd_slowdown") or 0.0) <= GO_FWD \
+            and t1.get("step_wall_ratio") is not None and t1["step_wall_ratio"] <= STEP_WALL_MAX
+        multi = "GO" if ok else "NO-GO"
+    if sl:
+        sl = {k: v for k, v in sl.items() if k not in ("sums", "steps")}
     S["verdict"] = dict(verdict=verdict, bitwise=bit_ok, compositions_equal=comp_ok, rank_disagree=disagree,
-                        logits_checked=logits_checked, exports_checked=exports_checked, T_hidden=hide,
-                        T_fwd_slowdown=slow, T0_hidden=(kinds.get("T0", {}).get("steady") or {}).get("hidden"),
+                        logits_checked=logits_checked, exports_checked=exports_checked,
+                        T_hidden_restore=hide, T_step_wall_ratio=wall, T_fwd_slowdown=slow,
+                        T_worker_ms_inside=sl["inside_ms"] if sl else None,
+                        T_worker_ms_after=sl["after_ms"] if sl else None, T_tail_ratio=tail, T_spin_pauses=spins,
+                        T_slices=sl, T1_hidden_restore=t1.get("hidden") if t1 else None,
+                        T1_fwd_slowdown=t1.get("fwd_slowdown") if t1 else None,
+                        T1_step_wall_ratio=t1.get("step_wall_ratio") if t1 else None, multi_step=multi,
+                        S1_vs_S_equal=(S["S1_vs_S"] or {}).get("equal"),
+                        T_hidden_host=t.get("hidden_host"), T_launch_ratio=t.get("launch_ratio"),
+                        T0_hidden=(kinds.get("T0", {}).get("steady") or {}).get("hidden"),
                         A_hidden=(kinds.get("A", {}).get("steady") or {}).get("hidden"),
-                        line=f"plan 87 (T arm, steady pairs): GO if bitwise, hidden >= {GO_HIDE} and forward "
-                             f"slowdown on restore steps <= {GO_FWD}; KILL if hidden < {KILL_HIDE} or slowdown > "
-                             f"{KILL_FWD}; KILL-BITS on any output difference; else NO-GO")
+                        line=f"plan 87 stage 1 + the post-launch fix (j314 resize; steady pairs): KILL-BITS on any "
+                             f"output difference (exports included); KILL if T's restore-step wall > {STEP_WALL_MAX}"
+                             f" x S's, T hides < {KILL_HIDE} of S's restore stall, its forward on restore-active "
+                             f"steps is > {KILL_FWD} slower or its worker ms per slice after the launches is > "
+                             f"{KILL_TAIL} x inside the step; GO if T hides >= {GO_HIDE}, its forward is <= {GO_FWD}"
+                             f" slower and that ratio is <= {GO_TAIL}; else NO-GO. multi_step: GO if T1 hides >= "
+                             f"{GO_HIDE_RESTORE} of S1's restore stall with its forward <= {GO_FWD} slower and its "
+                             f"restore-step wall <= S1's, else NO-GO (RESTORE_MAX_STEPS 1)")
     return S
 
 
 # ---------------------------------------------------------------------------------------------- main
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--arms", default="S,T,S,T,A", help=f"comma-separated, of {sorted(MODES)}")
-    ap.add_argument("--sessions", type=int, default=16)
-    ap.add_argument("--turns", type=int, default=6)
-    ap.add_argument("--p0-min", type=int, default=32768)
-    ap.add_argument("--p0-max", type=int, default=98304)
+    ap.add_argument("--arms", default="S,T,S,T,S1,T1", help=f"comma-separated, of {sorted(MODES)}")
+    ap.add_argument("--sessions", type=int, default=12)
+    ap.add_argument("--turns", type=int, default=4)
+    ap.add_argument("--p0-min", type=int, default=163840)
+    ap.add_argument("--p0-max", type=int, default=229376)
     ap.add_argument("--delta-min", type=int, default=1024)
     ap.add_argument("--delta-max", type=int, default=4096)
     ap.add_argument("--inflight", type=int, default=8)
-    ap.add_argument("--device-tokens", type=int, default=131072,
+    ap.add_argument("--device-tokens", type=int, default=262144,
                     help="KV tokens per chip left to the scheduler (the rest of the pool: held out of the allocators)")
     ap.add_argument("--tier-gib", type=float, default=8.0, help="host tier per rank (bytes and reservation)")
     ap.add_argument("--seed", type=int, default=62)
@@ -1008,6 +1278,8 @@ def parse_args(argv=None):
     a.arms = [x for x in a.arms.split(",") if x]
     assert a.arms and all(x in MODES for x in a.arms), a.arms
     assert a.p0_min <= a.p0_max and a.delta_min <= a.delta_max and a.turns >= 2 and a.inflight >= 1
+    # a session's last turn must fit the KV left to the scheduler (one group: --device-tokens per chip)
+    assert a.p0_max + (a.turns - 1) * a.delta_max + 64 <= a.device_tokens, "the longest session exceeds the device"
     return a
 
 
@@ -1040,9 +1312,12 @@ def main() -> int:
     print("SUMMARY " + json.dumps(dict(verdict=S["verdict"], kinds=S["kinds"], pairs=[{k: p.get(k) for k in (
         "sync_arm", "async_arm", "kind", "steady", "iterations", "wall_sync_s", "wall_async_s", "sync_stall_s",
         "saved_s", "async_stall_s", "sync_stall_per_iter_ms", "async_stall_per_iter_ms", "drop", "quiet_diff_s",
-        "restore_diff_s")} | dict(fwd=p["forward"]["slowdown"], fwd_quiet=p["forward"]["quiet"]["ratio"])
+        "restore_diff_s", "restore_steps", "restore_wall_sync_s", "restore_wall_async_s")} | dict(
+            fwd=p["forward"]["slowdown"], fwd_quiet=p["forward"]["quiet"]["ratio"])
         for p in S["pairs"]],
         stager={i: v["stager"] for i, v in S["per_arm"].items()},
+        slices={i: {k: x for k, x in (v["slices"] or {}).items() if k not in ("sums", "steps")}
+                for i, v in S["per_arm"].items() if v.get("slices")}, S1_vs_S=S.get("S1_vs_S"),
         bitwise={k: {kk: v.get(kk) for kk in ("equal", "requests", "y1", "d1", "exports", "logits",
                                                "exports_missing", "logits_missing")}
                  for k, v in S["bitwise"].items()}, noise=S["noise"], P=S.get("P"),

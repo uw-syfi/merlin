@@ -24,9 +24,10 @@ def test_only_agentx_pd16_has_a_policy(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     env = HB.malloc_policy_env(PROFILES["AGENTX_PD16"])
     assert env == {HB.WARM_TRIM_ENV: "1", HB.ARENA_ENV: "4", HB.MMAP_ENV: str(4 * MiB), HB.TUNABLES: POLICY}
-    # AGENTX_PD16_B16 (Job G's decode-batch switch) is the same deployment with a B16 decode pool: the same policy
-    # (and plan 86's AGENTX_PD16_B16_V2G once its decode profile is merged)
-    pd16 = ["AGENTX_PD16", "AGENTX_PD16_B16"] + (["AGENTX_PD16_B16_V2G"] if "AGENTX_PD16_B16_V2G" in PROFILES else [])
+    # Every disaggregated AgentXPD16Profile deployment (AGENTX_PD16 and its B16/v2g/FP8KV/LA/K3/K4/B24/B32/12P4D/200M
+    # derivatives) carries the Plan 67 malloc policy; colocated / standalone engine profiles keep glibc's defaults.
+    pd16 = [n for n, p in PROFILES.items() if isinstance(p, AgentXPD16Profile)]
+    assert "AGENTX_PD16" in pd16 and "AGENTX_PD16_B16" in pd16
     assert [n for n, p in PROFILES.items() if HB.malloc_policy_env(p)] == pd16
     assert all(HB.malloc_policy_env(PROFILES[n]) == env for n in pd16)
     from merlin.serving.qwen3_8_flash_next.service.tests.pd_fake_service import fake_pd16

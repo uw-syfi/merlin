@@ -113,18 +113,21 @@ def prompt_of(seed, n):
     return [rnd.randrange(100, 50000) for _ in range(n)]
 
 
-@pytest.fixture(scope="module", params=["sync", "async", "async-prefilled"])
+@pytest.fixture(scope="module", params=["sync", "async", "async-prefilled", "async-prefilled-lookahead"])
 def service(tmp_path_factory, request):
     """One service per hand-off mode: the synchronous one and FLASHNEXT_PD_ASYNC_HANDOFF=1 (imports in rounds inside
     the decode steps, exports read back inside the next prefill step), the latter also with
-    FLASHNEXT_PD_ANNOUNCE=prefilled (job C's: the decode pool hears of a request once its prompt is done); the tests
-    below hold for all three."""
-    mode, _, announce = request.param.partition("-")
+    FLASHNEXT_PD_ANNOUNCE=prefilled (job C's: the decode pool hears of a request once its prompt is done), and that
+    under plan 68's one-step-lookahead decode loop (pd_decode_lookahead: the decode engine "runs the chain"); the
+    tests below hold for all four."""
+    mode, *rest = request.param.split("-")
+    announce = "prefilled" if "prefilled" in rest else ""
+    lookahead = "lookahead" in rest
     gc_sync = "2,3" if announce else ""  # job C's variant also collects in step with the pool (pd_rank.SyncGc)
-    svc = Service(tmp_path_factory.mktemp("pd_service"), options=dict(arena_units=48),
+    svc = Service(tmp_path_factory.mktemp("pd_service"), options=dict(arena_units=48, lookahead=lookahead),
                   env=dict(FLASHNEXT_PD_ASYNC_HANDOFF="1" if mode == "async" else "0",
                            FLASHNEXT_PD_ANNOUNCE=announce or "arrival", FLASHNEXT_PD_GC_SYNC=gc_sync))
-    svc.mode, svc.announce, svc.gc_sync = mode, announce or "arrival", gc_sync
+    svc.mode, svc.announce, svc.gc_sync, svc.lookahead = mode, announce or "arrival", gc_sync, lookahead
     try:
         svc.wait_ready()
         yield svc
@@ -159,6 +162,8 @@ def test_config_reports_the_pools(service):
     else:
         assert dec["pd"]["async_handoff"] is None and "async" not in dec["pd_selftest"]
         assert all(p["pd"]["async_handoff"] is None and "async" not in p["pd_selftest"] for p in pre)
+    assert dec["pd"]["lookahead"] is service.lookahead  # plan 68: the decode loop, and its start-up self-test
+    assert (dec.get("lookahead_selftest") or {}).get("ok") is (True if service.lookahead else None)
 
 
 def test_concurrent_requests_are_exact(service):
@@ -185,6 +190,12 @@ def test_concurrent_requests_are_exact(service):
         assert d["latency_ms"]["import_step_ms"].get("n", 0) == 0
     else:
         assert "async_handoff" not in d and d["latency_ms"]["import_step_ms"].get("n", 0) > 0
+    if service.lookahead:  # every decode step launched under the previous one's host work, none synchronously
+        la = d["lookahead"]
+        assert la["overlap"]["fallback"] == 0 and la["overlap"]["ahead"] >= d["pd"]["decode_steps"] > 0, la
+        assert la["prepare"]["launches"] == d["pd"]["decode_steps"] and la["prepare"]["unprepared"] == 0, la
+    else:
+        assert "lookahead" not in d
 
 
 def test_pools_report_their_gc_pauses(service):

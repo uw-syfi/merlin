@@ -128,10 +128,11 @@ def _count_body(cv, cg, gid_bits):
 
     def count(data, base, sh, nj, op, tot):
         """tot[:, j] = #{candidates c of the row : data[c] op base + (j + 1) 2^sh}, j < nj, on every partition."""
-        nisa.tensor_scalar(dst=thr[:, 0:nj], data=js[sh][:, 0:nj], op0=nl.add, operand0=base)
-        nisa.tensor_tensor(dst=mask[:, 0:nj, :], data1=bc_data(data, nj), data2=bc_thr(thr, nj), op=op)
-        nisa.tensor_reduce(dst=part[:, 0:nj], op=nl.add, data=mask[:, 0:nj, :], axis=2)
-        nisa.nc_matmul(dst=tot[:, 0:nj], stationary=ones, moving=part[:, 0:nj])
+        nj_m = nj + (nj & 1)  # even width <= NJ (avoids odd-width bf16 nc_matmul moving / PSUM dst silicon hazard)
+        nisa.tensor_scalar(dst=thr[:, 0:nj_m], data=js[sh][:, 0:nj_m], op0=nl.add, operand0=base)
+        nisa.tensor_tensor(dst=mask[:, 0:nj_m, :], data1=bc_data(data, nj_m), data2=bc_thr(thr, nj_m), op=op)
+        nisa.tensor_reduce(dst=part[:, 0:nj_m], op=nl.add, data=mask[:, 0:nj_m, :], axis=2)
+        nisa.nc_matmul(dst=tot[:, 0:nj_m], stationary=ones, moving=part[:, 0:nj_m])
 
     def digit(tot, nj, op, rhs, base, sh):
         """base += 2^sh * #{j < nj : tot[:, j] op rhs} (the digit: the predicate holds for j = 1 .. digit only)."""

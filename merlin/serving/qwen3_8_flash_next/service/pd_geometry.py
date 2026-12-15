@@ -72,6 +72,10 @@ def role_geometry(ecfg, cfg) -> dict:
     rows = getattr(pd_wire, "ple_window_rows", None)  # plan 56's import geometry (596f258): the PLE window's extra
     if rows is None:  # rows are not in the record (0 without ple_window); older pd_wire: every pool's rows
         return pd_wire.geometry_from_pools(st.pools, ecfg.kv_shards)
+    sh = getattr(pd_wire, "ple_shard_factor", None)
+    f = sh(ecfg, cfg.hc_count) if sh is not None else 1
+    if f > 1:
+        return pd_wire.geometry_from_pools(st.pools, ecfg.kv_shards, rows(ecfg), ple_shard=f)
     return pd_wire.geometry_from_pools(st.pools, ecfg.kv_shards, rows(ecfg))
 
 
@@ -157,7 +161,7 @@ def role_programs(ecfg, cfg, shapes) -> dict:
     region check), as Engine.stage_list / Engine.regions build them. j255: every decode rank raised KeyError
     'fused_decode' building its MTP self-test's prefill program, after 7 min of start-up."""
     from ..neuron.engine import program as prog
-    from ..neuron.ops import moe_esplit_pd
+    from ..neuron.ops import moe_esplit_pd, moe_prefill_v2
 
     w = meta_weights(ecfg, cfg)
     built, errors = [], []
@@ -175,6 +179,8 @@ def role_programs(ecfg, cfg, shapes) -> dict:
                 regs = prog.group_regions(st, g, fos)
                 if moe_esplit_pd.uses(ecfg):
                     moe_esplit_pd.check_regions(regs)
+                if moe_prefill_v2.uses(ecfg):
+                    moe_prefill_v2.check_regions(regs)
                 built.append(dict(key=list(key), granularity=g, stages=len(st), regions=len(regs)))
             except Exception as e:  # noqa: BLE001 - every program's failure is reported
                 errors.append(dict(key=list(key), granularity=g, error=f"{type(e).__name__}: {e}"[:400]))
@@ -203,6 +209,9 @@ def compare(pe, de, cfg, draft_tokens: int) -> tuple[list, dict, list]:
     for f in ("kv_layers", "kv_shards"):
         if pg[f] != dg[f]:
             diff.append(dict(field=f, prefill=pg[f], decode=dg[f]))
+    for L in pg["kv_layers"]:
+        if L in dg["kv_rows"] and pg["kv_rows"][L] != dg["kv_rows"][L]:
+            diff.append(dict(field="kv_rows", name=L, prefill=pg["kv_rows"][L], decode=dg["kv_rows"][L]))
     ps, ds = {s[0]: s[1:] for s in pg["state"]}, {s[0]: s[1:] for s in dg["state"]}
     for name in sorted(set(ps) | set(ds), key=lambda n: (n.split(".")[0], int(n.split(".")[1]), n)):
         if ps.get(name) != ds.get(name):

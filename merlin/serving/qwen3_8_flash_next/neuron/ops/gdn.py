@@ -725,9 +725,9 @@ def gdn_reset_slots(conv_pool, ssm_pool, slots):
     ssm_pool[slots] = ssm_pool.new_zeros(B, *ssm_pool.shape[1:])
 
 
-def new_state_pools(num_slots: int, dims: GDNDims, device, conv_dtype=torch.bfloat16):
+def new_state_pools(num_slots: int, dims: GDNDims, device, conv_dtype=torch.bfloat16, ssm_dtype=torch.float32):
     conv = torch.zeros(num_slots, dims.conv_dim, dims.kconv - 1, dtype=conv_dtype, device=device)
-    ssm = torch.zeros(num_slots, dims.hv, dims.dk, dims.dv, dtype=torch.float32, device=device)
+    ssm = torch.zeros(num_slots, dims.hv, dims.dk, dims.dv, dtype=ssm_dtype, device=device)
     return conv, ssm
 
 
@@ -919,7 +919,7 @@ def _decode_fused2(x, w, conv_pool, ssm_pool, slots, out_slots, dims: GDNDims):
 
 
 def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, conv_dtype=torch.bfloat16, run=None,
-                     log=print) -> dict:
+                     log=print, ssm_dtype=torch.float32) -> dict:
     """Device self-test of impl "nki_fused2" against "torch" on fixed inputs at a decode shape (B x L; the engine
     passes its largest decode bucket and 1 + MTP draft tokens, and its conv-pool dtype), with the engine's padded row on
     scratch slot 0 and one position written over its own read slot. The conv pool holds BF16 activations (also in an
@@ -934,9 +934,9 @@ def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, conv_dtyp
 
     g = torch.Generator().manual_seed(1234)
     S = 1 + B + B * L
-    cp, sp = new_state_pools(S, dims, "cpu", conv_dtype)
+    cp, sp = new_state_pools(S, dims, "cpu", conv_dtype, ssm_dtype=ssm_dtype)
     cp.copy_(torch.randn(cp.shape, generator=g).bfloat16().to(conv_dtype))
-    sp.normal_(generator=g).mul_(0.05)
+    sp.copy_((torch.randn(sp.shape, generator=g) * 0.05).to(ssm_dtype))
     x = torch.randn(B, L, dims.hidden, generator=g).bfloat16()
     slots = torch.arange(1, B + 1)
     oslots = torch.arange(B + 1, B + 1 + B * L).reshape(B, L)
@@ -958,13 +958,14 @@ def fused2_self_test(w, dims: GDNDims, device, B: int = 4, L: int = 2, conv_dtyp
     keep = torch.ones(S, dtype=torch.bool)
     keep[o] = False
     keep[0] = False
-    rel = lambda a, b: float((a - b).norm() / b.norm().clamp_min(1e-30))  # noqa: E731
+    rel = lambda a, b: float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30))  # noqa: E731
+    tol_ssm = 5e-3 if ssm_dtype == torch.bfloat16 else 1e-4
     r = dict(rel_y=rel(yf[:n], yt[:n]), conv_equal=bool(torch.equal(cf[o], ct[o])), rel_ssm=rel(sf[o], st[o]),
              untouched=bool(torch.equal(sf[keep], sp[keep]) and torch.equal(cf[keep], cp[keep])),
              finite=bool(torch.isfinite(yf[:n]).all()))
-    ok = r["rel_y"] < 1e-2 and r["conv_equal"] and r["rel_ssm"] < 1e-4 and r["untouched"] and r["finite"]
-    log(f"gdn_decode {impl} self-test (B={B} L={L} conv {str(conv_dtype).split('.')[-1]}) {'ok' if ok else 'FAILED'}: "
-        f"{r}")
+    ok = r["rel_y"] < 1e-2 and r["conv_equal"] and r["rel_ssm"] < tol_ssm and r["untouched"] and r["finite"]
+    log(f"gdn_decode {impl} self-test (B={B} L={L} conv {str(conv_dtype).split('.')[-1]} "
+        f"ssm {str(ssm_dtype).split('.')[-1]}) {'ok' if ok else 'FAILED'}: {r}")
     if not ok:
         raise RuntimeError(f"gdn_decode {impl} self-test failed: {r}")
     return r
@@ -1224,7 +1225,8 @@ WY_WINDOW_CASES = (
 
 
 def prefill_wy_window_self_test(w, dims: GDNDims, device, T: int = 2048, Tw: int = 512, cases=None, run=None,
-                                log=print, nki_control: bool = True, conv_dtype=torch.bfloat16) -> dict:
+                                log=print, nki_control: bool = True, conv_dtype=torch.bfloat16,
+                                ssm_dtype=torch.float32) -> dict:
     """Self-test of impl "nki_wy" in the window layout (gdn_prefill_windows) at the engine's step shape (T = 4 Tw;
     the cases' lengths are for Tw = 512, scaled by Tw / 512 otherwise): per case (continued requests, partial and pad
     windows, fresh and non-zero incoming states) the fused window step against (a) the fp32 CPU reference per request
@@ -1263,9 +1265,9 @@ def prefill_wy_window_self_test(w, dims: GDNDims, device, T: int = 2048, Tw: int
         nv = [sc(n) for n in nv0]
         nreq = max(rq) + 1
         S = 2 + 2 * nreq
-        cp, sp = new_state_pools(S, dims, "cpu", conv_dtype)
+        cp, sp = new_state_pools(S, dims, "cpu", conv_dtype, ssm_dtype=ssm_dtype)
         cp.copy_(torch.randn(cp.shape, generator=g).to(conv_dtype))
-        sp.normal_(generator=g).mul_(0.05)
+        sp.copy_((torch.randn(sp.shape, generator=g) * 0.05).to(ssm_dtype))
         rslot = [2 + 2 * r for r in range(nreq)]  # gaps between the slots (untouched checks)
         for r in fresh:
             cp[rslot[r]], sp[rslot[r]] = 0, 0
@@ -1309,8 +1311,8 @@ def prefill_wy_window_self_test(w, dims: GDNDims, device, T: int = 2048, Tw: int
         for k, v in res.items():
             if k.startswith(("rel_", "vs_")):
                 worst[k] = max(worst.get(k, 0.0), v)
-    log(f"gdn_prefill nki_wy window self-test (T={T} Tw={Tw} tp heads {dims.hk}/{dims.hv}) "
-        f"{'ok' if ok else 'FAILED'}: worst {worst}")
+    log(f"gdn_prefill nki_wy window self-test (T={T} Tw={Tw} tp heads {dims.hk}/{dims.hv} "
+        f"ssm {str(ssm_dtype).split('.')[-1]}) {'ok' if ok else 'FAILED'}: worst {worst}")
     if not ok:
         raise RuntimeError(f"gdn_prefill nki_wy window self-test failed: {out}")
     return {"ok": bool(ok), "worst": worst, "cases": out}
