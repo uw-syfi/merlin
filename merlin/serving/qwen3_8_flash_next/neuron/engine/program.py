@@ -336,8 +336,9 @@ def _gemma_norm(x, w, eps):
 
 
 class _Builder:
-    def __init__(self, ecfg, cfg, phase: str, L: int = 1, split_back: bool = False):
+    def __init__(self, ecfg, cfg, phase: str, L: int = 1, split_back: bool = False, block_stride: int = 4):
         self.ecfg, self.cfg, self.phase, self.L = ecfg, cfg, phase, L
+        self.block_stride = int(block_stride)
         self.lay = layout_of(ecfg)
         self.imp = ecfg.impls
         self.st: list[Stage] = []
@@ -1171,7 +1172,8 @@ class _Builder:
             elif decode_pd.uses_g1(ecfg):  # plan 46's G1: in_proj + deferred commit + core + out_proj, one kernel
                 assert Lt == ecfg.mtp_k + 1, (Lt, ecfg.mtp_k)  # the window holds 3 + (k + 1) rows
 
-                def gdn(env, L=L, g1t=decode_pd.g1_tag(i), g1v=getattr(ecfg, "gdn_g1_variant", "g1")):
+                def gdn(env, L=L, g1t=decode_pd.g1_tag(i, stride=self.block_stride),
+                        g1v=getattr(ecfg, "gdn_g1_variant", "g1")):
                     env[f"{L}.ay_part"] = decode_pd.g1_gdn(
                         env[f"{L}.ax"], env[f"w.{L}.gdn"], env[f"gdn_win.{L}"], env[f"gdn_ssm.{L}"],
                         env[f"gdn_pend.{L}"], env["g1_slots"], env["g1_crd"], env["g1_cwr"], env["g1_sel"], Lt,
@@ -1266,12 +1268,13 @@ class _Builder:
                       "tp_rank"]
             elif compact_front:
                 cs_r = ["comp_slots"] if self.comp_slot else []
+                qsa_inst = (i // 4) % max(1, self.block_stride // 4) if isinstance(i, int) else 0
 
-                def front_write(env, L=L):
+                def front_write(env, L=L, qi=qsa_inst):
                     q, gate, q_idx = qsa_sh.decode_front_write(
                         env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
                         env["block_tables"], env["kv_shard"], scores_impl=imp["qsa_decode_scores"],
-                        comp_slots=env.get("comp_slots"))
+                        comp_slots=env.get("comp_slots"), inst=qi)
                     env[f"{L}.q_all"], env[f"{L}.gate_all"], env[f"{L}.q_idx_all"] = q, gate, q_idx
 
                 def compact(env, L=L, src=prev, cL=compact_L):
@@ -1287,19 +1290,19 @@ class _Builder:
                     env[f"p1.{src}"] = env[src].index_select(0, sel)
                     env[f"p1.{L}.ainj"] = env[f"{L}.ainj"].index_select(0, sel)
 
-                def front_sel(env, L=L):
+                def front_sel(env, L=L, qi=qsa_inst):
                     groups, valid = qsa_sh.decode_front_select(
                         env[f"{L}.q_idx_c"], env[f"qsa_cache.{L}"], env["p1.positions"], env["p1.block_tables"],
                         env["kv_shard"], ag=_ag_kv, gid_tab=env["qsa_gid"],
                         select_impl=imp["qsa_decode_select"], scores_impl=imp["qsa_decode_scores"], front_L=1,
-                        comp_slots=env.get("comp_slots"))
+                        comp_slots=env.get("comp_slots"), inst=qi)
                     env[f"{L}.groups"], env[f"{L}.valid"] = groups, valid
 
-                def back(env, L=L):
+                def back(env, L=L, qi=qsa_inst):
                     env[f"{L}.ay_part"] = qsa_sh.decode_back(
                         env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
                         env[f"qsa_cache.{L}"], env["p1.positions"], env["p1.block_tables"], env["kv_shard"],
-                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"])
+                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"], inst=qi)
 
                 self.add(f"{L}.qsa_front_write", f"qsa_{qa}_front_write", front_write,
                          [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard"] + cs_r,
@@ -1317,20 +1320,22 @@ class _Builder:
                 br = fw + [f"qsa_cache.{L}", "p1.positions", "p1.block_tables", "kv_shard", f"w.{L}.qsa"]
                 self.add(f"{L}.qsa_back", f"qsa_{qa}_back", back, br, [f"{L}.ay_part"], i, "attn", seg)
             else:
-                def front(env, L=L):
+                qsa_inst = (i // 4) % max(1, self.block_stride // 4) if isinstance(i, int) else 0
+
+                def front(env, L=L, qi=qsa_inst):
                     out = qsa_sh.decode_front(
                         env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
                         env["block_tables"], env["kv_shard"], ag=_ag_kv, gid_tab=env["qsa_gid"],
                         select_impl=imp["qsa_decode_select"], scores_impl=imp["qsa_decode_scores"],
-                        comp_slots=env.get("comp_slots"))
+                        comp_slots=env.get("comp_slots"), inst=qi)
                     for n, t in zip(fw, out):
                         env[n] = t
 
-                def back(env, L=L):
+                def back(env, L=L, qi=qsa_inst):
                     env[f"{L}.ay_part"] = qsa_sh.decode_back(
                         env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
                         env[f"qsa_cache.{L}"], env["positions"], env["block_tables"], env["kv_shard"],
-                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"])
+                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"], inst=qi)
                 fr = ([f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard", "qsa_gid"]
                       + (["comp_slots"] if self.comp_slot else []))
             if not compact_front:
@@ -1438,10 +1443,10 @@ class _Builder:
                                              imp["moe_shared"], live=env[ml])
 
                 # a later MTP pass (the decode chain's renamed stages) launches its own v2 instance
-                moe.with_prefix = lambda prefix: moe_fn(decode_pd.v2_tag(i, prefix))
+                moe.with_prefix = lambda prefix, s=self.block_stride: moe_fn(decode_pd.v2_tag(i, prefix, stride=s))
                 return moe
 
-            moe = moe_fn(decode_pd.v2_tag(i))
+            moe = moe_fn(decode_pd.v2_tag(i, stride=self.block_stride))
 
             moe_reads = [f"w.{L}.moe", moe_live] + (["moe_fidx"] if self.v2g_fidx else [])
             self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", moe_reads, i, "mlp",
@@ -1625,11 +1630,15 @@ class _Builder:
                      [tgt], [out], layer, "final", hs)
 
 
-def build_stages(ecfg, cfg, weights, phase: str, L: int = 1, split_back: bool = False) -> list[Stage]:
+def build_stages(ecfg, cfg, weights, phase: str, L: int = 1, split_back: bool = False,
+                 block_stride: int | None = None) -> list[Stage]:
     """Target-model stage list. phase "prefill": one request chunk of T tokens; "decode": B requests x L tokens.
     split_back: the sharded window prefill's QSA back in two key halves, a region per half and window (plan 60,
     `_Builder.back_split_stages`; the engine's stage list for `qsa_sh.union_pd_split` context buckets)."""
-    b = _Builder(ecfg, cfg, phase, L, split_back)
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import block_stride as _block_stride
+
+    stride = _block_stride(ecfg.granularity_for(phase)) if block_stride is None else int(block_stride)
+    b = _Builder(ecfg, cfg, phase, L, split_back, block_stride=stride)
     b.embed("ids", "s.embed")
     if b.v2g_fidx:
         b.add("moe_fidx", "moe_fidx",
@@ -1836,7 +1845,10 @@ def build_chain_stages(ecfg, cfg, weights, L: int) -> list[Stage]:
     def drop_id_gathers(stages, out):
         return [s for s in stages if not (s.kind == "all_gather" and tuple(s.writes) == (out,))]
 
-    st = drop_id_gathers(build_stages(ecfg, cfg, weights, "decode", L), "next_ids")
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import block_stride as _block_stride
+
+    stride = _block_stride(ecfg.granularity_for(CHAIN_PHASE))
+    st = drop_id_gathers(build_stages(ecfg, cfg, weights, "decode", L, block_stride=stride), "next_ids")
     y_loc = "next_ids.local"
 
     def accept(env):
@@ -1917,11 +1929,20 @@ def _keys(stages: list[Stage], granularity: str):
     if granularity == "layer":
         return [(s.layer, s.seg) for s in stages]
     # block: a new region starts at every QSA back stage (and at a forced head cut, seg 1 of the final head);
-    # block_front: also at every QSA front stage
+    # block_front: also at every QSA front stage;
+    # block_mtp: same 4-layer target blocks as "block", but fuses each MTP pass's QSA front + back (cuts only at head seg);
+    # block8: 8-layer target blocks (cuts at every 2nd QSA back: L7, L15, L23, L31, L39, L47) + fused MTP passes;
+    # block12: 12-layer target blocks (cuts at every 3rd QSA back: L11, L23, L35, L47) + fused MTP passes.
     front = granularity == "block_front"
+    coarse_qsa = 1 if granularity == "block_mtp" else (2 if granularity == "block8" else (3 if granularity == "block12" else 0))
     keys, blk, prev_seg = [], 0, {}
     for s in stages:
-        if s.kind.endswith("_back") or (front and s.kind.endswith("_front")):
+        if s.kind.endswith("_back"):
+            if coarse_qsa == 0:
+                blk += 1
+            elif isinstance(s.layer, int) and (s.layer // 4) % coarse_qsa == (coarse_qsa - 1):
+                blk += 1
+        elif front and s.kind.endswith("_front"):
             blk += 1
         elif s.part == "final" and s.seg != prev_seg.get(s.layer, s.seg):
             blk += 1

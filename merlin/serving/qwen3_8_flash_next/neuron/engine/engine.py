@@ -19,6 +19,7 @@ streams, token = target output), giving d1 at the last accepted row; k-1 more si
 from __future__ import annotations
 
 import fcntl
+import gc
 import os
 import threading
 import time
@@ -113,6 +114,8 @@ class HostPieces:
             self.more = self.fn() is True
 
 class Engine:
+    _own_sampling_only = True  # decode_launch only reads sampling[self.own] (pd_decode_lookahead skips other groups)
+
     def __init__(self, ecfg: EngineConfig, rank: int, world: int, device=None, group=None, log=print):
         assert world == ecfg.world, (world, ecfg.world)
         self.ecfg, self.rank, self.world, self.log = ecfg, rank, world, log
@@ -179,6 +182,7 @@ class Engine:
                 log=lambda m: log(f"[rank {rank}] {m}"), v2=v2, decode_rows=tuple(dec) if v2 else None,
                 v2g=v2g, v2g_rows=tuple(dec_v2g) if v2g else None)  # plan 86: v2g against v2 after v2's checks
             freed = self.host_test_released = decode_pd.release_host_test()  # not needed again (plan 62 residual)
+            gc.collect()
             log(f"[rank {rank}] fused MoE self-test host operands released: {freed / 1e9:.2f} GB")
         elif moe_prefill_v2.uses(ecfg):  # Track 2C unified prefill MoE V2: device self-test on every rank
             assert self.window, "moe_routed fp8_prefill_v2: the varlen window prefill (prefill_varlen 'window')"
@@ -260,6 +264,7 @@ class Engine:
             self.qsa_decode_self_test = qsa_sh.decode_self_test(
                 self.dev, ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO), rows=self.decode_test_rows(),
                 compile_fn=rt.compile, log=log, cache=pools)
+            gc.collect()
         env = {"w.head": prog.tensors_only(W["head"]), "w.final_hc": prog.tensors_only(W["final_hc"])}
         layers = dict(W["layers"])
         if "mtp" in W:
@@ -565,7 +570,7 @@ class Engine:
         block) or with XLA routed experts compiles, and so does B8 (T = 192). The B8 "step" chain (one region: every
         front and MoE launch of the step) fails the same way on the host."""
         g = self.ecfg.granularity_for(key[0])
-        if g == "block" and key[0] in ("decode", prog.CHAIN_PHASE) and self.lay.padded(n):
+        if g in ("block", "block_mtp", "block8", "block12") and key[0] in ("decode", prog.CHAIN_PHASE) and self.lay.padded(n):
             return "block_front"
         return g
 
@@ -1784,22 +1789,25 @@ class Engine:
                                 wait(e2["mtp.next_ids"])
                                 src = e2[self.mtp_hidden]
                     else:
-                        env = self.run_regions(("decode", L), self._decode_inputs([], n, L, C))
-                        wait(env["next_ids"])
-                        if self.ecfg.mtp and L > 1:
-                            mtp_in = (self._mtp_decode_inputs([], n * L, C, env[self.hidden], seq_L=L)
-                                      if getattr(self, "comp_slot_on", False)
-                                      else self._mtp_decode_inputs([], n * L, C, env[self.hidden]))
-                            menv = self.run_regions(("mtp_decode", 1), mtp_in)
-                            wait(menv["mtp.next_ids"])
-                            if self.ecfg.mtp_k > 1:
-                                e2 = self.run_regions(("mtp_decode", 1),
-                                                      self._mtp_decode_inputs([], n, C, menv[self.mtp_hidden]))
-                                wait(e2["mtp.next_ids"])
-                                e3 = self.run_regions(("mtp_decode", 1),
-                                                      self._mtp_decode_inputs([], n, C, e2[self.mtp_hidden]))
-                                wait(e3["mtp.next_ids"])
-                        if getattr(self.ecfg, "decode_chain", None) is not None and L > 1:  # the chain, idle rows
+                        chain_on = getattr(self.ecfg, "decode_chain", None) is not None and L > 1
+                        warm_nonchain = (not chain_on) or os.environ.get("FLASHNEXT_WARMUP_NONCHAIN", "0").strip() == "1"
+                        if warm_nonchain:
+                            env = self.run_regions(("decode", L), self._decode_inputs([], n, L, C))
+                            wait(env["next_ids"])
+                            if self.ecfg.mtp and L > 1:
+                                mtp_in = (self._mtp_decode_inputs([], n * L, C, env[self.hidden], seq_L=L)
+                                          if getattr(self, "comp_slot_on", False)
+                                          else self._mtp_decode_inputs([], n * L, C, env[self.hidden]))
+                                menv = self.run_regions(("mtp_decode", 1), mtp_in)
+                                wait(menv["mtp.next_ids"])
+                                if self.ecfg.mtp_k > 1:
+                                    e2 = self.run_regions(("mtp_decode", 1),
+                                                          self._mtp_decode_inputs([], n, C, menv[self.mtp_hidden]))
+                                    wait(e2["mtp.next_ids"])
+                                    e3 = self.run_regions(("mtp_decode", 1),
+                                                          self._mtp_decode_inputs([], n, C, e2[self.mtp_hidden]))
+                                    wait(e3["mtp.next_ids"])
+                        if chain_on:  # the chain, idle rows (served path; skips dead non-chain NEFFs by default)
                             ce = self.run_regions((prog.CHAIN_PHASE, L), self._decode_inputs([], n, L, C) |
                                                   self._chain_inputs([], n) |
                                                   {"chain.moe_live": self._moe_live([True] * self.n_groups, n,

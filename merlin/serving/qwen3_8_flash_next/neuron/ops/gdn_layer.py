@@ -179,10 +179,12 @@ def core_indices(slots: torch.Tensor, acc: torch.Tensor, L: int, num_slots: int)
     return sl, sl * W6 + ac, sl * W6, sel
 
 
-# Distinct B03 __qualname__ tags per (GDN layer mod 4 in a decode block region, sub-batch chunk):
-# g0..g2 for chunk 0 of L{4k+0..2}, g0b..g2b for chunk 1 (B=24 -> 12+12, B=32 -> 16+16), g0c..g2c for chunk 2,
-# plus c1/c2 for untagged multi-chunk calls. Pre-built at import time so dynamo never defines nki.jit during tracing.
+# Distinct B03 __qualname__ tags per (GDN layer mod stride in a decode block region, sub-batch chunk):
+# g0..g2 for stride=4, plus g4..g6 (block8) and g8..g10 (block12) with 'b'/'c' chunk suffixes for B24/B32.
+# Pre-built at import time so dynamo never defines nki.jit during tracing.
 G1_TAGS = ("", "g0", "g0b", "g0c", "g1", "g1b", "g1c", "g2", "g2b", "g2c", "c1", "c2")
+G1_COARSE_TAGS = ("g4", "g4b", "g5", "g5b", "g6", "g6b", "g8", "g8b", "g9", "g9b", "g10", "g10b")
+G1_COARSE_VARIANTS = ("g1", "d2h9_ring8", "d2h9_full")
 G1_PREBUILD_VARIANTS = ("g1", "d2h", "d2h2", "d2h3a", "d2h3", "d2p",
                         "d2h4_dir", "d2h4_nop", "d2h4", "d2h4_stw",
                         "d2h5_mb8", "d2h5_mb8_s1", "d2h5_mb8_pre", "d2h5_mb8_s1_early",
@@ -235,9 +237,14 @@ def _prebuild_g1_kernels() -> dict:
     except ImportError:
         return {}
     out = {}
+    coarse_vs = set(G1_COARSE_VARIANTS)
+    env_v = os.environ.get("FLASHNEXT_GDN_G1_VARIANT", "").strip()
+    if env_v in G1_PREBUILD_VARIANTS:
+        coarse_vs.add(env_v)
     for v in G1_PREBUILD_VARIANTS:
+        tags = G1_TAGS + G1_COARSE_TAGS if v in coarse_vs else G1_TAGS
         for fp8_w in (False, True):
-            for t in G1_TAGS:
+            for t in tags:
                 if not t:
                     fn = (K.CORE_KERNELS_FP8 if fp8_w else K.CORE_KERNELS)[v]
                 else:

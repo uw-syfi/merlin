@@ -81,6 +81,45 @@ def _make_kernels() -> dict:
         fn = getattr(K, name)
         fn.__qualname__ = f"{name}_{tag}"
         out[name] = wrap_nki(nki.jit(fn))
+    # Distinct B03 __qualname__ instances (q1, q2) for coarse decode regions (block8 / block12) with 2..3 QSA backs.
+    for q in (1, 2):
+        for nm in ("qsa_dec_pack_olm_s2", "qsa_dec_div_gate", "qsa_dec_merge_gate_a2a_s2"):
+            fn = getattr(K, nm)
+            def _m2(f=fn, tn=f"{nm}_q{q}_{tag}"):
+                def _k(a, b):
+                    return f(a, b)
+                _k.__name__ = _k.__qualname__ = tn
+                return _k
+            out[f"{nm}_q{q}"] = wrap_nki(nki.jit(_m2()))
+        for nm in ("qsa_dec_div_gate_scaled", "qsa_dec_merge_gate_s2", "qsa_dec_merge_gate_scaled_a2a_s2",
+                   "qsa_dec_div_gate_oproj", "qsa_dec_div_gate_oproj_wt",
+                   "qsa_dec_merge_gate_oproj_a2a_s2", "qsa_dec_merge_gate_oproj_wt_a2a_s2"):
+            fn = getattr(K, nm)
+            def _m3(f=fn, tn=f"{nm}_q{q}_{tag}"):
+                def _k(a, b, c):
+                    return f(a, b, c)
+                _k.__name__ = _k.__qualname__ = tn
+                return _k
+            out[f"{nm}_q{q}"] = wrap_nki(nki.jit(_m3()))
+        for nm in ("qsa_dec_scale_pack_s2", "qsa_dec_merge_gate_scaled_s2",
+                   "qsa_dec_div_gate_oproj_scaled", "qsa_dec_div_gate_oproj_scaled_wt",
+                   "qsa_dec_merge_gate_oproj_s2", "qsa_dec_merge_gate_oproj_wt_s2",
+                   "qsa_dec_merge_gate_oproj_scaled_a2a_s2", "qsa_dec_merge_gate_oproj_scaled_wt_a2a_s2"):
+            fn = getattr(K, nm)
+            def _m4(f=fn, tn=f"{nm}_q{q}_{tag}"):
+                def _k(a, b, c, d):
+                    return f(a, b, c, d)
+                _k.__name__ = _k.__qualname__ = tn
+                return _k
+            out[f"{nm}_q{q}"] = wrap_nki(nki.jit(_m4()))
+        for nm in ("qsa_dec_merge_gate_oproj_scaled_s2", "qsa_dec_merge_gate_oproj_scaled_wt_s2"):
+            fn = getattr(K, nm)
+            def _m5(f=fn, tn=f"{nm}_q{q}_{tag}"):
+                def _k(a, b, c, d, e):
+                    return f(a, b, c, d, e)
+                _k.__name__ = _k.__qualname__ = tn
+                return _k
+            out[f"{nm}_q{q}"] = wrap_nki(nki.jit(_m5()))
     return out
 
 
@@ -132,29 +171,34 @@ def can_use(o: torch.Tensor, gate: torch.Tensor, o_w: torch.Tensor, mode_str: st
     return R % PROGRAMS == 0 and 1 <= R // PROGRAMS <= 128
 
 
+def _kinst(name: str, inst: int = 0):
+    return _KERNELS[f"{name}_q{inst}"] if (inst > 0 and f"{name}_q{inst}" in _KERNELS) else _KERNELS[name]
+
+
 # --------------------------------------------------------------------------------------------- primitive wrappers
-def pack_olm_s2(o: torch.Tensor, stats: torch.Tensor) -> torch.Tensor:
+def pack_olm_s2(o: torch.Tensor, stats: torch.Tensor, *, inst: int = 0) -> torch.Tensor:
     """`(o [R, 2*hl, 256], stats [2, R*2*hl])` fp32 -> `olm [2, R, hl, 264]` fp32."""
-    return _KERNELS["qsa_dec_pack_olm_s2"][PROGRAMS](o.contiguous(), stats.contiguous())
+    return _kinst("qsa_dec_pack_olm_s2", inst)[PROGRAMS](o.contiguous(), stats.contiguous())
 
 
-def scale_pack_s2(m_all: torch.Tensor, m: torch.Tensor, l: torch.Tensor, o: torch.Tensor) -> torch.Tensor:
+def scale_pack_s2(m_all: torch.Tensor, m: torch.Tensor, l: torch.Tensor, o: torch.Tensor, *,
+                  inst: int = 0) -> torch.Tensor:
     """`(m_all [2*R, H], m [R, H], l [R, H], o [R, H, 256])` fp32 -> `pack [2*R, hl, 264]` fp32."""
-    return _KERNELS["qsa_dec_scale_pack_s2"][PROGRAMS](
+    return _kinst("qsa_dec_scale_pack_s2", inst)[PROGRAMS](
         m_all.contiguous(), m.contiguous(), l.contiguous(), o.contiguous()
     )
 
 
-def div_gate(r: torch.Tensor, gate: torch.Tensor, v_scale: float = 1.0) -> torch.Tensor:
+def div_gate(r: torch.Tensor, gate: torch.Tensor, v_scale: float = 1.0, *, inst: int = 0) -> torch.Tensor:
     """`r [R, hl, 264]` fp32 + `gate [R, hl, 256]` bf16 -> `y [R, hl * 256]` bf16."""
     if v_scale != 1.0:
         vs = torch.tensor([[float(v_scale)]], dtype=torch.float32, device=r.device)
-        return _KERNELS["qsa_dec_div_gate_scaled"][PROGRAMS](r.contiguous(), gate.contiguous(), vs)
-    return _KERNELS["qsa_dec_div_gate"][PROGRAMS](r.contiguous(), gate.contiguous())
+        return _kinst("qsa_dec_div_gate_scaled", inst)[PROGRAMS](r.contiguous(), gate.contiguous(), vs)
+    return _kinst("qsa_dec_div_gate", inst)[PROGRAMS](r.contiguous(), gate.contiguous())
 
 
 def div_gate_oproj(r: torch.Tensor, gate: torch.Tensor, o_w: torch.Tensor, *,
-                   v_scale: float = 1.0, wt: bool = False) -> torch.Tensor:
+                   v_scale: float = 1.0, wt: bool = False, inst: int = 0) -> torch.Tensor:
     """Fused post-`rs` `div + sigmoid(gate) + o_proj` -> `[R, N_out]` bf16."""
     sc_sfx = "_scaled" if v_scale != 1.0 else ""
     wt_sfx = "_wt" if wt else ""
@@ -162,11 +206,11 @@ def div_gate_oproj(r: torch.Tensor, gate: torch.Tensor, o_w: torch.Tensor, *,
     args = [r.contiguous(), gate.contiguous(), o_w.contiguous()]
     if v_scale != 1.0:
         args.append(torch.tensor([[float(v_scale)]], dtype=torch.float32, device=r.device))
-    return _KERNELS[key][PROGRAMS](*args)
+    return _kinst(key, inst)[PROGRAMS](*args)
 
 
 def merge_gate_s2(olm: torch.Tensor, gate: torch.Tensor, kv_shard: torch.Tensor | None = None, *,
-                  v_scale: float = 1.0, a2a: bool = False) -> torch.Tensor:
+                  v_scale: float = 1.0, a2a: bool = False, inst: int = 0) -> torch.Tensor:
     """Fused 1-collective 2-shard LSE merge + `sigmoid(gate)` -> `[R, hl * 256]` bf16."""
     sc_sfx = "_scaled" if v_scale != 1.0 else ""
     a2a_sfx = "_a2a" if a2a else ""
@@ -177,12 +221,12 @@ def merge_gate_s2(olm: torch.Tensor, gate: torch.Tensor, kv_shard: torch.Tensor 
         args.append(kv_shard.reshape(1, 1).to(torch.int32).contiguous())
     if v_scale != 1.0:
         args.append(torch.tensor([[float(v_scale)]], dtype=torch.float32, device=olm.device))
-    return _KERNELS[key][PROGRAMS](*args)
+    return _kinst(key, inst)[PROGRAMS](*args)
 
 
 def merge_gate_oproj_s2(olm: torch.Tensor, gate: torch.Tensor, o_w: torch.Tensor,
                         kv_shard: torch.Tensor | None = None, *,
-                        v_scale: float = 1.0, wt: bool = False, a2a: bool = False) -> torch.Tensor:
+                        v_scale: float = 1.0, wt: bool = False, a2a: bool = False, inst: int = 0) -> torch.Tensor:
     """Fused 1-collective 2-shard LSE merge + `sigmoid(gate)` + `o_proj` -> `[R, N_out]` bf16."""
     sc_sfx = "_scaled" if v_scale != 1.0 else ""
     wt_sfx = "_wt" if wt else ""
@@ -194,7 +238,7 @@ def merge_gate_oproj_s2(olm: torch.Tensor, gate: torch.Tensor, o_w: torch.Tensor
         args.append(kv_shard.reshape(1, 1).to(torch.int32).contiguous())
     if v_scale != 1.0:
         args.append(torch.tensor([[float(v_scale)]], dtype=torch.float32, device=olm.device))
-    return _KERNELS[key][PROGRAMS](*args)
+    return _kinst(key, inst)[PROGRAMS](*args)
 
 
 def oproj_nki(y: torch.Tensor, o_w: torch.Tensor, *, wt: bool = False) -> torch.Tensor:
@@ -208,7 +252,7 @@ def merge_gate_output(m: torch.Tensor, l: torch.Tensor, o: torch.Tensor, gate: t
                       o_w: torch.Tensor, kv_shard: torch.Tensor, *, ag, rs, a2a=None,
                       stats: torch.Tensor | None = None, v_scale: float = 1.0,
                       o_w_t: torch.Tensor | None = None, kv_shards: int = 2,
-                      mode_str: str | None = None) -> torch.Tensor:
+                      mode_str: str | None = None, inst: int = 0) -> torch.Tensor:
     """Drop-in fused replacement for `qsa_sharded._merge(m, l, o, ag, rs) -> * vs -> bf16 -> Q.qsa_output(attn, gate, o_w)`.
     Returns `[R, N_out]` bf16 (TP partial sum)."""
     eff = mode(mode_str)
@@ -220,7 +264,7 @@ def merge_gate_output(m: torch.Tensor, l: torch.Tensor, o: torch.Tensor, gate: t
     if eff.startswith("rs_"):
         m_all = ag(m)
         if kv_shards == 2:
-            pack = scale_pack_s2(m_all.view(2 * R, H), m, l, o)
+            pack = scale_pack_s2(m_all.view(2 * R, H), m, l, o, inst=inst)
         else:
             M = m_all.view(kv_shards, R, H).amax(dim=0)
             sc = torch.exp(m - M)
@@ -228,13 +272,13 @@ def merge_gate_output(m: torch.Tensor, l: torch.Tensor, o: torch.Tensor, gate: t
             pack = pack.view(R, kv_shards, hl, E_PACK).permute(1, 0, 2, 3).contiguous().view(kv_shards * R, hl, E_PACK)
         r = rs(pack).view(R, hl, E_PACK)
         if "_fused" in eff:
-            return div_gate_oproj(r, gate, wm, v_scale=v_scale, wt=use_wt)
-        y = div_gate(r, gate, v_scale=v_scale)
+            return div_gate_oproj(r, gate, wm, v_scale=v_scale, wt=use_wt, inst=inst)
+        y = div_gate(r, gate, v_scale=v_scale, inst=inst)
         return torch.matmul(y, o_w_t) if use_wt else F.linear(y, o_w)
 
     assert kv_shards == 2, f"1-collective decode back mode {eff!r} requires kv_shards == 2, got {kv_shards}"
     st = stats if stats is not None else torch.stack([m.reshape(R * H), l.reshape(R * H)], dim=0)
-    olm_local = pack_olm_s2(o, st)
+    olm_local = pack_olm_s2(o, st, inst=inst)
     if eff.startswith("a2a_"):
         assert a2a is not None, f"mode {eff!r} requires a2a collective"
         olm = a2a(olm_local).view(2, R, hl, E_PACK)
@@ -245,8 +289,8 @@ def merge_gate_output(m: torch.Tensor, l: torch.Tensor, o: torch.Tensor, gate: t
 
     if "_fused" in eff:
         return merge_gate_oproj_s2(olm, gate, wm, None if is_a2a else kv_shard,
-                                   v_scale=v_scale, wt=use_wt, a2a=is_a2a)
-    y = merge_gate_s2(olm, gate, None if is_a2a else kv_shard, v_scale=v_scale, a2a=is_a2a)
+                                   v_scale=v_scale, wt=use_wt, a2a=is_a2a, inst=inst)
+    y = merge_gate_s2(olm, gate, None if is_a2a else kv_shard, v_scale=v_scale, a2a=is_a2a, inst=inst)
     return torch.matmul(y, o_w_t) if use_wt else F.linear(y, o_w)
 
 

@@ -60,6 +60,18 @@ CORES_PER_CHIP = 4  # LNC2 logical cores per Trainium2 chip
 BLOCK_SIZE = 32
 WARMUP_STALL_S = 1800.0  # startup without progress (phase, log line or compiled region) for this long: fail
 GENERATION_DEFAULTS = dict(temperature=1.0, top_k=20, top_p=0.95)  # the model's generation_config.json
+DECODE_BUCKETS_ENV = "FLASHNEXT_DECODE_BUCKETS"  # optional override (e.g. "16") to drop small decode buckets
+
+
+def resolve_decode_buckets(default: tuple[int, ...], env=None) -> tuple[int, ...]:
+    """Parse `FLASHNEXT_DECODE_BUCKETS` (comma-separated positive ints, e.g. '16' or '8,16'), or return `default`."""
+    raw = (os.environ if env is None else env).get(DECODE_BUCKETS_ENV, "").strip()
+    if not raw:
+        return default
+    parts = [int(x.strip()) for x in raw.split(",") if x.strip()]
+    if not parts or any(b <= 0 for b in parts):
+        raise ValueError(f"{DECODE_BUCKETS_ENV}={raw!r}: expected comma-separated positive ints, e.g. '16' or '8,16'")
+    return tuple(sorted(set(parts)))
 
 
 class Grid(NamedTuple):
@@ -421,6 +433,17 @@ class PDDecodeProfile(AgentXFP8Profile):
     # 1 intra-chip TP all_gather; -45.8 MB HBM/rank, P/D wire format unchanged; FLASHNEXT_PLE_TP_SHARD=0/1 overrides).
     ple_tp_shard: bool = False
 
+    def effective_decode_buckets(self, env=None) -> tuple[int, ...]:
+        """`decode_buckets` with optional `FLASHNEXT_DECODE_BUCKETS` override (e.g. '16' to drop B=8 and reclaim
+        ~1.5-2.0 GB/rank = ~50-64 GB decode ready RAM + halve decode warmup time)."""
+        return resolve_decode_buckets(self.decode_buckets, env)
+
+    def grid(self) -> Grid:
+        bs = self.effective_decode_buckets()
+        pre = frozenset((T, C) for T in self.prefill_buckets for C in self.context_buckets if self.prefill_ok(T, C))
+        dec = frozenset((B, C) for B in bs for C in self.context_buckets)
+        return Grid(pre, dec)
+
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import (
             GDN_G1_VARIANT_ENV, PD_DECODE_IMPLS, PLE_TP_SHARD_ENV)
@@ -431,9 +454,10 @@ class PDDecodeProfile(AgentXFP8Profile):
         g1_var = os.environ.get(GDN_G1_VARIANT_ENV, "").strip() or self.gdn_g1_variant
         ple_env = os.environ.get(PLE_TP_SHARD_ENV, "").strip()
         ple_shard = (ple_env != "0") if ple_env else self.ple_tp_shard
-        kw = dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS, moe_routed=self.decode_moe), load_mtp=True,
-                  kv_sink=True, moe_pad_rows=True, ple_window=True, ple_tp_shard=ple_shard, g1_drop_classic=True,
-                  gdn_g1_variant=g1_var)
+        bs = self.effective_decode_buckets()
+        kw = dict(super().engine_kwargs(), decode_buckets=bs, impls=dict(PD_DECODE_IMPLS, moe_routed=self.decode_moe),
+                  load_mtp=True, kv_sink=True, moe_pad_rows=True, ple_window=True, ple_tp_shard=ple_shard,
+                  g1_drop_classic=True, gdn_g1_variant=g1_var)
         if chain is not None:
             kw["decode_chain"] = chain
         return kw
@@ -539,6 +563,10 @@ class AgentXPD16Profile:
                                f"checkout (PROFILES: {sorted(PROFILES)})")
             base = PROFILES[ps.base] if isinstance(ps.base, str) else ps.base
             prof = replace(base, name=f"{base.name}@{self.name}.{ps.name}", **dict(ps.overrides))
+            if ps.role == "decode" and isinstance(prof, PDDecodeProfile):
+                bs = prof.effective_decode_buckets()
+                if bs != prof.decode_buckets:
+                    prof = replace(prof, decode_buckets=bs, max_num_seqs=min(prof.max_num_seqs, max(bs)))
             assert prof.world == CORES_PER_CHIP * ps.chips, (ps, prof.world)
             out.append((ps, prof))
         return out
