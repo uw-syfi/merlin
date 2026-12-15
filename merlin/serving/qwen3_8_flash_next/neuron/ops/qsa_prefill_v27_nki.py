@@ -222,10 +222,10 @@ def _lg_sub_const(RB):
 
 def _tile_flag_any_zero(ok_b, ones_b):
     """[RB, 1] fp32 (0/1) -> [1, 1] fp32 = 1.0 iff any row in tile has ok == 0."""
-    f32 = nl.float32
+    f32, bf16 = nl.float32, nl.bfloat16
     vec = nisa.engine.vector
     RB = ok_b.shape[0]
-    inv = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
+    inv = nl.ndarray((RB, 1), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=inv, data=ok_b, op0=nl.equal, operand0=0.0, engine=vec)
     ps = nl.ndarray((1, 1), dtype=f32, buffer=nl.psum)
     nisa.nc_matmul(dst=ps, stationary=ones_b, moving=inv)
@@ -391,7 +391,7 @@ def _pf_select_exact_ties_r4(cv, cid, RB, K2, ones_b, nprog, pid):
     cge = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_scalar_reduce(dst=sel, data=cv, op0=nl.greater_equal, operand0=tf, reduce_op=nl.add, reduce_res=cge)
 
-    tie_row = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
+    tie_row = nl.ndarray((RB, 1), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=tie_row, data=cge, op0=nl.greater, operand0=float(TOPK), engine=vec)
     nisa.tensor_tensor(dst=tie_row, data1=tie_row, data2=ok, op=nl.multiply, engine=vec)
     ps_tie = nl.ndarray((1, 1), dtype=f32, buffer=nl.psum)
@@ -1885,9 +1885,10 @@ def qsa_pf_masked_chunk_s2(q12, k_pool, v_pool, lbt, gb, prel, ntile_w):
         def k_tile_body(_, w_cur=w):
             # 2a. Gather K & V of this K-tile ONCE via batched (128, 16) SWDGE!
             # blk_sb[p, j] = lbt_4d[lbt_row, p & 15, j >> 2]
+            blk_sb_3d = blk_sb.reshape((PMAX, 4, 4))
             for rep in range(8):
                 nisa.dma_copy(
-                    dst=blk_sb[rep * 16:(rep + 1) * 16, :],
+                    dst=blk_sb_3d[rep * 16:(rep + 1) * 16, :, :],
                     src=lbt_4d.ap(pattern=[[4, 16], [1, 4], [0, 4]], offset=0,
                                   scalar_offset=lbt_row, indirect_dim=0),
                     dge_mode=hw, engine=sync, oob_mode=oob_err,

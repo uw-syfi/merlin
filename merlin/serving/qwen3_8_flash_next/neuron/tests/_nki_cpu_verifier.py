@@ -712,8 +712,13 @@ def _build_mock_nki_modules():
                 f"Trainium2 silicon hazard: nc_matmul PSUM dst has odd width {dst.shape}"
             )
         _bump("nc_matmul_calls", 1)
-        st, _ = _read_val(stationary)
-        mv, _ = _read_val(moving)
+        st, sdt = _read_val(stationary)
+        mv, mdt = _read_val(moving)
+        if (sdt is F32) != (mdt is F32):
+            raise AssertionError(
+                f"nc_matmul: if one input is tfloat32/float32, both must be. "
+                f"Got stationary={sdt.name}, moving={mdt.name}"
+            )
         assert st.dim() == 2 and mv.dim() == 2 and st.shape[0] == mv.shape[0] <= 128, (st.shape, mv.shape)
         res = st.to(torch.float32).T @ mv.to(torch.float32)
         if accumulate:
