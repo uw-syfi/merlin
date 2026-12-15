@@ -51,6 +51,7 @@ class RankSpec:
     arenas: Any = None      # P/D: pd_arena.ArenaHandle per TP rank (the supervisor's hand-off arenas)
     placement: Any = None   # P/D: (NUMA node, its CPUs) of the rank's core (numa_place), or None
     ple_rings: Any = None   # P/D prefill pools: pd_arena.ArenaHandle per DP group (the supervisor's PLE ring memfds)
+    flight: Any = None      # shared flight.FlightSlot array, one slot per rank (flight.py: read by the stall dump)
 
 
 def spec_profile(spec: RankSpec):
@@ -224,8 +225,7 @@ def warm_rank(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, shapes=Non
     barrier()
     warm_s = time.time() - t_w
     # the start-up heap (weights, regions, tables) lives as long as the rank: keep it out of later collections, so a
-    # gen2 pause scans only what serving allocates (the scheduler's tries and requests). The freeze runs here, before
-    # serve_replica's make_scheduler, so no serving object (scheduler, trie, request) is ever frozen.
+    # gen2 pause scans only what serving allocates (the scheduler's tries and requests)
     t_gc = time.perf_counter()
     gc.collect()
     gc.freeze()

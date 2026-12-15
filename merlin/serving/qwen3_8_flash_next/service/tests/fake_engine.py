@@ -171,6 +171,68 @@ class FakeStager:
             self.piece(paced=False)
 
 
+class FakePlaneStager:
+    """host_kv.RestoreStager's threaded modes (plan 87: "plane" / "t0") over deferred fake fills: a host-plane worker
+    stages each fill (stage_s of sleep: the gather / decode / H2D), a piece applies the fills the worker finished, in
+    order, never waiting for it; drain waits (the launch thread's scatter launches). A failing stage (fail_at: the
+    restore index) raises on the worker, and the launch thread's next piece / drain raises HostPlaneError."""
+
+    threaded = True
+
+    def __init__(self, mode="plane", stage_s=0.0, fail_at=None):
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.host_plane import HostPlane
+
+        self.mode, self.stage_s, self.fail_at = mode, stage_s, fail_at
+        self.plane = HostPlane(name="fake-host-plane")
+        self.staging = []
+        self.stats = dict(restores=0, slices=0, steps=0, pieces=0, slices_late=0, ready_wait_s=0.0,
+                          worker_busy_s=0.0)
+
+    @property
+    def pending(self):
+        return bool(self.staging)
+
+    @staticmethod
+    def _stage(fn, stage_s, fail):
+        if stage_s:
+            time.sleep(stage_s)
+        if fail:
+            raise RuntimeError("fake restore stage failed")
+        return fn
+
+    def add(self, fn):
+        k = self.stats["restores"]
+        self.staging.append(self.plane.submit(self._stage, fn, self.stage_s, k == self.fail_at, name=f"fake {k}"))
+        self.stats["restores"] += 1
+
+    def new_step(self):
+        assert not self.staging, "a restore crossed a step boundary"
+        self.stats["steps"] += 1
+
+    def tick(self):
+        self.stats["pieces"] += 1
+
+    def piece(self, paced=True):
+        self.plane.check()
+        while self.staging and (self.staging[0].done or not paced):
+            job = self.staging.pop(0)
+            t = time.perf_counter()
+            fn = self.plane.result(job)
+            if not paced:
+                self.stats["ready_wait_s"] += time.perf_counter() - t
+                self.stats["slices_late"] += 1
+            fn()
+            self.stats["slices"] += 1
+            if not paced:
+                break
+        self.stats["worker_busy_s"] = self.plane.stats["busy_s"]
+        return self.pending
+
+    def drain(self):
+        while self.staging:
+            self.piece(paced=False)
+
+
 class FakeEngine:
     def __init__(self, ecfg, rank, world, device=None, group=None, log=print, *, n_groups=None, step_s=0.0,
                  call_log=None, warmup_s=0.0, crash=None, warm_fail=False, grid=None):
@@ -466,12 +528,18 @@ class FakeEngine:
 
     def host_stager(self):
         """Engine.host_stager: with FLASHNEXT_PD_ASYNC_RESTORE=1 and a host tier, new_request_host defers its block
-        copies to FakeStager pieces (a window that read the blocks before them would read other bits)."""
+        copies to FakeStager pieces (host_kv RESTORE_MODE "loop") or to FakePlaneStager's worker ("plane" / "t0"): a
+        window that read the blocks before them would read other bits."""
         if os.environ.get("FLASHNEXT_PD_ASYNC_RESTORE") != "1" or not self.host_cap:
             return None
-        if getattr(self, "stager", None) is None:
-            self.stager = FakeStager()
+        if getattr(self, "stager", None) is None:  # the mode as Engine.host_stager's RestoreStager takes it
+            from merlin.serving.qwen3_8_flash_next.neuron.engine.host_kv import restore_mode
+
+            m = restore_mode()
+            self.stager = FakeStager() if m == "loop" else FakePlaneStager(m, stage_s=self.restore_stage_s)
         return self.stager
+
+    restore_stage_s = 0.0  # FakePlaneStager's per-fill worker time (tests of the drain's wait set it)
 
     def new_request_host(self, group, rid, prefix):
         S = self.ecfg.kv_shards

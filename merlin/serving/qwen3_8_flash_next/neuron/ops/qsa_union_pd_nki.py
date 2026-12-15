@@ -80,6 +80,17 @@ Kernels (LNC2 grid `[2]`; program p takes tiles p, p + 2, ...):
     with the gathers' oob_mode skip (j200: runs clean, so the skipped stores were the cause); 4 sink rows NTP + p, m /
     l as one transposed [2, 120] tile, the Activation queue (j205: the hang's sequence clean twice); 5 = 4 with m / l
     per element; 6 = 4 from the sync queue (served).
+
+Windows (plan 70's chunk back, static W > 1; W = 1 traces the one-window kernels above unchanged): one kernel set over
+a step's W varlen windows of Tw = T / W rows each (one request chunk per window: its own block table and positions).
+Window w's rows take tiles [w NTw, (w + 1) NTw), NTw = ceil(Tw / 10) (W NTw even): its last tile holds Tw - 10 (NTw - 1)
+rows, so every tile's rows, union and trips are the window kernels' for that window.
+- prep: lbt [W, NL / 8] (window w's local block table); gb [T, NL] in window-major row order, unpadded. Its 8-tile
+  groups run per window from the window's first tile (none straddles a window; a window's last group may be short),
+  each reading its window's rows of gb and its window's table. It ends with PREP_BARRIER's core barrier, as W = 1.
+- plan: pbase [1, W]: pbase[w] = prel of window w's row 0 - 10 w NTw, so a tile's base is pbase[window] + 10 tile =
+  the window kernels' base for its window-local tile. It reads nothing another kernel wrote before its chunk loop but
+  ucnt (the prep's barrier). The attention is unchanged.
 """
 
 import nki.isa as nisa
@@ -117,6 +128,19 @@ SHARDS = (2, 4)
 PREP_LOOKUPS = ("gather", "sep", "chunk")
 PREP_LOOKUP = "chunk"
 LOOKUP_CW = 512
+# The prep -> plan hand-off crosses the LNC2 programs: the prep splits tiles by 8-tile groups (group j: program j % 2)
+# and the plan by tile parity, so each plan program reads rec rows and ucnt (every tile's, for the shared trip count)
+# that the OTHER physical core wrote. neuronx-cc orders the two cores only at basic-block boundaries (register loops'
+# cross-core barriers); the prep is straight-line and the plan reads ucnt before its first loop, so without an explicit
+# barrier a lagging core's ucnt is read stale (plan 62, j262: union_pd runs differ in context, the masked scan's are
+# bitwise equal, the lone-core unit is clean). PREP_BARRIER: the prep ends with a core barrier on rec and on ucnt
+# (moe_decode_fused_nki's pattern: both programs write disjoint rows, then pass a core_barrier).
+PREP_BARRIER = True
+# test-only (never served): program 1 runs PREP_DELAY_OPS Vector ops on a [128, 4096] fp32 scratch before its prep
+# work, straight-line (a register loop would add a cross-core barrier and, on one program only, break LNC2 lockstep):
+# ~3 us each, ~2 ms in all, so program 0 reaches the plan's ucnt read before program 1 has written its tiles
+PREP_DELAY_OPS = 700
+PREP_DELAY_COLS = 4096
 
 
 def prep_geometry(T: int, NL: int):
@@ -139,19 +163,25 @@ def plan_geometry(NTP: int, RT: int, U: int, NSUB: int):
     return NJ, TMX, KF // U, KF
 
 
-def qsa_union_prep_pd(gb, lbt, lookup=None):
+def qsa_union_prep_pd(gb, lbt, lookup=None, barrier=None, delay=0):
     T, NL = gb.shape
     NLB = lbt.shape[1]
+    NW = lbt.shape[0]       # windows (plan 70; static): 1 = the one-window prep (module docstring "Windows")
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
-    NT = (T + TR - 1) // TR                     # prep_geometry (inline: the entry's source keys its caches)
+    if NW == 1:
+        NT = (T + TR - 1) // TR                 # prep_geometry (inline: the entry's source keys its caches)
+    else:
+        NT = NW * ((T // NW + TR - 1) // TR)    # chunk_geometry
     NTP = NT + NT % 2
     K = min(NL, KMAX)
     RT = 4 * ((K + 4 * PMAX - 1) // (4 * PMAX) + 1)
     w = NL // 16
-    kernel_assert(NL % 16 == 0 and NL >= 256 and NLB * 8 == NL and tuple(lbt.shape) == (1, NLB) and w & (w - 1) == 0,
-                  f"qsa_union_prep_pd needs NL / 16 a power of 2, NL >= 256 and lbt [1, NL / 8]: NL={NL}, "
+    kernel_assert(NL % 16 == 0 and NL >= 256 and NLB * 8 == NL and tuple(lbt.shape) == (NW, NLB) and w & (w - 1) == 0,
+                  f"qsa_union_prep_pd needs NL / 16 a power of 2, NL >= 256 and lbt [W, NL / 8]: NL={NL}, "
                   f"lbt {tuple(lbt.shape)}")
+    kernel_assert(NW == 1 or (T % NW == 0 and NT == NTP),
+                  f"qsa_union_prep_pd: {NW} windows of T / W rows, an even number of 10-row tiles in all: T {T}")
     kernel_assert(K % 16 == 0 and NL <= (1 << (24 - WBITS)),
                   f"qsa_union_prep_pd: K {K} % 16, NL {NL} <= 2^{24 - WBITS} (packed slot values < 2^24)")
     lookup = lookup or PREP_LOOKUP
@@ -160,12 +190,35 @@ def qsa_union_prep_pd(gb, lbt, lookup=None):
     NC = RT * 8             # snake columns of a tile's records (RT rows x 128 slots)
     NCH = (w + 511) // 512  # 512-column matmul chunks of a snake
     NG8 = (NTP + GPG - 1) // GPG
+    # the prep groups (static): (first tile, tiles, first gb row, rows, rows left in the group's window from its first
+    # row, window); NW > 1: each window's tiles in groups of 8 from the window's first tile, so no group straddles a
+    # window (its last group may hold fewer tiles), window w's tiles at w NTw, its rows at w T / W in gb
+    if NW == 1:
+        groups = [(j * GPG, min(GPG, NTP - j * GPG), j * GPG * TR, min(GPG * TR, T - j * GPG * TR), T - j * GPG * TR,
+                   0) for j in range(NG8)]
+    else:
+        Tw = T // NW
+        NTw = NT // NW
+        groups = [(v * NTw + jj, min(GPG, NTw - jj), v * Tw + jj * TR, min(GPG * TR, Tw - jj * TR), Tw - jj * TR, v)
+                  for v in range(NW) for jj in range(0, NTw, GPG)]
     f32, bf16, i32, u32 = nl.float32, nl.bfloat16, nl.int32, nl.uint32
     vec = nisa.engine.vector  # integer work and tensor_scalar stay on Vector (j122: NCC_IINAR001 on Scalar)
     hw = nisa.dge_mode.hwdge
 
     rec = nl.ndarray((NTP * RT, 2 * PMAX), dtype=i32, buffer=nl.shared_hbm)
     ucnt = nl.ndarray((NTP, 1), dtype=i32, buffer=nl.shared_hbm)
+    barrier = PREP_BARRIER if barrier is None else bool(barrier)
+    zdep = None
+    if delay and pid == 1:  # test-only core skew (PREP_DELAY_OPS): program 1's ucnt writes wait ~2 ms of Vector ops
+        busy = nl.ndarray((PMAX, PREP_DELAY_COLS), dtype=f32, buffer=nl.sbuf)
+        nisa.memset(dst=busy, value=1.0, engine=vec)
+        for _ in range(int(delay)):
+            nisa.tensor_scalar(dst=busy, data=busy, op0=nl.multiply, operand0=1.0, engine=vec)
+        # a real dependency (unused ops are dropped): 0 x the chain's result, added into every ucnt row it writes
+        zf = nl.ndarray((1, GPG), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=zf, data=busy[0:1, 0:GPG], op0=nl.multiply, operand0=0.0, engine=vec)
+        zdep = nl.ndarray((1, GPG), dtype=i32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=zdep, src=zf, engine=vec)
 
     # ---- constants
     # Wst[k, p, 16 q + p'] = 2^(k - 10 q) if row k is tile q's (0 <= k - 10 q <= 9) and p' == p, else 0 (bf16 exact)
@@ -203,27 +256,35 @@ def qsa_union_prep_pd(gb, lbt, lookup=None):
     CW = min(NLB, LOOKUP_CW)
     if lookup == "chunk":
         kernel_assert(NLB % CW == 0 and CW & (CW - 1) == 0, f"qsa_union_prep_pd: NLB {NLB} vs chunk {CW}")
-        lbt_c = []
-        for c in range(NLB // CW):
-            tb = nl.ndarray((PMAX, CW), dtype=i32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=tb, src=lbt.ap(pattern=[[0, PMAX], [1, CW]], offset=c * CW))
-            lbt_c.append(tb)
-    else:
-        lbt_b = nl.ndarray((PMAX, NLB), dtype=i32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=lbt_b, src=lbt.ap(pattern=[[0, PMAX], [1, NLB]], offset=0))
 
-    for j in range(NG8):
+    def tables(v):  # window v's local block table on every partition
+        if lookup == "chunk":
+            tabs = []
+            for c in range(NLB // CW):
+                tb = nl.ndarray((PMAX, CW), dtype=i32, buffer=nl.sbuf)
+                nisa.dma_copy(dst=tb, src=lbt.ap(pattern=[[0, PMAX], [1, CW]], offset=v * NLB + c * CW))
+                tabs.append(tb)
+            return tabs, None
+        tb = nl.ndarray((PMAX, NLB), dtype=i32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=tb, src=lbt.ap(pattern=[[0, PMAX], [1, NLB]], offset=v * NLB))
+        return None, tb
+
+    if NW == 1:
+        lbt_c, lbt_b = tables(0)
+    cur = -1
+
+    for j, (t0, nq, r0, nr, left, gwin) in enumerate(groups):
         if nprog > 1 and j % nprog != pid:
             continue
-        t0 = j * GPG
-        nq = min(GPG, NTP - t0)       # tiles of the group (even)
-        r0 = t0 * TR
-        nr = min(GPG * TR, T - r0)    # rows of the group (>= 1)
+        if NW > 1 and gwin != cur:  # the group's window: its table (loaded at the program's first group of the window)
+            lbt_c, lbt_b = tables(gwin)
+            cur = gwin
+        # t0: the group's first tile, nq its tiles, r0 / nr its first gb row / rows (>= 1)
         slab = nl.ndarray((GPG * TR, NL), dtype=bf16, buffer=nl.sbuf)
         nisa.dma_copy(dst=slab[0:nr, :], src=gb[r0:r0 + nr, 0:NL], dge_mode=hw, engine=nisa.engine.sync)
-        # full[16 q + p] = 2^rows(t0 + q) - 1 (rows of the tile: 10, fewer in the last, 0 past T)
+        # full[16 q + p] = 2^rows(t0 + q) - 1 (rows of the tile: 10, fewer in the window's last, 0 past it)
         rq = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=rq, data=qq, op0=nl.multiply, operand0=-TR, op1=nl.add, operand1=T - r0, engine=vec)
+        nisa.tensor_scalar(dst=rq, data=qq, op0=nl.multiply, operand0=-TR, op1=nl.add, operand1=left, engine=vec)
         nisa.tensor_scalar(dst=rq, data=rq, op0=nl.maximum, operand0=0, op1=nl.minimum, operand1=TR, engine=vec)
         one = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
         nisa.memset(dst=one, value=1, engine=vec)
@@ -332,6 +393,8 @@ def qsa_union_prep_pd(gb, lbt, lookup=None):
         nisa.tensor_reduce(dst=uq, op=nl.add, data=ct, axis=2)
         ui = nl.ndarray((1, GPG), dtype=i32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=ui, src=uq, engine=vec)               # exact integers
+        if zdep is not None:  # test-only delay: + 0 from the busy chain
+            nisa.tensor_tensor(dst=ui, data1=ui, data2=zdep, op=nl.add, engine=vec)
         nisa.dma_copy(dst=ucnt.ap(pattern=[[nq, 1], [1, nq]], offset=t0), src=ui[0:1, 0:nq])
         # slot-major records: transpose 128 snake columns -> [column, (q, p)], write rows of 16 slots x 2 fields
         for b in range((NC + PMAX - 1) // PMAX):
@@ -345,6 +408,9 @@ def qsa_union_prep_pd(gb, lbt, lookup=None):
             nisa.dma_copy(dst=rec.ap(pattern=[[32, cb], [RT * 2 * PMAX, nq], [1, 32]],
                                      offset=t0 * RT * 2 * PMAX + c0 * 32),
                           src=rt.ap(pattern=[[2 * PMAX, cb], [32, nq], [1, 32]], offset=0))
+    if barrier and nprog > 1:  # PREP_BARRIER: both programs' rec / ucnt rows written before either plan program reads
+        nisa.core_barrier(data=rec, cores=(0, 1))
+        nisa.core_barrier(data=ucnt, cores=(0, 1))
     return rec, ucnt
 
 
@@ -365,9 +431,10 @@ def qsa_union_plan_pd(rec, ucnt, pbase, geom):
     kernel_assert(tuple(rec.shape) == (NTP * RT, 2 * PMAX) and RT % 4 == 0 and tuple(ucnt.shape) == (NTP, 1)
                   and NTP % 2 == 0 and NJ <= PMAX, f"qsa_union_plan_pd: rec [NTP * RT, 256] (RT % 4 == 0), ucnt "
                   f"[NTP, 1], NTP even, NTP / 2 <= {PMAX}: rec {tuple(rec.shape)}, ucnt {tuple(ucnt.shape)}")
-    kernel_assert(tuple(pbase.shape) == (1, 1) and SH in SHARDS and NSUB in (2, 4) and U in (1, 2, 4, 8)
-                  and PMAX % UN == 0 and nprog == 2, f"qsa_union_plan_pd: pbase [1, 1], geom [shards in {SHARDS}, "
-                  f"U, NSUB in (2, 4)] with 128 % (U NSUB) == 0, the LNC2 grid [2]: {tuple(pbase.shape)}, "
+    NW = pbase.shape[1]               # windows (plan 70; static): 1 = the one-window plan
+    kernel_assert(pbase.shape[0] == 1 and NTP % NW == 0 and SH in SHARDS and NSUB in (2, 4) and U in (1, 2, 4, 8)
+                  and PMAX % UN == 0 and nprog == 2, f"qsa_union_plan_pd: pbase [1, W] (W | NTP), geom [shards in "
+                  f"{SHARDS}, U, NSUB in (2, 4)] with 128 % (U NSUB) == 0, the LNC2 grid [2]: {tuple(pbase.shape)}, "
                   f"{tuple(geom.shape)}, {nprog} programs")
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
     vec = nisa.engine.vector
@@ -435,8 +502,16 @@ def qsa_union_plan_pd(rec, ucnt, pbase, geom):
     wrow = nl.ndarray((PMAX, NJ), dtype=f32, buffer=nl.sbuf)    # trip rows skipped per finished tile: 2 TMX - trips
     nisa.tensor_scalar(dst=wrow, data=trb, op0=nl.multiply, operand0=-1.0, op1=nl.add, operand1=float(2 * TMX),
                        engine=vec)
-    pb = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=pb, src=pbase.ap(pattern=[[0, PMAX], [1, 1]], offset=0))
+    pb = None
+    if NW == 1:
+        pb = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=pb, src=pbase.ap(pattern=[[0, PMAX], [1, 1]], offset=0))
+    else:  # window w's tiles [w NTw, (w + 1) NTw): pbase[w] = its row 0's prel - 10 w NTw (the host's chunk glue)
+        NTw = NTP // NW
+        pbw = nl.ndarray((PMAX, NW), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=pbw, src=pbase.ap(pattern=[[0, PMAX], [1, NW]], offset=0))
+        dpb = nl.ndarray((PMAX, NW - 1), dtype=f32, buffer=nl.sbuf)  # pbase[w] - pbase[w - 1] (exact: < 2^24)
+        nisa.tensor_tensor(dst=dpb, data1=pbw[:, 1:NW], data2=pbw[:, 0:NW - 1], op=nl.subtract, engine=vec)
     lastpad = float((2 * (NJ - 1) + p) * TMX + TMX - 1)         # the last tile's padding trip row
     kio = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
     nisa.iota(dst=kio, pattern=[[0, 1]], offset=0, channel_multiplier=1)
@@ -484,9 +559,19 @@ def qsa_union_plan_pd(rec, ucnt, pbase, geom):
         nisa.tensor_scalar(dst=fl[:, 2:3], data=fl[:, 0:1], op0=nl.subtract, operand0=float(NTP), op1=nl.multiply,
                            operand1=last[:, 0:1], engine=vec)
         nisa.tensor_scalar(dst=fl[:, 2:3], data=fl[:, 2:3], op0=nl.add, operand0=float(NTP), engine=vec)
+        if NW == 1:
+            pbt = pb
+        else:  # the tile's window's pbase: pbase[0] + sum over v >= 1 of (tile >= v NTw) (pbase[v] - pbase[v - 1])
+            pbt = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=pbt, src=pbw[:, 0:1], engine=vec)
+            for v in range(1, NW):
+                ind = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=ind, data=fl[:, 0:1], op0=nl.greater_equal, operand0=float(v * NTw),
+                                   op1=nl.multiply, operand1=dpb[:, v - 1:v], engine=vec)
+                nisa.tensor_tensor(dst=pbt, data1=pbt, data2=ind, op=nl.add, engine=vec)
         # base = prel of the tile's row 0 = pbase + 10 tile
         nisa.scalar_tensor_tensor(dst=fl[:, 3:4], data=fl[:, 0:1], op0=nl.multiply, operand0=float(TR), op1=nl.add,
-                                  operand1=pb)
+                                  operand1=pbt)
         mi = nl.ndarray((PMAX, MF), dtype=i32, buffer=nl.sbuf)
         nisa.memset(dst=mi, value=0, engine=vec)
         nisa.tensor_copy(dst=mi[:, 0:3], src=fl[:, 0:3], engine=vec)  # exact integers
@@ -879,10 +964,13 @@ def _instr(op):
     return op if isinstance(op, nisa.NkiInstruction) else nisa.NkiInstruction(op)
 
 
-def prep_variant(lookup):
-    """`qsa_union_prep_pd` with a fixed block lookup (PREP_LOOKUPS): a plain function for `nki.jit` (probe / tests;
-    the engine launches `qsa_union_prep_pd` with PREP_LOOKUP)."""
+def prep_variant(lookup, barrier=None, delay=0):
+    """`qsa_union_prep_pd` with a fixed block lookup (PREP_LOOKUPS), core barrier (None: PREP_BARRIER) and program-1
+    delay (Vector ops, 0: none; test-only): a plain function for `nki.jit` (probe / tests / the tail diagnosis; the
+    engine launches `qsa_union_prep_pd` with PREP_LOOKUP, PREP_BARRIER and no delay)."""
+    b = PREP_BARRIER if barrier is None else bool(barrier)
+
     def kernel(gb, lbt):
-        return qsa_union_prep_pd(gb, lbt, lookup=lookup)
-    kernel.__name__ = kernel.__qualname__ = f"qsa_union_prep_pd_{lookup}"
+        return qsa_union_prep_pd(gb, lbt, lookup=lookup, barrier=b, delay=delay)
+    kernel.__name__ = kernel.__qualname__ = f"qsa_union_prep_pd_{lookup}_b{int(b)}_d{int(delay)}"
     return kernel

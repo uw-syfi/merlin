@@ -32,6 +32,20 @@ from dataclasses import dataclass, field
 UNIT = 13 * (16384 + 16384 + 2048)  # 452,608 B
 
 
+# Plan 57 Job F: an arena size per TP rank in GB (10^9 B) that overrides the profile's arena_bytes (the RAM guard takes
+# the arenas at their full size from the tier's budget; pair it with FLASHNEXT_HOST_RESERVE_GB)
+ARENA_ENV = "FLASHNEXT_PD_ARENA_GB"
+
+
+def arena_bytes(profile, env=None) -> int:
+    """One hand-off arena's bytes (whole units): FLASHNEXT_PD_ARENA_GB when set, else the profile's arena_bytes."""
+    v = (os.environ if env is None else env).get(ARENA_ENV)
+    n = int(float(v) * 10**9) if v else int(profile.arena_bytes)
+    if n < UNIT:
+        raise ValueError(f"{ARENA_ENV}={v!r}: an arena must hold at least one {UNIT} B unit")
+    return n // UNIT * UNIT
+
+
 def units_for(nbytes: int, unit: int = UNIT) -> int:
     return max(1, -(-int(nbytes) // unit))
 

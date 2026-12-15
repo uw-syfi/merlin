@@ -214,7 +214,10 @@ def test_self_test_glue(monkeypatch, off):
     monkeypatch.setattr(rt, "compile", lambda fn, **kw: lambda *a: _device_out(fn(*a)))
     monkeypatch.setattr(MP, "route_records", lambda x, gt, variant="k1": MP.pack_records(*_router(x, gt.t())[:2]))
 
+    preps = []
+
     def prep(rec, e0, sdim, wd, variant="k2"):
+        preps.append(variant)
         ref = MP.prep_tables_ref(rec, int(e0.reshape(-1)[0]), EL, 1, sdim.shape[1])
         return dict(ref, LH=torch.zeros(1), sdim=sdim)
 
@@ -239,7 +242,48 @@ def test_self_test_glue(monkeypatch, off):
     res = run()
     assert res["fails"] == [] and res["k2"]["tables_differ"] == {} and res["k1"]["non_tie"] == 0
     assert res["layer"]["rel"] == 0.0 and res["layer"]["rows"] == Tw and res["nmb"] == A.nmb(Tw, EL)
+    assert A.SKEW_SELF_TEST and res["layer"]["skew_bitwise"] is True and preps.count("k2_d") == 1  # plan 62
     assert es_calls[0]["tol_emul"] == A.ES_TOL and es_calls[0]["row_tol_emul"] == A.ES_ROW_TOL
+
+
+def test_self_test_skew_mismatch_fails(monkeypatch):
+    """Plan 62: a skewed K2 ("k2_d") whose block differs from the served one fails the self-test (the skew check)."""
+    from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_wstat as WS
+
+    Tw = 256
+    gate = _gate()
+    w, wpc = _rank_weights(0, gate)
+    m = _fp8_experts(EL, H, I, seed=100)
+    monkeypatch.setattr(decode_pd, "_HOST_TEST", dict(wpc=wpc, ref={k: m[k] for k in decode_pd.DROP_KEYS},
+                                                      gate=gate, es=0))
+    monkeypatch.setattr(rt, "compile", lambda fn, **kw: lambda *a: _device_out(fn(*a)))
+    monkeypatch.setattr(MP, "route_records", lambda x, gt, variant="k1": MP.pack_records(*_router(x, gt.t())[:2]))
+
+    last = []
+
+    def prep(rec, e0, sdim, wd, variant="k2"):
+        last.append(variant)
+        return dict(MP.prep_tables_ref(rec, int(e0.reshape(-1)[0]), EL, 1, sdim.shape[1]), LH=torch.zeros(1),
+                    sdim=sdim)
+
+    monkeypatch.setattr(MP, "prep_tables", prep)
+    monkeypatch.setattr(E, "es_self_test", lambda *a, **k: [
+        dict(T=Tw, case="uniform", rel=1e-3, row_rel_max=1e-2, rel_fp32=0.05)])
+
+    def emu(rows, gate_):
+        tw, tid, _ = _router(rows, gate_)
+        return E.routed_pc_reference(rows, tw, tid, wpc, 0).to(BF)
+
+    def experts(rows, w_, tabs):  # the skewed K2's tables read stale: other rows
+        y = torch.cat([emu(rows, gate), torch.zeros(256, H, dtype=BF)])
+        return y * 2 if last[-1] == "k2_d" else y
+
+    monkeypatch.setattr(A, "experts", experts)
+    monkeypatch.setattr(WS, "routed_fp8_ws_dq", lambda rows, tw, tid, w_, wd, es: emu(rows, gate))
+    ident = lambda t: t  # noqa: E731
+    with pytest.raises(RuntimeError, match="self-test failed on 1 check"):
+        A.self_test(w, "cpu", 1, 0, Tw, ag=ident, rs=ident, ar=ident, log=lambda m_: None)
 
 
 def test_served_profiles_group_one_block_per_region(tmp_path):

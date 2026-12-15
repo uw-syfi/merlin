@@ -4,7 +4,8 @@ the model's tokenizer through transformers in background threads, which may impo
 Lifecycle: parse args -> own SIGTERM/SIGINT -> become child subreaper -> bind the HTTP socket -> spawn the profile's
 engine groups (`Group`: replicas x world rank processes, or a P/D deployment's pools) on the given cores -> serve
 HTTP on one asyncio loop while monitoring every rank (a startup that makes no progress for the profile's stall limit
-fails; in a P/D deployment a pool whose leader stops reporting while it holds work fails too) -> on SIGTERM (or a
+fails; in a P/D deployment a pool whose leader stops reporting while it holds work fails too; either first takes a
+rank dump: every rank's flight record and stack, flight.py, under LOG_DIR/service/stalls/) -> on SIGTERM (or a
 fatal rank death): stop listening, join every rank (SIGKILL after a grace period), stop multiprocessing's resource
 tracker, kill and reap every remaining descendant, write logs, os._exit(code). The exit codes are documented in
 lifecycle.py/README.
@@ -37,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import host_budget, lifecycle, numa_place, procutil
+from . import flight, host_budget, lifecycle, numa_place, procutil
 from .frontend import STREAM_LIMIT, Frontend
 from .profiles import PROFILES, comm_port, free_port, replica_cores, service_cores
 from .replica import RankSpec
@@ -167,6 +168,8 @@ class Supervisor:
         self.inboxes, self.outboxes = [], []
         self.phases = None
         self.beats = None  # shared double array: last startup progress (unix time) of every rank
+        self.flight = None  # shared flight.FlightSlot array: every rank's flight record (flight.py)
+        self.stall_dumps = 0
         self.sock = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.stop_event: asyncio.Event | None = None
@@ -234,7 +237,7 @@ class Supervisor:
         if len(tps) != 1:
             raise ValueError(f"P/D pools must share one attention TP (the arena of TP rank t), got {sorted(tps)}")
         tp = tps.pop()
-        nbytes = self.profile.arena_bytes // pd_arena.UNIT * pd_arena.UNIT
+        nbytes = pd_arena.arena_bytes(self.profile)
         self.arenas = pd_arena.create(tp, nbytes)
         # the prefill pools' PLE step-row rings (ple_host.SharedEmbed): one empty memfd per DP group of tp ranks
         self.ple_rings = {g.index: pd_arena.create_rings(g.world // tp, f"flashnext-ple-{g.name}-g")
@@ -249,6 +252,7 @@ class Supervisor:
         n = sum(g.world for g in self.groups)
         self.phases = ctx.RawArray("i", n)
         self.beats = ctx.RawArray("d", [time.time()] * n)
+        self.flight = flight.make_slots(ctx, n)
         for _ in self.groups:
             self.inboxes.append(ctx.Queue())
             self.outboxes.append(ctx.Queue())
@@ -266,7 +270,8 @@ class Supervisor:
                                 inbox=self.inboxes[k] if r == 0 else None,
                                 outbox=self.outboxes[k] if r == 0 else None, options=self.options,
                                 role=g.role, pool=g.name, profile_obj=g.profile if self.pd else None,
-                                arenas=handles, placement=self.numa.rank(g.cores[r]), ple_rings=rings.get(k))
+                                arenas=handles, placement=self.numa.rank(g.cores[r]), ple_rings=rings.get(k),
+                                flight=self.flight)
                 p = ctx.Process(target=self.rank_target, args=(spec,), name=f"flashnext-{g.name}-r{r}")
                 p.start()
                 self.procs.append((spec, p))
@@ -368,7 +373,7 @@ class Supervisor:
 
             self.router = PDRouter(self.profile, self.groups, self.arenas, self.inboxes, log=self.log,
                                    fail=lambda msg, **kw: self.fail(lifecycle.EXIT_INTERNAL, msg, **kw),
-                                   options=self.options)
+                                   options=self.options, on_stall=self.rank_dump)
             self.router.arena_top = dict(self.numa.arena_top)  # a prefill pool on the high half's node: top first
             self.router.numa = self.numa.report()
             self.frontend = Frontend(self.profile, [self.router.inbox], self.log_dir, log=self.log)
@@ -393,18 +398,73 @@ class Supervisor:
         return self.exit_code if self.exit_code is not None else lifecycle.EXIT_OK
 
     def _read_outbox(self, k: int) -> None:
+        """Reader thread of group k's leader outbox. Every exception is logged: a reader that ended silently would
+        look like a silent leader to the router. A message that fails to unpickle is skipped (the reader goes on);
+        a closed queue or loop ends the thread, logged unless the service is stopping."""
         q = self.outboxes[k]
+        name = self.groups[k].name if k < len(self.groups) else f"replica{k}"
+        bad = 0
         while True:
             try:
                 msg = q.get()
-            except Exception:  # noqa: BLE001 - queue torn down
+            except (EOFError, OSError) as e:  # queue torn down (its pipe closed)
+                if not self._stopping():
+                    self.log(f"outbox reader of {name} ended: {type(e).__name__}: {e}\n{traceback.format_exc()}")
                 return
+            except Exception as e:  # noqa: BLE001 - e.g. an event that does not unpickle: skip it, keep reading
+                if isinstance(e, ValueError) and "is closed" in str(e):  # Queue.get on a closed queue
+                    if not self._stopping():
+                        self.log(f"outbox reader of {name} ended: {type(e).__name__}: {e}")
+                    return
+                bad += 1
+                self.log(f"outbox reader of {name}: message {bad} dropped: {type(e).__name__}: {e}\n"
+                         f"{traceback.format_exc()}")
+                continue
             try:
                 self.loop.call_soon_threadsafe(self._on_leader_message, k, msg)
-            except RuntimeError:
+            except RuntimeError as e:  # the event loop is closed
+                if not self._stopping():
+                    self.log(f"outbox reader of {name} ended: {type(e).__name__}: {e}")
                 return
 
+    def _stopping(self) -> bool:
+        return self.exit_code is not None or self.stop_signal is not None or (
+            self.stop_event is not None and self.stop_event.is_set())
+
+    def rank_dump(self, reason: str, dump: dict | None = None) -> dict:
+        """On a stall (the router's watchdog, the startup watchdog): every rank's flight record, then every live
+        rank's stack (faulthandler on SIGUSR1; py-spy when on the PATH), written with the router's dump to
+        LOG_DIR/service/stalls/stall_<n>.json. Returns a summary for the log: the file, each pool's leader flight
+        record and the ranks whose flight record says they wait on the device. Blocks for at most a few seconds
+        (FAULTHANDLER_WAIT_S, plus PYSPY_BUDGET_S with py-spy)."""
+        self.stall_dumps += 1
+        n = self.stall_dumps
+        specs = [(self.groups[s.replica].name, s.rank, s.index) for s, _ in self.procs]
+        records = flight.read_slots(self.flight, specs)
+        live = [(self.groups[s.replica].name, s.rank, p.pid) for s, p in self.procs  # registered: SIGUSR1 dumps
+                if p.exitcode is None and self.phases[s.index] >= lifecycle.PHASE_SPAWNED]
+        stacks = flight.dump_stacks(self.log_dir, live, f"stall dump {n}: {reason}")
+        path = self.log_dir / "stalls" / f"stall_{n}.json"
+        with contextlib.suppress(Exception):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, dict(n=n, reason=reason, unix=time.time(), router=dump, flight=records, stacks=stacks))
+        lead = {r["pool"]: {k: r[k] for k in ("step", "stage", "stage_age_s", "B", "C", "launches", "region",
+                                              "launch_age_s", "wait", "waiting", "wait_s", "note")}
+                for r in records if r["rank"] == 0}
+        waiting = sorted({r["pool"] for r in records if r["waiting"] and (r["wait_s"] or 0) > 1.0})
+        dumped = sum(1 for r in stacks["ranks"] if r.get("stack_bytes"))
+        self.log(f"stall dump {n} -> {path}: stacks {dumped}/{len(live)} live ranks in {stacks['s']} s "
+                 f"(py-spy {stacks['pyspy']}); waiting on the device > 1 s: {waiting}; leaders {json.dumps(lead)}")
+        return dict(file=str(path), leaders=lead, device_wait_pools=waiting, stacks_dumped=dumped,
+                    live_ranks=len(live), pyspy=stacks["pyspy"])
+
     def _on_leader_message(self, k: int, msg) -> None:
+        try:
+            self._dispatch_leader_message(k, msg)
+        except Exception as e:  # noqa: BLE001 - logged here: asyncio's callback handler would hide it from the log
+            self.log(f"leader message of group {k} failed: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+
+    def _dispatch_leader_message(self, k: int, msg) -> None:
         kind, items, t = msg
         if kind == "ready":
             self._on_ready(k, items)
@@ -490,6 +550,9 @@ class Supervisor:
             if stalled and self.t_ready is None:
                 idle, spec = max(stalled, key=lambda x: x[0])
                 phase = lifecycle.PHASE_NAMES.get(self.phases[spec.index], "?")
+                with contextlib.suppress(Exception):  # where every rank is (flight records, stacks) before failing
+                    self.rank_dump(f"startup stalled: rank {spec.rank} of {self.groups[spec.replica].name} idle "
+                                   f"{idle:.0f}s in phase {phase}")
                 self.fail(lifecycle.exit_code_for_phase(self.phases[spec.index]),
                           f"startup stalled: rank {spec.rank} of {self.groups[spec.replica].name} (core "
                           f"{spec.cores[spec.rank]}) made no progress for {idle:.0f}s in phase {phase} (limit "
@@ -543,6 +606,9 @@ class Supervisor:
         if self.stop_signal is not None or self.stop_event.is_set():
             return
         first = self.deaths[0]
+        with contextlib.suppress(Exception):  # where the surviving ranks wait (an NRT execution timeout's peers)
+            self.rank_dump(f"rank {first['rank']} of {self.groups[first['replica']].name} exited with status "
+                           f"{first['exitcode']} in phase {first['phase']}")
         self.fail(lifecycle.exit_code_for_phase(first["phase_code"]),
                   f"rank {first['rank']} of replica {first['replica']} (pid {first['pid']}, core {first['core']}) "
                   f"exited with status {first['exitcode']} in phase {first['phase']}",

@@ -40,10 +40,16 @@ The frontend sees one replica: its records go to `PDRouter.inbox` and the router
    before an import was sent; `imported` or the decode's `cancelled` ack after).
 
 `watch`: a pool whose leader has sent nothing (its statistics come every 0.5 s even when idle) for `stall_s` while
-serving fails the whole service (FLASHNEXT_PD_POOL_STALL_S, default 300 s). So does a service with requests in flight
-that made no progress (no prefill admission, prefilled, exported, imported, token or cancel-ack event from any pool)
-for `progress_s` (FLASHNEXT_PD_PROGRESS_STALL_S, default 300 s; 0 disables): a hang whose leaders still send their
-statistics (job 220: a decode admission deadlock) fails fast, after logging the router's and the pools' state.
+serving (FLASHNEXT_PD_POOL_STALL_S, default 300 s) gets a stall dump: the router's and the pools' last state (each
+pool's last statistics, the decode pool's step trace included) and the supervisor's rank dump (`on_stall`: every
+rank's flight record and stack, flight.py), logged and written under LOG_DIR/service/stalls/. The service fails once
+the silence reaches `silent_kill_s` (FLASHNEXT_PD_POOL_KILL_S; default the ranks' NRT execution timeout
+(NEURON_RT_EXEC_TIMEOUT, else launch.py's 900 s) + EXEC_MARGIN_S, at least `stall_s`), after a second rank dump: a NEFF
+that hangs times out in its rank first, which then exits naming it (the router's 300 s used to kill the service before
+the 900 s timeout: job 314). A service with requests in flight that made no progress (no prefill admission,
+prefilled, exported, imported, token or cancel-ack event from any pool) for `progress_s`
+(FLASHNEXT_PD_PROGRESS_STALL_S, default 300 s; 0 disables) while every leader still sends its statistics (job 220: a
+decode admission deadlock) fails at once, after the same dump; while a leader is silent the silence rule decides.
 """
 
 from __future__ import annotations
@@ -63,6 +69,30 @@ from .protocol import announce_mode, pd_debug_enabled
 
 STALL_S = float(os.environ.get("FLASHNEXT_PD_POOL_STALL_S", "") or 300.0)
 PROGRESS_STALL_S = float(os.environ.get("FLASHNEXT_PD_PROGRESS_STALL_S", "") or 300.0)
+POOL_KILL_ENV = "FLASHNEXT_PD_POOL_KILL_S"
+EXEC_MARGIN_S = 60.0  # past the ranks' NRT execution timeout: the timed-out rank's exit comes first
+
+
+def rank_exec_timeout_s(env=None) -> float | None:
+    """The ranks' NRT execution timeout: NEURON_RT_EXEC_TIMEOUT (they inherit the service's environment), else
+    launch.py's default without the execution barrier; None with it (the runtime's own default)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import EXEC_TIMEOUT_DEFAULT_S
+
+    env = os.environ if env is None else env
+    if env.get("NEURON_RT_EXEC_TIMEOUT"):
+        return float(env["NEURON_RT_EXEC_TIMEOUT"])
+    if env.get("FLASHNEXT_EXEC_BARRIER", "0") != "1":
+        return float(EXEC_TIMEOUT_DEFAULT_S)
+    return None
+
+
+def silent_kill_s(stall_s: float, env=None) -> float:
+    """When a silent pool fails the service: FLASHNEXT_PD_POOL_KILL_S, else past the ranks' execution timeout."""
+    env = os.environ if env is None else env
+    if env.get(POOL_KILL_ENV):
+        return max(stall_s, float(env[POOL_KILL_ENV]))
+    ex = rank_exec_timeout_s(env)
+    return stall_s if ex is None else max(stall_s, ex + EXEC_MARGIN_S)
 # a JSON file {"pool": "prefill0", "steps": 10, "dir": ...}: once it exists (the job driver writes it during the AgentX
 # warm-up), the watchdog sends that prefill pool one record op "profile" (pd_prefill_sched: an NRT system profile of
 # the next `steps` carrying steps on every rank, under dir); once per service lifetime
@@ -73,6 +103,7 @@ EARLY_FINISH_ENV = "FLASHNEXT_PD_EARLY_FINISH"
 def early_finish_enabled(env=None) -> bool:
     return (os.environ if env is None else env).get(EARLY_FINISH_ENV, "1") != "0"
 WATCH_PERIOD_S = 5.0
+STALL_TRACE = 16  # the decode pool's last step-trace rows in a stall dump
 # pool events that mean a request moved (`announced` does not: it comes on arrival, whatever the pools' state)
 PROGRESS_EVENTS = frozenset(("admit", "prefilled", "exported", "imported", "tokens", "cancelled"))
 STATS_PUSH_S = 0.5
@@ -120,7 +151,7 @@ def _pcts(xs) -> dict:
 
 class PDRouter:
     def __init__(self, profile, groups, arenas, inboxes, *, log=print, fail=None, options=None, stall_s=None,
-                 progress_s=None):
+                 progress_s=None, kill_s=None, on_stall=None):
         self.profile, self.groups, self.arenas, self.inboxes = profile, groups, arenas, inboxes
         self.log, self.fail_cb = log, fail
         self.prefill = [g.index for g in groups if g.role == "prefill"]
@@ -136,6 +167,12 @@ class PDRouter:
         self.announce = announce_mode()
         self.stall_s = STALL_S if stall_s is None else stall_s
         self.progress_s = PROGRESS_STALL_S if progress_s is None else progress_s
+        self.kill_s = silent_kill_s(self.stall_s) if kill_s is None else max(self.stall_s, kill_s)
+        self.exec_timeout_s = rank_exec_timeout_s()
+        # the supervisor's rank dump (reason, router dump) -> summary: flight records and stacks (flight.py)
+        self.on_stall = on_stall
+        self.silent_dumped = None  # the silent pool whose stall dump was taken (cleared when every leader speaks)
+        self.dumps = 0
         self.last_progress = time.monotonic()
         self.profile_trigger = os.environ.get(PROFILE_TRIGGER_ENV) or None
         self.profile_sent = None
@@ -226,7 +263,10 @@ class PDRouter:
         self.log(f"router serving: prefill pools {[self.groups[i].name for i in self.prefill]}, decode "
                  f"{self.groups[self.decode].name}, arena {self.alloc.capacity if self.alloc else 0} units of "
                  f"{UNIT} B per TP rank, first token at {self.first_token}, early finish "
-                 f"{'on' if self.early_finish else 'off'}, announce at {self.announce}")
+                 f"{'on' if self.early_finish else 'off'}, announce at {self.announce}; watchdog: silent pool dump "
+                 f"at {self.stall_s:.0f}s, fail at {self.kill_s:.0f}s (ranks' NRT exec timeout "
+                 f"{self.exec_timeout_s if self.exec_timeout_s is None else round(self.exec_timeout_s)}s), "
+                 f"no-progress fail at {self.progress_s:.0f}s")
 
     def _chip(self, k: int, group: int) -> int:
         """The chip of DP group `group` of pool k (its leader core's chip; ranks g * tp .. of the pool's cores)."""
@@ -369,6 +409,15 @@ class PDRouter:
             place.update(pool=self.groups[k].name, chip=R.chip_p, group=g, route=R.route)
             out.append((rid, R.chip_p, cached, place))
         self._to_frontend("admit", out, t)
+
+    def _prefill_host_cap_req(self, k: int, items, t: float) -> None:
+        """Plan 71 (host_codec_ctl.py): a coded host tier's leader asks for a new cap: one host_cap record with the
+        logical and the physical units to that pool; every rank applies it at the same step boundary."""
+        for it in items:
+            raw = json.dumps(dict(op="host_cap", rid=0, cap_units=int(it["cap_units"]),
+                                  phys_units=int(it["phys_units"])), separators=(",", ":")).encode()
+            self.inboxes[k].put(raw)
+            self.counters["host_cap_reqs"] = self.counters.get("host_cap_reqs", 0) + 1
 
     def _prefill_prefilled(self, k: int, items, t: float) -> None:
         now = time.monotonic()
@@ -591,19 +640,43 @@ class PDRouter:
         """One watchdog pass; True when it failed the service."""
         if self.profile_trigger and self.profile_sent is None:
             self._profile_poll()
-        for k, last in self.heartbeat.items():
-            if now - last > self.stall_s:
-                g = self.groups[k]
-                self.fail(f"pool {g.name} ({g.role}) leader silent for {now - last:.0f}s while serving (limit "
-                          f"{self.stall_s:.0f}s; {len(self.reqs)} requests in flight)", pool=g.name)
+        silent = [(now - last, k) for k, last in self.heartbeat.items() if now - last > self.stall_s]
+        if silent:
+            idle, k = max(silent)
+            g = self.groups[k]
+            what = (f"pool {g.name} ({g.role}) leader silent for {idle:.0f}s while serving ({len(self.reqs)} "
+                    f"requests in flight)")
+            if self.silent_dumped != g.name:
+                self.silent_dumped = g.name
+                self.take_dump(f"{what}; dump at {self.stall_s:.0f}s, fail at {self.kill_s:.0f}s", now)
+            if idle > self.kill_s:
+                dump = self.take_dump(f"{what}; failing (limit {self.kill_s:.0f}s)", now)
+                self.fail(f"{what} (dump at {self.stall_s:.0f}s, limit {self.kill_s:.0f}s)", pool=g.name,
+                          ranks=dump.get("ranks"))
                 return True
+            return False
+        self.silent_dumped = None
         if self.progress_s > 0 and self.reqs and now - self.last_progress > self.progress_s:
-            dump = self.stall_dump()
-            self.log(f"router: stall dump {json.dumps(dump, default=str, separators=(',', ':'))}")
-            self.fail(f"no progress for {now - self.last_progress:.0f}s with {len(self.reqs)} requests in flight "
-                      f"(limit {self.progress_s:.0f}s; states {dump['router']['states']})", pool=None, dump=dump)
+            msg = f"no progress for {now - self.last_progress:.0f}s with {len(self.reqs)} requests in flight"
+            dump = self.take_dump(msg, now)
+            self.fail(f"{msg} (limit {self.progress_s:.0f}s; states {dump['router']['states']})", pool=None,
+                      dump=dump)
             return True
         return False
+
+    def take_dump(self, reason: str, now: float | None = None) -> dict:
+        """The stall dump: the router's and pools' state, then the supervisor's rank dump (flight records, stacks);
+        logged. Never raises."""
+        self.dumps += 1
+        dump = self.stall_dump(now)
+        dump["reason"] = reason
+        if self.on_stall is not None:
+            try:
+                dump["ranks"] = self.on_stall(reason, dump)
+            except Exception as e:  # noqa: BLE001 - a failed rank dump must not hide the stall itself
+                dump["ranks"] = dict(error=f"{type(e).__name__}: {e}")
+        self.log(f"router: stall dump {self.dumps} ({reason}) {json.dumps(dump, default=str, separators=(',', ':'))}")
+        return dump
 
     def _profile_poll(self) -> None:
         """PROFILE_TRIGGER_ENV: once the file exists, one record op "profile" to its prefill pool (never fatal)."""
@@ -623,12 +696,16 @@ class PDRouter:
         self.profile_sent = dict(rec, pool=name, t=time.time())
         self.log(f"router: profile request to {name}: {json.dumps(rec)}")
 
-    def stall_dump(self) -> dict:
+    def stall_dump(self, now: float | None = None) -> dict:
         """The router's state and each pool's last statistics, compacted to what explains a hang."""
         pools = {}
+        now = time.monotonic() if now is None else now
         for k, st in self.pool_stats.items():
             st = st or {}
             keep = ("step", "running", "waiting", "waiting_free", "groups", "pd", "steps", "retention")
             pools[self.groups[k].name] = {kk: st.get(kk) for kk in keep if kk in st}
+            pools[self.groups[k].name]["heartbeat_age_s"] = round(now - self.heartbeat[k], 1)
+            if st.get("step_trace") and self.groups[k].role == "decode":  # the last decode steps before the stall
+                pools[self.groups[k].name]["step_trace"] = st["step_trace"][-STALL_TRACE:]
         r = self.stats()
         return dict(router={k: r[k] for k in ("inflight", "backlog", "states", "arena", "counters")}, pools=pools)

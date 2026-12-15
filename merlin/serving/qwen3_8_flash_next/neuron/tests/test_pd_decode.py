@@ -141,6 +141,147 @@ def test_fused_weights_and_slice_glue():
     assert bool(torch.isfinite(out.float()).all())
 
 
+def test_fused_v2_one_launch_per_block(monkeypatch):
+    """moe_routed "fused_decode_v2" (plan 65 stage 2): fused_routed makes ONE launch of the block's v2 instance for
+    T <= 512 (B16's 384 verify rows: r1 took two), refuses more; the default kernel is run_v2r1 on the engine's f_*
+    operands with the given tag; fused_moe_block passes routed / tag through; the impl helpers."""
+    m = _layer()
+    d = DP.fused_device_weights(m, "cpu")
+    op = DP.fused_op(d)
+    wpc = MF.pc_from_operands({k: v for k, v in op.items()})
+    calls = []
+
+    def emu_kernel(xs, o):
+        calls.append(xs.shape[0])
+        y, ids = MF.fused_emulation(xs, o["gate_t"].t(), wpc, int(o["e0"].item()), "gu")[:2]
+        return y.bfloat16(), ids
+
+    g = torch.Generator().manual_seed(4)
+    x = (torch.randn(384, 512, generator=g) * 2).to(torch.bfloat16)
+    one = DP.fused_routed(x, d, kernel=emu_kernel, v2=True, tag="i2")
+    assert calls == [384]
+    calls.clear()
+    assert torch.equal(one.view(torch.int16), DP.fused_routed(x, d, kernel=emu_kernel).view(torch.int16))
+    assert calls == [256, 128]  # round 1's slices: the same rows' values (the emulation is row-local)
+    with pytest.raises(ValueError, match="514 rows > 512"):
+        DP.fused_routed(torch.zeros(514, 512, dtype=torch.bfloat16), d, kernel=emu_kernel, v2=True)
+    seen = []
+    monkeypatch.setattr(MF, "run_v2r1", lambda xs, o, tag="i0", dbg=False: (seen.append((xs.shape[0], tag)),
+                                                                             emu_kernel(xs, o))[1])
+    monkeypatch.setattr(MF, "run_r1", lambda xs, o: (seen.append((xs.shape[0], "r1")), emu_kernel(xs, o))[1])
+    live = torch.ones(96)
+    a = DP.fused_moe_block(x[:96], d, live, groups=8, routed="fused_v2", tag="m2")
+    b = DP.fused_moe_block(x[:96], d, live, groups=8)
+    assert seen == [(96, "m2"), (96, "r1")] and torch.equal(a.view(torch.int16), b.view(torch.int16))
+    with pytest.raises(AssertionError):
+        DP.fused_moe_block(x[:96], d, live, groups=8, routed="fused2")
+    assert [DP.v2_tag(i) for i in (0, 1, 2, 3, 4, 47)] == ["i0", "i1", "i2", "i3", "i0", "i3"]
+    assert (DP.v2_tag("mtp"), DP.v2_tag("mtp", "p2."), DP.v2_tag(5, "p2.")) == ("m1", "m2", "i1")
+    assert DP.routed_of(DP.FUSED_V2_IMPL) == "fused_v2" and DP.routed_of(DP.FUSED_IMPL) == "fused"
+    for impl, fused, v2 in ((DP.FUSED_IMPL, True, False), (DP.FUSED_V2_IMPL, True, True), ("fp8", False, False)):
+        e = SimpleNamespace(impls={"moe_routed": impl})
+        assert (DP.uses_fused(e), DP.uses_v2(e)) == (fused, v2)
+
+
+def _fake_neff(path, own1=()):
+    """A NEFF-shaped file: 1024 header bytes, then a tar with sg00 / sg01 def.json (core 0 defines scratch "_mem_1"
+    and "_mem_2", core 1 refers to them remotely; `own1`: names core 1 defines itself)."""
+    import io
+    import tarfile
+
+    v0 = {"in": {"type": "input", "size": 8}, ":_mem_1_sg0000": {"type": "virtual", "size": 64},
+          "_mem_2": {"type": "virtual", "size": 32}, "_priv": {"type": "virtual", "size": 16}}
+    v1 = {"in": {"type": "input", "size": 8}, "_mem_1_sg0000{0}": {"type": "remote-virtual", "size": 64},
+          "_priv": {"type": "virtual", "size": 16}} | {n: {"type": "virtual", "size": 64} for n in own1}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for sg, v in (("sg00", v0), ("sg01", v1)):
+            b = json.dumps({"var": v}).encode()
+            ti = tarfile.TarInfo(f"{sg}/def.json")
+            ti.size = len(b)
+            t.addfile(ti, io.BytesIO(b))
+    path.write_bytes(b"\0" * 1024 + buf.getvalue())
+    return str(path)
+
+
+def _v2_fake(monkeypatch, d, bad_tag=None):
+    """moe_decode_fused.run_v2r1 on the host: the round-1 numerics emulation (router + top-10 + gu experts); instance
+    `bad_tag` perturbs one row by one BF16 ulp (a launch that is not the single launch's)."""
+    op = DP.fused_op(d)
+    wpc = MF.pc_from_operands({k: v for k, v in op.items()})
+    calls = []
+
+    def run_v2r1(xs, o, tag="i0", dbg=False):
+        calls.append((xs.shape[0], tag))
+        y, ids = MF.fused_emulation(xs, o["gate_t"].t(), wpc, int(o["e0"].item()), "gu")[:2]
+        y = y.bfloat16()
+        if tag == bad_tag:
+            y.view(torch.int16)[3, 0] += 1
+        return y, ids.to(torch.int32)
+
+    monkeypatch.setattr(MF, "run_v2r1", run_v2r1)
+    return calls
+
+
+def test_fused_self_test_v2_and_region(monkeypatch):
+    """fused_self_test(v2=True) at B16's decode rows on a host stand-in of the v2 kernel: the per-T checks run the
+    v2 instance i0, then the in-region form chains i0..i3 and m1 / m2 at the largest decode row count and matches
+    single launches; one instance off its single launch fails it, naming the case."""
+    m = _layer()
+    d = DP.fused_device_weights(m, "cpu", keep_host=True)
+
+    def run(fn, *a):
+        return list(fn(*a))
+
+    calls = _v2_fake(monkeypatch, d)
+    out = DP.fused_self_test(d, "cpu", rows=(96, 128), groups=8, run=run, log=lambda *a: None, v2=True,
+                             decode_rows=(96, 128))
+    assert [o["T"] for o in out[:2]] == [96, 128] and out[2]["case"] == "concentrated_routing" and out[2]["T"] == 128
+    reg = out[3:]
+    assert [(r["case"], r["T"], r["tags"]) for r in reg] == [("v2_region", 128, "i0/i1/i2/i3"),
+                                                            ("v2_region", 128, "m1/m2")]
+    assert all(r["y_rows_differ"] == 0 and r["ids_rows_differ"] == 0 and not r["neff_graded"] for r in reg)
+    assert {t for _, t in calls} == {"i0", "i1", "i2", "i3", "m1", "m2"}
+    _v2_fake(monkeypatch, d, bad_tag="i2")
+    with pytest.raises(RuntimeError, match="in-region self-test failed at T=128.*'tags': 'i0/i1/i2/i3'"):
+        DP.fused_self_test(d, "cpu", rows=(128,), groups=8, run=run, log=lambda *a: None, v2=True)
+
+
+def test_neff_core_vars_and_region_grading(monkeypatch, tmp_path):
+    """neff_core_vars: core 1's own internal vars (a duplicated LNC2 shared scratch) vs remote references and private
+    scratch; v2_region_check grades the region NEFF when the single-launch NEFF has no core-1-own var, and only
+    reports otherwise."""
+    good = _fake_neff(tmp_path / "g.neff", own1=("_spill_7_i1", "-t9_i1_SpillSave2"))
+    bad = _fake_neff(tmp_path / "b.neff", own1=("_mem_9",))
+    v = DP.neff_core_vars(good)  # spills on core 1 only are private scratch, not a duplicated shared one
+    assert v == dict(sgs=["sg00", "sg01"], core0_only={"_mem_1": 64, "_mem_2": 32}, core1_only={},
+                     core1_spills={"_spill_7_i1": 64, "-t9_i1_SpillSave2": 64})
+    assert DP.neff_core_vars(bad)["core1_only"] == {"_mem_9": 64}
+    m = _layer()
+    d = DP.fused_device_weights(m, "cpu", keep_host=True)
+    _v2_fake(monkeypatch, d)
+    op = DP.fused_op(d)
+
+    def run(fn, *a):
+        return list(fn(*a))
+
+    def capture_with(region, single):
+        import contextlib
+
+        @contextlib.contextmanager
+        def cap(what):
+            yield [single if what == "single" else region]
+        return cap
+
+    kw = dict(T=64, op_d=op, run=run, device="cpu", H=512, MF=MF, regions=(("i0", "i1"),), log=lambda *a: None)
+    ok = DP.v2_region_check(**kw, capture=capture_with(good, good))
+    assert ok[0]["neff_graded"] and ok[0]["region_core1_own"] == [] and ok[0]["region_neff_sgs"] == 2
+    with pytest.raises(RuntimeError, match="'region_core1_own': \\[\\('_mem_9', 64\\)\\]"):
+        DP.v2_region_check(**kw, capture=capture_with(bad, good))
+    rep = DP.v2_region_check(**kw, capture=capture_with(bad, bad))  # the rule does not hold for this NEFF kind
+    assert not rep[0]["neff_graded"] and rep[0]["single_core1_own"] == [("_mem_9", 64)]
+
+
 # ------------------------------------------------------------------------------------------ hand-off record
 def _pools(nb, ring, slots, seed, layers=(3, 7), gdn=(0, 1), ple=(1,)):
     g = torch.Generator().manual_seed(seed)
@@ -851,6 +992,62 @@ def test_bench_job2_arm_keys(tmp_path):
     assert any("timing arm 65536.block raised" in f for f in S["flags"])
 
 
+def test_bench_p65_buckets_and_r1_control(tmp_path):
+    """Plan 65 stage 2's keys ("<C>.b<n>" host step, "<C>.b<n>.<arm>" chain, "<C>.r1[.<arm>]" the r1 control at B8):
+    batch from the key, the chain arm, no B8 price on B12 / B16 (graded in summary p65); p65's table gives each step
+    over the B8 step of the same context and path (a cliff above 1.5 flagged), r1 vs v2 at B8, the frozen 131k chain
+    predictions and plan 65's kill line (B16 > 1.5 x B8)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+
+    walls = {"131072": 70.0, "131072.block": 60.0, "131072.b12": 74.0, "131072.b12.block": 66.0,
+             "131072.b16": 112.0, "131072.b16.block": 93.0, "131072.r1": 71.5, "131072.r1.block": 61.0,
+             "65536": 68.0, "65536.b16": 75.0}
+
+    def rank_row(r):
+        d = _fake_rank(r, wall=walls["131072"])
+        for key, wall in walls.items():
+            x = _fake_rank(r, wall=wall)
+            d["timing"][key] = x["timing"]["131072"]
+            d["profiles"][key] = x["profiles"]["131072"]
+        d["b16.block_warmup_s"] = 120.0
+        return d
+
+    for r in range(32):
+        (tmp_path / f"pd_rank{r}.json").write_text(json.dumps(rank_row(r)))
+    ok_g = dict(decode=dict(strong_misses=0, clear_agreement=0.99))
+    suites = dict(oracle=dict(decode=ok_g["decode"], prefill={}, per_group=[ok_g] * 8, groups_differ_positions=0,
+                              groups_differ_strong=0),
+                  dd=dict(equal=True, diffs={}), al=dict(sampled=dict(al=2.0), greedy=dict(al=2.0)),
+                  mtp_self_test=dict(passed=True))
+    (tmp_path / "pd_suites.json").write_text(json.dumps(suites))
+    a = SimpleNamespace(cores=list(range(32)), model_dir="/nonexistent", decode_b=(12, 16), r1_control=True,
+                        moe_v2=True)
+    S = BD.summarize(tmp_path, 0, a)
+    t = S["timing"]
+    assert (t["131072.b16.block"]["batch"], t["131072.b16.block"]["chain"], t["131072.b16"]["chain"]) == (16, "block",
+                                                                                                          None)
+    assert t["131072.b12"]["price_ms"] is None and t["131072.r1.block"]["price_ms"] == 53.7
+    assert t["131072.r1"]["price_ms"] == 59.6 and t["131072.r1"]["batch"] == 8
+    assert t["131072.b16.block"]["tok_s_chip"] == pytest.approx(16 * 2.0 / 93.0 * 1e3)
+    assert S["experiment_warmups"]["b16.block_warmup_s"] == 120.0
+    p = S["p65"]
+    rows = {r_["key"]: r_ for r_ in p["rows"]}
+    assert rows["131072.b12.block"]["vs_b8"] == pytest.approx(66.0 / 60.0)
+    assert rows["131072.b16"]["vs_b8"] == pytest.approx(112.0 / 70.0)
+    assert rows["131072.b16"]["per_extra_seq_ms"] == pytest.approx((112.0 - 70.0) / 8)
+    assert rows["65536.b16"]["vs_b8"] == pytest.approx(75.0 / 68.0)
+    assert rows["131072"]["v2_minus_r1_ms"] == pytest.approx(-1.5) and rows["131072"]["r1_wall_ms"] == 71.5
+    assert rows["131072.block"]["v2_minus_r1_ms"] == pytest.approx(-1.0)
+    assert rows["131072.b12.block"]["pred_ms"] == 66.5 and rows["131072.b12.block"]["in_range"]
+    assert rows["131072.b16.block"]["in_range"] is False and rows["131072.block"]["pred_range"] == [60.0, 63.0]
+    assert "pred_ms" not in rows["131072.b16"]  # host step: no frozen prediction
+    assert p["kill"]["hit"] and p["kill"]["ratio"] == pytest.approx(93.0 / 60.0)
+    assert any(f.startswith("p65 kill line") for f in S["flags"])
+    assert any("131072.b16 = 1.60 x the B8 step" in f for f in S["flags"])
+    assert any("131072.b16.block = 1.55 x" in f for f in S["flags"])
+    assert not any("b12" in f for f in S["flags"]) and not S["kills"], S["kills"]
+
+
 def _numerics_stub(leak: bool):
     """A copy-model stub engine for numerics_probe (2 groups, tp 1, k 2): logits of a prefix = 5.0 at the induction
     copy of its last token (0 when none) + 2.0 at a distractor; the prefill (oracle) and the decode rows compute the
@@ -1164,3 +1361,49 @@ def test_engine_decode_pool_check_gating(monkeypatch):
     allocs[1].ensure_blocks(r, 100)
     with pytest.raises(RuntimeError, match="KV blocks held"):
         Engine.decode_pool_check(fake)
+
+
+def test_bench_suites_not_asked_for_are_not_missing(tmp_path):
+    """--suites none (the B16 port's device job: S1 self-tests + timing): a missing MTP self-test, S4 or D1 / D2 is no
+    kill line; with every suite asked for, the missing ones are (kill lines 1 and 2)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+
+    for r in range(32):
+        (tmp_path / f"pd_rank{r}.json").write_text(json.dumps(_fake_rank(r, wall=60.0)))
+    (tmp_path / "pd_suites.json").write_text(json.dumps({"timing_arm_errors": {}}))
+    S = BD.summarize(tmp_path, 0, SimpleNamespace(cores=list(range(32)), model_dir="/nonexistent", suites=()))
+    assert S["kills"] == [], S["kills"]
+    assert not any("dropped" in f for f in S["flags"])
+    # --big-after-s: a bucket the session build gave up on is a flag (every rank alike), not a kill
+    for r in range(32):
+        (tmp_path / f"pd_rank{r}.json").write_text(json.dumps(dict(_fake_rank(r, wall=60.0),
+                                                                   dropped_buckets=[262144])))
+    S = BD.summarize(tmp_path, 0, SimpleNamespace(cores=list(range(32)), model_dir="/nonexistent", suites=()))
+    assert S["kills"] == [] and any("buckets [262144] dropped" in f for f in S["flags"]), S["flags"]
+    S = BD.summarize(tmp_path, 0, SimpleNamespace(cores=list(range(32)), model_dir="/nonexistent"))
+    assert sorted(k["line"] for k in S["kills"]) == [1, 2]
+
+
+def test_fork_chunks_distinct():
+    """--distinct-forks: fork i of a snapshot depth is primed by its own 32 tokens (fork 0: the session's next 32, as
+    without the flag), so a B16 batch holds 16 x 3 distinct verify rows per group; without it every fork is alike."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+
+    for d in BD.DEPTHS.values():
+        toks = list(range(d + 64))
+        same = [tuple(BD.fork_chunk(toks, d, i, False)) for i in range(16)]
+        assert len(set(same)) == 1 and same[0] == tuple(range(d, d + 32))
+        dist = [tuple(BD.fork_chunk(toks, d, i, True)) for i in range(16)]
+        assert dist[0] == same[0] and len(set(dist)) == 16 and all(len(c) == 32 for c in dist)
+        assert all(c[-1] < d for c in dist[1:])  # earlier text of the session: no token past the snapshot
+
+
+def test_decode_bucket_holds_live_requests():
+    """The suites' host steps run at the smallest bucket that holds the live requests (j302: D1/D2 at 16 live
+    requests per group ran at B8 and failed on every rank)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+
+    assert [BD.decode_bucket((8, 16), n) for n in (1, 5, 8, 9, 16)] == [8, 8, 8, 16, 16]
+    assert BD.decode_bucket((8,), 8) == 8
+    with pytest.raises(ValueError):
+        BD.decode_bucket((8,), 9)

@@ -18,7 +18,9 @@ pool's own gloo world and NRT collective world (the supervisor's group placement
   A mismatch raises (the rank exits non-zero; the supervisor fails the service with the phase).
 - **Serving**: the leader broadcasts the router's records (`PDRecordExchange`: ops new / cancel / export / import);
   every rank runs its pool's scheduler (pd_prefill_sched / pd_decode_sched) with the arena adapters below, the
-  leader emits the scheduler's events and its statistics every 0.5 s (the router's pool heartbeat).
+  leader emits the scheduler's events and its statistics every 0.5 s (the router's pool heartbeat). Every rank keeps
+  its flight record (flight.py, RankSpec.flight: the engine's region launches and waits, the scheduler's step and
+  stage) from warm-up on, for the supervisor's stall dump.
 - **Arenas**: rank r maps the arena of its TP rank t = eng.tp_rank (pd_arena.attach; the supervisor's memfd).
   `export_to_arena`: the request's group's cores run Engine.export_request (pd_record of [c0, c1)) and pack it at the
   router's extent. `import_from_arena`: the importing chip's cores unpack their record (zero-copy views of the arena),
@@ -34,7 +36,7 @@ import json
 import os
 import time
 
-from . import lifecycle, numa_place
+from . import flight, lifecycle, numa_place
 from .pd_decode_sched import PDDecodeScheduler, check_accept_hook, mtp_accept_mode, mtp_al
 from .pd_prefill_sched import GcMeter, PDPrefillScheduler
 from .rank import prepare_rank_process
@@ -762,6 +764,11 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     profile = spec_profile(spec)
     role = spec.role
     assert role in ("prefill", "decode"), role
+    # the rank's flight record (flight.py: every region launch and wait from here on, warm-up included; the scheduler's
+    # step, stage and note while serving), read by the supervisor's stall dump
+    fl = flight.attach(spec, eng)
+    if fl is not None:
+        fl.step(0, "warmup")
     accept = None
     if role == "decode":
         # every decode core states the acceptance it will serve, before the warm-up (the job driver refuses a service
@@ -804,6 +811,10 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
             return dict(pd_selftest=None, **pc)
         out = dict(pc, pd_selftest=selftest_export(eng, io, log, aexp) if role == "prefill" else
                    selftest_import(eng, io, log, aimp))
+        if role == "prefill" and getattr(eng, "mtp_front_only", False):
+            # plan 81: the front-only MTP step against the full one, bit for bit (RuntimeError: the rank refuses)
+            rep = eng.mtp_front_only_self_test(log=log)
+            out["mtp_front_selftest"] = {k: rep[k] for k in ("ok", "front_steps", "blocks", "s")}
         if mtp_fn is not None:
             t0 = time.perf_counter()
             try:
@@ -889,9 +900,13 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     last = time.monotonic()
     set_phase(spec, lifecycle.PHASE_SERVING)
     while True:
+        if fl is not None:
+            fl.stage("exchange")
         records = exch.exchange(sched.idle())
         sched.step(records)
         if sgc is not None:
+            if fl is not None:
+                fl.stage("gc")
             sgc.after_step(sched.counters["steps"])
         if leader and time.monotonic() - last >= STATS_PERIOD_S:
             emit("stats", stats(), time.time())

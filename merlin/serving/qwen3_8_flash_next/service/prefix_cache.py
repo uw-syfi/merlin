@@ -59,7 +59,10 @@ targets) and that are not shared, then shared ones (restored by SHARED_USES or m
 the spill or from the host after it: the parent prefix of a fan-out outlives its leaves), least recently used first
 within each; only when nothing else is left a protected entry, by the same order (`host_pinned_evictions`), so a
 spill never stalls. Dropping a host entry prunes the host nodes left without an entry below (`dead`: device links
-to them are ignored from then on).
+to them are ignored from then on). Ancestor pruning (`prune`, plan 76; AGENTX_PD16's prefill pools): a new host
+entry drops every unshared, unprotected host entry above it on its own path, i.e. one a later turn of the same session
+superseded. Its KV blocks stay (the new entry's path holds them); only its state units go (`host_state_pruned`). A
+prompt that diverges between the two restores from the nearest shallower entry that has a state, or recomputes.
 
 Pure Python and deterministic: every rank of a replica holds the same tries (same records, same order).
 """
@@ -217,10 +220,12 @@ class HostTier:
     host bytes. Budget per rank in units of one block's bytes: shard s's blocks (logical block j lives on shard
     j % shards) plus `state_units` per entry stay <= cap_units."""
 
-    def __init__(self, group: int, io, *, shards: int, cap_units: int, state_units: int, host_min: int = HOST_MIN):
+    def __init__(self, group: int, io, *, shards: int, cap_units: int, state_units: int, host_min: int = HOST_MIN,
+                 prune: bool = False):
         assert cap_units > 0 and state_units > 0, (cap_units, state_units)
         self.group, self.io, self.shards = group, io, shards
         self.cap_units, self.state_units, self.host_min = cap_units, state_units, host_min
+        self.prune = prune  # a new host entry frees its unshared ancestors' states (`_prune_ancestors`)
         self.root = HostNode(None, None, None, 0)
         self.entries: list[HostEntry] = []
         self.used = [0] * shards  # units per shard (= per rank of that shard)
@@ -230,7 +235,10 @@ class HostTier:
         self._seq = 0
         self.peak_units = 0
         self.version = 0  # bumped whenever the host trie's nodes or entries change (host match results change only then)
-        # the changes behind the bumps, for `rematch`: (version, "add" | "drop" | "any", entry)
+        # the changes behind the bumps, for `rematch`: (version, kind, key) with ("add", (depth, path hash) of the new
+        # entry), ("drop", seq of the dropped entry) or ("any", None). No objects: a dropped entry held here kept its
+        # removed lineage alive (HostNode.parent chains) until the log trimmed (plan 78: j288, ~1.0 M dead HostNodes
+        # and ~1.7 GiB per prefill rank by the end)
         self._log: list = []
         self._log_floor = 0  # memos older than this re-match in full (their changes left the log)
         # P/D async restores (plan 62): entries restored this step, never dropped before release_restores
@@ -238,7 +246,8 @@ class HostTier:
         self.restoring: list[HostEntry] = []
         self.counters = dict(host_spills=0, host_spilled_blocks=0, host_spilled_tokens=0, host_dedup_blocks=0,
                              host_refreshes=0, host_spill_skips_small=0, host_spill_skips_budget=0, host_drops=0,
-                             host_restores=0, host_restored_tokens=0, host_pinned_evictions=0)
+                             host_restores=0, host_restored_tokens=0, host_pinned_evictions=0, host_state_pruned=0,
+                             host_state_pruned_units=0, host_state_prune_kept=0)
 
     # ---------------------------------------------------------------------------------------------- lookup
     def match(self, tokens) -> HostEntry | None:
@@ -268,20 +277,22 @@ class HostTier:
         if v < self._log_floor:
             return self.match(tokens)
         n, d0 = len(tokens), (prev.depth if prev is not None else 0)
-        for ver, kind, he in reversed(self._log):
+        seq = prev.seq if prev is not None else None  # entry seqs are unique per tier and never reused
+        for ver, kind, key in reversed(self._log):
             if ver <= v:
                 break
             if kind == "add":
-                d = he.depth
-                if d0 < d < n and hashes[d // BLOCK - 1] == he.node.ph:
+                d, ph = key
+                if d0 < d < n and hashes[d // BLOCK - 1] == ph:
                     return self.match(tokens)
-            elif kind == "any" or he is prev:
+            elif kind == "any" or key == seq:
                 return self.match(tokens)
         return prev
 
     def _changed(self, kind: str, he: HostEntry | None) -> None:
         self.version += 1
-        self._log.append((self.version, kind, he))
+        key = (he.depth, he.node.ph) if kind == "add" else he.seq if kind == "drop" else None
+        self._log.append((self.version, kind, key))
         if len(self._log) > 2 * HOST_LOG:
             self._log_floor = self._log[-HOST_LOG - 1][0]
             del self._log[:-HOST_LOG]
@@ -391,7 +402,29 @@ class HostTier:
         assert all(u <= self.cap_units for u in self.used), (self.used, self.cap_units)
         if pairs or state is not None:
             self.io.host_spill(self.group, pairs, state)
+        if new_entry and self.prune:
+            self._prune_ancestors(he, keep, protect)
         return he
+
+    def _prune_ancestors(self, he: HostEntry, keep: HostEntry | None, protect) -> None:
+        """Plan 76: `he` supersedes the host entries above it on its own path (a later turn of the same session spilled
+        on top of them). Drop each unshared one (uses < SHARED_USES): `he` holds its KV blocks (drop frees only blocks
+        no entry below holds, so only its state units go); a prompt that diverges above `he` then restores from the
+        nearest shallower entry with a state (match skips nodes without one), or recomputes. Never `keep`, a held
+        restore (P/D async restores read it later in the step) or a protected entry (a queued request's target)."""
+        c, held = self.counters, self.restoring
+        n = he.node.parent
+        while n is not None and n.parent is not None:
+            a, n = n.entry, n.parent
+            if a is None:
+                continue
+            if a.shared or a is keep or (held and any(a is r for r in held)) or any(a is p for p in protect):
+                c["host_state_prune_kept"] += 1
+                continue
+            self.drop(a)
+            c["host_drops"] -= 1  # a prune, not an eviction
+            c["host_state_pruned"] += 1
+            c["host_state_pruned_units"] += self.state_units
 
     # ---------------------------------------------------------------------------------------------- eviction
     def victim(self, keep: HostEntry | None = None, protect=()) -> HostEntry | None:

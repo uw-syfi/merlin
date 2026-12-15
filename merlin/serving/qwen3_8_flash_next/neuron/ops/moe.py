@@ -1205,18 +1205,19 @@ def routed_fp8_reference(x, topk_w, topk_ids, w: dict, expert_start: int = 0):
 def fp8_routed_self_test(w: dict, device, rows=(1, 16, 128, 2048), routed: str = "fp8", run=None, log=print,
                          tol: float = 2e-2) -> list:
     """Device startup check of the FP8-native routed impl `routed` (default "fp8": `routed_active_fp8` at decode,
-    `routed_gathered_fp8` at prefill, `routed_fp8_grouped` for a prefill T off the 128-row grid) on the rank's real
-    layer weights `w` (FP8 w_gu / w_down + scales, int expert_start), fixed random rows and the routings of
-    `fp8_self_test_routing`, against the host fp32 reference `routed_fp8_reference` on the same bytes: every row count
-    of `rows` with uniform routing, plus T = 1 with no local expert (the output must be exactly 0) and T = 16 with every
-    local expert active, and when `rows` has prefill counts (> FP8_ACTIVE_MAX_T) the largest with every local expert
-    active (10 T / E_L rows each) and the smallest with no local expert, the smallest with 1, 3 and 7 blocks
-    (`fp8_self_test_routing` "sparse<n>") and both with a padded chunk ("padded"). Pass: finite, rel error (Frobenius) <
-    tol, every row with output within 5 tol, and exactly 0 on every row with no local expert. Raises RuntimeError with
-    both values on a mismatch; returns the per-case results. The reference runs on the host so the test leaves nothing
-    on the device: a device reference needs the layer dequantized either in-graph (a NEFF whose 0.63 GB scratch sizes
-    the shared scratchpad for the process's life) or as region inputs (the compiled region keeps its inputs, 0.63 GB of
-    tensors, j88). ``run(fn, *args)``: how to run one region (default `runtime.compile` on `device`).
+    `routed_fp8_grouped` at prefill) on the rank's real layer weights `w` (FP8 w_gu / w_down + scales, int
+    expert_start), fixed random rows and the routings of `fp8_self_test_routing`, against the host fp32 reference
+    `routed_fp8_reference` on the same bytes: every row count of `rows` with uniform routing, plus T = 1 with no
+    local expert (the output must be exactly 0) and T = 16 with every local expert active, and when `rows` has
+    prefill counts (> FP8_ACTIVE_MAX_T) the largest with every local expert active (10 T / E_L rows each) and the
+    smallest with no local expert, the smallest with 1, 3 and 7 blocks (`fp8_self_test_routing` "sparse<n>") and both
+    with a padded chunk ("padded"). Pass: finite, rel error
+    (Frobenius) < tol, every row with output within 5 tol, and exactly 0 on every row with no local expert. Raises
+    RuntimeError with both values on a mismatch; returns the per-case results. The reference runs on the host so
+    the test leaves nothing on the device: a device reference needs the layer dequantized either in-graph (a NEFF
+    whose 0.63 GB scratch sizes the shared scratchpad for the process's life) or as region inputs (the compiled
+    region keeps its inputs, 0.63 GB of tensors, j88). ``run(fn, *args)``: how to run one region (default
+    `runtime.compile` on `device`).
     """
     if run is None:
         from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt

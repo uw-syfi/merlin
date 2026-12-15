@@ -18,12 +18,11 @@ the full 5 GB expert tensor of every layer.
 Checkpoint format (`checkpoint_format`, from config.json's quantization_config): the BF16 checkpoint (fused
 `mlp.experts.gate_up_proj` / `down_proj` per layer) or the FP8 checkpoint (Qwen3.8-Flash-Next-FP8: one E4M3 tensor
 per expert and projection with 128 x 128 `weight_scale_inv` blocks; every other tensor BF16). FP8 routed experts stay
-FP8 on the device in Trainium's e4m3 re-encoding (ops/fp8.py) with BF16 block scales, w_gu / w_down plus w_gu_s /
+FP8 on the device in Trainium's e4m3 re-encoding (ops/fp8.py) with fp32 block scales, w_gu / w_down plus w_gu_s /
 w_down_s in the BF16 layout (ops/moe.py `shard_experts_fp8`), and are dequantized in-graph per layer
 (ops/moe.py `expert_weights`), except under an FP8-native routed impl (`moe_routed` "fp8": the active experts' FP8
-bytes read directly at decode, the gathered FP8 kernel at prefill, no dequantized copy in either). The FP8
-checkpoint's n-gram table is served from host memory (ple_table "host", engine/ple_host.py): the device holds only
-the dense PLE weights.
+bytes read directly at decode, grouped dequant at prefill). The FP8 checkpoint's n-gram table is served from host
+memory (ple_table "host", engine/ple_host.py): the device holds only the dense PLE weights.
 """
 
 from __future__ import annotations
@@ -219,12 +218,12 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
     sm = shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
                           shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
                               moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]], "own_rows", False))
-    if decode_pd.uses_fused(ecfg) or ecfg.impls.get("moe_routed") == "fp8_esplit_pd":
+    if decode_pd.uses_fused(ecfg) or ecfg.impls.get("moe_routed") in ("fp8_esplit_pd", "fp8_esplit_pd8"):
         # PD_DECODE_8C's fused decode MoE and the PD prefill's arm fp8_esplit_pd (ops/moe_esplit_pd.py): the experts
         # re-encoded x8pc once (the same operands f_*), block-scaled bytes dropped
         if "w_gu_s" not in sm:
             raise ValueError(f"moe_routed {ecfg.impls['moe_routed']!r} needs the FP8 checkpoint (block-scaled experts)")
-        d["moe"] = decode_pd.fused_device_weights(sm, device, keep_host=True)
+        d["moe"] = decode_pd.fused_device_weights(sm, device, keep_host=True, v2g=decode_pd.uses_v2g(ecfg))
     else:
         d["moe"] = moe_ops.to_device(sm, device)
     if host_ple and "ple" in lw:  # the n-gram rows arrive per step as the input ple_emb (engine/ple_host.py)

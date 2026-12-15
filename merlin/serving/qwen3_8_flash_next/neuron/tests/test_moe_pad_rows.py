@@ -171,7 +171,6 @@ def test_run_regions_default_mask_is_all_live(E, monkeypatch):  # noqa: F811
     got = {}
     monkeypatch.setattr(E.prog, "run_region_list", lambda regs, env, *a, **k: got.setdefault("env", env) and 0)
     eng.static_env, eng.timing, eng.progress, eng._release = {}, None, None, {}
-    eng.region_trace = None  # Engine.__init__ sets it (run_regions reads it); this stub skips __init__
     eng.sync_every, eng.prefill_sync_every, eng.prefill_wait_lag = 24, 1, 4
     eng.ecfg.__dict__.update(granularity_for=lambda phase: "block")
     eng.regions = lambda key, g=None, extra=(): []  # Engine.regions(key, granularity, extra)

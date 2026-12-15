@@ -432,11 +432,41 @@ def make_core_kernel(variant: str = "g1"):
         nisa.tensor_copy(dst=MV[:, :, :, :, 1], src=QN, engine=pool)
 
         # ================= S_in products: one fp32 matmul per (request, head), S_in the stationary
-        PP = nl.ndarray((D, Hp, B, 2 * L), dtype=f32, buffer=nl.psum)  # [v, h, b, (t, k | q)]
+        if Hp * B * 2 * L <= PSUM_F:  # within one bank's size (TP4, L 3: B <= 14; B8 / B12 compile as is)
+            PP = nl.ndarray((D, Hp, B, 2 * L), dtype=f32, buffer=nl.psum)  # [v, h, b, (t, k | q)]
+
+            def pp_mm(h, b):
+                return PP[:, h, b, :]
+
+            def pp_col(c):
+                return PP[:, :, :, c]
+        else:  # B16: whole PSUM banks of BPB requests each, then one SBUF copy [v, h, (b, t, k | q)]
+            # (at TP4, Hp 6: B16's packed 2,304 B crossed a bank inside one matmul output, NCC_IBIR110)
+            BPB = PSUM_F // (Hp * 2 * L)
+            NBK = -(-B // BPB)
+            kernel_assert(NBK <= 2, f"gdn_core_tkg: S_in products B={B} L={L} Hp={Hp}: {NBK} PSUM banks")
+            PB = [nl.ndarray((D, PSUM_F), dtype=f32, buffer=nl.psum) for _ in range(NBK)]
+
+            def pp_mm(h, b):
+                k, bl = divmod(b, BPB)
+                o = (h * BPB + bl) * 2 * L
+                return PB[k][:, o:o + 2 * L]
         for b in range(B):
             for h in range(Hp):
-                nisa.nc_matmul(dst=PP[:, h, b, :], stationary=SB0[b][:, h, :],
+                nisa.nc_matmul(dst=pp_mm(h, b), stationary=SB0[b][:, h, :],
                                moving=MV[:, h // rep, b, :, :].reshape((D, 2 * L)))
+        if Hp * B * 2 * L > PSUM_F:
+            PPS = nl.ndarray((D, Hp, B * 2 * L), dtype=f32, buffer=nl.sbuf)
+            for k in range(NBK):
+                b0, nb = k * BPB, min(BPB, B - k * BPB)
+                for h in range(Hp):
+                    o = h * BPB * 2 * L
+                    nisa.tensor_copy(dst=PPS[:, h, b0 * 2 * L:(b0 + nb) * 2 * L], src=PB[k][:, o:o + nb * 2 * L],
+                                     engine=act)
+            PPV = PPS.reshape((D, Hp, B, 2 * L))
+
+            def pp_col(c):
+                return PPV[:, :, :, c]
 
         # ================= dot products per (K head, request), replicated, expanded to the V heads
         PR = nl.ndarray((D, NPR, Kp, B), dtype=f32, buffer=nl.sbuf)
@@ -473,7 +503,7 @@ def make_core_kernel(variant: str = "g1"):
                         DEC[(t, s)] = ya
         for t in range(L):
             w = new3()
-            vt(w, A[t], PP[:, :, :, 2 * t], nl.multiply)  # A_t S0^T k_t
+            vt(w, A[t], pp_col(2 * t), nl.multiply)  # A_t S0^T k_t
             for s in range(t):
                 c = new3()
                 vt(c, DEC[(t, s)], DT[:, pidx[("kk", s, t)]], nl.multiply)
@@ -487,7 +517,7 @@ def make_core_kernel(variant: str = "g1"):
             vt(U[:, :, :, t], vmw, BETA[:, :, :, t], nl.multiply)
         for t in range(L):
             o = new3()
-            vt(o, A[t], PP[:, :, :, 2 * t + 1], nl.multiply)  # A_t S0^T q_t
+            vt(o, A[t], pp_col(2 * t + 1), nl.multiply)  # A_t S0^T q_t
             for s in range(t):
                 c2 = new3()
                 vt(c2, DEC[(t, s)], DT[:, pidx[("kq", s, t)]], nl.multiply)

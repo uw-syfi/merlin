@@ -108,20 +108,34 @@ def test_decode_profile_prefill_stages_build_with_pd_decode_impls():
     assert P.build_mtp_stages(de, cfg, w, "mtp_prefill")
 
 
-def test_served_pd_profile_warmup_programs_build():
+def test_served_pd_profile_warmup_programs_build(monkeypatch):
     """Every pool of AGENTX_PD16 builds every program its warm-up builds (both prefill pools' window steps with the
-    esplit arm and their MTP window step; the decode's MTP self-test prefill, MTP prefill, verify and draft steps)."""
+    esplit arm and their MTP window step, each also as the 262,144 bucket's split back ("h2": the target's and the
+    MTP's, at the pool's kv_shards 2, not the module's default), and plan 81's front-only MTP step ("front": the
+    MTP step's front regions, without FLASHNEXT_MTP_FRONT_ONLY=0); the decode's MTP self-test prefill, MTP prefill,
+    verify and draft steps). The process-global shard count is restored."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+
+    shards = (qsa_sh.KV_SHARDS, qsa_sh.TOK_PER_SB, qsa_sh.SINK_BLOCK)
     cfg, _ = G.text_config()
     progs = G.programs(PROFILES["AGENTX_PD16"], cfg)
+    assert (qsa_sh.KV_SHARDS, qsa_sh.TOK_PER_SB, qsa_sh.SINK_BLOCK) == shards
     assert sorted(v["role"] for v in progs.values()) == ["decode", "prefill", "prefill"]
     for name, v in progs.items():
         assert v["errors"] == [], (name, v["errors"])
         keys = {tuple(b["key"]) for b in v["built"]}
         if v["role"] == "prefill":
-            assert keys == {("prefill", 1), ("mtp_prefill", 1)}, keys
+            assert keys == {("prefill", 1), ("mtp_prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1, "h2"),
+                            ("mtp_prefill", 1, "front")}, keys
+            n = {tuple(b["key"]): b["regions"] for b in v["built"]}  # the MTP's chunk back: h0 / h1 one region each
+            assert n[("mtp_prefill", 1, "h2")] == n[("mtp_prefill", 1)] + 1, n
+            assert 0 < n[("mtp_prefill", 1, "front")] < n[("mtp_prefill", 1)], n  # no back / MoE / head regions
         else:
             assert keys == {("prefill", 1), ("mtp_prefill", 1), ("decode", 3), ("mtp_decode", 1)}, keys
             assert ["prefill", 512, 16384] in v["shapes"]  # the MTP self-test's prefill shape
+    monkeypatch.setenv("FLASHNEXT_MTP_FRONT_ONLY", "0")  # plan 81 off: no front-only program
+    for name, v in G.programs(PROFILES["AGENTX_PD16"], cfg).items():
+        assert not any(tuple(b["key"]) == ("mtp_prefill", 1, "front") for b in v["built"]), name
 
 
 def test_unbuildable_program_fails_the_gate(monkeypatch):

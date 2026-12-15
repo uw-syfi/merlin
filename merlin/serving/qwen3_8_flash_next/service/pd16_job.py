@@ -400,6 +400,20 @@ def pair_divergence(a: list, b: list):
     return k if k is not None or len(a) == len(b) else min(len(a), len(b))
 
 
+def sp4_end_of_turn(turn3: list, single: list, k) -> dict:
+    """S-P4, report only: each side's first natural end-of-turn token (profiles.NATURAL_EOS: im_end / endoftext),
+    whether the two agree on it, and whether the first divergence k lies after the first one of either side. Logit
+    offsets after a turn has ended are the model's own sensitivity at chat-structure positions (probe-st: CPU
+    FP8/bf16-level noise swings them as much), so such a divergence is not a decode-numerics difference."""
+    from .profiles import NATURAL_EOS
+
+    eot = {n: next((i for i, t in enumerate(toks) if t in NATURAL_EOS), None)
+           for n, toks in (("turn3", turn3), ("single", single))}
+    ends = [e for e in eot.values() if e is not None]
+    return dict(eot, equal=eot["turn3"] == eot["single"],
+                divergence_after_end=k is not None and bool(ends) and k > min(ends))
+
+
 def digest(tokens: list) -> str:
     return hashlib.sha256(json.dumps(list(tokens)).encode()).hexdigest()[:16]
 
@@ -556,7 +570,7 @@ class Sampler(threading.Thread):
     def __init__(self, period: float = 15.0, path: Path | None = None):
         super().__init__(daemon=True)
         self.period, self.sid, self.client, self.path = period, None, None, path
-        self.trace_step: dict[str, int] = {}  # per prefill pool: the last step trace entry already sampled
+        self.trace_step: dict[str, float] = {}  # per prefill pool: the last step / time already sampled
         self.stop_ev = threading.Event()
         self.mem = dict(mem_available_before=mem_available(), mem_available_min=None, private_peak=0,
                         private_peak_unix=None, processes_peak=0, samples=0)
@@ -626,7 +640,13 @@ class Sampler(threading.Thread):
                                         chunk_wall_s=pool_stats(st, n).get("chunk_wall_s"),
                                         admit_wall_s=pool_stats(st, n).get("admit_wall_s"),
                                         prefix_cache=pool_stats(st, n).get("prefix_cache"),
-                                        gc=pool_stats(st, n).get("gc"))
+                                        gc=pool_stats(st, n).get("gc"),
+                                        # plan 71's coded tier (None when raw): host_codec_readout reads it here
+                                        # (j299's attribution.host_codec was null: the samples did not carry it)
+                                        host_codec=pool_stats(st, n).get("host_codec"),
+                                        # Job F: the leader's /proc/vmstat NUMA intervals (its deque keeps 64)
+                                        numa_balance=self._new_trace(n + "/numa", pool_stats(st, n).get(
+                                            "numa_balance"), key="t"))
                                 for n in ("prefill0", "prefill1")})
             with self.lock:
                 self.states.append(row)
@@ -634,12 +654,13 @@ class Sampler(threading.Thread):
                 with open(self.path, "a") as f:
                     f.write(json.dumps(row, default=str, separators=(",", ":")) + "\n")
 
-    def _new_trace(self, pool: str, trace) -> list:
-        """The entries of a per-step list (dicts with "step") not sampled before, keyed by `pool`."""
+    def _new_trace(self, pool: str, trace, key: str = "step") -> list:
+        """The entries of a per-step list (dicts with `key`: "step", or "t" for the NUMA intervals) not sampled
+        before, keyed by `pool`."""
         last = self.trace_step.get(pool, 0)
-        new = [e for e in (trace or []) if e.get("step", 0) > last]
+        new = [e for e in (trace or []) if e.get(key, 0) > last]
         if new:
-            self.trace_step[pool] = new[-1]["step"]
+            self.trace_step[pool] = new[-1][key]
         return new
 
 
@@ -772,6 +793,26 @@ def export_profiles(prof_dir: Path, deadline: float, workers: int = 4) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- service
+# Plan 57 Job F: the served state of the assembled items' switches that have no profile or in-module default, set in
+# the service's environment before --env K=V (which wins): a late NO-GO flips its entry here or passes --env.
+SERVED_ENV = dict(FLASHNEXT_HOST_CODEC="1",  # plan 71's lossless host tier codec (j290 GO)
+                  FLASHNEXT_PD_MOE_X8="0")  # plan 72 stage 1's fp8_esplit_pd8 prefill MoE (j295 pending)
+# Every Job F switch -> its value when the environment leaves it unset (None: the profile's), as summary["switches"]
+# records them: the chunk QSA (plan 70), the union pad-row mask (plan 62 (g), j291), the codec (plan 71), the near-end
+# snapshots (plan 76 A: AGENTX_PD16 none), the superseded-state prune (off), async restores (plan 62, --async-restore),
+# the prefill MoE arm (plan 72), the tier's reused host buffers and the THP tier (j288's minor faults), the hand-off
+# arenas' size and the RAM guard's reserve (AGENTX_PD16: 28 GB / 63 GB).
+JOB_F_SWITCHES = dict(FLASHNEXT_QSA_CHUNK="1", FLASHNEXT_UNION_PAD_ROWS="1", FLASHNEXT_HOST_CODEC="0",
+                      FLASHNEXT_NEAR_END=None, FLASHNEXT_HOST_PRUNE=None, FLASHNEXT_PD_ASYNC_RESTORE="0",
+                      FLASHNEXT_PD_MOE_X8="0", FLASHNEXT_HOST_SPILL_STAGE="1", FLASHNEXT_HOST_KV_THP="0",
+                      FLASHNEXT_PD_ARENA_GB=None, FLASHNEXT_HOST_RESERVE_GB=None,
+                      # Job G: plan 81's front-only MTP step on non-final prefill steps (on unless "0")
+                      FLASHNEXT_MTP_FRONT_ONLY="1")
+# Job G's decode-batch switch (--decode-batch 16): the profile it serves; summary["switches"]["profile"] records it
+B16_PROFILE = "AGENTX_PD16_B16"
+B16_V2G_PROFILE = "AGENTX_PD16_B16_V2G"  # --decode-moe v2g: plan 86 stage 2's hook, off by default
+
+
 class Service:
     def __init__(self, a, out: Path):
         self.a, self.out = a, out
@@ -785,13 +826,17 @@ class Service:
         env = dict(os.environ, FLASHNEXT_PD_DEBUG="1", FLASHNEXT_MTP_ACCEPT=a.accept_mode,
                    FLASHNEXT_MTP_AL_TABLE=json.dumps(AL_TABLE), FLASHNEXT_PD_MTP_SELFTEST=a.mtp_selftest,
                    FLASHNEXT_PD_ASYNC_HANDOFF="1" if a.async_handoff else "0", FLASHNEXT_PD_ANNOUNCE=a.announce,
-                   FLASHNEXT_PD_GC_SYNC=a.gc_sync)
+                   FLASHNEXT_PD_GC_SYNC=a.gc_sync, FLASHNEXT_PD_ASYNC_RESTORE="1" if a.async_restore else "0")
         if a.profile_after > 0:
             env["FLASHNEXT_PD_PROFILE_TRIGGER"] = str(self.out / "service" / "profile_trigger.json")
         env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        for k, v in SERVED_ENV.items():
+            env.setdefault(k, v)  # the job's own environment and --env still win
         for kv in a.env:
             k, _, v = kv.partition("=")
             env[k] = v
+        self.switches = dict({k: env.get(k, d) for k, d in JOB_F_SWITCHES.items()}, profile=a.profile)
+        log(f"switches: {json.dumps(self.switches)}")
         cmd = [sys.executable, "-m", a.service_module, "--profile", a.profile, "--host", "127.0.0.1", "--port",
                str(self.port), "--log-dir", str(self.out / "service")]
         write(self.out / "launch.json", dict(command=cmd, env={k: env[k] for k in sorted(env) if k.startswith(
@@ -991,7 +1036,7 @@ class Smoke:
                      turn2_prefill_hit=(info[1].get("cached") or 0) > 0,
                      turn3_cold_decode=info[2].get("c_d") == 0,
                      turn3_vs_single_equal=k is None and len(rows[-1]["tokens"]) == len(single["tokens"]),
-                     first_divergence=k)
+                     first_divergence=k, end_of_turn=sp4_end_of_turn(rows[-1]["tokens"], single["tokens"], k))
             first = dict(turn3=rows[-1]["tokens"], single=single["tokens"])
             sides = dict(turn3=dict(pool=p2, chip=g2), single=dict(pool=p1, chip=g3))
             s["digests"] = {name: digest(t) for name, t in first.items()}
@@ -1017,6 +1062,10 @@ class Smoke:
         out["mechanics_ok"] = all(s["turn2_retention"] and s["turn2_prefill_hit"] and s["turn3_cold_decode"]
                                   for s in out["sessions"])
         out["outputs_equal"] = all(s["turn3_vs_single_equal"] for s in out["sessions"])
+        # the flag's measure: positions after the first end-of-turn of either side are excluded (report only)
+        out["outputs_equal_in_turn"] = all(s["turn3_vs_single_equal"] or s["end_of_turn"]["divergence_after_end"]
+                                           for s in out["sessions"])
+        out["end_of_turn_agreement"] = all(s["end_of_turn"]["equal"] for s in out["sessions"])
         out["repeats_equal"] = all(s["repeats_equal"] for s in out["sessions"])
         out["probes"] = [dict(session=i, k=s["margin_probe"]["k"], source=s["at_divergence"]["source"],
                               **{n: {x: s["margin_probe"][n][x] for x in ("top1", "top2", "margin", "near_tie")}
@@ -1312,6 +1361,7 @@ def attribution(states: list, chips: int) -> dict:
     out["async_handoff"] = async_readout(a, b)
     out["prefill_trace"] = prefill_trace_summary(states)
     out["rank_skew"] = rank_skew_summary(states)
+    out["host_codec"] = host_codec_readout(a, b)
     return out
 
 
@@ -1371,9 +1421,44 @@ def rank_skew_summary(states: list) -> dict:
                    for x in ((s.get("prefill") or {}).get(n) or {}).get("numa_balance") or []}.values())
         if nb:
             out[n]["numa_balance"] = dict(intervals=len(nb), hint_faults_per_s=mean([x["hint_faults_per_s"] for x in nb]),
+                                          hint_local_share=mean([x["hint_local_share"] for x in nb
+                                                                 if x.get("hint_local_share") is not None]),
                                           migrated_per_s=mean([x["migrated_per_s"] for x in nb]),
                                           pte_updates_per_s=mean([x["pte_updates_per_s"] for x in nb]))
     return out
+
+
+def host_codec_readout(a: dict, b: dict) -> dict | None:
+    """Plan 71's coded host tier (FLASHNEXT_HOST_CODEC=1), per prefill pool, over the AgentX window: the leader
+    rank's store (coded ratio of what it encoded, decoded-ahead share of restored units, encode / decode-ahead /
+    inline thread-seconds per window second, raw backlog and overflow peaks, physical pages), every rank's
+    logical / physical bytes at the last gather and r, and the cap requests and records. None when the tier is raw."""
+    out = {}
+    for n in ("prefill0", "prefill1"):
+        ca = (a.get("prefill", {}).get(n) or {}).get("host_codec") or {}
+        cb = (b.get("prefill", {}).get(n) or {}).get("host_codec")
+        if not cb:
+            continue
+        sa, sb = ca.get("store") or {}, cb.get("store") or {}
+        d = {k: v - (sa.get(k) or 0) for k, v in sb.items() if isinstance(v, (int, float))}
+        dt = (b.get("t") or 0) - (a.get("t") or 0)
+        gets = sum(d.get(k, 0) for k in ("get_raw", "get_inline", "get_cached"))
+        ranks = (cb.get("ranks") or {}).get("ranks") or []
+        lp = [round(lg / p, 4) for p, lg, *_ in ranks if p > 0]
+        lay = cb.get("layout") or {}
+        out[n] = dict(r=lay.get("r"), phys_units=lay.get("phys_units"),
+                      ratio_encoded=round(d.get("encoded_raw_bytes", 0) / d["encoded_bytes"], 4)
+                      if d.get("encoded_bytes") else None,
+                      decoded_ahead_share=round(d.get("get_cached", 0) / gets, 4) if gets else None,
+                      gets=dict(raw=d.get("get_raw", 0), inline=d.get("get_inline", 0), cached=d.get("get_cached", 0)),
+                      busy=dict(encode=round(d.get("encode_s", 0) / dt, 4) if dt else None,
+                                ahead=round(d.get("ahead_s", 0) / dt, 4) if dt else None,
+                                inline=round(d.get("inline_s", 0) / dt, 4) if dt else None),
+                      raw_backlog_peak=sb.get("raw_backlog_peak"), overflow_peak=sb.get("overflow_peak"),
+                      usage_end=cb.get("usage"), logical_over_physical=lp,
+                      logical_over_physical_min=min(lp) if lp else None,
+                      cap_requests=len(cb.get("requests") or []), cap_applied=(cb.get("applied") or [])[-4:])
+    return out or None
 
 
 def prefill_trace_summary(states: list) -> dict:
@@ -1598,6 +1683,13 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR") or "pd16_job_out")
     ap.add_argument("--profile", default="AGENTX_PD16")
+    ap.add_argument("--decode-batch", type=int, choices=(8, 16), default=8,
+                    help="Job G's decode-batch switch: 8 serves --profile as given (AGENTX_PD16: B8); 16 serves "
+                         "AGENTX_PD16_B16 (decode buckets 8 / 16, plan 65's v2 decode MoE) and refuses any other "
+                         "--profile")
+    ap.add_argument("--decode-moe", choices=("v2", "v2g"), default="v2",
+                    help="with --decode-batch 16, the decode MoE: v2 (plan 65, AGENTX_PD16_B16) or plan 86's v2g "
+                         "(AGENTX_PD16_B16_V2G, which exists only once plan 86 stage 2 is merged)")
     ap.add_argument("--decode-shape-check", choices=("auto", "refuse", "warn", "off"), default="auto",
                     help="the decode pool's self-test shape against decode_shapes.VALIDATED before launch: refuse "
                          "(no launch) or warn (a flag) when no device run passed it; auto: refuse for the real "
@@ -1656,6 +1748,9 @@ def parse_args(argv=None):
                     help="host memory guard: the service tree's private memory (anon + shmem PSS, the evaluator's "
                          "host_private) above this many GB stops the AgentX client and records why (0: off; the task's "
                          "cap is 1,400 GB)")
+    ap.add_argument("--async-restore", action="store_true",
+                    help="FLASHNEXT_PD_ASYNC_RESTORE=1 (plan 62): the prefill pools' host-tier restores issued in the "
+                    "step's launch pieces (host_kv.RestoreStager) instead of synchronously at admission")
     ap.add_argument("--gc-sync", default="",
                     help="FLASHNEXT_PD_GC_SYNC (pd_rank.SyncGc): '' off (job 224), 1 (128 / 1024 executed steps "
                          "between full collections in prefill / decode pools, on every rank at once) or 'P,D'")
@@ -1676,7 +1771,40 @@ def parse_args(argv=None):
     ap.add_argument("--prediction", default="",
                     help="JSON over the frozen PREDICTION (job A's): tput_per_chip, go, kill and a note, e.g. job C's "
                          "simulator prediction frozen in its submit note")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    if a.decode_batch == 16:
+        if a.profile not in ("AGENTX_PD16", B16_PROFILE, B16_V2G_PROFILE):
+            ap.error(f"--decode-batch 16 serves {B16_PROFILE}, not --profile {a.profile}")
+        a.profile = B16_V2G_PROFILE if a.decode_moe == "v2g" else B16_PROFILE
+    if a.decode_moe == "v2g":
+        from .profiles import PROFILES
+
+        if a.decode_batch != 16:
+            ap.error("--decode-moe v2g needs --decode-batch 16 (v2g is plan 86's B16 decode MoE)")
+        if B16_V2G_PROFILE not in PROFILES:
+            ap.error(f"--decode-moe v2g: no {B16_V2G_PROFILE} (plan 86 stage 2, PD_DECODE_8C_B16_V2G, is not merged)")
+    return a
+
+
+NUMA_BALANCING = Path("/proc/sys/kernel/numa_balancing")
+
+
+def numa_balancing_gate(S: dict, path: Path = NUMA_BALANCING) -> None:
+    """Plan 57 Job F, pre-launch: the host's kernel.numa_balancing (the container reads the host's value). j288 ran
+    with 1: the scanner kept marking the prefill ranks' large host tier and about 2/3 of their minor faults were hint
+    faults on pages already local; Job F's prediction assumes the user's 0. Recorded in summary["numa_balancing"]; a
+    value other than 0 (or an unreadable one) is a flag, never a kill, so a reboot or a revert shows up beside the
+    numbers."""
+    try:
+        v = path.read_text().strip()
+    except OSError as e:
+        v = None
+        S["flags"].append(f"kernel.numa_balancing unreadable ({type(e).__name__}: {e}); Job F assumes 0")
+    S["numa_balancing"] = v
+    if v is not None and v != "0":
+        S["flags"].append(f"kernel.numa_balancing={v} on the host (Job F assumes 0): NUMA hint faults on the prefill "
+                          f"ranks' host tier are back (j288: ~2/3 of their minor faults)")
+    log(f"kernel.numa_balancing: {v}")
 
 
 def main(argv=None) -> int:
@@ -1706,11 +1834,13 @@ def main(argv=None) -> int:
         write(out / "summary.json", S)
 
     try:
+        numa_balancing_gate(S)
         decode_shape_gate(a, S)
         pd_geometry_gate(a, S)
         sim_self_test_gate(a, S)
         svc.launch()
         sampler.sid = svc.proc.pid
+        S["switches"] = svc.switches
         S["ready_s"] = round(svc.wait_ready(a.ready_timeout), 1)
         log(f"service ready in {S['ready_s']} s")
         S["config"] = svc.client.get("/config")[1]
@@ -1840,7 +1970,7 @@ def verdict(S: dict) -> None:
         if v.get("error") or (v and not v.get(key, True)):
             kills.append(f"{name}: {v.get('error') or key + ' false'}")
     mt = su.get("multiturn") or {}
-    if mt and not mt.get("error") and not mt.get("outputs_equal", True):
+    if mt and not mt.get("error") and not mt.get("outputs_equal_in_turn", mt.get("outputs_equal", True)):
         flags.append("S-P4: turn 3 differs from its single-shot (see first_divergence)" + sp4_detail(mt))
     ax = S.get("agentx") or {}
     m = ax.get("metrics") or {}

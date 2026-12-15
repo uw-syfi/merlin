@@ -106,7 +106,8 @@ X_BANK = 1024  # bf16 elements of one 2 KiB PSUM bank
 
 
 def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="dr", sa=False, ablate=None):
-    T, H = x.shape
+    T = x.shape[0]
+    H = s_dn.shape[1] * PMAX
     EL = w_gu.shape[0]
     I = w_gu.shape[1] // (2 * H)
     KH, KD = H // PMAX, I // PMAX
@@ -122,12 +123,15 @@ def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="
     NG = len(k_groups(K))
     NMTG = NMT // NG  # phase-2 tiles per class (static region)
     NMB = sdim.shape[1]
-    dr = mode == "dr"
+    dr = mode in ("dr", "dr8")
+    x8 = mode == "dr8"  # plan 72: x is K1 v2's gathered FP8 payload [T, H / 2 + 2] (BF16 view: E4M3 bytes, A's bits)
+    XW = H // 2 + 2 if x8 else H  # x's row (elements of x's dtype)
     dma_all, dma_w, pe_only, whens = ablate == "dma", ablate == "dma_w", ablate == "pe", ablate == "when"
     compute_on = ablate in (None, "pe", "when")  # the engines' work of the loop
     io_on = ablate in (None, "dma", "when")  # x rows, out / stage writes, zero rows, phase 2
-    kernel_assert(mode in ("dr", "p16") and ablate in (None, "dma", "dma_w", "pe", "when"),
+    kernel_assert(mode in ("dr", "dr8", "p16") and ablate in (None, "dma", "dma_w", "pe", "when"),
                   f"mode {mode} ablate {ablate}")
+    kernel_assert(tuple(x.shape) == (T, XW), f"x [T, {XW}]")
     kernel_assert(H % 512 == 0 and I == 5 * PMAX and KH % W_KCH == 0, f"H % 512 == 0 and I = 640: {H}, {I}")
     kernel_assert(tuple(w_gu.shape) == (EL, H * I2) and tuple(w_down.shape) == (EL, I * H), "weights [E_L, ...]")
     kernel_assert(tuple(s_gu.shape) == (EL, C2) and tuple(s_dn.shape) == (EL, KH), "scales [E_L, 2I/128] / [E_L, H/128]")
@@ -160,6 +164,8 @@ def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="
     gu_sb = [nl.ndarray((PMAX, KH, I2), dtype=fp8, buffer=nl.sbuf) for _ in range(2)]
     dn_sb = [nl.ndarray((PMAX, KD, H), dtype=fp8, buffer=nl.sbuf) for _ in range(2)]
     xr = [nl.ndarray((PMAX, NB, H), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
+    if x8:  # the gathered payload rows (E4M3 bytes, then A's fp32 bits)
+        xr8 = [nl.ndarray((PMAX, NB, XW), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
     xdt = fp8 if dr else bf16
     xT = [nl.ndarray((PMAX, KH, NB * PMAX), dtype=xdt, buffer=nl.sbuf) for _ in range(2)]
     gu32 = [nl.ndarray((PMAX, I2), dtype=f32, buffer=nl.sbuf) for _ in range(NB)]
@@ -169,7 +175,8 @@ def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="
     y = [nl.ndarray((PMAX, H), dtype=f32, buffer=nl.sbuf) for _ in range(NB)]
     yb = [nl.ndarray((PMAX, H), dtype=bf16, buffer=nl.sbuf) for _ in range(NB)]
     if dr:
-        xab = nl.ndarray((PMAX, H), dtype=bf16, buffer=nl.sbuf)  # |x| (discarded)
+        if not x8:
+            xab = nl.ndarray((PMAX, H), dtype=bf16, buffer=nl.sbuf)  # |x| (discarded)
         amx, sa_, sia = ([nl.ndarray((PMAX, NB), dtype=f32, buffer=nl.sbuf) for _ in range(2)] for _ in range(3))
         stx = nl.ndarray((PMAX, NB), dtype=f32, buffer=nl.sbuf)
         hq = [nl.ndarray((PMAX, I), dtype=fp8, buffer=nl.sbuf) for _ in range(NB)]
@@ -192,6 +199,8 @@ def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="
         nisa.memset(dst=sk8, value=0.0)
     for s in range(2):  # finite operands before the first loads (pe: never loaded)
         nisa.memset(dst=xr[s], value=1.0 if pe_only else 0.0)
+        if x8:
+            nisa.memset(dst=xr8[s], value=0.0)
         nisa.memset(dst=af[s], value=1.0 if pe_only else 0.0)
         if pe_only:
             for j in range(NB):
@@ -236,8 +245,8 @@ def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="
         rot[kind] += 1
         return b
 
-    def rows_ap(t, col):
-        return t.ap(pattern=[[H, PMAX], [1, H]], offset=0, vector_offset=col, indirect_dim=0)
+    def rows_ap(t, col, w=H):
+        return t.ap(pattern=[[w, PMAX], [1, w]], offset=0, vector_offset=col, indirect_dim=0)
 
     def sink(regions):
         for i, rg in enumerate(regions):
@@ -276,7 +285,10 @@ def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="
             nisa.dma_copy(dst=ixg[s], src=idx.ap(pattern=[[IDXC, PMAX], [1, NB]], offset=ib, scalar_offset=pos[s],
                                                  indirect_dim=0), dge_mode=hw, engine=sync)
             for j in range(NB):
-                nisa.dma_copy(dst=xr[s][:, j, :], src=rows_ap(x, ixg[s][:, j:j + 1]))
+                if x8:
+                    nisa.dma_copy(dst=xr8[s][:, j, :], src=rows_ap(x, ixg[s][:, j:j + 1], XW))
+                else:
+                    nisa.dma_copy(dst=xr[s][:, j, :], src=rows_ap(x, ixg[s][:, j:j + 1]))
         we = hd[s][0:1, 0:1]
         n_w = 0
         for k0 in range(0, KH, W_KCH):  # gate/up: partition q, K-tile k <- weight row k 128 + q
@@ -310,6 +322,9 @@ def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="
     def x_a(s, NBp=NB):
         if not dr:
             return
+        if x8:  # A from the payload (K1 v2 computed it as below on the row's own rank)
+            nisa.tensor_copy(dst=sa_[s][:, 0:NBp], src=xr8[s].view(f32)[:, 0:NBp, H // 4], engine=vec)
+            return
         for j in range(NBp):
             nisa.tensor_scalar_reduce(dst=xab, data=xr[s][:, j, :], op0=nl.abs, operand0=0.0, reduce_op=nl.maximum,
                                       reduce_res=amx[s][:, j:j + 1])
@@ -319,7 +334,10 @@ def _esplit(x, w_gu, s_gu, w_down, s_dn, hdr, idx, tt, zt, mt, cnt, sdim, mode="
         if not dr:
             return
         for j in range(NBp):
-            nisa.activation(dst=xr[s][:, j, :], op=nl.copy, data=xr[s][:, j, :], scale=sia[s][:, j:j + 1])
+            if x8:  # E4M3 -> BF16 (exact); the transposes' FP8 evacuation then returns the same bytes
+                nisa.activation(dst=xr[s][:, j, :], op=nl.copy, data=xr8[s].view(fp8)[:, j, 0:H])
+            else:
+                nisa.activation(dst=xr[s][:, j, :], op=nl.copy, data=xr[s][:, j, :], scale=sia[s][:, j:j + 1])
 
     def x_c(s, NBp=NB):
         W = NBp * PMAX
@@ -548,7 +566,8 @@ def _variant(name, **kw):
 
 # name -> kernel options
 ESPLIT_SPECS = {"es_dr": dict(), "es_dr_sa": dict(sa=True), "es_p16": dict(mode="p16"), "es_dma": dict(ablate="dma"),
-                "es_dma_w": dict(ablate="dma_w"), "es_pe": dict(ablate="pe"), "es_when": dict(ablate="when")}
+                "es_dma_w": dict(ablate="dma_w"), "es_pe": dict(ablate="pe"), "es_when": dict(ablate="when"),
+                "es_dr8": dict(mode="dr8")}
 ESPLIT_VARIANTS = {n: _variant(n, **kw) for n, kw in ESPLIT_SPECS.items()}
 ESPLIT_MODE = {n: kw.get("mode", "dr") for n, kw in ESPLIT_SPECS.items()}
 ESPLIT_ABLATE = {n: kw.get("ablate") for n, kw in ESPLIT_SPECS.items()}

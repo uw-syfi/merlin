@@ -70,6 +70,25 @@ Job 2 arms (off by default; the served engine's knobs, each against the host ste
        fails on any rank drops the B10 arm on every rank (j221: neuronx-cc exit 70 INTERNAL at the first B10 decode
        block region, s.embed..L3.qsa_front, on all ranks); --front-ab then warms B10 with the nki front on its own
        (not fatal to the B8 A/B): whether the fused front at 30 rows is the region's cause.
+  P65  plan 65 stage 2: --moe-v2 runs the whole job (S1, suites, timing) on moe_routed "fused_decode_v2" (one v2
+       launch per MoE block, T <= 512; its S1 self-test at every decode row count plus the in-region form and the
+       region NEFF check); --decode-b 12,16 adds those decode buckets (36 / 48 verify rows per chip, no padding),
+       compiled after the served shapes like B10 (a failed shape drops that bucket's arm on every rank), timed per
+       --decode-b-buckets context as the host step ("<C>.b<n>") and per chain arm at --chain-buckets ("<C>.b<n>.<arm>"),
+       n forks per chip of the same snapshot; --r1-control (with --moe-v2): after the op pass, the same engine on
+       round 1's kernel (moe_routed "fused_decode", decode regions rebuilt), B8 on the same forks: "<C>.r1" and
+       "<C>.r1.<arm>" at --r1-buckets. Summary p65: B x context x (host, chain), wall / busy / tok/s per chip, each
+       step / the B8 step at the same context and arm (B10's cliff: 2.10 at 131k in j230; flagged above CLIFF_RATIO),
+       r1 vs v2 at B8, plan 65's frozen 131k chain predictions and its kill line (B16 > 1.5 x B8);
+  P86  plan 86 stage 2: --profile PD_DECODE_8C_B16_V2G runs the job on moe_routed "fused_decode_v2g" (the whole MoE
+       block in one launch; its S1 self-test checks it against v2 at every decode row count); --main-b 16 makes B16
+       the main host step: warm-up, the suites, D1/D2 and the "<C>" keys at B16, with no B8 timing. The engine keeps
+       the profile's decode buckets (8, 16), so construction and S1 run every row count the service runs (j313: T 64
+       / 192 had never run on the device: `main_buckets`). --warm-extra B:C adds served decode shapes to the fatal
+       warm-up, e.g. 8:131072 compiles and runs the B8 decode region holding v2g. --v2-control (with the V2G
+       profile): after everything served is saved, the same engine and forks back on
+       v2 (decode regions rebuilt), the main step at --v2-buckets: "<C>.v2". Summary p86: per context v2g - v2 wall /
+       busy / per forward, per MoE launch, against plan 86's frozen step delta (P86_DELTA_MS);
   NCC  a failed neuronx-cc compile's workdir (log, command line, module.mlir, NKI kernels) is kept in the outputs,
        ncc_failed/rank<r>/<hash>/ (ranks 0-3), its first ERROR lines in pd_rank<r>.json / summary ncc_failed. No
        workdir is deleted during the run (j228: deleting passed ones raced the backend's NEFF read).
@@ -106,7 +125,19 @@ PRICE = {16384: 50.5, 65536: 54.4, 131072: 59.6, 262144: 64.4}  # plan 56 job 1 
 PRICE_JOB2 = {65536: 48.5, 131072: 53.7}  # plan 56 job 2 (G1, one collective NEFF per step, no mid-step syncs)
 PRICE_B10 = {131072: 62.0}  # plan 56: job 1 knobs at B10 (131k)
 CHAIN_ARMS = ("block", "step")
+SUITES = ("mtp", "numerics", "oracle", "al", "dd", "chain", "passkey")
 B10 = 10
+# plan 65 stage 2 (frozen in plan 65): the 131k chain step with the v2 MoE, ms: (central, low, high) per batch
+P65_CHAIN_131K = {8: (61.5, 60.0, 63.0), 12: (66.5, 63.0, 72.0), 16: (72.0, 67.0, 80.0)}
+P65_KILL_RATIO = 1.5  # plan 65's kill: the B16 131k chain step > 1.5 x the B8 one (unattributed by an op pass)
+CLIFF_RATIO = 1.5  # a bucket's step / the B8 step (same context and arm) above this: B10's cliff (j230: 2.10)
+# plan 86 stage 2 (frozen in plan 86): the B16 host step, v2g - v2, ms per step: (central, low, high). MoE launches per
+# B16 step: 48 verify layers + MTP pass 1 at T 384, MTP pass 2 at T 128; j304's per-launch saving on typical routes
+# (102.5 us at T 384, ~80 at T 128: 84.9 at T 192) -> -5.10 (0.8-1.1x: -4.1 to -5.6), plus the hot trips' share of
+# the overflow on real routes (j293 / plan-dmoe ~6.45 ms per B16 step; stage 1 on j148's routes: 0.54-0.68 of it
+# removed -> -3.5 to -4.4, central -3.9; low end -2.5 if distinct forks overflow less than j148)
+P86_DELTA_MS = (-9.0, -10.0, -6.6)
+P86_LAUNCHES = {384: 49, 128: 1}  # MoE launches per B16 step by world rows
 KILL_RATIO, FLAG_RATIO = 1.5, 0.75
 AL_BAND, AL_GREEDY_KILL = (1.85, 2.27), 1.5
 # the sim's job-1 central split at 131k (plan 56 Evidence), ms per step, against the op pass's terms
@@ -127,13 +158,35 @@ CODING = (
 )
 
 
+def decode_bucket(buckets, live: int) -> int:
+    """The decode bucket a host step of `live` requests per group runs at: the smallest compiled bucket that holds
+    them (j302: D1/D2 at 16 live requests ran decode_step at B8 and failed its [8, 3] reshape on every rank)."""
+    return min(b for b in buckets if b >= live)
+
+
+FORK_STRIDE = 4099  # prime: distinct chunk starts for the forks of one depth (--distinct-forks)
+
+
+def fork_chunk(tokens, depth: int, i: int, distinct: bool):
+    """The 32-token chunk that primes fork i of a session snapshot at `depth`: the session's own next 32 tokens
+    (every fork alike: a B16 batch is 16 copies of the same 3 verify rows, so the routed MoE sees 24 distinct rows
+    per world step, concentrated: v2 overflow trips that real traffic does not take), or with distinct, fork i > 0
+    primed by 32 tokens from earlier in the session (start i x FORK_STRIDE mod (depth - 64)): the same context
+    length and blocks, 3 distinct verify rows per fork."""
+    if not distinct or i == 0:
+        return tokens[depth:depth + 32]
+    st = (i * FORK_STRIDE) % (depth - 64)
+    return tokens[st:st + 32]
+
+
 # ------------------------------------------------------------------------------------------- inputs (parent)
 def prepare(a) -> dict:
     from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
 
     tok = load_tokenizer(a.model_dir)
     dmax = max(DEPTHS[C] for C in a.buckets)
-    need = G * (dmax + 8192) + G * 8 * 2200 + 4096
+    nd = max(8, getattr(a, "dd_b", 0) or 0, getattr(a, "main_b", 0) or 0)  # D1/D2 prompts per group (B16: 16)
+    need = G * (dmax + 8192) + G * nd * (700 + 157 * nd + 31 * G) + 4096
     corpus = _corpus(tok, need)
     off = 0
     sessions = []
@@ -143,7 +196,7 @@ def prepare(a) -> dict:
     dd = []
     for g in range(G):
         row = []
-        for i in range(8):
+        for i in range(nd):
             n = 600 + 157 * i + 31 * g
             row.append(corpus[off:off + n])
             off += n + 97
@@ -360,11 +413,12 @@ def pd_rank(rank: int, world: int, a) -> None:
     hbm = HbmPeak(core) if core is not None else None
     row["sysfs_core"] = core
     pack = json.loads((Path(a.work) / "pack.json").read_text())
-    P = PROFILES["PD_DECODE_8C"]
+    P = PROFILES[a.profile]  # PD_DECODE_8C (Job F's B8) or PD_DECODE_8C_B16 (Job G's switch)
     # the host step for the suites and the main timing (the profile serves the block chain: the --chain arms set it)
     kw = dict(P.engine_kwargs(), model_dir=a.model_dir, decode_chain=None)
-    # the profile's B8 bucket: every suite and the main timing (the combine's profile also offers B10: the B10 arm)
-    B = min(kw["decode_buckets"])
+    # the profile's B8 bucket (--main-b: that bucket, the engine built with the profile's buckets as served): every
+    # suite and the main timing (the combine's profile also offers B10: the B10 arm)
+    kw["decode_buckets"], B = main_buckets(a, kw["decode_buckets"])
     if a.g1:  # job 2's G1 GDN decode core for the whole run
         kw["impls"] = dict(kw["impls"], gdn_decode=DP.G1_IMPL)
     if a.qsa_front_pd:  # plan 58's fused QSA decode front (K_F + kv all-gather + K_S; S1: decode_self_test at ks2)
@@ -382,9 +436,15 @@ def pd_rank(rank: int, world: int, a) -> None:
     if a.num_blocks and a.num_blocks != kw["num_blocks"]:
         row["num_blocks_override"] = a.num_blocks
         kw["num_blocks"] = a.num_blocks
+    if a.moe_v2:  # plan 65: the v2 decode MoE for the whole run (the r1 control switches back at the end)
+        kw["impls"] = dict(kw["impls"], moe_routed=DP.FUSED_V2_IMPL)
+    if a.decode_b:  # plan 65's buckets (B12 / B16): n forks x slots per request + session + snapshots + scratch
+        spr = 1 if a.single_slot or kw.get("ple_window") else kw["mtp_k"] + 1
+        kw["decode_buckets"] = tuple(sorted(set(kw["decode_buckets"]) | set(a.decode_b)))
+        kw["num_slots"] = max(kw["num_slots"], spr * max(a.decode_b) + spr + len(a.buckets) + 1 + 3)
     if a.b10_buckets:  # job 2's B10 arm: one more decode bucket; 10 forks x 3 slots (1 with --single-slot) + session +
         # snapshots + scratch
-        spr = 1 if a.single_slot else kw["mtp_k"] + 1
+        spr = 1 if a.single_slot or kw.get("ple_window") else kw["mtp_k"] + 1
         kw["decode_buckets"] = tuple(sorted(set(kw["decode_buckets"]) | {B10}))
         kw["num_slots"] = max(kw["num_slots"], spr * B10 + spr + len(a.buckets) + 1 + 3)
     prog_("pd: construct + S1 self-tests")
@@ -400,7 +460,8 @@ def pd_rank(rank: int, world: int, a) -> None:
                num_blocks=eng.ecfg.num_blocks, num_slots=eng.ecfg.num_slots, s1="pass",
                fused_moe_self_test=eng.fused_moe_self_test,
                qsa_decode_self_test=eng.qsa_decode_self_test, gdn_decode=ecfg_impl(eng, "gdn_decode"),
-               qsa_decode_scores=ecfg_impl(eng, "qsa_decode_scores"),
+               qsa_decode_scores=ecfg_impl(eng, "qsa_decode_scores"), moe_routed=ecfg_impl(eng, "moe_routed"),
+               decode_buckets=list(eng.ecfg.decode_buckets),
                g1_self_test=_g1_brief(getattr(eng, "g1_self_test", None)))
     if hbm is not None:
         row["hbm_constructed"] = hbm.take()
@@ -418,7 +479,8 @@ def pd_rank(rank: int, world: int, a) -> None:
             warm_failed.append(msg[-400:])
             keeper.sweep()  # its neuronx-cc workdir into the outputs (ranks < NCC_KEEP_RANKS)
 
-    eng.warmup([("prefill", T, C) for C in a.buckets] + [("decode", B, C) for C in a.buckets], log=wlog)
+    eng.warmup([("prefill", T, C) for C in a.buckets] + [("decode", B, C) for C in a.buckets]
+               + [("decode", b, C) for b, C in a.warm_extra], log=wlog)
     row["warmup_s"] = round(time.time() - t0, 1)
     if warm_failed:
         row.update(warmup_failed=warm_failed, phase="warm-up failed")
@@ -470,6 +532,23 @@ def pd_rank(rank: int, world: int, a) -> None:
         else:
             chain_arms.append(arm)
     b10_ok = agreed_warmup("b10", [("decode", B10, C) for C in a.b10_buckets]) if a.b10_buckets else False
+
+    def arm_warmup(name, shapes, arm):
+        """agreed_warmup with ecfg.decode_chain = arm (None: the host step)."""
+        ecfg.decode_chain = arm
+        try:
+            return agreed_warmup(name, shapes)
+        finally:
+            ecfg.decode_chain = None
+
+    # plan 65's buckets: the host step at every --decode-b-buckets context, then each chain arm at its timed contexts
+    bx_ok = {}
+    for b in a.decode_b:
+        bx_ok[b, None] = arm_warmup(f"b{b}", [("decode", b, C) for C in a.decode_b_buckets], None)
+        for arm in chain_arms:
+            cs = [C for C in a.decode_b_buckets if C in a.chain_buckets]
+            if bx_ok[b, None] and cs:
+                bx_ok[b, arm] = arm_warmup(f"b{b}.{arm}", [("decode", b, C) for C in cs], arm)
     if hbm is not None:
         row["hbm_warm"] = hbm.take()
     if a.pool_check:  # the opt-in whole-pool check at ready (EngineConfig.decode_pool_check), priced
@@ -648,7 +727,8 @@ def pd_rank(rank: int, world: int, a) -> None:
             if sampled:
                 samp = [[[SAMP + (uniform(seed, f"{g}.{r.rid}", r.seq_len + j),) for j in range(L)] for r in reqs[g]]
                         for g in range(G)]
-            outs = eng.decode_step(reqs, B=B, sampling=samp)
+            outs = eng.decode_step(reqs, B=decode_bucket(ecfg.decode_buckets, max(len(r) for r in reqs)),
+                                   sampling=samp)
             for g in range(G):
                 for b, o in enumerate(outs[g]):
                     emitted[g][b] += o
@@ -794,11 +874,15 @@ def pd_rank(rank: int, world: int, a) -> None:
     def suite_dd():
         prog_("pd: D1/D2")
         traces = {}
+        nb = a.dd_b or B  # --dd-b: the full passes at another warmed bucket (B16: 16 live requests per group)
+        if nb != B and not bx_ok.get((nb, None)):
+            raise RuntimeError(f"--dd-b {nb}: the B{nb} warm-up failed")
+        res["dd_b"] = nb
         for arm, zero in (("D1", True), ("D2", False)):
             release_all()
             fill_pools(zero)
             for p in range(2):
-                traces[f"{arm}.full.{p}"] = dd_pass(B)
+                traces[f"{arm}.full.{p}"] = dd_pass(nb)
             traces[f"{arm}.ragged"] = dd_pass(5)
         full = [k for k in traces if ".full." in k]
         rag = [k for k in traces if k.endswith("ragged")]
@@ -904,9 +988,11 @@ def pd_rank(rank: int, world: int, a) -> None:
             eng.release(r)
         _barrier()
 
-    suites = [("mtp", suite_mtp), ("numerics", suite_numerics), ("oracle", suite_oracle), ("al", suite_al),
-              ("dd", suite_dd),
-              ("chain", suite_chain), ("passkey", suite_passkey)]
+    suites = [(n, f) for n, f in (("mtp", suite_mtp), ("numerics", suite_numerics), ("oracle", suite_oracle),
+                                  ("al", suite_al), ("dd", suite_dd), ("chain", suite_chain),
+                                  ("passkey", suite_passkey)) if n in a.suites]  # --suites
+    row["suites_run"] = [n for n, _ in suites]
+    row["distinct_forks"] = bool(getattr(a, "distinct_forks", False))
     for name, fn in suites:
         try:
             fn()
@@ -939,7 +1025,16 @@ def pd_rank(rank: int, world: int, a) -> None:
     sess = [eng.new_request(group=g) for g in range(G)]
     snaps = {}
     depth_max = max(DEPTHS[C] for C in a.buckets)
+    d2 = sorted(DEPTHS[C] for C in a.buckets)[-2] if len(a.buckets) > 1 else depth_max
+    dropped = []
     for s in range(0, depth_max, T):
+        if a.big_after_s and s >= d2:  # --big-after-s: past the second-largest bucket's snapshot, a late job drops
+            # the largest bucket (every rank alike) so the others are still timed and saved before --deadline-s
+            allr = [None] * world
+            dist.all_gather_object(allr, time.time() - a.t_start > a.big_after_s)
+            if any(allr):
+                dropped = [C for C in a.buckets if DEPTHS[C] > s]
+                break
         items = [(sess[g], pack["sessions"][g][s:s + T]) for g in range(G)]
         follow = [pack["sessions"][g][s + T] for g in range(G)]
         eng.prefill_step(items, follow=follow)
@@ -948,6 +1043,7 @@ def pd_rank(rank: int, world: int, a) -> None:
             if d == dp and C in a.buckets:
                 snaps[dp] = [eng.snapshot(sess[g]) for g in range(G)]
     row["session_build_s"] = round(time.time() - t0, 1)
+    row["dropped_buckets"] = dropped
     save()
     _barrier()
 
@@ -963,7 +1059,10 @@ def pd_rank(rank: int, world: int, a) -> None:
                                       ngram_ctx=pack["sessions"][g][d - 2:d])
                 reqs[g].append(eng.new_request(group=g, prefix=pre))
         for i, d in enumerate(depths_per_row):
-            prefill([reqs[g][i] for g in range(G)], [pack["sessions"][g][d:d + 32] for g in range(G)])
+            # --distinct-forks: fork i of a depth primed by its own chunk (distinct verify rows per request)
+            k = sum(1 for x in depths_per_row[:i] if x == d)
+            prefill([reqs[g][i] for g in range(G)],
+                    [fork_chunk(pack["sessions"][g], d, k, a.distinct_forks) for g in range(G)])
         return reqs
 
     timing, profs = {}, {}
@@ -1042,6 +1141,8 @@ def pd_rank(rank: int, world: int, a) -> None:
 
     try:
         for C in a.buckets:
+            if C in dropped:
+                continue
             prog_(f"pd: timing {C}")
             reqs = forks([DEPTHS[C]] * B)
             timed(str(C), reqs, a.steps, a.warm_steps)
@@ -1053,6 +1154,12 @@ def pd_rank(rank: int, world: int, a) -> None:
                 timed_arm(f"{C}.{arm}", B, arm)
             if C in a.b10_buckets and b10_ok:
                 timed_arm(f"{C}.b10", B10)
+            for b in (a.decode_b if C in a.decode_b_buckets else ()):  # plan 65: B12 / B16 next to B8
+                if bx_ok.get((b, None)):
+                    timed_arm(f"{C}.b{b}", b)
+                for arm in (chain_arms if C in a.chain_buckets else ()):
+                    if bx_ok.get((b, arm)):
+                        timed_arm(f"{C}.b{b}.{arm}", b, arm)
         if hbm is not None:
             row["hbm_timing"] = hbm.take()
         if {16384, 65536, 131072} <= set(a.buckets):
@@ -1143,6 +1250,73 @@ def pd_rank(rank: int, world: int, a) -> None:
         _barrier()
     else:
         row["op_skipped"] = "past --op-after-s" if not all(allr) else "--no-op or no 131k bucket"
+    # ---- plan 65's r1 control (--r1-control, after everything served is saved): the same engine and forks on round
+    # 1's kernel at B8, host step and chain arms; r1 vs v2 inside one job
+    go = [time.time() - a.t_start < a.r1_after_s]
+    allr = [None] * world
+    dist.all_gather_object(allr, go[0])
+    r1_keys = []
+    if a.r1_control and all(allr):
+        prog_("pd: r1 control warm-up")
+        try:
+            ecfg.impls["moe_routed"] = DP.FUSED_IMPL
+            _drop_decode_regions(eng)
+            r1_ok = {None: arm_warmup("r1", [("decode", B, C) for C in a.r1_buckets], None)}
+            for arm in chain_arms:
+                cs = [C for C in a.r1_buckets if C in a.chain_buckets]
+                if r1_ok[None] and cs:
+                    r1_ok[arm] = arm_warmup(f"r1.{arm}", [("decode", B, C) for C in cs], arm)
+            for C in a.r1_buckets:
+                if r1_ok[None]:
+                    timed_arm(f"{C}.r1", B)
+                    r1_keys.append(f"{C}.r1")
+                for arm in (chain_arms if C in a.chain_buckets else ()):
+                    if r1_ok.get(arm):
+                        timed_arm(f"{C}.r1.{arm}", B, arm)
+                        r1_keys.append(f"{C}.r1.{arm}")
+        except Exception as e:  # noqa: BLE001
+            import traceback
+
+            res["r1_control_error"] = dict(rank=rank, error=f"{type(e).__name__}: {str(e)[:500]}",
+                                           where=traceback.format_exc()[-1500:])
+            release_all_but(sess)
+        finally:
+            ecfg.impls["moe_routed"] = DP.FUSED_V2_IMPL
+            _drop_decode_regions(eng)
+        _barrier()
+        if hbm is not None:
+            row["hbm_r1_control"] = hbm.take()
+    elif a.r1_control:
+        row["r1_control_skipped"] = "past --r1-after-s"
+    # ---- plan 86's v2 control (--v2-control, after everything served is saved): the same engine and forks with
+    # moe_routed back on plan 65's v2 (decode regions rebuilt), the main host step: v2g vs v2 inside one job
+    go = [time.time() - a.t_start < a.v2_after_s]
+    allr = [None] * world
+    dist.all_gather_object(allr, go[0])
+    v2_keys = []
+    if a.v2_control and all(allr):
+        try:
+            ecfg.impls["moe_routed"] = DP.FUSED_V2_IMPL
+            _drop_decode_regions(eng)
+            cs = [C for C in a.v2_buckets if C not in dropped]
+            if cs and arm_warmup("v2", [("decode", B, C) for C in cs], None):
+                for C in cs:
+                    timed_arm(f"{C}.v2", B)
+                    v2_keys.append(f"{C}.v2")
+        except Exception as e:  # noqa: BLE001
+            import traceback
+
+            row["v2_control_error"] = dict(error=f"{type(e).__name__}: {str(e)[:500]}",
+                                           where=traceback.format_exc()[-1500:])  # the rank row: saved at the end
+            release_all_but(sess)
+        finally:
+            ecfg.impls["moe_routed"] = DP.FUSED_V2G_IMPL
+            _drop_decode_regions(eng)
+        _barrier()
+        if hbm is not None:
+            row["hbm_v2_control"] = hbm.take()
+    elif a.v2_control:
+        row["v2_control_skipped"] = "past --v2-after-s"
     # ---- the fused QSA front's in-block A/B (--front-ab, after everything else, like the op pass): the same engine
     # with qsa_decode_scores "nki" (job 1's front) at 131k, B8 and B10; per forward / block region minus the fused
     # front's ("131072" / "131072.b10"): the front's in-block saving at 24 / 8 rows and 30 / 10 rows
@@ -1185,7 +1359,7 @@ def pd_rank(rank: int, world: int, a) -> None:
                             for ph, key in (("decode", ("decode", L)), ("mtp_decode", ("mtp_decode", 1)))}
     for r in sess:
         eng.release(r)
-    ab = [k for k in ("131072.nki", "131072.b10nki") if k in profs]
+    ab = [k for k in ("131072.nki", "131072.b10nki") if k in profs] + [k for k in r1_keys + v2_keys if k in profs]
     if "op131072" in profs or ab:
         export_and_save((["op131072"] if "op131072" in profs else []) + ab, served=False)
     if hbm is not None:
@@ -1223,6 +1397,116 @@ def decode_term(name: str, kinds, forward: str) -> str:
     if k.startswith("hc_") and k != "hc_mix_final":
         return "hc"
     return "head"
+
+
+def main_buckets(a, buckets) -> tuple:
+    """(the engine's decode buckets, the main host step's bucket). Without --main-b: the profile's buckets and their
+    smallest (B8). With --main-b n: the main step at n only, but the engine is built with the profile's buckets plus
+    n, so construction and its self-tests run every decode row count the service runs (PD_DECODE_8C_B16_V2G: T 64 /
+    128 / 192 / 384)."""
+    if getattr(a, "main_b", 0):
+        return tuple(sorted(set(buckets) | {a.main_b})), a.main_b
+    return tuple(buckets), min(buckets)
+
+
+def arm_batch(arm: str, main: int = 8) -> int:
+    """Requests per chip of a timing key's arm: "b<n>..." -> n (B10, plan 65's B12 / B16), else the main step (B8;
+    --main-b's bucket)."""
+    m = re.match(r"b(\d+)", arm or "")
+    return int(m.group(1)) if m else main
+
+
+def arm_chain(arm: str):
+    """The device-chain arm of a timing key's arm ("block" / "step", last component), None for the host step."""
+    last = (arm or "").split(".")[-1]
+    return last if last in CHAIN_ARMS else None
+
+
+def arm_price(arm: str, C: int):
+    """The frozen per-step price of an arm: B10 (plan 56), the chain at B8 (plan 56 job 2, r1 control included), the
+    host step at B8 (plan 56 job 1, r1 control included); plan 65's buckets are graded in summary p65 instead."""
+    if arm in ("b10", "b10nki"):
+        return PRICE_B10.get(C)
+    if arm_batch(arm) != 8:
+        return None
+    return PRICE_JOB2.get(C) if arm_chain(arm) else PRICE.get(C)
+
+
+def p65_table(t: dict) -> dict:
+    """Plan 65 stage 2's table from the analyzed timing keys: per context x batch x path (host step / chain arm) the
+    wall / busy / tok/s per chip and the step over the B8 step of the same context and path (B10's cliff: j230 2.10
+    at 131k; above CLIFF_RATIO flagged); r1 vs v2 at B8 (the r1 control); plan 65's frozen 131k chain predictions and
+    its kill line (B16 > 1.5 x B8)."""
+    rows, flags = [], []
+    main = {}
+    for k, e in t.items():
+        if k.startswith("op") or "wall_ms_med" not in e or e.get("arm") in ("b10nki", "nki"):
+            continue
+        arm = e["arm"]
+        moe = "r1" if arm.startswith("r1") else "run"
+        path = e.get("chain") or "host"
+        main[(e["bucket"], e["batch"], path, moe)] = (k, e)
+    for (C, b, path, moe), (k, e) in sorted(main.items()):
+        b8 = main.get((C, 8, path, moe))
+        r = dict(key=k, bucket=C, batch=b, path=path, moe=moe, wall_ms=e["wall_ms_med"], busy_ms=e.get("busy_ms_med"),
+                 tok_s_chip=e.get("tok_s_chip"))
+        if b8 and b != 8 and b8[1].get("wall_ms_med"):
+            r["vs_b8"] = e["wall_ms_med"] / b8[1]["wall_ms_med"]
+            r["per_extra_seq_ms"] = (e["wall_ms_med"] - b8[1]["wall_ms_med"]) / (b - 8)
+            if r["vs_b8"] > CLIFF_RATIO:
+                flags.append(f"p65: {k} = {r['vs_b8']:.2f} x the B8 step ({b8[0]}): B10's cliff")
+        if moe == "run" and b == 8:
+            r1 = main.get((C, 8, path, "r1"))
+            if r1 and r1[1].get("wall_ms_med"):
+                r["r1_wall_ms"] = r1[1]["wall_ms_med"]
+                r["v2_minus_r1_ms"] = e["wall_ms_med"] - r1[1]["wall_ms_med"]
+        if path != "host" and C == 131072 and moe == "run" and b in P65_CHAIN_131K:
+            c, lo, hi = P65_CHAIN_131K[b]
+            r.update(pred_ms=c, pred_range=[lo, hi], in_range=lo <= e["wall_ms_med"] <= hi)
+        rows.append(r)
+    kill = None
+    b16, b8 = main.get((131072, 16, "block", "run")), main.get((131072, 8, "block", "run"))
+    if b16 and b8 and b8[1].get("wall_ms_med"):
+        ratio = b16[1]["wall_ms_med"] / b8[1]["wall_ms_med"]
+        kill = dict(ratio=ratio, limit=P65_KILL_RATIO, hit=ratio > P65_KILL_RATIO)
+        if kill["hit"]:
+            flags.append(f"p65 kill line: the 131k B16 chain step is {ratio:.2f} x B8 (> {P65_KILL_RATIO}; attribute "
+                         f"it from the per-region profile before calling it)")
+    return dict(rows=rows, kill=kill, flags=flags, predictions_131k_chain=P65_CHAIN_131K, cliff_ratio=CLIFF_RATIO)
+
+
+def p86_table(t: dict) -> dict:
+    """Plan 86 stage 2's table: per context the main host step on v2g ("<C>") against the same step on v2
+    ("<C>.v2", the control on the same forks): wall / busy / per forward deltas (ms per step; medians over ranks),
+    the busy delta per MoE launch (P86_LAUNCHES), and plan 86's frozen step delta (P86_DELTA_MS)."""
+    rows, flags = [], []
+    c, lo, hi = P86_DELTA_MS
+    nl = sum(P86_LAUNCHES.values())
+    for k, e in sorted(t.items()):
+        g = t.get(k[:-3]) if k.endswith(".v2") else None
+        if not g or e.get("wall_ms_med") is None or g.get("wall_ms_med") is None:
+            continue
+        r = dict(bucket=e["bucket"], batch=e["batch"], v2g_key=k[:-3], v2_key=k, v2g_wall_ms=g["wall_ms_med"],
+                 v2_wall_ms=e["wall_ms_med"], delta_wall_ms=g["wall_ms_med"] - e["wall_ms_med"],
+                 v2g_busy_ms=g.get("busy_ms_med"), v2_busy_ms=e.get("busy_ms_med"),
+                 v2g_tok_s_chip=g.get("tok_s_chip"), v2_tok_s_chip=e.get("tok_s_chip"),
+                 pred_ms=c, pred_range=[lo, hi])
+        if g.get("busy_ms_med") is not None and e.get("busy_ms_med") is not None:
+            r["delta_busy_ms"] = g["busy_ms_med"] - e["busy_ms_med"]
+            r["delta_busy_us_per_launch"] = r["delta_busy_ms"] * 1e3 / nl
+        fg, fv = g.get("forwards") or [], e.get("forwards") or []
+        if [f["phase"] for f in fg] == [f["phase"] for f in fv]:
+            r["delta_forward_ms"] = [dict(phase=a_["phase"], delta_ms=(a_["device_ms_med"] - b_["device_ms_med"])
+                                          if a_.get("device_ms_med") is not None and b_.get("device_ms_med")
+                                          is not None else None) for a_, b_ in zip(fg, fv)]
+        r["in_range"] = lo <= r["delta_wall_ms"] <= hi
+        if not r["in_range"]:
+            flags.append(f"p86: {k[:-3]} v2g - v2 = {r['delta_wall_ms']:+.2f} ms per step, outside the frozen "
+                         f"[{lo}, {hi}] (central {c})")
+        rows.append(r)
+    if not rows:
+        flags.append("p86: no v2g / v2 pair timed (--v2-control skipped or failed)")
+    return dict(rows=rows, flags=flags, pred_ms=P86_DELTA_MS, launches_per_step=P86_LAUNCHES)
 
 
 def analyze_decode(d: dict, key: str) -> dict:
@@ -1329,6 +1613,8 @@ def summarize(out: Path, rc: int, a) -> dict:
         S["experiment_warmups"] = {k: d0.get(k) for k in ("chain_warmup_s", "chain_warmup_failed", "b10_warmup_s",
                                                           "b10_warmup_failed", "b10nki_warmup_s",
                                                           "b10nki_warmup_failed") if d0.get(k) is not None}
+        S["experiment_warmups"].update({k: v for k, v in d0.items()  # plan 65's buckets and the r1 control
+                                        if re.match(r"(b\d+|r1)(\.\w+)?_warmup_(s|failed)$", k)})
         fpd = (d0.get("qsa_decode_self_test") or {}).get("front_pd")
         pcs = [d.get("pool_check") for d in have if d.get("pool_check")]
         S["pool_check"] = dict(ranks=len(pcs), ok=sum(bool(p["ok"]) for p in pcs),
@@ -1386,10 +1672,15 @@ def summarize(out: Path, rc: int, a) -> dict:
     elif rc == 125:
         S["flags"].append(f"deadline: the group was stopped {a.deadline_s:.0f} s after the spawn; sections not saved "
                           f"by then are missing (phase per rank in per_rank)")
+    S["forks"] = "distinct" if any(d.get("distinct_forks") for d in have) else "copies"  # --distinct-forks
+    drop = sorted({C for d in have for C in d.get("dropped_buckets") or ()})
+    if drop:
+        S["flags"].append(f"--big-after-s: buckets {drop} dropped (sessions not built past the next bucket in time)")
+    ran = set(getattr(a, "suites", SUITES))  # --suites: a suite not asked for is not missing
     mt = suites.get("mtp_self_test")
     if mt is not None and not mt.get("passed"):
         S["kills"].append(dict(line=1, why=f"MTP protocol self-test failed: {mt.get('problems')}"))
-    elif mt is None and suites:
+    elif mt is None and suites and "mtp" in ran:
         S["kills"].append(dict(line=1, why=f"MTP protocol self-test did not complete: {suites.get('mtp_error')}"))
     o = suites.get("oracle")
     if o:
@@ -1402,12 +1693,12 @@ def summarize(out: Path, rc: int, a) -> dict:
         if o.get("groups_differ_strong"):
             S["flags"].append(f"{o['groups_differ_strong']} of {o.get('groups_differ_positions')} cross-group top-1 "
                               f"differences have a decode margin >= {STRONG_M} in some group (not near-ties)")
-    elif suites:
+    elif suites and "oracle" in ran:
         S["kills"].append(dict(line=2, why=f"S4 did not complete: {suites.get('oracle_error')}"))
     dd = suites.get("dd")
     if dd is not None and not dd["equal"]:
         S["kills"].append(dict(line=3, why="D1 != D2", detail=dd["diffs"]))
-    elif dd is None and suites:
+    elif dd is None and suites and "dd" in ran:
         S["flags"].append(f"D1/D2 did not complete: {suites.get('dd_error')}")
     al = suites.get("al")  # plan 51's natural control (al_oracle: job 1's prompts, report only)
     if al:
@@ -1428,15 +1719,15 @@ def summarize(out: Path, rc: int, a) -> dict:
         ok = {r: v for r, v in per.items() if "error" not in v}
         e = dict(ranks_ok=len(ok), problems={r: v["error"] for r, v in per.items() if "error" in v})
         base, _, arm = key.partition(".")  # "<C>" / "op<C>": the host step at B8; "<C>.<arm>": job 2's arms
-        nb = B10 if arm in ("b10", "b10nki") else 8
+        nb = arm_batch(arm, getattr(a, "main_b", 0) or 8)
         if ok:
             r0 = ok[min(ok)]
             n = r0["n_per_step"]
             C = int(base[2:]) if base.startswith("op") else int(base)
             wall = r0["wall_ms"]
-            price = (PRICE_B10.get(C) if arm in ("b10", "b10nki") else PRICE_JOB2.get(C) if arm in CHAIN_ARMS
-                     else PRICE.get(C))
+            price = arm_price(arm, C) if not getattr(a, "main_b", 0) else None  # the prices are B8 steps
             e.update(bucket=C, arm=arm or ("op" if base.startswith("op") else "host"), batch=nb, price_ms=price,
+                     chain=arm_chain(arm),
                      wall_ms_rank0=wall,
                      wall_ms_med=_med([v["wall_ms"] for v in ok.values()]),
                      busy_ms_max=max(v["busy_ms"] for v in ok.values()),
@@ -1470,6 +1761,19 @@ def summarize(out: Path, rc: int, a) -> dict:
                 e["price_note"] = "job 2 price (G1 included)"
         S["timing"][key] = e
     S["front_ab"] = front_ab(S["timing"])
+    if getattr(a, "decode_b", ()) or getattr(a, "r1_control", False) or getattr(a, "moe_v2", False):
+        S["p65"] = p65_table(S["timing"])
+        S["flags"] += S["p65"]["flags"]
+    if getattr(a, "v2_control", False):
+        S["p86"] = p86_table(S["timing"])
+        S["p86"]["control"] = dict(
+            warmup_s=max((d.get("v2_warmup_s") or 0 for d in have), default=None),
+            warmup_failed=next((d["v2_warmup_failed"] for d in have if d.get("v2_warmup_failed")), None),
+            skipped=next((d["v2_control_skipped"] for d in have if d.get("v2_control_skipped")), None),
+            errors={d["rank"]: d["v2_control_error"]["error"] for d in have if d.get("v2_control_error")})
+        if S["p86"]["control"]["errors"]:
+            S["flags"].append(f"p86: the v2 control raised on ranks {sorted(S['p86']['control']['errors'])[:8]}")
+        S["flags"] += S["p86"]["flags"]
     host = {k: v.get("wall_ms_med") for k, v in S["timing"].items() if v.get("arm") == "host"}
     S["chain_vs_host"] = {k: dict(wall_ms_med=v.get("wall_ms_med"), host_wall_ms_med=host.get(k.split(".")[0]),
                                   ratio=(v["wall_ms_med"] / host[k.split(".")[0]]
@@ -1549,6 +1853,34 @@ def main() -> int:
     ap.add_argument("--drop-classic", action="store_true", help="with --g1: drop the classic GDN in / out layouts")
     ap.add_argument("--num-blocks", type=int, default=0,
                     help="KV pool local blocks (default: the served profile's; another value is flagged)")
+    ap.add_argument("--profile", default="PD_DECODE_8C",
+                    help="the decode engine profile: PD_DECODE_8C (B8), PD_DECODE_8C_B16 (buckets 8 / 16, v2 MoE) or "
+                         "PD_DECODE_8C_B16_V2G (plan 86: the v2g MoE)")
+    ap.add_argument("--distinct-forks", action="store_true",
+                    help="timing forks primed by distinct chunks (B16: 48 distinct verify rows per group, not 16 "
+                         "copies of 3; real-traffic MoE routing)")
+    ap.add_argument("--dd-b", type=int, default=0,
+                    help="D1/D2's full passes at this decode bucket (one of --decode-b, warmed at 16k; default B8)")
+    ap.add_argument("--big-after-s", type=float, default=0.0,
+                    help="drop the largest bucket when the session build passes the next one after this (0: never)")
+    ap.add_argument("--suites", default="all",
+                    help=f"the suites to run (comma list of {', '.join(SUITES)}; 'all' or 'none')")
+    ap.add_argument("--moe-v2", action="store_true", help="plan 65: moe_routed fused_decode_v2 for the whole run")
+    ap.add_argument("--main-b", type=int, default=0,
+                    help="plan 86: the main host step at this decode bucket only (16: B16, no B8 timing; the engine "
+                         "keeps the profile's buckets: S1 at every served row count)")
+    ap.add_argument("--warm-extra", default="",
+                    help="plan 86: served decode shapes B:C added to the fatal warm-up (comma list, e.g. 8:131072)")
+    ap.add_argument("--v2-control", action="store_true",
+                    help="plan 86 (V2G profile): last, the main step again on moe_routed fused_decode_v2: <C>.v2")
+    ap.add_argument("--v2-buckets", default="", help="contexts of the v2 control (default all --buckets but 16k)")
+    ap.add_argument("--v2-after-s", type=float, default=6600.0, help="skip the v2 control when the job is past this")
+    ap.add_argument("--decode-b", default="", help="plan 65: more decode buckets (e.g. 12,16): host step + chain arms")
+    ap.add_argument("--decode-b-buckets", default="", help="contexts --decode-b is warmed and timed at (default all)")
+    ap.add_argument("--r1-control", action="store_true",
+                    help="with --moe-v2: last, B8 on round 1's kernel on the same engine and forks (--r1-buckets)")
+    ap.add_argument("--r1-buckets", default="", help="contexts of the r1 control (default all --buckets)")
+    ap.add_argument("--r1-after-s", type=float, default=6600.0, help="skip the r1 control when the job is past this")
     ap.add_argument("--numerics-probe", action="store_true",
                     help="report only: decode_pd.numerics_probe after the MTP self-test (decode vs prefill logits)")
     a = ap.parse_args()
@@ -1558,6 +1890,27 @@ def main() -> int:
 
     a.buckets, a.chain_buckets, a.b10_buckets = ints(a.buckets), ints(a.chain_buckets), ints(a.b10_buckets)
     a.chain = tuple(x.strip() for x in a.chain.split(",") if x.strip())
+    a.decode_b = ints(a.decode_b)
+    a.decode_b_buckets = ints(a.decode_b_buckets) or (a.buckets if a.decode_b else ())
+    a.r1_buckets = ints(a.r1_buckets) or (a.buckets if a.r1_control else ())
+    a.v2_buckets = ints(a.v2_buckets) or (tuple(C for C in a.buckets if C != 16384) if a.v2_control else ())
+    a.warm_extra = tuple(tuple(int(v) for v in x.split(":")) for x in a.warm_extra.split(",") if x.strip())
+    a.suites = SUITES if a.suites == "all" else () if a.suites == "none" else tuple(
+        x.strip() for x in a.suites.split(",") if x.strip())
+    assert set(a.suites) <= set(SUITES), a.suites
+    assert a.profile in ("PD_DECODE_8C", "PD_DECODE_8C_B16", "PD_DECODE_8C_B16_V2G"), a.profile
+    assert not a.v2_control or a.profile == "PD_DECODE_8C_B16_V2G", "--v2-control needs the V2G profile"
+    assert not a.main_b or a.main_b in (8, 16) and not (a.decode_b or a.b10_buckets or a.dd_b or a.r1_control
+                                                        or a.chain), "--main-b runs the main step alone"
+    assert set(a.v2_buckets) <= set(a.buckets), a.v2_buckets
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+    P = PROFILES[a.profile]  # --warm-extra: served shapes of the engine (its decode and context buckets)
+    assert all(len(x) == 2 and x[0] in main_buckets(a, P.decode_buckets)[0] and x[1] in P.context_buckets
+               for x in a.warm_extra), a.warm_extra
+    assert not a.dd_b or (a.dd_b in a.decode_b and 16384 in a.decode_b_buckets), "--dd-b needs --decode-b, 16k"
+    assert all(b % TP == 0 and b not in (8, B10) for b in a.decode_b), a.decode_b  # unpadded rows (B x 3 / TP)
+    assert set(a.decode_b_buckets) <= set(a.buckets) and set(a.r1_buckets) <= set(a.buckets)
+    assert a.moe_v2 or not a.r1_control, "--r1-control needs --moe-v2"
     assert set(a.buckets) <= set(DEPTHS) and 16384 in a.buckets, a.buckets  # the MTP self-test runs at 16k
     assert set(a.chain) <= set(CHAIN_ARMS), a.chain
     assert a.g1 or not (a.single_slot or a.drop_classic), "--single-slot / --drop-classic need --g1"
@@ -1596,7 +1949,7 @@ def main() -> int:
                  chain={arm: dict(passed=r_.get("passed"), error=r_.get("error"),
                                   **{k: v.get("equal") for k, v in r_.items() if isinstance(v, dict) and "equal" in v})
                         for arm, r_ in ((S["suites"].get("chain") or {}).get("arms") or {}).items()},
-                 chain_vs_host=S.get("chain_vs_host"),
+                 chain_vs_host=S.get("chain_vs_host"), p65=S.get("p65"), p86=S.get("p86"),
                  passkey={g: v.get("found") for g, v in (S["suites"].get("passkey") or {}).items()},
                  timing={k: {kk: v.get(kk) for kk in ("wall_ms_rank0", "price_ms", "ratio_vs_price", "busy_ms_med",
                                                        "wall_minus_busy_ms_med", "sync_wait_ms_rank0", "tok_s_chip",
