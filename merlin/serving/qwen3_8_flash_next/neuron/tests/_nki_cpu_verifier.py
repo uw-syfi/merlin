@@ -783,6 +783,10 @@ def _build_mock_nki_modules():
         _write_val(dst, rval, rsdt)
         sh.barrier.wait()
 
+    def reciprocal(dst, data, engine=None):
+        d, _ = _read_val(data)
+        _write_val(dst, 1.0 / d.to(torch.float32))
+
     def core_barrier(data, cores=(0, 1)):
         sh = _ctx()["shared"]
         if sh.nprog > 1:
@@ -801,6 +805,7 @@ def _build_mock_nki_modules():
     nisa.tensor_scalar_reduce = tensor_scalar_reduce
     nisa.select_reduce = select_reduce
     nisa.activation = activation
+    nisa.reciprocal = reciprocal
     nisa.nc_matmul = nc_matmul
     nisa.nc_transpose = nc_transpose
     nisa.topk = topk
@@ -893,6 +898,40 @@ def run_nki_lnc2(fn, *torch_args, nprog: int = 2, return_stats: bool = False):
     if return_stats:
         return out, dict(sh.stats, loop_trips=list(sh.loop_trips[0]))
     return out
+
+
+def load_v27_nki_module():
+    """Import `qsa_prefill_v27_nki.py` bound against our faithful CPU NKI-ISA verifier."""
+    return load_nki_module("qsa_prefill_v27_nki.py")
+
+
+def make_v27_cpu_kernels(nprog: int = 2, stats_log: list | None = None) -> dict:
+    """Build a `kernels=` dict compatible with `qsa_prefill_v27` executing all V2.7 NKI kernels via NkiCpuVerifier."""
+    mod_v2 = load_v2_nki_module()
+    mod = load_v27_nki_module()
+    mapping = {
+        "scores_topk": mod.qsa_prefill_v27_scores_topk,
+        "count_emit": mod_v2.qsa_prefill_v2_count_emit,
+        "sel_to_gb": mod.qsa_pf_sel_to_gb_s2,
+        "masked_chunk": mod.qsa_pf_masked_chunk_s2,
+        "prep_plan": mod.qsa_prefill_v27_prep_plan,
+        "union_attn": mod.qsa_prefill_v27_union_attn,
+        "pack_olm": mod.qsa_pf_pack_olm_s2,
+        "merge_gate_a2a": mod.qsa_pf_merge_gate_a2a_s2,
+        "merge_gate_a2a_scaled": mod.qsa_pf_merge_gate_a2a_scaled_s2,
+        "merge_gate_ag1": mod.qsa_pf_merge_gate_ag1_s2,
+        "merge_gate_ag1_scaled": mod.qsa_pf_merge_gate_ag1_scaled_s2,
+    }
+
+    def _wrap(name, fn):
+        def call(*args):
+            out, st = run_nki_lnc2(fn, *args, nprog=nprog, return_stats=True)
+            if stats_log is not None:
+                stats_log.append((name, st))
+            return out
+        return call
+
+    return {k: _wrap(k, fn) for k, fn in mapping.items()}
 
 
 def make_v2_cpu_kernels(nprog: int = 2, stats_log: list | None = None) -> dict:
