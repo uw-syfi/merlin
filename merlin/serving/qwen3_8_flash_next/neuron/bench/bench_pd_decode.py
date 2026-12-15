@@ -124,7 +124,7 @@ DEPTHS = {16384: 15872, 65536: 65024, 131072: 130048, 262144: 261120}  # snapsho
 PRICE = {16384: 50.5, 65536: 54.4, 131072: 59.6, 262144: 64.4}  # plan 56 job 1 matched sim price (ms per step)
 PRICE_JOB2 = {65536: 48.5, 131072: 53.7}  # plan 56 job 2 (G1, one collective NEFF per step, no mid-step syncs)
 PRICE_B10 = {131072: 62.0}  # plan 56: job 1 knobs at B10 (131k)
-CHAIN_ARMS = ("block", "step")
+CHAIN_ARMS = ("block", "step", "block_mtp", "block8", "block12")
 SUITES = ("mtp", "numerics", "oracle", "al", "dd", "chain", "passkey")
 B10 = 10
 # plan 65 stage 2 (frozen in plan 65): the 131k chain step with the v2 MoE, ms: (central, low, high) per batch
