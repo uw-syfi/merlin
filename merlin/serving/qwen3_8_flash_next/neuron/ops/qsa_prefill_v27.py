@@ -272,12 +272,18 @@ def prefill_front_v27_select(q_idx, cache, positions, seq_end, block_table, kv_s
 
 def prefill_front_v27(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, *, ag, ag_tp, tp_rank,
                       window: int, kernels: dict | None = None, fused_idx_gemm: bool = True,
-                      sa_impl: str = "hybrid"):
-    """Full V2.7 Hybrid QSA Prefill Front -> `(q, gate, sel_gid [1, T, 512] int32, valid)`."""
+                      sa_impl: str = "hybrid", cache_only: bool = False):
+    """Full V2.7 Hybrid QSA Prefill Front -> `(q, gate, sel_gid [1, T, 512] int32, valid)`.
+    When `cache_only=True` (plan 81 `MTP_FRONT_KEY` non-final MTP steps where only the KV / raw / comp cache writes
+    outlive the step), skips selection (`K_SA`, `ag_kv`, `K_B2_EMIT`, `ag_tp`) completely — bitwise identical cache
+    writes, avoids dead-collective compiler ICE (`neuronx-cc exit 70`), and saves ~2.5-3.5 ms per non-final step."""
     q, gate, q_idx = prefill_front_v27_proj(
         x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard,
         window=window, fused_idx_gemm=fused_idx_gemm,
     )
+    if cache_only:
+        sel_gid, valid = S._dummy_selection(1, positions.shape[0], positions.device)
+        return q, gate, sel_gid, valid
     sel_gid, valid = prefill_front_v27_select(
         q_idx, cache, positions, seq_end, block_table, kv_shard, tp_rank,
         ag=ag, ag_tp=ag_tp, window=window, kernels=kernels, sa_impl=sa_impl,

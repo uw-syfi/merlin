@@ -341,9 +341,11 @@ def _gemma_norm(x, w, eps):
 
 
 class _Builder:
-    def __init__(self, ecfg, cfg, phase: str, L: int = 1, split_back: bool = False, block_stride: int = 4):
+    def __init__(self, ecfg, cfg, phase: str, L: int = 1, split_back: bool = False, block_stride: int = 4,
+                 front_only: bool = False):
         self.ecfg, self.cfg, self.phase, self.L = ecfg, cfg, phase, L
         self.block_stride = int(block_stride)
+        self.front_only = bool(front_only)
         self.lay = layout_of(ecfg)
         self.imp = ecfg.impls
         self.st: list[Stage] = []
@@ -1253,19 +1255,19 @@ class _Builder:
             sel, sc = imp["qsa_select"], imp["qsa_scores"]
             if self.win:  # varlen windows: one front / back per window, chunk (plan 70), V2, or V2.7 hybrid
                 if self.v27_front:
-                    def front(env, L=L):
+                    def front(env, L=L, cache_only=self.front_only):
                         out = qsa_v27.prefill_front_v27(
                             env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
                             env["seq_end"], env["block_table"], env["kv_shard"], ag=_ag_kv, ag_tp=_ag_tp,
-                            tp_rank=env["tp_rank"], window=self.win)
+                            tp_rank=env["tp_rank"], window=self.win, cache_only=cache_only)
                         for n, t in zip(fw, out):
                             env[n] = t
                 elif self.v2_front:
-                    def front(env, L=L):
+                    def front(env, L=L, cache_only=self.front_only):
                         out = qsa_v2.prefill_front_v2(
                             env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
                             env["seq_end"], env["block_table"], env["kv_shard"], ag=_ag_kv, ag_tp=_ag_tp,
-                            tp_rank=env["tp_rank"], window=self.win)
+                            tp_rank=env["tp_rank"], window=self.win, cache_only=cache_only)
                         for n, t in zip(fw, out):
                             env[n] = t
                 elif self.chunk_front:  # plan 70: the step's windows as one chunk front
@@ -1778,7 +1780,7 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str, select_rows: bool = True, s
     assert not (front_only and (split_back or phase != "mtp_prefill")), (phase, split_back)
     assert not (compact_L and (front_only or split_back or phase != "mtp_decode")), (phase, compact_L, front_only,
                                                                                     split_back)
-    b = _Builder(ecfg, cfg, phase, split_back=split_back)
+    b = _Builder(ecfg, cfg, phase, split_back=split_back, front_only=front_only)
     assert not front_only or b.win, "front_only: the P/D prefill's MTP window step (EngineConfig.pd_mtp)"
     HC, eps = cfg.hc_count, cfg.rms_norm_eps
     mw = weights["mtp"]
