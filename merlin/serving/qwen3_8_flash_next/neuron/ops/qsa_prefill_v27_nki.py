@@ -1014,7 +1014,13 @@ def qsa_prefill_v27_scores_topk(q_idx, comp_pool, lbt_col, aux, rowoff, win_off,
     fb_c1 = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
     fb_neg = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
     fb_hb = nl.ndarray((RB, 1), dtype=i32, buffer=nl.sbuf)
+    fb_L = nl.ndarray((RB, 1), dtype=i32, buffer=nl.sbuf)
     fb_thr = nl.ndarray((RB, 1), dtype=i32, buffer=nl.sbuf)
+    fb_sh_i = nl.ndarray((RB, 1), dtype=i32, buffer=nl.sbuf)
+    fb_sh_f = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
+    fb_bit_f = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
+    fb_dig_f = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
+    fb_dig_i = nl.ndarray((RB, 1), dtype=i32, buffer=nl.sbuf)
     fb_cnt = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
     fb_msk = nl.ndarray((RB, 1), dtype=i32, buffer=nl.sbuf)
     fb_cgt = nl.ndarray((RB, 1), dtype=f32, buffer=nl.sbuf)
@@ -1344,35 +1350,38 @@ def qsa_prefill_v27_scores_topk(q_idx, comp_pool, lbt_col, aux, rowoff, win_off,
                     nisa.tensor_scalar(dst=x_row, data=x_row, op0=nl.add, operand0=1, engine=vec)
 
                 nl.fori_loop(0, nch_reg, cnt_sign)
-                nisa.tensor_scalar(dst=fb_neg, data=fb_csg, op0=nl.less, operand0=float(TOPK), engine=vec)
-                nisa.tensor_scalar(dst=fb_thr, data=fb_neg, op0=nl.multiply, operand0=-1.0, engine=vec)
-                nisa.tensor_scalar(dst=fb_thr, data=fb_thr, op0=nl.bitwise_xor, operand0=1 << 30, engine=vec)
+                # Compact 31-bit streaming bisection via ONE nl.fori_loop (10x smaller BIR at 262k, zero SBUF allocs!)
+                nisa.tensor_scalar(dst=fb_L, data=fb_csg, op0=nl.greater_equal, operand0=float(TOPK),
+                                   op1=nl.subtract, operand1=1.0, engine=vec)
+                nisa.memset(dst=fb_sh_i, value=1 << 30, engine=vec)
+                nisa.memset(dst=fb_sh_f, value=float(1 << 30), engine=vec)
 
-                # 2. Clean unrolled 31-bit streaming bisection (ZERO SBUF allocs inside any fori_loop!)
-                for bit in range(30, -1, -1):
+                def cnt_bit_u(_):
+                    nisa.dma_copy(dst=xs_sb, src=x_h.ap(pattern=[[CHUNK_G, RB], [1, CHUNK_G]],
+                                                        offset=b_cur * RB * CHUNK_G, scalar_offset=x_row,
+                                                        indirect_dim=0),
+                                  dge_mode=hw, engine=q[0], oob_mode=nisa.oob_mode.error)
+                    nisa.tensor_scalar_reduce(dst=fb_junk, data=xs_sb, op0=nl.greater_equal,
+                                              operand0=fb_thr.view(f32), reduce_op=nl.add, reduce_res=fb_c1)
+                    nisa.tensor_tensor(dst=fb_cnt, data1=fb_cnt, data2=fb_c1, op=nl.add, engine=vec)
+                    nisa.tensor_scalar(dst=x_row, data=x_row, op0=nl.add, operand0=1, engine=vec)
+
+                def bit_step(_):
+                    nisa.tensor_tensor(dst=fb_thr, data1=fb_L, data2=fb_sh_i, op=nl.bitwise_xor, engine=vec)
                     nisa.memset(dst=fb_cnt, value=0.0, engine=vec)
                     nisa.memset(dst=x_row, value=wl_cur * MAX_CH, engine=vec)
-
-                    def cnt_bit_u(_):
-                        nisa.dma_copy(dst=xs_sb, src=x_h.ap(pattern=[[CHUNK_G, RB], [1, CHUNK_G]],
-                                                            offset=b_cur * RB * CHUNK_G, scalar_offset=x_row,
-                                                            indirect_dim=0),
-                                      dge_mode=hw, engine=q[0], oob_mode=nisa.oob_mode.error)
-                        nisa.tensor_scalar_reduce(dst=fb_junk, data=xs_sb, op0=nl.greater_equal,
-                                                  operand0=fb_thr.view(f32), reduce_op=nl.add, reduce_res=fb_c1)
-                        nisa.tensor_tensor(dst=fb_cnt, data1=fb_cnt, data2=fb_c1, op=nl.add, engine=vec)
-                        nisa.tensor_scalar(dst=x_row, data=x_row, op0=nl.add, operand0=1, engine=vec)
-
                     nl.fori_loop(0, nch_reg, cnt_bit_u)
-                    nisa.tensor_scalar(dst=fb_msk, data=fb_cnt, op0=nl.less, operand0=float(TOPK),
-                                       op1=nl.multiply, operand1=float(1 << bit), engine=vec)
-                    if bit > 0:
-                        nisa.scalar_tensor_tensor(dst=fb_thr, data=fb_msk, op0=nl.bitwise_xor,
-                                                  operand0=1 << (bit - 1), op1=nl.bitwise_xor, operand1=fb_thr)
-                    else:
-                        nisa.tensor_tensor(dst=fb_thr, data1=fb_msk, data2=fb_thr, op=nl.bitwise_xor, engine=vec)
+                    nisa.tensor_scalar(dst=fb_dig_f, data=fb_cnt, op0=nl.greater_equal, operand0=float(TOPK), engine=vec)
+                    nisa.tensor_tensor(dst=fb_dig_f, data1=fb_dig_f, data2=fb_sh_f, op=nl.multiply, engine=vec)
+                    nisa.tensor_copy(dst=fb_dig_i, src=fb_dig_f, engine=vec)
+                    nisa.tensor_tensor(dst=fb_L, data1=fb_L, data2=fb_dig_i, op=nl.bitwise_xor, engine=vec)
+                    nisa.tensor_scalar(dst=fb_sh_i, data=fb_sh_i, op0=nl.right_shift, operand0=1, engine=vec)
+                    nisa.tensor_scalar(dst=fb_sh_f, data=fb_sh_f, op0=nl.multiply, operand0=0.5, engine=vec)
 
-                # 3. Exact tie-cut need = 512 - #(x > t), lstar across active chunks
+                nl.fori_loop(0, 31, bit_step)
+                nisa.tensor_copy(dst=fb_thr, src=fb_L, engine=vec)
+
+                # 3. Exact tie-cut need = 512 - #(x > t), lstar across active chunks via ONE nl.fori_loop!
                 nisa.memset(dst=fb_cgt, value=0.0, engine=vec)
                 nisa.memset(dst=x_row, value=wl_cur * MAX_CH, engine=vec)
 
@@ -1390,33 +1399,36 @@ def qsa_prefill_v27_scores_topk(q_idx, comp_pool, lbt_col, aux, rowoff, win_off,
                 nisa.tensor_scalar(dst=fb_need, data=fb_cgt, op0=nl.subtract, operand0=float(TOPK), reverse0=True,
                                    engine=vec)
                 nisa.memset(dst=fb_lstar, value=0.0, engine=vec)
+                nisa.memset(dst=fb_bit_f, value=float(1 << (LID_BITS - 1)), engine=vec)
 
-                for bit in range(LID_BITS - 1, -1, -1):
-                    nisa.tensor_scalar(dst=fb_cand, data=fb_lstar, op0=nl.add, operand0=float(1 << bit), engine=vec)
+                def cnt_tie(_):
+                    nisa.dma_copy(dst=xs_sb, src=x_h.ap(pattern=[[CHUNK_G, RB], [1, CHUNK_G]],
+                                                        offset=b_cur * RB * CHUNK_G, scalar_offset=x_row,
+                                                        indirect_dim=0),
+                                  dge_mode=hw, engine=q[0], oob_mode=nisa.oob_mode.error)
+                    nisa.tensor_scalar(dst=fb_eq, data=xs_sb, op0=nl.equal, operand0=fb_thr.view(f32), engine=vec)
+                    nisa.tensor_scalar(dst=fb_lg_c, data=fb_lg_base, op0=nl.add, operand0=base_f, engine=vec)
+                    nisa.scalar_tensor_tensor(dst=fb_tlid, data=fb_lg_c, op0=nl.subtract, operand0=GID_BIG,
+                                              op1=nl.multiply, operand1=fb_eq)
+                    nisa.tensor_scalar(dst=fb_tlid, data=fb_tlid, op0=nl.add, operand0=GID_BIG, engine=vec)
+                    nisa.tensor_scalar_reduce(dst=fb_junk, data=fb_tlid, op0=nl.less, operand0=fb_cand,
+                                              reduce_op=nl.add, reduce_res=fb_c1)
+                    nisa.tensor_tensor(dst=fb_cnt, data1=fb_cnt, data2=fb_c1, op=nl.add, engine=vec)
+                    nisa.tensor_scalar(dst=x_row, data=x_row, op0=nl.add, operand0=1, engine=vec)
+                    nisa.tensor_scalar(dst=base_f, data=base_f, op0=nl.add, operand0=float(CHUNK_G), engine=vec)
+
+                def tie_step(_):
+                    nisa.tensor_tensor(dst=fb_cand, data1=fb_lstar, data2=fb_bit_f, op=nl.add, engine=vec)
                     nisa.memset(dst=fb_cnt, value=0.0, engine=vec)
                     nisa.memset(dst=x_row, value=wl_cur * MAX_CH, engine=vec)
                     nisa.memset(dst=base_f, value=0.0, engine=vec)
-
-                    def cnt_tie(_):
-                        nisa.dma_copy(dst=xs_sb, src=x_h.ap(pattern=[[CHUNK_G, RB], [1, CHUNK_G]],
-                                                            offset=b_cur * RB * CHUNK_G, scalar_offset=x_row,
-                                                            indirect_dim=0),
-                                      dge_mode=hw, engine=q[0], oob_mode=nisa.oob_mode.error)
-                        nisa.tensor_scalar(dst=fb_eq, data=xs_sb, op0=nl.equal, operand0=fb_thr.view(f32), engine=vec)
-                        nisa.tensor_scalar(dst=fb_lg_c, data=fb_lg_base, op0=nl.add, operand0=base_f, engine=vec)
-                        nisa.scalar_tensor_tensor(dst=fb_tlid, data=fb_lg_c, op0=nl.subtract, operand0=GID_BIG,
-                                                  op1=nl.multiply, operand1=fb_eq)
-                        nisa.tensor_scalar(dst=fb_tlid, data=fb_tlid, op0=nl.add, operand0=GID_BIG, engine=vec)
-                        nisa.tensor_scalar_reduce(dst=fb_junk, data=fb_tlid, op0=nl.less, operand0=fb_cand,
-                                                  reduce_op=nl.add, reduce_res=fb_c1)
-                        nisa.tensor_tensor(dst=fb_cnt, data1=fb_cnt, data2=fb_c1, op=nl.add, engine=vec)
-                        nisa.tensor_scalar(dst=x_row, data=x_row, op0=nl.add, operand0=1, engine=vec)
-                        nisa.tensor_scalar(dst=base_f, data=base_f, op0=nl.add, operand0=float(CHUNK_G), engine=vec)
-
                     nl.fori_loop(0, nch_reg, cnt_tie)
-                    nisa.tensor_scalar(dst=fb_inc, data=fb_cnt, op0=nl.less, operand0=fb_need,
-                                       op1=nl.multiply, operand1=float(1 << bit), engine=vec)
+                    nisa.tensor_scalar(dst=fb_inc, data=fb_cnt, op0=nl.less, operand0=fb_need, engine=vec)
+                    nisa.tensor_tensor(dst=fb_inc, data1=fb_inc, data2=fb_bit_f, op=nl.multiply, engine=vec)
                     nisa.tensor_tensor(dst=fb_lstar, data1=fb_lstar, data2=fb_inc, op=nl.add, engine=vec)
+                    nisa.tensor_scalar(dst=fb_bit_f, data=fb_bit_f, op0=nl.multiply, operand0=0.5, engine=vec)
+
+                nl.fori_loop(0, LID_BITS, tie_step)
 
                 # 4. Materialize exact 0/1 mask over active chunks -> compact top-512 positions via dynamic p2_ch!
                 nisa.memset(dst=c_cnt, value=0, engine=vec)
@@ -1998,29 +2010,41 @@ def qsa_pf_masked_chunk_s2(q12, k_pool, v_pool, lbt, gb, prel, ntile_w):
 
 # ============================================================================================= KERNEL 4: Fused TR=32 Prep+Plan
 def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halves_t):
-    """K_PREP_PLAN_V27: Fused `TR = 32` single-pass Prep + Plan (ELIMINATES `K_PLAN` & `rec` HBM round-trip!).
-    1. Accumulates 16 rows directly into ONE FP32 PSUM tile via exact `2^r`-weighted TensorE one-hot matmuls
-       (`w_lo`: rows 0..15, `w_hi`: rows 16..31, plus 16-row open-group matmul) -> ZERO Sort-1, ZERO 10-matmul dedup!
-    2. Dynamic `n_halves_t in {1, 2}`: `262k:82k` runs ONLY half 0 (16,384 groups), skipping half 1 completely!
-    3. Single silicon-proven `nisa.topk(n=HALF_G, k=K_CAP_HALF)` per 8-tile group + exact 0/1 overflow fallback
-       (`4096`-group sub-quarters via `n=8192, k=4096`, mathematically impossible to drop any group!).
-    4. Emits `G_trip [NT, MAX_TRIPS, 256]` int32 (clamped physical group rows in batched `(128, 2)` SWDGE slot order),
-       `V_trip [NT, MAX_TRIPS, 32, 1024]` uint8 (exact `0/1` token mask in `kT` `[s, tok, p]` order with open-group
-       causal tail & pad-row masking), `n_trips_raw [NT, 1]` int32, and `n_trips_pair [NT // 2, 1]` int32!"""
+    """K_PREP_PLAN_V27 (rev 2 — compact hardware `nl.fori_loop` BIR, ~4s compile at T=2048/262k!):
+    Fused `TR = 32` single-pass Prep + Plan (ELIMINATES `K_PLAN` & `rec` HBM round-trip!):
+    1. Accumulates 16 rows via compact `nl.fori_loop(0, 16, row_body)` (ZERO PSUM live across loop, 16x smaller BIR!)
+       with exact `2^r`-weighted TensorE one-hot matmuls (`w_lo` rows 0..15, `w_hi` rows 16..31, + 16-row open-group
+       matmul with global `sg_r != og_gid_row` guard!).
+    2. Outer group-pair (`n_pairs_g`), tile-in-group (`nq`), and overflow sub-quarter (`NSQ`) loops are ALL hardware
+       `nl.fori_loop`s (512x smaller BIR than Python unrolling -> compiles in ~4-6s even at T=2048, NL=32768!).
+    3. Dynamic `n_halves_t in {1, 2}`: `262k:82k` runs ONLY half 0 (16,384 groups), skipping half 1 completely!
+    4. Emits `G_trip [NT, MAX_TRIPS, 256]` int32, `V_trip [NT, MAX_TRIPS, 32, 1024]` uint8 in exact `kT` `[s, tok, p]`
+       order, `n_trips_raw [NT, 1]`, and `n_trips_pair [NT // 2, 1]`."""
     T, K = sel_gid.shape
     NW, LB = lbt.shape
     NL = LB * GPB
     nprog, pid = _prog()
     Tw, NTw, NT, H_MAX, HALF_G, HI_BM, LO_BM, K_CAP_HALF, MAX_TRIPS = prep_plan_v27_geometry(T, NW, NL)
+    nq = min(GPG32, NTw)
+    GPG_W = NTw // nq
+    n_groups = NW * GPG_W
     kernel_assert(K == TOPK and tuple(positions.shape) == (T, 1) and tuple(seq_end.shape) == (NW, 1)
-                  and tuple(shard_t.shape) == (1, 1) and tuple(n_halves_t.shape) == (1, 1) and nprog in (1, 2),
-                  f"K_PREP_PLAN_V27: bad shapes sel={tuple(sel_gid.shape)} lbt={tuple(lbt.shape)}")
+                  and tuple(shard_t.shape) == (1, 1) and tuple(n_halves_t.shape) == (1, 1) and nprog in (1, 2)
+                  and NTw % nq == 0 and (GPG_W & (GPG_W - 1)) == 0 and (nprog == 1 or n_groups % 2 == 0),
+                  f"K_PREP_PLAN_V27: bad shapes sel={tuple(sel_gid.shape)} lbt={tuple(lbt.shape)} NTw={NTw}")
 
+    n_pairs_g = n_groups // nprog
+    LOG_GPG_W = GPG_W.bit_length() - 1
     LOG_LO = LO_BM.bit_length() - 1
     HALF_W_A = HALF_G // PPR
     NCK_H = K_CAP_HALF // PPR
     CW = min(LB, LOOKUP_CW)
     N_WCH = HALF_G // GATHER_W
+    FB_QW = 4096
+    FB_NW_A = 8192 // PPR     # 512
+    FB_QW_A = FB_QW // PPR    # 256
+    NSQ = max(1, HALF_G // FB_QW)
+    MAX_TR_H = NCK_H // 16
     assert LB % CW == 0 and HALF_G % GATHER_W == 0
 
     f32, bf16, i32, u32, u8 = nl.float32, nl.bfloat16, nl.int32, nl.uint32, nl.uint8
@@ -2038,33 +2062,35 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     V_flat = V_trip.reshape((NT * MAX_TRIPS, TR32 * KT32))
     sg_3d = sel_gid.reshape((T, PMAX, 4))
 
-    # Build 8-tile groups per window (so no group straddles two windows!)
-    groups = [
-        (v * NTw + jj, min(GPG32, NTw - jj), v)
-        for v in range(NW)
-        for jj in range(0, NTw, GPG32)
-    ]
-
-    # Hoisted private HBM scratches (per program, serialized cleanly on q[0])
-    MAX_TR_H = NCK_H // 16
+    # Hoisted private HBM scratches (serialized strictly on q[0], 100% indirect_dim=0!)
     any_h = nl.ndarray((GPG32, HI_BM, LO_BM), dtype=bf16, buffer=nl.private_hbm)
-    any_h_2d = any_h.reshape((GPG32, HALF_G))
     any_h_a = any_h.reshape((PMAX, HALF_W_A))
+    any_h_sq = any_h.reshape((GPG32 * NSQ, PPR, FB_QW_A)) if HALF_G > FB_QW else None
     wlo_h = nl.ndarray((GPG32, HI_BM, LO_BM), dtype=i32, buffer=nl.private_hbm)
     wlo_h_2d = wlo_h.reshape((GPG32, HALF_G))
+    wlo_h_ch = wlo_h.reshape((GPG32 * N_WCH, GATHER_W))
     whi_h = nl.ndarray((GPG32, HI_BM, LO_BM), dtype=i32, buffer=nl.private_hbm)
     whi_h_2d = whi_h.reshape((GPG32, HALF_G))
-    # Per-trip staged [MAX_TR_H, 128, 16] private HBM -> 1 single 128-part contiguous write per trip & indirect_dim=0 read!
+    whi_h_ch = whi_h.reshape((GPG32 * N_WCH, GATHER_W))
+
     row_tr_h = nl.ndarray((MAX_TR_H, PMAX, 16), dtype=i32, buffer=nl.private_hbm)
     lg_tr_h = nl.ndarray((MAX_TR_H, PMAX, 16), dtype=i32, buffer=nl.private_hbm)
     wlo_tr_h = nl.ndarray((MAX_TR_H, PMAX, 16), dtype=i32, buffer=nl.private_hbm)
     whi_tr_h = nl.ndarray((MAX_TR_H, PMAX, 16), dtype=i32, buffer=nl.private_hbm)
-    # Tiny 1 KB staging buffers for (16, 16) -> stride-0 (32, 128) broadcast
+    row_tr_q = row_tr_h.reshape((MAX_TR_H * GPG32, PPR, 16))
+    lg_tr_q = lg_tr_h.reshape((MAX_TR_H * GPG32, PPR, 16))
+    wlo_tr_q = wlo_tr_h.reshape((MAX_TR_H * GPG32, PPR, 16))
+    whi_tr_q = whi_tr_h.reshape((MAX_TR_H * GPG32, PPR, 16))
+
+    ntr_i_h = nl.ndarray((GPG32, 1), dtype=i32, buffer=nl.private_hbm)
+    ntr_i_h_row = ntr_i_h.reshape((1, GPG32))
+    tr_base_h = nl.ndarray((NT, 1), dtype=i32, buffer=nl.private_hbm)
     wlo_1d = nl.ndarray((1, SPT32), dtype=i32, buffer=nl.private_hbm)
     whi_1d = nl.ndarray((1, SPT32), dtype=i32, buffer=nl.private_hbm)
     lg_1d = nl.ndarray((1, SPT32), dtype=i32, buffer=nl.private_hbm)
+    bcast_h = nl.ndarray((1, 1), dtype=i32, buffer=nl.private_hbm)
 
-    # Precomputed constants (hoisted outside ALL loops!)
+    # Precomputed constants (100% hoisted outside ALL loops!)
     ar_hi = nl.ndarray((PMAX, HI_BM), dtype=f32, buffer=nl.sbuf)
     nisa.iota(dst=ar_hi, pattern=[[1, HI_BM]], offset=0, channel_multiplier=0)
     ar_lo = nl.ndarray((PMAX, LO_BM), dtype=f32, buffer=nl.sbuf)
@@ -2074,7 +2100,6 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     ar_lo_16 = nl.ndarray((16, LO_BM), dtype=f32, buffer=nl.sbuf)
     nisa.iota(dst=ar_lo_16, pattern=[[1, LO_BM]], offset=0, channel_multiplier=0)
 
-    # pow2_16 [16, 1] fp32 = 2^0 .. 2^15 for 16-row open-group matmul
     p16_i = nl.ndarray((16, 1), dtype=i32, buffer=nl.sbuf)
     nisa.iota(dst=p16_i, pattern=[[0, 1]], offset=0, channel_multiplier=1)
     one_16 = nl.ndarray((16, 1), dtype=i32, buffer=nl.sbuf)
@@ -2084,9 +2109,13 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     pow2_16_f = nl.ndarray((16, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=pow2_16_f, src=pow2_16_i, engine=vec)
 
-    # bit_16 [16, 1] int32 = 1 << (0..15) for V_trip bit unpacking (100% positive < 65536!)
-    bit_16 = nl.ndarray((16, 1), dtype=i32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=bit_16, src=pow2_16_i, engine=vec)
+    p32_i = nl.ndarray((TR32, 1), dtype=i32, buffer=nl.sbuf)
+    nisa.iota(dst=p32_i, pattern=[[0, 1]], offset=0, channel_multiplier=1)
+    nisa.tensor_scalar(dst=p32_i, data=p32_i, op0=nl.bitwise_and, operand0=15, engine=vec)
+    one_32 = nl.ndarray((TR32, 1), dtype=i32, buffer=nl.sbuf)
+    nisa.memset(dst=one_32, value=1, engine=vec)
+    bit_32 = nl.ndarray((TR32, 1), dtype=i32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=bit_32, data1=one_32, data2=p32_i, op=nl.left_shift, engine=vec)
 
     sh_128 = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
     nisa.dma_copy(dst=sh_128, src=shard_t.ap(pattern=[[0, PMAX], [1, 1]], offset=0),
@@ -2101,8 +2130,12 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     nisa.tensor_scalar(dst=nh_sb, data=nh_sb, op0=nl.maximum, operand0=1, op1=nl.minimum, operand1=H_MAX, engine=vec)
     nh_reg = nisa.register_alloc()
     nisa.register_load(dst=nh_reg, src=nh_sb)
+    # Hoist ALL scalar loop-bound registers strictly outside ALL nl.fori_loop bodies!
+    sync_tr_reg = nisa.register_alloc()
+    ov_reg = nisa.register_alloc() if HALF_G > FB_QW else None
+    fast_reg = nisa.register_alloc() if HALF_G > FB_QW else None
 
-    # Hoisted SBUF pool (~85 KB/part total, ZERO allocs inside loops -> NCC_IGCA040 safe!)
+    # Hoisted SBUF pool (~90 KB/part total, ZERO allocs inside ANY fori_loop!)
     lbt_c = [nl.ndarray((PMAX, CW), dtype=i32, buffer=nl.sbuf) for _ in range(LB // CW)]
     for tb in lbt_c:
         nisa.memset(dst=tb, value=0, engine=vec)
@@ -2113,6 +2146,7 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     se_f = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
     pos_f = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
     real_r = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+    pw_cur = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
 
     w_f0 = nl.ndarray((PMAX, 4), dtype=f32, buffer=nl.sbuf)
     w_f1 = nl.ndarray((PMAX, 4), dtype=f32, buffer=nl.sbuf)
@@ -2128,7 +2162,6 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     oh_hi = nl.ndarray((PMAX, HI_BM), dtype=bf16, buffer=nl.sbuf)
     oh_lo = nl.ndarray((PMAX, LO_BM), dtype=bf16, buffer=nl.sbuf)
 
-    # 16-row open-group batch buffers
     og_pos = nl.ndarray((16, 1), dtype=i32, buffer=nl.sbuf)
     og_pf = nl.ndarray((16, 1), dtype=f32, buffer=nl.sbuf)
     og_real = nl.ndarray((16, 1), dtype=f32, buffer=nl.sbuf)
@@ -2144,9 +2177,10 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     og_w = nl.ndarray((16, 1), dtype=f32, buffer=nl.sbuf)
     oh_hi_og = nl.ndarray((16, HI_BM), dtype=bf16, buffer=nl.sbuf)
     oh_lo_og = nl.ndarray((16, LO_BM), dtype=bf16, buffer=nl.sbuf)
-    og_gid_row = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)  # per-row global og_gid guard (never double-count!)
+    og_gid_row = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
     og_r_i0 = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
 
+    w_acc = nl.ndarray((HI_BM, LO_BM), dtype=f32, buffer=nl.sbuf)
     wlo_f = nl.ndarray((HI_BM, LO_BM), dtype=f32, buffer=nl.sbuf)
     whi_f = nl.ndarray((HI_BM, LO_BM), dtype=f32, buffer=nl.sbuf)
     wlo_i = nl.ndarray((HI_BM, LO_BM), dtype=i32, buffer=nl.sbuf)
@@ -2158,7 +2192,6 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     u_sc = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
     ov_sc = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
 
-    # Step 2 (topk + gather) hoisted SBUF
     ka_sb = nl.ndarray((PMAX, HALF_W_A), dtype=bf16, buffer=nl.sbuf)
     tv_sb = nl.ndarray((PMAX, K_CAP_HALF), dtype=bf16, buffer=nl.sbuf)
     ti_sb = nl.ndarray((PMAX, K_CAP_HALF), dtype=u32, buffer=nl.sbuf)
@@ -2177,16 +2210,10 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     row_u = nl.ndarray((PMAX, NCK_H), dtype=i32, buffer=nl.sbuf)
     w_tab = nl.ndarray((PMAX, GATHER_W), dtype=i32, buffer=nl.sbuf)
 
-    # Overflow fallback topk (4096-group sub-quarters via n=8192, k=4096 -> 100% silicon-proven!)
-    FB_QW = 4096
-    FB_NW_A = 8192 // PPR     # 512
-    FB_QW_A = FB_QW // PPR    # 256
-    FB_NCK = FB_QW // PPR     # 256
     fb_ka = nl.ndarray((PMAX, FB_NW_A), dtype=bf16, buffer=nl.sbuf)
     fb_tv = nl.ndarray((PMAX, FB_QW), dtype=bf16, buffer=nl.sbuf)
     fb_ti = nl.ndarray((PMAX, FB_QW), dtype=u32, buffer=nl.sbuf)
 
-    # Step 3 (V_trip + G_trip emission) hoisted SBUF
     cnt_p = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
     cnt_f = nl.ndarray((1, PMAX), dtype=f32, buffer=nl.sbuf)
     uq_f = nl.ndarray((1, GPG32), dtype=f32, buffer=nl.sbuf)
@@ -2207,21 +2234,59 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     vis_tok = nl.ndarray((TR32, PMAX), dtype=f32, buffer=nl.sbuf)
     v_u8 = nl.ndarray((TR32, KT32), dtype=u8, buffer=nl.sbuf)
 
+    # Dynamic loop counters & sync scalars (100% hoisted outside ALL loops!)
+    gp_cnt = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    g_idx_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    gwin_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    t0_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    qt_cnt = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    t_cur = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    r_base_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    row_abs_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
     g_base_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
     g_base_128 = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
-    g_base_f = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
     hf_cnt = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
-    tr_base = [nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf) for _ in range(NT)]
-    tr_cur = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    sq_cnt = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    sq_row = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    sub_off_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    sub_off_128 = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+    ch_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    ch_128_i = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
+    ch_128_f = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
+    w_row_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    g0_row = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    tr_base_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    tr_base_new = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
     tr_out = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    t_out_base_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    t_out_base_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    t_base_plus_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    t_sink_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    real_out_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
     n_tr_sb = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
-    u_tile_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
     tr_in = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    tr_slot = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    max_ntr_g = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    ntr_arr = nl.ndarray((1, GPG32), dtype=f32, buffer=nl.sbuf)
+    ntr_i_arr = nl.ndarray((1, GPG32), dtype=i32, buffer=nl.sbuf)
+    ntr_sync_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    ntr_sync_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    ntr_other = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    tr_cur_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    tr_lim_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    tr_ok_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    tr_safe = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
+    tr_base_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    u_ov_g = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    u_ov_o = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+    u_ov_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
     zero_g = nl.ndarray((1, SPT32), dtype=i32, buffer=nl.sbuf)
-    nisa.memset(dst=zero_g, value=0, engine=vec)
+    zero_nt = nl.ndarray((NT, 1), dtype=i32, buffer=nl.sbuf)
+    ntr_q_sb = nl.ndarray((nq, 1), dtype=i32, buffer=nl.sbuf)
 
-    for tb in tr_base:
-        nisa.memset(dst=tb, value=0, engine=vec)
+    nisa.memset(dst=zero_g, value=0, engine=vec)
+    nisa.memset(dst=zero_nt, value=0, engine=vec)
+    nisa.dma_copy(dst=tr_base_h, src=zero_nt, dge_mode=hw, engine=q[0], oob_mode=oob_err)
     nisa.memset(dst=any_bf, value=0.0, engine=vec)
     nisa.memset(dst=wlo_i, value=0, engine=vec)
     nisa.memset(dst=whi_i, value=0, engine=vec)
@@ -2229,28 +2294,25 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
     nisa.memset(dst=fb_ka, value=0.0, engine=vec)
     nisa.memset(dst=v_u8, value=0, engine=vec)
     nisa.memset(dst=ka_sb, value=0.0, engine=vec)
-    # Zero private HBM any_h / wlo_h / whi_h once (handles partial last group nq < 8 cleanly!)
     for q_z in range(GPG32):
         nisa.dma_copy(dst=any_h[q_z, :, :], src=any_bf, dge_mode=hw, engine=q[0], oob_mode=oob_err)
         nisa.dma_copy(dst=wlo_h[q_z, :, :], src=wlo_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
         nisa.dma_copy(dst=whi_h[q_z, :, :], src=whi_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
 
-    def load_lbt_win(v):
-        for c in range(LB // CW):
-            nisa.dma_copy(dst=lbt_c[c], src=lbt.ap(pattern=[[0, PMAX], [1, CW]], offset=v * LB + c * CW),
-                          dge_mode=hw, engine=q[0], oob_mode=oob_err)
-
-    def build_half_bitmap(t, gwin, g_base_i_sb, g_base_f_sb):
-        """Build 32-row exact bitmap `(wlo_i, whi_i, any_bf)` for tile `t` over `[g_base, g_base + HALF_G)`."""
-        nisa.dma_copy(dst=se_128, src=seq_end.ap(pattern=[[0, PMAX], [1, 1]], offset=gwin),
+    def build_half_bitmap():
+        """Build 32-row exact bitmap `(wlo_i, whi_i, any_bf)` for dynamic tile `t_cur` over `[g_base, g_base + HALF_G)`."""
+        nisa.dma_copy(dst=se_128, src=seq_end.ap(pattern=[[0, PMAX], [1, 1]], offset=0,
+                                                 scalar_offset=gwin_sb, indirect_dim=0),
                       dge_mode=hw, engine=q[0], oob_mode=oob_err)
         nisa.tensor_copy(dst=se_f, src=se_128, engine=vec)
 
         for half16 in range(2):
-            r_base = t * TR32 + half16 * 16
-            # Precompute open group for all 16 rows at once (16 partitions -> 1 matmul + per-row guard!)
-            nisa.dma_copy(dst=og_pos, src=positions[r_base:r_base + 16, 0:1], dge_mode=hw, engine=q[0],
-                          oob_mode=oob_err)
+            nisa.tensor_scalar(dst=r_base_sb, data=t_cur, op0=nl.multiply, operand0=TR32,
+                               op1=nl.add, operand1=half16 * 16, engine=vec)
+            # 16-row open-group batch matmul -> initialize SBUF w_acc!
+            nisa.dma_copy(dst=og_pos, src=positions.ap(pattern=[[1, 16], [1, 1]], offset=0,
+                                                       scalar_offset=r_base_sb, indirect_dim=0),
+                          dge_mode=hw, engine=q[0], oob_mode=oob_err)
             nisa.tensor_copy(dst=og_pf, src=og_pos, engine=vec)
             nisa.tensor_tensor(dst=og_real, data1=og_pf, data2=se_f[0:16, 0:1], op=nl.less, engine=vec)
             nisa.tensor_scalar(dst=og_i0, data=og_pos, op0=nl.add, operand0=1, engine=vec)
@@ -2265,7 +2327,6 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
                                engine=vec)
             nisa.tensor_scalar(dst=og_i0, data=og_i0, op0=nl.bitwise_and, operand0=7, engine=vec)
             nisa.tensor_tensor(dst=og_lg, data1=og_i1, data2=og_i0, op=nl.bitwise_or, engine=vec)
-            # Check og_lg in [g_base, g_base + HALF_G)
             nisa.tensor_tensor(dst=og_rel, data1=og_lg, data2=g_base_128[0:16, 0:1], op=nl.subtract, engine=vec)
             nisa.tensor_copy(dst=og_f0, src=og_rel, engine=vec)
             nisa.tensor_scalar(dst=og_f1, data=og_f0, op0=nl.greater_equal, operand0=0.0, engine=vec)
@@ -2283,29 +2344,31 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
             nisa.tensor_scalar(dst=og_hi_f, data=og_hi_f, op0=nl.subtract, operand0=1.0, engine=vec)
             nisa.tensor_tensor(dst=og_w, data1=pow2_16_f, data2=og_mine, op=nl.multiply, engine=vec)
 
-            # Accumulate ALL 16 rows + 16 open groups directly into ONE FP32 PSUM tile!
-            w_ps = nl.ndarray((HI_BM, LO_BM), dtype=f32, buffer=nl.psum)
-            # First matmul (accumulate=False): 16 open groups with exact weights 2^0 .. 2^15!
+            og_ps = nl.ndarray((HI_BM, LO_BM), dtype=f32, buffer=nl.psum)
             nisa.tensor_scalar(dst=oh_hi_og, data=ar_hi_16, op0=nl.equal, operand0=og_hi_f,
                                op1=nl.multiply, operand1=og_w, engine=vec)
             nisa.tensor_scalar(dst=oh_lo_og, data=ar_lo_16, op0=nl.equal, operand0=og_lo_f, engine=vec)
-            nisa.nc_matmul(dst=w_ps, stationary=oh_hi_og, moving=oh_lo_og, accumulate=False)
+            nisa.nc_matmul(dst=og_ps, stationary=oh_hi_og, moving=oh_lo_og, accumulate=False)
+            nisa.tensor_copy(dst=w_acc, src=og_ps, engine=vec)
 
-            for r in range(16):
-                row_abs = r_base + r
-                pw_r = float(1 << r)
-                nisa.dma_copy(dst=sg_r, src=sg_3d[row_abs, :, :], dge_mode=hw, engine=q[0], oob_mode=oob_err)
-                nisa.dma_copy(dst=pos_r, src=positions.ap(pattern=[[0, PMAX], [1, 1]], offset=row_abs),
+            # Compact hardware nl.fori_loop over the 16 rows (ZERO PSUM live across loop, 16x smaller BIR!)
+            nisa.tensor_copy(dst=row_abs_sb, src=r_base_sb, engine=vec)
+            nisa.memset(dst=pw_cur, value=1.0, engine=vec)
+
+            def row_body(_):
+                nisa.dma_copy(dst=sg_r, src=sg_3d.ap(pattern=[[4, PMAX], [1, 4]], offset=0,
+                                                     scalar_offset=row_abs_sb, indirect_dim=0),
+                              dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.dma_copy(dst=pos_r, src=positions.ap(pattern=[[0, PMAX], [1, 1]], offset=0,
+                                                          scalar_offset=row_abs_sb, indirect_dim=0),
                               dge_mode=hw, engine=q[1], oob_mode=oob_err)
                 nisa.tensor_copy(dst=pos_f, src=pos_r, engine=vec)
                 nisa.tensor_tensor(dst=real_r, data1=pos_f, data2=se_f, op=nl.less, engine=vec)
 
-                # Compute this row's global open group id (pos + 1) >> 2 on 128 partitions to guard against double-counting
                 nisa.tensor_scalar(dst=og_r_i0, data=pos_r, op0=nl.add, operand0=1, engine=vec)
                 nisa.tensor_scalar(dst=og_r_i0, data=og_r_i0, op0=nl.right_shift, operand0=2, engine=vec)
                 nisa.tensor_copy(dst=og_gid_row, src=og_r_i0, engine=vec)
 
-                # Filter sel_gid to own shard & active half [g_base, g_base + HALF_G) & global gid != og_gid
                 nisa.tensor_copy(dst=w_f0, src=sg_r, engine=vec)
                 nisa.tensor_scalar(dst=val_r, data=w_f0, op0=nl.greater_equal, operand0=0.0, engine=vec)
                 nisa.tensor_scalar(dst=w_f1, data=w_f0, op0=nl.not_equal, operand0=og_gid_row, engine=vec)
@@ -2339,61 +2402,31 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
                                           op1=nl.multiply, operand1=val_r)
                 nisa.tensor_scalar(dst=hi_f, data=hi_f, op0=nl.subtract, operand0=1.0, engine=vec)
 
+                r_ps = nl.ndarray((HI_BM, LO_BM), dtype=f32, buffer=nl.psum)
                 for c in range(4):
                     nisa.tensor_scalar(dst=oh_hi, data=ar_hi, op0=nl.equal, operand0=hi_f[:, c:c + 1],
-                                       op1=nl.multiply, operand1=pw_r, engine=vec)
+                                       op1=nl.multiply, operand1=pw_cur, engine=vec)
                     nisa.tensor_scalar(dst=oh_lo, data=ar_lo, op0=nl.equal, operand0=lo_f[:, c:c + 1], engine=vec)
-                    nisa.nc_matmul(dst=w_ps, stationary=oh_hi, moving=oh_lo, accumulate=True)
+                    nisa.nc_matmul(dst=r_ps, stationary=oh_hi, moving=oh_lo, accumulate=(c > 0))
+                nisa.tensor_tensor(dst=w_acc, data1=w_acc, data2=r_ps, op=nl.add, engine=vec)
+                nisa.tensor_scalar(dst=row_abs_sb, data=row_abs_sb, op0=nl.add, operand0=1, engine=vec)
+                nisa.tensor_scalar(dst=pw_cur, data=pw_cur, op0=nl.multiply, operand0=2.0, engine=vec)
+
+            nl.fori_loop(0, 16, row_body)
 
             if half16 == 0:
-                nisa.tensor_copy(dst=wlo_f, src=w_ps, engine=vec)
+                nisa.tensor_copy(dst=wlo_f, src=w_acc, engine=vec)
                 nisa.tensor_copy(dst=wlo_i, src=wlo_f, engine=vec)
             else:
-                nisa.tensor_copy(dst=whi_f, src=w_ps, engine=vec)
+                nisa.tensor_copy(dst=whi_f, src=w_acc, engine=vec)
                 nisa.tensor_copy(dst=whi_i, src=whi_f, engine=vec)
 
         nisa.tensor_tensor(dst=any_f, data1=wlo_f, data2=whi_f, op=nl.add, engine=vec)
         nisa.tensor_scalar(dst=any_bf, data=any_f, op0=nl.greater, operand0=0.0, engine=vec)
 
-    # --- Synchronized LNC2-safe group runner!
-    n_groups = len(groups)
-    kernel_assert(nprog == 1 or n_groups % 2 == 0, f"K_PREP_PLAN_V27: n_groups={n_groups} must be even for LNC2")
-    n_pairs_g = n_groups // nprog
-    if nprog == 2:
-        for gp_chk in range(n_pairs_g):
-            kernel_assert(groups[2 * gp_chk][1] == groups[2 * gp_chk + 1][1],
-                          f"K_PREP_PLAN_V27: uneven pair nq in groups {groups}")
-
-    # Additional hoisted sync scalars for B08-safe trip emission
-    max_ntr_g = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    ntr_arr = nl.ndarray((1, GPG32), dtype=f32, buffer=nl.sbuf)
-    ntr_i_arr = nl.ndarray((1, GPG32), dtype=i32, buffer=nl.sbuf)
-    ntr_sync_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
-    ntr_sync_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    ntr_other = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    tr_cur_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    tr_lim_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    tr_ok_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    tr_safe = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
-    tr_base_f = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    u_ov_g = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    u_ov_o = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
-    u_ov_i = nl.ndarray((1, 1), dtype=i32, buffer=nl.sbuf)
-
-    # Precompute bit_32 [32, 1] = [1<<0..1<<15, 1<<0..1<<15] (100% 32-aligned!)
-    p32_i = nl.ndarray((TR32, 1), dtype=i32, buffer=nl.sbuf)
-    nisa.iota(dst=p32_i, pattern=[[0, 1]], offset=0, channel_multiplier=1)
-    nisa.tensor_scalar(dst=p32_i, data=p32_i, op0=nl.bitwise_and, operand0=15, engine=vec)
-    one_32 = nl.ndarray((TR32, 1), dtype=i32, buffer=nl.sbuf)
-    nisa.memset(dst=one_32, value=1, engine=vec)
-    bit_32 = nl.ndarray((TR32, 1), dtype=i32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=bit_32, data1=one_32, data2=p32_i, op=nl.left_shift, engine=vec)
-
-    def stage_and_emit_synced(t0, nq, gwin, nck_act, row_src, lg_src, wlo_src, whi_src, uq_sb):
-        """Stage Layout-A (128, nck_act) into [MAX_TR_H, 128, 16] and emit G_trip / V_trip in B08 lockstep."""
-        n_tr_max_act = nck_act // 16
-        # ONE 128-partition contiguous DMA per trip (zero SBUF partition slicing, zero SBUF reshape!)
-        for tr_b in range(n_tr_max_act):
+    def stage_and_emit_synced(row_src, lg_src, wlo_src, whi_src, uq_sb):
+        """Stage Layout-A (128, NCK_H) -> [MAX_TR_H, 128, 16] and emit G_trip / V_trip via compact `nl.fori_loop`s!"""
+        for tr_b in range(MAX_TR_H):
             nisa.dma_copy(dst=row_tr_h[tr_b, :, :], src=row_src[:, tr_b * 16:(tr_b + 1) * 16],
                           dge_mode=hw, engine=q[0], oob_mode=oob_err)
             nisa.dma_copy(dst=lg_tr_h[tr_b, :, :], src=lg_src[:, tr_b * 16:(tr_b + 1) * 16],
@@ -2403,10 +2436,10 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
             nisa.dma_copy(dst=whi_tr_h[tr_b, :, :], src=whi_src[:, tr_b * 16:(tr_b + 1) * 16],
                           dge_mode=hw, engine=q[0], oob_mode=oob_err)
 
-        # Compute n_tr[q_t] = (u[q_t] + 255) >> 8 and LNC2-synced max across this group pair!
         nisa.tensor_copy(dst=ntr_i_arr, src=uq_sb, engine=vec)
         nisa.tensor_scalar(dst=ntr_i_arr, data=ntr_i_arr, op0=nl.add, operand0=SPT32 - 1, engine=vec)
         nisa.tensor_scalar(dst=ntr_i_arr, data=ntr_i_arr, op0=nl.right_shift, operand0=8, engine=vec)
+        nisa.dma_copy(dst=ntr_i_h_row, src=ntr_i_arr, dge_mode=hw, engine=q[0], oob_mode=oob_err)
         nisa.tensor_copy(dst=ntr_arr, src=ntr_i_arr, engine=vec)
         if nq == 1:
             nisa.tensor_copy(dst=max_ntr_g, src=ntr_arr[:, 0:1], engine=vec)
@@ -2416,52 +2449,69 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
             nisa.sendrecv(src=max_ntr_g, dst=ntr_other, send_to_rank=1 - pid, recv_from_rank=1 - pid, pipe_id=0)
             nisa.tensor_tensor(dst=max_ntr_g, data1=max_ntr_g, data2=ntr_other, op=nl.maximum, engine=vec)
         nisa.tensor_copy(dst=ntr_sync_i, src=max_ntr_g, engine=vec)
-        sync_tr_reg = nisa.register_alloc()
+        nisa.tensor_scalar(dst=ntr_sync_i, data=ntr_sync_i, op0=nl.maximum, operand0=0,
+                           op1=nl.minimum, operand1=MAX_TR_H, engine=vec)
         nisa.register_load(dst=sync_tr_reg, src=ntr_sync_i)
 
-        nisa.dma_copy(dst=se_128[0:TR32, 0:1], src=seq_end.ap(pattern=[[0, TR32], [1, 1]], offset=gwin),
+        nisa.dma_copy(dst=se_128[0:TR32, 0:1], src=seq_end.ap(pattern=[[0, TR32], [1, 1]], offset=0,
+                                                              scalar_offset=gwin_sb, indirect_dim=0),
                       dge_mode=hw, engine=q[0], oob_mode=oob_err)
         nisa.tensor_copy(dst=se_f[0:TR32, 0:1], src=se_128[0:TR32, 0:1], engine=vec)
+        nisa.memset(dst=qt_cnt, value=0, engine=vec)
 
-        for q_t in range(nq):
-            t = t0 + q_t
-            nisa.dma_copy(dst=pos_t, src=positions[t * TR32:(t + 1) * TR32, 0:1],
+        def qt_emit_body(_):
+            nisa.tensor_tensor(dst=t_cur, data1=t0_sb, data2=qt_cnt, op=nl.add, engine=vec)
+            nisa.tensor_scalar(dst=r_base_sb, data=t_cur, op0=nl.multiply, operand0=TR32, engine=vec)
+            nisa.dma_copy(dst=pos_t, src=positions.ap(pattern=[[1, TR32], [1, 1]], offset=0,
+                                                      scalar_offset=r_base_sb, indirect_dim=0),
                           dge_mode=hw, engine=q[0], oob_mode=oob_err)
             nisa.tensor_copy(dst=prel_t, src=pos_t, engine=vec)
             nisa.tensor_tensor(dst=real_t, data1=prel_t, data2=se_f[0:TR32, 0:1], op=nl.less, engine=vec)
             nisa.tensor_tensor(dst=prel_t, data1=prel_t, data2=sh32_f, op=nl.subtract, engine=vec)
 
-            nisa.tensor_copy(dst=n_tr_sb, src=ntr_i_arr[0:1, q_t:q_t + 1], engine=vec)
+            nisa.dma_copy(dst=n_tr_sb, src=ntr_i_h.ap(pattern=[[1, 1], [1, 1]], offset=0,
+                                                      scalar_offset=qt_cnt, indirect_dim=0),
+                          dge_mode=hw, engine=q[0], oob_mode=oob_err)
             nisa.tensor_copy(dst=tr_lim_f, src=n_tr_sb, engine=vec)
-            nisa.tensor_copy(dst=tr_base_f, src=tr_base[t], engine=vec)
-            nisa.tensor_tensor(dst=tr_base[t], data1=tr_base[t], data2=n_tr_sb, op=nl.add, engine=vec)
+            nisa.dma_copy(dst=tr_base_sb, src=tr_base_h.ap(pattern=[[1, 1], [1, 1]], offset=0,
+                                                           scalar_offset=t_cur, indirect_dim=0),
+                          dge_mode=hw, engine=q[0], oob_mode=oob_err)
+            nisa.tensor_copy(dst=tr_base_f, src=tr_base_sb, engine=vec)
+            nisa.tensor_tensor(dst=tr_base_new, data1=tr_base_sb, data2=n_tr_sb, op=nl.add, engine=vec)
+            nisa.dma_copy(dst=tr_base_h.ap(pattern=[[1, 1], [1, 1]], offset=0,
+                                           scalar_offset=t_cur, indirect_dim=0),
+                          src=tr_base_new, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+
+            nisa.tensor_scalar(dst=t_out_base_i, data=t_cur, op0=nl.multiply, operand0=MAX_TRIPS, engine=vec)
+            nisa.tensor_copy(dst=t_out_base_f, src=t_out_base_i, engine=vec)
+            nisa.tensor_tensor(dst=t_base_plus_f, data1=t_out_base_f, data2=tr_base_f, op=nl.add, engine=vec)
+            nisa.tensor_scalar(dst=t_sink_f, data=t_out_base_f, op0=nl.add, operand0=float(MAX_TRIPS - 1), engine=vec)
 
             nisa.memset(dst=tr_in, value=0, engine=vec)
             nisa.memset(dst=tr_cur_f, value=0.0, engine=vec)
 
-            def emit_one_trip(_, qt_c=q_t, t_c=t):
-                nisa.tensor_scalar(dst=tr_safe, data=tr_in, op0=nl.minimum, operand0=n_tr_max_act - 1, engine=vec)
-                qt_off = qt_c * PPR * 16
-                # Load 256 ints of (row, lg, wlo, whi) via indirect_dim=0 on [MAX_TR_H, 128, 16]!
-                nisa.dma_copy(dst=r16, src=row_tr_h.ap(pattern=[[16, PPR], [1, 16]], offset=qt_off,
-                                                       scalar_offset=tr_safe, indirect_dim=0),
+            def emit_one_trip(_):
+                nisa.tensor_scalar(dst=tr_safe, data=tr_in, op0=nl.minimum, operand0=MAX_TR_H - 1, engine=vec)
+                nisa.tensor_scalar(dst=tr_slot, data=tr_safe, op0=nl.multiply, operand0=GPG32, engine=vec)
+                nisa.tensor_tensor(dst=tr_slot, data1=tr_slot, data2=qt_cnt, op=nl.add, engine=vec)
+                nisa.dma_copy(dst=r16, src=row_tr_q.ap(pattern=[[16, PPR], [1, 16]], offset=0,
+                                                       scalar_offset=tr_slot, indirect_dim=0),
                               dge_mode=hw, engine=q[0], oob_mode=oob_err)
-                nisa.dma_copy(dst=l16, src=lg_tr_h.ap(pattern=[[16, PPR], [1, 16]], offset=qt_off,
-                                                      scalar_offset=tr_safe, indirect_dim=0),
+                nisa.dma_copy(dst=l16, src=lg_tr_q.ap(pattern=[[16, PPR], [1, 16]], offset=0,
+                                                      scalar_offset=tr_slot, indirect_dim=0),
                               dge_mode=hw, engine=q[0], oob_mode=oob_err)
-                nisa.dma_copy(dst=wlo16, src=wlo_tr_h.ap(pattern=[[16, PPR], [1, 16]], offset=qt_off,
-                                                         scalar_offset=tr_safe, indirect_dim=0),
+                nisa.dma_copy(dst=wlo16, src=wlo_tr_q.ap(pattern=[[16, PPR], [1, 16]], offset=0,
+                                                         scalar_offset=tr_slot, indirect_dim=0),
                               dge_mode=hw, engine=q[0], oob_mode=oob_err)
-                nisa.dma_copy(dst=whi16, src=whi_tr_h.ap(pattern=[[16, PPR], [1, 16]], offset=qt_off,
-                                                         scalar_offset=tr_safe, indirect_dim=0),
+                nisa.dma_copy(dst=whi16, src=whi_tr_q.ap(pattern=[[16, PPR], [1, 16]], offset=0,
+                                                         scalar_offset=tr_slot, indirect_dim=0),
                               dge_mode=hw, engine=q[0], oob_mode=oob_err)
 
                 nisa.tensor_tensor(dst=tr_ok_f, data1=tr_cur_f, data2=tr_lim_f, op=nl.less, engine=vec)
-                nisa.tensor_tensor(dst=ntr_sync_f, data1=tr_base_f, data2=tr_cur_f, op=nl.add, engine=vec)
-                nisa.scalar_tensor_tensor(dst=ntr_sync_f, data=ntr_sync_f, op0=nl.subtract,
-                                          operand0=float(MAX_TRIPS - 1), op1=nl.multiply, operand1=tr_ok_f)
-                nisa.tensor_scalar(dst=ntr_sync_f, data=ntr_sync_f, op0=nl.add,
-                                   operand0=float(t_c * MAX_TRIPS + MAX_TRIPS - 1), engine=vec)
+                nisa.tensor_tensor(dst=real_out_f, data1=t_base_plus_f, data2=tr_cur_f, op=nl.add, engine=vec)
+                nisa.tensor_tensor(dst=ntr_sync_f, data1=real_out_f, data2=t_sink_f, op=nl.subtract, engine=vec)
+                nisa.tensor_tensor(dst=ntr_sync_f, data1=ntr_sync_f, data2=tr_ok_f, op=nl.multiply, engine=vec)
+                nisa.tensor_tensor(dst=ntr_sync_f, data1=ntr_sync_f, data2=t_sink_f, op=nl.add, engine=vec)
                 nisa.tensor_copy(dst=tr_out, src=ntr_sync_f, engine=vec)
                 nisa.tensor_scalar(dst=tr_out, data=tr_out, op0=nl.maximum, operand0=0,
                                    op1=nl.minimum, operand1=NT * MAX_TRIPS - 1, engine=vec)
@@ -2469,7 +2519,6 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
                 nisa.dma_copy(dst=G_flat.ap(pattern=[[16, PPR], [1, 16]], offset=0,
                                             scalar_offset=tr_out, indirect_dim=0),
                               src=r16, dge_mode=hw, engine=q[0], oob_mode=oob_err)
-
                 nisa.dma_copy(dst=lg_1d.ap(pattern=[[16, PPR], [1, 16]], offset=0), src=l16,
                               dge_mode=hw, engine=q[0], oob_mode=oob_err)
                 nisa.dma_copy(dst=wlo_1d.ap(pattern=[[16, PPR], [1, 16]], offset=0), src=wlo16,
@@ -2511,10 +2560,12 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
                 nisa.tensor_scalar(dst=tr_cur_f, data=tr_cur_f, op0=nl.add, operand0=1.0, engine=vec)
 
             nl.fori_loop(0, sync_tr_reg, emit_one_trip)
+            nisa.tensor_scalar(dst=qt_cnt, data=qt_cnt, op0=nl.add, operand0=1, engine=vec)
 
-    def lookup_and_emit_chunk(t0, nq, gwin, tv_in, ti_in, src_w_a, sub_off_i, ch_lo, ch_hi, g_base_i_sb):
-        """Given topk (tv_in, ti_in) over a block of Layout-A width `src_w_a` starting at `sub_off_i` inside half,
-        gather `(wlo, whi)` + `lbt` (100% full contiguous NCK_H tensors!), then call `stage_and_emit_synced`!"""
+        nl.fori_loop(0, nq, qt_emit_body)
+
+    def lookup_and_emit_chunk(tv_in, ti_in, src_w_a, is_fb: bool):
+        """Gather `(wlo, whi)` + `lbt` on full contiguous NCK_H tensors, then call `stage_and_emit_synced`!"""
         nisa.tensor_copy(dst=val_u, src=tv_in[:, 0:NCK_H], engine=vec)
         nisa.tensor_scalar(dst=val_u, data=val_u, op0=nl.greater, operand0=0.0, engine=vec)
         nisa.tensor_scalar(dst=val_m, data=val_u, op0=nl.multiply, operand0=-1.0, engine=vec)
@@ -2524,47 +2575,86 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
         nisa.tensor_scalar(dst=s2_i1, data=si, op0=nl.right_shift, operand0=4, engine=vec)
         nisa.scalar_tensor_tensor(dst=lg_loc, data=s2_i0, op0=nl.left_shift,
                                   operand0=src_w_a.bit_length() - 1, op1=nl.bitwise_or, operand1=s2_i1)
-        if sub_off_i > 0:
-            nisa.tensor_scalar(dst=lg_loc, data=lg_loc, op0=nl.add, operand0=sub_off_i, engine=vec)
+        if is_fb:
+            nisa.tensor_scalar(dst=sub_off_i, data=sq_cnt, op0=nl.multiply, operand0=FB_QW, engine=vec)
+            nisa.dma_copy(dst=bcast_h, src=sub_off_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+            nisa.dma_copy(dst=sub_off_128, src=bcast_h.ap(pattern=[[0, PMAX], [1, 1]], offset=0),
+                          dge_mode=hw, engine=q[0], oob_mode=oob_err)
+            nisa.tensor_tensor(dst=lg_loc, data1=lg_loc, data2=sub_off_128.broadcast(1, NCK_H), op=nl.add, engine=vec)
         nisa.tensor_tensor(dst=lg_loc, data1=lg_loc, data2=val_m, op=nl.bitwise_and, engine=vec)
         nisa.tensor_scalar(dst=lg_loc, data=lg_loc, op0=nl.minimum, operand0=HALF_G - 1, engine=vec)
 
-        # Gather wlo_u & whi_u from wlo_h / whi_h in B01-safe GATHER_W = 2048 chunks!
         nisa.tensor_scalar(dst=s2_i0, data=lg_loc, op0=nl.bitwise_and, operand0=GATHER_W - 1, engine=vec)
         nisa.tensor_scalar(dst=s2_i1, data=lg_loc, op0=nl.right_shift,
                            operand0=GATHER_W.bit_length() - 1, engine=vec)
         nisa.tensor_copy(dst=s2_f0, src=s2_i1, engine=vec)
 
-        for idx_c, ch in enumerate(range(ch_lo, ch_hi)):
-            for q_t in range(GPG32):
-                nisa.dma_copy(dst=w_tab[q_t * PPR:(q_t + 1) * PPR, :],
-                              src=wlo_h_2d.ap(pattern=[[0, PPR], [1, GATHER_W]], offset=q_t * HALF_G + ch * GATHER_W),
-                              dge_mode=hw, engine=q[0], oob_mode=oob_err)
-            nisa.nc_n_gather(dst=s2_i2, data=w_tab, indices=s2_i0.view(u32))
-            nisa.tensor_scalar(dst=s2_i3, data=s2_f0, op0=nl.equal, operand0=float(ch),
-                               op1=nl.multiply, operand1=-1.0, engine=vec)
-            if idx_c == 0:
-                nisa.tensor_tensor(dst=wlo_u, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
-            else:
-                nisa.tensor_tensor(dst=s2_i2, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
-                nisa.tensor_tensor(dst=wlo_u, data1=wlo_u, data2=s2_i2, op=nl.bitwise_or, engine=vec)
+        if not is_fb:
+            for ch in range(N_WCH):
+                for q_t in range(GPG32):
+                    nisa.dma_copy(dst=w_tab[q_t * PPR:(q_t + 1) * PPR, :],
+                                  src=wlo_h_2d.ap(pattern=[[0, PPR], [1, GATHER_W]], offset=q_t * HALF_G + ch * GATHER_W),
+                                  dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.nc_n_gather(dst=s2_i2, data=w_tab, indices=s2_i0.view(u32))
+                nisa.tensor_scalar(dst=s2_i3, data=s2_f0, op0=nl.equal, operand0=float(ch),
+                                   op1=nl.multiply, operand1=-1.0, engine=vec)
+                if ch == 0:
+                    nisa.tensor_tensor(dst=wlo_u, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
+                else:
+                    nisa.tensor_tensor(dst=s2_i2, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
+                    nisa.tensor_tensor(dst=wlo_u, data1=wlo_u, data2=s2_i2, op=nl.bitwise_or, engine=vec)
 
-            for q_t in range(GPG32):
-                nisa.dma_copy(dst=w_tab[q_t * PPR:(q_t + 1) * PPR, :],
-                              src=whi_h_2d.ap(pattern=[[0, PPR], [1, GATHER_W]], offset=q_t * HALF_G + ch * GATHER_W),
+                for q_t in range(GPG32):
+                    nisa.dma_copy(dst=w_tab[q_t * PPR:(q_t + 1) * PPR, :],
+                                  src=whi_h_2d.ap(pattern=[[0, PPR], [1, GATHER_W]], offset=q_t * HALF_G + ch * GATHER_W),
+                                  dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.nc_n_gather(dst=s2_i2, data=w_tab, indices=s2_i0.view(u32))
+                if ch == 0:
+                    nisa.tensor_tensor(dst=whi_u, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
+                else:
+                    nisa.tensor_tensor(dst=s2_i2, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
+                    nisa.tensor_tensor(dst=whi_u, data1=whi_u, data2=s2_i2, op=nl.bitwise_or, engine=vec)
+        else:
+            # Overflow sub-quarter covers exactly 2 GATHER_W=2048 chunks: ch = sq_cnt * 2 + c_in_sq!
+            for c_in_sq in range(FB_QW // GATHER_W):
+                nisa.tensor_scalar(dst=ch_sb, data=sq_cnt, op0=nl.multiply, operand0=FB_QW // GATHER_W,
+                                   op1=nl.add, operand1=c_in_sq, engine=vec)
+                nisa.dma_copy(dst=bcast_h, src=ch_sb, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.dma_copy(dst=ch_128_i, src=bcast_h.ap(pattern=[[0, PMAX], [1, 1]], offset=0),
                               dge_mode=hw, engine=q[0], oob_mode=oob_err)
-            nisa.nc_n_gather(dst=s2_i2, data=w_tab, indices=s2_i0.view(u32))
-            if idx_c == 0:
-                nisa.tensor_tensor(dst=whi_u, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
-            else:
-                nisa.tensor_tensor(dst=s2_i2, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
-                nisa.tensor_tensor(dst=whi_u, data1=whi_u, data2=s2_i2, op=nl.bitwise_or, engine=vec)
+                nisa.tensor_copy(dst=ch_128_f, src=ch_128_i, engine=vec)
+                for q_t in range(GPG32):
+                    nisa.tensor_scalar(dst=w_row_sb, data=ch_sb, op0=nl.add, operand0=q_t * N_WCH, engine=vec)
+                    nisa.dma_copy(dst=w_tab[q_t * PPR:(q_t + 1) * PPR, :],
+                                  src=wlo_h_ch.ap(pattern=[[0, PPR], [1, GATHER_W]], offset=0,
+                                                  scalar_offset=w_row_sb, indirect_dim=0),
+                                  dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.nc_n_gather(dst=s2_i2, data=w_tab, indices=s2_i0.view(u32))
+                nisa.tensor_scalar(dst=s2_i3, data=s2_f0, op0=nl.equal, operand0=ch_128_f,
+                                   op1=nl.multiply, operand1=-1.0, engine=vec)
+                if c_in_sq == 0:
+                    nisa.tensor_tensor(dst=wlo_u, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
+                else:
+                    nisa.tensor_tensor(dst=s2_i2, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
+                    nisa.tensor_tensor(dst=wlo_u, data1=wlo_u, data2=s2_i2, op=nl.bitwise_or, engine=vec)
+
+                for q_t in range(GPG32):
+                    nisa.tensor_scalar(dst=w_row_sb, data=ch_sb, op0=nl.add, operand0=q_t * N_WCH, engine=vec)
+                    nisa.dma_copy(dst=w_tab[q_t * PPR:(q_t + 1) * PPR, :],
+                                  src=whi_h_ch.ap(pattern=[[0, PPR], [1, GATHER_W]], offset=0,
+                                                  scalar_offset=w_row_sb, indirect_dim=0),
+                                  dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.nc_n_gather(dst=s2_i2, data=w_tab, indices=s2_i0.view(u32))
+                if c_in_sq == 0:
+                    nisa.tensor_tensor(dst=whi_u, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
+                else:
+                    nisa.tensor_tensor(dst=s2_i2, data1=s2_i2, data2=s2_i3, op=nl.bitwise_and, engine=vec)
+                    nisa.tensor_tensor(dst=whi_u, data1=whi_u, data2=s2_i2, op=nl.bitwise_or, engine=vec)
 
         nisa.tensor_tensor(dst=wlo_u, data1=wlo_u, data2=val_m, op=nl.bitwise_and, engine=vec)
         nisa.tensor_tensor(dst=whi_u, data1=whi_u, data2=val_m, op=nl.bitwise_and, engine=vec)
 
-        # Full local group id lg_full = lg_loc + g_base -> B01-safe lbt lookup!
-        nisa.tensor_tensor(dst=lg_full, data1=lg_loc, data2=g_base_i_sb.broadcast(1, NCK_H), op=nl.add, engine=vec)
+        nisa.tensor_tensor(dst=lg_full, data1=lg_loc, data2=g_base_128.broadcast(1, NCK_H), op=nl.add, engine=vec)
         nisa.tensor_scalar(dst=s2_i1, data=lg_full, op0=nl.right_shift, operand0=3, engine=vec)
         nisa.tensor_scalar(dst=s2_i0, data=s2_i1, op0=nl.bitwise_and, operand0=CW - 1, engine=vec)
         nisa.tensor_scalar(dst=s2_i1, data=s2_i1, op0=nl.right_shift, operand0=CW.bit_length() - 1, engine=vec)
@@ -2589,99 +2679,139 @@ def qsa_prefill_v27_prep_plan(sel_gid, lbt, positions, seq_end, shard_t, n_halve
         nisa.tensor_copy(dst=cnt_f, src=ct_ps, engine=vec)
         nisa.tensor_reduce(dst=uq_f, op=nl.add, data=cnt_f.reshape((1, GPG32, PPR)), axis=2)
 
-        stage_and_emit_synced(t0, nq, gwin, NCK_H, row_u, lg_full, wlo_u, whi_u, uq_f)
+        stage_and_emit_synced(row_u, lg_full, wlo_u, whi_u, uq_f)
 
-    # ---- Main loop over group pairs (dynamic n_halves in {1, 2}!)
-    cur_win = [-1]
-    for gp in range(n_pairs_g):
-        g_idx = gp * nprog + pid
-        t0, nq, gwin = groups[g_idx]
-        if gwin != cur_win[0]:
-            load_lbt_win(gwin)
-            cur_win[0] = gwin
-        # Pre-zero G_trip[t, 0] for every owned tile so empty all-pad tiles stay 100% B07-in-bounds!
-        for q_t in range(nq):
-            t_z = t0 + q_t
-            nisa.dma_copy(dst=G_flat[t_z * MAX_TRIPS:t_z * MAX_TRIPS + 1, :], src=zero_g,
+    # ---- Outer compact hardware nl.fori_loop over group pairs (ZERO Python unroll blowup!)
+    nisa.memset(dst=gp_cnt, value=0, engine=vec)
+
+    def gp_body(_):
+        nisa.tensor_scalar(dst=g_idx_sb, data=gp_cnt, op0=nl.multiply, operand0=nprog,
+                           op1=nl.add, operand1=pid, engine=vec)
+        if LOG_GPG_W > 0:
+            nisa.tensor_scalar(dst=gwin_sb, data=g_idx_sb, op0=nl.right_shift, operand0=LOG_GPG_W, engine=vec)
+        else:
+            nisa.tensor_copy(dst=gwin_sb, src=g_idx_sb, engine=vec)
+        nisa.tensor_scalar(dst=t0_sb, data=g_idx_sb, op0=nl.multiply, operand0=nq, engine=vec)
+
+        for c in range(LB // CW):
+            nisa.dma_copy(dst=lbt_c[c], src=lbt.ap(pattern=[[0, PMAX], [1, CW]], offset=c * CW,
+                                                   scalar_offset=gwin_sb, indirect_dim=0),
                           dge_mode=hw, engine=q[0], oob_mode=oob_err)
+
+        # Pre-zero G_trip[t, 0] for every owned tile so empty all-pad tiles stay 100% B07-in-bounds!
+        nisa.memset(dst=qt_cnt, value=0, engine=vec)
+
+        def zero_g0_body(_):
+            nisa.tensor_tensor(dst=t_cur, data1=t0_sb, data2=qt_cnt, op=nl.add, engine=vec)
+            nisa.tensor_scalar(dst=g0_row, data=t_cur, op0=nl.multiply, operand0=MAX_TRIPS, engine=vec)
+            nisa.dma_copy(dst=G_flat.ap(pattern=[[SPT32, 1], [1, SPT32]], offset=0,
+                                        scalar_offset=g0_row, indirect_dim=0),
+                          src=zero_g, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+            nisa.tensor_scalar(dst=qt_cnt, data=qt_cnt, op0=nl.add, operand0=1, engine=vec)
+
+        nl.fori_loop(0, nq, zero_g0_body)
 
         nisa.memset(dst=hf_cnt, value=0, engine=vec)
 
-        def run_half(_, t0_c=t0, nq_c=nq, gw_c=gwin):
+        def run_half(_):
             nisa.tensor_scalar(dst=g_base_i, data=hf_cnt, op0=nl.multiply, operand0=HALF_G, engine=vec)
-            nisa.dma_copy(dst=lg_1d[0:1, 0:1], src=g_base_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
-            nisa.dma_copy(dst=g_base_128, src=lg_1d.ap(pattern=[[0, PMAX], [1, 1]], offset=0),
+            nisa.dma_copy(dst=bcast_h, src=g_base_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+            nisa.dma_copy(dst=g_base_128, src=bcast_h.ap(pattern=[[0, PMAX], [1, 1]], offset=0),
                           dge_mode=hw, engine=q[0], oob_mode=oob_err)
-            nisa.tensor_copy(dst=g_base_f, src=g_base_128, engine=vec)
 
-            nisa.memset(dst=u_ov_g, value=0.0, engine=vec)
-            for q_t in range(nq_c):
-                build_half_bitmap(t0_c + q_t, gw_c, g_base_128, g_base_f)
-                nisa.tensor_reduce(dst=u_row, op=nl.add, data=any_bf, axis=1)
-                up_ps = nl.ndarray((1, HI_BM), dtype=f32, buffer=nl.psum)
-                nisa.nc_transpose(dst=up_ps, data=u_row, engine=tens)
-                nisa.tensor_copy(dst=u_flat, src=up_ps, engine=vec)
-                nisa.tensor_reduce(dst=u_sc, op=nl.add, data=u_flat, axis=1)
-                nisa.tensor_scalar(dst=ov_sc, data=u_sc, op0=nl.greater, operand0=float(K_CAP_HALF), engine=vec)
-                nisa.tensor_tensor(dst=u_ov_g, data1=u_ov_g, data2=ov_sc, op=nl.maximum, engine=vec)
-                nisa.dma_copy(dst=any_h[q_t, :, :], src=any_bf, dge_mode=hw, engine=q[0], oob_mode=oob_err)
-                nisa.dma_copy(dst=wlo_h[q_t, :, :], src=wlo_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
-                nisa.dma_copy(dst=whi_h[q_t, :, :], src=whi_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+            if HALF_G > FB_QW:
+                nisa.memset(dst=u_ov_g, value=0.0, engine=vec)
+            nisa.memset(dst=qt_cnt, value=0, engine=vec)
 
-            if nprog > 1:
-                nisa.sendrecv(src=u_ov_g, dst=u_ov_o, send_to_rank=1 - pid, recv_from_rank=1 - pid, pipe_id=0)
-                nisa.tensor_tensor(dst=u_ov_g, data1=u_ov_g, data2=u_ov_o, op=nl.maximum, engine=vec)
-            nisa.tensor_copy(dst=u_ov_i, src=u_ov_g, engine=vec)
-            ov_reg = nisa.register_alloc()
-            nisa.register_load(dst=ov_reg, src=u_ov_i)
-            nisa.tensor_scalar(dst=u_ov_i, data=u_ov_i, op0=nl.subtract, operand0=1, reverse0=True, engine=vec)
-            fast_reg = nisa.register_alloc()
-            nisa.register_load(dst=fast_reg, src=u_ov_i)
+            def qt_build_body(_):
+                nisa.tensor_tensor(dst=t_cur, data1=t0_sb, data2=qt_cnt, op=nl.add, engine=vec)
+                build_half_bitmap()
+                if HALF_G > FB_QW:
+                    nisa.tensor_reduce(dst=u_row, op=nl.add, data=any_bf, axis=1)
+                    up_ps = nl.ndarray((1, HI_BM), dtype=f32, buffer=nl.psum)
+                    nisa.nc_transpose(dst=up_ps, data=u_row, engine=tens)
+                    nisa.tensor_copy(dst=u_flat, src=up_ps, engine=vec)
+                    nisa.tensor_reduce(dst=u_sc, op=nl.add, data=u_flat, axis=1)
+                    nisa.tensor_scalar(dst=ov_sc, data=u_sc, op0=nl.greater, operand0=float(K_CAP_HALF), engine=vec)
+                    nisa.tensor_tensor(dst=u_ov_g, data1=u_ov_g, data2=ov_sc, op=nl.maximum, engine=vec)
+                nisa.dma_copy(dst=any_h.ap(pattern=[[LO_BM, HI_BM], [1, LO_BM]], offset=0,
+                                           scalar_offset=qt_cnt, indirect_dim=0),
+                              src=any_bf, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.dma_copy(dst=wlo_h.ap(pattern=[[LO_BM, HI_BM], [1, LO_BM]], offset=0,
+                                           scalar_offset=qt_cnt, indirect_dim=0),
+                              src=wlo_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.dma_copy(dst=whi_h.ap(pattern=[[LO_BM, HI_BM], [1, LO_BM]], offset=0,
+                                           scalar_offset=qt_cnt, indirect_dim=0),
+                              src=whi_i, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+                nisa.tensor_scalar(dst=qt_cnt, data=qt_cnt, op0=nl.add, operand0=1, engine=vec)
+
+            nl.fori_loop(0, nq, qt_build_body)
 
             def fast_extract(_):
                 nisa.dma_copy(dst=ka_sb, src=any_h_a, dge_mode=hw, engine=q[0], oob_mode=oob_err)
                 if K_CAP_HALF < HALF_G:
                     nisa.topk(val_dst=tv_sb, idx_dst=ti_sb, src=ka_sb, n=HALF_G, sorted=True)
-                    lookup_and_emit_chunk(t0_c, nq_c, gw_c, tv_sb, ti_sb, HALF_W_A, 0, 0, N_WCH, g_base_128)
+                    lookup_and_emit_chunk(tv_sb, ti_sb, HALF_W_A, False)
                 else:
                     nisa.memset(dst=fb_ka, value=0.0, engine=vec)
                     nisa.tensor_copy(dst=fb_ka[:, 0:HALF_W_A], src=ka_sb, engine=vec)
                     nisa.topk(val_dst=fb_tv, idx_dst=fb_ti, src=fb_ka, n=8192, sorted=True)
-                    lookup_and_emit_chunk(t0_c, nq_c, gw_c, fb_tv, fb_ti, HALF_W_A, 0, 0, N_WCH, g_base_128)
+                    lookup_and_emit_chunk(fb_tv, fb_ti, HALF_W_A, False)
 
-            def fallback_extract(_):
-                for sq in range(HALF_G // FB_QW):
-                    nisa.memset(dst=fb_ka, value=0.0, engine=vec)
-                    for q_t in range(GPG32):
-                        nisa.dma_copy(
-                            dst=fb_ka[q_t * PPR:(q_t + 1) * PPR, 0:FB_QW_A],
-                            src=any_h_2d.ap(pattern=[[FB_QW_A, PPR], [1, FB_QW_A]],
-                                            offset=q_t * HALF_G + sq * FB_QW),
-                            dge_mode=hw, engine=q[0], oob_mode=oob_err,
-                        )
-                    nisa.topk(val_dst=fb_tv, idx_dst=fb_ti, src=fb_ka, n=8192, sorted=True)
-                    c_lo = (sq * FB_QW) // GATHER_W
-                    lookup_and_emit_chunk(t0_c, nq_c, gw_c, fb_tv, fb_ti, FB_QW_A, sq * FB_QW,
-                                          c_lo, c_lo + FB_QW // GATHER_W, g_base_128)
-
-            nl.fori_loop(0, fast_reg, fast_extract)
             if HALF_G > FB_QW:
+                if nprog > 1:
+                    nisa.sendrecv(src=u_ov_g, dst=u_ov_o, send_to_rank=1 - pid, recv_from_rank=1 - pid, pipe_id=0)
+                    nisa.tensor_tensor(dst=u_ov_g, data1=u_ov_g, data2=u_ov_o, op=nl.maximum, engine=vec)
+                nisa.tensor_copy(dst=u_ov_i, src=u_ov_g, engine=vec)
+                nisa.tensor_scalar(dst=u_ov_i, data=u_ov_i, op0=nl.maximum, operand0=0,
+                                   op1=nl.minimum, operand1=1, engine=vec)
+                nisa.register_load(dst=ov_reg, src=u_ov_i)
+                nisa.tensor_scalar(dst=u_ov_i, data=u_ov_i, op0=nl.subtract, operand0=1, reverse0=True, engine=vec)
+                nisa.register_load(dst=fast_reg, src=u_ov_i)
+
+                def fallback_extract(_):
+                    nisa.memset(dst=sq_cnt, value=0, engine=vec)
+
+                    def fb_sq_body(_):
+                        nisa.memset(dst=fb_ka, value=0.0, engine=vec)
+                        for q_t in range(GPG32):
+                            nisa.tensor_scalar(dst=sq_row, data=sq_cnt, op0=nl.add, operand0=q_t * NSQ, engine=vec)
+                            nisa.dma_copy(
+                                dst=fb_ka[q_t * PPR:(q_t + 1) * PPR, 0:FB_QW_A],
+                                src=any_h_sq.ap(pattern=[[FB_QW_A, PPR], [1, FB_QW_A]], offset=0,
+                                                scalar_offset=sq_row, indirect_dim=0),
+                                dge_mode=hw, engine=q[0], oob_mode=oob_err,
+                            )
+                        nisa.topk(val_dst=fb_tv, idx_dst=fb_ti, src=fb_ka, n=8192, sorted=True)
+                        lookup_and_emit_chunk(fb_tv, fb_ti, FB_QW_A, True)
+                        nisa.tensor_scalar(dst=sq_cnt, data=sq_cnt, op0=nl.add, operand0=1, engine=vec)
+
+                    nl.fori_loop(0, NSQ, fb_sq_body)
+
+                nl.fori_loop(0, fast_reg, fast_extract)
                 nl.fori_loop(0, ov_reg, fallback_extract)
+            else:
+                fast_extract(None)
 
             nisa.tensor_scalar(dst=hf_cnt, data=hf_cnt, op0=nl.add, operand0=1, engine=vec)
 
         nl.fori_loop(0, nh_reg, run_half)
 
-        for q_t in range(nq):
-            t = t0 + q_t
-            nisa.dma_copy(dst=n_trips_raw[t:t + 1, 0:1], src=tr_base[t], dge_mode=hw, engine=q[0], oob_mode=oob_err)
+        nisa.dma_copy(dst=ntr_q_sb, src=tr_base_h.ap(pattern=[[1, nq], [1, 1]], offset=0,
+                                                     scalar_offset=t0_sb, indirect_dim=0),
+                      dge_mode=hw, engine=q[0], oob_mode=oob_err)
+        nisa.dma_copy(dst=n_trips_raw.ap(pattern=[[1, nq], [1, 1]], offset=0,
+                                         scalar_offset=t0_sb, indirect_dim=0),
+                      src=ntr_q_sb, dge_mode=hw, engine=q[0], oob_mode=oob_err)
+        nisa.tensor_scalar(dst=gp_cnt, data=gp_cnt, op0=nl.add, operand0=1, engine=vec)
+
+    nl.fori_loop(0, n_pairs_g, gp_body)
 
     if nprog > 1:
         nisa.core_barrier(data=n_trips_raw, cores=(0, 1))
         nisa.core_barrier(data=G_trip, cores=(0, 1))
         nisa.core_barrier(data=V_trip, cores=(0, 1))
 
-    # Compute n_trips_pair [NT // 2, 1] = max(n_trips_raw[2*j], n_trips_raw[2*j + 1]) on pid 0 (or both!)
     NP = NT // 2
     nt_ev = nl.ndarray((NP, 1), dtype=i32, buffer=nl.sbuf)
     nt_od = nl.ndarray((NP, 1), dtype=i32, buffer=nl.sbuf)
@@ -2907,6 +3037,8 @@ def qsa_prefill_v27_union_attn(q12, k_pool, v_pool, G_trip, V_trip, n_trips_raw,
 
     # ---- Outer loop over NT // 2 tile pairs (32 tiles/core at T = 2048!)
     nisa.memset(dst=j_cnt, value=0, engine=vec)
+    np_reg = nisa.register_alloc()
+    odd_reg = nisa.register_alloc()
 
     def tile_pair_body(_):
         # Tile id t = 2 * j + pid
@@ -2928,10 +3060,12 @@ def qsa_prefill_v27_union_attn(q12, k_pool, v_pool, G_trip, V_trip, n_trips_raw,
             nisa.memset(dst=m_run[hq], value=NEG, engine=vec)
             nisa.memset(dst=l_run[hq], value=0.0, engine=vec)
 
-        # Load paired trip count (B08 identical on both cores!) and own trip count
+        # Load paired trip count (B08 identical on both cores, clamped [0, MAX_TRIPS]!) and own trip count
         nisa.dma_copy(dst=nt_pair_sb, src=n_trips_pair.ap(pattern=[[1, 1], [1, 1]], offset=0,
                                                           scalar_offset=j_cnt, indirect_dim=0),
                       dge_mode=hw, engine=sync, oob_mode=oob_err)
+        nisa.tensor_scalar(dst=nt_pair_sb, data=nt_pair_sb, op0=nl.maximum, operand0=0,
+                           op1=nl.minimum, operand1=MAX_TRIPS, engine=vec)
         nisa.dma_copy(dst=nt_own_sb, src=n_trips_raw.ap(pattern=[[1, 1], [1, 1]], offset=0,
                                                         scalar_offset=t_row, indirect_dim=0),
                       dge_mode=hw, engine=act, oob_mode=oob_err)
@@ -2944,9 +3078,7 @@ def qsa_prefill_v27_union_attn(q12, k_pool, v_pool, G_trip, V_trip, n_trips_raw,
 
         nisa.tensor_scalar(dst=n_pairs_sb, data=nt_pair_sb, op0=nl.right_shift, operand0=1, engine=vec)
         nisa.tensor_scalar(dst=has_odd_sb, data=nt_pair_sb, op0=nl.bitwise_and, operand0=1, engine=vec)
-        np_reg = nisa.register_alloc()
         nisa.register_load(dst=np_reg, src=n_pairs_sb)
-        odd_reg = nisa.register_alloc()
         nisa.register_load(dst=odd_reg, src=has_odd_sb)
 
         # Prologue: prefetch trip 0 (always in-bounds because G_trip[t, 0] is pre-zeroed!)

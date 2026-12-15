@@ -472,9 +472,11 @@ def test_k_prep_plan_v27_extreme_overflow_and_full_density():
     G_tr, V_tr, ntr, ntp = kernels["prep_plan"](sel_gid, lbt, positions.view(T, 1), seq_end.view(W, 1), sh0, nh1)
     assert int(ntr[0, 0].item()) >= 20 and int(ntr[1, 0].item()) == 0
     V27.verify_prep_plan_v27(G_tr, V_tr, ntr, ntp, sel_gid, lbt, positions, seq_end, 0)
-    # Check fallback_extract ran (fast_reg=0, ov_reg=1)
+    # Check fallback_extract ran (gp_body=1, zero_g0=1, run_half=1, qt_build=1, row_body=16x2, fast_reg=0, ov_reg=1, fb_sq=2!)
     lt_pp = stats[-1][1]["loop_trips"]
-    assert lt_pp[0] == 1 and lt_pp[1] == 0 and lt_pp[2] == 1, f"Expected [run_half=1, fast=0, ov=1], got {lt_pp}"
+    assert lt_pp[:7] == [1, 1, 1, 1, 16, 16, 0] and lt_pp[7] == 1 and lt_pp[8] == 2, (
+        f"Expected fallback_extract [1,1,1,1,16,16,fast=0,ov=1,nsq=2,...], got {lt_pp}"
+    )
 
     ou, mu, lu = kernels["union_attn"](q12_s, k_pool, v_pool, G_tr, V_tr, ntr, ntp)
     or_, mr_, lr_ = V27.union_attn_v27_ref(q12, k_pool, v_pool, lbt, positions, seq_end, sel_gid, 0, W)
@@ -729,8 +731,8 @@ def test_sdk_233_v27_static_source_invariants():
                 if isinstance(node.args[2], ast.Name):
                     fori_body_names.add(node.args[2].id)
 
-    # ZERO SBUF allocations inside ANY nl.fori_loop body closure OR its called helpers across ALL 10 kernels!
-    assert len(fori_body_names) >= 12
+    # ZERO SBUF or register allocations inside ANY nl.fori_loop body closure OR its called helpers across ALL 10 kernels!
+    assert len(fori_body_names) >= 16
     checked_closures = fori_body_names | {
         "_run_topk_p2", "_fb_topk_p2", "load_row", "proc_row",
         "build_half_bitmap", "lookup_and_emit_chunk", "stage_and_emit_synced",
@@ -739,12 +741,16 @@ def test_sdk_233_v27_static_source_invariants():
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name in checked_closures:
             for call in ast.walk(node):
-                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                        and call.func.attr == "ndarray"):
-                    kw = {k.arg: ast.unparse(k.value) for k in call.keywords}
-                    assert kw.get("buffer") != "nl.sbuf", (
-                        f"L{call.lineno}: SBUF alloc inside nl.fori_loop body/helper `{node.name}` (NCC_IGCA040 risk!)"
-                    )
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+                    if call.func.attr == "ndarray":
+                        kw = {k.arg: ast.unparse(k.value) for k in call.keywords}
+                        assert kw.get("buffer") != "nl.sbuf", (
+                            f"L{call.lineno}: SBUF alloc inside nl.fori_loop body/helper `{node.name}` (NCC_IGCA040 risk!)"
+                        )
+                    if call.func.attr == "register_alloc":
+                        raise AssertionError(
+                            f"L{call.lineno}: register_alloc inside nl.fori_loop body/helper `{node.name}`!"
+                        )
 
     # All 10 top-level entry points have distinct qualnames & distinct source-salted NEFF keys (B03!)
     mod = load_v27_nki_module()

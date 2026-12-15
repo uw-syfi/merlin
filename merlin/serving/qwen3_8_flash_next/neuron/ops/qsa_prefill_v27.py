@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import Counter
 import math
+import time
 
 import torch
 import torch.nn.functional as F
@@ -571,9 +572,13 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
     aux, nch = V2.build_front_v2_aux(positions, seq_end, sh_t, NL, W)
     ro = torch.tensor([[0]], dtype=torch.int32)
     wo = torch.tensor([[0]], dtype=torch.int32)
+    t_m = time.time()
+    log(f"v27_self_test NL={NL} [1/4 K_SA_V27] compile...")
     run_sa = cf(lambda qi, cp, lc, ax, r_, w_, nc: v27_kernel("scores_topk", kernels)(qi, cp, lc, ax, r_, w_, nc))
+    log(f"v27_self_test NL={NL} [1/4 K_SA_V27] run (wrap {time.time() - t_m:.1f}s)...")
     cand_g = run_sa(q_idx.reshape(T, 512).to(device), comp.to(device), lbt_col.to(device),
                     aux.to(device), ro.to(device), wo.to(device), nch.to(device)).cpu()
+    log(f"v27_self_test NL={NL} [1/4 K_SA_V27] done ({time.time() - t_m:.1f}s)")
     cand_r = V2.scores_topk_v2_ref(q_idx, comp, lbt, positions, seq_end, shard, shard, window)
     sa_bad = sum(
         1 for r in range(cand_g.shape[0] // 2)
@@ -603,9 +608,12 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
 
     # ---- 2. C=16k sel_to_gb + masked_chunk (when NL == 2048 and window >= 128)
     if NL == 2048 and window >= 128:
+        t_m = time.time()
+        log(f"v27_self_test NL={NL} [2a/4 sel_to_gb] compile+run...")
         run_s2g = cf(lambda sg_, lb_, p_, se_, s_: v27_kernel("sel_to_gb", kernels)(sg_, lb_, p_, se_, s_))
         gb_g = run_s2g(sel_gid.to(device), lbt.to(device), positions.view(T, 1).to(device),
                        seq_end.view(W, 1).to(device), sh_t.to(device)).cpu()
+        log(f"v27_self_test NL={NL} [2a/4 sel_to_gb] done ({time.time() - t_m:.1f}s)")
         gb_r = sel_to_gb_v27_ref(sel_gid, lbt, positions.view(T, 1), seq_end.view(W, 1), shard)
         gb_bad = int((gb_g != gb_r).sum().item())
         report["sel_to_gb_bad"] = gb_bad
@@ -615,12 +623,15 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
         prel = (positions.to(torch.int32) - shard * Q.BLOCK_SIZE).to(torch.float32).view(T, 1)
         ntw = build_v27_ntile_w(positions, seq_end, sh_t, W, LB, KB=2048)
         q12_s = (q12 * (1.0 / math.sqrt(HD))).to(torch.bfloat16)
+        t_m = time.time()
+        log(f"v27_self_test NL={NL} [2b/4 masked_chunk] compile+run...")
         run_mc = cf(lambda q_, kp_, vp_, lb_, g_, pr_, nt_: v27_kernel("masked_chunk", kernels)(
             q_, kp_, vp_, lb_, g_, pr_, nt_))
         om, mm, lm = (t.cpu() for t in run_mc(
             q12_s.to(device), k_pool.to(device), v_pool.to(device), lbt.to(device),
             gb_g.to(device), prel.to(device), ntw.to(device),
         ))
+        log(f"v27_self_test NL={NL} [2b/4 masked_chunk] done ({time.time() - t_m:.1f}s)")
         or_, mr_, lr_ = union_attn_v27_ref(q12, k_pool, v_pool, lbt, positions, seq_end, sel_gid, shard, W)
         ok_rows = (lr_ > 0)
         m_err_mc = float((mm[ok_rows] - mr_[ok_rows]).abs().max().item()) if ok_rows.any() else 0.0
@@ -643,21 +654,27 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
 
     # ---- 3. TR=32 K_PREP_PLAN_V27 + K_ATTN_V27
     nh_t = build_v27_n_halves(positions, seq_end, NL, W)
+    t_m = time.time()
+    log(f"v27_self_test NL={NL} [3a/4 prep_plan] compile+run (nh={int(nh_t.item())})...")
     run_pp = cf(lambda sg_, lb_, p_, se_, s_, nh_: v27_kernel("prep_plan", kernels)(sg_, lb_, p_, se_, s_, nh_))
     G_tr, V_tr, ntr, ntp = (t.cpu() for t in run_pp(
         sel_gid.to(device), lbt.to(device), positions.view(T, 1).to(device),
         seq_end.view(W, 1).to(device), sh_t.to(device), nh_t.to(device),
     ))
+    log(f"v27_self_test NL={NL} [3a/4 prep_plan] done ({time.time() - t_m:.1f}s)")
     pp_chk = verify_prep_plan_v27(G_tr, V_tr, ntr, ntp, sel_gid, lbt, positions, seq_end, shard)
     report["prep_plan"] = pp_chk
 
     q12_s = (q12 * (1.0 / math.sqrt(HD))).to(torch.bfloat16)
+    t_m = time.time()
+    log(f"v27_self_test NL={NL} [3b/4 union_attn] compile+run...")
     run_ua = cf(lambda q_, kp_, vp_, g_, v_, nr_, np_: v27_kernel("union_attn", kernels)(
         q_, kp_, vp_, g_, v_, nr_, np_))
     ou, mu, lu = (t.cpu() for t in run_ua(
         q12_s.to(device), k_pool.to(device), v_pool.to(device),
         G_tr.to(device), V_tr.to(device), ntr.to(device), ntp.to(device),
     ))
+    log(f"v27_self_test NL={NL} [3b/4 union_attn] done ({time.time() - t_m:.1f}s)")
     or_, mr_, lr_ = union_attn_v27_ref(q12, k_pool, v_pool, lbt, positions, seq_end, sel_gid, shard, W)
     ok_rows = (lr_ > 0)
     m_err = float((mu[ok_rows] - mr_[ok_rows]).abs().max().item()) if ok_rows.any() else 0.0
@@ -678,6 +695,8 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
 
     # ---- 4. Fused Merge+Gate (`pack_olm` + `a2a` & `ag1`, unscaled & scaled)
     if T % 256 == 0:
+        t_m = time.time()
+        log(f"v27_self_test NL={NL} [4/4 pack_olm+merge_gate] compile+run...")
         o1 = torch.randn_like(ou) * 0.3
         m1 = torch.randn_like(mu) * 2.0
         l1 = torch.rand_like(lu) * 5.0 + 0.1
