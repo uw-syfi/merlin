@@ -1812,7 +1812,7 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str, select_rows: bool = True, s
           "embed")
     prev = b.layer("mtp", mw, "mtp.s0", compact_L=compact_L)
     if front_only:
-        return _front_only(b.st, ecfg.world if b.lay.split else 0)
+        return _front_only(b.st, ecfg.world if b.lay.split else 0, split_front=bool(b.v27_front or b.v2_front))
     b.head(prev, "w.Lmtp.final_hc", layer="mtp_final", out="mtp.next_ids")
     if b.rsag and not b.win:
         b.add("Lmtp.full", "all_gather", lambda env: env.__setitem__("Lmtp.full", b.tp_full(env, env[prev])),
@@ -1820,16 +1820,24 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str, select_rows: bool = True, s
     return b.st
 
 
-def _front_only(st: list[Stage], world: int) -> list[Stage]:
+def _front_only(st: list[Stage], world: int, *, split_front: bool = False) -> list[Stage]:
     """The MTP window step's stages before its QSA back (the first stage reading the front's `Lmtp.q`: the one back,
     or half 0 of the split / chunk back), then a stage writing zeros as `mtp.next_ids` (int32, [world, W] when
     world, else [W]: the head's output shape, from `last_row` [W]) in the last front stage's layer / part / seg: at
     "layer" / "block" granularity it joins the front's region. It also lists as reads (unused) the kept stages'
     writes no kept stage reads (the front's q / gate / groups / valid): every region keeps an output at every
-    granularity ("op": the select / concatenation stages), none of them a region output at "layer" / "block"."""
+    granularity ("op": the select / concatenation stages), none of them a region output at "layer" / "block".
+    split_front (V2 / V2.7 batched compress_write): place `Lmtp.qsa_front` + `mtp.next_ids.front_only` in `seg + 1`
+    to avoid neuronx-cc LNC2 scheduler deadlock `[NCC_ISCH907]` (j535/j536: compiles in 1.9s, runs in 2.33ms)."""
     cut = next((k for k, s in enumerate(st) if "Lmtp.q" in s.reads), None)
     assert cut is not None and any("Lmtp.q" in s.writes for s in st[:cut]), [s.name for s in st]
     out = list(st[:cut])
+    if split_front:
+        out = [
+            Stage(s.name, s.kind, s.fn, s.reads, s.writes, s.layer, s.part, s.seg + 1)
+            if s.name == "Lmtp.qsa_front" else s
+            for s in out
+        ]
     assert not any(w.startswith(("Lmtp.ay", "Lmtp.out", "mtp.next_ids")) for s in out for w in s.writes)
     read = {r for s in out for r in s.reads}
     dead = tuple(dict.fromkeys(w for s in out for w in s.writes if w not in read))

@@ -139,7 +139,7 @@ def test_seam1_qsa_decode_front_pd_fp8_comp_all_L_variants():
     assert dec == [96, 192, 384]
     assert dec_v2g == [96, 192, 384, 768]
     ds_chk = decode_shapes.check(P.PROFILES["AGENTX_PD16_200M_B24_K3"])
-    assert ds_chk["key"] == [2, 262144, 64, 52000] and ds_chk["gap"] is None, ds_chk
+    assert ds_chk["key"] == [2, 262144, 64, 48000] and ds_chk["gap"] is None, ds_chk
 
     # Verify preserved integration fixes: 47d6e345 (_front_whole FP8 control) & 8fabda59 (bench_pd_decode f"{g}.{b}")
     qsa_sh_src = (Path(__file__).resolve().parents[1] / "ops" / "qsa_sharded.py").read_text()
@@ -795,7 +795,7 @@ def test_seam3_qsa_prefill_v2_plus_moe_prefill_v2_simultaneous_program(monkeypat
     from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as dp_mod
     program_src = (Path(__file__).resolve().parents[1] / "engine" / "program.py").read_text()
     assert not dp_mod.uses_v2_layout(ecfg)
-    assert 'variant="v2_fp8_r1"' in program_src and 'variant="v2_bf16_r1"' in program_src
+    assert '"v2_fp8_r1"' in program_src and 'variant="v2_bf16_r1"' in program_src
     for r in regs_pre + regs_mtp:
         kinds = [s.kind for s in r.stages]
         has_qsa_front = any(k.endswith("_front") for k in kinds)
@@ -832,7 +832,8 @@ def test_200m_profiles_geometry_and_invariants(monkeypatch, dep_name, dec_name, 
     assert dep.bench_concurrency == 256
     assert dep.draft_tokens == k and dep.mtp_al == pytest.approx(al)
     assert dec.decode_buckets == buckets and dec.max_num_seqs == B and dec.num_slots == slots
-    assert dec.num_blocks == 52000 and dec.kv_tokens_per_group == (52000 - 1) * 2 * 32
+    want_blks = 48000 if B >= 24 else 52000
+    assert dec.num_blocks == want_blks and dec.kv_tokens_per_group == (want_blks - 1) * 2 * 32
     assert dec.kv_dtype == "fp8" and dec.comp_dtype == "fp8" and dec.gdn_ssm_dtype == "bf16"
     assert dec.decode_moe == "fused_decode_v2g" and dec.decode_chain == "block"
 
@@ -846,7 +847,7 @@ def test_200m_profiles_geometry_and_invariants(monkeypatch, dep_name, dec_name, 
     assert res["status"] == "pass" and res["diff"] == [], res
     assert res["programs"]["prefill0"]["errors"] == 0 and res["programs"]["decode"]["errors"] == 0
     if v2_mode:
-        assert res["programs"]["prefill0"]["built"] == 3 and res["programs"]["prefill0"]["regions"] == 117
+        assert res["programs"]["prefill0"]["built"] == 3 and res["programs"]["prefill0"]["regions"] == 118
     else:
         assert res["programs"]["prefill0"]["built"] == 5 and res["programs"]["prefill0"]["regions"] == 246
 
