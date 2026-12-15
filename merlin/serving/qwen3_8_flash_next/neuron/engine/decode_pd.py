@@ -139,11 +139,12 @@ def v2_launch_rows(T: int, v2g: bool = False) -> int:
     return T // 2 if lim < T <= 2 * lim and T % 4 == 0 else T
 
 
-def v2_tag(layer, prefix: str = "") -> str:
-    """The v2 instance of a MoE block (moe_decode_fused.V2_TAGS): i(layer mod 4) for decoder layer `layer`, m1 for
-    MTP pass 1, m2..m6 for MTP passes 2..6 (the decode chain's stages renamed with prefix "p2.".."p6.")."""
+def v2_tag(layer, prefix: str = "", stride: int = 4) -> str:
+    """The v2 / v2g instance of a MoE block: i(layer mod stride) for decoder layer `layer` (stride=4 for 'block',
+    8 for 'block8', 12 for 'block12' so every in-region MoE launch has a distinct B03 __qualname__ while middle blocks
+    share one template), m1 for MTP pass 1, m2..m6 for MTP passes 2..6 (the decode chain's stages prefixed 'p2.'..)."""
     if isinstance(layer, int):
-        return f"i{layer % 4}"
+        return f"i{layer % stride}"
     if prefix:
         p = prefix.rstrip(".")
         if p.startswith("p") and p[1:].isdigit():
@@ -701,11 +702,12 @@ def g1_inputs(slots: list, acc: list, B: int, L: int, num_slots: int) -> dict:
     return {"g1_slots": s, "g1_crd": crd, "g1_cwr": cwr, "g1_sel": sel}
 
 
-def g1_tag(layer, chunk: int = 0) -> str:
-    """B03-distinct gdn_core_tkg instance tag for GDN layer `layer` (mod 4 inside a 4-layer decode block region) and
-    sub-batch chunk `chunk` (0 -> g0..g2, 1 -> g0b..g2b, 2 -> g0c..g2c). Same tag order in every middle block region
-    preserves 100% region template reuse while guaranteeing zero duplicate NKI __qualname__ inside any block region."""
-    base = f"g{layer % 4}" if isinstance(layer, int) else ""
+def g1_tag(layer, chunk: int = 0, stride: int = 4) -> str:
+    """B03-distinct gdn_core_tkg instance tag for GDN layer `layer` (mod `stride` inside a decode block region:
+    4 -> g0..g2, 8 -> g0..g2/g4..g6, 12 -> g0..g2/g4..g6/g8..g10) and sub-batch chunk `chunk` (0 -> '', 1 -> 'b',
+    2 -> 'c'). Same tag order in every middle block region preserves 100% region template reuse while guaranteeing
+    zero duplicate NKI __qualname__ inside any block region."""
+    base = f"g{layer % stride}" if isinstance(layer, int) else ""
     if chunk == 0:
         return base
     sfx = ("", "b", "c")[chunk] if chunk < 3 else f"c{chunk}"

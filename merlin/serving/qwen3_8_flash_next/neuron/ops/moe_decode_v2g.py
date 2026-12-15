@@ -77,8 +77,9 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_v2g_nki as K
 
 NPROG = 2  # the kernel's LNC2 grid
 TAGS = ("i0", "i1", "i2", "i3", "m1", "m2")  # default K<=2 tags (checked by V2_REGIONS / v2g self-test)
+COARSE_TAGS = ("i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11")  # block8 (i0..i7) & block12 (i0..i11) B03 tags
 MTP_EXTRA_TAGS = ("m3", "m4", "m5", "m6")  # extra MTP draft passes for K=3..6 (decode_pd.v2_tag)
-ALL_TAGS = TAGS + MTP_EXTRA_TAGS
+ALL_TAGS = TAGS + COARSE_TAGS + MTP_EXTRA_TAGS
 SLICE2_TAGS = tuple(f"{t}b" for t in ALL_TAGS)  # second slice when T > MAX_T (1024): distinct qualname inside a region
 def served_spec(name: str | None = None) -> tuple[str, str, bool, bool]:
     """Resolve (served, check, v2_layout, hot2) for a v2g served variant name (default: FLASHNEXT_V2G_SERVED env or

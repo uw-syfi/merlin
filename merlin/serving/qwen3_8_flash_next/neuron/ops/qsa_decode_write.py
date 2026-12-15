@@ -42,7 +42,7 @@ def _make_kernels() -> dict:
         from . import qsa_decode_write_nki as K
     except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
         return {}
-    return {
+    out = {
         "raw_gather": wrap_nki(nki.jit(K.qsa_dec_raw_gather)),
         "write_kvrc": wrap_nki(nki.jit(K.qsa_dec_cache_write_kvrc)),
         "write_kvrc_scaled": wrap_nki(nki.jit(K.qsa_dec_cache_write_kvrc_scaled)),
@@ -64,6 +64,49 @@ def _make_kernels() -> dict:
         "post_kvr_scaled_s4": wrap_nki(nki.jit(K.qsa_dec_post_proj_write_kvr_scaled_s4)),
         "qkv_gemm": wrap_nki(nki.jit(K.qsa_dec_qkv_gemm)),
     }
+    # Distinct B03 __qualname__ instances (q1, q2) for coarse decode regions (block8 / block12) with 2..3 QSA fronts.
+    for q in (1, 2):
+        for nm, fn in (("post_kvrc_s2", K.qsa_dec_post_proj_write_kvrc_s2),
+                       ("post_kvrc_hwdge_s2", K.qsa_dec_post_proj_write_kvrc_hwdge_s2)):
+            def _m13(f=fn, tag=f"{fn.__name__}_q{q}"):
+                def _k(all_out, rope_tab, lbt, positions, shard_sink, q_norm, k_norm, idx_q_ln, idx_k_ln,
+                       k_pool, v_pool, raw_pool, comp_pool):
+                    return f(all_out, rope_tab, lbt, positions, shard_sink, q_norm, k_norm, idx_q_ln, idx_k_ln,
+                             k_pool, v_pool, raw_pool, comp_pool)
+                _k.__name__ = _k.__qualname__ = tag
+                return _k
+            out[f"{nm}_q{q}"] = wrap_nki(nki.jit(_m13()))
+        for nm, fn in (("post_kvrc_scaled_s2", K.qsa_dec_post_proj_write_kvrc_scaled_s2),
+                       ("post_kvrc_scaled_hwdge_s2", K.qsa_dec_post_proj_write_kvrc_scaled_hwdge_s2)):
+            def _m14(f=fn, tag=f"{fn.__name__}_q{q}"):
+                def _k(all_out, rope_tab, lbt, positions, shard_sink, q_norm, k_norm, idx_q_ln, idx_k_ln,
+                       k_pool, v_pool, raw_pool, comp_pool, inv_kv):
+                    return f(all_out, rope_tab, lbt, positions, shard_sink, q_norm, k_norm, idx_q_ln, idx_k_ln,
+                             k_pool, v_pool, raw_pool, comp_pool, inv_kv)
+                _k.__name__ = _k.__qualname__ = tag
+                return _k
+            out[f"{nm}_q{q}"] = wrap_nki(nki.jit(_m14()))
+        for nm, fn in (("post_kvrc_cs_s2", K.qsa_dec_post_proj_write_kvrc_cs_s2),
+                       ("post_kvrc_hwdge_cs_s2", K.qsa_dec_post_proj_write_kvrc_hwdge_cs_s2)):
+            def _m15(f=fn, tag=f"{fn.__name__}_q{q}"):
+                def _k(all_out, rope_tab, lbt, positions, shard_sink, q_norm, k_norm, idx_q_ln, idx_k_ln,
+                       k_pool, v_pool, raw_pool, comp_pool, comp_slot, row_comp_slots):
+                    return f(all_out, rope_tab, lbt, positions, shard_sink, q_norm, k_norm, idx_q_ln, idx_k_ln,
+                             k_pool, v_pool, raw_pool, comp_pool, comp_slot, row_comp_slots)
+                _k.__name__ = _k.__qualname__ = tag
+                return _k
+            out[f"{nm}_q{q}"] = wrap_nki(nki.jit(_m15()))
+        for nm, fn in (("post_kvrc_scaled_cs_s2", K.qsa_dec_post_proj_write_kvrc_scaled_cs_s2),
+                       ("post_kvrc_scaled_hwdge_cs_s2", K.qsa_dec_post_proj_write_kvrc_scaled_hwdge_cs_s2)):
+            def _m16(f=fn, tag=f"{fn.__name__}_q{q}"):
+                def _k(all_out, rope_tab, lbt, positions, shard_sink, q_norm, k_norm, idx_q_ln, idx_k_ln,
+                       k_pool, v_pool, raw_pool, comp_pool, comp_slot, row_comp_slots, inv_kv):
+                    return f(all_out, rope_tab, lbt, positions, shard_sink, q_norm, k_norm, idx_q_ln, idx_k_ln,
+                             k_pool, v_pool, raw_pool, comp_pool, comp_slot, row_comp_slots, inv_kv)
+                _k.__name__ = _k.__qualname__ = tag
+                return _k
+            out[f"{nm}_q{q}"] = wrap_nki(nki.jit(_m16()))
+    return out
 
 
 _KERNELS = _make_kernels()  # built at import time: defining an nki.jit kernel while dynamo traces fails
@@ -180,11 +223,13 @@ def qkv_gemm(x: torch.Tensor, w_t: torch.Tensor) -> torch.Tensor:
 def post_proj_write(all_out: torch.Tensor, w: dict, cache: dict, rope_tab: torch.Tensor,
                     positions: torch.Tensor, lbt: torch.Tensor, shard: torch.Tensor, *,
                     kv_shards: int, sink_block: int, write_comp: bool = True, hwdge: bool = False,
-                    k_scale: float = 1.0, v_scale: float = 1.0, comp_slots: torch.Tensor | None = None):
+                    k_scale: float = 1.0, v_scale: float = 1.0, comp_slots: torch.Tensor | None = None,
+                    inst: int = 0):
     """Run fused LNC2 post-GEMM QSA kernel -> `(q, q_idx, sync)` (`write_comp=True`) or
     `(q, q_idx, comp, comp_wslots, sync)` (`write_comp=False`). When `comp_slots` (`[B]` int32) and
     `cache["comp_slot"]` are provided with `write_comp=True` and `kv_shards=2`, also mirrors completed own-shard
-    compressed groups into `cache["comp_slot"][slot, lb, g % 8]` (F3)."""
+    compressed groups into `cache["comp_slot"][slot, lb, g % 8]` (F3). `inst` (0..2) selects a B03-distinct
+    `__qualname__` instance for coarse regions (`block8` / `block12`) holding multiple QSA fronts."""
     R = all_out.shape[0]
     pos_i = positions.reshape(R, 1).to(torch.int32).contiguous()
     lbt_i = lbt.reshape(R, -1).to(torch.int32).contiguous()
@@ -201,6 +246,8 @@ def post_proj_write(all_out: torch.Tensor, w: dict, cache: dict, rope_tab: torch
     hw_sfx = "_hwdge" if (hwdge and write_comp) else ""
     cs_sfx = "_cs" if write_cs else ""
     key = f"post_{kind}{sc_sfx}{hw_sfx}{cs_sfx}_s{kv_shards}"
+    if inst > 0 and f"{key}_q{inst}" in _KERNELS:
+        key = f"{key}_q{inst}"
     args = [all_out.contiguous(), rope_tab.contiguous(), lbt_i, pos_i, shard_sink, qn, kn, iq, ik,
             cache["k"], cache["v"], cache["raw"]]
     if write_comp:

@@ -171,12 +171,26 @@ GDN_G1_VARIANT_ENV = "FLASHNEXT_GDN_G1_VARIANT"
 # tp divides HC=4 (e.g. TP4: 1 stream/rank -> 4x smaller key_w & conv pool, -45.8 MB HBM/rank, 1 small TP all_gather).
 PLE_TP_SHARD_ENV = "FLASHNEXT_PLE_TP_SHARD"
 
-GRANULARITIES = ("op", "mixer", "layer", "block", "block_front", "step")
+GRANULARITIES = ("op", "mixer", "layer", "block", "block_front", "block_mtp", "block8", "block12", "step")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
-# [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 regions per step; the 11 middle
-# regions share one graph. Fewest launches; biggest compiles.
+# [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 target regions (+ 7 MTP at K=3 =
+# 20 regions); the 11 middle regions share one graph.
+# "block_mtp": identical 4-layer target blocks as "block", but fuses each MTP pass's QSA front+back (17 regions at K=3).
+# "block8": 8-layer target blocks (cut at every 2nd QSA back: L7, L15, L23, L31, L39, L47) + fused MTP passes ->
+# 11 regions at K=3 (5 shared 8-layer middle blocks; 7 unique NEFF templates; distinct B03 tags per in-region launch).
+# "block12": 12-layer target blocks (cut at L11, L23, L35, L47) + fused MTP passes -> 9 regions at K=3 (3 shared
+# 12-layer middle blocks; 7 unique NEFF templates).
 # "step": the whole forward in one region (the decode chain at one NEFF per step: plan 56 job 2).
 DECODE_PHASES = ("decode", "mtp_decode")  # the forwards EngineConfig.decode_granularity applies to
+
+
+def block_stride(granularity: str | None) -> int:
+    """Target layers per decode block region: 8 for 'block8', 12 for 'block12', else 4."""
+    if granularity == "block8":
+        return 8
+    if granularity == "block12":
+        return 12
+    return 4
 MAX_PREFILL_WAIT_LAG = 16  # well under NRT's 63 queued executions per core (lag + 1 are queued at most)
 
 

@@ -230,7 +230,7 @@ def _mirror_comp_slot(cache: dict, comp: torch.Tensor, positions: torch.Tensor, 
 
 
 def _decode_project_write(x, w, cache, rope_tab, positions, lbt, shard, *, nki_write: str | bool = "auto",
-                          comp_slots=None):
+                          comp_slots=None, inst: int = 0):
     """Decode-fast `_project_write` (Tq == 1, n_groups == 1, seq_end == positions + 1):
     - When `FLASHNEXT_QSA_DEC_WRITE_NKI` in `{"fused", "fused_hwdge", "fused_kvr"}` (and packed `qkv_idx_proj[_t]`):
       ONE GEMM (`torch.matmul(x, w["qkv_idx_proj_t"])` / `F.linear` / `qsa_dec_qkv_gemm`) -> ONE fused LNC2 NKI kernel
@@ -258,7 +258,7 @@ def _decode_project_write(x, w, cache, rope_tab, positions, lbt, shard, *, nki_w
             all_out, w, cache, rope_tab, positions, lbt, shard,
             kv_shards=KV_SHARDS, sink_block=SINK_BLOCK,
             write_comp=(m != "fused_kvr"), hwdge=(m == "fused_hwdge"),
-            k_scale=Q.KV_K_SCALE, v_scale=Q.KV_V_SCALE, comp_slots=comp_slots,
+            k_scale=Q.KV_K_SCALE, v_scale=Q.KV_V_SCALE, comp_slots=comp_slots, inst=inst,
         )
         if m == "fused_kvr":
             q, q_idx, comp, comp_wslots, _sync = out
@@ -323,13 +323,13 @@ def _decode_project_write(x, w, cache, rope_tab, positions, lbt, shard, *, nki_w
 
 
 def _project_write(x, w, cache, rope_tab, positions, pos, lbt, shard, tvalid, g_first, n_groups, seq_end,
-                   defer_kv=False, nki_write: str | bool = "auto", comp_slots=None):
+                   defer_kv=False, nki_write: str | bool = "auto", comp_slots=None, inst: int = 0):
     """Projections + owner-only k / v writes, compressed keys and raw-key ring -> q, gate, q_idx. defer_kv: no k / v
     write; also returns (slots, k, v) for the caller's one write over every window (`write_kv`; plan 53 "kv_once":
     the front itself never reads k / v, so the pools come out bit-identical)."""
     if pos.shape[1] == 1 and n_groups == 1 and tvalid is None and not defer_kv:
         return _decode_project_write(x, w, cache, rope_tab, positions, lbt, shard, nki_write=nki_write,
-                                     comp_slots=comp_slots)
+                                     comp_slots=comp_slots, inst=inst)
     cos, sin = Q.rope_lookup(rope_tab, positions)
     q, k, v, gate, q_idx, raw_k = Q.qsa_and_indexer_project(x, w, cos, sin)
     slots, _ = local_token_slots(lbt, pos, shard, tvalid)
@@ -1468,12 +1468,13 @@ def decode_attn_args(q12, cache, lbt, groups, valid):
             groups.reshape(B, K_SEL + 1).to(torch.int32).contiguous(), valid.reshape(B, -1).to(torch.bfloat16))
 
 
-def decode_partials_nki(q12, cache, lbt, groups, valid, *, return_stats: bool = False, g_count=None):
+def decode_partials_nki(q12, cache, lbt, groups, valid, *, return_stats: bool = False, g_count=None, inst: int = 0):
     """The rank's softmax partials (m, l [B, 12], o [B, 12, 256] fp32: `_partial` over the selected slots) from the
     NKI attention kernel (`Q3.2_fast_setup` when `FLASHNEXT_QSA_DEC_ATTN_FAST` is enabled (default `"1"`), else
     `qsa_sharded_decode_nki.qsa_decode_attn`), ONE launch up to ATTN_KERNEL_ROWS = 128 rows: B24 K=3 R=96, B32 K=3
     R=128; if B > 128 splits into chunks with distinct B03 __qualname__ entries. q12 [B, 12, 256] bf16; groups
-    [B, 1, 513]; valid [B, 1, 2052]; optional g_count [B] int32.
+    [B, 1, 513]; valid [B, 1, 2052]; optional g_count [B] int32; `inst` (0..2) selects B03-distinct `__qualname__`
+    entries when multiple QSA backs share one coarse region (`block8` / `block12`).
     When `return_stats=True`, returns `(m, l, o, st_raw)` where `st_raw` is the raw `[2, B * H]` stats tensor on an
     unpadded single-launch call (zero copy into `qsa_dec_pack_olm_s2`), else `None`."""
     B, H, _ = q12.shape
@@ -1483,13 +1484,15 @@ def decode_partials_nki(q12, cache, lbt, groups, valid, *, return_stats: bool = 
     want_fast = dec_attn_fast_enabled()
     has_gc = g_count is not None
     gc_i32 = g_count.reshape(B).to(torch.int32).contiguous() if has_gc else None
+    n_ch = len(launches)
     for ci, (r, n, m) in enumerate(launches):
         a = decode_attn_args(_rows(q12, r, n, m), cache, _rows(lbt, r, n, m), _rows(groups, r, n, m),
                              _rows(valid, r, n, m))
         if has_gc:
             a = a + (_rows(gc_i32, r, n, m),)
         use_fast = want_fast and m <= ATTN_KERNEL_ROWS and (m % 2 == 0)
-        table, kname = _select_decode_attn_kernel(ci, use_fast=use_fast, has_g_count=has_gc)
+        slot_id = inst * n_ch + ci
+        table, kname = _select_decode_attn_kernel(slot_id, use_fast=use_fast, has_g_count=has_gc)
         kern = table.get(kname)
         if kern is None:
             raise RuntimeError(
@@ -1504,7 +1507,7 @@ def decode_partials_nki(q12, cache, lbt, groups, valid, *, return_stats: bool = 
     return _cat(ms), _cat(ls), _cat(os_)
 
 
-def attention_nki(q, cache, lbt, positions, groups, valid, shard, ag, rs, *, g_count=None):
+def attention_nki(q, cache, lbt, positions, groups, valid, shard, ag, rs, *, g_count=None, inst: int = 0):
     """`attention`'s sparse decode (Tq = 1) with the rank's partials from the NKI attention kernel
     (`decode_partials_nki`), then the unchanged LSE merge. q [B, 1, 3, D] -> [B, 1, 3, D] (bf16)."""
     B, Tq, hl, D = q.shape
@@ -1513,7 +1516,7 @@ def attention_nki(q, cache, lbt, positions, groups, valid, shard, ag, rs, *, g_c
     q12 = _gather_q(q.reshape(B, hl, D), ag)                             # [B, 12, D]
     if ks != 1.0:
         q12 = (q12.float() * ks).to(q12.dtype)
-    m, l, o = decode_partials_nki(q12, cache, lbt, groups, valid, g_count=g_count)
+    m, l, o = decode_partials_nki(q12, cache, lbt, groups, valid, g_count=g_count, inst=inst)
     out = _merge(m, l, o, ag, rs)                                        # [B, 3, D] fp32
     if vs != 1.0:
         out = out * vs
@@ -2803,7 +2806,7 @@ def prefill_front_select(scores, positions, block_table, kv_shard, tp_rank, *, a
 
 
 def decode_front_write(x, w, cache, rope_tab, positions, block_tables, kv_shard, *, scores_impl="torch",
-                       comp_slots=None):
+                       comp_slots=None, inst: int = 0):
     """Projections + owner-only KV / raw / comp writes of `decode_front` -> (q, gate, q_idx).
     Separated from `decode_front_select` so decode-chain MTP pass-1 compaction (`program.build_chain_stages`) writes
     all B*L rows into `qsa_cache.Lmtp` before compacting `(q, gate, q_idx)` to the B accepted rows."""
@@ -2812,11 +2815,11 @@ def decode_front_write(x, w, cache, rope_tab, positions, block_tables, kv_shard,
     g_first = ((positions.long() + 1) // Q.RATIO - 1).clamp_min(0)
     nki_write = "auto" if scores_impl in ("nki", "fused_pd") else "kvr"
     return _project_write(x, w, cache, rope_tab, positions, pos, block_tables, kv_shard, None, g_first, 1,
-                          positions.long() + 1, nki_write=nki_write, comp_slots=comp_slots)
+                          positions.long() + 1, nki_write=nki_write, comp_slots=comp_slots, inst=inst)
 
 
 def decode_front_select(q_idx, cache, positions, block_tables, kv_shard, *, ag, gid_tab, select_impl="nki",
-                        scores_impl="torch", front_L=None, comp_slots=None):
+                        scores_impl="torch", front_L=None, comp_slots=None, inst: int = 0):
     """Selection half of `decode_front` on `(q_idx, cache["comp"], positions, block_tables)` -> (groups, valid).
     Takes `q_idx` only (no pass-through `q` / `gate`) so region boundaries at `block_front` / `op` granularities carry
     zero unmodified tensors."""
@@ -2828,7 +2831,7 @@ def decode_front_select(q_idx, cache, positions, block_tables, kv_shard, *, ag, 
             raise ValueError(f"decode_front_pd: {B} rows x {block_tables.shape[-1]} local blocks at kv_shards "
                              f"{KV_SHARDS} is outside the fused front's envelope")
         return _FPD.front_select(q_idx, cache["comp"], block_tables, positions, gid_tab, ag, L=front_L,
-                                 comp_slot=cache.get("comp_slot"), comp_slots=comp_slots)
+                                 comp_slot=cache.get("comp_slot"), comp_slots=comp_slots, inst=inst)
     pos = positions.view(B, 1)
     sel, topk_fn, count_fn = decode_selection(B, select_impl)
     if scores_impl == "nki":
@@ -2848,7 +2851,7 @@ def decode_front_select(q_idx, cache, positions, block_tables, kv_shard, *, ag, 
 
 
 def decode_front(x, w, cache, rope_tab, positions, block_tables, kv_shard, *, ag, gid_tab, select_impl="nki",
-                 scores_impl="torch", comp_slots=None):
+                 scores_impl="torch", comp_slots=None, inst: int = 0):
     """B rows, one token each; block_tables [B, C // 128] LOCAL tables (padding rows: all NULL); gid_tab: the rank's
     resident fp32 gid table (>= C / 16 entries). -> q, gate, groups [B, 1, 513 | 1], valid [B, 1, 2052 | 4].
     scores_impl "nki": the masked indexer values from the NKI scores kernel (`decode_masked_nki`, B <= 64), then
@@ -2857,16 +2860,17 @@ def decode_front(x, w, cache, rope_tab, positions, block_tables, kv_shard, *, ag
     (`qsa_decode_front_pd.decode_front_pd`), the "nki" + "radix" outputs bit for bit (valid as bf16 0 / 1)."""
     if scores_impl == "fused_pd":
         return _FPD.decode_front_pd(x, w, cache, rope_tab, positions, block_tables, kv_shard, ag=ag, gid_tab=gid_tab,
-                                    comp_slots=comp_slots)
+                                    comp_slots=comp_slots, inst=inst)
     q, gate, q_idx = decode_front_write(x, w, cache, rope_tab, positions, block_tables, kv_shard,
-                                        scores_impl=scores_impl, comp_slots=comp_slots)
+                                        scores_impl=scores_impl, comp_slots=comp_slots, inst=inst)
     groups, valid = decode_front_select(q_idx, cache, positions, block_tables, kv_shard, ag=ag, gid_tab=gid_tab,
-                                        select_impl=select_impl, scores_impl=scores_impl, comp_slots=comp_slots)
+                                        select_impl=select_impl, scores_impl=scores_impl, comp_slots=comp_slots,
+                                        inst=inst)
     return q, gate, groups, valid
 
 
 def decode_back(q, gate, groups, valid, cache, positions, block_tables, kv_shard, o_w, *, ag, rs, attn_impl="torch",
-                a2a=None, o_w_t=None, back_nki: str | None = None, g_count=None):
+                a2a=None, o_w_t=None, back_nki: str | None = None, g_count=None, inst: int = 0):
     """attn_impl "nki": the sparse decode attention kernel (`attention_nki`, B even <= 128); the dense regime keeps
     `attention`. Opt-in `FLASHNEXT_QSA_DEC_BACK_NKI` (or `back_nki`) fuses LSE merge + `sigmoid(gate)` [+ `o_proj`]."""
     B = q.shape[0]
@@ -2881,12 +2885,12 @@ def decode_back(q, gate, groups, valid, cache, positions, block_tables, kv_shard
             if ks != 1.0:
                 q12 = (q12.float() * ks).to(q12.dtype)
             m, l, o, st_raw = decode_partials_nki(
-                q12, cache, block_tables, groups, valid, return_stats=True, g_count=g_count,
+                q12, cache, block_tables, groups, valid, return_stats=True, g_count=g_count, inst=inst,
             )
             if _DB.can_use(o, gate, o_w, bm, kv_shards=KV_SHARDS, has_a2a=(a2a is not None)):
                 return _DB.merge_gate_output(
                     m, l, o, gate, o_w, kv_shard, ag=ag, rs=rs, a2a=a2a,
-                    stats=st_raw, v_scale=vs, o_w_t=o_w_t, kv_shards=KV_SHARDS, mode_str=bm,
+                    stats=st_raw, v_scale=vs, o_w_t=o_w_t, kv_shards=KV_SHARDS, mode_str=bm, inst=inst,
                 )
             out = _merge(m, l, o, ag, rs)
             if vs != 1.0:
@@ -2895,11 +2899,12 @@ def decode_back(q, gate, groups, valid, cache, positions, block_tables, kv_shard
     if sparse_nki:
         if g_count is not None:
             attn = attention_nki(
-                q[:, None], cache, block_tables, positions.view(B, 1), groups, valid, kv_shard, ag, rs, g_count=g_count,
+                q[:, None], cache, block_tables, positions.view(B, 1), groups, valid, kv_shard, ag, rs,
+                g_count=g_count, inst=inst,
             )
         else:
             attn = attention_nki(
-                q[:, None], cache, block_tables, positions.view(B, 1), groups, valid, kv_shard, ag, rs,
+                q[:, None], cache, block_tables, positions.view(B, 1), groups, valid, kv_shard, ag, rs, inst=inst,
             )
     else:
         attn = attention(q[:, None], cache, block_tables, positions.view(B, 1), groups, valid, kv_shard, ag, rs)

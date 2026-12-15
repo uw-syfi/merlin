@@ -114,6 +114,8 @@ class Plan:
 class PDDecodeLookahead:
     """step_loop.run_lookahead's eight hooks over a PDDecodeScheduler (module docstring)."""
 
+    book_after_exchange = True  # exchange before chip-local st.issue() to avoid 28-rank gloo stalls
+
     def __init__(self, sched):
         assert sched.stager is not None, "the lookahead loop serves the async hand-off only"
         self.sc = sched
@@ -123,9 +125,17 @@ class PDDecodeLookahead:
         self.inflight = None  # the launched plan whose ids are not read back yet
         self.dead_rids: set = set()  # finished by the last read-back: dropped from the next launch
         self.last_launch = None
+        self._ucache: dict[int, dict[int, float]] = {}  # persistent per-rid sampling uniforms (incremental advance)
         self.counters = dict(plans=0, dead_rows=0, all_dead_steps=0, deferred_cancels=0, early_cancels=0)
         self.samples = {k: collections.deque(maxlen=4096) for k in (
-            "period_ms", "launch_ms", "wait_ms", "serial_ms", "late_ms", "side_ms", "schedule_ms")}
+            "period_ms", "launch_ms", "wait_ms", "serial_ms", "late_ms", "side_ms", "schedule_ms",
+            "exch_ms", "book_ms", "prep_ms", "bg_ms")}
+
+    def record_side(self, name: str, ms: float) -> None:
+        """Record a sub-timer inside `side_ms` (`exch_ms`, `book_ms`, `prep_ms`, `bg_ms`)."""
+        q = self.samples.get(name)
+        if q is not None:
+            q.append(ms)
 
     # ------------------------------------------------------------------------------------------ hooks
     def idle(self) -> bool:
@@ -191,12 +201,33 @@ class PDDecodeLookahead:
         L, inf = self.L, self.inflight
         pend = set() if inf is None else {id(s.req) for d in inf.live for s in d}
         p.prep = self.eng.decode_prepare([[s.req for s in d] for d in p.dec], pending=pend)
-        sc, memo = self.sc, {}
-        for d in p.dec:
+        sc = self.sc
+        ucache = self._ucache
+        own_only = bool(getattr(self.eng, "_own_sampling_only", False))
+        groups = (p.dec[self.eng.own],) if own_only else p.dec
+        memo = {}
+        live_rids = set()
+        for d in groups:
             for s in d:
                 if s.temperature > 0.0:  # output indices n_out .. n_out + 2L - 1 cover the launch's n_out + L rows
+                    rid = s.rid
+                    live_rids.add(rid)
+                    lo, hi = s.n_out, s.n_out + 2 * L
+                    m = ucache.get(rid)
+                    if m is None:
+                        m = {}
+                        ucache[rid] = m
+                    elif len(m) > 2 * L:
+                        m = {i: v for i, v in m.items() if i >= lo}
+                        ucache[rid] = m
                     key = sc._key(s)
-                    memo[s.rid] = {i: random.Random(f"{key}:{i}").random() for i in range(s.n_out, s.n_out + 2 * L)}
+                    for i in range(lo, hi):
+                        if i not in m:
+                            m[i] = random.Random(f"{key}:{i}").random()
+                    memo[rid] = m
+        if len(ucache) > len(live_rids) + 64:
+            for dead_rid in [r for r in ucache if r not in live_rids]:
+                del ucache[dead_rid]
         p.umemo = memo
 
     def _sampling(self, s, memo):
@@ -232,7 +263,13 @@ class PDDecodeLookahead:
                 al = eng.alloc(g)
                 for s in p.live[g]:
                     al.assert_writable(s.req, s.req.seq_len, s.req.seq_len + sc.span)
-            kw = dict(sampling=[[self._sampling(s, p.umemo) for s in d] for d in p.live])
+            if getattr(eng, "_own_sampling_only", False):
+                own = eng.own
+                samp_all = [None] * sc.G
+                samp_all[own] = [self._sampling(s, p.umemo) for s in p.live[own]]
+                kw = dict(sampling=samp_all)
+            else:
+                kw = dict(sampling=[[self._sampling(s, p.umemo) for s in d] for d in p.live])
             if sc.syn is not None:  # a debug "accept": "real" request keeps exact acceptance (None)
                 kw["accept"] = [[None if s.real else sc.syn.plan() for s in d] for d in p.live]
             p.launches_s = eng.launches
@@ -282,7 +319,7 @@ class PDDecodeLookahead:
     def book_step(self, p: Plan) -> None:
         """p's import round: the importing chip's cores, queued behind p's regions."""
         sc = self.sc
-        sc._issue(p.rnd)
+        sc._issue(p.rnd, step_no=p.step)
         p.rd = sc._round
 
     def readback_step(self, p: Plan) -> None:

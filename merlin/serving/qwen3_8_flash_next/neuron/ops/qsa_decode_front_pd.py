@@ -185,29 +185,32 @@ def _make_kernels():
         fn.__qualname__ = f"{name}_{tag}"
         out[name] = wrap_nki(nki.jit(fn))
         if name.startswith("qsa_dec_front_l") and not name.endswith("_scores"):
-            def _make_kf(f=fn, nm=name):
-                def _c(q_idx, comp, lbt, gid, pos):
-                    return f(q_idx, comp, lbt, gid, pos)
-                _c.__name__ = _c.__qualname__ = f"{nm}_c1_{tag}"
-                return _c
-            out[f"{name}_c1"] = wrap_nki(nki.jit(_make_kf()))
+            for sfx in ("c1", "q1", "q2"):
+                def _make_kf(f=fn, nm=name, s=sfx):
+                    def _c(q_idx, comp, lbt, gid, pos):
+                        return f(q_idx, comp, lbt, gid, pos)
+                    _c.__name__ = _c.__qualname__ = f"{nm}_{s}_{tag}"
+                    return _c
+                out[f"{name}_{sfx}"] = wrap_nki(nki.jit(_make_kf()))
         elif name in ("qsa_dec_count_emit", "qsa_dec_count_emit_compact", "qsa_dec_count_emit_v4_fori"):
-            def _make_ks(f=fn, nm=name):
-                def _c(cand, cand_all, pos, gid):
-                    return f(cand, cand_all, pos, gid)
-                _c.__name__ = _c.__qualname__ = f"{nm}_c1_{tag}"
-                return _c
-            out[f"{name}_c1"] = wrap_nki(nki.jit(_make_ks()))
+            for sfx in ("c1", "q1", "q2"):
+                def _make_ks(f=fn, nm=name, s=sfx):
+                    def _c(cand, cand_all, pos, gid):
+                        return f(cand, cand_all, pos, gid)
+                    _c.__name__ = _c.__qualname__ = f"{nm}_{s}_{tag}"
+                    return _c
+                out[f"{name}_{sfx}"] = wrap_nki(nki.jit(_make_ks()))
     for name in CONTIG_ENTRIES:
         fn = getattr(KFC, name)
         fn.__qualname__ = f"{name}_{tag}"
         out[name] = wrap_nki(nki.jit(fn))
-        def _make_kfc(f=fn, nm=name):
-            def _c(q_idx, comp_slot, seq_slots, gid, pos):
-                return f(q_idx, comp_slot, seq_slots, gid, pos)
-            _c.__name__ = _c.__qualname__ = f"{nm}_c1_{tag}"
-            return _c
-        out[f"{name}_c1"] = wrap_nki(nki.jit(_make_kfc()))
+        for sfx in ("c1", "q1", "q2"):
+            def _make_kfc(f=fn, nm=name, s=sfx):
+                def _c(q_idx, comp_slot, seq_slots, gid, pos):
+                    return f(q_idx, comp_slot, seq_slots, gid, pos)
+                _c.__name__ = _c.__qualname__ = f"{nm}_{s}_{tag}"
+                return _c
+            out[f"{name}_{sfx}"] = wrap_nki(nki.jit(_make_kfc()))
     return out
 
 
@@ -312,14 +315,15 @@ def kf_contig_args(q_idx, comp_slot, seq_slots, positions, gid_tab, NLB: int):
 
 
 def front_select(q_idx, comp, lbt, positions, gid_tab, ag, L=None, dbg=False, compact: bool | None = None,
-                 comp_slot=None, comp_slots=None):
+                 comp_slot=None, comp_slots=None, inst: int = 0):
     """K_F -> all-gather -> K_S: (groups [R, 1, 513] int32, valid [R, 1, 2052] bf16) (+ cand, masked with dbg).
     For R <= 128 (B16 K=2/3/4 -> 48/64/80, B24 K=2/3 -> 72/96, B32 K=2/3 -> 96/128): ONE K_F launch, ONE ag, ONE K_S
     launch. For R > 128 (e.g. B32 K=4 -> 160): sequence-aligned chunks around a single `ag(cand)` collective.
     When `comp_slot` and `comp_slots` are provided (F3, `FLASHNEXT_QSA_COMP_SLOT=1`), dispatches
     `qsa_dec_front_contig_l{L}` (coalesced static-HWDGE reads + `_select_v4 nosb_576`) instead of paged SWDGE K_F.
     When `compact` (default `ks_compact_enabled()`) is True, launches compacted K_S so valid own-shard groups are
-    front-packed into `[0..n_valid)` for dynamic tile skipping in `qsa_decode_attn`."""
+    front-packed into `[0..n_valid)` for dynamic tile skipping in `qsa_decode_attn`.
+    `inst` (0..2) selects a B03-distinct `__qualname__` instance for coarse regions (`block8` / `block12`)."""
     R = q_idx.shape[0]
     L = L or rows_per_seq(R)
     chunks = front_chunks(R, L)
@@ -333,10 +337,12 @@ def front_select(q_idx, comp, lbt, positions, gid_tab, ag, L=None, dbg=False, co
         kf_name = select_kf_kernel_name(L, dbg=dbg)
         seq_slots = None
         NLB = 0
-    k_kf = kernel(kf_name)[PROGRAMS]
+    kf_key = f"{kf_name}_q{inst}" if (inst > 0 and f"{kf_name}_q{inst}" in _KERNELS) else kf_name
+    k_kf = kernel(kf_key)[PROGRAMS]
     if len(chunks) == 1:
         ks_name = select_ks_kernel_name(R, compact=use_compact)
-        k_ks = kernel(ks_name)[PROGRAMS]
+        ks_key = f"{ks_name}_q{inst}" if (inst > 0 and f"{ks_name}_q{inst}" in _KERNELS) else ks_name
+        k_ks = kernel(ks_key)[PROGRAMS]
         if use_contig:
             args = kf_contig_args(q_idx, comp_slot, seq_slots, positions, gid_tab, NLB)
         else:
@@ -378,21 +384,22 @@ def front_select(q_idx, comp, lbt, positions, gid_tab, ag, L=None, dbg=False, co
     return out + (cand, torch.cat(maskeds, dim=0)) if dbg else out
 
 
-def decode_front_pd(x, w, cache, rope_tab, positions, block_tables, kv_shard, *, ag, gid_tab, comp_slots=None):
+def decode_front_pd(x, w, cache, rope_tab, positions, block_tables, kv_shard, *, ag, gid_tab, comp_slots=None,
+                    inst: int = 0):
     """`qsa_sharded.decode_front` (select "radix", scores "nki") with the fused selection: same arguments and
     outputs (valid as bf16 0 / 1). Dense buckets keep the placeholders."""
     B = x.shape[0]
     pos = positions.view(B, 1)
     g_first = ((positions.long() + 1) // Q.RATIO - 1).clamp_min(0)
     q, gate, q_idx = SH._project_write(x, w, cache, rope_tab, positions, pos, block_tables, kv_shard, None, g_first,
-                                       1, positions.long() + 1, comp_slots=comp_slots)
+                                       1, positions.long() + 1, comp_slots=comp_slots, inst=inst)
     if SH.dense(block_tables.shape[-1] * SH.TOK_PER_SB):
         return (q, gate) + SH._dummy_selection(B, 1, x.device)
     if not fused_ok(B, block_tables.shape[-1]):
         raise ValueError(f"decode_front_pd: {B} rows x {block_tables.shape[-1]} local blocks at kv_shards "
                          f"{SH.KV_SHARDS} is outside the fused front's envelope")
     groups, valid = front_select(q_idx, cache["comp"], block_tables, positions, gid_tab, ag,
-                                 comp_slot=cache.get("comp_slot"), comp_slots=comp_slots)
+                                 comp_slot=cache.get("comp_slot"), comp_slots=comp_slots, inst=inst)
     return q, gate, groups, valid
 
 

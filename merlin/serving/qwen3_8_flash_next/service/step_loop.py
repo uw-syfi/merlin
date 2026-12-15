@@ -53,20 +53,47 @@ def run_lookahead(src, exchange, on_step=None, background=None, stop=None) -> No
         return p, events, ts, t_x, len(records)
 
     def side(p) -> None:
-        """Host work while p runs on the device: p's outcome-fixed bookkeeping, then the next step."""
+        """Host work while p runs on the device: p's outcome-fixed bookkeeping, then the next step.
+        When `src.book_after_exchange` is True (PDDecodeLookahead), runs `schedule(False)` (gloo broadcast) BEFORE
+        `book_step(p)` (chip-local `st.issue()` H2D copy) so non-importing ranks do not stall behind the importing
+        chip inside the broadcast while preserving identical device queue ordering and parity."""
         nonlocal ahead
         if p.token_dep:  # a token value of p can end a row: the next step waits for p's read-back
             src.overlap["fallback"] += 1
             return
         src.overlap["ahead"] += 1
-        src.book_step(p)
+        rec = getattr(src, "record_side", None)
+        book_after = bool(getattr(src, "book_after_exchange", False))
+        if not book_after:
+            t0 = time.perf_counter()
+            src.book_step(p)
+            if rec is not None:
+                rec("book_ms", 1e3 * (time.perf_counter() - t0))
         if stop is not None and stop():
+            if book_after:
+                t0 = time.perf_counter()
+                src.book_step(p)
+                if rec is not None:
+                    rec("book_ms", 1e3 * (time.perf_counter() - t0))
             return
         ahead = schedule(False)
+        if rec is not None:
+            rec("exch_ms", 1e3 * (ahead[3] - ahead[2]))
+        if book_after:
+            t0 = time.perf_counter()
+            src.book_step(p)
+            if rec is not None:
+                rec("book_ms", 1e3 * (time.perf_counter() - t0))
         if ahead[0] is not None:
+            t0 = time.perf_counter()
             src.prepare_step(ahead[0])
+            if rec is not None:
+                rec("prep_ms", 1e3 * (time.perf_counter() - t0))
         if background is not None:
+            t0 = time.perf_counter()
             background()
+            if rec is not None:
+                rec("bg_ms", 1e3 * (time.perf_counter() - t0))
 
     while True:
         if ahead is None:

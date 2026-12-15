@@ -167,29 +167,46 @@ class RetentionTrie:
         self.n_nodes = 0
         self.version = 0
         self.pinned = [0] * alloc.shards  # nodes with pins > 0 per KV shard (their blocks are not reclaimable)
+        self._pinned_nodes: set = set()
+        self._pin_version = 0
+        self._fast_reclaim = hasattr(alloc, "trie_hold") and getattr(alloc, "counted_trie", None) is None
+        if self._fast_reclaim:
+            alloc.counted_trie = self
+        self._reclaim_cache = None  # ((trie_version, pin_version, sole_version), tuple[int, ...])
         self.counters = dict(inserts=0, inserted_blocks=0, evictions=0, matches=0, matched_tokens=0,
                              hinted_evictions=0)
 
-    def _walk(self, tokens, limit: int):
+    def _walk(self, tokens, limit: int, keys: list | None = None):
         node, path = self.root, []
         for j in range(limit // BLOCK):
-            child = node.children.get(tuple(tokens[j * BLOCK:(j + 1) * BLOCK]))
+            ch = node.children
+            if not ch:
+                break
+            if keys is not None:
+                if j == len(keys):
+                    keys.append(tuple(tokens[j * BLOCK:(j + 1) * BLOCK]))
+                key = keys[j]
+            else:
+                key = tuple(tokens[j * BLOCK:(j + 1) * BLOCK])
+            child = ch.get(key)
             if child is None:
                 break
             node = child
             path.append(node)
         return path
 
-    def match(self, tokens) -> list:
+    def match(self, tokens, keys: list | None = None) -> list:
         """The path (nodes) of the deepest retained prefix of tokens with depth < len(tokens)."""
         n = len(tokens)
-        return self._walk(tokens, ((n - 1) // BLOCK) * BLOCK if n else 0)
+        return self._walk(tokens, ((n - 1) // BLOCK) * BLOCK if n else 0, keys=keys)
 
     def pin(self, path, step: int) -> None:
         S = self.alloc.shards
         for nd in path:
             if nd.pins == 0:
                 self.pinned[nd.block % S] += 1
+                self._pinned_nodes.add(nd)
+                self._pin_version += 1
             nd.pins += 1
             nd.last = step
         if path:
@@ -203,6 +220,8 @@ class RetentionTrie:
             nd.pins -= 1
             if nd.pins == 0:
                 self.pinned[nd.block % S] -= 1
+                self._pinned_nodes.discard(nd)
+                self._pin_version += 1
 
     @staticmethod
     def hint(path) -> None:
@@ -246,7 +265,18 @@ class RetentionTrie:
             child.last = step
             node = child
         if new:
-            self.alloc.incref(new)
+            if self._fast_reclaim:
+                held = self.alloc.trie_held
+                if any(b in held for b in new):
+                    self._fast_reclaim = False
+                    self.alloc.trie_held.clear()
+                    self.alloc.sole = [0] * self.alloc.shards
+                    self.alloc.sole_version += 1
+                    self.alloc.incref(new)
+                else:
+                    self.alloc.trie_hold(new)
+            else:
+                self.alloc.incref(new)
             self.n_nodes += len(new)
             self.version += 1
             self.counters["inserts"] += 1
@@ -273,7 +303,10 @@ class RetentionTrie:
         self.leaves.discard(nd)
         if parent is not self.root and not parent.children:
             self.leaves.add(parent)
-        self.alloc.decref([nd.block])
+        if self._fast_reclaim and nd.block in self.alloc.trie_held:
+            self.alloc.trie_release([nd.block])
+        else:
+            self.alloc.decref([nd.block])
         self.n_nodes -= 1
         self.version += 1
         self.counters["evictions"] += 1
@@ -281,6 +314,20 @@ class RetentionTrie:
 
     def reclaimable(self) -> list[int]:
         """Blocks per shard that evicting every unpinned node would free (trie-only references, off pinned paths)."""
+        if self._fast_reclaim:
+            key = (self.version, self._pin_version, self.alloc.sole_version)
+            cached = self._reclaim_cache
+            if cached is not None and cached[0] == key:
+                return list(cached[1])
+            S = self.alloc.shards
+            out = list(self.alloc.sole)
+            if self._pinned_nodes:
+                refs = self.alloc.refs
+                for nd in self._pinned_nodes:
+                    if refs.get(nd.block, 0) == 1:
+                        out[nd.block % S] -= 1
+            self._reclaim_cache = (key, tuple(out))
+            return out
         S = self.alloc.shards
         out = [0] * S
         stack = list(self.root.children.values())
@@ -397,8 +444,9 @@ class PDDecodeScheduler:
                 raise ValueError(f"request {s.rid}: pd.chip {pin} outside the decode pool's {self.G} groups")
             return pin, self.tries[pin].match(s.prompt)
         best = None
+        keys: list = []
         for g in range(self.G):
-            path = self.tries[g].match(s.prompt)
+            path = self.tries[g].match(s.prompt, keys=keys)
             depth = path[-1].depth if path else 0
             load = len(self.running[g]) + len(self.importing[g]) + len(self.queue[g]) + self.announced[g]
             free = sum(self.eng.alloc(g).free_counts())
@@ -415,8 +463,9 @@ class PDDecodeScheduler:
             return
         pin = (rec.get("pd") or {}).get("chip")
         best = None
+        keys: list = []
         for g in ([pin] if pin is not None and 0 <= pin < self.G else range(self.G)):
-            path = self.tries[g].match(rec["prompt"])
+            path = self.tries[g].match(rec["prompt"], keys=keys)
             if path and path[-1].depth >= MATCH_MIN and (best is None or path[-1].depth > best[1][-1].depth):
                 best = (g, path)
         if best is not None:
@@ -612,24 +661,26 @@ class PDDecodeScheduler:
             rnd.append((work, fin))
         return rnd
 
-    def _issue(self, rnd) -> None:
+    def _issue(self, rnd, step_no: int | None = None) -> None:
         """Launch this step's round (the importing chip's cores; elsewhere a no-op): inside the decode step, after its
         launches (Engine.decode_step between=), or alone when no request runs."""
         t0 = time.perf_counter()
         st = self.stager
         pool = own = 0
         c = self.counters
+        sno = self.step_no if step_no is None else step_no
+        parity = sno % 2
         for g, (work, fin) in enumerate(rnd):
             if not work and not fin:
                 continue
             pool += len(work) * st.chunk_bytes + len(fin) * st.final_bytes
             c["async_chunks"] += len(work)
             c["async_finals"] += len(fin)
-            own += st.issue(g, work, fin, self.step_no % 2)[1]
+            own += st.issue(g, work, fin, parity)[1]
         if pool:
             c["async_rounds"] += 1
             c["async_bytes"] += pool
-        self._round = dict(step=self.step_no, pool_bytes=pool, own_bytes=own,
+        self._round = dict(step=sno, pool_bytes=pool, own_bytes=own,
                            issue_ms=round(1e3 * (time.perf_counter() - t0), 3), barrier_ms=0.0)
 
     def _retire(self, joined: list, first: list, decoded: bool, dead=None, rd=None) -> None:

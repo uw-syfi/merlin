@@ -19,6 +19,7 @@ streams, token = target output), giving d1 at the last accepted row; k-1 more si
 from __future__ import annotations
 
 import fcntl
+import gc
 import os
 import threading
 import time
@@ -113,6 +114,8 @@ class HostPieces:
             self.more = self.fn() is True
 
 class Engine:
+    _own_sampling_only = True  # decode_launch only reads sampling[self.own] (pd_decode_lookahead skips other groups)
+
     def __init__(self, ecfg: EngineConfig, rank: int, world: int, device=None, group=None, log=print):
         assert world == ecfg.world, (world, ecfg.world)
         self.ecfg, self.rank, self.world, self.log = ecfg, rank, world, log
@@ -179,6 +182,7 @@ class Engine:
                 log=lambda m: log(f"[rank {rank}] {m}"), v2=v2, decode_rows=tuple(dec) if v2 else None,
                 v2g=v2g, v2g_rows=tuple(dec_v2g) if v2g else None)  # plan 86: v2g against v2 after v2's checks
             freed = self.host_test_released = decode_pd.release_host_test()  # not needed again (plan 62 residual)
+            gc.collect()
             log(f"[rank {rank}] fused MoE self-test host operands released: {freed / 1e9:.2f} GB")
         elif moe_prefill_v2.uses(ecfg):  # Track 2C unified prefill MoE V2: device self-test on every rank
             assert self.window, "moe_routed fp8_prefill_v2: the varlen window prefill (prefill_varlen 'window')"
@@ -260,6 +264,7 @@ class Engine:
             self.qsa_decode_self_test = qsa_sh.decode_self_test(
                 self.dev, ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO), rows=self.decode_test_rows(),
                 compile_fn=rt.compile, log=log, cache=pools)
+            gc.collect()
         env = {"w.head": prog.tensors_only(W["head"]), "w.final_hc": prog.tensors_only(W["final_hc"])}
         layers = dict(W["layers"])
         if "mtp" in W:
@@ -280,6 +285,7 @@ class Engine:
             n_local = ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO)
             env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
         self.static_env = env
+        self._static_keys = frozenset(env)
         kv_dt = torch.float8_e4m3fn if ecfg.kv_dtype == "fp8" else torch.bfloat16
         comp_dt = torch.float8_e4m3fn if ecfg.comp_dtype == "fp8" else torch.bfloat16
         sparse = sorted(C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets if not qsa_sh.dense(C))
@@ -541,9 +547,16 @@ class Engine:
                 moe_esplit_pd.check_regions(regs)
             if moe_prefill_v2.uses(self.ecfg):  # one layer's V2 kernels per region (j231)
                 moe_prefill_v2.check_regions(regs)
-            self._region_cache[ck] = [prog.compile_region(r, templates=tmpl) for r in regs]
+            self._region_cache[ck] = [
+                prog.compile_region(r, templates=tmpl, static_names=getattr(self, "_static_keys", None))
+                for r in regs
+            ]
             self._release[ck] = prog.release_schedule(regs, fo)
         return self._region_cache[ck]
+
+    def direct_aot_stats(self) -> dict:
+        """Aggregate DirectAOT hit/compile/fallback statistics across all compiled regions in this engine."""
+        return prog.direct_aot_stats(r for regs in self._region_cache.values() for r in regs)
 
     def granularity_of(self, key, n: int) -> str:
         """The region granularity of forward `key` on n rows per group: the phase's (EngineConfig.granularity_for),
@@ -557,7 +570,7 @@ class Engine:
         block) or with XLA routed experts compiles, and so does B8 (T = 192). The B8 "step" chain (one region: every
         front and MoE launch of the step) fails the same way on the host."""
         g = self.ecfg.granularity_for(key[0])
-        if g == "block" and key[0] in ("decode", prog.CHAIN_PHASE) and self.lay.padded(n):
+        if g in ("block", "block_mtp", "block8", "block12") and key[0] in ("decode", prog.CHAIN_PHASE) and self.lay.padded(n):
             return "block_front"
         return g
 
@@ -640,8 +653,14 @@ class Engine:
                 if rtr is not None:
                     rtr.append(("B", key[0], t, time.perf_counter()))
 
-        n_coll = prog.run_region_list(regs, env, every, wait, release,
-                                      protect=self.static_env.keys() | inputs.keys() | set(hold), hook=hook, lag=lag)
+        will_release = release is not None and (lag > 0 or len(regs) >= every)
+        if will_release:
+            sk = getattr(self, "_static_keys", None)
+            base_k = sk if sk is not None else self.static_env.keys()
+            protect = (base_k | inputs.keys() | set(hold)) if hold else (base_k | inputs.keys())
+        else:
+            protect = ()
+        n_coll = prog.run_region_list(regs, env, every, wait, release, protect=protect, hook=hook, lag=lag)
         self._fwd = dict(phase=key[0], L=key[1], granularity=g, n_regions=len(regs), n_coll_regions=n_coll,
                          launch_ms=(time.perf_counter() - t_all) * 1e3, t0=t_all)
         return env
@@ -1739,9 +1758,11 @@ class Engine:
             phase, n, C = sh[:3]
             L = sh[3] if len(sh) > 3 else (self.ecfg.mtp_k + 1)
             t0 = time.time()
-            scope = precompile_scope() if compile_only else contextlib.nullcontext()
             try:
-                with scope:
+                with contextlib.ExitStack() as stack:
+                    if compile_only:
+                        stack.enter_context(precompile_scope())
+                        stack.enter_context(prog.direct_aot_bypass())
                     if phase == "prefill" and self.window:  # varlen window step: every window a pad window
                         pads = [None] * (n // self.window)
                         tin = self._window_inputs(pads, n, C)
@@ -1768,22 +1789,25 @@ class Engine:
                                 wait(e2["mtp.next_ids"])
                                 src = e2[self.mtp_hidden]
                     else:
-                        env = self.run_regions(("decode", L), self._decode_inputs([], n, L, C))
-                        wait(env["next_ids"])
-                        if self.ecfg.mtp and L > 1:
-                            mtp_in = (self._mtp_decode_inputs([], n * L, C, env[self.hidden], seq_L=L)
-                                      if getattr(self, "comp_slot_on", False)
-                                      else self._mtp_decode_inputs([], n * L, C, env[self.hidden]))
-                            menv = self.run_regions(("mtp_decode", 1), mtp_in)
-                            wait(menv["mtp.next_ids"])
-                            if self.ecfg.mtp_k > 1:
-                                e2 = self.run_regions(("mtp_decode", 1),
-                                                      self._mtp_decode_inputs([], n, C, menv[self.mtp_hidden]))
-                                wait(e2["mtp.next_ids"])
-                                e3 = self.run_regions(("mtp_decode", 1),
-                                                      self._mtp_decode_inputs([], n, C, e2[self.mtp_hidden]))
-                                wait(e3["mtp.next_ids"])
-                        if getattr(self.ecfg, "decode_chain", None) is not None and L > 1:  # the chain, idle rows
+                        chain_on = getattr(self.ecfg, "decode_chain", None) is not None and L > 1
+                        warm_nonchain = (not chain_on) or os.environ.get("FLASHNEXT_WARMUP_NONCHAIN", "0").strip() == "1"
+                        if warm_nonchain:
+                            env = self.run_regions(("decode", L), self._decode_inputs([], n, L, C))
+                            wait(env["next_ids"])
+                            if self.ecfg.mtp and L > 1:
+                                mtp_in = (self._mtp_decode_inputs([], n * L, C, env[self.hidden], seq_L=L)
+                                          if getattr(self, "comp_slot_on", False)
+                                          else self._mtp_decode_inputs([], n * L, C, env[self.hidden]))
+                                menv = self.run_regions(("mtp_decode", 1), mtp_in)
+                                wait(menv["mtp.next_ids"])
+                                if self.ecfg.mtp_k > 1:
+                                    e2 = self.run_regions(("mtp_decode", 1),
+                                                          self._mtp_decode_inputs([], n, C, menv[self.mtp_hidden]))
+                                    wait(e2["mtp.next_ids"])
+                                    e3 = self.run_regions(("mtp_decode", 1),
+                                                          self._mtp_decode_inputs([], n, C, e2[self.mtp_hidden]))
+                                    wait(e3["mtp.next_ids"])
+                        if chain_on:  # the chain, idle rows (served path; skips dead non-chain NEFFs by default)
                             ce = self.run_regions((prog.CHAIN_PHASE, L), self._decode_inputs([], n, L, C) |
                                                   self._chain_inputs([], n) |
                                                   {"chain.moe_live": self._moe_live([True] * self.n_groups, n,
@@ -1840,7 +1864,7 @@ class Engine:
 
         for phase, n, C in shapes:
             try:
-                with precompile_scope():
+                with precompile_scope(), prog.direct_aot_bypass():
                     self.run_regions(phase, self.synthetic_inputs(phase, n, C))
             except RuntimeError as e:
                 (log or self.log)(f"[rank {self.rank}] precompile FAILED ({str(e)[:80]})")
