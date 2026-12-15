@@ -861,10 +861,10 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
         draft_tokens=3, decode_chain="block", gdn_g1_variant="d2h9_ring8", ple_tp_shard=True)
     PROFILES["PD_DECODE_8C_B24_V2G_K2_FP8KV_LA"] = replace(
         PROFILES["PD_DECODE_8C_B16_V2G_K2_FP8KV_LA"], name="PD_DECODE_8C_B24_V2G_K2_FP8KV_LA",
-        decode_buckets=(12, 24), max_num_seqs=24, num_slots=48)
+        decode_buckets=(12, 24), max_num_seqs=24, num_slots=48, num_blocks=48000)
     PROFILES["PD_DECODE_8C_B24_V2G_K3_FP8KV_LA"] = replace(
         PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"], name="PD_DECODE_8C_B24_V2G_K3_FP8KV_LA",
-        decode_buckets=(12, 24), max_num_seqs=24, num_slots=48)
+        decode_buckets=(12, 24), max_num_seqs=24, num_slots=48, num_blocks=48000)
     _PREFILL_FP8KV_POOLS = (
         PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
         PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
