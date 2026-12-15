@@ -77,7 +77,8 @@ def eager(fn, *args):
     return fn(*args)
 
 
-@pytest.mark.parametrize("B,L,conv", [(8, 3, torch.float32), (1, 3, torch.float32), (8, 1, torch.bfloat16)])
+@pytest.mark.parametrize("B,L,conv", [(8, 3, torch.float32), (1, 3, torch.float32), (8, 1, torch.bfloat16),
+                                       (16, 3, torch.float32), (12, 3, torch.float32)])
 def test_core_chained_vs_torch(sim_core, B, L, conv):
     dims = G.gdn_dims(tp=TP)
     w = G.shard_gdn_weights(synth_weights(), 1, TP)

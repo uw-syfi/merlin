@@ -22,6 +22,7 @@ import torch
 from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
 from merlin.serving.qwen3_8_flash_next.neuron.engine import synth_checkpoint as S
 from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused as MF
 from merlin.serving.qwen3_8_flash_next.reference.config import TextConfig
 from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
 
@@ -150,6 +151,38 @@ def test_chain_stage_list_is_closed(cfg, k, gdn):
     for r in blk:
         assert not (set(r.inputs) & (set(writes) - produced)), r.name  # no region reads a later region's output
         produced.update(r.outputs)
+
+
+def _moe_tag(fn):
+    """The v2 instance tag a MoE stage function launches (through `_renamed` / `_world_compute` closures)."""
+    import inspect
+
+    cv = dict(inspect.getclosurevars(fn).nonlocals)
+    cv.update({k: p.default for k, p in inspect.signature(fn).parameters.items() if p.default is not p.empty})
+    for k in ("fn0", "compute"):
+        if k in cv:
+            return _moe_tag(cv[k])
+    return cv.get("tag")
+
+
+def test_v2_instances_per_region(cfg):
+    """moe_routed "fused_decode_v2" (plan 65 stage 2): every decode-like MoE block launches its own v2 instance,
+    i(layer mod 4) for the decoder layers, m1 for MTP pass 1 and m2 for pass 2 (the renamed stages), so no "block"
+    region of the chain holds two launches of one qualname."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
+
+    kw = PROFILES["PD_DECODE_8C"].engine_kwargs()
+    imp = dict(kw["impls"], moe_routed=DP.FUSED_V2_IMPL)
+    ecfg = EngineConfig(**dict(kw, decode_chain="block", mtp_k=2, impls=imp, decode_buckets=(12, 16)))
+    st = prog.build_chain_stages(ecfg, cfg, _weights(cfg), 3)
+    tags = {s.name: _moe_tag(s.fn) for s in st if s.kind == "moe_block"}
+    n = cfg.num_hidden_layers
+    want = {f"L{i}.moe": f"i{i % 4}" for i in range(n)} | {"Lmtp.moe": "m1", "p2.Lmtp.moe": "m2"}
+    assert tags == want, (tags, want)
+    for r in prog.group_regions(st, "block", ("chain.out",)):
+        t = [tags[s.name] for s in r.stages if s.name in tags]
+        assert len(t) == len(set(t)), (r.name, t)
+    assert all(t in MF.V2_TAGS for t in tags.values())
 
 
 def test_config_decode_chain():

@@ -1770,11 +1770,21 @@ def _host_sessions(h, seed=23):
     return out
 
 
-def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch):
+@pytest.mark.parametrize("rmode,stage_s", [("loop", 0.0), ("plane", 0.0), ("plane", 0.004), ("t0", 0.002)])
+def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch, rmode, stage_s):
     """Plan 62, FLASHNEXT_PD_ASYNC_RESTORE=1: the prefill pools queue each host restore's fill (the fake engine's
-    FakeStager defers its block copies; a window reading the blocks before them reads no bits) and issue it in the
+    stager defers its block copies; a window reading the blocks before them reads no bits) and issue it in the
     step's between pieces; the restored request computes from the next step. Every turn's tokens equal the synchronous
-    run's and the model's, the same requests restore from the host, and the held entries are released each step."""
+    run's and the model's, the same requests restore from the host, and the held entries are released each step.
+    Plan 87 (host_kv RESTORE_MODE "plane" / "t0"): a host-plane worker stages the fills (stage_s each: some finish
+    after the step's launches, so the drain waits for them), pieces apply the finished ones; the same outputs, and no
+    restore crosses a step boundary (FakePlaneStager.new_step asserts it)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+
+    from .fake_engine import FakeEngine
+
+    monkeypatch.setattr(H, "RESTORE_MODE", rmode)
+    monkeypatch.setattr(FakeEngine, "restore_stage_s", stage_s)
     runs = {}
     for mode in ("0", "1"):
         monkeypatch.setenv("FLASHNEXT_PD_ASYNC_RESTORE", mode)
@@ -1788,6 +1798,12 @@ def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch)
                        or s.stager.stats["restores"] == 0 for s in scheds)
             assert sum(s.stager.stats["restores"] for s in scheds) > 0
             assert all(not tr.host.restoring for s in scheds for tr in s.tries) and not any(s.restoring for s in scheds)
+            assert all(getattr(s.stager, "threaded", False) == (rmode != "loop") for s in scheds)
+            tr = [r for s in scheds for r in s.step_trace]
+            assert all(r["restore_slices"] is not None and r["restore_issue_ms"] >= 0 for r in tr)
+            if rmode != "loop":
+                assert all(r["plane_busy_ms"] is not None for r in tr)
+                assert sum(r["restore_slices"] for r in tr) > 0
         else:
             assert all(s.stager is None for s in scheds)
         h.drain()
@@ -1796,23 +1812,35 @@ def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch)
 
 def test_profile_region_map_covers_the_split_back_keys():
     """The prefill profile's region-name map and the step / region traces' fwd_key at plan 60's split back: the 262k
-    bucket's target forward runs ("prefill", 1, "h2") with per-window qsa_back_h0 / h1 regions, so the map lists that
-    key's regions next to ("prefill", 1)'s; only keys whose regions the engine compiled (Engine.regions compiles on a
-    miss); an engine without prefill_key (fakes, older engines) keeps ("prefill", 1)."""
+    bucket's target forward runs ("prefill", 1, "h2") with per-window qsa_back_h0 / h1 regions, and its MTP window
+    step ("mtp_prefill", 1, "h2"), so the map lists those keys' regions next to ("prefill", 1)'s and ("mtp_prefill",
+    1)'s; only keys whose regions the engine compiled (Engine.regions compiles on a miss); an engine without
+    prefill_key / mtp_prefill_key (fakes, older engines) keeps ("prefill", 1) / ("mtp_prefill", 1). Plan 81's front-only
+    MTP step ("mtp_prefill", 1, "front") with Engine.mtp_front_only, once built."""
     from types import SimpleNamespace
 
     from merlin.serving.qwen3_8_flash_next.service import pd_prefill_sched as PS
 
     assert [PS.region_key_label(k) for k in (("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1),
-                                             ("prefill", 2))] == ["prefill", "prefill.h2", "mtp_prefill", "prefill.L2"]
+                                             ("mtp_prefill", 1, "h2"), ("prefill", 2),
+                                             ("mtp_prefill", 1, "front"))] == [
+        "prefill", "prefill.h2", "mtp_prefill", "mtp_prefill.h2", "prefill.L2", "mtp_prefill.front"]
     gran = {"prefill": "layer", "mtp_prefill": "block"}
     ecfg = SimpleNamespace(context_buckets=(16384, 65536, 131072, 262144), granularity_for=gran.__getitem__)
     eng = SimpleNamespace(ecfg=ecfg, prefill_key=lambda C: ("prefill", 1, "h2") if C == 262144 else ("prefill", 1),
+                          mtp_prefill_key=lambda C: ("mtp_prefill", 1, "h2") if C == 262144 else ("mtp_prefill", 1),
                           _region_cache={("layer", ("prefill", 1)): [], ("layer", ("prefill", 1, "h2")): [],
-                                         ("block", ("mtp_prefill", 1)): [],
+                                         ("block", ("mtp_prefill", 1)): [], ("block", ("mtp_prefill", 1, "h2")): [],
                                          ("layer", ("prefill", 1), ("x",)): []})
-    assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1)]
+    assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1),
+                                                      ("mtp_prefill", 1, "h2")]
     assert PS.profiled_region_keys(eng, mtp=False) == [("prefill", 1), ("prefill", 1, "h2")]
+    eng.mtp_front_only = True  # plan 81: + the front-only MTP step's key, once built
+    assert ("mtp_prefill", 1, "front") not in PS.profiled_region_keys(eng, mtp=True)
+    eng._region_cache[("block", ("mtp_prefill", 1, "front"))] = []
+    assert ("mtp_prefill", 1, "front") in PS.profiled_region_keys(eng, mtp=True)
+    assert ("mtp_prefill", 1, "front") not in PS.profiled_region_keys(eng, mtp=False)
+    del eng.mtp_front_only
     eng._region_cache = {("layer", ("prefill", 1)): [], ("op", ("prefill", 1, "h2")): []}  # h2 not built at layer
     assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1)]
     assert [PS._fwd_key(eng, C) for C in (65536, 262144, None)] == ["prefill", "prefill.h2", None]
@@ -2016,3 +2044,111 @@ def test_pd_export_copy_into_is_on_by_default(monkeypatch):
         for sched, _, _ in h.pools[0].ranks + h.pools[1].ranks:
             assert sched.exporter_async.copy_into is want and sched.stats()["async_export"]["copy_into"] is want
         h.drain()
+
+
+# ---------------------------------------------------------------------------------------------- Job G' observability
+def test_silent_pool_kill_limit_waits_out_the_ranks_exec_timeout():
+    """Job 314: the router failed a silent decode pool at 300 s while its ranks' NRT execution timeout was 900 s, so
+    no NEFF was named. The kill limit is past the ranks' timeout (NEURON_RT_EXEC_TIMEOUT, else launch.py's 900 s
+    without the execution barrier) + EXEC_MARGIN_S, at least the dump limit; FLASHNEXT_PD_POOL_KILL_S sets it."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import EXEC_TIMEOUT_DEFAULT_S
+    from merlin.serving.qwen3_8_flash_next.service.pd_runtime import (EXEC_MARGIN_S, rank_exec_timeout_s,
+                                                                      silent_kill_s)
+
+    assert EXEC_TIMEOUT_DEFAULT_S == 900 and EXEC_MARGIN_S == 60.0
+    assert rank_exec_timeout_s({}) == 900.0 and silent_kill_s(300.0, {}) == 960.0
+    assert rank_exec_timeout_s({"NEURON_RT_EXEC_TIMEOUT": "180"}) == 180.0
+    assert silent_kill_s(300.0, {"NEURON_RT_EXEC_TIMEOUT": "180"}) == 300.0  # 180 s already below the dump limit
+    assert silent_kill_s(300.0, {"NEURON_RT_EXEC_TIMEOUT": "1800"}) == 1860.0
+    assert rank_exec_timeout_s({"FLASHNEXT_EXEC_BARRIER": "1"}) is None
+    assert silent_kill_s(300.0, {"FLASHNEXT_EXEC_BARRIER": "1"}) == 300.0  # the runtime's own default: not known
+    assert silent_kill_s(4.0, {"FLASHNEXT_PD_POOL_KILL_S": "10"}) == 10.0
+    assert silent_kill_s(300.0, {"FLASHNEXT_PD_POOL_KILL_S": "10"}) == 300.0
+
+
+def test_silent_pool_dumps_at_the_stall_limit_and_fails_past_the_kill_limit(harness):
+    """A decode leader that stops reporting while the prefill leaders go on: one stall dump at stall_s (the
+    supervisor's rank dump through on_stall, no failure), nothing more until kill_s, then a second dump and the
+    failure. The no-progress rule does not fire while a leader is silent (it would fail before the NEFF timeout); a
+    leader that speaks again re-arms the dump; with every leader speaking, no progress dumps then fails."""
+    h = harness()
+    r = h.router
+    calls = []
+    r.on_stall = lambda reason, dump: calls.append((reason, dump)) or dict(n=len(calls))
+    r.stall_s, r.kill_s, r.progress_s = 300.0, 960.0, 300.0
+    rid = h.submit(prompt_of(990, 300), 20)  # in flight, never stepped
+    t0 = r.last_progress = 1000.0
+    dec = r.decode
+
+    def at(t, dec_last=t0):
+        r.heartbeat = {k: (dec_last if k == dec else t) for k in r.heartbeat}
+        return r.check(t)
+
+    for t, n, fails in ((t0 + 299, 0, False), (t0 + 301, 1, False), (t0 + 600, 1, False), (t0 + 959, 1, False)):
+        assert at(t) == fails and len(calls) == n and not h.failed, (t, calls)
+    reason, dump = calls[0]
+    assert reason.startswith("pool decode (decode) leader silent for 301s") and "fail at 960s" in reason
+    assert dump["pools"]["decode"]["heartbeat_age_s"] == 301.0 and dump["pools"]["prefill0"]["heartbeat_age_s"] == 0
+    assert dump["router"]["inflight"] == 1 and dump["ranks"] == dict(n=1)
+    assert at(t0 + 961) and len(calls) == 2 and "failing (limit 960s)" in calls[1][0]
+    assert len(h.failed) == 1 and h.failed[0].startswith("pool decode (decode) leader silent for 961s")
+    # a leader back before the limit: no failure, and the next silence dumps again
+    h.failed.clear()
+    calls.clear()
+    assert not at(t0 + 100, dec_last=t0 + 100) and r.silent_dumped is None and not calls
+    assert not at(t0 + 301) and len(calls) == 1
+    r.last_progress = t0 + 350
+    assert not at(t0 + 400, dec_last=t0 + 400) and r.silent_dumped is None
+    assert not at(t0 + 750, dec_last=t0 + 400) and len(calls) == 2  # silent 350 s: dumped again, not failed
+    assert not h.failed  # 400 s without progress, but the silence rule decides
+    # every leader speaking, no progress for progress_s: one dump, then the failure
+    calls.clear()
+    assert at(t0 + 800, dec_last=t0 + 800) and len(calls) == 1 and calls[0][0].startswith("no progress for 450s")
+    assert h.failed and h.failed[-1].startswith("no progress for 450s") and rid in r.reqs
+
+
+def test_rank_dump_failure_does_not_hide_the_stall(harness):
+    h = harness()
+    r = h.router
+
+    def broken(reason, dump):
+        raise OSError("disk full")
+
+    r.on_stall = broken
+    d = r.take_dump("test", r.last_progress)
+    assert d["ranks"] == dict(error="OSError: disk full") and d["reason"] == "test"
+
+
+def test_pd_decode_step_trace_and_flight_record(harness):
+    """The decode pool's step trace (stats step_trace, DTRACE_FIELDS; in the router's stall dump) and its flight
+    record (the scheduler's step, stage, per-group note; the bucket from the engine when it records one)."""
+    from merlin.serving.qwen3_8_flash_next.service import flight
+    from merlin.serving.qwen3_8_flash_next.service.pd_decode_sched import DTRACE_FIELDS, DTRACE_STATS
+
+    h = harness(decode_dp=2, decode_seqs=4)
+    sched, eng, _ = h.pools[2].ranks[0]
+    slot = flight.FlightSlot()
+    eng.flight = flight.FlightRecorder(slot)
+    rids = [h.submit(prompt_of(1000 + i, 150 + 40 * i), 25) for i in range(5)]
+    h.run(rids)
+    tr = sched.stats()["step_trace"]
+    assert tr and len(tr) <= DTRACE_STATS and all(set(row) == set(DTRACE_FIELDS) for row in tr)
+    assert [row["step"] for row in tr] == sorted({row["step"] for row in tr})
+    L = sched.L
+    for row in tr:
+        assert len(row["groups"]) == 2 and sum(g[0] for g in row["groups"]) >= 1
+        assert all(g[1] == g[0] * L and (g[2] > 0) == (g[0] > 0) for g in row["groups"])
+        assert row["B"] == max(g[0] for g in row["groups"]) and row["C"] is None  # the stub's record: B = nmax
+        assert row["step_ms"] >= 0 and row["sched_ms"] >= 0 and row["dec_wait_ms"] is not None
+        assert row["last_region"] == "" and row["last_wait"] == ""  # the stub launches no regions
+    assert max(sum(g[0] for g in row["groups"]) for row in tr) >= 2  # steps with several requests
+    assert sum(row["admitted"] for row in tr) <= len(rids) and sum(row["joined"] for row in tr) <= len(rids)
+    assert sum(row["finished"] for row in tr) == len(rids)
+    rec = flight.read_slot(slot)
+    assert rec["step"] == sched.step_no and rec["stage"] in ("apply", "admit", "decode", "import", "retire")
+    assert rec["pid"] > 0
+    # the stall dump carries the decode pool's last trace rows
+    h.router.pool_stats[2] = sched.stats()
+    d = h.router.stall_dump()
+    assert d["pools"]["decode"]["step_trace"] == tr[-16:]
+    h.drain()

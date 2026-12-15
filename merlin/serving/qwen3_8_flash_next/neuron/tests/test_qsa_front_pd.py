@@ -119,7 +119,8 @@ def _bits_equal(a, b):
 
 # ------------------------------------------------------------------------------------------ simulator, bitwise
 @pytest.mark.parametrize("R,L,C,shard", [(24, 3, 16384, 0), (24, 3, 16384, 1), (8, 1, 16384, 1), (30, 3, 16384, 0),
-                                         (12, 3, 65536, 1), (4, 1, 65536, 0), (24, 3, 131072, 1)])
+                                         (12, 3, 65536, 1), (4, 1, 65536, 0), (24, 3, 131072, 1),
+                                         (36, 3, 16384, 1), (48, 3, 16384, 0), (16, 1, 16384, 1), (12, 1, 16384, 0)])
 def test_front_bitwise_sim(R, L, C, shard):
     nblk = 300
     comp = _pool(nblk)
@@ -137,6 +138,18 @@ def test_front_bitwise_sim(R, L, C, shard):
                                lambda x, k: (lv.view(R, 1, -1), li.view(R, 1, -1)), SH._ag_repeat, SH.count_threshold)
     assert torch.equal(groups, gs.view(R, -1).to(torch.int32))
     assert _bits_equal(vmask, vs.view(R, -1).to(torch.bfloat16))
+
+
+def test_l1_entry_on_l3_rows_sim():
+    """R = 12 is B4's verify (L = 3 layout) and B12's MTP pass 2 (L = 1): K_F at L = 1 on the L = 3 layout gives the
+    L = 3 entry's candidates and masked values bit for bit (each row reads its own copy of its sequence's table)."""
+    R, C, nblk = 12, 16384, 300
+    comp = _pool(nblk, seed=8)
+    q, lbt, pos = FP.seq_inputs(R, 3, C, nblk, seed=13)
+    gid = SH.gid_table(lbt.shape[1] * SH.GPB, 1)
+    c3, m3 = Sim(KF.KF_DBG_ENTRIES[3])[2](q, comp, lbt, gid, pos.to(torch.int32))
+    c1, m1 = Sim(KF.KF_DBG_ENTRIES[1])[2](q, comp, lbt, gid, pos.to(torch.int32))
+    assert _bits_equal(m1, m3) and _bits_equal(c1, c3)
 
 
 def test_count_emit_two_shards_sim():
@@ -243,6 +256,27 @@ def test_decode_front_pd_end_to_end(R, L, monkeypatch):
             assert _bits_equal(a, b), (s, what)
 
 
+@pytest.mark.parametrize("rows", [48, 36])
+def test_engine_self_test_b16_b12(rows, monkeypatch):
+    """The engine's start-up check at B16 / B12 (Engine.decode_test_rows: max bucket x 3): `decode_self_test` at
+    kv_shards 2 on the simulated kernels, the attention partials on seeded draws at `rows` rows and the fused front
+    (`front_pd_self_test`: verify rows `rows` at L = 3, MTP pass-2 rows `rows` / 3 at L = 1) bitwise against today's
+    chain, on one layer's empty pools (left zero)."""
+    monkeypatch.setattr(FP, "_KERNELS", {n: Sim(getattr(KF, n)) for n in FP.ENTRIES})
+    monkeypatch.setattr(SH, "_DECODE_NKI", {"scores": Sim(DK.qsa_decode_scores), "topkv": Sim(qsa_topk512v),
+                                            "attn": Sim(DK.qsa_decode_attn)})
+    monkeypatch.setattr(SH, "_COUNT_NKI", {b: Sim(KC.KERNELS[b]) for b in SH.NKI_GID_BITS})
+    monkeypatch.setattr(Q, "_RADIX", Q._RADIX or object())
+    pools = Q.new_cache(300, 1)
+    stats = SH.decode_self_test("cpu", 2048, rows=rows, log=lambda *a: None, cache=pools, draws=2)
+    assert stats["attn_draws"] == 2 + len(SH.ATTN_REGRESSION) and stats["attn_draws_rel"] <= 2e-3
+    fp = stats["front_pd"]
+    for R in (rows, rows // 3):
+        for s in (0, 1):
+            assert all(v is None for v in fp[f"R{R}_s{s}"].values()), (R, s, fp)
+    assert not any(bool(t.any()) for t in pools.values())
+
+
 @pytest.mark.parametrize("R,L", [(12, 3)])
 def test_decode_front_delegates(R, L, monkeypatch):
     """`decode_front(..., scores_impl="fused_pd")` is `decode_front_pd` (the engine's switch)."""
@@ -260,9 +294,10 @@ def test_config_fused_pd():
     imp = dict(kw["impls"], qsa_decode_scores="fused_pd")
     cfg = EngineConfig(**dict(kw, impls=imp))
     assert cfg.sharded_decode_kernels
-    for b in ((8, 10), (4,)):
+    for b in ((8, 10), (4,), (12, 16), (4, 8, 12, 16)):
         EngineConfig(**{**kw, "impls": imp, "decode_buckets": b})
-    for bad in (dict(decode_buckets=(16,)), dict(impls=dict(imp, qsa_decode_attn="torch_sparse")),
+    for bad in (dict(decode_buckets=(20,)), dict(decode_buckets=(6,)),
+                dict(impls=dict(imp, qsa_decode_attn="torch_sparse")),
                 dict(context_buckets=(16384, 98304))):
         with pytest.raises(ValueError):
             EngineConfig(**{**kw, "impls": imp, **bad})
@@ -270,11 +305,21 @@ def test_config_fused_pd():
 
 # ------------------------------------------------------------------------------------------ CPU
 def test_rows_per_seq():
-    assert [FP.rows_per_seq(r) for r in (12, 24, 30, 4, 8, 10)] == [3, 3, 3, 1, 1, 1]
-    for r in (16, 32, 6):
-        with pytest.raises(ValueError):
-            FP.rows_per_seq(r)
-    assert not set(FP.ROWS_L3) & set(FP.ROWS_L1)
+    rows = (12, 24, 30, 36, 48, 4, 8, 10, 16)
+    try:
+        assert [FP.rows_per_seq(r) for r in rows] == [1, 3, 3, 3, 3, 1, 1, 1, 1]  # static: 12 in both -> L = 1
+        for r in (20, 32, 6):
+            with pytest.raises(ValueError):
+                FP.rows_per_seq(r)
+        assert set(FP.ROWS_L3) & set(FP.ROWS_L1) == {12}
+        FP.configure_rows((4, 8), 3)          # no B12: B4's verify keeps L = 3
+        assert [FP.rows_per_seq(r) for r in rows] == [3, 3, 3, 3, 3, 1, 1, 1, 1]
+        FP.configure_rows((4, 8, 12, 16), 3)  # B4 verify and B12 pass 2 share 12 rows: L = 1 (exact for both)
+        assert [FP.rows_per_seq(r) for r in rows] == [1, 3, 3, 3, 3, 1, 1, 1, 1]
+        FP.configure_rows((12, 16), 3)
+        assert FP.rows_per_seq(12) == 1 and FP.rows_per_seq(48) == 3
+    finally:
+        FP.configure_rows(None, None)
 
 
 def test_gid_maps():
@@ -340,13 +385,16 @@ def _kf_args(R, C, seed=0):
 @pytest.mark.parametrize("name,R,C", [("qsa_dec_front_l3", 24, 131072), ("qsa_dec_front_l3", 24, 262144),
                                       ("qsa_dec_front_l3", 30, 262144), ("qsa_dec_front_l3", 12, 16384),
                                       ("qsa_dec_front_l1", 8, 262144), ("qsa_dec_front_l1", 10, 131072),
-                                      ("qsa_dec_front_l3_dbg", 24, 262144), ("qsa_dec_front_l1_dbg", 8, 262144)])
+                                      ("qsa_dec_front_l3_dbg", 24, 262144), ("qsa_dec_front_l1_dbg", 8, 262144),
+                                      ("qsa_dec_front_l3", 48, 262144), ("qsa_dec_front_l3", 36, 131072),
+                                      ("qsa_dec_front_l3_dbg", 48, 262144), ("qsa_dec_front_l1", 16, 262144),
+                                      ("qsa_dec_front_l1", 12, 131072)])
 def test_kf_compiles(name, R, C, tmp_path, monkeypatch):
     _compile(getattr(KF, name), _kf_args(R, C), tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(not NEURONX_CC, reason="needs neuronx-cc (task image)")
-@pytest.mark.parametrize("R", [24, 30, 8, 4])
+@pytest.mark.parametrize("R", [24, 30, 8, 4, 36, 48, 12, 16])
 def test_ks_compiles(R, tmp_path, monkeypatch):
     cand = torch.randn(2, R, 512)
     _compile(KF.qsa_dec_count_emit, [cand, torch.cat([cand, cand]), torch.randint(0, 262144, (R,)).to(torch.int32),

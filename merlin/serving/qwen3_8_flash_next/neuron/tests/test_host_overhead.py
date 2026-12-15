@@ -492,7 +492,6 @@ def host_pair(seed, chunk=8, units=600):
 
 @pytest.mark.parametrize("chunk", [8, 5])
 def test_staged_fill_and_int64_spill_are_bitwise_the_parents(chunk):
-    # bitwise on the bytes HostKV owns (blocks whole, states' first state_bytes) after fills to distinct targets
     (h, kv, sp), (r, kv_r, sp_r) = host_pair(9, chunk=chunk)
     assert h._a64 is not None
     g = random.Random(chunk)

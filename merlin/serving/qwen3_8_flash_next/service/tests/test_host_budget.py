@@ -42,13 +42,13 @@ def test_guard_reserve_and_clamps():
 
 
 def test_the_reserve_comes_from_the_profile_unless_the_env_overrides(monkeypatch):
-    """Plan 67: AGENTX_PD16's profile holds the 95 GB reserve (no launch flag); FLASHNEXT_HOST_RESERVE_GB still
-    overrides it, and a profile without one keeps RESERVE_GB."""
+    """Plan 67: AGENTX_PD16's profile holds the reserve (no launch flag; Job F: 63 GB beside 4 x 28 GB arenas, was
+    95 beside 4 x 20); FLASHNEXT_HOST_RESERVE_GB still overrides it, and a profile without one keeps RESERVE_GB."""
     from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
 
     monkeypatch.delenv("FLASHNEXT_HOST_RESERVE_GB", raising=False)
-    assert PROFILES["AGENTX_PD16"].host_reserve_gb == 95.0
-    assert HB.guard_params(PROFILES["AGENTX_PD16"])["reserve"] == 95 * GB
+    assert PROFILES["AGENTX_PD16"].host_reserve_gb == 63.0
+    assert HB.guard_params(PROFILES["AGENTX_PD16"])["reserve"] == 63 * GB
     assert HB.guard_params()["reserve"] == HB.guard_params(object())["reserve"] == HB.RESERVE_GB * GB
     monkeypatch.setenv("FLASHNEXT_HOST_RESERVE_GB", "90")
     assert HB.guard_params(PROFILES["AGENTX_PD16"])["reserve"] == 90 * GB

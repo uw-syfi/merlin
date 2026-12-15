@@ -21,6 +21,18 @@ profile PD_DECODE_8C (attention TP4 x DP8, MoE EP32, kv_shards 2, MTP k = 2); th
   batch-composition dependent (a live row's sum depends on which rows are live and how many padded rows copy whom),
   but not on the padded rows' memory. Bitwise determinism (D1 == D2) is claimed for identical compositions only. The
   prefill-like forwards' dense path has no expert schedule: its rows are independent.
+- moe_routed "fused_decode_v2" (plan 65 stage 2): the same block with plan 65's v2 kernel
+  (ops/moe_decode_fused_v2_nki.py, r1's weight layout: the same f_* operands) in ONE launch for T <= 512 world rows
+  (B12 / B16 verify: 288 / 384; j253: 271.7 us at 384 vs r1's two launches ~522), one qualname per in-region
+  instance: tag i(layer mod 4) for the decoder layers (a "block" region holds 4 consecutive MoE layers), m1 / m2 for
+  MTP passes 1 / 2 (`v2_tag`). Its live rows are bitwise independent of the batch composition (union-tile schedule,
+  fp32 sums per row in a fixed expert order); padded rows are still filled (`fill_padded`: finite inputs).
+- moe_routed "fused_decode_v2g" (plan 86 stage 2; ops/moe_decode_v2g.py, kernel ops/moe_decode_v2g_nki.py): the whole
+  block in ONE launch per MoE block: the fill (row gathers by a fill index the graph builds from moe_live), v2's
+  routed sum with overflow trips over each program's hot expert, the shared slice (f_sh_gt / f_sh_dn, built at load)
+  and the bf16 add. Same instances (`v2_tag`); ids and routed sums bitwise v2's; j304 per launch at T 384: 414.6 ->
+  312.1 us on typical routes, 565.3 -> 357.0 us on hot ones. Its startup self-test runs after v2's (v2 is its
+  reference: `fused_self_test` v2g).
 - the startup self-test of that kernel at every row count the run uses (`fused_self_test`).
 - G1 (EngineConfig.impls gdn_decode "g1", plan 46's ops/gdn_layer_nki.gdn_core_tkg: in_proj + the deferred MTP state
   commit + the L-token core + out_proj in one NKI launch per GDN layer, -94.5 us per layer on device at TP4 B8 L3,
@@ -47,6 +59,10 @@ The KV / state import record (Phase 3) lives in pd_record.py (no torch at import
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import tarfile
 import time
 
 import torch
@@ -54,7 +70,11 @@ import torch
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 
 FUSED_IMPL = "fused_decode"
+FUSED_V2_IMPL = "fused_decode_v2"  # plan 65's v2 kernel, one launch per MoE block (T <= V2_MAX_T)
+FUSED_V2G_IMPL = "fused_decode_v2g"  # plan 86: the whole block (fill + v2 hot trips + shared + add) in one launch
+FUSED_IMPLS = (FUSED_IMPL, FUSED_V2_IMPL, FUSED_V2G_IMPL)
 FUSED_T = 256  # moe_decode_fused_r1_nki.MAX_T: rows per kernel launch (T even, T / 2 <= 128 per LNC2 program)
+V2_MAX_T = 512  # moe_decode_fused_v2_nki.MAX_T
 FUSED_KEYS = ("f_gate_t", "f_e0", "f_w_gu", "f_c_gu", "f_w_dn", "f_c_dn")
 DROP_KEYS = ("w_gu", "w_gu_s", "w_down", "w_down_s")  # the checkpoint's block-scaled FP8 experts: not kept
 # the expert kernel's own tolerance (moe_fp8x8.x8_self_test / plan 50's p50 `x8_ok`): Frobenius rel < TOL_EMU and every
@@ -83,13 +103,41 @@ def release_host_test() -> int:
 
 
 def uses_fused(ecfg) -> bool:
-    return ecfg.impls.get("moe_routed") == FUSED_IMPL
+    return ecfg.impls.get("moe_routed") in FUSED_IMPLS
+
+
+def uses_v2(ecfg) -> bool:
+    """The v2 kernel family (v2, v2g): decode rows only, v2's self-test (v2g's reference)."""
+    return ecfg.impls.get("moe_routed") in (FUSED_V2_IMPL, FUSED_V2G_IMPL)
+
+
+def uses_v2g(ecfg) -> bool:
+    return ecfg.impls.get("moe_routed") == FUSED_V2G_IMPL
+
+
+def routed_of(impl: str) -> str:
+    """fused_moe_block's routed form of a moe_routed impl value."""
+    return {FUSED_V2_IMPL: "fused_v2", FUSED_V2G_IMPL: "fused_v2g"}.get(impl, "fused")
+
+
+def v2_tag(layer, prefix: str = "") -> str:
+    """The v2 instance of a MoE block (moe_decode_fused.V2_TAGS): i(layer mod 4) for decoder layer `layer`, m1 for
+    the MTP layer, m2 for its later passes (the decode chain's stages renamed with prefix "p2.": program._renamed)."""
+    if isinstance(layer, int):
+        return f"i{layer % 4}"
+    return "m2" if prefix else "m1"
 
 
 def _mf():
     from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused as MF
 
     return MF
+
+
+def _v2g():
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_v2g as V2G
+
+    return V2G
 
 
 # ------------------------------------------------------------------------------------------ weights
@@ -105,19 +153,25 @@ def fused_host_operands(m: dict) -> dict:
     return dict(op=MF.fused_operands(w, wpc), wpc=wpc)
 
 
-def fused_device_weights(m: dict, device, keep_host: bool = False) -> dict:
+def fused_device_weights(m: dict, device, keep_host: bool = False, v2g: bool = False) -> dict:
     """Host MoE dict of one rank (weights.shard_moe_sliced) -> the device dict of the fused path: the router gate and
     the shared expert as moe_ops.to_device does (BF16), the kernel operands f_* in their own dtypes (gate_t BF16, e0
     int32, x8pc experts float8_e4m3fn, scales fp32), no block-scaled experts. keep_host: remember this layer's host
-    operands for `fused_self_test` (the first layer)."""
+    operands for `fused_self_test` (the first layer). v2g (moe_routed "fused_decode_v2g"): also the shared slice in
+    the v2g kernel's layout (f_sh_gt [H, 2 I_s + 1] / f_sh_dn [I_s, H], ~0.3 MB per layer; the prefill-like forwards
+    keep reading sh_*), and with keep_host the host sh_* (the v2g self-test's fp32 reference)."""
     h = fused_host_operands(m)
     rest = {k: v for k, v in m.items() if k not in DROP_KEYS}
     d = moe_ops.to_device(rest, device)
     for k, v in h["op"].items():
         d[f"f_{k}"] = v.contiguous().to(device)
+    if v2g:
+        d.update(_v2g().device_shared(m, device))
     if keep_host and not _HOST_TEST:
         _HOST_TEST.update(h, ref={k: m[k] for k in DROP_KEYS}, gate=m["gate"].to(torch.bfloat16),
                           es=int(m["expert_start"]))
+        if v2g:
+            _HOST_TEST["sh"] = {k: m[k].to(torch.bfloat16) for k in _v2g().SH_KEYS}
     return d
 
 
@@ -161,13 +215,20 @@ def fill_sources(live, groups: int) -> torch.Tensor:
     return src.reshape(T)
 
 
-def fused_routed(x, w: dict, kernel=None):
-    """The rank's routed sum [T, H] BF16 of world-gathered rows x [T, H] (T even): one fused-kernel launch per
-    FUSED_T-row slice. kernel(x_slice, op) -> (y, ids): default the round-1 entry on the LNC2 grid."""
-    kernel = kernel or (lambda xs, op: _mf().run_r1(xs, op))
+def fused_routed(x, w: dict, kernel=None, v2: bool = False, tag: str = "i0"):
+    """The rank's routed sum [T, H] BF16 of world-gathered rows x [T, H] (T even): round 1, one fused-kernel launch
+    per FUSED_T-row slice; v2, ONE launch of v2 instance `tag` (T <= V2_MAX_T). kernel(x_slice, op) -> (y, ids):
+    default the round-1 / v2 entry on the LNC2 grid."""
     op = fused_op(w)
     T = x.shape[0]
     assert T % 2 == 0, T
+    if v2:
+        if T > V2_MAX_T:
+            raise ValueError(f"fused_routed v2: {T} rows > {V2_MAX_T} (one launch per MoE block; the prefill-like "
+                             "forwards run routed 'dense')")
+        kernel = kernel or (lambda xs, op: _mf().run_v2r1(xs, op, tag))
+        return kernel(x.contiguous(), op)[0]
+    kernel = kernel or (lambda xs, op: _mf().run_r1(xs, op))
     ys = [kernel(x[t0:t0 + FUSED_T].contiguous(), op)[0] for t0 in range(0, T, FUSED_T)]
     return ys[0] if len(ys) == 1 else torch.cat(ys, 0)
 
@@ -206,13 +267,19 @@ def dense_routed(x, w: dict, router: str = "torch_topk_first"):
     return out
 
 
-def fused_moe_block(x, w: dict, live, groups: int, shared: str = "torch", kernel=None, routed: str = "fused"):
+def fused_moe_block(x, w: dict, live, groups: int, shared: str = "torch", kernel=None, routed: str = "fused",
+                    tag: str = "i0"):
     """The partial MoE output [T, H] of one rank (moe_block's contract) on the fused path: padded rows filled
     (`fill_padded`), the routed sum (routed "fused": plan 50's kernel on 256-row slices, the decode-like forwards;
-    "dense": `dense_routed`, the prefill-like forwards), plus the shared expert's slice on every (filled) row in fp32,
-    rounded once."""
+    "fused_v2": plan 65's v2 instance `tag` in one launch; "dense": `dense_routed`, the prefill-like forwards), plus
+    the shared expert's slice on every (filled) row in fp32, rounded once. routed "fused_v2g" (plan 86): all of it in
+    one launch of v2g instance `tag` (the torch shared expert's numerics in the kernel; f_sh_gt / f_sh_dn)."""
+    assert routed in ("fused", "fused_v2", "fused_v2g", "dense"), routed
+    if routed == "fused_v2g":
+        return _v2g().block(x, fused_op(w), (w["f_sh_gt"], w["f_sh_dn"]), live, groups, tag).to(x.dtype)
     xf = fill_padded(x, live, groups)
-    out = dense_routed(xf, w) if routed == "dense" else fused_routed(xf, w, kernel).float()
+    out = dense_routed(xf, w) if routed == "dense" else fused_routed(xf, w, kernel, v2=routed == "fused_v2",
+                                                                     tag=tag).float()
     if w.get("sh_gate") is not None:
         out = out + moe_ops.IMPLS["shared_expert"][shared](xf, w["sh_gate"], w["sh_up"], w["sh_down"],
                                                           w["sh_gate_w"]).float()
@@ -238,7 +305,8 @@ def _x8_ok(m: dict) -> bool:
             and m["row_max_emu"] < 5 * TOL_EMU and m["rel_ref"] < TOL_REF and m["row_max_ref"] < 2 * TOL_REF)
 
 
-def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, run=None, log=print) -> list:
+def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, run=None, log=print, v2: bool = False,
+                    decode_rows=None, v2g: bool = False) -> list:
     """Device startup check of the fused decode MoE kernel on the rank's first layer (its device weights `w`; the host
     operands the conversion kept) at every world-gathered row count of the run (`rows`; each a multiple of `groups`),
     before serving or timing:
@@ -257,6 +325,13 @@ def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, r
         off the emulation (a capacity drop of a (row, expert) pair would show there; the schedule's tile bound is
         sum_e ceil(c_e / R) <= E_L + T 10 / R, so none is expected) and the copies' spread (one source row's outputs
         at different tiles / programs: the kernel's batch-composition dependence, bitwise and relative).
+    v2 (moe_routed "fused_decode_v2"): the same checks on the v2 kernel (instance i0, one launch per T), then
+    `v2_region_check` at the largest decode row count (decode_rows: the rows the decode steps run, default `rows`):
+    the engine's in-region form, every v2 instance in a chain of launches in one compiled region, bitwise equal to
+    single launches, with the region NEFF's per-core scratch (def.json) checked.
+    v2g (moe_routed "fused_decode_v2g", with v2): then plan 86's check of the v2g launch against the v2 path at every
+    decode row count (`moe_decode_v2g.self_test`: bitwise ids / routed sums / fill / schedule, the fp32-reference
+    criterion of j304, hot and fallback trips on crafted rows, its in-region form).
     Raises RuntimeError with both sides on a mismatch; returns the per-case metrics."""
     MF = _mf()
     if not _HOST_TEST:
@@ -274,7 +349,7 @@ def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, r
 
     def dev_fn(x, live, gate):
         xf = fill_padded(x, live, groups)
-        y, ids = MF.run_r1(xf, op_d)
+        y, ids = MF.run_v2r1(xf, op_d, "i0") if v2 else MF.run_r1(xf, op_d)
         tw, tid, _ = moe_ops.moe_router_torch_topk_first(xf, gate)
         return y, ids, tid, tw, xf
 
@@ -325,11 +400,119 @@ def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, r
             raise RuntimeError(f"fused decode MoE self-test failed at T={T}: {m}; row {r}: kernel "
                                f"{y[r, :6].tolist()} emulation {emu[r, :6].tolist()} ids {ids[r].tolist()} "
                                f"router {tid[r].tolist()}")
-    log("fused decode MoE (plan 50 r1) self-test passed: " + ", ".join(
+    log(f"fused decode MoE ({'plan 65 v2' if v2 else 'plan 50 r1'}) self-test passed: " + ", ".join(
         f"T={m['T']} rel_emu {m['rel_emu']:.2e} rel_ref {m['rel_ref']:.2e}" for m in out))
-    dec = [T for T in rows if T < FUSED_T] or list(rows)
+    dec = list(decode_rows or ()) or [T for T in rows if T < FUSED_T] or list(rows)
     out.append(concentrated_routing(max(dec), dev_fn, run, device, gate_d, H, MF))
     log(f"fused decode MoE concentrated routing (report): {out[-1]}")
+    if v2:
+        out += v2_region_check(max(dec), op_d, run, device, gate_d.shape[1], MF, log=log)
+    if v2g:
+        out += _v2g().self_test(w, device, sorted(dec), groups, run, H, log=log)
+    return out
+
+
+V2_REGIONS = (("i0", "i1", "i2", "i3"), ("m1", "m2"))  # a decode "block" region's 4 MoE layers; the MTP passes
+TINY = 2.0 ** -100  # chain coupling: x_j = X_j + 2^-100 y_{j-1} (launch j waits for j - 1; X_j's values kept)
+
+
+def neff_core_vars(path) -> dict:
+    """The per-core internal ("virtual") vars of a compiled NEFF (a 1024-byte header, then a tar with one
+    sgNN/def.json per physical core of the logical core): {"sgs", "core0_only", "core1_only", "core1_spills"} (name ->
+    bytes; names without the ":" prefix and "_sg0000" suffix). An LNC2 kernel's shared scratch is one buffer when core
+    1's program names core 0's var (a "remote" entry, not virtual) and two when core 1 defines its own: core1_only
+    non-empty (plan 65's j247 / j251: each core then saw only its own rows of the "shared" tables). The allocator's
+    spill buffers (names with "spill", any case: "_spill_6711_i1", "-t9456_i1_SpillSave2"; private to a program by
+    construction) are listed apart: core 1 may spill where core 0 does not (host compiles of B16 decode regions)."""
+    with open(path, "rb") as f:
+        t = tarfile.open(fileobj=io.BytesIO(f.read()[1024:]), mode="r:*")
+    sgs = sorted({n.split("/")[0] for n in t.getnames() if n.startswith("sg") and n.endswith("/def.json")})
+    defs = []
+    for sg in sgs:
+        d = json.load(t.extractfile(f"{sg}/def.json"))
+        defs.append({k.split(":")[-1].replace("_sg0000", ""): v.get("size") for k, v in d["var"].items()
+                     if v.get("type") == "virtual"})
+    a, c = (defs + [{}, {}])[:2]
+    c1 = {k: v for k, v in c.items() if k not in a}
+    return dict(sgs=sgs, core0_only={k: v for k, v in a.items() if k not in c},
+                core1_only={k: v for k, v in c1.items() if "spill" not in k.lower()},
+                core1_spills={k: v for k, v in c1.items() if "spill" in k.lower()})
+
+
+@contextlib.contextmanager
+def neff_capture(what: str = ""):
+    """The NEFF paths the lite backend builds executables from inside the block (fresh compiles and compile-cache
+    hits alike; nothing off the device runtime, or when dynamo reuses an executable it already built). what: a
+    label for the caller's stand-ins (tests)."""
+    got = []
+    try:
+        from libtorch_neuronx_lite.compile import backend as B
+
+        real = B.build_executable
+    except (ImportError, AttributeError):
+        yield got
+        return
+
+    def rec(*a, **k):
+        got.append(k.get("neff_filename", a[1] if len(a) > 1 else None))
+        return real(*a, **k)
+
+    B.build_executable = rec
+    try:
+        yield got
+    finally:
+        B.build_executable = real
+
+
+def v2_region_check(T: int, op_d: dict, run, device, H: int, MF, regions=V2_REGIONS, log=print,
+                    capture=neff_capture) -> list:
+    """fused_self_test's in-region form of the v2 kernel at T world rows: per tag group of `regions`, one compiled
+    region chains a launch of each instance (x_j = X_j + 2^-100 y_{j-1}: real-scale random X, the region also returns
+    the x_j it fed), and every launch's y / ids must equal bitwise a single launch (its own region) on that x_j. The
+    region NEFF's def.json: no internal var that core 1's program defines and core 0's does not (`neff_core_vars`),
+    graded when the single-launch NEFF has none either (both NEFFs captured: on the device runtime); the counts
+    are reported either way. Raises RuntimeError on a failed case."""
+    def single(x):
+        return MF.run_v2r1(x, op_d, "i0")
+
+    out, s_vars = [], None
+    for k, tags in enumerate(regions):
+        def chain(xs, tags=tags):
+            h, ys, ids, xin = None, [], [], []
+            for j, tg in enumerate(tags):
+                x = xs[j] if h is None else xs[j] + h * TINY
+                y, i = MF.run_v2r1(x, op_d, tg)
+                h = y
+                ys.append(y)
+                ids.append(i)
+                xin.append(x)
+            return torch.stack(ys), torch.stack(ids), torch.stack(xin)
+
+        t0 = time.time()
+        g = torch.Generator().manual_seed(900 + k)
+        n = len(tags)
+        xs = (torch.randn(n, T, H, generator=g) * (1 + 3 * torch.rand(n, T, 1, generator=g))).to(torch.bfloat16)
+        with capture("region") as r_neff:
+            ys, ids, xin = run(chain, xs.to(device))
+        m = dict(case="v2_region", T=T, tags="/".join(tags), y_rows_differ=0, ids_rows_differ=0)
+        for j in range(n):
+            with capture("single") as s_neff:
+                y1, i1 = run(single, xin[j].contiguous().to(device))
+            if s_neff and s_vars is None:
+                s_vars = neff_core_vars(s_neff[-1])
+            m["y_rows_differ"] += int((ys[j].view(torch.int16) != y1.view(torch.int16)).any(1).sum())
+            m["ids_rows_differ"] += int((ids[j].long() != i1.long()).any(1).sum())
+        r_vars = neff_core_vars(r_neff[-1]) if r_neff else None
+        m["region_neff_sgs"] = len(r_vars["sgs"]) if r_vars else None
+        m["region_core1_own"] = sorted(r_vars["core1_only"].items()) if r_vars else None
+        m["single_core1_own"] = sorted(s_vars["core1_only"].items()) if s_vars else None
+        graded = bool(r_vars and s_vars and len(s_vars["sgs"]) >= 2 and not s_vars["core1_only"])
+        m["neff_graded"] = graded
+        m["secs"] = round(time.time() - t0, 1)
+        out.append(m)
+        if m["y_rows_differ"] or m["ids_rows_differ"] or (graded and r_vars["core1_only"]):
+            raise RuntimeError(f"fused decode MoE v2 in-region self-test failed at T={T}: {m}")
+        log(f"fused decode MoE v2 in-region self-test passed: {m}")
     return out
 
 

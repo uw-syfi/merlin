@@ -15,7 +15,7 @@
   window (simulated kernels) the rows below 131,072 equal the 131,072 bucket's one-pass union on the same operands
   bit for bit after the cross-shard merge, and every row is within the union's tolerance of the host reference;
 - the engine keys the 262k bucket's prefill to the split back's stage list (`Engine.prefill_key`), whose regions
-  hold one key half's back each at every granularity.
+  hold one key half's back each at every granularity, and its MTP window step likewise (`Engine.mtp_prefill_key`).
 
     python -m pytest merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_union_engine.py -q
 """
@@ -153,6 +153,7 @@ def test_build_is_fixed_and_self_test_glue(ks2, monkeypatch):
     k = seen["st"]
     assert k["shapes"] == ((512, 131072), (512, 65536)) and k["kts"] == (1024,) and k["shards"] == 2
     assert (k["variant"], k["oob"], k["halves_mode"], k["windows"]) == ("pe", "syncpk", "split", 1)
+    assert k["pad_rows"] is True and SH.UNION_PAD_ROWS  # plan 62 (g): the pad mask and its check, default on
     SH.union_pd_self_test("cpu", 512, {102400, 131072, 262144}, windows=4)  # 100k runs the kernels at 131k's shapes
     k = seen["st"]
     assert k["shapes"] == ((512, 262144), (512, 131072)) and (k["halves_mode"], k["windows"]) == ("split", 4)
@@ -264,7 +265,9 @@ def test_engine_self_test_on_simulated_kernels(ks2):
     """The engine's startup call at its chunk rows on its own pools passes on the simulated kernels (64k: the
     narrowest union bucket job 2 runs), the union prep's draws (fe63d18) at its launch shape included."""
     stats = SH.union_pd_self_test("cpu", 512, [65536], log=lambda *a: None)
-    assert set(stats) == {"512x65536_kt1024", "prep"} and stats["512x65536_kt1024"]["rel_l2"] < UP.UNION_TOL["rel_l2"]
+    assert set(stats) == {"512x65536_kt1024", "512x65536_kt1024_pad_rows", "prep"}  # the pad mask's check: default on
+    assert stats["512x65536_kt1024"]["rel_l2"] < UP.UNION_TOL["rel_l2"]
+    assert all(v["invariant"] for v in stats["512x65536_kt1024_pad_rows"].values())
     assert stats["prep"]["shapes"] == [[512, 65536]], stats["prep"]
 
 
@@ -285,18 +288,24 @@ def test_engine_build_has_no_oob_skip(name, C, tmp_path):
     assert mlir.count("oob_is_err=false") == 0 and mlir.count("oob_is_err=true") > 0, name
 
 
+@pytest.mark.parametrize("back", ["window", "chunk"])
 @pytest.mark.parametrize("gran", ["layer", "block", "op"])
-def test_engine_262k_split_back_regions(ks2, cfg, gran, monkeypatch):
+def test_engine_262k_split_back_regions(ks2, cfg, gran, back, monkeypatch):
     """PD_PREFILL_4C (synthetic config) serving the 131k and 262k buckets: `Engine.prefill_key` keys 262k to the split
     back's stage list ("prefill", 1, "h2") and 131k to the one-back list; in the split list every QSA layer's back is
-    2 W stages (W windows x half 0 / half 1: prefill_back_h0 / _h1) and at every granularity no region holds more
-    than one of them (one union kernel set per NEFF, j231 / j235): W - 1 + W more regions per QSA layer than the
-    one-back list at "layer" / "block"; the one-back list has none. Every region compiles (identity compile)."""
+    2 W stages with the window keys (qsa_front "kv_once", qsa_back "window": W windows x half 0 / half 1,
+    prefill_back_h0 / _h1) and 2 with plan 70's chunk keys (the profile's default: prefill_back_chunk_h0 / _h1 over
+    the W windows), and at every granularity no region holds more than one of them (one union kernel set per NEFF,
+    j231 / j235): with the window keys W - 1 + W more regions per QSA layer than the one-back list at "layer" /
+    "block"; the one-back list has none. Every region compiles (identity compile)."""
     from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
     from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
 
     kw = PROFILES["PD_PREFILL_4C"].engine_kwargs()
+    assert kw["impls"]["qsa_back"] == "chunk"                          # the profile's default (plan 70)
+    if back == "window":
+        kw["impls"] = dict(kw["impls"], qsa_front="kv_once", qsa_back="window")
     if gran == "block":  # fp8_esplit_pd (served) runs one layer per region: the block program keeps fp8_ws_dq
         kw["impls"] = dict(kw["impls"], moe_routed="fp8_ws_dq")
     ecfg = EngineConfig(**dict(kw, context_buckets=(131072, 262144), granularity=gran))
@@ -314,16 +323,145 @@ def test_engine_262k_split_back_regions(ks2, cfg, gran, monkeypatch):
     nq = sum(lw["kind"] == "qsa" for lw in e.weights["layers"].values())
     base, split = e.regions(("prefill", 1)), e.regions(("prefill", 1, "h2"))
     halves = [s for s in e.stage_list(("prefill", 1, "h2")) if ".qsa_back_h" in s.name]
-    assert len(halves) == nq * 2 * W and W == 4
+    per = W if back == "window" else 1                                  # back stages per half and QSA layer
+    assert len(halves) == nq * 2 * per and W == 4
     assert not any(".qsa_back_h" in s.name for s in e.stage_list(("prefill", 1)))
     for r in split:
         assert sum(".qsa_back_h" in s.name for s in r.stages) <= 1, (gran, r.name)
-    if gran != "op":
+    if gran != "op" and back == "window":
         assert len(split) == len(base) + nq * (2 * W - 1), (gran, len(base), len(split))
     first = [r for r in split if r.stages[0].name.startswith(halves[0].name.split(".")[0] + ".qsa_back_h")]
-    assert [r.stages[0].name.split(".", 1)[1] for r in first] == [f"qsa_back_h{h}.w{w}" for w in range(W)
-                                                                   for h in (0, 1)]
+    want = ([f"qsa_back_h{h}.w{w}" for w in range(W) for h in (0, 1)] if back == "window"
+            else ["qsa_back_h0", "qsa_back_h1"])
+    assert [r.stages[0].name.split(".", 1)[1] for r in first] == want
     e.ecfg = SimpleNamespace(kv_shards=2, impls=dict(ecfg.impls, qsa_prefill_attn="auto"))
     assert e.prefill_key(262144) == ("prefill", 1)                   # the scan engine never splits
     e.ecfg, e.window = ecfg, 0
     assert e.prefill_key(262144) == ("prefill", 1)                   # nor one without varlen windows
+
+
+@pytest.mark.parametrize("back", ["window", "chunk"])
+@pytest.mark.parametrize("gran", ["layer", "block"])
+def test_engine_262k_mtp_split_back_regions(ks2, cfg, gran, back, monkeypatch):
+    """PD_PREFILL_4C_MTP's MTP window step at 262,144 (plan-pfx: its QSA back ran the masked scan, 62.1 ms against
+    ~11.4 ms per split layer): `Engine.mtp_prefill_key` keys it to ("mtp_prefill", 1, "h2") where `prefill_key` is
+    split and to ("mtp_prefill", 1) elsewhere; that stage list cuts the MTP layer's back into the target layers' key
+    halves (2 W stages with the window keys, 2 with plan 70's chunk keys), at most one per region, and with
+    qsa_sharded.UNION_PAD_ROWS both halves read seq_end (the pad-row mask); the one-back MTP list keeps one back.
+    Plan 81's front-only key (prog.MTP_FRONT_KEY) is the split list's prefix up to the MTP layer's front. Every region
+    compiles (identity compile)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    kw = PROFILES["PD_PREFILL_4C_MTP"].engine_kwargs()
+    assert kw["impls"]["qsa_back"] == "chunk"
+    if back == "window":
+        kw["impls"] = dict(kw["impls"], qsa_front="kv_once", qsa_back="window")
+    if gran == "block":  # fp8_esplit_pd runs one layer per region: the block program keeps fp8_ws_dq
+        kw["impls"] = dict(kw["impls"], moe_routed="fp8_ws_dq")
+    ecfg = EngineConfig(**dict(kw, context_buckets=(131072, 262144), granularity=gran))
+    assert ecfg.pd_mtp and ecfg.impls["qsa_prefill_attn"] == "union_pd"
+    real = prog.compile_region
+    monkeypatch.setattr(prog, "compile_region",
+                        lambda r, compile_fn=None, templates=None: real(r, compile_fn=lambda f: f, templates=templates))
+    W = max(ecfg.prefill_buckets) // ecfg.prefill_window
+    per = W if back == "window" else 1
+    for flag in (False, True):
+        monkeypatch.setattr(SH, "UNION_PAD_ROWS", flag)
+        e = Engine.__new__(Engine)
+        e.ecfg, e.cfg, e.weights = ecfg, cfg, dict(RV._weights(cfg), mtp={"kind": "qsa"})
+        e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}
+        e.window, e.mtp_hidden = ecfg.prefill_window, None
+        assert e.mtp_prefill_key(262144) == ("mtp_prefill", 1, "h2")
+        assert e.mtp_prefill_key(131072) == e.mtp_prefill_key(16384) == ("mtp_prefill", 1)
+        one, split = e.stage_list(("mtp_prefill", 1)), e.stage_list(("mtp_prefill", 1, "h2"))
+        assert [s.name for s in one if s.name.startswith("Lmtp.qsa_back")] == ["Lmtp.qsa_back"]
+        halves = [s for s in split if s.name.startswith("Lmtp.qsa_back")]
+        assert len(halves) == 2 * per and all(".qsa_back_h" in s.name for s in halves), [s.name for s in halves]
+        assert all(("seq_end" in s.reads) == flag for s in halves), (back, flag)
+        regs = e.regions(("mtp_prefill", 1, "h2"))
+        assert all(sum(".qsa_back_h" in s.name for s in r.stages) <= 1 for r in regs)
+        first = [r.stages[0].name.split(".", 1)[1] for r in regs if r.stages[0].name.startswith("Lmtp.qsa_back_h")]
+        assert first == ([f"qsa_back_h{h}.w{w}" for w in range(W) for h in (0, 1)] if back == "window"
+                         else ["qsa_back_h0", "qsa_back_h1"]), first
+        assert len(regs) == len(e.regions(("mtp_prefill", 1))) + 2 * per - 1, (gran, back)
+        # plan 81's front-only MTP step (prog.MTP_FRONT_KEY, every bucket, 262k included): the split list's stages
+        # up to the MTP layer's QSA front, no key half, its regions the split list's first ones
+        fo = e.stage_list(prog.MTP_FRONT_KEY)
+        assert not any("qsa_back" in s.name for s in fo) and fo[-1].name == "mtp.next_ids.front_only"
+        assert [s.name for s in fo[:-1]] == [s.name for s in split[:len(fo) - 1]]
+        assert "Lmtp.q" in split[len(fo) - 1].reads and ".qsa_back_h0" in split[len(fo) - 1].name
+        fregs = e.regions(prog.MTP_FRONT_KEY)
+        assert [r.stages[0].name for r in fregs] == [r.stages[0].name for r in regs[:len(fregs)]]
+    e.ecfg = SimpleNamespace(kv_shards=2, impls=dict(ecfg.impls, qsa_prefill_attn="auto"))
+    assert e.mtp_prefill_key(262144) == ("mtp_prefill", 1)                # the scan engine never splits
+
+
+def test_pad_rows_flag_reaches_the_window_back(ks2, cfg, monkeypatch):
+    """Plan 62 (g): with qsa_sharded.UNION_PAD_ROWS at program build the QSA back stage (the window backs' and plan
+    70's chunk back's, qsa_back "window" / "chunk") and the 262k split back's h0 / h1 read seq_end (and only then),
+    the regions build, `prefill_back` hands seq_end to the union back only (the scan and the dense back never see
+    it), and `prefill_back_chunk` hands the W windows' seq_end to the chunk kernels at a one-pass bucket and each
+    window's to the window backs elsewhere."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_chunk_pd as CK
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    kw = dict(PROFILES["PD_PREFILL_4C"].engine_kwargs(), context_buckets=(131072,), granularity="layer")
+    real = prog.compile_region
+    monkeypatch.setattr(prog, "compile_region",
+                        lambda r, compile_fn=None, templates=None: real(r, compile_fn=lambda f: f, templates=templates))
+    for back, front in (("window", "kv_once"), ("chunk", "chunk")):
+        ecfg = EngineConfig(**dict(kw, impls=dict(kw["impls"], qsa_front=front, qsa_back=back)))
+        for flag in (False, True):
+            monkeypatch.setattr(SH, "UNION_PAD_ROWS", flag)
+            e = Engine.__new__(Engine)
+            e.ecfg, e.cfg, e.weights = ecfg, cfg, RV._weights(cfg)
+            e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}
+            e.window = ecfg.prefill_window
+            backs = [s for s in e.stage_list(("prefill", 1)) if ".qsa_back" in s.name]
+            assert backs and all(s.name.endswith(".qsa_back") for s in backs), back
+            assert all(("seq_end" in s.reads) == flag for s in backs), (back, flag)
+            assert any("seq_end" in r.inputs for r in e.regions(("prefill", 1))) or not flag
+    split_kw = dict(PROFILES["PD_PREFILL_4C"].engine_kwargs(), context_buckets=(131072, 262144), granularity="layer")
+    for back, front in (("window", "kv_once"), ("chunk", "chunk")):  # the 262,144 bucket's split back: both halves
+        split_cfg = EngineConfig(**dict(split_kw, impls=dict(split_kw["impls"], qsa_front=front, qsa_back=back)))
+        for flag in (False, True):  # ... read seq_end with the flag (the window back's per window, the chunk's two)
+            monkeypatch.setattr(SH, "UNION_PAD_ROWS", flag)
+            e = Engine.__new__(Engine)
+            e.ecfg, e.cfg, e.weights = split_cfg, cfg, RV._weights(cfg)
+            e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}
+            e.window = split_cfg.prefill_window
+            halves = [s for s in e.stage_list(("prefill", 1, "h2")) if ".qsa_back_h" in s.name]
+            assert halves and all(("seq_end" in s.reads) == flag for s in halves), (back, flag)
+            assert all(s.name.split(".", 1)[1] in ("qsa_back_h0", "qsa_back_h1") for s in halves) == (back == "chunk")
+            e.regions(("prefill", 1, "h2"))
+    calls = []
+
+    def tag(name):
+        def fn(q, *a, **k):
+            calls.append((name, k.get("seq_end")))
+            return torch.zeros_like(q)
+        return fn
+
+    monkeypatch.setattr(SH, "attention_union_pd", tag("union"))
+    monkeypatch.setattr(SH, "attention_masked_nki", tag("scan"))
+    monkeypatch.setattr(CK, "chunk_back_attn", tag("chunk"))
+    monkeypatch.setattr(Q, "qsa_output", lambda attn, gate, o_w: attn)
+    q, se = torch.zeros(16, 6, 256, dtype=torch.bfloat16), torch.tensor([7])
+    for C, want in ((65536, ("union", se)), (16384, ("scan", None))):
+        calls.clear()
+        SH.prefill_back(q, None, None, None, None, torch.arange(16), torch.zeros(C // SH.TOK_PER_SB, dtype=torch.int32),
+                        torch.tensor([0]), None, ag=None, rs=None, attn_impl="union_pd", seq_end=se)
+        assert calls == [want], (C, calls)
+    se2 = torch.tensor([5, 19])                                         # 2 windows of 8 rows
+    for C, want in ((65536, [("chunk", se2)]), (16384, [("scan", None)] * 2)):
+        calls.clear()
+        CK.prefill_back_chunk(q, q, torch.zeros(1, 16, 4), torch.zeros(1, 16, 4), None, torch.arange(16),
+                              torch.zeros(2, C // SH.TOK_PER_SB, dtype=torch.int32), torch.tensor([0]), None, ag=None,
+                              rs=None, window=8, attn_impl="union_pd", seq_end=se2)
+        assert [c[0] for c in calls] == [w[0] for w in want], (C, calls)
+        assert all((a[1] is None) == (b[1] is None) and (a[1] is None or torch.equal(a[1], b[1]))
+                   for a, b in zip(calls, want)), (C, calls)

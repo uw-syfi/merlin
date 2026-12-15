@@ -11,14 +11,15 @@ from __future__ import annotations
 import os
 import signal
 
-from . import host_budget, lifecycle, numa_place, pd_arena, procutil
+from . import flight, host_budget, lifecycle, numa_place, pd_arena, procutil
 from .profiles import PROFILES
 from .replica import RankSpec, rank_logger, set_phase, warm_and_serve
 
 
 def prepare_rank_process(spec: RankSpec) -> None:
     """Common rank-process setup: NUMA placement first (before any big allocation: numa_place), die with the
-    supervisor, default SIGTERM, replica env (the PLE ring descriptors of a prefill pool: pd_arena.export_rings)."""
+    supervisor, default SIGTERM, replica env (the PLE ring descriptors of a prefill pool: pd_arena.export_rings),
+    faulthandler on SIGUSR1 into the rank's stacks file (flight.register_stack_dump: the supervisor's stall dump)."""
     if getattr(spec, "placement", None) is not None:
         numa_place.place_rank(spec.placement)
     pd_arena.export_rings(getattr(spec, "ple_rings", None))
@@ -28,6 +29,7 @@ def prepare_rank_process(spec: RankSpec) -> None:
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
     signal.signal(signal.SIGTERM, signal.SIG_DFL)  # the group SIGTERM ends a rank immediately
     signal.signal(signal.SIGINT, signal.SIG_IGN)   # interactive Ctrl-C: the supervisor stops the ranks
+    flight.register_stack_dump(spec.log_dir, spec.pool or f"replica{spec.replica}", spec.rank)
     set_phase(spec, lifecycle.PHASE_SPAWNED)
     os.environ["NEURON_RT_ROOT_COMM_ID"] = f"127.0.0.1:{spec.comm_port}"
     host_budget.apply_malloc_env()  # FLASHNEXT_MALLOC_ARENA_MAX / _MMAP_THRESHOLD (the profile's policy; plan 67)

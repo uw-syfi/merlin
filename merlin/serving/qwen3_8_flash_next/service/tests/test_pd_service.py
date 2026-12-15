@@ -251,8 +251,13 @@ def test_client_disconnect_cancels_and_frees(service):
 
 
 def test_a_hung_pool_fails_the_whole_service(tmp_path):
+    """A decode rank that never returns from its decode step (rank 1; its leader then waits in the step's collective):
+    at FLASHNEXT_PD_POOL_STALL_S the router takes a stall dump (the pools' state and the supervisor's rank dump: every
+    rank's flight record and faulthandler stack, written under service/stalls/ and service/stacks/) without failing;
+    at FLASHNEXT_PD_POOL_KILL_S (default: past the ranks' NRT execution timeout, so that a hung NEFF times out and is
+    named first) a second dump, then the service fails."""
     svc = Service(tmp_path, options=dict(hang=dict(pool="decode", rank=1, after=3)),
-                  env=dict(FLASHNEXT_PD_POOL_STALL_S="4"))
+                  env=dict(FLASHNEXT_PD_POOL_STALL_S="4", FLASHNEXT_PD_POOL_KILL_S="10", FLASHNEXT_STALL_PYSPY="0"))
     try:
         svc.wait_ready()
         with ThreadPoolExecutor(1) as ex:
@@ -263,8 +268,76 @@ def test_a_hung_pool_fails_the_whole_service(tmp_path):
         out = svc.output()
         assert code == lifecycle.EXIT_INTERNAL, (code, out[-3000:])
         assert "pool decode (decode) leader silent" in out, out[-3000:]
+        assert "watchdog: silent pool dump at 4s, fail at 10s" in out, out[-3000:]
+        i1, i2 = out.index("router: stall dump 1 ("), out.index("router: stall dump 2 (")
+        assert "fail at 10s" in out[i1:i2] and "failing (limit 10s)" in out[i2:], out[i1:i1 + 600]
+        assert out.index("FATAL") > i2  # both dumps before the service fails
+        sdir = svc.log_dir / "service"
+        dumps = [json.loads((sdir / "stalls" / f"stall_{n}.json").read_text()) for n in (1, 2)]
+        for d in dumps:
+            fl = {(r["pool"], r["rank"]): r for r in d["flight"]}
+            assert len(fl) == 12 and all(r["pid"] > 0 for r in fl.values())  # 3 pools x 4 ranks
+            hung = fl[("decode", 1)]
+            assert hung["stage"] == "decode" and hung["note"].startswith("reqs ") and hung["stage_age_s"] >= 3.0, hung
+            assert d["router"]["pools"]["decode"]["heartbeat_age_s"] > 4.0 and d["router"]["reason"].startswith(
+                "pool decode (decode) leader silent")
+            assert d["stacks"]["pyspy"] in ("off", "not on PATH")
+            assert sum(1 for r in d["stacks"]["ranks"] if r.get("stack_bytes")) == 12, d["stacks"]
+        stacks = (sdir / "stacks" / "decode_r1.txt").read_text()
+        assert stacks.count("=== stack dump: stall dump") == 2 and " in wrapped" in stacks, stacks[-2000:]
+        assert "stacks 12/12 live ranks" in out, out[-3000:]
+        fail = json.loads((sdir / "failure.json").read_text())
+        assert fail["ranks"]["file"].endswith("stall_2.json") and fail["ranks"]["stacks_dumped"] == 12
     finally:
         svc.stop()
+
+
+def test_outbox_reader_logs_every_exception():
+    """supervisor._read_outbox (job 314: a reader thread that died silently would look like a silent leader): a message
+    that fails to unpickle is logged with its traceback and skipped, the reader goes on; a torn-down queue ends it,
+    logged unless the service is stopping; a leader message whose handling raises is logged with its traceback."""
+    from types import SimpleNamespace
+
+    from merlin.serving.qwen3_8_flash_next.service.supervisor import Supervisor
+
+    class Q:
+        def __init__(self, items):
+            self.items = list(items)
+
+        def get(self):
+            it = self.items.pop(0)
+            if isinstance(it, BaseException):
+                raise it
+            return it
+
+    def make(items, stopping=False):
+        sup = Supervisor.__new__(Supervisor)
+        sup.outboxes, sup.groups = [Q(items)], [SimpleNamespace(name="decode")]
+        sup.exit_code = 0 if stopping else None
+        sup.stop_signal = sup.stop_event = None
+        logs, calls = [], []
+        sup.log = logs.append
+        sup.loop = SimpleNamespace(call_soon_threadsafe=lambda fn, *a: calls.append(a))
+        return sup, logs, calls
+
+    sup, logs, calls = make([AttributeError("Can't get attribute 'X'"), ("stats", {}, 1.0), EOFError("closed")])
+    sup._read_outbox(0)
+    assert calls == [(0, ("stats", {}, 1.0))] and len(logs) == 2, logs
+    assert logs[0].startswith("outbox reader of decode: message 1 dropped: AttributeError") and "Traceback" in logs[0]
+    assert logs[1].startswith("outbox reader of decode ended: EOFError: closed")
+    sup, logs, calls = make([ValueError("Queue <q> is closed")])
+    sup._read_outbox(0)
+    assert logs == ["outbox reader of decode ended: ValueError: Queue <q> is closed"]
+    sup, logs, calls = make([EOFError()], stopping=True)
+    sup._read_outbox(0)
+    assert logs == []  # torn down by the shutdown: not an error
+
+    def boom(k, msg):
+        raise KeyError("rid 5")
+
+    sup._dispatch_leader_message = boom
+    sup._on_leader_message(0, ("tokens", [], 0.0))
+    assert logs[0].startswith("leader message of group 0 failed: KeyError: 'rid 5'") and "Traceback" in logs[0]
 
 
 def test_a_failed_decode_pool_check_refuses_to_serve(tmp_path):

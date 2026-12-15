@@ -13,6 +13,7 @@ while unrelated spills need room (the plan-1 isolation failure, j102, on the hos
 the budget still let every request complete.
 """
 
+import gc
 import itertools
 import random
 import time
@@ -494,3 +495,113 @@ def test_host_node_hashes_follow_the_prompt():
     assert host.rematch(t, ph, v, he) is he  # no change since v: the memo stands
     host.drop(he)
     assert len(host._log) == n0 + 1 and host.rematch(t, ph, v, he) is None
+
+
+def _host_nodes_alive():
+    from merlin.serving.qwen3_8_flash_next.service import prefix_cache as PC
+
+    gc.collect()
+    return sum(1 for o in gc.get_objects() if type(o) is PC.HostNode)
+
+
+def test_dropped_lineages_leave_nothing_alive():
+    """Plan 78: the change log holds no objects, so a dropped host entry's removed lineage is freed at once. Lineages
+    built as spill builds them (40 x 1,000 blocks, impl-62's repro of j288's ~1.0 M dead HostNodes per rank); half
+    dropped, then repeated add / drop cycles: the live HostNodes stay the tier's n_nodes + its root."""
+    from merlin.serving.qwen3_8_flash_next.service import prefix_cache as PC
+
+    class NoIO:
+        def host_free(self, group, hbs, hss):
+            pass
+
+    base = _host_nodes_alive()
+    rng = random.Random(3)
+    ht = HostTier(0, NoIO(), shards=2, cap_units=10 ** 9, state_units=66)
+
+    def lineage(n_blocks=1000):
+        node, path = ht.root, []
+        t = [rng.randrange(300, 150_000) for _ in range(n_blocks * BLOCK)]
+        for j in range(n_blocks):
+            key = PC._key(t, j)
+            c = PC.HostNode(key, ht._hb, node, (j + 1) * BLOCK)
+            ht._hb += 1
+            node.children.setdefault(key, []).append(c)
+            node.n_children += 1
+            path.append(c)
+            node = c
+        he = PC.HostEntry(node, n_blocks * BLOCK, ht._hs, t[-2:], 0, ht._seq)
+        ht._hs += 1
+        ht._seq += 1
+        node.entry = he
+        for n in path:
+            n.n_below += 1
+        ht.entries.append(he)
+        ht.n_nodes += n_blocks
+        ht._changed("add", he)
+        return he
+
+    live = [lineage() for _ in range(40)]
+    for i in range(20):
+        ht.drop(live[i])
+    del live[:20]
+    assert ht.n_nodes == 20_000 and len(ht._log) == 60
+    assert _host_nodes_alive() - base == ht.n_nodes + 1
+    for cycle in range(5):  # no growth over repeated add / drop cycles
+        live += [lineage() for _ in range(10)]
+        for i in range(10):
+            ht.drop(live[i])
+        del live[:10]
+        assert _host_nodes_alive() - base == ht.n_nodes + 1 == 20_001, cycle
+    assert all(isinstance(k, (int, tuple, type(None))) for _, _, k in ht._log)
+
+
+@pytest.mark.parametrize("seed,num_blocks,units,log", [(3, 129, 2500, None), (7, 129, 600, None),
+                                                       (5, 129, 600, 2)])
+def test_rematch_is_unchanged_by_the_object_free_log(monkeypatch, seed, num_blocks, units, log):
+    """Plan 78: rematch over the key log ((depth, path hash) per add, seq per drop) returns what the object log's
+    rematch (the code before plan 78, kept here over a side log of the entries) returned, at every lookup of a
+    randomized sessions trace with spills, drops and memoized host targets."""
+    from merlin.serving.qwen3_8_flash_next.service import prefix_cache as PC
+
+    if log is not None:
+        monkeypatch.setattr(PC, "HOST_LOG", log)
+    side = {}  # id(tier) -> [(version, kind, entry)]: the old log (this test holds the objects, not the tier)
+    changed = PC.HostTier._changed
+
+    def logged(self, kind, he):
+        changed(self, kind, he)
+        side.setdefault(id(self), []).append((self.version, kind, he))
+
+    def old_rematch(self, tokens, hashes, v, prev):
+        if v == self.version:
+            return prev
+        if v < self._log_floor:
+            return self.match(tokens)
+        n, d0 = len(tokens), (prev.depth if prev is not None else 0)
+        for ver, kind, he in reversed(side.get(id(self), [])):
+            if ver <= v:
+                break
+            if kind == "add":
+                d = he.depth
+                if d0 < d < n and hashes[d // BLOCK - 1] == he.node.ph:
+                    return self.match(tokens)
+            elif kind == "any" or he is prev:
+                return self.match(tokens)
+        return prev
+
+    calls = {"rematch": 0, "skipped": 0}
+    new = PC.HostTier.rematch
+
+    def checked(self, tokens, hashes, v, prev):
+        got = new(self, tokens, hashes, v, prev)
+        assert got is old_rematch(self, tokens, hashes, v, prev) and got is self.match(tokens), (v, self.version)
+        calls["rematch"] += 1
+        calls["skipped"] += got is prev
+        return got
+
+    monkeypatch.setattr(PC.HostTier, "_changed", logged)
+    monkeypatch.setattr(PC.HostTier, "rematch", checked)
+    sched, eng, _ = replica(num_blocks, units)
+    hit, st = drive(sched, sessions_trace(seed, lanes=16, turns=6))
+    assert st["host"]["host_drops"] > 0 and st["host_hits"] > 0
+    assert calls["rematch"] > 50 and calls["skipped"] > 0

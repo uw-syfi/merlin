@@ -52,6 +52,12 @@ snapshots, host tier and isolation fan-out logic, unchanged (subclass), on plan 
 - **Host cap** (record op `host_cap`, sent once by the router before the first request: the supervisor's RAM guard,
   service/host_budget.py): every rank drops host entries down to `cap_units` per rank and takes it as the tier's
   budget (HostTier.set_cap per DP group, Engine.host_set_cap).
+- **Coded host tier** (plan 71, FLASHNEXT_HOST_CODEC=1, host_codec_ctl.py): `host_cap` carries the physical budget
+  and the logical cap (the RAM guard's record: physical units, logical = physical x r); every RANK_GATHER_EVERY
+  carrying steps one more all_gather of every rank's (physical, logical, overflow, raw records) bytes, and the leader
+  asks the router (event `host_cap_req`) for a new cap when the worst rank's coded fraction moves r. After admission
+  each step the queued requests' host targets (each one's deepest host match in its target group, queue order, at
+  most PREFETCH_ENTRIES per group) go to the engines' decode-ahead (Engine.host_prefetch).
 - **Profile** (record op `profile`, sent once by the router on the driver's trigger: pd_runtime.PROFILE_TRIGGER_ENV):
   every rank starts its NRT system profile (pd_rank.NrtProfiler: system_profile only) at the same carrying step, runs
   `steps` steps, stops it (also when a profiled step raises) and writes its launch record and step marks
@@ -72,8 +78,8 @@ import statistics
 import time
 from pathlib import Path
 
-from . import host_budget
-from .agentx_scheduler import NEAR_END, AgentXScheduler
+from . import host_budget, host_codec_ctl
+from .agentx_scheduler import AgentXScheduler
 from .prefix_cache import BLOCK
 from .pd_decode_sched import _pcts
 from .scheduler import StepInfo
@@ -98,6 +104,10 @@ TRACE_FIELDS = ("step", "t", "rows", "segs", "reqs", "windows", "ctx_max", "ctx_
                 # the boundary's synchronous host-tier restores (eng.new_request_host) and admission evictions (host
                 # spills included): part of sched_ms (AgentXScheduler.admit_wall)
                 "restore_ms", "admit_evict_ms",
+                # plan 87 (async restores): the stager's drain after the step's launches (threaded: the wait for what
+                # the host-plane worker had not finished), the slices issued in the step, the main thread's waits for
+                # the worker inside them, the worker's busy time over the step (None without a stager)
+                "restore_issue_ms", "restore_slices", "plane_wait_ms", "plane_busy_ms",
                 # plan 57 Job E: inside build_ms the PLE rows (the shared ring's wait for TP peers inside them) split
                 # into n-gram ids / table gather / E4M3 decode, and the host -> device copy calls; the rank process's
                 # minor / major page faults over the step (NUMA hint faults are minor faults); this rank's async
@@ -105,7 +115,10 @@ TRACE_FIELDS = ("step", "t", "rows", "segs", "reqs", "windows", "ctx_max", "ctx_
                 "build_ple_ms", "build_ple_wait_ms", "build_h2d_ms", "ple_ids_ms", "ple_gather_ms", "ple_decode_ms",
                 # the PLE prefetch (Engine.ple_next): its job's wait inside build_ple_ms, windows reused / embedded
                 "ple_pf_wait_ms", "ple_pf_hits", "ple_pf_misses",
-                "minflt", "majflt", "export_mb", "export_host_ms")
+                "minflt", "majflt", "export_mb", "export_host_ms",
+                # plan 81: the step's MTP window step ran the front-only key (Engine.mtp_front_last; None: no MTP
+                # step or an engine without it)
+                "mtp_front")
 # one step in REGION_TRACE_EVERY (0: never): the leader's per-region launch start / end and wait start / end
 REGION_TRACE_EVERY = int(os.environ.get("FLASHNEXT_PD_REGION_TRACE_EVERY", "") or 50)
 RANK_GATHER_EVERY = 16  # carrying steps per gather of every rank's rows (one gloo all_gather of 16 x 25 floats)
@@ -135,6 +148,8 @@ RANK_FIELDS = ("step", "pw_ms", "step_ms", "cpu_ms", "gc_n", "gc_ms", "gc_max_ms
 # build - ple - h2d (block tables, lists)
 SKEW_OPS = ("restore", "spill", "export_begin", "pre_other", "build_ple", "build_h2d", "build_other", "between", "ac")
 PROFILE_STEPS_MAX = 64
+PREFETCH_ENTRIES = 4  # coded tier: queued host targets per group handed to the decode-ahead each step
+PREFETCH_SCAN = 64  # waiting requests scanned for them
 NUMA_KEEP = 64  # numa_balance intervals kept (stats)
 
 
@@ -262,19 +277,26 @@ def _fwd_key(eng, C) -> str | None:
 
 def region_key_label(key) -> str:
     """A forward key's label in the profile's region-name map: ("prefill", 1) -> "prefill", ("prefill", 1, "h2") ->
-    "prefill.h2" (plan 60's split back at 262k), ("mtp_prefill", 1) -> "mtp_prefill"."""
+    "prefill.h2" (plan 60's split back at 262k), ("mtp_prefill", 1) -> "mtp_prefill", ("mtp_prefill", 1, "h2") ->
+    "mtp_prefill.h2" (the MTP window step at 262k: its QSA back split as the target's), ("mtp_prefill", 1, "front")
+    -> "mtp_prefill.front" (plan 81's front-only MTP step)."""
     return ".".join([str(key[0])] + ([f"L{key[1]}"] if key[1] != 1 else []) + [str(x) for x in key[2:]])
 
 
 def profiled_region_keys(eng, mtp: bool) -> list:
     """The prefill pool's forward keys whose regions a profiled step may launch: the target's at every context bucket
-    (Engine.prefill_key: ("prefill", 1), and ("prefill", 1, "h2") where the union back is split), and the MTP's. Only
-    keys whose regions the engine has compiled (Engine.regions compiles on a miss: never at profile stop)."""
-    pk = getattr(eng, "prefill_key", None)
+    (Engine.prefill_key: ("prefill", 1), and ("prefill", 1, "h2") where the union back is split), and the MTP's
+    (Engine.mtp_prefill_key: ("mtp_prefill", 1), and ("mtp_prefill", 1, "h2") at the split buckets; plan 81's
+    front-only ("mtp_prefill", 1, "front") with Engine.mtp_front_only). Only keys whose
+    regions the engine has compiled (Engine.regions compiles on a miss: never at profile stop)."""
+    pk, mk = getattr(eng, "prefill_key", None), getattr(eng, "mtp_prefill_key", None)
     keys = {pk(C) for C in eng.ecfg.context_buckets} if callable(pk) else set()
     keys.add(("prefill", 1))
     if mtp:
+        keys |= {mk(C) for C in eng.ecfg.context_buckets} if callable(mk) else set()
         keys.add(("mtp_prefill", 1))
+        if getattr(eng, "mtp_front_only", False):  # plan 81: the non-final steps' front-only MTP step
+            keys.add(("mtp_prefill", 1, "front"))  # program.MTP_FRONT_KEY (this module imports no torch)
     cache = getattr(eng, "_region_cache", None)
     if cache is not None:
         built = {ck[1] for ck in cache if len(ck) == 2 and ck[0] == eng.ecfg.granularity_for(ck[1][0])}
@@ -301,7 +323,7 @@ class _Export:
 
 class PDPrefillScheduler(AgentXScheduler):
     def __init__(self, eng, ecfg, *, profile, max_num_seqs: int, max_batch_tokens: int, block: int = BLOCK,
-                 emit=None, trace: bool = False, clock=time.time, near_end=NEAR_END, exporter=None, sync=None,
+                 emit=None, trace: bool = False, clock=time.time, near_end=None, exporter=None, sync=None,
                  exporter_async=None, gather=None, profiler=None, rank: int = 0, log=None, agree=None):
         super().__init__(eng, ecfg, profile=profile, max_num_seqs=max_num_seqs, max_batch_tokens=max_batch_tokens,
                          block=block, emit=emit, trace=trace, clock=clock, near_end=near_end)
@@ -348,6 +370,9 @@ class PDPrefillScheduler(AgentXScheduler):
         self.prof = None
         self._prof_rec = self._prof_marks = None
         self._progress_saved = None
+        # plan 71: the coded tier's cap controller (leader decisions; every rank's last gathered usage)
+        self.codec_ctl = dict(usage=None, requests=collections.deque(maxlen=64), applied=collections.deque(maxlen=64),
+                              pending=None, gathers=0)
 
     def _export_counts(self) -> tuple:
         """(bytes this rank wrote into its arena, its export host seconds) so far: the async exporter's counters
@@ -361,6 +386,16 @@ class PDPrefillScheduler(AgentXScheduler):
         if isinstance(c, dict):
             return c.get("export_bytes", 0), c.get("export_s", 0.0)
         return 0, 0.0
+
+    def _stager_delta(self, s0) -> dict:
+        """Step trace: the stager's slices, waits for the worker and the worker's busy time since snapshot s0."""
+        if s0 is None:
+            return dict(restore_slices=None, plane_wait_ms=None, plane_busy_ms=None)
+        s1 = self.stager.stats
+        d = {k: s1.get(k, 0) - s0.get(k, 0) for k in ("slices", "ready_wait_s", "worker_busy_s")}
+        thr = "worker_busy_s" in s1
+        return dict(restore_slices=d["slices"], plane_wait_ms=_ms(d["ready_wait_s"]) if thr else None,
+                    plane_busy_ms=_ms(d["worker_busy_s"]) if thr else None)
 
     def _host_counts(self) -> tuple:
         """(spilled blocks, spilled tokens, restores, restored tokens) over the groups' host tiers."""
@@ -388,14 +423,17 @@ class PDPrefillScheduler(AgentXScheduler):
                 base.append(rec)
             elif op == "profile":
                 self._profile_request(rec)
-            elif op == "host_cap":  # the supervisor's RAM guard at ready (plan 62, host_budget.py)
-                r = host_budget.apply_host_cap(self, int(rec["cap_units"]))
+            elif op == "host_cap":  # the supervisor's RAM guard at ready (plan 62, host_budget.py); plan 71's r
+                r = host_codec_ctl.apply_cap(self, rec)
                 if self.rank == 0 and r is not None:
                     hl = self.host_layout
                     self.log(f"host tier cap: {r['cap_units']} units of {hl['unit_bytes']} B = "
                              f"{r['cap_units'] * hl['unit_bytes'] / 2**30:.2f} GiB per rank (reservation "
-                             f"{hl.get('reserve_units', hl['cap_units'])} units, raw rows {hl.get('raw', True)}); "
-                             f"{r['drops']} host entries dropped")
+                             f"{hl.get('reserve_units', hl['cap_units'])} units, raw rows {hl.get('raw', True)}"
+                             + (f"; coded: {r['phys_units']} physical units, r {r['r']}" if "phys_units" in r else "")
+                             + f"); {r['drops']} host entries dropped")
+                    if "phys_units" in r:
+                        self.codec_ctl["applied"].append(dict(step=self.step_no, **r))
             else:
                 raise ValueError(f"prefill pool: unexpected record op {op!r}")
         cancelled = super().apply(base)
@@ -415,16 +453,34 @@ class PDPrefillScheduler(AgentXScheduler):
         mk = getattr(self.eng, "host_stager", None)
         self.stager = mk() if (mk is not None and self.host_layout is not None) else None
         self.restoring: set = set()  # rids admitted with a host restore this step: no window until the next one
+        self.defer_restores = False  # defer_sync_restores: the same scheduling with synchronous fills
+        self.restore_issue_s = 0.0  # _restores_issued's time (the stager's drain after the step's launches)
         if self.stager is not None:
             for tr in self.tries:
                 tr.host.hold_restores = True
 
+    def defer_sync_restores(self) -> None:
+        """The control arm of plan 62's / plan 87's device A/B (neuron/bench/bench_pd_restore_ab.py): synchronous
+        fills scheduled exactly as the async ones (a restored request computes from the next step; its host entries
+        are held until the step's end), so both arms run the same windows and their outputs compare bitwise. Never
+        served."""
+        if self.host_layout is None:
+            return
+        self.defer_restores = True
+        for tr in self.tries:
+            tr.host.hold_restores = True
+
     def _restores_issued(self) -> None:
+        t = time.perf_counter()
         if self.stager is not None:
-            self.stager.drain()  # normally empty: the between loop issued every slice
+            # loop mode: normally empty (the between loop issued every slice); threaded (plan 87): what the worker
+            # has not finished yet, waited for here (the step's exposed restore time, step trace restore_issue_ms)
+            self.stager.drain()
+        if self.stager is not None or self.defer_restores:
             for tr in self.tries:
                 tr.host.release_restores()
         self.restoring = set()
+        self.restore_issue_s += time.perf_counter() - t
 
     def idle(self) -> bool:
         return (not self.waiting and not self.exports and not self.exporting
@@ -831,20 +887,30 @@ class PDPrefillScheduler(AgentXScheduler):
         cpu0 = time.process_time()
         aw0 = dict(self.admit_wall)
         host0 = self._host_counts()
+        ri0, rs0 = self.restore_issue_s, dict(self.stager.stats) if self.stager is not None else None
         ru0 = resource.getrusage(resource.RUSAGE_SELF)
         ex0 = self._export_counts()
         self.step_no += 1
+        fl = getattr(eng, "flight", None)  # the rank's flight record (service/flight.py), None without one
+        if fl is not None:
+            fl.step(self.step_no, "apply")
         cancelled = self.apply(records)
         t_x0 = time.perf_counter()
+        if fl is not None:
+            fl.stage("exports")
         exported = self.run_exports()
         begun = self.begin_exports() if self.exporter_async is not None else []
         export_s = time.perf_counter() - t_x0
         n_exports = len(exported) + len(begun)
         if self.stager is not None:
             self.stager.new_step()
+        if fl is not None:
+            fl.stage("admit")
         admitted = self.admit()
-        if self.stager is not None:  # replicated: every rank defers the same requests
+        if self.stager is not None or self.defer_restores:  # replicated: every rank defers the same requests
             self.restoring = {rid for rid, _, _ in admitted if self.live[rid].adm["host"]}
+        if host_codec_ctl.coded(self):
+            self._host_prefetch()
         if emit is not None:
             t = self.clock()
             if cancelled:
@@ -873,6 +939,8 @@ class PDPrefillScheduler(AgentXScheduler):
             return None
         c = self.counters
         c["steps"] += 1
+        if fl is not None:
+            fl.stage("prefill", f"segs {len(segs)} reqs {len({id(x[0]) for x in segs})}")
         info = StepInfo()
         info.t_exec = time.perf_counter()
         launches0 = eng.launches if self.trace else 0
@@ -891,13 +959,23 @@ class PDPrefillScheduler(AgentXScheduler):
             piece_s = getattr(self.exporter_async, "piece_s", 0.0) if begun else 0.0
             xmore = [xmode]  # export2's final form: this rank's export pieces (launches and reads) of the step
             turn = [0]
+            # plan 87: a threaded stager (host-plane worker) costs a piece only its scatter launches and never waits
+            # for the worker, so it runs at the head of every piece and takes no turn from the exports; `loop` is
+            # plan 62's stager (whole slices here, every other piece)
+            thr = rs is not None and getattr(rs, "threaded", False)
+            rl = None if thr else rs  # the loop stager (turn-taking), None otherwise
+
+            def rs_more() -> bool:  # restores keep the pieces coming while the step runs, not after its launches
+                return rs is not None and rs.pending and not (thr and xp["after"])
 
             def between():
                 if rs is not None:
                     rs.tick()
+                    if thr and rs.pending:
+                        rs.piece()
                 t_b = time.perf_counter()
-                if xmore[0] and not (rs is not None and rs.pending and turn[0] % 2):
-                    turn[0] += 1  # with async restores pending: every other call is theirs
+                if xmore[0] and not (rl is not None and rl.pending and turn[0] % 2):
+                    turn[0] += 1  # with loop restores pending: every other call is theirs
                     xmore[0] = self._xpiece(begun, piece_s)
                     d = time.perf_counter() - t_b
                     between_s[0] += d
@@ -908,9 +986,9 @@ class PDPrefillScheduler(AgentXScheduler):
                     return True
                 if xmode:
                     turn[0] += 1
-                    if rs is not None and rs.pending:
-                        rs.piece()
-                    return xmore[0] or (rs is not None and rs.pending)
+                    if rl is not None and rl.pending:
+                        rl.piece()
+                    return xmore[0] or rs_more()
                 if nxt[0] < len(begun):
                     if piece_s:
                         self.export_piece(begun, nxt, piece_s)
@@ -926,9 +1004,9 @@ class PDPrefillScheduler(AgentXScheduler):
                     if nxt[0] == len(begun):
                         self._finished_exports(begun, between_s[0])
                         nxt[0] += 1  # recorded once
-                elif rs is not None:
-                    rs.piece()
-                return nxt[0] < len(begun) or (rs is not None and rs.pending)
+                elif rl is not None:
+                    rl.piece()
+                return nxt[0] < len(begun) or rs_more()
             kw["between"] = between
         prof = self.prof if self.prof is not None and self.prof["state"] in ("pending", "on") else None
         if prof is not None and prof["state"] == "pending":
@@ -956,8 +1034,8 @@ class PDPrefillScheduler(AgentXScheduler):
             d = time.perf_counter() - t_d
             between_s[0] += d
             xp["exposed_s"] += d
-            while rs is not None and rs.pending:
-                rs.piece()
+            # the restores left go in _restores_issued's drain (unpaced). A paced piece here spun forever on the loop
+            # stager: no tick advances its pieces once prefill_windows returned (plan 87, fce697f8)
         elif between is not None:  # an engine that called it once (or not at all): the rest now, before the release
             xp["after"] = True
             while between():
@@ -1048,7 +1126,9 @@ class PDPrefillScheduler(AgentXScheduler):
             cpu_ms=_ms(cpu_s), gc_n=n_gc, gc_ms=_ms(gc_s), gc_max_ms=_ms(gc_max),
             profile=prof["state"] if prof is not None else None,
             restore_ms=_ms(self.admit_wall["host_restore"] - aw0["host_restore"]),
-            admit_evict_ms=_ms(self.admit_wall["evict"] - aw0["evict"])))
+            admit_evict_ms=_ms(self.admit_wall["evict"] - aw0["evict"]),
+            mtp_front=getattr(eng, "mtp_front_last", None), restore_issue_ms=_ms(self.restore_issue_s - ri0),
+            **self._stager_delta(rs0)))
         if rtr is not None:
             self.region_trace = dict(step=self.step_no, pw_ms=pw_ms, C=tgt.get("C"), fwd_key=_fwd_key(eng, tgt.get("C")),
                                      events=[
@@ -1083,6 +1163,50 @@ class PDPrefillScheduler(AgentXScheduler):
             info.launches, info.forwards = 0, None
         return info
 
+    # ------------------------------------------------------------------------------------------ coded host tier
+    def _host_prefetch(self) -> None:
+        """Plan 71: hand each group's queued host targets (queue order) to the engines' decode-ahead. Each request's
+        memoized host match as it stands (no new trie walk: a stale target only costs a wasted decode; the restore
+        itself always reads the store)."""
+        per = [[] for _ in range(self.G)]
+        seen = set()
+        for s in self.waiting[:PREFETCH_SCAN]:
+            g = s.target
+            if g is None or len(per[g]) >= PREFETCH_ENTRIES:
+                continue
+            m = s.memo.get(g)
+            he = m[3] if m is not None else None
+            if he is not None and id(he) not in seen:
+                seen.add(id(he))
+                per[g].append((he.hbs, he.hs))
+        for g in range(self.G):
+            self.eng.host_prefetch(g, per[g])
+
+    def _codec_gather(self) -> None:
+        """Every rank's coded-store usage (one all_gather, every rank at the same carrying step); the leader asks the
+        router for a new cap when the controller wants one (host_codec_ctl.want_cap). Coded records only: raw ones
+        not yet encoded (a spill burst's backlog) are left out of both bytes."""
+        u = self.eng.host_codec_usage() or {}
+        row = [[float(u.get("phys_bytes", 0) - u.get("raw_phys_bytes", 0)),
+                float(u.get("logical_bytes", 0) - u.get("raw_bytes", 0)), float(u.get("overflow_bytes", 0)),
+                float(u.get("raw_records", 0))]]
+        per = [p[0] for p in (self.gather(row) if self.gather is not None else [row])]
+        cc = self.codec_ctl
+        cc["gathers"] += 1
+        cc["usage"] = dict(step=self.step_no, ranks=per)
+        if self.emit is None:
+            return
+        hl = self.host_layout
+        if cc["pending"] is not None and cc["pending"] != hl["cap_units"] and cc["gathers"] - cc["pending_at"] < 8:
+            return  # a request in flight (the router's record lands at a later boundary)
+        cc["pending"] = None
+        want = host_codec_ctl.want_cap(hl, per)
+        if want is not None:
+            cc["pending"], cc["pending_at"] = want["cap_units"], cc["gathers"]
+            cc["requests"].append(dict(step=self.step_no, cur=hl["cap_units"], **want))
+            self.emit("host_cap_req", [dict(cap_units=want["cap_units"], phys_units=want["phys_units"])],
+                      self.clock())
+
     # ------------------------------------------------------------------------------------------ rank spread
     def _gather_ranks(self) -> None:
         """Every rank's rows of the last RANK_GATHER_EVERY carrying steps (one collective, every rank at the same
@@ -1093,6 +1217,8 @@ class PDPrefillScheduler(AgentXScheduler):
             self._numa_sample()
         try:
             per = self.gather(rows) if self.gather is not None else [rows]
+            if host_codec_ctl.coded(self):
+                self._codec_gather()
         except Exception as e:  # noqa: BLE001
             self.log(f"prefill rank gather failed: {type(e).__name__}: {e}")
             return
@@ -1200,7 +1326,8 @@ class PDPrefillScheduler(AgentXScheduler):
         out = super().stats()
         c = self.counters
         if self.stager is not None:
-            out["async_restore"] = dict(self.stager.stats)
+            out["async_restore"] = dict(self.stager.stats, mode=getattr(self.stager, "mode", None),
+                                        issue_s=round(self.restore_issue_s, 3))
         if self.async_export is not None:
             ax = self.async_export
             out["async_export"] = dict(max_chunks=self.exporter_async.max_chunks, spill=self.exporter_async.spill,
@@ -1218,6 +1345,11 @@ class PDPrefillScheduler(AgentXScheduler):
         tbl = getattr(self.eng, "ple_host", None)
         if getattr(tbl, "pf_stats", None) is not None:  # PLE prefetch: jobs, windows, reused / embedded, waits
             out["ple_prefetch"] = {k: round(v, 4) if isinstance(v, float) else v for k, v in tbl.pf_stats.items()}
+        if host_codec_ctl.coded(self):
+            cc = self.codec_ctl
+            out["host_codec"] = dict(layout=self.host_layout.get("codec"), store=self.eng.host_codec_stats(),
+                                     usage=self.eng.host_codec_usage(), ranks=cc["usage"],
+                                     requests=list(cc["requests"]), applied=list(cc["applied"]))
         out["step_trace"] = list(self.step_trace)[-TRACE_STATS:]
         out["rank_spread"] = list(self.rank_spread)[-TRACE_STATS:]
         out["numa_balance"] = list(self.numa_balance)

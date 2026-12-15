@@ -9,9 +9,12 @@ bf16 `decode_attn_args` makes of it), ties included, so `decode_back` (attention
 
 Rows per sequence L (static, from the row count): a verify step and MTP pass 1 run L = k + 1 = 3 rows per request in
 sequence-major order (rows 3 b + j share request b's block table: Engine._decode_inputs / _mtp_decode_inputs, padding
-rows all-SINK); MTP pass 2 runs 1. K_F reads one block table per sequence, so L must be right: ROWS_L3 / ROWS_L1 hold
-the row counts PD_DECODE_8C's buckets produce (B4 / B8 / B10 x 3 and x 1); a count in neither set (or in both)
-raises at trace time, never a silent L.
+rows all-SINK); MTP pass 2 runs 1. K_F at L = 3 reads one block table per sequence, so L = 3 must be right: ROWS_L3 /
+ROWS_L1 hold the row counts PD_DECODE_8C's buckets produce (B4 / B8 / B10 / B12 / B16 x 3 and x 1); a count in
+neither set raises at trace time, never a silent L. 12 is in both (B4's verify, B12's MTP pass 2): K_F at L = 1 reads
+every row's own table, which the sequence-major layout repeats, and gives each row the bits of its 4 columns (premise
+P1), so L = 1 is exact on either layout; a row count in both runs L = 1 unless the engine's buckets produce it at
+L = 3 only (`configure_rows`: an engine without B12 keeps B4's verify at L = 3, one gather per sequence).
 
 `front_pd_self_test`: device startup check against today's chain (bitwise; see its docstring). CPU references and the
 NKI simulator tests: tests/test_qsa_front_pd.py; the device bench: bench/bench_qsa_front_pd.py.
@@ -28,8 +31,9 @@ import torch
 from . import qsa as Q
 from . import qsa_sharded as SH
 
-ROWS_L3 = (12, 24, 30)   # verify / MTP pass-1 rows of PD_DECODE_8C buckets B4 / B8 / B10 (L = mtp_k + 1 = 3)
-ROWS_L1 = (4, 8, 10)     # MTP pass-2 rows (1 per request)
+ROWS_L3 = (12, 24, 30, 36, 48)   # verify / MTP pass-1 rows of PD_DECODE_8C buckets B4 / B8 / B10 / B12 / B16
+ROWS_L1 = (4, 8, 10, 12, 16)     # MTP pass-2 rows (1 per request); 12 in both: see rows_per_seq
+_ENGINE_ROWS = None              # (L = 3 rows, L = 1 rows) of the engine's buckets (`configure_rows`), else None
 PROGRAMS = 2             # the LNC2 grid every entry launches on
 KERNEL_FILES = ("qsa_decode_front_pd_nki.py", "qsa_decode_select_nki.py", "qsa_sharded_decode_nki.py")
 ENTRIES = ("qsa_dec_front_l3", "qsa_dec_front_l1", "qsa_dec_front_l3_dbg", "qsa_dec_front_l1_dbg",
@@ -74,14 +78,29 @@ def kernel(name):
     return k
 
 
+def configure_rows(decode_buckets, L: int) -> None:
+    """The engine's front rows (Engine init, with qsa_sharded.configure): verify / MTP pass-1 rows b L (L = mtp_k + 1)
+    and MTP pass-2 rows b per decode bucket b, so `rows_per_seq` keeps L = 3 on a row count only its verify makes.
+    L None: back to the static tables."""
+    global _ENGINE_ROWS
+    if L is None:
+        _ENGINE_ROWS = None
+        return
+    b = tuple(sorted(set(int(x) for x in decode_buckets)))
+    _ENGINE_ROWS = (tuple(x * L for x in b), b) if L == 3 else ((), b)
+
+
 def rows_per_seq(R: int) -> int:
-    """L of a decode front with R rows (trace time): 3 for ROWS_L3, 1 for ROWS_L1, else a loud error."""
-    l3, l1 = R in ROWS_L3, R in ROWS_L1
-    if l3 == l1:
-        raise ValueError(f"qsa decode front fused_pd: {R} rows are {'in both' if l3 else 'in neither'} of the verify "
-                         f"/ MTP pass-1 rows {ROWS_L3} (3 per request) and the MTP pass-2 rows {ROWS_L1} (1); pass L "
-                         "explicitly")
-    return 3 if l3 else 1
+    """L of a decode front with R rows (trace time): 1 for an L = 1 row count (ROWS_L1, or the engine's pass-2 /
+    L = 1 verify rows), 3 for an L = 3 one (ROWS_L3, or the engine's verify rows), else a loud error. A count in both
+    takes L = 1: exact on an L = 3 layout too (each row reads its own block table; premise P1)."""
+    if R not in ROWS_L3 and R not in ROWS_L1:
+        raise ValueError(f"qsa decode front fused_pd: {R} rows are in neither the verify / MTP pass-1 rows {ROWS_L3} "
+                         f"(3 per request) nor the MTP pass-2 rows {ROWS_L1} (1)")
+    l3s, l1s = _ENGINE_ROWS or (ROWS_L3, ROWS_L1)
+    if R in ROWS_L1 and (R in l1s or R not in l3s or R not in ROWS_L3):
+        return 1
+    return 3
 
 
 def fused_ok(R: int, NLB: int) -> bool:

@@ -12,18 +12,20 @@ A, B and X: the BF16 checkpoint, 2 replicas x 32 ranks, MoE EP32 with all-gather
 reduce-scatter/all-gather TP.
 AGENTX_2CHIP (`AgentXFP8Profile`, the qwen-agentx-2chip task): the FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8 at
 /model) on ONE replica of 2 chips = 8 ranks, attention TP8 x DP1 (both KV heads' tokens sequence-sharded over their
-chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active experts'
-bytes at decode, the gathered FP8 kernel at prefill), the PLE n-gram table read from a read-only mapping of the
+chip's 4 cores, `kv_shards` 4), MoE EP8, FP8 routed experts read as FP8 (`moe_routed=fp8`: the active
+experts only at decode, grouped dequant at prefill), the PLE n-gram table read from a read-only mapping of the
 checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels (`gdn_decode=nki_fused2`,
 `hc_mix=nki_fused`) and the sharded QSA decode kernels (the kernel set is neuron/engine/config.py
-`AGENTX_2CHIP_IMPLS`), concurrency 16, /config with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at
-block granularity (13 regions per step, no mid-step wait), prefill at layer granularity (62 regions, each waited on
-4 regions after its launch: `prefill_wait_lag` 4).
+`AGENTX_2CHIP_IMPLS`), concurrency 16, /config
+with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at block granularity (13 regions per
+step, no mid-step wait), prefill at layer granularity (62 regions, each waited on 4 regions after its launch:
+`prefill_wait_lag` 4).
 PD_PREFILL_4C (`PDPrefillProfile`, plan 48): the prefill engine of the 16-chip disaggregated layout, 4 chips = 16 ranks:
 attention TP4 x DP4 (one DP group per chip), MoE EP16 over the 16 ranks (all-gather dispatch, reduce-scatter combine),
 sharded QSA `kv_shards` 2, 4 x 512-row varlen windows per chip (`prefill_varlen` "window": T_chip 2048, 8192 rows per
-step), layer regions, the FP8 checkpoint with the 2-chip prefill kernels (`PD_PREFILL_IMPLS`). Prefill only (no
-decode, no /config serving): neuron/bench/bench_pd_prefill.py drives it.
+step), layer regions, the FP8 checkpoint with the 2-chip prefill kernels (`PD_PREFILL_IMPLS`: plan 70's chunk QSA front
+/ back; FLASHNEXT_QSA_CHUNK=0 the window path). Prefill only (no decode, no /config serving): neuron/bench/
+bench_pd_prefill.py drives it.
 AGENTX_PD16_COLOC (`AgentXNodeProfile`, the qwen-agentx-pd16 task's base): AGENTX_2CHIP's replica, unchanged, eight
 times on the whole node (16 chips, cores 0-63) behind one frontend (sticky X-Correlation-ID, then prefix hint, then
 least-loaded), concurrency 144, and /config `pools` (the task's deployment contract): one `colocated` pool per replica.
@@ -189,6 +191,10 @@ class AgentXProfile(Profile):
     agentx: ClassVar[bool] = True
 
     big_prefill: dict = field(default_factory=dict)  # prefill bucket T -> the context buckets T is warmed at
+    # near-end snapshot offsets below S (agentx_scheduler.near_end_of; None: NEAR_END, () the main snapshot only)
+    near_end: tuple | None = None
+    # host tier: a new host entry frees its unshared superseded ancestors' states (prefix_cache.HostTier `prune`)
+    host_prune: bool = False
 
     def config_json(self) -> dict:
         return dict(
@@ -233,8 +239,7 @@ class AgentXProfile(Profile):
 @dataclass(frozen=True)
 class AgentXFP8Profile(AgentXProfile):
     """An AgentX profile of the FP8 checkpoint under the AgentX contract (CONTRACT-agentx.md): `chips` x 4 ranks in
-    one replica, the routed experts FP8 in HBM (read as FP8 by the `moe_routed` "fp8" kernels; dequantized in-graph
-    under any other routed impl), the PLE n-gram table on the host (read-only
+    one replica, the routed experts FP8 in HBM (dequantized in-graph), the PLE n-gram table on the host (read-only
     mapping of the checkpoint, engine/ple_host.py), fp32 GDN conv state, no MTP layer, and /config with the
     contract's keys.
 
@@ -345,9 +350,10 @@ class PDPrefillProfile(AgentXFP8Profile):
     host_kv_raw: bool = True  # host units with the raw-key ring rows (EngineConfig.host_kv_raw)
 
     def engine_kwargs(self) -> dict:
-        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import pd_prefill_impls
 
-        kw = dict(super().engine_kwargs(), impls=dict(PD_PREFILL_IMPLS), prefill_varlen="window", prefill_window=512,
+        # plan 70's chunk QSA front / back (PD_PREFILL_IMPLS); FLASHNEXT_QSA_CHUNK=0: the window path
+        kw = dict(super().engine_kwargs(), impls=pd_prefill_impls(), prefill_varlen="window", prefill_window=512,
                   host_kv_reserve_bytes=self.host_kv_reserve_bytes, host_kv_raw=self.host_kv_raw)
         if self.mtp_export:
             kw.update(load_mtp=True, pd_mtp=True)
@@ -393,6 +399,11 @@ class PDDecodeProfile(AgentXFP8Profile):
     a front with four fused-MoE launches at T = 256 in one region fails NCC_INLA001)."""
     chips: int = 8
     bench_concurrency: int = 0
+    # the routed-expert decode MoE: plan 50's round 1 kernel ("fused_decode", self-tested to T = 256: B8) or plan 65's
+    # one-launch v2 ("fused_decode_v2", self-tested at every decode row count incl. B16's T = 384; PD_DECODE_8C_B16)
+    # or plan 86's v2g ("fused_decode_v2g": the whole MoE block in one launch, self-tested against v2;
+    # PD_DECODE_8C_B16_V2G)
+    decode_moe: str = "fused_decode"
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_DECODE_IMPLS
@@ -402,7 +413,8 @@ class PDDecodeProfile(AgentXFP8Profile):
         # (plan 57's Job D): j230's "block" chain failed its suite (al.greedy / al.sampled / dd / oracle.greedy
         # unequal), unresolved, and a chain region holds several layers' kernels (j231 / j235's shape); the decode
         # does not bind in Job D, so its ~5 ms per step costs nothing
-        return dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS), load_mtp=True, kv_sink=True,
+        return dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS, moe_routed=self.decode_moe), load_mtp=True,
+                    kv_sink=True,
                     moe_pad_rows=True, ple_window=True, g1_drop_classic=True)
 
 
@@ -598,6 +610,12 @@ class AgentXPD16Profile:
 # serves B10 while a chip holds 9-10 requests; (8,) is job A's B8 (j221: the B10 block region hit neuronx-cc INTERNAL,
 # so B10 ships only with a variant proven to compile)
 PD_DECODE_BUCKETS = (8,)  # B10 out (j230: 148 ms per step at 131k vs B8's 70.5)
+# Job G's decode-batch switch (plan 65 ported onto Job F): B16 per chip (48 verify rows, T = 384) next to B8, on the v2
+# decode MoE (round 1 is self-tested only to T = 256), plan 65's fused QSA front at 48 rows and G1 at B16. Off by
+# default (AGENTX_PD16 serves B8) until a device run passes the decode self-test at (2, 262144, 48, 27500) and times
+# the B8 / B16 steps (j293, plan 73 on the plan 65 branch at 24,000 blocks: 131k block chain 67.4 ms at B8, 88.8 ms
+# at B16, i.e. 16 vs 8 requests per chip for +32% step time).
+PD_DECODE_B16_BUCKETS = (8, 16)
 PROFILES = {
     "A": Profile("A", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(128, 256, 512), draft_tokens=1),
     "B": Profile("B", attn_dp=4, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(128, 256, 512, 1024),
@@ -613,8 +631,9 @@ PROFILES = {
         draft_tokens=0, decode_buckets=(4, 8, 16), context_buckets=(16384, 65536, 131072, 262144),
         num_blocks=11777, num_slots=24, kv_shards=4, snapshot_bank=24, sample_k=64, max_num_seqs=16,
         moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
-        replicas=1, chips=2, bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)},
-        host_kv_bytes=8 << 30, prefill_wait_lag=4),
+        replicas=1, chips=2,
+        bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)}, host_kv_bytes=8 << 30,
+        prefill_wait_lag=4),
     # The 4-chip prefill engine of the disaggregated P/D layout (plan 48), 16 ranks: sizing in PDPrefillProfile.
     "PD_PREFILL_4C": PDPrefillProfile(
         "PD_PREFILL_4C", attn_dp=4, attn_tp=4, max_batch_tokens=8192, prefill_buckets=(2048,), draft_tokens=0,
@@ -631,6 +650,16 @@ PROFILES = {
         decode_granularity="block", dp_mode="split", tp_collective="all_reduce", moe_dispatch="all_gather", world=32,
         replicas=1, chips=8, bench_concurrency=0, host_kv_bytes=0, prefill_wait_lag=4),
 }
+# Job G's B16 decode engine (PD_DECODE_B16_BUCKETS): the same pool and knobs, buckets (8, 16), the v2 decode MoE.
+PROFILES["PD_DECODE_8C_B16"] = replace(PROFILES["PD_DECODE_8C"], name="PD_DECODE_8C_B16",
+                                       decode_buckets=PD_DECODE_B16_BUCKETS, max_num_seqs=max(PD_DECODE_B16_BUCKETS),
+                                       decode_moe="fused_decode_v2")
+# Plan 86's served-form decode MoE on Job G's B16 engine (off by default: no deployment names it): one v2g launch per
+# MoE block (fill + v2's routed sum with hot-expert overflow trips + the shared slice + the bf16 add) instead of v2's
+# launch with its XLA glue; j304: -102.5 us per launch at T 384 on typical routes, -208.3 on hot ones. Its startup
+# self-test (decode_pd.fused_self_test v2g) checks it against v2 on the device at every decode row count.
+PROFILES["PD_DECODE_8C_B16_V2G"] = replace(PROFILES["PD_DECODE_8C_B16"], name="PD_DECODE_8C_B16_V2G",
+                                           decode_moe="fused_decode_v2g")
 # The same engine for the P/D runtime (plan 57): y1 sampled on device, the MTP layer's KV and d1 in the hand-off.
 PROFILES["PD_PREFILL_4C_MTP"] = replace(PROFILES["PD_PREFILL_4C"], name="PD_PREFILL_4C_MTP", sample_k=64,
                                         mtp_export=True)
@@ -647,12 +676,43 @@ PD_HOST_RESERVE_GIB = 32
 # more units in the same bytes; restores start at 32-aligned depths, so no restored ring row is ever read)
 PD_HOST_TIER = (("host_kv_bytes", PD_HOST_KV_GIB << 30), ("host_kv_reserve_bytes", PD_HOST_RESERVE_GIB << 30),
                 ("host_kv_raw", False))
+# plan 76: the prefill pools take main snapshots only. j258: 3,885 of 7,318 snapshots were near-end (6 device
+# restores), holding state slots while 449 snapshots were skipped for want of one; ~3,500 of them spilled a 29.6 MB
+# state per rank to the host (~415 GB of D2H). Its replay (sim_attr replay3) without them: host-tier D2H -18 to -25%
+# (2,189 -> 1,788 GB per hour at j258's tier); cache read +0.5 pt at j258's tier, +0.2 / -0.5 pt (seeds 42 / 43) at
+# plan 71's x1.34 tier, where tok/s/chip is +0.7 / +0.6%
+PD_PREFILL_SNAPSHOTS = (("near_end", ()),)
+# The ancestor-state prune (host_prune) stays off here: on top of near_end=() it added +0.7 pt of cache read at j258's
+# tier (seed 42) but +0.1 / -0.25 pt at plan 71's x1.34 tier (seeds 42 / 43). FLASHNEXT_HOST_PRUNE=1 turns it on
+# Plan 57 Job F: hand-off arenas 4 x 28 GB (were 20; FLASHNEXT_PD_ARENA_GB overrides) and the RAM guard's reserve
+# 95 -> 63 GB, so the tier per rank is unchanged (the guard subtracts the arenas at full size: +32 GB of arenas,
+# -32 GB of reserve). j288 (arenas 4 x 20 GB) peaked at 97.7% of an arena (19.53 GB) with 372 refusals and 386
+# requests backlogged (p90 23.5 s), while the decode pool was slot-bound (B8 full on 7-8 of 8 chips). Its private
+# peak, 1,330.9 GB at the run's end, was 247.4 at ready + 80.0 arenas + 917.5 tier + 86.0 of growth against the
+# 95 GB reserve. Plan 78 (HostTier._log, d73b398) frees ~1.7 GiB per prefill rank by the end (~58 GB), which leaves
+# ~28 GB of growth; at Job F's ~1.25x request rate ~35 GB. Peak = 1,340 - 63 + 35 = ~1,312 GB, below the guard's
+# 1,340 bound and the 1,360 kill line. If plan 78 did not hold on device, the peak would be ~1,383 GB: the job's
+# memory samples (private bytes per interval) show that climb long before the end.
 PROFILES["AGENTX_PD16"] = AgentXPD16Profile(
     "AGENTX_PD16",
-    pool_specs=(PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER),
-                PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER),
+    pool_specs=(PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+                PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
                 PoolSpec("decode", "decode", "PD_DECODE_8C", 8)),
-    bench_concurrency=144, host_reserve_gb=95.0, malloc_arena_max=4, malloc_mmap_threshold=4 << 20)
+    bench_concurrency=144, host_reserve_gb=63.0, malloc_arena_max=4, malloc_mmap_threshold=4 << 20,
+    arena_bytes=28 * 10**9)
+# Job G's decode-batch switch (off by default: AGENTX_PD16 is B8): the same deployment with the B16 decode pool.
+PROFILES["AGENTX_PD16_B16"] = replace(
+    PROFILES["AGENTX_PD16"], name="AGENTX_PD16_B16",
+    pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16") if ps.role == "decode" else ps
+                     for ps in PROFILES["AGENTX_PD16"].pool_specs))
+# Plan 86 stage 2's hook (off by default): the same deployment with the v2g decode MoE, registered only when its decode
+# profile PD_DECODE_8C_B16_V2G exists (kernel/qwen-moe-v2g-s2 merged after its device GO); pd16_job --decode-moe v2g
+# serves it. Its decode self-test shape is B16's: v2g changes the MoE launch, not the QSA decode kernels.
+if "PD_DECODE_8C_B16_V2G" in PROFILES:
+    PROFILES["AGENTX_PD16_B16_V2G"] = replace(
+        PROFILES["AGENTX_PD16"], name="AGENTX_PD16_B16_V2G",
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16_V2G") if ps.role == "decode" else ps
+                         for ps in PROFILES["AGENTX_PD16"].pool_specs))
 
 
 def parse_cores(value: str) -> list[int]:

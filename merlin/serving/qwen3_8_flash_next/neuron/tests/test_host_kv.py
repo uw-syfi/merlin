@@ -226,7 +226,7 @@ def test_restore_stager_matches_fill_and_paces_its_buffers(monkeypatch):
     want_state = {k: p[3].clone() for k, p in sp.items()}
     waits = []
     h.wait = lambda out: waits.append(out)
-    st = H.RestoreStager(h, lag=4, nbuf=3)
+    st = H.RestoreStager(h, lag=4, nbuf=3, mode="loop")  # plan 62's in-loop slices (plan 87: test_host_restore_async)
     dst = list(range(201, 281))
     st.add([(1000 + j, gb) for j, gb in enumerate(dst)], (7, 5))
     st.new_step()
@@ -264,3 +264,140 @@ def test_self_test_runs_the_stager_path():
                 fill_b=st.fill_now)
     assert st.stats["restores"] == 2 and st.stats["slices"] == 2  # the 8 blocks (one chunk), then the state
     assert H.async_restore_enabled({"FLASHNEXT_PD_ASYNC_RESTORE": "1"}) and not H.async_restore_enabled({})
+    assert st.mode == H.restore_mode() == "plane" and st.threaded  # plan 87: the host-plane worker by default
+    st.close()
+
+
+# ---- plan 57 Job F: the spill's reused landing buffer (FLASHNEXT_HOST_SPILL_STAGE) and the THP advice
+def test_spill_lands_in_one_reused_buffer_bit_exact(monkeypatch):
+    """Default on: every spill chunk's device -> host read lands in one buffer (allocated once, reused: no fresh
+    27.6 MiB allocation per chunk on the device build), and the round trip stays bit-exact; "0" reads with .cpu()."""
+    for env, staged in ((None, True), ("0", False)):
+        if env is None:
+            monkeypatch.delenv(H.SPILL_STAGE_ENV, raising=False)
+        else:
+            monkeypatch.setenv(H.SPILL_STAGE_ENV, env)
+        kv, sp, bp = pools(seed=3)
+        h = store(kv, sp, bp, shard=0, shards=1, chunk=8)
+        assert h.spill_stage is staged and h.layout()["spill_stage"] is staged
+        before = {lb: block_rows(kv, lb) for lb in range(1, 21)}
+        h.spill([(lb, 100 + lb) for lb in range(1, 11)])  # 10 blocks: two chunks of 8
+        ptr = None if h._spill_buf is None else h._spill_buf.data_ptr()
+        h.spill([(lb, 100 + lb) for lb in range(11, 21)])
+        assert (h._spill_buf is not None) is staged
+        if staged:
+            assert h._spill_buf.data_ptr() == ptr and tuple(h._spill_buf.shape) == (8, h.unit_elems)
+        for p in kv:
+            p[1:21] = 0
+        h.fill([(100 + lb, lb) for lb in range(1, 21)])
+        for lb, rows in before.items():
+            assert all(torch.equal(p[lb], r) for p, r in zip(kv, rows)), (env, lb)
+
+
+@pytest.mark.parametrize("fault", ["wrong", "stale"])
+def test_self_test_catches_a_bad_spill_landing_buffer(monkeypatch, fault):
+    """The startup self-test reads the same device rows through the landing buffer and .cpu() and compares them bit
+    for bit, then reads zeroed blocks through the buffer that held random rows: a wrong copy or a buffer the read
+    does not overwrite fails the start (RuntimeError, the engine's construct raises)."""
+    monkeypatch.delenv(H.SPILL_STAGE_ENV, raising=False)
+    kv, sp, bp = pools(seed=4)
+    h = store(kv, sp, bp, shard=1, shards=4, chunk=8)
+    real = H.HostKV._d2h_rows
+
+    def broken(self, dev):
+        if fault == "stale" and self._spill_buf is not None:
+            return self._spill_buf.view(torch.uint8)  # the read never lands: the buffer keeps its old bytes
+        out = real(self, dev)
+        if fault == "wrong":
+            out.view(torch.int16)[0, 3] ^= 1
+        return out
+
+    monkeypatch.setattr(H.HostKV, "_d2h_rows", broken)
+    with pytest.raises(RuntimeError, match="self-test failed: (kv spill|spill landing buffer)"):
+        h.self_test(list(range(1, 17)), (1, 2), None)
+    monkeypatch.setattr(H.HostKV, "_d2h_rows", real)
+    h2 = store(*pools(seed=5), shard=1, shards=4, chunk=8)
+    assert h2.self_test(list(range(1, 17)), (1, 2), None)["spill_stage"] == "reused buffer"
+
+
+@pytest.mark.parametrize("codec", ["0", "1"])
+def test_states_go_through_reused_buffers_bit_exact(monkeypatch, codec):
+    """Default on: a spilled state's D2H lands in one reused buffer and the synchronous fill reads a host state into
+    another (no fresh 29.6 MB buffers per state on the device build); slot and bank states round-trip bit for bit,
+    raw and coded; "0" takes the fresh buffers as before."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import host_codec as HC
+
+    monkeypatch.setenv(HC.CODEC_ENV, codec)
+    for env, staged in ((None, True), ("0", False)):
+        if env is None:
+            monkeypatch.delenv(H.SPILL_STAGE_ENV, raising=False)
+        else:
+            monkeypatch.setenv(H.SPILL_STAGE_ENV, env)
+        kv, sp, bp = pools(seed=8)
+        h = store(kv, sp, bp, shard=0, shards=1, chunk=8)
+        try:
+            for k in sp:
+                bp[k][2] = sp[k][1]
+            want = {(hs, k): p[row].clone() for hs, row in ((7, 3), (8, 1)) for k, p in sp.items()}
+            h.spill([], (3, 7))
+            ptr = None if h._state_buf is None else h._state_buf.data_ptr()
+            h.spill([], (2, 8), bank=True)
+            assert (h._state_buf is not None) is staged and (not staged or h._state_buf.data_ptr() == ptr)
+            fptr = None
+            for hs, slot in ((7, 4), (8, 5), (7, 0)):
+                h.fill([], (hs, slot))
+                if staged:
+                    assert fptr in (None, h._fill_state_buf.data_ptr())
+                    fptr = h._fill_state_buf.data_ptr()
+                for k, p in sp.items():
+                    assert torch.equal(p[slot], want[(hs, k)]), (env, codec, hs, k)
+            assert (h._fill_state_buf is not None) is staged
+            h.free_ids([], [7, 8])
+            assert h.units_used == 0
+        finally:
+            if h.codec is not None:
+                h.codec.close()
+
+
+@pytest.mark.parametrize("side", ["spill", "fill"])
+def test_self_test_catches_a_stale_state_buffer(monkeypatch, side):
+    """The self-test runs a zero state through both reused state buffers after they held the random state: a spill
+    that does not land, or a fill that does not read, fails the start."""
+    monkeypatch.delenv(H.SPILL_STAGE_ENV, raising=False)
+    kv, sp, bp = pools(seed=9)
+    h = store(kv, sp, bp, shard=1, shards=4, chunk=8)
+    real_d2h, real_flats = H.HostKV._d2h_state, H.HostKV._state_flats
+
+    def stale_d2h(self, flats):
+        return self._state_buf if self._state_buf is not None else real_d2h(self, flats)
+
+    def stale_flats(self, hs):
+        if self._fill_state_buf is None:
+            return real_flats(self, hs)
+        out, off, buf = [], 0, self._fill_state_buf  # the read never lands: the views of the old bytes
+        for g, nb in zip(self.slot_groups, self.state_parts):
+            out.append(buf[off:off + nb].view(g[0].dtype))
+            off += nb
+        return out
+
+    if side == "spill":
+        monkeypatch.setattr(H.HostKV, "_d2h_state", stale_d2h)
+    else:
+        monkeypatch.setattr(H.HostKV, "_state_flats", stale_flats)
+    with pytest.raises(RuntimeError, match="self-test failed: (state buffer reuse|state via)"):
+        h.self_test(list(range(1, 17)), (1, 2), None)
+
+
+def test_thp_advice_is_opt_in_and_reported(monkeypatch):
+    """FLASHNEXT_HOST_KV_THP=1 advises MADV_HUGEPAGE on the reservation before it is written (layout()["thp"]: "on",
+    or the refusal; never raised); default off."""
+    monkeypatch.delenv(H.THP_ENV, raising=False)
+    kv, sp, bp = pools(seed=6)
+    assert store(kv, sp, bp, shard=0, shards=1, units=4000).layout()["thp"] == "off"
+    monkeypatch.setenv(H.THP_ENV, "1")
+    h = store(kv, sp, bp, shard=0, shards=1, units=4000)  # ~0.43 GB of reservation: whole 2 MiB pages in it
+    assert h.thp == "on" or h.thp.startswith("refused"), h.thp
+    tiny = torch.empty(1024, dtype=torch.uint8)
+    assert H.advise_hugepages(tiny).startswith("off")
+    h.spill([(lb, 100 + lb) for lb in range(1, 9)])  # the advised arena serves as before
+    assert h.units_used == 8

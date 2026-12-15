@@ -243,21 +243,31 @@ def test_service_profile_invariants(name, monkeypatch):
     assert cfg["profile"] == name
 
 
-def test_pd_prefill_serves_plan_48s_accepted_kernels():
+def test_pd_prefill_serves_plan_48s_accepted_kernels(monkeypatch):
     """PD_PREFILL_4C(_MTP) serves plan 48's accepted integration arm "I" (bench_pd_prefill ARMS["I"] at ac1e788, j213's
     614.5 / 645.3 ms per 8192-token step at 100k) on the 2-chip set's fused HC, with plan 55's routed arm
-    "fp8_esplit_pd" in place of "fp8_ws_dq" (j250: -94 to -106 ms per step on every bucket). Job 220 served the
-    j201-era set (routed "fp8", GDN "nki", select "nki", the masked scan back, per-window k / v, the plain shared
-    expert) for want of this pin: any change here is a decision, not drift."""
-    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import DEFAULT_IMPLS, PD_PREFILL_IMPLS, EngineConfig
+    "fp8_esplit_pd" in place of "fp8_ws_dq" (j250: -94 to -106 ms per step on every bucket), and plan 70's chunk QSA
+    front / back (qsa_front / qsa_back "chunk"; j272: -76.3 ms per step at FINAL-2's bucket mix, bitwise equal to the
+    window path in context). FLASHNEXT_QSA_CHUNK=0 serves the window path (PD_PREFILL_WINDOW_IMPLS, Job E's set).
+    Job 220 served the j201-era set (routed "fp8", GDN "nki", select "nki", the masked scan back, per-window k / v,
+    the plain shared expert) for want of this pin: any change here is a decision, not drift."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import (DEFAULT_IMPLS, PD_PREFILL_IMPLS,
+                                                                        PD_PREFILL_WINDOW_IMPLS, QSA_CHUNK_ENV,
+                                                                        EngineConfig)
 
     arm_i = dict(moe_shared="torch_own", moe_routed="fp8_esplit_pd", gdn_prefill="nki_wy", qsa_select="nki_pf",
                  qsa_prefill_attn="union_pd", qsa_front="kv_once")
-    assert PD_PREFILL_IMPLS == dict(DEFAULT_IMPLS, **arm_i, hc_mix="nki_fused")
-    for name in ("PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
-        e = EngineConfig(**PROFILES[name].engine_kwargs())
-        assert e.to_dict()["impls"] == PD_PREFILL_IMPLS, name
-        assert e.prefill_varlen == "window" and e.kv_shards == 2 and e.context_buckets[-1] == 262144
+    assert PD_PREFILL_WINDOW_IMPLS == dict(DEFAULT_IMPLS, **arm_i, hc_mix="nki_fused")
+    assert PD_PREFILL_IMPLS == dict(PD_PREFILL_WINDOW_IMPLS, qsa_front="chunk", qsa_back="chunk")
+    for env, want in ((None, PD_PREFILL_IMPLS), ("1", PD_PREFILL_IMPLS), ("0", PD_PREFILL_WINDOW_IMPLS)):
+        if env is None:
+            monkeypatch.delenv(QSA_CHUNK_ENV, raising=False)
+        else:
+            monkeypatch.setenv(QSA_CHUNK_ENV, env)
+        for name in ("PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
+            e = EngineConfig(**PROFILES[name].engine_kwargs())
+            assert e.to_dict()["impls"] == want, (name, env)
+            assert e.prefill_varlen == "window" and e.kv_shards == 2 and e.context_buckets[-1] == 262144
 
 
 def test_agentx_pd16_prefill_host_tier_is_21_gib_per_rank():
@@ -319,3 +329,37 @@ def test_pd_decode_8c_engine_config():
     cap = d["num_blocks"] - al.first_block
     budget = [cap - r for r in al.blocks_needed(0, max(d["context_buckets"]) + 4)]
     assert budget == [23401, 23402] and 0.85 < budget[0] / cap < 0.86  # shard 0 holds the 262k request's extra block
+
+
+def test_b16_decode_switch_is_off_by_default():
+    """Job G's decode-batch switch: AGENTX_PD16 keeps the B8 decode pool (PD_DECODE_8C, round 1 MoE); AGENTX_PD16_B16
+    is the same deployment with PD_DECODE_8C_B16, whose engine differs from PD_DECODE_8C only in the decode buckets
+    (8, 16), max_num_seqs 16 and the v2 decode MoE. Its decode self-test key (2, 262144, 48, 27500) passed on device
+    (j302, j305); slots and pool hold B16 (one state slot per request, G1 + PLE)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.decode_pd import FUSED_V2_IMPL
+    from merlin.serving.qwen3_8_flash_next.service import decode_shapes as DS
+
+    b8, b16 = PROFILES["AGENTX_PD16"], PROFILES["AGENTX_PD16_B16"]
+    assert b8.pool_profile("decode").name.startswith("PD_DECODE_8C@")
+    assert [ps.base for ps in b8.pool_specs] == ["PD_PREFILL_4C_MTP", "PD_PREFILL_4C_MTP", "PD_DECODE_8C"]
+    assert [ps.base for ps in b16.pool_specs] == ["PD_PREFILL_4C_MTP", "PD_PREFILL_4C_MTP", "PD_DECODE_8C_B16"]
+    assert dataclasses.replace(b16, name=b8.name, pool_specs=b8.pool_specs) == b8  # nothing else differs
+    for (ps8, p8), (ps16, p16) in zip(b8.pool_profiles(), b16.pool_profiles()):
+        d8, d16 = EngineConfig(**p8.engine_kwargs()).to_dict(), EngineConfig(**p16.engine_kwargs()).to_dict()
+        if ps8.role != "decode":
+            assert d8 == d16
+            continue
+        assert d8["decode_buckets"] == (8,) and d8["impls"]["moe_routed"] == "fused_decode"
+        assert d16["decode_buckets"] == (8, 16) and d16["impls"]["moe_routed"] == FUSED_V2_IMPL
+        assert (p8.max_num_seqs, p16.max_num_seqs) == (8, 16)
+        diff = {k for k in d8 if d8[k] != d16[k]}
+        assert diff <= {"decode_buckets", "impls"}, diff
+        assert {k for k in d8["impls"] if d8["impls"][k] != d16["impls"][k]} == {"moe_routed"}
+        e = EngineConfig(**p16.engine_kwargs())
+        assert e.slots_per_request == 1 and e.num_slots >= 16 + 4
+        # 16 requests per chip at ~110k tokens each fit the pool (2 shards x 32 tokens per local block)
+        assert (e.num_blocks - 2) * 2 * 32 >= 16 * 109_000
+    assert DS.shape_key(b16) == (2, 262144, 48, 27500) and DS.shape_key(b8) == (2, 262144, 24, 27500)
+    c = DS.check(b16)  # j302 / j305: every decode rank passed the self-test at (2, 262144, 48, 27500)
+    assert c["gap"] is None and c["validated_by"] == "j302 j305", c

@@ -13,6 +13,11 @@ import tempfile
 import time
 
 
+# NEURON_RT_EXEC_TIMEOUT without the execution barrier (see _worker); the P/D router fails a silent pool only past it
+# (service/pd_runtime.silent_kill_s), so a NEFF that hangs times out in its rank, which names it, first
+EXEC_TIMEOUT_DEFAULT_S = 900
+
+
 def barrier():
     """dist.barrier() trips on the PrivateUse1 hooks; a CPU all_reduce over gloo is a barrier."""
     import torch
@@ -41,7 +46,7 @@ def _worker(main, rank, cores, port, args):
         # Without the barrier, a rank that reaches a collective NEFF first waits inside it for the others; the
         # default 30 s execution timeout then kills runs whose ranks finish first-call tracing / compiling at
         # different times (seen at 32 ranks under host load). Wait up to 15 min instead.
-        os.environ.setdefault("NEURON_RT_EXEC_TIMEOUT", "900")
+        os.environ.setdefault("NEURON_RT_EXEC_TIMEOUT", str(EXEC_TIMEOUT_DEFAULT_S))
     import torch
     import torch.distributed as dist
 

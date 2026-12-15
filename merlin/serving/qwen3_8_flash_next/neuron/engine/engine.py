@@ -19,7 +19,6 @@ streams, token = target output), giving d1 at the last accepted row; k-1 more si
 from __future__ import annotations
 
 import fcntl
-import logging
 import os
 import threading
 import time
@@ -34,6 +33,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_o
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_chunk_pd as qsa_ck
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
 from . import decode_pd
@@ -46,8 +46,6 @@ from .state import BLOCK, Request, StateManager, bank_to_slot, copy_slot, slot_t
 from .weights import load_rank_weights
 
 I64, I32 = torch.int64, torch.int32
-# per-copy host tier lines (spill / restore): debug level, off unless logging is configured for it
-_host_log = logging.getLogger(__name__)
 _SYNC_INPUTS = __import__("os").environ.get("FLASHNEXT_SYNC_INPUTS", "0") == "1"
 _SYNC_RESET = __import__("os").environ.get("FLASHNEXT_SYNC_RESET", "1") == "1"
 _DEBUG_DUMP = __import__("os").environ.get("FLASHNEXT_DEBUG_DUMP", "")
@@ -117,6 +115,8 @@ class Engine:
         self.kv_shards = ecfg.kv_shards
         if ecfg.kv_shards > 1:  # process-global shard count of the sharded QSA ops (4 at tp 8, 2 at tp 4)
             qsa_sh.configure(ecfg.kv_shards, sink=ecfg.kv_sink)
+        if ecfg.impls.get("qsa_decode_scores") == "fused_pd":  # the fused front's L per row count: this engine's
+            qsa_sh._FPD.configure_rows(ecfg.decode_buckets, ecfg.mtp_k + 1)  # buckets (B4 verify vs B12 pass 2)
         self.window = ecfg.prefill_window if ecfg.prefill_varlen == "window" else 0
         self.kv_shard = (rank % ecfg.tp) % self.kv_shards
         kvg = make_kv_groups(world, self.kv_shards, rank) if self.kv_shards > 1 else None
@@ -159,12 +159,15 @@ class Engine:
             # at every world-gathered row count it runs: per decode bucket B the verify / MTP pass-1 step (B x (k + 1)
             # rows per group) and MTP pass 2 (B rows per group), and a full 256-row slice (the bench's prefill
             # chunks); padded rows per group when moe_pad_rows pads them (B10's 30 rows -> 32)
+            # (v2: the decode rows only, no prefill-like forward launches it; plus its in-region form at the largest)
             G = self.n_groups
-            fr = sorted({self.lay.slice_rows(b * n) * G for b in ecfg.decode_buckets for n in (ecfg.mtp_k + 1, 1)}
-                        | {decode_pd.FUSED_T})
+            dec = sorted({self.lay.slice_rows(b * n) * G for b in ecfg.decode_buckets for n in (ecfg.mtp_k + 1, 1)})
+            v2 = decode_pd.uses_v2(ecfg)
+            fr = dec if v2 else sorted(set(dec) | {decode_pd.FUSED_T})
             self.fused_moe_self_test = decode_pd.fused_self_test(
                 W["layers"][next(iter(W["layers"]))]["moe"], self.dev, rows=tuple(fr), groups=G,
-                log=lambda m: log(f"[rank {rank}] {m}"))
+                log=lambda m: log(f"[rank {rank}] {m}"), v2=v2, decode_rows=tuple(dec) if v2 else None,
+                v2g=decode_pd.uses_v2g(ecfg))  # plan 86: v2g against v2 after v2's checks
             freed = self.host_test_released = decode_pd.release_host_test()  # not needed again (plan 62 residual)
             log(f"[rank {rank}] fused MoE self-test host operands released: {freed / 1e9:.2f} GB")
         elif moe_esplit_pd.uses(ecfg):  # plan 55's prefill MoE arm: device self-test at the step's world rows
@@ -176,6 +179,12 @@ class Engine:
                 max(ecfg.prefill_buckets) // ecfg.tp * world, ag=lambda x: prog._all_gather(x, "world"),
                 rs=lambda x: prog._reduce_scatter(x, "world"), ar=lambda x: prog._all_reduce(x, "world"),
                 log=lambda m: log(f"[rank {rank}] {m}"))
+            if moe_esplit_pd.uses_x8(ecfg):  # plan 72's arm: its kernels bitwise against the arm just checked
+                self.esplit_pd_self_test["x8"] = moe_esplit_pd.self_test_x8(
+                    W["layers"][next(iter(W["layers"]))]["moe"], self.dev, world, rank,
+                    max(ecfg.prefill_buckets) // ecfg.tp * world, ag=lambda x: prog._all_gather(x, "world"),
+                    rs=lambda x: prog._reduce_scatter(x, "world"), ar=lambda x: prog._all_reduce(x, "world"),
+                    log=lambda m: log(f"[rank {rank}] {m}"))
             # the arm loads through decode_pd.fused_device_weights(keep_host=True) and its self-test reads those host
             # operands: drop them now, before plan 62's RAM guard measures the tree at ready (~0.6 GB+ per rank)
             freed = self.host_test_released = decode_pd.release_host_test()
@@ -269,6 +278,21 @@ class Engine:
             qsa_sh.union_pd_self_test(self.dev, self.window or max(ecfg.prefill_buckets), set(union_c),
                                       compile_fn=rt.compile, log=lambda m: log(f"[rank {rank}] {m}"),
                                       windows=max(ecfg.prefill_buckets) // self.window if self.window else 1)
+        if self.window and ecfg.kv_shards == 2 and ecfg.impls.get("qsa_back") == "chunk" and union_c:
+            # plan 70's chunk back (one union kernel set over the step's windows: the window-aware prep / plan and the
+            # chunk glue): bit for bit the served window back at the widest one-pass bucket and at the two-half bucket
+            # (its split form), then run-to-run repeatability of the chunk regions; with plan 62 (g)'s pad mask
+            # (qsa_sharded.UNION_PAD_ROWS) also partial windows (raises on a mismatch)
+            Tc = max(ecfg.prefill_buckets)
+            qsa_ck.chunk_back_self_test(self.dev, Tc, Tc // self.window, set(union_c), compile_fn=rt.compile,
+                                        log=lambda m: log(f"[rank {rank}] {m}"), shard=self.kv_shard,
+                                        pad_rows=qsa_sh.UNION_PAD_ROWS)
+        if self.window and ecfg.kv_shards == 2 and ecfg.impls.get("qsa_front") == "chunk" and sparse:
+            # plan 70's chunk front: its new kernels (K_SW, K_B2, K_C2) bit for bit the kernels they replace and the
+            # host formulas, at the chunk's rows and the widest sparse bucket (raises on a mismatch)
+            qsa_ck.front_pd_self_test(self.dev, max(sparse), T=max(ecfg.prefill_buckets), window=self.window,
+                                      shard=self.kv_shard, forms=(qsa_ck.LEAN_BIAS,), compile_fn=rt.compile,
+                                      log=lambda m: log(f"[rank {rank}] {m}"), strict=True)
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
             qsa_ops.radix_self_test(self.dev, max(ecfg.context_buckets) // qsa_ops.RATIO, compile_fn=rt.compile)
@@ -278,6 +302,10 @@ class Engine:
         # MTP input: target final streams, every row; window mode (pd_mtp): each rank's own rows (its window)
         self.hidden = "hidden.full" if rsag and not self.window else self.last_layer
         self.mtp_hidden = None if self.window else "Lmtp.full" if rsag else "Lmtp.out"  # None: no draft step follows
+        # plan 81: on a window step where no request's delta ends, the MTP step runs its front-only key
+        # (prog.MTP_FRONT_KEY; FLASHNEXT_MTP_FRONT_ONLY=0: off); mtp_front_steps counts those steps
+        self.mtp_front_only = bool(ecfg.pd_mtp and self.window) and prog.mtp_front_only_enabled()
+        self.mtp_front_steps, self.mtp_front_last = 0, None
         self._stages: dict = {}
         self._region_cache: dict = {}
         self._release: dict = {}  # per region list: the outputs each region reads last (prog.release_schedule)
@@ -324,6 +352,9 @@ class Engine:
         # and its wait) per region and ("W", phase, t start, t end) per wait inside run_region_list (perf_counter s):
         # the P/D prefill pool's sampled region timeline
         self.region_trace = None
+        # service/flight.FlightRecorder (the P/D ranks' shared flight record, plan 57 Job G'): every region launch,
+        # every wait (run_region_list's and the readback) and the decode / window step's bucket; None: nothing
+        self.flight = None
         self._hold: list = []  # CPU sources of in-flight host->device copies
         self._dump: list = []
         self.weight_bytes = _weight_bytes(W)
@@ -337,13 +368,15 @@ class Engine:
 
     # ------------------------------------------------------------------ regions
     def stage_list(self, key):
-        """The stage list of forward `key` = (phase, L), or ("prefill", 1, "h2"): `prefill_key`'s split back."""
+        """The stage list of forward `key` = (phase, L), or ("prefill", 1, "h2") / ("mtp_prefill", 1, "h2"):
+        `prefill_key` / `mtp_prefill_key`'s split back."""
         if key not in self._stages:
             phase, L = key[:2]
             if phase == prog.CHAIN_PHASE:  # the MTP decode step as one device chain (plan 56 job 2)
                 self._stages[key] = prog.build_chain_stages(self.ecfg, self.cfg, self.weights, L)
             elif phase.startswith("mtp"):
-                self._stages[key] = prog.build_mtp_stages(self.ecfg, self.cfg, self.weights, phase)
+                self._stages[key] = prog.build_mtp_stages(self.ecfg, self.cfg, self.weights, phase,
+                                                          split_back="h2" in key[2:], front_only="front" in key[2:])
             else:
                 self._stages[key] = prog.build_stages(self.ecfg, self.cfg, self.weights, phase, L,
                                                       split_back="h2" in key[2:])
@@ -358,6 +391,89 @@ class Engine:
                 and self.ecfg.impls.get("qsa_prefill_attn") == "union_pd" and qsa_sh.union_pd_split(C)):
             return ("prefill", 1, "h2")
         return ("prefill", 1)
+
+    def mtp_prefill_key(self, C: int) -> tuple:
+        """The MTP prefill step's key at context bucket C: ("mtp_prefill", 1, "h2") where the target's is split
+        (`prefill_key`: the window step at a `qsa_sh.union_pd_split` bucket), so the MTP layer's QSA back runs the
+        same two key halves (prog.build_mtp_stages split_back; the one-back list keeps the masked scan there: 62.1 ms
+        against ~11.4 ms per split layer at 262,144, plan-pfx); else ("mtp_prefill", 1)."""
+        return ("mtp_prefill",) + self.prefill_key(C)[1:]
+
+    def mtp_front_step(self, plan, follow) -> bool:
+        """Plan 81: True when the window step `plan` (per DP group, per window None | (req, chunk, start, ctx)) ends no
+        request's delta: every request's last window in the step is followed by follow[rid] (its delta continues after
+        the step), so prefill_windows discards every window's d1 and the MTP step needs only its front (the MTP layer's
+        cache writes): prog.MTP_FRONT_KEY. Off (False) without the switch (`mtp_front_only`). Every rank passes the
+        same windows and follow, so the pool's ranks pick the same key."""
+        if not getattr(self, "mtp_front_only", False):
+            return False
+        follow = follow or {}
+        for gp in plan:
+            for w, it in enumerate(gp):
+                if it is None:
+                    continue
+                nxt = gp[w + 1] if w + 1 < len(gp) else None
+                if not (nxt is not None and nxt[0] is it[0]) and follow.get(it[0].rid) is None:
+                    return False
+        return True
+
+    def mtp_front_only_self_test(self, log=None) -> dict | None:
+        """Plan 81's startup guard (P/D prefill with the front-only MTP step on): every DP group prefills a two-window
+        prompt in two steps, a non-final step (its delta continues: follow) then the final one, twice: with the
+        front-only MTP step off, then on (its first step runs prog.MTP_FRONT_KEY), the first run's requests held so
+        the second writes other blocks. The target ids, every group's d1, this rank's MTP layer cache rows (k / v /
+        raw / comp of the request's blocks on its KV shard, full blocks: every row written; read on the host) and
+        its hand-off record's arrays (export_request: every layer's KV, the "mtp" layer's included, and the state)
+        must be bit-identical and exactly one step front-only, else RuntimeError (the rank refuses to serve). Full
+        windows: no pad row shares a tile with a real row. None when the switch is off (or no P/D window prefill
+        with pd_mtp)."""
+        if not getattr(self, "mtp_front_only", False):
+            return None
+        t0 = time.perf_counter()
+        Tw, W, S = self.window, max(self.ecfg.prefill_buckets) // self.window, self.ecfg.kv_shards
+        assert Tw % qsa_ops.BLOCK_SIZE == 0, Tw
+        g0 = torch.Generator().manual_seed(81)
+        toks = [torch.randint(1000, self.cfg.vocab_size - 1, (2 * Tw,), generator=g0).tolist()
+                for _ in range(self.n_groups)]
+        pool = self.state.pools["qsa_cache.Lmtp"]
+        runs, held, steps0 = [], [], self.mtp_front_steps
+        try:
+            for k, on in enumerate((False, True)):
+                self.mtp_front_only = on
+                reqs = [self.new_request(group=g, rid=-3000 - 10 * k - g) for g in range(self.n_groups)]
+                held += reqs
+                pad = [None] * (W - 1)
+                self.prefill_windows([[(r, toks[g][:Tw])] + pad for g, r in enumerate(reqs)],
+                                     follow={r.rid: toks[g][Tw] for g, r in enumerate(reqs)})
+                ids, _ = self.prefill_windows([[(r, toks[g][Tw:])] + pad for g, r in enumerate(reqs)])
+                mine = [b // S for b in reqs[self.own].blocks if b % S == self.kv_shard]
+                idx = torch.tensor(mine, dtype=I64)
+                rows = {n: t.cpu().index_select(0, idx) for n, t in pool.items()}  # one pool tensor on the host
+                _, arrays = self.export_request(reqs[self.own], 0, dict(session=None))  # what the decode receives
+                rows |= {f"record.{n}": torch.as_tensor(a) for n, a in arrays.items()}
+                runs.append(dict(ids=[x[0] for x in ids], d1=[list(r.drafts) for r in reqs], blocks=mine, rows=rows))
+        finally:
+            self.mtp_front_only = True
+            for r in held:
+                self.release(r)
+        off, on = runs
+        def same(a, b):  # bit for bit (byte views: NaN payloads and -0.0 count)
+            return (a is not None and b is not None and a.shape == b.shape and a.dtype == b.dtype
+                    and torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8)))
+
+        bad = [n for n in off["rows"] | on["rows"] if not same(off["rows"].get(n), on["rows"].get(n))]
+        front = self.mtp_front_steps - steps0
+        rep = dict(ok=False, front_steps=front, blocks=len(on["blocks"]), disjoint=not set(off["blocks"]) &
+                   set(on["blocks"]), cache_differs=bad, ids_equal=off["ids"] == on["ids"],
+                   d1_equal=off["d1"] == on["d1"], d1=on["d1"], s=round(time.perf_counter() - t0, 2))
+        rep["ok"] = (not bad and rep["ids_equal"] and rep["d1_equal"] and front == 1 and rep["disjoint"]
+                     and all(len(d) == 1 for d in on["d1"]))
+        if not rep["ok"]:
+            raise RuntimeError(f"MTP front-only self-test (plan 81): the front-only step differs from the full one: "
+                               f"{rep}")
+        if log is not None:
+            log(f"[rank {self.rank}] MTP front-only self-test passed: {rep}")
+        return rep
 
     def final_outputs(self, key):
         if key[0] == prog.CHAIN_PHASE:
@@ -452,15 +568,20 @@ class Engine:
         lag = self.prefill_wait_lag if prefill else 0
 
         rtr = getattr(self, "region_trace", None)  # engines built by __new__ (test stubs, probes) have none
+        fl = getattr(self, "flight", None)
         wait = rt.wait
         if rtr is not None:
             def wait(x, _wait=rt.wait, _ph=key[0]):
                 t = time.perf_counter()
                 _wait(x)
                 rtr.append(("W", _ph, t, time.perf_counter()))
+        if fl is not None:
+            wait = fl.wrap_wait(wait, key[0])
 
         def hook(k, r, ms):
             self.launches += 1
+            if fl is not None:
+                fl.launch(key[0], k, r.name)
             if self.progress is not None:
                 self.progress(r.name)
             if tl is not None:
@@ -490,7 +611,12 @@ class Engine:
     def _finish(self, env, out_name, **shape):
         """Read the step's ids (completes the forward) and record it."""
         t = time.perf_counter()
+        fl = getattr(self, "flight", None)
+        if fl is not None:
+            fl.wait_begin(self._fwd["phase"], "readback")
         ids = env[out_name].cpu()
+        if fl is not None:
+            fl.wait_end()
         if _DEBUG_DUMP and len(self.forwards) < 400:
             # per-rank dump for cross-rank consistency checks: every TP rank of a group must hold identical streams
             d = {"phase": self._fwd["phase"], "ids": ids}
@@ -615,6 +741,22 @@ class Engine:
         """The serving cap per rank (record op host_cap, after the scheduler dropped host entries down to it)."""
         self.host.set_cap(units)
 
+    # plan 71 (host_codec.py, FLASHNEXT_HOST_CODEC=1): the coded tier's physical budget, usage and decode-ahead
+    def host_set_phys(self, units: int) -> None:
+        self.host.set_phys(units)
+
+    def host_codec_usage(self) -> dict | None:
+        return None if self.host is None else self.host.codec_usage()
+
+    def host_codec_stats(self) -> dict | None:
+        return None if self.host is None or self.host.codec is None else dict(self.host.codec.stats)
+
+    def host_prefetch(self, group: int, targets) -> None:
+        """targets [(hbs, hs)]: the host entries group's queued requests would restore, in queue order (only the
+        group's ranks decode, each its own shard's blocks)."""
+        if group == self.own and self.host is not None:
+            self.host.prefetch(targets)
+
     def host_spill(self, group: int, pairs, state=None):
         """Device -> host before the scheduler releases them: pairs [(global block, hb)]; state (handle, hs), the
         handle a state slot or a snapshot-bank entry. Only the group's ranks copy (each its own shard / slice)."""
@@ -629,12 +771,11 @@ class Engine:
         t = time.perf_counter()
         self.host.spill(pairs, state, bank=bank)
         self.launches += 1
-        if self.rank == 0 and _host_log.isEnabledFor(logging.DEBUG):
+        if self.rank == 0:
             st = self.host.stats
-            _host_log.debug(f"host tier spill: {len(pairs)} blocks{' + state' if state is not None else ''} in "
-                            f"{1e3 * (time.perf_counter() - t):.1f} ms (rank 0: {self.host.units_used} of "
-                            f"{self.host.cap_units} units, {st['spill_bytes'] / 1e9:.2f} GB spilled in "
-                            f"{st['spill_s']:.1f} s)")
+            self.log(f"host tier spill: {len(pairs)} blocks{' + state' if state is not None else ''} in "
+                     f"{1e3 * (time.perf_counter() - t):.1f} ms (rank 0: {self.host.units_used} of "
+                     f"{self.host.cap_units} units, {st['spill_bytes'] / 1e9:.2f} GB spilled in {st['spill_s']:.1f} s)")
 
     def host_free(self, group: int, hbs, hss):
         if group == self.own:
@@ -658,10 +799,10 @@ class Engine:
             t = time.perf_counter()
             self.host.fill(list(zip(prefix.hbs, r.blocks)), (prefix.hs, r.slot))
             self.launches += 1
-            if self.rank == 0 and _host_log.isEnabledFor(logging.DEBUG):
+            if self.rank == 0:
                 st = self.host.stats
-                _host_log.debug(f"host tier restore: {d} tokens in {1e3 * (time.perf_counter() - t):.1f} ms (rank 0: "
-                                f"{st['fill_bytes'] / 1e9:.2f} GB filled in {st['fill_s']:.1f} s)")
+                self.log(f"host tier restore: {d} tokens in {1e3 * (time.perf_counter() - t):.1f} ms (rank 0: "
+                         f"{st['fill_bytes'] / 1e9:.2f} GB filled in {st['fill_s']:.1f} s)")
         return r
 
     def warm_host(self):
@@ -684,6 +825,8 @@ class Engine:
                                   to_bank=(lambda s, e: self._to_bank_launch(s, e)) if bank is not None else None,
                                   fill_b=fill_b)
         out["async_restore"] = fill_b is not None
+        if self.host.codec is not None:  # plan 71: the coded store's restore paths, bitwise, on this device
+            out["codec"] = self.host.codec_self_test(free_local, (1, 2), fill_b=fill_b)
         self.log(f"[rank {self.rank}] host tier self-test passed: {self.host_layout()} {out}")
         return out
 
@@ -923,6 +1066,8 @@ class Engine:
                 ends.append(start + len(chunk))
             plan.append(gp)
         C = C or self._ctx_bucket(max(ends) if ends else 1)
+        if getattr(self, "flight", None) is not None:
+            self.flight.shape(T, C)
         bt = self._build = dict(t0=t_b, ple=0.0, ple_wait=0.0, h2d=0.0)
         try:
             live = self._h2d(self.window_live(windows))
@@ -950,9 +1095,12 @@ class Engine:
         env = self.run_regions(self.prefill_key(C), tin | {"moe_live": live}, keep=keep, hold=hold, **bkw)
         fwd = self._fwd
         if self.ecfg.pd_mtp:
-            menv = self.run_regions(("mtp_prefill", 1), self._mtp_window_inputs(plan[self.own], tin, follow) | {
-                "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden], "moe_live": live},
-                **(dict(between=bw) if bw is not None else {}))
+            front = self.mtp_front_step(plan, follow)  # plan 81: no delta ends here, only the MTP cache writes
+            self.mtp_front_steps, self.mtp_front_last = getattr(self, "mtp_front_steps", 0) + front, front
+            menv = self.run_regions(prog.MTP_FRONT_KEY if front else self.mtp_prefill_key(C),
+                                    self._mtp_window_inputs(plan[self.own], tin, follow) | {
+                                        "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden], "moe_live": live},
+                                    **(dict(between=bw) if bw is not None else {}))
             env["mtp.next_ids"], mfwd, self._fwd = menv["mtp.next_ids"], self._fwd, fwd
         if bw is not None:  # what the regions' hooks left: after both drains, exposed
             while bw.more:
@@ -1198,7 +1346,7 @@ class Engine:
         if self.ecfg.mtp:
             mtp_toks = [None if it is None else list(it[1][1:]) + [follow[g] if follow[g] is not None else nxt[g]]
                         for g, it in enumerate(items)]
-            menv = self.run_regions(("mtp_prefill", 1),
+            menv = self.run_regions(self.mtp_prefill_key(C),
                                     self._prefill_inputs(own, T, C, mtp_ids=mtp_toks[self.own] or []) |
                                     {"mtp.hsrc": env[self.hidden], "moe_live": live})
             d1 = [v[0] if it is not None else None
@@ -1262,6 +1410,8 @@ class Engine:
         nmax = max(len(b) for b in batches)
         B = B or pick_bucket(self.ecfg.decode_buckets, nmax)
         C = C or self._ctx_bucket(max(r.seq_len + L for b in batches for r in b))
+        if getattr(self, "flight", None) is not None:
+            self.flight.shape(B, C)
         # positions written this step: verify rows seq_len .. seq_len + k, MTP pass 1 the same, pass i >= 2 at the new
         # seq_len + i - 2 <= seq_len + 2k - 1 (acceptance a <= k): all in the request's own blocks (an unallocated
         # table entry is NULL; an owner write through it would land in the NULL block, which must stay zero)
@@ -1461,15 +1611,18 @@ class Engine:
                         tin = self._window_inputs(pads, n, C)
                         env = self.run_regions(self.prefill_key(C), tin)
                         wait(env["next_ids"])
-                        if self.ecfg.pd_mtp:  # and its MTP window step
-                            menv = self.run_regions(("mtp_prefill", 1), self._mtp_window_inputs(pads, tin, None) | {
-                                "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden]})
-                            wait(menv["mtp.next_ids"])
+                        if self.ecfg.pd_mtp:  # and its MTP window step (plan 81: and its front-only key)
+                            mkeys = [self.mtp_prefill_key(C)] + [prog.MTP_FRONT_KEY] * self.mtp_front_only
+                            for mk in mkeys:
+                                menv = self.run_regions(mk, self._mtp_window_inputs(pads, tin, None)
+                                                        | {"next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden]})
+                                wait(menv["mtp.next_ids"])
                     elif phase == "prefill":
                         env = self.run_regions(self.prefill_key(C), self._prefill_inputs(None, n, C))
                         wait(env["next_ids"])
                         if self.ecfg.mtp:
-                            menv = self.run_regions(("mtp_prefill", 1), self._prefill_inputs(None, n, C, mtp_ids=[])
+                            menv = self.run_regions(self.mtp_prefill_key(C),
+                                                    self._prefill_inputs(None, n, C, mtp_ids=[])
                                                     | {"mtp.hsrc": env[self.hidden]})
                             wait(menv["mtp.next_ids"])
                             src = menv[self.mtp_hidden]

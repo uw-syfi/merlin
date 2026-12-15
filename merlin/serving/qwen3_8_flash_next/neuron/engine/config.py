@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass, field
 
 from merlin.serving.qwen3_8_flash_next.reference.config import DEFAULT_MODEL_DIR
@@ -37,9 +38,8 @@ DEFAULT_IMPLS = {
 # The 2-chip AgentX replica (TP8 / EP8: 16 decode rows and 64 local experts per rank, FP8 checkpoint, fp32 GDN
 # state; the boot profile AGENTX_2CHIP passes these):
 # - moe_routed fp8: the routed experts read their FP8 bytes directly (ops/moe.py `routed_fp8`: the active-expert FP8
-#   kernel at decode, the gathered FP8 kernel at prefill; the grouped dequant only for a prefill T off the 128-row
-#   grid) instead of dequantizing the whole layer every step; it also replaces routed_auto's EP32-tuned decode choice
-#   (nki_tkg at 2-10 rows per rank);
+#   kernel at decode, grouped dequant at prefill) instead of dequantizing the whole layer every step; it also replaces
+#   routed_auto's EP32-tuned decode choice (nki_tkg at 2-10 rows per rank);
 # - gdn_decode nki_fused2, hc_mix nki_fused: the fused GDN decode kernel and the fused HC mix / combine+mix kernels,
 #   measured at those shapes (ops/gdn.md and ops/hyperconnection.md "2-chip TP8").
 # - qsa_decode_select radix, qsa_decode_scores nki, qsa_decode_attn nki: the sharded QSA decode kernels (ops/qsa.md
@@ -67,10 +67,34 @@ AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused
 # - qsa_prefill_attn union_pd: plan 45's union back at the buckets union_pd_ok takes (64k, 131k at kv_shards 2) and,
 #   262k, in two key halves of the 131k kernels with an exact merge, a region per half and window (plan 60:
 #   union_pd_split, the engine's split back stage list);
-# - qsa_front kv_once: the window fronts' k / v written once per chunk (plan 53's j208 finding; bit-identical pools).
+# - qsa_front kv_once: the window fronts' k / v written once per chunk (plan 53's j208 finding; bit-identical pools);
+# - qsa_front / qsa_back chunk (plan 70, ops/qsa_chunk_pd.py): the step's 4 windows as ONE QSA front (one k / v write,
+#   K_SW / K_A' / K_B2 / K_C2 over the chunk's rows) and ONE union back (one kernel set over the windows, one merge and
+#   o_proj; 262k: two key-half regions). j272 on PD_PREFILL_4C_MTP: the quiet step -45.7 / -54.6 / -106.2 ms at
+#   64k / 131k / 262k (-76.3 at FINAL-2's bucket mix), every layer's streams and both ids bitwise equal to the window
+#   path in context. Its start-up self-tests (chunk_back_self_test, front_pd_self_test) run with it.
 # The engine self-tests each kernel on the device at start (every bucket it serves, where the kernel has one).
-PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_shared="torch_own", moe_routed="fp8_esplit_pd", gdn_prefill="nki_wy",
-                        qsa_select="nki_pf", qsa_prefill_attn="union_pd", qsa_front="kv_once", hc_mix="nki_fused")
+# PD_PREFILL_WINDOW_IMPLS: the same set on the window path (Job E's): the off switch FLASHNEXT_QSA_CHUNK=0
+# (`pd_prefill_impls`).
+PD_PREFILL_WINDOW_IMPLS = dict(DEFAULT_IMPLS, moe_shared="torch_own", moe_routed="fp8_esplit_pd", gdn_prefill="nki_wy",
+                               qsa_select="nki_pf", qsa_prefill_attn="union_pd", qsa_front="kv_once",
+                               hc_mix="nki_fused")
+PD_PREFILL_IMPLS = dict(PD_PREFILL_WINDOW_IMPLS, qsa_front="chunk", qsa_back="chunk")
+QSA_CHUNK_ENV = "FLASHNEXT_QSA_CHUNK"
+# Plan 57 Job F, plan 72 stage 1: "1" serves moe_routed "fp8_esplit_pd8" on the prefill pools (K1 v2's FP8 payload
+# gathered after the records, K2 v2, es_dr8; bitwise the fp8_esplit_pd arm, self-tested at start: self_test_x8)
+MOE_X8_ENV = "FLASHNEXT_PD_MOE_X8"
+
+
+def pd_prefill_impls() -> dict:
+    """The P/D prefill engine's impls: PD_PREFILL_IMPLS (plan 70's chunk front / back), or PD_PREFILL_WINDOW_IMPLS
+    with FLASHNEXT_QSA_CHUNK=0 (an A/B against the window path); FLASHNEXT_PD_MOE_X8=1 takes plan 72's
+    fp8_esplit_pd8 routed MoE. Read where the engine config is built, so the supervisor and its rank processes agree
+    through the inherited environment."""
+    out = dict(PD_PREFILL_WINDOW_IMPLS if os.environ.get(QSA_CHUNK_ENV, "1") == "0" else PD_PREFILL_IMPLS)
+    if os.environ.get(MOE_X8_ENV, "0") == "1":  # plan 72 stage 1 (FLASHNEXT_PD_MOE_X8)
+        out["moe_routed"] = "fp8_esplit_pd8"
+    return out
 PREFILL_VARLEN = ("off", "window")
 
 # The 8-chip disaggregated decode engine (PD_DECODE_8C, plan 56: attention TP4 x DP8, MoE EP32 over the 32 cores,
@@ -249,6 +273,9 @@ class EngineConfig:
                 if self.impls.get(k, DEFAULT_IMPLS[k]) != DEFAULT_IMPLS[k]:
                     raise ValueError(f"{k}={self.impls[k]!r} needs kv_shards > 1: it picks the sharded decode front's "
                                      "kernels; the unsharded decode reads qsa_select / qsa_scores")
+            for k in ("qsa_front", "qsa_back"):
+                if self.impls.get(k) == "chunk":
+                    raise ValueError(f"{k} 'chunk' (plan 70): the varlen window prefill at kv_shards 2")
         # sampled MTP verify needs one uniform per verify row (Engine._decode_inputs takes per-row sampling tuples):
         # with one uniform repeated over the k + 1 rows the rows' samples are correlated and acceptance is biased.
         # Allowed only where the caller supplies per-row uniforms (the sharded decode engine, PD_DECODE_8C).
@@ -295,8 +322,23 @@ class EngineConfig:
             if t % 128:
                 raise ValueError(f"prefill bucket {t}: the sharded masked-attention kernel takes 128-row tiles")
         imp = self.impls
-        if imp.get("qsa_front", "window") not in ("window", "kv_once"):
-            raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window' or 'kv_once'")
+        if imp.get("qsa_front", "window") not in ("window", "kv_once", "chunk"):
+            raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window', 'kv_once' or 'chunk'")
+        # plan 70's chunk front / back (ops/qsa_chunk_pd.py; opt-in, not in DEFAULT_IMPLS: "window" when absent): the
+        # step's varlen windows as ONE chunk front (its k / v written once, K_SW / K_A' / K_B2 / K_C2 over the chunk)
+        # and ONE union back (one kernel set over the windows; the split buckets: 2 regions)
+        if imp.get("qsa_back", "window") not in ("window", "chunk"):
+            raise ValueError(f"qsa_back={imp.get('qsa_back')!r}: 'window' or 'chunk'")
+        chunk = [k for k in ("qsa_front", "qsa_back") if imp.get(k) == "chunk"]
+        if chunk and (self.kv_shards != 2 or self.prefill_varlen != "window"):
+            raise ValueError(f"{'/'.join(chunk)} 'chunk' (plan 70): the varlen window prefill at kv_shards 2")
+        if imp.get("qsa_front") == "chunk" and (imp.get("qsa_select") not in ("nki", "nki_pf")
+                                                or imp.get("qsa_scores", "torch") != "torch"):
+            raise ValueError("qsa_front 'chunk' (plan 70): qsa_select 'nki' / 'nki_pf' and qsa_scores 'torch' (the "
+                             "fused front its K_SW / K_B2 / K_C2 replace)")
+        if imp.get("qsa_back") == "chunk" and imp.get("qsa_prefill_attn") != "union_pd":
+            raise ValueError("qsa_back 'chunk' (plan 70): qsa_prefill_attn 'union_pd' (one union kernel set over the "
+                             "step's windows)")
         if imp.get("qsa_select") not in ("nki", "nki_pf", "torch"):  # nki_pf: K_A' (ops/qsa_sharded SELECT_LOCAL)
             raise ValueError(f"qsa_select={imp.get('qsa_select')!r} with kv_shards > 1: the unsharded kernels need a "
                              "whole KV head's cache per rank, but each rank holds 1/4 of it; use 'nki', 'nki_pf' or "

@@ -26,10 +26,10 @@ K_F `qsa_dec_front_l{3,1}(q_idx, comp, lbt, gid, pos)` -> cand [2, R, 512] fp32:
        and are read back in the radix layout A (row r on partitions 16 r .. 16 r + 15); the write -> read order is
        the compiler-tracked dependency of plan 20's K_A scratch (device-served).
     3. exact local top-512, `qsa_decode_select_nki._radix`'s algorithm unchanged on today's layout A tiles (8 rows;
-       the program's rows 8.. in a second tile, no padded rows), the 32 threshold rounds of the two tiles
-       interleaved (count A, count B, update A, count A', update B, count B', ...: each tile's TensorE row-total
-       round trip runs behind the other tile's VectorE compare-and-count pass); then today's mask, GpSimd
-       `nisa.topk` compaction and `_values` (imported).
+       the program's rows 8.. in a second tile and rows 16.. (B12 / B16 verify: 18 / 24 rows per program) in a
+       third, no padded rows), the 32 threshold rounds of the tiles interleaved (count A, count B, update A, count
+       A', update B, count B', ...: each tile's TensorE row-total round trip runs behind the other tiles' VectorE
+       compare-and-count passes); then today's mask, GpSimd `nisa.topk` compaction and `_values` (imported).
     4. pack: gids by int32 math -> fp32 (exact), values and gids to cand.
 K_S `qsa_dec_count_emit(cand, cand_all, pos, gid)` -> (groups [R, 513] int32, vmask [R, 2052] bf16): the decode
     attention kernel's inputs, `select_masked4`'s (groups, valid) bit for bit.
@@ -41,7 +41,9 @@ K_S `qsa_dec_count_emit(cand, cand_all, pos, gid)` -> (groups [R, 513] int32, vm
     "same row" matrix; thr / on / G* exact integers, so identical to today's. Emission on the own shard's partitions
     m RP + b (where the count left each row's thr / on / G*): gvalid = (lv > thr) | (lv == thr & on & gid <= G*),
     local id = ((gid >> 4) << 3) | (gid & 7), groups = gvalid ? id : 0, the open group's local id in column 512,
-    vmask 4 x gvalid per slot and the open group's causal tail (owner only).
+    vmask 4 x gvalid per slot and the open group's causal tail (owner only). 8 RP <= 128: a program's rows run in
+    one pass up to RP = 16 (R <= 32), else in equal chunks of <= 16 rows (B12 / B16 verify: 2 x 9 / 2 x 12), each
+    chunk the same instructions on its rows (every value of a row stays on that row's partitions: per-row exact).
 
 Ablation entries (plan 58 bench, rule D1: each writes a live sink): `qsa_dec_front_l3_scores` (K_F's scores only:
 the masked values [R, NL] to HBM) and `qsa_dec_front_sel` (K_F's select + pack only, from masked values in HBM).
@@ -356,7 +358,7 @@ def _select(Hv, hrow0, grow0, Rp, NL, cand, R, gid):
     n = NL // PPR
     log_n = n.bit_length() - 1
     kernel_assert(n == 1 << log_n and NL >= K, f"select needs NL / 16 a power of 2 and NL >= 512, got {NL}")
-    kernel_assert(Rp <= 2 * RT, f"select takes <= {2 * RT} rows per program, got {Rp}")
+    kernel_assert(Rp <= 3 * RT, f"select takes <= {3 * RT} rows per program, got {Rp}")
     g_sb, l_sb = _block_consts()
     g_bf = g_sb
     cdt = bf16 if n <= 256 else f32  # `_radix`: per-partition counts exact in bf16 up to 256, else fp32
@@ -447,17 +449,29 @@ def qsa_dec_count_emit(cand, cand_all, pos, gid):
     kernel_assert(Kc == K and tuple(cand_all.shape) == (2 * S, R, K) and tuple(pos.shape) == (R,),
                   f"qsa_dec_count_emit: cand {tuple(cand.shape)}, cand_all {tuple(cand_all.shape)}, pos "
                   f"{tuple(pos.shape)}")
-    kernel_assert(R % nprog == 0 and S * QP * (R // nprog) <= PMAX, f"qsa_dec_count_emit: {R} rows")
+    kernel_assert(R % nprog == 0, f"qsa_dec_count_emit: {R} rows over {nprog} programs")
     RP = R // nprog
-    r0 = pid * RP
+    # row chunks of <= PMAX / (S QP) = 16 rows per program, equal sizes: one chunk (today's single pass, the same
+    # instructions) up to 16 rows, two of 9 / 12 at B12 / B16 verify (18 / 24 rows per program); the same static
+    # chunks on both programs
+    nch = -(-(S * QP * RP) // PMAX)
+    kernel_assert(RP % nch == 0, f"qsa_dec_count_emit: {RP} rows per program do not split into {nch} equal chunks")
+    RC = RP // nch
+    groups = nl.ndarray((R, K + 1), dtype=nl.int32, buffer=nl.shared_hbm)
+    vmask = nl.ndarray((R, (K + 1) * 4), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    for c in range(nch):
+        _count_emit_rows(cand, cand_all, pos, gid, groups, vmask, R, pid * RP + c * RC, RC)
+    return groups, vmask
+
+
+def _count_emit_rows(cand, cand_all, pos, gid, groups, vmask, R, r0, RP):
+    """K_S on the RP <= 16 rows [r0, r0 + RP) (one chunk of the program's rows) -> their groups / vmask rows."""
     PO = QP * RP                    # own-shard partitions m RP + b
     P = S * PO                      # count partitions s PO + m RP + b
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
     vec = nisa.engine.vector
     hw = nisa.dge_mode.hwdge
     queues = (nisa.engine.sync, nisa.engine.scalar)
-    groups = nl.ndarray((R, K + 1), dtype=i32, buffer=nl.shared_hbm)
-    vmask = nl.ndarray((R, (K + 1) * 4), dtype=bf16, buffer=nl.shared_hbm)
 
     # ---- candidates: [s PO + m RP + b, f] = shard s's candidate m 128 + f of row r0 + b (values v, gids g)
     v = nl.ndarray((P, F), dtype=f32, buffer=nl.sbuf)
@@ -684,7 +698,6 @@ def qsa_dec_count_emit(cand, cand_all, pos, gid):
     tv4 = nl.ndarray((RP, 4), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=tv4, data=t4, op0=nl.less, operand0=tl, engine=vec)
     nisa.dma_copy(dst=vmask.ap(pattern=[[(K + 1) * 4, RP], [1, 4]], offset=r0 * (K + 1) * 4 + K * 4), src=tv4)
-    return groups, vmask
 
 
 def _digits(bits: int, step: int = R16):

@@ -73,6 +73,7 @@ new_request_host, host_spill, host_free. Owner-only writes are asserted through 
 
 from __future__ import annotations
 
+import os
 import random
 import time
 from collections import OrderedDict
@@ -83,6 +84,8 @@ from .scheduler import StepInfo, clip
 SNAP_MARGIN = 4  # S = 32 * floor((P - 4) / 32): consecutive chat turns share the prompt up to at least P - 1
 WAIT_GAIN = 8192  # tokens: below this cached depth a request whose group is full runs elsewhere instead of waiting
 NEAR_END = (2048, 512)  # near-end snapshot offsets below S (priority order): pull-backs restore within 2k tokens
+NEAR_END_ENV = "FLASHNEXT_NEAR_END"  # A/B override of the profile's near_end: "2048,512", or "off" / "" for none
+HOST_PRUNE_ENV = "FLASHNEXT_HOST_PRUNE"  # A/B override of the profile's host_prune: "1" on, "0" off
 STICKY_MAX = 1 << 16  # affinity keys remembered (LRU)
 HOST_GAIN_MIN = 512  # host tier: a host hit must save at least this many tokens of recompute over the device hit,
 HOST_GAIN_DIV = 64  # and at least 1/64 of its depth (its fill copies the whole path)
@@ -139,13 +142,35 @@ class Seq:
         return self.done_prompt < len(self.prompt)
 
 
+def near_end_of(profile, env=None) -> tuple:
+    """The near-end snapshot offsets a scheduler of `profile` takes: FLASHNEXT_NEAR_END when set (an A/B: "2048,512",
+    or "off" / "" for the main snapshot only), else the profile's `near_end`, else NEAR_END. Every rank of a replica
+    has the same environment and profile, so the same offsets."""
+    v = (os.environ if env is None else env).get(NEAR_END_ENV)
+    if v is not None:
+        v = v.strip()
+        return () if v in ("", "off", "0") else tuple(int(x) for x in v.split(","))
+    ne = getattr(profile, "near_end", None)
+    return NEAR_END if ne is None else tuple(ne)
+
+
+def host_prune_of(profile, env=None) -> bool:
+    """HostTier ancestor pruning (prefix_cache.py "Host tier"): FLASHNEXT_HOST_PRUNE when set ("1" / "0"), else the
+    profile's `host_prune` (default off)."""
+    v = (os.environ if env is None else env).get(HOST_PRUNE_ENV)
+    if v is not None:
+        return v.strip() == "1"
+    return bool(getattr(profile, "host_prune", False))
+
+
 class AgentXScheduler:
     def __init__(self, eng, ecfg, *, profile, max_num_seqs: int, max_batch_tokens: int, block: int = BLOCK,
-                 emit=None, trace: bool = False, clock=time.time, near_end=NEAR_END):
+                 emit=None, trace: bool = False, clock=time.time, near_end=None):
         """eng: the rank's Engine (or a stand-in with the same API). ecfg: its EngineConfig. profile: the serving
         AgentXProfile (grid). emit(kind, items, t): leader-only callback to the frontend, called as soon as each
         forward returns; kinds: "admit" [(rid, group, cached_tokens)], "cancelled" [rid], "tokens" [(rid, tokens,
-        finish_reason | None)]. near_end: near-end snapshot offsets below S (() = the main snapshot only)."""
+        finish_reason | None)]. near_end: near-end snapshot offsets below S (() = the main snapshot only; None:
+        near_end_of(profile), i.e. FLASHNEXT_NEAR_END, the profile's near_end or NEAR_END)."""
         assert block == BLOCK, block
         assert ecfg.mtp_k == 0, "the AgentX scheduler has no draft bookkeeping (neuron/ops/qsa.md, MTP)"
         self.eng, self.ecfg, self.profile = eng, ecfg, profile
@@ -159,6 +184,8 @@ class AgentXScheduler:
         self.max_chunk = max(self.pre_buckets)
         self.max_context = max(self.ctx_buckets)
         self.cap_at = {C: profile.max_chunk_at(C) for C in self.ctx_buckets}  # largest warmed chunk per C bucket
+        if near_end is None:
+            near_end = near_end_of(profile)
         self.near_end = tuple(sorted(set(int(o) for o in near_end), reverse=True))
         # a main snapshot must add at least one smallest prefill chunk over the depth its request restored
         self.min_snapshot_gain = self.pre_buckets[0]
@@ -169,7 +196,8 @@ class AgentXScheduler:
         self.tries = [PrefixCache(g, eng.alloc(g), self._slot_freer(g),
                                   None if hl is None else HostTier(g, eng, shards=eng.alloc(g).shards,
                                                                    cap_units=hl["cap_units"],
-                                                                   state_units=hl["state_units"]))
+                                                                   state_units=hl["state_units"],
+                                                                   prune=host_prune_of(profile)))
                       for g in range(self.G)]
         self.waiting: list[Seq] = []
         self.running: list[list[Seq]] = [[] for _ in range(self.G)]
@@ -186,7 +214,7 @@ class AgentXScheduler:
                              prompt_tokens=0, generation_tokens=0, snapshots=0, snapshots_skipped=0,
                              snapshots_skipped_duplicate=0, snapshots_skipped_no_slot=0, snapshots_skipped_gain=0,
                              snapshots_near=0, snapshots_near_skipped=0, near_planned=0, near_unplanned=0,
-                             near_missed=0, snapshots_bank=0, restores_bank=0, bank_moves=0,
+                             near_missed=0, snapshots_near_off=0, snapshots_bank=0, restores_bank=0, bank_moves=0,
                              evictions_for_admission=0, evictions_for_snapshot=0, host_hits=0, host_hit_tokens=0,
                              host_hit_gain_tokens=0, pinned_evictions=0, steps=0, decode_steps=0,
                              prefill_steps=0, decode_only_steps=0, prefill_carrying_steps=0, prefill_tokens=0)
@@ -434,6 +462,8 @@ class AgentXScheduler:
             return
         s.snap_S = S
         cuts, cands = [S], [S]
+        if not self.near_end:  # near-end snapshots off (AGENTX_PD16): the candidates NEAR_END would have offered
+            self.counters["snapshots_near_off"] += sum(1 for off in NEAR_END if S - off > d0)
         steps = self._plan_steps(d0, cuts)
         crossing = self.cap_at[pick_bucket(self.ctx_buckets, d0 + 1)] != self.cap_at[pick_bucket(self.ctx_buckets, S)]
         for off in self.near_end:
@@ -739,6 +769,8 @@ class AgentXScheduler:
                    entries=sum(x["entries"] for x in st), tokens=sum(x["tokens"] for x in st))
         for k in tiers[0].counters:
             out[k] = sum(x[k] for x in st)
+        # bytes per rank (summed over groups) of the states ancestor pruning freed
+        out["host_state_pruned_bytes"] = out["host_state_pruned_units"] * hl["unit_bytes"]
         return out
 
     def stats(self) -> dict:
@@ -772,7 +804,8 @@ class AgentXScheduler:
                                       snapshots_near=c["snapshots_near"],
                                       snapshots_near_skipped=c["snapshots_near_skipped"],
                                       near_planned=c["near_planned"], near_unplanned=c["near_unplanned"],
-                                      near_missed=c["near_missed"],
+                                      near_missed=c["near_missed"], near_end=list(self.near_end),
+                                      snapshots_near_off=c["snapshots_near_off"],
                                       evictions=sum(t["evictions"] for t in tc),
                                       evictions_ancestor=sum(t["evictions_ancestor"] for t in tc),
                                       evictions_leaf=sum(t["evictions_leaf"] for t in tc),
