@@ -256,14 +256,14 @@ def run_rank(rank: int, world: int, a):
         comp_dt = torch.float8_e4m3fn if a.fp8_kv else torch.bfloat16
         sel_modes = ["fitted", "smooth"] if a.selection_mode == "both" else [a.selection_mode]
 
-        # Phase 0: V2.7 self-test at BOTH NL = 2048 (16k masked_chunk + sel_to_gb) AND largest NL!
+        # Phase 0: Production Hybrid V2.7 self-test at BOTH NL = 2048 (16k masked_chunk) AND largest NL!
         if not a.no_self_test:
             for nl_st in sorted({2048, C_max // 8}):
                 beat(f"self_test NL={nl_st}")
                 st = V27.prefill_v27_self_test(
                     dev, NL=nl_st, T=a.T, window=a.window, shard=shard,
                     compile_fn=rt.compile, log=lambda m: print(f"[r{rank}] {m}", flush=True), strict=True,
-                    kv_dtype=kv_dt, comp_dtype=comp_dt,
+                    kv_dtype=kv_dt, comp_dtype=comp_dt, mode="hybrid",
                 )
                 row["self_test"][str(nl_st)] = st
                 save()
@@ -353,20 +353,30 @@ def run_rank(rank: int, world: int, a):
         def BD_b_masked16k(q12_, kk_, vv_, lb_, gb_, pr_, ntw_):
             return V27.v27_kernel("masked_chunk")(q12_, kk_, vv_, lb_, gb_, pr_, ntw_)
 
-        def BD_b_prep_plan(sg_, lb_, pos_, se_, sh_, nh_):
-            return V27.v27_kernel("prep_plan")(sg_, lb_, pos_, se_, sh_, nh_)
-
-        def BD_b_attn_v27(q12_, kk_, vv_, g_, v_, nr_, np_):
-            return V27.v27_kernel("union_attn")(q12_, kk_, vv_, g_, v_, nr_, np_)
+        def BD_b_v2_union(q12_, kk_, vv_, lb_, pos_, se_, sg_, sh_):
+            ks = Q.KV_K_SCALE if a.fp8_kv else 1.0
+            return V2.union_kernel_outputs_v2(q12_, kk_, vv_, lb_, pos_, se_, sg_, sh_, W, k_scale=ks)
 
         def BD_b_mrg_a2a(o_, m_, l_, gate_, sh_, ow_):
             vs = Q.KV_V_SCALE if a.fp8_kv else 1.0
             y = V27.prefill_merge_gate_v27(o_, m_, l_, gate_, sh_, ag=ag, rs=rs, a2a=a2a, merge_impl="a2a", v_scale=vs)
             return V27._oproj_apply(y, ow_)
 
+        def BD_b_mrg_rows_a2a(o_, m_, l_, gate_, sh_, ow_, roff_):
+            vs = Q.KV_V_SCALE if a.fp8_kv else 1.0
+            y = V27.prefill_merge_gate_v27(o_, m_, l_, gate_, sh_, ag=ag, rs=rs, a2a=a2a, merge_impl="a2a",
+                                           v_scale=vs, r_off=roff_)
+            return V27._oproj_apply(y, ow_)
+
         def BD_b_mrg_ag1(o_, m_, l_, gate_, sh_, ow_):
             vs = Q.KV_V_SCALE if a.fp8_kv else 1.0
             y = V27.prefill_merge_gate_v27(o_, m_, l_, gate_, sh_, ag=ag, rs=rs, a2a=a2a, merge_impl="ag1", v_scale=vs)
+            return V27._oproj_apply(y, ow_)
+
+        def BD_b_mrg_rows_ag1(o_, m_, l_, gate_, sh_, ow_, roff_):
+            vs = Q.KV_V_SCALE if a.fp8_kv else 1.0
+            y = V27.prefill_merge_gate_v27(o_, m_, l_, gate_, sh_, ag=ag, rs=rs, a2a=a2a, merge_impl="ag1",
+                                           v_scale=vs, r_off=roff_)
             return V27._oproj_apply(y, ow_)
 
         bd_set = set() if a.no_breakdown else set(parse_cases(a.breakdown_cases))
@@ -390,10 +400,11 @@ def run_rank(rank: int, world: int, a):
                 "BD_f_b2": rt.compile(BD_f_b2),
                 "BD_b_sel_gb": rt.compile(BD_b_sel_gb),
                 "BD_b_masked16k": rt.compile(BD_b_masked16k),
-                "BD_b_prep_plan": rt.compile(BD_b_prep_plan),
-                "BD_b_attn_v27": rt.compile(BD_b_attn_v27),
+                "BD_b_v2_union": rt.compile(BD_b_v2_union),
                 "BD_b_mrg_a2a": rt.compile(BD_b_mrg_a2a),
+                "BD_b_mrg_rows_a2a": rt.compile(BD_b_mrg_rows_a2a),
                 "BD_b_mrg_ag1": rt.compile(BD_b_mrg_ag1),
+                "BD_b_mrg_rows_ag1": rt.compile(BD_b_mrg_rows_ag1),
             })
 
         for C, served_ctx in cases:
@@ -549,23 +560,21 @@ def run_rank(rank: int, world: int, a):
                             "B_mrg_ag1": (lambda: reg["BD_b_mrg_ag1"](o_bd, m_bd, l_bd, gate_d, shard_t, ow), 1),
                         })
                     else:
-                        nh_cpu = V27.build_v27_n_halves(bi["positions"], bi["seq_end"], NL_bd, W)
-                        nh_d = nh_cpu.to(dev)
-                        G_bd, V_bd, nr_bd, np_bd = reg["BD_b_prep_plan"](sg_2d_d, lbt_pad_d, pos_2d_d, se_2d_d,
-                                                                         sh_2d_d, nh_d)
-                        rt.wait((G_bd, V_bd, nr_bd, np_bd))
-                        o_bd, m_bd, l_bd = reg["BD_b_attn_v27"](q12_s_d, kk, vv, G_bd, V_bd, nr_bd, np_bd)
+                        q12_raw_d = torch.cat([bi["q"], bi["q"]], dim=1).contiguous().to(dev)
+                        o_bd, m_bd, l_bd = reg["BD_b_v2_union"](q12_raw_d, kk, vv, bt, pos_d, se_d, sg_d, shard_t)
                         rt.wait((o_bd, m_bd, l_bd))
-                        nr_c = nr_bd.cpu().float()
-                        extra_meta.update(n_halves=int(nh_cpu.item()),
-                                          trips_mean=round(float(nr_c.mean().item()), 2),
-                                          trips_max=int(nr_c.max().item()))
+                        n_v2 = o_bd.shape[0] * V2.TR
+                        o3_d = o_bd.reshape(n_v2, V27.HQ, V27.HD)
+                        m2_d = m_bd.reshape(n_v2, V27.HQ)
+                        l2_d = l_bd.reshape(n_v2, V27.HQ)
+                        roff_d = V27.build_v27_pack_r_off(a.T, W, "cpu").to(dev)
                         bd_arms.update({
-                            "B_prep_plan": (lambda: reg["BD_b_prep_plan"](sg_2d_d, lbt_pad_d, pos_2d_d, se_2d_d,
-                                                                          sh_2d_d, nh_d), 1),
-                            "B_attn_v27": (lambda: reg["BD_b_attn_v27"](q12_s_d, kk, vv, G_bd, V_bd, nr_bd, np_bd), 1),
-                            "B_mrg_a2a": (lambda: reg["BD_b_mrg_a2a"](o_bd, m_bd, l_bd, gate_d, shard_t, ow), 1),
-                            "B_mrg_ag1": (lambda: reg["BD_b_mrg_ag1"](o_bd, m_bd, l_bd, gate_d, shard_t, ow), 1),
+                            "B_v2_union": (lambda: reg["BD_b_v2_union"](q12_raw_d, kk, vv, bt, pos_d, se_d, sg_d,
+                                                                        shard_t), 1),
+                            "B_mrg_a2a": (lambda: reg["BD_b_mrg_rows_a2a"](o3_d, m2_d, l2_d, gate_d, shard_t, ow,
+                                                                           roff_d), 1),
+                            "B_mrg_ag1": (lambda: reg["BD_b_mrg_rows_ag1"](o3_d, m2_d, l2_d, gate_d, shard_t, ow,
+                                                                           roff_d), 1),
                         })
                     bd_t = bench_arms(f"bd_{cid}", bd_arms)
                     bd_res = dict(**extra_meta, stages=bd_t)
@@ -621,11 +630,11 @@ def run_dry_cpu(cases: list[tuple[int, int]], T: int, Tw: int, pad_last_window: 
     comp_dt = torch.float8_e4m3fn if fp8_kv else torch.bfloat16
     sel_modes = ["fitted", "smooth"] if selection_mode == "both" else [selection_mode]
 
-    print(f"[dry-cpu] Self-test V2.7 kernels (T={T}, Tw={Tw}, NL=2048 & NL=8192, fp8_kv={fp8_kv})...", flush=True)
+    print(f"[dry-cpu] Self-test V2.7 Hybrid kernels (T={T}, Tw={Tw}, NL=2048 & NL=8192, fp8_kv={fp8_kv})...", flush=True)
     V27.prefill_v27_self_test("cpu", NL=2048, T=max(T, 256), window=max(Tw, 128), shard=1, kernels=k_v27, strict=True,
-                              kv_dtype=kv_dt, comp_dtype=comp_dt)
-    V27.prefill_v27_self_test("cpu", NL=8192, T=T, window=Tw, shard=1, kernels=k_v27, strict=True,
-                              kv_dtype=kv_dt, comp_dtype=comp_dt)
+                              kv_dtype=kv_dt, comp_dtype=comp_dt, mode="hybrid")
+    V27.prefill_v27_self_test("cpu", NL=8192, T=max(T, 256), window=max(Tw, 128), shard=1, kernels=k_v27, strict=True,
+                              kv_dtype=kv_dt, comp_dtype=comp_dt, mode="hybrid")
 
     rope = Q.make_rope_table(C_max + T)
     x = (torch.randn(T, 2560, generator=torch.Generator().manual_seed(17)) * 0.4).to(torch.bfloat16)
@@ -673,7 +682,7 @@ def run_dry_cpu(cases: list[tuple[int, int]], T: int, Tw: int, pad_last_window: 
                 )
                 q27, g27, s27, _ = V27.prefill_front_v27(
                     x_c, rank_ws[r], c27, rope, bi["positions"], bi["seq_end"], bt, sh_t,
-                    ag=ag_kv, ag_tp=ag_tp, tp_rank=tp_t, window=Tw_c, kernels=k_v27,
+                    ag=ag_kv, ag_tp=ag_tp, tp_rank=tp_t, window=Tw_c, kernels=k_v27, fused_idx_gemm=False,
                 )
                 f_acc = check_front_v27_parity(q26, g26, s26, q27, g27, s27, bi["positions"], bi["seq_end"],
                                                exact_sel=True)
@@ -749,7 +758,7 @@ def summarize_ranks(ranks: list[dict], cases: list[tuple[int, int]], sel_modes: 
             if not acc_ok:
                 summary["fail"].append(f"{cid}: acc fail f_ok={f_ok} b_ok={b_ok}")
             t26_12 = (f26 + b26) * QSA_LAYERS
-            t27_12 = (f27 + ba2a) * QSA_LAYERS
+            t27_12 = (ffp + ba2a) * QSA_LAYERS
             rec = dict(
                 C=C, served_ctx=ctx, smode=smode, u10_mean=round(u10, 1), u32_mean=round(u32, 1),
                 F_v26_ms=round(f26, 3), F_v27_ms=round(f27, 3), F_v27_fproj_ms=round(ffp, 3),
@@ -757,7 +766,7 @@ def summarize_ranks(ranks: list[dict], cases: list[tuple[int, int]], sel_modes: 
                 B_v27_a2a_wt_ms=round(bwt, 3),
                 step_12L_v26_ms=round(t26_12, 1), step_12L_v27_ms=round(t27_12, 1),
                 step_12L_saved_ms=round(t26_12 - t27_12, 1),
-                step_13L_saved_ms=round(((f26 + b26) - (f27 + ba2a)) * QSA_LAYERS_MTP, 1),
+                step_13L_saved_ms=round(((f26 + b26) - (ffp + ba2a)) * QSA_LAYERS_MTP, 1),
                 acc_ok=acc_ok,
             )
             summary["cases"][cid] = rec

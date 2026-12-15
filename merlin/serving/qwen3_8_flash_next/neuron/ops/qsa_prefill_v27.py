@@ -1,21 +1,27 @@
-"""Clean-Slate V2.7 QSA Prefill Front & Back wrapper, pure-PyTorch oracles, and startup self-test.
+"""Production Hybrid V2.7 QSA Prefill Front & Back wrapper, pure-PyTorch oracles, and startup self-test.
 
-Targets -70 to -100 ms/step across 12 QSA layers on 8P Prefill (`T = 2048 = 4 x 512`, TP4 / `kv_shards = 2`):
-  1. `C = 16384` fast chunked masked back (`qsa_pf_sel_to_gb_s2` + `qsa_pf_masked_chunk_s2` + fused `a2a`/`ag1`
-     merge+gate + single `o_proj`): cuts `9.63 -> ~2.3 ms/L` (-88 ms/step vs V2.6!).
-  2. `C >= 32768` (`65k / 131k / 262k`) single-pass `TR = 32` fused `K_PREP_PLAN_V27` + 3-head-quad `K_ATTN_V27`:
-     eliminates `K_PLAN`, `rec` HBM round-trip, `Rep` matmuls, 113 MB/L sink-row stores, per-trip `load_q`, and
-     FP8 ScalarE contention.
-  3. Fused LNC2 prefill merge+gate (`qsa_pf_pack_olm_s2` -> ONE `a2a_kv` or `ag_kv` -> `qsa_pf_merge_gate_*_s2` ->
-     ONE `F.linear(y, o_proj)`): eliminates `ag_kv(m)`, XLA 26 MB pack/permute, and `G.fusion_barrier`.
-  4. `K_SA_V27` Front: dynamic power-of-2 `n_topk in {4096, 8192, 16384, 32768}`, double-buffered FP8 cast + `vec`
-     evicts, and 2-bit radix-4 `_pf_select_exact_ties_r4` with LNC2-synced tie-free skip.
+Engine opt-in (`engine/config.py`):
+  `FLASHNEXT_QSA_PREFILL_V2=27` (or `FLASHNEXT_QSA_PREFILL_V27=1`) ->
+  `qsa_front="chunk_v27"`, `qsa_back="chunk_v27"`, `qsa_prefill_attn="union_v27"`.
+  Optional merge collective selector: `FLASHNEXT_QSA_PREFILL_V27_MERGE=a2a|ag1` (default `"a2a"`).
+
+Combines the four silicon-proven V2.7 wins (`j522` — -35 to -83 ms across 12 QSA layers, pure BF16 weights,
+zero extra HBM):
+  1. Fused Front projection (`Q.qsa_and_indexer_project` over packed `qkv_idx_proj`): `2.23 -> 0.83 ms/L` (-16.8 ms/12L).
+  2. Hybrid `K_SA`: `K_SA_V27` dynamic power-of-2 `n_topk` for `C >= 65k` (`3.24 -> 2.91 ms/L` at `262k:82k`, -4.0 ms/12L)
+     and `K_SA_V2` for `C = 16k` (`1.30 < 1.44 ms/L`).
+  3. `C = 16384` fast chunked masked back: 32-row-batched `qsa_pf_sel_to_gb_s2` (rev 2) + single-launch
+     `qsa_pf_masked_chunk_s2` (`3.59 ms/L`) + fused `a2a_kv` merge+gate (`0.63 ms/L`) -> `~4.65 ms/L` (-60.8 ms/12L!).
+  4. `C >= 32768` (`65k / 131k / 262k`) Hybrid Back: V2.6's fast `TR = 10` `K_PREP_V2 + K_PLAN_V2 + K_ATTN_V2` +
+     zero-copy `qsa_pf_pack_olm_rows_s2` + ONE `a2a_kv` (half wire volume!) + fused `qsa_pf_merge_gate_a2a[_scaled]_s2`
+     (`1.83 -> 0.62 ms/L`, -14.5 ms/12L!).
 """
 
 from __future__ import annotations
 
 from collections import Counter
 import math
+import os
 import time
 
 import torch
@@ -26,6 +32,16 @@ from . import qsa as Q
 from . import qsa_prefill_v2 as V2
 from . import qsa_sharded as S
 from . import qsa_union_pd as UP
+
+MERGE_IMPL_ENV = "FLASHNEXT_QSA_PREFILL_V27_MERGE"
+
+
+def v27_merge_impl() -> str:
+    """Default cross-shard merge collective for V2.7 (`a2a` default; `ag1` or `xla` escape hatch)."""
+    m = os.environ.get(MERGE_IMPL_ENV, "a2a").strip().lower()
+    if m not in ("a2a", "ag1", "xla"):
+        raise ValueError(f"{MERGE_IMPL_ENV}={m!r}: expected 'a2a', 'ag1', or 'xla'")
+    return m
 
 TR32 = 32
 HQ = 12
@@ -76,6 +92,7 @@ def _make_v27_kernels():
         "prep_plan": K27.qsa_prefill_v27_prep_plan,
         "union_attn": K27.qsa_prefill_v27_union_attn,
         "pack_olm": K27.qsa_pf_pack_olm_s2,
+        "pack_olm_rows": K27.qsa_pf_pack_olm_rows_s2,
         "merge_gate_a2a": K27.qsa_pf_merge_gate_a2a_s2,
         "merge_gate_a2a_scaled": K27.qsa_pf_merge_gate_a2a_scaled_s2,
         "merge_gate_ag1": K27.qsa_pf_merge_gate_ag1_s2,
@@ -86,6 +103,10 @@ def _make_v27_kernels():
         # B03: distinct source-salted __qualname__ so NEFF cache never collides across revisions/entries
         fn.__qualname__ = nki_cache_key.salted_key(fn.__qualname__, fn)
         out[name] = wrap_nki(nki.jit()(fn))
+    # Reuse V2.6's already-jitted kernels for the hybrid V2.7 paths (zero duplicate compiles!)
+    for v2_name in ("scores_topk", "union_prep", "union_plan", "union_attn"):
+        if v2_name in V2._JIT_V2:
+            out[f"v2_{v2_name}"] = V2._JIT_V2[v2_name]
     return out
 
 
@@ -94,10 +115,37 @@ _V27_JIT = _make_v27_kernels()
 
 def v27_kernel(name: str, kernels: dict | None = None, grid: int = 2):
     if kernels is not None:
-        return kernels[name]
+        if name in kernels:
+            return kernels[name]
+        if name == "v2_scores_topk" and "scores_topk" in kernels:
+            return kernels["scores_topk"]
+        raise KeyError(f"qsa_prefill_v27: kernel {name!r} missing from custom `kernels` dict")
     if not _V27_JIT:
         raise RuntimeError(f"qsa_prefill_v27: NKI kernel {name!r} requires Trainium2 image or `kernels=` override")
     return _V27_JIT[name][grid]
+
+
+def _v2_sub_kernels(kernels: dict | None) -> dict | None:
+    """Extract a `V2`-compatible kernels dict from a V2.7 `kernels` override (None on silicon -> use `V2._JIT_V2`)."""
+    if kernels is None:
+        return None
+    return {
+        "scores_topk": kernels.get("v2_scores_topk", kernels.get("scores_topk")),
+        "count_emit": kernels["count_emit"],
+        "union_prep": kernels["v2_union_prep"],
+        "union_plan": kernels["v2_union_plan"],
+        "union_attn": kernels["v2_union_attn"],
+    }
+
+
+def build_v27_pack_r_off(T: int, W: int, device) -> torch.Tensor:
+    """Compute `[T // 128, 1]` int32 source row offsets in padded `K_ATTN_V2` output `(NTP + 2, 10, 12, 256)`
+    so `qsa_pf_pack_olm_rows_s2` packs real rows zero-copy without XLA `v2_real_rows`."""
+    Tw, _NTw, NTw_p, _NTP = V2.v2_geometry(T, W)
+    assert Tw % 128 == 0, (T, W, Tw)
+    ntb_w = Tw // 128
+    offs = [w * (NTw_p * V2.TR) + b * 128 for w in range(W) for b in range(ntb_w)]
+    return torch.tensor(offs, dtype=torch.int32, device=device).reshape(-1, 1).contiguous()
 
 
 # --------------------------------------------------------------------------------------------- Aux / Glue Helpers
@@ -152,12 +200,11 @@ def prefill_v27_ok(T: int, window: int, NL: int) -> bool:
 
 # --------------------------------------------------------------------------------------------- Front V2.7
 def prefill_front_v27_proj(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, *, window: int,
-                           fused_idx_gemm: bool = False):
+                           fused_idx_gemm: bool = True):
     """Front V2.7 projections + cache writes:
-    - `fused_idx_gemm=False` (default): delegates directly to `V2.prefill_front_v2_proj` (0-ULP bit-exact `q_idx`
-      vs `F_j318`).
-    - `fused_idx_gemm=True`: ONE fused `Q.qsa_and_indexer_project` GEMM over all `T` rows (eliminates 4x separate
-      `indexer_project` GEMMs/norms/RoPEs/cats!)."""
+    - `fused_idx_gemm=True` (default): ONE fused `Q.qsa_and_indexer_project` GEMM over all `T` rows using packed
+      `w["qkv_idx_proj"]` (`2.23 -> 0.83 ms/L` = `-16.8 ms/12L` proven on silicon, zero extra HBM!).
+    - `fused_idx_gemm=False`: delegates directly to `V2.prefill_front_v2_proj` (0-ULP bit-exact `q_idx` vs `F_j318`)."""
     if not fused_idx_gemm:
         return V2.prefill_front_v2_proj(
             x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, window=window, kv_once=True,
@@ -182,8 +229,12 @@ def prefill_front_v27_proj(x, w, cache, rope_tab, positions, seq_end, block_tabl
 
 
 def prefill_front_v27_select(q_idx, cache, positions, seq_end, block_table, kv_shard, tp_rank, *, ag, ag_tp,
-                             window: int, kernels: dict | None = None):
-    """Front V2.7 selection: `K_SA_V27` -> `ag_kv(cand)` -> `K_B2_EMIT_V2` -> `ag_tp(sel_gid [1, T, 512])`."""
+                             window: int, kernels: dict | None = None, sa_impl: str = "hybrid"):
+    """Front V2.7 Hybrid selection:
+    - `sa_impl="hybrid"` (default): `K_SA_V2` for `NL <= 2048` (`C = 16k`, `1.30 < 1.44 ms/L`) and `K_SA_V27`
+      (dynamic power-of-2 `n_topk`, `2.91 < 3.24 ms/L` at `262k:82k`) for `NL > 2048` (`C >= 65k`).
+    - `sa_impl="v27"` / `"v26"`: force specific `K_SA` kernel (for targeted ablations/tests).
+    -> `ag_kv(cand)` -> `K_B2_EMIT_V2` -> `ag_tp(sel_gid [1, T, 512])`."""
     T = positions.shape[0]
     W = T // window
     assert T == W * window, (T, window)
@@ -201,7 +252,9 @@ def prefill_front_v27_select(q_idx, cache, positions, seq_end, block_table, kv_s
     rowoff = (kv_head * Th).to(torch.int32).contiguous()
     win_off = ((kv_head * Th) // window).to(torch.int32).contiguous()
 
-    cand = v27_kernel("scores_topk", kernels)(
+    use_v27_sa = (sa_impl == "v27") or (sa_impl == "hybrid" and NL > 2048)
+    sa_name = "scores_topk" if use_v27_sa else "v2_scores_topk"
+    cand = v27_kernel(sa_name, kernels)(
         q_idx.reshape(T, 4 * 128).contiguous(),
         cache["comp"].contiguous(),
         lbt_col,
@@ -210,7 +263,7 @@ def prefill_front_v27_select(q_idx, cache, positions, seq_end, block_table, kv_s
         win_off,
         n_chunks,
     )
-    cand_all = ag(cand)
+    cand_all = ag(cand).reshape(2 * T, TOPK).contiguous()
     q_off = (kv_shard.reshape(1, 1).to(torch.int32) * (T // 4)).contiguous()
     sel_q = v27_kernel("count_emit", kernels)(cand_all, q_off)
     sel_gid = ag_tp(sel_q).reshape(1, T, TOPK)
@@ -218,55 +271,64 @@ def prefill_front_v27_select(q_idx, cache, positions, seq_end, block_table, kv_s
 
 
 def prefill_front_v27(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, *, ag, ag_tp, tp_rank,
-                      window: int, kernels: dict | None = None, fused_idx_gemm: bool = False):
-    """Full V2.7 QSA Prefill Front -> `(q, gate, sel_gid [1, T, 512] int32, valid)`."""
+                      window: int, kernels: dict | None = None, fused_idx_gemm: bool = True,
+                      sa_impl: str = "hybrid"):
+    """Full V2.7 Hybrid QSA Prefill Front -> `(q, gate, sel_gid [1, T, 512] int32, valid)`."""
     q, gate, q_idx = prefill_front_v27_proj(
         x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard,
         window=window, fused_idx_gemm=fused_idx_gemm,
     )
     sel_gid, valid = prefill_front_v27_select(
         q_idx, cache, positions, seq_end, block_table, kv_shard, tp_rank,
-        ag=ag, ag_tp=ag_tp, window=window, kernels=kernels,
+        ag=ag, ag_tp=ag_tp, window=window, kernels=kernels, sa_impl=sa_impl,
     )
     return q, gate, sel_gid, valid
 
 
 # --------------------------------------------------------------------------------------------- Fused Prefill Merge+Gate
-def prefill_merge_gate_v27(o, m, l, gate, kv_shard, *, ag, rs, a2a=None, merge_impl: str = "a2a",
-                           v_scale: float = 1.0, kernels: dict | None = None) -> torch.Tensor:
+def prefill_merge_gate_v27(o, m, l, gate, kv_shard, *, ag, rs, a2a=None, merge_impl: str | None = None,
+                           v_scale: float = 1.0, kernels: dict | None = None,
+                           r_off: torch.Tensor | None = None) -> torch.Tensor:
     """Fused LNC2 prefill LSE merge + `v_scale` + `sigmoid(gate)` -> `y [T, hl * 256]` bf16 (ready for `o_proj`):
-    - `"a2a"`: `qsa_pf_pack_olm_s2` -> ONE `a2a_kv(olm)` (half wire volume!) -> `qsa_pf_merge_gate_a2a[_scaled]_s2`.
-    - `"ag1"`: `qsa_pf_pack_olm_s2` -> ONE `ag_kv(olm)` -> `qsa_pf_merge_gate_ag1[_scaled]_s2`.
+    - When `r_off` (`[T // 128, 1]` int32) is supplied, uses zero-copy `qsa_pf_pack_olm_rows_s2` directly on raw
+      `K_ATTN_V2` padded outputs `[N_rows, 12, 256]` (ZERO 25 MB XLA `v2_real_rows` copy, ZERO `fusion_barrier`!).
+    - `"a2a"` (default): `pack_olm*` -> ONE `a2a_kv(olm)` (half wire volume!) -> `qsa_pf_merge_gate_a2a[_scaled]_s2`.
+    - `"ag1"`: `pack_olm*` -> ONE `ag_kv(olm)` -> `qsa_pf_merge_gate_ag1[_scaled]_s2`.
     - `"xla"`: control path (`S._merge` + `v_scale` + `sigmoid(gate)` in XLA)."""
+    mimpl = v27_merge_impl() if merge_impl is None else merge_impl
     T = gate.shape[0]
     hl = gate.shape[1]
-    if merge_impl == "xla":
+    if mimpl == "xla":
+        assert r_off is None, "merge_impl='xla' expects already-unpadded (o, m, l)"
         out = S._merge(m, l, o, ag, rs)
         if v_scale != 1.0:
             out = out * v_scale
         attn = out.to(gate.dtype)
         return (attn * torch.sigmoid(gate.float()).to(gate.dtype)).reshape(T, hl * HD)
 
-    olm_local = v27_kernel("pack_olm", kernels)(o, m, l)  # [2, T, hl, 264] fp32
+    if r_off is not None:
+        olm_local = v27_kernel("pack_olm_rows", kernels)(o, m, l, r_off)  # [2, T, hl, 264] fp32
+    else:
+        olm_local = v27_kernel("pack_olm", kernels)(o, m, l)  # [2, T, hl, 264] fp32
     scaled = abs(float(v_scale) - 1.0) > 1e-12
     vs_t = torch.tensor([[float(v_scale)]], dtype=torch.float32, device=o.device) if scaled else None
     g_c = gate.contiguous()
 
-    if merge_impl == "a2a":
+    if mimpl == "a2a":
         assert a2a is not None, "merge_impl='a2a' requires `a2a` kv collective"
         olm_ex = a2a(olm_local)  # [2, T, hl, 264]
         if scaled:
             return v27_kernel("merge_gate_a2a_scaled", kernels)(olm_ex, g_c, vs_t)
         return v27_kernel("merge_gate_a2a", kernels)(olm_ex, g_c)
 
-    if merge_impl == "ag1":
+    if mimpl == "ag1":
         olm_all = ag(olm_local)  # [4, T, hl, 264]
         sh_t = kv_shard.reshape(1, 1).to(torch.int32).contiguous()
         if scaled:
             return v27_kernel("merge_gate_ag1_scaled", kernels)(olm_all, g_c, sh_t, vs_t)
         return v27_kernel("merge_gate_ag1", kernels)(olm_all, g_c, sh_t)
 
-    raise ValueError(f"unsupported merge_impl={merge_impl!r} (expected 'a2a', 'ag1', or 'xla')")
+    raise ValueError(f"unsupported merge_impl={mimpl!r} (expected 'a2a', 'ag1', or 'xla')")
 
 
 def _oproj_apply(y, o_w, o_w_t=None):
@@ -278,13 +340,13 @@ def _oproj_apply(y, o_w, o_w_t=None):
 
 # --------------------------------------------------------------------------------------------- Back V2.7
 def prefill_back_v27_masked16k(q, gate, sel_gid, cache, positions, block_table, kv_shard, o_w, *,
-                               ag, rs, a2a=None, window: int, seq_end=None, merge_impl: str = "a2a",
+                               ag, rs, a2a=None, window: int, seq_end=None, merge_impl: str | None = None,
                                kernels: dict | None = None, o_w_t=None):
     """Fast chunked V2.7 back for `C = 16384` (`NL = 2048`):
-    1. `qsa_pf_sel_to_gb_s2`: compact `sel_gid [T, 512]` -> `gb [T, 2048]` bf16 (~0.20 ms vs 4.8 ms XLA!).
+    1. `qsa_pf_sel_to_gb_s2` (rev 2, 32-row batched): compact `sel_gid [T, 512]` -> `gb [T, 2048]` bf16 (~0.3 ms!).
     2. ONE `S._gather_q(q, ag)` + pre-scale `k_scale / 16`.
-    3. `qsa_pf_masked_chunk_s2`: ONE LNC2 launch across all `W` windows (reuses K/V across 4 Q-tiles/win!).
-    4. `prefill_merge_gate_v27` (ONE `a2a_kv`/`ag_kv` + fused merge+gate) -> ONE `o_proj`!"""
+    3. `qsa_pf_masked_chunk_s2`: ONE LNC2 launch across all `W` windows (`3.59 ms/L` proven in `j522`!).
+    4. `prefill_merge_gate_v27` (ONE `a2a_kv`/`ag_kv` + fused merge+gate, `0.63 ms/L`) -> ONE `o_proj`!"""
     T = q.shape[0]
     W = T // window
     lbt = block_table.reshape(W, -1).to(torch.int32).contiguous()
@@ -315,11 +377,50 @@ def prefill_back_v27_masked16k(q, gate, sel_gid, cache, positions, block_table, 
     return _oproj_apply(y, o_w, o_w_t=o_w_t)
 
 
+def prefill_back_v27_union_v2(q, gate, sel_gid, cache, positions, block_table, kv_shard, o_w, *,
+                              ag, rs, a2a=None, window: int, seq_end=None, merge_impl: str | None = None,
+                              kernels: dict | None = None, o_w_t=None):
+    """Production Hybrid V2.7 union back for `C >= 32768` (`65k / 131k / 262k`):
+    1. V2.6's silicon-fast `TR = 10` `K_PREP_V2 + K_PLAN_V2 + K_ATTN_V2` (`union_kernel_outputs_v2`).
+    2. Zero-copy `qsa_pf_pack_olm_rows_s2` (directly skipping 10-row pad tiles & sink rows when `Tw % 128 == 0`!)
+       -> ONE `a2a_kv` -> fused `qsa_pf_merge_gate_a2a[_scaled]_s2` (`1.83 -> 0.62 ms/L`, `-14.5 ms/12L`!).
+    3. ONE `o_proj`!"""
+    T = q.shape[0]
+    W = T // window
+    Tw = window
+    ks = Q.KV_K_SCALE if cache["k"].dtype == Q.FP8 else 1.0
+    vs = Q.KV_V_SCALE if cache["v"].dtype == Q.FP8 else 1.0
+    q12 = S._gather_q(q, ag)
+    o, m, l = V2.union_kernel_outputs_v2(
+        q12, cache["k"], cache["v"], block_table, positions, seq_end, sel_gid, kv_shard, W,
+        kernels=_v2_sub_kernels(kernels), k_scale=ks,
+    )
+    N_rows = o.shape[0] * V2.TR
+    o3 = o.reshape(N_rows, HQ, HD)
+    m2 = m.reshape(N_rows, HQ)
+    l2 = l.reshape(N_rows, HQ)
+    mimpl = v27_merge_impl() if merge_impl is None else merge_impl
+    if Tw % 128 == 0 and mimpl != "xla":
+        r_off = build_v27_pack_r_off(T, W, o.device)
+        y = prefill_merge_gate_v27(
+            o3, m2, l2, gate, kv_shard, ag=ag, rs=rs, a2a=a2a, merge_impl=mimpl,
+            v_scale=vs, kernels=kernels, r_off=r_off,
+        )
+    else:
+        o_r = V2.v2_real_rows(o3, T, W).contiguous()
+        m_r = V2.v2_real_rows(m2, T, W).contiguous()
+        l_r = V2.v2_real_rows(l2, T, W).contiguous()
+        y = prefill_merge_gate_v27(
+            o_r, m_r, l_r, gate, kv_shard, ag=ag, rs=rs, a2a=a2a, merge_impl=mimpl,
+            v_scale=vs, kernels=kernels,
+        )
+    return _oproj_apply(y, o_w, o_w_t=o_w_t)
+
+
 def prefill_back_v27_union(q, gate, sel_gid, cache, positions, block_table, kv_shard, o_w, *,
-                           ag, rs, a2a=None, window: int, seq_end=None, merge_impl: str = "a2a",
+                           ag, rs, a2a=None, window: int, seq_end=None, merge_impl: str | None = None,
                            kernels: dict | None = None, o_w_t=None):
-    """Single-pass `TR = 32` V2.7 union back for `C >= 32768` up to `262,144`:
-    `K_PREP_PLAN_V27` -> `K_ATTN_V27` -> `prefill_merge_gate_v27` -> ONE `o_proj`!"""
+    """Experimental single-pass `TR = 32` V2.7 union back (`K_PREP_PLAN_V27` + `K_ATTN_V27`, kept for unit tests)."""
     T = q.shape[0]
     W = T // window
     lbt_pad, NL = V2._pad_lbt_min(block_table)
@@ -350,12 +451,16 @@ def prefill_back_v27_union(q, gate, sel_gid, cache, positions, block_table, kv_s
 
 
 def prefill_back_v27(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *,
-                     ag, rs, a2a=None, window: int, seq_end=None, merge_impl: str = "a2a",
-                     kernels: dict | None = None, force_union: bool = False, o_w_t=None):
-    """Unified V2.7 QSA Prefill Back:
+                     ag, rs, a2a=None, window: int, seq_end=None, merge_impl: str | None = None,
+                     kernels: dict | None = None, force_union: bool = False, o_w_t=None,
+                     union_impl: str = "v2_tr10"):
+    """Production Hybrid V2.7 QSA Prefill Back:
     - Dense (`C <= 2048`): delegates per-window to `S.prefill_back`.
     - Small sparse (`2048 < C < 32768`, i.e. `C = 16384`): chunked NKI `prefill_back_v27_masked16k`!
-    - Large sparse (`C >= 32768`, up to `262,144`): single-pass `TR = 32` `prefill_back_v27_union`!"""
+    - Large sparse (`C >= 32768`, up to `262,144`):
+      * `union_impl="v2_tr10"` (default production hybrid): V2.6 `TR=10` union + zero-copy `pack_olm_rows` +
+        `a2a_kv` fused merge+gate (`-14.5 ms/12L` proven!).
+      * `union_impl="tr32"`: experimental `K_PREP_PLAN_V27` + `K_ATTN_V27`."""
     T = q.shape[0]
     W = T // window
     assert T == W * window, (T, window)
@@ -378,7 +483,13 @@ def prefill_back_v27(q, gate, groups, valid, cache, positions, block_table, kv_s
             ag=ag, rs=rs, a2a=a2a, window=window, seq_end=seq_end, merge_impl=merge_impl,
             kernels=kernels, o_w_t=o_w_t,
         )
-    return prefill_back_v27_union(
+    if union_impl == "tr32":
+        return prefill_back_v27_union(
+            q, gate, groups, cache, positions, block_table, kv_shard, o_w,
+            ag=ag, rs=rs, a2a=a2a, window=window, seq_end=seq_end, merge_impl=merge_impl,
+            kernels=kernels, o_w_t=o_w_t,
+        )
+    return prefill_back_v27_union_v2(
         q, gate, groups, cache, positions, block_table, kv_shard, o_w,
         ag=ag, rs=rs, a2a=a2a, window=window, seq_end=seq_end, merge_impl=merge_impl,
         kernels=kernels, o_w_t=o_w_t,
@@ -536,12 +647,12 @@ def verify_prep_plan_v27(G_trip, V_trip, n_trips_raw, n_trips_pair, sel_gid, lbt
 # --------------------------------------------------------------------------------------------- Self-Test
 def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 512, shard: int = 1,
                           compile_fn=None, kernels: dict | None = None, log=print, strict: bool = True,
-                          kv_dtype=torch.bfloat16, comp_dtype=torch.bfloat16) -> dict:
-    """Comprehensive verification of ALL V2.7 NKI kernels (device, nki.simulate, or CPU verifier):
-    1. `K_SA_V27`: exact parity vs `scores_topk_v2_ref` (short rows, deep rows, ties, dynamic power-of-2 topk).
-    2. `C = 16384` (`NL = 2048`): `qsa_pf_sel_to_gb_s2` bitwise vs oracle + `qsa_pf_masked_chunk_s2` vs `sparse_partials_ref`.
-    3. `NL`: `K_PREP_PLAN_V27` + `K_ATTN_V27` (`TR = 32`) vs `sparse_partials_ref` + pad-row invariance!
-    4. `qsa_pf_pack_olm_s2` + `qsa_pf_merge_gate_{a2a,ag1}[_scaled]_s2` vs fp32 `merge_gate_v27_ref`!"""
+                          kv_dtype=torch.bfloat16, comp_dtype=torch.bfloat16, mode: str = "hybrid") -> dict:
+    """Comprehensive verification of QSA Prefill V2.7 NKI kernels (device, nki.simulate, or CPU verifier):
+    - `mode="hybrid"` (production default): verifies the exact served hybrid kernels (`K_SA_V2` at `NL<=2048` or
+      `K_SA_V27` at `NL>2048`, `K_B2_EMIT_V2`, `sel_to_gb + masked_chunk` at `NL=2048`, `V2.6 TR=10 union` +
+      zero-copy `pack_olm_rows` at `NL>2048`, and `pack_olm` + `merge_gate_{a2a,ag1}[_scaled]`).
+    - `mode="all"`: additionally verifies experimental `TR=32` `K_PREP_PLAN_V27` + `K_ATTN_V27`."""
     cf = compile_fn or (lambda f: f)
     W = T // window
     LB = NL // GPB
@@ -565,20 +676,20 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
     gate = torch.randn(T, HQ // 2, HD, generator=g).to(torch.bfloat16)
     sh_t = torch.tensor([[shard]], dtype=torch.int32)
 
-    report = dict(NL=NL, T=T, W=W, shard=shard, kv_dtype=str(kv_dtype), comp_dtype=str(comp_dtype))
+    report = dict(NL=NL, T=T, W=W, shard=shard, mode=mode, kv_dtype=str(kv_dtype), comp_dtype=str(comp_dtype))
 
-    # ---- 1. K_SA_V27
+    # ---- 1. K_SA (V2.7 for NL > 2048 or mode == "all", V2.6 for NL <= 2048 hybrid)
     lbt_col = V2.build_lbt_col(lbt)
     aux, nch = V2.build_front_v2_aux(positions, seq_end, sh_t, NL, W)
     ro = torch.tensor([[0]], dtype=torch.int32)
     wo = torch.tensor([[0]], dtype=torch.int32)
+    sa_name = "scores_topk" if (NL > 2048 or mode == "all") else "v2_scores_topk"
     t_m = time.time()
-    log(f"v27_self_test NL={NL} [1/4 K_SA_V27] compile...")
-    run_sa = cf(lambda qi, cp, lc, ax, r_, w_, nc: v27_kernel("scores_topk", kernels)(qi, cp, lc, ax, r_, w_, nc))
-    log(f"v27_self_test NL={NL} [1/4 K_SA_V27] run (wrap {time.time() - t_m:.1f}s)...")
+    log(f"v27_self_test NL={NL} [1/4 {sa_name}] compile+run...")
+    run_sa = cf(lambda qi, cp, lc, ax, r_, w_, nc: v27_kernel(sa_name, kernels)(qi, cp, lc, ax, r_, w_, nc))
     cand_g = run_sa(q_idx.reshape(T, 512).to(device), comp.to(device), lbt_col.to(device),
-                    aux.to(device), ro.to(device), wo.to(device), nch.to(device)).cpu()
-    log(f"v27_self_test NL={NL} [1/4 K_SA_V27] done ({time.time() - t_m:.1f}s)")
+                    aux.to(device), ro.to(device), wo.to(device), nch.to(device)).cpu().reshape(T, TOPK)
+    log(f"v27_self_test NL={NL} [1/4 {sa_name}] done ({time.time() - t_m:.1f}s)")
     cand_r = V2.scores_topk_v2_ref(q_idx, comp, lbt, positions, seq_end, shard, shard, window)
     sa_bad = sum(
         1 for r in range(cand_g.shape[0] // 2)
@@ -586,7 +697,7 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
     )
     report["sa_bad"] = sa_bad
     if strict and sa_bad != 0:
-        raise RuntimeError(f"K_SA_V27 self-test failed: sa_bad={sa_bad}")
+        raise RuntimeError(f"{sa_name} self-test failed: sa_bad={sa_bad}")
 
     # Build realistic clustered sel_gid [T, 512] across both shards
     sel_gid = torch.full((T, TOPK), INVALID_GID, dtype=torch.int32)
@@ -605,6 +716,9 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
             l1 = m1[i].nonzero(as_tuple=False).flatten()[:256]
             gids = torch.cat([g0[l0], g1[l1]], dim=0).to(torch.int32)
             sel_gid[w * window + i, :gids.numel()] = gids
+
+    ou = mu = lu = None
+    o_raw_v2 = m_raw_v2 = l_raw_v2 = None
 
     # ---- 2. C=16k sel_to_gb + masked_chunk (when NL == 2048 and window >= 128)
     if NL == 2048 and window >= 128:
@@ -651,50 +765,81 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
             raise RuntimeError(
                 f"qsa_pf_masked_chunk_s2 failed: m_err={m_err_mc}, o_err={o_err_mc}, pad_ok={pad_ok_mc}"
             )
+        ou, mu, lu = om, mm, lm
 
-    # ---- 3. TR=32 K_PREP_PLAN_V27 + K_ATTN_V27
-    nh_t = build_v27_n_halves(positions, seq_end, NL, W)
-    t_m = time.time()
-    log(f"v27_self_test NL={NL} [3a/4 prep_plan] compile+run (nh={int(nh_t.item())})...")
-    run_pp = cf(lambda sg_, lb_, p_, se_, s_, nh_: v27_kernel("prep_plan", kernels)(sg_, lb_, p_, se_, s_, nh_))
-    G_tr, V_tr, ntr, ntp = (t.cpu() for t in run_pp(
-        sel_gid.to(device), lbt.to(device), positions.view(T, 1).to(device),
-        seq_end.view(W, 1).to(device), sh_t.to(device), nh_t.to(device),
-    ))
-    log(f"v27_self_test NL={NL} [3a/4 prep_plan] done ({time.time() - t_m:.1f}s)")
-    pp_chk = verify_prep_plan_v27(G_tr, V_tr, ntr, ntp, sel_gid, lbt, positions, seq_end, shard)
-    report["prep_plan"] = pp_chk
+    # ---- 3a. Production Hybrid V2.6 TR=10 union + zero-copy pack_olm_rows (NL > 2048)
+    if NL > 2048:
+        t_m = time.time()
+        log(f"v27_self_test NL={NL} [3/4 v2_tr10_union] compile+run...")
+        v2_sub = _v2_sub_kernels(kernels)
+        run_u2 = cf(lambda q_, kp_, vp_, lb_, p_, se_, sg_, s_: V2.union_kernel_outputs_v2(
+            q_, kp_, vp_, lb_, p_, se_, sg_, s_, W, kernels=v2_sub, k_scale=1.0))
+        o_raw_v2, m_raw_v2, l_raw_v2 = (t.cpu() for t in run_u2(
+            q12.to(device), k_pool.to(device), v_pool.to(device), lbt.to(device),
+            positions.to(device), seq_end.to(device), sel_gid.to(device), sh_t.to(device),
+        ))
+        log(f"v27_self_test NL={NL} [3/4 v2_tr10_union] done ({time.time() - t_m:.1f}s)")
+        n_v2 = o_raw_v2.shape[0] * V2.TR
+        ou = V2.v2_real_rows(o_raw_v2.reshape(n_v2, HQ, HD), T, W).contiguous()
+        mu = V2.v2_real_rows(m_raw_v2.reshape(n_v2, HQ), T, W).contiguous()
+        lu = V2.v2_real_rows(l_raw_v2.reshape(n_v2, HQ), T, W).contiguous()
+        or_, mr_, lr_ = union_attn_v27_ref(q12, k_pool, v_pool, lbt, positions, seq_end, sel_gid, shard, W)
+        ok_rows = (lr_ > 0)
+        m_err = float((mu[ok_rows] - mr_[ok_rows]).abs().max().item()) if ok_rows.any() else 0.0
+        l_rel = float(((lu[ok_rows] - lr_[ok_rows]).abs() / lr_[ok_rows].clamp_min(1e-30)).max().item()) if ok_rows.any() else 0.0
+        o_got = ou / lu.clamp_min(1e-30)[..., None]
+        o_ref = or_ / lr_.clamp_min(1e-30)[..., None]
+        o_err = float(((o_got - o_ref)[ok_rows].norm(dim=-1)
+                       / o_ref[ok_rows].norm(dim=-1).clamp_min(1e-6)).max().item()) if ok_rows.any() else 0.0
+        report.update(v2_union_m_err=m_err, v2_union_l_rel=l_rel, v2_union_o_err=o_err)
+        if strict and not (m_err < 5e-3 and l_rel < 1e-2 and o_err < 1.5e-2):
+            raise RuntimeError(f"V2 TR=10 union self-test failed: m={m_err} l={l_rel} o={o_err}")
 
-    q12_s = (q12 * (1.0 / math.sqrt(HD))).to(torch.bfloat16)
-    t_m = time.time()
-    log(f"v27_self_test NL={NL} [3b/4 union_attn] compile+run...")
-    run_ua = cf(lambda q_, kp_, vp_, g_, v_, nr_, np_: v27_kernel("union_attn", kernels)(
-        q_, kp_, vp_, g_, v_, nr_, np_))
-    ou, mu, lu = (t.cpu() for t in run_ua(
-        q12_s.to(device), k_pool.to(device), v_pool.to(device),
-        G_tr.to(device), V_tr.to(device), ntr.to(device), ntp.to(device),
-    ))
-    log(f"v27_self_test NL={NL} [3b/4 union_attn] done ({time.time() - t_m:.1f}s)")
-    or_, mr_, lr_ = union_attn_v27_ref(q12, k_pool, v_pool, lbt, positions, seq_end, sel_gid, shard, W)
-    ok_rows = (lr_ > 0)
-    m_err = float((mu[ok_rows] - mr_[ok_rows]).abs().max().item()) if ok_rows.any() else 0.0
-    l_rel = float(((lu[ok_rows] - lr_[ok_rows]).abs() / lr_[ok_rows].clamp_min(1e-30)).max().item()) if ok_rows.any() else 0.0
-    o_got = ou / lu.clamp_min(1e-30)[..., None]
-    o_ref = or_ / lr_.clamp_min(1e-30)[..., None]
-    o_err = float(((o_got - o_ref)[ok_rows].norm(dim=-1)
-                   / o_ref[ok_rows].norm(dim=-1).clamp_min(1e-6)).max().item()) if ok_rows.any() else 0.0
-    # Check pad rows have (0, NEG, 0)
-    se_row = seq_end.view(W, 1).expand(W, window).reshape(T)
-    pad_m = positions >= se_row
-    pad_ok = True
-    if pad_m.any():
-        pad_ok = bool((mu[pad_m] <= -1e28).all() and (lu[pad_m] == 0).all() and (ou[pad_m] == 0).all())
-    report.update(union_m_err=m_err, union_l_rel=l_rel, union_o_err=o_err, pad_ok=pad_ok)
-    if strict and not (m_err < 5e-3 and l_rel < 1e-2 and o_err < 1.5e-2 and pad_ok):
-        raise RuntimeError(f"K_ATTN_V27 self-test failed: m={m_err} l={l_rel} o={o_err} pad_ok={pad_ok}")
+    # ---- 3b. Experimental TR=32 K_PREP_PLAN_V27 + K_ATTN_V27 (only when mode == "all")
+    if mode == "all":
+        nh_t = build_v27_n_halves(positions, seq_end, NL, W)
+        t_m = time.time()
+        log(f"v27_self_test NL={NL} [3b/4 prep_plan] compile+run (nh={int(nh_t.item())})...")
+        run_pp = cf(lambda sg_, lb_, p_, se_, s_, nh_: v27_kernel("prep_plan", kernels)(sg_, lb_, p_, se_, s_, nh_))
+        G_tr, V_tr, ntr, ntp = (t.cpu() for t in run_pp(
+            sel_gid.to(device), lbt.to(device), positions.view(T, 1).to(device),
+            seq_end.view(W, 1).to(device), sh_t.to(device), nh_t.to(device),
+        ))
+        log(f"v27_self_test NL={NL} [3b/4 prep_plan] done ({time.time() - t_m:.1f}s)")
+        pp_chk = verify_prep_plan_v27(G_tr, V_tr, ntr, ntp, sel_gid, lbt, positions, seq_end, shard)
+        report["prep_plan"] = pp_chk
 
-    # ---- 4. Fused Merge+Gate (`pack_olm` + `a2a` & `ag1`, unscaled & scaled)
-    if T % 256 == 0:
+        q12_s = (q12 * (1.0 / math.sqrt(HD))).to(torch.bfloat16)
+        t_m = time.time()
+        log(f"v27_self_test NL={NL} [3c/4 union_attn_tr32] compile+run...")
+        run_ua = cf(lambda q_, kp_, vp_, g_, v_, nr_, np_: v27_kernel("union_attn", kernels)(
+            q_, kp_, vp_, g_, v_, nr_, np_))
+        ou32, mu32, lu32 = (t.cpu() for t in run_ua(
+            q12_s.to(device), k_pool.to(device), v_pool.to(device),
+            G_tr.to(device), V_tr.to(device), ntr.to(device), ntp.to(device),
+        ))
+        log(f"v27_self_test NL={NL} [3c/4 union_attn_tr32] done ({time.time() - t_m:.1f}s)")
+        or_, mr_, lr_ = union_attn_v27_ref(q12, k_pool, v_pool, lbt, positions, seq_end, sel_gid, shard, W)
+        ok_rows = (lr_ > 0)
+        m_err = float((mu32[ok_rows] - mr_[ok_rows]).abs().max().item()) if ok_rows.any() else 0.0
+        l_rel = float(((lu32[ok_rows] - lr_[ok_rows]).abs() / lr_[ok_rows].clamp_min(1e-30)).max().item()) if ok_rows.any() else 0.0
+        o_got = ou32 / lu32.clamp_min(1e-30)[..., None]
+        o_ref = or_ / lr_.clamp_min(1e-30)[..., None]
+        o_err = float(((o_got - o_ref)[ok_rows].norm(dim=-1)
+                       / o_ref[ok_rows].norm(dim=-1).clamp_min(1e-6)).max().item()) if ok_rows.any() else 0.0
+        se_row = seq_end.view(W, 1).expand(W, window).reshape(T)
+        pad_m = positions >= se_row
+        pad_ok = True
+        if pad_m.any():
+            pad_ok = bool((mu32[pad_m] <= -1e28).all() and (lu32[pad_m] == 0).all() and (ou32[pad_m] == 0).all())
+        report.update(union_m_err=m_err, union_l_rel=l_rel, union_o_err=o_err, pad_ok=pad_ok)
+        if strict and not (m_err < 5e-3 and l_rel < 1e-2 and o_err < 1.5e-2 and pad_ok):
+            raise RuntimeError(f"K_ATTN_V27 self-test failed: m={m_err} l={l_rel} o={o_err} pad_ok={pad_ok}")
+        if ou is None:
+            ou, mu, lu = ou32, mu32, lu32
+
+    # ---- 4. Fused Merge+Gate (`pack_olm` + zero-copy `pack_olm_rows` + `a2a` & `ag1`, unscaled & scaled)
+    if T % 256 == 0 and ou is not None:
         t_m = time.time()
         log(f"v27_self_test NL={NL} [4/4 pack_olm+merge_gate] compile+run...")
         o1 = torch.randn_like(ou) * 0.3
@@ -703,6 +848,20 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
         run_pk = cf(lambda o_, m_, l_: v27_kernel("pack_olm", kernels)(o_, m_, l_))
         olm0 = run_pk(ou.to(device), mu.to(device), lu.to(device)).cpu()
         olm1 = run_pk(o1.to(device), m1.to(device), l1.to(device)).cpu()
+        if o_raw_v2 is not None and window % 128 == 0:
+            n_v2 = o_raw_v2.shape[0] * V2.TR
+            r_off = build_v27_pack_r_off(T, W, "cpu")
+            run_pkr = cf(lambda o_, m_, l_, ro_: v27_kernel("pack_olm_rows", kernels)(o_, m_, l_, ro_))
+            olm0_rows = run_pkr(
+                o_raw_v2.reshape(n_v2, HQ, HD).to(device),
+                m_raw_v2.reshape(n_v2, HQ).to(device),
+                l_raw_v2.reshape(n_v2, HQ).to(device),
+                r_off.to(device),
+            ).cpu()
+            pack_rows_exact = bool(torch.equal(olm0_rows, olm0))
+            report["pack_rows_exact"] = pack_rows_exact
+            if strict and not pack_rows_exact:
+                raise RuntimeError("qsa_pf_pack_olm_rows_s2 mismatch vs qsa_pf_pack_olm_s2!")
         # Simulate a2a_kv & ag1_kv for rank `shard`
         olm_a2a = torch.stack([olm0[shard], olm1[shard]], dim=0).contiguous()  # [2, T, 6, 264]
         olm_ag1 = torch.cat([olm0, olm1], dim=0).contiguous()                  # [4, T, 6, 264]

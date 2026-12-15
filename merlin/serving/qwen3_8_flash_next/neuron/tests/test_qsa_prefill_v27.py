@@ -556,19 +556,38 @@ def test_qsa_pf_pack_olm_and_merge_gate_a2a_ag1():
         rel_s = (y_a2a_s.float() - y_ref_s.float()).norm() / y_ref_s.float().norm().clamp_min(1e-6)
         assert rel.item() < 5e-3 and rel_s.item() < 5e-3, f"shard={shard}: rel={rel.item()} rel_s={rel_s.item()}"
 
+    # Zero-copy `qsa_pf_pack_olm_rows_s2` on padded `K_ATTN_V2` layout (W=2, Tw=128 -> NTw_p=13 -> stride 130 + 20 sink!)
+    W_p, Tw_p = 2, 128
+    _, _, NTw_p, NTP_p = V2.v2_geometry(T, W_p)
+    N_pad = (NTP_p + 2) * V2.TR
+    o_pad = torch.randn(N_pad, H, D, dtype=torch.float32) * 9.9  # sentinel junk in pad & sink rows!
+    m_pad = torch.randn(N_pad, H, dtype=torch.float32) * 9.9
+    l_pad = torch.randn(N_pad, H, dtype=torch.float32) * 9.9
+    for w_i in range(W_p):
+        src0 = w_i * (NTw_p * V2.TR)
+        dst0 = w_i * Tw_p
+        o_pad[src0:src0 + Tw_p] = o0[dst0:dst0 + Tw_p]
+        m_pad[src0:src0 + Tw_p] = m0[dst0:dst0 + Tw_p]
+        l_pad[src0:src0 + Tw_p] = l0[dst0:dst0 + Tw_p]
+    r_off = V27.build_v27_pack_r_off(T, W_p, "cpu")
+    olm0_rows = kernels["pack_olm_rows"](o_pad, m_pad, l_pad, r_off)
+    assert torch.equal(olm0_rows, olm0), "qsa_pf_pack_olm_rows_s2 must be bit-identical to qsa_pf_pack_olm_s2!"
+
 
 # ----------------------------------------------------------------------------- 8. E2E 4-rank TP4 V2.7 vs unsharded qsa_prefill
 @pytest.mark.parametrize(
-    "case_name,C,T,window,starts,n_valids,merge_impl,fused_idx_gemm",
+    "case_name,C,T,window,starts,n_valids,merge_impl,fused_idx_gemm,union_impl",
     [
-        ("c16k_masked_chunk_a2a", 16384, 256, 128, [0, 8000], [128, 96], "a2a", False),
-        ("c64k_tr32_union_a2a", 65536, 256, 64, [0, 4096, 32768, 65000], [64, 64, 40, 0], "a2a", False),
-        ("c64k_tr32_union_ag1_fused_proj", 65536, 256, 64, [100, 12000, 40000, 64000], [64, 64, 64, 32], "ag1", True),
+        ("c16k_masked_chunk_a2a", 16384, 256, 128, [0, 8000], [128, 96], "a2a", False, "v2_tr10"),
+        ("c64k_hybrid_v2_tr10_a2a_zero_copy", 65536, 256, 128, [0, 32768], [128, 96], "a2a", True, "v2_tr10"),
+        ("c64k_hybrid_v2_tr10_ag1_fused_proj", 65536, 256, 64, [100, 12000, 40000, 64000], [64, 64, 64, 32], "ag1", True, "v2_tr10"),
+        ("c64k_tr32_union_a2a", 65536, 256, 64, [0, 4096, 32768, 65000], [64, 64, 40, 0], "a2a", False, "tr32"),
     ],
 )
-def test_e2e_tp4_v27_vs_unsharded_qsa_prefill(case_name, C, T, window, starts, n_valids, merge_impl, fused_idx_gemm):
-    """End-to-end 4-rank TP4 (kv_shards = 2) `prefill_front_v27 + prefill_back_v27` (both `C=16k` masked_chunk AND
-    `C=65k` `TR=32` union, `a2a` & `ag1` fused merge+gate, packed `qkv_idx_proj`!) vs unsharded `qsa.qsa_prefill`."""
+def test_e2e_tp4_v27_vs_unsharded_qsa_prefill(case_name, C, T, window, starts, n_valids, merge_impl, fused_idx_gemm, union_impl):
+    """End-to-end 4-rank TP4 (kv_shards = 2) `prefill_front_v27 + prefill_back_v27` (Production Hybrid: `C=16k`
+    masked_chunk + `C=65k` `v2_tr10` zero-copy `pack_olm_rows` + `a2a`/`ag1` + packed `qkv_idx_proj`, plus `tr32`!)
+    vs unsharded `qsa.qsa_prefill`."""
     torch.manual_seed(2780 + C + sum(n_valids) + int(fused_idx_gemm))
     W = T // window
     TP, S_SH = 4, 2
@@ -668,7 +687,7 @@ def test_e2e_tp4_v27_vs_unsharded_qsa_prefill(case_name, C, T, window, starts, n
             q, gate, sel_gid, valid, sh_caches[r], positions, bt_sh,
             torch.tensor([s], dtype=torch.int64), rank_ws[r]["o_proj"],
             ag=ag_kv, rs=rs_kv, a2a=a2a_kv, window=window, seq_end=seq_end,
-            merge_impl=merge_impl, kernels=kernels,
+            merge_impl=merge_impl, kernels=kernels, union_impl=union_impl,
         )
         return y_part, sel_gid[0]
 
@@ -693,6 +712,54 @@ def test_e2e_tp4_v27_vs_unsharded_qsa_prefill(case_name, C, T, window, starts, n
                 assert got_set == ref_set, f"{case_name} w={w} i={i}: got {len(got_set)} vs ref {len(ref_set)}"
         diff = (y_got[rs] - y_ref[rs].float()).norm() / y_ref[rs].float().norm().clamp(min=1e-6)
         assert diff.item() < 2e-2, f"{case_name} w={w}: rel L2 error {diff.item():.4f} >= 0.02"
+
+
+# ----------------------------------------------------------------------------- 8b. Engine config & program wiring
+def test_engine_config_and_program_v27_wiring(monkeypatch):
+    """Verify `FLASHNEXT_QSA_PREFILL_V2=27` / `FLASHNEXT_QSA_PREFILL_V27=1` config parsing, `EngineConfig`
+    validation (keeping V2.6 `=1` intact!), and `program.build_stages` stage generation for V2.7 Hybrid."""
+    import types
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import config as eng_cfg
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as eng_prog
+
+    monkeypatch.delenv(eng_cfg.QSA_PREFILL_V2_ENV, raising=False)
+    monkeypatch.delenv(eng_cfg.QSA_PREFILL_V27_ENV, raising=False)
+    imp_def = eng_cfg.pd_prefill_impls()
+    assert imp_def["qsa_front"] == "chunk" and imp_def["qsa_prefill_attn"] == "union_pd"
+
+    monkeypatch.setenv(eng_cfg.QSA_PREFILL_V2_ENV, "1")
+    imp_v26 = eng_cfg.pd_prefill_impls()
+    assert imp_v26["qsa_front"] == "chunk_v2" and imp_v26["qsa_back"] == "chunk_v2"
+    assert imp_v26["qsa_prefill_attn"] == "union_v2"
+
+    monkeypatch.setenv(eng_cfg.QSA_PREFILL_V2_ENV, "27")
+    imp_v27 = eng_cfg.pd_prefill_impls()
+    assert imp_v27["qsa_front"] == "chunk_v27" and imp_v27["qsa_back"] == "chunk_v27"
+    assert imp_v27["qsa_prefill_attn"] == "union_v27"
+
+    monkeypatch.setenv(eng_cfg.QSA_PREFILL_V2_ENV, "0")
+    monkeypatch.setenv(eng_cfg.QSA_PREFILL_V27_ENV, "1")
+    assert eng_cfg.pd_prefill_impls()["qsa_front"] == "chunk_v27"
+
+    ecfg = eng_cfg.EngineConfig(
+        layers=(3,), world=16, tp=4, ep=16, dp_mode="split",
+        tp_collective="reduce_scatter_all_gather", kv_shards=2,
+        prefill_varlen="window", prefill_window=512, prefill_buckets=(2048,),
+        context_buckets=(2048, 16384, 65536, 131072, 262144),
+        impls=imp_v27, granularity="layer",
+    )
+    cfg = types.SimpleNamespace(hidden_size=2560, hc_count=4, rms_norm_eps=1e-6)
+    dummy_w = {"layers": {3: {"kind": "qsa"}}}
+    for gran in ("layer", "op"):
+        ecfg_g = eng_cfg.EngineConfig(**{**ecfg.to_dict(), "granularity": gran})
+        st = eng_prog.build_stages(ecfg_g, cfg, dummy_w, "prefill")
+        names = [s.name for s in st]
+        if gran == "op":
+            assert "L3.qsa_proj" in names and "L3.qsa_select" in names and "L3.qsa_back" in names
+        else:
+            assert "L3.qsa_front" in names and "L3.qsa_back" in names
+        back_st = next(s for s in st if s.name == "L3.qsa_back")
+        assert "seq_end" in back_st.reads
 
 
 # ----------------------------------------------------------------------------- 9. Static AST SDK 2.33 invariants
@@ -731,10 +798,10 @@ def test_sdk_233_v27_static_source_invariants():
                 if isinstance(node.args[2], ast.Name):
                     fori_body_names.add(node.args[2].id)
 
-    # ZERO SBUF or register allocations inside ANY nl.fori_loop body closure OR its called helpers across ALL 10 kernels!
+    # ZERO SBUF or register allocations inside ANY nl.fori_loop body closure OR its called helpers across ALL 11 kernels!
     assert len(fori_body_names) >= 16
     checked_closures = fori_body_names | {
-        "_run_topk_p2", "_fb_topk_p2", "load_row", "proc_row",
+        "_run_topk_p2", "_fb_topk_p2", "load_tile", "proc_tile",
         "build_half_bitmap", "lookup_and_emit_chunk", "stage_and_emit_synced",
         "prefetch_trip", "compute_trip", "qk_hq", "pv_hq", "qk_h", "pv_h",
     }
@@ -752,7 +819,7 @@ def test_sdk_233_v27_static_source_invariants():
                             f"L{call.lineno}: register_alloc inside nl.fori_loop body/helper `{node.name}`!"
                         )
 
-    # All 10 top-level entry points have distinct qualnames & distinct source-salted NEFF keys (B03!)
+    # All 11 top-level entry points have distinct qualnames & distinct source-salted NEFF keys (B03!)
     mod = load_v27_nki_module()
     entries = [
         mod.qsa_prefill_v27_scores_topk,
@@ -761,15 +828,16 @@ def test_sdk_233_v27_static_source_invariants():
         mod.qsa_prefill_v27_prep_plan,
         mod.qsa_prefill_v27_union_attn,
         mod.qsa_pf_pack_olm_s2,
+        mod.qsa_pf_pack_olm_rows_s2,
         mod.qsa_pf_merge_gate_a2a_s2,
         mod.qsa_pf_merge_gate_a2a_scaled_s2,
         mod.qsa_pf_merge_gate_ag1_s2,
         mod.qsa_pf_merge_gate_ag1_scaled_s2,
     ]
     qnames = [fn.__qualname__ for fn in entries]
-    assert len(set(qnames)) == 10, f"B03 duplicate qualnames: {qnames}"
+    assert len(set(qnames)) == 11, f"B03 duplicate qualnames: {qnames}"
     keys = [nki_cache_key.salted_key(fn.__qualname__, fn) for fn in entries]
-    assert len(set(keys)) == 10, f"B03 colliding cache keys: {keys}"
+    assert len(set(keys)) == 11, f"B03 colliding cache keys: {keys}"
 
 
 # ----------------------------------------------------------------------------- 10. Real nki.simulate over ALL 10 V2.7 kernels
@@ -811,23 +879,28 @@ def test_real_nki_simulate_v27_self_test():
 
     sim_kernels = {
         "scores_topk": _sim(K27.qsa_prefill_v27_scores_topk),
+        "v2_scores_topk": _sim(K2.qsa_prefill_v2_scores_topk),
         "count_emit": _sim(K2.qsa_prefill_v2_count_emit),
+        "v2_union_prep": _sim(K2.qsa_prefill_v2_union_prep),
+        "v2_union_plan": _sim(K2.qsa_prefill_v2_union_plan),
+        "v2_union_attn": _sim(K2.qsa_prefill_v2_union_attn),
         "sel_to_gb": _sim(K27.qsa_pf_sel_to_gb_s2),
         "masked_chunk": _sim(K27.qsa_pf_masked_chunk_s2),
         "prep_plan": _sim(K27.qsa_prefill_v27_prep_plan),
         "union_attn": _sim(K27.qsa_prefill_v27_union_attn),
         "pack_olm": _sim(K27.qsa_pf_pack_olm_s2),
+        "pack_olm_rows": _sim(K27.qsa_pf_pack_olm_rows_s2),
         "merge_gate_a2a": _sim(K27.qsa_pf_merge_gate_a2a_s2),
         "merge_gate_a2a_scaled": _sim(K27.qsa_pf_merge_gate_a2a_scaled_s2),
         "merge_gate_ag1": _sim(K27.qsa_pf_merge_gate_ag1_s2),
         "merge_gate_ag1_scaled": _sim(K27.qsa_pf_merge_gate_ag1_scaled_s2),
     }
-    # 1. C = 16k (NL=2048, T=256, window=128): exercises ALL 10 V2.7 kernels including sel_to_gb + masked_chunk!
-    V27.prefill_v27_self_test("cpu", NL=2048, T=256, window=128, shard=1, kernels=sim_kernels, strict=True)
-    # 2. C = 65k (NL=8192, T=256, window=64): BF16 shard 0 & FP8 shard 1!
-    V27.prefill_v27_self_test("cpu", NL=8192, T=256, window=64, shard=0, kernels=sim_kernels, strict=True)
-    V27.prefill_v27_self_test("cpu", NL=8192, T=256, window=64, shard=1, kernels=sim_kernels, strict=True,
-                              kv_dtype=torch.float8_e4m3fn, comp_dtype=torch.float8_e4m3fn)
+    # 1. C = 16k (NL=2048, T=256, window=128): exercises sel_to_gb rev 2 + masked_chunk + merge_gate!
+    V27.prefill_v27_self_test("cpu", NL=2048, T=256, window=128, shard=1, kernels=sim_kernels, strict=True, mode="hybrid")
+    # 2. C = 65k (NL=8192, T=256, window=128): hybrid V2.6 TR=10 + zero-copy pack_olm_rows + K_SA_V27 (BF16 & FP8)!
+    V27.prefill_v27_self_test("cpu", NL=8192, T=256, window=128, shard=0, kernels=sim_kernels, strict=True, mode="hybrid")
+    V27.prefill_v27_self_test("cpu", NL=8192, T=256, window=128, shard=1, kernels=sim_kernels, strict=True,
+                              kv_dtype=torch.float8_e4m3fn, comp_dtype=torch.float8_e4m3fn, mode="hybrid")
     # 3. Explicit K_PREP_PLAN_V27 overflow (u = 5120 > 4096) in real nki.simulate!
     T_ov, W_ov, NL_ov = 256, 4, 8192
     LB_ov = NL_ov // 8

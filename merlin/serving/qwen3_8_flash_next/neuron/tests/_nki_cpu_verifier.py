@@ -911,17 +911,22 @@ def load_v27_nki_module():
 
 
 def make_v27_cpu_kernels(nprog: int = 2, stats_log: list | None = None) -> dict:
-    """Build a `kernels=` dict compatible with `qsa_prefill_v27` executing all V2.7 NKI kernels via NkiCpuVerifier."""
+    """Build a `kernels=` dict compatible with `qsa_prefill_v27` executing all V2.7 + V2.6 hybrid NKI kernels via NkiCpuVerifier."""
     mod_v2 = load_v2_nki_module()
     mod = load_v27_nki_module()
     mapping = {
         "scores_topk": mod.qsa_prefill_v27_scores_topk,
+        "v2_scores_topk": mod_v2.qsa_prefill_v2_scores_topk,
         "count_emit": mod_v2.qsa_prefill_v2_count_emit,
+        "v2_union_prep": mod_v2.qsa_prefill_v2_union_prep,
+        "v2_union_plan": mod_v2.qsa_prefill_v2_union_plan,
+        "v2_union_attn": mod_v2.qsa_prefill_v2_union_attn,
         "sel_to_gb": mod.qsa_pf_sel_to_gb_s2,
         "masked_chunk": mod.qsa_pf_masked_chunk_s2,
         "prep_plan": mod.qsa_prefill_v27_prep_plan,
         "union_attn": mod.qsa_prefill_v27_union_attn,
         "pack_olm": mod.qsa_pf_pack_olm_s2,
+        "pack_olm_rows": mod.qsa_pf_pack_olm_rows_s2,
         "merge_gate_a2a": mod.qsa_pf_merge_gate_a2a_s2,
         "merge_gate_a2a_scaled": mod.qsa_pf_merge_gate_a2a_scaled_s2,
         "merge_gate_ag1": mod.qsa_pf_merge_gate_ag1_s2,

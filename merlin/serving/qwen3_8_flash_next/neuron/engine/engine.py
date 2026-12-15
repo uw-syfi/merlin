@@ -37,6 +37,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prefill_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_chunk_pd as qsa_ck
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v2
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v27 as qsa_v27
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
 from . import decode_lookahead
@@ -290,7 +291,7 @@ class Engine:
         comp_dt = torch.float8_e4m3fn if ecfg.comp_dtype == "fp8" else torch.bfloat16
         sparse = sorted(C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets if not qsa_sh.dense(C))
         if (ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") in qsa_sh.SELECT_LOCAL and sparse
-                and ecfg.impls.get("qsa_front") != "chunk_v2"):
+                and ecfg.impls.get("qsa_front") not in ("chunk_v2", "chunk_v27")):
             # sparse prefill fronts emit the group bias by an NKI kernel: startup self-test at every sparse bucket the
             # engine serves (raises on a mismatch with the torch formula)
             widths = sorted(set(sparse))
@@ -301,7 +302,7 @@ class Engine:
                                       comp_dtype=comp_dt)
             log(f"[rank {rank}] qsa prefill group-bias kernel self-test passed (groups {widths}, select "
                 f"{ecfg.impls['qsa_select']})")
-        if ecfg.kv_shards == 2 and sparse and (
+        if ecfg.kv_shards == 2 and sparse and ecfg.impls.get("qsa_prefill_attn") != "union_v27" and (
             ecfg.impls.get("qsa_prefill_attn") != "union_v2"
             or any(C < qsa_sh.UNION_PD_MIN_C for C in ecfg.context_buckets if not qsa_sh.dense(C))
         ):
@@ -341,6 +342,18 @@ class Engine:
                                         shard=self.kv_shard, compile_fn=rt.compile,
                                         log=lambda m: log(f"[rank {rank}] {m}"), strict=True,
                                         kv_dtype=kv_dt, comp_dtype=comp_dt)
+        if self.window and ecfg.kv_shards == 2 and ecfg.impls.get("qsa_front") == "chunk_v27" and sparse:
+            # Production Hybrid V2.7 QSA prefill: self-test 16k masked_chunk (if served) + widest hybrid union bucket
+            if any(C < qsa_sh.UNION_PD_MIN_C for C in ecfg.context_buckets if not qsa_sh.dense(C)):
+                qsa_v27.prefill_v27_self_test(self.dev, 2048, T=max(ecfg.prefill_buckets), window=self.window,
+                                              shard=self.kv_shard, compile_fn=rt.compile,
+                                              log=lambda m: log(f"[rank {rank}] {m}"), strict=True,
+                                              kv_dtype=kv_dt, comp_dtype=comp_dt, mode="hybrid")
+            if max(sparse) > 2048:
+                qsa_v27.prefill_v27_self_test(self.dev, max(sparse), T=max(ecfg.prefill_buckets), window=self.window,
+                                              shard=self.kv_shard, compile_fn=rt.compile,
+                                              log=lambda m: log(f"[rank {rank}] {m}"), strict=True,
+                                              kv_dtype=kv_dt, comp_dtype=comp_dt, mode="hybrid")
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
             qsa_ops.radix_self_test(self.dev, max(ecfg.context_buckets) // qsa_ops.RATIO, compile_fn=rt.compile)
