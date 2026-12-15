@@ -270,8 +270,8 @@ class Supervisor:
                                 inbox=self.inboxes[k] if r == 0 else None,
                                 outbox=self.outboxes[k] if r == 0 else None, options=self.options,
                                 role=g.role, pool=g.name, profile_obj=g.profile if self.pd else None,
-                                arenas=handles, placement=self.numa.rank(g.cores[r]), ple_rings=rings.get(k),
-                                flight=self.flight)
+                                arenas=handles, placement=self.numa.rank(g.cores[r], role=g.role),
+                                ple_rings=rings.get(k), flight=self.flight)
                 p = ctx.Process(target=self.rank_target, args=(spec,), name=f"flashnext-{g.name}-r{r}")
                 p.start()
                 self.procs.append((spec, p))
@@ -375,6 +375,7 @@ class Supervisor:
                                    fail=lambda msg, **kw: self.fail(lifecycle.EXIT_INTERNAL, msg, **kw),
                                    options=self.options, on_stall=self.rank_dump)
             self.router.arena_top = dict(self.numa.arena_top)  # a prefill pool on the high half's node: top first
+            self.router.arena_chip_top = dict(self.numa.arena_chip_top)  # 1x8P multi-node pool: per-chip NUMA half
             self.router.numa = self.numa.report()
             self.frontend = Frontend(self.profile, [self.router.inbox], self.log_dir, log=self.log)
             self.router.attach(self.frontend, loop)

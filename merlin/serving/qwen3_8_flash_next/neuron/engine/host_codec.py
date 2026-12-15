@@ -41,10 +41,19 @@ LEVEL = 1  # zstd level: on real KV high planes level 1 beats 3 and 6 (1.437 vs 
 PAGE = 4096
 HDR = 64
 # logical units per physical unit (host_codec_ctl: the leader moves r within [R_MIN, R_MAX] from every rank's measured
-# physical use): R0 at start, below the measured ~1.39 of real AgentX KV + state (plan 71 step 0)
+# physical use): R0 at start, below the measured ~1.39 of real AgentX BF16 KV + state (plan 71 step 0); R0_FP8 for
+# FP8 KV + BF16 GDN SSM (j506 measured ~1.21x, so starting at 1.30 overcommitted the physical heap immediately)
 R0 = 1.30
+R0_FP8 = 1.18
 R_MIN = 1.0
 R_MAX = 1.60
+
+
+def r0_for(kv_groups=None) -> float:
+    """Starting logical-to-physical cap ratio: R0_FP8 (1.18) when any KV pool is 1-byte FP8, else R0 (1.30)."""
+    if kv_groups and any(int(w) == 1 for w, _ in kv_groups):
+        return R0_FP8
+    return R0
 MAGIC = 0x31434B48  # "HKC1"
 MAX_PLANES = 6
 _HEAD = struct.Struct("<IHHQ")

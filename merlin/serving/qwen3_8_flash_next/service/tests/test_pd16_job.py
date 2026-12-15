@@ -666,8 +666,8 @@ def test_async_readout_reports_the_export_rounds():
     dec = dict(async_handoff=dict(staging_bytes=1), pd={}, latency_ms={})
     ax0 = dict(exports=10, sync_exports=0, rounds=12, spilled=1, max_rounds=2, max_chunks=21)
     ax1 = dict(exports=110, sync_exports=0, rounds=162, spilled=31, max_rounds=4, max_chunks=21, latency_ms={})
-    out = async_readout(dict(decode=dec, prefill=dict(prefill0=dict(async_export=ax0))),
-                        dict(decode=dec, prefill=dict(prefill0=dict(async_export=ax1))))
+    out = async_readout(dict(decode=dec, prefill=dict(prefill0=dict(async_export=ax0), prefill1=dict())),
+                        dict(decode=dec, prefill=dict(prefill0=dict(async_export=ax1), prefill1=dict())))
     p0 = out["prefill0"]
     assert (p0["exports"], p0["sync_exports"], p0["max_chunks"], p0["rounds"], p0["rounds_per_export"],
             p0["spilled_exports"], p0["max_rounds"]) == (110, 0, 21, 162, 1.473, 31, 4)

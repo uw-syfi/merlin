@@ -64,7 +64,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
 
 from .frontend import HINT_EVERY, HINT_MAX, STICKY_MAX, block_hashes, snapshot_blocks
 from .pd_arena import ExtentAllocator, UNIT, touched_bytes
-from .profiles import CORES_PER_CHIP
+from .profiles import BLOCK_SIZE, CORES_PER_CHIP
 from .protocol import announce_mode, pd_debug_enabled
 
 STALL_S = float(os.environ.get("FLASHNEXT_PD_POOL_STALL_S", "") or 300.0)
@@ -122,8 +122,8 @@ class RouterInbox:
 
 class Req:
     __slots__ = ("rid", "rec", "raw", "pool", "chip_p", "chip_d", "group_d", "c_d", "c1", "y1", "drafts", "cached",
-                 "extent", "p_state", "d_state", "cancelling", "import_sent", "t_arrive", "t_ready", "t_export",
-                 "t_exported", "t_imported", "done_early", "announced", "route", "hinted")
+                 "est_uncached", "extent", "p_state", "d_state", "cancelling", "import_sent", "t_arrive", "t_ready",
+                 "t_export", "t_exported", "t_imported", "done_early", "announced", "route", "hinted")
 
     def __init__(self, rid: int, rec: dict, raw: bytes):
         self.rid, self.rec, self.raw = rid, rec, raw
@@ -132,6 +132,7 @@ class Req:
         self.c_d = self.c1 = self.y1 = None
         self.drafts: list = []
         self.cached = 0
+        self.est_uncached = len(rec["prompt"])
         self.extent = None
         self.p_state = "prefill"  # prefill -> ready -> exporting -> done
         self.d_state = "announcing"  # announcing -> announced -> importing -> running -> done
@@ -160,7 +161,9 @@ class PDRouter:
         self.decode = dec[0]
         self.alloc = ExtentAllocator(arenas[0].nbytes // UNIT) if arenas else None
         self.arena_top: dict = {}  # prefill group index -> its extents from the arena's top (numa_place halves)
+        self.arena_chip_top: dict = {}  # prefill chip id -> top half (1x8P single multi-node prefill pool)
         self.numa: dict | None = None  # the supervisor's NUMA placement report (numa_place)
+        self._last_hint_tokens: int = 0
         self.first_token = getattr(profile, "first_token", "decode")
         assert self.first_token in ("decode", "prefill"), self.first_token
         self.early_finish = early_finish_enabled()
@@ -279,35 +282,55 @@ class PDRouter:
         return G.chips[min(group, len(G.chips) - 1)]
 
     # ------------------------------------------------------------------------------------------ placement
+    def _hint_depth(self, hashes, last: int, pool: int | None = None) -> tuple[int | None, int]:
+        """Deepest hinted block matching `hashes` (restricted to `pool` when given) -> (pool, matched_tokens)."""
+        for j in range(len(hashes) - 1, -1, -1):
+            if (j + 1) % HINT_EVERY and j != last:
+                continue
+            k = self.hints.get(hashes[j])
+            if k is not None and (pool is None or k == pool):
+                return k, (j + 1) * BLOCK_SIZE
+        return None, 0
+
     def _place(self, rec: dict, hashes) -> int:
+        plen = len(rec["prompt"])
+        last = snapshot_blocks(plen) - 1
         pin = (rec.get("pd") or {}).get("pool")
         if pin is not None:  # debug knob (the frontend accepts "pd" only under FLASHNEXT_PD_DEBUG=1)
             if not 0 <= pin < len(self.prefill):
                 raise ValueError(f"request {rec['rid']}: pd.pool {pin} outside the {len(self.prefill)} prefill pools")
             self.route = "pin"
-            return self.prefill[pin]
+            k = self.prefill[pin]
+            _, matched = self._hint_depth(hashes, last, k)
+            self._last_hint_tokens = min(plen, matched)
+            return k
         aff = rec.get("affinity")
         if aff is not None and aff in self.sticky:
             self.sticky.move_to_end(aff)
             self.counters["placed_sticky"] += 1
             self.route = "sticky"
-            return self.sticky[aff]
-        last = snapshot_blocks(len(rec["prompt"])) - 1
-        for j in range(len(hashes) - 1, -1, -1):
-            if (j + 1) % HINT_EVERY and j != last:
-                continue
-            k = self.hints.get(hashes[j])
-            if k is not None:
-                self.counters["placed_prefix"] += 1
-                self.route = "prefix"
-                return k
+            k = self.sticky[aff]
+            _, matched = self._hint_depth(hashes, last, k)
+            self._last_hint_tokens = min(plen, matched)
+            return k
+        k, matched = self._hint_depth(hashes, last)
+        if k is not None:
+            self.counters["placed_prefix"] += 1
+            self.route = "prefix"
+            self._last_hint_tokens = min(plen, matched)
+            return k
         self.counters["placed_least"] += 1
         self.route = "least"
+        self._last_hint_tokens = 0
+        # Balance cold arrivals by estimated uncached prefill tokens (not raw prompt length, so a pool with
+        # high-hit sticky 100k turns is not starved while cold sessions pile onto the other pool).
         queued = {k: 0 for k in self.prefill}
+        counts = {k: 0 for k in self.prefill}
         for R in self.reqs.values():
             if R.p_state in ("prefill", "ready", "exporting"):
-                queued[R.pool] += len(R.rec["prompt"])
-        return min(self.prefill, key=lambda k: (queued[k], k))
+                queued[R.pool] += R.est_uncached
+                counts[R.pool] += 1
+        return min(self.prefill, key=lambda k: (queued[k], counts[k], k))
 
     def _remember(self, k: int, rec: dict, hashes) -> None:
         aff = rec.get("affinity")
@@ -319,7 +342,10 @@ class PDRouter:
         last = snapshot_blocks(len(rec["prompt"])) - 1
         for j, h in enumerate(hashes):
             if (j + 1) % HINT_EVERY == 0 or j == last:
-                self.hints[h] = k
+                # Keep the established home pool for shared ancestor blocks (j != last) so a session landing on
+                # another pool never steals shared system/repo ancestor hints and ping-pongs subsequent sessions.
+                if j == last or h not in self.hints:
+                    self.hints[h] = k
                 self.hints.move_to_end(h)
         while len(self.hints) > HINT_MAX:
             self.hints.popitem(last=False)
@@ -335,6 +361,7 @@ class PDRouter:
             hashes = block_hashes(rec["prompt"])
             R.pool = self._place(rec, hashes)
             R.route = self.route
+            R.est_uncached = max(0, len(rec["prompt"]) - self._last_hint_tokens)
             self._remember(R.pool, rec, hashes)
             self.reqs[rid] = R
             self.counters["requests"] += 1
@@ -406,6 +433,7 @@ class PDRouter:
             if R is None:
                 continue
             R.chip_p, R.cached = self._chip(k, g), cached
+            R.est_uncached = max(0, len(R.rec["prompt"]) - cached)
             place = dict(item[3] or {}) if len(item) > 3 else {}
             place.update(pool=self.groups[k].name, chip=R.chip_p, group=g, route=R.route)
             out.append((rid, R.chip_p, cached, place))
@@ -553,7 +581,8 @@ class PDRouter:
             self.fail(f"request {R.rid}'s hand-off record of [{R.c_d}, {R.c1}) needs {nbytes} B per TP rank, more "
                       f"than the {self.alloc.capacity * self.alloc.unit} B arena")
             return False
-        ext = self.alloc.alloc(nbytes, top=self.arena_top.get(R.pool, False))
+        top = self.arena_chip_top.get(R.chip_p, self.arena_top.get(R.pool, False))
+        ext = self.alloc.alloc(nbytes, top=top)
         if ext is None:
             self._wait(R)
             return False

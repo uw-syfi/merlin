@@ -262,8 +262,6 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
             nisa.tensor_tensor(dst=wf[:, h, :, :], data1=rs[h][:, :, TOP_K:REC],
                                data2=lv[:, h, :].expand_dim(2).broadcast(2, TOP_K), op=nl.multiply, engine=vec)
 
-    srb = [nl.ndarray((PMAX, TH), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
-    dsb = [nl.ndarray((PMAX, TH + 1), dtype=i32, buffer=nl.sbuf) for _ in range(2)]
     e0i = nl.ndarray((PMAX, 1), dtype=i32, buffer=nl.sbuf)
     nisa.dma_copy(dst=e0i, src=e0.ap(pattern=[[0, PMAX], [1, 1]], offset=0), dge_mode=hw, engine=sync)
     e0f = nl.ndarray((PMAX, 1), dtype=f32, buffer=nl.sbuf)
@@ -437,17 +435,22 @@ def _prep_v2(src_in, live_in, e0, sdim, wd, packed=True, delay=0):
         nisa.dma_copy(dst=LH.ap(pattern=[[nprog * LHW, NL], [1, FP]], offset=p * LHW + off),
                       src=zp, dge_mode=hw, engine=qs[i])
 
-    # Shifted PE transposes + nonzero_with_count for ONLY NGRP = 5 groups of 8 lists!
+    # Shifted PE transposes + nonzero_with_count for ONLY NGRP groups of 8 lists!
+    # Allocate srb / dsb here (after Phase A dies) and single-buffer at TH > 4096 (T = 16384 for 1x8P EP32) so
+    # Phase B peak SBUF stays ~84 KiB << 192 KiB while T <= 8192 stays 100% double-buffered.
+    NB_COMP = 1 if TH > 4096 else 2
+    srb = [nl.ndarray((PMAX, TH), dtype=f32, buffer=nl.sbuf) for _ in range(NB_COMP)]
+    dsb = [nl.ndarray((PMAX, TH + 1), dtype=i32, buffer=nl.sbuf) for _ in range(NB_COMP)]
     TPB = min(X_BANK // PMAX, NC)
     for g in range(NGRP):
-        sg_b = srb[g % 2]
+        sg_b = srb[g % NB_COMP]
         for b0 in range(0, NC, TPB):
             ptr = nl.ndarray((PMAX, TPB, PMAX), dtype=bf16, buffer=nl.psum)
             for j in range(TPB):
                 nisa.nc_transpose(dst=ptr[:, j, :], data=ML[:, b0 + j, g:g + PMAX], engine=pe)
             nisa.tensor_copy(dst=sg_b[:, b0 * PMAX:(b0 + TPB) * PMAX].reshape_dim(1, (TPB, PMAX)),
                              src=ptr, engine=act)
-        dg = dsb[g % 2]
+        dg = dsb[g % NB_COMP]
         nisa.nonzero_with_count(dst=dg, src=sg_b, index_offset=p * TH, padding_val=0)
         for k in range(8):
             l = 8 * g + k
