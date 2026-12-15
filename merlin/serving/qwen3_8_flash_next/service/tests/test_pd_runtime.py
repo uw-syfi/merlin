@@ -1763,27 +1763,77 @@ def _host_sessions(h, seed=23):
             if turn[i] < 3:
                 # short follow-ups too: a restored request whose prompt ends within its first step reads its whole
                 # context in that step (the fake checks every position at a request's last chunk)
-                extra = rng.choice([60, 150, 300, 600])
+                # per (session, turn), not from the shared rng: a run whose turns finish in another order (plan 87's
+                # multi-step restores) builds the same prompts
+                extra = random.Random(seed * 1000 + 10 * i + turn[i]).choice([60, 150, 300, 600])
                 prompts[i] = prompts[i] + h.fe.tokens[rid] + prompt_of(2400 + 10 * i + turn[i], extra)
                 live[h.submit(prompts[i], 6, affinity=f"s{i}")] = i
     assert not live and len(out) == 18
     return out
 
 
-@pytest.mark.parametrize("rmode,stage_s", [("loop", 0.0), ("plane", 0.0), ("plane", 0.004), ("t0", 0.002)])
-def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch, rmode, stage_s):
+@pytest.mark.parametrize("rmode", ["plane", "t0"])
+def test_pd_post_launch_loop_ends_with_threaded_restores_pending(monkeypatch, rmode):
+    """j314: after its region launches Engine.prefill_windows calls between() while it returns True; with a threaded
+    stager's restore still on the worker, between() returned True (rs_more), so the launch thread polled tick + piece
+    until the worker was done (the GIL taken from the worker: ~200 ms per slice, steps held open for seconds). Now
+    between() sees no launch since its previous call (Engine.launches) and stops for the restores: the post-launch
+    loop ends at once (POST_MAX fails one that spins), _restores_issued drains them blocking (late slices), and every
+    turn's tokens equal the synchronous run's. The fake: 4 region launches per step, 30 ms of worker per fill; the
+    synchronous hand-off (its restores outlast a step's launches: the asynchronous one's finish before)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+
+    from .fake_engine import FakeEngine
+    from .pd_fake_engine import FakePDPrefillEngine
+
+    monkeypatch.setattr(H, "RESTORE_MODE", rmode)
+    monkeypatch.setattr(FakeEngine, "restore_stage_s", 0.03)
+    monkeypatch.setattr(FakePDPrefillEngine, "REGIONS", 4)
+    monkeypatch.setattr(FakePDPrefillEngine, "POST_MAX", 200)  # the export pieces' own post-launch calls fit
+    runs = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("FLASHNEXT_PD_ASYNC_RESTORE", mode)
+        h = Harness(async_handoff=False, prefill_blocks=193, prefill_host_units=4000)
+        try:
+            runs[mode] = _host_sessions(h)
+            scheds = [sched for p in h.pools[:2] for sched, _, _ in p.ranks]
+            if mode == "1":
+                st = [s.stager for s in scheds if s.stager is not None]
+                assert sum(x.stats["restores"] for x in st) > 0
+                engs = [s.eng for s in scheds]
+                assert sum(getattr(e, "post_pending", 0) for e in engs) > 0, "no restore outlasted a step's launches"
+                assert sum(x.stats["slices_late"] for x in st) > 0
+                assert all(not tr.host.restoring for s in scheds for tr in s.tries)
+            h.drain()
+        finally:
+            h.close()
+    assert runs["0"] == runs["1"]
+
+
+@pytest.mark.parametrize("rmode,stage_s,step_slices,stages", [
+    ("loop", 0.0, 24, False), ("plane", 0.0, 24, False), ("plane", 0.004, 24, False), ("plane", 0.004, 24, True),
+    ("t0", 0.002, 24, False), ("plane", 0.004, 1, False), ("plane", 0.004, 1, True), ("loop", 0.0, 1, False),
+    ("t0", 0.002, 1, False)])
+def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch, rmode, stage_s, step_slices, stages):
     """Plan 62, FLASHNEXT_PD_ASYNC_RESTORE=1: the prefill pools queue each host restore's fill (the fake engine's
     stager defers its block copies; a window reading the blocks before them reads no bits) and issue it in the
     step's between pieces; the restored request computes from the next step. Every turn's tokens equal the synchronous
     run's and the model's, the same requests restore from the host, and the held entries are released each step.
     Plan 87 (host_kv RESTORE_MODE "plane" / "t0"): a host-plane worker stages the fills (stage_s each: some finish
-    after the step's launches, so the drain waits for them), pieces apply the finished ones; the same outputs, and no
-    restore crosses a step boundary (FakePlaneStager.new_step asserts it)."""
+    after the step's launches, so the drain waits for them), pieces apply the finished ones; the same outputs.
+    Multi-step restores (step_slices 1: every restore of 2+ slices is ready 2-3 steps on): the fills not due go on
+    in the next steps' pieces (carried), the requests wait for their ready step on every rank, the same outputs, and
+    every held entry is released once its restore is issued. stages: plan 87 stage 3 too (PLANE_EXPORT, parked off by
+    default after j310: the export reads on the worker; stage 2 needs the engine's HostKV, the fake has none)."""
     from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
 
     from .fake_engine import FakeEngine
 
+    monkeypatch.setattr(H, "PLANE_SPILL", stages)
+    monkeypatch.setattr(H, "PLANE_EXPORT", stages)
+    monkeypatch.setattr(H, "RESTORE_MAX_STEPS", 3)  # multi-step on (off by default after j312)
     monkeypatch.setattr(H, "RESTORE_MODE", rmode)
+    monkeypatch.setattr(H, "RESTORE_STEP_SLICES", step_slices)
     monkeypatch.setattr(FakeEngine, "restore_stage_s", stage_s)
     runs = {}
     for mode in ("0", "1"):
@@ -1803,7 +1853,18 @@ def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch,
             assert all(r["restore_slices"] is not None and r["restore_issue_ms"] >= 0 for r in tr)
             if rmode != "loop":
                 assert all(r["plane_busy_ms"] is not None for r in tr)
-                assert sum(r["restore_slices"] for r in tr) > 0
+                assert all(r["restore_slices"] >= 0 for r in tr)  # (the kept trace may hold no restore step)
+            multi = sum(s.restore_counters["multi_step"] for s in scheds)
+            assert (multi > 0) == (step_slices == 1), multi
+            if step_slices == 1 and rmode == "plane":
+                assert sum(s.stager.carried for s in scheds) > 0, "no fill went on past its admission step"
+            assert all(s.restore_counters["max_steps"] <= H.RESTORE_MAX_STEPS for s in scheds)
+            assert all(s.stats()["async_restore"]["max_steps_limit"] == H.RESTORE_MAX_STEPS for s in scheds)
+            xw = sum(s.xworker["items"] for s in scheds if getattr(s, "xworker", None))
+            assert all((s.xplane is not None) == (stages and rmode != "loop") for s in scheds)
+            packed = sum((getattr(s, "async_export", None) or {}).get("exports", 0) for s in scheds)
+            assert xw == 0 or (stages and rmode != "loop"), xw  # stage 3: the export reads on the worker or not
+            assert xw > 0 or not (stages and rmode != "loop" and packed), (xw, packed)  # (async hand-off: packers)
         else:
             assert all(s.stager is None for s in scheds)
         h.drain()

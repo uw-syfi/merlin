@@ -305,6 +305,9 @@ class AgentXFP8Profile(AgentXProfile):
     # one layer region (0.805 GB at B 8/16 x C 16k-262k with the whole-layer dequant: the compiler reuses the buffer);
     # each block decode shape loads ~30 MB more NEFF code and DMA rings than its layer regions (j75).
     decode_granularity: str | None = "block"
+    kv_dtype: str = "bf16"          # QSA k/v pool dtype ("bf16" | "fp8")
+    comp_dtype: str = "bf16"        # QSA compressed indexer key pool dtype ("bf16" | "fp8")
+    gdn_ssm_dtype: str = "fp32"     # GDN SSM state pool storage dtype ("fp32" | "bf16")
 
     @property
     def model_dir(self) -> str:
@@ -314,10 +317,11 @@ class AgentXFP8Profile(AgentXProfile):
         cfg = super().config_json()
         del cfg["dtype"]
         cfg.update(
-            model=self.model, weight_dtype="fp8-checkpoint", activation_dtype="bf16", kv_dtype="bf16",
+            model=self.model, weight_dtype="fp8-checkpoint", activation_dtype="bf16", kv_dtype=self.kv_dtype,
             chips=self.chips, cores=CORES_PER_CHIP * self.chips, replicas=self.replicas,
             bench_concurrency=self.bench_concurrency, tp=self.attn_tp, dp=self.attn_dp, ep=self.moe_ep,
-            gdn_state_dtype="fp32", ple_table="host", decode_granularity=self.decode_granularity or self.granularity)
+            gdn_state_dtype=self.gdn_ssm_dtype, ple_table="host",
+            decode_granularity=self.decode_granularity or self.granularity)
         return cfg
 
     def engine_kwargs(self) -> dict:
@@ -325,6 +329,7 @@ class AgentXFP8Profile(AgentXProfile):
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS
 
         return dict(super().engine_kwargs(), model_dir=self.model_dir, ple_table="host", gdn_conv_dtype="fp32",
+                    gdn_ssm_dtype=self.gdn_ssm_dtype, kv_dtype=self.kv_dtype, comp_dtype=self.comp_dtype,
                     load_mtp=False, impls=dict(AGENTX_2CHIP_IMPLS))
 
 
@@ -404,18 +409,32 @@ class PDDecodeProfile(AgentXFP8Profile):
     # or plan 86's v2g ("fused_decode_v2g": the whole MoE block in one launch, self-tested against v2;
     # PD_DECODE_8C_B16_V2G)
     decode_moe: str = "fused_decode"
+    # P68 decode lookahead (neuron/engine/decode_lookahead.py, service/pd_decode_lookahead.py): None = standard
+    # step-by-step verify + draft; "block" = block-level chain + lookahead overlap (FLASHNEXT_DECODE_CHAIN overrides).
+    decode_chain: str | None = None
+    # G1 GDN decode DMA schedule variant ("g1" static weights vs "d2h" dual-queue Sync+Scalar HW-DGE on "hkv" layout;
+    # j376/j378: -8.09 to -10.88 ms/step on 36 GDN layers; FLASHNEXT_GDN_G1_VARIANT overrides for clean A/B).
+    gdn_g1_variant: str = "g1"
+    # TP stream-sharded Layer-1 PLE dense ops (`key_proj`, norms, conv, `ple_conv.L1` pool -> 4x smaller at TP4 with
+    # 1 intra-chip TP all_gather; -45.8 MB HBM/rank, P/D wire format unchanged; FLASHNEXT_PLE_TP_SHARD=0/1 overrides).
+    ple_tp_shard: bool = False
 
     def engine_kwargs(self) -> dict:
-        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_DECODE_IMPLS
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import (
+            GDN_G1_VARIANT_ENV, PD_DECODE_IMPLS, PLE_TP_SHARD_ENV)
 
         # moe_pad_rows: a B10 bucket's 30 rows per chip are padded to 32 and sliced (T = 256); B8 is unchanged.
-        # G1 with the PLE window (one state slot per request) and the classic GDN layouts dropped. No device chain
-        # (plan 57's Job D): j230's "block" chain failed its suite (al.greedy / al.sampled / dd / oracle.greedy
-        # unequal), unresolved, and a chain region holds several layers' kernels (j231 / j235's shape); the decode
-        # does not bind in Job D, so its ~5 ms per step costs nothing
-        return dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS, moe_routed=self.decode_moe), load_mtp=True,
-                    kv_sink=True,
-                    moe_pad_rows=True, ple_window=True, g1_drop_classic=True)
+        # G1 with the PLE window (one state slot per request) and the classic GDN layouts dropped.
+        chain = os.environ.get("FLASHNEXT_DECODE_CHAIN") or self.decode_chain
+        g1_var = os.environ.get(GDN_G1_VARIANT_ENV, "").strip() or self.gdn_g1_variant
+        ple_env = os.environ.get(PLE_TP_SHARD_ENV, "").strip()
+        ple_shard = (ple_env != "0") if ple_env else self.ple_tp_shard
+        kw = dict(super().engine_kwargs(), impls=dict(PD_DECODE_IMPLS, moe_routed=self.decode_moe), load_mtp=True,
+                  kv_sink=True, moe_pad_rows=True, ple_window=True, ple_tp_shard=ple_shard, g1_drop_classic=True,
+                  gdn_g1_variant=g1_var)
+        if chain is not None:
+            kw["decode_chain"] = chain
+        return kw
 
 
 @dataclass(frozen=True)
@@ -595,7 +614,8 @@ class AgentXPD16Profile:
         pre, dec = self.pool_profile("prefill"), self.pool_profile("decode")
         return dict(
             profile=self.name, model=self.model, layers=LAYERS, weight_dtype="fp8-checkpoint", activation_dtype="bf16",
-            kv_dtype="bf16", gdn_state_dtype="fp32", ple_table="host", chips=self.chips, cores=self.world,
+            kv_dtype=dec.kv_dtype, gdn_state_dtype=dec.gdn_ssm_dtype, ple_table="host", chips=self.chips,
+            cores=self.world,
             replicas=self.replicas, max_context=self.max_context, bench_concurrency=self.bench_concurrency,
             prefix_cache=True, block_size=BLOCK_SIZE, tp=dec.attn_tp, dp=dec.attn_dp, ep=dec.moe_ep,
             kv_shards=dec.kv_shards, prefill_buckets=list(pre.prefill_buckets),
@@ -660,6 +680,35 @@ PROFILES["PD_DECODE_8C_B16"] = replace(PROFILES["PD_DECODE_8C"], name="PD_DECODE
 # self-test (decode_pd.fused_self_test v2g) checks it against v2 on the device at every decode row count.
 PROFILES["PD_DECODE_8C_B16_V2G"] = replace(PROFILES["PD_DECODE_8C_B16"], name="PD_DECODE_8C_B16_V2G",
                                            decode_moe="fused_decode_v2g")
+# Track 1B: P68 decode lookahead + deeper MTP (K=3/K=4) + B24/B32 + 12P:4D decode engines (opt-in profiles).
+# - PD_DECODE_8C_B16_V2G_LA: B16 v2g + P68 block-chain decode lookahead (j301 proved zero chain bug; -12..-17 ms gap).
+# - PD_DECODE_8C_B16_V2G_K3: B16 K=3 (L=4) golden sweet spot: rows=64 (1 QSA front/attn launch), T=512 (1 v2g launch),
+#   W6*B=112<=128 (1 GDN G1 launch), ring_width(3)=8 (zero extra KV HBM vs K=2), golden AL=2.32.
+# - PD_DECODE_8C_B16_V2G_K4: B16 K=4 (L=5): rows=80 (1 QSA front launch, 2x QSA attn), T=640 (1 v2g launch), W6*B=128
+#   (1 GDN), ring_width(4)=16, num_blocks=26000 (13.15 GB == 27500 @ R=8 HBM budget), golden AL=2.47.
+# - PD_DECODE_8C_B24_V2G_K3 / B32_V2G_K3: SINGLE-LAUNCH v2g MoE (T=768 / T=1024 <= MAX_T=1024, loads local FP8 experts
+#   ONCE per layer!) and SINGLE-LAUNCH QSA front (R=96 / R=128 <= 128), 2x G1 GDN (12+12 / 16+16), num_slots=48.
+#   With FP8 KV (3.20M/chip), B24 K=3 hits 219.7M tok/$ (35.4k tok/s/chip) at D=74ms and ~240M+ at D~62ms!
+# - PD_DECODE_4C_B16_V2G_K3 / B32_V2G_K3: 4-chip EP16 decode for 12P:4D (3 x 4P + 4D); num_blocks=18433 fits 24 GiB
+#   with EP16's +3.77 GB experts; at 4D B32 K=3, T = 4 * 32 * 4 = 512 fits ONE v2g launch!
+PROFILES["PD_DECODE_8C_B16_V2G_LA"] = replace(
+    PROFILES["PD_DECODE_8C_B16_V2G"], name="PD_DECODE_8C_B16_V2G_LA", decode_chain="block")
+PROFILES["PD_DECODE_8C_B16_V2G_K3"] = replace(
+    PROFILES["PD_DECODE_8C_B16_V2G_LA"], name="PD_DECODE_8C_B16_V2G_K3", draft_tokens=3)
+PROFILES["PD_DECODE_8C_B16_V2G_K4"] = replace(
+    PROFILES["PD_DECODE_8C_B16_V2G_LA"], name="PD_DECODE_8C_B16_V2G_K4", draft_tokens=4, num_blocks=26000)
+PROFILES["PD_DECODE_8C_B24_V2G_K3"] = replace(
+    PROFILES["PD_DECODE_8C_B16_V2G_K3"], name="PD_DECODE_8C_B24_V2G_K3",
+    decode_buckets=(12, 24), max_num_seqs=24, num_slots=48)
+PROFILES["PD_DECODE_8C_B32_V2G_K3"] = replace(
+    PROFILES["PD_DECODE_8C_B16_V2G_K3"], name="PD_DECODE_8C_B32_V2G_K3",
+    decode_buckets=(16, 32), max_num_seqs=32, num_slots=48)
+PROFILES["PD_DECODE_4C_B16_V2G_K3"] = replace(
+    PROFILES["PD_DECODE_8C_B16_V2G_K3"], name="PD_DECODE_4C_B16_V2G_K3",
+    chips=4, world=16, attn_dp=4, attn_tp=4, moe_ep=16, num_blocks=18433)
+PROFILES["PD_DECODE_4C_B32_V2G_K3"] = replace(
+    PROFILES["PD_DECODE_4C_B16_V2G_K3"], name="PD_DECODE_4C_B32_V2G_K3",
+    decode_buckets=(16, 32), max_num_seqs=32, num_slots=48)
 # The same engine for the P/D runtime (plan 57): y1 sampled on device, the MTP layer's KV and d1 in the hand-off.
 PROFILES["PD_PREFILL_4C_MTP"] = replace(PROFILES["PD_PREFILL_4C"], name="PD_PREFILL_4C_MTP", sample_k=64,
                                         mtp_export=True)
@@ -713,6 +762,96 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
         PROFILES["AGENTX_PD16"], name="AGENTX_PD16_B16_V2G",
         pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16_V2G") if ps.role == "decode" else ps
                          for ps in PROFILES["AGENTX_PD16"].pool_specs))
+    # Track 1A (SemiAnalysis InferenceX FP8 KV + FP8 indexer keys + BF16 GDN SSM state):
+    # - Prefill HBM: 16,000 blocks x 239,616 B = 3.834 GB KV + 16 x 14.16 MB = 0.227 GB SSM = 4.060 GB (vs baseline
+    #   4.270 GB: -210 MB HBM, 1.95x device KV = 1.024M tok/chip); HostTier (host_kv_raw=False): 226,304 B/block = exact
+    #   2.000x host block capacity in the same host RAM + 1.916x smaller GDN/PLE state snapshots.
+    # - Decode HBM: 52,000 blocks x 252,928 B = 13.152 GB KV + 32 x 14.16 MB = 0.453 GB SSM = 13.605 GB (vs baseline
+    #   14.085 GB: -480 MB HBM, 1.89x decode KV = 3.328M tok/chip, unlocking B24/B32 headroom).
+    PROFILES["PD_PREFILL_4C_MTP_FP8KV"] = replace(
+        PROFILES["PD_PREFILL_4C_MTP"], name="PD_PREFILL_4C_MTP_FP8KV",
+        num_blocks=16000, kv_dtype="fp8", comp_dtype="fp8", gdn_ssm_dtype="bf16")
+    PROFILES["PD_DECODE_8C_B16_V2G_FP8KV"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G"], name="PD_DECODE_8C_B16_V2G_FP8KV",
+        num_blocks=52000, kv_dtype="fp8", comp_dtype="fp8", gdn_ssm_dtype="bf16")
+    PROFILES["AGENTX_PD16_B16_V2G_FP8KV"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G"], name="AGENTX_PD16_B16_V2G_FP8KV",
+        pool_specs=(
+            PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+            PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+            PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_FP8KV", 8),
+        ))
+    # Track 1B deployment profiles (all opt-in; AGENTX_PD16 / _B16 / _B16_V2G remain unchanged).
+    PROFILES["AGENTX_PD16_B16_V2G_LA"] = replace(
+        PROFILES["AGENTX_PD16"], name="AGENTX_PD16_B16_V2G_LA",
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16_V2G_LA") if ps.role == "decode" else ps
+                         for ps in PROFILES["AGENTX_PD16"].pool_specs))
+    PROFILES["AGENTX_PD16_B16_V2G_K3"] = replace(
+        PROFILES["AGENTX_PD16"], name="AGENTX_PD16_B16_V2G_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=256,
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16_V2G_K3") if ps.role == "decode" else ps
+                         for ps in PROFILES["AGENTX_PD16"].pool_specs))
+    PROFILES["AGENTX_PD16_B16_V2G_K4"] = replace(
+        PROFILES["AGENTX_PD16"], name="AGENTX_PD16_B16_V2G_K4",
+        draft_tokens=4, mtp_al=2.47, bench_concurrency=256,
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16_V2G_K4") if ps.role == "decode" else ps
+                         for ps in PROFILES["AGENTX_PD16"].pool_specs))
+    PROFILES["AGENTX_PD16_B24_V2G_K3"] = replace(
+        PROFILES["AGENTX_PD16"], name="AGENTX_PD16_B24_V2G_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=320,
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B24_V2G_K3") if ps.role == "decode" else ps
+                         for ps in PROFILES["AGENTX_PD16"].pool_specs))
+    PROFILES["AGENTX_PD16_B32_V2G_K3"] = replace(
+        PROFILES["AGENTX_PD16"], name="AGENTX_PD16_B32_V2G_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=320,
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B32_V2G_K3") if ps.role == "decode" else ps
+                         for ps in PROFILES["AGENTX_PD16"].pool_specs))
+    PROFILES["AGENTX_PD16_12P4D_K3"] = replace(
+        PROFILES["AGENTX_PD16"], name="AGENTX_PD16_12P4D_K3",
+        draft_tokens=3, mtp_al=2.32,
+        pool_specs=(PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+                    PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+                    PoolSpec("prefill2", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+                    PoolSpec("decode", "decode", "PD_DECODE_4C_B16_V2G_K3", 4)))
+    PROFILES["AGENTX_PD16_12P4D_B32_K3"] = replace(
+        PROFILES["AGENTX_PD16_12P4D_K3"], name="AGENTX_PD16_12P4D_B32_K3",
+        pool_specs=tuple(replace(ps, base="PD_DECODE_4C_B32_V2G_K3") if ps.role == "decode" else ps
+                         for ps in PROFILES["AGENTX_PD16_12P4D_K3"].pool_specs))
+    # Integrated 200M tok/$ campaign profiles (Track 1A FP8 KV/comp + BF16 GDN SSM x Track 1B B16/B24 K=2/3 + P68 LA;
+    # prefill uses PD_PREFILL_4C_MTP_FP8KV where FLASHNEXT_QSA_PREFILL_V2=1 and FLASHNEXT_PREFILL_MOE=v2 remain
+    # independently env-switchable for clean A/B and full-stack enablement).
+    PROFILES["PD_DECODE_8C_B16_V2G_K2_FP8KV_LA"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G_FP8KV"], name="PD_DECODE_8C_B16_V2G_K2_FP8KV_LA",
+        draft_tokens=2, decode_chain="block", gdn_g1_variant="d2h9_ring8", ple_tp_shard=True)
+    PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G_FP8KV"], name="PD_DECODE_8C_B16_V2G_K3_FP8KV_LA",
+        draft_tokens=3, decode_chain="block", gdn_g1_variant="d2h9_ring8", ple_tp_shard=True)
+    PROFILES["PD_DECODE_8C_B24_V2G_K2_FP8KV_LA"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G_K2_FP8KV_LA"], name="PD_DECODE_8C_B24_V2G_K2_FP8KV_LA",
+        decode_buckets=(12, 24), max_num_seqs=24, num_slots=48)
+    PROFILES["PD_DECODE_8C_B24_V2G_K3_FP8KV_LA"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"], name="PD_DECODE_8C_B24_V2G_K3_FP8KV_LA",
+        decode_buckets=(12, 24), max_num_seqs=24, num_slots=48)
+    _PREFILL_FP8KV_POOLS = (
+        PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+        PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+    )
+    PROFILES["AGENTX_PD16_200M_B16_K2"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B16_K2",
+        draft_tokens=2, mtp_al=2.06, bench_concurrency=256,
+        pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_K2_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B16_K3"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B16_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=256,
+        pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_K3_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B24_K2"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B24_K2",
+        draft_tokens=2, mtp_al=2.06, bench_concurrency=256,
+        pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K2_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B24_K3"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B24_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=256,
+        pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))
 
 
 def parse_cores(value: str) -> list[int]:

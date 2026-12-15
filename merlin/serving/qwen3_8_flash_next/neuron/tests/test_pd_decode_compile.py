@@ -125,6 +125,48 @@ def test_attn_kernel_compiles(C, lookup, tmp_path, monkeypatch):
         SH.configure(4)
 
 
+@pytest.mark.parametrize("rows,C", [(80, 262144), (96, 262144), (128, 262144)])
+def test_attn_kernel_large_rows_compiles(rows, C, tmp_path, monkeypatch):
+    """Single-launch qsa_decode_attn for B=16 K=4 (80), B=24 K=3 (96), and B=32 K=3 (128) at C=262k:
+    verifies chunked tlk, TLV ring SBUF headroom, and per-plane pl_k PSUM bank split at R=128."""
+    Q, SH = _qsa()
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded_decode_nki as DK
+
+    try:
+        g = torch.Generator().manual_seed(rows)
+        NLB = C // SH.TOK_PER_SB
+        cache = {k: torch.zeros(NB, 32, 1, 256, dtype=torch.bfloat16) for k in ("k", "v")}
+        lbt = torch.randint(2, NB, (rows, NLB), generator=g, dtype=torch.int32)
+        groups = torch.randint(0, C // 8, (rows, 1, SH.K_SEL + 1), generator=g, dtype=torch.int32)
+        valid = torch.rand(rows, 1, (SH.K_SEL + 1) * 4, generator=g) > 0.5
+        q12 = torch.randn(rows, 12, 256, generator=g).to(torch.bfloat16)
+        args = SH.decode_attn_args(q12, cache, lbt, groups, valid)
+        _no_oob_skip(_compile(DK.qsa_decode_attn, args, tmp_path, monkeypatch), f"attn R={rows}")
+    finally:
+        SH.configure(4)
+
+
+@pytest.mark.parametrize("B,L,tag", [(12, 4, "g0"), (12, 4, "g0b"), (16, 4, "g1"), (16, 5, "g2")])
+def test_gdn_core_deep_mtp_compiles(B, L, tag, tmp_path, monkeypatch):
+    """gdn_core_tkg compiles cleanly for B24 K=3 (12+12, L=4), B16/B32 K=3 (16, L=4), and B16 K=4 (16, L=5),
+    verifying chunked pxt transpose (N=64/80) and per-kh pdt PSUM split (L=5) with distinct B03 tags."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as G
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_layer as GL
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_layer_nki as K
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_gdn_layer_nki import synth_weights
+
+    dims = G.gdn_dims(tp=4)
+    w = G.shard_gdn_weights(synth_weights(), 0, 4)
+    wk = GL.prep_core_weights(w, dims, 2)
+    S = 48
+    conv, ssm, pend = GL.new_core_pools(S, dims, L, "cpu", torch.float32, 2)
+    sl, crd, cwr, sel = GL.core_indices(torch.arange(B), torch.zeros(B, dtype=torch.long), L, S)
+    x = torch.randn(B * L, dims.hidden, dtype=torch.bfloat16)
+    args = [x, wk["g1_wi"], wk["g1_wo"], conv, ssm, pend, wk["g1_conv_cm"], wk["gdn_aux"], sl, crd, cwr, sel]
+    fn = K.make_core_kernel("g1", tag=tag)
+    _no_oob_skip(_compile(fn, args, tmp_path, monkeypatch), f"gdn B={B} L={L} {tag}")
+
+
 @pytest.mark.parametrize("C", [131072, 262144])
 def test_radix_values_kernel_compiles(C, tmp_path, monkeypatch):
     Q, SH = _qsa()

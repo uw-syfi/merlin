@@ -32,10 +32,13 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prefill_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_chunk_pd as qsa_ck
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
+from . import decode_lookahead
 from . import decode_pd
 from . import pd_export
 from . import program as prog
@@ -60,7 +63,10 @@ def _reset_slot(pools: dict, slot):
 def _debug_logits(streams, w_final, w_head, rows, eps: float = 1e-6, hc: int = 4):
     fn = hc_ops.hc_mix_nki if "nki_wd" in w_final else hc_ops.hc_mix_torch
     x, _ = hc_ops.call_mix(fn, streams, w_final, eps, hc)
-    return head_ops.lm_head_torch(x.index_select(0, rows), w_head["lm_head"]).contiguous()
+    xs = x.index_select(0, rows)
+    if "lm_head_t" in w_head:
+        return torch.matmul(xs, w_head["lm_head_t"]).float().contiguous()
+    return head_ops.lm_head_torch(xs, w_head["lm_head"]).contiguous()
 
 
 def make_groups(world: int, tp: int, rank: int):
@@ -113,6 +119,7 @@ class Engine:
         self.dev = device or rt.device(0)
         tpg, wg = make_groups(world, ecfg.tp, rank)
         self.kv_shards = ecfg.kv_shards
+        qsa_ops.configure_kv_scales(ecfg.kv_k_scale, ecfg.kv_v_scale)
         if ecfg.kv_shards > 1:  # process-global shard count of the sharded QSA ops (4 at tp 8, 2 at tp 4)
             qsa_sh.configure(ecfg.kv_shards, sink=ecfg.kv_sink)
         if ecfg.impls.get("qsa_decode_scores") == "fused_pd":  # the fused front's L per row count: this engine's
@@ -161,15 +168,27 @@ class Engine:
             # chunks); padded rows per group when moe_pad_rows pads them (B10's 30 rows -> 32)
             # (v2: the decode rows only, no prefill-like forward launches it; plus its in-region form at the largest)
             G = self.n_groups
-            dec = sorted({self.lay.slice_rows(b * n) * G for b in ecfg.decode_buckets for n in (ecfg.mtp_k + 1, 1)})
             v2 = decode_pd.uses_v2(ecfg)
+            v2g = decode_pd.uses_v2g(ecfg)
+            raw_dec = sorted({self.lay.slice_rows(b * n) * G for b in ecfg.decode_buckets for n in (ecfg.mtp_k + 1, 1)})
+            dec = sorted({decode_pd.v2_launch_rows(T, v2g=False) if v2 else T for T in raw_dec})
+            dec_v2g = sorted({decode_pd.v2_launch_rows(T, v2g=True) for T in raw_dec}) if v2g else None
             fr = dec if v2 else sorted(set(dec) | {decode_pd.FUSED_T})
             self.fused_moe_self_test = decode_pd.fused_self_test(
                 W["layers"][next(iter(W["layers"]))]["moe"], self.dev, rows=tuple(fr), groups=G,
                 log=lambda m: log(f"[rank {rank}] {m}"), v2=v2, decode_rows=tuple(dec) if v2 else None,
-                v2g=decode_pd.uses_v2g(ecfg))  # plan 86: v2g against v2 after v2's checks
+                v2g=v2g, v2g_rows=tuple(dec_v2g) if v2g else None)  # plan 86: v2g against v2 after v2's checks
             freed = self.host_test_released = decode_pd.release_host_test()  # not needed again (plan 62 residual)
             log(f"[rank {rank}] fused MoE self-test host operands released: {freed / 1e9:.2f} GB")
+        elif moe_prefill_v2.uses(ecfg):  # Track 2C unified prefill MoE V2: device self-test on every rank
+            assert self.window, "moe_routed fp8_prefill_v2: the varlen window prefill (prefill_varlen 'window')"
+            self.prefill_v2_self_test = moe_prefill_v2.self_test(
+                W["layers"][next(iter(W["layers"]))]["moe"], self.dev, world, rank,
+                max(ecfg.prefill_buckets) // ecfg.tp * world, ag=lambda x: prog._all_gather(x, "world"),
+                rs=lambda x: prog._reduce_scatter(x, "world"), ar=lambda x: prog._all_reduce(x, "world"),
+                log=lambda m: log(f"[rank {rank}] {m}"))
+            freed = self.host_test_released = decode_pd.release_host_test()
+            log(f"[rank {rank}] prefill_v2 MoE self-test host operands released: {freed / 1e9:.2f} GB")
         elif moe_esplit_pd.uses(ecfg):  # plan 55's prefill MoE arm: device self-test at the step's world rows
             # (the window prefill's sequence-parallel slices gathered over the world: 8192 at PD_PREFILL_4C), every
             # rank (its checks hold collectives)
@@ -206,27 +225,33 @@ class Engine:
             # every rank mixes every row)
             hc_ops.nki_self_test(self.dev, self.cfg.hidden_size, log=log, rows=tuple(sorted({
                 min(ecfg.decode_buckets), max(ecfg.decode_buckets) * (ecfg.mtp_k + 1), max(ecfg.prefill_buckets)})))
+        self.comp_slot_on = qsa_sh._FPD.comp_slot_enabled(ecfg)
         self.state = StateManager(ecfg, self.cfg, W, self.dev, self.n_groups, self.own)
         if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test before serving
             # at the largest decode step this engine runs (its largest bucket x 1 + MTP draft tokens) and its own
-            # conv-pool dtype
+            # conv-pool and ssm-pool dtypes
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
+            ssm = next(p for k, p in self.state.pools.items() if k.startswith("gdn_ssm."))
             gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, B=max(ecfg.decode_buckets),
-                                     L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, log=log)
+                                     L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, ssm_dtype=ssm.dtype, log=log)
         if ecfg.impls.get("gdn_prefill") == "nki_wy":  # plan 40's fused prefill kernel: self-test at the step shape
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
+            ssm = next(p for k, p in self.state.pools.items() if k.startswith("gdn_ssm."))
             Tp = max(ecfg.prefill_buckets)
             gdn_ops.prefill_wy_window_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, T=Tp,
-                                                Tw=self.window or Tp, conv_dtype=conv.dtype, log=log)
+                                                Tw=self.window or Tp, conv_dtype=conv.dtype, ssm_dtype=ssm.dtype,
+                                                log=log)
         self.g1_self_test = None
-        if decode_pd.uses_g1(ecfg):  # plan 46's G1 decode core: device self-test at this engine's batch and conv dtype
+        if decode_pd.uses_g1(ecfg):  # plan 46's G1 decode core: device self-test at this engine's batch and pool dtypes
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
+            ssm = next(p for k, p in self.state.pools.items() if k.startswith("gdn_ssm."))
             self.g1_self_test = decode_pd.g1_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev,
                                                        B=max(ecfg.decode_buckets), L=ecfg.mtp_k + 1,
-                                                       conv_dtype=conv.dtype, log=log)
+                                                       conv_dtype=conv.dtype, ssm_dtype=ssm.dtype,
+                                                       variant=ecfg.gdn_g1_variant, log=log)
         self.qsa_decode_self_test = None
         if ecfg.sharded_decode_kernels:  # new kernels: device self-test at the largest decode shape before serving
             # on one QSA layer's own (still empty) pools: the engine's pool shape and no test pools left allocated
@@ -255,20 +280,30 @@ class Engine:
             n_local = ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO)
             env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
         self.static_env = env
+        kv_dt = torch.float8_e4m3fn if ecfg.kv_dtype == "fp8" else torch.bfloat16
+        comp_dt = torch.float8_e4m3fn if ecfg.comp_dtype == "fp8" else torch.bfloat16
         sparse = sorted(C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets if not qsa_sh.dense(C))
-        if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") in qsa_sh.SELECT_LOCAL and sparse:
+        if (ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") in qsa_sh.SELECT_LOCAL and sparse
+                and ecfg.impls.get("qsa_front") != "chunk_v2"):
             # sparse prefill fronts emit the group bias by an NKI kernel: startup self-test at every sparse bucket the
             # engine serves (raises on a mismatch with the torch formula)
             widths = sorted(set(sparse))
             front_rows = (self.window,) if self.window else None  # varlen windows: the front runs per window
             for nl_ in widths:
                 qsa_sh.bias_self_test(self.dev, nl_, compile_fn=rt.compile, front_rows=front_rows,
-                                      local=qsa_sh.pf_route(qsa_sh.SELECT_LOCAL[ecfg.impls["qsa_select"]], nl_))
+                                      local=qsa_sh.pf_route(qsa_sh.SELECT_LOCAL[ecfg.impls["qsa_select"]], nl_),
+                                      comp_dtype=comp_dt)
             log(f"[rank {rank}] qsa prefill group-bias kernel self-test passed (groups {widths}, select "
                 f"{ecfg.impls['qsa_select']})")
-        if ecfg.kv_shards == 2 and sparse:  # new kernel (qsa_masked_attn_s2): self-test at the widest bucket
-            qsa_sh.masked_self_test(self.dev, max(ecfg.context_buckets), T=self.window or max(ecfg.prefill_buckets),
-                                    shard=self.kv_shard, compile_fn=rt.compile,
+        if ecfg.kv_shards == 2 and sparse and (
+            ecfg.impls.get("qsa_prefill_attn") != "union_v2"
+            or any(C < qsa_sh.UNION_PD_MIN_C for C in ecfg.context_buckets if not qsa_sh.dense(C))
+        ):
+            masked_c = (max(C for C in ecfg.context_buckets if not qsa_sh.dense(C) and C < qsa_sh.UNION_PD_MIN_C)
+                        if ecfg.impls.get("qsa_prefill_attn") == "union_v2"
+                        else max(ecfg.context_buckets))
+            qsa_sh.masked_self_test(self.dev, masked_c, T=self.window or max(ecfg.prefill_buckets),
+                                    shard=self.kv_shard, compile_fn=rt.compile, kv_dtype=kv_dt,
                                     log=lambda m: log(f"[rank {rank}] {m}"))
         union_c = [C for C in ecfg.context_buckets if qsa_sh.union_pd_ok(C) or qsa_sh.union_pd_split(C)]
         if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_prefill_attn") == "union_pd" and union_c:
@@ -277,7 +312,8 @@ class Engine:
             # 60), and the window back's region shape: every window of a step in one region (raises on a mismatch)
             qsa_sh.union_pd_self_test(self.dev, self.window or max(ecfg.prefill_buckets), set(union_c),
                                       compile_fn=rt.compile, log=lambda m: log(f"[rank {rank}] {m}"),
-                                      windows=max(ecfg.prefill_buckets) // self.window if self.window else 1)
+                                      windows=max(ecfg.prefill_buckets) // self.window if self.window else 1,
+                                      kv_dtype=kv_dt)
         if self.window and ecfg.kv_shards == 2 and ecfg.impls.get("qsa_back") == "chunk" and union_c:
             # plan 70's chunk back (one union kernel set over the step's windows: the window-aware prep / plan and the
             # chunk glue): bit for bit the served window back at the widest one-pass bucket and at the two-half bucket
@@ -286,13 +322,19 @@ class Engine:
             Tc = max(ecfg.prefill_buckets)
             qsa_ck.chunk_back_self_test(self.dev, Tc, Tc // self.window, set(union_c), compile_fn=rt.compile,
                                         log=lambda m: log(f"[rank {rank}] {m}"), shard=self.kv_shard,
-                                        pad_rows=qsa_sh.UNION_PAD_ROWS)
+                                        pad_rows=qsa_sh.UNION_PAD_ROWS, kv_dtype=kv_dt)
         if self.window and ecfg.kv_shards == 2 and ecfg.impls.get("qsa_front") == "chunk" and sparse:
             # plan 70's chunk front: its new kernels (K_SW, K_B2, K_C2) bit for bit the kernels they replace and the
             # host formulas, at the chunk's rows and the widest sparse bucket (raises on a mismatch)
             qsa_ck.front_pd_self_test(self.dev, max(sparse), T=max(ecfg.prefill_buckets), window=self.window,
                                       shard=self.kv_shard, forms=(qsa_ck.LEAN_BIAS,), compile_fn=rt.compile,
-                                      log=lambda m: log(f"[rank {rank}] {m}"), strict=True)
+                                      log=lambda m: log(f"[rank {rank}] {m}"), strict=True, comp_dtype=comp_dt)
+        if self.window and ecfg.kv_shards == 2 and ecfg.impls.get("qsa_front") == "chunk_v2" and sparse:
+            # clean-slate V2 QSA prefill front & back: self-test K_SA_V2 / K_B2_EMIT_V2 / K_PREP_V2 / K_ATTN_V2
+            qsa_v2.prefill_v2_self_test(self.dev, max(sparse), T=max(ecfg.prefill_buckets), window=self.window,
+                                        shard=self.kv_shard, compile_fn=rt.compile,
+                                        log=lambda m: log(f"[rank {rank}] {m}"), strict=True,
+                                        kv_dtype=kv_dt, comp_dtype=comp_dt)
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
             qsa_ops.radix_self_test(self.dev, max(ecfg.context_buckets) // qsa_ops.RATIO, compile_fn=rt.compile)
@@ -496,6 +538,8 @@ class Engine:
             regs = prog.group_regions(self.stage_list(key), g, fo)
             if moe_esplit_pd.uses(self.ecfg):  # one layer's esplit kernels per region (j231)
                 moe_esplit_pd.check_regions(regs)
+            if moe_prefill_v2.uses(self.ecfg):  # one layer's V2 kernels per region (j231)
+                moe_prefill_v2.check_regions(regs)
             self._region_cache[ck] = [prog.compile_region(r, templates=tmpl) for r in regs]
             self._release[ck] = prog.release_schedule(regs, fo)
         return self._region_cache[ck]
@@ -664,6 +708,9 @@ class Engine:
             if _SYNC_RESET:
                 rt.wait(out)
             self.launches += 1
+            if getattr(self, "comp_slot_on", False) and prefix is not None and prefix.depth > 0:
+                pd_export.sync_comp_slot_from_paged(
+                    self, r, 0, prefix.depth // BLOCK, compile_fn=rt.compile, wait_fn=rt.wait)
         return r
 
     def _copy_launch(self, src: int, dst: int):
@@ -1133,37 +1180,60 @@ class Engine:
 
     def _decode_inputs(self, rows, B: int, L: int, C: int, samp=None) -> dict:
         """rows: list of (req, tokens[L]) for this rank's group; padded to B requests. samp: per row (temperature,
-        top_k, top_p, u) or None (greedy)."""
-        d, cfg = self.dev, self.cfg
-        k = cfg.ngram_size - 1
-        eos = cfg.eos_token_id
-        ids, pos, bts, ctxs, slots, outs = [], [], [], [], [], []
+        top_k, top_p, u) or None (greedy). The token-independent part (`_decode_static`) and the part the tokens just
+        read back decide (`_decode_dynamic`); the lookahead loop (plan 68) builds the first while the previous step
+        runs."""
+        st = self._decode_static([r for r, _ in rows], B, L, C)
+        inp = self._decode_dynamic(rows, B, L, C, samp=samp, have=st) | st
+        head = ("ids", "positions", "slots", "out_slots", "block_tables")  # the inputs' historical order
+        return {k: inp[k] for k in head} | {k: v for k, v in inp.items() if k not in head}
+
+    def _decode_slots(self, reqs, B: int, L: int) -> dict:
+        """slots / out_slots of a decode step's requests (candidate slots: one slot per request with every state
+        windowed: unused, the home slot repeated); padded requests: scratch slot 0."""
+        slots = [r.slot for r in reqs] + [0] * (B - len(reqs))
+        outs = [list(r.slots[:L]) if L > 1 and len(r.slots) >= L else [r.slot] * L for r in reqs]
+        outs += [[0] * L for _ in range(B - len(reqs))]
+        return {"slots": self._h2d(torch.tensor(slots, dtype=I64)),
+                "out_slots": self._h2d(torch.tensor(outs, dtype=I64).reshape(B, L))}
+
+    def _decode_static(self, reqs, B: int, L: int, C: int) -> dict:
+        """A decode step's inputs that no token decides: the block tables at bucket C (L rows per request, padded
+        requests NULL / SINK), F3 `comp_slots [B]` int32 (pad requests: slot 0), and slots / out_slots when every
+        request has one state slot (G1 with the PLE window: r.slot never moves; with candidate slots r.slot follows
+        the acceptance, so they are dynamic)."""
+        null = self._block_table_t(None, C)
+        bts = [bt for r in reqs for bt in [self._block_table_t(r, C)] * L] + [null] * (L * (B - len(reqs)))
+        inp = {"block_tables": self._h2d(torch.stack(bts))}
+        if getattr(self, "comp_slot_on", False):
+            cs = [r.comp_slot for r in reqs] + [0] * (B - len(reqs))
+            inp["comp_slots"] = self._h2d(torch.tensor(cs, dtype=I32))
+        if all(len(r.slots) <= 1 for r in reqs):
+            inp.update(self._decode_slots(reqs, B, L))
+        return inp
+
+    def _decode_dynamic(self, rows, B: int, L: int, C: int, samp=None, have=()) -> dict:
+        """The rest of `_decode_inputs` (rows' tokens and positions, G1 / PLE window rows, PLE, sampling rows); keys
+        in `have` (a `_decode_static` dict) are not rebuilt."""
+        k = self.cfg.ngram_size - 1
+        eos = self.cfg.eos_token_id
+        ids, pos, ctxs = [], [], []
         for r, toks in rows:
-            bt = self._block_table_t(r, C)
-            slots.append(r.slot)
-            # candidate slots (one slot per request with every state windowed: unused, the home slot repeated)
-            outs.append(list(r.slots[:L]) if L > 1 and len(r.slots) >= L else [r.slot] * L)
             for j, t in enumerate(toks):
                 ids.append(t)
                 pos.append(r.seq_len + j)
-                bts.append(bt)
                 ctxs.append((r.ngram_ctx + list(toks[:j]))[-k:])
-        null = self._block_table_t(None, C)
         for _ in range(B - len(rows)):
-            slots.append(0)
-            outs.append([0] * L)
             for _ in range(L):
                 ids.append(self.ecfg.pad_token)
                 pos.append(0)
-                bts.append(null)
                 ctxs.append([eos] * k)
         inp = {
             "ids": self._h2d(torch.tensor(ids, dtype=I32)),
             "positions": self._h2d(torch.tensor(pos, dtype=I64)),
-            "slots": self._h2d(torch.tensor(slots, dtype=I64)),
-            "out_slots": self._h2d(torch.tensor(outs, dtype=I64).reshape(B, L)),
-            "block_tables": self._h2d(torch.stack(bts)),
         }
+        if "slots" not in have:
+            inp.update(self._decode_slots([r for r, _ in rows], B, L))
         if decode_pd.uses_g1(self.ecfg):  # G1: home slot slots[0] and the previous verify's committed count per request
             assert L == self.ecfg.mtp_k + 1, (L, self.ecfg.mtp_k)
             g1 = decode_pd.g1_inputs([(r.slots or [r.slot])[0] for r, _ in rows], [r.g1_acc for r, _ in rows], B, L,
@@ -1193,8 +1263,9 @@ class Engine:
             inp["samp"] = self._h2d(torch.tensor(sm, dtype=torch.float32))
         return inp
 
-    def _mtp_decode_inputs(self, rows, R: int, C: int, hsrc) -> dict:
-        """rows: list of (req, position, token, hidden row) for this rank's group; padded to R rows."""
+    def _mtp_decode_inputs(self, rows, R: int, C: int, hsrc, seq_L: int = 1) -> dict:
+        """rows: list of (req, position, token, hidden row) for this rank's group; padded to R rows.
+        seq_L: consecutive rows per sequence (L for MTP pass 1, 1 for passes 2..k)."""
         d = self.dev
         ids, pos, bts, hr = [], [], [], []
         for r, p, t, h in rows:
@@ -1208,9 +1279,15 @@ class Engine:
             pos.append(0)
             bts.append(null)
             hr.append(0)
-        return {"mtp.ids": self._h2d(torch.tensor(ids, dtype=I32)), "positions": self._h2d(torch.tensor(pos, dtype=I64)),
-                "block_tables": self._h2d(torch.stack(bts)), "mtp.hrows": self._h2d(torch.tensor(hr, dtype=I64)),
-                "mtp.hsrc": hsrc}
+        inp = {"mtp.ids": self._h2d(torch.tensor(ids, dtype=I32)), "positions": self._h2d(torch.tensor(pos, dtype=I64)),
+               "block_tables": self._h2d(torch.stack(bts)), "mtp.hrows": self._h2d(torch.tensor(hr, dtype=I64)),
+               "mtp.hsrc": hsrc}
+        if getattr(self, "comp_slot_on", False):
+            assert R % seq_L == 0, (R, seq_L)
+            B_seq = R // seq_L
+            cs = [rows[b * seq_L][0].comp_slot if b * seq_L < len(rows) else 0 for b in range(B_seq)]
+            inp["comp_slots"] = self._h2d(torch.tensor(cs, dtype=I32))
+        return inp
 
     def _ple_setup(self, ecfg: EngineConfig, log) -> None:
         """Plan 57 Job E, prefill pools (host_kv_bytes > 0, window steps):
@@ -1332,6 +1409,7 @@ class Engine:
                     raise NotImplementedError("gdn_decode g1: prefill after a decode step (rid "
                                               f"{it[0].rid}: g1_acc {it[0].g1_acc}, slot {it[0].slot})")
         own = items[self.own]
+        own_start = own[0].seq_len if own is not None else 0
         # MoE row mask (host-built from items, identical on every rank): only the chunks' tokens get routed experts,
         # never the pad tail (past seq_end) or an idle group's rows (plan 49: their values come from stale memory)
         live = self._moe_live([len(it[1]) if it is not None else 0 for it in items], T, "prefill")
@@ -1353,6 +1431,11 @@ class Engine:
                   for v, it in zip(self._group_ids(self._finish(menv, "mtp.next_ids", T=T, C=C, B=1, rows=T)),
                                    items)]
             drafts = [[x] if x is not None else None for x in d1]
+        if getattr(self, "comp_slot_on", False) and own is not None and own[1]:
+            # Sync newly written prefill + mtp_prefill blocks into F3 `comp_slot` before `_more_drafts` / decode reads
+            pd_export.sync_comp_slot_from_paged(
+                self, own[0], own_start // BLOCK, -(-(own_start + len(own[1])) // BLOCK),
+                compile_fn=rt.compile, wait_fn=rt.wait)
         trace_out = None
         if trace and own is not None:
             trace_out = self._trace(env, torch.arange(len(own[1]), dtype=I64).to(self.dev), len(own[1]), "prefill")
@@ -1391,20 +1474,10 @@ class Engine:
             hsrc = menv[self.mtp_hidden]
             hr = list(range(len(groups_reqs[self.own])))
 
-    def decode_step(self, batches, B: int | None = None, C: int | None = None, trace: bool = False,
-                    sampling=None, accept=None, between=None):
-        """batches: per DP group a list of requests (each with next_tok, and drafts when mtp_k > 0). sampling: per
-        group a list aligned with batches[g] of (temperature, top_k, top_p, u) | None (greedy). accept: None (exact
-        acceptance: d_j accepted iff it equals the verify row's y_{j-1}), or per group a list aligned with batches[g]
-        of forced accepted-draft counts a (FLASHNEXT_MTP_ACCEPT=synthetic: the measure's frozen acceptance), clamped
-        to [0, len(r.drafts)]: the request commits [d1 .. da, y_a] whatever the drafts' values, with its KV, state slot
-        (slots[a]) and MTP pass-1 row (a) those of that commit; an entry None keeps that request's exact acceptance
-        (the P/D smoke's debug knob, plan 57). between: called after the step's launches, before its readback.
-        trace: also return the step's trace: True (per-layer streams and local logits at this group's requests' rows)
-        or "logits" (only the local logits, at all B x (k + 1) rows: one debug-logits shape per bucket, idle groups
-        included). Returns per group, per request the emitted tokens (1 .. k+1)."""
+    def _decode_begin(self, batches, B: int | None, C: int | None) -> tuple:
+        """A decode step's bucket B, context bucket C and this group's rows [(req, L verify tokens)], after allocating
+        and checking every request's writable span (decode_step; the lookahead loop's decode_launch)."""
         assert len(batches) == self.n_groups
-        self._hold = []
         k = self.ecfg.mtp_k
         L = k + 1
         nmax = max(len(b) for b in batches)
@@ -1428,6 +1501,24 @@ class Engine:
         # its real drafts; MTP pass 1 then gives it k drafts again
         rows = [(r, ([r.next_tok] + list(r.drafts) + [(r.drafts or [r.next_tok])[-1]] * (k - len(r.drafts)))[:L])
                 for r in batches[self.own]]
+        return B, C, rows
+
+    def decode_step(self, batches, B: int | None = None, C: int | None = None, trace: bool = False,
+                    sampling=None, accept=None, between=None):
+        """batches: per DP group a list of requests (each with next_tok, and drafts when mtp_k > 0). sampling: per
+        group a list aligned with batches[g] of (temperature, top_k, top_p, u) | None (greedy). accept: None (exact
+        acceptance: d_j accepted iff it equals the verify row's y_{j-1}), or per group a list aligned with batches[g]
+        of forced accepted-draft counts a (FLASHNEXT_MTP_ACCEPT=synthetic: the measure's frozen acceptance), clamped
+        to [0, len(r.drafts)]: the request commits [d1 .. da, y_a] whatever the drafts' values, with its KV, state slot
+        (slots[a]) and MTP pass-1 row (a) those of that commit; an entry None keeps that request's exact acceptance
+        (the P/D smoke's debug knob, plan 57). between: called after the step's launches, before its readback.
+        trace: also return the step's trace: True (per-layer streams and local logits at this group's requests' rows)
+        or "logits" (only the local logits, at all B x (k + 1) rows: one debug-logits shape per bucket, idle groups
+        included). Returns per group, per request the emitted tokens (1 .. k+1)."""
+        self._hold = []
+        k = self.ecfg.mtp_k
+        L = k + 1
+        B, C, rows = self._decode_begin(batches, B, C)
         samp = sampling[self.own] if sampling is not None else None
         live = [len(b) * L for b in batches]  # real rows per group (the padding requests' rows get no experts)
         if getattr(self.ecfg, "decode_chain", None) is not None and k > 0 and not trace:
@@ -1485,8 +1576,11 @@ class Engine:
                 # acceptance, not under forced acceptance); rows past a are rejected (rewritten by the next step)
                 for jj in range(L):
                     mrows.append((r, old[id(r)] + jj, c[jj] if jj < len(c) else y[jj], b * L + jj))
-            menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(mrows, B * L, C, env[self.hidden]) |
-                                    {"moe_live": self._moe_live(live, B * L, "mtp_decode")})
+            mtp_in = (self._mtp_decode_inputs(mrows, B * L, C, env[self.hidden], seq_L=L)
+                      if getattr(self, "comp_slot_on", False)
+                      else self._mtp_decode_inputs(mrows, B * L, C, env[self.hidden]))
+            menv = self.run_regions(("mtp_decode", 1),
+                                    mtp_in | {"moe_live": self._moe_live(live, B * L, "mtp_decode")})
             mids = self._group_ids(self._finish(menv, "mtp.next_ids", B=B, rows=B * L, C=C))
             for g, reqs in enumerate(batches):
                 for b, r in enumerate(reqs):
@@ -1517,18 +1611,40 @@ class Engine:
         acceptance, MTP passes 1..k in one forward and ONE host read of `chain.out` (every group's verify ids,
         acceptance and next drafts). Same commits as the host path: [d1 .. da, y_a], state slot slots[a]; the
         device's exact acceptance is checked against the host's rule on the same ids (a mismatch raises). between:
-        decode_step's (after the chain's launches, before its one read)."""
+        decode_step's (after the chain's launches, before its one read). Its two halves are the lookahead loop's
+        (plan 68: decode_launch / decode_complete)."""
+        h = self._chain_launch(batches, rows, B, C, samp, accept)  # live == [len(b) * L]: `_chain_masks`
+        if between is not None:  # the caller's launches while the chain runs (plan 57's async import rounds)
+            between()
+        return self._chain_complete(h)
+
+    def _chain_launch(self, batches, rows, B: int, C: int, samp, accept, static=None) -> dict:
+        """Build the chain's inputs and launch its regions (no wait). static: the step's token-independent inputs
+        prepared ahead (decode_prepare: block tables, slots, MoE row masks), else built here. Returns the handle
+        `_chain_complete` reads."""
         k = self.ecfg.mtp_k
         L = k + 1
         mine = batches[self.own]
-        inp = self._decode_inputs(rows, B, L, C, samp=samp) | self._chain_inputs(
-            mine, B, None if accept is None else accept[self.own]) | {
-            "moe_live": self._moe_live(live, B * L, "decode"),
-            "chain.moe_live": self._moe_live([len(b) for b in batches], B, "mtp_decode")}
+        if static is None:
+            inp = self._decode_inputs(rows, B, L, C, samp=samp) | self._chain_masks(batches, B, L)
+        else:
+            inp = self._decode_dynamic(rows, B, L, C, samp=samp, have=static) | static
+        inp |= self._chain_inputs(mine, B, None if accept is None else accept[self.own])
         env = self.run_regions((prog.CHAIN_PHASE, L), inp)
-        if between is not None:  # the caller's launches while the chain runs (plan 57's async import rounds)
-            between()
-        res = self._finish(env, "chain.out", B=B, rows=B * L, C=C).reshape(self.world, -1)
+        return dict(env=env, batches=batches, B=B, C=C, L=L, accept=accept, fwd=getattr(self, "_fwd", None))
+
+    def _chain_masks(self, batches, B: int, L: int) -> dict:
+        """The chain's MoE row masks: the verify's (and MTP pass 1's) B x L rows, passes 2..k's B rows."""
+        return {"moe_live": self._moe_live([len(b) * L for b in batches], B * L, "decode"),
+                "chain.moe_live": self._moe_live([len(b) for b in batches], B, "mtp_decode")}
+
+    def _chain_complete(self, h: dict):
+        """Read the chain's one output and commit: per group, per request the emitted tokens."""
+        k = self.ecfg.mtp_k
+        batches, B, C, L, accept = h["batches"], h["B"], h["C"], h["L"], h["accept"]
+        if h["fwd"] is not None:  # this forward's record (another forward may have launched since: lookahead)
+            self._fwd = h["fwd"]
+        res = self._finish(h["env"], "chain.out", B=B, rows=B * L, C=C).reshape(self.world, -1)
         out = []
         for g, reqs in enumerate(batches):
             v = res[g * self.ecfg.tp].tolist()
@@ -1562,6 +1678,25 @@ class Engine:
                 r.drafts = [int(d_all[i * B + b]) for i in range(k)]
             out.append(og)
         return out
+
+    # ------------------------------------------------------------------ lookahead halves (plan 68: decode chain)
+    def decode_prepare(self, batches, B: int | None = None, C: int | None = None, pending=None) -> dict:
+        """A composed chain step's token-independent inputs, built while the previous step runs
+        (decode_lookahead.prepare)."""
+        return decode_lookahead.prepare(self, batches, B=B, C=C, pending=pending)
+
+    def decode_launch(self, batches, sampling=None, accept=None, prep=None, B: int | None = None,
+                      C: int | None = None) -> dict:
+        """Launch a chain step of the live rows after the previous step's read-back (decode_lookahead.launch)."""
+        return decode_lookahead.launch(self, batches, sampling=sampling, accept=accept, prep=prep, B=B, C=C)
+
+    def decode_complete(self, h: dict):
+        """The launched chain step's one read-back and commits (decode_step's result)."""
+        return decode_lookahead.complete(self, h)
+
+    def lookahead_self_test(self, log=None, **kw) -> dict:
+        """Start-up check of the lookahead order (decode_lookahead.self_test); raises on a mismatch."""
+        return decode_lookahead.self_test(self, log=log or self.log, **kw)
 
     def decode_test_rows(self) -> int:
         """Rows of the sharded decode kernels' start-up checks: the MTP verify's front rows, max bucket x (k + 1)
@@ -1635,8 +1770,10 @@ class Engine:
                         env = self.run_regions(("decode", L), self._decode_inputs([], n, L, C))
                         wait(env["next_ids"])
                         if self.ecfg.mtp and L > 1:
-                            menv = self.run_regions(("mtp_decode", 1),
-                                                    self._mtp_decode_inputs([], n * L, C, env[self.hidden]))
+                            mtp_in = (self._mtp_decode_inputs([], n * L, C, env[self.hidden], seq_L=L)
+                                      if getattr(self, "comp_slot_on", False)
+                                      else self._mtp_decode_inputs([], n * L, C, env[self.hidden]))
+                            menv = self.run_regions(("mtp_decode", 1), mtp_in)
                             wait(menv["mtp.next_ids"])
                             if self.ecfg.mtp_k > 1:
                                 e2 = self.run_regions(("mtp_decode", 1),

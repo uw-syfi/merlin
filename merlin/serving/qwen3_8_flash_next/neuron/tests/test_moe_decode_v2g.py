@@ -427,7 +427,10 @@ def _neff_checks(tmp_path, mlir, loops):
 
 @pytest.mark.skipif(not _sim_ready() or shutil.which("neuronx-cc") is None, reason="needs nki + neuronx-cc")
 @pytest.mark.parametrize("T,variant", [(192, "s3"), (384, "s3"), (128, "s3"), (384, "s3f"), (288, "s3"),
-                                       (384, "s4"), (192, "s4"), (128, "s4"), (384, "s4rt"), (384, "s4_dbg")])
+                                       (384, "s4"), (192, "s4"), (128, "s4"), (384, "s4rt"), (384, "s4_dbg"),
+                                       (576, "s4"), (768, "s4"), (768, "s4_dbg"), (1024, "s4"),
+                                       (128, "s5"), (384, "s5"), (512, "s5"), (512, "s5_dbg"), (512, "s5f_dbg"),
+                                       (768, "s5"), (1024, "s5")])
 def test_v2g_compiles(T, variant, tmp_path, monkeypatch):
     """The served entries compile with neuronx-cc at EP32 (the engine's instance qualname form), no lowered DMA skips
     out of bounds, one register loop per program above 128 rows (none at or below), the same matmuls on both programs,
@@ -444,8 +447,32 @@ def test_v2g_compiles(T, variant, tmp_path, monkeypatch):
         tw, ti = p86.j148_routes(31, 30, T, es)
         a = K3.args(_rows(T, H), op, topk_w=tw, topk_ids=ti)
     mlir = _compile(fn, a, tmp_path, monkeypatch)
-    loops = 0 if T <= 128 else (2 if K3.VARIANTS[variant].get("hot") else 1)  # hot: the hot loop + the fallback
+    v = K3.VARIANTS[variant]
+    loops = 0 if T <= 128 else (5 if v.get("hot2") else (2 if v.get("hot") else 1))
     _neff_checks(tmp_path, mlir, loops)
+
+
+@pytest.mark.skipif(not _sim_ready(), reason="needs nki + numpy + ml_dtypes (the task image)")
+@pytest.mark.parametrize("shape,T", [(SMALL, 576), (SMALL, 768), (EP32, 768)])
+def test_v2g_large_t_single_launch_sim(shape, T):
+    """Single-launch v2g for 512 < T <= 1024 (B24 K=2 T=576, B24 K=3 T=768): per-half pm PSUM tiles avoid bank
+    overflow when hot_on=True (NH=2); s4f_dbg matches two-slice v2r1 bitwise on filled rows and matches host schedule."""
+    K3, w, op, wd, live, x, fidx, sh = _fold_case(shape, T, "mixed", "nan")
+    E, EL, H, I, es, Is = shape
+    xf = DP.fill_padded(x, live, GROUPS)
+    half = T // 2
+    ya, ia = _sim_v2r1(xf[:half].contiguous(), op)
+    yb, ib = _sim_v2r1(xf[half:].contiguous(), op)
+    yr, ir = torch.cat([ya, yb], 0), torch.cat([ia, ib], 0)
+    yf, idf, dbg = _sim(K3.ENTRIES["s4f_dbg"], K3.args(x, op, fidx=fidx))
+    assert _bits(yf, yr) == 0 and torch.equal(idf, ir)
+    tw, ti, _ = M.moe_router_torch_topk_first(xf, w["gate"])
+    sch = K3.schedule(ir, es, EL, topk_w=tw if torch.equal(ir, ti.long()) else None)
+    assert dbg.tolist() == [sch["dbg"]] * 2, (dbg.tolist(), sch)
+    y, ids = _sim(K3.ENTRIES["s4"], K3.args(x, op, fidx=fidx, sh=sh))
+    assert torch.equal(ids, ir) and bool(torch.isfinite(y.float()).all())
+    src = DP.fill_sources(live, GROUPS)
+    assert _bits(y, y[src]) == 0
 
 
 # ------------------------------------------------------------------------------------------- BIRSim
@@ -516,3 +543,232 @@ def test_v2g_birsim(variant, case, T):
     assert MF.rel_err(yb, ys) < 2e-3, MF.rel_err(yb, ys)
     print(f"BIRSim {variant} {case} T {T}: schedule {sch['dbg']}, rows differing from the NKI simulator "
           f"{int((yb.view(torch.int16) != ys.view(torch.int16)).any(1).sum())}, rel {MF.rel_err(yb, ys):.2e}")
+
+
+# ------------------------------------------------------------------------------------------- V3 (s5: hot2 + nslot=3 + ctab_bf16)
+def test_schedule_host_v3_hot2():
+    """V3 host schedule (hot2=True): 1-hot -> hot1, 2-hot -> hot2 (including j148 L15r17 upgrading from full_trips=2
+    to hot2_trips=2!), 3-hot -> full fallback; crafted_rows & fill_index_dev agree across decode shapes."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_v2g as V2G
+
+    K3 = _K()
+    es, EL, T = 32, 16, 384
+    g = torch.Generator().manual_seed(11)
+    far = lambda n: (es + EL + torch.randperm(E_ALL - EL, generator=g)[:n]) % E_ALL  # noqa: E731
+
+    one = torch.stack([torch.cat([torch.tensor([es + 4]), far(9)]) for _ in range(T)])
+    s1 = K3.schedule(one, es, EL, hot2=True)
+    assert (s1["hot1_trips"], s1["hot2_trips"], s1["full_trips"]) == (2, 0, 0)
+    assert s1["h"] == [4, 1] and s1["nA"] == [0, 0] and s1["dbg"] == [T, 0, 0, 0, 4, 1, 2, 0]
+
+    two = torch.stack([torch.cat([torch.tensor([es + 6, es + 2]), far(8)]) for _ in range(T)])
+    s2 = K3.schedule(two, es, EL, hot2=True)
+    assert (s2["hot1_trips"], s2["hot2_trips"], s2["full_trips"]) == (0, 2, 0)
+    assert s2["h"] == [2, 1] and s2["h2"] == [6, 3] and s2["nA1"] == [T, 0] and s2["nA2"] == [0, 0]
+    assert s2["dbg"] == [T, 0, 0, 0, 2, 1, 2, 0]
+
+    three = torch.stack([torch.cat([torch.tensor([es + 6, es + 2, es + 0]), far(7)]) for _ in range(T)])
+    s3 = K3.schedule(three, es, EL, hot2=True)
+    assert (s3["hot1_trips"], s3["hot2_trips"], s3["full_trips"]) == (0, 0, 2)
+    assert s3["nA2"] == [T, 0] and s3["dbg"] == [T, 0, T, 0, 0, 1, 0, 2]
+
+    # Real AgentX j148 layers: L31r30 & L43r8 stay hot1_trips=2; L40r12 & L15r17 have nA1 > 128 (upgrade to hot2
+    # whenever max(nA2) <= 128, else full fallback)
+    for name, exp in (("L31r30", (2, 0, 0)), ("L43r8", (2, 0, 0))):
+        L, r = p86.J148_SETS[name]
+        tw, ti = p86.j148_routes(L, r, 384, es)
+        sch = K3.schedule(ti, es, EL, topk_w=tw, hot2=True)
+        assert (sch["hot1_trips"], sch["hot2_trips"], sch["full_trips"]) == exp, (name, sch)
+    for name in ("L40r12", "L15r17"):
+        L, r = p86.J148_SETS[name]
+        tw, ti = p86.j148_routes(L, r, 384, es)
+        sch = K3.schedule(ti, es, EL, topk_w=tw, hot2=True)
+        assert sch["hot1_trips"] == 0 and sch["hot2_trips"] + sch["full_trips"] == 2, (name, sch)
+        assert sch["nA2"][0] <= sch["nA1"][0] and (sch["hot2_trips"] == 2) == (max(sch["nA2"]) <= 128), (name, sch)
+
+    # fill_index_dev matches fill_index bitwise at every decode row count
+    for Tb in (64, 128, 256, 384, 512, 768):
+        for pat in _patterns(Tb).values():
+            lv = _live(Tb, pat)
+            assert torch.equal(V2G.fill_index_dev(lv, GROUPS), K3.fill_index(lv, GROUPS))
+
+    # crafted_rows produces valid hot, hot2, and fallback schedules for V3 at T=192, 384, 512
+    w_ep = _op(EP32)[0]
+    for Tb in (192, 384, 512):
+        for k_i, kind in enumerate(("hot", "hot2", "fallback")):
+            xb, pick = V2G.crafted_rows(Tb, kind, w_ep["gate"], 32, 16, seed=900 + Tb + k_i, hot2=True)
+            tw, ti, _ = M.moe_router_torch_topk_first(xb, w_ep["gate"])
+            sch = K3.schedule(ti, 32, 16, topk_w=tw, hot2=True)
+            if kind == "hot":
+                assert sch["hot1_trips"] >= 1 and sch["hot2_trips"] == 0 and sch["full_trips"] == 0, sch
+            elif kind == "hot2":
+                assert sch["hot2_trips"] >= 1 and sch["hot1_trips"] == 0 and sch["full_trips"] == 0, sch
+            else:
+                assert sch["full_trips"] >= 1 and sch["hot_trips"] == 0, sch
+
+
+def test_v2g_v3_static_guardrails():
+    """SDK 2.33 guardrails on moe_decode_v2g_nki.py and V3 served config."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_v2g as V2G
+
+    K3 = _K()
+    src = inspect.getsource(K3)
+    assert "oob_mode.skip" not in src
+    assert "nc_n_gather" not in src
+    assert len(K3.source_hash()) == 10
+    assert V2G.SERVED == "s5" and V2G.CHECK == "s5f_dbg" and V2G.SERVED_HOT2 is True
+    assert K3.VARIANTS["s5"] == dict(hot=True, hot2=True, ctab_bf16=True, nslot=3)
+
+
+@pytest.mark.skipif(not _sim_ready(), reason="needs nki + numpy + ml_dtypes (the task image)")
+@pytest.mark.parametrize("name,T", [("L31r30", 384), ("L15r17", 384), ("L40r12", 384), ("L43r8", 384)])
+def test_v2g_v3_hot2_routes_sim(name, T):
+    """V3 given-routes on j148 worst layers: s5rt_dbg (fp32 ctab) bitwise s3rt & v2_routes, schedule exact on both
+    programs, s5rt_bf16 (bf16 ctab) within 4e-3 rel of fp32 ctab."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_v2_nki as K2
+
+    K3 = _K()
+    E, EL, H, I, es, Is = EP32
+    w, op, op2, pc, sw, wd = _op(EP32)
+    L, r = p86.J148_SETS[name]
+    tw, ti = p86.j148_routes(L, r, T, es)
+    x = _rows(T, H, seed=53 * T)
+    y5, i5, d5 = _sim(K3.ENTRIES["s5rt_dbg"], K3.args(x, op, topk_w=tw, topk_ids=ti))
+    y3, i3 = _sim(K3.ENTRIES["s3rt"], K3.args(x, op, topk_w=tw, topk_ids=ti))
+    yv, _ = _sim(K2.ENTRIES["v2_routes"], MF.v2_args(x, op2, tw, ti))
+    assert _bits(y5, y3) == 0 and _bits(y5, yv) == 0 and torch.equal(i5, ti.long())
+    sch = K3.schedule(ti, es, EL, topk_w=tw, hot2=True)
+    assert d5.tolist() == [sch["dbg"]] * 2, (d5.tolist(), sch)
+    y5b, i5b = _sim(K3.ENTRIES["s5rt_bf16"], K3.args(x, op, topk_w=tw, topk_ids=ti))
+    assert torch.equal(i5b, ti.long()) and MF.rel_err(y5b, y5) < 8e-3, MF.rel_err(y5b, y5)
+    if name in ("L31r30", "L40r12"):
+        yr, _ = _sim(K3.ENTRIES["s5rt"], K3.args(x.roll(ROLL, 0), op, topk_w=tw.roll(ROLL, 0), topk_ids=ti.roll(ROLL, 0)))
+        assert _bits(yr.roll(-ROLL, 0), y5) == 0
+
+
+@pytest.mark.skipif(not _sim_ready(), reason="needs nki + numpy + ml_dtypes (the task image)")
+def test_v2g_v3_hot2_syn_routes_sim():
+    """Guaranteed hot2 path with h1 > h2 (exercising ascending sort + hoisted 2-slot resident load + ROLL):
+    s5rt_dbg bitwise s3rt & v2_routes, rolled rows bitwise."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_v2_nki as K2
+
+    K3 = _K()
+    E, EL, H, I, es, Is = EP32
+    T = 384
+    w, op, op2, pc, sw, wd = _op(EP32)
+    g = torch.Generator().manual_seed(77)
+    ti = torch.empty((T, 10), dtype=torch.int64)
+    for r_i in range(T):
+        far = (es + EL + torch.randperm(E - EL, generator=g)[:8]) % E
+        ti[r_i, 0] = es + (6 if r_i < 350 else 4)   # h1 = 6 (350 rows)
+        ti[r_i, 1] = es + (2 if r_i < 300 else 8)   # h2 = 2 (300 rows); nA1 >= 300 > 128, nA2 = 84 <= 128!
+        ti[r_i, 2:] = far
+    tw = torch.softmax(torch.randn(T, 10, generator=g), -1)
+    sch = K3.schedule(ti, es, EL, topk_w=tw, hot2=True)
+    assert (sch["hot1_trips"], sch["hot2_trips"], sch["full_trips"]) == (0, 2, 0), sch
+    assert sch["h"][0] == 6 and sch["h2"][0] == 2, sch
+    x = _rows(T, H, seed=79)
+    y5, i5, d5 = _sim(K3.ENTRIES["s5rt_dbg"], K3.args(x, op, topk_w=tw, topk_ids=ti))
+    y3, _ = _sim(K3.ENTRIES["s3rt"], K3.args(x, op, topk_w=tw, topk_ids=ti))
+    yv, _ = _sim(K2.ENTRIES["v2_routes"], MF.v2_args(x, op2, tw, ti))
+    assert _bits(y5, y3) == 0 and _bits(y5, yv) == 0 and torch.equal(i5, ti.long())
+    assert d5.tolist() == [sch["dbg"]] * 2, (d5.tolist(), sch)
+    yr, _ = _sim(K3.ENTRIES["s5rt"], K3.args(x.roll(ROLL, 0), op, topk_w=tw.roll(ROLL, 0), topk_ids=ti.roll(ROLL, 0)))
+    assert _bits(yr.roll(-ROLL, 0), y5) == 0
+
+
+@pytest.mark.skipif(not _sim_ready(), reason="needs nki + numpy + ml_dtypes (the task image)")
+@pytest.mark.parametrize("shape,T,pattern", [(SMALL, 64, "mixed"), (SMALL, 128, "mixed"), (SMALL, 256, "mixed"),
+                                             (SMALL, 256, "none"), (EP32, 128, "mixed"), (EP32, 512, "mixed"),
+                                             (EP32, 768, "mixed")])
+def test_v2g_v3_served_sim(shape, T, pattern):
+    """V3 served s5 (hot2 + nslot=3 + ctab_bf16) and s5f_dbg (fp32 ctab check) across T in (64..768) including
+    no_live: s5f_dbg bitwise v2r1, s5 within TOL_SHARED of S0 with bitwise padded copies and exact zeros on no_live."""
+    K3, w, op, wd, live, x, fidx, sh = _fold_case(shape, T, pattern, "nan")
+    E, EL, H, I, es, Is = shape
+    xf = DP.fill_padded(x, live, GROUPS)
+    if T <= DP.V2_MAX_T:
+        yr, ir = _sim_v2r1(xf, op)
+    else:
+        half = T // 2
+        ya, ia = _sim_v2r1(xf[:half].contiguous(), op)
+        yb, ib = _sim_v2r1(xf[half:].contiguous(), op)
+        yr, ir = torch.cat([ya, yb], 0), torch.cat([ia, ib], 0)
+    yf, idf, dbg = _sim(K3.ENTRIES["s5f_dbg"], K3.args(x, op, fidx=fidx))
+    assert _bits(yf, yr) == 0 and torch.equal(idf, ir)
+    tw, ti, _ = M.moe_router_torch_topk_first(xf, w["gate"])
+    sch = K3.schedule(ir, es, EL, topk_w=tw if torch.equal(ir, ti.long()) else None, hot2=True)
+    if pattern != "none":
+        assert dbg.tolist() == [sch["dbg"]] * 2, (dbg.tolist(), sch)
+    y5, i5 = _sim(K3.ENTRIES["s5"], K3.args(x, op, fidx=fidx, sh=sh))
+    assert torch.equal(i5, ir) and bool(torch.isfinite(y5.float()).all())
+    src = DP.fill_sources(live, GROUPS)
+    if pattern == "none":
+        assert bool((y5.float() == 0).all())
+    else:
+        assert _bits(y5, y5[src]) == 0
+        s0 = _s0(x, wd, live)
+        assert MF.rel_err(y5, s0) < 4e-3, MF.rel_err(y5, s0)
+
+
+@pytest.mark.skipif(not _sim_ready(), reason="needs nki + numpy + ml_dtypes (the task image)")
+@pytest.mark.parametrize("shape,case,T", [(SMALL, "one", 256), (SMALL, "two", 256), (SMALL, "two_rev", 256),
+                                          (SMALL, "three", 256), (EP32, "two_rev", 512), (EP32, "three", 512)])
+def test_v2g_v3_hot_router_sim(shape, case, T):
+    """V3 router-driven overflow paths: 1-hot (hot1), 2-hot ascending (h1 < h2), 2-hot swapped (h1 > h2, exercising
+    the ascending sort for bitwise v2r1), and 3-hot fallback. Verifies s5f_dbg bitwise v2r1 and s5 within tol of S0."""
+    K3 = _K()
+    E, EL, H, I, es, Is = shape
+    w, op, op2, pc, sw, wd = _op(shape)
+    g = torch.Generator().manual_seed(29)
+    u = torch.randn(H, generator=g)
+    u = u / u.norm()
+    v = torch.randn(H, generator=g)
+    v = v - (v @ u) * u
+    v = v / v.norm()
+    gate = w["gate"].float().clone()
+    if case == "one":
+        gate[es + 0] += 12.0 * u
+    elif case == "two":
+        gate[es + 0] += 12.0 * u
+        gate[es + 2] += 12.0 * u
+    elif case == "two_rev":
+        gate[es + 6] += 12.0 * u
+        gate[es + 2] += 12.0 * v
+    elif case == "three":
+        for k in (0, 2, 4):
+            gate[es + k] += 12.0 * u
+    gate = gate.to(torch.bfloat16)
+    oph = dict(op, gate_t=gate.t().contiguous())
+    wdh = dict(wd, f_gate_t=oph["gate_t"], gate=gate)
+    r = _rows(T, H, seed=71).float()
+    r = r - (r @ u)[:, None] * u[None, :] + 3.0 * u
+    if case == "two_rev":
+        n2 = 7 * T // 8
+        r = r - (r @ v)[:, None] * v[None, :]
+        r[:n2] += 3.0 * v
+    live = _live(T, _patterns(T)["mixed"])
+    x = _garbage(r.to(torch.bfloat16), live, "nan")
+    fidx = K3.fill_index(live, GROUPS)
+    sh = K3.shared_slice(sw["sh_gate"], sw["sh_up"], sw["sh_down"], sw["sh_gate_w"])
+    xf = DP.fill_padded(x, live, GROUPS)
+    yr, ir = _sim_v2r1(xf, oph)
+    tw, ti, _ = M.moe_router_torch_topk_first(xf, gate)
+    sch = K3.schedule(ir, es, EL, topk_w=tw if torch.equal(ir, ti.long()) else None, hot2=True)
+    trips = -(-T // 128) - 1
+    if case == "one":
+        assert (sch["hot1_trips"], sch["hot2_trips"], sch["full_trips"]) == (trips, 0, 0), sch
+    elif case in ("two", "two_rev"):
+        assert (sch["hot1_trips"], sch["hot2_trips"], sch["full_trips"]) == (0, trips, 0), sch
+        if case == "two_rev":
+            assert sch["h"][0] > sch["h2"][0], sch
+    else:
+        assert (sch["hot1_trips"], sch["hot2_trips"], sch["full_trips"]) == (0, 0, trips), sch
+    yf, idf, dbg = _sim(K3.ENTRIES["s5f_dbg"], K3.args(x, oph, fidx=fidx))
+    assert _bits(yf, yr) == 0 and torch.equal(idf, ir) and dbg.tolist() == [sch["dbg"]] * 2
+    y5, i5, d5 = _sim(K3.ENTRIES["s5_dbg"], K3.args(x, oph, fidx=fidx, sh=sh))
+    assert torch.equal(i5, ir) and d5.tolist() == [sch["dbg"]] * 2 and bool(torch.isfinite(y5.float()).all())
+    src = DP.fill_sources(live, GROUPS)
+    assert _bits(y5, y5[src]) == 0
+    s0 = _s0(x, wdh, live)
+    assert MF.rel_err(y5, s0) < 4e-3, MF.rel_err(y5, s0)

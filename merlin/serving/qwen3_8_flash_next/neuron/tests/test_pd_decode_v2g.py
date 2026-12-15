@@ -151,8 +151,28 @@ def test_block_hook_one_launch(monkeypatch):
     assert seen[0][4] and torch.equal(seen[0][2], K3.fill_index(live, GROUPS))
     s0 = DP.fused_moe_block(x, d, live, GROUPS, routed="fused_v2", tag="m1")
     assert y.dtype == torch.bfloat16 and torch.equal(y.view(torch.int16), s0.view(torch.int16))
-    with pytest.raises(ValueError, match="514 rows > 512"):
-        DP.fused_moe_block(torch.zeros(514, 512, dtype=torch.bfloat16), d, torch.ones(514), 2, routed="fused_v2g")
+    # T=768 (B24 K=3) also runs in ONE single v2g launch (MAX_T = 1024)
+    seen.clear()
+    T768 = 768
+    live768 = _live(T768, [96, 48, 0, 96, 12, 96, 0, 4])
+    x768 = (torch.randn(T768, 512, generator=g) * 2).to(torch.bfloat16)
+    x768[live768 < 0.5] = float("nan")
+    y768 = DP.fused_moe_block(x768, d, live768, GROUPS, routed="fused_v2g", tag="i2")
+    assert len(seen) == 1 and seen[0][:2] == (T768, "i2")
+    s0_768 = DP.fused_moe_block(x768, d, live768, GROUPS, routed="fused_v2", tag="i2")
+    assert torch.equal(y768.view(torch.int16), s0_768.view(torch.int16))
+    # 1024 < T <= 2048 (e.g. B32 K=4 -> T=1280): 2-slice fallback with distinct tags i2/i2b, even when first half is all-padded
+    seen.clear()
+    T1280 = 1280
+    live1280 = _live(T1280, [0, 0, 0, 0, 160, 80, 0, 4])
+    x1280 = (torch.randn(T1280, 512, generator=g) * 2).to(torch.bfloat16)
+    x1280[live1280 < 0.5] = float("nan")
+    y1280 = DP.fused_moe_block(x1280, d, live1280, GROUPS, routed="fused_v2g", tag="i2")
+    assert [(s[0], s[1], s[2].shape) for s in seen] == [(640, "i2", (640, 1)), (640, "i2b", (640, 1))]
+    assert bool(torch.isfinite(y1280.float()).all())
+    assert torch.equal(y1280[:640].view(torch.int16), y1280[640:641].expand(640, -1).view(torch.int16))
+    with pytest.raises(ValueError, match="1026 rows > 1024"):
+        DP.fused_moe_block(torch.zeros(1026, 512, dtype=torch.bfloat16), d, torch.ones(1026), 2, routed="fused_v2g")
 
 
 def test_engine_stages_launch_v2g(monkeypatch, tmp_path):
@@ -251,6 +271,29 @@ def test_self_test_on_host_stand_ins(monkeypatch):
     assert g[4]["rows_bitwise_s0"] == 256 and g[4]["zero_rows_nonzero"] == 0
     assert {t for _, t in calls} == set(V2G.TAGS)
     assert "sh" in DP._HOST_TEST  # released by the engine after the self-test (release_host_test)
+    DP.release_host_test()
+
+
+def test_self_test_large_t_on_host_stand_ins(monkeypatch):
+    """Startup self-test for B24 K=3 (T=768 > V2_MAX_T=512): v2 checks run at T<=512 while v2g runs single-launch
+    T=768 against 2-slice v2r1 inside f_ref."""
+    d, calls = _self_test_setup(monkeypatch)
+    r1_orig = MF.run_v2r1
+    r1_seen = []
+
+    def spy_r1(x, op, tag="i0"):
+        assert x.shape[0] <= DP.V2_MAX_T, f"v2r1 must stay <= 512, got {x.shape[0]}"
+        r1_seen.append((x.shape[0], tag))
+        return r1_orig(x, op, tag)
+
+    monkeypatch.setattr(MF, "run_v2r1", spy_r1)
+    out = DP.fused_self_test(d, "cpu", rows=(192, 384), groups=GROUPS, run=_runner, log=lambda *a: None, v2=True,
+                             decode_rows=(192, 384), v2g=True, v2g_rows=(192, 768))
+    g = [o for o in out if str(o.get("case", "")).startswith(("random", "hot", "fallback", "no_live", "v2g"))]
+    assert ("random", 768) in [(o["case"], o["T"]) for o in g]
+    assert ("v2g_region", 768) in [(o["case"], o["T"]) for o in g]
+    assert any(n == 768 for n, _ in calls)
+    assert any(n == 384 and tag == "i0b" for n, tag in r1_seen)
     DP.release_host_test()
 
 
@@ -393,6 +436,13 @@ def test_served_decode_rows_and_bench_construction():
     assert (built, B) == ((8, 16), 16) and rows(built) == [64, 128, 192, 384]
     assert BD.main_buckets(SimpleNamespace(main_b=0), ecfg.decode_buckets) == ((8, 16), 8)
     assert all(T <= K3.MAX_T for T in rows(built))
+    # B24 K=3 (T=768) and B32 K=3 (T=1024) also fit in ONE single v2g launch (MAX_T = 1024)
+    for prof_name, want_max_t in (("PD_DECODE_8C_B24_V2G_K3", 768), ("PD_DECODE_8C_B32_V2G_K3", 1024)):
+        ec2 = EngineConfig(**PROFILES[prof_name].engine_kwargs())
+        lay2 = prog.layout_of(ec2)
+        G2 = ec2.dp if lay2.split else 1
+        rs2 = sorted({lay2.slice_rows(b * n) * G2 for b in ec2.decode_buckets for n in (ec2.mtp_k + 1, 1)})
+        assert max(rs2) == want_max_t and all(T <= K3.MAX_T for T in rs2)
 
 
 def test_bench_p86_summary(tmp_path):

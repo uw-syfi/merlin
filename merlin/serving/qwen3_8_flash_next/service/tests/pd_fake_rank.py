@@ -59,6 +59,14 @@ def pd_fake_rank_main(rank: int, world: int, spec: RankSpec) -> None:
 
         eng.decode_pool_check = bad_pool_check
 
+    if opts.get("lookahead") and spec.role == "decode":  # plan 68's lookahead loop: the fake has the engine's halves
+        ecfg.decode_chain = "block"
+
+        def lookahead_self_test(log=print):
+            return dict(passed=True, fake=True, steps=0, prep=dict(eng.lookahead_stats), sync_equal=True)
+
+        eng.lookahead_self_test = lookahead_self_test
+
     def mtp_selftest(eng, log=None):
         rep = dict(fake=True, groups=eng.n_groups)
         if opts.get("mtp_selftest_fail"):  # a protocol failure as decode_pd.mtp_self_test raises it

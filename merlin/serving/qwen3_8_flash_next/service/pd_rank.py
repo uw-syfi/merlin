@@ -37,6 +37,7 @@ import os
 import time
 
 from . import flight, lifecycle, numa_place
+from . import pd_decode_lookahead as PDLA
 from .pd_decode_sched import PDDecodeScheduler, check_accept_hook, mtp_accept_mode, mtp_al
 from .pd_prefill_sched import GcMeter, PDPrefillScheduler
 from .rank import prepare_rank_process
@@ -404,6 +405,19 @@ def _bitwise_equal(a, b) -> bool:
                                                                           b.view(torch.uint8) if b.numel() else b))
 
 
+def _selftest_equal(eng, k: str, a, b) -> bool:
+    """Bitwise equality for selftest_import's round-trip check; for a TP-stream-sharded PLE conv pool, compares this
+    rank's owned stream slice (the pool stores only this rank's slice of the full wire tensor)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+    f = pd_wire.ple_shard_factor(eng.ecfg, getattr(getattr(eng, "cfg", None), "hc_count", 4))
+    if f > 1 and k.startswith("ple.") and k.endswith(".conv"):
+        c = a.shape[-1] // f
+        s = slice(eng.tp_rank * c, (eng.tp_rank + 1) * c)
+        return a.shape == b.shape and a.dtype == b.dtype and _bitwise_equal(a[..., s], b[..., s])
+    return _bitwise_equal(a, b)
+
+
 def selftest_export(eng, io: ArenaIO, log, aexp: AsyncExport | None = None) -> dict:
     """Prefill: export a 3-block request of every DP group through the compiled regions, wire round trip, schema.
     With the async hand-off (aexp): the export's two halves (gathers launched, then read back) give the same record
@@ -563,10 +577,12 @@ def synthetic_record(io: ArenaIO, tp_rank: int, c0: int, c1: int, seed: int, rid
         tok = (jb[:, None] * PR.BLOCK + torch.arange(PR.BLOCK)[None]) < c1
         for kind in ("k", "v"):
             a = arrays[f"kv.{L}.{kind}"]
-            a.masked_fill_(~tok.view(len(jb), PR.BLOCK, 1, 1).expand_as(a), 0)
+            m = tok.view(len(jb), PR.BLOCK, 1, 1).expand_as(a)
+            arrays[f"kv.{L}.{kind}"] = torch.where(m, a, torch.zeros_like(a))
         glast = jb[:, None] * PR.BLOCK + torch.arange(PR.GPB)[None] * PR.RATIO + PR.RATIO - 1
         a = arrays[f"kv.{L}.comp"]
-        a.masked_fill_(~(glast < c1 // PR.RATIO * PR.RATIO).view(len(jb), PR.GPB, 1).expand_as(a), 0)
+        m = (glast < c1 // PR.RATIO * PR.RATIO).view(len(jb), PR.GPB, 1).expand_as(a)
+        arrays[f"kv.{L}.comp"] = torch.where(m, a, torch.zeros_like(a))
     return dict(version=PR.VERSION, rid=rid, session=None, c0=c0, c1=c1, y1=0, drafts=[0], ngram_ctx=[0, 0],
                 temperature=0.0, top_k=0, top_p=1.0, seed=0, tp=io.tp, kv_shards=io.S, tp_rank=tp_rank), arrays
 
@@ -586,7 +602,7 @@ def selftest_import(eng, io: ArenaIO, log, aimp: AsyncImport | None = None) -> d
     try:
         if hasattr(eng, "export_request"):
             m2, back = eng.export_request(reqs[eng.own], c0, dict(session=None))
-            bad = [k for k in arrays if not _bitwise_equal(arrays[k], back[k])]
+            bad = [k for k in arrays if not _selftest_equal(eng, k, arrays[k], back[k])]
             if bad:
                 raise RuntimeError(f"hand-off self-test: import -> export differs in {bad[:4]}")
     finally:
@@ -609,7 +625,7 @@ def selftest_import(eng, io: ArenaIO, log, aimp: AsyncImport | None = None) -> d
                     break
             if hasattr(eng, "export_request"):
                 _, back2 = eng.export_request(job.r, c0, dict(session=None))
-                bad = [k for k in arrays if not _bitwise_equal(arrays[k], back2[k])]
+                bad = [k for k in arrays if not _selftest_equal(eng, k, arrays[k], back2[k])]
                 if bad:
                     raise RuntimeError(f"hand-off self-test: staged import -> export differs in {bad[:4]}")
         finally:
@@ -793,6 +809,9 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
             mtp_fn = decode_pd.mtp_self_test
         else:
             mtp_fn = mtp_selftest
+    # plan 68: the decode chain's one-step-lookahead loop (pd_decode_lookahead), and its start-up self-test
+    lookahead = role == "decode" and PDLA.enabled(eng, aimp is not None)
+    la_test = lookahead and SELFTEST and PDLA.selftest_mode() != "off"
 
     def pool_check():
         """Every QSA layer's k / v pools read through the decode kernel (Engine.decode_pool_check), first: it leaves
@@ -844,9 +863,12 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                 out["mtp_selftest"] = dict(ok=True, mode=mtp_mode, s=round(time.perf_counter() - t0, 1),
                                            report=_compact(rep))
                 log(f"MTP protocol self-test passed in {out['mtp_selftest']['s']} s")
+        if la_test:  # a mismatch raises: every rank serves the same loop
+            out["lookahead_selftest"] = PDLA.run_self_test(eng, log=log)
         return out
 
-    shapes = role_shapes(profile, role, block, mtp_selftest=mtp_fn is not None and mtp_selftest == "default")
+    shapes = role_shapes(profile, role, block,
+                         mtp_selftest=(mtp_fn is not None and mtp_selftest == "default") or la_test)
     ready = warm_rank(eng, ecfg, spec, block=block, barrier=barrier, log=log, shapes=shapes,
                       copy_regions=role == "prefill", before_barrier=selftest)
     ready["pd"] = dict(role=role, pool=spec.pool, geometry=io.geom, tp=io.tp, kv_shards=io.S,
@@ -857,6 +879,7 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                        async_handoff=dict(per_step=aimp.per_step, chunk_bytes=aimp.chunk_bytes,
                                           final_bytes=aimp.final_bytes, staging_bytes=aimp.staging_bytes)
                        if aimp is not None else dict(max_chunks=aexp.max_chunks) if aexp is not None else None)
+    ready["pd"]["lookahead"] = lookahead
     ready.update(extra_ready or {})
     # every rank's NUMA placement (node, allowed CPUs, memory policy: numa_place.place_rank at spawn), gathered once
     ready["numa"] = numa_place.pool_report(log)
@@ -889,16 +912,38 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     every = gc_sync_every(role)
     sgc = SyncGc(every, log=log if leader else None) if every else None
 
+    src = PDLA.lookahead_source(sched) if lookahead else None
+
     def stats():
         st = sched.stats()
         st["arena_io"] = dict(io.counters)
         st["gc"] = dict(gcm.summary(), sync_every=every)
+        if src is not None:
+            st["lookahead"] = src.stats()
         return st
 
     if leader:
         emit("stats", stats(), time.time())
     last = time.monotonic()
     set_phase(spec, lifecycle.PHASE_SERVING)
+    if src is not None:
+        def exchange_fl(idle: bool):
+            if fl is not None:
+                fl.stage("exchange")
+            return exch.exchange(idle)
+
+        def background():  # once per step, while the step runs on the device
+            nonlocal last
+            if sgc is not None:
+                if fl is not None:
+                    fl.stage("gc")
+                sgc.after_step(sched.counters["steps"])
+            if leader and time.monotonic() - last >= STATS_PERIOD_S:
+                emit("stats", stats(), time.time())
+                last = time.monotonic()
+
+        PDLA.serve(src, exchange_fl, background=background)
+        return
     while True:
         if fl is not None:
             fl.stage("exchange")

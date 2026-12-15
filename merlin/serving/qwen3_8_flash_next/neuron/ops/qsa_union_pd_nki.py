@@ -669,13 +669,17 @@ def qsa_union_attn_pd(q, k_pool, v_pool, recG, metaF, Vf, n_iter, variant):
                   and NR < PADROW, f"pools of 1024-element group rows (< {PADROW}): {tuple(k_pool.shape)} / "
                   f"{tuple(v_pool.shape)}")
     kernel_assert(nprog == 2, f"qsa_union_attn_pd: the LNC2 grid [2] ({nprog} programs)")
-    f32, bf16, i32, u32 = nl.float32, nl.bfloat16, nl.int32, nl.uint32
+    f32, bf16, i32, u32, fp8 = nl.float32, nl.bfloat16, nl.int32, nl.uint32, nl.float8_e4m3
+    kdt = fp8 if k_pool.dtype != bf16 else bf16
+    vdt = fp8 if v_pool.dtype != bf16 else bf16
+    k_in = k_pool if k_pool.dtype in (bf16, fp8) else k_pool.view(fp8)  # e4m3fn bytes (<= 240) read as Trainium e4m3
+    v_in = v_pool if v_pool.dtype in (bf16, fp8) else v_pool.view(fp8)
     vec, act, pe = nisa.engine.vector, nisa.engine.scalar, nisa.engine.tensor
     hw, sync = nisa.dge_mode.hwdge, nisa.engine.sync
     st_oob = nisa.oob_mode.error if sink else nisa.oob_mode.skip                       # o / m / l stores
     ga_oob = nisa.oob_mode.skip if form in (2, 3) else nisa.oob_mode.error             # K / V gathers (clamped)
     st_eng = act if form in (4, 5) else sync                                           # the stores' HWDGE queue
-    k_rows, v_rows = k_pool.reshape((NR, GW)), v_pool.reshape((NR, GW))
+    k_rows, v_rows = k_in.reshape((NR, GW)), v_in.reshape((NR, GW))
     KTW = NTOK * PMAX * UN    # columns of one head-dim half of an iteration's K^T: (tok, gathered row n = UN slot + j)
 
     if gather_only:
@@ -692,12 +696,12 @@ def qsa_union_attn_pd(q, k_pool, v_pool, recG, metaF, Vf, n_iter, variant):
     # viewed as 128-element half rows (a 2D index tile needs one contiguous source row per index: NCC_IBVF077); else
     # K rows
     if ktr:
-        Kt = [[nl.ndarray((PMAX, KTW), dtype=bf16, buffer=nl.sbuf) for _ in range(2)] for _ in range(2)]
+        Kt = [[nl.ndarray((PMAX, KTW), dtype=kdt, buffer=nl.sbuf) for _ in range(2)] for _ in range(2)]
         Ci = [[nl.ndarray((PMAX, NTOK * UN), dtype=u32, buffer=nl.sbuf) for _ in range(2)] for _ in range(2)]
-        kh_rows = k_pool.reshape((NR * 2 * NTOK, PMAX))   # half row 8 g + 2 tok + dt of group row g
+        kh_rows = k_in.reshape((NR * 2 * NTOK, PMAX))   # half row 8 g + 2 tok + dt of group row g
     else:
-        Ks = [nl.ndarray((PMAX, UN, GW), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
-    Vs = [nl.ndarray((PMAX, UN, GW), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
+        Ks = [nl.ndarray((PMAX, UN, GW), dtype=kdt, buffer=nl.sbuf) for _ in range(2)]
+    Vs = [nl.ndarray((PMAX, UN, GW), dtype=vdt, buffer=nl.sbuf) for _ in range(2)]
     G = [nl.ndarray((PMAX, UN), dtype=i32, buffer=nl.sbuf) for _ in range(2)]        # recG rows (2 ahead)
     Cg = [nl.ndarray((PMAX, UN), dtype=i32, buffer=nl.sbuf) for _ in range(2)]       # ... clamped to [0, NR - 1]
     for h, eng in ((0, vec), (1, nisa.engine.gpsimd)):  # stale / skipped slots: keep the buffers finite
@@ -709,6 +713,10 @@ def qsa_union_attn_pd(q, k_pool, v_pool, recG, metaF, Vf, n_iter, variant):
     if gather_only:
         junk = nl.ndarray((PMAX, 4), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=junk, value=0.0, engine=vec)
+        if kdt != bf16:
+            kb1 = nl.ndarray((PMAX, 1), dtype=bf16, buffer=nl.sbuf)
+        if vdt != bf16:
+            vb1 = nl.ndarray((PMAX, 1), dtype=bf16, buffer=nl.sbuf)
     if full:
         Mt = [nl.ndarray((TR + 1, U, KT), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]  # V rows + a ones row
         for h in range(2):
@@ -719,6 +727,8 @@ def qsa_union_attn_pd(q, k_pool, v_pool, recG, metaF, Vf, n_iter, variant):
         rbig = [nl.ndarray((PMAX, U), dtype=f32, buffer=nl.sbuf) for _ in range(2)]     # (1 - keep) RESET
         if not ktr:
             kT = [nl.ndarray((PMAX, 2, KT), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
+            if kdt != bf16:
+                kj_bf = nl.ndarray((PMAX, GW), dtype=bf16, buffer=nl.sbuf)
         qT = [nl.ndarray((PMAX, 2, PR), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
         p_sb = nl.ndarray((PR, KT), dtype=bf16, buffer=nl.sbuf)
         pT = nl.ndarray((PMAX, KT // PMAX, PR), dtype=bf16, buffer=nl.sbuf)
@@ -839,10 +849,14 @@ def qsa_union_attn_pd(q, k_pool, v_pool, recG, metaF, Vf, n_iter, variant):
         for s in range(NSUB):
             kT_ps = nl.ndarray((PMAX, 2, KC), dtype=bf16, buffer=nl.psum)  # one 2 KiB bank
             j = u * NSUB + s
+            kj_src = Ks[h][:, j, :]
+            if kdt != bf16:  # Trainium E4M3 -> BF16 (exact) before TensorE transpose
+                nisa.activation(dst=kj_bf, op=nl.copy, data=kj_src)
+                kj_src = kj_bf
             for dt in range(2):
                 for tok in range(NTOK):
                     nisa.nc_transpose(dst=kT_ps[:, dt, tok * PMAX:(tok + 1) * PMAX],
-                                      data=Ks[h][:, j, tok * D + dt * PMAX:tok * D + (dt + 1) * PMAX], engine=pe)
+                                      data=kj_src[:, tok * D + dt * PMAX:tok * D + (dt + 1) * PMAX], engine=pe)
             nisa.tensor_copy(dst=kT[u % 2][:, :, s * KC:(s + 1) * KC], src=kT_ps, engine=vec if s % 2 == 0 else act)
 
     def trip(h, u):
@@ -919,8 +933,15 @@ def qsa_union_attn_pd(q, k_pool, v_pool, recG, metaF, Vf, n_iter, variant):
         if gather_only:     # the stub consumes one element of each gathered buffer of this iteration
             for j in range(UN):
                 kj = Kt[h][j % 2][:, (j // 2) * PMAX * UN:(j // 2) * PMAX * UN + 1] if ktr else Ks[h][:, j, 0:1]
+                if kdt != bf16:
+                    nisa.activation(dst=kb1, op=nl.copy, data=kj)
+                    kj = kb1
+                vj = Vs[h][:, j, 0:1]
+                if vdt != bf16:
+                    nisa.activation(dst=vb1, op=nl.copy, data=vj)
+                    vj = vb1
                 nisa.tensor_tensor(dst=junk[:, 0:1], data1=junk[:, 0:1], data2=kj, op=nl.add, engine=vec)
-                nisa.tensor_tensor(dst=junk[:, 1:2], data1=junk[:, 1:2], data2=Vs[h][:, j, 0:1], op=nl.add, engine=vec)
+                nisa.tensor_tensor(dst=junk[:, 1:2], data1=junk[:, 1:2], data2=vj, op=nl.add, engine=vec)
         else:
             read_next(1 - h, 1)  # iteration cnt + 1's metadata and V tiles
             consts(h)

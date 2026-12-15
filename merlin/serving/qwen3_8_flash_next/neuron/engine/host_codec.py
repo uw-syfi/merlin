@@ -220,8 +220,11 @@ class PlaneCodec:
             seg += nb
 
 
-def kv_layout(unit_bytes: int) -> list:
-    """A block unit: bf16 words, the high byte coded."""
+def kv_layout(unit_bytes: int, kv_groups=None) -> list:
+    """A block unit: per-dtype segments when `kv_groups` [(word_bytes, seg_bytes)] is provided (e.g. FP8 E4M3
+    1-byte words with byte 0 coded, or mixed BF16 + FP8), else legacy single BF16 segment with high byte coded."""
+    if kv_groups:
+        return [(int(w), int(nb), (int(w) - 1,)) for w, nb in kv_groups if nb]
     return [(2, int(unit_bytes), (1,))]
 
 
@@ -317,6 +320,12 @@ def self_test(codec_kv: PlaneCodec, codec_state: PlaneCodec | None = None, sampl
                 parts.append((x.view(np.uint32) >> 16).astype(np.uint16).view(np.uint8))
             elif w == 4:
                 parts.append((rng.standard_normal(nb // 4) * 1e-2).astype(np.float32).view(np.uint8))
+            elif w == 1:
+                # realistic Trainium E4M3 byte distribution (exponent concentrated in 4..9, |v| <= 240)
+                sign = rng.integers(0, 2, nb, dtype=np.uint8) << 7
+                exp = np.clip(rng.normal(6.5, 1.5, nb).round().astype(np.int32), 0, 14).astype(np.uint8) << 3
+                man = rng.integers(0, 8, nb, dtype=np.uint8)
+                parts.append(sign | exp | man)
             else:
                 parts.append(rng.integers(0, 256, nb, dtype=np.uint8))
         cases.append((codec, np.concatenate(parts), "normal words"))
@@ -386,10 +395,10 @@ class CodedStore:
     def __init__(self, arena: np.ndarray, unit_bytes: int, state_groups, *, limit_bytes: int,
                  encode_threads: int = ENCODE_THREADS, ahead_threads: int = AHEAD_THREADS,
                  inline_threads: int = INLINE_THREADS, cache_bytes: int = CACHE_BYTES, state_slots: int = STATE_SLOTS,
-                 start: bool = True, log=print):
+                 start: bool = True, log=print, kv_groups=None):
         assert arena.dtype == np.uint8 and arena.ndim == 1 and arena.flags.c_contiguous
         self.unit_bytes = int(unit_bytes)
-        self.codec = {"b": PlaneCodec(kv_layout(unit_bytes))}
+        self.codec = {"b": PlaneCodec(kv_layout(unit_bytes, kv_groups=kv_groups))}
         st = state_layout(state_groups)
         self.codec["s"] = PlaneCodec(st) if st else None
         self.raw_len = {k: c.raw_len for k, c in self.codec.items() if c is not None}

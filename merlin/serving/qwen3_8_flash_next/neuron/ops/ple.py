@@ -110,6 +110,58 @@ def shard_ple_weights(weights: dict, rank: int = 0, size: int = 16, load_table: 
     return w
 
 
+def ple_tp_shard_factor(tp: int, hc: int = HC, enabled: bool = True) -> int:
+    """Stream-sharding factor for PLE dense ops across a TP group: returns `tp` when enabled and `tp > 1` divides
+    `hc` (e.g. TP4 -> 1 stream/rank, TP2 -> 2 streams/rank); else 1 (clean replicated fallback for tp=1 or tp=8)."""
+    return int(tp) if enabled and tp > 1 and hc % tp == 0 else 1
+
+
+def shard_ple_dense(weights: dict, tp_rank: int, tp: int, hc: int = HC, enabled: bool = True) -> dict:
+    """Stream-shard PLE dense weights across TP ranks (`tp_rank` owns streams `[tp_rank * hc_l, (tp_rank + 1) * hc_l)`).
+
+    Every per-stream weight (`key`, `norm_key`, `norm_query`, `norm_conv`, `conv`) is sliced along dim 0 by `1 / tp`;
+    `value` (`[H, 2560]`) stays replicated so `ple_post` needs only ONE small intra-chip TP `all_gather` at the end.
+    Table / hash entries (if present) are passed through unchanged. Returns a shallow copy untouched when disabled or
+    when `tp` does not divide `hc` (e.g. tp=1 or tp=8).
+    """
+    f = ple_tp_shard_factor(tp, hc, enabled)
+    if f == 1:
+        return dict(weights)
+    assert 0 <= tp_rank < f, (tp_rank, f)
+    hc_l = hc // f
+    H = weights["value"].shape[0]
+    assert weights["key"].shape[0] == hc * H, (weights["key"].shape, hc, H)
+    sl = slice(tp_rank * hc_l * H, (tp_rank + 1) * hc_l * H)
+    out = dict(weights)
+    for k in ("key", "norm_key", "norm_query", "norm_conv", "conv"):
+        if k in out and isinstance(out[k], torch.Tensor):
+            out[k] = out[k][sl].contiguous()
+    return out
+
+
+def ple_slice_streams(streams: torch.Tensor, tp_rank, tp: int) -> torch.Tensor:
+    """Select this TP rank's contiguous stream slice from replicated `streams` [..., HC * H] -> [..., HC * H // tp].
+    Accepts either a Python int or a [1] int64 device tensor `tp_rank` (so all TP ranks compile one identical NEFF)."""
+    C = streams.shape[-1]
+    assert C % tp == 0, (C, tp)
+    c_loc = C // tp
+    v = streams.reshape(*streams.shape[:-1], tp, c_loc)
+    if isinstance(tp_rank, int):
+        return v.select(-2, tp_rank).contiguous()
+    return v.index_select(-2, tp_rank.reshape(-1)).squeeze(-2)
+
+
+def ple_gather_streams(local: torch.Tensor, ag_tp: Callable, tp: int) -> torch.Tensor:
+    """All-gather per-rank stream slices `local` [..., C_loc] over TP (dim 0) -> [..., tp * C_loc] in stream order.
+    Materializes a fresh transposed buffer so the raw collective output is dead immediately (B05-safe)."""
+    lead = local.shape[:-1]
+    c_loc = local.shape[-1]
+    flat = local.reshape(-1, c_loc).contiguous()
+    N = flat.shape[0]
+    ag = ag_tp(flat)  # [tp * N, c_loc] rank-major: (tp, N, c_loc)
+    return ag.view(tp, N, c_loc).transpose(0, 1).contiguous().view(*lead, tp * c_loc)
+
+
 def to_device(w: dict, device) -> dict:
     return {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in w.items()}
 
@@ -241,6 +293,17 @@ def ple_post_torch(emb, streams, state, key_w, value_w, norm_key_w, norm_query_w
     gated, conv_in = ple_gate_torch(key, value, streams, norm_key_w, norm_query_w, norm_conv_w, eps, hc)
     conv, new_state = ple_short_conv_torch(conv_in, conv_w, state, dilation)
     return ple_residual_torch(streams, gated, conv), new_state
+
+
+def ple_post_sharded_torch(emb, streams, state, key_w, value_w, norm_key_w, norm_query_w, norm_conv_w, conv_w,
+                           tp_rank, tp: int, ag_tp: Callable, eps: float = EPS, hc: int = HC, dilation: int = 3):
+    """TP stream-sharded `ple_post_torch`: slices `streams` to this rank's `hc // tp` streams, runs the sharded
+    projections / gate / short conv / residual, and reassembles `[..., hc * H]` via one TP `all_gather`."""
+    assert hc % tp == 0 and tp > 1, (hc, tp)
+    s_loc = ple_slice_streams(streams, tp_rank, tp)
+    out_loc, new_state = ple_post_torch(emb, s_loc, state, key_w, value_w, norm_key_w, norm_query_w, norm_conv_w,
+                                        conv_w, eps=eps, hc=hc // tp, dilation=dilation)
+    return ple_gather_streams(out_loc, ag_tp, tp), new_state
 
 
 def ple_block_torch(input_ids, ngram_context, streams, state, w: dict, eos_token_id: int, eps: float = EPS,

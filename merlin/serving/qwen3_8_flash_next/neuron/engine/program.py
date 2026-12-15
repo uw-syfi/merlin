@@ -56,11 +56,14 @@ from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import lm_head as lm_head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prefill_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as ple_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_chunk_pd as qsa_ck
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 from merlin.serving.qwen3_8_flash_next.neuron.ops import sampling as samp_ops
 
@@ -343,6 +346,7 @@ class _Builder:
         self.rsag = seq_parallel(ecfg, phase)
         self.spr = ["positions", "tp_rank"] if self.rsag else []
         self.sharded = getattr(ecfg, "kv_shards", 1) > 1  # QSA cache stored once per TP group (qsa_sharded)
+        self.comp_slot = bool(not self.pre and qsa_sh._FPD.comp_slot_enabled(ecfg))
         self.sample_k = getattr(ecfg, "sample_k", 0)      # exact on-device sampling in the target head
         # varlen window prefill (EngineConfig.prefill_varlen "window"): rows per window, 0 = one chunk per group; the
         # P/D prefill's MTP step (pd_mtp) runs the same windows
@@ -355,6 +359,12 @@ class _Builder:
         # contiguous row groups of a world-gathered MoE block, each with its live rows first (fused decode MoE's
         # padded-row fill, decode_pd.fill_padded): the DP groups (split DP), else the one group
         self.moe_groups = self.lay.dp if self.lay.split else 1
+        # Hoist step-constant v2g fill_index_dev(moe_live, moe_groups) once per decode forward instead of 48x/step
+        self.v2g_fidx = bool(
+            phase == "decode"
+            and decode_pd.uses_v2g(ecfg)
+            and not (self.lay.split and getattr(ecfg, "moe_dispatch", "all_gather") == "all_to_all")
+        )
         self.moe_split = (self.pre and ecfg.granularity_for(phase) == "op"
                           and (self.imp["moe_routed"] in ("fp8", "fp8_gathered")
                                or getattr(moe_ops.IMPLS["routed_experts"].get(self.imp["moe_routed"]), "wstat_variant",
@@ -372,6 +382,10 @@ class _Builder:
         # back (one q gather, one kernel set over the windows, one merge and o_proj; the split buckets: 2 regions)
         self.chunk_front = bool(self.win and self.sharded and self.imp.get("qsa_front", "window") == "chunk")
         self.chunk_back = bool(self.win and self.sharded and self.imp.get("qsa_back", "window") == "chunk")
+        # clean-slate V2 QSA prefill front & back (ops/qsa_prefill_v2.py): fused streaming context-true dynamic front
+        # emitting compact sel_gid [1, T, 512] int32 + single-pass lean union back up to 262k (never split_back)
+        self.v2_front = bool(self.win and self.sharded and self.imp.get("qsa_front", "window") == "chunk_v2")
+        self.v2_back = bool(self.win and self.sharded and self.imp.get("qsa_back", "window") == "chunk_v2")
         # plan 60's split back (the stage list of a context bucket the union back serves in two key halves,
         # qsa_sh.union_pd_split; the engine's key ("prefill", 1, "h2")): per window a region per key half
         # (back_split_stages)
@@ -402,7 +416,8 @@ class _Builder:
         back (qsa_back "chunk": its union kernel set and its split halves h0 / h1 take the windows' seq_end), one-pass
         and at the split bucket. Other backs keep their calls (only the union kernels read seq_end)."""
         return bool(self.win and qsa_sh.UNION_PAD_ROWS
-                    and (self.imp.get("qsa_prefill_attn") == "union_pd" or self.chunk_back))
+                    and (self.imp.get("qsa_prefill_attn") in ("union_pd", "union_v2")
+                         or self.chunk_back or self.v2_back))
 
     def windows(self, env):
         """Varlen window prefill: [(w, row slice of window w)] over the step's T rows (static on shapes); per-window
@@ -618,6 +633,30 @@ class _Builder:
         self.add(f"{L}.qsa_select", "qsa_select", select, [sn, "positions", bt, "kv_shard", "tp_rank"],
                  [f"{L}.groups", f"{L}.valid"], i, "attn", 0)
 
+    def front_v2_stages(self, L, i):
+        """Clean-slate V2 chunk front as stages (front_split with qsa_front='chunk_v2'):
+        1. `qsa_proj`: per-window `_project_write` + one `write_kv` (NO `gather_context(comp)`).
+        2. `qsa_select`: fused K_SA_V2 + ag_kv + K_B2_EMIT_V2 + ag_tp -> compact `sel_gid [1, T, 512]` int32."""
+        Tw, W = self.win, max(self.ecfg.prefill_buckets) // self.win
+        cache, bt = f"qsa_cache.{L}", "block_table"
+        qn, gn, xn = (f"{L}.{k}" for k in ("q", "gate", "qidx"))
+
+        def proj(env):
+            assert env["positions"].shape[0] == W * Tw, (env["positions"].shape, W, Tw)
+            env[qn], env[gn], env[xn] = qsa_v2.prefill_front_v2_proj(
+                env[f"{L}.ax"], env[f"w.{L}.qsa"], env[cache], env["rope_tab"], env["positions"], env["seq_end"],
+                env[bt], env["kv_shard"], window=Tw)
+
+        def select(env):
+            env[f"{L}.groups"], env[f"{L}.valid"] = qsa_v2.prefill_front_v2_select(
+                env[xn], env[cache], env["positions"], env["seq_end"], env[bt], env["kv_shard"], env["tp_rank"],
+                ag=_ag_kv, ag_tp=_ag_tp, window=Tw)
+
+        self.add(f"{L}.qsa_proj", "qsa_proj", proj, [f"{L}.ax", f"w.{L}.qsa", cache, "rope_tab", "positions", "seq_end",
+                                                     bt, "kv_shard"], [qn, gn, xn], i, "attn", 0)
+        self.add(f"{L}.qsa_select", "qsa_select", select, [xn, cache, "positions", "seq_end", bt, "kv_shard",
+                                                           "tp_rank"], [f"{L}.groups", f"{L}.valid"], i, "attn", 0)
+
     def back_chunk_split_stages(self, L, i, qa) -> int:
         """Plan 70's chunk back at a split bucket (`split_back` with qsa_back "chunk"): two stages, each a region at
         every granularity (as `back_split_stages`'): `qsa_chunk_pd.prefill_back_chunk_h0` (the KV head's q and key
@@ -705,6 +744,58 @@ class _Builder:
                 ("map", "moe_map", mapping, [f"{n}.rec", w_name], tn),
                 ("experts", "moe_experts", experts, [f"{n}.rows", w_name] + tn, [f"{n}.part"])]
 
+    def prefill_v2_stages(self, L, n, w_name, x8=True):
+        """Track 2C moe_routed "fp8_prefill_v2" (ops/moe_prefill_v2.py):
+        x8=True (default V2.3): K1_v2 routes & quantizes own rows into ONE packed BF16 packet [S, 1328] -> ONE world
+        all_gather -> K2_v2 builds unified 2-bucket (M2+S1) V2.3 tables -> moe_prefill_v2 (`v2_fp8_r1`, native
+        contiguous K-major weights) runs unified experts returning chunk-tail [T + 256, H] BF16 for
+        world_block(tail=True, gather=False) reduce_scatter. Only ONE collective before experts and ONE strictly
+        after (pkt dead before RS -> zero B05 / j298 multi-collective clobber!).
+        x8=False ("fp8_prefill_v2_bf16"): BF16 rows from world_block(gather=True) + K1 + rec_ag + K2_v2_rec + v2_bf16_r1."""
+        x_name, world = f"{L}.mx", self.ecfg.world
+        tn = [f"{n}.v2_{k}" for k in moe_prefill_v2.TABLE_NAMES]
+        if x8:
+            def router_v2(env):
+                assert self.sp(env), "fp8_prefill_v2: the world gather of sequence-parallel slices"
+                env[f"{n}.pkt_own"] = moe_prefill_v2.route_pack(env[x_name], env[w_name])
+
+            def pkt_ag(env):
+                env[f"{n}.pkt"] = _all_gather(env[f"{n}.pkt_own"], "world")
+
+            def mapping_v2(env):
+                for k, t in zip(tn, moe_prefill_v2.tables_v2(env[f"{n}.pkt"], env["moe_live"], env[w_name], world)):
+                    env[k] = t
+
+            def experts_v2(env):
+                env[f"{n}.part"] = moe_prefill_v2.experts_v2(env[f"{n}.pkt"], env[w_name], [env[k] for k in tn],
+                                                             variant="v2_fp8_r1")
+
+            return [("router", "moe_router", router_v2, [x_name, w_name] + self.spr, [f"{n}.pkt_own"]),
+                    ("ag", "all_gather", pkt_ag, [f"{n}.pkt_own"], [f"{n}.pkt"]),
+                    ("map", "moe_map", mapping_v2, [f"{n}.pkt", "moe_live", w_name], tn),
+                    ("experts", "moe_experts", experts_v2, [f"{n}.pkt", w_name] + tn, [f"{n}.part"])]
+
+        def router_bf16(env):
+            assert self.sp(env), "fp8_prefill_v2_bf16: the world gather of sequence-parallel slices"
+            env[f"{n}.rec_own"] = moe_esplit_pd.route(env[x_name], env[w_name])
+
+        def rec_ag_bf16(env):
+            env[f"{n}.rec"] = _all_gather(env[f"{n}.rec_own"], "world")
+
+        def mapping_bf16(env):
+            for k, t in zip(tn, moe_prefill_v2.tables_v2(env[f"{n}.rec"], env["moe_live"], env[w_name], world,
+                                                         variant="k2_v2_rec")):
+                env[k] = t
+
+        def experts_bf16(env):
+            env[f"{n}.part"] = moe_prefill_v2.experts_v2(env[f"{n}.rows"], env[w_name], [env[k] for k in tn],
+                                                         variant="v2_bf16_r1")
+
+        return [("router", "moe_router", router_bf16, [x_name, w_name] + self.spr, [f"{n}.rec_own"]),
+                ("rec_ag", "all_gather", rec_ag_bf16, [f"{n}.rec_own"], [f"{n}.rec"]),
+                ("map", "moe_map", mapping_bf16, [f"{n}.rec", "moe_live", w_name], tn),
+                ("experts", "moe_experts", experts_bf16, [f"{n}.rows", w_name] + tn, [f"{n}.part"])]
+
     def moe_prefill(self, L, i, seg):
         """The prefill MoE over the world-gathered rows (all-gather dispatch): `moe_ops.moe_block` (router, routed,
         the shared expert's I_s / world slice on every row, fp32 sum, BF16) between the all-gather and the
@@ -723,9 +814,17 @@ class _Builder:
         stages = None
         # .get: a decode pool's prefill program (its warm-up and MTP self-test prefill) has moe_routed "fused_decode",
         # not a routed_experts impl (the dense branch below takes it); j255's decode ranks raised KeyError here
-        esplit = getattr(moe_ops.IMPLS["routed_experts"].get(imp["moe_routed"]), "esplit_pd", False)
-        x8 = getattr(moe_ops.IMPLS["routed_experts"].get(imp["moe_routed"]), "esplit_x8", False)
-        if esplit:  # plan 55's arm (ops/moe_esplit_pd.py): the block in a region of its own (one layer's kernels)
+        routed_fn = moe_ops.IMPLS["routed_experts"].get(imp["moe_routed"])
+        esplit = getattr(routed_fn, "esplit_pd", False)
+        x8 = getattr(routed_fn, "esplit_x8", False)
+        prefill_v2 = getattr(routed_fn, "prefill_v2", False)
+        v2_x8 = getattr(routed_fn, "prefill_v2_x8", False)
+        if prefill_v2:  # Track 2C unified prefill MoE V2: one layer's V2 kernels per region
+            assert own and self.rsag, "moe_routed fp8_prefill_v2: the sequence-parallel world block, shared own_rows"
+            seg += 1
+            stages = self.prefill_v2_stages(L, n, w_name, x8=v2_x8)
+            compute = None
+        elif esplit:  # plan 55's arm (ops/moe_esplit_pd.py): the block in a region of its own (one layer's kernels)
             assert own and self.rsag, "moe_routed fp8_esplit_pd: the sequence-parallel world block, shared own_rows"
             seg += 1
             stages = self.esplit_pd_stages(L, n, w_name, x8=x8)
@@ -801,15 +900,18 @@ class _Builder:
                 w_gu, w_down = moe_ops.expert_weights(w, rows.dtype)
                 return fn(rows, tw, tid, w_gu, w_down, w["expert_start"]).to(rows.dtype)
         elif imp["moe_routed"] in decode_pd.FUSED_IMPLS:  # PD_DECODE_8C's bench prefill: the dense XLA form of the
+            v2_lay = decode_pd.uses_v2_layout(self.ecfg)
+
             def compute(env, rows):                      # same operands (16 kernel launches in a region: NCC_INLA001)
                 return decode_pd.fused_moe_block(rows, env[w_name], env["moe_live"], self.moe_groups, imp["moe_shared"],
-                                                 routed="dense")
+                                                 routed="dense", v2_layout=v2_lay)
         else:
             def compute(env, rows):  # round 10: rows of idle DP groups (step input moe_live = 0.0) get no routed work
                 return moe_ops.moe_block(rows, env[w_name], imp["moe_router"], imp["moe_routed"], imp["moe_shared"],
                                          live=env["moe_live"])
         self.world_block(n, f"{L}.mx", out_name, compute, "moe_block", [w_name, "moe_live"], i, "mlp", seg,
-                         x_slice=self.rsag, dedup=False, stages=stages, tail=esplit, gather=not x8)
+                         x_slice=self.rsag, dedup=False, stages=stages, tail=(esplit or prefill_v2),
+                         gather=not ((esplit and x8) or (prefill_v2 and v2_x8)))
         if own:
             def shared_own(env):
                 w = env[w_name]
@@ -885,27 +987,32 @@ class _Builder:
         if pw and not self.pre:
             assert Lt == self.ecfg.mtp_k + 1, (Lt, self.ecfg.mtp_k)  # the window holds Ls + (k + 1) rows
 
-        def ple_post(env, L=L, src=prev, emb_name=emb_name):
+        ple_f = ple_ops.ple_tp_shard_factor(self.ecfg.tp, HC, getattr(self.ecfg, "ple_tp_shard", False))
+        hc_l = HC // ple_f
+        post_out = f"{L}.s_ple.local" if ple_f > 1 else f"{L}.s_ple"
+
+        def ple_post(env, L=L, src=prev, emb_name=emb_name, ple_f=ple_f, hc_l=hc_l, post_out=post_out):
             w = env[f"w.{L}.ple"]
             pool = env[f"ple_conv.{L}"]
             streams = self.tp_full(env, env[src])  # the dilated conv runs along the full chunk
-            C = streams.shape[-1]
+            s_work = ple_ops.ple_slice_streams(streams, env["tp_rank"], ple_f) if ple_f > 1 else streams
+            C = s_work.shape[-1]
             if self.pre:
                 sl = env["slot"]
-                s3 = streams.view(1, -1, C)
+                s3 = s_work.view(1, -1, C)
             else:
                 sl = env["slots"]
-                s3 = streams.view(-1, Lt, C)
+                s3 = s_work.view(-1, Lt, C)
             if pw and not self.pre:  # rows [acc, acc + Ls) of the home slot
                 state = decode_pd.ple_window_state(pool, env["ple_rows"], s3.shape[0])
             elif pw:  # a prefill chunk: rows 0..Ls-1 (acc 0)
                 state = pool[sl][:, :cfg.ple_conv_state_len]
             else:
                 state = pool[sl]  # [B, Ls, C]
-            emb = env[emb_name].to(streams.dtype).view(*s3.shape[:2], -1)
+            emb = env[emb_name].to(s_work.dtype).view(*s3.shape[:2], -1)
             key, value = ple_ops.ple_project_torch(emb, w["key"], w["value"])
             gated, conv_in = ple_ops.ple_gate_torch(key, value, s3, w["norm_key"], w["norm_query"],
-                                                    w["norm_conv"], eps, HC)
+                                                    w["norm_conv"], eps, hc_l)
             conv, new_state = ple_ops.ple_short_conv_torch(conv_in, w["conv"], state, cfg.ple_conv_dilation)
             Ls = state.shape[1]
             if self.pre:
@@ -924,40 +1031,51 @@ class _Builder:
                 full = torch.cat([state.to(conv_in.dtype), conv_in], dim=1)  # [B, Ls+Lt, C]
                 states = torch.stack([full[:, j + 1 : j + 1 + Ls] for j in range(Lt)], dim=1)  # [B, Lt, Ls, C]
                 pool[env["out_slots"].reshape(-1)] = states.reshape(-1, Ls, C).to(pool.dtype)
-            env[f"{L}.s_ple"] = self.my_slice(env, ple_ops.ple_residual_torch(s3, gated, conv).view_as(streams))
+            out = ple_ops.ple_residual_torch(s3, gated, conv).view_as(s_work)
+            env[post_out] = out if ple_f > 1 else self.my_slice(env, out)
 
-        def ple_post_windows(env, L=L, src=prev, emb_name=emb_name):
+        def ple_post_windows(env, L=L, src=prev, emb_name=emb_name, ple_f=ple_f, hc_l=hc_l, post_out=post_out):
             """Varlen windows: each window's dilated conv from its own slot (consecutive windows of one segment chain
             through the slot), the state at its last real row written back."""
             w = env[f"w.{L}.ple"]
             pool = env[f"ple_conv.{L}"]
             streams = self.tp_full(env, env[src])
-            C = streams.shape[-1]
-            emb_all = env[emb_name].to(streams.dtype)
+            s_work = ple_ops.ple_slice_streams(streams, env["tp_rank"], ple_f) if ple_f > 1 else streams
+            C = s_work.shape[-1]
+            emb_all = env[emb_name].to(s_work.dtype)
             outs = []
             for wi, rs in self.windows(env):
                 sl = env["slot"][wi:wi + 1]
-                s3 = streams[rs].view(1, -1, C)
+                s3 = s_work[rs].view(1, -1, C)
                 state = pool[sl]
                 emb = emb_all[rs].view(*s3.shape[:2], -1)
                 key, value = ple_ops.ple_project_torch(emb, w["key"], w["value"])
                 gated, conv_in = ple_ops.ple_gate_torch(key, value, s3, w["norm_key"], w["norm_query"],
-                                                        w["norm_conv"], eps, HC)
+                                                        w["norm_conv"], eps, hc_l)
                 conv, _ = ple_ops.ple_short_conv_torch(conv_in, w["conv"], state, cfg.ple_conv_dilation)
                 Ls = state.shape[1]
                 full = torch.cat([state[0].to(conv_in.dtype), conv_in[0]], dim=0)
                 pool[sl] = gdn_ops._gather_rows(full, env["n_valid"][wi:wi + 1], Ls)[None].to(pool.dtype)
                 outs.append(ple_ops.ple_residual_torch(s3, gated, conv).view(-1, C))
-            env[f"{L}.s_ple"] = self.my_slice(env, torch.cat(outs, 0))
+            out = torch.cat(outs, 0)
+            env[post_out] = out if ple_f > 1 else self.my_slice(env, out)
 
         reads = [prev, emb_name, f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
+        if ple_f > 1 and "tp_rank" not in reads:
+            reads.append("tp_rank")
         reads += ["slot", "n_valid"] if self.pre else ["slots", "out_slots"]
         reads += ["ple_rows"] if pw and not self.pre else []
         if self.win:
             assert not pw, "ple_window: one prefill chunk per group (no varlen windows)"
-            self.add(f"{L}.ple_post", "ple_post", ple_post_windows, reads + ["positions"], [f"{L}.s_ple"], i, "ple")
-            return f"{L}.s_ple"
-        self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [f"{L}.s_ple"], i, "ple")
+            self.add(f"{L}.ple_post", "ple_post", ple_post_windows, reads + ["positions"], [post_out], i, "ple")
+        else:
+            self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [post_out], i, "ple")
+        if ple_f > 1:
+            def ple_ag(env, L=L, f=ple_f, src_loc=post_out):
+                full = ple_ops.ple_gather_streams(env[src_loc], _ag_tp, f)
+                env[f"{L}.s_ple"] = self.my_slice(env, full)
+
+            self.add(f"{L}.ple_ag", "all_gather", ple_ag, [post_out] + self.spr, [f"{L}.s_ple"], i, "ple")
         return f"{L}.s_ple"
 
     # ---- deferred HC combine (hc_mix "nki_fused")
@@ -973,11 +1091,16 @@ class _Builder:
                  [src, yb, inj], [out], layer, part, seg)
 
     # ---- one decoder layer (GDN or QSA mixer + MoE), with HC mixes / combines
-    def layer(self, i, lw, prev):
+    def layer(self, i, lw, prev, compact_L: int = 0):
         cfg, imp, ecfg, phase = self.cfg, self.imp, self.ecfg, self.phase
         H, HC, eps = cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps
         L = f"L{i}"
         mix_fn, Lt = self.mix_fn, self.L
+        compact_front = bool(compact_L > 0)
+        if compact_front:
+            assert (lw["kind"] == "qsa" and self.sharded and not self.pre and not self.win
+                    and not self.rsag and not self.front_split and not self.split_back), (
+                i, lw["kind"], self.sharded, self.pre, self.win, self.rsag, self.front_split, self.split_back)
         if "ple" in lw:
             self.flush()
             prev = self.ple(i, L, prev)
@@ -1038,10 +1161,11 @@ class _Builder:
             elif decode_pd.uses_g1(ecfg):  # plan 46's G1: in_proj + deferred commit + core + out_proj, one kernel
                 assert Lt == ecfg.mtp_k + 1, (Lt, ecfg.mtp_k)  # the window holds 3 + (k + 1) rows
 
-                def gdn(env, L=L):
+                def gdn(env, L=L, g1t=decode_pd.g1_tag(i), g1v=getattr(ecfg, "gdn_g1_variant", "g1")):
                     env[f"{L}.ay_part"] = decode_pd.g1_gdn(
                         env[f"{L}.ax"], env[f"w.{L}.gdn"], env[f"gdn_win.{L}"], env[f"gdn_ssm.{L}"],
-                        env[f"gdn_pend.{L}"], env["g1_slots"], env["g1_crd"], env["g1_cwr"], env["g1_sel"], Lt)
+                        env[f"gdn_pend.{L}"], env["g1_slots"], env["g1_crd"], env["g1_cwr"], env["g1_sel"], Lt,
+                        tag=g1t, variant=g1v)
                 reads = [f"{L}.ax", f"w.{L}.gdn", f"gdn_win.{L}", f"gdn_ssm.{L}", f"gdn_pend.{L}", "g1_slots",
                          "g1_crd", "g1_cwr", "g1_sel"]
             else:
@@ -1057,8 +1181,16 @@ class _Builder:
             fw = [f"{L}.q", f"{L}.gate", f"{L}.groups", f"{L}.valid"]
             bt = "block_table" if self.pre else "block_tables"
             sel, sc = imp["qsa_select"], imp["qsa_scores"]
-            if self.win:  # varlen windows: one front / back per window, or plan 70's chunk front / back
-                if self.chunk_front:  # plan 70: the step's windows as one chunk front
+            if self.win:  # varlen windows: one front / back per window, chunk (plan 70), or clean-slate V2
+                if self.v2_front:
+                    def front(env, L=L):
+                        out = qsa_v2.prefill_front_v2(
+                            env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
+                            env["seq_end"], env["block_table"], env["kv_shard"], ag=_ag_kv, ag_tp=_ag_tp,
+                            tp_rank=env["tp_rank"], window=self.win)
+                        for n, t in zip(fw, out):
+                            env[n] = t
+                elif self.chunk_front:  # plan 70: the step's windows as one chunk front
                     def front(env, L=L):
                         out = qsa_ck.prefill_front_chunk(
                             env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
@@ -1078,7 +1210,14 @@ class _Builder:
                             qsa_sh.write_kv(env[f"qsa_cache.{L}"], [o[4] for o in outs])
                         for k, n in enumerate(fw):  # q, gate: [Tw, ...] rows; groups, valid: [1, Tw, ...]
                             env[n] = torch.cat([o[k] for o in outs], 0 if k < 2 else 1)
-                if self.chunk_back:  # plan 70: one union back over the step's windows
+                if self.v2_back:  # clean-slate V2 single-pass union back up to 262k
+                    def back(env, L=L, pad=self.pad_rows()):
+                        env[f"{L}.ay_part"] = qsa_v2.prefill_back_v2(
+                            env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
+                            env[f"qsa_cache.{L}"], env["positions"], env["block_table"], env["kv_shard"],
+                            env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, window=self.win,
+                            **({"seq_end": env["seq_end"]} if pad else {}))
+                elif self.chunk_back:  # plan 70: one union back over the step's windows
                     def back(env, L=L, pad=self.pad_rows()):
                         env[f"{L}.ay_part"] = qsa_ck.prefill_back_chunk(
                             env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
@@ -1115,12 +1254,65 @@ class _Builder:
                         env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_prefill_attn"])
                 fr = [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", "seq_end", bt, "kv_shard",
                       "tp_rank"]
+            elif compact_front:
+                cs_r = ["comp_slots"] if self.comp_slot else []
+
+                def front_write(env, L=L):
+                    q, gate, q_idx = qsa_sh.decode_front_write(
+                        env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
+                        env["block_tables"], env["kv_shard"], scores_impl=imp["qsa_decode_scores"],
+                        comp_slots=env.get("comp_slots"))
+                    env[f"{L}.q_all"], env[f"{L}.gate_all"], env[f"{L}.q_idx_all"] = q, gate, q_idx
+
+                def compact(env, L=L, src=prev, cL=compact_L):
+                    acc = env["chain.acc"]
+                    B = acc.shape[0]
+                    sel = torch.arange(B, device=acc.device) * cL + acc
+                    env[f"{L}.q"] = env[f"{L}.q_all"].index_select(0, sel)
+                    env[f"{L}.gate"] = env[f"{L}.gate_all"].index_select(0, sel)
+                    env[f"{L}.q_idx_c"] = env[f"{L}.q_idx_all"].index_select(0, sel)
+                    env["p1.positions"] = env["positions"].index_select(0, sel)
+                    lbt = env["block_tables"]
+                    env["p1.block_tables"] = lbt.reshape(B, cL, lbt.shape[-1])[:, 0].contiguous()
+                    env[f"p1.{src}"] = env[src].index_select(0, sel)
+                    env[f"p1.{L}.ainj"] = env[f"{L}.ainj"].index_select(0, sel)
+
+                def front_sel(env, L=L):
+                    groups, valid = qsa_sh.decode_front_select(
+                        env[f"{L}.q_idx_c"], env[f"qsa_cache.{L}"], env["p1.positions"], env["p1.block_tables"],
+                        env["kv_shard"], ag=_ag_kv, gid_tab=env["qsa_gid"],
+                        select_impl=imp["qsa_decode_select"], scores_impl=imp["qsa_decode_scores"], front_L=1,
+                        comp_slots=env.get("comp_slots"))
+                    env[f"{L}.groups"], env[f"{L}.valid"] = groups, valid
+
+                def back(env, L=L):
+                    env[f"{L}.ay_part"] = qsa_sh.decode_back(
+                        env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
+                        env[f"qsa_cache.{L}"], env["p1.positions"], env["p1.block_tables"], env["kv_shard"],
+                        env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"])
+
+                self.add(f"{L}.qsa_front_write", f"qsa_{qa}_front_write", front_write,
+                         [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard"] + cs_r,
+                         [f"{L}.q_all", f"{L}.gate_all", f"{L}.q_idx_all"], i, "attn", 0)
+                self.add("p1.chain.compact", "index_select", compact,
+                         ["chain.acc", f"{L}.q_all", f"{L}.gate_all", f"{L}.q_idx_all", "positions", bt, prev,
+                          f"{L}.ainj"],
+                         [f"{L}.q", f"{L}.gate", f"{L}.q_idx_c", "p1.positions", "p1.block_tables", f"p1.{prev}",
+                          f"p1.{L}.ainj"], i, "attn", 0)
+                self.add(f"{L}.qsa_front", f"qsa_{qa}_front", front_sel,
+                         [f"{L}.q_idx_c", f"qsa_cache.{L}", "p1.positions", "p1.block_tables", "kv_shard", "qsa_gid"]
+                         + cs_r,
+                         [f"{L}.groups", f"{L}.valid"], i, "attn", 0)
+                seg = 1
+                br = fw + [f"qsa_cache.{L}", "p1.positions", "p1.block_tables", "kv_shard", f"w.{L}.qsa"]
+                self.add(f"{L}.qsa_back", f"qsa_{qa}_back", back, br, [f"{L}.ay_part"], i, "attn", seg)
             else:
                 def front(env, L=L):
                     out = qsa_sh.decode_front(
                         env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
                         env["block_tables"], env["kv_shard"], ag=_ag_kv, gid_tab=env["qsa_gid"],
-                        select_impl=imp["qsa_decode_select"], scores_impl=imp["qsa_decode_scores"])
+                        select_impl=imp["qsa_decode_select"], scores_impl=imp["qsa_decode_scores"],
+                        comp_slots=env.get("comp_slots"))
                     for n, t in zip(fw, out):
                         env[n] = t
 
@@ -1129,19 +1321,22 @@ class _Builder:
                         env[f"{L}.q"], env[f"{L}.gate"], env[f"{L}.groups"], env[f"{L}.valid"],
                         env[f"qsa_cache.{L}"], env["positions"], env["block_tables"], env["kv_shard"],
                         env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"])
-                fr = [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard", "qsa_gid"]
-            br = fw + [f"qsa_cache.{L}", "positions", bt, "kv_shard", f"w.{L}.qsa"]
-            if self.pad_rows():  # plan 62 (g): the union back's pad mask (window / chunk) reads seq_end
-                br.append("seq_end")
-            if self.front_split:
-                (self.front_chunk_stages if self.chunk_front else self.front_stages)(L, i)
-            else:
-                self.add(f"{L}.qsa_front", f"qsa_{qa}_front", front, fr, fw, i, "attn", 0)
-            seg = 1
-            if self.split_back:
-                seg = (self.back_chunk_split_stages if self.chunk_back else self.back_split_stages)(L, i, qa)
-            else:
-                self.add(f"{L}.qsa_back", f"qsa_{qa}_back", back, br, [f"{L}.ay_part"], i, "attn", seg)
+                fr = ([f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard", "qsa_gid"]
+                      + (["comp_slots"] if self.comp_slot else []))
+            if not compact_front:
+                br = fw + [f"qsa_cache.{L}", "positions", bt, "kv_shard", f"w.{L}.qsa"]
+                if self.pad_rows():  # plan 62 (g): the union back's pad mask (window / chunk) reads seq_end
+                    br.append("seq_end")
+                if self.front_split:
+                    (self.front_v2_stages if self.v2_front else self.front_chunk_stages if self.chunk_front
+                     else self.front_stages)(L, i)
+                else:
+                    self.add(f"{L}.qsa_front", f"qsa_{qa}_front", front, fr, fw, i, "attn", 0)
+                seg = 1
+                if self.split_back:
+                    seg = (self.back_chunk_split_stages if self.chunk_back else self.back_split_stages)(L, i, qa)
+                else:
+                    self.add(f"{L}.qsa_back", f"qsa_{qa}_back", back, br, [f"{L}.ay_part"], i, "attn", seg)
         else:
             qnames = [f"{L}.q", f"{L}.gate", f"{L}.kn", f"{L}.vn", f"{L}.groups", f"{L}.valid"]
             if self.pre:
@@ -1189,18 +1384,20 @@ class _Builder:
         self.add(f"{L}.attn.ar", "all_reduce",
                  lambda env, L=L: env.__setitem__(f"{L}.ay", self.tp_reduce(env, env[f"{L}.ay_part"])),
                  [f"{L}.ay_part"] + self.spr, [f"{L}.ay"], i, "attn", seg)
+        post_prev = f"p1.{prev}" if compact_front else prev
+        post_ainj = f"p1.{L}.ainj" if compact_front else f"{L}.ainj"
         if self.fuse:  # attn combine + mlp mix in one kernel
-            def mlp_cmix(env, L=L, src=prev):
+            def mlp_cmix(env, L=L, src=post_prev, ainj=post_ainj):
                 env[f"{L}.s_attn"], env[f"{L}.mx"], env[f"{L}.minj"] = hc_ops.hc_combine_mix_nki(
-                    env[src], env[f"{L}.ay"], env[f"{L}.ainj"], env[f"w.{L}.mlp_hc"], eps, HC)
+                    env[src], env[f"{L}.ay"], env[ainj], env[f"w.{L}.mlp_hc"], eps, HC)
 
-            self.add(f"{L}.mlp_mix", "hc_combine_mix", mlp_cmix, [prev, f"{L}.ay", f"{L}.ainj", f"w.{L}.mlp_hc"],
+            self.add(f"{L}.mlp_mix", "hc_combine_mix", mlp_cmix, [post_prev, f"{L}.ay", post_ainj, f"w.{L}.mlp_hc"],
                      [f"{L}.s_attn", f"{L}.mx", f"{L}.minj"], i, "mlp", seg)
         else:
             self.add(f"{L}.attn_combine", "hc_combine",
-                     lambda env, L=L, src=prev: env.__setitem__(
-                         f"{L}.s_attn", hc_ops.hc_combine_torch(env[src], env[f"{L}.ay"], env[f"{L}.ainj"], HC)),
-                     [prev, f"{L}.ay", f"{L}.ainj"], [f"{L}.s_attn"], i, "attn", seg)
+                     lambda env, L=L, src=post_prev, ainj=post_ainj: env.__setitem__(
+                         f"{L}.s_attn", hc_ops.hc_combine_torch(env[src], env[f"{L}.ay"], env[ainj], HC)),
+                     [post_prev, f"{L}.ay", post_ainj], [f"{L}.s_attn"], i, "attn", seg)
 
             def mlp_mix(env, L=L):
                 x, inj = hc_ops.call_mix(mix_fn, env[f"{L}.s_attn"], env[f"w.{L}.mlp_hc"], eps, HC)
@@ -1219,14 +1416,16 @@ class _Builder:
 
             # padded rows (step input moe_live = 0.0: idle groups, a chunk's pad tail, decode padding requests) get
             # no routed-expert work, so real rows' expert schedule and fp32 sums do not depend on them (plan 49)
+            moe_live = "chain.moe_live" if compact_front else "moe_live"
+
             def moe_fn(tag):
-                def moe(env, rows, L=L):
+                def moe(env, rows, L=L, ml=moe_live):
                     if imp["moe_routed"] in decode_pd.FUSED_IMPLS:  # PD_DECODE_8C (engine/decode_pd.py)
-                        return decode_pd.fused_moe_block(rows, env[f"w.{L}.moe"], env["moe_live"], self.moe_groups,
+                        return decode_pd.fused_moe_block(rows, env[f"w.{L}.moe"], env[ml], self.moe_groups,
                                                          imp["moe_shared"], routed=decode_pd.routed_of(
-                                                             imp["moe_routed"]), tag=tag)
+                                                             imp["moe_routed"]), tag=tag, fidx=env.get("moe_fidx"))
                     return moe_ops.moe_block(rows, env[f"w.{L}.moe"], imp["moe_router"], imp["moe_routed"],
-                                             imp["moe_shared"], live=env["moe_live"])
+                                             imp["moe_shared"], live=env[ml])
 
                 # a later MTP pass (the decode chain's renamed stages) launches its own v2 instance
                 moe.with_prefix = lambda prefix: moe_fn(decode_pd.v2_tag(i, prefix))
@@ -1234,7 +1433,8 @@ class _Builder:
 
             moe = moe_fn(decode_pd.v2_tag(i))
 
-            self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", [f"w.{L}.moe", "moe_live"], i, "mlp",
+            moe_reads = [f"w.{L}.moe", moe_live] + (["moe_fidx"] if self.v2g_fidx else [])
+            self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", moe_reads, i, "mlp",
                              seg, x_slice=self.rsag, dedup=True)
         if self.fuse:  # deferred: fused into the next layer's attn mix, else flushed as a torch stage
             self.pending = (f"{L}.s_attn", f"{L}.my", f"{L}.minj", f"{L}.out", i, "mlp", seg)
@@ -1331,50 +1531,83 @@ class _Builder:
                  [src, hc_w] + (["last_row"] if self.pre and last_row else []) + self.spr, [f"{pre}sample"], layer,
                  "final")
         lm_fn = head_ops.IMPLS["lm_head_argmax"][imp["lm_head_argmax"]]
+        lm_mode = lm_head_ops.mode()
         sample_k = self.sample_k if out == "next_ids" else 0  # MTP draft heads stay greedy
-        argmax_fn = head_ops.IMPLS["argmax_local"][imp["lm_head_argmax"]]
-        cand = [f"{pre}top_v", f"{pre}top_i"] if sample_k else []
-
-        def lm_head(env):
-            w = env["w.head"]
-            if not sample_k:
-                env[f"{pre}max_v"], env[f"{pre}max_i"] = lm_fn(env[f"{pre}sample"], w["lm_head"], w["vocab_start"])
-                return
-            logits = F.linear(env[f"{pre}sample"], w["lm_head"])  # bf16, exactly what lm_head_argmax compares
-            env[f"{pre}max_v"], env[f"{pre}max_i"] = argmax_fn(logits, w["vocab_start"])
-            env[f"{pre}top_v"], env[f"{pre}top_i"] = samp_ops.local_topk(logits, sample_k, w["vocab_start"])
-
-        self.add(f"{pre}lm_head", "lm_head_argmax", lm_head, [f"{pre}sample", "w.head"],
-                 [f"{pre}max_v", f"{pre}max_i"] + cand, layer, "final")
-
-        def gather(env):
-            env[f"{pre}all_v"] = _all_gather(env[f"{pre}max_v"].reshape(1, -1))
-            env[f"{pre}all_i"] = _all_gather(env[f"{pre}max_i"].reshape(1, -1))
-            if sample_k:
-                tv, ti = env[f"{pre}top_v"], env[f"{pre}top_i"]
-                env[f"{pre}all_tv"] = _all_gather(tv.reshape(1, *tv.shape))
-                env[f"{pre}all_ti"] = _all_gather(ti.reshape(1, *ti.shape))
-
-        # The gather + combine run in their own region (seg 1) under split DP: inside the head region, with four TP
-        # groups gathering concurrently, the combine intermittently read a stale (value, index) pair and picked the
-        # runner-up token (identical hidden states, different ids across runs; logs/engine/full_test_dbg*.log).
         hs = 1 if self.lay.split else 0
-        acand = [f"{pre}all_tv", f"{pre}all_ti"] if sample_k else []
-        self.add(f"{pre}lm_head.ag", "all_gather", gather, [f"{pre}max_v", f"{pre}max_i"] + cand,
-                 [f"{pre}all_v", f"{pre}all_i"] + acand, layer, "final", hs)
         tgt = f"{out}.local" if self.lay.split else out
 
-        def combine(env):
-            ids = head_ops.argmax_combine(env[f"{pre}all_v"], env[f"{pre}all_i"])
-            if sample_k:
-                tv, ti = env[f"{pre}all_tv"], env[f"{pre}all_ti"]  # [tp, N, K]
-                n = tv.shape[1]
-                ids = samp_ops.sample_rows(tv.permute(1, 0, 2).reshape(n, -1), ti.permute(1, 0, 2).reshape(n, -1),
-                                           env["samp"], ids, sample_k)
-            env[tgt] = ids
+        if not sample_k:
+            def lm_head(env):
+                w = env["w.head"]
+                x = env[f"{pre}sample"]
+                if "lm_head_t" in w:
+                    if lm_head_ops.can_use_argmax(x, w["lm_head_t"], lm_mode, w_is_transposed=True):
+                        env[f"{pre}max_v"], env[f"{pre}max_i"] = lm_head_ops.lm_head_argmax_nki(
+                            x, w["lm_head_t"], w["vocab_start"], variant=lm_mode, w_is_transposed=True)
+                    else:
+                        env[f"{pre}max_v"], env[f"{pre}max_i"] = head_ops.argmax_local_torch(
+                            torch.matmul(x, w["lm_head_t"]), w["vocab_start"])
+                elif lm_mode == "direct" and lm_head_ops.can_use_argmax(x, w["lm_head"], lm_mode, w_is_transposed=False):
+                    env[f"{pre}max_v"], env[f"{pre}max_i"] = lm_head_ops.lm_head_argmax_nki(
+                        x, w["lm_head"], w["vocab_start"], variant="direct", w_is_transposed=False)
+                else:
+                    env[f"{pre}max_v"], env[f"{pre}max_i"] = lm_fn(x, w["lm_head"], w["vocab_start"])
 
-        self.add(f"{pre}argmax_combine", "argmax_combine", combine,
-                 [f"{pre}all_v", f"{pre}all_i"] + acand + (["samp"] if sample_k else []), [tgt], layer, "final", hs)
+            self.add(f"{pre}lm_head", "lm_head_argmax", lm_head, [f"{pre}sample", "w.head"],
+                     [f"{pre}max_v", f"{pre}max_i"], layer, "final")
+
+            def gather(env):
+                env[f"{pre}all_v"] = _all_gather(env[f"{pre}max_v"].reshape(1, -1))
+                env[f"{pre}all_i"] = _all_gather(env[f"{pre}max_i"].reshape(1, -1))
+
+            # The gather + combine run in their own region (seg 1) under split DP: inside the head region, with four TP
+            # groups gathering concurrently, the combine intermittently read a stale (value, index) pair and picked the
+            # runner-up token (identical hidden states, different ids across runs; logs/engine/full_test_dbg*.log).
+            self.add(f"{pre}lm_head.ag", "all_gather", gather, [f"{pre}max_v", f"{pre}max_i"],
+                     [f"{pre}all_v", f"{pre}all_i"], layer, "final", hs)
+
+            def combine(env):
+                env[tgt] = head_ops.argmax_combine(env[f"{pre}all_v"], env[f"{pre}all_i"])
+
+            self.add(f"{pre}argmax_combine", "argmax_combine", combine,
+                     [f"{pre}all_v", f"{pre}all_i"], [tgt], layer, "final", hs)
+        else:
+            # sample_k > 0: compute ONLY local_topk (no redundant argmax_local over [N, Vl]), pack (top_v, top_i) as
+            # raw int32 bits into ONE all_gather (eliminates 3 collectives + B05 multi-collective hazard), and derive
+            # exact lowest-id-tie-broken greedy_ids directly from the gathered candidates in combine.
+            def lm_head(env):
+                w = env["w.head"]
+                x = env[f"{pre}sample"]
+                if "lm_head_t" in w:
+                    env[f"{pre}top_v"], env[f"{pre}top_i"] = samp_ops.lm_head_local_topk(
+                        x, w["lm_head_t"], sample_k, w["vocab_start"], w_is_transposed=True)
+                else:
+                    env[f"{pre}top_v"], env[f"{pre}top_i"] = samp_ops.lm_head_local_topk(
+                        x, w["lm_head"], sample_k, w["vocab_start"], w_is_transposed=False)
+
+            self.add(f"{pre}lm_head", "lm_head_argmax", lm_head, [f"{pre}sample", "w.head"],
+                     [f"{pre}top_v", f"{pre}top_i"], layer, "final")
+
+            def gather(env):
+                tv, ti = env[f"{pre}top_v"], env[f"{pre}top_i"]
+                pack = torch.stack([tv.contiguous().view(torch.int32), ti.to(torch.int32)], dim=0)  # [2, N, K] int32
+                env[f"{pre}all_top"] = _all_gather(pack.reshape(1, *pack.shape))       # [tp, 2, N, K] int32
+
+            self.add(f"{pre}lm_head.ag", "all_gather", gather, [f"{pre}top_v", f"{pre}top_i"],
+                     [f"{pre}all_top"], layer, "final", hs)
+
+            def combine(env):
+                at = env[f"{pre}all_top"]                                              # [tp, 2, N, K] int32
+                tv = at.contiguous().view(torch.float32)[:, 0]                         # [tp, N, K] fp32
+                ti = at[:, 1]                                                          # [tp, N, K] int32
+                n = tv.shape[1]
+                cand_v = tv.permute(1, 0, 2).reshape(n, -1)                            # [N, tp * K]
+                cand_i = ti.permute(1, 0, 2).reshape(n, -1)                            # [N, tp * K]
+                _, greedy_ids = samp_ops.local_argmax_from_topk(cand_v, cand_i)
+                env[tgt] = samp_ops.sample_rows(cand_v, cand_i, env["samp"], greedy_ids, sample_k)
+
+            self.add(f"{pre}argmax_combine", "argmax_combine", combine,
+                     [f"{pre}all_top", "samp"], [tgt], layer, "final", hs)
         if self.lay.split:
             # every rank learns every DP group's ids (rows of rank g*tp belong to group g)
             self.add(f"{pre}ids.ag", "all_gather",
@@ -1388,6 +1621,11 @@ def build_stages(ecfg, cfg, weights, phase: str, L: int = 1, split_back: bool = 
     `_Builder.back_split_stages`; the engine's stage list for `qsa_sh.union_pd_split` context buckets)."""
     b = _Builder(ecfg, cfg, phase, L, split_back)
     b.embed("ids", "s.embed")
+    if b.v2g_fidx:
+        b.add("moe_fidx", "moe_fidx",
+              lambda env, g=b.moe_groups: env.__setitem__("moe_fidx", decode_pd._v2g().fill_index_dev(
+                  env["moe_live"], g)),
+              ["moe_live"], ["moe_fidx"], "embed", "embed")
     prev = "s.embed"
     for i, lw in weights["layers"].items():
         prev = b.layer(i, lw, prev)
@@ -1413,8 +1651,19 @@ def mtp_front_only_enabled(env=None) -> bool:
     return (os.environ if env is None else env).get(MTP_FRONT_ENV, "1").strip() != "0"
 
 
+MTP_P1_COMPACT_ENV = "FLASHNEXT_MTP_P1_COMPACT"
+
+
+def mtp_p1_compact_enabled(env=None) -> bool:
+    """FLASHNEXT_MTP_P1_COMPACT: on unless "0" (in decode_chain, compact MTP pass 1 from B*L -> B accepted rows
+    immediately after `Lmtp`'s KV/raw/comp cache writes; zero approximation, saves ~0.85-1.0 ms/step at B=16 K=3)."""
+    return (os.environ if env is None else env).get(MTP_P1_COMPACT_ENV, "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def build_mtp_stages(ecfg, cfg, weights, phase: str, select_rows: bool = True, split_back: bool = False,
-                     front_only: bool = False) -> list[Stage]:
+                     front_only: bool = False, compact_L: int = 0) -> list[Stage]:
     """MTP draft layer: rows t get (target hidden t, token t+1) at position t (reference/mtp.py).
 
     mtp_prefill: one chunk (hidden = the target prefill's last-layer streams `mtp.hsrc` [T, HC*H], tokens
@@ -1435,6 +1684,8 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str, select_rows: bool = True, s
     layer's QSA front (fill, embed, prelude, attn mix, front: the cache writes), none of the back, o_proj, MoE or
     head, and `mtp.next_ids` zeros of the head's shape ([world, W] under split DP), which no reader uses."""
     assert not (front_only and (split_back or phase != "mtp_prefill")), (phase, split_back)
+    assert not (compact_L and (front_only or split_back or phase != "mtp_decode")), (phase, compact_L, front_only,
+                                                                                    split_back)
     b = _Builder(ecfg, cfg, phase, split_back=split_back)
     assert not front_only or b.win, "front_only: the P/D prefill's MTP window step (EngineConfig.pd_mtp)"
     HC, eps = cfg.hc_count, cfg.rms_norm_eps
@@ -1465,7 +1716,7 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str, select_rows: bool = True, s
 
     b.add("mtp.prelude", "mtp_prelude", prelude, ["mtp.e", hname, "w.Lmtp.pre"] + b.spr, ["mtp.s0"], "mtp",
           "embed")
-    prev = b.layer("mtp", mw, "mtp.s0")
+    prev = b.layer("mtp", mw, "mtp.s0", compact_L=compact_L)
     if front_only:
         return _front_only(b.st, ecfg.world if b.lay.split else 0)
     b.head(prev, "w.Lmtp.final_hc", layer="mtp_final", out="mtp.next_ids")
@@ -1585,10 +1836,23 @@ def build_chain_stages(ecfg, cfg, weights, L: int) -> list[Stage]:
 
     st.append(Stage("chain.accept", "mtp_accept", accept, (y_loc, "drafts", "ndrafts", "acc_force"),
                     ("chain.acc", "mtp.ids"), "chain", "final"))
-    m1 = drop_id_gathers(build_mtp_stages(ecfg, cfg, weights, "mtp_decode", select_rows=False), "mtp.next_ids")
+    m1_base = drop_id_gathers(build_mtp_stages(ecfg, cfg, weights, "mtp_decode", select_rows=False), "mtp.next_ids")
+    compact_p1 = bool(
+        mtp_p1_compact_enabled()
+        and ecfg.kv_shards > 1
+        and not seq_parallel(ecfg, "mtp_decode")
+        and weights["mtp"]["kind"] == "qsa"
+    )
+    m1 = (
+        drop_id_gathers(
+            build_mtp_stages(ecfg, cfg, weights, "mtp_decode", select_rows=False, compact_L=L), "mtp.next_ids"
+        )
+        if compact_p1
+        else m1_base
+    )
     st += [_renamed(s, {"mtp.hsrc": hidden}) for s in m1]
-    made = {w for s in m1 for w in s.writes}
-    prev_ids, prev_h, prev_rows = "mtp.next_ids.local", mtp_hidden, L  # pass 1: B x L rows
+    made = {w for s in m1_base for w in s.writes}
+    prev_ids, prev_h, prev_rows = "mtp.next_ids.local", mtp_hidden, (1 if compact_p1 else L)
     for i in range(2, k + 1):
         p = f"p{i}."
 
@@ -1609,16 +1873,20 @@ def build_chain_stages(ecfg, cfg, weights, L: int) -> list[Stage]:
         m = {n: p + n for n in made} | {"mtp.ids": p + "mtp.ids", "mtp.hsrc": p + "mtp.hsrc",
                                         "positions": p + "positions", "block_tables": p + "block_tables",
                                         "moe_live": "chain.moe_live"}
-        st += [_renamed(s, m, prefix=p) for s in m1]
+        st += [_renamed(s, m, prefix=p) for s in m1_base]
         prev_ids, prev_h, prev_rows = p + "mtp.next_ids.local", p + mtp_hidden, 1
     later = tuple(f"p{i}.mtp.next_ids.local" for i in range(2, k + 1))
 
-    def pack(env):
+    def pack(env, compact_p1=compact_p1):
         acc = env["chain.acc"]
         B = acc.shape[0]
         y = env[y_loc]
-        sel = torch.arange(B, device=acc.device) * L + acc
-        parts = [y.reshape(-1), acc.to(y.dtype), env["mtp.next_ids.local"].index_select(0, sel).to(y.dtype)]
+        if compact_p1:
+            d1 = env["mtp.next_ids.local"].reshape(-1).to(y.dtype)
+        else:
+            sel = torch.arange(B, device=acc.device) * L + acc
+            d1 = env["mtp.next_ids.local"].index_select(0, sel).to(y.dtype)
+        parts = [y.reshape(-1), acc.to(y.dtype), d1]
         parts += [env[n].reshape(-1).to(y.dtype) for n in later]
         env["chain.out"] = _all_gather(torch.cat(parts).reshape(1, -1), "world")
 

@@ -75,6 +75,7 @@ FUSED_V2G_IMPL = "fused_decode_v2g"  # plan 86: the whole block (fill + v2 hot t
 FUSED_IMPLS = (FUSED_IMPL, FUSED_V2_IMPL, FUSED_V2G_IMPL)
 FUSED_T = 256  # moe_decode_fused_r1_nki.MAX_T: rows per kernel launch (T even, T / 2 <= 128 per LNC2 program)
 V2_MAX_T = 512  # moe_decode_fused_v2_nki.MAX_T
+V2G_MAX_T = 1024  # moe_decode_v2g_nki.MAX_T (single launch for B24 K=2/3 T=576/768 & B32 K=3 T=1024)
 FUSED_KEYS = ("f_gate_t", "f_e0", "f_w_gu", "f_c_gu", "f_w_dn", "f_c_dn")
 DROP_KEYS = ("w_gu", "w_gu_s", "w_down", "w_down_s")  # the checkpoint's block-scaled FP8 experts: not kept
 # the expert kernel's own tolerance (moe_fp8x8.x8_self_test / plan 50's p50 `x8_ok`): Frobenius rel < TOL_EMU and every
@@ -115,17 +116,40 @@ def uses_v2g(ecfg) -> bool:
     return ecfg.impls.get("moe_routed") == FUSED_V2G_IMPL
 
 
+def uses_v2_layout(ecfg) -> bool:
+    """True when the engine stores f_w_gu / f_w_dn in partition-major v2 layout (`moe_decode_fused.v2_operands`,
+    0 extra HBM bytes): active when moe_routed == 'fused_decode_v2g' and `moe_decode_v2g.SERVED_V2_LAYOUT`."""
+    if not uses_v2g(ecfg):
+        return False
+    try:
+        return bool(_v2g().SERVED_V2_LAYOUT)
+    except ModuleNotFoundError:
+        import os
+        name = os.environ.get("FLASHNEXT_V2G_SERVED", "s11_sc_sty_v2").strip() or "s11_sc_sty_v2"
+        return name.endswith("_v2")
 def routed_of(impl: str) -> str:
     """fused_moe_block's routed form of a moe_routed impl value."""
     return {FUSED_V2_IMPL: "fused_v2", FUSED_V2G_IMPL: "fused_v2g"}.get(impl, "fused")
 
 
+def v2_launch_rows(T: int, v2g: bool = False) -> int:
+    """World rows of one v2 / v2g kernel launch for T gathered rows.
+    v2g runs T <= V2G_MAX_T (1024) in ONE launch (B24 K=2/3 T=576/768, B32 K=3 T=1024); v2 splits 512 < T <= 1024."""
+    lim = V2G_MAX_T if v2g else V2_MAX_T
+    return T // 2 if lim < T <= 2 * lim and T % 4 == 0 else T
+
+
 def v2_tag(layer, prefix: str = "") -> str:
     """The v2 instance of a MoE block (moe_decode_fused.V2_TAGS): i(layer mod 4) for decoder layer `layer`, m1 for
-    the MTP layer, m2 for its later passes (the decode chain's stages renamed with prefix "p2.": program._renamed)."""
+    MTP pass 1, m2..m6 for MTP passes 2..6 (the decode chain's stages renamed with prefix "p2.".."p6.")."""
     if isinstance(layer, int):
         return f"i{layer % 4}"
-    return "m2" if prefix else "m1"
+    if prefix:
+        p = prefix.rstrip(".")
+        if p.startswith("p") and p[1:].isdigit():
+            return f"m{p[1:]}"
+        return "m2"
+    return "m1"
 
 
 def _mf():
@@ -153,18 +177,22 @@ def fused_host_operands(m: dict) -> dict:
     return dict(op=MF.fused_operands(w, wpc), wpc=wpc)
 
 
-def fused_device_weights(m: dict, device, keep_host: bool = False, v2g: bool = False) -> dict:
+def fused_device_weights(m: dict, device, keep_host: bool = False, v2g: bool = False,
+                         v2_layout: bool = False) -> dict:
     """Host MoE dict of one rank (weights.shard_moe_sliced) -> the device dict of the fused path: the router gate and
     the shared expert as moe_ops.to_device does (BF16), the kernel operands f_* in their own dtypes (gate_t BF16, e0
     int32, x8pc experts float8_e4m3fn, scales fp32), no block-scaled experts. keep_host: remember this layer's host
     operands for `fused_self_test` (the first layer). v2g (moe_routed "fused_decode_v2g"): also the shared slice in
     the v2g kernel's layout (f_sh_gt [H, 2 I_s + 1] / f_sh_dn [I_s, H], ~0.3 MB per layer; the prefill-like forwards
-    keep reading sh_*), and with keep_host the host sh_* (the v2g self-test's fp32 reference)."""
+    keep reading sh_*), and with keep_host the host sh_* (the v2g self-test's fp32 reference). v2_layout: store
+    f_w_gu / f_w_dn partition-major contiguous (`moe_decode_fused.v2_operands`, used by Track 2C fp8_prefill_v2)."""
     h = fused_host_operands(m)
+    op = _mf().v2_operands(h["op"]) if v2_layout else h["op"]
     rest = {k: v for k, v in m.items() if k not in DROP_KEYS}
     d = moe_ops.to_device(rest, device)
-    for k, v in h["op"].items():
+    for k, v in op.items():
         d[f"f_{k}"] = v.contiguous().to(device)
+    d["f_v2_layout"] = bool(v2_layout)
     if v2g:
         d.update(_v2g().device_shared(m, device))
     if keep_host and not _HOST_TEST:
@@ -223,11 +251,15 @@ def fused_routed(x, w: dict, kernel=None, v2: bool = False, tag: str = "i0"):
     T = x.shape[0]
     assert T % 2 == 0, T
     if v2:
-        if T > V2_MAX_T:
-            raise ValueError(f"fused_routed v2: {T} rows > {V2_MAX_T} (one launch per MoE block; the prefill-like "
-                             "forwards run routed 'dense')")
-        kernel = kernel or (lambda xs, op: _mf().run_v2r1(xs, op, tag))
-        return kernel(x.contiguous(), op)[0]
+        if T <= V2_MAX_T:
+            kfn = kernel or (lambda xs, op: _mf().run_v2r1(xs, op, tag))
+            return kfn(x.contiguous(), op)[0]
+        if T <= 2 * V2_MAX_T and T % 4 == 0:
+            half = T // 2
+            k0 = kernel or (lambda xs, op: _mf().run_v2r1(xs, op, tag))
+            k1 = kernel or (lambda xs, op: _mf().run_v2r1(xs, op, f"{tag}b"))
+            return torch.cat([k0(x[:half].contiguous(), op)[0], k1(x[half:].contiguous(), op)[0]], 0)
+        raise ValueError(f"fused_routed v2: {T} rows > {V2_MAX_T} (must be <= {2 * V2_MAX_T} and divisible by 4)")
     kernel = kernel or (lambda xs, op: _mf().run_r1(xs, op))
     ys = [kernel(x[t0:t0 + FUSED_T].contiguous(), op)[0] for t0 in range(0, T, FUSED_T)]
     return ys[0] if len(ys) == 1 else torch.cat(ys, 0)
@@ -239,47 +271,55 @@ def _block_scale(y, s):
     return (y.view(T, C // 128, 128) * s.float().view(1, C // 128, 1)).view(T, C)
 
 
-def dense_routed(x, w: dict, router: str = "torch_topk_first"):
+def dense_routed(x, w: dict, router: str = "torch_topk_first", v2_layout: bool | None = None):
     """The rank's routed sum [T, H] fp32 of world-gathered rows x [T, H] on the fused path's own device operands (f_*),
     as fixed-shape XLA ops, no NKI kernel: the XLA router (the fused kernel's top-10 ids equal it bitwise: plan 50 j189,
     the S1 self-test), the rank's E_L local experts dense over every row (affinity 0 for rows not routed there), each
-    expert's x8pc FP8 gate/up and down weights read as BF16 (exact) with their per-128-column fp32 scales, h = silu(g) u
-    rounded to BF16, fp32 sums. x is not quantized (the kernel's token FP8 step is the one numeric difference from
-    moe_decode_fused.routed_emulation). Rows are independent (no expert schedule, so no batch-composition
-    dependence). Prefill-like forwards use it (the bench's context build and MTP prefill): j210, the prefill layer
-    region holding 16 fused-kernel launches (4,096 world rows in 256-row slices) failed neuronx-cc with NCC_INLA001
-    on every rank and bucket, while the one-launch decode regions compiled."""
+    expert's x8pc FP8 gate/up and down weights read as BF16 (exact; un-permuted in-graph when v2_layout=True) with
+    their per-128-column fp32 scales, h = silu(g) u rounded to BF16, fp32 sums. x is not quantized (the kernel's token
+    FP8 step is the one numeric difference from moe_decode_fused.routed_emulation). Rows are independent (no expert
+    schedule, so no batch-composition dependence). Prefill-like forwards use it (the bench's context build and MTP
+    prefill): j210, the prefill layer region holding 16 fused-kernel launches (4,096 world rows in 256-row slices)
+    failed neuronx-cc with NCC_INLA001 on every rank and bucket, while the one-launch decode regions compiled."""
     tw, tid, _ = moe_ops.IMPLS["moe_router"][router](x, w["gate"])
     EL = w["f_w_gu"].shape[0]
     T, H = x.shape
     I = w["f_w_dn"].shape[1] // H
+    v2_lay = bool(w.get("f_v2_layout", False)) if v2_layout is None else bool(v2_layout)
     lid = tid.to(torch.int32) - w["f_e0"].view(1, 1)                                  # [T, K] local expert ids
     ar = torch.arange(EL, dtype=torch.int32, device=x.device)
     aff = (tw.float().unsqueeze(-1) * (lid.unsqueeze(-1) == ar).float()).sum(1)       # [T, E_L] fp32
     xb = x.to(torch.bfloat16)
     out = None
     for e in range(EL):
-        g = _block_scale(torch.matmul(xb, w["f_w_gu"][e].view(H, 2 * I).to(torch.bfloat16)).float(), w["f_c_gu"][e])
+        if v2_lay:
+            wg_e = w["f_w_gu"][e].to(torch.bfloat16).view(128, H // 128, 2 * I).permute(1, 0, 2).reshape(H, 2 * I)
+            wd_e = w["f_w_dn"][e].to(torch.bfloat16).view(128, I // 128, H).permute(1, 0, 2).reshape(I, H)
+        else:
+            wg_e = w["f_w_gu"][e].view(H, 2 * I).to(torch.bfloat16)
+            wd_e = w["f_w_dn"][e].view(I, H).to(torch.bfloat16)
+        g = _block_scale(torch.matmul(xb, wg_e).float(), w["f_c_gu"][e])
         h = (torch.nn.functional.silu(g[:, :I]) * g[:, I:]).to(torch.bfloat16)
-        y = _block_scale(torch.matmul(h, w["f_w_dn"][e].view(I, H).to(torch.bfloat16)).float(), w["f_c_dn"][e])
+        y = _block_scale(torch.matmul(h, wd_e).float(), w["f_c_dn"][e])
         y = y * aff[:, e:e + 1]
         out = y if out is None else out + y
     return out
 
 
 def fused_moe_block(x, w: dict, live, groups: int, shared: str = "torch", kernel=None, routed: str = "fused",
-                    tag: str = "i0"):
+                    tag: str = "i0", fidx=None, v2_layout: bool | None = None):
     """The partial MoE output [T, H] of one rank (moe_block's contract) on the fused path: padded rows filled
     (`fill_padded`), the routed sum (routed "fused": plan 50's kernel on 256-row slices, the decode-like forwards;
     "fused_v2": plan 65's v2 instance `tag` in one launch; "dense": `dense_routed`, the prefill-like forwards), plus
     the shared expert's slice on every (filled) row in fp32, rounded once. routed "fused_v2g" (plan 86): all of it in
-    one launch of v2g instance `tag` (the torch shared expert's numerics in the kernel; f_sh_gt / f_sh_dn)."""
+    one launch of v2g instance `tag` (the torch shared expert's numerics in the kernel; f_sh_gt / f_sh_dn), with
+    optional precomputed `fidx` hoisted once per decode step."""
     assert routed in ("fused", "fused_v2", "fused_v2g", "dense"), routed
     if routed == "fused_v2g":
-        return _v2g().block(x, fused_op(w), (w["f_sh_gt"], w["f_sh_dn"]), live, groups, tag).to(x.dtype)
+        return _v2g().block(x, fused_op(w), (w["f_sh_gt"], w["f_sh_dn"]), live, groups, tag, fidx=fidx).to(x.dtype)
     xf = fill_padded(x, live, groups)
-    out = dense_routed(xf, w) if routed == "dense" else fused_routed(xf, w, kernel, v2=routed == "fused_v2",
-                                                                     tag=tag).float()
+    out = (dense_routed(xf, w, v2_layout=v2_layout) if routed == "dense"
+           else fused_routed(xf, w, kernel, v2=routed == "fused_v2", tag=tag).float())
     if w.get("sh_gate") is not None:
         out = out + moe_ops.IMPLS["shared_expert"][shared](xf, w["sh_gate"], w["sh_up"], w["sh_down"],
                                                           w["sh_gate_w"]).float()
@@ -306,7 +346,7 @@ def _x8_ok(m: dict) -> bool:
 
 
 def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, run=None, log=print, v2: bool = False,
-                    decode_rows=None, v2g: bool = False) -> list:
+                    decode_rows=None, v2g: bool = False, v2g_rows=None) -> list:
     """Device startup check of the fused decode MoE kernel on the rank's first layer (its device weights `w`; the host
     operands the conversion kept) at every world-gathered row count of the run (`rows`; each a multiple of `groups`),
     before serving or timing:
@@ -344,12 +384,16 @@ def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, r
 
     H = _HOST_TEST
     op_d = fused_op(w)
+    v2_lay = bool(w.get("f_v2_layout", False))
     gate_d = w["gate"]
     out = []
 
     def dev_fn(x, live, gate):
         xf = fill_padded(x, live, groups)
-        y, ids = MF.run_v2r1(xf, op_d, "i0") if v2 else MF.run_r1(xf, op_d)
+        if v2:
+            y, ids = MF.run_v2(xf, op_d, "i0") if v2_lay else MF.run_v2r1(xf, op_d, "i0")
+        else:
+            y, ids = MF.run_r1(xf, op_d)
         tw, tid, _ = moe_ops.moe_router_torch_topk_first(xf, gate)
         return y, ids, tid, tw, xf
 
@@ -406,9 +450,9 @@ def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, r
     out.append(concentrated_routing(max(dec), dev_fn, run, device, gate_d, H, MF))
     log(f"fused decode MoE concentrated routing (report): {out[-1]}")
     if v2:
-        out += v2_region_check(max(dec), op_d, run, device, gate_d.shape[1], MF, log=log)
+        out += v2_region_check(max(dec), op_d, run, device, gate_d.shape[1], MF, log=log, v2_layout=v2_lay)
     if v2g:
-        out += _v2g().self_test(w, device, sorted(dec), groups, run, H, log=log)
+        out += _v2g().self_test(w, device, sorted(v2g_rows or dec), groups, run, H, log=log)
     return out
 
 
@@ -465,15 +509,17 @@ def neff_capture(what: str = ""):
 
 
 def v2_region_check(T: int, op_d: dict, run, device, H: int, MF, regions=V2_REGIONS, log=print,
-                    capture=neff_capture) -> list:
+                    capture=neff_capture, v2_layout: bool = False) -> list:
     """fused_self_test's in-region form of the v2 kernel at T world rows: per tag group of `regions`, one compiled
     region chains a launch of each instance (x_j = X_j + 2^-100 y_{j-1}: real-scale random X, the region also returns
     the x_j it fed), and every launch's y / ids must equal bitwise a single launch (its own region) on that x_j. The
     region NEFF's def.json: no internal var that core 1's program defines and core 0's does not (`neff_core_vars`),
     graded when the single-launch NEFF has none either (both NEFFs captured: on the device runtime); the counts
     are reported either way. Raises RuntimeError on a failed case."""
+    run_v2_fn = MF.run_v2 if (v2_layout and hasattr(MF, "run_v2")) else MF.run_v2r1
+
     def single(x):
-        return MF.run_v2r1(x, op_d, "i0")
+        return run_v2_fn(x, op_d, "i0")
 
     out, s_vars = [], None
     for k, tags in enumerate(regions):
@@ -481,7 +527,7 @@ def v2_region_check(T: int, op_d: dict, run, device, H: int, MF, regions=V2_REGI
             h, ys, ids, xin = None, [], [], []
             for j, tg in enumerate(tags):
                 x = xs[j] if h is None else xs[j] + h * TINY
-                y, i = MF.run_v2r1(x, op_d, tg)
+                y, i = run_v2_fn(x, op_d, tg)
                 h = y
                 ys.append(y)
                 ids.append(i)
@@ -552,6 +598,13 @@ def _gl():
     return GL
 
 
+def g1_max_batch(L: int) -> int:
+    """Max requests per single gdn_core_tkg launch: N = B * L <= 128 and W6 * B = (3 + L) * B <= 128, multiple of 4
+    when > 4 (B <= 16 for L = 3, 4, 5; B <= 12 for L = 6)."""
+    m = min(128 // L, 128 // (3 + L))
+    return m if m <= 4 else (m // 4) * 4
+
+
 def g1_batch(B: int) -> int:
     """Requests one gdn_core_tkg launch runs for B: B <= 4, else B rounded up to a multiple of 4 (its fold tiles)."""
     return B if B <= 4 else -(-B // 4) * 4
@@ -566,11 +619,12 @@ def g1_device_weights(g: dict, dims, device) -> dict:
     return d
 
 
-def g1_classic_proj(wi, wo, dims, nprog: int = G1_NPROG) -> tuple:
+def g1_classic_proj(wi, wo, dims, nprog: int = G1_NPROG, s_wi=None, s_wo=None) -> tuple:
     """The classic in / out projection layouts (qkvzba [conv_dim + HV dv + 2 HV, H] = [q | k | v | z | b | a] rows,
     out [H, HV dv]) of one rank's GDN layer from its G1 layouts (wi [P, 128, H/128 WP], wo [P, 128, HV HO]): the
-    inverse of gdn_layer.prep_core_weights' permutations (bf16 in, bf16 out: exact). Torch ops only: runs on the host
-    or traced into a region (the prefill GDN under g1_drop_classic)."""
+    inverse of gdn_layer.prep_core_weights' permutations (bf16 in, bf16 out: exact; fp8 in with s_wi / s_wo:
+    dequantized to bf16). Torch ops only: runs on the host or traced into a region (the prefill GDN under
+    g1_drop_classic)."""
     D = 128
     H, hk, hv = dims.hidden, dims.hk, dims.hv
     kp, hp = hk // nprog, hv // nprog
@@ -579,11 +633,19 @@ def g1_classic_proj(wi, wo, dims, nprog: int = G1_NPROG) -> tuple:
     parts: list = [[] for _ in sizes]
     for p in range(nprog):
         wp = wi[p].reshape(D, H // D, WP).permute(1, 0, 2).reshape(H, WP).t()  # [WP, H]
+        if s_wi is not None:
+            wp = (wp.float() * s_wi[p].float().unsqueeze(-1)).to(torch.bfloat16)
         for j, t in enumerate(torch.split(wp, sizes, 0)):
             parts[j].append(t)
     qkvzba = torch.cat([torch.cat(ps, 0) for ps in parts], 0)
     HO = H // nprog
-    out = torch.cat([wo[p].reshape(D, hv, HO).permute(2, 1, 0).reshape(HO, hv * D) for p in range(nprog)], 0)
+    outs = []
+    for p in range(nprog):
+        op = wo[p].reshape(D, hv, HO).permute(2, 1, 0).reshape(HO, hv * D)
+        if s_wo is not None:
+            op = (op.float() * s_wo[p].float().unsqueeze(-1)).to(torch.bfloat16)
+        outs.append(op)
+    out = torch.cat(outs, 0)
     return qkvzba, out
 
 
@@ -591,7 +653,7 @@ def g1_classic(w: dict, dims) -> dict:
     """A GDN layer's weight dict with qkvzba / out present: as is, or rebuilt from the G1 layouts (g1_drop_classic)."""
     if "qkvzba" in w:
         return w
-    qkvzba, out = g1_classic_proj(w["g1_wi"], w["g1_wo"], dims)
+    qkvzba, out = g1_classic_proj(w["g1_wi"], w["g1_wo"], dims, s_wi=w.get("g1_s_wi"), s_wo=w.get("g1_s_wo"))
     return dict(w, qkvzba=qkvzba, out=out)
 
 
@@ -609,7 +671,10 @@ def g1_host_weights(w: dict, dims) -> dict:
     from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 
     if "qkvzba" not in w:
-        w = dict(w, **dict(zip(("qkvzba", "out"), g1_classic_proj(w["g1_wi"].cpu(), w["g1_wo"].cpu(), dims))))
+        s_wi = w["g1_s_wi"].cpu() if "g1_s_wi" in w else None
+        s_wo = w["g1_s_wo"].cpu() if "g1_s_wo" in w else None
+        w = dict(w, **dict(zip(("qkvzba", "out"), g1_classic_proj(w["g1_wi"].cpu(), w["g1_wo"].cpu(), dims,
+                                                                  s_wi=s_wi, s_wo=s_wo))))
     qkv, z, b, a = (t.cpu() for t in gdn_ops.in_proj_parts(w["qkvzba"], dims.conv_dim, dims.hv, dims.dv))
     return dict(qkv=qkv, z=z, b=b, a=a, **{k: w[k].cpu() for k in ("conv", "A_log", "dt_bias", "norm", "out")})
 
@@ -636,18 +701,63 @@ def g1_inputs(slots: list, acc: list, B: int, L: int, num_slots: int) -> dict:
     return {"g1_slots": s, "g1_crd": crd, "g1_cwr": cwr, "g1_sel": sel}
 
 
-def g1_gdn(x, w: dict, win, ssm, pend, sl, crd, cwr, sel, L: int, core=None):
+def g1_tag(layer, chunk: int = 0) -> str:
+    """B03-distinct gdn_core_tkg instance tag for GDN layer `layer` (mod 4 inside a 4-layer decode block region) and
+    sub-batch chunk `chunk` (0 -> g0..g2, 1 -> g0b..g2b, 2 -> g0c..g2c). Same tag order in every middle block region
+    preserves 100% region template reuse while guaranteeing zero duplicate NKI __qualname__ inside any block region."""
+    base = f"g{layer % 4}" if isinstance(layer, int) else ""
+    if chunk == 0:
+        return base
+    sfx = ("", "b", "c")[chunk] if chunk < 3 else f"c{chunk}"
+    return f"{base}{sfx}" if base else f"c{chunk}"
+
+
+def g1_gdn(x, w: dict, win, ssm, pend, sl, crd, cwr, sel, L: int, core=None, tag: str | None = None,
+           variant: str = "g1"):
     """The rank's GDN out_proj partial [B L, H] of a verify step's rows x [B L, H] through gdn_core_tkg (the pools
     read and written in place: window viewed [S W6, C], ssm [S, HV 128 128]); x padded with zero rows to the inputs'
-    batch (g1_batch), the padded rows dropped. core(x, w, conv_rows, ssm_rows, pend, sl, crd, cwr, sel): default
-    gdn_layer.gdn_core (the device kernel)."""
+    batch (g1_batch), the padded rows dropped. When Bp > g1_max_batch(L) (e.g. B = 24 / 32 where (3 + L) * B > 128),
+    splits cleanly along the independent request axis into valid multiple-of-4 sub-batches, giving each chunk a
+    distinct B03 __qualname__ tag (e.g. g0 / g0b) so no NKI symbol repeats inside one compiled block region.
+    core(x, w, conv_rows, ssm_rows, pend, sl, crd, cwr, sel): default gdn_layer.gdn_core (the device kernel)."""
+    use_default = core is None
     core = core or _gl().gdn_core
     N, H = x.shape
     Bp = sl.shape[-1]
     S = win.shape[0]
     xp = x if Bp * L == N else torch.cat([x, x.new_zeros(Bp * L - N, H)], 0)
-    y = core(xp, w, win.view(S * win.shape[1], win.shape[2]), ssm.view(S, -1), pend, sl, crd, cwr, sel)
-    return y[:N]
+    conv_v = win.view(S * win.shape[1], win.shape[2])
+    ssm_v = ssm.view(S, -1)
+    mb = g1_max_batch(L)
+
+    def _call(xc, slc, crdc, cwrc, selc, ci: int):
+        if use_default:
+            t = (tag if ci == 0 else f"{tag}{('b', 'c')[ci - 1] if ci <= 2 else f'c{ci}'}") if tag else (
+                "" if ci == 0 else f"c{ci}")
+            return core(xc, w, conv_v, ssm_v, pend, slc, crdc, cwrc, selc, variant=variant, tag=t)
+        return core(xc, w, conv_v, ssm_v, pend, slc, crdc, cwrc, selc)
+
+    if Bp <= mb:
+        return _call(xp, sl, crd, cwr, sel, 0)[:N]
+    # Split Bp into <= mb sub-batches (prefer equal chunks when divisible by 4, e.g. 24 -> 12+12, 32 -> 16+16)
+    nch = -(-Bp // mb)
+    if Bp % nch == 0 and (Bp // nch <= 4 or (Bp // nch) % 4 == 0):
+        sizes = [Bp // nch] * nch
+    else:
+        sizes = []
+        rem = Bp
+        while rem > 0:
+            c = min(mb, rem)
+            sizes.append(c)
+            rem -= c
+    ys = []
+    b0 = 0
+    for ci, c in enumerate(sizes):
+        b1 = b0 + c
+        ys.append(_call(xp[b0 * L:b1 * L].contiguous(), sl[:, b0:b1].contiguous(), crd[:, b0:b1].contiguous(),
+                        cwr[:, b0:b1].contiguous(), sel[:, b0 * (L + 1):b1 * (L + 1)].contiguous(), ci))
+        b0 = b1
+    return torch.cat(ys, 0)[:N]
 
 
 def g1_window_from_conv(win, conv, slot, perm):
@@ -690,12 +800,14 @@ def g1_perm_of(conv_pool, ssm_pool):
     return _gl().core_channel_perm(SimpleNamespace(hk=hk, hv=hv), G1_NPROG)
 
 
-def g1_self_test(w: dict, dims, device, B: int, L: int, conv_dtype, log=print) -> dict:
-    """Device startup check of gdn_core_tkg at the engine's batch (g1_batch(B) requests, L tokens) and conv dtype:
-    gdn_layer.core_self_test (chained steps with varying accepted counts, a padded row, a reused slot, against the
-    torch decode path and its own fp64 fold) on the rank's first GDN layer."""
-    return _gl().core_self_test(g1_host_weights(w, dims), dims, device, B=g1_batch(B), L=L, conv_dtype=conv_dtype,
-                                log=log)
+def g1_self_test(w: dict, dims, device, B: int, L: int, conv_dtype, log=print, ssm_dtype=torch.float32,
+                 variant: str = "g1") -> dict:
+    """Device startup check of gdn_core_tkg at the engine's launch batch (min(g1_batch(B), g1_max_batch(L)) requests,
+    L tokens), pool dtypes, and DMA variant: gdn_layer.core_self_test (chained steps with varying accepted counts, a
+    padded row, a reused slot, against the torch decode path and its own fp64 fold) on the rank's first GDN layer."""
+    tb = min(g1_batch(B), g1_max_batch(L))
+    return _gl().core_self_test(g1_host_weights(w, dims), dims, device, B=tb, L=L, conv_dtype=conv_dtype,
+                                ssm_dtype=ssm_dtype, variant=variant, log=log)
 
 
 # ------------------------------------------------------------------------------------------ MTP protocol self-test
@@ -1338,12 +1450,22 @@ def import_request(pools: dict | None, alloc, meta: dict, arrays: dict | None, s
         assert [int(x) for x in arrays[f"kv.{L}.blocks"]] == jb, (L, jb)
         for x, msk in (("k", tmask), ("v", tmask), ("comp", gmask)):
             old = c[x].index_select(0, li)
-            c[x].index_copy_(0, li, torch.where(msk.to(dev), arrays[f"kv.{L}.{x}"].to(dev, c[x].dtype), old))
+            c[x][li] = torch.where(msk.to(dev), arrays[f"kv.{L}.{x}"].to(dev, c[x].dtype), old)
+        if "comp_slot" in c and getattr(r, "comp_slot", 0) > 0:
+            if c0 > 0:
+                pre_jb = PR.owned_blocks(0, c0 // PR.BLOCK * PR.BLOCK, shard, S)
+                if pre_jb:
+                    pre_loc = torch.tensor([r.blocks[j] // S for j in pre_jb], dtype=torch.long, device=dev)
+                    pre_lb = torch.tensor([j // S for j in pre_jb], dtype=torch.long, device=dev)
+                    c["comp_slot"][r.comp_slot, pre_lb] = c["comp"].index_select(0, pre_loc)
+            if jb:
+                lb_d = torch.tensor([j // S for j in jb], dtype=torch.long, device=dev)
+                c["comp_slot"][r.comp_slot, lb_d] = c["comp"].index_select(0, li)
         R = c["raw"].shape[1]
         pp = [int(p) for p in arrays[f"raw.{L}.pos"]]
         if pp:
             rs = torch.tensor([(r.blocks[p // PR.BLOCK] // S) * R + p % R for p in pp], dtype=torch.long).to(dev)
-            c["raw"].view(-1, PR.IDX_DIM).index_copy_(0, rs, arrays[f"raw.{L}.keys"].to(dev, c["raw"].dtype))
+            c["raw"].view(-1, PR.IDX_DIM)[rs] = arrays[f"raw.{L}.keys"].to(dev, c["raw"].dtype)
     for name, pn in _state_keys(pools):
         dst, src = pools[pn], arrays[name].to(pools[pn].device, pools[pn].dtype)
         if tuple(dst.shape[1:]) == tuple(src.shape):

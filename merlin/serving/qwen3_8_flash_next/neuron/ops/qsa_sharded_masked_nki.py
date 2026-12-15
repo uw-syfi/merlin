@@ -58,14 +58,14 @@ BIG = 2.0 ** 22          # group bias of an unselected group: pat + BIG > any pr
 
 def qsa_masked_attn(qT, kT, vt, gb, prel, ntile=None):
     """kv_shards 4 (profile X, AGENTX_2CHIP): `_masked_attn` with own token j of key tile i at global position
-    i * 4 KB + 32 * shard + (j // 32) * 128 + j % 32. Body revision 1 (the NKI NEFF cache keys this function's
+    i * 4 KB + 32 * shard + (j // 32) * 128 + j % 32. Body revision 2 (the NKI NEFF cache keys this function's
     source, not `_masked_attn`'s: bump the revision in both entry points when the body changes)."""
     return _masked_attn(qT, kT, vt, gb, prel, ntile, 4)
 
 
 def qsa_masked_attn_s2(qT, kT, vt, gb, prel, ntile=None):
     """kv_shards 2 (PD_PREFILL_4C, attention TP4): `_masked_attn` with own token j of key tile i at global position
-    i * 2 KB + 32 * shard + (j // 32) * 64 + j % 32. Body revision 1 (see `qsa_masked_attn`)."""
+    i * 2 KB + 32 * shard + (j // 32) * 64 + j % 32. Body revision 2 (see `qsa_masked_attn`)."""
     return _masked_attn(qT, kT, vt, gb, prel, ntile, 2)
 
 
@@ -94,6 +94,11 @@ def _masked_attn(qT, kT, vt, gb, prel, ntile, shards):
     NVC = KB // PMAX
     h0 = pid * hpp
     queues = (nisa.engine.sync, nisa.engine.scalar)
+    bf16, fp8 = nl.bfloat16, nl.float8_e4m3
+    kdt = fp8 if kT.dtype != bf16 else bf16
+    vdt = fp8 if vt.dtype != bf16 else bf16
+    kT_in = kT if kT.dtype in (bf16, fp8) else kT.view(fp8)  # e4m3fn bytes (<= 240) read as Trainium e4m3
+    vt_in = vt if vt.dtype in (bf16, fp8) else vt.view(fp8)
 
     o = nl.ndarray((T, H, D), dtype=nl.float32, buffer=nl.shared_hbm)
     m = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
@@ -107,14 +112,14 @@ def _masked_attn(qT, kT, vt, gb, prel, ntile, shards):
         r0 = rt * PMAX
         # every buffer the loop touches is allocated per row tile: its lifetime is this tile's loop
         q_sb = nl.ndarray((PMAX, hpp, ND, PMAX), dtype=qT.dtype, buffer=nl.sbuf)
-        k_sb = nl.ndarray((PMAX, ND, KB), dtype=kT.dtype, buffer=nl.sbuf)
-        v_sb = nl.ndarray((PMAX, NVC, D), dtype=vt.dtype, buffer=nl.sbuf)
+        k_sb = nl.ndarray((PMAX, ND, KB), dtype=kdt, buffer=nl.sbuf)
+        v_sb = nl.ndarray((PMAX, NVC, D), dtype=vdt, buffer=nl.sbuf)
         g_sb = nl.ndarray((PMAX, G), dtype=gb.dtype, buffer=nl.sbuf)
         v_pos = nl.ndarray((PMAX, KB), dtype=nl.float32, buffer=nl.sbuf)
         mask = nl.ndarray((PMAX, KB), dtype=nl.uint8, buffer=nl.sbuf)
         s_sb = nl.ndarray((PMAX, hpp, KB), dtype=nl.float32, buffer=nl.sbuf)
-        p_sb = [nl.ndarray((PMAX, KB), dtype=vt.dtype, buffer=nl.sbuf) for _ in range(2)]
-        pT_sb = [nl.ndarray((PMAX, 4, PMAX), dtype=vt.dtype, buffer=nl.sbuf) for _ in range(2)]
+        p_sb = [nl.ndarray((PMAX, KB), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
+        pT_sb = [nl.ndarray((PMAX, 4, PMAX), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
         o_run = nl.ndarray((PMAX, hpp, D), dtype=nl.float32, buffer=nl.sbuf)
         m_run = nl.ndarray((PMAX, hpp), dtype=nl.float32, buffer=nl.sbuf)
         l_run = nl.ndarray((PMAX, hpp), dtype=nl.float32, buffer=nl.sbuf)
@@ -128,7 +133,7 @@ def _masked_attn(qT, kT, vt, gb, prel, ntile, shards):
         pr = nl.ndarray((PMAX, 1), dtype=nl.float32, buffer=nl.sbuf)
         cnt = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         s_ps = [nl.ndarray((PMAX, KC), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
-        t_ps = [nl.ndarray((PMAX, 4, PMAX), dtype=vt.dtype, buffer=nl.psum) for _ in range(2)]
+        t_ps = [nl.ndarray((PMAX, 4, PMAX), dtype=qT.dtype, buffer=nl.psum) for _ in range(2)]
         pv_ps = [nl.ndarray((PMAX, D), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
         # q_sb[d, h, dt, r] = qT[h0 + h, dt * 128 + d, r0 + r]
         nisa.dma_copy(dst=q_sb, src=qT.ap(pattern=[[T, PMAX], [D * T, hpp], [PMAX * T, ND], [1, PMAX]],
@@ -182,11 +187,11 @@ def _masked_attn(qT, kT, vt, gb, prel, ntile, shards):
                                       operand0=alpha[:, hs], op1=nl.add, operand1=pvb)
 
         def body(_):
-            nisa.dma_copy(dst=k_sb, src=kT.ap(pattern=[[KB, PMAX], [PMAX * KB, ND], [1, KB]], offset=0,
-                                              scalar_offset=cnt, indirect_dim=0),
+            nisa.dma_copy(dst=k_sb, src=kT_in.ap(pattern=[[KB, PMAX], [PMAX * KB, ND], [1, KB]], offset=0,
+                                                 scalar_offset=cnt, indirect_dim=0),
                           dge_mode=nisa.dge_mode.hwdge, engine=queues[0])
-            nisa.dma_copy(dst=v_sb, src=vt.ap(pattern=[[D, PMAX], [PMAX * D, NVC], [1, D]], offset=0,
-                                              scalar_offset=cnt, indirect_dim=0),
+            nisa.dma_copy(dst=v_sb, src=vt_in.ap(pattern=[[D, PMAX], [PMAX * D, NVC], [1, D]], offset=0,
+                                                 scalar_offset=cnt, indirect_dim=0),
                           dge_mode=nisa.dge_mode.hwdge, engine=queues[1])
             nisa.dma_copy(dst=g_sb, src=gb.ap(pattern=[[NIT * G, PMAX], [1, G]], offset=r0 * NIT * G,
                                               scalar_offset=cnt, indirect_dim=1),

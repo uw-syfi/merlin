@@ -219,7 +219,7 @@ def rank_main(rank: int, world: int, pack) -> None:
     wf["idx_qk"] = ck.get(f"{p}.indexer.index_qk_proj.weight", torch.bfloat16)
     wf["idx_q_ln"] = ck.get(f"{p}.indexer.q_layernorm.weight", torch.bfloat16)
     wf["idx_k_ln"] = ck.get(f"{p}.indexer.k_layernorm.weight", torch.bfloat16)
-    w = {k: v.to(dev) for k, v in Q.shard_qsa_weights(wf, rank, 4).items()}
+    w = {k: v.to(dev) for k, v in Q.prepare_qsa_weights(Q.shard_qsa_weights(wf, rank, 4)).items()}
     tab = Q.make_rope_table(262144 + 64).to(dev)
     gid = SH.gid_table(N_LOCAL, shard).to(dev)
     sh_t = torch.tensor([shard], dtype=torch.int64).to(dev)
@@ -438,16 +438,18 @@ def rank_main(rank: int, world: int, pack) -> None:
         raise KeyError(name)
 
     def whole_front_check(R, C, f_t0, f_n0, args):
-        """T0 vs N0 outputs (q, gate, groups, valid) bit for bit on the same inputs (writes are idempotent)."""
+        """T0 vs N0 outputs: (q, gate) bit for bit, (groups, valid) bit-exact set + exact open group / tail."""
         a = [t.cpu() for t in f_t0(*args)]
         b = [t.cpu() for t in f_n0(*args)]
         res = dict(check="whole_front", R=R, C=C)
-        for what, x, y in zip(("q", "gate", "groups", "valid"), a, b):
-            x = x.to(torch.bfloat16) if what == "valid" else x
+        for what, x, y in zip(("q", "gate"), a[:2], b[:2]):
             bf = x.dtype == torch.bfloat16
             same = x.shape == y.shape and x.dtype == y.dtype and (
                 torch.equal(x.view(torch.int16), y.view(torch.int16)) if bf else torch.equal(x, y))
             res[what] = bool(same)
+        bad_g, bad_v = FP.sel_set_bad(b[2], b[3], a[2], a[3])
+        res["groups"] = (a[2].shape == b[2].shape and bad_g is None)
+        res["valid"] = (a[3].shape == b[3].shape and b[3].dtype == torch.bfloat16 and bad_v is None)
         res["ok"] = all(res[k] for k in ("q", "gate", "groups", "valid"))
         return res
 

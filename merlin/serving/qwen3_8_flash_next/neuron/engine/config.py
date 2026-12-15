@@ -81,18 +81,35 @@ PD_PREFILL_WINDOW_IMPLS = dict(DEFAULT_IMPLS, moe_shared="torch_own", moe_routed
                                hc_mix="nki_fused")
 PD_PREFILL_IMPLS = dict(PD_PREFILL_WINDOW_IMPLS, qsa_front="chunk", qsa_back="chunk")
 QSA_CHUNK_ENV = "FLASHNEXT_QSA_CHUNK"
+# Clean-slate V2 QSA prefill front & back (ops/qsa_prefill_v2.py): fused streaming context-true dynamic front +
+# compact sel_gid hand-off (no 128 MB dense gb, no K_C2) + single-pass lean union back up to 262k (no 2-half split).
+QSA_PREFILL_V2_ENV = "FLASHNEXT_QSA_PREFILL_V2"
 # Plan 57 Job F, plan 72 stage 1: "1" serves moe_routed "fp8_esplit_pd8" on the prefill pools (K1 v2's FP8 payload
 # gathered after the records, K2 v2, es_dr8; bitwise the fp8_esplit_pd arm, self-tested at start: self_test_x8)
 MOE_X8_ENV = "FLASHNEXT_PD_MOE_X8"
+# Track 2C: opt-in clean-slate prefill MoE V2 ("v2" -> fp8_prefill_v2 single-AG FP8 dispatch + unified 3-bucket kernel;
+# "v2_bf16" -> fp8_prefill_v2_bf16). Default unset keeps served fp8_esplit_pd untouched.
+PREFILL_MOE_ENV = "FLASHNEXT_PREFILL_MOE"
 
 
 def pd_prefill_impls() -> dict:
     """The P/D prefill engine's impls: PD_PREFILL_IMPLS (plan 70's chunk front / back), or PD_PREFILL_WINDOW_IMPLS
-    with FLASHNEXT_QSA_CHUNK=0 (an A/B against the window path); FLASHNEXT_PD_MOE_X8=1 takes plan 72's
-    fp8_esplit_pd8 routed MoE. Read where the engine config is built, so the supervisor and its rank processes agree
-    through the inherited environment."""
+    with FLASHNEXT_QSA_CHUNK=0 (an A/B against the window path); FLASHNEXT_QSA_PREFILL_V2=1 selects clean-slate V2
+    QSA prefill front & back (`qsa_front='chunk_v2'`, `qsa_back='chunk_v2'`, `qsa_prefill_attn='union_v2'`);
+    FLASHNEXT_PD_MOE_X8=1 takes plan 72's fp8_esplit_pd8 routed MoE; FLASHNEXT_PREFILL_MOE=v2 (or v2_bf16) takes
+    Track 2C's unified prefill MoE V2. Read where the engine config is built, so the supervisor and its rank
+    processes agree through the inherited environment."""
     out = dict(PD_PREFILL_WINDOW_IMPLS if os.environ.get(QSA_CHUNK_ENV, "1") == "0" else PD_PREFILL_IMPLS)
-    if os.environ.get(MOE_X8_ENV, "0") == "1":  # plan 72 stage 1 (FLASHNEXT_PD_MOE_X8)
+    if os.environ.get(QSA_PREFILL_V2_ENV, "0") == "1":
+        out.update(qsa_front="chunk_v2", qsa_back="chunk_v2", qsa_prefill_attn="union_v2")
+    pm = os.environ.get(PREFILL_MOE_ENV, "").strip().lower()
+    if pm == "v2":
+        out["moe_routed"] = "fp8_prefill_v2"
+    elif pm == "v2_bf16":
+        out["moe_routed"] = "fp8_prefill_v2_bf16"
+    elif pm not in ("", "es_dr", "esplit"):
+        raise ValueError(f"{PREFILL_MOE_ENV}={pm!r}: expected '', 'es_dr', 'v2' or 'v2_bf16'")
+    elif os.environ.get(MOE_X8_ENV, "0") == "1":  # plan 72 stage 1 (FLASHNEXT_PD_MOE_X8)
         out["moe_routed"] = "fp8_esplit_pd8"
     return out
 PREFILL_VARLEN = ("off", "window")
@@ -110,6 +127,49 @@ PREFILL_VARLEN = ("off", "window")
 # g1_drop_classic) is served too; plan 56 job 2 measured the set (PDDecodeProfile).
 PD_DECODE_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fused_decode", gdn_decode="g1", hc_mix="nki_fused",
                        qsa_decode_select="radix", qsa_decode_scores="fused_pd", qsa_decode_attn="nki")
+# G1 DMA variants compatible with the engine's [HV, k, v] ("hkv") SSM pool layout:
+# "g1"    = static weight DMAs;
+# "d2h"   = alternating Sync/Scalar HW-DGE weight DMAs & dual-queue SSM write-backs;
+# "d2h2"  = d2h + split PD-early / SSM+conv-late DMAs + deferred WO after S_in + single-tile fp32 deferred commit +
+#           1-pass bf16 S_in products (when ssm is bf16) + reused VectorE scratch;
+# "d2h3a"   = d2h2 + per-head 2-slot ping-pong sbf_h[2] + 3-engine deferred commit (act/vec/pool) + sep SSM/conv + early PB0;
+# "d2h3"    = d2h3a + 6x32KB 100% contiguous 2D per-head SSM DMAs;
+# "d2h4_dir"= d2h2 + direct in-place BF16 VectorE STT commit (zero sbf, -3.14M cast elems, zero cross-b WAR) + defer ABr;
+# "d2h4_nop"= d2h4_dir + move bulk GpSimd ops onto VectorE/ScalarE + early NSt conv write-backs;
+# "d2h4"    = d2h4_nop + 1-term BF16 fold outer product (SPLIT=1 when ssm is bf16);
+# "d2h4_stw"    = d2h4 + static dge_mode.none for WI & WO + early WO right after deferred commit;
+# "d2h5_mb8"    = in-kernel 2x8 micro-batching (one WI & one WO, ~51 KB/part peak SBUF -> zero B=16 spills, 1-bank
+#                 PP S_in, direct BF16 STT commit, d2h2 GpSimd + hw2 WI/WO balance; bit-exact to d2h2!);
+# "d2h5_mb8_s1" = d2h5_mb8 + SPLIT=1 BF16 fold outer product;
+# "d2h5_mb8_pre"     = d2h5_mb8_s1 + prefetch mb+1 PD+SSM+conv right after mb deferred commit;
+# "d2h5_mb8_s1_early"= d2h5_mb8_s1 + overlap mb=0 PD+SSM+conv behind WI[0..3] during in_proj;
+# "d2h6_mb4"         = 4x4 double-buffered micro-batching (6.1+6.1=12.3 KB/part SB0, mb0 behind WI[0..3], mb+1
+#                      prefetched at entry of mb, WO after final commit; bit-exact to d2h2!);
+# "d2h6_mb4_s1"      = d2h6_mb4 + SPLIT=1 BF16 fold outer product;
+# "d2h7_stw"         = d2h5_mb8_s1 + static dge_mode.none WI/WO + local-heads-first out_proj (hides sendrecv);
+# "d2h7_rsqrt"       = d2h7_stw + ScalarE hardware LUT rsqrt + direct (L, D) fold transposes (kills KZ_m/UZ_m);
+# "d2h7_pipe"        = d2h7_rsqrt + full 3-stream overlap (m=0 behind st WI, m=1 entry prefetch, WO after in_proj)
+#                      + pure in-SBUF b/a broadcast (kills ba_h HBM + ABr stride-0 DMA);
+# "d2h7_nopool"      = d2h7_pipe + move remaining bulk ops (PR/PDn/Ob/UH/KHf/MV/ones) off GpSimd -> Vec/Act;
+# "d2h8_base"        = V2 features (rsqrt/direct_fold_t/in_sbuf_ba/local_first_out/pipe) on fast hw2 WI ("hkv");
+# "d2h8_commit_ovl"  = unified in_proj + deferred-commit interleaved pipeline (hides commit behind in_proj, hw2);
+# "d2h8_recur_opt"   = d2h8_commit_ovl + full-B batched conv_recur (BF16 CS transpose, early NSt/PDn, un-serialized U/O);
+# "d2h8_wo_st"       = d2h8_recur_opt + hybrid DMA (hw2 WI, idle static st WO launched after in_proj);
+# "d2h8_full"        = d2h8_wo_st + no_pool (zero GpSimd);
+# "d2h8_hw3"         = d2h8_full + 3-queue (st/sp/aq) WI;
+# "d2h9_fast_conv"   = d2h8_commit_ovl + zero-spill mb=8 conv wins (BF16 CS transpose, early NSt/PDn, no_pool);
+# "d2h9_mb8_tpipe"   = d2h9_fast_conv + zero-spill mb=8 non-aliasing U/O recurrence pipelining;
+# "d2h9_ring8"       = d2h9_fast_conv + ring=8 WI, early CS_mb[0] prefetch, and after_m0_sin WO overlap on hw2;
+# "d2h9_full"        = d2h9_ring8 + mb_tpipe (combines every zero-spill 2x8 + hw2 win!).
+GDN_G1_VARIANTS = ("g1", "d2h", "d2h2", "d2h3a", "d2h3", "d2h4_dir", "d2h4_nop", "d2h4", "d2h4_stw",
+                   "d2h5_mb8", "d2h5_mb8_s1", "d2h5_mb8_pre", "d2h5_mb8_s1_early", "d2h6_mb4", "d2h6_mb4_s1",
+                   "d2h7_stw", "d2h7_rsqrt", "d2h7_pipe", "d2h7_nopool",
+                   "d2h8_base", "d2h8_commit_ovl", "d2h8_recur_opt", "d2h8_wo_st", "d2h8_full", "d2h8_hw3",
+                   "d2h9_fast_conv", "d2h9_mb8_tpipe", "d2h9_ring8", "d2h9_full")
+GDN_G1_VARIANT_ENV = "FLASHNEXT_GDN_G1_VARIANT"
+# Stream-shard Layer-1 PLE dense ops (`key_proj`, norms, short conv, `ple_conv.L1` state pool) across TP ranks when
+# tp divides HC=4 (e.g. TP4: 1 stream/rank -> 4x smaller key_w & conv pool, -45.8 MB HBM/rank, 1 small TP all_gather).
+PLE_TP_SHARD_ENV = "FLASHNEXT_PLE_TP_SHARD"
 
 GRANULARITIES = ("op", "mixer", "layer", "block", "block_front", "step")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
@@ -149,10 +209,17 @@ class EngineConfig:
     # before the previous verify step, then its L conv inputs) and a verify reads rows [acc, acc + Ls) of the request's
     # home slot (acc = Request.g1_acc). With gdn_decode "g1" no state needs candidate slots: slots_per_request 1.
     ple_window: bool = False
+    # Stream-shard PLE dense weights & conv pool across TP ranks when tp > 1 divides hc_count (TP4: 1 stream/rank,
+    # keeping value_proj replicated; ends ple_post with one intra-chip TP all_gather of [N, hc_local * H]). Automatically
+    # falls back to replicated when tp does not divide hc_count (e.g. tp=1 or tp=8). P/D wire format stays unchanged.
+    ple_tp_shard: bool = False
     # With gdn_decode g1: drop the classic in / out projection layouts (qkvzba, out: 1.04 GB per rank at TP4) once the
     # G1 layouts are built; the prefill GDN (the bench's context build, the self-tests: the served P/D decode pool
     # imports its contexts) rebuilds them in-graph from g1_wi / g1_wo (decode_pd.g1_classic_proj, exact).
     g1_drop_classic: bool = False
+    # With gdn_decode g1: DMA schedule variant in GDN_G1_VARIANTS ("g1" static weights vs "d2h" dual-queue HW-DGE on
+    # Sync+Scalar keeping the same "hkv" SSM layout; FLASHNEXT_GDN_G1_VARIANT overrides in PDDecodeProfile).
+    gdn_g1_variant: str = "g1"
     moe_a2a_cf: float = 0.0         # all_to_all capacity: 0 = S rows per destination (exact); cf > 0: min(S, ceil(cf*S*k/world)) (drops tokens: cf=2 dropped real-routing tokens at S=16)
     # Varlen prefill ("window", PD_PREFILL_4C): a prefill step's T rows per DP group are T / prefill_window windows of
     # prefill_window rows, each holding one chunk of one segment (request) or padding (n_valid 0); a segment may fill
@@ -213,6 +280,18 @@ class EngineConfig:
     # GDN conv state pools: "bf16" (profiles A, B, X) or "fp32" (the AgentX contract: GDN conv and recurrent state
     # fp32; the stored values are BF16 activations either way, so the dtype changes storage only).
     gdn_conv_dtype: str = "bf16"
+    # GDN SSM state pools: "fp32" (default) or "bf16" (stored BF16 in HBM / HostTier / P/D hand-off, cast to FP32 on
+    # kernel entry and back to BF16 on writeback; full recurrence stays FP32 inside every kernel; halves SSM bytes).
+    gdn_ssm_dtype: str = "fp32"
+    # QSA paged KV cache (`k`, `v`) and compressed indexer keys (`comp`) storage dtypes: "bf16" (default) or "fp8"
+    # (Trainium IEEE-style float8_e4m3, stored as torch.float8_e4m3fn with |v| <= 240.0). Independent so KV and
+    # indexer keys can be A/B tested separately; raw-key ring stays bf16.
+    kv_dtype: str = "bf16"
+    comp_dtype: str = "bf16"
+    # Static global scale factors for FP8 QSA K / V (1.0 = unscaled, matching SGLang fp8_e4m3; e.g. 2.0 extends
+    # Trainium's 240.0 ceiling to 480.0 with zero extra memory or kernel ops).
+    kv_k_scale: float = 1.0
+    kv_v_scale: float = 1.0
     # Prefill waits lagged by this many regions (Engine.prefill_wait_lag, program.run_region_list `lag`): after
     # launching region k the step waits on region k - lag, so the core's queue never empties at a wait. 0 = wait on
     # the region just launched. At most lag + 1 executions are queued per core (NRT holds at most 63 unsynced).
@@ -243,6 +322,11 @@ class EngineConfig:
         assert self.host_kv_reserve_bytes == 0 or self.host_kv_reserve_bytes >= self.host_kv_bytes, \
             (self.host_kv_reserve_bytes, self.host_kv_bytes)
         assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype  # nki_fused2 reads either pool dtype
+        assert self.gdn_ssm_dtype in ("fp32", "bf16"), self.gdn_ssm_dtype
+        assert self.gdn_g1_variant in GDN_G1_VARIANTS, self.gdn_g1_variant
+        assert self.kv_dtype in ("bf16", "fp8"), self.kv_dtype
+        assert self.comp_dtype in ("bf16", "fp8"), self.comp_dtype
+        assert self.kv_k_scale > 0 and self.kv_v_scale > 0, (self.kv_k_scale, self.kv_v_scale)
         assert 0 <= self.prefill_wait_lag <= MAX_PREFILL_WAIT_LAG, self.prefill_wait_lag
         assert self.prefill_varlen in PREFILL_VARLEN, self.prefill_varlen
         if self.prefill_varlen == "window":
@@ -257,7 +341,11 @@ class EngineConfig:
             Lv, Bm = self.mtp_k + 1, max(self.decode_buckets)
             Bp = Bm if Bm <= 4 else -(-Bm // 4) * 4
             assert self.prefill_varlen == "off", "gdn_decode g1: one prefill chunk per group (no varlen windows)"
-            assert Bp * Lv <= 128 and Bp * (3 + Lv) <= 128 and 4 * Lv <= 32, \
+            # g1_gdn chunks batches > g1_max_batch(L) into <=128-row / <=128-win launches (B=24 -> 12+12, B=32 -> 16+16)
+            m = min(128 // Lv, 128 // (3 + Lv))
+            chunk_max = m if m <= 4 else (m // 4) * 4
+            Bc = min(Bp, chunk_max)
+            assert chunk_max >= 4 and Bc * Lv <= 128 and Bc * (3 + Lv) <= 128 and 4 * Lv <= 32, \
                 f"gdn_decode g1: decode bucket {Bm} x L {Lv} exceeds gdn_core_tkg's tiles"
         assert not self.g1_drop_classic or self.impls.get("gdn_decode") == "g1", \
             "g1_drop_classic: with gdn_decode g1 (the classic GDN decode reads qkvzba / out)"
@@ -322,16 +410,27 @@ class EngineConfig:
             if t % 128:
                 raise ValueError(f"prefill bucket {t}: the sharded masked-attention kernel takes 128-row tiles")
         imp = self.impls
-        if imp.get("qsa_front", "window") not in ("window", "kv_once", "chunk"):
-            raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window', 'kv_once' or 'chunk'")
+        if imp.get("qsa_front", "window") not in ("window", "kv_once", "chunk", "chunk_v2"):
+            raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window', 'kv_once', 'chunk' or 'chunk_v2'")
         # plan 70's chunk front / back (ops/qsa_chunk_pd.py; opt-in, not in DEFAULT_IMPLS: "window" when absent): the
         # step's varlen windows as ONE chunk front (its k / v written once, K_SW / K_A' / K_B2 / K_C2 over the chunk)
         # and ONE union back (one kernel set over the windows; the split buckets: 2 regions)
-        if imp.get("qsa_back", "window") not in ("window", "chunk"):
-            raise ValueError(f"qsa_back={imp.get('qsa_back')!r}: 'window' or 'chunk'")
+        if imp.get("qsa_back", "window") not in ("window", "chunk", "chunk_v2"):
+            raise ValueError(f"qsa_back={imp.get('qsa_back')!r}: 'window', 'chunk' or 'chunk_v2'")
         chunk = [k for k in ("qsa_front", "qsa_back") if imp.get(k) == "chunk"]
         if chunk and (self.kv_shards != 2 or self.prefill_varlen != "window"):
             raise ValueError(f"{'/'.join(chunk)} 'chunk' (plan 70): the varlen window prefill at kv_shards 2")
+        v2_keys = [k for k in ("qsa_front", "qsa_back", "qsa_prefill_attn")
+                   if imp.get(k) in ("chunk_v2", "union_v2")]
+        if v2_keys:
+            if self.kv_shards != 2 or self.prefill_varlen != "window":
+                raise ValueError("QSA prefill V2 ('chunk_v2'/'union_v2') requires varlen window prefill at kv_shards=2")
+            if not (imp.get("qsa_front") == "chunk_v2" and imp.get("qsa_back") == "chunk_v2"
+                    and imp.get("qsa_prefill_attn") == "union_v2"):
+                raise ValueError("QSA prefill V2 requires qsa_front='chunk_v2', qsa_back='chunk_v2', "
+                                 "qsa_prefill_attn='union_v2' together (compact sel_gid hand-off)")
+            if self.context_buckets and max(self.context_buckets) > 262144:
+                raise ValueError(f"QSA prefill V2 supports context buckets <= 262144, got {max(self.context_buckets)}")
         if imp.get("qsa_front") == "chunk" and (imp.get("qsa_select") not in ("nki", "nki_pf")
                                                 or imp.get("qsa_scores", "torch") != "torch"):
             raise ValueError("qsa_front 'chunk' (plan 70): qsa_select 'nki' / 'nki_pf' and qsa_scores 'torch' (the "
@@ -350,11 +449,11 @@ class EngineConfig:
                     raise ValueError(f"context bucket {c}: the sharded prefill front's kernels (K_A / K_A', group "
                                      f"bias) take NL / 16 a power of two local groups, got NL {nl} at kv_shards "
                                      f"{self.kv_shards}: use a power-of-two bucket")
-        if imp.get("qsa_prefill_attn") not in ("auto", "torch", "union_pd"):
+        if imp.get("qsa_prefill_attn") not in ("auto", "torch", "union_pd", "union_v2"):
             raise ValueError(f"qsa_prefill_attn={imp.get('qsa_prefill_attn')!r} with kv_shards > 1: the unsharded "
                              "prefill backs need a whole KV head's cache per rank, but each rank holds 1/4 of it; "
-                             "use 'auto' (sharded NKI masked kernel), 'torch' (its reference) or 'union_pd' (plan 45's "
-                             "union back, kv_shards 2)")
+                             "use 'auto' (sharded NKI masked kernel), 'torch' (its reference), 'union_pd' (plan 45's "
+                             "union back, kv_shards 2) or 'union_v2' (clean-slate V2 union back, kv_shards 2)")
         if imp.get("qsa_prefill_attn") == "union_pd" and self.kv_shards != 2:
             raise ValueError("qsa_prefill_attn='union_pd' (plan 45's union back) is built for kv_shards 2")
         if imp.get("qsa_decode_attn") not in ("torch_sparse", "nki"):
@@ -370,7 +469,7 @@ class EngineConfig:
         if sel == "radix" and self.mtp_k == 0 and any(b != 1 and (b & (b - 1) or b > 64) for b in self.decode_buckets):
             raise ValueError(f"qsa_decode_select='radix' with decode buckets {self.decode_buckets}: the radix select "
                              "kernel takes <= 64 rows and the NKI counting kernel 2^k rows per launch (1 or 2 .. 64)")
-        if sel == "radix" and self.mtp_k and any(b * L > 64 for b in self.decode_buckets):
+        if sel == "radix" and self.mtp_k and sc != "fused_pd" and any(b * L > 64 for b in self.decode_buckets):
             raise ValueError(f"qsa_decode_select='radix' with MTP k={self.mtp_k}, decode buckets {self.decode_buckets}: "
                              "a verify step's B x (k + 1) rows must be <= 64 (radix select, scores and attention "
                              "kernels); the counting kernel's launches pad their rows to a power of two")
@@ -383,21 +482,22 @@ class EngineConfig:
     def _check_front_pd(self, sel, attn):
         """qsa_decode_scores "fused_pd" (plan 58, ops/qsa_decode_front_pd.py): kv_shards 2, the radix / NKI attention
         decode set it replaces bit for bit, front rows (verify / MTP pass 1: bucket x (k + 1), sequence-major; MTP pass
-        2 and plain decode: bucket) in its row table, sparse context buckets with C / 128 a power of 2."""
-        from ..ops.qsa_decode_front_pd import ROWS_L1, ROWS_L3
+        2..k and plain decode: bucket) in its row table, sparse context buckets with C / 128 a power of 2."""
+        from ..ops.qsa_decode_front_pd import ROWS_BY_L, ROWS_L1
 
         if self.kv_shards != 2 or sel != "radix" or attn != "nki":
             raise ValueError("qsa_decode_scores='fused_pd' needs kv_shards 2, qsa_decode_select 'radix' and "
                              f"qsa_decode_attn 'nki' (got {self.kv_shards}, {sel!r}, {attn!r})")
         L = self.mtp_k + 1
-        if L not in (1, 3):
-            raise ValueError(f"qsa_decode_scores='fused_pd' takes 1 or 3 rows per request (mtp_k 0 or 2), got {L}")
-        verify = {b * L for b in self.decode_buckets} - set(ROWS_L3 if L == 3 else ROWS_L1)
+        if L not in ROWS_BY_L:
+            raise ValueError(f"qsa_decode_scores='fused_pd' takes L in {sorted(ROWS_BY_L)} rows per request "
+                             f"(mtp_k in {[x - 1 for x in sorted(ROWS_BY_L)]}), got {L}")
+        verify = {b * L for b in self.decode_buckets} - set(ROWS_BY_L[L])
         pass2 = {b for b in self.decode_buckets if self.mtp_k} - set(ROWS_L1)
         bad = sorted(verify | pass2)
         if bad:
             raise ValueError(f"qsa_decode_scores='fused_pd': front rows {bad} (decode buckets {self.decode_buckets}, "
-                             f"L {L}) are not in its row table (L 3: {ROWS_L3}, L 1: {ROWS_L1})")
+                             f"L {L}) are not in its row table (L {L}: {ROWS_BY_L[L]}, L 1: {ROWS_L1})")
         for c in self.context_buckets:
             if c // 4 > 512 and ((c // 128) & (c // 128 - 1) or c % 8192):
                 raise ValueError(f"qsa_decode_scores='fused_pd': context bucket {c} needs C / 128 a power of 2 and "

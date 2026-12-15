@@ -16,17 +16,15 @@ import torch.nn.functional as F
 
 from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8_dynamic as FD
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as M
-from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_nki as K
-from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_r1_nki as K1
-from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_v2_nki as K2
 
 NPROG = 2  # the kernel's LNC2 grid
 VARIANTS = ("gu",)  # round 2: the gu numerics only (the operator's double_row ruling: F >= 128 moving, never <= 64)
 
 
 # plan 65's v2 instances: one qualname per in-region launch (a region holds the MoE layers of one block, layer mod
-# 4, and the MTP passes run their own regions), suffixed with the kernel source's hash
-V2_TAGS = ("i0", "i1", "i2", "i3", "m1", "m2")
+# 4, and the MTP passes 1..6 run their own tags), suffixed with the kernel source's hash
+V2_TAGS = ("i0", "i1", "i2", "i3", "m1", "m2", "m3", "m4", "m5", "m6")
+V2_SLICE2_TAGS = tuple(f"{t}b" for t in V2_TAGS)  # second slice when T > 512 (distinct qualname per region)
 V2_ROUTE_TAGS = ("q0", "q1", "q2", "q3")  # the routes-in entry's instances (bench chains: layer mod 4)
 V2_FILES = ("moe_decode_fused_v2_nki.py", "moe_fp8x8_nki.py")
 
@@ -47,13 +45,17 @@ def _make_kernels() -> dict:
     try:
         import nki
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_nki as K
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_r1_nki as K1
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_v2_nki as K2
     except ImportError:  # CPU hosts: the host functions below still work
         return {}
     out = {f"fused_{v}": wrap_nki(nki.jit(fn)) for v, fn in K.FUSED.items()}
     out.update({f"routes_{v}": wrap_nki(nki.jit(fn)) for v, fn in K.ROUTES.items()})
     out["r1_gu"] = wrap_nki(nki.jit(K1.moe_decode_r1_fused_gu))
     tag = v2_source_hash()
-    for t in V2_TAGS:
+    for t in V2_TAGS + V2_SLICE2_TAGS:
         out[f"v2_{t}"] = wrap_nki(nki.jit(K2.make_entry("router", f"moe_dec_v2_{t}_{tag}")))
     for t in V2_ROUTE_TAGS:
         out[f"v2_routes_{t}"] = wrap_nki(nki.jit(K2.make_entry("routes", f"moe_dec_v2_routes_{t}_{tag}")))
@@ -62,7 +64,7 @@ def _make_kernels() -> dict:
     for t in V2_TAGS:  # ntu 2: 256 list entries per expert pass
         out[f"v2n2_{t}"] = wrap_nki(nki.jit(K2.make_entry("router", f"moe_dec_v2n2_{t}_{tag}", ntu=2)))
     out["v2n2_dbg"] = wrap_nki(nki.jit(K2.make_entry("dbg", f"moe_dec_v2n2_dbg_{tag}", ntu=2)))
-    for t in V2_TAGS:  # plan 65 stage 2's served form: the round-1 weight layout (the engine's f_* operands as held)
+    for t in V2_TAGS + V2_SLICE2_TAGS:  # plan 65 stage 2's served form: the round-1 weight layout (the engine's f_* operands as held)
         out[f"v2r1_{t}"] = wrap_nki(nki.jit(K2.make_entry("router", f"moe_dec_v2r1_{t}_{tag}", wlay="r1")))
     out["v2r1_dbg"] = wrap_nki(nki.jit(K2.make_entry("dbg", f"moe_dec_v2r1_dbg_{tag}", wlay="r1")))
     return out

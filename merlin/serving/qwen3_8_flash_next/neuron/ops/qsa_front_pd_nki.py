@@ -72,14 +72,16 @@ def qsa_front_scores_win(q_idx, ctx):
     RB = min(PMAX, Tp, Tw)
     kernel_assert(Tw % RB == 0 and Tp % RB == 0 and (Tp % Tw == 0 or Tw % Tp == 0),
                   f"qsa_front_scores_win: windows of {Tw} rows and {Tp} rows per program must nest in {RB}-row blocks")
-    f32, bf16 = nl.float32, nl.bfloat16
+    f32, bf16, fp8 = nl.float32, nl.bfloat16, nl.float8_e4m3
+    cdt = fp8 if ctx.dtype != bf16 else bf16
+    ctx_in = ctx if ctx.dtype in (bf16, fp8) else ctx.view(fp8)  # e4m3fn bytes (<= 240) read as Trainium e4m3
     vec, act = nisa.engine.vector, nisa.engine.scalar
     hw = nisa.dge_mode.hwdge
     q = _queues()
     r0 = pid * Tp
     nw = max(1, Tp // Tw)  # windows of this program (the same count on both programs: LNC2 trip counts)
     rows_w = min(Tp, Tw)  # rows of each of them in this program
-    c2 = ctx.reshape((W * NL, Dk))
+    c2 = ctx_in.reshape((W * NL, Dk))
     out = nl.ndarray((T, NL), dtype=f32, buffer=nl.shared_hbm)
     nsub = NL // PMAX
     nd = 0
@@ -90,10 +92,14 @@ def qsa_front_scores_win(q_idx, ctx):
         kT = nl.ndarray((PMAX, NL), dtype=bf16, buffer=nl.sbuf)
         for j0 in range(0, nsub, TRB):
             n = min(TRB, nsub - j0)
-            kin = nl.ndarray((PMAX, n, PMAX), dtype=bf16, buffer=nl.sbuf)  # [group % 128, block, d]
+            kin = nl.ndarray((PMAX, n, PMAX), dtype=cdt, buffer=nl.sbuf)  # [group % 128, block, d]
             nisa.dma_copy(dst=kin, src=c2.ap(pattern=[[PMAX, PMAX], [PMAX * PMAX, n], [1, PMAX]],
                                              offset=w * NL * PMAX + j0 * PMAX * PMAX),
                           engine=q[(j0 // TRB) % 2], dge_mode=hw)
+            if cdt != bf16:  # Trainium E4M3 -> BF16 (exact) before TensorE transpose
+                kin_b = nl.ndarray((PMAX, n, PMAX), dtype=bf16, buffer=nl.sbuf)
+                nisa.activation(dst=kin_b.reshape((PMAX, n * PMAX)), op=nl.copy, data=kin.reshape((PMAX, n * PMAX)))
+                kin = kin_b
             pt = nl.ndarray((PMAX, TRB * PMAX), dtype=bf16, buffer=nl.psum)
             for kk in range(n):
                 nisa.nc_transpose(dst=pt[:, kk * PMAX:(kk + 1) * PMAX], data=kin[:, kk, :], engine=nisa.engine.tensor)

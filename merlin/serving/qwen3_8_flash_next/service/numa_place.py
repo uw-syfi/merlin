@@ -170,13 +170,20 @@ class ServicePlacement:
         for g in self.groups:
             self.pool_nodes[g.index] = sorted({self.table[c]["node"] for c in g.cores if c in self.table})
         pre = [g for g in self.groups if g.role == "prefill"]
-        self.arena_nodes: list = []  # [low half's node, high half's node] when the two prefill pools sit apart
+        self.arena_nodes: list = []  # [low half's node, high half's node] when single-node prefill pools span 2 nodes
         self.arena_top: dict = {}  # prefill group index -> allocates from the top (the high half)
-        if self.on and len(pre) == 2 and all(len(self.pool_nodes[g.index]) == 1 for g in pre):
-            lo, hi = self.pool_nodes[pre[0].index][0], self.pool_nodes[pre[1].index][0]
-            if lo != hi:
+        if self.on and len(pre) >= 2 and all(len(self.pool_nodes[g.index]) == 1 for g in pre):
+            # Preserve pre[0]'s node as low half (backward-compatible for 2 pools) and the other node as high half
+            # when prefill pools span exactly 2 NUMA nodes (e.g., 2 x 4P on nodes {1, 0}, or 3 x 4P on {1, 0, 0}).
+            seen_nodes = []
+            for g in pre:
+                n = self.pool_nodes[g.index][0]
+                if n not in seen_nodes:
+                    seen_nodes.append(n)
+            if len(seen_nodes) == 2:
+                lo, hi = seen_nodes
                 self.arena_nodes = [lo, hi]
-                self.arena_top = {pre[0].index: False, pre[1].index: True}
+                self.arena_top = {g.index: (self.pool_nodes[g.index][0] == hi) for g in pre}
 
     def rank(self, core: int):
         """A rank's placement (node, cpus) for its RankSpec, or None."""

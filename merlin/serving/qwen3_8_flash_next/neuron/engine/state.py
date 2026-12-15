@@ -34,7 +34,9 @@ import torch
 
 from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as ple_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_front_pd as qsa_fpd
 
 BLOCK = qsa_ops.BLOCK_SIZE
 
@@ -53,6 +55,7 @@ class Request:
     group: int = 0                # attention-DP group
     next_tok: int | None = None   # pending input token (last emitted, not yet processed)
     g1_acc: int = 0               # G1 (gdn_decode "g1"): tokens the previous verify step committed (0: fresh)
+    comp_slot: int = 0            # F3: active decode comp_slot id (0 = pad/unused, 1..S_COMP-1 = active/staged)
 
 
 class Alloc:
@@ -64,6 +67,8 @@ class Alloc:
         self.ecfg, self.cfg, self.group = ecfg, cfg, group
         self.shards = ecfg.kv_shards
         self.free_slots = list(range(1, ecfg.num_slots))
+        self.comp_slots = qsa_fpd.comp_slot_count(ecfg) if qsa_fpd.comp_slot_enabled(ecfg) else 0
+        self.free_comp_slots = list(range(1, self.comp_slots))  # F3: slot 0 = pad/dummy; freed on release()
         self.bank = ecfg.snapshot_bank
         self.free_bank = list(range(ecfg.num_slots, ecfg.num_slots + self.bank))  # bank entry handles
         # local ids per shard: block 0 = NULL, and with kv_sink block 1 = SINK (qsa_sharded.SINK_BLOCK), never allocated
@@ -210,8 +215,13 @@ class Alloc:
     def new_request(self, rid: int | None = None, prefix=None) -> Request:
         n = self.ecfg.slots_per_request
         slots = [self.free_slots.pop(0) for _ in range(n)]
+        comp_slot = 0
+        if self.comp_slots > 0:
+            assert self.free_comp_slots, f"group {self.group}: no free comp_slot (S_COMP={self.comp_slots})"
+            comp_slot = self.free_comp_slots.pop(0)
         rid = self._next if rid is None else rid
-        r = Request(rid, slots[0], ngram_ctx=[self.cfg.eos_token_id] * (self.cfg.ngram_size - 1), slots=slots)
+        r = Request(rid, slots[0], ngram_ctx=[self.cfg.eos_token_id] * (self.cfg.ngram_size - 1), slots=slots,
+                    comp_slot=comp_slot)
         r.group = self.group
         if prefix is not None:
             # 32-aligned: the shared blocks stay read-only and the raw-key ring (ops/qsa.py) starts a fresh group
@@ -227,6 +237,10 @@ class Alloc:
 
     def release(self, r: Request):
         self.free_slots.extend(r.slots or [r.slot])
+        if r.comp_slot:
+            assert r.comp_slot not in self.free_comp_slots, r.comp_slot
+            self.free_comp_slots.append(r.comp_slot)
+            r.comp_slot = 0
         self.decref(r.blocks)
         r.blocks = []
         self.requests.pop(r.rid, None)
@@ -235,6 +249,7 @@ class Alloc:
     def can_admit(self, n_tokens: int) -> bool:
         need = self.blocks_needed(0, n_tokens)
         return (len(self.free_slots) >= self.ecfg.slots_per_request
+                and (self.comp_slots == 0 or len(self.free_comp_slots) >= 1)
                 and all(len(f) >= n for f, n in zip(self._free, need)))
 
     def advance(self, r: Request, tokens: list[int]):
@@ -258,7 +273,8 @@ class StateManager:
             if lw["kind"] == "gdn":
                 dims = gdn_ops.gdn_dims(cfg, tp)
                 conv_dtype = torch.float32 if ecfg.gdn_conv_dtype == "fp32" else torch.bfloat16
-                conv, ssm = gdn_ops.new_state_pools(ecfg.num_slots, dims, device, conv_dtype)
+                ssm_dtype = torch.bfloat16 if getattr(ecfg, "gdn_ssm_dtype", "fp32") == "bf16" else torch.float32
+                conv, ssm = gdn_ops.new_state_pools(ecfg.num_slots, dims, device, conv_dtype, ssm_dtype=ssm_dtype)
                 self.pools[f"gdn_conv.L{i}"] = conv
                 self.pools[f"gdn_ssm.L{i}"] = ssm
                 if decode_pd.uses_g1(ecfg):  # G1's window and pending record (engine/decode_pd.py); ssm is shared
@@ -266,13 +282,26 @@ class StateManager:
                     self.pools[f"gdn_win.L{i}"] = win
                     self.pools[f"gdn_pend.L{i}"] = pend
             else:
-                kvh = lw["qsa"]["k_proj"].shape[0] // qsa_ops.HEAD_DIM
-                self.pools[f"qsa_cache.L{i}"] = qsa_ops.new_cache(ecfg.num_blocks, kvh, device,
-                                                                  ring=qsa_ops.ring_width(ecfg.mtp_k))
+                qw = lw["qsa"]
+                kvh = (qw["k_proj"].shape[0] if "k_proj" in qw else qsa_ops.qkv_idx_splits(qw)[1]) // qsa_ops.HEAD_DIM
+                kv_dt = torch.float8_e4m3fn if getattr(ecfg, "kv_dtype", "bf16") == "fp8" else torch.bfloat16
+                comp_dt = torch.float8_e4m3fn if getattr(ecfg, "comp_dtype", "bf16") == "fp8" else torch.bfloat16
+                qc = qsa_ops.new_cache(
+                    ecfg.num_blocks, kvh, device, dtype=kv_dt, ring=qsa_ops.ring_width(ecfg.mtp_k),
+                    comp_dtype=comp_dt)
+                if qsa_fpd.comp_slot_enabled(ecfg):
+                    # F3 decode-only slot-contiguous compressed-key slab (0 extra wire bytes; slot 0 = pad)
+                    s_comp = qsa_fpd.comp_slot_count(ecfg)
+                    max_nlb = max(ecfg.context_buckets) // (qsa_ops.BLOCK_SIZE * ecfg.kv_shards)
+                    qc["comp_slot"] = torch.zeros(
+                        s_comp, max_nlb, qsa_ops.BLOCK_SIZE // qsa_ops.RATIO, qsa_ops.IDX_DIM,
+                        dtype=comp_dt, device=device)
+                self.pools[f"qsa_cache.L{i}"] = qc
             if "ple" in lw:  # ple_window: + the previous verify's L conv inputs (decode_pd.ple_window_*)
                 L = cfg.ple_conv_state_len + (ecfg.mtp_k + 1 if getattr(ecfg, "ple_window", False) else 0)
+                ple_f = ple_ops.ple_tp_shard_factor(tp, cfg.hc_count, getattr(ecfg, "ple_tp_shard", False))
                 self.pools[f"ple_conv.L{i}"] = torch.zeros(
-                    ecfg.num_slots, L, cfg.hc_count * cfg.hidden_size, dtype=torch.bfloat16, device=device)
+                    ecfg.num_slots, L, (cfg.hc_count // ple_f) * cfg.hidden_size, dtype=torch.bfloat16, device=device)
         # snapshot bank: one [B, ...] tensor per state pool (never a forward-region input)
         nb = ecfg.snapshot_bank
         self.bank = {k: torch.zeros((nb,) + tuple(p.shape[1:]), dtype=p.dtype, device=device)

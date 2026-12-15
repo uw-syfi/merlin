@@ -404,7 +404,9 @@ def test_restore_self_test_passes_every_mode(coded, monkeypatch):
     h = coded_store(kv, sp, bp, units=900) if coded else store(kv, sp, bp, shard=1, shards=4, units=900, chunk=8)
     out = HP.restore_self_test(h, 4, list(range(1, 250)), [1, 2, 3, 4], modes=MODES, log=lambda *a: None)
     assert out["chunks"] == 5 and out["plane"]["slices"] == 6 and out["t0"]["slices"] == 6
-    assert h.units_used == 0 and not h.blocks and not h.states
+    assert out["spill_ms"] >= out["spill_launch_ms"] >= 0 and out["spill_regions"] >= 0  # stage 2 round trip
+    assert h.units_used == 0 and not h.blocks and not h.states and h.plane is None and not h._spills
+    assert h.stats["spill_async_chunks"] == 0  # the self-test's counters reset
     # 4 destinations of 36 blocks, each followed by half a chunk it leaves alone, then one filler chunk
     used = [1 + 40 * i + k for i in range(4) for k in range(36)] + list(range(161, 169))
     assert all(int(p[used].float().abs().sum()) == 0 for p in kv)  # every block it used zeroed again
@@ -427,3 +429,320 @@ def test_restore_self_test_catches_a_corrupted_slice(monkeypatch):
     with pytest.raises(RuntimeError, match="host plane restore self-test failed: plane kv"):
         HP.restore_self_test(h, 4, list(range(1, 160)), [1, 2, 3], log=msgs.append)
     assert any("t0" in m for m in msgs) and any("synchronous fill" in m for m in msgs)
+
+
+# ---------------------------------------------------------------------------------------------- urgent jobs
+def test_host_plane_runs_urgent_jobs_before_queued_ones():
+    """Stage 2 / 3 jobs (urgent) run before every queued restore slice, after the running job; each class FIFO."""
+    hp = HP.HostPlane(name="t-urgent")
+    gate, seen = threading.Event(), []
+    first = hp.submit(lambda: gate.wait(5), name="running")
+    jobs = [hp.submit(seen.append, f"n{i}", name=f"n{i}") for i in range(3)]
+    jobs += [hp.submit(seen.append, f"u{i}", name=f"u{i}", urgent=True) for i in range(2)]
+    assert hp.queued == 6
+    gate.set()
+    for j in [first] + jobs:
+        hp.result(j)
+    assert seen == ["u0", "u1", "n0", "n1", "n2"] and hp.queued == 0
+    hp.close()
+
+
+# ---------------------------------------------------------------------------------------------- stage 2: spills
+def spill_restore(h, kv, sp, n_blocks=44, src0=1, dst=201, slots=(3, 5), hb0=1000, hs=7):
+    src = list(range(src0, src0 + n_blocks))
+    want = [[bits(p[gb]) for p in kv] for gb in src], {k: bits(p[slots[0]]) for k, p in sp.items()}
+    h.spill([(gb, hb0 + j) for j, gb in enumerate(src)], (slots[0], hs))
+    return src, want
+
+
+@pytest.mark.parametrize("coded", [False, True])
+@pytest.mark.parametrize("mode", ["plane", "t0"])
+def test_worker_spills_restore_bit_for_bit(mode, coded, monkeypatch):
+    """Plan 87 stage 2: with the stager's worker attached, a spill only launches its gathers (the entries are pending
+    until the worker's readback and put), and a threaded restore queued after it (same worker, after the urgent
+    puts), the synchronous fill and the store's reads (they wait for the puts) all see the spilled bytes."""
+    monkeypatch.setattr(HC, "R0", 1.0)
+    kv, sp, bp = pools(nb=400, slots=8, seed=12)
+    h = coded_store(kv, sp, bp) if coded else store(kv, sp, bp, shard=0, shards=1, units=600, chunk=8)
+    st = H.RestoreStager(h, lag=4, nbuf=3, mode=mode)
+    assert st.attach_spills() and h.plane is st.plane
+    gate, started = threading.Event(), threading.Event()
+    st.plane.submit(lambda: started.set() or gate.wait(5), name="busy")  # the worker is busy: the puts queue
+    assert started.wait(5)
+    src, want = spill_restore(h, kv, sp)
+    assert h.stats["spill_async_chunks"] == 6 and h.stats["spill_async_states"] == 1
+    pb, ps = h.pending_ids()
+    assert len(pb) == 44 and ps == {7}
+    st.new_step()
+    st.add([(1000 + j, gb) for j, gb in enumerate(range(201, 245))], (7, 4))  # restore queued behind the puts
+    gate.set()
+    st.drain()
+    st.settle()
+    h.fill([(1000 + j, gb) for j, gb in enumerate(range(101, 145))], (7, 5))  # waits for the puts first
+    for dst, slot in ((201, 4), (101, 5)):
+        got = [[bits(p[gb]) for p in kv] for gb in range(dst, dst + 44)], {k: bits(p[slot]) for k, p in sp.items()}
+        assert same(got, want), (mode, coded, dst)
+    assert h.pending_ids() == (set(), set())
+    st.close()
+    assert h.plane is None and not h._spills
+    if coded:
+        h.codec.close()
+
+
+def test_pending_spills_are_not_decoded_ahead_and_frees_wait(monkeypatch):
+    """Coded tier: the decode-ahead skips entries whose put is still on the worker; freeing one waits for its put
+    (a record freed before its put would come back)."""
+    monkeypatch.setattr(HC, "R0", 1.0)
+    kv, sp, bp = pools(nb=200, slots=8, seed=13)
+    h = coded_store(kv, sp, bp)
+    st = H.RestoreStager(h, lag=4, mode="plane")
+    st.attach_spills()
+    gate, started = threading.Event(), threading.Event()
+    st.plane.submit(lambda: started.set() or gate.wait(5), name="busy")
+    assert started.wait(5)
+    spill_restore(h, kv, sp, n_blocks=16)
+    seen = []
+    monkeypatch.setattr(h.codec, "prefetch", lambda targets: seen.append(list(targets)))
+    h.prefetch([([1000, 1001], 7)])
+    assert seen == [[]]  # pending: skipped
+    threading.Timer(0.2, gate.set).start()
+    t = time.perf_counter()
+    h.free_ids([1000 + j for j in range(16)], [7])  # waits for the puts, then frees
+    assert time.perf_counter() - t >= 0.1 and h.units_used == 0 and not h.codec.recs["b"] and not h.codec.recs["s"]
+    st.close()
+    h.codec.close()
+
+
+def test_spills_in_flight_are_capped(monkeypatch):
+    """At most SPILL_INFLIGHT spill chunks in flight (their gathers hold device memory): the launch thread waits for
+    the oldest (spill_waits)."""
+    monkeypatch.setattr(H, "SPILL_INFLIGHT", 2)
+    kv, sp, bp = pools(nb=200, slots=8, seed=14)
+    h = store(kv, sp, bp, shard=0, shards=1, units=400, chunk=8)
+    st = H.RestoreStager(h, lag=4, mode="plane")
+    st.attach_spills()
+    started = threading.Event()
+
+    def busy():
+        started.set()
+        time.sleep(0.5)
+
+    st.plane.submit(busy, name="busy")
+    assert started.wait(5)  # running (a queued normal job would run after the urgent puts)
+    src, want = spill_restore(h, kv, sp, n_blocks=40)
+    assert h.stats["spill_waits"] >= 1 and h.stats["spill_wait_s"] >= 0.1 and len(h._spills) <= 2
+    h.fill([(1000 + j, gb) for j, gb in enumerate(range(101, 141))], (7, 5))
+    got = [[bits(p[gb]) for p in kv] for gb in range(101, 141)], {k: bits(p[5]) for k, p in sp.items()}
+    assert same(got, want)
+    st.close()
+
+
+def test_a_failed_worker_spill_fails_the_launch_thread(monkeypatch):
+    kv, sp, bp = pools(nb=200, slots=8, seed=15)
+    h = store(kv, sp, bp, shard=0, shards=1, units=400, chunk=8)
+    st = H.RestoreStager(h, lag=4, mode="plane")
+    st.attach_spills()
+
+    def boom(*a):
+        raise RuntimeError("arena write failed")
+
+    monkeypatch.setattr(H, "_spill_put_kv", boom)
+    h.spill([(gb, 1000 + j) for j, gb in enumerate(range(1, 9))])
+    with pytest.raises(HP.HostPlaneError, match="arena write failed"):
+        h.flush_spills()
+    with pytest.raises(HP.HostPlaneError):
+        h.spill([(gb, 2000 + j) for j, gb in enumerate(range(9, 17))])
+    st.plane.close()
+
+
+# ---------------------------------------------------------------------------------------------- multi-step restores
+@pytest.mark.parametrize("mode", ["plane", "t0", "loop"])
+def test_drain_upto_carries_restores_into_later_steps(mode):
+    """Plan 87 multi-step: `drain(upto)` issues the slices up to slice `upto` (in add order) and leaves the rest
+    queued across the step boundary (threaded; loop drains everything); later steps' pieces and drains finish them,
+    with the same bytes as HostKV.fill."""
+    kv, sp, bp = pools(nb=600, slots=10, seed=16)
+    h = store(kv, sp, bp, shard=0, shards=1, units=800, chunk=8)
+    src = list(range(1, 25))
+    want = [[bits(p[gb]) for p in kv] for gb in src]
+    h.spill([(gb, 1000 + j) for j, gb in enumerate(src)], (2, 7))
+    st = H.RestoreStager(h, lag=4, nbuf=3, mode=mode)
+    st.new_step()
+    marks = []
+    for r in range(3):  # three restores of 3 chunks + a state each
+        st.add([(1000 + j, 100 * (r + 1) + j) for j in range(24)], (7, 4 + r))
+        marks.append(st.added)
+    assert marks == [4, 8, 12]
+    st.drain(marks[0])
+    if mode == "loop":
+        assert st.issued == 12 and not st.pending
+    else:
+        assert 4 <= st.issued < 12 and st.pending
+    st.new_step()  # the rest go on
+    for _ in range(40):
+        st.tick()
+        st.piece()
+        if st.plane is not None and st.pending:
+            time.sleep(0.001)
+    st.drain(marks[2])
+    st.settle()
+    assert st.issued == 12 and not st.pending
+    for r in range(3):
+        got = [[bits(p[gb]) for p in kv] for gb in range(100 * (r + 1), 100 * (r + 1) + 24)]
+        assert all(torch.equal(x, y) for ra, rb in zip(got, want) for x, y in zip(ra, rb)), (mode, r)
+        assert all(torch.equal(bits(p[4 + r]), bits(p[2])) for p in sp.values())
+    st.close()
+
+
+# ---------------------------------------------------------------------------------------------- j314: served sizes
+def served_restore(n_slices, seed):
+    """A store with one spilled restore of n_slices slices (chunk 2: n_slices - 1 KV chunks + the state slice) and a
+    worker that spends 1 ms (the GIL released) on each slice's gather. Returns (h, kv, sp, dst, want, add)."""
+    nb = 2 * (n_slices - 1)
+    kv, sp, bp = pools(nb=2 * nb + 8, slots=6, seed=seed)
+    h = store(kv, sp, bp, shard=0, shards=1, units=nb + 40, chunk=2)
+    src, dst = list(range(1, 1 + nb)), list(range(1 + nb, 1 + 2 * nb))
+    h.spill([(gb, 1000 + j) for j, gb in enumerate(src)], (1, 7))
+    want = [[bits(p[gb]) for p in kv] for gb in src], {k: bits(p[1]) for k, p in sp.items()}
+    rows_from = h.rows_from
+
+    def slow(*a, **k):
+        time.sleep(0.001)
+        return rows_from(*a, **k)
+
+    h.rows_from = slow
+
+    def add(st):
+        for gb in dst:
+            for p in kv:
+                p[gb].zero_()
+        for p in sp.values():
+            p[2].zero_()
+        st.add([(1000 + j, gb) for j, gb in enumerate(dst)], (7, 2))
+
+    return h, kv, sp, dst, want, add
+
+
+def restored(kv, sp, dst):
+    return [[bits(p[gb]) for p in kv] for gb in dst], {k: bits(p[2]) for k, p in sp.items()}
+
+
+@pytest.mark.parametrize("n_slices", [56, 88])
+@pytest.mark.parametrize("mode", ["plane", "t0"])
+def test_served_sized_restores_drain_blocking_after_the_launches(mode, n_slices):
+    """j314: a served AgentX restore (55-90 slices; 1 ms of worker each here) outlasts the step's region launches (8 x
+    2 ms). The scheduler pieces it while the regions launch, then leaves the rest to _restores_issued (no launch since
+    its previous between call: PDPrefillScheduler stops asking for pieces): drain() blocks on the worker slice by slice
+    (late slices), runs no piece (no poll), never pauses, and writes HostKV.fill's bytes."""
+    h, kv, sp, dst, want, add = served_restore(n_slices, seed=19)
+    st = H.RestoreStager(h, lag=4, nbuf=3, mode=mode)
+    st.new_step()
+    add(st)
+    assert st.added == n_slices
+    for _ in range(8):  # the region launches, a piece after each
+        time.sleep(0.002)
+        st.tick()
+        st.piece()
+    assert st.pending and st.issued < n_slices // 2, "the restore did not outlast the launches"
+    pieces = [0]
+    piece = st.piece
+
+    def counted(*a, **k):
+        pieces[0] += 1
+        return piece(*a, **k)
+
+    st.piece = counted
+    st.drain()
+    st.settle()
+    assert st.issued == n_slices and not st.pending
+    assert st.stats["slices_late"] >= n_slices // 2 and pieces[0] == 0 and st.stats["spin_pauses"] == 0
+    assert same(restored(kv, sp, dst), want)
+    st.close()
+
+
+@pytest.mark.parametrize("mode", ["plane", "t0"])
+def test_a_polling_loop_pauses_for_the_worker_and_spaced_pieces_do_not(mode):
+    """The threaded stager's spin guard (j314): a caller that polls pieces in a loop (the engine's post-launch `while
+    bw.more`, before the scheduler's fix) gets a GIL-released pause on each piece with nothing to do, so its polls are
+    bounded by wall / SPIN_PAUSE_S (unguarded: ~5M polls a second, the worker ~20x slower); pieces spaced by region
+    launches (1 ms here) never pause. Both restores of 88 slices write HostKV.fill's bytes."""
+    n = 88
+    h, kv, sp, dst, want, add = served_restore(n, seed=23)
+    st = H.RestoreStager(h, lag=4, nbuf=3, mode=mode)
+    st.new_step()
+    add(st)
+    for _ in range(20 * n):  # spaced pieces
+        if not st.pending:
+            break
+        time.sleep(0.001)
+        st.tick()
+        st.piece()
+    st.drain()
+    st.settle()
+    assert st.stats["spin_pauses"] == 0
+    assert same(restored(kv, sp, dst), want)
+    st.new_step()
+    add(st)
+    polls, t0 = 0, time.perf_counter()
+    while st.pending:  # a polling loop
+        st.tick()
+        st.piece()
+        polls += 1
+    wall = time.perf_counter() - t0
+    st.settle()
+    assert st.stats["spin_pauses"] > 0
+    assert polls <= 4 * n + wall / H.SPIN_PAUSE_S + 10, (polls, wall)
+    assert same(restored(kv, sp, dst), want)
+    st.close()
+
+
+# ---------------------------------------------------------------------------------------------- stage 3: export reads
+def test_export_read_job_reads_one_item_per_lock_hold_up_to_its_tick():
+    """Plan 87 stage 3 (pd_prefill_sched._xread_job, on the worker): items launched at ticks <= upto only, one per
+    hold of the export's lock (ExportPacker.piece with a zero budget reads one), so the launch thread's queue / ready
+    calls wait at most one item."""
+    from merlin.serving.qwen3_8_flash_next.service.pd_prefill_sched import _xread_job
+
+    class Lock:
+        def __init__(self):
+            self.l, self.holds = threading.Lock(), 0
+
+        def __enter__(self):
+            self.l.acquire()
+            self.holds += 1
+
+        def __exit__(self, *a):
+            self.l.release()
+
+    class Packer:
+        def __init__(self, ticks):
+            self.items = collections.deque(ticks)
+            self.read = []
+
+        def ready(self, upto):
+            return bool(self.items) and self.items[0] <= upto
+
+        def piece(self, budget_s, upto):
+            assert budget_s == 0.0 and self.ready(upto)
+            self.read.append(self.items.popleft())
+            return bool(self.items)
+
+    p, lk = Packer([1, 1, 2, 3, 3]), Lock()
+    n, d = _xread_job(p, lk, 2)
+    assert (n, p.read, list(p.items)) == (3, [1, 1, 2], [3, 3]) and lk.holds == 4 and d >= 0
+
+
+def test_restore_self_test_catches_a_corrupted_worker_spill(monkeypatch):
+    """Stage 2 in the startup self-test: a worker spill that writes wrong bytes fails it, naming the worker spill."""
+    kv, sp, bp = pools(nb=200, slots=6, seed=4)
+    h = store(kv, sp, bp, shard=0, shards=1, units=900, chunk=8)
+    real = H._spill_put_kv
+
+    def corrupt(h_, dev, idx, hbs, units):
+        real(h_, dev, idx, hbs, units)
+        u = units[0]
+        h_.arena[u, :8] ^= 0xFF
+
+    monkeypatch.setattr(H, "_spill_put_kv", corrupt)
+    with pytest.raises(RuntimeError, match="worker spill kv"):
+        HP.restore_self_test(h, 4, list(range(1, 190)), [1, 2, 3, 4], modes=("plane",), log=lambda *a: None)

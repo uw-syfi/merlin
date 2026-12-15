@@ -547,6 +547,55 @@ def test_sim_selftest_skips_without_nki():
     assert sim_selftest.run("AGENTX_PD16")["status"] == "skipped"
 
 
+def test_sim_selftest_wraps_fast_decode_attn(monkeypatch):
+    """service/sim_selftest must wrap `SH._DECODE_ATTN_FAST` (Q3.2_fast_setup) with `_sim` so `decode_self_test` on
+    CPU never dispatches a raw `wrap_nki(nki.jit(...))` fast attention kernel (regression for j500)."""
+    import sys
+    import types
+
+    pytest.importorskip("torch")
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH
+    from merlin.serving.qwen3_8_flash_next.service import sim_selftest
+
+    fake_nki = types.ModuleType("nki")
+    fake_nki.isa = types.ModuleType("nki.isa")
+    fake_nki.language = types.ModuleType("nki.language")
+    fake_ka = types.ModuleType("nkilib.core.utils.kernel_assert")
+    fake_ka.kernel_assert = lambda c, m="": None
+    wrapped = []
+
+    def fake_sim(nki_mod, kernel):
+        wrapped.append(getattr(kernel, "__name__", repr(kernel)))
+        return f"SIM<{wrapped[-1]}>"
+
+    seen = {}
+
+    def fake_self_test(*args, **kwargs):
+        seen["decode_nki"] = dict(SH._DECODE_NKI)
+        seen["decode_attn_fast"] = dict(SH._DECODE_ATTN_FAST)
+        return dict(ok=True)
+
+    monkeypatch.setitem(sys.modules, "nki", fake_nki)
+    monkeypatch.setitem(sys.modules, "nki.isa", fake_nki.isa)
+    monkeypatch.setitem(sys.modules, "nki.language", fake_nki.language)
+    for mod_n in ("nkilib", "nkilib.core", "nkilib.core.utils"):
+        monkeypatch.setitem(sys.modules, mod_n, types.ModuleType(mod_n))
+    monkeypatch.setitem(sys.modules, "nkilib.core.utils.kernel_assert", fake_ka)
+    monkeypatch.setattr(sim_selftest, "_sim", fake_sim)
+    monkeypatch.setattr(SH, "decode_self_test", fake_self_test)
+    monkeypatch.setattr(SH, "_DECODE_NKI", dict(SH._DECODE_NKI))
+    monkeypatch.setattr(SH, "_DECODE_ATTN_FAST", {"attn_fast": "RAW_DEVICE_KERNEL"})
+    monkeypatch.setattr(SH, "_COUNT_NKI", dict(SH._COUNT_NKI))
+    monkeypatch.setattr(SH._FPD, "front_pd_self_test", SH._FPD.front_pd_self_test)
+
+    res = sim_selftest.run("AGENTX_PD16_200M_B16_K3")
+    assert res["status"] == "pass", res
+    assert set(seen["decode_attn_fast"]) >= {"attn_fast", "attn_fast_gc"}
+    assert all(str(v).startswith("SIM<") for v in seen["decode_attn_fast"].values())
+    assert set(seen["decode_nki"]) >= {"scores", "attn", "attn_gc", "topkv"}
+    assert all(str(v).startswith("SIM<") for v in seen["decode_nki"].values())
+
+
 @pytest.mark.parametrize("case", ["pass", "fail", "warn", "crash"])
 def test_pd_geometry_gate(tmp_path, monkeypatch, case):
     """pd16_job's P/D record-geometry check before launch, in a subprocess: a pass is recorded, a mismatch refuses the

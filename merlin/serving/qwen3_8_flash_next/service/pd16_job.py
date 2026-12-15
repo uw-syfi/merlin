@@ -185,6 +185,22 @@ def router_stats(st: dict) -> dict:
     return ((reps[0].get("stats") or {}).get("router")) or {}
 
 
+def _prefill_pools_from_state(st: dict) -> tuple[str, ...]:
+    """Prefill pool names present in a /state response (supports 2-pool 8P:8D and 3-pool 12P:4D)."""
+    rep = (st.get("replicas") or [{}])[0]
+    pools = (rep.get("stats") or {}).get("pools") or (rep.get("ready") or {}).get("pools") or {}
+    found = sorted(n for n in pools if n.startswith("prefill"))
+    return tuple(found) if found else ("prefill0", "prefill1")
+
+
+def _prefill_pools_from_samples(states: list) -> tuple[str, ...]:
+    """Prefill pool names across sampled state rows (keeps prefill0/prefill1 defaults plus any extra pools)."""
+    names = {"prefill0", "prefill1"}
+    for s in states:
+        names.update((s.get("prefill") or {}).keys())
+    return tuple(sorted(names))
+
+
 def pool_stats(st: dict, name: str) -> dict:
     reps = st.get("replicas") or [{}]
     return (((reps[0].get("stats") or {}).get("pools")) or {}).get(name) or {}
@@ -647,7 +663,7 @@ class Sampler(threading.Thread):
                                         # Job F: the leader's /proc/vmstat NUMA intervals (its deque keeps 64)
                                         numa_balance=self._new_trace(n + "/numa", pool_stats(st, n).get(
                                             "numa_balance"), key="t"))
-                                for n in ("prefill0", "prefill1")})
+                                for n in _prefill_pools_from_state(st)})
             with self.lock:
                 self.states.append(row)
             if self.path is not None:
@@ -1306,7 +1322,7 @@ def agentx_phase(a, svc: Service, sampler: Sampler, out: Path, deadline: float) 
                al_groups=al_per_group(pool_stats(st0, "decode"), pool_stats(st1, "decode"), real=False),
                accept_mode=s1.get("accept_mode"), state_after=st1, state_before=st0,
                profile_trigger=trig.result if trig is not None else None,
-               profile={n: pool_stats(st1, n).get("profile") for n in ("prefill0", "prefill1")})
+               profile={n: pool_stats(st1, n).get("profile") for n in _prefill_pools_from_state(st1)})
     per = ", ".join(f"g{g} {v['al']} (real verifies {v['real_verify_steps']})"
                     for g, v in sorted(res["al_groups"].items()))
     log(f"AgentX AL {res['al']} (accept {res['accept_mode']}); per decode group: {per}")
@@ -1345,9 +1361,11 @@ def attribution(states: list, chips: int) -> dict:
     wait = [s["decode"]["waiting"] for s in states if s.get("decode", {}).get("waiting") is not None]
     if wait:
         out["decode_waiting_mean"] = round(sum(wait) / len(wait), 2)
-    for name in ("prefill0", "prefill1"):
+    for name in _prefill_pools_from_samples(states):
         wa = (a.get("prefill", {}).get(name) or {}).get("step_wall_s") or {}
         wb = (b.get("prefill", {}).get(name) or {}).get("step_wall_s") or {}
+        if name not in ("prefill0", "prefill1") and not (wa or wb):
+            continue
         busy = sum(v for v in state_delta(wa, wb).values() if isinstance(v, (int, float)))
         out[f"{name}_busy_frac"] = round(busy / dt, 3)
     wa, wb = a.get("decode", {}).get("step_wall_s") or {}, b.get("decode", {}).get("step_wall_s") or {}
@@ -1383,7 +1401,7 @@ def rank_skew_summary(states: list) -> dict:
     - numa_balance: the leader's /proc/vmstat NUMA balancing rates (hint faults, migrated pages per second: means).
     Empty for a pool whose entries predate the fields."""
     out = {}
-    for n in ("prefill0", "prefill1"):
+    for n in _prefill_pools_from_samples(states):
         es = [e for s in states for e in ((s.get("prefill") or {}).get(n) or {}).get("rank_spread") or []
               if "skew" in e]
         if not es:
@@ -1434,7 +1452,7 @@ def host_codec_readout(a: dict, b: dict) -> dict | None:
     inline thread-seconds per window second, raw backlog and overflow peaks, physical pages), every rank's
     logical / physical bytes at the last gather and r, and the cap requests and records. None when the tier is raw."""
     out = {}
-    for n in ("prefill0", "prefill1"):
+    for n in _prefill_pools_from_samples([a, b]):
         ca = (a.get("prefill", {}).get(n) or {}).get("host_codec") or {}
         cb = (b.get("prefill", {}).get(n) or {}).get("host_codec")
         if not cb:
@@ -1465,7 +1483,7 @@ def prefill_trace_summary(states: list) -> dict:
     """Per prefill pool, over the sampled step traces: steps, rows per step, step / sched / export ms, the host tier's
     spills and restores, and the steps per context bucket (one bucket per step: its deepest window decides)."""
     out = {}
-    for n in ("prefill0", "prefill1"):
+    for n in _prefill_pools_from_samples(states):
         tr = [e for s in states for e in ((s.get("prefill") or {}).get(n) or {}).get("step_trace") or []]
         if not tr:
             continue
@@ -1531,7 +1549,7 @@ def async_readout(a: dict, b: dict) -> dict | None:
                round(own_mb, 1), decode_step_ms_p50_staged=staged, decode_step_ms_p50_unstaged=unstaged,
                ms_per_staged_mb=round((staged - unstaged) / own_mb, 3) if staged and unstaged and own_mb else None,
                issue_ms=lat.get("issue_ms"), barrier_ms=lat.get("barrier_ms"), join_steps=lat.get("join_steps"))
-    for n in ("prefill0", "prefill1"):
+    for n in _prefill_pools_from_samples([a, b]):
         ax = ((b.get("prefill") or {}).get(n) or {}).get("async_export") or {}
         lx = ax.get("latency_ms") or {}
         x0 = ((a.get("prefill") or {}).get(n) or {}).get("async_export") or {}
@@ -1730,10 +1748,12 @@ def parse_args(argv=None):
     ap.add_argument("--margin-steps", type=int, default=MARGIN_STEPS,
                     help="S-P4: bisection steps of the margin probe at the first divergence (0: no probe)")
     ap.add_argument("--al-tokens", type=int, default=512)
-    ap.add_argument("--al-band", type=lambda v: [float(x) for x in v.split(",")], default=list(AL_BAND),
-                    help="S-P5's band for the real AL (reported, not gating; CPU tests: the stub's 1.0)")
-    ap.add_argument("--al-target", type=float, default=AL_TABLE["2"],
-                    help="S-P5's synthetic AL target (the frozen table's k = 2), per decode group and aggregate")
+    ap.add_argument("--al-band", type=lambda v: [float(x) for x in v.split(",")], default=None,
+                    help="S-P5's band for the real AL (defaults to AL_BAND for K=2, else [0.90, 1.10] * al_target; "
+                         "CPU tests: the stub's 1.0)")
+    ap.add_argument("--al-target", type=float, default=None,
+                    help="S-P5's synthetic AL target (defaults to the profile's mtp_al, e.g. 2.06 for K=2, 2.32 for "
+                         "K=3, 2.47 for K=4), per decode group and aggregate")
     ap.add_argument("--al-tol", type=float, default=0.02, help="S-P5's relative tolerance on the synthetic AL")
     ap.add_argument("--iso-n", type=int, default=16)
     ap.add_argument("--iso-shared", type=int, default=89000)
@@ -1783,6 +1803,14 @@ def parse_args(argv=None):
             ap.error("--decode-moe v2g needs --decode-batch 16 (v2g is plan 86's B16 decode MoE)")
         if B16_V2G_PROFILE not in PROFILES:
             ap.error(f"--decode-moe v2g: no {B16_V2G_PROFILE} (plan 86 stage 2, PD_DECODE_8C_B16_V2G, is not merged)")
+    if a.al_target is None:
+        from .profiles import PROFILES
+
+        prof = PROFILES.get(a.profile)
+        a.al_target = float(getattr(prof, "mtp_al", AL_TABLE["2"]))
+    if a.al_band is None:
+        a.al_band = (list(AL_BAND) if abs(a.al_target - AL_TABLE["2"]) < 1e-6
+                     else [round(0.90 * a.al_target, 2), round(1.10 * a.al_target, 2)])
     return a
 
 
@@ -1907,7 +1935,7 @@ def main(argv=None) -> int:
             if (S["attribution"] or {}).get("arena"):
                 log("arena: " + json.dumps(S["attribution"]["arena"]))
             ah = (S["attribution"] or {}).get("async_handoff") or {}
-            for n in ("prefill0", "prefill1"):
+            for n in _prefill_pools_from_samples(states):
                 if ah.get(n):
                     log(f"async export {n}: " + json.dumps({k: ah[n].get(k) for k in (
                         "max_chunks", "exports", "sync_exports", "rounds", "rounds_per_export", "spilled_exports",
@@ -1992,8 +2020,12 @@ def verdict(S: dict) -> None:
             if tpc is not None and tpc < pred["kill"]:
                 kills.append(f"tput_per_chip {tpc:.0f} < kill {pred['kill']:.0f} (attribute it)")
             S["vs_prediction"] = None if not tpc else round(tpc / pred["tput_per_chip"], 4)
-        if ax.get("al") is not None and abs(ax["al"] - 2.06) > 0.02 * 2.06:
-            flags.append(f"AgentX synthetic AL {ax['al']} outside 2% of 2.06")
+        al_target = ((S.get("args") or {}).get("al_target")
+                     or (S.get("config") or {}).get("mtp_al")
+                     or AL_TABLE["2"])
+        al_tol = (S.get("args") or {}).get("al_tol", 0.02)
+        if ax.get("al") is not None and abs(ax["al"] - al_target) > al_tol * al_target:
+            flags.append(f"AgentX synthetic AL {ax['al']} outside {al_tol * 100:.0f}% of {al_target}")
     fe = ((ax.get("state_after") or {}).get("frontend") or {})
     if fe.get("chat_no_limit"):
         flags.append(f"{fe['chat_no_limit']} chat requests without a token limit (reserved max_context)")

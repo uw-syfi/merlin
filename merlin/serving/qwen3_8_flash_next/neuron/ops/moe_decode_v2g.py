@@ -66,6 +66,7 @@ Parts:
 
 from __future__ import annotations
 
+import os
 import time
 
 import torch
@@ -75,9 +76,23 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_v2g_nki as K3
 
 NPROG = 2  # the kernel's LNC2 grid
-TAGS = ("i0", "i1", "i2", "i3", "m1", "m2")  # moe_decode_fused.V2_TAGS: one qualname per in-region instance
-SERVED = "s4"  # fold + hot-expert overflow trips (moe_decode_v2g_nki.VARIANTS)
-CHECK = "s4f_dbg"  # the self-test's fill-only build with the schedule row: routed sum bitwise v2r1's
+TAGS = ("i0", "i1", "i2", "i3", "m1", "m2")  # default K<=2 tags (checked by V2_REGIONS / v2g self-test)
+MTP_EXTRA_TAGS = ("m3", "m4", "m5", "m6")  # extra MTP draft passes for K=3..6 (decode_pd.v2_tag)
+ALL_TAGS = TAGS + MTP_EXTRA_TAGS
+SLICE2_TAGS = tuple(f"{t}b" for t in ALL_TAGS)  # second slice when T > MAX_T (1024): distinct qualname inside a region
+def served_spec(name: str | None = None) -> tuple[str, str, bool, bool]:
+    """Resolve (served, check, v2_layout, hot2) for a v2g served variant name (default: FLASHNEXT_V2G_SERVED env or
+    's11_sc_sty_v2' — V9 zero-extra-HBM partition-major v2 hero, 0.0 max_abs diff vs s5 on all 6 regimes)."""
+    s = (os.environ.get("FLASHNEXT_V2G_SERVED", "s11_sc_sty_v2") if name is None else name).strip()
+    if s not in K3.VARIANTS:
+        raise ValueError(f"unknown FLASHNEXT_V2G_SERVED={s!r}; expected one of {sorted(K3.VARIANTS)}")
+    v2_lay = K3.VARIANTS[s].get("wlay") == "v2"
+    chk = "s5f_v2_dbg" if v2_lay else "s5f_dbg"
+    hot2 = bool(K3.VARIANTS[s].get("hot2", False))
+    return s, chk, v2_lay, hot2
+
+
+SERVED, CHECK, SERVED_V2_LAYOUT, SERVED_HOT2 = served_spec()
 SH_KEYS = ("sh_gate", "sh_up", "sh_down", "sh_gate_w")
 # stage 1's fold criterion (probe_pd/p86.py, j304): against S0 (the v2 block) and the fp32 block reference
 # the served criterion (module docstring): v2g's own error against the fp32 block reference, beyond v2's
@@ -91,7 +106,7 @@ def _make_kernels() -> dict:
     except ImportError:  # CPU hosts: the host functions below still work
         return {}
     h = K3.source_hash()
-    out = {t: wrap_nki(nki.jit(K3.entry(SERVED, f"{t}_{h}"))) for t in TAGS}
+    out = {t: wrap_nki(nki.jit(K3.entry(SERVED, f"{t}_{h}"))) for t in ALL_TAGS + SLICE2_TAGS}
     out[CHECK] = wrap_nki(nki.jit(K3.entry(CHECK, f"st_{h}")))
     return out
 
@@ -139,13 +154,28 @@ def run_check(x, fidx, op: dict):
     return _KERNELS[CHECK][NPROG](*K3.args(x, op, fidx=fidx))
 
 
-def block(x, op: dict, sh: tuple, live, groups: int, tag: str = "i0"):
-    """decode_pd.fused_moe_block's routed "fused_v2g": the rank's partial MoE output [T, H] bf16 in one launch."""
+def block(x, op: dict, sh: tuple, live, groups: int, tag: str = "i0", fidx=None):
+    """decode_pd.fused_moe_block's routed "fused_v2g": the rank's partial MoE output [T, H] bf16 in ONE launch for
+    T <= MAX_T (1024: B16 K=2/3/4 T=384/512/640, B24 K=2/3 T=576/768, B32 K=2/3 T=768/1024 — loads all local FP8
+    expert weights ONCE per layer!), or two equal slices with distinct qualnames (`tag` and `f"{tag}b"`) reading
+    directly from `x [T, H]` for 1024 < T <= 2048 (T % 4 == 0). Optional precomputed `fidx` ([T, 1] int32 from
+    `fill_index_dev(live, groups)`) lets the decode forward compute it once per step instead of 48 times."""
     T = x.shape[0]
-    if T > K3.MAX_T:
-        raise ValueError(f"fused_moe_block v2g: {T} rows > {K3.MAX_T} (one launch per MoE block; the prefill-like "
-                         "forwards run routed 'dense')")
-    return run(x.contiguous(), fill_index_dev(live, groups), op, sh, tag)[0]
+    xc = x.contiguous()
+    if T <= K3.MAX_T:
+        if fidx is None:
+            fidx = fill_index_dev(live, groups)
+        return run(xc, fidx, op, sh, tag)[0]
+    if T <= 2 * K3.MAX_T and T % 4 == 0:
+        from ..engine import decode_pd as DP
+
+        half = T // 2
+        xf = DP.fill_padded(xc, live, groups)
+        fidx_id = torch.arange(half, dtype=torch.int32, device=xc.device).reshape(half, 1).contiguous()
+        y0 = run(xf[:half].contiguous(), fidx_id, op, sh, tag)[0]
+        y1 = run(xf[half:].contiguous(), fidx_id, op, sh, f"{tag}b")[0]
+        return torch.cat([y0, y1], 0)
+    raise ValueError(f"fused_moe_block v2g: {T} rows > {K3.MAX_T} (must be <= {2 * K3.MAX_T} and divisible by 4)")
 
 
 # ------------------------------------------------------------------------------------------- self-test helpers
@@ -202,26 +232,30 @@ TIE_GAP = 1e-3  # fp32 logits: a top-11 adjacent gap below it is a near-tie (acc
 HOT_NA_MAX, FALLBACK_NA_MIN = 96, 141  # crafted rows' host schedule: non-hot rows well below / above one 128-row tile
 
 
-def crafted_rows(T: int, kind: str, gate, es: int, EL: int, seed: int, margin: float = 2.0, rounds: int = 12):
+def crafted_rows(T: int, kind: str, gate, es: int, EL: int, seed: int, margin: float = 2.0, rounds: int = 12,
+                 hot2: bool = SERVED_HOT2):
     """Rows [T, H] bf16 (every row live) moved along the router weights (`gate` [E, H], physical order) until the
     host model of the kernel's schedule on their routes takes the trips `kind` is for. Returns (rows, the local
     experts used).
       - kind "hot": rows [0, 7T/8) take local expert a (program 0) and rows [3T/8, T) local expert a + 1 (program 1);
-        the rank's other local experts are lowered out of the rows' top 10. Accepted when there are hot trips, no full
-        trip, and every program's non-hot rows <= HOT_NA_MAX.
-      - kind "fallback": the rows split evenly over every local expert of program q (8 at EP32: 7T/8 non-hot rows).
-        Accepted when there are full trips and some program's non-hot rows >= FALLBACK_NA_MIN.
+        the rank's other local experts are lowered out of the rows' top 10. Accepted when there are hot1 trips, no
+        hot2/full trips, and every program's non-hot rows <= HOT_NA_MAX.
+      - kind "hot2": all rows take two local experts of program 0 (plus rows [T/4, T) one of program 1); all other
+        local experts are lowered out. Accepted when there are hot2 trips, no hot1/full trips, max nA1 >= FALLBACK_NA_MIN,
+        and max nA2 <= HOT_NA_MAX.
+      - kind "fallback": rows split evenly across cyclic pairs of every local expert of program q (so even removing
+        any 2 hot experts leaves (NE - 1)/NE >= 7T/8 non-hot rows). Accepted when there are full trips and max nA >=
+        FALLBACK_NA_MIN.
     A planned expert's logit is lifted to `margin` above the row's 10th logit, an unplanned one lowered to `margin`
     below its 11th (moves along that expert's weight row: the top-10 softmax keeps every weight far from underflow).
-    If `rounds` rounds do not get there, the next expert pair (hot) or program (fallback) is tried. The real router's
-    rows are correlated (|cos| up to 0.97), so the plan is not met row by row: only the schedule is asked for, with
-    slack from 128 on both sides for near-ties between this host router and the device's. The case's coverage check
-    reads the device router's routes."""
+    If `rounds` rounds do not get there, the next expert tuple (hot / hot2) or program (fallback) is tried."""
     W = gate.float()
     E, H = W.shape
     unit = W / (W * W).sum(1, keepdim=True)  # a move of d along unit[e] changes logit e by d
     if kind == "hot":
         picks = [(2 * k, 2 * k + 1) for k in range(EL // 2)]
+    elif kind == "hot2":
+        picks = [(2 * k, 2 * ((k + 1) % (EL // 2)), 2 * k + 1) for k in range(EL // 2)]
     elif kind == "fallback":
         picks = [tuple(range(q, EL, 2)) for q in (0, 1)]
     else:
@@ -236,9 +270,17 @@ def crafted_rows(T: int, kind: str, gate, es: int, EL: int, seed: int, margin: f
             plan[:T - T // 8, es + pick[0]] = True
             plan[3 * T // 8:, es + pick[1]] = True
             other[[es + e for e in range(EL) if e not in pick]] = True
+        elif kind == "hot2":
+            plan[:, es + pick[0]] = True
+            plan[:, es + pick[1]] = True
+            plan[T // 4:, es + pick[2]] = True
+            other[[es + e for e in range(EL) if e not in pick]] = True
         else:
+            np = len(pick)
             for j, e in enumerate(pick):
-                plan[j * T // len(pick):(j + 1) * T // len(pick), es + e] = True
+                sl = slice(j * T // np, (j + 1) * T // np)
+                plan[sl, es + e] = True
+                plan[sl, es + pick[(j + 1) % np]] = True
         for _ in range(rounds):
             lg = x @ W.t()
             v = lg.topk(11, dim=1).values
@@ -248,9 +290,15 @@ def crafted_rows(T: int, kind: str, gate, es: int, EL: int, seed: int, margin: f
             x = x + up @ unit - down @ unit
             xb = x.to(torch.bfloat16)
             tw, ids, _ = moe_ops.moe_router_torch_topk_first(xb, gate)
-            s = K3.schedule(ids, es, EL, topk_w=tw)
-            if (s["hot_trips"] >= 1 and s["full_trips"] == 0 and max(s["nA"]) <= HOT_NA_MAX if kind == "hot"
-                    else s["full_trips"] >= 1 and max(s["nA"]) >= FALLBACK_NA_MIN):
+            s = K3.schedule(ids, es, EL, topk_w=tw, hot2=hot2)
+            if kind == "hot":
+                ok = s["hot1_trips"] >= 1 and s["hot2_trips"] == 0 and s["full_trips"] == 0 and max(s["nA"]) <= HOT_NA_MAX
+            elif kind == "hot2":
+                ok = (s["hot2_trips"] >= 1 and s["hot1_trips"] == 0 and s["full_trips"] == 0
+                      and max(s["nA1"]) >= FALLBACK_NA_MIN and max(s["nA2"]) <= HOT_NA_MAX)
+            else:
+                ok = s["full_trips"] >= 1 and s["hot_trips"] == 0 and max(s["nA"]) >= FALLBACK_NA_MIN
+            if ok:
                 return xb, pick
     raise RuntimeError(f"v2g self-test: no crafted {kind} rows at T={T} take the planned trips (last schedule "
                        f"{s and s['dbg']})")
@@ -279,10 +327,22 @@ def self_test(w: dict, device, rows, groups: int, run_fn, host: dict, log=print,
     gate_d = w["gate"]
     es, EL = host["es"], int(op_d["c_dn"].shape[0])
 
-    def f_ref(x, live, gate):  # the v2 path: fill_padded + v2r1 + the torch shared slice + add (S0), and its parts
+    v2_lay = bool(w.get("f_v2_layout", SERVED_V2_LAYOUT))
+    fn_v2 = MF.run_v2 if v2_lay else MF.run_v2r1
+
+    def f_ref(x, live, gate):  # the v2 path: fill_padded + v2/v2r1 (2 slices if T > 512) + torch shared + add (S0)
         xf = DP.fill_padded(x, live, groups)
-        y2, i2 = MF.run_v2r1(xf, op_d, "i0")
-        s0 = DP.fused_moe_block(x, w, live, groups, shared, kernel=lambda xs, op: (y2, i2), routed="fused_v2")
+        T_ = xf.shape[0]
+        if T_ <= DP.V2_MAX_T:
+            y2, i2 = fn_v2(xf, op_d, "i0")
+            s0 = DP.fused_moe_block(x, w, live, groups, shared, kernel=lambda xs, op: (y2, i2), routed="fused_v2")
+        else:
+            half = T_ // 2
+            ya, ia = fn_v2(xf[:half].contiguous(), op_d, "i0")
+            yb, ib = fn_v2(xf[half:].contiguous(), op_d, "i0b")
+            y2, i2 = torch.cat([ya, yb], 0), torch.cat([ia, ib], 0)
+            slices = iter([(ya, ia), (yb, ib)])
+            s0 = DP.fused_moe_block(x, w, live, groups, shared, kernel=lambda xs, op: next(slices), routed="fused_v2")
         tw, tid, _ = moe_ops.moe_router_torch_topk_first(xf, gate)
         return s0, y2, i2, tid, tw, xf
 
@@ -304,7 +364,7 @@ def self_test(w: dict, device, rows, groups: int, run_fn, host: dict, log=print,
         src = DP.fill_sources(live, groups)
         # the host schedule of the kernel's own routes (v2r1's ids; the router's weights when the ids are the router's)
         same = torch.equal(i2.long(), tid.long())
-        want = K3.schedule(i2.long(), es, EL, topk_w=tw if same else None)
+        want = K3.schedule(i2.long(), es, EL, topk_w=tw if same else None, hot2=SERVED_HOT2)
         d = dbg.long()
         flip = (i2.long() != tid.long()).any(1)
         tie = near_tie_rows(xf, host["gate"])
@@ -315,7 +375,8 @@ def self_test(w: dict, device, rows, groups: int, run_fn, host: dict, log=print,
                  ids_vs_v2=_bits_rows(i4.long(), i2.long()),
                  chk_bits_vs_v2=_bits_rows(yc, y2), chk_ids_vs_v2=_bits_rows(ic.long(), i2.long()),
                  dbg_vs_host=int(d[0].tolist() != want["dbg"]), dbg_programs_differ=int(not torch.equal(d[0], d[1])),
-                 hot_trips=want["hot_trips"], full_trips=want["full_trips"],
+                 hot_trips=want["hot_trips"], hot1_trips=want["hot1_trips"], hot2_trips=want["hot2_trips"],
+                 full_trips=want["full_trips"],
                  nonfinite=int(not bool(torch.isfinite(y4.float()).all())),
                  pad_rows_not_source=_bits_rows(y4[src >= 0], y4[src[src >= 0]]),
                  zero_rows_nonzero=int((y4[src < 0].float() != 0).any(1).sum()) if bool((src < 0).any()) else 0)
@@ -335,7 +396,9 @@ def self_test(w: dict, device, rows, groups: int, run_fn, host: dict, log=print,
         if "ref_delta" in m:
             ok = ok and m["ref_delta"] < TOL_REF_DELTA and m["row_excess_ref"] < ROW_EXCESS_REF
         if name == "hot":  # the case must take the trips it is for (the host model of the device router's routes)
-            m["coverage"] = want["hot_trips"] >= 1 and want["full_trips"] == 0
+            m["coverage"] = want["hot1_trips"] >= 1 and want["hot2_trips"] == 0 and want["full_trips"] == 0
+        elif name == "hot2":
+            m["coverage"] = want["hot2_trips"] >= 1 and want["hot1_trips"] == 0 and want["full_trips"] == 0
         elif name == "fallback":
             m["coverage"] = want["full_trips"] >= 1 and want["hot_trips"] == 0
         ok = ok and m.get("coverage", True)
@@ -364,15 +427,17 @@ def self_test(w: dict, device, rows, groups: int, run_fn, host: dict, log=print,
         x2[live < 0.5] = (torch.randn(int((live < 0.5).sum()), H, generator=g) * 50).to(torch.bfloat16)
         out.append(case("random", T, x, live, x2))
         if T > K3.PMAX:
-            for k, kind in enumerate(("hot", "fallback")):
-                xc, pick = crafted_rows(T, kind, host["gate"], es, EL, seed=700 + 10 * i + k)
+            kinds = ("hot", "hot2", "fallback") if SERVED_HOT2 else ("hot", "fallback")
+            for k, kind in enumerate(kinds):
+                xc, pick = crafted_rows(T, kind, host["gate"], es, EL, seed=700 + 10 * i + k, hot2=SERVED_HOT2)
                 out.append(dict(case(kind, T, xc, torch.ones(T)), experts=list(pick)))
     T = max(rows)
     out.append(case("no_live", T, torch.full((T, H), float("nan"), dtype=torch.bfloat16), torch.zeros(T)))
     log("fused decode MoE v2g self-test passed: " + ", ".join(
         f"T={m['T']} {m['case']} ref_delta {m.get('ref_delta', 0):.1e} row_excess {m.get('row_excess_ref', 0):.1e} "
         f"rel_s0 {m.get('rel_s0', 0):.2e} "
-        f"trips {m['hot_trips']}h/{m['full_trips']}f ties {m['near_tie_flips']}/{m['near_tie_rows']}" for m in out))
+        f"trips {m['hot1_trips']}h1/{m['hot2_trips']}h2/{m['full_trips']}f "
+        f"ties {m['near_tie_flips']}/{m['near_tie_rows']}" for m in out))
     for T in rows:  # the served decode steps run their instances in regions at every row count (j313: T 64 is one)
         out += region_check(T, op_d, sh_d, run_fn, device, H, log=log)
     return out

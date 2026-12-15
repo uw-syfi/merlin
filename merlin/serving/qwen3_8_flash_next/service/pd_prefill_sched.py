@@ -75,6 +75,7 @@ import json
 import os
 import resource
 import statistics
+import threading
 import time
 from pathlib import Path
 
@@ -108,6 +109,9 @@ TRACE_FIELDS = ("step", "t", "rows", "segs", "reqs", "windows", "ctx_max", "ctx_
                 # the host-plane worker had not finished), the slices issued in the step, the main thread's waits for
                 # the worker inside them, the worker's busy time over the step (None without a stager)
                 "restore_issue_ms", "restore_slices", "plane_wait_ms", "plane_busy_ms",
+                # j314: of those, the slices issued by that drain and the worker's busy time during it (threaded: the
+                # worker's ms per slice inside the step vs after its launches; None without a threaded stager)
+                "restore_tail_slices", "plane_tail_ms",
                 # plan 57 Job E: inside build_ms the PLE rows (the shared ring's wait for TP peers inside them) split
                 # into n-gram ids / table gather / E4M3 decode, and the host -> device copy calls; the rank process's
                 # minor / major page faults over the step (NUMA hint faults are minor faults); this rank's async
@@ -304,12 +308,25 @@ def profiled_region_keys(eng, mtp: bool) -> list:
     return sorted(keys, key=lambda k: (k[0] != "prefill", k))
 
 
+def _xread_job(packer, lock, upto: float) -> tuple[int, float]:
+    """Plan 87 stage 3, on the host-plane worker: read an export packer's items launched at ticks <= upto, one per
+    lock hold (pd_export.ExportPacker.piece with a zero budget reads exactly one). Returns (items, seconds)."""
+    t0, n = time.perf_counter(), 0
+    while True:
+        with lock:
+            if not packer.ready(upto):
+                break
+            packer.piece(0.0, upto)
+        n += 1
+    return n, time.perf_counter() - t0
+
+
 class _Export:
     """One async export (pd_rank.AsyncExport): `launched` of its `n` KV chunks are out after `rounds` rounds; `final`:
     this step's round ends it (read back, packed, released after the step's barrier)."""
 
     __slots__ = ("s", "rec", "b", "n", "launched", "rounds", "nbytes", "final", "plan", "local", "todo", "fresh",
-                 "done", "deferred")
+                 "done", "deferred", "lock", "rjob", "rupto")
 
     def __init__(self, s, rec, n: int):
         self.s, self.rec, self.n, self.b, self.launched, self.rounds, self.nbytes, self.final = s, rec, n, None, 0, 0, \
@@ -319,6 +336,9 @@ class _Export:
         # slot, open keys) not launched yet, `done`: read back and its header written on this rank, `deferred`: the
         # steps its release waited past its last round (the agreement found a rank not done)
         self.plan, self.local, self.todo, self.fresh, self.done, self.deferred = 0, False, 0, False, False, 0
+        # plan 87 stage 3 (reads on the host-plane worker): the lock every packer call holds, the worker's read job
+        # in flight and the tick it reads up to
+        self.lock, self.rjob, self.rupto = threading.Lock(), None, -1.0
 
 
 class PDPrefillScheduler(AgentXScheduler):
@@ -397,6 +417,13 @@ class PDPrefillScheduler(AgentXScheduler):
         return dict(restore_slices=d["slices"], plane_wait_ms=_ms(d["ready_wait_s"]) if thr else None,
                     plane_busy_ms=_ms(d["worker_busy_s"]) if thr else None)
 
+    def _tail_delta(self, s0, t0) -> dict:
+        """Step trace (j314): the slices the step's drain issued after its launches and the worker's busy time during
+        it, since snapshot t0 (None without a threaded stager)."""
+        if s0 is None or not getattr(self.stager, "threaded", False):
+            return dict(restore_tail_slices=None, plane_tail_ms=None)
+        return dict(restore_tail_slices=self.restore_tail[0] - t0[0], plane_tail_ms=_ms(self.restore_tail[1] - t0[1]))
+
     def _host_counts(self) -> tuple:
         """(spilled blocks, spilled tokens, restores, restored tokens) over the groups' host tiers."""
         out = [0, 0, 0, 0]
@@ -452,9 +479,25 @@ class PDPrefillScheduler(AgentXScheduler):
         execution lands its scatters before that step's regions), and its host entry stays until the step's end."""
         mk = getattr(self.eng, "host_stager", None)
         self.stager = mk() if (mk is not None and self.host_layout is not None) else None
-        self.restoring: set = set()  # rids admitted with a host restore this step: no window until the next one
+        self.restoring: dict = {}  # rid -> ready step: admitted with a host restore, no window before that step
         self.defer_restores = False  # defer_sync_restores: the same scheduling with synchronous fills
         self.restore_issue_s = 0.0  # _restores_issued's time (the stager's drain after the step's launches)
+        self.restore_tail = [0, 0.0]  # the drains' slices and the worker's busy seconds during them (j314)
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+
+        # plan 87 multi-step restores (H.RESTORE_MAX_STEPS, H.RESTORE_STEP_SLICES): per group the replicated model of
+        # its restore backlog (slices) and its batches [ready step, own stager's slice mark or None, slices, {trie:
+        # held host entries}], oldest first; `restoring` maps each restoring rid to its ready step
+        self.restore_max_steps, self.restore_step_slices = int(H.RESTORE_MAX_STEPS), int(H.RESTORE_STEP_SLICES)
+        self._rq_backlog = collections.defaultdict(int)
+        self._rq_batches = collections.defaultdict(collections.deque)
+        self.restoring = {}
+        self.restore_counters = dict(batches=0, multi_step=0, forced=0, max_steps=0, carried_slices=0)
+        thr = self.stager is not None and getattr(self.stager, "threaded", False)
+        if thr and H.PLANE_SPILL and hasattr(self.stager, "attach_spills"):  # stage 2: spills read on the worker
+            self.stager.attach_spills()
+        self.xplane = self.stager.plane if thr and H.PLANE_EXPORT else None  # stage 3: export reads on the worker
+        self.xworker = dict(jobs=0, items=0, read_s=0.0, waits=0, wait_s=0.0)
         if self.stager is not None:
             for tr in self.tries:
                 tr.host.hold_restores = True
@@ -470,16 +513,77 @@ class PDPrefillScheduler(AgentXScheduler):
         for tr in self.tries:
             tr.host.hold_restores = True
 
+    def _restore_slices(self, s) -> int:
+        """A host restore's slices on the busiest shard of its group: 64-block chunks (the host tier's) plus its
+        state (replicated: from the request's restored blocks)."""
+        C = getattr(getattr(self.eng, "host", None), "chunk", 64)
+        S = max(1, int(getattr(self.eng, "kv_shards", 1) or 1))
+        n = (s.adm.get("host") or 0) // BLOCK
+        per = [0] * S
+        for gb in s.req.blocks[:n]:
+            per[gb % S] += 1
+        return max(-(-c // C) for c in per) + 1
+
+    def _plan_restores(self, rids: list, held0: dict) -> None:
+        """This step's host restores (replicated on every rank): per group one batch, ready at the step after the
+        group's modelled backlog (RESTORE_STEP_SLICES per step) is through, at most RESTORE_MAX_STEPS steps on; its
+        held host entries (touched this step: past held0's lengths) are released once it is issued."""
+        t = self.step_no
+        by: dict = collections.defaultdict(list)
+        for rid in rids:
+            by[self.live[rid].req.group].append(rid)
+        for g, rs in sorted(by.items()):
+            n = sum(self._restore_slices(self.live[rid]) for rid in rs)
+            self._rq_backlog[g] += n
+            k = max(1, min(self.restore_max_steps, -(-self._rq_backlog[g] // max(1, self.restore_step_slices))))
+            q = self._rq_batches[g]
+            ready = max(t + k, q[-1][0] if q else 0)
+            # the stager's slice count after this admission: the end of every restore queued so far (an engine
+            # queues only its own group's; the CPU fakes every group's)
+            mark = self.stager.added if (self.stager is not None and hasattr(self.stager, "added")) else None
+            q.append([ready, mark, n, {}])
+            for rid in rs:
+                self.restoring[rid] = ready
+            c = self.restore_counters
+            c["batches"] += 1
+            c["multi_step"] += ready - t > 1
+            c["max_steps"] = max(c["max_steps"], ready - t)
+        for g, n0 in held0.items():  # the entries touched this step (trie g is group g's): its newest batch
+            new = self.tries[g].host.restoring[n0:]
+            q = self._rq_batches[g]
+            if new and q and q[-1][0] > t:
+                q[-1][3][g] = q[-1][3].get(g, []) + list(new)
+
     def _restores_issued(self) -> None:
         t = time.perf_counter()
+        nxt = self.step_no + 1
         if self.stager is not None:
             # loop mode: normally empty (the between loop issued every slice); threaded (plan 87): what the worker
-            # has not finished yet, waited for here (the step's exposed restore time, step trace restore_issue_ms)
-            self.stager.drain()
+            # has not finished of the restores due at the next step (the rest go on in the next step's pieces),
+            # waited for here (the step's exposed restore time, step trace restore_issue_ms)
+            marks = [b[1] for q in self._rq_batches.values() for b in q if b[0] <= nxt and b[1] is not None]
+            plane = getattr(self.stager, "plane", None)
+            n0, b0 = self.stager.stats.get("slices", 0), plane.stats["busy_s"] if plane is not None else 0.0
+            if self.restore_max_steps <= 1 or not getattr(self.stager, "threaded", False):
+                self.stager.drain()
+            elif marks:
+                self.stager.drain(max(marks))
+            if plane is not None:
+                self.restore_tail[0] += self.stager.stats.get("slices", 0) - n0
+                self.restore_tail[1] += plane.stats["busy_s"] - b0
+            if hasattr(self.stager, "added"):
+                self.restore_counters["carried_slices"] += self.stager.added - self.stager.issued
         if self.stager is not None or self.defer_restores:
             for tr in self.tries:
-                tr.host.release_restores()
-        self.restoring = set()
+                if tr.host is not None:
+                    tr.host.release_restores()
+            for g, q in self._rq_batches.items():
+                while q and q[0][0] <= nxt:
+                    q.popleft()
+                left = sum(b[2] for b in q)
+                self._rq_backlog[g] = min(max(0, self._rq_backlog[g] - self.restore_step_slices), left)
+                if self.tries[g].host is not None:  # the entries of restores not issued yet stay held
+                    self.tries[g].host.restoring.extend(he for b in q for he in b[3].get(g, ()))
         self.restore_issue_s += time.perf_counter() - t
 
     def idle(self) -> bool:
@@ -636,7 +740,8 @@ class PDPrefillScheduler(AgentXScheduler):
                 if e.fresh:
                     e.b, e.fresh = ax.begin(e.s, e.rec, 0, self._xtick), False
                 else:
-                    ax.launch(e.b, 1, self._xtick)
+                    with e.lock:  # plan 87 stage 3: the worker may be reading this packer's items
+                        ax.launch(e.b, 1, self._xtick)
                     e.todo -= 1
                 d = time.perf_counter() - t0
                 c = self._xc
@@ -648,7 +753,10 @@ class PDPrefillScheduler(AgentXScheduler):
 
     def _xread(self, begun, upto: float, t0: float, budget_s: float, did: bool) -> tuple[bool, bool]:
         """Reads of items launched at ticks <= upto, export by export (FIFO), until budget_s since t0 is spent (at
-        least one item when nothing was done yet). Returns (did anything, budget left)."""
+        least one item when nothing was done yet). Returns (did anything, budget left). Plan 87 stage 3 (xplane):
+        the reads go to the host-plane worker instead (`_xsubmit`), and the budget stays."""
+        if self.xplane is not None:
+            return self._xsubmit(begun, upto) or did, True
         ax = self.exporter_async
         for e in begun:
             if e.local and e.b is not None and ax.ready(e.b, upto):
@@ -663,8 +771,51 @@ class PDPrefillScheduler(AgentXScheduler):
                     return did, False
         return did, True
 
+    # ---- plan 87 stage 3: export reads on the host-plane worker (the launches stay here). Every packer call holds
+    # the export's lock; the worker reads one item per lock hold, so the launch thread waits at most one item's read
+    def _xsubmit(self, begun, upto: float) -> bool:
+        """Give each local export with items launched at ticks <= upto to the worker (one read job in flight per
+        export; a done job is retired first). True when a job was submitted."""
+        did = False
+        for e in begun:
+            if not (e.local and e.b is not None and "packer" in e.b):
+                continue
+            if e.rjob is not None:
+                if not e.rjob.done:
+                    continue
+                self._xretire_job(e)
+            if upto <= e.rupto:
+                continue
+            e.rjob = self.xplane.submit(_xread_job, e.b["packer"], e.lock, upto, name=f"export read {e.s.rid}",
+                                        urgent=True)
+            e.rupto, did = upto, True
+            self.xworker["jobs"] += 1
+        return did
+
+    def _xretire_job(self, e, wait: bool = False) -> None:
+        """Retire e's read job (waiting for it when `wait`; a worker failure raises here)."""
+        j = e.rjob
+        if j is None or not (j.done or wait):
+            return
+        if not j.done:
+            t = time.perf_counter()
+            self.xplane.result(j)
+            self.xworker["wait_s"] += time.perf_counter() - t
+            self.xworker["waits"] += 1
+        n, d = self.xplane.result(j)
+        self.xworker["items"] += n
+        self.xworker["read_s"] += d
+        e.rjob = None
+
+    def _xbusy(self, e) -> bool:
+        """e's packer has launched items not read yet, or a read job in flight."""
+        if e.rjob is not None and not e.rjob.done:
+            return True
+        with e.lock:
+            return bool(e.b["packer"].pending())
+
     def _xpending(self, begun) -> bool:
-        return any(e.local and (e.fresh or e.todo or (e.b is not None and "packer" in e.b and e.b["packer"].pending()))
+        return any(e.local and (e.fresh or e.todo or (e.b is not None and "packer" in e.b and self._xbusy(e)))
                    for e in begun)
 
     def _xpiece(self, begun, budget_s: float) -> bool:
@@ -694,8 +845,11 @@ class PDPrefillScheduler(AgentXScheduler):
         for e in begun:
             if e.local and e.b is not None:
                 t1 = time.perf_counter()
-                while ax.ready(e.b, upto):
-                    ax.piece(e.b, float("inf"), upto)
+                if e.rjob is not None:  # plan 87 stage 3: the worker's read first (exposed when it is behind)
+                    self._xretire_job(e, wait=True)
+                with e.lock:
+                    while ax.ready(e.b, upto):
+                        ax.piece(e.b, float("inf"), upto)
                 self._xc["read_s"] += time.perf_counter() - t1
         self._xfinish(begun)
 
@@ -705,8 +859,10 @@ class PDPrefillScheduler(AgentXScheduler):
         ax = self.exporter_async
         for e in begun:
             if (e.final and e.local and not e.done and not e.fresh and not e.todo and e.b is not None
-                    and not e.b["packer"].pending()):
-                e.nbytes = ax.finish(e.s, e.rec, e.b)
+                    and not self._xbusy(e)):
+                self._xretire_job(e)
+                with e.lock:
+                    e.nbytes = ax.finish(e.s, e.rec, e.b)
                 e.b, e.done = None, True
 
     def _xretire(self, begun, step_ms, alone: bool = False) -> list:
@@ -748,8 +904,7 @@ class PDPrefillScheduler(AgentXScheduler):
         if step_ms is not None:
             ax["samples"]["step_ms"].append(step_ms)
         c = self._xc
-        carried = sum(e.b["packer"].pending() for e in self.exporting if e.local and e.b is not None
-                      and "packer" in e.b)
+        carried = sum(self._xbusy(e) for e in self.exporting if e.local and e.b is not None and "packer" in e.b)
         self._ax.update(barrier_ms=round(ms, 3), step_ms=None if step_ms is None else round(step_ms, 3),
                         bytes=sum(e.nbytes or 0 for e in done), released=len(done), deferred=len(cand) - len(done),
                         finish_ms=round(1e3 * (c["launch_s"] + c["read_s"]), 3),
@@ -888,6 +1043,7 @@ class PDPrefillScheduler(AgentXScheduler):
         aw0 = dict(self.admit_wall)
         host0 = self._host_counts()
         ri0, rs0 = self.restore_issue_s, dict(self.stager.stats) if self.stager is not None else None
+        rt0 = list(self.restore_tail)
         ru0 = resource.getrusage(resource.RUSAGE_SELF)
         ex0 = self._export_counts()
         self.step_no += 1
@@ -906,9 +1062,13 @@ class PDPrefillScheduler(AgentXScheduler):
             self.stager.new_step()
         if fl is not None:
             fl.stage("admit")
+        if self.stager is not None or self.defer_restores:  # restores ready from this step on compute now
+            self.restoring = {rid: r for rid, r in self.restoring.items() if r > self.step_no and rid in self.live}
+        held0 = {g: len(tr.host.restoring) for g, tr in enumerate(self.tries)
+                 if tr.host is not None and (self.stager is not None or self.defer_restores)}
         admitted = self.admit()
         if self.stager is not None or self.defer_restores:  # replicated: every rank defers the same requests
-            self.restoring = {rid for rid, _, _ in admitted if self.live[rid].adm["host"]}
+            self._plan_restores([rid for rid, _, _ in admitted if self.live[rid].adm["host"]], held0)
         if host_codec_ctl.coded(self):
             self._host_prefetch()
         if emit is not None:
@@ -951,7 +1111,7 @@ class PDPrefillScheduler(AgentXScheduler):
         between_s = [0.0]
         between = None
         rs = self.stager if self.stager is not None and self.stager.pending else None
-        xp = dict(pieces=0, max_s=0.0, exposed_s=0.0, after=False)  # export2 pieces of this step
+        xp = dict(pieces=0, max_s=0.0, exposed_s=0.0, after=False, post=False)  # export2 pieces of this step
         if begun or rs is not None:  # the gathers launched at the boundary are read back and packed while this step
             nxt = [0]  # runs, between the step's region launches (Engine.HostPieces: True while work remains): one
             # export per piece, or (export2: AsyncExport.piece_s) time-boxed pieces at tensor granularity; then the
@@ -965,10 +1125,19 @@ class PDPrefillScheduler(AgentXScheduler):
             thr = rs is not None and getattr(rs, "threaded", False)
             rl = None if thr else rs  # the loop stager (turn-taking), None otherwise
 
+            last_n = [None]  # Engine.launches at the previous call
+
             def rs_more() -> bool:  # restores keep the pieces coming while the step runs, not after its launches
-                return rs is not None and rs.pending and not (thr and xp["after"])
+                return rs is not None and rs.pending and not (thr and (xp["after"] or xp["post"]))
 
             def between():
+                if thr:  # j314: Engine.prefill_windows calls between() in a loop after its launches while it returns
+                    # True; no launch since the previous call = that loop. A threaded stager then stops asking for
+                    # pieces (rs_more): polling it there took the GIL from its worker (~200 ms per slice instead of
+                    # ~15) and held the step open for seconds; _restores_issued drains instead, blocking on the worker
+                    n = getattr(eng, "launches", None)
+                    xp["post"] = n is not None and n == last_n[0]
+                    last_n[0] = n
                 if rs is not None:
                     rs.tick()
                     if thr and rs.pending:
@@ -1128,7 +1297,7 @@ class PDPrefillScheduler(AgentXScheduler):
             restore_ms=_ms(self.admit_wall["host_restore"] - aw0["host_restore"]),
             admit_evict_ms=_ms(self.admit_wall["evict"] - aw0["evict"]),
             mtp_front=getattr(eng, "mtp_front_last", None), restore_issue_ms=_ms(self.restore_issue_s - ri0),
-            **self._stager_delta(rs0)))
+            **self._stager_delta(rs0), **self._tail_delta(rs0, rt0)))
         if rtr is not None:
             self.region_trace = dict(step=self.step_no, pw_ms=pw_ms, C=tgt.get("C"), fwd_key=_fwd_key(eng, tgt.get("C")),
                                      events=[
@@ -1326,8 +1495,12 @@ class PDPrefillScheduler(AgentXScheduler):
         out = super().stats()
         c = self.counters
         if self.stager is not None:
+            h = getattr(self.eng, "host", None)
             out["async_restore"] = dict(self.stager.stats, mode=getattr(self.stager, "mode", None),
-                                        issue_s=round(self.restore_issue_s, 3))
+                                        issue_s=round(self.restore_issue_s, 3), max_steps_limit=self.restore_max_steps,
+                                        step_slices=self.restore_step_slices, **self.restore_counters,
+                                        spill_plane=getattr(h, "plane", None) is not None,
+                                        export_plane=self.xplane is not None, export_worker=dict(self.xworker))
         if self.async_export is not None:
             ax = self.async_export
             out["async_export"] = dict(max_chunks=self.exporter_async.max_chunks, spill=self.exporter_async.spill,

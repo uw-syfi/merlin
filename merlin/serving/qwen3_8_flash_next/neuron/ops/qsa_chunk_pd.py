@@ -284,7 +284,7 @@ def _pd_host_case(T: int, NL: int, seed: int = 53):
 
 
 def front_pd_self_test(device, NL: int, T: int = 2048, window: int = 512, shard: int = 1, forms=("act",),
-                       compile_fn=None, log=print, strict: bool = True) -> dict:
+                       compile_fn=None, log=print, strict: bool = True, comp_dtype=torch.bfloat16) -> dict:
     """Device startup check of the chunk front's new kernels (qsa_front_pd_nki) at T rows (window rows per window) and
     NL local groups, kv_shards 2, against the kernels they replace, bit for bit (plan 53's j194 / j208 check):
       K_SW:  every window's rows = K_S's (`front_scores_nki`) on that window's keys, and the host's fp32
@@ -322,8 +322,9 @@ def front_pd_self_test(device, NL: int, T: int = 2048, window: int = 512, shard:
 
     # ---- K_SW
     def sw(salt):
-        q, _ = S.front_test_qk(T, NL, salt)
-        ctx = torch.cat([S.front_test_qk(window, NL, salt + float(7 * (wi + 1)))[1] for wi in range(W)], 0)
+        q, _ = S.front_test_qk(T, NL, salt, comp_dtype=comp_dtype)
+        ctx = torch.cat([S.front_test_qk(window, NL, salt + float(7 * (wi + 1)), comp_dtype=comp_dtype)[1]
+                         for wi in range(W)], 0)
         per = torch.cat([S.front_scores_nki(q[wi * window:(wi + 1) * window], ctx[wi:wi + 1]) for wi in range(W)], 1)
         return q, ctx, front_scores_win_nki(q, ctx), per
 
@@ -455,15 +456,15 @@ def chunk_geometry(T: int, W: int):
     return Tw, NTw, W * NTw
 
 
-def chunk_glue(q12, lbt, positions, gb, shard, W: int, shards: int | None = None):
+def chunk_glue(q12, lbt, positions, gb, shard, W: int, shards: int | None = None, k_scale: float = 1.0):
     """`qsa_union_pd.union_glue` for W windows: q12 [T, 12, D] (window-major rows), lbt [W, LB] (window w's local
     table), positions [T] (window w's rows consecutive), gb [T, NL] (the group bias) -> gb [T, NL] bf16, lbt [W, LB]
-    int32, q [NTP, 120 * 256] bf16 (scaled by 1/16; window w's rows at tiles w NTw .., its last tile's rows past Tw
-    zero), pbase [1, W] fp32 (prel of window w's row 0 - 10 w NTw: exact, |values| < 2^24)."""
+    int32, q [NTP, 120 * 256] bf16 (scaled by k_scale/16; window w's rows at tiles w NTw .., its last tile's rows past
+    Tw zero), pbase [1, W] fp32 (prel of window w's row 0 - 10 w NTw: exact, |values| < 2^24)."""
     shards = shards or S.KV_SHARDS
     T, H, Dh = q12.shape
     Tw, NTw, NTP = chunk_geometry(T, W)
-    qs = (q12 * (1.0 / math.sqrt(Dh))).to(q12.dtype)                     # 1/16: exact in bf16
+    qs = (q12 * (k_scale / math.sqrt(Dh))).to(q12.dtype)                 # 1/16: exact in bf16 when k_scale == 1.0
     pad = NTw * UP.TR - Tw
     if pad:
         qs = torch.cat([qs.view(W, Tw, H, Dh), torch.zeros(W, pad, H, Dh, dtype=qs.dtype, device=qs.device)], 1)
@@ -476,7 +477,8 @@ def chunk_glue(q12, lbt, positions, gb, shard, W: int, shards: int | None = None
 
 def union_kernel_outputs_chunk(q12, k_pool, v_pool, lbt, positions, gb, shard, W: int, shards: int | None = None,
                                kt: int | None = None, kernels=None, variant: str | None = None,
-                               oob: str | None = None, seq_end=None, pad_form: str | None = None):
+                               oob: str | None = None, seq_end=None, pad_form: str | None = None,
+                               k_scale: float = 1.0):
     """glue + window-aware prep + plan + the attention over the W windows -> the kernel's o [NTP + s, 120 * 256], m, l
     [NTP + s, 120] (fp32; `qsa_union_pd.union_kernel_outputs`'s contract on the chunk's tiles). Defaults: the
     engine's build. seq_end [W] (plan 62 (g), qsa_sharded.UNION_PAD_ROWS): window w's rows at positions >= seq_end[w]
@@ -486,7 +488,7 @@ def union_kernel_outputs_chunk(q12, k_pool, v_pool, lbt, positions, gb, shard, W
     shards = shards or S.KV_SHARDS
     kt = kt or S.UNION_PD_KT
     K = kernels or UP.union_kernels()
-    g, lb, qx, pbase = chunk_glue(q12, lbt, positions, gb, shard, W, shards)
+    g, lb, qx, pbase = chunk_glue(q12, lbt, positions, gb, shard, W, shards, k_scale=k_scale)
     if seq_end is not None:
         g = UP.pad_rows_unselected(g, positions, seq_end, form=pad_form)
     rec, ucnt = K["qsa_union_prep_pd"](g, lb)
@@ -502,13 +504,17 @@ def chunk_real_rows(x, T: int, W: int):
     return x[:NTP * UP.TR].reshape((W, NTw * UP.TR) + tuple(x.shape[1:]))[:, :Tw].reshape((T,) + tuple(x.shape[1:]))
 
 
-def union_merge_chunk(o, m, l, T: int, W: int, ag, rs, dtype, out_barrier: bool = UP.PD_OUT_BARRIER):
+def union_merge_chunk(o, m, l, T: int, W: int, ag, rs, dtype, out_barrier: bool = UP.PD_OUT_BARRIER,
+                      v_scale: float = 1.0):
     """`qsa_union_pd.union_merge` on the chunk: `qsa_sharded._merge` on every row of the kernel's tiles (views; the
     merge is row-wise), the windows' real rows (`chunk_real_rows`) in dtype [T, hl, D], then (device, out_barrier)
     one NKI HBM copy."""
     N = o.shape[0] * UP.TR
     out = S._merge(m.view(N, UP.HQ), l.view(N, UP.HQ), o.view(N, UP.HQ, UP.D), ag, rs)
-    out = chunk_real_rows(out, T, W).to(dtype)
+    out = chunk_real_rows(out, T, W)
+    if v_scale != 1.0:
+        out = out * v_scale
+    out = out.to(dtype)
     if out_barrier and G._HBM_COPY is not None and out.device.type != "cpu":
         out = G.fusion_barrier(out)
     return out
@@ -568,9 +574,12 @@ def chunk_back_attn(q, groups, cache, positions, block_table, kv_shard, *, ag, r
     pos = positions.reshape(T)
     gb, lb = chunk_operands(groups, block_table.reshape(W, -1), pos, kv_shard)
     assert gb.shape[-1] <= S.UNION_PD_MAX_NL, f"chunk back: {gb.shape[-1]} groups in one pass (split: h0 / h1)"
+    ks = Q.KV_K_SCALE if cache["k"].dtype == Q.FP8 else 1.0
+    vs = Q.KV_V_SCALE if cache["v"].dtype == Q.FP8 else 1.0
     o, m, l = union_kernel_outputs_chunk(S._gather_q(q, ag), cache["k"], cache["v"], lb, pos, gb, kv_shard, W,
-                                         seq_end=None if seq_end is None else seq_end.reshape(W), pad_form=pad_form)
-    return union_merge_chunk(o, m, l, T, W, ag, rs, q.dtype)
+                                         seq_end=None if seq_end is None else seq_end.reshape(W), pad_form=pad_form,
+                                         k_scale=ks)
+    return union_merge_chunk(o, m, l, T, W, ag, rs, q.dtype, v_scale=vs)
 
 
 def prefill_back_chunk(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, window: int,
@@ -617,6 +626,9 @@ def prefill_back_chunk_h0(q, groups, cache, positions, block_table, kv_shard, *,
     gb, lbt = chunk_operands(groups, block_table.reshape(W, -1), pos, kv_shard)
     gb = _chunk_pad_mask(gb, pos, seq_end, W, pad_form)
     q12 = S._gather_q(q, ag)
+    ks = Q.KV_K_SCALE if cache["k"].dtype == Q.FP8 else 1.0
+    if ks != 1.0:
+        q12 = (q12.float() * ks).to(q12.dtype)
     lb, p, g = chunk_half(lbt, pos, gb, S.KV_SHARDS, 0)
     return (q12,) + tuple(union_kernel_outputs_chunk(q12, cache["k"], cache["v"], lb, p, g, kv_shard, W))
 
@@ -630,9 +642,10 @@ def chunk_h1_attn(q12, o0, m0, l0, groups, cache, positions, block_table, kv_sha
     gb, lbt = chunk_operands(groups, block_table.reshape(W, -1), pos, kv_shard)
     gb = _chunk_pad_mask(gb, pos, seq_end, W, pad_form)
     lb, p, g = chunk_half(lbt, pos, gb, S.KV_SHARDS, 1)
+    vs = Q.KV_V_SCALE if cache["v"].dtype == Q.FP8 else 1.0
     o, m, l = UP.merge_halves(o0, m0, l0, *union_kernel_outputs_chunk(q12, cache["k"], cache["v"], lb, p, g,
                                                                      kv_shard, W))
-    return union_merge_chunk(o, m, l, T, W, ag, rs, q12.dtype)
+    return union_merge_chunk(o, m, l, T, W, ag, rs, q12.dtype, v_scale=vs)
 
 
 def prefill_back_chunk_h1(q12, o0, m0, l0, gate, groups, cache, positions, block_table, kv_shard, o_w, *, ag, rs,
@@ -657,7 +670,7 @@ def _ibits(t):
     t = t.contiguous()
     if not t.is_floating_point():
         return t
-    return t.view({2: torch.int16, 4: torch.int32, 8: torch.int64}[t.element_size()])
+    return t.view({1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[t.element_size()])
 
 
 def bits_equal(a, b) -> bool:
@@ -769,7 +782,7 @@ def chunk_case_inputs(T: int, W: int, C: int, starts, one_table: bool, shard: in
 
 
 def chunk_back_self_test(device, T: int, W: int, contexts, compile_fn=None, log=print, shard: int = 1,
-                         reps: int = CHUNK_REPS, pad_rows: bool = False) -> dict:
+                         reps: int = CHUNK_REPS, pad_rows: bool = False, kv_dtype=torch.bfloat16) -> dict:
     """Device startup check of the chunk back (the window-aware prep / plan and the chunk glue) at the engine's build,
     T rows = W windows, at the widest one-pass context of `contexts` the union back serves (`union_pd_ok`) and at
     its two-half context (`union_pd_split`, 262,144 at kv_shards 2) when served. On each `chunk_cases` case: the
@@ -800,7 +813,7 @@ def chunk_back_self_test(device, T: int, W: int, contexts, compile_fn=None, log=
         return {}
     ag = lambda t: torch.cat([t] * shards, 0)  # noqa: E731 - single-rank stand-ins of the KV pair's collectives
     rs = lambda t: t[: t.shape[0] // shards] * 1.0  # noqa: E731
-    cache = Q.new_cache(max(C // (Q.BLOCK_SIZE * shards) for C, _ in shapes) + 97, 1, device=device)
+    cache = Q.new_cache(max(C // (Q.BLOCK_SIZE * shards) for C, _ in shapes) + 97, 1, device=device, dtype=kv_dtype)
     dv = {k: cache[k] for k in ("k", "v")}
     nblk = dv["k"].shape[0]
     S._fill_pools(dv, compile_fn, names=("k", "v"))

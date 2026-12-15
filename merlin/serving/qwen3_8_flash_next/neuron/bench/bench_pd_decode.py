@@ -725,7 +725,8 @@ def pd_rank(rank: int, world: int, a) -> None:
         while min((len(e) for eg in emitted for e in eg), default=n_tokens) < n_tokens:
             samp = None
             if sampled:
-                samp = [[[SAMP + (uniform(seed, f"{g}.{r.rid}", r.seq_len + j),) for j in range(L)] for r in reqs[g]]
+                samp = [[[SAMP + (uniform(seed, f"{g}.{b}", r.seq_len + j),) for j in range(L)]
+                         for b, r in enumerate(reqs[g])]
                         for g in range(G)]
             outs = eng.decode_step(reqs, B=decode_bucket(ecfg.decode_buckets, max(len(r) for r in reqs)),
                                    sampling=samp)
@@ -812,7 +813,9 @@ def pd_rank(rank: int, world: int, a) -> None:
         for k, c in eng.state.pools.items():
             if not k.startswith("qsa_cache."):
                 continue
-            for name, salt in (("k", 1.0), ("v", 2.0), ("raw", 3.0), ("comp", 4.0)):
+            for name, salt in (("k", 1.0), ("v", 2.0), ("raw", 3.0), ("comp", 4.0), ("comp_slot", 5.0)):
+                if name not in c:
+                    continue
                 t = c[name]
                 sd = torch.tensor([salt + 0.37 * n], dtype=torch.float32).to(dev)
                 for r0 in range(t.shape[1], t.shape[0] * t.shape[1], qsa_sh.FILL_ROWS):
@@ -1898,12 +1901,12 @@ def main() -> int:
     a.suites = SUITES if a.suites == "all" else () if a.suites == "none" else tuple(
         x.strip() for x in a.suites.split(",") if x.strip())
     assert set(a.suites) <= set(SUITES), a.suites
-    assert a.profile in ("PD_DECODE_8C", "PD_DECODE_8C_B16", "PD_DECODE_8C_B16_V2G"), a.profile
-    assert not a.v2_control or a.profile == "PD_DECODE_8C_B16_V2G", "--v2-control needs the V2G profile"
-    assert not a.main_b or a.main_b in (8, 16) and not (a.decode_b or a.b10_buckets or a.dd_b or a.r1_control
-                                                        or a.chain), "--main-b runs the main step alone"
-    assert set(a.v2_buckets) <= set(a.buckets), a.v2_buckets
     from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+    assert a.profile in PROFILES and PROFILES[a.profile].world == WORLD, a.profile
+    assert not a.v2_control or "V2G" in a.profile, "--v2-control needs a V2G profile"
+    assert not a.main_b or a.main_b in (8, 12, 16, 24, 32) and not (a.decode_b or a.b10_buckets or a.dd_b
+                                                                    or a.r1_control), "--main-b runs the main step alone"
+    assert set(a.v2_buckets) <= set(a.buckets), a.v2_buckets
     P = PROFILES[a.profile]  # --warm-extra: served shapes of the engine (its decode and context buckets)
     assert all(len(x) == 2 and x[0] in main_buckets(a, P.decode_buckets)[0] and x[1] in P.context_buckets
                for x in a.warm_extra), a.warm_extra
