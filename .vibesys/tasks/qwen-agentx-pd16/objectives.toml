@@ -1,0 +1,31 @@
+# The two objectives of qwen-agentx-pd16, a [pareto] pair (benchmark record names; OBJECTIVE.md "Objectives"). One sample
+# = ONE fresh deployment launched on all 16 chips, the harness's warm-up (10 requests per lane) and SemiAnalysis's full
+# 3600 s AgentX profiling window from ONE client at C = 144 (seed 42, the 256k-capped corpus, all 393 traces). About
+# 1.5-2 h with startup, warm-up and teardown, on the whole node, so one sample per measure.
+#
+#   agentx_pd16_tput_per_chip  total (input + output) tok/s over the profiled span / 16 chips: InferenceX's
+#                              tput_per_chip, the cost axis (tok/$ = this x 3600 / $0.58 per chip-hour).
+#   agentx_pd16_median_intvty  1 / p50 inter-token latency (tok/s/user), InferenceX's median_intvty: the user axis.
+#
+# Both are 0 for an invalid run (harness-invalid, request errors, context overflow, MTP AL off by > 2%). A change that
+# raises one and lowers the other beyond its floor is a `tradeoff`: it goes to the frontier, not to the result branch.
+#
+# Noise floors: set BEFORE the base was measured (a later edit changes the task version and needs a base re-measure),
+# from qwen-agentx-2chip's provisional 0.04 for a 900 s window per 2-chip replica, scaled to one client over a 4x longer
+# window (sqrt(4) less timing noise per request; the 144 concurrent sessions average out the per-trace mix). The two
+# base samples of the proving measure are reported against them; widen a floor if a later spread exceeds it.
+samples = 1
+
+[[objective]]
+name = "agentx_pd16_tput_per_chip"
+direction = "max"
+unit = "tok/s/chip"
+min_gain = 0.02         # merlin's retain margin (+2%)
+
+[[objective]]
+name = "agentx_pd16_median_intvty"
+direction = "max"
+unit = "tok/s/user"
+
+[pareto]
+relative_noise = 0.03   # the floor of both objectives
