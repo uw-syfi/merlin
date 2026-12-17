@@ -275,12 +275,8 @@ def _check_compatible(eng, rec: dict):
             raise ValueError(f"{k}: record state {tuple(t.shape)} {t.dtype}, pool row {tuple(p.shape[1:])} {p.dtype}")
 
 
-def import_request(eng, rec: dict, *, group: int | None = None, r=None, rid=None, prefix=None, compile_fn,
-                   wait_fn=None, chunk: int = CHUNK):
-    """Import a record into this engine (module docstring); every rank calls it with a record of the same request
-    (the importing group's cores: their own core's record; elsewhere the meta suffices). Returns the request."""
-    m = rec["meta"]
-    g = m["group"] if group is None else group
+def _import_book(eng, m: dict, g: int, r, rid, prefix):
+    """import_request's bookkeeping (every rank): the request at c0 with blocks for [0, c1)."""
     a = eng.state.allocs[r.group if r is not None else g]
     c0, c1 = m["c0"], m["c1"]
     if r is None:
@@ -289,22 +285,49 @@ def import_request(eng, rec: dict, *, group: int | None = None, r=None, rid=None
         raise ValueError(f"request {r.rid} is at position {r.seq_len}, the record's delta starts at {c0}")
     a.ensure_blocks(r, c1)
     a.assert_writable(r, c0, c1)
+    return r
+
+
+def _import_rows(eng, rec: dict, r):
+    """The importing core's checks and rows: (QSA pool keys, layer names, local block ids, rows per pool kind)."""
+    m = rec["meta"]
+    if m["core"] is None or "kv" not in rec:
+        raise ValueError(f"rank {eng.rank} of the importing group {r.group} got no core record")
+    _check_compatible(eng, rec)
+    S = eng.kv_shards
+    j0, j1 = m["blocks"]
+    qk = _qsa_keys(eng.state.pools)
+    names = [_layer_name(k) for k in qk]
+    own = rec["kv"][names[0]]["block_pos"].tolist() if names else []
+    if own != _own_blocks(j0, j1, S, eng.kv_shard):
+        raise ValueError(f"record blocks {own[:4]}... are not kv shard {eng.kv_shard}'s blocks of [{j0}, {j1})")
+    local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own]
+    return qk, names, local, [rec["kv"][L][kind] for L in names for kind in KINDS]
+
+
+def _import_host(r, m: dict):
+    r.seq_len = m["c1"]
+    if m.get("tokens") is not None:
+        r.tokens.extend(m["tokens"])
+    r.ngram_ctx = list(m["ngram_ctx"])
+    r.next_tok = m["first_token"]
+    r.drafts = list(m.get("drafts") or [])
+    return r
+
+
+def import_request(eng, rec: dict, *, group: int | None = None, r=None, rid=None, prefix=None, compile_fn,
+                   wait_fn=None, chunk: int = CHUNK):
+    """Import a record into this engine (module docstring); every rank calls it with a record of the same request
+    (the importing group's cores: their own core's record; elsewhere the meta suffices). Returns the request."""
+    m = rec["meta"]
+    g = m["group"] if group is None else group
+    r = _import_book(eng, m, g, r, rid, prefix)
     if r.group == eng.own:
-        if m["core"] is None or "kv" not in rec:
-            raise ValueError(f"rank {eng.rank} of the importing group {r.group} got no core record")
-        _check_compatible(eng, rec)
         S = eng.kv_shards
         pools = eng.state.pools
         reg = _regions(eng, compile_fn)
-        j0, j1 = m["blocks"]
-        qk = _qsa_keys(pools)
-        names = [_layer_name(k) for k in qk]
-        own = rec["kv"][names[0]]["block_pos"].tolist() if names else []
-        if own != _own_blocks(j0, j1, S, eng.kv_shard):
-            raise ValueError(f"record blocks {own[:4]}... are not kv shard {eng.kv_shard}'s blocks of [{j0}, {j1})")
-        local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own]
+        qk, names, local, rows = _import_rows(eng, rec, r)
         kv_pools = [pools[k][kind] for k in qk for kind in KINDS]
-        rows = [rec["kv"][L][kind] for L in names for kind in KINDS]
         for c in range(0, len(local), chunk):
             ids = local[c:c + chunk]
             n = len(ids)
@@ -340,13 +363,266 @@ def import_request(eng, rec: dict, *, group: int | None = None, r=None, rid=None
         _launched(eng)
         if wait_fn is not None:
             wait_fn(out)
-    r.seq_len = c1
-    if m.get("tokens") is not None:
-        r.tokens.extend(m["tokens"])
-    r.ngram_ctx = list(m["ngram_ctx"])
-    r.next_tok = m["first_token"]
-    r.drafts = list(m.get("drafts") or [])
-    return r
+    return _import_host(r, m)
+
+
+# ---- the asynchronous hand-off (plan 57, FLASHNEXT_PD_ASYNC_HANDOFF): import in rounds, export in two halves
+def import_chunks(c0: int, c1: int, S: int, chunk: int = CHUNK) -> int:
+    """Chunk launches of one importing core under ImportStager: the same on every core of the importing group
+    (ceil(blocks of the busiest KV shard / chunk); a core owning fewer launches all-NULL chunks)."""
+    n = -(-c1 // BLOCK) - c0 // BLOCK
+    return -(-(-(-n // S) if S > 1 else n) // chunk)
+
+
+class ImportJob:
+    """One request's import under ImportStager (engine-owned; the caller schedules its chunks 0 .. n_chunks - 1 and
+    then its final round)."""
+
+    __slots__ = ("r", "own", "n_chunks", "open", "local", "rows", "opos", "olb", "oraws", "state")
+
+
+class ImportStager:
+    """import_request split into rounds that never wait (the decode pool's async hand-off, plan 57).
+
+    `begin` does import_request's bookkeeping and checks at once (every rank: the request has its blocks for [0, c1)
+    and its host fields; nothing is written on the device). `issue(work, finals, parity)` copies the next chunks of
+    the importing core's rows (and, for a request's final round, its open raw keys and state) into device staging
+    buffers and launches the same put / ring_put regions as import_request on them, without waiting. The caller
+    issues a round inside a decode step (after its launches, before its readback) and adds the request to its batch in
+    the next step: executions retire in order, so the puts run before that step reads the request.
+
+    Staging: allocated once here, 2 sets (parity: the step number mod 2) x `per_step` chunk buffers ([chunk, ...] of
+    every QSA pool kind, and the index row) + one final buffer per set (the state rows, the open keys). A set is
+    rewritten two steps after its use, when the step in between has been read back: its puts (and the copies they
+    read) have run. The host sources of a set (index rows, padded chunks) are held as long.
+
+    Bitwise: the same chunk partition, padding (zeros into the NULL block 0) and regions as import_request, so the
+    pools hold the same bytes after the final round. Equal launch counts on the group's cores: every core runs
+    import_chunks() chunk puts (a core whose shard owns fewer blocks runs all-NULL chunks: zeros into block 0) and, when
+    c1 opens a compressed group, one ring_put (cores without the open keys: the all-padding launch), then the state put.
+    """
+
+    def __init__(self, eng, per_step: int, *, compile_fn, wait_fn=None, chunk: int = CHUNK):
+        self.eng, self.per_step, self.chunk, self.wait_fn = eng, per_step, chunk, wait_fn
+        self.compile_fn = compile_fn
+        pools = eng.state.pools
+        self.qk = _qsa_keys(pools)
+        self.names = [_layer_name(k) for k in self.qk]
+        self.kv_pools = [pools[k][kind] for k in self.qk for kind in KINDS]
+        self.sk = _state_keys(pools)
+        self.st_pools = [pools[k] for k in self.sk]
+        self.raw_pools = [pools[k]["raw"] for k in self.qk]
+        self.R = self.raw_pools[0].shape[1] if self.raw_pools else 0
+        self.reg = _regions(eng, compile_fn)
+        dev = (self.kv_pools or self.st_pools)[0].device
+
+        def dz(shape, dtype):
+            return torch.zeros(shape, dtype=dtype).to(dev)
+
+        C = chunk
+        self.sets = []
+        for _ in range(2):
+            chunks = [dict(idx=dz((C,), torch.int64), rows=[dz((C,) + tuple(p.shape[1:]), p.dtype)
+                                                              for p in self.kv_pools]) for _ in range(per_step)]
+            fin = dict(dst=dz((1,), torch.int64), st=[dz((1,) + tuple(p.shape[1:]), p.dtype) for p in self.st_pools],
+                       blk=dz((OPEN_MAX,), torch.int64), slot=dz((OPEN_MAX,), torch.int64),
+                       raws=[dz((OPEN_MAX, p.shape[2]), p.dtype) for p in self.raw_pools])
+            self.sets.append(dict(chunks=chunks, fin=fin))
+        self.pad = [[None] * per_step for _ in range(2)]  # host [C, ...] rows per pool kind; zeros past `hi`
+        self.pad_hi = [[0] * per_step for _ in range(2)]
+        self.hold = [[], []]
+        self.last = None
+        self.chunk_bytes = sum(C * p[0].numel() * p.element_size() for p in self.kv_pools) + 8 * C
+        self.final_bytes = (sum(p[0].numel() * p.element_size() for p in self.st_pools) + 8 * (1 + 2 * OPEN_MAX)
+                            + sum(OPEN_MAX * p.shape[2] * p.element_size() for p in self.raw_pools))
+        self.staging_bytes = 2 * (per_step * self.chunk_bytes + self.final_bytes)
+
+    def begin(self, meta: dict, arrays, group: int, rid=None, prefix=None) -> ImportJob:
+        """Engine.import_request's checks and bookkeeping for a new request (every rank; the importing group's cores
+        with their own core's pd_record arrays). No device work."""
+        eng = self.eng
+        rec = record_internal(eng, meta, arrays, group=group, r=None, compile_fn=self.compile_fn)
+        m = rec["meta"]
+        r = _import_book(eng, m, group, None, rid, prefix)
+        job = ImportJob()
+        job.r, job.own = r, r.group == eng.own
+        job.n_chunks = import_chunks(m["c0"], m["c1"], eng.kv_shards, self.chunk)
+        job.open = bool(open_positions(m["c1"]))
+        job.local = job.rows = job.opos = job.olb = job.oraws = job.state = None
+        if job.own:
+            S = eng.kv_shards
+            _, names, job.local, job.rows = _import_rows(eng, rec, r)
+            ok = rec["open_keys"]
+            job.opos = ok[names[0]]["pos"].tolist() if names else []
+            if job.opos:
+                j = job.opos[0] // BLOCK
+                job.olb = r.blocks[j] // S if S > 1 else r.blocks[j]
+            job.oraws = [ok[L]["raw"] for L in names]
+            job.state = []
+            for k in self.sk:
+                sec, L, field = _state_slot(k)
+                job.state.append(rec[sec][L][field][None])
+        _import_host(r, m)
+        return job
+
+    def _padded(self, parity: int, i: int, part: list, n: int) -> list:
+        """Host chunk buffers (parity, i) holding `part` (n rows each) in their leading rows, zeros after them."""
+        C = self.chunk
+        bufs = self.pad[parity][i]
+        if bufs is None:
+            bufs = self.pad[parity][i] = [torch.zeros((C,) + tuple(p.shape[1:]), dtype=p.dtype)
+                                          for p in self.kv_pools]
+        hi = self.pad_hi[parity][i]
+        for b, x in zip(bufs, part):
+            if n:
+                b[:n].copy_(x)
+            if hi > n:
+                b[n:hi].zero_()
+        self.pad_hi[parity][i] = n
+        return bufs
+
+    def issue(self, work: list, finals: list, parity: int):
+        """Launch one round on the importing core: work [(job, c)] (chunk c of job; at most per_step), then finals
+        [job] (at most one: its open keys and state). No wait. Returns (the last launch's output | None, bytes)."""
+        assert len(work) <= self.per_step and len(finals) <= 1, (len(work), len(finals))
+        eng, C = self.eng, self.chunk
+        st = self.sets[parity]
+        hold = self.hold[parity] = []  # this set's previous sources: consumed (the step in between was read back)
+        out, nbytes = None, 0
+        for i, (job, c) in enumerate(work):
+            assert job.own and 0 <= c < job.n_chunks, (job.own, c, job.n_chunks)
+            slot = st["chunks"][i]
+            ids = job.local[c * C:(c + 1) * C]
+            n = len(ids)
+            idx = torch.tensor(ids + [0] * (C - n), dtype=torch.int64)  # padding: zeros into the NULL block
+            hold.append(idx)
+            slot["idx"].copy_(idx)
+            if n == C:
+                src = [x[c * C:(c + 1) * C] for x in job.rows]
+            else:  # a short chunk, or an all-NULL one (this core's shard owns fewer blocks)
+                src = self._padded(parity, i, [x[c * C:c * C + n] for x in job.rows], n)
+            hold.append(src)
+            for d, x in zip(slot["rows"], src):
+                d.copy_(x)
+            out = self.reg["put"](self.kv_pools, slot["idx"], slot["rows"])
+            _launched(eng)
+            nbytes += self.chunk_bytes
+        fin = st["fin"]
+        for job in finals:
+            assert job.own
+            r = job.r
+            if job.open:
+                n = len(job.opos)
+                blk = torch.tensor([job.olb] * n + [0] * (OPEN_MAX - n), dtype=torch.int64)
+                slot = torch.tensor([p % self.R for p in job.opos] + list(range(n, OPEN_MAX)), dtype=torch.int64)
+                raws = [torch.cat([x, x.new_zeros(OPEN_MAX - n, x.shape[1])]) for x in job.oraws]
+                hold += [blk, slot, raws]
+                fin["blk"].copy_(blk)
+                fin["slot"].copy_(slot)
+                for d, x in zip(fin["raws"], raws):
+                    d.copy_(x)
+                out = self.reg["ring_put"](self.raw_pools, fin["blk"], fin["slot"], fin["raws"])
+                _launched(eng)
+            dst = torch.tensor([r.slot], dtype=torch.int64)
+            hold += [dst, job.state]
+            fin["dst"].copy_(dst)
+            for d, x in zip(fin["st"], job.state):
+                d.copy_(x)
+            out = self.reg["put"](self.st_pools, fin["dst"], fin["st"])
+            _launched(eng)
+            nbytes += self.final_bytes
+        if out is not None:
+            self.last = out
+        return out, nbytes
+
+    def drain(self) -> None:
+        """Complete every launch issued so far (a step without a decode step to read back)."""
+        if self.last is not None and self.wait_fn is not None:
+            self.wait_fn(self.last)
+        self.last = None
+
+
+def export_begin(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int = CHUNK) -> dict:
+    """export_request's launches only (the prefill pool's async hand-off, plan 57): every gather into fresh device
+    outputs, no readback; `export_finish` reads them back into export_request's record (bitwise the same). The
+    request must keep its blocks and slot until export_finish returns. The index rows' host sources are held by the
+    returned job (Engine._h2d's hold ends when the next step starts)."""
+    m = meta(eng, r, c0, sampling)
+    job = {"meta": m, "hold": []}
+    if m["core"] is None:
+        return job
+    hold = job["hold"]
+
+    def h2d(t):
+        hold.append(t)
+        return eng._h2d(t)
+
+    S, s = eng.kv_shards, eng.kv_shard
+    pools = eng.state.pools
+    reg = _regions(eng, compile_fn)
+    j0, j1 = m["blocks"]
+    own = _own_blocks(j0, j1, S, s)
+    local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own]
+    qk = _qsa_keys(pools)
+    kv_pools = [pools[k][kind] for k in qk for kind in KINDS]
+    parts = []
+    for c in range(0, len(local), chunk):
+        ids = local[c:c + chunk]
+        idx = h2d(torch.tensor(ids + [0] * (chunk - len(ids)), dtype=torch.int64))
+        _launched(eng)
+        parts.append((len(ids), reg["take"](kv_pools, idx)))
+    opos = open_positions(r.seq_len)
+    ring = None
+    if opos and qk and (S == 1 or (opos[0] // BLOCK) % S == s):
+        R = pools[qk[0]]["raw"].shape[1]
+        lb = r.blocks[opos[0] // BLOCK] // S if S > 1 else r.blocks[opos[0] // BLOCK]
+        n = len(opos)
+        blk = h2d(torch.tensor([lb] * n + [0] * (OPEN_MAX - n), dtype=torch.int64))
+        slot = h2d(torch.tensor([p % R for p in opos] + list(range(n, OPEN_MAX)), dtype=torch.int64))
+        _launched(eng)
+        ring = (R, reg["ring_take"]([pools[k]["raw"] for k in qk], blk, slot))
+    sk = _state_keys(pools)
+    src = h2d(torch.tensor([r.slot], dtype=torch.int64))
+    _launched(eng)
+    job.update(own=own, qk=qk, kv_shapes=[(tuple(p.shape[1:]), p.dtype) for p in kv_pools],
+               raw_meta=[(pools[k]["raw"].shape[2], pools[k]["raw"].dtype) for k in qk], parts=parts, opos=opos,
+               ring=ring, sk=sk, state=reg["take"]([pools[k] for k in sk], src))
+    return job
+
+
+def export_finish(job: dict) -> dict:
+    """Read back export_begin's gathers: export_request's record."""
+    m = job["meta"]
+    if m["core"] is None:
+        return {"meta": m}
+    qk = job["qk"]
+    names = [_layer_name(k) for k in qk]
+    got = [[] for _ in job["kv_shapes"]]
+    for n, outs in job["parts"]:
+        for g, t in zip(got, outs):
+            g.append(t.cpu()[:n])
+    nk = len(KINDS)
+    kv = {}
+    for n, L in enumerate(names):
+        kv[L] = {"block_pos": torch.tensor(job["own"], dtype=torch.int64)}
+        for i, kind in enumerate(KINDS):
+            shape, dtype = job["kv_shapes"][nk * n + i]
+            parts = got[nk * n + i]
+            kv[L][kind] = torch.cat(parts) if parts else torch.empty((0,) + shape, dtype=dtype)
+    open_keys = {L: {"pos": torch.empty(0, dtype=torch.int64), "src_slot": torch.empty(0, dtype=torch.int64),
+                     "raw": torch.empty(0, w, dtype=dt)} for L, (w, dt) in zip(names, job["raw_meta"])}
+    if job["ring"] is not None:
+        R, outs = job["ring"]
+        opos, n = job["opos"], len(job["opos"])
+        for L, t in zip(names, outs):
+            open_keys[L] = {"pos": torch.tensor(opos, dtype=torch.int64),
+                            "src_slot": torch.tensor([p % R for p in opos], dtype=torch.int64), "raw": t.cpu()[:n]}
+    rec = {"meta": m, "kv": kv, "open_keys": open_keys, "gdn": {}, "ple": {}}
+    for k, t in zip(job["sk"], job["state"]):
+        sec, L, field = _state_slot(k)
+        rec[sec].setdefault(L, {})[field] = t.cpu()[0]
+    job.clear()  # the device outputs and the held sources go now
+    return rec
 
 
 # ---- host-side resharding (an importer with another TP / KV sharding)
@@ -447,10 +723,25 @@ def export_record(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn) 
     no "mtp" layer)."""
     from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
 
-    rec = export_request(eng, r, c0, compile_fn=compile_fn)
+    return _pd_record(eng, r.rid, c0, meta, export_request(eng, r, c0, compile_fn=compile_fn))
+
+
+def export_record_begin(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn) -> dict:
+    """export_record's launches (export_begin); export_record_finish returns the same (meta, arrays)."""
+    job = export_begin(eng, r, c0, compile_fn=compile_fn)
+    return {"rid": r.rid, "c0": c0, "extra": meta, "job": job}
+
+
+def export_record_finish(eng, b: dict) -> tuple[dict, dict | None]:
+    return _pd_record(eng, b["rid"], b["c0"], b["extra"], export_finish(b["job"]))
+
+
+def _pd_record(eng, rid: int, c0: int, meta: dict | None, rec: dict) -> tuple[dict, dict | None]:
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
+
     m0 = rec["meta"]
     c1 = m0["c1"]
-    out = dict(version=PR.VERSION, rid=r.rid, session=None, c0=c0, c1=c1, y1=m0["first_token"],
+    out = dict(version=PR.VERSION, rid=rid, session=None, c0=c0, c1=c1, y1=m0["first_token"],
                drafts=list(m0["drafts"]), ngram_ctx=list(m0["ngram_ctx"]), temperature=0.0, top_k=0, top_p=1.0,
                seed=0, tp=eng.ecfg.tp, kv_shards=eng.kv_shards, tp_rank=eng.tp_rank)
     out.update(meta or {})
@@ -492,6 +783,12 @@ def import_record(eng, meta: dict, arrays: dict | None, *, group: int, r=None, r
     """A pd_record into this engine (every rank of the importing engine calls it; `group`: the importing DP group;
     the group's cores pass their own core's arrays). The record's zeroed rows below c0 in a partial first block are
     merged owner-only with the rows this engine already holds there (a later delta of an imported request)."""
+    rec = record_internal(eng, meta, arrays, group=group, r=r, compile_fn=compile_fn)
+    return import_request(eng, rec, group=group, r=r, rid=rid, prefix=prefix, compile_fn=compile_fn, wait_fn=wait_fn)
+
+
+def record_internal(eng, meta: dict, arrays: dict | None, *, group: int, r=None, compile_fn) -> dict:
+    """A pd_record (meta, arrays) as this module's internal record (import_record's conversion)."""
     pools, S = eng.state.pools, eng.kv_shards
     qk = _qsa_keys(pools)
     c0, c1 = int(meta["c0"]), int(meta["c1"])
@@ -533,4 +830,4 @@ def import_record(eng, meta: dict, arrays: dict | None, *, group: int, r=None, r
             sec, L, field = name.split(".")
             if sec in ("gdn", "ple"):
                 rec[sec].setdefault(f"L{L}", {})[field] = t
-    return import_request(eng, rec, group=group, r=r, rid=rid, prefix=prefix, compile_fn=compile_fn, wait_fn=wait_fn)
+    return rec

@@ -138,7 +138,9 @@ class Frontend:
         self.next_rid = [0] * len(inboxes)  # per-replica engine request ids: increasing, never reused
         self.streams: dict[tuple[int, int], Stream] = {}  # until the engine is done with the request
         self.inflight: set[str] = set()  # /generate request_ids with an open stream
-        self.counts = dict(accepted=0, rejected=0, completed=0, disconnected=0)
+        # chat_no_limit: chat requests without max_tokens / max_completion_tokens (budget max_context - prompt: a P/D
+        # decode pool reserves that much KV for them)
+        self.counts = dict(accepted=0, rejected=0, completed=0, disconnected=0, chat_no_limit=0)
         self.metrics = dict(prompt_tokens=0, generation_tokens=0, prefix_queries=0, prefix_hits=0)
         self.placement = dict(sticky=0, prefix_hint=0, least_loaded=0)
         self.sticky: collections.OrderedDict = collections.OrderedDict()
@@ -326,12 +328,27 @@ class Frontend:
                                  ready={key: v for key, v in info.items() if key not in ("config", "shapes")},
                                  stats=self.replica_stats[k]))
         families = {name: dict(self._stats_sum(name)) for name in ("placement", "prefix_cache", "steps", "step_wall_s")}
-        return dict(
+        out = dict(
             active_requests=len(self.streams), waiting_requests=waiting, running_requests=running, ready=self.ready,
             kv_tokens_per_group=self.profile.kv_tokens_per_group, kv_shards=self.profile.kv_shards,
             block_size=BLOCK_SIZE, **families,
             frontend=dict(self.counts, **self.metrics, **{f"replica_{k}": v for k, v in self.placement.items()}),
             replicas=replicas, unix=time.time())
+        spec = self.spec_json()
+        if spec is not None:
+            out["spec"] = spec
+        return out
+
+    def spec_json(self) -> dict | None:
+        """The MTP counters of CONTRACT-agentx.md "MTP" (/state spec), summed over the leaders that report them (a
+        P/D deployment: the decode pool, through the router); None when none does."""
+        rows = [st["spec"] for st in self.replica_stats if isinstance(st, dict) and isinstance(st.get("spec"), dict)]
+        if not rows:
+            return None
+        out = dict(accept_mode=rows[0].get("accept_mode"), draft_tokens=rows[0].get("draft_tokens"))
+        for key in ("verify_steps", "committed_tokens", "drafted_tokens"):
+            out[key] = int(sum(int(r.get(key, 0)) for r in rows))
+        return out
 
     def metrics_text(self) -> str:
         """Prometheus text format 0.0.4. A counter's family is named with its `_total` sample name (as
@@ -506,6 +523,8 @@ class Frontend:
             return await self._json(writer, 500, error_body(500, f"tokenizer error: {type(e).__name__}: {e}"))
         if not self.ready:
             return await self._json(writer, 503, error_body(503, "service not ready"))
+        if req.max_tokens is None:
+            self.counts["chat_no_limit"] += 1
         affinity = headers.get("x-correlation-id") or None
         k = self._choose_replica(affinity, hashes, len(ids))
         self._remember(k, affinity, hashes, len(ids))

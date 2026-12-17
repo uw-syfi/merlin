@@ -10,25 +10,31 @@ kills the group with every rank's last beat; a warm-up past --cold-max-s is a ki
 working directory, topology checked (chip = core // 4, DP group g = chip g):
   S1   the engine's startup self-tests at the run's largest shapes (Engine.__init__: plan 50's fused MoE at T = 192 /
        64 / 256 with garbage padded rows, HC at 24 rows, the fused GDN decode at B8 x L3, the sharded QSA decode
-       kernels + radix select + counting at 24 rows x C 131k, the ks2 masked prefill back); any error -> exit
-       non-zero (kill line 1);
-  warm-up  prefill (512, C) and decode (B8, C) at C 16k / 64k / 131k, each with its MTP forwards;
+       kernels + radix select + counting at 24 rows x the largest bucket (262k: column-chunked scores), the ks2
+       masked prefill back); any error -> exit non-zero (kill line 1);
+  warm-up  prefill (512, C) and decode (B8, C) at every --buckets C (16k / 64k / 131k / 262k), each with its MTP
+       forwards;
+  MTP  the MTP protocol self-test (decode_pd.mtp_self_test: forced acceptance accept= and the short [y1, d1] first
+       verify against exact acceptance, copy prompts, all groups); a failure is kill line 1;
   S3'/S4  the task's oracle sequences, identical on all 8 DP groups: the prefill path's logits at the graded rows
        (S3' control: top-1 and its margin) and the decode path (the prompt prefilled, the output teacher-forced
-       through verify steps of 3 rows, accept-all): decode top-1 graded at the contract's bar (0 strong misses at
-       margin >= 4, clear agreement >= 0.95), decode vs prefill top-1 agreement with the prefill margin of every
-       disagreement (the margin protocol's data), per-group agreement;
+       through verify steps of 3 rows, accept-all, the verify rows' own logits from the held last-layer streams):
+       EVERY group's decode top-1 graded at the contract's bar (0 strong misses at margin >= 4, clear agreement >=
+       0.95), decode vs prefill top-1 agreement with both margins of every disagreement, and every position where
+       the groups' top-1 differ with each group's decode margin (the margin protocol's data; a difference with a
+       margin >= 4 in some group is flagged);
   AL   sampled decoding (T 1.0, top-k 20, top-p 0.95, one uniform per verify row keyed by (seed, rid, position)) of
-       32 short prompts (4 per chip) x --al-tokens tokens, and the same greedy: acceptance length 1 + accepted / verify
-       rows (band 1.85-2.27 flagged outside; greedy < 1.5 is kill line 6);
+       plan 51's natural control (6 thinking-on coding questions, chat template; 4 requests per chip) x --al-tokens
+       tokens, and the same greedy: acceptance length 1 + accepted / verify rows (band 1.85-2.27 flagged outside;
+       greedy < 1.5 is kill line 6); the same on job 1's oracle prompts (report only);
   D1/D2  greedy decoding of 8 prompts per chip x --dd-tokens tokens, twice per arm: D1 on zeroed pools, D2 with every
        KV block but NULL, and every state slot, filled with garbage before the arm (no request live), plus a ragged
        arm (5 live of B8) in each; per step and request the emitted ids, the MTP drafts and a digest of the verify
        rows' final streams must be bitwise equal across all passes of the same composition (kill line 3). The verify,
        MTP pass-1 / pass-2 and MTP prefill masks all run here;
-  passkeys  64k (chips 0-3) and 131k (chips 4-7), greedy, the decoded text must contain the key;
-  timing  one real-text session per chip to 130,048 tokens with state snapshots at 15,872 / 65,024 / 130,048; per
-       bucket (16k / 64k / 131k) 8 forks per chip of the snapshot (shared prefix blocks), primed by a 32-token chunk,
+  passkeys  64k (chips 0-3) and 131k (chips 4-7), greedy, --passkey-tokens (64), the text must contain the key;
+  timing  one real-text session per chip to the deepest bucket's depth with state snapshots at 15,872 / 65,024 /
+       130,048 / 261,120; per bucket 8 forks per chip of the snapshot (shared prefix blocks), primed by a 32-token chunk,
        then --warm-steps + --steps synced decode steps (verify + host acceptance + MTP pass 1 + pass 2) under every
        rank's NRT system profile (system_profile only, never device / DGE-notification captures): wall ms per step,
        device busy per region and per forward, wall - busy (syncs + host); a mixed batch (forks at 16k / 64k / 131k in
@@ -59,15 +65,28 @@ from .probe_2chip.common import CORES_PER_CHIP, chip_layout, env_meta, fresh_tmp
 
 WORLD, TP, G = 32, 4, 8
 HBM_KILL = 24.6e9
-BUCKETS = (16384, 65536, 131072)
-DEPTHS = {16384: 15872, 65536: 65024, 131072: 130048}  # snapshot depths: + 32 primed + steps x 3 < bucket
-PRICE = {16384: 50.5, 65536: 54.4, 131072: 59.6}       # plan 56 job 1 matched sim price (ms per step)
+BUCKETS = (16384, 65536, 131072, 262144)
+DEPTHS = {16384: 15872, 65536: 65024, 131072: 130048, 262144: 261120}  # snapshots: + 32 primed + steps x 3 < bucket
+PRICE = {16384: 50.5, 65536: 54.4, 131072: 59.6, 262144: 64.4}  # plan 56 job 1 matched sim price (ms per step)
+PRICE_JOB2 = {65536: 48.5, 131072: 53.7}  # plan 56 job 2 (G1, one collective NEFF per step, no mid-step syncs)
 KILL_RATIO, FLAG_RATIO = 1.5, 0.75
 AL_BAND, AL_GREEDY_KILL = (1.85, 2.27), 1.5
 # the sim's job-1 central split at 131k (plan 56 Evidence), ms per step, against the op pass's terms
 SIM_TERMS_131K = {"gdn": 9.15, "hc": 4.95, "qsa": 13.4 - 4.8, "moe": 15.6 + 0.69 + 1.53, "coll": 6.24,
                   "head": 1.40 + 2.51, "draft": 4.14, "entry_host": 1.61 + 2.68}
 SAMP = (1.0, 20, 0.95)
+STRONG_M = 4.0  # the contract's strong margin (logits): a cross-group top-1 difference above it is not a near-tie
+# plan 51's natural control (bench_mtp_al_2chip.CODING on 52cf878): 6 short thinking-on coding questions, rendered by
+# the checkpoint's chat template as the service's frontend does; plan 51 measured their sampled AL_2 at 1.96-2.16
+# (AgentX turns 2.10, golden 2.06)
+CODING = (
+    "Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation.",
+    "Implement binary search in Python and explain its time complexity.",
+    "Write a JavaScript function that debounces another function.",
+    "How do I reverse a singly linked list in C? Show the code.",
+    "Write a SQL query that returns the second highest salary from an Employees table.",
+    "Write a Python class for an LRU cache with O(1) get and put.",
+)
 
 
 # ------------------------------------------------------------------------------------------- inputs (parent)
@@ -75,13 +94,14 @@ def prepare(a) -> dict:
     from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
 
     tok = load_tokenizer(a.model_dir)
-    need = G * (DEPTHS[131072] + 8192) + G * 8 * 2200 + 4096
+    dmax = max(DEPTHS[C] for C in a.buckets)
+    need = G * (dmax + 8192) + G * 8 * 2200 + 4096
     corpus = _corpus(tok, need)
     off = 0
     sessions = []
     for _ in range(G):
-        sessions.append(corpus[off:off + DEPTHS[131072] + 64])
-        off += DEPTHS[131072] + 8192
+        sessions.append(corpus[off:off + dmax + 64])
+        off += dmax + 8192
     dd = []
     for g in range(G):
         row = []
@@ -103,9 +123,24 @@ def prepare(a) -> dict:
         n_fill = ctx - 1024 - len(key) - len(q)
         body = (fill * (n_fill // len(fill) + 1))[:n_fill]
         passkeys[str(ctx)] = body[:n_fill // 2] + key + body[n_fill // 2:] + q
-    al = [oracle[ORACLE_NAMES[i % len(ORACLE_NAMES)]]["ids"][:oracle[ORACLE_NAMES[i % len(ORACLE_NAMES)]]["n_prompt"]]
-          for i in range(4 * G)]
-    pack = dict(sessions=sessions, dd=dd, oracle=oracle, passkeys=passkeys, al=al)
+    al_oracle = [oracle[ORACLE_NAMES[i % len(ORACLE_NAMES)]]["ids"][:oracle[ORACLE_NAMES[i % len(ORACLE_NAMES)]]
+                                                                     ["n_prompt"]] for i in range(4 * G)]
+    from transformers import AutoTokenizer
+
+    hf = AutoTokenizer.from_pretrained(a.model_dir)
+
+    def render(q):  # service/frontend.py's rendering (plan 51's controls: thinking on, the template's default)
+        out = hf.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True, tokenize=True)
+        if isinstance(out, dict) or hasattr(out, "keys"):
+            out = out["input_ids"]
+        ids = list(out)
+        if ids and isinstance(ids[0], list):
+            ids = ids[0]
+        return [int(x) for x in ids]
+
+    coding = [render(q) for q in CODING]
+    al = [coding[i % len(coding)] for i in range(4 * G)]  # 4 per chip; per-request uniforms differ
+    pack = dict(sessions=sessions, dd=dd, oracle=oracle, passkeys=passkeys, al=al, al_oracle=al_oracle)
     (Path(a.work) / "pack.json").write_text(json.dumps(pack))
     return pack
 
@@ -129,6 +164,7 @@ def pd_rank(rank: int, world: int, a) -> None:
     import torch.distributed as dist
 
     from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
     from merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun import HbmPeak, counters, detect_core
     from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
@@ -180,7 +216,7 @@ def pd_rank(rank: int, world: int, a) -> None:
         if "FAILED" in msg:
             warm_failed.append(msg[-400:])
 
-    eng.warmup([("prefill", T, C) for C in BUCKETS] + [("decode", B, C) for C in BUCKETS], log=wlog)
+    eng.warmup([("prefill", T, C) for C in a.buckets] + [("decode", B, C) for C in a.buckets], log=wlog)
     row["warmup_s"] = round(time.time() - t0, 1)
     if warm_failed:
         row.update(warmup_failed=warm_failed, phase="warm-up failed")
@@ -240,10 +276,11 @@ def pd_rank(rank: int, world: int, a) -> None:
                     got[p + s] = x
         return got
 
-    def tf_verify(reqs, toks):
+    def tf_verify(reqs, toks, logits=False):
         """One teacher-forced verify step: reqs[g] (None: idle) with tokens toks[g] (L each) at r.seq_len ..;
         accept-all (the request advances by L, its state continues from the last row's slot). Returns this group's
-        ids [n_own_reqs * L] (row j predicts position seq_len + j + 1)."""
+        ids [n_own_reqs * L] (row j predicts position seq_len + j + 1); logits: (ids, full-vocab fp32 logits of those
+        rows) from the held last-layer streams (`rows_logits`: the decode path's own margins)."""
         eng._hold = []  # the previous step's ids were read: its input copies are complete (as decode_step)
         live_rows = []
         for g in range(G):
@@ -257,13 +294,16 @@ def pd_rank(rank: int, world: int, a) -> None:
         C = eng._ctx_bucket(max(r.seq_len + L for rs in reqs for r in rs))
         rows = [(r, list(t)) for r, t in zip(reqs[own], toks[own])]
         env = eng.run_regions(("decode", L), eng._decode_inputs(rows, B, L, C) |
-                              {"moe_live": eng._moe_live(live_rows, B * L, "decode")})
+                              {"moe_live": eng._moe_live(live_rows, B * L, "decode")},
+                              hold=(eng.last_layer,) if logits else ())
         ids = eng._group_ids(eng._finish(env, "next_ids", B=B, rows=B * L, C=C))
+        lg = rows_logits(eng, env, list(range(len(reqs[own]) * L)), B * L) if logits else None
         for g in range(G):
             for r, t in zip(reqs[g], toks[g]):
                 eng.state.allocs[g].advance(r, list(t))
                 r.slot = r.slots[L - 1]
-        return ids[own][:len(reqs[own]) * L]
+        own_ids = ids[own][:len(reqs[own]) * L]
+        return (own_ids, lg) if logits else own_ids
 
     # ---- S3' / S4: the oracle sequences, identical on all groups
     def suite_oracle():
@@ -281,15 +321,17 @@ def pd_rank(rank: int, world: int, a) -> None:
             # decode path: prompt[:n0] prefilled, then verify steps teacher-forced from position n0
             rd = [eng.new_request(group=g) for g in range(G)]
             prefill(rd, [ids[:n0]] * G)
-            dec = {}
+            dec, dmar = {}, {}
             p = n0
             last = n0 + len(o["want"])
             while p < last:
                 tk = [ids[min(p + j, len(ids) - 1)] for j in range(L)]
-                y = tf_verify([[rd[g]] for g in range(G)], [[tk] for _ in range(G)])
+                y, lg = tf_verify([[rd[g]] for g in range(G)], [[tk] for _ in range(G)], logits=True)
+                _, mg = top2(lg)
                 for j in range(L):
                     if p + j < last:
                         dec[p + j] = y[j]
+                        dmar[p + j] = float(mg[j])
                 p += L
             for r in rd:
                 eng.release(r)
@@ -298,23 +340,39 @@ def pd_rank(rank: int, world: int, a) -> None:
                 rows_p.append(dict(name=name, i=i, want=o["want"][i], got=int(t1), margin=o["margins"][i],
                                    own_margin=float(m)))
                 rows_d.append(dict(name=name, i=i, want=o["want"][i], got=int(dec[pp]), margin=o["margins"][i],
-                                   prefill_top1=int(t1), prefill_margin=float(m)))
+                                   dec_margin=dmar[pp], prefill_top1=int(t1), prefill_margin=float(m)))
                 agree.append(int(dec[pp]) == int(t1))
+        # every group graded (identical prompts on all groups): each rank's rows of its own group
         allr = [None] * world
-        dist.all_gather_object(allr, [x["got"] for x in rows_d])
-        per_group = [allr[g * TP] for g in range(G)]
+        dist.all_gather_object(allr, dict(d=rows_d, p=rows_p))
+        per = [allr[g * TP] for g in range(G)]
+        ids_g = [[x["got"] for x in pg["d"]] for pg in per]
+        differ = []
+        for i in range(len(ids_g[0])):
+            if len({ig[i] for ig in ids_g}) > 1:
+                x0 = per[0]["d"][i]
+                mg = [round(pg["d"][i]["dec_margin"], 3) for pg in per]
+                differ.append(dict(name=x0["name"], i=x0["i"], ids=[ig[i] for ig in ids_g], dec_margins=mg,
+                                   max_margin=max(mg), want=x0["want"], oracle_margin=x0["margin"],
+                                   prefill_margins=[round(pg["p"][i]["own_margin"], 3) for pg in per]))
         res["oracle"] = dict(
             decode=grade(rows_d), prefill=grade(rows_p),
+            per_group=[dict(decode=grade(pg["d"]), prefill=grade(pg["p"]),
+                            decode_vs_prefill_top1=sum(x["got"] == x["prefill_top1"] for x in pg["d"]) /
+                            max(len(pg["d"]), 1)) for pg in per],
             decode_vs_prefill_top1=sum(agree) / max(len(agree), 1),
             disagreements=[dict(name=x["name"], i=x["i"], decode=x["got"], prefill=x["prefill_top1"],
-                                prefill_margin=round(x["prefill_margin"], 3), oracle_margin=x["margin"],
-                                want=x["want"]) for x in rows_d if x["got"] != x["prefill_top1"]][:40],
-            groups_identical=all(pg == per_group[0] for pg in per_group),
-            groups_differ_positions=sum(len({pg[i] for pg in per_group}) > 1 for i in range(len(per_group[0]))))
+                                prefill_margin=round(x["prefill_margin"], 3), dec_margin=round(x["dec_margin"], 3),
+                                oracle_margin=x["margin"], want=x["want"])
+                           for x in rows_d if x["got"] != x["prefill_top1"]][:40],
+            groups_identical=not differ, groups_differ_positions=len(differ),
+            groups_differ=differ[:64],
+            groups_differ_strong=sum(d["max_margin"] >= STRONG_M for d in differ))
         if rank == 0:
-            log("S4 " + json.dumps(dict(decode=res["oracle"]["decode"], prefill=res["oracle"]["prefill"],
+            log("S4 " + json.dumps(dict(decode=[x["decode"] for x in res["oracle"]["per_group"]],
                                         agree=res["oracle"]["decode_vs_prefill_top1"],
-                                        groups_identical=res["oracle"]["groups_identical"])))
+                                        groups_differ=len(differ),
+                                        groups_differ_strong=res["oracle"]["groups_differ_strong"])))
         _barrier()
 
     # ---- decode loop (MTP, host acceptance)
@@ -351,19 +409,34 @@ def pd_rank(rank: int, world: int, a) -> None:
         return reqs
 
     def suite_al():
+        """AL on plan 51's natural control (the 6 coding questions, thinking on: `pack["al"]`, graded) and on the
+        oracle prompts (job 1's AL prompts, `al_oracle`: report only)."""
         prog_("pd: AL")
-        out_al = {}
-        for mode in ("sampled", "greedy"):
-            reqs = start([pack["al"][4 * g:4 * g + 4] for g in range(G)])
-            em, steps, al = decode_run(reqs, a.al_tokens, sampled=mode == "sampled", seed=56)
-            out_al[mode] = dict(al=al, steps=steps, ids_head=em[own][0][:24])
-            for rs in reqs:
-                for r in rs:
-                    eng.release(r)
-        res["al"] = out_al
-        if rank == 0:
-            log("AL " + json.dumps({k: round(v["al"], 3) for k, v in out_al.items()}))
-        _barrier()
+        for key, prompts, n_tok in (("al", pack["al"], a.al_tokens), ("al_oracle", pack["al_oracle"], 256)):
+            out_al = {}
+            for mode in ("sampled", "greedy"):
+                reqs = start([prompts[4 * g:4 * g + 4] for g in range(G)])
+                em, steps, al = decode_run(reqs, n_tok, sampled=mode == "sampled", seed=56)
+                out_al[mode] = dict(al=al, steps=steps, tokens=n_tok, ids_head=em[own][0][:24])
+                for rs in reqs:
+                    for r in rs:
+                        eng.release(r)
+            res[key] = out_al
+            if rank == 0:
+                log(f"{key} " + json.dumps({k: round(v["al"], 3) for k, v in out_al.items()}))
+            _barrier()
+
+    def suite_mtp():
+        """The MTP protocol self-test (decode_pd.mtp_self_test: forced acceptance and the short first verify against
+        exact acceptance); a failure is kill line 1 (a self-test)."""
+        prog_("pd: MTP protocol self-test")
+        try:
+            res["mtp_self_test"] = DP.mtp_self_test(eng, log=lambda m: log(m) if rank == 0 else None)
+        except RuntimeError as e:
+            res["mtp_self_test"] = getattr(e, "self_test_report", None) or dict(passed=False, problems=[str(e)[:500]])
+            raise
+        finally:
+            _barrier()
 
     # ---- D1 / D2
     fill_kv = rt.compile(qsa_sh._pool_rows)
@@ -485,7 +558,8 @@ def pd_rank(rank: int, world: int, a) -> None:
             eng.release(r)
         _barrier()
 
-    suites = [("oracle", suite_oracle), ("al", suite_al), ("dd", suite_dd), ("passkey", suite_passkey)]
+    suites = [("mtp", suite_mtp), ("oracle", suite_oracle), ("al", suite_al), ("dd", suite_dd),
+              ("passkey", suite_passkey)]
     for name, fn in suites:
         try:
             fn()
@@ -517,14 +591,14 @@ def pd_rank(rank: int, world: int, a) -> None:
     t0 = time.time()
     sess = [eng.new_request(group=g) for g in range(G)]
     snaps = {}
-    depth_max = DEPTHS[131072]
+    depth_max = max(DEPTHS[C] for C in a.buckets)
     for s in range(0, depth_max, T):
         items = [(sess[g], pack["sessions"][g][s:s + T]) for g in range(G)]
         follow = [pack["sessions"][g][s + T] for g in range(G)]
         eng.prefill_step(items, follow=follow)
         d = s + T
         for C, dp in DEPTHS.items():
-            if d == dp:
+            if d == dp and C in a.buckets:
                 snaps[dp] = [eng.snapshot(sess[g]) for g in range(G)]
     row["session_build_s"] = round(time.time() - t0, 1)
     save()
@@ -594,7 +668,7 @@ def pd_rank(rank: int, world: int, a) -> None:
             profs[key] = dict(root=str(root), launches=launches, rec=rec, reps=steps)
 
     try:
-        for C in BUCKETS:
+        for C in a.buckets:
             prog_(f"pd: timing {C}")
             reqs = forks([DEPTHS[C]] * B)
             timed(str(C), reqs, a.steps, a.warm_steps)
@@ -604,14 +678,15 @@ def pd_rank(rank: int, world: int, a) -> None:
             _barrier()
         if hbm is not None:
             row["hbm_timing"] = hbm.take()
-        prog_("pd: mixed")
-        mix = [DEPTHS[16384]] * 3 + [DEPTHS[65536]] * 3 + [DEPTHS[131072]] * 2
-        reqs = forks(mix)
-        timed("mixed", reqs, a.mixed_steps, 3, profile=False)
-        for rs in reqs:
-            for r in rs:
-                eng.release(r)
-        _barrier()
+        if {16384, 65536, 131072} <= set(a.buckets):
+            prog_("pd: mixed")
+            mix = [DEPTHS[16384]] * 3 + [DEPTHS[65536]] * 3 + [DEPTHS[131072]] * 2
+            reqs = forks(mix)
+            timed("mixed", reqs, a.mixed_steps, 3, profile=False)
+            for rs in reqs:
+                for r in rs:
+                    eng.release(r)
+            _barrier()
     except Exception as e:  # noqa: BLE001
         import traceback
 
@@ -652,7 +727,7 @@ def pd_rank(rank: int, world: int, a) -> None:
     go = [time.time() - a.t_start < a.op_after_s]
     allr = [None] * world
     dist.all_gather_object(allr, go[0])
-    if all(allr) and not a.no_op:
+    if all(allr) and not a.no_op and 131072 in a.buckets:
         prog_("pd: op pass warm-up")
         try:
             ecfg.decode_granularity = "op"
@@ -680,7 +755,7 @@ def pd_rank(rank: int, world: int, a) -> None:
             ecfg.decode_granularity = "block"
         _barrier()
     else:
-        row["op_skipped"] = "past --op-after-s" if not all(allr) else "--no-op"
+        row["op_skipped"] = "past --op-after-s" if not all(allr) else "--no-op or no 131k bucket"
     row["block_regions"] = {ph: [[r.name, list(r.kinds)] for r in eng.regions(key, "block")]
                             for ph, key in (("decode", ("decode", L)), ("mtp_decode", ("mtp_decode", 1)))}
     for r in sess:
@@ -827,12 +902,22 @@ def summarize(out: Path, rc: int, a) -> dict:
     elif rc == 125:
         S["flags"].append(f"deadline: the group was stopped {a.deadline_s:.0f} s after the spawn; sections not saved "
                           f"by then are missing (phase per rank in per_rank)")
+    mt = suites.get("mtp_self_test")
+    if mt is not None and not mt.get("passed"):
+        S["kills"].append(dict(line=1, why=f"MTP protocol self-test failed: {mt.get('problems')}"))
+    elif mt is None and suites:
+        S["kills"].append(dict(line=1, why=f"MTP protocol self-test did not complete: {suites.get('mtp_error')}"))
     o = suites.get("oracle")
     if o:
-        g_ = o["decode"]
-        if g_["strong_misses"] or g_["clear_agreement"] < 0.95:
-            S["kills"].append(dict(line=2, why=f"S4 below the bar: {g_} (prefill control: {o['prefill']}; run the "
-                                               f"margin protocol before any kernel change)"))
+        below = [(g, x["decode"]) for g, x in enumerate(o.get("per_group") or [dict(decode=o["decode"])])
+                 if x["decode"]["strong_misses"] or x["decode"]["clear_agreement"] < 0.95]
+        if below:
+            S["kills"].append(dict(line=2, why=f"S4 below the bar in groups {[g for g, _ in below]}: {below[:2]} "
+                                               f"(prefill control: {o['prefill']}; run the margin protocol before any "
+                                               f"kernel change)"))
+        if o.get("groups_differ_strong"):
+            S["flags"].append(f"{o['groups_differ_strong']} of {o.get('groups_differ_positions')} cross-group top-1 "
+                              f"differences have a decode margin >= {STRONG_M} in some group (not near-ties)")
     elif suites:
         S["kills"].append(dict(line=2, why=f"S4 did not complete: {suites.get('oracle_error')}"))
     dd = suites.get("dd")
@@ -840,7 +925,7 @@ def summarize(out: Path, rc: int, a) -> dict:
         S["kills"].append(dict(line=3, why="D1 != D2", detail=dd["diffs"]))
     elif dd is None and suites:
         S["flags"].append(f"D1/D2 did not complete: {suites.get('dd_error')}")
-    al = suites.get("al")
+    al = suites.get("al")  # plan 51's natural control (al_oracle: job 1's prompts, report only)
     if al:
         if al["greedy"]["al"] < AL_GREEDY_KILL:
             S["kills"].append(dict(line=6, why=f"greedy AL {al['greedy']['al']:.3f} < {AL_GREEDY_KILL}"))
@@ -928,9 +1013,10 @@ def main() -> int:
     ap.add_argument("--warm-steps", type=int, default=5)
     ap.add_argument("--mixed-steps", type=int, default=20)
     ap.add_argument("--op-steps", type=int, default=8)
-    ap.add_argument("--al-tokens", type=int, default=256)
+    ap.add_argument("--al-tokens", type=int, default=512, help="AL tokens per request on plan 51's prompts")
     ap.add_argument("--dd-tokens", type=int, default=128)
-    ap.add_argument("--passkey-tokens", type=int, default=24)
+    ap.add_argument("--passkey-tokens", type=int, default=64)
+    ap.add_argument("--buckets", default=",".join(map(str, BUCKETS)), help="context buckets warmed and timed")
     ap.add_argument("--stall-s", type=float, default=1200.0, help="watchdog: no progress for this long kills the group")
     ap.add_argument("--cold-max-s", type=float, default=7200.0, help="warm-up longer than this is a kill line")
     ap.add_argument("--op-after-s", type=float, default=6000.0, help="skip the op pass when the job is past this")
@@ -939,6 +1025,8 @@ def main() -> int:
     ap.add_argument("--no-op", action="store_true")
     ap.add_argument("--time-after-dd-fail", action="store_true", help="time even when D1 != D2 (kill line 3)")
     a = ap.parse_args()
+    a.buckets = tuple(int(x) for x in a.buckets.split(","))
+    assert set(a.buckets) <= set(DEPTHS) and 16384 in a.buckets, a.buckets  # the MTP self-test runs at 16k
     a.t_start = time.time()
     out = out_dir()
     a.out = str(out)
@@ -962,6 +1050,10 @@ def main() -> int:
                                                                           "decode_vs_prefill_top1",
                                                                           "groups_identical")},
                  al={k: v.get("al") for k, v in (S["suites"].get("al") or {}).items()},
+                 al_oracle={k: v.get("al") for k, v in (S["suites"].get("al_oracle") or {}).items()},
+                 mtp_self_test=(S["suites"].get("mtp_self_test") or {}).get("passed"),
+                 groups_differ=(S["suites"].get("oracle") or {}).get("groups_differ_positions"),
+                 groups_differ_strong=(S["suites"].get("oracle") or {}).get("groups_differ_strong"),
                  dd_equal=(S["suites"].get("dd") or {}).get("equal"),
                  passkey={g: v.get("found") for g, v in (S["suites"].get("passkey") or {}).items()},
                  timing={k: {kk: v.get(kk) for kk in ("wall_ms_rank0", "price_ms", "ratio_vs_price", "busy_ms_med",
