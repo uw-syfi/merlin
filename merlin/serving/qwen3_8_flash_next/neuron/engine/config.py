@@ -92,6 +92,12 @@ class EngineConfig:
     # "off": one chunk per group (every other profile).
     prefill_varlen: str = "off"
     prefill_window: int = 512
+    # P/D prefill MTP (profile PD_PREFILL_4C_MTP; window mode, mtp_k 0, load_mtp): after every window step the MTP
+    # layer runs over the step's rows as its own window step ("mtp_prefill": row t = target hidden t + token t + 1,
+    # the delta's last row taking the step's sampled y1 on device), writing its sharded KV (qsa_cache.Lmtp, a ring of
+    # 4) and drafting d1 for requests whose delta ended. The P/D record then carries the "mtp" layer and drafts [d1]
+    # (pd_export.export_record); d2 is the decode engine's (its first verify runs k = 1, or it drafts d2 itself).
+    pd_mtp: bool = False
     exec_barrier: bool = False      # NRT per-execution barrier (NEURON_RT_DISABLE_EXECUTION_BARRIER=1 when False)
     granularity: str = "layer"      # "op" | "mixer" | "layer" | "block" (see program.py)
     # Granularity of the decode-like forwards ("decode", "mtp_decode"); None = `granularity` (every forward alike).
@@ -144,6 +150,9 @@ class EngineConfig:
         assert self.prefill_varlen in PREFILL_VARLEN, self.prefill_varlen
         if self.prefill_varlen == "window":
             self._check_window()
+        if self.pd_mtp and not (self.prefill_varlen == "window" and self.load_mtp and not self.mtp_k):
+            raise ValueError("pd_mtp needs prefill_varlen 'window', load_mtp and mtp_k 0 (it runs the MTP layer as a "
+                             "prefill step for the P/D hand-off; no verify step on the prefill engine)")
         self.layers = tuple(self.layers)
         self.prefill_buckets = tuple(sorted(self.prefill_buckets))
         self.decode_buckets = tuple(sorted(self.decode_buckets))
@@ -163,7 +172,7 @@ class EngineConfig:
     def _check_window(self):
         """prefill_varlen "window": split DP with sequence-parallel collectives, every rank's sequence-parallel slice
         one window (T == tp * prefill_window: the MoE's world gather is then window-major, so `moe_live` masks pad
-        windows), the sharded QSA cache, no MTP."""
+        windows), the sharded QSA cache, no MTP verify (mtp_k 0; pd_mtp runs the MTP layer as a window step)."""
         Tw = self.prefill_window
         if not (self.dp_mode == "split" and self.world > self.tp
                 and self.tp_collective == "reduce_scatter_all_gather"):
@@ -201,6 +210,13 @@ class EngineConfig:
             raise ValueError(f"qsa_select={imp.get('qsa_select')!r} with kv_shards > 1: the unsharded kernels need a "
                              "whole KV head's cache per rank, but each rank holds 1/4 of it; use 'nki', 'nki_pf' or "
                              "'torch'")
+        if imp.get("qsa_select") in ("nki", "nki_pf"):
+            for c in self.context_buckets:  # sparse buckets (> 512 groups): the fused front's kernels
+                nl = c // (4 * self.kv_shards)
+                if c // 4 > 512 and (nl % 16 or (nl // 16) & (nl // 16 - 1)):
+                    raise ValueError(f"context bucket {c}: the sharded prefill front's kernels (K_A / K_A', group "
+                                     f"bias) take NL / 16 a power of two local groups, got NL {nl} at kv_shards "
+                                     f"{self.kv_shards}: use a power-of-two bucket")
         if imp.get("qsa_prefill_attn") not in ("auto", "torch", "union_pd"):
             raise ValueError(f"qsa_prefill_attn={imp.get('qsa_prefill_attn')!r} with kv_shards > 1: the unsharded "
                              "prefill backs need a whole KV head's cache per rank, but each rank holds 1/4 of it; "
@@ -247,6 +263,11 @@ class EngineConfig:
     @property
     def mtp(self) -> bool:
         return self.mtp_k > 0
+
+    @property
+    def mtp_pool(self) -> bool:
+        """The MTP layer runs (and has its QSA pool): speculative decoding, or the P/D prefill's MTP step."""
+        return self.mtp_k > 0 or self.pd_mtp
 
     def layout(self) -> dict:
         return dict(world=self.world, tp=self.tp, dp=self.dp, dp_mode=self.dp_mode, ep=self.ep,

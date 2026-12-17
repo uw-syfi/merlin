@@ -736,11 +736,15 @@ def moe_block(x, w: dict, router: str = "torch_topk_first", routed: str = "auto"
               live=None):
     """Router + routed + shared + combine for one rank (partial output; see `shard_moe_weights` collective).
 
-    live (round 10, the engine's prefill-like MoE stages): None (every other caller) or an fp32 [T] row mask, 1.0
-    for a row of an attention-DP group with a chunk this step and 0.0 for a row of an idle group. The router's top-k
-    weights are multiplied by it before the routed path: a live row's weights are bitwise unchanged (x * 1.0), an
-    idle row's are 0, so its dense local affinities are 0 and the block mapping (built from affinity != 0) gives it no
-    expert block. Router, ids, routed impls and the shared expert (still run on every row) are unchanged (moe.md)."""
+    live (the engine's MoE stages, every phase): None (every other caller) or an fp32 [T] row mask, 1.0 for a real
+    row and 0.0 for a padded one (an idle attention-DP group's rows, a prefill chunk's pad tail, a decode batch's
+    padding requests: `program.moe_live_rows`). The router's top-k weights are multiplied by it before the routed
+    path: a live row's weights are bitwise unchanged (x * 1.0), a padded row's are 0, so its dense local affinities
+    are 0 and neither the block mapping nor the active list (built from affinity != 0) gives it an expert. A real
+    row's routed sum then depends on the real rows only: the kernels' fp32 accumulation order follows the expert
+    schedule of all rows (blocks alternate between programs in expert order; active-list positions), so a padded
+    row that adds an expert block or an active expert regroups a real row's sum (plan 49, j190). Router, ids, routed
+    impls and the shared expert (still run on every row) are unchanged (moe.md)."""
     tw, tid, _ = IMPLS["moe_router"][router](x, w["gate"])
     if live is not None:
         tw = tw * live[:, None]

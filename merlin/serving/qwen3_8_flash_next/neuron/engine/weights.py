@@ -208,7 +208,8 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
         d["qsa"] = _dev(qsa_ops.shard_qsa_weights(lw["qsa"], t, tp), device)
     else:
         g = gdn_ops.shard_gdn_weights(lw["gdn"], t, tp)
-        d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=("torch", "nki", ecfg.impls.get("gdn_decode", "torch")))
+        gi = ("torch", "nki", ecfg.impls.get("gdn_decode", "torch"), ecfg.impls.get("gdn_prefill", "nki"))
+        d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=gi)
     d["moe"] = moe_ops.to_device(shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
                                                   shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
                                                       moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]],

@@ -36,8 +36,11 @@ replicated, shared `sh_gate`/`sh_up` [H, I_s], `sh_down` [I_s, H], `sh_gate_w` [
 - Engine placement (round 9, below): in the engine, physical slot p of main layer i holds global expert
   `weights.moe_placement(i)[p]` and the router `gate` rows are in the same physical order, so the expert ranges and
   `expert_start` above are physical ids and every op here runs unchanged; the MTP layer stays contiguous.
-- Engine prefill row mask (round 10, below): the prefill-like MoE stages pass `live` = the step input `moe_live`
-  (1.0 for the world-gathered rows of DP groups with a chunk, 0.0 for idle groups' rows); decode passes nothing.
+- Engine row mask (round 10, below; every phase and every padded row since plan 49): the MoE stages pass `live` =
+  the step input `moe_live` (1.0 for real rows, 0.0 for padded rows: idle groups' rows, a chunk's pad tail, decode
+  padding requests). A padded row that adds an expert block (`gathered_blocks`) or an active expert
+  (`active_list`) shifts which program, and in what order, accumulates a real row's experts, so without the mask a
+  real row's fp32 sum, and the greedy ids, depended on the padded rows' garbage (engine/README.md "MoE row mask").
 
 ## Implementations and constraints
 
