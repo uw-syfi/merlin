@@ -55,6 +55,16 @@ AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused
 PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", hc_mix="nki_fused")
 PREFILL_VARLEN = ("off", "window")
 
+# The 8-chip disaggregated decode engine (PD_DECODE_8C, plan 56: attention TP4 x DP8, MoE EP32 over the 32 cores,
+# kv_shards 2, MTP k = 2 on the sharded QSA path): the 2-chip decode kernel set (fused HC, fused GDN decode, the sharded
+# QSA decode kernels) and plan 50's fused decode MoE layer (moe_routed "fused_decode": router + top-10 + FP8 x8pc
+# experts in one NKI kernel between the all-gather and the reduce-scatter; engine/decode_pd.py) in every decode-like
+# forward (verify, MTP passes); the bench's context-building prefill and MTP prefill run the same x8pc operands as XLA
+# ops (decode_pd.dense_routed; j210: 16 kernel launches in a prefill region failed NCC_INLA001). The experts are held
+# once, re-encoded x8pc.
+PD_DECODE_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fused_decode", gdn_decode="nki_fused2", hc_mix="nki_fused",
+                       qsa_decode_select="radix", qsa_decode_scores="nki", qsa_decode_attn="nki")
+
 GRANULARITIES = ("op", "mixer", "layer", "block")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
 # [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 regions per step; the 11 middle
@@ -136,6 +146,10 @@ class EngineConfig:
     # launching region k the step waits on region k - lag, so the core's queue never empties at a wait. 0 = wait on
     # the region just launched. At most lag + 1 executions are queued per core (NRT holds at most 63 unsynced).
     prefill_wait_lag: int = 0
+    # Sharded QSA cache only: local block 1 of every rank is the SINK, never allocated, the target of every discarded
+    # write (non-owner k / v / ring / compressed-key writes, padded rows' block tables); NULL (block 0) is then never
+    # written and stays zero (plan 56 / plan 49's hygiene item). False: discarded writes go to NULL (the seed's form).
+    kv_sink: bool = False
 
     def __post_init__(self):
         assert self.granularity in GRANULARITIES, self.granularity
@@ -166,8 +180,12 @@ class EngineConfig:
                 if self.impls.get(k, DEFAULT_IMPLS[k]) != DEFAULT_IMPLS[k]:
                     raise ValueError(f"{k}={self.impls[k]!r} needs kv_shards > 1: it picks the sharded decode front's "
                                      "kernels; the unsharded decode reads qsa_select / qsa_scores")
-        # the verify step reuses one uniform per request for its k + 1 rows: sampled MTP would bias acceptance
-        assert not (self.sample_k and self.mtp_k), "sample_k > 0 needs mtp_k == 0"
+        # sampled MTP verify needs one uniform per verify row (Engine._decode_inputs takes per-row sampling tuples):
+        # with one uniform repeated over the k + 1 rows the rows' samples are correlated and acceptance is biased.
+        # Allowed only where the caller supplies per-row uniforms (the sharded decode engine, PD_DECODE_8C).
+        assert not (self.sample_k and self.mtp_k) or self.kv_shards == 2, \
+            "sample_k > 0 with mtp_k > 0 needs per-row uniforms (kv_shards 2: PD_DECODE_8C only)"
+        assert not self.kv_sink or self.kv_shards > 1, "kv_sink needs the sharded QSA cache (kv_shards > 1)"
 
     def _check_window(self):
         """prefill_varlen "window": split DP with sequence-parallel collectives, every rank's sequence-parallel slice
@@ -190,12 +208,15 @@ class EngineConfig:
     def _check_sharded(self):
         """kv_shards > 1 (ops/qsa_sharded.py): rank r holds KV head r // kv_shards as shard r % kv_shards, so the two
         KV heads need tp == 2 kv_shards: kv_shards 4 at tp 8 (profile X, AGENTX_2CHIP) or 2 at tp 4 (PD_PREFILL_4C,
-        prefill only); MTP is not supported (qsa.md "Sharded QSA cache")."""
+        PD_DECODE_8C); MTP only at kv_shards 2 (PD_DECODE_8C: the MTP layer's QSA pool is the 13th sharded
+        pool, its decode rows go through the same sharded front / back), never at kv_shards 4 (qsa.md "Sharded QSA
+        cache")."""
         if self.kv_shards not in (2, 4) or self.tp != 2 * self.kv_shards:
             raise ValueError(f"kv_shards={self.kv_shards} at tp={self.tp}: the sharded QSA cache splits each of the "
                              "2 KV heads over kv_shards ranks, so it needs kv_shards=4 at tp=8 or kv_shards=2 at tp=4")
-        if self.mtp_k:
-            raise ValueError("kv_shards > 1 needs mtp_k == 0 (no sharded MTP QSA pool, see qsa.md)")
+        if self.mtp_k and self.kv_shards != 2:
+            raise ValueError("mtp_k > 0 with the sharded QSA cache needs kv_shards 2 (PD_DECODE_8C); kv_shards 4 has no "
+                             "sharded MTP QSA pool (qsa.md)")
         for c in self.context_buckets:
             if c % (32 * self.kv_shards):
                 raise ValueError(f"context bucket {c}: kv_shards={self.kv_shards} needs a multiple of "
@@ -232,9 +253,14 @@ class EngineConfig:
             raise ValueError(f"qsa_decode_select={sel!r}: the sharded decode front takes 'nki', 'torch' or 'radix'")
         if sc not in ("torch", "torch_bf16", "nki"):
             raise ValueError(f"qsa_decode_scores={sc!r}: the sharded decode front takes 'torch', 'torch_bf16' or 'nki'")
-        if sel == "radix" and any(b != 1 and (b & (b - 1) or b > 64) for b in self.decode_buckets):
+        L = self.mtp_k + 1  # rows per request of a verify step (the decode front's rows: B * L)
+        if sel == "radix" and self.mtp_k == 0 and any(b != 1 and (b & (b - 1) or b > 64) for b in self.decode_buckets):
             raise ValueError(f"qsa_decode_select='radix' with decode buckets {self.decode_buckets}: the radix select "
                              "kernel takes <= 64 rows and the NKI counting kernel 2^k rows per launch (1 or 2 .. 64)")
+        if sel == "radix" and self.mtp_k and any(b * L > 64 for b in self.decode_buckets):
+            raise ValueError(f"qsa_decode_select='radix' with MTP k={self.mtp_k}, decode buckets {self.decode_buckets}: "
+                             "a verify step's B x (k + 1) rows must be <= 64 (radix select, scores and attention "
+                             "kernels); the counting kernel's launches pad their rows to a power of two")
         if sc == "nki" and sel != "radix":
             raise ValueError(f"qsa_decode_scores='nki' needs qsa_decode_select='radix' (got {sel!r}): the masked "
                              "values feed the int32 radix top-k, which every decode bucket takes")

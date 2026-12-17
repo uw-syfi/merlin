@@ -1093,11 +1093,13 @@ def routed_fp8(x, topk_w, topk_ids, w_gu, w_down=None, expert_start=0):
     dict as w_gu, attribute `fp8_native`): decode (T <= FP8_ACTIVE_MAX_T) `routed_active_fp8`, prefill with
     T % 128 == 0 (every prefill bucket of the served profiles) `routed_gathered_fp8` (plan 15: no dequantized copy,
     3.0-3.4x faster than the grouped dequant at T = 512-1024, 64 MiB shared scratchpad, bench_moe_fp8 j111), any
-    other T, or a host without the NKI kernel, `routed_fp8_grouped` (FP8_PREFILL_GROUPS groups; also the control
-    impl "fp8_grouped"). (Two 64-row active-kernel calls for the 128-row bucket passed the routed-only self-test but
-    fail in neuronx-cc 2.28 inside moe_block: NCC_ILSA902 LegalizeSundaAccess, j81.) Called with BF16 tensors (the BF16 checkpoint, or a caller that dequantized already, e.g. the all-to-all
-    MoE stage) it is `routed_auto` with the E_L = 64 decode choice: 2 <= T <= 32 runs `routed_active` (routed_auto
-    picks nki_tkg up to T = E_L / 6, which is ~3x slower than `active` at E_L = 64: plan 3 probe, j41)."""
+    other T > FP8_ACTIVE_MAX_T the same kernel on T padded to a multiple of 128 (`routed_fp8_gathered`), a host
+    without the NKI kernel `routed_fp8_grouped` (FP8_PREFILL_GROUPS groups; also the control impl "fp8_grouped").
+    (Two 64-row active-kernel calls for the 128-row bucket passed the routed-only self-test but fail in neuronx-cc
+    2.28 inside moe_block: NCC_ILSA902 LegalizeSundaAccess, j81.) Called with BF16 tensors (the BF16 checkpoint, or
+    a caller that dequantized already, e.g. the all-to-all MoE stage) it is `routed_auto` with the E_L = 64 decode
+    choice: 2 <= T <= 32 runs `routed_active` (routed_auto picks nki_tkg up to T = E_L / 6, which is ~3x slower than
+    `active` at E_L = 64: plan 3 probe, j41)."""
     T = x.shape[0]
     if isinstance(w_gu, dict):
         return routed_fp8_gathered(x, topk_w, topk_ids, w_gu, None, expert_start)
@@ -1110,16 +1112,31 @@ routed_fp8.fp8_native = True
 IMPLS["routed_experts"]["fp8"] = routed_fp8
 
 
+def pad_rows(x, topk_w, topk_ids, multiple: int = 128):
+    """x and its routing padded with zero rows to a multiple of `multiple`: the pad rows have affinity 0 and expert
+    id -1 (no local expert for any expert_start >= 0), so no kernel visits them and they add nothing."""
+    n = -x.shape[0] % multiple
+    if n == 0:
+        return x, topk_w, topk_ids
+    k = topk_ids.shape[1]
+    return (torch.cat([x, x.new_zeros(n, x.shape[1])]), torch.cat([topk_w, topk_w.new_zeros(n, k)]),
+            torch.cat([topk_ids, topk_ids.new_full((n, k), -1)]))
+
+
 def routed_fp8_gathered(x, topk_w, topk_ids, w, w_down=None, expert_start=0):
     """FP8-native impl "fp8_gathered" (= "fp8" on FP8 weights): decode (T <= FP8_ACTIVE_MAX_T) `routed_active_fp8`,
-    prefill with T % 128 == 0 `routed_gathered_fp8`, any other T (or no NKI kernel on this host)
-    `routed_fp8_grouped`."""
+    any larger T `routed_gathered_fp8`, T padded to a multiple of 128 with routing-free rows (`pad_rows`) and the
+    result cut back to T; `routed_fp8_grouped` only on a host without the NKI kernel. (The grouped dequant for a T
+    that is not a multiple of 128, e.g. the 192 rows of 64 decode slots with MTP k = 2, cost ~7 ms per MoE block vs
+    0.3-0.7 ms for the kernel at T = 256: plan 44 j171.)"""
     T = x.shape[0]
     if T <= FP8_ACTIVE_MAX_T:
         return routed_active_fp8(x, topk_w, topk_ids, w, expert_start)
-    if T % 128 == 0 and _GATHERED_FP8 is not None:
+    if _GATHERED_FP8 is None:
+        return routed_fp8_grouped(x, topk_w, topk_ids, w, expert_start)
+    if T % 128 == 0:
         return routed_gathered_fp8(x, topk_w, topk_ids, w, expert_start)
-    return routed_fp8_grouped(x, topk_w, topk_ids, w, expert_start)
+    return routed_gathered_fp8(*pad_rows(x, topk_w, topk_ids), w, expert_start)[:T]
 
 
 def routed_fp8_grouped_impl(x, topk_w, topk_ids, w, w_down=None, expert_start=0):

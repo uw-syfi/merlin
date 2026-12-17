@@ -32,6 +32,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
+from . import decode_pd
 from . import pd_export
 from . import program as prog
 from .config import EngineConfig, pick_bucket
@@ -98,7 +99,7 @@ class Engine:
         tpg, wg = make_groups(world, ecfg.tp, rank)
         self.kv_shards = ecfg.kv_shards
         if ecfg.kv_shards > 1:  # process-global shard count of the sharded QSA ops (4 at tp 8, 2 at tp 4)
-            qsa_sh.configure(ecfg.kv_shards)
+            qsa_sh.configure(ecfg.kv_shards, sink=ecfg.kv_sink)
         self.window = ecfg.prefill_window if ecfg.prefill_varlen == "window" else 0
         self.kv_shard = (rank % ecfg.tp) % self.kv_shards
         kvg = make_kv_groups(world, self.kv_shards, rank) if self.kv_shards > 1 else None
@@ -121,7 +122,17 @@ class Engine:
             self.ple_host = HostNgramTable(ecfg.model_dir, self.cfg, ple_layers[0])
             if self.tp_rank == 0:  # one reader per TP group: the page cache is shared
                 self.ple_host.prefetch()
-        if W["format"] == "fp8":  # in-graph FP8 dequantization: device self-test before serving
+        self.fused_moe_self_test = None
+        if decode_pd.uses_fused(ecfg):  # PD_DECODE_8C: plan 50's fused decode MoE kernel, device self-test
+            # at every world-gathered row count it runs: the verify / MTP pass-1 step (max bucket x (k + 1) rows per
+            # group), MTP pass 2 (max bucket rows per group) and a full 256-row slice (the bench's prefill chunks)
+            G = self.n_groups
+            fr = sorted({max(ecfg.decode_buckets) * (ecfg.mtp_k + 1) * G, max(ecfg.decode_buckets) * G,
+                         decode_pd.FUSED_T})
+            self.fused_moe_self_test = decode_pd.fused_self_test(
+                W["layers"][next(iter(W["layers"]))]["moe"], self.dev, rows=tuple(fr), groups=G,
+                log=lambda m: log(f"[rank {rank}] {m}"))
+        elif W["format"] == "fp8":  # in-graph FP8 dequantization: device self-test before serving
             moe_ops.fp8_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, log=log)
             routed = ecfg.impls.get("moe_routed")
             if getattr(moe_ops.IMPLS["routed_experts"].get(routed), "fp8_native", False):  # new kernel: self-test
@@ -157,7 +168,8 @@ class Engine:
             # on one QSA layer's own (still empty) pools: the engine's pool shape and no test pools left allocated
             # (compiled regions keep their inputs alive); rows >= 9 for the self-test's special rows
             pools = next(p for k, p in self.state.pools.items() if k.startswith("qsa_cache."))
-            rows = min(qsa_sh.DECODE_KERNEL_ROWS, max(16, max(ecfg.decode_buckets)))
+            # MTP verify: the front's rows are max bucket x (k + 1) (PD_DECODE_8C: 8 x 3 = 24)
+            rows = min(qsa_sh.DECODE_KERNEL_ROWS, max(16, max(ecfg.decode_buckets) * (ecfg.mtp_k + 1)))
             self.qsa_decode_self_test = qsa_sh.decode_self_test(
                 self.dev, ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO), rows=rows, compile_fn=rt.compile, log=log,
                 cache=pools)
@@ -552,8 +564,9 @@ class Engine:
     def kv_layout(self) -> dict:
         S = self.kv_shards
         nb = self.ecfg.num_blocks
-        return dict(kv_shards=S, block_size=qsa_ops.BLOCK_SIZE, num_blocks=nb, kv_blocks_per_group=(nb - 1) * S,
-                    kv_tokens_per_group=(nb - 1) * S * qsa_ops.BLOCK_SIZE, kv_pool_bytes=self.kv_pool_bytes,
+        nf = nb - self.state.allocs[self.own].first_block  # allocatable local blocks (NULL, and SINK with kv_sink)
+        return dict(kv_shards=S, block_size=qsa_ops.BLOCK_SIZE, num_blocks=nb, kv_blocks_per_group=nf * S,
+                    kv_tokens_per_group=nf * S * qsa_ops.BLOCK_SIZE, kv_pool_bytes=self.kv_pool_bytes,
                     num_slots=self.ecfg.num_slots, sample_k=self.ecfg.sample_k,
                     snapshot_bank=self.state.allocs[self.own].bank, snapshot_bank_bytes=self.bank_bytes,
                     state_slot_bytes=self.state.slot_bytes())
@@ -575,8 +588,9 @@ class Engine:
             cache, key = r.__dict__.setdefault("_bt_cache", {}), (r.blocks, len(r.blocks))
         e = cache.get(C)
         if e is None or (key is not None and (e[0][0] is not key[0] or e[0][1] != key[1])):
-            if r is None:
-                bt = [qsa_ops.NULL_BLOCK] * (C // (qsa_ops.BLOCK_SIZE * self.kv_shards))
+            if r is None:  # padded rows / idle groups: every write of theirs goes to the SINK (NULL without one)
+                pad = qsa_sh.SINK_BLOCK if getattr(self.ecfg, "kv_sink", False) else qsa_ops.NULL_BLOCK
+                bt = [pad] * (C // (qsa_ops.BLOCK_SIZE * self.kv_shards))
             else:
                 bt = self.state.allocs[r.group].block_table(r, C, self.kv_shard)
             e = cache[C] = (key, bt, torch.tensor(bt, dtype=I32))
@@ -809,10 +823,22 @@ class Engine:
             "block_tables": self._h2d(torch.stack(bts)),
         }
         inp.update(self._ple_inputs([[t] for t in ids], ctxs))
-        if self.ecfg.sample_k:  # one row per request (config: sample_k needs mtp_k == 0, so L == 1)
-            sm = [list(x) if x is not None else [0.0] * 4 for x in (samp or [])]
-            sm = [x for x in sm for _ in range(L)][: B * L]
-            sm += [[0.0] * 4] * (B * L - len(sm))
+        if self.ecfg.sample_k:
+            # per request: None (greedy), one (temperature, top_k, top_p, u) tuple (its L rows share it: L == 1, or a
+            # greedy row) or L tuples, one uniform per verify row (MTP sampled verify: the one-hot acceptance rule
+            # d_j == y_j is exact only when each row's y_j is sampled with its own uniform)
+            sm = []
+            for x in (samp or []):
+                if x is None:
+                    sm += [[0.0] * 4] * L
+                elif isinstance(x[0], (list, tuple)):
+                    assert len(x) == L, (len(x), L)
+                    sm += [list(t) for t in x]
+                else:
+                    if L > 1 and x[0] > 0:
+                        raise ValueError("sampled MTP verify needs one uniform per row: pass L sampling tuples")
+                    sm += [list(x)] * L
+            sm = sm[: B * L] + [[0.0] * 4] * (B * L - len(sm))
             inp["samp"] = self._h2d(torch.tensor(sm, dtype=torch.float32))
         return inp
 
@@ -931,9 +957,13 @@ class Engine:
             hr = list(range(len(groups_reqs[self.own])))
 
     def decode_step(self, batches, B: int | None = None, C: int | None = None, trace: bool = False,
-                    sampling=None):
+                    sampling=None, accept=None):
         """batches: per DP group a list of requests (each with next_tok, and drafts when mtp_k > 0). sampling: per
-        group a list aligned with batches[g] of (temperature, top_k, top_p, u) | None (greedy).
+        group a list aligned with batches[g] of (temperature, top_k, top_p, u) | None (greedy). accept: None (exact
+        acceptance: d_j accepted iff it equals the verify row's y_{j-1}), or per group a list aligned with batches[g]
+        of forced accepted-draft counts a (FLASHNEXT_MTP_ACCEPT=synthetic: the measure's frozen acceptance), clamped
+        to [0, len(r.drafts)]: the request commits [d1 .. da, y_a] whatever the drafts' values, with its KV, state slot
+        (slots[a]) and MTP pass-1 row (a) those of that commit.
         Returns per group, per request the emitted tokens (1 .. k+1)."""
         assert len(batches) == self.n_groups
         self._hold = []
@@ -947,8 +977,13 @@ class Engine:
                 a = self.state.allocs[r.group]
                 a.ensure_blocks(r, r.seq_len + L)
                 a.assert_writable(r, r.seq_len, r.seq_len + L)
-                assert len(r.drafts) == k, (r.rid, r.drafts, k)
-        rows = [(r, [r.next_tok] + list(r.drafts)) for r in batches[self.own]]
+                assert len(r.drafts) <= k, (r.rid, r.drafts, k)
+        # a request with fewer than k drafts (an imported request's first verify: the prefill engine sends y1 and d1
+        # only, pd_record) fills its remaining verify rows with its last token repeated: they run as forced rejections
+        # (their KV / state writes are rewritten by the next step, as a rejected draft's are) and acceptance stops at
+        # its real drafts; MTP pass 1 then gives it k drafts again
+        rows = [(r, ([r.next_tok] + list(r.drafts) + [(r.drafts or [r.next_tok])[-1]] * (k - len(r.drafts)))[:L])
+                for r in batches[self.own]]
         samp = sampling[self.own] if sampling is not None else None
         live = [len(b) * L for b in batches]  # real rows per group (the padding requests' rows get no experts)
         env = self.run_regions(("decode", L), self._decode_inputs(rows, B, L, C, samp=samp) |
@@ -959,14 +994,17 @@ class Engine:
             og, ag = [], []
             for b, r in enumerate(reqs):
                 y = ids[g][b * L : (b + 1) * L]
-                j = 0
-                while j < k and r.drafts[j] == y[j]:
-                    j += 1
+                if accept is not None:
+                    j = max(0, min(int(accept[g][b]), len(r.drafts)))
+                else:
+                    j = 0
+                    while j < len(r.drafts) and r.drafts[j] == y[j]:
+                        j += 1
                 ag.append(j)
-                og.append(y[: j + 1])
-                r.n_drafted = getattr(r, "n_drafted", 0) + k
+                og.append(list(r.drafts[:j]) + [y[j]])  # == y[: j + 1] under exact acceptance
+                r.n_drafted = getattr(r, "n_drafted", 0) + len(r.drafts)
                 r.n_accepted = getattr(r, "n_accepted", 0) + j
-                self.stats["drafted"] += k
+                self.stats["drafted"] += len(r.drafts)
                 self.stats["accepted"] += j
                 self.stats["verify_rows"] += 1
             out.append(og)
@@ -976,11 +1014,11 @@ class Engine:
             rws = torch.arange(len(rows) * L, dtype=I64).to(self.dev)
             trace_out = self._trace(env, rws, len(rows) * L, "decode")
         # state update: processed = [next_tok, d1..dj]; pending = y_j; current slot = slots[j]
-        old = {}
+        old = {}  # by request object: default rids repeat across DP groups (one counter per group's Alloc)
         for g, reqs in enumerate(batches):
             for b, r in enumerate(reqs):
                 j = acc[g][b]
-                old[r.rid] = r.seq_len
+                old[id(r)] = r.seq_len
                 self.state.allocs[r.group].advance(r, [r.next_tok] + list(r.drafts[:j]))
                 if L > 1:
                     r.slot = r.slots[j]
@@ -992,7 +1030,7 @@ class Engine:
             for b, r in enumerate(mine):
                 y = ids[self.own][b * L : (b + 1) * L]
                 for jj in range(L):
-                    mrows.append((r, old[r.rid] + jj, y[jj], b * L + jj))
+                    mrows.append((r, old[id(r)] + jj, y[jj], b * L + jj))
             menv = self.run_regions(("mtp_decode", 1), self._mtp_decode_inputs(mrows, B * L, C, env[self.hidden]) |
                                     {"moe_live": self._moe_live(live, B * L, "mtp_decode")})
             mids = self._group_ids(self._finish(menv, "mtp.next_ids", B=B, rows=B * L, C=C))

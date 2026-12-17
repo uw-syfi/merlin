@@ -206,3 +206,33 @@ def test_service_profile_invariants(name):
     assert p.attn_dp * p.attn_tp == profile_world(p), name
     cfg = p.config_json()
     assert cfg["profile"] == name
+
+
+def test_pd_decode_8c_engine_config():
+    """PD_DECODE_8C (plan 56): 32 ranks, TP4 x DP8, EP32, kv_shards 2 with MTP k = 2 and the SINK block, sampled verify
+    (per-row uniforms), plan 50's fused decode MoE, block decode regions; its EngineConfig builds and the KV pool is
+    the planned 9 GB."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import (
+        AGENTX_2CHIP_IMPLS, PD_DECODE_IMPLS, EngineConfig)
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+
+    P = PROFILES["PD_DECODE_8C"]
+    e = EngineConfig(**P.engine_kwargs())
+    d = e.to_dict()
+    assert (d["world"], d["tp"], d["ep"], d["kv_shards"], d["mtp_k"], d["load_mtp"]) == (32, 4, 32, 2, 2, True)
+    assert (d["dp_mode"], d["moe_dispatch"], d["tp_collective"], d["kv_sink"]) == ("split", "all_gather",
+                                                                                  "all_reduce", True)
+    assert (d["sample_k"], d["decode_buckets"], d["context_buckets"]) == (20, (8,), (16384, 65536, 131072, 262144))
+    assert d["impls"] == PD_DECODE_IMPLS == dict(AGENTX_2CHIP_IMPLS, moe_routed="fused_decode")
+    assert e.sharded_decode_kernels and e.mtp and e.dp == 8 and P.moe_tp == 1
+    assert (e.granularity_for("prefill"), e.granularity_for("decode"), e.granularity_for("mtp_decode")) == (
+        "layer", "block", "block")
+    assert not prog.seq_parallel(e, "decode") and not prog.seq_parallel(e, "prefill")
+    pool = qsa_sh.pool_bytes(d["num_blocks"], layers=13, ring=8)
+    assert 8.5e9 < pool < 9.0e9, pool
+    # B8 x 131k tokens per chip fit the pool (2 shards x 32 tokens per local block; NULL and SINK never allocated)
+    assert (d["num_blocks"] - 2) * 2 * 32 >= 8 * 131072
+    # the B4 bucket is not offered: 12 verify rows -> 6 per LNC program, not a multiple of the attention kernel's
+    # 4-row softmax groups
+    assert all(b * 3 % 8 == 0 for b in d["decode_buckets"])

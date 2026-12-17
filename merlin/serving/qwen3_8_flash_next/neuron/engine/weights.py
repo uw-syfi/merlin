@@ -36,6 +36,7 @@ from typing import NamedTuple
 
 import torch
 
+from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8 as fp8_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
@@ -210,10 +211,15 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
         g = gdn_ops.shard_gdn_weights(lw["gdn"], t, tp)
         gi = ("torch", "nki", ecfg.impls.get("gdn_decode", "torch"), ecfg.impls.get("gdn_prefill", "nki"))
         d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=gi)
-    d["moe"] = moe_ops.to_device(shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
-                                                  shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
-                                                      moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]],
-                                                      "own_rows", False)), device)
+    sm = shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
+                          shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
+                              moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]], "own_rows", False))
+    if decode_pd.uses_fused(ecfg):  # PD_DECODE_8C: the experts re-encoded x8pc once, block-scaled bytes dropped
+        if "w_gu_s" not in sm:
+            raise ValueError("moe_routed 'fused_decode' needs the FP8 checkpoint (block-scaled experts)")
+        d["moe"] = decode_pd.fused_device_weights(sm, device, keep_host=True)
+    else:
+        d["moe"] = moe_ops.to_device(sm, device)
     if host_ple and "ple" in lw:  # the n-gram rows arrive per step as the input ple_emb (engine/ple_host.py)
         d["ple"] = _dev(lw["ple"], device)
     elif "ple" in lw:
