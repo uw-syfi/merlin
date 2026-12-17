@@ -49,6 +49,12 @@ is a deterministic function of the records and the replicated state (no clock en
 - **retention**: a finished request's blocks [0, 32 floor(seq_len / 32)) (prompt and accepted outputs) go into its
   chip's `RetentionTrie` (KV only: no state; a match is any block boundary of a path) and the request is released.
   A cancelled request is released without retention.
+- **soft hint** (FLASHNEXT_PD_ANNOUNCE=soft; record op `hint`: the router's at arrival, the announce itself still at
+  "prefilled"): the deepest retention match of the prompt (at least `MATCH_MIN` tokens, on any chip; pd.chip's when
+  set) is marked as a queued session's: eviction for admission takes unhinted leaves first, then hinted ones, least
+  recently used first in each class. A hint never pins: hinted blocks stay reclaimable, so admission is never held by
+  it. Cleared at the request's import or cancel (the router sends a cancel for a hinted request that ends before its
+  announce; it gets no ack: the pool holds no request for it).
 """
 
 from __future__ import annotations
@@ -62,6 +68,7 @@ import time
 from collections import namedtuple
 
 from .prefix_cache import BLOCK
+from .protocol import announce_mode
 from .scheduler import StepInfo, clip
 
 MATCH_MIN = 2048  # tokens: a shallower retention match does not pull a request to a busier chip
@@ -124,13 +131,14 @@ class SynAccept:
 
 # ---------------------------------------------------------------------------------------------- retention trie
 class _Node:
-    __slots__ = ("key", "block", "parent", "children", "pins", "last", "depth")
+    __slots__ = ("key", "block", "parent", "children", "pins", "last", "depth", "hints")
 
     def __init__(self, key, block, parent, depth):
         self.key, self.block, self.parent, self.depth = key, block, parent, depth
         self.children: dict = {}
         self.pins = 0
         self.last = 0
+        self.hints = 0  # soft hints of queued sessions (FLASHNEXT_PD_ANNOUNCE=soft): evicted after unhinted nodes
 
 
 class RetentionTrie:
@@ -146,7 +154,8 @@ class RetentionTrie:
         self.n_nodes = 0
         self.version = 0
         self.pinned = [0] * alloc.shards  # nodes with pins > 0 per KV shard (their blocks are not reclaimable)
-        self.counters = dict(inserts=0, inserted_blocks=0, evictions=0, matches=0, matched_tokens=0)
+        self.counters = dict(inserts=0, inserted_blocks=0, evictions=0, matches=0, matched_tokens=0,
+                             hinted_evictions=0)
 
     def _walk(self, tokens, limit: int):
         node, path = self.root, []
@@ -181,6 +190,18 @@ class RetentionTrie:
             nd.pins -= 1
             if nd.pins == 0:
                 self.pinned[nd.block % S] -= 1
+
+    @staticmethod
+    def hint(path) -> None:
+        for nd in path:
+            nd.hints += 1
+
+    @staticmethod
+    def unhint(path) -> None:
+        """Every node of a hinted path, evicted or not (an evicted node is garbage: its count no longer matters)."""
+        for nd in path:
+            assert nd.hints > 0, "unhint of an unhinted retention node"
+            nd.hints -= 1
 
     def affordable(self, path, budget) -> list:
         """The longest prefix of `path` (a match) whose pinning keeps every shard's pinned nodes <= budget[shard]
@@ -220,10 +241,16 @@ class RetentionTrie:
         return len(new)
 
     def victim(self):
-        best = None
+        """The unpinned leaf to evict: unhinted before hinted, then least recently used, then the shallowest, then the
+        lowest block id (a replicated tie-break: `leaves` is a set of nodes, whose iteration order follows their
+        addresses, which can differ between ranks' processes; leaves of equal recency and depth could then be evicted
+        in a different order on different ranks)."""
+        best, bk = None, None
         for nd in self.leaves:
-            if nd.pins == 0 and (best is None or (nd.last, nd.depth) < (best.last, best.depth)):
-                best = nd
+            if nd.pins == 0:
+                k = (nd.hints > 0, nd.last, nd.depth, nd.block)
+                if bk is None or k < bk:
+                    best, bk = nd, k
         return best
 
     def evict(self, nd) -> None:
@@ -237,6 +264,7 @@ class RetentionTrie:
         self.n_nodes -= 1
         self.version += 1
         self.counters["evictions"] += 1
+        self.counters["hinted_evictions"] += nd.hints > 0
 
     def reclaimable(self) -> list[int]:
         """Blocks per shard that evicting every unpinned node would free (trie-only references, off pinned paths)."""
@@ -312,11 +340,15 @@ class PDDecodeScheduler:
         reserve = al0.blocks_needed(0, min(self.max_context + self.span, sum(cap) * BLOCK))
         self.pin_budget = [max(0, c - r) for c, r in zip(cap, reserve)]
         self.live: dict[int, DSeq] = {}
+        self.soft_hints: dict[int, tuple] = {}  # rid -> (chip, hinted path): FLASHNEXT_PD_ANNOUNCE=soft
         self.queue: list[list[DSeq]] = [[] for _ in range(self.G)]
         self.running: list[list[DSeq]] = [[] for _ in range(self.G)]
         self.announced = [0] * self.G
         self.step_no = 0
         self.last_rid = -1
+        # announced at arrival, rids come in increasing order; at "prefilled", in prefill-completion order (each rid
+        # still once: the router announces a request at most once)
+        self.rid_ordered = announce_mode() == "arrival"
         self.accept_mode = accept_mode or (mtp_accept_mode() if self.k else "real")
         self.syn = None
         if self.k and self.accept_mode == "synthetic":
@@ -327,7 +359,7 @@ class PDDecodeScheduler:
                        for _ in range(self.G)]
         self.counters = dict(announced=0, imported=0, finished=0, cancelled=0, retained=0, retained_blocks=0,
                              evictions_for_admission=0, cd_hits=0, cd_tokens=0, full_transfers=0, steps=0,
-                             pin_truncated=0, pin_truncated_tokens=0,
+                             pin_truncated=0, pin_truncated_tokens=0, hints=0, hinted=0, hinted_tokens=0,
                              decode_steps=0, import_steps=0, generation_tokens=0, first_tokens=0, admit_waits=0)
         self.wall = dict(decode=0.0, imports=0.0, sched=0.0)
         # diagnostics only (no decision reads them): import queue -> admission, decode-step wall, import-step wall,
@@ -361,15 +393,40 @@ class PDDecodeScheduler:
                 best = (key, g, path)
         return best[1], best[2]
 
+    def _hint(self, rec) -> None:
+        """A queued session's soft hint: its deepest retention match (>= MATCH_MIN tokens; pd.chip's chip when set)."""
+        rid = rec["rid"]
+        self.counters["hints"] += 1
+        if rid in self.soft_hints or rid in self.live:
+            return
+        pin = (rec.get("pd") or {}).get("chip")
+        best = None
+        for g in ([pin] if pin is not None and 0 <= pin < self.G else range(self.G)):
+            path = self.tries[g].match(rec["prompt"])
+            if path and path[-1].depth >= MATCH_MIN and (best is None or path[-1].depth > best[1][-1].depth):
+                best = (g, path)
+        if best is not None:
+            self.tries[best[0]].hint(best[1])
+            self.soft_hints[rid] = best
+            self.counters["hinted"] += 1
+            self.counters["hinted_tokens"] += best[1][-1].depth
+
+    def _unhint(self, rid) -> None:
+        h = self.soft_hints.pop(rid, None)
+        if h is not None:
+            self.tries[h[0]].unhint(h[1])
+
     def apply(self, records) -> tuple[list, list]:
         """Returns (announced [(rid, chip, c_d)], cancelled [rid])."""
         announced, cancelled = [], []
         for rec in records:
             op, rid = rec["op"], rec["rid"]
-            if op == "new":
-                if rid <= self.last_rid:
-                    raise ValueError(f"engine request id {rid} is not increasing (last {self.last_rid})")
-                self.last_rid = rid
+            if op == "hint":
+                self._hint(rec)
+            elif op == "new":
+                if rid in self.live or (self.rid_ordered and rid <= self.last_rid):
+                    raise ValueError(f"engine request id {rid} is not increasing (last {self.last_rid}) or is live")
+                self.last_rid = max(self.last_rid, rid)
                 s = DSeq(rec)
                 if len(s.prompt) + s.max_new + self.L > self.max_context:
                     raise ValueError(f"request {rid} exceeds the decode pool's {self.max_context}-token context")
@@ -385,6 +442,7 @@ class PDDecodeScheduler:
                 announced.append((rid, s.chip, s.c_d))
                 self.counters["announced"] += 1
             elif op == "import":
+                self._unhint(rid)
                 s = self.live.get(rid)
                 if s is None:  # cancelled after the router sent the import: the cancel ack frees the extent
                     continue
@@ -395,6 +453,7 @@ class PDDecodeScheduler:
                 self.announced[s.chip] -= 1
                 self.queue[s.chip].append(s)
             elif op == "cancel":
+                self._unhint(rid)
                 s = self.live.pop(rid, None)
                 if s is None:
                     continue
@@ -756,6 +815,7 @@ class PDDecodeScheduler:
                     waiting=sum(len(q) for q in self.queue), groups=groups,
                     spec=dict(accept_mode=self.accept_mode, draft_tokens=self.k, **self.spec),
                     retention=dict(cached_tokens=sum(t.cached_tokens for t in self.tries), pin_budget=self.pin_budget,
+                                   soft_hints=len(self.soft_hints),
                                    **{k: sum(t.counters[k] for t in self.tries) for k in self.tries[0].counters}),
                     requests=dict(announced=c["announced"], imported=c["imported"], finished=c["finished"],
                                   cancelled=c["cancelled"]),

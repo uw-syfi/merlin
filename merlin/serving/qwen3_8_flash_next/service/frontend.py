@@ -111,13 +111,14 @@ class Stream:
     __slots__ = ("kind", "request_id", "replica", "rid", "queue", "prompt_len", "max_new", "ignore_eos", "t_receive",
                  "t_admit", "group", "cached_tokens", "t_first", "t_finish", "t_first_sent", "t_last_sent", "n_tokens",
                  "reason", "engine_done", "closed", "disconnected", "cancel_sent", "t_cancel_sent", "cancel_acked",
-                 "t_cancel_ack", "logged", "affinity")
+                 "t_cancel_ack", "logged", "affinity", "place")
 
     def __init__(self, kind, request_id, replica: int, rid: int, prompt_len: int, max_new: int, ignore_eos: bool,
                  t_receive: float, affinity=None):
         self.kind, self.request_id, self.replica, self.rid = kind, request_id, replica, rid
         self.prompt_len, self.max_new, self.ignore_eos, self.t_receive = prompt_len, max_new, ignore_eos, t_receive
         self.affinity = affinity
+        self.place = None  # P/D: the request's placement record (pd_runtime._prefill_admit), logged as `place`
         self.queue: asyncio.Queue = asyncio.Queue()
         self.t_admit = self.group = self.cached_tokens = self.t_first = self.t_finish = None
         self.t_first_sent = self.t_last_sent = self.t_cancel_sent = self.t_cancel_ack = None
@@ -563,11 +564,13 @@ class Frontend:
                     else:
                         st.queue.put_nowait(("done", reason))
         elif kind == "admit":
-            for item in items:  # (rid, group[, cached_tokens]): the seed scheduler restores no prefix
+            for item in items:  # (rid, group[, cached_tokens[, place]]): the seed scheduler restores no prefix
                 st = self.streams.get((replica, item[0]))
                 if st is not None:
                     st.t_admit, st.group = t, item[1]
                     st.cached_tokens = int(item[2]) if len(item) > 2 else 0
+                    if len(item) > 3:
+                        st.place = item[3]
                     self.metrics["prompt_tokens"] += st.prompt_len
                     self.metrics["prefix_queries"] += st.prompt_len
                     self.metrics["prefix_hits"] += st.cached_tokens
@@ -591,6 +594,8 @@ class Frontend:
                    t_first_sent=st.t_first_sent, t_last_sent=st.t_last_sent, tokens=st.n_tokens,
                    finish_reason=st.reason if st.engine_done else "cancelled", disconnected=st.disconnected,
                    t_cancel_sent=st.t_cancel_sent, t_cancel_ack=st.t_cancel_ack)
+        if st.place is not None:
+            row["place"] = st.place
         self.requests_log.write(json.dumps(row) + "\n")
 
 

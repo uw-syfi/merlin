@@ -117,3 +117,54 @@ def test_moe_imbalance_and_region_excess():
     ex = B.region_excess(names, per, ["L0.attn..L0.moe.rs", "L1.moe.ag..L1.moe.rs"], {0: [5.7, 3.7], 1: [5.0, 4.0]})
     assert ex[0]["n_ops"] == 5 and ex[0]["excess_ms_med"] == pytest.approx(0.5 * ((5.7 - 4.7) + (5.0 - 4.8)))
     assert ex[1]["excess_ms_med"] == pytest.approx(0.5 * (0.0 + 0.5))
+
+
+@pytest.mark.parametrize("off", ["W", "A"])
+def test_summarize_esplit_vs_served(tmp_path, off):
+    """--runs E / W at one context (E / A before the switch, as j250): the arm's startup self-test rows, step ms
+    ON - OFF per granularity, and the step outputs (each window's last-row logits per group) on the same inputs."""
+    import json
+    from types import SimpleNamespace
+
+    import torch
+
+    n = 13
+    for tag, slow in (("E64k", 0.0), (off + "64k", 0.5)):
+        for r in range(16):
+            d = _rank(n=n)
+            d["rank"] = r
+            p, t = d["profiles"].pop("65536"), d["timing"].pop("65536")
+            if slow:  # every region of OFF 0.5 ms longer on the device
+                p["executions"] = [(s, e + slow, ms + slow, x) for s, e, ms, x in p["executions"]]
+            p.update(region_names=[f"r{k}" for k in range(n)], region_kinds=[["x"]] * n)
+            d.update(profiles={"layer": p}, timing={"layer": t}, phase="done", fails=[], ctx=65536,
+                     impls=dict(moe_routed="fp8_esplit_pd" if tag[0] == "E" else "fp8_ws_dq"))
+            if tag[0] == "E":
+                d["esplit_pd_self_test"] = dict(
+                    nmb=264, secs=30.0 + r, k1=dict(rows_differ=r % 2, w_maxabs=1e-6), k2=dict(stage_rows=100 + r),
+                    es_dr=[dict(rel=5e-3, rel_fp32=0.06), dict(rel=4e-3, rel_fp32=0.05)],
+                    layer=dict(rel=0.05 + r * 1e-4))
+            (tmp_path / f"pd_{tag}_rank{r}.json").write_text(json.dumps(d))
+    g = torch.Generator().manual_seed(0)
+    for grp in range(4):
+        base = torch.randn(4, 1000, generator=g)
+        ids = [int(x) for x in base.argmax(1)]
+        on = base * 1.01
+        on_ids = list(ids)
+        if grp == 2:
+            on_ids[1] = ids[1] + 1  # one next id flipped
+        torch.save(dict(group=grp, ids=ids, logits=base.bfloat16()), tmp_path / f"pd_{off}64k_out_g{grp}.pt")
+        torch.save(dict(group=grp, ids=on_ids, logits=on.bfloat16()), tmp_path / f"pd_E64k_out_g{grp}.pt")
+    S = B.summarize_attrib(tmp_path, 16, SimpleNamespace(ctx=65536), {"E64k": 0, off + "64k": 0})
+    st = S["arms"]["E64k"]["esplit_self_test"]
+    assert st["ranks"] == 16 and st["layer_rel_max"] == pytest.approx(0.05 + 15e-4) and st["nmb"] == 264
+    assert st["es_dr_rel_fp32_max"] == 0.06 and st["k2_stage_rows_max"] == 115
+    assert "esplit_self_test" not in S["arms"][off + "64k"]
+    pr = S["esplit_vs_served"]["64k"]
+    assert pr["moe_routed"] == dict(on="fp8_esplit_pd", off="fp8_ws_dq")
+    assert pr["layer"]["delta_busy"] == pytest.approx(-0.5 * n * 1, rel=1e-6)
+    o = pr["outputs"]
+    assert o["rows"] == 16 and o["ids_agree"] == 15 and o["flips"][0]["group"] == 2 and o["within_tol"]
+    assert 0.005 < o["logits_rel_max"] < 0.02
+    (tmp_path / "pd_E64k_out_g3.pt").unlink()
+    assert "missing" in B.compare_outputs(tmp_path, "E64k", off + "64k", 4)["error"]

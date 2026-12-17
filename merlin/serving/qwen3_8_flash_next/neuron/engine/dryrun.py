@@ -321,6 +321,14 @@ def region_trace(eng, key, inp, hbm, wait) -> list:
     return rows
 
 
+def forward_key(eng, phase: str, C: int) -> tuple:
+    """The forward key the served step runs at (phase, C): the target prefill's is Engine.prefill_key(C) (plan 60:
+    ("prefill", 1, "h2") where the union back runs in two key halves, the 262k bucket; its regions are the ones warm-up
+    compiled), else (phase, 1). Timing ("prefill", 1) at 262k would time the masked scan the service no longer runs."""
+    pk = getattr(eng, "prefill_key", None)
+    return pk(C) if phase == "prefill" and callable(pk) else (phase, 1)
+
+
 def prefill_modes(spec: str | None, every: int, lag: int) -> list[tuple[str, int, int]]:
     """--prefill-sync "1,lag2,lag4,1,2" -> [(label, prefill_sync_every, prefill_wait_lag)] in the given order; a
     repeated mode gets a "#i" suffix. None: the engine's own setting."""
@@ -515,12 +523,13 @@ def rank_main(rank: int, world: int, a) -> None:
         if (phase, n, C) not in warmed or (inp := inputs(phase, n, C)) is None:
             continue
         first = None  # the shape's first mode: its check and settled tensors are the reference
+        fk = forward_key(eng, phase, C)  # the served forward (plan 60's split back at 262k)
         summary = []
         for mode in modes if phase == "prefill" else [None]:
             key = f"{phase} n={n} C={C}" + (f" {mode[0]}" if mode is not None else "")
             if mode is not None:
                 eng.prefill_sync_every, eng.prefill_wait_lag = mode[1:]
-                tr = region_trace(eng, (phase, 1), inp, hbm, rt.wait)
+                tr = region_trace(eng, fk, inp, hbm, rt.wait)
                 pk = max(tr[1:], key=lambda r: r[3])
                 st = max(tr[1:-1], key=lambda r: r[4])
                 traces[key] = dict(start_tensors_mb=round(tr[0][4] / MB), peak_tensors_mb=round(pk[3] / MB),
@@ -534,14 +543,14 @@ def rank_main(rank: int, world: int, a) -> None:
             ms = []
             for _ in range(a.iters):
                 t = time.perf_counter()
-                rt.wait(eng.run_regions((phase, 1), inp)["next_ids"])
+                rt.wait(eng.run_regions(fk, inp)["next_ids"])
                 ms.append((time.perf_counter() - t) * 1e3)
             timed[key], hbm_timed[key] = round(statistics.median(ms), 2), hbm.take()
             log(f"[rank {rank}] timed {key}: {timed[key]} ms (all {[round(x, 1) for x in ms]}), " +
                 "hbm MB peak/end total {}/{} tensors {}/{}".format(*mb(*hbm_timed[key])))
             if mode is not None:
                 after = hbm.read()[1]  # what the mode's steps left allocated (the env of every step dropped)
-                chk = check_step(eng, (phase, 1), inp, rt.wait)
+                chk = check_step(eng, fk, inp, rt.wait)
                 if first is None:
                     first = dict(check=chk, after=after, key=key)
                 chk["bitwise_vs_first"] = chk["sha256"] == first["check"]["sha256"] and \
@@ -550,7 +559,7 @@ def rank_main(rank: int, world: int, a) -> None:
                 held[key] = dict(after_mb=round(after / MB), over_first_mb=round((after - first["after"]) / MB))
                 log(f"[rank {rank}] check {key}: " + json.dumps(dict(chk, **held[key])))
                 barrier()
-                res = profile_step(eng, (phase, 1), inp, a.iters, rank, rt.wait)
+                res = profile_step(eng, fk, inp, a.iters, rank, rt.wait)
                 if res is not None:  # rank 0
                     device[key] = {k: res.get(k) for k in ("wall_ms", "step_device_ms", "step_span_ms", "executions",
                                                            "launches", "per_part_ms", "error")}
@@ -587,9 +596,10 @@ def rank_main(rank: int, world: int, a) -> None:
             if (phase, n, C) not in warmed or (inp := inputs(phase, n, C)) is None:
                 continue
             t = time.time()
-            rt.wait(eng.run_regions((phase, 1), inp)["next_ids"])  # compiles the granularity's regions
+            fk = forward_key(eng, phase, C)
+            rt.wait(eng.run_regions(fk, inp)["next_ids"])  # compiles the granularity's regions
             barrier()
-            res = profile_step(eng, (phase, 1), inp, a.iters, rank, rt.wait)
+            res = profile_step(eng, fk, inp, a.iters, rank, rt.wait)
             barrier()
             if res is not None:
                 res["elapsed_s"] = round(time.time() - t, 1)  # compile + profile
@@ -615,7 +625,7 @@ def rank_main(rank: int, world: int, a) -> None:
                 ms = []
                 for _ in range(a.iters):
                     t = time.perf_counter()
-                    rt.wait(eng.run_regions((phase, 1), inp)["next_ids"])
+                    rt.wait(eng.run_regions(forward_key(eng, phase, C), inp)["next_ids"])
                     ms.append((time.perf_counter() - t) * 1e3)
                 res.update(step_ms=round(statistics.median(ms), 2), step_ms_all=[round(x, 1) for x in ms],
                            hbm_timed=mb(*hbm.take()))

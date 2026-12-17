@@ -31,12 +31,12 @@ DIMS = gdn_ops.GDNDims(hidden=H, hk=HK // TP, hv=HV // TP, dk=16, dv=16, kconv=4
 CFG = SimpleNamespace(hidden_size=H, hc_count=HC, rms_norm_eps=1e-6)
 
 
-def _ecfg(granularity="layer", shared="torch", front="window", gdn="nki"):
+def _ecfg(granularity="layer", shared="torch", front="window", gdn="nki", back="auto"):
     return EngineConfig(layers=tuple(LAYERS), tp=TP, ep=WORLD, world=WORLD, dp_mode="split",
                         tp_collective="reduce_scatter_all_gather", kv_shards=2, prefill_buckets=(T,),
                         context_buckets=(2048,), prefill_varlen="window", prefill_window=TW, granularity=granularity,
                         impls=dict(DEFAULT_IMPLS, moe_routed="einsum_all", moe_shared=shared, qsa_front=front,
-                                   gdn_prefill=gdn))
+                                   gdn_prefill=gdn, qsa_prefill_attn=back))
 
 
 class Comm(SP.Comm):
@@ -123,7 +123,22 @@ def _front_select_stub(scores, positions, block_table, kv_shard, tp_rank, *, ag,
     return torch.zeros(1, T, 1, dtype=torch.int32), torch.zeros(1, T, 4, dtype=torch.bool)
 
 
-def _run(steps, monkeypatch, granularity="block", own=False, front="window", regroup=None, wy=False):
+def _back_h0_stub(q, groups, cache, positions, block_table, kv_shard, *, ag):
+    """Stand-in of the split back's half-0 region (`qsa_sh.prefill_back_h0`): q as q12, partials that carry the
+    window's own operands into half 1's region."""
+    z = q.float().sum((-1, -2)) * 0
+    return q * 1, z + positions.float(), z + groups.float().sum((0, -1)), z + block_table.float().sum()
+
+
+def _back_h1_stub(q12, o0, m0, l0, gate, groups, cache, positions, block_table, kv_shard, o_w, *, ag, rs):
+    """Stand-in of the split back's half-1 region: `back_stub` of the window, provided half 0's partials are its."""
+    assert torch.equal(o0, positions.float()) and torch.equal(m0, groups.float().sum((0, -1)))
+    assert bool((l0 == block_table.float().sum()).all())
+    return SP.back_stub(q12, gate, groups, None, cache, positions, block_table, kv_shard, o_w, ag=ag, rs=rs,
+                        attn_impl="union_pd")
+
+
+def _run(steps, monkeypatch, granularity="block", own=False, front="window", regroup=None, wy=False, split=False):
     """steps: per step, per group, W window entries. -> per rank: per step (next ids [W], last-layer full rows) and
     the final GDN pools. granularity "op": the front as its per-window stages (stand-ins equal to the front's); own: moe_shared
     "torch_own" (the whole shared expert on the rank's own rows after the reduce-scatter); regroup: the stage list
@@ -137,20 +152,26 @@ def _run(steps, monkeypatch, granularity="block", own=False, front="window", reg
     monkeypatch.setattr(qsa_sh, "prefill_front_select", _front_select_stub)
     monkeypatch.setattr(qsa_sh, "write_kv", _write_kv_stub)
     monkeypatch.setattr(qsa_sh, "prefill_back", SP.back_stub)
+    monkeypatch.setattr(qsa_sh, "prefill_back_h0", _back_h0_stub)
+    monkeypatch.setattr(qsa_sh, "prefill_back_h1", _back_h1_stub)
     gdn_prefill = gdn_ops.gdn_prefill
     monkeypatch.setattr(gdn_ops, "gdn_prefill", lambda *a, impl=None, **k: gdn_prefill(*a, impl="torch", **k))
     monkeypatch.setattr(gdn_ops, "gdn_dims", lambda cfg, tp: DIMS)
     monkeypatch.setitem(gdn_ops._KWY, "k", WY.WyEmul(DIMS))
-    ecfg = _ecfg(granularity, "torch_own" if own else "torch", front, "nki_wy" if wy else "nki")
+    ecfg = _ecfg(granularity, "torch_own" if own else "torch", front, "nki_wy" if wy else "nki",
+                 "union_pd" if split else "auto")
     weights = {"layers": {i: {"kind": k} for i, k in LAYERS.items()}}
     last = f"L{max(LAYERS)}.out"
     keep = ("next_ids", last)
-    stages = P.build_stages(ecfg, CFG, weights, "prefill")
+    stages = P.build_stages(ecfg, CFG, weights, "prefill", split_back=split)
+    halves = [s.name for s in stages if ".qsa_back_h" in s.name]
+    assert len(halves) == (2 * NW * sum(k == "qsa" for k in LAYERS.values()) if split else 0), halves
     if granularity == "op" and front == "window":
         kinds = {s.kind for s in stages}
         assert {"qsa_proj", "qsa_scores", "qsa_select", "qsa_cat"} <= kinds and "qsa_prefill_front" not in kinds, kinds
     assert ("moe_shared" in {s.kind for s in stages}) == own
     regions = P.group_regions(stages, regroup or granularity, keep)
+    assert all(sum(".qsa_back_h" in s.name for s in r.stages) <= 1 for r in regions)  # one key half per region
     regions = [P.compile_region(r, compile_fn=lambda f: f) for r in regions]
     g = torch.Generator().manual_seed(3)
     ids_of = {s: torch.randint(1, V, (600,), generator=g, dtype=torch.int32) for s in "ABC"}
@@ -265,6 +286,24 @@ def test_window_op_granularity_and_own_rows(monkeypatch):
         # own-rows path 2.9e-3 (its 8 partials carry no shared slice), 5.2e-3 apart; 3 layers here give ~5e-3
         assert rel < 1e-2, (rank, rel)
         assert float((ia == ib_).float().mean()) >= 0.75, (rank, ia, ib_)
+
+
+def test_window_split_back_program(monkeypatch):
+    """Plan 60's split back stage list (per window a stage per key half, each its own region: prefill_back_h0 then
+    prefill_back_h1, the last window's concatenating the windows' outputs) runs the one-back program's step: the same
+    ids, last-layer rows and GDN states bit for bit, at block, layer and op granularity (8 threads, stand-ins)."""
+    packed = [[[_entry("A", 0), _entry("A", 1), _entry("A", 2), _entry("B", 0)],
+               [_entry("C", 0), _entry("C", 1), _entry("C", 2), _entry("C", 3)]]]
+    with monkeypatch.context() as mp:
+        base = _run(packed, mp, "block")
+    for gran in ("block", "layer", "op"):
+        with monkeypatch.context() as mp:
+            got = _run(packed, mp, gran, split=True)
+        for rank in range(WORLD):
+            (ib, rb), (ig, rg) = base[rank][0][0], got[rank][0][0]
+            assert torch.equal(ib, ig) and torch.equal(rb, rg), (gran, rank)
+            for name, t in base[rank][1].items():
+                assert torch.equal(t, got[rank][1][name]), (gran, rank, name)
 
 
 def test_window_kv_once_program(monkeypatch):

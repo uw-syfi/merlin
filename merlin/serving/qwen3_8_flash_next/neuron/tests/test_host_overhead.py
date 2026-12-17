@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib
 import itertools
+import os
 import random
 import sys
 import types
@@ -551,3 +552,90 @@ def test_host_kv_unit_bytes_take_the_int64_path():
     from merlin.serving.qwen3_8_flash_next.service.tests.fake_engine import UNIT_BYTES
 
     assert UNIT_BYTES == 430_080 and UNIT_BYTES % 8 == 0
+
+
+def test_ple_inputs_time_the_build_and_use_the_shared_rows(E):
+    """Plan 57 Job E: while prefill_windows builds (Engine._build set), _ple_inputs times the PLE rows (the shared
+    ring's peer wait reported apart) and _h2d its copy calls; shared=True (window steps) takes the TP group's
+    SharedEmbed when there is one, else the table's own embed (bitwise the same rows)."""
+    t = fake_table()
+    eng = fake_engine(E, ple=t)
+    toks, ctxs = [[5, 6, 7, 0], [9, 0, 0, 0]], [[1, 2], [EOS, EOS]]
+    want = t.reference_embed(np.asarray(toks), np.asarray(ctxs))
+
+    class Shared:
+        last_wait_s, calls = 0.25, 0
+
+        def embed(self, tok, ctx):
+            Shared.calls += 1
+            return t.embed(tok, ctx)
+
+    eng.ple_shared = Shared()
+    eng._build = b = dict(ple=0.0, ple_wait=0.0, h2d=0.0)
+    got = eng._ple_inputs(toks, ctxs, shared=True)["ple_emb"]
+    assert Shared.calls == 1 and torch.equal(got.view(torch.int16), want.view(torch.int16))
+    assert b["ple"] > 0 and b["ple_wait"] == 0.25 and b["h2d"] > 0
+    assert b["ids"] > 0 and b["gather"] > 0 and b["decode"] > 0  # embed's split (prof-258: the build spikes)
+    assert b["ids"] + b["gather"] + b["decode"] <= b["ple"] and t.timers is None
+    got = eng._ple_inputs(toks, ctxs)["ple_emb"]  # not a window step: the table's own rows
+    assert Shared.calls == 1 and torch.equal(got.view(torch.int16), want.view(torch.int16)) and b["ple_wait"] == 0.25
+    eng._build = None
+    eng._ple_inputs(toks, ctxs, shared=True)  # outside a build: no timers
+    assert b["ple_wait"] == 0.25
+
+
+def test_ple_setup_maps_its_groups_ring_from_the_supervisors_descriptors(E, monkeypatch):
+    """Engine._ple_setup (plan 57 Job F): SharedEmbed over the memfd of this rank's DP group from RING_FDS_ENV (the
+    supervisor's rings, service pd_arena.export_rings), never a /dev/shm file; without a descriptor for its group, or
+    with FLASHNEXT_PLE_SHARED=0, no SharedEmbed (every TP rank embeds the step)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import ple_host
+    from merlin.serving.qwen3_8_flash_next.service import pd_arena
+
+    assert ple_host.RING_FDS_ENV == pd_arena.PLE_RING_ENV
+    rings = pd_arena.create_rings(2, "flashnext-ple-unit-g")
+    logs = []
+    try:
+        def setup(own):
+            eng = fake_engine(E, ple=fake_table())
+            eng.window, eng.own, eng.tp_rank, eng.lay = 64, own, 1, SimpleNamespace(split=True)
+            eng.ple_shared, eng.ple_prefetch_on = None, False
+            eng._ple_setup(SimpleNamespace(host_kv_bytes=1 << 30, tp=4, prefill_buckets=(128, 256)), logs.append)
+            return eng
+
+        monkeypatch.setenv(ple_host.RING_FDS_ENV, ",".join(str(r.fd) for r in rings))
+        monkeypatch.delenv("FLASHNEXT_PLE_SHARED", raising=False)
+        monkeypatch.delenv("FLASHNEXT_PLE_RESIDENT", raising=False)
+        eng = setup(1)
+        sh = eng.ple_shared
+        assert sh is not None and sh.fd == rings[1].fd and (sh.tp, sh.tp_rank, sh.rows) == (4, 1, 256)
+        assert "/memfd:flashnext-ple-unit-g1" in sh.path and eng.ple_prefetch_on
+        assert os.fstat(rings[1].fd).st_size == 4096 + 3 * 256 * sh.width * 2  # sized by its first mapper
+        assert setup(2).ple_shared is None and "no ring descriptor for DP group 2" in logs[-1]
+        monkeypatch.delenv(ple_host.RING_FDS_ENV)
+        assert setup(0).ple_shared is None and ": 0 given)" in logs[-1]
+        monkeypatch.setenv(ple_host.RING_FDS_ENV, ",".join(str(r.fd) for r in rings))
+        monkeypatch.setenv("FLASHNEXT_PLE_SHARED", "0")
+        n = len(logs)
+        assert setup(0).ple_shared is None and len(logs) == n  # off by the switch: silent
+    finally:
+        for r in rings:
+            os.close(r.fd)
+
+
+def test_ple_prefetch_embeds_this_ranks_share_of_the_predicted_windows(E):
+    """Engine._ple_prefetch (plan 57 Job E): of the scheduler's predicted next window step, this TP rank queues the
+    windows of its SharedEmbed share (np.array_split of W over tp), padded as _window_inputs pads them; without a
+    SharedEmbed every window. The next build's embed_windows reuses them bitwise."""
+    t = fake_table()
+    eng = fake_engine(E, ple=t)
+    eng.window = 4
+    wins = [(0, [5, 6, 7, 8], [1, 2]), (1, [9, 10], [7, 8]), (2, [11, 12, 13, 14], [3, 4]), (3, [15], [13, 14])]
+    eng.ple_shared = SimpleNamespace(tp=2, tp_rank=1)  # windows 2 and 3
+    eng._ple_prefetch(wins, 4)
+    toks, ctxs = np.asarray([[11, 12, 13, 14], [15, 0, 0, 0]]), np.asarray([[3, 4], [13, 14]])
+    got = t.embed_windows(toks, ctxs)
+    assert torch.equal(got.view(torch.int16), t.embed(toks, ctxs).view(torch.int16))
+    assert (t.pf_stats["windows"], t.pf_stats["hits"], t.pf_stats["misses"]) == (2, 2, 0), t.pf_stats
+    eng.ple_shared = None
+    eng._ple_prefetch(wins, 4)
+    assert t.pf_stats["windows"] == 2 + 4

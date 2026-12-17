@@ -334,6 +334,29 @@ def test_front_self_test_sim(sim_front, monkeypatch):
     assert st["whole512"]["sel_max"] > 0
 
 
+def test_front_self_test_draws_name_a_faulty_pattern(sim_front, monkeypatch):
+    """Plan 56: `draws` score patterns per row count; a K_A whose gathered values go wrong on one pattern only (here:
+    its 2nd launch, draw 1) fails the self-test naming the draw; without the fault the draws pass."""
+    _cpu_control(monkeypatch)
+    st = SH.front_self_test("cpu", 1024, rows=(512,), log=lambda *a: None, draws=3)
+    assert st["T512"]["draws"] == 3
+    real, calls = SH._JIT_FRONT["local"], []
+
+    class Faulty:
+        def __getitem__(self, grid):
+            def call(*a):
+                out = real[grid](*a)
+                calls.append(1)
+                if len(calls) == 2:  # the candidates [rows, 2, 512] (values, gids): five values read as 0
+                    out = out.clone()
+                    out.view(-1)[:5] = 0.0
+                return out
+            return call
+    monkeypatch.setitem(SH._JIT_FRONT, "local", Faulty())
+    with pytest.raises(RuntimeError, match=r"K_A candidates.*draw 1, kernel local"):
+        SH.front_self_test("cpu", 1024, rows=(512,), log=lambda *a: None, draws=3)
+
+
 def test_front_whole_check_catches_bf16_dots(sim_front, monkeypatch):
     """The whole-front check fails when the fused front's dots are rounded like bf16 (the j127 symptom)."""
     _cpu_control(monkeypatch)

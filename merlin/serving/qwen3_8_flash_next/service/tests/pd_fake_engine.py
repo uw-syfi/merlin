@@ -22,6 +22,7 @@ and the per-shard KV sums (the tp ranks < kv_shards): the cross-core dependency 
 
 from __future__ import annotations
 
+import collections
 import random
 import time
 from dataclasses import dataclass
@@ -155,6 +156,8 @@ class FakePDConfig(FakeConfig):
 
 # ---------------------------------------------------------------------------------------------- prefill stand-in
 class FakePDPrefillEngine(FakeEngine):
+    EXPORT_CHUNK = 64  # blocks per export gather (pd_export.CHUNK); tests of export rounds set fewer
+
     def __init__(self, ecfg, rank, world, **kw):
         super().__init__(ecfg, rank, world, **kw)
         self.tp = ecfg.tp
@@ -163,6 +166,7 @@ class FakePDPrefillEngine(FakeEngine):
         self.kv_shard = self.tp_rank % self.kv_shards
         self.window = ecfg.prefill_window
         self.vals = [dict() for _ in range(self.n_groups)]  # group -> global block -> [(v, tok) | None] * 32
+        self.host_vals: dict = {}  # group -> hb -> the spilled block's value row (host tier)
         self.exports = 0
 
     def pd_geometry(self):
@@ -171,6 +175,41 @@ class FakePDPrefillEngine(FakeEngine):
     def _val(self, r, p):
         row = self.vals[r.group].get(r.blocks[p // BLOCK])
         return None if row is None else row[p % BLOCK]
+
+    # ---- host tier: the per-position values travel with their blocks (FakeEngine moves the lineage bits)
+    def host_spill(self, group, pairs, state=None):
+        super().host_spill(group, pairs, state)
+        hv = self.host_vals.setdefault(group, {})
+        for gb, hb in pairs:
+            row = self.vals[group].get(gb)
+            hv[hb] = None if row is None else list(row)
+
+    def host_free(self, group, hbs, hss):
+        super().host_free(group, hbs, hss)
+        hv = self.host_vals.setdefault(group, {})
+        for hb in hbs:
+            hv.pop(hb, None)
+
+    def new_request_host(self, group, rid, prefix):
+        r = super().new_request_host(group, rid, prefix)
+        hv, vals = self.host_vals.setdefault(group, {}), self.vals[group]
+        rows = [(gb, hv.get(hb)) for hb, gb in zip(prefix.hbs, r.blocks)]  # the host side is read now
+
+        def fill():
+            for gb, row in rows:
+                if row is None:
+                    vals.pop(gb, None)
+                else:
+                    vals[gb] = list(row)
+
+        stager = getattr(self, "stager", None)
+        if stager is not None:  # deferred like the bits: no values in the fresh blocks until the pieces run
+            for gb, _ in rows:
+                vals.pop(gb, None)
+            stager.add(fill)
+        else:
+            fill()
+        return r
 
     def _write(self, r, p, v, tok):
         gb = r.blocks[p // BLOCK]
@@ -240,17 +279,62 @@ class FakePDPrefillEngine(FakeEngine):
                                   launch_ms=0.0, wait_ms=0.0, t0=t0))
         self._record(dict(op="prefill", T=T, items=[[None if it is None else [it[0].rid, len(it[1])] for it in w]
                                                    for w in windows]))
-        if between is not None:  # after the step's writes (a block reused by this step would show in the export)
-            between()
+        self.pw_n = getattr(self, "pw_n", 0) + 1  # prefill_windows calls; bcalls: between calls in this one
+        self.bcalls = 0
+        if between is not None:  # after the step's writes (a block reused by this step would show in the export); in
+            # pieces, as Engine.prefill_windows runs them between its region launches; BETWEEN_MAX: at most this many
+            # calls (a step with fewer region launches than the export's pieces: the rest carries / drains)
+            self.in_pw = True
+            try:
+                while self.BETWEEN_MAX is None or self.bcalls < self.BETWEEN_MAX:
+                    self.bcalls += 1
+                    if between() is not True:
+                        break
+            finally:
+                self.in_pw = False
         return out, {}
 
-    def export_request_begin(self, r, c0=0, meta=None):
+    BETWEEN_MAX = None
+
+    def export_request_begin(self, r, c0=0, meta=None, chunks=None):
         """Engine.export_request_begin on the stub: the record is built at export_request_finish, from the blocks the
-        request then holds (released too early, its export reads another request's KV)."""
-        return dict(r=r, c0=c0, meta=meta, blocks=list(r.blocks))
+        request then holds (released too early, its export reads another request's KV). chunks: the first round's
+        (export_request_more launches the rest; every round is logged in export_rounds as (rid, chunks))."""
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_export import import_chunks
+
+        n = import_chunks(c0, r.seq_len, self.kv_shards, self.EXPORT_CHUNK)
+        b = dict(r=r, c0=c0, meta=meta, blocks=list(r.blocks), n=n, next=0)
+        self.export_request_more(b, n if chunks is None else chunks)
+        return b
+
+    def export_request_more(self, b, k):
+        """Logs each round in export_rounds as [rid, chunks]: with a `step_tag` (the test harness's scheduler step),
+        the launches of one step (export2's final form launches one chunk per piece) merge into its round; a begin's
+        empty launch (chunks 0) logs nothing."""
+        assert b["r"].blocks == b["blocks"], f"request {b['r'].rid} lost its blocks between export rounds"
+        k = min(k, b["n"] - b["next"])
+        b["next"] += k
+        rounds = self.__dict__.setdefault("export_rounds", [])
+        last = self.__dict__.setdefault("_round_at", {})
+        rid, tag = b["r"].rid, getattr(self, "step_tag", None)
+        if k == 0 and tag is not None:
+            return
+        if tag is not None and rid in last and last[rid][1] == tag:
+            rounds[last[rid][0]][1] += k
+        else:
+            rounds.append([rid, k])
+            last[rid] = (len(rounds) - 1, tag)
+
+    def export_request_read(self, b):
+        assert b["r"].blocks == b["blocks"], f"request {b['r'].rid} lost its blocks before a round was read back"
+
+    def export_request_packer(self, b, buf, offset, cap, geom, tick=0, copy_into=False):
+        """Engine.export_request_packer on the stub (pd_export.ExportPacker's protocol): FakeExportPacker."""
+        return FakeExportPacker(self, b, buf, offset, cap, geom, tick)
 
     def export_request_finish(self, b):
         assert b["r"].blocks == b["blocks"], f"request {b['r'].rid} lost its blocks before its export was read back"
+        assert b["next"] == b["n"], f"request {b['r'].rid}: export finished with {b['n'] - b['next']} chunks unlaunched"
         return self.export_request(b["r"], b["c0"], b["meta"])
 
     def export_request(self, r, c0=0, meta=None):
@@ -260,6 +344,79 @@ class FakePDPrefillEngine(FakeEngine):
             return dict(m, tp_rank=None), None
         self.exports += 1
         return build_record(info, r, c0, r.seq_len, self._val, r.key, meta)
+
+
+class FakeExportPacker:
+    """pd_export.ExportPacker on the stub: ITEMS per launched chunk plus one for the first round's state slot, each
+    read in `piece` (at least one per call, more while the budget lasts) asserting that the request still holds its
+    blocks; `finish` builds the stub's record and packs it into the extent (pd_wire.pack). Every piece is logged in
+    the engine's export_pieces as (rid, items read, items left)."""
+
+    ITEMS = 3
+
+    def __init__(self, eng, b, buf, offset, cap, geom, tick=0):
+        self.eng, self.b, self.buf, self.offset, self.cap, self.geom = eng, b, buf, offset, cap, geom
+        self.queued, self.read, self.tick = 0, 0, tick
+        self.ticks = collections.deque([tick])  # each unread item's launch tick (the state slot's: the begin's)
+        self.at = collections.deque([self._at()])  # each unread item's launch position (pw_n, between call)
+        self.log = eng.__dict__.setdefault("export_pieces", [])
+        self.reads = eng.__dict__.setdefault("export_reads", [])  # (rid, launch tick, upto) per item read
+
+    @property
+    def items(self) -> int:
+        return len(self.ticks)
+
+    def _at(self) -> tuple:
+        """Where the stub engine is: (prefill_windows calls, between calls in the last one; -1 once it returned)."""
+        e = self.eng
+        return getattr(e, "pw_n", 0), getattr(e, "bcalls", -1) if getattr(e, "in_pw", False) else -1
+
+    def _take(self) -> None:
+        new = self.b["next"] - self.queued
+        self.ticks.extend([self.tick] * (new * self.ITEMS))
+        self.at.extend([self._at()] * (new * self.ITEMS))
+        self.queued = self.b["next"]
+
+    def queue(self, tick) -> None:
+        self.tick = tick
+        self._take()
+
+    def pending(self) -> int:
+        self._take()
+        return self.items
+
+    def ready(self, upto=float("inf")) -> bool:
+        self._take()
+        return bool(self.ticks) and self.ticks[0] <= upto
+
+    def _item(self, upto) -> None:
+        r = self.b["r"]
+        assert r.blocks == self.b["blocks"], f"request {r.rid} lost its blocks before a piece was read back"
+        self.reads.append((r.rid, self.ticks.popleft(), upto, self.at.popleft(), self._at()))
+        self.read += 1
+
+    def piece(self, budget_s: float, upto=float("inf")) -> bool:
+        self._take()
+        if not self.ready(upto):
+            return self.items > 0
+        t0, n = time.perf_counter(), 1
+        self._item(upto)
+        while self.ready(upto) and time.perf_counter() - t0 < budget_s:
+            self._item(upto)
+            n += 1
+        self.log.append((self.b["r"].rid, n, self.items))
+        return self.items > 0
+
+    def finish(self):
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+        b = self.b
+        if b["next"] < b["n"]:  # normally none left: the scheduler's rounds launched them
+            self.eng.export_request_more(b, b["n"] - b["next"])
+        while self.piece(float("inf")):
+            pass
+        m, arrays = self.eng.export_request_finish(b)
+        return pd_wire.pack(self.buf, self.offset, self.cap, m, arrays, self.geom)
 
 
 # ---------------------------------------------------------------------------------------------- decode stand-in
@@ -301,6 +458,15 @@ class FakePDDecodeEngine:
     def warmup(self, shapes, log=None, compile_only=False):
         for s in shapes:
             assert s[0] == "decode", s
+
+    def decode_pool_check(self, log=print):
+        """Engine.decode_pool_check's surface: None when off (EngineConfig.decode_pool_check), else a passing report
+        over the allocators' blocks (the fake has no pools)."""
+        if not getattr(self.ecfg, "decode_pool_check", False):
+            return None
+        held = [c for a in self.allocs for c in a.free_counts() if c != self.ecfg.num_blocks - a.first_block]
+        assert not held, held  # the check overwrites the pools: no block may be held
+        return dict(ok=True, s=0.0, rows=24, C=262144, layers={"qsa_cache.L3": dict(blocks=self.ecfg.num_blocks)})
 
     def warm_copy(self):
         raise AssertionError("the decode pool loads no snapshot copy regions")

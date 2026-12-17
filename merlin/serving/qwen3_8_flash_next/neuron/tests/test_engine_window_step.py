@@ -15,7 +15,7 @@ if _STUB:  # CPU host: engine.py imports the runtime module (dropped again below
 
 from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig  # noqa: E402
-from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine  # noqa: E402
+from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine, HostPieces  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.engine.state import Alloc  # noqa: E402
 
 if _STUB:
@@ -29,6 +29,7 @@ def _shell(own=1):
     e = Engine.__new__(Engine)
     e.ecfg, e.cfg, e.window, e.n_groups, e.own, e.kv_shards, e.kv_shard = ecfg, cfg, 512, 4, own, 2, 1
     e.world, e.lay, e.dev, e.ple_host, e._hold, e.forwards = 16, prog.layout_of(ecfg), "cpu", None, [], []
+    e.ple_next, e.ple_prefetch_on = None, False  # Engine.__init__ sets them (plan 57 Job E PLE prefetch)
     e.state = SimpleNamespace(allocs=[Alloc(ecfg, cfg, g) for g in range(4)])
     seen = {}
 
@@ -180,3 +181,42 @@ def test_run_regions_region_timeline_and_launch_start():
         assert all(ev[1] == "prefill" and e._fwd["t0"] <= ev[4] <= ev[5] for ev in rs)
         assert len(ws) == 5 and all(w[2] <= w[3] for w in ws)  # every region waited on once (lag: 3 + the tail's 2)
         assert ws[-1][2] >= rs[-1][5]  # the tail's waits after the last launch
+
+
+def test_run_regions_runs_host_pieces_between_launches_before_the_drain():
+    """Plan 57: a prefill run_regions drains its queue before it returns (the lagged waits, then the tail's), so the
+    async export's host work placed after it ran on an idle device. HostPieces `between`: one piece after each region
+    launch from region `between_after` (the lag: lag + 1 regions queued) while pieces remain; every piece runs before
+    the wait on the last region, and the outputs are unchanged. A plain callable (None) is one piece."""
+    e = Engine.__new__(Engine)
+    e.ecfg = SimpleNamespace(granularity_for=lambda phase: "layer")
+    e.static_env, e.timing, e.progress, e.launches = {}, None, None, 0
+    e.prefill_sync_every, e.sync_every, e.prefill_wait_lag = 1, 1, 2
+    n = 8
+    regs = [prog.Region(f"r{k}", [], ("x",) if k == 0 else (f"y{k - 1}",), (f"y{k}",),
+                        fn=lambda x: (x + 1,)) for k in range(n)]
+    e.regions = lambda key, g, extra=(): regs
+    e._release = {("layer", ("prefill", 1)): [[] for _ in regs]}
+    inputs = {"x": torch.zeros(2), "positions": torch.zeros(2), "moe_live": torch.ones(2)}
+    e.region_trace = []
+    done = []
+
+    def piece():
+        done.append(e.launches)  # regions launched so far when the piece runs
+        return len(done) < 3
+
+    bw = HostPieces(piece)
+    env = e.run_regions(("prefill", 1), inputs, between=bw, between_after=e.prefill_wait_lag)
+    assert env[f"y{n - 1}"].tolist() == [float(n)] * 2 and not bw.more and bw.pieces == 3
+    assert done == [3, 4, 5]  # after the launches of regions 2, 3, 4 (k >= lag)
+    ev = e.region_trace
+    bs = [i for i, x in enumerate(ev) if x[0] == "B"]
+    ws = [i for i, x in enumerate(ev) if x[0] == "W"]
+    assert len(bs) == 3 and bs[-1] < ws[-1] and sum(w > bs[-1] for w in ws) >= 3  # the last waits come after
+    last_launch = max(i for i, x in enumerate(ev) if x[0] == "R")
+    assert bs[-1] < last_launch  # all pieces ran while regions were still being launched (and queued)
+    one = []
+    bw1 = HostPieces(lambda: one.append(1))  # a plain callable: one piece
+    e.region_trace = None
+    e.run_regions(("prefill", 1), inputs, between=bw1, between_after=0)
+    assert one == [1] and not bw1.more and bw1.pieces == 1

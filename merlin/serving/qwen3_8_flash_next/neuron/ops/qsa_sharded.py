@@ -86,6 +86,7 @@ SPLIT_OFF = {(128, 262144), (512, 262144)}  # prefill (T, C) whose front keeps s
 PREFILL_SELECT = "fused"               # sparse prefill front selection with select "nki": "fused" (select_fused, 3 NKI
                                        # kernels) or "rotational" (the control: select_split / select_count above)
 FRONT_TEST_ROWS = (512, 1024)          # prefill rows front_self_test checks at each width (AGENTX_2CHIP's buckets)
+FRONT_DRAWS = 8                        # plan 56: score patterns per row count at engine start (front_self_test draws)
 DECODE_R16 = (1,)                      # decode rows whose counting threshold is count_threshold_r16
 DECODE_NKI = (4, 8)                    # decode rows whose counting threshold is the NKI kernel (select "nki")
 DECODE_TAIL4 = (4, 8)                  # decode rows whose selection is select_count4 (int32 tail), else select_count3
@@ -474,10 +475,11 @@ def mask_inputs(rows: int, NL: int, seed: int = 1234):
     return v[None], thr[None], on[None], quota[None], og[None]
 
 
-def bias_self_test(device, NL: int, rows=(128, 512), compile_fn=None, front_rows=None, local="local"):
+def bias_self_test(device, NL: int, rows=(128, 512), compile_fn=None, front_rows=None, local="local",
+                   draws: int = FRONT_DRAWS):
     """Device startup check of the NKI group bias (`group_bias_nki`) against `group_bias(_mask_from(...))` on
-    `mask_inputs`, bit for bit, at each row count (one row tile of 64 / several of 128 per program) and NL groups.
-    Raises RuntimeError on a mismatch."""
+    `mask_inputs`, bit for bit, at each row count (one row tile of 64 / several of 128 per program) and NL groups;
+    with the fused front, `front_self_test` on `draws` score patterns. Raises RuntimeError on a mismatch."""
     fn = (compile_fn or (lambda f: f))(group_bias_nki)
     for R in rows:
         v, thr, on, quota, og = mask_inputs(R, NL, seed=R + NL)
@@ -488,10 +490,11 @@ def bias_self_test(device, NL: int, rows=(128, 512), compile_fn=None, front_rows
             raise RuntimeError(f"qsa prefill group-bias kernel self-test failed (rows {R}, groups {NL}): rows "
                                f"{bad[:16]} differ ({int((got != want).sum())} entries)")
     if PREFILL_SELECT == "fused":  # the fused front (select_fused) replaces this kernel's served input path
-        front_self_test(device, NL, rows=front_rows or FRONT_TEST_ROWS, compile_fn=compile_fn, local=local)
+        front_self_test(device, NL, rows=front_rows or FRONT_TEST_ROWS, compile_fn=compile_fn, local=local,
+                        draws=draws)
         if local != "local":  # K_A': also plain rows, so the tiles without special positions certify (fast path)
             front_self_test(device, NL, rows=front_rows or FRONT_TEST_ROWS, compile_fn=compile_fn, local=local,
-                            crafted=False)
+                            crafted=False, draws=draws)
 
 
 def _ag_tp_repeat(x):
@@ -583,7 +586,8 @@ def _front_whole(T: int, NL: int, fused: bool, local="local"):
 
 
 def front_self_test(device, NL: int, rows=FRONT_TEST_ROWS, shard: int = 1, tp_rank: int | None = None,
-                    compile_fn=None, log=print, local="local", crafted=True) -> dict:
+                    compile_fn=None, log=print, local="local", crafted=True, draws: int = 1, draw0: int = 0,
+                    whole: bool = True) -> dict:
     """Device startup check of the fused prefill front (`select_fused`'s three kernels and their glue) at each row
     count of `rows` and NL local groups, as TP rank tp_rank (KV head tp_rank // 4: rows R_h at a runtime offset) and
     shard `shard` (its quarter of R_h at a runtime offset). One compiled region per shape builds the scores in-graph
@@ -602,12 +606,15 @@ def front_self_test(device, NL: int, rows=FRONT_TEST_ROWS, shard: int = 1, tp_ra
     K_A's gids are compared after `_gid4_to_true` (what K_B receives), and the K_A / K_B / K_C references tag ties
     as the kernels do (`_masked_values(kernel_tags=True)`); the whole-front check still compares the fused bias with
     the host's true selection.
+    draws (plan 56): the per-row-count checks on `draws` score patterns, draws draw0 .. draw0 + draws - 1 (salt
+    T + NL % 97 + 1009 i for draw i; K_A's candidate values come from in-partition GpSimd gathers, whose device faults
+    are input-pattern dependent). whole: False skips the whole-front check (probes).
     Raises RuntimeError with both sides on a mismatch; returns the statistics."""
     cf = compile_fn or (lambda f: f)
     s, tp = shard, (KV_SHARDS + 1 if tp_rank is None else tp_rank)
     h = tp // KV_SHARDS
     stats = {}
-    for T in rows:
+    for T, i in [(T, i) for T in rows for i in range(draw0, draw0 + draws)]:
         if not fused_ok(T, NL):
             continue
         Th, RQ = T // 2, T // (2 * KV_SHARDS)
@@ -621,13 +628,14 @@ def front_self_test(device, NL: int, rows=FRONT_TEST_ROWS, shard: int = 1, tp_ra
             return scores, cand, stq, gb
 
         outs = cf(run)(pos.to(device), shard_t.to(device), torch.tensor([tp], dtype=torch.int64).to(device),
-                       torch.tensor([float(T + NL % 97)], dtype=torch.float32).to(device))
+                       torch.tensor([float(T + NL % 97 + 1009 * i)], dtype=torch.float32).to(device))
         sc, cand, stq, gb = (t.cpu() for t in outs)
         del outs
 
-        def fail(what, got, want):
+        def fail(what, got, want, i=i):
             raise RuntimeError(f"qsa fused prefill front self-test failed ({what}; rows {T}, groups {NL}, tp rank "
-                               f"{tp}, shard {s}):\n  kernel:    {got}\n  reference: {want}")
+                               f"{tp}, shard {s}, draw {i}, kernel {local}):\n  kernel:    {got}\n  "
+                               f"reference: {want}")
 
         # kv_shards 2: the kernels' tie tags (gid4 * eps; j185: only the all-<=0 rows with exact zeros differ)
         masked = _masked_values(sc, pos.view(1, T), shard_t, kernel_tags=True)
@@ -666,6 +674,9 @@ def front_self_test(device, NL: int, rows=FRONT_TEST_ROWS, shard: int = 1, tp_ra
             fail(f"K_C bias, rows {rr[:16]} ({int((gb != gw_).sum())} entries)",
                  (cols[:8], gb[0, r, cols[:8]].tolist()), gw_[0, r, cols[:8]].tolist())
         sel = (gw_ == 0).sum(-1)[0]
+        if i > draw0:
+            stats[f"T{T}"]["draws"] = i + 1 - draw0
+            continue
         stats[f"T{T}"] = dict(on_rows=int(on.sum()), tied_quota_rows=int(((quota > 0) & on).sum()),
                               sel_min=int(sel.min()), sel_max=int(sel.max()))
         if local != "local":  # K_A': its 128-row tiles (per program) whose every row the prefilter decides
@@ -674,7 +685,7 @@ def front_self_test(device, NL: int, rows=FRONT_TEST_ROWS, shard: int = 1, tp_ra
             stats[f"T{T}"].update(kernel=local, crafted=crafted, decided_rows=int(dec.sum()),
                                   tiles_certified=f"{int(dec.view(-1, rbt).all(-1).sum())}/{Th // rbt}")
     T = FRONT_WHOLE_ROWS
-    if fused_ok(T, NL):
+    if whole and fused_ok(T, NL):
         stats[f"whole{T}"] = _front_whole_check(device, NL, T, s, tp, cf, local)
     log(f"qsa fused prefill front self-test passed (groups {NL}; fixed test offsets tp rank {tp}, shard {s}, not "
         f"this rank's): {stats}")
@@ -1681,15 +1692,17 @@ def _pool_rows(pool, r0, salt, zero, tie_block):
     return Q.cache_write(pool, slots, h.view(FILL_ROWS, *rest))
 
 
-def _fill_pools(pools, cf=None, zero=False):
+def _fill_pools(pools, cf=None, zero=False, names=("k", "v", "comp")):
     """The self-test's k / v / comp pool contents (`_pool_rows`), generated on the pools' device and written in place,
     so the pools are the self-test's only large device tensors (a compiled region keeps its inputs alive: host data
     passed in would stay allocated for the process's life); zero: all zero again. cf: the compile wrapper. Waits on
-    the latest launch every FILL_WAIT launches and at the end."""
+    the latest launch every FILL_WAIT launches and at the end. names: the pools filled."""
     cf = cf or (lambda f: f)
     fill = cf(_pool_rows)
     n = 0
     for name, salt in (("k", 1.0), ("v", 2.0), ("comp", 3.0)):
+        if name not in names:
+            continue
         t = pools[name]
         dev = t.device
         sd = torch.tensor([salt], dtype=torch.float32).to(dev)
@@ -1701,11 +1714,18 @@ def _fill_pools(pools, cf=None, zero=False):
     out.reshape(-1)[:1].cpu()
 
 
+def decode_self_test_rows(decode_buckets, mtp_k: int) -> int:
+    """The engine's `decode_self_test` rows: the MTP verify front's max bucket x (k + 1) (PD_DECODE_8C B8: 24), at
+    least 16 (the self-test's special rows), at most one launch (service.decode_shapes keys device passes on it)."""
+    return min(DECODE_KERNEL_ROWS, max(16, max(decode_buckets) * (mtp_k + 1)))
+
+
 # plan 56: the attention self-test's seeded selection patterns. The original in-kernel block lookup (one GpSimd
-# `nc_n_gather` over a row's table) read block 0 for some slots on device for some selections (the P/D decode engine
-# at kv_shards 2, j236 / j239 / j242: deterministic per input, simulator exact), so one fixed draw proves little:
-# ATTN_DRAWS draws per start-up.
+# `nc_n_gather` over a row's table) read block 0 for some slots on device for some selections (j236 / j239 / j242:
+# deterministic per input, simulator exact), so one fixed draw proves little: ATTN_DRAWS draws per start-up, plus the
+# known failing draws: `_decode_self_test`'s own seed-4321 inputs at (table blocks, rows) = ATTN_REGRESSION.
 ATTN_DRAWS = 32
+ATTN_REGRESSION = ((24000, 24), (18433, 30))
 ATTN_SEED = 4321
 
 
@@ -1749,6 +1769,32 @@ def attn_draw(seed: int, rows: int, nblk: int, NLB: int):
     return q12, lbt, groups, valid
 
 
+def regression_draw(nblk_draw: int, rows: int, n_local: int, pool_blocks: int, comp=None):
+    """The self-test's seed-ATTN_SEED attention inputs at (nblk_draw table blocks, rows), the selection on the host
+    (stable top-512 + `count_threshold` of the fp32 scores on `_pool_rows`' comp contents: exact on the host for
+    these sizes, so the device's for blocks < pool_blocks), with the self-test's validity edits (row 0 no key, row 2
+    all 512) -> (q12, lbt, groups, valid) as `attn_draw`. Block ids past the pool (pool_blocks < nblk_draw) are folded
+    into it ((id - 1) % (pool_blocks - 1) + 1: other keys, the same table columns and selection). comp: the pools'
+    comp contents (host, >= nblk_draw blocks) if at hand."""
+    C = n_local * Q.RATIO * KV_SHARDS
+    NLB = C // TOK_PER_SB
+    lbt, pos, q_idx, q12 = _selftest_draw(torch.Generator().manual_seed(ATTN_SEED), nblk_draw, rows, NLB, C)
+    if comp is None or comp.shape[0] < nblk_draw:
+        comp = torch.empty((nblk_draw, GPB, Q.IDX_DIM), dtype=torch.bfloat16)
+        _fill_pools({"comp": comp}, names=("comp",))
+    gid = gid_table(n_local, 1)
+    masked = torch.cat([_mask4(Q.indexer_scores(q_idx[r:r + 4, None], Q.gather_context(comp, lbt[r:r + 4])),
+                               pos[r:r + 4].view(-1, 1), gid[:NLB * GPB]) for r in range(0, rows, 4)])
+    groups, valid = select_masked4(masked, pos.view(-1, 1), torch.tensor([1]), _topk_stable_vi32, _ag_repeat,
+                                   count_threshold)
+    valid = valid.clone()
+    valid[0] = False
+    valid[2, 0, :K_SEL * Q.RATIO] = True
+    if pool_blocks < nblk_draw:
+        lbt = (lbt - 1) % (pool_blocks - 1) + 1
+    return q12, lbt, groups, valid
+
+
 def decode_self_test(device, n_local: int, rows: int = DECODE_KERNEL_ROWS, compile_fn=None, log=print,
                      cache=None, draws: int = ATTN_DRAWS) -> dict:
     """`_decode_self_test` (below); on any failure the statistics of the checks that passed ride on the exception as
@@ -1783,8 +1829,10 @@ def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache, draw
               pool's last (past 2^16 group rows when it has more than 8,192 blocks: the kernel moves group rows as
               three 8-bit digits);
       draws:  plan 56: the attention partials (same bounds) on `draws` seeded selection patterns (`attn_draw`) at
-              `rows`: a block-lookup fault is input-pattern dependent (the P/D decode engine's j236 / j239 / j242),
-              so one draw proves little.
+              `rows` and, at kv_shards 2, on the known device-failing draws of the original block lookup
+              (ATTN_REGRESSION: the self-test's own draw at (24,000 blocks, 24 rows) and (18,433, 30), the selection
+              on the host, ids folded into a smaller pool): a lookup fault is input-pattern dependent, so one draw
+              proves little.
     Raises RuntimeError with both sides on a mismatch (an engine pool is then left filled: construction fails anyway);
     returns the statistics."""
     cf = compile_fn or (lambda f: f)
@@ -1882,8 +1930,11 @@ def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache, draw
                 and float(ko[empty].abs().max()) == 0.0):
             fail(f"attention empty row, {n} rows", (km[empty][:3].tolist(), kl[empty].abs().max().item(),
                                                     ko[empty].abs().max().item()), "m = -1e29, l = 0, o = 0")
-    # ---- plan 56: attention over many seeded selection patterns
+    # ---- plan 56: attention over many seeded selection patterns and the known failing draws
     cases = [(f"draw {i}", attn_draw(ATTN_SEED + 1 + i, rows, nblk, NLB)) for i in range(draws)]
+    if KV_SHARDS == 2:
+        cases += [(f"regression ({nb} blocks, {R} rows)", regression_draw(nb, R, n_local, nblk, comp=host["comp"]))
+                  for nb, R in ATTN_REGRESSION if R <= DECODE_KERNEL_ROWS]
     worst = dict(rel=0.0, dm=0.0, dl=0.0)
     run_attn = cf(dev_attn)
     for tag, (q, bt, gr, va) in cases:
@@ -1909,6 +1960,8 @@ def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache, draw
                  "rel_l2 <= 2e-3, |dm| <= 1e-3, |dl| / l <= 1e-3 per row; a row with no key m = -1e29, l = 0")
     stats["attn_draws"] = len(cases)
     stats.update({f"attn_draws_{k}": v for k, v in worst.items()})
+    if KV_SHARDS == 2:  # PD_DECODE_8C: plan 58's fused front (scores "fused_pd") on the same filled pools
+        stats["front_pd"] = _FPD.front_pd_self_test(device, n_local, rows, compile_fn, log, dv=dv)
     if engine_pool:  # hand the engine its pools back as allocated: all zero
         _fill_pools(dv, compile_fn, zero=True)
         if any(bool(t.cpu().any()) for t in dv.values()):
@@ -1917,6 +1970,115 @@ def _decode_self_test(device, n_local, rows, compile_fn, log, stats, cache, draw
     log(f"qsa sharded decode self-test passed (rows {rows}, C {C}, {nblk}-block "
         f"{'engine' if engine_pool else 'test'} pools): {stats}")
     return stats
+
+
+# the ready-time whole-pool check (`decode_pool_check`): a row's partials over 64 consecutive blocks are bad past
+# these (the self-test's attention bounds; j230's self-test floor: rel-L2 9.8e-6, |dm| 2.4e-7, |dl| / l 8.2e-7)
+POOL_CHECK_TOL = dict(rel=2e-3, dm=1e-3, dl=1e-3)
+POOL_CHECK_LOCALIZE = 16  # bad 64-block chunks per layer localized to single blocks (the rest reported as chunks)
+
+
+def decode_pool_check(device, pools: dict, n_local: int, rows: int = DECODE_KERNEL_ROWS, compile_fn=None, log=print,
+                      attn_fn=None) -> dict:
+    """Ready-time check that the served decode attention kernel reads EVERY block of EVERY QSA layer's k / v pools
+    right (plan 56: j233 / j236 failed the decode self-test at 24,577 / 24,000 blocks on device while the NKI
+    simulator passes; the self-test reads ~1 / 3 of one layer's blocks, from a seeded draw).
+    pools: {name: the engine's QSA cache of one layer} (device; any contents: they are overwritten and left zero).
+    Per layer: k and v filled with the self-test's deterministic contents (`_fill_pools`) and read back; then every
+    block 1 .. N-1 read in full by `decode_partials_nki` (the served kernel at the served rows x C = 16 n_local): row r
+    of a launch reads 64 consecutive blocks (groups 0 .. 511 over lbt[r, :64], every group row and token valid), its
+    partials against the host `_partial` on the read-back pools (per row: o rel-L2, |dm|, |dl| / l over
+    POOL_CHECK_TOL) -> the bad chunks; the first POOL_CHECK_LOCALIZE bad chunks of a layer re-read one block per row
+    (the block 64 times) -> the bad block ids. Then k and v zeroed again. attn_fn: the kernel stand-in of the CPU
+    tests (default `decode_partials_nki`, compiled with compile_fn).
+    Raises RuntimeError naming each bad layer's blocks (the report rides on it as `pool_check_report`); returns the
+    report: per layer the bad blocks / chunks and the clean rows' largest errors, and the seconds spent."""
+    import time
+
+    cf = compile_fn or (lambda f: f)
+    t0 = time.perf_counter()
+    C = n_local * Q.RATIO * KV_SHARDS
+    NLB = C // TOK_PER_SB
+    G = K_SEL + 1
+    W = G * Q.RATIO
+    BPR = K_SEL // GPB                                                   # 64 blocks per row
+
+    def dev_attn(q, k, v, bt, gr, va):
+        return decode_partials_nki(q, {"k": k, "v": v}, bt, gr, va)
+
+    run = attn_fn or cf(dev_attn)
+    q12 = torch.randn(rows, 12, Q.HEAD_DIM, generator=torch.Generator().manual_seed(4322)).to(torch.bfloat16)
+    gr = torch.cat([torch.arange(K_SEL), torch.zeros(1, dtype=torch.long)]).to(torch.int32)  # open group: group 0
+    gr = gr.view(1, 1, G).expand(rows, 1, G).contiguous()
+    va = torch.ones(rows, 1, W, dtype=torch.bool)
+    q_d, gr_d, va_d = q12.to(device), gr.to(device), va.to(device)
+
+    def errors(host, dv, blocks):
+        """blocks: <= rows lists of BPR block ids -> per list (rel, |dm|, |dl| / l)."""
+        n = len(blocks)
+        blocks = blocks + [blocks[0]] * (rows - n)
+        lbt = torch.ones(rows, NLB, dtype=torch.int32)
+        lbt[:, :BPR] = torch.tensor(blocks, dtype=torch.int32)
+        m, l, o = _partial(q12, Q.gather_selected(host["k"], lbt, gr).reshape(rows, W, Q.HEAD_DIM),
+                           Q.gather_selected(host["v"], lbt, gr).reshape(rows, W, Q.HEAD_DIM), va.reshape(rows, W))
+        km, kl, ko = (t.cpu() for t in run(q_d, dv["k"], dv["v"], lbt.to(device), gr_d, va_d))
+        on, kn = o / l[..., None], ko / kl.clamp_min(1e-30)[..., None]
+        rel = (kn - on).flatten(1).norm(dim=1) / on.flatten(1).norm(dim=1)
+        dm = (km - m).abs().amax(dim=1)
+        dl = ((kl - l) / l).abs().amax(dim=1)
+        return [(float(rel[r]), float(dm[r]), float(dl[r])) for r in range(n)]
+
+    def bad(e):
+        return not (e[0] <= POOL_CHECK_TOL["rel"] and e[1] <= POOL_CHECK_TOL["dm"] and e[2] <= POOL_CHECK_TOL["dl"])
+
+    report = dict(rows=rows, C=C, tol=POOL_CHECK_TOL, layers={})
+    for name, cache in pools.items():
+        t1 = time.perf_counter()
+        dv = {"k": cache["k"], "v": cache["v"]}
+        nblk = dv["k"].shape[0]
+        _fill_pools(dv, compile_fn, names=("k", "v"))
+        host = {k: t.cpu() for k, t in dv.items()}
+        t_fill = time.perf_counter() - t1
+        chunks = []
+        for s0 in range(1, nblk, BPR):
+            c = list(range(s0, min(s0 + BPR, nblk)))
+            chunks.append(c + c[:1] * (BPR - len(c)))
+        errs = []
+        for i in range(0, len(chunks), rows):
+            errs += errors(host, dv, chunks[i:i + rows])
+        badc = [i for i, e in enumerate(errs) if bad(e)]
+        blocks = []
+        for i in badc[:POOL_CHECK_LOCALIZE]:
+            c = sorted(set(chunks[i]))
+            for j in range(0, len(c), rows):
+                grp = c[j:j + rows]
+                blocks += [(b, e) for b, e in zip(grp, errors(host, dv, [[b] * BPR for b in grp])) if bad(e)]
+        _fill_pools(dv, compile_fn, zero=True, names=("k", "v"))
+        clean = [e for e in errs if not bad(e)]
+        report["layers"][name] = dict(
+            blocks=nblk, chunks=len(chunks), bad_chunks=[[chunks[i][0], max(chunks[i])] for i in badc],
+            bad_blocks=[b for b, _ in blocks], bad_block_errors=[[round(x, 6) for x in e] for _, e in blocks[:8]],
+            localized_chunks=min(len(badc), POOL_CHECK_LOCALIZE),
+            clean_max=[max((e[k] for e in clean), default=None) for k in range(3)],
+            fill_s=round(t_fill, 2), s=round(time.perf_counter() - t1, 2))
+        del host
+    report["s"] = round(time.perf_counter() - t0, 1)
+    badl = {n: r for n, r in report["layers"].items() if r["bad_chunks"]}
+    report["ok"] = not badl
+    if badl:
+        msg = "; ".join(f"{n}: {len(r['bad_chunks'])} bad 64-block chunks, blocks {r['bad_blocks'][:16]}"
+                        f"{' ...' if len(r['bad_blocks']) > 16 else ''} (chunks {r['bad_chunks'][:4]})"
+                        for n, r in badl.items())
+        e = RuntimeError(f"qsa decode pool check failed (rows {rows}, C {C}): the attention kernel reads wrong keys / "
+                         f"values in {len(badl)} of {len(pools)} QSA layers' pools: {msg}")
+        e.pool_check_report = report
+        raise e
+    worst = [max([r["clean_max"][k] or 0.0 for r in report["layers"].values()], default=0.0) for k in range(3)]
+    nblk = max([r["blocks"] for r in report["layers"].values()], default=0)
+    log(f"qsa decode pool check passed: {len(pools)} QSA layers x {nblk} blocks, every block read by the decode "
+        f"kernel (rows {rows}, C {C}) in {report['s']} s; largest row errors rel {worst[0]:.2e} |dm| {worst[1]:.2e} "
+        f"|dl|/l {worst[2]:.2e}")
+    return report
 
 
 def _partial_own(q12, Kf, Vf, mask):
@@ -2144,7 +2306,7 @@ def prefill_back(q, gate, groups, valid, cache, positions, block_table, kv_shard
     """Dense regime: `attention` (causal over own tokens). Sparse regime: masked attention over own tokens on the
     group mask, the NKI kernel (attn_impl "auto") or its torch reference (attn_impl "torch"); attn_impl "union_pd":
     plan 45's union back (`attention_union_pd`) at context buckets C >= UNION_PD_MIN_C (`union_pd_ok`), the NKI
-    masked scan below."""
+    masked scan below and at the two-half buckets (`union_pd_split`: the engine's split back stages serve those)."""
     T = q.shape[0]
     lbt = block_table.view(1, -1)
     pos = positions.view(1, T)
@@ -2180,6 +2342,16 @@ def union_pd_ok(C: int) -> bool:
             and union_pd_width(C // (Q.RATIO * KV_SHARDS)) <= UNION_PD_MAX_NL)
 
 
+def union_pd_split(C: int) -> bool:
+    """Static on the context bucket, plan 60: impl "union_pd" runs the union back in two key halves, a compiled region
+    per half (the engine's split back: program.py `_Builder.back_split_stages`, `prefill_back_h0` / `_h1`): sparse
+    buckets whose width `union_pd_width` is past one pass (UNION_PD_MAX_NL) and at most 2 x UNION_PD_MAX_NL (262,144
+    at kv_shards 2). `prefill_back` itself keeps the masked scan there (one region cannot hold both halves: j231 /
+    j235, `qsa_union_pd.union_half_outputs`)."""
+    return (not dense(C) and C >= UNION_PD_MIN_C
+            and UNION_PD_MAX_NL < union_pd_width(C // (Q.RATIO * KV_SHARDS)) <= 2 * UNION_PD_MAX_NL)
+
+
 def union_pd_width(NL: int) -> int:
     """The union prep kernel's group width for NL local groups: NL / 16 rounded up to a power of 2, times 16 (the
     kernel needs NL / 16 a power of 2: a 100k bucket's 12,800 groups at kv_shards 2 run as 16,384)."""
@@ -2187,48 +2359,92 @@ def union_pd_width(NL: int) -> int:
     return 16 * (1 << (w - 1).bit_length())
 
 
-def attention_union_pd(q, cache, lbt, positions, gmask, shard, ag, rs):
-    """`attention_masked_nki`'s signature and output by plan 45's union kernels (`qsa_union_pd.union_back` with the
-    engine's fixed build: UNION_PD_KT / _VARIANT / _OOB, shards = KV_SHARDS). Positions of the chunk are consecutive
-    (the engine's windows and chunks: start + arange(T)). A context bucket whose local group count NL is not 16 x a
-    power of 2 runs at `union_pd_width(NL)` groups: the bias padded with unselected groups (GROUP_BIAS) and the block
-    table with the NULL block; a padded group never enters a tile's union, so the result is the unpadded one."""
-    B, Tq, hl, D = q.shape
-    assert B == 1, "prefill: one request chunk"
+def _union_operands(gmask, lbt, positions, shard):
+    """The union back's operands at the prep's width: the group bias [Tq, NLp] bf16 (from a bool mask: with the row's
+    open group, `group_bias`) and the block table [1, NLp / GPB], both padded from the bucket's NL local groups to
+    NLp = `union_pd_width(NL)` (unselected groups, GROUP_BIAS; the NULL block): a padded group never enters a tile's
+    union, so the result is the unpadded one."""
+    Tq = positions.numel()
     LB = lbt.shape[-1]
     NL = LB * GPB
     NLp = union_pd_width(NL)
     if gmask.dtype == torch.bool:
         gmask = group_bias(gmask.reshape(1, Tq, NL), _UPD.open_group_local_ks(positions.view(1, Tq), shard, KV_SHARDS))
     gb = gmask.reshape(Tq, NL).to(torch.bfloat16)
+    lbt = lbt.reshape(1, LB)
     if NLp != NL:
         gb = torch.cat([gb, torch.full((Tq, NLp - NL), GROUP_BIAS, dtype=gb.dtype, device=gb.device)], 1)
-        lbt = torch.cat([lbt.reshape(1, LB), torch.zeros(1, NLp // GPB - LB, dtype=lbt.dtype, device=lbt.device)], 1)
+        lbt = torch.cat([lbt, torch.zeros(1, NLp // GPB - LB, dtype=lbt.dtype, device=lbt.device)], 1)
+    return gb, lbt
+
+
+def attention_union_pd(q, cache, lbt, positions, gmask, shard, ag, rs):
+    """`attention_masked_nki`'s signature and output by plan 45's union kernels (`qsa_union_pd.union_back` with the
+    engine's fixed build: UNION_PD_KT / _VARIANT / _OOB, shards = KV_SHARDS), one pass (`union_pd_ok`). Positions of
+    the chunk are consecutive (the engine's windows and chunks: start + arange(T)). A context bucket whose local group
+    count NL is not 16 x a power of 2 runs at `union_pd_width(NL)` groups (`_union_operands`)."""
+    B, Tq, hl, D = q.shape
+    assert B == 1, "prefill: one request chunk"
+    gb, lbt = _union_operands(gmask, lbt, positions, shard)
+    assert gb.shape[-1] <= UNION_PD_MAX_NL, (f"attention_union_pd: {gb.shape[-1]} local groups in one pass; two key "
+                                             f"halves run as the split back (prefill_back_h0 / _h1)")
     o, m, l = _UPD.union_kernel_outputs(_gather_q(q[0], ag), cache["k"], cache["v"], lbt, positions, gb, shard,
                                         KV_SHARDS, UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB)
     return _UPD.union_merge(o, m, l, Tq, ag, rs, q.dtype).view(B, Tq, hl, D)
 
 
-def union_pd_self_test(device, T: int, contexts, compile_fn=None, log=print) -> dict:
-    """Engine startup check of the union back at the engine's build (`attention_union_pd`): `qsa_union_pd.
-    union_pd_self_test` at T rows for each context C of `contexts` that runs the union (`union_pd_ok`), at the
-    kernels' shapes for C (the context of `union_pd_width` groups: a 100k bucket's kernels run at 131,072's;
-    alternately a chunk at that context's end on shard 1 and an unaligned one on shard 0), KV_SHARDS shards, KT
-    UNION_PD_KT. Raises RuntimeError on a mismatch; {} when no context runs the union."""
+def prefill_back_h0(q, groups, cache, positions, block_table, kv_shard, *, ag):
+    """The split back's first region (plan 60; `union_pd_split` buckets, one window): the KV head's q (`_gather_q`)
+    and key half 0's kernels at the one-pass shapes of C / 2 (`qsa_union_pd.union_half_outputs`, the engine's
+    build) -> (q12 [Tq, 12, D], o0, m0, l0: the padded partials), every one an output of the region. q [Tq, hl, D];
+    groups: the front's group mask / bias [1, Tq, NL]; block_table [C / (32 kv_shards)]."""
+    Tq = q.shape[0]
+    pos = positions.view(1, Tq)
+    gb, lbt = _union_operands(groups, block_table.view(1, -1), pos, kv_shard)
+    q12 = _gather_q(q, ag)
+    return (q12,) + tuple(_UPD.union_half_outputs(q12, cache["k"], cache["v"], lbt, pos, gb, kv_shard, 0, KV_SHARDS,
+                                                  UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB))
+
+
+def prefill_back_h1(q12, o0, m0, l0, gate, groups, cache, positions, block_table, kv_shard, o_w, *, ag, rs):
+    """The split back's second region (plan 60): key half 1's kernels, the exact join with half 0's partials
+    (`qsa_union_pd.union_half1_merged`), the scan's cross-shard merge (`union_merge`) and the output projection
+    (`Q.qsa_output`): `prefill_back`'s output for the window [Tq, hidden]. A row at position < C / 2 (nothing visible
+    in half 1) gets the C / 2 bucket's one-pass union bit for bit."""
+    Tq = q12.shape[0]
+    pos = positions.view(1, Tq)
+    gb, lbt = _union_operands(groups, block_table.view(1, -1), pos, kv_shard)
+    o, m, l = _UPD.union_half1_merged(q12, cache["k"], cache["v"], lbt, pos, gb, kv_shard, o0, m0, l0, KV_SHARDS,
+                                      UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB)
+    attn = _UPD.union_merge(o, m, l, Tq, ag, rs, q12.dtype).view(Tq, -1, q12.shape[-1])
+    return Q.qsa_output(attn, gate, o_w)
+
+
+def union_pd_self_test(device, T: int, contexts, compile_fn=None, log=print, windows: int = 1) -> dict:
+    """Engine startup check of the union back at the engine's build: `qsa_union_pd.union_pd_self_test` at T rows for
+    each context C of `contexts` that runs the union, at the kernels' shapes for C (the context of `union_pd_width`
+    groups: a 100k bucket's kernels run at 131,072's), KV_SHARDS shards, KT UNION_PD_KT. One pass (`union_pd_ok`,
+    `attention_union_pd`): alternately a chunk at that context's end on shard 1 and an unaligned one on shard 0.
+    Two halves (`union_pd_split`, 262,144 at kv_shards 2): the split form the engine serves (half 0's kernels in a
+    region, half 1's and the join in a second) on shallow, straddling and deep chunks on both shards against the host
+    fp32 reference, its rows below C / 2 bitwise the one-pass union of C / 2. windows > 1 (the engine's varlen
+    windows per step): also `windows` windows of T rows in one region at the widest one-pass context, the served
+    window back's region shape. Raises RuntimeError on a mismatch; {} when no context runs the union."""
     per = Q.RATIO * KV_SHARDS
-    shapes = tuple((T, Cp) for Cp in sorted({union_pd_width(C // per) * per for C in contexts if union_pd_ok(C)},
-                                            reverse=True))
+    shapes = tuple((T, Cp) for Cp in sorted({union_pd_width(C // per) * per for C in contexts
+                                             if union_pd_ok(C) or union_pd_split(C)}, reverse=True))
     if not shapes:
         return {}
     return _UPD.union_pd_self_test(device, shapes=shapes, shards=KV_SHARDS, kts=(UNION_PD_KT,), compile_fn=compile_fn,
-                                   log=log, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB)
+                                   log=log, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB, halves_mode="split",
+                                   windows=windows)
 
 
 # plan 48: `prefill_front` in pieces for the engine's front stages (program.py `front_split`, the "op" granularity
 # attribution): projection + owner-only cache write, K_S scores, fused selection: its calls, the fused path only.
 # Engine select impls of the fused sharded prefill front -> K_A's kernel (`local_topk512_nki`): "nki" today's K_A;
 # "nki_pf" plan 34's K_A' (`qsa_front_local512pf`, bf16 prefilter + K_A's exact rerun on a tile it does not certify;
-# gw = 8,192-column gathers; the same set per row). Decode fronts read qsa_decode_select, never this.
+# gw = PF_GATHER_W-column gathers; the same set per row). Decode fronts read qsa_decode_select, never this.
 SELECT_LOCAL = {"nki": "local", "nki_pf": "local_pf"}
 PF_MIN_C = 16384  # K_A' at context buckets C >= this only: a chunk below ~8k positions never certifies (plan 34, j169),
 #                   so the smaller buckets keep K_A (static per compiled graph; inside a larger bucket a window of short
@@ -2285,7 +2501,10 @@ def decode_front(x, w, cache, rope_tab, positions, block_tables, kv_shard, *, ag
     resident fp32 gid table (>= C / 16 entries). -> q, gate, groups [B, 1, 513 | 1], valid [B, 1, 2052 | 4].
     scores_impl "nki": the masked indexer values from the NKI scores kernel (`decode_masked_nki`, B <= 64), then
     `select_masked4` (int32 top-k: select "radix" or the B = 4 / 8 forms); select_impl "radix": the radix select kernel
-    + NKI counting (`decode_selection`)."""
+    + NKI counting (`decode_selection`). scores_impl "fused_pd" (kv_shards 2, plan 58): K_F + K_S
+    (`qsa_decode_front_pd.decode_front_pd`), the "nki" + "radix" outputs bit for bit (valid as bf16 0 / 1)."""
+    if scores_impl == "fused_pd":
+        return _FPD.decode_front_pd(x, w, cache, rope_tab, positions, block_tables, kv_shard, ag=ag, gid_tab=gid_tab)
     B = x.shape[0]
     pos = positions.view(B, 1)
     g_first = ((positions.long() + 1) // Q.RATIO - 1).clamp_min(0)
@@ -2323,3 +2542,6 @@ def pool_bytes(num_blocks: int, layers: int = 12, ring: int = Q.RATIO) -> int:
 # plan 45's union back (impl qsa_prefill_attn "union_pd", `attention_union_pd`); it imports this module, so it comes
 # last. Imported here, not at the first call: its NKI kernels must be defined before dynamo traces a region.
 from . import qsa_union_pd as _UPD  # noqa: E402
+
+# plan 58's fused PD decode front (it imports this module back; its kernels are defined at import time)
+from . import qsa_decode_front_pd as _FPD  # noqa: E402

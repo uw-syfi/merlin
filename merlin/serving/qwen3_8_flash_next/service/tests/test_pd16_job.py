@@ -11,6 +11,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -176,20 +177,94 @@ def test_profile_trigger_fires_in_the_warmup_only(tmp_path):
 
 
 def test_device_mem_reads_the_neuron_sysfs_counters(tmp_path):
-    for dev in ("neuron0", "neuron1"):
-        for core in ("neuron_core0", "neuron_core1"):
-            d = tmp_path / dev / core / "stats" / "memory_usage" / "device_mem"
-            (d / "model_code").mkdir(parents=True)
-            (d / "present").write_text(f"{100 + len(dev + core)}\n")
-            (d / "peak").write_text("300\n")
-            (d / "model_code" / "present").write_text("7\n")
-            (d / "model_code" / "peak").write_text("9\n")
-    m = J.device_mem(tmp_path)
-    assert m["cores"] == 4 and m["peak_max"] == 300 and m["present_max"] == 100 + len("neuron1neuron_core1")
-    assert m["per_core"]["neuron0/neuron_core0"]["categories"] == {"model_code": [7, 9]}
-    assert "categories" not in m["per_core"]["neuron1/neuron_core1"]
+    """Current bytes from each counter's `total` (job 224 read `present`: ~4 KB on a full core), summed over a
+    logical core's two physical cores, per pool its fullest core; the sampler's rows give the window max."""
+    for dev in range(2):
+        for pc in range(8):
+            d = tmp_path / f"neuron{dev}" / f"neuron_core{pc}" / "stats" / "memory_usage" / "device_mem"
+            for cat, v in (("tensors", 1000 * (dev + 1) + pc), ("model_code", 7)):
+                (d / cat).mkdir(parents=True)
+                (d / cat / "total").write_text(f"{v}\n")
+                (d / cat / "present").write_text("4096\n")
+                (d / cat / "peak").write_text("999999\n")
+            (d / "total").write_text(f"{1000 * (dev + 1) + pc + 7}\n")
+            (d / "present").write_text("4096\n")
+    pools = [dict(name="prefill0", chips=[0]), dict(name="decode", chips=[1]), dict(name="gone", chips=[5])]
+    m = J.device_mem(tmp_path, pools)
+    assert m["cores"] == 8 and m["max_gb"] == round((2006 + 2007 + 14) / 1e9, 3)
+    p0, dec = m["pools"]["prefill0"], m["pools"]["decode"]
+    assert p0["cores"] == 4 and p0["core"] == 3 and p0["max_gb"] == round((1006 + 1007 + 14) / 1e9, 3)
+    assert p0["tensors_max_gb"] == round((1006 + 1007) / 1e9, 3) and p0["min_gb"] == round((1000 + 1001 + 14) / 1e9, 3)
+    assert p0["categories_gb"] == {"model_code": round(14 / 1e9, 3), "tensors": round(2013 / 1e9, 3)}
+    assert dec["core"] == 7 and "gone" not in m["pools"]
+    assert "categories_gb" not in J.device_mem(tmp_path, pools, categories=False)["pools"]["decode"]
     assert J.device_mem(tmp_path / "missing") is None
+    rows = [dict(t=1.0, hbm=dict(decode=20.0)), dict(t=2.0, hbm=dict(decode=18.5, prefill0=17.0)), dict(t=3.0, hbm=None)]
+    assert J.hbm_window_max(rows) == dict(decode=20.0, prefill0=17.0)
+    assert J.hbm_window_max(rows, t0=1.5) == dict(decode=18.5, prefill0=17.0)
     assert J.export_profiles(tmp_path / "missing", deadline=0.0) == dict(ranks=0)
+
+
+def test_kill_client_tree_spares_the_service_session():
+    """The memory guard's stop: every descendant of the root dies except the service's own session."""
+    root = subprocess.Popen(["bash", "-c", "setsid sleep 300 & sleep 300 & sleep 300 & wait"])
+    try:
+        for _ in range(100):
+            kids = J._descendants(root.pid)
+            if len(kids) == 3:
+                break
+            time.sleep(0.05)
+        own = [q for q in kids if int(Path(f"/proc/{q}/stat").read_text().rsplit(")", 1)[1].split()[3]) == q]
+        assert len(kids) == 3 and len(own) == 1, kids  # setsid: its own session (the service's stand-in)
+        killed = J.kill_client_tree(own[0], root=root.pid)
+        assert sorted(killed) == sorted(set(kids) - set(own))
+        for _ in range(100):  # bash reaps the two killed sleeps; the other session's sleep lives on
+            if J._descendants(root.pid) == own:
+                break
+            time.sleep(0.05)
+        assert J._descendants(root.pid) == own
+    finally:
+        for q in J._descendants(root.pid) + own:
+            try:
+                os.kill(q, 9)
+            except OSError:
+                pass
+        root.kill()
+
+
+def test_memory_guard_fires_once_and_calls_back(monkeypatch):
+    """Sampler: the service tree's private bytes above guard_bytes -> guard_hit once, on_guard(hit) once; every row
+    carries the memory timeline (private, MemAvailable)."""
+    vals = iter([50, 120, 130])
+    monkeypatch.setattr(J, "_tree", lambda sid: [1, 2])
+    monkeypatch.setattr(J, "_private_bytes", lambda pid: next(vals) if pid == 1 else 0)
+    sm = J.Sampler(period=3600)
+    sm.sid, sm.guard_bytes = 99, 100
+    hits = []
+    sm.on_guard = hits.append
+    for _ in range(3):
+        sm.sample()
+    assert len(hits) == 1 and hits[0]["private_bytes"] == 120 and hits[0]["guard_bytes"] == 100
+    assert sm.guard_hit is hits[0] and sm.mem["private_peak"] == 130 and sm.private_now == 130
+
+
+def test_driver_memory_guard_stops_before_agentx(tmp_path):
+    """A guard below the fake service's own footprint: AgentX never starts, the kill says why, the job ends clean."""
+    oracle, control = _fake_oracle(tmp_path)
+    out = tmp_path / "out"
+    env = dict(os.environ, PYTHONPATH=str(ROOT), OMP_NUM_THREADS="1")
+    argv = [sys.executable, "-m", "merlin.serving.qwen3_8_flash_next.service.pd16_job", "--out", str(out),
+            "--service-module", "merlin.serving.qwen3_8_flash_next.service.tests.pd_fake_service",
+            "--env", "NEURON_RT_VISIBLE_CORES=0-11", "--env", "FLASHNEXT_RANK_THREADS=1", "--model-dir", "bytes",
+            "--oracle-dir", str(oracle), "--control", str(control), "--ready-timeout", "300", "--suites", "",
+            "--concurrency", "4", "--duration", "30", "--chips", "3", "--agentx-mock", "3", "--sample-period", "0.5",
+            "--mem-guard-gb", "0.001"]
+    r = subprocess.run(argv, env=env, cwd=str(tmp_path), capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    S = json.loads((out / "summary.json").read_text())
+    assert S["agentx"]["skipped"].startswith("memory guard before AgentX"), S["agentx"]
+    assert any(k.startswith("AgentX phase: memory guard") for k in S["kills"]), S["kills"]
+    assert S["args"]["mem_guard_gb"] == 0.001 and S["service_stop"]["returncode"] == 0
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -205,17 +280,22 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
             "--control", str(control), "--ready-timeout", "300", "--passkey-ctx", "3072,6144",
             "--passkey-tokens", "16", "--turn-ctx", "2048", "--turn-tokens", "24", "--al-tokens", "48",
             "--iso-n", "6", "--iso-shared", "3000", "--iso-tokens", "8", "--concurrency", "4", "--duration", "30",
-            "--chips", "3", "--agentx-mock", "3", "--sample-period", "1", "--al-band", "0.9,1.1", "--al-tol", "0.08"]
-    if mode == "async":
-        argv.append("--async-handoff")
+            "--chips", "3", "--agentx-mock", "3", "--sample-period", "1", "--al-band", "0.9,1.1", "--al-tol", "0.08",
+            "--job", "C", "--prediction", json.dumps(dict(tput_per_chip=100.0, go=90.0, kill=1.0, note="test"))]
+    if mode == "async":  # job C's hand-off: async, announced at "prefilled", GC in step with the pool
+        argv += ["--async-handoff", "--announce", "prefilled", "--gc-sync", "1"]
     r = subprocess.run(argv, env=env, cwd=str(tmp_path), capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     S = json.loads((out / "summary.json").read_text())
     assert not S.get("error"), (S.get("error"), r.stdout[-3000:])
     assert S["ready_s"] > 0 and S["layout"] == dict(decode_groups=2, prefill_pools=2)
+    assert S["job"] == "C" and S["prediction"]["tput_per_chip"] == 100.0 and S["prediction"]["concurrency"] == 144
     assert S["ready_info"]["pools"]["decode"]["mtp_selftest"]["ok"]  # the wiring (stub self-test on the fake)
     launch = json.loads((out / "launch.json").read_text())
     assert launch["env"]["FLASHNEXT_PD_MTP_SELFTEST"] == "report" and launch["env"]["FLASHNEXT_PD_DEBUG"] == "1"
+    announce = "prefilled" if mode == "async" else "arrival"
+    assert launch["env"]["FLASHNEXT_PD_ANNOUNCE"] == announce and S["ready_info"]["announce"] == announce
+    assert launch["env"]["FLASHNEXT_PD_GC_SYNC"] == ("1" if mode == "async" else "")
     su = S["suites"]
     o = su["oracle"]
     assert o["s3_passed"] and o["s2_passed"] and o["placement_ok"] and o["y1_equal_all"], o
@@ -229,6 +309,10 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
     assert sorted(pk["groups"]) == ["0", "1"] and [pk["groups"][g]["ctx"] for g in ("0", "1")] == [3072, 6144]
     mt = su["multiturn"]
     assert mt["mechanics_ok"] and mt["outputs_equal"], mt
+    assert mt["repeats_equal"] and mt["probes"] == [], mt  # the stub is deterministic: no divergence, no probe
+    for s in mt["sessions"]:
+        assert len(s["repeats"]) == J.TURN_REPEATS and s["at_divergence"] is None and s["margin_probe"] is None
+        assert s["self_consistent"] == dict(turn3=True, single=True) and s["digests"]["turn3"] == s["digests"]["single"]
     al = su["al"]
     r = al["real"]  # the stub's drafts are never right: exact acceptance commits one token per verify
     assert r["spec_delta"]["drafted_tokens"] == 2 * r["spec_delta"]["verify_steps"] > 0 and r["requests"] == 8
@@ -253,6 +337,11 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
     assert S["attribution"]["window_s"] > 0 and "admit_wait_ms" in S["attribution"]["decode_latency_ms_end"]
     rows = [json.loads(x) for x in (out / "state_samples.jsonl").read_text().splitlines()]  # persisted as sampled
     assert len(rows) >= len(json.loads((out / "state_timeline.json").read_text())) > 0
+    every = dict(decode=0, prefill0=0, prefill1=0) if mode == "sync" else dict(decode=1024, prefill0=128, prefill1=128)
+    for row in rows:  # every sample carries each pool's GC pause histogram and its sync interval
+        for name, g in [("decode", row["decode"]["gc"])] + [(n, row["prefill"][n]["gc"]) for n in ("prefill0",
+                                                                                                    "prefill1")]:
+            assert g["sync_every"] == every[name] and sum(g["hist"].values()) == g["n"], (name, g)
     spreads = []
     for n in ("prefill0", "prefill1"):
         steps = [e["step"] for row in rows for e in row["prefill"][n]["step_trace"]]
@@ -267,6 +356,11 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
         "profile_trigger.json") and ax["profile"] == dict(prefill0=None, prefill1=None)
     assert all(S["ready_info"]["pools"][n]["impls"] == {} for n in ("prefill0", "prefill1", "decode"))
     assert isinstance(S["attribution"]["prefill_trace"], dict)
+    sk = S["attribution"]["rank_skew"]  # Job E: every gathered step's host skew attributed, per pool
+    assert sorted(sk) == ["prefill0", "prefill1"] and all(v["steps"] == len([
+        e for row in rows for e in row["prefill"][n]["rank_spread"]]) > 0 for n, v in sk.items()), sk
+    assert all(abs(sum(x["share"] for x in v["slow_op"].values()) - 1) < 0.01 and v["host_skew_ms"] >= 0
+               for v in sk.values()), sk
     ah = S["attribution"]["async_handoff"]
     if mode == "async":  # the H2D question's readout: staged rounds, decode steps with and without staging, exports
         assert launch["env"]["FLASHNEXT_PD_ASYNC_HANDOFF"] == "1"
@@ -279,3 +373,204 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
     assert S["service_stop"]["returncode"] == 0
     # the stub model cannot retrieve keys: the passkey and isolation answers are the expected kills here
     assert any(k.startswith("passkey missing") for k in S["kills"])
+
+
+def test_decode_shape_check_keys_the_self_test_and_names_the_gap():
+    """decode_shapes: the AGENTX_PD16 decode pool's self-test key is (kv_shards, C, rows, num_blocks) with the engine's
+    own rows (max bucket x (k + 1)); a key with no device pass names the nearest passes (same pool, same rows)."""
+    from merlin.serving.qwen3_8_flash_next.service import decode_shapes as DS
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    p = PROFILES["AGENTX_PD16"]
+    dec = p.pool_profile("decode")
+    key = DS.shape_key(p)
+    assert key == (2, 262144, min(64, max(16, max(dec.decode_buckets) * 3)), dec.num_blocks)
+    assert DS.check(p, {key: "jX"}, {}) == dict(key=list(key), validated_by="jX", failed_by=None, gap=None)
+    bad = DS.check(p, {key: "jX"}, {key: "jF"})  # a recorded device failure wins over a pass
+    assert bad["failed_by"] == "jF" and bad["gap"] == f"decode self-test shape {key} FAILED on device (jF)"
+    from merlin.serving.qwen3_8_flash_next.neuron.ops.qsa_sharded import DECODE_KERNEL_ROWS, decode_self_test_rows
+
+    assert DS.DECODE_KERNEL_ROWS == DECODE_KERNEL_ROWS
+    for b, k in (((8,), 2), ((8, 10), 2), ((4,), 2), ((1, 4, 8), 0), ((32,), 2)):
+        assert DS.self_test_rows(b, k) == decode_self_test_rows(b, k), (b, k)
+    assert DS.FAILED[(2, 262144, 24, 24000)] == "j236" and DS.FAILED[(2, 262144, 30, 24577)] == "j233"
+    near = {(2, 262144, key[2], key[3] + 1): "jA", (2, 262144, 30 if key[2] != 30 else 24, key[3]): "jB",
+            (4, 262144, key[2], key[3]): "jC", (2, 131072, 12, 999): "jD"}
+    gap = DS.check(p, near)["gap"]
+    assert gap.startswith(f"decode self-test shape (kv_shards 2, C 262144, rows {key[2]}, num_blocks {key[3]})")
+    assert "(jA)" in gap and "(jB)" in gap and "jC" not in gap and "jD" not in gap
+    assert DS.shape_key(PROFILES["AGENTX_2CHIP"]) is None  # no P/D decode pool
+    assert all(len(k) == 4 and j.startswith("j") for k, j in DS.VALIDATED.items())
+    assert DS.VALIDATED[(2, 262144, 30, 24000)] == "j221 j227 j230"
+
+
+def test_decode_shape_gate_refuses_warns_or_skips(monkeypatch):
+    """pd16_job's gate before launch: auto is off for a fake service module and refuse for the real one; refuse
+    raises (no launch), warn flags the gap, a validated shape passes either way."""
+    from types import SimpleNamespace
+
+    from merlin.serving.qwen3_8_flash_next.service import decode_shapes as DS
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    key = DS.shape_key(PROFILES["AGENTX_PD16"])
+
+    def gate(mode, module=J.SERVICE_MODULE, validated=None):
+        monkeypatch.setattr(DS, "VALIDATED", {} if validated is None else validated)
+        S = dict(flags=[])
+        J.decode_shape_gate(SimpleNamespace(decode_shape_check=mode, service_module=module,
+                                            profile="AGENTX_PD16"), S)
+        return S
+
+    assert gate("auto", module="x.tests.pd_fake_service")["decode_shape"] == dict(mode="off")
+    with pytest.raises(RuntimeError, match="has no device pass.*--decode-shape-check warn"):
+        gate("auto")
+    with pytest.raises(RuntimeError):
+        gate("refuse")
+    S = gate("warn")
+    assert S["decode_shape"]["gap"] and S["flags"] == [f"decode shape not device-validated: {S['decode_shape']['gap']}"]
+    for mode in ("auto", "refuse", "warn"):
+        S = gate(mode, validated={key: "jZ"})
+        assert S["decode_shape"]["validated_by"] == "jZ" and S["flags"] == []
+    monkeypatch.setattr(DS, "FAILED", {key: "jF"})
+    with pytest.raises(RuntimeError, match=r"FAILED on device \(jF\)$"):  # warn does not run a known failure
+        gate("warn")
+
+
+@pytest.mark.parametrize("case", ["pass", "fail", "skipped", "crash"])
+def test_sim_self_test_gate(tmp_path, monkeypatch, case):
+    """pd16_job's simulated served decode self-test before launch, in a subprocess: a pass is recorded, a kernel
+    mismatch refuses the launch, a skip (no nki) or a crash of the check itself is a flag; off for a fake service."""
+    from types import SimpleNamespace
+
+    body = {"pass": 'print(json.dumps(dict(status="pass", key=[2, 262144, 24, 18433], seconds=45.0)))',
+            "fail": 'print(json.dumps(dict(status="fail", error="attention partials"))); sys.exit(1)',
+            "skipped": 'print(json.dumps(dict(status="skipped", reason="nki not importable")))',
+            "crash": 'raise SystemExit("boom")'}[case]
+    (tmp_path / f"fake_sim_{case}.py").write_text(f"import json, sys\n{body}\n")
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    a = SimpleNamespace(sim_self_test="auto", service_module=J.SERVICE_MODULE, profile="AGENTX_PD16",
+                        sim_self_test_module=f"fake_sim_{case}")
+    S = dict(flags=[])
+    if case == "fail":
+        with pytest.raises(RuntimeError, match="simulated served decode self-test failed: attention partials"):
+            J.sim_self_test_gate(a, S)
+    else:
+        J.sim_self_test_gate(a, S)
+    st = S["sim_self_test"]
+    assert st["status"] == {"crash": "error"}.get(case, case) and st["wall_s"] >= 0
+    assert (S["flags"] == []) == (case in ("pass", "fail"))
+    if case == "crash":
+        assert "boom" in st["tail"] and S["flags"][0].startswith("simulated decode self-test error")
+    S = dict(flags=[])
+    J.sim_self_test_gate(SimpleNamespace(**dict(vars(a), service_module="x.tests.pd_fake_service")), S)
+    assert S["sim_self_test"] == dict(status="off") and S["flags"] == []
+
+
+def test_sim_selftest_skips_without_nki():
+    """service/sim_selftest on a host without nki (this CPU venv): a skip, not a failure; with nki (the image) it
+    runs decode_self_test at the profile's shape (the image test test_sim_selftest_served_shape)."""
+    pytest.importorskip("torch")
+    try:
+        import nki  # noqa: F401
+        pytest.skip("nki importable: the image test covers the run")
+    except ImportError:
+        pass
+    from merlin.serving.qwen3_8_flash_next.service import sim_selftest
+
+    assert sim_selftest.run("AGENTX_PD16")["status"] == "skipped"
+
+
+@pytest.mark.parametrize("case", ["pass", "fail", "warn", "crash"])
+def test_pd_geometry_gate(tmp_path, monkeypatch, case):
+    """pd16_job's P/D record-geometry check before launch, in a subprocess: a pass is recorded, a mismatch refuses the
+    launch (warn: a flag), a crash of the check itself is a flag; off for a fake service."""
+    from types import SimpleNamespace
+
+    diff = [dict(field="state", name="gdn.0.win", prefill=None, decode=[[6, 2560], "float32"]),
+            dict(field="state", name="ple.1.conv", prefill=[[9, 10240], "bfloat16"], decode=[[12, 10240], "bfloat16"])]
+    body = {"pass": 'print(json.dumps(dict(status="pass", diff=[], state_entries=dict(prefill=73, decode=73))))',
+            "fail": f'print(json.dumps(dict(status="fail", diff={diff!r}))); sys.exit(1)',
+            "crash": 'raise SystemExit("boom")'}[{"warn": "fail"}.get(case, case)]
+    mod = f"fake_geom_{case}"
+    (tmp_path / f"{mod}.py").write_text(f"import json, sys\n{body}\n")
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    a = SimpleNamespace(pd_geometry_check="warn" if case == "warn" else "auto", service_module=J.SERVICE_MODULE,
+                        profile="AGENTX_PD16", pd_geometry_module=mod, model_dir="bytes")
+    S = dict(flags=[])
+    if case == "fail":
+        with pytest.raises(RuntimeError, match=r"P/D record geometry mismatch .*gdn\.0\.win: prefill None decode "
+                                               r"\[\[6, 2560\], 'float32'\]; ple\.1\.conv: prefill \[\[9, 10240\]"):
+            J.pd_geometry_gate(a, S)
+    else:
+        J.pd_geometry_gate(a, S)
+    g = S["pd_geometry"]
+    assert g["status"] == {"crash": "error", "warn": "fail"}.get(case, case) and g["wall_s"] >= 0
+    assert g["mode"] == ("warn" if case == "warn" else "refuse")
+    assert (S["flags"] == []) == (case in ("pass", "fail"))
+    if case == "warn":
+        assert S["flags"][0].startswith("P/D record geometry mismatch: gdn.0.win")
+    if case == "crash":
+        assert "boom" in g["tail"] and S["flags"][0].startswith("P/D record geometry check error")
+    S = dict(flags=[])
+    J.pd_geometry_gate(SimpleNamespace(**dict(vars(a), pd_geometry_check="auto",
+                                              service_module="x.tests.pd_fake_service")), S)
+    assert S["pd_geometry"] == dict(status="off") and S["flags"] == []
+
+
+def test_pd_geometry_module_runs_as_the_gate_does():
+    """The real module, as pd16_job runs it (python -m, one JSON line, exit 0 on pass) on the served profile."""
+    p = subprocess.run([sys.executable, "-m", J.PD_GEOMETRY_MODULE, "--profile", "AGENTX_PD16"], capture_output=True,
+                       text=True, timeout=600)
+    res = json.loads([ln for ln in p.stdout.splitlines() if ln.startswith("{")][-1])
+    assert p.returncode == 0 and res["status"] == "pass", (res, p.stderr[-2000:])
+
+
+def test_arena_readout_reports_refusals_and_high_water():
+    """Plan 57 Job D (arenas 4 x 20 GB): the summary states each arena's capacity and high water and the allocator's
+    refusals (backpressure, in the window and at the end) with the router's backpressure count and backlog wait."""
+    from merlin.serving.qwen3_8_flash_next.service.pd16_job import arena_readout
+    from merlin.serving.qwen3_8_flash_next.service.pd_arena import UNIT
+
+    cap = 20 * 10**9 // UNIT
+    st = lambda refused, bp, high: dict(router=dict(  # noqa: E731
+        arena=dict(capacity_units=cap, unit_bytes=UNIT, high_water_units=high, refused=refused),
+        counters=dict(backpressure=bp), latency_ms=dict(backlog_ms=dict(p50=3.0))))
+    out = arena_readout(st(2, 2, 100), st(7, 9, 19162))
+    assert (out["capacity_units"], out["refused"], out["refused_window"], out["backpressure_window"]) == (cap, 7, 5, 7)
+    assert out["capacity_gb"] == 20.0 and out["high_water_gb"] == round(19162 * UNIT / 1e9, 2) == 8.67
+    assert out["high_water_frac"] == round(19162 / cap, 3) and out["backlog_ms"] == dict(p50=3.0)
+    assert arena_readout({}, dict(router={})) is None
+
+
+def test_async_readout_reports_the_export_rounds():
+    """Plan 57 Job D: the hand-off readout states per prefill pool the export rounds next to the old counters
+    (cumulative, as j243's: exports, sync_exports) and the AgentX window's own deltas, rounds per export included."""
+    from merlin.serving.qwen3_8_flash_next.service.pd16_job import async_readout
+
+    dec = dict(async_handoff=dict(staging_bytes=1), pd={}, latency_ms={})
+    ax0 = dict(exports=10, sync_exports=0, rounds=12, spilled=1, max_rounds=2, max_chunks=21)
+    ax1 = dict(exports=110, sync_exports=0, rounds=162, spilled=31, max_rounds=4, max_chunks=21, latency_ms={})
+    out = async_readout(dict(decode=dec, prefill=dict(prefill0=dict(async_export=ax0))),
+                        dict(decode=dec, prefill=dict(prefill0=dict(async_export=ax1))))
+    p0 = out["prefill0"]
+    assert (p0["exports"], p0["sync_exports"], p0["max_chunks"], p0["rounds"], p0["rounds_per_export"],
+            p0["spilled_exports"], p0["max_rounds"]) == (110, 0, 21, 162, 1.473, 31, 4)
+    assert p0["window"] == dict(exports=100, sync_exports=0, rounds=150, spilled=30, pieces=0, exposed_s=0,
+                                rounds_per_export=1.5)
+    assert out["prefill1"]["window"]["exports"] == 0 and out["prefill1"]["rounds_per_export"] is None
+
+
+def test_async_readout_reports_the_export_pieces():
+    """export2: per prefill pool the piece budget, the longest piece, the window's pieces per round and the exposed
+    (after the step's regions) export ms per step."""
+    from merlin.serving.qwen3_8_flash_next.service.pd16_job import async_readout
+
+    dec = dict(async_handoff=dict(staging_bytes=1), pd={}, latency_ms={})
+    ax0 = dict(exports=10, rounds=12, pieces=300, exposed_s=1.5, piece_ms=4.0, max_piece_ms=4.2)
+    ax1 = dict(exports=110, rounds=162, pieces=6300, exposed_s=9.25, piece_ms=4.0, max_piece_ms=4.61,
+               latency_ms=dict(exposed_ms=dict(p50=12.0), pieces=dict(p50=60)))
+    p0 = async_readout(dict(decode=dec, prefill=dict(prefill0=dict(async_export=ax0))),
+                       dict(decode=dec, prefill=dict(prefill0=dict(async_export=ax1))))["prefill0"]
+    assert (p0["piece_ms"], p0["max_piece_ms"], p0["pieces_per_round"]) == (4.0, 4.61, 40.0)
+    assert p0["exposed_ms"] == dict(p50=12.0) and p0["pieces_per_step"] == dict(p50=60)
+    assert (p0["window"]["pieces"], p0["window"]["exposed_s"]) == (6000, 7.75)

@@ -77,7 +77,7 @@ import random
 import time
 from collections import OrderedDict
 
-from .prefix_cache import BLOCK, CLASS_COUNTERS, NGRAM_CTX, HostTier, PrefixCache
+from .prefix_cache import BLOCK, CLASS_COUNTERS, NGRAM_CTX, HostTier, PrefixCache, prefix_hashes
 from .scheduler import StepInfo, clip
 
 SNAP_MARGIN = 4  # S = 32 * floor((P - 4) / 32): consecutive chat turns share the prompt up to at least P - 1
@@ -102,7 +102,7 @@ def snapshot_depth(prompt_len: int) -> int:
 class Seq:
     __slots__ = ("rid", "request_id", "prompt", "max_new", "ignore_eos", "eos", "temperature", "top_k", "top_p",
                  "seed", "affinity", "req", "group", "target", "why", "done_prompt", "n_out", "depth", "snap_S",
-                 "cuts", "cands", "turn", "arrival_best", "arrival_step", "host_path", "memo")
+                 "cuts", "cands", "turn", "arrival_best", "arrival_step", "host_path", "memo", "adm", "phash")
 
     def __init__(self, rec: dict, step: int):
         self.rid = rec["rid"]
@@ -130,7 +130,9 @@ class Seq:
         self.arrival_best = 0
         self.arrival_step = step
         self.host_path = None  # host nodes of the restored prefix (a host-tier hit), linked at its snapshots
+        self.phash = None  # prefix_cache.prefix_hashes(prompt), on its first host re-match (HostTier.rematch)
         self.memo: dict = {}  # group -> [device version, device match, host version, host match] while waiting
+        self.adm = None  # admission detail (AgentXScheduler.admission_info): placement and the device / host hit split
 
     @property
     def in_prefill(self):
@@ -193,6 +195,15 @@ class AgentXScheduler:
         # host time of the snapshots after prefill chunks (_snapshot): the duplicate check, the eviction of a victim
         # (its host-tier spill included), the engine's snapshot copy and the trie insert
         self.chunk_wall = dict(find=0.0, evict=0.0, snapshot=0.0, insert=0.0)
+        # host time of admission's synchronous cache work: the host-tier restore (eng.new_request_host: the blocks and
+        # the slot filled from host memory) and the evictions that make room (their host-tier spills included)
+        self.admit_wall = dict(host_restore=0.0, evict=0.0)
+        # why the last _try_admit refused ("seqs": max_num_seqs, "kv": KV blocks, "slot": no state slot); Seq.adm
+        # (set at admission): why (placement), dev / host (restored depth from the device trie / the host tier: one of
+        # them is 0), dev_best (the device match then), restore (tokens filled from the host), arrival_best,
+        # wait_steps, away (a deeper prefix in another group), and for a moved request moved_from / moved_why /
+        # moved_depth / refused (the target's reason, "queue" when an earlier request there was refused)
+        self._refused = None
 
     def _slot_freer(self, g):
         eng = self.eng
@@ -254,7 +265,13 @@ class AgentXScheduler:
         if host:
             hv = tr.host.version if tr.host is not None else 0
             if m[2] != hv:
-                m[2], m[3] = hv, tr.host_match(s.prompt)
+                if m[2] is None or tr.host is None:
+                    m[3] = tr.host_match(s.prompt)
+                else:  # only the host trie's changes since the memo's version that can alter it re-walk the prompt
+                    if s.phash is None:
+                        s.phash = prefix_hashes(s.prompt)
+                    m[3] = tr.host.rematch(s.prompt, s.phash, m[2], m[3])
+                m[2] = hv
         return m[1], m[3]
 
     def _best_depth(self, s: Seq, g: int) -> int:
@@ -297,6 +314,7 @@ class AgentXScheduler:
 
     def _try_admit(self, s: Seq, g: int, allow_evict: bool):
         if len(self.running[g]) >= self.max_seqs:
+            self._refused = "seqs"
             return None
         eng = self.eng
         al = eng.alloc(g)
@@ -311,12 +329,14 @@ class AgentXScheduler:
         need = al.blocks_needed(0 if hent is not None else depth // BLOCK, total)
         pinned = (entry,) if entry is not None else ()
         if not self._fits(al.free_counts(), need):
+            self._refused = "kv"
             if not allow_evict:
                 return None
             rec = tr.reclaimable(pinned)
             if not self._fits([f + r for f, r in zip(al.free_counts(), rec)], need):
                 return None
             keep, hkeep = set(pinned) | self._targets(g), self._host_targets(g)
+            t_ev = time.perf_counter()
             while not self._fits(al.free_counts(), need):  # KV-block pressure: least recently used leaves only
                 victim = tr.victim(keep, leaves_only=True)
                 if victim is None:  # only queued requests' targets are left: evict one rather than stall admission
@@ -325,11 +345,15 @@ class AgentXScheduler:
                     self.counters["pinned_evictions"] += 1
                 tr.evict(victim, keep=hent, protect=hkeep)
                 self.counters["evictions_for_admission"] += 1
+            self.admit_wall["evict"] += time.perf_counter() - t_ev
         if not al.free_slots:  # state-slot pressure: move a slot snapshot into the bank, else evict by class
             if not allow_evict or not self._free_a_slot(g, pinned, hent):
+                self._refused = "slot"
                 return None
         if hent is not None:
+            t_h = time.perf_counter()
             r = eng.new_request_host(group=g, rid=s.rid, prefix=hent)
+            self.admit_wall["host_restore"] += time.perf_counter() - t_h
             tr.host.touch(hent, self.step_no)
             s.host_path = hent.path
             c = self.counters
@@ -346,6 +370,9 @@ class AgentXScheduler:
             tr.touch(entry, self.step_no)
         s.req, s.group, s.depth = r, g, depth
         s.done_prompt = depth
+        s.adm = dict(why=s.why, dev=0 if hent is not None else depth, host=depth if hent is not None else 0,
+                     dev_best=dev_depth, restore=depth if hent is not None else 0, arrival_best=s.arrival_best,
+                     wait_steps=self.step_no - s.arrival_step)
         self._plan_snapshots(s, depth)
         return depth
 
@@ -438,6 +465,8 @@ class AgentXScheduler:
         s.memo = {}
         if best_now > depth:
             c["placed_away"] += 1
+        if s.adm is not None:
+            s.adm.update(why=s.why, away=best_now if best_now > depth else 0)
         if s.affinity is not None:
             self.sticky[s.affinity] = g
             self.sticky.move_to_end(s.affinity)
@@ -462,22 +491,30 @@ class AgentXScheduler:
         another group instead of queueing (recomputing it costs less than the wait)."""
         admitted = []
         blocked = [False] * self.G
+        refused = [None] * self.G  # why each blocked group refused (admission_info: a moved request's reason)
         free_blocked = False
         for s in list(self.waiting):
             if s.target is not None:
                 g = s.target
-                if not blocked[g]:
+                tried = not blocked[g]
+                if tried:
                     depth = self._try_admit(s, g, allow_evict=True)
                     if depth is not None:
                         self._admitted(s, g, depth)
                         admitted.append((s.rid, g, depth))
                         continue
                     blocked[g] = True
-                if self._best_depth(s, g) >= WAIT_GAIN:
+                    refused[g] = self._refused
+                gd = self._best_depth(s, g)
+                if gd >= WAIT_GAIN:
                     continue
+                why0 = s.why
                 got = self._admit_anywhere(s, blocked)
                 if got is not None:
                     s.why = "moved"
+                    # the target group refused it (seqs / kv / slot), or an earlier request queued there was refused
+                    s.adm.update(moved_from=g, moved_why=why0, moved_depth=gd,
+                                 refused=refused[g] if tried else "queue")
                     self._admitted(s, *got)
                     admitted.append((s.rid, *got))
                 continue

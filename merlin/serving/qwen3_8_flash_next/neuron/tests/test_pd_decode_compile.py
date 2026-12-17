@@ -6,7 +6,7 @@ directory (neuronx-cc writes its log into the working directory).
 - plan 50's round-1 fused decode MoE kernel at EP32 (16 local experts) and T = 192 (verify / MTP pass 1: 8 groups x
   24 rows), 64 (MTP pass 2) and 256 (one slice of the bench's prefill);
 - the sharded QSA decode kernels at kv_shards 2, C 131k (16,384 local groups, 2,048 local blocks) and 262k (32,768 /
-  4,096: the task's max_context), the engine's pool of 18,433 blocks: scores and attention at 24 rows, the radix
+  4,096: the task's max_context), the engine's pool of 27,500 blocks: scores and attention at 24 rows, the radix
   values select at 32 rows (24 padded, `radix_launch_rows`), the counting threshold at 32 rows x 2,048 candidates
   (1,024 padded, `count_pad`), gid width 15 / 16.
 
@@ -23,7 +23,7 @@ import torch
 nki = pytest.importorskip("nki")
 pytestmark = pytest.mark.skipif(shutil.which("neuronx-cc") is None, reason="needs neuronx-cc (task image)")
 
-NB = 18433  # PD_DECODE_8C num_blocks
+NB = 27500  # PD_DECODE_8C num_blocks
 C = 131072
 ROWS = 24   # B8 x L3
 
@@ -103,8 +103,10 @@ def test_scores_kernel_compiles(C, tmp_path, monkeypatch):
         SH.configure(4)
 
 
-@pytest.mark.parametrize("C", [131072, 262144])
-def test_attn_kernel_compiles(C, tmp_path, monkeypatch):
+@pytest.mark.parametrize("C,lookup", [(131072, None), (262144, None), (262144, "gather"), (262144, "sep"),
+                                      (262144, "chunk"), (262144, "dma")])
+def test_attn_kernel_compiles(C, lookup, tmp_path, monkeypatch):
+    """The attention kernel as served (lookup None: `LOOKUP`) and with each block lookup (plan 56) at 262k."""
     Q, SH = _qsa()
     from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded_decode_nki as DK
 
@@ -117,7 +119,8 @@ def test_attn_kernel_compiles(C, tmp_path, monkeypatch):
         valid = torch.rand(ROWS, 1, (SH.K_SEL + 1) * 4, generator=g) > 0.5
         q12 = torch.randn(ROWS, 12, 256, generator=g).to(torch.bfloat16)
         args = SH.decode_attn_args(q12, cache, lbt, groups, valid)
-        _no_oob_skip(_compile(DK.qsa_decode_attn, args, tmp_path, monkeypatch), "attn")
+        fn = DK.qsa_decode_attn if lookup is None else DK.attn_variant(lookup)
+        _no_oob_skip(_compile(fn, args, tmp_path, monkeypatch), "attn")
     finally:
         SH.configure(4)
 

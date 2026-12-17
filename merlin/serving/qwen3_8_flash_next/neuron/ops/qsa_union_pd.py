@@ -15,6 +15,14 @@ runs with); the kernels take it as a static shape.
 
 PD_BACK = "union" is the back the stage-2 dispatch would serve ("scan": the masked scan, the named control).
 Positions of a chunk are consecutive (prefill: start + arange(T)), which the per-tile position base relies on.
+
+Two key halves (plan 60): the prep packs a slot as (g << 10) | word < 2^24, so one kernel pass takes at most MAX_NL =
+2^14 local groups (131,072 tokens at kv_shards 2). A context of 2 MAX_NL groups (the 262,144 bucket) runs the unchanged
+kernels once per key half at the one-pass shapes of C / 2 (`union_half_outputs`) and joins the two partial states
+exactly (`merge_halves`); a row with nothing visible in half 1 (every row at position < C / 2) keeps its half-0
+(o, m, l) bit for bit, which is the C / 2 bucket's one-pass result on the same rows. On the device the halves run in
+regions of their own (the split form: half 0's kernels, then half 1's with the join; j231 / j235): two kernel sets at
+identical shapes in one region share storage.
 """
 
 from __future__ import annotations
@@ -39,6 +47,7 @@ PD_OUT_BARRIER = True   # union_back: its output through an NKI HBM copy (the re
 PD_VARIANT = os.environ.get("QSA_UNION_PD_VARIANT", "pe")
 TR, HQ, PR, D = 10, 12, 120, 256
 MF, KMAX = 4, 5136      # qsa_union_pd_nki.MF / KMAX
+BIG, PADROW = 2.0 ** 22, (1 << 24) - 1  # qsa_union_pd_nki.BIG (unselected group bias) / PADROW
 RINGS = {1024: 4, 2048: 2}   # qsa_union_pd_nki.RINGS: trips per iteration by KT
 KERNELS = ("qsa_union_prep_pd", "qsa_union_plan_pd", "qsa_union_attn_pd")
 VARIANTS = {"full": 1, "nodma": 2, "gather": 3, "slots": 4, "pe": 5}  # qsa_union_attn_pd's variant shape [b, v]
@@ -52,6 +61,7 @@ VARIANTS = {"full": 1, "nodma": 2, "gather": 3, "slots": 4, "pe": 5}  # qsa_unio
 # oob_mode skip (never served); QSA_UNION_PD_OOB overrides it for every attention build of the process
 OOB_FORMS = {"sink": 1, "r3": 2, "gskip": 3, "act": 4, "actel": 5, "syncpk": 6}
 PD_OOB = os.environ.get("QSA_UNION_PD_OOB", "syncpk")
+MAX_NL = 1 << 14        # local groups per kernel pass: the prep's packed slot (g << WBITS) | word < 2^24 (WBITS 10)
 
 
 def _make_kernels():
@@ -214,6 +224,86 @@ def union_back(q, cache, lbt, positions, gmask, shard, ag, rs, shards: int | Non
     return union_merge(o, m, l, Tq, ag, rs, q.dtype, out_barrier).view(B, Tq, hl, Dh)
 
 
+def half_operands(lbt, positions, gb, shards: int, half: int):
+    """Key half `half` of a two-half context (NL = 2 NLh local groups, NLh <= MAX_NL): its block table columns
+    lbt [1, LB] -> [:, :LB / 2] or [:, LB / 2:], its positions [1, Tq] (half 1: shifted by 32 shards LB / 2: its local
+    block 0 is the shard's global block shards LB / 2, so every key position the plan kernel derives moves with the
+    rows' positions, kpos(g) - prel unchanged; pbase may go negative, exact in fp32 for |values| < 2^24) and its group
+    bias columns gb [Tq, NL] -> [:, :NLh] or [:, NLh:]. Only the plan kernel reads positions (pbase), the prep reads
+    the bias and the block table. Half 0's operands are the C / 2 bucket's one-pass operands on the same rows."""
+    LBh, NLh = lbt.shape[-1] // 2, gb.shape[-1] // 2
+    assert lbt.shape[-1] % 2 == 0 and NLh <= MAX_NL, f"two key halves of {gb.shape[-1]} local groups: each <= {MAX_NL}"
+    if half == 0:
+        return lbt[:, :LBh], positions, gb[:, :NLh]
+    return lbt[:, LBh:], positions - Q.BLOCK_SIZE * shards * LBh, gb[:, NLh:]
+
+
+def union_half_outputs(q12, k_pool, v_pool, lbt, positions, gb, shard, half: int, shards: int | None = None,
+                       kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None):
+    """One key half of the two-half back: `union_kernel_outputs` at the one-pass shapes of C / 2 on `half_operands`
+    (gb: the group bias [Tq, NL] at full width, bf16) -> its padded o, m, l.
+
+    On the device each half's kernel set runs in a compiled region of its own (the split form, plan 60): two kernel
+    sets at identical shapes in one region (one NEFF) share storage: half 1's attention never wrote the o / m / l the
+    region read (j225 / j231: group-bias bytes 0x4A804A80 there), with distinct entry names and artifacts too (j235,
+    form one 0/8); a region per half passed every self-test on every rank (j231 da, j235 split 8/8)."""
+    shards = shards or S.KV_SHARDS
+    lb, pos, g = half_operands(lbt.reshape(1, -1), positions.reshape(1, -1), gb, shards, half)
+    return union_kernel_outputs(q12, k_pool, v_pool, lb, pos, g, shard, shards, kt, kernels, variant, oob)
+
+
+def union_half1_merged(q12, k_pool, v_pool, lbt, positions, gb, shard, o0, m0, l0, shards: int | None = None,
+                       kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None):
+    """Half 1's kernels and the exact join with half 0's padded (o0, m0, l0) (`merge_halves`): the second region of
+    the split form (one kernel set; half 0's outputs are region inputs)."""
+    return merge_halves(o0, m0, l0, *union_half_outputs(q12, k_pool, v_pool, lbt, positions, gb, shard, 1, shards,
+                                                        kt, kernels, variant, oob))
+
+
+def union_kernel_outputs_halves(q12, k_pool, v_pool, lbt, positions, gmask, shard, shards: int | None = None,
+                                kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None):
+    """`union_kernel_outputs` over a context of NL = 2 NLh local groups, NLh <= MAX_NL (the 262,144 bucket at
+    kv_shards 2), by two passes of the unchanged kernels at the one-pass shapes of C / 2 (`union_half_outputs`),
+    joined by `merge_halves`; as ONE function: the host / simulator composition and the diagnostics' "one" form.
+    Never compile it as one device region (`union_half_outputs`: the halves share storage there, j231 / j235); the
+    engine serves the split form (`qsa_sharded.prefill_back_h0` / `_h1`, a region per half).
+
+    The group bias is built at full width first (from a bool mask: with the row's open group, as `union_glue`), then
+    split by columns (`half_operands`). Half 0's call is the C / 2 bucket's one-pass call on the same rows: the same
+    operands at the same shapes. A row with no visible key in half 1 (l1 = 0: every row at position < C / 2, whose
+    selection and open-group tail lie in half 0) keeps half 0's (o, m, l) bit for bit (`merge_halves`). A shallow
+    tile's half 1 has an empty union: one padding trip per tile (V = 0), written m = NEG, l = o = 0.
+
+    -> o [NTP + s, 120 * 256], m, l [NTP + s, 120] (fp32, the padded rows of `union_kernel_outputs`)."""
+    shards = shards or S.KV_SHARDS
+    Tq = q12.shape[0]
+    NL = lbt.shape[-1] * (Q.BLOCK_SIZE // Q.RATIO)
+    if gmask.dtype == torch.bool:
+        gmask = S.group_bias(gmask.reshape(1, Tq, NL), open_group_local_ks(positions.view(1, Tq), shard, shards))
+    gb = gmask.reshape(Tq, NL).to(torch.bfloat16)
+    h0 = union_half_outputs(q12, k_pool, v_pool, lbt, positions, gb, shard, 0, shards, kt, kernels, variant, oob)
+    return union_half1_merged(q12, k_pool, v_pool, lbt, positions, gb, shard, *h0, shards, kt, kernels, variant, oob)
+
+
+def merge_halves(o0, m0, l0, o1, m1, l1):
+    """Exact fp32 join of two partial softmax states over disjoint key sets, the kernels' (o, m, l) per (row, head):
+    o [N, 120 * 256], m, l [N, 120] (the algebra of the cross-shard `qsa_sharded._merge`).
+
+    Where l1 == 0 (half 1 saw no key: m1 = NEG, o1 = 0) the result is (o0, m0, l0) by a select, bit for bit; the exp
+    computed beside it is discarded (for such a row it may be exp(0)). Else m = max(m0, m1): the side holding m is
+    not scaled, the other is multiplied by exp(m_other - m) <= 1 in fp32 (0 for a side with no key: exp(NEG - m)).
+    A row with no key in either half keeps m = NEG, l = o = 0 (half 0's)."""
+    N = m0.shape[0]
+    c = m0 >= m1
+    m = torch.where(c, m0, m1)
+    s = torch.exp(torch.where(c, m1 - m0, m0 - m1))
+    l = torch.where(c, l0 + s * l1, s * l0 + l1)
+    o0v, o1v, sv = o0.view(N, PR, D), o1.view(N, PR, D), s[..., None]
+    o = torch.where(c[..., None], o0v + sv * o1v, sv * o0v + o1v)
+    e = l1 == 0
+    return torch.where(e[..., None], o0v, o).view(o0.shape), torch.where(e, m0, m), torch.where(e, l0, l)
+
+
 def union_merge(o, m, l, Tq: int, ag, rs, dtype, out_barrier: bool = PD_OUT_BARRIER):
     """The kernel's padded o / m / l -> this rank's heads [Tq, hl, D] in dtype: `qsa_sharded._merge` on all of their
     rows ((NTP + s) * 10 with the s sink rows, views), cut to Tq, then (device, out_barrier) an NKI HBM copy
@@ -266,6 +356,8 @@ def sparse_partials_ref(q12, Kf, Vf, gmask, positions, shard, shards: int, chunk
 
 
 UNION_TOL = {"rel_l2": 3e-3, "m_abs": 1e-3, "l_rel": 1e-3}
+HALF_TOL = {**UNION_TOL, "rel_l2": 1e-3}  # the two-half back against the host fp32 reference (plan 60)
+WINDOWS_TOL = 1e-2  # rel-L2 of the served window region's merged output (bf16) against the host (`_windows_check`)
 
 
 def partials_stats(o, m, l, ro, rm, rl) -> dict:
@@ -282,13 +374,14 @@ def partials_stats(o, m, l, ro, rm, rl) -> dict:
             **base}
 
 
-def check_partials(o, m, l, ro, rm, rl, what: str) -> dict:
-    """`partials_stats` against UNION_TOL plus the empty-row contract (m <= -1e28, l = o = 0); raises RuntimeError
-    with both sides on a mismatch."""
+def check_partials(o, m, l, ro, rm, rl, what: str, tol: dict | None = None) -> dict:
+    """`partials_stats` against tol (None: UNION_TOL) plus the empty-row contract (m <= -1e28, l = o = 0); raises
+    RuntimeError with both sides on a mismatch."""
+    tol = tol or UNION_TOL
     st = partials_stats(o, m, l, ro, rm, rl)
-    if not all(st[k] <= v for k, v in UNION_TOL.items()) or not st["finite"] or st["key_rows_differ"]:
+    if not all(st[k] <= v for k, v in tol.items()) or not st["finite"] or st["key_rows_differ"]:
         bad = (~torch.isclose(o, ro, rtol=1e-2, atol=1e-2)).any(-1).nonzero()[:4].tolist()
-        raise RuntimeError(f"qsa union pd self-test failed ({what}): {st}, tolerance {UNION_TOL}; first bad (row, "
+        raise RuntimeError(f"qsa union pd self-test failed ({what}): {st}, tolerance {tol}; first bad (row, "
                            f"head) {bad}; kernel m {m.flatten()[:4].tolist()} l {l.flatten()[:4].tolist()}, reference "
                            f"m {rm.flatten()[:4].tolist()} l {rl.flatten()[:4].tolist()}")
     e = ~(rl > 0)
@@ -341,6 +434,138 @@ def union_selection(positions, shard, NL: int, shards: int, seed: int = 7):
                 sel[r] = sel[r - 1]
         sel[r, n:] = False
     return sel
+
+
+def halves_selection(positions, shard, NL: int, shards: int, seed: int = 7):
+    """`union_selection` with key-half cases for a context of NL = 2 NLh local groups (plan 60): tile 1's disjoint
+    512-group sets (the largest union: 10 x 512 plus the open groups, up to 10 x 513) split between the halves, 256
+    from each where half 1 has that many visible groups (else the rest from half 0); tile 4's rows select only half-1
+    groups (512 random visible ones; nothing when none is visible), so half 1 holds a row's whole selection. Rows
+    with nothing, open groups only, rows empty on the shard and selections spanning both halves (the first and last
+    8 visible groups) come from `union_selection`."""
+    sel = union_selection(positions, shard, NL, shards, seed)
+    Tq = positions.numel()
+    NLh = NL // 2
+    pos = positions.reshape(Tq).long()
+    gid = local_group_ids_ks(NL, shard, shards).long()
+    nv = (4 * gid[None, :] + 3 <= pos[:, None]).sum(-1)
+    ar = torch.arange(NL)
+    g = torch.Generator().manual_seed(seed + 3)
+    for r in list(range(10, min(Tq, 20))) + list(range(40, min(Tq, 50))):
+        n = int(nv[r])
+        sel[r] = False
+        if r < 20:
+            hi = ar[NLh + r - 10:max(n, NLh):10][:256]
+            lo = ar[r - 10:min(n, NLh):10][:512 - len(hi)]
+            sel[r, torch.cat([lo, hi])] = True
+        elif n > NLh:
+            sel[r, NLh + torch.randperm(n - NLh, generator=g)[:512]] = True
+    return sel
+
+
+def halves_cases(T: int, C: int):
+    """(name, start, shard) of the two-half self-test at (T, C), C / 2 = H: chunks ending at H on shard 0 (the last
+    row's open group is half 1's local group 0 there, with no visible token) and unaligned on shard 1 (shallow: every
+    row bitwise the one-pass union of the C / 2 bucket), straddling H on both shards (shallow rows bitwise, the
+    others against the reference, half 1's pbase negative), deep chunks ending at 11 C / 16 (180,224 at 262k) on
+    shard 0 and 15 C / 16 (245,760) on shard 1, and one at the bucket's end on shard 1."""
+    H = C // 2
+    return (("shallow_s0", H - T, 0), ("shallow_s1", H - T - 1003, 1), ("straddle_s1", H - T // 2, 1),
+            ("straddle_s0", H - T // 2 + 7, 0), ("deep_s0", 11 * C // 16 - T, 0), ("deep_s1", 15 * C // 16 - T, 1),
+            ("end_s1", C - T, 1))
+
+
+def _bits_i32(t):
+    return t.contiguous().view(torch.int32)
+
+
+def _halves_check(T: int, C: int, shards: int, run_h, run_1, dv, host, nblk: int, g, device, what: str) -> dict:
+    """The two-half back at (T, C) on each `halves_cases` chunk with `halves_selection` masks: against the host fp32
+    reference at HALF_TOL (no row differing in having a key; empty rows m = NEG, l = o = 0), and its rows at
+    positions < C / 2 against the one-pass union of the C / 2 bucket on half 0's operands (run_1), bit for bit
+    (o, m, l). Raises RuntimeError with both sides on a mismatch."""
+    NL, LB = C // (Q.RATIO * shards), C // (Q.BLOCK_SIZE * shards)
+    H = C // 2
+    out = {}
+    for i, (name, start, sh) in enumerate(halves_cases(T, C)):
+        shard = torch.tensor([sh], dtype=torch.int64)
+        pos = torch.arange(start, start + T, dtype=torch.int64).view(1, T)
+        lbt = torch.randint(1, nblk, (1, LB), generator=g, dtype=torch.int32)
+        lbt[0, 1::7] = lbt[0, 0]                                         # repeated blocks
+        lbt[0, LB // 2 - 1] = lbt[0, LB // 2] = lbt[0, LB - 1] = nblk - 1  # the pool's last block at the halves' edges
+        sel = halves_selection(pos, shard, NL, shards, seed=T + C + i)
+        gb = group_bias_ks(sel, pos, shard, shards)
+        q12 = (torch.randn(T, HQ, Q.HEAD_DIM, generator=g) * 2.0).to(torch.bfloat16)
+        Kf = Q.gather_context(host["k"], lbt)[0, :, 0].float()
+        Vf = Q.gather_context(host["v"], lbt)[0, :, 0].float()
+        rm, rl, ro = sparse_partials_ref(q12, Kf, Vf, gb, pos, shard, shards)
+        del Kf, Vf
+        bits = _pack_mask(gb == 0)
+        qd, sd, pd = q12.to(device), shard.to(device), pos.to(device)
+        o, m, l = (t.cpu() for t in run_h(qd, dv["k"], dv["v"], lbt.to(device), pd, bits.to(device), sd))
+        st = check_partials(o, m, l, ro, rm, rl, f"{what}, two halves, {name} (start {start}, shard {sh})", HALF_TOL)
+        rows = pos.view(T) < H
+        st["shallow_rows"] = int(rows.sum())
+        if bool(rows.any()):
+            o1, m1, l1 = (t.cpu() for t in run_1(qd, dv["k"], dv["v"], lbt[:, :LB // 2].contiguous().to(device), pd,
+                                                 bits[:, :NL // 16].contiguous().to(device), sd))
+            diff = [int((_bits_i32(a[rows]) != _bits_i32(b[rows])).sum()) for a, b in ((o, o1), (m, m1), (l, l1))]
+            st["shallow_bit_diff"] = sum(diff)
+            if any(diff):
+                bad = (_bits_i32(o[rows]) != _bits_i32(o1[rows])).any(-1).nonzero()[:4].tolist()
+                raise RuntimeError(
+                    f"qsa union pd self-test failed ({what}, two halves, {name}: rows at position < {H} not bitwise "
+                    f"the one-pass union of the {H} bucket): differing elements o / m / l {diff}; first bad (row, head) "
+                    f"{bad}; two halves m {m[rows].flatten()[:4].tolist()} l {l[rows].flatten()[:4].tolist()}, one "
+                    f"pass m {m1[rows].flatten()[:4].tolist()} l {l1[rows].flatten()[:4].tolist()}")
+        out[name] = st
+    return out
+
+
+def _windows_check(T: int, C: int, W: int, shards: int, run_w, dv, host, nblk: int, g, device, what: str) -> dict:
+    """W windows of T rows at the one-pass shape (T, C) in one region (run_w: q [W, T, 12 / shards, D], block tables
+    [W, LB], positions [W, T], selection bits [W, T, NL / 8], shard -> [W T, 12 / shards, D] in q's dtype): window w
+    on its own block table, chunk (ending at C - (W - w) 1009, consecutive windows overlapping in depth as varlen
+    windows of different requests do) and `union_selection`; each window against the host fp32 reference merged as
+    the region merges (`qsa_sharded._merge`, the same stand-in collectives) within WINDOWS_TOL (the region's output
+    is rounded to q's dtype; the partials' own tolerance is the one-pass check's), no row differing in having a key.
+    A window whose kernels' outputs were shared with another window's differs by orders of magnitude (j225 / j231:
+    rel-L2 14.9 or inf). Raises RuntimeError on a mismatch."""
+    assert S.KV_SHARDS == shards, f"windows check: qsa_sharded's q gather / merge run at {S.KV_SHARDS} shards"
+    NL, LB = C // (Q.RATIO * shards), C // (Q.BLOCK_SIZE * shards)
+    hl = HQ // shards
+    shard = torch.tensor([1], dtype=torch.int64)
+    ag = lambda t: torch.cat([t] * shards, 0)  # noqa: E731 - the region's stand-ins
+    rs = lambda t: t[: t.shape[0] // shards] * 1.0  # noqa: E731
+    qs, lbts, poss, bitss, refs = [], [], [], [], []
+    for w in range(W):
+        start = C - T - (W - w) * 1009
+        pos = torch.arange(start, start + T, dtype=torch.int64).view(1, T)
+        lbt = torch.randint(1, nblk, (1, LB), generator=g, dtype=torch.int32)
+        lbt[0, 1::7] = lbt[0, 0]                                         # repeated blocks
+        lbt[0, LB // 2 + w] = nblk - 1                                   # the pool's last block
+        sel = union_selection(pos, shard, NL, shards, seed=T + C + 31 * w)
+        gb = group_bias_ks(sel, pos, shard, shards)
+        q = (torch.randn(T, hl, Q.HEAD_DIM, generator=g) * 2.0).to(torch.bfloat16)
+        Kf = Q.gather_context(host["k"], lbt)[0, :, 0].float()
+        Vf = Q.gather_context(host["v"], lbt)[0, :, 0].float()
+        rm, rl, ro = sparse_partials_ref(S._gather_q(q, ag), Kf, Vf, gb, pos, shard, shards)
+        del Kf, Vf
+        refs.append(S._merge(rm, rl, ro, ag, rs))                       # [T, hl, D] fp32
+        qs.append(q), lbts.append(lbt[0]), poss.append(pos[0]), bitss.append(_pack_mask(gb == 0))
+    out = run_w(torch.stack(qs).to(device), dv["k"], dv["v"], torch.stack(lbts).to(device),
+                torch.stack(poss).to(device), torch.stack(bitss).to(device), shard.to(device)).cpu().float()
+    st = {}
+    for w in range(W):
+        y, r = out[w * T:(w + 1) * T], refs[w]
+        rel = float((y - r).norm() / r.norm().clamp_min(1e-30))
+        keys = int(((y.abs().amax((-1, -2)) > 0) != (r.abs().amax((-1, -2)) > 0)).sum())
+        st[f"w{w}"] = {"rel_l2": rel, "key_rows_differ": keys}
+        if not (rel <= WINDOWS_TOL) or keys:
+            raise RuntimeError(f"qsa union pd self-test failed ({what}, window {w}): rel-L2 {rel:.3e} (tolerance "
+                               f"{WINDOWS_TOL}), rows differing in having a key {keys}; device "
+                               f"{y.flatten()[:4].tolist()}, host {r.flatten()[:4].tolist()}")
+    return {"rel_l2": max(v["rel_l2"] for v in st.values()), "key_rows_differ": 0, "windows": st}
 
 
 U10_J94 = 1065.0         # mean 10-row union of j94's real masks at kv_shards 2, end 90,112 (plan 45's re-shard)
@@ -422,10 +647,102 @@ def _unpack_bias(bits):
 
 
 SELF_TEST_SHAPES = ((2048, 131072), (128, 65536))
+PREP_DRAWS = 16          # startup draws of the prep kernel per shape (plan 56: its block lookup is a GpSimd gather)
+PREP_SEED = 5601
+
+
+def prep_draws(T: int, C: int, shards: int, n: int, seed: int = PREP_SEED, nblk: int = 60000) -> list:
+    """n seeded prep inputs at (T, C): [(tag, sel [T, NL] bool, lbt [1, NL / 8] int32)] (numpy). By draw i % 4: the
+    fitted causal masks (`fitted_selection`, j94's union curve) at scale 1 and 2, the adversarial `union_selection`,
+    iid ~512 groups per row; each with a random table of ids in [1, nblk)."""
+    NL = C // (Q.RATIO * shards)
+    rng = np.random.default_rng(seed + T + C)
+    out = []
+    for i in range(n):
+        kind = i % 4
+        if kind < 2:
+            sel = fitted_selection(T, C - 7 * i, i % 2, shards, NL, seed=seed + 100 + i, scale=1.0 + kind).numpy()
+        elif kind == 2:
+            pos = torch.arange(C - T - 3 * i, C - 3 * i).view(1, T)
+            sel = union_selection(pos, torch.tensor([i % 2]), NL, shards, seed=seed + 200 + i).numpy()
+        else:
+            sel = rng.random((T, NL)) < 512.0 / NL
+        lbt = rng.integers(1, nblk, (1, NL // 8)).astype(np.int32)
+        out.append((f"T{T}xC{C}.d{i}k{kind}", sel, lbt))
+    return out
+
+
+def prep_check(sel, lbt, rec, ucnt) -> dict:
+    """The prep kernel's records rec [NTP RT, 256] / union sizes ucnt [NTP, 1] (numpy) against the numpy model of
+    sel [T, NL] bool / lbt [1, NL / 8]: per tile the union's size, its group set, each slot's group row
+    lbt[g >> 3] 8 + (g & 7) and PADROW past the union. {} when right; else the counts, the bad rows read as g & 7 (a
+    block id read as 0) and the first bad tiles."""
+    T, NL = sel.shape
+    NT, NTP, K, RT = prep_geometry(T, NL)
+    W = np.zeros((NTP, NL), np.int64)
+    for t in range(NT):
+        for r in range(min(TR, T - TR * t)):
+            W[t] |= sel[TR * t + r].astype(np.int64) << r
+    U = (W > 0).sum(1)
+    bad = dict(ucnt=int((ucnt.reshape(NTP, -1)[:, 0] != U).sum()), sets=0, rows=0, rows_g7=0, pad=0, tiles=[])
+    rec = rec.reshape(NTP, RT * 128, 2)
+    for t in range(NTP):
+        u = int(U[t])
+        g, row = rec[t, :u, 1].astype(np.int64) >> 10, rec[t, :, 0].astype(np.int64)
+        if not np.array_equal(np.sort(g), np.nonzero(W[t])[0]):
+            bad["sets"] += 1
+            bad["tiles"].append(t)
+            continue
+        wrong = row[:u] != lbt[0][g >> 3].astype(np.int64) * 8 + (g & 7)
+        npad = int((row[u:] != PADROW).sum())
+        if wrong.any() or npad:
+            bad["rows"] += int(wrong.sum())
+            bad["rows_g7"] += int((row[:u][wrong] == (g[wrong] & 7)).sum())
+            bad["pad"] += npad
+            bad["tiles"].append(t)
+    bad["tiles"] = bad["tiles"][:8]
+    return bad if (bad["ucnt"] or bad["sets"] or bad["rows"] or bad["pad"]) else {}
+
+
+def prep_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, draws: int = PREP_DRAWS, compile_fn=None,
+                   prep=None, log=print) -> dict:
+    """Device startup check of the prep kernel alone (`qsa_union_prep_pd` at its built PREP_LOOKUP, the engine's
+    launch) on `draws` seeded inputs per (T, C) of `shapes` (`prep_draws`) against the numpy model (`prep_check`):
+    plan 56's many-draw guard on its in-kernel block lookup, the GpSimd gather form that read block 0 for some
+    selections in the decode attention. prep: the launcher (default: the device kernel on the LNC2 grid). Raises
+    RuntimeError naming the draw on a mismatch; returns the statistics."""
+    cf = compile_fn or (lambda f: f)
+    run = cf(prep or union_kernels()["qsa_union_prep_pd"])
+    n = 0
+    for T, C in shapes:
+        for tag, sel, lbt in prep_draws(T, C, shards, draws):
+            gb = torch.from_numpy(np.where(sel, 0.0, BIG).astype(np.float32)).to(torch.bfloat16)
+            rec, ucnt = run(gb.to(device), torch.from_numpy(lbt).to(device))
+            bad = prep_check(sel, lbt, rec.cpu().numpy(), ucnt.cpu().numpy())
+            if bad:
+                raise RuntimeError(f"qsa union pd prep self-test: draw {tag} (shards {shards}) differs from the "
+                                   f"numpy model: {bad}")
+            n += 1
+    out = dict(prep_draws=n, shapes=[list(s) for s in shapes])
+    log(f"qsa union pd prep self-test passed: {out}")
+    return out
+
+
+def pass_shapes(shapes, shards: int = 2) -> tuple:
+    """The prep kernel's launch shapes for the union back at `shapes` (T, C): C itself up to MAX_NL local groups; a
+    wider C runs as two key halves of C / 2's kernels (plan 60's split back: 262,144 at kv_shards 2 -> 131,072), so
+    its prep launches at C / 2 (the prep refuses NL > MAX_NL: packed slot values < 2^24). Deduplicated, in order."""
+    out = []
+    for T, C in shapes:
+        s = (T, C if C // (Q.RATIO * shards) <= MAX_NL else C // 2)
+        if s not in out:
+            out.append(s)
+    return tuple(out)
 
 
 def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD_KT,), compile_fn=None, log=print,
-                       cache=None, variant: str | None = None, oob: str | None = None) -> dict:
+                       cache=None, variant: str | None = None, oob: str | None = None,
+                       halves_mode: str = "split", windows: int = 1, prep_draws: int = PREP_DRAWS) -> dict:
     """Device startup check of the union back (prep, plan and attention at each KT of `kts`) at each (T, C) of
     `shapes` against the host fp32 reference (`sparse_partials_ref`) on adversarial causal selections
     (`union_selection`: an empty tile union on the shard, the largest union (10 disjoint 512-group sets), one 512-set
@@ -436,8 +753,20 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
     (device, empty: filled on the device, read back for the reference and zeroed again); None: pools of its own. The
     device inputs are the pools, q (bf16) and the selection as bits (a compiled region keeps its inputs alive).
     variant / oob: the attention's build (None: PD_VARIANT / PD_OOB; the P/D engine passes its fixed build,
-    `qsa_sharded.union_pd_self_test`). Raises RuntimeError with both sides on a mismatch; returns the statistics."""
+    `qsa_sharded.union_pd_self_test`). A shape of more than MAX_NL local groups (2 MAX_NL: 262,144 at kv_shards 2)
+    runs the two-half back on every `halves_cases` chunk (`_halves_check`: the host reference at HALF_TOL, and the
+    rows at position < C / 2 bitwise the one-pass union of the C / 2 bucket); stats keys "<T>x<C>_kt<KT>_<case>".
+    halves_mode "split" (the engine's form, `qsa_sharded.prefill_back_h0` / `_h1`): half 0's kernels in a region
+    (`union_half_outputs`), half 1's kernels and the join in a second (`union_half1_merged`); "one": both halves in
+    one region (`union_kernel_outputs_halves`; the diagnostics' form: it fails on the device, j231 / j235).
+    windows W > 1: also the served one-pass region shape (`_windows_check`): W windows of T rows at the widest
+    one-pass shape of `shapes` in ONE region, each window's kernels and the cross-shard merge (`union_merge`, single
+    rank stand-in collectives) as the engine's window back runs them, every window against the host reference.
+    First the prep kernel alone on `prep_draws` seeded inputs per shape (`prep_self_test`; 0: none). Raises
+    RuntimeError with both sides on a mismatch; returns the statistics."""
     cf = compile_fn or (lambda f: f)
+    prep = prep_self_test(device, pass_shapes(shapes, shards), shards, prep_draws, compile_fn, log=log) if prep_draws \
+        else None
     g = torch.Generator().manual_seed(2468)
     engine_pool = cache is not None
     if not engine_pool:
@@ -447,14 +776,53 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
     S._fill_pools(dv, compile_fn)
     host = {k: dv[k].cpu() for k in ("k", "v")}
     stats = {}
-    runs = {}
+    runs, runs_h, runs_w = {}, {}, {}
+    halves = any(C // (Q.RATIO * shards) > MAX_NL for _, C in shapes)
     for kt in kts:
         def dev_fn(q12, k, v, lbt, pos, bits, shard, kt=kt):
             return union_partials(q12, k, v, lbt, pos, _unpack_bias(bits), shard, shards, kt, variant=variant,
                                   oob=oob)
+
+        def dev_fn_h(q12, k, v, lbt, pos, bits, shard, kt=kt):
+            o, m, l = union_kernel_outputs_halves(q12, k, v, lbt, pos, _unpack_bias(bits), shard, shards, kt,
+                                                  variant=variant, oob=oob)
+            return union_attn_outputs(o, m, l, q12.shape[0])
+
+        def h0_fn(q12, k, v, lbt, pos, bits, shard, kt=kt):
+            return union_half_outputs(q12, k, v, lbt, pos, _unpack_bias(bits), shard, 0, shards, kt, variant=variant,
+                                      oob=oob)
+
+        def h1_fn(q12, k, v, lbt, pos, bits, shard, o0, m0, l0, kt=kt):
+            return union_attn_outputs(*union_half1_merged(q12, k, v, lbt, pos, _unpack_bias(bits), shard, o0, m0, l0,
+                                                          shards, kt, variant=variant, oob=oob), q12.shape[0])
+
+        def win_fn(q, k, v, lbt, pos, bits, shard, kt=kt):
+            ag = lambda t: torch.cat([t] * shards, 0)  # noqa: E731 - single-rank stand-ins of the KV group's
+            rs = lambda t: t[: t.shape[0] // shards] * 1.0  # noqa: E731 - all-gather / reduce-scatter
+            ys = []
+            for w in range(q.shape[0]):  # the engine's window back: per window glue, kernels, merge
+                o, m, l = union_kernel_outputs(S._gather_q(q[w], ag), k, v, lbt[w:w + 1], pos[w:w + 1],
+                                               _unpack_bias(bits[w]), shard, shards, kt, variant=variant, oob=oob)
+                ys.append(union_merge(o, m, l, q.shape[1], ag, rs, q.dtype))
+            return torch.cat(ys, 0)
         runs[kt] = cf(dev_fn)
-    for n, (T, C) in enumerate(shapes):
+        if windows > 1:
+            runs_w[kt] = cf(win_fn)
+        if halves and halves_mode == "split":
+            h0f, h1f = cf(h0_fn), cf(h1_fn)
+            runs_h[kt] = lambda *a, h0f=h0f, h1f=h1f: h1f(*a, *h0f(*a))
+        elif halves:
+            runs_h[kt] = cf(dev_fn_h)
+    n = -1
+    for T, C in shapes:
         NL, LB = C // (Q.RATIO * shards), C // (Q.BLOCK_SIZE * shards)
+        if NL > MAX_NL:
+            for kt in kts:
+                for name, st in _halves_check(T, C, shards, runs_h[kt], runs[kt], dv, host, nblk, g, device,
+                                              f"T {T}, C {C}, shards {shards}, KT {kt}").items():
+                    stats[f"{T}x{C}_kt{kt}_{name}"] = st
+            continue
+        n += 1
         shard = torch.tensor([1 if n % 2 == 0 else 0], dtype=torch.int64)
         start = C - T if n % 2 == 0 else C - T - 1003
         pos = torch.arange(start, start + T, dtype=torch.int64).view(1, T)
@@ -471,10 +839,19 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
             o, m, l = (t.cpu() for t in run(q12.to(device), dv["k"], dv["v"], lbt.to(device), pos.to(device),
                                              _pack_mask(gb == 0).to(device), shard.to(device)))
             stats[f"{T}x{C}_kt{kt}"] = check_partials(o, m, l, ro, rm, rl, f"T {T}, C {C}, shards {shards}, KT {kt}")
+    one = [(T, C) for T, C in shapes if C // (Q.RATIO * shards) <= MAX_NL]
+    if windows > 1 and one:
+        T, C = max(one, key=lambda tc: (tc[1], tc[0]))
+        for kt, run in runs_w.items():
+            stats[f"{windows}x{T}x{C}_kt{kt}_windows"] = _windows_check(
+                T, C, windows, shards, run, dv, host, nblk, g, device, f"{windows} windows x T {T}, C {C}, shards "
+                f"{shards}, KT {kt}, one region")
     if engine_pool:  # hand the engine its pools back as allocated: all zero
         S._fill_pools(dv, compile_fn, zero=True)
         if any(bool(t.cpu().any()) for t in dv.values()):
             raise RuntimeError("qsa union pd self-test: the engine's QSA pools are not zero after the test")
     log(f"qsa union pd self-test passed (shards {shards}, {nblk}-block {'engine' if engine_pool else 'test'} pools): "
         f"{stats}")
+    if prep is not None:
+        stats["prep"] = prep
     return stats

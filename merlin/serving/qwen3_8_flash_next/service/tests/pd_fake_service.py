@@ -25,7 +25,8 @@ def fake_pd16(options: dict) -> AgentXPD16Profile:
         "FAKE_PD16", pool_specs=(PoolSpec("prefill0", "prefill", pre, 1), PoolSpec("prefill1", "prefill", pre, 1),
                                  PoolSpec("decode", "decode", dec, 1)),
         bench_concurrency=8, arena_bytes=int(options.get("arena_units", 64)) * UNIT,
-        first_token=options.get("first_token", "decode"))
+        first_token=options.get("first_token", "decode"),
+        numa_place=bool(options.get("numa_place", False)))  # on: FLASHNEXT_NEURON_LS names the test's core table
 
 
 if __name__ == "__main__":

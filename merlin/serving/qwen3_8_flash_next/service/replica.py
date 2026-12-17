@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import lifecycle
+from . import host_budget, lifecycle
 from .agentx_scheduler import AgentXScheduler
 from .profiles import PROFILES
 from .protocol import join_records, parse_records
@@ -49,6 +49,8 @@ class RankSpec:
     pool: str = ""          # the group's name (P/D: prefill0 / prefill1 / decode)
     profile_obj: Any = None  # the group's engine profile object (P/D pools: derived profiles not in PROFILES)
     arenas: Any = None      # P/D: pd_arena.ArenaHandle per TP rank (the supervisor's hand-off arenas)
+    placement: Any = None   # P/D: (NUMA node, its CPUs) of the rank's core (numa_place), or None
+    ple_rings: Any = None   # P/D prefill pools: pd_arena.ArenaHandle per DP group (the supervisor's PLE ring memfds)
 
 
 def spec_profile(spec: RankSpec):
@@ -195,7 +197,18 @@ def warm_rank(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, shapes=Non
         log(msg)
 
     eng.progress = lambda name: beat(spec)  # every warm-up region call (a cold one compiles first)
-    eng.warmup(shapes, log=warm_log)
+    trim_s = None
+    if host_budget.warm_trims():  # plan 67's malloc policy: one shape at a time, then gc + malloc_trim(0)
+        trim_s = 0.0
+        for sh in shapes:
+            eng.warmup([sh], log=warm_log)
+            t = time.perf_counter()
+            gc.collect()
+            host_budget.malloc_trim()
+            trim_s += time.perf_counter() - t
+        log(f"warm-up trims: gc + malloc_trim after each of {len(shapes)} shapes, {trim_s:.1f} s")
+    else:
+        eng.warmup(shapes, log=warm_log)
     if failed:
         raise RuntimeError(f"{len(failed)} warmup shape(s) failed: {failed[:3]}")
     set_phase(spec, lifecycle.PHASE_RESET)
@@ -216,7 +229,16 @@ def warm_rank(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, shapes=Non
     t_gc = time.perf_counter()
     gc.collect()
     gc.freeze()
-    log(f"gc.freeze(): {gc.get_freeze_count()} objects in {1e3 * (time.perf_counter() - t_gc):.0f} ms")
+    from .pd_prefill_sched import GcMeter
+
+    n_frozen = gc.get_freeze_count()  # once: the stats emit reads GcMeter.frozen (a heap walk on CPython 3.14)
+    GcMeter.note_frozen(n_frozen)
+    log(f"gc.freeze(): {n_frozen} objects in {1e3 * (time.perf_counter() - t_gc):.0f} ms")
+    try:  # where the rank's private memory goes after warm-up (plan 62: ~5.6 GB per rank in job 224)
+        host_mem = host_budget.rank_memory()
+        log(host_budget.fmt_rank_memory(host_mem))
+    except Exception as e:  # noqa: BLE001 - a report never fails start-up
+        host_mem = dict(error=f"{type(e).__name__}: {e}")
     set_phase(spec, lifecycle.PHASE_READY)
     log(f"warm-up {warm_s:.0f}s ({len(shapes)} shapes); replica ready")
     ready = dict(config=ecfg.to_dict(), n_groups=eng.n_groups, warmup_s=warm_s,
@@ -225,7 +247,8 @@ def warm_rank(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, shapes=Non
                  pool_bytes=eng.pool_bytes, pid=os.getpid(),
                  visible_cores=os.environ.get("NEURON_RT_VISIBLE_CORES"),
                  root_comm_id=os.environ.get("NEURON_RT_ROOT_COMM_ID"),
-                 exec_barrier_disabled=os.environ.get("NEURON_RT_DISABLE_EXECUTION_BARRIER") == "1")
+                 exec_barrier_disabled=os.environ.get("NEURON_RT_DISABLE_EXECUTION_BARRIER") == "1",
+                 host_mem=host_mem, warm_trim_s=None if trim_s is None else round(trim_s, 2))
     ready.update(extra or {})
     return ready
 

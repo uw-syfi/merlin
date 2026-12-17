@@ -49,18 +49,35 @@ class ExtentAllocator:
         self.used = 0
         self.peak = 0
         self.high = 0  # highest unit ever allocated + 1 (the touched high-water mark)
+        self.low = self.capacity  # lowest unit ever allocated from the top (alloc(top=True))
         self.counters = dict(allocs=0, frees=0, refused=0)
 
-    def alloc(self, nbytes: int) -> tuple[int, int] | None:
-        """(byte offset, bytes) of a run of whole units holding nbytes, or None (backpressure)."""
+    def alloc(self, nbytes: int, top: bool = False) -> tuple[int, int] | None:
+        """(byte offset, bytes) of a run of whole units holding nbytes, or None (backpressure). top: the highest free
+        run that fits gives its top units (a prefill pool whose node holds the arena's high half: numa_place)."""
         n = units_for(nbytes, self.unit)
-        for s in self._starts:
+        for s in (reversed(self._starts) if top else self._starts):
             ln = self._lens[s]
             if ln >= n:
+                if top:
+                    self._take_top(s, ln, n)
+                    return (s + ln - n) * self.unit, n * self.unit
                 self._take(s, ln, n)
                 return s * self.unit, n * self.unit
         self.counters["refused"] += 1
         return None
+
+    def _take_top(self, s: int, ln: int, n: int) -> None:
+        if ln > n:
+            self._lens[s] = ln - n
+        else:
+            del self._starts[bisect.bisect_left(self._starts, s)]
+            del self._lens[s]
+        self._used[s + ln - n] = n
+        self.used += n
+        self.peak = max(self.peak, self.used)
+        self.low = min(self.low, s + ln - n)
+        self.counters["allocs"] += 1
 
     def _take(self, s: int, ln: int, n: int) -> None:
         i = bisect.bisect_left(self._starts, s)
@@ -112,7 +129,8 @@ class ExtentAllocator:
 
     def stats(self) -> dict:
         return dict(capacity_units=self.capacity, unit_bytes=self.unit, used_units=self.used, peak_units=self.peak,
-                    high_water_units=self.high, live_extents=len(self._used), free_runs=len(self._starts),
+                    high_water_units=self.high, top_water_units=self.capacity - self.low,
+                    live_extents=len(self._used), free_runs=len(self._starts),
                     largest_free_units=self.largest_free(), **self.counters)
 
 
@@ -194,6 +212,18 @@ def create(n: int, nbytes: int, name: str = "flashnext-pd-arena") -> list[Arena]
     return out
 
 
+# the PLE step-row rings of the prefill pools (neuron/engine/ple_host.SharedEmbed; ple_host.RING_FDS_ENV): one memfd per
+# DP group, owned by the supervisor like the arenas, its descriptors exported to every rank of the pool in this variable
+PLE_RING_ENV = "FLASHNEXT_PLE_RING_FDS"
+
+
+def create_rings(n: int, name: str) -> list[Arena]:
+    """n empty memfds (unmapped: a rank sizes and maps its group's ring, SharedEmbed) for one prefill pool's DP groups.
+    Never /dev/shm: j273's /dev/shm rings (30 MiB per group) overflowed the container's 64 MiB tmpfs and the writing
+    ranks died of SIGBUS in warm-up."""
+    return [Arena(i, 0, memfd_create(f"{name}{i}")) for i in range(n)]
+
+
 def handles(arenas: list[Arena], spawning: bool = True) -> list[ArenaHandle]:
     """Handles for the rank specs. spawning: called while a multiprocessing spawn pickles its arguments (DupFd
     passes the descriptor to the child); otherwise only the /proc path."""
@@ -225,14 +255,28 @@ def _identity(x):
     return x
 
 
-def attach(h: ArenaHandle) -> Arena:
-    """A rank's mapping of arena h."""
+def attach_fd(h: ArenaHandle) -> int:
+    """A rank's descriptor of h's memfd: the one the spawn passed (DupFd, detached once), else the /proc path's."""
     fd = None
     if h.dup is not None and hasattr(h.dup, "detach"):
         fd = h.dup.detach()
     if fd is None:
         fd = os.open(h.proc_path, os.O_RDWR)
-    return Arena(h.index, h.nbytes, fd).map()
+    return fd
+
+
+def attach(h: ArenaHandle) -> Arena:
+    """A rank's mapping of arena h."""
+    return Arena(h.index, h.nbytes, attach_fd(h)).map()
+
+
+def export_rings(rings) -> str | None:
+    """In a rank process (rank.prepare_rank_process): its pool's PLE ring handles -> their descriptors, comma-separated
+    in DP-group order, in PLE_RING_ENV for the engine (ple_host.SharedEmbed). None without rings."""
+    if not rings:
+        return None
+    os.environ[PLE_RING_ENV] = ",".join(str(attach_fd(h)) for h in rings)
+    return os.environ[PLE_RING_ENV]
 
 
 def touched_bytes(arena: Arena) -> int:

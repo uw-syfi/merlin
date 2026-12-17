@@ -10,6 +10,8 @@ test_pd_service.py through the real supervisor.
 
 from __future__ import annotations
 
+import collections
+import gc
 import json
 import os
 import random
@@ -177,6 +179,53 @@ def test_wire_geometry_from_pools_matches_pd_export_naming():
     assert set(names) == set(PR.names(["3"], ["0"], ["1"], mtp=True))
 
 
+def _role_geometry(ecfg, cfg, ple_window: int):
+    """pd_wire.geometry_from_pools of the StateManager pools this EngineConfig builds, on the meta device (plan 57's
+    service/pd_geometry.role_geometry: one KV head per QSA layer stands in, kv_rows is not compared)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.state import StateManager
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+
+    def lw_of(attn: bool, ple: bool) -> dict:
+        lw = {"kind": "qsa" if attn else "gdn"}
+        if attn:
+            lw["qsa"] = {"k_proj": torch.empty(qsa_ops.HEAD_DIM, 1, device="meta")}
+        if ple:
+            lw["ple"] = {}
+        return lw
+
+    w = {"layers": {i: lw_of(cfg.is_attention(i), i in cfg.ple_layer_ids) for i in range(cfg.num_hidden_layers)}}
+    if getattr(ecfg, "mtp", False) or getattr(ecfg, "load_mtp", False):
+        w["mtp"] = lw_of(True, False)
+    st = StateManager(ecfg, cfg, w, torch.device("meta"))
+    return pd_wire.geometry_from_pools(st.pools, ecfg.kv_shards, ple_window)
+
+
+def test_pd16_roles_report_one_record_geometry(tmp_path):
+    """j238 / plan 57's gate (service/pd_geometry, d6ce4c9): AGENTX_PD16's decode pool (G1's gdn_win / gdn_pend pools,
+    the PLE window's 12 PLE rows) reported 145 state entries against the prefill's 73 and was refused at ready. The
+    record geometry is pd_wire.STATE_POOLS with the PLE record rows (ple_window_rows of each role's EngineConfig): both
+    roles report the same kv layers, shards and state; without the PLE window term the decode's 12 rows still differ."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.synth_checkpoint import TEXT_CONFIG
+    from merlin.serving.qwen3_8_flash_next.reference.config import TextConfig
+
+    (tmp_path / "config.json").write_text(json.dumps(dict(text_config=TEXT_CONFIG)))
+    cfg = TextConfig.from_model_dir(str(tmp_path))
+    p = PROFILES["AGENTX_PD16"]
+    pe = EngineConfig(**p.pool_profile("prefill").engine_kwargs())
+    de = EngineConfig(**p.pool_profile("decode").engine_kwargs())
+    assert de.ple_window and de.impls.get("gdn_decode") == "g1" and not getattr(pe, "ple_window", False)
+    pg = _role_geometry(pe, cfg, pd_wire.ple_window_rows(pe))
+    dg = _role_geometry(de, cfg, pd_wire.ple_window_rows(de))
+    assert pd_wire.ple_window_rows(de) == de.mtp_k + 1 and pd_wire.ple_window_rows(pe) == 0
+    assert (pg["kv_layers"], pg["kv_shards"], pg["state"]) == (dg["kv_layers"], dg["kv_shards"], dg["state"])
+    assert len(pg["state"]) == 2 * sum(not cfg.is_attention(i) for i in range(cfg.num_hidden_layers)) + len(
+        cfg.ple_layer_ids)
+    raw = _role_geometry(de, cfg, 0)
+    assert [e for e in raw["state"] if e not in pg["state"]] == [
+        [n, [cfg.ple_conv_state_len + de.mtp_k + 1] + sh[1:], dt] for n, sh, dt in pg["state"] if n.startswith("ple.")]
+
+
 # ---------------------------------------------------------------------------------------------- retention trie
 def test_retention_trie_match_pin_evict():
     al = fake_alloc(group=0, kv_shards=2, num_blocks=64, tp=2, world=2)
@@ -240,9 +289,9 @@ def test_agentx_pd16_config_and_pools(monkeypatch, tmp_path):
     assert all(CORES_PER_CHIP * len(p["chips"]) == p["instances"] * p["world"] for p in pools)
     assert json.loads(json.dumps(cfg)) == cfg
     pre, dec = P.pool_profile("prefill"), P.pool_profile("decode")
-    assert pre.host_kv_bytes == 16 << 30 and pre.engine_kwargs()["pd_mtp"] and pre.sample_k == 64
+    assert pre.host_kv_bytes == 21 << 30 and pre.engine_kwargs()["pd_mtp"] and pre.sample_k == 64  # job C's tier
     assert max(dec.context_buckets) == 262144 and P.sample_k == min(pre.sample_k, dec.sample_k) == 20
-    assert (cfg["tp"], cfg["dp"], cfg["ep"], cfg["kv_shards"], cfg["max_num_seqs"]) == (4, 8, 32, 2, 8)
+    assert (cfg["tp"], cfg["dp"], cfg["ep"], cfg["kv_shards"], cfg["max_num_seqs"]) == (4, 8, 32, 2, 8)  # B10 out
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
 
     ep, ed = EngineConfig(**pre.engine_kwargs()), EngineConfig(**dec.engine_kwargs())  # both engines' validation
@@ -279,6 +328,7 @@ def test_agentx_pd16_without_decode_profile_fails_at_launch_not_import(monkeypat
 class Frontend:
     def __init__(self):
         self.tokens, self.reasons, self.admits, self.cancelled = {}, {}, {}, []
+        self.places = {}
         self.ready = None
 
     def set_ready_info(self, k, info):
@@ -292,8 +342,9 @@ class Frontend:
                 if reason is not None:
                     self.reasons[rid] = reason
         elif kind == "admit":
-            for rid, chip, cached in items:
+            for rid, chip, cached, place in items:
                 self.admits[rid] = (chip, cached)
+                self.places[rid] = place
         elif kind == "cancelled":
             self.cancelled.extend(items)
 
@@ -339,10 +390,16 @@ class Harness:
     # decode_blocks: 1,023 allocatable blocks (NULL and SINK excluded), so the decode pin budget (the blocks beyond one
     # max_context = 16k request's 513) leaves 510 blocks for retention matches; at <= 515 nothing may be pinned
     def __init__(self, arena_units=4096, first_token="decode", decode_seqs=4, decode_blocks=1025, accept_mode="real",
-                 prefill_blocks=513, al=None, decode_dp=1, async_handoff=False):
+                 prefill_blocks=513, al=None, decode_dp=1, async_handoff=False, prefill_host_units=0):
         pre2, dec = fake_pool_profiles(tp=1, dp=decode_dp, kv_shards=1, decode_seqs=decode_seqs,
                                        decode_blocks=decode_blocks, prefill_blocks=prefill_blocks, prefill_dp=2)
         pre1, _ = fake_pool_profiles(tp=1, dp=1, kv_shards=1, prefill_blocks=prefill_blocks)
+        if prefill_host_units:  # the prefill pools' host KV tier (units of the fake's UNIT_BYTES per rank)
+            from dataclasses import replace
+
+            from merlin.serving.qwen3_8_flash_next.service.tests.fake_engine import UNIT_BYTES
+
+            pre2, pre1 = (replace(p, host_kv_bytes=prefill_host_units * UNIT_BYTES) for p in (pre2, pre1))
         self.arenas = pd_arena.create(1, arena_units * pd_arena.UNIT)
         handles = pd_arena.handles(self.arenas, spawning=False)
         self.fe = Frontend()
@@ -406,12 +463,23 @@ class Harness:
             for sched, eng, _ in p.ranks:
                 assert not sched.live, (p.name, list(sched.live))
                 if p.role == "prefill":
-                    assert not sched.ready and not sched.exports
+                    assert not sched.ready and not sched.exports and not getattr(sched, "exporting", None)
+                else:  # FLASHNEXT_PD_ANNOUNCE=soft: no hint outlives its request
+                    assert not sched.soft_hints, (p.name, list(sched.soft_hints))
+                    assert all(nd.hints == 0 for tr in sched.tries for nd in _trie_nodes(tr)), p.name
         assert not self.failed, self.failed
 
     def close(self):
         for a in self.arenas:
             a.close()
+
+
+def _trie_nodes(tr):
+    stack = list(tr.root.children.values())
+    while stack:
+        nd = stack.pop()
+        stack.extend(nd.children.values())
+        yield nd
 
 
 @pytest.fixture(params=["sync", "async"])
@@ -481,13 +549,16 @@ def test_pd_prefill_step_trace_accounts_every_carrying_step(harness):
             assert 0 <= e["build_ms"] <= e["pw_ms"] <= e["step_ms"] and e["tgt_launch_ms"] == 0.0
             assert e["ac_find_ms"] + e["ac_evict_ms"] + e["ac_snapshot_ms"] + e["ac_insert_ms"] <= e["ac_ms"] + 1e-3
             assert e["cpu_ms"] >= 0 and e["gc_n"] >= 0 and e["profile"] is None and e["mtp_launch_ms"] is None
+            assert 0 <= e["restore_ms"] + e["admit_evict_ms"] <= e["sched_ms"] + 1e-2
         cw = sched.stats()["chunk_wall_s"]
         assert set(cw) == {"find", "evict", "snapshot", "insert"} and sched.counters["snapshots"] > 0
 
 
 def test_pd_prefill_rank_spread_and_region_timeline(harness, monkeypatch):
     """Every RANK_GATHER_EVERY carrying steps the ranks' rows are gathered (here a stand-in: this rank and a copy 5 ms
-    slower) into per-step wall spreads; one step in region_every keeps the engine's region timeline."""
+    slower, whose boundary also spent 7 ms more in host-tier restores) into per-step wall spreads and the host skew's
+    attribution (Job E: the copy is the slowest rank by host time, slow in restores); one step in region_every keeps
+    the engine's region timeline."""
     from merlin.serving.qwen3_8_flash_next.service import pd_prefill_sched as PS
 
     monkeypatch.setattr(PS, "RANK_GATHER_EVERY", 2)
@@ -496,7 +567,8 @@ def test_pd_prefill_rank_spread_and_region_timeline(harness, monkeypatch):
 
     def gather(rows):
         calls.append(len(rows))
-        return [rows, [[r[0], r[1] + 5.0] + r[2:] for r in rows]]
+        assert all(len(r) == len(PS.RANK_FIELDS) for r in rows)
+        return [rows, [[r[0], r[1] + 5.0] + r[2:9] + [r[9] + 7.0, r[10], r[11] + 7.0] + r[12:] for r in rows]]
 
     for pool in h.pools[:2]:
         for sched, _, _ in pool.ranks:
@@ -513,6 +585,12 @@ def test_pd_prefill_rank_spread_and_region_timeline(harness, monkeypatch):
         for e in sp:
             assert e["ranks"] == 2 and e["steps_agree"] and e["slow_rank"] == 1
             assert e["pw_max"] == e["pw_min"] + 5.0 == steps[e["step"]]["pw_ms"] + 5.0
+            assert e["host_slow_rank"] == 1 and e["slow_op"] == "restore" and e["slow_op_ms"] == 3.5, e
+            assert e["skew"]["restore"] == 3.5 and e["skew"]["pre_other"] == 0.0 == e["skew"]["between"], e
+            assert e["host_max"] - e["host_med"] == pytest.approx(3.5, abs=2e-3) and e["pre_max"] - e["pre_med"] == \
+                pytest.approx(3.5, abs=2e-3)
+            st = steps[e["step"]]
+            assert e["between_max"] == st["between_ms"] and set(e["skew"]) == set(PS.SKEW_OPS)
         rt = sched.stats()["region_trace"]
         assert rt is not None and rt["step"] in steps and [ev[3] for ev in rt["events"]] == ["fake_prefill",
                                                                                                "fake_head"]
@@ -614,6 +692,12 @@ def test_pd_multi_turn_hits_decode_retention_then_survives_eviction(harness):
     assert c["cd_hits"] == 1 and c["cd_tokens"] == 736  # decode kept turn 1's KV to 32 * floor(739 / 32)
     assert h.fe.admits[r2][1] == 672  # the prefill pool restored turn 1's snapshot (32 * floor((700 - 4) / 32))
     assert c["placed_sticky"] == 1
+    # the placement record (requests.jsonl `place`): router sticky, pool scheduler prefix, a device hit, no host
+    pl1, pl2 = h.fe.places[r1], h.fe.places[r2]
+    assert pl1["route"] == "least" and pl1["why"] == "free" and pl1["dev"] == pl1["host"] == 0
+    assert pl2["route"] == "sticky" and pl2["why"] == "prefix" and pl2["pool"] == pl1["pool"]
+    assert (pl2["dev"], pl2["host"], pl2["restore"], pl2["dev_best"]) == (672, 0, 0, 672)
+    assert pl2["chip"] == h.fe.admits[r2][0] and pl2["group"] == pl1["group"] and pl2["away"] == 0
     h.drain()
     # turn 3 with decode retention gone (forced c_d = 0): a full transfer, still exact
     dec = h.pools[2].sched
@@ -644,6 +728,8 @@ def test_pd_pool_migration_keeps_outputs_exact(harness):
     h.run([busy, r2])
     assert h.fe.tokens[r2] == pd_expected(p2, 10) and first_pool == 1
     assert h.fe.admits[r1][0] in (0, 1) and h.fe.admits[r2] == (2, 0)  # prefill1 (chip 2) recomputed everything
+    assert h.fe.places[r2]["pool"] == "prefill1" and h.fe.places[r2]["route"] == "least"
+    assert h.fe.places[r1]["pool"] == "prefill0"
     assert h.router.counters["cd_hits"] == 1  # decode retention still served turn 1's KV
     h.drain()
 
@@ -697,6 +783,106 @@ def test_pd_one_token_request_finishes_at_prefill_and_seeds_the_next_turn(harnes
     h.drain()
 
 
+def test_pd_announce_at_prefilled_pins_only_from_ready_to_import(harness, monkeypatch):
+    """FLASHNEXT_PD_ANNOUNCE=prefilled: the decode pool hears of a request only once its prefill is done, so while a
+    turn prefills the decode holds no announce and no pin for it; its retention match is taken then (turn 2: c_d >
+    0); a turn whose retention was evicted while it prefilled is a full transfer (c_d 0), exact either way. A
+    one-token request and a request cancelled while it prefills never reach the decode pool."""
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", "prefilled")
+    h = harness()
+    assert h.router.announce == "prefilled"
+    dec = h.pools[2].sched
+    assert not dec.rid_ordered
+    p1 = prompt_of(1100, 2100)
+    r1 = h.submit(p1, 30, affinity="a")
+    h.run([r1])
+    h.drain()
+    p2 = p1 + h.fe.tokens[r1] + prompt_of(1101, 3000)  # a long delta: several prefill steps
+    r2 = h.submit(p2, 20, affinity="a")
+    prefilling = 0
+    for _ in range(2000):
+        R = h.router.reqs.get(r2)
+        if r2 in h.fe.reasons or R is None:
+            break
+        if R.p_state == "prefill":
+            prefilling += 1
+            assert not R.announced and r2 not in dec.live and sum(dec.announced) == 0
+            assert all(sum(tr.pinned) == 0 for tr in dec.tries)
+        h.step()
+    assert prefilling > 1 and h.fe.tokens[r2] == pd_expected(p2, 20)
+    c = h.router.counters
+    assert c["cd_hits"] == 1 and c["cd_tokens"] == (2100 + 30 - 1) // 32 * 32
+    h.drain()
+    # turn 3: the retention evicted while it prefills -> full transfer
+    p3 = p2 + h.fe.tokens[r2] + prompt_of(1102, 500)
+    r3 = h.submit(p3, 12, affinity="a")
+    h.step()
+    assert not h.router.reqs[r3].announced
+    for tr in dec.tries:
+        while (v := tr.victim()) is not None:
+            tr.evict(v)
+    h.run([r3])
+    assert h.fe.tokens[r3] == pd_expected(p3, 12) and c["full_transfers"] == 2 and c["cd_hits"] == 1
+    # a one-token request ends at the prefill and a request cancelled in prefill: neither reaches the decode pool
+    announced = dec.counters["announced"]
+    r4 = h.submit(prompt_of(1103, 700), 1)
+    r5 = h.submit(prompt_of(1104, 6000), 50)
+    h.step()
+    h.cancel(r5)
+    h.run([r4])
+    h.drain()
+    assert h.fe.tokens[r4] == pd_expected(prompt_of(1103, 700), 1) and r5 in h.fe.cancelled
+    assert dec.counters["announced"] == announced and c["early_finish"] == 1
+
+
+@pytest.mark.parametrize("announce", ["arrival", "prefilled", "soft"])
+def test_pd_pins_held_through_the_prefill_wait_starve_decode(harness, announce, monkeypatch):
+    """Job 224 in miniature (no pin budget, to isolate the pins' lifetime): 4 sessions' turn 1 are retained on the
+    decode chip (63 blocks each); their turn 2s wait in prefill0's queue (admission held, as job 224's waited ~88 s)
+    while a fresh 12k-token request is prefilled on prefill1 and imported. Announced at arrival, the 4 waiting turn
+    2s pin 252 of the chip's 613 blocks: the fresh request (376 blocks) cannot be admitted while they wait. Announced
+    at "prefilled", nothing is pinned during the wait: the fresh request is admitted (evicting the tail of the
+    retention) and finishes; then the turn 2s finish on what is left of their matches (shorter c_d or a full
+    transfer), every output exact. Soft: as "prefilled" (its hints never pin; these 2,016-token matches are below
+    MATCH_MIN: not hinted)."""
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", announce)
+    h = harness(decode_seqs=8, decode_blocks=2 + 513 + 100, prefill_blocks=1025)
+    dec = h.pools[2].sched
+    for sched, _, _ in h.pools[2].ranks:
+        sched.pin_budget = [10 ** 9]
+    lanes = [prompt_of(1200 + i, 2000) for i in range(4)]
+    r1 = [h.submit(p, 40, affinity=f"l{i}", pd={"pool": 0}) for i, p in enumerate(lanes)]
+    h.run(r1)
+    h.drain()
+    assert dec.tries[0].cached_tokens == 4 * 2016
+    held = [(sched, sched.admit) for sched, _, _ in h.pools[0].ranks]
+    for sched, _ in held:
+        sched.admit = lambda: []
+    p2 = [p + h.fe.tokens[r] + prompt_of(1210 + i, 50) for i, (p, r) in enumerate(zip(lanes, r1))]
+    r2 = [h.submit(p, 10, affinity=f"l{i}", pd={"pool": 0}) for i, p in enumerate(p2)]
+    big = prompt_of(1220, 12000)
+    rb = h.submit(big, 20, pd={"pool": 1})
+    for _ in range(1500):
+        if rb in h.fe.reasons:
+            break
+        h.step()
+    if announce == "arrival":
+        assert rb not in h.fe.reasons and dec.tries[0].pinned == [4 * 63] and not dec.running[0]
+        assert [s.rid for s in dec.queue[0]] == [rb] and dec.counters["admit_waits"] > 0
+        return
+    assert h.fe.tokens[rb] == pd_expected(big, 20) and dec.tries[0].pinned == [0]
+    for sched, admit in held:
+        sched.admit = admit
+    h.run(r2)
+    for r, p in zip(r2, p2):
+        assert h.fe.tokens[r] == pd_expected(p, 10), r
+    c = h.router.counters
+    assert c["cd_hits"] + c["full_transfers"] == 4 + 1 + 4 and c["full_transfers"] >= 5
+    assert c["cd_tokens"] < 4 * 2016  # the fresh request's admission evicted (the tail of) some retention
+    h.drain()
+    assert dec.tries[0].pinned == [0]
+
+
 def test_pd_early_finish_off_keeps_one_token_requests_on_the_decode_path(harness, monkeypatch):
     monkeypatch.setenv("FLASHNEXT_PD_EARLY_FINISH", "0")
     assert not early_finish_enabled() and early_finish_enabled({})
@@ -712,10 +898,13 @@ def test_pd_early_finish_off_keeps_one_token_requests_on_the_decode_path(harness
     assert h.pools[2].sched.tries[0].cached_tokens == 672  # decode retained [0, 32 floor(700 / 32))
 
 
-def test_pd_cancel_at_every_stage_frees_everything(harness):
+@pytest.mark.parametrize("announce", ["arrival", "prefilled", "soft"])
+def test_pd_cancel_at_every_stage_frees_everything(harness, announce, monkeypatch):
     """Random cancels over a loaded service (small arena: a backlog; two decode slots: an import queue) hit every
     request state; afterwards nothing leaks (extents, prefill/decode requests, router entries), finished requests are
-    exact and cancelled ones streamed a prefix of their tokens."""
+    exact and cancelled ones streamed a prefix of their tokens. With FLASHNEXT_PD_ANNOUNCE=prefilled a request in
+    prefill is not announced yet ("prefill/announcing"), and its cancel still reaches the frontend."""
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", announce)
     h = harness(arena_units=16, decode_seqs=2, decode_blocks=257)
     h.router.early_finish = False  # one-token requests take the decode path too: more requests reach every stage
     rng = random.Random(9)
@@ -729,8 +918,12 @@ def test_pd_cancel_at_every_stage_frees_everything(harness):
     for _ in range(400):
         for rid in list(pending):
             R = h.router.reqs.get(rid)
-            if R is not None and not R.cancelling and rng.random() < 0.08:
-                stage = ("backlog" if R in h.router.backlog else f"{R.p_state}/{R.d_state}")
+            if R is None or R.cancelling:
+                continue
+            stage = ("backlog" if R in h.router.backlog else f"{R.p_state}/{R.d_state}")
+            # a stage not cancelled in yet is cancelled more eagerly: the coverage does not hinge on the step timing
+            # (export2's later releases keep requests longer in backlog / exporting)
+            if rng.random() < (0.5 if stage not in hit else 0.08):
                 hit.add(stage)
                 h.cancel(rid)
                 pending.remove(rid)
@@ -743,7 +936,124 @@ def test_pd_cancel_at_every_stage_frees_everything(harness):
         assert toks == pd_expected(p, m)[:len(toks)], rid
         if rid not in h.fe.cancelled:
             assert len(toks) == m and h.fe.reasons[rid] == "length", rid
-    assert {"prefill/announced", "backlog", "exporting/announced", "done/importing", "done/running"} <= hit, hit
+    if announce == "arrival":
+        assert {"prefill/announced", "backlog", "exporting/announced", "done/importing", "done/running"} <= hit, hit
+    else:  # the export waits for the decode's announced reply ("ready/announcing"): the cancels may miss its window
+        assert {"prefill/announcing", "backlog", "done/importing", "done/running"} <= hit, hit
+    cancelled = [r for r in reqs if r not in h.fe.reasons]
+    assert sorted(cancelled) == sorted(h.fe.cancelled), (cancelled, h.fe.cancelled)
+
+
+@pytest.mark.parametrize("announce", ["arrival", "prefilled", "soft"])
+def test_pd_multi_turn_sessions_under_kv_and_arena_pressure(harness, announce, monkeypatch):
+    """8 agent sessions x 3 turns, concurrent, over a decode chip whose KV holds ~4 sessions' histories and a small
+    arena (a backlog): retention is pinned, truncated by the pin budget, evicted for admission and re-matched. Every
+    turn finishes exactly, the router never fails (no stall, no progress watchdog), nothing leaks and no pin
+    outlives its request (nor a soft hint: Harness.drain). Announced at "prefilled" (or "soft"), no request in prefill
+    ever holds a decode announce or pin."""
+    _pressure(harness, announce, monkeypatch)
+
+
+def _pressure(harness, announce, monkeypatch) -> dict:
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", announce)
+    h = harness(arena_units=24, decode_seqs=4, decode_blocks=1 + 513 + 120, prefill_blocks=1025)
+    dec = h.pools[2].sched
+    rng = random.Random(17)
+    prompts = {i: prompt_of(1300 + i, rng.choice([1500, 2400, 3500])) for i in range(8)}
+    turn = dict.fromkeys(prompts, 0)
+    live = {h.submit(p, rng.choice([8, 24]), affinity=f"s{i}"): i for i, p in prompts.items()}
+    max_new = {}
+    for rid in live:
+        max_new[rid] = h.router.reqs[rid].rec["max_new"]
+    done = 0
+    for _ in range(8000):
+        if not live:
+            break
+        h.step()
+        if announce != "arrival":
+            for R in h.router.reqs.values():
+                if R.p_state == "prefill":
+                    assert not R.announced and R.rid not in dec.live, R.rid
+        for rid in [r for r in live if r in h.fe.reasons]:
+            i = live.pop(rid)
+            p = prompts[i]
+            assert h.fe.tokens[rid] == pd_expected(p, max_new[rid]), (i, turn[i])
+            done += 1
+            turn[i] += 1
+            if turn[i] < 3:
+                prompts[i] = p + h.fe.tokens[rid] + prompt_of(1400 + 10 * i + turn[i], rng.choice([200, 700]))
+                nrid = h.submit(prompts[i], rng.choice([8, 24]), affinity=f"s{i}")
+                max_new[nrid] = h.router.reqs[nrid].rec["max_new"]
+                live[nrid] = i
+    assert done == 24 and not live
+    c = h.router.counters
+    assert c["imports"] == 24 and c["cd_hits"] > 0 and not h.failed
+    assert c["backpressure"] > 0 and dec.counters["evictions_for_admission"] > 0
+    h.drain()
+    assert all(sum(tr.pinned) == 0 for tr in dec.tries) and sum(dec.announced) == 0
+    return dict(c, hinted=dec.counters["hinted"], hinted_evictions=dec.tries[0].counters["hinted_evictions"],
+                evictions=dec.tries[0].counters["evictions"])
+
+
+def test_pd_soft_announce_under_pressure_against_prefilled_and_arrival(harness, monkeypatch):
+    """The pressure test's 24 turns in each mode: soft hints the returning sessions' matches (each next turn arrives
+    as its previous one finishes), so its evictions take the sessions' last turns first: it transfers no more full
+    prompts than "prefilled" and reuses at least as many retained tokens; "arrival" pins through the prefill wait."""
+    got = {m: _pressure(harness, m, monkeypatch) for m in ("arrival", "prefilled", "soft")}
+    print({m: {k: c[k] for k in ("cd_hits", "cd_tokens", "full_transfers", "hinted", "hinted_evictions",
+                                  "evictions")} for m, c in got.items()})
+    s, p = got["soft"], got["prefilled"]
+    assert s["hinted"] > 0 and got["prefilled"]["hinted"] == got["arrival"]["hinted"] == 0
+    assert s["full_transfers"] <= p["full_transfers"] and s["cd_tokens"] >= p["cd_tokens"]
+    assert s["hinted_evictions"] < s["evictions"]
+
+
+@pytest.mark.parametrize("announce", ["prefilled", "soft"])
+def test_pd_soft_hint_keeps_queued_sessions_retention(harness, announce, monkeypatch):
+    """Job 224's queue wait with deep matches (no pin budget, to isolate eviction order): 4 sessions (A) retain
+    2,432 tokens each (>= MATCH_MIN), then 3 other sessions (B, never coming back) retain theirs, more recently used.
+    A's turn 2s wait in prefill0's queue while a fresh 6k-token request on prefill1 needs ~108 retained blocks.
+    "prefilled": least recently used first evicts A's (older) retention, so A's turn 2s import shorter matches. Soft:
+    A's matches are hinted at arrival, so B's go first and A's turn 2s import all 4 x 2,432 tokens; nothing is
+    pinned during the wait in either mode, the fresh request is admitted, every output is exact and no hint leaks."""
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", announce)
+    h = harness(decode_seqs=8, decode_blocks=2 + 513 + 100, prefill_blocks=1025)
+    dec = h.pools[2].sched
+    for sched, _, _ in h.pools[2].ranks:
+        sched.pin_budget = [10 ** 9]
+    la = [prompt_of(1500 + i, 2400) for i in range(4)]
+    lb = [prompt_of(1600 + i, 2400) for i in range(3)]
+    ra = [h.submit(p, 40, affinity=f"a{i}", pd={"pool": 0}) for i, p in enumerate(la)]
+    h.run(ra)
+    h.drain()
+    rb0 = [h.submit(p, 40, affinity=f"b{i}", pd={"pool": 0}) for i, p in enumerate(lb)]
+    h.run(rb0)
+    h.drain()
+    assert dec.tries[0].cached_tokens == 7 * 2432 and dec.tries[0].counters["evictions"] == 0
+    held = [(sched, sched.admit) for sched, _, _ in h.pools[0].ranks]
+    for sched, _ in held:
+        sched.admit = lambda: []
+    p2 = [p + h.fe.tokens[r] + prompt_of(1510 + i, 50) for i, (p, r) in enumerate(zip(la, ra))]
+    r2 = [h.submit(p, 10, affinity=f"a{i}", pd={"pool": 0}) for i, p in enumerate(p2)]
+    big = prompt_of(1620, 6000)
+    rbig = h.submit(big, 20, pd={"pool": 1})
+    h.run([rbig])
+    assert h.fe.tokens[rbig] == pd_expected(big, 20) and dec.tries[0].pinned == [0]
+    ev = dec.tries[0].counters["evictions"]
+    assert ev >= 100 and dec.counters["hinted"] == (4 if announce == "soft" else 0)
+    for sched, admit in held:
+        sched.admit = admit
+    cd0 = h.router.counters["cd_tokens"]
+    h.run(r2)
+    for r, p in zip(r2, p2):
+        assert h.fe.tokens[r] == pd_expected(p, 10), r
+    cd = h.router.counters["cd_tokens"] - cd0
+    if announce == "soft":
+        assert cd == 4 * 2432 and dec.tries[0].counters["hinted_evictions"] == 0
+    else:
+        assert cd <= 4 * 2432 - 32 * ev
+    h.drain()
+    assert not dec.soft_hints and dec.tries[0].pinned == [0]
 
 
 def test_pd_backpressure_waits_for_arena_space(harness):
@@ -1119,17 +1429,19 @@ def test_pd_async_import_rounds_join_after_the_final_and_cancel_while_importing(
 
 
 def test_pd_async_export_reads_back_inside_the_next_step_and_keeps_the_blocks_until_then():
-    """FLASHNEXT_PD_ASYNC_HANDOFF on the prefill pools: every export launches at the boundary and is read back and packed
-    inside that step (the stub builds the record at the read-back and asserts the request still holds its blocks: a
+    """FLASHNEXT_PD_ASYNC_HANDOFF on the prefill pools: every export launches and is read back and packed in the
+    step's pieces (export2's final form: no launch at the boundary; a read can carry into the next step, whose retire
+    then releases it) (the stub builds the record at the read-back and asserts the request still holds its blocks: a
     release before it would also hand them to the step's new requests); the exported acks follow the step; outputs
-    are exact. A chunk budget of 0 sends every export down the synchronous path instead, with the same outputs."""
+    are exact. A chunk budget of 0 without spill sends every export down the synchronous path instead, with the same
+    outputs."""
     for budget in (None, 0):
         h = Harness(async_handoff=True)
         try:
-            if budget is not None:
+            if budget is not None:  # spill off: the orders beyond the budget export synchronously
                 for p in h.pools[:2]:
                     for sched, _, _ in p.ranks:
-                        sched.exporter_async.max_chunks = budget
+                        sched.exporter_async.max_chunks, sched.exporter_async.spill = budget, False
             reqs = [(prompt_of(950 + i, n), m) for i, (n, m) in enumerate([(300, 5), (1000, 4), (77, 3), (2049, 6),
                                                                            (520, 2), (700, 7)])]
             rids = [h.submit(p, m) for p, m in reqs]
@@ -1140,10 +1452,567 @@ def test_pd_async_export_reads_back_inside_the_next_step_and_keeps_the_blocks_un
             if budget is None:
                 assert sum(a["exports"] for a in ax) > 0 and all(a["sync_exports"] == 0 for a in ax)
                 tr = [t for a in ax for t in a["trace"]]
-                assert tr and all(t["finish_ms"] >= 0 and t["exports"] >= 1 for t in tr)
+                assert tr and all(t["finish_ms"] >= 0 and (t["exports"] >= 1 or t.get("released", 0) >= 1)
+                                  for t in tr)
             else:
                 assert all(a["exports"] == 0 for a in ax)
                 assert sum(p.sched.async_export["sync_exports"] for p in h.pools[:2]) == len(reqs)  # the leaders
             h.drain()
         finally:
             h.close()
+
+
+def _export_harness(monkeypatch, cap: int, piece_s: float | None = None):
+    """The async hand-off harness with 2-block export chunks (kv_shards 1: a 64-token chunk) and `cap` units per step;
+    piece_s: the export2 piece budget (None: AsyncExport's default; 0: a round's readback in one piece, the old path)."""
+    from .pd_fake_engine import FakePDPrefillEngine
+
+    monkeypatch.setattr(FakePDPrefillEngine, "EXPORT_CHUNK", 2)
+    h = Harness(async_handoff=True)
+    for p in h.pools[:2]:
+        for sched, eng, _ in p.ranks:
+            sched.exporter_async.max_chunks, sched.exporter_async.chunk = cap, 2
+            if piece_s is not None:
+                sched.exporter_async.piece_s = piece_s
+            sched.step = _tagged_step(sched, eng)
+    return h
+
+
+def _tagged_step(sched, eng):
+    """sched.step that tags the stub engine with the step's number first (its export_rounds then merge one step's
+    launches into one round, as export2's final form launches a chunk per piece)."""
+    step = sched.step
+
+    def tagged(records):
+        eng.step_tag = sched.step_no + 1
+        return step(records)
+    return tagged
+
+
+def _export_pieces(h) -> dict:
+    """rid -> [(items read, items left)] of each export2 piece (the exporting core's FakeExportPacker logs them)."""
+    out = {}
+    for p in h.pools[:2]:
+        for _, eng, _ in p.ranks:
+            for rid, n, left in getattr(eng, "export_pieces", []):
+                out.setdefault(rid, []).append((n, left))
+    return out
+
+
+def _export_rounds(h) -> dict:
+    """rid -> the chunks of each of its export rounds (the exporting core's stub logs them)."""
+    out = {}
+    for p in h.pools[:2]:
+        for _, eng, _ in p.ranks:
+            for rid, k in getattr(eng, "export_rounds", []):
+                out.setdefault(rid, []).append(k)
+    return out
+
+
+def test_pd_async_export_spills_rounds_across_steps(monkeypatch):
+    """Plan 57 Job D: an export of more chunks than a step's units (max_chunks: a 64-block chunk one unit, a new
+    export's state slot one) launches in rounds at the next steps' boundaries, each read back inside its step (the
+    stub asserts at every round, read and finish that the request still holds its blocks). The exports in flight
+    continue first; no step launches more than max_chunks units; only a final round acks and releases; nothing
+    exports synchronously; outputs are exact; the counters (rounds, spilled, max_rounds) match the rounds launched."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_export import import_chunks
+
+    cap = 5
+    h = _export_harness(monkeypatch, cap)
+    try:
+        reqs = [(prompt_of(970 + i, n), m) for i, (n, m) in enumerate([(1000, 4), (300, 5), (77, 3), (2049, 6),
+                                                                       (130, 2), (700, 3)])]
+        rids = [h.submit(p, m) for p, m in reqs]
+        h.run(rids)
+        for rid, (p, m) in zip(rids, reqs):
+            assert h.fe.tokens[rid] == pd_expected(p, m), rid
+        ax = [p.sched.async_export for p in h.pools[:2]]  # the leaders (replicated: every group's exports)
+        assert all(a["sync_exports"] == 0 for a in ax) and sum(a["exports"] for a in ax) == len(reqs)
+        assert all(t["units"] <= cap for a in ax for t in a["trace"])
+        rounds = _export_rounds(h)
+        assert sorted(sum(v) for v in rounds.values()) == sorted(import_chunks(0, len(p), 1, 2) for p, _ in reqs)
+        assert all(v[0] <= cap - 1 and max(v) <= cap for v in rounds.values()), rounds
+        assert sum(a["rounds"] for a in ax) == sum(map(len, rounds.values()))
+        assert sum(a["spilled"] for a in ax) == sum(len(v) > 1 for v in rounds.values()) >= 4
+        assert max(a["max_rounds"] for a in ax) == max(map(len, rounds.values())) >= 7  # 2049: 33 chunks
+        h.drain()
+    finally:
+        h.close()
+
+
+@pytest.mark.parametrize("piece_s", [1e-9, 0.004])
+def test_pd_async_export_pieces_spill_across_steps(monkeypatch, piece_s):
+    """export2: the rounds of Job D's spill (cap 5, 2-block chunks) read back in time-boxed pieces between the step's
+    region launches (1e-9: one tensor per piece). The same rounds as the old path (piece_s 0), outputs exact; every
+    round is read inside its step (no round's items left at a step's end: each export's pieces end with 0 left
+    before its next round is launched); the counters: pieces per step, the longest piece, the exposed ms (after the
+    step's regions) per step, in the trace and the stats."""
+    # the 2049-token request's 7 rounds run while the 6k prompts keep the steps going (rounds of a step with no
+    # prefill rows are read whole: the alone path)
+    reqs = [(prompt_of(1970 + i, n), m) for i, (n, m) in enumerate([(2049, 6), (1000, 4), (300, 5), (130, 2),
+                                                                    (6000, 2), (6100, 2), (5900, 2)])]
+    got = {}
+    for ps in (0.0, piece_s):
+        h = _export_harness(monkeypatch, 5, ps)
+        try:
+            rids = [h.submit(p, m) for p, m in reqs]
+            h.run(rids)
+            for rid, (p, m) in zip(rids, reqs):
+                assert h.fe.tokens[rid] == pd_expected(p, m), rid
+            got[ps] = (sorted(map(tuple, _export_rounds(h).values())), _export_pieces(h),
+                       [pool.sched.async_export for pool in h.pools[:2]], h.pools[0].sched.stats()["async_export"])
+            h.drain()
+        finally:
+            h.close()
+    assert got[0.0][0] == got[piece_s][0]  # the same rounds: pieces change the readback only
+    assert got[0.0][1] == {}  # the old path: no pieces
+    pieces, ax, st = got[piece_s][1:]
+    from .pd_fake_engine import FakeExportPacker
+
+    rounds = _export_rounds(h)
+    for rid, ps in pieces.items():
+        assert all(n >= 1 for n, _ in ps)
+        items = sum(n for n, _ in ps)
+        assert items == FakeExportPacker.ITEMS * sum(rounds[rid]) + 1, (rid, items)  # every chunk + the state slot
+        if piece_s < 1e-6:  # one tensor per piece, but a step with no prefill rows reads a round whole (alone)
+            assert all(n == 1 or left == 0 for n, left in ps), (rid, ps)
+        assert sum(left == 0 for _, left in ps) == len(rounds[rid])  # each round read to its end in its step
+    r0 = min(pieces)  # the 2049-token request: 33 chunks in 7 rounds over 7 steps, every one inside a prefill step
+    assert len(rounds[r0]) == 7
+    if piece_s < 1e-6:
+        assert all(n == 1 for n, _ in pieces[r0]) and len(pieces[r0]) == FakeExportPacker.ITEMS * 33 + 1
+    np_, nr = sum(a["pieces"] for a in ax), sum(a["rounds"] for a in ax)
+    assert np_ > nr if piece_s < 1e-6 else np_ > 0
+    tr = [t for a in ax for t in a["trace"]]
+    assert all({"pieces", "max_piece_ms", "exposed_ms"} <= set(t) for t in tr) and sum(t["pieces"] for t in tr) > 0
+    assert {"piece_ms", "pieces", "max_piece_ms", "exposed_s"} <= set(st) and st["piece_ms"] == round(1e3 * piece_s, 3)
+    assert {"exposed_ms", "pieces"} <= set(st["latency_ms"])
+
+
+def test_pd_async_export_cap_boundary(monkeypatch):
+    """The unit budget at its edge (max_chunks 4, 2-block chunks, one request at a time): an export of 3 chunks (+ its
+    state slot = 4 units) is one round; 4 chunks spill the last to the next step ([3, 1]); 5: [3, 2]."""
+    h = _export_harness(monkeypatch, 4)
+    try:
+        for i, (n, want) in enumerate([(150, [3]), (192, [3]), (193, [3, 1]), (256, [3, 1]), (257, [3, 2])]):
+            before = _export_rounds(h)
+            p = prompt_of(980 + i, n)
+            rid = h.submit(p, 2)
+            h.run([rid])
+            assert h.fe.tokens[rid] == pd_expected(p, 2)
+            new = [v for r, v in _export_rounds(h).items() if r not in before]
+            assert new == [want], (n, new)
+        ax = [p.sched.async_export for p in h.pools[:2]]
+        assert sum(a["spilled"] for a in ax) == 3 and sum(a["sync_exports"] for a in ax) == 0
+        h.drain()
+    finally:
+        h.close()
+
+
+@pytest.mark.parametrize("piece_s", [0.0, 1e-9])
+def test_pd_async_export_cancel_between_rounds(monkeypatch, piece_s):
+    """A cancel that arrives while a request's export is between rounds drops it: its blocks and slot return (drain),
+    no record is acked, and the next request exports and decodes exactly. export2 (piece_s 1e-9: a tensor per
+    piece): the dropped export's packer reads nothing after the cancel (its last piece was before it)."""
+    h = _export_harness(monkeypatch, 3, piece_s)
+    try:
+        r1 = h.submit(prompt_of(990, 2049), 5)
+        for _ in range(2000):
+            if any(sched.exporting for p in h.pools[:2] for sched, _, _ in p.ranks):
+                break
+            h.step()
+        else:
+            raise AssertionError("the export never spilled")
+        before = len(_export_pieces(h).get(r1, []))
+        assert (before > 0) == (piece_s > 0)
+        h.cancel(r1)
+        h.run([r1])
+        assert r1 in h.fe.cancelled and r1 not in h.fe.reasons
+        pieces = _export_pieces(h).get(r1, [])
+        assert len(pieces) <= before + 3 * 2 * 3, pieces  # at most the round of the step the cancel crossed
+        assert not pieces or pieces[-1][1] == 0 or len(pieces) == before  # no half-read round left behind
+        p2 = prompt_of(991, 300)
+        r2 = h.submit(p2, 3)
+        h.run([r2])
+        assert h.fe.tokens[r2] == pd_expected(p2, 3)
+        h.drain()
+    finally:
+        h.close()
+
+
+def test_gc_meter_summary_never_walks_the_frozen_heap(monkeypatch):
+    """Plan 66: GcMeter.summary() runs in the leaders' 0.5 s stats emit; gc.get_freeze_count() there walked ~1.07 M
+    frozen objects on CPython 3.14 (~142 ms per prefill step boundary, ~30 ms per decode step). It reports the count
+    stored once after warm_rank's gc.freeze(), never calls get_freeze_count, and takes < 1 ms with 1 M objects
+    frozen."""
+    import gc
+    import time
+
+    from merlin.serving.qwen3_8_flash_next.service.pd_prefill_sched import GcMeter
+
+    keep = [[] for _ in range(1_000_000)]  # gc-tracked objects
+    old = GcMeter.frozen
+    gc.freeze()
+    try:
+        n = gc.get_freeze_count()
+        assert n >= 1_000_000
+        GcMeter.note_frozen(n)
+
+        def walk():
+            raise AssertionError("summary() called gc.get_freeze_count()")
+
+        monkeypatch.setattr(gc, "get_freeze_count", walk)
+        m = GcMeter.get()
+        m.summary()
+        t = []
+        for _ in range(20):
+            t0 = time.perf_counter()
+            out = m.summary()
+            t.append(time.perf_counter() - t0)
+        assert out["frozen"] == n and min(t) < 1e-3, (out["frozen"], n, min(t))
+    finally:
+        monkeypatch.undo()
+        gc.unfreeze()
+        GcMeter.frozen = old
+    del keep
+
+
+def test_sync_gc_collects_fully_when_the_step_count_crosses_its_interval(monkeypatch):
+    """FLASHNEXT_PD_GC_SYNC (pd_rank.SyncGc): automatic collection off; a young collection after every serve-loop
+    iteration and a full one when the executed-step count (replicated: the same on every rank) crosses a multiple of
+    the interval: idle iterations (the count unchanged) never collect fully."""
+    from merlin.serving.qwen3_8_flash_next.service.pd_prefill_sched import GC_BIN_NAMES, GcMeter
+    from merlin.serving.qwen3_8_flash_next.service.pd_rank import GC_SYNC_EVERY, SyncGc, gc_sync_every
+
+    env = "FLASHNEXT_PD_GC_SYNC"
+    assert gc_sync_every("prefill", {}) == 0 and gc_sync_every("decode", {env: "0"}) == 0
+    assert (gc_sync_every("prefill", {env: "1"}), gc_sync_every("decode", {env: "1"})) == (
+        GC_SYNC_EVERY["prefill"], GC_SYNC_EVERY["decode"]) == (128, 1024)
+    assert [gc_sync_every(r, {env: "3,7"}) for r in ("prefill", "decode")] == [3, 7]
+    assert gc_sync_every("decode", {env: "5"}) == 5
+    with pytest.raises(ValueError):
+        gc_sync_every("prefill", {env: "0,4"})
+    meter = GcMeter()  # a second meter (the process's own is GcMeter.get()): sees the real collections below
+    was = gc.isenabled()
+    try:
+        gc.collect(0)
+        gc.collect()
+        sm = meter.summary()
+        assert sm["n"] >= 2 and sm["full_n"] >= 1 and sum(sm["hist"].values()) == sm["n"]
+        assert list(sm["hist"]) == list(GC_BIN_NAMES) and sm["full_max_ms"] >= 0
+        calls = []
+        monkeypatch.setattr(gc, "collect", lambda generation=2: calls.append(generation) or 0)
+        s = SyncGc(4)
+        assert not gc.isenabled()
+        steps = [0, 0, 1, 2, 3, 3, 4, 4, 5, 9, 12, 12]
+        full = [s.after_step(n) for n in steps]
+        assert full == [False] * 6 + [True, False, False, True, True, False]
+        assert calls == [2 if f else 0 for f in full]
+    finally:
+        gc.callbacks.remove(meter._cb)
+        if was:
+            gc.enable()
+
+
+def test_pd_async_exports_finish_in_pieces_or_after_a_single_call(harness):
+    """The async export's in-step host work comes in pieces (one export per between() call, True while exports
+    remain: Engine.HostPieces between the step's region launches). An engine that calls between() only once still
+    exports every record: the scheduler finishes the rest after prefill_windows, before the release. Exact outputs."""
+    h = harness(async_handoff=True)
+    calls = []
+    for sched, eng, _ in h.pools[0].ranks + h.pools[1].ranks:
+        if sched.exporter_async is not None:  # export2: one tensor per piece, so the rest runs after the regions
+            sched.exporter_async.piece_s = 1e-9
+        orig = eng.prefill_windows
+
+        def once(*a, between=None, _orig=orig, **k):
+            if between is not None:
+                calls.append(1)
+                return _orig(*a, between=lambda: (between(), None)[1], **k)  # one piece, then "done"
+            return _orig(*a, **k)
+        eng.prefill_windows = once
+    reqs = [(prompt_of(1500 + i, 300 + 37 * i), 6) for i in range(8)]
+    rids = [h.submit(p, m) for p, m in reqs]
+    h.run(rids)
+    for rid, (p, m) in zip(rids, reqs):
+        assert h.fe.tokens[rid] == pd_expected(p, m), rid
+    ax = [sched.async_export for sched, _, _ in h.pools[0].ranks + h.pools[1].ranks if sched.async_export]
+    assert calls and sum(a["exports"] for a in ax) > 0
+    assert all(a["exposed_s"] > 0 for a in ax if a["rounds"])  # the rest ran after the regions: exposed
+    assert all(t["exposed_ms"] > 0 for a in ax for t in a["trace"])
+    h.drain()
+
+
+def _host_sessions(h, seed=23):
+    """6 sessions x 3 turns (2.4-3.5k tokens, growing to <= 4.8k) over prefill groups of 6k tokens: device evictions spill
+    to the host tier and later turns restore from it. Returns {(session, turn): tokens}."""
+    rng = random.Random(seed)
+    prompts = {i: prompt_of(2300 + i, rng.choice([2400, 3000, 3500])) for i in range(6)}
+    turn = dict.fromkeys(prompts, 0)
+    live = {h.submit(p, 6, affinity=f"s{i}"): i for i, p in prompts.items()}
+    out = {}
+    for _ in range(20000):
+        if not live:
+            break
+        h.step()
+        for rid in [r for r in live if r in h.fe.reasons]:
+            i = live.pop(rid)
+            assert h.fe.tokens[rid] == pd_expected(prompts[i], 6), (i, turn[i])
+            out[(i, turn[i])] = list(h.fe.tokens[rid])
+            turn[i] += 1
+            if turn[i] < 3:
+                # short follow-ups too: a restored request whose prompt ends within its first step reads its whole
+                # context in that step (the fake checks every position at a request's last chunk)
+                extra = rng.choice([60, 150, 300, 600])
+                prompts[i] = prompts[i] + h.fe.tokens[rid] + prompt_of(2400 + 10 * i + turn[i], extra)
+                live[h.submit(prompts[i], 6, affinity=f"s{i}")] = i
+    assert not live and len(out) == 18
+    return out
+
+
+def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch):
+    """Plan 62, FLASHNEXT_PD_ASYNC_RESTORE=1: the prefill pools queue each host restore's fill (the fake engine's
+    FakeStager defers its block copies; a window reading the blocks before them reads no bits) and issue it in the
+    step's between pieces; the restored request computes from the next step. Every turn's tokens equal the synchronous
+    run's and the model's, the same requests restore from the host, and the held entries are released each step."""
+    runs = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("FLASHNEXT_PD_ASYNC_RESTORE", mode)
+        h = harness(prefill_blocks=193, prefill_host_units=4000)
+        runs[mode] = _host_sessions(h)
+        scheds = [sched for p in h.pools[:2] for sched, _, _ in p.ranks]
+        restores = sum(tr.host.counters["host_restores"] for s in scheds for tr in s.tries)
+        assert restores > 0, "the workload never restored from the host tier"
+        if mode == "1":
+            assert all(s.stager is not None and s.stager.stats["slices"] == s.stager.stats["restores"] > 0
+                       or s.stager.stats["restores"] == 0 for s in scheds)
+            assert sum(s.stager.stats["restores"] for s in scheds) > 0
+            assert all(not tr.host.restoring for s in scheds for tr in s.tries) and not any(s.restoring for s in scheds)
+        else:
+            assert all(s.stager is None for s in scheds)
+        h.drain()
+    assert runs["0"] == runs["1"]
+
+
+def test_profile_region_map_covers_the_split_back_keys():
+    """The prefill profile's region-name map and the step / region traces' fwd_key at plan 60's split back: the 262k
+    bucket's target forward runs ("prefill", 1, "h2") with per-window qsa_back_h0 / h1 regions, so the map lists that
+    key's regions next to ("prefill", 1)'s; only keys whose regions the engine compiled (Engine.regions compiles on a
+    miss); an engine without prefill_key (fakes, older engines) keeps ("prefill", 1)."""
+    from types import SimpleNamespace
+
+    from merlin.serving.qwen3_8_flash_next.service import pd_prefill_sched as PS
+
+    assert [PS.region_key_label(k) for k in (("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1),
+                                             ("prefill", 2))] == ["prefill", "prefill.h2", "mtp_prefill", "prefill.L2"]
+    gran = {"prefill": "layer", "mtp_prefill": "block"}
+    ecfg = SimpleNamespace(context_buckets=(16384, 65536, 131072, 262144), granularity_for=gran.__getitem__)
+    eng = SimpleNamespace(ecfg=ecfg, prefill_key=lambda C: ("prefill", 1, "h2") if C == 262144 else ("prefill", 1),
+                          _region_cache={("layer", ("prefill", 1)): [], ("layer", ("prefill", 1, "h2")): [],
+                                         ("block", ("mtp_prefill", 1)): [],
+                                         ("layer", ("prefill", 1), ("x",)): []})
+    assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1)]
+    assert PS.profiled_region_keys(eng, mtp=False) == [("prefill", 1), ("prefill", 1, "h2")]
+    eng._region_cache = {("layer", ("prefill", 1)): [], ("op", ("prefill", 1, "h2")): []}  # h2 not built at layer
+    assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1)]
+    assert [PS._fwd_key(eng, C) for C in (65536, 262144, None)] == ["prefill", "prefill.h2", None]
+    old = SimpleNamespace(ecfg=ecfg)
+    assert PS.profiled_region_keys(old, mtp=True) == [("prefill", 1), ("mtp_prefill", 1)]
+    assert PS._fwd_key(old, 262144) == "prefill"
+
+
+def _prefill_engines(h):
+    return [eng for p in h.pools[:2] for _, eng, _ in p.ranks]
+
+
+def _export_reads(h) -> list:
+    """(rid, launch tick, upto, launch position, read position) of every item the exporting cores read (positions:
+    (prefill_windows call, between call in it; -1 outside it))."""
+    return [r for eng in _prefill_engines(h) for r in getattr(eng, "export_reads", [])]
+
+
+@pytest.mark.parametrize("lag", [0, 2])
+def test_pd_export2_final_form_launches_in_pieces_and_reads_behind_waited_regions(monkeypatch, lag):
+    """Plan 57 Job E (export2's final form): the boundary only plans (no export launch inside begin_exports: the stub
+    asserts it); each piece launches at most one chunk (a begin or a KV chunk); an item launched inside a step is read
+    only lag + 1 between calls later at the earliest (Engine.run_regions waits on the region lag back, so the read
+    never waits behind the step's queued regions); outputs exact; the rounds are Job D's (the same plan); the trace
+    counts the launches and their longest."""
+    from .pd_fake_engine import FakePDPrefillEngine
+
+    in_plan = [False]
+    real_plan = PDPrefillScheduler._xplan
+
+    def plan(self):
+        in_plan[0] = True
+        try:
+            return real_plan(self)
+        finally:
+            in_plan[0] = False
+    real_more = FakePDPrefillEngine.export_request_more
+    launches = []
+
+    def more(self, b, k):
+        assert not in_plan[0], "an export launch at the step boundary"
+        if k:
+            launches.append((id(self), getattr(self, "pw_n", 0), getattr(self, "bcalls", -1) if
+                             getattr(self, "in_pw", False) else -1, k))
+        return real_more(self, b, k)
+    monkeypatch.setattr(PDPrefillScheduler, "_xplan", plan)
+    monkeypatch.setattr(FakePDPrefillEngine, "export_request_more", more)
+    monkeypatch.setattr(FakePDPrefillEngine, "prefill_wait_lag", lag, raising=False)
+    reqs = [(prompt_of(2970 + i, n), m) for i, (n, m) in enumerate([(2049, 6), (1000, 4), (300, 5), (6000, 2),
+                                                                    (6100, 2)])]
+    h = _export_harness(monkeypatch, 5, 1e-9)
+    try:
+        rids = [h.submit(p, m) for p, m in reqs]
+        h.run(rids)
+        for rid, (p, m) in zip(rids, reqs):
+            assert h.fe.tokens[rid] == pd_expected(p, m), rid
+        assert launches and all(k == 1 for *_, k in launches)  # a chunk per launch
+        per_call = collections.Counter((e, pw, bc) for e, pw, bc, _ in launches if bc >= 0)
+        assert max(per_call.values()) == 1  # at most one launch per piece
+        reads = _export_reads(h)
+        same = [r for r in reads if r[3][0] == r[4][0] and r[3][1] >= 0 and r[4][1] >= 0]
+        assert same and all(r[4][1] - r[3][1] >= lag + 1 for r in same), [r for r in same if r[4][1] - r[3][1] <= lag]
+        assert all(r[1] <= r[2] for r in reads)
+        rounds = _export_rounds(h)
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_export import import_chunks
+
+        assert sorted(sum(v) for v in rounds.values()) == sorted(import_chunks(0, len(p), 1, 2) for p, _ in reqs)
+        assert all(max(v) <= 5 for v in rounds.values())
+        ax = [p.sched.async_export for p in h.pools[:2]]
+        tr = [t for a in ax for t in a["trace"]]
+        assert sum(t["launches"] for t in tr) > 0 and all(t["max_launch_ms"] >= 0 for t in tr)
+        assert all(a["sync_exports"] == 0 for a in ax) and sum(a["exports"] for a in ax) == len(reqs)
+        h.drain()
+    finally:
+        h.close()
+
+
+def test_pd_export2_final_form_carries_reads_across_steps_and_defers_the_release(monkeypatch):
+    """A step with fewer between calls than the export's pieces (the stub's BETWEEN_MAX 3, one tensor per piece):
+    the step's planned launches and the reads carried from earlier steps are done after its regions (due in that
+    step), its own unread items carry into the next step, whose retire releases the export (one step later: the
+    trace's `deferred`, the stats' `deferred`); every read happens while the request still holds its blocks (the stub
+    asserts it), outputs are exact, and no item stays unread past the step after its launch."""
+    from .pd_fake_engine import FakePDPrefillEngine
+
+    monkeypatch.setattr(FakePDPrefillEngine, "BETWEEN_MAX", 3)
+    reqs = [(prompt_of(3970 + i, n), m) for i, (n, m) in enumerate([(1000, 4), (2049, 3), (300, 5), (6000, 2),
+                                                                    (6100, 2), (5900, 2)])]
+    h = _export_harness(monkeypatch, 5, 1e-9)
+    try:
+        rids = [h.submit(p, m) for p, m in reqs]
+        h.run(rids)
+        for rid, (p, m) in zip(rids, reqs):
+            assert h.fe.tokens[rid] == pd_expected(p, m), rid
+        reads = _export_reads(h)
+        assert any(r[4][0] > r[3][0] for r in reads)  # some items carried into a later step
+        lead = [p.sched for p in h.pools[:2]]
+        st = [s.stats()["async_export"] for s in lead]
+        assert sum(x["deferred"] for x in st) > 0 and sum(x["exports"] for x in st) == len(reqs)
+        tr = [t for s in lead for t in s.async_export["trace"]]
+        assert any(t["deferred"] for t in tr) and any(t["carried_items"] for t in tr)
+        assert all(not s.exporting for s in lead)
+        h.drain()
+    finally:
+        h.close()
+
+
+def test_pd_export2_final_form_releases_only_what_every_rank_agrees_on(monkeypatch):
+    """The release's flag agreement (agree: the pool's all_reduce MIN, replacing the barrier): a final export one rank
+    reports not done is not released at that step's retire but at the next one, with the same outputs; the agreement
+    sees the same candidates on every rank of the pool."""
+    h = _export_harness(monkeypatch, 5, 1e-9)
+    seen = collections.defaultdict(list)
+    first = {}  # (pool, rid) -> the step it was first a candidate (the same on every rank)
+    for p in h.pools[:2]:
+        for sched, _, _ in p.ranks:
+            def agree(flags, sched=sched, pool=id(p)):
+                cand = [e.s.rid for e in sched.exporting if e.final]
+                seen[(pool, sched.step_no)].append(cand)
+                out = list(flags)
+                for i, rid in enumerate(cand):
+                    at = first.setdefault((pool, rid), sched.step_no)
+                    if rid % 2 == 0 and at == sched.step_no:  # every even rid is held back once, on every rank
+                        out[i] = 0
+                return out
+
+            sched.agree = agree
+    reqs = [(prompt_of(4970 + i, n), m) for i, (n, m) in enumerate([(300, 4), (500, 3), (77, 5), (1000, 2)])]
+    try:
+        rids = [h.submit(p, m) for p, m in reqs]
+        h.run(rids)
+        for rid, (p, m) in zip(rids, reqs):
+            assert h.fe.tokens[rid] == pd_expected(p, m), rid
+        assert all(len({tuple(c) for c in v}) == 1 for v in seen.values())  # the same candidates on every rank
+        st = [p.sched.stats()["async_export"] for p in h.pools[:2]]
+        assert sum(x["deferred"] for x in st) == sum(r % 2 == 0 for r in rids)
+        h.drain()
+    finally:
+        h.close()
+
+
+def test_pd_ple_prefetch_predicts_the_next_window_step(harness):
+    """PDPrefillScheduler.predict_windows, the PLE prefetch's input (plan 57 Job E): before each step it sets
+    eng.ple_next to its guess of the next step's windows of the rank's group (window index, tokens, n-gram context).
+    With nothing admitted, finished or restored in between the guess is exactly that step's windows, contexts as
+    Engine.prefill_windows derives them (the request's ngram_ctx, then its earlier chunks); a wrong guess only misses.
+    Outputs exact."""
+    from types import SimpleNamespace
+
+    h = harness()
+    log = collections.defaultdict(list)  # engine -> [(guess set before the step, the step's actual windows)]
+    for p in h.pools[:2]:
+        for _, eng, _ in p.ranks:
+            eng.ple_prefetch_on, eng.ple_next = True, None
+            eng.cfg = SimpleNamespace(ngram_size=3, eos_token_id=-1)
+
+            def pw(windows, *a, _real=eng.prefill_windows, _eng=eng, **k):
+                act, ctx = [], {}
+                for w, it in enumerate(windows[_eng.own]):
+                    if it is not None:
+                        r, chunk = it
+                        c = ctx.get(r.rid, list(r.ngram_ctx))
+                        act.append((w, tuple(chunk), tuple(c[-2:])))
+                        ctx[r.rid] = (c + list(chunk))[-2:]
+                guess = {(w, tuple(t), tuple(c)) for w, t, c in (_eng.ple_next or [])}
+                _eng.ple_next = None  # the engine takes it
+                log[id(_eng)].append((guess, set(act)))
+                return _real(windows, *a, **k)
+
+            eng.prefill_windows = pw
+    reqs = [(prompt_of(2600 + i, 2400 + 300 * i), 3) for i in range(3)]
+    rids = [h.submit(p, m) for p, m in reqs]
+    h.run(rids)
+    for rid, (p, m) in zip(rids, reqs):
+        assert h.fe.tokens[rid] == pd_expected(p, m), rid
+    exact = guessed = hit = 0
+    for steps in log.values():
+        for (guess, _), (_, act) in zip(steps, steps[1:]):
+            guessed += len(guess)
+            hit += len(guess & act)
+            exact += bool(guess) and guess == act
+    assert guessed and exact >= 3 and hit >= 0.6 * guessed, (exact, hit, guessed)
+    h.drain()
+
+
+def test_pd_export_copy_into_is_on_by_default(monkeypatch):
+    """j267 priced it (0.18 vs 0.23 ms per MiB): export2 reads KV items straight into the arena extent unless
+    FLASHNEXT_PD_EXPORT_COPY_INTO=0 (the A/B switch); the pool's stats say which. Outputs exact either way."""
+    from merlin.serving.qwen3_8_flash_next.service.pd_rank import EXPORT_COPY_INTO_ENV
+
+    for env, want in ((None, True), ("0", False)):
+        if env is None:
+            monkeypatch.delenv(EXPORT_COPY_INTO_ENV, raising=False)
+        else:
+            monkeypatch.setenv(EXPORT_COPY_INTO_ENV, env)
+        h = Harness(async_handoff=True)
+        p = prompt_of(77, 1500)
+        rid = h.submit(p, 4)
+        h.run([rid])
+        assert h.fe.tokens[rid] == pd_expected(p, 4)
+        for sched, _, _ in h.pools[0].ranks + h.pools[1].ranks:
+            assert sched.exporter_async.copy_into is want and sched.stats()["async_export"]["copy_into"] is want
+        h.drain()

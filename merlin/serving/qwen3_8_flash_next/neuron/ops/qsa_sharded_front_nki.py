@@ -73,7 +73,9 @@ BATCH_ELEMS = 8192  # radix batch: tiles whose passes share the bookkeeping (G x
 # over a [128, 16,384] / [128, 32,768] tile returned 0 (or a stray value) for every index in 512 .. 767 on device in
 # some tiles (which tiles moved with the surrounding code; BIRSim exact; x itself intact), while 2,048- and
 # 8,192-column chunks were exact in every device check (j164 NL 8,192 one-shot; j169 2k / 8k chunks, both row sets)
-PF_GATHER_W = 8192
+PF_GATHER_W = 2048  # plan 56 (j249): 8,192 and 2,048 both right on 96 draws per core at NL 8k / 16k / 32k, T 512;
+#                    2,048 served (+0.7% K_A' time at NL 32,768): every served GpSimd gather stays <= 2,048 wide
+#                    (the decode attention's 4,096-entry gather read column 512 as 0, j246; SDK bug B01)
 
 
 def _queues():
@@ -343,7 +345,7 @@ def qsa_front_local512pf(scores, aux, rowoff, gather_chunks=True, fallback=True,
        test probe, rows the prefilter did not decide are left wrong). The loops come after every tile's fast path:
        loop bodies are scheduling boundaries, so the fast paths stay one straight-line block (j159).
     gather_chunks (default): step 2's gather per gw-column chunk (`_gather_values`, K_A's device-proven form, each id's
-    chunk masked in and OR-ed; gw = `PF_GATHER_W` = 8,192 by default, a power of 2); False: one `nc_n_gather` over
+    chunk masked in and OR-ed; gw = `PF_GATHER_W` = 2,048 by default, a power of 2); False: one `nc_n_gather` over
     the whole [128, NL] tile (wrong on device at NL >= 16k: indices 512 .. 767 read 0, j164 / j169; right in BIRSim).
     keys_vec: step 1's keys by VectorE integer ops on the fp32 bits ((bits >> 16) & 0xffff to uint16, no strided bf16
     view) instead of the ScalarE copy.
@@ -498,7 +500,7 @@ def qsa_front_local512pf_gw2k(scores, aux, rowoff):
 
 
 def qsa_front_local512pf_vkeys(scores, aux, rowoff):
-    """K_A' (8,192-column gathers) with step 1's keys by VectorE integer ops (no strided bf16 view on ScalarE)."""
+    """K_A' (PF_GATHER_W-column gathers) with step 1's keys by VectorE integer ops (no strided bf16 view on ScalarE)."""
     return qsa_front_local512pf(scores, aux, rowoff, keys_vec=True)
 
 

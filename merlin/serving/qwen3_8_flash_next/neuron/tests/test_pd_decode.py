@@ -50,6 +50,13 @@ def _ecfg(**kw):
     return EngineConfig(**dict(PROFILES["PD_DECODE_8C"].engine_kwargs(), **kw))
 
 
+def _classic(**kw):
+    """The profile with the classic GDN decode core and the nki front (plan 56 job 1's set: 3 state slots per
+    request, the classic in / out layouts kept)."""
+    imp = dict(PROFILES["PD_DECODE_8C"].engine_kwargs()["impls"], gdn_decode="nki_fused2", qsa_decode_scores="nki")
+    return _ecfg(**dict(dict(impls=imp, ple_window=False, g1_drop_classic=False), **kw))
+
+
 def test_pd_decode_cpu_check():
     p = subprocess.run([sys.executable, "-m", "merlin.serving.qwen3_8_flash_next.neuron.tests.pd_decode_cpu_check"],
                        capture_output=True, text=True, timeout=1800)
@@ -224,20 +231,21 @@ def test_config_rules():
     with pytest.raises(ValueError, match="mtp_k"):
         EngineConfig(**dict(PROFILES["X"].engine_kwargs(), mtp_k=1, load_mtp=True))
     with pytest.raises(ValueError, match="B x"):  # radix: B x (k + 1) rows <= 64
-        _ecfg(decode_buckets=(8, 32))
+        _classic(decode_buckets=(8, 32))
     with pytest.raises(AssertionError, match="kv_sink"):
         EngineConfig(**dict(PROFILES["A"].engine_kwargs(), kv_sink=True))
 
 
 def test_alloc_never_hands_out_null_or_sink():
     cfg = SimpleNamespace(eos_token_id=7, ngram_size=3)
-    a = Alloc(_ecfg(num_blocks=40), cfg)
-    assert a.first_block == 2
-    r = a.new_request()
-    a.ensure_blocks(r, 38 * 2 * 32)  # every allocatable block of both shards
-    assert sorted(b // 2 for b in r.blocks if b % 2 == 0) == list(range(2, 40))
-    assert sorted(b // 2 for b in r.blocks if b % 2 == 1) == list(range(2, 40))
-    assert len(r.slots) == 3
+    for mk, spr in ((_ecfg, 1), (_classic, 3)):  # G1 + the PLE window: one state slot per request; classic: 3
+        a = Alloc(mk(num_blocks=40), cfg)
+        assert a.first_block == 2
+        r = a.new_request()
+        a.ensure_blocks(r, 38 * 2 * 32)  # every allocatable block of both shards
+        assert sorted(b // 2 for b in r.blocks if b % 2 == 0) == list(range(2, 40))
+        assert sorted(b // 2 for b in r.blocks if b % 2 == 1) == list(range(2, 40))
+        assert len(r.slots) == spr
 
 
 def test_verify_inputs_take_per_row_uniforms():
@@ -519,7 +527,7 @@ def test_decode_step_owns_the_mtp_pass2_block():
     """MTP pass 2 writes the MTP layer's KV at the new seq_len (old + a + 1, up to old + 2k - 1): at a block boundary
     that position starts a block the verify rows never touched. decode_step allocates it up front, so the write goes
     to the request's own block, not through a NULL table entry into the NULL block."""
-    B, L = 8, 3
+    B = 8
     eng, seen = _two_group_engine({0: [11, 12, 52], 1: [21, 22, 62]})  # both drafts accepted: a = 2
     r0, r1 = _two_reqs(eng, [(125, 7, [11, 12]), (64, 8, [21, 22])])
     assert len(r0.blocks) == 4  # positions 0 .. 127
@@ -767,3 +775,392 @@ def test_oracle_margins_rows_and_top2():
     assert [[t for _, t in row] for row in M[0]] == [[8, 21, 22, 23], [11, 31, 32, 33]]
     assert all(m == 2.0 for row in M[0] for m, _ in row)
     assert len(rel) == 2 and eng.last_env is None
+
+
+def test_bench_front_ab_summary_and_region_drop():
+    """--front-ab: nki minus fused per step, per forward and per verify block region (B8 and B10 pairs); the engine's
+    decode-like stage lists / regions / templates / release schedules are dropped, the prefill's kept."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+
+    def entry(wall, fwd, regs):
+        return dict(wall_ms_med=wall, busy_ms_med=wall - 5, forwards=[dict(phase=p, device_ms_med=v) for p, v in fwd],
+                    regions=[dict(forward="decode", device_ms_med=v) for v in regs] +
+                    [dict(forward="mtp_decode", device_ms_med=1.0)])
+
+    t = {"131072": entry(70.0, [("decode", 50.0), ("mtp_decode", 4.0), ("mtp_decode", 3.0)], [4.0] * 12),
+         "131072.nki": entry(77.0, [("decode", 55.6), ("mtp_decode", 4.5), ("mtp_decode", 3.3)], [4.47] * 12),
+         "131072.b10": entry(80.0, [("decode", 60.0), ("mtp_decode", 5.0), ("mtp_decode", 3.5)], [5.0] * 12)}
+    ab = BD.front_ab(t)
+    assert set(ab) == {"131072"}  # no B10 nki pair
+    e = ab["131072"]
+    assert e["wall_ms"] == 7.0 and e["rows_verify"] == 24 and e["rows_pass2"] == 8
+    assert [f["saving_ms"] for f in e["forwards"]] == [5.6, 0.5, 0.3]
+    assert e["verify_region_saving_ms_med"] == pytest.approx(0.47)
+    eng = SimpleNamespace(_stages={}, _region_cache={}, _release={}, _templates={})
+    for key in (("decode", 3), ("mtp_decode", 1), (prog.CHAIN_PHASE, 3), ("prefill", 1)):
+        eng._stages[key] = 1
+        eng._region_cache[("block", key)] = eng._release[("block", key)] = eng._templates[("block", key)] = 1
+    eng._region_cache[("block", ("decode", 3), ("x",))] = 1
+    BD._drop_decode_regions(eng)
+    assert list(eng._stages) == [("prefill", 1)]
+    assert all(list(c) == [("block", ("prefill", 1))] for c in (eng._region_cache, eng._release, eng._templates))
+
+
+def test_bench_job2_arm_keys(tmp_path):
+    """Job 2's timing keys ("<C>.<arm>": the device chain's block / step arms, B10) are analyzed like the host step,
+    priced against their own predictions, compared with the host step at the same bucket; a failed chain suite and a
+    raised timing arm are flagged (not kill lines: they are job 2's experiments)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+
+    def rank_row(r):
+        d = _fake_rank(r, wall=60.0)
+        for key, wall in (("131072.step", 50.0), ("131072.b10", 70.0), ("op131072.b10", 75.0)):
+            x = _fake_rank(r, wall=wall)
+            d["timing"][key] = x["timing"]["131072"]
+            d["profiles"][key] = x["profiles"]["131072"]
+        return d
+
+    for r in range(32):
+        (tmp_path / f"pd_rank{r}.json").write_text(json.dumps(rank_row(r)))
+    ok_g = dict(decode=dict(strong_misses=0, clear_agreement=0.99))
+    suites = dict(oracle=dict(decode=ok_g["decode"], prefill={}, per_group=[ok_g] * 8, groups_differ_positions=0,
+                              groups_differ_strong=0),
+                  dd=dict(equal=True, diffs={}), al=dict(sampled=dict(al=2.0), greedy=dict(al=2.0)),
+                  mtp_self_test=dict(passed=True),
+                  chain=dict(arms={"step": dict(passed=True, mtp_self_test=dict(passed=True),
+                                                **{"al.greedy": dict(equal=True)}),
+                                   "block": dict(passed=False, mtp_self_test=dict(passed=True),
+                                                 **{"al.sampled": dict(equal=False)})}),
+                  timing_arm_errors={"65536.block": dict(error="RuntimeError: decode chain: device acceptance")})
+    (tmp_path / "pd_suites.json").write_text(json.dumps(suites))
+    S = BD.summarize(tmp_path, 0, SimpleNamespace(cores=list(range(32)), model_dir="/nonexistent"))
+    assert not S["kills"], S["kills"]
+    t = S["timing"]
+    assert (t["131072"]["arm"], t["131072.step"]["arm"], t["131072.b10"]["arm"]) == ("host", "step", "b10")
+    assert (t["131072.step"]["price_ms"], t["131072.b10"]["price_ms"]) == (53.7, 62.0)
+    assert t["131072.b10"]["tok_s_chip"] == pytest.approx(10 * 2.0 / 70.0 * 1e3)
+    assert t["131072.step"]["ratio_vs_price"] == pytest.approx(50.0 / 53.7)
+    # --op-b10: the B10 step at op granularity, attributed to the sim's terms like the B8 op pass
+    ob = t["op131072.b10"]
+    assert (ob["arm"], ob["batch"], ob["bucket"]) == ("b10", 10, 131072) and "terms_ms" in ob
+    assert "ratio_vs_price" not in ob and ob["tok_s_chip"] == pytest.approx(10 * 2.0 / 75.0 * 1e3)
+    assert S["chain_vs_host"]["131072.step"]["ratio"] == pytest.approx(50.0 / 60.0)
+    assert any(f.startswith("chain block failed") and "al.sampled" in f for f in S["flags"])
+    assert not any(f.startswith("chain step") for f in S["flags"])
+    assert any("timing arm 65536.block raised" in f for f in S["flags"])
+
+
+def _numerics_stub(leak: bool):
+    """A copy-model stub engine for numerics_probe (2 groups, tp 1, k 2): logits of a prefix = 5.0 at the induction
+    copy of its last token (0 when none) + 2.0 at a distractor; the prefill (oracle) and the decode rows compute the
+    same function, so every decode logit equals the oracle's. leak: every rejected verify row whose token is a probe
+    garbage id lowers the request's later top logits by 0.25 (a rollback leaking a rejected row's state)."""
+    V, k = 2048, 2
+    L = k + 1
+
+    def logits(prefix):
+        x = torch.zeros(V)
+        t = prefix[-1]
+        prev = [j for j in range(len(prefix) - 1) if prefix[j] == t]
+        x[prefix[prev[-1] + 1] if prev else 0] += 5.0
+        x[(t * 7) % V] += 2.0
+        return x
+
+    def new_request(group=0):
+        return SimpleNamespace(group=group, toks=[], next_tok=None, drafts=[], leak=0.0)
+
+    def prefill_step(items, T=None, C=None, hold=()):
+        for g, it in enumerate(items):
+            if it is None:
+                continue
+            r, chunk = it
+            r.toks = list(chunk)
+            r.next_tok = int(logits(r.toks).argmax())
+            r.drafts = [int(logits(r.toks + [r.next_tok]).argmax())] * k
+            if g == eng.own and hold:
+                eng.last_env = {"h": torch.stack([logits(chunk[:i + 1]) for i in range(len(chunk))])}
+
+    def decode_step(batches, B=None, C=None, accept=None, trace=False):
+        out, lg = [], torch.zeros(B * L, V)
+        for g, reqs in enumerate(batches):
+            og = []
+            for b, r in enumerate(reqs):
+                rows = [r.next_tok] + list(r.drafts)
+                ls = [logits(r.toks + rows[:j + 1]) for j in range(L)]
+                ls = [x - torch.nn.functional.one_hot(x.argmax(), V) * r.leak for x in ls]
+                y = [int(x.argmax()) for x in ls]
+                f = None if accept is None else accept[g][b]
+                if f is None:
+                    a = 0
+                    while a < k and r.drafts[a] == y[a]:
+                        a += 1
+                else:
+                    a = min(int(f), k)
+                if g == eng.own:
+                    for j in range(L):
+                        lg[b * L + j] = ls[j]
+                if leak:
+                    r.leak += 0.25 * sum(t >= DP.PROBE_GARBAGE for t in rows[a + 1:])
+                r.toks += rows[:a + 1]
+                og.append(list(r.drafts[:a]) + [y[a]])
+                r.next_tok = y[a]
+                r.drafts = [y[a]] * k
+            out.append(og)
+        return (out, {"logits_local": lg}) if trace else out
+
+    eng = SimpleNamespace(n_groups=2, own=0, hidden="h", dev="cpu", last_env=None, new_request=new_request,
+                          release=lambda r: None, prefill_step=prefill_step, decode_step=decode_step,
+                          ecfg=SimpleNamespace(tp=1, mtp_k=k, decode_buckets=(8,), prefill_buckets=(512,),
+                                               context_buckets=(16384,)),
+                          _dbg=lambda t, wf, wh, idx, eps, hc: t.index_select(0, idx),
+                          static_env={"w.final_hc": None, "w.head": None},
+                          cfg=SimpleNamespace(rms_norm_eps=1e-6, hc_count=4))
+    return eng
+
+
+def test_probe_sequences_continue_the_copy_prompt():
+    prompts, refs = DP.probe_sequences(2, 13, 3, 5, 4, 30)
+    for i in range(2):
+        assert prompts[i] == DP.copy_prompt(13, 3, 5 + i, head=4, pool=DP.COPY_WORDS)
+        per = prompts[i][:13]
+        assert refs[i] == [per[(4 + j) % 13] for j in range(30)]
+
+
+@pytest.mark.parametrize("leak", [False, True])
+def test_numerics_probe_teacher_forced_against_the_oracle(leak):
+    """numerics_probe on the copy stub: every run is teacher-forced along the copy continuation, each position 1..n
+    predicted once per request and compared with the oracle row of the same position. Without a leak every decode
+    logit equals the oracle's (dmax 0 in every comp / mode, cross comparisons 0); "all" commits 3 tokens per step and
+    the rejection modes 1. With the leak only "rej" (garbage in its rejected rows) moves off the oracle, growing along
+    the trajectory, and rej - rej_good shows it."""
+    n = 9
+    comps = ("solo",) + DP.NUMERICS_COMPS
+    rep = DP.numerics_probe(_numerics_stub(leak), n_tokens=n, n_req=2, period=13, reps=3, seed=5, head=4,
+                            comps=comps, log=lambda m: None)
+    vo = rep["vs_oracle"]
+    assert set(vo) == {f"{c}/{m}" for c in comps for m in DP.NUMERICS_MODES} and rep["errors"] == {}
+    for key, v in vo.items():
+        assert v["dmax"]["n"] == n * 2, key  # n positions x 2 requests (one process: group 0 observed)
+        assert v["y0_ok"] and v["copy_top1"]["oracle"] == f"{v['dmax']['n']}/{v['dmax']['n']}"
+    assert all(a == [[2, 2], [2, 2]] for a in rep["accept"]["mirror/all"])
+    assert all(a == [[0, 0], [0, 0]] for a in rep["accept"]["mirror/rej"])
+    assert rep["accept"]["solo/all"][0] == [[2, 2], []]
+    assert vo["mirror/all"]["steps"] == 3 and vo["mirror/rej_good"]["steps"] == n
+    assert vo["mirror/all"]["dmarg_by_row"][2] is not None and vo["mirror/rej"]["dmarg_by_row"][1] is None
+    assert sorted(p[1] for p in rep["preds_g0"]["full/exact"] if p[0] == 0) == list(range(1, n + 1))
+    if not leak:
+        assert all(v["dmax"]["max"] == 0 for v in vo.values())
+        assert all(v["dmargin"]["max"] == 0 for v in rep["cross_mode"].values())
+        assert all(v["dmargin"]["max"] == 0 for v in rep["cross_group"].values())
+    else:
+        for c in comps:
+            assert vo[f"{c}/rej"]["dmax"]["max"] > 0
+            for m in ("exact", "all", "rej_good"):
+                assert vo[f"{c}/{m}"]["dmax"]["max"] == 0, (c, m)
+            t = vo[f"{c}/rej"]["dmarg_by_third"]
+            assert t[0] < t[1] < t[2], t
+            assert rep["cross_mode"][f"{c}/rej-rej_good"]["dlogit_top"]["max"] > 0
+
+
+def test_numerics_summary_cross_group_and_mode():
+    """numerics_summary's cross comparisons on two groups' runs: group 1's top logits 0.5 above group 0's at one id
+    (dlogit_top 0.5, its margin 0.5 wider), the oracle tops alike."""
+    def pred(i, shift):
+        st = dict(dmax=0.0, dmarg=0.0, om=3.0, dm=3.0, agree=True, ocopy=3.0, dcopy=3.0,
+                  otop=[[5, 6], [4.0, 1.0]], dtop=[[5, 6], [4.0 + shift, 1.0]])
+        return (0, i, 0, i - 1, False, 1, st)
+
+    def run(shift):
+        return dict(preds=[pred(i, shift) for i in (1, 2, 3)], accept=[], y0_ok=True, steps=3)
+
+    res = {"mirror": {"rej": {0: run(0.0), 1: run(0.5)}, "rej_good": {0: run(0.0), 1: run(0.0)}}}
+    S = DP.numerics_summary(res, {0: [[[[5, 6], [4.0, 1.0]]] * 4], 1: [[[[5, 6], [4.5, 1.0]]] * 4]}, 2, 3)
+    assert S["cross_group"]["mirror/rej"]["dlogit_top"]["max"] == 0.5
+    assert S["cross_group"]["mirror/rej_good"]["dmargin"]["max"] == 0.0
+    cm = S["cross_mode"]["mirror/rej-rej_good"]["dmargin"]
+    assert cm["n"] == 6 and cm["max"] == 0.5  # group 0's three pairs equal, group 1's 0.5 apart
+    assert S["oracle_cross_group"]["dlogit_top"]["max"] == 0.5
+    assert S["vs_oracle"]["mirror/rej"]["dmarg_by_third"] == [0.0, 0.0, 0.0]
+
+
+def test_concentrated_routing_report():
+    """fused_self_test's report-only case on a stub kernel run: rows are copies of 4 sources; an exact kernel (the
+    emulation's values) is on the emulation with bitwise-equal copies; one perturbed copy shows as not bitwise and in
+    the spread, one zeroed row (a dropped pair) as off the emulation."""
+    H, T = 256, 32
+    MF = SimpleNamespace(routed_emulation=lambda x, tw, tid, wpc, es, mode: x.float() * 2)
+    gate = torch.zeros(16, H)
+
+    def make_run(bad):
+        def run(fn, x, live, g):
+            y = (x.float() * 2).bfloat16()
+            if bad:
+                y[5] = (y[5].float() * 1.01).bfloat16()
+                y[6] = 0
+            ids = torch.zeros(T, 10, dtype=torch.int32)
+            return y, ids, ids, torch.ones(T, 10), x
+        return run
+
+    ok = DP.concentrated_routing(T, None, make_run(False), "cpu", gate, dict(wpc=None, es=0), MF)
+    assert ok["rows_off_emulation"] == 0 and ok["copies_not_bitwise"] == 0 and ok["copy_spread_max"] == 0
+    assert ok["local_rows"] == T and ok["case"] == "concentrated_routing"
+    bad = DP.concentrated_routing(T, None, make_run(True), "cpu", gate, dict(wpc=None, es=0), MF)
+    assert bad["rows_off_emulation"] == 1 and bad["copies_not_bitwise"] == 2 and bad["copy_spread_max"] > 0.005
+
+
+def test_numerics_probe_reports_a_raising_run_and_goes_on():
+    eng = _numerics_stub(False)
+    real = eng.decode_step
+
+    def decode_step(batches, **kw):
+        if kw.get("accept") and kw["accept"][0] and kw["accept"][0][-1] == 0:  # the rejection modes
+            raise RuntimeError("boom")
+        return real(batches, **kw)
+
+    eng.decode_step = decode_step
+    rep = DP.numerics_probe(eng, n_tokens=6, n_req=2, period=13, reps=3, seed=5, head=4, log=lambda m: None)
+    assert set(rep["errors"]) == {f"{c}/{m}" for c in DP.NUMERICS_COMPS for m in ("rej", "rej_good")}
+    assert rep["vs_oracle"]["mirror/rej"]["dmax"] == dict(n=0) and rep["accept"]["mirror/rej"] is None
+    assert rep["vs_oracle"]["full/all"]["dmax"]["max"] == 0
+
+
+def test_ncc_keeper_copies_failed_workdirs_and_deletes_nothing(tmp_path):
+    """The bench's NccKeeper: a failed neuronx-cc workdir is copied (log, module, NKI kernels) and its first ERROR
+    line reported; no workdir is deleted (j228: the backend reads a passed workdir's module.neff after its log says
+    PASS, and the ranks share the workdirs); a rank without a destination does nothing."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+
+    root = tmp_path / "nb"
+    cc = root / "neuronx-cc"
+
+    def wd(name, log, extra=()):
+        d = cc / name
+        d.mkdir(parents=True)
+        (d / "log-neuron-cc.txt").write_text(log)
+        (d / "module.mlir").write_bytes(b"mlir")
+        for e in extra:
+            (d / e).parent.mkdir(parents=True, exist_ok=True)
+            (d / e).write_text("k")
+
+    wd("ok", "2026 USER 9 [root]: Compiler status PASS\n2026 INFO 9 [root]: Subcommand returned with exitcode=0\n")
+    wd("bad", "2026 ERROR 181 [ModuleForkPass]: Module 1 failed with error [INTERNAL_ERROR] [NCC_INLA001] boom\n"
+              "2026 ERROR 96 [neuronxcc.driver.CommandDriverMain]: ****\n2026 INFO 94 [root]: Subcommand returned "
+              "with exitcode=70\n", ("nki_x/k.colz", "compiler.txt"))
+    wd("running", "2026 INFO 9 [root]: starting\n")
+    job = root / "torch_neuronx" / "rank0" / "old"
+    job.mkdir(parents=True)
+    k = BD.NccKeeper(tmp_path / "keep", root=root)
+    k.sweep()
+    assert sorted(p.name for p in cc.iterdir()) == ["bad", "ok", "running"] and job.exists()
+    assert sorted(p.name for p in (tmp_path / "keep").iterdir()) == ["bad"]
+    for f in ("log-neuron-cc.txt", "module.mlir", "compiler.txt", "nki_x/k.colz"):
+        assert (tmp_path / "keep" / "bad" / f).is_file(), f
+    assert k.kept == [dict(hash="bad", errors=["Module 1 failed with error [INTERNAL_ERROR] [NCC_INLA001] boom"])]
+    k.sweep()  # idempotent
+    assert len(k.kept) == 1
+    wd("bad2", "x exitcode=70\n")
+    k.sweep()
+    assert [x["hash"] for x in k.kept] == ["bad", "bad2"]
+    k2 = BD.NccKeeper(None, root=root).start()  # a rank without a destination: no thread, keeps nothing
+    k2.sweep()
+    k2.stop()
+    assert k2.kept == [] and not k2._thread.is_alive()
+    assert sorted(p.name for p in cc.iterdir()) == ["bad", "bad2", "ok", "running"]
+
+
+def test_bench_flags_a_kv_pool_other_than_the_served_profiles(tmp_path):
+    """--num-blocks other than the served profile's is flagged in the summary (j233: the bench proved 24,000 blocks
+    while the profile served 24,577, whose decode self-test failed); the profile's own pool is not."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+
+    a = SimpleNamespace(cores=list(range(32)), model_dir="/nonexistent")
+    for override, flagged in ((None, False), (25345, True)):
+        for r in range(32):
+            d = _fake_rank(r)
+            d.update(num_blocks=override or 24000, kv_pool_bytes=(override or 24000) * 479232,
+                     profile_num_blocks=24000)
+            if override:
+                d["num_blocks_override"] = override
+            (tmp_path / f"pd_rank{r}.json").write_text(json.dumps(d))
+        S = BD.summarize(tmp_path, 0, a)
+        assert any("not the served profile's 24000" in f for f in S["flags"]) == flagged, S["flags"]
+        assert S["kv_pool"]["num_blocks"] == (override or 24000)
+
+
+def _pool_check_stand_in(*bad):
+    """The decode attention kernel's stand-in for decode_pool_check on CPU: `_partial` over the gathered slots, as the
+    host reference, except that each (pool, block, src) in bad reads block src's rows for block (a wrong-row read,
+    as j233 / j236's device faults read wrong keys)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH
+
+    W = (SH.K_SEL + 1) * Q.RATIO
+
+    def attn(q, k, v, bt, gr, va):
+        pk, pv = k, v
+        for pool, blk, src in bad:
+            if pool is k or pool is v:
+                t = (pk if pool is k else pv).clone()
+                t[blk] = pool[src]
+                pk, pv = (t, pv) if pool is k else (pk, t)
+        n = q.shape[0]
+        return SH._partial(q, Q.gather_selected(pk, bt, gr).reshape(n, W, Q.HEAD_DIM),
+                           Q.gather_selected(pv, bt, gr).reshape(n, W, Q.HEAD_DIM), va.reshape(n, W))
+
+    return attn
+
+
+def test_decode_pool_check_names_every_injected_bad_block():
+    """Plan 56's ready-time whole-pool check (qsa_sharded.decode_pool_check) on CPU, the kernel replaced by a stand-in
+    that reads block 77's keys for block 205 of L7's k pool and block 1's values for the last block of L3's v pool:
+    the check names exactly those layers and blocks, and leaves every pool zero; without a fault it passes and reads
+    every block 1 .. N-1 (5 rows of 64 blocks at 300 blocks)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH
+
+    N, rows, n_local = 300, 24, 2048
+    pools = {f"qsa_cache.L{i}": Q.new_cache(N, 1) for i in (3, 7, "mtp")}
+    cpu = torch.device("cpu")
+    logs = []
+    rep = SH.decode_pool_check(cpu, pools, n_local, rows=rows, log=logs.append, attn_fn=_pool_check_stand_in())
+    assert rep["ok"] and set(rep["layers"]) == set(pools) and rep["rows"] == rows, rep
+    assert all(r["chunks"] == 5 and r["bad_chunks"] == [] == r["bad_blocks"] for r in rep["layers"].values())
+    assert all(r["clean_max"] == [0.0, 0.0, 0.0] for r in rep["layers"].values())  # the stand-in is the reference
+    assert "qsa decode pool check passed: 3 QSA layers x 300 blocks" in logs[-1]
+    assert all(not bool(t.any()) for p in pools.values() for t in p.values())
+    bad = _pool_check_stand_in((pools["qsa_cache.L7"]["k"], 205, 77), (pools["qsa_cache.L3"]["v"], N - 1, 1))
+    with pytest.raises(RuntimeError, match="reads wrong keys / values in 2 of 3 QSA layers") as ei:
+        SH.decode_pool_check(cpu, pools, n_local, rows=rows, log=logs.append, attn_fn=bad)
+    r = ei.value.pool_check_report
+    L = r["layers"]
+    assert not r["ok"] and (L["qsa_cache.L3"]["bad_blocks"], L["qsa_cache.L7"]["bad_blocks"]) == ([N - 1], [205])
+    assert (L["qsa_cache.L3"]["bad_chunks"], L["qsa_cache.L7"]["bad_chunks"]) == ([[257, 299]], [[193, 256]])
+    assert L["qsa_cache.Lmtp"]["bad_blocks"] == [] and L["qsa_cache.Lmtp"]["clean_max"] == [0.0, 0.0, 0.0]
+    assert "qsa_cache.L7: 1 bad 64-block chunks, blocks [205]" in str(ei.value)
+    assert all(not bool(t.any()) for p in pools.values() for t in p.values())  # zero again on failure too
+
+
+def test_engine_decode_pool_check_gating(monkeypatch):
+    """Engine.decode_pool_check: None when EngineConfig.decode_pool_check is off (opt-in; off in PD_DECODE_8C);
+    refuses while any KV block is held (it overwrites the pools); else every QSA layer's pools (MTP's included)
+    go to qsa_sharded.decode_pool_check at the self-test's rows and the engine's n_local."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH
+
+    e = _ecfg(decode_pool_check=True)
+    assert e.sharded_decode_kernels and not _ecfg().decode_pool_check
+    pools = {"qsa_cache.L3": "p3", "qsa_cache.Lmtp": "pm", "gdn_conv.L0": "g"}
+    allocs = [Alloc(e, SimpleNamespace(eos_token_id=7, ngram_size=3), g) for g in range(2)]
+    fake = SimpleNamespace(ecfg=_ecfg(decode_pool_check=False), state=SimpleNamespace(pools=pools, allocs=allocs),
+                           dev="dev")
+    fake.decode_test_rows = lambda: Engine.decode_test_rows(fake)
+    assert Engine.decode_pool_check(fake) is None
+    fake.ecfg = e
+    seen = {}
+    monkeypatch.setattr(SH, "decode_pool_check", lambda dev, p, n_local, **kw: seen.update(dev=dev, p=p, n=n_local,
+                                                                                         **kw) or dict(ok=True))
+    assert Engine.decode_pool_check(fake) == dict(ok=True)
+    assert (seen["dev"], seen["p"], seen["rows"]) == ("dev", {"qsa_cache.L3": "p3", "qsa_cache.Lmtp": "pm"}, 24)
+    assert seen["n"] == e.max_pos // (e.kv_shards * Q.RATIO)
+    r = allocs[1].new_request(5)
+    allocs[1].ensure_blocks(r, 100)
+    with pytest.raises(RuntimeError, match="KV blocks held"):
+        Engine.decode_pool_check(fake)

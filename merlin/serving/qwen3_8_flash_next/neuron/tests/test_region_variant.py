@@ -46,8 +46,10 @@ def _weights(cfg):
 
 
 def _shell(cfg, monkeypatch):
-    ecfg = EngineConfig(**dict(PROFILES["PD_PREFILL_4C"].engine_kwargs(), context_buckets=(65536,),
-                               granularity="block"))  # the block program (the profile serves "layer")
+    kw = PROFILES["PD_PREFILL_4C"].engine_kwargs()
+    # the block program (the profile serves "layer"), so fp8_ws_dq: fp8_esplit_pd runs one layer per region
+    ecfg = EngineConfig(**dict(kw, context_buckets=(65536,), granularity="block",
+                               impls=dict(kw["impls"], moe_routed="fp8_ws_dq")))
     e = Engine.__new__(Engine)
     e.ecfg, e.cfg, e.weights = ecfg, cfg, _weights(cfg)
     e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}

@@ -22,6 +22,25 @@ profile PD_DECODE_8C (attention TP4 x DP8, MoE EP32, kv_shards 2, MTP k = 2); th
   but not on the padded rows' memory. Bitwise determinism (D1 == D2) is claimed for identical compositions only. The
   prefill-like forwards' dense path has no expert schedule: its rows are independent.
 - the startup self-test of that kernel at every row count the run uses (`fused_self_test`).
+- G1 (EngineConfig.impls gdn_decode "g1", plan 46's ops/gdn_layer_nki.gdn_core_tkg: in_proj + the deferred MTP state
+  commit + the L-token core + out_proj in one NKI launch per GDN layer, -94.5 us per layer on device at TP4 B8 L3,
+  j178 / j183). Its pools per GDN layer: the window gdn_win [S, 3 + L, C] (rows 0..2 the taps before the previous
+  verify step, rows 3.. its L inputs, channels program-major) and the pending record gdn_pend [S, P 128 PW] next to
+  the shared ssm pool (S_base, [HV, k, v] as the engine's); the classic conv pool stays the prefill's. A request's
+  GDN state lives in its home slot slots[0] (no candidate slots: the PLE conv keeps them); the step input g1_* is
+  (home slot, conv read row slot W6 + acc, conv write row, one-hot of acc) with acc = Request.g1_acc, the previous
+  verify step's committed token count (0 fresh from prefill, a + 1 after a verify with a accepted drafts): the kernel
+  folds the previous step's record at entry. The prefill's last chunk writes the window's rows 0..2 from the classic
+  conv state (`g1_window_from_conv`); a prefill after a G1 decode step is refused (the classic pools are stale). A
+  batch of B > 4 requests runs padded to a multiple of 4 (the kernel's fold tiles: B10 -> 12, padded requests on
+  scratch slot 0 with acc 0). EngineConfig.g1_drop_classic drops the classic in / out projection layouts
+  (qkvzba / out, 1.04 GB per rank at TP4) after the G1 ones are built; a prefill rebuilds them in-graph from
+  g1_wi / g1_wo (`g1_classic_proj`: pure permutations of the same bf16 values, exact).
+- the PLE window (EngineConfig.ple_window, with G1): the PLE conv pool keeps Ls + L rows per slot, the state before
+  the previous verify step (Ls rows) then that step's L conv inputs; a verify reads rows [acc, acc + Ls) of the home
+  slot (the state after the acc committed tokens, the same Request.g1_acc as G1; step input ple_rows) and writes all
+  Ls + L rows back; a prefill chunk reads and writes rows 0..Ls-1 (acc 0). No candidate slots are left:
+  slots_per_request 1 (`ple_window_*`).
 
 The KV / state import record (Phase 3) lives in pd_record.py (no torch at import: the prefill side imports it too).
 """
@@ -43,6 +62,24 @@ DROP_KEYS = ("w_gu", "w_gu_s", "w_down", "w_down_s")  # the checkpoint's block-s
 # reference on the checkpoint's own bytes; rows without a local expert exactly 0
 TOL_EMU, TOL_REF = 1e-2, 0.08
 _HOST_TEST: dict = {}  # the first converted layer's host operands (the self-test's references)
+
+
+def release_host_test() -> int:
+    """Drop the self-test's host operands once it has run (Engine, after fused_self_test): the first layer's FP8
+    experts, their per-channel copies and kernel operands stay in host memory for the rank's life otherwise (plan
+    62's residual: private memory every decode rank holds at ready). Returns the tensor bytes released."""
+    n = 0
+    stack = list(_HOST_TEST.values())
+    while stack:
+        v = stack.pop()
+        if isinstance(v, torch.Tensor):
+            n += v.numel() * v.element_size()
+        elif isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, (list, tuple)):
+            stack.extend(v)
+    _HOST_TEST.clear()
+    return n
 
 
 def uses_fused(ecfg) -> bool:
@@ -214,7 +251,12 @@ def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, r
       - every output row finite (the padded rows' copies of their source rows included; reported: how many padded
         rows' outputs differ from their source rows');
       - plan 49's garbage padding: the same live rows with other garbage (random values) in the padded rows give
-        bitwise the same live outputs.
+        bitwise the same live outputs;
+      - report only (`concentrated_routing`, the last entry): at the largest row count the run's decode uses, every
+        row a copy of one of 4 source rows, so each routed expert holds >= T / 4 rows (past one 32-row tile): rows
+        off the emulation (a capacity drop of a (row, expert) pair would show there; the schedule's tile bound is
+        sum_e ceil(c_e / R) <= E_L + T 10 / R, so none is expected) and the copies' spread (one source row's outputs
+        at different tiles / programs: the kernel's batch-composition dependence, bitwise and relative).
     Raises RuntimeError with both sides on a mismatch; returns the per-case metrics."""
     MF = _mf()
     if not _HOST_TEST:
@@ -285,7 +327,192 @@ def fused_self_test(w: dict, device, rows=(192, 64, 32, 256), groups: int = 8, r
                                f"router {tid[r].tolist()}")
     log("fused decode MoE (plan 50 r1) self-test passed: " + ", ".join(
         f"T={m['T']} rel_emu {m['rel_emu']:.2e} rel_ref {m['rel_ref']:.2e}" for m in out))
+    dec = [T for T in rows if T < FUSED_T] or list(rows)
+    out.append(concentrated_routing(max(dec), dev_fn, run, device, gate_d, H, MF))
+    log(f"fused decode MoE concentrated routing (report): {out[-1]}")
     return out
+
+
+def concentrated_routing(T: int, dev_fn, run, device, gate_d, H: dict, MF) -> dict:
+    """fused_self_test's report-only case: T rows, row t a copy of source row t mod 4, all live."""
+    g = torch.Generator().manual_seed(777)
+    src = (torch.randn(4, gate_d.shape[1], generator=g) * (1 + 3 * torch.rand(4, 1, generator=g))).to(torch.bfloat16)
+    x = src[torch.arange(T) % 4].contiguous()
+    live = torch.ones(T)
+    y, ids, tid, tw, xf = run(dev_fn, x.to(device), live.to(device), gate_d)
+    emu = MF.routed_emulation(x, tw.float(), tid.long(), H["wpc"], H["es"], "gu").float()
+    yf = y.float()
+    err = (yf - emu).norm(dim=1) / emu.norm(dim=1).clamp_min(1e-30)
+    on = emu.norm(dim=1) > 0
+    first = yf[torch.arange(T) % 4]
+    spread = (yf - first).norm(dim=1) / first.norm(dim=1).clamp_min(1e-30)
+    return dict(case="concentrated_routing", T=T, local_rows=int(on.sum()),
+                rows_ids_differ=int((ids.long() != tid.long()).any(1).sum()),
+                rows_off_emulation=int((err[on] > 5 * TOL_EMU).sum()),
+                row_max_emu=round(float(err[on].max()), 5) if bool(on.any()) else 0.0,
+                copies_not_bitwise=int((y.view(torch.int16) != y[torch.arange(T) % 4].view(torch.int16)).any(1).sum()),
+                copy_spread_max=round(float(spread[on].max()), 6) if bool(on.any()) else 0.0)
+
+
+# ------------------------------------------------------------------------------------------ G1 GDN decode core
+G1_IMPL = "g1"
+G1_NPROG = 2  # the LNC2 grid of gdn_core_tkg
+
+
+def uses_g1(ecfg) -> bool:
+    return (getattr(ecfg, "impls", None) or {}).get("gdn_decode") == G1_IMPL
+
+
+def _gl():
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_layer as GL
+
+    return GL
+
+
+def g1_batch(B: int) -> int:
+    """Requests one gdn_core_tkg launch runs for B: B <= 4, else B rounded up to a multiple of 4 (its fold tiles)."""
+    return B if B <= 4 else -(-B // 4) * 4
+
+
+def g1_device_weights(g: dict, dims, device) -> dict:
+    """The g1_* kernel operands of one rank's GDN layer (host `shard_gdn_weights` dict g) on device, plus g1_perm
+    (the program-major channel order of the window rows: `gdn_layer.core_channel_perm`)."""
+    GL = _gl()
+    d = {k: v.to(device) for k, v in GL.prep_core_weights(g, dims, G1_NPROG).items()}
+    d["g1_perm"] = GL.core_channel_perm(dims, G1_NPROG).to(device)
+    return d
+
+
+def g1_classic_proj(wi, wo, dims, nprog: int = G1_NPROG) -> tuple:
+    """The classic in / out projection layouts (qkvzba [conv_dim + HV dv + 2 HV, H] = [q | k | v | z | b | a] rows,
+    out [H, HV dv]) of one rank's GDN layer from its G1 layouts (wi [P, 128, H/128 WP], wo [P, 128, HV HO]): the
+    inverse of gdn_layer.prep_core_weights' permutations (bf16 in, bf16 out: exact). Torch ops only: runs on the host
+    or traced into a region (the prefill GDN under g1_drop_classic)."""
+    D = 128
+    H, hk, hv = dims.hidden, dims.hk, dims.hv
+    kp, hp = hk // nprog, hv // nprog
+    sizes = [kp * D, kp * D, hp * D, hp * D, hp, hp]  # program p's rows: q_p | k_p | v_p | z_p | b_p | a_p
+    WP = sum(sizes)
+    parts: list = [[] for _ in sizes]
+    for p in range(nprog):
+        wp = wi[p].reshape(D, H // D, WP).permute(1, 0, 2).reshape(H, WP).t()  # [WP, H]
+        for j, t in enumerate(torch.split(wp, sizes, 0)):
+            parts[j].append(t)
+    qkvzba = torch.cat([torch.cat(ps, 0) for ps in parts], 0)
+    HO = H // nprog
+    out = torch.cat([wo[p].reshape(D, hv, HO).permute(2, 1, 0).reshape(HO, hv * D) for p in range(nprog)], 0)
+    return qkvzba, out
+
+
+def g1_classic(w: dict, dims) -> dict:
+    """A GDN layer's weight dict with qkvzba / out present: as is, or rebuilt from the G1 layouts (g1_drop_classic)."""
+    if "qkvzba" in w:
+        return w
+    qkvzba, out = g1_classic_proj(w["g1_wi"], w["g1_wo"], dims)
+    return dict(w, qkvzba=qkvzba, out=out)
+
+
+def g1_drop_classic(d: dict) -> dict:
+    """Drop a GDN layer's classic in / out projection layouts (the G1 ones must be there)."""
+    assert "g1_wi" in d and "g1_wo" in d, sorted(d)
+    d.pop("qkvzba")
+    d.pop("out")
+    return d
+
+
+def g1_host_weights(w: dict, dims) -> dict:
+    """The host `shard_gdn_weights` dict of one rank's layer from its device dict (prepare_gdn_weights: qkvzba split
+    back into qkv / z / b / a; rebuilt from the G1 layouts under g1_drop_classic): the G1 self-test's operands."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
+
+    if "qkvzba" not in w:
+        w = dict(w, **dict(zip(("qkvzba", "out"), g1_classic_proj(w["g1_wi"].cpu(), w["g1_wo"].cpu(), dims))))
+    qkv, z, b, a = (t.cpu() for t in gdn_ops.in_proj_parts(w["qkvzba"], dims.conv_dim, dims.hv, dims.dv))
+    return dict(qkv=qkv, z=z, b=b, a=a, **{k: w[k].cpu() for k in ("conv", "A_log", "dt_bias", "norm", "out")})
+
+
+def g1_new_pools(num_slots: int, dims, L: int, device, conv_dtype) -> tuple:
+    """Zeroed (window [S, 3 + L, C] in the conv pool's dtype, pend [S, P 128 PW] fp32): slot-indexed, so the engine's
+    slot reset / copy / snapshot handle them as every state pool."""
+    GL = _gl()
+    win = torch.zeros(num_slots, GL.NTAP + L, dims.conv_dim, dtype=conv_dtype, device=device)
+    pend = torch.zeros(num_slots, G1_NPROG * GL.D * GL.pend_width(dims, L, G1_NPROG), dtype=torch.float32,
+                       device=device)
+    return win, pend
+
+
+def g1_inputs(slots: list, acc: list, B: int, L: int, num_slots: int) -> dict:
+    """Host: the step inputs g1_slots / g1_crd / g1_cwr [1, g1_batch(B)] int32 and g1_sel [1, g1_batch(B) (L + 1)]
+    fp32 of a verify step whose real requests have home slots `slots` and previous accepted counts `acc` (padded
+    requests: scratch slot 0, acc 0)."""
+    Bp = g1_batch(B)
+    n = len(slots)
+    sl = torch.tensor(list(slots) + [0] * (Bp - n), dtype=torch.int64)
+    ac = torch.tensor(list(acc) + [0] * (Bp - n), dtype=torch.int64)
+    s, crd, cwr, sel = _gl().core_indices(sl, ac, L, num_slots)
+    return {"g1_slots": s, "g1_crd": crd, "g1_cwr": cwr, "g1_sel": sel}
+
+
+def g1_gdn(x, w: dict, win, ssm, pend, sl, crd, cwr, sel, L: int, core=None):
+    """The rank's GDN out_proj partial [B L, H] of a verify step's rows x [B L, H] through gdn_core_tkg (the pools
+    read and written in place: window viewed [S W6, C], ssm [S, HV 128 128]); x padded with zero rows to the inputs'
+    batch (g1_batch), the padded rows dropped. core(x, w, conv_rows, ssm_rows, pend, sl, crd, cwr, sel): default
+    gdn_layer.gdn_core (the device kernel)."""
+    core = core or _gl().gdn_core
+    N, H = x.shape
+    Bp = sl.shape[-1]
+    S = win.shape[0]
+    xp = x if Bp * L == N else torch.cat([x, x.new_zeros(Bp * L - N, H)], 0)
+    y = core(xp, w, win.view(S * win.shape[1], win.shape[2]), ssm.view(S, -1), pend, sl, crd, cwr, sel)
+    return y[:N]
+
+
+def g1_window_from_conv(win, conv, slot, perm):
+    """The window's rows 0..2 of `slot` ([1] int64) from the classic conv state conv[slot] [C, 3] (rank order) in
+    program-major order: the state a fresh-from-prefill request's first G1 step reads (acc 0). In place, as a whole
+    slot row written by index (the torch GDN path's `pool[slots] = state` form); rows 3.. are kept."""
+    sl = slot.reshape(-1)
+    taps = conv.index_select(0, sl).index_select(1, perm)  # [1, C, 3]
+    win[sl] = torch.cat([taps.transpose(1, 2).to(win.dtype), win.index_select(0, sl)[:, 3:]], 1)
+
+
+def ple_window_rows(slots: list, acc: list, B: int, Ls: int, W: int) -> torch.Tensor:
+    """Host: the step input ple_rows [B Ls] int64, the flat rows (pool viewed [S W, C], W = Ls + L rows per slot)
+    of each request's committed PLE state, rows [acc, acc + Ls) of its home slot (padded requests: scratch slot 0,
+    acc 0)."""
+    rows = [s * W + a + j for s, a in zip(slots, acc) for j in range(Ls)]
+    rows += [j for _ in range(B - len(slots)) for j in range(Ls)]
+    return torch.tensor(rows, dtype=torch.int64)
+
+
+def ple_window_state(pool, rows, B: int):
+    """The committed states [B, Ls, C] of a verify step's requests from the window pool [S, Ls + L, C]."""
+    S, W, C = pool.shape
+    return pool.view(S * W, C).index_select(0, rows).view(B, -1, C)
+
+
+def ple_window_write(pool, slots, state, conv_in):
+    """pool[slots] = [state | conv_in] ([B, Ls + L, C]: the next verify reads rows [acc, acc + Ls)); padded requests
+    all write scratch slot 0 (as the candidate path's padded out_slots)."""
+    pool[slots.reshape(-1)] = torch.cat([state.to(conv_in.dtype), conv_in], 1).to(pool.dtype)
+
+
+def g1_perm_of(conv_pool, ssm_pool):
+    """The program-major channel order of a rank's G1 window from its classic GDN pools' shapes (conv [S, C, 3], ssm
+    [S, HV, 128, 128]: C = (2 HK + HV) 128)."""
+    from types import SimpleNamespace
+
+    hv = ssm_pool.shape[1]
+    hk = (conv_pool.shape[1] // _gl().D - hv) // 2
+    return _gl().core_channel_perm(SimpleNamespace(hk=hk, hv=hv), G1_NPROG)
+
+
+def g1_self_test(w: dict, dims, device, B: int, L: int, conv_dtype, log=print) -> dict:
+    """Device startup check of gdn_core_tkg at the engine's batch (g1_batch(B) requests, L tokens) and conv dtype:
+    gdn_layer.core_self_test (chained steps with varying accepted counts, a padded row, a reused slot, against the
+    torch decode path and its own fp64 fold) on the rank's first GDN layer."""
+    return _gl().core_self_test(g1_host_weights(w, dims), dims, device, B=g1_batch(B), L=L, conv_dtype=conv_dtype,
+                                log=log)
 
 
 # ------------------------------------------------------------------------------------------ MTP protocol self-test
@@ -405,7 +632,7 @@ def mtp_self_test(eng, n_tokens: int = 24, n_req: int = 2, period: int = 61, rep
     G, k = eng.n_groups, eng.ecfg.mtp_k
     assert k > 0, "mtp_self_test needs MTP (mtp_k > 0)"
     B = B or max(eng.ecfg.decode_buckets)
-    assert n_req <= B, (n_req, B)
+    assert n_req <= B and B in eng.ecfg.decode_buckets, (n_req, B)
     T = max(eng.ecfg.prefill_buckets)
     prompts = [copy_prompt(period, reps, seed + i, head=head, pool=COPY_WORDS) for i in range(n_req)]
     assert all(len(p) + n_tokens <= T for p in prompts), "one prefill chunk per prompt (and per oracle chunk)"
@@ -521,6 +748,314 @@ def mtp_self_test(eng, n_tokens: int = 24, n_req: int = 2, period: int = 61, rep
     return rep
 
 
+# ------------------------------------------------------------------------------------------ decode numerics probe
+NUMERICS_COMPS = ("mirror", "full")  # and "solo" (only group 0 busy: idle groups' decode rows)
+NUMERICS_MODES = ("exact", "all", "rej", "rej_good")
+PROBE_TOPK = 8  # top ids kept per prediction for the cross comparisons (decode vs decode, oracle vs oracle)
+PROBE_GARBAGE = 30000  # rejected rows' tokens in mode "rej" (not in COPY_WORDS)
+
+
+def _full_logits(eng, lg):
+    """This rank's vocab shard [N, V / tp] -> the full-vocab logits [N, V] fp32 on the host (gathered over the TP
+    group; every rank of the group calls it with the same N)."""
+    import torch.distributed as dist
+
+    lg = lg.float().cpu().contiguous()
+    if eng.ecfg.tp > 1 and dist.is_available() and dist.is_initialized():
+        parts = [torch.empty_like(lg) for _ in range(eng.ecfg.tp)]
+        dist.all_gather(parts, lg, group=eng._tpg)
+        lg = torch.cat(parts, 1)
+    return lg
+
+
+def probe_sequences(n_req: int, period: int, reps: int, seed: int, head: int, n_ref: int):
+    """The numerics probe's prompts (the self-test's `copy_prompt`s over COPY_WORDS) and each prompt's copy
+    continuation (n_ref tokens: the period carried on), the trajectory every decode run is teacher-forced along."""
+    prompts, refs = [], []
+    P = period * reps + head
+    for i in range(n_req):
+        seq = copy_prompt(period, reps + 1 + -(-(head + n_ref) // period), seed + i, pool=COPY_WORDS)
+        prompts.append(seq[:P])
+        refs.append(seq[P:P + n_ref])
+    return prompts, refs
+
+
+def oracle_logits(eng, prompts: list, refs: list, n: int, T: int, C: int) -> list:
+    """Teacher-forced PREFILL logits of this rank's DP group (full vocab): per probe b a [n + 1, V] tensor whose row i
+    is the prediction of refs[b][i] after prompt + refs[b][:i] (chunk rows len(prompt) - 1 + i; every group prefills
+    the same chunk in one step, `oracle_margins`' path). Collective: every rank calls it."""
+    import torch.distributed as dist
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+
+    G, tp = eng.n_groups, eng.ecfg.tp
+    assert n + 1 <= ORACLE_ROWS and all(len(p) + n <= T for p in prompts), (n, T)
+    out = []
+    for b, p in enumerate(prompts):
+        reqs = [eng.new_request(group=g) for g in range(G)]
+        try:
+            eng.prefill_step([(reqs[g], list(p) + list(refs[b][:n])) for g in range(G)], T=T, C=C,
+                             hold=(eng.hidden,))
+            t = eng.last_env[eng.hidden]
+            if tp > 1 and prog.seq_parallel(eng.ecfg, "prefill") and t.shape[0] * tp == T:  # token-sharded streams
+                parts = [torch.empty_like(t.cpu()) for _ in range(tp)]
+                dist.all_gather(parts, t.cpu().contiguous(), group=eng._tpg)
+                t = torch.cat(parts).to(eng.dev)
+            rows = [len(p) - 1 + i for i in range(n + 1)]
+            idx = torch.tensor(rows + [0] * (ORACLE_ROWS - len(rows)), dtype=torch.int64).to(eng.dev)
+            lg = eng._dbg(t, eng.static_env["w.final_hc"], eng.static_env["w.head"], idx, eng.cfg.rms_norm_eps,
+                          eng.cfg.hc_count)
+            out.append(_full_logits(eng, lg.float().cpu()[:n + 1]))
+        finally:
+            eng.last_env = None
+            for r in reqs:
+                eng.release(r)
+    return out
+
+
+def _top(x, k: int = PROBE_TOPK) -> list:
+    v, i = x.topk(k)
+    return [i.tolist(), [round(float(a), 4) for a in v]]
+
+
+def _copy_margin(x, tok: int) -> float:
+    """x[tok] - the best other logit (> 0: tok is the top-1)."""
+    y = x.clone()
+    y[tok] = float("-inf")
+    return float(x[tok] - y.max())
+
+
+def prediction_stats(dec, orc, tok: int) -> dict:
+    """One position's decode logits `dec` against the oracle's `orc` (full vocab fp32), the forced next token tok:
+    dmax max |dec - orc| over the vocab; dmarg the shift of the oracle's top-1 - top-2 gap in the decode logits;
+    om / dm the oracle's / decode's own top-1 - top-2 margins; agree (same top-1); ocopy / dcopy the copy margins
+    (tok's logit - the best other: > 0 when tok is the top-1); otop / dtop the top PROBE_TOPK (ids, logits)."""
+    o = orc.topk(2)
+    o1, o2 = int(o.indices[0]), int(o.indices[1])
+    d = dec.topk(2)
+    return dict(dmax=round(float((dec - orc).abs().max()), 4),
+                dmarg=round(float((dec[o1] - dec[o2]) - (orc[o1] - orc[o2])), 4),
+                om=round(float(o.values[0] - o.values[1]), 4), dm=round(float(d.values[0] - d.values[1]), 4),
+                agree=int(d.indices[0]) == o1, ocopy=round(_copy_margin(orc, tok), 4),
+                dcopy=round(_copy_margin(dec, tok), 4), otop=_top(orc), dtop=_top(dec))
+
+
+def _probe_run(eng, comp: str, mode: str, prompts, refs, fillers, n: int, B: int, T: int, C: int, orc) -> dict:
+    """One teacher-forced decode run (module docstring of `numerics_probe`); returns this rank's group's
+    predictions [(b, i, row j, step, after_reject, n_live, stats)] and every group's per-step acceptance."""
+    G, k, own = eng.n_groups, eng.ecfg.mtp_k, eng.own
+    L = k + 1
+    nq = len(prompts)
+    act = [0] if comp == "solo" else list(range(G))
+    nf = len(fillers) if comp == "full" else 0
+    srcs = list(fillers[:nf]) + list(prompts)
+    reqs = [[eng.new_request(group=g) for _ in srcs] if g in act else [] for g in range(G)]
+    pos = [[0] * nq for _ in range(G)]
+    rej = [[False] * nq for _ in range(G)]
+    preds, accs, y0_ok = [], [], []
+
+    def force(g, b):
+        r, p = reqs[g][nf + b], pos[g][b]
+        r.next_tok = refs[b][p]
+        r.drafts = (list(refs[b][p + 1:p + 1 + k]) if mode != "rej"
+                    else [PROBE_GARBAGE + (p * k + j) % 97 for j in range(k)])
+
+    try:
+        for i in range(len(srcs)):
+            eng.prefill_step([(reqs[g][i], srcs[i]) if reqs[g] else None for g in range(G)], T=T, C=C)
+        for g in act:
+            for b in range(nq):
+                y0_ok.append(reqs[g][nf + b].next_tok == refs[b][0])
+                force(g, b)
+        fa = None if mode == "exact" else (k if mode == "all" else 0)
+        step = 0
+        while any(pos[g][b] < n for g in act for b in range(nq)):
+            if step > 2 * n + 4:
+                raise RuntimeError(f"numerics probe {comp}/{mode}: no progress after {step} steps")
+            acc = [[None] * nf + [fa] * nq if g in act else [] for g in range(G)]
+            out, tr = eng.decode_step(reqs, B=B, C=C, accept=acc, trace="logits")
+            if reqs[own]:
+                lg = _full_logits(eng, tr["logits_local"][nf * L:(nf + nq) * L])
+                for b in range(nq):
+                    a = len(out[own][nf + b]) - 1
+                    for j in range(a + 1):
+                        i = pos[own][b] + j + 1
+                        if i <= n:
+                            preds.append((b, i, j, step, rej[own][b], len(reqs[own]),
+                                          prediction_stats(lg[b * L + j], orc[b][i], refs[b][i])))
+            accs.append([[len(out[g][nf + b]) - 1 for b in range(nq)] if g in act else [] for g in range(G)])
+            for g in act:
+                for b in range(nq):
+                    a = len(out[g][nf + b]) - 1
+                    rej[g][b] = a < k
+                    pos[g][b] += a + 1
+                    force(g, b)
+            step += 1
+    finally:
+        for rs in reqs:
+            for r in rs:
+                eng.release(r)
+    return dict(preds=preds, accept=accs, y0_ok=all(y0_ok), steps=len(accs))
+
+
+def _qs(v) -> dict:
+    v = sorted(v)
+    if not v:
+        return dict(n=0)
+
+    def q(p):
+        return round(v[min(len(v) - 1, int(p * (len(v) - 1) + 0.5))], 3)
+
+    return dict(n=len(v), p50=q(0.5), p90=q(0.9), p99=q(0.99), max=round(v[-1], 3))
+
+
+def _pair(x, y) -> tuple:
+    """Two predictions of one position (top-PROBE_TOPK lists): max |logit difference| over their common top ids, and
+    the difference of their own top-1 - top-2 margins."""
+    a, b = dict(zip(*x)), dict(zip(*y))
+    common = set(a) & set(b)
+    dl = max((abs(a[t] - b[t]) for t in common), default=float("nan"))
+    return dl, abs((x[1][0] - x[1][1]) - (y[1][0] - y[1][1]))
+
+
+def numerics_summary(res: dict, oracle_top: dict, G: int, n: int) -> dict:
+    """The probe's report from every group's runs `res[comp][mode][g]` (`_probe_run` results) and oracle tops
+    `oracle_top[g][b][i]`."""
+    S = dict(vs_oracle={}, cross_group={}, cross_mode={}, cross_comp={}, oracle_cross_group={})
+    thirds = [(1, n // 3), (n // 3 + 1, 2 * n // 3), (2 * n // 3 + 1, n)]
+
+    def mean(v):
+        return round(sum(v) / len(v), 3) if v else None
+
+    def idx(run):
+        return {(p[0], p[1]): p for p in run["preds"]}
+
+    for comp, modes in res.items():
+        for mode, runs in modes.items():
+            ps = [p for g, run in runs.items() for p in run["preds"]]
+            st = [p[6] for p in ps]
+            S["vs_oracle"][f"{comp}/{mode}"] = dict(
+                dmax=_qs([s["dmax"] for s in st]), dmarg=_qs([abs(s["dmarg"]) for s in st]),
+                top1_agree=f"{sum(s['agree'] for s in st)}/{len(st)}",
+                copy_top1=dict(decode=f"{sum(s['dcopy'] > 0 for s in st)}/{len(st)}",
+                               oracle=f"{sum(s['ocopy'] > 0 for s in st)}/{len(st)}"),
+                copy_margin_mean=dict(decode=mean([s["dcopy"] for s in st]), oracle=mean([s["ocopy"] for s in st])),
+                dmarg_by_third=[mean([abs(p[6]["dmarg"]) for p in ps if lo <= p[1] <= hi]) for lo, hi in thirds],
+                dmarg_after_reject=dict(yes=mean([abs(p[6]["dmarg"]) for p in ps if p[4]]),
+                                        no=mean([abs(p[6]["dmarg"]) for p in ps if not p[4]])),
+                dmarg_by_row=[mean([abs(p[6]["dmarg"]) for p in ps if p[2] == j]) for j in range(3)],
+                y0_ok=all(run["y0_ok"] for run in runs.values()),
+                steps=max((run["steps"] for run in runs.values()), default=0))
+            if len(runs) > 1 and 0 in runs:  # identical inputs in every group: the group placement's noise
+                base = idx(runs[0])
+                dl, dm = [], []
+                for g, run in runs.items():
+                    if g == 0:
+                        continue
+                    for key, p in idx(run).items():
+                        if key in base:
+                            x, y = _pair(p[6]["dtop"], base[key][6]["dtop"])
+                            dl.append(x)
+                            dm.append(y)
+                S["cross_group"][f"{comp}/{mode}"] = dict(dlogit_top=_qs([x for x in dl if x == x]), dmargin=_qs(dm))
+        for m1, m2 in (("rej", "rej_good"), ("all", "rej_good"), ("exact", "rej_good")):
+            if m1 in modes and m2 in modes:
+                dl, dm = [], []
+                for g, run in modes[m1].items():
+                    other = idx(modes[m2].get(g) or dict(preds=[]))
+                    for key, p in idx(run).items():
+                        if key in other:
+                            x, y = _pair(p[6]["dtop"], other[key][6]["dtop"])
+                            dl.append(x)
+                            dm.append(y)
+                S["cross_mode"][f"{comp}/{m1}-{m2}"] = dict(dlogit_top=_qs([x for x in dl if x == x]), dmargin=_qs(dm))
+    for c1, c2 in (("mirror", "solo"), ("full", "solo"), ("full", "mirror")):
+        for mode in NUMERICS_MODES:
+            r1 = ((res.get(c1) or {}).get(mode) or {}).get(0)
+            r2 = ((res.get(c2) or {}).get(mode) or {}).get(0)
+            if r1 and r2:
+                o = idx(r2)
+                pr = [_pair(p[6]["dtop"], o[key][6]["dtop"]) for key, p in idx(r1).items() if key in o]
+                S["cross_comp"][f"{c1}-{c2}/{mode}"] = dict(dlogit_top=_qs([x for x, _ in pr if x == x]),
+                                                            dmargin=_qs([y for _, y in pr]))
+    if len(oracle_top) > 1:
+        pr = [_pair(oracle_top[g][b][i], oracle_top[0][b][i]) for g in oracle_top if g != 0
+              for b in range(len(oracle_top[0])) for i in range(len(oracle_top[0][b]))]
+        S["oracle_cross_group"] = dict(dlogit_top=_qs([x for x, _ in pr if x == x]), dmargin=_qs([y for _, y in pr]))
+    return S
+
+
+def numerics_probe(eng, n_tokens: int = 24, n_req: int = 2, period: int = 61, reps: int = 7, seed: int = 56,
+                   head: int = 20, B: int | None = None, comps=NUMERICS_COMPS, modes=NUMERICS_MODES,
+                   log=print) -> dict:
+    """Device diagnostic of the decode path's numerics (report only, raises nothing on a numeric result): is a
+    divergence between batch compositions / MTP schedules near-tie noise or a verify / rollback bug? Every decode run
+    is TEACHER-FORCED along one fixed trajectory per probe request (the copy continuation of the self-test's
+    `copy_prompt`: after each step the request's next token and drafts are reset to the trajectory's), so every
+    position of every run is comparable; each committed verify row's full-vocab logits are compared with the
+    teacher-forced PREFILL logits of the same position (`oracle_logits`, the request's own group). Modes (accept=):
+      exact:    drafts = the trajectory's next k tokens, exact acceptance (rows reject where the model disagrees);
+      all:      the same drafts, all k forced accepted (no rejected row, three positions per step);
+      rej:      garbage drafts (PROBE_GARBAGE ids), forced 0 (two rejected rows every step: a rolled-back row's
+                state leaking into the GDN / conv / PLE / KV would show here and in rej - rej_good);
+      rej_good: the trajectory's drafts, forced 0 (the same rollbacks, correct tokens): one position per step, row 0,
+                the plain-decode path within the MTP step.
+    Compositions: mirror (every group, the probe requests only), full (every group, B - n_req exact-acceptance
+    filler requests first, the probes at the last rows), solo (on request: only group 0 busy). A run that raises is
+    reported (`errors`) and the others go on. There is no MTP-off decode region (G1 and the PLE window are built for
+    L = k + 1 rows): rej_good is plain decode's path inside the MTP step (row 0 committed, one token per step). The
+    report
+    (`numerics_summary`): per comp/mode the distribution of max |dlogit| over the vocab (dmax) and of the oracle
+    top-1 - top-2 gap's shift (dmarg) against the oracle, top-1 agreement, the copy-token accuracy of decode vs
+    oracle, dmarg by thirds of the trajectory (growth), after a rejected step or not, by verify row; cross_group (the
+    same inputs in every group: the placement's noise), cross_mode (rej / all / exact vs rej_good, per group),
+    cross_comp (group 0 across compositions) and oracle_cross_group (the prefill path's own placement noise), each
+    as max |dlogit| over the common top-PROBE_TOPK ids and the margin difference. Needs the prefill (T = max
+    prefill bucket, C = min context bucket) and decode (bucket B) shapes warmed; collective (every rank)."""
+    import torch.distributed as dist
+
+    t0 = time.time()
+    G, k, tp = eng.n_groups, eng.ecfg.mtp_k, eng.ecfg.tp
+    assert k > 0, "numerics_probe needs MTP (mtp_k > 0)"
+    B = B or max(eng.ecfg.decode_buckets)
+    T = max(eng.ecfg.prefill_buckets)
+    C = min(eng.ecfg.context_buckets)
+    assert n_req <= B
+    prompts, refs = probe_sequences(n_req, period, reps, seed, head, n_tokens + 2 * k + 2)
+    fillers = [copy_prompt(period, reps, seed + 100 + j, head=head, pool=COPY_WORDS) for j in range(B - n_req)]
+    orc = oracle_logits(eng, prompts, refs, n_tokens, T, C)
+    mine = dict(runs={}, oracle_top=[[_top(orc[b][i]) for i in range(n_tokens + 1)] for b in range(n_req)])
+    errors = {}
+    for comp in comps:
+        for mode in modes:
+            t1 = time.time()
+            try:
+                run = _probe_run(eng, comp, mode, prompts, refs, fillers, n_tokens, B, T, C, orc)
+            except Exception as e:  # noqa: BLE001 - report only: the other runs go on
+                errors[f"{comp}/{mode}"] = f"{type(e).__name__}: {str(e)[:300]}"
+                run = dict(preds=[], accept=[], y0_ok=False, steps=0)
+            mine["runs"].setdefault(comp, {})[mode] = run
+            log(f"numerics probe {comp}/{mode}: {run['steps']} steps in {time.time() - t1:.1f} s"
+                + (f" ERROR {errors[f'{comp}/{mode}']}" if f"{comp}/{mode}" in errors else ""))
+    if G > 1 and dist.is_available() and dist.is_initialized():
+        allr = [None] * dist.get_world_size()
+        dist.all_gather_object(allr, mine)
+        grp = {g: allr[g * tp] for g in range(G)}
+    else:  # one process: only this rank's group was observed
+        grp = {eng.own: mine}
+    res = {comp: {mode: {g: grp[g]["runs"][comp][mode] for g in grp if grp[g]["runs"][comp][mode]["preds"]}
+                  for mode in modes} for comp in comps}
+    rep = numerics_summary(res, {g: grp[g]["oracle_top"] for g in grp}, G, n_tokens)
+    rep.update(n_tokens=n_tokens, n_req=n_req, B=B, groups=G, prompt_len=len(prompts[0]), errors=errors,
+               seconds=round(time.time() - t0, 1),
+               accept={f"{c}/{m}": res[c][m][min(res[c][m])]["accept"] if res[c][m] else None
+                       for c in comps for m in modes},
+               preds_g0={f"{c}/{m}": [[p[0], p[1], p[2], p[4], p[6]["dmax"], p[6]["dmarg"], p[6]["om"],
+                                       p[6]["dm"], p[6]["dcopy"], p[6]["ocopy"]] for p in res[c][m][0]["preds"]]
+                         for c in comps for m in modes if 0 in res[c][m]})
+    return rep
+
+
 # ------------------------------------------------------------------------------------------ KV / state hand-off record
 def _qsa_layer_keys(pools: dict) -> list:
     """(record layer key, pool name) of every QSA pool: main-stack layers by id, then "mtp"."""
@@ -627,5 +1162,14 @@ def import_request(pools: dict | None, alloc, meta: dict, arrays: dict | None, s
             rs = torch.tensor([(r.blocks[p // PR.BLOCK] // S) * R + p % R for p in pp], dtype=torch.long).to(dev)
             c["raw"].view(-1, PR.IDX_DIM).index_copy_(0, rs, arrays[f"raw.{L}.keys"].to(dev, c["raw"].dtype))
     for name, pn in _state_keys(pools):
-        pools[pn][r.slot] = arrays[name].to(pools[pn].device, pools[pn].dtype)
+        dst, src = pools[pn], arrays[name].to(pools[pn].device, pools[pn].dtype)
+        if tuple(dst.shape[1:]) == tuple(src.shape):
+            dst[r.slot] = src
+        else:  # the PLE window (ple_window): the record's Ls state rows into rows 0..Ls-1 (acc 0)
+            dst[r.slot, :src.shape[0]] = src
+    for pn in [k for k in pools if k.startswith("gdn_win.L")]:  # G1: the window's rows 0..2 from the imported conv
+        i = pn[len("gdn_win.L"):]
+        conv, ssm = pools[f"gdn_conv.L{i}"], pools[f"gdn_ssm.L{i}"]
+        slot = torch.tensor([r.slot], dtype=torch.long, device=conv.device)
+        g1_window_from_conv(pools[pn], conv, slot, g1_perm_of(conv, ssm).to(conv.device))
     return r

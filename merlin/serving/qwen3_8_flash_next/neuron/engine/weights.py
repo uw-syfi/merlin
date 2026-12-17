@@ -211,12 +211,19 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
         g = gdn_ops.shard_gdn_weights(lw["gdn"], t, tp)
         gi = ("torch", "nki", ecfg.impls.get("gdn_decode", "torch"), ecfg.impls.get("gdn_prefill", "nki"))
         d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=gi)
+        if decode_pd.uses_g1(ecfg):  # plan 46's G1 decode core: its own in / out projection layouts (the prefill keeps
+            # qkvzba / out: +1.04 GB per rank at TP4)
+            d["gdn"].update(decode_pd.g1_device_weights(g, gdn_ops.gdn_dims(cfg, tp), device))
+            if getattr(ecfg, "g1_drop_classic", False):  # -1.04 GB per rank; the prefill rebuilds them in-graph
+                decode_pd.g1_drop_classic(d["gdn"])
     sm = shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
                           shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
                               moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]], "own_rows", False))
-    if decode_pd.uses_fused(ecfg):  # PD_DECODE_8C: the experts re-encoded x8pc once, block-scaled bytes dropped
+    if decode_pd.uses_fused(ecfg) or ecfg.impls.get("moe_routed") == "fp8_esplit_pd":
+        # PD_DECODE_8C's fused decode MoE and the PD prefill's arm fp8_esplit_pd (ops/moe_esplit_pd.py): the experts
+        # re-encoded x8pc once (the same operands f_*), block-scaled bytes dropped
         if "w_gu_s" not in sm:
-            raise ValueError("moe_routed 'fused_decode' needs the FP8 checkpoint (block-scaled experts)")
+            raise ValueError(f"moe_routed {ecfg.impls['moe_routed']!r} needs the FP8 checkpoint (block-scaled experts)")
         d["moe"] = decode_pd.fused_device_weights(sm, device, keep_host=True)
     else:
         d["moe"] = moe_ops.to_device(sm, device)

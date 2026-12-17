@@ -98,15 +98,14 @@ FLOOR = 1.0e29                      # -max is clamped to <= FLOOR: a row with no
 # the group rows' block lookup lbt[b, g >> 3] (plan 56):
 #   "gather": one GpSimd `nc_n_gather` over the row's [NLB] table in its partition, consumed in place (the original
 #             form: wrong on device at NLB 4,096, kv_shards 2: j246 88 of 102 seeded draws, every wrong slot's table
-#             column 512 read as block 0 (SDK bug B01's columns 512..767); right on all 193 draws at AGENTX_2CHIP's
-#             NLB 2,048; simulator exact);
+#             column 512 read as block 0 (SDK bug B01's columns 512..767); simulator exact);
 #   "sep":    the same gather into tensors of its own, its consumer behind an explicit runtime dependency (j246:
 #             81 of 102 wrong, so not a missed dependency);
 #   "chunk":  one `nc_n_gather` per LOOKUP_CW-column chunk of the table (each chunk its own tile), each id's chunk
 #             masked in and OR-ed (the plan 34 workaround of the wide-row gather fault, SDK bug B01; served: j246
-#             right on every draw, launch +2.7% / +3.2% at 16 / 8 rows of AGENTX_2CHIP);
+#             0 of 102 wrong, launch +4.5% / +1.3% at 24 / 30 rows);
 #   "dma":    no GpSimd gather: the clamped group ids go to slot-major layout first, then one SWDGE vector-offset
-#             read of 4 B per slot from the table in HBM (the k / v gathers' mechanism; j246: right, +17..32%).
+#             read of 4 B per slot from the table in HBM (the k / v gathers' mechanism; j246: 0 of 102 wrong, +30%).
 LOOKUPS = ("gather", "sep", "chunk", "dma")
 LOOKUP = "chunk"
 LOOKUP_CW = 512                     # "chunk": table columns per gather

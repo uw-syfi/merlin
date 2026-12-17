@@ -72,6 +72,21 @@ class GenerateRequest:
 PD_DEBUG_ENV = "FLASHNEXT_PD_DEBUG"
 
 
+# when the P/D router announces a request to the decode pool (which then picks the chip, matches its retention trie and
+# pins the match): "arrival" (with the prefill's copy of the record) or "prefilled" (plan 57 job C: once the prefill
+# reports the prompt done, so a match is pinned only from then to its import; job 224's decode starved behind the pins
+# of ~120 requests waiting ~88 s for their prefill). The decode pool then sees rids in prefill-completion order.
+ANNOUNCE_ENV = "FLASHNEXT_PD_ANNOUNCE"
+ANNOUNCE_MODES = ("arrival", "prefilled", "soft")  # soft: the announce at "prefilled", a soft hint at arrival
+
+
+def announce_mode(env=None) -> str:
+    mode = (os.environ if env is None else env).get(ANNOUNCE_ENV, "") or "arrival"
+    if mode not in ANNOUNCE_MODES:
+        raise ValueError(f"{ANNOUNCE_ENV}={mode!r}: expected one of {ANNOUNCE_MODES}")
+    return mode
+
+
 def pd_debug_enabled(env=None) -> bool:
     """The P/D smoke's debug knobs (plan 57's job driver, service/pd16_job.py): off unless FLASHNEXT_PD_DEBUG=1, which
     no served profile, check or measure sets."""
