@@ -32,6 +32,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
+from . import pd_export
 from . import program as prog
 from .config import EngineConfig, pick_bucket
 from .host_kv import HOST_KV_KINDS, HostKV
@@ -96,6 +97,9 @@ class Engine:
         self.dev = device or rt.device(0)
         tpg, wg = make_groups(world, ecfg.tp, rank)
         self.kv_shards = ecfg.kv_shards
+        if ecfg.kv_shards > 1:  # process-global shard count of the sharded QSA ops (4 at tp 8, 2 at tp 4)
+            qsa_sh.configure(ecfg.kv_shards)
+        self.window = ecfg.prefill_window if ecfg.prefill_varlen == "window" else 0
         self.kv_shard = (rank % ecfg.tp) % self.kv_shards
         kvg = make_kv_groups(world, self.kv_shards, rank) if self.kv_shards > 1 else None
         prog.set_groups(tpg, wg, kvg)
@@ -123,7 +127,10 @@ class Engine:
             if getattr(moe_ops.IMPLS["routed_experts"].get(routed), "fp8_native", False):  # new kernel: self-test
                 # every prefill bucket (each runs the gathered prefill kernel, or the grouped dequant off the 128
                 # grid), the decode edges; host fp32 references, nothing large enters a compiled region
-                rows = sorted({1, max(ecfg.decode_buckets), *ecfg.prefill_buckets})
+                rows = {1, max(ecfg.decode_buckets), *ecfg.prefill_buckets}
+                if self.window:  # varlen windows: the world-gathered prefill rows (PD_PREFILL_4C: 8192 at EP16)
+                    rows.add(max(ecfg.prefill_buckets) // ecfg.tp * world)
+                rows = sorted(rows)
                 moe_ops.fp8_routed_self_test(W["layers"][next(iter(W["layers"]))]["moe"], self.dev, rows=rows,
                                              routed=routed, log=log)
         if ecfg.impls.get("hc_mix") == "nki_fused":  # new kernels: device self-test before serving
@@ -173,9 +180,14 @@ class Engine:
             # sparse prefill fronts emit the group bias by an NKI kernel: startup self-test at the narrowest (one chunk)
             # and widest buckets (raises on a mismatch with the torch formula)
             widths = sorted({sparse[0], sparse[-1]})
+            front_rows = (self.window,) if self.window else None  # varlen windows: the front runs per window
             for nl_ in widths:
-                qsa_sh.bias_self_test(self.dev, nl_, compile_fn=rt.compile)
+                qsa_sh.bias_self_test(self.dev, nl_, compile_fn=rt.compile, front_rows=front_rows)
             log(f"[rank {rank}] qsa prefill group-bias kernel self-test passed (groups {widths})")
+        if ecfg.kv_shards == 2 and sparse:  # new kernel (qsa_masked_attn_s2): self-test at the widest bucket
+            qsa_sh.masked_self_test(self.dev, max(ecfg.context_buckets), T=self.window or max(ecfg.prefill_buckets),
+                                    shard=self.kv_shard, compile_fn=rt.compile,
+                                    log=lambda m: log(f"[rank {rank}] {m}"))
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
             qsa_ops.radix_self_test(self.dev, max(ecfg.context_buckets) // qsa_ops.RATIO, compile_fn=rt.compile)
@@ -250,17 +262,33 @@ class Engine:
             return ("mtp.next_ids", self.mtp_hidden)
         return ("next_ids", self.hidden) if "mtp" in self.weights else ("next_ids",)
 
-    def regions(self, key, granularity=None):
+    def regions(self, key, granularity=None, extra=()):
         """The compiled region list of forward `key` at `granularity` (default: the phase's, EngineConfig
-        .granularity_for)."""
+        .granularity_for). extra: stage outputs added to the final outputs (`_held_internal`: held names that are
+        internal to a region at this granularity, such as the last layer's streams under block regions): a variant
+        list, cached apart; its regions with an unchanged signature reuse the base list's compiled templates."""
         g = granularity or self.ecfg.granularity_for(key[0])
-        ck = (g, key)
+        extra = tuple(extra)
+        ck = (g, key) + ((extra,) if extra else ())
         if ck not in self._region_cache:
-            tmpl = self._templates.setdefault(ck, {})
-            regs = prog.group_regions(self.stage_list(key), g, self.final_outputs(key))
+            tmpl = self._templates.setdefault((g, key), {})
+            fo = self.final_outputs(key) + extra
+            regs = prog.group_regions(self.stage_list(key), g, fo)
             self._region_cache[ck] = [prog.compile_region(r, templates=tmpl) for r in regs]
-            self._release[ck] = prog.release_schedule(regs, self.final_outputs(key))
+            self._release[ck] = prog.release_schedule(regs, fo)
         return self._region_cache[ck]
+
+    def region_outputs(self, key, granularity=None) -> set:
+        """Names that are region outputs (or final outputs) of forward `key`'s base region list."""
+        return {n for r in self.regions(key, granularity) for n in r.outputs} | set(self.final_outputs(key))
+
+    def _held_internal(self, key, g, hold) -> tuple:
+        """The names of `hold` that a stage writes but no region of the base list outputs (internal to a region)."""
+        if not hold:
+            return ()
+        outs = self.region_outputs(key, g)
+        made = {w for s in self.stage_list(key) for w in s.writes}
+        return tuple(n for n in dict.fromkeys(hold) if n in made and n not in outs)
 
     def set_granularity(self, granularity: str, decode: str | None = None):
         """Every forward at `granularity`, or decode-like forwards at `decode` when given."""
@@ -271,7 +299,9 @@ class Engine:
         """One forward of `key` on `inputs`: the env of weights, pools, inputs, the final outputs and the outputs
         still live at the end. Intermediate outputs are dropped once their last reader has run
         (prog.run_region_list); keep: hold every region output (per-layer traces, debug dumps, calibration); hold:
-        names of region outputs kept to the end of the step (the dry run's checksum of the last layer's streams)."""
+        names kept to the end of the step (the dry run's checksum of the last layer's streams, the bench's logits
+        rows): a held name internal to a region at this granularity runs the step on a variant region list that
+        outputs it (`regions(extra=...)`; one more compiled region, the one that makes it)."""
         if isinstance(key, str):  # slice API: "prefill" / "decode"
             key = (key, 1)
         if key[0] in ("prefill", "mtp_prefill") and "moe_live" not in inputs:
@@ -288,8 +318,9 @@ class Engine:
         tl = self.timing
         t_all = time.perf_counter()
         g = self.ecfg.granularity_for(key[0])  # decode at block granularity: 13 regions, no mid-step wait
-        regs = self.regions(key, g)
-        release = None if keep or _DEBUG_DUMP else self._release[(g, key)]
+        extra = self._held_internal(key, g, hold)  # e.g. the last layer's streams under block regions
+        regs = self.regions(key, g, extra)
+        release = None if keep or _DEBUG_DUMP else self._release[(g, key) + ((extra,) if extra else ())]
         prefill = key[0] in ("prefill", "mtp_prefill")
         every = self.prefill_sync_every if prefill else self.sync_every
         lag = self.prefill_wait_lag if prefill else 0
@@ -482,6 +513,19 @@ class Engine:
         self.log(f"[rank {self.rank}] host tier self-test passed: {self.host.layout()} {out}")
         return out
 
+    # ------------------------------------------------------------------ P/D hand-off (pd_export.py, Phase 3)
+    def export_request(self, r, c0: int = 0, sampling=None) -> dict:
+        """This core's record of request r's delta [c0, r.seq_len) (the pd_export.py layout; the meta only outside
+        r's group). Call it after the step that completed the segment; synchronous. No cost on any step: its copy
+        regions are compiled and launched on the first export only."""
+        return pd_export.export_request(self, r, c0, sampling, compile_fn=rt.compile)
+
+    def import_request(self, record: dict, group: int | None = None, r=None, rid=None, prefix=None) -> Request:
+        """Import a record of the same layout (pd_export.import_request): every rank calls it for the request, the
+        importing group's cores with their own core's record. Returns the request, ready to decode."""
+        return pd_export.import_request(self, record, group=group, r=r, rid=rid, prefix=prefix,
+                                        compile_fn=rt.compile, wait_fn=rt.wait)
+
     def kv_layout(self) -> dict:
         S = self.kv_shards
         nb = self.ecfg.num_blocks
@@ -552,6 +596,113 @@ class Engine:
             if self.ecfg.sample_k:
                 inp["samp"] = self._h2d(torch.tensor([list(samp or (0.0, 0.0, 0.0, 0.0))], dtype=torch.float32))
         return inp
+
+    def _window_inputs(self, wins, T: int, C: int) -> dict:
+        """Varlen window step inputs of this rank's group: wins = W = T / prefill_window entries, each None (a pad
+        window: positions 0.., n_valid 0, scratch slot 0, NULL block table, nothing written) or (req, tokens, start,
+        ngram ctx before the window). Per-window inputs: slot / n_valid / seq_end / last_row [W] (last_row: the
+        window's last real row in the step's T rows), block_table [W, C / (32 kv_shards)]."""
+        Tw = self.window
+        W = T // Tw
+        assert len(wins) == W, (len(wins), W)
+        cfg = self.cfg
+        k = cfg.ngram_size - 1
+        pos, toks, ctxs, se, lr, nv, sl, bts = [], [], [], [], [], [], [], []
+        for w, it in enumerate(wins):
+            if it is None:
+                r, chunk, start, ctx, slot = None, [], 0, [cfg.eos_token_id] * k, 0
+            else:
+                r, chunk, start, ctx = it
+                slot = r.slot
+            n = len(chunk)
+            assert n <= Tw, (n, Tw)
+            pos.append(torch.arange(start, start + Tw, dtype=I64))
+            toks.append(list(chunk) + [self.ecfg.pad_token] * (Tw - n))
+            ctxs.append(list(ctx)[-k:])
+            se.append(start + n)
+            lr.append(w * Tw + max(n - 1, 0))
+            nv.append(n)
+            sl.append(slot)
+            bts.append(self._block_table_t(r, C))
+        inp = {
+            "positions": self._h2d(torch.cat(pos)),
+            "seq_end": self._h2d(torch.tensor(se, dtype=I64)),
+            "block_table": self._h2d(torch.stack(bts)),
+            "last_row": self._h2d(torch.tensor(lr, dtype=I64)),
+            "ids": self._h2d(torch.tensor([t for row in toks for t in row], dtype=I32)),
+            "n_valid": self._h2d(torch.tensor(nv, dtype=I64)),
+            "slot": self._h2d(torch.tensor(sl, dtype=I64)),
+        }
+        inp.update(self._ple_inputs(toks, ctxs))
+        if self.ecfg.sample_k:  # greedy rows (the window step's head reads W rows)
+            inp["samp"] = self._h2d(torch.zeros(W, 4, dtype=torch.float32))
+        return inp
+
+    def window_live(self, windows) -> torch.Tensor:
+        """Step input `moe_live` of a window step (`prog.moe_live_windows`): pad windows' rows get no routed work."""
+        return prog.moe_live_windows([[it is not None for it in wins] for wins in windows], self.window)
+
+    def prefill_windows(self, windows, C: int | None = None, keep: bool = False, hold=(), advance: bool = True,
+                        read: bool = True):
+        """One varlen window step (EngineConfig.prefill_varlen "window"). windows: per DP group a list of W = T /
+        prefill_window entries, each None (pad) or (req, tokens): one chunk of <= prefill_window tokens of a request
+        of that group; a request's chunks sit in consecutive windows in order (its state chains through its slot and
+        its KV). Every rank passes the same windows. Returns (per group, per window the next id after the window's
+        last row, None for a pad window; the step env). Requests advance by their chunks; the id after a request's
+        last chunk of the step is its r.next_tok. advance False: the same step can run again (the bench's repeats:
+        it rewrites the same blocks; the slot state is not restored). read False (queued steps, needs advance
+        False): no readback, returns (None, env); the caller reads env["next_ids"] later, and the step's input
+        copies stay held until a reading step starts."""
+        assert self.window and len(windows) == self.n_groups
+        assert read or not advance
+        if read:
+            self._hold = []
+        T = max(self.ecfg.prefill_buckets)
+        W = T // self.window
+        k = self.cfg.ngram_size - 1
+        plan, ends = [], []
+        for g, wins in enumerate(windows):
+            assert len(wins) == W, (g, len(wins), W)
+            done, gp = {}, []
+            for it in wins:
+                if it is None:
+                    gp.append(None)
+                    continue
+                r, chunk = it
+                assert r.group == g, (r.rid, r.group, g)
+                prev = done.get(r.rid, [])
+                start = r.seq_len + len(prev)
+                ctx = (list(r.ngram_ctx) + list(prev))[-k:]
+                a = self.state.allocs[g]
+                a.ensure_blocks(r, start + len(chunk))
+                a.assert_writable(r, start, start + len(chunk))
+                done[r.rid] = prev + list(chunk)
+                gp.append((r, list(chunk), start, ctx))
+                ends.append(start + len(chunk))
+            plan.append(gp)
+        C = C or self._ctx_bucket(max(ends) if ends else 1)
+        live = self._h2d(self.window_live(windows))
+        env = self.run_regions(("prefill", 1), self._window_inputs(plan[self.own], T, C) | {"moe_live": live},
+                               keep=keep, hold=hold)
+        if not read:
+            return None, env
+        ids = self._group_ids(self._finish(env, "next_ids", T=T, C=C, B=sum(it is not None for w in windows
+                                                                             for it in w), rows=T))
+        out = []
+        for g, gp in enumerate(plan):
+            og = [ids[g][w] if it is not None else None for w, it in enumerate(gp)]
+            if not advance:
+                out.append(og)
+                continue
+            last = {}
+            for w, it in enumerate(gp):
+                if it is not None:
+                    self.state.allocs[g].advance(it[0], it[1])
+                    last[it[0].rid] = (it[0], og[w])
+            for r, t in last.values():
+                r.next_tok = t
+            out.append(og)
+        return out, env
 
     def _decode_inputs(self, rows, B: int, L: int, C: int, samp=None) -> dict:
         """rows: list of (req, tokens[L]) for this rank's group; padded to B requests. samp: per row (temperature,
@@ -631,7 +782,7 @@ class Engine:
 
     # ------------------------------------------------------------------ steps
     def prefill_step(self, items, follow=None, T: int | None = None, C: int | None = None, trace: bool = False,
-                     sampling=None):
+                     sampling=None, hold=()):
         """items: per DP group None | (req, chunk tokens). follow: per group the token after the chunk when the
         prompt continues (non-final chunk), else None (the target's output is used). sampling: per group None |
         (temperature, top_k, top_p, u) of the chunk's last row (None = greedy). Returns (next ids per group,
@@ -652,7 +803,9 @@ class Engine:
         live = self._h2d(prog.moe_live_rows(self.lay, [it is not None for it in items], T))
         samp = sampling[self.own] if sampling is not None and own is not None else None
         env = self.run_regions(("prefill", 1), self._prefill_inputs(own, T, C, samp=samp) | {"moe_live": live},
-                               keep=trace)
+                               keep=trace, hold=hold)
+        if hold:  # the named outputs stay readable after the step (benches: logits at chosen rows)
+            self.last_env = env
         nxt = [v[0] if it is not None else None
                for v, it in zip(self._group_ids(self._finish(env, "next_ids", T=T, C=C, B=1, rows=T)), items)]
         drafts = None
@@ -795,7 +948,10 @@ class Engine:
             scope = precompile_scope() if compile_only else contextlib.nullcontext()
             try:
                 with scope:
-                    if phase == "prefill":
+                    if phase == "prefill" and self.window:  # varlen window step: every window a pad window
+                        env = self.run_regions(("prefill", 1), self._window_inputs([None] * (n // self.window), n, C))
+                        wait(env["next_ids"])
+                    elif phase == "prefill":
                         env = self.run_regions(("prefill", 1), self._prefill_inputs(None, n, C))
                         wait(env["next_ids"])
                         if self.ecfg.mtp:

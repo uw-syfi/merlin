@@ -19,6 +19,11 @@ checkpoint on the host, fp32 GDN conv state, the fused GDN decode and HC kernels
 `AGENTX_2CHIP_IMPLS`), concurrency 16, /config with the AgentX contract's keys (CONTRACT-agentx.md). Decode runs at
 block granularity (13 regions per step, no mid-step wait), prefill at layer granularity (62 regions, each waited on
 4 regions after its launch: `prefill_wait_lag` 4).
+PD_PREFILL_4C (`PDPrefillProfile`, plan 48): the prefill engine of the 16-chip disaggregated layout, 4 chips = 16 ranks:
+attention TP4 x DP4 (one DP group per chip), MoE EP16 over the 16 ranks (all-gather dispatch, reduce-scatter combine),
+sharded QSA `kv_shards` 2, 4 x 512-row varlen windows per chip (`prefill_varlen` "window": T_chip 2048, 8192 rows per
+step), block regions, the FP8 checkpoint with the 2-chip prefill kernels (`PD_PREFILL_IMPLS`). Prefill only (no
+decode, no /config serving): neuron/bench/bench_pd_prefill.py drives it.
 Cores: the replicas run on NEURON_RT_VISIBLE_CORES (a range `a-b`: rank r of replica k on core a + world k + r;
 cores 0.. when unset), `service_cores`.
 """
@@ -311,6 +316,25 @@ class AgentXFP8Profile(AgentXProfile):
                     load_mtp=False, impls=dict(AGENTX_2CHIP_IMPLS))
 
 
+@dataclass(frozen=True)
+class PDPrefillProfile(AgentXFP8Profile):
+    """The 4-chip prefill engine of the disaggregated layout (plan 48; module docstring). HBM per rank (25.4 GB
+    allocatable): weights ~11.5 GB (FP8 experts 7.55 at EP16, HC 1.39 replicated, GDN 1.04, embed + lm_head 0.64, QSA
+    0.42, router 0.13, shared expert, PLE dense), the KV pool 8,193 local blocks x 430,080 B = 3.52 GB (524,288
+    tokens per chip; baked into the NEFFs, so a scratch misestimate shows as a number, not as a partial-OOM hang),
+    16 state slots (~0.5 GB at TP4), runtime and scratch ~2.5-3.4 GB; the serving pool is sized later from the
+    measured peak. Region granularity "block" (13 regions per step, the operator's default for the 16-rank entry
+    cost); prefill waits lagged by 4 regions."""
+    chips: int = 4
+    decode_granularity: str | None = None
+
+    def engine_kwargs(self) -> dict:
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS
+
+        return dict(super().engine_kwargs(), impls=dict(PD_PREFILL_IMPLS), prefill_varlen="window",
+                    prefill_window=512)
+
+
 PROFILES = {
     "A": Profile("A", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(128, 256, 512), draft_tokens=1),
     "B": Profile("B", attn_dp=4, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(128, 256, 512, 1024),
@@ -328,6 +352,13 @@ PROFILES = {
         moe_ep=8, granularity="layer", dp_mode="replicate", tp_collective="reduce_scatter_all_gather", world=8,
         replicas=1, chips=2, bench_concurrency=16, big_prefill={1024: (16384, 65536, 131072)},
         host_kv_bytes=8 << 30, prefill_wait_lag=4),
+    # The 4-chip prefill engine of the disaggregated P/D layout (plan 48), 16 ranks: sizing in PDPrefillProfile.
+    "PD_PREFILL_4C": PDPrefillProfile(
+        "PD_PREFILL_4C", attn_dp=4, attn_tp=4, max_batch_tokens=8192, prefill_buckets=(2048,), draft_tokens=0,
+        decode_buckets=(4,), context_buckets=(16384, 65536, 131072, 262144), num_blocks=8193, num_slots=16,
+        kv_shards=2, snapshot_bank=0, sample_k=0, max_num_seqs=16, moe_ep=16, granularity="block", dp_mode="split",
+        tp_collective="reduce_scatter_all_gather", moe_dispatch="all_gather", world=16, replicas=1, chips=4,
+        bench_concurrency=0, host_kv_bytes=0, prefill_wait_lag=4),
 }
 
 

@@ -210,7 +210,9 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
         g = gdn_ops.shard_gdn_weights(lw["gdn"], t, tp)
         d["gdn"] = gdn_ops.prepare_gdn_weights(g, device, impls=("torch", "nki", ecfg.impls.get("gdn_decode", "torch")))
     d["moe"] = moe_ops.to_device(shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
-                                                  shared_full=ecfg.moe_dispatch == "all_to_all"), device)
+                                                  shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
+                                                      moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]],
+                                                      "own_rows", False)), device)
     if host_ple and "ple" in lw:  # the n-gram rows arrive per step as the input ple_emb (engine/ple_host.py)
         d["ple"] = _dev(lw["ple"], device)
     elif "ple" in lw:

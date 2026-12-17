@@ -666,7 +666,8 @@ def test_fused2_region_contract():
     import re
 
     src = (Path(G.__file__).parents[1] / "engine" / "program.py").read_text()  # (importing it needs torch_xla)
-    assert len(re.findall(r"gdn_(?:conv|ssm)\.", src)) == 8  # prefill and decode stage: call + reads list, each
+    # prefill, varlen-window prefill and decode stage: call + reads list, each
+    assert len(re.findall(r"gdn_(?:conv|ssm)\.", src)) == 12
     fns = [n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == "gdn"]
 
     def calls(node, name):

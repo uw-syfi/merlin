@@ -191,6 +191,13 @@ def moe_live_rows(lay: Layout, busy: list[bool], T: int) -> torch.Tensor:
     return torch.tensor([1.0 if b else 0.0 for b in busy], dtype=torch.float32).repeat_interleave(rep)
 
 
+def moe_live_windows(busy: list[list[bool]], Tw: int) -> torch.Tensor:
+    """Step input `moe_live` of a varlen window step (EngineConfig.prefill_varlen "window"): busy[g][w] per DP group
+    and window, 1.0 for the Tw world-gathered rows of a window holding a chunk, 0.0 for a pad window. Every rank's
+    sequence-parallel slice is one window (T = tp x Tw), so the world gather is (group, window)-major."""
+    return torch.tensor([1.0 if b else 0.0 for g in busy for b in g], dtype=torch.float32).repeat_interleave(Tw)
+
+
 # Per-group row counts N whose duplicated world gather ("dup": N % tp != 0) runs a deduplicated world block: measured
 # at profile X decode B = 4 (128 gathered rows -> 16 unique rows, where routed_auto picks `active` over `einsum_all`).
 DEDUP_ROWS = (4,)
@@ -291,6 +298,24 @@ class _Builder:
         self.spr = ["positions", "tp_rank"] if self.rsag else []
         self.sharded = getattr(ecfg, "kv_shards", 1) > 1  # QSA cache stored once per TP group (qsa_sharded)
         self.sample_k = getattr(ecfg, "sample_k", 0)      # exact on-device sampling in the target head
+        # varlen window prefill (EngineConfig.prefill_varlen "window"): rows per window, 0 = one chunk per group
+        self.win = ecfg.prefill_window if (phase == "prefill" and getattr(ecfg, "prefill_varlen", "off") == "window") \
+            else 0
+        # prefill MoE (all-gather dispatch): moe_shared with `own_rows` (plan 52) runs the whole shared expert on the
+        # rank's own rows after the reduce-scatter, the routed output reaching the reduce-scatter in BF16 (no fp32
+        # round trip); at "op" granularity with the FP8 gathered routed path the block is cut into its pieces
+        # (router / mapping / experts / combine / shared / epilogue: one region each, the attribution profile)
+        self.moe_own = getattr(moe_ops.IMPLS["shared_expert"][self.imp["moe_shared"]], "own_rows", False)
+        self.moe_split = (self.pre and ecfg.granularity_for(phase) == "op"
+                          and (self.imp["moe_routed"] in ("fp8", "fp8_gathered")
+                               or getattr(moe_ops.IMPLS["routed_experts"].get(self.imp["moe_routed"]), "wstat_variant",
+                                          None) is not None))
+        # likewise the sharded window prefill front (one prefill bucket): per window projection + cache write / K_S
+        # scores / fused selection (qsa_sharded.prefill_front_*), then the concatenation. Same ops in the same order,
+        # so the stage list built at "op" also serves the coarser granularities (Engine.set_granularity) unchanged.
+        self.front_split = (self.win and self.sharded and ecfg.granularity_for(phase) == "op"
+                            and len(ecfg.prefill_buckets) == 1
+                            and qsa_sh.front_split_ok(self.imp["qsa_select"], self.imp["qsa_scores"]))
 
     # ---- sequence-parallel helpers (identity / all-reduce when SP is off for this shape)
     def sp(self, env) -> bool:
@@ -307,13 +332,22 @@ class _Builder:
             return x
         return x.reshape(self.lay.tp, x.shape[0] // self.lay.tp, *x.shape[1:]).index_select(0, env["tp_rank"])[0]
 
+    def windows(self, env):
+        """Varlen window prefill: [(w, row slice of window w)] over the step's T rows (static on shapes); per-window
+        step inputs: slot / n_valid / seq_end / last_row [W], block_table [W, C / (32 kv_shards)]."""
+        T, Tw = env["positions"].shape[0], self.win
+        assert T % Tw == 0, (T, Tw)
+        return [(w, slice(w * Tw, (w + 1) * Tw)) for w in range(T // Tw)]
+
     def add(self, name, kind, fn, reads, writes, layer, part, seg=0):
         self.st.append(Stage(name, kind, fn, tuple(reads), tuple(writes), layer, part, seg))
 
     # ---- MoE-style world collectives (replicate: all-reduce; split: gather / scatter)
     def world_block(self, name, x_name, out_name, compute, kind, reads, layer, part, seg=0, x_slice=False,
-                    dedup=False):
-        """compute(env, rows) -> partial [M, H]; result (summed over the world) -> env[out_name] [N, H].
+                    dedup=False, stages=None):
+        """compute(env, rows) -> partial [M, H]; result (summed over the world) -> env[out_name] [N, H]. stages
+        (split DP / sequence parallel only, no dedup): [(suffix, kind, fn(env), reads, writes)] in place of compute,
+        reading env[f"{name}.rows"] and ending with env[f"{name}.part"] (one region each at "op" granularity).
         x_slice: x is already this rank's token slice (sequence parallel) -> plain world all-gather / reduce-scatter
         and the result stays a slice. dedup: when the gather duplicated the rows (N in DEDUP_ROWS, see
         `dedup_rows`), compute runs on each group's unique rows and its partial is expanded back."""
@@ -337,16 +371,12 @@ class _Builder:
 
         self.add(f"{name}.ag", "all_gather", gather, [x_name, "tp_rank"] + self.spr, [f"{name}.rows"], layer, part,
                  seg)
-        def run(env):
-            rows = env[f"{name}.rows"]
-            n = env[x_name].shape[0] if dedup else 0  # x_name is a declared read only with dedup
-            if dedup and not (x_slice and self.sp(env)) and dedup_rows(lay, n):
-                env[f"{name}.part"] = expand_rows(compute(env, unique_rows(rows, n, lay)), n, lay)
-            else:
-                env[f"{name}.part"] = compute(env, rows)
-
-        self.add(f"{name}", kind, run, [f"{name}.rows"] + reads + ([x_name] + self.spr if dedup else []),
-                 [f"{name}.part"], layer, part, seg)
+        if stages is not None:
+            assert not dedup, name
+            for suffix, k, fn, rd, wr in stages:
+                self.add(f"{name}.{suffix}", k, fn, rd, wr, layer, part, seg)
+        else:
+            self._world_compute(name, x_name, compute, kind, reads, layer, part, seg, x_slice, dedup)
 
         def scatter(env):
             if x_slice and self.sp(env):
@@ -358,6 +388,160 @@ class _Builder:
 
         self.add(f"{name}.rs", "reduce_scatter", scatter, [f"{name}.part", x_name] + self.spr, [out_name], layer,
                  part, seg)
+
+    def _world_compute(self, name, x_name, compute, kind, reads, layer, part, seg, x_slice, dedup):
+        lay = self.lay
+
+        def run(env):
+            rows = env[f"{name}.rows"]
+            n = env[x_name].shape[0] if dedup else 0  # x_name is a declared read only with dedup
+            if dedup and not (x_slice and self.sp(env)) and dedup_rows(lay, n):
+                env[f"{name}.part"] = expand_rows(compute(env, unique_rows(rows, n, lay)), n, lay)
+            else:
+                env[f"{name}.part"] = compute(env, rows)
+
+        self.add(f"{name}", kind, run, [f"{name}.rows"] + reads + ([x_name] + self.spr if dedup else []),
+                 [f"{name}.part"], layer, part, seg)
+
+    def front_stages(self, L, i):
+        """The sharded window prefill front as stages (front_split), in the front's order: per window w
+        `qsa_sh.prefill_front_proj` (q, gate, q_idx; owner-only cache write), `prefill_front_scores` (K_S over the
+        context it just wrote), `prefill_front_select` (K_A / K_B / K_C and their collectives), then one stage that
+        concatenates the windows' outputs into the front's q, gate, groups, valid. Window w's stages read and write
+        names suffixed .w{w}: their templates are per window (the window index is in the stage functions)."""
+        Tw, W = self.win, max(self.ecfg.prefill_buckets) // self.win
+        cache, bt = f"qsa_cache.{L}", "block_table"
+        for w in range(W):
+            rs = slice(w * Tw, (w + 1) * Tw)
+            qn, gn, xn, sn, grn, vn = (f"{L}.{k}.w{w}" for k in ("q", "gate", "qidx", "qsc", "groups", "valid"))
+
+            def proj(env, w=w, rs=rs, qn=qn, gn=gn, xn=xn):
+                assert env["positions"].shape[0] == W * Tw, (env["positions"].shape, W, Tw)
+                env[qn], env[gn], env[xn] = qsa_sh.prefill_front_proj(
+                    env[f"{L}.ax"][rs], env[f"w.{L}.qsa"], env[cache], env["rope_tab"], env["positions"][rs],
+                    env["seq_end"][w:w + 1], env[bt][w], env["kv_shard"])
+
+            def scores(env, w=w, xn=xn, sn=sn):
+                env[sn] = qsa_sh.prefill_front_scores(env[xn], env[cache], env[bt][w])
+
+            def select(env, w=w, rs=rs, sn=sn, grn=grn, vn=vn):
+                env[grn], env[vn] = qsa_sh.prefill_front_select(env[sn], env["positions"][rs], env[bt][w],
+                                                                env["kv_shard"], env["tp_rank"], ag=_ag_kv, ag_tp=_ag_tp)
+
+            self.add(f"{L}.qsa_proj.w{w}", "qsa_proj", proj, [f"{L}.ax", f"w.{L}.qsa", cache, "rope_tab", "positions",
+                                                               "seq_end", bt, "kv_shard"], [qn, gn, xn], i, "attn", 0)
+            self.add(f"{L}.qsa_scores.w{w}", "qsa_scores", scores, [xn, cache, bt], [sn], i, "attn", 0)
+            self.add(f"{L}.qsa_select.w{w}", "qsa_select", select, [sn, "positions", bt, "kv_shard", "tp_rank"],
+                     [grn, vn], i, "attn", 0)
+        parts = {k: [f"{L}.{k}.w{w}" for w in range(W)] for k in ("q", "gate", "groups", "valid")}
+
+        def cat(env):
+            for k, names in parts.items():
+                env[f"{L}.{k}"] = torch.cat([env[n] for n in names], 0 if k in ("q", "gate") else 1)
+
+        self.add(f"{L}.qsa_cat", "qsa_cat", cat, [n for v in parts.values() for n in v],
+                 [f"{L}.{k}" for k in parts], i, "attn", 0)
+
+    def moe_prefill(self, L, i, seg):
+        """The prefill MoE over the world-gathered rows (all-gather dispatch): `moe_ops.moe_block` (router, routed,
+        the shared expert's I_s / world slice on every row, fp32 sum, BF16) between the all-gather and the
+        reduce-scatter; with an `own_rows` shared impl the routed BF16 output goes to the reduce-scatter as is and
+        the whole shared expert runs on the rank's own rows after it ((r + s) in fp32, rounded once, as moe_a2a's
+        combine); at "op" granularity (moe_split) the block's pieces are stages of their own."""
+        imp, n = self.imp, f"{L}.moe"
+        own, w_name = self.moe_own, f"w.{L}.moe"
+        if own:
+            assert self.rsag and self.lay.split, "moe_shared own_rows: split DP with sequence parallelism only"
+        sh_fn = moe_ops.IMPLS["shared_expert"][imp["moe_shared"]]
+        out_name = f"{L}.my_r" if own else f"{L}.my"
+        stages = None
+        if self.moe_split:
+            maps = [f"{n}.{k}" for k in ("tok", "tokf", "affl", "b2e", "brow", "n_iter")]
+            # the weights-stationary impl ("fp8_ws_dq", ops/moe_wstat.py): its mapping (P-row items, the raw block
+            # scales), its kernel (partials + touched flags) and its flagged combine; else plan 15's gathered kernel
+            ws = getattr(moe_ops.IMPLS["routed_experts"][imp["moe_routed"]], "wstat_variant", None)
+            wst = moe_ops._WSTAT
+            kouts = [f"{n}.parts"] + ([f"{n}.flags"] if ws else [])
+
+            def router(env):
+                tw, tid, _ = moe_ops.IMPLS["moe_router"][imp["moe_router"]](env[f"{n}.rows"], env[w_name]["gate"])
+                env[f"{n}.tw"], env[f"{n}.tid"] = tw * env["moe_live"][:, None], tid
+
+            def mapping(env):
+                rows, w = env[f"{n}.rows"], env[w_name]
+                assert rows.shape[0] % 128 == 0 and rows.shape[0] > moe_ops.FP8_ACTIVE_MAX_T, rows.shape
+                if ws:
+                    assert rows.shape[0] % wst.ROWS[ws] == 0, (rows.shape, wst.ROWS[ws])
+                    ops = wst.wstat_inputs(rows, env[f"{n}.tw"], env[f"{n}.tid"], w, w["expert_start"], wst.ROWS[ws])
+                else:
+                    assert moe_ops._GATHERED_FP8 is not None, "moe split: the gathered FP8 kernel is not importable"
+                    ops = moe_ops.gathered_fp8_inputs(rows, env[f"{n}.tw"], env[f"{n}.tid"], w, w["expert_start"])
+                env[f"{n}.sg"], env[f"{n}.sd"] = ops[2], ops[4]
+                for k, t in zip(maps, ops[5:]):
+                    env[k] = t
+
+            def experts(env):
+                rows, w = env[f"{n}.rows"], env[w_name]
+                T, H = rows.shape
+                EL, _, _, I = w["w_gu"].shape
+                kern = wst.wstat_kernel(ws)[wst.NPROG] if ws else moe_ops._GATHERED_FP8[moe_ops._FP8_NPROG]
+                out = kern(rows.contiguous(), w["w_gu"].reshape(EL, H * 2 * I), env[f"{n}.sg"],
+                           w["w_down"].reshape(EL, I * H), env[f"{n}.sd"], *[env[k] for k in maps])
+                for k, t in zip(kouts, out if ws else (out,)):
+                    env[k] = t
+
+            def combine(env, dst=f"{n}.part" if own else f"{n}.routed"):
+                rows = env[f"{n}.rows"]
+                T, H = rows.shape
+                if ws:
+                    env[dst] = wst.combine((env[f"{n}.parts"], env[f"{n}.flags"]), T, H).to(rows.dtype)
+                else:
+                    env[dst] = env[f"{n}.parts"].view(moe_ops._FP8_NPROG, T, H).sum(0).to(rows.dtype)
+
+            stages = [("router", "moe_router", router, [f"{n}.rows", w_name, "moe_live"], [f"{n}.tw", f"{n}.tid"]),
+                      ("map", "moe_map", mapping, [f"{n}.rows", f"{n}.tw", f"{n}.tid", w_name],
+                       [f"{n}.sg", f"{n}.sd"] + maps),
+                      ("experts", "moe_experts", experts, [f"{n}.rows", w_name, f"{n}.sg", f"{n}.sd"] + maps, kouts),
+                      ("combine", "moe_combine", combine, kouts + [f"{n}.rows"],
+                       [f"{n}.part" if own else f"{n}.routed"])]
+            if not own:
+                def shared(env):
+                    w = env[w_name]
+                    env[f"{n}.sh"] = sh_fn(env[f"{n}.rows"], w["sh_gate"], w["sh_up"], w["sh_down"], w["sh_gate_w"])
+
+                def epilogue(env):  # moe_block's: routed.float() + shared.float(), rounded once
+                    env[f"{n}.part"] = (env[f"{n}.routed"].float() + env[f"{n}.sh"].float()).to(env[f"{n}.rows"].dtype)
+
+                stages += [("shared", "moe_shared", shared, [f"{n}.rows", w_name], [f"{n}.sh"]),
+                           ("epi", "moe_epilogue", epilogue, [f"{n}.routed", f"{n}.sh", f"{n}.rows"], [f"{n}.part"])]
+            compute = None
+        elif own:
+            def compute(env, rows):  # moe_block's routed path only: BF16 straight to the reduce-scatter
+                w = env[w_name]
+                tw, tid, _ = moe_ops.IMPLS["moe_router"][imp["moe_router"]](rows, w["gate"])
+                tw = tw * env["moe_live"][:, None]
+                fn = moe_ops.IMPLS["routed_experts"][imp["moe_routed"]]
+                if getattr(fn, "fp8_native", False) and "w_gu_s" in w:
+                    return fn(rows, tw, tid, w, None, w["expert_start"]).to(rows.dtype)
+                w_gu, w_down = moe_ops.expert_weights(w, rows.dtype)
+                return fn(rows, tw, tid, w_gu, w_down, w["expert_start"]).to(rows.dtype)
+        else:
+            def compute(env, rows):  # round 10: rows of idle DP groups (step input moe_live = 0.0) get no routed work
+                return moe_ops.moe_block(rows, env[w_name], imp["moe_router"], imp["moe_routed"], imp["moe_shared"],
+                                         live=env["moe_live"])
+        self.world_block(n, f"{L}.mx", out_name, compute, "moe_block", [w_name, "moe_live"], i, "mlp", seg,
+                         x_slice=self.rsag, dedup=False, stages=stages)
+        if own:
+            def shared_own(env):
+                w = env[w_name]
+                env[f"{n}.sh"] = sh_fn(env[f"{L}.mx"], w["sh_gate"], w["sh_up"], w["sh_down"], w["sh_gate_w"])
+
+            def post(env):
+                env[f"{L}.my"] = (env[f"{L}.my_r"].float() + env[f"{n}.sh"].float()).to(env[f"{L}.mx"].dtype)
+
+            self.add(f"{n}.shared", "moe_shared", shared_own, [f"{L}.mx", w_name], [f"{n}.sh"], i, "mlp", seg)
+            self.add(f"{n}.post", "moe_epilogue", post, [f"{L}.my_r", f"{n}.sh", f"{L}.mx"], [f"{L}.my"], i, "mlp",
+                     seg)
 
     # ---- embedding (vocab parallel over the TP group)
     def embed(self, ids_name, out_name, layer="embed", part="embed", expand=True):
@@ -449,8 +633,35 @@ class _Builder:
                 pool[env["out_slots"].reshape(-1)] = states.reshape(-1, Ls, C).to(pool.dtype)
             env[f"{L}.s_ple"] = self.my_slice(env, ple_ops.ple_residual_torch(s3, gated, conv).view_as(streams))
 
+        def ple_post_windows(env, L=L, src=prev, emb_name=emb_name):
+            """Varlen windows: each window's dilated conv from its own slot (consecutive windows of one segment chain
+            through the slot), the state at its last real row written back."""
+            w = env[f"w.{L}.ple"]
+            pool = env[f"ple_conv.{L}"]
+            streams = self.tp_full(env, env[src])
+            C = streams.shape[-1]
+            emb_all = env[emb_name].to(streams.dtype)
+            outs = []
+            for wi, rs in self.windows(env):
+                sl = env["slot"][wi:wi + 1]
+                s3 = streams[rs].view(1, -1, C)
+                state = pool[sl]
+                emb = emb_all[rs].view(*s3.shape[:2], -1)
+                key, value = ple_ops.ple_project_torch(emb, w["key"], w["value"])
+                gated, conv_in = ple_ops.ple_gate_torch(key, value, s3, w["norm_key"], w["norm_query"],
+                                                        w["norm_conv"], eps, HC)
+                conv, _ = ple_ops.ple_short_conv_torch(conv_in, w["conv"], state, cfg.ple_conv_dilation)
+                Ls = state.shape[1]
+                full = torch.cat([state[0].to(conv_in.dtype), conv_in[0]], dim=0)
+                pool[sl] = gdn_ops._gather_rows(full, env["n_valid"][wi:wi + 1], Ls)[None].to(pool.dtype)
+                outs.append(ple_ops.ple_residual_torch(s3, gated, conv).view(-1, C))
+            env[f"{L}.s_ple"] = self.my_slice(env, torch.cat(outs, 0))
+
         reads = [prev, emb_name, f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
         reads += ["slot", "n_valid"] if self.pre else ["slots", "out_slots"]
+        if self.win:
+            self.add(f"{L}.ple_post", "ple_post", ple_post_windows, reads + ["positions"], [f"{L}.s_ple"], i, "ple")
+            return f"{L}.s_ple"
         self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [f"{L}.s_ple"], i, "ple")
         return f"{L}.s_ple"
 
@@ -503,7 +714,14 @@ class _Builder:
         qa = "prefill" if self.pre else "decode"
         if lw["kind"] == "gdn":
             dims = gdn_ops.gdn_dims(cfg, ecfg.tp)
-            if self.pre:
+            if self.win:  # one gdn_prefill per window, its slot / n_valid (state chains through the slot pools)
+                def gdn(env, L=L, dims=dims):
+                    x = env[f"{L}.ax"]
+                    env[f"{L}.ay_part"] = torch.cat([gdn_ops.gdn_prefill(
+                        x[rs], env[f"w.{L}.gdn"], env[f"gdn_conv.{L}"], env[f"gdn_ssm.{L}"], env["slot"][w:w + 1],
+                        env["n_valid"][w:w + 1], dims, impl=imp["gdn_prefill"]) for w, rs in self.windows(env)], 0)
+                reads = [f"{L}.ax", f"w.{L}.gdn", f"gdn_conv.{L}", f"gdn_ssm.{L}", "slot", "n_valid", "positions"]
+            elif self.pre:
                 def gdn(env, L=L, dims=dims):
                     env[f"{L}.ay_part"] = gdn_ops.gdn_prefill(
                         env[f"{L}.ax"], env[f"w.{L}.gdn"], env[f"gdn_conv.{L}"], env[f"gdn_ssm.{L}"], env["slot"],
@@ -522,7 +740,28 @@ class _Builder:
             fw = [f"{L}.q", f"{L}.gate", f"{L}.groups", f"{L}.valid"]
             bt = "block_table" if self.pre else "block_tables"
             sel, sc = imp["qsa_select"], imp["qsa_scores"]
-            if self.pre:
+            if self.win:  # one front / back per window on its positions, seq_end and block table
+                def front(env, L=L):
+                    x = env[f"{L}.ax"]
+                    outs = [qsa_sh.prefill_front(
+                        x[rs], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"][rs],
+                        env["seq_end"][w:w + 1], env["block_table"][w], env["kv_shard"], ag=_ag_kv, select_impl=sel,
+                        scores_impl=sc, tp_rank=env["tp_rank"], ag_tp=_ag_tp) for w, rs in self.windows(env)]
+                    for k, n in enumerate(fw):  # q, gate: [Tw, ...] rows; groups, valid: [1, Tw, ...]
+                        env[n] = torch.cat([o[k] for o in outs], 0 if k < 2 else 1)
+
+                def back(env, L=L):
+                    ys = []
+                    for w, rs in self.windows(env):
+                        ys.append(qsa_sh.prefill_back(
+                            env[f"{L}.q"][rs], env[f"{L}.gate"][rs], env[f"{L}.groups"][:, rs],
+                            env[f"{L}.valid"][:, rs], env[f"qsa_cache.{L}"], env["positions"][rs],
+                            env["block_table"][w], env["kv_shard"], env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv,
+                            attn_impl=imp["qsa_prefill_attn"]))
+                    env[f"{L}.ay_part"] = torch.cat(ys, 0)
+                fr = [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", "seq_end", bt, "kv_shard",
+                      "tp_rank"]
+            elif self.pre:
                 def front(env, L=L):
                     out = qsa_sh.prefill_front(
                         env[f"{L}.ax"], env[f"w.{L}.qsa"], env[f"qsa_cache.{L}"], env["rope_tab"], env["positions"],
@@ -554,7 +793,10 @@ class _Builder:
                         env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv, rs=_rs_kv, attn_impl=imp["qsa_decode_attn"])
                 fr = [f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard", "qsa_gid"]
             br = fw + [f"qsa_cache.{L}", "positions", bt, "kv_shard", f"w.{L}.qsa"]
-            self.add(f"{L}.qsa_front", f"qsa_{qa}_front", front, fr, fw, i, "attn", 0)
+            if self.front_split:
+                self.front_stages(L, i)
+            else:
+                self.add(f"{L}.qsa_front", f"qsa_{qa}_front", front, fr, fw, i, "attn", 0)
             seg = 1
             self.add(f"{L}.qsa_back", f"qsa_{qa}_back", back, br, [f"{L}.ay_part"], i, "attn", seg)
         else:
@@ -626,20 +868,18 @@ class _Builder:
 
         if self.lay.split and getattr(ecfg, "moe_dispatch", "all_gather") == "all_to_all":
             self.moe_a2a(L, i, seg)
+        elif self.pre:
+            self.moe_prefill(L, i, seg)
         else:
-            if self.pre:  # round 10: rows of idle DP groups (step input moe_live = 0.0) get no routed-expert work
-                def moe(env, rows, L=L):
-                    return moe_ops.moe_block(rows, env[f"w.{L}.moe"], imp["moe_router"], imp["moe_routed"],
-                                             imp["moe_shared"], live=env["moe_live"])
-                reads = [f"w.{L}.moe", "moe_live"]
-            else:
-                def moe(env, rows, L=L):
-                    return moe_ops.moe_block(rows, env[f"w.{L}.moe"], imp["moe_router"], imp["moe_routed"],
-                                             imp["moe_shared"])
-                reads = [f"w.{L}.moe"]
+            if self.moe_own:
+                raise NotImplementedError("moe_shared own_rows: prefill-only engines (decode keeps the slice)")
 
-            self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", reads, i, "mlp", seg,
-                             x_slice=self.rsag, dedup=not self.pre)
+            def moe(env, rows, L=L):
+                return moe_ops.moe_block(rows, env[f"w.{L}.moe"], imp["moe_router"], imp["moe_routed"],
+                                         imp["moe_shared"])
+
+            self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", [f"w.{L}.moe"], i, "mlp", seg,
+                             x_slice=self.rsag, dedup=True)
         if self.fuse:  # deferred: fused into the next layer's attn mix, else flushed as a torch stage
             self.pending = (f"{L}.s_attn", f"{L}.my", f"{L}.minj", f"{L}.out", i, "mlp", seg)
             return f"{L}.out"
@@ -656,7 +896,7 @@ class _Builder:
         router = moe_ops.IMPLS["moe_router"][imp["moe_router"]]
         routed = moe_ops.IMPLS["routed_experts"][imp["moe_routed"]]
         shared = moe_ops.IMPLS["shared_expert"][imp["moe_shared"]]
-        cf = getattr(ecfg, "moe_a2a_cf", 2.0)
+        cf = getattr(ecfg, "moe_a2a_cf", 0.0)  # no-drop unless a capacity factor is configured
         x_name, w_name = f"{L}.mx", f"w.{L}.moe"
 
         def a2a_ok(env, N):

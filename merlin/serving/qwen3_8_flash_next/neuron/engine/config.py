@@ -43,6 +43,12 @@ DEFAULT_IMPLS = {
 AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused2", hc_mix="nki_fused",
                           qsa_decode_select="radix", qsa_decode_scores="nki", qsa_decode_attn="nki")
 
+# The 4-chip disaggregated prefill engine (PD_PREFILL_4C: attention TP4 x DP4, MoE EP16 over the 16 cores, kv_shards 2,
+# 4 x 512-row varlen windows per chip): the 2-chip prefill kernel set (FP8 routed experts read as FP8, fused HC); its
+# decode impls stay the defaults (the engine never decodes). Kernel swaps enter as one impl value per op here.
+PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", hc_mix="nki_fused")
+PREFILL_VARLEN = ("off", "window")
+
 GRANULARITIES = ("op", "mixer", "layer", "block")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
 # [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 regions per step; the 11 middle
@@ -73,6 +79,13 @@ class EngineConfig:
     #                                    DP, and in the prefill of one TP group (world == tp; program.seq_parallel)
     moe_dispatch: str = "all_gather"  # split DP: "all_gather" (gather tokens, reduce-scatter partials) | "all_to_all"
     moe_a2a_cf: float = 0.0         # all_to_all capacity: 0 = S rows per destination (exact); cf > 0: min(S, ceil(cf*S*k/world)) (drops tokens: cf=2 dropped real-routing tokens at S=16)
+    # Varlen prefill ("window", PD_PREFILL_4C): a prefill step's T rows per DP group are T / prefill_window windows of
+    # prefill_window rows, each holding one chunk of one segment (request) or padding (n_valid 0); a segment may fill
+    # several consecutive windows. Stateful ops (GDN, QSA front / back, PLE conv) run once per window on its own
+    # positions / slot / block table; stateless ops run on the packed rows; the head reads each window's last row.
+    # "off": one chunk per group (every other profile).
+    prefill_varlen: str = "off"
+    prefill_window: int = 512
     exec_barrier: bool = False      # NRT per-execution barrier (NEURON_RT_DISABLE_EXECUTION_BARRIER=1 when False)
     granularity: str = "layer"      # "op" | "mixer" | "layer" | "block" (see program.py)
     # Granularity of the decode-like forwards ("decode", "mtp_decode"); None = `granularity` (every forward alike).
@@ -122,6 +135,9 @@ class EngineConfig:
         assert self.ple_table in ("device", "host"), self.ple_table
         assert self.gdn_conv_dtype in ("bf16", "fp32"), self.gdn_conv_dtype  # nki_fused2 reads either pool dtype
         assert 0 <= self.prefill_wait_lag <= MAX_PREFILL_WAIT_LAG, self.prefill_wait_lag
+        assert self.prefill_varlen in PREFILL_VARLEN, self.prefill_varlen
+        if self.prefill_varlen == "window":
+            self._check_window()
         self.layers = tuple(self.layers)
         self.prefill_buckets = tuple(sorted(self.prefill_buckets))
         self.decode_buckets = tuple(sorted(self.decode_buckets))
@@ -138,15 +154,31 @@ class EngineConfig:
         # the verify step reuses one uniform per request for its k + 1 rows: sampled MTP would bias acceptance
         assert not (self.sample_k and self.mtp_k), "sample_k > 0 needs mtp_k == 0"
 
-    def _check_sharded(self):
-        """kv_shards > 1 (ops/qsa_sharded.py): rank r holds KV head r // 4 as shard r % 4, so the two KV heads of
-        the 16 Q heads need tp == 8 and kv_shards == 4; MTP is not supported (qsa.md "Sharded QSA cache")."""
-        from merlin.serving.qwen3_8_flash_next.neuron.ops.qsa_sharded import KV_SHARDS
+    def _check_window(self):
+        """prefill_varlen "window": split DP with sequence-parallel collectives, every rank's sequence-parallel slice
+        one window (T == tp * prefill_window: the MoE's world gather is then window-major, so `moe_live` masks pad
+        windows), the sharded QSA cache, no MTP."""
+        Tw = self.prefill_window
+        if not (self.dp_mode == "split" and self.world > self.tp
+                and self.tp_collective == "reduce_scatter_all_gather"):
+            raise ValueError("prefill_varlen 'window' needs dp_mode 'split' over several TP groups and tp_collective "
+                             "'reduce_scatter_all_gather'")
+        if self.kv_shards < 2 or self.mtp_k or self.moe_dispatch != "all_gather" or self.moe_a2a_cf != 0:
+            raise ValueError("prefill_varlen 'window' needs kv_shards > 1, mtp_k 0 and the no-drop MoE: moe_dispatch "
+                             "'all_gather' (all-gather dispatch, reduce-scatter combine) with moe_a2a_cf 0")
+        for t in self.prefill_buckets:
+            if t != self.tp * Tw:
+                raise ValueError(f"prefill bucket {t}: window mode needs T = tp x prefill_window = {self.tp * Tw}")
+        if Tw % 128:
+            raise ValueError(f"prefill_window {Tw}: the masked back takes 128-row tiles")
 
-        if (self.kv_shards, self.tp) != (KV_SHARDS, 2 * KV_SHARDS):
+    def _check_sharded(self):
+        """kv_shards > 1 (ops/qsa_sharded.py): rank r holds KV head r // kv_shards as shard r % kv_shards, so the two
+        KV heads need tp == 2 kv_shards: kv_shards 4 at tp 8 (profile X, AGENTX_2CHIP) or 2 at tp 4 (PD_PREFILL_4C,
+        prefill only); MTP is not supported (qsa.md "Sharded QSA cache")."""
+        if self.kv_shards not in (2, 4) or self.tp != 2 * self.kv_shards:
             raise ValueError(f"kv_shards={self.kv_shards} at tp={self.tp}: the sharded QSA cache splits each of the "
-                             f"2 KV heads over {KV_SHARDS} ranks, so it needs kv_shards={KV_SHARDS} and "
-                             f"tp={2 * KV_SHARDS}")
+                             "2 KV heads over kv_shards ranks, so it needs kv_shards=4 at tp=8 or kv_shards=2 at tp=4")
         if self.mtp_k:
             raise ValueError("kv_shards > 1 needs mtp_k == 0 (no sharded MTP QSA pool, see qsa.md)")
         for c in self.context_buckets:
