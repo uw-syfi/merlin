@@ -176,18 +176,26 @@ class Engine:
             env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
         self.static_env = env
         sparse = sorted(C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets if not qsa_sh.dense(C))
-        if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") == "nki" and sparse:
+        if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") in qsa_sh.SELECT_LOCAL and sparse:
             # sparse prefill fronts emit the group bias by an NKI kernel: startup self-test at the narrowest (one chunk)
             # and widest buckets (raises on a mismatch with the torch formula)
             widths = sorted({sparse[0], sparse[-1]})
             front_rows = (self.window,) if self.window else None  # varlen windows: the front runs per window
             for nl_ in widths:
-                qsa_sh.bias_self_test(self.dev, nl_, compile_fn=rt.compile, front_rows=front_rows)
-            log(f"[rank {rank}] qsa prefill group-bias kernel self-test passed (groups {widths})")
+                qsa_sh.bias_self_test(self.dev, nl_, compile_fn=rt.compile, front_rows=front_rows,
+                                      local=qsa_sh.pf_route(qsa_sh.SELECT_LOCAL[ecfg.impls["qsa_select"]], nl_))
+            log(f"[rank {rank}] qsa prefill group-bias kernel self-test passed (groups {widths}, select "
+                f"{ecfg.impls['qsa_select']})")
         if ecfg.kv_shards == 2 and sparse:  # new kernel (qsa_masked_attn_s2): self-test at the widest bucket
             qsa_sh.masked_self_test(self.dev, max(ecfg.context_buckets), T=self.window or max(ecfg.prefill_buckets),
                                     shard=self.kv_shard, compile_fn=rt.compile,
                                     log=lambda m: log(f"[rank {rank}] {m}"))
+        union_c = [C for C in ecfg.context_buckets if qsa_sh.union_pd_ok(C)]
+        if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_prefill_attn") == "union_pd" and union_c:
+            # plan 45's union back (sparse prefill back at C >= UNION_PD_MIN_C): startup self-test at the engine's
+            # chunk rows, the narrowest and widest union buckets (raises on a mismatch)
+            qsa_sh.union_pd_self_test(self.dev, self.window or max(ecfg.prefill_buckets), {min(union_c), max(union_c)},
+                                      compile_fn=rt.compile, log=lambda m: log(f"[rank {rank}] {m}"))
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
             qsa_ops.radix_self_test(self.dev, max(ecfg.context_buckets) // qsa_ops.RATIO, compile_fn=rt.compile)

@@ -16,6 +16,12 @@ DEFAULT_IMPLS = {
     "qsa_decode_attn": "torch_sparse",  # kv_shards > 1: opt-in "nki", the sharded decode attention kernel
     "qsa_select": "nki",           # opt-in "nki_radix": exact radix-select kernel at decode (qsa.md round 9b)
     "qsa_scores": "torch",
+    # The sharded varlen window prefill front (prefill_varlen "window", kv_shards 2): "window" one front per window
+    # (qsa_sharded.prefill_front, each writing its k / v); opt-in "kv_once" (plan 53's j208 finding): the same fronts
+    # with the windows' k / v written once for the chunk after the last window's projection (qsa_sharded.write_kv;
+    # the front never reads k / v, so the pools are bit-identical; the per-window k / v writes in one region cost
+    # ~4.4-5 ms per extra window).
+    "qsa_front": "window",
     # The sharded decode front only (kv_shards > 1, ops/qsa_sharded.decode_front; its prefill fronts and the unsharded
     # layout read qsa_select / qsa_scores): opt-in select "radix" (radix select kernel + NKI counting) and scores "nki"
     # (the masked scores kernel, needs select "radix"). ops/qsa.md "Sharded QSA decode kernels".
@@ -189,13 +195,19 @@ class EngineConfig:
             if t % 128:
                 raise ValueError(f"prefill bucket {t}: the sharded masked-attention kernel takes 128-row tiles")
         imp = self.impls
-        if imp.get("qsa_select") not in ("nki", "torch"):
+        if imp.get("qsa_front", "window") not in ("window", "kv_once"):
+            raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window' or 'kv_once'")
+        if imp.get("qsa_select") not in ("nki", "nki_pf", "torch"):  # nki_pf: K_A' (ops/qsa_sharded SELECT_LOCAL)
             raise ValueError(f"qsa_select={imp.get('qsa_select')!r} with kv_shards > 1: the unsharded kernels need a "
-                             "whole KV head's cache per rank, but each rank holds 1/4 of it; use 'nki' or 'torch'")
-        if imp.get("qsa_prefill_attn") not in ("auto", "torch"):
+                             "whole KV head's cache per rank, but each rank holds 1/4 of it; use 'nki', 'nki_pf' or "
+                             "'torch'")
+        if imp.get("qsa_prefill_attn") not in ("auto", "torch", "union_pd"):
             raise ValueError(f"qsa_prefill_attn={imp.get('qsa_prefill_attn')!r} with kv_shards > 1: the unsharded "
                              "prefill backs need a whole KV head's cache per rank, but each rank holds 1/4 of it; "
-                             "use 'auto' (sharded NKI masked kernel) or 'torch' (its reference)")
+                             "use 'auto' (sharded NKI masked kernel), 'torch' (its reference) or 'union_pd' (plan 45's "
+                             "union back, kv_shards 2)")
+        if imp.get("qsa_prefill_attn") == "union_pd" and self.kv_shards != 2:
+            raise ValueError("qsa_prefill_attn='union_pd' (plan 45's union back) is built for kv_shards 2")
         if imp.get("qsa_decode_attn") not in ("torch_sparse", "nki"):
             raise ValueError(f"qsa_decode_attn={imp.get('qsa_decode_attn')!r} with kv_shards > 1: the sharded decode "
                              "back takes 'torch_sparse' (gathered selected slots) or 'nki' (the attention kernel)")

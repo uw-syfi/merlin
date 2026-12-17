@@ -128,7 +128,9 @@ D, NB = 16, 4
 
 
 def _front_stubs(monkeypatch, calls):
-    def project_write(x, w, cache, rope_tab, positions, pos, lbt, kv_shard, tvalid, g_first, n_groups, seq_end):
+    def project_write(x, w, cache, rope_tab, positions, pos, lbt, kv_shard, tvalid, g_first, n_groups, seq_end,
+                      defer_kv=False):
+        assert not defer_kv  # qsa_front "window" here (kv_once: test_prefill_window / test_pd_export)
         calls.append(("proj", positions.clone(), lbt.clone(), tvalid.clone(), g_first.clone(), int(n_groups),
                       seq_end.clone()))
         cache["comp"] += (positions.float().mean() + kv_shard.float()).view(1, 1)  # read back by the context gather
@@ -143,8 +145,8 @@ def _front_stubs(monkeypatch, calls):
         calls.append(("ks",))
         return (q_idx.float().sum(1) @ ctx[0].float().t()).view(1, q_idx.shape[0], -1)
 
-    def select_fused(scores, pos, kv_shard, tp_rank, ag, ag_tp):
-        calls.append(("sel", pos.clone()))
+    def select_fused(scores, pos, kv_shard, tp_rank, ag, ag_tp, local="local"):
+        calls.append(("sel", pos.clone(), local))
         return (scores * (pos[..., None] + 1) + kv_shard + 10 * tp_rank).bfloat16()
 
     monkeypatch.setattr(qsa_sh, "_project_write", project_write)
@@ -155,12 +157,17 @@ def _front_stubs(monkeypatch, calls):
     monkeypatch.setattr(qsa_sh, "dense", lambda C: False)
 
 
-def test_front_stages_match_prefill_front(monkeypatch):
+@pytest.mark.parametrize("sel", ["nki", "nki_pf"])
+def test_front_stages_match_prefill_front(monkeypatch, sel):
+    """The front stages = per-window prefill_front, call for call; select "nki_pf" reaches select_fused as K_A'
+    ("local_pf") on both paths."""
     ecfg = window_ecfg("op")
+    ecfg.impls["qsa_select"] = sel
+    monkeypatch.setattr(qsa_sh, "PF_MIN_C", 0)  # the stubs' context is tiny: no bucket route to K_A here
     TW, W = ecfg.prefill_window, ecfg.prefill_buckets[0] // ecfg.prefill_window
     Tt = TW * W
     b = P._Builder(ecfg, CFG, "prefill")
-    assert b.front_split and qsa_sh.front_split_ok("nki", "torch") and not qsa_sh.front_split_ok("torch", "torch")
+    assert b.front_split and qsa_sh.front_split_ok(sel, "torch") and not qsa_sh.front_split_ok("torch", "torch")
     b.front_stages("L1", 1)
     assert [s.kind for s in b.st] == ["qsa_proj", "qsa_scores", "qsa_select"] * W + ["qsa_cat"]
     g = torch.Generator().manual_seed(5)
@@ -175,7 +182,7 @@ def test_front_stages_match_prefill_front(monkeypatch):
     cache_w = {"comp": comp0.clone()}
     outs = [qsa_sh.prefill_front(x[w * TW:(w + 1) * TW], {}, cache_w, base["rope_tab"],
                                  base["positions"][w * TW:(w + 1) * TW], base["seq_end"][w:w + 1],
-                                 base["block_table"][w], base["kv_shard"], ag=P._ag_kv, select_impl="nki",
+                                 base["block_table"][w], base["kv_shard"], ag=P._ag_kv, select_impl=sel,
                                  scores_impl="torch", tp_rank=base["tp_rank"], ag_tp=P._ag_tp) for w in range(W)]
     want = [torch.cat([o[k] for o in outs], 0 if k < 2 else 1) for k in range(4)]
     _front_stubs(monkeypatch, got_calls)
@@ -194,3 +201,11 @@ def test_front_stages_match_prefill_front(monkeypatch):
         assert len(order(want_calls, k)) == len(order(got_calls, k)) == W
         for a, c in zip(order(want_calls, k), order(got_calls, k)):
             assert all(torch.equal(u, v) if isinstance(u, torch.Tensor) else u == v for u, v in zip(a, c)), k
+    assert {c[2] for c in want_calls + got_calls if c[0] == "sel"} == {qsa_sh.SELECT_LOCAL[sel]}
+
+
+def test_pf_route_by_context_bucket(monkeypatch):
+    """K_A' ("local_pf") only at context buckets C >= PF_MIN_C (kv_shards 2: NL = C / 8); K_A stays K_A."""
+    monkeypatch.setattr(qsa_sh, "KV_SHARDS", 2)
+    assert qsa_sh.pf_route("local_pf", 8192 // 8) == "local" and qsa_sh.pf_route("local_pf", 16384 // 8) == "local_pf"
+    assert qsa_sh.pf_route("local_pf", 131072 // 8) == "local_pf" and qsa_sh.pf_route("local", 131072 // 8) == "local"
