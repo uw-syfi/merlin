@@ -272,15 +272,20 @@ def build_servingstudio_import_cmd(
 ) -> list[str]:
     """Construct the exact ServingStudioSim L1 bench-import command for a model."""
     root = Path(sim_repo)
-    if model == "ergo":
-        script = root / "tools" / "neuron-bench-import" / "ergo_rows.py"
-        cmd = ["uv", "run", "--no-sync", "python", str(script)]
-        for bf in bench_files:
-            cmd.extend(["--bench", str(bf)])
-        cmd.extend(["--db", str(db_path)])
-        if report_path is not None:
-            cmd.extend(["--report", str(report_path)])
-        if dry_run:
-            cmd.append("--dry-run")
-        return cmd
-    raise ValueError(f"Unsupported ServingStudioSim importer model: {model!r}")
+    importer_scripts = {
+        "ergo": root / "tools" / "neuron-bench-import" / "ergo_rows.py",
+        "glm5": root / "tools" / "neuron-bench-import" / "glm5_rows.py",
+        "qwen": root / "tools" / "neuron-bench-import" / "qwen_rows.py",
+    }
+    if model not in importer_scripts:
+        raise ValueError(f"Unsupported ServingStudioSim importer model: {model!r}")
+    script = importer_scripts[model]
+    cmd = ["uv", "run", "--no-sync", "python", str(script)]
+    for bf in bench_files:
+        cmd.extend(["--bench", str(bf)])
+    cmd.extend(["--db", str(db_path)])
+    if report_path is not None:
+        cmd.extend(["--report", str(report_path)])
+    if dry_run:
+        cmd.append("--dry-run")
+    return cmd

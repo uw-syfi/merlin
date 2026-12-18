@@ -10,7 +10,14 @@ import sys
 from pathlib import Path
 
 from .runner import build_servingstudio_import_cmd
-from .schema import AlignmentReport, filter_servingstudio_rows, read_jsonl, write_jsonl
+from .schema import (
+    ALL_SIM_KINDS,
+    SERVINGSTUDIO_KINDS,
+    AlignmentReport,
+    filter_servingstudio_rows,
+    read_jsonl,
+    write_jsonl,
+)
 
 
 def _cmd_inspect_rows(args: argparse.Namespace) -> int:
@@ -43,7 +50,8 @@ def _cmd_align(args: argparse.Namespace) -> int:
 
 def _cmd_export_sssim(args: argparse.Namespace) -> int:
     rows = read_jsonl(args.src)
-    filtered = filter_servingstudio_rows(rows, prefer_skew=args.prefer_skew)
+    allowed = ALL_SIM_KINDS if getattr(args, "include_hybrid", False) else SERVINGSTUDIO_KINDS
+    filtered = filter_servingstudio_rows(rows, prefer_skew=args.prefer_skew, allowed_kinds=allowed)
     n = write_jsonl(args.dst, filtered)
     print(f"Exported {n}/{len(rows)} ServingStudioSim-compatible L1 rows -> {args.dst}")
     return 0
@@ -85,11 +93,16 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("src", type=Path)
     p_exp.add_argument("dst", type=Path)
     p_exp.add_argument("--prefer-skew", default="real", choices=["real", "uniform"])
+    p_exp.add_argument(
+        "--include-hybrid",
+        action="store_true",
+        help="Include extended hybrid/speculative/fabric kinds (GDN, QSA, HC, MTP, all_to_all)",
+    )
     p_exp.set_defaults(func=_cmd_export_sssim)
 
     p_ss = sub.add_parser("servingstudio-import", help="Print or run the ServingStudioSim L1 bench importer")
     p_ss.add_argument("--sim-repo", type=Path, required=True, help="Path to local ServingStudioSim checkout")
-    p_ss.add_argument("--model", default="ergo", choices=["ergo"])
+    p_ss.add_argument("--model", default="ergo", choices=["ergo", "glm5", "qwen"])
     p_ss.add_argument("--bench", action="append", required=True, help="L1 JSONL file(s) exported by kernel_bench")
     p_ss.add_argument("--db", type=Path, required=True, help="Target profile.db path (use a copy in /tmp)")
     p_ss.add_argument("--report", type=Path, default=None)

@@ -283,4 +283,5 @@ jobs:
             merlin/serving/qwen3_8_flash_next/service/tests/test_near_end.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_agentx_scheduler.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_agentx_determinism.py \
-            merlin/serving/qwen3_8_flash_next/service/tests/test_host_tier.py
+            merlin/serving/qwen3_8_flash_next/service/tests/test_host_tier.py \
+            merlin/serving/qwen3_8_flash_next/sim/tests/test_disagg_design_space.py

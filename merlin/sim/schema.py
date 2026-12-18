@@ -81,6 +81,11 @@ class StepSummary:
     mean_context: int = 0
     host_kv_fills: int = 0  # global KV pages reloaded from host DRAM this step
     host_kv_spills: int = 0  # global KV pages spilled to host DRAM this step
+    varlen_seqs: int = 0  # number of ragged/varlen requests packed into this prefill step
+    pack_efficiency: float = 1.0  # packed real tokens / compiled prefill token budget
+    pool_role: str = "unified"  # "unified" | "prefill" | "decode"
+    p2d_transfer_bytes: int = 0  # KV + recurrent state bytes emitted P->D this step
+    sparse_kv_fetch_bytes: int = 0  # on-demand sparse KV bytes fetched D->P this step
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -228,6 +233,119 @@ SERVINGSTUDIO_KINDS: frozenset[str] = frozenset({
     "lm_head",
     "embed",
 })
+
+# Extended hybrid-architecture, speculative-decoding, and fabric kinds shared across Merlin stacks
+# (Qwen3.8-Flash-Next, GLM-5.3-Flash, Ergo) and future ServingStudioSim hybrid importers.
+HYBRID_KERNEL_KINDS: frozenset[str] = frozenset({
+    "gdn_prefill",
+    "gdn_decode",
+    "kda_prefill",
+    "kda_decode",
+    "qsa_front",
+    "qsa_back",
+    "dsa_front",
+    "dsa_back",
+    "hc_mix",
+    "ple_lookup",
+    "mtp_draft",
+    "fp8_act_quant",
+    "all_to_all",
+    "on_chip_ar",
+    "p2d_dma",
+})
+
+ALL_SIM_KINDS: frozenset[str] = SERVINGSTUDIO_KINDS | HYBRID_KERNEL_KINDS
+
+
+class KernelTable:
+    """Indexed lookup of measured/simulated L1 `KernelRow`s with skew preference and exact/nearest matching.
+
+    Allows any `StepCostModel` to override analytical/roofline component costs with real silicon or
+    BIRSim L1 kernel rows exported by `kernel_bench.py --export`.
+    """
+
+    def __init__(self, rows: list[KernelRow] | None = None, *, prefer_skew: str = "real") -> None:
+        self.prefer_skew = prefer_skew
+        self._by_kind: dict[str, list[KernelRow]] = {}
+        if rows:
+            for r in rows:
+                self.add(r)
+
+    def add(self, row: KernelRow) -> None:
+        if row.error or row.device_ms <= 0:
+            return
+        bucket = self._by_kind.setdefault(row.kind, [])
+        key = json.dumps(row.args, sort_keys=True)
+        for idx, prev in enumerate(bucket):
+            if json.dumps(prev.args, sort_keys=True) == key:
+                if prev.skew == self.prefer_skew and row.skew != self.prefer_skew:
+                    return
+                bucket[idx] = row
+                return
+        bucket.append(row)
+
+    @classmethod
+    def from_jsonl(cls, path: Path | str, *, prefer_skew: str = "real") -> "KernelTable":
+        return cls(read_jsonl(path), prefer_skew=prefer_skew)
+
+    def __len__(self) -> int:
+        return sum(len(v) for v in self._by_kind.values())
+
+    def kinds(self) -> frozenset[str]:
+        return frozenset(self._by_kind.keys())
+
+    def lookup(self, kind: str, **match_args: Any) -> KernelRow | None:
+        """Return a row of `kind` matching all non-None `match_args`, preferring `prefer_skew`."""
+        candidates = self._by_kind.get(kind)
+        if not candidates:
+            return None
+        matches: list[KernelRow] = []
+        for row in candidates:
+            ok = True
+            for k, v in match_args.items():
+                if v is None:
+                    continue
+                if row.args.get(k) != v:
+                    ok = False
+                    break
+            if ok:
+                matches.append(row)
+        if not matches:
+            return None
+        for row in matches:
+            if row.skew == self.prefer_skew:
+                return row
+        return matches[-1]
+
+    def lookup_nearest(
+        self,
+        kind: str,
+        numeric_key: str,
+        target: float,
+        *,
+        max_rel_diff: float = 0.25,
+        **exact_args: Any,
+    ) -> KernelRow | None:
+        """Match `exact_args` and return the row whose `numeric_key` is closest to `target`."""
+        candidates = self._by_kind.get(kind)
+        if not candidates:
+            return None
+        best: tuple[float, int, KernelRow] | None = None
+        for row in candidates:
+            if any(v is not None and row.args.get(k) != v for k, v in exact_args.items()):
+                continue
+            val = row.args.get(numeric_key)
+            if val is None:
+                continue
+            fval = float(val)
+            rel = abs(fval - target) / max(1.0, abs(target))
+            if rel > max_rel_diff:
+                continue
+            skew_rank = 0 if row.skew == self.prefer_skew else 1
+            cand = (rel, skew_rank, row)
+            if best is None or cand[:2] < best[:2]:
+                best = cand
+        return best[2] if best is not None else None
 
 
 def filter_servingstudio_rows(

@@ -1,0 +1,73 @@
+{
+  "name": "trn2.48xlarge",
+  "chips": 16,
+  "logical_cores_per_chip": 4,
+  "logical_cores": 64,
+  "hbm_gib_per_core": 22.35,
+  "hbm_gbs_per_core": 725.0,
+  "bf16_tflops_per_core": 166.75,
+  "fp8_tflops_per_core": 333.5,
+  "host_dram_gib": 2048,
+  "host_pss_cap_gib": 1400.0,
+  "default_rank_rss_gib": 6.5,
+  "host_fill_gbs_per_rank": 3.8,
+  "host_spill_gbs_per_rank": 3.0,
+  "collective_alpha_us": {
+    "a0": 4.0,
+    "per_log2_ranks": 1.7,
+    "lin_a0": 6.0,
+    "lin_per_chip": 1.5,
+    "on_chip_factor": 0.6,
+    "on_chip_beta_gbs": 116.0,
+    "measured_us": {
+      "4": 29.2,
+      "8": 48.0,
+      "16": 299.0,
+      "64": 538.0
+    }
+  },
+  "collective_beta_gbs": 58.0,
+  "usd_per_chip_hour": 0.58,
+  "hbm_gib_physical_per_core": 24.0,
+  "vectore_tflops_per_core": 4.2,
+  "gpsimd_tflops_per_core": 2.1,
+  "sbuf_mib_per_core": 24.0,
+  "p2d_link_gbs_per_chip": 200.0,
+  "p2d_host_gbs_per_chip": 25.0,
+  "p2d_latency_ms": 0.15,
+  "reference_gpus": {
+    "h200_fp8": {
+      "usd_per_chip_hour": 1.22,
+      "hbm_tb_s": 4.8,
+      "fp8_tflops": 1979.0,
+      "hbm_gb": 141.0,
+      "agentx_points": {
+        "c16": {"tok_s_per_chip": 38225.4, "p50": 112.7, "p90": 72.2},
+        "c24": {"tok_s_per_chip": 54459.6, "p50": 87.0, "p90": 56.7},
+        "c40": {"tok_s_per_chip": 68732.7, "p50": 57.1, "p90": 37.1},
+        "c64": {"tok_s_per_chip": 74955.5, "p50": 31.2, "p90": 23.6}
+      }
+    },
+    "b200_fp8": {
+      "usd_per_chip_hour": 1.73,
+      "hbm_tb_s": 8.0,
+      "fp8_tflops": 4500.0,
+      "hbm_gb": 180.0,
+      "agentx_points": {
+        "peak_est": {"tok_s_per_chip": 134920.0, "p50": 55.0, "p90": 40.0}
+      }
+    }
+  },
+  "provenance": {
+    "hbm": "96 GB HBM per chip at LNC=2 (4 logical cores): 24 GB = 22.35 GiB per logical core",
+    "hbm_gbs_per_core": "2.9 TB/s per chip / 4 logical cores (the playground roofline's 725 GB/s)",
+    "tflops": "667 TFLOPS dense BF16 and 1.3 PFLOPS dense FP8 per chip / 4 logical cores (AWS Trainium2 spec)",
+    "host_tier": "GLM-5.3-Flash measured host KV tier on this instance: fill ~3.8 GB/s per rank (0.90 ms per page), spill ~3.0 GB/s per rank",
+    "host_pss_cap_gib": "1,400 GiB process-private PSS cap on trn2.48xlarge (2,048 GiB physical DRAM); default_rank_rss_gib=6.5 calibrated from 64-rank AGENTX_PD16 private_peak minus host KV tier",
+    "collective_alpha_us": "in-graph latency per collective of n ranks: a0 + per_log2_ranks * log2(n); 12 us at n = 32 matches Qwen bbc79a2's decode step (252 collectives, ~2.6 ms of latency outside the MoE combine)",
+    "collective_span": "UNMEASURED in-graph above 8 ranks: how a decode step's collective cost grows with the group's span. Models (every one reproduces the bbc79a2 anchor, EP32 over 8 chips): 'log' = a0 + per_log2_ranks x log2(ranks) (default); 'linear' = lin_a0 + lin_per_chip x chips spanned; 'measured' = the shape of measured_us; 'bound' = measured, and the anchor's sync gap and launch excess also scale like one EP collective (an upper bound on what a smaller replica saves). on_chip_factor 0.6 / on_chip_beta 2x are assumptions. Settle with one compiled region holding N = 50 and N = 100 back-to-back decode-sized collectives (all-gather / reduce-scatter 16-160 KiB, and an EP dispatch + combine with real top-10 routing of 8 rows) over contiguous groups of 4 (one chip), 8, 16, 32 and 64 cores: the slope over N is the in-graph latency per collective, free of the region launch; and the device profile of one decode step of 1x(DP1xTP8,EP8) vs 2x(DP4xTP8,EP32) at B = 1 / 8, cut by collectives",
+    "collective_beta_gbs": "large-message reduce-scatter in trn2_48xl.jsonl: 128 MiB over 64 ranks in 2.28 ms, 1 MiB over 8 ranks in 0.066 ms",
+    "usd_per_chip_hour": "InferenceX Trainium2 price per chip-hour",
+    "collective_measured": "measured_us = per-collective latency from trn2_48xl.jsonl: 4 ranks 29.2 (j85 all_gather 16 KiB, in-graph cc), 8 ranks 48 (j85 all_gather 64 KiB 45.9 / reduce_scatter 128 KiB 50.0), 16 ranks 299 (j565 region-chained all_reduce 512 KiB fp32 418.4 - trivial region 102.4 - 17 bandwidth), 64 ranks 538 (j565 region-chained reduce_scatter 4 MiB fp32 711.5 - 102.4 - 71 bandwidth). The 4/8-rank points are standalone in-graph ops, the 16/64-rank points region-chained; no in-graph point exists above 8 ranks."
+  }
+}
