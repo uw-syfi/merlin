@@ -51,6 +51,18 @@ phases per program (each program owns nr / nprog consecutive rows; no cross-prog
     values per partition (pools c0 + i K .. c0 + i K + K - 1 on partition i). The weighting and 8-wide sum of phase 2
     are skipped, so VectorE does less than in the pool-packed form.
 
+topk (static, issue #148; bitwise the same mask): phase 2's radix passes for key bits 30 .. 16 run on 512 candidates
+    per row instead of the row's W pools per partition. Layout s2 >= 16 (W <= TOPK_WMAX), so each 16-partition group
+    holds one row's segments (s2 16) or 16 of them (s2 32 ..). Per group of rows, GpSimd copies the high bf16 half of
+    every fp32 val (= the val truncated toward zero, exact: a 16-bit move) into a packed tile and `nisa.topk` (k 512,
+    one 16-partition group per problem) leaves each group's 512 largest truncated values on its 16 partitions x 32
+    slots. Truncation is monotone and every threshold of those passes has its low 16 bits all 0 (positive) / all 1
+    (negative), i.e. it is the smallest value of its truncation block, so for such a threshold thr and every val x
+    x >= thr <=> trunc(x) >= thr, and the 512 largest truncated values per group count min(#{x >= thr}, 512): a row's
+    candidate count (summed over its s2 partitions as before) reaches 512 exactly when its full count does. The radix
+    state after bit 16 is therefore the one of the full passes; the sign pass (threshold +0.0, which -0.0 truncations
+    would equal) and bits 15 .. 0 still scan all pools. 16 + 1 full-width VectorE count passes instead of 32.
+
 Integer hazard (as `dsa_prefill_nki`): order-key images are built with bitvec ops on int32 tiles and `.view` bitcasts;
 counts stay below 2^24 in fp32 (per partition <= W, per row <= Ppad).
 DMA forms: static `dma_copy` only (HWDGE), no runtime offset, no dma_transpose, every partition step non-zero.
@@ -68,6 +80,8 @@ TOPK = 512  # selected pools per row (`dsa.TOPK_POOLS`)
 SC = 1024  # pools per phase-1 superchunk (2 fp32 PSUM banks of scores; 8 bf16 key transposes = 1 bank)
 ST = 512  # pools per matmul (one fp32 PSUM bank)
 WMAX = 4096  # phase-2 pools per partition (16 KiB fp32)
+TOPK_WMAX = 4032  # topk: 16 W < 65536 (`nisa.topk`'s n), W a multiple of 64
+TOPK_S2 = 16  # topk: the minimum segments per row (one 16-partition topk group per row)
 CH3 = 4096  # rows_t: phase-3 pools per chunk (32 matmuls of [128 rows, 128 pools] x [128, 16] = one PSUM bank)
 GROUPS = 4  # phase-2 row groups per radix chain (4: -2.9% vs 2 at nr 256, P 32768)
 INF = float("inf")
@@ -76,17 +90,19 @@ R_BUFS = 3
 ACC_BUFS = 2
 
 
-def front_long_layout(P: int, nr: int, nprog: int = 2) -> dict:
+def front_long_layout(P: int, nr: int, nprog: int = 2, topk: int = 0) -> dict:
     """The static layout of `dsa_prefill_front_long` for P pools and nr rows on nprog programs: rows per program
     nr_p; phase 1 rows per block R1 and pool segments s1 (R1 s1 = 128); phase 2 segments per row s2, pools per
-    partition W (a multiple of 64), rows per group R2 (R2 s2 = 128); Ppad = s2 W >= P (a multiple of s1 SC)."""
+    partition W (a multiple of 64), rows per group R2 (R2 s2 = 128); Ppad = s2 W >= P (a multiple of s1 SC). topk:
+    s2 >= TOPK_S2 and W <= TOPK_WMAX (`front_long_topk_ok`)."""
     assert nr % nprog == 0, (nr, nprog)
     nr_p = nr // nprog
     assert nr_p % PMAX == 0 or PMAX % nr_p == 0, nr_p
     R1 = min(PMAX, nr_p)
     s1 = PMAX // R1
-    s2 = 1
-    while -(-P // s2) > WMAX:
+    s2 = TOPK_S2 if topk else 1
+    wmax = TOPK_WMAX if topk else WMAX
+    while -(-P // s2) > wmax:
         s2 *= 2
     while PMAX // s2 > nr_p:
         s2 *= 2
@@ -94,7 +110,17 @@ def front_long_layout(P: int, nr: int, nprog: int = 2) -> dict:
     W = -(-(-(-P // s2)) // 64) * 64
     while (s2 * W) % (s1 * SC):
         W += 64
+    assert not topk or 16 * W < 65536, (P, s2, W)
     return dict(nr_p=nr_p, R1=R1, s1=s1, s2=s2, R2=PMAX // s2, W=W, Ppad=s2 * W)
+
+
+def front_long_topk_ok(P: int, nr: int, nprog: int = 2) -> bool:
+    """The topk layout exists for P pools and nr rows (s2 <= 128 with W <= TOPK_WMAX: P <= 516096)."""
+    try:
+        front_long_layout(P, nr, nprog, topk=1)
+    except AssertionError:
+        return False
+    return True
 
 
 def _rowsum(cnt, mat, n):
@@ -104,12 +130,12 @@ def _rowsum(cnt, mat, n):
     return ps
 
 
-def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, rows_t=0):
+def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, rows_t=0, topk=0):
     nr, H, D = q.shape
     Ppad_in, D2 = pkc.shape
     nprog = nl.num_programs(0) if nl.program_ndim() else 1
     pid = nl.program_id(0) if nl.program_ndim() else 0
-    lay = front_long_layout(n_pools, nr, nprog)
+    lay = front_long_layout(n_pools, nr, nprog, topk=topk)
     nr_p, R1, s1, s2, R2, W, Ppad = (lay[k] for k in ("nr_p", "R1", "s1", "s2", "R2", "W", "Ppad"))
     kernel_assert(H == HEADS and D == IDX_D and D2 == IDX_D and tuple(wts.shape) == (nr, HEADS),
                   f"dsa_prefill_front_long needs q [nr, {HEADS}, {IDX_D}], wts [nr, {HEADS}], pkc [Ppad, {IDX_D}]: "
@@ -307,9 +333,19 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, r
     ng = nr_p // R2
     vbuf = [nl.ndarray((PMAX, groups, W), dtype=f32, buffer=nl.sbuf) for _ in range(2)]
     junk = nl.ndarray((PMAX, W), dtype=bf16, buffer=nl.sbuf)
+    if topk:
+        kernel_assert(s2 % TOPK_S2 == 0 and 16 * W < 65536, f"dsa_prefill_front_long(topk=1) needs the topk layout: "
+                      f"s2 {s2}, W {W}")
+        KC = TOPK // 16  # slots per partition holding a group's 512 candidates
+        hbuf = [nl.ndarray((PMAX, W), dtype=bf16, buffer=nl.sbuf) for _ in range(2)]
+        cands = [[nl.ndarray((PMAX, TOPK), dtype=bf16, buffer=nl.sbuf) for _ in range(groups)] for _ in range(2)]
+        cidx = nl.ndarray((PMAX, TOPK), dtype=nl.uint32, buffer=nl.sbuf)
+        junkc = nl.ndarray((PMAX, KC), dtype=bf16, buffer=nl.sbuf)
     for gb in range(0, ng, groups):
         G = min(groups, ng - gb)
         vals = vbuf[(gb // groups) % 2]
+        if topk:
+            cand = cands[(gb // groups) % 2]
         a = nl.ndarray((PMAX, groups, 2), dtype=f32, buffer=nl.sbuf)
         for gi in range(G):
             rl = (gb + gi) * R2  # program-local first row of the group
@@ -322,6 +358,10 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, r
                                operand1=-INF, engine=gps)
             nisa.scalar_tensor_tensor(dst=vals[:, gi, :], data=vals[:, gi, :], op0=nl.add, operand0=0.0,
                                       op1=nl.minimum, operand1=lim)
+            if topk:  # the group's 512 largest truncated vals per 16-partition group (GpSimd)
+                hb = hbuf[(gb + gi) % 2]
+                nisa.tensor_copy(dst=hb, src=vals.view(bf16).reshape((PMAX, groups, W, 2))[:, gi, :, 1], engine=gps)
+                nisa.topk(val_dst=cand[gi], idx_dst=cidx, src=hb, n=16 * W)
         # sign pass: L = 0 if count(vals >= 0) >= 512 (kth >= +0.0) else -1 (the image of key INT_MIN)
         cnt = nl.ndarray((PMAX, groups), dtype=f32, buffer=nl.sbuf)
         for gi in range(G):
@@ -337,6 +377,11 @@ def dsa_prefill_front_long(q, wts, pkc, aux2, n_pools, debug=0, groups=GROUPS, r
             thf = thr.view(f32)
             cnt = nl.ndarray((PMAX, groups), dtype=f32, buffer=nl.sbuf)
             for gi in range(G):
+                if topk and sh >= 16:  # bits 30 .. 16 on the candidates (module docstring: same counts vs 512)
+                    nisa.tensor_scalar_reduce(dst=junkc, data=cand[gi][:, 0:KC], op0=nl.greater_equal,
+                                              operand0=thf[:, gi:gi + 1], reduce_op=nl.add,
+                                              reduce_res=cnt[:, gi:gi + 1])
+                    continue
                 nisa.tensor_scalar_reduce(dst=junk, data=vals[:, gi, :], op0=nl.greater_equal,
                                           operand0=thf[:, gi:gi + 1], reduce_op=nl.add, reduce_res=cnt[:, gi:gi + 1])
             tot = _rowsum(cnt[:, 0:G], Af, G)

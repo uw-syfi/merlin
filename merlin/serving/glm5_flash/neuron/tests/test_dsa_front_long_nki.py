@@ -46,13 +46,15 @@ def _np(t):
 CALLS = []  # (nr, rows_t) of every simulated call (the wiring tests check which form ran)
 
 
-def sim_front(q, wts, pkc, aux2, n_pools, debug=0, rows_t=0):
+def sim_front(q, wts, pkc, aux2, n_pools, debug=0, rows_t=0, topk=0):
     """The kernel under the NKI CPU simulator on the LNC2 grid (the `use_prefill_front_long` override signature)."""
     import numpy as np
 
     CALLS.append((q.shape[0], rows_t))
     f = nki.simulate(nki.jit(K.dsa_prefill_front_long))[dsa.PREFILL_PROGS]
     kw = {"rows_t": rows_t} if rows_t else {}
+    if topk:
+        kw["topk"] = topk
     out = f(q=_np(q), wts=_np(wts), pkc=_np(pkc), aux2=_np(aux2), n_pools=n_pools, debug=debug, **kw)
     outs = out if isinstance(out, (tuple, list)) else (out,)
     packed = torch.from_numpy(np.asarray(outs[0]).astype(np.float32)).to(torch.bfloat16)
@@ -124,6 +126,68 @@ def test_kernel_exact_on_own_scores(sim_kernel, nr, P, base, kind):
     # production call (no scores out): the same mask
     packed2, sc2 = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=False)
     assert sc2 is None and torch.equal(packed2.float(), packed.float())
+
+
+# ------------------------------------------------------------------------------------------------ (b2) issue #148 topk
+@pytest.mark.parametrize("nr", [64, 128, 256, 512])
+@pytest.mark.parametrize("C", [32768, 65536, 131072, 135168, 229376, 262144, 524288, 1048576, 2097152])
+def test_layout_topk(nr, C):
+    """The topk layout: >= 16 segments per row (one 16-partition topk group per row or part of one), 16 W < 65536
+    (`nisa.topk`'s n); absent only past P 516096 (the 2M bucket), where the front keeps the plain layout."""
+    P = C // 4
+    if not K.front_long_topk_ok(P, nr, 2):
+        assert P > 128 * K.TOPK_WMAX
+        assert not dsa.front_long_topk(P, nr)
+        return
+    lay = K.front_long_layout(P, nr, 2, topk=1)
+    assert lay["s2"] % K.TOPK_S2 == 0 and 16 * lay["W"] < 65536 and lay["W"] <= K.TOPK_WMAX
+    assert lay["Ppad"] >= P and lay["Ppad"] == lay["s2"] * lay["W"] and lay["W"] % 64 == 0
+    assert lay["R2"] * lay["s2"] == 128 and lay["nr_p"] % lay["R2"] == 0
+    assert lay["Ppad"] % (lay["s1"] * K.SC) == 0
+
+
+def test_front_long_topk_gate(monkeypatch):
+    assert dsa.PREFILL_FRONT_TOPK and dsa.PREFILL_FRONT_TOPK_MIN_P == 32768
+    assert dsa.front_long_topk(32768, 256) and dsa.front_long_topk(262144, 64)
+    assert not dsa.front_long_topk(16384, 256) and not dsa.front_long_topk(524288, 256)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_TOPK", False)
+    assert not dsa.front_long_topk(32768, 256)
+
+
+@pytest.mark.parametrize("nr,P,base,kind", [
+    (256, 2048, 0, "rand"), (256, 8192, 4096, "ties"), (128, 4096, 2048, "mixed"), (64, 4096, 6144, "zeros"),
+    (256, 2560, 2048, "mixed"),
+])
+def test_kernel_topk_bitwise(sim_kernel, monkeypatch, nr, P, base, kind):
+    """Issue #148: the topk prefilter (bits 30 .. 16 on the 512 truncated-value candidates per row) gives the same
+    mask bit for bit, and it is select_pools of the kernel's scores (ties straddling the 512th, 0.0 / -0.0, small /
+    512 / 513-visible rows). The threshold is lowered so the simulator runs small P."""
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_TOPK_MIN_P", 0)
+    q, w, pk, pos = _case(nr, P, base, kind, seed=nr + P + base)
+    bs = torch.tensor([base], dtype=torch.int32)
+    out = {}
+    for tk in (False, True):
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_TOPK", tk)
+        del CALLS[:]
+        out[tk] = dsa.prefill_front_long(q, w, pk, bs, pos, P, debug=True)
+    assert dsa.front_long_topk(P, nr)
+    (p0, s0), (p1, s1) = out[False], out[True]
+    assert torch.equal(s0, s1) and torch.equal(p0.float(), p1.float())
+    sel = dsa.select_pools(s1.view(1, nr, P), pos.view(1, nr), tie="lift").view(nr, P)
+    assert torch.equal(p1.float(), dsa.pack_pools(sel).float())
+
+
+@pytest.mark.parametrize("nr,P,base,kind", [(256, 4096, 2048, "ties")])
+def test_kernel_topk_rows_t_bitwise(sim_kernel, monkeypatch, nr, P, base, kind):
+    """The row-packed output (phase 3) with the topk prefilter: the same bytes."""
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_TOPK_MIN_P", 0)
+    q, w, pk, pos = _case(nr, P, base, kind, seed=7)
+    bs = torch.tensor([base], dtype=torch.int32)
+    out = {}
+    for tk in (False, True):
+        monkeypatch.setattr(dsa, "PREFILL_FRONT_TOPK", tk)
+        out[tk] = dsa.prefill_front_long(q, w, pk, bs, pos, P, rows_t=True)[0]
+    assert torch.equal(out[False].float(), out[True].float())
 
 
 # ------------------------------------------------------------------------------------------------ (c) the wiring

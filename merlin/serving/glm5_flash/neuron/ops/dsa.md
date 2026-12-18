@@ -1123,6 +1123,68 @@ a lower-precision radix: stop after 16 key bits and take the boundary bucket's t
 removes up to half of phase 2's count passes, but the bf16 microbenchmark above shows the per-pass cost does not drop.
 Both change the selected set and need real-weight recall / logit-margin validation before any flag.
 
+## Issue #148: GpSimd topk prefilter for the fused front's radix (bitwise)
+
+`dsa_prefill_front_long(topk=1)`, served by `dsa.prefill_front_long` when `dsa.front_long_topk(P, nr)`:
+`PREFILL_FRONT_TOPK` (True) and P >= `PREFILL_FRONT_TOPK_MIN_P` (32768, i.e. C >= 128k) and the topk layout exists
+(`front_long_topk_ok`: P <= 516096, so not the 2M bucket). The mask is the same bit for bit; only phase 2 changes.
+
+- What runs. Phase 2's layout takes s2 >= 16 segments per row (W <= 4032 pools per partition), so every 16-partition
+  group holds one row (s2 16) or 16 of its segments (s2 32 ..). Per group of rows GpSimd copies the high bf16 half of
+  each fp32 val into a packed tile (a 16-bit move: the val truncated toward zero, exact, denormals included) and
+  `nisa.topk` (k 512) leaves each 16-partition group's 512 largest truncated values on 16 partitions x 32 slots. The
+  radix passes for key bits 30 .. 16 then count those candidates ([128, 32] per group) instead of the W pools; the sign
+  pass and bits 15 .. 0 still scan everything: 17 full-width VectorE count passes instead of 32.
+- Why it is exact (no certification, no fallback). Truncation is monotone. Every threshold of the passes at bits 30
+  .. 16 has its low 16 bits all 0 (positive) or all 1 (negative), so it is the smallest value of its truncation block
+  and `x >= thr <=> trunc(x) >= thr` for every val x. The 512 largest truncated values of a group count
+  `min(#{x >= thr}, 512)` of it; summed over a row's s2 / 16 groups (the existing same-row count matmul) the candidate
+  count reaches 512 exactly when the full count does. So the radix state after bit 16 is the full passes' state. The
+  sign pass stays full width: its threshold is +0.0, which a tiny negative's truncation (-0.0) would compare equal to.
+  This differs from the issue's sketch (768 candidates, a certification test, an fp32 gather and a 16-pass refinement
+  on the candidates): the candidates here only replace the high-bit passes, so every row is exact without a fallback.
+- `nisa.topk` on device (one LNC2 core, 8 rows per instruction): n 8192 / 32768 / 65520: 3.75 / 10.6 / 22.8 us
+  (~0.34 ns per pool per 8 rows), far below its documented 4 n + k cycles; it needs a packed bf16 source (a strided
+  view of the fp32 tile fails ISA validation, `topk_16b_dtype_packed`), hence the copy (GpSimd, ~1.8 us per
+  [128, 2048]).
+- Device (trn2.3xlarge, one LNC2 core, random inputs incl. small / 512 / 513-visible rows; masks bitwise topk 0 vs 1 at
+  every shape, and debug scores bitwise; us):
+
+| nr x P | topk 0 | topk 1 | |
+|---|---|---|---|
+| 256 x 8192 | 817.3 | 968.0 | +18.4 % |
+| 64 x 8192 | 267.3 | 271.8 | +1.7 % |
+| 256 x 16384 | 1556.6 | 1585.1 | +1.8 % |
+| 128 x 16384 | 816.6 | 812.3 | -0.5 % |
+| 64 x 32768 | 833.8 | 757.0 | -9.2 % |
+| 128 x 32768 | 1549.0 | 1444.4 | -6.8 % |
+| 256 x 32768 | 3054.1 | 2828.8 | -7.4 % |
+| 64 x 65536 | 1593.1 | 1459.5 | -8.4 % |
+| 128 x 65536 | 3049.1 | 2835.7 | -7.0 % |
+| 256 x 65536 | 6204.1 | 5606.9 | -9.6 % |
+| 256 x 131072 | 12518.6 | 11182.3 | -10.7 % |
+| 64 x 262144 | 6332.6 | 5706.2 | -9.9 % |
+| 128 x 262144 | 12487.3 | 11182.9 | -10.4 % |
+| 256 x 262144 | 25078.1 | 22267.8 | -11.2 % |
+
+  The row-packed output (`rows_t`, the served form wherever `front_long_t_ok`): bitwise too, 3055.3 -> 2838.1 us
+  (-7.1 %) at nr 256 x P 32768, 13954.8 -> 12626.6 us (-9.5 %) at nr 128 x P 262144.
+  Below P 32768 the layout's >= 16 partitions per row leave only W = P / 16 pools per partition, so the per-pass
+  instruction overhead (16 groups of 512 pools instead of 2 of 4096 at P 8192) outweighs the saved passes: the
+  threshold.
+- Profile (nr 256, P 32768): VectorE active 99.3 % (topk 0) / 95.9 % (topk 1) of the call, GpSimd 2 % / 10 %, TensorE
+  and ScalarE ~50 %. VectorE binds both phases (phase 1's 32 head-sum ops per superchunk), so the issue's item 3
+  (overlapping phase 1 of one row block with phase 2 of another) has no idle VectorE time to fill. Measured
+  alternatives (bitwise, not kept): every k-th superchunk's head sum on GpSimd (it has no `scalar_tensor_tensor`; two
+  fp32 ops) +31 / +40 / +69 % at k 4 / 3 / 2; h = 0's multiply on ScalarE plus all key-transpose copies on ScalarE
+  +-0.1 %. The issue's item 4 (the same prefilter in `dsa_prefill_nki`, C <= 16k) is not built: P <= 4096 there, below
+  the threshold.
+- Tests (`neuron/tests/test_dsa_front_long_nki.py` (b2)): the topk layout at every bucket and row count, the gate,
+  and under the simulator topk on vs off bitwise (masks, scores, rows_t bytes) on the random / ties / mixed / zeros
+  cases with the threshold lowered.
+- Not measured: an end-to-end prefill step and the `sim.replay` projection (the fused front is ~11 % of the cost
+  model's prefill DSA time, `prefill_dsa_scale` 0.89 above; -7 to -11 % of it is ~1 % of prefill DSA time).
+
 ## Pool-union gather, part 2: segmented CP prefill, row-packed mask, 65k threshold (issue #74)
 
 The same selector (`PREFILL_UNION`; until integration plan 7 the opt-in `GLM_DSA_PREFILL_UNION=1`). With it False every
