@@ -2047,10 +2047,10 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
             # plan 20: the engine's in-place region on fresh copies: bitwise the copy region (outputs, every slot)
             cpi, spi = cp.to(dev, copy=True), sp.to(dev, copy=True)
             oi = [t.cpu() for t in dec_fns[(_kda_decode_in_place_region, B)](x.to(dev), wd_kda, cpi, spi, sl.to(dev))]
-            ipd = kda_in_place_check(oi, nki, (cpi.cpu(), spi.cpu()), (cpc.cpu(), spc.cpu()), (cp, sp), sl,
-                                     tol=kda.DECODE_IN_PLACE_TOL)
-            tol_txt = "" if kda.DECODE_IN_PLACE_TOL is None else (
-                f" (plan 8 stage B, within {kda.DECODE_IN_PLACE_TOL}: ssm rel {ipd['ssm_rel']:.3e}, partial rel "
+            tol = kda.in_place_tol(B)  # issue 18: the opt-in bf16-recurrence kernel has its own bound
+            ipd = kda_in_place_check(oi, nki, (cpi.cpu(), spi.cpu()), (cpc.cpu(), spc.cpu()), (cp, sp), sl, tol=tol)
+            tol_txt = "" if tol is None else (
+                f" (plan 8 stage B / issue 18, within {tol}: ssm rel {ipd['ssm_rel']:.3e}, partial rel "
                 f"{ipd['partial_rel']:.3e}, finite {ipd['finite']})")
             log(f"selftest kda_decode_in_place B {B} (served kernel {kda.served_ip_kernel_name(B)}): partial {ipd['partial']}, yin {ipd['yin']}, conv pool "
                 f"{ipd['conv_pool']}, ssm pool {ipd['ssm_pool']} bitwise the copy region's; untouched slots "
