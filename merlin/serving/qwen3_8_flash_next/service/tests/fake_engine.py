@@ -95,7 +95,8 @@ class FakeConfig:
                  decode_granularity=None, prefill_buckets=(128, 512, 2048), decode_buckets=(1, 2, 4, 8, 16, 32, 64),
                  context_buckets=(512, 2048, 4096, 8192, 32768), num_slots=72, num_blocks=2048, pad_token=0,
                  kv_shards=1, snapshot_bank=0, sample_k=0, model_dir="fake", ple_table="device",
-                 gdn_conv_dtype="bf16", host_kv_bytes=0, prefill_wait_lag=0, impls=None):
+                 gdn_conv_dtype="bf16", host_kv_bytes=0, prefill_wait_lag=0, impls=None, kv_dtype="bf16",
+                 comp_dtype="bf16", gdn_ssm_dtype="fp32"):
         self.layers, self.tp, self.ep, self.world = tuple(layers), tp, ep, world or tp
         self.dp_mode, self.mtp_k, self.load_mtp = dp_mode, mtp_k, load_mtp
         self.tp_collective, self.moe_dispatch, self.moe_a2a_cf = tp_collective, moe_dispatch, moe_a2a_cf
@@ -108,6 +109,8 @@ class FakeConfig:
         self.model_dir, self.ple_table, self.gdn_conv_dtype = model_dir, ple_table, gdn_conv_dtype
         self.host_kv_bytes, self.prefill_wait_lag = host_kv_bytes, prefill_wait_lag
         self.impls = dict(impls or {})  # AGENTX_2CHIP's engine_kwargs pass its kernel set (the service never reads it)
+        # the cache dtypes AgentXFP8Profile.engine_kwargs pass (EngineConfig's defaults; the service never reads them)
+        self.kv_dtype, self.comp_dtype, self.gdn_ssm_dtype = kv_dtype, comp_dtype, gdn_ssm_dtype
 
     @property
     def dp(self):

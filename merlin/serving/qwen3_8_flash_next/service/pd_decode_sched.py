@@ -9,7 +9,10 @@ is a deterministic function of the records and the replicated state (no clock en
   (pin counts, no allocation); the leader emits `announced` [(rid, chip, c_d)] within one step. c_d is a whole number
   of 32-token blocks below the prompt's length (at least one prompt token is always transferred).
   Chip: the deepest retention match when it is at least `MATCH_MIN` tokens, else (and on ties) the least loaded chip
-  ((running + queued + announced) / max_num_seqs), then the most free KV blocks, then the lowest index.
+  ((running + queued + announced) / max_num_seqs), then the most free KV blocks, then the lowest index. Under plan
+  100's decode rungs (decode_rungs.py) a chip at the placement cap (the smallest decode rung holding the
+  pool's load spread evenly; none at the top rung) gives the request to the best chip under the cap, and each decode
+  step runs the pool's rung (grows at once, shrinks after RUNG_HOLD steps that fit a lower one).
   **Pin budget**: the chip's pinned retention blocks stay within `pin_budget` per KV shard = its blocks minus the
   blocks of the largest admissible request ([0, max_context + max(L, 2k)), at most the whole chip); a deeper match
   is pinned only as far as the budget allows (c_d shrinks; counters pin_truncated / pin_truncated_tokens). Without
@@ -75,6 +78,7 @@ import random
 import time
 from collections import namedtuple
 
+from .decode_rungs import make_rungs
 from .prefix_cache import BLOCK
 from .protocol import announce_mode
 from .scheduler import StepInfo, clip
@@ -167,29 +171,47 @@ class RetentionTrie:
         self.n_nodes = 0
         self.version = 0
         self.pinned = [0] * alloc.shards  # nodes with pins > 0 per KV shard (their blocks are not reclaimable)
+        self._pinned_nodes: set = set()
+        self._pin_version = 0
+        self._fast_reclaim = hasattr(alloc, "trie_hold") and getattr(alloc, "counted_trie", None) is None
+        if self._fast_reclaim:
+            alloc.counted_trie = self
+        self._reclaim_cache = None  # ((trie_version, pin_version, sole_version), tuple[int, ...])
         self.counters = dict(inserts=0, inserted_blocks=0, evictions=0, matches=0, matched_tokens=0,
                              hinted_evictions=0)
 
-    def _walk(self, tokens, limit: int):
+    def _walk(self, tokens, limit: int, keys: list | None = None):
         node, path = self.root, []
         for j in range(limit // BLOCK):
-            child = node.children.get(tuple(tokens[j * BLOCK:(j + 1) * BLOCK]))
+            ch = node.children
+            if not ch:
+                break
+            if keys is not None:
+                if j == len(keys):
+                    keys.append(tuple(tokens[j * BLOCK:(j + 1) * BLOCK]))
+                key = keys[j]
+            else:
+                key = tuple(tokens[j * BLOCK:(j + 1) * BLOCK])
+            child = ch.get(key)
             if child is None:
                 break
             node = child
             path.append(node)
         return path
 
-    def match(self, tokens) -> list:
+    def match(self, tokens, keys: list | None = None) -> list:
         """The path (nodes) of the deepest retained prefix of tokens with depth < len(tokens)."""
         n = len(tokens)
-        return self._walk(tokens, ((n - 1) // BLOCK) * BLOCK if n else 0)
+        return self._walk(tokens, ((n - 1) // BLOCK) * BLOCK if n else 0, keys=keys)
+
 
     def pin(self, path, step: int) -> None:
         S = self.alloc.shards
         for nd in path:
             if nd.pins == 0:
                 self.pinned[nd.block % S] += 1
+                self._pinned_nodes.add(nd)
+                self._pin_version += 1
             nd.pins += 1
             nd.last = step
         if path:
@@ -203,6 +225,8 @@ class RetentionTrie:
             nd.pins -= 1
             if nd.pins == 0:
                 self.pinned[nd.block % S] -= 1
+                self._pinned_nodes.discard(nd)
+                self._pin_version += 1
 
     @staticmethod
     def hint(path) -> None:
@@ -246,7 +270,18 @@ class RetentionTrie:
             child.last = step
             node = child
         if new:
-            self.alloc.incref(new)
+            if self._fast_reclaim:
+                held = self.alloc.trie_held
+                if any(b in held for b in new):
+                    self._fast_reclaim = False
+                    self.alloc.trie_held.clear()
+                    self.alloc.sole = [0] * self.alloc.shards
+                    self.alloc.sole_version += 1
+                    self.alloc.incref(new)
+                else:
+                    self.alloc.trie_hold(new)
+            else:
+                self.alloc.incref(new)
             self.n_nodes += len(new)
             self.version += 1
             self.counters["inserts"] += 1
@@ -273,7 +308,10 @@ class RetentionTrie:
         self.leaves.discard(nd)
         if parent is not self.root and not parent.children:
             self.leaves.add(parent)
-        self.alloc.decref([nd.block])
+        if self._fast_reclaim and nd.block in self.alloc.trie_held:
+            self.alloc.trie_release([nd.block])
+        else:
+            self.alloc.decref([nd.block])
         self.n_nodes -= 1
         self.version += 1
         self.counters["evictions"] += 1
@@ -281,6 +319,20 @@ class RetentionTrie:
 
     def reclaimable(self) -> list[int]:
         """Blocks per shard that evicting every unpinned node would free (trie-only references, off pinned paths)."""
+        if self._fast_reclaim:
+            key = (self.version, self._pin_version, self.alloc.sole_version)
+            cached = self._reclaim_cache
+            if cached is not None and cached[0] == key:
+                return list(cached[1])
+            S = self.alloc.shards
+            out = list(self.alloc.sole)
+            if self._pinned_nodes:
+                refs = self.alloc.refs
+                for nd in self._pinned_nodes:
+                    if refs.get(nd.block, 0) == 1:
+                        out[nd.block % S] -= 1
+            self._reclaim_cache = (key, tuple(out))
+            return out
         S = self.alloc.shards
         out = [0] * S
         stack = list(self.root.children.values())
@@ -341,6 +393,8 @@ class PDDecodeScheduler:
         self.span = max(self.L, 2 * self.k)
         self.max_seqs = min(max_num_seqs, max(profile.decode_buckets))
         self.max_context = max(profile.context_buckets)
+        # plan 100 (decode rungs, decode_rungs.py): the pool's decode rung and the placement cap; None: off
+        self.rungs = make_rungs(profile, self.G, self.max_seqs)
         self.emit, self.trace, self.clock = emit, trace, clock
         self.importer, self.sync = importer, sync
         self.stager = stager  # FLASHNEXT_PD_ASYNC_HANDOFF (pd_rank.AsyncImport): imports in rounds inside the steps
@@ -397,15 +451,36 @@ class PDDecodeScheduler:
                 raise ValueError(f"request {s.rid}: pd.chip {pin} outside the decode pool's {self.G} groups")
             return pin, self.tries[pin].match(s.prompt)
         best = None
+        cands = None if self.rungs is None else []
         for g in range(self.G):
             path = self.tries[g].match(s.prompt)
             depth = path[-1].depth if path else 0
             load = len(self.running[g]) + len(self.importing[g]) + len(self.queue[g]) + self.announced[g]
             free = sum(self.eng.alloc(g).free_counts())
             key = (-(depth if depth >= MATCH_MIN else 0), load, -free, g)
+            if cands is not None:
+                cands.append((key, g, path, load))
             if best is None or key < best[0]:
                 best = (key, g, path)
+        if cands is not None:
+            return self._place_capped(best, cands)
         return best[1], best[2]
+
+    def _place_capped(self, best, cands):
+        """Plan 100's placement cap (DecodeRungs.place): the chosen chip, unless its load is at the cap (the smallest
+        rung holding the pool's load spread evenly; none at the top rung) while another chip is under it: then the
+        best chip under the cap by the same key (the retained prefix on the first chip is not used: c_d shrinks to
+        the new chip's match)."""
+        g = self.rungs.place([x[0] for x in cands], [x[3] for x in cands])
+        if g == best[1]:
+            return best[1], best[2]
+        alt = cands[g]
+        d0 = best[2][-1].depth if best[2] else 0
+        if d0 >= MATCH_MIN:  # its first chip held a retained prefix (a c_d hit there)
+            c = self.rungs.counters
+            c["diverted_hits"] += 1
+            c["diverted_tokens"] += d0 - (alt[2][-1].depth if alt[2] else 0)
+        return g, alt[2]
 
     def _hint(self, rec) -> None:
         """A queued session's soft hint: its deepest retention match (>= MATCH_MIN tokens; pd.chip's chip when set)."""
@@ -502,6 +577,8 @@ class PDDecodeScheduler:
             return False
         al, tr = self.eng.alloc(g), self.tries[g]
         if len(al.free_slots) < self.ecfg.slots_per_request:
+            return False
+        if getattr(al, "comp_slots", 0) > 0 and not al.free_comp_slots:
             return False
         total = s.imp["c1"] + s.max_new + self.span
         need = al.blocks_needed(s.c_d // BLOCK, total)
@@ -610,37 +687,87 @@ class PDDecodeScheduler:
             rnd.append((work, fin))
         return rnd
 
-    def _issue(self, rnd) -> None:
+    def _peek_next_round(self) -> list:
+        """Read-only prediction of this rank's own group's next import round (for HostPlane background pre-packing
+        into host slot `(step + 1) % 3` while the current decode step runs on NeuronCore). Mutates nothing."""
+        st = self.stager
+        own = getattr(self.eng, "own", 0)
+        if st is None or own >= self.G or not self.importing[own]:
+            return []
+        work, fin, budget = [], [], st.per_step
+        for s in self.importing[own]:
+            if s.join_at is not None:
+                continue
+            issued = s.issued
+            n = s.job.n_chunks
+            while budget and issued < n:
+                work.append((s.job, issued))
+                issued += 1
+                budget -= 1
+            if issued == n and not fin:
+                fin.append(s.job)
+            if not budget:
+                break
+        return [(own, work, fin)] if (work or fin) else []
+
+    def _prefetch_round(self, rnd, step_no: int) -> None:
+        st = self.stager
+        if st is None or not hasattr(st, "prefetch"):
+            return
+        own = getattr(self.eng, "own", 0)
+        if own < len(rnd):
+            work, fin = rnd[own]
+            if work or fin:
+                st.prefetch(own, work, fin, step_no % 3)
+
+    def _prefetch_next(self, step_no: int) -> None:
+        st = self.stager
+        if st is None or not hasattr(st, "prefetch"):
+            return
+        for g, work, fin in self._peek_next_round():
+            st.prefetch(g, work, fin, step_no % 3)
+
+    def _issue(self, rnd, step_no: int | None = None) -> None:
         """Launch this step's round (the importing chip's cores; elsewhere a no-op): inside the decode step, after its
         launches (Engine.decode_step between=), or alone when no request runs."""
         t0 = time.perf_counter()
         st = self.stager
         pool = own = 0
         c = self.counters
+        sno = self.step_no if step_no is None else step_no
+        parity = sno % 2
+        use_hslot = hasattr(st, "prefetch")
+        hslot = sno % 3
         for g, (work, fin) in enumerate(rnd):
             if not work and not fin:
                 continue
             pool += len(work) * st.chunk_bytes + len(fin) * st.final_bytes
             c["async_chunks"] += len(work)
             c["async_finals"] += len(fin)
-            own += st.issue(g, work, fin, self.step_no % 2)[1]
+            own += (st.issue(g, work, fin, parity, hslot=hslot) if use_hslot
+                    else st.issue(g, work, fin, parity))[1]
         if pool:
             c["async_rounds"] += 1
             c["async_bytes"] += pool
-        self._round = dict(step=self.step_no, pool_bytes=pool, own_bytes=own,
+        self._round = dict(step=sno, pool_bytes=pool, own_bytes=own,
                            issue_ms=round(1e3 * (time.perf_counter() - t0), 3), barrier_ms=0.0)
 
-    def _retire(self, joined: list, first: list, decoded: bool) -> None:
+    def _retire(self, joined: list, first: list, decoded: bool, dead=None, rd=None) -> None:
         """After the step's readback: the launches issued before this step's decode step have run (executions retire in
-        order), so the joined requests' extents and the cancelled ones can go. Barrier (as the synchronous import's),
-        then the leader emits imported + their first tokens, and the deferred cancel acks."""
-        dead, self.dead = self.dead, []
-        rd = self._round
+        order), so the joined requests' extents and the cancelled ones can go. Barrier only when no decode step was
+        read back (`not decoded`) or on cancelled-while-importing (`dead`): after a decoded join, NeuronCore's
+        in-order queue and the step's world collective already guarantee every rank completed all prior import puts.
+        dead / rd: the step's cancelled-while-importing requests and round record."""
+        if dead is None:
+            dead, self.dead = self.dead, []
+        rd = self._round if rd is None else rd
         if joined or dead:
             t0 = time.perf_counter()
+            if dead and hasattr(self.stager, "flush_prefetch"):
+                self.stager.flush_prefetch()
             if not decoded:  # no decode step was read back: complete this rank's launches explicitly
                 self.stager.drain()
-            if self.sync is not None:
+            if self.sync is not None and (not decoded or dead):
                 self.sync()
             rd["barrier_ms"] = round(1e3 * (time.perf_counter() - t0), 3)
             self.samples["barrier_ms"].append(rd["barrier_ms"])
@@ -755,6 +882,8 @@ class PDDecodeScheduler:
             kw["accept"] = [[None if s.real else self.syn.plan() for s in d] for d in dec]
         if asy:  # this step's round launches behind the decode step's regions, while it runs
             kw["between"] = lambda: self._issue(rnd)
+        if self.rungs is not None:  # the pool's rung for this step (plan 100)
+            kw["B"] = self.rungs.step(max(len(d) for d in dec))
         launches_s = eng.launches
         res = eng.decode_step([[s.req for s in d] for d in dec], **kw)
         self.counters["decode_steps"] += 1
@@ -864,6 +993,8 @@ class PDDecodeScheduler:
                                           final_bytes=st.final_bytes, staging_bytes=st.staging_bytes,
                                           importing=sum(len(x) for x in self.importing),
                                           trace=list(self.async_trace)[-64:])
+        if self.rungs is not None:
+            extra["decode_rungs"] = self.rungs.stats()
         return extra | dict(step=self.step_no, running=sum(len(r) for r in self.running),
                     waiting=sum(len(q) for q in self.queue), groups=groups,
                     spec=dict(accept_mode=self.accept_mode, draft_tokens=self.k, **self.spec),

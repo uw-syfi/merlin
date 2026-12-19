@@ -874,3 +874,45 @@ def test_local_addressing():
     assert sum(t.numel() * t.element_size() for t in Q.new_cache(8193, 1, device="meta").values()) * 12 == \
         SH.pool_bytes(8193)
     assert not SH.dense(16384) and SH.dense(2048)
+
+
+def test_configure_once_and_ring_gather(monkeypatch):
+    """qsa's process-global settings (EngineConfig.qsa_ring_gather, kv_k_scale / kv_v_scale) are configured once per
+    process: the same value again is a no-op, another raises; `kv_scales_override` scopes a self-test's scales. The
+    ring gathers ("flat": origin/main's, "2idx") read the same keys."""
+    monkeypatch.setattr(Q, "_CONFIGURED", {})
+    for name in ("RING_GATHER", "KV_K_SCALE", "KV_V_SCALE"):
+        monkeypatch.setattr(Q, name, getattr(Q, name))
+    Q.configure_ring_gather("2idx")
+    Q.configure_ring_gather("2idx")
+    with pytest.raises(RuntimeError, match="ring_gather"):
+        Q.configure_ring_gather("flat")
+    with pytest.raises(ValueError):
+        Q.configure_ring_gather("2index")
+    assert Q.RING_GATHER == "2idx"
+    Q.configure_kv_scales(1.0, 2.0)
+    Q.configure_kv_scales(1, 2)
+    with pytest.raises(RuntimeError, match="kv_scales"):
+        Q.configure_kv_scales(1.0, 1.0)
+    with Q.kv_scales_override(1.5, 3.0):
+        assert (Q.KV_K_SCALE, Q.KV_V_SCALE) == (1.5, 3.0)
+    assert (Q.KV_K_SCALE, Q.KV_V_SCALE) == (1.0, 2.0)
+    with pytest.raises(ValueError), Q.kv_scales_override(0.0, 1.0):
+        pass
+    assert (Q.KV_K_SCALE, Q.KV_V_SCALE) == (1.0, 2.0)
+
+    g = torch.Generator().manual_seed(11)
+    nblk, R, B = 6, 8, 3
+    ring = torch.randn(nblk, R, Q.IDX_DIM, generator=g).to(torch.bfloat16)
+    bt = torch.randperm(nblk, generator=g)[:4].view(1, 4).expand(B, 4).contiguous()
+    positions = torch.tensor([[17], [40], [101]])
+    tok = (positions // Q.RATIO * Q.RATIO - 8).clamp_min(0) + torch.arange(12).view(1, 12)
+    raw_k = torch.randn(B, Q.IDX_DIM, generator=g).to(torch.bfloat16)
+    own = Q.token_slots(bt, positions, width=R)
+    slots = Q.token_slots(bt, tok, width=R)
+    out = {}
+    for m in Q.RING_GATHERS:
+        monkeypatch.setattr(Q, "RING_GATHER", m)
+        out[m] = Q.ring_raw(ring, slots, tok, raw_k, positions, own)
+    assert torch.equal(out["flat"].view(torch.int16), out["2idx"].view(torch.int16))
+    assert torch.equal(out["flat"][0, 0], ring.view(-1, Q.IDX_DIM)[slots[0, 0]])

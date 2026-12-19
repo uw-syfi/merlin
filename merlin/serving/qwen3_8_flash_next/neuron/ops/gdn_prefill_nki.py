@@ -328,9 +328,11 @@ def gdn_prefill_wy_packed(yT, pre, vmask, cf, gaux, wconv, nw, masks, slots, oro
             yield
 
     # ================= per-chunk state-independent work (one generator per chunk; one yield per stage)
+    sdt = ssm_rows.dtype
+
     def prep(c, P):
-        # loads: the chunk's segment-slot states (scaled by f_c) and z
-        SL = nl.ndarray((D, VP, D), dtype=f32, buffer=nl.sbuf)
+        # loads: the chunk's segment-slot states (in ssm_rows.dtype: fp32 or bf16 -> cast+scaled to fp32) and z
+        SL = nl.ndarray((D, VP, D), dtype=sdt, buffer=nl.sbuf)
         nisa.dma_copy(dst=SL, src=ssm_rows.ap(pattern=[[D, D], [D * D, VP], [1, D]], offset=h0 * D * D,
                                               scalar_offset=offs_l[c], indirect_dim=0),
                       dge_mode=hw, engine=sp)
@@ -506,9 +508,15 @@ def gdn_prefill_wy_packed(yT, pre, vmask, cf, gaux, wconv, nw, masks, slots, oro
                                data2=pS[kh], op=nl.add, engine=vec)
             nisa.tensor_tensor(dst=OB[:, kh * R:(kh + 1) * R, :], data1=QS[kh], data2=po[kh], op=nl.add,
                                engine=vec)
+        if sdt != f32:
+            S_out = nl.ndarray((D, VP, D), dtype=sdt, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=S_out, src=Sn, engine=vec)
+            s_src = S_out
+        else:
+            s_src = Sn
         nisa.dma_copy(dst=ssm_rows.ap(pattern=[[D, D], [D * D, VP], [1, D]], offset=h0 * D * D,
                                       scalar_offset=offs_s[c], indirect_dim=0),
-                      src=Sn, dge_mode=hw, engine=sp)
+                      src=s_src, dge_mode=hw, engine=sp)
         state["S"] = Sn
         yield
         # gated RMSNorm (token-major): y = o rsqrt(mean(o^2) + eps) (norm_w sigmoid(z))

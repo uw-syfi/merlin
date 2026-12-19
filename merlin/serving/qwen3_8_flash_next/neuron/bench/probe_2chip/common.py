@@ -71,11 +71,21 @@ def fresh_tmp(prefix: str) -> str:
     return tempfile.mkdtemp(prefix=prefix, dir=root)
 
 
+_ENV_REDACT = ("TOKEN", "SECRET", "PASSWORD", "KEY")
+
+
+def flashnext_env(env=None) -> dict[str, str]:
+    src = os.environ if env is None else env
+    return {k: v for k, v in sorted(src.items())
+            if k.startswith("FLASHNEXT_") and not any(s in k.upper() for s in _ENV_REDACT)}
+
+
 def env_meta() -> dict:
-    keys = ("NEURON_RT_VISIBLE_CORES", "NEURON_RT_DISABLE_EXECUTION_BARRIER", "NEURON_LIBTORCH_CACHE_ROOT",
-            "NEURON_LIBTORCH_PARALLEL_COMPILE_WORKERS")
+    keys = ("NEURON_RT_VISIBLE_CORES", "NEURON_RT_DISABLE_EXECUTION_BARRIER", "NEURON_RT_IO_RING_CACHE_SIZE",
+            "NEURON_LIBTORCH_CACHE_ROOT", "NEURON_LIBTORCH_PARALLEL_COMPILE_WORKERS")
     d = {k: os.environ.get(k) for k in keys}
-    d.update({k: v for k, v in os.environ.items() if k.startswith("VIBESYS_") and "TOKEN" not in k})
+    d.update({k: v for k, v in sorted(os.environ.items()) if k.startswith("VIBESYS_") and "TOKEN" not in k})
+    d.update(flashnext_env())
     d["loadavg"] = os.getloadavg()
     d["time"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return d

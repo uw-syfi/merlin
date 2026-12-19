@@ -1,4 +1,5 @@
-"""hc_nki kernels (hc_mix impl "nki_fused") in the NKI CPU simulator vs the fp32 reference and the torch impl.
+"""The fused HC kernels in the NKI CPU simulator vs the fp32 reference and the torch impl: hc_mix "nki_fused" (main's
+`hc_main_nki` on the "v2" weight layout) and "nki_fused_v3" (`hc_nki`'s v3_st on the "v3" layout).
 
 Host-only (no device): ~/merlin-src/venv/bin/python -m pytest flashnext/neuron/tests/test_hc_nki_sim.py -q
 Random weights / activations at the real shapes (H=2560, HC=4, R=320). Covers decode and prefill row counts (one
@@ -18,12 +19,13 @@ ml_dtypes = pytest.importorskip("ml_dtypes")
 os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
 nki = pytest.importorskip("nki")
 
-from merlin.serving.qwen3_8_flash_next.neuron.ops import hc_nki as K  # noqa: E402
+from merlin.serving.qwen3_8_flash_next.neuron.ops import hc_main_nki, hc_nki  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hcn  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.reference.ops import hyperconnection as ref  # noqa: E402
 
 TOL = 2e-2
 D, H, R = 10240, 2560, 320
+KERNELS = pytest.mark.parametrize("K,layout", [(hc_main_nki, "v2"), (hc_nki, "v3")], ids=["nki_fused", "nki_fused_v3"])
 
 
 def _bf(t):
@@ -52,9 +54,10 @@ def _weights(final, seed=0):
 @pytest.mark.parametrize("N,P,final", [(2, 2, False), (33, 2, False), (130, 2, False), (7, 1, False), (2, 2, True),
                                        (1, 2, False), (1, 2, True), (16, 2, False), (32, 2, False), (64, 2, False),
                                        (64, 2, True)])
-def test_hc_mix_sim(N, P, final):
+@KERNELS
+def test_hc_mix_sim(N, P, final, K, layout):
     wb, w32, g = _weights(final)
-    wd = hcn.prep_nki(hcn.shard_hc_weights(wb), P)
+    wd = hcn.prep_nki(hcn.shard_hc_weights(wb), P, layout=layout)
     x = (torch.randn(N, D, generator=g) * 0.5).bfloat16()
     o = nki.simulate(nki.jit(K.hc_mix_kernel))[P](_bf(x), _bf(wd["nki_wd"]), _bf(wd["nki_up"]), wd["nki_w1"].numpy())
     mixed, inj = (_f32(o), None) if final else (_f32(o[0]), _f32(o[1]))
@@ -66,9 +69,10 @@ def test_hc_mix_sim(N, P, final):
 
 
 @pytest.mark.parametrize("N", [1, 2, 16, 64, 130])
-def test_hc_combine_mix_sim(N):
+@KERNELS
+def test_hc_combine_mix_sim(N, K, layout):
     wb, w32, g = _weights(False, seed=1)
-    wd = hcn.prep_nki(hcn.shard_hc_weights(wb), 2)
+    wd = hcn.prep_nki(hcn.shard_hc_weights(wb), 2, layout=layout)
     s = (torch.randn(N, D, generator=g) * 0.5).bfloat16()
     y = (torch.randn(N, H, generator=g) * 0.5).bfloat16()
     ij = torch.randn(N, 4, generator=g).bfloat16()
@@ -85,8 +89,9 @@ def test_hc_combine_mix_sim(N):
     assert _rel(inj, ei) < min(TOL, _rel(bi, ei) + 1e-3)
 
 
-def test_prep_nki_rejects_unsupported_shapes():
+@pytest.mark.parametrize("layout", ["v2", "v3"])
+def test_prep_nki_rejects_unsupported_shapes(layout):
     wb, _, _ = _weights(False)
     bad = dict(wb, up=wb["up"][:, :256].contiguous())  # lora rank 256: the kernel is built for 320
     with pytest.raises(ValueError):
-        hcn.prep_nki(hcn.shard_hc_weights(bad), 2)
+        hcn.prep_nki(hcn.shard_hc_weights(bad), 2, layout=layout)

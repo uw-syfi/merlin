@@ -20,7 +20,10 @@ from merlin.serving.qwen3_8_flash_next.service.tests.pd_fake_rank import pd_fake
 
 
 def fake_pd16(options: dict) -> AgentXPD16Profile:
-    pre, dec = fake_pool_profiles(tp=2, dp=2, kv_shards=2, decode_seqs=int(options.get("decode_seqs", 4)))
+    pre, dec = fake_pool_profiles(tp=2, dp=2, kv_shards=2, decode_seqs=int(options.get("decode_seqs", 4)),
+                                  decode_buckets=options.get("decode_buckets"),  # plan 100's rung ladder, e.g. [2, 4]
+                                  decode_rungs=bool(options.get("decode_rungs", False)),
+                                  rung_hold=int(options.get("rung_hold", 64)))
     return AgentXPD16Profile(
         "FAKE_PD16", pool_specs=(PoolSpec("prefill0", "prefill", pre, 1), PoolSpec("prefill1", "prefill", pre, 1),
                                  PoolSpec("decode", "decode", dec, 1)),

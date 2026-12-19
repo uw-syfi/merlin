@@ -2066,3 +2066,5 @@ def test_pd_decode_step_trace_and_flight_record(harness):
     d = h.router.stall_dump()
     assert d["pools"]["decode"]["step_trace"] == tr[-16:]
     h.drain()
+
+

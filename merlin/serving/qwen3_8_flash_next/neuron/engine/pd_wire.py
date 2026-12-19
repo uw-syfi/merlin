@@ -34,7 +34,7 @@ MAGIC = b"QPDWIRE1"
 PREFIX = 32
 HEADER = 64 << 10
 ALIGN = 64
-ITEMSIZE = {"bfloat16": 2, "float16": 2, "float32": 4, "int64": 8, "int32": 4, "uint8": 1, "int16": 2}
+ITEMSIZE = {"bfloat16": 2, "float16": 2, "float32": 4, "float8_e4m3fn": 1, "int64": 8, "int32": 4, "uint8": 1, "int16": 2}
 
 
 def _align(n: int) -> int:
@@ -63,12 +63,20 @@ def ple_window_rows(ecfg) -> int:
     return ecfg.mtp_k + 1 if getattr(ecfg, "ple_window", False) else 0
 
 
-def geometry_from_pools(pools: dict, kv_shards: int, ple_window: int = 0) -> dict:
+def ple_shard_factor(ecfg, hc: int = 4) -> int:
+    """Stream-sharding factor of PLE conv state pool over TP ranks (1: replicated; tp: sharded when ple_tp_shard is
+    enabled and tp > 1 divides hc). The P/D wire record always carries the full [Ls, hc * H] PLE conv state."""
+    tp = int(getattr(ecfg, "tp", 1))
+    return tp if getattr(ecfg, "ple_tp_shard", False) and tp > 1 and hc % tp == 0 else 1
+
+
+def geometry_from_pools(pools: dict, kv_shards: int, ple_window: int = 0, ple_shard: int = 1) -> dict:
     """Record geometry of an engine's pools (engine/state.py names: qsa_cache.L<i> {k, v, comp, raw}, gdn_conv.L<i>,
     gdn_ssm.L<i>, ple_conv.L<i>): per QSA layer the block-row tails and dtypes, the state rows. The record's state is
     STATE_POOLS only (decode G1's gdn_win / gdn_pend pools are rebuilt on import, plan 56); ple_window
     (`ple_window_rows` of the EngineConfig): the PLE pool's extra rows, not in the record (plan 57's j238: a decode with
-    G1 and the PLE window reported 145 state entries against the prefill's 73 at ready)."""
+    G1 and the PLE window reported 145 state entries against the prefill's 73 at ready); ple_shard (`ple_shard_factor`
+    of the EngineConfig): stream-sharding factor of a TP-sharded PLE conv pool (wire record stays full width)."""
     kv = []
     for name in pools:
         if name.startswith("qsa_cache.L"):
@@ -89,6 +97,8 @@ def geometry_from_pools(pools: dict, kv_shards: int, ple_window: int = 0) -> dic
             shape = list(p.shape[1:])
             if sec == "ple":
                 shape[0] -= ple_window
+                if ple_shard > 1 and len(shape) >= 2:
+                    shape[-1] *= ple_shard
             state.append([f"{sec}.{L[1:]}.{field}", shape, _dtype_name(p.dtype)])
     state.sort(key=lambda s: (s[0].split(".")[0], int(s[0].split(".")[1]), s[0]))
     return dict(kv_shards=int(kv_shards), kv_layers=[L for L, _ in kv], kv_rows={L: r for L, r in kv}, state=state)
@@ -99,6 +109,10 @@ def geometry(eng) -> dict:
     g = getattr(eng, "pd_geometry", None)
     if callable(g):
         return g()
+    hc = getattr(getattr(eng, "cfg", None), "hc_count", 4)
+    f = ple_shard_factor(eng.ecfg, hc)
+    if f > 1:
+        return geometry_from_pools(eng.state.pools, eng.kv_shards, ple_window_rows(eng.ecfg), ple_shard=f)
     return geometry_from_pools(eng.state.pools, eng.kv_shards, ple_window_rows(eng.ecfg))
 
 

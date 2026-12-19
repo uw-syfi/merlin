@@ -97,6 +97,24 @@ def kv_scatter(pools: list, idx, rows):
     return idx + 0
 
 
+def kv_gather_groups(groups: list, idx):
+    """Local blocks idx [n] of each same-dtype KV pool group -> tuple of [n, group_elems] tensors."""
+    n = idx.shape[0]
+    return tuple(torch.cat([p[idx].reshape(n, -1) for p in g], dim=1) for g in groups)
+
+
+def kv_scatter_groups(groups: list, idx, rows_list: list):
+    """The inverse of `kv_gather_groups`: rows_list into local blocks idx [n] of every pool, in place."""
+    n = idx.shape[0]
+    for g, rows in zip(groups, rows_list):
+        off = 0
+        for p in g:
+            w = p[0].numel()
+            p[idx] = rows[:, off:off + w].reshape((n,) + tuple(p.shape[1:]))
+            off += w
+    return idx + 0
+
+
 def state_gather(groups: list, src):
     """State row src [1] of every pool, one flat tensor per dtype group (groups: lists of same-dtype pools)."""
     return tuple(torch.cat([p[src].reshape(-1) for p in g]) for g in groups)
@@ -120,6 +138,17 @@ def _group_by_dtype(pools: list) -> list:
     return [out[k] for k in sorted(out, key=str)]
 
 
+def _sanitize_finite_u8(buf: torch.Tensor, dt: torch.dtype) -> None:
+    """In-place: replace non-finite float bit patterns in a uint8 buffer of dtype `dt` with +0.0.
+    For Trainium2 E4M3 (`torch.float8_e4m3fn`), masks out exponent 15 ((b & 0x78) == 0x78) so every byte
+    is finite on both CPU e4m3fn and Trainium2 IEEE-style e4m3 (|v| <= 240.0)."""
+    if dt == torch.float8_e4m3fn:
+        buf[(buf & 0x78) == 0x78] = 0
+    else:
+        v = buf.view(dt)
+        v[~torch.isfinite(v)] = 0
+
+
 class HostKV:
     """One rank's host store. kv_pools: the QSA pools in a fixed order (every QSA layer x HOST_KV_KINDS), all bf16,
     [num_blocks, ...]; slot_pools / bank_pools: the GDN/PLE state pools (same keys), [num_slots, ...] / [bank, ...].
@@ -128,13 +157,16 @@ class HostKV:
     def __init__(self, kv_pools: list, slot_pools: dict, bank_pools: dict, *, shard: int, shards: int,
                  budget_bytes: int, device, compile_fn, wait_fn, chunk: int = CHUNK, log=print,
                  reserve_bytes: int = 0):
-        assert all(p.dtype == torch.bfloat16 for p in kv_pools), "the block layout assumes bf16 QSA pools"
         self.kv_pools, self.shard, self.shards, self.dev, self.chunk = kv_pools, shard, shards, device, chunk
+        self.kv_groups = _group_by_dtype(kv_pools)
+        self.kv_parts = [sum(p[0].numel() for p in g) * g[0].element_size() for g in self.kv_groups]
+        self._kv_single = len(self.kv_groups) == 1
+        self.kv_dtype = self.kv_groups[0][0].dtype if self._kv_single else None
         self.keys = list(slot_pools)
         self.slot_groups = _group_by_dtype([slot_pools[k] for k in self.keys])
         self.bank_groups = _group_by_dtype([bank_pools[k] for k in self.keys]) if bank_pools else None
         self.unit_elems = sum(p[0].numel() for p in kv_pools)
-        self.unit_bytes = self.unit_elems * 2
+        self.unit_bytes = sum(self.kv_parts)
         self.state_parts = [sum(p[0].numel() for p in g) * g[0].element_size() for g in self.slot_groups]
         self.state_bytes = sum(self.state_parts)
         self.state_units = -(-self.state_bytes // self.unit_bytes)
@@ -147,6 +179,8 @@ class HostKV:
         # chunk's arena gather 35 -> 3 ms, its scatter 15 -> 4 ms on CPU); bf16 pools make unit_bytes even, the
         # 8-byte view needs unit_bytes % 8 == 0 (else the byte path)
         self._a64 = self.arena.view(torch.int64) if self.unit_bytes % 8 == 0 else None
+        # the spill's reused device -> host landing buffer [chunk, unit_elems] bf16 (Job F), allocated on first use
+        self._spill_buf = None
         self._state_buf = None  # a spilled state's bytes
         # two reused fill staging buffers [chunk, unit_bytes] (allocated zeroed on first use): chunk i + 1 is gathered
         # into one while chunk i's h2d and scatter read the other; _stage_hi[j]: rows of buffer j that may be nonzero
@@ -155,8 +189,8 @@ class HostKV:
         self.free = list(range(self.reserve_units - 1, -1, -1))  # pop() -> lowest unit first
         self.blocks: dict[int, int] = {}  # hb -> unit
         self.states: dict[int, list[int]] = {}  # hs -> units
-        self._gather = compile_fn(kv_gather)
-        self._scatter = compile_fn(kv_scatter)
+        self._gather = compile_fn(kv_gather if self._kv_single else kv_gather_groups)
+        self._scatter = compile_fn(kv_scatter if self._kv_single else kv_scatter_groups)
         self._sgather = compile_fn(state_gather)
         self._sscatter = compile_fn(state_scatter)
         self.wait = wait_fn
@@ -190,6 +224,11 @@ class HostKV:
         self.free.extend(sorted(units, reverse=True))
         self.free.sort(reverse=True)
 
+    def to_dev(self, t: torch.Tensor) -> torch.Tensor:
+        """Host -> device copy (asynchronous: the caller keeps `t` unchanged and referenced until a launch that read
+        the copy was waited on). Every copy of this store goes through it (CPU tests swap in a fake device queue)."""
+        return t.to(self.dev)
+
     def _h2d(self, t: torch.Tensor) -> torch.Tensor:
         """Host -> device copy whose CPU source stays referenced until the next `_sync` (the copy is asynchronous: a
         freed and reused source gives wrong inputs, engine._h2d)."""
@@ -208,6 +247,34 @@ class HostKV:
         """Local id of global block gb on this rank, None when another shard owns it."""
         return gb // self.shards if gb % self.shards == self.shard else None
 
+    def _gather_kv(self, idx_d):
+        return self._gather(self.kv_pools if self._kv_single else self.kv_groups, idx_d)
+
+    def _scatter_kv(self, idx_d, src):
+        return self._scatter(self.kv_pools if self._kv_single else self.kv_groups, idx_d, src)
+
+    def _kv_cpu_payload(self, buf: torch.Tensor):
+        """Convert a [chunk, unit_bytes] uint8 staging buffer into CPU tensor(s) matching the KV scatter signature."""
+        if self._kv_single:
+            return buf.view(self.kv_dtype)
+        out, off = [], 0
+        for g, nb in zip(self.kv_groups, self.kv_parts):
+            out.append(buf[:, off:off + nb].contiguous().view(g[0].dtype))
+            off += nb
+        return out
+
+    def _kv_to_dev(self, payload, hold: bool = False):
+        fn = self._h2d if hold else self.to_dev
+        if self._kv_single:
+            return fn(payload)
+        return [fn(t) for t in payload]
+
+    def _dev_kv_to_cpu_u8(self, dev) -> torch.Tensor:
+        """Read gathered KV device tensor(s) to a fresh CPU uint8 [chunk, unit_bytes] tensor."""
+        if self._kv_single:
+            return dev.cpu().view(torch.uint8).clone()
+        return torch.cat([f.cpu().view(torch.uint8) for f in dev], dim=1).clone()
+
     # ---------------------------------------------------------------------------------------------- spill
     def spill(self, pairs, state=None, bank: bool = False) -> None:
         """pairs: [(global block, hb)] (other shards' blocks are skipped); state: (row, hs) of the state slot (or
@@ -218,7 +285,7 @@ class HostKV:
         for i in range(0, len(own), C):
             part = own[i:i + C]
             idx = [lb for lb, _ in part] + [0] * (C - len(part))
-            rows = self._gather(self.kv_pools, self._i64(idx)).cpu().view(torch.uint8)  # .cpu() completes it
+            rows = self._d2h_rows(self._gather_kv(self._i64(idx)))  # the read completes it
             self._hold.clear()
             units = self._take(len(part))
             ut = torch.tensor(units, dtype=torch.int64)
@@ -245,6 +312,29 @@ class HostKV:
             self.stats["spill_bytes"] += self.state_bytes
         self.stats["spill_s"] += time.perf_counter() - t0
 
+    def _d2h_rows(self, dev) -> torch.Tensor:
+        """A spill chunk's gathered rows (device [chunk, unit_elems] or per-dtype tuple) on the host as uint8
+        [chunk, unit_bytes]: copied into the reused landing buffer (`dst.copy_(src)`, as the async export's copy_into);
+        the read waits for the gather. The buffer is the caller's until its next spill chunk: the raw arena's
+        index_copy_ and the codec's put copy out of it before returning."""
+        if self._kv_single:
+            buf = self._spill_buf
+            if buf is None or buf.shape != dev.shape or buf.dtype != dev.dtype:
+                buf = self._spill_buf = torch.empty(tuple(dev.shape), dtype=dev.dtype)
+            buf.copy_(dev)
+            return buf.view(torch.uint8)
+        if self._spill_buf is None:
+            self._spill_buf = (
+                torch.empty((self.chunk, self.unit_bytes), dtype=torch.uint8),
+                [torch.empty(tuple(f.shape), dtype=f.dtype) for f in dev],
+            )
+        out, gbufs = self._spill_buf
+        off = 0
+        for f, gb, nb in zip(dev, gbufs, self.kv_parts):
+            gb.copy_(f)
+            out[:, off:off + nb] = gb.view(torch.uint8)
+            off += nb
+        return out
 
     def _d2h_state(self, flats) -> torch.Tensor:
         """A spilled state's gathered flats (one device tensor per dtype group) on the host as uint8 [state bytes]:
@@ -305,8 +395,8 @@ class HostKV:
         for i, part in enumerate(parts):
             buf = nxt
             idx = [lb for _, lb in part] + [0] * (C - len(part))
-            src = self._h2d(buf.view(torch.bfloat16))
-            out = self._scatter(self.kv_pools, self._i64(idx), src)
+            src = self._kv_to_dev(self._kv_cpu_payload(buf), hold=True)
+            out = self._scatter_kv(self._i64(idx), src)
             if i + 1 < len(parts):  # the next chunk's host gather overlaps this chunk's copy and scatter
                 nxt = self._staged(parts[i + 1], (i + 1) % 2)
             self._sync(out)  # buffer i % 2 is free again once the scatter that read it is done
@@ -348,8 +438,12 @@ class HostKV:
         S = self.shards
         gen = torch.Generator().manual_seed(1234)
         rnd = torch.randint(0, 256, (C, self.unit_bytes), dtype=torch.uint8, generator=gen)
-        rnd_b = rnd.view(torch.bfloat16)
-        rnd_b[~torch.isfinite(rnd_b)] = 0  # finite values only (no NaN payload or inf in the pools, even briefly)
+        off = 0
+        for g, nb in zip(self.kv_groups, self.kv_parts):
+            part = rnd[:, off:off + nb].contiguous()
+            _sanitize_finite_u8(part, g[0].dtype)
+            rnd[:, off:off + nb] = part
+            off += nb
         a = [lb * S + self.shard for lb in free_local[:C]]  # global ids owned by this rank
         b = [lb * S + self.shard for lb in free_local[C:2 * C]]
         hb0 = -1 - 4 * C  # private negative ids: never the scheduler's
@@ -361,6 +455,15 @@ class HostKV:
         t = time.perf_counter()
         self.fill([(hb0 - k, a[k]) for k in range(C)])
         out["fill_chunk_ms"] = (time.perf_counter() - t) * 1e3
+        bad = []
+        # Job F: the reused landing buffer reads what .cpu() reads, bit for bit
+        dev = self._gather_kv(self._i64(free_local[:C]))
+        want = self._dev_kv_to_cpu_u8(dev)
+        got = self._d2h_rows(dev)
+        self._hold.clear()
+        if not (torch.equal(got, want) and torch.equal(want, rnd)):
+            bad.append(f"spill landing buffer: {int((got != want).any(dim=1).sum())} of {C} rows differ from "
+                       f".cpu() ({int((want != rnd).any(dim=1).sum())} of .cpu()'s from the source)")
         t = time.perf_counter()
         self.spill([(a[k], hb0 - C - k) for k in range(C)])
         out["spill_chunk_ms"] = (time.perf_counter() - t) * 1e3
@@ -374,17 +477,26 @@ class HostKV:
                 bad.append(f"kv {name}: {n} of {C} blocks differ; first row want {rnd[0, :16].tolist()} got "
                            f"{got[0, :16].tolist()}")
         self.free_ids([hb0 - k for k in range(3 * C)], [])
-        zeros = self._h2d(torch.zeros((C, self.unit_elems), dtype=torch.bfloat16))
+        z_cpu = self._kv_cpu_payload(torch.zeros((C, self.unit_bytes), dtype=torch.uint8))
+        zeros = self._kv_to_dev(z_cpu, hold=True)
         for blocks in (free_local[:C], free_local[C:2 * C]):  # leave the blocks as fresh pools are: zeros
-            self._hold.append(zeros)
-            self._sync(self._scatter(self.kv_pools, self._i64(blocks), zeros))
+            if isinstance(zeros, list):
+                self._hold.extend(zeros)
+            else:
+                self._hold.append(zeros)
+            self._sync(self._scatter_kv(self._i64(blocks), zeros))
+        # the reused buffer (holding the random rows) takes the zeroed blocks' bytes
+        got = self._d2h_rows(self._gather_kv(self._i64(free_local[:C])))
+        self._hold.clear()
+        if bool(got.any()):
+            bad.append(f"spill landing buffer reuse: {int(got.any(dim=1).sum())} of {C} rows keep stale bytes")
         # state: random bytes (finite floats) -> slot a -> host -> slot b -> host (and the bank path)
         sa, sb = slots
         parts = []
         for g, nb in zip(self.slot_groups, self.state_parts):
-            x = torch.randint(0, 256, (nb,), dtype=torch.uint8, generator=gen).view(g[0].dtype)
-            x[~torch.isfinite(x)] = 0
-            parts.append(x.view(torch.uint8))
+            x = torch.randint(0, 256, (nb,), dtype=torch.uint8, generator=gen)
+            _sanitize_finite_u8(x, g[0].dtype)
+            parts.append(x)
         ref = torch.cat(parts)
         u = self._take(self.state_units)
         self._put_bytes(u, ref)

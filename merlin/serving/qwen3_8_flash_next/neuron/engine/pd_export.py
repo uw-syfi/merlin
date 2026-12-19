@@ -79,6 +79,7 @@ from __future__ import annotations
 
 import collections
 import time
+import weakref
 
 import torch
 
@@ -91,6 +92,93 @@ RATIO = 4  # tokens per compressed indexer group (ops/qsa.RATIO)
 KINDS = ("k", "v", "comp")  # the block rows a record carries (the raw-key ring travels as open_keys)
 CHUNK = 64  # blocks per gather / scatter launch (static shape; short chunks padded with the NULL block 0)
 OPEN_MAX = 4  # open-key rows per launch (<= 3 used; padding writes zeros into distinct NULL-block ring slots)
+# Bulk-packed hand-off copies (EngineConfig.pd_bulk_io; the served deployment's pools set it): same-dtype pools packed
+# into 1D pool-major flat device tensors (as host_kv._group_by_dtype, no bitcast), so a KV chunk takes 1 H2D / D2H
+# copy instead of 39, the open raw keys 1 instead of 13 and the state 2 (1 when uniform) instead of 73, and the F3
+# comp_slot scatter and the index rows fuse into one launch and one index copy. The record (pd_wire) is the same, bit
+# for bit. pd_bulk_io False: the per-tensor regions, main's hand-off. The sync hand-off (export_request /
+# import_request / sync_comp_slot_from_paged) and the async one (ImportStager, export_begin, ExportPacker) read the
+# field. With it, ImportStager also packs a round's host staging on a HostPlane worker into host slot (step + 1) %
+# HOST_PACK_SLOTS while step N runs on the NeuronCore (`prefetch`); the device staging stays 2 sets (no extra HBM).
+HOST_PACK_SLOTS = 3
+
+
+def _bulk_io(eng) -> bool:
+    """EngineConfig.pd_bulk_io: the hand-off's copies bulk-packed (False: the per-tensor regions). An engine shell
+    without the field (the CPU tests') takes the per-tensor regions."""
+    return bool(getattr(eng.ecfg, "pd_bulk_io", False))
+
+
+def _close_plane(plane) -> None:
+    if plane is not None:
+        try:
+            plane.close()
+        except Exception:  # noqa: BLE001 - best-effort cleanup in finalizer
+            pass
+
+
+def _pack_plan(pools: list, *, is_ring: bool = False) -> list[dict]:
+    """Group `pools` by dtype in deterministic `str(dtype)` order (as host_kv._group_by_dtype) and precompute per-pool
+    1D pool-major slice metadata."""
+    by: dict = {}
+    for idx, p in enumerate(pools):
+        by.setdefault(p.dtype, []).append((idx, p))
+    plan = []
+    for dt in sorted(by, key=str):
+        items = by[dt]
+        g_idx = [i for i, _ in items]
+        g_pools = [p for _, p in items]
+        if is_ring:
+            row_shapes = [(p.shape[2],) for p in g_pools]
+            row_elems = [p.shape[2] for p in g_pools]
+        else:
+            row_shapes = [tuple(p.shape[1:]) for p in g_pools]
+            row_elems = [p[0].numel() for p in g_pools]
+        plan.append(dict(
+            dtype=dt, pools=g_pools, indices=g_idx,
+            row_shapes=row_shapes, row_elems=row_elems,
+            total_row_elems=sum(row_elems),
+        ))
+    return plan
+
+
+def _get_hbuf(eng, key: str, shape: tuple, dtype) -> torch.Tensor:
+    """Borrow a reused per-engine CPU landing buffer (avoids > 4 MiB fresh mmap / minor page faults on bulk D2H)."""
+    pool = eng.__dict__.setdefault("_pd_hbufs", {})
+    lst = pool.setdefault((key, shape, dtype), [])
+    return lst.pop() if lst else torch.empty(shape, dtype=dtype)
+
+
+def _put_hbuf(eng, key: str, buf: torch.Tensor) -> None:
+    pool = eng.__dict__.setdefault("_pd_hbufs", {})
+    lst = pool.setdefault((key, tuple(buf.shape), buf.dtype), [])
+    if len(lst) < 2:
+        lst.append(buf)
+
+
+def _pack_flat_into(h_flat: torch.Tensor, grp: dict, sources: list, N: int, n: int, hi: int, *,
+                    src_row0: int = 0) -> None:
+    """Pack leading `n` rows of each pool in `grp` from `sources[orig_i][src_row0:src_row0 + n]` into 1D pool-major
+    host buffer `h_flat` (width `N` per pool), zeroing tail rows `[n, hi)` when `hi > n`."""
+    off = 0
+    for orig_i, sh, w in zip(grp["indices"], grp["row_shapes"], grp["row_elems"]):
+        if n > 0:
+            x = sources[orig_i][src_row0:src_row0 + n]
+            h_flat[off:off + n * w].view((n,) + sh).copy_(x)
+        if hi > n:
+            h_flat[off + n * w:off + hi * w].zero_()
+        off += N * w
+
+
+def _unpack_flat(h_flat: torch.Tensor, grp: dict, N: int, n: int, *, copy: bool = False) -> list[tuple[int, torch.Tensor]]:
+    """Extract `[(orig_pool_idx, tensor[n, *row_shape]), ...]` from 1D pool-major `h_flat` (width `N` per pool)."""
+    out = []
+    off = 0
+    for orig_i, sh, w in zip(grp["indices"], grp["row_shapes"], grp["row_elems"]):
+        t = h_flat[off:off + n * w].view((n,) + sh)
+        out.append((orig_i, t.clone() if copy else t))
+        off += N * w
+    return out
 
 
 # ---- regions (compiled once per engine: pure index copies)
@@ -118,6 +206,143 @@ def ring_put(rings: list, blk, slot, rows: list):
     return blk + 0
 
 
+def comp_slot_put(cs_pools: list, slot_idx, lb_idx, rows: list):
+    """In-place 2-index put into F3 `comp_slot [S_COMP, MAX_NLB, 8, 128]`: `cs_pools[i][slot_idx, lb_idx] = rows[i]`.
+    Padding entries use `slot_idx = 0, lb_idx = 0` (pad slot 0) with zero rows (never aliases via `.view(-1)`)."""
+    for p, x in zip(cs_pools, rows):
+        p[slot_idx, lb_idx] = x
+    return lb_idx + 0
+
+
+def comp_slot_fill(comp_pools: list, cs_pools: list, src_idx, dst_slot, dst_lb):
+    """Device-to-device gather `comp_pools[i][src_idx] -> cs_pools[i][dst_slot, dst_lb]` (zero host copy).
+    Used for retained-prefix hits (`c0 > 0`), prefix forks, and decode-engine prefill chunks."""
+    for cp, cs in zip(comp_pools, cs_pools):
+        cs[dst_slot, dst_lb] = cp[src_idx]
+    return dst_lb + 0
+
+
+def comp_slot_fill_idx3(comp_pools: list, cs_pools: list, idx3):
+    """Same as `comp_slot_fill` with `(src_idx, dst_slot, dst_lb)` packed in `idx3 [3, C]` (1 H2D index copy)."""
+    src_idx, dst_slot, dst_lb = idx3[0], idx3[1], idx3[2]
+    for cp, cs in zip(comp_pools, cs_pools):
+        cs[dst_slot, dst_lb] = cp[src_idx]
+    return dst_lb + 0
+
+
+def rows_take_bulk(groups: list, idx):
+    """Rows `idx [n]` of every same-dtype pool group -> tuple of 1D pool-major flat tensors (1 per dtype)."""
+    return tuple(torch.cat([p[idx].reshape(-1) for p in g], dim=0) for g in groups)
+
+
+def rows_put_bulk(groups: list, idx, flats: list):
+    """Inverse of `rows_take_bulk`, in place: 1D pool-major `flats` into rows `idx [n]` of every pool."""
+    n = idx.shape[0]
+    for g, flat in zip(groups, flats):
+        off = 0
+        for p in g:
+            sz = n * p[0].numel()
+            p[idx] = flat[off:off + sz].reshape((n,) + tuple(p.shape[1:]))
+            off += sz
+    return idx + 0
+
+
+def rows_put_cs_bulk(groups: list, cs_pools: list, idx3, flats: list):
+    """Fused bulk KV + F3 `comp_slot` scatter: writes all pools in `groups` at `idx3[0]` and simultaneously writes
+    every `comp` pool (`ndim == 3`, in layer order matching `cs_pools`) into `cs_pools[ci][idx3[1], idx3[2]]`."""
+    idx, cs_slot, cs_lb = idx3[0], idx3[1], idx3[2]
+    n = idx.shape[0]
+    ci = 0
+    for g, flat in zip(groups, flats):
+        off = 0
+        for p in g:
+            sz = n * p[0].numel()
+            val = flat[off:off + sz].reshape((n,) + tuple(p.shape[1:]))
+            p[idx] = val
+            if p.ndim == 3:
+                cs_pools[ci][cs_slot, cs_lb] = val
+                ci += 1
+            off += sz
+    assert ci == len(cs_pools), (ci, len(cs_pools))
+    return idx + 0
+
+
+def state_take_bulk(groups: list, src):
+    """State row `src [1]` of every same-dtype state pool group -> tuple of 1D flat tensors (1 per dtype)."""
+    return tuple(torch.cat([p[src].reshape(-1) for p in g], dim=0) for g in groups)
+
+
+def state_put_bulk(groups: list, dst, flats: list):
+    """Inverse of `state_take_bulk`, in place: 1D `flats` into state row `dst [1]` of every pool."""
+    for g, flat in zip(groups, flats):
+        off = 0
+        for p in g:
+            w = p[0].numel()
+            p[dst] = flat[off:off + w].reshape((1,) + tuple(p.shape[1:]))
+            off += w
+    return dst + 0
+
+
+def ring_take_bulk(groups: list, blk_slot):
+    """Ring entries `(blk_slot[0], blk_slot[1])` of every same-dtype raw-key ring [NB, R, 128] -> tuple of 1D
+    pool-major flat tensors (1 per dtype)."""
+    blk, slot = blk_slot[0], blk_slot[1]
+    return tuple(torch.cat([p[blk, slot].reshape(-1) for p in g], dim=0) for g in groups)
+
+
+def ring_put_bulk(groups: list, blk_slot, flats: list):
+    """Inverse of `ring_take_bulk`, in place (2-index put)."""
+    blk, slot = blk_slot[0], blk_slot[1]
+    n = blk.shape[0]
+    for g, flat in zip(groups, flats):
+        off = 0
+        for p in g:
+            w = p.shape[2]
+            sz = n * w
+            p[blk, slot] = flat[off:off + sz].reshape(n, w)
+            off += sz
+    return blk + 0
+
+
+def final_put_g1_bulk(conv_pools: list, conv_flat, other_groups: list, other_flats: list,
+                      win_pools: list, perm, raw_groups: list, blk_slot, raw_flats: list, dst):
+    """Fused decode final import scatter (3 NEFFs -> 1 NEFF): writes open raw keys into `raw_groups` at `blk_slot`,
+    scatters `conv_flat` into `conv_pools[dst]` AND populates `win_pools[dst, :3]` directly from `conv_flat` (zero
+    HBM read-after-write on `gdn_conv`), and scatters remaining state pools (`gdn_ssm`, `ple_conv`) from `other_flats`
+    into `other_groups[dst]`. Non-open finals pass NULL block 0 with distinct ring slots and zero `raw_flats` so one
+    compiled shape covers both open and non-open finals."""
+    blk, slot = blk_slot[0], blk_slot[1]
+    n_raw = blk.shape[0]
+    for g, flat in zip(raw_groups, raw_flats):
+        off = 0
+        for p in g:
+            w = p.shape[2]
+            sz = n_raw * w
+            p[blk, slot] = flat[off:off + sz].reshape(n_raw, w)
+            off += sz
+    sl = dst.reshape(-1)
+    off = 0
+    for cp, wp in zip(conv_pools, win_pools):
+        w = cp[0].numel()
+        val = conv_flat[off:off + w].reshape((1,) + tuple(cp.shape[1:]))
+        cp[sl] = val
+        taps = val.index_select(1, perm)  # [1, C, 3]
+        wp[sl] = torch.cat([taps.transpose(1, 2).to(wp.dtype), wp.index_select(0, sl)[:, 3:]], 1)
+        off += w
+    for g, flat in zip(other_groups, other_flats):
+        off = 0
+        for p in g:
+            w = p[0].numel()
+            p[sl] = flat[off:off + w].reshape((1,) + tuple(p.shape[1:]))
+            off += w
+    return dst + 0
+
+
+def _has_comp_slot(pools: dict) -> bool:
+    qk = _qsa_keys(pools)
+    return bool(qk) and ("comp_slot" in pools[qk[0]])
+
+
 def _layer_name(key: str) -> str:
     return key.split(".", 1)[1]  # "qsa_cache.L3" -> "L3"
 
@@ -135,6 +360,8 @@ def _state_keys(pools: dict) -> list[str]:
     """The record's state pools (pd_wire.STATE_POOLS: GDN conv / ssm, PLE conv). Decode G1's gdn_win / gdn_pend are
     the importer's own: the window is rebuilt from the imported conv (`g1_windows`), the pending record starts empty."""
     return sorted((k for k in pools if k.startswith(STATE_POOLS)), key=lambda k: (_layer_order(k), k))
+
+
 
 
 def _record_state(eng, key: str, t):
@@ -192,10 +419,59 @@ def _state_slot(key: str) -> tuple[str, str, str]:
 def _regions(eng, compile_fn) -> dict:
     reg = eng.__dict__.get("_pd_regions")
     if reg is None:
-        reg = eng._pd_regions = {n: compile_fn(f) for n, f in (("take", rows_take), ("put", rows_put),
-                                                                 ("ring_take", ring_take), ("ring_put", ring_put),
-                                                                 ("g1_win", g1_windows))}
+        reg = eng._pd_regions = {n: compile_fn(f) for n, f in (
+            ("take", rows_take), ("put", rows_put),
+            ("ring_take", ring_take), ("ring_put", ring_put),
+            ("g1_win", g1_windows),
+            ("cs_put", comp_slot_put), ("cs_fill", comp_slot_fill),
+            ("take_bulk", rows_take_bulk), ("put_bulk", rows_put_bulk),
+            ("put_cs_bulk", rows_put_cs_bulk), ("cs_fill_idx3", comp_slot_fill_idx3),
+            ("st_take_bulk", state_take_bulk), ("st_put_bulk", state_put_bulk),
+            ("ring_take_bulk", ring_take_bulk), ("ring_put_bulk", ring_put_bulk),
+            ("final_put_g1_bulk", final_put_g1_bulk),
+        )}
     return reg
+
+
+def sync_comp_slot_from_paged(eng, r, j0: int, j1: int, *, compile_fn, wait_fn=None, chunk: int = CHUNK) -> None:
+    """Populate `comp_slot[r.comp_slot, j // S]` from paged `comp[r.blocks[j] // S]` for this shard's logical blocks
+    `j in [j0, j1)` via compiled fixed-chunk D2D `cs_fill` (zero host copies; no-op if `comp_slot` is off)."""
+    if r.group != eng.own or not getattr(r, "comp_slot", 0):
+        return
+    pools = eng.state.pools
+    if not _has_comp_slot(pools):
+        return
+    S, s = eng.kv_shards, eng.kv_shard
+    own = _own_blocks(j0, j1, S, s)
+    if not own:
+        return
+    qk = _qsa_keys(pools)
+    comp_pools = [pools[k]["comp"] for k in qk]
+    cs_pools = [pools[k]["comp_slot"] for k in qk]
+    max_nlb = cs_pools[0].shape[1]
+    local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own]
+    lbs = [j // S if S > 1 else j for j in own]
+    assert lbs[-1] < max_nlb, f"sync_comp_slot_from_paged: lb {lbs[-1]} >= MAX_NLB {max_nlb}"
+    reg = _regions(eng, compile_fn)
+    bulk = _bulk_io(eng)
+    out = None
+    for ci, c in enumerate(range(0, len(local), chunk)):
+        ids = local[c:c + chunk]
+        lb_c = lbs[c:c + chunk]
+        n = len(ids)
+        pad = chunk - n
+        if bulk:
+            idx3 = eng._h2d(torch.tensor([ids + [0] * pad, [r.comp_slot] * n + [0] * pad, lb_c + [0] * pad],
+                                         dtype=torch.int64))
+            out = reg["cs_fill_idx3"](comp_pools, cs_pools, idx3)
+        else:
+            src_idx = eng._h2d(torch.tensor(ids + [0] * pad, dtype=torch.int64))
+            dst_slot = eng._h2d(torch.tensor([r.comp_slot] * n + [0] * pad, dtype=torch.int64))
+            dst_lb = eng._h2d(torch.tensor(lb_c + [0] * pad, dtype=torch.int64))
+            out = reg["cs_fill"](comp_pools, cs_pools, src_idx, dst_slot, dst_lb)
+        _launched(eng)
+        if wait_fn is not None and ((ci + 1) % 16 == 0 or c + chunk >= len(local)):
+            wait_fn(out)
 
 
 def _launched(eng):
@@ -381,40 +657,98 @@ def import_request(eng, rec: dict, *, group: int | None = None, r=None, rid=None
         S = eng.kv_shards
         pools = eng.state.pools
         reg = _regions(eng, compile_fn)
+        bulk = _bulk_io(eng)
         qk, names, local, rows = _import_rows(eng, rec, r)
+        has_cs = _has_comp_slot(pools) and getattr(r, "comp_slot", 0) > 0
+        cs_pools = [pools[k]["comp_slot"] for k in qk] if has_cs else []
+        own_lb = ([j // S if S > 1 else j for j in rec["kv"][names[0]]["block_pos"].tolist()]
+                  if (has_cs and names) else [])
+        if has_cs and prefix is not None and m["c0"] > 0:
+            sync_comp_slot_from_paged(eng, r, 0, m["c0"] // BLOCK, compile_fn=compile_fn, wait_fn=wait_fn, chunk=chunk)
         kv_pools = [pools[k][kind] for k in qk for kind in KINDS]
-        for c in range(0, len(local), chunk):
-            ids = local[c:c + chunk]
-            n = len(ids)
-            pad = chunk - n
-            idx = eng._h2d(torch.tensor(ids + [0] * pad, dtype=torch.int64))  # padding: zeros into the NULL block
-            part = [eng._h2d(torch.cat([x[c:c + n], x.new_zeros((pad,) + tuple(x.shape[1:]))]) if pad else
-                             x[c:c + n].contiguous()) for x in rows]
-            out = reg["put"](kv_pools, idx, part)
-            _launched(eng)
-            if wait_fn is not None:
-                wait_fn(out)  # the staged rows stay referenced until the scatter has read them
+        if bulk:
+            kv_plan = _pack_plan(kv_pools)
+            kv_groups = [g["pools"] for g in kv_plan]
+            h_kv = [torch.zeros(chunk * g["total_row_elems"], dtype=g["dtype"]) for g in kv_plan]
+            hi_kv = 0
+            for c in range(0, len(local), chunk):
+                ids = local[c:c + chunk]
+                n = len(ids)
+                pad = chunk - n
+                for h_flat, grp in zip(h_kv, kv_plan):
+                    _pack_flat_into(h_flat, grp, rows, chunk, n, hi_kv, src_row0=c)
+                hi_kv = n
+                flats = [eng._h2d(h_flat) for h_flat in h_kv]
+                if has_cs:
+                    idx3 = eng._h2d(torch.tensor(
+                        [ids + [0] * pad, [r.comp_slot] * n + [0] * pad, own_lb[c:c + n] + [0] * pad],
+                        dtype=torch.int64))
+                    out = reg["put_cs_bulk"](kv_groups, cs_pools, idx3, flats)
+                else:
+                    idx = eng._h2d(torch.tensor(ids + [0] * pad, dtype=torch.int64))
+                    out = reg["put_bulk"](kv_groups, idx, flats)
+                _launched(eng)
+                if wait_fn is not None:
+                    wait_fn(out)
+        else:
+            for c in range(0, len(local), chunk):
+                ids = local[c:c + chunk]
+                n = len(ids)
+                pad = chunk - n
+                idx = eng._h2d(torch.tensor(ids + [0] * pad, dtype=torch.int64))  # padding: zeros into the NULL block
+                part = [eng._h2d(torch.cat([x[c:c + n], x.new_zeros((pad,) + tuple(x.shape[1:]))]) if pad else
+                                 x[c:c + n].contiguous()) for x in rows]
+                out = reg["put"](kv_pools, idx, part)
+                _launched(eng)
+                if has_cs:
+                    slot_v = eng._h2d(torch.tensor([r.comp_slot] * n + [0] * pad, dtype=torch.int64))
+                    lb_v = eng._h2d(torch.tensor(own_lb[c:c + n] + [0] * pad, dtype=torch.int64))
+                    out = reg["cs_put"](cs_pools, slot_v, lb_v, part[2::3])
+                    _launched(eng)
+                if wait_fn is not None:
+                    wait_fn(out)  # the staged rows stay referenced until the scatter has read them
         ok = rec["open_keys"]
         n = len(ok[names[0]]["pos"]) if names else 0
         if n:
             pos = ok[names[0]]["pos"].tolist()
             R = pools[qk[0]]["raw"].shape[1]  # the importer's ring: key p goes to slot p % R (4 -> 8: p % 8)
             lb = r.blocks[pos[0] // BLOCK] // S if S > 1 else r.blocks[pos[0] // BLOCK]
-            blk = eng._h2d(torch.tensor([lb] * n + [0] * (OPEN_MAX - n), dtype=torch.int64))
-            slot = eng._h2d(torch.tensor([p % R for p in pos] + list(range(n, OPEN_MAX)), dtype=torch.int64))
-            raws = [eng._h2d(torch.cat([ok[L]["raw"], ok[L]["raw"].new_zeros(OPEN_MAX - n, ok[L]["raw"].shape[1])]))
-                    for L in names]
-            out = reg["ring_put"]([pools[k]["raw"] for k in qk], blk, slot, raws)
+            raw_pools = [pools[k]["raw"] for k in qk]
+            if bulk:
+                raw_plan = _pack_plan(raw_pools, is_ring=True)
+                raw_src = [ok[L]["raw"] for L in names]
+                h_raw = [torch.zeros(OPEN_MAX * g["total_row_elems"], dtype=g["dtype"]) for g in raw_plan]
+                for h_flat, grp in zip(h_raw, raw_plan):
+                    _pack_flat_into(h_flat, grp, raw_src, OPEN_MAX, n, 0)
+                blk_slot = eng._h2d(torch.tensor(
+                    [[lb] * n + [0] * (OPEN_MAX - n), [p % R for p in pos] + list(range(n, OPEN_MAX))],
+                    dtype=torch.int64))
+                out = reg["ring_put_bulk"]([g["pools"] for g in raw_plan], blk_slot, [eng._h2d(h) for h in h_raw])
+            else:
+                blk = eng._h2d(torch.tensor([lb] * n + [0] * (OPEN_MAX - n), dtype=torch.int64))
+                slot = eng._h2d(torch.tensor([p % R for p in pos] + list(range(n, OPEN_MAX)), dtype=torch.int64))
+                raws = [eng._h2d(torch.cat([ok[L]["raw"], ok[L]["raw"].new_zeros(OPEN_MAX - n, ok[L]["raw"].shape[1])]))
+                        for L in names]
+                out = reg["ring_put"](raw_pools, blk, slot, raws)
             _launched(eng)
             if wait_fn is not None:
                 wait_fn(out)
         sk = _state_keys(pools)
+        st_pools = [pools[k] for k in sk]
         dst = eng._h2d(torch.tensor([r.slot], dtype=torch.int64))
-        st = []
+        st_src = []
         for k in sk:
             sec, L, field = _state_slot(k)
-            st.append(eng._h2d(_pool_state(eng, k, rec[sec][L][field])[None].contiguous()))
-        out = reg["put"]([pools[k] for k in sk], dst, st)
+            st_src.append(_pool_state(eng, k, rec[sec][L][field])[None].contiguous())
+        if bulk:
+            st_plan = _pack_plan(st_pools)
+            h_st = [torch.empty(g["total_row_elems"], dtype=g["dtype"]) for g in st_plan]
+            for h_flat, grp in zip(h_st, st_plan):
+                _pack_flat_into(h_flat, grp, st_src, 1, 1, 0)
+            out = reg["st_put_bulk"]([g["pools"] for g in st_plan], dst, [eng._h2d(h) for h in h_st])
+        else:
+            st = [eng._h2d(x) for x in st_src]
+            out = reg["put"](st_pools, dst, st)
         _launched(eng)
         out = _g1_launch(eng, reg, dst) or out
         if wait_fn is not None:
@@ -434,7 +768,8 @@ class ImportJob:
     """One request's import under ImportStager (engine-owned; the caller schedules its chunks 0 .. n_chunks - 1 and
     then its final round)."""
 
-    __slots__ = ("r", "own", "n_chunks", "open", "local", "rows", "opos", "olb", "oraws", "state")
+    __slots__ = ("r", "own", "n_chunks", "n_pre_chunks", "open", "local", "own_lb", "pre_local", "pre_lb", "rows",
+                 "opos", "olb", "oraws", "state")
 
 
 class ImportStager:
@@ -456,19 +791,35 @@ class ImportStager:
     pools hold the same bytes after the final round. Equal launch counts on the group's cores: every core runs
     import_chunks() chunk puts (a core whose shard owns fewer blocks runs all-NULL chunks: zeros into block 0) and, when
     c1 opens a compressed group, one ring_put (cores without the open keys: the all-padding launch), then the state put.
+    With F3's comp_slot pools, each chunk's put is followed by its comp_slot put, and the chunks of a retained prefix
+    (rows the decode pool already holds) fill comp_slot from the paged comp rows on the device instead.
+
+    Bulk (EngineConfig.pd_bulk_io, `bulk`; the served deployment's pools): import_request's bulk regions instead, a
+    flat [chunk x row] staging buffer per KV dtype group (and the index rows) per chunk and one flat buffer per state
+    and raw-key dtype group in the final (with G1 windows the final round is one fused launch), the same bytes in the
+    pools; `prefetch` packs the next round's host buffers on a HostPlane worker (HOST_PACK_SLOTS host slots) and
+    `issue` packs a round itself when no prefetch of it is ready. Without it (main's): the per-tensor regions above,
+    and `prefetch` does nothing.
     """
 
     def __init__(self, eng, per_step: int, *, compile_fn, wait_fn=None, chunk: int = CHUNK):
         self.eng, self.per_step, self.chunk, self.wait_fn = eng, per_step, chunk, wait_fn
         self.compile_fn = compile_fn
+        self.bulk = _bulk_io(eng)
         pools = eng.state.pools
         self.qk = _qsa_keys(pools)
         self.names = [_layer_name(k) for k in self.qk]
         self.kv_pools = [pools[k][kind] for k in self.qk for kind in KINDS]
+        self.has_cs = _has_comp_slot(pools)
+        self.comp_pools = [pools[k]["comp"] for k in self.qk] if self.has_cs else []
+        self.cs_pools = [pools[k]["comp_slot"] for k in self.qk] if self.has_cs else []
         self.sk = _state_keys(pools)
         self.st_pools = [pools[k] for k in self.sk]
         self.raw_pools = [pools[k]["raw"] for k in self.qk]
         self.R = self.raw_pools[0].shape[1] if self.raw_pools else 0
+        self.wk = sorted((k for k in pools if k.startswith("gdn_win.")), key=lambda k: (_layer_order(k), k))
+        self.has_g1 = bool(self.wk) and len({pools["gdn_conv." + k[len("gdn_win."):]].dtype for k in self.wk}) == 1
+        self.win_pools = [pools[k] for k in self.wk] if self.has_g1 else []
         self.reg = _regions(eng, compile_fn)
         dev = (self.kv_pools or self.st_pools)[0].device
 
@@ -477,18 +828,82 @@ class ImportStager:
 
         C = chunk
         self.sets = []
-        for _ in range(2):
-            chunks = [dict(idx=dz((C,), torch.int64), rows=[dz((C,) + tuple(p.shape[1:]), p.dtype)
-                                                              for p in self.kv_pools]) for _ in range(per_step)]
-            fin = dict(dst=dz((1,), torch.int64), st=[dz((1,) + tuple(p.shape[1:]), p.dtype) for p in self.st_pools],
-                       blk=dz((OPEN_MAX,), torch.int64), slot=dz((OPEN_MAX,), torch.int64),
-                       raws=[dz((OPEN_MAX, p.shape[2]), p.dtype) for p in self.raw_pools])
-            self.sets.append(dict(chunks=chunks, fin=fin))
+        self._plane = None
+        self._plane_fin = None
+        self._pref = [None] * HOST_PACK_SLOTS
+        if self.bulk:
+            self.kv_plan = _pack_plan(self.kv_pools)
+            self.kv_groups = [g["pools"] for g in self.kv_plan]
+            if self.has_g1:
+                conv_keys = ["gdn_conv." + k[len("gdn_win."):] for k in self.wk]
+                conv_idx = [self.sk.index(k) for k in conv_keys]
+                conv_set = set(conv_idx)
+                conv_pools = [pools[k] for k in conv_keys]
+                self.conv_plan = dict(
+                    dtype=conv_pools[0].dtype,
+                    pools=conv_pools,
+                    indices=conv_idx,
+                    row_shapes=[tuple(p.shape[1:]) for p in conv_pools],
+                    row_elems=[p[0].numel() for p in conv_pools],
+                    total_row_elems=sum(p[0].numel() for p in conv_pools),
+                )
+                other_by: dict = {}
+                for i, p in enumerate(self.st_pools):
+                    if i not in conv_set:
+                        other_by.setdefault(p.dtype, []).append((i, p))
+                self.other_st_plan = []
+                for dt in sorted(other_by, key=str):
+                    items = other_by[dt]
+                    g_pools = [p for _, p in items]
+                    self.other_st_plan.append(dict(
+                        dtype=dt,
+                        pools=g_pools,
+                        indices=[i for i, _ in items],
+                        row_shapes=[tuple(p.shape[1:]) for p in g_pools],
+                        row_elems=[p[0].numel() for p in g_pools],
+                        total_row_elems=sum(p[0].numel() for p in g_pools),
+                    ))
+                self.other_st_groups = [g["pools"] for g in self.other_st_plan]
+                self.st_plan = [self.conv_plan] + self.other_st_plan
+            else:
+                self.conv_plan = None
+                self.other_st_plan = None
+                self.other_st_groups = None
+                self.st_plan = _pack_plan(self.st_pools)
+            self.st_groups = [g["pools"] for g in self.st_plan]
+            self.raw_plan = _pack_plan(self.raw_pools, is_ring=True)
+            self.raw_groups = [g["pools"] for g in self.raw_plan]
+            idx_shape = (3, C) if self.has_cs else (C,)
+            for _ in range(2):
+                chunks = [dict(idx=dz(idx_shape, torch.int64),
+                               flats=[dz((C * g["total_row_elems"],), g["dtype"]) for g in self.kv_plan])
+                          for _ in range(per_step)]
+                fin = dict(dst=dz((1,), torch.int64),
+                           st_flats=[dz((g["total_row_elems"],), g["dtype"]) for g in self.st_plan],
+                           blk_slot=dz((2, OPEN_MAX), torch.int64),
+                           raw_flats=[dz((OPEN_MAX * g["total_row_elems"],), g["dtype"]) for g in self.raw_plan])
+                self.sets.append(dict(chunks=chunks, fin=fin))
+            self._h_kv = [[None] * per_step for _ in range(HOST_PACK_SLOTS)]
+            self._h_kv_hi = [[0] * per_step for _ in range(HOST_PACK_SLOTS)]
+            self._h_raw = [None] * HOST_PACK_SLOTS
+            self._h_raw_hi = [0] * HOST_PACK_SLOTS
+            self._h_st = [None] * HOST_PACK_SLOTS
+        else:
+            for _ in range(2):
+                chunks = [dict(idx=dz((C,), torch.int64), rows=[dz((C,) + tuple(p.shape[1:]), p.dtype)
+                                                                  for p in self.kv_pools],
+                               **({"cs_slot": dz((C,), torch.int64), "cs_lb": dz((C,), torch.int64)}
+                                  if self.has_cs else {})) for _ in range(per_step)]
+                fin = dict(dst=dz((1,), torch.int64), st=[dz((1,) + tuple(p.shape[1:]), p.dtype) for p in self.st_pools],
+                           blk=dz((OPEN_MAX,), torch.int64), slot=dz((OPEN_MAX,), torch.int64),
+                           raws=[dz((OPEN_MAX, p.shape[2]), p.dtype) for p in self.raw_pools])
+                self.sets.append(dict(chunks=chunks, fin=fin))
         self.pad = [[None] * per_step for _ in range(2)]  # host [C, ...] rows per pool kind; zeros past `hi`
         self.pad_hi = [[0] * per_step for _ in range(2)]
         self.hold = [[], []]
         self.last = None
-        self.chunk_bytes = sum(C * p[0].numel() * p.element_size() for p in self.kv_pools) + 8 * C
+        self.chunk_bytes = sum(C * p[0].numel() * p.element_size() for p in self.kv_pools) + (
+            24 * C if self.has_cs else 8 * C)
         self.final_bytes = (sum(p[0].numel() * p.element_size() for p in self.st_pools) + 8 * (1 + 2 * OPEN_MAX)
                             + sum(OPEN_MAX * p.shape[2] * p.element_size() for p in self.raw_pools))
         self.staging_bytes = 2 * (per_step * self.chunk_bytes + self.final_bytes)
@@ -502,12 +917,25 @@ class ImportStager:
         r = _import_book(eng, m, group, None, rid, prefix)
         job = ImportJob()
         job.r, job.own = r, r.group == eng.own
-        job.n_chunks = import_chunks(m["c0"], m["c1"], eng.kv_shards, self.chunk)
+        n_delta = import_chunks(m["c0"], m["c1"], eng.kv_shards, self.chunk)
+        n_pre = import_chunks(0, m["c0"], eng.kv_shards, self.chunk) if (self.has_cs and m["c0"] > 0) else 0
+        job.n_pre_chunks = n_pre
+        job.n_chunks = n_pre + n_delta
         job.open = bool(open_positions(m["c1"]))
-        job.local = job.rows = job.opos = job.olb = job.oraws = job.state = None
+        job.local = job.own_lb = job.pre_local = job.pre_lb = job.rows = None
+        job.opos = job.olb = job.oraws = job.state = None
         if job.own:
             S = eng.kv_shards
             _, names, job.local, job.rows = _import_rows(eng, rec, r)
+            if self.has_cs:
+                own_delta = rec["kv"][names[0]]["block_pos"].tolist() if names else []
+                job.own_lb = [j // S if S > 1 else j for j in own_delta]
+                if n_pre > 0:
+                    pre_own = _own_blocks(0, m["c0"] // BLOCK, S, eng.kv_shard)
+                    job.pre_local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in pre_own]
+                    job.pre_lb = [j // S if S > 1 else j for j in pre_own]
+                else:
+                    job.pre_local, job.pre_lb = [], []
             ok = rec["open_keys"]
             job.opos = ok[names[0]]["pos"].tolist() if names else []
             if job.opos:
@@ -541,6 +969,9 @@ class ImportStager:
         """Launch one round on the importing core: work [(job, c)] (chunk c of job; at most per_step), then finals
         [job] (at most one: its open keys and state). No wait. Returns (the last launch's output | None, bytes)."""
         assert len(work) <= self.per_step and len(finals) <= 1, (len(work), len(finals))
+
+
+
         eng, C = self.eng, self.chunk
         st = self.sets[parity]
         hold = self.hold[parity] = []  # this set's previous sources: consumed (the step in between was read back)
@@ -548,20 +979,45 @@ class ImportStager:
         for i, (job, c) in enumerate(work):
             assert job.own and 0 <= c < job.n_chunks, (job.own, c, job.n_chunks)
             slot = st["chunks"][i]
-            ids = job.local[c * C:(c + 1) * C]
+            if c < job.n_pre_chunks:
+                # Retained-prefix D2D gather into F3 `comp_slot` (zero host KV copy; equal launches across cores)
+                ids = job.pre_local[c * C:(c + 1) * C]
+                lbs = job.pre_lb[c * C:(c + 1) * C]
+                n = len(ids)
+                idx = torch.tensor(ids + [0] * (C - n), dtype=torch.int64)
+                cs_sl = torch.tensor([job.r.comp_slot] * n + [0] * (C - n), dtype=torch.int64)
+                cs_lb = torch.tensor(lbs + [0] * (C - n), dtype=torch.int64)
+                hold += [idx, cs_sl, cs_lb]
+                slot["idx"].copy_(idx)
+                slot["cs_slot"].copy_(cs_sl)
+                slot["cs_lb"].copy_(cs_lb)
+                out = self.reg["cs_fill"](self.comp_pools, self.cs_pools, slot["idx"], slot["cs_slot"], slot["cs_lb"])
+                _launched(eng)
+                continue
+            dc = c - job.n_pre_chunks
+            ids = job.local[dc * C:(dc + 1) * C]
             n = len(ids)
             idx = torch.tensor(ids + [0] * (C - n), dtype=torch.int64)  # padding: zeros into the NULL block
             hold.append(idx)
             slot["idx"].copy_(idx)
             if n == C:
-                src = [x[c * C:(c + 1) * C] for x in job.rows]
+                src = [x[dc * C:(dc + 1) * C] for x in job.rows]
             else:  # a short chunk, or an all-NULL one (this core's shard owns fewer blocks)
-                src = self._padded(parity, i, [x[c * C:c * C + n] for x in job.rows], n)
+                src = self._padded(parity, i, [x[dc * C:dc * C + n] for x in job.rows], n)
             hold.append(src)
             for d, x in zip(slot["rows"], src):
                 d.copy_(x)
             out = self.reg["put"](self.kv_pools, slot["idx"], slot["rows"])
             _launched(eng)
+            if self.has_cs:
+                lbs = job.own_lb[dc * C:(dc + 1) * C]
+                cs_sl = torch.tensor([job.r.comp_slot] * n + [0] * (C - n), dtype=torch.int64)
+                cs_lb = torch.tensor(lbs + [0] * (C - n), dtype=torch.int64)
+                hold += [cs_sl, cs_lb]
+                slot["cs_slot"].copy_(cs_sl)
+                slot["cs_lb"].copy_(cs_lb)
+                out = self.reg["cs_put"](self.cs_pools, slot["cs_slot"], slot["cs_lb"], slot["rows"][2::3])
+                _launched(eng)
             nbytes += self.chunk_bytes
         fin = st["fin"]
         for job in finals:
@@ -901,6 +1357,7 @@ class ExportPacker:
         self.stats = dict(items=0, pieces=0, read_s=0.0, max_piece_s=0.0, bytes=0)
         self.total = None
         self.copy_into = copy_into
+        self.bulk = bool(self.job.get("bulk", False))
         if m0["core"] is None:
             return
         c0, c1 = b["c0"], m0["c1"]
@@ -943,6 +1400,14 @@ class ExportPacker:
     def _take_parts(self) -> None:
         """Queue the KV chunks launched since the last call (export_more appends to the job's parts) at self.tick."""
         job = self.job
+        if self.bulk:
+            kv_plan = job["kv_plan"]
+            for n, outs, st in job["parts"]:
+                for grp, t in zip(kv_plan, outs):
+                    self.items.append(("kv", grp, t, (self.row0, n), self.tick, st))
+                self.row0 += n
+            job["parts"] = []
+            return
         nk = len(KINDS)
         for n, outs in job["parts"]:
             for i, t in enumerate(outs):
@@ -991,6 +1456,55 @@ class ExportPacker:
 
     def _item(self) -> None:
         kind, key, t, extra, _ = self.items.popleft()
+        if self.bulk:
+            grp = key
+            h = _get_hbuf(self.eng, kind, tuple(t.shape), t.dtype)
+            try:
+                h.copy_(t)
+                if kind == "kv":
+                    row0, rows = extra
+                    N = self.job["chunk"]
+                    nk = len(KINDS)
+                    tok, grp_edge = self._edge(row0, rows)
+                    tmask = gmask = None
+                    if tok or grp_edge:
+                        tmask, gmask = _kv_masks(self.own[row0:row0 + rows], self.c0, self.c1)
+                    off = 0
+                    for orig_i, sh, w in zip(grp["indices"], grp["row_shapes"], grp["row_elems"]):
+                        ln, k = self.names[orig_i // nk], KINDS[orig_i % nk]
+                        name = f"kv.{ln}.{k}"
+                        x = h[off:off + rows * w].view((rows,) + sh)
+                        self._write(name, row0, x)
+                        self.stats["bytes"] += x.numel() * x.element_size()
+                        if grp_edge if k == "comp" else tok:
+                            m = gmask if k == "comp" else tmask
+                            pos = self.at[name][0] + row0 * (w * x.element_size())
+                            dst = self.out[pos:pos + x.numel() * x.element_size()].view(rows, m.shape[1], -1)
+                            dst.masked_fill_(~m.view(rows, m.shape[1], 1), 0)
+                        self.rows[name] = self.rows.get(name, 0) + rows
+                        off += N * w
+                elif kind == "raw":
+                    n = extra
+                    off = 0
+                    for orig_i, sh, w in zip(grp["indices"], grp["row_shapes"], grp["row_elems"]):
+                        x = h[off:off + n * w].view((n,) + sh)
+                        self._write(f"raw.{self.names[orig_i]}.keys", 0, x, full=True)
+                        self.stats["bytes"] += x.numel() * x.element_size()
+                        off += OPEN_MAX * w
+                else:
+                    sk = self.job["sk"]
+                    off = 0
+                    for orig_i, sh, w in zip(grp["indices"], grp["row_shapes"], grp["row_elems"]):
+                        sk_key = sk[orig_i]
+                        sec, L, field = _state_slot(sk_key)
+                        x = _record_state(self.eng, sk_key, h[off:off + w].view(sh))
+                        self._write(f"{sec}.{_rec_layer(L)}.{field}", 0, x, full=True)
+                        self.stats["bytes"] += x.numel() * x.element_size()
+                        off += w
+            finally:
+                _put_hbuf(self.eng, kind, h)
+            self.stats["items"] += 1
+            return
         if kind == "kv":
             (n, k), (row0, rows) = key, extra
             name = f"kv.{n}.{k}"
@@ -1031,7 +1545,8 @@ class ExportPacker:
 
     def piece(self, budget_s: float, upto: float = float("inf")) -> bool:
         """Read launched items (those launched at a tick <= upto) for up to budget_s, at least one when one is
-        ready; True while launched items remain (ready or not)."""
+        ready; True while launched items remain (ready or not). In bulk mode, finite-budget calls read at most one
+        bulk item (one full 64-block chunk or state group, <= ~1.5 ms) so a between() hook never bursts."""
         if self.total is None:
             return False
         self._take_parts()
@@ -1039,8 +1554,9 @@ class ExportPacker:
             return bool(self.items)
         t0 = time.perf_counter()
         self._item()
-        while self.items and self.items[0][4] <= upto and time.perf_counter() - t0 < budget_s:
-            self._item()
+        if not (self.bulk and budget_s < float("inf")):
+            while self.items and self.items[0][4] <= upto and time.perf_counter() - t0 < budget_s:
+                self._item()
         d = time.perf_counter() - t0
         st = self.stats
         st["pieces"] += 1
