@@ -241,6 +241,9 @@ class PDRouter:
         self.debug_done: collections.deque = collections.deque(maxlen=512)
         self.route = None  # the last _place's reason
         self.host_guard = None  # the RAM guard's arithmetic and cap (send_host_cap), in the ready summary
+        # plan 164 late (FLASHNEXT_MALLOC_TRIM_THRESHOLD=late:B): the supervisor's per-process report of the trim
+        # threshold (host_budget.late_trim_report), in the ready summary; None (absent there) otherwise
+        self.malloc_late = None
 
     def attach(self, frontend, loop) -> None:
         self.frontend, self.loop = frontend, loop
@@ -284,6 +287,14 @@ class PDRouter:
         for k in self.prefill:
             self.inboxes[k].put(raw)
 
+    def send_malloc_late(self, threshold: int) -> None:
+        """Plan 164 late (host_budget.LATE_PREFIX): one record op "malloc" to every pool, prefill and decode, queued
+        behind the guard's host_cap and ahead of any request record (start_serving follows the supervisor's check):
+        every rank sets glibc's trim threshold at that exchange (pd_rank.LateTrim)."""
+        raw = json.dumps(dict(op="malloc", rid=0, trim_threshold=int(threshold)), separators=(",", ":")).encode()
+        for k in [*self.prefill, self.decode]:
+            self.inboxes[k].put(raw)
+
     def start_serving(self) -> None:
         now = time.monotonic()
         for k in self.heartbeat:
@@ -300,6 +311,8 @@ class PDRouter:
                               for k, info in sorted(self.ready_info.items())},
                        arena=self.alloc.stats() if self.alloc else None, first_token=self.first_token,
                        early_finish=self.early_finish, announce=self.announce, host_guard=self.host_guard)
+        if self.malloc_late is not None:  # plan 164 late: every process's trim threshold, checked before serving
+            summary["malloc_late"] = self.malloc_late
         if self.frontend is not None:
             self.frontend.set_ready_info(0, summary)
         for k, info in sorted(self.ready_info.items()):

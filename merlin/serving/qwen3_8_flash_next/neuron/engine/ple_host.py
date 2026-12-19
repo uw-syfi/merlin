@@ -30,6 +30,7 @@ from safetensors import safe_open
 
 from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8 as fp8_ops
 from merlin.serving.qwen3_8_flash_next.reference.weights import TEXT_PREFIX
+from merlin.serving.qwen3_8_flash_next.service import vma_split
 
 
 MADV_POPULATE_READ = 22  # Linux >= 5.14 (not in Python's mmap constants): prefault a mapping's page tables
@@ -90,6 +91,9 @@ class HostNgramTable:
             rows, dim = info["shape"]
             assert b - a == rows * dim, name
             self.shards.append(np.memmap(model_dir / fn, dtype=np.uint8, mode="r", offset=base + a, shape=(rows, dim)))
+        # plan 164: each shard's read-only mapping in FLASHNEXT_PD_ARENA_SPLIT_MB pieces, so a smaps_rollup walk of the
+        # populated table (FLASHNEXT_PLE_RESIDENT) yields between them (service/vma_split.py; off unless set)
+        self.vmas = [vma_split.split(s._mmap) for s in self.shards]
         self.shard_rows = self.shards[0].shape[0]
         self.dim = self.shards[0].shape[1]
         assert all(s.shape[0] == self.shard_rows for s in self.shards[:-1])

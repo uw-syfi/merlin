@@ -96,6 +96,7 @@ import time
 from collections import OrderedDict
 
 from .prefix_cache import (BLOCK, CLASS_COUNTERS, NGRAM_CTX, HostTier, PrefixCache, block_keys, check_ph,
+                           host_relink_of,
                            prefix_hashes, prefix_hashes_keys)
 from .scheduler import StepInfo, clip
 
@@ -148,7 +149,7 @@ class Seq:
     __slots__ = ("rid", "request_id", "prompt", "max_new", "ignore_eos", "eos", "temperature", "top_k", "top_p",
                  "seed", "affinity", "req", "group", "target", "why", "done_prompt", "n_out", "depth", "snap_S",
                  "branch_depth", "cuts", "cands", "turn", "arrival_best", "arrival_step", "host_path", "memo", "adm",
-                 "phash", "keys", "share", "share_b", "share_want", "share_cuts", "share_fol", "share_ix")
+                 "phash", "keys", "share", "share_b", "share_want", "share_cuts", "share_fol", "share_ix", "src")
 
     def __init__(self, rec: dict, step: int):
         self.rid = rec["rid"]
@@ -186,6 +187,10 @@ class Seq:
         # window grid; None until planned). As a leader: the depths it snapshots for followers and the followers
         # waiting for its admission. share_ix: its in-flight index hashes (None when not indexed)
         self.share = self.share_b = self.share_want = self.share_cuts = self.share_fol = self.share_ix = None
+        # plan 167 (relink on; None off): its own entries, whose blocks it holds from their entry into the list to
+        # its release: the one it restored from the device (at its admission), then its snapshots; insert(relink=)
+        # links the live host copies of those evicted (PrefixCache._relink_sources)
+        self.src = None
 
     @property
     def in_prefill(self):
@@ -314,6 +319,14 @@ class AgentXScheduler:
         if self.sched_rematch:
             for tr in self.tries:
                 tr.enable_log()
+        # plan 167 (FLASHNEXT_HOST_RELINK=1; prefix_cache module docstring "Relink"): a request's snapshots link the
+        # live host copies of its own evicted entries' blocks. relink_mode None: off; "on"; "off": turned off by a
+        # verify mismatch (pd_prefill_sched._relink_off: its inserts stay tolerant of a path off their twin)
+        self.relink_mode = None
+        if host_relink_of() and hl is not None:
+            self.relink_mode = "on"
+            for tr in self.tries:
+                tr.relink_on(0)
         # plan 105: host seconds of the boundary's walks and record work (local measurements, never read by a decision;
         # the P/D prefill step trace reports them per step): device re-walks of waiting requests' memos (rewalk_n of
         # them), the change-log filter (rematch), prefix hashes (phash) and block keys (keys) built, placement's walks
@@ -637,6 +650,8 @@ class AgentXScheduler:
                 self.counters["restores_bank"] += 1
             r = eng.new_request(group=g, rid=s.rid, prefix=entry)
             s.host_path = None
+        if self.relink_mode is not None:  # plan 167: the entry it shares blocks with (a device restore)
+            s.src = [] if entry is None else [entry]
         al.ensure_blocks(r, total)
         if entry is not None:
             tr.touch(entry, self.step_no)
@@ -968,8 +983,15 @@ class AgentXScheduler:
         slot = eng.snapshot(s.req, bank=bank)
         t3 = time.perf_counter()
         cw["snapshot"] += t3 - t2
-        e = tr.insert(s.req.blocks, s.prompt, t, slot, s.prompt[t - NGRAM_CTX:t], self.step_no, near=near,
-                      turn=s.turn, host_path=s.host_path, branch=is_branch, keys=s.keys)
+        if self.relink_mode is None:
+            e = tr.insert(s.req.blocks, s.prompt, t, slot, s.prompt[t - NGRAM_CTX:t], self.step_no, near=near,
+                          turn=s.turn, host_path=s.host_path, branch=is_branch, keys=s.keys)
+        else:  # plan 167: its evicted entries' host copies (none once a verify mismatch turned the relink off)
+            e = tr.insert(s.req.blocks, s.prompt, t, slot, s.prompt[t - NGRAM_CTX:t], self.step_no, near=near,
+                          turn=s.turn, host_path=s.host_path, branch=is_branch, keys=s.keys,
+                          relink=s.src if self.relink_mode == "on" else ())
+            if e is not None:
+                s.src.append(e)
         cw["insert"] += time.perf_counter() - t3
         assert e is not None, "snapshot insert failed after the duplicate check"
         c["snapshots"] += 1

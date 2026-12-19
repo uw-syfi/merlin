@@ -74,6 +74,14 @@ snapshots, host tier and isolation fan-out logic, unchanged (subclass), on plan 
   replicated decision (ready steps, batches, held entries, compositions) is unchanged. Diagnostics (own marks on a
   stager, FLASHNEXT_PD_KV_DIAG or FLASHNEXT_CPU_DIAG only): RESTORE_RANK_FIELDS in the rank rows, rank_spread's
   restore_* fields, async_restore's forced_slices / forced_steps (slices drained before their batch was due).
+- **Host relink** (plan 167, FLASHNEXT_HOST_RELINK=1, default off; prefix_cache module docstring "Relink"): a
+  snapshot's new nodes link the live host copies of its request's own evicted entries' blocks. With the census and
+  FLASHNEXT_HOST_RELINK_VERIFY_EVERY=N, every Nth relink is a byte-compared sample whose results ride the census row
+  (each once, ahead of the census'); every rank merges them from the same gathered rows (`_verify_merge`), and the
+  first mismatch logs one loud line (HOST RELINK VERIFY FAILED) and turns the relink off for the rest of the run on
+  every rank (with the verify on, a failed gather fails the pool). Stats `relink`: mode, kill, the trie counters
+  (relinks, conflicts, verify samples / pairs / resolved / equal / mismatch / void, open), computed blocks and the
+  censuses' duplicate and spilled blocks (the leader's).
 """
 
 from __future__ import annotations
@@ -91,7 +99,7 @@ from pathlib import Path
 from . import cpu_diag, host_budget, host_codec_ctl, place_census
 from .agentx_scheduler import AgentXScheduler, snapshot_depth
 from . import prefix_cache as PC
-from .prefix_cache import BLOCK, StepClock, host_census_of
+from .prefix_cache import BLOCK, StepClock, host_census_of, host_relink_verify_of
 from .pd_decode_sched import _pcts
 from .protocol import kv_diag_enabled
 from .scheduler import StepInfo
@@ -494,6 +502,7 @@ class PDPrefillScheduler(AgentXScheduler):
         self.codec_ctl = dict(usage=None, requests=collections.deque(maxlen=64), applied=collections.deque(maxlen=64),
                               pending=None, gathers=0)
         self._census_setup()
+        self._relink_verify_setup()
         self._bmark = dict(self.boundary)  # plan 105's timers at the previous step-trace row
 
     def _boundary_delta(self) -> dict:
@@ -1926,13 +1935,21 @@ class PDPrefillScheduler(AgentXScheduler):
             if host_codec_ctl.coded(self):
                 self._codec_gather()
         except Exception as e:  # noqa: BLE001
+            if self.relink_verify:  # plan 167: every rank must merge the same verify rows (the relink's kill switch)
+                raise RuntimeError(f"prefill rank gather failed with the relink's verify on: {type(e).__name__}: "
+                                   f"{e}") from e
             self.log(f"prefill rank gather failed: {type(e).__name__}: {e}")
             return
         if cen is not None:
+            if self._verify_sent:  # plan 167: delivered to every rank
+                del self._verify_out[:self._verify_sent]
+                self._verify_sent = 0
             try:
                 self._census_merge(crows)
             except Exception as e:  # noqa: BLE001 - telemetry never fails the pool
                 self.log(f"host census merge failed: {type(e).__name__}: {e}")
+            if self.relink_verify:
+                self._verify_merge(crows)
         for i, row in enumerate(rows):
             vals = [p[i] for p in per]
             walls = [v[1] for v in vals]
@@ -2002,9 +2019,16 @@ class PDPrefillScheduler(AgentXScheduler):
         zero-padded to `width`."""
         drain = getattr(self.eng, "host_census_drain", None)
         if drain is not None:
-            self._census_recent.extend(drain())
+            got = drain()
+            if self.relink_verify:  # plan 167: verify results (sample ids < 0) go once each, ahead of the census'
+                self._verify_out.extend(r for r in got if r[1] < 0)
+                got = [r for r in got if r[1] >= 0]
+            self._census_recent.extend(got)
         own = getattr(self.eng, "own", None)
-        recent = list(self._census_recent)[-((width - 2) // 5):] if width >= 7 else []
+        k = (width - 2) // 5 if width >= 7 else 0
+        ver = self._verify_out[:k]
+        self._verify_sent = len(ver)
+        recent = ver + (list(self._census_recent)[-(k - len(ver)):] if k > len(ver) else [])
         row = [float(-1 if own is None else own), float(len(recent))]
         for r in recent:
             row.extend(float(x) for x in r)
@@ -2024,7 +2048,7 @@ class PDPrefillScheduler(AgentXScheduler):
         for i, r in enumerate(rows):
             for j in range(int(r[1])):
                 g, sid, n, eq, diff = (int(x) for x in r[2 + 5 * j:7 + 5 * j])
-                if sid not in done[g]:
+                if sid >= 0 and sid not in done[g]:  # (sid < 0: plan 167's verify samples, _verify_merge)
                     pend[g].setdefault(sid, {})[i] = (n, eq, diff)
         for g, ps in pend.items():
             h = self.tries[g].host if 0 <= g < len(self.tries) else None
@@ -2041,6 +2065,99 @@ class PDPrefillScheduler(AgentXScheduler):
                     void = ("errors" if -2 in codes else "stale" if -3 in codes else "skipped" if codes else None)
                     cen.resolved(sum(max(0, n) for n, _, _ in vals), sum(e for _, e, _ in vals),
                                  sum(d for _, _, d in vals), void=void)
+
+    # ------------------------------------------------------------------------------------------ relink (plan 167)
+    def _relink_verify_setup(self) -> None:
+        """Plan 167: FLASHNEXT_HOST_RELINK_VERIFY_EVERY=N with the relink and the census on: every Nth relink is a
+        verify sample (prefix_cache module docstring "Relink"). Each rank sends each of its verify results once on
+        its census row, ahead of the census' own (`_census_row`), and every rank merges the gathered rows alike
+        (`_verify_merge`): a mismatch turns the relink off on every rank at the same gather, and with the verify on a
+        failed gather fails the pool (a rank cannot know what the others merged)."""
+        self.relink_verify = 0
+        self.relink_kill = None
+        self._verify_out: list = []  # this rank's verify results not yet gathered (group, sid, n, eq, diff)
+        self._verify_sent = 0  # of them on the row being gathered
+        self._verify_pend = collections.defaultdict(dict)  # group -> sid -> {row: (n, eq, diff)} (every rank)
+        self._verify_done = collections.defaultdict(set)
+        n = host_relink_verify_of()
+        if self.relink_mode == "on" and n > 0 and self.census_clock is not None:
+            self.relink_verify = n
+            for tr in self.tries:
+                tr.relink_on(n)
+
+    def _verify_merge(self, rows: list) -> None:
+        """Every rank, from the gathered census rows: any verify result (sample id < 0) with a differing block turns
+        the relink off (_relink_off); a sample every rank of its group reported is summed into the group's relink
+        counters (verify_resolved / _blocks / _equal / _mismatch; a rank's code: verify_void). A failed merge turns
+        the relink off too (never a silent fallback)."""
+        try:
+            members = collections.Counter()
+            for r in rows:
+                own = int(r[0])
+                for g in (range(self.G) if own < 0 else (own,)):
+                    members[g] += 1
+            pend, done = self._verify_pend, self._verify_done
+            bad = None
+            for i, r in enumerate(rows):
+                for j in range(int(r[1])):
+                    g, sid, n, eq, diff = (int(x) for x in r[2 + 5 * j:7 + 5 * j])
+                    if sid >= 0:
+                        continue
+                    if n > 0 and eq < n and bad is None:
+                        bad = dict(group=g, sample=-1 - sid, row=i, blocks=n, equal=eq, diff_bytes=diff)
+                    if sid not in done[g]:
+                        pend[g].setdefault(sid, {})[i] = (n, eq, diff)
+            for g in sorted(pend):
+                ps = pend[g]
+                st = self.tries[g].relink
+                for sid in sorted(ps, reverse=True):  # -1, -2, ...: in issue order
+                    got = ps[sid]
+                    if len(got) < members[g]:
+                        continue
+                    del ps[sid]
+                    done[g].add(sid)
+                    vals = list(got.values())
+                    if any(n < 0 for n, _, _ in vals):
+                        st["verify_void"] += 1
+                        continue
+                    n, eq = sum(v[0] for v in vals), sum(v[1] for v in vals)
+                    st["verify_resolved"] += 1
+                    st["verify_blocks"] += n
+                    st["verify_equal"] += eq
+                    st["verify_mismatch"] += eq < n
+        except Exception as e:  # noqa: BLE001 - a failed check never leaves the relink on silently
+            bad = dict(error=f"{type(e).__name__}: {e}"[:300])
+        if bad is not None:
+            self._relink_off(bad)
+
+    def _relink_off(self, why: dict) -> None:
+        """Plan 167: a verify mismatch (or a failed merge): the relink is off for the rest of the run on every
+        rank (the same gathered rows), with one loud line in the leader's log and `relink_kill` in stats."""
+        if self.relink_mode != "on":
+            return
+        self.relink_mode = "off"
+        self.relink_kill = dict(why, step=self.step_no)
+        if self.rank == 0:
+            self.log(f"HOST RELINK VERIFY FAILED at step {self.step_no}: {why}: the relink is off for the rest of "
+                     f"the run")
+
+    def _relink_stats(self) -> dict:
+        """stats' `relink` (plan 167): the mode, the verify period, the kill (None while on), the pool's computed
+        blocks (prefill_tokens / 32) and, with the census, every group's duplicate and spilled host blocks (the
+        leader's censuses: dups per computed block over a window), and the groups' relink counters summed."""
+        tot: collections.Counter = collections.Counter()
+        for tr in self.tries:
+            for k, v in (tr.relink or {}).items():
+                if k != "verify_every":
+                    tot[k] += v
+            tot["verify_open"] += len(getattr(tr.host, "verify", None) or ())
+        out = dict(mode=self.relink_mode, verify_every=self.relink_verify, kill=self.relink_kill,
+                   computed_blocks=self.counters["prefill_tokens"] // BLOCK, **tot)
+        cens = [tr.host.census for tr in self.tries if tr.host is not None and tr.host.census is not None]
+        if self.census_clock is not None and len(cens) == self.G:
+            out["dup_blocks"] = sum(c.spills[k][2] for c in cens for k in c.spills)
+            out["spilled_blocks"] = sum(c.spills[k][1] for c in cens for k in c.spills)
+        return out
 
     def _census_stats(self) -> dict:
         """stats' prefix_cache.host.census: the census settings, each group's newest rows (HostCensus.row, one at
@@ -2118,6 +2235,8 @@ class PDPrefillScheduler(AgentXScheduler):
         c = self.counters
         if self.census_clock is not None and (out.get("prefix_cache") or {}).get("host") is not None:
             out["prefix_cache"]["host"]["census"] = self._census_stats()
+        if self.relink_mode is not None:  # plan 167
+            out["relink"] = self._relink_stats()
         if self.stager is not None:
             h = getattr(self.eng, "host", None)
             out["async_restore"] = dict(self.stager.stats, issue_s=round(self.restore_issue_s, 3),

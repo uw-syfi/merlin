@@ -670,6 +670,9 @@ class Sampler(threading.Thread):
                                         # plan 71's coded tier (None when raw): host_codec_readout reads it here
                                         # (j299's attribution.host_codec was null: the samples did not carry it)
                                         host_codec=pool_stats(st, n).get("host_codec"),
+                                        # plan 167 (FLASHNEXT_HOST_RELINK=1 only): host_relink_readout reads it here
+                                        **({"relink": pool_stats(st, n)["relink"]}
+                                           if pool_stats(st, n).get("relink") is not None else {}),
                                         # Job F: the leader's /proc/vmstat NUMA intervals (its deque keeps 64)
                                         numa_balance=self._new_trace(n + "/numa", pool_stats(st, n).get(
                                             "numa_balance"), key="t"))
@@ -831,6 +834,10 @@ JOB_F_SWITCHES = dict(FLASHNEXT_PD_ASYNC_RESTORE="0",
                       FLASHNEXT_PD_ARENA_GB=None, FLASHNEXT_HOST_RESERVE_GB=None,
                       # Track A: NUMA per-role CPU split
                       FLASHNEXT_NUMA_SPLIT_ROLES=None,
+                      # plan 164: the arenas' / PLE shards' / slab's VMA split (MiB) and the malloc policy's trim
+                      # threshold (bytes at exec, or late:bytes after the RAM guard); None: the profile's
+                      # (vma_split_mb, malloc_trim_threshold; off unless set)
+                      FLASHNEXT_PD_ARENA_SPLIT_MB=None, FLASHNEXT_MALLOC_TRIM_THRESHOLD=None,
                       # plan 114: the native decode retention tries and prefill tiers ("dec,tier"; off unless set)
                       FLASHNEXT_NATIVE_TRIE="0",
                       # plan 121: the prompt slab (None: unset, the profile's prompt_slab) and the pools'
@@ -1516,6 +1523,9 @@ def attribution(states: list, chips: int) -> dict:
     out["rank_skew"] = rank_skew_summary(states)
     out["host_codec"] = host_codec_readout(a, b)
     out["host_census"] = host_census_readout(states)
+    rl = host_relink_readout(a, b)
+    if rl is not None:  # plan 167 (FLASHNEXT_HOST_RELINK=1)
+        out["host_relink"] = rl
     return out
 
 
@@ -1609,6 +1619,35 @@ def host_codec_readout(a: dict, b: dict) -> dict | None:
                       usage_end=cb.get("usage"), logical_over_physical=lp,
                       logical_over_physical_min=min(lp) if lp else None,
                       cap_requests=len(cb.get("requests") or []), cap_applied=(cb.get("applied") or [])[-4:])
+    return out or None
+
+
+RELINK_WINDOW_KEYS = ("computed_blocks", "dup_blocks", "spilled_blocks", "eligible", "relinks", "blocks", "conflicts",
+                      "skipped")
+RELINK_VERIFY_KEYS = ("verify_samples", "verify_pairs", "verify_resolved", "verify_blocks", "verify_equal",
+                      "verify_mismatch", "verify_void", "verify_open")
+
+
+def host_relink_readout(a: dict, b: dict) -> dict | None:
+    """Plan 167's relink (FLASHNEXT_HOST_RELINK=1), per prefill pool, from the leader's stats `relink`
+    (pd_prefill_sched._relink_stats) at the AgentX window's first and last samples: the mode, the verify period and the
+    kill at the end; over the window the pool's computed blocks, the duplicate and spilled host blocks (with
+    FLASHNEXT_HOST_CENSUS=1, else None), duplicates per computed block and per spilled block, and the relinks
+    (eligible inserts, relinks, relinked blocks, conflicts, verify samples skipped); the verify counters at the end
+    (samples, block pairs, samples resolved on every rank of their group, blocks compared, bit-identical, mismatching
+    samples, void samples, records open). None when the relink is off."""
+    out = {}
+    for n in _prefill_pools_from_samples([a, b]):
+        ra = (a.get("prefill", {}).get(n) or {}).get("relink") or {}
+        rb = (b.get("prefill", {}).get(n) or {}).get("relink")
+        if not rb:
+            continue
+        d = {k: rb[k] - (ra.get(k) or 0) if rb.get(k) is not None else None for k in RELINK_WINDOW_KEYS}
+        comp, dup, sp = d["computed_blocks"], d["dup_blocks"], d["spilled_blocks"]
+        out[n] = dict(mode=rb.get("mode"), verify_every=rb.get("verify_every"), kill=rb.get("kill"),
+                      window=dict(d, dup_per_computed=round(dup / comp, 4) if dup is not None and comp else None,
+                                  dup_per_spilled=round(dup / sp, 4) if dup is not None and sp else None),
+                      verify={k: rb.get(k) for k in RELINK_VERIFY_KEYS})
     return out or None
 
 

@@ -777,6 +777,59 @@ def test_sampler_rows_carry_the_host_codec_for_its_readout(monkeypatch):
     assert out["prefill0"]["ratio_encoded"] == 1.37 and out["prefill1"]["logical_over_physical_min"] == 1.38
 
 
+def test_sampler_rows_carry_the_relink_for_its_readout(monkeypatch, tmp_path):
+    """Plan 167: the prefill pools' stats `relink` (FLASHNEXT_HOST_RELINK=1) ride the samples, and the summary's
+    attribution reads host_relink from them: the window's dups per computed / spilled block and relinks, the verify
+    counters and the kill at the end. Without the relink the samples and the attribution carry no key."""
+    monkeypatch.setattr(J, "_tree", lambda sid: [1])
+    monkeypatch.setattr(J, "_private_bytes", lambda pid: 10)
+
+    def relink(k):
+        return dict(mode="on", verify_every=64, kill=None, computed_blocks=1000 * k, dup_blocks=40 * k,
+                    spilled_blocks=500 * k, eligible=10 * k, relinks=9 * k, blocks=900 * k, conflicts=0,
+                    skipped=k, verify_samples=k, verify_pairs=16 * k, verify_resolved=k - 1, verify_blocks=16 * (k - 1),
+                    verify_equal=16 * (k - 1), verify_mismatch=0, verify_void=0, verify_open=3)
+
+    class Client:
+        def __init__(self, on):
+            self.k, self.on = 0, on
+
+        def state(self):
+            self.k += 1
+            pools = {n: dict(step_wall_s=dict(prefill=float(self.k)), **({"relink": relink(self.k)} if self.on else {}))
+                     for n in ("prefill0", "prefill1")}
+            return dict(frontend=dict(generation_tokens=100 * self.k, prompt_tokens=1000 * self.k),
+                        replicas=[dict(stats=dict(pools=pools))])
+
+    for on in (True, False):
+        sm = J.Sampler(period=3600, path=tmp_path / f"samples_{on}.jsonl")
+        sm.sid, sm.client = 99, Client(on)
+        for _ in range(3):
+            sm.sample()
+        rows = [json.loads(x) for x in (tmp_path / f"samples_{on}.jsonl").read_text().splitlines()]
+        att = J.attribution(sm.states, chips=2)
+        if not on:
+            assert not [r for r in rows if "relink" in r["prefill"]["prefill0"]] and "host_relink" not in att
+            assert J.host_relink_readout(sm.states[0], sm.states[-1]) is None
+            continue
+        assert [r["prefill"]["prefill1"]["relink"]["relinks"] for r in rows] == [9, 18, 27]
+        p = att["host_relink"]["prefill0"]
+        assert p["mode"] == "on" and p["kill"] is None and p["verify_every"] == 64
+        w = p["window"]
+        assert (w["computed_blocks"], w["dup_blocks"], w["spilled_blocks"], w["relinks"], w["skipped"]) == (
+            2000, 80, 1000, 18, 2)
+        assert w["dup_per_computed"] == 0.04 and w["dup_per_spilled"] == 0.08
+        assert p["verify"] == dict(verify_samples=3, verify_pairs=48, verify_resolved=2, verify_blocks=32,
+                                   verify_equal=32, verify_mismatch=0, verify_void=0, verify_open=3)
+        assert J.attribution(rows, chips=2)["host_relink"] == att["host_relink"]  # the same from the JSONL
+    killed = dict(relink(2), mode="off", kill=dict(group=1, sample=0, blocks=16, equal=15, step=812), dup_blocks=None,
+                  spilled_blocks=None)
+    out = J.host_relink_readout(dict(t=0, prefill=dict(prefill0=dict(relink=relink(1)))),
+                                dict(t=1, prefill=dict(prefill0=dict(relink=killed))))
+    p = out["prefill0"]
+    assert p["mode"] == "off" and p["kill"]["equal"] == 15 and p["window"]["dup_per_computed"] is None
+
+
 def test_sampler_keeps_each_numa_interval_once():
     """The leader's numa_balance deque repeats its last 64 intervals in every /state: a sample takes the new ones
     (by time), so the run's samples hold each interval once; rank_skew_summary averages them."""

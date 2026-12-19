@@ -29,6 +29,8 @@ import mmap
 import os
 from dataclasses import dataclass, field
 
+from . import vma_split
+
 UNIT = 13 * (16384 + 16384 + 2048)  # 452,608 B
 
 
@@ -156,10 +158,13 @@ class Arena:
     fd: int
     mm: mmap.mmap | None = None
     view: memoryview | None = field(default=None, repr=False)
+    vmas: int = 1  # the VMAs the mapping spans (plan 164: vma_split, FLASHNEXT_PD_ARENA_SPLIT_MB; 1 when off)
 
-    def map(self) -> "Arena":
+    def map(self, chunk: int | None = None) -> "Arena":
+        """Map the arena; `chunk`: plan 164's VMA piece in bytes (None: vma_split.chunk_bytes(), the variable's)."""
         if self.mm is None:
             self.mm = mmap.mmap(self.fd, self.nbytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            self.vmas = vma_split.split(self.mm, self.nbytes, chunk)  # bounded smaps_rollup walks (off unless set)
             self.view = memoryview(self.mm)
         return self
 
@@ -216,13 +221,14 @@ def memfd_create(name: str) -> int:
     return int(fd)
 
 
-def create(n: int, nbytes: int, name: str = "flashnext-pd-arena") -> list[Arena]:
-    """n arenas of nbytes each (sparse memfds, mapped here). Raises OSError when memfds are unavailable."""
+def create(n: int, nbytes: int, name: str = "flashnext-pd-arena", chunk: int | None = None) -> list[Arena]:
+    """n arenas of nbytes each (sparse memfds, mapped here; `chunk`: Arena.map's). Raises OSError when memfds are
+    unavailable."""
     out = []
     for t in range(n):
         fd = memfd_create(f"{name}{t}")  # inheritable by nobody: spawned ranks get it through DupFd or /proc
         os.ftruncate(fd, nbytes)
-        out.append(Arena(t, nbytes, fd).map())
+        out.append(Arena(t, nbytes, fd).map(chunk))
     return out
 
 
