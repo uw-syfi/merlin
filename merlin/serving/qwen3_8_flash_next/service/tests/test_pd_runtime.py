@@ -2016,3 +2016,53 @@ def test_pd_export_copy_into_is_on_by_default(monkeypatch):
         for sched, _, _ in h.pools[0].ranks + h.pools[1].ranks:
             assert sched.exporter_async.copy_into is want and sched.stats()["async_export"]["copy_into"] is want
         h.drain()
+
+
+# ---------------------------------------------------------------------------------------------- Job G' observability
+
+
+def test_rank_dump_failure_does_not_hide_the_stall(harness):
+    h = harness()
+    r = h.router
+
+    def broken(reason, dump):
+        raise OSError("disk full")
+
+    r.on_stall = broken
+    d = r.take_dump("test", r.last_progress)
+    assert d["ranks"] == dict(error="OSError: disk full") and d["reason"] == "test"
+
+
+def test_pd_decode_step_trace_and_flight_record(harness):
+    """The decode pool's step trace (stats step_trace, DTRACE_FIELDS; in the router's stall dump) and its flight
+    record (the scheduler's step, stage, per-group note; the bucket from the engine when it records one)."""
+    from merlin.serving.qwen3_8_flash_next.service import flight
+    from merlin.serving.qwen3_8_flash_next.service.pd_decode_sched import DTRACE_FIELDS, DTRACE_STATS
+
+    h = harness(decode_dp=2, decode_seqs=4)
+    sched, eng, _ = h.pools[2].ranks[0]
+    slot = flight.FlightSlot()
+    eng.flight = flight.FlightRecorder(slot)
+    rids = [h.submit(prompt_of(1000 + i, 150 + 40 * i), 25) for i in range(5)]
+    h.run(rids)
+    tr = sched.stats()["step_trace"]
+    assert tr and len(tr) <= DTRACE_STATS and all(set(row) == set(DTRACE_FIELDS) for row in tr)
+    assert [row["step"] for row in tr] == sorted({row["step"] for row in tr})
+    L = sched.L
+    for row in tr:
+        assert len(row["groups"]) == 2 and sum(g[0] for g in row["groups"]) >= 1
+        assert all(g[1] == g[0] * L and (g[2] > 0) == (g[0] > 0) for g in row["groups"])
+        assert row["B"] == max(g[0] for g in row["groups"]) and row["C"] is None  # the stub's record: B = nmax
+        assert row["step_ms"] >= 0 and row["sched_ms"] >= 0 and row["dec_wait_ms"] is not None
+        assert row["last_region"] == "" and row["last_wait"] == ""  # the stub launches no regions
+    assert max(sum(g[0] for g in row["groups"]) for row in tr) >= 2  # steps with several requests
+    assert sum(row["admitted"] for row in tr) <= len(rids) and sum(row["joined"] for row in tr) <= len(rids)
+    assert sum(row["finished"] for row in tr) == len(rids)
+    rec = flight.read_slot(slot)
+    assert rec["step"] == sched.step_no and rec["stage"] in ("apply", "admit", "decode", "import", "retire")
+    assert rec["pid"] > 0
+    # the stall dump carries the decode pool's last trace rows
+    h.router.pool_stats[2] = sched.stats()
+    d = h.router.stall_dump()
+    assert d["pools"]["decode"]["step_trace"] == tr[-16:]
+    h.drain()

@@ -112,7 +112,8 @@ def front_stub(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard,
             torch.zeros(1, T, 4, dtype=torch.bool))
 
 
-def back_stub(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl):
+def back_stub(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl,
+              seq_end=None):
     """Causal attention-like row mixing (reverse-weighted prefix sums) gated per row, o_proj partial."""
     y = _causal_mean(q.float().flip(0)).flip(0) + _causal_mean(q.float())
     return ((y * torch.sigmoid(gate.float())) @ o_w.float()).to(q.dtype)

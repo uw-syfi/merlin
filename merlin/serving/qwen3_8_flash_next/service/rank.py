@@ -18,7 +18,8 @@ from .replica import RankSpec, rank_logger, set_phase, warm_and_serve
 
 def prepare_rank_process(spec: RankSpec) -> None:
     """Common rank-process setup: NUMA placement first (before any big allocation: numa_place), die with the
-    supervisor, default SIGTERM, replica env (the PLE ring descriptors of a prefill pool: pd_arena.export_rings)."""
+    supervisor, default SIGTERM, replica env (the PLE ring descriptors of a prefill pool: pd_arena.export_rings),
+    faulthandler on SIGUSR1 into the rank's stacks file (flight.register_stack_dump: the supervisor's stall dump)."""
     if getattr(spec, "placement", None) is not None:
         numa_place.place_rank(spec.placement)
     pd_arena.export_rings(getattr(spec, "ple_rings", None))

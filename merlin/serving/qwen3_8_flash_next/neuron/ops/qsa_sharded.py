@@ -2333,6 +2333,8 @@ UNION_PD_VARIANT = "pe"
 UNION_PD_OOB = "syncpk"
 UNION_PD_MIN_C = 32768
 UNION_PD_MAX_NL = 1 << 14  # qsa_union_pd_nki: local groups <= 2^(24 - WBITS) (packed slot values < 2^24)
+# bitwise equal). Pad rows are discarded, so the mask changes no real output's value beyond that rounding. The engine
+# passes it when it builds its programs (the window union back and plan 70's chunk back, one-pass and the 262,144
 
 
 def union_pd_ok(C: int) -> bool:
