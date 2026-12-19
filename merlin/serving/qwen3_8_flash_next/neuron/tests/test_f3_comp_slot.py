@@ -52,6 +52,70 @@ def _ks2_fixture():
     QS.KV_SHARDS, QS.TOK_PER_SB, QS.SINK_BLOCK = saved
 
 
+@pytest.fixture(scope="module")
+def cpu_nki_mods():
+    """Load `qsa_decode_front_pd_nki`, `qsa_front_scores_contig_nki`, and `qsa_decode_write_nki` against
+    `_nki_cpu_verifier` in isolation without polluting `sys.modules`."""
+    nki_pkg, nisa_m, nl_m = ver._build_mock_nki_modules()
+
+    def _tensor_scalar_cumulative(dst, src, op0, op1, imm0, reverse0=False, engine=None):
+        d, _ = ver._read_val(src)
+        o0 = ver._unwrap_scalar_or_vec(imm0, d.shape, require_f32_sbuf=True)
+        t = ver._apply_op(op0, o0, d) if reverse0 else ver._apply_op(op0, d, o0)
+        assert op1 == "add", op1
+        ver._write_val(dst, torch.cumsum(t.to(torch.float32), dim=-1))
+
+    nisa_m.tensor_scalar_cumulative = _tensor_scalar_cumulative
+    orig_ap = ver.SimTensor.ap
+
+    def _ap_with_dtype(self, pattern, offset=0, scalar_offset=None, vector_offset=None, indirect_dim=0, dtype=None):
+        if dtype is not None and dtype is not self.dtype:
+            t_view = ver.SimTensor(self._raw.view(dtype.torch_dtype), dtype, self.buffer, self._loop_depth)
+            return orig_ap(t_view, pattern, offset=offset, scalar_offset=scalar_offset,
+                           vector_offset=vector_offset, indirect_dim=indirect_dim)
+        return orig_ap(self, pattern, offset=offset, scalar_offset=scalar_offset,
+                       vector_offset=vector_offset, indirect_dim=indirect_dim)
+
+    ver.SimTensor.ap = _ap_with_dtype
+    pkg = "merlin.serving.qwen3_8_flash_next.neuron.ops"
+    rel_mods = (
+        f"{pkg}.qsa_sharded_decode_nki",
+        f"{pkg}.qsa_decode_select_nki",
+        f"{pkg}.qsa_decode_front_pd_nki",
+        f"{pkg}.qsa_front_scores_contig_nki",
+        f"{pkg}.qsa_decode_write_nki",
+    )
+    sys_keys = ("nki", "nki.isa", "nki.language", "nkilib", "nkilib.core", "nkilib.core.utils",
+                "nkilib.core.utils.kernel_assert") + rel_mods
+    saved = {k: sys.modules.get(k) for k in sys_keys}
+    snap = ver.ops_import_snapshot(pkg)
+    try:
+        for k in rel_mods:
+            sys.modules.pop(k, None)
+        sys.modules["nki"] = nki_pkg
+        sys.modules["nki.isa"] = nisa_m
+        sys.modules["nki.language"] = nl_m
+        ka = types.ModuleType("nkilib.core.utils.kernel_assert")
+        ka.kernel_assert = lambda c, m="": (_ for _ in ()).throw(AssertionError(m)) if not c else None
+        for mod_n in ("nkilib", "nkilib.core", "nkilib.core.utils"):
+            sys.modules[mod_n] = types.ModuleType(mod_n)
+        sys.modules["nkilib.core.utils.kernel_assert"] = ka
+
+        kf_mod = importlib.import_module(f"{pkg}.qsa_decode_front_pd_nki")
+        kc_mod = importlib.import_module(f"{pkg}.qsa_front_scores_contig_nki")
+        dw_mod = importlib.import_module(f"{pkg}.qsa_decode_write_nki")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+        ver.ops_import_restore(snap)  # nor the ops package's attributes (later tests' `from ...ops import`)
+
+    try:
+        yield types.SimpleNamespace(KF=kf_mod, KC=kc_mod, DW=dw_mod, nl=nl_m)
+    finally:
+        ver.SimTensor.ap = orig_ap
 
 
 # ============================================================================================= 1. Static AST & SDK 2.33
@@ -105,9 +169,181 @@ def test_static_ast_and_b03_sdk233_invariants():
 
 
 # ============================================================================================= 2. Mirror scatter NKI sim
+@pytest.mark.parametrize("R,kv_dt,comp_dt,hwdge,scaled,shard", [
+    (64, FP8, FP8, False, False, 1),    # production B16 K=3 SWDGE FP8 unscaled
+    (64, FP8, FP8, False, True, 0),     # production B16 K=3 SWDGE FP8 scaled (k/v scales)
+    (16, BF16, BF16, False, False, 0),  # BF16 SWDGE
+])
+def test_post_proj_write_cs_mirror_scatter_nki_sim(cpu_nki_mods, R, kv_dt, comp_dt, hwdge, scaled, shard):
+    """LNC2 NKI-ISA verification of `qsa_dec_post_proj_write_kvrc[_scaled][_hwdge]_cs_s2`:
+    mirrors completed own-shard groups into `comp_slot[slot, lb, g % 8]` while sending invalid/non-owner/pad rows
+    to pad slot 0 and clamping out-of-range B07 slot ids cleanly in SBUF."""
+    DWK = cpu_nki_mods.DW
+    g = torch.Generator().manual_seed(5100 + R + shard + (10 if hwdge else 0) + (100 if scaled else 0))
+    H, tp, LB, NBLK, RING, L = 256, 4, 64, 128, 8, 4
+    nseq = R // L
+    S_COMP, MAX_NLB = nseq + 4, LB + 16
+    Hq = Q.NUM_HEADS // tp
+    k_sc = 1.5 if scaled else 1.0
+    v_sc = 2.0 if scaled else 1.0
+
+    def lin(o, i, sc=1.0):
+        return (torch.randn(o, i, generator=g) * (sc / i ** 0.5)).to(BF16)
+
+    def ln(n):
+        return (torch.randn(n, generator=g) * 0.1).to(BF16)
+
+    w_full = {
+        "q_proj": lin(Q.NUM_HEADS * 2 * Q.HEAD_DIM, H),
+        "k_proj": lin(Q.NUM_KV_HEADS * Q.HEAD_DIM, H),
+        "v_proj": lin(Q.NUM_KV_HEADS * Q.HEAD_DIM, H, sc=40.0),
+        "o_proj": lin(H, Q.NUM_HEADS * Q.HEAD_DIM),
+        "q_norm": ln(Q.HEAD_DIM),
+        "k_norm": ln(Q.HEAD_DIM),
+        "idx_qk": lin(Q.IDX_PROJ_ROWS, H, sc=2.0),
+        "idx_q_ln": ln(Q.IDX_DIM),
+        "idx_k_ln": ln(Q.IDX_DIM),
+    }
+    w_sh = Q.prepare_qsa_weights(Q.shard_qsa_weights(w_full, shard, tp))
+    x = (torch.randn(R, H, generator=g) * 2.0).to(BF16)
+    all_out = torch.nn.functional.linear(x, w_sh["qkv_idx_proj"])
+    rope_tab = Q.make_rope_table(LB * Q.BLOCK_SIZE * 2 + 64)
+
+    lbt = torch.randint(2, NBLK, (R, LB), generator=g, dtype=I32)
+    pos = torch.zeros(R, dtype=I64)
+    comp_slots = torch.zeros(nseq, dtype=I32)
+    for b in range(nseq):
+        if b == nseq - 1:
+            lbt[b * L:(b + 1) * L] = 1  # pad sequence: SINK + pos 0 + slot 0
+            pos[b * L:(b + 1) * L] = 0
+            comp_slots[b] = 0
+        else:
+            comp_slots[b] = b + 2  # leave slot 1 untouched to verify zero collateral writes
+            row_tbl = torch.randint(2 + nseq * 4, NBLK, (LB,), generator=g, dtype=I32)
+            blk_base = b * 2 + (shard if b % 3 != 0 else (1 - shard))
+            p0 = min(LB * Q.BLOCK_SIZE * 2 - L - 4, blk_base * Q.BLOCK_SIZE + (b % 4) * 3)
+            for j in range(L):
+                pj = p0 + j
+                col = min((pj // Q.BLOCK_SIZE) // 2, LB - 1)
+                row_tbl[col] = 2 + b * 4 + (pj // Q.BLOCK_SIZE - blk_base)
+            for j in range(L):
+                lbt[b * L + j] = row_tbl
+                pos[b * L + j] = p0 + j
+
+    c_ref = Q.new_cache(NBLK, 1, device="cpu", dtype=kv_dt, ring=RING, comp_dtype=comp_dt)
+    c_ref["raw"].copy_((torch.randn(c_ref["raw"].shape, generator=g) * 1.5).to(BF16))
+    c_ref["comp_slot"] = torch.zeros(S_COMP, MAX_NLB, QS.GPB, Q.IDX_DIM, dtype=comp_dt)
+    c_sim = {k: v.clone() for k, v in c_ref.items()}
+
+    shard_t = torch.tensor([shard], dtype=I64)
+    with Q.kv_scales_override(k_sc, v_sc):
+        q_ref, _, qi_ref = QS._decode_project_write(
+            x, w_sh, c_ref, rope_tab, pos, lbt, shard_t, kernel=False, comp_slots=comp_slots
+        )
+
+    row_cs = comp_slots.reshape(nseq, 1).expand(nseq, L).reshape(R, 1).contiguous()
+    shard_sink = torch.tensor([[shard, 1]], dtype=I32)
+    qn = w_sh["q_norm"].reshape(1, Q.HEAD_DIM).contiguous()
+    kn = w_sh["k_norm"].reshape(1, Q.HEAD_DIM).contiguous()
+    iq = w_sh["idx_q_ln"].reshape(1, Q.IDX_DIM).contiguous()
+    ik = w_sh["idx_k_ln"].reshape(1, Q.IDX_DIM).contiguous()
+    inv_kv = torch.tensor([[1.0 / k_sc, 1.0 / v_sc]], dtype=torch.float32)
+
+    entry_name = (
+        f"qsa_dec_post_proj_write_kvrc{'_scaled' if scaled else ''}{'_hwdge' if hwdge else ''}_cs_s2"
+    )
+    entry = getattr(DWK, entry_name)
+    sim_args = [
+        all_out.contiguous(), rope_tab.contiguous(), lbt.contiguous(), pos.reshape(R, 1).to(I32).contiguous(),
+        shard_sink, qn, kn, iq, ik, c_sim["k"], c_sim["v"], c_sim["raw"], c_sim["comp"],
+        c_sim["comp_slot"], row_cs,
+    ]
+    if scaled:
+        sim_args.append(inv_kv)
+
+    # Note: `run_nki_lnc2` clones inputs into SimTensors, so capture in-place mutated pools via a small wrapper
+    mut = {}
+
+    def _run_and_capture(*sargs):
+        q_o, qi_o, sy_o = entry(*sargs)
+        mut["k"] = sargs[9]._raw.clone()
+        mut["v"] = sargs[10]._raw.clone()
+        mut["raw"] = sargs[11]._raw.clone()
+        mut["comp"] = sargs[12]._raw.clone()
+        mut["comp_slot"] = sargs[13]._raw.clone()
+        return q_o, qi_o, sy_o
+
+    q_got, qi_got, sync_got = ver.run_nki_lnc2(_run_and_capture, *sim_args, nprog=2)
+    rel = lambda a, b: float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30))
+    assert rel(q_got, q_ref) <= 2e-3
+    assert rel(qi_got, qi_ref) <= 2e-3
+    assert bool(torch.isfinite(sync_got).all())
+
+    tol_kv = 2e-2 if kv_dt == FP8 else 2e-3
+    tol_cp = 2e-2 if comp_dt == FP8 else 2e-3
+    assert rel(mut["k"][2:], c_ref["k"][2:]) <= tol_kv
+    assert rel(mut["v"][2:], c_ref["v"][2:]) <= tol_kv
+    assert rel(mut["raw"][2:], c_ref["raw"][2:]) <= 2e-3
+    assert rel(mut["comp"][2:], c_ref["comp"][2:]) <= tol_cp
+    assert rel(mut["comp_slot"][1:], c_ref["comp_slot"][1:]) <= tol_cp
+    # Untouched slot 1 and untouched tail blocks [LB:MAX_NLB] must remain strictly zero
+    assert float(mut["comp_slot"][1].float().abs().max()) == 0.0
+    assert float(mut["comp_slot"][1:, LB:].float().abs().max()) == 0.0
+    # Active slots must match paged `comp` at every owned block written this step
+    for b in range(nseq - 1):
+        sl = int(comp_slots[b])
+        for j in range(L):
+            pj = int(pos[b * L + j])
+            blk = pj // Q.BLOCK_SIZE
+            if pj % Q.RATIO == Q.RATIO - 1 and blk % 2 == shard:
+                phys = int(lbt[b * L + j, blk // 2])
+                gm8 = (pj // Q.RATIO) % QS.GPB
+                assert torch.equal(
+                    mut["comp_slot"][sl, blk // 2, gm8].view(torch.uint8),
+                    mut["comp"][phys, gm8].view(torch.uint8),
+                )
+
+    # B07 safety: out-of-range row_comp_slots (-5 and S_COMP + 99) clamp cleanly without OOB!
+    oob_cs = row_cs.clone()
+    oob_cs[0, 0] = -5
+    oob_cs[-1, 0] = S_COMP + 99
+    sim_args_oob = list(sim_args)
+    sim_args_oob[14] = oob_cs
+    ver.run_nki_lnc2(entry, *sim_args_oob, nprog=2)
 
 
 # ============================================================================================= 3. F3 + nosb_576 compose
+def test_contig_v4_nosb576_composition_bitwise(cpu_nki_mods):
+    """`qsa_dec_front_contig_l{4,1}` (F3 + `_select_v4 nosb_576`) matches paged `v4_nosb_576` AND `contig_v3`
+    bit-for-bit on `masked` and exact top-512 `(values, gids)` sets, plus `_seq_slots_for_L` bucket overlap."""
+    KF, KC = cpu_nki_mods.KF, cpu_nki_mods.KC
+    for R, L in ((16, 4), (16, 1)):
+        d = BK.make_pools_and_inputs(R, L, 16384, nblk=512, num_slots=24, max_nlb=512, dtype=FP8, seed=810 + R + L)
+        c_pv4, m_pv4 = ver.run_nki_lnc2(
+            getattr(KF, f"qsa_dec_front_l{L}_v4_nosb_576_dbg"),
+            d["q_idx"], d["comp_pool"], d["lbt"], d["gid_bucket"], d["pos"], nprog=2,
+        )
+        c_cv4, m_cv4 = ver.run_nki_lnc2(
+            KC.KF_CONTIG_DBG_ENTRIES[L],
+            d["q_idx"], d["comp_slot"], d["seq_slots"], d["gid_bucket"], d["pos"], nprog=2,
+        )
+        c_cv3 = ver.run_nki_lnc2(
+            getattr(KC, f"qsa_dec_front_contig_l{L}_v3"),
+            d["q_idx"], d["comp_slot"], d["seq_slots"], d["gid_bucket"], d["pos"], nprog=2,
+        )
+        assert torch.equal(m_pv4.view(I32), m_cv4.view(I32))
+        assert FPD.cand_set_bad(c_cv4, c_pv4[0], c_pv4[1]) == (None, None)
+        assert FPD.cand_set_bad(c_cv4, c_cv3[0], c_cv3[1]) == (None, None)
+
+    # `_seq_slots_for_L` handles direct match, L=1 bucket overlap (B=4, R=16, L=1), and R>128 multi-chunk
+    cs16 = torch.arange(1, 17, dtype=I32)
+    assert torch.equal(FPD._seq_slots_for_L(cs16, 64, 4), cs16)
+    assert torch.equal(FPD._seq_slots_for_L(cs16, 16, 1), cs16)
+    cs4 = torch.tensor([3, 7, 11, 15], dtype=I32)
+    exp16 = FPD._seq_slots_for_L(cs4, 16, 1)
+    assert exp16.tolist() == [3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15]
+    cs32 = torch.arange(1, 33, dtype=I32)
+    assert torch.equal(FPD._seq_slots_for_L(cs32, 160, 5), cs32)
 
 
 # ============================================================================================= 4. Allocator & HBM budget

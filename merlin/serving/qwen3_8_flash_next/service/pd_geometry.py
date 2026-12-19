@@ -19,6 +19,7 @@ prints one JSON line {"status": "pass" | "fail" | "skipped", "diff": [...], ...}
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -117,8 +118,8 @@ def warm_keys(ecfg, shapes, weights) -> list[tuple]:
         ks = []
         if phase == "prefill":
             ks.append((prefill_key(C), n))
-            if window and ecfg.pd_mtp:
-                ks.append((("mtp_prefill", 1), n))
+            if window and ecfg.pd_mtp:  # Engine.mtp_prefill_key: with mtp_split_back, split where the target's is
+                ks.append((("mtp_prefill",) + (prefill_key(C)[1:] if ecfg.mtp_split_back else (1,)), n))
             elif not window and ecfg.mtp:
                 ks.append((("mtp_prefill", 1), n))
                 ks += [(("mtp_decode", 1), ecfg.decode_buckets[0])] * (ecfg.mtp_k > 1)
@@ -133,6 +134,22 @@ def warm_keys(ecfg, shapes, weights) -> list[tuple]:
             if item not in out:
                 out.append(item)
     return out
+
+
+@contextlib.contextmanager
+def _engine_shards(ecfg):
+    """qsa_sharded's process-global shard count as the engine of ecfg configures it (Engine.__init__) while the keys
+    are computed: the split-back keys (`qsa_sh.union_pd_split`, ("prefill" / "mtp_prefill", 1, "h2") at 262,144 at
+    kv_shards 2) depend on it, and the module's default (4) has none. Restored after."""
+    from ..neuron.ops import qsa_sharded as qsa_sh
+
+    saved = (qsa_sh.KV_SHARDS, qsa_sh.TOK_PER_SB, qsa_sh.SINK_BLOCK)
+    if ecfg.kv_shards > 1:
+        qsa_sh.configure(ecfg.kv_shards, sink=ecfg.kv_sink)
+    try:
+        yield
+    finally:
+        qsa_sh.KV_SHARDS, qsa_sh.TOK_PER_SB, qsa_sh.SINK_BLOCK = saved
 
 
 def role_programs(ecfg, cfg, shapes) -> dict:

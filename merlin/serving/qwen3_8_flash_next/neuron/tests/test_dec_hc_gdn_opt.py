@@ -20,6 +20,10 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import (
     gdn_layer as GL,
     hyperconnection as HC_ops,
 )
+from merlin.serving.qwen3_8_flash_next.neuron.tests._nki_cpu_verifier import (
+    load_nki_module,
+    run_nki_lnc2,
+)
 from merlin.serving.qwen3_8_flash_next.service import pd_geometry
 
 BF16 = torch.bfloat16
@@ -94,13 +98,153 @@ def test_hc_nki_ast_and_sdk233_invariants():
     assert saved_bytes == 2 * 64 * 4 * 1280 * 2  # 1,310,720 B per module
 
 
+@pytest.mark.parametrize("N", [1, 2, 16, 64, 96, 128, 160])
+@pytest.mark.parametrize("final", [False, True])
+def test_hc_nki_bf16_v3_default_lnc2_verifier(N, final):
+    """Real `hc_nki.py` default V3 BF16 kernels (`hc_mix_kernel`, `hc_combine_mix_kernel`) executed via LNC2 CPU
+    verifier across odd, decode, full-tile, and multi-tile prefill row counts vs torch reference."""
+    mod = load_nki_module("hc_nki.py")
+    H = 2560 if (N == 64 and not final) else 512
+    w = _synth_hc_weights(H=H, final=final, seed=100 + N + (17 if final else 0))
+    wp = HC_ops.prep_nki(w, nprog=2, layout="v3")
+    g = torch.Generator().manual_seed(200 + N)
+    D = HC_ops.HC * H
+    x = (torch.randn(N, D, generator=g) * 0.5).bfloat16()
+    y = (torch.randn(N, H, generator=g) * 0.5).bfloat16()
+    ij = torch.randn(N, HC_ops.HC, generator=g).bfloat16()
+
+    got_mix = run_nki_lnc2(mod.hc_mix_kernel, x, wp["nki_wd"], wp["nki_up"], wp["nki_w1"], nprog=2)
+    ref_mixed, ref_inj = HC_ops.call_mix(HC_ops.hc_mix_torch, x, w)
+    if final:
+        assert isinstance(got_mix, torch.Tensor)
+        assert _rel_l2(got_mix, ref_mixed) < 5e-3
+    else:
+        got_m, got_i = got_mix
+        assert _rel_l2(got_m, ref_mixed) < 5e-3 and _rel_l2(got_i, ref_inj) < 5e-3
+
+    got_cm = run_nki_lnc2(mod.hc_combine_mix_kernel, x, y, ij, wp["nki_wd"], wp["nki_up"], wp["nki_w1"], nprog=2)
+    ref_new, ref_m2, ref_i2 = HC_ops.make_combine_mix(HC_ops.hc_mix_torch)(
+        x, y, ij, w["norm"], w["down"], w["up"], w.get("inject"))
+    if final:
+        got_new, got_m2 = got_cm
+        assert _rel_l2(got_new, ref_new) < 5e-3 and _rel_l2(got_m2, ref_m2) < 5e-3
+    else:
+        got_new, got_m2, got_i2 = got_cm
+        assert _rel_l2(got_new, ref_new) < 5e-3 and _rel_l2(got_m2, ref_m2) < 5e-3 and _rel_l2(got_i2, ref_i2) < 5e-3
 
 
+def test_hc_main_v2_and_served_v3_bitwise_lnc2_verifier():
+    """Main's HC kernels (`hc_main_nki.py` on the "v2" layout: hc_mix "nki_fused", AGENTX_2CHIP and main's P/D
+    profiles) and the 200M pools' v3_st kernels (`hc_nki.py`'s plain entries on the "v3" layout: "nki_fused_v3") both
+    match the torch reference (< 5e-3) and are bitwise identical to each other, mix and combine+mix."""
+    main_mod, v3_mod = load_nki_module("hc_main_nki.py"), load_nki_module("hc_nki.py")
+    H, N = 512, 64
+    w = _synth_hc_weights(H=H, final=False, seed=250)
+    wp = {lay: HC_ops.prep_nki(w, nprog=2, layout=lay) for lay in ("v2", "v3")}
+    g = torch.Generator().manual_seed(251)
+    x = (torch.randn(N, HC_ops.HC * H, generator=g) * 0.5).bfloat16()
+    y = (torch.randn(N, H, generator=g) * 0.5).bfloat16()
+    ij = torch.randn(N, HC_ops.HC, generator=g).bfloat16()
+    ref_new, ref_m, ref_i = HC_ops.make_combine_mix(HC_ops.hc_mix_torch)(
+        x, y, ij, w["norm"], w["down"], w["up"], w["inject"])
+    ref_m0, ref_i0 = HC_ops.call_mix(HC_ops.hc_mix_torch, x, w)
+
+    cm_outs, mx_outs = {}, {}
+    for lay, mod in (("v2", main_mod), ("v3", v3_mod)):
+        q = wp[lay]
+        got_cm = run_nki_lnc2(mod.hc_combine_mix_kernel, x, y, ij, q["nki_wd"], q["nki_up"], q["nki_w1"], nprog=2)
+        assert _rel_l2(got_cm[0], ref_new) < 5e-3
+        assert _rel_l2(got_cm[1], ref_m) < 5e-3
+        assert _rel_l2(got_cm[2], ref_i) < 5e-3
+        cm_outs[lay] = got_cm
+        got_mx = run_nki_lnc2(mod.hc_mix_kernel, x, q["nki_wd"], q["nki_up"], q["nki_w1"], nprog=2)
+        assert _rel_l2(got_mx[0], ref_m0) < 5e-3 and _rel_l2(got_mx[1], ref_i0) < 5e-3
+        mx_outs[lay] = got_mx
+    for a, b in zip(cm_outs["v2"], cm_outs["v3"]):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16)), "cmix v3_st != main"
+    for a, b in zip(mx_outs["v2"], mx_outs["v3"]):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16)), "mix v3_st != main"
 
 
 # ============================================================================================= TARGET 2: GDN d2h2/d2h3/d2p
 
 
+def _run_gdn_chained_verifier(mod, w_host, dims, variant: str, B: int, L: int, ssm_dtype, steps: int = 4):
+    """Run `steps` chained MTP steps of real `gdn_layer_nki` kernel via LNC2 CPU verifier against torch + fp64 fold."""
+    nprog = 2
+    lay = mod.CORE_VARIANTS[variant][1]
+    wkh = GL.prep_core_weights(w_host, dims, nprog)
+    wt = G.prepare_gdn_weights(w_host, "cpu")
+
+    kern = mod.CORE_KERNELS[variant]
+    g = torch.Generator().manual_seed(4646 + 31 * B + L)
+    S = 2 + B
+    nreal = B - 1
+    slots = torch.arange(1, B + 1)
+    slots[B - 1] = 0
+    rc = torch.zeros(S, dims.conv_dim, GL.NTAP, dtype=F32)
+    rs = torch.zeros(S, dims.hv, GL.D, GL.D, dtype=ssm_dtype)
+    cv, ss, pd = GL.new_core_pools(S, dims, L, "cpu", F32, nprog, ssm_dtype=ssm_dtype)
+
+    def fresh(slot):
+        c = torch.randn(dims.conv_dim, GL.NTAP, generator=g).bfloat16().to(F32)
+        s = (torch.randn(dims.hv, GL.D, GL.D, generator=g) * 0.05).to(ssm_dtype)
+        rc[slot], rs[slot] = c, s
+        GL.set_slot(cv, ss, slot, c, s, dims, L, nprog, lay)
+
+    for s_ in range(S):
+        fresh(s_)
+    pd.normal_(generator=g).mul_(0.1)
+    acc_prev = torch.zeros(B, dtype=torch.long)
+    keep = torch.ones(S, dtype=torch.bool)
+    keep[slots] = False
+    snap = [t.clone() for t in (cv, ss, pd)]
+    real = [int(slots[b]) for b in range(nreal)]
+    tol_fold = 5e-3 if ssm_dtype == BF16 else GL.TOL_FOLD
+    tol_ssm = 8e-3 if ssm_dtype == BF16 else GL.TOL_SSM
+
+    for step in range(steps):
+        if step == 2:
+            fresh(real[0])
+            acc_prev[0] = 0
+        prev = [t.clone() for t in (cv, ss, pd)]
+        x = torch.randn(B, L, dims.hidden, generator=g).bfloat16()
+        yr, cc, sc = GL._ref_step(x, wt, rc, rs, slots, dims, L)
+        sl, crd, cwr, sel = GL.core_indices(slots, acc_prev, L, S)
+        x2 = x.reshape(-1, dims.hidden).contiguous()
+        y = run_nki_lnc2(kern, x2, wkh["g1_wi"], wkh["g1_wo"],
+                         cv, ss, pd, wkh["g1_conv_cm"], wkh["gdn_aux"], sl, crd, cwr, sel, nprog=nprog).float()
+
+        rel_y = _rel_l2(y[:nreal * L], yr[:nreal * L].float())
+        rel_fold = max(_rel_l2(GL.ssm_hkv(ss[sl_], dims, lay, nprog),
+                               GL.fold_state(prev[1][sl_], prev[2][sl_], int(acc_prev[b]), dims, L, nprog, lay))
+                       for b, sl_ in enumerate(real))
+        win_eq = all(torch.equal(GL.window_taps(cv, sl_, 0, dims, L, nprog),
+                                 GL.window_taps(prev[0], sl_, int(acc_prev[b]), dims, L, nprog))
+                     for b, sl_ in enumerate(real))
+        rel_ssm = max(_rel_l2(GL.ssm_hkv(ss[sl_], dims, lay, nprog), rs[sl_]) for sl_ in real)
+        rel_conv = max(_rel_l2(GL.window_taps(cv, sl_, 0, dims, L, nprog), rc[sl_]) for sl_ in real)
+        untouched = all(torch.equal(a.reshape(S, -1)[keep], b_.reshape(S, -1)[keep])
+                        for a, b_ in zip((cv, ss, pd), snap))
+        assert bool(torch.isfinite(y[:nreal * L]).all())
+        assert rel_y < GL.TOL_Y, f"{variant} step {step} rel_y={rel_y}"
+        assert rel_fold < tol_fold, f"{variant} step {step} rel_fold={rel_fold}"
+        assert win_eq, f"{variant} step {step} window_exact failed"
+        assert rel_ssm < tol_ssm, f"{variant} step {step} rel_ssm={rel_ssm}"
+        assert rel_conv < GL.TOL_Y, f"{variant} step {step} rel_conv={rel_conv}"
+        assert untouched, f"{variant} step {step} untouched slots modified"
+
+        acc = torch.tensor([GL.ACC_PATTERN[(step + b) % len(GL.ACC_PATTERN)] for b in range(B)]).clamp(1, L)
+        for b, sl_ in enumerate(real):
+            rc[sl_] = cc[b, acc[b] - 1]
+            rs[sl_] = sc[b, acc[b] - 1]
+        acc_prev = acc
+
+    ef = max(_rel_l2(GL.fold_state(ss[sl_], pd[sl_], int(acc_prev[b]), dims, L, nprog, lay), rs[sl_])
+             for b, sl_ in enumerate(real))
+    cf = max(_rel_l2(GL.window_taps(cv, sl_, int(acc_prev[b]), dims, L, nprog), rc[sl_])
+             for b, sl_ in enumerate(real))
+    assert ef < tol_ssm and cf < GL.TOL_Y, (ef, cf)
 
 
 

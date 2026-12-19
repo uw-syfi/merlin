@@ -1804,14 +1804,18 @@ def test_profile_region_map_covers_the_split_back_keys():
     from merlin.serving.qwen3_8_flash_next.service import pd_prefill_sched as PS
 
     assert [PS.region_key_label(k) for k in (("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1),
-                                             ("prefill", 2))] == ["prefill", "prefill.h2", "mtp_prefill", "prefill.L2"]
+                                             ("mtp_prefill", 1, "h2"), ("prefill", 2),
+                                             ("mtp_prefill", 1, "front"))] == [
+        "prefill", "prefill.h2", "mtp_prefill", "mtp_prefill.h2", "prefill.L2", "mtp_prefill.front"]
     gran = {"prefill": "layer", "mtp_prefill": "block"}
     ecfg = SimpleNamespace(context_buckets=(16384, 65536, 131072, 262144), granularity_for=gran.__getitem__)
     eng = SimpleNamespace(ecfg=ecfg, prefill_key=lambda C: ("prefill", 1, "h2") if C == 262144 else ("prefill", 1),
+                          mtp_prefill_key=lambda C: ("mtp_prefill", 1, "h2") if C == 262144 else ("mtp_prefill", 1),
                           _region_cache={("layer", ("prefill", 1)): [], ("layer", ("prefill", 1, "h2")): [],
-                                         ("block", ("mtp_prefill", 1)): [],
+                                         ("block", ("mtp_prefill", 1)): [], ("block", ("mtp_prefill", 1, "h2")): [],
                                          ("layer", ("prefill", 1), ("x",)): []})
-    assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1)]
+    assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1),
+                                                      ("mtp_prefill", 1, "h2")]
     assert PS.profiled_region_keys(eng, mtp=False) == [("prefill", 1), ("prefill", 1, "h2")]
     eng._region_cache = {("layer", ("prefill", 1)): [], ("op", ("prefill", 1, "h2")): []}  # h2 not built at layer
     assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1)]

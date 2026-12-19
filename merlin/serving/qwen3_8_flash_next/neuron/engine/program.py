@@ -66,6 +66,8 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as ple_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v2
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v27 as qsa_v27
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 from merlin.serving.qwen3_8_flash_next.neuron.ops import sampling as samp_ops
 
@@ -155,6 +157,8 @@ def _rs_kv(x):
 
 def _a2a_kv(x):
     return _all_to_all(x, "kv")
+
+
 def _ag_tp(x):
     return _all_gather(x, "tp")
 
@@ -358,8 +362,11 @@ def _gemma_norm(x, w, eps):
 
 
 class _Builder:
-    def __init__(self, ecfg, cfg, phase: str, L: int = 1, split_back: bool = False):
+    def __init__(self, ecfg, cfg, phase: str, L: int = 1, split_back: bool = False, block_stride: int = 4,
+                 front_only: bool = False):
         self.ecfg, self.cfg, self.phase, self.L = ecfg, cfg, phase, L
+        self.block_stride = int(block_stride)
+        self.front_only = bool(front_only)
         self.lay = layout_of(ecfg)
         self.imp = ecfg.impls
         self.st: list[Stage] = []
@@ -409,6 +416,13 @@ class _Builder:
                             and qsa_sh.front_split_ok(self.imp["qsa_select"], self.imp["qsa_scores"]))
         # qsa_front "kv_once": the window fronts defer their k / v writes to ONE write for the chunk (qsa_sh.write_kv)
         self.kv_once = bool(self.win and self.sharded and self.imp.get("qsa_front", "window") == "kv_once")
+        # production hybrid V2.7 QSA prefill (ops/qsa_prefill_v27.py): fused qkv_idx_proj + dynamic p2 K_SA_V27 +
+        # fast 16k masked_chunk + V2.6 TR=10 union + zero-copy a2a merge+gate (never split_back)
+        self.v27_front = bool(self.win and self.sharded and self.imp.get("qsa_front", "window") == "chunk_v27")
+        self.v27_back = bool(self.win and self.sharded and self.imp.get("qsa_back", "window") == "chunk_v27")
+        # plan 104: the V2.7 union back splits K_PREP_V2 between the two TP ranks of a kv_shard (each the fast pass on
+        # on both ranks: qsa_v2.union_prep_pair_trim). The back then reads tp_rank
+        self.prep_pair = bool(self.v27_back and qsa_v2.prep_pair_active(ecfg))
         # plan 106 (impl qsa_front_split "rank"; default "off"): the decode verify front's K_F on the KV head's half of
         # the rows + one TP all-gather (qsa_decode_front_pd.front_select split; its own row counts only), reads tp_rank
         self.front_rs = bool(not self.pre and self.sharded and self.comp_slot
@@ -437,6 +451,13 @@ class _Builder:
         if not self.sp(env):
             return x
         return x.reshape(self.lay.tp, x.shape[0] // self.lay.tp, *x.shape[1:]).index_select(0, env["tp_rank"])[0]
+
+    def pad_rows(self) -> bool:
+        """Plan 62 (g): the window prefill's union backs mask their pad rows (EngineConfig.union_pad_rows, the 200M
+        prefill pools'): the window back with qsa_prefill_attn "union_pd", one-pass and at the split bucket, and the
+        V2.7 back (qsa_back "chunk_v27"). Other backs keep their calls (only the union kernels read seq_end)."""
+        return bool(self.win and getattr(self.ecfg, "union_pad_rows", False)
+                    and (self.imp.get("qsa_prefill_attn") in ("union_pd", "union_v27") or self.v27_back))
 
     def windows(self, env):
         """Varlen window prefill: [(w, row slice of window w)] over the step's T rows (static on shapes); per-window
@@ -594,28 +615,57 @@ class _Builder:
             hn = [f"{L}.{k}.w{w}" for k in ("q12", "o0", "m0", "l0")]
             last = w == W - 1
 
-            def h0(env, w=w, rs=rs, hn=hn):
+            pad = self.pad_rows()  # plan 62 (g): both halves mask the window's pad rows
+            se = ["seq_end"] if pad else []
+
+            def h0(env, w=w, rs=rs, hn=hn, pad=pad):
                 assert env["positions"].shape[0] == W * Tw, (env["positions"].shape, W, Tw)
                 outs = qsa_sh.prefill_back_h0(env[f"{L}.q"][rs], env[f"{L}.groups"][:, rs], env[cache],
-                                              env["positions"][rs], env[bt][w], env["kv_shard"], ag=_ag_kv)
+                                              env["positions"][rs], env[bt][w], env["kv_shard"], ag=_ag_kv,
+                                              **({"seq_end": env["seq_end"][w:w + 1]} if pad else {}))
                 for n, t in zip(hn, outs):
                     env[n] = t
 
-            def h1(env, w=w, rs=rs, hn=hn, last=last):
+            def h1(env, w=w, rs=rs, hn=hn, last=last, pad=pad):
                 env[ys[w]] = qsa_sh.prefill_back_h1(
                     *(env[n] for n in hn), env[f"{L}.gate"][rs], env[f"{L}.groups"][:, rs], env[cache],
-                    env["positions"][rs], env[bt][w], env["kv_shard"], env[f"w.{L}.qsa"]["o_proj"], ag=_ag_kv,
-                    rs=_rs_kv)
+                    env["positions"][rs], env[bt][w], env["kv_shard"], _qsa_o_proj(env[f"w.{L}.qsa"]), ag=_ag_kv,
+                    rs=_rs_kv, **({"seq_end": env["seq_end"][w:w + 1]} if pad else {}))
                 if last:
                     env[f"{L}.ay_part"] = torch.cat([env[n] for n in ys], 0)
 
             self.add(f"{L}.qsa_back_h0.w{w}", f"qsa_{qa}_back", h0,
-                     [f"{L}.q", f"{L}.groups", cache, "positions", bt, "kv_shard"], hn, i, "attn", seg)
+                     [f"{L}.q", f"{L}.groups", cache, "positions", bt, "kv_shard"] + se, hn, i, "attn", seg)
             self.add(f"{L}.qsa_back_h1.w{w}", f"qsa_{qa}_back", h1,
                      hn + [f"{L}.gate", f"{L}.groups", cache, "positions", bt, "kv_shard", f"w.{L}.qsa"]
-                     + (ys[:-1] if last else []), [ys[w]] + ([f"{L}.ay_part"] if last else []), i, "attn", seg + 1)
+                     + (ys[:-1] if last else []) + se, [ys[w]] + ([f"{L}.ay_part"] if last else []), i, "attn",
+                     seg + 1)
             seg += 2
         return seg - 1
+
+    def front_v27_stages(self, L, i):
+        """Production Hybrid V2.7 chunk front as stages (front_split with qsa_front='chunk_v27'):
+        1. `qsa_proj`: fused `Q.qsa_and_indexer_project` over packed `qkv_idx_proj` + one `write_kv` / `compress_write`.
+        2. `qsa_select`: hybrid `K_SA_V27` (`C >= 65k`) / `K_SA_V2` (`C = 16k`) + `ag_kv` + `K_B2_EMIT_V2` + `ag_tp`."""
+        Tw, W = self.win, max(self.ecfg.prefill_buckets) // self.win
+        cache, bt = f"qsa_cache.{L}", "block_table"
+        qn, gn, xn = (f"{L}.{k}" for k in ("q", "gate", "qidx"))
+
+        def proj(env):
+            assert env["positions"].shape[0] == W * Tw, (env["positions"].shape, W, Tw)
+            env[qn], env[gn], env[xn] = qsa_v27.prefill_front_v27_proj(
+                env[f"{L}.ax"], env[f"w.{L}.qsa"], env[cache], env["rope_tab"], env["positions"], env["seq_end"],
+                env[bt], env["kv_shard"], window=Tw)
+
+        def select(env):
+            env[f"{L}.groups"], env[f"{L}.valid"] = qsa_v27.prefill_front_v27_select(
+                env[xn], env[cache], env["positions"], env["seq_end"], env[bt], env["kv_shard"], env["tp_rank"],
+                ag=_ag_kv, ag_tp=_ag_tp, window=Tw)
+
+        self.add(f"{L}.qsa_proj", "qsa_proj", proj, [f"{L}.ax", f"w.{L}.qsa", cache, "rope_tab", "positions", "seq_end",
+                                                     bt, "kv_shard"], [qn, gn, xn], i, "attn", 0)
+        self.add(f"{L}.qsa_select", "qsa_select", select, [xn, cache, "positions", "seq_end", bt, "kv_shard",
+                                                           "tp_rank"], [f"{L}.groups", f"{L}.valid"], i, "attn", 0)
 
     def esplit_pd_stages(self, L, n, w_name, x8=False):
         """moe_routed "fp8_esplit_pd" (ops/moe_esplit_pd.py), exchange (a): K1 on the rank's own rows -> the records'
@@ -1416,9 +1466,10 @@ def build_stages(ecfg, cfg, weights, phase: str, L: int = 1, split_back: bool = 
     """Target-model stage list. phase "prefill": one request chunk of T tokens; "decode": B requests x L tokens.
     split_back: the sharded window prefill's QSA back in two key halves, a region per half and window (plan 60,
     `_Builder.back_split_stages`; the engine's stage list for `qsa_sh.union_pd_split` context buckets)."""
-    b = _Builder(ecfg, cfg, phase, L, split_back)
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import block_stride as _block_stride
 
+    stride = _block_stride(ecfg.granularity_for(phase)) if block_stride is None else int(block_stride)
+    b = _Builder(ecfg, cfg, phase, L, split_back, block_stride=stride)
     b.embed("ids", "s.embed")
     if b.v2g_fidx:
         b.add("moe_fidx", "moe_fidx",
@@ -1480,6 +1531,15 @@ def build_mtp_stages(ecfg, cfg, weights, phase: str, select_rows: bool = True) -
     b.add("mtp.prelude", "mtp_prelude", prelude, ["mtp.e", hname, "w.Lmtp.pre"] + b.spr, ["mtp.s0"], "mtp",
           "embed")
     prev = b.layer("mtp", mw, "mtp.s0")
+    n_pre = len(b.st)
+    if phase == "mtp_prefill" and b.v27_front:
+        # Separate mtp.fill..mtp.prelude (seg 0) from Lmtp.attn_mix..Lmtp.qsa_front (seg 1) so Lmtp.qsa_front
+        # matches L3..L47's exact standalone QSA front template and avoids SBUF spill [NCC_INLA001] at T=4096 C=262k (j565).
+        b.st[n_pre:] = [
+            Stage(s.name, s.kind, s.fn, s.reads, s.writes, s.layer, s.part, s.seg + 1)
+            if s.layer == "mtp" else s
+            for s in b.st[n_pre:]
+        ]
     b.head(prev, "w.Lmtp.final_hc", layer="mtp_final", out="mtp.next_ids")
     if b.rsag and not b.win:
         b.add("Lmtp.full", "all_gather", lambda env: env.__setitem__("Lmtp.full", b.tp_full(env, env[prev])),

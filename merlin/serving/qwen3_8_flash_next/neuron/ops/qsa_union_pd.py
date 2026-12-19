@@ -62,6 +62,22 @@ VARIANTS = {"full": 1, "nodma": 2, "gather": 3, "slots": 4, "pe": 5}  # qsa_unio
 OOB_FORMS = {"sink": 1, "r3": 2, "gskip": 3, "act": 4, "actel": 5, "syncpk": 6}
 PD_OOB = os.environ.get("QSA_UNION_PD_OOB", "syncpk")
 MAX_NL = 1 << 14        # local groups per kernel pass: the prep's packed slot (g << WBITS) | word < 2^24 (WBITS 10)
+# How `pad_rows_unselected` forms its per-row pad flag (the masked_fill itself is the same in both, so the masked bias
+# is bit for bit the same): "wt" compares positions viewed [W, Tw] with seq_end [W, 1]; "rows" gathers each row's
+# seq_end by its window index (arange(T) // Tw) and compares [T] with [T]. At W 4 (plan 70's chunk back) neuronx-cc
+# tiles "wt"'s masked_fill of gb [2048, 16384] bf16 on 4 SBUF partitions (the predicate's W axis): its 64 MiB load and
+# 64 MiB store run at 13-22 GB/s, 8.3 ms per mask by the compiler's DMA estimate (6 ms measured in j299's profile: the
+# 262k back 23.4 ms per QSA layer, two masks, vs 11.4 unmasked in j289); "rows" gets 128-partition tiles, 0.48 ms.
+# W 1 (the window back) is tiled on 128 partitions either way (0.12 ms: j291's +0.6 ms per step). The engine reads it
+# when it builds its regions; FLASHNEXT_PAD_MASK_FORM=rows serves the row form (read at import, so the supervisor
+# and its ranks agree).
+PAD_MASK_FORM_ENV = "FLASHNEXT_PAD_MASK_FORM"
+PAD_MASK_FORMS = ("wt", "rows")
+PAD_MASK_FORM = os.environ.get(PAD_MASK_FORM_ENV, "wt")
+if PAD_MASK_FORM not in PAD_MASK_FORMS:
+    raise ValueError(f"{PAD_MASK_FORM_ENV}={PAD_MASK_FORM!r}: one of {PAD_MASK_FORMS}")
+
+
 # the prep's (core barrier, program-1 delay) forms (qsa_union_pd_nki.PREP_BARRIER / PREP_DELAY_OPS): (True, 0) is
 # what qsa_union_prep_pd serves; the others are plan 62's controls (no barrier: Job D's prep; delay: test-only skew)
 PREP_FORMS = ((True, False), (False, False), (True, True), (False, True))
@@ -77,11 +93,15 @@ def _make_kernels():
 
         from . import qsa_union_pd_nki as UK
     except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
-        return {}
-    return {n: wrap_nki(nki.jit()(getattr(UK, n))) for n in KERNELS}
+        return {}, {}
+    preps = {}
+    for b, d in PREP_FORMS:
+        dly = UK.PREP_DELAY_OPS if d else 0
+        preps[(b, d)] = wrap_nki(nki.jit()(UK.prep_variant(UK.PREP_LOOKUP, barrier=b, delay=dly)))
+    return {n: wrap_nki(nki.jit()(getattr(UK, n))) for n in KERNELS}, preps
 
 
-_JIT = _make_kernels()
+_JIT, _PREP_JIT = _make_kernels()
 
 
 def union_kernels(grid: int = 2, prep=None) -> dict:
@@ -89,7 +109,11 @@ def union_kernels(grid: int = 2, prep=None) -> dict:
     kernel's variant (`PREP_FORMS`, built at import) in place of the served qsa_union_prep_pd."""
     if not _JIT:
         raise RuntimeError("qsa_union_pd: the NKI kernels need nki and libtorch_neuronx_lite (device image)")
-    return {n: k[grid] for n, k in _JIT.items()}
+    K = {n: k[grid] for n, k in _JIT.items()}
+    prep = prep if prep is not None else PREP_FORM
+    if prep is not None:
+        K["qsa_union_prep_pd"] = _PREP_JIT[(bool(prep[0]), bool(prep[1]))][grid]
+    return K
 
 
 # ----------------------------------------------------------------------------- geometry (mirrors the kernel file)
@@ -184,14 +208,89 @@ def union_attn_outputs(o, m, l, Tq: int, barrier: bool = PD_BARRIER):
     return o, m, l
 
 
+def pad_rows_unselected(gb, positions, seq_end, form: str | None = None):
+    """Plan 62 (g): gb [T, NL] (the union operands' group bias: 0 selected, else GROUP_BIAS) with every PAD row --
+    position >= its window's seq_end (`Engine._window_inputs`: positions start + arange, the n_valid real rows
+    first) -- selecting nothing, its open group included (GROUP_BIAS on the whole row). positions [T] or [1, T]: W
+    windows of T / W consecutive rows each; seq_end [W] (W = 1: one window; plan 70's chunk back: W windows).
+
+    A tile's union is the union of its 10 rows' groups, sorted by the rows' bit words, and cut into trips of KT
+    keys. Without this, the pad rows that share the last real row's tile set that union's order and trip split, so
+    the tile's real rows' per-trip maxima and bf16 p rounding follow what the pads select. Pads sit past the
+    request (positions seq_end .. start + T - 1) and see groups whose block-table entries are NULL. The prefill
+    pool sends every discarded write to NULL (kv_sink off), so those groups' contents, and the pads' selections,
+    vary run to run. That is j244 / j254 / j262 - j270's in-context difference. In the simulator, other pad
+    selections change only that tile's real rows (a 31-row tail: row 30, rel ~1.7e-3) and leave every other row
+    bitwise. With the mask, every real row's union is its tile's real rows' alone, so its output is bitwise
+    independent of anything a pad row selects.
+
+    A pad-only tile has an empty union. It gets one padding trip (the plan's max(ceil(ucnt / SPT), 1)) and ends with
+    o = l = 0, m = NEG (the empty-tile contract). n_iter, one value that both programs read, stays >= 1, so both
+    LNC2 programs still run the same trip count.
+
+    form (None: PAD_MASK_FORM): how the per-row flag is formed, "wt" ([W, Tw] against [W, 1]) or "rows" (each row's
+    seq_end gathered by its window index, [T] against [T]). The flags are the same integers compared, so the two
+    forms' outputs are bit for bit equal; only the compiled layout differs (PAD_MASK_FORM)."""
+    T = gb.shape[0]
+    W = seq_end.numel()
+    if (form or PAD_MASK_FORM) == "rows":
+        widx = torch.arange(T, device=positions.device) // (T // W)
+        pad = positions.reshape(T) >= seq_end.reshape(W).to(positions.dtype).index_select(0, widx)
+    else:
+        pad = positions.reshape(W, T // W) >= seq_end.reshape(W, 1).to(positions.dtype)
+    return gb.masked_fill(pad.reshape(T, 1), S.GROUP_BIAS)
+
+
+def pad_mask_self_test(device, T: int, W: int, NL: int, compile_fn=None, log=print, seed: int = 6271) -> dict:
+    """Device check of `pad_rows_unselected`'s forms at the chunk back's shape (T rows = W windows, NL groups: the
+    widest the engine masks, full width before a key-half split): a bias of 0 / GROUP_BIAS / -0.0 entries, windows at
+    distinct depths with a full window, 31- / 7-row tails and an all-pad window (W > 1), each form compiled in a region
+    of its own -> its output bit for bit the host's "wt" mask. Raises RuntimeError naming the form and the first
+    differing rows; returns the statistics."""
+    cf = compile_fn or (lambda f: f)
+    Tw = T // W
+    g = torch.Generator().manual_seed(seed)
+    r = torch.randint(0, 1000, (T, NL), generator=g, dtype=torch.int16)
+    z, big, nz = (torch.tensor(x, dtype=torch.bfloat16) for x in (0.0, S.GROUP_BIAS, -0.0))
+    gb = torch.where(r < 5, nz, torch.where(r < 20, z, big))                     # -0.0 copied bit for bit
+    starts = [7 + 4099 * w for w in range(W)]
+    n = ([Tw] + [31, 7, 0] * W)[:W] if W > 1 else [31]
+    pos = torch.cat([torch.arange(s, s + Tw, dtype=torch.int64) for s in starts])
+    seq = torch.tensor([s + k for s, k in zip(starts, n)], dtype=torch.int64)
+    want = pad_rows_unselected(gb, pos, seq, form="wt")
+    bits = lambda t: t.contiguous().view(torch.int16)  # noqa: E731
+    stats = {}
+
+    def f_wt(gb_, pos_, seq_):
+        return pad_rows_unselected(gb_, pos_, seq_, form="wt")
+
+    def f_rows(gb_, pos_, seq_):
+        return pad_rows_unselected(gb_, pos_, seq_, form="rows")
+
+    dg, dp, ds = gb.to(device), pos.to(device), seq.to(device)
+    for form, fn in (("wt", f_wt), ("rows", f_rows)):
+        got = cf(fn)(dg, dp, ds).cpu()
+        if not torch.equal(bits(got), bits(want)):
+            bad = (bits(got) != bits(want)).any(-1).nonzero().view(-1)
+            raise RuntimeError(f"pad mask self-test failed (form {form!r}, T {T} = {W} x {Tw}, NL {NL}, real rows {n}):"
+                               f" {bad.numel()} rows differ from the host's mask (first {bad[:8].tolist()})")
+        stats[form] = "bitwise"
+    log(f"pad mask self-test passed (T {T} = {W} x {Tw}, NL {NL}, real rows {n}): {stats}")
+    return stats
+
+
 def union_kernel_outputs(q12, k_pool, v_pool, lbt, positions, gmask, shard, shards: int | None = None,
-                         kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None):
+                         kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None,
+                         seq_end=None, k_scale: float = 1.0):
     """glue + prep + plan + attention: the kernel's o [NTP + s, 120 * 256], m, l [NTP + s, 120] (fp32; rows past Tq
     of tiles 0 .. NTP - 1 empty: m = NEG, l = o = 0; rows NTP .. the kernel's sink rows, garbage: s = 2 for the
-    per-program forms act / actel / syncpk, 1 for sink / gskip, 0 for r3) for q12 [Tq, 12, D]."""
+    per-program forms act / actel / syncpk, 1 for sink / gskip, 0 for r3) for q12 [Tq, 12, D]. seq_end [1] (plan 62
+    (g), `pad_rows_unselected`): rows at positions >= seq_end select nothing; None: every row as given."""
     shards = shards or S.KV_SHARDS
     K = kernels or union_kernels()
-    gb, lb, qx, pbase = union_glue(q12, lbt, positions, gmask, shard, shards)
+    gb, lb, qx, pbase = union_glue(q12, lbt, positions, gmask, shard, shards, k_scale=k_scale)
+    if seq_end is not None:
+        gb = pad_rows_unselected(gb, positions, seq_end)
     rec, ucnt = K["qsa_union_prep_pd"](gb, lb)
     recG, metaF, Vf, n_iter = K["qsa_union_plan_pd"](rec, ucnt, pbase, geom_arg(shards, kt, q12.device))
     return K["qsa_union_attn_pd"](qx, k_pool, v_pool, recG, metaF, Vf, n_iter,
@@ -199,12 +298,12 @@ def union_kernel_outputs(q12, k_pool, v_pool, lbt, positions, gmask, shard, shar
 
 
 def union_partials(q12, k_pool, v_pool, lbt, positions, gmask, shard, shards: int | None = None, kt: int = PD_KT,
-                   kernels=None, variant: str | None = None, oob: str | None = None):
+                   kernels=None, variant: str | None = None, oob: str | None = None, seq_end=None):
     """The union kernels' per-shard partials (o [Tq, 12, D], m, l [Tq, 12], fp32) for q12 [Tq, 12, D]; variant
     (`VARIANTS`) "pe" (served: batched gathers + TensorE K^T), "full" (K^T by DMA transposes) or "slots" (per-slot
-    gathers); oob the store form (`OOB_FORMS`, None: PD_OOB)."""
+    gathers); oob the store form (`OOB_FORMS`, None: PD_OOB); seq_end: `union_kernel_outputs`'."""
     o, m, l = union_kernel_outputs(q12, k_pool, v_pool, lbt, positions, gmask, shard, shards, kt, kernels, variant,
-                                   oob)
+                                   oob, seq_end)
     return union_attn_outputs(o, m, l, q12.shape[0])
 
 
@@ -224,9 +323,11 @@ def union_back(q, cache, lbt, positions, gmask, shard, ag, rs, shards: int | Non
     row addresses: its o / m / l stores no longer skip out of bounds (qsa_union_pd_nki's module docstring)."""
     B, Tq, hl, Dh = q.shape
     assert B == 1, "prefill: one request chunk"
+    ks = Q.KV_K_SCALE if cache["k"].dtype == Q.FP8 else 1.0
+    vs = Q.KV_V_SCALE if cache["v"].dtype == Q.FP8 else 1.0
     o, m, l = union_kernel_outputs(S._gather_q(q[0], ag), cache["k"], cache["v"], lbt, positions, gmask, shard,
-                                   shards, kt, variant=variant)
-    return union_merge(o, m, l, Tq, ag, rs, q.dtype, out_barrier).view(B, Tq, hl, Dh)
+                                   shards, kt, variant=variant, k_scale=ks)
+    return union_merge(o, m, l, Tq, ag, rs, q.dtype, out_barrier, v_scale=vs).view(B, Tq, hl, Dh)
 
 
 def half_operands(lbt, positions, gb, shards: int, half: int):
@@ -244,29 +345,37 @@ def half_operands(lbt, positions, gb, shards: int, half: int):
 
 
 def union_half_outputs(q12, k_pool, v_pool, lbt, positions, gb, shard, half: int, shards: int | None = None,
-                       kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None):
+                       kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None,
+                       seq_end=None):
     """One key half of the two-half back: `union_kernel_outputs` at the one-pass shapes of C / 2 on `half_operands`
     (gb: the group bias [Tq, NL] at full width, bf16) -> its padded o, m, l.
 
     On the device each half's kernel set runs in a compiled region of its own (the split form, plan 60): two kernel
     sets at identical shapes in one region (one NEFF) share storage: half 1's attention never wrote the o / m / l the
     region read (j225 / j231: group-bias bytes 0x4A804A80 there), with distinct entry names and artifacts too (j235,
-    form one 0/8); a region per half passed every self-test on every rank (j231 da, j235 split 8/8)."""
+    form one 0/8); a region per half passed every self-test on every rank (j231 da, j235 split 8/8).
+
+    seq_end [1] (plan 62 (g)): `pad_rows_unselected` on the full-width bias at the rows' own positions, before the
+    column split, so both halves see the same masked rows."""
     shards = shards or S.KV_SHARDS
+    if seq_end is not None:
+        gb = pad_rows_unselected(gb, positions.reshape(1, -1), seq_end)
     lb, pos, g = half_operands(lbt.reshape(1, -1), positions.reshape(1, -1), gb, shards, half)
     return union_kernel_outputs(q12, k_pool, v_pool, lb, pos, g, shard, shards, kt, kernels, variant, oob)
 
 
 def union_half1_merged(q12, k_pool, v_pool, lbt, positions, gb, shard, o0, m0, l0, shards: int | None = None,
-                       kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None):
+                       kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None,
+                       seq_end=None):
     """Half 1's kernels and the exact join with half 0's padded (o0, m0, l0) (`merge_halves`): the second region of
-    the split form (one kernel set; half 0's outputs are region inputs)."""
+    the split form (one kernel set; half 0's outputs are region inputs). seq_end: `union_half_outputs`'."""
     return merge_halves(o0, m0, l0, *union_half_outputs(q12, k_pool, v_pool, lbt, positions, gb, shard, 1, shards,
-                                                        kt, kernels, variant, oob))
+                                                        kt, kernels, variant, oob, seq_end))
 
 
 def union_kernel_outputs_halves(q12, k_pool, v_pool, lbt, positions, gmask, shard, shards: int | None = None,
-                                kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None):
+                                kt: int = PD_KT, kernels=None, variant: str | None = None, oob: str | None = None,
+                                seq_end=None):
     """`union_kernel_outputs` over a context of NL = 2 NLh local groups, NLh <= MAX_NL (the 262,144 bucket at
     kv_shards 2), by two passes of the unchanged kernels at the one-pass shapes of C / 2 (`union_half_outputs`),
     joined by `merge_halves`; as ONE function: the host / simulator composition and the diagnostics' "one" form.
@@ -286,8 +395,10 @@ def union_kernel_outputs_halves(q12, k_pool, v_pool, lbt, positions, gmask, shar
     if gmask.dtype == torch.bool:
         gmask = S.group_bias(gmask.reshape(1, Tq, NL), open_group_local_ks(positions.view(1, Tq), shard, shards))
     gb = gmask.reshape(Tq, NL).to(torch.bfloat16)
-    h0 = union_half_outputs(q12, k_pool, v_pool, lbt, positions, gb, shard, 0, shards, kt, kernels, variant, oob)
-    return union_half1_merged(q12, k_pool, v_pool, lbt, positions, gb, shard, *h0, shards, kt, kernels, variant, oob)
+    h0 = union_half_outputs(q12, k_pool, v_pool, lbt, positions, gb, shard, 0, shards, kt, kernels, variant, oob,
+                            seq_end)
+    return union_half1_merged(q12, k_pool, v_pool, lbt, positions, gb, shard, *h0, shards, kt, kernels, variant, oob,
+                              seq_end)
 
 
 def merge_halves(o0, m0, l0, o1, m1, l1):
@@ -576,6 +687,77 @@ def _windows_check(T: int, C: int, W: int, shards: int, run_w, dv, host, nblk: i
     return {"rel_l2": max(v["rel_l2"] for v in st.values()), "key_rows_differ": 0, "windows": st}
 
 
+PAD_ROWS_CASES = (31, 7, 0)  # plan 62 (g): real rows of the partial window (31: j244's request 2 tail; 0: all pads)
+
+
+def _pad_rows_check(T: int, C: int, shards: int, run, dv, host, nblk: int, g, device, what: str,
+                    tol: dict | None = None) -> dict:
+    """Plan 62 (g), the served pad mask (`pad_rows_unselected`) on one window of T rows at the one-pass shape (T, C)
+    for each n in PAD_ROWS_CASES: n real rows (`union_selection`) and T - n pad rows. The pads get two different
+    selections, A and B (~512 random visible groups per row, including groups past the real rows' end), and run
+    takes (q12, k, v, lbt, pos, selection bits, shard, seq_end) -> o, m, l [T, 12, ...], with seq_end = start + n.
+    - The real rows' o / m / l under B are bitwise those under A, so the real rows are pad-selection invariant.
+    - They are bitwise the same kernels on the host-masked selection (every pad row GROUP_BIAS, seq_end start + T,
+      so the device masks nothing): the reference no pad can move. The device mask is the host's.
+    - They are within the host fp32 reference (`check_partials`, real rows).
+    - Every pad row is empty: m <= -1e28, l = o = 0. n = 0 is the all-pad window, every tile empty.
+    The split back (C > MAX_NL local groups) runs here through its two regions (half 0, then half 1 and the join),
+    tol HALF_TOL; its rows sit at C - T - 517, deep in key half 1, so both halves' unions see the pads.
+    Raises RuntimeError on a mismatch."""
+    NL, LB = C // (Q.RATIO * shards), C // (Q.BLOCK_SIZE * shards)
+    shard = torch.tensor([1], dtype=torch.int64)
+    start = C - T - 517
+    pos = torch.arange(start, start + T, dtype=torch.int64).view(1, T)
+    lbt = torch.randint(1, nblk, (1, LB), generator=g, dtype=torch.int32)
+    q12 = (torch.randn(T, HQ, Q.HEAD_DIM, generator=g) * 2.0).to(torch.bfloat16)
+    Kf = Q.gather_context(host["k"], lbt)[0, :, 0].float()
+    Vf = Q.gather_context(host["v"], lbt)[0, :, 0].float()
+    real_sel = union_selection(pos, shard, NL, shards, seed=T + C + 77)
+    gid = local_group_ids_ks(NL, shard, shards).long()
+    vis = 4 * gid[None, :] + 3 <= pos.view(T, 1)                         # complete visible groups per row
+
+    def pads(seed):
+        r = torch.rand(T, NL, generator=torch.Generator().manual_seed(seed))
+        return vis & (r < 512.0 / vis.sum(-1, keepdim=True).clamp_min(1))
+
+    pa, pb = pads(C + 1), pads(C + 2)
+    dq, dl, dp, dsh = q12.to(device), lbt.to(device), pos.to(device), shard.to(device)
+
+    def go(sel, n_end):
+        gb = group_bias_ks(sel, pos, shard, shards)
+        return [t.cpu() for t in run(dq, dv["k"], dv["v"], dl, dp, _pack_mask(gb == 0).to(device), dsh,
+                                     torch.tensor([n_end], dtype=torch.int64).to(device))]
+
+    stats = {}
+    for n in PAD_ROWS_CASES:
+        real = torch.arange(T).view(T, 1) < n
+        A = go(torch.where(real, real_sel, pa), start + n)
+        B = go(torch.where(real, real_sel, pb), start + n)
+        gbm = pad_rows_unselected(group_bias_ks(torch.where(real, real_sel, pa), pos, shard, shards), pos,
+                                  torch.tensor([start + n]))
+        bits = _pack_mask(gbm == 0).to(device)
+        R = [t.cpu() for t in run(dq, dv["k"], dv["v"], dl, dp, bits, dsh,
+                                  torch.tensor([start + T], dtype=torch.int64).to(device))]
+        tag = f"{what}, {n} real rows of {T}"
+        for name, X in (("other pad selections", B), ("the host-masked reference", R)):
+            bad = [k for k, a, b in zip("oml", A, X) if not torch.equal(a[:n], b[:n])]
+            if bad:
+                raise RuntimeError(f"qsa union pd self-test failed ({tag}): the real rows' {bad} differ under "
+                                   f"{name} (the pad mask must make them pad-selection invariant, bit for bit)")
+        o, m, l = A
+        if not (bool((m[n:] <= -1e28).all()) and float(l[n:].abs().sum()) == 0.0
+                and float(o[n:].abs().sum()) == 0.0):
+            raise RuntimeError(f"qsa union pd self-test failed ({tag}, pad rows): m {m[n:].flatten()[:4].tolist()}, "
+                               f"|l| {float(l[n:].abs().sum())}, |o| {float(o[n:].abs().sum())}; want m = -1e30, "
+                               f"l = o = 0")
+        st = {"pad_rows": T - n, "invariant": True}
+        if n:
+            rm, rl, ro = sparse_partials_ref(q12[:n], Kf, Vf, gbm[:n], pos[:, :n], shard, shards)
+            st.update(check_partials(o[:n], m[:n], l[:n], ro, rm, rl, tag, tol))
+        stats[f"n{n}"] = st
+    return stats
+
+
 U10_J94 = 1065.0         # mean 10-row union of j94's real masks at kv_shards 2, end 90,112 (plan 45's re-shard)
 U10_EXP = 0.115          # U_10 grows as end^0.115 (j94 at 90,112 and 204,800)
 U10_SIGMA = 0.2          # lognormal spread of the per-tile union (j94: p90 / mean ~1.26)
@@ -750,7 +932,8 @@ def pass_shapes(shapes, shards: int = 2) -> tuple:
 
 def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD_KT,), compile_fn=None, log=print,
                        cache=None, variant: str | None = None, oob: str | None = None,
-                       halves_mode: str = "split", windows: int = 1, prep_draws: int = PREP_DRAWS) -> dict:
+                       halves_mode: str = "split", windows: int = 1, prep_draws: int = PREP_DRAWS,
+                       pad_rows: bool = False, kv_dtype=torch.bfloat16) -> dict:
     """Device startup check of the union back (prep, plan and attention at each KT of `kts`) at each (T, C) of
     `shapes` against the host fp32 reference (`sparse_partials_ref`) on adversarial causal selections
     (`union_selection`: an empty tile union on the shard, the largest union (10 disjoint 512-group sets), one 512-set
@@ -770,6 +953,8 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
     windows W > 1: also the served one-pass region shape (`_windows_check`): W windows of T rows at the widest
     one-pass shape of `shapes` in ONE region, each window's kernels and the cross-shard merge (`union_merge`, single
     rank stand-in collectives) as the engine's window back runs them, every window against the host reference.
+    pad_rows (plan 62 (g), the engine's EngineConfig.union_pad_rows): also `_pad_rows_check` at the widest one-pass
+    shape (partial and all-pad windows under the pad mask: real rows bitwise pad-selection invariant, pad rows empty).
     First the prep kernel alone on `prep_draws` seeded inputs per shape (`prep_self_test`; 0: none). Raises
     RuntimeError with both sides on a mismatch; returns the statistics."""
     cf = compile_fn or (lambda f: f)
@@ -778,13 +963,13 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
     g = torch.Generator().manual_seed(2468)
     engine_pool = cache is not None
     if not engine_pool:
-        cache = Q.new_cache(max(C // (Q.BLOCK_SIZE * shards) for _, C in shapes) + 97, 1, device=device)
+        cache = Q.new_cache(max(C // (Q.BLOCK_SIZE * shards) for _, C in shapes) + 97, 1, device=device, dtype=kv_dtype)
     dv = {k: cache[k] for k in ("k", "v", "comp")}
     nblk = dv["k"].shape[0]
     S._fill_pools(dv, compile_fn)
     host = {k: dv[k].cpu() for k in ("k", "v")}
     stats = {}
-    runs, runs_h, runs_w = {}, {}, {}
+    runs, runs_h, runs_w, runs_p, runs_hp = {}, {}, {}, {}, {}
     halves = any(C // (Q.RATIO * shards) > MAX_NL for _, C in shapes)
     for kt in kts:
         def dev_fn(q12, k, v, lbt, pos, bits, shard, kt=kt):
@@ -816,9 +1001,25 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
         runs[kt] = cf(dev_fn)
         if windows > 1:
             runs_w[kt] = cf(win_fn)
+        if pad_rows:
+            def pad_fn(q12, k, v, lbt, pos, bits, shard, seq_end, kt=kt):
+                return union_partials(q12, k, v, lbt, pos, _unpack_bias(bits), shard, shards, kt, variant=variant,
+                                      oob=oob, seq_end=seq_end)
+            runs_p[kt] = cf(pad_fn)
         if halves and halves_mode == "split":
             h0f, h1f = cf(h0_fn), cf(h1_fn)
             runs_h[kt] = lambda *a, h0f=h0f, h1f=h1f: h1f(*a, *h0f(*a))
+            if pad_rows:  # plan 62 (g): the split back's two regions with the pad mask (the 262,144 bucket)
+                def h0p_fn(q12, k, v, lbt, pos, bits, shard, seq_end, kt=kt):
+                    return union_half_outputs(q12, k, v, lbt, pos, _unpack_bias(bits), shard, 0, shards, kt,
+                                              variant=variant, oob=oob, seq_end=seq_end)
+
+                def h1p_fn(q12, k, v, lbt, pos, bits, shard, seq_end, o0, m0, l0, kt=kt):
+                    return union_attn_outputs(*union_half1_merged(q12, k, v, lbt, pos, _unpack_bias(bits), shard, o0,
+                                                                  m0, l0, shards, kt, variant=variant, oob=oob,
+                                                                  seq_end=seq_end), q12.shape[0])
+                h0p, h1p = cf(h0p_fn), cf(h1p_fn)
+                runs_hp[kt] = lambda *a, h0p=h0p, h1p=h1p: h1p(*a, *h0p(*a))
         elif halves:
             runs_h[kt] = cf(dev_fn_h)
     n = -1
@@ -829,6 +1030,10 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
                 for name, st in _halves_check(T, C, shards, runs_h[kt], runs[kt], dv, host, nblk, g, device,
                                               f"T {T}, C {C}, shards {shards}, KT {kt}").items():
                     stats[f"{T}x{C}_kt{kt}_{name}"] = st
+                if kt in runs_hp:
+                    stats[f"{T}x{C}_kt{kt}_pad_rows"] = _pad_rows_check(
+                        T, C, shards, runs_hp[kt], dv, host, nblk, g, device,
+                        f"T {T}, C {C}, shards {shards}, KT {kt}, two halves, pad mask", HALF_TOL)
             continue
         n += 1
         shard = torch.tensor([1 if n % 2 == 0 else 0], dtype=torch.int64)
@@ -854,6 +1059,11 @@ def union_pd_self_test(device, shapes=SELF_TEST_SHAPES, shards: int = 2, kts=(PD
             stats[f"{windows}x{T}x{C}_kt{kt}_windows"] = _windows_check(
                 T, C, windows, shards, run, dv, host, nblk, g, device, f"{windows} windows x T {T}, C {C}, shards "
                 f"{shards}, KT {kt}, one region")
+    if pad_rows and one:
+        T, C = max(one, key=lambda tc: (tc[1], tc[0]))
+        for kt, run in runs_p.items():
+            stats[f"{T}x{C}_kt{kt}_pad_rows"] = _pad_rows_check(T, C, shards, run, dv, host, nblk, g, device,
+                                                                f"pad rows, T {T}, C {C}, shards {shards}, KT {kt}")
     if engine_pool:  # hand the engine its pools back as allocated: all zero
         S._fill_pools(dv, compile_fn, zero=True)
         if any(bool(t.cpu().any()) for t in dv.values()):

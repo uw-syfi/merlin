@@ -943,9 +943,10 @@ ARMS = {"A": {}, "B": {"moe_shared": "torch_own"}}
 # Job 3 (integration): B + the accepted kernels: ws_dq routed experts (plan 47 / 52), the fused varlen GDN prefill
 # mixer (plan 40, 25bf6097), K_A' local top-512 with 8k-column gathers (plan 34, 09314c4a) and plan 45's in-bounds
 # union back (round 4, c917b76, KT 1024), and the window fronts' k / v written once per chunk (qsa_front "kv_once",
-# plan 53's j208 finding; with 3cd6ef4's quota column in every front).
+# plan 53's j208 finding; with 3cd6ef4's quota column in every front). qsa_back "window": the window back it measured
+# (the profile serves plan 70's chunk back since; A takes it, I and its children keep theirs).
 ARMS["I"] = dict(ARMS["B"], moe_routed="fp8_ws_dq", gdn_prefill="nki_wy", qsa_select="nki_pf",
-                 qsa_prefill_attn="union_pd", qsa_front="kv_once")
+                 qsa_prefill_attn="union_pd", qsa_front="kv_once", qsa_back="window")
 # j211: I's 4-layer block regions run ~100 ms against ~50 ms of their own op regions (+50 ms per block; the last
 # region, union back + ws_dq MoE + head, has none; every region with it holds 3 nki_wy GDN layers and one K_A' +
 # kv_once front). Block A/B arms that each take one of those back: Ig (gdn_prefill "nki"), Ik (qsa_select "nki":
@@ -1026,7 +1027,7 @@ def _profiled_steps(eng, wins, C, reps, root: Path, prog_) -> tuple[dict, dict]:
                   launches=launches)
     regs = eng.regions(eng.prefill_key(C))  # the bucket's stage list (plan 60: 262k cuts its backs per key half)
     if eng.ecfg.pd_mtp:  # the MTP window step's regions follow the target step's in every step
-        regs = regs + eng.regions(("mtp_prefill", 1))
+        regs = regs + eng.regions(eng.mtp_prefill_key(C))  # split at 262k as the target's
     p = dict(root=str(root), launches=launches, rec=rec, marks=marks, n_regions=len(regs),
              reps=reps, region_names=[r.name for r in regs], region_kinds=[list(r.kinds) for r in regs])
     try:  # plan 72: each region's collectives (start offset, duration) from the same system profile
