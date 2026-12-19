@@ -12,7 +12,7 @@ exact numerical parity against pure-PyTorch oracles, `qsa_union_pd.sparse_partia
   3. Fused LNC2 prefill merge+gate: `qsa_pf_pack_olm[_rows]_s2` + `qsa_pf_merge_gate_a2a[_scaled]_s2` vs fp32 oracle
      (incl. empty-row zero safety).
   4. End-to-end 4-rank TP4 (`kv_shards = 2`) `prefill_front_v27 + prefill_back_v27` (`C=16k` masked_chunk + `C=65k`
-     V2.6 `TR=10` union, zero-copy `pack_olm_rows`, `a2a`, packed `qkv_idx_proj`) vs unsharded
+     V2.6 `TR=10` union with the stq K_ATTN_V2, zero-copy `pack_olm_rows`, `a2a`, packed `qkv_idx_proj`) vs unsharded
      `qsa.qsa_prefill`, and at the served `T = 4096, W = 8` geometry.
   5. Static AST SDK 2.33 invariants + real `nki.simulate` of the served V2.7 kernels (the start-up self-test).
 """
@@ -476,7 +476,7 @@ def test_qsa_pf_pack_olm_and_merge_gate_a2a():
 )
 def test_e2e_tp4_v27_vs_unsharded_qsa_prefill(case_name, C, T, window, starts, n_valids):
     """End-to-end 4-rank TP4 (kv_shards = 2) `prefill_front_v27 + prefill_back_v27` (Production Hybrid: `C=16k`
-    masked_chunk + `C=65k` `v2_tr10` zero-copy `pack_olm_rows` + `a2a` + packed `qkv_idx_proj`) vs
+    masked_chunk + `C=65k` `v2_tr10` (stq K_ATTN_V2) zero-copy `pack_olm_rows` + `a2a` + packed `qkv_idx_proj`) vs
     unsharded `qsa.qsa_prefill`."""
     torch.manual_seed(2780 + C + sum(n_valids) + 1)
     W = T // window
@@ -872,7 +872,8 @@ def test_t4096_w8_nj208_union_and_pack_merge_cpu():
 
     recG, metaF, Vf, n_iter = kernels["v2_union_plan"](rec, ucnt, pbase)
     assert int(n_iter.item()) > 0
-    o_raw, m_raw, l_raw = kernels["v2_union_attn"](q_tiles, k_pool, v_pool, recG, metaF, Vf, n_iter)
+    o_raw, mlo_raw = kernels["v2_union_attn_stq"](q_tiles, k_pool, v_pool, recG, metaF, Vf, n_iter)
+    m_raw, l_raw = V2.unpack_ml(mlo_raw)
     N_pad = o_raw.shape[0] * V2.TR
     o_pad = o_raw.reshape(N_pad, 12, 256)
     m_pad = m_raw.reshape(N_pad, 12)
@@ -891,7 +892,7 @@ def test_t4096_w8_nj208_union_and_pack_merge_cpu():
     on_g = o_got / l_got.clamp_min(1e-30)[..., None]
     on_r = o_ref / l_ref.clamp_min(1e-30)[..., None]
     o_err = ((on_g - on_r)[vis].norm(dim=-1) / on_r[vis].norm(dim=-1).clamp_min(1e-6)).max().item()
-    assert m_err < 5e-3 and o_err < 1.5e-2, f"T=4096 W=8 FP8 K_ATTN_V2 err: m={m_err} o={o_err}"
+    assert m_err < 5e-3 and o_err < 1.5e-2, f"T=4096 W=8 FP8 K_ATTN_V2 (stq) err: m={m_err} o={o_err}"
 
     # Zero-copy `qsa_pf_pack_olm_rows_s2` (NTB=32) + `qsa_pf_merge_gate_a2a_scaled_s2` (NTB=16) at T=4096!
     r_off = V27.build_v27_pack_r_off(T, W, "cpu")
@@ -1022,6 +1023,7 @@ def test_real_nki_simulate_v27_self_test():
     nki = pytest.importorskip("nki")
     os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
     os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_back_stq_nki as KS
     from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v27_nki as K27
     from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2_nki as K2
 
@@ -1059,7 +1061,7 @@ def test_real_nki_simulate_v27_self_test():
         "count_emit": _sim(K2.qsa_prefill_v2_count_emit),
         "v2_union_prep": _sim(K2.qsa_prefill_v2_union_prep),
         "v2_union_plan": _sim(K2.qsa_prefill_v2_union_plan),
-        "v2_union_attn": _sim(K2.qsa_prefill_v2_union_attn),
+        "v2_union_attn_stq": _sim(KS.qsa_prefill_v2_union_attn_stq),
         "sel_to_gb": _sim(K27.qsa_pf_sel_to_gb_s2),
         "masked_chunk": _sim(K27.qsa_pf_masked_chunk_s2),
         "pack_olm": _sim(K27.qsa_pf_pack_olm_s2),

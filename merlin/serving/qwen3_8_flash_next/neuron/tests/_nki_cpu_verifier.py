@@ -979,6 +979,12 @@ def load_v27_nki_module():
     return load_nki_module("qsa_prefill_v27_nki.py")
 
 
+def load_back_stq_nki_module():
+    """Import plan 138's `qsa_back_stq_nki.py` (it reuses `qsa_prefill_v2_nki.py`'s constants: loaded first)."""
+    load_v2_nki_module()
+    return load_nki_module("qsa_back_stq_nki.py")
+
+
 @contextlib.contextmanager
 def topk_unsorted_shuffle(seed: int = 0):
     """Within the block, every `nisa.topk(sorted=False)` returns its top-K in a seeded random order per row."""
@@ -995,6 +1001,7 @@ def make_v27_cpu_kernels(nprog: int = 2, stats_log: list | None = None) -> dict:
     mod_v2 = load_v2_nki_module()
     mod = load_v27_nki_module()
     pair = load_v2_pair_nki_module()
+    stq = load_back_stq_nki_module()
     mapping = {
         "scores_topk": mod.qsa_prefill_v27_scores_topk,
         "v2_scores_topk": mod_v2.qsa_prefill_v2_scores_topk,
@@ -1003,7 +1010,7 @@ def make_v27_cpu_kernels(nprog: int = 2, stats_log: list | None = None) -> dict:
         "v2_union_prep_fast": pair.qsa_prefill_v2_union_prep_fast,  # plan 104's pair trim
         "v2_union_prep_fb": pair.qsa_prefill_v2_union_prep_fb,
         "v2_union_plan": mod_v2.qsa_prefill_v2_union_plan,
-        "v2_union_attn": mod_v2.qsa_prefill_v2_union_attn,
+        "v2_union_attn_stq": stq.qsa_prefill_v2_union_attn_stq,  # plan 138: the union back's K_ATTN_V2
         "sel_to_gb": mod.qsa_pf_sel_to_gb_s2,
         "masked_chunk": mod.qsa_pf_masked_chunk_s2,
         "pack_olm": mod.qsa_pf_pack_olm_s2,
@@ -1027,6 +1034,7 @@ def make_v2_cpu_kernels(nprog: int = 2, stats_log: list | None = None) -> dict:
     """Build a `kernels=` dict compatible with `qsa_prefill_v2` executing the real NKI kernels via NkiCpuVerifier."""
     mod = load_v2_nki_module()
     pair = load_v2_pair_nki_module()
+    stq = load_back_stq_nki_module()
     mapping = {
         "scores_topk": mod.qsa_prefill_v2_scores_topk,
         "count_emit": mod.qsa_prefill_v2_count_emit,
@@ -1034,7 +1042,8 @@ def make_v2_cpu_kernels(nprog: int = 2, stats_log: list | None = None) -> dict:
         "union_prep_fast": pair.qsa_prefill_v2_union_prep_fast,  # plan 104's pair trim
         "union_prep_fb": pair.qsa_prefill_v2_union_prep_fb,
         "union_plan": mod.qsa_prefill_v2_union_plan,
-        "union_attn": mod.qsa_prefill_v2_union_attn,
+        "union_attn": mod.qsa_prefill_v2_union_attn,  # rev 8: the stq revision's reference
+        "union_attn_stq": stq.qsa_prefill_v2_union_attn_stq,  # plan 138: the union back's K_ATTN_V2
     }
 
     def _wrap(name, fn):

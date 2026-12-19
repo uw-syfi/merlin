@@ -20,7 +20,9 @@ The P/D prefill engine serves these kernels (`qsa_prefill_v2_nki.py`) through th
     3. `K_PLAN_V2` (`qsa_prefill_v2_union_plan`): single-pass 262k flat U=4, UN=8 trip planner -> `recG, metaF, Vf`.
     4. `K_ATTN_V2`: rev 8 (`qsa_prefill_v2_union_attn`: flat single-loop U=4, UN=8 attention, 4 MiB batched SWDGE
        gathers, 2-ahead recG prefetch, K=11 Rep bias matmul directly into PSUM, direct PSUM max/exp, per-program sink
-       rows `NTP + pid`, `oob_mode=error` everywhere).
+       rows `NTP + pid`, `oob_mode=error` everywhere) served as its stq revision (plan 138, `qsa_back_stq_nki`: 4-slot
+       o_run / mlT store rings, m and l packed into one output with one store per trip), bit for bit rev 8 on
+       (o, m, l) after `unpack_ml`.
 """
 
 from __future__ import annotations
@@ -62,6 +64,7 @@ def _make_v2_kernels():
         from . import qsa_prefill_v2_nki as V2K
     except ImportError:
         return {}
+    from . import qsa_back_stq_nki as STQ  # plan 138: K_ATTN_V2's stq revision (its own module: own source salt)
     from . import qsa_prefill_v2_pair_nki as V2P  # plan 104: K_PREP_V2's pair trim (its own module)
 
     return {
@@ -70,6 +73,7 @@ def _make_v2_kernels():
         "union_prep": wrap_nki(nki.jit(V2K.qsa_prefill_v2_union_prep)),
         "union_plan": wrap_nki(nki.jit(V2K.qsa_prefill_v2_union_plan)),
         "union_attn": wrap_nki(nki.jit(V2K.qsa_prefill_v2_union_attn)),
+        "union_attn_stq": wrap_nki(nki.jit(STQ.qsa_prefill_v2_union_attn_stq)),
         "union_prep_fast": wrap_nki(nki.jit(V2P.qsa_prefill_v2_union_prep_fast)),
         "union_prep_fb": wrap_nki(nki.jit(V2P.qsa_prefill_v2_union_prep_fb)),
     }
@@ -90,6 +94,12 @@ def _v2_kernel(name: str, kernels: dict | None = None):
             f"QSA prefill V2 kernel {name!r} needs nki / libtorch_neuronx_lite (or pass `kernels=` on CPU)"
         )
     return kern[S.FRONT_PROGRAMS]
+
+
+def unpack_ml(mlo: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Plan 138: the stq revision's packed rows `mlo [NTP + 2, 2 * 120]` (row t = [m | l] of tile t) -> rev 8's
+    (m [NTP + 2, 120], l [NTP + 2, 120]), each contiguous (on the device two strided copies of 200 KB at T = 4096)."""
+    return mlo[:, :PR].contiguous(), mlo[:, PR:].contiguous()
 
 
 def v2_geometry(T: int, W: int) -> tuple[int, int, int, int]:
@@ -298,7 +308,9 @@ def union_kernel_outputs_v2(q12, k_pool, v_pool, lbt, positions, seq_end, sel_gi
     Returns full dense tensors including the 2 pre-initialized sink rows (NO `[:NTP]` slice and NO 3x `fusion_barrier`
     HBM copies). `v2_real_rows` strips sink + pad rows after `S._merge`.
     pair (plan 104): (tp_rank [1], the TP all-gather) runs K_PREP_V2 as `union_prep_pair_trim` when
-    `prep_pair_trim_ok(T, W)` (bit for bit the full call on every rec row K_PLAN_V2 reads), else the full call."""
+    `prep_pair_trim_ok(T, W)` (bit for bit the full call on every rec row K_PLAN_V2 reads), else the full call.
+    K_ATTN_V2 is the stq revision (plan 138); its packed m / l rows are unpacked here (`unpack_ml`), so (o, m, l)
+    are rev 8's layout."""
     T = positions.numel()
     lbt_pad, _NL = _pad_lbt_min(lbt)
     if seq_end is None:
@@ -315,9 +327,11 @@ def union_kernel_outputs_v2(q12, k_pool, v_pool, lbt, positions, seq_end, sel_gi
     else:
         rec, ucnt = _v2_kernel("union_prep", kernels)(sg_2d, lbt_pad, pos_2d, se, sh_t)
     recG, metaF, Vf, n_iter = _v2_kernel("union_plan", kernels)(rec, ucnt, pbase)
-    return _v2_kernel("union_attn", kernels)(
+    o, mlo = _v2_kernel("union_attn_stq", kernels)(
         q_tiles, k_pool.contiguous(), v_pool.contiguous(), recG, metaF, Vf, n_iter
     )
+    m, l = unpack_ml(mlo)
+    return o, m, l
 
 
 # --------------------------------------------------------------------------------------------- Pure-PyTorch Oracles
@@ -710,4 +724,79 @@ def prep_pair_self_test(device, T: int, window: int, NL: int, shard: int, tp_ran
         f"{'PASS' if not fails else 'FAIL ' + str(fails)} {report}")
     if strict and fails:
         raise RuntimeError(f"plan 104 pair prep self-test failed ({fails}): {report}")
+    return report
+
+
+def _stq_pool(pool: torch.Tensor, blocks: int | None) -> torch.Tensor:
+    """pool [n, 32, 1, 256] -> [blocks, 32, 1, 256]: its n blocks first, zero blocks after (the served pool's shape,
+    so the self-test compiles the served kernels' NEFFs; the block tables only reach the first n)."""
+    if not blocks or blocks == pool.shape[0]:
+        return pool
+    if blocks < pool.shape[0]:
+        raise ValueError(f"_stq_pool: {blocks} blocks < the inputs' {pool.shape[0]}")
+    out = torch.zeros((blocks,) + tuple(pool.shape[1:]), dtype=pool.dtype)
+    out[:pool.shape[0]] = pool
+    return out
+
+
+def union_attn_stq_self_test(device, T: int, window: int, NLs, shard: int, *, compile_fn=None, log=print,
+                             strict: bool = True, kernels: dict | None = None, kv_dtype=torch.bfloat16,
+                             n_blk: int = 1024, pool_blocks: int | None = None,
+                             cases: tuple = ("clean", "overflow")) -> dict:
+    """Plan 138 start-up self-test (raises on any difference, no fallback): K_ATTN_V2's stq revision (the served
+    `union_attn_stq`) against rev 8 on the same K_PREP_V2 + K_PLAN_V2 outputs, in one region, bit for bit on
+    (o, m, l) over the NTP tiles after `unpack_ml`, at (T, window) and every NL in NLs (the union buckets' local
+    groups), on `prep_pair_inputs`: partial windows (seq_end mid-window in each
+    half: all-masked rows past it), u ~ 1,100 per tile (~5 trips), "clean", and "overflow" with a Sort-2 overflow
+    tile in each half (u ~ 2,300). pool_blocks: the K / V pools' block count (the engine passes its own, so the
+    kernels under test are the served NEFFs); one pool pair serves every case (the block tables reach its first
+    n_blk blocks)."""
+    names = ["union_attn_stq"]
+    dev = torch.device(device)
+    _run = compile_fn or (lambda fn: fn)
+    W = T // window
+    _, _, _, NTP = v2_geometry(T, W)
+
+    def stq_vs_rev8(sg, lb, po, se, sh, qt, kp, vp, pb):
+        rc, uc = _v2_kernel("union_prep", kernels)(sg, lb, po, se, sh)
+        rg, mf, vf, ni = _v2_kernel("union_plan", kernels)(rc, uc, pb)
+        outs = [uc, ni, *_v2_kernel("union_attn", kernels)(qt, kp, vp, rg, mf, vf, ni)]
+        for name in names:
+            o, mlo = _v2_kernel(name, kernels)(qt, kp, vp, rg, mf, vf, ni)
+            outs += [o, *unpack_ml(mlo)]
+        return tuple(outs)
+
+    f = _run(stq_vs_rev8)
+    report = dict(T=T, W=W, NTP=NTP, shard=shard, kv_dtype=str(kv_dtype), entries=names,
+                  pool_blocks=pool_blocks or n_blk)
+    fails, pools = [], None
+    for NL in NLs:
+        for case in cases:
+            inp = prep_pair_inputs(T, window, NL, shard, overflow=case == "overflow", n_blk=n_blk,
+                                   kv_dtype=kv_dtype)
+            if pools is None:
+                pools = tuple(_stq_pool(inp[k], pool_blocks).to(dev) for k in ("k_pool", "v_pool"))
+            d = {k: v.to(dev) for k, v in inp.items() if k not in ("k_pool", "v_pool")}
+            res = [t.cpu() for t in f(d["sel_gid"], d["lbt"], d["pos"], d["se"], d["sh"], d["q_tiles"], *pools,
+                                      d["pbase"])]
+            u = res[0].reshape(-1).float()
+            r = dict(u_mean=round(float(u.mean().item()), 1), u_max=int(u.max().item()),
+                     n_iter=int(res[1].reshape(-1)[0].item()))
+            ok = True
+            for i, name in enumerate(names):
+                cmp = compare_oml(res[2:5], res[5 + 3 * i:8 + 3 * i], NTP)
+                r[name] = cmp
+                ok = ok and all(cmp[f"{x}_bitwise"] for x in "oml")
+            r["ok"] = ok
+            report[f"NL{NL}_{case}"] = r
+            if not ok:
+                fails.append(f"NL{NL}_{case}")
+                log(f"plan 138 stq MISMATCH (NL={NL}, {case}, T={T}, shard={shard}): {r}")
+            del d, res
+    del pools
+    report["ok"] = not fails
+    log(f"qsa back stq self-test (T={T}, W={W}, NLs={list(NLs)}, shard={shard}, {names} vs rev 8): "
+        f"{'PASS' if not fails else 'FAIL ' + str(fails)} {report}")
+    if strict and fails:
+        raise RuntimeError(f"plan 138 stq self-test failed ({fails}): {report}")
     return report

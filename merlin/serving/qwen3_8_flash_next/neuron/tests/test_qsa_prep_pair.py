@@ -246,7 +246,7 @@ def test_union_kernel_outputs_v2_trim_dispatch():
 
     kern = {"union_prep": fake_prep, "union_prep_fast": fake_fast, "union_prep_fb": fake_fb,
             "union_plan": lambda rec, uc, pb: (rec, uc, pb, None),
-            "union_attn": lambda *a: (torch.zeros(1), torch.zeros(1), torch.zeros(1))}
+            "union_attn_stq": lambda *a: (torch.zeros(1), torch.zeros(1, 2 * V2.PR))}
     T, W, Tw, NL = 512, 4, 128, 8192
     positions = torch.cat([torch.arange(w * 2000, w * 2000 + Tw) for w in range(W)])
     lbt = torch.ones(W, NL // 8, dtype=torch.int32)
