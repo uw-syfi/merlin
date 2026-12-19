@@ -1156,6 +1156,17 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
 
         native_tier.load(log=log)
         tier = native_tier.info() or native_tier.fallback()
+    plan141 = {}
+    if role == "decode":
+        # plan 141 (served: FLASHNEXT_DECODE_PLE_NATIVE=1 and FLASHNEXT_DECODE_OWN_FIRST=1, the served deployment's
+        # ple_native and own_first): with the native PLE embed on, build, load and self-test it here, then the served
+        # chain's PLE rows on every decode bucket against the Python worker's, before the warm-up (any failure raises:
+        # the rank never serves without)
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import ple_native
+
+        nat = ple_native.serve_native(eng, log=log)
+        if nat is not None:
+            plan141["ple_native"] = nat
     io = ArenaIO(eng, spec, log=log)
     aimp = (AsyncImport(io, per_step=getattr(profile, "import_chunks_per_step", IMPORT_CHUNKS_PER_STEP))
             if role == "decode" and async_handoff() else None)  # staging allocated once, here
@@ -1175,6 +1186,15 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     # plan 68: the decode chain's one-step-lookahead loop (pd_decode_lookahead), and its start-up self-test
     lookahead = role == "decode" and PDLA.enabled(eng, aimp is not None)
     la_test = lookahead and SELFTEST
+    if role == "decode" and ple_native.own_first_enabled():
+        # plan 141 stage 2 (served: FLASHNEXT_DECODE_OWN_FIRST=1, the served deployment's own_first): the own group's
+        # commits first at each read-back of the lookahead loop (the only loop it applies to: refused without it).
+        # Its host self-test runs here on every served bucket (raises on a difference); the lookahead self-test below
+        # runs its lookahead pass own-first on the device against the synchronous passes (a difference raises).
+        if not lookahead:
+            raise RuntimeError(f"{ple_native.OWN_FIRST_ENV}=1 needs the decode lookahead loop "
+                               f"(the async hand-off and the decode chain)")
+        plan141["own_first"] = dict(host_self_test=ple_native.enable_own_first(eng, log=log), device_self_test=la_test)
 
     def pool_check():
         """Every QSA layer's k / v pools read through the decode kernel (Engine.decode_pool_check), first: it leaves
@@ -1244,6 +1264,8 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                                           final_bytes=aimp.final_bytes, staging_bytes=aimp.staging_bytes)
                        if aimp is not None else dict(max_chunks=aexp.max_chunks) if aexp is not None else None)
     ready["pd"]["lookahead"] = lookahead
+    if plan141:  # plan 141's native PLE embed / own-first on: their start-up self-tests
+        ready["pd"]["plan141"] = plan141
     ready["pd"]["prompt_slab"] = slab.info() if slab is not None else None  # plan 121
     ready["pd"]["shm_ring"] = ring_info  # plan 121 step 1: the transport, the self-test, the build
     for key, stage, nat in (("native_trie", "dec", native), ("native_tier", "tier", tier)):

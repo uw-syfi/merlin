@@ -498,6 +498,10 @@ class PDDecodeProfile(AgentXFP8Profile):
     # the async hand-off's import chunks per chip and decode step (pd_rank.AsyncImport; IMPORT_CHUNKS_PER_STEP 2)
     import_chunks_per_step: int = 2
     pd_bulk_io: bool = False  # the hand-off's sync copies bulk-packed (EngineConfig.pd_bulk_io; PD_200M_BULK_IO)
+    # plan 165: the decode MoE world row gather's rank slice (EngineConfig.row_select): "index" (index_select on
+    # tp_rank, main's) or "dma" (rank_select.rank_block on tp_index; the served deployment's decode pool,
+    # PD_200M_ROW_SELECT); FLASHNEXT_ROW_SELECT overrides
+    row_select: str = "index"
 
     def grid(self) -> Grid:
         """Every decode bucket at every context bucket; with plan 100's decode rungs the lower rungs only at the
@@ -508,7 +512,8 @@ class PDDecodeProfile(AgentXFP8Profile):
         return Grid(pre, decode_grid(self.decode_buckets, self.context_buckets, self.decode_rungs))
 
     def engine_kwargs(self) -> dict:
-        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_DECODE_IMPLS, PLE_TP_SHARD_ENV
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import (
+            PD_DECODE_IMPLS, PLE_TP_SHARD_ENV, ROW_SELECT_ENV)
 
         # moe_pad_rows: a B10 bucket's 30 rows per chip are padded to 32 and sliced (T = 256); B8 is unchanged.
         # G1 with the PLE window (one state slot per request) and the classic GDN layouts dropped.
@@ -525,6 +530,8 @@ class PDDecodeProfile(AgentXFP8Profile):
         if self.moe_placement is not None:
             kw["moe_placement"] = self.moe_placement
         kw["pd_bulk_io"] = self.pd_bulk_io
+        # plan 165: the decode MoE world row gather's rank slice (index | dma); FLASHNEXT_ROW_SELECT overrides
+        kw["row_select"] = os.environ.get(ROW_SELECT_ENV, "").strip() or self.row_select
         return kw
 
 
@@ -580,6 +587,8 @@ RANK_ENV = (
     ("native_trie", "FLASHNEXT_NATIVE_TRIE"),
     ("shm_ring", "FLASHNEXT_SHM_RING"),
     ("exch_hdr_np", "FLASHNEXT_EXCH_HDR_NP"),
+    ("ple_native", "FLASHNEXT_DECODE_PLE_NATIVE"),
+    ("own_first", "FLASHNEXT_DECODE_OWN_FIRST"),
 )
 
 
@@ -690,7 +699,11 @@ class AgentXPD16Profile:
     # - shm_ring: plan 121's shared-memory ring for each pool's ("exchange",) record exchange and ("agree",) export
     #   agree, and its ctypes binding ("cdll": every ring call releases the GIL) (shm_ring.py; the supervisor creates
     #   the rings for these parts; a pool that cannot use its ring runs on Gloo);
-    # - exch_hdr_np: plan 121's numpy view of the record exchange's header (replica.header_view).
+    # - exch_hdr_np: plan 121's numpy view of the record exchange's header (replica.header_view);
+    # - ple_native: plan 141, the decode chain's host PLE rows by the native embed (engine/ple_native.py: built and
+    #   self-tested at the decode ranks' start; a host that cannot build it refuses to serve);
+    # - own_first: plan 141, the decode lookahead loop's own-group-first read-back (Engine._own_first; its host and
+    #   device self-tests at the decode ranks' start).
     announce: str | None = None
     async_handoff: bool | None = None
     async_restore: bool | None = None
@@ -702,6 +715,8 @@ class AgentXPD16Profile:
     native_trie: tuple | None = None
     shm_ring: tuple | None = None
     exch_hdr_np: bool | None = None
+    ple_native: bool | None = None
+    own_first: bool | None = None
     # plan 105: the frontend appends each chat record's block hashes ("ph", which its tokenizer thread computes anyway);
     # the router places with them and the prefill ranks take them as the prompts' prefix hashes (decision-equal: without
     # them each computes its own)
@@ -1146,6 +1161,10 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # or served run's routes (its "fit" block records the source; neuron/bench/moe_placement_fit.py rebuilds it).
     # Every other pool keeps moe_placement.json
     PD_200M_DECODE_PLACEMENT = (("moe_placement", "moe_placement_decode_repo64.json"),)
+    # plan 165 route c (E2E14 j785's FLASHNEXT_ROW_SELECT=dma): the served decode pool's MoE world row gathers take
+    # their rank slice by DMA (rank_select.rank_block on the tp_index input; its start-up self-test on every rank).
+    # Every other pool keeps main's index_select
+    PD_200M_ROW_SELECT = (("row_select", "dma"),)
     PROFILES["AGENTX_PD16_200M_B16_K3_V2"] = replace(
         PROFILES["AGENTX_PD16_200M_B16_K3"], name="AGENTX_PD16_200M_B16_K3_V2",
         arena_bytes=16 * 10**9, host_reserve_gb=85.0, numa_split_roles=True,
@@ -1165,17 +1184,19 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # the soft announce, the async hand-off and restores, synchronized full collections every 1,024 steps, decode
     # statistics every 2 s, the PLE table populated, one torch thread, the leaders' inbox reader threads, the native
     # decode tries and prefill tiers, every pool's exchange and agree through its shared-memory ring, the exchange
-    # header's numpy view; the frontend's chat records carry their block hashes; and the supervisor's prompt slab and
-    # tokenize memo.
+    # header's numpy view, the decode chain's native PLE embed and own-group-first read-back (plan 141, E2E14 j785); the
+    # decode pool's MoE row gathers slice by DMA (plan 165 route c, PD_200M_ROW_SELECT); the frontend's chat records
+    # carry their block hashes; and the supervisor's prompt slab and tokenize memo.
     PROFILES["AGENTX_PD16_200M_B24_K3_T4096"] = replace(
         PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_T4096",
         pool_specs=_PREFILL_FP8KV_T4096_POOLS + (
             PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8,
-                     PD_200M_DECODE_PLACEMENT + PD_200M_BULK_IO),),
+                     PD_200M_DECODE_PLACEMENT + PD_200M_BULK_IO + PD_200M_ROW_SELECT),),
         arena_bytes=44_188 * 452_608, host_reserve_gb=95.0, numa_decode_cpu_frac=0.4, supervisor_gc=30,
         announce="soft", async_handoff=True, async_restore=True, gc_sync=(1024, 1024), stats_period_s=(0.5, 2.0),
         ple_resident="populate", rank_threads=1, inbox_reader=True, record_hashes=True, native_trie=("dec", "tier"),
-        shm_ring=("exchange", "agree", "cdll"), exch_hdr_np=True, prompt_slab=True, tokenize_memo=True)
+        shm_ring=("exchange", "agree", "cdll"), exch_hdr_np=True, prompt_slab=True, tokenize_memo=True,
+        ple_native=True, own_first=True)
     PROFILES["AGENTX_PD16_200M_B24_K3_1X8P"] = replace(
         PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_1X8P",
         pool_specs=_PREFILL_FP8KV_1X8P_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))

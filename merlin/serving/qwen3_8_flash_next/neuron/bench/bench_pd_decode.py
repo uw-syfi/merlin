@@ -921,6 +921,397 @@ def la_brief(ls: dict | None) -> dict | None:
                 errors=dict(list((ls.get("errors") or {}).items())[:2]))
 
 
+# ------------------------------------------------------------------------------------------- plan 141: --ple-ab
+# The decode step boundary per arm: name -> (sys.setswitchinterval in us, None: the interpreter's 5 ms;
+# ple_native.set_native: True, inline after Region 0's launch; ple_native.set_own_first),
+# switched between fork sets on every rank alike. Per --ple-b batch
+# and --ple-ab arm one fresh fork set of the deepest chain bucket from the same allocator state (LA_GEOM's n_run forks
+# per chip, composed throughout: plan 118's plain arm), PLE_WARM untimed steps then --ple-steps through ple_loop (the
+# served lookahead order) under the NRT system profile. FLASHNEXT_DECODE_PREP_PATCH stays off.
+PLE_ARMS = {"off": (None, False, False), "si1000": (1000.0, False, False), "si500": (500.0, False, False),
+            "native": (None, True, False), "native_own": (None, True, True)}
+PLE_WARM = 3
+# a step's row: t0 / t1 / t_r1 perf_counter s (the launch call, decode_complete's return); r0s .. rest1 ms from t0:
+# the launch calls of regions 0, 1, 2 and the last (start / end; engine region_trace), the PLE worker's submit, job
+# start / end, the main thread's result() wait (start / end), the ple_emb H2D's end, the native embed (start / end) and
+# the deferred commits of the step before (own-first: inside this launch, after its regions); exch .. commit ms of the
+# step's read-back iteration (the exchange, the next prepare and its launches, the young gc, decode_complete, inside
+# it the chain.out read and the commit)
+PLE_ROW = ("t0", "t1", "n_dec", "r0s", "r0e", "r1s", "r1e", "r2s", "rls", "rle", "sub", "job0", "job1", "wait0",
+           "wait1", "h2d1", "nat0", "nat1", "rest0", "rest1", "exch", "prep", "n_prep", "bg", "wait", "rb", "commit",
+           "t_r1")
+_PLE_TM = (("sub", "ple_submit"), ("job0", "ple_job0"), ("job1", "ple_job1"), ("wait0", "ple_wait0"),
+           ("wait1", "ple_wait1"), ("h2d1", "ple_h2d1"), ("nat0", "ple_native0"), ("nat1", "ple_native1"),
+           ("rest0", "rest0"), ("rest1", "rest1"))
+# plan 141's frozen predictions (stages 1 + 2: native_own against off in the same job; j703's plain arm the base) and
+# its kill lines (stage 1: off's median result() wait before R1, native's B16 period cut, any digest; stage 2: the
+# last rank's R0 start, native_own against native)
+PLE_BASE = {16: dict(loss=4.40, period=64.7, r1_dur_med=1.87), 24: dict(loss=4.77, period=82.4)}
+PLE_PRED = {16: dict(loss=(1.9, 2.9), period=(62.2, 63.4), r1_dur_med=(None, 1.5)),
+            24: dict(loss=(2.1, 3.2), period=(79.8, 81.0))}
+PLE_KILL = dict(wait_ms=0.3, period_cut_ms=0.8, r0_fall_ms=0.2, si_share=0.5)
+
+
+def ple_loop(eng, reqs, B: int, n_total: int, exchange, young_gc=None, rows: list | None = None,
+             digests: list | None = None, clock=time.perf_counter) -> dict:
+    """One plan 141 arm's steps on `reqs` (per group, composed throughout) in pd_decode_lookahead's host order: per
+    step the exchange, the next step's prepare (pending: this step's rows), the young gc, the read-back
+    (decode_complete), the next launch; the engine's bench timers (Engine.dec_tm) and region trace on around each
+    launch and read-back. Appends one PLE_ROW list per step to `rows`; digests: each step's ids digest, after the next
+    launch (own-first fills the other groups' ids there). Returns dict(rows, pre: the launches of the first prepare)."""
+    rows = [] if rows is None else rows
+    pend = {id(r) for rs in reqs for r in rs}
+
+    def launch(prep_):
+        tm = eng.dec_tm = {}
+        eng.region_trace = []
+        nl = eng.launches
+        t0 = clock()
+        h_ = eng.decode_launch(reqs, prep=prep_, B=B)
+        t1 = clock()
+        tr, eng.region_trace = eng.region_trace, None
+        reg = {x[2]: (x[4], x[5]) for x in tr or () if x[0] == "R"}
+        last = max(reg) if reg else None
+
+        def ms(t):
+            return None if t is None else round(1e3 * (t - t0), 4)
+
+        x = dict(t0=t0, t1=t1, n_dec=eng.launches - nl)
+        for k, (s_, e_) in ((0, ("r0s", "r0e")), (1, ("r1s", "r1e")), (2, ("r2s", None)), (last, ("rls", "rle"))):
+            if k in reg:
+                x[s_] = ms(reg[k][0])
+                if e_:
+                    x[e_] = ms(reg[k][1])
+        for f, k in _PLE_TM:
+            x[f] = ms(tm.get(k))
+        return h_, x
+
+    try:
+        nl0 = eng.launches
+        prep = eng.decode_prepare(reqs, B=B)
+        pre = eng.launches - nl0
+        h, x = launch(prep)
+        for si in range(n_total):
+            ta = clock()
+            exchange()
+            tb, nb = clock(), eng.launches
+            if si + 1 < n_total:
+                prep = eng.decode_prepare(reqs, B=B, pending=pend)
+            tc, nc = clock(), eng.launches
+            if young_gc is not None:
+                young_gc()
+            td = clock()
+            tm = eng.dec_tm = {}
+            outs = eng.decode_complete(h)
+            te = clock()
+            rb0, rb1, c1 = tm.get("rb0"), tm.get("rb1"), tm.get("commit1")
+            x.update(exch=1e3 * (tb - ta), prep=1e3 * (tc - tb), n_prep=nc - nb, bg=1e3 * (td - tc),
+                     wait=1e3 * (te - td), rb=None if rb0 is None else 1e3 * (rb1 - rb0),
+                     commit=None if c1 is None else 1e3 * (c1 - rb1), t_r1=te)
+            rows.append([round(v, 4) if isinstance(v, float) and k not in ("t0", "t1", "t_r1") else v
+                         for k, v in ((k, x.get(k)) for k in PLE_ROW)])
+            if si + 1 < n_total:
+                h, x = launch(prep)
+            else:
+                eng.commit_rest()
+            if digests is not None:
+                digests.append(la_ids_digest(outs))
+    finally:
+        eng.dec_tm = None
+        eng.region_trace = None
+    return dict(rows=rows, pre=pre)
+
+
+def ple_device(rows: list, ex: list, pre: int = 0) -> dict:
+    """One rank's profiled plan 141 arm (rows: dicts of PLE_ROW; ex: its executions in launch order, (start, end, busy)
+    ms) -> per step the decode regions' (start, end, busy) after a count check (the first prepare's launches, then per
+    step n_dec regions and the next prepare's n_prep launches)."""
+    seq = [None] * pre
+    for i, r in enumerate(rows):
+        seq += [i] * r["n_dec"] + [None] * r["n_prep"]
+    if len(seq) != len(ex):
+        return dict(error=f"count check: {len(ex)} executions, {len(seq)} launches")
+    steps = [[] for _ in rows]
+    for i, x in zip(seq, ex):
+        if i is not None:
+            steps[i].append((x[0], x[1], x[2]))
+    return dict(steps=steps)
+
+
+def ple_boundary(dev: dict, warm: int) -> dict:
+    """The world's step boundary per step N > max(warm, 1) - 1 (dev: rank -> ple_device's steps; each rank aligned at its
+    own R11(N-1) end, the world gather: every rank's clock differs) -> per step the median rank's and the last rank's
+    R0(N) / R1(N) starts, the fastest rank's R0 / R1 (end - start: pure, no waiting), the loss (the last rank's R1
+    start - the fastest R0), the median rank's R1 duration, each rank's device period (R11 end to R11 end) and busy."""
+    n = min(len(v) for v in dev.values())
+    out = dict(r0_med=[], r0_last=[], r1_med=[], r1_last=[], r0_pure=[], r1_pure=[], loss=[], r0r1_last=[],
+               r1_dur_med=[], period=[], busy=[], idle=[])
+    for i in range(max(warm, 1), n):
+        a0, a1, d0, d1, per, busy = [], [], [], [], [], []
+        for st in dev.values():
+            p, c = st[i - 1], st[i]
+            if not p or len(c) < 2:
+                continue
+            ref = p[-1][1]
+            a0.append(c[0][0] - ref)
+            a1.append(c[1][0] - ref)
+            d0.append(c[0][1] - c[0][0])
+            d1.append(c[1][1] - c[1][0])
+            per.append(c[-1][1] - ref)
+            busy.append(sum(x[2] for x in c))
+        if not a1:
+            continue
+        out["r0_med"].append(statistics.median(a0))
+        out["r0_last"].append(max(a0))
+        out["r1_med"].append(statistics.median(a1))
+        out["r1_last"].append(max(a1))
+        out["r0_pure"].append(min(d0))
+        out["r1_pure"].append(min(d1))
+        out["loss"].append(max(a1) - min(d0))
+        out["r0r1_last"].append(max(a1) - max(a0))
+        out["r1_dur_med"].append(statistics.median(d1))
+        out["period"].append(statistics.median(per))
+        out["busy"].append(statistics.median(busy))
+        out["idle"].append(statistics.median(per) - statistics.median(busy))
+    return {k: _stats(v) for k, v in out.items()}
+
+
+_PLE_HOST = (("launch", "t0", "t1"), ("pre_r0", None, "r0s"), ("r0_call", "r0s", "r0e"), ("r1_sub", None, "r1s"),
+             ("r1_call", "r1s", "r1e"), ("r0e_r1s", "r0e", "r1s"), ("queued", None, "rle"), ("ple_lag", "sub", "job0"),
+             ("ple_job", "job0", "job1"), ("ple_wait", "wait0", "wait1"), ("ple_wait_end_r1s", "wait1", "r1s"),
+             ("native", "nat0", "nat1"), ("native_end_r1s", "nat1", "r1s"), ("rest", "rest0", "rest1"))
+
+
+def ple_host(rows: list, warm: int) -> dict:
+    """One rank's host split per step (PLE_ROW dicts) after `warm` steps: _PLE_HOST spans (ms) and the read-back's."""
+    T = rows[warm:]
+    out = {}
+    for name, a_, b_ in _PLE_HOST:
+        if a_ == "t0":
+            v = [1e3 * (r["t1"] - r["t0"]) for r in T]
+        else:
+            v = [r[b_] - (0.0 if a_ is None else r[a_]) for r in T
+                 if r.get(b_) is not None and (a_ is None or r.get(a_) is not None)]
+        out[name] = v
+    for k in ("exch", "prep", "bg", "wait", "rb", "commit"):
+        out[k] = [r[k] for r in T if r.get(k) is not None]
+    return out
+
+
+def ple_arm_stats(per: dict, warm: int) -> dict:
+    """One (batch, arm) over the ranks (per: rank -> dict(rows, pre, digests, executions)) -> rank 0's host period
+    (launch return to launch return, la_arm_stats'), the host split (rank 0 and every rank: _stats over steps), the
+    result() wait's per-step max over ranks, the world boundary (ple_boundary) and the digests."""
+    rows = {r: [dict(zip(PLE_ROW, x)) for x in v["rows"]] for r, v in per.items() if v.get("rows")}
+    if not rows:
+        return dict(error="no rows")
+    r0 = min(rows)
+    lead = rows[r0]
+    n = min(len(x) for x in rows.values())
+    e = dict(steps=n - warm, ranks=len(rows))
+    e["period_ms"] = _stats([1e3 * (lead[i + 1]["t1"] - lead[i]["t1"]) for i in range(warm, n - 1)])
+    hs = {r: ple_host(x[:n], warm) for r, x in rows.items()}
+    e["rank0"] = {k: _stats(v) for k, v in hs[r0].items()}
+    e["all"] = {k: _stats([y for h in hs.values() for y in h[k]]) for k in hs[r0]}
+    waits = [[x[i]["wait1"] - x[i]["wait0"] for x in rows.values()
+              if x[i].get("wait1") is not None and x[i].get("wait0") is not None] for i in range(warm, n)]
+    e["ple_wait_max_ms"] = _stats([max(w) for w in waits if w])
+    dev, errs = {}, {}
+    for r, v in per.items():
+        if v.get("executions") is not None and r in rows:
+            d = ple_device(rows[r], v["executions"], v.get("pre", 0))
+            if "error" in d:
+                errs[r] = d["error"]
+            else:
+                dev[r] = d["steps"]
+    if errs:
+        e["device_errors"] = dict(n=len(errs), first=next(iter(errs.values())))
+    if dev:
+        e["device"] = ple_boundary(dev, warm)
+        e["device"]["ranks"] = len(dev)
+    dg = {r: v.get("digests") for r, v in per.items()}
+    e["digests"] = dg.get(r0)
+    e["digests_ranks_equal"] = all(x == e["digests"] for x in dg.values())
+    e["errors"] = {r: v["error"] for r, v in per.items() if v.get("error")}
+    return e
+
+
+def _ple_stat(e: dict | None, path: str):
+    """path's median (p50), or the mean for the period (la_arm_stats' period_ms.mean: j703's 64.7 / 82.4 ms)."""
+    return _la_get(e or {}, path + (".mean" if path == "period_ms" else ".p50"))
+
+
+def ple_summary(have: list, a=None) -> dict:
+    """Plan 141's --ple-ab arms over every rank -> the native start-up self-test; per batch and arm ple_arm_stats;
+    the ids digests across the arms (la_summary's memory-effect rule: equal from the second fork set on); per batch the
+    arms against off (the mean of the off sets); the frozen predictions (native_own) and the kill lines."""
+    labs = {d["rank"]: d["ple_ab"] for d in have if isinstance(d.get("ple_ab"), dict)}
+    if not labs:
+        return dict(error="no rank ran the --ple-ab arms")
+    r0 = labs[min(labs)]
+    out = dict(arms=r0.get("arms"), batches=r0.get("batches"), chain=r0.get("chain"), bucket=r0.get("bucket"),
+               steps=r0.get("steps"), native=r0.get("native"), skipped=r0.get("skipped"),
+               errors={r: v.get("error") for r, v in labs.items() if v.get("error")})
+    out["selftest"] = dict(passed=all((v.get("native") or {}).get("ok") for v in labs.values()),
+                           failed=[r for r, v in labs.items() if not (v.get("native") or {}).get("ok")][:4])
+    if any("stage2" in v for v in labs.values()):  # stage 2's served start-up checks (chain rows, own-first)
+        out["stage2_selftest"] = dict(passed=all((v.get("stage2") or {}).get("ok") for v in labs.values()),
+                                      failed=[r for r, v in labs.items() if not (v.get("stage2") or {}).get("ok")][:4],
+                                      rank0=r0.get("stage2"))
+    warm = r0.get("warm", PLE_WARM)
+    sets = {}
+    for k, s0 in (r0.get("sets") or {}).items():
+        per = {r: v["sets"][k] for r, v in labs.items() if k in (v.get("sets") or {})}
+        st = ple_arm_stats(per, warm)
+        # a set that raised on any rank, or left no rows, is reported and left out of the comparisons (its digests
+        # and timings are partial)
+        no_rows = st.pop("error", None)
+        errs = st.get("errors") or {}
+        err = s0.get("error") or (f"rank {min(errs)}: {errs[min(errs)]}" if errs else None) or no_rows
+        sets[k] = dict(arm=s0.get("arm"), b=s0.get("b"), error=err, alloc=s0.get("alloc"), **st)
+    out["sets"] = {k: {kk: vv for kk, vv in v.items() if kk != "digests"} for k, v in sets.items()}
+    out["set_errors"] = {k: str(v["error"])[:300] for k, v in sets.items() if v.get("error")}
+    metrics = (("period", "period_ms"), ("loss", "device.loss"), ("r0_last", "device.r0_last"),
+               ("r0_med", "device.r0_med"), ("r1_last", "device.r1_last"), ("r1_med", "device.r1_med"),
+               ("r0r1_last", "device.r0r1_last"), ("r1_dur_med", "device.r1_dur_med"),
+               ("dev_period", "device.period"), ("busy", "device.busy"), ("idle", "device.idle"),
+               ("ple_wait", "all.ple_wait"), ("ple_wait_max", "ple_wait_max_ms"), ("ple_lag", "all.ple_lag"),
+               ("ple_job", "all.ple_job"), ("native", "all.native"), ("pre_r0", "all.pre_r0"),
+               ("r0_call", "all.r0_call"), ("r1_sub", "all.r1_sub"), ("r1_call", "all.r1_call"),
+               ("r0e_r1s", "all.r0e_r1s"), ("queued", "all.queued"), ("launch", "all.launch"),
+               ("rb", "all.rb"), ("commit", "all.commit"), ("rest", "all.rest"), ("wait", "all.wait"),
+               ("exch", "all.exch"), ("prep", "all.prep"), ("bg", "all.bg"))
+    by_b, bad, kills = {}, [], []
+    for b in out["batches"] or ():
+        ks = [k for k, v in sets.items() if v["b"] == b and not v.get("error")]
+        if not ks:
+            continue
+        arms = {}
+        for k in ks:
+            arms.setdefault(sets[k]["arm"], []).append(k)
+        m = {name: {mm: _la_mean([_ple_stat(sets[k], p) for k in kk]) for mm, p in metrics}
+             for name, kk in arms.items()}
+        base = m.get("off") or {}
+        rec = dict(sets={name: kk for name, kk in arms.items()}, arms=m,
+                   delta={name: {mm: (_r3(v - base[mm]) if v is not None and base.get(mm) is not None else None)
+                                 for mm, v in x.items()} for name, x in m.items() if name != "off"})
+        dg = {k: sets[k].get("digests") for k in ks}
+        ref = dg[ks[0]]
+        later = [dg[k] for k in ks[1:]]
+        rec["digests_equal"] = all(x == ref and x for x in dg.values())
+        rec["digests_equal_from_second"] = bool(later) and all(x == later[0] and x for x in later)
+        rec["digests_ranks_equal"] = all(sets[k].get("digests_ranks_equal") for k in ks)
+        rec["digests_first_diff"] = {k: next((i for i, (u, w) in enumerate(zip(ref or (), x or ())) if u != w),
+                                             None if len(ref or ()) == len(x or ()) else "len") for k, x in dg.items()}
+        rec["exact"] = (rec["digests_equal"] or rec["digests_equal_from_second"]) and rec["digests_ranks_equal"]
+        rec["memory_effect"] = rec["exact"] and not rec["digests_equal"]
+        if not rec["exact"]:
+            bad.append(f"b{b}")
+        by_b[f"b{b}"] = rec
+    out["by_b"] = by_b
+
+    def arm(b, name, mm):
+        return ((by_b.get(f"b{b}") or {}).get("arms") or {}).get(name, {}).get(mm)
+
+    def dl(b, name, mm):
+        return ((by_b.get(f"b{b}") or {}).get("delta") or {}).get(name, {}).get(mm)
+
+    def dl_native(b, mm):  # native's delta against off (inline after Region 0's launch)
+        return dl(b, "native", mm)
+
+    pred = {}
+    for b, P in PLE_PRED.items():
+        if f"b{b}" not in by_b:
+            continue
+        B0 = PLE_BASE[b]
+        p = pred[f"b{b}"] = {}
+        for mm in P:
+            got, d = arm(b, "native_own", mm), dl(b, "native_own", mm)
+            lo, hi = P[mm]
+            band = (None if lo is None else _r3(lo - B0[mm]), None if hi is None else _r3(hi - B0[mm]))
+            p[mm] = dict(off=arm(b, "off", mm), got=got, delta=d, pred=P[mm], pred_delta=band,
+                         ok_abs=_la_in(got, P[mm]), ok_delta=_la_in(d, band))
+    out["predictions"] = pred
+    K = PLE_KILL
+    if bad:
+        kills.append(f"ids digests differ across the arms: {bad}")
+    if not out["selftest"]["passed"]:
+        kills.append("the native PLE start-up self-test failed on some rank")
+    if not (out.get("stage2_selftest") or {}).get("passed", True):
+        kills.append("a stage 2 served start-up self-test (chain rows, own-first) failed on some rank")
+    w16 = arm(16, "off", "ple_wait")
+    if w16 is not None and w16 < K["wait_ms"]:
+        kills.append(f"stage 1: off's median result() wait before R1 {w16:.3f} ms < {K['wait_ms']} ms at B16")
+    pc = dl_native(16, "period")
+    if pc is not None and -pc < K["period_cut_ms"]:
+        kills.append(f"stage 1: native's B16 period cut {-pc:.3f} ms < {K['period_cut_ms']} ms")
+    s2 = {}
+    for b in out["batches"] or ():
+        n0, n1 = arm(b, "native", "r0_last"), arm(b, "native_own", "r0_last")
+        s2[f"b{b}"] = None if None in (n0, n1) else _r3(n0 - n1)
+    out["stage2_r0_last_fall"] = s2
+    # native_own's deferred commits inside the next launch (ms; None: own-first never deferred a commit)
+    out["own_first_rest_ms"] = {f"b{b}": arm(b, "native_own", "rest") for b in out["batches"] or ()}
+    stage2_kill = s2.get("b16") is not None and s2["b16"] < K["r0_fall_ms"]
+    # sys.setswitchinterval against native: the share of native's R0 -> R1 cut (the last rank's) and loss cut each
+    # switch-interval arm recovers (>= PLE_KILL si_share: native is not justified), and what it costs the main thread
+    si = {}
+    for b in out["batches"] or ():
+        for name in ("si1000", "si500"):
+            if arm(b, name, "loss") is None:
+                continue
+            r = {}
+            for mm in ("r0r1_last", "loss", "period"):
+                dn, ds = dl_native(b, mm), dl(b, name, mm)
+                r[mm] = dict(si=ds, native=dn, share=None if None in (dn, ds) or dn >= 0 else _r3(ds / dn))
+            r["cost"] = {mm: dl(b, name, mm) for mm in ("pre_r0", "r0_call", "r0_last", "launch", "commit", "exch",
+                                                         "prep", "bg", "wait")}
+            si[f"b{b}.{name}"] = r
+    out["switch_interval"] = si
+    si_most = [k for k, r in si.items() if k.startswith("b16") and (r["loss"]["share"] or 0) >= K["si_share"]]
+    # a kill line whose inputs are missing (a skipped or failed arm, no device profile) is not passed: the verdict
+    # names it instead of keeping the stage
+    untested = [x for x, v in (("B16 off result() wait", w16), ("B16 native period", pc)) if v is None]
+    stage2_untested = s2.get("b16") is None
+    out["kill"] = dict(stop=kills, stage2=stage2_kill, si_recovers_most=si_most, untested=untested,
+                       stage2_untested=stage2_untested)
+    s1v = "INCOMPLETE stage 1 (no " + ", no ".join(untested) + ")" if untested else "keep stage 1"
+    s2v = ("stage 2 untested (no B16 native and native_own device R0 starts)" if stage2_untested else
+           f"KILL stage 2 (own-first: the last rank's R0 start falls < {K['r0_fall_ms']} ms)" if stage2_kill
+           else "keep stage 2")
+    out["verdict"] = ("KILL: " + "; ".join(kills) if kills else
+                      f"native not justified: {si_most} recover >= {K['si_share']} of native's loss cut" if si_most
+                      else f"{s1v}; {s2v}")
+    return out
+
+
+PLE_BRIEF = ("period", "loss", "r0_last", "r1_last", "r0r1_last", "r1_dur_med", "ple_wait", "native", "pre_r0",
+             "r1_sub", "commit", "rest")
+
+
+def ple_brief(ps: dict | None) -> dict | None:
+    """The SUMMARY line's view of ple_summary: the verdict, kills, self-test, per batch the digests and the arms'
+    deltas against off, the predictions and the switch-interval shares."""
+    if not ps:
+        return None
+    if ps.get("error"):
+        return dict(error=ps["error"])
+    return dict(verdict=ps.get("verdict"), kill=ps.get("kill"), selftest=(ps.get("selftest") or {}).get("passed"),
+                stage2_selftest=(ps.get("stage2_selftest") or {}).get("passed"),
+                by_b={k: dict(exact=v.get("exact"), memory_effect=v.get("memory_effect"),
+                              off={m: (v.get("arms") or {}).get("off", {}).get(m) for m in PLE_BRIEF},
+                              delta={n: {m: x.get(m) for m in PLE_BRIEF} for n, x in (v.get("delta") or {}).items()})
+                      for k, v in (ps.get("by_b") or {}).items()},
+                predictions={b: {m: dict(got=x.get("got"), delta=x.get("delta"), ok_abs=x.get("ok_abs"),
+                                         ok_delta=x.get("ok_delta")) for m, x in p.items()}
+                             for b, p in (ps.get("predictions") or {}).items()},
+                stage2_r0_last_fall=ps.get("stage2_r0_last_fall"), own_first_rest_ms=ps.get("own_first_rest_ms"),
+                switch_interval={k: {m: (x.get(m) or {}).get("share") for m in ("r0r1_last", "loss", "period")}
+                                 for k, x in (ps.get("switch_interval") or {}).items()},
+                skipped=ps.get("skipped"), set_errors=dict(list((ps.get("set_errors") or {}).items())[:3]),
+                errors=dict(list((ps.get("errors") or {}).items())[:2]))
+
+
 def _pct(v, q):
     v = sorted(x for x in v if x is not None)
     if not v:
@@ -1260,11 +1651,239 @@ def v2g_ab_pairs(env=None) -> dict:
     return {1: (V2G.SERVED_DEFAULT, V2G.SERVED_LARGE_DEFAULT), 0: base}
 
 
-def ab_lines(kind: str) -> dict:
-    """The --rs-ab / --v2g-ab frozen lines: predictions, GO and KILL (busy ms saved per step, flag 0 - flag 1)."""
+def ab_lines(kind: str, built: str | None = None) -> dict:
+    """The --rs-ab / --v2g-ab frozen lines: predictions, GO and KILL (busy ms saved per step, flag 0 - flag 1).
+    built (--rowsel-ab): the row select flag 1 runs (ROWSEL_BUILT); no prediction band in code for it (route c's is
+    frozen in plan 165 from stage 2c, before stage 3), the GO / KILL lines."""
     if kind == "v2g":
         return dict(pred=V2G_PRED_BUSY_MS, central=V2G_PRED_CENTRAL_MS, go=V2G_GO_MS, kill_b24=V2G_KILL_B24_MS)
+    if kind == "rowsel":
+        return dict(pred={}, central=None, go=ROWSEL_GO_MS, kill_b24=ROWSEL_KILL_MS[24])
     return dict(pred=RS_PRED_BUSY_MS, central=None, go=RS_GO_MS, kill_b24=RS_KILL_B24_MS)
+
+
+# plan 165 (--rowsel-ab): the same arms over the decode MoE world row gather's rank slice (EngineConfig.row_select,
+# program.world_gather_rows): the engine is built with "dma" (FLASHNEXT_ROW_SELECT=dma: its static tp_index and its
+# start-up rank_select self-test on every rank); flag 0 = "index" (today's index_select(0, tp_rank)), flag 1 = "dma"
+# (route c: rank_select.rank_block on tp_index), switched through ecfg.row_select. Frozen (plan 165, before any device
+# job): ms/step saved = the median over a flag's arms of the chain's busy ms per step, flag 0 - flag 1; GO: B16 >= 1.2
+# and B24 >= 0.9, the ids digests equal on all 32 ranks in every arm, the self-tests passing, HBM at ready <= +0.02
+# GB; KILL: any bit difference, a nonfinite value, a hang or a self-test failure, HBM > +0.05 GB, or B16 < 0.5 and
+# B24 < 0.3 (both). HBM at ready over index, per rank: the device bytes the start-up self-test leaves allocated + the
+# bytes flag 1's chain regions add over flag 0's (rowsel_hbm, after the timed arms: each flag's chain built fresh
+# alone); the largest rank. In between: neither. Route c's prediction band is frozen in plan 165 from stage 2c's
+# read-out before stage 3 (none here: no in_pred).
+ROWSEL_BUILT = ("dma",)  # the row select flag 1 runs (the engine's build: FLASHNEXT_ROW_SELECT)
+
+
+def rowsel_modes(built: str = "dma") -> tuple:
+    """(flag 0, flag 1) of --rowsel-ab: today's "index", then the build's row select."""
+    if built not in ROWSEL_BUILT:
+        raise ValueError(f"--rowsel-ab: FLASHNEXT_ROW_SELECT one of {ROWSEL_BUILT}, got {built!r}")
+    return ("index", built)
+
+
+ROWSEL_MODES = rowsel_modes("dma")
+# the static input each row select's MoE row gathers read (program.ROW_SELECT_INPUT)
+ROWSEL_INPUT = {"index": "tp_rank", "dma": "tp_index"}
+ROWSEL_GO_MS = {24: 0.9, 16: 1.2}
+ROWSEL_KILL_MS = {24: 0.3, 16: 0.5}  # a speed KILL needs both batches below
+ROWSEL_HBM_GO_GB, ROWSEL_HBM_KILL_GB = 0.02, 0.05
+ROWSEL_MIN_ARMS = 5  # complete arms per flag and batch for a speed reading (of the x10 interleaved; else INVALID)
+
+
+def _hbm_total(hbm):
+    """The logical core's device-memory total now (HbmPeak.read), or None (no core; a counter read mid-update)."""
+    if hbm is None:
+        return None
+    try:
+        return int(hbm.read()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _neffs(core):
+    """The NEFFs loaded on the logical core's first physical core now (dryrun.counters' neffs_present), or None."""
+    if core is None:
+        return None
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.dryrun import counters
+
+    try:
+        return counters(core).get("neffs_present")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def rowsel_reads(eng, L: int) -> dict:
+    """Plan 165: evidence of the slice in force in the built programs: per decode-like stage list (host step, chain),
+    its MoE row gathers (".moe.ag" stages) and how many read tp_index (dma) / tp_rank (index)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+
+    out = dict(row_select=getattr(eng.ecfg, "row_select", "index"))
+    for nm, key in (("decode", ("decode", L)), ("chain", (prog.CHAIN_PHASE, L))):
+        ag = [x for x in (eng._stages.get(key) or ()) if str(x.name).endswith(".moe.ag")]
+        out[nm] = dict(ag=len(ag), **{k: sum(k in x.reads for x in ag) for k in ("tp_index", "tp_rank")})
+    return out
+
+
+def rowsel_switch_ok(rec: dict, built: str = "dma") -> bool:
+    """Plan 165: a switch record (flag, front_reads_tp_rank = rowsel_reads) left flag f's slice in force: the field
+    (rowsel_modes(built)[f]), and every MoE row gather of the chain reading that mode's input (tp_rank for index,
+    tp_index for dma) and none the others'."""
+    f = int(rec.get("flag", -1))
+    fr = rec.get("front_reads_tp_rank") or {}
+    ch = fr.get("chain") or {}
+    if f not in (0, 1) or built not in ROWSEL_BUILT or fr.get("row_select") != rowsel_modes(built)[f] \
+            or not ch.get("ag"):
+        return False
+    want = ROWSEL_INPUT[rowsel_modes(built)[f]]
+    return ch.get(want) == ch["ag"] and all(not ch.get(k) for k in set(ROWSEL_INPUT.values()) - {want})
+
+
+def rowsel_verdict(out: dict, S: dict, have: list, switch_ok: bool) -> dict:
+    """Plan 165's frozen stage-3 lines on rs_summary's batches (out). Evidence is told from missing evidence: a KILL
+    needs a failed self-test (a report not ok, or a construct error naming it), a difference between two present ids
+    digests or suites comparisons, a nonfinite verify logit, a hang (rc 124), HBM over the line, or both batches below
+    the speed lines; a GO needs every piece present. Sets out["verdict"] (GO / KILL: ... / NEITHER: ... / INVALID:
+    ...) and out["verdict_inputs"]; returns out."""
+    kills, missing = [], []
+    # the start-up self-test on every rank
+    st = {d["rank"]: d.get("row_select_self_test") for d in have}
+    st_err = [d["rank"] for d in have if "rank_select self-test" in str(d.get("s1_error") or "")]
+    st_bad = sorted({r for r, x in st.items() if isinstance(x, dict) and not x.get("ok")} | set(st_err))
+    st_ok = [r for r, x in st.items() if isinstance(x, dict) and x.get("ok")]
+    if st_bad:
+        kills.append(f"start-up self-test failed on ranks {st_bad[:8]}")
+    elif len(st_ok) != WORLD:
+        missing.append(f"self-test passed on {len(st_ok)} of {WORLD} ranks (the others reported nothing)")
+    # the suites across the flags (oracle verify logits, host ids), every rank's own comparison; a flag whose oracle
+    # raised compares nothing (missing, not a difference)
+    su = {d["rank"]: (d.get("rs_ab") or {}).get("suites") for d in have}
+
+    def cmp_eq(x):
+        eq = {k: (v or {}).get("equal") for k, v in ((x or {}).get("cmp") or {}).items()}
+        if "oracle_logits" in eq and any("oracle_error" in ((x or {}).get(fl) or {}) for fl in ("flag0", "flag1")):
+            eq["oracle_logits"] = None
+        return eq
+
+    su_bad = sorted(r for r, x in su.items() if any(e is False for e in cmp_eq(x).values()))
+    su_none = sorted(r for r, x in su.items() if not cmp_eq(x) or any(e is None for e in cmp_eq(x).values()))
+    if su_bad:
+        kills.append(f"suites differ across the flags on ranks {su_bad[:8]}")
+    n_su = len([r for r in su if r not in su_none])
+    if n_su != WORLD:
+        missing.append(f"suites compared on {n_su} of {WORLD} ranks")
+    nonfinite = {r: [((x or {}).get(fl) or {}).get("oracle_nonfinite") for fl in ("flag0", "flag1")]
+                 for r, x in su.items()}
+    nf = sorted(r for r, v in nonfinite.items() if any(n for n in v if n))
+    if nf:
+        kills.append(f"nonfinite verify logits on ranks {nf[:8]}: {[nonfinite[r] for r in nf[:4]]} (flag 0, 1)")
+    if S.get("rc") == 124:
+        kills.append("hang: the watchdog stopped the group (no progress for --stall-s)")
+    # the timed steps' ids digests: every arm of a batch against its first complete arm, rank by rank. An arm is
+    # complete when all 32 ranks hold its digests and its busy time counts every rank; an incomplete arm is dropped
+    # (listed) and the medians stand on the complete ones, at least ROWSEL_MIN_ARMS per flag and batch
+    by_rank = {d["rank"]: d for d in have}
+
+    def dig(r, key):
+        return (((by_rank.get(r) or {}).get("timing") or {}).get(key) or {}).get("ids_digest")
+
+    saved, med, n_arms, ids_diff, dropped = {}, {}, {}, [], []
+    for row in out.get("batches", {}).values():
+        b, arms = row["batch"], row.get("arms") or {}
+        full = {nm: x for nm, x in arms.items()
+                if all(dig(r, x["key"]) for r in range(WORLD)) and x.get("ranks_ok") in (None, WORLD)
+                and x.get("busy_ms") is not None}
+        dropped += [(b, nm) for nm in arms if nm not in full]
+        ref = next(iter(full.values()), {}).get("key")
+        for nm, x in full.items():
+            ids_diff += [(b, nm, r) for r in range(WORLD) if dig(r, x["key"]) != dig(r, ref)]
+        for f in (0, 1):
+            v = [x["busy_ms"] for x in full.values() if x["flag"] == f]
+            med[(b, f)] = statistics.median(v) if v else None
+            n_arms[(b, f)] = len(v)
+        saved[b] = (med[(b, 0)] - med[(b, 1)]) if med[(b, 0)] is not None and med[(b, 1)] is not None else None
+    if ids_diff:
+        kills.append(f"timed ids digests differ (batch, arm, rank): {ids_diff[:4]}")
+    # HBM at ready over index, per rank: what the start-up self-test leaves allocated (its report's hbm_bytes) + flag
+    # 1's chain regions over flag 0's (rowsel_hbm: each built fresh alone after the timed arms); the largest rank. A
+    # fresh build is a reading only when it loaded programs: each flag's build added bytes (within 2x of the other's)
+    # and NEFFs where counted (a build that loaded nothing new would read as a saving)
+    dd, d_chain, d_st, unloaded = [], [], [], []
+    skips = sorted({str(((d.get("rowsel_ab") or {}).get("hbm") or {}).get("skipped")) for d in have
+                    if ((d.get("rowsel_ab") or {}).get("hbm") or {}).get("skipped")})
+    for d in have:
+        h = (d.get("rowsel_ab") or {}).get("hbm") or {}
+        x = d.get("row_select_self_test")
+        stb = x.get("hbm_bytes") if isinstance(x, dict) else None
+        if not (all("chain_bytes" in (h.get(k) or {}) for k in ("0", "1")) and stb is not None):
+            continue
+        c0, c1 = h["0"]["chain_bytes"], h["1"]["chain_bytes"]
+        nn = [(h[k].get("neffs") or [None, None]) for k in ("0", "1")]
+        if min(c0, c1) <= 0 or min(c0, c1) < 0.5 * max(c0, c1) or any(
+                None not in n and n[1] - n[0] <= 0 for n in nn):
+            unloaded.append((d["rank"], c0, c1, nn))
+            continue
+        d_chain.append(c1 - c0)
+        d_st.append(stb)
+        dd.append(d_chain[-1] + stb)
+    hbm_gb = round(max(dd) / 1e9, 4) if dd else None
+    if hbm_gb is not None and hbm_gb > ROWSEL_HBM_KILL_GB:
+        kills.append(f"HBM at ready +{hbm_gb} GB > {ROWSEL_HBM_KILL_GB} GB")
+    if unloaded:
+        missing.append(f"HBM: a fresh chain build loaded nothing comparable on ranks {[u[0] for u in unloaded][:8]} "
+                       f"(rank, flag 0 / 1 bytes, NEFFs before / after): {unloaded[:2]}")
+    elif hbm_gb is None:
+        missing.append("HBM at ready not measured (the self-test's bytes and each flag's fresh chain build)"
+                       + (f": {skips[:2]}" if skips else ""))
+    elif len(dd) != WORLD:
+        missing.append(f"HBM at ready measured on {len(dd)} of {WORLD} ranks")
+    enough = all(n_arms.get((b, f), 0) >= ROWSEL_MIN_ARMS for b in (16, 24) for f in (0, 1))
+    s16, s24 = saved.get(16), saved.get(24)
+    if switch_ok and enough and s16 < ROWSEL_KILL_MS[16] and s24 < ROWSEL_KILL_MS[24]:
+        kills.append(f"saved B16 {s16:.3f} < {ROWSEL_KILL_MS[16]} and B24 {s24:.3f} < {ROWSEL_KILL_MS[24]} ms/step")
+    sw = out.get("switches") or []
+    if not sw:
+        missing.append("no switch records (rank 0)")
+    elif not switch_ok:
+        missing.append("a switch left the other slice in force: "
+                       + str([(x.get("flag"), x.get("reads")) for x in sw if x.get("slice_ok") is False][:2]))
+    for b in (16, 24):
+        for f in (0, 1):
+            if n_arms.get((b, f), 0) < ROWSEL_MIN_ARMS:
+                missing.append(f"{n_arms.get((b, f), 0)} complete flag-{f} arms at B{b} (< {ROWSEL_MIN_ARMS})")
+    if kills:
+        verdict = "KILL: " + "; ".join(kills)
+    elif missing:
+        verdict = "INVALID: " + "; ".join(missing)
+    elif s16 >= ROWSEL_GO_MS[16] and s24 >= ROWSEL_GO_MS[24] and hbm_gb <= ROWSEL_HBM_GO_GB:
+        verdict = (f"GO: saved B16 {s16:.3f} >= {ROWSEL_GO_MS[16]} and B24 {s24:.3f} >= {ROWSEL_GO_MS[24]} ms/step, "
+                   f"bit for bit, HBM +{hbm_gb} GB <= {ROWSEL_HBM_GO_GB}")
+    else:
+        verdict = (f"NEITHER: saved B16 {s16:.3f} (GO >= {ROWSEL_GO_MS[16]}), B24 {s24:.3f} (GO >= "
+                   f"{ROWSEL_GO_MS[24]}) ms/step, bit for bit, HBM +{hbm_gb} GB (GO <= {ROWSEL_HBM_GO_GB})")
+    out["verdict"] = verdict
+    out["verdict_inputs"] = dict(
+        b16_busy_saved_ms=s16, b24_busy_saved_ms=s24, busy_ms_median={f"B{b}.flag{f}": v for (b, f), v in med.items()},
+        arms_timed={f"B{b}.flag{f}": v for (b, f), v in n_arms.items()}, arms_dropped=dropped[:20],
+        wall_saved_ms={str(r_["batch"]): r_.get("wall_ms_saved") for r_ in out.get("batches", {}).values()},
+        self_test_passed=len(st_ok), self_test_failed=st_bad, suites_differ=su_bad, suites_missing=su_none[:8],
+        ids_differ=ids_diff[:8], nonfinite_ranks=nf, hang=S.get("rc") == 124,
+        hbm_ready_delta_gb=hbm_gb, hbm_chain_delta_gb=round(max(d_chain) / 1e9, 4) if d_chain else None,
+        hbm_selftest_gb=round(max(d_st) / 1e9, 4) if d_st else None, hbm_ranks=len(dd), switches_ok=switch_ok,
+        kills=kills, missing=missing)
+    return out
+
+
+def rowsel_kills(R_: dict) -> list:
+    """Plan 165's lines that end the job non-zero (summarize's kills): a correctness KILL (self-test, bits, nonfinite,
+    hang, HBM) and an INVALID verdict; the speed-only KILL is the verdict line alone."""
+    v = str(R_.get("verdict", ""))
+    ks = (R_.get("verdict_inputs") or {}).get("kills") or []
+    out = [dict(line="rowsel-ab", why=k) for k in ks if not k.startswith("saved ")]
+    if v.startswith("INVALID"):
+        out.append(dict(line="rowsel-ab", why=v[:400]))
+    return out
 
 
 # ------------------------------------------------------------------------------- failed compiles' workdirs
@@ -1445,6 +2064,14 @@ def pd_rank(rank: int, world: int, a) -> None:
         kw["decode_buckets"] = tuple(sorted(set(kw["decode_buckets"]) | {B10}))
         kw["num_slots"] = max(kw["num_slots"], spr * B10 + spr + len(a.buckets) + 1 + 3)
     v2g_pairs = None
+    rowsel = bool(a.rs_ab) and getattr(a, "ab_kind", "") == "rowsel"
+    rs_modes = None
+    if rowsel:  # plan 165: built with "dma" (its static input and start-up self-test on every rank); the
+        # arms switch the decode MoE row gather's slice (ecfg.row_select: index / the build's); FLASHNEXT_QSA_FRONT_
+        # RANKSPLIT stays as the job set it
+        assert kw.get("row_select") in ROWSEL_BUILT, ("--rowsel-ab: FLASHNEXT_ROW_SELECT", kw.get("row_select"))
+        rs_modes = rowsel_modes(kw["row_select"])
+        row["rowsel_ab"] = dict(built=kw["row_select"], hbm={})
     if a.rs_ab and a.ab_kind == "v2g":  # plan 127: built with the job's pipelined pair (its start-up self-test checks
         # it against today's kernels); the arms switch the pair (moe_decode_v2g.select)
         from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_v2g as V2G
@@ -1453,9 +2080,22 @@ def pd_rank(rank: int, world: int, a) -> None:
         sel = V2G.selection()
         assert (sel["served"], sel["large"]) == v2g_pairs[1] and sel["pipe_uni"], (sel, v2g_pairs)
         row["v2g_ab"] = dict(pairs={str(k): list(v) for k, v in v2g_pairs.items()}, built=sel)
-    elif a.rs_ab:  # plan 106: built with the rank split on (its start-up self-test); the arms switch it
+    elif a.rs_ab and not rowsel:  # plan 106: built with the rank split on (its start-up self-test); the arms switch it
         kw["impls"] = dict(kw["impls"], qsa_front_split="rank")
     prog_("pd: construct + S1 self-tests")
+    rsel_st = None
+    if rowsel:  # plan 165: the device bytes the engine's start-up rank_select self-test leaves allocated (its report)
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import rank_select as RSEL
+
+        rsel_st = RSEL.self_test
+
+        def _rsel_st_hbm(*args_, **kw_):
+            h0 = _hbm_total(hbm)
+            rep_ = rsel_st(*args_, **kw_)
+            h1 = _hbm_total(hbm)
+            return dict(rep_, hbm_before=h0, hbm_after=h1, hbm_bytes=None if None in (h0, h1) else h1 - h0)
+
+        RSEL.self_test = _rsel_st_hbm
     t0 = time.time()
     try:
         eng = Engine(EngineConfig(**kw), rank, world, log=log)
@@ -1463,6 +2103,9 @@ def pd_rank(rank: int, world: int, a) -> None:
         row["s1_error"] = f"{type(e).__name__}: {str(e)[:3000]}"
         save()
         raise
+    finally:
+        if rsel_st is not None:
+            RSEL.self_test = rsel_st
     eng.progress = prog_.region
     row.update(construct_s=round(time.time() - t0, 1), weight_bytes=eng.weight_bytes, kv_pool_bytes=eng.kv_pool_bytes,
                num_blocks=eng.ecfg.num_blocks, num_slots=eng.ecfg.num_slots, s1="pass",
@@ -1476,6 +2119,7 @@ def pd_rank(rank: int, world: int, a) -> None:
                flashnext_env=flashnext_env())
     if hbm is not None:
         row["hbm_constructed"] = hbm.take()
+    row["row_select_self_test"] = getattr(eng, "row_select_self_test", None)  # plan 165 (None: built with "index")
     save()
     ecfg = eng.ecfg
     L = ecfg.mtp_k + 1
@@ -1562,7 +2206,8 @@ def pd_rank(rank: int, world: int, a) -> None:
         try:  # plan 118's --la-b batches other than B: at the chain buckets (its arms and self-tests)
             eng.warmup(([("decode", b, C) for C in sorted(a.chain_buckets) for b in rs_bs] if a.rs_ab else
                         [("decode", B, C) for C in sorted({16384} | set(a.chain_buckets))])
-                       + [("decode", b, C) for b in (a.la_b if a.la_ab else ()) if b != B for C in a.chain_buckets],
+                       + [("decode", b, C) for b in (a.la_b if a.la_ab else a.ple_b if a.ple_ab else ()) if b != B
+                          for C in a.chain_buckets],
                        log=wlog)
         except Exception as e:  # noqa: BLE001
             warm_failed.append(f"{type(e).__name__}: {str(e)[:400]}")
@@ -1717,6 +2362,9 @@ def pd_rank(rank: int, world: int, a) -> None:
                 if rs_rec.get("dig") is not None:  # plan 106: this group's verify logits, bit for bit
                     rs_rec["dig"].append(raw_digest(lg) if hasattr(lg, "contiguous") else
                                          hashlib.sha256(json.dumps(lg, default=float).encode()).hexdigest()[:16])
+                    if hasattr(lg, "contiguous"):  # plan 165: nonfinite verify logits, counted per flag
+                        nf_ = int((~torch.isfinite(lg.detach().cpu())).sum())
+                        rs_rec["nonfinite"] = rs_rec.get("nonfinite", 0) + nf_
                 _, mg = top2(lg)
                 for j in range(L):
                     if p + j < last:
@@ -2103,6 +2751,8 @@ def pd_rank(rank: int, world: int, a) -> None:
 
             da = eng.direct_aot_stats() if hasattr(eng, "direct_aot_stats") else None
             return dict(v2g=V2G.selection(), compiles=(da or {}).get("compiles"))
+        if rowsel:  # plan 165: the field and the MoE row gathers' slice input in the host step and the chain
+            return rowsel_reads(eng, L)
         from merlin.serving.qwen3_8_flash_next.neuron.engine import program as PROG
 
         n_rs = {}
@@ -2124,6 +2774,8 @@ def pd_rank(rank: int, world: int, a) -> None:
             from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_v2g as V2G
 
             V2G.select(*v2g_pairs[f])
+        elif rowsel:  # plan 165: the slice the decode-like programs built from here on take
+            ecfg.row_select = rs_modes[f]
         else:
             eng.ecfg.impls["qsa_front_split"] = "rank" if f else "off"
         _drop_decode_regions(eng)
@@ -2140,8 +2792,15 @@ def pd_rank(rank: int, world: int, a) -> None:
             if host:
                 ok = arm_warmup(f"rs{rs_state['n']}_f{f}_host", [("decode", B, 16384)], None) and ok
             if rs_arm is not None:
+                h0 = _hbm_total(hbm) if rowsel else None
+                n0 = _neffs(core) if h0 is not None else None
                 ok = arm_warmup(f"rs{rs_state['n']}_f{f}_chain", [("decode", b, C) for C in rs_cs for b in rs_bs],
                                 rs_arm) and ok
+                h1 = _hbm_total(hbm) if h0 is not None and ok else None
+                if h1 is not None:  # plan 165: what flag f's first build adds (the other flag's set kept): the size
+                    # rowsel_hbm checks the drop of both sets against
+                    row["rowsel_ab"]["hbm"].setdefault(f"switch{f}", dict(before=h0, after=h1, chain_bytes=h1 - h0,
+                                                                          neffs=[n0, _neffs(core)]))
         rs_row.setdefault("switches", []).append(dict(flag=f, ok=ok, restored=kept is not None,
                                                       t_s=round(time.time() - a.t_start, 1),
                                                       front_reads_tp_rank=_rs_front_reads()))
@@ -2155,12 +2814,14 @@ def pd_rank(rank: int, world: int, a) -> None:
         prog_(f"pd: rs suites (flag {f})")
         out_s, ids = dict(flag=f), {}
         rs_rec["dig"] = []
+        rs_rec["nonfinite"] = 0
         try:
             suite_oracle()
             o = res.pop("oracle", None) or {}
             out_s["oracle"] = {k: o.get(k) for k in ("decode", "prefill", "decode_vs_prefill_top1", "groups_identical",
                                                      "groups_differ_positions", "groups_differ_strong")}
             out_s["oracle_logits"] = list(rs_rec["dig"])
+            out_s["oracle_nonfinite"] = rs_rec["nonfinite"]
         except Exception as e:  # noqa: BLE001 - recorded: a missing comparison is not a pass
             out_s["oracle_error"] = f"{type(e).__name__}: {str(e)[:400]}"
             release_all()
@@ -2432,8 +3093,46 @@ def pd_rank(rank: int, world: int, a) -> None:
             seen[f] = seen.get(f, 0) + 1
             rs_time(f, sfx, rs_arm)
 
+    def rowsel_hbm():
+        """plan 165: HBM at ready per flag, after the timed arms. Both chain sets (the engine's, rs_store's) are
+        dropped; when that freed at least half of what flag 0's first build added on every rank (else a fresh build
+        would stack another set: skipped, recorded), each flag's chain is built fresh alone at the --rs-ab shapes and
+        dropped, flag 0 then flag 1: the device bytes and NEFFs each build adds."""
+        import gc
+
+        rec = row["rowsel_ab"]["hbm"]
+        if not rs_go("rowsel HBM", a.deadline_s - 900):
+            rec["skipped"] = "past --deadline-s - 900 s"
+            return
+        prog_("pd: rowsel HBM")
+        rec.update(both=_hbm_total(hbm), neffs_both=_neffs(core))
+        rs_store.clear()
+        _drop_decode_regions(eng)
+        gc.collect()
+        rec.update(none=_hbm_total(hbm), neffs_none=_neffs(core))
+        first = (rec.get("switch0") or {}).get("chain_bytes")
+        freed = None if None in (rec["both"], rec["none"]) else rec["both"] - rec["none"]
+        allr = [None] * world
+        dist.all_gather_object(allr, bool(first and freed is not None and freed >= 0.5 * first))
+        if not all(allr):  # every rank alike
+            rec["skipped"] = (f"dropping both chain sets freed {freed} B here (flag 0's first build added {first}); "
+                              f"ranks that freed: {sum(map(bool, allr))} of {world}")
+            save()
+            return
+        for f in (0, 1):
+            ecfg.row_select = rs_modes[f]
+            h0, n0 = _hbm_total(hbm), _neffs(core)
+            ok = arm_warmup(f"rowsel_hbm_f{f}", [("decode", b, C) for C in rs_cs for b in rs_bs], rs_arm)
+            h1, n1 = _hbm_total(hbm), _neffs(core)
+            rec[str(f)] = dict(before=h0, after=h1, neffs=[n0, n1], ok=ok)
+            if ok and None not in (h0, h1):
+                rec[str(f)]["chain_bytes"] = h1 - h0
+            _drop_decode_regions(eng)
+            gc.collect()
+        save()
+
     try:
-        for C in (() if a.rs_ab or a.la_ab else a.buckets):  # plan 106's --rs-ab / plan 118's --la-ab: their own arms
+        for C in (() if a.rs_ab or a.la_ab or a.ple_ab else a.buckets):  # plans 106 / 118 / 141: their own arms
             if C in dropped:
                 continue
             prog_(f"pd: timing {C}")
@@ -2455,9 +3154,11 @@ def pd_rank(rank: int, world: int, a) -> None:
                         timed_arm(f"{C}.b{b}.{arm}", b, arm)
         if a.rs_ab and rs_arm is not None:
             rs_timing()
+            if rowsel:  # plan 165: each flag's chain HBM, built fresh alone after the timed arms
+                rowsel_hbm()
         if hbm is not None:
             row["hbm_timing"] = hbm.take()
-        if {16384, 65536, 131072} <= set(a.buckets) and not a.la_ab:
+        if {16384, 65536, 131072} <= set(a.buckets) and not (a.la_ab or a.ple_ab):
             prog_("pd: mixed")
             mix = [DEPTHS[16384]] * 3 + [DEPTHS[65536]] * 3 + [DEPTHS[131072]] * 2
             reqs = forks(mix)
@@ -3109,6 +3810,216 @@ def pd_rank(rank: int, world: int, a) -> None:
         save()
         _barrier()
 
+    def ple_ab_run():
+        import gc
+        import sys
+
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_lookahead as LA
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import ple_native as PN
+
+        cs = [C for C in a.chain_buckets if C not in dropped]
+        lab = row["ple_ab"] = dict(arms=list(a.ple_ab), batches=list(a.ple_b), warm=PLE_WARM, steps=a.ple_steps,
+                                   geom={str(b): list(LA_GEOM[b]) for b in a.ple_b}, sets={}, skipped=[],
+                                   switch_default=sys.getswitchinterval())
+        if not (chain_arms and cs):
+            lab["error"] = "needs a --chain arm and an undropped --chain-buckets bucket"
+            return
+        arm, C = chain_arms[0], max(cs)
+        lab.update(chain=arm, bucket=C, prep_patch=LA.patch_on(eng))
+        log0 = log if rank == 0 else (lambda *_: None)
+
+        def agree(ok) -> bool:
+            allr = [None] * world
+            dist.all_gather_object(allr, bool(ok))
+            return all(allr)
+
+        def past(limit) -> bool:  # every rank alike
+            allr = [None] * world
+            dist.all_gather_object(allr, time.time() - a.t_start > limit)
+            return any(allr)
+
+        # 1. the native embed's build, load and start-up self-test (bitwise HostNgramTable._embed on fixed batches of
+        # the real table); a failure on any rank drops the native arms on every rank
+        prog_("pd: plan 141 native PLE self-test")
+        nat = lab["native"] = {}
+        t0 = time.time()
+        try:
+            PN.set_native(eng, True, log=log0)
+            nat.update(ok=True, s=round(time.time() - t0, 2), self_test=eng._ple_native.self_test_report,
+                       lib=PN.info())
+        except Exception as e:  # noqa: BLE001 - agreed below
+            nat.update(ok=False, error=f"{type(e).__name__}: {str(e)[:500]}")
+        finally:
+            PN.set_native(eng, False)
+        native_ok = agree(nat.get("ok"))
+        if not native_ok:
+            fails.append("plan 141: the native PLE self-test failed on some rank (its arms are skipped)")
+        save()
+        # 1b. stage 2's served start-up checks (pd_rank's, on this engine): the served chain's PLE rows on every
+        # decode bucket (ple_native.chain_self_test: the native call against the Python worker's job, byte for
+        # byte), own-first's host self-test (every served bucket, the in-order commits), then the lookahead
+        # self-test on the device with own-first on at each --ple-b batch, at the deepest bucket (its lookahead pass
+        # runs own-first; inputs and ids bitwise against the synchronous passes); a failure on any rank drops the
+        # own-first arms on every rank
+        prog_("pd: plan 141 stage 2 self-tests")
+        s2 = lab["stage2"] = {}
+        t0 = time.time()
+        try:
+            if native_ok:
+                s2["chain"] = PN.chain_self_test(eng._ple_native, eng.ple_host, ecfg.decode_buckets, L,
+                                                 ecfg.pad_token)
+            s2["own_first_host"] = PN.own_first_self_test(eng)
+            for b in a.ple_b:  # the served combination: native (when its self-test passed) + own-first
+                prog_(f"pd: plan 141 lookahead self-test B{b} (own-first, native {native_ok})")
+                PN.set_native(eng, native_ok)
+                PN.set_own_first(eng, True)
+                ecfg.decode_chain = arm
+                t1 = time.time()
+                try:
+                    rep = eng.lookahead_self_test(log=log0, B=b, C=C)
+                    s2[f"lookahead_b{b}"] = dict(passed=True, s=round(time.time() - t1, 1), steps=rep.get("steps"),
+                                                 own_first=rep.get("own_first"), native=native_ok,
+                                                 deferred=rep.get("own_first_deferred"),
+                                                 sync_equal=rep.get("sync_equal"))
+                    if not rep.get("own_first_deferred"):
+                        raise RuntimeError(f"B{b}: own-first never deferred in the lookahead self-test ({rep})")
+                finally:
+                    ecfg.decode_chain = None
+                    eng.__dict__.pop("_own_first_rest", None)
+                    PN.set_own_first(eng, False)
+                    PN.set_native(eng, False)
+                    release_all_but(sess)
+            s2.update(ok=True, s=round(time.time() - t0, 1))
+        except Exception as e:  # noqa: BLE001 - agreed below
+            s2.update(ok=False, error=f"{type(e).__name__}: {str(e)[:500]}",
+                      report=str(getattr(e, "self_test_report", None))[:3000])
+        own_ok = agree(s2.get("ok"))
+        if not own_ok:
+            fails.append("plan 141 stage 2: a served start-up self-test failed on some rank (own-first arms skipped)")
+        save()
+        hdr = torch.zeros(1, dtype=torch.int64)
+
+        def exchange():  # every decode step's header barrier (pd_decode_lookahead's exchange)
+            dist.broadcast(hdr, 0)
+
+        def set_arm(name):
+            si_us, native, own_first = PLE_ARMS[name]
+            sys.setswitchinterval(lab["switch_default"] if si_us is None else si_us / 1e6)
+            PN.set_native(eng, native, log=log0)
+            PN.set_own_first(eng, own_first)
+
+        def alloc_sig():
+            return [(tuple(tuple(sorted(f)) for f in al._free), tuple(sorted(al.free_comp_slots)),
+                     tuple(sorted(al.free_slots)), tuple(sorted(al.free_bank)), tuple(sorted(al.refs.items())),
+                     tuple(sorted(al.requests))) for al in eng.state.allocs]
+
+        alloc0 = {}
+
+        def run_set(key, name, b):
+            n_forks, n_run, cap = LA_GEOM[b]
+            rec = lab["sets"][key] = dict(arm=name, b=b)
+            prog_(f"pd: plan 141 {key} ({name})")
+            # every fork set from the same allocator state (la_ab_run's rule: restored when nothing leaked)
+            sig = alloc_sig()
+            if "sig" not in alloc0:
+                alloc0.update(sig=sig, saved=LA._alloc_saved(eng))
+                rec["alloc"] = "saved"
+            elif sig == alloc0["sig"]:
+                LA._alloc_restore(eng, alloc0["saved"])
+                rec["alloc"] = "restored"
+            else:
+                rec["alloc"] = "differs: not restored"
+            ecfg.decode_chain = arm
+            try:
+                fk = forks([DEPTHS[C]] * n_run)
+                reserve = (PLE_WARM + a.ple_steps + 4) * L + max(L, 2 * ecfg.mtp_k)
+                for g, rs in enumerate(fk):
+                    al = eng.state.allocs[g]
+                    for r in rs:
+                        al.ensure_blocks(r, min(eng._ctx_bucket(r.seq_len + L), r.seq_len + reserve))
+                set_arm(name)
+                rec["switch_interval"] = sys.getswitchinterval()
+                rows_, dig = [], []
+                prof = None
+                gc.collect()
+                gc.disable()  # pd_rank.SyncGc: a young collection per step (bg)
+                try:
+                    root = prof_root / f"ple_{key}"
+                    root.mkdir()
+                    rec["root"] = str(root)
+                    prof = torch.classes.neuron.Runtime()
+                    prof.start_profiling(str(root), ["system_profile"], [0], None, None)
+                    res = ple_loop(eng, fk, b, PLE_WARM + a.ple_steps, exchange, young_gc=lambda: gc.collect(0),
+                                   rows=rows_, digests=dig)
+                    rec["pre"] = res["pre"]
+                finally:
+                    gc.enable()
+                    if prof is not None:
+                        prof.stop_profiling()
+                    rec.update(rows=rows_, digests=dig)
+            except Exception as ex_:  # noqa: BLE001 - every rank alike (replicated plan): recorded, the next set runs
+                import traceback
+
+                rec["error"] = f"{type(ex_).__name__}: {str(ex_)[:500]}"
+                rec["where"] = traceback.format_exc()[-1200:]
+                fails.append(f"plan 141 {key} raised: {type(ex_).__name__}: {str(ex_)[:200]}")
+            finally:
+                try:
+                    set_arm("off")  # own-first: the last step's deferred commits first
+                except Exception as ex2:  # noqa: BLE001 - a deferred commit raised: recorded, dropped
+                    eng.__dict__.pop("_own_first_rest", None)
+                    rec.setdefault("error", f"leaving the arm raised {type(ex2).__name__}: {str(ex2)[:300]}")
+                    fails.append(f"plan 141 {key}: leaving the arm raised {type(ex2).__name__}: {str(ex2)[:200]}")
+                    set_arm("off")
+                ecfg.decode_chain = None
+                release_all_but(sess)
+            save()
+            _barrier()
+
+        def export_profiles():
+            for key, rec in lab["sets"].items():
+                if rec.get("root") and "executions" not in rec and "export_error" not in rec:
+                    prog_(f"pd: plan 141 profile export {key}")  # a beat per export (--stall-s)
+                    try:  # (start, end, busy) ms in launch order
+                        rec["executions"] = [[round(x[0], 4), round(x[1], 4), round(x[2], 4)]
+                                             for x in export_executions(rec["root"])]
+                    except Exception as ex_:  # noqa: BLE001
+                        rec["export_error"] = f"{type(ex_).__name__}: {str(ex_)[:300]}"
+            save()
+
+        try:
+            for b in a.ple_b:
+                for i, name in enumerate(a.ple_ab):
+                    key = f"b{b}.{i}"
+                    if PLE_ARMS[name][1] and not native_ok:
+                        lab["skipped"].append(f"{key}: {name} (the native self-test failed)")
+                    elif PLE_ARMS[name][2] and not own_ok:
+                        lab["skipped"].append(f"{key}: {name} (a stage 2 self-test failed)")
+                    elif past(a.ple_after_s):
+                        lab["skipped"].append(f"{key}: {name} past --ple-after-s")
+                    else:
+                        run_set(key, name, b)
+            export_profiles()
+        finally:
+            set_arm("off")
+        save()
+
+    if a.ple_ab:
+        try:
+            ple_ab_run()
+        except Exception as e:  # noqa: BLE001 - recorded, the job goes on to its summary
+            import traceback
+
+            row.setdefault("ple_ab", {})["error"] = f"{type(e).__name__}: {str(e)[:500]}"
+            row["ple_ab"]["where"] = traceback.format_exc()[-1500:]
+            fails.append(f"plan 141 arms raised: {type(e).__name__}: {str(e)[:200]}")
+            release_all_but(sess)
+        if hbm is not None:
+            row["hbm_ple_ab"] = hbm.take()
+        row.update(fails=fails)
+        save()
+        _barrier()
+
     # ---- the attribution pass: the 131k step at "op" granularity (after everything else is saved: a partial failure
     # of its warm-up can leave ranks out of step until the watchdog)
     go = [time.time() - a.t_start < a.op_after_s]
@@ -3555,7 +4466,9 @@ def rs_summary(S: dict, have: list, a) -> dict:
     arm of a batch."""
     T, B, arm = S.get("timing") or {}, a.main_b, (a.chain[0] if a.chain else None)
     kind = getattr(a, "ab_kind", "ranksplit")
-    AL = ab_lines(kind)
+    built = (((have[0].get("rowsel_ab") or {}).get("built") if have else None) or "dma") if kind == "rowsel" \
+        else None
+    AL = ab_lines(kind, built)
     out = dict(kind=kind, predictions=dict(busy_saved_ms={str(k): list(v) for k, v in AL["pred"].items()},
                                            central_ms=AL["central"],
                                            go_saved_ms={str(k): v for k, v in AL["go"].items()},
@@ -3565,7 +4478,7 @@ def rs_summary(S: dict, have: list, a) -> dict:
         st = [v2g_pipe_self_test(d.get("fused_moe_self_test")) for d in have]
         out["pairs"] = (have[0].get("v2g_ab") or {}).get("pairs") if have else None
     else:
-        st = [d.get("qsa_ranksplit_self_test") for d in have]
+        st = [d.get("row_select_self_test" if kind == "rowsel" else "qsa_ranksplit_self_test") for d in have]
     ok_st = [x for x in st if isinstance(x, dict) and x.get("ok")]
     x0 = next((x for x in st if isinstance(x, dict)), None)
     out["self_test"] = dict(ranks=len([x for x in st if x]), passed=len(ok_st), rows=(x0 or {}).get("rows"),
@@ -3583,6 +4496,14 @@ def rs_summary(S: dict, have: list, a) -> dict:
                                 compiles=(x.get("front_reads_tp_rank") or {}).get("compiles")) for x in sw]
         switch_ok = all([x.get("served"), x.get("large") or ""] == list(pairs.get(str(x["flag"])) or [])
                         for x in out["switches"])
+    elif kind == "rowsel":  # plan 165: the slice each switch left in force (rank 0's records, the build's first)
+        r0 = (have[0].get("rs_ab") or {}) if have else {}
+        recs = ([dict(flag=1, ok=True, restored=None, front_reads_tp_rank=r0["built_flag1"])]
+                if r0.get("built_flag1") else []) + list(r0.get("switches") or [])
+        out["switches"] = [dict(flag=x.get("flag"), ok=x.get("ok"), restored=x.get("restored"),
+                                reads=x.get("front_reads_tp_rank"),
+                                slice_ok=rowsel_switch_ok(x, built) if x.get("ok") else None) for x in recs]
+        switch_ok = bool(r0.get("built_flag1")) and all(x["slice_ok"] for x in out["switches"] if x.get("ok"))
     su = [(d.get("rs_ab") or {}).get("suites") for d in have]
     s0 = next((x for x in su if x), None)
     out["suites"] = None if s0 is None else dict(equal=s0.get("equal"), cmp={k: v.get("equal") for k, v in
@@ -3646,6 +4567,8 @@ def rs_summary(S: dict, have: list, a) -> dict:
     else:
         out["verdict"] = "neither (incomplete or between the lines)"
     out["verdict_inputs"] = dict(b24_busy_saved_ms=s24, b16_busy_saved_ms=s16, bitwise=bits, switches_ok=switch_ok)
+    if kind == "rowsel":  # plan 165's own lines (medians over a flag's arms; evidence told from missing evidence)
+        rowsel_verdict(out, S, have, switch_ok)
     return out
 
 
@@ -3883,6 +4806,14 @@ def summarize(out: Path, rc: int, a) -> dict:
         S["flags"] += [f"plan 118 KILL: {x}" for x in (S["la_ab"].get("kill") or {}).get("stop") or ()]
         if S["la_ab"].get("errors"):
             S["flags"].append(f"plan 118 arms raised: {str(list(S['la_ab']['errors'].values())[0])[:300]}")
+    if any(d.get("ple_ab") for d in have):  # plan 141's --ple-ab arms (raw rows stay in pd_rank<r>.json)
+        try:
+            S["ple_ab"] = ple_summary(have, a)
+        except Exception as e:  # noqa: BLE001 - the summary of the other parts still prints
+            S["ple_ab"] = dict(error=f"ple_summary raised {type(e).__name__}: {str(e)[:300]}")
+        S["flags"] += [f"plan 141 KILL: {x}" for x in (S["ple_ab"].get("kill") or {}).get("stop") or ()]
+        if S["ple_ab"].get("errors"):
+            S["flags"].append(f"plan 141 arms raised: {str(list(S['ple_ab']['errors'].values())[0])[:300]}")
     h = S["timing"].get("131072")
     if h and h.get("ratio_vs_price"):
         if h["ratio_vs_price"] > KILL_RATIO:
@@ -3919,8 +4850,13 @@ def summarize(out: Path, rc: int, a) -> dict:
                 if getattr(a, "ab_kind", "") == "v2g":  # plan 127's kill line: any bit difference
                     S["kills"].append(dict(line="v2g-ab", why="bit differences",
                                            detail=S["rs_ab"]["bit_differences"][:4]))
+            if getattr(a, "ab_kind", "") == "rowsel":  # plan 165's correctness / HBM kills and INVALID exit non-zero
+                S["kills"] += rowsel_kills(S["rs_ab"])
         except Exception as e:  # noqa: BLE001
             S["rs_ab"] = dict(error=f"{type(e).__name__}: {str(e)[:400]}")
+            if getattr(a, "ab_kind", "") == "rowsel":
+                S["rs_ab"]["verdict"] = f"INVALID: the summary raised {S['rs_ab']['error'][:300]}"
+                S["kills"].append(dict(line="rowsel-ab", why=S["rs_ab"]["verdict"]))
     return S
 
 
@@ -4021,6 +4957,14 @@ def main() -> int:
                          "served pair instead of the QSA rank split: built with the served pair (flag 1, s13_v2 / "
                          "s13a_v2, pipelined: its start-up self-test), flag 0 = FLASHNEXT_V2G_AB_BASE "
                          "(default s11_sc_sty_v2,s12c_v2); a bit difference exits non-zero")
+    ap.add_argument("--rowsel-ab", default="",
+                    help="plan 165: --rs-ab's arms (comma list of 0 / 1, e.g. 0,1 x 10; the suites at flags 1 and 0, "
+                         "the first --chain arm timed per arm at --main-b and --rs-b, --rs-arm-after-s) over the "
+                         "decode MoE row gather's rank slice instead of the QSA rank split: built with "
+                         "FLASHNEXT_ROW_SELECT=dma (flag 1: rank_select.rank_block on tp_index), its start-up "
+                         "self-test; flag 0 = index (today's index_select); after the arms each flag's chain built "
+                         "fresh alone (its HBM); a bit difference, a nonfinite logit, a self-test failure, the HBM "
+                         "kill or INVALID exit 1")
     ap.add_argument("--rs-arm-after-s", type=float, default=3900.0,
                     help="with --rs-ab: an arm (its switch, warm-up and timing) not started by this is skipped")
     ap.add_argument("--la-ab", default="",
@@ -4032,6 +4976,14 @@ def main() -> int:
                     help="plan 118: no fork set starts past this many seconds from the start (every rank alike)")
     ap.add_argument("--la-check", action="store_true",
                     help="plan 118: last, one fork set at the first --la-b with FLASHNEXT_DECODE_PREP_PATCH_CHECK=1")
+    ap.add_argument("--ple-ab", default="",
+                    help="plan 141: the decode step-boundary arms in order (PLE_ARMS names, e.g. off,si1000,si500,"
+                         "native,native_own,off): per --ple-b batch one fresh fork set per arm through ple_loop under "
+                         "the NRT system profile, after the native PLE start-up self-test (in place of the main timing)")
+    ap.add_argument("--ple-b", default="16,24", help="plan 141: the batches of the --ple-ab arms (LA_GEOM)")
+    ap.add_argument("--ple-steps", type=int, default=64, help="plan 141: timed steps per arm (after PLE_WARM)")
+    ap.add_argument("--ple-after-s", type=float, default=4200.0,
+                    help="plan 141: no fork set starts past this many seconds from the start (every rank alike)")
     a = ap.parse_args()
 
     def ints(s):
@@ -4041,6 +4993,15 @@ def main() -> int:
     a.rs_ab, a.v2g_ab = ints(a.rs_ab), ints(a.v2g_ab)
     assert not (a.rs_ab and a.v2g_ab), "--rs-ab or --v2g-ab"
     a.ab_kind = "v2g" if a.v2g_ab else "ranksplit"
+    a.rowsel_ab = ints(a.rowsel_ab)
+    if a.rowsel_ab:  # plan 165: --rs-ab's machinery, the flag switching the decode MoE row gather's slice
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import ROW_SELECT_ENV
+
+        assert not (a.rs_ab or a.v2g_ab), "--rowsel-ab runs alone (not with --rs-ab / --v2g-ab)"
+        assert os.environ.get(ROW_SELECT_ENV, "").strip() in ROWSEL_BUILT, \
+            f"--rowsel-ab: {ROW_SELECT_ENV} one of {ROWSEL_BUILT}"
+        assert set(a.rowsel_ab) == {0, 1}, a.rowsel_ab
+        a.rs_ab, a.ab_kind = a.rowsel_ab, "rowsel"
     if a.v2g_ab:  # plan 127: --rs-ab's machinery, the flag switching the v2g served pair
         from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_v2g_nki as K3
 
@@ -4054,6 +5015,10 @@ def main() -> int:
     a.chain = tuple(x.strip() for x in a.chain.split(",") if x.strip())
     a.decode_b = ints(a.decode_b)
     a.la_ab, a.la_b = ints(a.la_ab), ints(a.la_b)
+    a.ple_ab, a.ple_b = tuple(x.strip() for x in a.ple_ab.split(",") if x.strip()), ints(a.ple_b)
+    assert not a.ple_ab or (set(a.ple_ab) <= set(PLE_ARMS) and a.ple_b and set(a.ple_b) <= set(LA_GEOM) and a.chain
+                            and a.chain_buckets and not a.la_ab and 0 < a.ple_steps <= 160), \
+        "--ple-ab: PLE_ARMS names, --ple-b in LA_GEOM, a --chain arm and bucket, 1-160 --ple-steps, not with --la-ab"
     assert not a.la_ab or (set(a.la_ab) <= {0, 1} and a.la_b and set(a.la_b) <= set(LA_GEOM) and a.chain
                            and a.chain_buckets), "--la-ab: flags 0 / 1, --la-b in LA_GEOM, a --chain arm and bucket"
     a.decode_b_buckets = ints(a.decode_b_buckets) or (a.buckets if a.decode_b else ())
@@ -4138,10 +5103,11 @@ def main() -> int:
                                                        "ranks_ok", "direct_aot", "terms_ms")}
                          for k, v in S["timing"].items()}, mixed=S.get("mixed"),
                  import_load=import_brief(S.get("import_load")),
-                 rs_ab={k: (S.get("rs_ab") or {}).get(k) for k in ("verdict", "verdict_inputs", "bit_differences",
-                                                                     "self_test", "suites", "batches", "error")}
+                 rs_ab={k: (S.get("rs_ab") or {}).get(k) for k in ("kind", "verdict", "verdict_inputs",
+                                                                     "bit_differences", "self_test", "suites",
+                                                                     "batches", "error")}
                  if S.get("rs_ab") else None,
-                 la_ab=la_brief(S.get("la_ab")))
+                 la_ab=la_brief(S.get("la_ab")), ple_ab=ple_brief(S.get("ple_ab")))
     print("SUMMARY " + json.dumps(brief, default=str), flush=True)
     return 1 if (S["kills"] or rc) else 0
 

@@ -193,12 +193,18 @@ def _rows(batches, sampling, accept):
                  for g, reqs in enumerate(batches))
 
 
-def run_replay(reqs, lookahead: bool, accept_mode: str, dp: int = 8, decode_seqs: int = 8, background=None):
+def run_replay(reqs, lookahead: bool, accept_mode: str, dp: int = 8, decode_seqs: int = 8, background=None,
+               own_first: bool = False):
     """One pool rank (tp 1: it owns DP group 0's KV) serving the replay. Returns the logs and the end state.
-    background(src): the lookahead loop's once-per-step hook (pd_rank's), when given."""
+    background(src): the lookahead loop's once-per-step hook (pd_rank's), when given. own_first: plan 141's
+    own-group-first read-back on the lookahead side (ple_native.set_own_first)."""
     _, dec = fake_pool_profiles(tp=1, dp=dp, kv_shards=1, decode_seqs=decode_seqs, decode_blocks=301,
                                 ctx=(1024, 2048))
     eng, ecfg = make_engine(dec, "decode", 0, dp, collective=lambda x: x)
+    if own_first:
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import ple_native as PN
+
+        PN.set_own_first(eng, True)
     calls, events, steps = [], [], []
     stager = ReplayStager(eng, 2, calls)
     fe = ReplayRecords(reqs)
@@ -239,6 +245,7 @@ def run_replay(reqs, lookahead: bool, accept_mode: str, dp: int = 8, decode_seqs
         launch = eng.decode_launch
 
         def decode_launch(batches, sampling=None, accept=None, prep=None, B=None, C=None):
+            eng.commit_rest()  # own-first: the inputs as the launch reads them (everything before ran without)
             steps.append(_rows(batches, sampling, accept))
             return launch(batches, sampling=sampling, accept=accept, prep=prep, B=B, C=C)
 
@@ -310,6 +317,29 @@ def test_j243_replay_lookahead_is_the_synchronous_loop(replay_requests, accept_m
     else:
         al = sync["syn"][1] / sync["syn"][0]
         assert abs(al / 2.06 - 1) < 0.01, al
+
+
+@pytest.mark.parametrize("accept_mode", ["synthetic", "real"])
+def test_j243_replay_own_first_is_the_synchronous_loop(replay_requests, accept_mode, monkeypatch):
+    """Plan 141 own-first in the served loop: every read-back commits the own group and hands out the other groups'
+    ids (their commits wait for the next launch, or for finish_step when no launch follows). Everything the loop does
+    between the read-back and the launch (clip and finishes, syn.settle, dead rows, writable spans, the own group's
+    sampling) sees only that, and the whole replay stays the synchronous loop's: inputs, allocator calls, events,
+    tokens and counters."""
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", "prefilled")
+    if accept_mode == "synthetic":
+        monkeypatch.setenv("FLASHNEXT_MTP_AL_TABLE", json.dumps({"2": 2.06}))
+    sync = run_replay(replay_requests, False, accept_mode)
+    la = run_replay(replay_requests, True, accept_mode, own_first=True)
+    assert _first_diff(la["steps"], sync["steps"]) is None, _first_diff(la["steps"], sync["steps"])
+    assert _first_diff(la["calls"], sync["calls"]) is None, _first_diff(la["calls"], sync["calls"])
+    assert _first_diff(la["events"], sync["events"]) is None, _first_diff(la["events"], sync["events"])
+    for k in ("tokens", "reasons", "counters", "spec", "spec_g", "syn"):
+        assert la[k] == sync[k], k
+    ex = la["extra"]
+    of = ex["stats"]["own_first"]
+    assert ex["overlap"]["fallback"] == 0 and of["deferred"] + of["in_order"] == len(la["steps"]), of
+    assert of["deferred"] > len(la["steps"]) // 2, (of, len(la["steps"]))  # most read-backs deferred
 
 
 def test_lookahead_source_needs_the_chain_the_halves_and_the_async_handoff(monkeypatch):

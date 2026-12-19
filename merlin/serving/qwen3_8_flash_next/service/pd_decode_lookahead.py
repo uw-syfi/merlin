@@ -7,10 +7,13 @@ Per step on every rank, in the same order (no threads):
 1. read back step N's `chain.out` and commit it (Engine.decode_complete: acceptance, slots, next tokens, drafts), then
    N's token loop (clip, outputs, spec counters, the synthetic acceptance's settle);
 2. launch N + 1 (Engine.decode_launch: ids, positions, G1 / PLE window rows, PLE, sampling rows, drafts and forced
-   counts from the tokens just read; its static inputs were prepared while N ran). N + 1 was composed before N's
-   tokens were known, so a request that N finished (length or EOS) rides it as a dead row: it is dropped at the
-   launch (the batch is compacted and padded, padding rows are masked out of MoE and write no KV or state), so the
-   launched batch is the synchronous loop's and no step falls back to the synchronous order;
+   counts from the tokens just read; its static inputs were prepared while N ran). Under plan 141's own-first
+   (FLASHNEXT_DECODE_OWN_FIRST=1, Engine._own_first) step 1 commits the own group only: the other groups' ids are
+   handed out with their seq_len advanced (the token loop and the dead rows below are unchanged) and their commits
+   run inside this launch once its regions are queued, or at the start of `finish_step` when no launch follows.
+   N + 1 was composed before N's tokens were known, so a request that N finished (length or EOS) rides it as a dead
+   row: it is dropped at the launch (the batch is compacted and padded, padding rows are masked out of MoE and write
+   no KV or state), so the launched batch is the synchronous loop's and no step falls back to the synchronous order;
 3. while N + 1 runs: N's join barrier, imported acks with their first tokens and cancel acks (`_retire`: the rounds
    issued before N's launch have run, N was read back), N's tokens and finishes (retention, release), then N + 1's
    records, admission, y1 finishes and import round plan (`_late`), N + 1's round issue (it queues behind N + 1),
@@ -67,8 +70,13 @@ def run_self_test(eng, log=print) -> dict:
     """Engine.lookahead_self_test (a mismatch raises, the rank refuses to serve). Returns the ready-info entry."""
     t0 = time.perf_counter()
     rep = eng.lookahead_self_test(log=log)
-    return dict(ok=True, mode="gate", s=round(time.perf_counter() - t0, 1),
-                prep=rep.get("prep"), steps=rep.get("steps"), sync_equal=rep.get("sync_equal"))
+    out = dict(ok=True, mode="gate", s=round(time.perf_counter() - t0, 1),
+               prep=rep.get("prep"), steps=rep.get("steps"), sync_equal=rep.get("sync_equal"))
+    if rep.get("own_first"):  # plan 141: its lookahead pass ran own-group-first (a pass that never deferred: raise)
+        out.update(own_first=True, own_first_deferred=rep.get("own_first_deferred"))
+        if not rep.get("own_first_deferred"):
+            raise RuntimeError(f"plan 141 own-first: the lookahead self-test's read-backs never deferred ({out})")
+    return out
 
 
 class Plan:
@@ -429,6 +437,10 @@ class PDDecodeLookahead:
         then p's join barrier, imported acks, first tokens and dead acks, then its tokens and finishes."""
         sc = self.sc
         t0 = time.perf_counter()
+        if p.has_dec and self.eng.__dict__.get("_own_first_rest") is not None:
+            # plan 141 own-first: no launch ran the read-back's deferred commits (the next step had no live row,
+            # or a token-dependent step): they precede its tokens, retire and finishes
+            self.eng.commit_rest()
         p.h = None  # free previous step's region outputs now that the next step is already running on device
         if p.has_dec and p.read_toks is not None:
             self._finish_readback(p)
@@ -461,6 +473,9 @@ class PDDecodeLookahead:
         st = dict(getattr(self.eng, "lookahead_stats", None) or {})
         out = dict(on=True, overlap=dict(self.overlap), counters=dict(self.counters), prepare=st,
                    latency_ms={k: _pcts(list(v)) for k, v in self.samples.items()})
+        ofs = self.eng.__dict__.get("own_first_stats")  # plan 141 own-first: read-backs deferred / in order
+        if ofs is not None:
+            out["own_first"] = dict(ofs)
         return out
 
 

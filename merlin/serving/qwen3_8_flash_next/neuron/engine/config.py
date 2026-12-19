@@ -189,6 +189,8 @@ GRANULARITIES = ("op", "mixer", "layer", "gdn_layer", "block", "block_front", "b
 # positions/block_tables): 12 regions, 10 templates, 3 shared 12-layer middle blocks at K=3.
 # "step": the whole forward in one region (the decode chain at one NEFF per step: plan 56 job 2).
 DECODE_PHASES = ("decode", "mtp_decode")  # the forwards EngineConfig.decode_granularity applies to
+ROW_SELECT_ENV = "FLASHNEXT_ROW_SELECT"  # plan 165: EngineConfig.row_select (the PD decode profile reads it)
+ROW_SELECT_MODES = ("index", "dma")
 
 
 def block_stride(granularity: str | None) -> int:
@@ -222,6 +224,14 @@ class EngineConfig:
     # pass-2 rows) are padded to a multiple of tp and sliced (program.Layout.padded: T = dp x 32 = 256), instead of
     # the world gather of every rank's copy (T = world x 30, tp x the collective bytes). Divisible n are unchanged.
     moe_pad_rows: bool = False
+    # Plan 165 (FLASHNEXT_ROW_SELECT, the PD decode profile): how the decode MoE world row gather (split DP,
+    # program.world_gather_rows) takes this rank's quarter of its TP group's rows. "index": index_select(0, tp_rank),
+    # an in-graph bounds check + an indirect DMA on the runtime index (j772: ~40 / 54 us per MoE layer at N 64 / 96).
+    # "dma" (route c): ops/rank_select.rank_block, an NKI kernel copying only the rank's quarter HBM -> HBM at a
+    # dynamic offset from the static per-rank input tp_index (int32 [1, 1], built once at init; oob_mode error),
+    # checked against index_select at start-up (Engine.row_select_self_test). Decode-like phases only (decode,
+    # mtp_decode, the decode chain); prefill gathers keep index_select.
+    row_select: str = "index"
     # PLE conv state as a window like G1's (engine/decode_pd.py): the pool keeps Ls + L rows per slot (the state
     # before the previous verify step, then its L conv inputs) and a verify reads rows [acc, acc + Ls) of the request's
     # home slot (acc = Request.g1_acc). With gdn_decode "g1" no state needs candidate slots: slots_per_request 1.
@@ -394,6 +404,7 @@ class EngineConfig:
         assert self.prefill_varlen in PREFILL_VARLEN, self.prefill_varlen
         if self.prefill_varlen == "window":
             self._check_window()
+        self._check_row_select()
         if self.pd_mtp and not (self.prefill_varlen == "window" and self.load_mtp and not self.mtp_k):
             raise ValueError("pd_mtp needs prefill_varlen 'window', load_mtp and mtp_k 0 (it runs the MTP layer as a "
                              "prefill step for the P/D hand-off; no verify step on the prefill engine)")
@@ -629,6 +640,26 @@ class EngineConfig:
             if c // 4 > 512 and ((c // 128) & (c // 128 - 1) or c % 8192):
                 raise ValueError(f"qsa_decode_scores={sc!r}: context bucket {c} needs C / 128 a power of 2 and "
                                  "C / 64 a multiple of 128")
+
+    def _check_row_select(self):
+        """Plan 165's row_select: "index" | "dma" (see the field). dma needs the gather it replaces: split DP over
+        several TP groups (each rank takes its quarter of its group's rows), the all-gather MoE dispatch (all_to_all
+        slices in its own stages), tp_collective "all_reduce" (sequence parallel gathers the rank's slice whole: the
+        window prefill engines)."""
+        if self.row_select not in ROW_SELECT_MODES:
+            raise ValueError(f"row_select={self.row_select!r}: expected one of {ROW_SELECT_MODES}")
+        if self.row_select == "index":
+            return
+        if not (self.dp_mode == "split" and self.world > self.tp):
+            raise ValueError(f"row_select={self.row_select!r}: split DP over more than one TP group (the decode MoE "
+                             f"world row gather takes each rank's quarter of its group's rows); got dp_mode "
+                             f"{self.dp_mode!r}, world {self.world}, tp {self.tp}")
+        if self.moe_dispatch != "all_gather":
+            raise ValueError(f"row_select={self.row_select!r}: moe_dispatch 'all_gather' (got {self.moe_dispatch!r}: "
+                             "all_to_all slices its rows in its own stages)")
+        if self.tp_collective != "all_reduce":
+            raise ValueError(f"row_select={self.row_select!r}: tp_collective 'all_reduce' (got "
+                             f"{self.tp_collective!r}: sequence parallel gathers each rank's slice whole)")
 
     @property
     def sharded_decode_kernels(self) -> bool:

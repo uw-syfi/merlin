@@ -7,7 +7,9 @@ copy-oracle stub of the device chain, with the engine's real input builders (blo
   a request finished by the step in flight dropped at launch) gives bitwise the synchronous chain steps' inputs (every
   chain input's CPU bytes, `input_digests`), tokens and request states; a prepared step whose rows changed is rebuilt;
 - the start-up self-test passes on it, and fails when the lookahead uses a stale prepared step or launches before the
-  read-back commits (both mutations change the inputs).
+  read-back commits (both mutations change the inputs);
+- plan 141's own-first (the other groups' commits after the next launch's regions) keeps the lookahead order bitwise
+  the synchronous chain (inputs, tokens, request states), and the start-up self-test passes with it on.
 """
 
 from __future__ import annotations
@@ -75,6 +77,7 @@ def _run(eng, n_req, n_steps, quotas, lookahead, accept=None):
                 batches = [[r for r in rs if any(r is x for x in lv)] for rs, lv in zip(composed, live)]
                 h = eng.decode_launch(batches, accept=acc(batches), prep=prep, B=8)
             commit(eng.decode_complete(h), batches)
+            eng.commit_rest()  # plan 141 own-first: the last read-back's deferred commits (a no-op without)
     state = [[(r.seq_len, r.slot, list(r.drafts), r.next_tok, r.g1_acc) for r in rs] for rs in reqs]
     return em, dg.steps, state, sum(deaths[:-1])  # steps whose successor lost a row
 
@@ -108,6 +111,81 @@ def test_lookahead_order_is_bitwise_the_sync_chain(spr, accept):
     # rebuilt: the steps that lost a row, and those whose launch grew a block list (the stub allocates as it goes;
     # the P/D pool reserves a request's blocks at admission)
     assert la[3] >= 2 and st["launches"] == 14 and st["prep_miss"] >= la[3] and st["prep_hit"] + st["prep_miss"] == 14
+
+
+@pytest.mark.parametrize("spr", [1, 3])
+@pytest.mark.parametrize("accept", [None, (None, 1, 0)])
+def test_own_first_lookahead_order_is_bitwise_the_sync_chain(spr, accept):
+    """Plan 141 own-first: each read-back commits the own group and hands out the other group's ids; its commits run
+    in the next launch. Inputs, tokens and request states stay the synchronous chain's, bit for bit."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import ple_native as PN
+
+    quotas = (5, 40, 9)
+    sync = _run(_engine(3, spr), 3, 14, quotas, lookahead=False, accept=accept)
+    eng = _engine(3, spr)
+    PN.set_own_first(eng, True)
+    la = _run(eng, 3, 14, quotas, lookahead=True, accept=accept)
+    assert la[0] == sync[0] and la[1] == sync[1] and la[2] == sync[2] and len(la[1]) == 14
+    assert eng.own_first_stats["deferred"] == 14 and eng.own_first_stats["in_order"] == 0
+
+
+@pytest.mark.parametrize("spr", [1, 3])
+def test_self_test_passes_own_first_on_the_stub(spr):
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import ple_native as PN
+
+    eng = _engine(3, slots_per_request=spr)
+    PN.set_own_first(eng, True)
+    deferred = []
+    real = eng.commit_rest
+
+    def spy():
+        deferred.append("_own_first_rest" in eng.__dict__)
+        real()
+
+    eng.commit_rest = spy
+    rep = LA.self_test(eng, log=lambda m: None)
+    assert rep["passed"] and rep["own_first"] and sum(deferred) >= LA.SELF_TEST_STEPS - 1
+    assert rep["own_first_deferred"] == LA.SELF_TEST_STEPS  # every lookahead read-back deferred the other group
+    assert eng.own_first_stats == dict(deferred=0, in_order=0)  # the self-test's steps are not served steps
+    assert "_own_first_rest" not in eng.__dict__ and not any(a.requests for a in eng.state.allocs)
+
+
+@pytest.mark.parametrize("spr", [1, 3])
+def test_own_first_composes_with_the_patcher(spr):
+    """Plan 141 own-first with plan 118's prepare patcher on (it reads the own group's rows and the other groups'
+    counts only): the lookahead order stays the synchronous chain's, and both self-tests pass."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import ple_native as PN
+
+    quotas = (5, 40, 9)
+    sync = _run(_engine(3, spr), 3, 14, quotas, lookahead=False)
+    eng = _engine(3, spr)
+    LA.set_prep_patch(eng, True)
+    PN.set_own_first(eng, True)
+    la = _run(eng, 3, 14, quotas, lookahead=True)
+    assert la[0] == sync[0] and la[1] == sync[1] and la[2] == sync[2]
+    assert eng.own_first_stats["deferred"] == 14
+    eng = _engine(3, spr)
+    LA.set_prep_patch(eng, True)
+    PN.set_own_first(eng, True)
+    rep = LA.self_test(eng, log=lambda m: None)
+    assert rep["passed"] and rep["patch"]["passed"] and rep["own_first_deferred"] == LA.SELF_TEST_STEPS
+
+
+def test_served_self_test_reports_own_first_and_refuses_one_that_never_defers():
+    """pd_decode_lookahead.run_self_test (pd_rank's start-up gate): own-first on, its ready entry carries the lookahead
+    pass's deferred read-backs; an own-first that never engages raises (the rank does not serve)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import ple_native as PN
+    from merlin.serving.qwen3_8_flash_next.service import pd_decode_lookahead as PDLA
+
+    eng = _engine(3, slots_per_request=1)
+    rep = PDLA.run_self_test(eng, log=lambda m: None)
+    assert rep["ok"] and "own_first" not in rep
+    PN.set_own_first(eng, True)
+    rep = PDLA.run_self_test(eng, log=lambda m: None)
+    assert rep["ok"] and rep["own_first"] and rep["own_first_deferred"] == LA.SELF_TEST_STEPS
+    eng._own_first_ok = lambda batches: False  # e.g. an allocator's advance patched: every read-back in order
+    with pytest.raises(RuntimeError, match="never deferred"):
+        PDLA.run_self_test(eng, log=lambda m: None)
 
 
 def test_prepare_predicts_the_context_bucket():

@@ -41,6 +41,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v27 as qsa_v27
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+from merlin.serving.qwen3_8_flash_next.neuron.ops import rank_select as rsel_ops
 
 from . import decode_lookahead
 from . import decode_pd
@@ -127,6 +128,13 @@ def _ple_embed_rows(ple_host, ids_arr: np.ndarray, ple_spec: list, B: int, L: in
     """Background HostPlane worker entrypoint: constructs `ctx_arr` off the main thread and embeds PLE rows."""
     return ple_host._embed(ids_arr.astype(np.int64).reshape(-1, 1),
                            _ple_build_ctx_arr(ple_spec, B, L, nk, eos), None)
+
+
+def _ple_embed_rows_timed(ple_host, ids_arr: np.ndarray, ple_spec: list, B: int, L: int, nk: int, eos: int):
+    """_ple_embed_rows with the job's perf_counter start / end (plan 141's bench timers, Engine.dec_tm set)."""
+    t0 = time.perf_counter()
+    emb = _ple_embed_rows(ple_host, ids_arr, ple_spec, B, L, nk, eos)
+    return emb, t0, time.perf_counter()
 
 
 def _close_ple_plane(plane) -> None:
@@ -398,6 +406,19 @@ class Engine:
         if ecfg.kv_shards > 1:  # the rank's fp32 local gid table over the largest context (decode fronts slice it)
             n_local = ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO)
             env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
+        self.row_select_self_test = None
+        row_sel = getattr(ecfg, "row_select", "index")
+        if row_sel == "dma":
+            # plan 165 route c: the decode MoE world row gather takes this rank's quarter without index_select(0,
+            # tp_rank), by rank_select.rank_block on the static per-rank index tp_index (int32 [1, 1], the NKI
+            # kernel's dynamic-offset HBM -> HBM DMAs of the quarter), built here once, beside tp_rank (no per-step
+            # H2D). Start-up check (every rank alike, no collective): the kernel's side bit for bit index_select and
+            # the host's quarter at every row count the gather slices, on planted bit patterns (+-0.0, +-inf, NaN
+            # payloads, subnormals); raises on any mismatch or error (the engine does not start)
+            env["tp_index"] = rsel_ops.rank_index(ecfg.tp, self.tp_rank).to(self.dev)
+            self.row_select_self_test = rsel_ops.self_test(
+                self.dev, self.row_select_rows(), self.cfg.hidden_size, ecfg.tp, compile_fn=rt.compile,
+                log=lambda m: log(f"[rank {rank}] {m}"))
         self.static_env = env
         self._static_keys = frozenset(env)
         kv_dt = torch.float8_e4m3fn if ecfg.kv_dtype == "fp8" else torch.bfloat16
@@ -1991,6 +2012,25 @@ class Engine:
             between()
         return self._chain_complete(h)
 
+    def _ple_native_emb(self):
+        """Plan 141: the decode chain's native PLE embed (ple_native.NativeEmbed: built, loaded and self-tested on
+        first use, a failure raises) when FLASHNEXT_DECODE_PLE_NATIVE=1 (inline, before Region 1), or as
+        ple_native.set_native sets; else None (the Python worker, as before)."""
+        d = self.__dict__
+        on = d.get("_ple_native_on")
+        if on is None:
+            from . import ple_native
+
+            on = d["_ple_native_on"] = ple_native.mode() != "off"
+        if not on:
+            return None
+        emb = d.get("_ple_native")
+        if emb is None:
+            from . import ple_native
+
+            emb = d["_ple_native"] = ple_native.NativeEmbed(self.ple_host, log=getattr(self, "log", None))
+        return emb
+
     def _ensure_ple_plane(self) -> HostPlane:
         plane = self.__dict__.get("_ple_plane")
         if plane is None:
@@ -2107,15 +2147,22 @@ class Engine:
                     for gk, gv in g1.items():
                         inp[gk] = self._h2d(gv)
                 ple_spec = None
-                if (self.ple_host is not None and hasattr(self.ple_host, "_embed") and "_ple_inputs" not in self.__dict__
-                        and not self._chain_r0_reads_ple(chain_key, B * L)):
+                ple_on = (self.ple_host is not None and hasattr(self.ple_host, "_embed")
+                          and "_ple_inputs" not in self.__dict__ and not self._chain_r0_reads_ple(chain_key, B * L))
+                native = self._ple_native_emb() if ple_on else None  # plan 141's native embed
+                dtm = self.__dict__.get("dec_tm")  # plan 141's bench timers (perf_counter s), None when serving
+                if ple_on:
                     nk = self.cfg.ngram_size - 1
                     eos = self.cfg.eos_token_id
                     ple_spec = [(r.ngram_ctx, toks) for r, toks in rows]
-                    ple_t0 = time.perf_counter()
-                    ple_job = self._ensure_ple_plane().submit(
-                        _ple_embed_rows, self.ple_host, ids_arr, ple_spec, B, L, nk, eos, name="ple_dec",
-                    )
+                    if native is not None:
+                        pass  # _build_ple embeds the rows itself, right before Region 1 (FLASHNEXT_DECODE_PLE_NATIVE=1)
+                    else:
+                        ple_t0 = time.perf_counter()
+                        ple_job = self._ensure_ple_plane().submit(
+                            _ple_embed_rows if dtm is None else _ple_embed_rows_timed, self.ple_host, ids_arr,
+                            ple_spec, B, L, nk, eos, name="ple_dec",
+                        )
                 deferred = []
                 if static is not None:
                     inp.update(static)
@@ -2155,12 +2202,26 @@ class Engine:
                                                        B, Ls, Ls + L)
                         out["ple_rows"] = self._h2d(pr)
                     if ple_job is not None:
+                        tw = time.perf_counter()
                         emb = self._ple_plane.result(ple_job)
                         ple_job = None
                         b = getattr(self, "_build", None)
                         if b is not None:
                             b["ple"] += time.perf_counter() - ple_t0
+                        if dtm is not None:  # the worker's job (start / end) and the main thread's blocked time
+                            emb, tj0, tj1 = emb
+                            th = time.perf_counter()
+                            dtm.update(ple_submit=ple_t0, ple_job0=tj0, ple_job1=tj1, ple_wait0=tw, ple_wait1=th)
                         out["ple_emb"] = self._h2d(emb)
+                        if dtm is not None:
+                            dtm["ple_h2d1"] = time.perf_counter()
+                    elif native is not None:  # plan 141: inline native embed, bitwise _ple_embed_rows
+                        tn = time.perf_counter()
+                        emb = native.embed(ids_arr, _ple_build_ctx_arr(ple_spec, B, L, nk, eos))
+                        th = time.perf_counter()
+                        out["ple_emb"] = self._h2d(emb)
+                        if dtm is not None:
+                            dtm.update(ple_native0=tn, ple_native1=th, ple_h2d1=time.perf_counter())
                     else:
                         nk_l = self.cfg.ngram_size - 1
                         eos_l = self.cfg.eos_token_id
@@ -2225,16 +2286,117 @@ class Engine:
         return {"moe_live": self._moe_live([len(b) * L for b in batches], B * L, "decode"),
                 "chain.moe_live": self._moe_live([len(b) for b in batches], B, "mtp_decode")}
 
-    def _chain_complete(self, h: dict):
-        """Read the chain's one output and commit: per group, per request the emitted tokens."""
-        k = self.ecfg.mtp_k
-        batches, B, C, L, accept = h["batches"], h["B"], h["C"], h["L"], h["accept"]
+    def _chain_complete(self, h: dict, own_first: bool = False):
+        """Read the chain's one output and commit: per group, per request the emitted tokens (`_chain_commit`).
+        own_first: the lookahead read-back (decode_lookahead.complete), which may defer the other groups' commits
+        under plan 141's own-first; the synchronous step (`_chain_step`) commits every group here."""
+        B, C, L = h["B"], h["C"], h["L"]
         if h["fwd"] is not None:  # this forward's record (another forward may have launched since: lookahead)
             self._fwd = h["fwd"]
+        self.commit_rest()
+        dtm = self.__dict__.get("dec_tm")
+        t_rb = time.perf_counter() if dtm is not None else 0.0
         res = self._finish(h["env"], "chain.out", B=B, rows=B * L, C=C).reshape(self.world, -1)
+        if dtm is not None:
+            dtm.update(rb0=t_rb, rb1=time.perf_counter())
+        return self._chain_commit(h, res, own_first)
+
+    def _chain_commit(self, h: dict, res, own_first: bool = False):
+        """`_chain_complete`'s commits of its read `res` ([world, chain.out row]; group g's row on rank g * tp).
+
+        Plan 141 own-first (Engine._own_first: ple_native.set_own_first, served under FLASHNEXT_DECODE_OWN_FIRST=1;
+        own_first: the lookahead read-back only): the own group commits here; every other group whose requests all
+        take the fast commit (no allocator call) only advances its requests' seq_len now (all the next launch reads
+        of another group: _decode_begin's spans and context bucket) and gets its emitted ids handed out (computed
+        from the read: the next launch drops the rows they finish); the rest of its commits (tokens, n-gram
+        contexts, slots, next token, drafts, the acceptance check, counters) runs in `commit_rest` once the next
+        step's regions are queued (decode_lookahead.launch), or before the next prepare / read-back / the step's
+        finishes (pd_decode_lookahead.finish_step). A step with any request off the fast path commits every group
+        here, in group order."""
+        k = self.ecfg.mtp_k
+        batches, B, L, accept = h["batches"], h["B"], h["L"], h["accept"]
+        dtm = self.__dict__.get("dec_tm")
         tp = self.ecfg.tp
         is_float = res.is_floating_point()
         rows_v = res[:len(batches) * tp:tp].tolist()
+        tot = [0, 0, 0]  # drafted, accepted, verify rows
+        out = [None] * len(batches)
+        own = self.own
+        on = own_first and bool(self.__dict__.get("_own_first"))
+        defer = on and self._own_first_ok(batches)
+        pend = []
+        for g in ((own,) + tuple(x for x in range(len(batches)) if x != own) if defer else range(len(batches))):
+            reqs = batches[g]
+            if not reqs:
+                out[g] = []
+                continue
+            acc_g = None if accept is None else accept[g]
+            if defer and g != own:
+                v = rows_v[g]
+                BL = B * L
+                og = []
+                for b, r in enumerate(reqs):  # `_commit_group`'s ids and seq_len, nothing else
+                    a = int(v[BL + b]) if is_float else v[BL + b]
+                    r.seq_len += 1 + a
+                    ya = v[b * L + a]
+                    og.append([ya] if a == 0 else [r.drafts[0], ya] if a == 1 else list(r.drafts[:a]) + [ya])
+                out[g] = og
+                pend.append((g, reqs, v, acc_g, og))
+                continue
+            out[g] = self._commit_group(g, reqs, rows_v[g], acc_g, B, L, k, is_float, tot, False)
+        self.stats["drafted"] += tot[0]
+        self.stats["accepted"] += tot[1]
+        self.stats["verify_rows"] += tot[2]
+        if pend:
+            self._own_first_rest = (pend, B, L, k, is_float)
+        if on:
+            ofs = self.__dict__.get("own_first_stats")
+            if ofs is not None:
+                ofs["deferred" if pend else "in_order"] += 1
+        if dtm is not None:
+            dtm["commit1"] = time.perf_counter()
+        return out
+
+    def _own_first_ok(self, batches) -> bool:
+        """Plan 141 own-first: every request of every group takes _chain_complete's fast commit (its own group's
+        allocator, Alloc.advance unpatched: no allocator call), so the commits' order across groups cannot matter."""
+        allocs = self.state.allocs
+        for g, reqs in enumerate(batches):
+            a = allocs[g]
+            if reqs and not (type(a).advance is Alloc.advance and "advance" not in a.__dict__):
+                return False
+            for r in reqs:
+                if r.group != g:
+                    return False
+        return True
+
+    def commit_rest(self) -> None:
+        """Plan 141 own-first: the other groups' deferred commits (`_chain_commit`), in group order, each checked
+        against the ids its read-back handed out (and the device's acceptance against the host rule: a mismatch
+        raises); a no-op without one pending."""
+        rest = self.__dict__.pop("_own_first_rest", None)
+        if rest is None:
+            return
+        pend, B, L, k, is_float = rest
+        dtm = self.__dict__.get("dec_tm")
+        t0 = time.perf_counter() if dtm is not None else 0.0
+        tot = [0, 0, 0]
+        for g, reqs, v, acc_g, ids in pend:
+            og = self._commit_group(g, reqs, v, acc_g, B, L, k, is_float, tot, True)
+            if og != ids:  # the read-back handed out `ids`: the commit must agree (it cannot, short of a bug)
+                raise RuntimeError(f"plan 141 own-first: group {g}'s committed ids {og} differ from the ids its "
+                                   f"read-back handed out {ids}")
+        self.stats["drafted"] += tot[0]
+        self.stats["accepted"] += tot[1]
+        self.stats["verify_rows"] += tot[2]
+        if dtm is not None:
+            dtm.update(rest0=t0, rest1=time.perf_counter())
+
+    def _commit_group(self, g: int, reqs, v, acc_g, B: int, L: int, k: int, is_float: bool, tot: list,
+                      advanced: bool) -> list:
+        """One group's commits of a chain step (v: its chain.out row as a list): per request the emitted ids, its
+        tokens, n-gram context, slot, next token and drafts; the device's acceptance checked against the host rule
+        (a mismatch raises). advanced: seq_len was already advanced (plan 141 own-first)."""
         BL = B * L
         BLB = BL + B
         B2 = B * 2
@@ -2243,109 +2405,102 @@ class Engine:
         tot_drafted = 0
         tot_accepted = 0
         tot_verify = 0
-        out = []
-        for g, reqs in enumerate(batches):
-            if not reqs:
-                out.append([])
-                continue
-            v = rows_v[g]
-            acc_g = None if accept is None else accept[g]
-            ag_def = allocs[g]
-            fast_adv = type(ag_def).advance is Alloc.advance and "advance" not in ag_def.__dict__
-            og = []
-            for b, r in enumerate(reqs):
-                off = b * L
-                a = int(v[BL + b]) if is_float else v[BL + b]
-                dr = r.drafts
-                ndr = len(dr)
-                f = None if acc_g is None else acc_g[b]
-                if f is not None:
-                    fi = int(f)
-                    want = 0 if fi <= 0 else (ndr if fi >= ndr else fi)
-                else:
-                    want = 0
-                    while want < ndr and dr[want] == v[off + want]:
-                        want += 1
-                if a != want:
-                    raise RuntimeError(
-                        f"decode chain: device acceptance {a} != host rule {want} (group {g} request "
-                        f"{r.rid}: drafts {dr}, verify ids {v[off:off + L]}, forced {f})")
-                ya = v[off + a]
-                if a == 0:
-                    og.append([ya])
-                elif a == 1:
-                    og.append([dr[0], ya])
-                else:
-                    og.append(list(dr[:a]) + [ya])
-                tot_drafted += ndr
-                tot_accepted += a
-                tot_verify += 1
-                if type(r) is Request:
-                    r.n_drafted += ndr
-                    r.n_accepted += a
-                else:
-                    r.n_drafted = getattr(r, "n_drafted", 0) + ndr
-                    r.n_accepted = getattr(r, "n_accepted", 0) + a
-                nt = r.next_tok
-                if fast_adv and r.group == g:
+        ag_def = allocs[g]
+        fast_adv = type(ag_def).advance is Alloc.advance and "advance" not in ag_def.__dict__
+        og = []
+        for b, r in enumerate(reqs):
+            off = b * L
+            a = int(v[BL + b]) if is_float else v[BL + b]
+            dr = r.drafts
+            ndr = len(dr)
+            f = None if acc_g is None else acc_g[b]
+            if f is not None:
+                fi = int(f)
+                want = 0 if fi <= 0 else (ndr if fi >= ndr else fi)
+            else:
+                want = 0
+                while want < ndr and dr[want] == v[off + want]:
+                    want += 1
+            if a != want:
+                raise RuntimeError(
+                    f"decode chain: device acceptance {a} != host rule {want} (group {g} request "
+                    f"{r.rid}: drafts {dr}, verify ids {v[off:off + L]}, forced {f})")
+            ya = v[off + a]
+            if a == 0:
+                og.append([ya])
+            elif a == 1:
+                og.append([dr[0], ya])
+            else:
+                og.append(list(dr[:a]) + [ya])
+            tot_drafted += ndr
+            tot_accepted += a
+            tot_verify += 1
+            if type(r) is Request:
+                r.n_drafted += ndr
+                r.n_accepted += a
+            else:
+                r.n_drafted = getattr(r, "n_drafted", 0) + ndr
+                r.n_accepted = getattr(r, "n_accepted", 0) + a
+            nt = r.next_tok
+            if fast_adv and r.group == g:
+                if not advanced:
                     r.seq_len += 1 + a
-                    rtoks = r.tokens
-                    if a == 0:
-                        rtoks.append(nt)
-                        if k_ng == 2:
-                            ng = r.ngram_ctx
-                            if len(ng) >= 2:
-                                r.ngram_ctx = [ng[-1], nt]
-                            else:
-                                r.ngram_ctx = (ng + [nt])[-2:]
-                        elif k_ng > 0:
-                            r.ngram_ctx = (r.ngram_ctx + [nt])[-k_ng:]
+                rtoks = r.tokens
+                if a == 0:
+                    rtoks.append(nt)
+                    if k_ng == 2:
+                        ng = r.ngram_ctx
+                        if len(ng) >= 2:
+                            r.ngram_ctx = [ng[-1], nt]
                         else:
-                            r.ngram_ctx = r.ngram_ctx + [nt]
-                    elif a == 1:
-                        d0 = dr[0]
-                        rtoks.append(nt)
-                        rtoks.append(d0)
-                        if k_ng == 2:
-                            r.ngram_ctx = [nt, d0]
-                        elif k_ng > 0:
-                            r.ngram_ctx = (r.ngram_ctx + [nt, d0])[-k_ng:]
-                        else:
-                            r.ngram_ctx = r.ngram_ctx + [nt, d0]
+                            r.ngram_ctx = (ng + [nt])[-2:]
+                    elif k_ng > 0:
+                        r.ngram_ctx = (r.ngram_ctx + [nt])[-k_ng:]
                     else:
-                        da = list(dr[:a])
-                        rtoks.append(nt)
-                        rtoks.extend(da)
-                        if k_ng == 2:
-                            r.ngram_ctx = [da[-2], da[-1]]
-                        elif k_ng > 0:
-                            if 1 + a >= k_ng:
-                                r.ngram_ctx = ([nt] + da)[-k_ng:]
-                            else:
-                                r.ngram_ctx = (r.ngram_ctx + [nt] + da)[-k_ng:]
+                        r.ngram_ctx = r.ngram_ctx + [nt]
+                elif a == 1:
+                    d0 = dr[0]
+                    rtoks.append(nt)
+                    rtoks.append(d0)
+                    if k_ng == 2:
+                        r.ngram_ctx = [nt, d0]
+                    elif k_ng > 0:
+                        r.ngram_ctx = (r.ngram_ctx + [nt, d0])[-k_ng:]
+                    else:
+                        r.ngram_ctx = r.ngram_ctx + [nt, d0]
+                else:
+                    da = list(dr[:a])
+                    rtoks.append(nt)
+                    rtoks.extend(da)
+                    if k_ng == 2:
+                        r.ngram_ctx = [da[-2], da[-1]]
+                    elif k_ng > 0:
+                        if 1 + a >= k_ng:
+                            r.ngram_ctx = ([nt] + da)[-k_ng:]
                         else:
-                            r.ngram_ctx = r.ngram_ctx + [nt] + da
-                else:
-                    allocs[r.group].advance(r, [nt] + list(dr[:a]))
-                if len(r.slots) > 1:
-                    r.slot = r.slots[a]
-                r.g1_acc = a + 1
-                r.next_tok = ya
-                if is_float:
-                    r.drafts = [int(v[BLB + i * B + b]) for i in range(k)]
-                elif k == 3:
-                    r.drafts = [v[BLB + b], v[BLB + B + b], v[BLB + B2 + b]]
-                elif k == 2:
-                    r.drafts = [v[BLB + b], v[BLB + B + b]]
-                elif k == 1:
-                    r.drafts = [v[BLB + b]]
-                else:
-                    r.drafts = [v[BLB + i * B + b] for i in range(k)]
-            out.append(og)
-        self.stats["drafted"] += tot_drafted
-        self.stats["accepted"] += tot_accepted
-        self.stats["verify_rows"] += tot_verify
-        return out
+                            r.ngram_ctx = (r.ngram_ctx + [nt] + da)[-k_ng:]
+                    else:
+                        r.ngram_ctx = r.ngram_ctx + [nt] + da
+            else:
+                allocs[r.group].advance(r, [nt] + list(dr[:a]))
+            if len(r.slots) > 1:
+                r.slot = r.slots[a]
+            r.g1_acc = a + 1
+            r.next_tok = ya
+            if is_float:
+                r.drafts = [int(v[BLB + i * B + b]) for i in range(k)]
+            elif k == 3:
+                r.drafts = [v[BLB + b], v[BLB + B + b], v[BLB + B2 + b]]
+            elif k == 2:
+                r.drafts = [v[BLB + b], v[BLB + B + b]]
+            elif k == 1:
+                r.drafts = [v[BLB + b]]
+            else:
+                r.drafts = [v[BLB + i * B + b] for i in range(k)]
+        tot[0] += tot_drafted
+        tot[1] += tot_accepted
+        tot[2] += tot_verify
+        return og
 
     # ------------------------------------------------------------------ lookahead halves (plan 68: decode chain)
     def decode_prepare(self, batches, B: int | None = None, C: int | None = None, pending=None) -> dict:
@@ -2371,6 +2526,14 @@ class Engine:
         (PD_DECODE_8C: 8 x 3 = 24), at least 16 (the self-test's special rows), at most one launch."""
         e = self.ecfg
         return min(qsa_sh.DECODE_KERNEL_ROWS, max(16, max(e.decode_buckets) * (e.mtp_k + 1)))
+
+    def row_select_rows(self) -> tuple:
+        """Plan 165: the per-group row counts N at which the decode MoE world row gather takes the rank's quarter
+        (EngineConfig.row_select): per decode bucket B the verify / MTP pass-1 step's B x (k + 1) and the MTP passes'
+        B (the compacted pass 1, passes 2..k), padded as the gather pads them (moe_pad_rows), the sliced ones."""
+        e, lay = self.ecfg, self.lay
+        rows = {lay.slice_rows(b * n) for b in e.decode_buckets for n in (e.mtp_k + 1, 1)}
+        return tuple(sorted(n for n in rows if lay.sliced(n)))
 
     def decode_pool_check(self, log=print, attn_fn=None) -> dict | None:
         """EngineConfig.decode_pool_check: every block of every QSA layer's k / v pools (MTP's included) read once by
