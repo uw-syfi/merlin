@@ -262,7 +262,9 @@ def _fwd_key(eng, C) -> str | None:
 
 def region_key_label(key) -> str:
     """A forward key's label in the profile's region-name map: ("prefill", 1) -> "prefill", ("prefill", 1, "h2") ->
-    "prefill.h2" (plan 60's split back at 262k), ("mtp_prefill", 1) -> "mtp_prefill"."""
+    "prefill.h2" (plan 60's split back at 262k), ("mtp_prefill", 1) -> "mtp_prefill", ("mtp_prefill", 1, "h2") ->
+    "mtp_prefill.h2" (the MTP window step at 262k: its QSA back split as the target's), ("mtp_prefill", 1, "front")
+    -> "mtp_prefill.front" (plan 81's front-only MTP step)."""
     return ".".join([str(key[0])] + ([f"L{key[1]}"] if key[1] != 1 else []) + [str(x) for x in key[2:]])
 
 
@@ -270,6 +272,7 @@ def profiled_region_keys(eng, mtp: bool) -> list:
     """The prefill pool's forward keys whose regions a profiled step may launch: the target's at every context bucket
     (Engine.prefill_key: ("prefill", 1), and ("prefill", 1, "h2") where the union back is split), and the MTP's
     (Engine.mtp_prefill_key: ("mtp_prefill", 1), and ("mtp_prefill", 1, "h2") at the split buckets; plan 81's
+    front-only ("mtp_prefill", 1, "front") with Engine.mtp_front_only). Only keys whose
     regions the engine has compiled (Engine.regions compiles on a miss: never at profile stop)."""
     pk, mk = getattr(eng, "prefill_key", None), getattr(eng, "mtp_prefill_key", None)
     keys = {pk(C) for C in eng.ecfg.context_buckets} if callable(pk) else set()
@@ -277,6 +280,8 @@ def profiled_region_keys(eng, mtp: bool) -> list:
     if mtp:
         keys |= {mk(C) for C in eng.ecfg.context_buckets} if callable(mk) else set()
         keys.add(("mtp_prefill", 1))
+        if getattr(eng, "mtp_front_only", False):  # plan 81: the non-final steps' front-only MTP step
+            keys.add(("mtp_prefill", 1, "front"))  # program.MTP_FRONT_KEY (this module imports no torch)
     cache = getattr(eng, "_region_cache", None)
     if cache is not None:
         built = {ck[1] for ck in cache if len(ck) == 2 and ck[0] == eng.ecfg.granularity_for(ck[1][0])}

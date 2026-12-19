@@ -165,6 +165,26 @@ def _moe_tag(fn):
     return cv.get("tag")
 
 
+def test_v2_instances_per_region(cfg):
+    """moe_routed "fused_decode_v2" (plan 65 stage 2): every decode-like MoE block launches its own v2 instance,
+    i(layer mod 4) for the decoder layers, m1 for MTP pass 1 and m2 for pass 2 (the renamed stages), so no "block"
+    region of the chain holds two launches of one qualname. Built on the v2 MoE's pool, the 200M decode root
+    PD_DECODE_8C_B16: its front ("fused_pd_v4") takes the (12, 16) buckets' rows, origin/main's "fused_pd" on
+    PD_DECODE_8C does not (rows 12 / 24 / 30)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
+
+    kw = PROFILES["PD_DECODE_8C_B16"].engine_kwargs()
+    imp = dict(kw["impls"], moe_routed=DP.FUSED_V2_IMPL)
+    ecfg = EngineConfig(**dict(kw, decode_chain="block", mtp_k=2, impls=imp, decode_buckets=(12, 16)))
+    st = prog.build_chain_stages(ecfg, cfg, _weights(cfg), 3)
+    tags = {s.name: _moe_tag(s.fn) for s in st if s.kind == "moe_block"}
+    n = cfg.num_hidden_layers
+    want = {f"L{i}.moe": f"i{i % 4}" for i in range(n)} | {"Lmtp.moe": "m1", "p2.Lmtp.moe": "m2"}
+    assert tags == want, (tags, want)
+    for r in prog.group_regions(st, "block", ("chain.out",)):
+        t = [tags[s.name] for s in r.stages if s.name in tags]
+        assert len(t) == len(set(t)), (r.name, t)
+    assert all(t in MF.V2_TAGS for t in tags.values())
 
 
 def test_config_decode_chain():

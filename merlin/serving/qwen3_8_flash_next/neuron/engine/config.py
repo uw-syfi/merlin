@@ -71,6 +71,29 @@ AGENTX_2CHIP_IMPLS = dict(DEFAULT_IMPLS, moe_routed="fp8", gdn_decode="nki_fused
 # The engine self-tests each kernel on the device at start (every bucket it serves, where the kernel has one).
 PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_shared="torch_own", moe_routed="fp8_esplit_pd", gdn_prefill="nki_wy",
                         qsa_select="nki_pf", qsa_prefill_attn="union_pd", qsa_front="kv_once", hc_mix="nki_fused")
+# The 200M prefill kernel set (service/profiles.py PD_PREFILL_200M_IMPLS, a PDPrefillProfile's prefill_impls over
+# PD_PREFILL_IMPLS; the served deployment's T=4096 pools, at region granularity "gdn_layer"):
+# - qsa_front / qsa_back chunk_v27, qsa_prefill_attn union_v27 (ops/qsa_prefill_v27.py, QSA prefill V2.7): the step's
+#   windows as ONE front (fused q / k / v / index projection, K_SA_V27, the 16k masked_chunk) and ONE union back
+#   (K_PREP_V2 split between the two TP ranks of a kv_shard, plan 104; K_PLAN_V2; K_ATTN_V2; the a2a merge and
+#   gate), each self-tested at start;
+# - moe_routed fp8_prefill_v24 (ops/moe_prefill_v2.py): the v24 prefill MoE with plan 134's v26_p2_m4 experts kernel,
+#   self-tested against v25_ovl_pre_r1 at start;
+# - gdn_prefill nki_wy_fused: in_proj, the WY GDN prefill and out_proj in one kernel.
+
+
+def moe_v24_opts(world: int) -> dict:
+    """moe_routed "fp8_prefill_v24"'s kernels and layout (program.prefill_v2_stages, moe_prefill_v2.self_test; j754's
+    FLASHNEXT_MOE_V24_FLAT_AG=1, _OVL=1, FLASHNEXT_PREFILL_MOE_V26=p2_m4): K1 k1_v24, the packet all-gathered flat (1D),
+    K2's M4 tables, plan 134's V2.6 experts kernel v26_p2_m4 on the overlapped schedule (bitwise v25_ovl_pre_r1, which
+    the engine-start check runs beside it); the chunk-tail output at EP16 (the served pools), flat at any other
+    world."""
+    flat_out = world != 16  # the served pools (world 16) get the served chunk-tail opts; EP32 (flat) is unserved
+    k2 = f"k2_v24_m4_pre{'' if flat_out else '_ct'}"
+    return dict(m4=True, flat_out=flat_out, flat_ag=True, ovl=True, k1="k1_v24", k2=k2, k2_d=f"{k2}_d",
+                exp="v26_p2_m4", v26="p2_m4")
+
+
 PREFILL_VARLEN = ("off", "window")
 # The 200M kernel set's QSA keys (PD_DECODE_IMPLS' comment); the first value is origin/main's, used when absent
 QSA_PROJ_IMPLS = ("split", "packed")
@@ -154,7 +177,7 @@ GDN_G1_VARIANTS = ("g1_main", "g1", "d2h", "d2h2", "d2h3a", "d2h3", "d2h4_dir", 
 # tp divides HC=4 (e.g. TP4: 1 stream/rank -> 4x smaller key_w & conv pool, -45.8 MB HBM/rank, 1 small TP all_gather).
 PLE_TP_SHARD_ENV = "FLASHNEXT_PLE_TP_SHARD"
 
-GRANULARITIES = ("op", "mixer", "layer", "block", "block_front", "step")
+GRANULARITIES = ("op", "mixer", "layer", "gdn_layer", "block", "block_front", "block12_fast0", "step")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
 # [embed + L0..L3 front], [L3 back .. L7 front], ..., [L47 back + final head] -> 13 target regions (+ 7 MTP at K=3 =
 # 20 regions); the 11 middle regions share one graph.
@@ -232,9 +255,21 @@ class EngineConfig:
     # 4) and drafting d1 for requests whose delta ended. The P/D record then carries the "mtp" layer and drafts [d1]
     # (pd_export.export_record); d2 is the decode engine's (its first verify runs k = 1, or it drafts d2 itself).
     pd_mtp: bool = False
+    # Window prefill modes that the 200M prefill pools turn on (PDPrefillProfile, service/profiles.py
+    # PD_PREFILL_200M_MODES); main's profiles keep them off, and with them main's programs.
+    # plan 81: a window step that ends no request's delta runs only the MTP layer's front (prog.MTP_FRONT_KEY: the
+    # MTP layer's cache writes; Engine.mtp_front_step)
+    mtp_front_only: bool = False
     # the MTP window step at a split bucket (qsa_sharded.union_pd_split: 262,144 at kv_shards 2) takes the target's
     # split QSA back, key ("mtp_prefill", 1, "h2") (Engine.mtp_prefill_key); off: one back, the masked scan there
     mtp_split_back: bool = False
+    # plan 62 (g): the window prefill's union backs mask their pad rows (a window's rows past its seq_end select
+    # nothing; program._Builder.pad_rows), and the engine's union self-test checks the mask
+    union_pad_rows: bool = False
+    # the window step's PLE post batched over the step's rows: project / gate / residual on [1, T, C] and, with GDN
+    # nki_wy and windows of at least the conv state's length, the dilated conv over every window with one barriered
+    # pool scatter (ops/ple.py ple_conv_windows_batched); off: one pass per window. ple_tp_shard's window step needs it
+    ple_window_batch: bool = False
     exec_barrier: bool = False      # NRT per-execution barrier (NEURON_RT_DISABLE_EXECUTION_BARRIER=1 when False)
     granularity: str = "layer"      # "op" | "mixer" | "layer" | "block" (see program.py)
     # Granularity of the decode-like forwards ("decode", "mtp_decode"); None = `granularity` (every forward alike).
@@ -283,6 +318,9 @@ class EngineConfig:
     # a restore starts at a 32-aligned depth, a group boundary, so no restored block's ring is read again; 2.9% more
     # units per byte)
     host_kv_raw: bool = True
+    # MADV_HUGEPAGE on the host KV arena reservation before its first write (cuts NUMA-balancing hint faults 512x;
+    # default False preserves legacy profiles).
+    host_kv_thp: bool = False
     # PLE n-gram table: "device" = BF16 checkpoint rows split over the world's device ranks (in-graph gather +
     # world collective); "host" = the FP8 checkpoint's table read from host memory once per step (engine/ple_host.py),
     # the step's rows fed as the region input ple_emb. The checkpoint format decides which one loads (weights.py).
@@ -396,8 +434,10 @@ class EngineConfig:
 
     def _check_window(self):
         """prefill_varlen "window": split DP with sequence-parallel collectives, every rank's sequence-parallel slice
-        one window (T == tp * prefill_window: the MoE's world gather is then window-major, so `moe_live` masks pad
-        windows), the sharded QSA cache, no MTP verify (mtp_k 0; pd_mtp runs the MTP layer as a window step)."""
+        holding `W // tp >= 1` whole contiguous windows (`T % (tp * prefill_window) == 0`, e.g. T=2048 -> 1 window/rank
+        or T=4096 -> 2 windows/rank at tp=4, Tw=512: the MoE's world gather remains strictly (group, window)-major, so
+        `moe_live` masks pad windows), the sharded QSA cache, no MTP verify (mtp_k 0; pd_mtp runs the MTP layer as a
+        window step)."""
         Tw = self.prefill_window
         if not (self.dp_mode == "split" and self.world > self.tp
                 and self.tp_collective == "reduce_scatter_all_gather"):
@@ -407,8 +447,9 @@ class EngineConfig:
             raise ValueError("prefill_varlen 'window' needs kv_shards > 1, mtp_k 0 and the no-drop MoE: moe_dispatch "
                              "'all_gather' (all-gather dispatch, reduce-scatter combine) with moe_a2a_cf 0")
         for t in self.prefill_buckets:
-            if t != self.tp * Tw:
-                raise ValueError(f"prefill bucket {t}: window mode needs T = tp x prefill_window = {self.tp * Tw}")
+            if t <= 0 or t % (self.tp * Tw):
+                raise ValueError(f"prefill bucket {t}: window mode needs T a positive multiple of "
+                                 f"tp x prefill_window = {self.tp * Tw}")
         if Tw % 128:
             raise ValueError(f"prefill_window {Tw}: the masked back takes 128-row tiles")
 
@@ -435,6 +476,7 @@ class EngineConfig:
         if imp.get("qsa_front", "window") not in ("window", "kv_once", "chunk_v27"):
             raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window', 'kv_once' or 'chunk_v27'")
         # QSA prefill V2.7's back (ops/qsa_prefill_v27.py; opt-in, not in DEFAULT_IMPLS: "window" when absent): ONE
+        # union back over the step's varlen windows, with its front (qsa_front chunk_v27) and qsa_prefill_attn union_v27
         if imp.get("qsa_back", "window") not in ("window", "chunk_v27"):
             raise ValueError(f"qsa_back={imp.get('qsa_back')!r}: 'window' or 'chunk_v27'")
         v27_keys = [k for k in ("qsa_front", "qsa_back", "qsa_prefill_attn")

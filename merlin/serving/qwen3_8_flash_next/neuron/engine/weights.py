@@ -230,12 +230,14 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
     sm = shard_moe_sliced(lw.pop("moe"), rank, ecfg.world, ecfg.ep,
                           shared_full=ecfg.moe_dispatch == "all_to_all" or getattr(
                               moe_ops.IMPLS["shared_expert"][ecfg.impls["moe_shared"]], "own_rows", False))
-    if decode_pd.uses_fused(ecfg) or ecfg.impls.get("moe_routed") == "fp8_esplit_pd":
-        # PD_DECODE_8C's fused decode MoE and the PD prefill's arm fp8_esplit_pd (ops/moe_esplit_pd.py): the experts
+    mr = ecfg.impls.get("moe_routed")
+    if decode_pd.uses_fused(ecfg) or mr in ("fp8_esplit_pd", "fp8_esplit_pd8", "fp8_prefill_v24"):
+        # PD_DECODE_8C's fused decode MoE and the PD prefill arms fp8_esplit_pd / fp8_prefill_v24: the experts
         # re-encoded x8pc once (the same operands f_*), block-scaled bytes dropped
         if "w_gu_s" not in sm:
-            raise ValueError(f"moe_routed {ecfg.impls['moe_routed']!r} needs the FP8 checkpoint (block-scaled experts)")
-        d["moe"] = decode_pd.fused_device_weights(sm, device, keep_host=True)
+            raise ValueError(f"moe_routed {mr!r} needs the FP8 checkpoint (block-scaled experts)")
+        d["moe"] = decode_pd.fused_device_weights(sm, device, keep_host=True, v2g=decode_pd.uses_v2g(ecfg),
+                                                  v2_layout=decode_pd.uses_v2_layout(ecfg))
     else:
         d["moe"] = moe_ops.to_device(sm, device)
     ple_shard = getattr(ecfg, "ple_tp_shard", False)

@@ -376,6 +376,11 @@ def test_decode_front_passes_split_only_when_given(monkeypatch):
         SH.decode_front(*([None] * 7), ag="ag", gid_tab="gid", scores_impl="fused_pd", split=("t", "a"))
 
 
+def test_program_reads_tp_rank_only_with_the_flag():
+    src = (OPS.parent / "engine" / "program.py").read_text()
+    assert 'fr = ([f"{L}.ax", f"w.{L}.qsa", f"qsa_cache.{L}", "rope_tab", "positions", bt, "kv_shard", "qsa_gid"]' in src
+    assert '+ (["tp_rank"] if self.front_rs else []))' in src
+    assert '**({"split": (env["tp_rank"], _ag_tp)} if rs else {}))' in src
 
 
 # ------------------------------------------------------------------------------------------ K_F entries

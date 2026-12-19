@@ -807,6 +807,7 @@ def export_profiles(prof_dir: Path, deadline: float, workers: int = 4) -> dict:
 # the service's environment before --env K=V (which wins): a late NO-GO flips its entry here or passes --env.
 SERVED_ENV: dict = {}
 # Every Job F switch -> its value when the environment leaves it unset (None: the profile's), as summary["switches"]
+# (PDPrefillProfile.union_pad_rows).
 
 
 class Service:

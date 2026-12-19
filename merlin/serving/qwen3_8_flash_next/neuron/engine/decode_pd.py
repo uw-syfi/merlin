@@ -702,18 +702,105 @@ def g1_inputs(slots: list, acc: list, B: int, L: int, num_slots: int) -> dict:
     return {"g1_slots": s, "g1_crd": crd, "g1_cwr": cwr, "g1_sel": sel}
 
 
-def g1_gdn(x, w: dict, win, ssm, pend, sl, crd, cwr, sel, L: int, core=None):
+def g1_static(slots: list, B: int, L: int, num_slots: int) -> dict:
+    """Token-independent G1 inputs (`g1_slots`, `g1_cwr`): depend only on each request's home slot (unchanged across
+    single-slot verify steps), so `decode_prepare` caches them on device (-2 H2Ds on the inter-step critical path)."""
+    Bp = g1_batch(B)
+    W6 = _gl().NTAP + L
+    s = torch.tensor(list(slots) + [0] * (Bp - len(slots)), dtype=torch.int64).reshape(1, -1).clamp(
+        0, num_slots - 1).to(torch.int32)
+    return {"g1_slots": s, "g1_cwr": s * W6}
+
+
+def g1_dynamic(slots: list, acc: list, B: int, L: int, num_slots: int) -> dict:
+    """Token-dependent G1 inputs (`g1_crd`, `g1_sel`): depend on previous step's committed count `acc`."""
+    Bp = g1_batch(B)
+    n = len(slots)
+    W6 = _gl().NTAP + L
+    L1 = L + 1
+    max_s = num_slots - 1
+    crd = np.zeros(Bp, dtype=np.int32)
+    sel = np.zeros((Bp, L1), dtype=np.float32)
+    for i in range(n):
+        si = int(slots[i])
+        if si < 0:
+            si = 0
+        elif si > max_s:
+            si = max_s
+        ai = int(acc[i])
+        if ai < 0:
+            ai = 0
+        elif ai > L:
+            ai = L
+        crd[i] = si * W6 + ai
+        sel[i, ai] = 1.0
+    if n < Bp:
+        sel[n:, 0] = 1.0
+    return {"g1_crd": torch.from_numpy(crd).view(1, Bp), "g1_sel": torch.from_numpy(sel).view(1, Bp * L1)}
+
+
+def g1_tag(layer, chunk: int = 0, stride: int = 4) -> str:
+    """B03-distinct gdn_core_tkg instance tag for GDN layer `layer` (mod `stride` inside a decode block region:
+    4 -> g0..g2, 8 -> g0..g2/g4..g6, 12 -> g0..g2/g4..g6/g8..g10) and sub-batch chunk `chunk` (0 -> '', 1 -> 'b',
+    2 -> 'c'). Same tag order in every middle block region preserves 100% region template reuse while guaranteeing
+    zero duplicate NKI __qualname__ inside any block region."""
+    base = f"g{layer % stride}" if isinstance(layer, int) else ""
+    if chunk == 0:
+        return base
+    sfx = ("", "b", "c")[chunk] if chunk < 3 else f"c{chunk}"
+    return f"{base}{sfx}" if base else f"c{chunk}"
+
+
+def g1_gdn(x, w: dict, win, ssm, pend, sl, crd, cwr, sel, L: int, core=None, tag: str | None = None,
+           variant: str = "g1"):
     """The rank's GDN out_proj partial [B L, H] of a verify step's rows x [B L, H] through gdn_core_tkg (the pools
     read and written in place: window viewed [S W6, C], ssm [S, HV 128 128]); x padded with zero rows to the inputs'
-    batch (g1_batch), the padded rows dropped. core(x, w, conv_rows, ssm_rows, pend, sl, crd, cwr, sel): default
-    gdn_layer.gdn_core (the device kernel)."""
-    core = core or _gl().gdn_core
+    batch (g1_batch), the padded rows dropped. When Bp > g1_max_batch(L) (e.g. B = 24 / 32 where (3 + L) * B > 128),
+    splits cleanly along the independent request axis into valid multiple-of-4 sub-batches, giving each chunk a
+    distinct B03 __qualname__ tag (e.g. g0 / g0b) so no NKI symbol repeats inside one compiled block region.
+    core(x, w, conv_rows, ssm_rows, pend, sl, crd, cwr, sel): default gdn_layer.gdn_core (the device kernel).
+    variant "g1_main" (main's profiles): origin/main's call, one launch of gdn_layer.gdn_core_main (main's kernel and
+    name; no tag, no chunks)."""
+    use_default = core is None
     N, H = x.shape
     Bp = sl.shape[-1]
     S = win.shape[0]
     xp = x if Bp * L == N else torch.cat([x, x.new_zeros(Bp * L - N, H)], 0)
-    y = core(xp, w, win.view(S * win.shape[1], win.shape[2]), ssm.view(S, -1), pend, sl, crd, cwr, sel)
-    return y[:N]
+    conv_v = win.view(S * win.shape[1], win.shape[2])
+    ssm_v = ssm.view(S, -1)
+    if variant == _gl().G1_MAIN:
+        return (core or _gl().gdn_core_main)(xp, w, conv_v, ssm_v, pend, sl, crd, cwr, sel)[:N]
+    core = core or _gl().gdn_core
+    mb = g1_max_batch(L, variant=variant)
+
+    def _call(xc, slc, crdc, cwrc, selc, ci: int):
+        if use_default:
+            t = (tag if ci == 0 else f"{tag}{('b', 'c')[ci - 1] if ci <= 2 else f'c{ci}'}") if tag else (
+                "" if ci == 0 else f"c{ci}")
+            return core(xc, w, conv_v, ssm_v, pend, slc, crdc, cwrc, selc, variant=variant, tag=t)
+        return core(xc, w, conv_v, ssm_v, pend, slc, crdc, cwrc, selc)
+
+    if Bp <= mb:
+        return _call(xp, sl, crd, cwr, sel, 0)[:N]
+    # Split Bp into <= mb sub-batches (prefer equal chunks when divisible by 4, e.g. 24 -> 12+12, 32 -> 16+16)
+    nch = -(-Bp // mb)
+    if Bp % nch == 0 and (Bp // nch <= 4 or (Bp // nch) % 4 == 0):
+        sizes = [Bp // nch] * nch
+    else:
+        sizes = []
+        rem = Bp
+        while rem > 0:
+            c = min(mb, rem)
+            sizes.append(c)
+            rem -= c
+    ys = []
+    b0 = 0
+    for ci, c in enumerate(sizes):
+        b1 = b0 + c
+        ys.append(_call(xp[b0 * L:b1 * L].contiguous(), sl[:, b0:b1].contiguous(), crd[:, b0:b1].contiguous(),
+                        cwr[:, b0:b1].contiguous(), sel[:, b0 * (L + 1):b1 * (L + 1)].contiguous(), ci))
+        b0 = b1
+    return torch.cat(ys, 0)[:N]
 
 
 def g1_window_from_conv(win, conv, slot, perm):

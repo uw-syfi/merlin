@@ -1284,3 +1284,6 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_wstat as _WSTAT  # 
 # plan 55: the PD prefill engine's routed arm "fp8_esplit_pd" (ops/moe_esplit_pd.py: plan 54's expert-split kernel on
 # plan 55's device router and table prep); its NKI kernels are defined at import, like moe_wstat's.
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd as _ESPLIT_PD  # noqa: E402,F401
+# Track B2 / plan 134: the PD prefill engine's routed arm "fp8_prefill_v24" (ops/moe_prefill_v2.py: K1 / K2 and the
+# V2.6 experts kernel v26_p2_m4); it registers the impl and defines its NKI kernels at import, like moe_esplit_pd's.
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prefill_v2 as _PREFILL_V2  # noqa: E402,F401

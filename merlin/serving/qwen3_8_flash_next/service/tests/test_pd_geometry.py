@@ -110,18 +110,27 @@ def test_decode_profile_prefill_stages_build_with_pd_decode_impls():
 
 def test_served_pd_profile_warmup_programs_build():
     """Every pool of AGENTX_PD16 builds every program its warm-up builds (both prefill pools' window steps with the
-    esplit arm and their MTP window step; the decode's MTP self-test prefill, MTP prefill, verify and draft steps)."""
+    esplit arm, also as the 262,144 bucket's split back ("h2", at the pool's kv_shards 2, not the module's default),
+    and their MTP window step, which keeps main's one back at 262,144 and runs on every step (main's prefill pool:
+    no mtp_split_back, no mtp_front_only); the decode's MTP self-test prefill, MTP prefill, verify and draft steps).
+    The process-global shard count is restored."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+
+    shards = (qsa_sh.KV_SHARDS, qsa_sh.TOK_PER_SB, qsa_sh.SINK_BLOCK)
     cfg, _ = G.text_config()
     progs = G.programs(PROFILES["AGENTX_PD16"], cfg)
+    assert (qsa_sh.KV_SHARDS, qsa_sh.TOK_PER_SB, qsa_sh.SINK_BLOCK) == shards
     assert sorted(v["role"] for v in progs.values()) == ["decode", "prefill", "prefill"]
     for name, v in progs.items():
         assert v["errors"] == [], (name, v["errors"])
         keys = {tuple(b["key"]) for b in v["built"]}
         if v["role"] == "prefill":
-            assert keys == {("prefill", 1), ("mtp_prefill", 1)}, keys
+            assert keys == {("prefill", 1), ("mtp_prefill", 1), ("prefill", 1, "h2")}, keys
         else:
             assert keys == {("prefill", 1), ("mtp_prefill", 1), ("decode", 3), ("mtp_decode", 1)}, keys
             assert ["prefill", 512, 16384] in v["shapes"]  # the MTP self-test's prefill shape
+
+
 
 
 def test_unbuildable_program_fails_the_gate(monkeypatch):

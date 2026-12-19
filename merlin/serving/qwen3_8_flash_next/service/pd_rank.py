@@ -854,6 +854,10 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
             return dict(pd_selftest=None, **pc)
         out = dict(pc, pd_selftest=selftest_export(eng, io, log, aexp) if role == "prefill" else
                    selftest_import(eng, io, log, aimp))
+        if role == "prefill" and getattr(eng, "mtp_front_only", False):
+            # plan 81: the front-only MTP step against the full one, bit for bit (RuntimeError: the rank refuses)
+            rep = eng.mtp_front_only_self_test(log=log)
+            out["mtp_front_selftest"] = {k: rep[k] for k in ("ok", "front_steps", "blocks", "s")}
         if mtp_fn is not None:
             t0 = time.perf_counter()
             try:

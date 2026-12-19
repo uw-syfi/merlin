@@ -247,5 +247,95 @@ def _run_gdn_chained_verifier(mod, w_host, dims, variant: str, B: int, L: int, s
     assert ef < tol_ssm and cf < GL.TOL_Y, (ef, cf)
 
 
+@pytest.mark.parametrize("variant,B,L,ssm_dtype", [
+    ("d2h2", 16, 4, BF16),
+    ("d2h5_mb8", 16, 4, BF16),
+    ("d2h5_mb8_s1", 16, 4, BF16),
+    ("d2h5_mb8_s1_early", 16, 4, BF16),
+    ("d2h6_mb4", 16, 4, BF16),
+    ("d2h6_mb4_s1", 16, 4, BF16),
+    ("d2h6_mb4_s1", 12, 4, BF16),
+    ("d2h6_mb4_s1", 8, 4, BF16),
+    ("d2h6_mb4_s1", 8, 3, BF16),
+    ("d2h6_mb4_s1", 8, 3, F32),
+    ("d2p", 16, 4, BF16),
+])
+def test_gdn_d2h6_mb4_and_d2h5_chained_lnc2_verifier(variant, B, L, ssm_dtype):
+    """Real `d2h2`, `d2h5_mb8*`, `d2h6_mb4`, `d2h6_mb4_s1` (B=16 4x4, B=12 3x4, B=8 2x4, L=3/4, BF16 & F32 SSM)
+    verified over 4 chained MTP steps via LNC2 CPU verifier against torch + fp64 fold."""
+    mod = load_nki_module("gdn_layer_nki.py")
+    w_host, dims = _synth_gdn_rank_weights(H=512, hk=4, hv=12, seed=500 + B * 7 + L)
+    _run_gdn_chained_verifier(mod, w_host, dims, variant, B=B, L=L, ssm_dtype=ssm_dtype, steps=4)
 
 
+def test_gdn_d2h6_mb4_kh_gt_ring_parity_floors_and_all_ablations():
+    """Exercise full H=2560 (KH=20 > IN_RING=8) on `d2h2`, `d2h5_mb8`, `d2h5_mb8_s1_early`, `d2h6_mb4`, `d2h6_mb4_s1`:
+      1. `d2h5_mb8` & `d2h6_mb4` are 100% BIT-FOR-BIT identical to `d2h2` across `y` and ALL 3 pools!
+      2. `d2h5_mb8_s1_early` & `d2h6_mb4_s1` are bit-identical to `d2h5_mb8_s1` and `< 2e-3` vs `d2h2`!
+      3. `FLOOR_KERNELS["d2h4_stw"]` passes full sink & write-back parity.
+      4. Ablations (`d2h2` x 6 + `d2h5_mb8_s1_early`/`d2h6_mb4`/`d2h6_mb4_s1` `:no_ssm_dma`) execute cleanly."""
+    mod = load_nki_module("gdn_layer_nki.py")
+    w_host, dims = _synth_gdn_rank_weights(H=2560, hk=4, hv=12, seed=777)
+    wkh = GL.prep_core_weights(w_host, dims, nprog=2)
+    B, L = 16, 4
+    S = 2 + B
+    g = torch.Generator().manual_seed(778)
+    cv, ss, pd = GL.new_core_pools(S, dims, L, "cpu", F32, 2, ssm_dtype=BF16)
+    cv.copy_(torch.randn(cv.shape, generator=g).bfloat16().float())
+    ss.copy_((torch.randn(ss.shape, generator=g) * 0.05).bfloat16())
+    pd.normal_(generator=g).mul_(0.1)
+    PW = GL.pend_width(dims, L, 2)
+    pv = pd.view(S, 2, 128, PW)
+    pv[:, :, :, (2 + 6) * L:] = (pv[:, :, 0:1, (2 + 6) * L:].abs() * 0.3 + 0.6).expand(-1, -1, 128, -1)
+    slots = torch.arange(1, B + 1)
+    slots[B - 1] = 0
+    acc = torch.tensor([(1 + b) % (L + 1) for b in range(B)])
+    sl, crd, cwr, sel = GL.core_indices(slots, acc, L, S)
+    x = torch.randn(B * L, dims.hidden, generator=g).bfloat16()
+
+    outs = {}
+    for var in ("d2h2", "d2h5_mb8", "d2h5_mb8_s1", "d2h5_mb8_s1_early", "d2h6_mb4", "d2h6_mb4_s1"):
+        cv_i, ss_i, pd_i = cv.clone(), ss.clone(), pd.clone()
+        y_i = run_nki_lnc2(mod.CORE_KERNELS[var], x, wkh["g1_wi"], wkh["g1_wo"],
+                           cv_i, ss_i, pd_i, wkh["g1_conv_cm"], wkh["gdn_aux"], sl, crd, cwr, sel, nprog=2)
+        outs[var] = (y_i, cv_i, ss_i, pd_i)
+
+    # d2h5_mb8 and d2h6_mb4 are 100% BIT-FOR-BIT IDENTICAL to d2h2 across y and ALL 3 pools!
+    y0, cv0, ss0, pd0 = outs["d2h2"]
+    for var in ("d2h5_mb8", "d2h6_mb4"):
+        yv, cvv, ssv, pdv = outs[var]
+        assert torch.equal(y0.view(torch.int16), yv.view(torch.int16)), f"{var} y mismatch vs d2h2"
+        assert torch.equal(ss0.view(torch.int16), ssv.view(torch.int16)), f"{var} ssm mismatch vs d2h2"
+        assert torch.equal(cv0.view(torch.int32), cvv.view(torch.int32)), f"{var} conv mismatch vs d2h2"
+        assert torch.equal(pd0.view(torch.int32), pdv.view(torch.int32)), f"{var} pend mismatch vs d2h2"
+
+    # d2h5_mb8_s1, d2h5_mb8_s1_early, and d2h6_mb4_s1 are bit-identical to each other and tight (< 2e-3) vs d2h2!
+    y5, cv5, ss5, pd5 = outs["d2h5_mb8_s1"]
+    for var in ("d2h5_mb8_s1_early", "d2h6_mb4_s1"):
+        yv, cvv, ssv, pdv = outs[var]
+        assert torch.equal(y5.view(torch.int16), yv.view(torch.int16)), f"{var} y mismatch vs d2h5_mb8_s1"
+        assert torch.equal(ss5.view(torch.int16), ssv.view(torch.int16)), f"{var} ssm mismatch vs d2h5_mb8_s1"
+        assert torch.equal(cv5.view(torch.int32), cvv.view(torch.int32)), f"{var} conv mismatch vs d2h5_mb8_s1"
+        assert torch.equal(pd5.view(torch.int32), pdv.view(torch.int32)), f"{var} pend mismatch vs d2h5_mb8_s1"
+    assert _rel_l2(y5, y0) < 2e-3 and _rel_l2(ss5, ss0) < 2e-3
+    assert torch.equal(cv0.view(torch.int32), cv5.view(torch.int32))
+
+    # DMA floor check for d2h4_stw
+    cv_f, ss_f, pd_f = cv.clone(), ss.clone(), pd.clone()
+    out_f = run_nki_lnc2(mod.FLOOR_KERNELS["d2h4_stw"], x, wkh["g1_wi"], wkh["g1_wo"],
+                         cv_f, ss_f, pd_f, wkh["g1_conv_cm"], wkh["gdn_aux"], sl, crd, cwr, sel, nprog=2)
+    assert bool(torch.isfinite(out_f.float()).all())
+    assert torch.equal(ss_f.view(torch.int16), ss.view(torch.int16))
+    assert torch.equal(pd_f.view(torch.int32), pd.view(torch.int32))
+
+    # GDN ablation kernels execute cleanly on d2h2 + d2h5_mb8_s1_early / d2h6_mb4 / d2h6_mb4_s1 :no_ssm_dma
+    ab_cases = [("d2h2", a) for a in mod.GDN_ABLATES] + [
+        ("d2h5_mb8_s1_early", "no_ssm_dma"),
+        ("d2h6_mb4", "no_ssm_dma"),
+        ("d2h6_mb4_s1", "no_ssm_dma"),
+    ]
+    for var, ab in ab_cases:
+        cv_a, ss_a, pd_a = cv.clone(), ss.clone(), pd.clone()
+        y_a = run_nki_lnc2(mod.ABLATE_KERNELS[(var, ab)], x, wkh["g1_wi"], wkh["g1_wo"],
+                           cv_a, ss_a, pd_a, wkh["g1_conv_cm"], wkh["gdn_aux"], sl, crd, cwr, sel, nprog=2)
+        assert bool(torch.isfinite(y_a.float()).all()), (var, ab)
