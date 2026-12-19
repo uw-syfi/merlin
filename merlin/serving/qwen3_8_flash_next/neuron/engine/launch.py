@@ -13,6 +13,11 @@ import tempfile
 import time
 
 
+# NEURON_RT_EXEC_TIMEOUT without the execution barrier (see _worker); the P/D router fails a silent pool only past it
+# (service/pd_runtime.silent_kill_s), so a NEFF that hangs times out in its rank, which names it, first
+EXEC_TIMEOUT_DEFAULT_S = 900
+
+
 def barrier():
     """dist.barrier() trips on the PrivateUse1 hooks; a CPU all_reduce over gloo is a barrier."""
     import torch

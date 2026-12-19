@@ -139,13 +139,19 @@ class Seq:
         return self.done_prompt < len(self.prompt)
 
 
+def near_end_of(profile) -> tuple:
+    ne = getattr(profile, "near_end", None)
+    return NEAR_END if ne is None else tuple(ne)
+
+
 class AgentXScheduler:
     def __init__(self, eng, ecfg, *, profile, max_num_seqs: int, max_batch_tokens: int, block: int = BLOCK,
-                 emit=None, trace: bool = False, clock=time.time, near_end=NEAR_END):
+                 emit=None, trace: bool = False, clock=time.time, near_end=None):
         """eng: the rank's Engine (or a stand-in with the same API). ecfg: its EngineConfig. profile: the serving
         AgentXProfile (grid). emit(kind, items, t): leader-only callback to the frontend, called as soon as each
         forward returns; kinds: "admit" [(rid, group, cached_tokens)], "cancelled" [rid], "tokens" [(rid, tokens,
-        finish_reason | None)]. near_end: near-end snapshot offsets below S (() = the main snapshot only)."""
+        finish_reason | None)]. near_end: near-end snapshot offsets below S (() = the main snapshot only; None:
+        near_end_of(profile), i.e. the profile's near_end or NEAR_END)."""
         assert block == BLOCK, block
         assert ecfg.mtp_k == 0, "the AgentX scheduler has no draft bookkeeping (neuron/ops/qsa.md, MTP)"
         self.eng, self.ecfg, self.profile = eng, ecfg, profile
@@ -159,6 +165,8 @@ class AgentXScheduler:
         self.max_chunk = max(self.pre_buckets)
         self.max_context = max(self.ctx_buckets)
         self.cap_at = {C: profile.max_chunk_at(C) for C in self.ctx_buckets}  # largest warmed chunk per C bucket
+        if near_end is None:
+            near_end = near_end_of(profile)
         self.near_end = tuple(sorted(set(int(o) for o in near_end), reverse=True))
         # a main snapshot must add at least one smallest prefill chunk over the depth its request restored
         self.min_snapshot_gain = self.pre_buckets[0]
@@ -186,7 +194,7 @@ class AgentXScheduler:
                              prompt_tokens=0, generation_tokens=0, snapshots=0, snapshots_skipped=0,
                              snapshots_skipped_duplicate=0, snapshots_skipped_no_slot=0, snapshots_skipped_gain=0,
                              snapshots_near=0, snapshots_near_skipped=0, near_planned=0, near_unplanned=0,
-                             near_missed=0, snapshots_bank=0, restores_bank=0, bank_moves=0,
+                             near_missed=0, snapshots_near_off=0, snapshots_bank=0, restores_bank=0, bank_moves=0,
                              evictions_for_admission=0, evictions_for_snapshot=0, host_hits=0, host_hit_tokens=0,
                              host_hit_gain_tokens=0, pinned_evictions=0, steps=0, decode_steps=0,
                              prefill_steps=0, decode_only_steps=0, prefill_carrying_steps=0, prefill_tokens=0)

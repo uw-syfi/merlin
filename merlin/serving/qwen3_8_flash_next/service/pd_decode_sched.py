@@ -55,6 +55,14 @@ is a deterministic function of the records and the replicated state (no clock en
   recently used first in each class. A hint never pins: hinted blocks stay reclaimable, so admission is never held by
   it. Cleared at the request's import or cancel (the router sends a cancel for a hinted request that ends before its
   announce; it gets no ack: the pool holds no request for it).
+- **Step trace** (plan 57 Job G'; stats `step_trace`: the last DTRACE_STATS of a DTRACE_KEEP ring, one dict per decode
+  step, keys in DTRACE_FIELDS): the bucket the engine ran (B, C: one per step, SPMD over every group), per group
+  [requests, live rows (requests x L), deepest seq_len before the step], the step's admitted / joined / finished
+  requests, the host time before the step (records, admission, imports: sched_ms) and decode_step's wall (step_ms)
+  split into the verify and MTP forwards' launch and readback wait (Engine.forwards), the region launches, the last
+  region launched and the last wait (the rank's flight record, Engine.flight: None without one), the async import
+  round's issue and barrier. The rank's flight record (service/flight.py) is updated at every stage of the step
+  (apply, admit, decode with the per-group requests, retire / barrier), so a step that never returns is still named.
 """
 
 from __future__ import annotations
@@ -72,6 +80,11 @@ from .protocol import announce_mode
 from .scheduler import StepInfo, clip
 
 MATCH_MIN = 2048  # tokens: a shallower retention match does not pull a request to a busier chip
+DTRACE_KEEP = 512  # decode steps kept (step trace)
+DTRACE_STATS = 128  # the last of them in each stats() (pushed every 0.5 s: ~5 steps; /state is read every 10 s)
+DTRACE_FIELDS = ("step", "t", "B", "C", "groups", "admitted", "joined", "finished", "sched_ms", "step_ms",
+                 "dec_launch_ms", "dec_wait_ms", "mtp_launch_ms", "mtp_wait_ms", "mtp_passes", "launches",
+                 "last_region", "last_wait", "issue_ms", "barrier_ms")
 # the AgentX contract's frozen acceptance lengths per draft length (the evaluator passes FLASHNEXT_MTP_AL_TABLE)
 AL_TABLE_DEFAULT = {1: 1.65, 2: 2.06, 3: 2.32, 4: 2.47, 5: 2.59, 6: 2.66}
 Prefix = namedtuple("Prefix", "depth blocks ngram_ctx")  # state.Alloc.new_request's prefix (KV only, no slot)
@@ -371,6 +384,7 @@ class PDDecodeScheduler:
             self.samples.update({k: collections.deque(maxlen=4096) for k in (
                 "join_steps", "decode_step_ms_staged", "decode_step_ms_unstaged", "issue_ms", "barrier_ms")})
             self.async_trace = collections.deque(maxlen=512)
+        self.step_trace = collections.deque(maxlen=DTRACE_KEEP)
 
     # ------------------------------------------------------------------------------------------ records
     def idle(self) -> bool:
@@ -669,12 +683,19 @@ class PDDecodeScheduler:
         eng, emit = self.eng, self.emit
         t_start = time.perf_counter()
         self.step_no += 1
+        fl = getattr(eng, "flight", None)
+        if fl is not None:
+            fl.step(self.step_no, "apply")
         announced, cancelled = self.apply(records)
         t_i = time.perf_counter()
         asy = self.stager is not None
         joined = self._join() if asy else []
+        if fl is not None:
+            fl.stage("admit")
         imported = self.admit()  # async: admitted (bookkeeping only), joining after their rounds
         if imported and self.sync is not None and not asy:
+            if fl is not None:
+                fl.stage("barrier")
             self.sync()  # every core of the pool has read its record out of the arena
         self.wall["imports"] += time.perf_counter() - t_i
         if imported and not asy:
@@ -709,11 +730,17 @@ class PDDecodeScheduler:
         rnd = self._plan_round() if asy else None
         if not any(dec):
             if asy:
+                if fl is not None:
+                    fl.stage("import")
                 self._issue(rnd)
                 self._retire(joined, first, decoded=False)
             if imported or joined:
                 self.counters["import_steps"] += 1
             return None
+        groups = [[len(d), len(d) * self.L, max((s.req.seq_len for s in d), default=0)] for d in dec]
+        if fl is not None:
+            fl.stage("decode", "reqs " + ",".join(str(x[0]) for x in groups) + " ctx " +
+                     ",".join(str(x[2]) for x in groups))
         self.counters["steps"] += 1
         info = StepInfo()
         info.t_exec = time.perf_counter()
@@ -728,10 +755,13 @@ class PDDecodeScheduler:
             kw["accept"] = [[None if s.real else self.syn.plan() for s in d] for d in dec]
         if asy:  # this step's round launches behind the decode step's regions, while it runs
             kw["between"] = lambda: self._issue(rnd)
+        launches_s = eng.launches
         res = eng.decode_step([[s.req for s in d] for d in dec], **kw)
         self.counters["decode_steps"] += 1
         t_dec = time.perf_counter()
         if asy:  # before this step's tokens: the joined requests' imported acks and first tokens come first
+            if fl is not None:
+                fl.stage("retire")
             self._retire(joined, first, decoded=True)
         t = self.clock()
         out, committed, committed_syn, emitted = [], [], [], 0
@@ -769,6 +799,8 @@ class PDDecodeScheduler:
             rd["decode_ms"] = round(1e3 * (t_dec - info.t_exec), 3)  # launches + this rank's issue + readback
             self.samples["decode_step_ms_staged" if rd["own_bytes"] else "decode_step_ms_unstaged"].append(
                 rd["decode_ms"])
+        self._trace_step(groups, eng.forwards, eng.launches - launches_s, len(imported), len(joined), len(finished),
+                         t_start, info.t_exec, t_dec, fl)
         self.counters["generation_tokens"] += emitted
         self.wall["decode"] += info.t_end - info.t_exec
         self.wall["sched"] += info.t_exec - t_start
@@ -784,6 +816,27 @@ class PDDecodeScheduler:
         else:
             info.launches, info.forwards = 0, None
         return info
+
+    def _trace_step(self, groups, fwd, launches, admitted, joined, finished, t_start, t_exec, t_dec, fl) -> None:
+        """One step trace row (diagnostics only: no decision reads it)."""
+        fwd = fwd or []
+        dec = [f for f in fwd if f.get("phase") == "decode"]
+        mtp = [f for f in fwd if f.get("phase") == "mtp_decode"]
+
+        def ms(fs, k):
+            return round(sum(f.get(k) or 0.0 for f in fs), 3) if fs else None
+
+        B = dec[0].get("B") if dec else (fl.s.B if fl is not None else None)
+        C = dec[0].get("C") if dec else (fl.s.C if fl is not None else None)
+        rd = self._round if self.stager is not None else None
+        self.step_trace.append(dict(
+            step=self.step_no, t=round(self.clock(), 3), B=B, C=C, groups=groups, admitted=admitted, joined=joined,
+            finished=finished, sched_ms=round(1e3 * (t_exec - t_start), 3), step_ms=round(1e3 * (t_dec - t_exec), 3),
+            dec_launch_ms=ms(dec, "launch_ms"), dec_wait_ms=ms(dec, "wait_ms"), mtp_launch_ms=ms(mtp, "launch_ms"),
+            mtp_wait_ms=ms(mtp, "wait_ms"), mtp_passes=len(mtp), launches=launches,
+            last_region=fl.s.region.decode("ascii", "replace") if fl is not None else None,
+            last_wait=fl.s.wait.decode("ascii", "replace") if fl is not None else None,
+            issue_ms=rd.get("issue_ms") if rd else None, barrier_ms=rd.get("barrier_ms") if rd else None))
 
     def _finish(self, s: DSeq) -> None:
         self.running[s.chip].remove(s)
@@ -821,4 +874,5 @@ class PDDecodeScheduler:
                                   cancelled=c["cancelled"]),
                     pd=dict(role="decode", **c), tokens=dict(generation=c["generation_tokens"]),
                     steps=dict(total=c["steps"], decode=c["decode_steps"]), step_wall_s=dict(self.wall),
-                    latency_ms={k: _pcts(list(v)) for k, v in self.samples.items()})
+                    latency_ms={k: _pcts(list(v)) for k, v in self.samples.items()},
+                    step_trace=list(self.step_trace)[-DTRACE_STATS:])

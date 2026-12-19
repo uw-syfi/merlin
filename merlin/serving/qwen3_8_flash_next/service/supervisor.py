@@ -234,7 +234,7 @@ class Supervisor:
         if len(tps) != 1:
             raise ValueError(f"P/D pools must share one attention TP (the arena of TP rank t), got {sorted(tps)}")
         tp = tps.pop()
-        nbytes = self.profile.arena_bytes // pd_arena.UNIT * pd_arena.UNIT
+        nbytes = pd_arena.arena_bytes(self.profile)
         self.arenas = pd_arena.create(tp, nbytes)
         # the prefill pools' PLE step-row rings (ple_host.SharedEmbed): one empty memfd per DP group of tp ranks
         self.ple_rings = {g.index: pd_arena.create_rings(g.world // tp, f"flashnext-ple-{g.name}-g")
@@ -393,18 +393,46 @@ class Supervisor:
         return self.exit_code if self.exit_code is not None else lifecycle.EXIT_OK
 
     def _read_outbox(self, k: int) -> None:
+        """Reader thread of group k's leader outbox. Every exception is logged: a reader that ended silently would
+        look like a silent leader to the router. A message that fails to unpickle is skipped (the reader goes on);
+        a closed queue or loop ends the thread, logged unless the service is stopping."""
         q = self.outboxes[k]
+        name = self.groups[k].name if k < len(self.groups) else f"replica{k}"
+        bad = 0
         while True:
             try:
                 msg = q.get()
-            except Exception:  # noqa: BLE001 - queue torn down
+            except (EOFError, OSError) as e:  # queue torn down (its pipe closed)
+                if not self._stopping():
+                    self.log(f"outbox reader of {name} ended: {type(e).__name__}: {e}\n{traceback.format_exc()}")
                 return
+            except Exception as e:  # noqa: BLE001 - e.g. an event that does not unpickle: skip it, keep reading
+                if isinstance(e, ValueError) and "is closed" in str(e):  # Queue.get on a closed queue
+                    if not self._stopping():
+                        self.log(f"outbox reader of {name} ended: {type(e).__name__}: {e}")
+                    return
+                bad += 1
+                self.log(f"outbox reader of {name}: message {bad} dropped: {type(e).__name__}: {e}\n"
+                         f"{traceback.format_exc()}")
+                continue
             try:
                 self.loop.call_soon_threadsafe(self._on_leader_message, k, msg)
-            except RuntimeError:
+            except RuntimeError as e:  # the event loop is closed
+                if not self._stopping():
+                    self.log(f"outbox reader of {name} ended: {type(e).__name__}: {e}")
                 return
 
+    def _stopping(self) -> bool:
+        return self.exit_code is not None or self.stop_signal is not None or (
+            self.stop_event is not None and self.stop_event.is_set())
+
     def _on_leader_message(self, k: int, msg) -> None:
+        try:
+            self._dispatch_leader_message(k, msg)
+        except Exception as e:  # noqa: BLE001 - logged here: asyncio's callback handler would hide it from the log
+            self.log(f"leader message of group {k} failed: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+
+    def _dispatch_leader_message(self, k: int, msg) -> None:
         kind, items, t = msg
         if kind == "ready":
             self._on_ready(k, items)

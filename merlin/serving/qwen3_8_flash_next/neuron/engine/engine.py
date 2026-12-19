@@ -324,6 +324,9 @@ class Engine:
         # and its wait) per region and ("W", phase, t start, t end) per wait inside run_region_list (perf_counter s):
         # the P/D prefill pool's sampled region timeline
         self.region_trace = None
+        # service/flight.FlightRecorder (the P/D ranks' shared flight record, plan 57 Job G'): every region launch,
+        # every wait (run_region_list's and the readback) and the decode / window step's bucket; None: nothing
+        self.flight = None
         self._hold: list = []  # CPU sources of in-flight host->device copies
         self._dump: list = []
         self.weight_bytes = _weight_bytes(W)
@@ -452,15 +455,20 @@ class Engine:
         lag = self.prefill_wait_lag if prefill else 0
 
         rtr = getattr(self, "region_trace", None)  # engines built by __new__ (test stubs, probes) have none
+        fl = getattr(self, "flight", None)
         wait = rt.wait
         if rtr is not None:
             def wait(x, _wait=rt.wait, _ph=key[0]):
                 t = time.perf_counter()
                 _wait(x)
                 rtr.append(("W", _ph, t, time.perf_counter()))
+        if fl is not None:
+            wait = fl.wrap_wait(wait, key[0])
 
         def hook(k, r, ms):
             self.launches += 1
+            if fl is not None:
+                fl.launch(key[0], k, r.name)
             if self.progress is not None:
                 self.progress(r.name)
             if tl is not None:
@@ -490,7 +498,12 @@ class Engine:
     def _finish(self, env, out_name, **shape):
         """Read the step's ids (completes the forward) and record it."""
         t = time.perf_counter()
+        fl = getattr(self, "flight", None)
+        if fl is not None:
+            fl.wait_begin(self._fwd["phase"], "readback")
         ids = env[out_name].cpu()
+        if fl is not None:
+            fl.wait_end()
         if _DEBUG_DUMP and len(self.forwards) < 400:
             # per-rank dump for cross-rank consistency checks: every TP rank of a group must hold identical streams
             d = {"phase": self._fwd["phase"], "ids": ids}

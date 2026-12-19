@@ -34,6 +34,7 @@ directions at the regions' only shapes and raises on any mismatch (startup safeg
 from __future__ import annotations
 
 import collections
+import ctypes
 import os
 import time
 
@@ -48,6 +49,35 @@ RESTORE_BUFS = 3  # RestoreStager staging buffers (CHUNK x unit_bytes each, ~30 
 
 def async_restore_enabled(env=None) -> bool:
     return (os.environ if env is None else env).get(ASYNC_RESTORE_ENV, "0") == "1"
+
+
+# Plan 57 Job F (j288's minor faults). The spill's device -> host read lands in one reused buffer per tier: `.cpu()`
+# made a fresh [CHUNK, unit_bytes] tensor (~27.6 MiB) per chunk, which under AGENTX_PD16's fixed 4 MiB mmap threshold
+# (host_budget, plan 67) is a fresh mmap: ~7,070 first-touch faults and ~6 ms of a host core per chunk, then an
+# munmap. The state rows go the same way: a spilled state's D2H lands in one reused buffer (was .cpu() per dtype
+# group, then a cat: two fresh 29.6 MB buffers), and the synchronous fill reads a host state into one reused buffer
+# (was a fresh read, then a clone per group).
+# EngineConfig.host_kv_thp: MADV_HUGEPAGE on the tier's reservation before its first write. With NUMA balancing on,
+# the scanner keeps marking the large, rarely touched tier, and every restore read / spill write of a marked 4 KiB
+# page takes a hint fault (j288: about 2/3 of the prefill ranks' minor faults, 98% on pages already local); a 2 MiB
+# page takes one per 512. THP "madvise" on the host lets the advice through; madvise is allowed under the container's
+# seccomp. For use only when the host's kernel.numa_balancing stays 1.
+MADV_HUGEPAGE = 14
+HUGE_PAGE = 2 << 20
+
+
+def advise_hugepages(t: torch.Tensor) -> str:
+    """MADV_HUGEPAGE over the 2 MiB-aligned span of t's bytes (call before they are first written). Returns "on",
+    or why not (the reservation stays on 4 KiB pages: a refusal is reported, never raised)."""
+    addr, n = t.data_ptr(), t.numel() * t.element_size()
+    lo, hi = -(-addr // HUGE_PAGE) * HUGE_PAGE, (addr + n) // HUGE_PAGE * HUGE_PAGE
+    if hi <= lo:
+        return "off (under one 2 MiB page)"
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    if libc.madvise(lo, hi - lo, MADV_HUGEPAGE) != 0:
+        return f"refused: madvise(MADV_HUGEPAGE): {os.strerror(ctypes.get_errno())}"
+    return "on"
 
 
 # ---- regions (each compiled once by the engine; pure index copies)
@@ -117,6 +147,7 @@ class HostKV:
         # chunk's arena gather 35 -> 3 ms, its scatter 15 -> 4 ms on CPU); bf16 pools make unit_bytes even, the
         # 8-byte view needs unit_bytes % 8 == 0 (else the byte path)
         self._a64 = self.arena.view(torch.int64) if self.unit_bytes % 8 == 0 else None
+        self._state_buf = None  # a spilled state's bytes
         # two reused fill staging buffers [chunk, unit_bytes] (allocated zeroed on first use): chunk i + 1 is gathered
         # into one while chunk i's h2d and scatter read the other; _stage_hi[j]: rows of buffer j that may be nonzero
         self._stage: list = [None, None]
@@ -204,7 +235,7 @@ class HostKV:
             row, hs = state
             groups = self.bank_groups if bank else self.slot_groups
             flats = self._sgather(groups, self._i64([row]))
-            raw = torch.cat([f.cpu().view(torch.uint8) for f in flats])
+            raw = self._d2h_state(flats)
             self._hold.clear()
             units = self._take(self.state_units)
             self._put_bytes(units, raw)
@@ -213,6 +244,26 @@ class HostKV:
             self.stats["spill_states"] += 1
             self.stats["spill_bytes"] += self.state_bytes
         self.stats["spill_s"] += time.perf_counter() - t0
+
+
+    def _d2h_state(self, flats) -> torch.Tensor:
+        """A spilled state's gathered flats (one device tensor per dtype group) on the host as uint8 [state bytes]:
+        each copied into its slice of the reused state buffer (`.cpu()` and a cat were two fresh 29.6 MB buffers per
+        spill: ~14k first-touch faults under the AGENTX_PD16 malloc policy). The buffer is the caller's until the next
+        state spill (_put_state copies out of it)."""
+        sizes = [f.numel() * f.element_size() for f in flats]
+        buf = self._state_buf
+        if buf is None or buf.numel() != sum(sizes):
+            buf = self._state_buf = torch.empty(sum(sizes), dtype=torch.uint8)
+        off = 0
+        for f, nb in zip(flats, sizes):
+            dst = buf[off:off + nb]
+            if off % f.element_size() == 0:
+                dst.view(f.dtype).copy_(f.reshape(-1))
+            else:  # a slice the dtype cannot view: through a host copy
+                dst.copy_(f.cpu().reshape(-1).view(torch.uint8))
+            off += nb
+        return buf
 
     def _put_bytes(self, units, raw: torch.Tensor) -> None:
         U = self.unit_bytes

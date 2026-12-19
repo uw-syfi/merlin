@@ -189,6 +189,8 @@ class AgentXProfile(Profile):
     agentx: ClassVar[bool] = True
 
     big_prefill: dict = field(default_factory=dict)  # prefill bucket T -> the context buckets T is warmed at
+    # near-end snapshot offsets below S (agentx_scheduler.near_end_of; None: NEAR_END, () the main snapshot only)
+    near_end: tuple | None = None
 
     def config_json(self) -> dict:
         return dict(
@@ -653,6 +655,23 @@ PROFILES["AGENTX_PD16"] = AgentXPD16Profile(
                 PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER),
                 PoolSpec("decode", "decode", "PD_DECODE_8C", 8)),
     bench_concurrency=144, host_reserve_gb=95.0, malloc_arena_max=4, malloc_mmap_threshold=4 << 20)
+# plan 76: the prefill pools take main snapshots only. j258: 3,885 of 7,318 snapshots were near-end (6 device
+# restores), holding state slots while 449 snapshots were skipped for want of one; ~3,500 of them spilled a 29.6 MB
+# state per rank to the host (~415 GB of D2H). Its replay (sim_attr replay3) without them: host-tier D2H -18 to -25%
+# (2,189 -> 1,788 GB per hour at j258's tier); cache read +0.5 pt at j258's tier, +0.2 / -0.5 pt (seeds 42 / 43) at
+# plan 71's x1.34 tier, where tok/s/chip is +0.7 / +0.6%
+PD_PREFILL_SNAPSHOTS = (("near_end", ()),)
+# The ancestor-state prune (host_prune) stays off here: on top of near_end=() it added +0.7 pt of cache read at j258's
+# tier (seed 42) but +0.1 / -0.25 pt at plan 71's x1.34 tier (seeds 42 / 43); the field host_prune turns it on
+# snapshots, hand-off arenas 4 x 28 GB (Job E: 20; FLASHNEXT_PD_ARENA_GB overrides) and the RAM guard's reserve
+# 95 -> 63 GB, so the tier per rank is unchanged (the guard subtracts the arenas at full size: +32 GB of arenas,
+# -32 GB of reserve). j288 (arenas 4 x 20 GB) peaked at 97.7% of an arena (19.53 GB) with 372 refusals and 386
+# requests backlogged (p90 23.5 s), while the decode pool was slot-bound (B8 full on 7-8 of 8 chips). Its private
+# peak, 1,330.9 GB at the run's end, was 247.4 at ready + 80.0 arenas + 917.5 tier + 86.0 of growth against the
+# 95 GB reserve. Plan 78 (HostTier._log, d73b398) frees ~1.7 GiB per prefill rank by the end (~58 GB), which leaves
+# ~28 GB of growth; at Job F's ~1.25x request rate ~35 GB. Peak = 1,340 - 63 + 35 = ~1,312 GB, below the guard's
+# 1,340 bound and the 1,360 kill line. If plan 78 did not hold on device, the peak would be ~1,383 GB: the job's
+# memory samples (private bytes per interval) show that climb long before the end.
 
 
 def parse_cores(value: str) -> list[int]:

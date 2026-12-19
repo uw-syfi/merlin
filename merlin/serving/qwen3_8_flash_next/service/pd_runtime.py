@@ -73,6 +73,7 @@ EARLY_FINISH_ENV = "FLASHNEXT_PD_EARLY_FINISH"
 def early_finish_enabled(env=None) -> bool:
     return (os.environ if env is None else env).get(EARLY_FINISH_ENV, "1") != "0"
 WATCH_PERIOD_S = 5.0
+STALL_TRACE = 16  # the decode pool's last step-trace rows in a stall dump
 # pool events that mean a request moved (`announced` does not: it comes on arrival, whatever the pools' state)
 PROGRESS_EVENTS = frozenset(("admit", "prefilled", "exported", "imported", "tokens", "cancelled"))
 STATS_PUSH_S = 0.5
@@ -120,7 +121,7 @@ def _pcts(xs) -> dict:
 
 class PDRouter:
     def __init__(self, profile, groups, arenas, inboxes, *, log=print, fail=None, options=None, stall_s=None,
-                 progress_s=None):
+                 progress_s=None, kill_s=None, idle_pool_s=None, min_hint_tokens=None, on_stall=None):
         self.profile, self.groups, self.arenas, self.inboxes = profile, groups, arenas, inboxes
         self.log, self.fail_cb = log, fail
         self.prefill = [g.index for g in groups if g.role == "prefill"]
@@ -136,6 +137,9 @@ class PDRouter:
         self.announce = announce_mode()
         self.stall_s = STALL_S if stall_s is None else stall_s
         self.progress_s = PROGRESS_STALL_S if progress_s is None else progress_s
+        # the supervisor's rank dump (reason, router dump) -> summary: flight records and stacks (flight.py)
+        self.on_stall = on_stall
+        self.dumps = 0
         self.last_progress = time.monotonic()
         self.profile_trigger = os.environ.get(PROFILE_TRIGGER_ENV) or None
         self.profile_sent = None
@@ -598,12 +602,26 @@ class PDRouter:
                           f"{self.stall_s:.0f}s; {len(self.reqs)} requests in flight)", pool=g.name)
                 return True
         if self.progress_s > 0 and self.reqs and now - self.last_progress > self.progress_s:
-            dump = self.stall_dump()
-            self.log(f"router: stall dump {json.dumps(dump, default=str, separators=(',', ':'))}")
-            self.fail(f"no progress for {now - self.last_progress:.0f}s with {len(self.reqs)} requests in flight "
-                      f"(limit {self.progress_s:.0f}s; states {dump['router']['states']})", pool=None, dump=dump)
+            msg = f"no progress for {now - self.last_progress:.0f}s with {len(self.reqs)} requests in flight"
+            dump = self.take_dump(msg, now)
+            self.fail(f"{msg} (limit {self.progress_s:.0f}s; states {dump['router']['states']})", pool=None,
+                      dump=dump)
             return True
         return False
+
+    def take_dump(self, reason: str, now: float | None = None) -> dict:
+        """The stall dump: the router's and pools' state, then the supervisor's rank dump (flight records, stacks);
+        logged. Never raises."""
+        self.dumps += 1
+        dump = self.stall_dump(now)
+        dump["reason"] = reason
+        if self.on_stall is not None:
+            try:
+                dump["ranks"] = self.on_stall(reason, dump)
+            except Exception as e:  # noqa: BLE001 - a failed rank dump must not hide the stall itself
+                dump["ranks"] = dict(error=f"{type(e).__name__}: {e}")
+        self.log(f"router: stall dump {self.dumps} ({reason}) {json.dumps(dump, default=str, separators=(',', ':'))}")
+        return dump
 
     def _profile_poll(self) -> None:
         """PROFILE_TRIGGER_ENV: once the file exists, one record op "profile" to its prefill pool (never fatal)."""
@@ -623,12 +641,16 @@ class PDRouter:
         self.profile_sent = dict(rec, pool=name, t=time.time())
         self.log(f"router: profile request to {name}: {json.dumps(rec)}")
 
-    def stall_dump(self) -> dict:
+    def stall_dump(self, now: float | None = None) -> dict:
         """The router's state and each pool's last statistics, compacted to what explains a hang."""
         pools = {}
+        now = time.monotonic() if now is None else now
         for k, st in self.pool_stats.items():
             st = st or {}
             keep = ("step", "running", "waiting", "waiting_free", "groups", "pd", "steps", "retention")
             pools[self.groups[k].name] = {kk: st.get(kk) for kk in keep if kk in st}
+            pools[self.groups[k].name]["heartbeat_age_s"] = round(now - self.heartbeat[k], 1)
+            if st.get("step_trace") and self.groups[k].role == "decode":  # the last decode steps before the stall
+                pools[self.groups[k].name]["step_trace"] = st["step_trace"][-STALL_TRACE:]
         r = self.stats()
         return dict(router={k: r[k] for k in ("inflight", "backlog", "states", "arena", "counters")}, pools=pools)
