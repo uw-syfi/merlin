@@ -208,13 +208,17 @@ def test_device_mem_reads_the_neuron_sysfs_counters(tmp_path):
 def test_kill_client_tree_spares_the_service_session():
     """The memory guard's stop: every descendant of the root dies except the service's own session."""
     root = subprocess.Popen(["bash", "-c", "setsid sleep 300 & sleep 300 & sleep 300 & wait"])
+    kids, own = [], []
     try:
-        for _ in range(100):
+        # all three children can exist before the first one has called setsid(): wait (every 10 ms, at most 5 s)
+        # until it leads its own session, as the service (started in a new session) does long before the guard fires
+        deadline = time.monotonic() + 5.0
+        while True:
             kids = J._descendants(root.pid)
-            if len(kids) == 3:
+            own = [q for q in kids if int(Path(f"/proc/{q}/stat").read_text().rsplit(")", 1)[1].split()[3]) == q]
+            if (len(kids) == 3 and len(own) == 1) or time.monotonic() > deadline:
                 break
-            time.sleep(0.05)
-        own = [q for q in kids if int(Path(f"/proc/{q}/stat").read_text().rsplit(")", 1)[1].split()[3]) == q]
+            time.sleep(0.01)
         assert len(kids) == 3 and len(own) == 1, kids  # setsid: its own session (the service's stand-in)
         killed = J.kill_client_tree(own[0], root=root.pid)
         assert sorted(killed) == sorted(set(kids) - set(own))
