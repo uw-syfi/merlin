@@ -16,7 +16,9 @@ pool's own gloo world and NRT collective world (the supervisor's group placement
   plan 56's `decode_pd.mtp_self_test`: forced acceptance (`decode_step(accept=)`) and the short [y1, d1] first verify
   against exact acceptance on every DP group (its prefill chunk at the smallest context bucket is warmed for it).
   A mismatch raises (the rank exits non-zero; the supervisor fails the service with the phase).
-- **Serving**: the leader broadcasts the router's records (`PDRecordExchange`: ops new / cancel / export / import);
+- **Serving**: the leader broadcasts the router's records (`PDRecordExchange`: ops new / cancel / export / import;
+  its inbox drain is inbox.LeaderInbox, with FLASHNEXT_INBOX_READER=1 a reader thread (plan 97), counted in stats
+  `arena_io.inbox` and in every step-trace row's `inbox_*` fields);
   every rank runs its pool's scheduler (pd_prefill_sched / pd_decode_sched) with the arena adapters below, the
   leader emits the scheduler's events and its statistics every 0.5 s (the router's pool heartbeat). Every rank keeps
   its flight record (flight.py, RankSpec.flight: the engine's region launches and waits, the scheduler's step and
@@ -36,10 +38,13 @@ import json
 import os
 import time
 
-from . import lifecycle, numa_place
+from . import cpu_diag, flight, lifecycle, native_trie, numa_place, prompt_slab, shm_ring
+from . import pd_decode_lookahead as PDLA
 from .decode_rungs import RUNG_HOLD
+from .inbox import TraceTap
 from .pd_decode_sched import PDDecodeScheduler, check_accept_hook, mtp_accept_mode, mtp_al
 from .pd_prefill_sched import GcMeter, PDPrefillScheduler
+from .protocol import stats_period_s
 from .rank import prepare_rank_process
 from .replica import (STATS_PERIOD_S, RankSpec, RecordExchange, rank_logger, set_phase, spec_profile, warm_rank)
 
@@ -135,13 +140,49 @@ def gather_rows(rows: list) -> list:
 
 def agree_flags(flags: list) -> list:
     """Every rank's 0/1 flags AND-ed over the pool's gloo world (one all_reduce MIN; also the barrier the export
-    release needs): the prefill scheduler's `agree` (export2's final form)."""
+    release needs): the prefill scheduler's `agree` (export2's final form). FLASHNEXT_CPU_DIAG (plan 121 step 0b):
+    the call's time.monotonic() stamps (cpu_diag.Diag.sync "a": entry, the all_reduce's start and end, exit; the
+    flag count) for cpu_diag.sync_summary's split of its wait into arrival skew and the rest."""
     import torch
     import torch.distributed as dist
 
+    D = cpu_diag.get()
+    if D is None:
+        t = torch.tensor([int(f) for f in flags], dtype=torch.int64)
+        dist.all_reduce(t, op=dist.ReduceOp.MIN)
+        return [int(x) for x in t.tolist()]
+    mono = time.monotonic
+    m_in = mono()
     t = torch.tensor([int(f) for f in flags], dtype=torch.int64)
+    m_c0 = mono()
     dist.all_reduce(t, op=dist.ReduceOp.MIN)
-    return [int(x) for x in t.tolist()]
+    m_c1 = mono()
+    out = [int(x) for x in t.tolist()]
+    D.sync("a", m_in, m_c0, m_c1, mono(), len(flags))
+    return out
+
+
+def ring_agree(ring):
+    """agree_flags through the pool's shared-memory ring (plan 121 step 1, FLASHNEXT_SHM_RING=agree; shm_ring.py):
+    the same MIN, the same barrier. A call with more than ring.kmax flags goes through Gloo (agree_flags): every rank
+    has the same count. FLASHNEXT_CPU_DIAG: agree_flags' sync stamps (c0 / c1: the ring's arrival and result)."""
+
+    def agree(flags: list) -> list:
+        if len(flags) > ring.kmax:
+            return agree_flags(flags)
+        D = cpu_diag.get()
+        if D is None:
+            return ring.agree([int(f) for f in flags])
+        mono = time.monotonic
+        m_in = mono()
+        vals = [int(f) for f in flags]
+        m_c0 = mono()
+        out = ring.agree(vals)
+        m_c1 = mono()
+        D.sync("a", m_in, m_c0, m_c1, mono(), len(flags))
+        return out
+
+    return agree
 
 
 def async_handoff(env=None) -> bool:
@@ -167,14 +208,62 @@ def mtp_selftest_mode(env=None) -> str:
     return v
 
 
-def parse_pd_records(payload: bytes) -> list:
-    records = json.loads(payload.decode("utf-8"))
+def check_pd_records(records) -> list:
     if type(records) is not list:
         raise ValueError("record payload must be a JSON list")
     for r in records:
         if type(r) is not dict or r.get("op") not in PD_OPS or type(r.get("rid")) is not int:
             raise ValueError(f"malformed P/D record {r!r}")
     return records
+
+
+def parse_pd_records(payload: bytes) -> list:
+    return check_pd_records(json.loads(payload.decode("utf-8")))
+
+
+def msgspec_pd_parser():
+    """parse_pd_records over msgspec.json (no UTF-8 decode copy), then the same checks. msgspec builds the same
+    values and types as json.loads (dicts in key order, ints of any size, the same floats); a payload it refuses
+    goes to parse_pd_records, so what json accepts (a lone surrogate escape, NaN) parses exactly as before, and what
+    neither accepts raises parse_pd_records' ValueError. ImportError when msgspec is missing."""
+    import msgspec
+
+    decode, refused = msgspec.json.Decoder().decode, msgspec.DecodeError
+
+    def parse(payload: bytes) -> list:
+        try:
+            records = decode(payload)
+        except refused:
+            return parse_pd_records(payload)
+        return check_pd_records(records)
+
+    return parse
+
+
+def pd_record_parser(role: str, msgspec: bool = False):
+    """The record parse of a P/D rank: msgspec_pd_parser() (msgspec's JSON decoder: the same objects, about twice as
+    fast on long prompts) when its pool's profile sets record_msgspec (the 200M pools': plan 105 on the prefill ranks,
+    plan 118 on the decode ranks; built at start-up, so a missing msgspec stops the rank there), else
+    parse_pd_records."""
+    assert role in ("prefill", "decode"), role
+    return msgspec_pd_parser() if msgspec else parse_pd_records
+
+
+def timed_parse(parse, sched):
+    """`parse`, adding its host seconds to sched.boundary["parse_s"] (the prefill step trace's parse_ms, plan 105)
+    when the scheduler keeps them; `parse` itself otherwise."""
+    b = getattr(sched, "boundary", None)
+    if b is None:
+        return parse
+
+    def run(payload: bytes) -> list:
+        t0 = time.perf_counter()
+        try:
+            return parse(payload)
+        finally:
+            b["parse_s"] += time.perf_counter() - t0
+
+    return run
 
 
 # ---------------------------------------------------------------------------------------------- engine adapters
@@ -292,6 +381,14 @@ class AsyncExport:
         self.copy_into = os.environ.get(EXPORT_COPY_INTO_ENV, "1") != "0"
         io.counters.update(export_launch_s=0.0, export_read_s=0.0, export_pieces=0, export_max_piece_s=0.0,
                            export_launches=0, export_max_launch_s=0.0)
+        # plan 96 (the pool profile's host_export): host-sourced exports' host rows run on a HostPlane of their own
+        # (created at the first one; never the restore stager's worker) through one reused staging buffer
+        self.hplane = None
+        self.hstage: list = [None]
+        self.last = None  # the last finished export's packer stats (dev_bytes, host_bytes, host_rows, host_wait_s)
+        io.counters.update(export_host=0, export_host_rows=0, export_host_bytes=0, export_dev_bytes=0,
+                           export_host_busy_s=0.0, export_host_wait_s=0.0, export_host_waits=0,
+                           export_host_cancels=0)
 
     def _launched(self, t0: float, n: int) -> None:
         d = time.perf_counter() - t0
@@ -300,18 +397,57 @@ class AsyncExport:
         c["export_launches"] += n
         c["export_max_launch_s"] = max(c["export_max_launch_s"], d)
 
-    def begin(self, s, rec, chunks: int | None = None, tick: int = 0):
+    def host_plane(self):
+        """Plan 96: the host-sourced exports' worker (created on first use)."""
+        if self.hplane is None:
+            from merlin.serving.qwen3_8_flash_next.neuron.engine.host_plane import HostPlane
+
+            self.hplane = HostPlane(f"export-host-r{self.eng.rank}")
+        return self.hplane
+
+    def begin(self, s, rec, chunks: int | None = None, tick: int = 0, host: dict | None = None):
+        """host: plan 96's host-sourced span {"c_h", "hbs"} (export2 only): the own blocks below c_h are copied from
+        this rank's host tier on the export host plane; the gathers cover the rest."""
         if s.req.group != self.eng.own:
             return None
         t0 = time.perf_counter()
         io = self.io
-        b = self.eng.export_request_begin(s.req, rec["c0"], io.export_meta(s), chunks=chunks)
+        if host is not None and not self.piece_s:
+            raise ValueError("a host-sourced export (plan 96) needs export2's packer (FLASHNEXT_PD_EXPORT_PIECE_MS > 0)")
+        if host is None:  # the same call as before plan 96
+            b = self.eng.export_request_begin(s.req, rec["c0"], io.export_meta(s), chunks=chunks)
+        else:
+            b = self.eng.export_request_begin(s.req, rec["c0"], io.export_meta(s), chunks=chunks, host=host)
         if self.piece_s:  # export2: read back in pieces straight into the record's extent
             kw = dict(tick=tick, copy_into=True) if self.copy_into else dict(tick=tick)
+            if host is not None:
+                kw.update(host_plane=self.host_plane(), host_stage=self.hstage)
             b["packer"] = self.eng.export_request_packer(b, io.arena.view, rec["offset"], rec["nbytes"], io.geom,
                                                          **kw)
         self._launched(t0, 1 + (chunks or 0))
         return b
+
+    def host_busy(self, b) -> bool:
+        """Plan 96: b's host rows are still being copied (on the export host plane)."""
+        p = None if b is None else b.get("packer")
+        return p is not None and p.host_busy()
+
+    def host_join(self, b) -> float:
+        """Plan 96: wait for b's host rows; the seconds waited (0 when they were done)."""
+        p = None if b is None else b.get("packer")
+        if p is None:
+            return 0.0
+        d = p.host_join()
+        self.io.counters["export_read_s"] += d  # the launch thread's export time (its host-wait share in hstats)
+        return d
+
+    def cancel(self, b) -> None:
+        """An export dropped before its finish (its request cancelled): stop and wait for its host rows (plan 96), so
+        nothing writes its extent or reads its host units afterwards."""
+        p = None if b is None else b.get("packer")
+        if p is not None and getattr(p, "hjob", None) is not None:
+            p.host_cancel()
+            self.io.counters["export_host_cancels"] += 1
 
     def launch(self, b, k: int, tick: int) -> None:
         """export2's final form: launch b's next k KV chunks (one piece) and queue them at `tick`."""
@@ -361,8 +497,22 @@ class AsyncExport:
         io = self.io
         t0 = time.perf_counter()
         if "packer" in b:
-            n = b.pop("packer").finish()
+            p = b.pop("packer")
+            n = p.finish()
             t1 = time.perf_counter()
+            hs, st = getattr(p, "hstats", None), getattr(p, "stats", None)
+            if n is not None and hs is not None and st is not None:  # plan 96's split: device-read bytes vs
+                c = io.counters  # host-sourced bytes, the host job's time
+                c["export_dev_bytes"] += st.get("bytes", 0)
+                if p.n_host:
+                    c["export_host"] += 1
+                    c["export_host_rows"] += hs["rows"]
+                    c["export_host_bytes"] += hs["bytes"]
+                    c["export_host_busy_s"] += hs["busy_s"]
+                    c["export_host_wait_s"] += hs["wait_s"]
+                    c["export_host_waits"] += hs["waits"]
+                self.last = dict(dev_bytes=st.get("bytes", 0), host_bytes=hs["bytes"], host_rows=hs["rows"],
+                                 host_wait_s=hs["wait_s"], host_busy_s=hs["busy_s"])
         else:
             m, arrays = self.eng.export_request_finish(b)
             t1 = time.perf_counter()
@@ -435,10 +585,24 @@ def _bitwise_equal(a, b) -> bool:
                                                                           b.view(torch.uint8) if b.numel() else b))
 
 
-def selftest_export(eng, io: ArenaIO, log, aexp: AsyncExport | None = None) -> dict:
+def _selftest_equal(eng, k: str, a, b) -> bool:
+    """Bitwise equality for selftest_import / selftest_export_rounds round-trip checks; for a TP-stream-sharded PLE
+    conv pool, compares this rank's owned stream slice (the pool stores only this rank's slice of the full wire tensor)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
+
+    f = pd_wire.ple_shard_factor(eng.ecfg, getattr(getattr(eng, "cfg", None), "hc_count", 4))
+    if f > 1 and k.startswith("ple.") and k.endswith(".conv"):
+        c = a.shape[-1] // f
+        s = slice(eng.tp_rank * c, (eng.tp_rank + 1) * c)
+        return a.shape == b.shape and a.dtype == b.dtype and _bitwise_equal(a[..., s], b[..., s])
+    return _bitwise_equal(a, b)
+
+
+def selftest_export(eng, io: ArenaIO, log, aexp: AsyncExport | None = None, host_export: bool = False) -> dict:
     """Prefill: export a 3-block request of every DP group through the compiled regions, wire round trip, schema.
     With the async hand-off (aexp): the export's two halves (gathers launched, then read back) give the same record
-    bit for bit, and `selftest_export_rounds` (an export in rounds at the served cap)."""
+    bit for bit, and `selftest_export_rounds` (an export in rounds at the served cap). host_export: the pool
+    profile's (plan 96), with export2 and a host tier: `selftest_host_export` too."""
     c0, c1 = 32, 98  # a fresh partial-group tail: the open raw keys are exported too
     t0 = time.perf_counter()
     reqs = []
@@ -474,6 +638,9 @@ def selftest_export(eng, io: ArenaIO, log, aexp: AsyncExport | None = None) -> d
     out = dict(selftest="export", ok=True, bytes=n, ms=round(1e3 * (time.perf_counter() - t0), 1))
     if aexp is not None:
         out["async"] = dict(max_chunks=aexp.max_chunks, spill=aexp.spill, **rounds)
+        if host_export and aexp.piece_s and getattr(eng, "host", None) is not None \
+                and hasattr(eng, "import_request"):  # plan 96: wherever the pool's exports read the host tier
+            out["host_export"] = selftest_host_export(eng, io, aexp, log)
     log(f"hand-off self-test passed: {out}")
     return out
 
@@ -517,7 +684,7 @@ def selftest_export_rounds(eng, io: ArenaIO, aexp: AsyncExport) -> dict:
 
         rounds, b, _ = in_rounds()
         m_back, back = eng.export_request_finish(b)
-        bad = [key for key in arrays if not _bitwise_equal(arrays[key], back[key])]
+        bad = [key for key in arrays if not _selftest_equal(eng, key, arrays[key], back[key])]
         if bad:
             raise RuntimeError(f"hand-off self-test: import -> export in rounds {rounds} differs in {bad[:4]}")
         del back
@@ -528,7 +695,7 @@ def selftest_export_rounds(eng, io: ArenaIO, aexp: AsyncExport) -> dict:
             pieces, b, pk = in_rounds(lambda b: eng.export_request_packer(b, buf, 0, nb, io.geom))
             got = pk.finish()
             m2, a2 = io.wire.unpack(buf, 0)
-            bad = [key for key in arrays if not _bitwise_equal(arrays[key], a2[key])]
+            bad = [key for key in arrays if not _selftest_equal(eng, key, arrays[key], a2[key])]
             if got != nb or bad or m2 != json.loads(json.dumps(m_back)):
                 raise RuntimeError(f"hand-off self-test: the piecewise export in rounds {pieces} differs in "
                                    f"{bad[:4] or ['meta' if got == nb else f'bytes {got} != {nb}']}")
@@ -555,7 +722,7 @@ def selftest_export_rounds(eng, io: ArenaIO, aexp: AsyncExport) -> dict:
                 pass
             got = pk.finish()
             m3, a3 = io.wire.unpack(buf2, 0)
-            bad = [key for key in arrays if not _bitwise_equal(arrays[key], a3[key])]
+            bad = [key for key in arrays if not _selftest_equal(eng, key, arrays[key], a3[key])]
             if got != nb or bad or m3 != json.loads(json.dumps(m_back)):
                 raise RuntimeError(f"hand-off self-test: export2's final form (a chunk per piece, reads behind "
                                    f"launches, copy_into {bool(kw)}) differs in "
@@ -570,6 +737,96 @@ def selftest_export_rounds(eng, io: ArenaIO, aexp: AsyncExport) -> dict:
             eng.release(r)
     return dict(rounds_test=rounds, rounds_chunks=n, rounds_tokens=c1 - c0,
                 rounds_ms=round(1e3 * (time.perf_counter() - t0), 1), **out)
+
+
+def selftest_host_export(eng, io: ArenaIO, aexp: AsyncExport, log=print) -> dict:
+    """Plan 96 (the pool profile's host_export), on this rank's real host tier and export host plane: a synthetic
+    record (selftest_export_rounds') imported into every DP group, its first blocks spilled to the host tier as a
+    restore leaves them (the tier's units: the raw arena or the KV codec's records, coded first), then exported as
+    export2's final form runs it (begin, a chunk per piece, the header last) twice per span: from the device alone,
+    and with [c0, c_h) packed from the host units on the export host plane (the device chunks of [c_h, c1) only). The
+    two records must be identical byte for byte; a difference raises (naming the arrays and both digests) and stops
+    the rank before it serves. Spans: c0 0 and c0 inside the host span (2 slices and a part of one per shard: the
+    host job's slices, the partial last one, the record's row offsets). The spill and the free run for every DP group
+    in order, with each group's own host ids, as the replicated scheduler's do (only the own group's ranks copy)."""
+    import hashlib
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_export import BLOCK
+
+    h = eng.host
+    S, C = io.S, h.chunk
+    kb = (2 * C + 3) * S  # host blocks (global)
+    c_h = kb * BLOCK
+    c1 = c_h + 3 * S * BLOCK - 30  # a device tail past c_h; the open group's raw keys
+    t0 = time.perf_counter()
+    meta, arrays = synthetic_record(io, eng.tp_rank, 0, c1, 9601 + eng.tp_rank, -4100)
+    reqs = [engine_import(eng, meta if g == eng.own else dict(meta, tp_rank=None), arrays if g == eng.own else None,
+                          g, -4100 - g, None) for g in range(eng.n_groups)]
+    r = reqs[eng.own]
+    ids = [[(1 << 40) + g * kb + j for j in range(kb)] for g in range(eng.n_groups)]  # far from the scheduler's ids
+    hbs = ids[eng.own]
+    spilled = []
+    out = dict(selftest="host_export", ok=True, host_blocks=kb, c1=c1, spans=[])
+    kw = dict(copy_into=True) if getattr(aexp, "copy_into", False) else {}
+    try:
+        for g, rq in enumerate(reqs):
+            eng.host_spill(g, list(zip(rq.blocks[:kb], ids[g])))
+            spilled.append(g)
+        if hasattr(h, "flush_spills"):
+            h.flush_spills()
+        codec = getattr(h, "codec", None)
+        if codec is not None and getattr(codec, "code_kv", False):
+            if not codec.drain(120):  # the host export decodes coded KV records
+                raise RuntimeError("host export self-test: the KV codec did not code the spilled blocks in 120 s")
+        for c0 in (0, 2 * S * BLOCK + S * BLOCK):
+            nb = io.wire.record_nbytes(io.geom, c0, c1, eng.tp_rank)
+            bufs, stats = [], {}
+            for host in (None, dict(c_h=c_h, hbs=hbs[c0 // BLOCK:kb])):
+                buf = bytearray(nb)
+                b = eng.export_request_begin(r, c0, dict(session=None), chunks=0, host=host)
+                pkw = kw if host is None else dict(kw, host_plane=aexp.host_plane(), host_stage=aexp.hstage)
+                pk = eng.export_request_packer(b, buf, 0, nb, io.geom, tick=0, **pkw)
+                n = aexp.chunks(c0 if host is None else c_h, c1)
+                for tick in range(1, n + 1):
+                    eng.export_request_more(b, 1)
+                    pk.queue(tick)
+                    pk.piece(aexp.piece_s, tick - 1)
+                while pk.piece(aexp.piece_s):
+                    pass
+                got = pk.finish()
+                if got != nb:
+                    raise RuntimeError(f"host export self-test: c0 {c0}, host {host is not None}: {got} B, not {nb}")
+                bufs.append(buf)
+                stats["host" if host is not None else "device"] = dict(dev_bytes=pk.stats["bytes"], chunks=n,
+                                                                        host_rows=pk.hstats["rows"])
+            if bufs[0] != bufs[1]:
+                _, a0 = io.wire.unpack(bufs[0], 0)
+                _, a1 = io.wire.unpack(bufs[1], 0)
+                bad = {k: (hashlib.sha256(bytes(_u8(a0[k]))).hexdigest()[:16],
+                           hashlib.sha256(bytes(_u8(a1[k]))).hexdigest()[:16])
+                       for k in sorted(set(a0) | set(a1)) if k not in a0 or k not in a1 or not _bitwise_equal(a0[k], a1[k])}
+                log(f"host export self-test MISMATCH (c0 {c0}, c_h {c_h}, c1 {c1}): arrays (device sha256, host sha256)"
+                    f" {bad}; first differing byte {next(i for i, (x, y) in enumerate(zip(bufs[0], bufs[1])) if x != y)}")
+                raise RuntimeError(f"plan 96 host export self-test: the host-sourced record differs from the device "
+                                   f"one (c0 {c0}, c_h {c_h}, c1 {c1}) in {list(bad)[:8]}")
+            if stats["host"]["host_rows"] <= 0 or stats["host"]["dev_bytes"] >= stats["device"]["dev_bytes"]:
+                raise RuntimeError(f"host export self-test: no host rows or no fewer device bytes: {stats}")
+            out["spans"].append(dict(c0=c0, c_h=c_h, bytes=nb, **stats))
+    finally:
+        for g in spilled:
+            eng.host_free(g, ids[g], [])
+        for rq in reqs:
+            eng.release(rq)
+    out["ms"] = round(1e3 * (time.perf_counter() - t0), 1)
+    log(f"host export self-test passed: {out}")
+    return out
+
+
+def _u8(a):
+    import torch
+
+    t = a.detach().cpu().contiguous().reshape(-1)
+    return t.view(torch.uint8).numpy() if t.numel() else b""
 
 
 def synthetic_record(io: ArenaIO, tp_rank: int, c0: int, c1: int, seed: int, rid: int) -> tuple[dict, dict]:
@@ -619,7 +876,7 @@ def selftest_import(eng, io: ArenaIO, log, aimp: AsyncImport | None = None) -> d
     try:
         if hasattr(eng, "export_request"):
             m2, back = eng.export_request(reqs[eng.own], c0, dict(session=None))
-            bad = [k for k in arrays if not _bitwise_equal(arrays[k], back[k])]
+            bad = [k for k in arrays if not _selftest_equal(eng, k, arrays[k], back[k])]
             if bad:
                 raise RuntimeError(f"hand-off self-test: import -> export differs in {bad[:4]}")
     finally:
@@ -646,7 +903,7 @@ def selftest_import(eng, io: ArenaIO, log, aimp: AsyncImport | None = None) -> d
                     break
             if hasattr(eng, "export_request"):
                 _, back2 = eng.export_request(job.r, c0, dict(session=None))
-                bad = [k for k in arrays if not _bitwise_equal(arrays[k], back2[k])]
+                bad = [k for k in arrays if not _selftest_equal(eng, k, arrays[k], back2[k])]
                 if bad:
                     raise RuntimeError(f"hand-off self-test: staged import -> export differs in {bad[:4]}")
         finally:
@@ -664,7 +921,7 @@ def rank_entry(spec: RankSpec) -> None:
     prepare_rank_process(spec)
     from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import _worker
 
-    _worker(rank_main, spec.rank, list(spec.cores), spec.gloo_port, spec)
+    _worker(rank_main, spec.rank, list(spec.cores), spec.gloo_port, spec, root=spec.work_root)
 
 
 def rank_main(rank: int, world: int, spec: RankSpec) -> None:
@@ -794,6 +1051,53 @@ class SyncGc:
         return full
 
 
+def gc_stats(gcm, every: int) -> dict:
+    """The leaders' stats "gc" (serve_pd's stats(), every emit): this process's GC pauses since start (GcMeter.summary,
+    whose `frozen` is warm_rank's count) and the synchronized interval. Reads stored counts only: no
+    gc.get_freeze_count() here (plan 116: it walks the whole permanent generation)."""
+    return dict(gcm.summary(), sync_every=every)
+
+
+def _emit_stats_diag(D, emit, stats) -> None:
+    """The leader's stats emit with FLASHNEXT_CPU_DIAG timers: building the dict, then the outbox put (its pickling
+    runs on the queue's feeder thread: that thread's CPU in cpu_diag's per-thread rows)."""
+    t0 = time.perf_counter()
+    st = stats()
+    t1 = time.perf_counter()
+    emit("stats", st, time.time())
+    D.add("serve.stats_build", t1 - t0)
+    D.add("serve.stats_put", time.perf_counter() - t1)
+
+
+def _serve_loop_diag(D, exch, sched, sgc, fl, leader, emit, stats, last: float,
+                     period: float = STATS_PERIOD_S) -> None:
+    """serve_pd's step loop (no lookahead) with FLASHNEXT_CPU_DIAG timers: the exchange, the scheduler step, the
+    synchronized GC and the stats emit of every iteration (serve.iter: the whole iteration); the leader emits its
+    statistics every `period` s (serve_pd: FLASHNEXT_PD_STATS_PERIOD_S)."""
+    pc = time.perf_counter
+    while True:
+        t0 = pc()
+        if fl is not None:
+            fl.stage("exchange")
+        records = exch.exchange(sched.idle())
+        t1 = pc()
+        sched.step(records)
+        t2 = pc()
+        if sgc is not None:
+            if fl is not None:
+                fl.stage("gc")
+            sgc.after_step(sched.counters["steps"])
+        t3 = pc()
+        if leader and time.monotonic() - last >= period:
+            _emit_stats_diag(D, emit, stats)
+            last = time.monotonic()
+        t4 = pc()
+        D.add("serve.exchange", t1 - t0)
+        D.add("serve.step", t2 - t1)
+        D.add("serve.gc", t3 - t2)
+        D.add("serve.iter", t4 - t0)
+
+
 def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready=None, mtp_selftest="default") -> None:
     """mtp_selftest: "default" (decode pools with MTP, under FLASHNEXT_PD_SELFTEST: plan 56's
     decode_pd.mtp_self_test, with its prefill shape warmed), None (off) or a callable (eng, log=) -> report.
@@ -801,8 +1105,26 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     profile = spec_profile(spec)
     role = spec.role
     assert role in ("prefill", "decode"), role
+    parse = pd_record_parser(role, bool(getattr(profile, "record_msgspec", False)))  # msgspec: from start-up on
+    period = stats_period_s(role, STATS_PERIOD_S)  # plan 116: the leader's statistics period (likewise read early)
+    # plan 121 (FLASHNEXT_PROMPT_SLAB=1): records carry prompts by slab reference; the rank maps the slab read-only,
+    # checks its header here (before the warm-up) and resolves every reference when it parses: decode ranks get the
+    # prompt as array('I') (plan 114's DSeq.u32 as is), prefill ranks as a list (stage 2a)
+    slab = prompt_slab.SlabReader(spec.prompt_slab) if getattr(spec, "prompt_slab", None) is not None else None
+    parse = prompt_slab.slab_parser(parse, slab, as_list=role == "prefill")
+    # plan 121 step 1 (FLASHNEXT_SHM_RING=exchange,agree): the pool's record exchange and export agree through its
+    # shared-memory ring (shm_ring.py), attached and self-tested against Gloo here, before the warm-up, on every rank
+    # of the pool; a failure on any rank: Gloo for the whole run (ready info pd.shm_ring)
+    ring, ring_info, parts = None, None, shm_ring.ring_parts()
+    if parts and getattr(spec, "shm_ring", None) is not None:
+        import torch.distributed as dist
+
+        ring, ring_info = shm_ring.setup(spec.shm_ring, spec.rank, dist.get_world_size(), parts, log=log)
     # the rank's flight record (flight.py: every region launch and wait from here on, warm-up included; the scheduler's
     # step, stage and note while serving), read by the supervisor's stall dump
+    fl = flight.attach(spec, eng)
+    if fl is not None:
+        fl.step(0, "warmup")
     rungs = None
     if role == "decode" and getattr(profile, "decode_rungs", False):
         # plan 100 (decode_rungs.py): the warm-up below covers the lower rungs at the served context buckets only;
@@ -820,6 +1142,20 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
         log(f"{ACCEPT_TAG}rank {getattr(spec, 'rank', None)} group {getattr(eng, 'own', None)} {json.dumps(accept)}")
     if role == "decode" and ecfg.mtp_k and mtp_accept_mode() == "synthetic":
         check_accept_hook(eng)  # before the warm-up: a measure launch must not compile for minutes and then fail
+    # plan 114: FLASHNEXT_NATIVE_TRIE=dec serves the decode pool's retention tries natively. The library is built
+    # (g++ -O3 -shared -fPIC: the image's compiler), loaded and self-tested here, before the warm-up. A host that
+    # cannot build or load it serves the exact Python tries (native_trie.fallback: one log line, the same decisions;
+    # ready info backend "py"); an ABI or self-test mismatch raises. Every role validates the value.
+    native = tier = None
+    stages = native_trie.native_stages()
+    if "dec" in stages and role == "decode":
+        native_trie.load(log=log)
+        native = native_trie.info() or native_trie.fallback()
+    if "tier" in stages and role == "prefill":  # plan 114 stage 3: the prefill pools' prefix caches and host tiers
+        from . import native_tier
+
+        native_tier.load(log=log)
+        tier = native_tier.info() or native_tier.fallback()
     io = ArenaIO(eng, spec, log=log)
     aimp = (AsyncImport(io, per_step=getattr(profile, "import_chunks_per_step", IMPORT_CHUNKS_PER_STEP))
             if role == "decode" and async_handoff() else None)  # staging allocated once, here
@@ -836,6 +1172,9 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
             mtp_fn = decode_pd.mtp_self_test
         else:
             mtp_fn = mtp_selftest
+    # plan 68: the decode chain's one-step-lookahead loop (pd_decode_lookahead), and its start-up self-test
+    lookahead = role == "decode" and PDLA.enabled(eng, aimp is not None)
+    la_test = lookahead and SELFTEST
 
     def pool_check():
         """Every QSA layer's k / v pools read through the decode kernel (Engine.decode_pool_check), first: it leaves
@@ -852,7 +1191,8 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
         pc = pool_check()
         if not SELFTEST:
             return dict(pd_selftest=None, **pc)
-        out = dict(pc, pd_selftest=selftest_export(eng, io, log, aexp) if role == "prefill" else
+        hx = bool(getattr(profile, "host_export", False))  # plan 96's start-up check where the pool exports from host
+        out = dict(pc, pd_selftest=selftest_export(eng, io, log, aexp, host_export=hx) if role == "prefill" else
                    selftest_import(eng, io, log, aimp))
         if role == "prefill" and getattr(eng, "mtp_front_only", False):
             # plan 81: the front-only MTP step against the full one, bit for bit (RuntimeError: the rank refuses)
@@ -887,9 +1227,12 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                 out["mtp_selftest"] = dict(ok=True, mode=mtp_mode, s=round(time.perf_counter() - t0, 1),
                                            report=_compact(rep))
                 log(f"MTP protocol self-test passed in {out['mtp_selftest']['s']} s")
+        if la_test:  # a mismatch raises: every rank serves the same loop
+            out["lookahead_selftest"] = PDLA.run_self_test(eng, log=log)
         return out
 
-    shapes = role_shapes(profile, role, block, mtp_selftest=mtp_fn is not None and mtp_selftest == "default")
+    shapes = role_shapes(profile, role, block,
+                         mtp_selftest=(mtp_fn is not None and mtp_selftest == "default") or la_test)
     ready = warm_rank(eng, ecfg, spec, block=block, barrier=barrier, log=log, shapes=shapes,
                       copy_regions=role == "prefill", before_barrier=selftest)
     ready["pd"] = dict(role=role, pool=spec.pool, geometry=io.geom, tp=io.tp, kv_shards=io.S,
@@ -900,6 +1243,16 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                        async_handoff=dict(per_step=aimp.per_step, chunk_bytes=aimp.chunk_bytes,
                                           final_bytes=aimp.final_bytes, staging_bytes=aimp.staging_bytes)
                        if aimp is not None else dict(max_chunks=aexp.max_chunks) if aexp is not None else None)
+    ready["pd"]["lookahead"] = lookahead
+    ready["pd"]["prompt_slab"] = slab.info() if slab is not None else None  # plan 121
+    ready["pd"]["shm_ring"] = ring_info  # plan 121 step 1: the transport, the self-test, the build
+    for key, stage, nat in (("native_trie", "dec", native), ("native_tier", "tier", tier)):
+        if nat is not None and nat.get("backend") == "py":  # plan 114: the host could not build or load the library
+            ready["pd"][key] = dict(stages=stage, backend="py", fallback=nat["reason"])
+        elif nat is not None:
+            ready["pd"][key] = dict(stages=stage, sha256=nat["sha256"], compiler=nat["version"], built=nat["built"],
+                                    build_s=nat["s"], self_test=nat["self_test"])
+    ready["pd"]["stats_period_s"] = period
     if rungs is not None:
         ready["pd"]["decode_rungs"] = rungs
     ready.update(extra_ready or {})
@@ -919,36 +1272,98 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                                    max_batch_tokens=profile.max_batch_tokens, block=block, emit=emit, trace=trace,
                                    exporter=io.export_to_arena, sync=barrier, exporter_async=aexp,
                                    gather=gather_rows, profiler=make_profiler(), rank=spec.rank, log=log,
-                                   agree=agree_flags)
+                                   agree=ring_agree(ring) if ring is not None and "agree" in parts else agree_flags)
     else:
         sched = PDDecodeScheduler(eng, ecfg, profile=profile, max_num_seqs=profile.max_num_seqs, block=block,
                                   emit=emit, trace=trace, importer=io.import_from_arena, sync=barrier, stager=aimp)
         got = dict(mode=sched.accept_mode, k=sched.k, al=sched.syn.al if sched.syn is not None else None)
         if got != accept:
             raise RuntimeError(f"decode rank {spec.rank}: the scheduler serves acceptance {got}, stated {accept}")
-    exch = RecordExchange(leader, spec.inbox if leader else None, parse=parse_pd_records)
+    exch = RecordExchange(leader, spec.inbox if leader else None, parse=timed_parse(parse, sched),
+                          ring=ring if ring is not None and "exchange" in parts else None)
     if leader:
+        # plan 97: the leader's inbox drain (poll, or FLASHNEXT_INBOX_READER=1's reader thread); every step-trace row
+        # also carries its inbox since the previous row (records, bytes, ops, qsize at the drains: inbox.TraceTap) and
+        # sched_waiting, the requests the scheduler holds unadmitted after the step (prefill: its waiting list; decode:
+        # its import queues): where a backlog that is not in the inbox waits
+        def trace_extra(box=exch.box):
+            w = getattr(sched, "waiting", None)
+            q = getattr(sched, "queue", None) if w is None else None
+            return dict(box.take_trace(), sched_waiting=len(w) if w is not None else
+                        sum(len(x) for x in q) if q is not None else None)
+
+        sched.step_trace = TraceTap(sched.step_trace, trace_extra)
+        ready["pd"]["inbox"] = dict(mode="reader" if exch.box.reader else "poll", step_bytes=exch.box.step_bytes)
+        ready["pd"]["exch_hdr_np"] = exch.hdr is not None  # plan 121 step 0a (FLASHNEXT_EXCH_HDR_NP)
         spec.outbox.put(("ready", ready, time.time()))
 
     gcm = GcMeter.get()  # this process's GC pauses since start (stats "gc"); SyncGc: FLASHNEXT_PD_GC_SYNC
     every = gc_sync_every(role)
     sgc = SyncGc(every, log=log if leader else None) if every else None
 
+    src = PDLA.lookahead_source(sched) if lookahead else None
+
     def stats():
         st = sched.stats()
         st["arena_io"] = dict(io.counters)
-        st["gc"] = dict(gcm.summary(), sync_every=every)
+        if aimp is not None and hasattr(aimp.st, "pack_stats"):
+            st["arena_io"]["async_pack"] = dict(aimp.st.pack_stats)
+        if exch.box is not None:  # the leader's inbox counts (in arena_io: the job driver samples it for every pool)
+            st["arena_io"]["inbox"] = exch.box.stats()
+        st["gc"] = gc_stats(gcm, every)  # stored counts only (plan 116: no freeze-count walk per emit)
+        if src is not None:
+            st["lookahead"] = src.stats()
+        if ring is not None:
+            st["shm_ring"] = ring.info()
         return st
 
     if leader:
         emit("stats", stats(), time.time())
+        if period != STATS_PERIOD_S:
+            log(f"stats: emitted every {period:g} s (FLASHNEXT_PD_STATS_PERIOD_S)")
     last = time.monotonic()
     set_phase(spec, lifecycle.PHASE_SERVING)
-    while True:
-        records = exch.exchange(sched.idle())
-        sched.step(records)
-        if sgc is not None:
-            sgc.after_step(sched.counters["steps"])
-        if leader and time.monotonic() - last >= STATS_PERIOD_S:
-            emit("stats", stats(), time.time())
-            last = time.monotonic()
+    try:
+        if src is not None:
+            def exchange_fl(idle: bool):
+                if fl is not None:
+                    fl.stage("exchange")
+                return exch.exchange(idle)
+
+            def background():  # once per step, while the step runs on the device
+                nonlocal last
+                D = cpu_diag.get()
+                t0 = time.perf_counter() if D is not None else 0.0
+                if sgc is not None:
+                    if fl is not None:
+                        fl.stage("gc")
+                    sgc.after_step(sched.counters["steps"])
+                if D is not None:
+                    D.add("serve.gc", time.perf_counter() - t0)
+                if leader and time.monotonic() - last >= period:
+                    if D is not None:
+                        _emit_stats_diag(D, emit, stats)
+                    else:
+                        emit("stats", stats(), time.time())
+                    last = time.monotonic()
+
+            PDLA.serve(src, exchange_fl, background=background)
+            return
+        if cpu_diag.get() is not None:
+            _serve_loop_diag(cpu_diag.get(), exch, sched, sgc, fl, leader, emit, stats, last, period)
+            return
+        while True:
+            if fl is not None:
+                fl.stage("exchange")
+            records = exch.exchange(sched.idle())
+            sched.step(records)
+            if sgc is not None:
+                if fl is not None:
+                    fl.stage("gc")
+                sgc.after_step(sched.counters["steps"])
+            if leader and time.monotonic() - last >= period:
+                emit("stats", stats(), time.time())
+                last = time.monotonic()
+    finally:
+        if aimp is not None:
+            aimp.close()

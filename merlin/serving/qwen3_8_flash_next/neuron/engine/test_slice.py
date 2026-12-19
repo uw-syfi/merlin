@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -148,6 +149,7 @@ def main():
     ap.add_argument("--out", default="logs/engine/slice_correctness.jsonl")
     ap.add_argument("--precompile", type=int, default=0)  # native_precompile is flaky (posix_spawn)
     a = ap.parse_args()
+    a.out = os.path.abspath(a.out)  # the ranks run in temp folders removed at exit (launch.py)
     lo, hi = (int(x) for x in a.cores.split("-"))
     raise SystemExit(spawn(main_rank, list(range(lo, hi + 1)), a.port, a))
 

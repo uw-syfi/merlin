@@ -52,12 +52,28 @@ snapshots, host tier and isolation fan-out logic, unchanged (subclass), on plan 
 - **Host cap** (record op `host_cap`, sent once by the router before the first request: the supervisor's RAM guard,
   service/host_budget.py): every rank drops host entries down to `cap_units` per rank and takes it as the tier's
   budget (HostTier.set_cap per DP group, Engine.host_set_cap).
+- **Coded host tier** (plan 71, EngineConfig.host_codec, host_codec_ctl.py): `host_cap` carries the physical budget
+  and the logical cap (the RAM guard's record: physical units, logical = physical x r); every RANK_GATHER_EVERY
+  carrying steps one more all_gather of every rank's (physical, logical, overflow, raw records) bytes, and the leader
+  asks the router (event `host_cap_req`) for a new cap when the worst rank's coded fraction moves r.
 - **Profile** (record op `profile`, sent once by the router on the driver's trigger: pd_runtime.PROFILE_TRIGGER_ENV):
   every rank starts its NRT system profile (pd_rank.NrtProfiler: system_profile only) at the same carrying step, runs
   `steps` steps, stops it (also when a profiled step raises) and writes its launch record and step marks
   (analyze_rank's `rec` / `marks`) beside the profile; once per lifetime, a failure is logged, never raised. The pool
   stalls for the start and the stop (trace: the profiled steps' fields `profile`; stats `profile`: start_ms /
   stop_ms).
+- **Host census** (plan 99, FLASHNEXT_HOST_CENSUS=1, default off; prefix_cache.HostCensus): observation of the host
+  tiers that no decision reads (`_census_setup`): duplicate lineages, drops by cause with ages, spills by cause, and
+  sampled byte comparisons of duplicate blocks with their twins on each group's ranks' host-plane workers, whose
+  results ride the rank gather (one more row) to the leader. Stats `prefix_cache.host.census` (the leader's, every
+  group; one row per group at most every CENSUS_PERIOD_S).
+- **Own restore marks** (plan 111, `own_marks`, on; it acts on a restore stager only): the step-end drain of a rank's
+  restore stager goes to the largest mark among the due batches whose slices that stager holds (RestoreStager.added_by:
+  its own DP group's on a split layout), not among every group's due batches (which made every rank issue its own
+  group's not-yet-due slices whenever any group had a batch due, and wait for them before the step's agree). Every
+  replicated decision (ready steps, batches, held entries, compositions) is unchanged. Diagnostics (own marks on a
+  stager, FLASHNEXT_PD_KV_DIAG or FLASHNEXT_CPU_DIAG only): RESTORE_RANK_FIELDS in the rank rows, rank_spread's
+  restore_* fields, async_restore's forced_slices / forced_steps (slices drained before their batch was due).
 """
 
 from __future__ import annotations
@@ -72,10 +88,12 @@ import statistics
 import time
 from pathlib import Path
 
-from . import host_budget
-from .agentx_scheduler import NEAR_END, AgentXScheduler
-from .prefix_cache import BLOCK
+from . import cpu_diag, host_budget, host_codec_ctl, place_census
+from .agentx_scheduler import AgentXScheduler, snapshot_depth
+from . import prefix_cache as PC
+from .prefix_cache import BLOCK, StepClock, host_census_of
 from .pd_decode_sched import _pcts
+from .protocol import kv_diag_enabled
 from .scheduler import StepInfo
 
 TRACE_KEEP = 512   # carrying steps kept by the scheduler
@@ -98,6 +116,13 @@ TRACE_FIELDS = ("step", "t", "rows", "segs", "reqs", "windows", "ctx_max", "ctx_
                 # the boundary's synchronous host-tier restores (eng.new_request_host) and admission evictions (host
                 # spills included): part of sched_ms (AgentXScheduler.admit_wall)
                 "restore_ms", "admit_evict_ms",
+                # plan 87 (async restores): the stager's drain after the step's launches (the wait for what the
+                # host-plane worker had not finished), the slices issued in the step, the main thread's waits for
+                # the worker inside them, the worker's busy time over the step (None without a stager)
+                "restore_issue_ms", "restore_slices", "plane_wait_ms", "plane_busy_ms", "spill_wait_ms",
+                # j314: of those, the slices issued by that drain and the worker's busy time during it (the worker's
+                # ms per slice inside the step vs after its launches; None without a stager)
+                "restore_tail_slices", "plane_tail_ms",
                 # plan 57 Job E: inside build_ms the PLE rows (the shared ring's wait for TP peers inside them) split
                 # into n-gram ids / table gather / E4M3 decode, and the host -> device copy calls; the rank process's
                 # minor / major page faults over the step (NUMA hint faults are minor faults); this rank's async
@@ -105,7 +130,15 @@ TRACE_FIELDS = ("step", "t", "rows", "segs", "reqs", "windows", "ctx_max", "ctx_
                 "build_ple_ms", "build_ple_wait_ms", "build_h2d_ms", "ple_ids_ms", "ple_gather_ms", "ple_decode_ms",
                 # the PLE prefetch (Engine.ple_next): its job's wait inside build_ple_ms, windows reused / embedded
                 "ple_pf_wait_ms", "ple_pf_hits", "ple_pf_misses",
-                "minflt", "majflt", "export_mb", "export_host_ms")
+                "minflt", "majflt", "export_mb", "export_host_ms",
+                # plan 81: the step's MTP window step ran the front-only key (Engine.mtp_front_last; None: no MTP
+                # step or an engine without it)
+                "mtp_front",
+                # plan 105 (AgentXScheduler.boundary, since the previous row): waiting requests' device re-walks (count
+                # and ms), the change-log filter that skips them (the profile's sched_rematch), prefix hashes and block
+                # keys built, arrivals' placement (all of _place) and admission's KV-path walks; the records' parse
+                # (pd_rank.timed_parse: the payloads parsed since the previous row, this step's included)
+                "rewalk_n", "rewalk_ms", "rematch_ms", "phash_ms", "keys_ms", "place_ms", "path_ms", "parse_ms")
 # one step in REGION_TRACE_EVERY (0: never): the leader's per-region launch start / end and wait start / end
 REGION_TRACE_EVERY = int(os.environ.get("FLASHNEXT_PD_REGION_TRACE_EVERY", "") or 50)
 RANK_GATHER_EVERY = 16  # carrying steps per gather of every rank's rows (one gloo all_gather of 16 x 25 floats)
@@ -130,12 +163,47 @@ RANK_FIELDS = ("step", "pw_ms", "step_ms", "cpu_ms", "gc_n", "gc_ms", "gc_max_ms
                # time (launches + readback pieces + finish: AsyncExport's counters), so rank_spread names the
                # exporting ranks
                "ple_ids_ms", "ple_gather_ms", "ple_decode_ms", "minflt", "majflt", "export_mb", "export_host_ms")
+# plan 111: appended to every rank's row only with the scheduler's restore_diag (own marks on a restore stager,
+# FLASHNEXT_PD_KV_DIAG or FLASHNEXT_CPU_DIAG; else the rows stay RANK_FIELDS wide): the step's _restores_issued wall on
+# this rank (its stager's drain: the restore wait before the step's retire / agree) and the slices that drain issued
+# before their batch was due (forced by another group's due batch: today's rule on a group-local stager)
+RESTORE_RANK_FIELDS = ("restore_issue_ms", "restore_forced")
 # the host ops a rank's skew is attributed to (rank_spread slow_op): each one's excess over the pool's median that
 # step; pre_other = pre - restore - spill - export (records, admission bookkeeping, window composition), build_other =
 # build - ple - h2d (block tables, lists)
 SKEW_OPS = ("restore", "spill", "export_begin", "pre_other", "build_ple", "build_h2d", "build_other", "between", "ac")
 PROFILE_STEPS_MAX = 64
 NUMA_KEEP = 64  # numa_balance intervals kept (stats)
+# Proactive keep-on-device host pre-spill (the profile's proactive_spill_free_blocks, 0: off, main's): when
+# sum(alloc.free_counts()) < that watermark for a DP group, spill LRU unspilled entries (shallowest unspilled ancestor
+# first) up to proactive_spill_budget_blocks global blocks per group per step without evicting them from PrefixCache
+# (later eviction hits j0 == len(path) -> 0 I/O). Plan 99: such a copy takes only free host units or those of other
+# proactive copies whose device entry is still resident, never a host-only entry's (prefix_cache "No-drop copies");
+# else it is skipped.
+
+
+# Plan 96 (the pool profile's host_export, False: main's): host-tier-sourced P->D exports in export2's final form
+# with a host tier. An export whose request was restored from the host tier (Seq.host_path) packs the own blocks of
+# [c0, c_h) from the rank's host units on a host-plane worker of its own (pd_export.ExportPacker's host job) and
+# gathers only [c_h, c1), the state and the open keys from the device; c_h = 32 x the restore path's leading nodes
+# still in the trie (a dropped node: the rest from the device). The record stays byte-identical; export2's plan counts
+# the device chunks only.
+# Plan 149: fenced completion of those exports. A final host-sourced export whose host job outlasts its step is
+# deferred at the step's retire (the agree finds its rank not done); plan 96's rule joins the job in the next step's
+# drain, where the exporting group's ranks wait in the join while the pool's other ranks wait for them at the agree.
+# The drain joins it only after HOST_EXPORT_FENCE more deferrals; until then the job runs on in the background, the
+# rank reports the export not done and the agree releases it at the first retire every rank has written its record
+# (the same bytes; the release step is the agree's, the same on every rank). A step without rows still joins every
+# job (liveness). 4: the served value (E2E11b j754).
+HOST_EXPORT_FENCE = 4
+
+
+def restore_diag_of(env=None) -> bool:
+    """Plan 111's restore-drain diagnostics (RESTORE_RANK_FIELDS in the rank rows, rank_spread's restore_* fields,
+    async_restore's forced_* counters) by their switches: FLASHNEXT_PD_KV_DIAG=1 or FLASHNEXT_CPU_DIAG=1. A scheduler
+    whose own marks act (a restore stager) also has them (PDPrefillScheduler.restore_diag); the state samples of a
+    run without either are unchanged."""
+    return kv_diag_enabled(env) or cpu_diag.enabled(env)
 
 
 def skew_ops(v) -> dict:
@@ -165,6 +233,17 @@ def rank_skew(vals: list) -> dict:
     if len(vals[0]) >= 25:
         out.update(rank_lists(vals))
     return out
+
+
+def restore_spread(vals: list) -> dict:
+    """Plan 111: the pool's ranks' restore drains of one step (RESTORE_RANK_FIELDS, after RANK_FIELDS): the median and
+    largest _restores_issued wall, the rank with the largest, and the largest count of slices a rank drained before
+    they were due."""
+    k = len(RANK_FIELDS)
+    ms = [float(v[k]) for v in vals]
+    slow = max(range(len(vals)), key=lambda r: ms[r])
+    return dict(restore_issue_med=round(statistics.median(ms), 3), restore_issue_max=ms[slow], restore_slow_rank=slow,
+                restore_forced_max=int(max(v[k + 1] for v in vals)))
 
 
 def rank_lists(vals: list) -> dict:
@@ -294,7 +373,7 @@ class _Export:
     this step's round ends it (read back, packed, released after the step's barrier)."""
 
     __slots__ = ("s", "rec", "b", "n", "launched", "rounds", "nbytes", "final", "plan", "local", "todo", "fresh",
-                 "done", "deferred")
+                 "done", "deferred", "host", "hold", "t_plan", "step_plan", "t_skip", "hj")
 
     def __init__(self, s, rec, n: int):
         self.s, self.rec, self.n, self.b, self.launched, self.rounds, self.nbytes, self.final = s, rec, n, None, 0, 0, \
@@ -304,11 +383,33 @@ class _Export:
         # slot, open keys) not launched yet, `done`: read back and its header written on this rank, `deferred`: the
         # steps its release waited past its last round (the agreement found a rank not done)
         self.plan, self.local, self.todo, self.fresh, self.done, self.deferred = 0, False, 0, False, False, 0
+        # plan 96 (host_export): the host-sourced span {"c_h", "hbs"} or None, the export hold (host tier, entry) or
+        # None; the plan's time and step (hold time at the release)
+        self.host, self.hold, self.t_plan, self.step_plan = None, None, 0.0, 0
+        # plan 149 (fence): the time the drain first let its host job run on instead of joining it (0.0: never) and
+        # that job (its t_end: the wait the join would have had)
+        self.t_skip, self.hj = 0.0, None
+
+
+class _Sx:
+    """One step's context across PDPrefillScheduler's phases (step: begin, launch, drain, restores, retire, book,
+    finish)."""
+
+    def __init__(self):
+        self.between = None
+        self.rf0 = 0
 
 
 class PDPrefillScheduler(AgentXScheduler):
+    host_export = None  # plan 96's mode (__init__); off here too, so a scheduler built without __init__ runs base's path
+    # plan 111: at the step's end a rank drains its restore stager only to the marks of the due batches whose slices
+    # that stager holds (its own DP group's on a split layout: RestoreStager.added_by), not to every due batch's (which
+    # drained this rank's own not-yet-due restores whenever any group's batch was due). It acts only on a restore
+    # stager (FLASHNEXT_PD_ASYNC_RESTORE: the served deployment's prefill pools); False: every due batch's marks
+    own_marks = True
+
     def __init__(self, eng, ecfg, *, profile, max_num_seqs: int, max_batch_tokens: int, block: int = BLOCK,
-                 emit=None, trace: bool = False, clock=time.time, near_end=NEAR_END, exporter=None, sync=None,
+                 emit=None, trace: bool = False, clock=time.time, near_end=None, exporter=None, sync=None,
                  exporter_async=None, gather=None, profiler=None, rank: int = 0, log=None, agree=None):
         super().__init__(eng, ecfg, profile=profile, max_num_seqs=max_num_seqs, max_batch_tokens=max_batch_tokens,
                          block=block, emit=emit, trace=trace, clock=clock, near_end=near_end)
@@ -330,17 +431,51 @@ class PDPrefillScheduler(AgentXScheduler):
         self.async_export = None
         if exporter_async is not None:  # per prefill step with async exports: the read/pack inside it vs its time
             self.async_export = dict(samples={k: collections.deque(maxlen=4096) for k in (
-                "launch_ms", "finish_ms", "step_ms", "barrier_ms", "exposed_ms", "pieces", "max_launch_ms")},
+                "launch_ms", "finish_ms", "step_ms", "barrier_ms", "exposed_ms", "pieces", "max_launch_ms",
+                "hold_ms", "hold_steps")},
                 trace=collections.deque(maxlen=512), exports=0, sync_exports=0, rounds=0, spilled=0, max_rounds=0,
                 pieces=0, max_piece_ms=0.0, exposed_s=0.0)
         self.exporting: list[_Export] = []  # async exports with chunks still to launch (spill: the next steps' rounds)
+        # the async export's unit budget (begin_exports, _xplan): max_chunks per DP group with the pool profile's
+        # export_per_group (each rank launches only its own group's exports), else max_chunks shared by the G groups
+        # (main's)
+        self.export_per_group = bool(getattr(self.profile, "export_per_group", False))
+        # plan 96 (the pool profile's host_export): host-sourced exports in export2's final form with a host tier
+        # ("served": the plan counts the device chunks only); `hx`: their counters (replicated plan: exports, host /
+        # device / lost tokens; this rank: joins)
+        self.host_export = ("served" if getattr(self.profile, "host_export", False) and exporter_async is not None
+                            and getattr(exporter_async, "piece_s", 0.0) and self.host_layout is not None else None)
+        self.hx = dict(mode=self.host_export, exports=0, host_exports=0, host_tokens=0, record_tokens=0,
+                       lost_tokens=0, short=0, cancelled=0, joins=0, join_s=0.0, max_join_s=0.0, plan_sig=0)
+        # plan 149 (HOST_EXPORT_FENCE): the deferrals past the first a host job may run before the drain joins it;
+        # `hxf`: this rank's fence counters (None without plan 96). deferrals: final
+        # host-sourced exports the agree deferred (export x retire; replicated); skips: drains that let such a job run
+        # on instead of joining it; waits_avoided: the exports released after skips without a join (plan 96's rule
+        # would have joined each); waits_avoided_s: from each first skip to its job's end, or to its forced join (the
+        # wait plan 96's joins would have had); forced_joins / forced_join_s: the joins at the fence that waited;
+        # alone_joins / alone_join_s: those in steps without rows; cj_* / other_*: carrying steps whose drain had a
+        # deferred host-sourced export (plan 96's rule joins there) or not, their count and summed ms from the step's
+        # launch to its retire's end (the agree wait included); fenced / max_deferred: the host-sourced exports released
+        # after more than one deferral, the most deferrals of one (replicated). The release lag of every export:
+        # async_export samples "defer_steps";
+        # rows per carrying step (the rows kill line): stats' fence prefill_tokens / carrying_steps
+        self.hx_fence = HOST_EXPORT_FENCE if self.host_export is not None else 0
+        self.hxf = None if self.host_export is None else dict(
+            fence=self.hx_fence, deferrals=0, fenced=0, max_deferred=0, skips=0, waits_avoided=0, waits_avoided_s=0.0,
+            forced_joins=0, forced_join_s=0.0,
+            alone_joins=0, alone_join_s=0.0, cj_steps=0, cj_ms=0.0, other_steps=0, other_ms=0.0)
+        if self.hxf is not None:
+            self.async_export["samples"]["defer_steps"] = collections.deque(maxlen=4096)
         self.ready: dict[int, object] = {}  # rid -> Seq: prompt done, held for its export
         self.exports: list[dict] = []  # export records waiting for the step boundary
         self.counters.update(ready=0, exports=0, export_bytes=0, export_steps=0, windows=0, windows_used=0,
-                             window_rows=0)
+                             window_rows=0, proactive_spills=0, proactive_spill_blocks=0)
         self.wall.update(export=0.0)
         self.step_trace = collections.deque(maxlen=TRACE_KEEP)
         self.rank, self.log = rank, log or (lambda *_: None)
+        # plan 102: the leader's placement census (FLASHNEXT_PLACE_CENSUS=1, place_census.py; read-only, off by default)
+        self.place_census = (place_census.PlaceCensus(self.G, self.T, self.max_seqs)
+                             if rank == 0 and place_census.census_enabled() else None)
         self.gc = GcMeter.get()
         # every rank's RANK_FIELDS rows, gathered every RANK_GATHER_EVERY carrying steps: gather(rows) -> one list of
         # rows per rank (pd_rank: the pool's gloo all_gather); None: this rank's rows only
@@ -355,6 +490,20 @@ class PDPrefillScheduler(AgentXScheduler):
         self.prof = None
         self._prof_rec = self._prof_marks = None
         self._progress_saved = None
+        # plan 71: the coded tier's cap controller (leader decisions; every rank's last gathered usage)
+        self.codec_ctl = dict(usage=None, requests=collections.deque(maxlen=64), applied=collections.deque(maxlen=64),
+                              pending=None, gathers=0)
+        self._census_setup()
+        self._bmark = dict(self.boundary)  # plan 105's timers at the previous step-trace row
+
+    def _boundary_delta(self) -> dict:
+        """Step trace: plan 105's boundary timers (AgentXScheduler.boundary) since the previous row."""
+        b, m = self.boundary, self._bmark
+        self._bmark = dict(b)
+        return dict(rewalk_n=b["rewalk_n"] - m["rewalk_n"], rewalk_ms=_ms(b["rewalk_s"] - m["rewalk_s"]),
+                    rematch_ms=_ms(b["rematch_s"] - m["rematch_s"]), phash_ms=_ms(b["phash_s"] - m["phash_s"]),
+                    keys_ms=_ms(b["keys_s"] - m["keys_s"]), place_ms=_ms(b["place_s"] - m["place_s"]),
+                    path_ms=_ms(b["path_s"] - m["path_s"]), parse_ms=_ms(b["parse_s"] - m["parse_s"]))
 
     def _export_counts(self) -> tuple:
         """(bytes this rank wrote into its arena, its export host seconds) so far: the async exporter's counters
@@ -368,6 +517,40 @@ class PDPrefillScheduler(AgentXScheduler):
         if isinstance(c, dict):
             return c.get("export_bytes", 0), c.get("export_s", 0.0)
         return 0, 0.0
+
+    def _stager_snap(self):
+        if self.stager is None:
+            return None
+        s = dict(self.stager.stats)
+        plane = getattr(self.stager, "plane", None)
+        if plane is not None:
+            # Sync plane busy_s directly so spill-only steps (with no pending restore drain) report worker activity.
+            s["worker_busy_s"] = plane.stats.get("busy_s", 0.0)
+        h = getattr(self.eng, "host", None)
+        if h is not None and isinstance(getattr(h, "stats", None), dict):
+            s["spill_wait_s"] = h.stats.get("spill_wait_s", 0.0)
+            s["spill_worker_s"] = h.stats.get("spill_worker_s", 0.0)
+        return s
+
+    def _stager_delta(self, s0) -> dict:
+        """Step trace: the stager's slices, waits for the worker and the worker's busy time since snapshot s0."""
+        if s0 is None:
+            return dict(restore_slices=None, plane_wait_ms=None, plane_busy_ms=None, spill_wait_ms=None)
+        s1 = self._stager_snap()
+        d = {k: s1.get(k, 0) - s0.get(k, 0)
+             for k in ("slices", "ready_wait_s", "worker_busy_s", "spill_wait_s")}
+        thr = "worker_busy_s" in s1
+        has_sw = "spill_wait_s" in s1
+        return dict(restore_slices=d["slices"], plane_wait_ms=_ms(d["ready_wait_s"]) if thr else None,
+                    plane_busy_ms=_ms(d["worker_busy_s"]) if thr else None,
+                    spill_wait_ms=_ms(d["spill_wait_s"]) if has_sw else None)
+
+    def _tail_delta(self, s0, t0) -> dict:
+        """Step trace (j314): the slices the step's drain issued after its launches and the worker's busy time during
+        it, since snapshot t0 (None without a stager)."""
+        if s0 is None:
+            return dict(restore_tail_slices=None, plane_tail_ms=None)
+        return dict(restore_tail_slices=self.restore_tail[0] - t0[0], plane_tail_ms=_ms(self.restore_tail[1] - t0[1]))
 
     def _host_counts(self) -> tuple:
         """(spilled blocks, spilled tokens, restores, restored tokens) over the groups' host tiers."""
@@ -395,14 +578,17 @@ class PDPrefillScheduler(AgentXScheduler):
                 base.append(rec)
             elif op == "profile":
                 self._profile_request(rec)
-            elif op == "host_cap":  # the supervisor's RAM guard at ready (plan 62, host_budget.py)
-                r = host_budget.apply_host_cap(self, int(rec["cap_units"]))
+            elif op == "host_cap":  # the supervisor's RAM guard at ready (plan 62, host_budget.py); plan 71's r
+                r = host_codec_ctl.apply_cap(self, rec)
                 if self.rank == 0 and r is not None:
                     hl = self.host_layout
                     self.log(f"host tier cap: {r['cap_units']} units of {hl['unit_bytes']} B = "
                              f"{r['cap_units'] * hl['unit_bytes'] / 2**30:.2f} GiB per rank (reservation "
-                             f"{hl.get('reserve_units', hl['cap_units'])} units, raw rows {hl.get('raw', True)}); "
-                             f"{r['drops']} host entries dropped")
+                             f"{hl.get('reserve_units', hl['cap_units'])} units, raw rows {hl.get('raw', True)}"
+                             + (f"; coded: {r['phys_units']} physical units, r {r['r']}" if "phys_units" in r else "")
+                             + f"); {r['drops']} host entries dropped")
+                    if "phys_units" in r:
+                        self.codec_ctl["applied"].append(dict(step=self.step_no, **r))
             else:
                 raise ValueError(f"prefill pool: unexpected record op {op!r}")
         cancelled = super().apply(base)
@@ -411,6 +597,9 @@ class PDPrefillScheduler(AgentXScheduler):
             for rid in gone:
                 self.ready.pop(rid, None)
             self.exports = [e for e in self.exports if e["rid"] not in gone]
+            if self.host_export is not None:
+                # plan 96: stop their host jobs, end their holds (the router frees the extents)
+                self._xcancel([e for e in self.exporting if e.s.rid in gone])
             self.exporting = [e for e in self.exporting if e.s.rid not in gone]  # no record written yet: dropped
         return cancelled
 
@@ -421,17 +610,225 @@ class PDPrefillScheduler(AgentXScheduler):
         execution lands its scatters before that step's regions), and its host entry stays until the step's end."""
         mk = getattr(self.eng, "host_stager", None)
         self.stager = mk() if (mk is not None and self.host_layout is not None) else None
-        self.restoring: set = set()  # rids admitted with a host restore this step: no window until the next one
+        self.restoring: dict = {}  # rid -> ready step: admitted with a host restore, no window before that step
+        self.restore_issue_s = 0.0  # _restores_issued's time (the stager's drain after the step's launches)
+        self.restore_tail = [0, 0.0]  # the drains' slices and the worker's busy seconds during them (j314)
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+
+        # plan 87 multi-step restores (H.RESTORE_MAX_STEPS, H.RESTORE_STEP_SLICES): per group the replicated model of
+        # its restore backlog (slices) and its batches [ready step, own stager's slice mark or None, slices, {trie:
+        # held host entries}], oldest first; `restoring` maps each restoring rid to its ready step
+        self.restore_max_steps, self.restore_step_slices = int(H.RESTORE_MAX_STEPS), int(H.RESTORE_STEP_SLICES)
+        self._rq_backlog = collections.defaultdict(int)
+        self._rq_batches = collections.defaultdict(collections.deque)
+        self.restoring = {}
+        self.restore_counters = dict(batches=0, multi_step=0, forced=0, max_steps=0, carried_slices=0)
+        # plan 111 (own_marks, on a restore stager only): the step-end drain counts only the due batches whose slices
+        # this rank's stager holds (each batch's 5th field, from the stager's per-group tally RestoreStager.added_by);
+        # restore_diag: the per-rank drain fields and the forced-slice counters (with own marks on a stager, or their
+        # switches). _rq_seen: the tally at the last planning (None: no tally kept or read, so every batch counts: own
+        # marks and the diagnostics off, or a stager without one, e.g. the CPU fakes, which queue every group's
+        # restores on one stager). No stager (main's profiles): nothing here acts and no plan 111 field appears
+        own = bool(self.own_marks) and self.stager is not None
+        self.restore_own, self.restore_diag = own, own or restore_diag_of()
+        tally = getattr(self.stager, "added_by", None)
+        self._rq_seen = dict(tally) if tally is not None and self.restore_diag else None
+        if self.restore_diag:
+            self.restore_counters.update(forced_slices=0, forced_steps=0, own_marks=own, own_marks_off=0)
+        if self.stager is not None and hasattr(self.stager, "attach_spills"):  # plan 87 stage 2: spills on its worker
+            self.stager.attach_spills()
         if self.stager is not None:
             for tr in self.tries:
                 tr.host.hold_restores = True
+        # the proactive pre-spill (_proactive_spill): the profile's watermark (0: off) and budget (0: the host
+        # plane's SPILL_INFLIGHT chunks per shard)
+        free, budget = (int(getattr(self.profile, f"proactive_spill_{k}_blocks", 0)) for k in ("free", "budget"))
+        if free < 0 or budget < 0:
+            raise ValueError(f"proactive_spill_free_blocks {free}, proactive_spill_budget_blocks {budget}: expected "
+                             "non-negative ints")
+        self.proactive_spill_free = free
+        hl = self.host_layout or {}
+        chunk = int(hl.get("chunk") or getattr(getattr(self.eng, "host", None), "chunk", H.CHUNK))
+        shards = max(1, int(hl.get("shards") or getattr(self.eng, "kv_shards", 1) or 1))
+        self.proactive_spill_budget = budget or max(1, H.SPILL_INFLIGHT * chunk * shards)
+        self._proactive_idle: list = [None] * self.G
+
+    def _restore_slices(self, s) -> int:
+        """A host restore's slices on the busiest shard of its group: 64-block chunks (the host tier's) plus its
+        state (replicated: from the request's restored blocks)."""
+        C = getattr(getattr(self.eng, "host", None), "chunk", 64)
+        S = max(1, int(getattr(self.eng, "kv_shards", 1) or 1))
+        n = (s.adm.get("host") or 0) // BLOCK
+        per = [0] * S
+        for gb in s.req.blocks[:n]:
+            per[gb % S] += 1
+        return max(-(-c // C) for c in per) + 1
+
+    def _plan_restores(self, rids: list, held0: dict) -> None:
+        """This step's host restores (replicated on every rank): per group one batch, ready at the step after the
+        group's modelled backlog (RESTORE_STEP_SLICES per step) is through, at most RESTORE_MAX_STEPS steps on; its
+        held host entries (touched this step: past held0's lengths) are released once it is issued."""
+        t = self.step_no
+        by: dict = collections.defaultdict(list)
+        for rid in rids:
+            by[self.live[rid].req.group].append(rid)
+        mine = self._restores_mine(by)
+        for g, rs in sorted(by.items()):
+            n = sum(self._restore_slices(self.live[rid]) for rid in rs)
+            self._rq_backlog[g] += n
+            k = max(1, min(self.restore_max_steps, -(-self._rq_backlog[g] // max(1, self.restore_step_slices))))
+            q = self._rq_batches[g]
+            ready = max(t + k, q[-1][0] if q else 0)
+            # the stager's slice count after this admission: the end of every restore queued so far (an engine
+            # queues only its own group's; the CPU fakes every group's)
+            mark = self.stager.added if (self.stager is not None and hasattr(self.stager, "added")) else None
+            # plan 111: [ready step, mark, slices, held entries, this rank's stager holds slices of the batch (True:
+            # unknown, it may)]; the last is per rank (as the mark), the rest replicated
+            q.append([ready, mark, n, {}, mine is None or g in mine])
+            for rid in rs:
+                self.restoring[rid] = ready
+            c = self.restore_counters
+            c["batches"] += 1
+            c["multi_step"] += ready - t > 1
+            c["max_steps"] = max(c["max_steps"], ready - t)
+        for g, n0 in held0.items():  # the entries touched this step (trie g is group g's): its newest batch
+            new = self.tries[g].host.restoring[n0:]
+            q = self._rq_batches[g]
+            if new and q and q[-1][0] > t:
+                q[-1][3][g] = q[-1][3].get(g, []) + list(new)
+
+    def _restores_mine(self, by: dict) -> set | None:
+        """Plan 111: the DP groups whose host restores this step's admission queued on this rank's stager (the groups
+        whose RestoreStager.added_by entry moved since the last planning), or None when every batch is to count as
+        this stager's (no tally kept: own marks and the diagnostics off, or a stager without one). A tally that does
+        not account for its slices (slices queued without a group, or for a group with no batch this step) turns the
+        rule off for good (today's rule from then on, logged: own_marks_off)."""
+        if self._rq_seen is None:
+            return None
+        tally = self.stager.added_by
+        adv = {g for g, v in tally.items() if self._rq_seen.get(g) != v}
+        self._rq_seen = dict(tally)
+        if None in adv or not adv <= set(by):
+            self._rq_seen, self.restore_own = None, False
+            self.restore_counters["own_marks_off"] += 1
+            self.log(f"prefill rank {self.rank}: restore stager slices of groups {sorted(adv, key=str)} with batches "
+                     f"of {sorted(by)} at step {self.step_no}: own restore marks off, every due batch drains")
+            return None
+        return adv
 
     def _restores_issued(self) -> None:
+        t = time.perf_counter()
+        nxt = self.step_no + 1
         if self.stager is not None:
-            self.stager.drain()  # normally empty: the between loop issued every slice
+            # plan 87: what the worker has not finished of the restores due at the next step (the rest go on in the
+            # next step's pieces), waited for here (the step's exposed restore time, step trace restore_issue_ms)
+            due = [b for q in self._rq_batches.values() for b in q if b[0] <= nxt and b[1] is not None]
+            # Plan 111 (restore_own) invariant: before step nxt's forward, every slice this rank's stager holds of a
+            # batch due at nxt is issued. A batch's mark is this stager's `added` right after its planning step's
+            # admission, so every slice the stager holds of it lies below its mark (slices issue in add order), and
+            # draining to the largest mark among the due batches this stager holds (b[4]: its tally moved for the
+            # batch's group in that step; an engine's split-layout stager holds only its own group's, a pooled
+            # store's may hold others') issues them all. A batch with no slice on this stager needs no wait here:
+            # the ranks whose stagers hold it drain it by the same rule. Batches not due keep going in the next
+            # steps' pieces, as their own ready step requires. Without restore_own (or for a stager whose holdings
+            # are unknown: b[4] True) every due batch's mark counts: today's rule, which also issues this rank's
+            # not-yet-due slices whenever another group's batch is due (forced: counted with restore_diag)
+            marks = [b[1] for b in due if b[4] or not self.restore_own]
+            plane = getattr(self.stager, "plane", None)
+            n0, b0 = self.stager.stats.get("slices", 0), plane.stats["busy_s"] if plane is not None else 0.0
+            i0 = getattr(self.stager, "issued", None) if self.restore_diag else None
+            if self.restore_max_steps <= 1:
+                self.stager.drain()
+            elif marks:
+                self.stager.drain(max(marks))
+            if i0 is not None:  # the slices this drain issued past the end of the due batches this stager holds
+                f = max(0, self.stager.issued - max([i0] + [b[1] for b in due if b[4]]))
+                self.restore_counters["forced_slices"] += f
+                self.restore_counters["forced_steps"] += f > 0
+            if plane is not None:
+                self.restore_tail[0] += self.stager.stats.get("slices", 0) - n0
+                self.restore_tail[1] += plane.stats["busy_s"] - b0
+            if hasattr(self.stager, "added"):
+                self.restore_counters["carried_slices"] += self.stager.added - self.stager.issued
+        if self.stager is not None:
             for tr in self.tries:
-                tr.host.release_restores()
-        self.restoring = set()
+                if tr.host is not None:
+                    tr.host.release_restores()
+            for g, q in self._rq_batches.items():
+                while q and q[0][0] <= nxt:
+                    q.popleft()
+                left = sum(b[2] for b in q)
+                self._rq_backlog[g] = min(max(0, self._rq_backlog[g] - self.restore_step_slices), left)
+                if self.tries[g].host is not None:  # the entries of restores not issued yet stay held
+                    self.tries[g].host.restoring.extend(he for b in q for he in b[3].get(g, ()))
+        self.restore_issue_s += time.perf_counter() - t
+
+    def _proactive_spill(self, admit_spilled: list[bool]) -> None:
+        """SPMD-deterministic keep-on-device pre-spill: for each DP group below `proactive_spill_free` total free
+        blocks (with no admission spill and no pending restore backlog this step), spill the shallowest unspilled
+        ancestor entry (or the leaf itself) of LRU unspilled leaves up to `proactive_spill_budget` global blocks
+        without evicting from `PrefixCache`. A copy takes only free host units or other redundant copies' (plan 99,
+        HostTier.spill no_drop): the first one skipped ends the group's copies for the step."""
+        watermark, budget = self.proactive_spill_free, self.proactive_spill_budget
+        if watermark <= 0 or budget <= 0:
+            return
+        for g in range(self.G):
+            tr = self.tries[g]
+            h = tr.host
+            if h is None or admit_spilled[g] or self._rq_backlog.get(g, 0) > 0:
+                continue
+            if sum(self.eng.alloc(g).free_counts()) >= watermark:
+                continue
+            idle = self.__dict__.get("_proactive_idle")
+            if idle is None:
+                idle = self._proactive_idle = [None] * self.G
+            sig = (tr.version, h.version, h.cap_units, tuple(he.seq for he in h.restoring),
+                   tuple(s.rid for s in self.waiting))
+            if idle[g] == sig:
+                continue
+            # Check `node.twin() is None` (not just `twin().entry is None`): under host_prune=True a pruned ancestor
+            # still holds live KV blocks on host (`twin()` alive, `entry` None), so re-spilling would ping-pong
+            # state-only writes with 0 new KV blocks. Compute `_targets` / `_host_targets` lazily so empty or idle
+            # scans never walk `self.waiting`. (The node reads are the trie's methods: PrefixCache.spill_candidates,
+            # twinned, untwinned_walk, entry_path, so the native tier, plan 114, runs them on its own nodes.)
+            cand = tr.spill_candidates(h.host_min)
+            if not cand:
+                idle[g] = sig
+                continue
+            keep = self._targets(g)
+            leaves = sorted((e for e in cand if e not in keep), key=lambda e: (e.last_used, e.seq))
+            if not leaves:
+                idle[g] = sig
+                continue
+            hkeep = None
+            used = 0
+            stop = False
+            for e in leaves:
+                if used >= budget or stop:
+                    break
+                while used < budget and not tr.twinned(e):
+                    # Walk upward from `e.node` to the first host-twinned ancestor (or root) and track the shallowest
+                    # eligible entry without allocating the full root path unless it actually fits within `budget`.
+                    anc, steps, anc_steps = tr.untwinned_walk(e, h.host_min)
+                    if anc is None:
+                        break
+                    delta = steps - anc_steps + 1
+                    if delta <= 0 or used + delta > budget:
+                        break
+                    if hkeep is None:
+                        hkeep = self._host_targets(g)
+                    b0 = h.counters["host_spilled_blocks"]
+                    if h.spill(tr.entry_path(anc), anc, protect=hkeep, cause="proactive", no_drop=True) is None:
+                        stop = True  # no room without a host-only entry's: none more this step
+                        break
+                    spilled = h.counters["host_spilled_blocks"] - b0
+                    used += max(delta, spilled)
+                    self.counters["proactive_spills"] += 1
+                    self.counters["proactive_spill_blocks"] += spilled
+            if used == 0:
+                idle[g] = sig
+            else:
+                idle[g] = None
 
     def idle(self) -> bool:
         return (not self.waiting and not self.exports and not self.exporting
@@ -497,11 +894,11 @@ class PDPrefillScheduler(AgentXScheduler):
 
     def begin_exports(self) -> list:
         """Async: launch this step's export rounds (every rank, the same replicated split: the exporting group's cores
-        launch). Spill (AsyncExport.spill): at most max_chunks units per core per step, a 64-block KV chunk one and a
-        new export's state slot one; the exports in flight continue first (FIFO), then new orders; an export larger
-        than what is left continues in the next steps' rounds, and an order waits for the next step only when not
-        even its state and one chunk fit. Without spill: every remaining order in one round (run_exports took those
-        over the chunk budget synchronously)."""
+        launch). Spill (AsyncExport.spill): at most max_chunks units per core per step (per DP group with the pool
+        profile's export_per_group), a 64-block KV chunk one and a new export's state slot one; the exports in flight
+        continue first (FIFO), then new orders; an export larger than what is left continues in the next steps'
+        rounds, and an order waits for the next step only when not even its state and one chunk fit. Without spill:
+        every remaining order in one round (run_exports took those over the chunk budget synchronously)."""
         if not self.exports and not self.exporting:
             return []
         ax = self.exporter_async
@@ -509,72 +906,142 @@ class PDPrefillScheduler(AgentXScheduler):
         if getattr(ax, "piece_s", 0.0):
             return self._xplan()
         t0 = time.perf_counter()
-        begun, units = [], ax.max_chunks
-        for e in self.exporting:
-            k = min(units, e.n - e.launched)
-            if k <= 0:
-                break
-            ax.more(e.b, k)
-            e.launched, e.rounds, units = e.launched + k, e.rounds + 1, units - k
-            begun.append(e)
-        while self.exports and (units >= 2 or not ax.spill):
-            rec = self.exports.pop(0)
-            s = self._take_ready(rec)
-            e = _Export(s, rec, max(1, ax.chunks(rec["c0"], s.req.seq_len)))  # the record's [c0, c1)
-            k = min(units - 1, e.n) if ax.spill else e.n
-            e.b = ax.begin(s, rec, k if ax.spill else None)
-            e.launched, e.rounds, units = k, 1, units - k - 1
-            begun.append(e)
-            if k < e.n:
-                self.exporting.append(e)
+        begun = []
+        if self.export_per_group and ax.spill:  # max_chunks units per DP group (each rank launches its own group's)
+            units_g = [ax.max_chunks] * self.G
+            for e in self.exporting:
+                g = e.s.req.group
+                k = min(units_g[g], e.n - e.launched)
+                if k <= 0:
+                    continue
+                ax.more(e.b, k)
+                e.launched, e.rounds, units_g[g] = e.launched + k, e.rounds + 1, units_g[g] - k
+                begun.append(e)
+            rest = []
+            for rec in self.exports:
+                s0 = self.ready.get(rec["rid"])
+                if s0 is not None and units_g[s0.req.group] < 2:
+                    rest.append(rec)
+                    continue
+                s = self._take_ready(rec)
+                g = s.req.group
+                e = _Export(s, rec, max(1, ax.chunks(rec["c0"], s.req.seq_len)))  # the record's [c0, c1)
+                k = min(units_g[g] - 1, e.n)
+                e.b = ax.begin(s, rec, k)
+                e.launched, e.rounds, units_g[g] = k, 1, units_g[g] - k - 1
+                begun.append(e)
+                if k < e.n:
+                    self.exporting.append(e)
+            self.exports = rest
+            used_units = self.G * ax.max_chunks - sum(units_g)
+            max_g_units = max(ax.max_chunks - u for u in units_g)
+        else:
+            units = ax.max_chunks
+            for e in self.exporting:
+                k = min(units, e.n - e.launched)
+                if k <= 0:
+                    break
+                ax.more(e.b, k)
+                e.launched, e.rounds, units = e.launched + k, e.rounds + 1, units - k
+                begun.append(e)
+            while self.exports and (units >= 2 or not ax.spill):
+                rec = self.exports.pop(0)
+                s = self._take_ready(rec)
+                e = _Export(s, rec, max(1, ax.chunks(rec["c0"], s.req.seq_len)))  # the record's [c0, c1)
+                k = min(units - 1, e.n) if ax.spill else e.n
+                e.b = ax.begin(s, rec, k if ax.spill else None)
+                e.launched, e.rounds, units = k, 1, units - k - 1
+                begun.append(e)
+                if k < e.n:
+                    self.exporting.append(e)
+            used_units = max_g_units = ax.max_chunks - units
         for e in begun:
             e.final = e.launched == e.n
         ms = 1e3 * (time.perf_counter() - t0)
         self.wall["export"] += ms / 1e3
         self.async_export["samples"]["launch_ms"].append(ms)
         self._ax = dict(step=self.step_no, exports=sum(e.final for e in begun), rounds=len(begun),
-                        units=ax.max_chunks - units, launch_ms=round(ms, 3))
+                        units=used_units, launch_ms=round(ms, 3))
+        if self.export_per_group and ax.spill:
+            self._ax["units_max_group"] = max_g_units
         return begun
 
     # ---- export2's final form (AsyncExport.piece_s > 0, plan 57 Job E): no export device work at the boundary; the
     # exporting group's ranks begin, launch and read back in time-boxed pieces between the step's region launches
     def _xplan(self) -> list:
         """The boundary's replicated plan, no launch: this step's round of each export in flight (FIFO), then new
-        orders, at most max_chunks units (a 64-block chunk one, a new export's state slot one). Every unreleased
-        export is in self.exporting until released, and in the returned list (its reads, finish and release run in
-        this step's pieces and retire)."""
+        orders, at most max_chunks units (a 64-block chunk one, a new export's state slot one). With the pool
+        profile's export_per_group the budget is max_chunks units per DP group (an order whose group has fewer than 2
+        units left waits for the next step, and later orders of other groups go on). Every unreleased export is in
+        self.exporting until released, and in the returned list (its reads, finish and release run in this step's
+        pieces and retire)."""
         ax = self.exporter_async
         t0 = time.perf_counter()
-        units, own = ax.max_chunks, getattr(ax.eng, "own", 0)
+        own = getattr(ax.eng, "own", 0)
         for e in self.exporting:
             e.plan = 0
-        for e in self.exporting:
-            if e.final:
-                continue
-            k = min(units, e.n - e.launched)
-            if k <= 0:
-                break
-            e.plan, e.launched, e.rounds, units = k, e.launched + k, e.rounds + 1, units - k
-            e.todo = k if e.local else 0
-        while self.exports and units >= 2:
-            rec = self.exports.pop(0)
-            s = self._take_ready(rec)
-            e = _Export(s, rec, max(1, ax.chunks(rec["c0"], s.req.seq_len)))  # the record's [c0, c1)
-            k = min(units - 1, e.n)
-            e.plan, e.launched, e.rounds, units = k, k, 1, units - k - 1
-            e.local = s.req.group == own
-            e.fresh, e.todo = e.local, k if e.local else 0
-            self.exporting.append(e)
+        if self.export_per_group:
+            units_g = [ax.max_chunks] * self.G
+            for e in self.exporting:
+                if e.final:
+                    continue
+                g = e.s.req.group
+                k = min(units_g[g], e.n - e.launched)
+                if k <= 0:
+                    continue
+                e.plan, e.launched, e.rounds, units_g[g] = k, e.launched + k, e.rounds + 1, units_g[g] - k
+                e.todo = k if e.local else 0
+            rest = []
+            for rec in self.exports:
+                s0 = self.ready.get(rec["rid"])
+                if s0 is not None and units_g[s0.req.group] < 2:
+                    rest.append(rec)
+                    continue
+                s = self._take_ready(rec)
+                g = s.req.group
+                e = self._xnew(s, rec)  # the record's [c0, c1) (plan 96: its device chunks)
+                k = min(units_g[g] - 1, e.n)
+                e.plan, e.launched, e.rounds, units_g[g] = k, k, 1, units_g[g] - k - 1
+                e.local = g == own
+                e.fresh, e.todo = e.local, k if e.local else 0
+                self.exporting.append(e)
+            self.exports = rest
+            used_units = self.G * ax.max_chunks - sum(units_g)
+            max_g_units = max(ax.max_chunks - u for u in units_g)
+        else:
+            units = ax.max_chunks
+            for e in self.exporting:
+                if e.final:
+                    continue
+                k = min(units, e.n - e.launched)
+                if k <= 0:
+                    break
+                e.plan, e.launched, e.rounds, units = k, e.launched + k, e.rounds + 1, units - k
+                e.todo = k if e.local else 0
+            while self.exports and units >= 2:
+                rec = self.exports.pop(0)
+                s = self._take_ready(rec)
+                e = self._xnew(s, rec)  # the record's [c0, c1) (plan 96: its device chunks)
+                k = min(units - 1, e.n)
+                e.plan, e.launched, e.rounds, units = k, k, 1, units - k - 1
+                e.local = s.req.group == own
+                e.fresh, e.todo = e.local, k if e.local else 0
+                self.exporting.append(e)
+            used_units = max_g_units = ax.max_chunks - units
         for e in self.exporting:
             e.final = e.launched == e.n
         ms = 1e3 * (time.perf_counter() - t0)
         self.wall["export"] += ms / 1e3
         self.async_export["samples"]["launch_ms"].append(ms)
         self._ax = dict(step=self.step_no, exports=sum(e.final and e.plan > 0 for e in self.exporting),
-                        rounds=sum(e.plan > 0 for e in self.exporting), units=ax.max_chunks - units,
+                        rounds=sum(e.plan > 0 for e in self.exporting), units=used_units,
                         launch_ms=round(ms, 3), in_flight=len(self.exporting))
+        if self.export_per_group:
+            self._ax["units_max_group"] = max_g_units
+        if self.host_export is not None:
+            self._ax["host_exports"] = sum(e.host is not None and e.rounds == 1 and e.plan > 0 for e in self.exporting)
         self._xstart = self._xtick  # launches at ticks <= this one precede this step's regions on the device
-        self._xc = dict(launches=0, max_launch_s=0.0, read_s=0.0, launch_s=0.0)
+        self._xc = dict(launches=0, max_launch_s=0.0, read_s=0.0, launch_s=0.0, skips=0, join_s=0.0)
         return list(self.exporting)
 
     def _xlaunch_one(self, begun) -> bool:
@@ -584,7 +1051,9 @@ class PDPrefillScheduler(AgentXScheduler):
         for e in begun:
             if e.fresh or e.todo:
                 t0 = time.perf_counter()
-                if e.fresh:
+                if e.fresh and e.host is not None:  # plan 96: the begin starts the host rows' job too
+                    e.b, e.fresh = ax.begin(e.s, e.rec, 0, self._xtick, host=e.host), False
+                elif e.fresh:
                     e.b, e.fresh = ax.begin(e.s, e.rec, 0, self._xtick), False
                 else:
                     ax.launch(e.b, 1, self._xtick)
@@ -616,24 +1085,209 @@ class PDPrefillScheduler(AgentXScheduler):
                     return did, False
         return did, True
 
+    # ---- plan 96: host-sourced exports. Every decision here is replicated (the plan, the holds and their release);
+    # only the host job (begin .. join) is this rank's
+    def _xnew(self, s, rec) -> _Export:
+        """A new export of request s's [c0, c1). With host_export and a host restore whose leading c_h // 32 path
+        nodes are still in the trie (c_h > c0): the own blocks of [c0, c_h) come from those nodes' host units, the
+        entry `export_hold_of` names is held until the release (or a cancel), and in "served" mode the plan counts
+        the device chunks [c_h, c1) only."""
+        ax = self.exporter_async
+        c0, c1 = rec["c0"], s.req.seq_len
+        mode = self.host_export
+        path = getattr(s, "host_path", None) if mode is not None else None
+        if not path:
+            e = _Export(s, rec, max(1, ax.chunks(c0, c1)))  # the record's [c0, c1)
+            if mode is not None:
+                self._xcount(e, c0, c1, 0, 0)
+            e.t_plan, e.step_plan = time.perf_counter(), self.step_no
+            return e
+        tier = self.tries[s.req.group].host
+        k = tier.alive_prefix(path)
+        c_h = min(k * BLOCK, c1 // 4 * 4)  # c_h <= depth < c1 always (a restore leaves a token to compute)
+        lost = max(0, len(path) * BLOCK - max(c0, k * BLOCK))  # restored tokens of the span whose nodes went
+        if c_h > c0 and c0 % BLOCK == 0 and c_h % BLOCK == 0:
+            hold = tier.export_hold_of(path, k)
+            tier.hold_export(hold)
+            e = _Export(s, rec, max(1, ax.chunks(c_h, c1)))  # the device chunks [c_h, c1)
+            e.host, e.hold = dict(c_h=c_h, hbs=tier.path_hbs(path, c0 // BLOCK, c_h // BLOCK)), (tier, hold)
+            self._xcount(e, c0, c1, c_h - c0, lost)
+        else:
+            e = _Export(s, rec, max(1, ax.chunks(c0, c1)))
+            self._xcount(e, c0, c1, 0, lost)
+        e.t_plan, e.step_plan = time.perf_counter(), self.step_no
+        return e
+
+    def _xcount(self, e, c0: int, c1: int, host_tokens: int, lost: int) -> None:
+        """Plan 96's replicated counters, and the plan's running signature (the same on every rank of the pool)."""
+        hx = self.hx
+        h = e.host
+        hx["plan_sig"] = hash((hx["plan_sig"], e.s.rid, c0, c1, e.n, 0 if h is None else h["c_h"],
+                               () if h is None else tuple(h["hbs"])))
+        hx["exports"] += 1
+        hx["record_tokens"] += c1 - c0
+        if host_tokens:
+            hx["host_exports"] += 1
+            hx["host_tokens"] += host_tokens
+        if lost:  # restored tokens of the record's span whose host nodes went before the export (device path)
+            hx["short"] += 1
+            hx["lost_tokens"] += lost
+
+    # plan 149: the fence (__init__: HOST_EXPORT_FENCE, 0 without plan 96), its counters (None without plan 96) and
+    # the kind of the join _xdue just found due ("forced", "alone" or None: plan 96's rule), for _xjoin's counters
+    hx_fence = 0
+    hxf = None
+    _xjk = None
+
+    def _xjoin(self, e) -> None:
+        """Wait for e's host job (this rank's; exposed: the caller's step waits). Plan 149: the join's kind (_xdue) in
+        hxf's counters; a forced join ends the wait its skips avoided."""
+        ax = self.exporter_async
+        if e.b is None or not ax.host_busy(e.b):
+            return
+        t0 = time.perf_counter()
+        ax.host_join(e.b)
+        d = time.perf_counter() - t0
+        hx = self.hx
+        hx["joins"] += 1
+        hx["join_s"] += d
+        hx["max_join_s"] = max(hx["max_join_s"], d)
+        self._xc["read_s"] += d
+        f = self.hxf
+        if f is not None:
+            self._xc["join_s"] += d
+            if self._xjk is not None:
+                f[self._xjk + "_joins"] += 1
+                f[self._xjk + "_join_s"] += d
+            if e.t_skip:  # its skips let the step go on until this join
+                f["waits_avoided_s"] += t0 - e.t_skip
+                e.t_skip, e.hj = 0.0, None
+
+    def _xfence(self) -> int:
+        """Plan 149's fence in force: hx_fence with an agree; 0 without one (a single-process pool's deterministic
+        rule releases a final export at the step after its last round, so its host job is due there: plan 96's)."""
+        return self.hx_fence if self.agree is not None else 0
+
+    def _xdue(self, e, all_items: bool) -> bool:
+        """Plan 96: a final host-sourced export's host job is due (this drain joins it) when its record is: in a step
+        without rows (all_items), or in the step after its last round (the agree deferred it once). Plan 149 (fence
+        n = _xfence() > 0): only after n more deferrals; until then a running job runs on (hxf skips) and the agree
+        releases the export at the first retire every rank has written its record. Fence 0: plan 96's rule."""
+        self._xjk = "alone" if all_items else None
+        if all_items:
+            return True
+        if not e.deferred:
+            return False
+        n = self._xfence()
+        if e.deferred > n:
+            if n:
+                self._xjk = "forced"
+            return True
+        if self.hxf is not None and self.exporter_async.host_busy(e.b):
+            self.hxf["skips"] += 1
+            self._xc["skips"] += 1
+            if not e.t_skip:  # the wait plan 96's rule would start here ends at its job's end (t_end)
+                e.t_skip, e.hj = time.perf_counter(), getattr(e.b.get("packer"), "hjob", None)
+        return False
+
+    def _xfence_book(self, cand, done, cj: int, step_ms, agree_ms: float) -> None:
+        """Plan 149's counters at a retire (hxf): the host-sourced exports deferred, each release's deferrals (the
+        release lag in steps: samples "defer_steps"), the wait the skips avoided up to the job's end, and the carrying
+        step's class (cj: a deferred host-sourced export was due at its drain under plan 96's rule) with its time from
+        the launch to the retire's end; this step's trace row: can_join, fence_skips, join_ms."""
+        f = self.hxf
+        if f is None:
+            return
+        gone = {id(e) for e in done}
+        f["deferrals"] += sum(1 for e in cand if e.host is not None and id(e) not in gone)
+        t = time.perf_counter()
+        lag = self.async_export["samples"]["defer_steps"]
+        for e in done:
+            lag.append(e.deferred)
+            if e.host is not None:
+                f["fenced"] += e.deferred > 1
+                f["max_deferred"] = max(f["max_deferred"], e.deferred)
+            if e.t_skip:  # skipped and never joined: its job ended by itself (t_end; the fake's: now)
+                f["waits_avoided"] += 1
+                f["waits_avoided_s"] += max(0.0, (getattr(e.hj, "t_end", 0.0) or t) - e.t_skip)
+                e.t_skip, e.hj = 0.0, None
+        if step_ms is not None:
+            k = "cj" if cj else "other"
+            f[k + "_steps"] += 1
+            f[k + "_ms"] += step_ms + agree_ms
+        self._ax.update(can_join=cj, fence_skips=self._xc["skips"], join_ms=round(1e3 * self._xc["join_s"], 3))
+
+    def _fence_stats(self) -> dict | None:
+        """Plan 149's counters (hxf) with the two step classes' mean ms (launch -> retire end) and their gap, and
+        the rows per carrying step (prefill_tokens / carrying_steps: the rows kill line)."""
+        f = self.hxf
+        if f is None:
+            return None
+        out = {k: round(v, 4) if isinstance(v, float) else v for k, v in f.items()}
+        c = self.counters
+        rows, steps = c.get("prefill_tokens", 0), c.get("prefill_carrying_steps", 0)
+        out.update(prefill_tokens=rows, carrying_steps=steps, rows_per_step=round(rows / steps, 3) if steps else None)
+        cj = f["cj_ms"] / f["cj_steps"] if f["cj_steps"] else None
+        ot = f["other_ms"] / f["other_steps"] if f["other_steps"] else None
+        out.update(cj_mean_ms=None if cj is None else round(cj, 3), other_mean_ms=None if ot is None else round(ot, 3),
+                   gap_ms=None if cj is None or ot is None else round(cj - ot, 3))
+        return out
+
+    def _xreleased(self, done) -> None:
+        """The released exports: plan 96's holds end (every rank, the same step); hold time samples (plan -> release)
+        of every export."""
+        if not done:
+            return
+        t = time.perf_counter()
+        sm = self.async_export["samples"]
+        hm, hs = sm.get("hold_ms"), sm.get("hold_steps")
+        for e in done:
+            if e.hold is not None:
+                tier, he = e.hold
+                tier.release_export(he)
+                e.hold = None
+            if hm is not None and hs is not None:
+                hm.append(1e3 * (t - e.t_plan))
+                hs.append(self.step_no - e.step_plan)
+
+    def _xcancel(self, drop) -> None:
+        """Cancelled exports (apply): stop and wait for this rank's host jobs (nothing reads their host units or
+        writes their extents afterwards), then end their holds (every rank)."""
+        ax = self.exporter_async
+        for e in drop:
+            if e.local and e.b is not None and e.host is not None:
+                ax.cancel(e.b)
+            if e.hold is not None:
+                tier, he = e.hold
+                tier.release_export(he)
+                e.hold = None
+                self.hx["cancelled"] += 1
+
+    def _xbusy(self, e) -> bool:
+        """e's packer has launched items not read yet."""
+        return bool(e.b["packer"].pending())
+
     def _xpending(self, begun) -> bool:
-        return any(e.local and (e.fresh or e.todo or (e.b is not None and "packer" in e.b and e.b["packer"].pending()))
+        return any(e.local and (e.fresh or e.todo or (e.b is not None and "packer" in e.b and self._xbusy(e)))
                    for e in begun)
 
     def _xpiece(self, begun, budget_s: float) -> bool:
         """One between piece: at most one planned launch first, then reads for the rest of budget_s: the items
         carried from earlier steps (they must be read in this step), then this step's whose launch a waited region
         follows (lag + 1 between calls later: the region waited at each call is lag regions back). True while this
-        rank has export work left in the step (ready or not)."""
+        rank has export work left in the step (ready or not).
+
+        The reads run on the launch thread, so a piece never combines a launch tick (~0.2 ms) with a D2H read: early
+        ticks L3..L23 stay purely async launches so `prefill_wait_lag` never drains and NeuronCores are never starved,
+        and subsequent read ticks each perform at most one bulk D2H item (<= ~1.5 ms < layer device time)."""
         self._xtick += 1
         t0 = time.perf_counter()
         did = self._xlaunch_one(begun)
-        left = not did or time.perf_counter() - t0 < budget_s
-        if left:
+        if not did:
             did, left = self._xread(begun, self._xstart, t0, budget_s, did)
-        if left:
-            lag = getattr(self.eng, "prefill_wait_lag", 0) or 0
-            self._xread(begun, max(self._xstart, self._xtick - lag - 1), t0, budget_s, did)
+            if left:
+                lag = getattr(self.eng, "prefill_wait_lag", 0) or 0
+                self._xread(begun, max(self._xstart, self._xtick - lag - 1), t0, budget_s, did)
         self._xfinish(begun)
         return self._xpending(begun)
 
@@ -650,6 +1304,8 @@ class PDPrefillScheduler(AgentXScheduler):
                 while ax.ready(e.b, upto):
                     ax.piece(e.b, float("inf"), upto)
                 self._xc["read_s"] += time.perf_counter() - t1
+                if e.host is not None and e.final and self._xdue(e, all_items):  # plan 96: its host rows are due
+                    self._xjoin(e)  # when its record is: the step after its last round (or a step without rows)
         self._xfinish(begun)
 
     def _xfinish(self, begun) -> None:
@@ -658,7 +1314,7 @@ class PDPrefillScheduler(AgentXScheduler):
         ax = self.exporter_async
         for e in begun:
             if (e.final and e.local and not e.done and not e.fresh and not e.todo and e.b is not None
-                    and not e.b["packer"].pending()):
+                    and not self._xbusy(e) and not (e.host is not None and ax.host_busy(e.b))):
                 e.nbytes = ax.finish(e.s, e.rec, e.b)
                 e.b, e.done = None, True
 
@@ -668,8 +1324,11 @@ class PDPrefillScheduler(AgentXScheduler):
         next step's retire (their reads are due in that step). Without `agree` (a single-process pool: its ranks step
         one after another) the rule is deterministic instead: a final export is released at the step after its last
         round, or at once after a step without rows (alone: everything was read)."""
+        if self._xfence():  # plan 149: a host job done since the drain writes its record now (no wait): released here
+            self._xfinish(begun)
         t0 = time.perf_counter()
         cand = [e for e in begun if e.final]
+        cj = 0 if self.hxf is None else sum(1 for e in cand if e.host is not None and e.deferred)  # plan 149's class
         mine = [1 if (e.done or not e.local) else 0 for e in cand]
         flags = mine
         if cand:
@@ -687,6 +1346,8 @@ class PDPrefillScheduler(AgentXScheduler):
         for e in cand:
             if not any(e is d for d in done):
                 e.deferred += 1
+        self._xfence_book(cand, done, cj, step_ms, ms)  # plan 149's counters (with plan 96 on)
+        self._xreleased(done)  # plan 96's holds end; every export's hold time
         out = self._release_exported([(e.s, e.nbytes) for e in done])
         gone = {id(e) for e in done}
         self.exporting = [e for e in self.exporting if id(e) not in gone]
@@ -701,8 +1362,7 @@ class PDPrefillScheduler(AgentXScheduler):
         if step_ms is not None:
             ax["samples"]["step_ms"].append(step_ms)
         c = self._xc
-        carried = sum(e.b["packer"].pending() for e in self.exporting if e.local and e.b is not None
-                      and "packer" in e.b)
+        carried = sum(self._xbusy(e) for e in self.exporting if e.local and e.b is not None and "packer" in e.b)
         self._ax.update(barrier_ms=round(ms, 3), step_ms=None if step_ms is None else round(step_ms, 3),
                         bytes=sum(e.nbytes or 0 for e in done), released=len(done), deferred=len(cand) - len(done),
                         finish_ms=round(1e3 * (c["launch_s"] + c["read_s"]), 3),
@@ -815,11 +1475,12 @@ class PDPrefillScheduler(AgentXScheduler):
         W, Tw = self.W, self.window
         k, eos = self.eng.cfg.ngram_size - 1, self.eng.cfg.eos_token_id
         adv = {id(s): n for s, gg, n in segs if gg == g}
+        nxt_step = self.step_no + 1
         out, w = [], 0
         for s in self.running[g]:
             if w >= W:
                 break
-            if not s.in_prefill or s.rid in self.restoring:
+            if not s.in_prefill or self.restoring.get(s.rid, 0) > nxt_step:
                 continue
             d = s.done_prompt + adv.get(id(s), 0)
             if d >= len(s.prompt):
@@ -831,29 +1492,95 @@ class PDPrefillScheduler(AgentXScheduler):
                 ctx = ([eos] * k + list(s.prompt[max(0, a - k):a]))[-k:]
                 out.append((w, s.prompt[a:min(a + Tw, d + n)], ctx))
                 w += 1
+        if w < W and self.waiting:
+            defer = self.stager is not None
+            for s in self.waiting:
+                if w >= W:
+                    break
+                if s.target != g:
+                    continue
+                m = s.memo.get(g)
+                d_dev = m[1].depth if (m is not None and m[1] is not None) else 0
+                d_host = m[3].depth if (m is not None and m[3] is not None) else 0
+                use_host = d_host > 0 and self.host_gain_ok(d_host, d_dev)
+                if defer and use_host:  # host restore admitted on nxt_step computes on nxt_step + 1 or later
+                    continue
+                d = d_host if use_host else d_dev
+                if d >= len(s.prompt):
+                    continue
+                S = snapshot_depth(len(s.prompt))
+                end = S if (S > d and S - d >= self.min_snapshot_gain) else len(s.prompt)
+                n = min(end - d, (W - w) * Tw)
+                for a in range(d, d + n, Tw):
+                    ctx = ([eos] * k + list(s.prompt[max(0, a - k):a]))[-k:]
+                    out.append((w, s.prompt[a:min(a + Tw, d + n)], ctx))
+                    w += 1
         return out
 
     # ------------------------------------------------------------------------------------------ one step
     def step(self, records) -> StepInfo | None:
+        """One boundary and one window step, in order: records, exports, admission and composition (`_sx_begin`),
+        the step (`_sx_launch`: Engine.prefill_windows, its async exports and restores in the between pieces), the
+        export drain, the restore drain, the export retire, the after-chunk bookkeeping (`_sx_book`) and the step's
+        trace (`_sx_finish`)."""
+        st = self._sx_begin(records)
+        if st is None:
+            return None
+        self._sx_launch(st)
+        self._sx_drain(st)
+        self._sx_restores(st)
+        self._sx_retire(st)
+        self._sx_book(st)
+        return self._sx_finish(st)
+
+    def _sx_begin(self, records):
+        """The boundary up to the composition: apply the records, the exports (sync and async plans), admission, the
+        restores' plan, the proactive spill, the leader's events, the windows. A step without
+        rows ends here (its exports drained alone, its restores issued): None. Else the step's context."""
         eng, emit = self.eng, self.emit
-        t_start = time.perf_counter()
-        cpu0 = time.process_time()
-        aw0 = dict(self.admit_wall)
-        host0 = self._host_counts()
-        ru0 = resource.getrusage(resource.RUSAGE_SELF)
-        ex0 = self._export_counts()
+        st = _Sx()
+        st.t_start = time.perf_counter()
+        st.cpu0 = time.process_time()
+        st.aw0 = dict(self.admit_wall)
+        st.host0 = self._host_counts()
+        st.ri0, st.rs0 = self.restore_issue_s, self._stager_snap()
+        st.rf0 = self.restore_counters.get("forced_slices", 0)
+        st.rt0 = list(self.restore_tail)
+        st.ru0 = resource.getrusage(resource.RUSAGE_SELF)
+        st.ex0 = self._export_counts()
         self.step_no += 1
-        cancelled = self.apply(records)
+        st.step_no = self.step_no
+        if self.census_clock is not None:
+            self.census_clock.mark(self.step_no)
+        fl = st.fl = getattr(eng, "flight", None)  # the rank's flight record (service/flight.py), None without one
+        if fl is not None:
+            fl.step(self.step_no, "apply")
+        cancelled = st.cancelled = self.apply(records)
         t_x0 = time.perf_counter()
+        if fl is not None:
+            fl.stage("exports")
         exported = self.run_exports()
-        begun = self.begin_exports() if self.exporter_async is not None else []
-        export_s = time.perf_counter() - t_x0
-        n_exports = len(exported) + len(begun)
+        begun = st.begun = self.begin_exports() if self.exporter_async is not None else []
+        st.export_s = time.perf_counter() - t_x0
+        st.n_exports = len(exported) + len(begun)
         if self.stager is not None:
             self.stager.new_step()
-        admitted = self.admit()
+        if fl is not None:
+            fl.stage("admit")
+        if self.stager is not None:  # restores ready from this step on compute now
+            self.restoring = {rid: r for rid, r in self.restoring.items() if r > self.step_no and rid in self.live}
+        held0 = {g: len(tr.host.restoring) for g, tr in enumerate(self.tries)
+                 if tr.host is not None and self.stager is not None}
+        spills0 = ([tr.host.counters["host_spills"] if tr.host is not None else 0 for tr in self.tries]
+                   if self.proactive_spill_free else None)
+        admitted = st.admitted = self.admit()
         if self.stager is not None:  # replicated: every rank defers the same requests
-            self.restoring = {rid for rid, _, _ in admitted if self.live[rid].adm["host"]}
+            self._plan_restores([rid for rid, _, _ in admitted if self.live[rid].adm["host"]], held0)
+        if spills0 is not None:
+            self._proactive_spill([
+                tr.host is not None and tr.host.counters["host_spills"] > spills0[g]
+                for g, tr in enumerate(self.tries)
+            ])
         if emit is not None:
             t = self.clock()
             if cancelled:
@@ -862,9 +1589,10 @@ class PDPrefillScheduler(AgentXScheduler):
                 emit("exported", exported, t)
             if admitted:  # (rid, group, cached, admission detail: Seq.adm) -> the router -> requests.jsonl `place`
                 emit("admit", [(rid, g, d, self.live[rid].adm) for rid, g, d in admitted], t)
-        windows, follow, sampling, segs = self.compose_windows()
-        xmode = bool(begun) and bool(getattr(self.exporter_async, "piece_s", 0.0))  # export2's final form
-        if not segs:
+        st.exported = exported
+        st.windows, st.follow, st.sampling, st.segs = self.compose_windows()
+        st.xmode = xmode = bool(begun) and bool(getattr(self.exporter_async, "piece_s", 0.0))  # export2's final form
+        if not st.segs:
             if begun:  # no step to overlap: read back and pack now (all of it exposed; not a step's sample)
                 if xmode:
                     t_d = time.perf_counter()
@@ -880,33 +1608,57 @@ class PDPrefillScheduler(AgentXScheduler):
                     emit("exported", done, self.clock())
             self._restores_issued()
             return None
+        return st
+
+    def _sx_launch(self, st) -> None:
+        """The step: Engine.prefill_windows, with the async exports' and restores' pieces between its region
+        launches."""
+        eng = self.eng
         c = self.counters
         c["steps"] += 1
-        info = StepInfo()
+        fl, begun, segs, windows, follow, sampling = st.fl, st.begun, st.segs, st.windows, st.follow, st.sampling
+        xmode = st.xmode
+        if fl is not None:
+            fl.stage("prefill", f"segs {len(segs)} reqs {len({id(x[0]) for x in segs})}")
+        info = st.info = StepInfo()
         info.t_exec = time.perf_counter()
-        launches0 = eng.launches if self.trace else 0
+        st.launches0 = eng.launches if self.trace else 0
         eng.forwards = []
         for s, g, n in segs:
             eng.alloc(g).assert_writable(s.req, s.req.seq_len, s.req.seq_len + n)
         kw = dict(follow=follow, sampling=sampling) if self.mtp or sampling else {}
-        between_s = [0.0]
+        between_s = st.between_s = [0.0]
         between = None
-        rs = self.stager if self.stager is not None and self.stager.pending else None
-        xp = dict(pieces=0, max_s=0.0, exposed_s=0.0, after=False)  # export2 pieces of this step
+        rs = st.rs = self.stager if self.stager is not None and self.stager.pending else None
+        xp = st.xp = dict(pieces=0, max_s=0.0, exposed_s=0.0, after=False, post=False)  # export2 pieces of this step
         if begun or rs is not None:  # the gathers launched at the boundary are read back and packed while this step
             nxt = [0]  # runs, between the step's region launches (Engine.HostPieces: True while work remains): one
             # export per piece, or (export2: AsyncExport.piece_s) time-boxed pieces at tensor granularity; then the
             # step's async host restores, one slice per piece (RestoreStager pacing)
             piece_s = getattr(self.exporter_async, "piece_s", 0.0) if begun else 0.0
             xmore = [xmode]  # export2's final form: this rank's export pieces (launches and reads) of the step
-            turn = [0]
+            # plan 87: the stager (host-plane worker) costs a piece only its scatter launches and never waits for the
+            # worker, so it runs at the head of every piece and takes no turn from the exports
+
+            last_n = [None]  # Engine.launches at the previous call
+
+            def rs_more() -> bool:  # restores keep the pieces coming while the step runs, not after its launches
+                return rs is not None and rs.pending and not (xp["after"] or xp["post"])
 
             def between():
                 if rs is not None:
+                    # j314: Engine.prefill_windows calls between() in a loop after its launches while it returns
+                    # True; no launch since the previous call = that loop. The stager then stops asking for pieces
+                    # (rs_more): polling it there took the GIL from its worker (~200 ms per slice instead of ~15)
+                    # and held the step open for seconds; _restores_issued drains instead, blocking on the worker
+                    n = getattr(eng, "launches", None)
+                    xp["post"] = n is not None and n == last_n[0]
+                    last_n[0] = n
                     rs.tick()
+                    if rs.pending:
+                        rs.piece()
                 t_b = time.perf_counter()
-                if xmore[0] and not (rs is not None and rs.pending and turn[0] % 2):
-                    turn[0] += 1  # with async restores pending: every other call is theirs
+                if xmore[0]:
                     xmore[0] = self._xpiece(begun, piece_s)
                     d = time.perf_counter() - t_b
                     between_s[0] += d
@@ -916,10 +1668,7 @@ class PDPrefillScheduler(AgentXScheduler):
                         xp["exposed_s"] += d
                     return True
                 if xmode:
-                    turn[0] += 1
-                    if rs is not None and rs.pending:
-                        rs.piece()
-                    return xmore[0] or (rs is not None and rs.pending)
+                    return xmore[0] or rs_more()
                 if nxt[0] < len(begun):
                     if piece_s:
                         self.export_piece(begun, nxt, piece_s)
@@ -935,20 +1684,19 @@ class PDPrefillScheduler(AgentXScheduler):
                     if nxt[0] == len(begun):
                         self._finished_exports(begun, between_s[0])
                         nxt[0] += 1  # recorded once
-                elif rs is not None:
-                    rs.piece()
-                return nxt[0] < len(begun) or (rs is not None and rs.pending)
+                return nxt[0] < len(begun) or rs_more()
             kw["between"] = between
-        prof = self.prof if self.prof is not None and self.prof["state"] in ("pending", "on") else None
+        st.between = between
+        prof = st.prof = self.prof if self.prof is not None and self.prof["state"] in ("pending", "on") else None
         if prof is not None and prof["state"] == "pending":
             self._profile_start(prof)
-        prof_on = prof is not None and prof["state"] == "on"
-        regions = self.region_every > 0 and (c["prefill_carrying_steps"] + 1) % self.region_every == 0
+        prof_on = st.prof_on = prof is not None and prof["state"] == "on"
+        regions = st.regions = self.region_every > 0 and (c["prefill_carrying_steps"] + 1) % self.region_every == 0
         if regions:
             eng.region_trace = []
         if getattr(eng, "ple_prefetch_on", False):  # the engine embeds them while this step runs (PLE prefetch)
             eng.ple_next = self.predict_windows(segs, eng.own)
-        t_pw, ns_pw = time.perf_counter(), time.monotonic_ns()
+        st.t_pw, st.ns_pw = time.perf_counter(), time.monotonic_ns()
         try:
             eng.prefill_windows(windows, **kw)
         except BaseException:
@@ -956,54 +1704,82 @@ class PDPrefillScheduler(AgentXScheduler):
                 self._profile_stop(prof, error="the profiled step raised")
             raise
         finally:
-            rtr = eng.region_trace if regions else None
+            st.rtr = eng.region_trace if regions else None
             if regions:
                 eng.region_trace = None
+        st.fwd_recs = eng.forwards
+        st.bs = getattr(eng, "build_split", None) or {}  # Engine.prefill_windows' input-build split (stubs: none)
+        st.mtp_front = getattr(eng, "mtp_front_last", None)
+
+    def _sx_drain(self, st) -> None:
+        """After the step's launches: export2's drain (the launches and reads due in this step), or the rest of the
+        older export pieces."""
+        between, xmode, begun, between_s, xp = st.between, st.xmode, st.begun, st.between_s, st.xp
         if between is not None and xmode:  # export2's final form: what is due in this step (exposed), then restores
             t_d = time.perf_counter()
             self._xdrain(begun)
             d = time.perf_counter() - t_d
             between_s[0] += d
             xp["exposed_s"] += d
-            while rs is not None and rs.pending:
-                rs.piece()
+            # the restores left go in _restores_issued's drain (unpaced)
         elif between is not None:  # an engine that called it once (or not at all): the rest now, before the release
             xp["after"] = True
             while between():
                 pass
+
+    def _sx_restores(self, st) -> None:
+        """The restore drain (RestoreStager: what is due at the next step) and the held host entries' release."""
         self._restores_issued()
-        t_pw1 = time.perf_counter()
-        c["prefill_steps"] += 1
-        if begun:
-            self._ax.update(pieces=xp["pieces"], max_piece_ms=round(1e3 * xp["max_s"], 3),
-                            exposed_ms=round(1e3 * xp["exposed_s"], 3))
-            ax = self.async_export
-            ax["pieces"] += xp["pieces"]
-            ax["max_piece_ms"] = max(ax["max_piece_ms"], 1e3 * xp["max_s"])
-            ax["exposed_s"] += xp["exposed_s"]
-            ax["samples"]["exposed_ms"].append(1e3 * xp["exposed_s"])
-            ax["samples"]["pieces"].append(xp["pieces"])
-            step_ms_x = 1e3 * (time.perf_counter() - info.t_exec)
-            done = self._xretire(begun, step_ms_x) if xmode else self.retire_exports(begun, step_ms_x)
-            exported = exported + done
-            if emit is not None and done:
-                emit("exported", done, self.clock())
-        t = self.clock()
-        ready = []
-        cw0 = dict(self.chunk_wall)
+        st.t_pw1 = time.perf_counter()
+        self.counters["prefill_steps"] += 1
+
+    def _sx_retire(self, st) -> None:
+        """The exports' retire (export2: one agree of flags over the pool's ranks; then the releases)."""
+        begun, xp, emit = st.begun, st.xp, self.emit
+        if not begun:
+            return
+        self._ax.update(pieces=xp["pieces"], max_piece_ms=round(1e3 * xp["max_s"], 3),
+                        exposed_ms=round(1e3 * xp["exposed_s"], 3))
+        ax = self.async_export
+        ax["pieces"] += xp["pieces"]
+        ax["max_piece_ms"] = max(ax["max_piece_ms"], 1e3 * xp["max_s"])
+        ax["exposed_s"] += xp["exposed_s"]
+        ax["samples"]["exposed_ms"].append(1e3 * xp["exposed_s"])
+        ax["samples"]["pieces"].append(xp["pieces"])
+        step_ms_x = 1e3 * (time.perf_counter() - st.info.t_exec)
+        done = self._xretire(begun, step_ms_x) if st.xmode else self.retire_exports(begun, step_ms_x)
+        st.exported = st.exported + done
+        if emit is not None and done:
+            emit("exported", done, self.clock())
+
+    def _sx_book(self, st) -> None:
+        """The after-chunk bookkeeping: each segment's progress, its cut points and snapshots (their device copies
+        launch here, behind the step), and the requests whose prompt is done become ready."""
+        st.t = self.clock()
+        st.cw0 = dict(self.chunk_wall)
         t_ac = time.perf_counter()
-        for s, g, n in segs:
+        st.ready_seqs = []
+        for s, g, n in st.segs:
             s.done_prompt += n
             self._after_chunk(s)
             if not s.in_prefill:
                 r = s.req
                 assert r.seq_len == len(s.prompt), (s.rid, r.seq_len, len(s.prompt))
                 self.ready[s.rid] = s
-                ready.append((s.rid, g, len(s.prompt), int(r.next_tok), [int(x) for x in (r.drafts or [])],
-                              s.depth))
-        ac_s = time.perf_counter() - t_ac
+                st.ready_seqs.append((s, g))
+        st.ac_s = time.perf_counter() - t_ac
+
+    def _sx_finish(self, st) -> StepInfo:
+        """The leader's `prefilled` event (y1 / d1: the step's read-back), the step trace row, the region timeline,
+        the profile's stop, the rank rows (and every RANK_GATHER_EVERY carrying steps their all_gather)."""
+        eng, emit, c = self.eng, self.emit, self.counters
+        segs, windows, info = st.segs, st.windows, st.info
+        ready = []
+        for s, g in st.ready_seqs:
+            r = s.req
+            ready.append((s.rid, g, len(s.prompt), int(r.next_tok), [int(x) for x in (r.drafts or [])], s.depth))
         if ready and emit is not None:
-            emit("prefilled", ready, t)
+            emit("prefilled", ready, st.t)
         info.t_end = time.perf_counter()
         c["ready"] += len(ready)
         c["prefill_carrying_steps"] += 1
@@ -1014,9 +1790,10 @@ class PDPrefillScheduler(AgentXScheduler):
         c["windows"] += self.G * self.W
         c["windows_used"] += used
         self.wall["prefill_carrying"] += info.t_end - info.t_exec
-        self.wall["sched"] += info.t_exec - t_start - export_s
+        self.wall["sched"] += info.t_exec - st.t_start - st.export_s
         ends = [s.done_prompt for s, _, _ in segs]  # advanced above: each segment's end
         bucket = getattr(eng, "_ctx_bucket", None)
+        host0 = st.host0
         host1 = self._host_counts()
         chips = [[0, 0, 0] for _ in range(self.G)]
         for s, g, n in segs:
@@ -1024,23 +1801,27 @@ class PDPrefillScheduler(AgentXScheduler):
             ch[0] += 1
             ch[1] += n
             ch[2] = max(ch[2], s.done_prompt)
-        fw = {f.get("phase"): f for f in eng.forwards or []}
+        fw = {f.get("phase"): f for f in st.fwd_recs or []}
         tgt, mtp = fw.get("prefill") or {}, fw.get("mtp_prefill") or {}
-        bs = getattr(eng, "build_split", None) or {}  # Engine.prefill_windows' input-build split (stubs: none)
-        ru1 = resource.getrusage(resource.RUSAGE_SELF)
+        bs = st.bs
+        ru0, ru1 = st.ru0, resource.getrusage(resource.RUSAGE_SELF)
         flt, mflt = ru1.ru_minflt - ru0.ru_minflt, ru1.ru_majflt - ru0.ru_majflt
-        ex1 = self._export_counts()
+        ex0, ex1 = st.ex0, self._export_counts()
         ex_mb, ex_ms = (ex1[0] - ex0[0]) / 1e6, 1e3 * (ex1[1] - ex0[1])
-        cw = self.chunk_wall
+        cw, cw0 = self.chunk_wall, st.cw0
+        aw0, aw1 = st.aw0, self.admit_wall
         n_gc, gc_s, gc_max = self.gc.take()
-        cpu_s = time.process_time() - cpu0
+        cpu_s = time.process_time() - st.cpu0
+        ri1 = self.restore_issue_s
+        t_pw, t_pw1, t_start, export_s = st.t_pw, st.t_pw1, st.t_start, st.export_s
+        between_s, prof, prof_on = st.between_s, st.prof, st.prof_on
         step_ms, pw_ms = _ms(info.t_end - info.t_exec), _ms(t_pw1 - t_pw)  # one rounding: pw_ms <= step_ms
         self.step_trace.append(dict(
-            step=self.step_no, t=round(t, 3), rows=rows, segs=len(segs), reqs=len({s.rid for s, _, _ in segs}),
+            step=st.step_no, t=round(st.t, 3), rows=rows, segs=len(segs), reqs=len({s.rid for s, _, _ in segs}),
             windows=used, ctx_max=max(ends), ctx_min=min(ends), bucket=bucket(max(ends)) if bucket else None,
             step_ms=step_ms,
             sched_ms=round(1e3 * (info.t_exec - t_start - export_s), 2), export_ms=round(1e3 * export_s, 2),
-            exports=n_exports, admitted=len(admitted), ready=len(ready), spill_blocks=host1[0] - host0[0],
+            exports=st.n_exports, admitted=len(st.admitted), ready=len(ready), spill_blocks=host1[0] - host0[0],
             spill_tokens=host1[1] - host0[1], restores=host1[2] - host0[2], restore_tokens=host1[3] - host0[3],
             C=tgt.get("C"), chips=chips, fwd_key=_fwd_key(eng, tgt.get("C")), pw_ms=pw_ms,
             build_ms=_ms(tgt["t0"] - t_pw) if "t0" in tgt else None, build_ple_ms=_r(bs.get("ple_ms")),
@@ -1052,45 +1833,80 @@ class PDPrefillScheduler(AgentXScheduler):
             export_host_ms=round(ex_ms, 3),
             tgt_launch_ms=_r(tgt.get("launch_ms")), tgt_wait_ms=_r(tgt.get("wait_ms")),
             mtp_launch_ms=_r(mtp.get("launch_ms")), mtp_wait_ms=_r(mtp.get("wait_ms")), between_ms=_ms(between_s[0]),
-            ac_ms=_ms(ac_s), ac_find_ms=_ms(cw["find"] - cw0["find"]), ac_evict_ms=_ms(cw["evict"] - cw0["evict"]),
+            ac_ms=_ms(st.ac_s), ac_find_ms=_ms(cw["find"] - cw0["find"]), ac_evict_ms=_ms(cw["evict"] - cw0["evict"]),
             ac_snapshot_ms=_ms(cw["snapshot"] - cw0["snapshot"]), ac_insert_ms=_ms(cw["insert"] - cw0["insert"]),
             cpu_ms=_ms(cpu_s), gc_n=n_gc, gc_ms=_ms(gc_s), gc_max_ms=_ms(gc_max),
             profile=prof["state"] if prof is not None else None,
-            restore_ms=_ms(self.admit_wall["host_restore"] - aw0["host_restore"]),
-            admit_evict_ms=_ms(self.admit_wall["evict"] - aw0["evict"])))
+            restore_ms=_ms(aw1["host_restore"] - aw0["host_restore"]),
+            admit_evict_ms=_ms(aw1["evict"] - aw0["evict"]),
+            mtp_front=st.mtp_front, restore_issue_ms=_ms(ri1 - st.ri0), **self._stager_delta(st.rs0),
+            **self._tail_delta(st.rs0, st.rt0), **self._boundary_delta()))
+        if self.place_census is not None:  # plan 102: the work bound to each group beside the rows it ran (the row)
+            self.place_census.step(self, self.step_trace[-1])
+        rtr = st.rtr
         if rtr is not None:
-            self.region_trace = dict(step=self.step_no, pw_ms=pw_ms, C=tgt.get("C"), fwd_key=_fwd_key(eng, tgt.get("C")),
-                                     events=[
+            self.region_trace = dict(step=st.step_no, pw_ms=pw_ms, C=tgt.get("C"),
+                                     fwd_key=_fwd_key(eng, tgt.get("C")), events=[
                 (e[0], e[1], e[2], e[3], _ms(e[4] - t_pw), _ms(e[5] - t_pw)) if e[0] == "R"
                 else (e[0], e[1], _ms(e[2] - t_pw), _ms(e[3] - t_pw)) for e in rtr])
         if prof_on and prof["state"] == "on":
-            self._prof_marks.append(("step", ns_pw, time.monotonic_ns(), self.step_no))
+            self._prof_marks.append(("step", st.ns_pw, time.monotonic_ns(), st.step_no))
             prof["done"] += 1
             if prof["done"] >= prof["steps"]:
                 self._profile_stop(prof)
-        self.rank_rows.append([self.step_no, pw_ms, step_ms, _ms(cpu_s), n_gc, _ms(gc_s), _ms(gc_max),
+        self.rank_rows.append([st.step_no, pw_ms, step_ms, _ms(cpu_s), n_gc, _ms(gc_s), _ms(gc_max),
                                self.gc.full[0], _ms(tgt["t0"] - t_pw) if "t0" in tgt else 0.0,
                                _ms(t_pw - t_start), _ms(between_s[0]),
-                               _ms(self.admit_wall["host_restore"] - aw0["host_restore"]),
-                               _ms(self.admit_wall["evict"] - aw0["evict"]), _ms(export_s),
-                               _r(bs.get("ple_ms")) or 0.0, _r(bs.get("h2d_ms")) or 0.0, _ms(ac_s),
+                               _ms(aw1["host_restore"] - aw0["host_restore"]),
+                               _ms(aw1["evict"] - aw0["evict"]), _ms(export_s),
+                               _r(bs.get("ple_ms")) or 0.0, _r(bs.get("h2d_ms")) or 0.0, _ms(st.ac_s),
                                _r(bs.get("ple_wait_ms")) or 0.0, _r(bs.get("ple_ids_ms")) or 0.0,
-                               _r(bs.get("ple_gather_ms")) or 0.0, _r(bs.get("ple_decode_ms")) or 0.0, flt, mflt,
+                               _r(bs.get("ple_gather_ms")) or 0.0, _r(bs.get("ple_decode_ms")) or 0.0, flt or 0,
+                               mflt or 0,
                                round(ex_mb, 3), round(ex_ms, 3)])
+        if self.restore_diag:  # plan 111: RESTORE_RANK_FIELDS
+            rf1 = self.restore_counters.get("forced_slices", 0)
+            self.rank_rows[-1] += [_ms(ri1 - st.ri0), float(rf1 - st.rf0)]
         if c["prefill_carrying_steps"] % RANK_GATHER_EVERY == 0:
             self._gather_ranks()
         info.n_dec = [0] * self.G
         info.n_pre = [sum(n for s, gg, n in segs if gg == g) for g in range(self.G)]
         info.emitted = 0
-        info.admitted = len(admitted)
-        info.cancelled = len(cancelled)
-        info.finished = len(exported)
+        info.admitted = len(st.admitted)
+        info.cancelled = len(st.cancelled)
+        info.finished = len(st.exported)
         if self.trace:
-            info.launches = eng.launches - launches0
-            info.forwards = eng.forwards
+            info.launches = eng.launches - st.launches0
+            info.forwards = st.fwd_recs
         else:
             info.launches, info.forwards = 0, None
         return info
+
+    # ------------------------------------------------------------------------------------------ coded host tier
+    def _codec_gather(self) -> None:
+        """Every rank's coded-store usage (one all_gather, every rank at the same carrying step); the leader asks the
+        router for a new cap when the controller wants one (host_codec_ctl.want_cap). Coded records only: raw ones
+        not yet encoded (a spill burst's backlog) are left out of both bytes."""
+        u = self.eng.host_codec_usage() or {}
+        row = [[float(u.get("phys_bytes", 0) - u.get("raw_phys_bytes", 0)),
+                float(u.get("logical_bytes", 0) - u.get("raw_bytes", 0)), float(u.get("overflow_bytes", 0)),
+                float(u.get("raw_records", 0))]]
+        per = [p[0] for p in (self.gather(row) if self.gather is not None else [row])]
+        cc = self.codec_ctl
+        cc["gathers"] += 1
+        cc["usage"] = dict(step=self.step_no, ranks=per)
+        if self.emit is None:
+            return
+        hl = self.host_layout
+        if cc["pending"] is not None and cc["pending"] != hl["cap_units"] and cc["gathers"] - cc["pending_at"] < 8:
+            return  # a request in flight (the router's record lands at a later boundary)
+        cc["pending"] = None
+        want = host_codec_ctl.want_cap(hl, per)
+        if want is not None:
+            cc["pending"], cc["pending_at"] = want["cap_units"], cc["gathers"]
+            cc["requests"].append(dict(step=self.step_no, cur=hl["cap_units"], **want))
+            self.emit("host_cap_req", [dict(cap_units=want["cap_units"], phys_units=want["phys_units"])],
+                      self.clock())
 
     # ------------------------------------------------------------------------------------------ rank spread
     def _gather_ranks(self) -> None:
@@ -1100,11 +1916,23 @@ class PDPrefillScheduler(AgentXScheduler):
         rows, self.rank_rows = self.rank_rows, []
         if self.rank == 0:  # the host's NUMA balancing over the gather interval (global counters: the leader reads)
             self._numa_sample()
+        # plan 99: with the census, one more row of this width rides the gather (this rank's byte comparisons)
+        cen = self._census_row(len(rows[0]) if rows else len(RANK_FIELDS)) if self.census_clock is not None else None
         try:
-            per = self.gather(rows) if self.gather is not None else [rows]
+            per = self.gather(rows + [cen] if cen is not None else rows) if self.gather is not None else [
+                rows + [cen] if cen is not None else rows]
+            if cen is not None:
+                per, crows = [p[:-1] for p in per], [p[-1] for p in per]
+            if host_codec_ctl.coded(self):
+                self._codec_gather()
         except Exception as e:  # noqa: BLE001
             self.log(f"prefill rank gather failed: {type(e).__name__}: {e}")
             return
+        if cen is not None:
+            try:
+                self._census_merge(crows)
+            except Exception as e:  # noqa: BLE001 - telemetry never fails the pool
+                self.log(f"host census merge failed: {type(e).__name__}: {e}")
         for i, row in enumerate(rows):
             vals = [p[i] for p in per]
             walls = [v[1] for v in vals]
@@ -1118,7 +1946,8 @@ class PDPrefillScheduler(AgentXScheduler):
                 gc_full_agree=all(int(v[7]) == int(row[7]) for v in vals),
                 build_max=max(v[8] for v in vals), pre_med=round(statistics.median(v[9] for v in vals), 3),
                 pre_max=max(v[9] for v in vals), pre_slow_rank=max(range(len(vals)), key=lambda r: vals[r][9]),
-                **(rank_skew(vals) if len(vals[0]) >= len(RANK_FIELDS) else {})))
+                **(rank_skew(vals) if len(vals[0]) >= len(RANK_FIELDS) else {}),
+                **(restore_spread(vals) if len(vals[0]) >= len(RANK_FIELDS) + len(RESTORE_RANK_FIELDS) else {})))
 
     def _numa_sample(self) -> None:
         """/proc/vmstat's NUMA balancing counters (host-wide) -> numa_balance: per gather interval the hint faults
@@ -1146,6 +1975,85 @@ class PDPrefillScheduler(AgentXScheduler):
                                       if d["numa_hint_faults"] else None,
                                       migrated_per_s=round(d["numa_pages_migrated"] / dt),
                                       pte_updates_per_s=round(d["numa_pte_updates"] / dt)))
+
+    # ------------------------------------------------------------------------------------------ host census (plan 99)
+    def _census_setup(self) -> None:
+        """FLASHNEXT_HOST_CENSUS=1 (prefix_cache.HostCensus; default off): observation of the host tiers, no decision
+        reads it. The leader keeps every group's census (it reports them in stats: prefix_cache.host.census); every
+        other rank only its own group's (its host-plane worker byte-compares that group's sampled duplicate spills).
+        `census_clock` maps steps to seconds for the ages; the byte comparisons ride the rank gather."""
+        self.census_clock = None
+        if not host_census_of() or self.host_layout is None:
+            return
+        self.census_clock = StepClock()
+        own = getattr(self.eng, "own", None)
+        for g, tr in enumerate(self.tries):
+            if tr.host is not None and (self.rank == 0 or own is None or g == own):
+                tr.host.census_on(self.census_clock)
+        self._census_recent = collections.deque(maxlen=16)  # this rank's newest results (group, sid, n, eq, diff)
+        self._census_pend = collections.defaultdict(dict)  # leader: group -> sid -> {rank: (n, eq, diff)}
+        self._census_done = collections.defaultdict(set)  # leader: group -> resolved sids
+
+    def _census_row(self, width: int) -> list:
+        """This rank's census row for the gather: [own group (-1: every group, a CPU stand-in), results, then per
+        result (group, sample id, blocks compared or a code: -1 no host-plane worker, -2 the compare failed, -3 a
+        block was freed first; of them bit-identical, differing bytes)]: the newest (width - 2) // 5 byte comparisons
+        its engine finished (each is sent at every gather while it is among them; the leader takes it once),
+        zero-padded to `width`."""
+        drain = getattr(self.eng, "host_census_drain", None)
+        if drain is not None:
+            self._census_recent.extend(drain())
+        own = getattr(self.eng, "own", None)
+        recent = list(self._census_recent)[-((width - 2) // 5):] if width >= 7 else []
+        row = [float(-1 if own is None else own), float(len(recent))]
+        for r in recent:
+            row.extend(float(x) for x in r)
+        return row + [0.0] * (width - len(row))
+
+    def _census_merge(self, rows: list) -> None:
+        """Leader: every rank's census row -> each sample that every rank of its group has reported, summed over the
+        ranks (blocks compared, bit-identical, differing bytes), into that group's census (HostCensus.resolved)."""
+        if self.rank != 0:
+            return
+        members = collections.Counter()
+        for r in rows:
+            own = int(r[0])
+            for g in (range(self.G) if own < 0 else (own,)):
+                members[g] += 1
+        pend, done = self._census_pend, self._census_done
+        for i, r in enumerate(rows):
+            for j in range(int(r[1])):
+                g, sid, n, eq, diff = (int(x) for x in r[2 + 5 * j:7 + 5 * j])
+                if sid not in done[g]:
+                    pend[g].setdefault(sid, {})[i] = (n, eq, diff)
+        for g, ps in pend.items():
+            h = self.tries[g].host if 0 <= g < len(self.tries) else None
+            cen = None if h is None else h.census
+            for sid in sorted(ps):
+                got = ps[sid]
+                if len(got) < members[g]:
+                    continue
+                del ps[sid]
+                done[g].add(sid)
+                if cen is not None:
+                    vals = list(got.values())
+                    codes = {n for n, _, _ in vals if n < 0}
+                    void = ("errors" if -2 in codes else "stale" if -3 in codes else "skipped" if codes else None)
+                    cen.resolved(sum(max(0, n) for n, _, _ in vals), sum(e for _, e, _ in vals),
+                                 sum(d for _, _, d in vals), void=void)
+
+    def _census_stats(self) -> dict:
+        """stats' prefix_cache.host.census: the census settings, each group's newest rows (HostCensus.row, one at
+        most every CENSUS_PERIOD_S) and the byte comparisons still waiting for a rank's result (`pending`)."""
+        groups = {}
+        for g, tr in enumerate(self.tries):
+            cen = tr.host.census if tr.host is not None else None
+            if cen is not None:
+                cen.row()
+                groups[str(g)] = list(cen.rows)
+        return dict(period_s=PC.CENSUS_PERIOD_S, cmp_every=PC.CENSUS_CMP_EVERY, cmp_blocks=PC.CENSUS_CMP_BLOCKS,
+                    age_edges_s=list(PC.CENSUS_AGE_EDGES_S), groups=groups,
+                    pending={str(g): len(p) for g, p in self._census_pend.items() if p})
 
     # ------------------------------------------------------------------------------------------ profile
     def _profile_request(self, rec) -> None:
@@ -1208,8 +2116,13 @@ class PDPrefillScheduler(AgentXScheduler):
     def stats(self) -> dict:
         out = super().stats()
         c = self.counters
+        if self.census_clock is not None and (out.get("prefix_cache") or {}).get("host") is not None:
+            out["prefix_cache"]["host"]["census"] = self._census_stats()
         if self.stager is not None:
-            out["async_restore"] = dict(self.stager.stats)
+            h = getattr(self.eng, "host", None)
+            out["async_restore"] = dict(self.stager.stats, issue_s=round(self.restore_issue_s, 3),
+                                        max_steps_limit=self.restore_max_steps, step_slices=self.restore_step_slices,
+                                        **self.restore_counters, spill_plane=getattr(h, "plane", None) is not None)
         if self.async_export is not None:
             ax = self.async_export
             out["async_export"] = dict(max_chunks=self.exporter_async.max_chunks, spill=self.exporter_async.spill,
@@ -1224,9 +2137,25 @@ class PDPrefillScheduler(AgentXScheduler):
                                        deferred=ax.get("deferred", 0),
                                        copy_into=bool(getattr(self.exporter_async, "copy_into", False)),
                                        latency_ms={k: _pcts(list(v)) for k, v in ax["samples"].items()})
+            if self.host_export is not None:  # plan 96
+                hc = getattr(getattr(self.exporter_async, "io", None), "counters", None) or {}
+                plane = getattr(self.exporter_async, "hplane", None)
+                out["async_export"]["host_export"] = dict(
+                    {k: round(v, 4) if isinstance(v, float) else v for k, v in self.hx.items()},
+                    held=sum(len(tr.host.exporting) for tr in self.tries if tr.host is not None),
+                    rank={k: round(v, 4) if isinstance(v, float) else v for k, v in hc.items()
+                          if k.startswith(("export_host", "export_dev"))},
+                    plane=None if plane is None else {k: round(v, 4) if isinstance(v, float) else v
+                                                      for k, v in plane.stats.items()},
+                    fence=dict(self._fence_stats(), active=self._xfence() > 0))  # plan 149
         tbl = getattr(self.eng, "ple_host", None)
         if getattr(tbl, "pf_stats", None) is not None:  # PLE prefetch: jobs, windows, reused / embedded, waits
             out["ple_prefetch"] = {k: round(v, 4) if isinstance(v, float) else v for k, v in tbl.pf_stats.items()}
+        if host_codec_ctl.coded(self):
+            cc = self.codec_ctl
+            out["host_codec"] = dict(layout=self.host_layout.get("codec"), store=self.eng.host_codec_stats(),
+                                     usage=self.eng.host_codec_usage(), ranks=cc["usage"],
+                                     requests=list(cc["requests"]), applied=list(cc["applied"]))
         out["step_trace"] = list(self.step_trace)[-TRACE_STATS:]
         out["rank_spread"] = list(self.rank_spread)[-TRACE_STATS:]
         out["numa_balance"] = list(self.numa_balance)
@@ -1238,4 +2167,6 @@ class PDPrefillScheduler(AgentXScheduler):
                          prefilling=sum(s.in_prefill for run in self.running for s in run), prefilled=c["ready"],
                          exports=c["exports"], export_bytes=c["export_bytes"], export_steps=c["export_steps"],
                          windows=c["windows"], windows_used=c["windows_used"])
+        if self.place_census is not None:  # plan 102: the census summed over carrying steps (state samples carry pd)
+            out["pd"]["census"] = self.place_census.summary()
         return out

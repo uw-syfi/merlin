@@ -71,16 +71,19 @@ is a deterministic function of the records and the replicated state (no clock en
 from __future__ import annotations
 
 import collections
+import heapq
 import inspect
 import json
 import os
 import random
 import time
+from array import array
 from collections import namedtuple
 
 from .decode_rungs import make_rungs
+from .native_trie import u32 as native_u32
 from .prefix_cache import BLOCK
-from .protocol import announce_mode
+from .protocol import announce_mode, kv_diag_enabled
 from .scheduler import StepInfo, clip
 
 MATCH_MIN = 2048  # tokens: a shallower retention match does not pull a request to a busier chip
@@ -148,7 +151,7 @@ class SynAccept:
 
 # ---------------------------------------------------------------------------------------------- retention trie
 class _Node:
-    __slots__ = ("key", "block", "parent", "children", "pins", "last", "depth", "hints")
+    __slots__ = ("key", "block", "parent", "children", "pins", "last", "depth", "hints", "gen")
 
     def __init__(self, key, block, parent, depth):
         self.key, self.block, self.parent, self.depth = key, block, parent, depth
@@ -156,18 +159,37 @@ class _Node:
         self.pins = 0
         self.last = 0
         self.hints = 0  # soft hints of queued sessions (FLASHNEXT_PD_ANNOUNCE=soft): evicted after unhinted nodes
+        self.gen = 0  # lazy-deletion generation in RetentionTrie._heap
 
 
 class RetentionTrie:
     """KV-only retention of one decode chip: a trie of exact 32-token block tuples, one physical block per node (the
     trie holds one reference per node block through the chip's allocator). A match is the deepest node on the
     tokens' path with depth < len(tokens); a pin holds a path (no eviction); eviction removes the least recently used
-    unpinned leaf (its block returns to the free lists unless a live request still shares it)."""
+    unpinned leaf (its block returns to the free lists unless a live request still shares it).
 
-    def __init__(self, alloc):
+    FLASHNEXT_NATIVE_TRIE=dec (plan 114; default off): RetentionTrie(alloc) builds the exact native twin instead
+    (native_trie.NativeRetentionTrie: the same decisions, nodes in C++, no Python objects per node); backend="py"
+    forces this class (the native twin's self-test reference), backend="native" the twin."""
+
+    backend = "py"
+
+    def __new__(cls, alloc=None, *args, backend: str | None = None, **kw):
+        if cls is RetentionTrie and backend != "py":
+            from . import native_trie
+
+            if backend == "native" or (backend is None and native_trie.decode_native()):
+                return native_trie.NativeRetentionTrie(alloc)
+            if backend is not None:
+                raise ValueError(f"RetentionTrie backend {backend!r}: expected 'py' or 'native'")
+        return super().__new__(cls)
+
+    def __init__(self, alloc, *, backend: str | None = None):
         self.alloc = alloc
         self.root = _Node(None, None, None, 0)
         self.leaves: set = set()
+        self._heap: list = []  # lazy min-heap of (hints > 0, last, depth, block, gen, node) for O(log L) victim()
+        self._gen = 0
         self.n_nodes = 0
         self.version = 0
         self.pinned = [0] * alloc.shards  # nodes with pins > 0 per KV shard (their blocks are not reclaimable)
@@ -179,6 +201,11 @@ class RetentionTrie:
         self._reclaim_cache = None  # ((trie_version, pin_version, sole_version), tuple[int, ...])
         self.counters = dict(inserts=0, inserted_blocks=0, evictions=0, matches=0, matched_tokens=0,
                              hinted_evictions=0)
+        self.diag = kv_diag_enabled()
+        if self.diag:  # FLASHNEXT_PD_KV_DIAG: evictions by victim class (blocks)
+            # shared: a live (importing / running) request holds the block in its prefix, so evicting it frees
+            # nothing (the block stays the request's, outside the trie: an orphan); idle: the trie's alone (freed)
+            self.counters.update(evicted_shared=0, evicted_idle=0)
 
     def _walk(self, tokens, limit: int, keys: list | None = None):
         node, path = self.root, []
@@ -204,6 +231,9 @@ class RetentionTrie:
         n = len(tokens)
         return self._walk(tokens, ((n - 1) // BLOCK) * BLOCK if n else 0, keys=keys)
 
+    def path_blocks(self, path) -> list:
+        """The blocks of a path's nodes (a pinned prefix's, for the import)."""
+        return [nd.block for nd in path]
 
     def pin(self, path, step: int) -> None:
         S = self.alloc.shards
@@ -218,6 +248,20 @@ class RetentionTrie:
             self.counters["matches"] += 1
             self.counters["matched_tokens"] += path[-1].depth
 
+    def _push_leaf(self, nd) -> None:
+        """Push a live unpinned leaf onto `_heap` (bumping `nd.gen` so stale entries are ignored lazily)."""
+        if nd.parent is None or nd.children or nd.pins != 0:
+            return
+        self._gen += 1
+        g = self._gen
+        nd.gen = g
+        heap = self._heap
+        heapq.heappush(heap, (nd.hints > 0, nd.last, nd.depth, nd.block, g, nd))
+        if len(heap) > 4 * len(self.leaves) + 1024:
+            heap[:] = [it for it in heap if it[5].gen == it[4] and it[5].pins == 0
+                       and not it[5].children and it[5].parent is not None]
+            heapq.heapify(heap)
+
     def unpin(self, path) -> None:
         S = self.alloc.shards
         for nd in path:
@@ -227,18 +271,22 @@ class RetentionTrie:
                 self.pinned[nd.block % S] -= 1
                 self._pinned_nodes.discard(nd)
                 self._pin_version += 1
+        if path:
+            self._push_leaf(path[-1])
 
-    @staticmethod
-    def hint(path) -> None:
+    def hint(self, path) -> None:
         for nd in path:
             nd.hints += 1
+        if path and path[-1].hints == 1:
+            self._push_leaf(path[-1])
 
-    @staticmethod
-    def unhint(path) -> None:
+    def unhint(self, path) -> None:
         """Every node of a hinted path, evicted or not (an evicted node is garbage: its count no longer matters)."""
         for nd in path:
             assert nd.hints > 0, "unhint of an unhinted retention node"
             nd.hints -= 1
+        if path and path[-1].hints == 0:
+            self._push_leaf(path[-1])
 
     def affordable(self, path, budget) -> list:
         """The longest prefix of `path` (a match) whose pinning keeps every shard's pinned nodes <= budget[shard]
@@ -269,6 +317,7 @@ class RetentionTrie:
                 new.append(blocks[j])
             child.last = step
             node = child
+        self._push_leaf(node)
         if new:
             if self._fast_reclaim:
                 held = self.alloc.trie_held
@@ -292,22 +341,27 @@ class RetentionTrie:
         """The unpinned leaf to evict: unhinted before hinted, then least recently used, then the shallowest, then the
         lowest block id (a replicated tie-break: `leaves` is a set of nodes, whose iteration order follows their
         addresses, which can differ between ranks' processes; leaves of equal recency and depth could then be evicted
-        in a different order on different ranks)."""
-        best, bk = None, None
-        for nd in self.leaves:
-            if nd.pins == 0:
-                k = (nd.hints > 0, nd.last, nd.depth, nd.block)
-                if bk is None or k < bk:
-                    best, bk = nd, k
-        return best
+        in a different order on different ranks). O(log L) amortized via `_heap`."""
+        heap = self._heap
+        while heap:
+            _, _, _, _, gen, nd = heap[0]
+            if nd.gen == gen and nd.pins == 0 and not nd.children and nd.parent is not None:
+                return nd
+            heapq.heappop(heap)
+        return None
 
     def evict(self, nd) -> None:
         assert not nd.children and nd.pins == 0
+        if self.diag:
+            self.counters["evicted_shared" if self.alloc.refcount(nd.block) > 1 else "evicted_idle"] += 1
         parent = nd.parent
         del parent.children[nd.key]
+        nd.parent = None  # break parent <-> children cycle so refcounting frees evicted nodes immediately
+        nd.gen = -1
         self.leaves.discard(nd)
         if parent is not self.root and not parent.children:
             self.leaves.add(parent)
+            self._push_leaf(parent)
         if self._fast_reclaim and nd.block in self.alloc.trie_held:
             self.alloc.trie_release([nd.block])
         else:
@@ -352,7 +406,7 @@ class RetentionTrie:
 class DSeq:
     __slots__ = ("rid", "request_id", "prompt", "max_new", "ignore_eos", "eos", "temperature", "top_k", "top_p",
                  "seed", "chip", "path", "c_d", "imp", "req", "n_out", "out", "state", "pd", "real", "t_queued",
-                 "job", "issued", "join_at", "t_admit")
+                 "job", "issued", "join_at", "t_admit", "u32")
 
     def __init__(self, rec: dict):
         self.rid = rec["rid"]
@@ -377,6 +431,14 @@ class DSeq:
         self.real = self.pd.get("accept") == "real"  # exact acceptance under FLASHNEXT_MTP_ACCEPT=synthetic
         self.t_queued = None
         self.job, self.issued, self.join_at, self.t_admit = None, 0, None, None  # the async import (stager)
+        self.u32 = None  # the prompt as the native tries' uint32 buffer (FLASHNEXT_NATIVE_TRIE=dec), made once
+
+
+def _ctx(s: DSeq) -> list:
+    """The import prefix's n-gram context: the 2 prompt tokens before c_d, as a list (plan 121: a slab prompt is an
+    array('I'))."""
+    ctx = s.prompt[s.c_d - 2:s.c_d]
+    return ctx.tolist() if isinstance(ctx, array) else ctx
 
 
 class PDDecodeScheduler:
@@ -402,6 +464,8 @@ class PDDecodeScheduler:
         self.dead: list[DSeq] = []  # cancelled while importing: released and acked after their launches have run
         self._round = None
         self.tries = [RetentionTrie(eng.alloc(g)) for g in range(self.G)]
+        # FLASHNEXT_NATIVE_TRIE=dec (plan 114): the native twin; the same decisions (RetentionTrie's docstring)
+        self.native = getattr(self.tries[0], "backend", "py") == "native"
         al0 = eng.alloc(0)
         cap = [ecfg.num_blocks - al0.first_block] * al0.shards  # allocatable blocks per shard (NULL / SINK excluded)
         reserve = al0.blocks_needed(0, min(self.max_context + self.span, sum(cap) * BLOCK))
@@ -444,16 +508,26 @@ class PDDecodeScheduler:
     def idle(self) -> bool:
         return not any(self.running) and not any(self.queue) and not any(self.importing) and not self.dead
 
+    def _toks(self, s: DSeq):
+        """The prompt as the tries take it: the list, or (native tries) its uint32 buffer, converted once."""
+        if not self.native:
+            return s.prompt
+        if s.u32 is None:
+            s.u32 = native_u32(s.prompt)
+        return s.u32
+
     def _choose_chip(self, s: DSeq):
         pin = s.pd.get("chip")
         if pin is not None:  # debug knob: the smoke grades every decode group on the same prompts
             if not 0 <= pin < self.G:
                 raise ValueError(f"request {s.rid}: pd.chip {pin} outside the decode pool's {self.G} groups")
-            return pin, self.tries[pin].match(s.prompt)
+            return pin, self.tries[pin].match(self._toks(s))
         best = None
+        keys: list | None = None if self.native else []
+        toks = self._toks(s)
         cands = None if self.rungs is None else []
         for g in range(self.G):
-            path = self.tries[g].match(s.prompt)
+            path = self.tries[g].match(toks, keys=keys)
             depth = path[-1].depth if path else 0
             load = len(self.running[g]) + len(self.importing[g]) + len(self.queue[g]) + self.announced[g]
             free = sum(self.eng.alloc(g).free_counts())
@@ -490,8 +564,10 @@ class PDDecodeScheduler:
             return
         pin = (rec.get("pd") or {}).get("chip")
         best = None
+        keys: list | None = None if self.native else []
+        toks = native_u32(rec["prompt"]) if self.native else rec["prompt"]
         for g in ([pin] if pin is not None and 0 <= pin < self.G else range(self.G)):
-            path = self.tries[g].match(rec["prompt"])
+            path = self.tries[g].match(toks, keys=keys)
             if path and path[-1].depth >= MATCH_MIN and (best is None or path[-1].depth > best[1][-1].depth):
                 best = (g, path)
         if best is not None:
@@ -585,6 +661,15 @@ class PDDecodeScheduler:
         if not self._fits(al.free_counts(), need):
             if not self._fits([f + r for f, r in zip(al.free_counts(), tr.reclaimable())], need):
                 return False
+            if self.native:
+                # one eviction frees at most one block, so the loop below cannot fit before `deficit` evictions:
+                # evicting exactly that many victims in one call is the loop's own sequence (native_trie.evict_lru)
+                while not self._fits(al.free_counts(), need):
+                    deficit = sum(max(0, n - f) for f, n in zip(al.free_counts(), need))
+                    got = tr.evict_lru(deficit)
+                    self.counters["evictions_for_admission"] += got
+                    assert got == deficit, "reclaimable retention blocks were not released"
+                return True
             while not self._fits(al.free_counts(), need):
                 v = tr.victim()
                 assert v is not None, "reclaimable retention blocks were not released"
@@ -616,7 +701,7 @@ class PDDecodeScheduler:
         g, rec = s.chip, s.imp
         prefix = None
         if s.c_d:
-            prefix = Prefix(s.c_d, [nd.block for nd in s.path], s.prompt[s.c_d - 2:s.c_d])
+            prefix = Prefix(s.c_d, self.tries[g].path_blocks(s.path), _ctx(s))
         r = self.importer(s, rec, g, prefix)
         self.tries[g].unpin(s.path)
         assert r.seq_len == rec["c1"], (s.rid, r.seq_len, rec["c1"])
@@ -639,7 +724,7 @@ class PDDecodeScheduler:
     def _begin(self, s: DSeq) -> None:
         """Admission under the stager: import_request's bookkeeping now (every rank), the bytes in later rounds."""
         g, rec = s.chip, s.imp
-        prefix = Prefix(s.c_d, [nd.block for nd in s.path], s.prompt[s.c_d - 2:s.c_d]) if s.c_d else None
+        prefix = Prefix(s.c_d, self.tries[g].path_blocks(s.path), _ctx(s)) if s.c_d else None
         r, job = self.stager.begin(s, rec, g, prefix)
         self.tries[g].unpin(s.path)
         assert r.seq_len == rec["c1"], (s.rid, r.seq_len, rec["c1"])
@@ -798,7 +883,13 @@ class PDDecodeScheduler:
 
     def _retain_release(self, s: DSeq) -> None:
         r = s.req
-        toks = s.prompt + s.out[:max(0, r.seq_len - len(s.prompt))]
+        out = s.out[:max(0, r.seq_len - len(s.prompt))]
+        if self.native:
+            toks = self._toks(s) + native_u32(out)
+        elif isinstance(s.prompt, array):  # plan 121: a slab prompt (uint32): the same tokens, so the same keys
+            toks = s.prompt + native_u32(out)
+        else:
+            toks = s.prompt + out
         depth = (min(r.seq_len, len(toks)) // BLOCK) * BLOCK  # a stop cut may emit fewer tokens than it processed
         if depth:
             n = self.tries[s.chip].insert(toks, r.blocks, depth, self.step_no)
@@ -974,6 +1065,40 @@ class PDDecodeScheduler:
         self.counters["finished"] += 1
 
     # ------------------------------------------------------------------------------------------ diagnostics
+    def _kv_composition(self, g: int) -> dict:
+        """FLASHNEXT_PD_KV_DIAG: chip g's KV blocks by holder (diagnostic only). trie: retained nodes, of which
+        trie_shared are also in a live request's prefix; own: the live (importing / running / cancelled-while-
+        importing) requests' blocks past their c_d (allocated at admission); orphan: allocated blocks in neither, i.e.
+        prefix blocks a live request still holds after the trie evicted their node; pinned: trie nodes pinned by
+        announced requests; free. trie + own + orphan + free = the chip's allocatable blocks. live / live_tokens: the
+        live requests and their tokens (seq_len). evicted_shared / evicted_idle: the chip's evictions by victim class
+        so far (RetentionTrie.evict). Blocks of BLOCK tokens throughout."""
+        al, tr = self.eng.alloc(g), self.tries[g]
+        live = list(self.running[g]) + list(self.importing[g]) + [s for s in self.dead if s.chip == g]
+        live = [s for s in live if s.req is not None]
+        own = sum(max(0, len(s.req.blocks) - s.c_d // BLOCK) for s in live)
+        if tr._fast_reclaim:
+            shared = tr.n_nodes - sum(al.sole)
+        elif self.native:
+            shared = sum(al.refcount(b) > 1 for b in tr.node_blocks())
+        else:
+            stack, shared = list(tr.root.children.values()), 0
+            while stack:
+                nd = stack.pop()
+                stack.extend(nd.children.values())
+                shared += al.refcount(nd.block) > 1
+        free = sum(al.free_counts())
+        cap = al.shards * (self.ecfg.num_blocks - al.first_block)
+        return dict(trie=tr.n_nodes, trie_shared=shared, own=own, orphan=cap - free - tr.n_nodes - own,
+                    pinned=sum(tr.pinned), free=free, live=len(live), live_tokens=sum(s.req.seq_len for s in live),
+                    evicted_shared=tr.counters["evicted_shared"], evicted_idle=tr.counters["evicted_idle"])
+
+    def _native_stats(self) -> dict:
+        """FLASHNEXT_NATIVE_TRIE=dec: the backend and the native tries' memory (all chips)."""
+        info = [t.native_info() for t in self.tries]
+        return dict(backend="native", native_bytes=sum(i["bytes"] for i in info),
+                    native_slots=sum(i["slots"] for i in info), native_compactions=sum(i["compactions"] for i in info))
+
     def stats(self) -> dict:
         eng = self.eng
         groups = []
@@ -984,7 +1109,8 @@ class PDDecodeScheduler:
                                announced=self.announced[g], free_blocks=list(al.free_counts()),
                                free_slots=len(al.free_slots), retained_tokens=self.tries[g].cached_tokens,
                                pinned_blocks=list(self.tries[g].pinned),
-                               live_tokens=sum(s.req.seq_len for s in self.running[g]), spec=dict(self.spec_g[g])))
+                               live_tokens=sum(s.req.seq_len for s in self.running[g]), spec=dict(self.spec_g[g]),
+                               **({"kv": self._kv_composition(g)} if self.tries[g].diag else {})))
         c = dict(self.counters)
         extra = {}
         if self.stager is not None:
@@ -1000,7 +1126,8 @@ class PDDecodeScheduler:
                     spec=dict(accept_mode=self.accept_mode, draft_tokens=self.k, **self.spec),
                     retention=dict(cached_tokens=sum(t.cached_tokens for t in self.tries), pin_budget=self.pin_budget,
                                    soft_hints=len(self.soft_hints),
-                                   **{k: sum(t.counters[k] for t in self.tries) for k in self.tries[0].counters}),
+                                   **{k: sum(t.counters[k] for t in self.tries) for k in self.tries[0].counters},
+                                   **(self._native_stats() if self.native else {})),
                     requests=dict(announced=c["announced"], imported=c["imported"], finished=c["finished"],
                                   cancelled=c["cancelled"]),
                     pd=dict(role="decode", **c), tokens=dict(generation=c["generation_tokens"]),

@@ -251,42 +251,69 @@ class HostNgramTable:
             cache[v] = self.rows(self.ids(np.full((1, 1), v, np.int64), np.full((1, k), v, np.int64)))[0, 0].clone()
         return cache[v]
 
-    def embed(self, tokens, ctx) -> torch.Tensor:
+    def _pad_row(self, key: tuple) -> torch.Tensor:
+        """The BF16 row [heads * dim] of a decode position with `(tok, tuple(ctx))` (cached; bitwise exact)."""
+        cache = self.__dict__.setdefault("_pad_cache", {})
+        row = cache.get(key)
+        if row is None:
+            tok, cx = key
+            row = self.rows(self.ids(np.full((1, 1), tok, np.int64), np.asarray([cx], np.int64)))[0, 0].clone()
+            if len(cache) < 32:
+                cache[key] = row
+        return row
+
+    def embed(self, tokens, ctx, out: torch.Tensor | None = None) -> torch.Tensor:
         """tokens [B, T], ctx [B, ngram_size-1] -> BF16 [B * T, heads * dim]: the PLE embedding rows of a step
         (_embed; the engine's build timers, `timers`, while it builds a step: Engine._ple_inputs)."""
-        return self._embed(tokens, ctx, self.__dict__.get("timers"))
+        return self._embed(tokens, ctx, self.__dict__.get("timers"), out=out)
 
-    def _embed(self, tokens, ctx, tm=None) -> torch.Tensor:
-        """embed's rows, `tm`: timers (ids / gather / decode seconds added) or None (the prefetch thread).
+    def _embed(self, tokens, ctx, tm=None, out: torch.Tensor | None = None) -> torch.Tensor:
+        """embed's rows, `tm`: timers (ids / gather / decode seconds added) or None (the prefetch / decode worker).
 
-        A one-row batch whose tokens end in a run of one value v (a padded prefill chunk: v = the pad token) computes
-        only rows [0, m), m = run start + ngram_size - 1: every later row's n-gram window is v alone, so its row is
-        the cached row of v's window (bitwise the row the full computation gives, the EOS rule included: it reads
-        only the window)."""
+        - A one-row batch whose tokens end in a run of one value v (a padded prefill chunk: v = the pad token)
+          computes only rows [0, m), m = run start + ngram_size - 1, filling [m:] from `_const_row(v)`.
+        - A decode batch (`B > 1, T == 1`) ending in >= 2 identical `(tok, ctx)` rows (padded decode requests or an
+          idle DP group) computes only the live prefix `[0, m_rows)` and fills `[m_rows:]` from `_pad_row`."""
         tokens = np.asarray(tokens, np.int64)
         ctx = np.asarray(ctx, np.int64)
         B, T = tokens.shape
         D = (self.cfg.ngram_size - 1) * self.cfg.heads_per_ngram * self.dim
         m = T
+        m_rows = B
+        pad_key = None
         if B == 1 and T > 1:
             last = tokens[0, -1]
             diff = np.flatnonzero(tokens[0] != last)
             run = 0 if diff.size == 0 else int(diff[-1]) + 1  # first index of the trailing run of `last`
             m = min(T, run + self.cfg.ngram_size - 1)
-        out = torch.empty((B * T, D), dtype=torch.bfloat16)
-        if m:
+        elif B > 1 and T == 1:
+            last_t = int(tokens[-1, 0])
+            last_c = ctx[-1]
+            same = (tokens[:, 0] == last_t) & np.all(ctx == last_c, axis=1)
+            diff = np.flatnonzero(~same)
+            first_pad = 0 if diff.size == 0 else int(diff[-1]) + 1
+            if B - first_pad >= 2:
+                m_rows = first_pad
+                pad_key = (last_t, tuple(int(x) for x in last_c))
+        if out is None:
+            out = torch.empty((B * T, D), dtype=torch.bfloat16)
+        else:
+            assert out.shape == (B * T, D) and out.dtype == torch.bfloat16 and out.is_contiguous(), (out.shape, B, T, D)
+        if m and m_rows:
             t0 = time.perf_counter()
-            ids = self.ids(tokens[:, :m], ctx)
+            ids = self.ids(tokens[:m_rows, :m], ctx[:m_rows])
             t1 = time.perf_counter()
             raw = self._gather(ids.reshape(-1))
             t2 = time.perf_counter()
-            self._decode_into(raw, out.view(torch.int16).numpy()[:B * m].reshape(raw.shape))
+            self._decode_into(raw, out.view(torch.int16).numpy()[:m_rows * m].reshape(raw.shape))
             if tm is not None:
                 tm["ids"] = tm.get("ids", 0.0) + t1 - t0
                 tm["gather"] = tm.get("gather", 0.0) + t2 - t1
                 tm["decode"] = tm.get("decode", 0.0) + time.perf_counter() - t2
         if m < T:
             out[m:] = self._const_row(int(tokens[0, -1]))
+        elif m_rows < B:
+            out[m_rows:] = self._pad_row(pad_key)
         return out
 
 
@@ -318,14 +345,15 @@ class HostNgramTable:
             out[toks[i].tobytes() + cx[i].tobytes()] = self._embed(toks[i:i + 1], cx[i:i + 1]).view(torch.int16).numpy()
         return out, time.perf_counter() - t0
 
-    def embed_windows(self, tokens, ctx) -> torch.Tensor:
+    def embed_windows(self, tokens, ctx, out: torch.Tensor | None = None) -> torch.Tensor:
         """embed(tokens [B windows, T], ctx [B, k]) reusing the prefetched rows of every window whose tokens and context
         are exactly a prefetched window's (the key is their bytes); the others are embedded here. The first
         PREFETCH_CHECKS builds that reuse rows also embed the whole step afresh and raise on any bitwise difference
-        (the self-test). Without prefetches: embed."""
+        (the self-test). Without prefetches: embed. When `out` (contiguous BF16 [B*T, D]) is supplied, writes in place
+        to avoid a per-step >4 MiB allocation (mmap/munmap under M_MMAP_THRESHOLD=4 MiB at T=4096) and extra copy."""
         st = self.__dict__.get("_pf")
         if st is None:
-            return self.embed(tokens, ctx)
+            return self.embed(tokens, ctx, out=out)
         tm, ps = self.__dict__.get("timers"), self.pf_stats
         if st["futs"]:  # the jobs queued since the last build: their windows replace the previous ones
             t0 = time.perf_counter()
@@ -350,18 +378,20 @@ class HostNgramTable:
         if tm is not None:
             tm["pf_hits"] = tm.get("pf_hits", 0) + B - len(miss)
             tm["pf_misses"] = tm.get("pf_misses", 0) + len(miss)
-        if len(miss) == B:
-            return self.embed(tokens, ctx)
+        if len(miss) == B and (B == 1 or T <= 1):
+            return self.embed(tokens, ctx, out=out)
         D = (self.cfg.ngram_size - 1) * self.cfg.heads_per_ngram * self.dim
-        out = torch.empty((B * T, D), dtype=torch.bfloat16)
+        if out is None:
+            out = torch.empty((B * T, D), dtype=torch.bfloat16)
+        else:
+            assert out.shape == (B * T, D) and out.dtype == torch.bfloat16 and out.is_contiguous(), (out.shape, B, T, D)
         o16 = out.view(torch.int16).numpy().reshape(B, T, D)
         for i in range(B):
             if got[i] is not None:
                 o16[i] = got[i].reshape(T, D)
-        if miss:
-            m = np.asarray(miss)
-            o16[m] = self.embed(tokens[m], ctx[m]).view(torch.int16).numpy().reshape(len(miss), T, D)
-        if st["checks"] > 0:
+        for i in miss:
+            self.embed(tokens[i:i + 1], ctx[i:i + 1], out=out[i * T:(i + 1) * T])
+        if st["checks"] > 0 and len(miss) < B:
             st["checks"] -= 1
             want = self._embed(tokens, ctx).view(torch.int16)
             if not torch.equal(out.view(torch.int16), want):
@@ -457,8 +487,8 @@ class SharedEmbed:
         part = np.array_split(np.arange(B), self.tp)[self.tp_rank]
         if part.size:
             lo, hi = int(part[0]), int(part[-1]) + 1
-            rows = self.table.embed_windows(tokens[lo:hi], ctx[lo:hi])  # the prefetched windows' rows reused
-            self.data[slot, lo * T:hi * T] = rows.view(torch.int16).numpy()
+            dst = torch.from_numpy(self.data[slot, lo * T:hi * T]).view(torch.bfloat16)
+            self.table.embed_windows(tokens[lo:hi], ctx[lo:hi], out=dst)  # write directly into shared ring slot
         self._publish_and_wait(slot, seq)
         return torch.from_numpy(self.data[slot, :B * T]).view(torch.bfloat16)
 

@@ -32,7 +32,7 @@ def fake_rank_entry(spec: RankSpec) -> None:
     prepare_rank_process(spec)
     from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import _worker
 
-    _worker(fake_rank_main, spec.rank, list(spec.cores), spec.gloo_port, spec)
+    _worker(fake_rank_main, spec.rank, list(spec.cores), spec.gloo_port, spec, root=spec.work_root)
 
 
 def fake_rank_main(rank: int, world: int, spec: RankSpec) -> None:

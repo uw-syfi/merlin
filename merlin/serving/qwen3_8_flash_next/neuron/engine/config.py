@@ -176,6 +176,7 @@ GDN_G1_VARIANTS = ("g1_main", "g1", "d2h", "d2h2", "d2h3a", "d2h3", "d2h4_dir", 
 # Stream-shard Layer-1 PLE dense ops (`key_proj`, norms, short conv, `ple_conv.L1` state pool) across TP ranks when
 # tp divides HC=4 (e.g. TP4: 1 stream/rank -> 4x smaller key_w & conv pool, -45.8 MB HBM/rank, 1 small TP all_gather).
 PLE_TP_SHARD_ENV = "FLASHNEXT_PLE_TP_SHARD"
+PREFILL_PLE_TP_SHARD_ENV = "FLASHNEXT_PREFILL_PLE_TP_SHARD"
 
 GRANULARITIES = ("op", "mixer", "layer", "gdn_layer", "block", "block_front", "block12_fast0", "step")
 # "block": cut only at the QSA front | back boundary (and around embed / final head when they hold no layer):
@@ -321,6 +322,20 @@ class EngineConfig:
     # MADV_HUGEPAGE on the host KV arena reservation before its first write (cuts NUMA-balancing hint faults 512x;
     # default False preserves legacy profiles).
     host_kv_thp: bool = False
+    # Plan 71's lossless coded host tier (host_codec.CodedStore: a spilled unit is kept raw, coded by background
+    # threads, decoded bit for bit at its restore): HostKV(coded=). Set by the served deployment's prefill pools
+    # (PDPrefillProfile.host_codec); False = raw units.
+    host_codec: bool = False
+    # The P/D hand-off's sync copies bulk-packed (pd_export.export_request / import_request /
+    # sync_comp_slot_from_paged: one flat buffer per dtype group and launch instead of a copy per tensor; the same
+    # records and pools bit for bit). Set by the served deployment's pools (PDPrefillProfile / PDDecodeProfile
+    # .pd_bulk_io); False = main's per-tensor regions. The async hand-off (pd_export.ImportStager, export_begin,
+    # ExportPacker), which only the served deployment runs, is bulk only.
+    pd_bulk_io: bool = False
+    # The routed experts' static placement table (weights.placement_for): a file name in neuron/engine/ or a path;
+    # None: moe_placement.json. A profile's slot (PDDecodeProfile.moe_placement); tables fitted on the evaluation
+    # corpus never ship.
+    moe_placement: str | None = None
     # PLE n-gram table: "device" = BF16 checkpoint rows split over the world's device ranks (in-graph gather +
     # world collective); "host" = the FP8 checkpoint's table read from host memory once per step (engine/ple_host.py),
     # the step's rows fed as the region input ple_emb. The checkpoint format decides which one loads (weights.py).

@@ -55,19 +55,37 @@ EXPERT_SUFFIXES = (".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")
 PLACEMENT_FILE = Path(__file__).with_name("moe_placement.json")
 
 
+def placement_path(name: str | Path | None = None) -> Path:
+    """Resolve a placement table path (absolute, relative to this module's directory if present, else cwd)."""
+    if not name:
+        return PLACEMENT_FILE
+    p = Path(name)
+    return p if p.is_absolute() or not (PLACEMENT_FILE.parent / p).is_file() else PLACEMENT_FILE.parent / p
+
+
+def placement_for(ecfg, path: str | Path | None = None) -> Path:
+    """Placement table for `ecfg`: `path` when given (a bench arm's table), else the engine config's
+    `moe_placement` (a profile's table, EngineConfig.moe_placement), else moe_placement.json."""
+    return placement_path(path if path is not None else getattr(ecfg, "moe_placement", None))
+
+
 @lru_cache(maxsize=None)
-def _placement_table() -> dict[int, tuple[int, ...]]:
-    with open(PLACEMENT_FILE) as f:
+def _placement_table(path: str | Path = PLACEMENT_FILE) -> dict[int | str, tuple[int, ...]]:
+    p = Path(path)
+    with open(p) as f:
         tab = json.load(f)
-    out = {int(k): tuple(v) for k, v in tab["phys_to_global"].items()}
-    assert all(sorted(v) == list(range(tab["experts"])) for v in out.values()), PLACEMENT_FILE
+    out: dict[int | str, tuple[int, ...]] = {
+        ("mtp" if k == "mtp" else int(k)): tuple(v) for k, v in tab["phys_to_global"].items()
+    }
+    want = list(range(tab["experts"]))
+    assert all(sorted(v) == want for v in out.values()), p
     return out
 
 
-def moe_placement(layer: int) -> list[int] | None:
-    """Static expert placement of main layer `layer` (0..47): pl[p] = global expert held at physical slot p (EP rank
-    r owns slots [r*EL, (r+1)*EL)); None for anything else (the MTP layer keeps the contiguous layout)."""
-    pl = _placement_table().get(layer)
+def moe_placement(layer: int | str, path: str | Path | None = None) -> list[int] | None:
+    """Static expert placement of `layer` (0..47, or optional "mtp"): pl[p] = global expert held at physical slot p
+    (EP rank r owns slots [r*EL, (r+1)*EL)); None when absent (the MTP layer keeps the contiguous layout)."""
+    pl = _placement_table(placement_path(path)).get(layer)
     return None if pl is None else list(pl)
 
 
@@ -250,7 +268,7 @@ def _layer(ck, cfg, prefix, attn, with_ple, rank, ecfg, device, keep_cat, pl=Non
     return d
 
 
-def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
+def load_rank_weights(ecfg, rank: int, device, log=print, placement_file: str | Path | None = None) -> dict:
     """Returns {"cfg", "format" ("bf16" | "fp8"), "head", "final_hc", "layers": {i: {...}}, ["mtp"]} with device
     tensors."""
     cfg = TextConfig.from_model_dir(ecfg.model_dir)
@@ -264,17 +282,22 @@ def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
     e0 = (rank // (ecfg.world // ecfg.ep)) * EL
     ck.expert_rows = list(range(e0, e0 + EL))
     keep_cat = ecfg.impls.get("hc_mix")  # hc weight layout follows the hc_mix impl (_hc)
-    if keep_cat == "nki_fused":  # fail at load, not at the first trace, on a config the kernels lack
+    if keep_cat in hc_ops.NKI_LAYOUTS:  # fail at load, not at the first trace, on a config the kernels lack
         hc_ops.check_nki_config(cfg.rms_norm_eps, cfg.hc_count)
     P = TEXT_PREFIX
     t0 = time.time()
     tp, t = ecfg.tp, rank % ecfg.tp
     head = head_ops.shard_head_weights(
         {"embed": ck.get(f"{P}embed_tokens.weight"), "lm_head": ck.get("lm_head.weight")}, t, tp)
+    if ecfg.impls.get("lm_head_argmax") == "nki_wt" and "lm_head" in head:  # the NKI lm_head + top-k read lm_head_t
+        head["lm_head_t"] = lm_head_ops.prepare_weight_t(head.pop("lm_head"))
     out = {"cfg": cfg, "format": fmt, "head": _dev(head, device), "layers": {}}
     out["final_hc"] = _hc(_hc_weights(ck, f"{P}hyper_connection_mixer", BF16, False), keep_cat, device)
+    pl_path = placement_for(ecfg, placement_file)
+    if pl_path != PLACEMENT_FILE:
+        log(f"[rank {rank}] moe placement: {pl_path}")
     for i in ecfg.layers:
-        pl = moe_placement(i)
+        pl = moe_placement(i, pl_path)
         ck.expert_rows = pl[e0:e0 + EL]  # physical slots [e0, e0 + EL) of layer i; expert_start stays e0
         d = _layer(ck, cfg, f"{P}layers.{i}", cfg.is_attention(i), i in cfg.ple_layer_ids, rank, ecfg, device,
                    keep_cat, pl)
@@ -283,8 +306,9 @@ def load_rank_weights(ecfg, rank: int, device, log=print) -> dict:
             log(f"[rank {rank}] layer {i} ({d['kind']}{', ple' if 'ple' in d else ''}) on device "
                 f"({time.time() - t0:.0f}s)")
     if ecfg.mtp or ecfg.load_mtp:
-        ck.expert_rows = list(range(e0, e0 + EL))  # MTP layer: contiguous layout, original gate
-        d = _layer(ck, cfg, "mtp.layers.0", True, False, rank, ecfg, device, keep_cat)
+        mtp_pl = moe_placement("mtp", pl_path)
+        ck.expert_rows = mtp_pl[e0:e0 + EL] if mtp_pl is not None else list(range(e0, e0 + EL))
+        d = _layer(ck, cfg, "mtp.layers.0", True, False, rank, ecfg, device, keep_cat, mtp_pl)
         d["final_hc"] = _hc(_hc_weights(ck, "mtp.hyper_connection_mixer", BF16, False), keep_cat, device)
         d["pre"] = _dev({"fc_embedding": ck.get("mtp.fc_embedding.weight"),
                          "fc_hidden": ck.get("mtp.fc_hidden.weight"),

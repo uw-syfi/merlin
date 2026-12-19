@@ -60,6 +60,7 @@ import torch.nn.functional as F
 
 from merlin.serving.qwen3_8_flash_next.neuron.engine import config as engine_cfg
 from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd
+from merlin.serving.qwen3_8_flash_next.neuron.engine import launch_clock as _lc
 from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as gdn_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
@@ -1027,16 +1028,63 @@ class _Builder:
                 outs.append(ple_ops.ple_residual_torch(s3, gated, conv).view(-1, C))
             env[f"{L}.s_ple"] = self.my_slice(env, torch.cat(outs, 0))
 
+        def ple_post_windows_batched(env, L=L, src=prev, emb_name=emb_name, ple_f=ple_f, hc_l=hc_l, post_out=post_out,
+                                     wy=str(self.imp.get("gdn_prefill", "")).startswith("nki_wy")):
+            """Varlen windows, EngineConfig.ple_window_batch (the 200M prefill pools'): batch token-independent
+            project/gate/residual over [1, T, C]; under the ``nki_wy`` window invariant with ``Tw >= Ls``, also batch
+            the dilated conv and pool gather/scatter across [W, Tw, C] (one barriered scatter instead of W serial pool
+            reads/writes)."""
+            w = env[f"w.{L}.ple"]
+            pool = env[f"ple_conv.{L}"]
+            streams = self.tp_full(env, env[src])
+            s_work = ple_ops.ple_slice_streams(streams, env["tp_rank"], ple_f) if ple_f > 1 else streams
+            T, C = s_work.shape
+            s3 = s_work.view(1, T, C)
+            emb = env[emb_name].to(s_work.dtype).view(1, T, -1)
+            key, value = ple_ops.ple_project_torch(emb, w["key"], w["value"])
+            gated, conv_in = ple_ops.ple_gate_torch(key, value, s3, w["norm_key"], w["norm_query"],
+                                                    w["norm_conv"], eps, hc_l)
+            Tw, Ls = self.win, pool.shape[1]
+            if Tw >= Ls and wy and (ple_f > 1 or C <= 4096):
+                assert T % Tw == 0, (T, Tw)
+                barrier = gdn_ops.fusion_barrier if gdn_ops._HBM_COPY is not None else None
+                conv = ple_ops.ple_conv_windows_batched(
+                    conv_in.view(T // Tw, Tw, C), w["conv"], pool, env["slot"], env["n_valid"],
+                    cfg.ple_conv_dilation, barrier=barrier).view(1, T, C)
+            else:
+                convs = []
+                for wi, rs in self.windows(env):
+                    sl = env["slot"][wi:wi + 1]
+                    state = pool[sl]
+                    ci = conv_in[:, rs, :]
+                    c_w, _ = ple_ops.ple_short_conv_torch(ci, w["conv"], state, cfg.ple_conv_dilation)
+                    full = torch.cat([state[0].to(ci.dtype), ci[0]], dim=0)
+                    pool[sl] = gdn_ops._gather_rows(full, env["n_valid"][wi:wi + 1], Ls)[None].to(pool.dtype)
+                    convs.append(c_w)
+                conv = torch.cat(convs, dim=1)
+            out = ple_ops.ple_residual_torch(s3, gated, conv).view(T, C)
+            env[post_out] = out if ple_f > 1 else self.my_slice(env, out)
+
         reads = [prev, emb_name, f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
         if ple_f > 1 and "tp_rank" not in reads:
             reads.append("tp_rank")
         reads += ["slot", "n_valid"] if self.pre else ["slots", "out_slots"]
         reads += ["ple_rows"] if pw and not self.pre else []
+        ple_seg = -1 if (self.pre and ple_f > 1 and self.rsag) else 0
         if self.win:
             assert not pw, "ple_window: one prefill chunk per group (no varlen windows)"
-            self.add(f"{L}.ple_post", "ple_post", ple_post_windows, reads + ["positions"], [f"{L}.s_ple"], i, "ple")
-            return f"{L}.s_ple"
-        self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [f"{L}.s_ple"], i, "ple")
+            batch = bool(getattr(self.ecfg, "ple_window_batch", False))
+            assert batch or ple_f == 1, "ple_tp_shard's window step: the batched PLE post (ple_window_batch)"
+            self.add(f"{L}.ple_post", "ple_post", ple_post_windows_batched if batch else ple_post_windows,
+                     reads + ["positions"], [post_out], i, "ple", ple_seg)
+        else:
+            self.add(f"{L}.ple_post", "ple_post", ple_post, reads, [post_out], i, "ple", ple_seg)
+        if ple_f > 1:
+            def ple_ag(env, L=L, f=ple_f, src_loc=post_out):
+                full = ple_ops.ple_gather_streams(env[src_loc], _ag_tp, f)
+                env[f"{L}.s_ple"] = self.my_slice(env, full)
+
+            self.add(f"{L}.ple_ag", "all_gather", ple_ag, [post_out] + self.spr, [f"{L}.s_ple"], i, "ple", ple_seg)
         return f"{L}.s_ple"
 
     # ---- deferred HC combine (hc_mix "nki_fused")
@@ -2056,6 +2104,7 @@ def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, rel
     def settle(target):
         nonlocal done, waited
         wait(target[1])
+        _lc.CLOCK.observe(target[2])
         waited = target[0]
         if release is not None:
             for j in range(done + 1, target[0] + 1):
@@ -2069,10 +2118,11 @@ def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, rel
             materialize(r)
         t = time.perf_counter()
         outs = r.fn(*[env[n] for n in r.inputs])
+        st = _lc.CLOCK.stamp()
         env.update(zip(r.outputs, outs))
         n_coll += r.has_collective
         if r.outputs:
-            pending.append((k, outs))
+            pending.append((k, outs, st))
         while pending and pending[0][0] <= k - lag:
             waitable = pending.popleft()
         if k % sync_every == sync_every - 1 and waitable is not None and waitable[0] > waited:

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import time
 from pathlib import Path
@@ -191,6 +192,7 @@ def main():
     ap.add_argument("--dev-iters", type=int, default=10)
     ap.add_argument("--iso-k", type=int, default=5)
     a = ap.parse_args()
+    a.out = os.path.abspath(a.out)  # the ranks run in temp folders removed at exit (launch.py)
     lo, hi = (int(x) for x in a.cores.split("-"))
     raise SystemExit(spawn(main_rank, list(range(lo, hi + 1)), a.port, a))
 

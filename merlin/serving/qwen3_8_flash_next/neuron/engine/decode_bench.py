@@ -649,6 +649,7 @@ def main():
     a = ap.parse_args()
     if a.profile:
         raise SystemExit(run_profile(a))
+    a.out = os.path.abspath(a.out)  # the ranks run in temp folders removed at exit (launch.py)
     lo, hi = (int(x) for x in a.cores.split("-"))
     raise SystemExit(spawn(main_rank, list(range(lo, hi + 1)), a.port, a))
 

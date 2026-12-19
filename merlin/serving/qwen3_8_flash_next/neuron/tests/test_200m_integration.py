@@ -35,6 +35,7 @@ import torch
 
 from merlin.serving.qwen3_8_flash_next.neuron.engine import (
     config as cfg_mod,
+    decode_lookahead as LA,
     decode_pd as DP,
     program as prog_mod,
 )
@@ -58,6 +59,12 @@ F32 = torch.float32
 I32 = torch.int32
 I64 = torch.int64
 
+PROFILES_200M = (
+    ("AGENTX_PD16_200M_B16_K2", "PD_DECODE_8C_B16_V2G_K2_FP8KV_LA", 16, (8, 16), 32, 2, 2.06, [1.85, 2.27]),
+    ("AGENTX_PD16_200M_B16_K3", "PD_DECODE_8C_B16_V2G_K3_FP8KV_LA", 16, (8, 16), 32, 3, 2.32, [2.09, 2.55]),
+    ("AGENTX_PD16_200M_B24_K2", "PD_DECODE_8C_B24_V2G_K2_FP8KV_LA", 24, (12, 24), 48, 2, 2.06, [1.85, 2.27]),
+    ("AGENTX_PD16_200M_B24_K3", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 24, (16, 24), 48, 3, 2.32, [2.09, 2.55]),
+)
 
 
 @pytest.fixture(scope="module")
@@ -72,6 +79,81 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 # ============================================================================================= SEAM 1: 1A x 1B
+def test_seam1_qsa_decode_front_pd_fp8_comp_all_L_variants():
+    """qsa_decode_front_pd_nki handles FP8 comp_pool (E4M3->BF16 before nc_transpose) for L=1,3,4,5 and PSUM fits."""
+    src_path = Path(__file__).resolve().parents[1] / "ops" / "qsa_decode_front_pd_nki.py"
+    src = src_path.read_text()
+    tree = ast.parse(src)
+
+    # Verify all 4 L entries + debug entries exist and route through _front -> _scores
+    fn_names = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    for L in (1, 3, 4, 5):
+        assert f"qsa_dec_front_l{L}" in fn_names
+        assert f"qsa_dec_front_l{L}_dbg" in fn_names
+    assert "nl.float8_e4m3" in src
+    assert "nisa.activation(dst=src_b_ring[k % CB_RING], op=nl.copy, data=bufs[k % nring])" in src
+    assert "oob_mode.skip" not in src
+
+    # Verify PSUM bank sizing (cb * GPB * L * 4 <= 512) and single-launch R<=128 front_chunks for B16/B24/B32
+    for L in (1, 3, 4, 5):
+        ncol = L * 4
+        cb_max = 1 << (max(1, 512 // (8 * ncol)).bit_length() - 1)
+        for C in (16384, 65536, 131072, 262144):
+            NC = (C // 64) // 128
+            cb = min(4, cb_max, NC)
+            assert NC % cb == 0 and cb * 8 * ncol <= 512, (L, C, NC, cb)
+
+    assert FPD.MAX_LAUNCH_ROWS == 128
+    for B, k, want_chunks in (
+        (16, 2, [(0, 48)]),
+        (16, 3, [(0, 64)]),
+        (24, 2, [(0, 72)]),
+        (24, 3, [(0, 96)]),
+        (32, 3, [(0, 128)]),
+        (32, 4, [(0, 80), (80, 80)]),
+    ):
+        L = k + 1
+        assert FPD.front_chunks(B * L, L) == want_chunks
+        assert FPD.front_chunks(B, 1) == [(0, B)]
+        FPD.configure_rows((B // 2, B), L)
+        try:
+            assert FPD.rows_per_seq(B * L) == L
+            assert FPD.rows_per_seq(B) == 1
+        finally:
+            FPD.configure_rows((), None)
+
+    # Verify PD_DECODE_8C_B24_V2G_K3_FP8KV_LA v2g_rows (single-launch T=768) + decode_shapes validation
+    from merlin.serving.qwen3_8_flash_next.service import decode_shapes
+
+    ecfg_b24 = cfg_mod.EngineConfig(**P.PROFILES["PD_DECODE_8C_B24_V2G_K3_FP8KV_LA"].engine_kwargs())
+    lay_b24 = prog_mod.layout_of(ecfg_b24)
+    G = ecfg_b24.dp if lay_b24.split else 1
+    raw_dec = sorted({lay_b24.slice_rows(b * n) * G for b in ecfg_b24.decode_buckets for n in (ecfg_b24.mtp_k + 1, 1)})
+    dec = sorted({DP.v2_launch_rows(T, v2g=False) for T in raw_dec})
+    dec_v2g = sorted({DP.v2_launch_rows(T, v2g=True) for T in raw_dec})
+    assert DP.V2G_MAX_T == 1024
+    assert ecfg_b24.decode_buckets == (16, 24)  # the served ladder
+    assert raw_dec == [128, 192, 512, 768]
+    assert dec == [128, 192, 384, 512]
+    assert dec_v2g == [128, 192, 512, 768]
+    ds_chk = decode_shapes.check(P.PROFILES["AGENTX_PD16_200M_B24_K3"])
+    assert ds_chk["key"] == [2, 262144, 64, 48000] and ds_chk["gap"] is None, ds_chk
+
+    # Verify preserved integration fixes: 47d6e345 (_front_whole FP8 control) & 8fabda59 (bench_pd_decode f"{g}.{b}")
+    qsa_sh_src = (Path(__file__).resolve().parents[1] / "ops" / "qsa_sharded.py").read_text()
+    assert "def run_ctrl(q, k, pos_d, shard_d, tp_d):" in qsa_sh_src
+    bench_dec_src = (Path(__file__).resolve().parents[1] / "bench" / "bench_pd_decode.py").read_text()
+    assert 'uniform(seed, f"{g}.{b}", r.seq_len + j)' in bench_dec_src
+
+    # Verify single-launch qsa_decode_attn (R <= 128) preserves FP8 KV in the Bp > 32 tlv_ring path!
+    assert QS.ATTN_KERNEL_ROWS == 128
+    assert QS._attn_launches(96) == [(0, 96, 96)]
+    assert QS._attn_launches(128) == [(0, 128, 128)]
+    dec_nki_src = (Path(__file__).resolve().parents[1] / "ops" / "qsa_sharded_decode_nki.py").read_text()
+    assert "ATTN_MAX_BP = 64" in dec_nki_src
+    assert "tlk_c = nl.ndarray((KPOOL * bn, HD), dtype=kdt, buffer=nl.sbuf)" in dec_nki_src
+    assert "nisa.activation(dst=tlk_c_src, op=nl.copy, data=tlk_c)" in dec_nki_src
+    assert "TLV = [nl.ndarray((KPOOL, HD), dtype=vdt, buffer=nl.sbuf) for _ in range(NB)]" in dec_nki_src
 
 
 def test_seam1_qsa_front_pd_b24_k3_r96_fp8_comp_nki_sim(monkeypatch):
@@ -335,6 +417,55 @@ def test_seam1_gdn_g1_chunked_decode_bf16_ssm_and_pdt_psum(monkeypatch):
     assert [DP.g1_tag(i, 1) for i in (0, 1, 2)] == ["g0b", "g1b", "g2b"]
 
 
+def test_seam1_qsa_decode_selftest_and_lookahead_fp8_k3_b16_b24():
+    """qsa_sharded decode self-test helpers + decode_lookahead.self_test work with FP8 KV, BF16 SSM, K=3, B=16/24."""
+    saved = (QS.KV_SHARDS, QS.TOK_PER_SB, QS.SINK_BLOCK)
+    try:
+        QS.configure(2, sink=True)
+        # Verify decode_self_test_rows caps cleanly at DECODE_KERNEL_ROWS=64 for B16 K=3 (64) & B24 K=3 (96->64)
+        assert QS.decode_self_test_rows((8, 16), 3) == 64
+        assert QS.decode_self_test_rows((12, 24), 3) == 64
+        assert QS.decode_self_test_rows((12, 24), 2) == 64
+
+        # Verify FP8 comp + FP8 k/v pool fills, scores_tolerance, and regression_draw work at n_local=2048 (C=16384)
+        n_local = 2048
+        C = n_local * Q.RATIO * QS.KV_SHARDS
+        NLB = C // QS.TOK_PER_SB
+        nblk = 512
+        cache = Q.new_cache(nblk, 1, dtype=F8, comp_dtype=F8)
+        dv = {k: cache[k] for k in ("k", "v", "comp")}
+        QS._fill_pools(dv)
+        for name, t in dv.items():
+            assert t.dtype == F8, (name, t.dtype)
+            b = t.view(torch.uint8)
+            assert not bool(((b & 0x78) == 0x78).any()), f"{name} contains Trainium Inf/NaN exponent-15 bytes"
+        g = torch.Generator().manual_seed(QS.ATTN_SEED)
+        lbt, pos, q_idx, q12 = QS._selftest_draw(g, nblk, 64, NLB, C)
+        tol = QS.scores_tolerance(q_idx, dv["comp"], lbt)
+        assert tol.shape == (64, 1, n_local) and bool(torch.isfinite(tol).all())
+        q12_r, lbt_r, gr_r, va_r = QS.regression_draw(nblk, 24, n_local, nblk, comp=dv["comp"])
+        assert q12_r.shape == (24, 12, Q.HEAD_DIM) and lbt_r.max() < nblk
+    finally:
+        QS.KV_SHARDS, QS.TOK_PER_SB, QS.SINK_BLOCK = saved
+
+    # P68 decode_lookahead.self_test with FP8 KV + BF16 SSM + K=3 at B=16 and B=24!
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_decode_chain import _chain_oracle_engine
+
+    for B, slots in ((16, 32), (24, 48)):
+        eng = _chain_oracle_engine(3, chain=True)
+        del eng._decode_inputs, eng._moe_live
+        eng.ecfg.mtp_k = 3
+        eng.ecfg.kv_dtype = "fp8"
+        eng.ecfg.comp_dtype = "fp8"
+        eng.ecfg.gdn_ssm_dtype = "bf16"
+        eng.ecfg.num_blocks = 52000
+        eng.ecfg.slots_per_request = 1
+        eng.ecfg.num_slots = slots
+        eng.ecfg.decode_buckets = (B // 2, B)
+        for a in eng.state.allocs:
+            a.free_slots = list(range(1, slots))
+        rep = LA.self_test(eng, n_steps=8, quotas=(5, 40, 9), B=B, log=lambda *_: None)
+        assert rep["passed"] and rep["steps"] == 8 and rep["B"] == B and rep["prep"]["prep_hit"] >= 1, rep
 
 
 # ============================================================================================= SEAM 2: 1A x 2A+2B
@@ -444,6 +575,82 @@ def test_seam2_qsa_prefill_v2_fp8_against_sparse_partials_ref():
 
 
 # ============================================================================================= SEAM 3: V2.7 x v24 MoE
+def test_seam3_served_prefill_qsa_v27_plus_moe_v24_program(model_cfg):
+    """The served prefill pools (PD_PREFILL_4C_MTP_FP8KV_T4096: QSA prefill V2.7 + the v24 prefill MoE on FP8 KV /
+    comp and BF16 GDN state, region granularity "gdn_layer") build single-pass 262k programs (no 2-half split back)
+    that pass moe_prefill_v2.check_regions, never mix QSA front / back collectives with the MoE's in a region, and
+    run each MoE block's packet all-gather before its experts and its reduce-scatter after, the packet dead before
+    the reduce-scatter (B05); the served deployment passes pd_geometry with 0 diffs."""
+    prof = P.PROFILES["PD_PREFILL_4C_MTP_FP8KV_T4096"]
+    ecfg = cfg_mod.EngineConfig(**prof.engine_kwargs())
+    assert ecfg.kv_dtype == "fp8" and ecfg.comp_dtype == "fp8" and ecfg.gdn_ssm_dtype == "bf16"
+    imp = ecfg.impls
+    assert (imp["qsa_front"], imp["qsa_back"], imp["qsa_prefill_attn"]) == ("chunk_v27", "chunk_v27", "union_v27")
+    assert imp["moe_routed"] == MV2.IMPL_V24 and MV2.uses(ecfg) and ecfg.granularity == "gdn_layer"
+
+    w = pd_geometry.meta_weights(ecfg, model_cfg)
+    with pd_geometry._engine_shards(ecfg):
+        st_pre = prog_mod.build_stages(ecfg, model_cfg, w, "prefill", 1, split_back=False)
+        regs_pre = prog_mod.group_regions(st_pre, ecfg.granularity_for("prefill"), ("next_ids", "L47.out"))
+        st_mtp = prog_mod.build_mtp_stages(ecfg, model_cfg, w, "mtp_prefill", split_back=False)
+        regs_mtp = prog_mod.group_regions(st_mtp, ecfg.granularity_for("mtp_prefill"), ("mtp.next_ids",))
+        st_fo = prog_mod.build_mtp_stages(ecfg, model_cfg, w, "mtp_prefill", split_back=False, front_only=True)
+        regs_fo = prog_mod.group_regions(st_fo, ecfg.granularity_for("mtp_prefill"), ("mtp.next_ids",))
+    for regs in (regs_pre, regs_mtp, regs_fo):
+        MV2.check_regions(regs)
+    assert not any("h0" in s.name or "h1" in s.name for s in st_pre + st_mtp)
+    assert not DP.uses_v2_layout(ecfg)  # the prefill MoE reads the native r1 weight layout (not decode's v2 layout)
+    n_moe = 0
+    for r in regs_pre + regs_mtp:
+        kinds = [s.kind for s in r.stages]
+        has_qsa_front = any(k.endswith("_front") for k in kinds)
+        has_qsa_back = any(k.endswith("_back") for k in kinds)
+        has_moe = any(s.name.endswith(".moe.experts") for s in r.stages)
+        assert int(has_qsa_front) + int(has_qsa_back) + int(has_moe) <= 1, (r.name, kinds)
+        if has_moe:  # the block's own collectives (a "gdn_layer" region also holds its GDN mixer's all-gather)
+            n_moe += 1
+            ag_idx = [i for i, s in enumerate(r.stages) if s.kind == "all_gather" and ".moe." in s.name]
+            rs_idx = [i for i, s in enumerate(r.stages) if s.kind == "reduce_scatter" and ".moe." in s.name]
+            exp_idx = [i for i, s in enumerate(r.stages) if s.name.endswith(".moe.experts")]
+            assert len(ag_idx) == 1 and len(rs_idx) == 1 and len(exp_idx) == 1, r.name
+            assert ag_idx[0] < exp_idx[0] < rs_idx[0], r.name
+            pkt_name = r.stages[ag_idx[0]].writes[0]
+            for s in r.stages[rs_idx[0]:]:
+                assert pkt_name not in s.reads, f"B05 hazard: {pkt_name} read after RS in {s.name}"
+    assert n_moe == 49  # 48 layers + MTP, one MoE block per region
+    res = pd_geometry.check("AGENTX_PD16_200M_B24_K3_T4096")
+    assert res["status"] == "pass" and res["diff"] == [], res
+    assert res["programs"]["prefill0"]["errors"] == 0 and res["programs"]["prefill0"]["built"] == 3
 
 
 # ============================================================================================= 200M PROFILES & GEOMETRY
+@pytest.mark.parametrize("dep_name,dec_name,B,buckets,slots,k,al,band", PROFILES_200M)
+def test_200m_profiles_geometry_and_invariants(dep_name, dec_name, B, buckets, slots, k, al, band):
+    """All 4 AGENTX_PD16_200M_* profiles pass pd_geometry and meet HBM/AL/CLI invariants."""
+    dep = P.PROFILES[dep_name]
+    dec = P.PROFILES[dec_name]
+    assert dep.bench_concurrency == 256
+    assert dep.draft_tokens == k and dep.mtp_al == pytest.approx(al)
+    assert dec.decode_buckets == buckets and dec.max_num_seqs == B and dec.num_slots == slots
+    want_blks = 48000 if B >= 24 else 52000
+    assert dec.num_blocks == want_blks and dec.kv_tokens_per_group == (want_blks - 1) * 2 * 32
+    assert dec.kv_dtype == "fp8" and dec.comp_dtype == "fp8" and dec.gdn_ssm_dtype == "bf16"
+    # the B24 K3 pool carries E2E11b j754's chain (block12_fast0); the others keep the profile default
+    assert dec.decode_moe == "fused_decode_v2g" and dec.decode_chain == (
+        "block12_fast0" if dec_name == "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA" else "block")
+
+    # HBM check: FP8 KV (52000 blocks x 252,928 B = 13.152 GB) + BF16 SSM (slots x 14.16 MB) < baseline 14.085 GB
+    kv_gb = dec.num_blocks * 252928 / 1e9
+    ssm_gb = dec.num_slots * 14.16 / 1e3
+    assert kv_gb + ssm_gb < 14.0, f"{dec_name}: KV+SSM {kv_gb + ssm_gb:.3f} GB exceeds budget"
+
+    # pd_geometry gate: 0 diffs, 0 program errors; the window path's 262k bucket adds the 2-half split back programs
+    res = pd_geometry.check(dep_name)
+    assert res["status"] == "pass" and res["diff"] == [], res
+    assert res["programs"]["prefill0"]["errors"] == 0 and res["programs"]["decode"]["errors"] == 0
+    assert res["programs"]["prefill0"]["built"] == 5 and res["programs"]["prefill0"]["regions"] == 324
+
+    # pd16_job CLI resolves --al-target and --al-band automatically from the profile
+    args = pd16_job.parse_args(["--out", "/tmp/unused", "--profile", dep_name])
+    assert args.al_target == pytest.approx(al)
+    assert args.al_band == band

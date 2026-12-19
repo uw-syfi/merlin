@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import remove_work_root
 from merlin.serving.qwen3_8_flash_next.service import host_budget as HB
 from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES, AgentXPD16Profile, PoolSpec
 
@@ -123,9 +124,12 @@ def spawn_probes(tmp_path, profile, monkeypatch) -> list[dict]:
     sup.log_dir.mkdir(parents=True)
     sup.place()
     sup.spawn()
-    for _, p in sup.procs:
-        p.join(120)
-        assert p.exitcode == 0, p
+    try:
+        for _, p in sup.procs:
+            p.join(120)
+            assert p.exitcode == 0, p
+    finally:
+        remove_work_root(sup.work_root)  # the ranks' folders' folder, as Supervisor.shutdown does (plan 145)
     assert HB.TUNABLES not in os.environ and HB.WARM_TRIM_ENV not in os.environ  # restored after the spawn
     assert applied == ([False] if HB.malloc_policy_env(profile, {}) else [])
     return [json.loads(f.read_text()) for f in sorted(sup.log_dir.glob("probe_*.json"))]

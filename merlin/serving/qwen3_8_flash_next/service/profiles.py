@@ -191,6 +191,29 @@ class AgentXProfile(Profile):
     big_prefill: dict = field(default_factory=dict)  # prefill bucket T -> the context buckets T is warmed at
     # near-end snapshot offsets below S (agentx_scheduler.near_end_of; None: NEAR_END, () the main snapshot only)
     near_end: tuple | None = None
+    # host tier: a new host entry frees its unshared superseded ancestors' states (prefix_cache.HostTier `prune`)
+    host_prune: bool = False
+    # when host_prune is on, keep the shallowest ancestor snapshot (>= 4096 tok) on the path (pure token-prefix rule):
+    # on, tuned on AgentX replays, easy to change in one place
+    host_prune_keep_root: bool = True
+    # minimum token gain over restored depth to take a main snapshot (None: prefill_buckets[0])
+    snapshot_min_gain: int | None = None
+    # pure token-prefix KV-path placement & branch-point snapshots (agentx_scheduler.branch_snapshot_of); off keeps
+    # main's placement and snapshots. The 200M deployments' prefill pools turn it on (PD_BRANCH_SNAPSHOTS)
+    branch_snapshot: bool = False
+    branch_min_gain: int = 512  # tuned on AgentX replays, easy to change in one place
+    # minimum (S - d0) gain required to emit near-end snapshots when near_end is set (0: always)
+    near_end_min_gain: int = 0
+    # plan 107: the main snapshot's depth (agentx_scheduler.snapshot_align_of): "off" (main's) at S, "window" at the
+    # window prefill engine's window boundary below it (the served pools': PD_T4096_SNAPSHOTS)
+    snapshot_align: str = "off"
+    # plan 140: in-flight sibling prefix sharing (agentx_scheduler, "In-flight sharing"; off: main's; PD_T4096_CACHE)
+    inflight_share: bool = False
+    # plan 105's scheduler walks (agentx_scheduler.sched_rematch_of / sched_keys_of): a waiting request's device match
+    # refreshed through the tries' change logs, and each request's block keys built once for its trie walks; both
+    # decision-equal to main's walks. The served deployment's prefill pools turn them on (PD_T4096_SCHED_WALKS)
+    sched_rematch: bool = False
+    sched_keys: bool = False
 
     def config_json(self) -> dict:
         return dict(
@@ -353,6 +376,17 @@ class PDPrefillProfile(AgentXFP8Profile):
     host_kv_reserve_bytes: int = 0
     host_kv_raw: bool = True  # host units with the raw-key ring rows (EngineConfig.host_kv_raw)
     host_kv_thp: bool = False  # MADV_HUGEPAGE on host KV reservation (EngineConfig.host_kv_thp)
+    host_codec: bool = False  # plan 71's lossless coded host tier (EngineConfig.host_codec)
+    pd_bulk_io: bool = False  # the hand-off's sync copies bulk-packed (EngineConfig.pd_bulk_io; PD_200M_BULK_IO)
+    ple_tp_shard: bool = False  # TP4 stream-shard Layer-1 PLE dense ops (FLASHNEXT_PREFILL_PLE_TP_SHARD=0/1)
+    # the proactive keep-on-device host pre-spill (pd_prefill_sched._proactive_spill): a DP group under this many free
+    # blocks copies LRU entries to its host tier without dropping a host-only entry (0: off, main's), at most
+    # proactive_spill_budget_blocks blocks a step (0: the host plane's SPILL_INFLIGHT chunks per shard; PD_T4096_CACHE)
+    proactive_spill_free_blocks: int = 0
+    proactive_spill_budget_blocks: int = 0
+    # the prefill kernel set: neuron/engine/config.py PD_PREFILL_IMPLS with these (op, impl) pairs replaced
+    # (PD_PREFILL_200M_IMPLS: the served deployment's)
+    prefill_impls: tuple = ()
     # the window prefill's modes (the EngineConfig fields of these names; PD_PREFILL_200M_MODES: the 200M prefill
     # pools'), off in main's prefill pools
     mtp_front_only: bool = False
@@ -361,12 +395,24 @@ class PDPrefillProfile(AgentXFP8Profile):
     ple_window_batch: bool = False
     # the regions compile through runtime.compile_direct_aot (EngineConfig.direct_aot; the T4096 pools': PD_T4096_HOST)
     direct_aot: bool = False
+    # the rank parses its record payloads with msgspec (pd_rank.pd_record_parser, plan 105; PD_T4096_HOST)
+    record_msgspec: bool = False
+    # the async P->D export's budget (pd_prefill_sched.begin_exports / _xplan): max_chunks units per DP group, each
+    # rank launching only its own group's exports (False: max_chunks shared by the pool's DP groups, main's)
+    export_per_group: bool = False
+    # plan 96: host-tier-sourced P->D exports in export2's final form (pd_prefill_sched._xnew, the export's rows below
+    # the restored prefix read from the rank's host tier; False: every export's rows from the device, main's)
+    host_export: bool = False
 
     def engine_kwargs(self) -> dict:
-        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS, PREFILL_PLE_TP_SHARD_ENV
 
-        kw = dict(super().engine_kwargs(), impls=dict(PD_PREFILL_IMPLS), prefill_varlen="window", prefill_window=512,
-                  host_kv_reserve_bytes=self.host_kv_reserve_bytes, host_kv_raw=self.host_kv_raw)
+        ple_env = os.environ.get(PREFILL_PLE_TP_SHARD_ENV, "").strip()
+        ple_shard = (ple_env != "0") if ple_env else self.ple_tp_shard
+        kw = dict(super().engine_kwargs(), impls=dict(PD_PREFILL_IMPLS, **dict(self.prefill_impls)),
+                  prefill_varlen="window", prefill_window=512, ple_tp_shard=ple_shard,
+                  host_kv_reserve_bytes=self.host_kv_reserve_bytes, host_kv_raw=self.host_kv_raw,
+                  host_kv_thp=self.host_kv_thp, host_codec=self.host_codec, pd_bulk_io=self.pd_bulk_io)
         if self.mtp_export:
             kw.update(load_mtp=True, pd_mtp=True)
         kw["prefill_defer_ple"] = self.prefill_defer_ple
@@ -429,6 +475,8 @@ class PDDecodeProfile(AgentXFP8Profile):
     mtp_p1_compact: bool = False
     # the regions compile through runtime.compile_direct_aot (EngineConfig.direct_aot; the 200M decode pool's)
     direct_aot: bool = False
+    # the rank parses its record payloads with msgspec (pd_rank.pd_record_parser, plan 118; the 200M decode pool's)
+    record_msgspec: bool = False
     # the decode kernel set: neuron/engine/config.py PD_DECODE_IMPLS with these (op, impl) pairs replaced
     # (PD_DECODE_200M_IMPLS: the 200M decode pools'; their kernels are described there)
     decode_impls: tuple = ()
@@ -439,12 +487,17 @@ class PDDecodeProfile(AgentXFP8Profile):
     # TP stream-sharded Layer-1 PLE dense ops (`key_proj`, norms, conv, `ple_conv.L1` pool -> 4x smaller at TP4 with
     # 1 intra-chip TP all_gather; -45.8 MB HBM/rank, P/D wire format unchanged; FLASHNEXT_PLE_TP_SHARD=0/1 overrides).
     ple_tp_shard: bool = False
+    # the routed experts' placement table (EngineConfig.moe_placement: a file in neuron/engine/ or a path; None:
+    # moe_placement.json). Only a table fitted on non-corpus routes may be set here; the served deployment's decode
+    # pool sets plan 158's (PD_200M_DECODE_PLACEMENT).
+    moe_placement: str | None = None
     # plan 100's occupancy-matched decode rungs over a bucket ladder (service/decode_rungs.py; pd_rank, the scheduler)
     # and the steps that must fit a lower rung before the pool steps down (decode_rungs.RUNG_HOLD)
     decode_rungs: bool = False
     decode_rung_hold: int = 64
     # the async hand-off's import chunks per chip and decode step (pd_rank.AsyncImport; IMPORT_CHUNKS_PER_STEP 2)
     import_chunks_per_step: int = 2
+    pd_bulk_io: bool = False  # the hand-off's sync copies bulk-packed (EngineConfig.pd_bulk_io; PD_200M_BULK_IO)
 
     def grid(self) -> Grid:
         """Every decode bucket at every context bucket; with plan 100's decode rungs the lower rungs only at the
@@ -469,6 +522,9 @@ class PDDecodeProfile(AgentXFP8Profile):
                   direct_aot=self.direct_aot)
         if chain is not None:
             kw["decode_chain"] = chain
+        if self.moe_placement is not None:
+            kw["moe_placement"] = self.moe_placement
+        kw["pd_bulk_io"] = self.pd_bulk_io
         return kw
 
 
@@ -502,6 +558,50 @@ def node_of(replica: AgentXFP8Profile, name: str, replicas: int, bench_concurren
     kw.update(name=name, replicas=replicas, chips=replicas * replica.chips, bench_concurrency=bench_concurrency)
     return AgentXNodeProfile(**kw)
 
+
+
+# AgentXPD16Profile fields that the rank processes read from their environment: (field, variable). When the supervisor
+# spawns the ranks it exports each field the profile sets (not None) with os.environ.setdefault (supervisor.rank_env),
+# so a variable the service was started with still wins, as an override, even when empty; pd16_job reads the same
+# view (profile_env). The supervisor's own consumers take the fields as parameters, and a set variable, even an empty
+# one, overrides them the same way (protocol.announce_mode: the router agrees with the decode leader). The empty-wins
+# rule is for these bridged fields; a supervisor-only switch's reader keeps its documented meaning of "" (as on main:
+# supervisor_gc off, decode_cpu_frac the default share; numa_place.split_roles_enabled, pd_arena.arena_bytes and
+# host_budget's reserve: unset).
+RANK_ENV = (
+    ("announce", "FLASHNEXT_PD_ANNOUNCE"),
+    ("async_handoff", "FLASHNEXT_PD_ASYNC_HANDOFF"),
+    ("async_restore", "FLASHNEXT_PD_ASYNC_RESTORE"),
+    ("gc_sync", "FLASHNEXT_PD_GC_SYNC"),
+    ("stats_period_s", "FLASHNEXT_PD_STATS_PERIOD_S"),
+    ("ple_resident", "FLASHNEXT_PLE_RESIDENT"),
+    ("rank_threads", "FLASHNEXT_RANK_THREADS"),
+    ("inbox_reader", "FLASHNEXT_INBOX_READER"),
+    ("native_trie", "FLASHNEXT_NATIVE_TRIE"),
+    ("shm_ring", "FLASHNEXT_SHM_RING"),
+    ("exch_hdr_np", "FLASHNEXT_EXCH_HDR_NP"),
+)
+
+
+def env_value(v) -> str:
+    """A profile value as its environment string: a bool "1" / "0", a tuple its items joined by commas, an integral
+    float without its ".0"."""
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (tuple, list)):
+        return ",".join(env_value(x) for x in v)
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() else repr(v)
+    return str(v)
+
+
+def profile_env(profile, env=None) -> dict:
+    """The environment the profile's rank processes see: `env` (default os.environ) and, where it leaves them unset,
+    the profile's RANK_ENV fields."""
+    out = dict(os.environ if env is None else env)
+    for k, v in (profile.rank_env() if hasattr(profile, "rank_env") else {}).items():
+        out.setdefault(k, v)
+    return out
 
 
 @dataclass(frozen=True)
@@ -550,6 +650,12 @@ class AgentXPD16Profile:
     # NUMA-balancing hint faults), arena halves bound to the prefill pools' nodes and prefaulted before serving.
     # FLASHNEXT_NUMA_PLACE=0 turns it off for an A/B.
     numa_place: bool = True
+    # Optional disjoint per-role CPU split on shared NUMA nodes (numa_place.SPLIT_ROLES_ENV; Track A): gives decode
+    # and prefill separate physical/SMT cores so prefill host work never preempts decode ranks.
+    numa_split_roles: bool = False
+    # the decode ranks' share of a shared node's CPUs under numa_split_roles (numa_place.decode_cpu_frac;
+    # FLASHNEXT_NUMA_DECODE_CPU_FRAC overrides): None keeps numa_place.DEFAULT_DECODE_CPU_FRAC (1/3)
+    numa_decode_cpu_frac: float | None = None
     # the RAM guard's reserve for serving-time growth (host_budget.guard_params; FLASHNEXT_HOST_RESERVE_GB overrides):
     # None keeps host_budget.RESERVE_GB; AGENTX_PD16 95 GB (plan 67: j243's growth 82-90 GB plus the bigger tier's
     # +2.6 GB of host-trie nodes)
@@ -558,6 +664,58 @@ class AgentXPD16Profile:
     # gc + malloc_trim after each warm-up shape); None: glibc's defaults (a dynamic threshold, 8 arenas per CPU)
     malloc_arena_max: int | None = None
     malloc_mmap_threshold: int | None = None
+    # plan 116: the supervisor's collector at ready (supervisor.freeze_for_serving: start-up's heap frozen, CPython's
+    # generation-2 threshold set to this; FLASHNEXT_SUPERVISOR_GC overrides): None keeps CPython's collector as is
+    supervisor_gc: int | None = None
+    # the router's placement of new requests (pd_runtime.ROUTER_PLACEMENTS): "hint" (main's: the pool of the deepest
+    # hinted prefix, else the fewest queued prompt tokens) or "cost" (the 200M deployments', PD_200M_ROUTER: the least
+    # queued uncached tokens plus the prompt's own past the pool's hinted prefix)
+    router_placement: str = "hint"
+    # the router's idle-prefill-pool watchdog (pd_runtime.PDRouter.check): seconds a live prefill pool may make no
+    # step while unpinned requests wait for it before the service fails (0: off, main's; PD_200M_ROUTER: 60)
+    idle_pool_s: float = 0.0
+    # The rank processes' switches (RANK_ENV: exported at spawn; None leaves the variable unset, the code default):
+    # - announce: when the router announces a request to the decode pool (protocol.ANNOUNCE_MODES; the router takes
+    #   the field, the decode leader its variable);
+    # - async_handoff: imports in rounds inside the decode steps, exports read back inside the next prefill step;
+    # - async_restore: the prefill pools' host-tier restores issued in the steps' launch pieces (plan 62);
+    # - gc_sync: (prefill, decode) executed steps between synchronized full collections (pd_rank.SyncGc);
+    # - stats_period_s: (prefill, decode) seconds between the pool leaders' statistics emits (plan 116);
+    # - ple_resident: the PLE table's residency ("populate" | "lock"; engine.py);
+    # - rank_threads: torch's intra-op threads per rank (launch.py: 4);
+    # - inbox_reader: the pool leaders drain their record inboxes with a reader thread (inbox.LeaderInbox, plan 97);
+    # - native_trie: plan 114's native tries, ("dec",) the decode pool's retention tries and ("tier",) the prefill
+    #   pools' prefix caches and host tiers (native_trie.py, native_tier.py: built at the rank's start; a host that
+    #   cannot build them serves the exact Python ones);
+    # - shm_ring: plan 121's shared-memory ring for each pool's ("exchange",) record exchange and ("agree",) export
+    #   agree, and its ctypes binding ("cdll": every ring call releases the GIL) (shm_ring.py; the supervisor creates
+    #   the rings for these parts; a pool that cannot use its ring runs on Gloo);
+    # - exch_hdr_np: plan 121's numpy view of the record exchange's header (replica.header_view).
+    announce: str | None = None
+    async_handoff: bool | None = None
+    async_restore: bool | None = None
+    gc_sync: tuple | None = None
+    stats_period_s: tuple | None = None
+    ple_resident: str | None = None
+    rank_threads: int | None = None
+    inbox_reader: bool | None = None
+    native_trie: tuple | None = None
+    shm_ring: tuple | None = None
+    exch_hdr_np: bool | None = None
+    # plan 105: the frontend appends each chat record's block hashes ("ph", which its tokenizer thread computes anyway);
+    # the router places with them and the prefill ranks take them as the prompts' prefix hashes (decision-equal: without
+    # them each computes its own)
+    record_hashes: bool = False
+    # The supervisor's host paths (its consumers take the fields; their variables override them; None: off):
+    # - prompt_slab: plan 121's prompt slab, prompts by reference (prompt_slab.py; FLASHNEXT_PROMPT_SLAB);
+    # - tokenize_memo: plan 142's exact memoized chat tokenization in the frontend (tokenize_memo.py;
+    #   FLASHNEXT_TOKENIZE_MEMO).
+    prompt_slab: bool | None = None
+    tokenize_memo: bool | None = None
+
+    def rank_env(self) -> dict:
+        """RANK_ENV's variables for the fields this profile sets."""
+        return {k: env_value(getattr(self, f)) for f, k in RANK_ENV if getattr(self, f) is not None}
 
     # ------------------------------------------------------------------------------------------ pools
     def pool_profiles(self) -> list:
@@ -784,6 +942,7 @@ PD_PREFILL_200M_IMPLS = PD_200M_MODEL_IMPLS + (
 PD_PREFILL_200M_MODES = dict(mtp_front_only=True, mtp_split_back=True, union_pad_rows=True, ple_window_batch=True)
 # The ancestor-state prune (host_prune) stays off here: on top of near_end=() it added +0.7 pt of cache read at j258's
 # tier (seed 42) but +0.1 / -0.25 pt at plan 71's x1.34 tier (seeds 42 / 43); the field host_prune turns it on
+# Plan 57 Job F (j299), the base of the deployments below (AGENTX_PD16 keeps Job E's sizing): plan 76's prefill
 # snapshots, hand-off arenas 4 x 28 GB (Job E: 20; FLASHNEXT_PD_ARENA_GB overrides) and the RAM guard's reserve
 # 95 -> 63 GB, so the tier per rank is unchanged (the guard subtracts the arenas at full size: +32 GB of arenas,
 # -32 GB of reserve). j288 (arenas 4 x 20 GB) peaked at 97.7% of an arena (19.53 GB) with 372 refusals and 386
@@ -807,6 +966,219 @@ PROFILES["AGENTX_PD16_B16"] = replace(
 # Plan 86 stage 2's hook (off by default): the same deployment with the v2g decode MoE, registered only when its decode
 # profile PD_DECODE_8C_B16_V2G exists (kernel/qwen-moe-v2g-s2 merged after its device GO); pd16_job --decode-moe v2g
 # serves it. Its decode self-test shape is B16's: v2g changes the MoE launch, not the QSA decode kernels.
+if "PD_DECODE_8C_B16_V2G" in PROFILES:
+    PROFILES["AGENTX_PD16_B16_V2G"] = replace(
+        PD16_JOB_F, name="AGENTX_PD16_B16_V2G",
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16_V2G") if ps.role == "decode" else ps
+                         for ps in PD16_JOB_F.pool_specs))
+    # Track 1A (SemiAnalysis InferenceX FP8 KV + FP8 indexer keys + BF16 GDN SSM state):
+    # - Prefill HBM: 16,000 blocks x 239,616 B = 3.834 GB KV + 16 x 14.16 MB = 0.227 GB SSM = 4.060 GB (vs baseline
+    #   4.270 GB: -210 MB HBM, 1.95x device KV = 1.024M tok/chip); HostTier (host_kv_raw=False): 226,304 B/block = exact
+    #   2.000x host block capacity in the same host RAM + 1.916x smaller GDN/PLE state snapshots.
+    # - Decode HBM: 52,000 blocks x 252,928 B = 13.152 GB KV + 32 x 14.16 MB = 0.453 GB SSM = 13.605 GB (vs baseline
+    #   14.085 GB: -480 MB HBM, 1.89x decode KV = 3.328M tok/chip, unlocking B24/B32 headroom).
+    PROFILES["PD_PREFILL_4C_MTP_FP8KV"] = replace(
+        PROFILES["PD_PREFILL_4C_MTP"], name="PD_PREFILL_4C_MTP_FP8KV",
+        num_blocks=16000, kv_dtype="fp8", comp_dtype="fp8", gdn_ssm_dtype="bf16", prefill_impls=PD_200M_MODEL_IMPLS,
+        **PD_PREFILL_200M_MODES)
+    PROFILES["PD_DECODE_8C_B16_V2G_FP8KV"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G"], name="PD_DECODE_8C_B16_V2G_FP8KV",
+        num_blocks=52000, kv_dtype="fp8", comp_dtype="fp8", gdn_ssm_dtype="bf16")
+    PROFILES["AGENTX_PD16_B16_V2G_FP8KV"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G"], name="AGENTX_PD16_B16_V2G_FP8KV",
+        pool_specs=(
+            PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+            PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+            PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_FP8KV", 8),
+        ))
+    # Track 1B deployment profiles (all opt-in; AGENTX_PD16 / _B16 / _B16_V2G remain unchanged).
+    PROFILES["AGENTX_PD16_B16_V2G_LA"] = replace(
+        PD16_JOB_F, name="AGENTX_PD16_B16_V2G_LA",
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16_V2G_LA") if ps.role == "decode" else ps
+                         for ps in PD16_JOB_F.pool_specs))
+    PROFILES["AGENTX_PD16_B16_V2G_K3"] = replace(
+        PD16_JOB_F, name="AGENTX_PD16_B16_V2G_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=256,
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B16_V2G_K3") if ps.role == "decode" else ps
+                         for ps in PD16_JOB_F.pool_specs))
+    PROFILES["AGENTX_PD16_B24_V2G_K3"] = replace(
+        PD16_JOB_F, name="AGENTX_PD16_B24_V2G_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=320,
+        pool_specs=tuple(replace(ps, base="PD_DECODE_8C_B24_V2G_K3") if ps.role == "decode" else ps
+                         for ps in PD16_JOB_F.pool_specs))
+    # Integrated 200M tok/$ campaign profiles (Track 1A FP8 KV/comp + BF16 GDN SSM x Track 1B B16/B24 K=2/3 + P68 LA;
+    # prefill uses PD_PREFILL_4C_MTP_FP8KV).
+    PROFILES["PD_DECODE_8C_B16_V2G_K2_FP8KV_LA"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G_FP8KV"], name="PD_DECODE_8C_B16_V2G_K2_FP8KV_LA",
+        draft_tokens=2, decode_chain="block", gdn_g1_variant="d2h9_ring8", ple_tp_shard=True)
+    PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G_FP8KV"], name="PD_DECODE_8C_B16_V2G_K3_FP8KV_LA",
+        draft_tokens=3, decode_chain="block", gdn_g1_variant="d2h9_ring8", ple_tp_shard=True)
+    PROFILES["PD_DECODE_8C_B24_V2G_K2_FP8KV_LA"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G_K2_FP8KV_LA"], name="PD_DECODE_8C_B24_V2G_K2_FP8KV_LA",
+        decode_buckets=(12, 24), max_num_seqs=24, num_slots=48, num_blocks=48000)
+    # The served 200M decode pool (E2E12's): B24 K=3 on the bucket ladder (16, 24) with plan 100's occupancy-matched
+    # decode rungs (decode_rungs.py: the pool steps at B16 while its largest group holds <= 16 requests), the async
+    # hand-off importing 4 chunks per chip and step, and E2E11b j754's decode switches: the block12_fast0 chain with
+    # the compacted MTP pass 1, direct AOT dispatch, msgspec record parsing, the zero-spill streamed G1 in one launch
+    # per layer at both rungs (d2h10_stream: gdn_layer.G1_SINGLE_LAUNCH_VARIANTS), the a2a merge + gate decode back
+    # (a2a_gate_wt) and plan 106's K_F rank split (j754 and E2E12 j766 set the last three in their launch
+    # environment).
+    PROFILES["PD_DECODE_8C_B24_V2G_K3_FP8KV_LA"] = replace(
+        PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"], name="PD_DECODE_8C_B24_V2G_K3_FP8KV_LA",
+        decode_buckets=(16, 24), max_num_seqs=24, num_slots=48, num_blocks=48000, decode_rungs=True,
+        import_chunks_per_step=4, decode_chain="block12_fast0", mtp_p1_compact=True, direct_aot=True,
+        record_msgspec=True, gdn_g1_variant="d2h10_stream",
+        decode_impls=tuple(dict(PD_DECODE_200M_IMPLS, qsa_decode_back="a2a_gate_wt", qsa_front_split="rank").items()))
+    # agy C11 (b8f0cddf): the 200M prefill pools place a subagent on its pure token-prefix KV path and snapshot its
+    # branch point (agentx_scheduler.branch_snapshot_of); every other profile keeps main's placement and snapshots
+    PD_BRANCH_SNAPSHOTS = (("branch_snapshot", True),)
+    PD_200M_SNAPSHOTS = PD_PREFILL_SNAPSHOTS + PD_BRANCH_SNAPSHOTS
+    _PREFILL_FP8KV_POOLS = (
+        PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_200M_SNAPSHOTS),
+        PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV", 4, PD_HOST_TIER + PD_200M_SNAPSHOTS),
+    )
+    # a252f6bc's router, its only one, on every 200M deployment (E2E11b j754's FLASHNEXT_PD_IDLE_POOL_S=60 and
+    # _ROUTER_MIN_HINT_TOKENS=1024, now pd_runtime.ROUTER_MIN_HINT_TOKENS): the cost placement and the 60 s
+    # idle-prefill-pool watchdog. Main's AGENTX_PD16 and the deployments derived from it keep main's hint placement,
+    # without a watchdog
+    PD_200M_ROUTER = dict(router_placement="cost", idle_pool_s=60.0)
+    PROFILES["AGENTX_PD16_200M_B16_K2"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B16_K2",
+        draft_tokens=2, mtp_al=2.06, bench_concurrency=256, **PD_200M_ROUTER,
+        pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_K2_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B16_K3"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B16_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=256, **PD_200M_ROUTER,
+        pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_K3_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B24_K2"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B24_K2",
+        draft_tokens=2, mtp_al=2.06, bench_concurrency=256, **PD_200M_ROUTER,
+        pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K2_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B24_K3"] = replace(
+        PROFILES["AGENTX_PD16_B16_V2G_FP8KV"], name="AGENTX_PD16_200M_B24_K3",
+        draft_tokens=3, mtp_al=2.32, bench_concurrency=256, **PD_200M_ROUTER,
+        pool_specs=_PREFILL_FP8KV_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))
+    # Track A (j506 prefill-cache + 1x8P unified prefill + host RAM reallocation + NUMA CPU split):
+    # - Prefill HBM (j506 measured 17.07 GB / 24.6 GB cap -> 7.53 GB unused on 2x4P, ~11.1 GB on 1x8P EP32):
+    #   * PD_PREFILL_4C_MTP_FP8KV_V2 (2x4P): num_blocks=34,000 (+4.31 GB -> 2.176M tok/chip = 2.13x), num_slots=24
+    #     (+0.12 GB), snapshot_bank=64 (+0.99 GB -> zero skipped_no_slot), host_kv_thp=True -> ~22.50 GB peak (<23.5).
+    #   * PD_PREFILL_8C_MTP_FP8KV (1x8P TP4xDP8xEP32): EP32 cuts experts -3.775 GB (+0.213 GB MoE buf = -3.56 GB net),
+    #     unlocking num_blocks=48,000 (+7.67 GB -> 3.072M tok/chip = 3.0x), num_slots=24, snapshot_bank=64 -> ~22.29 GB
+    #     peak, AND eliminates prefill0/prefill1 pool-split misses (all 8 DP groups visible to one AgentXScheduler).
+    # - Host RAM (strictly <= 1,350 GB < 1,400 GB cap; j506 arena high_water was 9.84 GB / 28 GB = 35%):
+    #   * arena_bytes = 4 x 16 GB = 64 GB (-48 GB freed from arenas), host_reserve_gb = 85.0 GB (C256 growth safety),
+    #     PD_HOST_TIER_V2 = 24 GiB start / 36 GiB reserve + host_kv_raw=False + host_prune=True (reclaims dead ancestor
+    #     GDN states). Under a raw FP8KV tier (host_codec False), RAM guard grants ~27.5 GiB/rank
+    #     (~945 GB host tier = 8.35M host tok/chip + 2.18-3.07M HBM = 10.5-11.4M tok/chip) with ~1,340 GB worst peak.
+    PD_HOST_KV_V2_GIB = 24
+    PD_HOST_RESERVE_V2_GIB = 36
+    PD_HOST_TIER_V2 = (
+        ("host_kv_bytes", PD_HOST_KV_V2_GIB << 30),
+        ("host_kv_reserve_bytes", PD_HOST_RESERVE_V2_GIB << 30),
+        ("host_kv_raw", False),
+        ("host_prune", True),
+    )
+    PROFILES["PD_PREFILL_4C_MTP_FP8KV_V2"] = replace(
+        PROFILES["PD_PREFILL_4C_MTP_FP8KV"], name="PD_PREFILL_4C_MTP_FP8KV_V2",
+        num_blocks=34000, num_slots=24, snapshot_bank=64, host_kv_thp=True)
+    # Track 3B2: T=4096/DP-group (W=8 x 512 windows, T_world=16,384 on 4P EP16 -> 320 tok/expert = 2x denser MoE
+    # and 2x better GDN/QSA weight amortization!). num_blocks=31,000 (-3,000 x 239,616 B = -0.72 GB) offsets T=4096
+    # extra +0.6-0.7 GB activation/MoE-buf HBM (~22.5 GB peak, >2 GB headroom under 24.6 GB cap).
+    # The served deployment's prefill pools: the 200M prefill kernel set (PD_PREFILL_200M_IMPLS) at region granularity
+    # "gdn_layer" (each GDN layer's MoE in its mixer's region: 111 -> 75 target regions per step, one MoE layer per
+    # region), and E2E11b j754's FLASHNEXT_PD_EXPORT_PER_GROUP=1 and FLASHNEXT_PD_HOST_EXPORT=1: the async export's
+    # budget per DP group and plan 96's host-sourced exports.
+    PROFILES["PD_PREFILL_4C_MTP_FP8KV_T4096"] = replace(
+        PROFILES["PD_PREFILL_4C_MTP_FP8KV_V2"], name="PD_PREFILL_4C_MTP_FP8KV_T4096",
+        prefill_buckets=(4096,), max_batch_tokens=16384, num_blocks=31000, num_slots=24,
+        snapshot_bank=64, host_kv_thp=True, granularity="gdn_layer", prefill_impls=PD_PREFILL_200M_IMPLS,
+        export_per_group=True, host_export=True)
+    PROFILES["PD_PREFILL_8C_MTP_FP8KV"] = replace(
+        PROFILES["PD_PREFILL_4C_MTP_FP8KV_V2"], name="PD_PREFILL_8C_MTP_FP8KV",
+        chips=8, world=32, attn_dp=8, attn_tp=4, moe_ep=32, max_batch_tokens=16384,
+        num_blocks=48000, num_slots=24, snapshot_bank=64, host_kv_thp=True)
+    _PREFILL_FP8KV_V2_POOLS = (
+        PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV_V2", 4, PD_HOST_TIER_V2 + PD_200M_SNAPSHOTS),
+        PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV_V2", 4, PD_HOST_TIER_V2 + PD_200M_SNAPSHOTS),
+    )
+    # agy C9 and C11 (E2E11b j754's FLASHNEXT_PREFILL_PLE_TP_SHARD=1 and FLASHNEXT_PREFILL_DEFER_PLE=1): the T4096
+    # prefill pools stream-shard the Layer-1 PLE over TP4 and build each window step's PLE inputs right before the
+    # first region that reads them
+    PD_T4096_PLE = (("ple_tp_shard", True), ("prefill_defer_ple", True))
+    # E2E11b j754's FLASHNEXT_NEAR_END=3072, _NEAR_END_MIN_GAIN=16384, _SNAPSHOT_MIN_GAIN=512, _SNAPSHOT_ALIGN=window
+    # and _BRANCH_SNAPSHOT=1: the T4096 pools take one near-end snapshot 3,072 tokens below the main one when the
+    # request computes at least 16,384 tokens, a main snapshot from 512 tokens of gain at a window boundary, and branch
+    # snapshots. The near-end offset and both gains: tuned on AgentX replays, easy to change in one place
+    PD_T4096_SNAPSHOTS = (("near_end", (3072,)), ("near_end_min_gain", 16384), ("snapshot_min_gain", 512),
+                          ("snapshot_align", "window")) + PD_BRANCH_SNAPSHOTS
+    # E2E11b j754's FLASHNEXT_INFLIGHT_SHARE=1 and FLASHNEXT_PROACTIVE_SPILL_FREE_BLOCKS / _BUDGET_BLOCKS=4096 / 3584
+    # (with _SPILL_NO_DROP=1, now the proactive copies' only form): in-flight sibling sharing, and the proactive
+    # pre-spill under 4,096 free blocks, 3,584 blocks a step. The watermark and the budget: tuned on AgentX replays,
+    # easy to change in one place
+    PD_T4096_CACHE = (("inflight_share", True), ("proactive_spill_free_blocks", 4096),
+                      ("proactive_spill_budget_blocks", 3584))
+    # plan 71 (j290 GO; j754 ran it through pd16_job's SERVED_ENV FLASHNEXT_HOST_CODEC=1): the served prefill pools'
+    # host tier is the lossless coded one
+    PD_200M_HOST_CODEC = (("host_codec", True),)
+    # E2E11b j754's FLASHNEXT_DIRECT_AOT=1 and FLASHNEXT_RECORD_MSGSPEC=1 on the T4096 prefill ranks: direct AOT
+    # dispatch of the regions and msgspec record parsing
+    PD_T4096_HOST = (("direct_aot", True), ("record_msgspec", True))
+    # E2E11b j754's hand-off copies (pd_export's bulk I/O, on by default at a252f6bc): the served deployment's pools
+    # bulk-pack the sync hand-off's copies (EngineConfig.pd_bulk_io: one flat buffer per dtype group, 73 -> 1-2 state,
+    # 39 -> 1-2 KV and 13 -> 1 raw copies a launch, the same bytes); every other profile keeps main's per-tensor regions
+    PD_200M_BULK_IO = (("pd_bulk_io", True),)
+    # plan 105's scheduler walks (E2E11b j754's launch; decision-equal)
+    PD_T4096_SCHED_WALKS = (("sched_rematch", True), ("sched_keys", True))
+    _PREFILL_FP8KV_T4096_POOLS = (
+        PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV_T4096", 4,
+                 PD_HOST_TIER_V2 + PD_T4096_SNAPSHOTS + PD_T4096_PLE + PD_200M_HOST_CODEC + PD_T4096_HOST
+                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE),
+        PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV_T4096", 4,
+                 PD_HOST_TIER_V2 + PD_T4096_SNAPSHOTS + PD_T4096_PLE + PD_200M_HOST_CODEC + PD_T4096_HOST
+                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE),
+    )
+    _PREFILL_FP8KV_1X8P_POOLS = (
+        PoolSpec("prefill0", "prefill", "PD_PREFILL_8C_MTP_FP8KV", 8, PD_HOST_TIER_V2 + PD_200M_SNAPSHOTS),
+    )
+    # plan 158 (E2E12): the served decode pool places its routed experts by engine/moe_placement_decode_repo64.json, a
+    # parity-64 table fitted on a decode bench's routes over this repository's own sources: no AgentX corpus, trace
+    # or served run's routes (its "fit" block records the source; neuron/bench/moe_placement_fit.py rebuilds it).
+    # Every other pool keeps moe_placement.json
+    PD_200M_DECODE_PLACEMENT = (("moe_placement", "moe_placement_decode_repo64.json"),)
+    PROFILES["AGENTX_PD16_200M_B16_K3_V2"] = replace(
+        PROFILES["AGENTX_PD16_200M_B16_K3"], name="AGENTX_PD16_200M_B16_K3_V2",
+        arena_bytes=16 * 10**9, host_reserve_gb=85.0, numa_split_roles=True,
+        pool_specs=_PREFILL_FP8KV_V2_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_K3_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B16_K3_1X8P"] = replace(
+        PROFILES["AGENTX_PD16_200M_B16_K3_V2"], name="AGENTX_PD16_200M_B16_K3_1X8P",
+        pool_specs=_PREFILL_FP8KV_1X8P_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B16_V2G_K3_FP8KV_LA", 8),))
+    PROFILES["AGENTX_PD16_200M_B24_K3_V2"] = replace(
+        PROFILES["AGENTX_PD16_200M_B24_K3"], name="AGENTX_PD16_200M_B24_K3_V2",
+        arena_bytes=16 * 10**9, host_reserve_gb=85.0, numa_split_roles=True,
+        pool_specs=_PREFILL_FP8KV_V2_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))
+    # The served 200M deployment (E2E11b j754's launch, its switches folded in): T=4096 prefill pools (PD_T4096_PLE:
+    # the Layer-1 PLE over TP4, deferred PLE inputs; PD_T4096_HOST: direct AOT, msgspec records), the B24 K=3 decode
+    # pool, hand-off arenas of 20 GB in whole
+    # 452,608 B units (pd_arena.UNIT: the size j754 used and reported), the RAM guard's reserve at 95 GB, 0.4 of a
+    # shared node's CPUs for decode, the supervisor's collector frozen at ready (threshold 30), and the rank switches:
+    # the soft announce, the async hand-off and restores, synchronized full collections every 1,024 steps, decode
+    # statistics every 2 s, the PLE table populated, one torch thread, the leaders' inbox reader threads, the native
+    # decode tries and prefill tiers, every pool's exchange and agree through its shared-memory ring, the exchange
+    # header's numpy view; the frontend's chat records carry their block hashes; and the supervisor's prompt slab and
+    # tokenize memo.
+    PROFILES["AGENTX_PD16_200M_B24_K3_T4096"] = replace(
+        PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_T4096",
+        pool_specs=_PREFILL_FP8KV_T4096_POOLS + (
+            PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8,
+                     PD_200M_DECODE_PLACEMENT + PD_200M_BULK_IO),),
+        arena_bytes=44_188 * 452_608, host_reserve_gb=95.0, numa_decode_cpu_frac=0.4, supervisor_gc=30,
+        announce="soft", async_handoff=True, async_restore=True, gc_sync=(1024, 1024), stats_period_s=(0.5, 2.0),
+        ple_resident="populate", rank_threads=1, inbox_reader=True, record_hashes=True, native_trie=("dec", "tier"),
+        shm_ring=("exchange", "agree", "cdll"), exch_hdr_np=True, prompt_slab=True, tokenize_memo=True)
+    PROFILES["AGENTX_PD16_200M_B24_K3_1X8P"] = replace(
+        PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_1X8P",
+        pool_specs=_PREFILL_FP8KV_1X8P_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))
 
 
 def parse_cores(value: str) -> list[int]:

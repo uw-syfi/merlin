@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -172,6 +173,7 @@ def main():
     ap.add_argument("--ref", default="/scratch/tmp/engine_ref_full")
     ap.add_argument("--out", default="logs/engine/full_correctness.jsonl")
     a = ap.parse_args()
+    a.out = os.path.abspath(a.out)  # the ranks run in temp folders removed at exit (launch.py)
     lo, hi = (int(x) for x in a.cores.split("-"))
     raise SystemExit(spawn(main_rank, list(range(lo, hi + 1)), a.port, a))
 

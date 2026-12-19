@@ -23,6 +23,7 @@ import torch
 
 from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_kf_contig as BK
 from merlin.serving.qwen3_8_flash_next.neuron.engine import (
+    decode_lookahead,
     decode_pd,
     pd_export as X,
     state as st_mod,
@@ -134,6 +135,7 @@ def test_static_ast_and_b03_sdk233_invariants():
         "neuron/engine/state.py",
         "neuron/engine/pd_export.py",
         "neuron/engine/decode_pd.py",
+        "neuron/engine/decode_lookahead.py",
         "neuron/engine/program.py",
         "neuron/engine/engine.py",
         "service/pd_decode_sched.py",
@@ -348,6 +350,58 @@ def test_contig_v4_nosb576_composition_bitwise(cpu_nki_mods):
 
 
 # ============================================================================================= 4. Allocator & HBM budget
+def test_comp_slot_allocator_lifecycle_and_hbm_budget(monkeypatch):
+    """Exact 13-layer HBM <= 1.1 GB on B16 262k, 0 bytes on prefill, immediate release on finish despite
+    prefix-cache trie retention, deadlock-free admission gating, and lookahead key/restore hygiene."""
+    dec_cfg = EngineConfig(**PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"].engine_kwargs())
+    pre_cfg = EngineConfig(**PROFILES["PD_PREFILL_4C_MTP_FP8KV"].engine_kwargs())
+
+    assert FPD.comp_slot_enabled(dec_cfg) is True
+    assert FPD.comp_slot_enabled(pre_cfg) is False
+    s_comp = FPD.comp_slot_count(dec_cfg)
+    assert s_comp == 20  # pad slot 0 + 16 running/importing + 3 spare (sess/dead)
+    max_nlb = max(dec_cfg.context_buckets) // (Q.BLOCK_SIZE * dec_cfg.kv_shards)
+    assert max_nlb == 4096
+    added_bytes = s_comp * max_nlb * QS.GPB * Q.IDX_DIM * 1 * 13  # 12 main QSA + 1 MTP, FP8 E4M3
+    assert added_bytes == 1_090_519_040
+    assert added_bytes <= 1.1e9, f"added HBM {added_bytes / 1e9:.4f} GB exceeds 1.1 GB cap"
+
+    # Allocator lifecycle: immediate comp_slot free on release() even when paged KV stays trie-retained!
+    cfg = SimpleNamespace(eos_token_id=0, ngram_size=3)
+    al = st_mod.Alloc(dec_cfg, cfg, group=0)
+    assert al.comp_slots == 20 and len(al.free_comp_slots) == 19
+    assert al.can_admit(128)
+
+    reqs = []
+    for _ in range(19):
+        r = al.new_request()
+        al.ensure_blocks(r, 64)
+        assert 1 <= r.comp_slot < 20
+        reqs.append(r)
+    assert len({r.comp_slot for r in reqs}) == 19
+    assert len(al.free_comp_slots) == 0
+    assert al.can_admit(64) is False  # cleanly gates admission rather than popping empty list
+
+    # Hold blocks in prefix trie, release request -> blocks stay refcounted, comp_slot is freed immediately!
+    held_blocks = list(reqs[0].blocks)
+    freed_cs = reqs[0].comp_slot
+    al.trie_hold(held_blocks)
+    al.release(reqs[0])
+    assert reqs[0].comp_slot == 0
+    assert all(al.refcount(b) == 1 for b in held_blocks)
+    assert freed_cs in al.free_comp_slots
+    assert al.can_admit(64) is True
+
+    # Lookahead `_key` tracks `r.comp_slot`, and `_alloc_saved`/`_alloc_restore` preserves `free_comp_slots`
+    fake_eng = SimpleNamespace(own=0, state=SimpleNamespace(allocs=[al]))
+    saved = decode_lookahead._alloc_saved(fake_eng)
+    k0 = decode_lookahead._key(fake_eng, [[reqs[1]]], 16, 131072)
+    r_new = al.new_request()
+    assert r_new.comp_slot == freed_cs
+    k1 = decode_lookahead._key(fake_eng, [[r_new]], 16, 131072)
+    assert k0 != k1
+    decode_lookahead._alloc_restore(fake_eng, saved)
+    assert al.free_comp_slots == [freed_cs]
 
 
 # ============================================================================================= 5. Import & Stager sync
@@ -650,3 +704,23 @@ def test_qkv_idx_proj_t_zero_hbm_decode_and_prefill_parity():
         assert rel(a, b) <= 1e-3
 
 
+@pytest.mark.parametrize("prof_name", [
+    "AGENTX_PD16",
+    "AGENTX_PD16_200M_B16_K2",
+    "AGENTX_PD16_200M_B16_K3",
+    "AGENTX_PD16_200M_B24_K2",
+    "AGENTX_PD16_200M_B24_K3",
+])
+def test_pd_geometry_zero_wire_change_all_profiles(monkeypatch, prof_name):
+    """P/D wire geometry and warmup program checks pass with 0 diffs & 0 wire changes with `comp_slot` ON vs OFF."""
+    rep_on = pd_geometry.check(prof_name)
+    assert rep_on["status"] == "pass" and rep_on["diff"] == [], rep_on
+    assert all(p["errors"] == 0 for p in rep_on["programs"].values()), rep_on
+
+    # Verify wire geometry is strictly identical with comp_slot on vs off (ZERO protocol change!)
+    cfg, _ = pd_geometry.text_config(None)
+    dec_cfg = EngineConfig(**PROFILES[prof_name].pool_profile("decode").engine_kwargs())
+    g_on = pd_geometry.role_geometry(dec_cfg, cfg)
+    monkeypatch.setattr(FPD, "comp_slot_enabled", lambda e: False)
+    g_off = pd_geometry.role_geometry(dec_cfg, cfg)
+    assert g_on == g_off

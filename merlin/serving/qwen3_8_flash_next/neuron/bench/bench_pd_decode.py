@@ -92,6 +92,14 @@ Job 2 arms (off by default; the served engine's knobs, each against the host ste
   NCC  a failed neuronx-cc compile's workdir (log, command line, module.mlir, NKI kernels) is kept in the outputs,
        ncc_failed/rank<r>/<hash>/ (ranks 0-3), its first ERROR lines in pd_rank<r>.json / summary ncc_failed. No
        workdir is deleted during the run (j228: deleting passed ones raced the backend's NEFF read).
+  IMP  plan 98, --import-arms (with --chain and --lookahead): after the timing is saved, the served hand-off's start-up
+       self-test (pd_rank.selftest_import: a staged import exported back bitwise), then per arm the first chain arm's
+       lookahead loop on --import-forks forks of the deepest chain bucket's snapshot with the async hand-off's import
+       rounds of synthetic records at X MB per step (pool), in pd_decode_lookahead's host order (IMPORT_MODES' comment);
+       modes full / copy / put split a round into its H2D staging copies and its put regions. Per rank and step the
+       host timers, launches and round (IMPORT_ROW), under the NRT system profile; summary import_load
+       (analyze_import): period per arm and step class, host split per round, launch skew, put device time, and the
+       attribution against plan 98's predictions (IMPORT_PRED_98) and kill (IMPORT_KILL_MS).
 Profile analysis (parent): each rank's executions are mapped to its launches in launch order after a count check
 (executions == launches == host records) and an offset check (device start - host launch of every step's first
 region constant within 1 ms). summary.json: the kill lines of plan 56 job 1 (S1 error; S4 below the bar; D1 != D2;
@@ -179,6 +187,59 @@ def fork_chunk(tokens, depth: int, i: int, distinct: bool):
     return tokens[st:st + 32]
 
 
+# ------------------------------------------------------------------------------------------- plan 98: import load
+# --import-arms: the served decode loop's P->D import rounds under the bench's lookahead loop. Per arm, --import-forks
+# forks per chip of the deepest chain bucket's snapshot (bucket B stays the main one: free comp slots for the imports)
+# run --import-warm + --import-steps steps of the chain in pd_decode_lookahead's host order: launch; serial (release
+# the imports whose final round ran two steps before: their puts were read back with the step in between); late
+# (arrivals, FIFO admission while the chip has a comp slot: ImportStager.begin on every rank, then
+# PDDecodeScheduler._plan_round / _prefetch_round); exch (RecordExchange's per-step header broadcast); book (_issue /
+# _prefetch_next: the importing chip's H2D staging copies and put regions, queued behind the step); prep (the next
+# step's decode_prepare); bg (pd_rank.SyncGc's young collection, the automatic collector off); the read-back. The
+# imports are synthetic records (pd_rank.synthetic_record) over [--import-c0, --import-c1), the retained prefix c0 the
+# session's blocks (19 chunks + a final at the defaults, j672's mean import: 18.6 chunks), arriving at a fixed rate of
+# X MB per step: pool bytes in `_issue`'s accounting (chunks x chunk_bytes + finals x final_bytes, summed over chips;
+# j672 87 MB), one import per whole unit of the accumulated rate, on chips in turn. Modes (ImportStager.issue's
+# diagnostics switches): full (today's round), copy (the H2D staging copies only, no put region), put (the put regions
+# only: the index rows still go, the payload copies do not, so the regions write the staging set's previous bytes).
+# Host placement of an arm (plan 98 stage 1 after j676's kill: the rounds cost the bench 1.0 ms at 90 MB per step, so
+# the served excess is host contention), "<mode>@<MB>:<place>": free (the bench as it is: every thread of the rank on
+# the job's CPUs), split (the served launch's: every thread on its node's decode share, numa_place._split_node_cpus at
+# FLASHNEXT_NUMA_DECODE_CPU_FRAC, as place_rank pins a decode rank under FLASHNEXT_NUMA_SPLIT_ROLES), iso (in that
+# share, the rank's main thread alone on one hyperthread of its own physical core: the k-th rank of the node by core id
+# takes the share's k-th core; every other thread on the share's remaining hyperthreads). Per arm and rank the CPU time
+# of the main thread and of the others (by thread name) from /proc/self/task.
+IMPORT_MODES = ("full", "copy", "put")
+IMPORT_PLACES = ("free", "split", "iso")
+IMPORT_STRIDE = 3  # arrivals take chips 0, 3, 6, 1, 4, 7, 2, 5 in turn (coprime to G)
+IMPORT_ROW = ("t0", "t1", "n_dec", "serial", "n_serial", "released", "late", "n_late", "arrivals", "admitted",
+              "deferred", "exch", "book", "n_put", "pool", "own", "chips", "copy", "launch", "pack", "prep", "n_prep",
+              "bg", "wait", "t_r1", "importing", "miss", "dead", "staged", "wfence", "wcopy", "r0")
+# plan 98's frozen stage-0 predictions: the period (ms) under today's rounds at X MB per step (pool), (low, high)
+IMPORT_PRED_98 = {0: (83.0, 83.0), 30: (None, 84.0), 90: (88.0, 92.0), 220: (95.0, None)}
+IMPORT_KILL_MS = 2.0  # plan 98's kill for stage-1 branches (a) / (b): 90 MB per step costs < 2 ms on the bench
+
+
+def parse_import_arms(spec: str) -> list:
+    """--import-arms "full@0,full@90,copy@90,put@90,full@90:split,full@0" -> [(key, mode, MB per step, place)]: key
+    "imp.<mode>.<MB>" (+ ".<place>" unless free), a repeated arm's ".r<n>" (n: its occurrence)."""
+    out, seen = [], {}
+    for x in (s.strip() for s in (spec or "").split(",") if s.strip()):
+        arm, _, place = x.partition(":")
+        mode, _, mb = arm.partition("@")
+        place = place or "free"
+        if mode not in IMPORT_MODES or not mb or place not in IMPORT_PLACES:
+            raise ValueError(f"--import-arms {x!r}: <mode>@<MB per step>[:<place>], mode one of {IMPORT_MODES}, "
+                             f"place one of {IMPORT_PLACES}")
+        v = float(mb)
+        if v < 0:
+            raise ValueError(f"--import-arms {x!r}: negative load")
+        base = f"imp.{mode}.{mb}" + ("" if place == "free" else f".{place}")
+        n = seen[base] = seen.get(base, 0) + 1
+        out.append((base if n == 1 else f"{base}.r{n}", mode, v, place))
+    return out
+
+
 def proc_rss(path: str = "/proc/self/status") -> dict:
     """This process's VmRSS / VmHWM / RssAnon / RssFile / RssShmem in bytes (plan 100's served-grid warm-up)."""
     out = {}
@@ -202,6 +263,242 @@ def parse_rung_switch(spec: str):
     if len(set(rungs)) < 2 or hold < 1 or any(b <= 0 for b in rungs):
         raise ValueError(f"--rung-switch {spec!r}: <rung>,<rung>[,...]:<steps per rung>, at least two rungs")
     return rungs, hold
+
+
+def decode_share(node_cpus, frac: float) -> tuple:
+    """A node's decode CPU share as the served launch gives it under FLASHNEXT_NUMA_SPLIT_ROLES
+    (numa_place._split_node_cpus: SMT siblings split alike)."""
+    from merlin.serving.qwen3_8_flash_next.service.numa_place import _split_node_cpus
+
+    return _split_node_cpus(list(node_cpus), frac)[1]
+
+
+def iso_cpus(share, k: int, n_ranks: int) -> tuple:
+    """(main, others) of the k-th of n_ranks ranks on a node, in its decode share (two equal runs of SMT siblings, as
+    _split_node_cpus cuts them): main = the first hyperthread of the share's k-th physical core; others = the share
+    without the n_ranks main hyperthreads. Raises when the share has fewer physical cores than ranks."""
+    cs = sorted(set(share))
+    runs = []
+    for c in cs:
+        if runs and c == runs[-1][-1] + 1:
+            runs[-1].append(c)
+        else:
+            runs.append([c])
+    first = runs[0] if len(runs) == 2 and len(runs[0]) == len(runs[1]) else cs
+    if n_ranks > len(first) or not 0 <= k < n_ranks:
+        raise ValueError(f"iso: {n_ranks} ranks on {len(first)} physical cores of share {cs}")
+    mains = set(first[:n_ranks])
+    others = tuple(c for c in cs if c not in mains)
+    if not others:
+        raise ValueError(f"iso: no hyperthread left for the other threads in share {cs}")
+    return (first[k],), others
+
+
+def thread_ids() -> list:
+    return sorted(int(t) for t in os.listdir("/proc/self/task"))
+
+
+def place_threads(main_tid: int, main_cpus, other_cpus) -> dict:
+    """Every thread of this process on other_cpus, main_tid's on main_cpus -> {tid: its previous affinity} (a thread
+    that exits meanwhile is skipped)."""
+    prev = {}
+    for tid in thread_ids():
+        try:
+            prev[tid] = os.sched_getaffinity(tid)
+            os.sched_setaffinity(tid, set(main_cpus if tid == main_tid else other_cpus))
+        except OSError:
+            prev.pop(tid, None)
+    return prev
+
+
+def restore_threads(prev: dict, default) -> None:
+    """The arm's threads back to their previous affinity; threads created during it to `default`."""
+    for tid in thread_ids():
+        try:
+            os.sched_setaffinity(tid, prev.get(tid, default))
+        except OSError:
+            pass
+
+
+def thread_cpu() -> dict:
+    """{tid: (name, CPU seconds: utime + stime)} of this process's threads (/proc/self/task/<tid>/stat)."""
+    tck = os.sysconf("SC_CLK_TCK")
+    out = {}
+    for tid in thread_ids():
+        try:
+            with open(f"/proc/self/task/{tid}/stat") as f:
+                st = f.read()
+        except OSError:
+            continue
+        name = st[st.index("(") + 1:st.rindex(")")]
+        f_ = st[st.rindex(")") + 2:].split()
+        out[tid] = (name, (int(f_[11]) + int(f_[12])) / tck)
+    return out
+
+
+def thread_cpu_delta(a: dict, b: dict, main_tid: int, wall_s: float) -> dict:
+    """Per-thread CPU between two thread_cpu() snapshots over wall_s -> main thread's CPU fraction, the others' summed
+    fraction and by thread name (top 8), and the thread counts."""
+    d = {tid: (nm, c - a.get(tid, (nm, 0.0))[1]) for tid, (nm, c) in b.items()}
+    by = {}
+    for tid, (nm, c) in d.items():
+        if tid != main_tid:
+            by[nm] = by.get(nm, 0.0) + c
+    w = max(wall_s, 1e-9)
+    return dict(wall_s=round(wall_s, 3), main=round(d.get(main_tid, ("", 0.0))[1] / w, 3),
+                others=round(sum(by.values()) / w, 3),
+                by_name={k: round(v / w, 3) for k, v in sorted(by.items(), key=lambda kv: -kv[1])[:8]},
+                threads=len(b), new_threads=len(set(b) - set(a)))
+
+
+class ImportArrivals:
+    """One import-load arm's arrivals (the same on every rank): per step the rate X MB / one import's pool bytes is
+    accumulated, and each whole unit is one import on the next chip in turn (stride IMPORT_STRIDE)."""
+
+    def __init__(self, mb_per_step: float, bytes_per_import: int, groups: int, stride: int = IMPORT_STRIDE):
+        self.rate = mb_per_step * 1e6 / bytes_per_import if bytes_per_import and mb_per_step else 0.0
+        self.acc, self.chip, self.G, self.stride = 0.0, 0, groups, stride
+
+    def step(self) -> list:
+        self.acc += self.rate
+        out = []
+        while self.acc >= 1.0 - 1e-9:
+            self.acc -= 1.0
+            out.append(self.chip)
+            self.chip = (self.chip + self.stride) % self.G
+        return out
+
+
+def import_pool_bytes(c0: int, c1: int, S: int, chunk: int, chunk_bytes: int, final_bytes: int, has_cs: bool) -> tuple:
+    """(chunks, pool bytes) of one import under ImportStager (its begin's chunk count: the delta's, plus the retained
+    prefix's comp-slot fills when the engine has them and c0 > 0) in `_issue`'s accounting."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_export import import_chunks
+
+    n = import_chunks(c0, c1, S, chunk) + (import_chunks(0, c0, S, chunk) if has_cs and c0 > 0 else 0)
+    return n, n * chunk_bytes + final_bytes
+
+
+def round_scheduler(eng, groups: int, stager):
+    """A PDDecodeScheduler holding only what its round methods read (_plan_round, _peek_next_round, _prefetch_round,
+    _prefetch_next, _issue): the served round plan, parity, host slots and pool accounting over `stager`."""
+    from merlin.serving.qwen3_8_flash_next.service import pd_decode_sched as PDS
+
+    sc = PDS.PDDecodeScheduler.__new__(PDS.PDDecodeScheduler)
+    sc.eng, sc.G, sc.stager, sc.step_no, sc._round = eng, groups, stager, 0, None
+    sc.importing = [[] for _ in range(groups)]
+    sc.counters = dict(async_rounds=0, async_chunks=0, async_finals=0, async_bytes=0)
+    return sc
+
+
+def import_loop(eng, sch, st, reqs, B, n_total: int, arrivals, begin, exchange, slots_per_request: int,
+                young_gc=None, clock=time.perf_counter, rows: list | None = None, comp=None,
+                digests: list | None = None, trace_r0: bool = False) -> list:
+    """One import-load arm's steps (IMPORT_MODES' comment) on the lookahead halves, in pd_decode_lookahead's host
+    order: per step si launched, serial (release the imports whose final round was booked at si - 2 or before:
+    join_at = that step + 1), late (arrivals into per-chip FIFO queues, admission while the chip has a comp slot and
+    state slots: begin(g) -> the importing entry; sch._plan_round / _prefetch_round), exch (exchange()), book
+    (sch._issue / _prefetch_next: the stager's round on this rank's chip), prep (the next step's decode_prepare), bg
+    (young_gc), the read-back, the next launch. sch: round_scheduler over the stager; st: its ImportStager (last_issue:
+    this rank's round split). Appends one IMPORT_ROW list per step to `rows` (times in ms, t0 / t1 / t_r1 in s of
+    `clock`; a step that raises leaves the steps before it) and returns it. B: the decode bucket, or a function of the
+    step index (plan 100's rung-switch arm: step si is prepared and launched at B(si), as pd_decode_lookahead does).
+    Plan 118: comp (LaReplay) composes each step (`compose` before its prepare: cancels and admits) and drops the
+    rows that finished at the read-back of the step before (`finish`: dead rows of the prepared step at its launch);
+    None: `reqs` every step. Rows add the launch's prepared-step miss and dead rows, and this rank's round's early
+    staging (staged, the worker's fence wait and copy ms). digests: each step's ids digest (la_ids_digest of
+    decode_complete's result), appended after the next launch (off the step's critical path). trace_r0: the engine's
+    region trace on during each launch: r0 = ms from the launch call to its first region's launch (pre-R0 host
+    work; None otherwise)."""
+    Bof = B if callable(B) else (lambda si, _b=B: _b)
+    G = sch.G
+    own = eng.own
+    queue = [[] for _ in range(G)]
+    pend = {id(r) for rs in reqs for r in rs} if comp is None else None
+    rows = [] if rows is None else rows
+
+    def n_miss():
+        return (getattr(eng, "lookahead_stats", None) or {}).get("prep_miss", 0)
+
+    def launch(batches, prep_, b_):
+        nl_, m0_ = eng.launches, n_miss()
+        if trace_r0:
+            eng.region_trace = []
+        p0 = time.perf_counter()
+        t0_ = clock()
+        h_ = eng.decode_launch(batches, prep=prep_, B=b_)
+        t1_ = clock()
+        r0_ = None
+        if trace_r0:
+            tr, eng.region_trace = eng.region_trace, None
+            r0_ = next((1e3 * (x_[4] - p0) for x_ in tr or () if x_[0] == "R" and x_[2] == 0), None)
+        return h_, t0_, t1_, eng.launches - nl_, n_miss() - m0_, r0_
+
+    live = comp.compose() if comp is not None else reqs
+    dead = 0
+    prep = eng.decode_prepare(live, B=Bof(0))
+    h, t_0, t_1, n_dec, miss, r0 = launch(live, prep, Bof(0))
+    for si in range(n_total):
+        sch.step_no = si
+        x = dict(t0=t_0, t1=t_1, n_dec=n_dec, miss=miss, dead=dead, r0=r0)
+        ta, na = clock(), eng.launches
+        rel = 0
+        for g in range(G):
+            keep = []
+            for e in sch.importing[g]:
+                if e.join_at is not None and e.join_at + 1 <= si:
+                    eng.release(e.job.r)
+                    rel += 1
+                else:
+                    keep.append(e)
+            sch.importing[g] = keep
+        tb, nb = clock(), eng.launches
+        new = arrivals.step()
+        for g in new:
+            queue[g].append(si)
+        adm = 0
+        for g in range(G):
+            al = eng.state.allocs[g]
+            while queue[g] and al.free_comp_slots and len(al.free_slots) >= slots_per_request:
+                queue[g].pop(0)
+                sch.importing[g].append(begin(g))
+                adm += 1
+        rnd = sch._plan_round()
+        sch._prefetch_round(rnd, step_no=si)
+        tc, nc = clock(), eng.launches
+        exchange()
+        td = clock()
+        sch._issue(rnd, step_no=si)
+        sch._prefetch_next(step_no=si + 1)
+        te, ne = clock(), eng.launches
+        w_, f_ = rnd[own]
+        li = (st.last_issue or {}) if (w_ or f_) else {}
+        if si + 1 < n_total:
+            if comp is None:
+                prep = eng.decode_prepare(reqs, B=Bof(si + 1), pending=pend)
+            else:
+                prep = eng.decode_prepare(comp.compose(), B=Bof(si + 1), pending={id(r) for rs in live for r in rs})
+        tf, nf = clock(), eng.launches
+        if young_gc is not None:
+            young_gc()
+        tg = clock()
+        outs = eng.decode_complete(h)
+        th = clock()
+        x.update(serial=1e3 * (tb - ta), n_serial=nb - na, released=rel, late=1e3 * (tc - tb), n_late=nc - nb,
+                 arrivals=len(new), admitted=adm, deferred=sum(map(len, queue)), exch=1e3 * (td - tc),
+                 book=1e3 * (te - td), n_put=ne - nc, pool=sch._round["pool_bytes"], own=sch._round["own_bytes"],
+                 chips=sum(1 << g for g, (w, f) in enumerate(rnd) if w or f), copy=li.get("copy_ms", 0.0),
+                 launch=li.get("launch_ms", 0.0), pack=li.get("pack_wait_ms", 0.0), prep=1e3 * (tf - te),
+                 n_prep=nf - ne, bg=1e3 * (tg - tf), wait=1e3 * (th - tg), t_r1=th,
+                 importing=sum(map(len, sch.importing)), staged=int(bool(li.get("staged"))),
+                 wfence=li.get("wfence_ms", 0.0), wcopy=li.get("wcopy_ms", 0.0))
+        rows.append([x[k] for k in IMPORT_ROW])
+        if si + 1 < n_total:
+            if comp is not None:
+                live, dead = comp.finish({id(r) for rs in live for r in rs})
+            h, t_0, t_1, n_dec, miss, r0 = launch(live, prep, Bof(si + 1))
+        if digests is not None:
+            digests.append(la_ids_digest(outs))
+    return rows
 
 
 # ------------------------------------------------------------------------------------------- plan 118: --la-ab
@@ -328,10 +625,96 @@ def decode_payloads(seed: int = 118, sizes_kb=(300, 355, 480, 650)) -> list:
     return out
 
 
+def la_parse_bench(payloads, flag: int, reps: int = LA_PARSE_REPS, clock=time.perf_counter) -> dict:
+    """The decode rank's record parser with record_msgspec = flag on `payloads`: per payload KB the median ms over
+    reps, and whether it returned parse_pd_records' records (equal values)."""
+    from merlin.serving.qwen3_8_flash_next.service import pd_rank as PDR
+
+    parse = PDR.pd_record_parser("decode", bool(flag))
+    out = dict(flag=int(flag), msgspec=parse is not PDR.parse_pd_records, payloads=[])
+    for p in payloads:
+        ts = []
+        for _ in range(reps):
+            t0 = clock()
+            got = parse(p)
+            ts.append(1e3 * (clock() - t0))
+        out["payloads"].append(dict(kb=round(len(p) / 1e3, 1), ms=_r3(statistics.median(ts)),
+                                    equal=got == PDR.parse_pd_records(p)))
+    return out
 
 
+def _la_mean(v):
+    v = [x for x in v if x is not None]
+    return _r3(sum(v) / len(v)) if v else None
 
 
+def la_arm_stats(per: dict, warm: int) -> dict:
+    """One (fork set, arm) over the ranks (per: rank -> its arm entry: rows, digests, lookahead, ...) -> rank 0's
+    period, host split, launch on miss steps; the importing ranks' rounds (main-thread copy, early-staged share, the
+    worker's copy and fence, GB/s); every rank's launch; device busy per step from the profiles."""
+    rows = {r: [dict(zip(IMPORT_ROW, x)) for x in v["rows"]] for r, v in per.items() if v.get("rows")}
+    if not rows:
+        return dict(error="no rows")
+    n = min(len(x) for x in rows.values())
+    r0 = min(rows)
+    lead = rows[r0]
+    T = range(warm, n)
+    e = dict(steps=len(T), ranks=len(rows))
+    e["period_ms"] = _stats([1e3 * (lead[i + 1]["t1"] - lead[i]["t1"]) for i in range(warm, n - 1)])
+    host = {k: _la_mean([lead[i][k] for i in T]) for k in LA_HOST}
+    host["launch"] = _la_mean([1e3 * (lead[i]["t1"] - lead[i]["t0"]) for i in T])
+    host["wait"] = _la_mean([lead[i]["wait"] for i in T])
+    host["host"] = _r3(sum(host[k] or 0.0 for k in LA_HOST + ("launch",)))
+    e["leader"] = host
+    miss = [i for i in T if lead[i]["miss"]]
+    hit = [i for i in T if not lead[i]["miss"]]
+    e["leader"].update(miss_steps=len(miss), miss_share=_r3(len(miss) / max(len(T), 1)),
+                       launch_miss=_la_mean([1e3 * (lead[i]["t1"] - lead[i]["t0"]) for i in miss]),
+                       launch_hit=_la_mean([1e3 * (lead[i]["t1"] - lead[i]["t0"]) for i in hit]),
+                       r0=_la_mean([lead[i]["r0"] for i in T]), r0_miss=_la_mean([lead[i]["r0"] for i in miss]),
+                       r0_hit=_la_mean([lead[i]["r0"] for i in hit]), dead_rows=sum(lead[i]["dead"] for i in T))
+    e["launch_all"] = _la_mean([1e3 * (x[i]["t1"] - x[i]["t0"]) for x in rows.values() for i in T])
+    e["wait_all"] = _la_mean([x[i]["wait"] for x in rows.values() for i in T])
+    e["host_all"] = _la_mean([sum(x[i][k] for k in LA_HOST) + 1e3 * (x[i]["t1"] - x[i]["t0"])
+                              for x in rows.values() for i in T])
+    rnd = [(r, i) for r, x in rows.items() for i in T if x[i]["own"]]
+    if rnd:
+        st_ = [(r, i) for r, i in rnd if rows[r][i]["staged"]]
+        cp = [(r, i) for r, i in rnd if not rows[r][i]["staged"]]
+
+        def gbs(pairs, k):
+            b = sum(rows[r][i]["own"] for r, i in pairs)
+            ms = sum(rows[r][i][k] for r, i in pairs)
+            return _r3(b / ms / 1e6) if ms > 0 else None
+
+        e["rounds"] = dict(n=len(rnd), staged=len(st_), staged_share=_r3(len(st_) / len(rnd)),
+                           copy_ms=_la_mean([rows[r][i]["copy"] for r, i in rnd]),
+                           copy_ms_staged=_la_mean([rows[r][i]["copy"] for r, i in st_]),
+                           copy_ms_main=_la_mean([rows[r][i]["copy"] for r, i in cp]),
+                           book_ms=_la_mean([rows[r][i]["book"] for r, i in rnd]),
+                           own_mb=_la_mean([rows[r][i]["own"] / 1e6 for r, i in rnd]),
+                           wcopy_ms=_la_mean([rows[r][i]["wcopy"] for r, i in st_]),
+                           wfence_ms=_la_mean([rows[r][i]["wfence"] for r, i in st_]),
+                           main_gbs=gbs(cp, "copy"), worker_gbs=gbs(st_, "wcopy"))
+        # what the worker's copy of round i overlaps on its rank (flag 1; flag 0 the same steps): the read-back
+        # wait of step i - 1 (the copy starts at its book) and the launch of step i (row i's t0 / t1)
+        e["rounds"].update(launch_imp=_la_mean([1e3 * (rows[r][i]["t1"] - rows[r][i]["t0"]) for r, i in rnd]),
+                           wait_imp=_la_mean([rows[r][i - 1]["wait"] for r, i in rnd if i > 0]))
+    dev = {}
+    for r, v in per.items():
+        if v.get("executions") is not None and r in rows:
+            d = import_device(rows[r], v["executions"])
+            if "error" not in d:
+                dev[r] = d
+            else:
+                e.setdefault("device_errors", {})[r] = d["error"]
+    if dev:
+        busy = [statistics.median(d["steps"][i]["dec_busy"] for d in dev.values()) for i in T]
+        e["device"] = dict(ranks=len(dev), dec_busy_ms=_stats(busy))
+    a0 = per[r0]
+    e.update(digests=a0.get("digests"), lookahead=a0.get("lookahead"), replay=a0.get("replay"),
+             issue_stats=a0.get("issue_stats"), errors={r: v["error"] for r, v in per.items() if v.get("error")})
+    return e
 
 
 def _la_get(d, path):
@@ -347,6 +730,397 @@ def _la_in(x, band) -> bool | None:
     return (lo is None or x >= lo - 1e-9) and (hi is None or x <= hi + 1e-9)
 
 
+def la_summary(have: list, a) -> dict:
+    """Plan 118's --la-ab arms over every rank -> self-tests and suites; per fork set and arm la_arm_stats; per
+    batch and arm the flag means (flag 1 - flag 0), the ids digests across every flag arm; the frozen predictions
+    (B16 replay90) and the kill lines."""
+    labs = {d["rank"]: d["la_ab"] for d in have if isinstance(d.get("la_ab"), dict)}
+    if not labs:
+        return dict(error="no rank ran the --la-ab arms")
+    r0 = labs[min(labs)]
+    out = dict(flags=r0.get("flags"), batches=r0.get("batches"), chain=r0.get("chain"), bucket=r0.get("bucket"),
+               errors={r: v.get("error") for r, v in labs.items() if v.get("error")})
+    out["selftest"] = dict(passed=all(all(x.get("passed") for x in (v.get("selftest") or {}).values())
+                                      for v in labs.values()),
+                           rank0=r0.get("selftest"))
+    # the host-ids suites: per case its step digests across the flags (rank 0), and per flag whether every rank's
+    # lookahead ids equal the host step's; a flag-1 regression is a case equal at flag 0 and not at flag 1
+    sd, host_eq = {}, {}
+    for f_ in (r0.get("suites") or {}).values():
+        for k, x in (f_.get("cases") or {}).items():
+            sd.setdefault(k, []).append(json.dumps(x.get("digests")))
+    for v in labs.values():
+        for f_ in (v.get("suites") or {}).values():
+            for k, x in (f_.get("cases") or {}).items():
+                host_eq.setdefault(k, {}).setdefault(f_.get("flag"), []).append(bool(x.get("equal")))
+    out["suite_digests_equal"] = {k: len(v) > 1 and len(set(v)) == 1 for k, v in sd.items()}
+    out["suites_host_equal"] = {k: {fl: all(x) for fl, x in d.items()} for k, d in host_eq.items()}
+    worse = [k for k, d in out["suites_host_equal"].items() if d.get(0) and d.get(1) is False]
+    out["suites_equal"] = bool(sd) and all(out["suite_digests_equal"].values()) and not worse
+    out["suites"] = {i: dict(flag=f_.get("flag"), cases={k: {kk: vv for kk, vv in x.items() if kk != "digests"}
+                                                        for k, x in (f_.get("cases") or {}).items()})
+                     for i, f_ in (r0.get("suites") or {}).items()}
+    out["parse"] = r0.get("parse")
+    seqs = {}
+    for k in r0.get("seqs") or {}:
+        per_arm = {}
+        for name, *_ in LA_ARMS:
+            per = {r: v["seqs"][k]["arms"][name] for r, v in labs.items()
+                   if name in ((v.get("seqs") or {}).get(k) or {}).get("arms", {})}
+            if per:
+                per_arm[name] = la_arm_stats(per, r0.get("warm", LA_WARM))
+        s0 = r0["seqs"][k]
+        seqs[k] = dict(flag=s0.get("flag"), b=s0.get("b"), check=s0.get("check"), error=s0.get("error"),
+                       arms=per_arm)
+    out["seqs"] = {k: {kk: vv for kk, vv in v.items() if kk != "arms"} | {
+        "arms": {n: {kk: vv for kk, vv in x.items() if kk != "digests"} for n, x in v["arms"].items()}}
+        for k, v in seqs.items()}
+    # per batch and arm: flag 0 vs flag 1 (the mean over the flag's fork sets), digests over every set
+    metrics = (("period_ms", "period_ms.mean"), ("leader_host", "leader.host"), ("leader_prep", "leader.prep"),
+               ("leader_launch", "leader.launch"), ("leader_launch_miss", "leader.launch_miss"),
+               ("leader_r0", "leader.r0"), ("leader_r0_miss", "leader.r0_miss"),
+               ("leader_book", "leader.book"), ("leader_exch", "leader.exch"), ("leader_wait", "leader.wait"),
+               ("miss_share", "leader.miss_share"), ("launch_all", "launch_all"), ("host_all", "host_all"),
+               ("wait_all", "wait_all"), ("copy_ms", "rounds.copy_ms"), ("copy_ms_staged", "rounds.copy_ms_staged"),
+               ("staged_share", "rounds.staged_share"), ("main_gbs", "rounds.main_gbs"),
+               ("worker_gbs", "rounds.worker_gbs"), ("wcopy_ms", "rounds.wcopy_ms"),
+               ("wfence_ms", "rounds.wfence_ms"), ("launch_imp", "rounds.launch_imp"),
+               ("wait_imp", "rounds.wait_imp"), ("dec_busy", "device.dec_busy_ms.mean"))
+    comp = {}
+    bad_digests = []
+    for b in out["batches"] or ():
+        for name, *_ in LA_ARMS:
+            sets = [(k, v) for k, v in seqs.items() if v["b"] == b and not v.get("check") and name in v["arms"]]
+            if not sets:
+                continue
+            c = comp.setdefault(f"b{b}.{name}", dict(sets=[k for k, _ in sets]))
+            for m, path in metrics:
+                f = {fl: _la_mean([_la_get(v["arms"][name], path) for _, v in sets if v["flag"] == fl])
+                     for fl in (0, 1)}
+                c[m] = dict(f0=f[0], f1=f[1], delta=_r3(f[1] - f[0]) if None not in (f[0], f[1]) else None)
+            dg = {k: v["arms"][name].get("digests") for k, v in sets}
+            ref = next(iter(dg.values()))
+            c["digests_equal"] = all(x == ref and x for x in dg.values())
+            c["digests_same_flag_equal"] = all(
+                len({json.dumps(dg[k]) for k, v in sets if v["flag"] == fl}) <= 1 for fl in (0, 1))
+            # the first set starts from the device memory the arms found, the others from the set before (the
+            # allocator restored: the same blocks): equal from the second set on is exact under a memory effect
+            later = [dg[k] for k, _ in sets[1:]]
+            c["digests_equal_from_second"] = bool(later) and all(x == later[0] and x for x in later)
+            c["digests_first_diff"] = {k: next((i for i, (u, w) in enumerate(zip(ref or (), x or ())) if u != w),
+                                               None if len(ref or ()) == len(x or ()) else "len")
+                                       for k, x in dg.items()}
+            c["steps"] = {k: len(x or ()) for k, x in dg.items()}
+            fl_later = {v["flag"] for _, v in sets[1:]}
+            c["exact"] = c["digests_equal"] or (c["digests_equal_from_second"] and fl_later == {0, 1})
+            c["memory_effect"] = not c["digests_equal"] and c["exact"]
+            if not c["exact"]:
+                bad_digests.append(f"b{b}.{name}")
+            la = [v["arms"][name].get("lookahead") or {} for _, v in sets if v["flag"] == 1]
+            launches = sum(x.get("launches", 0) for x in la)
+            c["classes_f1"] = {k: _r3(sum(x.get(f"pp_{k}", 0) for x in la) / max(launches, 1))
+                               for k in ("mask_only", "own_patch", "b_shift", "rebuild")}
+            c["classes_f1"]["launches"] = launches
+    out["by_arm"] = comp
+    chk = [v for v in seqs.values() if v.get("check")]
+    out["check_pass"] = [dict(b=v["b"], error=v.get("error"),
+                              checks={n: (x.get("lookahead") or {}).get("pp_checks") for n, x in v["arms"].items()},
+                              fails={n: (x.get("lookahead") or {}).get("pp_check_fail") for n, x in v["arms"].items()},
+                              errors={n: x.get("errors") for n, x in v["arms"].items() if x.get("errors")})
+                         for v in chk]
+    # the frozen predictions (B16, replay90) and the kill lines
+    x = comp.get("b16.replay90") or {}
+    pl = comp.get("b16.plain") or {}
+    p650 = {}
+    for fl in (0, 1):
+        ms = [p["ms"] for v in (out["parse"] or {}).values() if v.get("flag") == fl for p in v.get("payloads", ())
+              if p["kb"] >= 600]
+        p650[fl] = _la_mean(ms)
+    P = LA_PRED
+
+    def g(m, k="delta"):
+        return (x.get(m) or {}).get(k)
+
+    checks = dict(
+        prep_ms=dict(f0=g("leader_prep", "f0"), f1=g("leader_prep", "f1"), pred=P["prep_ms"],
+                     pred_f0=P["prep_ms_flag0"], ok=_la_in(g("leader_prep", "f1"), P["prep_ms"])),
+        rebuild_share_f0=dict(got=g("miss_share", "f0"), pred=P["rebuild_share_flag0"],
+                              ok=_la_in(g("miss_share", "f0"), P["rebuild_share_flag0"])),
+        classes_f1=dict(got=x.get("classes_f1"), own_patch=P["own_patch_share"], mask_only=P["mask_only_share"],
+                        rebuild_zero=(x.get("classes_f1") or {}).get("rebuild") == 0),
+        launch_ms=dict(delta=g("leader_launch"), pred=P["launch_ms_delta"], ok=_la_in(g("leader_launch"),
+                                                                                     P["launch_ms_delta"])),
+        miss_pre_r0_ms=dict(delta=g("leader_r0_miss"), launch_delta=g("leader_launch_miss"),
+                            pred=P["miss_launch_ms_delta"], ok=_la_in(g("leader_r0_miss"), P["miss_launch_ms_delta"])),
+        copy_ms=dict(f0=g("copy_ms", "f0"), f1_staged=g("copy_ms_staged", "f1"), pred_f0=P["copy_ms_flag0"],
+                     pred_staged_max=P["copy_ms_staged"],
+                     ok=None if g("copy_ms_staged", "f1") is None else
+                     g("copy_ms_staged", "f1") <= P["copy_ms_staged"]),
+        staged_share=dict(f1=g("staged_share", "f1"), pred_min=P["staged_share"],
+                          ok=None if g("staged_share", "f1") is None else g("staged_share", "f1") >= P["staged_share"]),
+        worker_gbs=dict(f0_main=g("main_gbs", "f0"), f1_worker=g("worker_gbs", "f1"), within=P["worker_gbs_within"],
+                        ok=None if None in (g("main_gbs", "f0"), g("worker_gbs", "f1")) else
+                        g("worker_gbs", "f1") >= (1 - P["worker_gbs_within"]) * g("main_gbs", "f0")),
+        dec_busy=dict(delta=g("dec_busy"), within=P["busy_within_ms"],
+                      ok=None if g("dec_busy") is None else abs(g("dec_busy")) <= P["busy_within_ms"]),
+        parse_650=dict(f0=p650[0], f1=p650[1], pred=P["parse_650_ms"], pred_f0=P["parse_650_ms_flag0"],
+                       ok=_la_in(p650[1], P["parse_650_ms"])),
+        wall_plain=dict(delta=(pl.get("period_ms") or {}).get("delta"), within=P["wall_plain_within_ms"],
+                        ok=None if (pl.get("period_ms") or {}).get("delta") is None else
+                        abs(pl["period_ms"]["delta"]) <= P["wall_plain_within_ms"]),
+        wall_replay90=dict(delta=g("period_ms"), pred=P["wall_replay90_delta"],
+                           ok=_la_in(g("period_ms"), P["wall_replay90_delta"])),
+        leader_host=dict(delta=g("leader_host"), pred=P["leader_host_delta"],
+                         ok=_la_in(g("leader_host"), P["leader_host_delta"])))
+    out["predictions"] = checks
+    K = LA_KILL
+    kills = []
+    if bad_digests:
+        kills.append(f"ids digests differ across flag arms: {bad_digests}")
+    if not out["suites_equal"]:
+        kills.append("a host-ids suite differs across the flags")
+    if not out["selftest"]["passed"]:
+        kills.append("a plan 118 start-up self-test failed")
+    if any(c.get("error") or any(c.get("fails", {}).values()) for c in out["check_pass"]):
+        kills.append("PREP_PATCH_CHECK=1 pass failed")
+    wc, hc = g("period_ms"), g("leader_host")
+    close12 = wc is not None and hc is not None and -wc < K["wall_cut_ms"] and -hc < K["leader_cut_ms"]
+    rise = [m for m in ("launch_imp", "wait_imp") if g(m) is not None and g(m) >= K["overlap_rise_ms"]]
+    gbs_fall = (None not in (g("main_gbs", "f0"), g("worker_gbs", "f1"))
+                and g("worker_gbs", "f1") < (1 - K["gbs_drop"]) * g("main_gbs", "f0"))
+    out["kill"] = dict(stop=kills, close_items_1_2=close12, drop_item_2=bool(rise) or gbs_fall,
+                       overlap_rise=rise, gbs_fall=gbs_fall, wall_cut_ms=None if wc is None else _r3(-wc),
+                       leader_host_cut_ms=None if hc is None else _r3(-hc))
+    out["verdict"] = ("KILL: " + "; ".join(kills) if kills else
+                      "close items 1-2 (wall cut < 0.5 ms and leader host cut < 3 ms); item 3 stands if clean"
+                      if close12 else "drop item 2 (the worker copy does not overlap)" if out["kill"]["drop_item_2"]
+                      else "keep")
+    return out
+
+
+LA_BRIEF = ("period_ms", "leader_host", "leader_prep", "leader_launch", "leader_r0_miss", "leader_exch", "copy_ms",
+            "copy_ms_staged", "staged_share", "main_gbs", "worker_gbs", "launch_imp", "wait_imp", "dec_busy")
+
+
+def la_brief(ls: dict | None) -> dict | None:
+    """The SUMMARY line's view of la_summary: the verdict, kill lines, self-tests, suites, the predictions' checks
+    and per batch and arm the flag 1 - flag 0 deltas."""
+    if not ls:
+        return None
+    if ls.get("error"):
+        return dict(error=ls["error"])
+    return dict(verdict=ls.get("verdict"), kill=ls.get("kill"), selftest=(ls.get("selftest") or {}).get("passed"),
+                suites_equal=ls.get("suites_equal"), suite_digests_equal=ls.get("suite_digests_equal"),
+                suites_host_equal=ls.get("suites_host_equal"),
+                check_pass=ls.get("check_pass"),
+                predictions={k: v.get("ok") for k, v in (ls.get("predictions") or {}).items()},
+                parse_650=(ls.get("predictions") or {}).get("parse_650"),
+                by_arm={k: dict(exact=v.get("exact"), digests_equal=v.get("digests_equal"),
+                                **{m: (v.get(m) or {}).get("delta") for m in LA_BRIEF})
+                        for k, v in (ls.get("by_arm") or {}).items()},
+                errors=dict(list((ls.get("errors") or {}).items())[:2]))
+
+
+def _pct(v, q):
+    v = sorted(x for x in v if x is not None)
+    if not v:
+        return None
+    return v[min(len(v) - 1, int(q * len(v)))]
+
+
+def _mean(v):
+    v = [x for x in v if x is not None]
+    return sum(v) / len(v) if v else None
+
+
+def _r3(x):
+    return round(x, 3) if isinstance(x, (int, float)) else x
+
+
+def _stats(v) -> dict:
+    v = [x for x in v if x is not None]
+    return dict(n=len(v), mean=_r3(_mean(v)), p50=_r3(_pct(v, 0.5)), p90=_r3(_pct(v, 0.9)),
+                max=_r3(max(v, default=None)))
+
+
+def import_device(rows: list, ex: list) -> dict:
+    """One rank's profiled import arm (rows: dicts of IMPORT_ROW): its executions in launch order -> per step the
+    decode regions (n_dec), the launches before its round (serial, late), the round's put regions (n_put) and the next
+    step's prepare launches. Per step: decode busy and span, the round's put busy, the device gap from the step's last
+    decode region to the next step's first (the round's puts run in it) and the puts' tail past the step."""
+    seq = []
+    for i, r in enumerate(rows):
+        seq += [(i, 0)] * r["n_dec"] + [(i, 1)] * (r["n_serial"] + r["n_late"]) + [(i, 2)] * r["n_put"] + \
+            [(i, 1)] * r["n_prep"]
+    if len(seq) != len(ex):
+        return dict(error=f"count check: {len(ex)} executions, {len(seq)} launches")
+    n = len(rows)
+    acc = [dict(db=0.0, ds=None, de=None, pb=0.0, ps=None, pe=None, other=0) for _ in range(n)]
+    for (i, k), x in zip(seq, ex):
+        s, e, b = x[0], x[1], x[2]
+        a_ = acc[i]
+        if k == 1:
+            a_["other"] += 1
+            continue
+        p = "d" if k == 0 else "p"
+        a_[p + "b"] += b
+        a_[p + "s"] = s if a_[p + "s"] is None else min(a_[p + "s"], s)
+        a_[p + "e"] = e if a_[p + "e"] is None else max(a_[p + "e"], e)
+    order_bad = sum(1 for a_ in acc if a_["ps"] is not None and a_["de"] is not None and a_["ps"] < a_["de"] - 0.05)
+    steps = []
+    for i, a_ in enumerate(acc):
+        nxt = acc[i + 1]["ds"] if i + 1 < n else None
+        de = a_["de"]
+        steps.append(dict(
+            dec_busy=a_["db"], dec_span=(de - a_["ds"]) if de is not None else None,
+            put_busy=a_["pb"], put_n=rows[i]["n_put"],
+            gap=(nxt - de) if nxt is not None and de is not None else None,
+            put_tail=(a_["pe"] - de) if a_["pe"] is not None and de is not None else None,
+            other=a_["other"]))
+    return dict(steps=steps, order_violations=order_bad)
+
+
+def analyze_import(have: list) -> dict:
+    """The import-load arms of every rank (row "import_load": info, arms {key: mode, mb, warm, rows, executions}) ->
+    per arm: the realized pool MB per step; the period (rank 0's launch to launch, pd_decode_lookahead's period_ms:
+    after decode_launch returns) over the timed steps, and by step class ("booked": a round was booked in the step,
+    its H2D copies overlap the step's device time; "after": a round was booked in the step before, its puts ran
+    between the two steps on the importing chip; both; none); the importing ranks' host time per round (book: copy_ /
+    put launches / pre-pack wait) and the other ranks'; the launch skew over ranks (the last rank: importing in the
+    step before; host-bound: its read-back waited < 1 ms); and from the NRT profiles the round's put regions' device
+    time and the device gap after a step on the importing chip against the others. `attribution`: per load X, each
+    mode's period mean minus the 0 MB arm's (full@0; the repeated one bounds the drift), against plan 98's
+    predictions and its kill."""
+    ranks = {d["rank"]: d["import_load"] for d in have if isinstance(d.get("import_load"), dict)}
+    if not ranks:
+        return {}
+    r0 = ranks[min(ranks)]
+    out = dict(info=r0.get("info"), arms={}, errors={r: v.get("error") for r, v in ranks.items() if v.get("error")})
+    keys = list((r0.get("arms") or {}).keys())
+    for key in keys:
+        per = {r: v["arms"][key] for r, v in ranks.items() if key in (v.get("arms") or {})}
+        a0 = per[min(per)]
+        if a0.get("error"):
+            out["arms"][key] = dict(mode=a0.get("mode"), mb=a0.get("mb"), place=a0.get("place", "free"),
+                                    error={r: x.get("error") for r, x in per.items() if x.get("error")})
+            continue
+        warm = a0["warm"]
+        rows = {r: [dict(zip(IMPORT_ROW, x)) for x in v["rows"]] for r, v in per.items()}
+        n = min(len(x) for x in rows.values())
+        lead = rows[min(rows)]
+        T = range(warm, n)
+        per_ms = [1e3 * (lead[i + 1]["t1"] - lead[i]["t1"]) for i in range(warm, n - 1)]
+        cls = {}
+        for i in range(warm, n - 1):
+            c = "+".join(x for x, f in (("booked", lead[i]["pool"]), ("after", lead[i - 1]["pool"])) if f) or "none"
+            cls.setdefault(c, []).append(1e3 * (lead[i + 1]["t1"] - lead[i]["t1"]))
+        e = dict(mode=a0["mode"], mb=a0["mb"], place=a0.get("place", "free"), steps=len(T), ranks=len(rows),
+                 realized_mb=_r3(_mean([lead[i]["pool"] for i in T]) / 1e6),
+                 round_steps=sum(1 for i in T if lead[i]["pool"]),
+                 imports=sum(lead[i]["admitted"] for i in T), deferred_max=max(lead[i]["deferred"] for i in T),
+                 period_ms=_stats(per_ms), period_by_class={k: _stats(v) for k, v in sorted(cls.items())},
+                 wait_ms_rank0=_stats([lead[i]["wait"] for i in T]))
+        imp = [(r, i) for r, x in rows.items() for i in T if x[i]["n_put"] or x[i]["copy"] or x[i]["own"]]
+        oth = [(r, i) for r, x in rows.items() for i in T if not (x[i]["n_put"] or x[i]["copy"] or x[i]["own"])]
+        e["host_importing"] = dict(rounds=len(imp), **{k: _stats([rows[r][i][k] for r, i in imp])
+                                                       for k in ("book", "copy", "launch", "pack", "late", "wait")})
+        e["host_importing"]["put_launches"] = _stats([rows[r][i]["n_put"] for r, i in imp])
+        e["host_other"] = {k: _stats([rows[r][i][k] for r, i in oth]) for k in ("book", "late", "wait")}
+        skew, last_imp, last_hb = [], 0, 0
+        for i in range(max(warm, 1), n):
+            t = {r: x[i]["t0"] for r, x in rows.items()}
+            last = max(t, key=t.get)
+            skew.append(1e3 * (t[last] - statistics.median(t.values())))
+            px = rows[last][i - 1]
+            last_imp += bool(px["n_put"] or px["copy"] or px["own"])
+            last_hb += px["wait"] < 1.0
+        e["launch_skew_ms"] = dict(_stats(skew), last_rank_imported_before=last_imp, last_rank_host_bound=last_hb)
+        dev, derr = {}, {}
+        for r, v in per.items():
+            ex = v.get("executions")
+            if ex is None:
+                if v.get("export_error"):
+                    derr[r] = v["export_error"]
+                continue
+            d = import_device(rows[r], ex)
+            if "error" in d:
+                derr[r] = d["error"]
+            else:
+                dev[r] = d
+        if dev:
+            pb = [s["put_busy"] for d in dev.values() for i, s in enumerate(d["steps"]) if i in T and s["put_n"]]
+            pc = [s["put_busy"] / s["put_n"] for d in dev.values() for i, s in enumerate(d["steps"])
+                  if i in T and s["put_n"]]
+            gi = [s["gap"] for d in dev.values() for i, s in enumerate(d["steps"]) if i in T and s["put_n"]]
+            go = [s["gap"] for d in dev.values() for i, s in enumerate(d["steps"]) if i in T and not s["put_n"]]
+            tail = [s["put_tail"] for d in dev.values() for i, s in enumerate(d["steps"]) if i in T and s["put_n"]]
+            busy_c, busy_n = [], []
+            for i in T:
+                b = statistics.median(d["steps"][i]["dec_busy"] for d in dev.values())
+                (busy_c if lead[i]["pool"] else busy_n).append(b)
+            e["device"] = dict(ranks=len(dev), order_violations=sum(d["order_violations"] for d in dev.values()),
+                               put_busy_ms_round=_stats(pb), put_busy_ms_launch=_stats(pc),
+                               put_tail_ms=_stats(tail), gap_ms_after_puts=_stats(gi), gap_ms_no_puts=_stats(go),
+                               dec_busy_ms_copy_steps=_stats(busy_c), dec_busy_ms_other_steps=_stats(busy_n))
+        if derr:
+            e["device_errors"] = dict(list(derr.items())[:4], n=len(derr))
+        # the main thread's host time per step over every rank: its launch, and the CPU the threads used (placement)
+        e["launch_ms"] = _stats([1e3 * (x[i]["t1"] - x[i]["t0"]) for x in rows.values() for i in T])
+        th = [v["threads"] for v in per.values() if v.get("threads")]
+        if th:
+            names = {}
+            for t in th:
+                for k_, v_ in t["by_name"].items():
+                    names[k_] = names.get(k_, 0.0) + v_ / len(th)
+            top = sorted(names.items(), key=lambda kv: -kv[1])[:8]
+            e["threads"] = dict(ranks=len(th), main_cpu=_stats([t["main"] for t in th]),
+                                others_cpu=_stats([t["others"] for t in th]),
+                                by_name={k_: round(v_, 3) for k_, v_ in top},
+                                threads=_stats([t["threads"] for t in th]),
+                                new_threads=sum(t["new_threads"] for t in th))
+        e["counters"] = a0.get("counters")
+        e["issue_stats"] = a0.get("issue_stats")
+        e["lookahead"] = a0.get("lookahead")
+        out["arms"][key] = e
+    zero = [k for k, v in out["arms"].items() if v.get("mode") == "full" and v.get("mb") == 0 and v.get("period_ms")
+            and v.get("place", "free") == "free"]
+    if zero:
+        base = out["arms"][zero[0]]["period_ms"]["mean"]
+        att = dict(base_key=zero[0], base_ms=base,
+                   drift_ms=_r3(out["arms"][zero[-1]]["period_ms"]["mean"] - base) if len(zero) > 1 else None,
+                   by_load={})
+        for k, v in out["arms"].items():
+            if not v.get("period_ms") or v["period_ms"]["mean"] is None or v.get("place", "free") != "free":
+                continue
+            mb = v["mb"]
+            x = att["by_load"].setdefault(str(int(mb) if float(mb).is_integer() else mb), {})
+            x.setdefault(v["mode"], _r3(v["period_ms"]["mean"] - base))
+            if v["mode"] == "full" and "full_ms" not in x:
+                lo, hi = IMPORT_PRED_98.get(int(mb), (None, None)) if float(mb).is_integer() else (None, None)
+                x.update(full_ms=v["period_ms"]["mean"], pred_ms=[lo, hi], realized_mb=v["realized_mb"])
+        f90 = (att["by_load"].get("90") or {}).get("full")
+        att["kill_ab"] = None if f90 is None else f90 < IMPORT_KILL_MS
+        # placed arms (full mode): the period against the free arm at the same load and against the free 0 MB base
+        free = {}
+        for v in out["arms"].values():
+            if v.get("place", "free") == "free" and v.get("mode") == "full" and (v.get("period_ms") or {}).get("mean"):
+                free.setdefault(v["mb"], v["period_ms"]["mean"])
+        by_place = {}
+        for k, v in out["arms"].items():
+            pl = v.get("place", "free")
+            if pl == "free" or v.get("mode") != "full" or not (v.get("period_ms") or {}).get("mean"):
+                continue
+            mbk = str(int(v["mb"]) if float(v["mb"]).is_integer() else v["mb"])
+            pm = v["period_ms"]["mean"]
+            by_place.setdefault(pl, {}).setdefault(mbk, dict(
+                key=k, period_ms=pm, vs_free_same_load=_r3(pm - free[v["mb"]]) if v["mb"] in free else None,
+                vs_free_base=_r3(pm - base), launch_ms=(v.get("launch_ms") or {}).get("mean"),
+                main_cpu=((v.get("threads") or {}).get("main_cpu") or {}).get("mean"),
+                others_cpu=((v.get("threads") or {}).get("others_cpu") or {}).get("mean")))
+        if by_place:
+            att["by_place"] = by_place
+        out["attribution"] = att
+    return out
 
 
 # ------------------------------------------------------------------------------------------- inputs (parent)
@@ -1730,6 +2504,611 @@ def pd_rank(rank: int, world: int, a) -> None:
     export_and_save([k for k, p in profs.items() if "executions" not in p and "export_error" not in p])
     _barrier()
 
+    # ---- plan 98's import-load arms (--import-arms; IMPORT_MODES' comment): after everything above is saved
+    def import_load_arms():
+        import gc
+
+        from merlin.serving.qwen3_8_flash_next.service import pd_decode_sched as PDS
+        from merlin.serving.qwen3_8_flash_next.service import pd_rank as PDR
+
+        cs = [C for C in a.chain_buckets if C not in dropped]
+        if not (chain_arms and cs and getattr(a, "lookahead", False)):
+            row["import_load"] = dict(error="needs a --chain arm, --lookahead and an undropped --chain-buckets bucket")
+            return
+        arm, C = chain_arms[0], max(cs)
+
+        class ArmImport(PDR.AsyncImport):
+            """pd_rank.AsyncImport with the arm's ImportStager.issue switches (payload / launch)."""
+            payload = launch = True
+
+            def issue(self, group, work, finals, parity, hslot=None):
+                if group != self.eng.own:
+                    return None, 0
+                t_ = time.perf_counter()
+                o_, n_ = self.st.issue(work, finals, parity, hslot=hslot, payload=self.payload, launch=self.launch)
+                c_ = self.io.counters
+                c_["staged_bytes"] += n_
+                c_["issue_s"] += time.perf_counter() - t_
+                c_["rounds"] += 1
+                return o_, n_
+
+        io = PDR.ArenaIO(eng, SimpleNamespace(arenas=None), log=log)
+        # the profile's import chunks per step, the staging sets allocated once (pd_rank.serve_pd)
+        aimp = ArmImport(io, per_step=getattr(P, "import_chunks_per_step", PDR.IMPORT_CHUNKS_PER_STEP))
+        st = aimp.st
+        c0, c1 = a.import_c0, a.import_c1
+        assert c0 % 32 == 0 and 0 <= c0 < c1 and c0 <= DEPTHS[C], (c0, c1)
+        n_ch, per_import = import_pool_bytes(c0, c1, eng.kv_shards, st.chunk, aimp.chunk_bytes, aimp.final_bytes,
+                                             bool(st.has_cs))
+        info = dict(chain=arm, bucket=C, batch=B, forks=a.import_forks, per_step=aimp.per_step,
+                    chunk_bytes=aimp.chunk_bytes, final_bytes=aimp.final_bytes, staging_bytes=aimp.staging_bytes,
+                    bulk=bool(st.bulk), c0=c0, c1=c1,
+                    chunks_per_import=n_ch, pool_bytes_per_import=per_import, steps=a.import_steps,
+                    warm=a.import_warm, profiled=not a.import_no_profile)
+        imp = row["import_load"] = dict(info=info, arms={})
+        save()
+        # host placement (IMPORT_PLACES' comment): the node's decode share and this rank's iso CPUs, from neuron-ls
+        import threading
+
+        from merlin.serving.qwen3_8_flash_next.service import numa_place as NP
+
+        arms_ = parse_import_arms(a.import_arms)
+        allowed0 = os.sched_getaffinity(0)
+        main_tid = threading.get_native_id()
+        plc = info["placement"] = dict(allowed=NP.fmt_cpulist(allowed0), main_tid=main_tid)
+        cpus_of = dict(free=None)
+        if any(x[3] != "free" for x in arms_):
+            obj = [None]
+            if rank == 0:
+                try:
+                    obj[0] = NP.core_table()
+                except Exception as ex_:  # noqa: BLE001 - recorded: the placed arms are skipped
+                    obj[0] = dict(error=f"{type(ex_).__name__}: {str(ex_)[:300]}")
+            dist.broadcast_object_list(obj, src=0)
+            table = obj[0]
+            try:
+                if "error" in table:
+                    raise RuntimeError(f"neuron-ls: {table['error']}")
+                core_ = a.cores[rank]
+                node = table[core_]["node"]
+                ncpus = [c for c in table[core_]["cpus"] if c in allowed0]
+                frac = NP.decode_cpu_frac()
+                share = decode_share(ncpus, frac)
+                peers = sorted(c for c in a.cores[:world] if table[c]["node"] == node)
+                k = peers.index(core_)
+                im, io_ = iso_cpus(share, k, len(peers))
+                cpus_of.update(split=(share, share), iso=(im, io_))
+                plc.update(node=node, frac=frac, share=NP.fmt_cpulist(share), k=k, n_node=len(peers),
+                           iso_main=NP.fmt_cpulist(im), iso_others=NP.fmt_cpulist(io_))
+            except Exception as ex_:  # noqa: BLE001
+                plc["error"] = f"{type(ex_).__name__}: {str(ex_)[:300]}"
+        # the served start-up check of the staged import (bitwise round trip through the staging rounds); it also
+        # compiles the put regions
+        prog_("pd: import self-test")
+        t0 = time.time()
+        try:
+            info["selftest"] = PDR.selftest_import(eng, io, log if rank == 0 else (lambda *_: None), aimp)
+        except Exception as ex_:  # noqa: BLE001 - agreed below: every rank skips the arms
+            info["selftest"] = dict(ok=False, error=f"{type(ex_).__name__}: {str(ex_)[:500]}")
+        info["selftest_s"] = round(time.time() - t0, 1)
+        allr = [None] * world
+        dist.all_gather_object(allr, bool(info["selftest"].get("ok")))
+        if not all(allr):
+            info["skipped"] = f"hand-off self-test failed on ranks {[r for r, x in enumerate(allr) if not x][:8]}"
+            fails.append(f"import-load arms skipped: {info['skipped']} ({info['selftest'].get('error')})")
+            aimp.close()
+            return
+        meta, arrays = PDR.synthetic_record(io, eng.tp_rank, c0, c1, 98000 + rank, -98000)
+        rid = [-98100]
+
+        def begin(g):
+            rid[0] -= 1
+            pre = PDS.Prefix(c0, list(sess[g].blocks[:c0 // 32]), pack["sessions"][g][c0 - 2:c0]) if c0 else None
+            mine = g == own
+            m = dict(meta, rid=rid[0]) if mine else dict(meta, rid=rid[0], tp_rank=None)
+            return SimpleNamespace(job=st.begin(m, arrays if mine else None, g, rid=rid[0], prefix=pre), issued=0,
+                                   join_at=None)
+
+        def release_imports(sch):
+            aimp.flush_prefetch()
+            aimp.drain()
+            for g in range(G):
+                for e_ in sch.importing[g]:
+                    eng.release(e_.job.r)
+                sch.importing[g] = []
+
+        # one import per chip at once through the rounds (no decode step), each round completed: the retained-prefix
+        # fill (cs_fill_idx3) compiled and run before any timed step
+        prog_("pd: import warm-up")
+        t0 = time.time()
+        sch = round_scheduler(eng, G, aimp)
+        try:
+            for g in range(G):
+                sch.importing[g].append(begin(g))
+            for si in range(4 * n_ch + 8):
+                sch.step_no = si
+                rnd = sch._plan_round()
+                if not any(w or f for w, f in rnd):
+                    break
+                sch._prefetch_round(rnd, step_no=si)
+                sch._issue(rnd, step_no=si)
+                aimp.drain()
+        finally:
+            release_imports(sch)
+        info["warm_import_s"] = round(time.time() - t0, 1)
+        _barrier()
+
+        def run_arm(key, mode, mb, place="free", bsched=None, n_forks=None):
+            """bsched: plan 100's rung-switch arm (a function of the step index: each step's B), n_forks per chip."""
+            prog_(f"pd: import arm {key}")
+            e = imp["arms"][key] = dict(mode=mode, mb=mb, warm=a.import_warm, place=place)
+            prev_aff = None
+            aimp.payload, aimp.launch = mode != "put", mode != "copy"
+            ecfg.decode_chain = arm
+            sch = round_scheduler(eng, G, aimp)
+            arr = ImportArrivals(mb, per_import, G)
+            n_total = a.import_warm + a.import_steps
+            hdr = torch.zeros(1, dtype=torch.int64)
+            rows_, prof = [], None
+            s0, p0 = dict(st.issue_stats), dict(getattr(st, "pack_stats", None) or {})
+            la0 = dict(getattr(eng, "lookahead_stats", None) or {})
+            try:
+                reqs = forks([DEPTHS[C]] * (n_forks or a.import_forks))
+                if bsched is not None:
+                    e.update(forks=n_forks, B=[bsched(si) for si in range(n_total)])
+                reserve_extra = (n_total + 4) * L + max(L, 2 * ecfg.mtp_k)  # timed(): fixed blocks, prepare hits
+                for g, rs in enumerate(reqs):
+                    al = eng.state.allocs[g]
+                    for r in rs:
+                        al.ensure_blocks(r, min(eng._ctx_bucket(r.seq_len + L), r.seq_len + reserve_extra))
+                e["free_comp_slots"] = [len(eng.state.allocs[g].free_comp_slots) for g in range(G)]
+                if mb and not all(e["free_comp_slots"]):
+                    raise RuntimeError(f"no free comp slot for imports on some chip: {e['free_comp_slots']} "
+                                       f"(--import-forks {a.import_forks})")
+                gc.collect()
+                gc.disable()  # pd_rank.SyncGc: no automatic collection, a young one per step (bg)
+                if place != "free":
+                    if place not in cpus_of:
+                        raise RuntimeError(f"placement {place}: {plc.get('error')}")
+                    prev_aff = place_threads(main_tid, *cpus_of[place])
+                if not a.import_no_profile:
+                    root = prof_root / key
+                    root.mkdir()
+                    e["root"] = str(root)
+                    prof = torch.classes.neuron.Runtime()
+                    prof.start_profiling(str(root), ["system_profile"], [0], None, None)
+                c0_, w0_ = thread_cpu(), time.perf_counter()
+                import_loop(eng, sch, st, reqs, bsched or B, n_total, arr, begin, lambda: dist.broadcast(hdr, 0),
+                            ecfg.slots_per_request, young_gc=lambda: gc.collect(0), rows=rows_)
+                e["threads"] = thread_cpu_delta(c0_, thread_cpu(), main_tid, time.perf_counter() - w0_)
+            except Exception as ex_:  # noqa: BLE001 - every rank alike (replicated plan): recorded, the next arm runs
+                import traceback
+
+                e["error"] = f"{type(ex_).__name__}: {str(ex_)[:500]}"
+                e["where"] = traceback.format_exc()[-1200:]
+                fails.append(f"import arm {key} raised: {type(ex_).__name__}: {str(ex_)[:200]}")
+            finally:
+                gc.enable()
+                try:  # the last round's puts (queued behind the last step) complete inside the profiled window
+                    aimp.drain()
+                finally:
+                    if prof is not None:
+                        prof.stop_profiling()
+                    if prev_aff is not None:
+                        restore_threads(prev_aff, allowed0)
+                release_imports(sch)
+                ecfg.decode_chain = None
+                release_all_but(sess)
+            la1 = getattr(eng, "lookahead_stats", None) or {}
+            e.update(rows=rows_, counters=dict(sch.counters),
+                     lookahead={k: la1.get(k, 0) - la0.get(k, 0) for k in la1},
+                     issue_stats={k: (round(v - s0.get(k, 0), 4) if isinstance(v, float) else v - s0.get(k, 0))
+                                  for k, v in st.issue_stats.items()},
+                     pack_stats={k: (round(v - p0.get(k, 0), 4) if isinstance(v, float) else v - p0.get(k, 0))
+                                 for k, v in (getattr(st, "pack_stats", None) or {}).items()})
+            save()
+            _barrier()
+
+        for key, mode, mb, place in arms_:
+            run_arm(key, mode, mb, place)
+        if a.rung_switch:  # plan 100: the served loop at no import load, its B switching between rungs (bsched)
+            rungs, hold = a.rung_switch
+            if arm_warmup("rungs", [("decode", b, C) for b in sorted(set(rungs))], arm):
+                n_total = a.import_warm + a.import_steps
+                imp["rung_switch"] = dict(rungs=list(rungs), hold=hold, bucket=C, forks=min(rungs),
+                                          switches=sum(1 for si in range(1, n_total)
+                                                       if rungs[(si // hold) % len(rungs)] !=
+                                                       rungs[((si - 1) // hold) % len(rungs)]))
+                run_arm("rungs", "full", 0.0, bsched=lambda si: rungs[(si // hold) % len(rungs)],
+                        n_forks=min(rungs))
+        aimp.close()
+        for key, e in imp["arms"].items():
+            if e.get("root"):
+                prog_(f"pd: import profile export {key}")  # a beat per export (the watchdog's --stall-s)
+                try:
+                    e["executions"] = export_executions(e["root"])
+                except Exception as ex_:  # noqa: BLE001
+                    e["export_error"] = f"{type(ex_).__name__}: {str(ex_)[:300]}"
+        save()
+
+    if a.import_arms:
+        try:
+            import_load_arms()
+        except Exception as e:  # noqa: BLE001 - the arms are telemetry for plan 98: recorded, the job goes on
+            import traceback
+
+            row.setdefault("import_load", {})["error"] = f"{type(e).__name__}: {str(e)[:500]}"
+            row["import_load"]["where"] = traceback.format_exc()[-1500:]
+            fails.append(f"import-load arms raised: {type(e).__name__}: {str(e)[:200]}")
+            release_all_but(sess)
+        if hbm is not None:
+            row["hbm_import"] = hbm.take()
+        save()
+        _barrier()
+
+    # ---- plan 118 (--la-ab, LA_ARMS' comment): after everything above is saved
+    def la_ab_run():
+        import gc
+
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_lookahead as LA
+        from merlin.serving.qwen3_8_flash_next.service import pd_decode_sched as PDS
+        from merlin.serving.qwen3_8_flash_next.service import pd_rank as PDR
+
+        cs = [C for C in a.chain_buckets if C not in dropped]
+        lab = row["la_ab"] = dict(flags=list(a.la_ab), batches=list(a.la_b), warm=LA_WARM,
+                                  arms=[list(x) for x in LA_ARMS], geom={str(b): list(LA_GEOM[b]) for b in a.la_b},
+                                  selftest={}, suites={}, parse={}, seqs={}, skipped=[])
+        if not (chain_arms and cs):
+            lab["error"] = "needs a --chain arm and an undropped --chain-buckets bucket"
+            return
+        arm, C = chain_arms[0], max(cs)
+        lab.update(chain=arm, bucket=C)
+        log0 = log if rank == 0 else (lambda *_: None)
+
+        def agree(ok) -> bool:
+            allr = [None] * world
+            dist.all_gather_object(allr, bool(ok))
+            return all(allr)
+
+        def past(limit) -> bool:  # every rank alike
+            allr = [None] * world
+            dist.all_gather_object(allr, time.time() - a.t_start > limit)
+            return any(allr)
+
+        # 1. the start-up self-tests with every flag on; a mismatch on any rank refuses the arms on every rank: the
+        # lookahead order with the patcher at each batch at the deepest bucket (decode_lookahead.self_test: sync vs
+        # lookahead inputs and ids, then patch_self_test) ...
+        ok = True
+        for b in a.la_b:
+            prog_(f"pd: plan 118 lookahead + patcher self-test B{b}")
+            LA.set_prep_patch(eng, True, check=0)
+            ecfg.decode_chain = arm
+            t0 = time.time()
+            try:
+                rep = eng.lookahead_self_test(log=log0, B=b, C=C)
+                lab["selftest"][f"b{b}"] = dict(passed=True, s=round(time.time() - t0, 1), steps=rep.get("steps"),
+                                                prep=rep.get("prep"), patch=rep.get("patch"))
+            except Exception as e:  # noqa: BLE001 - agreed below
+                ok = False
+                lab["selftest"][f"b{b}"] = dict(passed=False, error=f"{type(e).__name__}: {str(e)[:500]}",
+                                                report=str(getattr(e, "self_test_report", None))[:3000])
+            finally:
+                ecfg.decode_chain = None
+                LA.set_prep_patch(eng, False)
+                release_all_but(sess)
+        io = PDR.ArenaIO(eng, SimpleNamespace(arenas=None), log=log)
+        aimp = PDR.AsyncImport(io)
+        st = aimp.st
+        save()
+        if not agree(ok):
+            lab["refused"] = True
+            fails.append("plan 118: a start-up self-test failed on some rank (the arms did not run)")
+            aimp.close()
+            return
+        c0, c1 = a.import_c0, a.import_c1
+        n_ch, per_import = import_pool_bytes(c0, c1, eng.kv_shards, st.chunk, aimp.chunk_bytes, aimp.final_bytes,
+                                             bool(st.has_cs))
+        lab["import"] = dict(c0=c0, c1=c1, chunks_per_import=n_ch, pool_bytes_per_import=per_import,
+                             per_step=aimp.per_step, chunk_bytes=aimp.chunk_bytes, final_bytes=aimp.final_bytes,
+                             bulk=bool(st.bulk))
+        meta, arrays = PDR.synthetic_record(io, eng.tp_rank, c0, c1, 118000 + rank, -118000)
+        rid = [-118100]
+
+        def begin(g):
+            rid[0] -= 1
+            pre = PDS.Prefix(c0, list(sess[g].blocks[:c0 // 32]), pack["sessions"][g][c0 - 2:c0]) if c0 else None
+            mine = g == own
+            m = dict(meta, rid=rid[0]) if mine else dict(meta, rid=rid[0], tp_rank=None)
+            return SimpleNamespace(job=st.begin(m, arrays if mine else None, g, rid=rid[0], prefix=pre), issued=0,
+                                   join_at=None)
+
+        def release_imports(sch):
+            aimp.flush_prefetch()
+            aimp.drain()
+            for g in range(G):
+                for e_ in sch.importing[g]:
+                    eng.release(e_.job.r)
+                sch.importing[g] = []
+
+        # one import per chip through the rounds, each completed (the retained-prefix fill compiled before any arm)
+        prog_("pd: plan 118 import warm-up")
+        sch = round_scheduler(eng, G, aimp)
+        try:
+            for g in range(G):
+                sch.importing[g].append(begin(g))
+            for si in range(4 * n_ch + 8):
+                sch.step_no = si
+                rnd = sch._plan_round()
+                if not any(w or f for w, f in rnd):
+                    break
+                sch._prefetch_round(rnd, step_no=si)
+                sch._issue(rnd, step_no=si)
+                aimp.drain()
+        finally:
+            release_imports(sch)
+        _barrier()
+        payloads = decode_payloads()
+        big = max(payloads, key=len)
+        par = dict(fn=PDR.parse_pd_records)
+
+        def set_flags(f, check=0):
+            """Every item at flag f (between steps, nothing in flight)."""
+            aimp.flush_prefetch()
+            aimp.drain()
+            LA.set_prep_patch(eng, bool(f), check=check)
+            try:
+                par["fn"] = PDR.pd_record_parser("decode", bool(f))
+            except ImportError as e:  # recorded: item 3 is not measured, the arms go on with json
+                lab["msgspec_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+                par["fn"] = PDR.parse_pd_records
+
+        hdr = torch.zeros(1, dtype=torch.int64)
+        n_ex = [0]
+
+        def exchange():  # the header barrier, and every LA_PARSE_EVERY-th one a ~650 KB decode payload parsed
+            dist.broadcast(hdr, 0)
+            n_ex[0] += 1
+            if n_ex[0] % LA_PARSE_EVERY == 0:
+                par["fn"](big)
+
+        # 2. the host-ids suite per flag: plan 51's coding prompts (greedy, sampled) and the oracle prompts
+        # (greedy), 4 requests per chip at the main batch, through the lookahead halves with per-request quotas
+        # (requests stop at different steps: dead rows at launch, the own group's too) against the host step
+        # (decode_chain None) to --eq-tokens: every emitted id equal (each request's prefix)
+        cases = (("al", "greedy", pack["al"]), ("al", "sampled", pack["al"]), ("oracle", "greedy", pack["al_oracle"]))
+        quotas = [[a.eq_tokens - 6 * ((i + g) % 4) for i in range(4)] for g in range(G)]
+
+        def samp_rows(idx, reqs_, sampled):
+            if not sampled:
+                return None
+            return [[[SAMP + (uniform(56, f"{g}.{i}", reqs_[g][i].seq_len + j),) for j in range(L)] for i in idx[g]]
+                    for g in range(G)]
+
+        def host_ref(prompts, sampled):
+            reqs_ = start([prompts[4 * g:4 * g + 4] for g in range(G)])
+            em = [[[] for _ in reqs_[g]] for g in range(G)]
+            idx = [list(range(len(reqs_[g]))) for g in range(G)]
+            try:
+                while min(len(e) for eg in em for e in eg) < a.eq_tokens:
+                    outs = eng.decode_step(reqs_, B=B, sampling=samp_rows(idx, reqs_, sampled))
+                    for g in range(G):
+                        for i, o in enumerate(outs[g]):
+                            em[g][i] += o
+            finally:
+                for rs in reqs_:
+                    for r in rs:
+                        eng.release(r)
+            return em
+
+        def la_run(prompts, sampled):
+            reqs_ = start([prompts[4 * g:4 * g + 4] for g in range(G)])
+            em = [[[] for _ in reqs_[g]] for g in range(G)]
+            idx = [list(range(len(reqs_[g]))) for g in range(G)]
+
+            def bat(ix):
+                return [[reqs_[g][i] for i in ix[g]] for g in range(G)]
+
+            la0 = dict(LA.stats(eng))
+            dig = []
+            ecfg.decode_chain = arm
+            try:
+                prep = eng.decode_prepare(bat(idx), B=B)
+                h = eng.decode_launch(bat(idx), prep=prep, B=B, sampling=samp_rows(idx, reqs_, sampled))
+                while True:
+                    comp_ = [list(x) for x in idx]  # the next composition, before this step's read-back
+                    prep = eng.decode_prepare(bat(comp_), B=B, pending={id(r) for rs in bat(idx) for r in rs})
+                    outs = eng.decode_complete(h)
+                    dig.append(la_ids_digest(outs))
+                    for g in range(G):
+                        for k, i in enumerate(idx[g]):
+                            em[g][i] += outs[g][k]
+                    idx = [[i for i in comp_[g] if len(em[g][i]) < quotas[g][i]] for g in range(G)]
+                    if not any(idx):
+                        break
+                    h = eng.decode_launch(bat(idx), prep=prep, B=B, sampling=samp_rows(idx, reqs_, sampled))
+            finally:
+                ecfg.decode_chain = None
+                for rs in reqs_:
+                    for r in rs:
+                        eng.release(r)
+            la1 = LA.stats(eng)
+            return em, dig, {k: v - la0.get(k, 0) for k, v in la1.items() if isinstance(v, (int, float))}
+
+        prog_("pd: plan 118 host references")
+        refs = {}
+        try:
+            for p_, m_, pr in cases:
+                refs[f"{p_}.{m_}"] = host_ref(pr, m_ == "sampled")
+        except Exception as e:  # noqa: BLE001 - every rank alike: recorded, the suites are skipped
+            lab["suites_error"] = f"{type(e).__name__}: {str(e)[:500]}"
+            fails.append(f"plan 118 host references raised: {lab['suites_error'][:200]}")
+            release_all_but(sess)
+        _barrier()
+        for f in dict.fromkeys(a.la_ab):  # each flag once
+            if not refs:
+                break
+            prog_(f"pd: plan 118 suites, flag {f}")
+            set_flags(f)
+            out_s = lab["suites"][f"f{f}"] = dict(flag=f, cases={})
+            for p_, m_, pr in cases:
+                k = f"{p_}.{m_}"
+                try:
+                    em, dig, st_ = la_run(pr, m_ == "sampled")
+                    ref = refs[k]
+                    n_ = [[min(len(em[g][i_]), len(ref[g][i_])) for i_ in range(len(em[g]))] for g in range(G)]
+                    fd = [(g, i_, first_diff(ref[g][i_][:n_[g][i_]], em[g][i_][:n_[g][i_]])) for g in range(G)
+                          for i_ in range(len(em[g])) if em[g][i_][:n_[g][i_]] != ref[g][i_][:n_[g][i_]]]
+                    short = [(g, i_) for g in range(G) for i_ in range(len(em[g])) if n_[g][i_] < quotas[g][i_]]
+                    out_s["cases"][k] = dict(equal=not fd and not short, first_diffs=fd[:4], short=short[:4],
+                                             compared=sum(map(sum, n_)), steps=len(dig), digests=dig, lookahead=st_)
+                except Exception as e:  # noqa: BLE001 - every rank alike: a failed case is a mismatch
+                    out_s["cases"][k] = dict(equal=False, error=f"{type(e).__name__}: {str(e)[:500]}")
+                    release_all_but(sess)
+            if rank == 0:
+                log("plan 118 suites " + json.dumps({k: v.get("equal") for k, v in out_s["cases"].items()}))
+            save()
+            _barrier()
+
+        # 3. per batch, per flag arm: one fork set through LA_ARMS (LaReplay: the same composition sequence in every
+        # flag arm, so the per-step ids digests compare across them), under the NRT system profile
+        def delta(now, then):
+            return {k: (round(v - then.get(k, 0), 4) if isinstance(v, float) else v - then.get(k, 0))
+                    for k, v in (now or {}).items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+        def alloc_sig():
+            return [(tuple(tuple(sorted(f)) for f in al._free), tuple(sorted(al.free_comp_slots)),
+                     tuple(sorted(al.free_slots)), tuple(sorted(al.free_bank)), tuple(sorted(al.refs.items())),
+                     tuple(sorted(al.requests))) for al in eng.state.allocs]
+
+        alloc0 = {}
+
+        def seq_run(key, f, b, check=0):
+            n_forks, n_run, cap = LA_GEOM[b]
+            rec = lab["seqs"][key] = dict(flag=f, b=b, check=check, arms={})
+            prog_(f"pd: plan 118 {key} (flag {f})")
+            set_flags(f, check)
+            try:
+                lab["parse"][key] = la_parse_bench(payloads, f)
+            except Exception as e:  # noqa: BLE001 - recorded, the arms go on with json
+                lab["parse"][key] = dict(flag=f, error=f"{type(e).__name__}: {str(e)[:300]}")
+                par["fn"] = PDR.parse_pd_records
+            # every fork set from the same allocator state (the same blocks and slots in the same order, as the
+            # lookahead self-test's passes): restored when the free lists hold what they held at the first set's
+            # start (nothing leaked); every rank decides alike (replicated bookkeeping)
+            sig = alloc_sig()
+            if "sig" not in alloc0:
+                alloc0.update(sig=sig, saved=LA._alloc_saved(eng))
+                rec["alloc"] = "saved"
+            elif sig == alloc0["sig"]:
+                LA._alloc_restore(eng, alloc0["saved"])
+                rec["alloc"] = "restored"
+            else:
+                rec["alloc"] = "differs: not restored"
+            ecfg.decode_chain = arm
+            try:
+                fk = forks([DEPTHS[C]] * n_forks)
+                reserve = (sum(LA_WARM + n_ for *_, n_ in LA_ARMS) + 4) * L + max(L, 2 * ecfg.mtp_k)
+                for g, rs in enumerate(fk):
+                    al = eng.state.allocs[g]
+                    for r in rs:
+                        al.ensure_blocks(r, min(eng._ctx_bucket(r.seq_len + L), r.seq_len + reserve))
+                rec["free_comp_slots"] = [len(eng.state.allocs[g].free_comp_slots) for g in range(G)]
+                rp = LaReplay(fk, n_run, cap, seed=118 + b)
+                for name, mb, replay, steps in LA_ARMS:
+                    prog_(f"pd: plan 118 {key}.{name}")
+                    e = rec["arms"][name] = dict(mb=mb, replay=replay, steps=steps)
+                    sch = round_scheduler(eng, G, aimp)
+                    rp.active = replay
+                    rc0 = dict(rp.counts)
+                    rows_, dig = [], []
+                    la0, s0 = dict(LA.stats(eng)), dict(st.issue_stats)
+                    p0, g0 = dict(getattr(st, "pack_stats", None) or {}), dict(getattr(st, "stage_stats", None) or {})
+                    prof = None
+                    gc.collect()
+                    gc.disable()  # pd_rank.SyncGc: a young collection per step (bg)
+                    try:
+                        root = prof_root / f"la_{key}_{name}"
+                        root.mkdir()
+                        e["root"] = str(root)
+                        prof = torch.classes.neuron.Runtime()
+                        prof.start_profiling(str(root), ["system_profile"], [0], None, None)
+                        import_loop(eng, sch, st, None, b, LA_WARM + steps, ImportArrivals(mb, per_import, G), begin,
+                                    exchange, ecfg.slots_per_request, young_gc=lambda: gc.collect(0), rows=rows_,
+                                    comp=rp, digests=dig, trace_r0=True)
+                    finally:
+                        gc.enable()
+                        try:
+                            aimp.drain()
+                        finally:
+                            if prof is not None:
+                                prof.stop_profiling()
+                        release_imports(sch)
+                        e.update(rows=rows_, digests=dig, counters=dict(sch.counters),
+                                 lookahead=delta(LA.stats(eng), la0), replay=delta(rp.counts, rc0),
+                                 issue_stats=delta(st.issue_stats, s0),
+                                 pack_stats=delta(getattr(st, "pack_stats", None), p0),
+                                 stage_stats=delta(getattr(st, "stage_stats", None), g0))
+                    save()
+                    _barrier()
+            except Exception as ex_:  # noqa: BLE001 - every rank alike (replicated plan): recorded, the next set runs
+                import traceback
+
+                rec["error"] = f"{type(ex_).__name__}: {str(ex_)[:500]}"
+                rec["where"] = traceback.format_exc()[-1200:]
+                fails.append(f"plan 118 {key} raised: {type(ex_).__name__}: {str(ex_)[:200]}")
+            finally:
+                ecfg.decode_chain = None
+                release_all_but(sess)
+            save()
+            _barrier()
+
+        def export_profiles():
+            for key, rec in lab["seqs"].items():
+                for name, e in rec["arms"].items():
+                    if e.get("root") and "executions" not in e and "export_error" not in e:
+                        prog_(f"pd: plan 118 profile export {key}.{name}")  # a beat per export (--stall-s)
+                        try:  # (start, end, busy) ms: import_device's fields (the region names dropped: size)
+                            e["executions"] = [[round(x[0], 4), round(x[1], 4), round(x[2], 4)]
+                                               for x in export_executions(e["root"])]
+                        except Exception as ex_:  # noqa: BLE001
+                            e["export_error"] = f"{type(ex_).__name__}: {str(ex_)[:300]}"
+            save()
+
+        for b in a.la_b:
+            for i, f in enumerate(a.la_ab):
+                if past(a.la_after_s):
+                    lab["skipped"].append(f"b{b}.{i}")
+                    continue
+                seq_run(f"b{b}.{i}", f, b)
+        export_profiles()  # before the check pass (a patcher check mismatch raises on its rank alone)
+        _barrier()
+        if a.la_check:  # FLASHNEXT_DECODE_PREP_PATCH_CHECK=1: every patched input set rebuilt fresh and compared
+            b = a.la_b[0]
+            if past(a.la_after_s):
+                lab["skipped"].append(f"b{b}.check")
+            else:
+                seq_run(f"b{b}.check", 1, b, check=1)
+                export_profiles()
+        set_flags(0)
+        aimp.close()
+        save()
+
+    if a.la_ab:
+        try:
+            la_ab_run()
+        except Exception as e:  # noqa: BLE001 - recorded, the job goes on to its summary
+            import traceback
+
+            row.setdefault("la_ab", {})["error"] = f"{type(e).__name__}: {str(e)[:500]}"
+            row["la_ab"]["where"] = traceback.format_exc()[-1500:]
+            fails.append(f"plan 118 arms raised: {type(e).__name__}: {str(e)[:200]}")
+            release_all_but(sess)
+        if hbm is not None:
+            row["hbm_la_ab"] = hbm.take()
+        row.update(fails=fails)
+        save()
+        _barrier()
+
     # ---- the attribution pass: the 131k step at "op" granularity (after everything else is saved: a partial failure
     # of its warm-up can leave ranks out of step until the watchdog)
     go = [time.time() - a.t_start < a.op_after_s]
@@ -2103,6 +3482,29 @@ def analyze_decode(d: dict, key: str) -> dict:
         forward_of_region=[ph for ph, b, e in bounds for _ in range(b, e)])
 
 
+def import_brief(il: dict | None) -> dict | None:
+    """The SUMMARY line's view of analyze_import: per arm the realized load, period mean / p90, the importing ranks'
+    copy_ / launch ms per round and the put regions' device ms per round; the attribution."""
+    if not il:
+        return None
+    arms = {}
+    for k, v in (il.get("arms") or {}).items():
+        if v.get("error"):
+            arms[k] = dict(error=str(v["error"])[:200])
+            continue
+        hi, dv = v.get("host_importing") or {}, v.get("device") or {}
+        arms[k] = dict(mb=v.get("realized_mb"), period=(v.get("period_ms") or {}).get("mean"),
+                       p90=(v.get("period_ms") or {}).get("p90"), copy=(hi.get("copy") or {}).get("mean"),
+                       launch=(hi.get("launch") or {}).get("mean"), book=(hi.get("book") or {}).get("mean"),
+                       put_dev=(dv.get("put_busy_ms_round") or {}).get("mean"),
+                       skew=(v.get("launch_skew_ms") or {}).get("mean"), place=v.get("place", "free"),
+                       launch_ms=(v.get("launch_ms") or {}).get("mean"),
+                       main_cpu=((v.get("threads") or {}).get("main_cpu") or {}).get("mean"),
+                       others_cpu=((v.get("threads") or {}).get("others_cpu") or {}).get("mean"))
+    return dict(arms=arms, attribution=il.get("attribution"), placement=(il.get("info") or {}).get("placement"),
+                errors=il.get("errors") or None)
+
+
 def front_ab(timing: dict) -> dict:
     """--front-ab: the fused QSA front's in-block saving, nki minus fused, per pair (B8 "131072" vs "131072.nki", B10
     "131072.b10" vs "131072.b10nki"): wall / busy per step, per forward (verify: 12 QSA layers at B x 3 rows; MTP
@@ -2305,7 +3707,7 @@ def summarize(out: Path, rc: int, a) -> dict:
     # put the peak at HBM_TARGET (the pool's bytes scale with num_blocks; everything else is held fixed)
     S["hbm_phase_gb_max"] = {k[4:]: round(max(d[k][0] for d in have if d.get(k)) / 1e9, 3)
                              for k in ("hbm_constructed", "hbm_warm", "hbm_suites", "hbm_timing", "hbm_after_timing",
-                                       "hbm_op", "hbm_front_ab") if any(d.get(k) for d in have)}
+                                       "hbm_op", "hbm_front_ab", "hbm_import") if any(d.get(k) for d in have)}
     nb = next((d for d in have if d.get("num_blocks") and d.get("kv_pool_bytes")), None)
     if nb is not None and any(d.get("hbm_peak_bytes") for d in have):
         blk = nb["kv_pool_bytes"] / nb["num_blocks"]
@@ -2464,6 +3866,23 @@ def summarize(out: Path, rc: int, a) -> dict:
         S["flags"].append(f"chain suite raised: {suites['chain_error']}")
     for k, v in (suites.get("timing_arm_errors") or {}).items():
         S["flags"].append(f"timing arm {k} raised: {v.get('error')}")
+    if any(d.get("import_load") for d in have):  # plan 98's import-load arms
+        S["import_load"] = analyze_import(have)
+        for k, v in (S["import_load"].get("arms") or {}).items():
+            if v.get("error"):
+                S["flags"].append(f"import arm {k} raised: {str(v['error'])[:300]}")
+            elif v.get("device_errors"):
+                S["flags"].append(f"import arm {k}: device attribution failed on {v['device_errors'].get('n')} ranks")
+        if S["import_load"].get("errors"):
+            S["flags"].append(f"import-load arms raised: {list(S['import_load']['errors'].values())[0]}")
+    if any(d.get("la_ab") for d in have):  # plan 118's --la-ab arms (raw rows stay in pd_rank<r>.json)
+        try:
+            S["la_ab"] = la_summary(have, a)
+        except Exception as e:  # noqa: BLE001 - the summary of the other parts still prints
+            S["la_ab"] = dict(error=f"la_summary raised {type(e).__name__}: {str(e)[:300]}")
+        S["flags"] += [f"plan 118 KILL: {x}" for x in (S["la_ab"].get("kill") or {}).get("stop") or ()]
+        if S["la_ab"].get("errors"):
+            S["flags"].append(f"plan 118 arms raised: {str(list(S['la_ab']['errors'].values())[0])[:300]}")
     h = S["timing"].get("131072")
     if h and h.get("ratio_vs_price"):
         if h["ratio_vs_price"] > KILL_RATIO:
@@ -2572,6 +3991,18 @@ def main() -> int:
     ap.add_argument("--r1-after-s", type=float, default=6600.0, help="skip the r1 control when the job is past this")
     ap.add_argument("--numerics-probe", action="store_true",
                     help="report only: decode_pd.numerics_probe after the MTP self-test (decode vs prefill logits)")
+    ap.add_argument("--import-arms", default="",
+                    help="plan 98: import-load arms after the timing, comma list of <mode>@<MB per step (pool)>"
+                         "[:<place>], mode full / copy / put, place free (default) / split / iso (IMPORT_PLACES) "
+                         "(e.g. full@0,full@30,full@90,full@220,copy@90,put@90,full@90:split,full@0)")
+    ap.add_argument("--import-steps", type=int, default=96, help="timed steps per import-load arm")
+    ap.add_argument("--import-warm", type=int, default=8, help="untimed steps before them (the same loop and load)")
+    ap.add_argument("--import-forks", type=int, default=21,
+                    help="decode forks per chip in the import-load arms (the main bucket's comp slots left free)")
+    ap.add_argument("--import-c0", type=int, default=36864,
+                    help="synthetic import: the retained prefix (tokens, 32-aligned)")
+    ap.add_argument("--import-c1", type=int, default=77794, help="synthetic import: the record's end (tokens)")
+    ap.add_argument("--import-no-profile", action="store_true", help="the import-load arms without the NRT profile")
     ap.add_argument("--served-grid", action="store_true",
                     help="plan 100: warm the decode pool's served grid (pd_rank.role_shapes) with the served chain "
                          "first; per shape s / HBM / RSS, the 32-rank RSS sum")
@@ -2649,11 +4080,22 @@ def main() -> int:
     assert set(a.chain) <= set(CHAIN_ARMS), a.chain
     assert a.g1 or not (a.single_slot or a.drop_classic), "--single-slot / --drop-classic need --g1"
     a.rung_switch = parse_rung_switch(a.rung_switch)
+    if a.rung_switch:  # plan 100: every rung is an engine bucket (the profile's decode buckets and --main-b)
+        bs_ = main_buckets(a, P.decode_buckets)[0]
+        assert a.import_arms and set(a.rung_switch[0]) <= set(bs_), (
+            "--rung-switch needs --import-arms and rungs among the engine's buckets", a.rung_switch, bs_)
+    if a.import_arms:  # plan 98: the arms' keys and loads parse; the forks leave the main bucket's rows
+        parse_import_arms(a.import_arms)
+        assert a.chain and a.lookahead, "--import-arms runs the lookahead loop of the first --chain arm"
+        assert 1 <= a.import_forks <= (a.main_b or 8) and a.import_warm >= 1 and a.import_steps >= 2, (
+            a.import_forks, a.import_warm, a.import_steps)
     assert a.qsa_front_pd or not a.front_ab, "--front-ab needs --qsa-front-pd"
     if a.rs_ab:  # plan 106: the chain timing per flag (and the suites per flag) replace the main timing
         assert set(a.rs_ab) <= {0, 1} and 0 in a.rs_ab and 1 in a.rs_ab, a.rs_ab
         assert a.main_b and a.chain and a.lookahead and a.chain_buckets, "--rs-ab: --main-b, --chain, --lookahead"
         assert not a.rs_b or a.rs_b in main_buckets(a, PROFILES[a.profile].decode_buckets)[0], a.rs_b
+        assert not (a.import_arms or a.v2_control or a.front_ab or a.r1_control or a.decode_b or a.b10_buckets), (
+            "--rs-ab runs alone")
     assert 131072 in a.b10_buckets or not a.op_b10, "--op-b10 needs 131072 in --b10-buckets"
     assert set(a.chain_buckets) <= set(a.buckets) and set(a.b10_buckets) <= set(a.buckets), (a.chain_buckets,
                                                                                             a.b10_buckets)
@@ -2689,12 +4131,17 @@ def main() -> int:
                  chain={arm: dict(passed=r_.get("passed"), error=r_.get("error"),
                                   **{k: v.get("equal") for k, v in r_.items() if isinstance(v, dict) and "equal" in v})
                         for arm, r_ in ((S["suites"].get("chain") or {}).get("arms") or {}).items()},
-                 chain_vs_host=S.get("chain_vs_host"),
+                 chain_vs_host=S.get("chain_vs_host"), p65=S.get("p65"), p86=S.get("p86"),
                  passkey={g: v.get("found") for g, v in (S["suites"].get("passkey") or {}).items()},
                  timing={k: {kk: v.get(kk) for kk in ("wall_ms_rank0", "price_ms", "ratio_vs_price", "busy_ms_med",
                                                        "wall_minus_busy_ms_med", "sync_wait_ms_rank0", "tok_s_chip",
-                                                       "ranks_ok", "terms_ms")}
-                         for k, v in S["timing"].items()}, mixed=S.get("mixed"))
+                                                       "ranks_ok", "direct_aot", "terms_ms")}
+                         for k, v in S["timing"].items()}, mixed=S.get("mixed"),
+                 import_load=import_brief(S.get("import_load")),
+                 rs_ab={k: (S.get("rs_ab") or {}).get(k) for k in ("verdict", "verdict_inputs", "bit_differences",
+                                                                     "self_test", "suites", "batches", "error")}
+                 if S.get("rs_ab") else None,
+                 la_ab=la_brief(S.get("la_ab")))
     print("SUMMARY " + json.dumps(brief, default=str), flush=True)
     return 1 if (S["kills"] or rc) else 0
 

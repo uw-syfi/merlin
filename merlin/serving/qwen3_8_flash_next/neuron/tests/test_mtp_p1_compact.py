@@ -361,6 +361,112 @@ def _run_mtp_chain_8ranks(ecfg, cfg, stages, per_rank_w, caches, per_group, live
 
 
 # ============================================================================================= Test 1: structure
+def test_mtp_p1_compact_switch_and_stage_structure():
+    """The switch (the 200M decode pool's; off by default), stage closure, zero pass-through at block_front, B03 tags,
+    B05 safety, and clean fallbacks."""
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_decode_chain import CHAIN_INPUTS, _free, _moe_tag, _weights
+
+    cfg, _ = pd_geometry.text_config(None)
+    w = _weights(cfg)
+
+    assert EngineConfig.__dataclass_fields__["mtp_p1_compact"].default is False
+    assert EngineConfig(**PROFILES["PD_DECODE_8C_B24_V2G_K3_FP8KV_LA"].engine_kwargs()).mtp_p1_compact is True
+    assert EngineConfig(**PROFILES["PD_DECODE_8C"].engine_kwargs()).mtp_p1_compact is False
+
+    for prof_name, k in (
+        ("PD_DECODE_8C_B16_V2G_K2_FP8KV_LA", 2),
+        ("PD_DECODE_8C_B16_V2G_K3_FP8KV_LA", 3),
+        ("PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 3),
+    ):
+        ecfg = EngineConfig(**PROFILES[prof_name].engine_kwargs())
+        L = k + 1
+        st_on = _chain_stages(ecfg, cfg, w, L, True)
+        st_off = _chain_stages(ecfg, cfg, w, L, False)
+
+        by_on = {s.name: s for s in st_on}
+        by_off = {s.name: s for s in st_off}
+
+        # Pass-1 compaction stages present when ON, absent when OFF
+        assert "Lmtp.qsa_front_write" in by_on and "p1.chain.compact" in by_on
+        assert "Lmtp.qsa_front_write" not in by_off and "p1.chain.compact" not in by_off
+        want_front_reads = (
+            "Lmtp.q_idx_c", "qsa_cache.Lmtp", "p1.positions", "p1.block_tables", "kv_shard", "qsa_gid",
+        ) + (("comp_slots",) if FPD.comp_slot_enabled(ecfg) else ())
+        assert by_on["Lmtp.qsa_front"].reads == want_front_reads
+        assert by_on["Lmtp.qsa_front"].writes == ("Lmtp.groups", "Lmtp.valid")
+        assert "p1.positions" in by_on["Lmtp.qsa_back"].reads and "p1.block_tables" in by_on["Lmtp.qsa_back"].reads
+        assert "p1.mtp.s0" in by_on["Lmtp.mlp_mix"].reads and "p1.Lmtp.ainj" in by_on["Lmtp.mlp_mix"].reads
+        assert "chain.moe_live" in by_on["Lmtp.moe"].reads and "moe_live" not in by_on["Lmtp.moe"].reads
+        assert "moe_live" in by_off["Lmtp.moe"].reads
+
+        # Passes 2..k untouched
+        for p in range(2, k + 1):
+            assert f"p{p}.Lmtp.qsa_front_write" not in by_on
+            assert f"p{p}.Lmtp.qsa_front" in by_on
+            assert by_on[f"p{p}.Lmtp.qsa_front"].writes == (f"p{p}.Lmtp.q", f"p{p}.Lmtp.gate",
+                                                            f"p{p}.Lmtp.groups", f"p{p}.Lmtp.valid")
+
+        # Unique stage names, unique writes, closure over CHAIN_INPUTS
+        names = [s.name for s in st_on]
+        writes = [x for s in st_on for x in s.writes]
+        assert len(names) == len(set(names)) and len(writes) == len(set(writes))
+        assert CHAIN_INPUTS <= _free(st_on)
+
+        # Region groupings across every granularity
+        blk_on = prog.group_regions(st_on, "block", ("chain.out",))
+        blk_off = prog.group_regions(st_off, "block", ("chain.out",))
+        assert len(blk_on) == len(blk_off), (prof_name, len(blk_on), len(blk_off))
+        # In `block`, qsa_front_write + p1.chain.compact + qsa_front stay in the SAME region
+        r_p1f = next(r for r in blk_on if any(s.name == "Lmtp.qsa_front" for s in r.stages))
+        p1f_names = [s.name for s in r_p1f.stages]
+        assert "Lmtp.qsa_front_write" in p1f_names and "p1.chain.compact" in p1f_names
+
+        # In `block_front` (used for padded B=10/12), Lmtp.qsa_front has ZERO pass-through tensors
+        bf_on = prog.group_regions(st_on, "block_front", ("chain.out",))
+        r_bf_qsa = next(r for r in bf_on if [s.name for s in r.stages] == ["Lmtp.qsa_front"])
+        assert not (set(r_bf_qsa.inputs) & set(r_bf_qsa.outputs)), (r_bf_qsa.inputs, r_bf_qsa.outputs)
+        assert r_bf_qsa.outputs == ("Lmtp.groups", "Lmtp.valid")
+
+        # Producer-before-consumer + B03 tag uniqueness across all granularities
+        tags = {s.name: _moe_tag(s.fn) for s in st_on if s.kind == "moe_block"}
+        assert tags["Lmtp.moe"] == "m1"
+        for p in range(2, k + 1):
+            assert tags[f"p{p}.Lmtp.moe"] == f"m{p}"
+        for gran in ("step", "block", "block_front", "layer", "mixer", "op"):
+            regs = prog.group_regions(st_on, gran, ("chain.out",))
+            produced = set()
+            for r in regs:
+                assert not (set(r.inputs) & (set(writes) - produced)), (prof_name, gran, r.name)
+                produced.update(r.outputs)
+                if gran != "step":
+                    r_tags = [tags[s.name] for s in r.stages if s.name in tags]
+                    assert len(r_tags) == len(set(r_tags)), (prof_name, gran, r.name, r_tags)
+        # the served chain (block12_fast0: 12-layer blocks) also launches the coarse-block tags
+        tag_set = MF.V2_ALL_TAGS if ecfg.decode_chain == "block12_fast0" else MF.V2_TAGS
+        assert all(t in tag_set for t in tags.values()), (prof_name, sorted(set(tags.values())))
+
+    # Fallbacks: k=1 (L=2), kv_shards=1, and seq_parallel=True
+    kw = PROFILES["PD_DECODE_8C"].engine_kwargs()
+    ecfg_k1 = EngineConfig(**dict(
+        kw,
+        decode_chain="block",
+        mtp_k=1,
+        impls=dict(kw["impls"], qsa_decode_scores="torch", qsa_decode_select="torch", qsa_decode_attn="torch_sparse"),
+    ))
+    st_k1 = _chain_stages(ecfg_k1, cfg, w, 2, True)
+    assert any(s.name == "p1.chain.compact" for s in st_k1)
+    assert CHAIN_INPUTS <= _free(st_k1)
+
+    ecfg_sp = EngineConfig(**dict(kw, decode_chain="block", mtp_k=2, tp_collective="reduce_scatter_all_gather"))
+    st_sp = _chain_stages(ecfg_sp, cfg, w, 3, True)
+    assert not any(s.name == "p1.chain.compact" for s in st_sp)
+
+    ecfg_unsh = EngineConfig(
+        world=8, tp=4, ep=8, dp_mode="split", kv_shards=1, kv_sink=False, mtp_k=2,
+        decode_chain="block", impls=dict(DEFAULT_IMPLS, hc_mix="torch"),
+    )
+    st_unsh = _chain_stages(ecfg_unsh, cfg, w, 3, True)
+    assert not any(s.name == "p1.chain.compact" for s in st_unsh)
 
 
 # ============================================================================================= Test 2: bit-exact parity
@@ -620,3 +726,16 @@ def test_mtp_p1_compact_fused_pd_front_l1_dispatch(monkeypatch):
 
 
 # ============================================================================================= Test 5: pd_geometry
+@pytest.mark.parametrize("prof_name", [
+    "AGENTX_PD16",
+    "AGENTX_PD16_200M_B16_K2",
+    "AGENTX_PD16_200M_B16_K3",
+    "AGENTX_PD16_200M_B24_K2",
+    "AGENTX_PD16_200M_B24_K3",
+    "AGENTX_PD16_200M_B24_K3_T4096",
+])
+def test_mtp_p1_compact_pd_geometry_all_profiles(prof_name):
+    """The P/D deployment profiles pass `pd_geometry.check` with 0 diffs and 0 program errors."""
+    rep = pd_geometry.check(prof_name)
+    assert rep["status"] == "pass" and rep["diff"] == [], rep
+    assert all(p["errors"] == 0 for p in rep["programs"].values()), rep

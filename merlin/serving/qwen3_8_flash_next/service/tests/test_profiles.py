@@ -6,9 +6,11 @@ pinned the profile set): every profile is checked against its own SPMD world siz
 
 import dataclasses
 import json
+from pathlib import Path
 
 import pytest
 
+from merlin.serving.qwen3_8_flash_next.service import pd_arena
 from merlin.serving.qwen3_8_flash_next.service.profiles import (BLOCK_SIZE, CORES, PROFILES, WORLD, parse_cores,
                                                                 replica_cores, service_cores)
 
@@ -101,6 +103,22 @@ def test_agentx_2chip_contract_config():
     assert P.world == P.attn_dp * P.attn_tp == 8 and P.moe_tp == 1 and P.gdn_tp == 8
     assert max(P.decode_buckets) >= P.max_num_seqs == P.bench_concurrency
     assert P.model_dir == "/model"
+
+
+MAIN_CONFIG = Path(__file__).parent / "data" / "main_config.json"
+
+
+@pytest.mark.parametrize("name", ["AGENTX_2CHIP", "AGENTX_PD16_COLOC", "AGENTX_PD16", "PD_PREFILL_4C",
+                                  "PD_PREFILL_4C_MTP", "PD_DECODE_8C"])
+def test_mains_profiles_answer_mains_config(name, monkeypatch):
+    """The 2-chip task's profile and Job E's P/D profiles answer /config exactly as on origin/main 51d52440
+    (data/main_config.json), values and key order: the P/D work adds profiles and fields beside them."""
+    for k in ("NEURON_RT_VISIBLE_CORES", pd_arena.ARENA_ENV):
+        monkeypatch.delenv(k, raising=False)
+    want = json.loads(MAIN_CONFIG.read_text())["profiles"][name]
+    cfg = json.loads(json.dumps(PROFILES[name].config_json()))
+    assert cfg == want
+    assert json.dumps(cfg) == json.dumps(want)  # the key order too
 
 
 def test_agentx_2chip_engine_config():
@@ -260,6 +278,32 @@ def test_pd_prefill_serves_plan_48s_accepted_kernels():
         assert e.prefill_varlen == "window" and e.kv_shards == 2 and e.context_buckets[-1] == 262144
 
 
+def test_served_prefill_pools_take_the_200m_kernel_set():
+    """The served deployment's prefill pools (AGENTX_PD16_200M_B24_K3_T4096 on PD_PREFILL_4C_MTP_FP8KV_T4096) serve
+    the 200M prefill kernel set (PD_PREFILL_200M_IMPLS over PD_PREFILL_IMPLS: QSA prefill V2.7's front and union back,
+    the v24 prefill MoE with plan 134's v26_p2_m4 experts kernel, the fused GDN prefill) at region granularity
+    "gdn_layer": E2E11b j754's and E2E12's engine config, which their launch env selected (FLASHNEXT_QSA_PREFILL_V2=27,
+    FLASHNEXT_PREFILL_MOE=v24, FLASHNEXT_GDN_PREFILL=nki_wy_fused, FLASHNEXT_PREFILL_GRANULARITY=gdn_layer), the impls
+    in the same key order; with it, the 200M model set every 200M pool names, prefill and decode (PD_200M_MODEL_IMPLS:
+    the v3 HC kernels, the nki_wt LM head, the packed QSA projection and the 2idx ring gather, which j754's code ran
+    on every pool). No other profile takes the prefill set (the other 200M prefill roots take the model set only):
+    any change here is a decision, not drift."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS, EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PD_200M_MODEL_IMPLS, PD_PREFILL_200M_IMPLS
+
+    want = dict(PD_PREFILL_IMPLS, qsa_front="chunk_v27", qsa_prefill_attn="union_v27", moe_routed="fp8_prefill_v24",
+                gdn_prefill="nki_wy_fused", hc_mix="nki_fused_v3", lm_head_argmax="nki_wt", qsa_proj="packed",
+                qsa_ring_gather="2idx", qsa_back="chunk_v27")
+    assert dict(PD_PREFILL_200M_IMPLS) == {k: v for k, v in want.items() if PD_PREFILL_IMPLS.get(k) != v}
+    pools = [(ps, p) for ps, p in PROFILES["AGENTX_PD16_200M_B24_K3_T4096"].pool_profiles() if ps.role == "prefill"]
+    assert [ps.base for ps, _ in pools] == ["PD_PREFILL_4C_MTP_FP8KV_T4096"] * 2
+    for ps, p in pools:
+        e = EngineConfig(**p.engine_kwargs())
+        assert list(e.to_dict()["impls"].items()) == list(want.items()), ps.name
+        assert e.granularity == "gdn_layer" and e.prefill_buckets == (4096,) and e.prefill_varlen == "window"
+    assert {n: p.prefill_impls for n, p in PROFILES.items() if getattr(p, "prefill_impls", ())} == {
+        "PD_PREFILL_4C_MTP_FP8KV": PD_200M_MODEL_IMPLS, "PD_PREFILL_4C_MTP_FP8KV_V2": PD_200M_MODEL_IMPLS,
+        "PD_PREFILL_4C_MTP_FP8KV_T4096": PD_PREFILL_200M_IMPLS, "PD_PREFILL_8C_MTP_FP8KV": PD_200M_MODEL_IMPLS}
 
 
 def test_window_prefill_modes_are_the_200m_prefill_pools():
@@ -352,3 +396,300 @@ def test_pd_decode_8c_engine_config():
     assert budget == [23401, 23402] and 0.85 < budget[0] / cap < 0.86  # shard 0 holds the 262k request's extra block
 
 
+def test_b16_decode_switch_is_off_by_default():
+    """Job G's decode-batch switch: AGENTX_PD16 (main's Job E) keeps the B8 decode pool (PD_DECODE_8C, round 1 MoE);
+    AGENTX_PD16_B16 is Job F's deployment (PD16_JOB_F, the base of the campaign's derived deployments) with
+    PD_DECODE_8C_B16, whose engine differs from PD_DECODE_8C only in the decode buckets (8, 16), max_num_seqs 16, the
+    v2 decode MoE and the 200M decode kernel set (PD_DECODE_200M_IMPLS and the campaign's G1 kernel, gdn_g1_variant
+    "g1": PD_DECODE_8C_B16 is the root of every 200M decode pool, PD_DECODE_8C keeps origin/main's kernels and
+    "g1_main"). Its decode self-test key (2, 262144, 48, 27500) passed on device (j302, j305); slots and pool hold B16
+    (one state slot per request, G1 + PLE)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.decode_pd import FUSED_V2_IMPL
+    from merlin.serving.qwen3_8_flash_next.service import decode_shapes as DS
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PD16_JOB_F, PD_DECODE_200M_IMPLS
+
+    assert PROFILES["AGENTX_PD16"].pool_profile("decode").name.startswith("PD_DECODE_8C@")
+    b8, b16 = PD16_JOB_F, PROFILES["AGENTX_PD16_B16"]
+    assert b8.pool_profile("decode").name.startswith("PD_DECODE_8C@")
+    assert [ps.base for ps in b8.pool_specs] == ["PD_PREFILL_4C_MTP", "PD_PREFILL_4C_MTP", "PD_DECODE_8C"]
+    assert [ps.base for ps in b16.pool_specs] == ["PD_PREFILL_4C_MTP", "PD_PREFILL_4C_MTP", "PD_DECODE_8C_B16"]
+    assert dataclasses.replace(b16, name=b8.name, pool_specs=b8.pool_specs) == b8  # nothing else differs
+    for (ps8, p8), (ps16, p16) in zip(b8.pool_profiles(), b16.pool_profiles()):
+        d8, d16 = EngineConfig(**p8.engine_kwargs()).to_dict(), EngineConfig(**p16.engine_kwargs()).to_dict()
+        if ps8.role != "decode":
+            assert d8 == d16
+            continue
+        assert d8["decode_buckets"] == (8,) and d8["impls"]["moe_routed"] == "fused_decode"
+        assert d16["decode_buckets"] == (8, 16) and d16["impls"]["moe_routed"] == FUSED_V2_IMPL
+        assert (p8.max_num_seqs, p16.max_num_seqs) == (8, 16)
+        diff = {k for k in d8 if d8[k] != d16[k]}
+        assert diff <= {"decode_buckets", "impls", "gdn_g1_variant"}, diff
+        assert (d8["gdn_g1_variant"], d16["gdn_g1_variant"]) == ("g1_main", "g1")
+        i8, i16 = d8["impls"], d16["impls"]
+        ik = {k for k in i8.keys() | i16.keys() if i8.get(k) != i16.get(k)}
+        assert ik == {"moe_routed"} | set(dict(PD_DECODE_200M_IMPLS)), ik
+        assert {k: i16[k] for k in ik - {"moe_routed"}} == dict(PD_DECODE_200M_IMPLS)
+        e = EngineConfig(**p16.engine_kwargs())
+        assert e.slots_per_request == 1 and e.num_slots >= 16 + 4
+        # 16 requests per chip at ~110k tokens each fit the pool (2 shards x 32 tokens per local block)
+        assert (e.num_blocks - 2) * 2 * 32 >= 16 * 109_000
+    assert DS.shape_key(b16) == (2, 262144, 48, 27500) and DS.shape_key(b8) == (2, 262144, 24, 27500)
+    c = DS.check(b16)  # j302 / j305: every decode rank passed the self-test at (2, 262144, 48, 27500)
+    assert c["gap"] is None and c["validated_by"] == "j302 j305", c
+
+
+# E2E11b j754's launch.json: the values of the switches the served deployment now carries as fields
+J754_RANK_ENV = dict(FLASHNEXT_PD_ANNOUNCE="soft", FLASHNEXT_PD_ASYNC_HANDOFF="1", FLASHNEXT_PD_ASYNC_RESTORE="1",
+                     FLASHNEXT_PD_GC_SYNC="1024,1024", FLASHNEXT_PD_STATS_PERIOD_S="0.5,2",
+                     FLASHNEXT_PLE_RESIDENT="populate", FLASHNEXT_RANK_THREADS="1", FLASHNEXT_INBOX_READER="1",
+                     FLASHNEXT_NATIVE_TRIE="dec,tier", FLASHNEXT_SHM_RING="exchange,agree,cdll",
+                     FLASHNEXT_EXCH_HDR_NP="1")
+# the native host paths' profile fields (plans 114, 121, 142): the ranks' three through RANK_ENV, the supervisor's two
+HOST_PATH_FIELDS = ("native_trie", "shm_ring", "exch_hdr_np", "prompt_slab", "tokenize_memo")
+
+
+def test_the_served_deployment_carries_j754s_switches(monkeypatch):
+    """AGENTX_PD16_200M_B24_K3_T4096 (E2E12's deployment) sets as fields what j754's launch set as variables: the
+    rank switches (rank_env, exported by the supervisor at spawn), and the supervisor's own: the arenas (20 GB in whole
+    units, as pd_arena.arena_bytes rounded j754's FLASHNEXT_PD_ARENA_GB=20 and /config reported it), the RAM guard's
+    reserve (95 GB), the decode CPU share of the NUMA split (0.4), the supervisor's GC (freeze:30), the router's
+    announce and the native host paths (the ranks' native tries and tiers, rings for exchange and agree with the CDLL
+    binding, the exchange header view; the supervisor's prompt slab and tokenize memo); and the engine switches, as its
+    pools' EngineConfig: the prefill pools' Layer-1 PLE over TP4 and deferred PLE inputs
+    (FLASHNEXT_PREFILL_PLE_TP_SHARD=1, FLASHNEXT_PREFILL_DEFER_PLE=1), the decode pool's PLE over TP4 and its chain
+    (FLASHNEXT_DECODE_CHAIN=block12_fast0, MTP pass 1 compacted), every pool's direct AOT dispatch and msgspec record
+    parse (FLASHNEXT_DIRECT_AOT=1, FLASHNEXT_RECORD_MSGSPEC=1, FLASHNEXT_DECODE_RECORD_MSGSPEC=1); the decode chain's
+    launch path (deferred inputs, the async PLE embed, H2D and output reuse, the prepare patcher) is the chain's own.
+    Main's deployments set none of them, so their ranks see what they saw before."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import config as C, engine as E
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service import (host_budget, numa_place, prompt_slab, protocol, shm_ring,
+                                                           supervisor, tokenize_memo)
+    from merlin.serving.qwen3_8_flash_next.service.profiles import RANK_ENV, profile_env
+
+    for k in (pd_arena.ARENA_ENV, "FLASHNEXT_HOST_RESERVE_GB", numa_place.DECODE_CPU_FRAC_ENV,
+              numa_place.SPLIT_ROLES_ENV, supervisor.SUPERVISOR_GC_ENV, *(v for _, v in RANK_ENV),
+              C.PLE_TP_SHARD_ENV, C.PREFILL_PLE_TP_SHARD_ENV, E.PREFILL_DEFER_PLE_ENV,
+              prompt_slab.SLAB_ENV, tokenize_memo.MEMO_ENV):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    assert p.rank_env() == J754_RANK_ENV
+    assert pd_arena.arena_bytes(p) == pd_arena.arena_bytes(p, env={pd_arena.ARENA_ENV: "20"}) == p.arena_bytes
+    assert p.config_json()["arena_bytes"] == 20 * 10**9 // pd_arena.UNIT * pd_arena.UNIT
+    assert host_budget.guard_params(p)["reserve"] == 95 * host_budget.GB
+    assert numa_place.split_roles_enabled(p) and numa_place.decode_cpu_frac(p) == 0.4
+    assert supervisor.supervisor_gc(default=p.supervisor_gc) == supervisor.supervisor_gc(
+        {supervisor.SUPERVISOR_GC_ENV: "freeze:30"}) == 30
+    assert protocol.announce_mode(default=p.announce) == "soft"
+    roles = []
+    for ps, pp in p.pool_profiles():
+        e = EngineConfig(**pp.engine_kwargs())
+        assert e.ple_tp_shard and e.prefill_defer_ple == (ps.role == "prefill"), ps.name
+        assert e.direct_aot and pp.record_msgspec, ps.name
+        chain = ("block12_fast0", True) if ps.role == "decode" else (None, False)
+        assert (e.decode_chain, e.mtp_p1_compact) == chain, ps.name
+        roles.append(ps.role)
+    assert roles == ["prefill", "prefill", "decode"]
+    # the supervisor's own host paths: the slab and the rings it creates, the frontend's memo
+    assert prompt_slab.slab_of(default=p.prompt_slab) is True
+    assert shm_ring.ring_parts(default=p.shm_ring) == {"exchange", "agree"}
+    assert tokenize_memo.memo_config_of(default=p.tokenize_memo) == tokenize_memo.memo_config_of(
+        {tokenize_memo.MEMO_ENV: "1"})
+    for name in ("AGENTX_PD16", "AGENTX_PD16_B16", "AGENTX_PD16_200M_B24_K3_V2"):
+        q = PROFILES[name]
+        assert q.rank_env() == {} and q.supervisor_gc is None and q.numa_decode_cpu_frac is None, name
+        assert all(getattr(q, f) is None for f in HOST_PATH_FIELDS), name
+        assert protocol.announce_mode(default=q.announce) == "arrival"
+        assert numa_place.decode_cpu_frac(q) == numa_place.DEFAULT_DECODE_CPU_FRAC
+        assert not any(EngineConfig(**pp.engine_kwargs()).prefill_defer_ple for _, pp in q.pool_profiles()), name
+    for name in ("AGENTX_PD16", "AGENTX_PD16_B16"):  # main's pools: no chain, compiled regions, the json parse
+        for _, pp in PROFILES[name].pool_profiles():
+            e = EngineConfig(**pp.engine_kwargs())
+            assert e.decode_chain is None and not (e.mtp_p1_compact or e.direct_aot or pp.record_msgspec), pp.name
+    assert not hasattr(PROFILES["AGENTX_2CHIP"], "rank_env")
+    e = EngineConfig(**PROFILES["AGENTX_2CHIP"].engine_kwargs())
+    assert not e.prefill_defer_ple and e.decode_chain is None and not (e.mtp_p1_compact or e.direct_aot)
+    # the view pd16_job takes of the ranks' environment: the service's own variables win over the profile's
+    env = profile_env(p, {"FLASHNEXT_PD_GC_SYNC": "4,5", "OTHER": "x"})
+    assert env == dict(J754_RANK_ENV, FLASHNEXT_PD_GC_SYNC="4,5", OTHER="x")
+    assert profile_env(PROFILES["AGENTX_2CHIP"], {"OTHER": "x"}) == {"OTHER": "x"}
+
+
+def test_only_the_served_decode_pool_places_its_experts_by_plan_158s_table():
+    """Plan 158 (until this fold E2E12's FLASHNEXT_MOE_PLACEMENT_DECODE): the served deployment's decode pool loads its
+    routed experts by engine/moe_placement_decode_repo64.json (PD_200M_DECODE_PLACEMENT; the table's own pins are
+    test_moe_placement_fit's). Its prefill pools, every pool of the other deployments (main's included) and every
+    engine profile keep moe_placement.json."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import weights as W
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+
+    tables = {}
+    for name, prof in PROFILES.items():
+        for ps, pp in prof.pool_profiles() if hasattr(prof, "pool_profiles") else [(None, prof)]:
+            if hasattr(pp, "engine_kwargs"):
+                tables[name, ps and ps.name] = W.placement_for(EngineConfig(**pp.engine_kwargs()))
+    repo64 = W.PLACEMENT_FILE.with_name("moe_placement_decode_repo64.json")
+    assert {k: v for k, v in tables.items() if v != W.PLACEMENT_FILE} == {
+        ("AGENTX_PD16_200M_B24_K3_T4096", "decode"): repo64}
+    for k in (("AGENTX_PD16", "decode"), ("AGENTX_PD16_200M_B24_K3_V2", "decode"), ("AGENTX_2CHIP", None),
+              ("PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", None)):
+        assert tables[k] == W.PLACEMENT_FILE, k
+
+
+def test_the_supervisor_creates_the_rings_the_ranks_attach(monkeypatch):
+    """The supervisor creates the pools' shared-memory rings (make_arenas: ring_parts with the profile's shm_ring as
+    the default) exactly when the ranks attach them (pd_rank: ring_parts() in the environment rank_env gives them): a
+    set FLASHNEXT_SHM_RING wins on both sides even when empty; unset, both take the profile's (none on main's)."""
+    from merlin.serving.qwen3_8_flash_next.service import shm_ring, supervisor
+    from merlin.serving.qwen3_8_flash_next.service.profiles import RANK_ENV, profile_env
+
+    for _, k in RANK_ENV:
+        monkeypatch.delenv(k, raising=False)
+    served, main = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"], PROFILES["AGENTX_PD16"]
+    on, off = frozenset({"exchange", "agree"}), frozenset()
+    for p, value, want in ((served, None, on), (served, "", off), (served, "0", off), (served, "agree", {"agree"}),
+                           (main, None, off), (main, "", off), (main, "exchange,agree,cdll", on)):
+        if value is None:
+            monkeypatch.delenv(shm_ring.RING_ENV, raising=False)
+        else:
+            monkeypatch.setenv(shm_ring.RING_ENV, value)
+        with supervisor.rank_env(p):
+            ranks = shm_ring.ring_parts()  # pd_rank's read, in the ranks' environment
+        sup = shm_ring.ring_parts(default=getattr(p, "shm_ring", None))  # make_arenas's read
+        assert sup == ranks == shm_ring.ring_parts(profile_env(p)) == want, (p.name, value, sup, ranks)
+
+
+def test_the_2chip_service_takes_todays_host_paths(monkeypatch, tmp_path):
+    """The native host paths are P/D defaults (AgentXPD16Profile fields); AGENTX_2CHIP has none of them, so with the
+    served P/D deployment's in place the 2-chip service takes today's paths: its frontend builds no tokenize memo, its
+    scheduler (AgentXScheduler) keeps the Python prefix caches and host tiers, its record exchange the header without
+    the numpy view, and its ranks get none of the switches."""
+    from merlin.serving.qwen3_8_flash_next.service import native_trie, prompt_slab, replica, shm_ring, tokenize_memo
+    from merlin.serving.qwen3_8_flash_next.service.frontend import Frontend
+    from merlin.serving.qwen3_8_flash_next.service.prefix_cache import HostTier, PrefixCache
+    from merlin.serving.qwen3_8_flash_next.service.profiles import profile_env
+    from merlin.serving.qwen3_8_flash_next.service.tests.test_agentx_determinism import flag_replica
+
+    for k in (native_trie.NATIVE_ENV, shm_ring.RING_ENV, replica.EXCH_HDR_NP_ENV, prompt_slab.SLAB_ENV,
+              tokenize_memo.MEMO_ENV):
+        monkeypatch.delenv(k, raising=False)
+    served, two = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"], PROFILES["AGENTX_2CHIP"]
+    assert all(getattr(served, f) for f in HOST_PATH_FIELDS)  # the P/D defaults are in place
+    assert not any(getattr(two, f, None) for f in HOST_PATH_FIELDS) and profile_env(two, {}) == {}
+
+    class Inbox(list):
+        put = list.append
+
+    fe = Frontend(two, [Inbox()], tmp_path, log=lambda *a: None)
+    assert fe.memo_config is None and fe.memo is None and fe.slab is None
+    sched, _, _ = flag_replica(num_blocks=97, host_units=1500)
+    assert sched.host_layout is not None and all(type(t) is PrefixCache and type(t.host) is HostTier
+                                                 for t in sched.tries)
+    assert replica.RecordExchange(True, None).hdr is None
+
+
+def test_profile_values_become_environment_strings():
+    from merlin.serving.qwen3_8_flash_next.service.profiles import env_value
+
+    assert [env_value(v) for v in (True, False, 1, 0.4, 2.0, "soft", (1024, 1024), (0.5, 2.0), [2, 3])] == [
+        "1", "0", "1", "0.4", "2", "soft", "1024,1024", "0.5,2", "2,3"]
+
+
+def test_only_the_served_prefill_pools_export_per_group_and_from_the_host_tier():
+    """PR 12's prefill export fields (until this fold the served launch's FLASHNEXT_PD_EXPORT_PER_GROUP and
+    FLASHNEXT_PD_HOST_EXPORT): the served deployment's prefill pools budget the async export per DP group and source
+    exports from the host tier (plan 96). Main's deployments, the other 200M deployments and the 2-chip replica keep
+    main's (one budget for the pool's DP groups, every export from the device)."""
+    from merlin.serving.qwen3_8_flash_next.service.profiles import AgentXPD16Profile
+
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    pre = [pp for ps, pp in p.pool_profiles() if ps.role == "prefill"]
+    assert len(pre) == 2 and all((pp.export_per_group, pp.host_export) == (True, True) for pp in pre)
+    for name, q in PROFILES.items():
+        if isinstance(q, AgentXPD16Profile) and name != "AGENTX_PD16_200M_B24_K3_T4096":
+            assert not any(getattr(pp, "export_per_group", False) or getattr(pp, "host_export", False)
+                           for _, pp in q.pool_profiles()), name
+    for name in ("AGENTX_2CHIP", "PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
+        assert not (getattr(PROFILES[name], "export_per_group", False) or getattr(PROFILES[name], "host_export", False))
+
+
+def test_only_the_served_prefill_pools_code_their_host_tier():
+    """Plan 71's lossless coded host tier (EngineConfig.host_codec; until this fold pd16_job's SERVED_ENV set
+    FLASHNEXT_HOST_CODEC=1 for every deployment it launched): the served deployment's prefill pools code their tier;
+    its decode pool, main's deployments and the 2-chip replica keep main's raw tier."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    assert [(ps.role, EngineConfig(**pp.engine_kwargs()).host_codec) for ps, pp in p.pool_profiles()] == [
+        ("prefill", True), ("prefill", True), ("decode", False)]
+    for name in ("AGENTX_PD16", "AGENTX_PD16_B16", "AGENTX_PD16_200M_B24_K3_V2"):
+        assert not any(EngineConfig(**pp.engine_kwargs()).host_codec for _, pp in PROFILES[name].pool_profiles()), name
+    for name in ("AGENTX_2CHIP", "PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
+        assert not EngineConfig(**PROFILES[name].engine_kwargs()).host_codec, name
+
+
+def test_only_the_served_deployment_reads_its_inbox_with_threads_and_hashes_its_records():
+    """Plans 97 and 105 (until this fold the served launch's FLASHNEXT_INBOX_READER, FLASHNEXT_SCHED_REMATCH,
+    FLASHNEXT_SCHED_KEYS and FLASHNEXT_RECORD_HASHES): the served deployment's pool leaders read their inboxes with
+    a thread (RANK_ENV), its frontend appends the records' block hashes and its prefill pools run plan 105's scheduler
+    walks. Main's deployments, the other 200M deployments and the 2-chip replica keep main's (all decision-equal)."""
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    assert p.rank_env()["FLASHNEXT_INBOX_READER"] == "1" and p.record_hashes
+    assert [(ps.role, pp.sched_rematch, pp.sched_keys) for ps, pp in p.pool_profiles()] == [
+        ("prefill", True, True), ("prefill", True, True), ("decode", False, False)]
+    for name in ("AGENTX_PD16", "AGENTX_PD16_B16", "AGENTX_PD16_200M_B24_K3_V2"):
+        q = PROFILES[name]
+        assert "FLASHNEXT_INBOX_READER" not in q.rank_env() and not q.record_hashes, name
+        assert not any(pp.sched_rematch or pp.sched_keys for _, pp in q.pool_profiles()), name
+    for name in ("AGENTX_2CHIP", "PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
+        assert not (PROFILES[name].sched_rematch or PROFILES[name].sched_keys), name
+
+
+def test_only_the_served_pools_bulk_pack_their_hand_off():
+    """The P/D hand-off's bulk-packed sync copies (EngineConfig.pd_bulk_io; until this fold pd_export's
+    FLASHNEXT_PD_BULK_IO, on by default for every profile): every pool of the served deployment packs them; main's
+    deployments, the other 200M deployments and the 2-chip replica keep main's per-tensor regions."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    assert [(ps.role, EngineConfig(**pp.engine_kwargs()).pd_bulk_io) for ps, pp in p.pool_profiles()] == [
+        ("prefill", True), ("prefill", True), ("decode", True)]
+    for name in ("AGENTX_PD16", "AGENTX_PD16_B16", "AGENTX_PD16_200M_B24_K3_V2"):
+        assert not any(EngineConfig(**pp.engine_kwargs()).pd_bulk_io for _, pp in PROFILES[name].pool_profiles()), name
+    for name in ("AGENTX_2CHIP", "PD_PREFILL_4C", "PD_PREFILL_4C_MTP", "PD_DECODE_8C"):
+        assert not EngineConfig(**PROFILES[name].engine_kwargs()).pd_bulk_io, name
+
+
+
+def test_the_200m_deployments_route_by_cost_and_mains_by_hint():
+    """PR 10's router fields (until this fold a252f6bc's cost placement and its FLASHNEXT_PD_IDLE_POOL_S watchdog, 60 s
+    unset, on every deployment): every 200M deployment keeps them (PD_200M_ROUTER); main's AGENTX_PD16 and every
+    deployment derived from it outside the 200M line route as main does (hint placement, no watchdog)."""
+    from merlin.serving.qwen3_8_flash_next.service.profiles import AgentXPD16Profile
+
+    deps = {n: q for n, q in PROFILES.items() if isinstance(q, AgentXPD16Profile)}
+    assert "AGENTX_PD16" in deps and "AGENTX_PD16_200M_B24_K3_T4096" in deps
+    for n, q in deps.items():
+        want = ("cost", 60.0) if n.startswith("AGENTX_PD16_200M_") else ("hint", 0.0)
+        assert (q.router_placement, q.idle_pool_s) == want, n
+
+
+def test_only_the_served_deployment_tunes_its_prefill_cache():
+    """PR 10's prefill cache fields (until this fold the served launch's FLASHNEXT_NEAR_END, _NEAR_END_MIN_GAIN,
+    _SNAPSHOT_MIN_GAIN, _SNAPSHOT_ALIGN, _INFLIGHT_SHARE and _PROACTIVE_SPILL_FREE_BLOCKS / _BUDGET_BLOCKS): the served
+    deployment's prefill pools take E2E11b j754's snapshots, in-flight sharing and proactive pre-spill. Main's
+    deployments, the other 200M deployments and the 2-chip replica keep main's."""
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    pre = [pp for ps, pp in p.pool_profiles() if ps.role == "prefill"]
+    assert len(pre) == 2 and all(
+        (pp.near_end, pp.near_end_min_gain, pp.snapshot_min_gain, pp.snapshot_align, pp.branch_snapshot,
+         pp.branch_min_gain, pp.host_prune, pp.host_prune_keep_root, pp.inflight_share, pp.proactive_spill_free_blocks,
+         pp.proactive_spill_budget_blocks) == ((3072,), 16384, 512, "window", True, 512, True, True, True, 4096, 3584)
+        for pp in pre)
+    for name in ("AGENTX_PD16", "AGENTX_PD16_B16", "AGENTX_PD16_200M_B24_K3_V2"):
+        assert all((pp.snapshot_align, pp.inflight_share, pp.proactive_spill_free_blocks) == ("off", False, 0)
+                   for ps, pp in PROFILES[name].pool_profiles() if ps.role == "prefill"), name
+    for name in ("AGENTX_2CHIP", "PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
+        assert (PROFILES[name].snapshot_align, PROFILES[name].inflight_share) == ("off", False), name

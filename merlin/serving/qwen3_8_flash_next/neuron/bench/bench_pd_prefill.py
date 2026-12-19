@@ -44,6 +44,13 @@ granularity (the same stage list: the served program's step) profiled the same w
 table (median / min / max over ranks of each rank's sum over a term's regions), the terms grouped as plan 42's
 per-part prices with the gap, the block step, and B - A per term.
 
+Placement arms (plan 69): --runs of arms P0 / P1 (the served impls), --placement "P0=moe_placement.json,P1=TABLE"
+(each arm's routed-expert table: an engine/ file name or a path) and --routes-dump (every session step's K1 route
+records held at "op" granularity, read back and counted per layer and physical id on each rank; the parent sums the
+ranks into routes_{tag}.json under the run's table: bench/moe_placement_fit.py's input). The sessions are the
+repository's sources: no evaluation-corpus text enters a fitted table. Per run the summary keeps S (sum over layers
+of the max - mean over ranks of the L*.moe.experts op region).
+
 Plan 72 (FP8 dispatch + K2 v2, job 1): --runs E / F at one context (F: moe_routed fp8_esplit_pd8), --routes-dump-arms
 E (the dump on E only). Each esplit arm also times K2 and K2 v2 alone after its startup self-tests (k2_timing, system
 profile), keeps each region's collective offsets from the same system profile as its timing (cc_offsets: the ntrace's
@@ -96,6 +103,8 @@ def _corpus(tok, need: int) -> list[int]:
 
 
 def prepare(a, out: Path) -> dict:
+    """pack.json: the sessions (one per chip, --ctx tokens of the repository's sources), S3 / S5 prompts, the oracle
+    sequences and the passkey."""
     from merlin.serving.qwen3_8_flash_next.reference.generate import load_tokenizer
 
     tok = load_tokenizer(a.model_dir)
@@ -122,7 +131,7 @@ def prepare(a, out: Path) -> dict:
     fill = tok.encode(FILLER).ids
     key = tok.encode(f" The pass key is {PASSKEY}. Remember it. {PASSKEY} is the pass key.").ids
     q = tok.encode(" What is the pass key? The pass key is").ids
-    n_fill = ctx - 1024 - len(key) - len(q)
+    n_fill = (getattr(a, "passkey_ctx", None) or ctx) - 1024 - len(key) - len(q)
     body = (fill * (n_fill // len(fill) + 1))[:n_fill]
     passkey = body[:n_fill // 2] + key + body[n_fill // 2:] + q
     pack = dict(ctx=ctx, sessions=sessions, s3=s3, s5=s5, oracle=oracle, passkey=passkey)
@@ -968,8 +977,77 @@ ARMS["W"] = {"moe_routed": "fp8_ws_dq"}
 # v2 timed alone (k2_timing)
 ARMS["F"] = {"moe_routed": "fp8_esplit_pd8"}
 PLAN72 = dict(ctx=131072, go_region_ms=2.75, kill_region_ms=2.95, go_step_delta_ms=-18.0)
+# P0 / P1: plan 69's placement A/B, both the served impls; each arm's routed-expert table from --placement (P0 the
+# table Job D serves, moe_placement.json; P1 another table, e.g. one moe_placement_fit.py fitted on P0's route dump)
+ARMS["P0"] = {}
+ARMS["P1"] = {}
 ARM_PROFILE = {"M": "PD_PREFILL_4C_MTP"}  # every other arm: PD_PREFILL_4C
 GRAN_REPS = {"op": "attrib_reps"}  # profiled steps per mode: op a.attrib_reps, every other granularity a.homog_reps
+
+
+# ------------------------------------------------------------------------------------------- placement (plan 69)
+def parse_placement(spec: str) -> dict:
+    """--placement "ARM=TABLE,...": per arm a routed-expert table file (an engine/ file name or a path) ->
+    {arm: {"table": name}}."""
+    out = {}
+    for item in [x for x in spec.split(",") if x]:
+        arm, _, v = item.partition("=")
+        assert arm in ARMS and v and arm not in out, item
+        out[arm] = {"table": v}
+    return out
+
+
+def route_names(eng, key) -> list:
+    """The prefill forward's route-record outputs (moe_routed fp8_esplit_pd: K1's [own rows, 20] fp32 records of
+    the rank's own rows, physical ids as floats in [:, :10]; moe_prep.pack_records), per layer in order."""
+    names = [w for st in eng.stage_list(key) for w in st.writes if w.endswith(".moe.rec_own")]
+    if not names:
+        raise ValueError("--routes-dump needs moe_routed fp8_esplit_pd (K1's route records)")
+    return names
+
+
+def add_route_counts(acc: dict, env, names, experts: int = 512) -> int:
+    """acc[layer] += the bincount of the layer's physical ids over this rank's own rows (read back now; the session
+    prefill is not timed). Returns the rows counted."""
+    import torch
+
+    n = 0
+    for nm in names:
+        rec = env[nm].cpu()
+        ids = rec[:, :10].long().reshape(-1)
+        assert int(ids.min()) >= 0 and int(ids.max()) < experts, (nm, int(ids.min()), int(ids.max()))
+        L = int(nm.split(".")[0][1:])
+        c = torch.bincount(ids, minlength=experts)
+        acc[L] = c if L not in acc else acc[L] + c
+        n = rec.shape[0]
+    return n
+
+
+def merge_routes(rank_rows: list, table: str) -> dict:
+    """The ranks' row["routes"] ({set: {"rows", "steps", "phys": {layer: [E]}}}) summed -> the dump
+    (moe_placement_fit.COUNTS_FORMAT) under `table`."""
+    from .moe_placement_fit import COUNTS_FORMAT
+
+    sets = {}
+    for d in rank_rows:
+        for s, v in (d.get("routes") or {}).items():
+            t = sets.setdefault(s, dict(rows=0, steps=v["steps"], ranks=0, phys={}))
+            t["rows"] += v["rows"]
+            t["ranks"] += 1
+            for L, c in v["phys"].items():
+                t["phys"][str(L)] = [x + y for x, y in zip(t["phys"][str(L)], c)] if str(L) in t["phys"] else list(c)
+    return dict(format=COUNTS_FORMAT, table=table, sets=sets)
+
+
+def expert_skew(names: list, per_rank: dict) -> dict:
+    """S: per layer the expert-stage op region (L*.moe.experts) max - mean over ranks, summed (ms per step)."""
+    rows = []
+    for k, nm in enumerate(names):
+        if nm.endswith(".moe.experts"):
+            v = [x[k] for x in per_rank.values()]
+            rows.append(dict(layer=nm.split(".")[0], max=max(v), mean=sum(v) / len(v), skew=max(v) - sum(v) / len(v)))
+    return dict(total_ms=sum(r["skew"] for r in rows), mean_ms=sum(r["mean"] for r in rows),
+                max_ms=sum(r["max"] for r in rows), layers=len(rows), per_layer=rows)
 
 
 def parse_runs(spec: str) -> list[dict]:
@@ -1204,6 +1282,10 @@ def attrib_rank(rank: int, world: int, a) -> None:
     kw = dict(PROFILES[ARM_PROFILE.get(arm, "PD_PREFILL_4C")].engine_kwargs(), model_dir=a.model_dir,
               context_buckets=(bucket,), granularity=grans[0])
     kw["impls"] = dict(kw["impls"], **ARMS[arm])
+    pl_file = (getattr(a, "placement_files", None) or {}).get(arm)
+    if pl_file:  # --placement (plan 69): the arm's routed-expert table
+        kw["moe_placement"] = pl_file
+    row["moe_placement"] = kw.get("moe_placement")
     prog_(f"pd {arm}: construct + S1 self-tests")
     t0 = time.time()
     try:
@@ -1379,18 +1461,20 @@ def _attrib_steps(eng, pack, a, rank, row, fails, prog_, tag, grans, hbm, core, 
     from merlin.serving.qwen3_8_flash_next.neuron.engine.profile import export_executions
 
     # ---- sessions (one per chip, real text to --ctx) with a state snapshot at the last step boundary <= the
-    # fork's depth (one state slot: PD_PREFILL_4C has 16 per group, so one every 8192 tokens ran out past ~114k)
+    # fork's depth (one state slot: PD_PREFILL_4C has 16 per group, so one every 8192 tokens ran out past ~114k).
+    # --routes-dump (plan 69): every session step's route records counted per layer (set "B": these sessions)
     prog_(f"pd {arm}: sessions")
-    sess = {g: eng.new_request(group=g) for g in range(G)}
-    snaps = {g: {} for g in range(G)}
+    key = eng.prefill_key(bucket)
+    names = route_names(eng, key) if getattr(a, "routes_dump_run", getattr(a, "routes_dump", False)) else []
+    if names:  # held route records are region outputs at "op" (a variant region list at coarser granularities)
+        row["routes_hold_internal"] = len(eng._held_internal(key, eng.granularity_of(key, T), names))
+        row["routes"] = {}
     d = (C - T) // 32 * 32
-    for s in range(0, C, T):
-        wins = [[(sess[g], pack["sessions"][g][s + w * eng.window:s + (w + 1) * eng.window]) for w in range(W)]
-                for g in range(G)]
-        eng.prefill_windows(wins)
-        if s + T == d // T * T:
-            for g in range(G):
-                snaps[g][s + T] = eng.snapshot(sess[g])
+    sess, snaps, rb = _prefill_sessions(eng, [pack["sessions"][g][:C] for g in range(G)], G, W, T, names, d)
+    if names:
+        row["routes"]["B"] = rb
+        row["phase"] = "sessions"
+        fname.write_text(json.dumps(row, default=str))
     _barrier()
 
     rs, wins = [], []
@@ -1472,6 +1556,31 @@ def _sha(t) -> str:
 
     t = t.detach().cpu().contiguous()
     return hashlib.sha256(t.view(-1).view(__import__("torch").uint8).numpy().tobytes()).hexdigest()[:32]
+
+
+def _prefill_sessions(eng, seqs, G, W, T, names=(), snap_depth=None):
+    """One session per group, seqs[g] prefilled in T-token steps of W windows; names: route records counted on
+    every step whose windows are all full (add_route_counts). snap_depth: a state snapshot at the last step boundary
+    <= it -> (requests {g: req}, snapshots {g: {depth: slot}}, route counts or None)."""
+    sess = {g: eng.new_request(group=g) for g in range(G)}
+    snaps = {g: {} for g in range(G)}
+    acc, rows, steps, skipped = {}, 0, 0, 0
+    C = len(seqs[0])
+    for s in range(0, C, T):
+        wins = [[(sess[g], seqs[g][s + w * eng.window:s + (w + 1) * eng.window]) for w in range(W)] for g in range(G)]
+        _, env = eng.prefill_windows(wins, hold=tuple(names))
+        if names and all(len(c) == eng.window for gw in wins for _, c in gw):
+            rows += add_route_counts(acc, env, names)
+            steps += 1
+        elif names:
+            skipped += 1
+        del env
+        if snap_depth is not None and s + T == snap_depth // T * T:
+            for g in range(G):
+                snaps[g][s + T] = eng.snapshot(sess[g])
+    routes = dict(rows=rows, steps=steps, skipped_steps=skipped, tokens=C,
+                  phys={L: c.tolist() for L, c in sorted(acc.items())}) if names else None
+    return sess, snaps, routes
 
 
 # ------------------------------------------------------------------------------------------- analysis (parent)
@@ -1722,7 +1831,8 @@ def summarize_attrib(out: Path, world: int, a, rcs: dict) -> dict:
                            for g in ("op", "mixer", "layer", "block") if any(f"warmup_{g}_s" in d for d in have)},
                  hbm_peak_gb=max([round(d.get("hbm_peak_bytes", 0) / 1e9, 3) for d in have], default=None),
                  impls=have[0].get("impls") if have else None, s4=next((d["s4"] for d in have if "s4" in d), None),
-                 plan42_ms=h42["ms"] if h42 else None)
+                 plan42_ms=h42["ms"] if h42 else None, moe_placement=have[0].get("moe_placement") if have else None,
+                 routes_hold_internal=max([d.get("routes_hold_internal", 0) for d in have], default=None))
         st = [d["esplit_pd_self_test"] for d in have if d.get("esplit_pd_self_test")]
         if st:  # the arm's startup self-test (every rank passed it, or construction raised)
             try:
@@ -1782,6 +1892,7 @@ def summarize_attrib(out: Path, world: int, a, rcs: dict) -> dict:
                                               plan42=br.get("host", 0) + br.get("entry", 0))
                     e["vs_plan42"] = gaps
                     e["moe_imbalance"] = moe_imbalance(names, rms)
+                    e["expert_skew"] = expert_skew(names, rms)
                 else:
                     e["regions"] = [dict(name=names[k], device_ms_med=_med([v["sync"]["region_ms"][k]
                                                                              for v in ok.values()]))
@@ -1947,14 +2058,25 @@ def main_attrib(a, out: Path) -> int:
     t0 = time.time()
     runs = a.runs or [dict(arm=x, ctx=a.ctx, grans=["op", "block"], s4="g0", tag=x) for x in a.arms]
     a.ctx = max(r["ctx"] for r in runs)  # prepare: sessions and the passkey for the longest context
+    for r in runs:
+        r.setdefault("bucket", r["ctx"])
+    a.placement_files = {arm: v["table"] for arm, v in parse_placement(getattr(a, "placement", "") or "").items()}
+    # the passkey fits the shortest S4 run (its bucket holds the run's context)
+    a.passkey_ctx = min([r["ctx"] for r in runs if r["s4"] != "none"], default=a.ctx)
     prepare(a, out)
     rcs = {}
     for run in runs:
         a.arm, a.tag, a.run_ctx, a.grans, a.s4 = run["arm"], run["tag"], run["ctx"], run["grans"], run["s4"]
         a.run_bucket = run.get("bucket")
+        dump_arms = getattr(a, "routes_dump_arms", None)
+        a.routes_dump_run = a.routes_dump and (not dump_arms or run["arm"] in dump_arms)
         tag = run["tag"]
         rcs[tag] = spawn_watched(attrib_rank, a.cores, a, Path(a.hb_dir) / f"pd_{tag}", a.stall_s, f"pd_{tag}")
         print(f"ARM {tag} rc={rcs[tag]} after {time.time() - t0:.0f} s", flush=True)
+        if a.routes_dump_run:  # the ranks' route counts summed: the dump under the run's table
+            rows_ = [json.loads(f.read_text()) for r in range(16) if (f := out / f"pd_{tag}_rank{r}.json").is_file()]
+            if any(d.get("routes") for d in rows_):
+                (out / f"routes_{tag}.json").write_text(json.dumps(merge_routes(rows_, rows_[0]["moe_placement"])))
         s1 = [r for r in range(16) if (f := out / f"pd_{tag}_rank{r}.json").is_file()
               and "s1_error" in json.loads(f.read_text())]
         if rcs[tag] and (s1 or not any((out / f"pd_{tag}_rank{r}.json").is_file() for r in range(16))):
@@ -1975,6 +2097,8 @@ def main_attrib(a, out: Path) -> int:
     for tag, v in S["arms"].items():
         if v.get("esplit_self_test"):
             brief[tag]["esplit_self_test"] = v["esplit_self_test"]
+        if "expert_skew" in v.get("op", {}):
+            brief[tag]["S_ms"] = round(v["op"]["expert_skew"]["total_ms"], 2)
     print("SUMMARY " + json.dumps(dict(fails=S["fails"], arms=brief, b_minus_a=S.get("b_minus_a_ms"),
                                        block_b_minus_a=S.get("block_b_minus_a_ms"),
                                        esplit_vs_served=S.get("esplit_vs_served")), default=str), flush=True)
@@ -2000,9 +2124,13 @@ def main() -> int:
     ap.add_argument("--arms", default="", help="job 2: attribution arms (e.g. A,B; see ARMS) in place of job 1's run")
     ap.add_argument("--attrib-reps", type=int, default=4, help="--arms: profiled steps per mode at op granularity")
     ap.add_argument("--runs", default="", help='job 3: "ARM:CTX:GRAN+GRAN:S4,..." (parse_runs) in place of --arms')
+    ap.add_argument("--routes-dump", action="store_true",
+                    help="--runs: count each session step's routed expert ids per layer (routes_{tag}.json)")
     ap.add_argument("--routes-dump-arms", default="",
                     help="--routes-dump: only these arms' runs (comma list; default every run)")
     ap.add_argument("--no-k2-timing", action="store_true", help="esplit arms: skip K2 / K2 v2 timed alone (plan 72)")
+    ap.add_argument("--placement", default="",
+                    help='--runs: "ARM=TABLE,..." per arm (parse_placement; plan 69)')
     a = ap.parse_args()
     a.s5_lens = [int(x) for x in a.s5_lens.split(",") if x]
     a.arms = [x for x in a.arms.split(",") if x]

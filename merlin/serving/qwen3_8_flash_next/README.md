@@ -4,6 +4,21 @@ Self-contained 16-chip AWS Trainium2 (`trn2.48xlarge`, 16 chips / 64 LNC=2 Neuro
 
 Source blog post & campaign archive: [VibeSys on Trainium: Agents Build and Tune Qwen3.8 Serving Engines on AWS Trainium2](https://syfi.cs.washington.edu/blog/2026-11-04-vibesys-trainium/) (`vibesys-playground/qwen3.8-trainium2-vibesys`, Round 12 final engine `claude-final`).
 
+## 16-chip AgentX (8P:8D)
+
+**24,214.6 tok/s/chip at 27.2 tok/s/user** (median interactivity; p50 ITL 36.76 ms), vibesys job j766 (E2E12,
+2026-12-18), measured on the campaign commit whose served configuration this code carries: profile
+`AGENTX_PD16_200M_B24_K3_T4096`, prefill and decode disaggregated on one `trn2.48xlarge` (two 4-chip prefill pools,
+one 8-chip decode pool).
+
+- Contract: the official FP8 checkpoint (`Qwen/Qwen3.8-Flash-Next-FP8`); FP8 KV cache and FP8 QSA indexer keys;
+  BF16 GatedDeltaNet state; MTP with K=3 draft tokens at acceptance length 2.32 (synthetic acceptance: each verify
+  commits tokens at that frozen length); 16 chips; concurrency 256; AgentX 256k traces
+  (`semianalysis_cc_traces_weka_062126_256k`); a 900 s measurement window. tok/s/chip counts input and output tokens
+  over the 16 chips. The run was valid, with no request errors or context overflows.
+- The follow-up PRs raise it to 25,929.07 tok/s/chip at 29.22 tok/s/user (j785, E2E14). Best to date: 25,933.08
+  tok/s/chip at 29.42 tok/s/user (j796, E2E15), whose code comes later.
+
 ## Highlights
 
 - **Profile A (headline, DP8/TP4, MTP-1, C=64, 8k/1k):** **403.7 → 1,245.1 tok/s** (3.1×; Round 11 peaked at 1,263.2 tok/s; two post-Round-12 re-measurements gave `1,245.1` and `1,246.6 tok/s`, or **`77.8 tok/s/chip`** across 16 chips).
