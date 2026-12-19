@@ -15,6 +15,8 @@ import gc
 import json
 import os
 import random
+import struct
+from array import array
 from types import SimpleNamespace
 
 import pytest
@@ -22,14 +24,16 @@ import torch
 
 from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
 from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
-from merlin.serving.qwen3_8_flash_next.service import pd_arena
-from merlin.serving.qwen3_8_flash_next.service.pd_decode_sched import PDDecodeScheduler, RetentionTrie, SynAccept
+from merlin.serving.qwen3_8_flash_next.service import pd_arena, prompt_slab
+from merlin.serving.qwen3_8_flash_next.service.pd_decode_sched import (DSeq, PDDecodeScheduler, RetentionTrie,
+                                                                         SynAccept)
 from merlin.serving.qwen3_8_flash_next.service.pd_prefill_sched import TRACE_FIELDS, TRACE_STATS, PDPrefillScheduler
 from merlin.serving.qwen3_8_flash_next.service.pd_rank import (ArenaIO, AsyncExport, AsyncImport, parse_pd_records,
-                                                                selftest_export, selftest_import)
+                                                                pd_record_parser, selftest_export, selftest_import)
 from merlin.serving.qwen3_8_flash_next.service.pd_runtime import PDRouter, early_finish_enabled
 from merlin.serving.qwen3_8_flash_next.service.profiles import CORES_PER_CHIP, PROFILES, AgentXPD16Profile, PoolSpec
-from merlin.serving.qwen3_8_flash_next.service.protocol import join_records
+from merlin.serving.qwen3_8_flash_next.service.frontend import block_hashes
+from merlin.serving.qwen3_8_flash_next.service.protocol import append_ph, join_records, strip_ph
 
 from .fake_engine import fake_alloc
 from .pd_fake_engine import build_record, fake_geometry, fake_pool_profiles, make_engine, pd_expected
@@ -347,12 +351,20 @@ class Frontend:
                 self.places[rid] = place
         elif kind == "cancelled":
             self.cancelled.extend(items)
+        elif kind == "place":  # FLASHNEXT_PD_KV_DIAG: an import's record
+            for rid, extra in items:
+                self.places[rid] = dict(self.places.get(rid) or {}, **extra)
 
 
 class Pool:
-    def __init__(self, k, name, role, profile, nranks, handles, emit_cb, async_handoff=False, **sched_kw):
+    def __init__(self, k, name, role, profile, nranks, handles, emit_cb, async_handoff=False, slab=None, **sched_kw):
         self.k, self.name, self.role, self.profile = k, name, role, profile
         self.queue, self.ranks = [], []
+        # as serve_pd: msgspec where the pool's profile sets record_msgspec (plans 105 / 118: the 200M pools)
+        self.parse = pd_record_parser(role, bool(getattr(profile, "record_msgspec", False)))
+        # plan 121 (FLASHNEXT_PROMPT_SLAB=1): as serve_pd, the pool resolves the records' prompt references (one
+        # SlabReader per pool here: the pool's ranks share its parsed records)
+        self.parse = prompt_slab.slab_parser(self.parse, slab, as_list=role == "prefill")
         for r in range(nranks):
             eng, ecfg = make_engine(profile, role, r, nranks)
             io = ArenaIO(eng, SimpleNamespace(arenas=handles))
@@ -374,7 +386,7 @@ class Pool:
 
     def step(self) -> bool:
         raws, self.queue = self.queue, []
-        recs = parse_pd_records(join_records(raws)) if raws else []
+        recs = self.parse(join_records(raws)) if raws else []
         busy = bool(recs)
         for sched, _, _ in self.ranks:
             info = sched.step(recs)
@@ -387,10 +399,13 @@ class Pool:
 
 
 class Harness:
+    PREFILL_FIELDS = None  # PDPrefillProfile fields of both prefill pools (a test sets them: export_per_group, ...)
+
     # decode_blocks: 1,023 allocatable blocks (NULL and SINK excluded), so the decode pin budget (the blocks beyond one
     # max_context = 16k request's 513) leaves 510 blocks for retention matches; at <= 515 nothing may be pinned
     def __init__(self, arena_units=4096, first_token="decode", decode_seqs=4, decode_blocks=1025, accept_mode="real",
-                 prefill_blocks=513, al=None, decode_dp=1, async_handoff=False, prefill_host_units=0):
+                 prefill_blocks=513, al=None, decode_dp=1, async_handoff=False, prefill_host_units=0,
+                 router_placement="cost"):
         pre2, dec = fake_pool_profiles(tp=1, dp=decode_dp, kv_shards=1, decode_seqs=decode_seqs,
                                        decode_blocks=decode_blocks, prefill_blocks=prefill_blocks, prefill_dp=2)
         pre1, _ = fake_pool_profiles(tp=1, dp=1, kv_shards=1, prefill_blocks=prefill_blocks)
@@ -400,18 +415,32 @@ class Harness:
             from merlin.serving.qwen3_8_flash_next.service.tests.fake_engine import UNIT_BYTES
 
             pre2, pre1 = (replace(p, host_kv_bytes=prefill_host_units * UNIT_BYTES) for p in (pre2, pre1))
+        if self.PREFILL_FIELDS:
+            from dataclasses import replace
+
+            pre2, pre1 = (replace(p, **self.PREFILL_FIELDS) for p in (pre2, pre1))
         self.arenas = pd_arena.create(1, arena_units * pd_arena.UNIT)
         handles = pd_arena.handles(self.arenas, spawning=False)
+        # plan 121: FLASHNEXT_PROMPT_SLAB=1 sends prompts through the slab (its size and hold from the environment)
+        self.slab = (prompt_slab.PromptSlab(prompt_slab.slab_bytes(), hold=prompt_slab.hold_s())
+                     if prompt_slab.slab_of() else None)
+        readers = [prompt_slab.SlabReader(pd_arena.handles([self.slab.arena], spawning=False)[0])
+                   for _ in range(3)] if self.slab is not None else [None] * 3
         self.fe = Frontend()
-        prof = SimpleNamespace(first_token=first_token, draft_tokens=2)
+        # the router's deployment: the served cost placement unless `router_placement` says "hint" (main's)
+        prof = SimpleNamespace(first_token=first_token, draft_tokens=2, router_placement=router_placement)
         self.groups = [SimpleNamespace(index=0, name="prefill0", role="prefill", chips=[0, 1]),
                        SimpleNamespace(index=1, name="prefill1", role="prefill", chips=[2]),
                        SimpleNamespace(index=2, name="decode", role="decode", chips=[3])]
-        self.pools = [Pool(0, "prefill0", "prefill", pre2, 2, handles, self._emit, async_handoff=async_handoff),
-                      Pool(1, "prefill1", "prefill", pre1, 1, handles, self._emit, async_handoff=async_handoff),
+        self.pools = [Pool(0, "prefill0", "prefill", pre2, 2, handles, self._emit, async_handoff=async_handoff,
+                           slab=readers[0]),
+                      Pool(1, "prefill1", "prefill", pre1, 1, handles, self._emit, async_handoff=async_handoff,
+                           slab=readers[1]),
                       Pool(2, "decode", "decode", dec, decode_dp, handles, self._emit, accept_mode=accept_mode,
-                           al=al, async_handoff=async_handoff)]
+                           al=al, async_handoff=async_handoff, slab=readers[2])]
+        self.readers = [r for r in readers if r is not None]
         self.router = PDRouter(prof, self.groups, self.arenas, self.pools, log=lambda *a: None, fail=self._fail)
+        self.router.slab = self.slab
         self.router.attach(self.fe, None)
         for p in self.pools:
             eng, ecfg = p.ranks[0][1], p.ranks[0][1].ecfg
@@ -420,6 +449,8 @@ class Harness:
         self.router.start_serving()
         self.next_rid = 0
         self.failed = []
+        # plan 105: records carry block hashes, as the deployment's frontend's with record_hashes (the replays' key)
+        self.record_hashes = os.environ.get("FLASHNEXT_RECORD_HASHES", "0") == "1"
 
     def _fail(self, msg, **kw):
         self.failed.append(msg)
@@ -435,7 +466,12 @@ class Harness:
                    affinity=affinity)
         if pd is not None:
             rec["pd"] = pd
-        self.router.inbox.put(json.dumps(rec).encode())
+        hashes = block_hashes(rec["prompt"]) if self.record_hashes else None
+        pt = self.slab.put(rec["prompt"]) if self.slab is not None else None
+        if pt is not None:  # plan 121: as the frontend's records, "pt" in the place of "prompt"
+            rec = {("pt" if k == "prompt" else k): (pt if k == "prompt" else v) for k, v in rec.items()}
+        raw = json.dumps(rec).encode()
+        self.router.inbox.put(append_ph(raw, hashes) if self.record_hashes else raw)
         return rid
 
     def cancel(self, rid):
@@ -468,10 +504,18 @@ class Harness:
                     assert not sched.soft_hints, (p.name, list(sched.soft_hints))
                     assert all(nd.hints == 0 for tr in sched.tries for nd in _trie_nodes(tr)), p.name
         assert not self.failed, self.failed
+        if self.slab is not None:  # every retired request's region freed: only the held ones still allocated
+            sl, st = self.slab, self.slab.stats()
+            held = sum(sl.alloc._used[(off - prompt_slab.UNIT) // prompt_slab.UNIT] for _, off in sl.held)
+            assert st["frees"] == st["puts"] and st["alloc"]["used_units"] == held, st
 
     def close(self):
         for a in self.arenas:
             a.close()
+        for r in self.readers:
+            r.close()
+        if self.slab is not None:
+            self.slab.close()
 
 
 def _trie_nodes(tr):
@@ -536,7 +580,8 @@ def test_pd_prefill_step_trace_accounts_every_carrying_step(harness):
     for pool in h.pools[:2]:
         sched = pool.sched
         tr = list(sched.step_trace)
-        assert len(tr) == sched.counters["prefill_carrying_steps"] and set(tr[0]) == set(TRACE_FIELDS)
+        census = {"pc", "pc_free", "pc_mov", "pc_use"} if sched.place_census is not None else set()  # plan 102's
+        assert len(tr) == sched.counters["prefill_carrying_steps"] and set(tr[0]) == set(TRACE_FIELDS) | census
         assert sum(e["rows"] for e in tr) == sched.counters["prefill_tokens"]
         assert all(0 < e["ctx_min"] <= e["ctx_max"] and e["reqs"] <= e["segs"] for e in tr)
         assert sum(e["ready"] for e in tr) == sched.counters["ready"]
@@ -567,7 +612,8 @@ def test_pd_prefill_rank_spread_and_region_timeline(harness, monkeypatch):
 
     def gather(rows):
         calls.append(len(rows))
-        assert all(len(r) == len(PS.RANK_FIELDS) for r in rows)
+        width = len(PS.RANK_FIELDS) + (len(PS.RESTORE_RANK_FIELDS) if PS.restore_diag_of() else 0)  # plan 111
+        assert all(len(r) == width for r in rows)
         return [rows, [[r[0], r[1] + 5.0] + r[2:9] + [r[9] + 7.0, r[10], r[11] + 7.0] + r[12:] for r in rows]]
 
     for pool in h.pools[:2]:
@@ -1462,12 +1508,14 @@ def test_pd_async_export_reads_back_inside_the_next_step_and_keeps_the_blocks_un
             h.close()
 
 
-def _export_harness(monkeypatch, cap: int, piece_s: float | None = None):
-    """The async hand-off harness with 2-block export chunks (kv_shards 1: a 64-token chunk) and `cap` units per step;
-    piece_s: the export2 piece budget (None: AsyncExport's default; 0: a round's readback in one piece, the old path)."""
+def _export_harness(monkeypatch, cap: int, piece_s: float | None = None, per_group: bool = False):
+    """The async hand-off harness with 2-block export chunks (kv_shards 1: a 64-token chunk) and `cap` units per step
+    (per DP group with per_group: the pools' export_per_group); piece_s: the export2 piece budget (None: AsyncExport's
+    default; 0: a round's readback in one piece, the old path)."""
     from .pd_fake_engine import FakePDPrefillEngine
 
     monkeypatch.setattr(FakePDPrefillEngine, "EXPORT_CHUNK", 2)
+    monkeypatch.setattr(Harness, "PREFILL_FIELDS", dict(export_per_group=per_group))
     h = Harness(async_handoff=True)
     for p in h.pools[:2]:
         for sched, eng, _ in p.ranks:
@@ -1509,16 +1557,18 @@ def _export_rounds(h) -> dict:
     return out
 
 
-def test_pd_async_export_spills_rounds_across_steps(monkeypatch):
+@pytest.mark.parametrize("per_group", [False, True])
+def test_pd_async_export_spills_rounds_across_steps(monkeypatch, per_group):
     """Plan 57 Job D: an export of more chunks than a step's units (max_chunks: a 64-block chunk one unit, a new
     export's state slot one) launches in rounds at the next steps' boundaries, each read back inside its step (the
     stub asserts at every round, read and finish that the request still holds its blocks). The exports in flight
-    continue first; no step launches more than max_chunks units; only a final round acks and releases; nothing
+    continue first; no step launches more than max_chunks units (main's budget, shared by the DP groups), or more than
+    max_chunks units of one DP group with the pools' export_per_group; only a final round acks and releases; nothing
     exports synchronously; outputs are exact; the counters (rounds, spilled, max_rounds) match the rounds launched."""
     from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_export import import_chunks
 
     cap = 5
-    h = _export_harness(monkeypatch, cap)
+    h = _export_harness(monkeypatch, cap, per_group=per_group)
     try:
         reqs = [(prompt_of(970 + i, n), m) for i, (n, m) in enumerate([(1000, 4), (300, 5), (77, 3), (2049, 6),
                                                                        (130, 2), (700, 3)])]
@@ -1528,7 +1578,10 @@ def test_pd_async_export_spills_rounds_across_steps(monkeypatch):
             assert h.fe.tokens[rid] == pd_expected(p, m), rid
         ax = [p.sched.async_export for p in h.pools[:2]]  # the leaders (replicated: every group's exports)
         assert all(a["sync_exports"] == 0 for a in ax) and sum(a["exports"] for a in ax) == len(reqs)
-        assert all(t["units"] <= cap for a in ax for t in a["trace"])
+        if per_group:
+            assert all(t["units_max_group"] <= cap for a in ax for t in a["trace"])
+        else:
+            assert all(t["units"] <= cap and "units_max_group" not in t for a in ax for t in a["trace"])
         rounds = _export_rounds(h)
         assert sorted(sum(v) for v in rounds.values()) == sorted(import_chunks(0, len(p), 1, 2) for p, _ in reqs)
         assert all(v[0] <= cap - 1 and max(v) <= cap for v in rounds.values()), rounds
@@ -1714,6 +1767,161 @@ def test_sync_gc_collects_fully_when_the_step_count_crosses_its_interval(monkeyp
             gc.enable()
 
 
+def test_gc_stats_report_the_meter_and_the_interval():
+    """The leaders' stats "gc" (pd_rank.gc_stats, built at every stats emit): the process's GC pauses since start
+    (GcMeter.summary, `frozen` is warm_rank's count) and the synchronized interval; stored counts only, so building
+    them walks nothing (plan 116: no gc.get_freeze_count per emit)."""
+    from merlin.serving.qwen3_8_flash_next.service.pd_prefill_sched import GcMeter
+    from merlin.serving.qwen3_8_flash_next.service.pd_rank import gc_stats
+
+    meter = GcMeter()
+    was = gc.isenabled()
+    gc.disable()  # no automatic collection between the two summaries
+    try:
+        for every in (0, 2):
+            assert gc_stats(meter, every) == dict(meter.summary(), sync_every=every)
+    finally:
+        gc.callbacks.remove(meter._cb)
+        if was:
+            gc.enable()
+
+
+def test_stats_period_is_read_per_pool():
+    """Plan 116 (item 4): FLASHNEXT_PD_STATS_PERIOD_S ("" / one value / "P,D"; an empty side keeps the default,
+    replica.STATS_PERIOD_S = 0.5 s for both pools; each in (0, 10] s), and the job driver's /state freshness wait that
+    follows it (pd16_job.state_fresh_s: a leader's period + the router's 0.5 s push + 0.5 s; today's 1.5 s at the
+    default, never less)."""
+    from merlin.serving.qwen3_8_flash_next.service import pd16_job as J
+    from merlin.serving.qwen3_8_flash_next.service.protocol import STATS_PERIOD_ENV, stats_period_s
+    from merlin.serving.qwen3_8_flash_next.service.replica import STATS_PERIOD_S
+
+    def both(v):
+        env = {} if v is None else {STATS_PERIOD_ENV: v}
+        return [stats_period_s(r, STATS_PERIOD_S, env) for r in ("prefill", "decode")]
+
+    assert STATS_PERIOD_S == 0.5 and both(None) == both("") == both(" ") == [0.5, 0.5]
+    assert both("1") == [1.0, 1.0] and both("0.5,2") == [0.5, 2.0] and both(",2") == [0.5, 2.0]
+    assert both("1.5,") == [1.5, 0.5] and both(" 0.25 , 10 ") == [0.25, 10.0]
+    for bad in ("0", "-1,2", "0.5,0", "11", "0.5,10.5", "x", "0.5;2", "nan", "inf"):
+        with pytest.raises(ValueError):
+            both(bad)
+
+    def fresh(v):
+        return J.state_fresh_s({} if v is None else {STATS_PERIOD_ENV: v})
+
+    assert fresh(None) == fresh("0.5") == fresh("") == J.STATE_FRESH_S == 1.5
+    assert fresh("0.5,2") == 3.0 and fresh("3,0.5") == 4.0 and fresh("0.1") == 1.5
+
+
+def test_rank_env_exports_the_profile_switches_while_the_ranks_spawn(monkeypatch):
+    """supervisor.rank_env (the supervisor's spawn): inside, os.environ holds the profile's rank switches
+    (AgentXPD16Profile.rank_env) that the service's own environment leaves unset, so the spawned ranks read them as
+    variables; a variable already set wins. Afterwards os.environ is as before. It yields what the ranks get (for
+    provenance). A profile without rank switches exports nothing."""
+    import dataclasses
+
+    from merlin.serving.qwen3_8_flash_next.service import supervisor as SV
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES, RANK_ENV
+
+    for _, k in RANK_ENV:
+        monkeypatch.delenv(k, raising=False)
+    p = dataclasses.replace(PROFILES["AGENTX_PD16"], announce="soft", gc_sync=(2, 3), async_handoff=True)
+    monkeypatch.setenv("FLASHNEXT_PD_GC_SYNC", "4,5")
+    logs = []
+    with SV.rank_env(p, log=logs.append) as got:
+        assert got == dict(FLASHNEXT_PD_ANNOUNCE="soft", FLASHNEXT_PD_ASYNC_HANDOFF="1", FLASHNEXT_PD_GC_SYNC="4,5")
+        assert [os.environ.get(k) for k in got] == ["soft", "1", "4,5"]
+    assert "FLASHNEXT_PD_ANNOUNCE" not in os.environ and "FLASHNEXT_PD_ASYNC_HANDOFF" not in os.environ
+    assert os.environ["FLASHNEXT_PD_GC_SYNC"] == "4,5" and len(logs) == 1 and "overrides" in logs[0], logs
+    for prof in (PROFILES["AGENTX_PD16"], PROFILES["AGENTX_2CHIP"]):
+        before = dict(os.environ)
+        with SV.rank_env(prof, log=logs.append) as got:
+            assert got == {} and dict(os.environ) == before
+    assert len(logs) == 1
+
+
+def test_a_set_variable_wins_even_empty_at_the_router_as_at_the_ranks(monkeypatch):
+    """rank_env leaves a variable the service was started with to the ranks even when it is empty
+    (os.environ.setdefault), so the supervisor's readers take a set variable over the profile's field even when it is
+    empty too: with FLASHNEXT_PD_ANNOUNCE="" the router (PDRouter.announce) and the decode leader (announce_mode()
+    in the ranks' environment, as pd_decode_sched reads it) both announce at arrival, not at the served profile's
+    "soft"; unset, both take the profile's. The supervisor's own switches read an empty variable as main does:
+    FLASHNEXT_SUPERVISOR_GC="" is off, FLASHNEXT_NUMA_DECODE_CPU_FRAC="" the default share."""
+    from types import SimpleNamespace
+
+    from merlin.serving.qwen3_8_flash_next.service import numa_place, protocol
+    from merlin.serving.qwen3_8_flash_next.service import supervisor as SV
+    from merlin.serving.qwen3_8_flash_next.service.pd_runtime import PDRouter
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES, RANK_ENV, profile_env
+
+    for _, k in RANK_ENV:
+        monkeypatch.delenv(k, raising=False)
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    groups = [SimpleNamespace(index=0, name="prefill0", role="prefill", chips=[0]),
+              SimpleNamespace(index=1, name="decode", role="decode", chips=[1])]
+    for value, want in ((None, "soft"), ("", "arrival"), ("prefilled", "prefilled")):
+        if value is None:
+            monkeypatch.delenv(protocol.ANNOUNCE_ENV, raising=False)
+        else:
+            monkeypatch.setenv(protocol.ANNOUNCE_ENV, value)
+        with SV.rank_env(p) as ranks_env:
+            ranks = protocol.announce_mode()  # the decode leader's view of its environment
+        assert ranks_env[protocol.ANNOUNCE_ENV] == (p.announce if value is None else value)
+        router = PDRouter(p, groups, [], [], log=lambda *a: None).announce
+        assert router == ranks == protocol.announce_mode(profile_env(p)) == want, (value, router, ranks)
+    for value, threshold2, frac in ((None, 30, 0.4), ("", None, numa_place.DEFAULT_DECODE_CPU_FRAC)):
+        for k in (SV.SUPERVISOR_GC_ENV, numa_place.DECODE_CPU_FRAC_ENV):
+            if value is None:
+                monkeypatch.delenv(k, raising=False)
+            else:
+                monkeypatch.setenv(k, value)
+        assert SV.supervisor_gc(default=p.supervisor_gc) == threshold2, value
+        assert numa_place.decode_cpu_frac(p) == frac, value
+
+
+def test_supervisor_gc_freezes_only_start_up_state(monkeypatch):
+    """Plan 116 (item 6): the deployment's supervisor_gc (None: CPython's collector as is), overridden by
+    FLASHNEXT_SUPERVISOR_GC when set ("" / "0" / "off": off; "freeze" / "freeze:<n>"). freeze_for_serving (the supervisor, once at ready) collects start-up's garbage, freezes what
+    start-up built (gone from gc.get_objects(): full collections no longer scan it), counts it once and sets the
+    generation-2 threshold; objects made after it (a request's) stay collectable, and a cycle among them is still
+    collected. With a stream or a request already in flight it freezes nothing."""
+    from merlin.serving.qwen3_8_flash_next.service import supervisor as SV
+
+    env = SV.SUPERVISOR_GC_ENV
+    assert all(SV.supervisor_gc({env: v} if v is not None else {}) is None for v in (None, "", "0", "off", " off "))
+    assert SV.supervisor_gc({env: "freeze"}) == SV.SUPERVISOR_GC_THRESHOLD2 == 100
+    assert SV.supervisor_gc({env: "freeze:40"}) == 40 and SV.supervisor_gc({env: " freeze:7 "}) == 7
+    for bad in ("1", "on", "thaw", "freeze:", "freeze:0", "freeze:x", "freeze:-3", "freeze:1.5"):
+        with pytest.raises(ValueError):
+            SV.supervisor_gc({env: bad})
+    assert SV.supervisor_gc({}, default=30) == 30  # the profile's
+    assert SV.supervisor_gc({env: ""}, default=30) is None and SV.supervisor_gc({env: " "}, default=30) is None  # set
+    assert SV.supervisor_gc({env: "off"}, default=30) is None and SV.supervisor_gc({env: "freeze:7"}, default=30) == 7
+    was, old, n0 = gc.isenabled(), gc.get_threshold(), gc.get_freeze_count()  # (this interpreter starts with some)
+    start = [[i] for i in range(1000)]  # state start-up built
+    loop = []
+    loop.append(loop)
+    del loop  # start-up's garbage: collected at the freeze, never frozen
+    try:
+        assert SV.freeze_for_serving(100, streams=1, requests=0)["skipped"] and gc.get_threshold() == old
+        assert SV.freeze_for_serving(100, streams=0, requests=2)["skipped"] and gc.get_freeze_count() == n0
+        info = SV.freeze_for_serving(100, streams=0, requests=0)
+        req = [[0]]  # a request's objects, made after the freeze
+        ids = {id(o) for o in gc.get_objects()}  # generations 0-2: not the permanent one
+        assert id(start) not in ids and id(start[0]) not in ids and id(req) in ids and id(req[0]) in ids
+        assert info["frozen"] >= n0 + 1000 and info["collected"] >= 1 and info["streams"] == info["requests"] == 0, info
+        assert info["threshold_was"] == list(old) and info["threshold"] == [old[0], old[1], 100], info
+        assert gc.get_threshold() == (old[0], old[1], 100) and gc.isenabled() == was
+        cyc = [req]
+        cyc.append(cyc)
+        del cyc
+        assert gc.collect() >= 1  # a request's garbage cycle: still collected
+    finally:
+        gc.unfreeze()
+        gc.set_threshold(*old)
+    del start
+
+
 def test_pd_async_exports_finish_in_pieces_or_after_a_single_call(harness):
     """The async export's in-step host work comes in pieces (one export per between() call, True while exports
     remain: Engine.HostPieces between the step's region launches). An engine that calls between() only once still
@@ -1763,18 +1971,67 @@ def _host_sessions(h, seed=23):
             if turn[i] < 3:
                 # short follow-ups too: a restored request whose prompt ends within its first step reads its whole
                 # context in that step (the fake checks every position at a request's last chunk)
-                extra = rng.choice([60, 150, 300, 600])
+                # per (session, turn), not from the shared rng: a run whose turns finish in another order (plan 87's
+                # multi-step restores) builds the same prompts
+                extra = random.Random(seed * 1000 + 10 * i + turn[i]).choice([60, 150, 300, 600])
                 prompts[i] = prompts[i] + h.fe.tokens[rid] + prompt_of(2400 + 10 * i + turn[i], extra)
                 live[h.submit(prompts[i], 6, affinity=f"s{i}")] = i
     assert not live and len(out) == 18
     return out
 
 
-def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch):
+def test_pd_post_launch_loop_ends_with_threaded_restores_pending(monkeypatch):
+    """j314: after its region launches Engine.prefill_windows calls between() while it returns True; with a threaded
+    stager's restore still on the worker, between() returned True (rs_more), so the launch thread polled tick + piece
+    until the worker was done (the GIL taken from the worker: ~200 ms per slice, steps held open for seconds). Now
+    between() sees no launch since its previous call (Engine.launches) and stops for the restores: the post-launch
+    loop ends at once (POST_MAX fails one that spins), _restores_issued drains them blocking (late slices), and every
+    turn's tokens equal the synchronous run's. The fake: 4 region launches per step, 30 ms of worker per fill; the
+    synchronous hand-off (its restores outlast a step's launches: the asynchronous one's finish before)."""
+    from .fake_engine import FakeEngine
+    from .pd_fake_engine import FakePDPrefillEngine
+
+    monkeypatch.setattr(FakeEngine, "restore_stage_s", 0.03)
+    monkeypatch.setattr(FakePDPrefillEngine, "REGIONS", 4)
+    monkeypatch.setattr(FakePDPrefillEngine, "POST_MAX", 200)  # the export pieces' own post-launch calls fit
+    runs = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("FLASHNEXT_PD_ASYNC_RESTORE", mode)
+        h = Harness(async_handoff=False, prefill_blocks=193, prefill_host_units=4000)
+        try:
+            runs[mode] = _host_sessions(h)
+            scheds = [sched for p in h.pools[:2] for sched, _, _ in p.ranks]
+            if mode == "1":
+                st = [s.stager for s in scheds if s.stager is not None]
+                assert sum(x.stats["restores"] for x in st) > 0
+                engs = [s.eng for s in scheds]
+                assert sum(getattr(e, "post_pending", 0) for e in engs) > 0, "no restore outlasted a step's launches"
+                assert sum(x.stats["slices_late"] for x in st) > 0
+                assert all(not tr.host.restoring for s in scheds for tr in s.tries)
+            h.drain()
+        finally:
+            h.close()
+    assert runs["0"] == runs["1"]
+
+
+@pytest.mark.parametrize("stage_s,step_slices", [(0.0, 24), (0.004, 24), (0.004, 1)])
+def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch, stage_s, step_slices):
     """Plan 62, FLASHNEXT_PD_ASYNC_RESTORE=1: the prefill pools queue each host restore's fill (the fake engine's
-    FakeStager defers its block copies; a window reading the blocks before them reads no bits) and issue it in the
+    stager defers its block copies; a window reading the blocks before them reads no bits) and issue it in the
     step's between pieces; the restored request computes from the next step. Every turn's tokens equal the synchronous
-    run's and the model's, the same requests restore from the host, and the held entries are released each step."""
+    run's and the model's, the same requests restore from the host, and the held entries are released each step.
+    Plan 87: a host-plane worker stages the fills (stage_s each: some finish after the step's launches, so the drain
+    waits for them), pieces apply the finished ones; the same outputs. Multi-step restores (step_slices 1: every
+    restore of 2+ slices is ready 2-3 steps on): the fills not due go on in the next steps' pieces (carried), the
+    requests wait for their ready step on every rank, the same outputs, and every held entry is released once its
+    restore is issued (stage 2, the worker's spills, needs the engine's HostKV: the fake has none)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+
+    from .fake_engine import FakeEngine
+
+    monkeypatch.setattr(H, "RESTORE_MAX_STEPS", 3)  # multi-step on (off by default after j312)
+    monkeypatch.setattr(H, "RESTORE_STEP_SLICES", step_slices)
+    monkeypatch.setattr(FakeEngine, "restore_stage_s", stage_s)
     runs = {}
     for mode in ("0", "1"):
         monkeypatch.setenv("FLASHNEXT_PD_ASYNC_RESTORE", mode)
@@ -1788,8 +2045,72 @@ def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch)
                        or s.stager.stats["restores"] == 0 for s in scheds)
             assert sum(s.stager.stats["restores"] for s in scheds) > 0
             assert all(not tr.host.restoring for s in scheds for tr in s.tries) and not any(s.restoring for s in scheds)
+            tr = [r for s in scheds for r in s.step_trace]
+            assert all(r["restore_slices"] is not None and r["restore_issue_ms"] >= 0 for r in tr)
+            assert all(r["plane_busy_ms"] is not None for r in tr)
+            assert all(r["restore_slices"] >= 0 for r in tr)  # (the kept trace may hold no restore step)
+            multi = sum(s.restore_counters["multi_step"] for s in scheds)
+            assert (multi > 0) == (step_slices == 1), multi
+            if step_slices == 1:
+                assert sum(s.stager.carried for s in scheds) > 0, "no fill went on past its admission step"
+            assert all(s.restore_counters["max_steps"] <= H.RESTORE_MAX_STEPS for s in scheds)
+            assert all(s.stats()["async_restore"]["max_steps_limit"] == H.RESTORE_MAX_STEPS for s in scheds)
         else:
             assert all(s.stager is None for s in scheds)
+        h.drain()
+    assert runs["0"] == runs["1"]
+
+
+@pytest.mark.parametrize("own", ["0", "1"])
+def test_pd_own_restore_marks_with_group_local_stagers(harness, monkeypatch, own):
+    """Plan 111 (PDPrefillScheduler.own_marks): group-local stagers (FakeEngine.stager_local: a rank's stager queues
+    only its own group's fills, with the per-group tally, as an engine's split-layout RestoreStager; the other groups'
+    fills are done at admission) and multi-step restores whose fills outlast the step's launches (30 ms each on the
+    worker: the step-end drain waits for them). Under today's drain rule and the own-marks rule every turn's tokens
+    equal the synchronous run's (a window that read a fill's blocks before the fill was issued would read no bits),
+    every held entry is released, the tally always accounts for the stager's fills (own_marks_off 0), the own-marks
+    rule never drains a fill before its batch is due (forced_slices 0), and with the diagnostics on the rank rows carry
+    RESTORE_RANK_FIELDS. (This workload's restores never overlap across groups, so both rules drain alike here; the
+    rule's own effect is driven through the scheduler's code in test_restore_own_marks.)"""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+    from merlin.serving.qwen3_8_flash_next.service import pd_prefill_sched as PS
+
+    from .fake_engine import FakeEngine
+
+    monkeypatch.setattr(H, "RESTORE_MAX_STEPS", 3)
+    monkeypatch.setattr(H, "RESTORE_STEP_SLICES", 1)
+    monkeypatch.setattr(FakeEngine, "restore_stage_s", 0.03)
+    monkeypatch.setattr(FakeEngine, "stager_local", True)
+    monkeypatch.setattr(PS, "RANK_GATHER_EVERY", 2)
+    monkeypatch.setenv("FLASHNEXT_PD_KV_DIAG", "1")
+    monkeypatch.setattr(PS.PDPrefillScheduler, "own_marks", own == "1")
+    runs = {}
+    for mode in ("0", "1"):
+        monkeypatch.setenv("FLASHNEXT_PD_ASYNC_RESTORE", mode)
+        h = harness(prefill_blocks=193, prefill_host_units=4000)
+        rows = []
+
+        def gather(r):
+            rows.extend(r)
+            return [r]
+
+        for p in h.pools[:2]:
+            for sched, _, _ in p.ranks:
+                sched.gather = gather
+        runs[mode] = _host_sessions(h)
+        scheds = [sched for p in h.pools[:2] for sched, _, _ in p.ranks]
+        assert sum(tr.host.counters["host_restores"] for s in scheds for tr in s.tries) > 0
+        if mode == "1":
+            assert all(s.stager.added_by is not None and s.restore_own == (own == "1") for s in scheds)
+            assert all(not tr.host.restoring for s in scheds for tr in s.tries) and not any(s.restoring for s in scheds)
+            assert all(s.restore_counters["own_marks_off"] == 0 for s in scheds)
+            assert sum(s.restore_counters["multi_step"] for s in scheds) > 0
+            assert sum(s.stager.stats["slices_late"] for s in scheds) > 0, "no fill outlasted a step's launches"
+            if own == "1":
+                assert all(s.restore_counters["forced_slices"] == 0 for s in scheds)
+            assert rows and all(len(r) == len(PS.RANK_FIELDS) + len(PS.RESTORE_RANK_FIELDS) for r in rows)
+            sp = [e for s in scheds for e in s.rank_spread]
+            assert sp and all("restore_issue_max" in e and "restore_forced_max" in e for e in sp)
         h.drain()
     assert runs["0"] == runs["1"]
 
@@ -2031,6 +2352,64 @@ def test_pd_export_copy_into_is_on_by_default(monkeypatch):
 
 
 # ---------------------------------------------------------------------------------------------- Job G' observability
+def test_silent_pool_kill_limit_waits_out_the_ranks_exec_timeout():
+    """Job 314: the router failed a silent decode pool at 300 s while its ranks' NRT execution timeout was 900 s, so
+    no NEFF was named. The kill limit is past the ranks' timeout (NEURON_RT_EXEC_TIMEOUT, else launch.py's 900 s
+    without the execution barrier) + EXEC_MARGIN_S, at least the dump limit; FLASHNEXT_PD_POOL_KILL_S sets it."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import EXEC_TIMEOUT_DEFAULT_S
+    from merlin.serving.qwen3_8_flash_next.service.pd_runtime import (EXEC_MARGIN_S, rank_exec_timeout_s,
+                                                                      silent_kill_s)
+
+    assert EXEC_TIMEOUT_DEFAULT_S == 900 and EXEC_MARGIN_S == 60.0
+    assert rank_exec_timeout_s({}) == 900.0 and silent_kill_s(300.0, {}) == 960.0
+    assert rank_exec_timeout_s({"NEURON_RT_EXEC_TIMEOUT": "180"}) == 180.0
+    assert silent_kill_s(300.0, {"NEURON_RT_EXEC_TIMEOUT": "180"}) == 300.0  # 180 s already below the dump limit
+    assert silent_kill_s(300.0, {"NEURON_RT_EXEC_TIMEOUT": "1800"}) == 1860.0
+    assert rank_exec_timeout_s({"FLASHNEXT_EXEC_BARRIER": "1"}) is None
+    assert silent_kill_s(300.0, {"FLASHNEXT_EXEC_BARRIER": "1"}) == 300.0  # the runtime's own default: not known
+    assert silent_kill_s(4.0, {"FLASHNEXT_PD_POOL_KILL_S": "10"}) == 10.0
+    assert silent_kill_s(300.0, {"FLASHNEXT_PD_POOL_KILL_S": "10"}) == 300.0
+
+
+def test_silent_pool_dumps_at_the_stall_limit_and_fails_past_the_kill_limit(harness):
+    """A decode leader that stops reporting while the prefill leaders go on: one stall dump at stall_s (the
+    supervisor's rank dump through on_stall, no failure), nothing more until kill_s, then a second dump and the
+    failure. The no-progress rule does not fire while a leader is silent (it would fail before the NEFF timeout); a
+    leader that speaks again re-arms the dump; with every leader speaking, no progress dumps then fails."""
+    h = harness()
+    r = h.router
+    calls = []
+    r.on_stall = lambda reason, dump: calls.append((reason, dump)) or dict(n=len(calls))
+    r.stall_s, r.kill_s, r.progress_s = 300.0, 960.0, 300.0
+    rid = h.submit(prompt_of(990, 300), 20)  # in flight, never stepped
+    t0 = r.last_progress = 1000.0
+    dec = r.decode
+
+    def at(t, dec_last=t0):
+        r.heartbeat = {k: (dec_last if k == dec else t) for k in r.heartbeat}
+        return r.check(t)
+
+    for t, n, fails in ((t0 + 299, 0, False), (t0 + 301, 1, False), (t0 + 600, 1, False), (t0 + 959, 1, False)):
+        assert at(t) == fails and len(calls) == n and not h.failed, (t, calls)
+    reason, dump = calls[0]
+    assert reason.startswith("pool decode (decode) leader silent for 301s") and "fail at 960s" in reason
+    assert dump["pools"]["decode"]["heartbeat_age_s"] == 301.0 and dump["pools"]["prefill0"]["heartbeat_age_s"] == 0
+    assert dump["router"]["inflight"] == 1 and dump["ranks"] == dict(n=1)
+    assert at(t0 + 961) and len(calls) == 2 and "failing (limit 960s)" in calls[1][0]
+    assert len(h.failed) == 1 and h.failed[0].startswith("pool decode (decode) leader silent for 961s")
+    # a leader back before the limit: no failure, and the next silence dumps again
+    h.failed.clear()
+    calls.clear()
+    assert not at(t0 + 100, dec_last=t0 + 100) and r.silent_dumped is None and not calls
+    assert not at(t0 + 301) and len(calls) == 1
+    r.last_progress = t0 + 350
+    assert not at(t0 + 400, dec_last=t0 + 400) and r.silent_dumped is None
+    assert not at(t0 + 750, dec_last=t0 + 400) and len(calls) == 2  # silent 350 s: dumped again, not failed
+    assert not h.failed  # 400 s without progress, but the silence rule decides
+    # every leader speaking, no progress for progress_s: one dump, then the failure
+    calls.clear()
+    assert at(t0 + 800, dec_last=t0 + 800) and len(calls) == 1 and calls[0][0].startswith("no progress for 450s")
+    assert h.failed and h.failed[-1].startswith("no progress for 450s") and rid in r.reqs
 
 
 def test_rank_dump_failure_does_not_hide_the_stall(harness):
@@ -2080,3 +2459,524 @@ def test_pd_decode_step_trace_and_flight_record(harness):
     h.drain()
 
 
+def test_pd_kv_diag_composition_victim_classes_and_import_records(harness, monkeypatch):
+    """FLASHNEXT_PD_KV_DIAG (plan 95, diagnostic only): under the pressure test's sessions, every decode chip's KV
+    composition adds up (trie + own + orphan + free = its allocatable blocks), the retention's evictions split into
+    shared (a live request's prefix: frees nothing) and idle victims, and every import's record (c_d, c1, chip,
+    hand-off stages) reaches the request's placement record. Without the flag none of it exists."""
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", "prefilled")
+    monkeypatch.delenv("FLASHNEXT_PD_KV_DIAG", raising=False)  # the "off" half, also when a suite runs with it on
+    off = harness()
+    rid = off.submit(prompt_of(5, 600), 8)
+    off.run([rid])
+    g0 = off.pools[2].sched.stats()["groups"][0]
+    assert "kv" not in g0 and "evicted_shared" not in off.pools[2].sched.stats()["retention"]
+    assert "kv" not in (off.fe.places.get(rid) or {}) and not off.router.kv_diag
+    off.drain()
+
+    monkeypatch.setenv("FLASHNEXT_PD_KV_DIAG", "1")
+    h = harness(arena_units=24, decode_seqs=4, decode_blocks=1 + 513 + 120, prefill_blocks=1025)
+    dec = h.pools[2].sched
+    al = dec.eng.alloc(0)
+    cap = al.shards * (dec.ecfg.num_blocks - al.first_block)
+    rng = random.Random(17)
+    prompts = {i: prompt_of(1300 + i, rng.choice([1500, 2400, 3500])) for i in range(8)}
+    turn = dict.fromkeys(prompts, 0)
+    live = {h.submit(p, rng.choice([8, 24]), affinity=f"s{i}"): i for i, p in prompts.items()}
+    rids, orphan_seen = list(live), 0
+    for step in range(8000):
+        if not live:
+            break
+        h.step()
+        if step % 5 == 0:
+            for gi, g in enumerate(dec.stats()["groups"]):
+                kv = g["kv"]
+                assert kv["trie"] + kv["own"] + kv["orphan"] + kv["free"] == cap, kv
+                # the residual is exactly the live prefixes' blocks the trie no longer holds (no other holder)
+                live_g = [x for x in list(dec.running[gi]) + list(dec.importing[gi]) + dec.dead if x.chip == gi]
+                held = dec.eng.alloc(gi).trie_held
+                assert kv["orphan"] == len({b for x in live_g if x.req is not None
+                                            for b in x.req.blocks[:x.c_d // 32] if b not in held}), kv
+                assert kv["orphan"] >= 0 and 0 <= kv["trie_shared"] <= kv["trie"] and kv["pinned"] <= kv["trie"], kv
+                assert kv["live"] == g["running"] + g["importing"], (kv, g)
+                orphan_seen = max(orphan_seen, kv["orphan"])
+        for rid in [r for r in live if r in h.fe.reasons]:
+            i = live.pop(rid)
+            turn[i] += 1
+            if turn[i] < 3:
+                prompts[i] = prompts[i] + h.fe.tokens[rid] + prompt_of(1400 + 10 * i + turn[i], rng.choice([200, 700]))
+                nrid = h.submit(prompts[i], rng.choice([8, 24]), affinity=f"s{i}")
+                live[nrid] = i
+                rids.append(nrid)
+    assert not live and not h.failed
+    ret = dec.stats()["retention"]
+    assert ret["evictions"] > 0 and ret["evicted_shared"] + ret["evicted_idle"] == ret["evictions"], ret
+    # both classes occur here: admission evicts live requests' prefixes too (they free nothing; orphans meanwhile)
+    assert ret["evicted_shared"] > 0 and ret["evicted_idle"] > 0 and orphan_seen > 0, (ret, orphan_seen)
+    for cls in ("evicted_shared", "evicted_idle"):  # the per chip counts add up to the pool's
+        assert sum(g["kv"][cls] for g in dec.stats()["groups"]) == ret[cls]
+    for rid in rids:
+        kv = h.fe.places[rid]["kv"]
+        assert kv["c1"] >= kv["c_d"] >= 0 and kv["chip_d"] is not None, kv
+        assert all(kv[k] is not None and kv[k] >= 0 for k in ("to_order_ms", "order_to_exported_ms",
+                                                              "exported_to_imported_ms")), kv
+    assert sum(1 for rid in rids if h.fe.places[rid]["kv"]["c_d"] > 0) == h.router.counters["cd_hits"]
+    h.drain()
+    for g in dec.stats()["groups"]:
+        assert g["kv"]["own"] == g["kv"]["orphan"] == 0 and g["kv"]["live"] == 0
+
+
+# ---------------------------------------------------------------------------------------------- plan 105: msgspec
+def _same(a, b, path="$"):
+    """Equal values of identical types, recursively: an int is not a float or a bool, -0.0 is not 0.0, dict keys in
+    the same order."""
+    assert type(a) is type(b), (path, type(a), type(b))
+    if type(a) is dict:
+        assert list(a) == list(b), path
+        for k in a:
+            _same(a[k], b[k], f"{path}.{k}")
+    elif type(a) is list:
+        assert len(a) == len(b), path
+        for i, (x, y) in enumerate(zip(a, b)):
+            _same(x, y, f"{path}[{i}]")
+    elif type(a) is float:
+        assert struct.pack("<d", a) == struct.pack("<d", b) or (a != a and b != b), (path, a, b)
+    else:
+        assert a == b, (path, a, b)
+
+
+def _outcome(parse, payload):
+    try:
+        return "ok", parse(payload)
+    except Exception as e:  # noqa: BLE001 - the error itself is compared
+        return "error", (type(e), str(e))
+
+
+def test_msgspec_parse_equal(monkeypatch):
+    """Plan 105 (the profile's record_msgspec; the 200M pools): the msgspec parse returns what parse_pd_records returns
+    (equal values of identical types, recursively) for every P/D op, served-shaped chat records (250k-token prompts,
+    None / int seeds, 0.95 / 1.0 / 0.0 floats, escaped strings, empty eos, block hashes at +-(2^63 - 1)), and
+    payloads msgspec refuses but json accepts (a lone surrogate in a /generate request_id, NaN); a payload neither
+    accepts raises the same ValueError. Only pools whose profile sets record_msgspec parse with msgspec; without
+    msgspec the field stops the rank at start-up."""
+    pytest.importorskip("msgspec")
+    import sys
+
+    from merlin.serving.qwen3_8_flash_next.service import pd_rank as RK
+    from merlin.serving.qwen3_8_flash_next.service.protocol import (ChatRequest, GenerateRequest, cancel_record,
+                                                                    chat_record, new_record)
+
+    fast = RK.msgspec_pd_parser()
+    rng = random.Random(105)
+    big = 2 ** 63 - 1
+
+    def chat(rid, n, **kw):
+        req = dict(messages=[], tools=None, chat_template_kwargs={}, max_tokens=None, ignore_eos=False,
+                   temperature=0.95, top_k=20, top_p=1.0, seed=None, stream=True, include_usage=False)
+        req.update(kw)
+        return chat_record(rid, f"chatcmpl-{rid:032x}", [rng.randrange(0, 151000) for _ in range(n)], 7,
+                           ChatRequest(**req), f"conv-{rid}")
+
+    hashes = [big, -big, 0, -1, -2, 1 << 62] + [rng.randrange(-big, big) for _ in range(3000)]
+    records = [
+        chat(1, 250_000), chat(2, 93_600, seed=7, temperature=1.0, top_p=0.95), chat(3, 1, temperature=0.0),
+        chat(4, 4096, seed=0, ignore_eos=True), chat(5, 33, temperature=1e-7, top_p=0.5),
+        chat_record(6, "chatcmpl-6", [5, 6], 1, ChatRequest([], None, {}, 1, False, 0.6, 1, 1.0, big, False, False),
+                    "caf\u00e9 \" \\ \t \u0000 \u00ff"),
+        new_record(7, GenerateRequest("gen-7", [1, 2, 3], 4, True, [], None)),
+        new_record(8, GenerateRequest("gen-\u00e9-8", [9] * 100, 2, False, [151643, 151645], None,
+                                      dict(pool=1, chip=0, accept="real", sample=[0.7, 20, 0.95], seed=3))),
+        cancel_record(9),
+        json.dumps(dict(op="export", rid=10, c0=4096, offset=123 << 20, nbytes=(1 << 33) + 5),
+                   separators=(",", ":")).encode(),
+        json.dumps(dict(op="import", rid=11, c0=0, c1=93_600, offset=0, nbytes=1 << 30, y1=151644, drafts=[1, 2, 3],
+                        ngram_ctx=[7, 8], emit_y1=True), separators=(",", ":")).encode(),
+        json.dumps(dict(op="profile", rid=0, steps=10, dir="/tmp/prof dir/\u00e9"), separators=(",", ":")).encode(),
+        json.dumps(dict(op="host_cap", rid=0, cap_units=12345, phys_units=6789), separators=(",", ":")).encode(),
+        json.dumps(dict(op="hint", rid=12, prompt=list(range(5000))), separators=(",", ":")).encode(),
+        chat(13, 3200)[:-1] + b',"ph":' + json.dumps(hashes, separators=(",", ":")).encode() + b"}",
+        json.dumps(dict(op="new", rid=14, x=-0.0, y=0.1 + 0.2, z=[1e-310, 1.7976931348623157e308, -5e-324]),
+                   separators=(",", ":")).encode(),
+    ]
+    payloads = [join_records([r]) for r in records] + [join_records(records), join_records(records[::-1])]
+    # msgspec refuses these and json accepts them: they go to parse_pd_records, so they parse exactly as before
+    surrogate = new_record(15, GenerateRequest("gen-\ud800", [1], 1, False, [], None))
+    assert b"\\ud800" in surrogate
+    nan = b'[{"op":"new","rid":16,"temperature":NaN}]'
+    payloads += [join_records([surrogate]), nan, join_records([surrogate] + records[:3])]
+    # neither accepts these: the same ValueError
+    bad = [b"[", join_records(records[:2])[:-7], b'[{"op":"new","rid":1}]\xff', b'[{"op":"new","rid":"\xff"}]',
+           b'{"op":"new","rid":1}', b'[{"op":"step","rid":1}]', b'[{"op":"new","rid":1.0}]',
+           b'[{"op":"new","rid":true}]', b'[{"op":"new"}]', b'[[]]', b'[1,2]', b"", b'[{"op":"new","rid":1}] x']
+    for p in payloads + bad:
+        want, got = _outcome(parse_pd_records, p), _outcome(fast, p)
+        assert want[0] == got[0], (p[:60], want, got)
+        if want[0] == "ok":
+            _same(want[1], got[1])
+        else:
+            assert want[1] == got[1] and issubclass(want[1][0], ValueError), (p[:60], want, got)
+    import msgspec
+
+    for p in payloads[:-3]:  # msgspec itself parsed these (no fall-back)
+        msgspec.json.decode(p)
+    for p in payloads[-3:]:
+        with pytest.raises(msgspec.DecodeError):
+            msgspec.json.decode(p)
+    assert _outcome(parse_pd_records, nan)[1][0]["temperature"] != _outcome(parse_pd_records, nan)[1][0]["temperature"]
+    # the pool's parser: msgspec where its profile sets record_msgspec, else parse_pd_records
+    assert RK.pd_record_parser("prefill") is parse_pd_records and RK.pd_record_parser("decode") is parse_pd_records
+    assert RK.pd_record_parser("prefill", True) is not parse_pd_records
+    monkeypatch.setitem(sys.modules, "msgspec", None)  # not installed: the field stops the rank at start-up
+    with pytest.raises(ImportError):
+        RK.pd_record_parser("prefill", True)
+    assert RK.pd_record_parser("prefill") is parse_pd_records
+    # the step trace's parse_ms: timed_parse adds the parse's host seconds to the scheduler's boundary timers
+    sched = SimpleNamespace(boundary=dict(parse_s=0.0))
+    assert RK.timed_parse(parse_pd_records, sched)(payloads[0])[0]["rid"] == 1 and sched.boundary["parse_s"] > 0
+    assert RK.timed_parse(parse_pd_records, SimpleNamespace()) is parse_pd_records
+
+
+# ---------------------------------------------------------------------------------------------- plan 105: P/D flags
+PLAN105_ENV = dict(FLASHNEXT_SCHED_REMATCH="1", FLASHNEXT_SCHED_KEYS="1", FLASHNEXT_RECORD_MSGSPEC="1",
+                   FLASHNEXT_RECORD_HASHES="1")
+
+
+def plan105_fields_of(monkeypatch, env) -> None:
+    """Plan 105's scheduler switches are the prefill pools' profile fields sched_rematch / sched_keys (the served
+    pools'); a replay's `env` keys FLASHNEXT_SCHED_REMATCH / FLASHNEXT_SCHED_KEYS = "1" set them on every pool."""
+    from merlin.serving.qwen3_8_flash_next.service import agentx_scheduler as AX
+
+    monkeypatch.setattr(AX, "sched_rematch_of", lambda profile: env.get("FLASHNEXT_SCHED_REMATCH") == "1")
+    monkeypatch.setattr(AX, "sched_keys_of", lambda profile: env.get("FLASHNEXT_SCHED_KEYS") == "1")
+
+
+def _served_sessions(h, seed=105, n_sessions=8, turns=4):
+    """Served-shaped traffic: agentic sessions whose turn k + 1 re-sends turn k's prompt, its output and a tool result
+    (2-4k tokens growing to <= 5k over prefill groups of 6k: device evictions spill to the host tier and later turns
+    restore; a turn past 5k pulls back to an earlier prefix), subagent forks that re-send a cut of a session's prompt
+    (at any token) with new tokens and no key, bursts that queue requests behind busy groups, and cancels. Returns
+    ({(session, turn) or ("fork", rid): tokens} of the requests that ran, the cancelled rids)."""
+    rng = random.Random(seed)
+    prompts = {i: prompt_of(5000 + i, rng.choice([2000, 2600, 3300, 4000])) for i in range(n_sessions)}
+    turn = dict.fromkeys(prompts, 0)
+    live = {h.submit(p, 4, affinity=f"s{i}"): i for i, p in prompts.items()}
+    forks, cancelled, out = {}, set(), {}
+    for step in range(20000):
+        if not live and not forks:
+            break
+        h.step()
+        if step % 7 == 3 and len(forks) < 4:  # a subagent fork of a running session's prompt
+            src = prompts[rng.randrange(n_sessions)]
+            p = src[:rng.randint(1, min(len(src), 4100))] + prompt_of(9000 + step, rng.randint(40, 900))
+            forks[h.submit(p, 3)] = p
+        if step % 23 == 11 and live:  # a cancel (it may land before, during or after its prefill)
+            rid = rng.choice(sorted(live))
+            h.cancel(rid)
+            cancelled.add(rid)
+        for rid in [r for r in forks if r in h.fe.reasons or r in h.fe.cancelled]:
+            p = forks.pop(rid)
+            assert h.fe.tokens[rid] == pd_expected(p, 3)
+            out[("fork", rid)] = list(h.fe.tokens[rid])
+        for rid in [r for r in live if r in h.fe.reasons or r in h.fe.cancelled]:
+            i = live.pop(rid)
+            if rid in h.fe.reasons and rid not in cancelled:
+                assert h.fe.tokens[rid] == pd_expected(prompts[i], 4), (i, turn[i])
+                out[(i, turn[i])] = list(h.fe.tokens[rid])
+                tail = h.fe.tokens[rid]
+            else:
+                tail = []
+            turn[i] += 1
+            if turn[i] < turns:
+                r2 = random.Random(seed * 1000 + 10 * i + turn[i])
+                p = prompts[i] + tail + prompt_of(7000 + 10 * i + turn[i], r2.choice([60, 150, 300, 600, 1200]))
+                prompts[i] = p if len(p) <= 5000 else p[:r2.randint(500, 3500)] + prompt_of(8000 + i, 300)
+                live[h.submit(prompts[i], 4, affinity=f"s{i}")] = i
+    assert not live and not forks
+    return out, cancelled
+
+
+def msgspec_parse_of(monkeypatch, env) -> None:
+    """Plans 105 / 118: the msgspec record parse is the pools' profile field record_msgspec; a replay's `env` keys
+    FLASHNEXT_RECORD_MSGSPEC / FLASHNEXT_DECODE_RECORD_MSGSPEC = "1" set it on the prefill / decode pools (Pool)."""
+    from merlin.serving.qwen3_8_flash_next.service import pd_rank as RK
+
+    roles = {role for role, key in (("prefill", "FLASHNEXT_RECORD_MSGSPEC"),
+                                    ("decode", "FLASHNEXT_DECODE_RECORD_MSGSPEC")) if env.get(key) == "1"}
+    monkeypatch.setitem(globals(), "pd_record_parser",
+                        lambda role, msgspec=False: RK.pd_record_parser(role, msgspec or role in roles))
+
+
+def _pd_replay(monkeypatch, env, async_handoff=False):
+    """The served-shaped sessions through the in-process P/D service with plan 105's flags `env` (the rest off),
+    recording every prefill rank's per-step composition (the windows: rid, chunk length and tokens per window), every
+    event the pools sent the router, the bytes of every export record in the arena and every record a pool received."""
+    for k in (*PLAN105_ENV, "FLASHNEXT_DECODE_RECORD_MSGSPEC"):  # plan 118's decode-rank parse: off unless in env
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    msgspec_parse_of(monkeypatch, env)
+    from merlin.serving.qwen3_8_flash_next.service import agentx_scheduler as AX
+
+    monkeypatch.setattr(AX, "host_prune_of", lambda profile: True)  # the served prefill pools' host_prune
+    monkeypatch.setattr(AX, "branch_snapshot_of", lambda profile, env=None: True)  # and branch snapshots
+    plan105_fields_of(monkeypatch, env)
+    h = Harness(async_handoff=async_handoff, prefill_blocks=193, prefill_host_units=4000)
+    log = dict(windows=[], events=[], exports=[], inbox={p.name: [] for p in h.pools},
+               records={p.name: [] for p in h.pools})
+    # plan 121: each record as it reached its pool, prompt references resolved (while their regions are live)
+    reader = (prompt_slab.SlabReader(pd_arena.handles([h.slab.arena], spawning=False)[0])
+              if h.slab is not None else None)
+    if reader is not None:
+        h.readers.append(reader)
+    try:
+        for p in h.pools[:2]:
+            for r, (sched, eng, io) in enumerate(p.ranks):
+                def windows(wins, _pw=eng.prefill_windows, _at=(p.name, r), **kw):
+                    log["windows"].append((_at, kw.get("C"), [(g, w, it[0].rid, len(it[1]), hash(tuple(it[1])))
+                                                               for g, ws in enumerate(wins)
+                                                               for w, it in enumerate(ws) if it is not None]))
+                    return _pw(wins, **kw)
+
+                eng.prefill_windows = windows
+        for p in h.pools:
+            def put(raw, _put=p.put, _name=p.name):
+                log["inbox"][_name].append(raw)
+                rec = json.loads(raw)
+                log["records"][_name].append(rec if reader is None else
+                                             prompt_slab.resolve_records([rec], reader, as_list=True)[0])
+                return _put(raw)
+
+            p.put = put
+        on_leader, view = h.router.on_leader, h.pools[0].ranks[0][2].arena.view
+
+        def events(k, kind, items, t):
+            if kind != "stats":
+                log["events"].append((k, kind, repr(items)))
+            if kind == "exported":  # the export records as the pool wrote them into the arena
+                for it in items:
+                    R = h.router.reqs.get(it[0])
+                    if R is not None and R.extent is not None and it[2]:
+                        log["exports"].append((k, it[0], R.extent[0], bytes(view[R.extent[0]:R.extent[0] + it[2]])))
+            return on_leader(k, kind, items, t)
+
+        h.router.on_leader = events
+        out, cancelled = _served_sessions(h)
+        h.drain()
+        scheds = [sched for p in h.pools[:2] for sched, _, _ in p.ranks]
+        st = dict(out=out, cancelled=cancelled, hints=list(h.router.hints.items()),
+                  router=dict(h.router.counters),
+                  host=sum(tr.host.counters["host_restores"] for s in scheds for tr in s.tries),
+                  spills=sum(tr.host.counters["host_spills"] for s in scheds for tr in s.tries),
+                  branch=sum(s.counters["snapshots_branch"] for s in scheds),
+                  boundary=[dict(s.boundary) for s in scheds], parse=[p.parse for p in h.pools],
+                  slab=h.slab.stats() if h.slab is not None else None)
+        return log, st
+    finally:
+        h.close()
+
+
+@pytest.mark.parametrize("async_handoff", [False, True])
+def test_flags_identical_pd_pool_replay(monkeypatch, async_handoff):
+    """Plan 105 on the P/D path: served-shaped sessions (multi-turn, forks, cancels, host-tier spills and restores,
+    branch snapshots) give the same per-step compositions on every prefill rank, the same pool events (admissions
+    with their placement detail, prefilled, exported, tokens, cancels), byte-identical export records and the same
+    records to the decode pool, with every flag on (and each alone) as with all off; the prefill pools received the
+    same records plus their block hashes."""
+    base_log, base = _pd_replay(monkeypatch, {}, async_handoff)
+    assert base["host"] > 0 and base["spills"] > 0 and base["branch"] > 0 and base["cancelled"], base
+    assert len(base_log["exports"]) > 20 and len(base_log["windows"]) > 100
+    assert base["parse"][0] is parse_pd_records
+    # each flag alone and all four (the asynchronous hand-off: all four only, its steps cost more); plan 118: the
+    # decode ranks' msgspec parse with all four
+    configs = ([] if async_handoff else [{k: v} for k, v in PLAN105_ENV.items()]) + [PLAN105_ENV]
+    configs.append(dict(PLAN105_ENV, FLASHNEXT_DECODE_RECORD_MSGSPEC="1"))
+    for env in configs:
+        log, st = _pd_replay(monkeypatch, env, async_handoff)
+        for key in ("windows", "events", "exports"):
+            a, b = base_log[key], log[key]
+            assert len(a) == len(b) and a == b, (env, key, len(a), len(b),
+                                                 next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None))
+        assert log["inbox"]["decode"] == base_log["inbox"]["decode"], env  # the decode pool's bytes
+        for name in ("prefill0", "prefill1"):
+            want = base_log["inbox"][name]
+            got = log["inbox"][name]
+            if env.get("FLASHNEXT_RECORD_HASHES") == "1":  # the same records, new ones carrying their block hashes
+                assert [strip_ph(r) if b'"ph":[' in r else r for r in got] == want
+                news = [r for r in got if json.loads(r)["op"] == "new"]
+                assert news and all(json.loads(r)["ph"] == block_hashes(json.loads(r)["prompt"]) for r in news)
+            else:
+                assert got == want
+        for key in ("out", "cancelled", "hints", "router", "host", "spills", "branch"):
+            assert st[key] == base[key], (env, key)
+        b = st["boundary"]
+        if env.get("FLASHNEXT_SCHED_REMATCH") == "1":
+            assert sum(x["rewalk_n"] for x in b) < sum(x["rewalk_n"] for x in base["boundary"]), env
+        if env.get("FLASHNEXT_SCHED_KEYS") == "1":
+            assert all(x["keys_s"] > 0 for x in b), env
+        if env.get("FLASHNEXT_RECORD_MSGSPEC") == "1":
+            assert st["parse"][0] is not parse_pd_records, env
+        # the decode ranks: msgspec only under plan 118's flag
+        assert (st["parse"][2] is parse_pd_records) is (env.get("FLASHNEXT_DECODE_RECORD_MSGSPEC") != "1"), env
+
+
+@pytest.mark.parametrize("async_handoff", [False, True])
+def test_plan105_flags_identical_under_snapshot_align(monkeypatch, async_handoff):
+    """Plan 108 (integration): plan 107's snapshot_align "window" moves the prefill pools' main snapshots to
+    window boundaries (_main_depth, inside _plan_snapshots, whose KV-path walks plan 105 times). On the same
+    served-shaped sessions window mode moves snapshots here (the compositions differ from the default's), and plan
+    105's flags (each alone and all four; the asynchronous hand-off: all four) decide under it exactly as with them
+    off: the same per-step compositions, pool events, export bytes, decode records and counters."""
+    import importlib.util
+
+    from merlin.serving.qwen3_8_flash_next.service import agentx_scheduler as AX
+
+    moved = []
+    main_depth = AX.AgentXScheduler._main_depth
+
+    def spy(self, S, base):
+        M = main_depth(self, S, base)
+        moved.append(S - M)
+        return M
+
+    monkeypatch.setattr(AX.AgentXScheduler, "_main_depth", spy)
+    monkeypatch.setattr(AX, "snapshot_align_of", lambda profile: "off")  # the prefill pools' snapshot_align
+    off_log, _ = _pd_replay(monkeypatch, {}, async_handoff)
+    assert moved and not any(moved)
+    monkeypatch.setattr(AX, "snapshot_align_of", lambda profile: "window")  # the served pools'
+    moved.clear()
+    base_log, base = _pd_replay(monkeypatch, {}, async_handoff)
+    assert sum(1 for m in moved if m) > 0 and base_log["windows"] != off_log["windows"], sum(1 for m in moved if m)
+    configs = ([] if async_handoff else [{k: v} for k, v in PLAN105_ENV.items()]) + [PLAN105_ENV]
+    if importlib.util.find_spec("msgspec") is None:  # FLASHNEXT_RECORD_MSGSPEC needs msgspec (the image has it)
+        configs = [e for e in ({k: v for k, v in e.items() if k != "FLASHNEXT_RECORD_MSGSPEC"} for e in configs) if e]
+    for env in configs:
+        log, st = _pd_replay(monkeypatch, env, async_handoff)
+        for key in ("windows", "events", "exports"):
+            a, b = base_log[key], log[key]
+            assert a == b, (env, key, len(a), len(b), next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None))
+        assert log["inbox"]["decode"] == base_log["inbox"]["decode"], env
+        for name in ("prefill0", "prefill1"):
+            got = [strip_ph(r) if b'"ph":[' in r else r for r in log["inbox"][name]]
+            assert got == base_log["inbox"][name], (env, name)
+        for key in ("out", "cancelled", "hints", "router", "host", "spills", "branch"):
+            assert st[key] == base[key], (env, key)
+
+
+def test_router_hashes_identical_placement(monkeypatch):
+    """Plan 105 (the deployment's record_hashes): the router places with the record's block hashes exactly as with
+    its own (the same pool and route per request, the same hints map, the same sticky map), forwards each prefill pool
+    the record with its hashes and the decode pool today's bytes; a short, corrupted or malformed ph is refused
+    (ValueError) before the router changes anything, and a prefill rank refuses one too."""
+    rng = random.Random(7)
+    sessions = [prompt_of(100 + i, rng.choice([700, 1500, 3000])) for i in range(4)]
+    recs = []
+    for rid in range(40):  # turns of sessions (prefix extensions), forks, unrelated prompts; with and without keys
+        i = rng.randrange(4)
+        r = rng.random()
+        if r < 0.5:
+            sessions[i] = sessions[i] + prompt_of(1000 + rid, rng.randint(1, 400))
+            p, aff = sessions[i], (f"s{i}" if rng.random() < 0.7 else None)
+        elif r < 0.8:
+            p, aff = sessions[i][:rng.randint(1, len(sessions[i]))] + prompt_of(2000 + rid, 50), None
+        else:
+            p, aff = prompt_of(3000 + rid, rng.randint(1, 2500)), None
+        recs.append(dict(op="new", rid=rid, request_id=f"r{rid}", prompt=p, max_new=3, ignore_eos=True, eos=EOS,
+                         temperature=0.0, top_k=20, top_p=1.0, seed=None, affinity=aff))
+    runs = {}
+    for flag in ("0", "1"):
+        h = Harness(prefill_blocks=193)
+        h.record_hashes = flag == "1"  # the deployment's record_hashes, as the frontend's
+        try:
+            sent = {p.name: [] for p in h.pools}
+            for p in h.pools:
+                p.put = sent[p.name].append  # what the router forwards (nothing runs: placement only)
+            for rec in recs:
+                raw = json.dumps(rec).encode()
+                h.router.inbox.put(append_ph(raw, block_hashes(rec["prompt"])) if h.record_hashes else raw)
+            R = h.router
+            runs[flag] = dict(place=[(rid, x.pool, x.route) for rid, x in sorted(R.reqs.items())],
+                              hints=list(R.hints.items()), sticky=list(R.sticky.items()), counters=dict(R.counters),
+                              sent=sent)
+            if flag == "1":
+                rec = dict(recs[3], rid=100)
+                raw = json.dumps(rec).encode()
+                good = block_hashes(rec["prompt"])
+                assert len(good) > 2
+                before = (len(R.reqs), list(R.hints.items()), [len(v) for v in sent.values()])
+                for bad in (good[:-1], good + [5], [good[0] + 1] + good[1:], good[:-1] + [good[-1] ^ 1],
+                            [str(x) for x in good]):
+                    with pytest.raises(ValueError):
+                        R.inbox.put(append_ph(raw, bad))
+                    assert (len(R.reqs), list(R.hints.items()), [len(v) for v in sent.values()]) == before
+                sched = h.pools[0].sched
+                for i, bad in enumerate((good[:-1], [good[0] + 1] + good[1:], good[:-1] + [good[-1] ^ 1])):
+                    with pytest.raises(ValueError, match="record hashes"):
+                        sched.apply([dict(rec, rid=101 + i, ph=bad)])
+                    assert 101 + i not in sched.live
+                sched.apply([dict(rec, rid=104, ph=good)])  # the good hashes: taken as the prompt's prefix hashes
+                assert sched.live[104].phash is not None and sched.live[104].phash == good
+        finally:
+            h.close()
+    off, on = runs["0"], runs["1"]
+    assert on["place"] == off["place"] and on["hints"] == off["hints"] and on["sticky"] == off["sticky"]
+    assert on["counters"] == off["counters"] and on["counters"]["placed_prefix"] > 0
+    assert len({pool for _, pool, _ in off["place"]}) == 2 and {r for _, _, r in off["place"]} >= {"sticky", "prefix"}
+    assert on["sent"]["decode"] == off["sent"]["decode"] and len(off["sent"]["decode"]) == len(recs)
+    for name in ("prefill0", "prefill1"):
+        assert [strip_ph(r) for r in on["sent"][name]] == off["sent"][name]
+        assert all(json.loads(r)["ph"] == block_hashes(json.loads(r)["prompt"]) for r in on["sent"][name])
+
+
+@pytest.mark.parametrize("announce,flags", [("arrival", ""), ("soft", ""), ("arrival", "hashes"),
+                                           ("soft", "hashes-msgspec")])
+def test_prompt_slab_pd_pool_replay_is_identical(monkeypatch, announce, flags):
+    """Plan 121 stage 2a (FLASHNEXT_PROMPT_SLAB=1, a hold of 0 s: regions reused as soon as requests retire): the
+    served-shaped sessions (multi-turn, forks, cancels, host-tier spills and restores, branch snapshots; soft hints at
+    arrival under FLASHNEXT_PD_ANNOUNCE=soft; plan 105's record hashes and msgspec prefill parse as served) give the
+    same per-step compositions on every prefill rank, the same pool events, byte-identical export records, the same
+    outputs and the same router decisions as with prompts inline. Every prompt-carrying record (new, the announce, the
+    soft hint) went by reference and resolved to the record the inline run sent; the decode pool held its prompts as
+    uint32 arrays; every region was freed."""
+    if "msgspec" in flags:
+        pytest.importorskip("msgspec")
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", announce)
+    for k in (prompt_slab.SLAB_ENV, prompt_slab.HOLD_ENV, prompt_slab.SLAB_GB_ENV):
+        monkeypatch.delenv(k, raising=False)
+    env = dict(FLASHNEXT_RECORD_HASHES="1" if "hashes" in flags else "0",
+               FLASHNEXT_RECORD_MSGSPEC="1" if "msgspec" in flags else "0")
+    base_log, base = _pd_replay(monkeypatch, env)
+    assert base["slab"] is None and base["cancelled"] and base["host"] > 0 and base["branch"] > 0
+    decode_types = []  # the decode pool's prompts (its announces and soft hints): arrays, not lists
+    real_hint, real_dseq = PDDecodeScheduler._hint, DSeq.__init__
+
+    def hint(self, rec, _real=real_hint):
+        decode_types.append(("hint", type(rec["prompt"])))
+        return _real(self, rec)
+
+    def dseq(self, rec, _real=real_dseq):
+        decode_types.append(("announce", type(rec["prompt"])))
+        return _real(self, rec)
+
+    monkeypatch.setattr(PDDecodeScheduler, "_hint", hint)
+    monkeypatch.setattr(DSeq, "__init__", dseq)
+    log, st = _pd_replay(monkeypatch, {**env, prompt_slab.SLAB_ENV: "1", prompt_slab.HOLD_ENV: "0",
+                                       prompt_slab.SLAB_GB_ENV: "0.25"})
+    for key in ("windows", "events", "exports"):
+        a, b = base_log[key], log[key]
+        assert len(a) == len(b) and a == b, (key, len(a), len(b),
+                                             next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None))
+    for key in ("out", "cancelled", "hints", "router", "host", "spills", "branch"):
+        assert st[key] == base[key], key
+    for name in ("prefill0", "prefill1", "decode"):
+        assert log["records"][name] == base_log["records"][name], name
+        for raw, rec in zip(log["inbox"][name], log["records"][name]):
+            if rec["op"] in ("new", "hint"):
+                sent = json.loads(raw)
+                assert "pt" in sent and "prompt" not in sent, (name, raw[:200])
+                assert ("ph" in sent) is (env["FLASHNEXT_RECORD_HASHES"] == "1" and name != "decode"), name
+    sl = st["slab"]
+    news = sum(1 for r in log["records"]["prefill0"] + log["records"]["prefill1"] if r["op"] == "new")
+    assert sl["puts"] == news and sl["frees"] == news and sl["inline"] == 0 and sl["reused"] == news, sl
+    assert sl["alloc"]["used_units"] == 0 and sl["alloc"]["allocs"] == news, sl
+    want = {("announce", array)} | ({("hint", array)} if announce == "soft" else set())
+    assert set(decode_types) == want, set(decode_types)

@@ -418,6 +418,8 @@ def main():
     ap.add_argument("--sync-dir", default="")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
+    if a.out:
+        a.out = os.path.abspath(a.out)  # the ranks run in temp folders removed at exit (launch.py)
     lo, hi = (int(x) for x in a.cores.split("-"))
     raise SystemExit(spawn(main_rank, list(range(lo, hi + 1)), a.port, a))
 

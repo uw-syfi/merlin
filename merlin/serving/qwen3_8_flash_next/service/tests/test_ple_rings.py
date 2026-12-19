@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import remove_work_root
 from merlin.serving.qwen3_8_flash_next.service import host_budget as HB
 from merlin.serving.qwen3_8_flash_next.service import pd_arena
 from merlin.serving.qwen3_8_flash_next.service.profiles import AgentXPD16Profile, PoolSpec
@@ -81,6 +82,7 @@ def test_prefill_ranks_get_their_pools_ring_memfds_and_nothing_goes_to_dev_shm(t
             assert [b for b in marks] == [r + 1 if r // TP == i else 0 for r in range(pg.world)], (i, marks)
         assert shm_names() == before
     finally:
+        remove_work_root(sup.work_root)  # as Supervisor.shutdown does (plan 145)
         for a in sup.arenas:
             a.close()
             os.close(a.fd)

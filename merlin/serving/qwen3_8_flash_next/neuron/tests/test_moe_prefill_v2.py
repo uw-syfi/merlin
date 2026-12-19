@@ -514,6 +514,72 @@ def test_v24_and_ep32_nki_lowering_and_oob(T, EL, world, tmp_path, monkeypatch):
 
 
 # ==================================================================================================== 6. T=4096 regions
+def test_r3_t4096_config_profiles_and_coarse_prefill_regions():
+    """Verify T=4096 (W=8) window config, profiles, the coarse prefill granularity `gdn_layer` (and `layer`), j231
+    `check_regions` and B05 collective liveness across every region of 48L+MTP."""
+    from merlin.serving.qwen3_8_flash_next.service import profiles as PROF
+
+    # 1. Window mode config allows T = 4096 (2 windows/rank at tp=4, Tw=512) and rejects non-multiples; the served
+    # pools' kernel set (PD_PREFILL_200M_IMPLS) at region granularity "gdn_layer"
+    assert "PD_PREFILL_4C_MTP_FP8KV_T4096" in PROF.PROFILES
+    assert "AGENTX_PD16_200M_B24_K3_T4096" in PROF.PROFILES
+    p4k = PROF.PROFILES["PD_PREFILL_4C_MTP_FP8KV_T4096"]
+    assert p4k.prefill_buckets == (4096,) and p4k.max_batch_tokens == 16384
+    assert p4k.num_blocks == 31000 and p4k.num_slots == 24 and p4k.snapshot_bank == 64 and p4k.host_kv_thp is True
+    ecfg_4k = CFG_MOD.EngineConfig(**p4k.engine_kwargs())
+    assert ecfg_4k.prefill_buckets == (4096,) and ecfg_4k.granularity == "gdn_layer"
+    assert ecfg_4k.impls["moe_routed"] == V2.IMPL_V24 and ecfg_4k.impls["gdn_prefill"] == "nki_wy_fused"
+
+    dep_4k = PROF.PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    pps = dep_4k.pool_profiles()
+    assert len(pps) == 3 and pps[0][1].prefill_buckets == (4096,) and pps[1][1].prefill_buckets == (4096,)
+
+    # Reject non-multiple of tp * Tw = 2048
+    with pytest.raises(ValueError, match="multiple"):
+        CFG_MOD.EngineConfig(**(p4k.engine_kwargs() | {"prefill_buckets": (2560,)}))
+
+    # 2. Full 48-layer + MTP + MTP_FRONT_KEY coarse-region structure, check_regions (j231), and B05 liveness audit!
+    cfg = SimpleNamespace(
+        hidden_size=2560, hc_count=4, rms_norm_eps=1e-6,
+        gdn_num_k_heads=16, gdn_num_v_heads=48, gdn_k_dim=128, gdn_v_dim=128, gdn_conv_kernel=4,
+        eos_token_id=248044, ngram_size=3, heads_per_ngram=8, ple_conv_dilation=2, ple_conv_state_len=4,
+    )
+    weights = {
+        "layers": {
+            i: ({"kind": "qsa"} if (i + 1) % 4 == 0 else ({"kind": "gdn", "ple": {}} if i == 1 else {"kind": "gdn"}))
+            for i in range(48)
+        },
+        "mtp": {"kind": "qsa"},
+    }
+    st_tgt = PG.build_stages(ecfg_4k, cfg, weights, "prefill")
+    st_mtp = PG.build_mtp_stages(ecfg_4k, cfg, weights, "mtp_prefill")
+    st_mfront = PG.build_mtp_stages(ecfg_4k, cfg, weights, "mtp_prefill", front_only=True)
+
+    coll_kinds = {"all_gather", "reduce_scatter", "all_reduce", "all_to_all"}
+    expected_counts = {  # (target, MTP, MTP front-only) regions; a28bb868 with j754's env builds the same
+        "layer": (111, 7, 2),
+        "gdn_layer": (75, 7, 2),
+    }
+    for g, (exp_t, exp_m, exp_mf) in expected_counts.items():
+        regs_t = PG.group_regions(st_tgt, g, final_outputs=("next_ids", "L47.out"))
+        regs_m = PG.group_regions(st_mtp, g, final_outputs=("mtp.next_ids",))
+        regs_mf = PG.group_regions(st_mfront, g, final_outputs=("mtp.next_ids",))
+        assert (len(regs_t), len(regs_m), len(regs_mf)) == (exp_t, exp_m, exp_mf), (
+            g, len(regs_t), len(regs_m), len(regs_mf))
+        V2.check_regions(regs_t)
+        V2.check_regions(regs_m)
+        V2.check_regions(regs_mf)
+        # Preserve split-DP final head seg 0 | seg 1 cut and MTP split_front NCC_ISCH907 cut!
+        assert any(s.name == "lm_head.ag" for s in regs_t[-1].stages)
+        assert not any(s.name == "lm_head" for s in regs_t[-1].stages)
+        assert len(regs_mf) == 2 and any(s.name == "Lmtp.qsa_front" for s in regs_mf[1].stages)
+        # Strict B05 collective liveness check on EVERY region: no collective output read at/after a later collective!
+        for r in regs_t + regs_m + regs_mf:
+            c_pos = [idx for idx, s in enumerate(r.stages) if s.kind in coll_kinds]
+            for j in range(len(c_pos) - 1):
+                outs_c = set(r.stages[c_pos[j]].writes)
+                later_reads = {rd for s in r.stages[c_pos[j + 1]:] for rd in s.reads}
+                assert not (outs_c & later_reads), f"B05 violation in {g} region {r.name}: {outs_c & later_reads}"
 
 
 # The served opts (engine/config.moe_v24_opts): the chunk-tail output at EP16 (the served pools), flat elsewhere.

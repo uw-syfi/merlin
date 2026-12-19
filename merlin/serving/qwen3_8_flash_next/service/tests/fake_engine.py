@@ -142,36 +142,76 @@ def fake_alloc(group: int = 0, **cfg) -> Alloc:
     return Alloc(FakeConfig(**cfg), TEXT_CFG, group)
 
 
-class FakeStager:
-    """host_kv.RestoreStager's interface over deferred fake fills: one fill per piece, no pacing."""
+class FakePlaneStager:
+    """host_kv.RestoreStager (plan 87's host-plane worker) over deferred fake fills: a host-plane worker stages each
+    fill (stage_s of sleep: the gather / decode / H2D), a piece applies the fills the worker finished, in
+    order, never waiting for it; drain(upto) waits (the launch thread's scatter launches) for the fills up to fill
+    `upto` (plan 87 multi-step: the rest go on in the next step). A failing stage (fail_at: the restore index) raises
+    on the worker, and the launch thread's next piece / drain raises HostPlaneError."""
 
-    def __init__(self):
-        self.q = []
-        self.stats = dict(restores=0, slices=0, steps=0, pieces=0)
+    added_by = None  # plan 111: the per-group tally ({} on a group-local stager: FakeEngine.stager_local)
+
+    def __init__(self, stage_s=0.0, fail_at=None):
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.host_plane import HostPlane
+
+        self.stage_s, self.fail_at = stage_s, fail_at
+        self.plane = HostPlane(name="fake-host-plane")
+        self.staging = []
+        self.added = self.issued = 0
+        self.carried = 0  # fills still staged at a step boundary (multi-step restores)
+        self.stats = dict(restores=0, slices=0, steps=0, pieces=0, slices_late=0, ready_wait_s=0.0,
+                          worker_busy_s=0.0)
 
     @property
     def pending(self):
-        return bool(self.q)
+        return bool(self.staging)
 
-    def add(self, fn):
-        self.q.append(fn)
+    @staticmethod
+    def _stage(fn, stage_s, fail):
+        if stage_s:
+            time.sleep(stage_s)
+        if fail:
+            raise RuntimeError("fake restore stage failed")
+        return fn
+
+    def add(self, fn, group=None):
+        k = self.stats["restores"]
+        self.staging.append(self.plane.submit(self._stage, fn, self.stage_s, k == self.fail_at, name=f"fake {k}"))
         self.stats["restores"] += 1
+        self.added += 1
+        if self.added_by is not None:
+            self.added_by[group] = self.added
 
     def new_step(self):
+        self.carried += len(self.staging)
         self.stats["steps"] += 1
 
     def tick(self):
         self.stats["pieces"] += 1
 
     def piece(self, paced=True):
-        if self.q:
-            self.q.pop(0)()
+        self.plane.check()
+        while self.staging and (self.staging[0].done or not paced):
+            job = self.staging.pop(0)
+            t = time.perf_counter()
+            fn = self.plane.result(job)
+            if not paced:
+                self.stats["ready_wait_s"] += time.perf_counter() - t
+                self.stats["slices_late"] += 1
+            fn()
             self.stats["slices"] += 1
-        return bool(self.q)
+            self.issued += 1
+            if not paced:
+                break
+        self.stats["worker_busy_s"] = self.plane.stats["busy_s"]
+        return self.pending
 
-    def drain(self):
-        while self.q:
+    def drain(self, upto=None):
+        while self.staging and (upto is None or self.issued < upto):
             self.piece(paced=False)
+
+    def close(self):
+        self.plane.close()
 
 
 class FakeEngine:
@@ -205,6 +245,7 @@ class FakeEngine:
         self.host_units = [[0] * ecfg.kv_shards for _ in range(self.n_groups)]
         self.host_peak = 0
         self.host_restores = 0
+        self.census_out: list = []  # plan 99: finished census comparisons (group, sid, blocks, equal, differing)
 
     # ---- bookkeeping
     def _alloc_state(self):
@@ -441,7 +482,7 @@ class FakeEngine:
         for gb, hb in pairs:
             assert hb not in hbk and gb in self.kv[group], (hb, gb)
             assert self.allocs[group].refcount(gb) >= 1, f"spill of free block {gb}"
-            hbk[hb] = (gb % S, self.kv[group][gb])
+            self._host_copy(group, gb, hb)
             units[gb % S] += 1
         if state is not None:
             handle, hs = state
@@ -455,6 +496,11 @@ class FakeEngine:
         self._record(dict(op="host_spill", group=group, pairs=[list(p) for p in pairs],
                           state=None if state is None else list(state)))
 
+    def _host_copy(self, group, gb, hb):
+        """A spill copy of block gb into host block hb (pd_fake_engine's P/D fake also copies its per-position
+        values)."""
+        self.host_blocks[group][hb] = (gb % self.ecfg.kv_shards, self.kv[group][gb])
+
     def host_free(self, group, hbs, hss):
         hbk, hst, units = self.host_blocks[group], self.host_states[group], self.host_units[group]
         for hb in hbs:
@@ -467,14 +513,38 @@ class FakeEngine:
         assert all(u >= 0 for u in units), units
         self._record(dict(op="host_free", group=group, hbs=list(hbs), hss=list(hss)))
 
+    def host_census_compare(self, group, sid, pairs):
+        """Engine.host_census_compare (plan 99): the own group's sampled duplicate blocks against their twins, here
+        their lineage bits (every shard: the fake holds them all), done at once; differing "bytes" = differing
+        blocks."""
+        if group != self.own:
+            return
+        hbk = self.host_blocks[group]
+        got = [(hbk[a][1], hbk[b][1]) for a, b in pairs if a in hbk and b in hbk]
+        eq = sum(x == y for x, y in got)
+        self.census_out.append((group, sid, len(got), eq, len(got) - eq))
+        self._record(dict(op="host_census_compare", group=group, sid=sid, pairs=[list(p) for p in pairs]))
+
+    def host_census_drain(self):
+        out = list(self.census_out)
+        self.census_out.clear()
+        return out
+
     def host_stager(self):
         """Engine.host_stager: with FLASHNEXT_PD_ASYNC_RESTORE=1 and a host tier, new_request_host defers its block
-        copies to FakeStager pieces (a window that read the blocks before them would read other bits)."""
+        copies to FakePlaneStager's worker: a window that read the blocks before them would read other bits."""
         if os.environ.get("FLASHNEXT_PD_ASYNC_RESTORE") != "1" or not self.host_cap:
             return None
         if getattr(self, "stager", None) is None:
-            self.stager = FakeStager()
+            self.stager = FakePlaneStager(stage_s=self.restore_stage_s)
+            if self.stager_local:
+                self.stager.added_by = {}
         return self.stager
+
+    restore_stage_s = 0.0  # FakePlaneStager's per-fill worker time (tests of the drain's wait set it)
+    # plan 111: the stager queues only this rank's own group's fills (with the per-group tally), as an engine's
+    # split-layout RestoreStager does; the other groups' fills (the fake holds every group's KV) are done at admission
+    stager_local = False
 
     def new_request_host(self, group, rid, prefix):
         S = self.ecfg.kv_shards
@@ -485,8 +555,8 @@ class FakeEngine:
         r = al.new_request(rid)
         al.ensure_blocks(r, depth)
         kv, hbk = self.kv[group], self.host_blocks[group]
-        pairs = [(hbk[hb], gb, j) for j, (hb, gb) in enumerate(zip(prefix.hbs, r.blocks))]  # read the host now
         blocks = list(r.blocks[: depth // BLOCK])
+        pairs = [(hbk[hb], gb, j) for j, (hb, gb) in enumerate(zip(prefix.hbs, r.blocks))]  # read the host now
 
         def fill():
             for (shard, b), gb, j in pairs:
@@ -496,10 +566,10 @@ class FakeEngine:
                 "restored KV bits differ from the ones the restored state was computed with (lineage mix-up)"
 
         stager = getattr(self, "stager", None)
-        if stager is not None:
+        if stager is not None and (not self.stager_local or group == self.own):
             for gb in blocks:  # until the pieces run, the fresh blocks hold no bits
                 kv.pop(gb, None)
-            stager.add(fill)
+            stager.add(fill, group=group)
         else:
             fill()
         r.seq_len = depth

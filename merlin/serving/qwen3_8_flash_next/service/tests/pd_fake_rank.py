@@ -23,7 +23,7 @@ def pd_fake_rank_entry(spec: RankSpec) -> None:
     prepare_rank_process(spec)
     from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import _worker
 
-    _worker(pd_fake_rank_main, spec.rank, list(spec.cores), spec.gloo_port, spec)
+    _worker(pd_fake_rank_main, spec.rank, list(spec.cores), spec.gloo_port, spec, root=spec.work_root)
 
 
 def _hang_after(eng, method: str, after: int, log) -> None:
@@ -58,6 +58,14 @@ def pd_fake_rank_main(rank: int, world: int, spec: RankSpec) -> None:
                                "blocks [24001]")
 
         eng.decode_pool_check = bad_pool_check
+
+    if opts.get("lookahead") and spec.role == "decode":  # plan 68's lookahead loop: the fake has the engine's halves
+        ecfg.decode_chain = "block"
+
+        def lookahead_self_test(log=print):
+            return dict(passed=True, fake=True, steps=0, prep=dict(eng.lookahead_stats), sync_equal=True)
+
+        eng.lookahead_self_test = lookahead_self_test
 
     def mtp_selftest(eng, log=None):
         rep = dict(fake=True, groups=eng.n_groups)

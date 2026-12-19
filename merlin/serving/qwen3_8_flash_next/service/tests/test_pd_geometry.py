@@ -131,6 +131,26 @@ def test_served_pd_profile_warmup_programs_build():
             assert ["prefill", 512, 16384] in v["shapes"]  # the MTP self-test's prefill shape
 
 
+def test_200m_window_prefill_pool_warmup_programs_build():
+    """A 200M prefill pool on the window union back (PD_PREFILL_4C_MTP_FP8KV, AGENTX_PD16_200M_B24_K3's) with
+    PD_PREFILL_200M_MODES: its MTP window step also as the 262,144 bucket's split back (mtp_split_back: a region per
+    key half and window) and plan 81's front-only MTP step (mtp_front_only: the MTP step's front regions, no back /
+    MoE / head)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.pd_rank import role_shapes
+
+    cfg, _ = G.text_config()
+    prof = PROFILES["AGENTX_PD16_200M_B24_K3"].pool_profile("prefill")
+    ecfg = EngineConfig(**prof.engine_kwargs())
+    assert ecfg.mtp_split_back and ecfg.mtp_front_only and ecfg.impls["qsa_prefill_attn"] == "union_pd"
+    res = G.role_programs(ecfg, cfg, role_shapes(prof, "prefill", 32))
+    assert res["errors"] == [], res["errors"][:2]
+    n = {tuple(b["key"]): b["regions"] for b in res["built"]}
+    assert set(n) == {("prefill", 1), ("mtp_prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1, "h2"),
+                      ("mtp_prefill", 1, "front")}, n
+    W = max(ecfg.prefill_buckets) // ecfg.prefill_window
+    assert n[("mtp_prefill", 1, "h2")] == n[("mtp_prefill", 1)] + 2 * W - 1, n
+    assert 0 < n[("mtp_prefill", 1, "front")] < n[("mtp_prefill", 1)], n
 
 
 def test_unbuildable_program_fails_the_gate(monkeypatch):
@@ -151,3 +171,27 @@ def test_unbuildable_program_fails_the_gate(monkeypatch):
     assert all(d["field"] == "program" and d["error"] == "KeyError: 'fused_decode'" for d in res["diff"])
 
 
+def test_prep_pair_warmup_programs_build(monkeypatch):
+    """Plan 104 on the served prefill pools (AGENTX_PD16_200M_B24_K3_T4096: the V2.7 union back at T 4096, W 8, a pair
+    shape): every prefill program builds and every union back reads the pair's tp_rank (K_PREP_V2 split between the
+    two TP ranks of a kv_shard over the TP group's all-gather; no process group of its own)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as V2
+    from merlin.serving.qwen3_8_flash_next.service.pd_rank import role_shapes
+
+    cfg, _ = G.text_config()
+    prof = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"].pool_profile("prefill")
+    build, backs = prog.build_stages, []
+
+    def spy(*a, **kw):
+        st = build(*a, **kw)
+        backs.extend(s for s in st if s.name.endswith(".qsa_back"))
+        return st
+
+    monkeypatch.setattr(prog, "build_stages", spy)
+    ecfg = EngineConfig(**prof.engine_kwargs())
+    assert V2.prep_pair_active(ecfg) and V2.prep_pair_trim_ok(4096, 4096 // ecfg.prefill_window)
+    res = G.role_programs(ecfg, cfg, role_shapes(prof, "prefill", 32))
+    assert res["errors"] == [] and ["prefill", 1] in [b["key"] for b in res["built"]], res["errors"][:2]
+    assert len(backs) == 12 and all("tp_rank" in s.reads for s in backs), len(backs)

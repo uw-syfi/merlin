@@ -4,7 +4,8 @@ the model's tokenizer through transformers in background threads, which may impo
 Lifecycle: parse args -> own SIGTERM/SIGINT -> become child subreaper -> bind the HTTP socket -> spawn the profile's
 engine groups (`Group`: replicas x world rank processes, or a P/D deployment's pools) on the given cores -> serve
 HTTP on one asyncio loop while monitoring every rank (a startup that makes no progress for the profile's stall limit
-fails; in a P/D deployment a pool whose leader stops reporting while it holds work fails too) -> on SIGTERM (or a
+fails; in a P/D deployment a pool whose leader stops reporting while it holds work fails too; either first takes a
+rank dump: every rank's flight record and stack, flight.py, under LOG_DIR/service/stalls/) -> on SIGTERM (or a
 fatal rank death): stop listening, join every rank (SIGKILL after a grace period), stop multiprocessing's resource
 tracker, kill and reap every remaining descendant, write logs, os._exit(code). The exit codes are documented in
 lifecycle.py/README.
@@ -16,6 +17,15 @@ replicas (role "colocated", the profile's engine). A P/D profile (`profiles.Agen
 group per pool (prefill0, prefill1, decode), each with its own engine profile; the supervisor then also owns the
 hand-off arenas (pd_arena.create: one memfd per TP rank, mapped here, counted in the service's PSS) and runs the
 router (pd_runtime.PDRouter) on its event loop between the frontend and the pools' leaders.
+
+Rank environment (rank_env): a P/D profile's switches that rank processes read from their environment
+(profiles.RANK_ENV) are exported while the ranks spawn; a variable the service was started with wins.
+
+GC (plan 116, the deployment's supervisor_gc or FLASHNEXT_SUPERVISOR_GC; default off: CPython's collector as is):
+"freeze" collects and freezes, once at ready and before the first request (the frontend answers 503 until then),
+everything start-up built (supervisor_gc, freeze_for_serving), and raises CPython's generation-2 threshold (full
+collections every 100 generation-1 collections instead of 10): j688's supervisor ran a full collection every ~11
+generation-1 collections, 20 in the scored window, 0.46 -> 1.67 s each (22.3 s of event-loop stall in 930 s).
 """
 
 from __future__ import annotations
@@ -23,6 +33,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import gc
 import hashlib
 import json
 import multiprocessing as mp
@@ -37,7 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import host_budget, lifecycle, numa_place, procutil
+from . import cpu_diag, flight, host_budget, lifecycle, numa_place, procutil
 from .frontend import STREAM_LIMIT, Frontend
 from .profiles import PROFILES, comm_port, free_port, replica_cores, service_cores
 from .replica import RankSpec
@@ -52,6 +63,8 @@ SWEEP_MIN_S = 3.0            # always keep this much of the budget for the final
 DEATH_SIGNAL_GRACE_S = 2.0   # a rank death right after a group SIGTERM is a shutdown, not a crash
 MONITOR_PERIOD_S = 0.2
 ENV_PREFIXES = ("NEURON_", "FLASHNEXT_", "OMP_NUM_THREADS", "PYTHONPATH", "MASTER_")
+SUPERVISOR_GC_ENV = "FLASHNEXT_SUPERVISOR_GC"  # plan 116: "freeze" / "freeze:<n>" at ready (default off)
+SUPERVISOR_GC_THRESHOLD2 = 100  # "freeze": a full collection every 100 generation-1 collections (CPython's: 10)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -133,6 +146,83 @@ class Group:
         return sorted({c // 4 for c in self.cores})
 
 
+def supervisor_gc(env=None, default: int | None = None) -> int | None:
+    """The generation-2 threshold freeze_for_serving sets at ready, None when off: FLASHNEXT_SUPERVISOR_GC when the
+    environment sets it, even to "" (an override, as rank_env treats the ranks' switches): "" / "0" / "off" (off) or
+    "freeze" / "freeze:<n>" (threshold n, default SUPERVISOR_GC_THRESHOLD2); else `default` (the deployment
+    profile's supervisor_gc)."""
+    v = (os.environ if env is None else env).get(SUPERVISOR_GC_ENV)
+    if v is None:
+        return default
+    v = v.strip()
+    if v in ("", "0", "off"):
+        return None
+    mode, sep, n = v.partition(":")
+    t2 = (int(n) if n.strip().isdigit() else 0) if sep else SUPERVISOR_GC_THRESHOLD2
+    if mode.strip() != "freeze" or t2 < 1:
+        raise ValueError(f"{SUPERVISOR_GC_ENV}={v!r}: '', '0', 'off', 'freeze' or 'freeze:<n >= 1>'")
+    return t2
+
+
+@contextlib.contextmanager
+def rank_env(profile, log=None):
+    """While the caller spawns rank processes (spawn context: each child execs with this environment), os.environ holds
+    the profile's rank switches (AgentXPD16Profile.rank_env, profiles.RANK_ENV) that it does not already hold: a
+    variable the service was started with wins. Afterwards os.environ is as before (this process's own consumers take
+    the profile's fields as parameters). Yields what the ranks get: the profile's values and the overrides."""
+    want = profile.rank_env() if hasattr(profile, "rank_env") else {}
+    added = {k: v for k, v in want.items() if k not in os.environ}
+    held = {k: os.environ[k] for k in want if k not in added}
+    os.environ.update(added)
+    if want and log is not None:
+        log(f"rank environment from the profile: {json.dumps(added)}" + (
+            f"; the service's own environment overrides {json.dumps(held)}" if held else ""))
+    try:
+        yield dict(added, **held)
+    finally:
+        for k in added:
+            os.environ.pop(k, None)
+
+
+def host_fallbacks(info: dict) -> list:
+    """A P/D pool's ready report: the native host paths it serves without (its leader's): the shared-memory ring
+    (Gloo instead) and the native tries or tiers (the Python ones; the same decisions), each with its reason."""
+    pd = info.get("pd") or {}
+    out = []
+    ring = pd.get("shm_ring") or {}
+    if ring.get("transport") == "gloo":
+        out.append(f"shm ring -> Gloo ({(ring.get('self_test') or {}).get('error') or 'another rank failed'})")
+    for key in ("native_trie", "native_tier"):
+        nat = pd.get(key) or {}
+        if nat.get("backend") == "py":
+            out.append(f"{key} -> Python ({nat.get('fallback')})")
+    return out
+
+
+def freeze_for_serving(threshold2: int, *, streams: int, requests: int) -> dict:
+    """FLASHNEXT_SUPERVISOR_GC=freeze, once at ready: a full collection (start-up's garbage is freed, not frozen), then
+    gc.freeze() (every object start-up built moves to the permanent generation: full collections stop scanning it;
+    reference counting still frees what is dropped later), the frozen objects counted once here (gc.get_freeze_count
+    walks the permanent generation: no stats path calls it) and CPython's generation-2 threshold set to `threshold2`.
+    `streams` / `requests`: the frontend's streams and the router's requests now; with any (serving has begun) it
+    freezes nothing (a request's objects would never be collected if they later formed garbage cycles). Returns the
+    record (the log line, provenance.json)."""
+    was = list(gc.get_threshold())
+    if streams or requests:
+        return dict(mode="freeze", skipped=f"{streams} streams, {requests} requests at the freeze", threshold=was)
+    t0 = time.perf_counter()
+    collected = gc.collect()
+    t1 = time.perf_counter()
+    gc.freeze()
+    t2 = time.perf_counter()
+    frozen = gc.get_freeze_count()
+    t3 = time.perf_counter()
+    gc.set_threshold(was[0], was[1], threshold2)
+    return dict(mode="freeze", collected=collected, frozen=frozen, collect_ms=round(1e3 * (t1 - t0), 1),
+                freeze_ms=round(1e3 * (t2 - t1), 1), count_ms=round(1e3 * (t3 - t2), 1), threshold_was=was,
+                threshold=list(gc.get_threshold()), streams=streams, requests=requests)
+
+
 def write_json(path: Path, value) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(value, indent=2, default=str) + "\n")
@@ -155,6 +245,8 @@ class Supervisor:
         self.options = options
         self.arenas = []  # P/D: the hand-off arenas (pd_arena.Arena), owned by this process
         self.ple_rings = {}  # P/D: group index -> its PLE ring memfds (pd_arena.create_rings), one per DP group
+        self.slab = None  # P/D, FLASHNEXT_PROMPT_SLAB=1 (plan 121): the prompt slab (prompt_slab.PromptSlab)
+        self.shm_rings = {}  # P/D, FLASHNEXT_SHM_RING (plan 121): group index -> its pool's control ring (shm_ring)
         self.router = None  # P/D: pd_runtime.PDRouter
         self.numa = numa_place.ServicePlacement(False, "not planned")  # P/D: NUMA placement (numa_place)
         self.arena_place = None  # P/D: numa_place.ArenaPlacement (its prefault runs while the ranks load)
@@ -164,9 +256,12 @@ class Supervisor:
         self.exit_code: int | None = None
         self.failure: dict | None = None
         self.procs: list[tuple[RankSpec, mp.process.BaseProcess]] = []
+        self.work_root: str | None = None  # the ranks' working folders' folder (launch.make_work_root; plan 145)
         self.inboxes, self.outboxes = [], []
         self.phases = None
         self.beats = None  # shared double array: last startup progress (unix time) of every rank
+        self.flight = None  # shared flight.FlightSlot array: every rank's flight record (flight.py)
+        self.stall_dumps = 0
         self.sock = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.stop_event: asyncio.Event | None = None
@@ -174,6 +269,9 @@ class Supervisor:
         self.ready: list[dict | None] = [None] * self.replicas
         self.t_ready: float | None = None
         self.deaths: list[dict] = []  # rank deaths in the order observed (watcher thread)
+        self.gc_threshold2: int | None = None  # the profile's supervisor_gc (supervisor_gc; run() reads it)
+        self.ranks_env: dict = {}  # P/D: what rank_env exported to the ranks (provenance)
+        self.gc_info: dict | None = None  # freeze_for_serving's record
 
     def log(self, msg: str) -> None:
         print(f"[{time.time() - self.t0:7.1f}s service] {msg}", flush=True)
@@ -239,9 +337,21 @@ class Supervisor:
         # the prefill pools' PLE step-row rings (ple_host.SharedEmbed): one empty memfd per DP group of tp ranks
         self.ple_rings = {g.index: pd_arena.create_rings(g.world // tp, f"flashnext-ple-{g.name}-g")
                           for g in self.groups if g.role == "prefill" and g.world % tp == 0}
+        from . import prompt_slab
+
+        # plan 121: prompts travel by reference through one host-wide uint32 slab (the profile's prompt_slab)
+        if prompt_slab.slab_of(default=getattr(self.profile, "prompt_slab", None)):
+            self.slab = prompt_slab.PromptSlab(prompt_slab.slab_bytes(), hold=prompt_slab.hold_s())
+        from . import shm_ring
+
+        # plan 121: each pool's exchange and agree through its shared-memory ring (the profile's shm_ring)
+        if shm_ring.ring_parts(default=getattr(self.profile, "shm_ring", None)):
+            self.shm_rings = {g.index: shm_ring.create(g.world, f"flashnext-ring-{g.name}") for g in self.groups}
 
     def spawn(self) -> None:
-        with host_budget.malloc_policy(self.profile, log=self.log):  # plan 67: the ranks exec with it
+        # plan 67: the ranks exec with the malloc policy; and with the profile's switches (rank_env)
+        with host_budget.malloc_policy(self.profile, log=self.log), rank_env(self.profile, log=self.log) as env:
+            self.ranks_env = env
             self._spawn()
 
     def _spawn(self) -> None:
@@ -249,13 +359,21 @@ class Supervisor:
         n = sum(g.world for g in self.groups)
         self.phases = ctx.RawArray("i", n)
         self.beats = ctx.RawArray("d", [time.time()] * n)
+        self.flight = flight.make_slots(ctx, n)
         for _ in self.groups:
             self.inboxes.append(ctx.Queue())
             self.outboxes.append(ctx.Queue())
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import make_work_root
+
         from . import pd_arena
 
         handles = tuple(pd_arena.handles(self.arenas)) if self.arenas else None
         rings = {k: tuple(pd_arena.handles(v)) for k, v in self.ple_rings.items()}
+        slab = self.slab.handle() if self.slab is not None else None
+        shm = {k: pd_arena.handles([v])[0] for k, v in self.shm_rings.items()}
+        # each rank's working folder is made inside it (launch._worker); shutdown removes it after reaping the ranks
+        # (they end on SIGTERM / SIGKILL, so they cannot remove their own)
+        self.work_root = make_work_root("svc")
         for g in self.groups:
             k = g.index
             for r in range(g.world):
@@ -266,7 +384,9 @@ class Supervisor:
                                 inbox=self.inboxes[k] if r == 0 else None,
                                 outbox=self.outboxes[k] if r == 0 else None, options=self.options,
                                 role=g.role, pool=g.name, profile_obj=g.profile if self.pd else None,
-                                arenas=handles, placement=self.numa.rank(g.cores[r]), ple_rings=rings.get(k))
+                                arenas=handles, placement=self.numa.rank(g.cores[r], role=g.role),
+                                ple_rings=rings.get(k), flight=self.flight, prompt_slab=slab,
+                                shm_ring=shm.get(k), work_root=self.work_root)
                 p = ctx.Process(target=self.rank_target, args=(spec,), name=f"flashnext-{g.name}-r{r}")
                 p.start()
                 self.procs.append((spec, p))
@@ -289,7 +409,8 @@ class Supervisor:
                            rank_pids=[p.pid for spec, p in self.procs if spec.replica == g.index],
                            engine=self.ready[g.index]) for g in self.groups],
             arenas=[dict(index=a.index, bytes=a.nbytes, fd=a.fd) for a in self.arenas],
-            router=self.router.stats() if self.router is not None else None,
+            router=self.router.stats() if self.router is not None else None, supervisor_gc=self.gc_info,
+            rank_env=self.ranks_env,
             supervisor_pid=os.getpid(), pgid=os.getpgrp(), host=self.args.host, port=self.args.port,
             argv=sys.argv, cwd=os.getcwd(), python=sys.executable, python_version=sys.version,
             python_flags=dict(isolated=sys.flags.isolated, ignore_environment=sys.flags.ignore_environment,
@@ -314,6 +435,7 @@ class Supervisor:
             self.fail(lifecycle.EXIT_FRONTEND, f"cannot listen on {self.args.host}:{self.args.port}: {e}")
             return self.exit_code
         try:
+            self.gc_threshold2 = supervisor_gc(default=getattr(self.profile, "supervisor_gc", None))
             self.place()
         except (ValueError, KeyError) as e:
             self.fail(lifecycle.EXIT_CONFIG, str(e))
@@ -332,7 +454,10 @@ class Supervisor:
                  + (f"; {len(self.arenas)} hand-off arenas of {self.arenas[0].nbytes / 1e9:.1f} GB"
                     if self.arenas else "")
                  + (f"; PLE ring memfds per prefill pool: {[len(v) for v in self.ple_rings.values()]}"
-                    if self.ple_rings else ""))
+                    if self.ple_rings else "")
+                 + (f"; prompt slab of {self.slab.nbytes / 2**30:.1f} GiB (hold {self.slab.hold:.0f} s)"
+                    if self.slab is not None else "")
+                 + (f"; shm rings of {len(self.shm_rings)} pools" if self.shm_rings else ""))
         try:
             self.spawn()
         except Exception as e:  # noqa: BLE001
@@ -346,6 +471,7 @@ class Supervisor:
         if self.stop_signal is not None:
             self.log("stop requested during startup")
             return lifecycle.EXIT_OK
+        cpu_diag.start(self.log_dir, "supervisor")  # FLASHNEXT_CPU_DIAG=1 only (after the spawns)
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         try:
@@ -368,10 +494,12 @@ class Supervisor:
 
             self.router = PDRouter(self.profile, self.groups, self.arenas, self.inboxes, log=self.log,
                                    fail=lambda msg, **kw: self.fail(lifecycle.EXIT_INTERNAL, msg, **kw),
-                                   options=self.options)
+                                   options=self.options, on_stall=self.rank_dump)
             self.router.arena_top = dict(self.numa.arena_top)  # a prefill pool on the high half's node: top first
+            self.router.arena_chip_top = dict(self.numa.arena_chip_top)  # 1x8P multi-node pool: per-chip NUMA half
             self.router.numa = self.numa.report()
             self.frontend = Frontend(self.profile, [self.router.inbox], self.log_dir, log=self.log)
+            self.router.slab = self.frontend.slab = self.slab  # plan 121 (None: prompts inline)
             self.router.attach(self.frontend, loop)
         else:
             self.frontend = Frontend(self.profile, self.inboxes, self.log_dir, log=self.log)
@@ -388,6 +516,8 @@ class Supervisor:
         loop.create_task(self._watch_startup())
         if self.router is not None:
             loop.create_task(self.router.watch(self.stop_event))
+        if cpu_diag.get() is not None:
+            loop.create_task(cpu_diag.loop_lag(self.stop_event))
         await self.stop_event.wait()
         server.close()
         return self.exit_code if self.exit_code is not None else lifecycle.EXIT_OK
@@ -426,11 +556,42 @@ class Supervisor:
         return self.exit_code is not None or self.stop_signal is not None or (
             self.stop_event is not None and self.stop_event.is_set())
 
+    def rank_dump(self, reason: str, dump: dict | None = None) -> dict:
+        """On a stall (the router's watchdog, the startup watchdog): every rank's flight record, then every live
+        rank's stack (faulthandler on SIGUSR1; py-spy when on the PATH), written with the router's dump to
+        LOG_DIR/service/stalls/stall_<n>.json. Returns a summary for the log: the file, each pool's leader flight
+        record and the ranks whose flight record says they wait on the device. Blocks for at most a few seconds
+        (FAULTHANDLER_WAIT_S, plus PYSPY_BUDGET_S with py-spy)."""
+        self.stall_dumps += 1
+        n = self.stall_dumps
+        specs = [(self.groups[s.replica].name, s.rank, s.index) for s, _ in self.procs]
+        records = flight.read_slots(self.flight, specs)
+        live = [(self.groups[s.replica].name, s.rank, p.pid) for s, p in self.procs  # registered: SIGUSR1 dumps
+                if p.exitcode is None and self.phases[s.index] >= lifecycle.PHASE_SPAWNED]
+        stacks = flight.dump_stacks(self.log_dir, live, f"stall dump {n}: {reason}")
+        path = self.log_dir / "stalls" / f"stall_{n}.json"
+        with contextlib.suppress(Exception):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, dict(n=n, reason=reason, unix=time.time(), router=dump, flight=records, stacks=stacks))
+        lead = {r["pool"]: {k: r[k] for k in ("step", "stage", "stage_age_s", "B", "C", "launches", "region",
+                                              "launch_age_s", "wait", "waiting", "wait_s", "note")}
+                for r in records if r["rank"] == 0}
+        waiting = sorted({r["pool"] for r in records if r["waiting"] and (r["wait_s"] or 0) > 1.0})
+        dumped = sum(1 for r in stacks["ranks"] if r.get("stack_bytes"))
+        self.log(f"stall dump {n} -> {path}: stacks {dumped}/{len(live)} live ranks in {stacks['s']} s "
+                 f"(py-spy {stacks['pyspy']}); waiting on the device > 1 s: {waiting}; leaders {json.dumps(lead)}")
+        return dict(file=str(path), leaders=lead, device_wait_pools=waiting, stacks_dumped=dumped,
+                    live_ranks=len(live), pyspy=stacks["pyspy"])
+
     def _on_leader_message(self, k: int, msg) -> None:
+        D = cpu_diag.get()
+        t0 = time.perf_counter() if D is not None else 0.0
         try:
             self._dispatch_leader_message(k, msg)
         except Exception as e:  # noqa: BLE001 - logged here: asyncio's callback handler would hide it from the log
             self.log(f"leader message of group {k} failed: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+        if D is not None:
+            D.add(f"loop.leader_msg.{msg[0] if isinstance(msg, tuple) and msg else '?'}", time.perf_counter() - t0)
 
     def _dispatch_leader_message(self, k: int, msg) -> None:
         kind, items, t = msg
@@ -463,7 +624,8 @@ class Supervisor:
         else:
             self.frontend.set_ready_info(k, info)
         self.log(f"{g.name} ({g.role}) ready: {info.get('n_groups')} DP groups, warm-up "
-                 f"{info.get('warmup_s', 0):.0f}s, {len(info.get('shapes') or [])} shapes, leader pid {info.get('pid')}")
+                 f"{info.get('warmup_s', 0):.0f}s, {len(info.get('shapes') or [])} shapes, leader pid {info.get('pid')}"
+                 + "".join(f"; FALLBACK {x}" for x in host_fallbacks(info)))
         if all(r is not None for r in self.ready):
             self.t_ready = time.time()
             if self.router is not None:
@@ -471,6 +633,11 @@ class Supervisor:
                     self.router.numa["arenas"] = self.arena_place.join()
                 self._host_guard()
                 self.router.start_serving()
+            # plan 116 (supervisor_gc): start-up's heap, frozen once, before the first request
+            if self.gc_threshold2 is not None and self.gc_info is None:
+                self.gc_info = freeze_for_serving(self.gc_threshold2, streams=len(self.frontend.streams),
+                                                  requests=len(self.router.reqs) if self.router is not None else 0)
+                self.log(f"supervisor gc: {json.dumps(self.gc_info)}")
             self.frontend.ready = True
             self.log(f"service ready after {self.t_ready - self.t0:.0f}s (all {self.replicas} replica(s) loaded and "
                      "warmed)")
@@ -518,6 +685,9 @@ class Supervisor:
             if stalled and self.t_ready is None:
                 idle, spec = max(stalled, key=lambda x: x[0])
                 phase = lifecycle.PHASE_NAMES.get(self.phases[spec.index], "?")
+                with contextlib.suppress(Exception):  # where every rank is (flight records, stacks) before failing
+                    self.rank_dump(f"startup stalled: rank {spec.rank} of {self.groups[spec.replica].name} idle "
+                                   f"{idle:.0f}s in phase {phase}")
                 self.fail(lifecycle.exit_code_for_phase(self.phases[spec.index]),
                           f"startup stalled: rank {spec.rank} of {self.groups[spec.replica].name} (core "
                           f"{spec.cores[spec.rank]}) made no progress for {idle:.0f}s in phase {phase} (limit "
@@ -571,6 +741,9 @@ class Supervisor:
         if self.stop_signal is not None or self.stop_event.is_set():
             return
         first = self.deaths[0]
+        with contextlib.suppress(Exception):  # where the surviving ranks wait (an NRT execution timeout's peers)
+            self.rank_dump(f"rank {first['rank']} of {self.groups[first['replica']].name} exited with status "
+                           f"{first['exitcode']} in phase {first['phase']}")
         self.fail(lifecycle.exit_code_for_phase(first["phase_code"]),
                   f"rank {first['rank']} of replica {first['replica']} (pid {first['pid']}, core {first['core']}) "
                   f"exited with status {first['exitcode']} in phase {first['phase']}",
@@ -607,6 +780,11 @@ class Supervisor:
         procutil.run_multiprocessing_exit_finalizers()
         tracker = procutil.stop_resource_tracker(TRACKER_WAIT_S)
         sweep = procutil.sweep_descendants(max(deadline, time.monotonic() + SWEEP_MIN_S))
+        if self.work_root is not None:  # the ranks' working folders, now that the ranks and their children are stopped
+            from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import remove_work_root
+
+            with contextlib.suppress(Exception):
+                remove_work_root(self.work_root)
         record = dict(exit_code=code, exit_name=lifecycle.EXIT_NAMES.get(code), signal=self.stop_signal,
                       failure=self.failure, ranks_sigkilled=killed, ranks=ranks, resource_tracker=tracker,
                       sweep=sweep, frontend=self.frontend.counts if self.frontend else None,

@@ -271,6 +271,59 @@ def ple_short_conv_torch(x, weight, state, dilation: int = 3):
     return F.silu(y).to(x.dtype), full[..., T:, :]
 
 
+def ple_conv_windows_batched(conv_in_w, weight, pool, slot, n_valid, dilation: int = 3,
+                             barrier: Callable[[torch.Tensor], torch.Tensor] | None = None):
+    """Batched varlen-window dilated short conv + single pool gather/scatter (updates ``pool`` in place).
+
+    ``conv_in_w`` [W, Tw, C], ``weight`` [C, K], ``pool`` [S, Ls, C] (slot 0 = scratch), ``slot`` / ``n_valid`` [W].
+    Requires ``Tw >= Ls`` and the ``nki_wy`` window invariant (``Engine.prefill_windows``: any window continuing a
+    live non-zero slot immediately follows a full ``Tw``-token window of it). Matches ``wy_post_window_inputs``'s
+    ``cont`` / ``wr`` rule verbatim and avoids duplicate ``cat([state, conv_in])`` and ``W`` serial pool updates.
+    Returns ``conv`` [W, Tw, C] in ``conv_in_w.dtype``.
+    """
+    W, Tw, C = conv_in_w.shape
+    S, Ls, _ = pool.shape
+    K = weight.shape[1]
+    assert Ls == (K - 1) * dilation and Tw >= Ls, (Ls, K, dilation, Tw)
+    dev = conv_in_w.device
+    nvw = n_valid.reshape(-1).to(torch.int64).clamp(0, Tw)
+    slw = slot.reshape(-1).to(torch.int64).clamp(0, S - 1)
+    live = nvw > 0
+    if W > 1:
+        no = torch.zeros(1, dtype=torch.bool, device=dev)
+        cont = live & torch.cat([no, live[:-1]]) & torch.cat([no, slw[1:] == slw[:-1]]) & (slw != 0)
+        contn = torch.cat([cont[1:], no])
+    else:
+        cont = torch.zeros(W, dtype=torch.bool, device=dev)
+        contn = cont
+    wr = live & ~contn
+    wslot = torch.where(wr, slw, torch.zeros_like(slw))
+
+    cs_w = pool[slw].to(conv_in_w.dtype)  # [W, Ls, C]
+    if W > 1:
+        prev_tail = torch.cat([cs_w[:1], conv_in_w[:-1, Tw - Ls:].to(pool.dtype).to(conv_in_w.dtype)], dim=0)
+        init_state = torch.where(cont[:, None, None], prev_tail, cs_w)
+    else:
+        init_state = cs_w
+
+    full = torch.cat([init_state, conv_in_w], dim=1)  # [W, Ls + Tw, C]
+    wf = weight.float()
+    y = wf[:, 0] * full[:, 0:Tw, :].float()
+    for k in range(1, K):
+        y = y + wf[:, k] * full[:, k * dilation : k * dilation + Tw, :].float()
+    conv = F.silu(y).to(conv_in_w.dtype)
+
+    fl = Ls + Tw
+    idx = (torch.arange(W, device=dev, dtype=torch.int64)[:, None] * fl
+           + nvw[:, None]
+           + torch.arange(Ls, device=dev, dtype=torch.int64)[None, :]).reshape(-1)
+    new_state = full.reshape(W * fl, C).index_select(0, idx).view(W, Ls, C).to(pool.dtype)
+    if barrier is not None:
+        new_state = barrier(new_state)
+    pool[wslot] = new_state
+    return conv
+
+
 def ple_residual_torch(streams, gated, conv):
     """streams + bf16(gated + conv) (fork nvidia/ops/ple.py:425-434 rounding)."""
     inner = (gated.float() + conv.float()).to(streams.dtype)

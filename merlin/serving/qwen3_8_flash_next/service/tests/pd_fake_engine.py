@@ -34,7 +34,8 @@ from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
 from merlin.serving.qwen3_8_flash_next.neuron.engine.state import BLOCK, Alloc
 from merlin.serving.qwen3_8_flash_next.service.profiles import AgentXFP8Profile
 
-from .fake_engine import MASK, TEXT_CFG, FakeConfig, FakeEngine, _mix, fake_accept, fake_token, prompt_key
+from .fake_engine import (MASK, TEXT_CFG, UNIT_BYTES, FakeConfig, FakeEngine, _mix, fake_accept, fake_token,
+                          prompt_key)
 
 M31 = (1 << 31) - 1
 KMUL = 0x9E3779B97F4A7C15
@@ -177,12 +178,10 @@ class FakePDPrefillEngine(FakeEngine):
         return None if row is None else row[p % BLOCK]
 
     # ---- host tier: the per-position values travel with their blocks (FakeEngine moves the lineage bits)
-    def host_spill(self, group, pairs, state=None):
-        super().host_spill(group, pairs, state)
-        hv = self.host_vals.setdefault(group, {})
-        for gb, hb in pairs:
-            row = self.vals[group].get(gb)
-            hv[hb] = None if row is None else list(row)
+    def _host_copy(self, group, gb, hb):
+        super()._host_copy(group, gb, hb)
+        row = self.vals[group].get(gb)
+        self.host_vals.setdefault(group, {})[hb] = None if row is None else list(row)
 
     def host_free(self, group, hbs, hss):
         super().host_free(group, hbs, hss)
@@ -203,10 +202,10 @@ class FakePDPrefillEngine(FakeEngine):
                     vals[gb] = list(row)
 
         stager = getattr(self, "stager", None)
-        if stager is not None:  # deferred like the bits: no values in the fresh blocks until the pieces run
-            for gb, _ in rows:
+        if stager is not None and (not self.stager_local or group == self.own):  # deferred like the bits: no values
+            for gb, _ in rows:  # in the fresh blocks until the pieces run (plan 111's group-local stager: its own)
                 vals.pop(gb, None)
-            stager.add(fill)
+            stager.add(fill, group=group)
         else:
             fill()
         return r
@@ -221,6 +220,25 @@ class FakePDPrefillEngine(FakeEngine):
     def prefill_windows(self, windows, C=None, keep=False, hold=(), advance=True, read=True, follow=None,
                         sampling=None, between=None):
         assert len(windows) == self.n_groups and advance and read
+        out, res = self._pw_writes(windows, C, follow, sampling)
+        self._pw_outputs(res)
+        self.forwards.append(self._pw_forward(C))
+        self._pw_between(between)
+        return out, {}
+
+    def _ctx_bucket(self, n: int) -> int:
+        return next((c for c in sorted(self.ecfg.context_buckets) if c >= n), max(self.ecfg.context_buckets))
+
+    @staticmethod
+    def _pw_outputs(res) -> None:
+        for r, y1, drafts in res:
+            if y1 is not None:
+                r.next_tok = y1
+            if drafts is not None:
+                r.drafts = drafts
+
+    def _pw_writes(self, windows, C, follow, sampling):
+        """The step's KV writes (in launch order) and its outputs: (per group per window ids, [(req, y1, drafts)])."""
         t0 = time.perf_counter()
         T = max(self.ecfg.prefill_buckets)
         W = T // self.window
@@ -252,9 +270,10 @@ class FakePDPrefillEngine(FakeEngine):
                 ends[r.rid] = (r, g, w)
                 og.append(fake_token(r.key ^ 2, r.seq_len))
             out.append(og)
+        res = []
         for rid, (r, g, w) in ends.items():
             if follow.get(rid) is not None:
-                r.drafts = []
+                res.append((r, None, []))  # a mid-prompt chunk: no y1, no drafts
                 continue
             s = 0
             for p in range(r.seq_len - 1):
@@ -264,21 +283,28 @@ class FakePDPrefillEngine(FakeEngine):
             samp = sampling.get(rid)
             u = samp[3] if samp is not None and samp[0] > 0 else None
             y1 = model_token(r.key, s, u, 0)
-            r.next_tok = y1
             out[g][w] = y1
+            drafts = None
             if self.ecfg.pd_mtp:
                 d1 = model_token(chain(r.key, y1), (s + (r.key & M31)) & M31, None, 1)
-                r.drafts = [d1 if fake_accept(r.key, 0) else d1 ^ 1]
+                drafts = [d1 if fake_accept(r.key, 0) else d1 ^ 1]
+            res.append((r, y1, drafts))
         self.launches += 2
         for name in ("fake_prefill", "fake_head"):  # Engine.run_regions' per-region hooks: progress, region_trace
             if getattr(self, "progress", None) is not None:
                 self.progress(name)
             if getattr(self, "region_trace", None) is not None:
                 self.region_trace.append(("R", "prefill", len(self.region_trace), name, t0, time.perf_counter()))
-        self.forwards.append(dict(phase="prefill", L=1, T=T, C=C, B=1, rows=T, n_regions=1, wall_ms=0.0,
-                                  launch_ms=0.0, wait_ms=0.0, t0=t0))
         self._record(dict(op="prefill", T=T, items=[[None if it is None else [it[0].rid, len(it[1])] for it in w]
                                                    for w in windows]))
+        return out, res
+
+    def _pw_forward(self, C) -> dict:
+        T = max(self.ecfg.prefill_buckets)
+        return dict(phase="prefill", L=1, T=T, C=C, B=1, rows=T, n_regions=1, wall_ms=0.0, launch_ms=0.0, wait_ms=0.0,
+                    t0=time.perf_counter())
+
+    def _pw_between(self, between) -> None:
         self.pw_n = getattr(self, "pw_n", 0) + 1  # prefill_windows calls; bcalls: between calls in this one
         self.bcalls = 0
         if between is not None:  # after the step's writes (a block reused by this step would show in the export); in
@@ -286,24 +312,53 @@ class FakePDPrefillEngine(FakeEngine):
             # calls (a step with fewer region launches than the export's pieces: the rest carries / drains)
             self.in_pw = True
             try:
-                while self.BETWEEN_MAX is None or self.bcalls < self.BETWEEN_MAX:
-                    self.bcalls += 1
-                    if between() is not True:
-                        break
+                if self.REGIONS is None:
+                    while self.BETWEEN_MAX is None or self.bcalls < self.BETWEEN_MAX:
+                        self.bcalls += 1
+                        if between() is not True:
+                            break
+                else:  # Engine.prefill_windows: a piece after each of REGIONS region launches (Engine.launches
+                    # counts them), then `while bw.more: bw.step()` (no launch): post_calls counts that loop's
+                    # calls, POST_MAX fails a loop that spins (j314)
+                    more, post = True, 0
+                    for _ in range(self.REGIONS):
+                        self.launches += 1
+                        if more:
+                            self.bcalls += 1
+                            more = between() is True
+                    st = getattr(self, "stager", None)
+                    if st is not None and st.pending:  # a restore outlasted the launches
+                        self.post_pending = getattr(self, "post_pending", 0) + 1
+                    while more:
+                        post += 1
+                        assert post <= self.POST_MAX, f"the post-launch loop spun ({post} calls)"
+                        self.bcalls += 1
+                        more = between() is True
+                    self.post_calls_max = max(getattr(self, "post_calls_max", 0), post)
             finally:
                 self.in_pw = False
-        return out, {}
 
     BETWEEN_MAX = None
+    REGIONS = None
+    POST_MAX = 2000
 
-    def export_request_begin(self, r, c0=0, meta=None, chunks=None):
+    HOST_LAG = 1  # plan 96: a host-sourced export's host job is done this many prefill_windows calls after its begin
+
+    def export_request_begin(self, r, c0=0, meta=None, chunks=None, host=None):
         """Engine.export_request_begin on the stub: the record is built at export_request_finish, from the blocks the
         request then holds (released too early, its export reads another request's KV). chunks: the first round's
-        (export_request_more launches the rest; every round is logged in export_rounds as (rid, chunks))."""
+        (export_request_more launches the rest; every round is logged in export_rounds as (rid, chunks)). host (plan
+        96): {"c_h", "hbs"}: the device chunks cover [c_h, c1) only, and the record's positions [c0, c_h) are read
+        from the host tier's values of hbs at the finish (a freed host block fails it: the export hold must keep
+        them); logged in host_exports as (rid, c0, c_h, hbs)."""
         from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_export import import_chunks
 
-        n = import_chunks(c0, r.seq_len, self.kv_shards, self.EXPORT_CHUNK)
-        b = dict(r=r, c0=c0, meta=meta, blocks=list(r.blocks), n=n, next=0)
+        n = import_chunks(c0 if host is None else host["c_h"], r.seq_len, self.kv_shards, self.EXPORT_CHUNK)
+        b = dict(r=r, c0=c0, meta=meta, blocks=list(r.blocks), n=n, next=0, host=host)
+        if host is not None:
+            assert c0 % BLOCK == 0 and host["c_h"] % BLOCK == 0 and c0 < host["c_h"] < r.seq_len, (c0, host["c_h"])
+            assert len(host["hbs"]) == (host["c_h"] - c0) // BLOCK, (c0, host["c_h"], len(host["hbs"]))
+            self.__dict__.setdefault("host_exports", []).append((r.rid, c0, host["c_h"], list(host["hbs"])))
         self.export_request_more(b, n if chunks is None else chunks)
         return b
 
@@ -328,22 +383,34 @@ class FakePDPrefillEngine(FakeEngine):
     def export_request_read(self, b):
         assert b["r"].blocks == b["blocks"], f"request {b['r'].rid} lost its blocks before a round was read back"
 
-    def export_request_packer(self, b, buf, offset, cap, geom, tick=0, copy_into=False):
+    def export_request_packer(self, b, buf, offset, cap, geom, tick=0, copy_into=False, host_plane=None,
+                              host_stage=None):
         """Engine.export_request_packer on the stub (pd_export.ExportPacker's protocol): FakeExportPacker."""
         return FakeExportPacker(self, b, buf, offset, cap, geom, tick)
 
     def export_request_finish(self, b):
         assert b["r"].blocks == b["blocks"], f"request {b['r'].rid} lost its blocks before its export was read back"
         assert b["next"] == b["n"], f"request {b['r'].rid}: export finished with {b['n'] - b['next']} chunks unlaunched"
-        return self.export_request(b["r"], b["c0"], b["meta"])
+        return self.export_request(b["r"], b["c0"], b["meta"], host=b.get("host"))
 
-    def export_request(self, r, c0=0, meta=None):
+    def export_request(self, r, c0=0, meta=None, host=None):
         info = dict(tp_rank=self.tp_rank, kv_shards=self.kv_shards, tp=self.tp)
         if r.group != self.own:
             m, _ = build_record(info, r, c0, r.seq_len, lambda *_: None, r.key, meta)
             return dict(m, tp_rank=None), None
         self.exports += 1
-        return build_record(info, r, c0, r.seq_len, self._val, r.key, meta)
+        vals = self._val
+        if host is not None:  # plan 96: [c0, c_h) from the host tier's values of the export's host blocks
+            hv, c_h, hbs = self.host_vals.setdefault(r.group, {}), host["c_h"], host["hbs"]
+
+            def vals(r, p):
+                if not c0 <= p < c_h:
+                    return self._val(r, p)
+                hb = hbs[p // BLOCK - c0 // BLOCK]
+                assert hb in hv, f"host block {hb} of request {r.rid}'s export freed under it (no export hold)"
+                row = hv[hb]
+                return None if row is None else row[p % BLOCK]
+        return build_record(info, r, c0, r.seq_len, vals, r.key, meta)
 
 
 class FakeExportPacker:
@@ -353,10 +420,21 @@ class FakeExportPacker:
     the engine's export_pieces as (rid, items read, items left)."""
 
     ITEMS = 3
+    ITEM_BYTES = 4096  # a device item's bytes in `stats` (plan 96's device-read split; a host row's: UNIT_BYTES)
 
     def __init__(self, eng, b, buf, offset, cap, geom, tick=0):
         self.eng, self.b, self.buf, self.offset, self.cap, self.geom = eng, b, buf, offset, cap, geom
         self.queued, self.read, self.tick = 0, 0, tick
+        # plan 96: the host job of a host-sourced begin, done FakePDPrefillEngine.HOST_LAG prefill_windows calls on
+        # (or when joined); its rows: the own shard's blocks of [c0, c_h)
+        host, S = b.get("host"), eng.kv_shards
+        self.n_host = 0 if host is None else sum(1 for j in range(b["c0"] // BLOCK, host["c_h"] // BLOCK)
+                                                 if S == 1 or j % S == eng.kv_shard)
+        self.hjob = object() if host is not None else None
+        self.hdone = getattr(eng, "pw_n", 0) + eng.HOST_LAG
+        self.hstats = dict(rows=0, bytes=0, busy_s=0.0, wait_s=0.0, waits=0, slices=0)
+        self.stats = dict(bytes=0)
+        self.cancelled = False
         self.ticks = collections.deque([tick])  # each unread item's launch tick (the state slot's: the begin's)
         self.at = collections.deque([self._at()])  # each unread item's launch position (pw_n, between call)
         self.log = eng.__dict__.setdefault("export_pieces", [])
@@ -394,6 +472,7 @@ class FakeExportPacker:
         assert r.blocks == self.b["blocks"], f"request {r.rid} lost its blocks before a piece was read back"
         self.reads.append((r.rid, self.ticks.popleft(), upto, self.at.popleft(), self._at()))
         self.read += 1
+        self.stats["bytes"] += self.ITEM_BYTES
 
     def piece(self, budget_s: float, upto=float("inf")) -> bool:
         self._take()
@@ -407,7 +486,26 @@ class FakeExportPacker:
         self.log.append((self.b["r"].rid, n, self.items))
         return self.items > 0
 
+    def host_busy(self) -> bool:
+        return self.hjob is not None and getattr(self.eng, "pw_n", 0) < self.hdone
+
+    def host_join(self) -> float:
+        if self.hjob is None:
+            return 0.0
+        if self.host_busy():
+            self.hstats["waits"] += 1
+            self.eng.__dict__["host_joins_waited"] = self.eng.__dict__.get("host_joins_waited", 0) + 1
+        self.hjob = None
+        self.hstats["rows"] += self.n_host
+        self.hstats["bytes"] += self.n_host * UNIT_BYTES
+        return 0.0
+
+    def host_cancel(self) -> None:
+        self.hjob, self.cancelled = None, True
+
     def finish(self):
+        import hashlib
+
         from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
 
         b = self.b
@@ -415,8 +513,15 @@ class FakeExportPacker:
             self.eng.export_request_more(b, b["n"] - b["next"])
         while self.piece(float("inf")):
             pass
+        self.host_join()
         m, arrays = self.eng.export_request_finish(b)
-        return pd_wire.pack(self.buf, self.offset, self.cap, m, arrays, self.geom)
+        n = pd_wire.pack(self.buf, self.offset, self.cap, m, arrays, self.geom)
+        h = hashlib.sha256()  # (rid, c0) -> (c1, sha256 of the record's arrays) (plan 96's flag on / off comparisons)
+        for name in sorted(arrays):
+            h.update(name.encode())
+            h.update(arrays[name].contiguous().view(torch.uint8).numpy().tobytes())
+        self.eng.__dict__.setdefault("record_digests", {})[(b["r"].rid, b["c0"])] = (m["c1"], h.hexdigest())
+        return n
 
 
 # ---------------------------------------------------------------------------------------------- decode stand-in
@@ -752,8 +857,14 @@ class FakeImportStager:
 @dataclass(frozen=True)
 class FakePrefillPoolProfile(AgentXFP8Profile):
     """A small window prefill pool (FakePDPrefillEngine): T 256 = 4 windows of 64 per DP group."""
+    # PDPrefillProfile's async export budget per DP group and host-sourced exports (pd_prefill_sched; False: main's)
+    export_per_group: bool = False
+    host_export: bool = False
     window: int = 64
     host_kv_bytes: int = 0
+    # PDPrefillProfile's proactive pre-spill (pd_prefill_sched._proactive_spill; 0: off)
+    proactive_spill_free_blocks: int = 0
+    proactive_spill_budget_blocks: int = 0
 
     def engine_kwargs(self) -> dict:
         return dict(super().engine_kwargs(), impls={}, prefill_varlen="window", prefill_window=self.window,

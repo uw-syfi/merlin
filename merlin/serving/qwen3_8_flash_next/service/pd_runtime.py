@@ -16,10 +16,12 @@ The frontend sees one replica: its records go to `PDRouter.inbox` and the router
    FLASHNEXT_PD_ANNOUNCE=soft: announced at "prefilled" as well, but at arrival the router sends the decode leader a
    soft `hint` (the prompt): its retention match is evicted after every unhinted block, never pinned (admission is
    never held by it); a hinted request that ends before its announce gets a decode cancel (no ack) that clears it.
-   Pool choice: the request's X-Correlation-ID as a stickiness hint (the pool of its previous turn), else the pool
-   holding the deepest token prefix of the prompt (block-hash hints every 16 blocks and at the snapshot point, as the
-   frontend's replica hints: a shared prefix is routed to where it was computed), else the pool with the fewest
-   queued prompt tokens. Cache keys are token prefixes only; the correlation id never keys a cache.
+   Pool choice (the deployment's `router_placement`): the request's X-Correlation-ID as a stickiness hint (the pool
+   of its previous turn), then "hint" (main's, the default): the pool holding the deepest token prefix of the prompt
+   (block-hash hints every 16 blocks and at the snapshot point, as the frontend's replica hints: a shared prefix is
+   routed to where it was computed), else the pool with the fewest queued prompt tokens; "cost" (the served
+   deployment's): the pool of least cost, its queued uncached tokens plus the prompt's tokens past its hinted prefix
+   (PDRouter._place). Cache keys are token prefixes only; the correlation id never keys a cache.
 2. **prefilled** (prefill: prompt done, y1 sampled, d1 drafted; the announce now if at "prefilled"): once `announced`
    is in too, allocate one arena extent
    (pd_arena.ExtentAllocator: the same offset in every TP rank's arena, sized by pd_wire.extent_nbytes for the
@@ -40,10 +42,16 @@ The frontend sees one replica: its records go to `PDRouter.inbox` and the router
    before an import was sent; `imported` or the decode's `cancelled` ack after).
 
 `watch`: a pool whose leader has sent nothing (its statistics come every 0.5 s even when idle) for `stall_s` while
-serving fails the whole service (FLASHNEXT_PD_POOL_STALL_S, default 300 s). So does a service with requests in flight
-that made no progress (no prefill admission, prefilled, exported, imported, token or cancel-ack event from any pool)
-for `progress_s` (FLASHNEXT_PD_PROGRESS_STALL_S, default 300 s; 0 disables): a hang whose leaders still send their
-statistics (job 220: a decode admission deadlock) fails fast, after logging the router's and the pools' state.
+serving (FLASHNEXT_PD_POOL_STALL_S, default 300 s) gets a stall dump: the router's and the pools' last state (each
+pool's last statistics, the decode pool's step trace included) and the supervisor's rank dump (`on_stall`: every
+rank's flight record and stack, flight.py), logged and written under LOG_DIR/service/stalls/. The service fails once
+the silence reaches `silent_kill_s` (FLASHNEXT_PD_POOL_KILL_S; default the ranks' NRT execution timeout
+(NEURON_RT_EXEC_TIMEOUT, else launch.py's 900 s) + EXEC_MARGIN_S, at least `stall_s`), after a second rank dump: a NEFF
+that hangs times out in its rank first, which then exits naming it (the router's 300 s used to kill the service before
+the 900 s timeout: job 314). A service with requests in flight that made no progress (no prefill admission,
+prefilled, exported, imported, token or cancel-ack event from any pool) for `progress_s`
+(FLASHNEXT_PD_PROGRESS_STALL_S, default 300 s; 0 disables) while every leader still sends its statistics (job 220: a
+decode admission deadlock) fails at once, after the same dump; while a leader is silent the silence rule decides.
 """
 
 from __future__ import annotations
@@ -56,13 +64,52 @@ import time
 
 from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
 
+from . import cpu_diag
 from .frontend import HINT_EVERY, HINT_MAX, STICKY_MAX, block_hashes, snapshot_blocks
 from .pd_arena import ExtentAllocator, UNIT, touched_bytes
-from .profiles import CORES_PER_CHIP
-from .protocol import announce_mode, pd_debug_enabled
+from .profiles import BLOCK_SIZE, CORES_PER_CHIP
+from .prefix_cache import check_ph
+from .prompt_slab import prompt_len
+from .protocol import announce_mode, kv_diag_enabled, pd_debug_enabled, strip_ph
 
 STALL_S = float(os.environ.get("FLASHNEXT_PD_POOL_STALL_S", "") or 300.0)
 PROGRESS_STALL_S = float(os.environ.get("FLASHNEXT_PD_PROGRESS_STALL_S", "") or 300.0)
+# The router's placement of new requests (the deployment's `router_placement`): "hint" is main's, "cost" the served
+# deployment's (module docstring, step 1; PDRouter._place)
+ROUTER_PLACEMENTS = ("hint", "cost")
+# The cost placement's prefix hints: per-pool bitmasks recorded every ROUTER_HINT_EVERY blocks (128 tokens) and at
+# the snapshot point, matched by a scan of every block (_hint_depth, _hint_depths), at most ROUTER_HINT_MAX of them.
+# Corpus-tuned (a corpus replay sweep chose a stride of 4 with the full scan), the served value. main's placement
+# records every frontend.HINT_EVERY (16) blocks and the last, and keeps frontend.HINT_MAX hints.
+ROUTER_HINT_EVERY = 4
+ROUTER_HINT_MAX = 1 << 22
+# The cost placement ignores a pool's hinted prefix shorter than this (a chat template or tool header shared across
+# sessions). Tuned on AgentX replays, easy to change in one place; the served value
+ROUTER_MIN_HINT_TOKENS = 1024
+POOL_KILL_ENV = "FLASHNEXT_PD_POOL_KILL_S"
+EXEC_MARGIN_S = 60.0  # past the ranks' NRT execution timeout: the timed-out rank's exit comes first
+
+
+def rank_exec_timeout_s(env=None) -> float | None:
+    """The ranks' NRT execution timeout: NEURON_RT_EXEC_TIMEOUT (they inherit the service's environment), else
+    launch.py's default without the execution barrier; None with it (the runtime's own default)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import EXEC_TIMEOUT_DEFAULT_S
+
+    env = os.environ if env is None else env
+    if env.get("NEURON_RT_EXEC_TIMEOUT"):
+        return float(env["NEURON_RT_EXEC_TIMEOUT"])
+    if env.get("FLASHNEXT_EXEC_BARRIER", "0") != "1":
+        return float(EXEC_TIMEOUT_DEFAULT_S)
+    return None
+
+
+def silent_kill_s(stall_s: float, env=None) -> float:
+    """When a silent pool fails the service: FLASHNEXT_PD_POOL_KILL_S, else past the ranks' execution timeout."""
+    env = os.environ if env is None else env
+    if env.get(POOL_KILL_ENV):
+        return max(stall_s, float(env[POOL_KILL_ENV]))
+    ex = rank_exec_timeout_s(env)
+    return stall_s if ex is None else max(stall_s, ex + EXEC_MARGIN_S)
 # a JSON file {"pool": "prefill0", "steps": 10, "dir": ...}: once it exists (the job driver writes it during the AgentX
 # warm-up), the watchdog sends that prefill pool one record op "profile" (pd_prefill_sched: an NRT system profile of
 # the next `steps` carrying steps on every rank, under dir); once per service lifetime
@@ -92,8 +139,8 @@ class RouterInbox:
 
 class Req:
     __slots__ = ("rid", "rec", "raw", "pool", "chip_p", "chip_d", "group_d", "c_d", "c1", "y1", "drafts", "cached",
-                 "extent", "p_state", "d_state", "cancelling", "import_sent", "t_arrive", "t_ready", "t_export",
-                 "t_exported", "t_imported", "done_early", "announced", "route", "hinted")
+                 "est_uncached", "extent", "p_state", "d_state", "cancelling", "import_sent", "t_arrive", "t_ready",
+                 "t_export", "t_exported", "t_imported", "done_early", "announced", "route", "hinted", "t_announced")
 
     def __init__(self, rid: int, rec: dict, raw: bytes):
         self.rid, self.rec, self.raw = rid, rec, raw
@@ -102,6 +149,7 @@ class Req:
         self.c_d = self.c1 = self.y1 = None
         self.drafts: list = []
         self.cached = 0
+        self.est_uncached = prompt_len(rec)
         self.extent = None
         self.p_state = "prefill"  # prefill -> ready -> exporting -> done
         self.d_state = "announcing"  # announcing -> announced -> importing -> running -> done
@@ -109,7 +157,7 @@ class Req:
         self.announced = False  # the record was sent to the decode pool (its announce)
         self.hinted = False  # FLASHNEXT_PD_ANNOUNCE=soft: the decode pool holds a soft hint of its retention match
         self.t_arrive = time.monotonic()
-        self.t_ready = self.t_export = self.t_exported = self.t_imported = None
+        self.t_ready = self.t_export = self.t_exported = self.t_imported = self.t_announced = None
 
 
 def _pcts(xs) -> dict:
@@ -130,15 +178,27 @@ class PDRouter:
         self.decode = dec[0]
         self.alloc = ExtentAllocator(arenas[0].nbytes // UNIT) if arenas else None
         self.arena_top: dict = {}  # prefill group index -> its extents from the arena's top (numa_place halves)
+        self.arena_chip_top: dict = {}  # prefill chip id -> top half (1x8P single multi-node prefill pool)
         self.numa: dict | None = None  # the supervisor's NUMA placement report (numa_place)
+        self._last_hint_tokens: int = 0
         self.first_token = getattr(profile, "first_token", "decode")
         assert self.first_token in ("decode", "prefill"), self.first_token
         self.early_finish = early_finish_enabled()
-        self.announce = announce_mode()
+        self.announce = announce_mode(default=getattr(profile, "announce", None))  # the decode leader: rank_env
         self.stall_s = STALL_S if stall_s is None else stall_s
         self.progress_s = PROGRESS_STALL_S if progress_s is None else progress_s
+        self.kill_s = silent_kill_s(self.stall_s) if kill_s is None else max(self.stall_s, kill_s)
+        # the idle-pool watchdog (check): the deployment's idle_pool_s, 0 off (main's)
+        self.idle_pool_s = float(getattr(profile, "idle_pool_s", 0.0) if idle_pool_s is None else idle_pool_s)
+        self.placement = getattr(profile, "router_placement", "hint")
+        if self.placement not in ROUTER_PLACEMENTS:
+            raise ValueError(f"router_placement {self.placement!r}: expected one of {ROUTER_PLACEMENTS}")
+        self.cost = self.placement == "cost"
+        self.min_hint_tokens = max(0, int(ROUTER_MIN_HINT_TOKENS if min_hint_tokens is None else min_hint_tokens))
+        self.exec_timeout_s = rank_exec_timeout_s()
         # the supervisor's rank dump (reason, router dump) -> summary: flight records and stacks (flight.py)
         self.on_stall = on_stall
+        self.silent_dumped = None  # the silent pool whose stall dump was taken (cleared when every leader speaks)
         self.dumps = 0
         self.last_progress = time.monotonic()
         self.profile_trigger = os.environ.get(PROFILE_TRIGGER_ENV) or None
@@ -150,12 +210,23 @@ class PDRouter:
         self.geom = None
         self.tp = None
         self.sticky: collections.OrderedDict = collections.OrderedDict()
+        # Block prefix hash -> "hint": the last prefill pool that saw that block (main's); "cost": a bitmask of the
+        # prefill pools (1 << k) that have seen it, so _place compares matched prefix depth across every pool and a
+        # common system-prompt / tool-header prefix never pins all cold traffic onto whichever pool saw it first.
         self.hints: collections.OrderedDict = collections.OrderedDict()
+        self.hint_every: int = ROUTER_HINT_EVERY if self.cost else HINT_EVERY
         self.pool_stats: dict[int, dict | None] = {g.index: None for g in groups}
         self.heartbeat = {g.index: time.monotonic() for g in groups}
+        self._pf_last_steps: dict[int, int] = {}
+        self._pf_last_step_t: dict[int, float] = {}
+        self._pf_idle_since: dict[int, float | None] = {k: None for k in self.prefill}
         self.serving = False
         self.frontend = None
         self.loop = None
+        # plan 121 (FLASHNEXT_PROMPT_SLAB=1): the supervisor's prompt_slab.PromptSlab. Records then carry "pt" (the
+        # prompt's slab reference) and the router reads the prompt there; it frees the region when it retires the
+        # request (_maybe_cleanup)
+        self.slab = None
         self.last_push = 0.0
         self.samples = {k: collections.deque(maxlen=4096) for k in ("handoff_ms", "export_ms", "import_wait_ms",
                                                                      "backlog_ms", "ttft_ms")}
@@ -165,6 +236,8 @@ class PDRouter:
         # FLASHNEXT_PD_DEBUG=1 (the job driver's smoke only): a request's "pd" knobs pin its prefill pool, and /state
         # lists the last finished requests' placement and hand-off (`debug_done`)
         self.debug = pd_debug_enabled()
+        # FLASHNEXT_PD_KV_DIAG: each import's c_d / c1 and hand-off times go into the request's record (`place.kv`)
+        self.kv_diag = kv_diag_enabled()
         self.debug_done: collections.deque = collections.deque(maxlen=512)
         self.route = None  # the last _place's reason
         self.host_guard = None  # the RAM guard's arithmetic and cap (send_host_cap), in the ready summary
@@ -216,6 +289,9 @@ class PDRouter:
         for k in self.heartbeat:
             self.heartbeat[k] = now
         self.last_progress = now
+        self._pf_last_steps.clear()
+        self._pf_last_step_t.clear()
+        self._pf_idle_since = {k: None for k in self.prefill}
         self.serving = True
         # each pool's full impl dict (EngineConfig.impls: the kernels it serves) rides along; the rest of its config
         # and its warmed shapes stay out of /state
@@ -231,7 +307,12 @@ class PDRouter:
         self.log(f"router serving: prefill pools {[self.groups[i].name for i in self.prefill]}, decode "
                  f"{self.groups[self.decode].name}, arena {self.alloc.capacity if self.alloc else 0} units of "
                  f"{UNIT} B per TP rank, first token at {self.first_token}, early finish "
-                 f"{'on' if self.early_finish else 'off'}, announce at {self.announce}")
+                 f"{'on' if self.early_finish else 'off'}, announce at {self.announce}; watchdog: silent pool dump "
+                 f"at {self.stall_s:.0f}s, fail at {self.kill_s:.0f}s (ranks' NRT exec timeout "
+                 f"{self.exec_timeout_s if self.exec_timeout_s is None else round(self.exec_timeout_s)}s), "
+                 f"no-progress fail at {self.progress_s:.0f}s, idle-prefill-pool fail "
+                 f"{f'at {self.idle_pool_s:.0f}s' if self.idle_pool_s > 0 else 'off'}; placement {self.placement}"
+                 f"{f' (min_hint_tokens={self.min_hint_tokens})' if self.cost else ''}")
 
     def _chip(self, k: int, group: int) -> int:
         """The chip of DP group `group` of pool k (its leader core's chip; ranks g * tp .. of the pool's cores)."""
@@ -243,7 +324,56 @@ class PDRouter:
         return G.chips[min(group, len(G.chips) - 1)]
 
     # ------------------------------------------------------------------------------------------ placement
-    def _place(self, rec: dict, hashes) -> int:
+    def _hint_depth(self, hashes, last: int | None = None, pool: int | None = None) -> tuple[int | None, int]:
+        """Deepest hinted block matching `hashes` (restricted to `pool` when given) -> (pool, matched_tokens).
+        Checks every block index descending so any earlier request's `last` hint (not necessarily aligned to
+        hint_every) is matched."""
+        hints_get = self.hints.get
+        if pool is not None:
+            bit = 1 << pool
+            for j in range(len(hashes) - 1, -1, -1):
+                mask = hints_get(hashes[j])
+                if mask and (mask & bit):
+                    return pool, (j + 1) * BLOCK_SIZE
+            return None, 0
+        for j in range(len(hashes) - 1, -1, -1):
+            mask = hints_get(hashes[j])
+            if mask:
+                for k in self.prefill:
+                    if mask & (1 << k):
+                        return k, (j + 1) * BLOCK_SIZE
+        return None, 0
+
+    def _hint_depths(self, hashes, plen: int) -> dict[int, int]:
+        """Single descending scan returning `{pool: min(plen, matched_tokens)}` for every prefill pool."""
+        matched: dict[int, int] = {}
+        prefill = self.prefill
+        need = len(prefill)
+        if not need or not hashes:
+            return {k: 0 for k in prefill}
+        hints_get = self.hints.get
+        for j in range(len(hashes) - 1, -1, -1):
+            mask = hints_get(hashes[j])
+            if mask:
+                depth = min(plen, (j + 1) * BLOCK_SIZE)
+                for k in prefill:
+                    if k not in matched and (mask & (1 << k)):
+                        matched[k] = depth
+                        if len(matched) == need:
+                            return matched
+        for k in prefill:
+            matched.setdefault(k, 0)
+        return matched
+
+    def _tokens(self, rec: dict):
+        """The record's prompt tokens: the list, or (plan 121) a uint32 view of its slab region."""
+        pt = rec.get("pt")
+        return rec["prompt"] if pt is None else self.slab.tokens(pt)
+
+    def _place_hint(self, rec: dict, hashes) -> int:
+        """main's placement (origin/main's PDRouter._place; router_placement "hint"): the pin, the affinity's pool,
+        the pool of the deepest hinted block (every HINT_EVERY blocks and the snapshot point), else the fewest prompt
+        tokens in prefill, ready or exporting."""
         pin = (rec.get("pd") or {}).get("pool")
         if pin is not None:  # debug knob (the frontend accepts "pd" only under FLASHNEXT_PD_DEBUG=1)
             if not 0 <= pin < len(self.prefill):
@@ -256,7 +386,7 @@ class PDRouter:
             self.counters["placed_sticky"] += 1
             self.route = "sticky"
             return self.sticky[aff]
-        last = snapshot_blocks(len(rec["prompt"])) - 1
+        last = snapshot_blocks(prompt_len(rec)) - 1
         for j in range(len(hashes) - 1, -1, -1):
             if (j + 1) % HINT_EVERY and j != last:
                 continue
@@ -270,8 +400,57 @@ class PDRouter:
         queued = {k: 0 for k in self.prefill}
         for R in self.reqs.values():
             if R.p_state in ("prefill", "ready", "exporting"):
-                queued[R.pool] += len(R.rec["prompt"])
+                queued[R.pool] += prompt_len(R.rec)
         return min(self.prefill, key=lambda k: (queued[k], k))
+
+    def _place(self, rec: dict, hashes) -> int:
+        if not self.cost:
+            return self._place_hint(rec, hashes)
+        plen = prompt_len(rec)
+        last = snapshot_blocks(plen) - 1
+        pin = (rec.get("pd") or {}).get("pool")
+        if pin is not None:  # debug knob (the frontend accepts "pd" only under FLASHNEXT_PD_DEBUG=1)
+            if not 0 <= pin < len(self.prefill):
+                raise ValueError(f"request {rec['rid']}: pd.pool {pin} outside the {len(self.prefill)} prefill pools")
+            self.route = "pin"
+            k = self.prefill[pin]
+            _, matched = self._hint_depth(hashes, last, k)
+            self._last_hint_tokens = min(plen, matched)
+            return k
+        aff = rec.get("affinity")
+        if aff is not None and aff in self.sticky:
+            self.sticky.move_to_end(aff)
+            self.counters["placed_sticky"] += 1
+            self.route = "sticky"
+            k = self.sticky[aff]
+            _, matched = self._hint_depth(hashes, last, k)
+            self._last_hint_tokens = min(plen, matched)
+            return k
+        # Cost-based placement over pure exact token-prefix hints:
+        #   cost(k) = queued_uncached[k] + max(0, plen - eff_matched[k])
+        # Shallow matches (< min_hint_tokens) are zeroed in eff_matched so shared chat-template/system headers
+        # do not bias sequential cold arrivals, and per-pool bitmasks guarantee once every pool sees a shared
+        # prefix of any length its advantage cancels out automatically. Deep matches (e.g. subagent forks)
+        # still co-locate on the warm pool unless its backlog exceeds the saved recompute.
+        matched_map = self._hint_depths(hashes, plen)
+        mh = self.min_hint_tokens
+        eff = {k: (m if m >= mh else 0) for k, m in matched_map.items()}
+        queued = {k: 0 for k in self.prefill}
+        counts = {k: 0 for k in self.prefill}
+        for R in self.reqs.values():
+            if R.p_state == "prefill":
+                queued[R.pool] += R.est_uncached
+                counts[R.pool] += 1
+        n_p = len(self.prefill)
+        k = min(self.prefill, key=lambda p: (queued[p] + max(0, plen - eff[p]), counts[p], p))
+        self._last_hint_tokens = matched_map[k]
+        if eff[k] > 0 and (n_p == 1 or eff[k] > min(eff.values())):
+            self.counters["placed_prefix"] += 1
+            self.route = "prefix"
+        else:
+            self.counters["placed_least"] += 1
+            self.route = "least"
+        return k
 
     def _remember(self, k: int, rec: dict, hashes) -> None:
         aff = rec.get("affinity")
@@ -280,29 +459,63 @@ class PDRouter:
             self.sticky.move_to_end(aff)
             while len(self.sticky) > STICKY_MAX:
                 self.sticky.popitem(last=False)
-        last = snapshot_blocks(len(rec["prompt"])) - 1
+        last = snapshot_blocks(prompt_len(rec)) - 1
+        if not self.cost:  # main's hints: the last pool per hinted block
+            for j, h in enumerate(hashes):
+                if (j + 1) % HINT_EVERY == 0 or j == last:
+                    self.hints[h] = k
+                    self.hints.move_to_end(h)
+            while len(self.hints) > HINT_MAX:
+                self.hints.popitem(last=False)
+            return
+        he = self.hint_every
+        bit = 1 << k
+        hints = self.hints
         for j, h in enumerate(hashes):
-            if (j + 1) % HINT_EVERY == 0 or j == last:
-                self.hints[h] = k
-                self.hints.move_to_end(h)
-        while len(self.hints) > HINT_MAX:
-            self.hints.popitem(last=False)
+            if (j + 1) % he == 0 or j == last:
+                hints[h] = hints.get(h, 0) | bit
+                hints.move_to_end(h)
+        while len(hints) > ROUTER_HINT_MAX:
+            hints.popitem(last=False)
 
     # ------------------------------------------------------------------------------------------ frontend side
     def on_frontend(self, raw: bytes) -> None:
+        D = cpu_diag.get()
+        if D is not None:
+            t0 = time.perf_counter()
         rec = json.loads(raw)
         rid = rec["rid"]
         if rec["op"] == "new":
+            if D is not None:
+                t1 = time.perf_counter()
+                D.add("router.loads", t1 - t0)
+                D.count("router.record_bytes", len(raw))
+            # plan 105 (the deployment's record_hashes): the frontend's block hashes ride as the last field "ph". They
+            # place the request (checked: ValueError when they do not chain), the prefill pool gets them with the
+            # record, and decode gets the record without them (R.raw: today's bytes). FLASHNEXT_CPU_DIAG's router.hash
+            # then times the check and the strip instead of the block hashes
+            ph = rec.pop("ph", None)
+            if ph is not None:
+                check_ph(self._tokens(rec), ph)
             if not self.reqs:
                 self.last_progress = time.monotonic()  # nothing was in flight: the clock starts now
-            R = Req(rid, rec, raw)
-            hashes = block_hashes(rec["prompt"])
+            R = Req(rid, rec, raw if ph is None else strip_ph(raw))
+            hashes = block_hashes(self._tokens(rec)) if ph is None else ph
+            if D is not None:
+                t2 = time.perf_counter()
+                D.add("router.hash", t2 - t1)
             R.pool = self._place(rec, hashes)
             R.route = self.route
+            R.est_uncached = max(0, prompt_len(rec) - self._last_hint_tokens)
             self._remember(R.pool, rec, hashes)
             self.reqs[rid] = R
             self.counters["requests"] += 1
+            if D is not None:
+                t3 = time.perf_counter()
+                D.add("router.place", t3 - t2)
             self.inboxes[R.pool].put(raw)
+            if D is not None:
+                D.add("router.put", time.perf_counter() - t3)
             if self.announce == "arrival":
                 self._announce(R)
             elif self.announce == "soft":
@@ -333,7 +546,8 @@ class PDRouter:
     def _soft_hint(self, R: Req) -> None:
         R.hinted = True
         self.counters["soft_hints"] += 1
-        rec = dict(op="hint", rid=R.rid, prompt=R.rec["prompt"])
+        pt = R.rec.get("pt")  # plan 121: the slab reference, else the prompt inline
+        rec = dict(op="hint", rid=R.rid, prompt=R.rec["prompt"]) if pt is None else dict(op="hint", rid=R.rid, pt=pt)
         if R.rec.get("pd"):
             rec["pd"] = R.rec["pd"]
         self.inboxes[self.decode].put(json.dumps(rec, separators=(",", ":")).encode())
@@ -370,10 +584,20 @@ class PDRouter:
             if R is None:
                 continue
             R.chip_p, R.cached = self._chip(k, g), cached
+            R.est_uncached = max(0, prompt_len(R.rec) - cached)
             place = dict(item[3] or {}) if len(item) > 3 else {}
             place.update(pool=self.groups[k].name, chip=R.chip_p, group=g, route=R.route)
             out.append((rid, R.chip_p, cached, place))
         self._to_frontend("admit", out, t)
+
+    def _prefill_host_cap_req(self, k: int, items, t: float) -> None:
+        """Plan 71 (host_codec_ctl.py): a coded host tier's leader asks for a new cap: one host_cap record with the
+        logical and the physical units to that pool; every rank applies it at the same step boundary."""
+        for it in items:
+            raw = json.dumps(dict(op="host_cap", rid=0, cap_units=int(it["cap_units"]),
+                                  phys_units=int(it["phys_units"])), separators=(",", ":")).encode()
+            self.inboxes[k].put(raw)
+            self.counters["host_cap_reqs"] = self.counters.get("host_cap_reqs", 0) + 1
 
     def _prefill_prefilled(self, k: int, items, t: float) -> None:
         now = time.monotonic()
@@ -422,7 +646,7 @@ class PDRouter:
                 self._maybe_cleanup(R)
                 continue
             rec = R.rec
-            prompt = rec["prompt"]
+            prompt = self._tokens(rec)
             imp = dict(op="import", rid=rid, c0=R.c_d, c1=R.c1, offset=R.extent[0], nbytes=R.extent[1], y1=R.y1,
                        drafts=R.drafts, ngram_ctx=list(prompt[max(0, R.c1 - 2):R.c1]),
                        emit_y1=self.first_token == "decode")
@@ -449,6 +673,8 @@ class PDRouter:
             if R is None:
                 continue
             R.chip_d, R.group_d, R.c_d, R.d_state = self._chip(k, chip), chip, c_d, "announced"
+            if self.kv_diag:
+                R.t_announced = time.monotonic()
             if not R.cancelling:
                 self._try_export(R)
 
@@ -471,7 +697,24 @@ class PDRouter:
                 self.samples["import_wait_ms"].append(1e3 * (now - R.t_exported))
             if self.first_token == "decode":
                 self.samples["ttft_ms"].append(1e3 * (now - R.t_arrive))
+            if self.kv_diag:
+                self._to_frontend("place", [(rid, dict(kv=self._kv_record(R)))], t)
             self._free(R)
+
+    @staticmethod
+    def _kv_record(R: Req) -> dict:
+        """FLASHNEXT_PD_KV_DIAG: one import (diagnostic only): the decode match c_d and the prefill's c1 (tokens),
+        the decode chip, and the hand-off's stages in ms (router clock): prefilled -> announced (the decode
+        leader's inbox and step), the later of the two -> export order (the arena backlog), order -> exported (the
+        prefill leader's inbox, its export budget and the export), exported -> imported."""
+        def ms(a, b):
+            return None if a is None or b is None else round(1e3 * (b - a), 1)
+
+        ts = [x for x in (R.t_ready, R.t_announced) if x is not None]
+        start = max(ts) if ts else None
+        return dict(c_d=R.c_d, c1=R.c1, chip_d=R.chip_d, ready_to_announced_ms=ms(R.t_ready, R.t_announced),
+                    to_order_ms=ms(start, R.t_export), order_to_exported_ms=ms(R.t_export, R.t_exported),
+                    exported_to_imported_ms=ms(R.t_exported, R.t_imported))
 
     def _decode_tokens(self, k: int, items, t: float) -> None:
         self._to_frontend("tokens", items, t)
@@ -508,7 +751,8 @@ class PDRouter:
             self.fail(f"request {R.rid}'s hand-off record of [{R.c_d}, {R.c1}) needs {nbytes} B per TP rank, more "
                       f"than the {self.alloc.capacity * self.alloc.unit} B arena")
             return False
-        ext = self.alloc.alloc(nbytes, top=self.arena_top.get(R.pool, False))
+        top = self.arena_chip_top.get(R.chip_p, self.arena_top.get(R.pool, False))
+        ext = self.alloc.alloc(nbytes, top=top)
         if ext is None:
             self._wait(R)
             return False
@@ -541,11 +785,12 @@ class PDRouter:
 
     def _maybe_cleanup(self, R: Req) -> None:
         if R.p_state == "done" and R.d_state == "done" and R.extent is None:
-            self.reqs.pop(R.rid, None)
+            if self.reqs.pop(R.rid, None) is R and "pt" in R.rec:
+                self.slab.free(R.rec["pt"])  # plan 121: reused after the slab's hold
             if self.debug:
                 self.debug_done.append(dict(
                     request_id=R.rec.get("request_id"), rid=R.rid, pool=self.groups[R.pool].name, chip_p=R.chip_p,
-                    chip_d=R.chip_d, group_d=R.group_d, prompt=len(R.rec["prompt"]), cached=R.cached, c_d=R.c_d,
+                    chip_d=R.chip_d, group_d=R.group_d, prompt=prompt_len(R.rec), cached=R.cached, c_d=R.c_d,
                     c1=R.c1, cancelled=R.cancelling and not R.done_early,
                     handoff_ms=None if R.t_imported is None else round(1e3 * (R.t_imported - R.t_ready), 2)))
 
@@ -560,6 +805,7 @@ class PDRouter:
                     heartbeat_age_s={self.groups[k].name: round(time.monotonic() - v, 1)
                                      for k, v in self.heartbeat.items()},
                     first_token=self.first_token, profile_sent=self.profile_sent, numa=self.numa,
+                    **({"prompt_slab": self.slab.stats()} if self.slab is not None else {}),
                     **({"debug_done": list(self.debug_done)} if self.debug else {}))
 
     def _push_stats(self, t: float) -> None:
@@ -586,7 +832,9 @@ class PDRouter:
 
     # ------------------------------------------------------------------------------------------ watchdog
     async def watch(self, stop_event) -> None:
-        period = min(WATCH_PERIOD_S, self.stall_s / 4, *([self.progress_s / 4] if self.progress_s > 0 else []))
+        period = min(WATCH_PERIOD_S, self.stall_s / 4,
+                     *([self.progress_s / 4] if self.progress_s > 0 else []),
+                     *([self.idle_pool_s / 4] if self.idle_pool_s > 0 else []))
         while not stop_event.is_set():
             await asyncio.sleep(period)
             if self.serving and self.check(time.monotonic()):
@@ -596,12 +844,74 @@ class PDRouter:
         """One watchdog pass; True when it failed the service."""
         if self.profile_trigger and self.profile_sent is None:
             self._profile_poll()
-        for k, last in self.heartbeat.items():
-            if now - last > self.stall_s:
-                g = self.groups[k]
-                self.fail(f"pool {g.name} ({g.role}) leader silent for {now - last:.0f}s while serving (limit "
-                          f"{self.stall_s:.0f}s; {len(self.reqs)} requests in flight)", pool=g.name)
+        silent = [(now - last, k) for k, last in self.heartbeat.items() if now - last > self.stall_s]
+        if silent:
+            idle, k = max(silent)
+            g = self.groups[k]
+            what = (f"pool {g.name} ({g.role}) leader silent for {idle:.0f}s while serving ({len(self.reqs)} "
+                    f"requests in flight)")
+            if self.silent_dumped != g.name:
+                self.silent_dumped = g.name
+                self.take_dump(f"{what}; dump at {self.stall_s:.0f}s, fail at {self.kill_s:.0f}s", now)
+            if idle > self.kill_s:
+                dump = self.take_dump(f"{what}; failing (limit {self.kill_s:.0f}s)", now)
+                self.fail(f"{what} (dump at {self.stall_s:.0f}s, limit {self.kill_s:.0f}s)", pool=g.name,
+                          ranks=dump.get("ranks"))
                 return True
+            return False
+        if self.silent_dumped is not None:
+            # A previously silent leader resumed; don't charge silence duration to the idle-pool timer.
+            self._pf_idle_since = {k: None for k in self.prefill}
+        self.silent_dumped = None
+        if self.idle_pool_s > 0 and len(self.prefill) > 1:
+            # Fail fast if a live prefill pool does 0 carrying steps for idle_pool_s while unpinned requests wait
+            # in prefill on another prefill pool that IS actively stepping (catches asymmetric router starvation
+            # that the silent-pool watchdog misses, while deferring global hangs to progress_s).
+            unpinned_waiting = sum(
+                1 for R in self.reqs.values() if R.p_state == "prefill" and R.route != "pin" and R.chip_p is None
+            )
+            cur_map: dict[int, int] = {}
+            advanced: set[int] = set()
+            for k in self.prefill:
+                st = self.pool_stats.get(k)
+                if st is None:
+                    self._pf_idle_since[k] = None
+                    continue
+                steps_d = st.get("steps") or {}
+                cur_steps = int(steps_d.get("prefill_carrying", steps_d.get("prefill", 0)))
+                prev_steps = self._pf_last_steps.get(k)
+                self._pf_last_steps[k] = cur_steps
+                cur_map[k] = cur_steps
+                if prev_steps is not None and cur_steps > prev_steps:
+                    self._pf_last_step_t[k] = now
+                    advanced.add(k)
+            for k in self.prefill:
+                if k not in cur_map or unpinned_waiting <= 0 or k in advanced:
+                    self._pf_idle_since[k] = None
+                    continue
+                other_waiting = any(
+                    R.p_state == "prefill" and R.route != "pin" and R.chip_p is None and R.pool != k
+                    for R in self.reqs.values()
+                )
+                if not other_waiting:
+                    self._pf_idle_since[k] = None
+                    continue
+                since = self._pf_idle_since.get(k)
+                if since is None:
+                    self._pf_idle_since[k] = now
+                elif now - since > self.idle_pool_s:
+                    other_active = any(
+                        j != k and self._pf_last_step_t.get(j, -1.0) >= since for j in self.prefill
+                    )
+                    if not other_active:
+                        continue
+                    g = self.groups[k]
+                    msg = (f"pool {g.name} (prefill) idle for {now - since:.0f}s (steps stuck at {cur_map[k]}) "
+                           f"while {unpinned_waiting} unpinned request(s) wait on another prefill pool")
+                    dump = self.take_dump(msg, now)
+                    self.fail(f"{msg} (limit {self.idle_pool_s:.0f}s; counters {dump['router']['counters']})",
+                              pool=g.name, dump=dump)
+                    return True
         if self.progress_s > 0 and self.reqs and now - self.last_progress > self.progress_s:
             msg = f"no progress for {now - self.last_progress:.0f}s with {len(self.reqs)} requests in flight"
             dump = self.take_dump(msg, now)

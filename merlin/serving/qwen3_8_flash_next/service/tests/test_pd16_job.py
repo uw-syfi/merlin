@@ -277,6 +277,8 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
     out = tmp_path / "out"
     env = dict(os.environ, PYTHONPATH=str(ROOT), OMP_NUM_THREADS="1")
     opts = json.dumps(dict(arena_units=128))
+    # --agentx-mock 6: the attribution needs two /state samples (1 s apart) inside the client's window, and a
+    # loaded host stretches each sample (every service process's private bytes, then /state)
     argv = [sys.executable, "-m", "merlin.serving.qwen3_8_flash_next.service.pd16_job", "--out", str(out),
             "--service-module", "merlin.serving.qwen3_8_flash_next.service.tests.pd_fake_service",
             "--env", "NEURON_RT_VISIBLE_CORES=0-11", "--env", f"FLASHNEXT_FAKE_PD_OPTIONS={opts}",
@@ -284,10 +286,10 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
             "--control", str(control), "--ready-timeout", "300", "--passkey-ctx", "3072,6144",
             "--passkey-tokens", "16", "--turn-ctx", "2048", "--turn-tokens", "24", "--al-tokens", "48",
             "--iso-n", "6", "--iso-shared", "3000", "--iso-tokens", "8", "--concurrency", "4", "--duration", "30",
-            "--chips", "3", "--agentx-mock", "3", "--sample-period", "1", "--al-band", "0.9,1.1", "--al-tol", "0.08",
+            "--chips", "3", "--agentx-mock", "6", "--sample-period", "1", "--al-band", "0.9,1.1", "--al-tol", "0.08",
             "--job", "C", "--prediction", json.dumps(dict(tput_per_chip=100.0, go=90.0, kill=1.0, note="test"))]
     if mode == "async":  # job C's hand-off: async, announced at "prefilled", GC in step with the pool
-        argv += ["--async-handoff", "--announce", "prefilled", "--gc-sync", "1"]
+        argv += ["--async-handoff", "--announce", "prefilled", "--gc-sync", "1", "--async-restore"]
     r = subprocess.run(argv, env=env, cwd=str(tmp_path), capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     S = json.loads((out / "summary.json").read_text())
@@ -298,8 +300,16 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
     launch = json.loads((out / "launch.json").read_text())
     assert launch["env"]["FLASHNEXT_PD_MTP_SELFTEST"] == "report" and launch["env"]["FLASHNEXT_PD_DEBUG"] == "1"
     announce = "prefilled" if mode == "async" else "arrival"
-    assert launch["env"]["FLASHNEXT_PD_ANNOUNCE"] == announce and S["ready_info"]["announce"] == announce
-    assert launch["env"]["FLASHNEXT_PD_GC_SYNC"] == ("1" if mode == "async" else "")
+    assert S["ready_info"]["announce"] == announce and launch["profile_rank_env"] == {}  # AGENTX_PD16 sets none
+    flags = dict(FLASHNEXT_PD_ASYNC_HANDOFF="1", FLASHNEXT_PD_ANNOUNCE="prefilled", FLASHNEXT_PD_GC_SYNC="1",
+                 FLASHNEXT_PD_ASYNC_RESTORE="1")  # the flags given; without them the profile's (here: unset)
+    assert {k: launch["env"].get(k) for k in flags} == (flags if mode == "async" else dict.fromkeys(flags))
+    # Job F: the served switches (SERVED_ENV under --env) and the record of every switch; the host's NUMA balancing
+    assert "FLASHNEXT_HOST_CODEC" not in launch["env"]  # the codec is the served prefill pools' field
+    assert sorted(S["switches"]) == sorted([*J.JOB_F_SWITCHES, "profile"])
+    assert S["switches"]["profile"] == "AGENTX_PD16"
+    assert S["switches"]["FLASHNEXT_PD_ASYNC_RESTORE"] == ("1" if mode == "async" else "0")
+    assert S["numa_balancing"] in ("0", "1", "2", None)
     su = S["suites"]
     o = su["oracle"]
     assert o["s3_passed"] and o["s2_passed"] and o["placement_ok"] and o["y1_equal_all"], o
@@ -372,11 +382,20 @@ def test_driver_end_to_end_on_the_fake_service(tmp_path, mode):
         assert ah["issue_ms"]["n"] > 0 and ah["join_steps"]["n"] > 0  # may hold no import; the samples are the run's)
         assert all(ah[n]["exports"] is not None for n in ("prefill0", "prefill1")), ah
     else:
-        assert ah is None and launch["env"]["FLASHNEXT_PD_ASYNC_HANDOFF"] == "0"
+        assert ah is None and "FLASHNEXT_PD_ASYNC_HANDOFF" not in launch["env"]  # unset: the ranks' sync default
     assert S["memory"]["private_peak"] > 0 and S["memory"]["mem_available_min"] > 0
     assert S["service_stop"]["returncode"] == 0
     # the stub model cannot retrieve keys: the passkey and isolation answers are the expected kills here
     assert any(k.startswith("passkey missing") for k in S["kills"])
+
+
+def test_pool_native_reads_each_pools_backend():
+    """Plan 114: the summary's native_trie.pools: each pool's stage and backend from its ready info ("py": its ranks
+    could not build or load the library and serve the Python twins; the gates' own fallback records are tested with
+    the modules, tests/test_native_trie.py, test_native_tier.py, test_shm_ring.py)."""
+    ready = dict(pools=dict(prefill0=dict(pd=dict(native_tier=dict(stages="tier", backend="py", fallback="no g++"))),
+                            prefill1=dict(pd={}), decode=dict(pd=dict(native_trie=dict(stages="dec", sha256="ab")))))
+    assert J.pool_native(ready) == dict(prefill0="tier:py", prefill1=None, decode="dec:native")
 
 
 def test_decode_shape_check_keys_the_self_test_and_names_the_gap():
@@ -440,6 +459,20 @@ def test_decode_shape_gate_refuses_warns_or_skips(monkeypatch):
         gate("warn")
 
 
+def test_decode_batch_switch_picks_the_b16_profile():
+    """Job G: --decode-batch 16 serves AGENTX_PD16_B16 (decode buckets 8 / 16, 48 self-test rows); 8 keeps the given
+    profile; 16 with another --profile is an argument error. Both decode keys are device-validated (B8: j288 / j299,
+    B16: j302 / j305), so either launches under the default refuse check."""
+    from merlin.serving.qwen3_8_flash_next.service import decode_shapes as DS
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    assert J.parse_args([]).profile == "AGENTX_PD16"
+    assert J.parse_args(["--decode-batch", "16"]).profile == J.B16_PROFILE == "AGENTX_PD16_B16"
+    with pytest.raises(SystemExit):
+        J.parse_args(["--decode-batch", "16", "--profile", "PD_DECODE_8C"])
+    b8, b16 = DS.check(PROFILES["AGENTX_PD16"]), DS.check(PROFILES[J.B16_PROFILE])
+    assert b8["key"] == [2, 262144, 24, 27500] and b8["gap"] is None and b8["validated_by"] == "j288 j299"
+    assert b16["key"] == [2, 262144, 48, 27500] and b16["gap"] is None and b16["validated_by"] == "j302 j305"
 
 
 def test_sp4_end_of_turn_excludes_divergences_after_the_turn_ended():
@@ -466,6 +499,23 @@ def test_sp4_end_of_turn_excludes_divergences_after_the_turn_ended():
     assert flags(dict(mechanics_ok=True, outputs_equal=False, sessions=[])) != []  # older summaries: as before
 
 
+def test_decode_moe_v2g_hook_is_off_until_plan_86_lands(monkeypatch):
+    """Plan 86 stage 2's hook: --decode-moe v2g serves AGENTX_PD16_B16_V2G with --decode-batch 16, refuses B8, and is
+    an argument error while PD_DECODE_8C_B16_V2G (so the deployment) does not exist. The default stays v2."""
+    from dataclasses import replace
+
+    from merlin.serving.qwen3_8_flash_next.service import profiles as P
+
+    assert J.parse_args(["--decode-batch", "16"]).decode_moe == "v2"
+    assert ("AGENTX_PD16_B16_V2G" in P.PROFILES) == ("PD_DECODE_8C_B16_V2G" in P.PROFILES)
+    if "PD_DECODE_8C_B16_V2G" not in P.PROFILES:
+        with pytest.raises(SystemExit):
+            J.parse_args(["--decode-batch", "16", "--decode-moe", "v2g"])
+        monkeypatch.setitem(P.PROFILES, "AGENTX_PD16_B16_V2G", replace(P.PROFILES["AGENTX_PD16_B16"],
+                                                                       name="AGENTX_PD16_B16_V2G"))
+    assert J.parse_args(["--decode-batch", "16", "--decode-moe", "v2g"]).profile == J.B16_V2G_PROFILE
+    with pytest.raises(SystemExit):
+        J.parse_args(["--decode-moe", "v2g"])  # B8 has no v2g
 
 
 @pytest.mark.parametrize("case", ["pass", "fail", "skipped", "crash"])
@@ -512,6 +562,62 @@ def test_sim_selftest_skips_without_nki():
     assert sim_selftest.run("AGENTX_PD16")["status"] == "skipped"
 
 
+def test_sim_selftest_wraps_fast_decode_attn(monkeypatch):
+    """service/sim_selftest must wrap `SH._DECODE_ATTN_FAST` (Q3.2_fast_setup) with `_sim` so `decode_self_test` on
+    CPU never dispatches a raw `wrap_nki(nki.jit(...))` fast attention kernel (regression for j500); origin/main's
+    kernel set (`SH._DECODE_NKI_MAIN`) is wrapped too, and the decode pool's kernel set reaches the self-test."""
+    import sys
+    import types
+
+    pytest.importorskip("torch")
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH
+    from merlin.serving.qwen3_8_flash_next.service import sim_selftest
+
+    fake_nki = types.ModuleType("nki")
+    fake_nki.isa = types.ModuleType("nki.isa")
+    fake_nki.language = types.ModuleType("nki.language")
+    fake_ka = types.ModuleType("nkilib.core.utils.kernel_assert")
+    fake_ka.kernel_assert = lambda c, m="": None
+    wrapped = []
+
+    def fake_sim(nki_mod, kernel):
+        wrapped.append(getattr(kernel, "__name__", repr(kernel)))
+        return f"SIM<{wrapped[-1]}>"
+
+    seen = {}
+
+    def fake_self_test(*args, **kwargs):
+        seen["decode_nki"] = dict(SH._DECODE_NKI)
+        seen["decode_nki_main"] = dict(SH._DECODE_NKI_MAIN)
+        seen["decode_attn_fast"] = dict(SH._DECODE_ATTN_FAST)
+        seen["impls"] = {k: kwargs.get(k) for k in ("attn_impl", "scores_impl", "write_impl", "back_impl")}
+        return dict(ok=True)
+
+    monkeypatch.setitem(sys.modules, "nki", fake_nki)
+    monkeypatch.setitem(sys.modules, "nki.isa", fake_nki.isa)
+    monkeypatch.setitem(sys.modules, "nki.language", fake_nki.language)
+    for mod_n in ("nkilib", "nkilib.core", "nkilib.core.utils"):
+        monkeypatch.setitem(sys.modules, mod_n, types.ModuleType(mod_n))
+    monkeypatch.setitem(sys.modules, "nkilib.core.utils.kernel_assert", fake_ka)
+    monkeypatch.setattr(sim_selftest, "_sim", fake_sim)
+    monkeypatch.setattr(SH, "decode_self_test", fake_self_test)
+    monkeypatch.setattr(SH, "_DECODE_NKI", dict(SH._DECODE_NKI))
+    monkeypatch.setattr(SH, "_DECODE_ATTN_FAST", {"attn_fast": "RAW_DEVICE_KERNEL"})
+    monkeypatch.setattr(SH, "_COUNT_NKI", dict(SH._COUNT_NKI))
+    monkeypatch.setattr(SH._FPD, "front_pd_self_test", SH._FPD.front_pd_self_test)
+    monkeypatch.setattr(SH, "_DECODE_NKI_MAIN", dict(SH._DECODE_NKI_MAIN))
+    monkeypatch.setattr(SH._FPD_MAIN, "front_pd_self_test", SH._FPD_MAIN.front_pd_self_test)
+
+    res = sim_selftest.run("AGENTX_PD16_200M_B16_K3")
+    assert res["status"] == "pass", res
+    assert set(seen["decode_attn_fast"]) >= {"attn_fast", "attn_fast_gc"}
+    assert all(str(v).startswith("SIM<") for v in seen["decode_attn_fast"].values())
+    assert set(seen["decode_nki"]) >= {"scores", "attn", "attn_gc", "topkv"}
+    assert all(str(v).startswith("SIM<") for v in seen["decode_nki"].values())
+    assert set(seen["decode_nki_main"]) == {"scores", "attn"}
+    assert all(str(v).startswith("SIM<") for v in seen["decode_nki_main"].values())
+    assert seen["impls"] == dict(attn_impl="nki_fast", scores_impl="fused_pd_v4", write_impl="fused",
+                                 back_impl="ag1_gate")  # the 200M decode pool's kernel set (PD_DECODE_200M_IMPLS)
 
 
 @pytest.mark.parametrize("case", ["pass", "fail", "warn", "crash"])
@@ -610,6 +716,26 @@ def test_async_readout_reports_the_export_pieces():
     assert (p0["window"]["pieces"], p0["window"]["exposed_s"]) == (6000, 7.75)
 
 
+def test_host_codec_readout():
+    """Plan 71: the coded tier's window readout from two /state samples; None on a raw tier."""
+    from merlin.serving.qwen3_8_flash_next.service.pd16_job import host_codec_readout
+
+    def st(t, inline, raw, enc, enc_raw, enc_s):
+        return dict(t=t, prefill=dict(prefill0=dict(host_codec=dict(
+            layout=dict(phys_units=1000, r=1.35),
+            store=dict(get_inline=inline, get_raw=raw, encoded_bytes=enc, encoded_raw_bytes=enc_raw, encode_s=enc_s,
+                       inline_s=0.0, raw_backlog_peak=3, overflow_peak=0),
+            usage=dict(phys_bytes=10), ranks=dict(step=5, ranks=[[100.0, 140.0, 0, 0], [100.0, 130.0, 0, 0]]),
+            requests=[dict(cap_units=1350)], applied=[dict(cap_units=1350)]))))
+
+    out = host_codec_readout(st(0.0, 5, 1, 100, 140, 1.0), st(100.0, 15, 1, 1100, 2540, 11.0))
+    p = out["prefill0"]
+    assert p["gets"] == dict(raw=0, inline=10)
+    assert p["ratio_encoded"] == 2.4 and p["busy"]["encode"] == 0.1 and p["r"] == 1.35
+    assert p["logical_over_physical"] == [1.4, 1.3] and p["logical_over_physical_min"] == 1.3
+    assert host_codec_readout(dict(t=0, prefill={}), dict(t=1, prefill={})) is None
+
+
 def test_numa_balancing_gate_records_and_flags(tmp_path):
     """Job F's pre-launch line: kernel.numa_balancing in the summary; anything but 0 (or unreadable) a flag only."""
     for val, flagged in (("0", False), ("1", True), (None, True)):
@@ -622,6 +748,33 @@ def test_numa_balancing_gate_records_and_flags(tmp_path):
         assert bool(S["flags"]) is flagged and all("numa_balancing" in f for f in S["flags"]), S["flags"]
 
 
+def test_sampler_rows_carry_the_host_codec_for_its_readout(monkeypatch):
+    """Plan 71's per-pool host_codec stats ride in every sampled row's prefill entry, so host_codec_readout has its
+    window (j299's samples left them out: attribution.host_codec was null)."""
+    monkeypatch.setattr(J, "_tree", lambda sid: [1])
+    monkeypatch.setattr(J, "_private_bytes", lambda pid: 10)
+
+    def codec(enc, raw):
+        return dict(store=dict(encoded_bytes=enc, encoded_raw_bytes=raw, get_raw=0, get_inline=1,
+                               encode_s=1.0, inline_s=0.1, raw_backlog_peak=3, overflow_peak=0),
+                    layout=dict(r=1.33, phys_units=7), ranks=dict(ranks=[[100, 138]]), usage=dict(phys_bytes=5))
+
+    class Client:
+        def __init__(self):
+            self.k = 0
+
+        def state(self):
+            self.k += 1
+            pools = {n: dict(host_codec=codec(100 * self.k, 137 * self.k)) for n in ("prefill0", "prefill1")}
+            return dict(replicas=[dict(stats=dict(pools=pools))])
+
+    sm = J.Sampler(period=3600)
+    sm.sid, sm.client = 99, Client()
+    sm.sample()
+    sm.sample()
+    assert all(r["prefill"]["prefill0"]["host_codec"]["layout"]["r"] == 1.33 for r in sm.states)
+    out = J.host_codec_readout(sm.states[0], sm.states[-1])
+    assert out["prefill0"]["ratio_encoded"] == 1.37 and out["prefill1"]["logical_over_physical_min"] == 1.38
 
 
 def test_sampler_keeps_each_numa_interval_once():
@@ -638,3 +791,80 @@ def test_sampler_keeps_each_numa_interval_once():
     assert s._new_trace("prefill0", [dict(step=3), dict(step=4)]) == [dict(step=3), dict(step=4)]  # steps apart
 
 
+def test_arena_size_comes_from_the_profile_unless_the_env_overrides():
+    """An arena per TP rank of the profile's arena_bytes in whole units: AGENTX_PD16's 20 GB, and the served
+    deployment's 44,188 units (j754: FLASHNEXT_PD_ARENA_GB=20). FLASHNEXT_PD_ARENA_GB overrides the size."""
+    from merlin.serving.qwen3_8_flash_next.service import pd_arena
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    P, S = PROFILES["AGENTX_PD16"], PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    assert P.arena_bytes == 20 * 10**9 and P.host_reserve_gb == 95.0
+    n = pd_arena.arena_bytes(P, env={})
+    assert n == 20 * 10**9 // pd_arena.UNIT * pd_arena.UNIT == 44_188 * pd_arena.UNIT
+    assert pd_arena.arena_bytes(S, env={}) == S.arena_bytes == n and S.host_reserve_gb == 95.0
+    assert pd_arena.arena_bytes(S, env={pd_arena.ARENA_ENV: "28"}) == 28 * 10**9 // pd_arena.UNIT * pd_arena.UNIT
+    with pytest.raises(ValueError, match="at least one"):
+        pd_arena.arena_bytes(S, env={pd_arena.ARENA_ENV: "0"})
+
+
+def test_sampler_keeps_the_decode_kv_composition_only_under_kv_diag(monkeypatch):
+    """FLASHNEXT_PD_KV_DIAG (plan 95): each sample keeps the decode pool's per chip KV composition (decode.kv_groups);
+    without it the decode row is unchanged (the compacted groups tuple only)."""
+    monkeypatch.setattr(J, "_tree", lambda sid: [1])
+    monkeypatch.setattr(J, "_private_bytes", lambda pid: 10)
+    kv = dict(trie=10, trie_shared=4, own=5, orphan=2, pinned=3, free=83, live=2, live_tokens=400, evicted_shared=1,
+              evicted_idle=6)
+
+    class Client:
+        def state(self):
+            dec = dict(running=2, groups=[dict(running=2, queued=1, announced=1, free_blocks=[40, 43],
+                                               pinned_blocks=[1, 2], retained_tokens=320, kv=kv)])
+            return dict(replicas=[dict(stats=dict(pools=dict(decode=dec)))])
+
+    for on in (False, True):
+        monkeypatch.setattr(J, "KV_DIAG", on)
+        sm = J.Sampler(period=3600)
+        sm.sid, sm.client = 99, Client()
+        sm.sample()
+        d = sm.states[-1]["decode"]
+        assert d["groups"] == [(2, 1, 1, 83, 3)]
+        if on:
+            assert d["kv_groups"] == [dict(kv, running=2, queued=1, announced=1, retained_tokens=320)]
+        else:
+            assert "kv_groups" not in d
+
+
+def test_samples_carry_kv_groups_and_the_host_census_into_the_summary(monkeypatch, tmp_path):
+    """Plans 95 and 99 in pd16_job together: under FLASHNEXT_PD_KV_DIAG each state sample (and its JSONL line) keeps
+    decode.kv_groups, the prefill pools' prefix_cache rides the same samples with FLASHNEXT_HOST_CENSUS's host.census
+    rows, and the summary's attribution reads host_census from them (rows deduplicated by t, oldest first)."""
+    monkeypatch.setattr(J, "_tree", lambda sid: [1])
+    monkeypatch.setattr(J, "_private_bytes", lambda pid: 10)
+    monkeypatch.setattr(J, "KV_DIAG", True)
+    kv = dict(trie=10, trie_shared=4, own=5, orphan=2, pinned=3, free=83, live=2, live_tokens=400)
+    r0, r1 = dict(t=100.0, group=0, dup_share=0.1), dict(t=130.0, group=0, dup_share=0.2)
+
+    class Client:
+        n = 0
+
+        def state(self):
+            self.n += 1
+            dec = dict(running=2, waiting=0, step_wall_s=dict(decode=float(self.n)),
+                       groups=[dict(running=2, queued=1, announced=1, free_blocks=[40, 43], pinned_blocks=[1, 2],
+                                    retained_tokens=320, kv=kv)])
+            pre = dict(step_wall_s=dict(prefill=float(self.n)),
+                       prefix_cache=dict(host=dict(census=dict(groups={"0": [r0, r1][:self.n]}))))
+            return dict(frontend=dict(generation_tokens=100 * self.n, prompt_tokens=1000 * self.n),
+                        replicas=[dict(stats=dict(pools=dict(decode=dec, prefill0=pre)))])
+
+    sm = J.Sampler(period=3600, path=tmp_path / "state_samples.jsonl")
+    sm.sid, sm.client = 99, Client()
+    sm.sample()
+    sm.sample()
+    rows = [json.loads(x) for x in (tmp_path / "state_samples.jsonl").read_text().splitlines()]
+    assert [len(r["prefill"]["prefill0"]["prefix_cache"]["host"]["census"]["groups"]["0"]) for r in rows] == [1, 2]
+    assert [r["decode"]["kv_groups"] for r in rows] == [[dict(kv, running=2, queued=1, announced=1,
+                                                              retained_tokens=320)]] * 2
+    att = J.attribution(sm.states, chips=2)
+    assert att["host_census"] == {"prefill0": {"0": [r0, r1]}}
+    assert J.attribution(rows, chips=2)["host_census"] == att["host_census"]  # the same from the JSONL

@@ -107,10 +107,10 @@ class _PairCli:
 
 
 def test_multiturn_repeats_and_probes_the_first_divergence(monkeypatch):
-    monkeypatch.setattr(J, "STATE_FRESH_S", 0.0)
     sm = J.Smoke.__new__(J.Smoke)
     sm.a = SimpleNamespace(turn_tokens=12, turn_ctx=2048, turn_repeats=3, margin_steps=J.MARGIN_STEPS)
     sm.cli, sm.tok, sm.G, sm.P, sm.n = _PairCli(), J.Tok("bytes"), 8, 2, 0
+    sm.fresh_s = 0.0  # settle(): the stub's state is always current
     out = sm.s_multiturn()
     assert out["mechanics_ok"] and not out["outputs_equal"] and out["repeats_equal"], out
     s0, s1 = out["sessions"]
@@ -140,3 +140,27 @@ def test_multiturn_repeats_and_probes_the_first_divergence(monkeypatch):
                                      for n in ("turn3", "single")})]
     tail = J.sp4_detail(out)
     assert tail.startswith(" [session 1 at token 6: margins turn3 0.2") and "repeats equal True" in tail, tail
+
+
+def test_multiturn_keeps_token_ids_only_under_kv_diag(monkeypatch):
+    """FLASHNEXT_PD_KV_DIAG (plan 95): S-P4 keeps every turn's output ids, the turn-3 / single-shot prompt and each
+    repeat side's ids next to their digests; the suite's verdicts and every other field are those without it."""
+    outs = {}
+    for on in (False, True):
+        monkeypatch.setattr(J, "KV_DIAG", on)
+        sm = J.Smoke.__new__(J.Smoke)
+        sm.a = SimpleNamespace(turn_tokens=12, turn_ctx=2048, turn_repeats=3, margin_steps=J.MARGIN_STEPS)
+        sm.cli, sm.tok, sm.G, sm.P, sm.n = _PairCli(), J.Tok("bytes"), 8, 2, 0
+        sm.fresh_s = 0.0
+        outs[on] = sm.s_multiturn()
+    on, off = outs[True], outs[False]
+    for s in on["sessions"]:
+        ids = s.pop("token_ids")
+        assert J.digest(ids["turn3"]) == s["digests"]["turn3"] and J.digest(ids["single"]) == s["digests"]["single"]
+        assert len(ids["turn1"]) == len(ids["turn2"]) == 12 and len(ids["prompt"]) == s["prompt"][-1]
+        p1, p2 = s["prompt"][0], s["prompt"][1]  # turns 1-2's prompts are its prefixes, each turn's output after them
+        assert ids["prompt"][p1:p1 + 12] == ids["turn1"] and ids["prompt"][p2:p2 + 12] == ids["turn2"]
+        for r in s["repeats"]:
+            for name in ("turn3", "single"):
+                assert J.digest(r[name].pop("tokens")) == r[name]["digest"]
+    assert on == off

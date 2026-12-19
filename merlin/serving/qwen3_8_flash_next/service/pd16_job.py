@@ -94,6 +94,10 @@ AL_TABLE = {"1": 1.65, "2": 2.06, "3": 2.32, "4": 2.47, "5": 2.59, "6": 2.66}  #
 PREDICTION = dict(tput_per_chip=8382.0, go=7500.0, kill=6000.0, concurrency=144, decode_batch=8,
                   note="plan 57's frozen prediction for job A: C144, B8 per decode chip, synchronous steps")
 STATE_FRESH_S = 1.5  # leaders publish statistics every 0.5 s; the router pushes them every 0.5 s
+# FLASHNEXT_PD_KV_DIAG=1 (protocol.kv_diag_enabled, plan 95; diagnostic only): the state samples keep the decode pool's
+# per chip KV composition (decode.kv_groups) and S-P4 keeps every turn's token ids (sessions[i].token_ids, the
+# repeats' per side `tokens`) next to their digests, for replaying flagged positions offline
+KV_DIAG = os.environ.get("FLASHNEXT_PD_KV_DIAG", "") == "1"
 TURN_REPEATS = 3  # S-P4: each turn-3 / single-shot pair is run again this many times (same prompt and placement)
 MARGIN_LO, MARGIN_HI, MARGIN_STEPS = 1e-3, 32.0, 8  # S-P4 margin probe: bracket (logits) and bisection steps
 MARGIN_SEED_BASE = 9_100_000  # seeds scanned for the probe's uniform
@@ -642,7 +646,13 @@ class Sampler(threading.Thread):
                                             sum(g.get("free_blocks") or []), sum(g.get("pinned_blocks") or []))
                                            for g in dec.get("groups", [])],
                                    retention=dec.get("retention"), gc=dec.get("gc"),
-                                   async_handoff=dec.get("async_handoff"), arena_io=dec.get("arena_io")),
+                                   async_handoff=dec.get("async_handoff"), arena_io=dec.get("arena_io"),
+                                   # plan 100 (decode rungs): the rung's steps per bucket, switches, placement
+                                   **({"decode_rungs": dec["decode_rungs"]} if dec.get("decode_rungs") else {}),
+                                   **({"kv_groups": [dict(g.get("kv") or {}, running=g.get("running"),
+                                                          queued=g.get("queued"), announced=g.get("announced"),
+                                                          retained_tokens=g.get("retained_tokens"))
+                                                     for g in dec.get("groups", [])]} if KV_DIAG else {})),
                        prefill={n: dict(pd=pool_stats(st, n).get("pd"), step_wall_s=pool_stats(st, n).get(
                            "step_wall_s"), steps=pool_stats(st, n).get("steps"),
                                         async_export=pool_stats(st, n).get("async_export"),
@@ -656,8 +666,14 @@ class Sampler(threading.Thread):
                                         chunk_wall_s=pool_stats(st, n).get("chunk_wall_s"),
                                         admit_wall_s=pool_stats(st, n).get("admit_wall_s"),
                                         prefix_cache=pool_stats(st, n).get("prefix_cache"),
-                                        gc=pool_stats(st, n).get("gc"))
-                                for n in ("prefill0", "prefill1")})
+                                        gc=pool_stats(st, n).get("gc"),
+                                        # plan 71's coded tier (None when raw): host_codec_readout reads it here
+                                        # (j299's attribution.host_codec was null: the samples did not carry it)
+                                        host_codec=pool_stats(st, n).get("host_codec"),
+                                        # Job F: the leader's /proc/vmstat NUMA intervals (its deque keeps 64)
+                                        numa_balance=self._new_trace(n + "/numa", pool_stats(st, n).get(
+                                            "numa_balance"), key="t"))
+                                for n in _prefill_pools_from_state(st)})
             with self.lock:
                 self.states.append(row)
             if self.path is not None:
@@ -805,9 +821,125 @@ def export_profiles(prof_dir: Path, deadline: float, workers: int = 4) -> dict:
 # ---------------------------------------------------------------------------------------------- service
 # Plan 57 Job F: the served state of the assembled items' switches that have no profile or in-module default, set in
 # the service's environment before --env K=V (which wins): a late NO-GO flips its entry here or passes --env.
+# Plan 71's lossless host tier codec (j290 GO) is the served prefill pools' field (PDPrefillProfile.host_codec).
 SERVED_ENV: dict = {}
 # Every Job F switch -> its value when the environment leaves it unset (None: the profile's), as summary["switches"]
+# records them: async restores (plan 62, --async-restore), the hand-off arenas' size and the RAM guard's reserve
+# (Job F: 28 GB / 63 GB). The union pad-row mask (plan 62 (g), j291) is the prefill pool profile's
 # (PDPrefillProfile.union_pad_rows).
+JOB_F_SWITCHES = dict(FLASHNEXT_PD_ASYNC_RESTORE="0",
+                      FLASHNEXT_PD_ARENA_GB=None, FLASHNEXT_HOST_RESERVE_GB=None,
+                      # Track A: NUMA per-role CPU split
+                      FLASHNEXT_NUMA_SPLIT_ROLES=None,
+                      # plan 114: the native decode retention tries and prefill tiers ("dec,tier"; off unless set)
+                      FLASHNEXT_NATIVE_TRIE="0",
+                      # plan 121: the prompt slab (None: unset, the profile's prompt_slab) and the pools'
+                      # shared-memory ring (off unless set)
+                      FLASHNEXT_PROMPT_SLAB=None, FLASHNEXT_SHM_RING="0")
+# Job G's decode-batch switch (--decode-batch 16): the profile it serves; summary["switches"]["profile"] records it
+B16_PROFILE = "AGENTX_PD16_B16"
+B16_V2G_PROFILE = "AGENTX_PD16_B16_V2G"  # --decode-moe v2g: plan 86 stage 2's hook, off by default
+
+
+SHM_RING_MODULE = "merlin.serving.qwen3_8_flash_next.service.shm_ring"
+
+
+def shm_ring_gate(env: dict) -> dict | None:
+    """Plan 121: when the ranks' environment names ring parts (FLASHNEXT_SHM_RING), build and load the ring's
+    library and run a pool of threads through one ring here first (shm_ring.local_test), as native_trie_gate does: a
+    bad value or a failed test fails the job before the service starts. A host that cannot build or load the library
+    (no compiler, a failed compile or dlopen) is recorded, not failed (the report's "fallback": the reason): every pool
+    will run on Gloo. (Past this gate a pool that fails its start-up self-test falls back to Gloo too, recorded in
+    ready_info pools.<pool>.pd.shm_ring.)"""
+    from .shm_ring import RING_ENV, ring_parts
+
+    v = env.get(RING_ENV, "").strip()
+    if not ring_parts({RING_ENV: v}):
+        return None
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run([sys.executable, "-m", SHM_RING_MODULE], env=env, capture_output=True, text=True,
+                           timeout=900, cwd=str(ROOT))
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"{RING_ENV}={v}: the shm ring's build / test timed out") from e
+    tag = "SHM_RING_OK "
+    line = next((x for x in p.stdout.splitlines() if x.startswith(tag)), None)
+    fb = next((x for x in p.stdout.splitlines() if x.startswith("SHM_RING_FALLBACK ")), None)
+    if p.returncode == 0 and line is None and fb is not None:
+        rep = dict(value=v, s=round(time.monotonic() - t0, 1), fallback=json.loads(fb.split(" ", 1)[1])["fallback"])
+        log(f"shm ring gate: FALLBACK to Gloo for every pool (this host cannot build or load the ring): "
+            f"{' '.join(rep['fallback'].split())[:500]}")
+        return rep
+    if p.returncode != 0 or line is None:
+        out = (p.stdout + p.stderr).strip()
+        raise RuntimeError(f"{RING_ENV}={v}: the shm ring's build / test failed (exit {p.returncode}):\n{out[-4000:]}")
+    rep = dict(value=v, s=round(time.monotonic() - t0, 1), info=json.loads(line[len(tag):]))
+    i = rep["info"]
+    log(f"shm ring gate passed in {rep['s']} s: {i['path']} ({i['version']}, {'built' if i['built'] else 'cached'}); "
+        f"{i['binding']}, {i['world']} threads, {i['payloads']} payloads and {i['agrees']} agrees")
+    return rep
+
+
+NATIVE_TRIE_MODULE = "merlin.serving.qwen3_8_flash_next.service.native_trie"
+
+
+def native_trie_gate(env: dict) -> dict | None:
+    """Plan 114: when the service's environment names native tries (FLASHNEXT_NATIVE_TRIE), build, load and self-test
+    them here first, in the job's container with the ranks' environment (the compiler is found as the ranks will
+    find it: $CXX, else g++ on PATH), so an ABI or self-test mismatch fails the job before the service starts, not
+    after its warm-up. The ranks then load the cached build (and self-test it again). A host that cannot build or load
+    a stage's library is recorded, not failed (the report's "fallback": {stage: record}): its ranks will serve the
+    exact Python tries or tiers."""
+    v = env.get("FLASHNEXT_NATIVE_TRIE", "").strip()
+    if v.lower() in ("", "0", "off", "none", "false", "no"):
+        return None
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run([sys.executable, "-m", NATIVE_TRIE_MODULE], env=env, capture_output=True, text=True,
+                           timeout=900, cwd=str(ROOT))
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"FLASHNEXT_NATIVE_TRIE={v}: the native trie's build / self-test timed out") from e
+    line = next((x for x in p.stdout.splitlines() if x.startswith(("NATIVE_TRIE_OK ", "NATIVE_TRIE_FALLBACK "))),
+                None)
+    if p.returncode != 0 or line is None:
+        out = (p.stdout + p.stderr).strip()
+        raise RuntimeError(f"FLASHNEXT_NATIVE_TRIE={v}: the native trie's build / self-test failed "
+                           f"(exit {p.returncode}):\n{out[-4000:]}")
+    rep = dict(value=v, s=round(time.monotonic() - t0, 1), info=json.loads(line.split(" ", 1)[1]))
+    i = rep["info"]
+    for name, b in (("dec", i if "path" in i else None), ("tier", i.get("tier"))):  # plan 114 stages 1 and 3
+        if b is not None:
+            log(f"native trie gate ({name}) passed in {rep['s']} s: {b['path']} ({b['version']}, "
+                f"{'built' if b['built'] else 'cached'}); self-test {b['self_test']}")
+    if i.get("fallback"):  # this host cannot build or load a stage's library: its ranks serve the Python twins
+        rep["fallback"] = i["fallback"]
+        for name, f in sorted(i["fallback"].items()):
+            log(f"native trie gate ({name}): FALLBACK to the Python {'tries' if name == 'dec' else 'tiers'}: "
+                f"{' '.join(f['reason'].split())[:500]}")
+    return rep
+
+
+def pool_native(ready_info: dict | None) -> dict:
+    """Plan 114: each pool's native stage after its ranks' start-up load, from its ready info: "<stage>:native", or
+    "<stage>:py" (the host could not build or load the library: the Python fallback); None: no native stage."""
+    out = {}
+    for k, v in ((ready_info or {}).get("pools") or {}).items():
+        pd = v.get("pd") or {}
+        x = pd.get("native_trie") or pd.get("native_tier")
+        out[k] = None if x is None else f"{x['stages']}:{x.get('backend', 'native')}"
+    return out
+
+
+def state_fresh_s(env) -> float:
+    """The wait before a /state that must hold every pool's statistics as of now (Smoke.settle, the AgentX phase's end
+    counters): a leader's next emit (its pool's FLASHNEXT_PD_STATS_PERIOD_S in the service's environment `env`, plan
+    116; replica.STATS_PERIOD_S = 0.5 s by default), the router's push (0.5 s) and 0.5 s of margin: STATE_FRESH_S at
+    the default period, 3 s at "0.5,2"."""
+    from .protocol import stats_period_s
+    from .replica import STATS_PERIOD_S
+
+    p = max(stats_period_s(r, STATS_PERIOD_S, env) for r in ("prefill", "decode"))
+    return max(STATE_FRESH_S, round(p + STATE_FRESH_S - STATS_PERIOD_S, 3))
 
 
 class Service:
@@ -816,14 +948,22 @@ class Service:
         self.port = a.port or _free_port()
         self.client = Client("127.0.0.1", self.port)
         self.proc = None
+        self.native_trie = None
+        self.fresh_s = STATE_FRESH_S  # launch(): state_fresh_s of the service's environment
 
     def launch(self) -> None:
         a = self.a
         (self.out / "service").mkdir(parents=True, exist_ok=True)
+        from .profiles import PROFILES, env_value, profile_env
+
         env = dict(os.environ, FLASHNEXT_PD_DEBUG="1", FLASHNEXT_MTP_ACCEPT=a.accept_mode,
-                   FLASHNEXT_MTP_AL_TABLE=json.dumps(AL_TABLE), FLASHNEXT_PD_MTP_SELFTEST=a.mtp_selftest,
-                   FLASHNEXT_PD_ASYNC_HANDOFF="1" if a.async_handoff else "0", FLASHNEXT_PD_ANNOUNCE=a.announce,
-                   FLASHNEXT_PD_GC_SYNC=a.gc_sync)
+                   FLASHNEXT_MTP_AL_TABLE=json.dumps(AL_TABLE), FLASHNEXT_PD_MTP_SELFTEST=a.mtp_selftest)
+        # the hand-off switches given on the command line override the profile's (profiles.RANK_ENV: the service
+        # exports those to its ranks itself)
+        for k, v in (("FLASHNEXT_PD_ASYNC_HANDOFF", a.async_handoff), ("FLASHNEXT_PD_ANNOUNCE", a.announce),
+                     ("FLASHNEXT_PD_GC_SYNC", a.gc_sync), ("FLASHNEXT_PD_ASYNC_RESTORE", a.async_restore)):
+            if v is not None:
+                env[k] = env_value(v)
         if a.profile_after > 0:
             env["FLASHNEXT_PD_PROFILE_TRIGGER"] = str(self.out / "service" / "profile_trigger.json")
         env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -832,10 +972,21 @@ class Service:
         for kv in a.env:
             k, _, v = kv.partition("=")
             env[k] = v
+        prof = PROFILES.get(a.profile)
+        ranks = profile_env(prof, env)  # what the service's ranks see: this environment, then the profile's switches
+        self.switches = dict({k: ranks.get(k, d) for k, d in JOB_F_SWITCHES.items()}, profile=a.profile)
+        log(f"switches: {json.dumps(self.switches)}")
+        self.shm_ring = shm_ring_gate(ranks)
+        self.native_trie = native_trie_gate(ranks)
+        self.fresh_s = state_fresh_s(ranks)  # plan 116: the leaders' statistics period sets how old /state may be
+        if self.fresh_s != STATE_FRESH_S:
+            log(f"state freshness wait {self.fresh_s} s (FLASHNEXT_PD_STATS_PERIOD_S "
+                f"{ranks.get('FLASHNEXT_PD_STATS_PERIOD_S')!r})")
         cmd = [sys.executable, "-m", a.service_module, "--profile", a.profile, "--host", "127.0.0.1", "--port",
                str(self.port), "--log-dir", str(self.out / "service")]
         write(self.out / "launch.json", dict(command=cmd, env={k: env[k] for k in sorted(env) if k.startswith(
-            ("FLASHNEXT_", "NEURON_RT_VISIBLE", "QWEN_"))}, started_unix=time.time()))
+            ("FLASHNEXT_", "NEURON_RT_VISIBLE", "QWEN_"))}, profile_rank_env=prof.rank_env() if hasattr(
+                prof, "rank_env") else {}, started_unix=time.time()))
         self.log = (self.out / "service.log").open("w")
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
                                      env=env, cwd=str(ROOT))
@@ -887,6 +1038,7 @@ def _free_port() -> int:
 class Smoke:
     def __init__(self, a, svc: Service, tok: Tok, out: Path, groups: int, pools: int):
         self.a, self.svc, self.cli, self.tok, self.out = a, svc, svc.client, tok, out
+        self.fresh_s = svc.fresh_s  # settle(): the wait for the leaders' statistics (state_fresh_s)
         self.G, self.P = groups, pools
         self.n = 0
 
@@ -902,7 +1054,7 @@ class Smoke:
             if not st.get("active_requests") and not router_stats(st).get("inflight"):
                 break
             time.sleep(0.5)
-        time.sleep(STATE_FRESH_S)
+        time.sleep(self.fresh_s)
         return self.cli.state()
 
     def pool_of(self, g: int) -> int:
@@ -1005,7 +1157,7 @@ class Smoke:
         n_out, out = self.a.turn_tokens, dict(sessions=[])
         sessions = [(0, 1 % self.G, 2 % self.G, 0)]
         if self.G >= 6:
-            sessions.append((4, 5, 6, 1))
+            sessions.append((4, 5, 6, 1 % self.P))
         for si, (g1, g2, g3, p1) in enumerate(sessions):
             p2 = (p1 + 1) % self.P
             base = self.tok.encode(f" Session {si} of the P/D smoke. ") + passkey_prompt(self.tok, self.a.turn_ctx,
@@ -1035,6 +1187,9 @@ class Smoke:
             first = dict(turn3=rows[-1]["tokens"], single=single["tokens"])
             sides = dict(turn3=dict(pool=p2, chip=g2), single=dict(pool=p1, chip=g3))
             s["digests"] = {name: digest(t) for name, t in first.items()}
+            if KV_DIAG:  # every turn's output ids, and the turn-3 / single-shot prompt (turns 1-2: its prefixes)
+                s["token_ids"] = dict(turn1=list(rows[0]["tokens"]), turn2=list(rows[1]["tokens"]),
+                                      turn3=list(rows[2]["tokens"]), single=list(single["tokens"]), prompt=list(prompt))
             reps, pairs = self.turn_repeats(si, prompt, n_out, sides, first)
             s["repeats"] = reps
             s["repeats_equal"] = all(r["equal"] for r in reps)
@@ -1086,7 +1241,8 @@ class Smoke:
             reps.append(dict(equal=kd is None, first_divergence=kd,
                              **{name: dict(digest=digest(t), vs_first=pair_divergence(t, first[name]),
                                            cached=dd.get(rids[name], {}).get("cached"),
-                                           c_d=dd.get(rids[name], {}).get("c_d"))
+                                           c_d=dd.get(rids[name], {}).get("c_d"),
+                                           **({"tokens": list(t)} if KV_DIAG else {}))
                                 for name, t in got.items()}))
             pairs.append((got["turn3"], got["single"]))
         return reps, pairs
@@ -1290,7 +1446,7 @@ def agentx_phase(a, svc: Service, sampler: Sampler, out: Path, deadline: float) 
         trig.stop_ev.set()
         trig.join(timeout=30)
     sampler.client = None
-    time.sleep(STATE_FRESH_S)
+    time.sleep(svc.fresh_s)
     st1 = svc.client.state()
     s0, s1 = st0.get("spec") or {}, st1.get("spec") or {}
     spec = {k: (s1.get(k) or 0) - (s0.get(k) or 0) for k in ("verify_steps", "committed_tokens", "drafted_tokens")}
@@ -1358,6 +1514,8 @@ def attribution(states: list, chips: int) -> dict:
     out["async_handoff"] = async_readout(a, b)
     out["prefill_trace"] = prefill_trace_summary(states)
     out["rank_skew"] = rank_skew_summary(states)
+    out["host_codec"] = host_codec_readout(a, b)
+    out["host_census"] = host_census_readout(states)
     return out
 
 
@@ -1422,6 +1580,53 @@ def rank_skew_summary(states: list) -> dict:
                                           migrated_per_s=mean([x["migrated_per_s"] for x in nb]),
                                           pte_updates_per_s=mean([x["pte_updates_per_s"] for x in nb]))
     return out
+
+
+def host_codec_readout(a: dict, b: dict) -> dict | None:
+    """Plan 71's coded host tier (PDPrefillProfile.host_codec), per prefill pool, over the AgentX window: the leader
+    rank's store (coded ratio of what it encoded, restored units read raw / decoded inline, encode / inline
+    thread-seconds per window second, raw backlog and overflow peaks, physical pages), every rank's logical /
+    physical bytes at the last gather and r, and the cap requests and records. None when the tier is raw."""
+    out = {}
+    for n in _prefill_pools_from_samples([a, b]):
+        ca = (a.get("prefill", {}).get(n) or {}).get("host_codec") or {}
+        cb = (b.get("prefill", {}).get(n) or {}).get("host_codec")
+        if not cb:
+            continue
+        sa, sb = ca.get("store") or {}, cb.get("store") or {}
+        d = {k: v - (sa.get(k) or 0) for k, v in sb.items() if isinstance(v, (int, float))}
+        dt = (b.get("t") or 0) - (a.get("t") or 0)
+        ranks = (cb.get("ranks") or {}).get("ranks") or []
+        lp = [round(lg / p, 4) for p, lg, *_ in ranks if p > 0]
+        lay = cb.get("layout") or {}
+        out[n] = dict(r=lay.get("r"), phys_units=lay.get("phys_units"),
+                      ratio_encoded=round(d.get("encoded_raw_bytes", 0) / d["encoded_bytes"], 4)
+                      if d.get("encoded_bytes") else None,
+                      gets=dict(raw=d.get("get_raw", 0), inline=d.get("get_inline", 0)),
+                      busy=dict(encode=round(d.get("encode_s", 0) / dt, 4) if dt else None,
+                                inline=round(d.get("inline_s", 0) / dt, 4) if dt else None),
+                      raw_backlog_peak=sb.get("raw_backlog_peak"), overflow_peak=sb.get("overflow_peak"),
+                      usage_end=cb.get("usage"), logical_over_physical=lp,
+                      logical_over_physical_min=min(lp) if lp else None,
+                      cap_requests=len(cb.get("requests") or []), cap_applied=(cb.get("applied") or [])[-4:])
+    return out or None
+
+
+def host_census_readout(states: list) -> dict | None:
+    """Plan 99's host-tier census (FLASHNEXT_HOST_CENSUS=1; prefix_cache.HostCensus), per prefill pool and DP group:
+    every census row the samples carried (one per ~30 s, prefix_cache.host.census, deduplicated by its time `t`),
+    oldest first. Row fields: HostCensus.row. None when the census is off."""
+    out = {}
+    for n in _prefill_pools_from_samples(states):
+        by: dict = {}
+        for s in states:
+            pc = ((s.get("prefill") or {}).get(n) or {}).get("prefix_cache") or {}
+            for g, rows in (((pc.get("host") or {}).get("census") or {}).get("groups") or {}).items():
+                for r in rows:
+                    by.setdefault(str(g), {})[r["t"]] = r
+        if by:
+            out[n] = {g: [v[t] for t in sorted(v)] for g, v in sorted(by.items())}
+    return out or None
 
 
 def prefill_trace_summary(states: list) -> dict:
@@ -1646,6 +1851,13 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR") or "pd16_job_out")
     ap.add_argument("--profile", default="AGENTX_PD16")
+    ap.add_argument("--decode-batch", type=int, choices=(8, 16), default=8,
+                    help="Job G's decode-batch switch: 8 serves --profile as given (AGENTX_PD16: B8); 16 serves "
+                         "AGENTX_PD16_B16 (decode buckets 8 / 16, plan 65's v2 decode MoE) and refuses any other "
+                         "--profile")
+    ap.add_argument("--decode-moe", choices=("v2", "v2g"), default="v2",
+                    help="with --decode-batch 16, the decode MoE: v2 (plan 65, AGENTX_PD16_B16) or plan 86's v2g "
+                         "(AGENTX_PD16_B16_V2G, which exists only once plan 86 stage 2 is merged)")
     ap.add_argument("--decode-shape-check", choices=("auto", "refuse", "warn", "off"), default="auto",
                     help="the decode pool's self-test shape against decode_shapes.VALIDATED before launch: refuse "
                          "(no launch) or warn (a flag) when no device run passed it; auto: refuse for the real "
@@ -1686,10 +1898,12 @@ def parse_args(argv=None):
     ap.add_argument("--margin-steps", type=int, default=MARGIN_STEPS,
                     help="S-P4: bisection steps of the margin probe at the first divergence (0: no probe)")
     ap.add_argument("--al-tokens", type=int, default=512)
-    ap.add_argument("--al-band", type=lambda v: [float(x) for x in v.split(",")], default=list(AL_BAND),
-                    help="S-P5's band for the real AL (reported, not gating; CPU tests: the stub's 1.0)")
-    ap.add_argument("--al-target", type=float, default=AL_TABLE["2"],
-                    help="S-P5's synthetic AL target (the frozen table's k = 2), per decode group and aggregate")
+    ap.add_argument("--al-band", type=lambda v: [float(x) for x in v.split(",")], default=None,
+                    help="S-P5's band for the real AL (defaults to AL_BAND for K=2, else [0.90, 1.10] * al_target; "
+                         "CPU tests: the stub's 1.0)")
+    ap.add_argument("--al-target", type=float, default=None,
+                    help="S-P5's synthetic AL target (defaults to the profile's mtp_al, e.g. 2.06 for K=2, 2.32 for "
+                         "K=3, 2.47 for K=4), per decode group and aggregate")
     ap.add_argument("--al-tol", type=float, default=0.02, help="S-P5's relative tolerance on the synthetic AL")
     ap.add_argument("--iso-n", type=int, default=16)
     ap.add_argument("--iso-shared", type=int, default=89000)
@@ -1697,20 +1911,27 @@ def parse_args(argv=None):
     ap.add_argument("--concurrency", type=int, default=144)
     ap.add_argument("--duration", type=int, default=900,
                     help="AgentX seconds (AIPerf's agentx scenario refuses < 900 without --unsafe-override: j218)")
-    ap.add_argument("--async-handoff", action="store_true",
-                    help="FLASHNEXT_PD_ASYNC_HANDOFF=1: imports in rounds inside the decode steps, exports read back "
-                         "inside the next prefill step (default: the synchronous hand-off)")
+    ap.add_argument("--async-handoff", action=argparse.BooleanOptionalAction, default=None,
+                    help="FLASHNEXT_PD_ASYNC_HANDOFF=1 (--no-async-handoff: 0): imports in rounds inside the decode "
+                         "steps, exports read back inside the next prefill step (default: the profile's "
+                         "async_handoff, else the synchronous hand-off)")
     ap.add_argument("--mem-guard-gb", type=float, default=1370.0,
                     help="host memory guard: the service tree's private memory (anon + shmem PSS, the evaluator's "
                          "host_private) above this many GB stops the AgentX client and records why (0: off; the task's "
                          "cap is 1,400 GB)")
-    ap.add_argument("--gc-sync", default="",
+    ap.add_argument("--async-restore", action=argparse.BooleanOptionalAction, default=None,
+                    help="FLASHNEXT_PD_ASYNC_RESTORE=1 (plan 62; --no-async-restore: 0): the prefill pools' host-tier "
+                    "restores issued in the step's launch pieces (host_kv.RestoreStager) instead of synchronously at "
+                    "admission (default: the profile's async_restore, else off)")
+    ap.add_argument("--gc-sync", default=None,
                     help="FLASHNEXT_PD_GC_SYNC (pd_rank.SyncGc): '' off (job 224), 1 (128 / 1024 executed steps "
-                         "between full collections in prefill / decode pools, on every rank at once) or 'P,D'")
-    ap.add_argument("--announce", choices=("arrival", "prefilled", "soft"), default="arrival",
+                         "between full collections in prefill / decode pools, on every rank at once) or 'P,D' "
+                         "(default: the profile's gc_sync, else off)")
+    ap.add_argument("--announce", choices=("arrival", "prefilled", "soft"), default=None,
                     help="FLASHNEXT_PD_ANNOUNCE: when the router announces a request to the decode pool (which pins "
                          "its retention match until the import): at arrival (job 224) or once its prefill is done "
-                         "(job C: prefilled; soft: plus an eviction-priority hint of the match at arrival, no pin)")
+                         "(job C: prefilled; soft: plus an eviction-priority hint of the match at arrival, no pin; "
+                         "default: the profile's announce, else arrival)")
     ap.add_argument("--chips", type=int, default=16)
     ap.add_argument("--no-bench", action="store_true")
     ap.add_argument("--agentx-mock", type=float, default=0.0, help="CPU tests: mock_agentx for this many seconds")
@@ -1724,8 +1945,27 @@ def parse_args(argv=None):
     ap.add_argument("--prediction", default="",
                     help="JSON over the frozen PREDICTION (job A's): tput_per_chip, go, kill and a note, e.g. job C's "
                          "simulator prediction frozen in its submit note")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    if a.decode_batch == 16:
+        if a.profile not in ("AGENTX_PD16", B16_PROFILE, B16_V2G_PROFILE):
+            ap.error(f"--decode-batch 16 serves {B16_PROFILE}, not --profile {a.profile}")
+        a.profile = B16_V2G_PROFILE if a.decode_moe == "v2g" else B16_PROFILE
+    if a.decode_moe == "v2g":
+        from .profiles import PROFILES
 
+        if a.decode_batch != 16:
+            ap.error("--decode-moe v2g needs --decode-batch 16 (v2g is plan 86's B16 decode MoE)")
+        if B16_V2G_PROFILE not in PROFILES:
+            ap.error(f"--decode-moe v2g: no {B16_V2G_PROFILE} (plan 86 stage 2, PD_DECODE_8C_B16_V2G, is not merged)")
+    if a.al_target is None:
+        from .profiles import PROFILES
+
+        prof = PROFILES.get(a.profile)
+        a.al_target = float(getattr(prof, "mtp_al", AL_TABLE["2"]))
+    if a.al_band is None:
+        a.al_band = (list(AL_BAND) if abs(a.al_target - AL_TABLE["2"]) < 1e-6
+                     else [round(0.90 * a.al_target, 2), round(1.10 * a.al_target, 2)])
+    return a
 
 
 NUMA_BALANCING = Path("/proc/sys/kernel/numa_balancing")
@@ -1782,11 +2022,23 @@ def main(argv=None) -> int:
         sim_self_test_gate(a, S)
         svc.launch()
         sampler.sid = svc.proc.pid
+        S["switches"] = svc.switches
+        if svc.native_trie is not None:
+            S["native_trie"] = svc.native_trie
+        if svc.shm_ring is not None:
+            S["shm_ring"] = svc.shm_ring
         S["ready_s"] = round(svc.wait_ready(a.ready_timeout), 1)
         log(f"service ready in {S['ready_s']} s")
         S["config"] = svc.client.get("/config")[1]
         st = svc.client.state()
         S["ready_info"] = (st.get("replicas") or [{}])[0].get("ready")
+        if svc.shm_ring is not None:  # plan 121: each pool's transport after its start-up self-test (ring or gloo)
+            S["shm_ring"]["pools"] = {k: ((v.get("pd") or {}).get("shm_ring") or {}).get("transport")
+                                      for k, v in ((S["ready_info"] or {}).get("pools") or {}).items()}
+            log(f"shm ring transport per pool: {json.dumps(S['shm_ring']['pools'])}")
+        if svc.native_trie is not None:  # plan 114: each pool's tries or tiers after its start-up load
+            S["native_trie"]["pools"] = pool_native(S["ready_info"])
+            log(f"native trie backend per pool: {json.dumps(S['native_trie']['pools'])}")
         S["numa"] = numa_summary(st)
         log(f"NUMA placement: {json.dumps(S['numa'])}")
         write(out / "state_ready.json", st)
