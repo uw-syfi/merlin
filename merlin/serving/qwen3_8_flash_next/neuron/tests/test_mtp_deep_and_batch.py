@@ -107,6 +107,51 @@ def test_v2_tag_and_launch_rows_for_deep_mtp_and_large_batch():
         assert nch is not None and rp // nch <= 16 and (rp // nch) * nch == rp, (R, rp, nch)
 
 
+def test_g1_gdn_batch_chunking_exactness():
+    """B24 and B32 chunk g1_gdn into <= g1_max_batch(L) launches with bitwise identical outputs."""
+    assert [DP.g1_max_batch(L) for L in (3, 4, 5, 6)] == [20, 16, 16, 12]
+
+    calls = []
+
+    def fake_core(xp, w, conv_v, ssm_v, pend, sl, crd, cwr, sel):
+        Bp = sl.shape[-1]
+        L = xp.shape[0] // Bp
+        calls.append((Bp, L))
+        assert Bp * L <= 128 and Bp * (3 + L) <= 128, (Bp, L)
+        assert crd.shape[-1] == Bp and cwr.shape[-1] == Bp and sel.shape[-1] == Bp * (L + 1)
+        # Pure deterministic per-request transform that reads sl/crd/cwr/sel and mutates pools in place
+        scale = sl.view(Bp, 1, 1).to(xp.dtype) * 0.25 + sel.view(Bp, L + 1)[:, :L].unsqueeze(-1).to(xp.dtype)
+        y = xp.view(Bp, L, -1) + scale
+        s = sl.view(-1).long()
+        ssm_v[s] = ssm_v[s] + cwr.view(Bp, 1).float()
+        pend[s] = pend[s] + crd.view(Bp, 1).float()
+        return y.reshape(-1, xp.shape[1])
+
+    for B, L, want_chunks in ((16, 4, [16]), (16, 5, [16]), (24, 3, [12, 12]), (24, 4, [12, 12]),
+                              (32, 3, [16, 16]), (32, 4, [16, 16])):
+        calls.clear()
+        S_pool, H, C, HV = 48, 32, 32, 2
+        g = torch.Generator().manual_seed(100 * B + L)
+        x = torch.randn(B * L, H, generator=g, dtype=torch.bfloat16)
+        inp = DP.g1_inputs(list(range(1, B + 1)), [i % L for i in range(B)], B, L, S_pool)
+        win = torch.randn(S_pool, 3 + L, C, generator=g, dtype=torch.bfloat16)
+        ssm = torch.randn(S_pool, HV, 4, 4, generator=g, dtype=torch.float32)
+        pend = torch.zeros(S_pool, 8, dtype=torch.float32)
+        ssm_ref, pend_ref = ssm.clone(), pend.clone()
+        y = DP.g1_gdn(x, {}, win, ssm, pend, inp["g1_slots"], inp["g1_crd"], inp["g1_cwr"], inp["g1_sel"],
+                      L=L, core=fake_core)
+        assert [c[0] for c in calls] == want_chunks, (B, L, calls)
+        # Verify bitwise equivalence against running each chunk independently
+        y_ref_parts = []
+        off = 0
+        for cb in want_chunks:
+            y_ref_parts.append(fake_core(
+                x[off * L:(off + cb) * L], {}, win.view(S_pool * (3 + L), C), ssm_ref.view(S_pool, -1), pend_ref,
+                inp["g1_slots"][:, off:off + cb], inp["g1_crd"][:, off:off + cb],
+                inp["g1_cwr"][:, off:off + cb], inp["g1_sel"][:, off * (L + 1):(off + cb) * (L + 1)]))
+            off += cb
+        assert torch.equal(y, torch.cat(y_ref_parts, 0))
+        assert torch.equal(ssm, ssm_ref) and torch.equal(pend, pend_ref)
 
 
 def test_fused_routed_v2_two_slice_exactness(monkeypatch):
@@ -127,6 +172,26 @@ def test_fused_routed_v2_two_slice_exactness(monkeypatch):
         assert seen == want and torch.equal(y, (x * 2).to(torch.bfloat16))
 
 
+@pytest.mark.parametrize("prof_name,k", [
+    ("PD_DECODE_8C_B16_V2G_K3", 3),
+    ("PD_DECODE_8C_B24_V2G_K3", 3),
+])
+def test_program_chain_stages_and_b03_tags_for_deep_mtp(cfg, prof_name, k):
+    """Chain stage lists at K=3 (L=4) and K=4 (L=5) assign distinct MoE tags m1..mK and keep every region B03-safe."""
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_decode_chain import _moe_tag, _weights
+
+    ecfg = EngineConfig(**PROFILES[prof_name].engine_kwargs())
+    assert ecfg.mtp_k == k and ecfg.decode_chain == "block"
+    st = prog.build_chain_stages(ecfg, cfg, _weights(cfg), k + 1)
+    moe = {s.name: s.fn for s in st if s.kind == "moe_block"}
+    tags = {name: _moe_tag(fn) for name, fn in moe.items()}
+    expected_mtp = {"Lmtp.moe": "m1"} | {f"p{p}.Lmtp.moe": f"m{p}" for p in range(2, k + 1)}
+    for name, want_tag in expected_mtp.items():
+        assert tags[name] == want_tag, (prof_name, name, tags.get(name), want_tag)
+    regs = prog.group_regions(st, "block", ("chain.out",))
+    for r in regs:
+        r_tags = [tags[s.name] for s in r.stages if s.name in tags]
+        assert len(r_tags) == len(set(r_tags)), (prof_name, r.name, r_tags)
 
 
 @pytest.mark.parametrize("k", [3, 4])
@@ -195,3 +260,53 @@ def test_qsa_attn_single_launch_and_b03_chunks(monkeypatch):
             assert seen == want and m.shape == (R, 12) and o.shape == (R, 12, 256)
 
 
+def test_g1_gdn_b03_tags_and_block_template_reuse(cfg, monkeypatch):
+    """Every gdn_core launch inside a 4-layer decode block region gets a strictly unique B03 tag (g0, g0b, g1, g1b,
+    g2, g2b at B=24/32) AND all 11 middle decode block regions collapse to ONE compiled region template."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_layer as GL
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_decode_chain import _weights
+
+    # 1. Tag assignment at B=16 (1 chunk/layer) and B=24, B=32 (2 chunks/layer) across layers L4, L5, L6
+    seen = []
+
+    def spy_gdn_core(x, w, conv, ssm, pend, sl, crd, cwr, sel, variant="g1", floor=False, tag=""):
+        seen.append((sl.shape[-1], tag))
+        return torch.zeros_like(x)
+
+    monkeypatch.setattr(GL, "gdn_core", spy_gdn_core)
+    L, S_pool, H, C = 4, 48, 32, 16
+    for B, want_tags in (
+        (16, [(16, "g0"), (16, "g1"), (16, "g2")]),
+        (24, [(12, "g0"), (12, "g0b"), (12, "g1"), (12, "g1b"), (12, "g2"), (12, "g2b")]),
+        (32, [(16, "g0"), (16, "g0b"), (16, "g1"), (16, "g1b"), (16, "g2"), (16, "g2b")]),
+    ):
+        seen.clear()
+        win = torch.zeros(S_pool, 3 + L, C)
+        ssm = torch.zeros(S_pool, 2, 4, 4)
+        pend = torch.zeros(S_pool, 16)
+        inp = DP.g1_inputs(list(range(1, B + 1)), [0] * B, B, L, S_pool)
+        x = torch.zeros(B * L, H, dtype=torch.bfloat16)
+        for layer_i in (4, 5, 6):
+            DP.g1_gdn(x, {}, win, ssm, pend, inp["g1_slots"], inp["g1_crd"], inp["g1_cwr"], inp["g1_sel"], L,
+                      tag=DP.g1_tag(layer_i))
+        assert seen == want_tags
+        assert len({t for _, t in seen}) == len(seen)
+        assert all(t in GL.G1_TAGS for _, t in seen)
+
+    # 2. Verify every decode block region in B24 K=3 has strictly unique GDN tags AND middle block reuse
+    for prof_name in ("PD_DECODE_8C_B24_V2G_K3",):
+        ecfg = EngineConfig(**PROFILES[prof_name].engine_kwargs())
+        st = prog.build_chain_stages(ecfg, cfg, _weights(cfg), ecfg.mtp_k + 1)
+        regs = prog.group_regions(st, "block", ("chain.out",))
+        gdn_tags_by_stage = {}
+        for s in st:
+            if s.kind == "gdn_decode":
+                g1t = s.fn.__defaults__[1] if s.fn.__defaults__ and len(s.fn.__defaults__) >= 2 else None
+                assert g1t in ("g0", "g1", "g2"), (prof_name, s.name, g1t)
+                gdn_tags_by_stage[s.name] = g1t
+        for r in regs:
+            rt = [gdn_tags_by_stage[s.name] for s in r.stages if s.name in gdn_tags_by_stage]
+            assert len(rt) == len(set(rt)), (prof_name, r.name, rt)
+        # Middle blocks L3..L7 through L43..L47 share ONE exact region signature template
+        mid = [r for r in regs if r.name.startswith("L") and ".qsa_back.." in r.name and ".qsa_front" in r.name]
+        assert len(mid) == 11 and len({r.sig for r in mid}) == 1, (prof_name, len(mid))

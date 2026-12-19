@@ -182,6 +182,22 @@ def test_warmup_with_a_chain_warms_only_the_chain(monkeypatch):
 
 
 
+@pytest.mark.parametrize("B,L", [(8, 3), (16, 4), (24, 4), (32, 4)])
+def test_g1_static_plus_dynamic_matches_g1_inputs_bitwise(B, L):
+    """decode_pd.g1_static | decode_pd.g1_dynamic equals decode_pd.g1_inputs bit-for-bit across all decode shapes."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
+
+    slots = [1 + (i * 3) % 45 for i in range(B - 2)]
+    acc = [i % (L + 1) for i in range(B - 2)]
+    full = DP.g1_inputs(slots, acc, B, L, num_slots=48)
+    st = DP.g1_static(slots, B, L, num_slots=48)
+    dy = DP.g1_dynamic(slots, acc, B, L, num_slots=48)
+    assert set(st) == {"g1_slots", "g1_cwr"}
+    assert set(dy) == {"g1_crd", "g1_sel"}
+    merged = st | dy
+    assert set(merged) == set(full)
+    for k in full:
+        assert merged[k].dtype == full[k].dtype and torch.equal(merged[k], full[k]), k
 
 
 
@@ -291,5 +307,41 @@ def test_bench_pd_decode_direct_aot_delta_and_env_meta(monkeypatch):
         assert secret not in meta and secret not in fn_env
 
 
+def test_fast_g1_dynamic_ple_window_rows_and_ple_build_ctx_arr_exact():
+    """Bit-exact parity for fast NumPy g1_dynamic, ple_window_rows, and _ple_build_ctx_arr across edge cases."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import engine as eng_mod
+
+    # g1_dynamic edge cases: empty, full, partial, out-of-range negative & > max clamp.
+    for B, L in ((1, 1), (4, 3), (8, 4), (24, 4), (32, 5)):
+        for slots, acc in (([], []), ([-2, 0, 15, 99], [-1, 0, L, L + 5]),
+                           ([1 + (i * 3) % 45 for i in range(B)], [i % (L + 1) for i in range(B)])):
+            if len(slots) > B:
+                continue
+            full = DP.g1_inputs(slots, acc, B, L, num_slots=48)
+            dy = DP.g1_dynamic(slots, acc, B, L, num_slots=48)
+            for k in ("g1_crd", "g1_sel"):
+                assert dy[k].dtype == full[k].dtype and dy[k].shape == full[k].shape
+                assert torch.equal(dy[k], full[k]), (B, L, k)
+
+    # ple_window_rows edge cases.
+    for B, Ls, W in ((1, 9, 13), (8, 9, 12), (24, 9, 13)):
+        for n in (0, min(3, B), B):
+            slots = [1 + i * 2 for i in range(n)]
+            acc = [i % 4 for i in range(n)]
+            ref = torch.tensor([s * W + a + j for s, a in zip(slots, acc) for j in range(Ls)]
+                               + [j for _ in range(B - n) for j in range(Ls)], dtype=torch.int64)
+            got = DP.ple_window_rows(slots, acc, B, Ls, W)
+            assert got.dtype == ref.dtype and torch.equal(got, ref)
+
+    # _ple_build_ctx_arr across nk in (1, 2, 3), L in (1, 2, 3, 4), partial batches, short/long ngram_ctx.
+    for nk in (1, 2, 3):
+        for L in (1, 2, 3, 4):
+            B, eos = 6, 2
+            spec = [([10 + i + m for m in range(nk)], [100 + i * 10 + j for j in range(L)]) for i in range(4)]
+            ref = [(list(ng) + list(toks[:j]))[-nk:] for ng, toks in spec for j in range(len(toks))]
+            ref.extend([[eos] * nk] * (L * (B - len(spec))))
+            got = eng_mod._ple_build_ctx_arr(spec, B, L, nk, eos)
+            assert np.array_equal(got, np.asarray(ref, dtype=np.int64)), (nk, L)
 
 

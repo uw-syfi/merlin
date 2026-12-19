@@ -81,8 +81,9 @@ def role_geometry(ecfg, cfg) -> dict:
 
 def warm_keys(ecfg, shapes, weights) -> list[tuple]:
     """[(forward key, region granularity, final outputs)] that Engine.warmup builds for `shapes` (its branches: the
-    window or chunk prefill and its MTP steps, the decode verify, its MTP draft steps and the device chain; the key's
-    granularity as Engine.granularity_of, its final outputs as Engine.final_outputs), deduplicated in order."""
+    window or chunk prefill and its MTP steps (with EngineConfig.mtp_front_only, plan 81's front-only MTP step too),
+    the decode verify, its MTP draft steps and the device chain; the key's granularity as Engine.granularity_of, its
+    final outputs as Engine.final_outputs), deduplicated in order."""
     from ..neuron.engine import program as prog
     from ..neuron.ops import qsa_sharded as qsa_sh
 
@@ -120,6 +121,8 @@ def warm_keys(ecfg, shapes, weights) -> list[tuple]:
             ks.append((prefill_key(C), n))
             if window and ecfg.pd_mtp:  # Engine.mtp_prefill_key: with mtp_split_back, split where the target's is
                 ks.append((("mtp_prefill",) + (prefill_key(C)[1:] if ecfg.mtp_split_back else (1,)), n))
+                if ecfg.mtp_front_only:  # plan 81: the non-final steps' front-only MTP step
+                    ks.append((prog.MTP_FRONT_KEY, n))
             elif not window and ecfg.mtp:
                 ks.append((("mtp_prefill", 1), n))
                 ks += [(("mtp_decode", 1), ecfg.decode_buckets[0])] * (ecfg.mtp_k > 1)
@@ -158,25 +161,29 @@ def role_programs(ecfg, cfg, shapes) -> dict:
     region check), as Engine.stage_list / Engine.regions build them. j255: every decode rank raised KeyError
     'fused_decode' building its MTP self-test's prefill program, after 7 min of start-up."""
     from ..neuron.engine import program as prog
-    from ..neuron.ops import moe_esplit_pd
+    from ..neuron.ops import moe_esplit_pd, moe_prefill_v2
 
     w = meta_weights(ecfg, cfg)
     built, errors = [], []
-    for key, g, fos in warm_keys(ecfg, shapes, w):
-        try:
-            phase, L = key[:2]
-            if phase == prog.CHAIN_PHASE:
-                st = prog.build_chain_stages(ecfg, cfg, w, L)
-            elif phase.startswith("mtp"):
-                st = prog.build_mtp_stages(ecfg, cfg, w, phase)
-            else:
-                st = prog.build_stages(ecfg, cfg, w, phase, L, split_back="h2" in key[2:])
-            regs = prog.group_regions(st, g, fos)
-            if moe_esplit_pd.uses(ecfg):
-                moe_esplit_pd.check_regions(regs)
-            built.append(dict(key=list(key), granularity=g, stages=len(st), regions=len(regs)))
-        except Exception as e:  # noqa: BLE001 - every program's failure is reported
-            errors.append(dict(key=list(key), granularity=g, error=f"{type(e).__name__}: {e}"[:400]))
+    with _engine_shards(ecfg):
+        for key, g, fos in warm_keys(ecfg, shapes, w):
+            try:
+                phase, L = key[:2]
+                if phase == prog.CHAIN_PHASE:
+                    st = prog.build_chain_stages(ecfg, cfg, w, L)
+                elif phase.startswith("mtp"):
+                    st = prog.build_mtp_stages(ecfg, cfg, w, phase, split_back="h2" in key[2:],
+                                               front_only="front" in key[2:])
+                else:
+                    st = prog.build_stages(ecfg, cfg, w, phase, L, split_back="h2" in key[2:])
+                regs = prog.group_regions(st, g, fos)
+                if moe_esplit_pd.uses(ecfg):
+                    moe_esplit_pd.check_regions(regs)
+                if moe_prefill_v2.uses(ecfg):
+                    moe_prefill_v2.check_regions(regs)
+                built.append(dict(key=list(key), granularity=g, stages=len(st), regions=len(regs)))
+            except Exception as e:  # noqa: BLE001 - every program's failure is reported
+                errors.append(dict(key=list(key), granularity=g, error=f"{type(e).__name__}: {e}"[:400]))
     return dict(built=built, errors=errors)
 
 

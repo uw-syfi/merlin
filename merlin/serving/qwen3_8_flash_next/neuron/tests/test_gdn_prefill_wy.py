@@ -360,3 +360,266 @@ def test_window_layout_no_oob_skip(w_full, tmp_path):
     pskips = _lower_mlir(pargs, tmp_path / "packed").count("oob_is_err=false")
     record("prefill_wy_window_oob", window_skips=skips, packed_skips=pskips)
     assert skips == 0 and pskips > 0, (skips, pskips)
+
+
+# ==================================================================================================== Track B2 GDN V2
+# impl "nki_wy_fused": gdn_prefill_v2_nki's `_wy_post_v2` (wy_post_ilv_cpw4 at Tw=512, wy_post_cpw1 at Tw=128) after
+# the XLA in_proj, out_proj fused in the kernel.
+def test_wy_v2_schur_algebraic_identities():
+    """The served "interleave" Schur schedule (`bs=1` zero-matmul, `bs=2..32` two matmuls + Bn^T, the `bs=64` last
+    level) matches exact `(I + L)^{-T}` on random normalized K vectors and gating betas."""
+    D = 128
+    g = torch.Generator().manual_seed(404)
+    k = torch.randn(D, D, generator=g)
+    k = k / k.norm(dim=0, keepdim=True).clamp_min(1e-6)
+    beta = torch.sigmoid(torch.randn(D, generator=g))
+    # LsI = I + strict_lower(K^T K * beta_row)
+    strict = torch.tril(torch.ones(D, D), diagonal=-1)
+    L = (k.t() @ k) * beta[:, None] * strict
+    LsI = torch.eye(D) + L
+
+    masks = torch.from_numpy(G.wy_masks_np())
+    ML = masks[:, 4:10, :]  # levels bs = 1, 2, 4, 8, 16, 32
+    M_OFF1 = ML[:, 0, :].t()
+
+    # 1) bs = 1: ZERO matmuls (Inv_1 = LsI * M_OFF1, Bn_1 = Inv_1^T)
+    Inv = LsI * M_OFF1
+    Bn = Inv.t()
+    # Exact check against 2x2 block inverses of (I + L)
+    for b in range(0, D, 2):
+        blk_inv = torch.linalg.inv(LsI[b:b + 2, b:b + 2])
+        assert torch.allclose(Inv[b:b + 2, b:b + 2], blk_inv, atol=1e-6)
+        assert torch.allclose(Bn[b:b + 2, b:b + 2], blk_inv.t(), atol=1e-6)
+
+    # 2) bs = 2, 4, 8, 16, 32: 2 matmuls + transpose (Inv = Bn^T)
+    for li in range(1, 6):
+        # nc_matmul(stationary=LsI, moving=Bn) == LsI^T @ Bn
+        pp = LsI.t() @ Bn
+        IY = pp * ML[:, li, :]
+        # nc_matmul(stationary=Inv, moving=IY) == Inv^T @ IY
+        Bn = Inv.t() @ IY
+        Inv = Bn.t()
+        bs = 1 << (li + 1)
+        for b in range(0, D, bs):
+            blk_inv = torch.linalg.inv(LsI[b:b + bs, b:b + bs])
+            assert torch.allclose(Inv[b:b + bs, b:b + bs], blk_inv, atol=1e-5)
+
+    # 3) bs = 64, the last level: the same two matmuls on the 64x64 block inverses give exactly (I + L)^{-T}
+    IY = (LsI.t() @ Bn) * masks[:, 10, :]
+    B_ilv = Inv.t() @ IY
+    B_exact = torch.linalg.inv(LsI).t()
+    assert torch.allclose(B_ilv, B_exact, atol=1e-4), float((B_ilv - B_exact).abs().max())
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+def test_wy_fused_weights_pure_bf16_and_linear_parity(w_full, tp):
+    """`wy_post_weights` (0 extra in_proj copies!) is pure BF16, and its own-heads-first `wy_wo` gives out_proj
+    exactly."""
+    dims = G.gdn_dims(tp=tp)
+    w_post = G.prepare_gdn_weights(G.shard_gdn_weights(w_full, 0, tp), "cpu", impls=("torch", "nki_wy_fused"))
+    assert "wy_wo" in w_post and "wy_wi_qkvba" not in w_post and w_post["wy_wo"].dtype == torch.bfloat16
+    H, D = dims.hidden, 128
+    HV = dims.hv
+    VP = HV // 2
+    HO = H // 2
+    T = 256
+
+    # Reference out_proj with own-heads-first order on BOTH p=0 and p=1
+    yh = torch.randn(T, HV, D, generator=torch.Generator().manual_seed(506)).bfloat16()
+    ref_out = torch.nn.functional.linear(yh.reshape(T, HV * D).float(), w_post["out"].float())
+    got_out = torch.zeros(T, H)
+    for p in range(2):
+        own = yh[:, p * VP:(p + 1) * VP, :]
+        peer = yh[:, (1 - p) * VP:(2 - p) * VP, :]
+        ordered = torch.cat([own, peer], dim=1)  # [T, HV, D]
+        wo_p = w_post["wy_wo"][p].float()  # [D, HV, HO]
+        got_out[:, p * HO:(p + 1) * HO] = torch.einsum("thd,dho->to", ordered.float(), wo_p)
+    assert rel(got_out, ref_out) < 1e-4
+
+
+@pytest.mark.parametrize("T,Tw,nv,rq,fresh", [
+    (2048, 512, (512, 137, 300, 1), (0, 0, 1, 2), (2,)),
+    (2048, 512, (512, 1, 2, 0), (0, 0, 1, -1), (0,)),
+    (2048, 512, (512, 512, 129, 0), (0, 0, 0, -1), (0,)),
+    (2048, 512, (511, 0, 128, 64), (0, -1, 1, 2), ()),
+    (2048, 512, (0, 2, 512, 2), (-1, 0, 1, 1), (1,)),
+    (2048, 512, (512, 256, 257, 3), (0, 0, 1, 2), (2,)),
+    (512, 128, (128, 1, 2, 0), (0, 0, 1, -1), (0,)),
+    (4096, 512, (512, 512, 512, 512, 137, 300, 1, 2), (0, 0, 0, 0, 0, 1, 2, 3), (2,)),
+    (4096, 512, (512, 137, 0, 512, 512, 129, 0, 3), (0, 0, -1, 1, 1, 1, -1, 2), (1,)),
+])
+def test_wy_fused_cmask_new_conv_exact(w_full, T, Tw, nv, rq, fresh):
+    """Exact CPU replay of `_wy_post_v2`'s `cmask` (`[W, 3, 6]`) proves bit-exact `new_conv` on EVERY `nv` including
+    W=8 (T=4096), 0, 1, 2, 3, 128, 256, 511, 512 and continued chains."""
+    dims = G.gdn_dims(tp=4)
+    w = G.prepare_gdn_weights(G.shard_gdn_weights(w_full, 0, 4), "cpu", impls=("torch", "nki_wy", "nki_wy_fused"))
+    x, cp, sp, L, slots = _window_case(dims, T, Tw, list(nv), rq, fresh, seed=607)
+    _, aux_ref = G.wy_window_inputs(x, w, cp, sp, L, slots, dims, Tw, allow_batched_gates=True)
+
+    C3 = dims.conv_dim
+    W = len(nv)
+    y3 = torch.matmul(w["qkvzba"], x.t())[:C3].to(torch.bfloat16)
+
+    # V4 wy_post_window_inputs: 6-col exact new_conv ([W, 3, 6] fp32 + conv_off in slots[0, 2W:3W]) + FB_POST taps!
+    args_p, aux_p = G.wy_post_window_inputs(x, w, cp, sp, L, slots, dims, Tw)
+    cmask_p, cf_p, slots_p = args_p[10], args_p[5], args_p[11]
+    assert tuple(cmask_p.shape) == (W, 3, 6) and cmask_p.dtype == torch.float32
+    assert tuple(slots_p.shape) == (1, 3 * W)
+    prev_p = torch.zeros(C3, 3, dtype=torch.bfloat16)
+    got_p = torch.zeros(W, C3, 3, dtype=torch.bfloat16)
+    win_pre = []
+    for wi in range(W):
+        f0, f1 = float(cf_p[0, 0, wi]), float(cf_p[0, 1, wi])
+        wp = (f1 * prev_p.float() + f0 * cp[slots[wi]].float()).to(torch.bfloat16)
+        win_pre.append(wp)
+        coff = int(slots_p[0, 2 * W + wi])
+        assert 0 <= coff <= T - 3
+        yt3 = y3[:, coff:coff + 3]
+        six = torch.cat([wp, yt3], dim=1).float()  # [C3, 6]
+        nc_w = torch.zeros(C3, 3, dtype=torch.bfloat16)
+        for t in range(3):
+            acc_t = six[:, 0] * cmask_p[wi, t, 0]
+            for j in range(1, 6):
+                acc_t = acc_t + six[:, j] * cmask_p[wi, t, j]
+            nc_w[:, t] = acc_t.to(torch.bfloat16)
+        prev_p = nc_w
+        got_p[wi] = nc_w
+    got_p = torch.where(aux_p["wr"].reshape(W, 1, 1), got_p, cp[0:1].expand(W, C3, 3))
+    assert torch.equal(aux_p["wslot"], aux_ref["wslot"])
+    assert torch.equal(got_p, aux_ref["new_conv"]), (nv, rq, (got_p != aux_ref["new_conv"]).sum().item())
+    # Verify decoupled FB_POST front taps match wy_window_inputs's `pre` on every live chunk!
+    args_ref, _ = G.wy_window_inputs(x, w, cp, sp, L, slots, dims, Tw, allow_batched_gates=True)
+    pre_ref = args_ref[1]  # [C3, NC, 3]
+    cpw = Tw // 128
+    for c in range(T // 128):
+        wi = c // cpw
+        if nv[wi] == 0:
+            continue
+        if c % cpw == 0:
+            taps_c = win_pre[wi]
+        else:
+            taps_c = y3[:, c * 128 - 3:c * 128]
+        assert torch.equal(taps_c, pre_ref[:, c, :]), (nv, rq, c)
+
+
+
+def test_gdn_prefill_v2_registration_and_sdk233_static_audit():
+    import ast
+    from pathlib import Path
+
+    assert "nki_wy_fused" in G.IMPLS["gdn_prefill"]
+
+    src_path = Path(G.__file__).resolve().parent / "gdn_prefill_v2_nki.py"
+    src = src_path.read_text()
+    tree = ast.parse(src, filename=str(src_path))
+    attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    assert "skip" not in attrs, "gdn_prefill_v2_nki must NEVER use oob_mode.skip!"
+    assert "nc_n_gather" not in attrs and "nc_n_gather" not in names
+    assert "power" not in attrs and "abs_max" not in attrs
+    assert "SRC_TAG" in names and "__qualname__" in attrs
+    assert "/dev/shm" not in src
+
+
+class _SimWYPost:
+    def __init__(self, kname: str):
+        self.kname = kname
+
+    def __getitem__(self, grid):
+        import ml_dtypes
+        import nki
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_prefill_v2_nki as KV2
+
+        def np_(t):
+            t = t.detach().cpu().contiguous()
+            return t.float().numpy().astype(ml_dtypes.bfloat16) if t.dtype == torch.bfloat16 else t.numpy().copy()
+
+        def call(*args):
+            arrs = [np_(a) for a in args]
+            y_out, nc_raw = nki.simulate(nki.jit(KV2.WY_POST_VARIANTS[self.kname]))[grid](*arrs)
+            args[3].copy_(torch.from_numpy(arrs[3]))
+            return (torch.from_numpy(y_out.astype("float32")).to(torch.bfloat16),
+                    torch.from_numpy(nc_raw.astype("float32")).to(torch.bfloat16))
+
+        return call
+
+
+@pytest.mark.skipif(not ON_CPU, reason="simulator test (GDN_TEST_DEVICE=cpu)")
+@pytest.mark.parametrize("T,Tw,kname", [
+    (512, 128, "wy_post_cpw1"),
+    (1024, 128, "wy_post_cpw1"),
+    (512, 512, "wy_post_ilv_cpw4"),
+])
+def test_wy_fused_simulated(monkeypatch, w_full, T, Tw, kname):
+    pytest.importorskip("nki")
+    dims = G.gdn_dims(tp=4)
+    w = G.prepare_gdn_weights(G.shard_gdn_weights(w_full, 0, 4), "cpu", impls=("torch", "nki_wy_fused"))
+    monkeypatch.setitem(G._KWY, kname, _SimWYPost(kname))
+    res = G.prefill_wy_window_self_test(w, dims, "cpu", T=T, Tw=Tw, run=lambda fn, *a: fn(*a),
+                                        nki_control=False, impl="nki_wy_fused")
+    assert res["ok"]
+
+
+@pytest.mark.skipif(not ON_CPU, reason="simulator test (GDN_TEST_DEVICE=cpu)")
+def test_wy_batched_gates_multibatch_simulated(monkeypatch, w_full):
+    """Exercise multi-batch gates (`NP = VP * NC > 128`, 2 batches with partial tail) AND SSA `fbuf` eviction
+    in the real NKI simulator for `_wy_post_v2` (`wy_post_cpw1`)."""
+    pytest.importorskip("nki")
+    dims = G.gdn_dims(tp=2)  # VP = 12; NC = 12 (T = 1536, Tw = 128) -> NP = 144 > 128, C_BLK = 10 -> 2 batches (10 + 2)!
+    T, Tw = 1536, 128
+    # Chain crosses the c=9 -> c=10 gate-batch boundary AND includes pad windows & short tails (1, 2, 3)!
+    cases = (
+        ((128, 128, 0, 128, 128, 128, 128, 128, 128, 128, 37, 2),
+         (0, 0, -1, 1, 1, 1, 1, 1, 1, 1, 1, 2), (2,)),
+    )
+    w = G.prepare_gdn_weights(G.shard_gdn_weights(w_full, 0, 2), "cpu", impls=("torch", "nki_wy_fused"))
+    monkeypatch.setitem(G._KWY, "wy_post_cpw1", _SimWYPost("wy_post_cpw1"))
+    r_post = G.prefill_wy_window_self_test(w, dims, "cpu", T=T, Tw=Tw, cases=cases,
+                                           run=lambda fn, *a: fn(*a), nki_control=False, impl="nki_wy_fused")
+    assert r_post["ok"]
+
+
+def _lower_mlir_fn(fn, names, args, d):
+    import ml_dtypes
+    from dataclasses import replace
+    from nki.framework.compiled import CompileKernel, compile_kernel_to_nir
+
+    def np_(t):
+        t = t.detach().contiguous()
+        return t.float().numpy().astype(ml_dtypes.bfloat16) if t.dtype == torch.bfloat16 else t.numpy().copy()
+
+    ins = {n: np_(a) for n, a in zip(names, args)}
+    cwd = os.getcwd()
+    os.chdir(d)
+    try:
+        k = CompileKernel(func=fn, lnc=2, target="trn2", artifacts_dir=str(d), _enable_simulation=True)
+        opts = replace(k._compile_opts(), artifacts_dir=str(d), output_path=os.path.join(str(d), "kernel.neff"))
+        compile_kernel_to_nir(k, inputs=ins, compile_opts=opts, frontend=k._frontend_cls(enable_backend_opt=False),
+                              enable_cache=False)
+    finally:
+        os.chdir(cwd)
+    mlir = list(d.glob("**/module.mlir"))
+    assert len(mlir) == 1, list(d.iterdir())
+    return mlir[0].read_text()
+
+
+@pytest.mark.skipif(not ON_CPU, reason="compile test (GDN_TEST_DEVICE=cpu)")
+@pytest.mark.parametrize("T,W", [(2048, 4), (4096, 8)], ids=["T2048_W4", "T4096_W8"])
+def test_wy_post_no_oob_skip_tp4(w_full, tmp_path, T, W):
+    """The served `wy_post_ilv_cpw4` lowers cleanly at TP4 T=2048 (W=4) AND T=4096 (W=8, 2 gate batches) with ZERO
+    `oob_is_err=false`."""
+    pytest.importorskip("nki")
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_prefill_v2_nki as KV2
+
+    dims = G.gdn_dims(tp=4)
+    w = G.prepare_gdn_weights(G.shard_gdn_weights(w_full, 0, 4), "cpu", impls=("torch", "nki_wy_fused"))
+    nv0, rq, fresh = G.WY_WINDOW_CASES_8[0] if W == 8 else G.WY_WINDOW_CASES[0]
+    x, cp, sp, L, slots = _window_case(dims, T, 512, list(nv0), rq, fresh)
+
+    args_p, _ = G.wy_post_window_inputs(x, w, cp, sp, L, slots, dims, 512)
+    names_p = ("yT", "wo", "conv_rows", "ssm_rows", "vmask", "cf", "gaux", "wconv", "nw", "masks", "cmask", "slots")
+    kname = "wy_post_ilv_cpw4"
+    d = tmp_path / f"{kname}_{T}"
+    d.mkdir()
+    skips_p = _lower_mlir_fn(KV2.WY_POST_VARIANTS[kname], names_p, args_p, d).count("oob_is_err=false")
+    assert skips_p == 0, f"{kname} T={T} emitted {skips_p} oob_is_err=false!"

@@ -76,6 +76,30 @@ def test_guard_flags_the_keyerror_pattern():
     assert bad_reads(good) == []
 
 
+def test_comp_slot_pools_take_the_fused_write():
+    """The decode comp_slot pools (ops/qsa_decode_front_pd.comp_slot_enabled: kv_shards 2, qsa_decode_scores
+    "fused_pd_v4", aligned context buckets) are mirrored by qsa_decode_write "fused" only; with main's write "torch"
+    qsa_sharded._project_write raised at the first decode step. EngineConfig refuses the pairing at construction, and
+    every profile and deployment pool still builds, each with comp_slot on naming the fused write."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_front_pd as FPD
+
+    kw = PROFILES["PD_DECODE_8C_B16"].engine_kwargs()  # the root of every 200M decode pool
+    e = EngineConfig(**kw)
+    assert FPD.comp_slot_enabled(e) and e.impls["qsa_decode_write"] == "fused"
+    with pytest.raises(ValueError, match="comp_slot"):
+        EngineConfig(**dict(kw, impls=dict(kw["impls"], qsa_decode_write="torch")))
+    with pytest.raises(ValueError, match="comp_slot"):
+        EngineConfig(**dict(kw, impls={k: v for k, v in kw["impls"].items() if k != "qsa_decode_write"}))
+    on = []
+    for name, p in PROFILES.items():
+        pools = [(f"{name}.{ps.name}", q) for ps, q in p.pool_profiles()] if hasattr(p, "pool_profiles") \
+            else [(name, p)]
+        for key, q in pools:
+            e = EngineConfig(**q.engine_kwargs())
+            if FPD.comp_slot_enabled(e):
+                on.append(key)
+                assert e.impls.get("qsa_decode_write", "torch") == "fused", key
+    assert "PD_DECODE_8C_B16" in on and "PD_DECODE_8C" not in on
 
 
 @pytest.mark.parametrize("sub", SCANNED)

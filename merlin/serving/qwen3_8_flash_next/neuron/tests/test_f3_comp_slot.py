@@ -34,6 +34,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import (
     qsa_sharded as QS,
 )
 from merlin.serving.qwen3_8_flash_next.neuron.tests import _nki_cpu_verifier as ver
+from merlin.serving.qwen3_8_flash_next.neuron.tests import test_mtp_p1_compact as P1T
 from merlin.serving.qwen3_8_flash_next.service import pd_geometry
 from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
 
@@ -453,6 +454,94 @@ def test_pd_import_and_stager_retained_prefix_comp_slot_sync(monkeypatch):
 
 
 # ============================================================================================= 6. 8-rank multi-step MTP
+@pytest.mark.parametrize("compact_p1", ["1", "0"])
+def test_chain_8rank_multistep_mtp_comp_slot_on_vs_off_bitexact(monkeypatch, compact_p1):
+    """3-step chained 8-rank (DP2 x TP4, kv_shards=2) MTP K=3 FP8 execution: `comp_slot` ON (forced, reading &
+    mirror-writing `cache['comp_slot']`) matches `comp_slot` OFF (paged `cache['comp']`) BIT-FOR-BIT every step."""
+    cfg = P1T._tiny_cfg()
+    k, B, C = 3, 8, 8192
+    L = k + 1
+    # the 200M decode write (PD_DECODE_200M_IMPLS): only qsa_decode_write "fused" mirrors the comp_slot pools
+    ecfg = P1T._tiny_ecfg(k, kv_dtype="fp8", comp_dtype="fp8", qsa_decode_write="fused", qsa_proj="packed")
+    w_skel = {"layers": {0: {"kind": "qsa"}}, "mtp": {"kind": "qsa"}}
+    num_blocks = 260
+    ring = Q.ring_width(k)
+    rope_tab = Q.make_rope_table(C + 64)
+    per_rank_w = P1T._make_rank_weights(seed=1400 + int(compact_p1))
+    caches0 = P1T._make_initial_caches(num_blocks, FP8, FP8, ring, seed=1500 + int(compact_p1))
+
+    # Build matching `comp_slot` pools seeded with dirty garbage outside active requests' owned blocks
+    NLB = C // QS.TOK_PER_SB
+    S_COMP = B + 4
+    cs_slots_per_group = [
+        torch.tensor([2, 4, 6, 8, 3, 5, 7, 0], dtype=I32),
+        torch.tensor([9, 7, 5, 3, 8, 6, 4, 0], dtype=I32),
+    ]
+    g_d = torch.Generator().manual_seed(1600)
+    c_on = P1T._clone_caches(caches0)
+    c_off = P1T._clone_caches(caches0)
+    base_pos = [
+        [2045, 2046, 2047, 2048, 2110, 2111, 2112, 0],
+        [2046, 2047, 2048, 2049, 2109, 2110, 2111, 0],
+    ]
+    per_group_0, live_counts = P1T._make_step_inputs(B, k, C, num_blocks, base_pos, seed=1700)
+    for r in range(ecfg.world):
+        g_id = r // ecfg.tp
+        s = r % ecfg.kv_shards
+        dirty = Q.to_pool_dtype((torch.randn(S_COMP, NLB + 16, QS.GPB, Q.IDX_DIM, generator=g_d) * 2.0).to(BF16), FP8)
+        dirty[0].zero_()
+        lbt_g = per_group_0[g_id]["lbt_by_shard"][s]  # [B*L, NLB]
+        for b in range(B):
+            sl = int(cs_slots_per_group[g_id][b])
+            if sl > 0:
+                dirty[sl, :NLB].copy_(c_on[r]["comp"][lbt_g[b * L].long()])
+        c_on[r]["comp_slot"] = dirty
+
+    with monkeypatch.context() as m:  # comp_slot forced on / off: this chain's front is the torch one
+        m.setattr(FPD, "comp_slot_enabled", lambda e: True)
+        st_on = P1T._chain_stages(ecfg, cfg, w_skel, L, compact_p1 == "1")  # EngineConfig.mtp_p1_compact
+        m.setattr(FPD, "comp_slot_enabled", lambda e: False)
+        st_off = P1T._chain_stages(ecfg, cfg, w_skel, L, compact_p1 == "1")
+
+    assert any("comp_slots" in s.reads for s in st_on)
+    assert not any("comp_slots" in s.reads for s in st_off)
+
+    # Run 3 consecutive decode steps advancing positions across 4-token group & 32-token block boundaries!
+    cur_pos = [list(p) for p in base_pos]
+    for step_i in range(3):
+        pg, _ = P1T._make_step_inputs(B, k, C, num_blocks, cur_pos, seed=1800 + step_i)
+        # Keep the exact same block tables across steps (same requests advancing in place!)
+        for g_id in range(2):
+            pg[g_id]["lbt_by_shard"] = per_group_0[g_id]["lbt_by_shard"]
+            pg[g_id]["comp_slots"] = cs_slots_per_group[g_id]
+        envs_on = P1T._run_mtp_chain_8ranks(ecfg, cfg, st_on, per_rank_w, c_on, pg, live_counts, rope_tab, C, B, L,
+                                            monkeypatch)
+        envs_off = P1T._run_mtp_chain_8ranks(ecfg, cfg, st_off, per_rank_w, c_off, pg, live_counts, rope_tab, C, B, L,
+                                             monkeypatch)
+        for r in range(ecfg.world):
+            assert torch.equal(envs_on[r]["chain.out"], envs_off[r]["chain.out"]), (step_i, r)
+            for pname in ("k", "v", "raw", "comp"):
+                a, b_t = c_on[r][pname], c_off[r][pname]
+                assert torch.equal(a.view(torch.uint8), b_t.view(torch.uint8)), (step_i, r, pname)
+            # Every live sequence's owned (non-SINK) `comp_slot[sl, lb]` stays bit-identical to paged `comp[phys]`!
+            g_id = r // ecfg.tp
+            s = r % ecfg.kv_shards
+            lbt_g = pg[g_id]["lbt_by_shard"][s]
+            for b in range(B):
+                sl = int(cs_slots_per_group[g_id][b])
+                if sl > 0:
+                    row_lbt = lbt_g[b * L].long()
+                    real_cols = row_lbt >= 2
+                    assert bool(real_cols.any())
+                    assert torch.equal(
+                        c_on[r]["comp_slot"][sl, :NLB][real_cols].view(torch.uint8),
+                        c_on[r]["comp"][row_lbt[real_cols]].view(torch.uint8),
+                    ), (step_i, r, b)
+        # Advance each live request by acc + 1 tokens (exercising rejected draft overwrites!)
+        for g_id in range(2):
+            acc = envs_on[g_id * ecfg.tp]["chain.acc"].tolist()
+            for b in range(B - 1):
+                cur_pos[g_id][b] += acc[b] + 1
 
 
 def test_fused_pd_contig_dispatch_with_comp_slot_standin(monkeypatch):

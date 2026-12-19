@@ -1796,9 +1796,11 @@ def test_pd_async_host_restores_match_the_synchronous_ones(harness, monkeypatch)
 
 def test_profile_region_map_covers_the_split_back_keys():
     """The prefill profile's region-name map and the step / region traces' fwd_key at plan 60's split back: the 262k
-    bucket's target forward runs ("prefill", 1, "h2") with per-window qsa_back_h0 / h1 regions, so the map lists that
-    key's regions next to ("prefill", 1)'s; only keys whose regions the engine compiled (Engine.regions compiles on a
-    miss); an engine without prefill_key (fakes, older engines) keeps ("prefill", 1)."""
+    bucket's target forward runs ("prefill", 1, "h2") with per-window qsa_back_h0 / h1 regions, and its MTP window
+    step ("mtp_prefill", 1, "h2"), so the map lists those keys' regions next to ("prefill", 1)'s and ("mtp_prefill",
+    1)'s; only keys whose regions the engine compiled (Engine.regions compiles on a miss); an engine without
+    prefill_key / mtp_prefill_key (fakes, older engines) keeps ("prefill", 1) / ("mtp_prefill", 1). Plan 81's front-only
+    MTP step ("mtp_prefill", 1, "front") with Engine.mtp_front_only, once built."""
     from types import SimpleNamespace
 
     from merlin.serving.qwen3_8_flash_next.service import pd_prefill_sched as PS
@@ -1817,6 +1819,12 @@ def test_profile_region_map_covers_the_split_back_keys():
     assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1), ("prefill", 1, "h2"), ("mtp_prefill", 1),
                                                       ("mtp_prefill", 1, "h2")]
     assert PS.profiled_region_keys(eng, mtp=False) == [("prefill", 1), ("prefill", 1, "h2")]
+    eng.mtp_front_only = True  # plan 81: + the front-only MTP step's key, once built
+    assert ("mtp_prefill", 1, "front") not in PS.profiled_region_keys(eng, mtp=True)
+    eng._region_cache[("block", ("mtp_prefill", 1, "front"))] = []
+    assert ("mtp_prefill", 1, "front") in PS.profiled_region_keys(eng, mtp=True)
+    assert ("mtp_prefill", 1, "front") not in PS.profiled_region_keys(eng, mtp=False)
+    del eng.mtp_front_only
     eng._region_cache = {("layer", ("prefill", 1)): [], ("op", ("prefill", 1, "h2")): []}  # h2 not built at layer
     assert PS.profiled_region_keys(eng, mtp=True) == [("prefill", 1)]
     assert [PS._fwd_key(eng, C) for C in (65536, 262144, None)] == ["prefill", "prefill.h2", None]

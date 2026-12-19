@@ -192,34 +192,74 @@ _SSM_LAYOUTS = {
 
 
 def ssm_layout(variant: str = "g1") -> str:
-    from . import gdn_layer_nki as K
+    if variant == G1_MAIN:  # main's CORE_VARIANTS["g1"]
+        return "hkv"
+    try:
+        from . import gdn_layer_nki as K
 
-    return K.CORE_VARIANTS[variant][1]
+        return K.CORE_VARIANTS[variant][1]
+    except ImportError:
+        return _SSM_LAYOUTS[variant]
 
 
-def _kkey(variant: str, floor: bool) -> str:
-    return ("f_" if floor else "") + ("k" if variant == "g1" else f"k_{variant}")
+def _kkey(variant: str, floor: bool, tag: str = "", ablate: str | None = None) -> str:
+    base = ("f_" if floor else "") + ("k" if variant == "g1" else f"k_{variant}")
+    if ablate and not floor:
+        base += f"_ab_{ablate}"
+    return f"{base}@{tag}" if tag else base
 
 
-def core_kernel(variant: str = "g1", floor: bool = False):
-    """wrap_nki(nki.jit(the variant's core kernel, or its DMA floor)), built once outside any traced region."""
-    key = _kkey(variant, floor)
+def _prebuild_g1_kernels() -> dict:
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import gdn_layer_nki as K
+    except ImportError:
+        return {}
+    out = {}
+    for v in G1_PREBUILD_VARIANTS:
+        tags = G1_TAGS + G1_COARSE_TAGS if v in G1_COARSE_VARIANTS else G1_TAGS
+        for t in tags:
+            fn = K.make_core_kernel(v, tag=t) if t else K.CORE_KERNELS[v]
+            out[_kkey(v, False, t)] = wrap_nki(nki.jit(fn))
+    for v, fn in K.FLOOR_KERNELS.items():
+        out[_kkey(v, True)] = wrap_nki(nki.jit(fn))
+    for (v, a), fn in K.ABLATE_KERNELS.items():
+        out[_kkey(v, False, ablate=a)] = wrap_nki(nki.jit(fn))
+    from . import gdn_layer_main_nki as KM
+
+    out[G1_MAIN] = wrap_nki(nki.jit(KM.CORE_KERNELS["g1"]))
+    return out
+
+
+_K.update(_prebuild_g1_kernels())
+
+
+def core_kernel(variant: str = "g1", floor: bool = False, tag: str = "", ablate: str | None = None):
+    """wrap_nki(nki.jit(the variant's core kernel, its DMA floor, or an ablation entry)), built outside tracing."""
+    key = _kkey(variant, floor, tag, ablate=ablate)
     if key not in _K:
         import nki
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         from . import gdn_layer_nki as K
 
-        _K[key] = wrap_nki(nki.jit((K.FLOOR_KERNELS if floor else K.CORE_KERNELS)[variant]))
+        if ablate and not floor:
+            fn = K.make_core_kernel(variant, tag=tag, ablate=ablate)
+        else:
+            fn = (K.FLOOR_KERNELS if floor else K.CORE_KERNELS)[variant] if not tag else K.make_core_kernel(variant, tag=tag)
+        _K[key] = wrap_nki(nki.jit(fn))
     return _K[key]
 
 
-def gdn_core(x, w, conv, ssm, pend, sl, crd, cwr, sel, variant: str = "g1", floor: bool = False):
+def gdn_core(x, w, conv, ssm, pend, sl, crd, cwr, sel, variant: str = "g1", floor: bool = False, tag: str = "",
+             ablate: str | None = None):
     """x [B, L, H] or [N, H] bf16 -> the rank's out_proj partial [N, H] bf16 (gdn_core_tkg on the LNC2 grid). The
     kernel reads and writes the three pools in place (consumed-pools contract, as gdn.gdn_decode nki_fused2)."""
     x2 = x.reshape(-1, x.shape[-1]).contiguous()
-    return core_kernel(variant, floor)[2](x2, w["g1_wi"], w["g1_wo"], conv, ssm, pend, w["g1_conv_cm"], w["gdn_aux"],
-                                          sl, crd, cwr, sel)
+    return core_kernel(variant, floor, tag, ablate=ablate)[2](
+        x2, w["g1_wi"], w["g1_wo"], conv, ssm, pend, w["g1_conv_cm"], w["gdn_aux"], sl, crd, cwr, sel)
 
 
 def core_kernel_main():
@@ -294,12 +334,12 @@ def core_self_test(w_host: dict, dims: G.GDNDims, device, B: int = 8, L: int = 3
     if nreal < B:
         slots[B - 1] = 0
     rc = torch.zeros(S, dims.conv_dim, NTAP, dtype=conv_dtype)  # reference pools (torch layout)
-    rs = torch.zeros(S, dims.hv, D, D)
-    cv, ss, pd = new_core_pools(S, dims, L, "cpu", conv_dtype, nprog)
+    rs = torch.zeros(S, dims.hv, D, D, dtype=ssm_dtype)
+    cv, ss, pd = new_core_pools(S, dims, L, "cpu", conv_dtype, nprog, ssm_dtype=ssm_dtype)
 
     def fresh(slot, c_pool, s_pool):
         c = torch.randn(dims.conv_dim, NTAP, generator=g).bfloat16().to(conv_dtype)
-        s = torch.randn(dims.hv, D, D, generator=g) * 0.05
+        s = (torch.randn(dims.hv, D, D, generator=g) * 0.05).to(ssm_dtype)
         rc[slot], rs[slot] = c, s
         set_slot(c_pool, s_pool, slot, c, s, dims, L, nprog, lay)
 
@@ -309,7 +349,10 @@ def core_self_test(w_host: dict, dims: G.GDNDims, device, B: int = 8, L: int = 3
     dev = [t.to(device) for t in (cv, ss, pd)]
     acc_prev = torch.zeros(B, dtype=torch.long)
     keys = ("rel_y", "rel_fold", "window_exact", "rel_ssm", "rel_conv", "untouched", "finite")
-    res = dict(B=B, L=L, steps=steps, conv=str(conv_dtype).split(".")[-1], **{k: [] for k in keys})
+    res = dict(B=B, L=L, steps=steps, conv=str(conv_dtype).split(".")[-1], ssm=str(ssm_dtype).split(".")[-1],
+               **{k: [] for k in keys})
+    tol_fold = 5e-3 if ssm_dtype == torch.bfloat16 else TOL_FOLD
+    tol_ssm = 8e-3 if ssm_dtype == torch.bfloat16 else TOL_SSM
     rel = lambda a, b: float((a.double() - b.double()).norm() / b.double().norm().clamp_min(1e-30))  # noqa: E731
     bad = []
     keep = torch.ones(S, dtype=torch.bool)
@@ -349,7 +392,7 @@ def core_self_test(w_host: dict, dims: G.GDNDims, device, B: int = 8, L: int = 3
             finite=bool(torch.isfinite(y[:nreal]).all()))
         for k_ in keys:
             res[k_].append(v[k_])
-        ok = (v["rel_y"] < TOL_Y and v["rel_fold"] < TOL_FOLD and v["window_exact"] and v["rel_ssm"] < TOL_SSM
+        ok = (v["rel_y"] < TOL_Y and v["rel_fold"] < tol_fold and v["window_exact"] and v["rel_ssm"] < tol_ssm
               and v["rel_conv"] < TOL_Y and v["untouched"] and v["finite"])
         if not ok:
             bad.append(step)
@@ -365,13 +408,19 @@ def core_self_test(w_host: dict, dims: G.GDNDims, device, B: int = 8, L: int = 3
              for b, sl_ in enumerate(real))
     cf = max(rel(window_taps(c_, sl_, int(acc_prev[b]), dims, L, nprog), rc[sl_]) for b, sl_ in enumerate(real))
     res.update(rel_ssm_last=ef, rel_conv_last=cf)
-    if not (ef < TOL_SSM and cf < TOL_Y):
+    if not (ef < tol_ssm and cf < TOL_Y):
         bad.append("final")
     ok = not bad
-    from . import gdn_layer_nki as K
+    if variant == G1_MAIN:
+        from . import gdn_layer_main_nki as KM
 
-    res["kernel"] = K.kernel_name(variant)
-    log(f"{res['kernel']} self-test (B={B} L={L} steps={steps} conv {res['conv']}) {'ok' if ok else 'FAILED'}: "
+        res["kernel"] = KM.kernel_name("g1")
+    else:
+        from . import gdn_layer_nki as K
+
+        res["kernel"] = K.kernel_name(variant)
+    log(f"{res['kernel']} self-test (B={B} L={L} steps={steps} conv {res['conv']} ssm {res['ssm']}) "
+        f"{'ok' if ok else 'FAILED'}: "
         f"max rel_y {max(res['rel_y']):.3e} fold {max(res['rel_fold']):.3e} window_exact {all(res['window_exact'])} "
         f"vs torch: ssm {max(res['rel_ssm'] + [ef]):.3e} conv {max(res['rel_conv'] + [cf]):.3e}; "
         f"untouched {all(res['untouched'])} finite {all(res['finite'])}")

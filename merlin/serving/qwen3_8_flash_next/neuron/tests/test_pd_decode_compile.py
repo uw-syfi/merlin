@@ -146,6 +146,25 @@ def test_attn_kernel_large_rows_compiles(rows, C, tmp_path, monkeypatch):
         SH.configure(4)
 
 
+@pytest.mark.parametrize("B,L,tag", [(12, 4, "g0"), (12, 4, "g0b"), (16, 4, "g1"), (16, 5, "g2")])
+def test_gdn_core_deep_mtp_compiles(B, L, tag, tmp_path, monkeypatch):
+    """gdn_core_tkg compiles cleanly for B24 K=3 (12+12, L=4), B16/B32 K=3 (16, L=4), and B16 K=4 (16, L=5),
+    verifying chunked pxt transpose (N=64/80) and per-kh pdt PSUM split (L=5) with distinct B03 tags."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn as G
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_layer as GL
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_layer_nki as K
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_gdn_layer_nki import synth_weights
+
+    dims = G.gdn_dims(tp=4)
+    w = G.shard_gdn_weights(synth_weights(), 0, 4)
+    wk = GL.prep_core_weights(w, dims, 2)
+    S = 48
+    conv, ssm, pend = GL.new_core_pools(S, dims, L, "cpu", torch.float32, 2)
+    sl, crd, cwr, sel = GL.core_indices(torch.arange(B), torch.zeros(B, dtype=torch.long), L, S)
+    x = torch.randn(B * L, dims.hidden, dtype=torch.bfloat16)
+    args = [x, wk["g1_wi"], wk["g1_wo"], conv, ssm, pend, wk["g1_conv_cm"], wk["gdn_aux"], sl, crd, cwr, sel]
+    fn = K.make_core_kernel("g1", tag=tag)
+    _no_oob_skip(_compile(fn, args, tmp_path, monkeypatch), f"gdn B={B} L={L} {tag}")
 
 
 @pytest.mark.parametrize("C", [131072, 262144])

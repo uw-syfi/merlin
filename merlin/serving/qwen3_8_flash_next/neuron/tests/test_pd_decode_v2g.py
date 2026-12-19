@@ -65,6 +65,23 @@ def test_fill_index_dev_is_fill_sources(T):
     assert torch.equal(V2G.fill_index_dev(live, GROUPS).view(-1).long(), DP.fill_sources(live, GROUPS))
 
 
+def test_impl_helpers_and_profile():
+    for impl, fused, v2, v2g, routed in ((DP.FUSED_IMPL, True, False, False, "fused"),
+                                         (DP.FUSED_V2_IMPL, True, True, False, "fused_v2"),
+                                         (DP.FUSED_V2G_IMPL, True, True, True, "fused_v2g"),
+                                         ("fp8", False, False, False, "fused")):
+        e = SimpleNamespace(impls={"moe_routed": impl})
+        assert (DP.uses_fused(e), DP.uses_v2(e), DP.uses_v2g(e), DP.routed_of(impl)) == (fused, v2, v2g, routed)
+    a, b = PROFILES["PD_DECODE_8C_B16"], PROFILES["PD_DECODE_8C_B16_V2G"]
+    assert (a.decode_moe, b.decode_moe) == ("fused_decode_v2", "fused_decode_v2g")
+    ka, kb = a.engine_kwargs(), b.engine_kwargs()
+    assert kb["impls"] == dict(ka["impls"], moe_routed="fused_decode_v2g")
+    assert {k: v for k, v in kb.items() if k != "impls"} == {k: v for k, v in ka.items() if k != "impls"}
+    assert {f: getattr(b, f) for f in vars(b) if f not in ("name", "decode_moe")} == \
+        {f: getattr(a, f) for f in vars(a) if f not in ("name", "decode_moe")}
+    # the deployments do not name it: Job G's switch keeps the v2 pool
+    bases = {ps.base for n in ("AGENTX_PD16", "AGENTX_PD16_B16") for ps in PROFILES[n].pool_specs}
+    assert "PD_DECODE_8C_B16_V2G" not in bases and "PD_DECODE_8C_B16" in bases
 
 
 def test_v2g_weights():
@@ -160,6 +177,47 @@ def test_block_hook_one_launch(monkeypatch):
         DP.fused_moe_block(torch.zeros(1026, 512, dtype=torch.bfloat16), d, torch.ones(1026), 2, routed="fused_v2g")
 
 
+def test_engine_stages_launch_v2g(monkeypatch, tmp_path):
+    """The engine's stage lists on PD_DECODE_8C_B16_V2G (the synthetic config, no weights): every decode-like MoE
+    block launches its own instance (i(layer mod 4), m1 / m2 for the MTP passes; no "block" region holds a qualname
+    twice), and a stage's compute goes to the v2g launch with that tag (program.py -> decode_pd.fused_moe_block ->
+    moe_decode_v2g.block), the prefill-like forwards to the dense form."""
+    import inspect
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import synth_checkpoint as S
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_decode_chain import _moe_tag, _weights
+    from merlin.serving.qwen3_8_flash_next.reference.config import TextConfig
+
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": S.TEXT_CONFIG}))
+    cfg = TextConfig.from_model_dir(tmp_path)
+    ecfg = EngineConfig(**dict(PROFILES["PD_DECODE_8C_B16_V2G"].engine_kwargs(), decode_chain="block"))
+    st = prog.build_chain_stages(ecfg, cfg, _weights(cfg), 3)
+    moe = {s.name: s.fn for s in st if s.kind == "moe_block"}
+    tags = {k: _moe_tag(f) for k, f in moe.items()}
+    n = cfg.num_hidden_layers
+    assert tags == {f"L{i}.moe": f"i{i % 4}" for i in range(n)} | {"Lmtp.moe": "m1", "p2.Lmtp.moe": "m2"}
+    for r in prog.group_regions(st, "block", ("chain.out",)):
+        t = [tags[s.name] for s in r.stages if s.name in tags]
+        assert len(t) == len(set(t)), (r.name, t)
+
+    def inner(fn):
+        cv = dict(inspect.getclosurevars(fn).nonlocals)
+        cv.update({k: p.default for k, p in inspect.signature(fn).parameters.items() if p.default is not p.empty})
+        return next((inner(cv[k]) for k in ("fn0", "compute") if k in cv), fn)
+
+    d = DP.fused_device_weights(_layer(), "cpu", v2g=True)
+    seen = []
+    monkeypatch.setattr(V2G, "run", lambda x, fidx, op, sh, tag="i0": (seen.append((x.shape[0], tag)), (x, None))[1])
+    T = 48
+    for name in ("L5.moe", "p2.Lmtp.moe"):
+        f = inner(moe[name])
+        L = inspect.signature(f).parameters["L"].default
+        f({f"w.{L}.moe": d, "moe_live": torch.ones(T)}, torch.zeros(T, 512, dtype=torch.bfloat16))
+    assert seen == [(T, "i1"), (T, "m2")]
+    pre = prog.build_stages(ecfg, cfg, _weights(cfg), "prefill", 1)
+    assert all("dense" in inspect.getsource(inner(s.fn)) for s in pre if s.kind == "moe_block")
 
 
 def _self_test_setup(monkeypatch, bad=None):
@@ -363,6 +421,36 @@ def test_crafted_rows_route_as_planned():
         V2G.crafted_rows(192, "hot", m["gate"], es, EL, seed=1, rounds=0)
 
 
+def test_served_decode_rows_and_bench_construction():
+    """The decode row counts PD_DECODE_8C_B16_V2G launches v2g at, and so self-tests (engine.py: slice_rows(B x n) x
+    groups for every decode bucket B and n in (k + 1, 1)): T 192 / 384 for the verify forward and MTP pass 1 (B8 /
+    B16), T 64 / 128 for MTP pass 2. bench_pd_decode --main-b 16 builds the engine with the same buckets, so its S1
+    runs all four (j309 / j311 ran (16,): T 128 / 384 only)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+
+    P = PROFILES["PD_DECODE_8C_B16_V2G"]
+    ecfg = EngineConfig(**P.engine_kwargs())
+    lay = prog.layout_of(ecfg)
+    G = ecfg.dp if lay.split else 1
+
+    def rows(buckets):
+        return sorted({lay.slice_rows(b * n) * G for b in buckets for n in (ecfg.mtp_k + 1, 1)})
+
+    assert ecfg.decode_buckets == (8, 16) and G == 8 and ecfg.mtp_k == 2
+    assert rows(ecfg.decode_buckets) == [64, 128, 192, 384]
+    built, B = BD.main_buckets(SimpleNamespace(main_b=16), ecfg.decode_buckets)
+    assert (built, B) == ((8, 16), 16) and rows(built) == [64, 128, 192, 384]
+    assert BD.main_buckets(SimpleNamespace(main_b=0), ecfg.decode_buckets) == ((8, 16), 8)
+    assert all(T <= K3.MAX_T for T in rows(built))
+    # B24 K=3 (T=768) also fits in ONE single v2g launch (MAX_T = 1024)
+    for prof_name, want_max_t in (("PD_DECODE_8C_B24_V2G_K3", 768),):
+        ec2 = EngineConfig(**PROFILES[prof_name].engine_kwargs())
+        lay2 = prog.layout_of(ec2)
+        G2 = ec2.dp if lay2.split else 1
+        rs2 = sorted({lay2.slice_rows(b * n) * G2 for b in ec2.decode_buckets for n in (ec2.mtp_k + 1, 1)})
+        assert max(rs2) == want_max_t and all(T <= K3.MAX_T for T in rs2)
 
 
 def test_bench_p86_summary(tmp_path):
