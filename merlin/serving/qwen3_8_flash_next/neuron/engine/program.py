@@ -42,12 +42,19 @@ Regions with the same canonical signature (stage kinds + names with layer ids re
 
 from __future__ import annotations
 
+import contextlib
+import math
 import re
+import threading
 import time
 import types
+import weakref
 from collections import deque
 from dataclasses import dataclass, field
+from operator import is_ as _op_is
+from operator import itemgetter as _itemgetter
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -85,10 +92,14 @@ class Region:
     kinds: tuple = field(default_factory=tuple)
     sig: tuple = ()
     template: str = ""  # name of the region whose compiled function this one reuses
+    _has_collective: bool = field(init=False, repr=False, default=False)
+
+    def __post_init__(self):
+        self._has_collective = any(k in COLLECTIVE_KINDS for k in self.kinds)
 
     @property
     def has_collective(self) -> bool:
-        return any(k in COLLECTIVE_KINDS for k in self.kinds)
+        return self._has_collective
 
 
 COLLECTIVE_KINDS = ("all_reduce", "all_gather", "reduce_scatter", "all_to_all")
@@ -142,8 +153,15 @@ def _rs_kv(x):
     return _reduce_scatter(x, "kv")
 
 
+def _a2a_kv(x):
+    return _all_to_all(x, "kv")
 def _ag_tp(x):
     return _all_gather(x, "tp")
+
+
+def _qsa_o_proj(qw: dict):
+    """Return `o_proj [H_out, H_in]` from a QSA weight dict (rebuilds `.t()` in-graph if popped to `o_proj_t`)."""
+    return qw["o_proj"] if "o_proj" in qw else qw["o_proj_t"].t()
 
 
 @dataclass(frozen=True)
@@ -223,6 +241,25 @@ def moe_live_rows(lay: Layout, live: list, T: int, unique: bool = False) -> torc
     if lay.sliced(T) or lay.padded(T) or unique:
         return torch.cat(rows)
     return torch.cat([r.repeat(lay.tp) for r in rows])
+
+
+def moe_live_rows_np(lay: Layout, live: list, T: int, unique: bool = False) -> np.ndarray:
+    """`moe_live_rows` built in numpy (plan 118's prepare patcher: no torch op per group), the same float32 bytes."""
+    n = [T if v is True else int(v) for v in live]  # False -> 0
+    S = lay.slice_rows(T)
+    if not lay.split:
+        out = np.zeros(S, dtype=np.float32)
+        out[:max(0, min(n[0], S))] = 1.0
+        return out
+    reps = 1 if (lay.sliced(T) or lay.padded(T) or unique) else lay.tp
+    out = np.zeros(len(n) * reps * S, dtype=np.float32)
+    for g, k in enumerate(n):
+        k = max(0, min(k, S))
+        if k:
+            for t in range(reps):
+                o = (g * reps + t) * S
+                out[o:o + k] = 1.0
+    return out
 
 
 def moe_live_windows(busy: list[list], Tw: int) -> torch.Tensor:
@@ -327,11 +364,11 @@ class _Builder:
         self.imp = ecfg.impls
         self.st: list[Stage] = []
         self.mix_fn = hc_ops.IMPLS["hc_mix"][self.imp["hc_mix"]]
-        # hc_mix "nki_fused": every HC combine is fused into the HC mix that consumes its streams (hc_nki
-        # combine+mix kernel): attn combine + mlp mix inside a layer, and a layer's mlp combine + the next layer's
-        # attn mix when no PLE block sits between them. `pending` holds a deferred mlp combine
-        # (streams, block out, inj, out name, layer, part, seg) until its consumer is known.
-        self.fuse = self.imp["hc_mix"] == "nki_fused"
+        # hc_mix "nki_fused" / "nki_fused_v3" (hc_ops.NKI_LAYOUTS): every HC combine is fused into the HC mix that
+        # consumes its streams (the combine+mix kernel): attn combine + mlp mix inside a layer, and a layer's mlp
+        # combine + the next layer's attn mix when no PLE block sits between them. `pending` holds a deferred mlp
+        # combine (streams, block out, inj, out name, layer, part, seg) until its consumer is known.
+        self.fuse = self.imp["hc_mix"] in hc_ops.NKI_LAYOUTS
         self.pending = None
         # "prefill"-like phases have one chunk per group; "decode"-like have rows = B*L
         self.pre = phase in ("prefill", "mtp_prefill")
@@ -341,6 +378,7 @@ class _Builder:
         self.rsag = seq_parallel(ecfg, phase)
         self.spr = ["positions", "tp_rank"] if self.rsag else []
         self.sharded = getattr(ecfg, "kv_shards", 1) > 1  # QSA cache stored once per TP group (qsa_sharded)
+        self.comp_slot = bool(not self.pre and qsa_sh._FPD.comp_slot_enabled(ecfg))
         self.sample_k = getattr(ecfg, "sample_k", 0)      # exact on-device sampling in the target head
         # varlen window prefill (EngineConfig.prefill_varlen "window"): rows per window, 0 = one chunk per group; the
         # P/D prefill's MTP step (pd_mtp) runs the same windows
@@ -353,6 +391,12 @@ class _Builder:
         # contiguous row groups of a world-gathered MoE block, each with its live rows first (fused decode MoE's
         # padded-row fill, decode_pd.fill_padded): the DP groups (split DP), else the one group
         self.moe_groups = self.lay.dp if self.lay.split else 1
+        # Hoist step-constant v2g fill_index_dev(moe_live, moe_groups) once per decode forward instead of 48x/step
+        self.v2g_fidx = bool(
+            phase == "decode"
+            and decode_pd.uses_v2g(ecfg)
+            and not (self.lay.split and getattr(ecfg, "moe_dispatch", "all_gather") == "all_to_all")
+        )
         self.moe_split = (self.pre and ecfg.granularity_for(phase) == "op"
                           and (self.imp["moe_routed"] in ("fp8", "fp8_gathered")
                                or getattr(moe_ops.IMPLS["routed_experts"].get(self.imp["moe_routed"]), "wstat_variant",
@@ -365,6 +409,11 @@ class _Builder:
                             and qsa_sh.front_split_ok(self.imp["qsa_select"], self.imp["qsa_scores"]))
         # qsa_front "kv_once": the window fronts defer their k / v writes to ONE write for the chunk (qsa_sh.write_kv)
         self.kv_once = bool(self.win and self.sharded and self.imp.get("qsa_front", "window") == "kv_once")
+        # plan 106 (impl qsa_front_split "rank"; default "off"): the decode verify front's K_F on the KV head's half of
+        # the rows + one TP all-gather (qsa_decode_front_pd.front_select split; its own row counts only), reads tp_rank
+        self.front_rs = bool(not self.pre and self.sharded and self.comp_slot
+                             and self.imp.get("qsa_decode_scores") == "fused_pd_v4"
+                             and qsa_sh._FPD.ranksplit_active(ecfg))
         # plan 60's split back (the stage list of a context bucket the union back serves in two key halves,
         # qsa_sh.union_pd_split; the engine's key ("prefill", 1, "h2")): per window a region per key half
         # (back_split_stages)
@@ -401,7 +450,7 @@ class _Builder:
 
     # ---- MoE-style world collectives (replicate: all-reduce; split: gather / scatter)
     def world_block(self, name, x_name, out_name, compute, kind, reads, layer, part, seg=0, x_slice=False,
-                    dedup=False, stages=None, tail=False):
+                    dedup=False, stages=None, tail=False, gather=True):
         """compute(env, rows) -> partial [M, H]; result (summed over the world) -> env[out_name] [N, H]. stages
         (split DP / sequence parallel only, no dedup): [(suffix, kind, fn(env), reads, writes)] in place of compute,
         reading env[f"{name}.rows"] and ending with env[f"{name}.part"] (one region each at "op" granularity).
@@ -410,7 +459,8 @@ class _Builder:
         `dedup_rows`), compute runs on each group's unique rows and its partial is expanded back. tail (x_slice with
         sequence parallelism only): the partial is in the chunk-tail layout (`moe_esplit.out_layout`: each rank's
         rows, then tail rows, world chunks of equal size), reduce-scattered whole; the rank keeps its chunk's first
-        rows."""
+        rows. gather=False (with stages): the stages hold the block's all-gather themselves (plan 72's FP8 dispatch
+        gathers K1 v2's payload after the route records), no "{name}.ag" stage here."""
         lay = self.lay
         if not lay.split and not (x_slice and self.rsag):
             self.add(f"{name}", kind, lambda env: env.__setitem__(f"{name}.part", compute(env, env[x_name])),
@@ -421,7 +471,7 @@ class _Builder:
             return
         # split DP, or one TP group (world == tp) with a sequence-parallel x: the world gather of the slices is the
         # chunk in row order, the reduce-scatter returns each rank its own slice of the summed partials
-        def gather(env):
+        def gather_rows(env):
             if x_slice and self.sp(env):
                 env[f"{name}.rows"] = _all_gather(env[x_name], "world")
             elif lay.split:
@@ -429,8 +479,9 @@ class _Builder:
             else:
                 env[f"{name}.rows"] = env[x_name]
 
-        self.add(f"{name}.ag", "all_gather", gather, [x_name, "tp_rank"] + self.spr, [f"{name}.rows"], layer, part,
-                 seg)
+        if gather or stages is None:
+            self.add(f"{name}.ag", "all_gather", gather_rows, [x_name, "tp_rank"] + self.spr, [f"{name}.rows"], layer,
+                     part, seg)
         if stages is not None:
             assert not dedup, name
             for suffix, k, fn, rd, wr in stages:
@@ -455,15 +506,20 @@ class _Builder:
     def _world_compute(self, name, x_name, compute, kind, reads, layer, part, seg, x_slice, dedup):
         lay = self.lay
 
-        def run(env):
-            rows = env[f"{name}.rows"]
-            n = env[x_name].shape[0] if dedup else 0  # x_name is a declared read only with dedup
-            if dedup and not (x_slice and self.sp(env)) and dedup_rows(lay, n):
-                env[f"{name}.part"] = expand_rows(compute(env, unique_rows(rows, n, lay)), n, lay)
-            else:
-                env[f"{name}.part"] = compute(env, rows)
+        def make_run(compute):
+            def run(env):
+                rows = env[f"{name}.rows"]
+                n = env[x_name].shape[0] if dedup else 0  # x_name is a declared read only with dedup
+                if dedup and not (x_slice and self.sp(env)) and dedup_rows(lay, n):
+                    env[f"{name}.part"] = expand_rows(compute(env, unique_rows(rows, n, lay)), n, lay)
+                else:
+                    env[f"{name}.part"] = compute(env, rows)
 
-        self.add(f"{name}", kind, run, [f"{name}.rows"] + reads + ([x_name] + self.spr if dedup else []),
+            if hasattr(compute, "with_prefix"):  # `_renamed` (a later MTP pass) rebuilds it for its prefix
+                run.with_prefix = lambda prefix: make_run(compute.with_prefix(prefix))
+            return run
+
+        self.add(f"{name}", kind, make_run(compute), [f"{name}.rows"] + reads + ([x_name] + self.spr if dedup else []),
                  [f"{name}.part"], layer, part, seg)
 
     def front_stages(self, L, i):
@@ -561,12 +617,40 @@ class _Builder:
             seg += 2
         return seg - 1
 
-    def esplit_pd_stages(self, L, n, w_name):
+    def esplit_pd_stages(self, L, n, w_name, x8=False):
         """moe_routed "fp8_esplit_pd" (ops/moe_esplit_pd.py), exchange (a): K1 on the rank's own rows -> the records'
         world all-gather (weights x moe_live) -> K2's esplit tables -> es_dr on the gathered rows (the chunk-tail
-        partial [T + 256, H] BF16 that world_block(tail=True) reduce-scatters whole)."""
+        partial [T + 256, H] BF16 that world_block(tail=True) reduce-scatters whole).
+        x8 ("fp8_esplit_pd8", plan 72): K1 v2 also writes the own rows' FP8 payload; the records' all-gather first,
+        then the payload's (stage "ag": world_block(gather=False)), K2 v2 on the records (free to run under the
+        payload's gather), es_dr8 on the gathered payload. The same bytes out."""
         x_name, world = f"{L}.mx", self.ecfg.world
         tn = [f"{n}.es_{k}" for k in moe_esplit_pd.TABLES]
+        if x8:
+            def router8(env):
+                assert self.sp(env), "fp8_esplit_pd8: the world gather of sequence-parallel slices"
+                env[f"{n}.rec_own"], env[f"{n}.pay_own"] = moe_esplit_pd.route8(env[x_name], env[w_name])
+
+            def rec_ag8(env):
+                env[f"{n}.rec_g"] = _all_gather(env[f"{n}.rec_own"], "world")
+                env[f"{n}.rec"] = moe_esplit_pd.live_records(env[f"{n}.rec_g"], env["moe_live"])
+
+            def pay_ag(env):  # after the records' gather (moe_esplit_pd.after_records): K2 v2 runs under this one
+                env[f"{n}.rows8"] = _all_gather(moe_esplit_pd.after_records(env[f"{n}.pay_own"], env[f"{n}.rec_g"]),
+                                                "world")
+
+            def mapping8(env):
+                for k, t in zip(tn, moe_esplit_pd.tables8(env[f"{n}.rec"], env[w_name], world)):
+                    env[k] = t
+
+            def experts8(env):
+                env[f"{n}.part"] = moe_esplit_pd.experts8(env[f"{n}.rows8"], env[w_name], [env[k] for k in tn])
+
+            return [("router", "moe_router", router8, [x_name, w_name] + self.spr, [f"{n}.rec_own", f"{n}.pay_own"]),
+                    ("rec_ag", "all_gather", rec_ag8, [f"{n}.rec_own", "moe_live"], [f"{n}.rec_g", f"{n}.rec"]),
+                    ("ag", "all_gather", pay_ag, [f"{n}.pay_own", f"{n}.rec_g"], [f"{n}.rows8"]),
+                    ("map", "moe_map", mapping8, [f"{n}.rec", w_name], tn),
+                    ("experts", "moe_experts", experts8, [f"{n}.rows8", w_name] + tn, [f"{n}.part"])]
 
         def router(env):
             assert self.sp(env), "fp8_esplit_pd: the world gather of sequence-parallel slices"
@@ -681,10 +765,12 @@ class _Builder:
                     return fn(rows, tw, tid, w, None, w["expert_start"]).to(rows.dtype)
                 w_gu, w_down = moe_ops.expert_weights(w, rows.dtype)
                 return fn(rows, tw, tid, w_gu, w_down, w["expert_start"]).to(rows.dtype)
-        elif imp["moe_routed"] == decode_pd.FUSED_IMPL:  # PD_DECODE_8C's bench prefill: the dense XLA form of the
+        elif imp["moe_routed"] in decode_pd.FUSED_IMPLS:  # PD_DECODE_8C's bench prefill: the dense XLA form of the
+            v2_lay = decode_pd.uses_v2_layout(self.ecfg)
+
             def compute(env, rows):                      # same operands (16 kernel launches in a region: NCC_INLA001)
                 return decode_pd.fused_moe_block(rows, env[w_name], env["moe_live"], self.moe_groups, imp["moe_shared"],
-                                                 routed="dense")
+                                                 routed="dense", v2_layout=v2_lay)
         else:
             def compute(env, rows):  # round 10: rows of idle DP groups (step input moe_live = 0.0) get no routed work
                 return moe_ops.moe_block(rows, env[w_name], imp["moe_router"], imp["moe_routed"], imp["moe_shared"],
@@ -766,27 +852,32 @@ class _Builder:
         if pw and not self.pre:
             assert Lt == self.ecfg.mtp_k + 1, (Lt, self.ecfg.mtp_k)  # the window holds Ls + (k + 1) rows
 
-        def ple_post(env, L=L, src=prev, emb_name=emb_name):
+        ple_f = ple_ops.ple_tp_shard_factor(self.ecfg.tp, HC, getattr(self.ecfg, "ple_tp_shard", False))
+        hc_l = HC // ple_f
+        post_out = f"{L}.s_ple.local" if ple_f > 1 else f"{L}.s_ple"
+
+        def ple_post(env, L=L, src=prev, emb_name=emb_name, ple_f=ple_f, hc_l=hc_l, post_out=post_out):
             w = env[f"w.{L}.ple"]
             pool = env[f"ple_conv.{L}"]
             streams = self.tp_full(env, env[src])  # the dilated conv runs along the full chunk
-            C = streams.shape[-1]
+            s_work = ple_ops.ple_slice_streams(streams, env["tp_rank"], ple_f) if ple_f > 1 else streams
+            C = s_work.shape[-1]
             if self.pre:
                 sl = env["slot"]
-                s3 = streams.view(1, -1, C)
+                s3 = s_work.view(1, -1, C)
             else:
                 sl = env["slots"]
-                s3 = streams.view(-1, Lt, C)
+                s3 = s_work.view(-1, Lt, C)
             if pw and not self.pre:  # rows [acc, acc + Ls) of the home slot
                 state = decode_pd.ple_window_state(pool, env["ple_rows"], s3.shape[0])
             elif pw:  # a prefill chunk: rows 0..Ls-1 (acc 0)
                 state = pool[sl][:, :cfg.ple_conv_state_len]
             else:
                 state = pool[sl]  # [B, Ls, C]
-            emb = env[emb_name].to(streams.dtype).view(*s3.shape[:2], -1)
+            emb = env[emb_name].to(s_work.dtype).view(*s3.shape[:2], -1)
             key, value = ple_ops.ple_project_torch(emb, w["key"], w["value"])
             gated, conv_in = ple_ops.ple_gate_torch(key, value, s3, w["norm_key"], w["norm_query"],
-                                                    w["norm_conv"], eps, HC)
+                                                    w["norm_conv"], eps, hc_l)
             conv, new_state = ple_ops.ple_short_conv_torch(conv_in, w["conv"], state, cfg.ple_conv_dilation)
             Ls = state.shape[1]
             if self.pre:
@@ -805,7 +896,8 @@ class _Builder:
                 full = torch.cat([state.to(conv_in.dtype), conv_in], dim=1)  # [B, Ls+Lt, C]
                 states = torch.stack([full[:, j + 1 : j + 1 + Ls] for j in range(Lt)], dim=1)  # [B, Lt, Ls, C]
                 pool[env["out_slots"].reshape(-1)] = states.reshape(-1, Ls, C).to(pool.dtype)
-            env[f"{L}.s_ple"] = self.my_slice(env, ple_ops.ple_residual_torch(s3, gated, conv).view_as(streams))
+            out = ple_ops.ple_residual_torch(s3, gated, conv).view_as(s_work)
+            env[post_out] = out if ple_f > 1 else self.my_slice(env, out)
 
         def ple_post_windows(env, L=L, src=prev, emb_name=emb_name):
             """Varlen windows: each window's dilated conv from its own slot (consecutive windows of one segment chain
@@ -832,6 +924,8 @@ class _Builder:
             env[f"{L}.s_ple"] = self.my_slice(env, torch.cat(outs, 0))
 
         reads = [prev, emb_name, f"w.{L}.ple", f"ple_conv.{L}"] + self.spr
+        if ple_f > 1 and "tp_rank" not in reads:
+            reads.append("tp_rank")
         reads += ["slot", "n_valid"] if self.pre else ["slots", "out_slots"]
         reads += ["ple_rows"] if pw and not self.pre else []
         if self.win:
@@ -1183,8 +1277,25 @@ class _Builder:
         self.add(f"{pre}final_mix", "hc_mix_final", final_mix,
                  [src, hc_w] + (["last_row"] if self.pre and last_row else []) + self.spr, [f"{pre}sample"], layer,
                  "final")
-        lm_fn = head_ops.IMPLS["lm_head_argmax"][imp["lm_head_argmax"]]
         sample_k = self.sample_k if out == "next_ids" else 0  # MTP draft heads stay greedy
+        hs = 1 if self.lay.split else 0
+        tgt = f"{out}.local" if self.lay.split else out
+        if imp["lm_head_argmax"] == "nki_wt":
+            self._head_nki_wt(pre, layer, sample_k, hs, tgt)
+        else:
+            self._head_gathers(pre, layer, sample_k, hs, tgt)
+        if self.lay.split:
+            # every rank learns every DP group's ids (rows of rank g*tp belong to group g)
+            self.add(f"{pre}ids.ag", "all_gather",
+                     lambda env: env.__setitem__(out, _all_gather(env[tgt].reshape(1, -1), "world")),
+                     [tgt], [out], layer, "final", hs)
+
+
+    def _head_gathers(self, pre, layer, sample_k, hs, tgt):
+        """lm_head (+ local top-k for sample_k) with the head impl, then a gather per output: max_v / max_i (and
+        top_v / top_i) all-gathered, argmax_combine (+ sample_rows)."""
+        imp = self.imp
+        lm_fn = head_ops.IMPLS["lm_head_argmax"][imp["lm_head_argmax"]]
         argmax_fn = head_ops.IMPLS["argmax_local"][imp["lm_head_argmax"]]
         cand = [f"{pre}top_v", f"{pre}top_i"] if sample_k else []
 
@@ -1211,11 +1322,9 @@ class _Builder:
         # The gather + combine run in their own region (seg 1) under split DP: inside the head region, with four TP
         # groups gathering concurrently, the combine intermittently read a stale (value, index) pair and picked the
         # runner-up token (identical hidden states, different ids across runs; logs/engine/full_test_dbg*.log).
-        hs = 1 if self.lay.split else 0
         acand = [f"{pre}all_tv", f"{pre}all_ti"] if sample_k else []
         self.add(f"{pre}lm_head.ag", "all_gather", gather, [f"{pre}max_v", f"{pre}max_i"] + cand,
                  [f"{pre}all_v", f"{pre}all_i"] + acand, layer, "final", hs)
-        tgt = f"{out}.local" if self.lay.split else out
 
         def combine(env):
             ids = head_ops.argmax_combine(env[f"{pre}all_v"], env[f"{pre}all_i"])
@@ -1228,19 +1337,94 @@ class _Builder:
 
         self.add(f"{pre}argmax_combine", "argmax_combine", combine,
                  [f"{pre}all_v", f"{pre}all_i"] + acand + (["samp"] if sample_k else []), [tgt], layer, "final", hs)
-        if self.lay.split:
-            # every rank learns every DP group's ids (rows of rank g*tp belong to group g)
-            self.add(f"{pre}ids.ag", "all_gather",
-                     lambda env: env.__setitem__(out, _all_gather(env[tgt].reshape(1, -1), "world")),
-                     [tgt], [out], layer, "final", hs)
+
+    def _head_nki_wt(self, pre, layer, sample_k, hs, tgt):
+        """lm_head_argmax "nki_wt": the fused NKI lm_head kernels (ops/lm_head.py) on the transposed weight lm_head_t
+        (weights.py; without the kernels lm_head and the BF16 torch forms). Greedy: lm_head + argmax, two gathers,
+        argmax_combine. sample_k > 0: ONLY the local top-k (no argmax over [N, Vl]); (top_v, top_i) packed as int32
+        bits into ONE all-gather; the greedy ids are the gathered candidates' lowest-id maximum."""
+
+        def logits(w, x):
+            return torch.matmul(x, w["lm_head_t"]) if "lm_head_t" in w else F.linear(x, w["lm_head"])
+
+        if not sample_k:
+            def lm_head(env):
+                w = env["w.head"]
+                x = env[f"{pre}sample"]
+                if "lm_head_t" in w:
+                    env[f"{pre}max_v"], env[f"{pre}max_i"] = head_ops.lm_head_argmax_nki_wt(
+                        x, w["lm_head_t"], w["vocab_start"])
+                else:
+                    env[f"{pre}max_v"], env[f"{pre}max_i"] = head_ops.argmax_local_bf16(logits(w, x),
+                                                                                        w["vocab_start"])
+
+            self.add(f"{pre}lm_head", "lm_head_argmax", lm_head, [f"{pre}sample", "w.head"],
+                     [f"{pre}max_v", f"{pre}max_i"], layer, "final")
+
+            def gather(env):
+                env[f"{pre}all_v"] = _all_gather(env[f"{pre}max_v"].reshape(1, -1))
+                env[f"{pre}all_i"] = _all_gather(env[f"{pre}max_i"].reshape(1, -1))
+
+            # own region under split DP: see _head_gathers
+            self.add(f"{pre}lm_head.ag", "all_gather", gather, [f"{pre}max_v", f"{pre}max_i"],
+                     [f"{pre}all_v", f"{pre}all_i"], layer, "final", hs)
+
+            def combine(env):
+                env[tgt] = head_ops.argmax_combine(env[f"{pre}all_v"], env[f"{pre}all_i"])
+
+            self.add(f"{pre}argmax_combine", "argmax_combine", combine,
+                     [f"{pre}all_v", f"{pre}all_i"], [tgt], layer, "final", hs)
+            return
+
+        def lm_head(env):
+            w = env["w.head"]
+            x = env[f"{pre}sample"]
+            if "lm_head_t" in w:
+                env[f"{pre}top_v"], env[f"{pre}top_i"] = samp_ops.lm_head_local_topk(
+                    x, w["lm_head_t"], sample_k, w["vocab_start"])
+            else:
+                env[f"{pre}top_v"], env[f"{pre}top_i"] = samp_ops.local_topk_bf16(
+                    logits(w, x), sample_k, w["vocab_start"])
+
+        self.add(f"{pre}lm_head", "lm_head_argmax", lm_head, [f"{pre}sample", "w.head"],
+                 [f"{pre}top_v", f"{pre}top_i"], layer, "final")
+
+        def gather(env):
+            tv, ti = env[f"{pre}top_v"], env[f"{pre}top_i"]
+            pack = torch.stack([tv.contiguous().view(torch.int32), ti.to(torch.int32)], dim=0)  # [2, N, K] int32
+            env[f"{pre}all_top"] = _all_gather(pack.reshape(1, *pack.shape))       # [tp, 2, N, K] int32
+
+        self.add(f"{pre}lm_head.ag", "all_gather", gather, [f"{pre}top_v", f"{pre}top_i"],
+                 [f"{pre}all_top"], layer, "final", hs)
+
+        def combine(env):
+            at = env[f"{pre}all_top"]                                              # [tp, 2, N, K] int32
+            tv = at.contiguous().view(torch.float32)[:, 0]                         # [tp, N, K] fp32
+            ti = at[:, 1]                                                          # [tp, N, K] int32
+            n = tv.shape[1]
+            cand_v = tv.permute(1, 0, 2).reshape(n, -1)                            # [N, tp * K]
+            cand_i = ti.permute(1, 0, 2).reshape(n, -1)                            # [N, tp * K]
+            _, greedy_ids = samp_ops.local_argmax_from_topk(cand_v, cand_i)
+            env[tgt] = samp_ops.sample_rows(cand_v, cand_i, env["samp"], greedy_ids, sample_k)
+
+        self.add(f"{pre}argmax_combine", "argmax_combine", combine,
+                 [f"{pre}all_top", "samp"], [tgt], layer, "final", hs)
 
 
-def build_stages(ecfg, cfg, weights, phase: str, L: int = 1, split_back: bool = False) -> list[Stage]:
+def build_stages(ecfg, cfg, weights, phase: str, L: int = 1, split_back: bool = False,
+                 block_stride: int | None = None) -> list[Stage]:
     """Target-model stage list. phase "prefill": one request chunk of T tokens; "decode": B requests x L tokens.
     split_back: the sharded window prefill's QSA back in two key halves, a region per half and window (plan 60,
     `_Builder.back_split_stages`; the engine's stage list for `qsa_sh.union_pd_split` context buckets)."""
     b = _Builder(ecfg, cfg, phase, L, split_back)
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import block_stride as _block_stride
+
     b.embed("ids", "s.embed")
+    if b.v2g_fidx:
+        b.add("moe_fidx", "moe_fidx",
+              lambda env, g=b.moe_groups: env.__setitem__("moe_fidx", decode_pd._v2g().fill_index_dev(
+                  env["moe_live"], g)),
+              ["moe_live"], ["moe_fidx"], "embed", "embed")
     prev = "s.embed"
     for i, lw in weights["layers"].items():
         prev = b.layer(i, lw, prev)
@@ -1314,7 +1498,8 @@ def _renamed(st: Stage, m: dict, prefix: str = "") -> Stage:
     layer (a later MTP pass is its own layer for the region cuts)."""
     rmap = tuple((r, m.get(r, r)) for r in st.reads)
     wmap = tuple((w, m.get(w, w)) for w in st.writes)
-    fn0 = st.fn
+    # a stage function with `with_prefix` is rebuilt for the prefix (the fused decode MoE: its own kernel instance)
+    fn0 = st.fn.with_prefix(prefix) if prefix and hasattr(st.fn, "with_prefix") else st.fn
 
     def fn(env, fn0=fn0, rmap=rmap, wmap=wmap):
         sub = {a: env[b] for a, b in rmap}
@@ -1378,7 +1563,10 @@ def build_chain_stages(ecfg, cfg, weights, L: int) -> list[Stage]:
     def drop_id_gathers(stages, out):
         return [s for s in stages if not (s.kind == "all_gather" and tuple(s.writes) == (out,))]
 
-    st = drop_id_gathers(build_stages(ecfg, cfg, weights, "decode", L), "next_ids")
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import block_stride as _block_stride
+
+    stride = _block_stride(ecfg.granularity_for(CHAIN_PHASE))
+    st = drop_id_gathers(build_stages(ecfg, cfg, weights, "decode", L, block_stride=stride), "next_ids")
     y_loc = "next_ids.local"
 
     def accept(env):
@@ -1442,15 +1630,26 @@ def _keys(stages: list[Stage], granularity: str):
     if granularity == "layer":
         return [(s.layer, s.seg) for s in stages]
     # block: a new region starts at every QSA back stage (and at a forced head cut, seg 1 of the final head);
-    # block_front: also at every QSA front stage
+    # block_front: also at every QSA front stage;
+    # block12_fast0 (the decode chain): 12-layer target blocks (cuts at every 3rd QSA back: L11, L23, L35, L47) and
+    # fused MTP passes (no cut inside an MTP pass but the head's), with a 3-stage fast-ignition ramp:
+    # R0 = [embed..L0] (1L, reads ids/g1/moe_live), R1 = [L1] (1L, reads ple_emb/ple_rows/slots), and
+    # R2 = [L2..L3 front] (2L, reads positions/block_tables/comp_slots), hiding every deferred H2D & enqueue.
     front = granularity == "block_front"
-    keys, blk, prev_seg = [], 0, {}
+    fast0 = granularity == "block12_fast0"
+    keys, blk, prev_seg, prev_layer = [], 0, {}, None
     for s in stages:
-        if s.kind.endswith("_back") or (front and s.kind.endswith("_front")):
+        if fast0 and s.layer in (1, 2) and prev_layer == s.layer - 1:
+            blk += 1
+        elif s.kind.endswith("_back"):
+            if not fast0 or s.layer == 3 or (isinstance(s.layer, int) and (s.layer // 4) % 3 == 2):
+                blk += 1
+        elif front and s.kind.endswith("_front"):
             blk += 1
         elif s.part == "final" and s.seg != prev_seg.get(s.layer, s.seg):
             blk += 1
         prev_seg[s.layer] = s.seg
+        prev_layer = s.layer
         keys.append(blk)
     return keys
 
@@ -1515,7 +1714,7 @@ def release_schedule(regions: list[Region], final_outputs=("next_ids",)) -> list
 
 
 def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, release=None, protect=(),
-                    hook=None, lag: int = 0) -> int:
+                    hook=None, lag: int = 0, materialize=None) -> int:
     """Launch `regions` in order, each on its inputs from `env`, adding its outputs to `env`. Every `sync_every`
     regions: wait on the latest region output (NRT caps queued executions at 63 per core; a long prefill would
     otherwise run far ahead), then, with `release` (release_schedule), drop from `env` every output whose last
@@ -1553,6 +1752,8 @@ def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, rel
             done = target[0]
 
     for k, r in enumerate(regions):
+        if materialize is not None:
+            materialize(r)
         t = time.perf_counter()
         outs = r.fn(*[env[n] for n in r.inputs])
         env.update(zip(r.outputs, outs))
@@ -1570,15 +1771,790 @@ def run_region_list(regions: list[Region], env: dict, sync_every: int, wait, rel
     return n_coll
 
 
+# ------------------------------------------------------------------------------------------ direct-AOT dispatch
+# EngineConfig.direct_aot (the 200M pools'): compile_region compiles through runtime.compile_direct_aot, whose
+# DirectAOT invokes the captured AOTAutograd callable directly on steady-state launches (no Dynamo guards)
+_DIRECT_AOT_TL = threading.local()
+_MISS = object()
+_SAFE_PRIM_TYPES = (bool, int, float, str, bytes, type(None), torch.dtype, torch.device,
+                    torch.memory_format, torch.layout)
+
+
+def _in_direct_aot_bypass() -> bool:
+    return getattr(_DIRECT_AOT_TL, "depth", 0) > 0
+
+
+@contextlib.contextmanager
+def direct_aot_bypass():
+    """Temporarily bypass DirectAOT fast dispatch & caching (used inside native_precompile / compile_only warmup)."""
+    _DIRECT_AOT_TL.depth = getattr(_DIRECT_AOT_TL, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _DIRECT_AOT_TL.depth -= 1
+
+
+def _tensor_spec(t: torch.Tensor) -> tuple:
+    return (type(t), t.shape, t.stride(), t.dtype, t.device, t.storage_offset(), t.requires_grad)
+
+
+def _extract_path(args: tuple, path: tuple):
+    cur = args[path[0]]
+    for k in path[1:]:
+        cur = cur[k]
+    return cur
+
+
+def _try_weakref(t: torch.Tensor):
+    try:
+        return weakref.ref(t)
+    except TypeError:
+        return None
+
+
+def _inspect_args(args: tuple):
+    """Walk positional `args` -> `(meta_sig, tensor_paths, id_to_paths, all_specs, alias_key)`, or `None` if any leaf
+    is an unsupported Python object (or NaN float). Deterministic traversal order; zero tensor refs stored in keys."""
+    tensor_paths: list[tuple[tuple, torch.Tensor]] = []
+    id_to_paths: dict[int, list[tuple]] = {}
+    all_specs: list[tuple] = []
+
+    def walk(x, path: tuple):
+        if isinstance(x, torch.Tensor):
+            tensor_paths.append((path, x))
+            id_to_paths.setdefault(id(x), []).append(path)
+            all_specs.append(_tensor_spec(x))
+            return ("T",)
+        tx = type(x)
+        if tx is dict:
+            keys = tuple(x.keys())
+            items = []
+            for k in keys:
+                if not isinstance(k, _SAFE_PRIM_TYPES):
+                    return None
+                sub = walk(x[k], path + (k,))
+                if sub is None:
+                    return None
+                items.append((type(k), k, sub))
+            return ("D", tuple(items))
+        if tx is tuple or tx is list:
+            items = []
+            for idx, v in enumerate(x):
+                sub = walk(v, path + (idx,))
+                if sub is None:
+                    return None
+                items.append(sub)
+            return ("L" if tx is list else "U", tuple(items))
+        if isinstance(x, _SAFE_PRIM_TYPES):
+            if tx is float and math.isnan(x):
+                return None
+            return ("P", tx, x)
+        return None
+
+    sig_parts = []
+    for i, a in enumerate(args):
+        sub = walk(a, (i,))
+        if sub is None:
+            return None
+        sig_parts.append(sub)
+    meta_sig = tuple(sig_parts)
+    alias_key = tuple(tuple(ps) for ps in id_to_paths.values() if len(ps) > 1)
+    return meta_sig, tensor_paths, id_to_paths, tuple(all_specs), alias_key
+
+
+def _build_out_adapter(out, result, flat_paths: tuple, real_flat: list, id_to_paths: dict):
+    """Map `comp`'s raw return `out` -> `torch.compile(fn)`'s exact return `result`, or `None` if unadaptable."""
+    if isinstance(result, torch.Tensor):
+        if result is out:
+            return "id", ()
+        if isinstance(out, (tuple, list)) and len(out) == 1 and out[0] is result:
+            return "item0", ()
+        return None
+    rt = type(result)
+    if rt is tuple or rt is list:
+        if isinstance(out, (tuple, list)):
+            if len(out) == len(result) and all(a is b for a, b in zip(out, result)):
+                if type(out) is rt:
+                    return "id", ()
+                return ("tuple" if rt is tuple else "list"), ()
+            out_id_to_idx = {}
+            for j, t in enumerate(out):
+                out_id_to_idx.setdefault(id(t), j)
+            flat_id_to_path = {}
+            for p, t in zip(flat_paths, real_flat):
+                flat_id_to_path.setdefault(id(t), p)
+            omap = []
+            for r_i in result:
+                rid = id(r_i)
+                if rid in out_id_to_idx:
+                    omap.append(("out", out_id_to_idx[rid]))
+                elif rid in flat_id_to_path:
+                    # Map through `args` (not `flat`) so boxed `comp` clearing `flat` cannot break output rebuild.
+                    omap.append(("arg", flat_id_to_path[rid]))
+                elif len(id_to_paths.get(rid, ())) == 1:
+                    omap.append(("arg", id_to_paths[rid][0]))
+                else:
+                    return None
+            return ("rebuild_tuple" if rt is tuple else "rebuild_list"), tuple(omap)
+    return None
+
+
+def _adapt_output(out_kind: str, out_map: tuple, out, args: tuple):
+    if out_kind == "id":
+        return out
+    if out_kind == "tuple":
+        return tuple(out)
+    if out_kind == "list":
+        return list(out)
+    if out_kind == "item0":
+        return out[0]
+    vals = [out[idx] if kind == "out" else _extract_path(args, idx) for kind, idx in out_map]
+    return tuple(vals) if out_kind == "rebuild_tuple" else vals
+
+
+@dataclass
+class _DirectPlan:
+    full_key: tuple
+    comp: object
+    is_boxed: bool
+    n_args: int
+    n_flat: int
+    grad_enabled: bool
+    flat_paths: tuple
+    out_kind: str
+    out_map: tuple
+    arg_flat_slots: tuple  # per arg_idx: tuple[(flat_idx, sub_path), ...]
+
+
+class _FastSlot:
+    """Per-`Region` bound fast-path dispatcher for one `(region, bucket_key)`.
+
+    Static `static_env` dicts/tensors are checked in C (`itemgetter` + `all(map(is_, ...))`) and pre-populated in
+    `cached_flat`. Dynamic activation/step tensors are NEVER stored in `cached_flat` (zero HBM retention!)."""
+
+    __slots__ = (
+        "plan", "comp", "is_boxed", "n_args", "grad_enabled", "out_kind", "out_map",
+        "cached_flat", "static_tensors", "st_mode", "st_i_or_g", "st_vals",
+        "static_dicts", "weak_static_tensors", "weak_static_dicts",
+        "prim_args", "dyn_tensors", "dyn_dicts", "static_tensor_ids", "check_dyn_alias",
+    )
+
+    def __init__(self, plan: _DirectPlan, cached_flat: list, static_tensors: tuple, static_dicts: tuple,
+                 weak_static_tensors: tuple, weak_static_dicts: tuple, prim_args: tuple,
+                 dyn_tensors: tuple, dyn_dicts: tuple, static_tensor_ids: frozenset):
+        self.plan = plan
+        self.comp = plan.comp
+        self.is_boxed = plan.is_boxed
+        self.n_args = plan.n_args
+        self.grad_enabled = plan.grad_enabled
+        self.out_kind = plan.out_kind
+        self.out_map = plan.out_map
+        self.cached_flat = cached_flat
+        self.static_tensors = static_tensors
+        nst = len(static_tensors)
+        if nst == 0:
+            self.st_mode, self.st_i_or_g, self.st_vals = 0, None, None
+        elif nst == 1:
+            self.st_mode = 1
+            self.st_i_or_g, self.st_vals = static_tensors[0][:2]
+        else:
+            self.st_mode = 2
+            self.st_i_or_g = _itemgetter(*(entry[0] for entry in static_tensors))
+            self.st_vals = tuple(entry[1] for entry in static_tensors)
+        self.static_dicts = static_dicts
+        self.weak_static_tensors = weak_static_tensors
+        self.weak_static_dicts = weak_static_dicts
+        self.prim_args = prim_args
+        self.dyn_tensors = dyn_tensors
+        self.dyn_dicts = dyn_dicts
+        self.static_tensor_ids = static_tensor_ids
+        n_dyn = len(dyn_tensors) + sum(len(x[5]) for x in dyn_dicts)
+        self.check_dyn_alias = n_dyn > 1
+
+    def try_run(self, args: tuple):
+        if len(args) != self.n_args or torch.is_grad_enabled() is not self.grad_enabled:
+            return _MISS
+
+        # 1. Strong static args (from Engine.static_env): pre-populated in cached_flat, identity-checked in C
+        #    (matching static_dicts; Engine.static_env bare tensors never mutate shape/stride/offset/requires_grad).
+        stm = self.st_mode
+        if stm == 2:
+            if not all(map(_op_is, self.st_i_or_g(args), self.st_vals)):
+                return _MISS
+        elif stm == 1:
+            if args[self.st_i_or_g] is not self.st_vals:
+                return _MISS
+        try:
+            for i, exp_d, n_keys, mode, k_or_g, t_vals, p_checks in self.static_dicts:
+                d = args[i]
+                if d is not exp_d or len(d) != n_keys:
+                    return _MISS
+                if mode == 2:
+                    if not all(map(_op_is, k_or_g(d), t_vals)):
+                        return _MISS
+                elif mode == 1:
+                    if d[k_or_g] is not t_vals:
+                        return _MISS
+                if p_checks:
+                    for pk, pty, pv in p_checks:
+                        v = d[pk]
+                        if type(v) is not pty or v != pv:
+                            return _MISS
+        except KeyError:
+            return _MISS
+
+        for i, pty, pv in self.prim_args:
+            v = args[i]
+            if type(v) is not pty or v != pv:
+                return _MISS
+
+        # Allocate fresh flat list (shallow copy of pre-populated static template; dynamic slots start as None).
+        flat = self.cached_flat.copy()
+
+        # 2. Weak-static args (auto-promoted when static_names is absent; zero strong refs to any tensor/dict).
+        for i, wr, shp, st, off, rg, fslots in self.weak_static_tensors:
+            a = args[i]
+            exp = wr()
+            if (exp is None or a is not exp or a.shape != shp or a.stride() != st
+                    or a.storage_offset() != off or a.requires_grad is not rg):
+                return _MISS
+            for j in fslots:
+                flat[j] = a
+        try:
+            for i, exp_did, n_keys, mode, k_or_g, t_wrefs, flat_map, p_checks in self.weak_static_dicts:
+                d = args[i]
+                if type(d) is not dict or id(d) != exp_did or len(d) != n_keys:
+                    return _MISS
+                if mode == 2:
+                    vals = k_or_g(d)
+                    for v, wr in zip(vals, t_wrefs):
+                        exp = wr()
+                        if exp is None or v is not exp:
+                            return _MISS
+                    for fidx, vidx in flat_map:
+                        flat[fidx] = vals[vidx]
+                elif mode == 1:
+                    v = d[k_or_g]
+                    exp = t_wrefs()
+                    if exp is None or v is not exp:
+                        return _MISS
+                    for fidx in flat_map:
+                        flat[fidx] = v
+                if p_checks:
+                    for pk, pty, pv in p_checks:
+                        v = d[pk]
+                        if type(v) is not pty or v != pv:
+                            return _MISS
+        except KeyError:
+            return _MISS
+
+        # 3. Dynamic args (activations / per-step inputs): verify tensor metadata & non-aliasing, write into flat.
+        seen_dyn = set() if self.check_dyn_alias else None
+        s_ids = self.static_tensor_ids
+        for i, j0, fslots, ty, shp, st, dt, dev, off, rg in self.dyn_tensors:
+            t = args[i]
+            if (type(t) is not ty or t.shape != shp or t.stride() != st
+                    or t.dtype is not dt or t.device != dev
+                    or t.storage_offset() != off or t.requires_grad is not rg):
+                return _MISS
+            tid = id(t)
+            if s_ids and tid in s_ids:
+                return _MISS
+            if seen_dyn is not None:
+                if tid in seen_dyn:
+                    return _MISS
+                seen_dyn.add(tid)
+            if j0 >= 0:
+                flat[j0] = t
+            elif fslots:
+                for j in fslots:
+                    flat[j] = t
+
+        for i, exp_keys, n_keys, mode, k_or_g, t_entries, p_checks in self.dyn_dicts:
+            d = args[i]
+            if type(d) is not dict or len(d) != n_keys or tuple(d) != exp_keys:
+                return _MISS
+            if mode == 2:
+                vals = k_or_g(d)
+            elif mode == 1:
+                vals = (d[k_or_g],)
+            else:
+                vals = ()
+            for t, (j0, fslots, ty, shp, st, dt, dev, off, rg) in zip(vals, t_entries):
+                if (type(t) is not ty or t.shape != shp or t.stride() != st
+                        or t.dtype is not dt or t.device != dev
+                        or t.storage_offset() != off or t.requires_grad is not rg):
+                    return _MISS
+                tid = id(t)
+                if s_ids and tid in s_ids:
+                    return _MISS
+                if seen_dyn is not None:
+                    if tid in seen_dyn:
+                        return _MISS
+                    seen_dyn.add(tid)
+                if j0 >= 0:
+                    flat[j0] = t
+                elif fslots:
+                    for j in fslots:
+                        flat[j] = t
+            if p_checks:
+                for pk, pty, pv in p_checks:
+                    v = d[pk]
+                    if type(v) is not pty or v != pv:
+                        return _MISS
+
+        out = self.comp(flat) if self.is_boxed else self.comp(*flat)
+        return _adapt_output(self.out_kind, self.out_map, out, args)
+
+
+def _build_fast_slot(plan: _DirectPlan, args: tuple, alias_key: tuple,
+                     strong_static: frozenset[int], weak_static: frozenset[int]) -> _FastSlot | None:
+    """Build a per-`Region` `_FastSlot` when `args` consists of tensors, 1-level dicts, and primitives (no aliasing).
+    Returns `None` for nested containers / aliased inputs (those still hit `_DirectPlan` without Dynamo)."""
+    if alias_key:
+        return None
+    cached_flat: list = [None] * plan.n_flat
+    static_tensors = []
+    static_dicts = []
+    weak_static_tensors = []
+    weak_static_dicts = []
+    prim_args = []
+    dyn_tensors = []
+    dyn_dicts = []
+    static_ids = set()
+
+    for i, a in enumerate(args):
+        fslots_raw = plan.arg_flat_slots[i]
+        if isinstance(a, torch.Tensor):
+            fslots = tuple(j for j, _ in fslots_raw)
+            if i in strong_static:
+                for j in fslots:
+                    cached_flat[j] = a
+                static_tensors.append((i, a))
+                static_ids.add(id(a))
+            else:
+                ty, shp, st, dt, dev, off, rg = _tensor_spec(a)
+                if i in weak_static:
+                    wr = _try_weakref(a)
+                    if wr is not None:
+                        weak_static_tensors.append((i, wr, shp, st, off, rg, fslots))
+                        static_ids.add(id(a))
+                    else:
+                        j0 = fslots[0] if len(fslots) == 1 else -1
+                        dyn_tensors.append((i, j0, fslots, ty, shp, st, dt, dev, off, rg))
+                else:
+                    j0 = fslots[0] if len(fslots) == 1 else -1
+                    dyn_tensors.append((i, j0, fslots, ty, shp, st, dt, dev, off, rg))
+        elif type(a) is dict:
+            # Fast slot supports 1-level dicts whose values are tensors or safe primitives (covers 100% of Engine args).
+            keys = tuple(a.keys())
+            t_keys = []
+            t_vals = []
+            p_checks = []
+            for k in keys:
+                v = a[k]
+                if isinstance(v, torch.Tensor):
+                    t_keys.append(k)
+                    t_vals.append(v)
+                elif isinstance(v, _SAFE_PRIM_TYPES):
+                    p_checks.append((k, type(v), v))
+                else:
+                    return None
+            key_to_vidx = {k: idx for idx, k in enumerate(t_keys)}
+            key_to_fslots: dict = {}
+            for j, sub in fslots_raw:
+                if len(sub) != 1:
+                    return None
+                key_to_fslots.setdefault(sub[0], []).append(j)
+            p_checks_t = tuple(p_checks)
+            nt = len(t_keys)
+            if i in strong_static:
+                for k, js in key_to_fslots.items():
+                    t_v = a[k]
+                    for j in js:
+                        cached_flat[j] = t_v
+                for tv in t_vals:
+                    static_ids.add(id(tv))
+                if nt == 0:
+                    static_dicts.append((i, a, len(keys), 0, None, None, p_checks_t))
+                elif nt == 1:
+                    static_dicts.append((i, a, len(keys), 1, t_keys[0], t_vals[0], p_checks_t))
+                else:
+                    static_dicts.append((i, a, len(keys), 2, _itemgetter(*t_keys), tuple(t_vals), p_checks_t))
+            elif i in weak_static:
+                wrefs = [_try_weakref(tv) for tv in t_vals]
+                if all(wr is not None for wr in wrefs):
+                    for tv in t_vals:
+                        static_ids.add(id(tv))
+                    if nt == 0:
+                        weak_static_dicts.append((i, id(a), len(keys), 0, None, None, (), p_checks_t))
+                    elif nt == 1:
+                        fm = tuple(key_to_fslots.get(t_keys[0], ()))
+                        weak_static_dicts.append((i, id(a), len(keys), 1, t_keys[0], wrefs[0], fm, p_checks_t))
+                    else:
+                        fm = tuple((j, key_to_vidx[sub[0]]) for j, sub in fslots_raw)
+                        weak_static_dicts.append((i, id(a), len(keys), 2, _itemgetter(*t_keys),
+                                                  tuple(wrefs), fm, p_checks_t))
+                else:
+                    t_entries = []
+                    for k, tv in zip(t_keys, t_vals):
+                        js = tuple(key_to_fslots.get(k, ()))
+                        j0 = js[0] if len(js) == 1 else -1
+                        t_entries.append((j0, js) + _tensor_spec(tv))
+                    mode = 0 if nt == 0 else (1 if nt == 1 else 2)
+                    k_or_g = None if nt == 0 else (t_keys[0] if nt == 1 else _itemgetter(*t_keys))
+                    dyn_dicts.append((i, keys, len(keys), mode, k_or_g, tuple(t_entries), p_checks_t))
+            else:
+                t_entries = []
+                for k, tv in zip(t_keys, t_vals):
+                    js = tuple(key_to_fslots.get(k, ()))
+                    j0 = js[0] if len(js) == 1 else -1
+                    t_entries.append((j0, js) + _tensor_spec(tv))
+                mode = 0 if nt == 0 else (1 if nt == 1 else 2)
+                k_or_g = None if nt == 0 else (t_keys[0] if nt == 1 else _itemgetter(*t_keys))
+                dyn_dicts.append((i, keys, len(keys), mode, k_or_g, tuple(t_entries), p_checks_t))
+        elif isinstance(a, _SAFE_PRIM_TYPES):
+            prim_args.append((i, type(a), a))
+        else:
+            return None
+
+    return _FastSlot(
+        plan, cached_flat, tuple(static_tensors), tuple(static_dicts),
+        tuple(weak_static_tensors), tuple(weak_static_dicts), tuple(prim_args),
+        tuple(dyn_tensors), tuple(dyn_dicts), frozenset(static_ids),
+    )
+
+
+def _snapshot_arg_weak(args: tuple) -> tuple:
+    """Capture non-owning `(id, weakrefs)` per arg to safely detect persistent objects across calls (0 strong refs)."""
+    snap = []
+    for a in args:
+        if isinstance(a, torch.Tensor):
+            snap.append(("T", id(a), _try_weakref(a)))
+        elif type(a) is dict:
+            t_wrefs = tuple((k, _try_weakref(v)) for k, v in a.items() if isinstance(v, torch.Tensor))
+            snap.append(("D", id(a), len(a), t_wrefs))
+        else:
+            snap.append(("O", id(a), None))
+    return tuple(snap)
+
+
+def _match_weak_static(prev_snap: tuple, args: tuple) -> frozenset[int]:
+    """Arg indices whose object `id()` AND live tensor weakrefs survived unchanged across two separate calls."""
+    out = []
+    for i, (rec, a) in enumerate(zip(prev_snap, args)):
+        kind = rec[0]
+        if kind == "T":
+            _, pid, wr = rec
+            exp = wr() if wr is not None else None
+            if exp is not None and id(a) == pid and a is exp:
+                out.append(i)
+        elif kind == "D":
+            _, pid, n_keys, t_wrefs = rec
+            if type(a) is dict and id(a) == pid and len(a) == n_keys:
+                try:
+                    ok = True
+                    for k, wr in t_wrefs:
+                        exp = wr() if wr is not None else None
+                        if exp is None or a[k] is not exp:
+                            ok = False
+                            break
+                    if ok:
+                        out.append(i)
+                except KeyError:
+                    pass
+    return frozenset(out)
+
+
+class DirectAOTRegion:
+    """Per-`Region` bound fast-path dispatcher sharing one template-level `DirectAOT` (zero duplicate compiles)."""
+
+    def __init__(self, aot: "DirectAOT", static_arg_indices: frozenset[int] | None = None):
+        self.aot = aot
+        self._static_arg_indices = static_arg_indices
+        self._slots: dict[tuple, _FastSlot] = {}
+        self._last_slot: _FastSlot | None = None
+        self._prev_weak: dict[tuple, tuple] = {}
+        self._promoted: set[tuple] = set()
+
+    @property
+    def stats(self) -> dict:
+        return self.aot.stats
+
+    def _exec_plan(self, plan: _DirectPlan, args: tuple):
+        flat = [_extract_path(args, p) for p in plan.flat_paths]
+        out = plan.comp(flat) if plan.is_boxed else plan.comp(*flat)
+        return _adapt_output(plan.out_kind, plan.out_map, out, args)
+
+    def __call__(self, *args, **kwargs):
+        aot = self.aot
+        if kwargs or aot._should_bypass():
+            return aot._call_dynamo_bypass(*args, **kwargs)
+
+        # Ultra-fast steady-state MRU path: ~10 us/region (C itemgetter+is_ on static dicts, 8 dynamic tensor checks).
+        slot = self._last_slot
+        if slot is not None:
+            res = slot.try_run(args)
+            if res is not _MISS:
+                aot.stats["fast_hits"] += 1
+                aot.stats["hits"] += 1
+                return res
+
+        inspected = _inspect_args(args)
+        if inspected is None:
+            return aot._record_fallback("unsupported_arg", *args)
+        meta_sig, _, id_to_paths, all_specs, alias_key = inspected
+        full_key = (torch.is_grad_enabled(), meta_sig, all_specs, alias_key)
+
+        # Check other cached buckets on this region instance (e.g., B=16 C=131k <-> B=8 C=65k switch).
+        slot = self._slots.get(full_key)
+        if slot is not None:
+            res = slot.try_run(args)
+            if res is not _MISS:
+                self._last_slot = slot
+                aot.stats["fast_hits"] += 1
+                aot.stats["hits"] += 1
+                return res
+            # Same full_key (same shapes/dtypes/meta) but a static dict/tensor was mutated or replaced -> rebuild slot
+            # without calling Dynamo! (Demote mutated weak-static args to dynamic to prevent thrashing.)
+            strong = self._static_arg_indices if self._static_arg_indices is not None else frozenset()
+            rebuilt = _build_fast_slot(slot.plan, args, alias_key, strong, frozenset())
+            if rebuilt is not None:
+                self._slots[full_key] = rebuilt
+                self._last_slot = rebuilt
+                res = rebuilt.try_run(args)
+                if res is not _MISS:
+                    aot.stats["template_hits"] += 1
+                    aot.stats["hits"] += 1
+                    return res
+            aot.stats["template_hits"] += 1
+            aot.stats["hits"] += 1
+            return self._exec_plan(slot.plan, args)
+
+        # Check template-level plan cache (shared across all 11 block regions L3..L7 .. L43..L47 -> ZERO recompiles!).
+        plan = aot._plans.get(full_key)
+        if plan is not None:
+            aot.stats["template_hits"] += 1
+            aot.stats["hits"] += 1
+            if self._static_arg_indices is not None:
+                new_slot = _build_fast_slot(plan, args, alias_key, self._static_arg_indices, frozenset())
+                if new_slot is not None:
+                    self._slots[full_key] = new_slot
+                    self._last_slot = new_slot
+                    res = new_slot.try_run(args)
+                    if res is not _MISS:
+                        return res
+            elif full_key not in self._promoted:
+                prev = self._prev_weak.get(full_key)
+                if prev is None:
+                    self._prev_weak[full_key] = _snapshot_arg_weak(args)
+                else:
+                    weak_st = _match_weak_static(prev, args)
+                    self._prev_weak.pop(full_key, None)
+                    self._promoted.add(full_key)
+                    new_slot = _build_fast_slot(plan, args, alias_key, frozenset(), weak_st)
+                    if new_slot is not None:
+                        self._slots[full_key] = new_slot
+                        self._last_slot = new_slot
+                        res = new_slot.try_run(args)
+                        if res is not _MISS:
+                            return res
+            return self._exec_plan(plan, args)
+
+        # Cold bucket: trace & compile ONCE through PyTorch Dynamo, capture (comp, real_flat, out), register plan.
+        result, plan = aot._compile_and_cache(args, full_key, id_to_paths, alias_key)
+        if plan is not None:
+            if self._static_arg_indices is not None:
+                new_slot = _build_fast_slot(plan, args, alias_key, self._static_arg_indices, frozenset())
+                if new_slot is not None:
+                    self._slots[full_key] = new_slot
+                    self._last_slot = new_slot
+            else:
+                self._prev_weak[full_key] = _snapshot_arg_weak(args)
+        return result
+
+
+class DirectAOT:
+    """Template-level Direct-AOT wrapper around `torch.compile(..., fullgraph=True, dynamic=False)`.
+
+    Captures the exact live `(comp, is_boxed, real_flat, out)` invocation emitted by Dynamo on first trace (100%
+    FakeTensor-safe because capture runs inside `capture_wrapper` on real tensors, NOT on `example_inputs`!), builds
+    a verified extraction + output plan, and shares compiled NEFFs across every `Region` bound via `.bind()`."""
+
+    def __init__(self, fn, backend, *, compile_kwargs: dict | None = None, bypass_check=None,
+                 static_arg_indices: frozenset[int] | None = None):
+        self._fn = fn
+        self._backend_fn = torch._dynamo.lookup_backend(backend) if isinstance(backend, str) else backend
+        self._bypass_check = bypass_check
+        self._capture_stack: list[list] = []
+        self._plans: dict[tuple, _DirectPlan] = {}
+        self.stats: dict = {
+            "hits": 0, "fast_hits": 0, "template_hits": 0,
+            "dynamo_calls": 0, "compiles": 0, "fallbacks": 0, "fallback_reasons": {},
+        }
+
+        def spy_backend(gm, example_inputs):
+            self.stats["compiles"] += 1
+            comp = self._backend_fn(gm, example_inputs)
+            is_boxed = bool(getattr(comp, "_boxed_call", False))
+
+            def capture_wrapper(*call_args):
+                stack = self._capture_stack
+                if not stack:
+                    return comp(*call_args)
+                # Detect actual runtime boxing (some PyTorch versions set `_boxed_call=True` on `aot_autograd`
+                # wrappers yet invoke `capture_wrapper(*flat_args)` unboxed!). Snapshot BEFORE `comp` in case a
+                # genuinely boxed callable clears `call_args[0]` in place.
+                actually_boxed = is_boxed and len(call_args) == 1 and isinstance(call_args[0], list)
+                flat_snap = list(call_args[0]) if actually_boxed else list(call_args)
+                out = comp(*call_args)
+                stack[-1].append((comp, actually_boxed, flat_snap, out))
+                return out
+
+            if is_boxed:
+                capture_wrapper._boxed_call = True
+            return capture_wrapper
+
+        kw = dict(compile_kwargs or {})
+        kw.setdefault("fullgraph", True)
+        kw.setdefault("dynamic", False)
+        self._compiled = torch.compile(fn, backend=spy_backend, **kw)
+        self._default_region = DirectAOTRegion(self, static_arg_indices=static_arg_indices)
+
+    def bind(self, *, static_arg_indices: frozenset[int] | None = None) -> DirectAOTRegion:
+        """Create a per-`Region` fast-path dispatcher sharing this template's compiled `_DirectPlan` cache."""
+        return DirectAOTRegion(self, static_arg_indices=static_arg_indices)
+
+    def _should_bypass(self) -> bool:
+        if _in_direct_aot_bypass():
+            return True
+        if self._bypass_check is not None:
+            try:
+                return bool(self._bypass_check())
+            except Exception:
+                return False
+        return False
+
+    def _call_dynamo_bypass(self, *args, **kwargs):
+        self.stats["dynamo_calls"] += 1
+        return self._compiled(*args, **kwargs)
+
+    def _record_fallback(self, reason: str, *args):
+        self.stats["fallbacks"] += 1
+        fr = self.stats["fallback_reasons"]
+        fr[reason] = fr.get(reason, 0) + 1
+        self.stats["dynamo_calls"] += 1
+        return self._compiled(*args)
+
+    def _compile_and_cache(self, args: tuple, full_key: tuple, id_to_paths: dict, alias_key: tuple):
+        frame: list = []
+        self._capture_stack.append(frame)
+        self.stats["dynamo_calls"] += 1
+        try:
+            result = self._compiled(*args)
+        finally:
+            self._capture_stack.pop()
+
+        if len(frame) != 1:
+            self.stats["fallbacks"] += 1
+            fr = self.stats["fallback_reasons"]
+            r = "empty_capture" if not frame else "multi_graph"
+            fr[r] = fr.get(r, 0) + 1
+            return result, None
+
+        comp, is_boxed, real_flat, out = frame[0]
+        flat_paths = []
+        for t in real_flat:
+            ps = id_to_paths.get(id(t))
+            if not ps:
+                # Lifted global/closure tensor not present in `*args`: refuse to bypass Dynamo for soundness.
+                self.stats["fallbacks"] += 1
+                fr = self.stats["fallback_reasons"]
+                fr["unmatched_input"] = fr.get("unmatched_input", 0) + 1
+                return result, None
+            # When len(ps) > 1, all paths in ps alias the exact same tensor object; alias_key in full_key enforces
+            # that this plan only hits when those exact paths alias at runtime too.
+            flat_paths.append(ps[0])
+        flat_paths_t = tuple(flat_paths)
+
+        adapted = _build_out_adapter(out, result, flat_paths_t, real_flat, id_to_paths)
+        if adapted is None:
+            self.stats["fallbacks"] += 1
+            fr = self.stats["fallback_reasons"]
+            fr["unmatched_output"] = fr.get("unmatched_output", 0) + 1
+            return result, None
+        out_kind, out_map = adapted
+
+        per_arg: list[list] = [[] for _ in range(len(args))]
+        for j, p in enumerate(flat_paths_t):
+            per_arg[p[0]].append((j, p[1:]))
+        arg_flat_slots = tuple(tuple(x) for x in per_arg)
+
+        plan = _DirectPlan(
+            full_key=full_key,
+            comp=comp,
+            is_boxed=is_boxed,
+            n_args=len(args),
+            n_flat=len(flat_paths_t),
+            grad_enabled=full_key[0],
+            flat_paths=flat_paths_t,
+            out_kind=out_kind,
+            out_map=out_map,
+            arg_flat_slots=arg_flat_slots,
+        )
+        self._plans[full_key] = plan
+        return result, plan
+
+    def __call__(self, *args, **kwargs):
+        return self._default_region(*args, **kwargs)
+
+
+def direct_aot_stats(regions) -> dict:
+    """Aggregate DirectAOT hit/compile/fallback statistics across a list/iterable of `Region`s (deduping templates)."""
+    seen: set[int] = set()
+    tot = {"templates": 0, "regions": 0, "hits": 0, "fast_hits": 0, "template_hits": 0,
+           "dynamo_calls": 0, "compiles": 0, "fallbacks": 0, "fallback_reasons": {}}
+    for r in regions:
+        fn = getattr(r, "fn", r)
+        aot = fn.aot if isinstance(fn, DirectAOTRegion) else (fn if isinstance(fn, DirectAOT) else None)
+        if aot is None:
+            continue
+        tot["regions"] += 1
+        if id(aot) in seen:
+            continue
+        seen.add(id(aot))
+        tot["templates"] += 1
+        st = aot.stats
+        for k in ("hits", "fast_hits", "template_hits", "dynamo_calls", "compiles", "fallbacks"):
+            tot[k] += st[k]
+        for rk, rv in st["fallback_reasons"].items():
+            tot["fallback_reasons"][rk] = tot["fallback_reasons"].get(rk, 0) + rv
+    return tot
+
+
 def _contig(t):
     return t.contiguous() if isinstance(t, torch.Tensor) else t
 
 
-def compile_region(region: Region, compile_fn=None, templates: dict | None = None) -> Region:
-    """Compile `region` (positional inputs in region.inputs order) or reuse a template with the same signature."""
+def compile_region(region: Region, compile_fn=None, templates: dict | None = None, static_names=None,
+                   direct_aot: bool = False) -> Region:
+    """Compile `region` (positional inputs in region.inputs order) or reuse a template with the same signature.
+    `static_names`: optional set of `region.inputs` names known to reside in `Engine.static_env` (enables DirectAOT's
+    C-speed static-dict fast path with zero dynamic activation retention). direct_aot (EngineConfig.direct_aot):
+    without compile_fn, compile through runtime.compile_direct_aot instead of runtime.compile."""
+    static_idx = (
+        frozenset(i for i, n in enumerate(region.inputs) if n in static_names)
+        if static_names is not None else None
+    )
     if templates is not None and region.sig in templates:
         t = templates[region.sig]
-        region.fn, region.template = t.fn, t.name
+        if isinstance(t.fn, DirectAOTRegion):
+            region.fn = t.fn.aot.bind(static_arg_indices=static_idx)
+        elif isinstance(t.fn, DirectAOT):
+            region.fn = t.fn.bind(static_arg_indices=static_idx)
+        else:
+            region.fn = t.fn
+        region.template = t.name
         return region
     stages, outs, ins = region.stages, region.outputs, region.inputs
 
@@ -1595,8 +2571,14 @@ def compile_region(region: Region, compile_fn=None, templates: dict | None = Non
     if compile_fn is None:  # the device runtime (imported here so the stage builders import on a CPU-only host)
         from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
 
-        compile_fn = rt.compile
-    region.fn = compile_fn(f)
+        compile_fn = rt.compile_direct_aot if direct_aot else rt.compile
+    compiled = compile_fn(f)
+    if isinstance(compiled, DirectAOT):
+        region.fn = compiled.bind(static_arg_indices=static_idx)
+    elif isinstance(compiled, DirectAOTRegion):
+        region.fn = compiled.aot.bind(static_arg_indices=static_idx)
+    else:
+        region.fn = compiled
     region.template = region.name
     if templates is not None:
         templates[region.sig] = region
@@ -1608,4 +2590,5 @@ def tensors_only(w: dict) -> dict:
 
 
 __all__ = ["Stage", "Region", "build_stages", "build_mtp_stages", "group_regions", "compile_region", "set_group",
-           "set_groups", "tensors_only", "Layout", "layout_of", "F"]
+           "set_groups", "tensors_only", "Layout", "layout_of", "F", "DirectAOT", "DirectAOTRegion",
+           "direct_aot_bypass", "direct_aot_stats"]

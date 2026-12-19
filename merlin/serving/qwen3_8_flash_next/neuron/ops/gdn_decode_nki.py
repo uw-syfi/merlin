@@ -160,12 +160,21 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
         nisa.dma_copy(dst=WC[:, l0:l0 + n, :], src=conv_cm[:, g0:g0 + n, :], dge_mode=st)
     AX = nl.ndarray((D, NA), dtype=f32, buffer=nl.sbuf)
     nisa.dma_copy(dst=AX, src=aux, dge_mode=st)
+    sdt = ssm_rows.dtype
     SB0 = []
     for b in range(B):
-        sb = nl.ndarray((D, Hp, D), dtype=f32, buffer=nl.sbuf)  # [k, h, v]
-        nisa.dma_copy(dst=sb, src=ssm_rows.ap(pattern=[[D, D], [D * D, Hp], [1, D]], offset=h0 * D * D,
-                                              scalar_offset=offs[b], indirect_dim=0),
-                      dge_mode=hw, engine=sp if b % 2 == 0 else aq)
+        if sdt == f32:
+            sb = nl.ndarray((D, Hp, D), dtype=f32, buffer=nl.sbuf)  # [k, h, v]
+            nisa.dma_copy(dst=sb, src=ssm_rows.ap(pattern=[[D, D], [D * D, Hp], [1, D]], offset=h0 * D * D,
+                                                  scalar_offset=offs[b], indirect_dim=0),
+                          dge_mode=hw, engine=sp if b % 2 == 0 else aq)
+        else:
+            sbr = nl.ndarray((D, Hp, D), dtype=sdt, buffer=nl.sbuf)
+            nisa.dma_copy(dst=sbr, src=ssm_rows.ap(pattern=[[D, D], [D * D, Hp], [1, D]], offset=h0 * D * D,
+                                                   scalar_offset=offs[b], indirect_dim=0),
+                          dge_mode=hw, engine=sp if b % 2 == 0 else aq)
+            sb = nl.ndarray((D, Hp, D), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=sb, src=sbr, engine=vec)
         SB0.append(sb)
 
     ones = nl.ndarray((D, D), dtype=f32, buffer=nl.sbuf)  # replicated partition sums
@@ -437,9 +446,15 @@ def gdn_decode_fused_tkg(yin, conv_rows, ssm_rows, slots, conv_cm, aux, out_slot
                     h = kh * rep + r
                     nisa.scalar_tensor_tensor(dst=sn[:, h, :], data=sprev[:, h, :], op0=nl.multiply,
                                               operand0=AG[:, h, b, t:t + 1], op1=nl.add, operand1=po[:, r, :])
+            if sdt != f32:
+                sn_out = nl.ndarray((D, Hp, D), dtype=sdt, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=sn_out, src=sn, engine=vec)
+                s_src = sn_out
+            else:
+                s_src = sn
             nisa.dma_copy(dst=ssm_rows.ap(pattern=[[D, D], [D * D, Hp], [1, D]], offset=h0 * D * D,
                                           scalar_offset=offs_w[b * L + t], indirect_dim=0),
-                          src=sn, dge_mode=hw, engine=sp)
+                          src=s_src, dge_mode=hw, engine=sp)
             sprev = sn
 
     return yh, new_conv

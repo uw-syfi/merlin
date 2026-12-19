@@ -125,6 +125,29 @@ def test_attn_kernel_compiles(C, lookup, tmp_path, monkeypatch):
         SH.configure(4)
 
 
+@pytest.mark.parametrize("rows,C", [(80, 262144), (96, 262144), (128, 262144)])
+def test_attn_kernel_large_rows_compiles(rows, C, tmp_path, monkeypatch):
+    """Single-launch qsa_decode_attn for B=16 K=4 (80), B=24 K=3 (96), and B=32 K=3 (128) at C=262k:
+    verifies chunked tlk, TLV ring SBUF headroom, and per-plane pl_k PSUM bank split at R=128."""
+    Q, SH = _qsa()
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded_decode_nki as DK
+
+    try:
+        g = torch.Generator().manual_seed(rows)
+        NLB = C // SH.TOK_PER_SB
+        cache = {k: torch.zeros(NB, 32, 1, 256, dtype=torch.bfloat16) for k in ("k", "v")}
+        lbt = torch.randint(2, NB, (rows, NLB), generator=g, dtype=torch.int32)
+        groups = torch.randint(0, C // 8, (rows, 1, SH.K_SEL + 1), generator=g, dtype=torch.int32)
+        valid = torch.rand(rows, 1, (SH.K_SEL + 1) * 4, generator=g) > 0.5
+        q12 = torch.randn(rows, 12, 256, generator=g).to(torch.bfloat16)
+        args = SH.decode_attn_args(q12, cache, lbt, groups, valid)
+        _no_oob_skip(_compile(DK.qsa_decode_attn, args, tmp_path, monkeypatch), f"attn R={rows}")
+    finally:
+        SH.configure(4)
+
+
+
+
 @pytest.mark.parametrize("C", [131072, 262144])
 def test_radix_values_kernel_compiles(C, tmp_path, monkeypatch):
     Q, SH = _qsa()

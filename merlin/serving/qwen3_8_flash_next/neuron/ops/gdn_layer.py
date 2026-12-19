@@ -66,11 +66,12 @@ def pend_width(dims: G.GDNDims, L: int, nprog: int = 2) -> int:
     return (dims.hk // nprog + 2 * (dims.hv // nprog)) * L
 
 
-def new_core_pools(num_slots: int, dims: G.GDNDims, L: int, device="cpu", conv_dtype=torch.float32, nprog: int = 2):
+def new_core_pools(num_slots: int, dims: G.GDNDims, L: int, device="cpu", conv_dtype=torch.float32, nprog: int = 2,
+                   ssm_dtype=torch.float32):
     """Zeroed (conv [S W6, C], ssm [S, HV 128 128], pend [S, P 128 PW])."""
     W6 = NTAP + L
     conv = torch.zeros(num_slots * W6, dims.conv_dim, dtype=conv_dtype, device=device)
-    ssm = torch.zeros(num_slots, dims.hv * D * D, dtype=torch.float32, device=device)
+    ssm = torch.zeros(num_slots, dims.hv * D * D, dtype=ssm_dtype, device=device)
     pend = torch.zeros(num_slots, nprog * D * pend_width(dims, L, nprog), dtype=torch.float32, device=device)
     return conv, ssm, pend
 
@@ -98,7 +99,7 @@ def set_slot(conv, ssm, slot: int, conv_state: torch.Tensor, ssm_state: torch.Te
     W6 = NTAP + L
     perm = core_channel_perm(dims, nprog)
     conv[slot * W6:slot * W6 + NTAP] = conv_state[perm].t().to(conv.dtype)
-    ssm[slot] = ssm_row(ssm_state, dims, layout, nprog).to(torch.float32)
+    ssm[slot] = ssm_row(ssm_state, dims, layout, nprog).to(ssm.dtype)
 
 
 def window_taps(conv, slot: int, acc: int, dims: G.GDNDims, L: int, nprog: int = 2) -> torch.Tensor:
@@ -140,7 +141,54 @@ def core_indices(slots: torch.Tensor, acc: torch.Tensor, L: int, num_slots: int)
     return sl, sl * W6 + ac, sl * W6, sel
 
 
+# Distinct B03 __qualname__ tags per (GDN layer mod stride in a decode block region, sub-batch chunk):
+# g0..g2 for stride=4, plus g4..g6 (block8) and g8..g10 (block12) with 'b'/'c' chunk suffixes for B24/B32.
+# Pre-built at import time so dynamo never defines nki.jit during tracing.
+G1_TAGS = ("", "g0", "g0b", "g0c", "g1", "g1b", "g1c", "g2", "g2b", "g2c", "c1", "c2")
+G1_COARSE_TAGS = ("g4", "g4b", "g5", "g5b", "g6", "g6b", "g8", "g8b", "g9", "g9b", "g10", "g10b")
+G1_COARSE_VARIANTS = ("g1", "d2h9_ring8", "d2h9_full", "d2h10_stream", "d2h10_stream_st", "d2h10_stream2")
+G1_PREBUILD_VARIANTS = ("g1", "d2h", "d2h2", "d2h3a", "d2h3", "d2p",
+                        "d2h4_dir", "d2h4_nop", "d2h4", "d2h4_stw",
+                        "d2h5_mb8", "d2h5_mb8_s1", "d2h5_mb8_pre", "d2h5_mb8_s1_early",
+                        "d2h6_mb4", "d2h6_mb4_s1",
+                        "d2h7_stw", "d2h7_rsqrt", "d2h7_pipe", "d2h7_nopool", "d2h7_pkhv",
+                        "d2h8_base", "d2h8_commit_ovl", "d2h8_recur_opt", "d2h8_wo_st", "d2h8_full", "d2h8_hw3",
+                        "d2h9_fast_conv", "d2h9_mb8_tpipe", "d2h9_ring8", "d2h9_full",
+                        "d2h10_stream", "d2h10_stream_st", "d2h10_stream2")
+# Micro-batched (mb <= 8) G1 variants whose conv/recur run in <= 8-request tiles (`W6 * mb <= 128`).
+G1_MB8_VARIANTS = frozenset({
+    "d2h5_mb8", "d2h5_mb8_s1", "d2h5_mb8_pre", "d2h5_mb8_s1_early",
+    "d2h6_mb4", "d2h6_mb4_s1",
+    "d2h7_stw", "d2h7_rsqrt", "d2h7_pipe", "d2h7_nopool", "d2h7_pkhv",
+    "d2h8_base", "d2h8_commit_ovl",
+    "d2h9_fast_conv", "d2h9_mb8_tpipe", "d2h9_ring8", "d2h9_full",
+    "d2h10_stream", "d2h10_stream_st", "d2h10_stream2",
+})
+# Zero-spill streamed micro-batch variants allowed to run B=24/32 in ONE launch (`decode_pd.g1_max_batch`).
+# `d2h9_ring8`/`d2h9_full` stay on split 2x12 at B=24 (j573/j574: holding all 24 SB0+KRd/URd spilled +28.5 us).
+G1_SINGLE_LAUNCH_VARIANTS = frozenset({"d2h10_stream", "d2h10_stream_st", "d2h10_stream2"})
+# gdn_g1_variant "g1_main" (main's profiles: PD_DECODE_8C): origin/main 51d52440's G1 kernel, ops/gdn_layer_main_nki.py
+# byte for byte (kernel name gdn_core_tkg), through main's call: one launch, no tags, no chunks (`gdn_core_main`). The
+# campaign's "g1" (gdn_layer_nki.py: B03 tags, chunked batches) stays the 200M pools' G1 and the DMA variants' bitwise
+# reference.
+G1_MAIN = "g1_main"
 _K: dict = {}
+
+
+_SSM_LAYOUTS = {
+    "g1": "hkv", "d2": "pkhv", "d2e": "pkhv", "d2h": "hkv",
+    "d2h2": "hkv", "d2h3a": "hkv", "d2h3": "hkv", "d2h3_stw": "hkv",
+    "d2p": "pkhv", "d2p_stw": "pkhv",
+    "d2h4_dir": "hkv", "d2h4_nop": "hkv", "d2h4": "hkv", "d2h4_stw": "hkv",
+    "d2h5_mb8": "hkv", "d2h5_mb8_s1": "hkv", "d2h5_mb8_pre": "hkv", "d2h5_mb8_s1_early": "hkv",
+    "d2h6_mb4": "hkv", "d2h6_mb4_s1": "hkv",
+    "d2h7_stw": "hkv", "d2h7_rsqrt": "hkv", "d2h7_pipe": "hkv", "d2h7_nopool": "hkv", "d2h7_pkhv": "pkhv",
+    "d2h8_base": "hkv", "d2h8_commit_ovl": "hkv", "d2h8_recur_opt": "hkv",
+    "d2h8_wo_st": "hkv", "d2h8_full": "hkv", "d2h8_hw3": "hkv",
+    "d2h9_fast_conv": "hkv", "d2h9_mb8_tpipe": "hkv", "d2h9_ring8": "hkv", "d2h9_full": "hkv",
+    "d2h10_stream": "hkv", "d2h10_stream_st": "hkv", "d2h10_stream2": "hkv",
+    "d3": "pkhv", "d2r": "pkhv",
+}
 
 
 def ssm_layout(variant: str = "g1") -> str:
@@ -174,6 +222,26 @@ def gdn_core(x, w, conv, ssm, pend, sl, crd, cwr, sel, variant: str = "g1", floo
                                           sl, crd, cwr, sel)
 
 
+def core_kernel_main():
+    """origin/main's `core_kernel("g1")` on gdn_layer_main_nki: wrap_nki(nki.jit(gdn_core_tkg)), built once (at import
+    with nki: `_prebuild_g1_kernels`)."""
+    if G1_MAIN not in _K:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import gdn_layer_main_nki as KM
+
+        _K[G1_MAIN] = wrap_nki(nki.jit(KM.CORE_KERNELS["g1"]))
+    return _K[G1_MAIN]
+
+
+def gdn_core_main(x, w, conv, ssm, pend, sl, crd, cwr, sel):
+    """origin/main's `gdn_core(..., "g1")` on gdn_layer_main_nki (gdn_g1_variant "g1_main")."""
+    x2 = x.reshape(-1, x.shape[-1]).contiguous()
+    return core_kernel_main()[2](x2, w["g1_wi"], w["g1_wo"], conv, ssm, pend, w["g1_conv_cm"], w["gdn_aux"], sl, crd,
+                                 cwr, sel)
+
+
 # ------------------------------------------------------------------------------------------------- self-test
 ACC_PATTERN = (3, 1, 2, 3)
 TOL_Y = 1e-2  # partial y and conv window vs the torch path (bf16 activations)
@@ -194,7 +262,7 @@ def _ref_step(x, wt, cpool, spool, slots, dims, L):
 
 def core_self_test(w_host: dict, dims: G.GDNDims, device, B: int = 8, L: int = 3, steps: int = 4,
                    conv_dtype=torch.float32, pad: bool = True, reuse: bool = True, run=None, log=print,
-                   seed: int = 4646, variant: str = "g1") -> dict:
+                   seed: int = 4646, variant: str = "g1", ssm_dtype=torch.float32) -> dict:
     """gdn_core_tkg over `steps` chained steps on the same pools, against the torch decode path and against itself.
 
     w_host: one rank's `shard_gdn_weights` dict (host). Accepted counts vary per request and step (ACC_PATTERN,
@@ -260,6 +328,8 @@ def core_self_test(w_host: dict, dims: G.GDNDims, device, B: int = 8, L: int = 3
         sl, crd, cwr, sel = core_indices(slots, acc_prev, L, S)
 
         def fn(x, c, s, p, sl, crd, cwr, sel):
+            if variant == G1_MAIN:
+                return gdn_core_main(x, wk, c, s, p, sl, crd, cwr, sel).contiguous()
             return gdn_core(x, wk, c, s, p, sl, crd, cwr, sel, variant).contiguous()
 
         y = run(fn, x.to(device), *dev, sl.to(device), crd.to(device), cwr.to(device), sel.to(device)).float()

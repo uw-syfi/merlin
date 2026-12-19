@@ -266,8 +266,47 @@ def test_self_test_runs_the_stager_path():
     assert H.async_restore_enabled({"FLASHNEXT_PD_ASYNC_RESTORE": "1"}) and not H.async_restore_enabled({})
 
 
+# ---- plan 57 Job F: the spill's reused landing buffer and the THP advice
+def test_spill_lands_in_one_reused_buffer_bit_exact():
+    """Every spill chunk's device -> host read lands in one buffer (allocated once, reused: no fresh 27.6 MiB
+    allocation per chunk on the device build), and the round trip stays bit-exact."""
+    kv, sp, bp = pools(seed=3)
+    h = store(kv, sp, bp, shard=0, shards=1, chunk=8)
+    before = {lb: block_rows(kv, lb) for lb in range(1, 21)}
+    h.spill([(lb, 100 + lb) for lb in range(1, 11)])  # 10 blocks: two chunks of 8
+    ptr = h._spill_buf.data_ptr()
+    h.spill([(lb, 100 + lb) for lb in range(11, 21)])
+    assert h._spill_buf.data_ptr() == ptr and tuple(h._spill_buf.shape) == (8, h.unit_elems)
+    for p in kv:
+        p[1:21] = 0
+    h.fill([(100 + lb, lb) for lb in range(1, 21)])
+    for lb, rows in before.items():
+        assert all(torch.equal(p[lb], r) for p, r in zip(kv, rows)), lb
 
 
+@pytest.mark.parametrize("fault", ["wrong", "stale"])
+def test_self_test_catches_a_bad_spill_landing_buffer(monkeypatch, fault):
+    """The startup self-test reads the same device rows through the landing buffer and .cpu() and compares them bit
+    for bit, then reads zeroed blocks through the buffer that held random rows: a wrong copy or a buffer the read
+    does not overwrite fails the start (RuntimeError, the engine's construct raises)."""
+    kv, sp, bp = pools(seed=4)
+    h = store(kv, sp, bp, shard=1, shards=4, chunk=8)
+    real = H.HostKV._d2h_rows
+
+    def broken(self, dev):
+        if fault == "stale" and self._spill_buf is not None:
+            return self._spill_buf.view(torch.uint8)  # the read never lands: the buffer keeps its old bytes
+        out = real(self, dev)
+        if fault == "wrong":
+            out.view(torch.int16)[0, 3] ^= 1
+        return out
+
+    monkeypatch.setattr(H.HostKV, "_d2h_rows", broken)
+    with pytest.raises(RuntimeError, match="self-test failed: (kv spill|spill landing buffer)"):
+        h.self_test(list(range(1, 17)), (1, 2), None)
+    monkeypatch.setattr(H.HostKV, "_d2h_rows", real)
+    h2 = store(*pools(seed=5), shard=1, shards=4, chunk=8)
+    assert "spill_chunk_ms" in h2.self_test(list(range(1, 17)), (1, 2), None)
 
 
 

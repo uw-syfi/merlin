@@ -150,11 +150,11 @@ def group_bias_ks(sel, positions, shard, shards: int):
 
 
 # ----------------------------------------------------------------------------- glue and launches
-def union_glue(q12, lbt, positions, gmask, shard, shards: int | None = None):
+def union_glue(q12, lbt, positions, gmask, shard, shards: int | None = None, k_scale: float = 1.0):
     """The kernels' torch operands for q12 [Tq, 12, D] (the KV head's gathered q), lbt [1, LB], positions [1, Tq]
     (consecutive) and gmask (bool group mask or the front's group bias): gb [Tq, NL] bf16, lbt [1, LB] int32, q
-    [NTP, 120 * 256] bf16 (scaled by 1/16, zero rows past Tq; tile t = rows 10 t .. 10 t + 9) and pbase [1, 1] fp32
-    (prel of row 0: position - 32 * shard)."""
+    [NTP, 120 * 256] bf16 (scaled by k_scale/16, zero rows past Tq; tile t = rows 10 t .. 10 t + 9) and pbase [1, 1]
+    fp32 (prel of row 0: position - 32 * shard)."""
     shards = shards or S.KV_SHARDS
     Tq, H, Dh = q12.shape
     NL = lbt.shape[-1] * 8
@@ -162,7 +162,7 @@ def union_glue(q12, lbt, positions, gmask, shard, shards: int | None = None):
     if gmask.dtype == torch.bool:
         gmask = S.group_bias(gmask.reshape(1, Tq, NL), open_group_local_ks(positions.view(1, Tq), shard, shards))
     gb = gmask.reshape(Tq, NL).to(torch.bfloat16)
-    qs = (q12 * (1.0 / math.sqrt(Dh))).to(q12.dtype)                     # 1/16: exact in bf16
+    qs = (q12 * (k_scale / math.sqrt(Dh))).to(q12.dtype)                 # 1/16: exact in bf16 when k_scale == 1.0
     pad = NTP * TR - Tq
     if pad:
         qs = torch.cat([qs, torch.zeros(pad, H, Dh, dtype=qs.dtype, device=qs.device)], 0)
@@ -309,12 +309,15 @@ def merge_halves(o0, m0, l0, o1, m1, l1):
     return torch.where(e[..., None], o0v, o).view(o0.shape), torch.where(e, m0, m), torch.where(e, l0, l)
 
 
-def union_merge(o, m, l, Tq: int, ag, rs, dtype, out_barrier: bool = PD_OUT_BARRIER):
+def union_merge(o, m, l, Tq: int, ag, rs, dtype, out_barrier: bool = PD_OUT_BARRIER, v_scale: float = 1.0):
     """The kernel's padded o / m / l -> this rank's heads [Tq, hl, D] in dtype: `qsa_sharded._merge` on all of their
     rows ((NTP + s) * 10 with the s sink rows, views), cut to Tq, then (device, out_barrier) an NKI HBM copy
     (`union_back`)."""
     N = o.shape[0] * TR
-    out = S._merge(m.view(N, HQ), l.view(N, HQ), o.view(N, HQ, D), ag, rs)[:Tq].to(dtype)  # [Tq, hl, D]
+    out = S._merge(m.view(N, HQ), l.view(N, HQ), o.view(N, HQ, D), ag, rs)[:Tq]
+    if v_scale != 1.0:
+        out = out * v_scale
+    out = out.to(dtype)  # [Tq, hl, D]
     if out_barrier and G._HBM_COPY is not None and out.device.type != "cpu":
         out = G.fusion_barrier(out)
     return out

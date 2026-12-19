@@ -442,6 +442,7 @@ class FakePDDecodeEngine:
         self.weight_bytes = self.pool_bytes = 0
         self.stats = {"drafted": 0, "accepted": 0, "verify_rows": 0}
         self.imports = 0
+        self.lookahead_stats = dict(prepared=0, prep_hit=0, prep_miss=0, unprepared=0, launches=0)
 
     # ---- the service API
     def alloc(self, g):
@@ -456,8 +457,9 @@ class FakePDDecodeEngine:
         self.allocs[r.group].release(r)
 
     def warmup(self, shapes, log=None, compile_only=False):
-        for s in shapes:
-            assert s[0] == "decode", s
+        for s in shapes:  # the decode shapes, and the self-tests' prefill shape (pd_rank.role_shapes)
+            assert s[0] == "decode" or (s[0] == "prefill" and s[1:] == (max(self.ecfg.prefill_buckets),
+                                                                           min(self.ecfg.context_buckets))), s
 
     def decode_pool_check(self, log=print):
         """Engine.decode_pool_check's surface: None when off (EngineConfig.decode_pool_check), else a passing report
@@ -576,7 +578,42 @@ class FakePDDecodeEngine:
         return x
 
     def decode_step(self, batches, B=None, C=None, trace=False, sampling=None, accept=None, between=None):
-        assert len(batches) == self.n_groups and not trace
+        assert not trace
+        h = self.decode_launch(batches, sampling=sampling, accept=accept, B=B, C=C)
+        if between is not None:  # Engine.decode_step: after the launches (the KV of this batch is read at launch)
+            between()
+        return self.decode_complete(h)
+
+    # Engine's lookahead halves (plan 68, neuron/engine/decode_lookahead.py): prepare (nothing static here; the
+    # counters of a prepared step's use), launch (reads the KV and state the step attends), complete (the collective,
+    # the commit and the KV writes)
+    def _check_b(self, batches, B) -> None:
+        """A decode bucket the caller names (plan 100's pool-wide rung) is one of the engine's and holds every group's
+        rows (the real engine pads each group to B: a smaller B would drop rows)."""
+        assert B is None or (B in self.ecfg.decode_buckets and B >= max(len(b) for b in batches)), (
+            B, [len(b) for b in batches], self.ecfg.decode_buckets)
+
+    def decode_prepare(self, batches, B=None, C=None, pending=None):
+        self._check_b(batches, B)
+        st = self.lookahead_stats
+        st["prepared"] += 1
+        return dict(key=[[id(r) for r in b] for b in batches])
+
+    def decode_launch(self, batches, sampling=None, accept=None, prep=None, B=None, C=None):
+        self._check_b(batches, B)
+        st = self.lookahead_stats
+        st["launches"] += 1
+        if prep is None:
+            st["unprepared"] += 1
+        else:
+            st["prep_hit" if prep["key"] == [[id(r) for r in b] for b in batches] else "prep_miss"] += 1
+        return self._decode_read(batches, sampling, accept, C)
+
+    def decode_complete(self, h):
+        return self._decode_commit(h)
+
+    def _decode_read(self, batches, sampling, accept, C):
+        assert len(batches) == self.n_groups
         k = self.ecfg.mtp_k
         L = k + 1
         nmax = max(len(b) for b in batches)
@@ -601,9 +638,13 @@ class FakePDDecodeEngine:
                             assert v is not None, f"request {r.rid}: no KV at position {p} (shard {self.kv_shard})"
                             s += v[0] & M31
                     x[g, b, 2] = s & M31
-        if between is not None:  # Engine.decode_step: after the launches (the KV of this batch is read above)
-            between()
-        x = self._allreduce(x)
+        return dict(batches=batches, x=x, sampling=sampling, accept=accept, C=C, nmax=nmax)
+
+    def _decode_commit(self, h):
+        batches, sampling, accept, C, nmax = h["batches"], h["sampling"], h["accept"], h["C"], h["nmax"]
+        k = self.ecfg.mtp_k
+        L = k + 1
+        x = self._allreduce(h["x"])
         out = []
         for g, reqs in enumerate(batches):
             og = []
@@ -721,13 +762,19 @@ class FakePrefillPoolProfile(AgentXFP8Profile):
 
 @dataclass(frozen=True)
 class FakeDecodePoolProfile(AgentXFP8Profile):
+    decode_rungs: bool = False  # PDDecodeProfile's plan 100 fields (decode_rungs.make_rungs, pd_rank)
+    decode_rung_hold: int = 64
+
     def engine_kwargs(self) -> dict:
         return dict(super().engine_kwargs(), impls={}, load_mtp=True, kv_sink=True)
 
 
 def fake_pool_profiles(tp: int = 2, dp: int = 2, prefill_blocks: int = 513, decode_blocks: int = 513,
                        decode_seqs: int = 4, prefill_seqs: int = 8, ctx=(4096, 16384), kv_shards: int = 2,
-                       prefill_dp: int | None = None):
+                       prefill_dp: int | None = None, decode_buckets=None, decode_rungs: bool = False,
+                       rung_hold: int = 64):
+    """decode_buckets: the decode pool's buckets (default (decode_seqs,); plan 100's rung ladder: several, with
+    decode_rungs and its rung_hold)."""
     world = tp * dp
     pdp = prefill_dp or dp
     pre = FakePrefillPoolProfile(
@@ -738,10 +785,11 @@ def fake_pool_profiles(tp: int = 2, dp: int = 2, prefill_blocks: int = 513, deco
         warmup_stall_s=60.0)
     dec = FakeDecodePoolProfile(
         "FAKE_PD_DECODE", attn_dp=dp, attn_tp=tp, max_batch_tokens=64, prefill_buckets=(64,), draft_tokens=2,
-        decode_buckets=(decode_seqs,), context_buckets=tuple(ctx), num_blocks=decode_blocks,
+        decode_buckets=tuple(sorted(decode_buckets)) if decode_buckets else (decode_seqs,),
+        context_buckets=tuple(ctx), num_blocks=decode_blocks,
         num_slots=3 * decode_seqs + 2, kv_shards=kv_shards, snapshot_bank=0, sample_k=20, max_num_seqs=decode_seqs,
         moe_ep=world, granularity="layer", world=world, replicas=1, chips=world // 4 or 1, bench_concurrency=0,
-        warmup_stall_s=60.0)
+        warmup_stall_s=60.0, decode_rungs=decode_rungs, decode_rung_hold=rung_hold)
     return pre, dec
 
 

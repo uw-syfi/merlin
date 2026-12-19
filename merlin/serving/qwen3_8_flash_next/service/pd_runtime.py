@@ -193,7 +193,8 @@ class PDRouter:
         pre = next((self.ready_info[i] for i in self.prefill if i in self.ready_info), None)
         if dec is not None and pre is not None:
             dg, pg = dec["pd"]["geometry"], pre["pd"]["geometry"]
-            if dg["kv_layers"] != pg["kv_layers"] or dg["state"] != pg["state"] or dg["kv_shards"] != pg["kv_shards"]:
+            if (dg["kv_layers"] != pg["kv_layers"] or dg["state"] != pg["state"] or dg["kv_shards"] != pg["kv_shards"]
+                    or (dg.get("kv_rows") and pg.get("kv_rows") and dg["kv_rows"] != pg["kv_rows"])):
                 raise ValueError(f"decode record geometry {dg['kv_layers']} / kv_shards {dg['kv_shards']} does not take "
                                  f"the prefill's {pg['kv_layers']} / {pg['kv_shards']}")
             if dec["pd"]["tp"] != pre["pd"]["tp"]:

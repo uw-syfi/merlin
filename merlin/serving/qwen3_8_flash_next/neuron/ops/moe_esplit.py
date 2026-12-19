@@ -58,9 +58,12 @@ try:
 except ImportError:  # CPU-only host without nki
     K = None
     ABLATE = {"es_dr": None, "es_dr_sa": None, "es_p16": None, "es_dma": "dma", "es_dma_w": "dma_w", "es_pe": "pe",
-              "es_when": "when"}
-    MODE = {v: "p16" if v == "es_p16" else "dr" for v in ABLATE}
-VARIANTS = tuple(ABLATE)
+              "es_when": "when", "es_dr8": None}
+    MODE = {v: {"es_p16": "p16", "es_dr8": "dr8"}.get(v, "dr") for v in ABLATE}
+# es_dr8 (plan 72): es_dr on K1 v2's gathered FP8 payload (moe_prep.x8_payload_ref) in place of BF16 rows, the same
+# bytes out; it takes no BF16 x, so it is kept out of the BF16-row variant lists below
+X8_VARIANTS = tuple(v for v in ABLATE if MODE[v] == "dr8")
+VARIANTS = tuple(v for v in ABLATE if v not in X8_VARIANTS)
 CORRECT = tuple(v for v in VARIANTS if ABLATE[v] is None)  # (the "when" ablation computes es_dr's result too)
 TABLE_NAMES = ("hdr", "idx", "tt", "zt", "mt", "cnt", "sdim")
 
@@ -407,7 +410,7 @@ def routed_pc_reference(x, topk_w, topk_ids, wpc: dict, expert_start: int, mode:
     """Host emulation of a variant's numerics on the `pc_weights` forms: mode "dr" `fp8_dynamic.expert_pcb_tok`
     (= `fp8_dynamic.routed_pc_reference`), "p16" `expert_p16`, per routed local expert on its rows. Rows without a
     local expert are exactly 0. fp32 [T, H]."""
-    if mode == "dr":
+    if mode in ("dr", "dr8"):
         return FD.routed_pc_reference(x, topk_w, topk_ids, wpc, expert_start)
     EL, H, _, I = wpc["w_gu_pc"].shape
     aff = local_affinities(topk_w.float(), topk_ids, expert_start, EL)

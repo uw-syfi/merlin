@@ -16,22 +16,59 @@ import torch.nn.functional as F
 
 from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8_dynamic as FD
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as M
-from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_nki as K
-from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_r1_nki as K1
 
 NPROG = 2  # the kernel's LNC2 grid
 VARIANTS = ("gu",)  # round 2: the gu numerics only (the operator's double_row ruling: F >= 128 moving, never <= 64)
+
+
+# plan 65's v2 instances: one qualname per in-region launch (a region holds the MoE layers of one block, layer mod
+# 4, and the MTP passes 1..6 run their own tags), suffixed with the kernel source's hash
+V2_TAGS = ("i0", "i1", "i2", "i3", "m1", "m2", "m3", "m4", "m5", "m6")
+V2_COARSE_TAGS = ("i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11")  # block8 / block12 coarse-region B03 tags
+V2_ALL_TAGS = V2_TAGS + V2_COARSE_TAGS
+V2_SLICE2_TAGS = tuple(f"{t}b" for t in V2_ALL_TAGS)  # second slice when T > 512 (distinct qualname per region)
+V2_ROUTE_TAGS = ("q0", "q1", "q2", "q3")  # the routes-in entry's instances (bench chains: layer mod 4)
+V2_FILES = ("moe_decode_fused_v2_nki.py", "moe_fp8x8_nki.py")
+
+
+def v2_source_hash() -> str:
+    """SHA-256 (first 10 hex) of the v2 kernel module and the kernel module it imports."""
+    import hashlib
+    from pathlib import Path
+
+    ops = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for f in V2_FILES:
+        h.update((ops / f).read_bytes())
+    return h.hexdigest()[:10]
 
 
 def _make_kernels() -> dict:
     try:
         import nki
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_nki as K
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_r1_nki as K1
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused_v2_nki as K2
     except ImportError:  # CPU hosts: the host functions below still work
         return {}
     out = {f"fused_{v}": wrap_nki(nki.jit(fn)) for v, fn in K.FUSED.items()}
     out.update({f"routes_{v}": wrap_nki(nki.jit(fn)) for v, fn in K.ROUTES.items()})
     out["r1_gu"] = wrap_nki(nki.jit(K1.moe_decode_r1_fused_gu))
+    tag = v2_source_hash()
+    for t in V2_ALL_TAGS + V2_SLICE2_TAGS:
+        out[f"v2_{t}"] = wrap_nki(nki.jit(K2.make_entry("router", f"moe_dec_v2_{t}_{tag}")))
+    for t in V2_ROUTE_TAGS:
+        out[f"v2_routes_{t}"] = wrap_nki(nki.jit(K2.make_entry("routes", f"moe_dec_v2_routes_{t}_{tag}")))
+    out["v2_dbg"] = wrap_nki(nki.jit(K2.make_entry("dbg", f"moe_dec_v2_dbg_{tag}")))
+    out["v2_dbg_routes"] = wrap_nki(nki.jit(K2.make_entry("dbg_routes", f"moe_dec_v2_dbgr_{tag}")))
+    for t in V2_TAGS:  # ntu 2: 256 list entries per expert pass
+        out[f"v2n2_{t}"] = wrap_nki(nki.jit(K2.make_entry("router", f"moe_dec_v2n2_{t}_{tag}", ntu=2)))
+    out["v2n2_dbg"] = wrap_nki(nki.jit(K2.make_entry("dbg", f"moe_dec_v2n2_dbg_{tag}", ntu=2)))
+    for t in V2_ALL_TAGS + V2_SLICE2_TAGS:  # plan 65 stage 2's served form: the round-1 weight layout (the engine's f_* operands as held)
+        out[f"v2r1_{t}"] = wrap_nki(nki.jit(K2.make_entry("router", f"moe_dec_v2r1_{t}_{tag}", wlay="r1")))
+    out["v2r1_dbg"] = wrap_nki(nki.jit(K2.make_entry("dbg", f"moe_dec_v2r1_dbg_{tag}", wlay="r1")))
     return out
 
 
@@ -48,6 +85,39 @@ def fused_operands(w: dict, wpc: dict | None = None) -> dict:
                 e0=torch.tensor([[int(w["expert_start"])]], dtype=torch.int32),
                 w_gu=wpc["w_gu_pc"].reshape(EL, H * 2 * I).contiguous(), c_gu=wpc["c_gu"].float().contiguous(),
                 w_dn=wpc["w_down_pc"].reshape(EL, I * H).contiguous(), c_dn=wpc["c_dn"].float().contiguous())
+
+
+def v2_operands(op: dict) -> dict:
+    """`fused_operands` re-laid out for the v2 kernel (same bytes, no re-encoding): w_gu [E_L, 128 KH 2I] with element
+    (q, k, n) = row k 128 + q of the expert's [gate I | up I], w_dn [E_L, 128 KD H] with element (q, k, n) = row
+    k 128 + q of its down matrix (one contiguous run per SBUF partition and expert); gate_t, e0 and the scales as
+    they are."""
+    EL, KH = op["c_dn"].shape
+    H = KH * 128
+    I = op["w_dn"].shape[1] // H
+    KD = I // 128
+
+    def lay(w, k, n):
+        u = w.view(torch.uint8) if w.dtype == torch.float8_e4m3fn else w
+        u = u.reshape(EL, k, 128, n).permute(0, 2, 1, 3).reshape(EL, 128 * k * n).contiguous()
+        return u.view(w.dtype) if w.dtype == torch.float8_e4m3fn else u
+
+    return dict(op, w_gu=lay(op["w_gu"], KH, 2 * I), w_dn=lay(op["w_dn"], KD, H))
+
+
+def pc_from_v2(op2: dict) -> dict:
+    """The fp8_dynamic.pc_weights dict back from `v2_operands` (host tensors), for the emulation."""
+    EL, KH = op2["c_dn"].shape
+    H = KH * 128
+    I = op2["w_dn"].shape[1] // H
+    KD = I // 128
+
+    def unlay(w, k, n):
+        u = w.view(torch.uint8)
+        return u.reshape(EL, 128, k, n).permute(0, 2, 1, 3).reshape(EL, k * 128, n).contiguous().view(w.dtype)
+
+    return dict(w_gu_pc=unlay(op2["w_gu"], KH, 2 * I).view(EL, H, 2, I), c_gu=op2["c_gu"],
+                w_down_pc=unlay(op2["w_dn"], KD, H), c_dn=op2["c_dn"])
 
 
 def pc_from_operands(op: dict) -> dict:
@@ -88,6 +158,57 @@ def run_routes(x, topk_w, topk_ids, op: dict, variant: str = "gu", valid=None):
     return _KERNELS[f"routes_{variant}"][NPROG](x, valid, topk_ids.to(torch.int32).contiguous(),
                                                 topk_w.float().contiguous(), op["e0"], op["w_gu"], op["c_gu"],
                                                 op["w_dn"], op["c_dn"])
+
+
+def run_v2(x, op2: dict, tag: str = "i0", ntu: int = 1):
+    """Device launch of plan 65's v2 kernel (instance `tag` of V2_TAGS: its own qualname; ntu token tiles per expert
+    pass, 1 or 2) on the v2 operands (`v2_operands`): y [T, H] bf16, ids [T, 10] int32. T even, <= 512."""
+    key = f"v2_{tag}" if ntu == 1 else f"v2n{ntu}_{tag}"
+    return _KERNELS[key][NPROG](x, op2["gate_t"], op2["e0"], op2["w_gu"], op2["c_gu"], op2["w_dn"], op2["c_dn"])
+
+
+def run_v2r1(x, op: dict, tag: str = "i0", dbg: bool = False):
+    """Device launch of the v2 kernel on the round-1 operands (`fused_operands`, as the decode engine holds them; no
+    re-layout): instance `tag` of V2_TAGS -> (y [T, H] bf16, ids [T, 10] int32); dbg: the debug instance, + dbg
+    [2, 4] int32 (per program n_0, n_1, -1, overflow trips). T even, <= 512."""
+    k = _KERNELS["v2r1_dbg" if dbg else f"v2r1_{tag}"]
+    return k[NPROG](x, op["gate_t"], op["e0"], op["w_gu"], op["c_gu"], op["w_dn"], op["c_dn"])
+
+
+def run_v2_routes(x, topk_w, topk_ids, op2: dict, tag: str = "q0"):
+    """Device launch of the v2 routes-in entry (given top-10 ids int32 and weights fp32; instance `tag` of
+    V2_ROUTE_TAGS): the overflow self-tests and the bench's routes points."""
+    return _KERNELS[f"v2_routes_{tag}"][NPROG](x, topk_ids.to(torch.int32).contiguous(), topk_w.float().contiguous(),
+                                               op2["e0"], op2["w_gu"], op2["c_gu"], op2["w_dn"], op2["c_dn"])
+
+
+def run_v2_dbg(x, op2: dict, topk_w=None, topk_ids=None, ntu: int = 1):
+    """Device launch of the v2 debug entries: (y, ids, dbg [2, 4] int32: per program n_0, n_1, -1, overflow trips);
+    ntu 2: the router entry only."""
+    if topk_ids is None:
+        return _KERNELS["v2_dbg" if ntu == 1 else f"v2n{ntu}_dbg"][NPROG](
+            x, op2["gate_t"], op2["e0"], op2["w_gu"], op2["c_gu"], op2["w_dn"], op2["c_dn"])
+    assert ntu == 1, ntu
+    return _KERNELS["v2_dbg_routes"][NPROG](x, topk_ids.to(torch.int32).contiguous(), topk_w.float().contiguous(),
+                                            op2["e0"], op2["w_gu"], op2["c_gu"], op2["w_dn"], op2["c_dn"])
+
+
+def v2_args(x, op2: dict, topk_w=None, topk_ids=None) -> list:
+    """The v2 entries' positional operands (host tensors, for the simulator / compiler): router entries without
+    routes, routes-in entries with them."""
+    head = [x, op2["gate_t"]] if topk_ids is None else [x, topk_ids.to(torch.int32).contiguous(),
+                                                        topk_w.float().contiguous()]
+    return head + [op2["e0"], op2["w_gu"], op2["c_gu"], op2["w_dn"], op2["c_dn"]]
+
+
+def v2_overflow_trips(topk_ids, expert_start: int, EL: int, nprog: int = NPROG, ntu: int = 1) -> tuple:
+    """Host model of the v2 schedule: (n_q per program, overflow trips = max_q ceil(n_q / RU) - 1, >= 0, RU = 128
+    min(ntu, ceil(T / 128)) list entries per pass); n_q = rows with a local expert of parity q (e = nprog k + q)."""
+    lid = topk_ids.long() - expert_start
+    loc = (lid >= 0) & (lid < EL)
+    n = [int(((loc & (lid % nprog == q)).any(1)).sum()) for q in range(nprog)]
+    ru = 128 * min(ntu, -(-topk_ids.shape[0] // 128))
+    return n, max(max(-(-c // ru) for c in n) - 1, 0)
 
 
 def kernel_args(x, op: dict, topk_w=None, topk_ids=None, valid=None) -> list:

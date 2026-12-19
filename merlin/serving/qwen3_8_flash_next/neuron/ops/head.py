@@ -18,7 +18,9 @@ Implementations (IMPLS):
   lm_head:      "torch" (BF16 GEMM, fp32 logits).
   argmax_local: "torch" (torch.max), "nki" (nkilib cascaded_max via wrap_nki, as vllm_neuron.functional.argmax;
                 kernel constraints: 2D input, V >= 128, N <= 128 * LNC (= 256)).
-  lm_head_argmax: fused group lm_head + argmax_local in one region, impls "torch" / "nki".
+  lm_head_argmax: fused group lm_head + argmax_local in one region, impls "torch" / "nki" / "nki_wt" (the fused NKI
+                lm_head kernels of ops/lm_head.py on the transposed weight lm_head_t; with sample_k the target head
+                runs sampling.lm_head_local_topk and one packed all-gather instead, engine/program.py).
 """
 
 from __future__ import annotations
@@ -90,6 +92,15 @@ def argmax_local_torch(logits, vocab_start):
     return v, i.to(torch.int32) + vocab_start
 
 
+def argmax_local_bf16(logits, vocab_start):
+    """argmax_local_torch without the fp32 copy of the [N, Vl] logits (lm_head_argmax "nki_wt"'s torch fallback):
+    compares BF16 directly (BF16 total order == fp32 order) and casts only the [N] winning values to fp32. Same
+    values and ids."""
+    x = logits if logits.dtype in (torch.bfloat16, torch.float32) else logits.float()
+    v, i = torch.max(x, dim=-1)
+    return v.float(), i.to(torch.int32) + vocab_start
+
+
 _CMAX = None
 
 
@@ -151,9 +162,26 @@ def make_lm_head_argmax(argmax_fn):
     return lm_head_argmax
 
 
+def lm_head_argmax_nki_wt(x, w_t, vocab_start):
+    """lm_head_argmax "nki_wt" on the transposed weight `w_t = lm_head_t [H, Vl]` (engine/weights.py transposes
+    lm_head for this impl where the kernels import, lm_head.transposed_weight): the fused LNC2 NKI `lm_head + local
+    argmax` (ops/lm_head.py, pure BF16 weights, exact lowest-id ties); the BF16 GEMM + argmax_local_bf16 where the
+    kernel does not fit (a CPU tensor). Without the kernels the impl keeps lm_head and runs
+    argmax_local_bf16(F.linear(x, w)) (engine/program.py)."""
+    from . import lm_head as lm_head_ops
+
+    if lm_head_ops.can_use_argmax(x, w_t):
+        return lm_head_ops.lm_head_argmax_nki(x, w_t, vocab_start)
+    return argmax_local_bf16(torch.matmul(x, w_t), vocab_start)
+
+
 IMPLS: dict[str, dict[str, Callable]] = {
     "embed": {"torch": embed_torch},
     "lm_head": {"torch": lm_head_torch},
     "argmax_local": {"torch": argmax_local_torch, "nki": argmax_local_nki},
-    "lm_head_argmax": {"torch": make_lm_head_argmax(argmax_local_torch), "nki": make_lm_head_argmax(argmax_local_nki)},
+    "lm_head_argmax": {
+        "torch": make_lm_head_argmax(argmax_local_torch),
+        "nki": make_lm_head_argmax(argmax_local_nki),
+        "nki_wt": lm_head_argmax_nki_wt,
+    },
 }

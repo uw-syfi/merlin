@@ -182,8 +182,16 @@ class _AnyEnv(dict):
     """A stage env whose missing names are a placeholder that also indexes (weight dicts)."""
 
     class _Any:
+        """Every key exists: `[k]`, `.get(k)` and `k in` agree, as in the weight dicts it stands for."""
+
         def __getitem__(self, k):
             return self
+
+        def get(self, k, d=None):
+            return self
+
+        def __contains__(self, k):
+            return True
 
     def __missing__(self, k):
         return self._Any()

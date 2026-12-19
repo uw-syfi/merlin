@@ -94,6 +94,10 @@ class HostNgramTable:
         self.dim = self.shards[0].shape[1]
         assert all(s.shape[0] == self.shard_rows for s in self.shards[:-1])
         self.num_rows = sum(s.shape[0] for s in self.shards)
+        # Zero-copy plain ndarray views over the read-only memmaps: avoids 128 Python memmap.__array_finalize__
+        # dispatches per gather while keeping `self.shards` intact for `_mmap` madvise / mlock.
+        self._shard_views = [np.asarray(s).view(np.ndarray) for s in self.shards]
+        self._shard_range = np.arange(len(self.shards) + 1)
 
         def small(n):
             # a copy: get_tensor's storage is a private writable mapping of the whole shard, which a view (e.g.
@@ -103,6 +107,7 @@ class HostNgramTable:
 
         self.scale = float(small(f"{p}.ngram_embedding.weight_scale").float().reshape(-1)[0])
         self.lut = fp8_ops.decode_lut(self.scale)  # byte -> BF16 bits of byte value x scale
+        self._lut_i16 = self.lut.view(np.int16)
         self.multipliers = small(f"{p}.layer_multipliers").long().numpy()
         self.sizes = small(f"{p}.ngram_heads_vocab_sizes").long().numpy()
         self.offsets = small(f"{p}.ngram_heads_offsets").long().numpy()
@@ -129,6 +134,11 @@ class HostNgramTable:
             cases.append((toks, g.integers(0, 150_000, (1, k))))
         cases.append((np.full((1, 16), pad), np.full((1, k), eos)))
         cases.append((g.integers(0, 150_000, (5, 1)), g.integers(0, 150_000, (5, k))))
+        # Decode-like batch with trailing padded rows (pad != eos) and all-pad idle-group batch
+        dec_tok = np.concatenate([g.integers(0, 150_000, (6, 1)), np.full((6, 1), pad)], axis=0)
+        dec_ctx = np.concatenate([g.integers(0, 150_000, (6, k)), np.full((6, k), eos)], axis=0)
+        cases.append((dec_tok, dec_ctx))
+        cases.append((np.full((8, 1), pad), np.full((8, k), eos)))
         for toks, ctx in cases:
             got, want = self.embed(toks, ctx), self.reference_embed(toks, ctx)
             if got.shape != want.shape or not torch.equal(got.view(torch.int16), want.view(torch.int16)):
@@ -196,23 +206,34 @@ class HostNgramTable:
                          c.heads_per_ngram)
 
     def _gather(self, flat: np.ndarray) -> np.ndarray:
-        """Row ids [n] -> the table's raw E4M3 bytes [n, dim] (one fancy read per shard)."""
+        """Row ids [n] -> the table's raw E4M3 bytes [n, dim] (one fancy read per touched shard)."""
         if flat.size and (flat.min() < 0 or flat.max() >= self.num_rows):
             raise IndexError("PLE row id out of range")
         raw = np.empty((flat.size, self.dim), dtype=np.uint8)
+        if not flat.size:
+            return raw
+        views = self.__dict__.get("_shard_views")
+        if views is None or len(views) != len(self.shards):
+            views = self._shard_views = [np.asarray(s).view(np.ndarray) for s in self.shards]
+        srange = self.__dict__.get("_shard_range")
+        if srange is None or srange.size != len(views) + 1:
+            srange = self._shard_range = np.arange(len(views) + 1)
         shard, row = np.divmod(flat, self.shard_rows)
         order = np.argsort(shard, kind="stable")
-        bounds = np.searchsorted(shard[order], np.arange(len(self.shards) + 1))
-        for s in range(len(self.shards)):
-            sel = order[bounds[s]:bounds[s + 1]]
-            if sel.size:
-                raw[sel] = self.shards[s][row[sel]]
+        row_s = row[order]
+        bounds = np.searchsorted(shard[order], srange)
+        for s in np.flatnonzero(bounds[1:] > bounds[:-1]):
+            a, b = int(bounds[s]), int(bounds[s + 1])
+            raw[order[a:b]] = views[s][row_s[a:b]]
         return raw
 
     def _decode_into(self, raw: np.ndarray, out: np.ndarray) -> None:
         """BF16 bits of raw E4M3 bytes into `out` (int16, raw's shape): the decode LUT read by np.take, bitwise the
         fancy index lut[raw] (2.3 ms instead of 5.6 at 1024 rows; uint8 indices < 256 never clip)."""
-        np.take(self.lut.view(np.int16), raw, out=out, mode="clip")
+        lut16 = self.__dict__.get("_lut_i16")
+        if lut16 is None:
+            lut16 = self._lut_i16 = self.lut.view(np.int16)
+        np.take(lut16, raw, out=out, mode="clip")
 
     def rows(self, ids: np.ndarray) -> torch.Tensor:
         """Row ids [..., heads] -> BF16 [..., heads * dim] (heads concatenated)."""
@@ -422,7 +443,8 @@ class SharedEmbed:
             if now - t0 > limit:
                 raise RuntimeError(f"PLE shared rows {self.path}: TP peers missing at step {seq} after "
                                    f"{now - t0:.0f} s (cells {cells.tolist()})")
-            time.sleep(0 if now - t0 < 0.002 else 2e-5)
+            dt = now - t0
+            time.sleep(0 if dt < 2e-4 else (2e-5 if dt < 0.002 else 5e-5))
         w = time.perf_counter() - t0
         self.last_wait_s = w
         self.stats["wait_s"] += w
