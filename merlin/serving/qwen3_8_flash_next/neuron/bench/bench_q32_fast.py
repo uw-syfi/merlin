@@ -8,6 +8,7 @@ before timing `k1` and in-block `(k4 - k1) / 3` via `runtime.device_bench`.
 Usage (1 core):
     NEURON_RT_VISIBLE_CORES=0 python -m merlin.serving.qwen3_8_flash_next.neuron.bench.bench_q32_fast --quick
     NEURON_RT_VISIBLE_CORES=0 python -m merlin.serving.qwen3_8_flash_next.neuron.bench.bench_q32_fast
+    python -m merlin.serving.qwen3_8_flash_next.neuron.bench.bench_q32_fast --dry-cpu
 """
 
 from __future__ import annotations
@@ -235,6 +236,45 @@ def _load_device_kernels():
     return {k: wrap_nki(nki.jit(fn))[2] for k, fn in entries.items()}
 
 
+def _run_dry_cpu(dtype: torch.dtype) -> None:
+    from merlin.serving.qwen3_8_flash_next.neuron.tests import _nki_cpu_verifier as ver
+
+    nki_pkg, nisa_m, nl_m = ver._build_mock_nki_modules()
+    sys.modules["nki"] = nki_pkg
+    sys.modules["nki.isa"] = nisa_m
+    sys.modules["nki.language"] = nl_m
+    if "nkilib.core.utils.kernel_assert" not in sys.modules:
+        ka = types.ModuleType("nkilib.core.utils.kernel_assert")
+        ka.kernel_assert = lambda c, m="": (_ for _ in ()).throw(AssertionError(m)) if not c else None
+        for mod_n in ("nkilib", "nkilib.core", "nkilib.core.utils"):
+            sys.modules[mod_n] = types.ModuleType(mod_n)
+        sys.modules["nkilib.core.utils.kernel_assert"] = ka
+
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_attn_q32_fast_nki as QF
+
+    SH.configure(2, sink=True)
+    k_pool, v_pool = make_kv_pools(256, dtype=dtype, seed=42)
+
+    for R, C, g_cap, asym in ((2, 16384, 280, False), (6, 16384, 420, False),
+                              (16, 16384, 280, False), (16, 16384, 512, False), (16, 16384, 450, True)):
+        d = make_attn_inputs(R, C, nblk=256, g_cap=g_cap, seed=500 + R + g_cap + int(asym),
+                             special_rows=(R >= 16 and not asym), asym_lnc2=asym)
+        o_ref, st_ref = torch_partial_ref(d["q12"], k_pool, v_pool, d["lbt"], d["groups"], d["vmask"])
+        o_320, st_320 = ver.run_nki_lnc2(
+            QF.qsa_decode_attn_q32_fast_320, d["q12"], k_pool, v_pool, d["lbt"], d["groups"], d["vmask"], d["g_count"],
+            nprog=2,
+        )
+        o_ng, st_ng = ver.run_nki_lnc2(
+            QF.qsa_decode_attn_q32_fast_320_nogc, d["q12"], k_pool, v_pool, d["lbt"], d["groups"], d["vmask"], nprog=2,
+        )
+        assert torch.equal(o_320.view(torch.int32), o_ng.view(torch.int32))
+        assert torch.equal(st_320.view(torch.int32), st_ng.view(torch.int32))
+        r320 = _rel_l2(o_320, o_ref)
+        st_e = float((st_320 - st_ref).abs().max())
+        assert r320 < 2e-3 and st_e < 5e-3, (R, C, g_cap, asym, r320, st_e)
+        print(f"DRY-CPU S1 PASS: R={R:2d} C={C // 1024}k g={g_cap:3d} asym={int(asym)}: "
+              f"rel320={r320:.2e} st_err={st_e:.2e} nogc==320=BITEXACT", flush=True)
+
 
 def main():
     ap = argparse.ArgumentParser(description="1-core silicon S1 & A/B bench for served Q3.2_fast_setup")
@@ -245,10 +285,14 @@ def main():
     ap.add_argument("--shapes", type=str, default="")
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--skip-s1", action="store_true")
+    ap.add_argument("--dry-cpu", action="store_true")
     ap.add_argument("--out", type=str, default="")
     args = ap.parse_args()
 
     dtype = Q.FP8 if args.dtype == "fp8" else torch.bfloat16
+    if args.dry_cpu:
+        _run_dry_cpu(dtype)
+        return
 
     from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
 

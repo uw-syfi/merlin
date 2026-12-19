@@ -232,6 +232,9 @@ class EngineConfig:
     # 4) and drafting d1 for requests whose delta ended. The P/D record then carries the "mtp" layer and drafts [d1]
     # (pd_export.export_record); d2 is the decode engine's (its first verify runs k = 1, or it drafts d2 itself).
     pd_mtp: bool = False
+    # the MTP window step at a split bucket (qsa_sharded.union_pd_split: 262,144 at kv_shards 2) takes the target's
+    # split QSA back, key ("mtp_prefill", 1, "h2") (Engine.mtp_prefill_key); off: one back, the masked scan there
+    mtp_split_back: bool = False
     exec_barrier: bool = False      # NRT per-execution barrier (NEURON_RT_DISABLE_EXECUTION_BARRIER=1 when False)
     granularity: str = "layer"      # "op" | "mixer" | "layer" | "block" (see program.py)
     # Granularity of the decode-like forwards ("decode", "mtp_decode"); None = `granularity` (every forward alike).
@@ -377,6 +380,9 @@ class EngineConfig:
             for k, v in SHARDED_DECODE_DEFAULTS.items():
                 if self.impls.get(k, v) != v:
                     raise ValueError(f"{k}={self.impls[k]!r} needs kv_shards > 1 (the sharded QSA decode)")
+            for k in ("qsa_front", "qsa_back"):
+                if self.impls.get(k) == "chunk_v27":
+                    raise ValueError(f"{k} 'chunk_v27' (QSA prefill V2.7): the varlen window prefill at kv_shards 2")
         for k, vals in (("qsa_proj", QSA_PROJ_IMPLS), ("qsa_ring_gather", QSA_RING_GATHERS)):
             if self.impls.get(k, vals[0]) not in vals:
                 raise ValueError(f"{k}={self.impls[k]!r}: one of {vals}")
@@ -426,8 +432,22 @@ class EngineConfig:
             if t % 128:
                 raise ValueError(f"prefill bucket {t}: the sharded masked-attention kernel takes 128-row tiles")
         imp = self.impls
-        if imp.get("qsa_front", "window") not in ("window", "kv_once"):
-            raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window' or 'kv_once'")
+        if imp.get("qsa_front", "window") not in ("window", "kv_once", "chunk_v27"):
+            raise ValueError(f"qsa_front={imp.get('qsa_front')!r}: 'window', 'kv_once' or 'chunk_v27'")
+        # QSA prefill V2.7's back (ops/qsa_prefill_v27.py; opt-in, not in DEFAULT_IMPLS: "window" when absent): ONE
+        if imp.get("qsa_back", "window") not in ("window", "chunk_v27"):
+            raise ValueError(f"qsa_back={imp.get('qsa_back')!r}: 'window' or 'chunk_v27'")
+        v27_keys = [k for k in ("qsa_front", "qsa_back", "qsa_prefill_attn")
+                    if imp.get(k) in ("chunk_v27", "union_v27")]
+        if v27_keys:
+            if self.kv_shards != 2 or self.prefill_varlen != "window":
+                raise ValueError("QSA prefill V2.7 ('chunk_v27'/'union_v27') requires varlen window prefill at kv_shards=2")
+            if not (imp.get("qsa_front") == "chunk_v27" and imp.get("qsa_back") == "chunk_v27"
+                    and imp.get("qsa_prefill_attn") == "union_v27"):
+                raise ValueError("QSA prefill V2.7 requires qsa_front='chunk_v27', qsa_back='chunk_v27', "
+                                 "qsa_prefill_attn='union_v27' together (compact sel_gid hand-off)")
+            if self.context_buckets and max(self.context_buckets) > 262144:
+                raise ValueError(f"QSA prefill V2.7 supports context buckets <= 262144, got {max(self.context_buckets)}")
         if imp.get("qsa_select") not in ("nki", "nki_pf", "torch"):  # nki_pf: K_A' (ops/qsa_sharded SELECT_LOCAL)
             raise ValueError(f"qsa_select={imp.get('qsa_select')!r} with kv_shards > 1: the unsharded kernels need a "
                              "whole KV head's cache per rank, but each rank holds 1/4 of it; use 'nki', 'nki_pf' or "
@@ -439,11 +459,11 @@ class EngineConfig:
                     raise ValueError(f"context bucket {c}: the sharded prefill front's kernels (K_A / K_A', group "
                                      f"bias) take NL / 16 a power of two local groups, got NL {nl} at kv_shards "
                                      f"{self.kv_shards}: use a power-of-two bucket")
-        if imp.get("qsa_prefill_attn") not in ("auto", "torch", "union_pd"):
+        if imp.get("qsa_prefill_attn") not in ("auto", "torch", "union_pd", "union_v27"):
             raise ValueError(f"qsa_prefill_attn={imp.get('qsa_prefill_attn')!r} with kv_shards > 1: the unsharded "
                              "prefill backs need a whole KV head's cache per rank, but each rank holds 1/4 of it; "
-                             "use 'auto' (sharded NKI masked kernel), 'torch' (its reference) or 'union_pd' (plan 45's "
-                             "union back, kv_shards 2)")
+                             "use 'auto' (sharded NKI masked kernel), 'torch' (its reference), 'union_pd' (plan 45's "
+                             "union back, kv_shards 2) or 'union_v27' (V2.7 hybrid back)")
         if imp.get("qsa_prefill_attn") == "union_pd" and self.kv_shards != 2:
             raise ValueError("qsa_prefill_attn='union_pd' (plan 45's union back) is built for kv_shards 2")
         attn = imp.get("qsa_decode_attn")

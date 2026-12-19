@@ -37,6 +37,8 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_o
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v2
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v27 as qsa_v27
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
 from . import decode_pd
@@ -203,6 +205,8 @@ class Engine:
         self.window = ecfg.prefill_window if ecfg.prefill_varlen == "window" else 0
         self.kv_shard = (rank % ecfg.tp) % self.kv_shards
         kvg = make_kv_groups(world, self.kv_shards, rank) if self.kv_shards > 1 else None
+        # plan 104: the V2.7 union back's K_PREP_V2 split between a kv_shard's two ranks (its exchange runs over the
+        self.prep_pair = qsa_v2.prep_pair_active(ecfg)
         prog.set_groups(tpg, wg, kvg)
         self._tpg = tpg
         self.lay = prog.layout_of(ecfg)
@@ -374,7 +378,8 @@ class Engine:
         kv_dt = torch.float8_e4m3fn if ecfg.kv_dtype == "fp8" else torch.bfloat16
         comp_dt = torch.float8_e4m3fn if ecfg.comp_dtype == "fp8" else torch.bfloat16
         sparse = sorted(C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets if not qsa_sh.dense(C))
-        if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") in qsa_sh.SELECT_LOCAL and sparse:
+        if (ecfg.kv_shards > 1 and ecfg.impls.get("qsa_select") in qsa_sh.SELECT_LOCAL and sparse
+                and ecfg.impls.get("qsa_front") != "chunk_v27"):
             # sparse prefill fronts emit the group bias by an NKI kernel: startup self-test at every sparse bucket the
             # engine serves (raises on a mismatch with the torch formula)
             widths = sorted(set(sparse))
@@ -385,7 +390,7 @@ class Engine:
                                       comp_dtype=comp_dt)
             log(f"[rank {rank}] qsa prefill group-bias kernel self-test passed (groups {widths}, select "
                 f"{ecfg.impls['qsa_select']})")
-        if ecfg.kv_shards == 2 and sparse:  # new kernel (qsa_masked_attn_s2): self-test at the widest bucket
+        if ecfg.kv_shards == 2 and sparse and ecfg.impls.get("qsa_prefill_attn") != "union_v27":
             qsa_sh.masked_self_test(self.dev, max(ecfg.context_buckets), T=self.window or max(ecfg.prefill_buckets),
                                     shard=self.kv_shard, compile_fn=rt.compile, kv_dtype=kv_dt,
                                     log=lambda m: log(f"[rank {rank}] {m}"))
@@ -468,7 +473,8 @@ class Engine:
 
     # ------------------------------------------------------------------ regions
     def stage_list(self, key):
-        """The stage list of forward `key` = (phase, L), or ("prefill", 1, "h2"): `prefill_key`'s split back."""
+        """The stage list of forward `key` = (phase, L), or ("prefill", 1, "h2") / ("mtp_prefill", 1, "h2"):
+        `prefill_key` / `mtp_prefill_key`'s split back."""
         if key not in self._stages:
             phase, L = key[:2]
             if phase == prog.CHAIN_PHASE:  # the MTP decode step as one device chain (plan 56 job 2)
@@ -489,6 +495,16 @@ class Engine:
                 and self.ecfg.impls.get("qsa_prefill_attn") == "union_pd" and qsa_sh.union_pd_split(C)):
             return ("prefill", 1, "h2")
         return ("prefill", 1)
+
+    def mtp_prefill_key(self, C: int) -> tuple:
+        """The MTP prefill step's key at context bucket C: with EngineConfig.mtp_split_back (the 200M prefill
+        pools'), ("mtp_prefill", 1, "h2") where the target's is split (`prefill_key`: the window step at a
+        `qsa_sh.union_pd_split` bucket), so the MTP layer's QSA back runs the same two key halves
+        (prog.build_mtp_stages split_back; the one-back list keeps the masked scan there: 62.1 ms against ~11.4 ms per
+        split layer at 262,144, plan-pfx); else ("mtp_prefill", 1)."""
+        if not getattr(self.ecfg, "mtp_split_back", False):
+            return ("mtp_prefill", 1)
+        return ("mtp_prefill",) + self.prefill_key(C)[1:]
 
     def final_outputs(self, key):
         if key[0] == prog.CHAIN_PHASE:
@@ -1377,7 +1393,7 @@ class Engine:
         if self.ecfg.mtp:
             mtp_toks = [None if it is None else list(it[1][1:]) + [follow[g] if follow[g] is not None else nxt[g]]
                         for g, it in enumerate(items)]
-            menv = self.run_regions(("mtp_prefill", 1),
+            menv = self.run_regions(self.mtp_prefill_key(C),
                                     self._prefill_inputs(own, T, C, mtp_ids=mtp_toks[self.own] or []) |
                                     {"mtp.hsrc": env[self.hidden], "moe_live": live})
             d1 = [v[0] if it is not None else None
@@ -1732,7 +1748,8 @@ class Engine:
                         env = self.run_regions(self.prefill_key(C), self._prefill_inputs(None, n, C))
                         wait(env["next_ids"])
                         if self.ecfg.mtp:
-                            menv = self.run_regions(("mtp_prefill", 1), self._prefill_inputs(None, n, C, mtp_ids=[])
+                            menv = self.run_regions(self.mtp_prefill_key(C),
+                                                    self._prefill_inputs(None, n, C, mtp_ids=[])
                                                     | {"mtp.hsrc": env[self.hidden]})
                             wait(menv["mtp.next_ids"])
                             src = menv[self.mtp_hidden]

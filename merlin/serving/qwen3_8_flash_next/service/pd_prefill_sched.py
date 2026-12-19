@@ -268,12 +268,14 @@ def region_key_label(key) -> str:
 
 def profiled_region_keys(eng, mtp: bool) -> list:
     """The prefill pool's forward keys whose regions a profiled step may launch: the target's at every context bucket
-    (Engine.prefill_key: ("prefill", 1), and ("prefill", 1, "h2") where the union back is split), and the MTP's. Only
-    keys whose regions the engine has compiled (Engine.regions compiles on a miss: never at profile stop)."""
-    pk = getattr(eng, "prefill_key", None)
+    (Engine.prefill_key: ("prefill", 1), and ("prefill", 1, "h2") where the union back is split), and the MTP's
+    (Engine.mtp_prefill_key: ("mtp_prefill", 1), and ("mtp_prefill", 1, "h2") at the split buckets; plan 81's
+    regions the engine has compiled (Engine.regions compiles on a miss: never at profile stop)."""
+    pk, mk = getattr(eng, "prefill_key", None), getattr(eng, "mtp_prefill_key", None)
     keys = {pk(C) for C in eng.ecfg.context_buckets} if callable(pk) else set()
     keys.add(("prefill", 1))
     if mtp:
+        keys |= {mk(C) for C in eng.ecfg.context_buckets} if callable(mk) else set()
         keys.add(("mtp_prefill", 1))
     cache = getattr(eng, "_region_cache", None)
     if cache is not None:

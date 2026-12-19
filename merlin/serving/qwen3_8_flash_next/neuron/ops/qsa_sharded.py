@@ -2626,11 +2626,13 @@ def prefill_front(x, w, cache, rope_tab, positions, seq_end, block_table, kv_sha
     return (q, gate, select_split(scores, pos, kv_shard, tp_rank, topk_fn, ag, ag_tp, mask_fn), valid) + kvw
 
 
-def prefill_back(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl="auto"):
+def prefill_back(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl="auto",
+                 seq_end=None):
     """Dense regime: `attention` (causal over own tokens). Sparse regime: masked attention over own tokens on the
     group mask, the NKI kernel (attn_impl "auto") or its torch reference (attn_impl "torch"); attn_impl "union_pd":
     plan 45's union back (`attention_union_pd`) at context buckets C >= UNION_PD_MIN_C (`union_pd_ok`), the NKI
-    masked scan below and at the two-half buckets (`union_pd_split`: the engine's split back stages serve those)."""
+    masked scan below and at the two-half buckets (`union_pd_split`: the engine's split back stages serve those).
+    seq_end [1] (EngineConfig.union_pad_rows): the union back's rows at positions >= seq_end select nothing."""
     T = q.shape[0]
     lbt = block_table.view(1, -1)
     pos = positions.view(1, T)
@@ -2639,10 +2641,10 @@ def prefill_back(q, gate, groups, valid, cache, positions, block_table, kv_shard
         attn = attention(q[None], cache, lbt, pos, groups, valid, kv_shard, ag, rs)[0]
     else:
         if attn_impl == "union_pd" and union_pd_ok(C):
-            fn = attention_union_pd
+            attn = attention_union_pd(q[None], cache, lbt, pos, groups, kv_shard, ag, rs, seq_end=seq_end)[0]
         else:
             fn = attention_masked_nki if attn_impl in ("auto", "union_pd") else attention_masked
-        attn = fn(q[None], cache, lbt, pos, groups, kv_shard, ag, rs)[0]
+            attn = fn(q[None], cache, lbt, pos, groups, kv_shard, ag, rs)[0]
     return Q.qsa_output(attn, gate, o_w)
 
 
@@ -2657,8 +2659,12 @@ UNION_PD_VARIANT = "pe"
 UNION_PD_OOB = "syncpk"
 UNION_PD_MIN_C = 32768
 UNION_PD_MAX_NL = 1 << 14  # qsa_union_pd_nki: local groups <= 2^(24 - WBITS) (packed slot values < 2^24)
+# Plan 62 (g) (EngineConfig.union_pad_rows): the union back's pad rows (a varlen window's rows past its seq_end)
+# select nothing (`qsa_union_pd.pad_rows_unselected`), so the last real row's tile union is the real rows' alone and
+# its rounding no longer follows what the pads select (j244's run-to-run tail difference; j291: three masked runs
 # bitwise equal). Pad rows are discarded, so the mask changes no real output's value beyond that rounding. The engine
 # passes it when it builds its programs (the window union back and plan 70's chunk back, one-pass and the 262,144
+# bucket's split h0 / h1, then also read seq_end) and to the startup self-tests (`union_pd_self_test(pad_rows)`:
 # `_pad_rows_check`, one-pass and split; the chunk back's pad case).
 
 
@@ -2705,45 +2711,58 @@ def _union_operands(gmask, lbt, positions, shard):
     return gb, lbt
 
 
-def attention_union_pd(q, cache, lbt, positions, gmask, shard, ag, rs):
+def attention_union_pd(q, cache, lbt, positions, gmask, shard, ag, rs, seq_end=None):
     """`attention_masked_nki`'s signature and output by plan 45's union kernels (`qsa_union_pd.union_back` with the
     engine's fixed build: UNION_PD_KT / _VARIANT / _OOB, shards = KV_SHARDS), one pass (`union_pd_ok`). Positions of
     the chunk are consecutive (the engine's windows and chunks: start + arange(T)). A context bucket whose local group
-    count NL is not 16 x a power of 2 runs at `union_pd_width(NL)` groups (`_union_operands`)."""
+    count NL is not 16 x a power of 2 runs at `union_pd_width(NL)` groups (`_union_operands`). seq_end [1] (plan 62
+    (g), EngineConfig.union_pad_rows): the rows at positions >= seq_end select nothing
+    (`qsa_union_pd.pad_rows_unselected`)."""
     B, Tq, hl, D = q.shape
     assert B == 1, "prefill: one request chunk"
     gb, lbt = _union_operands(gmask, lbt, positions, shard)
     assert gb.shape[-1] <= UNION_PD_MAX_NL, (f"attention_union_pd: {gb.shape[-1]} local groups in one pass; two key "
                                              f"halves run as the split back (prefill_back_h0 / _h1)")
+    ks = Q.KV_K_SCALE if cache["k"].dtype == Q.FP8 else 1.0
+    vs = Q.KV_V_SCALE if cache["v"].dtype == Q.FP8 else 1.0
     o, m, l = _UPD.union_kernel_outputs(_gather_q(q[0], ag), cache["k"], cache["v"], lbt, positions, gb, shard,
-                                        KV_SHARDS, UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB)
-    return _UPD.union_merge(o, m, l, Tq, ag, rs, q.dtype).view(B, Tq, hl, D)
+                                        KV_SHARDS, UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB,
+                                        k_scale=ks, **({"seq_end": seq_end} if seq_end is not None else {}))
+    return _UPD.union_merge(o, m, l, Tq, ag, rs, q.dtype, v_scale=vs).view(B, Tq, hl, D)
 
 
-def prefill_back_h0(q, groups, cache, positions, block_table, kv_shard, *, ag):
+def prefill_back_h0(q, groups, cache, positions, block_table, kv_shard, *, ag, seq_end=None):
     """The split back's first region (plan 60; `union_pd_split` buckets, one window): the KV head's q (`_gather_q`)
     and key half 0's kernels at the one-pass shapes of C / 2 (`qsa_union_pd.union_half_outputs`, the engine's
     build) -> (q12 [Tq, 12, D], o0, m0, l0: the padded partials), every one an output of the region. q [Tq, hl, D];
-    groups: the front's group mask / bias [1, Tq, NL]; block_table [C / (32 kv_shards)]."""
+    groups: the front's group mask / bias [1, Tq, NL]; block_table [C / (32 kv_shards)]. seq_end [1] (plan 62 (g),
+    EngineConfig.union_pad_rows): rows at positions >= seq_end select nothing, in both halves."""
     Tq = q.shape[0]
     pos = positions.view(1, Tq)
     gb, lbt = _union_operands(groups, block_table.view(1, -1), pos, kv_shard)
     q12 = _gather_q(q, ag)
+    ks = Q.KV_K_SCALE if cache["k"].dtype == Q.FP8 else 1.0
+    if ks != 1.0:
+        q12 = (q12.float() * ks).to(q12.dtype)
     return (q12,) + tuple(_UPD.union_half_outputs(q12, cache["k"], cache["v"], lbt, pos, gb, kv_shard, 0, KV_SHARDS,
-                                                  UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB))
+                                                  UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB,
+                                                  **({"seq_end": seq_end} if seq_end is not None else {})))
 
 
-def prefill_back_h1(q12, o0, m0, l0, gate, groups, cache, positions, block_table, kv_shard, o_w, *, ag, rs):
+def prefill_back_h1(q12, o0, m0, l0, gate, groups, cache, positions, block_table, kv_shard, o_w, *, ag, rs,
+                    seq_end=None):
     """The split back's second region (plan 60): key half 1's kernels, the exact join with half 0's partials
     (`qsa_union_pd.union_half1_merged`), the scan's cross-shard merge (`union_merge`) and the output projection
     (`Q.qsa_output`): `prefill_back`'s output for the window [Tq, hidden]. A row at position < C / 2 (nothing visible
-    in half 1) gets the C / 2 bucket's one-pass union bit for bit."""
+    in half 1) gets the C / 2 bucket's one-pass union bit for bit. seq_end: `prefill_back_h0`'s (the same rows)."""
     Tq = q12.shape[0]
     pos = positions.view(1, Tq)
     gb, lbt = _union_operands(groups, block_table.view(1, -1), pos, kv_shard)
+    vs = Q.KV_V_SCALE if cache["v"].dtype == Q.FP8 else 1.0
     o, m, l = _UPD.union_half1_merged(q12, cache["k"], cache["v"], lbt, pos, gb, kv_shard, o0, m0, l0, KV_SHARDS,
-                                      UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB)
-    attn = _UPD.union_merge(o, m, l, Tq, ag, rs, q12.dtype).view(Tq, -1, q12.shape[-1])
+                                      UNION_PD_KT, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB,
+                                      **({"seq_end": seq_end} if seq_end is not None else {}))
+    attn = _UPD.union_merge(o, m, l, Tq, ag, rs, q12.dtype, v_scale=vs).view(Tq, -1, q12.shape[-1])
     return Q.qsa_output(attn, gate, o_w)
 
 
@@ -2757,7 +2776,9 @@ def union_pd_self_test(device, T: int, contexts, compile_fn=None, log=print, win
     region, half 1's and the join in a second) on shallow, straddling and deep chunks on both shards against the host
     fp32 reference, its rows below C / 2 bitwise the one-pass union of C / 2. windows > 1 (the engine's varlen
     windows per step): also `windows` windows of T rows in one region at the widest one-pass context, the served
-    window back's region shape. Raises RuntimeError on a mismatch; {} when no context runs the union."""
+    window back's region shape. pad_rows (plan 62 (g), the engine's EngineConfig.union_pad_rows): also the pad-row
+    mask's check (`qsa_union_pd._pad_rows_check`). Raises RuntimeError on a mismatch; {} when no context runs the
+    union."""
     per = Q.RATIO * KV_SHARDS
     shapes = tuple((T, Cp) for Cp in sorted({union_pd_width(C // per) * per for C in contexts
                                              if union_pd_ok(C) or union_pd_split(C)}, reverse=True))
@@ -2765,7 +2786,7 @@ def union_pd_self_test(device, T: int, contexts, compile_fn=None, log=print, win
         return {}
     return _UPD.union_pd_self_test(device, shapes=shapes, shards=KV_SHARDS, kts=(UNION_PD_KT,), compile_fn=compile_fn,
                                    log=log, variant=UNION_PD_VARIANT, oob=UNION_PD_OOB, halves_mode="split",
-                                   windows=windows)
+                                   windows=windows, pad_rows=pad_rows, kv_dtype=kv_dtype)
 
 
 # plan 48: `prefill_front` in pieces for the engine's front stages (program.py `front_split`, the "op" granularity
