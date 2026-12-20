@@ -212,6 +212,8 @@ class FakePDPrefillEngine(FakeEngine):
 
     def _write(self, r, p, v, tok):
         gb = r.blocks[p // BLOCK]
+        if self._dq_gb:  # plan 126: a queued spill copy of gb must have launched (the scheduler's fences)
+            self._dq_check_write(r.group, gb)
         row = self.vals[r.group].setdefault(gb, [None] * BLOCK)
         if p % BLOCK == 0:
             row[:] = [None] * BLOCK
@@ -225,6 +227,12 @@ class FakePDPrefillEngine(FakeEngine):
         self.forwards.append(self._pw_forward(C))
         self._pw_between(between)
         return out, {}
+
+    CARRY_REGIONS = 16  # plan 172's pacing: the target's region launches when REGIONS is None
+
+    def prefill_region_count(self, C) -> int:
+        """Engine.prefill_region_count: the forward's region launches (plan 172's pacing)."""
+        return self.REGIONS if self.REGIONS is not None else self.CARRY_REGIONS
 
     def _ctx_bucket(self, n: int) -> int:
         return next((c for c in sorted(self.ecfg.context_buckets) if c >= n), max(self.ecfg.context_buckets))
@@ -355,6 +363,8 @@ class FakePDPrefillEngine(FakeEngine):
 
         n = import_chunks(c0 if host is None else host["c_h"], r.seq_len, self.kv_shards, self.EXPORT_CHUNK)
         b = dict(r=r, c0=c0, meta=meta, blocks=list(r.blocks), n=n, next=0, host=host)
+        if host is not None and self._dq_hb:  # plan 126: pd_export's read fence on the host rows
+            self._dq_fence_hb(r.group, host["hbs"])
         if host is not None:
             assert c0 % BLOCK == 0 and host["c_h"] % BLOCK == 0 and c0 < host["c_h"] < r.seq_len, (c0, host["c_h"])
             assert len(host["hbs"]) == (host["c_h"] - c0) // BLOCK, (c0, host["c_h"], len(host["hbs"]))
@@ -901,6 +911,7 @@ class FakePrefillPoolProfile(AgentXFP8Profile):
     restore_agree: bool = False
     restore_agree_wait_ms: float = 10.0
     restore_agree_verify: int = 0
+    spill_carry: bool = False  # PDPrefillProfile's plans 126 / 172 spill carry (pd_prefill_sched; False: main's)
 
     def engine_kwargs(self) -> dict:
         return dict(super().engine_kwargs(), impls={}, prefill_varlen="window", prefill_window=self.window,

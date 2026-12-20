@@ -25,6 +25,10 @@ Contract:
 - An exception in a job stops the worker. That job and every later one fail. The main thread's next `check` or
   `result` raises HostPlaneError with the worker's traceback, so a rank never runs on after a failed restore. It
   never hangs on one either: `result` gives up after `stall_s` and reports the worker's state.
+- A job that reads host-tier units (`reads_host_units`: the restore slices' reads, the census, the export's host
+  rows) is never urgent: HostKV.fence_read orders a reader after the spill puts queued before it by this FIFO rule
+  only, and plan 172's carried puts are normal jobs that an urgent reader would overtake. `submit` raises
+  HostPlaneError on such a job (a check of one attribute on urgent submits only; it never waits).
 """
 
 from __future__ import annotations
@@ -39,6 +43,18 @@ PLANE_STALL_S = 120.0  # a job not done this long after the main thread started 
 
 class HostPlaneError(RuntimeError):
     pass
+
+
+def reads_host_units(fn):
+    """Mark a job function that reads host-tier units: HostPlane refuses it as an urgent job (module docstring)."""
+    fn.reads_host_units = True
+    return fn
+
+
+def _check_urgent(plane: str, fn, name: str) -> None:
+    if getattr(fn, "reads_host_units", False):
+        raise HostPlaneError(f"{plane}: {name} reads host units and was submitted urgent; it would run ahead of the "
+                             f"normal spill puts queued before it (HostKV.fence_read's order)")
 
 
 class Job:
@@ -70,6 +86,8 @@ class HostPlane:
 
     # ---------------------------------------------------------------------------------------- main thread
     def submit(self, fn, *args, name: str = "job", urgent: bool = False) -> Job:
+        if urgent:
+            _check_urgent(self.name, fn, name)
         job = Job(fn, args, name)
         with self.cv:
             if self.closed:
@@ -86,6 +104,8 @@ class HostPlane:
     def submit_job(self, job: Job, urgent: bool = False) -> Job:
         """Queue a Job made earlier (plan 133: a restore slice's H2D copies, queued by the pool thread that read its
         rows). A job queued after `close` is failed, not run (its stager is gone)."""
+        if urgent:
+            _check_urgent(self.name, job.fn, job.name)
         with self.cv:
             if self.closed:
                 job.error = (HostPlaneError(f"{self.name}: closed before {job.name} was queued"), "")

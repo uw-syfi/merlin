@@ -586,6 +586,9 @@ class HostTier:
         # (hold_export / release_export): never a victim, a prune target or a no-drop replacement, and counted in a
         # spill's worst case like the held restores
         self.exporting: list[HostEntry] = []
+        # plans 126 / 172 (the P/D prefill scheduler sets it with the pool profile's spill_carry): the spill causes
+        # whose KV gathers the rank queues (io.host_spill(..., defer=True)); every decision and record here is the same
+        self.defer_causes: frozenset = frozenset()
         # plan 167 (PrefixCache.relink_on): verify samples' blocks -> the twin a skipped relink would have linked
         # (None: no samples); vstats: the trie's relink counters
         self.verify: dict | None = None
@@ -835,7 +838,10 @@ class HostTier:
             self._changed("add" if new_entry else "any", he)
         assert all(u <= self.cap_units for u in self.used), (self.used, self.cap_units)
         if pairs or state is not None:
-            self.io.host_spill(self.group, pairs, state)
+            if cause in self.defer_causes:  # plans 126 / 172: the gathers queue (the io's fences keep the bytes)
+                self.io.host_spill(self.group, pairs, state, defer=True)
+            else:
+                self.io.host_spill(self.group, pairs, state)
         if dups:  # after the spill's copies: a host-plane worker runs its jobs in order
             sid = cen.sample()
             if sid is not None:

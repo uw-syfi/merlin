@@ -43,7 +43,7 @@ import numpy as np
 import torch
 
 from . import host_codec
-from .host_plane import HostPlane
+from .host_plane import HostPlane, reads_host_units
 
 HOST_KV_KINDS = ("k", "v", "comp", "raw")  # per QSA layer: every pool row of a block
 HOST_KV_KINDS_NORAW = ("k", "v", "comp")  # EngineConfig.host_kv_raw False: no raw-key ring rows (plan 62)
@@ -75,6 +75,120 @@ SPILL_INFLIGHT = 32
 
 def async_restore_enabled(env=None) -> bool:
     return (os.environ if env is None else env).get(ASYNC_RESTORE_ENV, "0") == "1"
+
+
+# Plan 126's queue with plan 172's carry (E2E15 j796's FLASHNEXT_SPILL_DEFER=carry with the budget, the cap, the gate
+# and the yield at their defaults, folded: the P/D prefill pools' spill_carry, pd_prefill_sched "Spill carry"; it needs
+# plan 87 stage 2's spill worker): the boundary's spill decisions, units and entries stay where they are; only the KV
+# chunks' gather launches of the proactive and evict spills (and so their worker puts) wait in a queue
+# (HostKV._deferred, `spill(defer=True)`). Fences keep every byte: a launch that writes a queued chunk's blocks
+# launches that chunk first (fence_write, W: the forward's segments, the restore scatters; fill flushes everything), a
+# reader of a queued chunk's host blocks launches it first (fence_read, R: a restore's staging, the census compare,
+# plan 96's export rows), and a free cancels the queued chunks' freed blocks (free_ids, F). The state gathers always
+# launch at the decision (a slot is rewritten by too many launches to fence). A queued chunk carries across steps
+# until a between piece launches it, oldest first, at a paced budget (SPILL_CARRY_BLOCKS local blocks per step, at
+# most one chunk per piece, spread over the step's launch loop), or a fence does. Above SPILL_CARRY_MAX queued local
+# blocks a piece also launches the excess (SPILL_DEFER_PIECE chunks at most, room permitting, never waiting); only
+# above twice that does a step's end launch the oldest ones down to SPILL_CARRY_MAX, waiting for room (the valve). A
+# step without a launch loop launches its budget (never waiting), the whole queue when the pool is idle; flush_spills
+# (fill, self-tests, a detach, shutdown) launches it all. Each chunk keeps its decision step (`carry_step`, the
+# scheduler's boundary): its age at launch is counted (`carry_stats`).
+# The gate: a launch-loop piece launches within the budget only right after a lagged wait that blocked (LagWaits: the
+# device was ahead of the launch thread, with prefill_wait_lag regions queued), never on a wait an earlier piece saw;
+# above SPILL_CARRY_MAX nothing changes, nor do the fences. The launch thread's exposed carry time (CarryExposure): a
+# piece is hidden when one of the next prefill_wait_lag lagged waits blocks, else (or when the step ends first) its
+# wall counts, and every launch outside the pieces counts.
+# The yield (on, as j796 served it): the puts of chunks the pump and the valve launch go to the host-plane worker
+# at normal priority, behind the restore slices it stages (a decision's and a fence's puts stay urgent). The stage-0
+# replay at served costs: urgent carried puts held the next step's restore slices back (the step-end restore drain
+# +10-23 ms per step). The bytes do not change; the counter is defer_stats `yielded`. Every reader still runs after
+# the puts of the blocks it reads: the worker's restore slices and census jobs are normal jobs submitted after the
+# launch (FIFO within a class) or behind a fence's urgent launch, the export rows wait for the puts on their own thread
+# (fence_read put=True), a free waits for them, and host block ids never repeat (the tiers' counters).
+# Plan 126's own modes ("proactive", "all": the step's end launched the whole queue) were never served; not here.
+SPILL_DEFER_PIECE = 2  # queued chunks a piece launches at most above SPILL_CARRY_MAX (room permitting)
+SPILL_CARRY_BLOCKS = 512  # local blocks per rank a step's pieces launch (j796's FLASHNEXT_SPILL_CARRY_BLOCKS)
+SPILL_CARRY_MAX = 4096  # queued local blocks per rank (j796's FLASHNEXT_SPILL_CARRY_MAX)
+LAG_WAIT_BLOCK_S = 0.5e-3  # a lagged wait longer than this blocked (a finished region's readback: 0.07-0.2 ms)
+CARRY_AGES = 64  # carry_stats' age histogram: launches at ages 0 .. CARRY_AGES - 1 steps, the last bin for older
+
+
+class LagWaits:
+    """Plan 172: the launch thread's lagged waits (Engine.run_regions installs `wrap` when the scheduler sets
+    eng.wait_meter: the carry only), numbered from 1; the blocking ones (longer than LAG_WAIT_BLOCK_S) remembered.
+    The carry's gate reads the latest (`last_blocked`, new since a piece's previous look: `n`), its exposure the
+    blocking ones after a piece (`blocked_in`)."""
+
+    KEEP = 1024  # blocking waits remembered (a step has ~80 waits; a piece's window is resolved by its step's end)
+
+    def __init__(self, block_s: float = LAG_WAIT_BLOCK_S):
+        self.block_s = block_s
+        self.n = 0  # waits so far
+        self.blocking = 0  # of them, blocking
+        self.last_blocked = False
+        self.blocked = collections.deque(maxlen=self.KEEP)  # the blocking waits' numbers, ascending
+
+    def note(self, s: float) -> None:
+        """One wait of s seconds."""
+        self.n += 1
+        b = s > self.block_s
+        self.last_blocked = b
+        if b:
+            self.blocking += 1
+            self.blocked.append(self.n)
+
+    def wrap(self, wait):
+        def metered(x, _wait=wait, _t=time.perf_counter):
+            t = _t()
+            try:
+                _wait(x)
+            finally:
+                self.note(_t() - t)
+
+        return metered
+
+    def blocked_in(self, a: int, b: int) -> bool:
+        """A blocking wait numbered in (a, b]."""
+        for x in reversed(self.blocked):
+            if x <= a:
+                return False
+            if x <= b:
+                return True
+        return False
+
+
+class CarryExposure:
+    """Plan 172: one step's carry pieces on the launch thread, hidden or exposed. A piece (`call`: the wait count
+    after it, its wall) is hidden when one of the next `lag` lagged waits blocks: those waits are on regions launched
+    before the piece, so the device was still busy past every launch the piece delayed and the thread's timeline after
+    that wait does not depend on it; it is exposed (its whole wall: an upper bound) when `lag` waits pass without one,
+    or when the step ends first (`resolve(end=True)`)."""
+
+    def __init__(self, meter: LagWaits, lag: int):
+        self.m, self.lag = meter, max(0, int(lag))  # lag 0 (every wait on the region just launched): all exposed
+        self.open = collections.deque()  # (wait count after the piece, wall s), oldest first
+        self.calls = 0
+        self.wall_s = self.hidden_s = self.exposed_s = self.launch_s = 0.0
+
+    def call(self, n0: int, wall_s: float, launch_s: float = 0.0) -> None:
+        """A piece that ended at wait count n0 after wall_s seconds (launch_s of it inside the store's launches)."""
+        self.calls += 1
+        self.wall_s += wall_s
+        self.launch_s += launch_s
+        self.open.append((n0, wall_s))
+        self.resolve()
+
+    def resolve(self, end: bool = False) -> None:
+        m, lag = self.m, self.lag
+        while self.open:
+            n0, w = self.open[0]
+            if m.blocked_in(n0, n0 + lag):
+                self.hidden_s += w
+            elif end or m.n >= n0 + lag:
+                self.exposed_s += w
+            else:
+                return  # (a later piece's window starts no earlier: unresolved too)
+            self.open.popleft()
 
 
 # Plan 57 Job F (j288's minor faults). The spill's device -> host read lands in one reused buffer per tier: `.cpu()`
@@ -243,6 +357,29 @@ class HostKV:
         self.stats = dict(spill_blocks=0, spill_states=0, fill_blocks=0, fill_states=0, spill_bytes=0, fill_bytes=0,
                           spill_s=0.0, fill_s=0.0, units_peak=0, spill_async_chunks=0, spill_async_states=0,
                           spill_wait_s=0.0, spill_waits=0, spill_worker_s=0.0)
+        # plan 126 (the spill carry, module note): the queued spill chunks, in decision order: seq -> [seq, lbs, hbs,
+        # units, decision step] (their units taken and `blocks` set at the decision, as a launched chunk's), indexed by
+        # local block (the write fences') and host block (the read fences' and the frees'); defer_on: the scheduler
+        # turned the queue on
+        self._deferred: dict = {}
+        self._dq_lb: dict = {}
+        self._dq_hb: dict = {}
+        self._dq_seq = 0
+        self.defer_on = False
+        self.defer_stats = dict(chunks=0, blocks=0, pumped=0, fenced_w=0, fenced_r=0, ended=0, flushed=0,
+                                cancelled_blocks=0, postponed=0, fence_waits=0, fence_wait_s=0.0, end_waits=0,
+                                end_wait_s=0.0, queued_max=0, valve=0, launch_s=0.0, yielded=0)
+        # plan 172 (the carry): the queued local blocks, the step clock (`carry_step`; a queued chunk's 5th field is
+        # its decision's), the launches by age in steps (CARRY_AGES bins) and the carry's own counters: chunks (and
+        # their blocks) launched in a later step than their decision, the queue's peak in local blocks, the steps
+        # ticked (the valve's launches are defer_stats' `valve`, its waits among the end waits; launch_s: the launch
+        # thread's wall in every launch of a queued chunk, whatever launched it, waits for room included; carry_yield:
+        # the pump's and the valve's puts at normal priority, counted in `yielded`)
+        self.carry_yield = False
+        self._dq_n = 0
+        self._dq_step = 0
+        self.carry_ages = [0] * CARRY_AGES
+        self.carry_counts = dict(carried=0, carried_blocks=0, queued_blocks_max=0, steps=0)
         # plan 99's census (service/prefix_cache.HostCensus): byte comparisons of sampled duplicate blocks with their
         # twins, run on a host-plane worker: the jobs not done yet (dict ids / stale / done: a free of one of a job's
         # blocks marks it stale and never waits for it), the results (group, sample id, blocks (or a code < 0),
@@ -364,12 +501,13 @@ class HostKV:
         return torch.cat([f.cpu().view(torch.uint8) for f in dev], dim=1).clone()
 
     # ---------------------------------------------------------------------------------------------- spill
-    def spill(self, pairs, state=None, bank: bool = False) -> None:
+    def spill(self, pairs, state=None, bank: bool = False, defer: bool = False) -> None:
         """pairs: [(global block, hb)] (other shards' blocks are skipped); state: (row, hs) of the state slot (or
         snapshot-bank entry when bank) to keep. With a host-plane worker (plan 87 stage 2, not for the bank): the
-        gathers are launched here and the worker reads them back and puts them (`_spill_async`)."""
+        gathers are launched here and the worker reads them back and puts them (`_spill_async`). defer (plans 126 /
+        172, with the worker only): the KV chunks are queued instead of launched (`_defer_chunk`)."""
         if self.plane is not None:
-            return self._spill_async(pairs, state, bank=bank)
+            return self._spill_async(pairs, state, bank=bank, defer=defer)
         self.flush_spills()
         t0 = time.perf_counter()
         own = [(lb, hb) for gb, hb in pairs if (lb := self._own(gb)) is not None]
@@ -406,17 +544,27 @@ class HostKV:
         self.stats["spill_s"] += time.perf_counter() - t0
 
     # ---- plan 87 stage 2: spills read back and put by the host-plane worker
-    def _spill_async(self, pairs, state=None, bank: bool = False) -> None:
+    def _spill_async(self, pairs, state=None, bank: bool = False, defer: bool = False) -> None:
         """The launch thread's half of a spill: the units and the entries' bookkeeping now (the entries are pending
         until their job is done: every reader of the store waits for them, `flush_spills`; a threaded restore's job
         runs after them on the same worker), each chunk's gather launch, its job (urgent) for the worker: the
         readback into the worker's landing buffer and the arena / codec put. The gather reads its blocks before any
-        later launch writes them (a core runs its executions in order), so the blocks may be reused at once."""
+        later launch writes them (a core runs its executions in order), so the blocks may be reused at once.
+        defer (plans 126 / 172): each KV chunk's units and entries now, its launch queued (`_defer_chunk`); the fences
+        keep the gather ahead of any launch that writes its blocks. The state's gather launches here either way."""
         t0 = time.perf_counter()
         own = [(lb, hb) for gb, hb in pairs if (lb := self._own(gb)) is not None]
         C = self.chunk
         for i in range(0, len(own), C):
             part = own[i:i + C]
+            if defer:
+                units = self._take(len(part))
+                hbs = [hb for _, hb in part]
+                for hb, u in zip(hbs, units):
+                    assert hb not in self.blocks, hb
+                    self.blocks[hb] = u
+                self._defer_chunk([lb for lb, _ in part], hbs, units)
+                continue
             idx = torch.tensor([lb for lb, _ in part] + [0] * (C - len(part)), dtype=torch.int64)
             self._spill_room()
             dev = self._gather_kv(self.to_dev(idx))
@@ -425,8 +573,7 @@ class HostKV:
             for hb, u in zip(hbs, units):
                 assert hb not in self.blocks, hb
                 self.blocks[hb] = u
-            job = self.plane.submit(_spill_put_kv, self, dev, idx, hbs, units,
-                                    name=f"spill chunk ({len(part)} blocks)", urgent=True)
+            job = self._submit_kv(dev, idx, hbs, units, f"spill chunk ({len(part)} blocks)")
             self._spills.append((job, hbs, None))
             self.stats["spill_async_chunks"] += 1
         self.stats["spill_blocks"] += len(own)
@@ -470,7 +617,14 @@ class HostKV:
             self._retire_one()
 
     def flush_spills(self) -> None:
-        """Wait for every spill job (before any read of the store on this thread, a free, or a detach)."""
+        """Wait for every spill job (before any read of the store on this thread, a free, or a detach); plan 126: the
+        queued chunks are launched first."""
+        if self._deferred:
+            self._launch_all("flushed")
+        self._wait_spills()
+
+    def _wait_spills(self) -> None:
+        """Wait for every launched spill job (plan 126: the queued chunks stay queued)."""
         if self._spills:
             t = time.perf_counter()
             while self._spills:
@@ -479,14 +633,231 @@ class HostKV:
             self.stats["spill_waits"] += 1
 
     def pending_ids(self) -> tuple[set, set]:
-        """(hbs, hss) of the spills not put yet."""
+        """(hbs, hss) of the spills not put yet (plan 126: the queued chunks' too)."""
         self._retire_spills()
-        hbs, hss = set(), set()
+        hbs, hss = set(self._dq_hb), set()
         for _, b, s in self._spills:
             hbs.update(b)
             if s is not None:
                 hss.add(s)
         return hbs, hss
+
+    def _submit_kv(self, dev, idx, hbs, units, name, urgent: bool = True):
+        """A launched spill chunk's worker job: the readback and put. urgent: ahead of the worker's restore slices
+        (plan 172's yield: False for a carried chunk's)."""
+        return self.plane.submit(_spill_put_kv, self, dev, idx, hbs, units, name=name, urgent=urgent)
+
+    # ---- plan 126: the queued spill gathers (the spill carry, module note)
+    def _defer_chunk(self, lbs: list, hbs: list, units: list) -> None:
+        self._dq_seq += 1
+        rec = [self._dq_seq, lbs, hbs, units, self._dq_step]
+        self._deferred[rec[0]] = rec
+        for lb in lbs:
+            self._dq_lb.setdefault(lb, []).append(rec)
+        for hb in hbs:
+            assert hb not in self._dq_hb, hb
+            self._dq_hb[hb] = rec
+        self._dq_n += len(lbs)
+        ds = self.defer_stats
+        ds["chunks"] += 1
+        ds["blocks"] += len(lbs)
+        ds["queued_max"] = max(ds["queued_max"], len(self._deferred))
+        cc = self.carry_counts
+        cc["queued_blocks_max"] = max(cc["queued_blocks_max"], self._dq_n)
+
+    def deferred_chunks(self) -> int:
+        """Queued spill chunks (not launched yet)."""
+        return len(self._deferred)
+
+    def queued_blocks(self) -> int:
+        """Plan 172: the queued chunks' local blocks."""
+        return self._dq_n
+
+    def _unindex(self, rec) -> None:
+        del self._deferred[rec[0]]
+        self._dq_n -= len(rec[1])
+        for lb in rec[1]:
+            lst = self._dq_lb.get(lb)
+            if lst is not None:
+                lst[:] = [r for r in lst if r is not rec]
+                if not lst:
+                    del self._dq_lb[lb]
+        for hb in rec[2]:
+            if self._dq_hb.get(hb) is rec:
+                del self._dq_hb[hb]
+
+    def _room(self) -> bool:
+        """The in-flight cap has room for one more spill job now (done jobs retired first; never waits)."""
+        self._retire_spills()
+        return len(self._spills) < SPILL_INFLIGHT
+
+    def _launch_deferred(self, rec, why: str, wait: bool) -> bool:
+        """Launch queued chunk rec's gather and submit its put (urgent), as `_spill_async` does at the decision. wait:
+        for room (counted as a fence or end wait), else False when there is none (not launched). Its wall on this
+        thread, waits included, adds to defer_stats launch_s (plan 172: the pump's cost, every path). Plan 172's
+        yield (carry_yield): a pumped or valve launch's put goes at normal priority, behind restore slices."""
+        t_in = time.perf_counter()
+        try:
+            return self._launch_deferred_at(rec, why, wait)
+        finally:
+            self.defer_stats["launch_s"] += time.perf_counter() - t_in
+
+    def _launch_deferred_at(self, rec, why: str, wait: bool) -> bool:
+        ds = self.defer_stats
+        if wait:
+            self._retire_spills()
+            if len(self._spills) >= SPILL_INFLIGHT:
+                t = time.perf_counter()
+                self._spill_room()
+                d = time.perf_counter() - t
+                k = "end" if why in ("ended", "flushed", "valve") else "fence"
+                ds[f"{k}_waits"] += 1
+                ds[f"{k}_wait_s"] += d
+        elif not self._room():
+            return False
+        self._unindex(rec)
+        _, lbs, hbs, units, step = rec
+        ds[why] += 1
+        if not hbs:  # every block of it was freed (cancelled)
+            return True
+        age = self._dq_step - step  # plan 172: steps since its decision (0 unless the scheduler ticks carry_step)
+        self.carry_ages[min(age, CARRY_AGES - 1)] += 1
+        if age:
+            self.carry_counts["carried"] += 1
+            self.carry_counts["carried_blocks"] += len(lbs)
+        t0 = time.perf_counter()
+        C = self.chunk
+        idx = torch.tensor(lbs + [0] * (C - len(lbs)), dtype=torch.int64)
+        dev = self._gather_kv(self.to_dev(idx))
+        urgent = not (self.carry_yield and why in ("pumped", "valve"))
+        if not urgent:
+            ds["yielded"] += 1
+        job = self._submit_kv(dev, idx, hbs, units, f"spill chunk ({len(lbs)} blocks, deferred)", urgent=urgent)
+        self._spills.append((job, hbs, None))
+        self.stats["spill_async_chunks"] += 1
+        self.stats["spill_s"] += time.perf_counter() - t0
+        return True
+
+    def _launch_all(self, why: str) -> None:
+        while self._deferred:
+            self._launch_deferred(next(iter(self._deferred.values())), why, wait=True)
+
+    def drain_deferred(self) -> None:
+        """Launch every queued chunk, waiting for room as a boundary spill would (plan 172: a step of an idle pool)."""
+        if self._deferred:
+            self._launch_all("ended")
+
+    # ---- plan 172: the carry
+    def carry_step(self) -> None:
+        """A step boundary (the scheduler's, before its admission): the queued chunks' age clock."""
+        self._dq_step += 1
+        self.carry_counts["steps"] += 1
+
+    def pump_carry(self, max_n: int) -> int:
+        """A carry piece: launch up to max_n queued chunks, oldest first, while the in-flight cap has room (never
+        waits). Returns the local blocks launched."""
+        n = b = 0
+        while self._deferred and n < max_n and self._room():
+            rec = next(iter(self._deferred.values()))
+            b += len(rec[1])
+            self._launch_deferred(rec, "pumped", wait=False)
+            n += 1
+        return b
+
+    def valve(self, keep: int) -> int:
+        """The carry's valve (a step's end with more than twice SPILL_CARRY_MAX queued): launch the oldest queued
+        chunks, waiting for room, until at most `keep` local blocks stay queued. Returns the chunks launched."""
+        n = 0
+        while self._deferred and self._dq_n > keep:
+            self._launch_deferred(next(iter(self._deferred.values())), "valve", wait=True)
+            n += 1
+        return n
+
+    def carry_stats(self) -> dict:
+        """The carry's counters, the queue now (chunks, local blocks, the oldest chunk's age in steps) and the
+        launches' ages in steps (p50, p90, p99, max; the launch of a chunk whose blocks were all freed is not
+        counted)."""
+        ages, n = self.carry_ages, sum(self.carry_ages)
+
+        def q(f):
+            if not n:
+                return None
+            k, c = max(1, -(-int(round(f * n * 1000)) // 1000)), 0
+            for a, m in enumerate(ages):
+                c += m
+                if c >= k:
+                    return a
+            return len(ages) - 1
+
+        oldest = self._dq_step - next(iter(self._deferred.values()))[4] if self._deferred else None
+        return dict(self.carry_counts, queued=len(self._deferred), queued_blocks=self._dq_n, oldest_age=oldest,
+                    launches=n, age_p50=q(0.5), age_p90=q(0.9), age_p99=q(0.99),
+                    age_max=max((a for a, m in enumerate(ages) if m), default=None))
+
+    def fence_write(self, lbs, wait: bool = True) -> bool:
+        """Before a launch that writes local blocks lbs: launch the queued chunks that read any of them, in decision
+        order (the gather then precedes the write on the core). wait=False: without room, stop and return False
+        (the caller postpones its launch); True when no queued chunk reads lbs any more."""
+        if not self._deferred:
+            return True
+        recs = {}
+        idx = self._dq_lb
+        for lb in lbs:
+            lst = idx.get(lb)
+            if lst:
+                for r in lst:
+                    recs[r[0]] = r
+        if not recs:
+            return True
+        for seq in sorted(recs):
+            if not self._launch_deferred(recs[seq], "fenced_w", wait=wait):
+                self.defer_stats["postponed"] += 1
+                return False
+        return True
+
+    def fence_read(self, hbs, put: bool = False) -> None:
+        """Before a reader of host blocks hbs: launch the queued chunks that hold any of them (waiting for room).
+        Their puts are urgent; a chunk that the pump or the valve launched before (plan 172's yield) has its put
+        queued as a normal job already. Either way a normal job of the same worker submitted after this runs after
+        them (urgent jobs first, each class in submission order), so a reader's job is never urgent
+        (host_plane.reads_host_units: HostPlane.submit refuses one). put (a reader on another thread, plan 96's
+        export rows): also wait for those puts."""
+        if self._deferred:
+            recs = {}
+            idx = self._dq_hb
+            for hb in hbs:
+                r = idx.get(hb)
+                if r is not None:
+                    recs[r[0]] = r
+            for seq in sorted(recs):
+                self._launch_deferred(recs[seq], "fenced_r", wait=True)
+        if put and self._spills:
+            pb, _ = self.pending_ids()
+            if not pb.isdisjoint(hbs):
+                self._wait_spills()
+
+    def _cancel_deferred(self, hbs) -> None:
+        """free_ids: drop freed host blocks from the queued chunks (never read back; a chunk left empty goes)."""
+        idx = self._dq_hb
+        n = 0
+        for hb in hbs:
+            rec = idx.pop(hb, None)
+            if rec is None:
+                continue
+            i = rec[2].index(hb)
+            lb = rec[1].pop(i)
+            rec[2].pop(i)
+            rec[3].pop(i)
+            self._dq_n -= 1
+            lst = self._dq_lb.get(lb)
+            if lst is not None:
+                lst[:] = [r for r in lst if r is not rec]
+                if not lst:
+                    del self._dq_lb[lb]
+            n += 1
+            if not rec[2]:
+                del self._deferred[rec[0]]
+        self.defer_stats["cancelled_blocks"] += n
 
     def _d2h_rows(self, dev) -> torch.Tensor:
         """A spill chunk's gathered rows (device [chunk, unit_elems] or per-dtype tuple) on the host as uint8
@@ -719,10 +1090,12 @@ class HostKV:
         self.stats["fill_s"] += time.perf_counter() - t0
 
     def free_ids(self, hbs, hss) -> None:
+        if self._deferred:  # plan 126: a queued chunk's freed blocks are never read back
+            self._cancel_deferred(hbs)
         if self._spills:  # an entry whose put is still on the worker: wait for it first
             pb, ps = self.pending_ids()
             if ps.intersection(hss) or pb.intersection(hbs):
-                self.flush_spills()
+                self._wait_spills()  # (plan 126: the other queued chunks stay queued)
         if self._cjobs:  # plan 99: a census comparison not done yet that reads one of these blocks is void
             self._census_stale(hbs)
         units = []
@@ -754,6 +1127,8 @@ class HostKV:
             self.census_out.append((group, sid, -1, 0, 0))
             return
         ids = [x for p in own for x in p]
+        if self._deferred:  # plan 126: the queued chunks of these blocks launch first (their puts run before it)
+            self.fence_read(ids)
         ctx = dict(ids=set(ids), stale=False, done=False)
         try:
             plane.submit(_census_cmp, self, ctx, group, sid, self.restore_src(ids), len(own),
@@ -1009,7 +1384,119 @@ class HostKV:
             raise RuntimeError(f"host codec self-test failed: {bad[0]}")
         return out
 
+    def carry_self_test(self, free_local: list[int], fill_b, steps: int = 3) -> dict:
+        """Plan 172's startup self-test (the spill carry; the spill worker attached, plan 87 stage 2): four
+        chunks of random bytes in blocks a, b, d, then queued spills of a, b and d carried across `steps` step
+        boundaries; every way a carried chunk launches must bring its bytes back exactly: the write fence (a restore
+        into a overwrites it with other bytes: a's gather first), the pump (b), the read fence (a restore from d's
+        host blocks into blocks e: d's gather and put first), the valve (new spills of a and b, launched waiting),
+        and a free of queued blocks cancels them (never read back). Every launch's age is checked. Raises
+        RuntimeError on any mismatch; leaves the store empty, the blocks zeroed and the counters as they were.
+        fill_b(pairs): the restores, through the RestoreStager path whose fences these are (RestoreStager.fill_now
+        of the stager whose worker the spills use)."""
+        assert self.plane is not None, "the carry self-test needs the spill worker (plan 87 stage 2)"
+        C, S = self.chunk, self.shards
+        assert len(free_local) >= 4 * C and len(set(free_local)) == len(free_local) and 0 not in free_local
+        assert not self._deferred, "the carry self-test runs on an empty queue"
+        gen = torch.Generator().manual_seed(1720)
 
+        def rnd():
+            x = torch.randint(0, 256, (C, self.unit_bytes), dtype=torch.uint8, generator=gen)
+            off = 0
+            for g, nb in zip(self.kv_groups, self.kv_parts):
+                part = x[:, off:off + nb].contiguous()
+                _sanitize_finite_u8(part, g[0].dtype)
+                x[:, off:off + nb] = part
+                off += nb
+            return x
+
+        ra, rb, rd, ra2 = rnd(), rnd(), rnd(), rnd()
+        la, lb, ld, le = (free_local[k * C:(k + 1) * C] for k in range(4))
+        ga, gb, gd, ge = ([x * S + self.shard for x in blk] for blk in (la, lb, ld, le))
+        saved = (dict(self.defer_stats), dict(self.carry_counts), list(self.carry_ages), self._dq_step,
+                 dict(self.stats), dict(self.codec.stats) if self.codec is not None else None)
+        ids = iter(range(-1 - 16 * C, -1 - 32 * C, -1))  # private negative ids (below the other self-tests')
+
+        def stored(rows):
+            hbs = [next(ids) for _ in range(C)]
+            units = self._take(C)
+            if self.codec is not None:
+                self.codec.put("b", hbs, rows.numpy())
+            else:
+                self.arena[torch.tensor(units, dtype=torch.int64)] = rows
+            for hb, u in zip(hbs, units):
+                self.blocks[hb] = u
+            return hbs
+
+        out, bad = {}, []
+        t0 = time.perf_counter()
+        src = [stored(r) for r in (ra, rb, rd, ra2)]
+        for hbs, g in zip(src[:3], (ga, gb, gd)):
+            self.fill(list(zip(hbs, g)))
+        hq = {k: [next(ids) for _ in range(C)] for k in ("a", "b", "d", "e", "a3", "b3", "x")}
+        a0 = list(self.carry_ages)
+        self.spill(list(zip(ga, hq["a"])), defer=True)
+        self.spill(list(zip(gb, hq["b"])), defer=True)
+        self.spill(list(zip(gd, hq["d"])), defer=True)
+        if len(self._deferred) != 3 or self._dq_n != 3 * C:
+            bad.append(f"queue after three deferred spills: {len(self._deferred)} chunks, {self._dq_n} blocks")
+        for _ in range(steps):
+            self.carry_step()
+        ds0 = dict(self.defer_stats)
+        fill_b(list(zip(src[3], ga)))  # the write fence: a's queued gather before the overwrite
+        if self.pump_carry(1) != C:  # the pump: the oldest left, b
+            bad.append("the carry pump launched no chunk")
+        fill_b(list(zip(hq["d"], ge)))  # the read fence: d's gather and put before the restore reads
+        self.spill(list(zip(ge, hq["e"])))  # (launched at once: e's bytes are d's)
+        self.spill(list(zip(ga, hq["x"])), defer=True)  # a free cancels a queued chunk: never read back
+        self.free_ids(hq["x"], [])
+        self.spill(list(zip(ga, hq["a3"])), defer=True)  # the valve: launched, waiting for room
+        self.spill(list(zip(gb, hq["b3"])), defer=True)
+        if self.valve(0) != 2 or self._deferred or self._dq_n:
+            bad.append(f"the valve left {len(self._deferred)} chunks ({self._dq_n} blocks) queued")
+        self.flush_spills()
+        d = {k: self.defer_stats[k] - ds0[k] for k in ("fenced_w", "pumped", "fenced_r", "valve", "cancelled_blocks")}
+        if d != dict(fenced_w=1, pumped=1, fenced_r=1, valve=2, cancelled_blocks=C):
+            bad.append(f"launch paths taken {d}, want one write fence, one pump, one read fence, two valve launches, "
+                       f"{C} cancelled blocks")
+        ages = [n - m for n, m in zip(self.carry_ages, a0)]
+        if ages[min(steps, CARRY_AGES - 1)] != 3 or ages[0] != 2:
+            bad.append(f"launch ages {[(a, n) for a, n in enumerate(ages) if n]}, want 3 at {steps} steps, 2 at 0")
+        out.update(paths=d, steps=steps)
+        for name, hbs, want in (("write-fenced a", hq["a"], ra), ("pumped b", hq["b"], rb),
+                                ("read-fenced d", hq["d"], rd), ("restored from d", hq["e"], rd),
+                                ("valve a", hq["a3"], ra2), ("valve b", hq["b3"], rb)):
+            got = self._get_rows(hbs)
+            if not torch.equal(got, want):
+                n = int((got != want).any(dim=1).sum())
+                bad.append(f"kv {name}: {n} of {C} blocks differ; first row want {want[0, :16].tolist()} got "
+                           f"{got[0, :16].tolist()}")
+        self.free_ids([hb for hbs in src for hb in hbs] + [hb for k, hbs in hq.items() if k != "x" for hb in hbs], [])
+        z_cpu = self._kv_cpu_payload(torch.zeros((C, self.unit_bytes), dtype=torch.uint8))
+        zeros = self._kv_to_dev(z_cpu, hold=True)
+        for blocks in (la, lb, ld, le):  # leave the blocks as fresh pools are: zeros
+            if isinstance(zeros, list):
+                self._hold.extend(zeros)
+            else:
+                self._hold.append(zeros)
+            self._sync(self._scatter_kv(self._i64(blocks), zeros))
+        assert self.units_used == 0 and not self.blocks and not self._deferred and not self._dq_lb and not self._dq_hb
+        for now, was in ((self.defer_stats, saved[0]), (self.carry_counts, saved[1]), (self.stats, saved[4]),
+                         (self.codec.stats if self.codec is not None else None, saved[5])):
+            if now is not None:  # in place (holders of these dicts keep them)
+                now.clear()
+                now.update(was)
+        self.carry_ages[:] = saved[2]
+        self._dq_step = saved[3]
+        out["ms"] = round(1e3 * (time.perf_counter() - t0), 3)
+        if bad:
+            for m in bad:
+                self.log(f"host tier carry self-test MISMATCH: {m}")
+            raise RuntimeError(f"host tier carry self-test failed: {bad[0]}")
+        return out
+
+
+@reads_host_units
 def _stage_kv(h: HostKV, bufs: list, hi: list, slot: int, n: int, src, idx: torch.Tensor):
     """The host-plane worker's half of a kv restore slice: the chunk's host units into staging slot `slot` (zeros
     after its n rows), then the H2D copies of the slot and its index tensor. Returns (idx on the device, rows on the
@@ -1028,6 +1515,7 @@ def _stage_kv(h: HostKV, bufs: list, hi: list, slot: int, n: int, src, idx: torc
     return idx_d, (dev if h._kv_single else (dev, cpu)), t1 - t0, time.perf_counter() - t1
 
 
+@reads_host_units
 def _stage_state(h: HostKV, src, si: torch.Tensor, buf: torch.Tensor | None = None):
     """The worker's half of a state slice: the state's bytes into a pooled buffer (or fresh buffer when None; held
     until the scatter that reads its copies was waited on) split per slot dtype group, then their H2D copies and the
@@ -1080,6 +1568,7 @@ def _put_rows_kv(h: HostKV, rows: torch.Tensor, hbs: list, units: list) -> None:
         h.arena[torch.tensor(units, dtype=torch.int64)] = rows[:n]
 
 
+@reads_host_units
 def _census_cmp(h: HostKV, ctx: dict, group: int, sid: int, src, n: int) -> None:
     """The worker's census comparison (plan 99): n (new, twin) block pairs, `src` their sources in pair order
     (restore_src), read two rows at a time and compared byte for byte. Never raises (a failure would stop the
@@ -1200,6 +1689,8 @@ class RestoreStager:
         group whose request the restore is for (plan 111's tally, `added_by`)."""
         h = self.h
         own = [(hb, lb) for hb, gb in pairs if (lb := h._own(gb)) is not None]
+        if h._deferred:  # plan 126: queued spill chunks of these blocks launch first (their urgent puts run first)
+            h.fence_read([hb for hb, _ in own])
         for i in range(0, len(own), h.chunk):
             part = own[i:i + h.chunk]
             idx = torch.tensor([lb for _, lb in part] + [0] * (h.chunk - len(part)), dtype=torch.int64)
@@ -1387,7 +1878,12 @@ class RestoreStager:
             did += 1
         self._feed()
         n = len(self.staging)  # every finished slice (a launch each)
+        h = self.h
         while n > 0 and self.staging and self.staging[0][1].done:
+            if h._deferred and self.staging[0][0] == "kv":  # plan 126: its blocks' queued spill gathers first; no
+                k, idx = self.staging[0][3]  # room: the slice waits for a later piece (or the drain), in order
+                if not h.fence_write(idx[:k].tolist(), wait=False):
+                    break
             kind, job, slot, meta = self.staging.popleft()
             self._launch(kind, slot, meta, self.plane.result(job))
             n -= 1
@@ -1414,6 +1910,12 @@ class RestoreStager:
         self._feed()
         if not self.staging:
             return deadline is None or not self.q
+        if self.h._deferred and self.staging[0][0] == "kv":  # plan 126: its blocks' queued spill gathers first
+            k, idx = self.staging[0][3]
+            if deadline is None or time.perf_counter() < deadline:
+                self.h.fence_write(idx[:k].tolist())
+            elif not self.h.fence_write(idx[:k].tolist(), wait=False):  # past a deadline: no wait for room
+                return False
         kind, job, slot, meta = self.staging[0]
         waited = not job.done
         t = time.perf_counter()

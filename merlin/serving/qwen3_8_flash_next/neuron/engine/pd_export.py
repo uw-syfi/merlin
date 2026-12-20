@@ -85,7 +85,7 @@ import torch
 
 from . import decode_pd
 from . import launch_clock as _lc
-from .host_plane import HostPlane
+from .host_plane import HostPlane, reads_host_units
 from .pd_wire import STATE_POOLS, ple_shard_factor, ple_window_rows
 
 LAYOUT_VERSION = "qwen-pd-export/2"
@@ -1772,6 +1772,7 @@ def host_slice_rows(h, src, n: int, buf, coded_one: bool) -> None:
         h.rows_from(src[i:i + 1], buf[i:i + 1], 1)
 
 
+@reads_host_units
 def _host_rows_job(h, srcs: list, cols: list, out, stop: list, coded_one: bool, stage: list):
     """ExportPacker's host job (on its HostPlane's thread, or inline): per slice (row0, n, restore_src) the units into
     the staging buffer, then each record KV array's columns into its rows [row0, row0 + n) of the extent. Stops
@@ -1916,6 +1917,9 @@ class ExportPacker:
                                  f"{_dtype_name(pools[i].dtype)} ({self.n_host} host rows)")
             cols.append((uoff, w, pos, rb))
         C = int(h.chunk)
+        if getattr(h, "defer_on", False):  # plan 126: a queued or unfinished spill of these rows (never expected: the
+            # request's restore read them, after their puts) launches and is put before this job reads them
+            h.fence_read(hbs, put=True)
         srcs = [(i, min(C, self.n_host - i), h.restore_src(hbs[i:i + C])) for i in range(0, self.n_host, C)]
         coded_one = decodes_kv(h)
         self._hstop = [False]

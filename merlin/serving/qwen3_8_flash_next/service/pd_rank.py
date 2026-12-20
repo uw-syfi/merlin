@@ -43,7 +43,7 @@ from . import pd_decode_lookahead as PDLA
 from .decode_rungs import RUNG_HOLD
 from .inbox import TraceTap
 from .pd_decode_sched import PDDecodeScheduler, check_accept_hook, mtp_accept_mode, mtp_al
-from .pd_prefill_sched import GcMeter, PDPrefillScheduler, run_restore_agree_self_test
+from .pd_prefill_sched import GcMeter, PDPrefillScheduler, run_restore_agree_self_test, run_spill_carry_self_test
 from .protocol import stats_period_s
 from .rank import prepare_rank_process
 from .replica import (STATS_PERIOD_S, RankSpec, RecordExchange, rank_logger, set_phase, spec_profile, warm_rank)
@@ -1250,6 +1250,10 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
 
     def selftest():
         pc = pool_check()
+        if role == "prefill":  # plan 172 (the pool profile's spill_carry; None when off): carried spill chunks read
+            sc = run_spill_carry_self_test(eng, profile, log=log)  # back bit for bit; RuntimeError: the rank refuses
+            if sc is not None:
+                pc["spill_carry_selftest"] = sc
         if role == "prefill":  # plan 173 (the pool profile's restore_agree; None when off): a postponed restore read
             ra = run_restore_agree_self_test(eng, profile, log=log)  # back bit for bit; RuntimeError: the rank refuses
             if ra is not None:

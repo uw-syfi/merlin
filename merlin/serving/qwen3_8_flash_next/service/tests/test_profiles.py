@@ -660,6 +660,30 @@ def test_only_the_served_prefill_pools_agree_their_restores():
         assert PS.restore_agree_of(PROFILES[name], env={}) is None, name
 
 
+def test_only_the_served_prefill_pools_carry_their_spills():
+    """Plans 126 / 172's spill carry (until this fold E2E15 j796's FLASHNEXT_SPILL_DEFER=carry with _CARRY_BLOCKS=512,
+    _CARRY_MAX=4096 and the gate and the yield at their defaults): the served deployment's prefill pools carry their
+    spill gathers at the store's folded budget and cap, with the scheduler's gate and yield; it needs the spill worker
+    of the deployment's async restores. Its decode pool, main's deployments, the other 200M deployments and the 2-chip
+    replica launch every gather at its decision."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+    from merlin.serving.qwen3_8_flash_next.service import pd_prefill_sched as PS
+    from merlin.serving.qwen3_8_flash_next.service.profiles import AgentXPD16Profile
+
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    pre = [pp for ps, pp in p.pool_profiles() if ps.role == "prefill"]
+    assert len(pre) == 2 and all(pp.spill_carry for pp in pre)
+    assert (H.SPILL_CARRY_BLOCKS, H.SPILL_CARRY_MAX) == (512, 4096)
+    assert PS.PDPrefillScheduler.carry_gate and PS.PDPrefillScheduler.carry_yield
+    assert p.async_restore and all(pp.host_kv_reserve_bytes > 0 for pp in pre)
+    assert not any(getattr(pp, "spill_carry", False) for ps, pp in p.pool_profiles() if ps.role == "decode")
+    for name, q in PROFILES.items():
+        if isinstance(q, AgentXPD16Profile) and name != "AGENTX_PD16_200M_B24_K3_T4096":
+            assert not any(getattr(pp, "spill_carry", False) for _, pp in q.pool_profiles()), name
+    for name in ("AGENTX_2CHIP", "PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
+        assert not getattr(PROFILES[name], "spill_carry", False), name
+
+
 def test_only_the_served_prefill_pools_code_their_host_tier():
     """Plan 71's lossless coded host tier (EngineConfig.host_codec; until this fold pd16_job's SERVED_ENV set
     FLASHNEXT_HOST_CODEC=1 for every deployment it launched): the served deployment's prefill pools code their tier;

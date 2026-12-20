@@ -45,7 +45,12 @@ snapshots, host tier and isolation fan-out logic, unchanged (subclass), on plan 
   admit_evict_ms: inside sched_ms); the rank's process CPU and GC pauses (gc.callbacks).
 - **Rank spread** (stats `rank_spread`): every RANK_GATHER_EVERY carrying steps one gloo all_gather of every rank's
   per-step rows (prefill_windows wall, step wall, CPU, GC): per step the min / median / max wall over the pool's ranks
-  and the slowest rank.
+  and the slowest rank. With the pool profile's spill_carry, one more row of every rank's deferral counters
+  (DEFER_RANK_FIELDS): stats `spill_defer.ranks`, per field the ranks' values at the last gather, and `inactive`, the
+  ranks whose deferral is off or has queued no chunk (a pool with the carry asked and an inactive rank tested nothing).
+  Every rank's per-step row also carries the step's launch-thread wall in launches of queued chunks
+  (spill_launch_ms) and its exposed part (spill_exposed_ms), and each step's spread has, for each, the max over the
+  ranks, the rank, and the median (carry_launch_max_ms / _rank / _med_ms, carry_exposed_max_ms / _rank / _med_ms).
 - **Region timeline** (stats `region_trace`, one step in REGION_TRACE_EVERY, FLASHNEXT_PD_REGION_TRACE_EVERY): the
   leader's per-region launch start / end and wait start / end in ms from the prefill_windows call (Engine.
   region_trace).
@@ -97,6 +102,29 @@ snapshots, host tier and isolation fan-out logic, unchanged (subclass), on plan 
   every rank (with the verify on, a failed gather fails the pool). Stats `relink`: mode, kill, the trie counters
   (relinks, conflicts, verify samples / pairs / resolved / equal / mismatch / void, open), computed blocks and the
   censuses' duplicate and spilled blocks (the leader's).
+- **Spill carry** (plans 126 / 172, the pool profile's spill_carry, off: main's; the served prefill pools'
+  PD_200M_SPILL_CARRY; host_kv's spill carry note; refused, logged, without the spill worker of a restore stager): the
+  host tiers' proactive and evict spills queue their KV gathers on this rank's store, and a queued chunk carries
+  across steps. The step's launch-loop pieces launch the oldest at SPILL_CARRY_BLOCKS local blocks per step, one chunk
+  per piece at most, spread over the step (`_carry_pump`, paced by the forward's region count); above SPILL_CARRY_MAX
+  queued blocks a piece launches the excess too; above twice that the step's end launches the oldest down to it,
+  waiting (the valve, `_sx_book`). A step without rows launches its budget, the whole queue when the pool is idle.
+  Fences keep every byte: the forward's writes (`_spill_fence_segs`, before the step's launch), the restore scatters'
+  and the readers' (the store's: HostKV.fence_write / fence_read), and a free cancels its queued blocks. Trace:
+  spill_deferred / spill_pumped / spill_ended (chunks queued, launched by the pieces, by the valve), the fence and
+  valve waits for the in-flight cap, spill_queued (local blocks queued after the step's book), spill_fenced (chunks the
+  fences launched), spill_launch_ms; stats `spill_defer` (HostKV.defer_stats) and `spill_defer.carry`
+  (HostKV.carry_stats: ages at launch, the queue's peak). The gate: a launch-loop piece launches within the budget
+  only right after a lagged wait that blocked (> 0.5 ms; the engine's run_regions counts them: host_kv.LagWaits,
+  installed as eng.wait_meter with the carry only), a wait no earlier piece saw (pieces without one defer:
+  spill_gate_deferred); above the cap the excess launches as before (spill_max_forced). Exposed carry time
+  (spill_exposed_ms, per rank and step): every launch of queued chunks outside the pieces (fences, valve, idle drain)
+  in full, plus each piece's wall unless one of the next prefill_wait_lag lagged waits blocks (host_kv.CarryExposure:
+  the device was busy past every launch the piece delayed); a piece the step's end leaves unresolved counts in full.
+  The yield: the puts of the chunks the pieces and the valve launch go to the host-plane worker at normal priority,
+  behind the restore slices queued before them (a decision's and a fence's puts stay urgent; spill_defer.ranks
+  `yielded`, stats spill_defer.carry `yield_puts`). Start-up self-test (pd_rank, before the serving barrier;
+  `run_spill_carry_self_test`): carried chunks come back bit for bit through every launch path, fatal on a difference.
 """
 
 from __future__ import annotations
@@ -165,7 +193,20 @@ TRACE_FIELDS = ("step", "t", "rows", "segs", "reqs", "windows", "ctx_max", "ctx_
                 # and ms), the change-log filter that skips them (the profile's sched_rematch), prefix hashes and block
                 # keys built, arrivals' placement (all of _place) and admission's KV-path walks; the records' parse
                 # (pd_rank.timed_parse: the payloads parsed since the previous row, this step's included)
-                "rewalk_n", "rewalk_ms", "rematch_ms", "phash_ms", "keys_ms", "place_ms", "path_ms", "parse_ms")
+                "rewalk_n", "rewalk_ms", "rematch_ms", "phash_ms", "keys_ms", "place_ms", "path_ms", "parse_ms",
+                # plans 126 / 172 (the pool profile's spill_carry; None when off): this rank's spill KV chunks queued
+                # in the step, those launched by its between pieces and by the valve at its end, and the launch
+                # thread's waits for the in-flight cap at a fence and at the valve
+                "spill_deferred", "spill_pumped", "spill_ended", "spill_fence_wait_ms", "spill_end_wait_ms",
+                # the local blocks queued after the step's book, the chunks the fences launched in the step (the
+                # forward's, the restore scatters', the readers'), and the launch thread's wall in the step's launches
+                # of queued chunks (pump, fences, valve, idle drain; waits for room included: the carry's own host
+                # cost, HostKV.defer_stats launch_s)
+                "spill_queued", "spill_fenced", "spill_launch_ms",
+                # the gate and the exposure: the step's launch-thread wall in launches of queued chunks that no
+                # blocking lagged wait hid (host_kv.CarryExposure), the pieces the gate deferred and those the cap
+                # forced
+                "spill_exposed_ms", "spill_gate_deferred", "spill_max_forced")
 # one step in REGION_TRACE_EVERY (0: never): the leader's per-region launch start / end and wait start / end
 REGION_TRACE_EVERY = int(os.environ.get("FLASHNEXT_PD_REGION_TRACE_EVERY", "") or 50)
 RANK_GATHER_EVERY = 16  # carrying steps per gather of every rank's rows (one gloo all_gather of 16 x 25 floats)
@@ -195,6 +236,23 @@ RANK_FIELDS = ("step", "pw_ms", "step_ms", "cpu_ms", "gc_n", "gc_ms", "gc_max_ms
 # this rank (its stager's drain: the restore wait before the step's retire / agree) and the slices that drain issued
 # before their batch was due (forced by another group's due batch: today's rule on a group-local stager)
 RESTORE_RANK_FIELDS = ("restore_issue_ms", "restore_forced")
+# plan 172 (the pool profile's spill_carry; else the rows stay as they were): the step's launch-thread wall in launches
+# of queued spill chunks and its exposed part (the trace's spill_launch_ms, spill_exposed_ms), at the end of the row
+CARRY_RANK_FIELDS = ("spill_launch_ms", "spill_exposed_ms")
+# plans 126 / 172 (the pool profile's spill_carry): one more row of the gather, every rank's deferral counters since
+# start (Engine.host_spill_defer_stats; on: 0 when the rank's deferral is off, e.g. no spill worker), zero-padded to
+# the rows' width: stats spill_defer.ranks (j784's arms deferred nothing on any rank and only per-rank files showed it)
+DEFER_RANK_FIELDS = ("on", "chunks", "blocks", "pumped", "fenced_w", "fenced_r", "ended", "flushed", "cancelled_blocks",
+                     "queued",
+                     # (-1 for an age before any launch) the valve's launches, the chunks launched a step or more
+                     # after their decision, the queue's local blocks now and at its peak, the launches' p99 and
+                     # largest age in steps
+                     "valve", "carried", "queued_blocks", "queued_blocks_max", "age_p99", "age_max",
+                     # the launch thread's wall in launches of queued chunks since start, ms
+                     "launch_ms",
+                     # the pieces the gate deferred, those the cap forced, the exposed wall (ms), the puts that yielded
+                     # to restore slices (normal priority: the pump's and the valve's)
+                     "gate_deferred", "max_forced", "exposed_ms", "yielded")
 # the host ops a rank's skew is attributed to (rank_spread slow_op): each one's excess over the pool's median that
 # step; pre_other = pre - restore - spill - export (records, admission bookkeeping, window composition), build_other =
 # build - ple - h2d (block tables, lists)
@@ -318,6 +376,24 @@ def run_restore_agree_self_test(eng, profile, log=print) -> dict | None:
     rep = H.restore_agree_self_test(h, stager, eng.prefill_wait_lag, free_local, 1, group=eng.own,
                                     wait_ms=cfg["wait_ms"], log=log)
     log(f"restore agree self-test passed: {rep}")
+    return rep
+
+
+def run_spill_carry_self_test(eng, profile, log=print) -> dict | None:
+    """Plan 172's start-up self-test on a prefill rank (pd_rank's, before the serving barrier: a failure raises and
+    the rank refuses to serve; Engine.host_carry_self_test): carried spill chunks come back bit for bit through every
+    launch path (the fences, the pump, the valve) with the yield. None when the pool profile's spill_carry is off;
+    dict(skipped=why) when the carry is refused here (no spill worker: the scheduler logs the refusal and launches
+    every gather at its decision)."""
+    if not getattr(profile, "spill_carry", False):
+        return None
+    fn = getattr(eng, "host_carry_self_test", None)
+    rep = fn() if fn is not None and getattr(eng, "host", None) is not None else None
+    if rep is None:
+        why = "no spill worker (a restore stager: the deployment's async_restore with a host tier on the window engine)"
+        log(f"spill carry self-test skipped: {why}")
+        return dict(skipped=why)
+    log(f"spill carry self-test passed: {rep}")
     return rep
 
 
@@ -529,6 +605,11 @@ class _Sx:
     def __init__(self):
         self.between = None
         self.rf0 = 0
+        self.dq0 = self.dq1 = None  # plan 126: the host store's deferral counters (None when off)
+        self.cq1 = None  # plan 172: the local blocks queued after the step's book (carry only)
+        self.carry = None  # plan 172: the carry pump's [launch-loop calls, local blocks launched, gate-deferred
+        # pieces, cap-forced pieces] of the step
+        self.expo = None  # plan 172: the step's pieces, hidden or exposed (host_kv.CarryExposure; None: no meter)
 
 
 class PDPrefillScheduler(AgentXScheduler):
@@ -545,6 +626,21 @@ class PDPrefillScheduler(AgentXScheduler):
     _ra_pending = None
     restore_agree_ranks = None
     _ra_clock = staticmethod(time.perf_counter)
+    # plans 126 / 172 (the pool profile's spill_carry, `_spill_defer_setup`): the deferral in force ("carry"; None:
+    # off), the one the profile asks for (the same on every rank: the gather's deferral row), every rank's deferral
+    # counters at the last gather (_defer_merge), the queued chunks a piece launches at most above the cap
+    spill_defer = spill_defer_asked = None
+    spill_defer_ranks = None
+    spill_defer_piece = 2
+    spill_carry_blocks = spill_carry_max = None  # plan 172: local blocks per step; the queue cap (None: off)
+    spill_carry_gate = False  # plan 172: budget pieces launch only after a blocking lagged wait (host_kv.LagWaits)
+    spill_carry_yield = False  # plan 172: the pump's and the valve's puts behind restore slices (host_kv's yield)
+    # plan 172: the gate and the yield as served (j796's defaults); tests turn them off here
+    carry_gate = True
+    carry_yield = True
+    carry_tot = None  # plan 172: this rank's gate-deferred and cap-forced pieces and exposed seconds since start
+    carry_rows = None  # plan 172: the carrying steps' CARRY_RANK_FIELDS since the last rank gather (carry only)
+    _carry_calls = 72  # plan 172: the pacing's between calls of a step without the engine's region count
 
     def __init__(self, eng, ecfg, *, profile, max_num_seqs: int, max_batch_tokens: int, block: int = BLOCK,
                  emit=None, trace: bool = False, clock=time.time, near_end=None, exporter=None, sync=None,
@@ -611,6 +707,7 @@ class PDPrefillScheduler(AgentXScheduler):
         self.wall.update(export=0.0)
         self.step_trace = collections.deque(maxlen=TRACE_KEEP)
         self.rank, self.log = rank, log or (lambda *_: None)
+        self._spill_defer_setup()  # plans 126 / 172 (after _async_restore_setup: the spill worker is attached by then)
         # plan 102: the leader's placement census (FLASHNEXT_PLACE_CENSUS=1, place_census.py; read-only, off by default)
         self.place_census = (place_census.PlaceCensus(self.G, self.T, self.max_seqs)
                              if rank == 0 and place_census.census_enabled() else None)
@@ -692,6 +789,51 @@ class PDPrefillScheduler(AgentXScheduler):
             return dict(restore_tail_slices=None, plane_tail_ms=None)
         return dict(restore_tail_slices=self.restore_tail[0] - t0[0], plane_tail_ms=_ms(self.restore_tail[1] - t0[1]))
 
+    def _defer_counts(self):
+        """Plans 126 / 172: (queued, pumped, ended, fence wait s, end wait s, fenced, launch s) of this rank's host
+        store (None when off); ended counts the valve's launches."""
+        if self.spill_defer is None:
+            return None
+        d = self.eng.host_spill_defer_stats()
+        return (d.get("chunks", 0), d.get("pumped", 0), d.get("ended", 0) + d.get("valve", 0),
+                d.get("fence_wait_s", 0.0), d.get("end_wait_s", 0.0), d.get("fenced_w", 0) + d.get("fenced_r", 0),
+                d.get("launch_s", 0.0))
+
+    def _defer_delta(self, st) -> dict:
+        d0 = st.dq0
+        if d0 is None:
+            return dict(spill_deferred=None, spill_pumped=None, spill_ended=None, spill_fence_wait_ms=None,
+                        spill_end_wait_ms=None, spill_queued=None, spill_fenced=None, spill_launch_ms=None,
+                        spill_exposed_ms=None, spill_gate_deferred=None, spill_max_forced=None)
+        d1 = st.dq1 if st.dq1 is not None else self._defer_counts()
+        carry = self.spill_defer == "carry"
+        out = dict(spill_deferred=d1[0] - d0[0], spill_pumped=d1[1] - d0[1], spill_ended=d1[2] - d0[2],
+                   spill_fence_wait_ms=_ms(d1[3] - d0[3]), spill_end_wait_ms=_ms(d1[4] - d0[4]),
+                   spill_queued=st.cq1 if carry else None, spill_fenced=d1[5] - d0[5] if carry else None,
+                   spill_launch_ms=_ms(d1[6] - d0[6]) if carry else None, spill_exposed_ms=None,
+                   spill_gate_deferred=None, spill_max_forced=None)
+        if carry:
+            out.update(self._carry_exposed(st, d1[6] - d0[6]))
+        return out
+
+    def _carry_exposed(self, st, launch_s: float) -> dict:
+        """Plan 172: the step's exposed carry wall (once per step, at its trace): the launches outside the pump's
+        pieces in full (the step's launch wall less the pieces' share), plus the pieces no blocking lagged wait hid
+        (host_kv.CarryExposure, resolved now: one the step's end leaves open counts); without a meter every launch
+        counts. Adds to this rank's total (carry_tot)."""
+        ex = getattr(st, "expo", None)
+        if ex is not None:
+            ex.resolve(end=True)
+            s = max(0.0, launch_s - ex.launch_s) + ex.exposed_s
+        else:
+            s = launch_s
+        tot = self.carry_tot
+        if tot is not None:
+            tot["exposed_s"] = tot.get("exposed_s", 0.0) + s
+        c = getattr(st, "carry", None)
+        return dict(spill_exposed_ms=_ms(s), spill_gate_deferred=c[2] if c is not None and len(c) > 2 else 0,
+                    spill_max_forced=c[3] if c is not None and len(c) > 3 else 0)
+
     def _host_counts(self) -> tuple:
         """(spilled blocks, spilled tokens, restores, restored tokens) over the groups' host tiers."""
         out = [0, 0, 0, 0]
@@ -742,6 +884,160 @@ class PDPrefillScheduler(AgentXScheduler):
                 self._xcancel([e for e in self.exporting if e.s.rid in gone])
             self.exporting = [e for e in self.exporting if e.s.rid not in gone]  # no record written yet: dropped
         return cancelled
+
+    def _spill_defer_setup(self) -> None:
+        """Plans 126 / 172 (the pool profile's spill_carry, default off; module docstring "Spill carry"): the host
+        tiers' proactive and evict spills queue their KV gathers on this rank's store, launched by the step's pieces
+        at a paced budget (`_carry_pump`), behind the forward's fence (`_sx_launch`), by the valve at the step's end
+        (`_sx_book`); the store keeps the restore and reader fences. Needs the spill worker (plan 87 stage 2, a
+        restore stager's): else off, logged."""
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+
+        mode = "carry" if getattr(self.profile, "spill_carry", False) else None
+        self.spill_defer_asked = mode
+        ok = getattr(self.eng, "host_spill_deferrable", None)
+        self.spill_defer = mode if mode is not None and ok is not None and ok() else None
+        self.spill_defer_piece = H.SPILL_DEFER_PIECE
+        if self.spill_defer == "carry":  # plan 172: queued chunks carried across steps (`_carry_pump`, `_sx_book`)
+            self.spill_carry_blocks, self.spill_carry_max = H.SPILL_CARRY_BLOCKS, H.SPILL_CARRY_MAX
+            chunk = int((self.host_layout or {}).get("chunk") or H.CHUNK)
+            self._carry_chunks = max(1, -(-self.spill_carry_blocks // chunk))  # a step's budget in whole chunks
+            self.carry_tot = dict(gate_deferred=0, max_forced=0, exposed_s=0.0)
+            self.carry_rows = []  # each carrying step's CARRY_RANK_FIELDS until the rank gather
+            # the lagged waits' meter (Engine.run_regions; engines without region launches have none: no gate, every
+            # piece exposed) and the gate
+            if callable(getattr(self.eng, "run_regions", None)):
+                self.eng.wait_meter = H.LagWaits()
+            self.spill_carry_gate = bool(self.carry_gate) and getattr(self.eng, "wait_meter", None) is not None
+            self.spill_carry_yield = bool(self.carry_yield)  # the pump's and the valve's puts behind restore slices
+        else:
+            self.spill_carry_blocks = self.spill_carry_max = self.carry_rows = None
+            if getattr(self.eng, "wait_meter", None) is not None:  # an engine reused across schedulers
+                self.eng.wait_meter = None
+        if mode is not None and self.spill_defer is None:
+            self.log(f"prefill rank {self.rank}: the pool profile's spill_carry needs the spill worker (a restore "
+                     f"stager: the deployment's async_restore with a host tier on the window engine): spill gathers "
+                     f"launch at the decision")
+        fy = getattr(self.eng, "host_spill_yield", None)
+        if self.spill_defer is None:
+            if ok is not None and ok():  # an engine reused across schedulers: this one's mode
+                self.eng.host_spill_defer(False)
+                if fy is not None:
+                    fy(False)
+            return
+        causes = frozenset(("proactive", "evict"))
+        for tr in self.tries:
+            if tr.host is not None:
+                tr.host.defer_causes = causes
+        self.eng.host_spill_defer(True)
+        if fy is not None:
+            fy(self.spill_carry_yield)
+
+    def _carry_pump(self, inner, calls: int):
+        """Plan 172 (carry): the step's between with the carry's pump after the rank's own pieces (`inner`, None
+        without exports or restores; called until it returns non-True, as Engine.HostPieces does). Its launch-loop
+        calls (`calls` expected) launch the oldest queued chunk at most once a call, while the step's launched local
+        blocks stay below spill_carry_blocks x (calls so far / calls): the budget spread over the step; with more
+        than spill_carry_max blocks queued a call launches up to spill_defer_piece chunks (the excess). Never waits
+        (no room: nothing launched). It asks for more calls only while it has more to launch this step, never in the
+        post-launch loop (no region launch since the previous call): the queue carries to the next steps. The gate
+        (spill_carry_gate): a budget launch only right after a lagged wait that blocked and that no earlier call saw
+        (eng.wait_meter, host_kv.LagWaits); else the call defers (counted). Each call's wall goes to the step's
+        CarryExposure (`between.expo`; None without a meter)."""
+        eng, B, M, k = self.eng, self.spill_carry_blocks, self.spill_carry_max, self.spill_defer_piece
+        P = max(1, int(calls))
+        alive = [inner is not None]
+        last = [None]
+        got = [0, 0, 0, 0]  # launch-loop calls, local blocks launched, gate-deferred calls, cap-forced calls
+        meter = getattr(eng, "wait_meter", None)
+        gate = bool(getattr(self, "spill_carry_gate", False)) and meter is not None
+        tot = getattr(self, "carry_tot", None)
+        if tot is None:
+            tot = {"gate_deferred": 0, "max_forced": 0}
+        expo = None
+        if meter is not None:
+            from merlin.serving.qwen3_8_flash_next.neuron.engine import host_kv as H
+
+            expo = H.CarryExposure(meter, int(getattr(eng, "prefill_wait_lag", 0) or 0))
+        launch_s = getattr(eng, "host_spill_launch_s", None) if expo is not None else None
+        seen = [meter.n if meter is not None else 0]  # the meter's wait count at the previous call
+        clock = time.perf_counter
+
+        def between():
+            more = False
+            if alive[0]:
+                more = inner() is True
+                alive[0] = more
+            n = getattr(eng, "launches", None)
+            post = n is not None and n == last[0]
+            last[0] = n
+            if post:
+                return more
+            t0 = clock()
+            l0 = launch_s() if launch_s is not None else 0.0
+            got[0] += 1
+            fresh = meter is not None and meter.n != seen[0] and meter.last_blocked
+            if meter is not None:
+                seen[0] = meter.n
+            q = eng.host_spill_queued_blocks()
+            if q > M:
+                got[1] += eng.host_spill_carry(k)
+                got[3] += 1
+                tot["max_forced"] += 1
+            elif q and got[1] < B * got[0] / P:
+                if gate and not fresh:
+                    got[2] += 1
+                    tot["gate_deferred"] += 1
+                else:
+                    got[1] += eng.host_spill_carry(1)
+            q = eng.host_spill_queued_blocks()
+            if expo is not None:
+                expo.call(meter.n, clock() - t0, (launch_s() - l0) if launch_s is not None else 0.0)
+            return more or (q > M or (q > 0 and got[1] < B))
+
+        between.carry = got
+        between.expo = expo
+        return between
+
+    def _carry_calls_of(self, segs) -> int:
+        """Plan 172's pacing: the step's between calls, its region launches from region prefill_wait_lag on
+        (Engine.prefill_region_count at the step's bucket); an engine without the region count: _carry_calls."""
+        eng = self.eng
+        f = getattr(eng, "prefill_region_count", None)
+        if f is None or not segs:
+            return self._carry_calls
+        ends: dict = {}
+        for sq, _, n in segs:
+            ends[sq.rid] = ends.get(sq.rid, sq.req.seq_len) + n
+        try:
+            n = f(eng._ctx_bucket(max(ends.values()))) - int(getattr(eng, "prefill_wait_lag", 0) or 0)
+        except Exception:  # noqa: BLE001 - pacing only
+            return self._carry_calls
+        return max(1, n)
+
+    def _spill_fence_segs(self, segs) -> None:
+        """Plan 126's forward fence (the carry's): before the step's launch, the queued spill gathers of the blocks
+        its own-group segments write launch first: positions [seq_len, seq_len + n) (the target's KV, and the MTP
+        layer's at the same positions: Engine._mtp_window_inputs reuses the target's), and one block after them as
+        margin. Never a block before seq_len // 32: a block the request shares is never written (Alloc.
+        assert_writable's owner-only rule) and one it owns alone was written, so fenced, in an earlier step. A
+        segment whose blocks are not all allocated yet (never with AgentX's eager admission: Engine.prefill_windows
+        would allocate them at the launch) launches every queued chunk."""
+        eng = self.eng
+        own = eng.own
+        gbs = []
+        for s, g, n in segs:
+            if g != own:
+                continue
+            r = s.req
+            bl = r.blocks
+            a, b = r.seq_len, r.seq_len + n
+            if len(bl) < -(-b // BLOCK):
+                eng.host_spill_drain()
+                return
+            gbs.extend(bl[a // BLOCK:-(-b // BLOCK) + 1])
+        if gbs:
+            eng.host_spill_fence_write(own, gbs)
 
     def _async_restore_setup(self) -> None:
         """Plan 62, FLASHNEXT_PD_ASYNC_RESTORE=1 (Engine.host_stager): admission queues each host restore's fill on
@@ -1869,6 +2165,7 @@ class PDPrefillScheduler(AgentXScheduler):
         st.cpu0 = time.process_time()
         st.aw0 = dict(self.admit_wall)
         st.host0 = self._host_counts()
+        st.dq0 = self._defer_counts()
         st.ri0, st.rs0 = self.restore_issue_s, self._stager_snap()
         st.rf0 = self.restore_counters.get("forced_slices", 0)
         st.rt0 = list(self.restore_tail)
@@ -1891,6 +2188,8 @@ class PDPrefillScheduler(AgentXScheduler):
         st.n_exports = len(exported) + len(begun)
         if self.stager is not None:
             self.stager.new_step()
+        if self.spill_carry_blocks is not None:  # plan 172: the carried chunks' age clock (before this step's spills)
+            eng.host_spill_carry_step()
         if fl is not None:
             fl.stage("admit")
         if self.stager is not None:  # restores ready from this step on compute now
@@ -1932,6 +2231,11 @@ class PDPrefillScheduler(AgentXScheduler):
                     done = self.retire_exports(begun, None)
                 if emit is not None and done:  # none: rounds of exports that continue in the next steps
                     emit("exported", done, self.clock())
+            if self.spill_carry_blocks is not None:  # plan 172: no launch loop: the step's budget (never waiting),
+                if self.idle():  # the whole queue when the pool is idle (nothing waits, nothing to hide it behind)
+                    eng.host_spill_drain()
+                else:
+                    eng.host_spill_carry(self._carry_chunks)
             self._restores_issued()
             return None
         return st
@@ -1952,6 +2256,10 @@ class PDPrefillScheduler(AgentXScheduler):
         eng.forwards = []
         for s, g, n in segs:
             eng.alloc(g).assert_writable(s.req, s.req.seq_len, s.req.seq_len + n)
+        pump = self.spill_defer is not None and eng.host_spill_queued() > 0
+        if pump:  # plan 126: the queued gathers of blocks this step writes launch before it
+            self._spill_fence_segs(segs)
+            pump = eng.host_spill_queued() > 0
         kw = dict(follow=follow, sampling=sampling) if self.mtp or sampling else {}
         between_s = st.between_s = [0.0]
         between = None
@@ -2013,6 +2321,10 @@ class PDPrefillScheduler(AgentXScheduler):
                 return nxt[0] < len(begun) or rs_more()
             kw["between"] = between
         st.between = between
+        if pump:  # plan 172: the carry's paced pump after the rank's pieces (st.between stays theirs: _sx_drain)
+            between = kw["between"] = self._carry_pump(between, self._carry_calls_of(segs))
+        st.carry = getattr(between, "carry", None)
+        st.expo = getattr(between, "expo", None)
         prof = st.prof = self.prof if self.prof is not None and self.prof["state"] in ("pending", "on") else None
         if prof is not None and prof["state"] == "pending":
             self._profile_start(prof)
@@ -2082,6 +2394,9 @@ class PDPrefillScheduler(AgentXScheduler):
     def _sx_book(self, st) -> None:
         """The after-chunk bookkeeping: each segment's progress, its cut points and snapshots (their device copies
         launch here, behind the step), and the requests whose prompt is done become ready."""
+        if self.spill_carry_blocks is not None:  # plan 172: the valve above twice the queue cap
+            if self.eng.host_spill_queued_blocks() > 2 * self.spill_carry_max:
+                self.eng.host_spill_valve(self.spill_carry_max)
         st.t = self.clock()
         st.cw0 = dict(self.chunk_wall)
         t_ac = time.perf_counter()
@@ -2095,6 +2410,8 @@ class PDPrefillScheduler(AgentXScheduler):
                 self.ready[s.rid] = s
                 st.ready_seqs.append((s, g))
         st.ac_s = time.perf_counter() - t_ac
+        if self.spill_carry_blocks is not None:  # plan 172: what carries into the next steps (after-chunk spills in)
+            st.cq1 = self.eng.host_spill_queued_blocks()
 
     def _sx_finish(self, st) -> StepInfo:
         """The leader's `prefilled` event (y1 / d1: the step's read-back), the step trace row, the region timeline,
@@ -2166,7 +2483,7 @@ class PDPrefillScheduler(AgentXScheduler):
             profile=prof["state"] if prof is not None else None,
             restore_ms=_ms(aw1["host_restore"] - aw0["host_restore"]),
             admit_evict_ms=_ms(aw1["evict"] - aw0["evict"]),
-            mtp_front=st.mtp_front, restore_issue_ms=_ms(ri1 - st.ri0), **self._ra_trace(st),
+            mtp_front=st.mtp_front, restore_issue_ms=_ms(ri1 - st.ri0), **self._ra_trace(st), **self._defer_delta(st),
             **self._stager_delta(st.rs0), **self._tail_delta(st.rs0, st.rt0), **self._boundary_delta()))
         if self.place_census is not None:  # plan 102: the work bound to each group beside the rows it ran (the row)
             self.place_census.step(self, self.step_trace[-1])
@@ -2191,6 +2508,9 @@ class PDPrefillScheduler(AgentXScheduler):
                                _r(bs.get("ple_gather_ms")) or 0.0, _r(bs.get("ple_decode_ms")) or 0.0, flt or 0,
                                mflt or 0,
                                round(ex_mb, 3), round(ex_ms, 3)])
+        if self.carry_rows is not None:  # plan 172: the step's launches of queued chunks (CARRY_RANK_FIELDS; the
+            # gather puts them at the end of the step's row and splits them off again before the spreads)
+            self.carry_rows.append([float(self.step_trace[-1].get(k) or 0.0) for k in CARRY_RANK_FIELDS])
         if self.restore_diag:  # plan 111: RESTORE_RANK_FIELDS
             rf1 = self.restore_counters.get("forced_slices", 0)
             self.rank_rows[-1] += [_ms(ri1 - st.ri0), float(rf1 - st.rf0)]
@@ -2238,18 +2558,64 @@ class PDPrefillScheduler(AgentXScheduler):
                       self.clock())
 
     # ------------------------------------------------------------------------------------------ rank spread
+    def _carry_spread(self, cvals: list) -> dict:
+        """Plan 172: one step's launch-thread wall in launches of queued chunks over the pool's ranks, and its exposed
+        part (every rank's CARRY_RANK_FIELDS of the step, split off its gathered row): each one's max over the ranks,
+        the rank, the median."""
+        out = {}
+        for j, name in enumerate(("launch", "exposed")):
+            ms = [v[j] for v in cvals]
+            top = max(range(len(ms)), key=lambda r: ms[r])
+            out.update({f"carry_{name}_max_ms": round(ms[top], 3), f"carry_{name}_rank": top,
+                        f"carry_{name}_med_ms": round(statistics.median(ms), 3)})
+        return out
+
+    def _defer_row(self, width: int) -> list:
+        """This rank's deferral counters for the gather (DEFER_RANK_FIELDS: on = 0 when this rank's deferral is off),
+        zero-padded to `width`."""
+        d = self.eng.host_spill_defer_stats() if self.spill_defer is not None else None
+        if d is not None and self.spill_carry_blocks is not None:  # plan 172: the carry's queue and ages
+            fn = getattr(self.eng, "host_spill_carry_stats", None)
+            d = dict(d, **((fn() if fn is not None else None) or {}))
+        if d is not None:
+            d = dict(d, launch_ms=1e3 * float(d.get("launch_s") or 0.0))
+            tot = self.carry_tot
+            if tot is not None:  # plan 172: the gate's and the cap's pieces, the exposed wall
+                d.update(gate_deferred=tot.get("gate_deferred", 0), max_forced=tot.get("max_forced", 0),
+                         exposed_ms=1e3 * float(tot.get("exposed_s") or 0.0))
+        vals = [(d or {}).get(k, 0) for k in DEFER_RANK_FIELDS[1:]]
+        row = [1.0 if d is not None else 0.0] + [float(-1 if v is None else v) for v in vals]
+        return row + [0.0] * (width - len(row))
+
+    def _defer_merge(self, drows: list) -> None:
+        """Every rank's deferral row -> spill_defer_ranks: per field the ranks' values in rank order, the step, and
+        `inactive`: the ranks whose deferral is off or has queued no chunk yet."""
+        out = {k: [int(r[i]) for r in drows] for i, k in enumerate(DEFER_RANK_FIELDS)}
+        out["inactive"] = [r for r, (on, n) in enumerate(zip(out["on"], out["chunks"])) if not on or n <= 0]
+        out["step"] = self.step_no
+        self.spill_defer_ranks = out
+
     def _gather_ranks(self) -> None:
         """Every rank's rows of the last RANK_GATHER_EVERY carrying steps (one collective, every rank at the same
         carrying step) -> per step the spread of prefill_windows wall over the pool's ranks, the slowest rank, and
         the worst CPU and GC. Telemetry: a failure is logged and the rows dropped, never raised."""
         rows, self.rank_rows = self.rank_rows, []
+        cr = None
+        if self.carry_rows is not None:  # plan 172: each step's carry fields at the end of its row, for the gather
+            cr, self.carry_rows = self.carry_rows, []
+            rows = [r + x for r, x in zip(rows, cr)]
         if self.rank == 0:  # the host's NUMA balancing over the gather interval (global counters: the leader reads)
             self._numa_sample()
         # plan 99: with the census, one more row of this width rides the gather (this rank's byte comparisons)
-        cen = self._census_row(len(rows[0]) if rows else len(RANK_FIELDS)) if self.census_clock is not None else None
+        width = len(rows[0]) if rows else len(RANK_FIELDS)
+        cen = self._census_row(width) if self.census_clock is not None else None
+        # plans 126 / 172: with the carry asked (every rank), the last row: this rank's deferral counters
+        dfr = self._defer_row(width) if self.spill_defer_asked is not None else None
         try:
-            per = self.gather(rows + [cen] if cen is not None else rows) if self.gather is not None else [
-                rows + [cen] if cen is not None else rows]
+            ext = [r for r in (cen, dfr) if r is not None]
+            per = self.gather(rows + ext) if self.gather is not None else [rows + ext]
+            if dfr is not None:
+                per, drows = [p[:-1] for p in per], [p[-1] for p in per]
             if cen is not None:
                 per, crows = [p[:-1] for p in per], [p[-1] for p in per]
             if host_codec_ctl.coded(self):
@@ -2260,6 +2626,12 @@ class PDPrefillScheduler(AgentXScheduler):
                                    f"{e}") from e
             self.log(f"prefill rank gather failed: {type(e).__name__}: {e}")
             return
+        if dfr is not None:
+            self._defer_merge(drows)
+        pc = None
+        if cr is not None:  # plan 172: every rank's carry fields off its rows (the spreads below read the rest)
+            n = len(CARRY_RANK_FIELDS)
+            pc, per = [[r[-n:] for r in p] for p in per], [[r[:-n] for r in p] for p in per]
         if cen is not None:
             if self._verify_sent:  # plan 167: delivered to every rank
                 del self._verify_out[:self._verify_sent]
@@ -2274,8 +2646,10 @@ class PDPrefillScheduler(AgentXScheduler):
             vals = [p[i] for p in per]
             walls = [v[1] for v in vals]
             slow = max(range(len(vals)), key=lambda r: walls[r])
+            carry = self._carry_spread([q[i] for q in pc]) if pc is not None else {}  # plan 172
             self.rank_spread.append(dict(
                 step=int(row[0]), ranks=len(vals), steps_agree=all(int(v[0]) == int(row[0]) for v in vals),
+                **carry,
                 pw_min=min(walls), pw_med=round(statistics.median(walls), 3), pw_max=walls[slow], slow_rank=slow,
                 cpu_med=round(statistics.median(v[3] for v in vals), 3), cpu_max=max(v[3] for v in vals),
                 gc_ms_max=max(v[5] for v in vals), gc_pause_max=max(v[6] for v in vals),
@@ -2557,6 +2931,21 @@ class PDPrefillScheduler(AgentXScheduler):
             out["prefix_cache"]["host"]["census"] = self._census_stats()
         if self.relink_mode is not None:  # plan 167
             out["relink"] = self._relink_stats()
+        if self.spill_defer is not None:  # plans 126 / 172
+            out["spill_defer"] = dict(mode=self.spill_defer, piece=self.spill_defer_piece,
+                                      **(self.eng.host_spill_defer_stats() or {}))
+            if self.spill_carry_blocks is not None:  # plan 172: the budget, the cap and the carry's own counters
+                fn = getattr(self.eng, "host_spill_carry_stats", None)
+                out["spill_defer"]["carry"] = dict(blocks=self.spill_carry_blocks, max=self.spill_carry_max,
+                                                   **((fn() if fn is not None else None) or {}))
+                wm = getattr(self.eng, "wait_meter", None)
+                out["spill_defer"]["carry"].update(  # the gate, the yield, this rank's counters and the lagged waits
+                    gate=self.spill_carry_gate, yield_puts=self.spill_carry_yield,
+                    **{k: round(v, 6) if isinstance(v, float) else v for k, v in (self.carry_tot or {}).items()},
+                    lag_waits=None if wm is None else wm.n, lag_waits_blocking=None if wm is None else wm.blocking)
+        if self.spill_defer_asked is not None:  # every rank's counters (None before the first gather)
+            out.setdefault("spill_defer", dict(mode=None, asked=self.spill_defer_asked))["ranks"] = \
+                self.spill_defer_ranks
         if self.stager is not None:
             h = getattr(self.eng, "host", None)
             out["async_restore"] = dict(self.stager.stats, issue_s=round(self.restore_issue_s, 3),

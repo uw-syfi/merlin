@@ -411,6 +411,10 @@ class PDPrefillProfile(AgentXFP8Profile):
     restore_agree: bool = False
     restore_agree_wait_ms: float = 10.0
     restore_agree_verify: int = 0
+    # plans 126 / 172: the spill carry (pd_prefill_sched "Spill carry", host_kv's spill carry note;
+    # PD_200M_SPILL_CARRY): the host tiers' proactive and evict spills queue their KV gathers, launched over the
+    # following steps' pieces behind the fences (False: every gather launches at its decision, main's)
+    spill_carry: bool = False
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS, PREFILL_PLE_TP_SHARD_ENV
@@ -1178,13 +1182,19 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # rank): a group's due batch that one rank's step-end drain could not issue without waiting for the host-plane
     # worker waits a step on every rank, and every 64th released postponed batch is read back
     PD_200M_RESTORE_AGREE = (("restore_agree", True), ("restore_agree_wait_ms", 0.0), ("restore_agree_verify", 64))
+    # plans 126 / 172 (E2E15 j796's FLASHNEXT_SPILL_DEFER=carry with _CARRY_BLOCKS=512, _CARRY_MAX=4096, the gate on
+    # and the yield at its default: host_kv's SPILL_CARRY_BLOCKS / SPILL_CARRY_MAX, the scheduler's carry_gate /
+    # carry_yield): the served prefill pools carry their spill gathers (its start-up self-test on every rank)
+    PD_200M_SPILL_CARRY = (("spill_carry", True),)
     _PREFILL_FP8KV_T4096_POOLS = (
         PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV_T4096", 4,
                  PD_HOST_TIER_V2 + PD_T4096_SNAPSHOTS + PD_T4096_PLE + PD_200M_HOST_CODEC + PD_T4096_HOST
-                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE + PD_200M_RESTORE_AGREE),
+                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE + PD_200M_RESTORE_AGREE
+                 + PD_200M_SPILL_CARRY),
         PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV_T4096", 4,
                  PD_HOST_TIER_V2 + PD_T4096_SNAPSHOTS + PD_T4096_PLE + PD_200M_HOST_CODEC + PD_T4096_HOST
-                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE + PD_200M_RESTORE_AGREE),
+                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE + PD_200M_RESTORE_AGREE
+                 + PD_200M_SPILL_CARRY),
     )
     _PREFILL_FP8KV_1X8P_POOLS = (
         PoolSpec("prefill0", "prefill", "PD_PREFILL_8C_MTP_FP8KV", 8, PD_HOST_TIER_V2 + PD_200M_SNAPSHOTS),
@@ -1223,8 +1233,8 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # decode tries and prefill tiers, every pool's exchange and agree through its shared-memory ring, the exchange
     # header's numpy view, the decode chain's native PLE embed and own-group-first read-back (plan 141, E2E14 j785), the
     # long-lived shared mappings in 64 MiB VMA pieces (plan 164), the prefill pools' host relink with a verify sample
-    # every 64th relink (plan 167) and their agreed restore readiness (plan 173, PD_200M_RESTORE_AGREE); the decode
-    # pool's MoE row gathers slice by DMA (plan 165 route c,
+    # every 64th relink (plan 167), their agreed restore readiness (plan 173, PD_200M_RESTORE_AGREE) and their spill
+    # carry (plans 126 / 172, PD_200M_SPILL_CARRY); the decode pool's MoE row gathers slice by DMA (plan 165 route c,
     # PD_200M_ROW_SELECT) and its MTP draft heads argmax over the world vocab slices (plan 151,
     # PD_200M_LM_HEAD_WORLD); glibc's 8 MiB trim threshold, set after the RAM guard (plan 164 late); the frontend's chat
     # records carry their block hashes; and the supervisor's prompt slab and tokenize memo.
