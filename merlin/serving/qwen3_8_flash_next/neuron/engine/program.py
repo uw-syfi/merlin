@@ -1558,6 +1558,47 @@ class _Builder:
         sample_k = self.sample_k if out == "next_ids" else 0  # MTP draft heads stay greedy
         hs = 1 if self.lay.split else 0
         tgt = f"{out}.local" if self.lay.split else out
+        if (getattr(self.ecfg, "lm_head_world", "0") != "0" and self.lay.split and not sample_k and not self.win
+                and out != "next_ids"):
+            # plan 151 (EngineConfig.lm_head_world "mtp"): the MTP draft heads over the world vocab slices. seg 0: this
+            # rank's part of its group's rows gathered over the world (`head_ops.world_rows_part`), then the kernel on
+            # the rank's V/world slice consumes them (the gather's output is dead before the next collective, B05);
+            # seg 1 (where the TP heads gather and combine): ONE world all-gather of the packed (value, id) pairs and
+            # `head_ops.world_combine` -> this group's ids (tgt) and every group's (out, the TP heads' `ids.ag`
+            # layout). The two TP gathers and `ids.ag` go. The kernel's and the combine's stage kinds name the kernel
+            # variant (`head_ops.world_variant` of the head impl): regions of another variant never share a compiled
+            # template (seg 1 included: a second variant's head regions, R8-R11 of the chain, all compile on their own).
+            tp_, wv = self.lay.tp, head_ops.world_variant(imp["lm_head_argmax"])
+
+            def rows_w(env):
+                part = head_ops.world_rows_part(env[f"{pre}sample"], tp_, env["tp_rank"])
+                env[f"{pre}xw"] = _all_gather(part, "world")
+
+            self.add(f"{pre}lm_head.rows", "all_gather", rows_w, [f"{pre}sample", "tp_rank"], [f"{pre}xw"], layer,
+                     "final")
+
+            def lm_head_w(env):
+                w = env["w.head"]
+                assert w["lm_head_t_world"].shape[1] * self.lay.world <= head_ops.WORLD_ID_LIMIT  # fp32 ids exact
+                v, i = head_ops.world_local_argmax(env[f"{pre}xw"], w["lm_head_t_world"], w["vocab_start_world"], wv)
+                sliced = env[f"{pre}sample"].shape[0] % tp_ == 0  # as world_rows_part: [dp N] rows, else [world N]
+                env[f"{pre}max_pack"] = head_ops.world_pack(v, i, self.lay.dp if sliced else self.lay.world)
+
+            self.add(f"{pre}lm_head", f"lm_head_world.{wv or 'torch'}", lm_head_w,
+                     [f"{pre}xw", f"{pre}sample", "w.head"], [f"{pre}max_pack"], layer, "final")
+
+            def gather_w(env):
+                env[f"{pre}all_pack"] = _all_gather(env[f"{pre}max_pack"], "world")  # [world, 2, R, N] fp32
+
+            self.add(f"{pre}lm_head.ag", "all_gather", gather_w, [f"{pre}max_pack"], [f"{pre}all_pack"], layer,
+                     "final", hs)
+
+            def combine_w(env):
+                env[tgt], env[out], _ = head_ops.world_combine(env[f"{pre}all_pack"], tp_, env["dp_rank"])
+
+            self.add(f"{pre}argmax_combine", f"argmax_combine_world.{wv or 'torch'}", combine_w,
+                     [f"{pre}all_pack", "dp_rank"], [tgt, out], layer, "final", hs)
+            return
         if imp["lm_head_argmax"] == "nki_wt":
             self._head_nki_wt(pre, layer, sample_k, hs, tgt)
         else:

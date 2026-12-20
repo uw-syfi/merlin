@@ -330,6 +330,11 @@ class Engine:
             hc_ops.nki_self_test(self.dev, self.cfg.hidden_size, log=log, rows=tuple(sorted({
                 min(ecfg.decode_buckets), max(ecfg.decode_buckets) * (ecfg.mtp_k + 1), max(ecfg.prefill_buckets)})),
                 impl=ecfg.impls["hc_mix"])
+        self.lm_head_world_report = None
+        if getattr(ecfg, "lm_head_world", "0") != "0":
+            # plan 151: the world-vocab heads bit for bit today's TP heads at every head row count this engine runs,
+            # on the served kernel variant (raises on any mismatch, every rank alike)
+            self.lm_head_world_report = self.lm_head_world_self_test(log=log)
         self.comp_slot_on = qsa_sh._FPD.comp_slot_enabled(ecfg)
         self.state = StateManager(ecfg, self.cfg, W, self.dev, self.n_groups, self.own)
         if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test before serving
@@ -403,6 +408,8 @@ class Engine:
         env["rope_tab"] = qsa_ops.make_rope_table(ecfg.max_pos + max(ecfg.prefill_buckets)).to(self.dev)
         env["tp_rank"] = torch.tensor([self.tp_rank], dtype=I64).to(self.dev)
         env["kv_shard"] = torch.tensor([self.kv_shard], dtype=I64).to(self.dev)
+        if getattr(ecfg, "lm_head_world", "0") != "0":  # plan 151: the world heads' combine keeps its group's ids
+            env["dp_rank"] = torch.tensor([self.own], dtype=I64).to(self.dev)
         if ecfg.kv_shards > 1:  # the rank's fp32 local gid table over the largest context (decode fronts slice it)
             n_local = ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO)
             env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
@@ -2520,6 +2527,26 @@ class Engine:
     def lookahead_self_test(self, log=None, **kw) -> dict:
         """Start-up check of the lookahead order (decode_lookahead.self_test); raises on a mismatch."""
         return decode_lookahead.self_test(self, log=log or self.log, **kw)
+
+    def lm_head_world_rows(self) -> tuple:
+        """Plan 151: the per-group row counts N of the heads the world form serves (EngineConfig.lm_head_world "mtp":
+        the MTP draft heads): per decode bucket B the MTP heads' B (the chain's passes, the host step's passes 2..k)
+        and B x (k + 1) (the host step's pass 1)."""
+        e = self.ecfg
+        return tuple(sorted({n for b in e.decode_buckets for n in (b, b * (e.mtp_k + 1))}))
+
+    def lm_head_world_self_test(self, impl: str | None = None, log=None) -> dict:
+        """Plan 151's start-up check (`lm_head.world_self_test`): the world head with the kernel variant of head impl
+        `impl` (default: the engine's lm_head_argmax impl, `head.world_variant`) bit for bit today's TP head of that
+        impl at every `lm_head_world_rows`, on the real slices and on planted exact ties; every rank at once (it holds
+        the collectives); raises on any mismatch."""
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import lm_head as lm_head_ops
+
+        return lm_head_ops.world_self_test(
+            self.weights["head"], world=self.world, tp=self.ecfg.tp, rank=self.rank,
+            group_rows=self.lm_head_world_rows(), ag_world=lambda x: prog._all_gather(x, "world"),
+            compile_fn=rt.compile, device=self.dev,
+            impl=self.ecfg.impls["lm_head_argmax"] if impl is None else impl, log=log if log is not None else self.log)
 
     def decode_test_rows(self) -> int:
         """Rows of the sharded decode kernels' start-up checks: the MTP verify's front rows, max bucket x (k + 1)

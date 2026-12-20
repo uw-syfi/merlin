@@ -21,6 +21,10 @@ Implementations (IMPLS):
   lm_head_argmax: fused group lm_head + argmax_local in one region, impls "torch" / "nki" / "nki_wt" (the fused NKI
                 lm_head kernels of ops/lm_head.py on the transposed weight lm_head_t; with sample_k the target head
                 runs sampling.lm_head_local_topk and one packed all-gather instead, engine/program.py).
+
+World-vocab heads (plan 151, EngineConfig.lm_head_world "mtp"): the MTP draft heads argmax each rank's V/world slice
+(`shard_head_world`) over every DP group's rows, then one packed world all-gather and `world_combine` (the section
+"world-vocab heads" below); the TP slices' full-vocab (max, lowest id), bit for bit.
 """
 
 from __future__ import annotations
@@ -54,6 +58,18 @@ def shard_head_weights(weights: dict, rank: int = 0, size: int = 1, dtype=torch.
         out[k] = weights[k][rank * n : (rank + 1) * n].to(dtype).contiguous()
         out["vocab_start"] = torch.tensor([rank * n], dtype=torch.int32)
     return out
+
+
+def shard_head_world(lm_head, rank: int, world: int, dtype=torch.bfloat16) -> dict:
+    """Plan 151 (EngineConfig.lm_head_world): lm_head [V, H] -> this rank's world vocab slice, pre-transposed:
+    {"lm_head_t_world": [H, V/world], "vocab_start_world": int32 [1]}. Rank r holds rows [r V/world, (r+1) V/world)
+    (7,760 of 248,320 at world 32): slices ascend with the world rank, so the lowest rank of a tie holds the lowest
+    id, as the TP slices' `argmax_combine`."""
+    V = lm_head.shape[0]
+    assert V % world == 0, (V, world)
+    n = V // world
+    return {"lm_head_t_world": lm_head[rank * n:(rank + 1) * n].to(dtype).t().contiguous(),
+            "vocab_start_world": torch.tensor([rank * n], dtype=torch.int32)}
 
 
 def to_device(w: dict, device) -> dict:
@@ -152,6 +168,99 @@ def argmax_combine(values, indices):
     Ties resolve to the lowest rank (lowest vocab id), like torch.argmax over the full vocab."""
     r = torch.argmax(values, dim=0, keepdim=True)
     return torch.gather(indices, 0, r).squeeze(0)
+
+
+# ------------------------------------------------------------------------------------ world-vocab heads (plan 151)
+# A greedy head over the world vocab slices (EngineConfig.lm_head_world): every rank argmaxes its V/world slice over
+# every DP group's rows, then one world all-gather of the packed (value, id) pairs and `argmax_combine` over the world
+# slices give every rank every group's ids. Rows: each rank's part of its TP group's (replicated) head rows, gathered
+# over the world: its quarter when N % tp == 0 ("sliced", [dp N] rows, group-major), else all N rows ("dup", [world N]
+# rows: every rank's copy, rank-major). The pack carries the layout in its shape: [2, dp, N] sliced, [2, world, N] dup.
+def world_rows_part(x, tp: int, tp_rank):
+    """x [N, H] (the TP group's replicated head rows), tp_rank int64 [1] -> this rank's part of the world row gather:
+    its quarter [N/tp, H] (rows [t N/tp, (t+1) N/tp)) when N % tp == 0, else x."""
+    N = x.shape[0]
+    if N % tp == 0:
+        return x.reshape(tp, N // tp, *x.shape[1:]).index_select(0, tp_rank)[0]
+    return x
+
+
+def world_variant(impl: str):
+    """The world head's kernel variant for lm_head_argmax impl `impl` (the world slice is pre-transposed): the served
+    argmax schedule's name (lm_head.ARGMAX_SCHEDULE, "wt_v2048_hw") where `impl` runs the NKI kernels on the transposed
+    weight (lm_head.transposed_weight: "nki_wt" with the kernels), else None (BF16 GEMM + `argmax_local_bf16`). The
+    world heads' stage kinds name it: regions of another variant never share a compiled template."""
+    from . import lm_head as lm_head_ops
+
+    return lm_head_ops.ARGMAX_SCHEDULE if lm_head_ops.transposed_weight(impl) else None
+
+
+def world_local_argmax(xw, wt, vs, variant):
+    """The world head's kernel step: xw [M, H] BF16 against this rank's slice wt [H, V/world] (vocab_start vs) ->
+    (max_v [M] fp32, global id [M] int32), lowest id on exact ties (the kernel, or the torch fallback off device)."""
+    from . import lm_head as lm_head_ops
+
+    if variant is not None and lm_head_ops.can_use_argmax(xw, wt):
+        assert variant == lm_head_ops.ARGMAX_SCHEDULE, variant  # the served schedule only
+        return lm_head_ops.lm_head_argmax_nki(xw, wt, vs)
+    return argmax_local_bf16(torch.matmul(xw, wt), vs)
+
+
+WORLD_ID_LIMIT = 1 << 24  # fp32 holds every integer below 2^24 exactly: the world pack's ids (V 248,320) travel as fp32
+
+
+def world_pack(max_v, max_i, n_blocks: int):
+    """(max_v [M] fp32, max_i [M] int32) over the M world-gathered rows -> [1, 2, n_blocks, M / n_blocks] fp32 (the
+    values, the ids as fp32 values: exact below `WORLD_ID_LIMIT`): one world all-gather carries both (no stale (value,
+    id) pair across two collectives); n_blocks: dp (sliced rows) or world (dup rows). No dtype view anywhere: j777
+    (plan 151) found neuronx-cc folding the old `max_v.view(torch.int32)` into the DMAs of the kernel's 128-row chunk
+    concat (M > 128) as converting DMAs (fp32 tile -> int32 by value: the max rounded to an integer)."""
+    M = max_v.shape[0]
+    assert M % n_blocks == 0, (M, n_blocks)
+    pk = torch.stack([max_v.to(torch.float32), max_i.to(torch.float32)], 0)
+    return pk.reshape(1, 2, n_blocks, M // n_blocks)
+
+
+def world_max_tree(vals, ids):
+    """vals, ids [S, C] fp32 (per world slice s and column c: the slice's max value and its id, an exact fp32 integer)
+    -> (vals [C], ids [C]): the max over the S slices and its slice's id, ties to the lowest slice (= the lowest id: the
+    slices ascend in vocab), as `torch.argmax`'s first maximum. No reduction, no runtime index and no dtype view:
+    adjacent blocks pair up level by level (block 2k holds lower slices than block 2k + 1, so a tie keeps 2k), a strict
+    fp32 `>` decides and `torch.where` carries the winner's value and id (-0.0 vs +0.0 is a tie; a block is replaced
+    only by a strictly greater one, so a NaN, never in valid logits, gives a defined answer and never an index). The
+    ids stay exact however a select lowers (a select, a 0/1 blend, a + up (b - a): integers below 2^24).
+    j775 (plan 151 stage 1): lite's argmax (max reduce, compare, iota) + `torch.gather` over the 32 slices faulted every
+    gather tile on every rank at C 192 (oob_mode error: an out-of-bound indirect DMA) where C 128 had passed."""
+    while vals.shape[0] > 1:
+        S = vals.shape[0]
+        n = S - S % 2
+        tail = (vals[n:], ids[n:]) if n < S else None  # an odd last block passes up (the highest slices)
+        v2, i2 = vals[:n].reshape(n // 2, 2, -1), ids[:n].reshape(n // 2, 2, -1)
+        up = v2[:, 1] > v2[:, 0]  # the upper block wins only when strictly greater
+        vals, ids = torch.where(up, v2[:, 1], v2[:, 0]), torch.where(up, i2[:, 1], i2[:, 0])
+        if tail is not None:
+            vals, ids = torch.cat([vals, tail[0]], 0), torch.cat([ids, tail[1]], 0)
+    return vals[0], ids[0]
+
+
+def world_combine(packed, tp: int, dp_rank):
+    """packed [world, 2, R, N] fp32 (every world slice's `world_pack`: R = dp sliced, R = world dup), dp_rank int64 [1]
+    -> (own [N] int32: this rank's DP group's ids, out [world, N] int32: row r = group r // tp's ids (the layout of the
+    TP heads' world `ids.ag`), max_v [R, N] fp32: the full-vocab max per row). Max over the world slices, ties to the
+    lowest slice = the lowest id (`argmax_combine`'s answer), through `world_max_tree` (no argmax, no gather, no dtype
+    view); the ids leave fp32 by value (exact integers)."""
+    S, _, R, N = packed.shape
+    assert packed.dtype == torch.float32, packed.dtype
+    vals, ids = world_max_tree(packed[:, 0].reshape(S, R * N), packed[:, 1].reshape(S, R * N))
+    ids = ids.to(torch.int32).reshape(R, N)
+    mx = vals.reshape(R, N)
+    if R == S:  # dup: block r is rank r's copy of group r // tp's rows (the tp copies of a group are the same rows)
+        out = ids
+        grp = ids.reshape(R // tp, tp, N)[:, 0]
+    else:  # sliced: block g is group g's rows
+        out = ids.repeat_interleave(tp, dim=0)
+        grp = ids
+    return grp.index_select(0, dp_rank)[0], out, mx
 
 
 def make_lm_head_argmax(argmax_fn):

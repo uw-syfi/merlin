@@ -502,6 +502,10 @@ class PDDecodeProfile(AgentXFP8Profile):
     # tp_rank, main's) or "dma" (rank_select.rank_block on tp_index; the served deployment's decode pool,
     # PD_200M_ROW_SELECT); FLASHNEXT_ROW_SELECT overrides
     row_select: str = "index"
+    # plan 151: the MTP draft heads over the world vocab slices (EngineConfig.lm_head_world): "0" (the TP slice heads,
+    # main's) or "mtp" (the world-vocab draft heads; the served deployment's decode pool, PD_200M_LM_HEAD_WORLD);
+    # FLASHNEXT_LM_HEAD_WORLD overrides
+    lm_head_world: str = "0"
 
     def grid(self) -> Grid:
         """Every decode bucket at every context bucket; with plan 100's decode rungs the lower rungs only at the
@@ -513,7 +517,7 @@ class PDDecodeProfile(AgentXFP8Profile):
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import (
-            PD_DECODE_IMPLS, PLE_TP_SHARD_ENV, ROW_SELECT_ENV)
+            LM_HEAD_WORLD_ENV, PD_DECODE_IMPLS, PLE_TP_SHARD_ENV, ROW_SELECT_ENV)
 
         # moe_pad_rows: a B10 bucket's 30 rows per chip are padded to 32 and sliced (T = 256); B8 is unchanged.
         # G1 with the PLE window (one state slot per request) and the classic GDN layouts dropped.
@@ -532,6 +536,8 @@ class PDDecodeProfile(AgentXFP8Profile):
         kw["pd_bulk_io"] = self.pd_bulk_io
         # plan 165: the decode MoE world row gather's rank slice (index | dma); FLASHNEXT_ROW_SELECT overrides
         kw["row_select"] = os.environ.get(ROW_SELECT_ENV, "").strip() or self.row_select
+        # plan 151: the MTP draft heads' vocab slices (0 | mtp); FLASHNEXT_LM_HEAD_WORLD overrides
+        kw["lm_head_world"] = os.environ.get(LM_HEAD_WORLD_ENV, "").strip() or self.lm_head_world
         return kw
 
 
@@ -1179,6 +1185,10 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # their rank slice by DMA (rank_select.rank_block on the tp_index input; its start-up self-test on every rank).
     # Every other pool keeps main's index_select
     PD_200M_ROW_SELECT = (("row_select", "dma"),)
+    # plan 151 r6 (E2E15 j796's FLASHNEXT_LM_HEAD_WORLD=mtp): the served decode pool's MTP draft heads argmax over the
+    # world vocab slices (V / 32 rows per rank, one packed world all-gather; its start-up self-test on every rank).
+    # Every other pool keeps main's TP slice heads
+    PD_200M_LM_HEAD_WORLD = (("lm_head_world", "mtp"),)
     PROFILES["AGENTX_PD16_200M_B16_K3_V2"] = replace(
         PROFILES["AGENTX_PD16_200M_B16_K3"], name="AGENTX_PD16_200M_B16_K3_V2",
         arena_bytes=16 * 10**9, host_reserve_gb=85.0, numa_split_roles=True,
@@ -1201,13 +1211,14 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # header's numpy view, the decode chain's native PLE embed and own-group-first read-back (plan 141, E2E14 j785), the
     # long-lived shared mappings in 64 MiB VMA pieces (plan 164), the prefill pools' host relink with a verify sample
     # every 64th relink (plan 167); the decode pool's MoE row gathers slice by DMA (plan 165 route c,
-    # PD_200M_ROW_SELECT); glibc's 8 MiB trim threshold, set after the RAM guard (plan 164 late); the frontend's chat
+    # PD_200M_ROW_SELECT) and its MTP draft heads argmax over the world vocab slices (plan 151,
+    # PD_200M_LM_HEAD_WORLD); glibc's 8 MiB trim threshold, set after the RAM guard (plan 164 late); the frontend's chat
     # records carry their block hashes; and the supervisor's prompt slab and tokenize memo.
     PROFILES["AGENTX_PD16_200M_B24_K3_T4096"] = replace(
         PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_T4096",
         pool_specs=_PREFILL_FP8KV_T4096_POOLS + (
             PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8,
-                     PD_200M_DECODE_PLACEMENT + PD_200M_BULK_IO + PD_200M_ROW_SELECT),),
+                     PD_200M_DECODE_PLACEMENT + PD_200M_BULK_IO + PD_200M_ROW_SELECT + PD_200M_LM_HEAD_WORLD),),
         arena_bytes=44_188 * 452_608, host_reserve_gb=95.0, numa_decode_cpu_frac=0.4, supervisor_gc=30,
         announce="soft", async_handoff=True, async_restore=True, gc_sync=(1024, 1024), stats_period_s=(0.5, 2.0),
         ple_resident="populate", rank_threads=1, inbox_reader=True, record_hashes=True, native_trie=("dec", "tier"),
