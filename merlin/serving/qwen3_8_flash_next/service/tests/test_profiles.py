@@ -633,6 +633,33 @@ def test_only_the_served_prefill_pools_export_per_group_and_from_the_host_tier()
         assert not (getattr(PROFILES[name], "export_per_group", False) or getattr(PROFILES[name], "host_export", False))
 
 
+def test_only_the_served_prefill_pools_agree_their_restores():
+    """Plan 173's agreed restore readiness (until this fold E2E15 j796's FLASHNEXT_PD_RESTORE_AGREE=1, _WAIT_MS=0 and
+    _VERIFY=64): the served deployment's prefill pools agree each step's due restores, postpone without waiting for
+    the worker and read every 64th released postponed batch back; the settings pass pd_prefill_sched's checks. Its
+    decode pool, main's deployments, the other 200M deployments and the 2-chip replica keep the full restore drain."""
+    from merlin.serving.qwen3_8_flash_next.service import pd_prefill_sched as PS
+    from merlin.serving.qwen3_8_flash_next.service.profiles import AgentXPD16Profile
+
+    p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    pre = [pp for ps, pp in p.pool_profiles() if ps.role == "prefill"]
+    assert len(pre) == 2 and all((pp.restore_agree, pp.restore_agree_wait_ms, pp.restore_agree_verify) == (True, 0.0, 64)
+                                 for pp in pre)
+    assert all(PS.restore_agree_of(pp, env={}) == dict(wait_ms=0.0, force=0, verify=64, selftest="gate") for pp in pre)
+    # the rule's prerequisites, as the stack folds them: the deployment's async restores (a restore stager), own marks,
+    # the pools' coded tier, multi-step restores; with a pool agree no rank refuses it
+    assert p.async_restore and p.rank_env()["FLASHNEXT_PD_ASYNC_RESTORE"] == "1" and "agree" in p.shm_ring
+    assert all(PS.restore_agree_refusal(stager=object(), agree=object(), own_marks=PS.PDPrefillScheduler.own_marks,
+                                        coded=pp.host_codec) is None for pp in pre)
+    assert not any(getattr(pp, "restore_agree", False) for ps, pp in p.pool_profiles() if ps.role == "decode")
+    for name, q in PROFILES.items():
+        if isinstance(q, AgentXPD16Profile) and name != "AGENTX_PD16_200M_B24_K3_T4096":
+            assert not any(getattr(pp, "restore_agree", False) for _, pp in q.pool_profiles()), name
+    for name in ("AGENTX_2CHIP", "PD_PREFILL_4C", "PD_PREFILL_4C_MTP"):
+        assert not getattr(PROFILES[name], "restore_agree", False), name
+        assert PS.restore_agree_of(PROFILES[name], env={}) is None, name
+
+
 def test_only_the_served_prefill_pools_code_their_host_tier():
     """Plan 71's lossless coded host tier (EngineConfig.host_codec; until this fold pd16_job's SERVED_ENV set
     FLASHNEXT_HOST_CODEC=1 for every deployment it launched): the served deployment's prefill pools code their tier;

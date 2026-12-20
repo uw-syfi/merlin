@@ -584,6 +584,44 @@ class HostKV:
         self._rows_into([(hb, None) for hb in hbs], buf, len(hbs))
         return buf
 
+    def verify_restored(self, pairs, state=None, last: int | None = None) -> dict:
+        """Plan 173: a restore's destination read back from the device and compared bit for bit with the host tier's
+        bytes (decoded under the codec). pairs [(hb, global block)] (this shard's blocks only; `last`: only the last
+        `last` of them), state (hs, slot) or None. Committed content only: each block's row and the slot's row (a
+        chunk's padding reads block 0 and is never compared). Synchronous: each read waits for the device, so it sees
+        every scatter launched before it. The host entries must stay in the store until it returns (the caller holds
+        them). Returns dict(blocks, kv_bad: blocks that differ, state_bytes, state_bad: bytes that differ, first:
+        (block or "state", differing byte offsets) of the first difference, None when equal)."""
+        own = [(hb, lb) for hb, gb in pairs if (lb := self._own(gb)) is not None]
+        if last is not None:
+            own = own[-last:] if last > 0 else []
+        C = self.chunk
+        kv_bad, first = 0, None
+        for i in range(0, len(own), C):
+            part = own[i:i + C]
+            n = len(part)
+            rows = self._dev_kv_to_cpu_u8(self._gather_kv(self._i64([lb for _, lb in part] + [0] * (C - n))))[:n]
+            self._hold.clear()
+            ref = self._get_rows([hb for hb, _ in part])
+            bad = (rows != ref).reshape(n, -1).any(dim=1)
+            kv_bad += int(bad.sum())
+            if first is None and bool(bad.any()):
+                j = int(bad.nonzero()[0, 0])
+                first = (part[j][1], (rows[j] != ref[j]).nonzero().flatten()[:8].tolist())
+        st_n = st_bad = 0
+        if state is not None:
+            hs, slot = state
+            flats = self._sgather(self.slot_groups, self._i64([slot]))
+            got = torch.cat([f.cpu().reshape(-1).view(torch.uint8) for f in flats])
+            self._hold.clear()
+            ref = self._state_raw(hs)[:got.numel()]
+            st_n = int(got.numel())
+            diff = got != ref
+            st_bad = int(diff.sum())
+            if first is None and st_bad:
+                first = ("state", diff.nonzero().flatten()[:8].tolist())
+        return dict(blocks=len(own), kv_bad=kv_bad, state_bytes=st_n, state_bad=st_bad, first=first)
+
     # The host-plane worker's reads (plan 87, RestoreStager). The main thread resolves the
     # sources at RestoreStager.add, so the worker never reads the store's dicts, which admission changes while it
     # runs. The units stay valid until the step's end: HostTier.hold_restores keeps the entries until the stager
@@ -1171,7 +1209,23 @@ class RestoreStager:
         self.added += -(-len(own) // h.chunk) + (state is not None)
         self.added_by[group] = self.added
         self.stats["restores"] += 1
+        if self._kept is not None:  # plan 173 verify mode: the restore's destination, for its read-back
+            self._kept.append((group, list(pairs), state))
         self._feed()
+
+    _kept = None  # plan 173 (keep_adds): [(group, pairs, state)] of the restores queued since the last take_kept
+
+    def keep_adds(self, on: bool = True) -> None:
+        """Plan 173's verify mode: from now on keep each restore's (group, pairs, state) for the scheduler, which
+        takes them after each admission (`take_kept`) to read its postponed batches back; off: none kept."""
+        self._kept = [] if on else None
+
+    def take_kept(self) -> list:
+        """The restores queued since the last call [(group, pairs, state)] (empty when none are kept)."""
+        out = self._kept or []
+        if self._kept is not None:
+            self._kept = []
+        return out
 
     def new_step(self) -> None:
         """A step boundary: the previous step's slices landed before this step's first region ran (in order), so
@@ -1210,14 +1264,26 @@ class RestoreStager:
             return self.pending
         return self._piece_threaded()
 
-    def drain(self, upto: int | None = None) -> None:
+    def drain(self, upto: int | None = None, deadline: float | None = None) -> bool:
         """Issue the queued slices now, up to slice `upto` in `add` order (None: all), as no step overlaps them or the
-        step's launches are over; waits for the worker's slices (HostPlaneError on a worker failure or stall)."""
+        step's launches are over; waits for the worker's slices (HostPlaneError on a worker failure or stall). True
+        once every slice up to `upto` is issued.
+
+        deadline (plan 173; a time.perf_counter() time): wait for the worker no longer than that. The slices the
+        worker has finished are issued in order (a deadline already past issues those and waits for none); at the
+        deadline the rest stay queued / on the worker, in order, for the next pieces or drain, and the drain returns
+        False (stats drain_capped)."""
         t0 = time.perf_counter()
+        done = True
         while self.pending and (upto is None or self.issued < upto):
-            self._drain_one()
+            if not self._drain_one(deadline):
+                done = False
+                break
+        if not done:
+            self.stats["drain_capped"] = self.stats.get("drain_capped", 0) + 1
         self.stats["drain_s"] += time.perf_counter() - t0
         self.stats["worker_busy_s"] = self.plane.stats["busy_s"]
+        return done
 
     def settle(self) -> None:
         """Wait for every slice issued so far (the self-tests' completion): every slot back to the worker."""
@@ -1338,20 +1404,161 @@ class RestoreStager:
             self._idle_t = t
         return self.pending
 
-    def _drain_one(self) -> None:
-        """Issue the next slice now, waiting for the worker if it must (counted as late)."""
+    def _drain_one(self, deadline: float | None = None) -> bool:
+        """Issue the next slice now, waiting for the worker if it must (counted as late). deadline (plan 173, a
+        time.perf_counter() time): wait no longer than that; False when the next slice cannot be issued by then
+        (nothing issued: it stays first in line). True: a slice issued, or nothing to wait for."""
         self.plane.check()
         if self.q and self.q[0][0] == "kv" and not self.free_slots and self.launched:
             self._reclaim(next(iter(self.launched)))  # the worker needs a slot: the oldest launched one's
         self._feed()
         if not self.staging:
-            return
-        kind, job, slot, meta = self.staging.popleft()
+            return deadline is None or not self.q
+        kind, job, slot, meta = self.staging[0]
         waited = not job.done
         t = time.perf_counter()
+        if waited and deadline is not None and not self.plane.wait_until(job, deadline):
+            self.stats["ready_wait_s"] += time.perf_counter() - t
+            self.stats["ready_waits"] += 1
+            return False
+        self.staging.popleft()
         value = self.plane.result(job)  # raises on a worker failure or a stall
         if waited:
             self.stats["ready_wait_s"] += time.perf_counter() - t
             self.stats["ready_waits"] += 1
         self._launch(kind, slot, meta, value)
         self.stats["slices_late"] += 1
+        return True
+
+
+# ---------------------------------------------------------------------------------------------- plan 173 self-test
+def restore_agree_self_test(h: HostKV, st: RestoreStager, lag: int, free_local: list, slot: int, group=None,
+                            chunks: int | None = None, wait_ms: float = 10.0, regions: int = 8, max_steps: int = 32,
+                            log=print) -> dict:
+    """Plan 173's start-up self-test (safeguard 1; pd_prefill_sched.run_restore_agree_self_test, on with the pool
+    profile's restore_agree): a postponed restore through the served stager `st`, read back bit for bit at its agreed
+    ready step. One synthetic host entry (random bytes, finite floats; private negative ids) of `chunks` chunks
+    (default RESTORE_BUFS + 2, the last half full: the slots wrap) plus a state, restored into local blocks
+    free_local[:K] and state row `slot`:
+      step t     its boundary queues the restore (`add`, group=: the served tally) while the worker is held (a job
+                 ahead of it), so nothing is staged by the step's end; the bounded drain (deadline now: X = 0) issues
+                 nothing and the flag is 0 (forced: FLASHNEXT_PD_RESTORE_AGREE_FORCE's postponement);
+      t + 1 ...  the worker goes on; each step's boundary (`new_step`), its launch loop (`regions` filler region
+                 launches into free_local[K:K + chunk], the lagged waits, a piece after each), then the drain capped at
+                 `wait_ms`: a step whose drain stops at its deadline is postponed again (at most max_steps);
+      ready      the next boundary, then HostKV.verify_restored: every restored block row and the slot's row against
+                 the host tier's bytes (decoded under the codec), and the host bytes against the source.
+    free_local: local blocks no request holds (K + chunk, block 0 excluded); slot: a state row no request holds.
+    Raises RuntimeError on any difference (both sides logged) or a restore not issued in max_steps; leaves the store
+    without its entries, the blocks zeroed, the stager idle and its and the store's counters as they were (its
+    added / issued tally moved on). Returns the steps, the slices issued per step and the timings."""
+    import threading as _th
+
+    assert not st.pending, "the restore agree self-test runs on an idle stager"
+    C, S = h.chunk, h.shards
+    K = (chunks if chunks is not None else RESTORE_BUFS + 2) * C - C // 2
+    assert len(free_local) >= K + C and 0 not in free_local and len(set(free_local)) == len(free_local), \
+        (len(free_local), K + C)
+    gen = torch.Generator().manual_seed(17317)
+    src = torch.randint(0, 256, (K, h.unit_bytes), dtype=torch.uint8, generator=gen)
+    sb = src.view(torch.bfloat16)
+    sb[~torch.isfinite(sb)] = 0
+    parts = []
+    for g, nb in zip(h.slot_groups, h.state_parts):
+        x = torch.randint(0, 256, (nb,), dtype=torch.uint8, generator=gen).view(g[0].dtype)
+        x[~torch.isfinite(x)] = 0
+        parts.append(x.view(torch.uint8))
+    sref = torch.cat(parts)
+    hb0, hs0 = -1 - 64 * C, -301  # private negative ids (below every other self-test's)
+    hbs = [hb0 - k for k in range(K)]
+    stats0, hst0 = dict(st.stats), dict(h.stats)
+    units = h._take(K)
+    if h.codec is not None:
+        h.codec.put("b", hbs, src.numpy())
+    else:
+        h.arena[torch.tensor(units, dtype=torch.int64)] = src
+    for hb, u in zip(hbs, units):
+        h.blocks[hb] = u
+    su = h._take(h.state_units)
+    h._put_state(su, hs0, sref)
+    h.states[hs0] = su
+    dest, filler = list(free_local[:K]), list(free_local[K:K + C])
+    pairs = [(hb, lb * S + h.shard) for hb, lb in zip(hbs, dest)]
+    zeros = h._kv_to_dev(h._kv_cpu_payload(torch.zeros((C, h.unit_bytes), dtype=torch.uint8)))
+    fidx = h.to_dev(torch.tensor(filler, dtype=torch.int64))
+    out = dict(blocks=K, chunks=-(-K // C), slot=slot, issued=[])
+    t = time.perf_counter()
+    gate = _th.Event()
+    try:
+        st.new_step()  # step t
+        st.plane.submit(gate.wait, 60.0, name="restore agree self-test hold")  # the worker busy past step t's end
+        st.add(pairs, (hs0, slot), group=group)
+        mark, i0 = st.added, st.issued
+        out["slices"] = mark - i0
+        done = st.drain(mark, deadline=time.perf_counter())  # X = 0: what the worker finished (nothing)
+        out["issued"].append(st.issued - i0)
+        if done:
+            raise RuntimeError("restore agree self-test: the held worker issued the restore at step t")
+        gate.set()
+        steps = 0
+        while not done:  # the postponed steps (the flag 0 at step t forced; later ones by the drain's deadline)
+            steps += 1
+            if steps > max_steps:
+                raise RuntimeError(f"restore agree self-test: {st.issued - i0} of {mark - i0} slices issued after "
+                                   f"{max_steps} postponed steps of {regions} regions and a {wait_ms} ms drain")
+            n0 = st.issued
+            st.new_step()
+            pend = []
+            for _ in range(regions):  # the launch loop: a filler region, the lagged wait, a piece
+                pend.append(h._scatter_kv(fidx, zeros))
+                if len(pend) > lag:
+                    h.wait(pend.pop(0))
+                st.tick()
+                st.piece()
+                if st.pending and not st.ready:
+                    time.sleep(0.0005)  # a region's worth of device time: the worker runs meanwhile
+            for x in pend:
+                h.wait(x)
+            done = st.drain(mark, deadline=time.perf_counter() + wait_ms / 1e3)
+            out["issued"].append(st.issued - n0)
+        out["postponed_steps"] = steps
+        st.new_step()  # the agreed ready step's boundary: every slice issued before it
+        out["ms"] = round((time.perf_counter() - t) * 1e3, 3)
+        res = h.verify_restored(pairs, (hs0, slot))
+        bad = []
+        if res["blocks"] != K or res["state_bytes"] != h.state_bytes:
+            bad.append(f"compared {res['blocks']} blocks / {res['state_bytes']} state bytes, expected {K} / "
+                       f"{h.state_bytes}")
+        if res["kv_bad"] or res["state_bad"]:
+            bad.append(f"device vs host: {res['kv_bad']} of {K} blocks and {res['state_bad']} of "
+                       f"{res['state_bytes']} state bytes differ (first: {res['first']})")
+            if res["first"] is not None and res["first"][0] != "state":
+                lb = res["first"][0]
+                j = dest.index(lb)
+                dev = h._dev_kv_to_cpu_u8(h._gather_kv(h._i64([lb] + [0] * (C - 1))))[0]
+                h._hold.clear()
+                log(f"restore agree self-test block {lb}: device {dev[:16].tolist()} host "
+                    f"{h._get_rows([hbs[j]])[0][:16].tolist()} source {src[j][:16].tolist()}")
+        hrows, hstate = h._get_rows(hbs), h._state_raw(hs0)
+        if not torch.equal(hrows, src) or not torch.equal(hstate[:sref.numel()], sref):
+            bad.append("the host tier's bytes differ from the source")
+        out.update(kv_bad=res["kv_bad"], state_bad=res["state_bad"])
+    finally:
+        gate.set()
+        if st.pending:  # a failure mid-way: what was queued is issued, so the slots and the worker are idle again
+            st.drain()
+        st.settle()
+        h.free_ids(hbs, [hs0])
+        for i in range(0, len(dest) + len(filler), C):
+            part = (dest + filler)[i:i + C]
+            h._sync(h._scatter_kv(h._i64(part + [0] * (C - len(part))), zeros))
+        st.stats.clear()
+        st.stats.update(stats0)
+        for k, v in hst0.items():
+            if k in h.stats:
+                h.stats[k] = v
+    if bad:
+        for b in bad:
+            log(f"restore agree self-test MISMATCH: {b}")
+        raise RuntimeError(f"restore agree self-test failed: {bad[0]}")
+    return out

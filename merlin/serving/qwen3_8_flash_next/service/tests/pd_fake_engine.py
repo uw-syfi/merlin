@@ -895,6 +895,12 @@ class FakePrefillPoolProfile(AgentXFP8Profile):
     # PDPrefillProfile's proactive pre-spill (pd_prefill_sched._proactive_spill; 0: off)
     proactive_spill_free_blocks: int = 0
     proactive_spill_budget_blocks: int = 0
+    # PDPrefillProfile's coded host tier (plan 173's refusal reads it; the fakes' tier is raw either way) and plan
+    # 173's agreed restore readiness (pd_prefill_sched; False: main's)
+    host_codec: bool = False
+    restore_agree: bool = False
+    restore_agree_wait_ms: float = 10.0
+    restore_agree_verify: int = 0
 
     def engine_kwargs(self) -> dict:
         return dict(super().engine_kwargs(), impls={}, prefill_varlen="window", prefill_window=self.window,

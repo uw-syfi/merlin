@@ -136,6 +136,31 @@ class HostPlane:
             raise HostPlaneError(f"{self.name}: {job.name} failed on the worker: {type(e).__name__}: {e}\n{tb}") from e
         return job.value
 
+    def wait_until(self, job: Job, deadline: float) -> bool:
+        """Plan 173: wait for the job until `deadline` (a time.perf_counter() time): True once it is done, False at
+        the deadline (nothing raised: the caller decides, e.g. postpones what needs the job). A failed or dead worker
+        raises HostPlaneError as `result` does, and so does a wait past stall_s (a deadline that far out is `result`'s
+        stall). The job's own error is `result`'s to raise. A wait counts in stats wait_s / waits as result's."""
+        if job.done:
+            return True
+        t0 = time.perf_counter()
+        end = min(float(deadline), t0 + self.stall_s)
+        with self.cv:
+            while not job.done:
+                self._raise_locked()
+                left = end - time.perf_counter()
+                if left <= 0:
+                    if end < float(deadline):
+                        raise HostPlaneError(
+                            f"{self.name} stalled: {job.name} not done {time.perf_counter() - t0:.1f} s after the "
+                            f"main thread started waiting (running {self.current}, {self.queued} queued, worker "
+                            f"alive {self.th is not None and self.th.is_alive()})")
+                    break
+                self.cv.wait(min(left, 1.0))
+        self.stats["wait_s"] += time.perf_counter() - t0
+        self.stats["waits"] += 1
+        return job.done
+
     @property
     def queued(self) -> int:
         """Jobs not done: queued (both classes) and running."""

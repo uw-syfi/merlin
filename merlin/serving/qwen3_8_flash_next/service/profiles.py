@@ -403,6 +403,14 @@ class PDPrefillProfile(AgentXFP8Profile):
     # plan 96: host-tier-sourced P->D exports in export2's final form (pd_prefill_sched._xnew, the export's rows below
     # the restored prefix read from the rank's host tier; False: every export's rows from the device, main's)
     host_export: bool = False
+    # plan 173: agreed restore readiness (pd_prefill_sched "Agreed restore readiness"; PD_200M_RESTORE_AGREE): the
+    # pool's ranks agree every step which due restore batches every rank issued; a group's batch that one rank could
+    # not issue by the step's end waits a step on every rank (False: the full restore drain, main's).
+    # restore_agree_wait_ms: the step-end drain's wait for the host-plane worker before it postpones (0-1,000 ms);
+    # restore_agree_verify: every n-th released postponed batch is read back and compared (0: none)
+    restore_agree: bool = False
+    restore_agree_wait_ms: float = 10.0
+    restore_agree_verify: int = 0
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS, PREFILL_PLE_TP_SHARD_ENV
@@ -1165,13 +1173,18 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     PD_200M_BULK_IO = (("pd_bulk_io", True),)
     # plan 105's scheduler walks (E2E11b j754's launch; decision-equal)
     PD_T4096_SCHED_WALKS = (("sched_rematch", True), ("sched_keys", True))
+    # plan 173 (E2E15 j796's FLASHNEXT_PD_RESTORE_AGREE=1, _WAIT_MS=0 and _VERIFY=64): the served prefill pools' ranks
+    # agree each step's due restores (pd_prefill_sched "Agreed restore readiness"; its start-up self-test on every
+    # rank): a group's due batch that one rank's step-end drain could not issue without waiting for the host-plane
+    # worker waits a step on every rank, and every 64th released postponed batch is read back
+    PD_200M_RESTORE_AGREE = (("restore_agree", True), ("restore_agree_wait_ms", 0.0), ("restore_agree_verify", 64))
     _PREFILL_FP8KV_T4096_POOLS = (
         PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP_FP8KV_T4096", 4,
                  PD_HOST_TIER_V2 + PD_T4096_SNAPSHOTS + PD_T4096_PLE + PD_200M_HOST_CODEC + PD_T4096_HOST
-                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE),
+                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE + PD_200M_RESTORE_AGREE),
         PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP_FP8KV_T4096", 4,
                  PD_HOST_TIER_V2 + PD_T4096_SNAPSHOTS + PD_T4096_PLE + PD_200M_HOST_CODEC + PD_T4096_HOST
-                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE),
+                 + PD_200M_BULK_IO + PD_T4096_SCHED_WALKS + PD_T4096_CACHE + PD_200M_RESTORE_AGREE),
     )
     _PREFILL_FP8KV_1X8P_POOLS = (
         PoolSpec("prefill0", "prefill", "PD_PREFILL_8C_MTP_FP8KV", 8, PD_HOST_TIER_V2 + PD_200M_SNAPSHOTS),
@@ -1210,7 +1223,8 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # decode tries and prefill tiers, every pool's exchange and agree through its shared-memory ring, the exchange
     # header's numpy view, the decode chain's native PLE embed and own-group-first read-back (plan 141, E2E14 j785), the
     # long-lived shared mappings in 64 MiB VMA pieces (plan 164), the prefill pools' host relink with a verify sample
-    # every 64th relink (plan 167); the decode pool's MoE row gathers slice by DMA (plan 165 route c,
+    # every 64th relink (plan 167) and their agreed restore readiness (plan 173, PD_200M_RESTORE_AGREE); the decode
+    # pool's MoE row gathers slice by DMA (plan 165 route c,
     # PD_200M_ROW_SELECT) and its MTP draft heads argmax over the world vocab slices (plan 151,
     # PD_200M_LM_HEAD_WORLD); glibc's 8 MiB trim threshold, set after the RAM guard (plan 164 late); the frontend's chat
     # records carry their block hashes; and the supervisor's prompt slab and tokenize memo.

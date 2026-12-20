@@ -206,9 +206,15 @@ class FakePlaneStager:
         self.stats["worker_busy_s"] = self.plane.stats["busy_s"]
         return self.pending
 
-    def drain(self, upto=None):
+    def drain(self, upto=None, deadline=None):
+        """RestoreStager.drain: deadline (plan 173, a time.perf_counter() time): the finished fills at once, then waits
+        for the worker no longer than that; False when a fill up to `upto` is still staged then."""
         while self.staging and (upto is None or self.issued < upto):
+            if deadline is not None and not self.plane.wait_until(self.staging[0], deadline):
+                self.stats["drain_capped"] = self.stats.get("drain_capped", 0) + 1
+                return False
             self.piece(paced=False)
+        return True
 
     def close(self):
         self.plane.close()
