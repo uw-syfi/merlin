@@ -11,13 +11,20 @@ profile selects "nki_wt" and the kernels import, `transposed_weight`). Served sc
 `lm_head_nki.py` also holds the schedules the A/B did not select (`wt_v2048`, `wt_v2048_mix`, `wt_v1024`, `wt_v512`,
 `direct`, `local_topk_wt_k64_mix`); this wrapper builds only the served entries.
 
+Plan 151 (EngineConfig.lm_head_world "mtp"): the MTP draft heads over the world vocab slices run the served argmax
+schedule (`ARGMAX_SCHEDULE`) on each rank's pre-transposed world slice `lm_head_t_world [H, V / world]` (ops/head.py
+"world-vocab heads"); `world_self_test` is their start-up check (Engine.lm_head_world_self_test) and
+`release_programs` releases what it compiled and loaded.
+
 Strict contract (`CONTRACT-agentx.md:109-113`): `lm_head` weights are ALWAYS pure BF16 (zero FP8 quantization).
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
+import sys
 from pathlib import Path
 
 import torch
@@ -26,6 +33,8 @@ PMAX = 128
 TOPK_V_TILE = 2048
 MAX_LOCAL_TOPK = 64
 ARGMAX_ENTRY = "lm_head_argmax_wt_v2048_hw"
+ARGMAX_SCHEDULE = ARGMAX_ENTRY.removeprefix("lm_head_argmax_")  # "wt_v2048_hw" (plan 151: the world heads'
+# stage kinds and self-test name it, head.world_variant)
 TOPK_ENTRIES = {24: "lm_head_local_topk_wt_k24", 32: "lm_head_local_topk_wt_k32", 64: "lm_head_local_topk_wt_k64"}
 ENTRIES = (ARGMAX_ENTRY, *TOPK_ENTRIES.values())
 
@@ -366,4 +375,417 @@ def lm_head_self_test(run_fn=None, *, device=None, V_l: int = 4736, H: int = 256
         and all(v["ok"] for v in report["local_topk"].values())
     )
     report["ok"] = all_ok
+    return report
+
+
+# ====================================================================== plan 151: world-vocab heads, start-up check
+def world_tie_spec(V: int, world: int, tp: int, H: int, nprog: int = 2) -> dict:
+    """Planted exact ties for the world-vocab heads (plan 151) over a vocab of V ids: world slices of V/world ids, TP
+    slices of V/tp, LNC programs of half a slice, the kernel's 2048-column V-tiles. Each case is one row direction
+    (16 hidden columns): x 1.0 on them, w 1.0 on them for the case's planted ids (logit exactly 16.0, every other id
+    0.0), so the expected id is the lowest planted id. Plus an all-zero row (every logit 0.0: id 0) and a negative-only
+    row (its direction dense 2.0 over every vocab row, 0.25 for its two planted ids, x -1.0: logits -32.0 / -4.0).
+    Returns {"x": [n, H] BF16, "ids": [n] int32, "max": [n] fp32, "planted": [(cols, ids)], "neg": (cols, ids),
+    "names": [n]}. Cases whose ids fall outside [0, V) or collide are dropped (small test vocabularies)."""
+    Vw, Vt = V // world, V // tp
+    raw = [((Vw - 1, Vw), "world slice 0|1"), ((Vt - 1, Vt), "TP slice 0|1 (world slice tp|tp+1)"),
+           ((2047, 2048), "V-tile edge"), ((Vw // nprog - 1, Vw // nprog), "world slice LNC program edge"),
+           ((Vt // nprog - 1, Vt // nprog), "TP slice LNC program edge"), ((2 * Vt - 1, 2 * Vt), "TP slice 1|2"),
+           (((world - 1) * Vw + 2047, (world - 1) * Vw + 2048), "last world slice V-tile edge"),
+           ((V - 2, V - 1), "vocab tail"), ((0, V - 1), "vocab extremes"),
+           ((5 * Vw + 100, 20 * Vw + 100), "two groups' slices"), ((Vt - 1, Vt, Vw), "three slices"),
+           ((V - 1,), "last id alone"), ((Vw + 3,), "world slice 1 alone"),
+           ((9 * Vw + 5, 9 * Vw + 300), "intra-tile tie, world slice 9"), ((2 * Vw - 1, 2 * Vw), "world slice 1|2"),
+           ((17 * Vw + Vw // nprog - 1, 17 * Vw + Vw // nprog), "world slice 17 LNC program edge")]
+    cases = []
+    for ids, nm in raw:
+        if all(0 <= v < V for v in ids) and len(set(ids)) == len(ids) and (tuple(ids), nm) not in cases:
+            cases.append((tuple(ids), nm))
+    n = len(cases) + 2
+    assert H >= 16 * n, (H, n)
+    x = torch.zeros(n, H, dtype=torch.bfloat16)
+    planted, exp_i, exp_v, names = [], [], [], []
+    for k, (ids, nm) in enumerate(cases):
+        cols = slice(16 * k, 16 * k + 16)
+        x[k, cols] = 1.0
+        planted.append((cols, ids))
+        exp_i.append(min(ids))
+        exp_v.append(16.0)
+        names.append(nm)
+    exp_i.append(0)  # row n - 2: all zero
+    exp_v.append(0.0)
+    names.append("all-zero row (every id ties at 0.0)")
+    kneg = n - 1
+    neg_cols = slice(16 * kneg, 16 * kneg + 16)
+    neg_ids = tuple(sorted({min(42, V - 1), min(3 * Vt + 100, V - 2)}))
+    x[kneg, neg_cols] = -1.0
+    exp_i.append(neg_ids[0])
+    exp_v.append(-4.0)
+    names.append("negative-only logits")
+    return {"x": x, "ids": torch.tensor(exp_i, dtype=torch.int32), "max": torch.tensor(exp_v, dtype=torch.float32),
+            "planted": planted, "neg": (neg_cols, neg_ids), "names": names}
+
+
+def world_tie_weight(spec: dict, v0: int, v1: int, H: int, transposed: bool = True) -> torch.Tensor:
+    """The planted-tie lm_head rows [v0, v1) of `world_tie_spec`: BF16 [H, v1 - v0] (transposed) or [v1 - v0, H]."""
+    w = torch.zeros(H, v1 - v0, dtype=torch.bfloat16)
+    ncols, nids = spec["neg"]
+    w[ncols, :] = 2.0
+    for cols, ids in spec["planted"]:
+        for v in ids:
+            if v0 <= v < v1:
+                w[cols, v - v0] = 1.0
+    for v in nids:
+        if v0 <= v < v1:
+            w[ncols, v - v0] = 0.25
+    return w if transposed else w.t().contiguous()
+
+
+TREE_CASES = ("every slice equal (slice 0)", "-0.0 low slices, +0.0 high (slice 0's -0.0)",
+              "+0.0 low slices, -0.0 high (slice 0's +0.0)", "-0.0 at slice 3 ties +0.0 at slice 9 over negatives",
+              "equal maxima at slices a < b (slice a)", "strict maximum in the last slice (id V - 1)",
+              "negative-only, equal -1e-30 at slices 12 and 30", "subnormal at the last slice over +0.0",
+              "a tie at 3e38 (slices 5, 6)", "random N(0, 1)")
+
+
+def world_tree_spec(world: int, tp: int, R: int, N: int, V: int, seed: int = 151) -> dict:
+    """Synthetic world packs for the combine alone (plan 151, after j777): every world slice's `head.world_pack` output
+    [world, 2, R, N] fp32 (values; ids s V/world + [0, V/world) as fp32 values), NaN-free, with one `TREE_CASES`
+    pattern per column (column c: case c % 10) planting exact ties (the lowest slice = the lowest id wins), -0.0 vs
+    +0.0 (a tie: the lower slice's bits), negative-only and subnormal maxima, a 3e38 tie and the last id V - 1. Dup
+    packs (R = world) repeat each group's first row block over its tp copies, as served. Returns {"packs", "ids" [R, N]
+    int32, "max" [R, N] fp32: the first maximum over the slices (torch.argmax's), "case" [R, N] int64}."""
+    g = torch.Generator().manual_seed(seed + 977 * N + R)
+    C, Vw = R * N, V // world
+    v = torch.randn(world, C, generator=g)
+    ids = (torch.arange(world).reshape(world, 1) * Vw + torch.randint(0, Vw, (world, C), generator=g)).to(torch.int64)
+    case = torch.arange(C) % len(TREE_CASES)
+    for c in range(C):
+        k, a = int(case[c]), (c // len(TREE_CASES)) % (world // 2)
+        if k == 0:
+            v[:, c] = 1.5
+        elif k == 1:
+            v[:world // 2, c], v[world // 2:, c] = -0.0, 0.0
+        elif k == 2:
+            v[:world // 2, c], v[world // 2:, c] = 0.0, -0.0
+        elif k == 3:
+            v[:, c] = -1.0
+            v[3, c], v[9, c] = -0.0, 0.0
+        elif k == 4:
+            v[:, c] = v[:, c].clamp(max=3.0)
+            v[a, c] = v[a + world // 2, c] = 7.25
+        elif k == 5:
+            v[:, c] = v[:, c].clamp(max=3.0)
+            v[world - 1, c], ids[world - 1, c] = 5.0, V - 1
+        elif k == 6:
+            v[:, c] = -2.5
+            v[12 % world, c] = v[30 % world, c] = -1e-30
+        elif k == 7:
+            v[:, c] = 0.0
+            v[world - 1, c] = 1e-45
+        elif k == 8:
+            v[:, c] = v[:, c].clamp(max=3.0)
+            v[5 % world, c] = v[6 % world, c] = 3e38
+    if R == world:  # dup: every copy of a group's rows is the same block (the combine reads each group's first)
+
+        def dup(t):
+            return t.reshape(-1, R // tp, 1, tp * N)[..., :N].expand(-1, R // tp, tp, N).reshape(-1, C).clone()
+
+        v, ids, case = dup(v), dup(ids), dup(case.reshape(1, C)).reshape(C)
+    r = torch.argmax(v, 0, keepdim=True)  # the first maximum (-0.0 == +0.0: the lower slice)
+    packs = torch.stack([v, ids.to(torch.float32)], 1).reshape(world, 2, R, N)
+    return {"packs": packs, "ids": torch.gather(ids, 0, r).reshape(R, N).to(torch.int32),
+            "max": torch.gather(v, 0, r).reshape(R, N), "case": case.reshape(R, N)}
+
+
+def _tp_local_argmax(x, w: dict, impl: str):
+    """Today's greedy TP head step of lm_head_argmax impl `impl` (`program._Builder.head`, flag off): x [N, H] against
+    the TP slice -> (max_v, id). "nki_wt": the kernel on lm_head_t where it fits, else the BF16 GEMM +
+    argmax_local_bf16 (`_head_nki_wt`); other impls: the impl on lm_head (`_head_gathers`)."""
+    from . import head as head_ops
+
+    if impl == "nki_wt":
+        if "lm_head_t" in w:
+            return head_ops.lm_head_argmax_nki_wt(x, w["lm_head_t"], w["vocab_start"])
+        return head_ops.argmax_local_bf16(torch.nn.functional.linear(x, w["lm_head"]), w["vocab_start"])
+    return head_ops.IMPLS["lm_head_argmax"][impl](x, w["lm_head"], w["vocab_start"])
+
+
+def tp_combine_host(gath: torch.Tensor, tp: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """gath [world, 2, N] int32 on the host (every rank's TP-slice step over its group's N rows, rank-major: the max's
+    fp32 bits, its id) -> (ids [world, N] int32, max [world, N] fp32), row r = group r // tp: today's `argmax_combine`
+    over the group's tp slices (the first maximum = the lowest slice = the lowest id) and the world `ids.ag` layout."""
+    W, _, N = gath.shape
+    vals = gath[:, 0].contiguous().view(torch.float32).reshape(W // tp, tp, N)
+    ids = gath[:, 1].reshape(W // tp, tp, N)
+    r = torch.argmax(vals, dim=1, keepdim=True)
+    return (torch.gather(ids, 1, r)[:, 0].repeat_interleave(tp, 0),
+            torch.gather(vals, 1, r)[:, 0].repeat_interleave(tp, 0))
+
+
+LITE_NB = "libtorch_neuronx_lite.compile.native_backend"
+
+
+def loaded_programs() -> list:
+    """The cache keys of the programs (NEFFs) the lite backend holds loaded in this process, in load order: its
+    `native_backend._EXECUTORS`, one Executor per cache key, which the backend never evicts. [] where the backend is
+    not imported (a CPU host): it is looked up here, never imported."""
+    ex = getattr(sys.modules.get(LITE_NB), "_EXECUTORS", None)
+    return list(ex) if isinstance(ex, dict) else []
+
+
+def release_programs(codes=(), keys=()) -> dict:
+    """Release what a finished start-up check compiled and loaded, and nothing else (plan 151: j781's world self-test
+    left its 13 compiled pieces loaded, ~31 MB of device memory per rank, after `del` + gc.collect()):
+    - `codes`: dynamo's compiled graphs of each code object (`reset_code`: its cache entries). Their transformed code
+      then dies, and with it the `__compiled_fn_*` globals dynamo installed in the code's module and the backend
+      artifacts those hold. `del` + gc frees none of it: dynamo's orig_code_map holds each original code object for
+      as long as one of its cache entries lives, and the entries live in that code object;
+    - `keys`: the lite backend's Executor of each NEFF (`native_backend._EXECUTORS` and its execute metadata), popped
+      under the backend's lock and dropped in load order outside it: the NEFF unloads with its last reference. The
+      backend's cache-key / compiler-flags guard stays.
+    Never a global reset (no torch._dynamo.reset()): every other code object keeps its cache entries and every other
+    NEFF stays loaded. Returns the counts (codes, their cache entries, executors) and errors: a failed release leaves
+    device memory, never a wrong program (the caller's verdict does not depend on it)."""
+    import gc
+
+    out = dict(codes=0, cache_entries=0, executors=0, errors=[])
+    try:
+        from torch._C._dynamo import eval_frame as ef
+        from torch._dynamo import convert_frame
+
+        entries = getattr(ef, "_debug_get_cache_entry_list", None)
+        with getattr(convert_frame, "compile_lock", None) or contextlib.nullcontext():
+            for code in codes:
+                out["cache_entries"] += len(entries(code)) if entries is not None else 0
+                ef.reset_code(code)
+                out["codes"] += 1
+    except Exception as e:  # noqa: BLE001 - recorded: device memory stays, nothing else changes
+        out["errors"].append(f"dynamo: {type(e).__name__}: {str(e)[:300]}")
+    gc.collect()  # the released graphs' cycles (GraphModules): nothing can call into an executor popped below
+    nb = sys.modules.get(LITE_NB)
+    execs, meta = getattr(nb, "_EXECUTORS", None), getattr(nb, "_EXECUTE_METADATA", None)
+    if keys and isinstance(execs, dict):
+        held = []
+        try:
+            with getattr(nb, "_EXECUTORS_LOCK", None) or contextlib.nullcontext():
+                for k in keys:
+                    held.append(execs.pop(k, None))
+                    if isinstance(meta, dict):
+                        meta.pop(k, None)
+        except Exception as e:  # noqa: BLE001
+            out["errors"].append(f"executors: {type(e).__name__}: {str(e)[:300]}")
+        out["executors"] = sum(x is not None for x in held)
+        for i in range(len(held)):  # each NEFF unloads here, in load order
+            held[i] = None
+    return out
+
+
+def world_self_test(head_w: dict, *, world: int, tp: int, rank: int, group_rows, ag_world, compile_fn=None,
+                    device=None, impl: str = "nki_wt", seed: int = 151, int_rows: bool = False, log=None) -> dict:
+    """Plan 151's start-up check (Engine.lm_head_world_self_test; every rank at once: it holds the collectives).
+
+    For each per-group row count N in `group_rows` (the heads' N: B and B x L per decode bucket), on this rank's
+    device and its world / TP slices (`head_w`: "lm_head_t_world", "vocab_start_world" and the TP slice "lm_head_t" or
+    "lm_head", "vocab_start"), the world head exactly as served (`head_ops.world_rows_part` + world all-gather,
+    `head_ops.world_local_argmax` with lm_head_argmax impl `impl`'s variant (`head_ops.world_variant`), `world_pack`,
+    world all-gather, `world_combine`) against today's TP head (the TP slice's local argmax of `impl` on the device,
+    every rank's result gathered over the world, and
+    today's `argmax_combine` over each group's tp slices on the host: `tp_combine_host`, exact by construction):
+    every DP group's ids and full-vocab max values bit for bit, the gathered rows byte for byte (read back: the host
+    compares their bytes), and the device's combine against the host's `world_combine` of the same gathered packs (a
+    fault in the combine vs one upstream). Three passes per N: the real weights on seeded random rows (every 7th row
+    all zero: every id ties at 0.0) against today's TP head; `world_tie_spec`'s planted exact ties (slice, TP slice,
+    V-tile and LNC program edges, all-zero and negative-only rows) on a synthetic world slice against their exact
+    answer (the lowest planted id, its logit); `world_tree_spec`'s synthetic packs through the combine piece alone
+    (exact-equal maxima, -0.0 vs +0.0, negative-only, subnormal, the last id: the tie rule bit for bit, j777) against
+    the first maximum computed on the host. Only the world slice is synthesized (39.7 MB at V/32), never a TP slice.
+    Each compiled piece holds one collective (B05)
+    and is read back before the next runs: a device error names its N, pass and piece. Every rank's mismatch count is
+    gathered: on any mismatch every rank prints its differences and raises RuntimeError (no fallback). Past the last
+    collective (pass or mismatch) the test releases what it compiled and loaded, and nothing else (`release_programs`:
+    its four pieces' dynamo graphs and the NEFFs their own calls loaded; report["released"]). Returns the report.
+    int_rows: the real-weight rows in {-1, 0, 1} instead of N(0, 1) (CPU emulation: exact integer logits)."""
+    import gc
+    import time
+    import types
+
+    from . import head as head_ops
+
+    t0 = time.perf_counter()
+    run = compile_fn or (lambda f: f)
+    dev = device if device is not None else head_w["lm_head_t_world"].device
+    ref_mode = impl  # today's TP head: the head impl's TP slice step (report and log: "vs TP <impl>")
+    variant = head_ops.world_variant(impl)
+    dp, g, t = world // tp, rank // tp, rank % tp
+    Vw = head_w["lm_head_t_world"].shape[1]
+    H = head_w["lm_head_t_world"].shape[0]
+    tp_t = "lm_head_t" in head_w
+    Vt = head_w["lm_head_t"].shape[1] if tp_t else head_w["lm_head"].shape[0]
+    V = Vw * world
+    assert Vt * tp == V and V <= head_ops.WORLD_ID_LIMIT, (Vt, tp, V)
+    tp_rank = torch.tensor([t], dtype=torch.int64).to(dev)
+    dp_rank = torch.tensor([g], dtype=torch.int64).to(dev)
+
+    def f_rows(xg, tpr, wt, vs):  # one collective (world): the rows; the kernel consumes them (and they come back:
+        # the host compares their bytes, no dtype view on the device: j777)
+        xw = ag_world(head_ops.world_rows_part(xg, tp, tpr))
+        v, i = head_ops.world_local_argmax(xw, wt, vs, variant)
+        n_blk = dp if xg.shape[0] % tp == 0 else world
+        return head_ops.world_pack(v, i, n_blk), xw
+
+    def f_comb(pk, dpr):  # one collective (world): the packed pairs (they come back too: the host's combine check)
+        allp = ag_world(pk)
+        own, out, mx = head_ops.world_combine(allp, tp, dpr)
+        return own, out, mx, allp
+
+    def f_ref(xg, w4, vs4):  # one collective (world): today's TP slice step on every rank (the host combines)
+        w = {"vocab_start": vs4, ("lm_head_t" if tp_t else "lm_head"): w4}
+        v, i = _tp_local_argmax(xg, w, ref_mode)
+        return ag_world(torch.stack([v.contiguous().view(torch.int32), i.to(torch.int32)], 0).reshape(1, 2, -1))
+
+    def f_flags(n):  # one collective (world): every rank's mismatch count
+        return ag_world(n.reshape(1, -1))
+
+    def fresh(f, nm):  # its own code object: dynamo keeps the compiled graphs per code object (released at the end)
+        q = f"lm_head_world_self_test_{nm}_{variant or 'torch'}"
+        return types.FunctionType(f.__code__.replace(co_name=q, co_qualname=q), f.__globals__, q, f.__defaults__,
+                                  f.__closure__)
+
+    fns = [fresh(f, nm) for f, nm in ((f_rows, "rows"), (f_comb, "comb"), (f_ref, "ref"), (f_flags, "flags"))]
+    progs = []  # the programs the pieces' own calls loaded (lite executors new in a call), in load order: released at
+    # the end; a program loaded before a call (one the test shares) is never this test's
+
+    def owned(c):
+        def call(*args):
+            k0 = set(loaded_programs())
+            try:
+                return c(*args)
+            finally:
+                progs.extend(k for k in loaded_programs() if k not in k0)
+
+        return call
+
+    c_rows, c_comb, c_ref, c_flags = (owned(run(fn)) for fn in fns)
+
+    spec = world_tie_spec(V, world, tp, H)
+    syn_w = world_tie_weight(spec, rank * Vw, (rank + 1) * Vw, H).to(dev)
+    real = (head_w["lm_head_t_world"], head_w["vocab_start_world"],
+            head_w["lm_head_t"] if tp_t else head_w["lm_head"], head_w["vocab_start"])
+    syn = (syn_w, head_w["vocab_start_world"])
+    gen = torch.Generator().manual_seed(seed)
+    report = dict(variant=variant or "torch", ref_mode=ref_mode, rows={}, planted_cases=len(spec["names"]),
+                  tree_cases=len(TREE_CASES), V=V, world_slice=Vw, tp_slice=Vt)
+    bad_total, details = 0, []
+    for N in sorted(set(int(n) for n in group_rows)):
+        sliced = N % tp == 0
+        M = dp * N
+        x_real = (torch.randint(-1, 2, (M, H), generator=gen) if int_rows
+                  else torch.randn(M, H, generator=gen)).to(torch.bfloat16)
+        x_real[::7] = 0
+        pick = torch.arange(M) % spec["x"].shape[0]
+        x_tie, e_ids, e_max = spec["x"][pick].contiguous(), spec["ids"][pick], spec["max"][pick]
+        row = {}
+        for nm, x_all, wts in (("real", x_real, real), ("ties", x_tie, syn)):
+            xg = x_all[g * N:(g + 1) * N].contiguous()
+            x_ref = x_all if sliced else x_all.reshape(dp, N, H).repeat_interleave(tp, 0).reshape(world * N, H)
+            step = "rows (world_rows_part, world all-gather, the kernel, world_pack)"
+            try:  # each piece read back before the next: a device error names its N, pass and piece
+                pk, xw = c_rows(xg.to(dev), tp_rank, wts[0], wts[1])
+                rows_bad = int((xw.cpu().contiguous().view(torch.int16) != x_ref.contiguous().view(torch.int16)).sum())
+                step = "combine (world all-gather, world_combine)"
+                own, out, mx, allp = (x_.cpu() for x_ in c_comb(pk, dp_rank))
+                if nm == "real":  # today's TP head on the same rows and weights
+                    step = "TP reference (the TP slice step, world all-gather)"
+                    out4, mxall4 = tp_combine_host(c_ref(xg.to(dev), wts[2], wts[3]).cpu(), tp)
+                else:  # the planted answer: the lowest planted id and its exact logit, every group's rows
+                    out4 = e_ids.reshape(dp, N).repeat_interleave(tp, 0)
+                    mxall4 = e_max.reshape(dp, N).repeat_interleave(tp, 0)
+            except Exception as e:
+                msg = (f"[rank {rank}] lm_head world self-test (plan 151) N{N} {nm} pass, {step}: "
+                       f"{type(e).__name__}: {str(e)[:600]}")
+                if log is not None:
+                    log(msg)
+                raise RuntimeError(msg) from e
+            own_h, out_h, mx_h = head_ops.world_combine(allp, tp, torch.tensor([g], dtype=torch.int64))
+            mx_w = mx.repeat_interleave(tp, 0) if sliced else mx  # [world, N]: row r = group r // tp
+            d = dict(rows_bytes_differ=rows_bad,
+                     ids_differ=int((out != out4).sum()),
+                     max_bits_differ=int((mx_w.view(torch.int32) != mxall4.view(torch.int32)).sum()),
+                     own_vs_out=int((own != out[rank]).sum()),
+                     combine_vs_host=int((own != own_h).sum() + (out != out_h).sum()
+                                         + (mx.view(torch.int32) != mx_h.view(torch.int32)).sum()))
+            nbad = sum(d.values())
+            if nbad:
+                diff = (out != out4) | (mx_w.view(torch.int32) != mxall4.view(torch.int32))
+                at = diff.nonzero()[:6].tolist()
+                ref_nm = "tp" if nm == "real" else "planted"
+                d["first"] = [{"rank_row": r_, "n": n_, "world_id": int(out[r_, n_]), f"{ref_nm}_id": int(out4[r_, n_]),
+                               "world_max": float(mx_w[r_, n_]), f"{ref_nm}_max": float(mxall4[r_, n_]),
+                               **({"case": spec["names"][int(pick.reshape(dp, N)[r_ // tp, n_])]}
+                                  if nm == "ties" else {})} for r_, n_ in at]
+                details.append((N, nm, d))
+            bad_total += nbad
+            row[nm] = d
+            if log is not None and rank == 0:
+                log(f"[rank 0] lm_head world self-test (plan 151) N{N} {nm} pass: "
+                    f"{'ok' if not nbad else {k: v for k, v in d.items() if k != 'first'}}")
+        # the tree pass: synthetic packs (every rank its own world slice's) through the combine piece alone
+        R_ = dp if sliced else world
+        tr = world_tree_spec(world, tp, R_, N, V, seed)
+        try:
+            own, out, mx, allp = (x_.cpu() for x_ in c_comb(tr["packs"][rank:rank + 1].contiguous().to(dev), dp_rank))
+        except Exception as e:
+            msg = (f"[rank {rank}] lm_head world self-test (plan 151) N{N} tree pass, combine (world all-gather, "
+                   f"world_combine): {type(e).__name__}: {str(e)[:600]}")
+            if log is not None:
+                log(msg)
+            raise RuntimeError(msg) from e
+        own_h, out_h, mx_h = head_ops.world_combine(allp, tp, torch.tensor([g], dtype=torch.int64))
+        e_out = tr["ids"].repeat_interleave(tp, 0) if sliced else tr["ids"]  # [world, N]: row r = group r // tp
+        e_own = (tr["ids"] if sliced else tr["ids"].reshape(dp, tp, N)[:, 0])[g]
+        d = dict(pack_bits_differ=int((allp.view(torch.int32) != tr["packs"].view(torch.int32)).sum()),
+                 ids_differ=int((out != e_out).sum()) + int((own != e_own).sum()),
+                 max_bits_differ=int((mx.view(torch.int32) != tr["max"].view(torch.int32)).sum()),
+                 own_vs_out=int((own != out[rank]).sum()),
+                 combine_vs_host=int((own != own_h).sum() + (out != out_h).sum()
+                                     + (mx.view(torch.int32) != mx_h.view(torch.int32)).sum()))
+        nbad = sum(d.values())
+        if nbad:
+            grp_ids = out.reshape(-1, tp, N)[:, 0] if sliced else out  # [R, N], the packs' column order
+            bad_c = ((mx.view(torch.int32) != tr["max"].view(torch.int32)) | (grp_ids != tr["ids"])).reshape(-1)
+            d["first"] = [{"col": c_, "case": TREE_CASES[int(tr["case"].reshape(-1)[c_])],
+                           "world_id": int(grp_ids.reshape(-1)[c_]), "want_id": int(tr["ids"].reshape(-1)[c_]),
+                           "world_max": float(mx.reshape(-1)[c_]), "want_max": float(tr["max"].reshape(-1)[c_])}
+                          for c_ in bad_c.nonzero()[:6, 0].tolist()]
+            details.append((N, "tree", d))
+        bad_total += nbad
+        row["tree"] = d
+        if log is not None and rank == 0:
+            log(f"[rank 0] lm_head world self-test (plan 151) N{N} tree pass: "
+                f"{'ok' if not nbad else {k: v for k, v in d.items() if k != 'first'}}")
+        report["rows"][f"N{N}"] = dict(world_rows=M if sliced else world * N, form="sliced" if sliced else "dup",
+                                       **row)
+    flags = c_flags(torch.tensor([bad_total], dtype=torch.int32).to(dev)).cpu().reshape(-1).tolist()
+    report["ranks_bad"] = [r_ for r_, n_ in enumerate(flags) if n_]
+    report["ok"] = not report["ranks_bad"]
+    report["s"] = round(time.perf_counter() - t0, 2)
+    del syn_w, c_rows, c_comb, c_ref, c_flags
+    t1 = time.perf_counter()  # every rank is past the test's last collective (the flags): release its programs
+    rel = report["released"] = release_programs([fn.__code__ for fn in fns], progs)
+    rel["s"] = round(time.perf_counter() - t1, 2)
+    del fns
+    gc.collect()
+    if not report["ok"]:
+        msg = (f"[rank {rank}] lm_head world self-test (plan 151) FAILED: ranks with mismatches {report['ranks_bad']}; "
+               f"this rank: {details[:4] if details else 'none'}")
+        if log is not None:
+            log(msg)
+        raise RuntimeError(msg)
+    if log is not None:
+        errs = f", release errors {rel['errors']}" if rel["errors"] else ""
+        log(f"[rank {rank}] lm_head world self-test (plan 151) passed: variant {report['variant']} vs TP "
+            f"{ref_mode}, N {sorted(int(n) for n in group_rows)}, {report['planted_cases']} planted cases, "
+            f"{report['s']} s; released {rel['codes']} code objects ({rel['cache_entries']} graphs) and "
+            f"{rel['executors']} NEFFs{errs}")
     return report

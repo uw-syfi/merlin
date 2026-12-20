@@ -115,6 +115,17 @@ def test_differential_relink(lib):
     assert not [k for k in plain if k.startswith("relink")]
 
 
+def test_differential_spill_deferral(lib):
+    """Plans 126 / 172: both tiers with the same seeded defer_causes (none, the proactive copies, or every spill): the
+    io calls (each spill's deferral flag included) are the Python tier's, and spills do defer. j784's native tier
+    spilled without the flag; the differential never drew it."""
+    seen = _agg(T.differential(seed, 900, lib=lib, shards=2 + seed % 3, defer=True, check_every=2)
+                for seed in range(12))
+    assert seen["deferred_spills"] > 20 and seen["proactive"] > 0 and seen["kv_evictions"] > 0, seen
+    plain = T.differential(400, 300, lib=lib, shards=2)
+    assert "deferred_spills" not in plain
+
+
 def test_self_test_report(lib):
     """The start-up self-test passes and its seeds together reach every mechanism. Its cost is bounded by its size, not
     timed: 1,400 operations, each followed by a full structural dump (about 1 s; a bound in seconds would test a

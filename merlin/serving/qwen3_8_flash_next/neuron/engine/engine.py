@@ -330,6 +330,11 @@ class Engine:
             hc_ops.nki_self_test(self.dev, self.cfg.hidden_size, log=log, rows=tuple(sorted({
                 min(ecfg.decode_buckets), max(ecfg.decode_buckets) * (ecfg.mtp_k + 1), max(ecfg.prefill_buckets)})),
                 impl=ecfg.impls["hc_mix"])
+        self.lm_head_world_report = None
+        if getattr(ecfg, "lm_head_world", "0") != "0":
+            # plan 151: the world-vocab heads bit for bit today's TP heads at every head row count this engine runs,
+            # on the served kernel variant (raises on any mismatch, every rank alike)
+            self.lm_head_world_report = self.lm_head_world_self_test(log=log)
         self.comp_slot_on = qsa_sh._FPD.comp_slot_enabled(ecfg)
         self.state = StateManager(ecfg, self.cfg, W, self.dev, self.n_groups, self.own)
         if ecfg.impls.get("gdn_decode") == "nki_fused2":  # new kernel: device self-test before serving
@@ -403,6 +408,8 @@ class Engine:
         env["rope_tab"] = qsa_ops.make_rope_table(ecfg.max_pos + max(ecfg.prefill_buckets)).to(self.dev)
         env["tp_rank"] = torch.tensor([self.tp_rank], dtype=I64).to(self.dev)
         env["kv_shard"] = torch.tensor([self.kv_shard], dtype=I64).to(self.dev)
+        if getattr(ecfg, "lm_head_world", "0") != "0":  # plan 151: the world heads' combine keeps its group's ids
+            env["dp_rank"] = torch.tensor([self.own], dtype=I64).to(self.dev)
         if ecfg.kv_shards > 1:  # the rank's fp32 local gid table over the largest context (decode fronts slice it)
             n_local = ecfg.max_pos // (ecfg.kv_shards * qsa_ops.RATIO)
             env["qsa_gid"] = qsa_sh.gid_table(n_local, self.kv_shard).to(self.dev)
@@ -811,6 +818,9 @@ class Engine:
                 rtr.append(("W", _ph, t, time.perf_counter()))
         if fl is not None:
             wait = fl.wrap_wait(wait, key[0])
+        wm = getattr(self, "wait_meter", None)  # plan 172 (spill carry only): the lagged waits, counted (LagWaits)
+        if wm is not None:
+            wait = wm.wrap(wait)
 
         def hook(k, r, ms):
             self.launches += 1
@@ -1027,9 +1037,10 @@ class Engine:
     def host_codec_stats(self) -> dict | None:
         return None if self.host is None or self.host.codec is None else dict(self.host.codec.stats)
 
-    def host_spill(self, group: int, pairs, state=None):
+    def host_spill(self, group: int, pairs, state=None, defer: bool = False):
         """Device -> host before the scheduler releases them: pairs [(global block, hb)]; state (handle, hs), the
-        handle a state slot or a snapshot-bank entry. Only the group's ranks copy (each its own shard / slice)."""
+        handle a state slot or a snapshot-bank entry. Only the group's ranks copy (each its own shard / slice).
+        defer (plans 126 / 172, HostKV.spill): the KV chunks' gathers queue (the spill carry)."""
         if group != self.own:
             return
         if state is not None:
@@ -1039,7 +1050,10 @@ class Engine:
         else:
             bank = False
         t = time.perf_counter()
-        self.host.spill(pairs, state, bank=bank)
+        if defer:
+            self.host.spill(pairs, state, bank=bank, defer=True)
+        else:
+            self.host.spill(pairs, state, bank=bank)
         self.launches += 1
         if self.rank == 0 and _host_log.isEnabledFor(logging.DEBUG):
             st = self.host.stats
@@ -1051,6 +1065,64 @@ class Engine:
     def host_free(self, group: int, hbs, hss):
         if group == self.own:
             self.host.free_ids(hbs, hss)
+
+    # ---- plans 126 / 172 (the spill carry, host_kv's note): the queued spill gathers' fences (this rank's own group)
+    def host_spill_deferrable(self) -> bool:
+        """Spill gathers can be deferred: a host tier whose spills go through a host-plane worker (plan 87 stage 2)."""
+        return self.host is not None and self.host.plane is not None
+
+    def host_spill_defer(self, on: bool) -> None:
+        if not on and self.host._deferred:  # switched off (a bench's next arm): nothing stays queued
+            self.host.drain_deferred()
+        self.host.defer_on = bool(on)
+
+    def host_spill_queued(self) -> int:
+        return 0 if self.host is None else self.host.deferred_chunks()
+
+    def host_spill_fence_write(self, group: int, blocks) -> None:
+        """Before a launch that writes global blocks `blocks` of `group`: the queued gathers of this rank's local
+        blocks among them launch first."""
+        h = self.host
+        if group == self.own and h is not None and h.deferred_chunks():
+            h.fence_write([lb for gb in blocks if (lb := h._own(gb)) is not None])
+
+    def host_spill_drain(self) -> None:
+        """The step's end: every queued spill chunk launches (waiting for room)."""
+        if self.host is not None:
+            self.host.drain_deferred()
+
+    def host_spill_defer_stats(self) -> dict | None:
+        return None if self.host is None else dict(self.host.defer_stats, queued=self.host.deferred_chunks())
+
+    # ---- plan 172 (the spill carry): the carry's pump, step clock, valve and stats
+    def host_spill_carry(self, max_n: int) -> int:
+        """A carry piece: launch up to max_n queued spill chunks while the in-flight cap has room (never waits);
+        the local blocks launched."""
+        return 0 if self.host is None else self.host.pump_carry(max_n)
+
+    def host_spill_queued_blocks(self) -> int:
+        return 0 if self.host is None else self.host.queued_blocks()
+
+    def host_spill_carry_step(self) -> None:
+        if self.host is not None:
+            self.host.carry_step()
+
+    def host_spill_valve(self, keep: int) -> int:
+        """The carry's valve: the oldest queued chunks launch (waiting for room) until at most `keep` local blocks
+        stay queued; the chunks launched."""
+        return 0 if self.host is None else self.host.valve(keep)
+
+    def host_spill_carry_stats(self) -> dict | None:
+        return None if self.host is None else self.host.carry_stats()
+
+    def host_spill_yield(self, on: bool) -> None:
+        """Plan 172's yield: the pump's and the valve's puts at normal priority, behind restore slices."""
+        if self.host is not None:
+            self.host.carry_yield = bool(on)
+
+    def host_spill_launch_s(self) -> float:
+        """The launch thread's wall in launches of queued chunks since start (defer_stats launch_s)."""
+        return 0.0 if self.host is None else float(self.host.defer_stats.get("launch_s", 0.0))
 
     def host_census_compare(self, group: int, sid: int, pairs) -> None:
         """Plan 99's census: byte-compare sampled duplicate host blocks with their twins (HostKV.census_compare, on
@@ -1110,6 +1182,30 @@ class Engine:
         if self.host.codec is not None:  # plan 71: the coded store's restore paths, bitwise, on this device
             out["codec"] = self.host.codec_self_test(free_local, (1, 2), fill_b=fill_b)
         self.log(f"[rank {self.rank}] host tier self-test passed: {self.host_layout()} {out}")
+        return out
+
+    def host_carry_self_test(self) -> dict | None:
+        """Plan 172's start-up self-test (a P/D prefill pool's spill carry: pd_prefill_sched.run_spill_carry_self_test,
+        before the serving barrier): spill chunks carried across steps come back exactly through every launch path
+        (the fences, the pump, the valve; HostKV.carry_self_test), with the spills on a restore stager's worker and the
+        yield, as served. Raises on a mismatch (the rank refuses). None without async restores on a window engine
+        with a host tier (no spill worker: the carry is refused)."""
+        if self.host is None or not self.window or not async_restore_enabled():
+            return None
+        a = self.state.allocs[self.own]
+        assert not a.requests and a.free_counts() == [self.ecfg.num_blocks - 1] * self.kv_shards, \
+            "the host tier carry self-test runs before any request"
+        C = self.host.chunk
+        st, plane, y0 = RestoreStager(self.host, self.prefill_wait_lag), self.host.plane, self.host.carry_yield
+        try:
+            if not st.attach_spills():
+                raise RuntimeError("host tier carry self-test: the restore stager has no worker for the spills")
+            self.host.carry_yield = True
+            out = self.host.carry_self_test(list(range(1, 4 * C + 1)), st.fill_now)
+            out["yield"] = self.host.carry_yield
+        finally:
+            st.close()  # (its worker goes; a worker attached before keeps the spills)
+            self.host.plane, self.host.carry_yield = plane, y0
         return out
 
     # ------------------------------------------------------------------ P/D hand-off (pd_export.py, Phase 3)
@@ -1708,6 +1804,14 @@ class Engine:
         if b is not None:
             b["h2d"] += time.perf_counter() - t0
         return out
+
+    def prefill_region_count(self, C: int) -> int:
+        """The target forward's region count at context bucket C (Engine.prefill_windows' key and granularity; plan
+        172's pacing of the carry's pieces)."""
+        key = self.prefill_key(C)
+        if isinstance(key, str):
+            key = (key, 1)
+        return len(self.regions(key, self.granularity_of(key, max(self.ecfg.prefill_buckets))))
 
     def _ctx_bucket(self, n: int) -> int:
         return pick_bucket(self.ecfg.context_buckets, n)
@@ -2520,6 +2624,26 @@ class Engine:
     def lookahead_self_test(self, log=None, **kw) -> dict:
         """Start-up check of the lookahead order (decode_lookahead.self_test); raises on a mismatch."""
         return decode_lookahead.self_test(self, log=log or self.log, **kw)
+
+    def lm_head_world_rows(self) -> tuple:
+        """Plan 151: the per-group row counts N of the heads the world form serves (EngineConfig.lm_head_world "mtp":
+        the MTP draft heads): per decode bucket B the MTP heads' B (the chain's passes, the host step's passes 2..k)
+        and B x (k + 1) (the host step's pass 1)."""
+        e = self.ecfg
+        return tuple(sorted({n for b in e.decode_buckets for n in (b, b * (e.mtp_k + 1))}))
+
+    def lm_head_world_self_test(self, impl: str | None = None, log=None) -> dict:
+        """Plan 151's start-up check (`lm_head.world_self_test`): the world head with the kernel variant of head impl
+        `impl` (default: the engine's lm_head_argmax impl, `head.world_variant`) bit for bit today's TP head of that
+        impl at every `lm_head_world_rows`, on the real slices and on planted exact ties; every rank at once (it holds
+        the collectives); raises on any mismatch."""
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import lm_head as lm_head_ops
+
+        return lm_head_ops.world_self_test(
+            self.weights["head"], world=self.world, tp=self.ecfg.tp, rank=self.rank,
+            group_rows=self.lm_head_world_rows(), ag_world=lambda x: prog._all_gather(x, "world"),
+            compile_fn=rt.compile, device=self.dev,
+            impl=self.ecfg.impls["lm_head_argmax"] if impl is None else impl, log=log if log is not None else self.log)
 
     def decode_test_rows(self) -> int:
         """Rows of the sharded decode kernels' start-up checks: the MTP verify's front rows, max bucket x (k + 1)

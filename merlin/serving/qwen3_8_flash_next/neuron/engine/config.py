@@ -191,6 +191,8 @@ GRANULARITIES = ("op", "mixer", "layer", "gdn_layer", "block", "block_front", "b
 DECODE_PHASES = ("decode", "mtp_decode")  # the forwards EngineConfig.decode_granularity applies to
 ROW_SELECT_ENV = "FLASHNEXT_ROW_SELECT"  # plan 165: EngineConfig.row_select (the PD decode profile reads it)
 ROW_SELECT_MODES = ("index", "dma")
+LM_HEAD_WORLD_ENV = "FLASHNEXT_LM_HEAD_WORLD"  # plan 151: EngineConfig.lm_head_world (the PD decode profile reads it)
+LM_HEAD_WORLD_MODES = ("0", "mtp")
 
 
 def block_stride(granularity: str | None) -> int:
@@ -315,6 +317,13 @@ class EngineConfig:
     kv_shards: int = 1
     # Exact on-device sampling in the target head (ops/sampling.py): top_k <= sample_k; 0 = greedy argmax only.
     sample_k: int = 0
+    # Plan 151 (FLASHNEXT_LM_HEAD_WORLD, the PD decode profile): the MTP draft heads over the world vocab slices (V /
+    # world rows of the BF16 lm_head per rank, 7,760 at world 32: +39.7 MB per rank; program._Builder.head,
+    # ops/head.py "world-vocab heads"): each rank argmaxes its slice over every DP group's rows (its quarter of its
+    # group's rows, all-gathered over the world), then one packed (value, id) world all-gather and argmax_combine over
+    # the world slices: the TP slices' full-vocab (max, lowest id), bit for bit (Engine.lm_head_world_self_test checks
+    # it at start-up). "0": off; "mtp": the MTP draft heads (the verify head keeps the TP slice and its sampling).
+    lm_head_world: str = "0"
     # Prefix-snapshot bank (state.py): entries per rank (= per DP group), each laid out like one GDN/PLE state slot,
     # in separate device tensors that no forward region reads (only the slot<->bank copy regions); 0 = no bank.
     snapshot_bank: int = 0
@@ -457,6 +466,7 @@ class EngineConfig:
             "sample_k > 0 with mtp_k > 0 needs per-row uniforms (kv_shards 2: PD_DECODE_8C only)"
         assert not self.kv_sink or self.kv_shards > 1, "kv_sink needs the sharded QSA cache (kv_shards > 1)"
         assert not self.moe_pad_rows or self.moe_dispatch == "all_gather", "moe_pad_rows: all-gather dispatch only"
+        self._check_lm_head_world()
 
     def _check_window(self):
         """prefill_varlen "window": split DP with sequence-parallel collectives, every rank's sequence-parallel slice
@@ -660,6 +670,17 @@ class EngineConfig:
         if self.tp_collective != "all_reduce":
             raise ValueError(f"row_select={self.row_select!r}: tp_collective 'all_reduce' (got "
                              f"{self.tp_collective!r}: sequence parallel gathers each rank's slice whole)")
+
+    def _check_lm_head_world(self):
+        """Plan 151's lm_head_world: "0" | "mtp" (see the field). "mtp" needs split DP over more than one TP group."""
+        if self.lm_head_world not in LM_HEAD_WORLD_MODES:
+            raise ValueError(f"lm_head_world={self.lm_head_world!r}: expected one of {LM_HEAD_WORLD_MODES}")
+        if self.lm_head_world == "0":
+            return
+        if not (self.dp_mode == "split" and self.world > self.tp):
+            raise ValueError(f"lm_head_world={self.lm_head_world!r}: split DP over more than one TP group (each rank "
+                             f"gathers its quarter of its group's head rows over the world); got dp_mode "
+                             f"{self.dp_mode!r}, world {self.world}, tp {self.tp}")
 
     @property
     def sharded_decode_kernels(self) -> bool:
