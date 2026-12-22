@@ -209,7 +209,7 @@ class StubRecord:
     def export_job(self, a: Arena, off: int, cap: int, s):
         return None  # (streamed: the whole record is written at the completion)
 
-    def import_job(self, a: Arena, off: int, s):
+    def import_job(self, a: Arena, off: int, s, rx):
         return None  # (streamed: the whole record is read at the completion)
 
 
@@ -244,10 +244,10 @@ class DeviceRecord:
         assert g.slice_bytes(len(pages)) <= cap, ("record larger than its slice", g.slice_bytes(len(pages)), cap)
         return self.eng.export_begin(Slice(a, off, g), pages, s.slot, gather_pages=GATHER_PAGES, rid=s.rid)
 
-    def import_job(self, a: Arena, off: int, s):
-        """Stage 3: the streamed import's pd_handoff.Importer into s's seat (its pieces run later)."""
-        return self.eng.import_begin(Slice(a, off, self.x.geom), self.pages(s.base, s.pre), s.slot,
-                                     max_pages=self.x.max_pages)
+    def import_job(self, a: Arena, off: int, s, rx):
+        """Stage 3: the streamed import into s's seat (`ThreadedImport`: its pieces run later, rx's helper thread)."""
+        return ThreadedImport(self.x, Slice(a, off, self.x.geom), self.pages(s.base, s.pre), s.slot,
+                              self.x.max_pages, rx)
 
     def write(self, a: Arena, off: int, cap: int, s, want: bool) -> bytes | None:
         pages, g = self.pages(s.base, s.pre), self.x.geom
@@ -359,6 +359,92 @@ def record_of(eng, t: int, tp: int, cp: int):
                        "stub's pd_pack / pd_unpack)")
 
 
+class ThreadedImport:
+    """Stage 3 (j60: a blocking 2-page host-to-device copy per piece, every rank at once, made the D iterations host-
+    bound, +11.6 ms): plan 12's Importer pieces (up to max_pages committed pages, then the tail: rings and KDA state)
+    with each piece's copy on the rank's helper thread (`RankXfer.pool`). A piece is ISSUED at one step (its staging
+    set `RankXfer.next_stage`, which waits for the scatter that last read the set; the copy submitted) and LANDED at
+    the next (the copy joined, its scatter launched), so the step loop launches and reads while the copy runs. One
+    piece in flight per rank, landed in issue order: the steps a request takes are a function of its length (its page
+    pieces + 2). The record's counters as the Importer's: IMPORTED per landed page piece, DONE once the tail's copy
+    returned."""
+
+    def __init__(self, x, slc: Slice, pages: list[int], slot: int, max_pages: int, rx):
+        self.x, self.s, self.pages, self.slot, self.mp, self.rx = x, slc, list(pages), slot, max_pages, rx
+        self.copied = self.imported = 0  # pages whose copy was issued / landed
+        self.tail_issued = self.tail = False
+        self.pending = None  # (future, kind, n, stage) of the piece in flight
+        self.last = None  # the newest scatter's output
+        self.stats = dict(copies=0, copy_s=0.0, land_wait_s=0.0)
+
+    @property
+    def done(self) -> bool:
+        return self.tail
+
+    def step(self) -> None:
+        """One step of the step loop: land the piece in flight, then issue the next."""
+        self.land()
+        self.issue()
+
+    def land(self) -> None:
+        if self.pending is None:
+            return
+        fut, kind, n, stage = self.pending
+        t0 = time.perf_counter()
+        self.stats["copy_s"] += fut.result()
+        self.stats["land_wait_s"] += time.perf_counter() - t0
+        self.pending = None
+        if kind == "pages":
+            self.last = self.x.unpack_pages(stage, self.pages[self.imported:self.imported + n])
+            self.imported += n
+            self.s.set(C_IMPORTED, self.imported)
+        else:
+            self.s.set(C_DONE, 1)  # the tail's copy returned: the slice's bytes are no longer needed
+            self.last = self.x.unpack_tail(stage, self.slot)
+            self.tail = True
+        self.rx.outs.append(self.last)
+
+    def issue(self) -> None:
+        if self.pending is not None or self.tail_issued or not self.s.valid():
+            return
+        n = min(self.mp, self.s.get(C_PAGES) - self.copied)
+        if n <= 0 and not (self.copied == len(self.pages) and self.s.get(C_TAIL) == 1):
+            return  # (nothing committed yet)
+        stage = self.rx.next_stage()
+        if n > 0:
+            bufs, src = self.x.staging_pages(stage), [self.s.page(self.copied + k) for k in range(n)]
+            pairs, kind = list(zip(bufs, src)), "pages"
+            self.copied += n
+        else:
+            pairs, kind = list(zip(self.x.staging_tail(stage), (self.s.rings(), self.s.conv(), self.s.ssm()))), "tail"
+            self.tail_issued = True
+
+        def copy() -> float:
+            t0 = time.perf_counter()
+            for d, v in pairs:
+                d.copy_(v)
+            return time.perf_counter() - t0
+
+        self.pending = (self.rx.pool().submit(copy), kind, n, stage)
+        self.stats["copies"] += 1
+
+    def finish(self) -> None:
+        """Every piece left, now (each landed before the next is issued)."""
+        while not self.tail:
+            busy = self.pending is not None
+            self.step()
+            if not busy and self.pending is None and not self.tail:
+                raise RuntimeError(f"import of slice stalled: {self.imported} of {len(self.pages)} pages in, PAGES "
+                                   f"{self.s.get(C_PAGES)} TAIL {self.s.get(C_TAIL)}")
+
+    def drop(self) -> None:
+        """A cancel: the copy in flight returns (its set is never scattered); nothing more is issued."""
+        if self.pending is not None:
+            self.pending[0].result()
+            self.pending = None
+        self.tail_issued = True
+
+
 # ------------------------------------------------------------------------------------------------------ a rank's side
 class SelfTestMismatch(RuntimeError):
     pass
@@ -400,6 +486,7 @@ class RankXfer:
             raise RuntimeError(f"no hand-off arena ({ARENAS_ENV} is empty)")
         self.on_selftest = on_selftest
         self.sched, self.q = None, []  # stage 3: the scheduler streamed (`stream`), its DP groups' jobs (FIFO each)
+        self._pool = None  # stage 3: the import's helper thread (ThreadedImport), started on the first import
         self.stats = dict(exports=0, export_bytes=0, export_s=0.0, imports=0, import_bytes=0, import_s=0.0,
                           import_wait_s=0.0, pieces=0)
         self.times: list = []  # per export / import: (kind, rid, t0, t1) blocking, (kind, rid, s, pieces) streamed
@@ -535,7 +622,7 @@ class RankXfer:
         if sched.role == "decode":
             for rid, g, *_ in sched.take_seated():
                 s = sched.seating[rid]
-                self.q[g].append(self._job(s, s.xfer, self.pieces(s.pre, self.rec_max_pages(), 1)))
+                self.q[g].append(self._job(s, s.xfer, self.import_pieces(s.pre)))
         for q in self.q:
             while q:
                 j = q[0]
@@ -559,6 +646,24 @@ class RankXfer:
     def rec_max_pages(self) -> int:
         return getattr(getattr(self.rec, "x", None), "max_pages", GATHER_PAGES)
 
+    def import_pieces(self, n: int) -> int:
+        """D: a request's steps (ThreadedImport: its page pieces, the tail's issue and the last landing)."""
+        return self.pieces(n, self.rec_max_pages(), 2)
+
+    def pool(self):
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-h2d")
+        return self._pool
+
+    def next_stage(self) -> int:
+        """The next import piece's staging set (stage % nsets), once the scatter that last read it has run."""
+        if len(self.outs) >= self.rec.x.nsets:
+            wait(self.outs.popleft())
+        self.stage += 1
+        return self.stage - 1
+
     def _piece(self, j: dict) -> None:
         """One piece on a rank of the request's group (no wait for the step in flight)."""
         self.stats["pieces"] += 1
@@ -572,14 +677,8 @@ class RankXfer:
         if not j["open"]:
             self._open(j)
         imp = j["job"]
-        if imp is None or imp.done:
-            return
-        if len(self.outs) >= self.rec.x.nsets:  # staging set stage % nsets: the scatter that last read it has run
-            wait(self.outs.popleft())
-        r = self.eng.import_piece(imp, self.stage)
-        if r["kind"] is not None:
-            self.outs.append(r["out"])
-            self.stage += 1
+        if imp is not None and not imp.done:
+            imp.step()  # (lands the piece issued last step, issues the next: its copy on the helper thread)
 
     def _open(self, j: dict) -> None:
         """D: the slice's complete record (P's ranks may trail their leader's report by an event batch), its header
@@ -600,7 +699,7 @@ class RankXfer:
             theirs, got = bytes(a.bytes_view(off + H_DIGEST_P, DIGEST)), self.rec.received(a, off)
             if got != theirs:
                 j["err"] = self._mismatch(j["s"], "received record", got, theirs)
-        j["job"], j["open"] = self.rec.import_job(a, off, j["s"]), True
+        j["job"], j["open"] = self.rec.import_job(a, off, j["s"], self), True
 
     def _complete(self, j: dict) -> None:
         """Every rank, in the step the request's last piece ran: its own side finished (normally already done), the
@@ -661,14 +760,8 @@ class RankXfer:
         if imp is None:  # the CPU stub: the whole record now
             self.rec.read(a, off, s)
         else:
-            while not imp.done:  # (a slice that trailed: its pieces now, staging sets cycled as above)
-                if len(self.outs) >= self.rec.x.nsets:
-                    wait(self.outs.popleft())
-                r = self.eng.import_piece(imp, self.stage)
-                if r["kind"] is None:
-                    raise RuntimeError(f"import of slice {self.t} stalled: {imp.imported} of {len(imp.pages)} pages")
-                self.outs.append(r["out"])
-                self.stage += 1
+            imp.finish()  # (normally done: a slice that trailed lands its pieces now)
+            self.stats["import_copy_s"] = self.stats.get("import_copy_s", 0.0) + imp.stats["copy_s"]
         if x.get("digest"):  # what this rank holds now is the exporter's record, bit for bit (a readback)
             if imp is not None:
                 wait(imp.last)
@@ -683,6 +776,8 @@ class RankXfer:
         slice holds its record: the router frees the extent after that)."""
         if not j["mine"]:
             return
+        if j["job"] is not None:
+            j["job"].drop()  # (its copy in flight returns; nothing more is issued)
         a, off, t0 = j["a"], j["off"], time.perf_counter()
         while a.get(off + H_RID) != j["rid"] or a.get(off + C_TAIL) != 1:
             if time.perf_counter() - t0 > IMPORT_WAIT_S:

@@ -69,7 +69,7 @@ GROUPS = (0, 1, 2, 3)
 PERMS = {"id": (0, 1, 2, 3), "pair": (1, 0, 3, 2), "cross": (2, 3, 0, 1)}  # D group of P group g
 CASES = (("L1", ("st",), 32, False), ("L2_2k", ("2k",), 64, False), ("L2_18k", ("18k",), 64, False),
          ("L2_131k", ("131k",), 64, True), ("L3", ("t1", "t2", "t3"), 32, False))
-ORDER = "ABBAABBA"
+ORDER = "ABBACBBCCBBCABBA"  # A: pieces on every rank (the line); C: on DP group 1's ranks only (information); B: none
 VALIDITY = ("the lead's stage-3 ruling: a timed window is VALID iff its gate sample, the outside load (host /proc/stat "
             "user+nice+system+steal minus the job container's cgroup cpu.stat usage) over the last 2 whole 1 s sampler "
             "intervals taken while every rank sat idle before the window, is <= 100% of one CPU (inside an enforced "
@@ -288,7 +288,7 @@ def timed(ph: dict, c, B) -> None:
         x.rec.write(a, off, xd["slice_bytes"], NS(rid=rid, group=0, slot=1, base=0, pre=MEAN_N - 2), False)
     c.bar()
     si = NS(rid=rid, group=g, slot=e.slots - 1, base=0, pre=MEAN_N - 2)  # every group imports it into its slot 4
-    total = x.pieces(si.pre, x.rec_max_pages(), 1)
+    total = x.import_pieces(si.pre)
     st = {"job": None}
 
     def piece():
@@ -308,7 +308,7 @@ def timed(ph: dict, c, B) -> None:
         tl = perf()
         for _ in range(n):
             h2 = c.eng.spec_launch(pipe, h)
-            if arm == "A":
+            if arm == "A" or (arm == "C" and g == 1):
                 pcs.append(piece())
             c.eng.spec_read(h)
             tn = perf()
@@ -338,7 +338,7 @@ def timed(ph: dict, c, B) -> None:
     if st["job"] is not None:
         x._import_end(st["job"])
     new = [r for r, v in enumerate(W.replica_gather(fb0 is None and _fallback(c.eng) is not None)) if v]
-    stats = W.replica_gather({k: x.stats[k] for k in ("pieces", "import_wait_s")})
+    stats = W.replica_gather({k: x.stats.get(k) for k in ("pieces", "import_wait_s", "import_copy_s")})
     if B:
         B.res["timed_kda_fallback"], B.res["timed_xfer"] = new, stats
 
@@ -665,15 +665,16 @@ class Bench:
 
         ws = self.res["timed"]
         ok = [w for w in ws if w.get("mark") == "ok"]
-        a, b = arm(ok, "A"), arm(ok, "B")
+        a, b, cg = arm(ok, "A"), arm(ok, "B"), arm(ok, "C")
         d = None if a is None or b is None else round(a - b, 3)
         pct = None if d is None else round(100.0 * d / b, 2)
-        pcs = [v / 1e3 for w in ws for v in w["piece_ms"]]  # (_ms takes seconds)
+        pcs = [v / 1e3 for w in ws if w["arm"] == "A" for v in w["piece_ms"]]  # (_ms takes seconds)
         return dict(windows=len(ws), valid=len(ok), iter_A_ms=a, iter_B_ms=b, inflation_ms=d, inflation_pct=pct,
                     line=dict(ms=INFL_LINE[0], pct=INFL_LINE[1]),
                     verdict=None if d is None else "PASS" if d <= INFL_LINE[0] and pct <= INFL_LINE[1] else "FAIL",
-                    all_windows=dict(iter_A_ms=arm(ws, "A"), iter_B_ms=arm(ws, "B")),
-                    piece_host_ms=_ms(pcs), windows_A_B=[round(med(w), 3) for w in ws])
+                    one_group=dict(iter_C_ms=cg, inflation_ms=None if cg is None or b is None else round(cg - b, 3)),
+                    all_windows=dict(iter_A_ms=arm(ws, "A"), iter_B_ms=arm(ws, "B"), iter_C_ms=arm(ws, "C")),
+                    piece_host_ms=_ms(pcs), window_ms=[(w["arm"], round(med(w), 3)) for w in ws])
 
     def drains(self) -> dict:
         """Information for the sim: D's spec iterations by kind (steady: pipelined, read to read; fresh after a seat /

@@ -1234,10 +1234,136 @@ def test_streamed_handoff_under_running_iterations_in_process(monkeypatch):
         return ra, rb, rc
 
     ra, rb, rc = asyncio.run(go())
-    total = pd.D.ranks[0].xfer.pieces(len(b) - 2, 2, 1)
-    assert total == 11  # 20 pages on the stub's one-rank groups: 10 page pieces + the tail
+    total = pd.D.ranks[0].xfer.import_pieces(len(b) - 2)
+    assert total == 12  # 20 pages on the stub's one-rank groups: 10 page pieces, the tail, the last landing
     assert [t for t, _ in pd.svc.tokens[rb]] == stub_out(b, 8) and [t for t, _ in pd.svc.tokens[ra]] == stub_out(a, 600)
     for x in pd.D.ranks:  # every rank ran B's pieces in the same steps, each under A's iteration in flight
         assert [f for r, f in calls[rb] if r is x] == [True] * total
     assert pd.svc.released[rc] is False and pd.quiet() and not any(x.sched.seating for x in pd.D.ranks)
     assert [t[3] for x in pd.P.ranks for t in x.xfer.times if t[:2] == ("export", rb)] == [13]  # P: 10 + 3
+
+
+class _FakeXfer:
+    """A rank's HandoffXfer for ThreadedImport on the CPU: staging sets of CPU tensors and scatters that copy a set
+    into a "device" dict at their launch (and record the staging set each read), each copy slowed by `delay`."""
+
+    def __init__(self, g, nsets=3, max_pages=2, delay=0.0):
+        import torch
+
+        self.g, self.nsets, self.max_pages, self.delay = g, nsets, max_pages, delay
+        self.sets = {k: dict(pages=[torch.zeros(g.page_elems, dtype=torch.bfloat16) for _ in range(max_pages)],
+                             tail=(torch.zeros(g.layers, 2, 1, g.ring_n, g.ring_d, dtype=torch.bfloat16),
+                                   torch.zeros(g.kda_layers, 1, *g.conv, dtype=torch.bfloat16),
+                                   torch.zeros(g.kda_layers, 1, *g.ssm))) for k in range(nsets)}
+        self.dev, self.launches = {}, []
+
+    def staging_pages(self, s):
+        return [_Slow(t, self.delay) for t in self.sets[s % self.nsets]["pages"]]
+
+    def staging_tail(self, s):
+        return [_Slow(t, self.delay) for t in self.sets[s % self.nsets]["tail"]]
+
+    def unpack_pages(self, s, dst):
+        self.launches.append(("pages", s, list(dst)))
+        for k, p in enumerate(dst):
+            self.dev[("page", p)] = self.sets[s % self.nsets]["pages"][k].clone()
+        return None
+
+    def unpack_tail(self, s, slot):
+        self.launches.append(("tail", s, slot))
+        self.dev[("tail", slot)] = tuple(t.clone() for t in self.sets[s % self.nsets]["tail"])
+        return None
+
+
+class _Slow:
+    def __init__(self, t, delay):
+        self.t, self.delay = t, delay
+
+    def copy_(self, v):
+        time.sleep(self.delay)
+        self.t.copy_(v)
+
+
+def _record(npages, seed=0):
+    """A complete record (random bytes, PAGES and TAIL committed) on a tiny geometry, in its own arena."""
+    import torch
+
+    from merlin.serving.glm5_flash.service import pd_handoff as H
+
+    g = H.Geometry(layers=2, page_tok=8, kpool=4, lat_d=8, pk_d=8, ring_n=2, ring_d=4, kda_layers=2, conv=(2, 4),
+                   ssm=(2, 2))
+    a = H.Arena.create(g.slice_bytes(npages), "test_threaded")
+    slc = H.Slice(a, 0, g)
+    slc.begin(7, npages)
+    gen = torch.Generator().manual_seed(seed)
+    for v in [slc.page(j) for j in range(npages)] + [slc.rings(), slc.conv(), slc.ssm()]:
+        v.copy_(torch.randn(v.shape, generator=gen).to(v.dtype))
+    slc.set(H.C_PAGES, npages)
+    slc.set(H.C_TAIL, 1)
+    return g, a, slc
+
+
+def test_threaded_import_lands_in_issue_order_with_safe_staging(monkeypatch):
+    """Stage 3 (j60): ThreadedImport issues each piece's copy to the rank's helper thread and lands it (its scatter)
+    at the next step, in issue order, one piece in flight: a request of n pages takes ceil(n / 2) + 2 steps; every
+    staging set is copied into only after the scatter that last read it was waited for; the device ends up with the
+    record bit for bit, and the counters are the Importer's (IMPORTED per landed piece, DONE after the tail)."""
+    import torch
+
+    from merlin.serving.glm5_flash.service import pd_handoff as H
+
+    waited = []
+    monkeypatch.setattr(pd_xfer, "wait", lambda out: waited.append(out))
+    for npages in (1, 2, 5, 8):
+        g, a, slc = _record(npages, npages)
+        x = _FakeXfer(g, delay=0.002)
+        rx = types.SimpleNamespace(outs=collections.deque(), stage=0, rec=types.SimpleNamespace(x=x), _pool=None)
+        rx.pool = types.MethodType(pd_xfer.RankXfer.pool, rx)
+        rx.next_stage = types.MethodType(pd_xfer.RankXfer.next_stage, rx)
+        imp = pd_xfer.ThreadedImport(x, slc, list(range(100, 100 + npages)), 3, 2, rx)
+        steps = 0
+        while not imp.done:
+            n_launch = len(x.launches)
+            t0 = time.perf_counter()
+            imp.step()
+            steps += 1
+            assert len(x.launches) - n_launch <= 1  # (one landing per step)
+            if imp.pending is not None:
+                assert time.perf_counter() - t0 < 1.0  # (issue does not wait for its copy)
+        assert steps == -(-npages // 2) + 2 == pd_xfer.RankXfer.pieces(types.SimpleNamespace(tp=1, cp=1),
+                                                                         npages * pd_xfer.PAGE, 2, 2)
+        kinds = [k for k, *_ in x.launches]
+        assert kinds == ["pages"] * -(-npages // 2) + ["tail"] and [s for _, s, _ in x.launches] == list(
+            range(len(kinds)))
+        for j in range(npages):
+            assert torch.equal(x.dev[("page", 100 + j)], slc.page(j))
+        assert all(torch.equal(d, v) for d, v in zip(x.dev[("tail", 3)], (slc.rings(), slc.conv(), slc.ssm())))
+        assert slc.get(H.C_IMPORTED) == npages and slc.get(H.C_DONE) == 1 and imp.stats["copies"] == len(kinds)
+        assert len(waited) == max(0, len(kinds) - x.nsets)  # (set k % 3 reused only after scatter k - 3 was waited)
+        waited.clear()
+        rx._pool.shutdown()
+        a.close()
+
+
+def test_threaded_import_cancel_mid_piece_frees_cleanly(monkeypatch):
+    """Stage 3: a cancel while a piece's copy is in flight waits for that copy, launches nothing more, and the rank's
+    slice is DONE (RankXfer._drop: the router can free the extent)."""
+    from merlin.serving.glm5_flash.service import pd_handoff as H
+
+    monkeypatch.setattr(pd_xfer, "wait", lambda out: None)
+    g, a, slc = _record(6)
+    x = _FakeXfer(g, delay=0.05)
+    rx = types.SimpleNamespace(outs=collections.deque(), stage=0, rec=types.SimpleNamespace(x=x), _pool=None)
+    rx.pool = types.MethodType(pd_xfer.RankXfer.pool, rx)
+    rx.next_stage = types.MethodType(pd_xfer.RankXfer.next_stage, rx)
+    imp = pd_xfer.ThreadedImport(x, slc, list(range(6)), 2, 2, rx)
+    imp.step()
+    imp.step()  # (piece 0 landed, piece 1 in flight)
+    assert imp.pending is not None and len(x.launches) == 1
+    j = dict(rid=7, mine=True, a=a, off=0, job=imp)
+    pd_xfer.RankXfer._drop(types.SimpleNamespace(), j)
+    assert imp.pending is None and imp.pending is None and len(x.launches) == 1 and slc.get(H.C_DONE) == 1
+    imp.step()
+    assert len(x.launches) == 1 and not imp.done  # (nothing more is issued or landed)
+    rx._pool.shutdown()
+    a.close()
