@@ -36,11 +36,12 @@ _NONDET_KINDS = {"determinism_prefill": "prefill", "determinism_decode_b16": "de
 
 
 class _Handle:
-    __slots__ = ("kind", "out", "shape", "deadline", "streams", "collected")
+    __slots__ = ("kind", "out", "shape", "deadline", "streams", "collected", "blocks")
 
     def __init__(self, kind, out, shape, deadline, streams=None):
         self.kind, self.out, self.shape, self.deadline, self.streams = kind, out, shape, deadline, streams
         self.collected = False
+        self.blocks = None  # spec: per group, each block's request slot (plan 15: a pipelined row stays in its block)
 
 
 class StubEngine:
@@ -204,6 +205,7 @@ class StubEngine:
                     continue
                 p, key = self.prompts[(g, r.slot)], (g, r.slot)
                 L, pre = len(p), len(p) - 1 if len(p) >= 2 else len(p)
+                self._pd_check(g, r.slot, 0)  # (plan 15: an imported request's first decode row)
                 assert self.next_pos[key] >= pre and r.pos == self.next_pos[key], \
                     ("decode position out of order", g, r, self.next_pos[key], pre)
                 k = r.pos - (L - 1)  # output index produced by feeding position r.pos
@@ -264,13 +266,15 @@ class StubEngine:
                         ds = list(self.spec_drafts[key])
                     p = self.prompts[key]
                     L = len(p)
+                    self._pd_check(g, slot, _kj)  # (plan 15: an imported request's first iteration)
                     if c1 < L - 1:  # stage 3c: the prompt-tail pair (prompt[L - 2], prompt[L - 1])
                         assert (c1, y, ds[0]) == (L - 2, p[L - 2], p[L - 1]) and self.next_pos[key] == L - 2, \
                             ("prompt-tail pair", g, slot, c1, y, ds[0], self.next_pos[key])
                     else:
                         want = p[L - 1] if c1 == L - 1 else self._model(g, slot, c1 - 1)
                         assert y == want, ("fresh spec row token", g, slot, c1, y, want)
-                else:
+                else:  # (the device feeds row r from prev's row r: engine/spec.py's src_idx)
+                    assert prev.blocks[g][i] == slot, ("pipelined request left its block", g, i, slot, prev.blocks[g])
                     c1, y, ds = prev.streams[key]
                 assert c1 >= self.next_pos[key] - 1, ("spec position went back", g, slot, c1, self.next_pos[key])
                 gs = [self._model(g, slot, c1 + r) for r in range(n)]  # (c1 = L - 2: g0 = p[L - 1])
@@ -291,6 +295,7 @@ class StubEngine:
                 state[key] = (c2, toks[a], [self._draft(g, slot, c2 + 1 + j) for j in range(k)])
             info.append(res)
         h = _Handle("spec", info, ("spec", B, C) + (("solo",) if solo else ()), time.monotonic() + self.step_s["decode16"], state)
+        h.blocks = [tuple(sp["slots"][g][:P]) for g in range(self.dp)]
         if prev is not None:
             h.deadline = max(time.monotonic(), prev.deadline) + self.step_s["decode16"]
         return h
@@ -325,3 +330,95 @@ class StubEngine:
         if dt > 0:
             time.sleep(dt)
         return h.out
+
+    # ------------------------------------------------------------------ glm-agentx-uc-c32 plan 15: the P/D hand-off
+    # A pool rank's record of a request (pd_xfer.RankXfer): this rank's pages of the request's arena extent (the CP
+    # stripe residues of its TP rank, every position of each page, None as -1) and its slot's KDA state (the tokens it
+    # consumed; -1 "dirty", -2 none), from the modeled device state. The decode rank's import writes them into its
+    # seat, and the seat's first launch checks what the device would read: the arena [base, base + n) of this rank's
+    # pages and the KDA slot equal to prompt[:n] (a corrupted record fails it there, as a missing one would).
+    def pd_model(self) -> None:
+        self.model_state = True  # (a pool rank models the record's state whatever its kda_snaps)
+        self.__dict__.setdefault("pd_imported", {})
+
+    def pd_geometry(self) -> dict:
+        from .pd_xfer import PAGE
+
+        return {"kind": "stub", "cp": self._pd_cp(), "tp": self.ecfg.tp, "page": PAGE}
+
+    def _pd_cp(self) -> int:
+        return int(getattr(self.ecfg, "arena_cp", 1) or 1) if getattr(self.ecfg, "arena_tokens", 0) else 1
+
+    def _pd_pages(self, n: int) -> list[int]:
+        from .pd_xfer import PAGE, own_pages
+
+        return own_pages(-(-n // PAGE), self._pd_cp(), self.ecfg.tp, self.rank % self.ecfg.tp)
+
+    def pd_pack(self, group: int, slot: int, base: int, n: int) -> bytes:
+        import struct
+        from array import array
+
+        from .pd_xfer import PAGE
+
+        ar = self.arena[group]
+        pages = self._pd_pages(n)
+        out = [struct.pack("<II", n, len(pages))]
+        for p in pages:
+            out.append(struct.pack("<I", p))
+            out.append(array("i", (ar.get(base + p * PAGE + i, -1) for i in range(PAGE))).tobytes())
+        st = self.kstate.get((group, self.ecfg.kslot(slot, 0)))
+        if isinstance(st, tuple):
+            out += [struct.pack("<i", len(st)), array("i", st).tobytes()]
+        else:
+            out.append(struct.pack("<i", -1 if st == "dirty" else -2))
+        return b"".join(out)
+
+    def pd_unpack(self, group: int, slot: int, base: int, n: int, body: bytes) -> None:
+        import struct
+        from array import array
+
+        from .pd_xfer import PAGE
+
+        self.pd_model()
+        n0, k = struct.unpack_from("<II", body, 0)
+        assert n0 == n, ("record of another length", n0, n)
+        ar, off = self.arena[group], 8
+        for _ in range(k):
+            (p,) = struct.unpack_from("<I", body, off)
+            vals = array("i")
+            vals.frombytes(body[off + 4:off + 4 + 4 * PAGE])
+            off += 4 + 4 * PAGE
+            for i, v in enumerate(vals):
+                if v < 0:
+                    ar.pop(base + p * PAGE + i, None)
+                else:
+                    ar[base + p * PAGE + i] = v
+        (ln,) = struct.unpack_from("<i", body, off)
+        key = (group, self.ecfg.kslot(slot, 0))
+        if ln >= 0:
+            st = array("i")
+            st.frombytes(body[off + 4:off + 4 + 4 * ln])
+            self.kstate[key] = tuple(st)
+        elif ln == -1:
+            self.kstate[key] = "dirty"
+        else:
+            self.kstate.pop(key, None)
+        self.pd_imported[(group, slot)] = (base, n)
+
+    def _pd_check(self, g: int, slot: int, kj: int) -> None:
+        """An imported request's first launch reads the imported state: its arena positions [0, n) of this rank's pages
+        and its KDA slot must equal its prompt's (the record is the device state the prefill pool wrote)."""
+        imp = self.__dict__.get("pd_imported", {}).pop((g, slot), None)
+        if imp is None:
+            return
+        from .pd_xfer import PAGE
+
+        base, n = imp
+        p, ar = self.prompts[(g, slot)], self.arena[g]
+        bad = [q for pg in self._pd_pages(n) for q in range(pg * PAGE, min((pg + 1) * PAGE, n))
+               if ar.get(base + q) != p[q]]
+        assert not bad, ("imported arena differs from the prompt", g, slot, base, n, bad[:5],
+                         [ar.get(base + q) for q in bad[:5]], [p[q] for q in bad[:5]])
+        st = self.kstate.get((g, self.ecfg.kslot(slot, kj)))
+        assert st == tuple(p[:n]), ("imported KDA state is not the prompt prefix", g, slot, n,
+                                    st if st == "dirty" or st is None else len(st))

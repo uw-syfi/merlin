@@ -175,6 +175,13 @@ class Profile:
     # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
     # per-channel prefill (`moe_fp8_prefill_iprbw`) and decode (`moe_fp8_rows_tkg_m128_pc`) kernels
     expert_scales: str = "block"
+    # glm-agentx-uc-c32 plan 15: a two-pool P/D deployment (service/pd_router.py): the PROFILES names of its prefill
+    # pool's and its decode pool's engine profiles, each one `world`-rank pool (replicas = 2 pools); () = colocated
+    pd: tuple[str, ...] = ()
+    # plan 15: a pool rank's NUMA placement (pd_roles, Qwen's numa_place convention): pinned to its device's node's CPUs
+    # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there; GLM_PD_NUMA=0 off
+    numa_place: bool = False
+    cpu_exclude: str = ""
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -336,6 +343,21 @@ PROFILES["TRN2_1CHIP"] = Profile(
     host_tier_gb=1.0,
     coalesce=(2, 4),
 )
+# glm-agentx-uc-c32 plan 15: AGENTX_UC_C32's 8P:8D form (service/pd_router.py), beside the colocated profile (task.json
+# names AGENTX_UC_C32; it switches to this form when the P/D runtime is measured). One frontend, two 32-rank pools
+# (TP8 x DP4 x EP32 each, the colocated replica's groups): the prefill pool prefills prompt[:L - 2] (the prefix cache,
+# its host tier and the snapshots live there) and hands each request's arena pages, indexer rings and KDA state to a
+# decode pool group (rank t -> rank t through host shared memory, pd_xfer.py), which verifies the prompt-tail pair in
+# its first MTP iteration (the colocated numerics) and streams every token. Pool cores (today's two replicas'):
+# pd_roles.PD_CHIPS; each rank on its device's NUMA node (numa_place). The pool profiles are today's engine: plan 10's prefill-only layout (AGENTX_UC_PD_PREFILL) and
+# plan 11's decode-only layout (AGENTX_UC_C32_D) replace them when they land (the deployment names its pools).
+PROFILES["AGENTX_UC_C32_PD_P"] = Profile("AGENTX_UC_C32_PD_P", 32, spec_rows=(16,), replicas=1, numa_place=True,
+                                         coalesce=AGENTX_UC_C32_COALESCE, **_AGENTX_UC)
+PROFILES["AGENTX_UC_C32_PD_D"] = Profile("AGENTX_UC_C32_PD_D", 32, spec_rows=(16,), replicas=1, numa_place=True,
+                                         **dict(_AGENTX_UC, kda_snaps=0, host_tier_gb=0.0))
+PROFILES["AGENTX_UC_C32_PD"] = Profile("AGENTX_UC_C32_PD", 32, spec_rows=(16,), coalesce=AGENTX_UC_C32_COALESCE,
+                                       pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"), **_AGENTX_UC)
+PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
 PROFILE_ENV = "GLM_PROFILE"  # set by the frontend from `--profile` for its rank processes
 
 

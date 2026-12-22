@@ -45,7 +45,7 @@ import sys
 import time
 import traceback
 
-from . import selftest
+from . import pd_roles, pd_sched, pd_xfer, selftest
 from . import settings as S
 from .link import LeaderLink
 from .scheduler import DecodeRow, Plan, PrefillChunk, ReplicaScheduler, rows_key, xhalf_items
@@ -496,6 +496,8 @@ class Leader:
                     out.append(m)
             elif kind == "stop":
                 out.append(m)
+            elif kind.startswith("pd_"):  # glm-agentx-uc-c32 plan 15: the router's hand-off steps (pd_sched.py)
+                out.append(m)
 
     def events(self, idle: bool) -> list:
         """This step's event batch. Busy: drain without blocking. Idle: wait for a message, the wave deadline or the
@@ -539,6 +541,8 @@ class Leader:
                 self.log(f"admitted (rid, cached tokens): {log} free {self.sched.arena_free()}")
             self.link.send(("cached", list(log)))
             log.clear()
+        for m in getattr(self.sched, "take_reports", tuple)():  # glm-agentx-uc-c32 plan 15: a P/D pool's hand-off
+            self.link.send(m)
 
     def after_step(self, plan, toks, t_launch: float, t_collect: float, t_ids: float) -> None:
         self.timer.record(plan.kind, t_launch, t_collect, t_ids, plan.shape[2], rows_key(plan.shape))
@@ -605,10 +609,14 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
     pcfg = S.prefix_config(ecfg, prof)
     if pcfg is not None and pcfg.get("host_bytes"):  # plan 2: the host tier's accounting units (this rank's bytes)
         pcfg["page_bytes"], pcfg["snap_bytes"] = getattr(eng, "host_unit_bytes", lambda: (1 << 20, 1 << 20))()
-    sched = ReplicaScheduler(ecfg, S.EOS_IDS, chunk=S.chunk(prof), max_rows=cap, warmed=warmed, on_admit=on_admit,
-                             wave_capacity=prof.wave_capacity(ecfg.pgroups, cap), spec=spec,
-                             continuous=prof.continuous, prefix=pcfg, coalesce=S.coalesce_config(prof),
-                             defer_steps=S.prefill_defer_steps(prof), xhalf=ecfg.prefill_xhalf)
+    role = pd_roles.role()  # glm-agentx-uc-c32 plan 15: a P/D pool's rank (pd_sched: its scheduler and hand-off)
+    sched = pd_sched.scheduler_class(role)(
+        ecfg, S.EOS_IDS, chunk=S.chunk(prof), max_rows=cap, warmed=warmed, on_admit=on_admit,
+        wave_capacity=prof.wave_capacity(ecfg.pgroups, cap), spec=spec, continuous=prof.continuous, prefix=pcfg,
+        coalesce=S.coalesce_config(prof), defer_steps=S.prefill_defer_steps(prof), xhalf=ecfg.prefill_xhalf)
+    if role is not None:
+        pd_xfer.attach_rank(sched, eng, ecfg, rank, log, on_selftest=lambda kind, text: selftest._exit(
+            selftest.exit_code("pd_handoff", kind), log, True))
     if sched.cache is not None:
         log(f"prefix reuse on: {ecfg.kda_snaps} KDA snapshot slots per DP group, arena {ecfg.arena_tokens} tokens, "
             f"host tier {sched.cache.host_bytes / 2**30:.2f} GiB per rank (page {sched.cache.page_bytes} B, "
@@ -768,6 +776,8 @@ def main(argv=None) -> None:
         faulthandler.register(signal.SIGUSR1, all_threads=True)
     log = _logger(f"r{args.replica}.{args.rank}")
     link = LeaderLink(args.link_fd) if args.link_fd >= 0 else None
+    if pd_roles.role() is not None:
+        pd_roles.place_rank(log)  # glm-agentx-uc-c32 plan 15: a P/D rank on its device node's CPUs (before torch)
     stage = "init"
     try:
         import datetime
@@ -804,6 +814,10 @@ def main(argv=None) -> None:
         _release(log, "self-test")
         if hasattr(eng, "alloc_pools"):
             eng.alloc_pools()  # stage 3d: the request caches, after the self-tests (build_engine defers them)
+        pd_warm = None
+        if pd_roles.role() is not None:  # plan 15: the hand-off regions, compiled and checked before any warm-up step
+            stage = "selftest"
+            pd_warm = pd_xfer.warm(eng, ecfg, erank, log, keep_staging=pd_roles.role() == "decode")
         stage = "warmup"
         t1 = time.time()
         warmed, timing = warmup(eng, ecfg, link, log)
@@ -838,7 +852,9 @@ def main(argv=None) -> None:
                                      warmup_s=round(time.time() - t1, 1), warm_ms=timing, row_cap=cap,
                                      cap_probe=basis, selftest=st + det, determinism_s=round(t_det, 1),
                                      weight_bytes=getattr(eng, "weight_bytes", None),
-                                     pool_bytes=getattr(eng, "pool_bytes", None), free_hbm_gib=free_all)))
+                                     pool_bytes=getattr(eng, "pool_bytes", None), free_hbm_gib=free_all,
+                                     **({"pd": dict(pd_xfer.ready_info(eng, ecfg, pd_roles.role()), warm=pd_warm)}
+                                        if pd_roles.role() is not None else {}))))
         stage = "serve"
         serve(eng, ecfg, args.rank, link, warmed, log, cap)
     except BaseException as exc:  # noqa: BLE001 - report, then exit with the stage's code

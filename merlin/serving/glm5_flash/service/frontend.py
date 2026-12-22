@@ -38,7 +38,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import selftest
+from . import pd_roles, pd_router, selftest
 from . import settings as S
 from .link import FrameBuffer, frame
 from .textstream import StopMatcher, TextStream
@@ -83,12 +83,13 @@ def _bool_param(body: dict, name: str, default: bool = False) -> bool:
 
 
 class Req:
-    __slots__ = ("rid", "replica", "q", "released", "cached", "group")
+    __slots__ = ("rid", "replica", "q", "released", "cached", "group", "d_group")
 
     def __init__(self, rid: int, replica):
         self.rid, self.replica, self.q, self.released = rid, replica, asyncio.Queue(), False
         self.cached = 0  # AgentX stage 1: prompt tokens reused from the prefix cache (usage cached_tokens)
         self.group = None  # AgentX stage 1: the DP group the replica admitted it to
+        self.d_group = None  # glm-agentx-uc-c32 plan 15: the decode pool's DP group (a P/D deployment)
 
 
 class RouteTable:
@@ -135,8 +136,11 @@ class RouteTable:
 
 
 class Replica:
-    def __init__(self, svc: Service, index: int, world: int):
+    def __init__(self, svc: Service, index: int, world: int, pd: dict | None = None):
         self.svc, self.index, self.world = svc, index, world
+        # glm-agentx-uc-c32 plan 15: a P/D pool (pd_router.PDRouter.pools: role, profile, cores, env, fds)
+        self.pd = pd
+        self.cores = list(pd["cores"]) if pd else list(range(index * world, (index + 1) * world))
         self.procs: list[subprocess.Popen] = []
         self.writer: asyncio.StreamWriter | None = None
         self.sock: socket.socket | None = None
@@ -148,7 +152,7 @@ class Replica:
         self.stats: dict = {}
 
     def spawn(self, base_env: dict, log_dir: Path) -> None:
-        cores = list(range(self.index * self.world, (self.index + 1) * self.world))
+        cores = self.cores
         master = _free_port()
         fsock, lsock = socket.socketpair()
         comm = S.COMM_PORTS[self.index]
@@ -158,12 +162,14 @@ class Replica:
                        LOCAL_WORLD_SIZE=str(self.world), RANK=str(rank), WORLD_SIZE=str(self.world),
                        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(master),
                        NEURON_RT_ROOT_COMM_ID=f"127.0.0.1:{comm}", PYTHONUNBUFFERED="1")
+            if self.pd is not None:  # plan 15: the pool's profile, role and hand-off arenas; its NUMA placement
+                env.update(self.pd["env"], **self.pd["place"].get(core, {}))
             cmd = [sys.executable, "-m", "merlin.serving.glm5_flash.service.worker", "--replica", str(self.index), "--rank", str(rank),
                    "--world", str(self.world), "--master-port", str(master), "--parent-pid", str(os.getpid())]
-            fds: tuple = ()
+            fds: tuple = tuple(self.pd["fds"]) if self.pd is not None else ()
             if rank == 0:
                 cmd += ["--link-fd", str(lsock.fileno())]
-                fds = (lsock.fileno(),)
+                fds += (lsock.fileno(),)
             with open(log_dir / f"rank_r{self.index}_{rank:02d}.log", "wb") as out:
                 self.procs.append(subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                                    stderr=subprocess.STDOUT, pass_fds=fds, close_fds=True))
@@ -171,6 +177,9 @@ class Replica:
         self.sock = fsock
         log.info("replica %d: %d ranks on cores %d-%d (gloo port %d, NEURON_RT_ROOT_COMM_ID port %d)", self.index,
                  self.world, cores[0], cores[-1], master, comm)
+        if self.pd is not None:
+            log.info("replica %d is the %s pool (profile %s) on cores %s", self.index, self.pd["role"],
+                     self.pd["profile"], pd_roles.fmt_cpulist(cores))
 
     async def start_link(self) -> None:
         reader, self.writer = await asyncio.open_unix_connection(sock=self.sock)
@@ -196,13 +205,19 @@ class Replica:
 
 
 class Service:
+    router = None  # glm-agentx-uc-c32 plan 15: a P/D deployment's router (`__init__`); None: colocated replicas
+
     def __init__(self, args):
         self.args = args
         self.log_dir = Path(args.log_dir)
         self.prof = S.profile(args.profile)
         self.world, self.tp = S.topology(self.prof)
         self.ecfg = S.engine_config(prof=self.prof)
-        self.replicas = [Replica(self, i, self.world) for i in range(self.prof.replicas)]
+        if self.prof.pd:  # plan 15: Profile.pd names its two pools
+            self.router = pd_router.PDRouter(self, self.world, self.tp, S.stub_enabled())
+            self.replicas = self.router.pools(Replica)
+        else:
+            self.replicas = [Replica(self, i, self.world) for i in range(self.prof.replicas)]
         self.reqs: dict[int, Req] = {}
         self.rids = itertools.count(1)
         self.ready = False
@@ -333,11 +348,15 @@ class Service:
             except subprocess.TimeoutExpired:
                 log.error("rank pid %d did not exit after SIGKILL", p.pid)
         _sweep_process_group()
+        if self.router is not None:
+            self.router.close()
         self.tok_pool.shutdown(wait=False, cancel_futures=True)
         log.info("shutdown complete (exit %d)", self.exit_code)
 
     # ------------------------------------------------------------------ leader messages
     def on_message(self, rep: Replica, msg) -> None:
+        if self.router is not None and self.router.on_message(rep, msg):  # plan 15: the P/D request flow
+            return
         kind = msg[0]
         if kind == "tok":
             for rid, tok, fin in msg[1]:
@@ -369,13 +388,43 @@ class Service:
             rep.ready, rep.info = True, msg[1]
             rep.last_progress = time.monotonic()
             log.info("replica %d ready: %s", rep.index, json.dumps(msg[1]))
-            if all(r.ready for r in self.replicas) and not self.ready:
-                self.ready = True
-                log.info("service ready after %.0f s", time.monotonic() - self.t0)
+            if self.router is not None:  # plan 15: both pools ready -> the P->D self-test -> mark_ready
+                self.router.on_ready(rep, msg[1])
+            elif all(r.ready for r in self.replicas) and not self.ready:
+                self.mark_ready()
         elif kind == "error":
             _, stage, text = msg
             code = {"serve": EXIT_RANK_DIED, "selftest": selftest.SETUP_CODE}.get(stage, EXIT_WARMUP_FAILED)
             self.stop(code, f"replica {rep.index} leader failed in {stage}: {text}")
+
+    def mark_ready(self) -> None:
+        if not self.ready:
+            self.ready = True
+            log.info("service ready after %.0f s", time.monotonic() - self.t0)
+
+    # ------------------------------------------------------------------ plan 15: the P/D router's callbacks
+    def on_tokens(self, items) -> None:
+        for rid, tok, fin in items:
+            req = self.reqs.get(rid)
+            if req is not None:
+                req.q.put_nowait((tok, fin))
+
+    def on_cached(self, rid: int, n: int, group) -> None:
+        req = self.reqs.get(rid)
+        if req is not None:
+            req.cached, req.group = int(n), group
+
+    def on_seated(self, rid: int, group: int) -> None:
+        req = self.reqs.get(rid)
+        if req is not None:
+            req.d_group = group
+
+    def on_released(self, rid: int, finished: bool) -> None:
+        req = self.reqs.get(rid)
+        if req is not None:
+            if not finished:
+                req.q.put_nowait(None)
+            self._release(rid)
 
     # ------------------------------------------------------------------ request plumbing
     def _release(self, rid: int) -> None:
@@ -386,6 +435,12 @@ class Service:
 
     def submit(self, ids: list[int], max_tokens: int, ignore_eos: bool, safe: int | None = None, salt=None,
                place=None) -> Req:
+        if self.router is not None:  # plan 15: every request enters through the prefill pool (its prefix cache)
+            req = Req(next(self.rids), self.replicas[0])
+            self.reqs[req.rid] = req
+            req.replica.active += 1
+            self.router.submit(req.rid, ids, max_tokens, ignore_eos, safe, salt, place)  # (place: [P group, D group])
+            return req
         if self.prefix and place is not None:  # (debug, GLM_DEBUG_PLACE: [replica, DP group] given by the client)
             rep = self.replicas[place[0]]
         elif self.prefix:  # AgentX stage 1: a session's turns go to the replica holding its earlier turns' cache
@@ -408,7 +463,10 @@ class Service:
 
     def cancel(self, req: Req) -> None:
         if not req.released:
-            req.replica.send(("cancel", req.rid))
+            if self.router is not None:  # plan 15: to the pool(s) holding it
+                self.router.cancel(req.rid)
+            else:
+                req.replica.send(("cancel", req.rid))
 
     def _encode(self, chat: bool, body: dict) -> tuple[list[int], int | None]:
         """-> (prompt ids, safe): safe (AgentX stage 1, prefix reuse only) = the prompt tokens before the chat
@@ -648,6 +706,7 @@ class Service:
             "sampling": "greedy (temperature 0) on device; temperature > 0 -> HTTP 400; temperature omitted -> "
                         + ("greedy" if self.prof.greedy_default else "HTTP 400"),
             "engine": "cpu-test-stub" if S.stub_enabled() else "merlin.serving.glm5_flash.neuron.engine.engine.Engine",
+            **({"pd": self.router.config()} if self.router is not None else {}),  # plan 15
         }
 
     async def h_config(self, request):
@@ -672,6 +731,8 @@ class Service:
                "replicas": [_replica_state(r) for r in self.replicas]}
         if S.MTP_K:
             out["spec"] = self.spec_state()
+        if self.router is not None:  # plan 15
+            out["pd"] = self.router.stats()
         if not self.ready:
             out["warmup"] = [dict(replica=r.index, done=r.warm[0], total=r.warm[1], last=r.warm[2])
                              for r in self.replicas]
@@ -707,9 +768,11 @@ class Service:
         place = None
         if self.prefix and DEBUG_PLACE and body.get("glm_place") is not None:  # (debug only: the probe's references)
             pl = body["glm_place"]
+            first = self.ecfg.dp if self.router is not None else len(self.replicas)  # plan 15 P/D: [P group, D group]
             if not (isinstance(pl, list) and len(pl) == 2 and all(isinstance(x, int) for x in pl)
-                    and 0 <= pl[0] < len(self.replicas) and 0 <= pl[1] < self.ecfg.dp):
-                return _error(400, "glm_place must be [replica, DP group]")
+                    and 0 <= pl[0] < first and 0 <= pl[1] < self.ecfg.dp):
+                return _error(400, "glm_place must be [prefill DP group, decode DP group]" if self.router is not None
+                              else "glm_place must be [replica, DP group]")
             place = pl
         req = self.submit(ids, max_tokens, p["ignore_eos"], safe, p["cache_salt"], place)
         try:
@@ -779,7 +842,7 @@ class Service:
         if self.prefix:  # AgentX stage 1: the prompt tokens served from the prefix cache
             usage["prompt_tokens_details"] = {"cached_tokens": req.cached}
             if DEBUG_PLACE:  # (debug: where it ran, for the probe's same-placement references)
-                usage["glm_place"] = [req.replica.index, req.group]
+                usage["glm_place"] = [req.replica.index, req.group] if self.router is None else [req.group, req.d_group]
         if resp is None:
             if chat:
                 choice = {"index": 0, "message": {"role": "assistant", "content": "".join(parts)}, "logprobs": None,

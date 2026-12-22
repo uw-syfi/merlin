@@ -4476,3 +4476,4 @@ def run_determinism(eng, ecfg, rank: int, log, progress=None, *, combine, gather
     log(f"SELFTEST determinism: all {len(out)} cases passed in {time.monotonic() - t_all:.0f} s")
     return out
 from merlin.serving.glm5_flash.service.selftest_mhc_prefill import install as _install_mhc_prefill; _install_mhc_prefill(globals())  # plan 15
+from merlin.serving.glm5_flash.service.selftest_pd import install as _install_pd; _install_pd(globals())  # glm-agentx-uc-c32 plan 15
