@@ -446,7 +446,9 @@ J754_RANK_ENV = dict(FLASHNEXT_PD_ANNOUNCE="soft", FLASHNEXT_PD_ASYNC_HANDOFF="1
                      FLASHNEXT_NATIVE_TRIE="dec,tier", FLASHNEXT_SHM_RING="exchange,agree,cdll",
                      FLASHNEXT_EXCH_HDR_NP="1")
 # E2E14 j785's launch.json: the plan 141 rank switches it added to j754's (the served deployment's fields)
-J785_RANK_ENV = dict(J754_RANK_ENV, FLASHNEXT_DECODE_PLE_NATIVE="1", FLASHNEXT_DECODE_OWN_FIRST="1")
+J785_RANK_ENV = dict(J754_RANK_ENV, FLASHNEXT_DECODE_PLE_NATIVE="1", FLASHNEXT_DECODE_OWN_FIRST="1",
+                     FLASHNEXT_PD_ARENA_SPLIT_MB="64", FLASHNEXT_HOST_RELINK="1",
+                     FLASHNEXT_HOST_RELINK_VERIFY_EVERY="64")
 # the native host paths' profile fields (plans 114, 121, 142): the ranks' three through RANK_ENV, the supervisor's two
 HOST_PATH_FIELDS = ("native_trie", "shm_ring", "exch_hdr_np", "prompt_slab", "tokenize_memo")
 
@@ -459,7 +461,10 @@ def test_the_served_deployment_carries_j785s_switches(monkeypatch):
     announce and the native host paths (the ranks' native tries and tiers, rings for exchange and agree with the CDLL
     binding, the exchange header view; the supervisor's prompt slab and tokenize memo); E2E14 j785's additions (the
     decode ranks' native PLE embed and own-first read-back, FLASHNEXT_DECODE_PLE_NATIVE=1 and
-    FLASHNEXT_DECODE_OWN_FIRST=1; the decode pool's DMA row select, FLASHNEXT_ROW_SELECT=dma); and the engine
+    FLASHNEXT_DECODE_OWN_FIRST=1; the decode pool's DMA row select, FLASHNEXT_ROW_SELECT=dma; the 64 MiB VMA split of
+    the ranks' and the supervisor's long-lived mappings, FLASHNEXT_PD_ARENA_SPLIT_MB=64; the prefill pools' host relink
+    with a verify sample every 64th, FLASHNEXT_HOST_RELINK=1 and FLASHNEXT_HOST_RELINK_VERIFY_EVERY=64; the malloc
+    policy's late 8 MiB trim threshold, FLASHNEXT_MALLOC_TRIM_THRESHOLD=late:8388608); and the engine
     switches, as its pools' EngineConfig: the prefill pools' Layer-1 PLE over TP4 and deferred PLE inputs
     (FLASHNEXT_PREFILL_PLE_TP_SHARD=1, FLASHNEXT_PREFILL_DEFER_PLE=1), the decode pool's PLE over TP4 and its chain
     (FLASHNEXT_DECODE_CHAIN=block12_fast0, MTP pass 1 compacted), every pool's direct AOT dispatch and msgspec record
@@ -469,13 +474,14 @@ def test_the_served_deployment_carries_j785s_switches(monkeypatch):
     from merlin.serving.qwen3_8_flash_next.neuron.engine import config as C, engine as E
     from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
     from merlin.serving.qwen3_8_flash_next.service import (host_budget, numa_place, prompt_slab, protocol, shm_ring,
-                                                           supervisor, tokenize_memo)
+                                                           supervisor, tokenize_memo, vma_split)
     from merlin.serving.qwen3_8_flash_next.service.profiles import RANK_ENV, profile_env
 
     for k in (pd_arena.ARENA_ENV, "FLASHNEXT_HOST_RESERVE_GB", numa_place.DECODE_CPU_FRAC_ENV,
               numa_place.SPLIT_ROLES_ENV, supervisor.SUPERVISOR_GC_ENV, *(v for _, v in RANK_ENV),
               C.PLE_TP_SHARD_ENV, C.PREFILL_PLE_TP_SHARD_ENV, E.PREFILL_DEFER_PLE_ENV,
-              prompt_slab.SLAB_ENV, tokenize_memo.MEMO_ENV, C.ROW_SELECT_ENV):
+              prompt_slab.SLAB_ENV, tokenize_memo.MEMO_ENV, C.ROW_SELECT_ENV, host_budget.TRIM_THRESHOLD_ENV,
+              host_budget.POLICY_ENV, host_budget.ARENA_ENV, host_budget.MMAP_ENV):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
     p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
@@ -483,6 +489,10 @@ def test_the_served_deployment_carries_j785s_switches(monkeypatch):
     assert pd_arena.arena_bytes(p) == pd_arena.arena_bytes(p, env={pd_arena.ARENA_ENV: "20"}) == p.arena_bytes
     assert p.config_json()["arena_bytes"] == 20 * 10**9 // pd_arena.UNIT * pd_arena.UNIT
     assert host_budget.guard_params(p)["reserve"] == 95 * host_budget.GB
+    menv = host_budget.malloc_policy_env(p, {})  # plan 164 late: in the policy, set after the RAM guard
+    assert menv[host_budget.TRIM_THRESHOLD_ENV] == "late:8388608" and host_budget.late_trim_threshold(menv) == 8 << 20
+    assert "trim_threshold" not in menv[host_budget.TUNABLES]  # not at the ranks' exec
+    assert vma_split.chunk_bytes(default=p.vma_split_mb) == 64 << 20  # the supervisor's own mappings
     assert numa_place.split_roles_enabled(p) and numa_place.decode_cpu_frac(p) == 0.4
     assert supervisor.supervisor_gc(default=p.supervisor_gc) == supervisor.supervisor_gc(
         {supervisor.SUPERVISOR_GC_ENV: "freeze:30"}) == 30
@@ -505,6 +515,8 @@ def test_the_served_deployment_carries_j785s_switches(monkeypatch):
     for name in ("AGENTX_PD16", "AGENTX_PD16_B16", "AGENTX_PD16_200M_B24_K3_V2"):
         q = PROFILES[name]
         assert q.rank_env() == {} and q.supervisor_gc is None and q.numa_decode_cpu_frac is None, name
+        assert q.malloc_trim_threshold is None and host_budget.late_trim_threshold(
+            host_budget.malloc_policy_env(q, {})) == 0, name
         assert all(getattr(q, f) is None for f in HOST_PATH_FIELDS), name
         assert protocol.announce_mode(default=q.announce) == "arrival"
         assert numa_place.decode_cpu_frac(q) == numa_place.DEFAULT_DECODE_CPU_FRAC

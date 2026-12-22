@@ -64,6 +64,8 @@ DEATH_SIGNAL_GRACE_S = 2.0   # a rank death right after a group SIGTERM is a shu
 MONITOR_PERIOD_S = 0.2
 ENV_PREFIXES = ("NEURON_", "FLASHNEXT_", "OMP_NUM_THREADS", "PYTHONPATH", "MASTER_")
 SUPERVISOR_GC_ENV = "FLASHNEXT_SUPERVISOR_GC"  # plan 116: "freeze" / "freeze:<n>" at ready (default off)
+LATE_TRIM_WAIT_S = 120.0     # plan 164 late: every rank's slot within this long after the record, else a failure
+LATE_CHILD_LOOKS = 4         # plan 164 late: a rank's child still there at the 4th look (3 s) fails the service
 SUPERVISOR_GC_THRESHOLD2 = 100  # "freeze": a full collection every 100 generation-1 collections (CPython's: 10)
 
 
@@ -272,6 +274,12 @@ class Supervisor:
         self.gc_threshold2: int | None = None  # the profile's supervisor_gc (supervisor_gc; run() reads it)
         self.ranks_env: dict = {}  # P/D: what rank_env exported to the ranks (provenance)
         self.gc_info: dict | None = None  # freeze_for_serving's record
+        # plan 164 late (FLASHNEXT_MALLOC_TRIM_THRESHOLD=late:B under a malloc policy): B (0: off), the ranks' slots
+        # (shared int array: what each rank's mallopt took) and this process's own mallopt (_late_trim)
+        self.malloc_late = 0
+        self.malloc_slots = None
+        self.malloc_own: dict | None = None
+        self.late_task: asyncio.Task | None = None
 
     def log(self, msg: str) -> None:
         print(f"[{time.time() - self.t0:7.1f}s service] {msg}", flush=True)
@@ -333,7 +341,12 @@ class Supervisor:
             raise ValueError(f"P/D pools must share one attention TP (the arena of TP rank t), got {sorted(tps)}")
         tp = tps.pop()
         nbytes = pd_arena.arena_bytes(self.profile)
-        self.arenas = pd_arena.create(tp, nbytes)
+        from . import vma_split
+
+        # plan 164: this process's long-lived mappings in the profile's VMA pieces (vma_split_mb; the ranks get it
+        # through RANK_ENV; a set FLASHNEXT_PD_ARENA_SPLIT_MB wins on both sides)
+        chunk = vma_split.chunk_bytes(default=getattr(self.profile, "vma_split_mb", None))
+        self.arenas = pd_arena.create(tp, nbytes, chunk=chunk)
         # the prefill pools' PLE step-row rings (ple_host.SharedEmbed): one empty memfd per DP group of tp ranks
         self.ple_rings = {g.index: pd_arena.create_rings(g.world // tp, f"flashnext-ple-{g.name}-g")
                           for g in self.groups if g.role == "prefill" and g.world % tp == 0}
@@ -341,7 +354,7 @@ class Supervisor:
 
         # plan 121: prompts travel by reference through one host-wide uint32 slab (the profile's prompt_slab)
         if prompt_slab.slab_of(default=getattr(self.profile, "prompt_slab", None)):
-            self.slab = prompt_slab.PromptSlab(prompt_slab.slab_bytes(), hold=prompt_slab.hold_s())
+            self.slab = prompt_slab.PromptSlab(prompt_slab.slab_bytes(), hold=prompt_slab.hold_s(), chunk=chunk)
         from . import shm_ring
 
         # plan 121: each pool's exchange and agree through its shared-memory ring (the profile's shm_ring)
@@ -350,8 +363,14 @@ class Supervisor:
 
     def spawn(self) -> None:
         # plan 67: the ranks exec with the malloc policy; and with the profile's switches (rank_env)
-        with host_budget.malloc_policy(self.profile, log=self.log), rank_env(self.profile, log=self.log) as env:
+        with host_budget.malloc_policy(self.profile, log=self.log) as menv, rank_env(self.profile, log=self.log) as env:
             self.ranks_env = env
+            # plan 164 late: the policy's trim threshold comes after the host tier guard (_late_trim), through the
+            # P/D record path
+            self.malloc_late = host_budget.late_trim_threshold(menv) if menv else 0
+            if self.malloc_late and not self.pd:
+                raise ValueError(f"{host_budget.TRIM_THRESHOLD_ENV}=late:{self.malloc_late} reaches the ranks through "
+                                 f"the P/D record path; {self.profile.name} is not a P/D deployment")
             self._spawn()
 
     def _spawn(self) -> None:
@@ -360,6 +379,7 @@ class Supervisor:
         self.phases = ctx.RawArray("i", n)
         self.beats = ctx.RawArray("d", [time.time()] * n)
         self.flight = flight.make_slots(ctx, n)
+        self.malloc_slots = ctx.RawArray("i", n) if self.malloc_late else None  # plan 164 late: 0 until a rank set it
         for _ in self.groups:
             self.inboxes.append(ctx.Queue())
             self.outboxes.append(ctx.Queue())
@@ -386,7 +406,7 @@ class Supervisor:
                                 role=g.role, pool=g.name, profile_obj=g.profile if self.pd else None,
                                 arenas=handles, placement=self.numa.rank(g.cores[r], role=g.role),
                                 ple_rings=rings.get(k), flight=self.flight, prompt_slab=slab,
-                                shm_ring=shm.get(k), work_root=self.work_root)
+                                shm_ring=shm.get(k), work_root=self.work_root, malloc_late=self.malloc_slots)
                 p = ctx.Process(target=self.rank_target, args=(spec,), name=f"flashnext-{g.name}-r{r}")
                 p.start()
                 self.procs.append((spec, p))
@@ -632,17 +652,68 @@ class Supervisor:
                 if self.arena_place is not None:  # the arenas' prefault (usually long done: the ranks load for minutes)
                     self.router.numa["arenas"] = self.arena_place.join()
                 self._host_guard()
-                self.router.start_serving()
-            # plan 116 (supervisor_gc): start-up's heap, frozen once, before the first request
-            if self.gc_threshold2 is not None and self.gc_info is None:
-                self.gc_info = freeze_for_serving(self.gc_threshold2, streams=len(self.frontend.streams),
-                                                  requests=len(self.router.reqs) if self.router is not None else 0)
-                self.log(f"supervisor gc: {json.dumps(self.gc_info)}")
-            self.frontend.ready = True
-            self.log(f"service ready after {self.t_ready - self.t0:.0f}s (all {self.replicas} replica(s) loaded and "
-                     "warmed)")
-            with contextlib.suppress(Exception):
-                write_json(self.log_dir / "provenance.json", self.provenance())
+                if self.malloc_late:  # plan 164 late: the trim threshold everywhere, checked, then _go_serving
+                    self._late_trim()
+                    return
+            self._go_serving()
+
+    def _go_serving(self) -> None:
+        """The last step of readiness (every pool ready, the host tier guard done): serve."""
+        if self.router is not None:
+            self.router.start_serving()
+        # plan 116 (supervisor_gc): start-up's heap, frozen once, before the first request
+        if self.gc_threshold2 is not None and self.gc_info is None:
+            self.gc_info = freeze_for_serving(self.gc_threshold2, streams=len(self.frontend.streams),
+                                              requests=len(self.router.reqs) if self.router is not None else 0)
+            self.log(f"supervisor gc: {json.dumps(self.gc_info)}")
+        self.frontend.ready = True
+        self.log(f"service ready after {self.t_ready - self.t0:.0f}s (all {self.replicas} replica(s) loaded and "
+                 "warmed)")
+        with contextlib.suppress(Exception):
+            write_json(self.log_dir / "provenance.json", self.provenance())
+
+    def _late_trim(self) -> None:
+        """Plan 164 late (FLASHNEXT_MALLOC_TRIM_THRESHOLD=late:B, host_budget.LATE_PREFIX): glibc's trim threshold B in
+        every process of the service once the host tier guard has measured the tree (so the start-up it measured ran
+        under glibc's frozen 128 KiB threshold, as with no trim threshold at all) and before the first request: this
+        process now, every rank at the record op "malloc" (queued behind host_cap, ahead of any request record).
+        _late_trim_wait then checks every rank's slot and the process tree, and serves or fails the service."""
+        self.malloc_own = host_budget.set_trim_threshold(self.malloc_late)
+        took = self.malloc_own.get("mallopt", self.malloc_own.get("error"))
+        self.log(f"late malloc: supervisor pid {self.malloc_own['pid']}: mallopt(M_TRIM_THRESHOLD, {self.malloc_late})"
+                 f" = {took}; record op malloc to every pool")
+        self.router.send_malloc_late(self.malloc_late)
+        self.late_task = self.loop.create_task(self._late_trim_wait(time.monotonic()))
+
+    async def _late_trim_wait(self, t0: float, limit_s: float | None = None) -> None:
+        """Every rank's slot set (or `limit_s` gone), then host_budget.late_trim_report over the whole tree: in the
+        ready summary (malloc_late) and the log; any rank without the threshold, a failed mallopt anywhere, or a
+        child of a rank (it started with glibc's defaults) still there after LATE_CHILD_LOOKS looks fails the service
+        (no serving with a silently missing threshold)."""
+        slots, idx = self.malloc_slots, [s.index for s, _ in self.procs]
+        limit_s = LATE_TRIM_WAIT_S if limit_s is None else limit_s
+        while not self._stopping() and time.monotonic() - t0 < limit_s and not all(slots[i] for i in idx):
+            await asyncio.sleep(0.01)
+        if self._stopping():
+            return
+        ranks = [(s.pool, s.rank, p.pid, slots[s.index]) for s, p in self.procs]
+        for k in range(LATE_CHILD_LOOKS):  # a rank's child seen once may be short-lived: look again, 1 s apart
+            if k:
+                await asyncio.sleep(1.0)
+                if self._stopping():
+                    return
+            rep = host_budget.late_trim_report(self.malloc_late, self.malloc_own, ranks, procutil.process_table(),
+                                               os.getpid())
+            if not rep["rank_children"]:
+                break
+        rep["wait_s"] = round(time.monotonic() - t0, 3)
+        self.log(host_budget.fmt_late_trim(rep))
+        if rep["problems"]:
+            self.fail(lifecycle.EXIT_CONFIG, f"late malloc trim threshold {self.malloc_late} is not in force: "
+                      + "; ".join(rep["problems"]), malloc_late=rep)
+            return
+        self.router.malloc_late = rep
+        self._go_serving()
 
     def _host_guard(self) -> None:
         """P/D: size the prefill pools' host tiers from the service tree's private memory now that every pool is

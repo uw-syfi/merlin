@@ -589,6 +589,9 @@ RANK_ENV = (
     ("exch_hdr_np", "FLASHNEXT_EXCH_HDR_NP"),
     ("ple_native", "FLASHNEXT_DECODE_PLE_NATIVE"),
     ("own_first", "FLASHNEXT_DECODE_OWN_FIRST"),
+    ("vma_split_mb", "FLASHNEXT_PD_ARENA_SPLIT_MB"),
+    ("host_relink", "FLASHNEXT_HOST_RELINK"),
+    ("host_relink_verify_every", "FLASHNEXT_HOST_RELINK_VERIFY_EVERY"),
 )
 
 
@@ -673,6 +676,9 @@ class AgentXPD16Profile:
     # gc + malloc_trim after each warm-up shape); None: glibc's defaults (a dynamic threshold, 8 arenas per CPU)
     malloc_arena_max: int | None = None
     malloc_mmap_threshold: int | None = None
+    # plan 164: the policy's glibc trim threshold (host_budget.trim_threshold_mode; FLASHNEXT_MALLOC_TRIM_THRESHOLD
+    # overrides): "B" bytes at the ranks' exec, "late:B" set after the RAM guard (the served deployment's: 8 MiB)
+    malloc_trim_threshold: str | None = None
     # plan 116: the supervisor's collector at ready (supervisor.freeze_for_serving: start-up's heap frozen, CPython's
     # generation-2 threshold set to this; FLASHNEXT_SUPERVISOR_GC overrides): None keeps CPython's collector as is
     supervisor_gc: int | None = None
@@ -703,7 +709,12 @@ class AgentXPD16Profile:
     # - ple_native: plan 141, the decode chain's host PLE rows by the native embed (engine/ple_native.py: built and
     #   self-tested at the decode ranks' start; a host that cannot build it refuses to serve);
     # - own_first: plan 141, the decode lookahead loop's own-group-first read-back (Engine._own_first; its host and
-    #   device self-tests at the decode ranks' start).
+    #   device self-tests at the decode ranks' start);
+    # - vma_split_mb: plan 164, the long-lived shared mappings (arenas, prompt slab, PLE table shards) in VMA pieces
+    #   of this many MiB (vma_split.py; the supervisor's own mappings take it as a parameter);
+    # - host_relink / host_relink_verify_every: plan 167, a snapshot's new nodes link the live host copies of its
+    #   request's own evicted entries' blocks (prefix_cache "Relink"), and every Nth relink a byte-compared sample
+    #   (with the host census, FLASHNEXT_HOST_CENSUS, a job's diagnostic).
     announce: str | None = None
     async_handoff: bool | None = None
     async_restore: bool | None = None
@@ -717,6 +728,9 @@ class AgentXPD16Profile:
     exch_hdr_np: bool | None = None
     ple_native: bool | None = None
     own_first: bool | None = None
+    vma_split_mb: int | None = None
+    host_relink: bool | None = None
+    host_relink_verify_every: int | None = None
     # plan 105: the frontend appends each chat record's block hashes ("ph", which its tokenizer thread computes anyway);
     # the router places with them and the prefill ranks take them as the prompts' prefix hashes (decision-equal: without
     # them each computes its own)
@@ -1184,9 +1198,11 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
     # the soft announce, the async hand-off and restores, synchronized full collections every 1,024 steps, decode
     # statistics every 2 s, the PLE table populated, one torch thread, the leaders' inbox reader threads, the native
     # decode tries and prefill tiers, every pool's exchange and agree through its shared-memory ring, the exchange
-    # header's numpy view, the decode chain's native PLE embed and own-group-first read-back (plan 141, E2E14 j785); the
-    # decode pool's MoE row gathers slice by DMA (plan 165 route c, PD_200M_ROW_SELECT); the frontend's chat records
-    # carry their block hashes; and the supervisor's prompt slab and tokenize memo.
+    # header's numpy view, the decode chain's native PLE embed and own-group-first read-back (plan 141, E2E14 j785), the
+    # long-lived shared mappings in 64 MiB VMA pieces (plan 164), the prefill pools' host relink with a verify sample
+    # every 64th relink (plan 167); the decode pool's MoE row gathers slice by DMA (plan 165 route c,
+    # PD_200M_ROW_SELECT); glibc's 8 MiB trim threshold, set after the RAM guard (plan 164 late); the frontend's chat
+    # records carry their block hashes; and the supervisor's prompt slab and tokenize memo.
     PROFILES["AGENTX_PD16_200M_B24_K3_T4096"] = replace(
         PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_T4096",
         pool_specs=_PREFILL_FP8KV_T4096_POOLS + (
@@ -1196,7 +1212,8 @@ if "PD_DECODE_8C_B16_V2G" in PROFILES:
         announce="soft", async_handoff=True, async_restore=True, gc_sync=(1024, 1024), stats_period_s=(0.5, 2.0),
         ple_resident="populate", rank_threads=1, inbox_reader=True, record_hashes=True, native_trie=("dec", "tier"),
         shm_ring=("exchange", "agree", "cdll"), exch_hdr_np=True, prompt_slab=True, tokenize_memo=True,
-        ple_native=True, own_first=True)
+        ple_native=True, own_first=True, vma_split_mb=64, host_relink=True, host_relink_verify_every=64,
+        malloc_trim_threshold="late:8388608")
     PROFILES["AGENTX_PD16_200M_B24_K3_1X8P"] = replace(
         PROFILES["AGENTX_PD16_200M_B24_K3_V2"], name="AGENTX_PD16_200M_B24_K3_1X8P",
         pool_specs=_PREFILL_FP8KV_1X8P_POOLS + (PoolSpec("decode", "decode", "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA", 8),))

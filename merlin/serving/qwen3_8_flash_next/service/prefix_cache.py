@@ -79,6 +79,23 @@ device entries used more recently than its own (the device evicts those later; r
 entries evicted next and never cycle), those used last first. Its ancestor pruning (`_prune_ancestors`) likewise takes
 only redundant copies; the rest of plan 76's prune waits for the device entry's eviction, whose spill (a refresh of the
 copy) prunes as it would have for the entry's own new host entry. Eviction-time spills are unchanged.
+
+Relink (plan 167, FLASHNEXT_HOST_RELINK=1, default off: `PrefixCache.relink_on`). An evicted entry whose blocks a
+running request still holds (the entry that request restored from the device, or one of its own snapshots) loses its
+nodes, and its host copy loses its device twins; the request's next snapshot re-creates nodes for the same physical
+blocks, and without a link their next spill copies the same bytes again as a sibling host lineage. With the relink,
+evict keeps the spill's host entry on the evicted Entry (`spilled`) and a snapshot's insert takes the request's own
+entries (`insert(relink=...)`, agentx_scheduler's Seq.src: entries whose blocks the request has held since they
+entered the list): the host paths of those evicted whose host entry lives are the host copies of the request's own
+blocks [0, depth), the same bytes by construction (a request never rewrites a block below its length, so a block keeps
+its bytes from its first trie insertion until it returns to the free lists; a host block keeps its bytes from its
+spill until its drop). `_relink_sources` asserts that a source's blocks are the request's own and that its host entry
+spans its depth; the insert's links assert every linked node's tokens. A path is linked only where it continues the
+twin of the deepest node the insert keeps (`_relink_choice`, the deepest first; else what `host_path` alone links, a
+conflict). FLASHNEXT_HOST_RELINK_VERIFY_EVERY=N (with the census): every Nth relink that would link blocks is skipped
+as a sample, the twins it would have linked are kept per block (`HostTier.verify`, until the block's node goes), and
+the blocks' next spill byte-compares its new copies with them on the group's ranks (io.host_census_compare, negative
+sample ids); pd_prefill_sched merges the results on every rank and turns the relink off at the first mismatch.
 """
 
 from __future__ import annotations
@@ -105,11 +122,37 @@ CENSUS_CMP_BLOCKS = 8  # duplicate blocks compared per sample (evenly spaced ove
 CENSUS_AGE_EDGES_S = (60, 250, 700, 1000, 1500)  # histogram bins of the dropped entries' ages (s since last use)
 CENSUS_MARK_S = 0.25  # StepClock: one (step, time) mark at most this often
 SPILL_CAUSES = ("proactive", "evict")  # HostTier.spill's callers: pd_prefill_sched._proactive_spill, PrefixCache.evict
+HOST_RELINK_ENV = "FLASHNEXT_HOST_RELINK"  # plan 167: "1" links re-created nodes to their own blocks' host copies
+HOST_RELINK_VERIFY_ENV = "FLASHNEXT_HOST_RELINK_VERIFY_EVERY"  # plan 167: every Nth relink is a byte-compared sample
+RELINK_VERIFY_BLOCKS = 16  # plan 167: block pairs one verify spill compares at most (evenly spaced)
 
 
 def host_census_of(env=None) -> bool:
     """Plan 99's host-tier census: FLASHNEXT_HOST_CENSUS=1 (default off)."""
     return (os.environ if env is None else env).get(HOST_CENSUS_ENV, "").strip() == "1"
+
+
+def host_relink_of(env=None) -> bool:
+    """Plan 167's relink: FLASHNEXT_HOST_RELINK=1 (default off)."""
+    return (os.environ if env is None else env).get(HOST_RELINK_ENV, "").strip() == "1"
+
+
+def host_relink_verify_of(env=None) -> int:
+    """Plan 167's verify samples: FLASHNEXT_HOST_RELINK_VERIFY_EVERY=N (every Nth relink; 0 or unset: none)."""
+    v = (os.environ if env is None else env).get(HOST_RELINK_VERIFY_ENV, "").strip()
+    return max(0, int(v)) if v else 0
+
+
+def relink_counters(verify_every: int) -> dict:
+    """Plan 167: a trie's relink counters (PrefixCache.relink; native_tier's alike). eligible: inserts a relink path
+    would link more blocks of than host_path; relinks / blocks: inserts that linked one, and its blocks beyond
+    host_path; conflicts: paths (relink or host_path) that did not continue the twin of the insert's deepest kept node;
+    skipped: eligible inserts taken as verify samples (`verify_every`); verify_*: their re-spills' samples and compared
+    pairs, and the merged results (pd_prefill_sched._verify_merge: resolved samples, blocks compared, bit-identical,
+    samples with a differing block, samples voided by a rank's code)."""
+    return dict(verify_every=int(verify_every), eligible=0, relinks=0, blocks=0, conflicts=0, skipped=0,
+                verify_samples=0, verify_pairs=0, verify_resolved=0, verify_blocks=0, verify_equal=0,
+                verify_mismatch=0, verify_void=0)
 
 
 class Node:
@@ -134,7 +177,7 @@ class Entry:
     state slot, or a snapshot-bank entry when >= the engine's num_slots), n-gram context, near-end flag and the
     `turn` list (every live entry inserted by the same request)."""
     __slots__ = ("group", "node", "depth", "slot", "ngram_ctx", "last_used", "blocks", "uses", "seq", "near",
-                 "turn", "branch")
+                 "turn", "branch", "spilled")
 
     def __init__(self, group, node, depth, slot, ngram_ctx, blocks, step, seq, near=False, turn=None, branch=False):
         self.group, self.node, self.depth, self.slot = group, node, depth, slot
@@ -147,6 +190,7 @@ class Entry:
         self.branch = bool(branch)
         self.turn = turn if turn is not None else []
         self.turn.append(self)
+        self.spilled = None  # plan 167 (relink on): the host entry its eviction's spill returned
 
     @property
     def leaf(self) -> bool:
@@ -542,6 +586,10 @@ class HostTier:
         # (hold_export / release_export): never a victim, a prune target or a no-drop replacement, and counted in a
         # spill's worst case like the held restores
         self.exporting: list[HostEntry] = []
+        # plan 167 (PrefixCache.relink_on): verify samples' blocks -> the twin a skipped relink would have linked
+        # (None: no samples); vstats: the trie's relink counters
+        self.verify: dict | None = None
+        self.vstats: dict | None = None
         self.counters = dict(host_spills=0, host_spilled_blocks=0, host_spilled_tokens=0, host_dedup_blocks=0,
                              host_refreshes=0, host_spill_skips_small=0, host_spill_skips_budget=0, host_drops=0,
                              host_restores=0, host_restored_tokens=0, host_pinned_evictions=0, host_state_pruned=0,
@@ -792,11 +840,45 @@ class HostTier:
             sid = cen.sample()
             if sid is not None:
                 self._census_compare(sid, dups)
+        if self.verify and pairs:  # plan 167: copies of a verify sample's blocks (after the spill's copies too)
+            self._verify_spill(pairs)
         if new_entry and self.prune:
             self._prune_ancestors(he, keep, protect, "redundant" if no_drop else cause, only_redundant=no_drop)
         elif copied and self.prune:  # a no-drop copy's eviction: plan 76's prune, as for the entry's own spill
             self._prune_ancestors(he, keep, protect, cause)
         return he
+
+    def _verify_spill(self, pairs) -> None:
+        """Plan 167: a spill's new copies [(device block, hb)] of blocks a skipped relink recorded (`verify`: block ->
+        the host twin it would have linked, the same bytes by construction): up to RELINK_VERIFY_BLOCKS pairs (new hb,
+        twin hb) whose twin lives, evenly spaced, are one verify sample (id -1 - n) for `_verify_compare`."""
+        ver, out = self.verify, []
+        for b, hb in pairs:
+            tw = ver.pop(b, None)
+            if tw is not None and not tw.dead:
+                out.append((hb, tw.hb))
+        if out:
+            self._verify_sample(out)
+
+    def _verify_sample(self, out: list) -> None:
+        k = len(out)
+        m = min(k, RELINK_VERIFY_BLOCKS)
+        if m < k:
+            out = [out[i] for i in sorted({(i * (k - 1)) // (m - 1) for i in range(m)})] if m > 1 else out[:1]
+        st = self.vstats
+        sid = -1 - st["verify_samples"]
+        st["verify_samples"] += 1
+        st["verify_pairs"] += len(out)
+        self._verify_compare(sid, out)
+
+    def _verify_compare(self, sid: int, pairs: list) -> None:
+        """Plan 167: verify sample `sid` (< 0) -> io.host_census_compare(group, sid, [(new hb, twin hb)]) on the
+        group's own ranks (io.own; any io without one), as the census' samples: each rank compares its own shard's
+        bytes on a host-plane worker; pd_prefill_sched merges the results on every rank (_verify_merge)."""
+        fn = getattr(self.io, "host_census_compare", None)
+        own = getattr(self.io, "own", None)
+        if fn is not None and (own is None or own == self.group):
+            fn(self.group, sid, pairs)
 
     @staticmethod
     def redundant(he: HostEntry) -> bool:
@@ -1008,6 +1090,12 @@ class HostTier:
         return [n.hb for n in path[a:b]]
 
     @staticmethod
+    def entry_alive(he: HostEntry) -> bool:
+        """Plan 167: `he` is still one of the tier's entries (a drop clears its node's entry)."""
+        return he.node.entry is he
+
+
+    @staticmethod
     def alive_prefix(path: list) -> int:
         """The number of leading nodes of a host path (HostEntry.path, root excluded) still in the trie. A drop frees
         a node only once no entry at or below it is left, so the alive nodes of any path are a prefix of it."""
@@ -1055,6 +1143,7 @@ class HostTier:
 class PrefixCache:
     """The prefix trie of one DP group. `alloc` is the group's engine allocator (incref/decref/refcount);
     `free_slot(slot)` returns an evicted entry's state slot to the group."""
+    relink: dict | None = None  # plan 167 (relink_on): the relink's counters; None: off
 
     def __new__(cls, group=None, alloc=None, free_slot=None, host=None, *, backend: str | None = None):
         if cls is PrefixCache and backend != "py":
@@ -1099,6 +1188,22 @@ class PrefixCache:
         # entry) or (version, "any", None) for any other change a match could see. No objects. None: off
         self._log: list | None = None
         self._log_floor = 0  # memos older than this re-match in full (their changes left the log)
+
+    def relink_on(self, verify_every: int = 0) -> dict:
+        """Plan 167 (FLASHNEXT_HOST_RELINK=1; module docstring \"Relink\"): from here on `evict` keeps each spill's host
+        entry on the evicted Entry (`spilled`) and `insert` takes `relink`. verify_every N > 0: every Nth relink that
+        would link blocks is a verify sample. Returns its counters (stats' `relink`, the same dict as the host
+        tier's vstats)."""
+        assert self.host is not None, "the relink needs the host tier"
+        self.relink = relink_counters(verify_every)
+        self.host.verify = {} if verify_every > 0 else None
+        self.host.vstats = self.relink
+        return self.relink
+
+    @staticmethod
+    def resident(e: Entry) -> bool:
+        """Plan 167: `e` is still on the device (evict clears its node's entry)."""
+        return e.node.entry is e
 
     def enable_log(self) -> None:
         """Keep the change log `rematch` reads (plan 105) from here on; every node then carries its path hash
@@ -1298,13 +1403,17 @@ class PrefixCache:
             self.n_branches -= 1
 
     def insert(self, blocks, tokens, depth: int, slot: int, ngram_ctx, step: int, near: bool = False,
-               turn: list | None = None, host_path=None, branch: bool = False, keys=None) -> Entry | None:
+               turn: list | None = None, host_path=None, branch: bool = False, keys=None,
+               relink: list | None = None) -> Entry | None:
         """Cache tokens[:depth] (physical blocks blocks[:depth // 32], the request's own lineage) with the state
         snapshot in `slot` (a state handle). `near`: a near-end snapshot (S - 2,048 / S - 512); `turn`: the list
         shared by every entry of the inserting request (None: a turn of its own); `host_path`: the host nodes of a
         request restored from the host tier (its blocks [0, len) hold their bits; new nodes there link them);
         `branch`: a pure token-prefix branch-point snapshot (kept in eviction class 4 and spared from host ancestor
-        pruning so subsequent sibling branches restore it); `keys`: tokens' block_keys (plan 105: new nodes keep them).
+        pruning so subsequent sibling branches restore it); `keys`: tokens' block_keys (plan 105: new nodes keep them);
+        `relink` (plan 167, relink on; None: off): the request's own entries (agentx_scheduler Seq.src: those whose
+        blocks it has held since they entered the list); of those evicted, the live host copies their spills made
+        are the paths the new nodes may link (`_relink_sources`, `_relink_choice`).
         Returns the new entry, or None (nothing inserted, the caller keeps / frees the slot) when some lineage already
         holds an entry with the same tokens at that depth."""
         assert depth % BLOCK == 0 and depth > 0, depth
@@ -1313,6 +1422,9 @@ class PrefixCache:
             self.counters["insert_duplicates"] += 1
             return None
         node, j = self._walk(blocks, tokens, depth, keys)
+        if relink is not None:
+            host_path = self._relink_choice(self._relink_sources(relink, blocks), node, j, depth // BLOCK, host_path,
+                                            blocks)
         new = []
         log = self._log
         for jj in range(j, depth // BLOCK):
@@ -1351,6 +1463,63 @@ class PrefixCache:
             self.n_near += 1
         return e
 
+    def _relink_sources(self, entries: list, blocks) -> list:
+        """Plan 167: the host paths of `entries` (insert's `relink`) that are off the device and whose eviction's
+        spill made a host entry that still lives, in their order: each the host copy of the request's own blocks
+        [0, len) (asserted: the entry's blocks are the request's, its host entry spans its depth; insert's links
+        assert every linked node's tokens)."""
+        host, out = self.host, []
+        for e in entries:
+            he = e.spilled
+            if he is None or e.node.entry is e or not host.entry_alive(he):
+                continue
+            n = e.depth // BLOCK
+            assert e.group == self.group and e.blocks == blocks[:n], "a relink source is not the request's own blocks"
+            assert he.depth == e.depth, "a relink source's host entry spans another depth"
+            out.append(he.path)
+        return out
+
+    def _relink_choice(self, paths: list, node: Node, j: int, nb: int, host_path, blocks):
+        """Plan 167: the host path an insert's new nodes (blocks [j, nb) of the request's own lineage; `node` the
+        deepest node it keeps) link. `paths`: the host copies of the request's own blocks [0, len) (its evicted
+        entries' spills, host entries alive). Those reaching past both j and host_path's alive nodes are eligible,
+        deepest first (ties: their order); every `verify_every`-th eligible insert is a verify sample (the insert links
+        what host_path links; the deepest path's twins of the blocks past it go to the host tier's `verify` until
+        their next spill); else the first whose node j continues `node`'s twin is linked (the others: conflicts).
+        Without one, host_path when it continues that twin (else a conflict: no link). native_tier's insert takes the
+        same decisions (dv_insert's own check is its continuity test)."""
+        st, host = self.relink, self.host
+        tw = node.twin()
+        hk = j
+        if host_path is not None:
+            n = min(len(host_path), nb)
+            while hk < n and not host_path[hk].dead:
+                hk += 1
+        elig = sorted(((min(len(P), nb), i, P) for i, P in enumerate(paths)), key=lambda x: (-x[0], x[1]))
+        elig = [x for x in elig if x[0] > hk]
+        if elig:
+            st["eligible"] += 1
+            every = st["verify_every"]
+            if every and (st["eligible"] - 1) % every == 0:
+                st["skipped"] += 1
+                k, _, P = elig[0]
+                ver = host.verify
+                for jj in range(hk, k):
+                    ver[blocks[jj]] = P[jj]
+                elig = ()
+            for k, _, P in elig:
+                assert not P[k - 1].dead, "a relink path's host entry is gone"
+                if P[j].parent is tw:
+                    st["relinks"] += 1
+                    st["blocks"] += k - hk
+                    return P
+                st["conflicts"] += 1
+        if hk > j:
+            if host_path[j].parent is tw:
+                return host_path
+            st["conflicts"] += 1
+        return None
+
     # ------------------------------------------------------------------------------------------ eviction
     def lru(self, pinned=()) -> Entry | None:
         """Least recently used unpinned entry of either class."""
@@ -1384,7 +1553,9 @@ class PrefixCache:
         if self._log is not None:
             self._changed("drop", entry.seq)
         if self.host is not None:
-            self.host.spill(self._path(entry.node), entry, keep, protect)
+            he = self.host.spill(self._path(entry.node), entry, keep, protect)
+            if self.relink is not None:  # plan 167: the host copy of the entry's blocks (None: not spilled)
+                entry.spilled = he
         leaf = entry.leaf
         cls = entry.eviction_class
         self.entries.remove(entry)
@@ -1411,6 +1582,10 @@ class PrefixCache:
             else:
                 self.alloc.decref(released)
             self.n_nodes -= len(released)
+            ver = self.host.verify if self.host is not None else None
+            if ver:  # plan 167: the verify samples of these blocks end with their nodes
+                for b in released:
+                    ver.pop(b, None)
         self.counters["evictions"] += 1
         self.counters["evictions_leaf" if leaf else "evictions_ancestor"] += 1
         self.counters[CLASS_COUNTERS[cls]] += 1
@@ -1521,4 +1696,6 @@ class PrefixCache:
                    max_entry_depth=max((e.depth for e in self.entries), default=0), **self.counters)
         if self.host is not None:
             out["host"] = self.host.stats()
+        if self.relink is not None:  # plan 167
+            out["relink"] = dict(self.relink, verify_open=len(self.host.verify or ()))
         return out

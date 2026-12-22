@@ -24,14 +24,23 @@ def fake_pd16(options: dict) -> AgentXPD16Profile:
                                   decode_buckets=options.get("decode_buckets"),  # plan 100's rung ladder, e.g. [2, 4]
                                   decode_rungs=bool(options.get("decode_rungs", False)),
                                   rung_hold=int(options.get("rung_hold", 64)))
+    if options.get("host_kv_units"):  # the prefill pools' host KV tier (units of the fake's UNIT_BYTES per rank)
+        from dataclasses import replace
+
+        from merlin.serving.qwen3_8_flash_next.service.tests.fake_engine import UNIT_BYTES
+
+        pre = replace(pre, host_kv_bytes=int(options["host_kv_units"]) * UNIT_BYTES)
     # the prefill pools' overrides, e.g. inflight_share (JSON lists as tuples)
     pov = tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in (options.get("prefill") or {}).items())
     pools = tuple(PoolSpec(f"prefill{i}", "prefill", pre, 1, pov) for i in range(2))
+    # plan 67's malloc policy as AGENTX_PD16's ([arena_max, mmap_threshold]; default none: glibc's defaults)
+    arena_max, mmap_threshold = options.get("malloc_policy") or (None, None)
     return AgentXPD16Profile(
         "FAKE_PD16", pool_specs=pools + (PoolSpec("decode", "decode", dec, 1),),
         bench_concurrency=8, arena_bytes=int(options.get("arena_units", 64)) * UNIT,
         first_token=options.get("first_token", "decode"),
         numa_place=bool(options.get("numa_place", False)),  # on: FLASHNEXT_NEURON_LS names the test's core table
+        malloc_arena_max=arena_max, malloc_mmap_threshold=mmap_threshold,
         # further deployment fields, e.g. the rank switches (profiles.RANK_ENV); JSON lists as tuples
         **{k: tuple(v) if isinstance(v, list) else v for k, v in (options.get("deployment") or {}).items()})
 

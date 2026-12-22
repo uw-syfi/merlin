@@ -38,7 +38,7 @@ import json
 import os
 import time
 
-from . import cpu_diag, flight, lifecycle, native_trie, numa_place, prompt_slab, shm_ring
+from . import cpu_diag, flight, host_budget, lifecycle, native_trie, numa_place, prompt_slab, shm_ring
 from . import pd_decode_lookahead as PDLA
 from .decode_rungs import RUNG_HOLD
 from .inbox import TraceTap
@@ -48,7 +48,8 @@ from .protocol import stats_period_s
 from .rank import prepare_rank_process
 from .replica import (STATS_PERIOD_S, RankSpec, RecordExchange, rank_logger, set_phase, spec_profile, warm_rank)
 
-PD_OPS = ("new", "cancel", "export", "import", "profile", "host_cap", "hint")  # hint: ANNOUNCE=soft (decode)
+# hint: ANNOUNCE=soft (decode); malloc: plan 164 late, the trim threshold (LateTrim: it never reaches a scheduler)
+PD_OPS = ("new", "cancel", "export", "import", "profile", "host_cap", "hint", "malloc")
 CHECK_RECORDS = os.environ.get("FLASHNEXT_PD_CHECK_RECORDS", "") == "1"  # pd_record.check on every import
 SELFTEST = os.environ.get("FLASHNEXT_PD_SELFTEST", "1") != "0"
 # the decode engine's whole-pool check at ready (EngineConfig.decode_pool_check, on in PD_DECODE_8C): "0" skips it
@@ -264,6 +265,46 @@ def timed_parse(parse, sched):
             b["parse_s"] += time.perf_counter() - t0
 
     return run
+
+
+class LateTrim:
+    """Plan 164 late (FLASHNEXT_MALLOC_TRIM_THRESHOLD=late:B; host_budget.LATE_PREFIX): this rank's glibc trim
+    threshold, set at the record op "malloc" that the supervisor sends every pool once the host tier guard has sized
+    the tiers, ahead of any request record. Every rank parses every payload, so every rank of the pool calls mallopt
+    at the same exchange; the op never reaches the scheduler. What mallopt took goes to the rank's log and to its slot
+    of spec.malloc_late (B, else host_budget.LATE_*), which the supervisor checks for every rank before it serves.
+    Then the exchange parses as before: exch.parse is the scheduler's parse again."""
+
+    def __init__(self, exch, spec, log=print):
+        self.exch, self.spec, self.log = exch, spec, log
+        self.inner = exch.parse
+        self.want = host_budget.late_trim_threshold()  # this rank's late:B (0: its environment has no late mode)
+        self.result: dict | None = None
+        exch.parse = self.parse
+
+    def parse(self, payload: bytes) -> list:
+        records = self.inner(payload)
+        if not any(r["op"] == "malloc" for r in records):
+            return records
+        for r in records:
+            if r["op"] == "malloc":
+                self.apply(int(r["trim_threshold"]))
+        self.exch.parse = self.inner
+        return [r for r in records if r["op"] != "malloc"]
+
+    def apply(self, nbytes: int) -> int:
+        if nbytes == self.want:
+            res = host_budget.set_trim_threshold(nbytes)
+            code = host_budget.late_slot_code(res)
+        else:  # the record and this rank's environment disagree: nothing set, the supervisor fails the service
+            res = dict(pid=os.getpid(), trim_threshold=nbytes, error=f"this rank's late threshold is {self.want}")
+            code = host_budget.LATE_MISMATCH
+        self.result = dict(res, slot=code)
+        self.spec.malloc_late[self.spec.index] = code
+        took = res["mallopt"] if "mallopt" in res else res["error"]
+        self.log(f"late malloc: mallopt(M_TRIM_THRESHOLD, {nbytes}) = {took} (pid {res['pid']}, after the host tier "
+                 f"guard): {'in force' if code == nbytes else 'NOT in force (' + host_budget.LATE_CODES[code] + ')'}")
+        return code
 
 
 # ---------------------------------------------------------------------------------------------- engine adapters
@@ -1303,6 +1344,8 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
             raise RuntimeError(f"decode rank {spec.rank}: the scheduler serves acceptance {got}, stated {accept}")
     exch = RecordExchange(leader, spec.inbox if leader else None, parse=timed_parse(parse, sched),
                           ring=ring if ring is not None and "exchange" in parts else None)
+    if getattr(spec, "malloc_late", None) is not None:  # plan 164 late: the trim threshold at the supervisor's record
+        LateTrim(exch, spec, log=log)
     if leader:
         # plan 97: the leader's inbox drain (poll, or FLASHNEXT_INBOX_READER=1's reader thread); every step-trace row
         # also carries its inbox since the previous row (records, bytes, ops, qsize at the drains: inbox.TraceTap) and

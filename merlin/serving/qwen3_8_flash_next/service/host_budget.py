@@ -34,7 +34,9 @@ held ~5.6 GB of private memory each after warm-up (j90: 0.6 GB after the weights
 Malloc policy (plan 67). A profile may fix its ranks' glibc policy (AGENTX_PD16: at most 4 arenas, a fixed 4 MiB mmap
 threshold): the supervisor spawns the ranks under `malloc_policy` (GLIBC_TUNABLES from their exec, mallopt as the
 fallback) and every rank then trims (gc + malloc_trim) after each warm-up shape and at ready, before the guard
-measures. FLASHNEXT_MALLOC_POLICY=0 turns it off.
+measures. FLASHNEXT_MALLOC_POLICY=0 turns it off. FLASHNEXT_MALLOC_TRIM_THRESHOLD=B adds glibc's trim threshold to the
+policy (plan 164; off unless set): no brk churn of a step's transients at the main arena's top. "late:B" sets it only
+after the guard, in the supervisor and every rank (LATE_PREFIX), so the start-up the guard measures runs without it.
 """
 
 from __future__ import annotations
@@ -204,6 +206,66 @@ POLICY_ENV = "FLASHNEXT_MALLOC_POLICY"  # "0": no policy (glibc's defaults) what
 M_MMAP_THRESHOLD = -3
 TUNABLES = "GLIBC_TUNABLES"
 _TUNABLE_NAMES = ("glibc.malloc.arena_max=", "glibc.malloc.mmap_threshold=")
+# Plan 164: the policy's trim threshold in bytes (off unless set: the variable, else the profile's
+# malloc_trim_threshold, which the served deployment sets to late:8388608; 8 MiB is 2 x the fixed mmap threshold, what
+# glibc's own dynamic rule would set). A fixed mmap threshold also freezes glibc's trim threshold at 128 KiB, so the
+# ~1-2 MiB of transients a decode step frees at the top of the main arena go back by brk and come back by brk the
+# next step (plan 164 on CPU: the PLE embed of a decode step under the served tunables, 2-3 brk and 450-510 minor
+# faults a step; with the threshold none). Each brk takes the mmap_lock for write and waits out a /proc
+# smaps_rollup walk (plan 95).
+# The tunable joins the policy's GLIBC_TUNABLES (and the mallopt fallback) only when set; the ranks' own children
+# (neuronx-cc) drop it with the rest of the policy.
+TRIM_THRESHOLD_ENV = "FLASHNEXT_MALLOC_TRIM_THRESHOLD"
+M_TRIM_THRESHOLD = -1
+_TRIM_TUNABLE = "glibc.malloc.trim_threshold="
+# Plan 164, late mode: FLASHNEXT_MALLOC_TRIM_THRESHOLD=late:B. Set at exec (above), the threshold is in force from a
+# rank's first malloc, so a start-up buffer that is never fully written takes pages that earlier transients dirtied at
+# an arena's top, which the threshold now keeps: resident at once (j773: +0.19 / +0.23 GB of [heap] per prefill /
+# decode rank at ready, +17.2 GB host-wide; tests/bench_trim_late.py). The RAM guard sizes the host tiers once, from
+# the tree's private memory at ready, so j773's tiers were 17.2 GB smaller for the whole run. "late:B" leaves the
+# threshold out of the ranks' exec (start-up and the guard's measurement run under glibc's frozen 128 KiB one) and sets
+# it with mallopt after the guard, before the first request: the supervisor in its own process, every rank at the
+# record op "malloc" the supervisor sends each pool (pd_rank.LateTrim). Each rank writes what mallopt took to its slot
+# of a shared array; the supervisor serves only when every rank's slot says B (late_trim_report: a missing or failed
+# rank, or a live child of a rank, fails the service).
+LATE_PREFIX = "late:"
+# a rank's slot (supervisor.malloc_slots): 0 until the rank applied the record, B when mallopt took B, else one of
+LATE_REFUSED, LATE_NO_MALLOPT, LATE_MISMATCH = -1, -2, -3
+LATE_CODES = {0: "no report", LATE_REFUSED: "mallopt returned 0", LATE_NO_MALLOPT: "no glibc mallopt",
+              LATE_MISMATCH: "the record's threshold is not the rank's late:B"}
+
+
+def trim_threshold_mode(env=None, default=None) -> tuple:
+    """FLASHNEXT_MALLOC_TRIM_THRESHOLD (unset or "": `default`, a profile's malloc_trim_threshold) as (mode, bytes):
+    (None, 0) when off (unset or "0"); ("exec", B) for "B" (the policy's GLIBC_TUNABLES at the ranks' exec and the
+    supervisor's mallopt at spawn: plan 164 as E2E13 ran it); ("late", B) for "late:B" (mallopt after the host tier
+    guard, in every process: LATE_PREFIX; the served deployment's). ValueError outside [0, 2^31) (mallopt's int), and
+    for a late 0."""
+    env = os.environ if env is None else env
+    raw = str(env.get(TRIM_THRESHOLD_ENV) or default or "").strip()
+    late = raw.lower().startswith(LATE_PREFIX)
+    v = raw[len(LATE_PREFIX):].strip() if late else raw
+    try:
+        n = int(v, 0) if v else 0
+    except ValueError:
+        n = -1
+    if not 0 <= n < 1 << 31 or (late and not n):
+        raise ValueError(f"{TRIM_THRESHOLD_ENV}={raw!r}: bytes in [0, 2^31) (0 or unset: off), or late:<bytes> with "
+                         f"bytes in (0, 2^31)")
+    return ("late" if late else "exec" if n else None), n
+
+
+def _trim_threshold(env) -> int:
+    """The exec mode's threshold in bytes: B for FLASHNEXT_MALLOC_TRIM_THRESHOLD=B, 0 when off or late
+    (trim_threshold_mode)."""
+    mode, n = trim_threshold_mode(env)
+    return n if mode == "exec" else 0
+
+
+def late_trim_threshold(env=None) -> int:
+    """The late mode's threshold in bytes: B for FLASHNEXT_MALLOC_TRIM_THRESHOLD=late:B, else 0."""
+    mode, n = trim_threshold_mode(env)
+    return n if mode == "late" else 0
 
 
 def malloc_policy_env(profile, env=None) -> dict:
@@ -211,13 +273,18 @@ def malloc_policy_env(profile, env=None) -> dict:
     or with FLASHNEXT_MALLOC_POLICY=0): GLIBC_TUNABLES (glibc applies it before the child's first malloc; the caller's
     own tunables are kept), the FLASHNEXT_ values apply_malloc_env reads (mallopt, the fallback) and the warm-up trims.
     FLASHNEXT_MALLOC_ARENA_MAX / FLASHNEXT_MALLOC_MMAP_THRESHOLD already in `env` win over the profile's values (a
-    profile without a policy keeps impl-62's knob as it was: the rank's own mallopt only)."""
+    profile without a policy keeps impl-62's knob as it was: the rank's own mallopt only). Plan 164's trim threshold:
+    "B" joins GLIBC_TUNABLES; "late:B" passes on as FLASHNEXT_MALLOC_TRIM_THRESHOLD only (no tunable, a caller's own
+    trim tunable dropped: the ranks start with glibc's frozen threshold and set B after the guard); its value is the
+    variable's, else the profile's malloc_trim_threshold."""
     env = os.environ if env is None else env
     arena, mmap = getattr(profile, "malloc_arena_max", None), getattr(profile, "malloc_mmap_threshold", None)
     if env.get(POLICY_ENV) == "0" or not (arena or mmap):
         return {}
     arena, mmap = int(env.get(ARENA_ENV) or arena or 0), int(env.get(MMAP_ENV) or mmap or 0)
-    tun = [t for t in (env.get(TUNABLES) or "").split(":") if t and not t.startswith(_TUNABLE_NAMES)]
+    mode, trim = trim_threshold_mode(env, getattr(profile, "malloc_trim_threshold", None))  # plan 164
+    names = _TUNABLE_NAMES + ((_TRIM_TUNABLE,) if mode else ())
+    tun = [t for t in (env.get(TUNABLES) or "").split(":") if t and not t.startswith(names)]
     out = {WARM_TRIM_ENV: "1"}
     if arena:
         out[ARENA_ENV] = str(arena)
@@ -225,6 +292,11 @@ def malloc_policy_env(profile, env=None) -> dict:
     if mmap:
         out[MMAP_ENV] = str(mmap)
         tun.append(f"{_TUNABLE_NAMES[1]}{mmap}")
+    if mode == "exec":
+        out[TRIM_THRESHOLD_ENV] = str(trim)
+        tun.append(f"{_TRIM_TUNABLE}{trim}")
+    elif mode == "late":
+        out[TRIM_THRESHOLD_ENV] = f"{LATE_PREFIX}{trim}"
     out[TUNABLES] = ":".join(tun)
     return out
 
@@ -239,8 +311,11 @@ def malloc_policy(profile, log=None):
     os.environ.update(env)
     if env:
         applied = apply_malloc_env(strip=False)
+        late = late_trim_threshold(env)
         if log is not None:
-            log(f"rank malloc policy: {TUNABLES}={env[TUNABLES]} (+ warm-up trims); this process: {applied}")
+            log(f"rank malloc policy: {TUNABLES}={env[TUNABLES]} (+ warm-up trims"
+                + (f"; trim threshold {late} late: mallopt in this process and every rank after the host tier guard"
+                   if late else "") + f"); this process: {applied}")
     try:
         yield env
     finally:
@@ -253,28 +328,119 @@ def malloc_policy(profile, log=None):
 
 def apply_malloc_env(strip: bool = True) -> dict | None:
     """In this process: FLASHNEXT_MALLOC_ARENA_MAX=N: mallopt(M_ARENA_MAX, N) (a rank calls it at spawn, before its
-    runtime threads allocate); FLASHNEXT_MALLOC_MMAP_THRESHOLD=B: mallopt(M_MMAP_THRESHOLD, B). With `strip`, the
-    policy's entries leave GLIBC_TUNABLES (glibc applied them at this process's exec), so the rank's own children
-    (neuronx-cc) start with glibc's defaults. Returns {"arena_max": N, "mmap_threshold": B} of what mallopt took, None
-    when neither is set (or without glibc)."""
-    want = {"arena_max": (ARENA_ENV, M_ARENA_MAX), "mmap_threshold": (MMAP_ENV, M_MMAP_THRESHOLD)}
+    runtime threads allocate); FLASHNEXT_MALLOC_MMAP_THRESHOLD=B: mallopt(M_MMAP_THRESHOLD, B);
+    FLASHNEXT_MALLOC_TRIM_THRESHOLD=B (plan 164): mallopt(M_TRIM_THRESHOLD, B) ("late:B": none here, set_trim_threshold
+    after the guard). With `strip`, the policy's entries leave GLIBC_TUNABLES (glibc applied them at this process's
+    exec), so the rank's own children (neuronx-cc) start with glibc's defaults. Returns {"arena_max": N,
+    "mmap_threshold": B, "trim_threshold": B} of what mallopt took, None when none is set (or without glibc)."""
+    want = {"arena_max": (ARENA_ENV, M_ARENA_MAX), "mmap_threshold": (MMAP_ENV, M_MMAP_THRESHOLD),
+            "trim_threshold": (TRIM_THRESHOLD_ENV, M_TRIM_THRESHOLD)}
     out = {}
     for name, (key, param) in want.items():
         v = os.environ.get(key)
         if not v:
             continue
+        n = _trim_threshold(os.environ) if key == TRIM_THRESHOLD_ENV else int(v)
+        if key == TRIM_THRESHOLD_ENV and not n:
+            continue  # "0": off (a 0 threshold would trim on every free)
         try:
-            if ctypes.CDLL(None).mallopt(ctypes.c_int(param), ctypes.c_int(int(v))):
-                out[name] = int(v)
+            if ctypes.CDLL(None).mallopt(ctypes.c_int(param), ctypes.c_int(n)):
+                out[name] = n
         except (OSError, AttributeError):
             return None
     if strip and os.environ.get(TUNABLES):
-        rest = ":".join(t for t in os.environ[TUNABLES].split(":") if t and not t.startswith(_TUNABLE_NAMES))
+        names = _TUNABLE_NAMES + ((_TRIM_TUNABLE,) if trim_threshold_mode(os.environ)[0] else ())
+        rest = ":".join(t for t in os.environ[TUNABLES].split(":") if t and not t.startswith(names))
         if rest:
             os.environ[TUNABLES] = rest
         else:
             del os.environ[TUNABLES]
     return out or None
+
+
+def set_trim_threshold(nbytes: int) -> dict:
+    """Plan 164 late: mallopt(M_TRIM_THRESHOLD, nbytes) in this process, now (glibc's threshold is process-wide: every
+    arena, every thread). {"pid", "trim_threshold": nbytes, "mallopt": its return (1: glibc took it, 0: refused)}, with
+    "error" instead of "mallopt" when this process has no glibc mallopt."""
+    out = dict(pid=os.getpid(), trim_threshold=int(nbytes))
+    try:
+        out["mallopt"] = int(ctypes.CDLL(None).mallopt(ctypes.c_int(M_TRIM_THRESHOLD), ctypes.c_int(int(nbytes))))
+    except (OSError, AttributeError) as e:
+        out["error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def late_slot_code(res: dict) -> int:
+    """A rank's slot value for set_trim_threshold's result: the threshold when mallopt took it, else LATE_*."""
+    if "error" in res:
+        return LATE_NO_MALLOPT
+    return int(res["trim_threshold"]) if res.get("mallopt") == 1 else LATE_REFUSED
+
+
+def _cmdline(pid: int, limit: int = 160) -> str:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()[:limit]
+    except OSError:
+        return "?"
+
+
+def late_trim_report(threshold: int, own: dict, ranks: list, table: dict, root: int) -> dict:
+    """Plan 164 late: which processes of the service tree have the trim threshold, checked once every rank answered
+    the record (or the wait ended). `own`: the supervisor's set_trim_threshold result; `ranks`: [(pool, rank, pid,
+    slot)] of every rank; `table`: procutil.process_table(); `root`: the supervisor's pid. In force: the supervisor
+    when its mallopt took `threshold`, a rank when its slot says `threshold`. Every other live process of the tree is
+    listed with its command: a descendant of a rank is a problem (it runs without the threshold: the ranks' children
+    start with glibc's defaults); the supervisor's other children are its helpers (the multiprocessing resource
+    tracker). `problems` ([] when the supervisor, every rank and every rank's child are covered) fails the service."""
+    rank_of = {pid: (pool, r) for pool, r, pid, _ in ranks}
+    pools: dict = {}
+    problems = []
+    for pool, r, pid, slot in ranks:
+        p = pools.setdefault(pool, dict(ranks=0, in_force=0, slots=[], not_in_force={}))
+        p["ranks"] += 1
+        p["slots"].append(int(slot))
+        if slot == threshold:
+            p["in_force"] += 1
+        else:
+            why = LATE_CODES.get(int(slot), f"slot {slot}") if slot <= 0 else f"slot {slot} != {threshold}"
+            p["not_in_force"][r] = why
+            problems.append(f"{pool} r{r} (pid {pid}): {why}")
+    own_ok = own.get("mallopt") == 1 and own.get("trim_threshold") == threshold
+    if not own_ok:
+        problems.append(f"supervisor (pid {own.get('pid')}): "
+                        + (own.get("error") or f"mallopt({own.get('trim_threshold')}) returned {own.get('mallopt')}"))
+    children, helpers = [], []
+    for pid in sorted(procutil.descendants(root, table)):
+        if pid in rank_of or table[pid][2] == "Z":  # a rank, or an exited child not reaped yet (no memory)
+            continue
+        up, seen = table[pid][0], 0
+        while up not in rank_of and up != root and up in table and seen < 64:  # the nearest rank above it, if any
+            up, seen = table[up][0], seen + 1
+        cmd = _cmdline(pid)
+        if up in rank_of:
+            pool, r = rank_of[up]
+            children.append(dict(pid=pid, ppid=table[pid][0], rank=f"{pool} r{r}", cmd=cmd))
+            problems.append(f"{pool} r{r}'s child pid {pid} ({cmd[:80]}): no late threshold")
+        else:
+            helpers.append(dict(pid=pid, kind="resource_tracker" if "resource_tracker" in cmd else "other", cmd=cmd))
+    return dict(threshold=int(threshold), after="host tier guard",
+                supervisor=dict(pid=own.get("pid"), mallopt=own.get("mallopt"), in_force=own_ok),
+                ranks=len(ranks), ranks_in_force=sum(p["in_force"] for p in pools.values()), pools=pools,
+                rank_children=children, helpers=helpers, problems=problems)
+
+
+def fmt_late_trim(rep: dict) -> str:
+    pools = ", ".join(f"{k} {v['in_force']}/{v['ranks']}" for k, v in rep["pools"].items())
+    helpers = ", ".join(f"{h['kind']} pid {h['pid']}" for h in rep["helpers"]) or "none"
+    s = (f"late malloc trim threshold {rep['threshold']}: in force in the supervisor (pid {rep['supervisor']['pid']}"
+         f"{'' if rep['supervisor']['in_force'] else ': NOT'}) and {rep['ranks_in_force']}/{rep['ranks']} ranks "
+         f"({pools})"
+         + (f", {rep['wait_s']:.3f} s after the {rep['after']}" if rep.get("wait_s") is not None else "")
+         + f"; rank children: {len(rep['rank_children']) or 'none'}; the supervisor's other processes: {helpers}")
+    if rep["problems"]:
+        s += "; NOT IN FORCE: " + "; ".join(rep["problems"])
+    return s
 
 
 def warm_trims() -> bool:

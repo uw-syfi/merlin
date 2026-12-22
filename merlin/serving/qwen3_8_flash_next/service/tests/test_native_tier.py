@@ -103,6 +103,18 @@ def test_differential_trimmed_logs(lib, monkeypatch):
     assert seen["memo"] > 100, seen
 
 
+def test_differential_relink(lib):
+    """Plan 167's relink (FLASHNEXT_HOST_RELINK=1) on both tiers with a seeded verify period: requests' snapshots pass
+    their own entries; the relinks, their conflicts (a path off the kept node's twin, after a verify sample or a
+    host-path link), the verify samples and their twins per block are the Python tiers'."""
+    seen = _agg(T.differential(seed, 900, lib=lib, shards=2 + seed % 3, relink=True, check_every=2)
+                for seed in range(12))
+    assert seen["relink_relinks"] > 20 and seen["relink_blocks"] > 50 and seen["relink_conflicts"] > 0, seen
+    assert seen["relink_skipped"] > 0 and seen["relink_verify_samples"] > 0, seen
+    plain = T.differential(400, 300, lib=lib, shards=2)
+    assert not [k for k in plain if k.startswith("relink")]
+
+
 def test_self_test_report(lib):
     """The start-up self-test passes and its seeds together reach every mechanism. Its cost is bounded by its size, not
     timed: 1,400 operations, each followed by a full structural dump (about 1 s; a bound in seconds would test a
@@ -112,6 +124,22 @@ def test_self_test_report(lib):
     assert rep["dumps"] >= rep["ops"], rep  # a full dump after every operation
     missing = [k for k in COVER if not rep.get(k)]
     assert not missing, (missing, rep)
+
+
+def test_self_test_with_the_relink(lib, monkeypatch):
+    """FLASHNEXT_HOST_RELINK=1: the start-up self-test also runs SELFTEST_RELINK_SEEDS with the relink, and they reach
+    relinks, conflicts, skipped relinks and verify samples (off: the same report as before)."""
+    monkeypatch.setenv("FLASHNEXT_HOST_RELINK", "1")
+    rep = T.self_test(lib)
+    n = len(T.SELFTEST_SEEDS) + len(T.SELFTEST_RELINK_SEEDS)
+    assert rep["ok"] and rep["relink_seeds"] == len(T.SELFTEST_RELINK_SEEDS) and rep["ops"] == T.SELFTEST_OPS * n, rep
+    assert rep["s"] < 8 and rep["dumps"] >= rep["ops"], rep
+    missing = [k for k in ("relinks", "blocks", "conflicts", "skipped", "verify_samples", "verify_pairs")
+               if not rep.get("relink_" + k)]
+    assert not missing, (missing, rep)
+    monkeypatch.setenv("FLASHNEXT_HOST_RELINK", "0")
+    off = T.self_test(lib)
+    assert "relink_seeds" not in off and not [k for k in off if k.startswith("relink")], off
 
 
 # ---------------------------------------------------------------------------------------------- 2. mutants
@@ -200,6 +228,30 @@ def test_scheduler_native_is_python(monkeypatch, lib, seed, num_blocks, host_uni
                     i = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)
                     raise AssertionError(f"{name}: {key} differ at {i}: {a[i]!r} != {b[i]!r}")
                 raise AssertionError(f"{name}: {key} differ")
+
+
+@pytest.mark.parametrize("seed,num_blocks,host_units,num_slots,bank", [(22, 161, 1200, 6, 4), (21, 129, 1500, 5, 0)])
+def test_scheduler_native_is_python_with_the_relink(monkeypatch, lib, seed, num_blocks, host_units, num_slots, bank):
+    """Plan 167: the same with FLASHNEXT_HOST_RELINK=1 (plan 105's flags all on; few state slots: entries evicted while
+    their requests hold the blocks), the relinks too."""
+    plan = fork_workload(seed)
+    shape = (num_blocks, host_units, num_slots, bank)
+    env = dict(dict(plan105_configs())["all"], FLASHNEXT_HOST_RELINK="1")
+    runs = {}
+    for flag in ("0", "tier"):
+        got, s = run_flags(monkeypatch, dict(env, FLASHNEXT_NATIVE_TRIE=flag), plan, *shape)
+        assert s.relink_mode == "on" and all(tr.relink is not None for tr in s.tries)
+        runs[flag] = got
+    base, nat = runs["0"], runs["tier"]
+    rl = [g["trie"]["relink"] for g in base["stats"]["groups"]]
+    assert sum(r["relinks"] for r in rl) > 0, rl
+    for key in ("calls", "events", "adm", "stats", "tries"):
+        a, b = base[key], nat[key]
+        if a != b:
+            if isinstance(a, list) and len(a) == len(b):
+                i = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)
+                raise AssertionError(f"{key} differ at {i}: {a[i]!r} != {b[i]!r}")
+            raise AssertionError(f"{key} differ")
 
 
 # ---------------------------------------------------------------------------------------------- 4. facade

@@ -31,7 +31,7 @@ import zlib
 from array import array
 from collections import deque
 
-from . import pd_arena
+from . import pd_arena, vma_split
 
 SLAB_ENV = "FLASHNEXT_PROMPT_SLAB"  # "1": prompts travel through the slab (P/D only); "0": inline, as today
 SLAB_GB_ENV = "FLASHNEXT_PROMPT_SLAB_GB"  # the slab's size in GiB (default 2)
@@ -101,13 +101,13 @@ class PromptSlab:
     """The supervisor's side: the memfd, its mapping, the allocator and the held frees (one event-loop thread)."""
 
     def __init__(self, nbytes: int, hold: float = DEFAULT_HOLD_S, name: str = "flashnext-prompt-slab",
-                 clock=time.monotonic):
+                 clock=time.monotonic, chunk: int | None = None):
         nbytes = int(nbytes) // UNIT * UNIT
         if nbytes < 2 * UNIT:
             raise ValueError(f"prompt slab of {nbytes} B: at least {2 * UNIT} B")
         fd = pd_arena.memfd_create(name)  # inheritable by nobody: ranks get it through DupFd or /proc
         os.ftruncate(fd, nbytes)
-        self.arena = pd_arena.Arena(0, nbytes, fd).map()
+        self.arena = pd_arena.Arena(0, nbytes, fd).map(chunk)  # chunk: plan 164's VMA piece (pd_arena.Arena.map)
         self.nbytes, self.hold, self.clock = nbytes, float(hold), clock
         self.view = self.arena.view
         t = header_tokens()
@@ -191,6 +191,7 @@ class SlabReader:
             self.mm = mmap.mmap(fd, handle.nbytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
         finally:
             os.close(fd)  # the mapping keeps the memfd
+        self.vmas = vma_split.split(self.mm, handle.nbytes)  # plan 164 (FLASHNEXT_PD_ARENA_SPLIT_MB; off unless set)
         self.nbytes = handle.nbytes
         self.view = memoryview(self.mm)
         self.counters = dict(resolved=0, tokens=0)

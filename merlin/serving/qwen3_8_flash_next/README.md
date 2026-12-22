@@ -6,7 +6,7 @@ Source blog post & campaign archive: [VibeSys on Trainium: Agents Build and Tune
 
 ## 16-chip AgentX (8P:8D)
 
-**24,214.6 tok/s/chip at 27.2 tok/s/user** (median interactivity; p50 ITL 36.76 ms), vibesys job j766 (E2E12,
+**25,929.07 tok/s/chip at 29.22 tok/s/user** (median interactivity; p50 ITL 34.23 ms), vibesys job j785 (E2E14,
 2026-12-18), measured on the campaign commit whose served configuration this code carries: profile
 `AGENTX_PD16_200M_B24_K3_T4096`, prefill and decode disaggregated on one `trn2.48xlarge` (two 4-chip prefill pools,
 one 8-chip decode pool).
@@ -16,8 +16,8 @@ one 8-chip decode pool).
   commits tokens at that frozen length); 16 chips; concurrency 256; AgentX 256k traces
   (`semianalysis_cc_traces_weka_062126_256k`); a 900 s measurement window. tok/s/chip counts input and output tokens
   over the 16 chips. The run was valid, with no request errors or context overflows.
-- The follow-up PRs raise it to 25,929.07 tok/s/chip at 29.22 tok/s/user (j785, E2E14). Best to date: 25,933.08
-  tok/s/chip at 29.42 tok/s/user (j796, E2E15), whose code comes later.
+- Up from 24,214.6 tok/s/chip at 27.2 tok/s/user (j766, E2E12). Best to date: 25,933.08 tok/s/chip at 29.42
+  tok/s/user (j796, E2E15), whose code comes later.
 
 ## Highlights
 

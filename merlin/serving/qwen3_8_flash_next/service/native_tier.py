@@ -39,7 +39,9 @@ device / host restores and the KV and state pressure loops, snapshots with near-
 links, proactive no-drop copies, evictions with keep / protect, host drops, set_cap, held restores and plan 96's export
 holds, moves, reclaimable, every lookup and its memoized re-match, census rows) and compares after every operation the
 return values, the allocator, engine and slot-free call logs, every counter, version, change log, usage and entry
-field, and every `check_every` operations the full structural dumps of both tries and the census maps.
+field, and every `check_every` operations the full structural dumps of both tries and the census maps. With
+FLASHNEXT_HOST_RELINK=1 (plan 167) it also runs SELFTEST_RELINK_SEEDS with the relink on (snapshots passing their
+requests' own entries, a seeded verify period): relinks, conflicts, verify samples and their twins per block.
 service/tests/test_native_tier.py runs it over many seeds and shard counts, and catches seeded tier.cpp mutants.
 """
 
@@ -68,6 +70,7 @@ DEPS = (Path(__file__).resolve().parent / "native" / "pyhash.h",)
 ABI_VERSION = 1
 SELFTEST_SEEDS = ((7, 2), (17, 3))  # (seed, KV shards): together they reach every mechanism (test_native_tier)
 SELFTEST_OPS = 700
+SELFTEST_RELINK_SEEDS = ((3, 2), (7, 3))  # with FLASHNEXT_HOST_RELINK=1: relinks, conflicts, verify samples (~1.3 s)
 SELFTEST_CHECK_EVERY = 1  # full structural dumps after every operation (~1 s for both seeds)
 DEV, HOST = 0, 1
 
@@ -520,7 +523,7 @@ class NEntry:
     node `nid` (serial `nser`); `node` is a view (diagnostics), `live` whether it is still in the trie."""
 
     __slots__ = ("group", "_tr", "eid", "nid", "nser", "depth", "slot", "ngram_ctx", "last_used", "blocks", "uses",
-                 "seq", "near", "turn", "branch", "live", "__weakref__")
+                 "seq", "near", "turn", "branch", "live", "spilled", "__weakref__")
 
     def __init__(self, tr, eid, nid, nser, group, depth, slot, ngram_ctx, blocks, step, seq, near=False, turn=None,
                  branch=False):
@@ -536,6 +539,7 @@ class NEntry:
         self.turn = turn if turn is not None else []
         self.turn.append(self)
         self.live = True
+        self.spilled = None  # plan 167 (relink on): the host entry its eviction's spill returned
 
     @property
     def node(self):
@@ -699,6 +703,10 @@ class NativeHostTier:
         self.hold_restores = False
         self.restoring: list = []
         self.exporting: list = []
+        # plan 167 (HostTier.verify / vstats): block -> (host node id, serial, hb) of the twin a skipped relink would
+        # have linked
+        self.verify: dict | None = None
+        self.vstats: dict | None = None
         self.counters = dict(host_spills=0, host_spilled_blocks=0, host_spilled_tokens=0, host_dedup_blocks=0,
                              host_refreshes=0, host_spill_skips_small=0, host_spill_skips_budget=0, host_drops=0,
                              host_restores=0, host_restored_tokens=0, host_pinned_evictions=0, host_state_pruned=0,
@@ -930,11 +938,32 @@ class NativeHostTier:
             sid = cen.sample()
             if sid is not None:
                 self._census_compare(sid, dups)
+        if self.verify and pairs:  # plan 167
+            self._verify_spill(pairs)
         if new_entry and self.prune:
             self._prune_ancestors(he, keep, protect, "redundant" if no_drop else cause, only_redundant=no_drop)
         elif copied and self.prune:
             self._prune_ancestors(he, keep, protect, cause)
         return he
+
+    def _verify_spill(self, pairs) -> None:
+        """HostTier._verify_spill (plan 167): a recorded twin lives while its node does (nd_info)."""
+        ver, out, c = self.verify, [], self._core
+        for b, hb in pairs:
+            tw = ver.pop(b, None)
+            if tw is not None and c.lib.nd_info(c.h, HOST, tw[0], tw[1], c.oa) == 1:
+                out.append((hb, tw[2]))
+        if out:
+            self._verify_sample(out)
+
+    _verify_sample = PC.HostTier._verify_sample
+    _verify_compare = PC.HostTier._verify_compare
+
+    @staticmethod
+    def entry_alive(he) -> bool:
+        """HostTier.entry_alive (plan 167): a dropped entry keeps its path's arrays."""
+        return he._kept is None
+
 
     @staticmethod
     def redundant(he) -> bool:
@@ -1140,6 +1169,7 @@ class NativePrefixCache:
     """prefix_cache.PrefixCache over the native tier (module docstring): the same API, fields and decisions."""
 
     native = True
+    relink: dict | None = None  # plan 167 (relink_on)
 
     def __init__(self, group: int, alloc, free_slot, host: NativeHostTier | None = None, *,
                  backend: str | None = None, lib=None):
@@ -1187,6 +1217,34 @@ class NativePrefixCache:
     @property
     def root(self) -> _View:
         return self._core.root(DEV)
+
+    def relink_on(self, verify_every: int = 0) -> dict:
+        """PrefixCache.relink_on (plan 167). The insert's kept depth j comes from the allocator's trie_held
+        (`_held_prefix`), so the trie is the allocator's counted one."""
+        assert self.host is not None, "the relink needs the host tier"
+        assert self._counted, "the native relink reads its allocator's trie_held"
+        self.relink = PC.relink_counters(verify_every)
+        self.host.verify = {} if verify_every > 0 else None
+        self.host.vstats = self.relink
+        return self.relink
+
+    @staticmethod
+    def resident(e) -> bool:
+        return e.live
+
+    def _held_prefix(self, blocks, nb: int) -> int:
+        """Plan 167: the request's blocks [0, j) on nodes, i.e. insert's walk j (dv_insert's out[1], asserted after
+        it): a block is on one node at most, a request shares blocks only as a prefix of an entry's, and a node's
+        parent stays while it does, so they are a prefix of its blocks (a bisect over the allocator's trie_held)."""
+        held = self.alloc.trie_held
+        lo, hi = 0, nb
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if blocks[mid] in held:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
 
     def enable_log(self) -> None:
         assert self.n_nodes == 0 and not self.entries, "the change log starts with the trie"
@@ -1310,7 +1368,7 @@ class NativePrefixCache:
 
     # ------------------------------------------------------------------------------------------ insert
     def insert(self, blocks, tokens, depth: int, slot: int, ngram_ctx, step: int, near: bool = False,
-               turn: list | None = None, host_path=None, branch: bool = False, keys=None):
+               turn: list | None = None, host_path=None, branch: bool = False, keys=None, relink: list | None = None):
         assert depth % BLOCK == 0 and depth > 0, depth
         assert len(blocks) >= depth // BLOCK and len(tokens) >= depth, (len(blocks), len(tokens), depth)
         buf = self._buf(tokens, depth, keys)
@@ -1320,18 +1378,12 @@ class NativePrefixCache:
             return None
         nb = depth // BLOCK
         barr = array("q", blocks[:nb])
-        if host_path is not None and len(host_path):
-            if type(host_path) is HPath:
-                hp_ids, hp_ser = host_path.ids, host_path.ser
-            else:
-                hp_ids = array("I", [v.id for v in host_path])
-                hp_ser = array("Q", [v.serial for v in host_path])
-            n_hp, hpa, hsa = len(hp_ids), _addr(hp_ids), _addr(hp_ser)
+        if relink is None:
+            rc = self._dv_insert(buf, barr, depth, host_path)
+            if rc < 0:
+                c.fail(rc, "insert")
         else:
-            n_hp, hpa, hsa = 0, None, None
-        rc = c.lib.dv_insert(c.h, _addr(buf), _addr(barr), depth, self._seq, hpa, hsa, n_hp, c.oa)
-        if rc < 0:
-            c.fail(rc, "insert")
+            self._relink_insert(self._relink_sources(relink, blocks), buf, barr, depth, host_path, blocks)
         o = c.o
         eid, j, nid, nser, ph = o[0], o[1], o[2], o[3], o[4]
         if j < nb:
@@ -1356,6 +1408,89 @@ class NativePrefixCache:
             self.counters["inserts_near"] += 1
             self.n_near += 1
         return e
+
+    def _dv_insert(self, buf: array, barr: array, depth: int, path) -> int:
+        """dv_insert linking `path` (an HPath or host node views; None: no links): its return code."""
+        if path is not None and len(path):
+            if type(path) is HPath:
+                hp_ids, hp_ser = path.ids, path.ser
+            else:
+                hp_ids = array("I", [v.id for v in path])
+                hp_ser = array("Q", [v.serial for v in path])
+            n_hp, hpa, hsa = len(hp_ids), _addr(hp_ids), _addr(hp_ser)
+        else:
+            n_hp, hpa, hsa = 0, None, None
+        c = self._core
+        return c.lib.dv_insert(c.h, _addr(buf), _addr(barr), depth, self._seq, hpa, hsa, n_hp, c.oa)
+
+    def _relink_sources(self, entries: list, blocks) -> list:
+        """PrefixCache._relink_sources (plan 167)."""
+        host, out = self.host, []
+        for e in entries:
+            he = e.spilled
+            if he is None or e.live or not host.entry_alive(he):
+                continue
+            n = e.depth // BLOCK
+            assert e.group == self.group and e.blocks == blocks[:n], "a relink source is not the request's own blocks"
+            assert he.depth == e.depth, "a relink source's host entry spans another depth"
+            out.append(he.path)
+        return out
+
+    def _relink_insert(self, paths: list, buf: array, barr: array, depth: int, host_path, blocks) -> None:
+        """PrefixCache._relink_choice's decisions (plan 167), then the insert. dv_insert checks a host path before it
+        changes anything and refuses it (E_HPATH) when a node it would link holds other tokens or does not continue
+        the twin chain; the tokens are then checked here (other tokens: AssertionError, as PrefixCache.insert's), so
+        the refusal is a conflict and the next path is tried. j is `_held_prefix`, asserted to be the insert's own."""
+        st, host, c = self.relink, self.host, self._core
+        nb = depth // BLOCK
+        j = self._held_prefix(blocks, nb)
+        hk = j
+        if host_path is not None:
+            hk = max(j, min(host.alive_prefix(host_path), nb))
+        elig = sorted(((min(len(P), nb), i, P) for i, P in enumerate(paths)), key=lambda x: (-x[0], x[1]))
+        elig = [x for x in elig if x[0] > hk]
+        tries = []
+        if elig:
+            st["eligible"] += 1
+            every = st["verify_every"]
+            if every and (st["eligible"] - 1) % every == 0:
+                st["skipped"] += 1
+                k, _, P = elig[0]
+                ver = host.verify
+                for jj in range(hk, k):
+                    ver[blocks[jj]] = (P.ids[jj], P.ser[jj], P.hbs[jj])
+            else:
+                tries = elig
+        for k, _, P in tries:
+            assert host.alive_prefix(P) >= k, "a relink path's host entry is gone"
+            if self._try_insert(buf, barr, depth, P, j, nb):
+                st["relinks"] += 1
+                st["blocks"] += k - hk
+                return
+            st["conflicts"] += 1
+        if hk > j:
+            if self._try_insert(buf, barr, depth, host_path, j, nb):
+                return
+            st["conflicts"] += 1
+        self._try_insert(buf, barr, depth, None, j, nb)
+
+    def _try_insert(self, buf: array, barr: array, depth: int, path, j: int, nb: int) -> bool:
+        """dv_insert linking `path`: True when inserted (its kept depth asserted to be j); False when it refused the
+        path for a broken twin chain (its tokens checked: other tokens are an AssertionError)."""
+        c = self._core
+        rc = self._dv_insert(buf, barr, depth, path)
+        if rc == E_HPATH and path is not None:
+            for jj in range(j, min(len(path), nb)):
+                v = path[jj]
+                key = v.key
+                if key is None:  # dead (the alive nodes are a prefix of the path)
+                    break
+                assert key == tuple(buf[jj * BLOCK:(jj + 1) * BLOCK]), "the host path is not this lineage"
+            return False
+        if rc < 0:
+            c.fail(rc, "insert")
+        assert c.o[1] == j, ("the relink's kept depth is not the insert's", j, c.o[1])
+        return True
 
     # ------------------------------------------------------------------------------------------ eviction
     def lru(self, pinned=()):
@@ -1384,7 +1519,9 @@ class NativePrefixCache:
         if self._log is not None:
             self._changed("drop", entry.seq)
         if self.host is not None:
-            self.host.spill(None, entry, keep, protect)
+            he = self.host.spill(None, entry, keep, protect)
+            if self.relink is not None:  # plan 167
+                entry.spilled = he
         nb = self._nbelow((entry,))[0]
         leaf = nb == 1
         cls = _eviction_class(entry, nb)
@@ -1407,6 +1544,10 @@ class NativePrefixCache:
                 self.alloc.trie_release(released)
             else:
                 self.alloc.decref(released)
+            ver = self.host.verify if self.host is not None else None
+            if ver:  # plan 167: the verify samples of these blocks end with their nodes
+                for b in released:
+                    ver.pop(b, None)
         self.counters["evictions"] += 1
         self.counters["evictions_leaf" if leaf else "evictions_ancestor"] += 1
         self.counters[CLASS_COUNTERS[cls]] += 1
@@ -1508,6 +1649,8 @@ class NativePrefixCache:
                    max_entry_depth=max((e.depth for e in ents), default=0), **self.counters)
         if self.host is not None:
             out["host"] = self.host.stats()
+        if self.relink is not None:  # plan 167
+            out["relink"] = dict(self.relink, verify_open=len(self.host.verify or ()))
         return out
 
     def native_bytes(self) -> dict:
@@ -1625,12 +1768,14 @@ ALLOC_CALLS = ("incref", "decref", "trie_hold", "trie_release")
 
 def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: int = 1, census: bool = True,
                  prune: bool | None = None, log: bool | None = None, cap_units: int | None = None,
-                 blocks_per_shard: int | None = None) -> dict:
+                 blocks_per_shard: int | None = None, relink: bool = False) -> dict:
     """Drive a Python PrefixCache + HostTier and the native pair in lockstep through `ops` seeded random
     scheduler-like operations (module docstring) and raise Mismatch on the first difference: the per-operation
     checks after every operation, the full structural dumps every `check_every` operations (0: only at the end)
     and at the end, then a complete drain of both. Every random choice is drawn once, before the two sides run.
-    Returns counts of what was exercised."""
+    relink (plan 167): both tries relink (relink_on, a seeded verify period); each request's snapshots pass its own
+    entries (agentx_scheduler's Seq.src: its device restore's, then its snapshots'). Returns counts of what was
+    exercised."""
     lib = lib or load(fallback=False)
     rng = random.Random(seed)
     S = shards
@@ -1678,6 +1823,10 @@ def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: in
             h.census_on(PC.StepClock(clock, every_s=0.0))
         sides.append(SimpleNamespace(al=al, calls=calls, io=io, freed=freed, h=h, tr=tr, reqs={}, memo=[], nslot=0))
     P, N = sides
+    if relink:  # plan 167 (drawn only with it: the other runs keep their random sequence)
+        vev = rng.choice((0, 1, 2, 3, 5))
+        for side in sides:
+            side.tr.relink_on(vev)
     if type(P.tr) is not PC.PrefixCache or type(P.h) is not PC.HostTier:
         raise Mismatch(f"the reference tiers are {type(P.tr).__name__} / {type(P.h).__name__}")
     words = 5
@@ -1727,6 +1876,9 @@ def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: in
         if cp is not None:
             for k in ("spills", "drops", "dup_spills", "cmp", "dup_units", "dup_entries"):
                 cmp(f"{what}: census {k}", getattr(cp, k), getattr(cn, k))
+        if relink:
+            cmp(f"{what}: relink", P.tr.relink, N.tr.relink)
+            cmp(f"{what}: relink verify", sorted(P.h.verify or ()), sorted(N.h.verify or ()))
 
     def full(what):
         seen["dumps"] += 1
@@ -1818,7 +1970,8 @@ def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: in
                 tr.touch(side.ent, step[0])
             al.ensure_blocks(r, len(p))
             d0 = side.hent.depth if side.hent is not None else side.ent.depth if side.ent is not None else 0
-            side.reqs[rid[0]] = dict(r=r, p=p, keys=kk, host_path=host_path, turn=[], exp=[], d0=d0)
+            side.reqs[rid[0]] = dict(r=r, p=p, keys=kk, host_path=host_path, turn=[], exp=[], d0=d0,
+                                     src=[side.ent] if side.ent is not None else [])
         seen["admissions"] += 1
         seen["host_restores"] += use_host
 
@@ -1856,7 +2009,9 @@ def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: in
             slot = side.nslot
             side.nslot += 1
             e = tr.insert(rq["r"].blocks, p, d, slot, p[d - 2:d], step[0], near=near, turn=rq["turn"],
-                          host_path=rq["host_path"], branch=branch, keys=keys)
+                          host_path=rq["host_path"], branch=branch, keys=keys, relink=rq["src"] if relink else None)
+            if relink and e is not None:
+                rq["src"].append(e)
             row.append(("insert", _sig(e)))
             res.append(row)
         cmp("snapshot", res[0], res[1])
@@ -2115,23 +2270,31 @@ def differential(seed: int, ops: int, lib=None, shards: int = 2, check_every: in
                 skips_nodrop=c["host_spill_skips_nodrop"], pinned_host=c["host_pinned_evictions"])
     if N.h.census is not None:
         seen.update(census_dup_spills=N.h.census.dup_spills, census_samples=N.h.census.cmp["samples"])
+    if relink:
+        seen.update({f"relink_{k}": v for k, v in N.tr.relink.items()})
     return dict(seen)
 
 
-def self_test(lib, ops: int | None = None, seeds=None) -> dict:
-    """The start-up self-test (module docstring): raises NativeTrieError on any difference. seeds: (seed, shards)."""
+def self_test(lib, ops: int | None = None, seeds=None, relink_seeds=None) -> dict:
+    """The start-up self-test (module docstring): raises NativeTrieError on any difference. seeds: (seed, shards);
+    relink_seeds: (seed, shards) run with the relink (default: SELFTEST_RELINK_SEEDS under FLASHNEXT_HOST_RELINK=1)."""
     ops = SELFTEST_OPS if ops is None else ops
     seeds = SELFTEST_SEEDS if seeds is None else seeds
+    if relink_seeds is None:
+        relink_seeds = SELFTEST_RELINK_SEEDS if PC.host_relink_of() else ()
     t0 = time.perf_counter()
     agg: dict = {}
     try:
-        for seed, shards in seeds:
-            for k, v in differential(seed, ops, lib=lib, shards=shards, check_every=SELFTEST_CHECK_EVERY).items():
+        for seed, shards, rl in [(a, b, False) for a, b in seeds] + [(a, b, True) for a, b in relink_seeds]:
+            for k, v in differential(seed, ops, lib=lib, shards=shards, check_every=SELFTEST_CHECK_EVERY,
+                                     relink=rl).items():
                 agg[k] = agg.get(k, 0) + v
     except Mismatch as e:
         raise NativeTrieError(f"{NT.NATIVE_ENV}: tier self-test mismatch (python vs native): {e}") from e
     except Exception as e:  # noqa: BLE001 - any failure of the native side must stop the rank
         raise NativeTrieError(f"{NT.NATIVE_ENV}: tier self-test failed: {type(e).__name__}: {e}") from e
+    if relink_seeds:
+        agg["relink_seeds"] = len(relink_seeds)
     return dict(ok=True, seeds=len(seeds), s=round(time.perf_counter() - t0, 3), **agg)
 
 

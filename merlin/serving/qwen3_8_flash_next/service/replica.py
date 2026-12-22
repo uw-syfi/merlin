@@ -91,6 +91,9 @@ class RankSpec:
     prompt_slab: Any = None  # P/D, FLASHNEXT_PROMPT_SLAB=1 (plan 121): pd_arena.ArenaHandle of the prompt slab
     shm_ring: Any = None    # P/D, FLASHNEXT_SHM_RING (plan 121): pd_arena.ArenaHandle of the pool's control ring
     work_root: Any = None   # the supervisor's folder of the ranks' working folders (launch.make_work_root; plan 145)
+    # P/D, FLASHNEXT_MALLOC_TRIM_THRESHOLD=late:B (plan 164 late): shared int array, one slot per rank, where the rank
+    # writes what its mallopt took at the supervisor's record op "malloc" (pd_rank.LateTrim); None otherwise
+    malloc_late: Any = None
 
 
 def spec_profile(spec: RankSpec):
