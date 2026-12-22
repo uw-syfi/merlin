@@ -659,6 +659,199 @@ def r_kda_scatter(convs, ssms, dst, gconv, gssm):
     return dst + 0
 
 
+# glm-agentx-uc-c32 plan 12: the P/D hand-off (service/pd_handoff.py: arenas, record layout, piece schedulers). A
+# request's arena pages, indexer rings and KDA state move bitwise P rank t -> D rank t through host shared memory. The
+# regions are index copies (no arithmetic, no collective): the export gathers into fresh outputs that the host copies
+# straight into the record (`view.copy_(t)`); the import scatters read a staging set (device buffers allocated once,
+# H2D-copied whole from the record) and write in place by row index (never a view write).
+
+
+def r_page_pack(lats, pks, src):
+    """Plan 12 (export): this rank's physical arena pages src [n] of every arena layer (the DSA layers, then the MTP
+    layer) -> n * L fresh device tensors [E] bf16 in record order (page-major, then layer; E = 2048 * 512 + 512 * 128:
+    the page's latent rows, then its pooled-key rows, flattened), one host copy each (~2.2 MB: a time-boxed export
+    piece can stop between them). Read only."""
+    from ..ops import dsa
+
+    n = src.shape[0]
+    sl, sq = _page_rows(src, dsa.ARENA_PAGE), _page_rows(src, dsa.ARENA_PAGE // dsa.KPOOL)
+    parts = [(lat[sl].reshape(n, -1), pk[sq].reshape(n, -1)) for lat, pk in zip(lats, pks)]
+    return tuple(torch.cat([a[k], b[k]]) for k in range(n) for a, b in parts)
+
+
+def r_page_unpack(lats, pks, dst, bufs):
+    """Plan 12 (import): the inverse of `r_page_pack` from a staging set: bufs = n device buffers [L * E] bf16 (page
+    k's record bytes, H2D-copied whole) into physical pages dst [n] of every arena layer, in place by row index: one
+    index_put per pool tensor, as `r_page_scatter` (scratch page 0 may pad dst). -> a tiny output to wait on."""
+    from ..ops import dsa
+
+    P, Q = dsa.ARENA_PAGE, dsa.ARENA_PAGE // dsa.KPOOL
+    dl, dq = _page_rows(dst, P), _page_rows(dst, Q)
+    o = 0
+    for lat, pk in zip(lats, pks):
+        el, eq = P * lat.shape[1], Q * pk.shape[1]
+        lat[dl] = torch.cat([b[o:o + el] for b in bufs]).view(-1, lat.shape[1])
+        pk[dq] = torch.cat([b[o + el:o + el + eq] for b in bufs]).view(-1, pk.shape[1])
+        o += el + eq
+    return dst + 0
+
+
+def r_ring_gather(riks, rigs, src):
+    """Plan 12 (export): the indexer key / gate rings of request slot src [1] of every arena layer -> [L, 2, 1, RING,
+    128] bf16 (record order: layer, then key / gate). The host tier never moves them (its reuse points are
+    2048-aligned and a prefill rewrites the ring); the hand-off does: up to 3 positions of the last pool of 4 are still
+    open at the hand-off point."""
+    return torch.stack([torch.stack([rk[src], rg[src]]) for rk, rg in zip(riks, rigs)])
+
+
+def r_ring_scatter(riks, rigs, dst, g):
+    """Plan 12 (import): the inverse of `r_ring_gather` from a staging buffer g [L, 2, 1, RING, 128] into slot dst [1]
+    of every arena layer's rings, in place."""
+    for i, (rk, rg) in enumerate(zip(riks, rigs)):
+        rk[dst] = g[i, 0]
+        rg[dst] = g[i, 1]
+    return dst + 0
+
+
+def r_kda_pack(convs, ssms, src, group: int):
+    """Plan 12 (export): KDA state entry src [1] of every KDA layer -> (conv [L, 1, ...] bf16, then the ssm of each
+    run of `group` layers [g, 1, ...] fp32): record order, each output one host copy (2 MiB at group 4). The import
+    is `r_kda_unpack_static` from a staging set's conv / ssm buffers."""
+    return (torch.stack([c[src] for c in convs]),) + tuple(torch.stack([h[src] for h in ssms[a:a + group]])
+                                                         for a in range(0, len(ssms), group))
+
+
+def r_kda_unpack_static(convs, ssms, dst, gconv, gssm, slot: int):
+    """Plan 12 (import): the KDA state [L, 1, ...] into entry `slot` of every KDA layer, the slot fixed at trace time
+    (one region per slot, slice copies; j50: 1.65 ms against r_kda_scatter's 13.45 ms, bitwise equal). dst only
+    shapes the tiny output."""
+    for i, (c, h) in enumerate(zip(convs, ssms)):
+        c[slot] = gconv[i][0]
+        h[slot] = gssm[i][0]
+    return dst + 0
+
+
+def _compile_failure(e: BaseException) -> bool:
+    """Plan 12: a region's trace or backend compile failed (j50: neuronx-cc exit 70), not its execution."""
+    import torch._dynamo.exc as dx
+
+    return isinstance(e, (dx.BackendCompilerFailed, dx.Unsupported))
+
+
+class HandoffXfer:
+    """Plan 12: one rank's device side of the P/D hand-off over pool lists (an Engine's own, `Engine.handoff`; the
+    probe's, bench/pd_xfer_probe.py), for pd_handoff.Exporter / Importer.
+
+    Export: `pack_*` launch one gather region each (no wait) and return its outputs with the index tensor it reads
+    (the caller holds it until the outputs are read: an input must outlive its launch). Import: `staging_*` are the
+    buffers of staging set s, allocated once on first use (`sets` sets of `max_pages` page buffers [L * E] + the
+    tail's rings / conv / ssm buffers: no device allocation per piece); `unpack_*` launch the scatters reading set s
+    (no wait). A set's H2D copies may run only when the scatters that last read it have run: the caller's loop
+    decides (3 sets cover the decode loop's one iteration in flight, an import piece between spec_launch(n + 1) and
+    spec_read(n): the scatter of piece n - 3 precedes iteration n - 1, which spec_read(n - 1) has read back)."""
+
+    def __init__(self, dev, lats, pks, riks, rigs, convs, ssms, compile_fn=None, max_pages: int = 2, sets: int = 3,
+                 kda_group: int = 4):
+        from ...service import pd_handoff as H
+        from ..ops import dsa
+
+        assert len(lats) == len(pks) == len(riks) == len(rigs) and len(convs) == len(ssms), "pool lists"
+        self.dev, self.lats, self.pks, self.riks, self.rigs = dev, list(lats), list(pks), list(riks), list(rigs)
+        self.convs, self.ssms = list(convs), list(ssms)
+        self.geom = H.Geometry.of_pools(self.lats, self.pks, self.riks, self.convs, self.ssms, dsa.ARENA_PAGE,
+                                        dsa.KPOOL, kda_group)
+        self._compile = compile_fn or (lambda name, fn: fn)
+        self._fn: dict = {}
+        self.max_pages, self.nsets, self.kda_group = max_pages, sets, kda_group
+        self._sets: list | None = None
+        self._hold: dict = {}  # staging set -> the index tensors its last scatters read
+        self.kda_form = "static"  # the tail's KDA import (`unpack_kda`)
+        self.kda_fallback: str | None = None  # why the import fell back to r_kda_scatter (a static compile failed)
+
+    def _f(self, name, fn):
+        f = self._fn.get(name)
+        if f is None:
+            f = self._fn[name] = self._compile(name, fn)
+        return f
+
+    def _i32(self, x):
+        return torch.tensor(list(x), dtype=torch.int32).to(self.dev)
+
+    # export (P)
+    def pack_pages(self, pages):
+        a = self._i32(pages)
+        return self._f("pd_page_pack", r_page_pack)(self.lats, self.pks, a), a
+
+    def pack_rings(self, slot: int):
+        a = self._i32([slot])
+        return self._f("pd_ring_gather", r_ring_gather)(self.riks, self.rigs, a), a
+
+    def pack_kda(self, slot: int):
+        a = self._i32([slot])
+        return self._f("pd_kda_pack", r_kda_pack)(self.convs, self.ssms, a, self.kda_group), a
+
+    # import (D)
+    def _staging(self, s: int) -> dict:
+        if self._sets is None:
+            g = self.geom
+
+            def z(shape, dtype):
+                return torch.zeros(shape, dtype=dtype, device=self.dev)
+
+            self._sets = [dict(pages=[z((g.page_elems,), torch.bfloat16) for _ in range(self.max_pages)],
+                               rings=z((g.layers, 2, 1, g.ring_n, g.ring_d), torch.bfloat16),
+                               conv=z((g.kda_layers, 1, *g.conv), torch.bfloat16),
+                               ssm=z((g.kda_layers, 1, *g.ssm), torch.float32)) for _ in range(self.nsets)]
+        return self._sets[s % self.nsets]
+
+    def staging_bytes(self) -> int:
+        g = self.geom
+        return self.nsets * (self.max_pages * g.page_bytes + g.ring_bytes + g.kda_bytes)
+
+    def staging_pages(self, s: int) -> list:
+        return self._staging(s)["pages"]
+
+    def staging_tail(self, s: int):
+        st = self._staging(s)
+        return st["rings"], st["conv"], st["ssm"]
+
+    def unpack_pages(self, s: int, dst):
+        st, a = self._staging(s), self._i32(dst)
+        self._hold[s % self.nsets] = [a]  # the set's previous scatters have run (the caller's contract)
+        return self._f("pd_page_unpack", r_page_unpack)(self.lats, self.pks, a, st["pages"][:len(dst)])
+
+    def unpack_tail(self, s: int, slot: int, form: str | None = None):
+        st, a = self._staging(s), self._i32([slot])
+        self._hold[s % self.nsets] = [a]
+        self._f("pd_ring_scatter", r_ring_scatter)(self.riks, self.rigs, a, st["rings"])
+        return self.unpack_kda(s, slot, form, a)
+
+    def unpack_kda(self, s: int, slot: int, form: str | None = None, a=None):
+        """Staging set s's KDA state into `slot`: "static" (the import: `r_kda_unpack_static`, region
+        pd_kda_unpack_s<slot> compiled on the slot's first use) or "scatter" (`r_kda_scatter`). A static region that
+        fails to compile turns the import to "scatter" for good, loudly (`kda_fallback`); nothing else falls back."""
+        st, form = self._staging(s), form or self.kda_form
+        if a is None:
+            a = self._i32([slot])
+            self._hold[s % self.nsets] = [a]
+        if form == "static" and self.kda_fallback is None:
+            name = f"pd_kda_unpack_s{slot}"
+            try:
+                return self._f(name, r_kda_unpack_static)(self.convs, self.ssms, a, st["conv"], st["ssm"], slot)
+            except Exception as e:
+                if not _compile_failure(e):
+                    raise
+                self._fn.pop(name, None)
+                self.kda_form, self.kda_fallback = "scatter", f"{name}: {type(e).__name__}: {e}"[:2000]
+                print(f"PD_KDA_FALLBACK {name} failed to compile: the KDA import is r_kda_scatter from now on "
+                      f"({self.kda_fallback[:400]})", flush=True)
+        return self._f("pd_kda_scatter", r_kda_scatter)(self.convs, self.ssms, a, st["conv"], st["ssm"])
+
+    def static_slots(self) -> list[int]:
+        """The KDA slots whose static import region this transport has built (compiled on its first use)."""
+        return sorted(int(k[len("pd_kda_unpack_s"):]) for k in self._fn if k.startswith("pd_kda_unpack_s"))
+
+
 def _keep(meta: dict, key: str, w: dict):
     """i15 plan 2: the step's validity column `key` for a MoE layer's FFN region, None for a dense FFN layer (its
     regions keep the parent graphs: no unused input)."""
@@ -1463,6 +1656,52 @@ class Engine:
         snap = sum(self.sconv[L][0].numel() * self.sconv[L].element_size() + self.sssm[L][0].numel()
                    * self.sssm[L].element_size() for L in self.sconv)
         return page, snap
+
+    # ------------------------------------------------------------------ glm-agentx-uc-c32 plan 12: the P/D hand-off
+    def _ring_lists(self):
+        """The indexer key / gate rings of every arena layer, in `_arena_lists` order (DSA layers, then MTP)."""
+        riks = [self.ik[L] for L in self.layers if L in self.lat] + ([self.mpools[1]] if self.mpools else [])
+        rigs = [self.ig[L] for L in self.layers if L in self.lat] + ([self.mpools[2]] if self.mpools else [])
+        return riks, rigs
+
+    def handoff(self, max_pages: int = 2, sets: int = 3) -> HandoffXfer:
+        """This rank's hand-off transport over its own pools (built once; staging allocated on the first import)."""
+        x = getattr(self, "_handoff", None)
+        if x is None:
+            assert self.ecfg.arena_tokens, "the P/D hand-off moves arena pages: an arena (AgentX) profile"
+            lats, pks = self._arena_lists()
+            riks, rigs = self._ring_lists()
+            kda = [L for L in self.layers if L in self.conv]
+            x = self._handoff = HandoffXfer(self.dev, lats, pks, riks, rigs, [self.conv[L] for L in kda],
+                                            [self.ssm[L] for L in kda], compile_fn=self._compiled,
+                                            max_pages=max_pages, sets=sets)
+        return x
+
+    def export_begin(self, slc, pages: list[int], slot: int, gather_pages: int = 2, rid: int = 0):
+        """A request's export on this rank (pd_handoff.Exporter) into its record slice `slc`: this rank's physical
+        pages `pages` (ascending logical order: `cp_pages`), the rings and KDA state of request slot `slot` (KDA slot
+        kslot(slot, 0) = slot). Call after the prefill step that wrote its last chunk was launched: executions retire
+        in order, so the gathers read the final state."""
+        from ...service import pd_handoff as H
+
+        return H.Exporter(self.handoff(), slc, pages, slot, gather_pages=gather_pages, rid=rid)
+
+    def export_piece(self, job, budget_s: float, upto: int | None = None, tick: int = 0) -> dict:
+        """One time-boxed export piece of `job` between region launches (pd_handoff.Exporter.piece): launch its next
+        gather, copy outputs launched at a tick <= upto (the last tick a waited region follows) into the record."""
+        return job.piece(budget_s, upto=upto, tick=tick)
+
+    def import_begin(self, slc, pages: list[int], slot: int, max_pages: int = 2):
+        """A request's import on this rank (pd_handoff.Importer) from its record slice `slc` into this rank's physical
+        pages `pages` and request slot `slot`."""
+        from ...service import pd_handoff as H
+
+        return H.Importer(self.handoff(), slc, pages, slot, max_pages=max_pages)
+
+    def import_piece(self, job, stage: int, max_pages: int | None = None) -> dict:
+        """One import piece of `job` into staging set `stage` (pd_handoff.Importer.piece), no wait: in the decode loop
+        after spec_launch(n + 1) and before spec_read(n), stage = n."""
+        return job.piece(stage, max_pages=max_pages)
 
     def prefill_step(self, items: list[PrefillItem | None]) -> list[int | None]:
         """One chunk per DP group (None = idle group), launched and read back (see `prefill_launch`)."""
