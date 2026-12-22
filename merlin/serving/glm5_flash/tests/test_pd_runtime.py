@@ -71,7 +71,8 @@ def test_two_pool_profile_beside_the_colocated_one():
                                     arena_tokens=156 * 2048)
     assert p.decode_layout == "pd_prefill" and (p.slots, p.rows_per_group, p.kda_snaps) == (9, 8, 16)
     assert d == dataclasses.replace(S.PROFILES["AGENTX_UC_C32_D"], name=PDD, numa_place=True, spec_rows=(16, 24),
-                                    rows_per_group=6, slots=7)
+                                    rows_per_group=6, slots=7,
+                                    dsa_cp_fuse=2, dsa_cp_fuse_rows=(16, 24))  # (plan 9 step 3: fuse 2)
     assert d.decode_layout == "pd_decode" and d.arena_tokens == colo.arena_tokens
     assert p.host_tier_gb == colo.host_tier_gb and d.kda_snaps == 0 and d.host_tier_gb == 0  # (D: no prefix cache)
     assert S.kda_snaps(d) == 0 and S.prefix_config(ecfg(PDD), d) is None

@@ -2262,11 +2262,11 @@ def cp_merge_select_ref(g, base_r, cp: int, debug: int = 0):
 
 
 def cp_local_select_qk_ref(q, wts, pkc, base_r, start, cp: int, debug: int = 0):
-    """`dsa_cp_select_nki.cp_local_select_qk_tkg`'s contract in torch: q [B, 32, 128] bf16, wts [B, 32] fp32, pkc [1,
-    Pl, 128] bf16 -> (sel, cand[, sc, pick]): `arena_scores`' expression on the gathered keys, then
-    `cp_local_select_ref(cand=1)`."""
-    B = q.shape[0]
-    s = torch.matmul(q.reshape(1, B * IDX_HEADS, IDX_DIM).float(), pkc.transpose(1, 2).float())
+    """`dsa_cp_select_nki.cp_local_select_qk_tkg`'s contract in torch: q [B, 32, 128] bf16, wts [B, 32] fp32, pkc [R,
+    Pl, 128] bf16 (request j's keys for rows j n .. j n + n - 1, n = B / R) -> (sel, cand[, sc, pick]):
+    `arena_scores`' expression on the gathered keys, then `cp_local_select_ref(cand=1)`."""
+    B, R = q.shape[0], pkc.shape[0]
+    s = torch.matmul(q.reshape(R, B // R * IDX_HEADS, IDX_DIM).float(), pkc.transpose(1, 2).float())
     s = F.relu(s * (IDX_DIM ** -0.5)).view(B, IDX_HEADS, -1)
     sc = (s * wts.view(B, IDX_HEADS, 1)).sum(1)
     out = cp_local_select_ref(sc, base_r, start, cp, debug=debug, cand=1)
@@ -2279,8 +2279,11 @@ CP_SELECT_REF = (cp_local_select_ref, cp_merge_select_ref, cp_local_select_qk_re
 
 
 # Issue #21: the CP decode site fusion level, set per engine from its profile (EngineConfig.dsa_cp_fuse -> `set_cp_fuse`;
-# 2 on the AgentX C1 profiles, 0 elsewhere). It applies only to one-request `cp_decode` calls on the select kernels
-# (B == n: the C1 solo verify and draft sites, `_fuse_level`); every other call runs the unfused site.
+# 2 on the AgentX C1 profiles and the P/D decode pool AGENTX_UC_C32_PD_D, 0 elsewhere). It applies to `cp_decode` calls
+# on the select kernels whose rows are grouped per request (`_fuse_level`): one request's rows (B == n: the C1 solo
+# verify block) at the profile's level, and (glm-agentx-uc-c32 plan 9 step 3) the multi-request verify blocks of the
+# profile's rows (`CP_FUSE_ROWS`: D's 16 / 24 rows = 4 / 6 requests x 4) at level 2 where the scores fit the kernel
+# (`_qk_ok`); every other call runs the unfused site.
 # - 1 (bitwise the unfused site): the local select kernel also emits the merge candidates [B, 2, 512] (score, global
 #   index: `cp_candidates`, the cs / cj gathers + stack), and the 64-head attention kernel builds its gather list, key
 #   mask, open-pool row and tail mask from (sel, keep, base_r, start) (`dsa_decode_nki.dsa_decode_tkg_lse_cp`: in place
@@ -2290,6 +2293,7 @@ CP_SELECT_REF = (cp_local_select_ref, cp_merge_select_ref, cp_local_select_qk_re
 #   exact on the kernel's own scores (round 14's front contract). Only at CP_FUSE_SCORES_MIN_POOLS <= Pl <=
 #   CP_FUSE_SCORES_MAX_POOLS (`_qk_ok`); level 1 below.
 CP_FUSE = 0
+CP_FUSE_ROWS = frozenset()  # plan 9 step 3: the (B, n) multi-request blocks fused at level 2 (`set_cp_fuse` rows)
 CP_FUSE_SCORES_MIN_POOLS = 8192  # device (B 4, cp 8): Pl 1024 / 4096 run 5 / 12 us slower per site than level 1
 CP_FUSE_SCORES_MAX_POOLS = 32768  # the select kernel's limit (the 1,048,576 bucket at cp 8)
 _CP_FUSE_KERNELS = None  # (local + candidates, local with the scores, attention) callers: `cp_fuse_kernels`
@@ -2315,12 +2319,14 @@ def cp_fuse_kernels():
     return _CP_FUSE_KERNELS
 
 
-def set_cp_fuse(level: int) -> None:
-    """Set CP_FUSE (0 / 1 / 2). The engine calls it beside `ARENA_CP`, on every rank before any region is traced; a
-    level >= 1 builds the fused site's kernels then (`cp_fuse_kernels`)."""
-    global CP_FUSE
+def set_cp_fuse(level: int, rows=()) -> None:
+    """Set CP_FUSE (0 / 1 / 2) and CP_FUSE_ROWS (plan 9 step 3: the (B, n) multi-request verify blocks fused at level
+    2; the profile's). The engine calls it beside `ARENA_CP`, on every rank before any region is traced; a level >= 1
+    builds the fused site's kernels then (`cp_fuse_kernels`)."""
+    global CP_FUSE, CP_FUSE_ROWS
     assert level in (0, 1, 2), ("dsa_cp_fuse: 0, 1 or 2", level)
     CP_FUSE = int(level)
+    CP_FUSE_ROWS = frozenset((int(B), int(n)) for B, n in rows)
     if CP_FUSE:
         cp_fuse_kernels()
 
@@ -2345,18 +2351,26 @@ def _cp_select_call(i: int, *args, cp: int, debug: int, cand: int = 0):
     return _cp_select_kernel(i, cand)[2 if B % 2 == 0 else 1](*args, cp=cp, debug=debug)
 
 
-def _fuse_level(fuse: int | None, kern: bool, B: int, n: int) -> int:
-    """Static: the fusion level `cp_decode` runs (fuse None: CP_FUSE): 0 unless the select kernels run (`kern`) on one
-    request's rows (B == n)."""
-    return int(CP_FUSE if fuse is None else fuse) if kern and B == n else 0
+def _fuse_level(fuse: int | None, kern: bool, B: int, n: int, Pl: int = 0) -> int:
+    """Static: the fusion level `cp_decode` runs (fuse None: CP_FUSE): 0 unless the select kernels run (`kern`) on rows
+    grouped per request. One request's rows (B == n, issue #21's solo block): the level. Several requests (B = R n,
+    R > 1; glm-agentx-uc-c32 plan 9 step 3): only a block of the profile's (`CP_FUSE_ROWS`) at level 2 with the scores
+    in the kernel (`_qk_ok`: Pl >= CP_FUSE_SCORES_MIN_POOLS), else 0 (the unfused site; no level 1 there)."""
+    lvl = int(CP_FUSE if fuse is None else fuse)
+    if not kern or B % n:
+        return 0
+    if B == n:
+        return lvl
+    return lvl if lvl >= 2 and (B, n) in CP_FUSE_ROWS and _qk_ok(B, n, Pl) else 0
 
 
 def _qk_ok(B: int, n: int, Pl: int) -> bool:
-    """Static: can `cp_decode` run the in-kernel scores (CP_FUSE 2)? One request per call (B == n: the solo verify
-    block), <= 4 rows per program (the [(row, head), 128] query tile), CP_FUSE_SCORES_MIN_POOLS <= Pl <=
-    CP_FUSE_SCORES_MAX_POOLS (below: slower than the torch scores on device; above: the select kernel's limit)."""
-    return (B == n and (B % 2 == 0 and B // 2 <= 4 or B <= 4)
-            and CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS)
+    """Static: can `cp_decode` run the in-kernel scores (CP_FUSE 2)? Rows grouped per request (B = R n) with <= 4 rows
+    of one request in each program of the LNC2 grid (the [(row, head), 128] query tile; the B 16 verify block of 4
+    requests x 4 rows: 2 requests per program), CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS (below:
+    slower than the torch scores on device; above: the select kernel's limit)."""
+    Bp = B // 2 if B % 2 == 0 else B  # one program's rows (`_cp_select_call`: the grid is 1 for an odd B)
+    return B % n == 0 and min(n, Bp) <= 4 and CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS
 
 
 _DECODE_LSE_CP_OVERRIDE = None  # test hook: fn(q_lat, lat_rows, sel, keep, base_r, start, cp=) -> (o_lat, stats)
@@ -2515,7 +2529,7 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     tp_rank [B], start [B] -> o [B, Hl, 256] (this rank's heads). ag / rs: the TP all-gather / reduce-scatter (sum)
     along dim 0, rank order. select (None: CP_SELECT) / fill (None: -inf, the empty candidate slots' score): the
     self-test `dsa_cp_decode_select` passes them (route "nki" vs "torch", fill -FLT_MAX); no module state switches.
-    fuse (None: CP_FUSE; issue #21; 0 / 1 / 2), on one request's rows with the select kernels (`_fuse_level`): 1: the
+    fuse (None: CP_FUSE; issue #21; 0 / 1 / 2), on request-grouped rows with the select kernels (`_fuse_level`): 1: the
     candidates come from the local kernel and the attention kernel builds its own arguments (the empty slots' score is
     then -inf whatever `fill`: the merge kernel takes validity from the index), bitwise the unfused path; 2: also the
     scores in the local kernel (`_qk_ok` shapes; selection exact on the kernel's scores). Level 0 traces the unfused
@@ -2527,18 +2541,25 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     Pl = n_loc * PK_PAGE
     pbase_tok = torch.div(base, stripe(cp), rounding_mode="floor") * ARENA_PAGE  # the extent's first physical token
     kern = cp_select_uses_kernel(B, Pl, cp, select)  # uc-c1 plan 5 (static)
-    lvl = _fuse_level(fuse, kern, B, n)  # issue #21 (static)
+    lvl = _fuse_level(fuse, kern, B, n, Pl)  # issue #21 (static); plan 9 step 3: multi-request blocks by profile
     fz = lvl >= 1
     qk = lvl >= 2 and _qk_ok(B, n, Pl)
     sc = None if qk else arena_scores(q_idx, wts, pk, pbase_tok, Pl, n)  # [B, Pl] this rank's pools
     gidx = cp_local_pool_index(n_loc, rank, cp)  # [B, Pl]
     nvis = torch.div(start + 1, KPOOL, rounding_mode="floor")
     if qk:  # the scores in the local select kernel too
-        pkc = arena_pk_ctx(pk, pbase_tok[:1], Pl)  # [1, Pl, 128] bf16
-        out = _cp_select_call(2, q_idx.to(torch.bfloat16), wts, pkc, base_r, start, cp=cp, debug=int(debug))
-        sel, cand = out[0], out[1]
-        sc = out[2] if debug else None
-        lsel = out[3] > 0 if debug else None
+        if B == n:  # one request (issue #21's solo block: the parent revision's gather)
+            pkc = arena_pk_ctx(pk, pbase_tok[:1], Pl)  # [1, Pl, 128] bf16
+        else:  # plan 9: request j's keys for its rows j n .. j n + n - 1
+            pkc = arena_pk_ctx(pk, pbase_tok.view(B // n, n)[:, 0], Pl)  # [R, Pl, 128] bf16, one per request
+        chunks = cp_select_row_chunks(B)  # plan 9 step 3: a call per <= 16-row chunk (24 rows: 16 + 8), whole requests
+        assert all(i % n == 0 and j % n == 0 for i, j in chunks), ("fused select chunks split a request", B, n, chunks)
+        qb = q_idx.to(torch.bfloat16)
+        outs = [_cp_select_call(2, *_row_chunk((qb, wts), i, j, B), pkc if (i, j) == (0, B) else pkc[i // n:j // n],
+                                *_row_chunk((base_r, start), i, j, B), cp=cp, debug=int(debug)) for i, j in chunks]
+        sel, cand = _cat_rows([o[0] for o in outs]), _cat_rows([o[1] for o in outs])
+        sc = _cat_rows([o[2] for o in outs]) if debug else None
+        lsel = _cat_rows([o[3] for o in outs]) > 0 if debug else None
     elif fz:  # the local select kernel with the merge candidates
         out = _cp_select_call(0, sc, base_r, start, cp=cp, debug=int(debug), cand=1)
         sel, cand = out[0], out[1]

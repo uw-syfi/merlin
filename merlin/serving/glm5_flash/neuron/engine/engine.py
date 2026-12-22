@@ -921,7 +921,9 @@ class Engine:
         assert cp in (1, ecfg.tp), ("the CP stripe width must equal the attention TP group (rank encoding, the TP "
                                     "collectives of the merge and combine)", cp, ecfg.tp)
         dsa.ARENA_CP = cp  # AgentX stage 3a (every rank the same value before any region is traced)
-        dsa.set_cp_fuse(int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) if cp > 1 else 0)  # issue #21 (the profile's level)
+        dsa.set_cp_fuse(int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) if cp > 1 else 0,  # issue #21 (the profile's level)
+                        rows=tuple((B, ecfg.spec_n) for B in getattr(ecfg, "dsa_cp_fuse_rows", ()) or ()) if cp > 1
+                        else ())  # plan 9 step 3: the profile's multi-request verify sites at level 2
         if ecfg.arena_tokens:  # plan 7: the served union / fused-front arena prefill kernels (none without an arena)
             dsa.prefill_long_kernels()
         self.cp = cp

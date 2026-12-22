@@ -170,6 +170,11 @@ class Profile:
     # site fusion"): 0 the unfused site; 2 on the AgentX C1 profiles, whose every verify step is solo (14 one-request
     # sites per step). It applies to one-request sites on the CP-striped arena only.
     dsa_cp_fuse: int = 0
+    # glm-agentx-uc-c32 plan 9 step 3: the verify row buckets whose multi-request sites (spec_n rows per request) also
+    # run level 2 with the indexer scores in the select kernel, at local pool counts >= dsa.CP_FUSE_SCORES_MIN_POOLS
+    # (unfused below); each has startup self-test cases (`selftest.cp_decode_fuse_cases`). Empty: one-request sites
+    # only.
+    dsa_cp_fuse_rows: tuple = ()
     # The routed experts' FP8 weight scales (EngineConfig.expert_scales -> `moe.shard_ffn`; /config.expert_scales and
     # /config.dtype report it): "block" = the checkpoint's 128x128 block scales; "channel" = re-encoded once at load to
     # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
@@ -394,9 +399,16 @@ AGENTX_UC_PD_P_ARENA_PAGES = 156
 AGENTX_UC_PD_D_SEATS = 6
 PROFILES["AGENTX_UC_C32_PD_P"] = replace(PROFILES["AGENTX_UC_PD_PREFILL"], name="AGENTX_UC_C32_PD_P", numa_place=True,
                                          arena_tokens=AGENTX_UC_PD_P_ARENA_PAGES * 2048)
+# glm-agentx-uc-c32 plan 9 step 3: D's 16- and 24-row verify sites (4 / 6 requests x 4 rows) run the fused CP decode
+# site with the indexer scores in the select kernel (level 2) from Pl 8192 (the 262,144 bucket) up; j61: the
+# colocated 16-row step at 1M 75.6 -> 62.6 ms. Only D: the P pool, the C1 profiles and the plain-decode sites stay as
+# they were.
+AGENTX_UC_PD_D_CP_FUSE = 2
+AGENTX_UC_PD_D_CP_FUSE_ROWS = (16, 24)
 PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGENTX_UC_C32_PD_D", numa_place=True,
                                          spec_rows=(16, 24), rows_per_group=AGENTX_UC_PD_D_SEATS,
-                                         slots=AGENTX_UC_PD_D_SEATS + 1)
+                                         slots=AGENTX_UC_PD_D_SEATS + 1, dsa_cp_fuse=AGENTX_UC_PD_D_CP_FUSE,
+                                         dsa_cp_fuse_rows=AGENTX_UC_PD_D_CP_FUSE_ROWS)
 PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
 PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
@@ -628,6 +640,8 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
                         dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
+                        dsa_cp_fuse_rows=tuple(prof.dsa_cp_fuse_rows) if prof.arena_tokens and prof.arena_cp > 1
+                        and prof.dsa_cp_fuse >= 2 and MTP_K == 3 else (),  # plan 9 step 3 (k 3: the self-tested blocks)
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
                         small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales, **l64)
 
