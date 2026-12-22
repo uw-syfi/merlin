@@ -733,9 +733,11 @@ def p_drops(a, c, layout: dict | None = None, rounds: int = D_ROUNDS, arms=D_ARM
     For a mismatch (`check`): the failing conditions, the differing bytes against the reference (in all, per area, the
     first one's place: `slice_diff`), the reference taken again at once and the slice read again after it
     (`mismatch_verdict`). W3's waves are compared apart: wave 1 once its copy landed (before W3's wave 2 and its join)
-    and again at the end, wave 2 (with the rings and KDA state) at the end. -> on rank 0 `drops_summary`; None
-    elsewhere. layout: kind -> (n, first logical page) (None: `drops_layout`); c.gather: every rank's value in rank
-    order (worker.replica_gather)."""
+    and again at the end, wave 2 (with the rings and KDA state) at the end. A phase whose extents reuse an earlier
+    phase's space starts after every rank checked that phase (a P step's collectives, or `c.gather` as a barrier):
+    without it (j97, j99) a faster rank's 0xA5 fill of its W3 / K3 slice landed on a slower rank's M2 / K2 / W3 slice
+    before its check. -> on rank 0 `drops_summary`; None elsewhere. layout: kind -> (n, first logical page) (None:
+    `drops_layout`); c.gather: every rank's value in rank order (worker.replica_gather)."""
     import types
 
     from merlin.serving.glm5_flash.service import pd_xfer
@@ -878,6 +880,7 @@ def p_drops(a, c, layout: dict | None = None, rounds: int = D_ROUNDS, arms=D_ARM
             check(m2, xm2, arm, rd)
             w3, k3 = new("W", "W3"), new("K", "K3")  # S4
             ready()
+            c.gather(None)  # (j99: W3's extent reuses K2's and M2's space: every rank has checked them first)
             xw3 = event(w3)  # (its wave 1 at the event, wave 2 at the next pump)
             for f in list(x.flight):  # (wave 1's copy landed: the next pump's `_reap` joins it, so k3 fits)
                 if f["fut"] is not None:
@@ -888,6 +891,7 @@ def p_drops(a, c, layout: dict | None = None, rounds: int = D_ROUNDS, arms=D_ARM
             check(w3, xw3, arm, rd)
             waves.append(dict(arm=arm, round=rd, rid=w3[g].rid, rank=rank, wave1_landed=landed,
                               wave1_final=wave_diff(xw3[g], 0), wave2_final=wave_diff(xw3[g], 1)))
+            c.gather(None)  # (j99: K3's extent reuses W3's space: every rank has checked W3 first)
             xk3 = event(k3)  # (k3's own event: launched there, in w3's checked space)
             check(k3, xk3, arm, rd)
             m4 = new("M", "M4")  # S3
