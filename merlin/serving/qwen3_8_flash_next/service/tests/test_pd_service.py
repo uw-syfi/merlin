@@ -241,11 +241,14 @@ def test_client_disconnect_cancels_and_frees(service):
         buf += s.recv(65536)
     s.close()
     for _ in range(40):
-        router = service.router(0.5)["replicas"][0]["stats"]["router"]
+        # the default settle, as every other read here: the router pushes its statistics on a leader's emit, at
+        # least STATS_PUSH_S (0.5 s) after its last push, so a 0.5 s read could still return the push from before
+        # this request (inflight 0, cancels 0) and end this loop
+        router = service.router()["replicas"][0]["stats"]["router"]
         if router["inflight"] == 0:
             break
     assert router["inflight"] == 0 and router["arena"]["used_units"] == 0, router
-    assert router["counters"]["cancels"] >= 1
+    assert router["counters"]["cancels"] >= 1, router
     toks, _ = service.generate("after", prompt_of(601, 100), 5)  # still serving
     assert toks == pd_expected(prompt_of(601, 100), 5)
 
