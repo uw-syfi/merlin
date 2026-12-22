@@ -1732,11 +1732,11 @@ def test_threaded_export_drop_waits_before_release(monkeypatch, site):
         ar.close()
 
 
-def test_pdrop_probe_forces_every_site_on_cpu_pools(monkeypatch):
-    """Plan 37's device probe (bench/pd_loopback.py `p_drops`, the job's `--pdrop 1`) on a CPU pool rank (the device
-    record's regions, eager; no P step): at the cap of one unit and the tail per wave, its records (M one page per
-    rank, K the largest one-wave record, W two waves) force every drop site once per round, as planned (S2's mean
-    record launched ahead and its cap-size one not), and every record it exports equals the blocking export."""
+def _pdrop_cpu(monkeypatch, rounds=2, corrupt=None):
+    """Plan 37's device probe (bench/pd_loopback.py `p_drops`, the job's `--pdrop 1`) on one CPU pool rank (the device
+    record's regions, eager; no P step) at the cap of one unit and the tail per wave: M one page on this rank, K the
+    largest one-wave record (2 pages), W two waves of one unit (4 pages). corrupt(slc, gathered): called after each
+    wave's copy (a test's fault). -> (rank 0's summary, the geometry)."""
     from merlin.serving.glm5_flash.bench import pd_loopback as LB
 
     ar = pd_xfer.Arena.create(8 << 20 << 4, "pd_test_pdrop")
@@ -1747,20 +1747,98 @@ def test_pdrop_probe_forces_every_site_on_cpu_pools(monkeypatch):
         x = pd_xfer.RankXfer(eng, e, 0, lambda *_: None, arenas=[ar])
         unit, ring_kda = x.rec.export_unit_bytes()
         monkeypatch.setattr(pd_xfer, "EXPORT_CAP", unit + ring_kda)  # (one unit and the tail per wave)
+        if corrupt is not None:
+            orig = pd_xfer.copy_wave
+
+            def copy(rec, slc, ctx, gathered, clock=time.perf_counter):
+                r = orig(rec, slc, ctx, gathered, clock)
+                corrupt(slc, gathered)
+                return r
+
+            monkeypatch.setattr(pd_xfer, "copy_wave", copy)
         pg = pd_xfer.PAGE
         layout = {"M": (2 * pg - 2, 12), "K": (4 * pg - 2, 8), "W": (8 * pg - 2, 0)}  # (1, 2 and 4 pages on rank 0)
         assert {k: x.export_plan(n)[0] for k, (n, _) in layout.items()} == {"M": 1, "K": 1, "W": 2}
         c = types.SimpleNamespace(ecfg=e, eng=eng, rank=0, log=lambda *_: None, gather=lambda v: [v], arenas=[ar])
-        out = LB.p_drops(types.SimpleNamespace(nodes="0"), c, layout=layout, rounds=2)
+        return LB.p_drops(types.SimpleNamespace(nodes="0"), c, layout=layout, rounds=rounds), x.rec.x.geom
     finally:
         ar.close()
-    assert out["verdict"] == "PASS" and out["bitwise"] == dict(records=10, expected=10, mismatches=[]), out
-    assert out["forced"] and out["s2_ahead_as_planned"]
-    for site, key in (("S1", "cancel"), ("S2", "event"), ("S4", "pump"), ("S3", "drain")):
-        v = out["sites"][site]
-        assert (v["site"], v["drops"], v["expected"], v["other_sites"], v["wait_ms"]["n"]) == (key, 2, 2, 0, 2), v
+
+
+def test_pdrop_probe_forces_every_site_on_cpu_pools(monkeypatch):
+    """Plan 37's device probe on a CPU pool rank: the control arm launches nothing ahead and drops nothing, the drop
+    arm forces every drop site once per round as planned (S2's mean record launched ahead and its cap-size one not),
+    and every record either arm exports equals the blocking export (W3's waves too, as landed and at the end)."""
+    out, _ = _pdrop_cpu(monkeypatch)
+    assert out["verdict"] == "PASS" and out["mismatches"] == [] and out["w3_waves_dirty"] == [], out
+    for arm, n in (("control", 0), ("drop", 2)):
+        a = out["arms"][arm]
+        assert (a["records"], a["expected"], a["mismatches"], a["forced"], a["s2_ahead_as_planned"]) == (
+            10, 10, 0, True, True), a
+        assert a["w3_waves"] == dict(records=2, wave1_landed_dirty=0, wave1_final_dirty=0, wave2_final_dirty=0)
+        for site, key in (("S1", "cancel"), ("S2", "event"), ("S4", "pump"), ("S3", "drain")):
+            v = a["sites"][site]
+            assert (v["site"], v["drops"], v["expected"], v["other_sites"]) == (key, n, n, 0), (arm, v)
     assert out["totals"]["export_ahead_dropped"] == 8 and out["rank0"]["export_drop_wait_s"] > 0
-    assert [r[4] for r in out["export_log_rank0"]] == [False] * 10  # (every record exported at its own event)
+    assert [r[4] for r in out["export_log_rank0"]] == [False] * 20  # (every record exported at its own event)
+
+
+def test_pdrop_probe_diagnoses_a_corrupted_record(monkeypatch):
+    """Plan 37 (j97's follow-up) on a CPU pool rank, three faults as copies land: one byte of the first W3's wave 2
+    (page 3, layer 1, latent element 3), one of the next M record's rings, and the next K record's page 1 replaced by
+    its page 0 (a wrong page gathered). Each mismatch names its arm, round, phase, rid, kind and rank, the failing
+    condition (the digest), its differing bytes and their first place, the page it holds (none of the reference's, or
+    reference page 0), and the verdict "export wrong" (the reference taken again equals the first one, the slice read
+    again still differs); W3's wave 1 is clean as landed and at the end, its wave 2 is not; the references are
+    repeatable and unchanged at the end; the verdict function covers its other outcomes."""
+    from merlin.serving.glm5_flash.bench import pd_loopback as LB
+
+    hits = []
+
+    def corrupt(slc, gathered):
+        kinds, u = [un[0] for un, _, _ in gathered], slc.a.u8()
+        if slc.npages() == 4 and "kda" in kinds and not hits:  # (W: its wave 2 carries the KDA state)
+            u[slc.off + slc.g.page_off(3) + 2 * (slc.g.layer_elems + 3)] ^= 0x01
+            hits.append(("W", slc.rid()))
+        elif slc.npages() == 1 and len(hits) == 1 and slc.rid() > hits[0][1]:  # (the next M record: its rings)
+            u[slc.off + slc.g.ring_off + 7] ^= 0x10
+            hits.append(("M", slc.rid()))
+        elif slc.npages() == 2 and len(hits) == 2:  # (the next K record: page 1 holds its page 0)
+            p0, p1, n = slc.off + slc.g.page_off(0), slc.off + slc.g.page_off(1), slc.g.page_bytes
+            u[p1:p1 + n] = u[p0:p0 + n].clone()
+            hits.append(("K", slc.rid()))
+
+    out, geom = _pdrop_cpu(monkeypatch, corrupt=corrupt)
+    assert [h[0] for h in hits] == ["W", "M", "K"] and out["verdict"] == "FAIL"
+    mm = {m["rid"]: m for m in out["mismatches"]}
+    assert sorted(mm) == sorted(h[1] for h in hits), out["mismatches"]
+    w, m, k = (mm[h[1]] for h in hits)
+    assert (w["arm"], w["round"], w["phase"], w["kind"], w["rank"], w["group"]) == ("control", 0, "W3", "W", 0, 0)
+    assert (w["fail"], w["n_diff"], w["verdict"]) == (["digest"], 1, "export wrong") and w["areas"].keys() == {"pages"}
+    assert w["first"] == dict(off=geom.page_off(3) + 2 * (geom.layer_elems + 3), area="pages", page=3, unit=1,
+                              layer=1, part="latent", row=0)
+    assert w["page"] == dict(same_as_ref_page=None, zero=False, scribble=False) and 0 <= w["n_scribble"] <= 1
+    assert w["retaken_eq_ref"] and not w["retaken_eq_export"] and w["reread_eq_first"] and not w["reread_eq_ref"]
+    assert len(bytes.fromhex(w["sample"]["export"])) == 16 and w["sample"]["export"] != w["sample"]["ref"]
+    assert (m["phase"], m["kind"], m["fail"], m["n_diff"], m["verdict"]) == ("M4", "M", ["digest"], 1, "export wrong")
+    assert m["first"] == dict(off=geom.ring_off + 7, area="rings", layer=0) and "page" not in m
+    assert (k["arm"], k["round"], k["phase"], k["fail"], k["verdict"]) == ("control", 1, "K2", ["digest"],
+                                                                           "export wrong")
+    assert k["first"]["area"] == "pages" and k["first"]["page"] == 1 and k["page"]["same_as_ref_page"] == 0
+    assert 0 < k["n_diff"] <= geom.page_bytes
+    a = out["arms"]["control"]
+    assert a["mismatches"] == 3 and a["by_phase"] == {"W3": 1, "M4": 1, "K2": 1}
+    assert a["by_verdict"] == {"export wrong": 3} and a["by_page_identity"] == {"no ref page": 1, "other ref page": 1}
+    assert a["w3_waves"] == dict(records=2, wave1_landed_dirty=0, wave1_final_dirty=0, wave2_final_dirty=1)
+    (dirty,) = out["w3_waves_dirty"]
+    assert dirty["rid"] == w["rid"] and dirty["wave2_final"]["first"] == w["first"]
+    assert out["arms"]["drop"]["mismatches"] == 0
+    assert out["references"] == dict(not_repeatable=[], changed_by_the_end=[])
+    V = LB.mismatch_verdict
+    assert V(["tail"], b"e", b"e", b"e", b"e") == "header only (payload equal)"
+    assert V(["digest"], b"e", b"r", b"x", b"r") == "export landed late"
+    assert V(["digest"], b"e", b"r", b"e", b"e") == "reference wrong"
+    assert V(["digest"], b"e", b"r", b"x", b"e") == "state changed"
 
 
 def test_router_written_deadline_fails_closed(monkeypatch):
