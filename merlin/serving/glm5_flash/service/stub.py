@@ -116,8 +116,8 @@ class StubEngine:
                                 ar.pop(p * 2048 + t, None)
                             else:
                                 ar[p * 2048 + t] = v
-                elif kind == "fill_snap":
-                    self.kstate[(g, op[2])] = self.host.pop(op[1])["snap"]
+                elif kind == "fill_snap":  # (read: the entry is kept until its "hdrop", as the engine's)
+                    self.kstate[(g, op[2])] = self.host[op[1]]["snap"]
                 elif kind == "hdrop":  # (one store for every group here, unlike a rank's: the self-test's round
                     self.host.pop(op[1], None)  # trip drops the same entry ids in each group)
                 else:

@@ -4005,15 +4005,18 @@ def determinism_cases(eng, ecfg, rank: int, log, gather, admit=None, fb=None) ->
     def case_host(n, src, B_, full, ref_out, detail) -> bool:
         """glm-agentx-uc-c32 plan 2 (host tier), in determinism_reuse: (1) A's pages (slot 2) and its KDA snapshot
         (snapshot slot 1) spilled to the host and filled into slot 4's pages and KDA slot (the reload path of a host
-        hit), then B at start T in slot 4: streams and ids bitwise the reference's; (2) at the largest page count per
-        launch (HOST_PAGES physical pages per rank), HOST_RT_CHUNKS chunks in one run_ops (j10: a many-chunk reload
-        ran out of HBM): slots 1-4's pages -> host -> the arena's last pages -> host again, bitwise equal to the first
-        copy (the last pages are restored)."""
+        hit), then B at start T in slot 4: streams and ids bitwise the reference's; plan 8 (a reload keeps the host
+        entry): slot 4 overwritten (B prefilled at 0), filled again from the same host entry, then B at start T again:
+        bitwise the reference's too, and the entry freed by its hdrop; (2) at the largest page count per launch
+        (HOST_PAGES physical pages per rank), HOST_RT_CHUNKS chunks in one run_ops (j10: a many-chunk reload ran out
+        of HBM): slots 1-4's pages -> host -> the arena's last pages -> host again, bitwise equal to the first copy
+        (the last pages are restored)."""
         H = -11
         dst = tuple(det_base(4) // 2048 + i for i in range(n))
+        fill = ([("fill", H, c, dst[i:i + 4]) for c, i in enumerate(range(0, n, 4))]
+                + [("fill_snap", H, ecfg.kslot(4, 0))])
         ops = ([("spill", H, c, src[i:i + 4]) for c, i in enumerate(range(0, n, 4))] + [("spill_snap", H, 1)]
-               + [("fill", H, c, dst[i:i + 4]) for c, i in enumerate(range(0, n, 4))]
-               + [("fill_snap", H, ecfg.kslot(4, 0))])
+               + fill)
         eng.run_ops([list(ops) for _ in range(dp)])
         if admit is not None:
             for g in range(dp):
@@ -4021,7 +4024,24 @@ def determinism_cases(eng, ecfg, rank: int, log, gather, admit=None, fb=None) ->
         host_out = det_step_outputs(eng, pf_host(4, T, B_, full))
         clean.discard(4)
         ok = det_same(ref_out, host_out)
-        detail.update(host_reload_equal=ok, host_ids=host_out[1])
+        # plan 8: the second reload of the kept entry, into slot 4 overwritten first (its pages [0, T) and KDA state
+        # then hold B's prefix, not A's: only the fill restores A)
+        other = B_ + [det_token(0, 4)]
+        if admit is not None:
+            for g in range(dp):
+                admit(g, 4, other)
+        det_step_outputs(eng, pf_host(4, 0, B_, other))
+        eng.run_ops([list(fill) for _ in range(dp)])
+        eng.run_ops([[("hdrop", H)] for _ in range(dp)])  # (its own run_ops: the CPU stub keeps one store for all groups)
+        if admit is not None:
+            for g in range(dp):
+                admit(g, 4, full, T)
+        refill_out = det_step_outputs(eng, pf_host(4, T, B_, full))
+        refill_ok = det_same(ref_out, refill_out)
+        kept_left = H in getattr(eng, "host", {})
+        detail.update(host_reload_equal=ok, host_ids=host_out[1], host_refill_equal=refill_ok,
+                      host_refill_ids=refill_out[1], host_kept_freed=not kept_left)
+        ok = ok and refill_ok and not kept_left
         cp = gran // 2048
         tot = arena // 2048
         from .prefix_cache import HOST_PAGES

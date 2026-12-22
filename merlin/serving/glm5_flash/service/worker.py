@@ -248,12 +248,12 @@ def warmup(eng, ecfg, link, log, fb=_DEFAULT):
             from .prefix_cache import HOST_PAGES
 
             cp = int(getattr(ecfg, "arena_cp", 1) or 1)
-            for rep in (0, 1):  # (a round trip of the empty arena's first pages: the same bits written back)
-                t0 = time.perf_counter()
+            for rep in (0, 1):  # (a round trip of the empty arena's first pages: the same bits written back; the
+                t0 = time.perf_counter()  # fill_snap keeps the host entry (plan 8), the hdrop frees it)
                 for k in range(1, HOST_PAGES + 1):
                     pages = tuple(range(k * cp))
                     eng.run_ops([[("spill", -1, 0, pages), ("fill", -1, 0, pages), ("spill_snap", -1, 0),
-                                  ("fill_snap", -1, 0)] for _ in range(ecfg.dp)], sync=True)
+                                  ("fill_snap", -1, 0), ("hdrop", -1)] for _ in range(ecfg.dp)], sync=True)
                 dt = time.perf_counter() - t0
                 if rep:
                     timing["host_tier_ops"] = round(dt * 1e3, 2)

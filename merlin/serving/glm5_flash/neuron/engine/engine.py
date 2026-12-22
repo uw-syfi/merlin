@@ -1639,8 +1639,10 @@ class Engine:
             gc_, gs_ = self._compiled("kda_gather", r_kda_gather)(convs, ssms, self._i32([op[2]]))
             self.host.setdefault(op[1], {})["snap"] = (gc_.cpu(), gs_.cpu())
             return None
-        assert kind == "fill_snap", op  # host snapshot -> the request's KDA slot; the entry is consumed
-        hc, hs = self.host.pop(op[1])["snap"]
+        # host snapshot -> the request's KDA slot. Plan 8: read only, the entry is kept for later reloads (only "hdrop"
+        # frees it): .to(dev) copies it, and the scatter writes the device pools only
+        assert kind == "fill_snap", op
+        hc, hs = self.host[op[1]]["snap"]
         a, gc_, gs_ = self._i32([op[2]]), hc.to(self.dev), hs.to(self.dev)
         rt.wait(self._compiled("kda_fill", r_kda_scatter)([self.conv[L] for L in kda], [self.ssm[L] for L in kda],
                                                           a, gc_, gs_))
