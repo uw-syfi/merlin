@@ -593,6 +593,40 @@ def test_e2e_tp4_v27_vs_unsharded_qsa_prefill(case_name, C, T, window, starts, n
 
 
 # ----------------------------------------------------------------------------- 8b. Engine config & program wiring
+def test_engine_config_and_program_v27_wiring():
+    """The 200M prefill kernel set (service/profiles.py PD_PREFILL_200M_IMPLS over engine/config.py PD_PREFILL_IMPLS,
+    whose P/D default stays the window path) selects V2.7 (qsa_front / qsa_back "chunk_v27", qsa_prefill_attn
+    "union_v27"); `EngineConfig` validation and `program.build_stages` stage generation for V2.7 Hybrid."""
+    import types
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import config as eng_cfg
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as eng_prog
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PD_PREFILL_200M_IMPLS
+
+    imp_def = eng_cfg.PD_PREFILL_IMPLS
+    assert imp_def["qsa_front"] == "kv_once" and imp_def["qsa_prefill_attn"] == "union_pd"
+    imp_v27 = dict(imp_def, **dict(PD_PREFILL_200M_IMPLS))
+    assert imp_v27["qsa_front"] == "chunk_v27" and imp_v27["qsa_back"] == "chunk_v27"
+    assert imp_v27["qsa_prefill_attn"] == "union_v27"
+
+    ecfg = eng_cfg.EngineConfig(
+        layers=(3,), world=16, tp=4, ep=16, dp_mode="split",
+        tp_collective="reduce_scatter_all_gather", kv_shards=2,
+        prefill_varlen="window", prefill_window=512, prefill_buckets=(2048,),
+        context_buckets=(2048, 16384, 65536, 131072, 262144),
+        impls=imp_v27, granularity="layer", union_pad_rows=True,  # the 200M prefill pools' pad-row mask
+    )
+    cfg = types.SimpleNamespace(hidden_size=2560, hc_count=4, rms_norm_eps=1e-6)
+    dummy_w = {"layers": {3: {"kind": "qsa"}}}
+    for gran in ("layer", "op"):
+        ecfg_g = eng_cfg.EngineConfig(**{**ecfg.to_dict(), "granularity": gran})
+        st = eng_prog.build_stages(ecfg_g, cfg, dummy_w, "prefill")
+        names = [s.name for s in st]
+        if gran == "op":
+            assert "L3.qsa_proj" in names and "L3.qsa_select" in names and "L3.qsa_back" in names
+        else:
+            assert "L3.qsa_front" in names and "L3.qsa_back" in names
+        back_st = next(s for s in st if s.name == "L3.qsa_back")
+        assert "seq_end" in back_st.reads
 
 
 # ----------------------------------------------------------------------------- 9. Static AST SDK 2.33 invariants

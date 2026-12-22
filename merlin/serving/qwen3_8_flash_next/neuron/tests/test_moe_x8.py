@@ -285,6 +285,122 @@ def test_after_records_bitwise():
     assert out.dtype == torch.bfloat16 and torch.equal(out.view(torch.int16), pay.view(torch.int16))
 
 
+def _x8_ecfg(impl):
+    from merlin.serving.qwen3_8_flash_next.neuron.tests import test_moe_esplit_pd as TPD
+
+    e = TPD._ecfg()
+    e.impls["moe_routed"] = impl
+    return e
+
+
+X8_ARM = ["moe_router", "all_gather", "all_gather", "moe_map", "moe_experts", "reduce_scatter", "moe_shared",
+          "moe_epilogue"]
+
+
+def test_x8_stages_take_a_region_of_their_own():
+    """IMPL8's block: K1 v2, the records' gather, the payload's gather (after the records'), K2 v2, es_dr8, the
+    reduce-scatter; one region per layer at "layer" granularity (one layer's three kernels: K1 v2 / K2 v2 / es_dr8
+    replace K1 / K2 / es_dr one for one), one template; refused at "step"."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as PG
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd as A
+    from merlin.serving.qwen3_8_flash_next.neuron.tests import test_moe_esplit_pd as TPD
+
+    e = _x8_ecfg(A.IMPL8)
+    assert A.uses(e) and A.uses_x8(e) and not A.uses_x8(_x8_ecfg(A.IMPL))
+    b = PG._Builder(e, TPD.CFG, "prefill")
+    b.moe_prefill("L0", 0, 1)
+    b.moe_prefill("L1", 1, 1)
+    assert [s.kind for s in b.st] == X8_ARM * 2
+    names = [s.name for s in b.st[:6]]
+    assert names == [f"L0.moe.{k}" for k in ("router", "rec_ag", "ag", "map", "experts", "rs")], names
+    st = {s.name: s for s in b.st}
+    assert "L0.moe.rec_g" in st["L0.moe.ag"].reads and "L0.moe.rows8" in st["L0.moe.experts"].reads
+    assert "L0.moe.rows8" not in st["L0.moe.map"].reads  # K2 v2 needs only the records
+    regs = PG.group_regions(b.st, "layer", final_outputs=("L0.my", "L1.my"))
+    assert [len(r.stages) for r in regs] == [len(X8_ARM)] * 2 and regs[0].sig == regs[1].sig
+    assert sum(s.kind in ("moe_router", "moe_map", "moe_experts") for s in regs[0].stages) == 3
+    A.check_regions(regs)
+    with pytest.raises(ValueError, match="esplit kernels"):
+        A.check_regions(PG.group_regions(b.st, "step", final_outputs=("L1.my",)))
+
+
+def test_x8_world_block_threads_bitwise(monkeypatch):
+    """8 ranks in threads, program stages as the engine runs them: IMPL8's block (K1 v2 = the XLA router's records +
+    x8_payload_ref; K2 v2 = the records passed through; es_dr8 = the x8pc emulation on the gathered payload's
+    decoded rows) == IMPL's block (es_dr = the same emulation on x8_payload_ref of its gathered BF16 rows), each
+    rank's {L}.my bit for bit; the gathered payload == x8_payload_ref of the gathered rows."""
+    import threading
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as PG
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd as A
+    from merlin.serving.qwen3_8_flash_next.neuron.tests import test_moe_esplit_pd as TPD
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_prefill_seq_parallel import Group
+
+    W, S, T, EL, Hs = TPD.WORLD, TPD.S, TPD.T, TPD.EL, TPD.H
+    gate = TPD._gate()
+    ws = [TPD._rank_weights(r, gate) for r in range(W)]
+    wpc_of = {r * EL: ws[r][1] for r in range(W)}
+
+    def emu(q, Asc, tabs, w):  # the rank's routed experts from the decoded payload (q, A): x = q A exactly
+        tw, tid = P.unpack_records(tabs[0])
+        es = int(w["f_e0"].reshape(-1)[0])
+        y = E.routed_pc_reference((q * Asc[:, None]).to(torch.bfloat16), tw, tid, wpc_of[es], es).to(torch.bfloat16)
+        out = torch.full((T + 2 * 128, Hs), 7.0, dtype=torch.bfloat16)
+        out[E.out_rows(torch.arange(T), T, W)] = y
+        return out
+
+    def route(x_own, w):
+        tw, tid, _ = TPD._router(x_own, w["f_gate_t"].t())
+        return P.pack_records(tw, tid)
+
+    monkeypatch.setattr(A, "route", route)
+    monkeypatch.setattr(A, "route8", lambda x_own, w: (route(x_own, w), P.x8_payload_ref(x_own)))
+    monkeypatch.setattr(A, "tables", lambda rec, w, world, variant="k2": (rec,) + tuple(torch.zeros(1) for _ in range(6)))
+    monkeypatch.setattr(A, "experts", lambda rows, w, tabs: emu(*P.x8_decode(P.x8_payload_ref(rows), Hs), tabs, w))
+    monkeypatch.setattr(A, "experts8", lambda rows8, w, tabs: emu(*P.x8_decode(rows8, Hs), tabs, w))
+
+    x = torch.randn(T, Hs, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16)
+    x[3] = 0
+    live = torch.ones(T)
+    live[T - S:] = 0.0
+    outs = {}
+    for impl in (A.IMPL, A.IMPL8):
+        world = Group(range(W))
+        tls = threading.local()
+        monkeypatch.setattr(PG, "_all_gather", lambda t, scope="tp": world.all_gather(tls.rank, t))
+        monkeypatch.setattr(PG, "_reduce_scatter", lambda t, scope="world": world.reduce_scatter(tls.rank, t))
+        b = PG._Builder(_x8_ecfg(impl), TPD.CFG, "prefill")
+        b.moe_prefill("L0", 0, 1)
+        out, errs = {}, []
+
+        def rank_main(r):
+            tls.rank = r
+            try:
+                env = {"L0.mx": x[r * S:(r + 1) * S].clone(), "w.L0.moe": ws[r][0], "moe_live": live.clone(),
+                       "positions": torch.arange(S * TPD.TP), "tp_rank": torch.tensor([r % TPD.TP])}
+                for s in b.st:
+                    assert all(k in env for k in s.reads), (s.name, [k for k in s.reads if k not in env])
+                    s.fn(env)
+                    assert all(k in env for k in s.writes), s.name
+                out[r] = env
+            except Exception as e:  # noqa: BLE001 - reported below
+                errs.append((r, repr(e)))
+                world.bar.abort()
+
+        th = [threading.Thread(target=rank_main, args=(r,)) for r in range(W)]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        assert not errs, (impl, errs)
+        outs[impl] = out
+    for r in range(W):
+        assert torch.equal(outs[A.IMPL8][r]["L0.my"].view(torch.int16), outs[A.IMPL][r]["L0.my"].view(torch.int16)), r
+        assert torch.equal(outs[A.IMPL8][r]["L0.moe.rows8"].view(torch.int16), P.x8_payload_ref(x).view(torch.int16))
+        assert torch.equal(outs[A.IMPL8][r]["L0.moe.rec"], outs[A.IMPL][r]["L0.moe.rec"])
+    assert float(outs[A.IMPL8][0]["L0.my"].float().abs().mean()) > 0
+
+
 @pytest.mark.parametrize("bad", [None, "k1x8", "k2v2", "es_dr8", "layer8"])
 def test_self_test_x8_glue(monkeypatch, bad):
     """world 1, T 256: the kernels and compile stood in (bitwise consistent); bad: one piece off by one bit -> the

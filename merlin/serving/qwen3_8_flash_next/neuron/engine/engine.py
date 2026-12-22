@@ -36,6 +36,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import head as head_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hc_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as moe_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prefill_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v27 as qsa_v27
@@ -206,6 +207,7 @@ class Engine:
         self.kv_shard = (rank % ecfg.tp) % self.kv_shards
         kvg = make_kv_groups(world, self.kv_shards, rank) if self.kv_shards > 1 else None
         # plan 104: the V2.7 union back's K_PREP_V2 split between a kv_shard's two ranks (its exchange runs over the
+        # TP group: no new group)
         self.prep_pair = qsa_v2.prep_pair_active(ecfg)
         prog.set_groups(tpg, wg, kvg)
         self._tpg = tpg
@@ -261,6 +263,16 @@ class Engine:
             freed = self.host_test_released = decode_pd.release_host_test()  # not needed again (plan 62 residual)
             gc.collect()
             log(f"[rank {rank}] fused MoE self-test host operands released: {freed / 1e9:.2f} GB")
+        elif moe_prefill_v2.uses(ecfg):  # moe_routed fp8_prefill_v24: device self-test on every rank (its checks
+            # hold collectives): K1, K2, the experts and the world block, then the V2.6 arm against v25_ovl_pre_r1
+            assert self.window, "moe_routed fp8_prefill_v24: the varlen window prefill (prefill_varlen 'window')"
+            self.prefill_v2_self_test = moe_prefill_v2.self_test(
+                W["layers"][next(iter(W["layers"]))]["moe"], self.dev, world, rank,
+                max(ecfg.prefill_buckets) // ecfg.tp * world, ag=lambda x: prog._all_gather(x, "world"),
+                rs=lambda x: prog._reduce_scatter(x, "world"), ar=lambda x: prog._all_reduce(x, "world"),
+                log=lambda m: log(f"[rank {rank}] {m}"), v24=moe_prefill_v2.uses_v24(ecfg))
+            freed = self.host_test_released = decode_pd.release_host_test()
+            log(f"[rank {rank}] prefill_v2 MoE self-test host operands released: {freed / 1e9:.2f} GB")
         elif moe_esplit_pd.uses(ecfg):  # plan 55's prefill MoE arm: device self-test at the step's world rows
             # (the window prefill's sequence-parallel slices gathered over the world: 8192 at PD_PREFILL_4C), every
             # rank (its checks hold collectives)
@@ -307,14 +319,15 @@ class Engine:
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
             ssm = next(p for k, p in self.state.pools.items() if k.startswith("gdn_ssm."))
             gdn_ops.fused2_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, B=max(ecfg.decode_buckets),
-                                     L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, log=log)
-        if ecfg.impls.get("gdn_prefill") == "nki_wy":  # plan 40's fused prefill kernel: self-test at the step shape
+                                     L=ecfg.mtp_k + 1, conv_dtype=conv.dtype, ssm_dtype=ssm.dtype, log=log)
+        if ecfg.impls.get("gdn_prefill") in ("nki_wy", "nki_wy_fused"):  # plan 40 / B2: self-test at step shape
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
             conv = next(p for k, p in self.state.pools.items() if k.startswith("gdn_conv."))
             ssm = next(p for k, p in self.state.pools.items() if k.startswith("gdn_ssm."))
             Tp = max(ecfg.prefill_buckets)
             gdn_ops.prefill_wy_window_self_test(gl, gdn_ops.gdn_dims(self.cfg, ecfg.tp), self.dev, T=Tp,
-                                                Tw=self.window or Tp, conv_dtype=conv.dtype, log=log)
+                                                Tw=self.window or Tp, conv_dtype=conv.dtype, ssm_dtype=ssm.dtype,
+                                                impl=ecfg.impls.get("gdn_prefill"), log=log)
         self.g1_self_test = None
         if decode_pd.uses_g1(ecfg):  # plan 46's G1 decode core: device self-test at this engine's batch and pool dtypes
             gl = next(lw["gdn"] for lw in W["layers"].values() if "gdn" in lw)
@@ -398,10 +411,44 @@ class Engine:
         if ecfg.kv_shards > 1 and ecfg.impls.get("qsa_prefill_attn") == "union_pd" and union_c:
             # plan 45's union back (sparse prefill back at C >= UNION_PD_MIN_C): startup self-test at the engine's
             # chunk rows and every union bucket it serves, the two-half buckets in the split form they run in (plan
-            # 60), and the window back's region shape: every window of a step in one region (raises on a mismatch)
+            # 60), and the window back's region shape: every window of a step in one region; with
+            # EngineConfig.union_pad_rows also the pad-row mask (plan 62 (g)) (raises on a mismatch)
             qsa_sh.union_pd_self_test(self.dev, self.window or max(ecfg.prefill_buckets), set(union_c),
                                       compile_fn=rt.compile, log=lambda m: log(f"[rank {rank}] {m}"),
-                                      windows=max(ecfg.prefill_buckets) // self.window if self.window else 1)
+                                      windows=max(ecfg.prefill_buckets) // self.window if self.window else 1,
+                                      kv_dtype=kv_dt, pad_rows=bool(getattr(ecfg, "union_pad_rows", False)))
+        if self.window and ecfg.kv_shards == 2 and ecfg.impls.get("qsa_front") == "chunk_v27" and sparse:
+            # Production Hybrid V2.7 QSA prefill: self-test 16k masked_chunk (if served) + widest hybrid union bucket
+            if any(C < qsa_sh.UNION_PD_MIN_C for C in ecfg.context_buckets if not qsa_sh.dense(C)):
+                qsa_v27.prefill_v27_self_test(self.dev, 2048, T=max(ecfg.prefill_buckets), window=self.window,
+                                              shard=self.kv_shard, compile_fn=rt.compile,
+                                              log=lambda m: log(f"[rank {rank}] {m}"), strict=True,
+                                              kv_dtype=kv_dt, comp_dtype=comp_dt, mode="hybrid")
+            if max(sparse) > 2048:
+                qsa_v27.prefill_v27_self_test(self.dev, max(sparse), T=max(ecfg.prefill_buckets), window=self.window,
+                                              shard=self.kv_shard, compile_fn=rt.compile,
+                                              log=lambda m: log(f"[rank {rank}] {m}"), strict=True,
+                                              kv_dtype=kv_dt, comp_dtype=comp_dt, mode="hybrid")
+        if self.prep_pair and sparse:
+            # plan 104: the pair split of K_PREP_V2 (each rank of a kv_shard the fast pass on its KV head's half of the
+            # windows + one TP all-gather of the rows K_PLAN_V2 reads + the exact fallback re-run on both ranks) bit
+            # for bit the full call: ucnt, every rec row K_PLAN_V2 reads, and K_PLAN_V2 + K_ATTN_V2's (o, m, l), clean,
+            # with an overflow tile per half and with one in half 0 only, at the engine's rows and its largest union
+            # bucket (the widest block table), and
+            # the served composition (the KV head's q gather + the union kernels, whose q stays live across the
+            # pair's all-gather) on (o, m, l) (every rank at once: it holds the collectives; raises on a mismatch)
+            T_pp = max(ecfg.prefill_buckets)
+            union_nl = sorted({C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets
+                               if not qsa_sh.dense(C) and C >= qsa_sh.UNION_PD_MIN_C})
+            W_pp = T_pp // self.window
+            if union_nl and qsa_v2.prep_pair_trim_ok(T_pp, W_pp):
+                qsa_v2.prep_pair_self_test(self.dev, T_pp, self.window, union_nl[-1], self.kv_shard, self.tp_rank,
+                                           prog._ag_tp, q_gather=prog._ag_kv, compile_fn=rt.compile, kv_dtype=kv_dt,
+                                           log=lambda m: log(f"[rank {rank}] {m}"), strict=True)
+            else:
+                log(f"[rank {rank}] plan 104's pair split: no pair shape served "
+                    f"(T {T_pp}, window {self.window}, union groups {union_nl}); every union back keeps the full "
+                    f"K_PREP_V2")
         if ecfg.impls.get("qsa_select") == "nki_radix":
             # startup self-test of the radix select kernel at the widest decode shape (raises on a mismatch)
             qsa_ops.radix_self_test(self.dev, max(ecfg.context_buckets) // qsa_ops.RATIO, compile_fn=rt.compile)
@@ -411,6 +458,10 @@ class Engine:
         # MTP input: target final streams, every row; window mode (pd_mtp): each rank's own rows (its window)
         self.hidden = "hidden.full" if rsag and not self.window else self.last_layer
         self.mtp_hidden = None if self.window else "Lmtp.full" if rsag else "Lmtp.out"  # None: no draft step follows
+        # plan 81 (EngineConfig.mtp_front_only, the 200M prefill pools'): on a window step where no request's delta
+        # ends, the MTP step runs its front-only key (prog.MTP_FRONT_KEY); mtp_front_steps counts those steps
+        self.mtp_front_only = bool(ecfg.pd_mtp and self.window and getattr(ecfg, "mtp_front_only", False))
+        self.mtp_front_steps, self.mtp_front_last = 0, None
         self._stages: dict = {}
         self._region_cache: dict = {}
         self._release: dict = {}  # per region list: the outputs each region reads last (prog.release_schedule)
@@ -480,7 +531,8 @@ class Engine:
             if phase == prog.CHAIN_PHASE:  # the MTP decode step as one device chain (plan 56 job 2)
                 self._stages[key] = prog.build_chain_stages(self.ecfg, self.cfg, self.weights, L)
             elif phase.startswith("mtp"):
-                self._stages[key] = prog.build_mtp_stages(self.ecfg, self.cfg, self.weights, phase)
+                self._stages[key] = prog.build_mtp_stages(self.ecfg, self.cfg, self.weights, phase,
+                                                          split_back="h2" in key[2:], front_only="front" in key[2:])
             else:
                 self._stages[key] = prog.build_stages(self.ecfg, self.cfg, self.weights, phase, L,
                                                       split_back="h2" in key[2:])
@@ -506,6 +558,82 @@ class Engine:
             return ("mtp_prefill", 1)
         return ("mtp_prefill",) + self.prefill_key(C)[1:]
 
+    def mtp_front_step(self, plan, follow) -> bool:
+        """Plan 81: True when the window step `plan` (per DP group, per window None | (req, chunk, start, ctx)) ends no
+        request's delta: every request's last window in the step is followed by follow[rid] (its delta continues after
+        the step), so prefill_windows discards every window's d1 and the MTP step needs only its front (the MTP layer's
+        cache writes): prog.MTP_FRONT_KEY. Off (False) without the switch (`mtp_front_only`). Every rank passes the
+        same windows and follow, so the pool's ranks pick the same key."""
+        if not getattr(self, "mtp_front_only", False):
+            return False
+        follow = follow or {}
+        for gp in plan:
+            for w, it in enumerate(gp):
+                if it is None:
+                    continue
+                nxt = gp[w + 1] if w + 1 < len(gp) else None
+                if not (nxt is not None and nxt[0] is it[0]) and follow.get(it[0].rid) is None:
+                    return False
+        return True
+
+    def mtp_front_only_self_test(self, log=None) -> dict | None:
+        """Plan 81's startup guard (P/D prefill with the front-only MTP step on): every DP group prefills a two-window
+        prompt in two steps, a non-final step (its delta continues: follow) then the final one, twice: with the
+        front-only MTP step off, then on (its first step runs prog.MTP_FRONT_KEY), the first run's requests held so
+        the second writes other blocks. The target ids, every group's d1, this rank's MTP layer cache rows (k / v /
+        raw / comp of the request's blocks on its KV shard, full blocks: every row written; read on the host) and
+        its hand-off record's arrays (export_request: every layer's KV, the "mtp" layer's included, and the state)
+        must be bit-identical and exactly one step front-only, else RuntimeError (the rank refuses to serve). Full
+        windows: no pad row shares a tile with a real row. None when the switch is off (or no P/D window prefill
+        with pd_mtp)."""
+        if not getattr(self, "mtp_front_only", False):
+            return None
+        t0 = time.perf_counter()
+        Tw, W, S = self.window, max(self.ecfg.prefill_buckets) // self.window, self.ecfg.kv_shards
+        assert Tw % qsa_ops.BLOCK_SIZE == 0, Tw
+        g0 = torch.Generator().manual_seed(81)
+        toks = [torch.randint(1000, self.cfg.vocab_size - 1, (2 * Tw,), generator=g0).tolist()
+                for _ in range(self.n_groups)]
+        pool = self.state.pools["qsa_cache.Lmtp"]
+        runs, held, steps0 = [], [], self.mtp_front_steps
+        try:
+            for k, on in enumerate((False, True)):
+                self.mtp_front_only = on
+                reqs = [self.new_request(group=g, rid=-3000 - 10 * k - g) for g in range(self.n_groups)]
+                held += reqs
+                pad = [None] * (W - 1)
+                self.prefill_windows([[(r, toks[g][:Tw])] + pad for g, r in enumerate(reqs)],
+                                     follow={r.rid: toks[g][Tw] for g, r in enumerate(reqs)})
+                ids, _ = self.prefill_windows([[(r, toks[g][Tw:])] + pad for g, r in enumerate(reqs)])
+                mine = [b // S for b in reqs[self.own].blocks if b % S == self.kv_shard]
+                idx = torch.tensor(mine, dtype=I64)
+                rows = {n: t.cpu().index_select(0, idx) for n, t in pool.items()}  # one pool tensor on the host
+                _, arrays = self.export_request(reqs[self.own], 0, dict(session=None))  # what the decode receives
+                rows |= {f"record.{n}": torch.as_tensor(a) for n, a in arrays.items()}
+                runs.append(dict(ids=[x[0] for x in ids], d1=[list(r.drafts) for r in reqs], blocks=mine, rows=rows))
+        finally:
+            self.mtp_front_only = True
+            for r in held:
+                self.release(r)
+        off, on = runs
+        def same(a, b):  # bit for bit (byte views: NaN payloads and -0.0 count)
+            return (a is not None and b is not None and a.shape == b.shape and a.dtype == b.dtype
+                    and torch.equal(a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8)))
+
+        bad = [n for n in off["rows"] | on["rows"] if not same(off["rows"].get(n), on["rows"].get(n))]
+        front = self.mtp_front_steps - steps0
+        rep = dict(ok=False, front_steps=front, blocks=len(on["blocks"]), disjoint=not set(off["blocks"]) &
+                   set(on["blocks"]), cache_differs=bad, ids_equal=off["ids"] == on["ids"],
+                   d1_equal=off["d1"] == on["d1"], d1=on["d1"], s=round(time.perf_counter() - t0, 2))
+        rep["ok"] = (not bad and rep["ids_equal"] and rep["d1_equal"] and front == 1 and rep["disjoint"]
+                     and all(len(d) == 1 for d in on["d1"]))
+        if not rep["ok"]:
+            raise RuntimeError(f"MTP front-only self-test (plan 81): the front-only step differs from the full one: "
+                               f"{rep}")
+        if log is not None:
+            log(f"[rank {self.rank}] MTP front-only self-test passed: {rep}")
+        return rep
+
     def final_outputs(self, key):
         if key[0] == prog.CHAIN_PHASE:
             return ("chain.out",)
@@ -527,6 +655,8 @@ class Engine:
             regs = prog.group_regions(self.stage_list(key), g, fo)
             if moe_esplit_pd.uses(self.ecfg):  # one layer's esplit kernels per region (j231)
                 moe_esplit_pd.check_regions(regs)
+            if moe_prefill_v2.uses(self.ecfg):  # one layer's V2 kernels per region (j231)
+                moe_prefill_v2.check_regions(regs)
             if getattr(self.ecfg, "direct_aot", False):  # the 200M pools' DirectAOT, its static-dict fast path
                 static = getattr(self, "_static_keys", None)
                 comp = [prog.compile_region(r, templates=tmpl, static_names=static, direct_aot=True) for r in regs]
@@ -1740,10 +1870,12 @@ class Engine:
                         tin = self._window_inputs(pads, n, C)
                         env = self.run_regions(self.prefill_key(C), tin)
                         wait(env["next_ids"])
-                        if self.ecfg.pd_mtp:  # and its MTP window step
-                            menv = self.run_regions(("mtp_prefill", 1), self._mtp_window_inputs(pads, tin, None) | {
-                                "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden]})
-                            wait(menv["mtp.next_ids"])
+                        if self.ecfg.pd_mtp:  # and its MTP window step (plan 81: and its front-only key)
+                            mkeys = [self.mtp_prefill_key(C)] + [prog.MTP_FRONT_KEY] * self.mtp_front_only
+                            for mk in mkeys:
+                                menv = self.run_regions(mk, self._mtp_window_inputs(pads, tin, None)
+                                                        | {"next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden]})
+                                wait(menv["mtp.next_ids"])
                     elif phase == "prefill":
                         env = self.run_regions(self.prefill_key(C), self._prefill_inputs(None, n, C))
                         wait(env["next_ids"])

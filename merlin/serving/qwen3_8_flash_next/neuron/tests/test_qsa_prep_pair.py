@@ -308,3 +308,37 @@ def test_prep_pair_trim_self_test_tp4_cpu():
         V2.prep_pair_self_test("cpu", 256, 128, NL, 0, 0, None)  # W = 2
 
 
+def test_program_wiring_prep_pair_trim(monkeypatch):
+    """The V2.7 back stage's `pair` on the 200M prefill kernel set: (tp_rank, the TP all-gather), no own group."""
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PD_PREFILL_200M_IMPLS
+
+    imp_v27 = dict(eng_cfg.PD_PREFILL_IMPLS, **dict(PD_PREFILL_200M_IMPLS))
+    ecfg = eng_cfg.EngineConfig(
+        layers=(3,), world=16, tp=4, ep=16, dp_mode="split",
+        tp_collective="reduce_scatter_all_gather", kv_shards=2,
+        prefill_varlen="window", prefill_window=512, prefill_buckets=(4096,),
+        context_buckets=(2048, 16384, 65536, 131072, 262144),
+        impls=imp_v27, granularity="layer", union_pad_rows=True,  # the 200M prefill pools' pad-row mask
+    )
+    cfg = types.SimpleNamespace(hidden_size=2560, hc_count=4, rms_norm_eps=1e-6)
+    dummy_w = {"layers": {3: {"kind": "qsa"}}}
+    seen = []
+
+    def fake_back(*a, **kw):
+        seen.append(kw.get("pair"))
+        return torch.zeros(1)
+
+    monkeypatch.setattr(eng_prog.qsa_v27, "prefill_back_v27", fake_back)
+
+    class _Env(dict):
+        def __missing__(self, k):
+            return k
+
+    assert V2.prep_pair_active(ecfg)
+    st = eng_prog.build_stages(ecfg, cfg, dummy_w, "prefill")
+    back = next(s for s in st if s.name == "L3.qsa_back")
+    env = _Env({"w.L3.qsa": {"o_proj": torch.zeros(1)}, "tp_rank": torch.tensor([3])})
+    back.fn(env)
+    assert "tp_rank" in back.reads and "seq_end" in back.reads
+    pair = seen[-1]
+    assert len(pair) == 2 and pair[0] is env["tp_rank"] and pair[1] is eng_prog._ag_tp, pair

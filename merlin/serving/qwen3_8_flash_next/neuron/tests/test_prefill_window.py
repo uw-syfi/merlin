@@ -402,32 +402,48 @@ def _mtp_inputs(wins, ids_of, g, garbage):
     return {"mtp.ids0": torch.tensor(ids, dtype=torch.int32), "mtp.fill": torch.tensor(fill, dtype=torch.int64)}
 
 
-def _run_mtp(steps, monkeypatch, garbage=None):
+def _run_mtp(steps, monkeypatch, garbage=None, gran="block", split=False, front_only=(), skip=(), paged=False):
     """The target window step then the MTP window step (build_mtp_stages "mtp_prefill" at block granularity) per step,
     8 threads. garbage: seed of random tokens in the MTP step's padded rows and random values in the padded rows of
-    its hidden input (the rank's own window past its chunk). -> per rank, per step: (target ids [W], MTP ids [W], the
-    MTP layer's full rows, mtp.ids)."""
+    its hidden input (the rank's own window past its chunk). split: the MTP step's split back stage list
+    (build_mtp_stages split_back: the engine's ("mtp_prefill", 1, "h2"), with `_mtp_half_stubs`), impl
+    qsa_prefill_attn "union_pd". front_only: the steps whose MTP step runs plan 81's front-only stage list
+    (build_mtp_stages front_only: the engine's prog.MTP_FRONT_KEY); skip: the steps that run no MTP step (a negative
+    control); paged: the QSA front / back stand-ins on paged pools (`_paged_front` / `_paged_back`: the back reads
+    every earlier step's writes), each slot's block table its own blocks.
+    -> per rank, per step: (target ids [W], MTP ids [W], the MTP layer's full rows (None on a front-only or skipped
+    step), mtp.ids); with paged, (that, per rank the final pools {qsa_cache.L*: {k, v}})."""
     comm = Comm()
     comm.patch(monkeypatch)
-    monkeypatch.setattr(qsa_sh, "prefill_front", _front_stub)
-    monkeypatch.setattr(qsa_sh, "prefill_back", _causal_back)
+    monkeypatch.setattr(qsa_sh, "prefill_front", _paged_front if paged else _front_stub)
+    monkeypatch.setattr(qsa_sh, "prefill_back", _paged_back if paged else _causal_back)
     gdn_prefill = gdn_ops.gdn_prefill
     monkeypatch.setattr(gdn_ops, "gdn_prefill", lambda *a, impl=None, **k: gdn_prefill(*a, impl="torch", **k))
     monkeypatch.setattr(gdn_ops, "gdn_dims", lambda cfg, tp: DIMS)
-    ecfg = _ecfg("block")
+    ecfg = _ecfg(gran, back="union_pd" if split else "auto")
     ecfg.load_mtp = ecfg.pd_mtp = True
     weights = {"layers": {i: {"kind": k} for i, k in LAYERS.items()}, "mtp": {"kind": "qsa"}}
     last = f"L{max(LAYERS)}.out"
     stages = P.build_stages(ecfg, CFG, weights, "prefill")
     assert "hidden.full" not in {s.name for s in stages}  # window mode: the MTP step reads each rank's own rows
-    mst = P.build_mtp_stages(ecfg, CFG, weights, "mtp_prefill")
+    mst = P.build_mtp_stages(ecfg, CFG, weights, "mtp_prefill", split_back=split)
     assert "Lmtp.full" not in {s.name for s in mst} and mst[0].name == "mtp.fill"
+    halves = [s.name for s in mst if ".qsa_back_h" in s.name]
+    assert len(halves) == (2 * NW if split else 0), halves
+    assert ("Lmtp.qsa_back" in {s.name for s in mst}) != split
     comp = [lambda f: f]
 
     def regs(st, keep):
-        return [P.compile_region(r, compile_fn=comp[0]) for r in P.group_regions(st, "block", keep)]
+        return [P.compile_region(r, compile_fn=comp[0]) for r in P.group_regions(st, gran, keep)]
 
     tregs, mregs = regs(stages, ("next_ids", last)), regs(mst, ("mtp.next_ids", "Lmtp.out", "mtp.ids"))
+    assert all(sum(".qsa_back_h" in s.name for s in r.stages) <= 1 for r in P.group_regions(mst, gran, ()))
+    fregs = None
+    if front_only:
+        fst = P.build_mtp_stages(ecfg, CFG, weights, "mtp_prefill", front_only=True)
+        assert not any(s.kind.endswith("_back") or s.layer == "mtp_final" for s in fst), [s.name for s in fst]
+        fregs = regs(fst, ("mtp.next_ids", "mtp.ids"))
+    pools_out = {}
     g0 = torch.Generator().manual_seed(3)
     ids_of = {s: torch.randint(1, V, (600,), generator=g0, dtype=torch.int32) for s in "ABC"}
     out, err = {}, []
@@ -437,10 +453,12 @@ def _run_mtp(steps, monkeypatch, garbage=None):
             comm.tls.rank = rank
             g, t = rank // TP, rank % TP
             static = _env(rank) | _mtp_env(rank)
+            if paged:
+                static |= {n: _paged_pool() for n in static if n.startswith("qsa_cache.")}
             res = []
             for k, st in enumerate(steps):
                 live = P.moe_live_windows([[0 if it is None else it[3] for it in grp] for grp in st], TW)
-                inp = _step_inputs(st[g], ids_of)
+                inp = _step_inputs(st[g], ids_of) | ({"block_table": _paged_bt(st[g])} if paged else {})
                 env = dict(static) | inp | {"moe_live": live}
                 for r in tregs:
                     env.update(zip(r.outputs, r.fn(*[env[x] for x in r.inputs])))
@@ -454,12 +472,17 @@ def _run_mtp(steps, monkeypatch, garbage=None):
                               * 5).to(hs.dtype)
                 menv = dict(static) | {x: inp[x] for x in ("positions", "seq_end", "last_row", "block_table")} | \
                     _mtp_inputs(st[g], ids_of, g, gen) | {"next_ids": env["next_ids"], "mtp.hsrc": hs, "moe_live": live}
-                for r in mregs:
+                if k in skip:
+                    res.append((env["next_ids"].reshape(WORLD, -1)[g * TP].clone(), None, None, None))
+                    continue
+                for r in (fregs if k in front_only else mregs):
                     menv.update(zip(r.outputs, r.fn(*[menv[x] for x in r.inputs])))
+                full = None if k in front_only else comm.tp[g].all_gather(rank, menv["Lmtp.out"])
                 res.append((env["next_ids"].reshape(WORLD, -1)[g * TP].clone(),
-                            menv["mtp.next_ids"].reshape(WORLD, -1)[g * TP].clone(),
-                            comm.tp[g].all_gather(rank, menv["Lmtp.out"]), menv["mtp.ids"].clone()))
+                            menv["mtp.next_ids"].reshape(WORLD, -1)[g * TP].clone(), full, menv["mtp.ids"].clone()))
             out[rank] = res
+            pools_out[rank] = {n: {a: t.clone() for a, t in static[n].items()} for n in static
+                               if n.startswith("qsa_cache.")}
         except BaseException as e:  # noqa: BLE001
             err.append(e)
             for grp in (comm.world, *comm.tp, *comm.kv):
@@ -472,7 +495,167 @@ def _run_mtp(steps, monkeypatch, garbage=None):
         t_.join()
     if err:
         raise err[0]
-    return out
+    return (out, pools_out) if paged else out
+
+
+# plan 81: paged stand-ins of the QSA front / back (the MTP cache's contents across steps and the final step's d1)
+PW, MAXB = 8, 17  # the stand-in pool's row width; blocks per slot (positions < 17 x 32 = 544: every window's rows)
+
+
+def _paged_pool():
+    return {n: torch.zeros(1 + 4 * MAXB, 32, PW) for n in ("k", "v")}  # block 0: NULL (never in a block table)
+
+
+def _paged_bt(wins):
+    """Each window's block table: its slot's MAXB blocks (a pad window: slot 0's, which it never writes)."""
+    return torch.stack([1 + (0 if it is None else it[4]) * MAXB + torch.arange(MAXB) for it in wins]).to(torch.int32)
+
+
+def _paged_slots(positions, block_table):
+    p = positions.long()
+    return block_table.long()[(p // 32).clamp_max(MAXB - 1)], p % 32
+
+
+def _paged_front(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, *, defer_kv=False, **k):
+    """The window front (`SP.front_stub`'s outputs) that also writes each real row's k / v (functions of the row) at
+    its position's slot of the window's block table; pad rows (positions >= seq_end) write nothing."""
+    assert not defer_kv
+    out = SP.front_stub(x, w, cache, rope_tab, positions, seq_end, block_table, kv_shard, **k)
+    ok = positions < seq_end
+    b, o = _paged_slots(positions[ok], block_table)
+    xf = x.float()[ok]
+    cache["k"][b, o] = xf[:, :PW]
+    cache["v"][b, o] = torch.tanh(xf[:, PW:2 * PW])
+    return tuple(out)
+
+
+def _paged_back(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl, **kw):
+    """Row t (position p) adds the mean of k * v over the request's cached positions 0..p (earlier steps' writes and
+    this step's) to its q, gated, o_proj partial: the back depends on every earlier chunk's cache rows."""
+    n = int(positions.max()) + 1
+    b, o = _paged_slots(torch.arange(n), block_table)
+    kv = cache["k"][b, o] * cache["v"][b, o]
+    ctx = (kv.cumsum(0) / torch.arange(1, n + 1)[:, None])[positions.long()]
+    y = q.float().clone()
+    y[:, :PW] += ctx * 4
+    return ((y * torch.sigmoid(gate.float())) @ o_w.float()).to(q.dtype)
+
+
+HALF_CALLS = set()  # the split back's stand-ins called (h0 / h1)
+
+
+def _mtp_half_stubs(mp):
+    """The split back's halves for `_run_mtp(split=True)`: `qsa_sh.prefill_back_h0` carries the window's own operands
+    to `_h1`, which checks them and runs the (patched) window back. A split step equals the one-back step bit for bit
+    when its wiring (names, arguments, windows, stages) is."""
+    def h0(q, groups, cache, positions, block_table, kv_shard, *, ag, seq_end=None):
+        HALF_CALLS.add("h0")
+        z = q.float().sum((-1, -2)) * 0
+        return q * 1, z + positions.float(), z + groups.float().sum((0, -1)), z + block_table.float().sum()
+
+    def h1(q12, o0, m0, l0, gate, groups, cache, positions, block_table, kv_shard, o_w, *, ag, rs, seq_end=None):
+        HALF_CALLS.add("h1")
+        assert torch.equal(o0, positions.float()) and torch.equal(m0, groups.float().sum((0, -1)))
+        assert bool((l0 == block_table.float().sum()).all())
+        return qsa_sh.prefill_back(q12, gate, groups, None, cache, positions, block_table, kv_shard, o_w, ag=ag, rs=rs,
+                                   attn_impl="union_pd")
+
+    mp.setattr(qsa_sh, "prefill_back_h0", h0)
+    mp.setattr(qsa_sh, "prefill_back_h1", h1)
+
+
+def test_window_mtp_split_back(monkeypatch):
+    """The MTP window step at a split bucket (the engine's ("mtp_prefill", 1, "h2") at 262,144: build_mtp_stages
+    split_back, plan-pfx's 62.1 ms MTP scan): the MTP layer's QSA back as the target layers' key halves (per window
+    h0 / h1), one half per region; target ids, MTP ids, the MTP layer's rows and mtp.ids bit for bit the one-back
+    step's, at block and layer granularity."""
+    packed = [[[_entry("A", 0), _entry("A", 1), _entry("A", 2), _entry("B", 0)],
+               [_entry("C", 0), _entry("C", 1), _entry("C", 2), _entry("C", 3)]]]
+    with monkeypatch.context() as mp:
+        ref = _run_mtp(packed, mp)
+    for gran in ("block", "layer"):
+        HALF_CALLS.clear()
+        with monkeypatch.context() as mp:
+            _mtp_half_stubs(mp)
+            got = _run_mtp(packed, mp, gran=gran, split=True)
+        assert HALF_CALLS == {"h0", "h1"}, (gran, HALF_CALLS)
+        for rank in range(WORLD):
+            for x, y in zip(ref[rank][0], got[rank][0]):
+                assert torch.equal(x, y), (gran, rank)
+
+
+# plan 81: steps 0 and 1 end no segment's delta (A0 | C0, C1; A1 | C2: every window's segment continues), step 2 ends
+# all three (A2, B0 | C3)
+FRONT_STEPS = [[[_entry("A", 0), None, None, None], [_entry("C", 0), _entry("C", 1), None, None]],
+               [[_entry("A", 1), None, None, None], [_entry("C", 2), None, None, None]],
+               [[_entry("A", 2), _entry("B", 0), None, None], [_entry("C", 3), None, None, None]]]
+
+
+@pytest.mark.parametrize("gran,split", [("block", False), ("layer", False), ("block", True), ("layer", True)])
+def test_window_mtp_front_only(monkeypatch, gran, split):
+    """Plan 81: the MTP window step as its front-only stage list (build_mtp_stages front_only, the engine's
+    prog.MTP_FRONT_KEY) on the steps that end no segment's delta, the full list (split: the 262k split back's, as
+    ("mtp_prefill", 1, "h2")) on the final step, against the full list on every step, on paged stand-in pools (the
+    back reads every earlier step's cache rows): every rank's MTP cache (and the target's) bit for bit after the
+    prefill, and the final step's target ids, d1 (MTP ids), MTP layer rows and mtp.ids bit for bit. Negative
+    control: no MTP step at all on steps 0 and 1 leaves other MTP cache rows and another final step."""
+    kw = dict(gran=gran, split=split, paged=True)
+    with monkeypatch.context() as mp:
+        _mtp_half_stubs(mp)
+        ref, ref_pools = _run_mtp(FRONT_STEPS, mp, **kw)
+    with monkeypatch.context() as mp:
+        _mtp_half_stubs(mp)
+        got, got_pools = _run_mtp(FRONT_STEPS, mp, front_only=(0, 1), **kw)
+    for rank in range(WORLD):
+        for k in range(3):
+            assert torch.equal(ref[rank][k][0], got[rank][k][0]), (rank, k)       # target ids
+        assert got[rank][0][2] is None and got[rank][1][2] is None
+        assert all(torch.equal(x, y) for x, y in zip(ref[rank][2], got[rank][2])), rank  # d1, rows, mtp.ids
+        assert set(ref_pools[rank]) == set(got_pools[rank]) == {"qsa_cache.L1", "qsa_cache.Lmtp"}
+        for n, pool in ref_pools[rank].items():
+            for a, t in pool.items():
+                assert torch.equal(t, got_pools[rank][n][a]), (rank, n, a)
+        # the MTP pool holds every real position of A, B and C (slots 1, 2, 1 of groups 0, 0, 1)
+        m = got_pools[rank]["qsa_cache.Lmtp"]["k"]
+        assert bool((m[1 + MAXB:1 + MAXB + 9].abs().sum(-1) > 0).all()), rank
+    if (gran, split) != ("block", False):
+        return
+    with monkeypatch.context() as mp:
+        bad, bad_pools = _run_mtp(FRONT_STEPS, mp, skip=(0, 1), **kw)
+    for rank in range(WORLD):
+        assert torch.equal(ref[rank][2][0], bad[rank][2][0])                      # the target is unaffected
+        assert not torch.equal(ref_pools[rank]["qsa_cache.Lmtp"]["k"], bad_pools[rank]["qsa_cache.Lmtp"]["k"])
+        assert not torch.equal(ref[rank][2][2], bad[rank][2][2]), rank          # the final MTP rows read them
+
+
+def test_window_mtp_front_only_program():
+    """Plan 81's front-only MTP stage list at every granularity and QSA key set: the full list's stages up to the
+    MTP layer's QSA front (the same names and order) and the pad `mtp.next_ids` stage, no back / o_proj / MoE / head
+    stage; the split flag never applies; at "layer" / "block" its regions are the full list's front regions (the pad
+    stage in the front's), at every granularity every region has an output (the front's dead q / gate / groups /
+    valid are the pad stage's reads)."""
+    weights = {"layers": {i: {"kind": k} for i, k in LAYERS.items()}, "mtp": {"kind": "qsa"}}
+    for gran in ("block", "layer", "op"):
+        for front in ("window", "kv_once"):
+            ecfg = _ecfg(gran, front=front, back="union_pd")
+            ecfg.load_mtp = ecfg.pd_mtp = True
+            full = P.build_mtp_stages(ecfg, CFG, weights, "mtp_prefill")
+            fo = P.build_mtp_stages(ecfg, CFG, weights, "mtp_prefill", front_only=True)
+            names = [s.name for s in fo]
+            assert names[:-1] == [s.name for s in full][:len(fo) - 1], (gran, front)
+            assert names[-1] == "mtp.next_ids.front_only" and fo[-1].writes == ("mtp.next_ids",)
+            nxt = full[len(fo) - 1]
+            assert "Lmtp.q" in nxt.reads and ("qsa_back" in nxt.name), (gran, front, nxt.name)
+            assert not any(s.kind.startswith(("moe", "lm_head")) or "qsa_back" in s.name for s in fo)
+            regs = P.group_regions(fo, gran, ("mtp.next_ids",))
+            assert all(r.outputs for r in regs), (gran, front, [(r.name, r.outputs) for r in regs])
+            if gran != "op":
+                assert regs[-1].outputs == ("mtp.next_ids",) and len(regs[-1].stages) > 1, (gran, front)
+                fr = P.group_regions(full, gran, ("mtp.next_ids",))
+                assert [r.stages[0].name for r in regs] == [r.stages[0].name for r in fr][:len(regs)], (gran, front)
+            for kw in (dict(split_back=True), dict(phase="mtp_decode")):
+                with pytest.raises(AssertionError):
+                    P.build_mtp_stages(ecfg, CFG, weights, **dict(dict(phase="mtp_prefill"), **kw), front_only=True)
 
 
 def test_window_mtp_step(monkeypatch):

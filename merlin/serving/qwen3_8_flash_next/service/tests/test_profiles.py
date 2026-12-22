@@ -260,6 +260,37 @@ def test_pd_prefill_serves_plan_48s_accepted_kernels():
         assert e.prefill_varlen == "window" and e.kv_shards == 2 and e.context_buckets[-1] == 262144
 
 
+
+
+def test_window_prefill_modes_are_the_200m_prefill_pools():
+    """The window prefill modes (PD_PREFILL_200M_MODES: plan 81's front-only MTP step, the MTP step's split QSA back
+    at 262,144, plan 62 (g)'s union pad-row mask, the batched window PLE post) are on in every FP8 KV prefill pool,
+    every 200M deployment's prefill pools with them, and off in every other profile and pool: main's prefill pools
+    (PD_PREFILL_4C, PD_PREFILL_4C_MTP, AGENTX_PD16's) and AGENTX_2CHIP keep main's programs."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PD_PREFILL_200M_MODES, PDPrefillProfile
+
+    assert PD_PREFILL_200M_MODES == dict(mtp_front_only=True, mtp_split_back=True, union_pad_rows=True,
+                                         ple_window_batch=True)
+    assert not any(getattr(EngineConfig(), k) for k in PD_PREFILL_200M_MODES)
+    on = set()
+    for name, p in PROFILES.items():
+        engines = ([(f"{name}:{ps.name}", prof) for ps, prof in p.pool_profiles()] if hasattr(p, "pool_profiles")
+                   else [(name, p)])
+        for n, prof in engines:
+            e = EngineConfig(**prof.engine_kwargs())
+            modes = {getattr(e, k) for k in PD_PREFILL_200M_MODES}
+            want = isinstance(prof, PDPrefillProfile) and prof.kv_dtype == "fp8"
+            assert modes == {want}, (n, modes)
+            if want:
+                on.add(n)
+    assert {n for n in on if n.startswith("AGENTX_PD16_200M_")} == {
+        f"{d}:{ps.name}" for d, p in PROFILES.items() if d.startswith("AGENTX_PD16_200M_")
+        for ps, _ in p.pool_profiles() if ps.role == "prefill"}
+    assert not on & {"AGENTX_2CHIP", "PD_PREFILL_4C", "PD_PREFILL_4C_MTP", "AGENTX_PD16:prefill0",
+                     "AGENTX_PD16:prefill1"}
+
+
 def test_agentx_pd16_prefill_host_tier_is_21_gib_per_rank():
     """Plan 57 job C: the prefill pools' host KV tier PD_HOST_KV_GIB = 21 GiB per rank (job 224: 16; its full tiers
     put the private peak at 1,115.7 GB, + 34.4 GB per GiB -> ~1,320 GB under the 1,400 GB cap); decode has none."""

@@ -27,6 +27,7 @@ def test_only_agentx_pd16_has_a_policy(monkeypatch):
     # Every disaggregated AgentXPD16Profile deployment (AGENTX_PD16 and its B16/v2g/FP8KV/LA/K3/B24/200M
     # derivatives) carries the Plan 67 malloc policy; colocated / standalone engine profiles keep glibc's defaults.
     pd16 = [n for n, p in PROFILES.items() if isinstance(p, AgentXPD16Profile)]
+    assert "AGENTX_PD16" in pd16 and "AGENTX_PD16_B16" in pd16
     assert [n for n, p in PROFILES.items() if HB.malloc_policy_env(p)] == pd16
     assert all(HB.malloc_policy_env(PROFILES[n]) == env for n in pd16)
     from merlin.serving.qwen3_8_flash_next.service.tests.pd_fake_service import fake_pd16

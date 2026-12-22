@@ -342,3 +342,113 @@ def test_engine_262k_split_back_regions(ks2, cfg, gran, monkeypatch):
     assert e.prefill_key(262144) == ("prefill", 1)                   # the scan engine never splits
     e.ecfg, e.window = ecfg, 0
     assert e.prefill_key(262144) == ("prefill", 1)                   # nor one without varlen windows
+
+
+@pytest.mark.parametrize("gran", ["layer", "block"])
+def test_engine_262k_mtp_split_back_regions(ks2, cfg, gran, monkeypatch):
+    """PD_PREFILL_4C_MTP's MTP window step at 262,144 with EngineConfig.mtp_split_back (the 200M prefill pools';
+    plan-pfx: its QSA back ran the masked scan, 62.1 ms against ~11.4 ms per split layer): `Engine.mtp_prefill_key`
+    keys it to ("mtp_prefill", 1, "h2") where `prefill_key` is split and to ("mtp_prefill", 1) elsewhere, and
+    without the field (main's pool) to ("mtp_prefill", 1) everywhere; that stage list cuts the MTP layer's back into
+    the target layers' key halves (2 W stages: W windows x half 0 / half 1), at most one per region, and with
+    EngineConfig.union_pad_rows both halves read seq_end (the pad-row mask); the one-back MTP list keeps one back.
+    Plan 81's front-only key (prog.MTP_FRONT_KEY) is the split list's prefix up to the MTP layer's front. Every region
+    compiles (identity compile)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    kw = PROFILES["PD_PREFILL_4C_MTP"].engine_kwargs()
+    if gran == "block":  # fp8_esplit_pd runs one layer per region: the block program keeps fp8_ws_dq
+        kw["impls"] = dict(kw["impls"], moe_routed="fp8_ws_dq")
+    main_cfg = EngineConfig(**dict(kw, context_buckets=(131072, 262144), granularity=gran))
+    assert main_cfg.pd_mtp and main_cfg.impls["qsa_prefill_attn"] == "union_pd" and not main_cfg.mtp_split_back
+    e = Engine.__new__(Engine)
+    e.ecfg, e.window = main_cfg, main_cfg.prefill_window
+    assert e.mtp_prefill_key(262144) == e.mtp_prefill_key(131072) == ("mtp_prefill", 1)  # main's: one back
+    real = prog.compile_region
+    monkeypatch.setattr(prog, "compile_region",  # **kw: static_names / direct_aot (EngineConfig.direct_aot)
+                        lambda r, compile_fn=None, templates=None, **kw: real(r, compile_fn=lambda f: f,
+                                                                               templates=templates))
+    W = max(main_cfg.prefill_buckets) // main_cfg.prefill_window
+    for flag in (False, True):
+        ecfg = EngineConfig(**dict(main_cfg.to_dict(), mtp_split_back=True, union_pad_rows=flag))
+        e = Engine.__new__(Engine)
+        e.ecfg, e.cfg, e.weights = ecfg, cfg, dict(RV._weights(cfg), mtp={"kind": "qsa"})
+        e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}
+        e.window, e.mtp_hidden = ecfg.prefill_window, None
+        assert e.mtp_prefill_key(262144) == ("mtp_prefill", 1, "h2")
+        assert e.mtp_prefill_key(131072) == e.mtp_prefill_key(16384) == ("mtp_prefill", 1)
+        one, split = e.stage_list(("mtp_prefill", 1)), e.stage_list(("mtp_prefill", 1, "h2"))
+        assert [s.name for s in one if s.name.startswith("Lmtp.qsa_back")] == ["Lmtp.qsa_back"]
+        halves = [s for s in split if s.name.startswith("Lmtp.qsa_back")]
+        assert len(halves) == 2 * W and all(".qsa_back_h" in s.name for s in halves), [s.name for s in halves]
+        assert all(("seq_end" in s.reads) == flag for s in halves), flag
+        regs = e.regions(("mtp_prefill", 1, "h2"))
+        assert all(sum(".qsa_back_h" in s.name for s in r.stages) <= 1 for r in regs)
+        first = [r.stages[0].name.split(".", 1)[1] for r in regs if r.stages[0].name.startswith("Lmtp.qsa_back_h")]
+        assert first == [f"qsa_back_h{h}.w{w}" for w in range(W) for h in (0, 1)], first
+        assert len(regs) == len(e.regions(("mtp_prefill", 1))) + 2 * W - 1, gran
+        # plan 81's front-only MTP step (prog.MTP_FRONT_KEY, every bucket, 262k included): the split list's stages
+        # up to the MTP layer's QSA front, no key half, its regions the split list's first ones
+        fo = e.stage_list(prog.MTP_FRONT_KEY)
+        assert not any("qsa_back" in s.name for s in fo) and fo[-1].name == "mtp.next_ids.front_only"
+        assert [s.name for s in fo[:-1]] == [s.name for s in split[:len(fo) - 1]]
+        assert "Lmtp.q" in split[len(fo) - 1].reads and ".qsa_back_h0" in split[len(fo) - 1].name
+        fregs = e.regions(prog.MTP_FRONT_KEY)
+        assert [r.stages[0].name for r in fregs] == [r.stages[0].name for r in regs[:len(fregs)]]
+    e.ecfg = SimpleNamespace(kv_shards=2, impls=dict(ecfg.impls, qsa_prefill_attn="auto"), mtp_split_back=True)
+    assert e.mtp_prefill_key(262144) == ("mtp_prefill", 1)                # the scan engine never splits
+
+
+def test_pad_rows_flag_reaches_the_window_back(ks2, cfg, monkeypatch):
+    """Plan 62 (g): with EngineConfig.union_pad_rows (the 200M prefill pools') the window backs' QSA back stage and
+    the 262k split back's h0 / h1 read seq_end (and only then), the regions build, and `prefill_back` hands seq_end to
+    the union back only (the scan and the dense back never see it)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    kw = dict(PROFILES["PD_PREFILL_4C"].engine_kwargs(), context_buckets=(131072,), granularity="layer")
+    real = prog.compile_region
+    monkeypatch.setattr(prog, "compile_region",  # **kw: static_names / direct_aot (EngineConfig.direct_aot)
+                        lambda r, compile_fn=None, templates=None, **kw: real(r, compile_fn=lambda f: f,
+                                                                               templates=templates))
+    for flag in (False, True):
+        ecfg = EngineConfig(**dict(kw, union_pad_rows=flag))
+        e = Engine.__new__(Engine)
+        e.ecfg, e.cfg, e.weights = ecfg, cfg, RV._weights(cfg)
+        e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}
+        e.window = ecfg.prefill_window
+        backs = [s for s in e.stage_list(("prefill", 1)) if ".qsa_back" in s.name]
+        assert backs and all(s.name.endswith(".qsa_back") for s in backs)
+        assert all(("seq_end" in s.reads) == flag for s in backs), flag
+        assert any("seq_end" in r.inputs for r in e.regions(("prefill", 1))) or not flag
+    split_kw = dict(PROFILES["PD_PREFILL_4C"].engine_kwargs(), context_buckets=(131072, 262144), granularity="layer")
+    for flag in (False, True):  # the 262,144 bucket's split back: every window's halves read seq_end with the flag
+        split_cfg = EngineConfig(**dict(split_kw, union_pad_rows=flag))
+        e = Engine.__new__(Engine)
+        e.ecfg, e.cfg, e.weights = split_cfg, cfg, RV._weights(cfg)
+        e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}
+        e.window = split_cfg.prefill_window
+        halves = [s for s in e.stage_list(("prefill", 1, "h2")) if ".qsa_back_h" in s.name]
+        assert halves and all(("seq_end" in s.reads) == flag for s in halves), flag
+        assert all(s.name.split(".", 1)[1].startswith(("qsa_back_h0.w", "qsa_back_h1.w")) for s in halves)
+        e.regions(("prefill", 1, "h2"))
+    calls = []
+
+    def tag(name):
+        def fn(q, *a, **k):
+            calls.append((name, k.get("seq_end")))
+            return torch.zeros_like(q)
+        return fn
+
+    monkeypatch.setattr(SH, "attention_union_pd", tag("union"))
+    monkeypatch.setattr(SH, "attention_masked_nki", tag("scan"))
+    monkeypatch.setattr(Q, "qsa_output", lambda attn, gate, o_w: attn)
+    q, se = torch.zeros(16, 6, 256, dtype=torch.bfloat16), torch.tensor([7])
+    for C, want in ((65536, ("union", se)), (16384, ("scan", None))):
+        calls.clear()
+        SH.prefill_back(q, None, None, None, None, torch.arange(16), torch.zeros(C // SH.TOK_PER_SB, dtype=torch.int32),
+                        torch.tensor([0]), None, ag=None, rs=None, attn_impl="union_pd", seq_end=se)
+        assert calls == [want], (C, calls)
