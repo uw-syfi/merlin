@@ -400,6 +400,20 @@ def pair_divergence(a: list, b: list):
     return k if k is not None or len(a) == len(b) else min(len(a), len(b))
 
 
+def sp4_end_of_turn(turn3: list, single: list, k) -> dict:
+    """S-P4, report only: each side's first natural end-of-turn token (profiles.NATURAL_EOS: im_end / endoftext),
+    whether the two agree on it, and whether the first divergence k lies after the first one of either side. Logit
+    offsets after a turn has ended are the model's own sensitivity at chat-structure positions (probe-st: CPU
+    FP8/bf16-level noise swings them as much), so such a divergence is not a decode-numerics difference."""
+    from .profiles import NATURAL_EOS
+
+    eot = {n: next((i for i, t in enumerate(toks) if t in NATURAL_EOS), None)
+           for n, toks in (("turn3", turn3), ("single", single))}
+    ends = [e for e in eot.values() if e is not None]
+    return dict(eot, equal=eot["turn3"] == eot["single"],
+                divergence_after_end=k is not None and bool(ends) and k > min(ends))
+
+
 def digest(tokens: list) -> str:
     return hashlib.sha256(json.dumps(list(tokens)).encode()).hexdigest()[:16]
 
@@ -556,7 +570,7 @@ class Sampler(threading.Thread):
     def __init__(self, period: float = 15.0, path: Path | None = None):
         super().__init__(daemon=True)
         self.period, self.sid, self.client, self.path = period, None, None, path
-        self.trace_step: dict[str, int] = {}  # per prefill pool: the last step trace entry already sampled
+        self.trace_step: dict[str, float] = {}  # per prefill pool: the last step / time already sampled
         self.stop_ev = threading.Event()
         self.mem = dict(mem_available_before=mem_available(), mem_available_min=None, private_peak=0,
                         private_peak_unix=None, processes_peak=0, samples=0)
@@ -634,12 +648,13 @@ class Sampler(threading.Thread):
                 with open(self.path, "a") as f:
                     f.write(json.dumps(row, default=str, separators=(",", ":")) + "\n")
 
-    def _new_trace(self, pool: str, trace) -> list:
-        """The entries of a per-step list (dicts with "step") not sampled before, keyed by `pool`."""
+    def _new_trace(self, pool: str, trace, key: str = "step") -> list:
+        """The entries of a per-step list (dicts with `key`: "step", or "t" for the NUMA intervals) not sampled
+        before, keyed by `pool`."""
         last = self.trace_step.get(pool, 0)
-        new = [e for e in (trace or []) if e.get("step", 0) > last]
+        new = [e for e in (trace or []) if e.get(key, 0) > last]
         if new:
-            self.trace_step[pool] = new[-1]["step"]
+            self.trace_step[pool] = new[-1][key]
         return new
 
 
@@ -772,6 +787,12 @@ def export_profiles(prof_dir: Path, deadline: float, workers: int = 4) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- service
+# Plan 57 Job F: the served state of the assembled items' switches that have no profile or in-module default, set in
+# the service's environment before --env K=V (which wins): a late NO-GO flips its entry here or passes --env.
+SERVED_ENV: dict = {}
+# Every Job F switch -> its value when the environment leaves it unset (None: the profile's), as summary["switches"]
+
+
 class Service:
     def __init__(self, a, out: Path):
         self.a, self.out = a, out
@@ -789,6 +810,8 @@ class Service:
         if a.profile_after > 0:
             env["FLASHNEXT_PD_PROFILE_TRIGGER"] = str(self.out / "service" / "profile_trigger.json")
         env["PYTHONPATH"] = str(ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        for k, v in SERVED_ENV.items():
+            env.setdefault(k, v)  # the job's own environment and --env still win
         for kv in a.env:
             k, _, v = kv.partition("=")
             env[k] = v
@@ -991,7 +1014,7 @@ class Smoke:
                      turn2_prefill_hit=(info[1].get("cached") or 0) > 0,
                      turn3_cold_decode=info[2].get("c_d") == 0,
                      turn3_vs_single_equal=k is None and len(rows[-1]["tokens"]) == len(single["tokens"]),
-                     first_divergence=k)
+                     first_divergence=k, end_of_turn=sp4_end_of_turn(rows[-1]["tokens"], single["tokens"], k))
             first = dict(turn3=rows[-1]["tokens"], single=single["tokens"])
             sides = dict(turn3=dict(pool=p2, chip=g2), single=dict(pool=p1, chip=g3))
             s["digests"] = {name: digest(t) for name, t in first.items()}
@@ -1017,6 +1040,10 @@ class Smoke:
         out["mechanics_ok"] = all(s["turn2_retention"] and s["turn2_prefill_hit"] and s["turn3_cold_decode"]
                                   for s in out["sessions"])
         out["outputs_equal"] = all(s["turn3_vs_single_equal"] for s in out["sessions"])
+        # the flag's measure: positions after the first end-of-turn of either side are excluded (report only)
+        out["outputs_equal_in_turn"] = all(s["turn3_vs_single_equal"] or s["end_of_turn"]["divergence_after_end"]
+                                           for s in out["sessions"])
+        out["end_of_turn_agreement"] = all(s["end_of_turn"]["equal"] for s in out["sessions"])
         out["repeats_equal"] = all(s["repeats_equal"] for s in out["sessions"])
         out["probes"] = [dict(session=i, k=s["margin_probe"]["k"], source=s["at_divergence"]["source"],
                               **{n: {x: s["margin_probe"][n][x] for x in ("top1", "top2", "margin", "near_tie")}
@@ -1371,6 +1398,8 @@ def rank_skew_summary(states: list) -> dict:
                    for x in ((s.get("prefill") or {}).get(n) or {}).get("numa_balance") or []}.values())
         if nb:
             out[n]["numa_balance"] = dict(intervals=len(nb), hint_faults_per_s=mean([x["hint_faults_per_s"] for x in nb]),
+                                          hint_local_share=mean([x["hint_local_share"] for x in nb
+                                                                 if x.get("hint_local_share") is not None]),
                                           migrated_per_s=mean([x["migrated_per_s"] for x in nb]),
                                           pte_updates_per_s=mean([x["pte_updates_per_s"] for x in nb]))
     return out
@@ -1679,6 +1708,27 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
+NUMA_BALANCING = Path("/proc/sys/kernel/numa_balancing")
+
+
+def numa_balancing_gate(S: dict, path: Path = NUMA_BALANCING) -> None:
+    """Plan 57 Job F, pre-launch: the host's kernel.numa_balancing (the container reads the host's value). j288 ran
+    with 1: the scanner kept marking the prefill ranks' large host tier and about 2/3 of their minor faults were hint
+    faults on pages already local; Job F's prediction assumes the user's 0. Recorded in summary["numa_balancing"]; a
+    value other than 0 (or an unreadable one) is a flag, never a kill, so a reboot or a revert shows up beside the
+    numbers."""
+    try:
+        v = path.read_text().strip()
+    except OSError as e:
+        v = None
+        S["flags"].append(f"kernel.numa_balancing unreadable ({type(e).__name__}: {e}); Job F assumes 0")
+    S["numa_balancing"] = v
+    if v is not None and v != "0":
+        S["flags"].append(f"kernel.numa_balancing={v} on the host (Job F assumes 0): NUMA hint faults on the prefill "
+                          f"ranks' host tier are back (j288: ~2/3 of their minor faults)")
+    log(f"kernel.numa_balancing: {v}")
+
+
 def main(argv=None) -> int:
     a = parse_args(argv)
     t_start = time.monotonic()
@@ -1706,6 +1756,7 @@ def main(argv=None) -> int:
         write(out / "summary.json", S)
 
     try:
+        numa_balancing_gate(S)
         decode_shape_gate(a, S)
         pd_geometry_gate(a, S)
         sim_self_test_gate(a, S)
@@ -1840,7 +1891,7 @@ def verdict(S: dict) -> None:
         if v.get("error") or (v and not v.get(key, True)):
             kills.append(f"{name}: {v.get('error') or key + ' false'}")
     mt = su.get("multiturn") or {}
-    if mt and not mt.get("error") and not mt.get("outputs_equal", True):
+    if mt and not mt.get("error") and not mt.get("outputs_equal_in_turn", mt.get("outputs_equal", True)):
         flags.append("S-P4: turn 3 differs from its single-shot (see first_divergence)" + sp4_detail(mt))
     ax = S.get("agentx") or {}
     m = ax.get("metrics") or {}

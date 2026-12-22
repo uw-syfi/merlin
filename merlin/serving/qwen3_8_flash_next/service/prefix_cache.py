@@ -59,7 +59,10 @@ targets) and that are not shared, then shared ones (restored by SHARED_USES or m
 the spill or from the host after it: the parent prefix of a fan-out outlives its leaves), least recently used first
 within each; only when nothing else is left a protected entry, by the same order (`host_pinned_evictions`), so a
 spill never stalls. Dropping a host entry prunes the host nodes left without an entry below (`dead`: device links
-to them are ignored from then on).
+to them are ignored from then on). Ancestor pruning (`prune`, plan 76; AGENTX_PD16's prefill pools): a new host
+entry drops every unshared, unprotected host entry above it on its own path, i.e. one a later turn of the same session
+superseded. Its KV blocks stay (the new entry's path holds them); only its state units go (`host_state_pruned`). A
+prompt that diverges between the two restores from the nearest shallower entry that has a state, or recomputes.
 
 Pure Python and deterministic: every rank of a replica holds the same tries (same records, same order).
 """
@@ -392,6 +395,7 @@ class HostTier:
         if pairs or state is not None:
             self.io.host_spill(self.group, pairs, state)
         return he
+
 
     # ---------------------------------------------------------------------------------------------- eviction
     def victim(self, keep: HostEntry | None = None, protect=()) -> HostEntry | None:

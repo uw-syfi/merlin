@@ -19,6 +19,7 @@ VALIDATED = {
     (2, 131072, 24, 18433): "j210",
     (2, 262144, 24, 18433): "j215 j217 j218 j220 j224",
     (2, 262144, 30, 24000): "j221 j227 j230",
+    (2, 262144, 24, 27500): "j288 j299",  # Jobs E / F: AGENTX_PD16's B8 decode pool, all 32 decode ranks passed
 }
 FAILED = {
     (2, 262144, 30, 24577): "j233",  # attention partials rel-L2 3.25e-3, |dm| 2.4e-7, |dl| / l 1.6e-3

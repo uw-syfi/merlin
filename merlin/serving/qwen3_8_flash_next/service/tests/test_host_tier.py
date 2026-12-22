@@ -13,6 +13,7 @@ while unrelated spills need room (the plan-1 isolation failure, j102, on the hos
 the budget still let every request complete.
 """
 
+import gc
 import itertools
 import random
 import time
@@ -494,3 +495,8 @@ def test_host_node_hashes_follow_the_prompt():
     assert host.rematch(t, ph, v, he) is he  # no change since v: the memo stands
     host.drop(he)
     assert len(host._log) == n0 + 1 and host.rematch(t, ph, v, he) is None
+
+
+
+
+

@@ -264,3 +264,11 @@ def test_self_test_runs_the_stager_path():
                 fill_b=st.fill_now)
     assert st.stats["restores"] == 2 and st.stats["slices"] == 2  # the 8 blocks (one chunk), then the state
     assert H.async_restore_enabled({"FLASHNEXT_PD_ASYNC_RESTORE": "1"}) and not H.async_restore_enabled({})
+
+
+
+
+
+
+
+

@@ -440,6 +440,32 @@ def test_decode_shape_gate_refuses_warns_or_skips(monkeypatch):
         gate("warn")
 
 
+
+
+def test_sp4_end_of_turn_excludes_divergences_after_the_turn_ended():
+    """S-P4 (report only): a divergence after either side's first im_end / endoftext is not counted against the
+    in-turn outputs and raises no flag; end-of-turn agreement is reported."""
+    from merlin.serving.qwen3_8_flash_next.service.profiles import NATURAL_EOS
+
+    end = NATURAL_EOS[0]
+    t3, single = [5, 6, end, 9, 9], [5, 6, end, 7, 7]
+    e = J.sp4_end_of_turn(t3, single, J.pair_divergence(t3, single))
+    assert e == dict(turn3=2, single=2, equal=True, divergence_after_end=True)
+    e = J.sp4_end_of_turn([5, end, 1], [5, 6, end], 1)  # one side ends at the divergence itself: in turn
+    assert e["divergence_after_end"] is False and e["equal"] is False and (e["turn3"], e["single"]) == (1, 2)
+    assert J.sp4_end_of_turn([1, 2], [1, 2], None) == dict(turn3=None, single=None, equal=True,
+                                                           divergence_after_end=False)
+
+    def flags(mt):
+        S = dict(kills=[], flags=[], suites=dict(multiturn=mt))
+        J.verdict(S)
+        return [f for f in S["flags"] if f.startswith("S-P4")]
+
+    after = dict(mechanics_ok=True, outputs_equal=False, outputs_equal_in_turn=True, sessions=[])
+    assert flags(after) == [] and flags(dict(after, outputs_equal_in_turn=False)) != []
+    assert flags(dict(mechanics_ok=True, outputs_equal=False, sessions=[])) != []  # older summaries: as before
+
+
 @pytest.mark.parametrize("case", ["pass", "fail", "skipped", "crash"])
 def test_sim_self_test_gate(tmp_path, monkeypatch, case):
     """pd16_job's simulated served decode self-test before launch, in a subprocess: a pass is recorded, a kernel
@@ -578,3 +604,33 @@ def test_async_readout_reports_the_export_pieces():
     assert (p0["piece_ms"], p0["max_piece_ms"], p0["pieces_per_round"]) == (4.0, 4.61, 40.0)
     assert p0["exposed_ms"] == dict(p50=12.0) and p0["pieces_per_step"] == dict(p50=60)
     assert (p0["window"]["pieces"], p0["window"]["exposed_s"]) == (6000, 7.75)
+
+
+def test_numa_balancing_gate_records_and_flags(tmp_path):
+    """Job F's pre-launch line: kernel.numa_balancing in the summary; anything but 0 (or unreadable) a flag only."""
+    for val, flagged in (("0", False), ("1", True), (None, True)):
+        p = tmp_path / f"nb{val}"
+        if val is not None:
+            p.write_text(val + "\n")
+        S = dict(kills=[], flags=[])
+        J.numa_balancing_gate(S, p)
+        assert S["numa_balancing"] == val and S["kills"] == [], S
+        assert bool(S["flags"]) is flagged and all("numa_balancing" in f for f in S["flags"]), S["flags"]
+
+
+
+
+def test_sampler_keeps_each_numa_interval_once():
+    """The leader's numa_balance deque repeats its last 64 intervals in every /state: a sample takes the new ones
+    (by time), so the run's samples hold each interval once; rank_skew_summary averages them."""
+    s = J.Sampler.__new__(J.Sampler)
+    s.trace_step = {}
+    iv = [dict(t=100.0 + 13 * k, s=13.0, hint_faults_per_s=1000 * k, hint_local_share=0.98, migrated_per_s=1,
+               pte_updates_per_s=2) for k in range(5)]
+    a = s._new_trace("prefill0/numa", iv[:3], key="t")
+    b = s._new_trace("prefill0/numa", iv[1:5], key="t")
+    c = s._new_trace("prefill0/numa", iv, key="t")
+    assert [x["t"] for x in a + b] == [x["t"] for x in iv] and c == []
+    assert s._new_trace("prefill0", [dict(step=3), dict(step=4)]) == [dict(step=3), dict(step=4)]  # steps apart
+
+

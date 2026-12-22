@@ -123,14 +123,15 @@ def _front_select_stub(scores, positions, block_table, kv_shard, tp_rank, *, ag,
     return torch.zeros(1, T, 1, dtype=torch.int32), torch.zeros(1, T, 4, dtype=torch.bool)
 
 
-def _back_h0_stub(q, groups, cache, positions, block_table, kv_shard, *, ag):
+def _back_h0_stub(q, groups, cache, positions, block_table, kv_shard, *, ag, seq_end=None):
     """Stand-in of the split back's half-0 region (`qsa_sh.prefill_back_h0`): q as q12, partials that carry the
     window's own operands into half 1's region."""
     z = q.float().sum((-1, -2)) * 0
     return q * 1, z + positions.float(), z + groups.float().sum((0, -1)), z + block_table.float().sum()
 
 
-def _back_h1_stub(q12, o0, m0, l0, gate, groups, cache, positions, block_table, kv_shard, o_w, *, ag, rs):
+def _back_h1_stub(q12, o0, m0, l0, gate, groups, cache, positions, block_table, kv_shard, o_w, *, ag, rs,
+                  seq_end=None):
     """Stand-in of the split back's half-1 region: `back_stub` of the window, provided half 0's partials are its."""
     assert torch.equal(o0, positions.float()) and torch.equal(m0, groups.float().sum((0, -1)))
     assert bool((l0 == block_table.float().sum()).all())
@@ -361,7 +362,8 @@ def test_window_gdn_nki_wy(monkeypatch):
 
 
 # ---- EngineConfig.pd_mtp: the MTP layer as a window step after the target step (the P/D record's "mtp" KV and d1)
-def _causal_back(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl):
+def _causal_back(q, gate, groups, valid, cache, positions, block_table, kv_shard, o_w, *, ag, rs, attn_impl,
+                 seq_end=None):
     """Causal row mixing (attention's dependence: row t sees rows <= t only), gated, o_proj partial."""
     return ((SP._causal_mean(q.float()) * torch.sigmoid(gate.float())) @ o_w.float()).to(q.dtype)
 

@@ -270,6 +270,54 @@ def test_a_hung_pool_fails_the_whole_service(tmp_path):
         svc.stop()
 
 
+def test_outbox_reader_logs_every_exception():
+    """supervisor._read_outbox (job 314: a reader thread that died silently would look like a silent leader): a message
+    that fails to unpickle is logged with its traceback and skipped, the reader goes on; a torn-down queue ends it,
+    logged unless the service is stopping; a leader message whose handling raises is logged with its traceback."""
+    from types import SimpleNamespace
+
+    from merlin.serving.qwen3_8_flash_next.service.supervisor import Supervisor
+
+    class Q:
+        def __init__(self, items):
+            self.items = list(items)
+
+        def get(self):
+            it = self.items.pop(0)
+            if isinstance(it, BaseException):
+                raise it
+            return it
+
+    def make(items, stopping=False):
+        sup = Supervisor.__new__(Supervisor)
+        sup.outboxes, sup.groups = [Q(items)], [SimpleNamespace(name="decode")]
+        sup.exit_code = 0 if stopping else None
+        sup.stop_signal = sup.stop_event = None
+        logs, calls = [], []
+        sup.log = logs.append
+        sup.loop = SimpleNamespace(call_soon_threadsafe=lambda fn, *a: calls.append(a))
+        return sup, logs, calls
+
+    sup, logs, calls = make([AttributeError("Can't get attribute 'X'"), ("stats", {}, 1.0), EOFError("closed")])
+    sup._read_outbox(0)
+    assert calls == [(0, ("stats", {}, 1.0))] and len(logs) == 2, logs
+    assert logs[0].startswith("outbox reader of decode: message 1 dropped: AttributeError") and "Traceback" in logs[0]
+    assert logs[1].startswith("outbox reader of decode ended: EOFError: closed")
+    sup, logs, calls = make([ValueError("Queue <q> is closed")])
+    sup._read_outbox(0)
+    assert logs == ["outbox reader of decode ended: ValueError: Queue <q> is closed"]
+    sup, logs, calls = make([EOFError()], stopping=True)
+    sup._read_outbox(0)
+    assert logs == []  # torn down by the shutdown: not an error
+
+    def boom(k, msg):
+        raise KeyError("rid 5")
+
+    sup._dispatch_leader_message = boom
+    sup._on_leader_message(0, ("tokens", [], 0.0))
+    assert logs[0].startswith("leader message of group 0 failed: KeyError: 'rid 5'") and "Traceback" in logs[0]
+
+
 def test_a_failed_decode_pool_check_refuses_to_serve(tmp_path):
     """Plan 56's whole-pool check at ready (Engine.decode_pool_check) failing on one decode rank: start-up fails in
     warm-up with the bad layer and blocks in the log (the service never serves wrong keys). The check is opt-in

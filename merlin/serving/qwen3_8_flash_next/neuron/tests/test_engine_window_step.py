@@ -29,7 +29,8 @@ def _shell(own=1):
     e = Engine.__new__(Engine)
     e.ecfg, e.cfg, e.window, e.n_groups, e.own, e.kv_shards, e.kv_shard = ecfg, cfg, 512, 4, own, 2, 1
     e.world, e.lay, e.dev, e.ple_host, e._hold, e.forwards = 16, prog.layout_of(ecfg), "cpu", None, [], []
-    e.ple_next, e.ple_prefetch_on = None, False  # Engine.__init__ sets them (plan 57 Job E PLE prefetch)
+    # Engine.__init__'s PLE state (plan 57 Job E, c771d02 / fb750c1): no prefetch prediction, no shared rows
+    e.ple_next, e.ple_prefetch_on, e.ple_shared = None, False, None
     e.state = SimpleNamespace(allocs=[Alloc(ecfg, cfg, g) for g in range(4)])
     seen = {}
 
@@ -181,6 +182,37 @@ def test_run_regions_region_timeline_and_launch_start():
         assert all(ev[1] == "prefill" and e._fwd["t0"] <= ev[4] <= ev[5] for ev in rs)
         assert len(ws) == 5 and all(w[2] <= w[3] for w in ws)  # every region waited on once (lag: 3 + the tail's 2)
         assert ws[-1][2] >= rs[-1][5]  # the tail's waits after the last launch
+
+
+def test_run_regions_and_readback_write_the_flight_record():
+    """Engine.flight (service/flight.py, plan 57 Job G'): every region launch (phase, index, name, launches in the
+    step), every run_region_list wait (`<phase>:region`) and the readback (`<phase>:readback`) are recorded in the
+    rank's flight record, so a rank blocked in either still names them; None records nothing."""
+    from merlin.serving.qwen3_8_flash_next.service import flight
+
+    e = Engine.__new__(Engine)
+    e.ecfg = SimpleNamespace(granularity_for=lambda phase: "layer")
+    e.static_env, e.timing, e.progress, e.launches, e.region_trace = {}, None, None, 0, None
+    e.prefill_sync_every, e.sync_every, e.prefill_wait_lag = 1, 1, 2
+    e.forwards = []
+    regs = [prog.Region(f"r{k}", [], ("x",) if k == 0 else (f"y{k - 1}",), (f"y{k}",),
+                        fn=lambda x: (x + 1,)) for k in range(5)]
+    e.regions = lambda key, g, extra=(): regs
+    e._release = {("layer", ("prefill", 1)): [[] for _ in regs]}
+    inputs = {"x": torch.zeros(2), "positions": torch.zeros(2), "moe_live": torch.ones(2)}
+    e.flight = None
+    e.run_regions(("prefill", 1), inputs)  # no recorder: unchanged
+    slot = flight.FlightSlot()
+    e.flight = flight.FlightRecorder(slot)
+    e.flight.step(9, "prefill")
+    env = e.run_regions(("prefill", 1), inputs)
+    r = flight.read_slot(slot)
+    assert (r["step"], r["launches"], r["phase"], r["k"], r["region"]) == (9, 5, "prefill", 4, "r4")
+    assert r["wait"] == "prefill:region" and not r["waiting"] and r["wait_s"] is not None
+    ids = e._finish(env, "y4", T=2, C=0)
+    r = flight.read_slot(slot)
+    assert ids.tolist() == [5.0, 5.0] and r["wait"] == "prefill:readback" and not r["waiting"]
+    assert e.forwards[-1]["phase"] == "prefill"
 
 
 def test_run_regions_runs_host_pieces_between_launches_before_the_drain():

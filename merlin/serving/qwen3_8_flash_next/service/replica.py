@@ -51,6 +51,7 @@ class RankSpec:
     arenas: Any = None      # P/D: pd_arena.ArenaHandle per TP rank (the supervisor's hand-off arenas)
     placement: Any = None   # P/D: (NUMA node, its CPUs) of the rank's core (numa_place), or None
     ple_rings: Any = None   # P/D prefill pools: pd_arena.ArenaHandle per DP group (the supervisor's PLE ring memfds)
+    flight: Any = None      # shared flight.FlightSlot array, one slot per rank (flight.py: read by the stall dump)
 
 
 def spec_profile(spec: RankSpec):

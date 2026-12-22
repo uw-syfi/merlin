@@ -75,7 +75,8 @@ def test_summary_per_pool():
     s = J.rank_skew_summary([dict(prefill=dict(prefill0=pool)), dict(prefill=dict(prefill0=pool))])["prefill0"]
     assert s["export_steps"] == 0.5 and s["export_host_max_ms"] == 44.0 and s["export_mb_max"] == 300.0
     assert s["minflt"]["max"] == 9000 and s["numa_balance"] == dict(intervals=2, hint_faults_per_s=3000.0,
-                                                                    migrated_per_s=200.0, pte_updates_per_s=6000.0)
+                                                                    hint_local_share=0.9, migrated_per_s=200.0,
+                                                                    pte_updates_per_s=6000.0)
 
 
 def test_per_rank_detail_names_the_exporters_and_the_fault_spike():

@@ -62,11 +62,15 @@ VARIANTS = {"full": 1, "nodma": 2, "gather": 3, "slots": 4, "pe": 5}  # qsa_unio
 OOB_FORMS = {"sink": 1, "r3": 2, "gskip": 3, "act": 4, "actel": 5, "syncpk": 6}
 PD_OOB = os.environ.get("QSA_UNION_PD_OOB", "syncpk")
 MAX_NL = 1 << 14        # local groups per kernel pass: the prep's packed slot (g << WBITS) | word < 2^24 (WBITS 10)
+# the prep's (core barrier, program-1 delay) forms (qsa_union_pd_nki.PREP_BARRIER / PREP_DELAY_OPS): (True, 0) is
+# what qsa_union_prep_pd serves; the others are plan 62's controls (no barrier: Job D's prep; delay: test-only skew)
+PREP_FORMS = ((True, False), (False, False), (True, True), (False, True))
+PREP_FORM = None  # (barrier, delayed) for union_kernels(): None the served prep; the tail diagnosis sets its control
 
 
 def _make_kernels():
-    """{name: wrap_nki(nki.jit()(kernel))}; {} on a CPU-only host. Built at import time (defining an nki.jit kernel
-    while dynamo traces fails)."""
+    """({name: wrap_nki(nki.jit()(kernel))}, {(barrier, delay): the prep variant's}); empty on a CPU-only host. Built at
+    import time (defining an nki.jit kernel while dynamo traces fails)."""
     try:
         import nki
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -80,8 +84,9 @@ def _make_kernels():
 _JIT = _make_kernels()
 
 
-def union_kernels(grid: int = 2) -> dict:
-    """{name: launcher on the LNC2 grid} of the device kernels."""
+def union_kernels(grid: int = 2, prep=None) -> dict:
+    """{name: launcher on the LNC2 grid} of the device kernels. prep (barrier, delayed) or PREP_FORM: the prep
+    kernel's variant (`PREP_FORMS`, built at import) in place of the served qsa_union_prep_pd."""
     if not _JIT:
         raise RuntimeError("qsa_union_pd: the NKI kernels need nki and libtorch_neuronx_lite (device image)")
     return {n: k[grid] for n, k in _JIT.items()}
