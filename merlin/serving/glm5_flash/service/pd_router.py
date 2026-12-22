@@ -1,6 +1,6 @@
 """glm-agentx-uc-c32 plan 15: the P/D router (in the frontend process; no torch).
 
-A two-pool deployment (`Profile.pd`, settings.AGENTX_UC_C32_PD) has one prefill pool (P, pool 0) and one decode pool
+A two-pool deployment (`Profile.pd`, settings.AGENTX_UC_C32) has one prefill pool (P, pool 0) and one decode pool
 (D, pool 1), each a 32-rank `frontend.Replica` whose leader speaks the link protocol (link.py) plus the P/D reports
 (pd_sched.py). The router owns every request's hand-off; the frontend's HTTP side is unchanged (submit / cancel /
 the token queue). Per request:

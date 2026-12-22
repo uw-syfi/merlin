@@ -240,7 +240,9 @@ def test_union_seg_cases_codes_and_scale():
         assert C > dsa.CP_SEG_FROM_TOKENS and T // 8 == 256 and len(dsa.split_rows(T, 8, 0)) == 256
     assert selftest.union_seg_cases(dataclasses.replace(e, arena_cp=1), 8) == {}
     for name, p in S.PROFILES.items():  # no other profile warms a T >= 1024 chunk past 262,144
-        if name != PD:
+        if name == "AGENTX_UC_C32_PD_P":  # (plan 15's prefill pool: this replica, its arena at 156 pages)
+            assert selftest.union_seg_cases(S.engine_config(prof=p), 8) == selftest.union_seg_cases(e, 8), name
+        elif name != PD:
             assert selftest.union_seg_cases(S.engine_config(prof=p), S.engine_config(prof=p).tp) == {}, name
     assert selftest.UNION_SEG_TESTS == ("dsa_union_seg",) and selftest.UNION_SEG_CODE_BASE == 120
     codes = [selftest.exit_code("dsa_union_seg", k) for k in selftest.KINDS]

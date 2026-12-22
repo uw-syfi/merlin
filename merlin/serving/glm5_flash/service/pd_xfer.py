@@ -15,8 +15,11 @@ of the extent's previous request (another rid) is never taken for this one's.
 The rank side (`RankXfer`, attached to the pool scheduler's callbacks; every rank of a pool applies the same events,
 only the ranks of the request's DP group hold its state): TP rank t of the prefill group writes slice t at the
 "pd_export" event; TP rank t of the decode group the admission chose reads slice t into the seat when the request is
-seated (D seats only with nothing in flight), after waiting for the slice's complete record (IMPORT_WAIT_S). Both run
-to the end at the event: rung B's blocking hand-off. The record is the engine's (`record_of`):
+seated, after waiting for the slice's complete record (IMPORT_WAIT_S). Stage 3 streams both (`RankXfer.stream`, plan
+12's case (c) in the served step loops): the pieces run between a step's launch and its read (`pump`), at most one per
+DP group per step, and a request's piece count is a function of its length alone, so every rank of the pool completes
+it in the same step (P: "pd_export_done"; D: `imported`) with no collective; only a request with digests (the
+self-test's) agrees on a verdict at its completion. The record is the engine's (`record_of`):
 - `DeviceRecord`: plan 12's record (rings, KDA state, pages) through Engine.export_begin / import_begin (pd_handoff
   Exporter / Importer over engine.HandoffXfer). The export gathers GATHER_PAGES pages per region and launches the next
   gather before it copies the previous one's outputs; the import's pieces cycle the staging sets, each refilled only
@@ -30,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from collections import deque
 
 from .pd_handoff import (C_DONE, C_IMPORTED, C_PAGES, C_TAIL, H_MAGIC, H_NPAGES, H_RID, H_VERSION, HEADER, MAGIC,
                          VERSION, Arena, Geometry, Slice, align)
@@ -202,6 +206,12 @@ class StubRecord:
     def readback(self, s) -> bytes:
         return digest([self.eng.pd_pack(s.group, s.slot, s.base, s.pre)])
 
+    def export_job(self, a: Arena, off: int, cap: int, s):
+        return None  # (streamed: the whole record is written at the completion)
+
+    def import_job(self, a: Arena, off: int, s):
+        return None  # (streamed: the whole record is read at the completion)
+
 
 class DeviceRecord:
     """Plan 12's record through the engine's hand-off regions (module docstring). A request's pages on this rank: its
@@ -227,6 +237,17 @@ class DeviceRecord:
                 job.launch(tick=i + 1)
             job.read(upto=i)
             i += 1
+
+    def export_job(self, a: Arena, off: int, cap: int, s):
+        """Stage 3: the streamed export's pd_handoff.Exporter (the header is begun here; its units launch later)."""
+        pages, g = self.pages(s.base, s.pre), self.x.geom
+        assert g.slice_bytes(len(pages)) <= cap, ("record larger than its slice", g.slice_bytes(len(pages)), cap)
+        return self.eng.export_begin(Slice(a, off, g), pages, s.slot, gather_pages=GATHER_PAGES, rid=s.rid)
+
+    def import_job(self, a: Arena, off: int, s):
+        """Stage 3: the streamed import's pd_handoff.Importer into s's seat (its pieces run later)."""
+        return self.eng.import_begin(Slice(a, off, self.x.geom), self.pages(s.base, s.pre), s.slot,
+                                     max_pages=self.x.max_pages)
 
     def write(self, a: Arena, off: int, cap: int, s, want: bool) -> bytes | None:
         pages, g = self.pages(s.base, s.pre), self.x.geom
@@ -378,9 +399,10 @@ class RankXfer:
         if not self.arenas:
             raise RuntimeError(f"no hand-off arena ({ARENAS_ENV} is empty)")
         self.on_selftest = on_selftest
+        self.sched, self.q = None, []  # stage 3: the scheduler streamed (`stream`), its DP groups' jobs (FIFO each)
         self.stats = dict(exports=0, export_bytes=0, export_s=0.0, imports=0, import_bytes=0, import_s=0.0,
-                          import_wait_s=0.0)
-        self.times: list = []  # (kind, rid, t0, t1) per export / import of this rank (perf_counter)
+                          import_wait_s=0.0, pieces=0)
+        self.times: list = []  # per export / import: (kind, rid, t0, t1) blocking, (kind, rid, s, pieces) streamed
 
     def _slice(self, x: dict) -> tuple[Arena, int]:
         a = self.arenas[x["arena"]]
@@ -469,6 +491,205 @@ class RankXfer:
         self.log(text)
         return SelfTestMismatch(text)
 
+    # ------------------------------------------------------------------ stage 3: the streamed hand-off
+    def stream(self, sched) -> None:
+        """Stream this rank's side of the hand-off (module docstring): the prefill pool's export returns False (the
+        request keeps its slot and extent until its "pd_export_done"), the decode pool seats with an iteration in
+        flight (pd_sched: `stream`; the scatters queue behind it) and imports its seats' pieces; the worker's step
+        loops call `pump` between each step's launch and its read."""
+        self.sched, self.q = sched, [deque() for _ in range(sched.dp)]
+        self.stage, self.outs = 0, deque()  # this rank's import pieces so far, their newest outputs (staging sets)
+        if sched.role == "prefill":
+            sched.export = self._export_begin
+        else:
+            sched.load, sched.stream = None, True
+        sched.pump = self.pump
+
+    def pieces(self, n: int, unit: int, extra: int) -> int:
+        """A request's piece count (every rank of the pool alike): its largest per-rank page count in `unit`-page
+        pieces, plus `extra` (D: the tail; P: the rings and KDA gathers and the last read)."""
+        k = -(-int(n) // PAGE)
+        most = max((len(own_pages(k, self.cp, self.tp, t)) for t in range(self.tp)), default=0)
+        return -(-most // unit) + extra
+
+    def _job(self, s, x: dict, total: int) -> dict:
+        a, off = self._slice(x)
+        return dict(rid=s.rid, s=s, x=x, total=total, n=0, mine=s.group == self.g, a=a, off=off, job=None,
+                    open=False, err=None, t=0.0)
+
+    def _export_begin(self, s, x: dict, ops) -> bool:
+        """PrefillScheduler's export (every rank, at the "pd_export" event): the queued prefix-cache ops run now (as
+        before a launched step), the record streams from the next step on."""
+        if ops and any(ops):
+            self.eng.run_ops(ops)
+        j = self._job(s, x, self.pieces(s.pre, GATHER_PAGES, 3))
+        if j["mine"]:
+            j["job"] = self.rec.export_job(j["a"], j["off"], x["slice_bytes"], s)
+        self.q[s.group].append(j)
+        return False
+
+    def pump(self, in_flight: bool) -> bool:
+        """The worker's step loops, between a step's launch and its read (in_flight) or with nothing in flight: one
+        piece of each DP group's head request (in_flight), else every piece left. -> whether any piece ran."""
+        sched, moved = self.sched, False
+        if sched.role == "decode":
+            for rid, g, *_ in sched.take_seated():
+                s = sched.seating[rid]
+                self.q[g].append(self._job(s, s.xfer, self.pieces(s.pre, self.rec_max_pages(), 1)))
+        for q in self.q:
+            while q:
+                j = q[0]
+                if sched.role == "decode" and j["rid"] not in sched.seating:  # cancelled while it streamed
+                    q.popleft()
+                    self._drop(j)
+                    continue
+                moved = True
+                t0 = time.perf_counter()
+                if j["mine"]:
+                    self._piece(j)
+                j["n"] += 1
+                j["t"] += time.perf_counter() - t0
+                if j["n"] >= j["total"]:
+                    q.popleft()
+                    self._complete(j)
+                if in_flight:
+                    break
+        return moved
+
+    def rec_max_pages(self) -> int:
+        return getattr(getattr(self.rec, "x", None), "max_pages", GATHER_PAGES)
+
+    def _piece(self, j: dict) -> None:
+        """One piece on a rank of the request's group (no wait for the step in flight)."""
+        self.stats["pieces"] += 1
+        if self.sched.role == "prefill":  # launch the next gather, copy the ones launched at earlier pieces
+            e, i = j["job"], j["n"]
+            if e is not None:
+                if e.units:
+                    e.launch(tick=i)
+                e.read(upto=i - 1)
+            return
+        if not j["open"]:
+            self._open(j)
+        imp = j["job"]
+        if imp is None or imp.done:
+            return
+        if len(self.outs) >= self.rec.x.nsets:  # staging set stage % nsets: the scatter that last read it has run
+            wait(self.outs.popleft())
+        r = self.eng.import_piece(imp, self.stage)
+        if r["kind"] is not None:
+            self.outs.append(r["out"])
+            self.stage += 1
+
+    def _open(self, j: dict) -> None:
+        """D: the slice's complete record (P's ranks may trail their leader's report by an event batch), its header
+        and, with digests, the received bytes' digest; then the import job."""
+        a, off, want, rid = j["a"], j["off"], bool(j["x"].get("digest")), j["rid"]
+        t0 = time.perf_counter()
+        while a.get(off + H_RID) != rid or a.get(off + C_TAIL) != 1 or (want and a.get(off + H_DIGEST_RID) != rid):
+            if time.perf_counter() - t0 > IMPORT_WAIT_S:
+                raise TimeoutError(f"request {rid}: slice {self.t} of its extent at {j['x']['offset']} not complete "
+                                   f"after {IMPORT_WAIT_S:.0f} s (rid {a.get(off + H_RID)}, "
+                                   f"TAIL {a.get(off + C_TAIL)})")
+            time.sleep(0.0005)
+        self.stats["import_wait_s"] += time.perf_counter() - t0
+        if a.get(off + H_MAGIC) != MAGIC or a.get(off + H_VERSION) != VERSION:
+            raise RuntimeError(f"request {rid}: slice {self.t} has magic {a.get(off + H_MAGIC):#x} version "
+                               f"{a.get(off + H_VERSION)}")
+        if want:  # the bytes that arrived are those sent
+            theirs, got = bytes(a.bytes_view(off + H_DIGEST_P, DIGEST)), self.rec.received(a, off)
+            if got != theirs:
+                j["err"] = self._mismatch(j["s"], "received record", got, theirs)
+        j["job"], j["open"] = self.rec.import_job(a, off, j["s"]), True
+
+    def _complete(self, j: dict) -> None:
+        """Every rank, in the step the request's last piece ran: its own side finished (normally already done), the
+        digests checked and agreed for a self-test request, then the scheduler's completion."""
+        s, x, a, off = j["s"], j["x"], j["a"], j["off"]
+        want = bool(x.get("digest")) and self.on_selftest is not None
+        verdict = 0
+        if j["mine"]:
+            try:
+                t0 = time.perf_counter()
+                (self._export_end if self.sched.role == "prefill" else self._import_end)(j)
+                j["t"] += time.perf_counter() - t0
+            except SelfTestMismatch as e:
+                j["err"] = e
+            except Exception as e:  # noqa: BLE001 - a self-test request's error is the self-test's
+                if not want:
+                    raise
+                j["err"] = RuntimeError(f"P->D self-test: request {s.rid} {type(e).__name__}: {e}")
+                self.log(str(j["err"]))
+            if j["err"] is not None:
+                verdict = 1 if isinstance(j["err"], SelfTestMismatch) else 2
+                if not want:
+                    raise j["err"]
+            kind = "export" if self.sched.role == "prefill" else "import"
+            self.stats[kind + "s"] += 1
+            self.stats[kind + "_bytes"] += self.rec.nbytes(a, off)
+            self.stats[kind + "_s"] += j["t"]
+            self.times.append((kind, s.rid, j["t"], j["total"]))
+        if want:
+            worst = agree(verdict)
+            if worst:
+                k = ("fail", "error")[worst - 1]
+                text = str(j["err"]) if j["err"] else f"P->D self-test: request {s.rid}: another rank reported {k}"
+                self.on_selftest(k, text)  # (the worker exits here)
+                raise SelfTestMismatch(text)
+        if self.sched.role == "prefill":
+            self.sched.apply_events([("pd_export_done", s.rid)])
+        else:
+            self.sched.imported(s.rid)
+
+    def _export_end(self, j: dict) -> None:
+        s, x, a, off = j["s"], j["x"], j["a"], j["off"]
+        want = bool(x.get("digest"))
+        if j["job"] is not None:
+            j["job"].finish()  # (every gather launched and read by now: nothing left)
+            d = digest(Slice(a, off, self.rec.x.geom).area_bytes(len(j["job"].pages))) if want else None
+        else:
+            d = self.rec.write(a, off, x["slice_bytes"], s, want)
+        if d is not None:
+            a.bytes_view(off + H_DIGEST_P, DIGEST)[:] = d
+            a.set(off + H_DIGEST_RID, s.rid)  # (after the digest: D reads it once it sees this rid here)
+
+    def _import_end(self, j: dict) -> None:
+        s, x, a, off = j["s"], j["x"], j["a"], j["off"]
+        if not j["open"]:
+            self._open(j)
+        imp = j["job"]
+        if imp is None:  # the CPU stub: the whole record now
+            self.rec.read(a, off, s)
+        else:
+            while not imp.done:  # (a slice that trailed: its pieces now, staging sets cycled as above)
+                if len(self.outs) >= self.rec.x.nsets:
+                    wait(self.outs.popleft())
+                r = self.eng.import_piece(imp, self.stage)
+                if r["kind"] is None:
+                    raise RuntimeError(f"import of slice {self.t} stalled: {imp.imported} of {len(imp.pages)} pages")
+                self.outs.append(r["out"])
+                self.stage += 1
+        if x.get("digest"):  # what this rank holds now is the exporter's record, bit for bit (a readback)
+            if imp is not None:
+                wait(imp.last)
+            theirs = bytes(a.bytes_view(off + H_DIGEST_P, DIGEST))
+            mine = self.rec.readback(s)
+            a.bytes_view(off + H_DIGEST_D, DIGEST)[:] = mine
+            if mine != theirs and j["err"] is None:
+                j["err"] = self._mismatch(s, "imported state", mine, theirs)
+
+    def _drop(self, j: dict) -> None:
+        """D: a request cancelled while it streamed: this rank will not touch its slice again (DONE, once the
+        slice holds its record: the router frees the extent after that)."""
+        if not j["mine"]:
+            return
+        a, off, t0 = j["a"], j["off"], time.perf_counter()
+        while a.get(off + H_RID) != j["rid"] or a.get(off + C_TAIL) != 1:
+            if time.perf_counter() - t0 > IMPORT_WAIT_S:
+                break
+            time.sleep(0.0005)
+        a.set(off + C_DONE, 1)
+
 
 def attach_rank(sched, eng, ecfg, rank: int, log=print, on_selftest=None, arenas=None) -> RankXfer:
     """Wire a pool rank's scheduler (pd_sched) to its hand-off: the prefill pool's export, the decode pool's import
@@ -477,11 +698,9 @@ def attach_rank(sched, eng, ecfg, rank: int, log=print, on_selftest=None, arenas
 
     x = RankXfer(eng, ecfg, rank, log, arenas=arenas, on_selftest=on_selftest)
     sched.record = rank == 0  # (every rank keeps the same scheduler state; only the leader reports)
-    if sched.role == "prefill":
-        sched.export = x.export
-    else:
-        sched.load = x.load
+    if sched.role == "decode":
         sched.near = pd_roles.near_groups(ecfg.world, ecfg.tp)
+    x.stream(sched)  # stage 3: the streamed hand-off (RankXfer.export / load: the blocking one, rung B's first form)
     log(f"P/D {sched.role} pool rank: TP rank {x.t} of {x.tp}, CP {x.cp}, {len(x.arenas)} hand-off arena(s) "
         f"{[a.size for a in x.arenas]} B")
     return x

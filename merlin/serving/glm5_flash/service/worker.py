@@ -637,6 +637,7 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
            + (f" (AL {l64spec.al})" if l64spec.accept == "synthetic" else "") if l64spec is not None else ""))
     lead = Leader(link, sched, log) if rank == 0 else None
     exchange = Exchange(rank)
+    pump = getattr(sched, "pump", None)  # plan 15 stage 3: a P/D pool's streamed hand-off (pd_xfer.RankXfer.pump)
     perf = time.perf_counter
     gc.collect()
     gc.freeze()
@@ -666,7 +667,8 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
             if np_ is not None:
                 run_ops(eng, np_, log if (STEP_LOG and lead) else None)
                 nxt = (np_, fb(np_.items, h, np_.src))
-        events = exchange(lead.events(plan is None) if lead else None)
+        moved = pump(plan is not None) if pump is not None else False  # (plan 15 stage 3: the hand-off's pieces)
+        events = exchange(lead.events(plan is None and not moved) if lead else None)
         if plan is not None:
             t_collect = perf()
             ids = eng.collect(h)
@@ -704,6 +706,7 @@ def serve_spec(eng, sched, rank: int, link, log, cap: int) -> None:
         f"iterations, accept {sched.spec['mode']} (AL {sched.spec['al']})")
     lead = Leader(link, sched, log) if rank == 0 else None
     exchange = Exchange(rank)
+    pump = getattr(sched, "pump", None)  # plan 15 stage 3: a P/D pool's streamed hand-off (pd_xfer.RankXfer.pump)
     perf = time.perf_counter
     gc.collect()
     gc.freeze()
@@ -732,7 +735,9 @@ def serve_spec(eng, sched, rank: int, link, log, cap: int) -> None:
             if np_ is not None:
                 run_ops(eng, np_, log if (STEP_LOG and lead) else None)
                 nxt = (np_, eng.spec_launch(np_, h))
-        events = exchange(lead.events(plan is None) if lead else None)
+        moved = pump(plan is not None) if pump is not None else False  # (plan 15 stage 3: the hand-off's pieces,
+        # after every launch of this step and before its read: their H2D copies run under the iteration)
+        events = exchange(lead.events(plan is None and not moved) if lead else None)
         if plan is not None:
             t_collect = perf()
             if plan.kind == "prefill":

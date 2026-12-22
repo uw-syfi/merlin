@@ -27,6 +27,7 @@ import socket
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ from merlin.serving.glm5_flash.service import pd_roles, pd_router, pd_sched, pd_
 from merlin.serving.glm5_flash.service import settings as S
 from merlin.serving.glm5_flash.service.scheduler import ReplicaScheduler, arena_span
 
-PD, PP, PDD, COLO = "AGENTX_UC_C32_PD", "AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D", "AGENTX_UC_C32"
+PD, PP, PDD, COLO = "AGENTX_UC_C32", "AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D", "AGENTX_UC_C32_COLO"
 SPEC = {"mode": "real", "al": 2.0}
 STUB_FAST = {"GLM_STUB_PREFILL_MS": "0", "GLM_STUB_DECODE_MS": "0", "GLM_STUB_DECODE16_MS": "0"}
 
@@ -55,19 +56,25 @@ def stub_out(ids, n):
 
 # ---------------------------------------------------------------------------------------------- profiles and codes
 def test_two_pool_profile_beside_the_colocated_one():
+    """Stage 3: AGENTX_UC_C32 is the 8P:8D deployment (rung B, calibration-005's pd8_10_11_12_c24): P = plan 10's
+    prefill-only replica at 156 pages, D = plan 11's decode-only replica capped at 16 | 24 rows (6 seats per group);
+    its own fields stay the colocated replica's (AGENTX_UC_C32_COLO)."""
     colo, pd, p, d = (S.PROFILES[n] for n in (COLO, PD, PP, PDD))
     assert colo.pd == () and pd.pd == (PP, PDD) and S.PD_ROLES == ("prefill", "decode")
-    assert p.pd == () and d.pd == () and p.replicas == d.replicas == 1
-    # the deployment and its pools keep the colocated geometry (64 engines, one per core, 32 per pool)
+    assert dataclasses.replace(pd, name=COLO, pd=()) == colo  # (the deployment's own fields: the colocated replica's)
+    assert p.pd == () and d.pd == () and p.replicas == d.replicas == 1 and p.numa_place and d.numa_place
+    # 64 engines, one per core, 32 per pool
     assert pd.replicas * pd.world == colo.replicas * colo.world == 64 and p.world == d.world == colo.world
-    for f in ("tp", "cmax", "chunk", "arena_tokens", "arena_cp", "mtp_k", "spec_rows", "slots", "rows_per_group",
-              "context_buckets", "spec_context_buckets", "expert_scales", "continuous"):
+    for f in ("tp", "cmax", "chunk", "arena_cp", "mtp_k", "context_buckets", "expert_scales", "continuous"):
         assert getattr(p, f) == getattr(d, f) == getattr(colo, f), f
-    assert p.kda_snaps == colo.kda_snaps and p.host_tier_gb == colo.host_tier_gb and p.coalesce == colo.coalesce
-    assert d.kda_snaps == 0 and d.host_tier_gb == 0  # the decode pool holds no prefix cache
+    assert p == dataclasses.replace(S.PROFILES["AGENTX_UC_PD_PREFILL"], name=PP, numa_place=True,
+                                    arena_tokens=156 * 2048)
+    assert p.decode_layout == "pd_prefill" and (p.slots, p.rows_per_group, p.kda_snaps) == (9, 8, 16)
+    assert d == dataclasses.replace(S.PROFILES["AGENTX_UC_C32_D"], name=PDD, numa_place=True, spec_rows=(16, 24),
+                                    rows_per_group=6, slots=7)
+    assert d.decode_layout == "pd_decode" and d.arena_tokens == colo.arena_tokens
+    assert p.host_tier_gb == colo.host_tier_gb and d.kda_snaps == 0 and d.host_tier_gb == 0  # (D: no prefix cache)
     assert S.kda_snaps(d) == 0 and S.prefix_config(ecfg(PDD), d) is None
-    # the colocated profile is the same object it was (only the new field, at its default)
-    assert dataclasses.replace(colo) == colo and "pd" in {f.name for f in dataclasses.fields(colo)}
 
 
 def test_pd_selftest_codes_follow_every_other_code():
@@ -244,10 +251,13 @@ def _p_sched(e=None, **kw):
                                      prefix=S.prefix_config(e, prof), coalesce=S.coalesce_config(prof), **kw)
 
 
+D4 = dict(spec_rows=(16,), slots=5)  # the 4-seat decode form the scheduler tests below were written on (stage 2's)
+
+
 def _d_sched(e=None, rows=None, **kw):
-    e = e or ecfg(PDD)
+    e = e or dataclasses.replace(ecfg(PDD), **D4)
     prof = S.PROFILES[PDD]
-    return pd_sched.DecodeScheduler(e, S.EOS_IDS, chunk=prof.chunk, max_rows=rows or prof.rows_per_group,
+    return pd_sched.DecodeScheduler(e, S.EOS_IDS, chunk=prof.chunk, max_rows=rows or e.slots - 1,
                                     spec=SPEC if e.mtp_k else None, **kw)
 
 
@@ -420,11 +430,15 @@ def test_decode_row_bucket_rule_is_an_input():
         s.imported(rid)
     plan = s.plan()
     assert plan.shape[1] == 32  # 8 requests x (k + 1) rows
-    s4 = _d_sched(ecfg(PDD))  # today's profile: 4 seats, the 16-row bucket
-    for r in range(1, 20):
-        s4.submit_import((r, 0, 1, 0, 2498, 0, a[-1], True, 0), a, 4, True)
-    s4._admit()
-    assert len(s4.take_seated()) == 16
+    s6 = _d_sched(ecfg(PDD))  # the D pool's profile (stage 3): 6 seats, the 16 | 24-row buckets
+    for r in range(1, 30):
+        s6.submit_import((r, 0, 1, 0, 2498, 0, a[-1], True, 0), a, 4, True)
+    s6._admit()
+    seats = s6.take_seated()
+    assert len(seats) == 24 and len(s6.waiting) == 5 and max(x[2] for x in seats) == 6
+    for rid, *_ in seats:
+        s6.imported(rid)
+    assert s6.plan().shape[1] == 24  # 6 requests x (k + 1) rows
 
 
 PLAN11 = dict(spec_rows=(16, 24, 32), slots=9)  # plan 11's decode layout: 16 / 24 / 32 rows = 4 / 6 / 8 requests
@@ -665,6 +679,9 @@ class _Pool:
                     if np_.ops:
                         eng.run_ops(np_.ops)
                     nxt = (np_, eng.spec_launch(np_, h))
+            pump = getattr(s, "pump", None)  # (stage 3: the streamed hand-off's pieces, as the worker's loops)
+            if pump is not None and pump(plan is not None):
+                busy = True
             if plan is not None:
                 busy = True
                 toks = s.apply_spec(plan, eng.spec_read(h)) if plan.kind == "spec" else s.apply_tokens(
@@ -1141,3 +1158,86 @@ def test_service_exits_123_on_a_corrupted_hand_off_byte(tmp_path, monkeypatch):
     assert code == 123 and "result" not in out
     logs = "".join(p.read_text(errors="replace") for p in Path(tmp_path / f"logs_{PD}").glob("rank_r1_*.log"))
     assert "SELFTEST EXIT 123" in logs and "received record digest" in logs
+
+
+# ---------------------------------------------------------------------------------------------- stage 3: streamed
+def test_streamed_piece_counts_cover_every_rank():
+    """A request's piece count is one number for the whole pool (each rank completes it in the same step): its most
+    loaded rank's pages in max-page pieces plus the extras, on the served TP8 x CP8 arena and the stub's layouts."""
+    for tp, cp in ((8, 8), (1, 8), (2, 2), (4, 1)):
+        x = types.SimpleNamespace(tp=tp, cp=cp)
+        for n in (1, 2047, 2048, 2049, 40000, 131070, 399322, 1048000):
+            k = -(-n // pd_xfer.PAGE)
+            per = [len(pd_xfer.own_pages(k, cp, tp, t)) for t in range(tp)]
+            assert pd_xfer.RankXfer.pieces(x, n, 2, 1) == -(-max(per) // 2) + 1, (tp, cp, n)
+            assert all(-(-p // 2) + 1 <= pd_xfer.RankXfer.pieces(x, n, 2, 1) for p in per)
+    x = types.SimpleNamespace(tp=8, cp=8)
+    assert pd_xfer.RankXfer.pieces(x, 131070, 2, 1) == 5  # the mean request: 4 page pieces + the tail (j54)
+    assert pd_xfer.RankXfer.pieces(x, 131070, 2, 3) == 7  # P: 4 gathers + rings + KDA, then the last read
+
+
+def test_streamed_decode_seats_in_flight_and_drains_only_for_the_join():
+    """With `stream` a seat is taken while an iteration is in flight (no drain for it); the seated request stays out
+    of every plan until `imported`, and only its join drains the pipeline (its first iteration is fresh)."""
+    s = _d_sched()
+    s.stream, s.load = True, None
+    a, b = prompt(3000), prompt(5000, 1)
+    s.apply_events([("pd_import", 1, a, 64, True, (1, 0, 1, 0, 2998, 0, a[-1], True, 0), None)])
+    (rid, *_), = s.take_seated()
+    s.imported(rid)
+    p1 = s.plan()  # A's fresh iteration, in flight
+    s.apply_events([("pd_import", 2, b, 64, True, (2, 0, 1, 0, 4998, 0, b[-1], True, 0), None)])
+    assert [x[0] for x in s.take_seated()] == [2] and s.inflight == 1  # seated with A's iteration in flight
+    drains = s.stats.import_drains
+    p2 = s.plan_spec_next(p1)  # B is seated, not imported: the pipeline goes on
+    assert p2 is not None and s.stats.import_drains == drains
+    assert all(x is None or x.rid == 1 for row in p2.seqs for x in row)
+    s.apply_spec(p1, _info(p1))
+    s.imported(2)
+    assert s.plan_spec_next(p2) is None and s.stats.import_drains == drains + 1  # B's join: the next launch is fresh
+    s.apply_spec(p2, _info(p2, (0, 6, 7, 8)))
+    p3 = s.plan()
+    assert sorted(x.rid for row in p3.seqs for x in row if x is not None) == [1, 2] and p3.spec["fresh"] is not None
+
+
+def test_streamed_handoff_under_running_iterations_in_process(monkeypatch):
+    """Stage 3 end to end in-process (the real router, both pools' schedulers and RankXfer on stub engines): B's record
+    streams into D one piece per D step while A's iterations run, for exactly its piece count, and B joins after its
+    last piece with the stub's tokens; C, cancelled while it streams, leaves no seat and no extent behind."""
+    pd = _PD(monkeypatch, arena_mb=128)
+    a, b, c = prompt(3000, 1), prompt(40000, 2), prompt(40000, 3)
+    calls = collections.defaultdict(list)  # rid -> (D rank, in_flight) per pump that ran one of its pieces
+    for x in pd.D.ranks:
+        def pump(in_flight, orig=x.xfer.pump, xf=x.xfer, r=x):
+            seen = {id(j): (j, j["n"]) for q in xf.q for j in q}
+            moved = orig(in_flight)
+            seen.update({id(j): (j, 0) for q in xf.q for j in q if id(j) not in seen})  # (jobs begun in this call)
+            for j, n in seen.values():
+                if j["n"] > n:
+                    calls[j["rid"]].append((r, in_flight))
+            return moved
+        x.sched.pump = pump
+
+    async def go():
+        pd.ready()
+        await pd.run(lambda: pd.svc.ready)
+        ra = pd.submit(a, 600)
+        await pd.run(lambda: len(pd.svc.tokens[ra]) >= 3)
+        rb = pd.submit(b, 8)
+        await pd.run(pd.done(rb))
+        rc = pd.submit(c, 8)
+        await pd.run(lambda: any(rc in x.sched.seating for x in pd.D.ranks))
+        pd.router.cancel(rc)
+        await pd.run(lambda: rc in pd.svc.released)
+        await pd.run(pd.done(ra))
+        await pd.run(pd.quiet)
+        return ra, rb, rc
+
+    ra, rb, rc = asyncio.run(go())
+    total = pd.D.ranks[0].xfer.pieces(len(b) - 2, 2, 1)
+    assert total == 11  # 20 pages on the stub's one-rank groups: 10 page pieces + the tail
+    assert [t for t, _ in pd.svc.tokens[rb]] == stub_out(b, 8) and [t for t, _ in pd.svc.tokens[ra]] == stub_out(a, 600)
+    for x in pd.D.ranks:  # every rank ran B's pieces in the same steps, each under A's iteration in flight
+        assert [f for r, f in calls[rb] if r is x] == [True] * total
+    assert pd.svc.released[rc] is False and pd.quiet() and not any(x.sched.seating for x in pd.D.ranks)
+    assert [t[3] for x in pd.P.ranks for t in x.xfer.times if t[:2] == ("export", rb)] == [13]  # P: 10 + 3
