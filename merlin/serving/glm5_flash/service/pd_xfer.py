@@ -54,6 +54,9 @@ ARENAS_ENV = "GLM_PD_ARENAS"  # "fd:bytes;fd:bytes" (the frontend's memfds, inhe
 PAGE = 2048  # tokens per arena page (dsa.ARENA_PAGE)
 GATHER_PAGES = 2  # pages per export gather (plan 12's)
 EXPORT_CAP = 1 << 30  # plan 31: gather outputs in flight per prefill rank (j60: 3.391 GiB free at 156 pages)
+# plan 37: where a launched-ahead wave is dropped (`RankXfer._drop_ahead`): its request left `ready` (a cancel, at
+# `_prelaunch`), a wave launched at an event or in a pump needs its room (`_reap`), `drain` (the bench's phase stop)
+DROP_SITES = ("cancel", "event", "pump", "drain")
 
 
 def digest(views) -> bytes:
@@ -583,9 +586,17 @@ class ThreadedExport:
         self.t0 = time.perf_counter()
         self.s = self.rec.export_slice(a, off, cap, s, self.ctx)
 
-    def drop(self) -> None:
-        """Its launched-ahead outputs released (on the main thread): no event will use them."""
+    def drop(self) -> float:
+        """Its launched-ahead outputs and index tensors released (on the main thread): no event will use them. Plan 37:
+        only once its last gather has run (executions retire in order, as `RankXfer._wave` waits): a queued gather still
+        reads its index tensor and writes its outputs, and this runtime does not queue a host copy into a freed block
+        behind it (engine.HandoffXfer: an input must outlive its launch). -> the seconds waited."""
+        t0 = time.perf_counter()
+        last = self.ahead[-1][1][-1] if self.ahead else None
+        if last is not None and hasattr(last, "device"):
+            wait(last)
         self.ahead, self.ahead_bytes = None, 0
+        return time.perf_counter() - t0
 
     @property
     def launched(self) -> bool:
@@ -640,7 +651,9 @@ class RankXfer:
         self.stats = dict(exports=0, export_bytes=0, export_s=0.0, imports=0, import_bytes=0, import_s=0.0,
                           import_wait_s=0.0, pieces=0, export_waves=0, export_launch_s=0.0, export_wait_s=0.0,
                           export_copy_s=0.0, export_join_s=0.0, export_ahead=0, export_ahead_s=0.0,
-                          export_ahead_dropped=0)
+                          export_ahead_dropped=0, export_drop_wait_s=0.0)
+        for site in DROP_SITES:  # plan 37: launched-ahead waves dropped (`_drop_ahead`), and their waits, per site
+            self.stats[f"export_drop_{site}"], self.stats[f"export_drop_{site}_s"] = 0, 0.0
         self.times: list = []  # per export / import: (kind, rid, t0, t1) blocking, (kind, rid, s, pieces) streamed
 
     def _slice(self, x: dict) -> tuple[Arena, int]:
@@ -737,6 +750,7 @@ class RankXfer:
         flight (pd_sched: `stream`; the scatters queue behind it) and imports its seats' pieces; the worker's step
         loops call `pump` between each step's launch and its read."""
         self.sched, self.q = sched, [deque() for _ in range(sched.dp)]
+        sched.xfer = self  # plan 37: the leader reports its counters (Leader.send_stats -> /state replicas[k].xfer)
         self.stage, self.outs = 0, deque()  # this rank's import pieces so far, their newest outputs (staging sets)
         if sched.role == "prefill":
             sched.export = self._export_begin
@@ -794,12 +808,13 @@ class RankXfer:
     def _wave(self, e: ThreadedExport) -> None:
         """Plan 31: e's next wave on this rank: its gathers (launched ahead for wave 0 when `_prelaunch` could, else now,
         after older copies are joined while the outputs held would pass EXPORT_CAP), a wait for the last (on the main
-        thread: executions retire in order), then the copy on the helper thread (which builds the record's views)."""
+        thread: executions retire in order), then the copy on the helper thread (which builds the record's views).
+        Wave 0 runs at the request's "pd_export" event, a later one in a pump (plan 37: the site of a drop for room)."""
         units, gathered = e.waves[e.i], (e.ahead if e.i == 0 else None)
         nb = e.ahead_bytes if gathered is not None else e.rec.units_bytes(units)
         t0 = time.perf_counter()
         if gathered is None:
-            self._reap(room=nb)
+            self._reap(room=nb, at="event" if e.i == 0 else "pump")
             t0 = time.perf_counter()
             gathered = e.rec.export_gather(e.ctx, e.slot, units)
         e.ahead, e.ahead_bytes = None, 0
@@ -823,10 +838,10 @@ class RankXfer:
         """Plan 31: this rank's export gather outputs not yet freed (copies in flight and waves launched ahead), bytes."""
         return sum(f["bytes"] for f in self.flight) + sum(e.ahead_bytes for e in self.early.values())
 
-    def _reap(self, room: int = 0) -> None:
+    def _reap(self, room: int = 0, at: str = "event") -> None:
         """Plan 31: join the export copies that have landed (`_join`), and the oldest still running while the outputs
         held plus `room` bytes would pass EXPORT_CAP (then step 2b's launched-ahead waves, dropped: their events launch
-        them); a copy still running after IMPORT_WAIT_S raises."""
+        them; at: the drop's site, `_wave`'s); a copy still running after IMPORT_WAIT_S raises."""
         while self.flight:
             f = self.flight[0]
             if f["fut"] is not None and not f["fut"].done() and self._held() + room <= EXPORT_CAP:
@@ -836,8 +851,16 @@ class RankXfer:
                 return
             self._join()
         while room and self.early and self._held() + room > EXPORT_CAP:
-            self.early.pop(next(iter(self.early))).drop()
-            self.stats["export_ahead_dropped"] += 1
+            self._drop_ahead(next(iter(self.early)), at)
+
+    def _drop_ahead(self, rid: int, site: str) -> None:
+        """Plan 37: request rid's launched-ahead wave dropped (`ThreadedExport.drop`: released once its last gather has
+        run), counted with the seconds waited, in all and per site (DROP_SITES)."""
+        waited = self.early.pop(rid).drop()
+        self.stats["export_ahead_dropped"] += 1
+        self.stats["export_drop_wait_s"] += waited
+        self.stats[f"export_drop_{site}"] += 1
+        self.stats[f"export_drop_{site}_s"] += waited
 
     def _join(self) -> None:
         """Plan 31: the oldest export copy joined (the helper runs them in order): its error raised here, its outputs and
@@ -861,11 +884,15 @@ class RankXfer:
             self.export_log.append(dict(rid=e.rid, waves=len(e.waves), tail_s=t_tail - e.t0, **e.stats))
 
     def drain(self) -> None:
-        """Every export copy joined, every launched-ahead wave dropped (a step loop's stop: nothing left running)."""
+        """Every export copy joined, every launched-ahead wave dropped (each once its last gather has run): the bench
+        loopback's phase stop (bench/pd_loopback.py), never called while serving. Under the evaluator a served rank
+        does not leave its step loop alive: the process-group SIGTERM ends it at once (worker.main keeps SIGTERM at
+        SIG_DFL; no served rank log has the loop's "stop event" line), a failed service's ranks get 2 s before SIGKILL,
+        and a rank's exit abandons launched gathers and copies alike, drain or no drain."""
         while self.flight:
             self._join()
         while self.early:
-            self.early.pop(next(iter(self.early))).drop()
+            self._drop_ahead(next(iter(self.early)), "drain")
 
     def _prelaunch(self) -> None:
         """Plan 31 step 2b (j80: the gathers' host launch at the event cost the lockstep pool 17.3 ms a step): wave 0 of
@@ -876,7 +903,7 @@ class RankXfer:
         (cancelled) has its outputs dropped. Local to the rank: no scheduler state depends on it."""
         ready = getattr(self.sched, "ready", None) or {}
         for rid in [r for r in self.early if r not in ready]:
-            self.early.pop(rid).drop()
+            self._drop_ahead(rid, "cancel")
         for rid, s in ready.items():
             if rid in self.early or s.group != self.g or getattr(s, "exporting", False):
                 continue

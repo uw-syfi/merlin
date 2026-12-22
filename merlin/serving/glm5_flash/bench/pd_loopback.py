@@ -52,6 +52,13 @@ value line, P_VALUE); KILL on any runtime error or timeout in a rank log (`nrt_e
 allocation refusals) or free HBM < 1.0 GiB with the cap held; step 2's T1 <= +2% / T4 <= +3% are information. Then the
 loopback above checks 1a / 1b / L4-L7 through the threaded export (its requests carry digests: each export is joined at
 its event), without the prefill repeats or the D timed part.
+Plan 37 (`--pcheck-first 1 --pdrop 1 --ptimed 0 --loopback 0`): after the P-pool part's startup and its free-HBM probes,
+the forced drop sites of a launched-ahead wave (`p_drops`): S1 its request leaves `ready` (a cancel: the next pump's
+`_prelaunch`), S2 another request's event needs its room, S4 a 2-wave record's next wave needs its room in the pump that
+launched it (its gathers queued behind the P step's tail regions), S3 `drain`; every site on every rank of every DP
+group in each of D_ROUNDS rounds, each dropped request then exported by its own event, every record checked against the
+blocking export of the same state (a correctness probe: nothing is timed or gated); the drops (counts and waits, per
+site and rank) in pcheck.json "drops" and the PDROP_SUMMARY line; exit 1 unless its verdict is PASS; no loopback part.
 Outputs (--out, default $VIBESYS_ARTIFACTS_DIR): pd_loopback.json (verdicts and measurements), pd_loopback_rank0.json
 (rank 0's raw results), pcheck.json (the P-pool check), lb_r<NN>.log / pc_r<NN>.log, outside.jsonl (1 s host
 samples). --dry: the CPU stub (8 ranks, TP 2) and short prompts, a CPU run of the script itself.
@@ -85,6 +92,8 @@ P_MEAN_N = 48 * 2048 - 2  # the mean record (plan 31 step 1's): 6 pages per rank
 P_REC_PAGE = 1152  # its extent's first logical page (a CP stripe): past the [0, 192) the timed step reads, < 156 x 8
 P_CAP_N, P_CAP_PAGE = 38 * 8 * 2048 - 2, 896  # the largest one-wave record (19 two-page units + rings + KDA per rank)
 P_ARMS, P_ROUNDS, P_STEPS, P_WARM = ("A", "T1", "T4", "T4", "T1", "A"), 3, 8, 3
+D_ROUNDS = 3  # plan 37: rounds of the forced drop sites (module docstring, "pdrop")
+D_W_PAGE = 192  # plan 37: the 2-wave record's first logical page (a CP stripe past the [0, 192) the P step reads)
 P_LINES = dict(t1_ms=150.0, t4_ms=300.0, info_t1_pct=2.0, info_t4_pct=3.0)  # the lead's frozen step-2b lines (21:32Z)
 P_VALUE = ("the governing value line (lead 21:32Z): T1 / T4 inflation priced by planner-export's method (cal-006, 11 "
            "paired vs B, on C-prime): GO if C-prime + 31 >= +25.0%, KILL if < +23.0%, the lead decides in between")
@@ -214,6 +223,15 @@ def rank_main(a) -> None:
             gc.enable()
             if a.rank == 0:
                 res.update(timed=pt, stop=pt.get("stop"))
+                (Path(a.out) / "pcheck.json").write_text(json.dumps(res, default=str))
+            bar()
+        if a.pdrop:  # plan 37: the forced drop sites of a launched-ahead wave (every rank)
+            gc.collect()
+            gc.disable()  # (as worker.serve while serving)
+            pdr = p_drops(a, NS(ecfg=ecfg, eng=eng, rank=a.rank, log=log, gather=W.replica_gather))
+            gc.enable()
+            if a.rank == 0:
+                res.update(drops=pdr)
                 (Path(a.out) / "pcheck.json").write_text(json.dumps(res, default=str))
             bar()
         log("pcheck done")
@@ -573,6 +591,209 @@ def profile_summary(rows: list) -> dict | None:
         out[f"{point}_views_ms"] = round(statistics.median(v), 3) if v else None
     out["alloc_rank0"] = dict(before=rows[0].get("alloc_before"), after=rows[0].get("alloc_after"))
     return out
+
+
+def drops_layout(x, cp: int) -> dict:
+    """Plan 37: the probe's records on the prefill pool's profile, kind -> (n, first logical page): M the mean record
+    (P_MEAN_N: 6 pages per rank, one wave), K the largest one-wave record (2 x u pages per rank: the u page units a
+    wave holds at EXPORT_CAP beside the rings and KDA state), W the smallest 2-wave one (2 x (u + 1) pages per rank);
+    each starts on a CP stripe and none touches the [0, 192) pages the P step reads (it writes page 191)."""
+    from merlin.serving.glm5_flash.service import pd_xfer
+
+    unit, tail = x.rec.export_unit_bytes()
+    u, pg = (pd_xfer.EXPORT_CAP - tail) // unit, pd_xfer.PAGE
+    return {"M": (P_MEAN_N, P_REC_PAGE), "K": (2 * u * cp * pg - 2, P_CAP_PAGE), "W": (2 * (u + 1) * cp * pg - 2,
+                                                                                      D_W_PAGE)}
+
+
+def p_drops(a, c, layout: dict | None = None, rounds: int = D_ROUNDS) -> dict | None:
+    """Plan 37's device probe (module docstring, "pdrop"), every rank in lockstep through the served RankXfer (outside a
+    scheduler, as p_timed). Each round forces every drop site of a launched-ahead wave on every rank of every DP group,
+    with a full-width served P step (P_STEP: the profile's TP8 / EP32 collectives) in flight where the served loop has
+    one:
+      S1 (cancel) a mean record launched ahead at a pump leaves `ready`: the next pump's `_prelaunch` drops it;
+      S2 (event) a mean record launched ahead; then the event of a cap-size record (never launched ahead: it does not
+         fit beside it) needs its room: `_reap(room)` drops the mean one, whose own event then launches it again;
+      S4 (pump) a 2-wave record's event launches its wave 0; once that copy landed, the next step's pump launches a
+         cap-size record ahead (it fits alone), then the 2-wave record's wave 1 needs its room: `_reap(room)` drops the
+         wave that pump launched, its gathers queued behind the step's tail regions; its own event launches it again;
+      S3 (drain) a mean record launched ahead, then `drain` (the bench's phase stop); its own event launches it again.
+    Every record a rank exports is checked against the blocking export (plan 12's Exporter) of the same state: its rid,
+    TAIL and the blake2b of its slice (scribbled 0xA5 first). -> on rank 0 the drops (counts and waits) per site, rank
+    and round, the checks and the verdict (`drops_summary`); None elsewhere. layout: kind -> (n, first logical page)
+    (None: `drops_layout`); c.gather: every rank's value in rank order (worker.replica_gather)."""
+    import types
+
+    from merlin.serving.glm5_flash.service import pd_xfer
+    from merlin.serving.glm5_flash.service.scheduler import PrefillChunk
+
+    e, eng, rank, log, perf = c.ecfg, c.eng, c.rank, c.log, time.perf_counter
+    g, tp = rank // e.tp, e.tp
+    x = pd_xfer.RankXfer(eng, e, rank, log, arenas=getattr(c, "arenas", None))
+    x.stream(types.SimpleNamespace(role="prefill", dp=e.dp, apply_events=lambda ev: None, ready={}))
+    if not hasattr(x.rec, "x"):  # (every rank alike)
+        return dict(verdict=None, skipped="the CPU stub: no device record") if rank == 0 else None
+    X_, C_ = P_STEP
+    items = [PrefillChunk(0, C_ - X_, [(1000 + 7919 * i) % 150000 for i in range(X_)]) for _ in range(e.pgroups)]
+    kinds = layout or drops_layout(x, x.cp)
+    geom = pd_xfer.geometry_of(eng, e)
+    sb = {k: pd_xfer.slice_bytes(geom, n) for k, (n, _) in kinds.items()}
+    plan = {k: x.export_plan(n) for k, (n, _) in kinds.items()}
+    assert plan["M"][0] == plan["K"][0] == 1 and plan["W"][0] == 2, plan
+    pages = int(e.arena_tokens) // pd_xfer.PAGE * x.cp  # (a group's logical arena pages)
+    assert all(p % x.cp == 0 and p + -(-n // pd_xfer.PAGE) <= pages for n, p in kinds.values()), (kinds, pages)
+    nodes = [int(v) for v in a.nodes.split(",")]
+    region = tp * max(sb["K"] + sb["M"], sb["W"])  # (a group's extents at once: each phase's, checked before the next)
+
+    def ext(gg: int, k: str, at: int = 0) -> dict:  # group gg's record of kind k: its node's arena, after its mates'
+        ka = nodes[gg] % len(x.arenas)
+        mates = [h for h in range(e.dp) if nodes[h] % len(x.arenas) == ka]
+        assert len(mates) * region <= x.arenas[ka].size, ("arena too small", len(mates), region, x.arenas[ka].size)
+        return pd_xfer.Extent(ka, mates.index(gg) * region + at, sb[k], tp).to_dict()
+
+    def rec(r: int, gg: int, k: str):
+        n, p = kinds[k]
+        return types.SimpleNamespace(rid=r, group=gg, slot=e.slots - 1, base=p * pd_xfer.PAGE, pre=n)
+
+    want = {}
+    for k in kinds:  # the blocking export of each record's state on this rank: every record must equal it
+        ref = pd_xfer.Arena.create(sb[k], "glm_pd_pdrop_ref")
+        try:
+            want[k] = x.rec.write(ref, 0, sb[k], rec(1, g, k), True)
+        finally:
+            ref.close()
+    rid, kind_of, checks, rows = [1000], {}, [], []
+    keys = ["export_ahead_dropped", "export_drop_wait_s"] + [f"export_drop_{s}{u}" for s in pd_xfer.DROP_SITES
+                                                             for u in ("", "_s")]
+
+    def new(k: str) -> dict:  # one record of kind k per DP group
+        out = {}
+        for gg in range(e.dp):
+            rid[0] += 1
+            out[gg], kind_of[rid[0]] = rec(rid[0], gg, k), k
+        return out
+
+    def ready(*recs) -> None:  # the prefilled requests waiting for their events (PrefillScheduler.ready)
+        x.sched.ready = {s.rid: s for r in recs for s in r.values()}
+
+    def event(recs: dict, at: int = 0) -> dict:  # every rank applies every group's "pd_export" (the group's ranks work)
+        xs = {gg: ext(gg, kind_of[s.rid], at) for gg, s in recs.items()}
+        ar, off = x._slice(xs[g])
+        ar.u8()[off:off + xs[g]["slice_bytes"]].fill_(0xA5)  # (this rank's slice: a record not written fails)
+        for gg, s in recs.items():
+            x.sched.ready.pop(s.rid, None)
+            x._export_begin(s, xs[gg], None)
+        return xs
+
+    def step(fn=None) -> float:  # a served P step with the pump (or fn) at its pump point -> that point's seconds
+        h = eng.prefill_launch(items)
+        t0 = perf()
+        (fn or (lambda: x.pump(True)))()
+        dt = perf() - t0
+        eng.collect(h)
+        return dt
+
+    def check(recs: dict, xs: dict) -> None:
+        while x.flight:  # (every copy joined: its outputs freed on the main thread)
+            x._join()
+        s = recs[g]
+        ar, off = x._slice(xs[g])
+        ok = (ar.get(off + pd_xfer.C_TAIL) == 1 and ar.get(off + pd_xfer.H_RID) == s.rid
+              and x.rec.received(ar, off) == want[kind_of[s.rid]])
+        checks.append((s.rid, kind_of[s.rid], bool(ok)))
+
+    def drops(fn) -> dict:  # this rank's drops during fn: counter deltas (and the pump point's seconds)
+        b = {k: x.stats[k] for k in keys}
+        t = fn()
+        return dict({k: x.stats[k] - b[k] for k in keys}, pump_s=t if isinstance(t, float) else None)
+
+    if rank == 0:
+        log(f"PDROP start {time.strftime('%H:%M:%S')}: {rounds} rounds, records {kinds}, plans {plan}, slices {sb}")
+    for rd in range(rounds):
+        row = dict(round=rd)
+        m1 = new("M")  # S1
+        ready(m1)
+        step()  # (m1 launched ahead, under the step's tail regions)
+        ready()
+        row["S1"] = drops(step)  # (cancelled: dropped at this step's pump, the step in flight)
+        m2, k2 = new("M"), new("K")  # S2
+        ready(m2, k2)  # (m2 first: launched ahead; then k2 does not fit beside it)
+        step()
+        row["S2_ahead"] = [m2[g].rid in x.early, k2[g].rid in x.early]
+        xk2 = {}
+        row["S2"] = drops(lambda: xk2.update(event(k2)))  # (k2's event needs its room: m2 dropped, nothing in flight)
+        xm2 = event(m2, tp * sb["K"])  # (m2's own event: launched again)
+        check(k2, xk2)
+        check(m2, xm2)
+        w3, k3 = new("W"), new("K")  # S4
+        ready()
+        xw3 = event(w3)  # (its wave 0 at the event, wave 1 at the next pump)
+        for f in list(x.flight):  # (wave 0's copy landed: the next pump's `_reap` joins it, so k3 fits)
+            if f["fut"] is not None:
+                f["fut"].result(timeout=pd_xfer.IMPORT_WAIT_S)
+        ready(k3)
+        row["S4"] = drops(step)  # (k3 launched ahead at the pump, then w3's wave 1 needs its room: k3 dropped)
+        check(w3, xw3)
+        xk3 = event(k3)  # (k3's own event: launched again, in w3's checked space)
+        check(k3, xk3)
+        m4 = new("M")  # S3
+        ready(m4)
+        step()  # (m4 launched ahead)
+        row["S3"] = drops(x.drain)
+        xm4 = event(m4)  # (m4's own event: launched again)
+        check(m4, xm4)
+        rows.append(row)
+        if rank == 0:
+            log(f"PDROP round {rd}: " + "; ".join(
+                f"{s} {k} {row[s][f'export_drop_{k}']} wait {1e3 * row[s][f'export_drop_{k}_s']:.3f} ms" for s, k in
+                (("S1", "cancel"), ("S2", "event"), ("S4", "pump"), ("S3", "drain"))) + f"; checks {checks[-5:]}")
+    x.drain()
+    mine = dict(rank=rank, group=g, rounds=rows, checks=len(checks), bad=[ck for ck in checks if not ck[2]],
+                stats={k: x.stats[k] for k in keys + ["exports", "export_waves", "export_ahead", "export_wait_s",
+                                                      "export_join_s"]},
+                log=[(r["rid"], kind_of.get(r["rid"]), r["waves"], round(1e3 * r["tail_s"], 2), r["ahead_s"] > 0)
+                     for r in x.export_log])
+    every = c.gather(mine)
+    if x._pool is not None:
+        x._pool.shutdown()
+    if rank != 0:
+        return None
+    out = drops_summary(every, rounds)
+    out.update(kinds=kinds, plans=plan, slice_bytes=sb)
+    log(f"PDROP end {time.strftime('%H:%M:%S')}: {json.dumps({k: out[k] for k in ('verdict', 'bitwise', 'sites')})}")
+    return out
+
+
+def drops_summary(rows: list, rounds: int) -> dict:
+    """Plan 37: the probe's ranks (p_drops) -> per site its drops over every rank and round (expected: one per rank
+    and round, none at another site), the waits (ms) and the S1 / S4 pump points (ms); the bitwise checks; the served
+    counters summed over the ranks (rank 0's are what the frontend's /state shows); verdict PASS iff every record is
+    bit for bit the blocking export's and every site was forced as planned on every rank in every round."""
+    def ms(xs):
+        xs = sorted(xs)
+        return dict(n=len(xs), median=round(statistics.median(xs), 3), p90=round(xs[int(0.9 * (len(xs) - 1))], 3),
+                    max=round(xs[-1], 3)) if xs else None
+
+    sites, out = {"S1": "cancel", "S2": "event", "S4": "pump", "S3": "drain"}, {}
+    for site, key in sites.items():
+        got = [r[site] for row in rows for r in row["rounds"]]
+        out[site] = dict(site=key, drops=sum(d[f"export_drop_{key}"] for d in got), expected=len(rows) * rounds,
+                         other_sites=sum(d[k] for d in got for k in d if k.startswith("export_drop_") and not
+                                         k.endswith("_s") and k != f"export_drop_{key}"),
+                         wait_ms=ms([1e3 * d[f"export_drop_{key}_s"] for d in got if d[f"export_drop_{key}"]]),
+                         pump_ms=ms([1e3 * d["pump_s"] for d in got if d.get("pump_s") is not None]))
+    bad = [(row["rank"], b) for row in rows for b in row["bad"]]
+    n = sum(row["checks"] for row in rows)
+    ahead = all(r["S2_ahead"] == [True, False] for row in rows for r in row["rounds"])
+    forced = all(v["drops"] == v["expected"] and not v["other_sites"] for v in out.values())
+    return dict(verdict="PASS" if n and not bad and forced and ahead else "FAIL",
+                bitwise=dict(records=n, expected=len(rows) * rounds * 5, mismatches=bad[:16]), forced=forced,
+                s2_ahead_as_planned=ahead, sites=out,
+                totals={k: round(sum(row["stats"][k] for row in rows), 6) for k in rows[0]["stats"]},
+                rank0=rows[0]["stats"],
+                wait_ms_per_rank={row["rank"]: {s: [round(1e3 * r[s][f"export_drop_{k}_s"], 3) for r in row["rounds"]]
+                                                for s, k in sites.items()} for row in rows},
+                export_log_rank0=rows[0]["log"])
 
 
 def run_phase(ph: dict, c, B) -> None:
@@ -1185,7 +1406,7 @@ def supervise(a) -> int:
         argv = ["--out", str(out), "--work", str(work), "--nodes", ",".join(map(str, nodes)), "--port", str(master),
                 "--world", str(world), "--timed-not-before", str(a.timed_not_before), "--iters", str(a.iters),
                 "--quiet-wait-s", str(a.quiet_wait_s), "--mode", mode, "--ptimed", str(a.ptimed), "--repeats",
-                str(a.repeats)] + (
+                str(a.repeats), "--pdrop", str(a.pdrop)] + (
                     ["--dry"] if a.dry else [])
         procs, logs, cwds = [], [], []
         for r, core in enumerate(cores):
@@ -1240,7 +1461,8 @@ def supervise(a) -> int:
         procs2, logs2, pc_cwds = spawn("pcheck", P_PROFILE, P_PROFILE, "pc")
         t2 = time.time()
         stopped2, marks2 = watch(procs2, logs2, {"selftest": "SELFTEST all ", "warm": "pcheck done",
-                                                 "ptimed": "PTIMED start"}, t2, a.pcheck_timeout_s)
+                                                 "ptimed": "PTIMED start", "pdrop": "PDROP start"}, t2,
+                                 a.pcheck_timeout_s)
         rc2 = [p.wait() for p in procs2]
         pc = json.loads(f.read_text()) if f.exists() else {}
         pc.update(rc=sorted(set(rc2)), stopped=stopped2, marks=marks2, seconds_total=round(time.time() - t2, 1))
@@ -1252,7 +1474,7 @@ def supervise(a) -> int:
     procs, logs, cwds, stopped, marks, rc = [], [], [], None, {}, []
     if pc is not None and pc.get("stop"):  # STOP: a byte differed in the P-pool part; nothing more runs
         stopped = f"not run: the P-pool part stopped ({pc.get('stop')})"
-    else:
+    elif a.loopback:
         procs, logs, cwds = spawn("loopback", PROFILE, PLACE_PROFILE, "lb")
         stopped, marks = watch(procs, logs, {"selftest": "SELFTEST all ", "warm": "loopback: warm-up done",
                                              "timed": "LOOPBACK timed: start", "L7": "LOOPBACK d L7"}, time.time(),
@@ -1269,11 +1491,11 @@ def supervise(a) -> int:
     devs = range(4, 16) if not a.dry else ()
     cores_found = [str(p) for d in [out, work, *cwds, *pc_cwds] for p in Path(d).rglob("core*")
                    if p.is_file() and (p.name == "core" or p.name[5:].isdigit() and p.name[4] == ".")]  # (core dumps)
-    v = verdicts(res, rc, prompts, dec)
+    v = verdicts(res, rc, prompts, dec) if a.loopback else {}  # (plan 37 `--loopback 0`: the P-pool part only)
     lines = {r: lp.read_text(errors="replace").count("PD_KDA_FALLBACK") for r, lp in enumerate(logs) if lp.exists()}
     lines = {r: n for r, n in lines.items() if n}  # (every fallback line must be one a verdict above already failed)
-    attributed = v["warm"]["kda_fallback"] or any(v[k].get("kda_fallback") for k in ("1a", "1b", "L4", "L5", "L6")) \
-        or res.get("timed_kda_fallback")
+    attributed = a.loopback and (v["warm"]["kda_fallback"] or any(v[k].get("kda_fallback") for k in (
+        "1a", "1b", "L4", "L5", "L6")) or res.get("timed_kda_fallback"))
     v["kda_lines"] = dict(ranks=lines, verdict="PASS" if not lines else "FAIL" if not attributed else "attributed")
     v["health"] = dict(before_ok=X.health_ok(health0, devs), after_ok=X.health_ok(health1, devs),
                        unchanged=health0 == health1, verdict="PASS" if health0 == health1 and X.health_ok(
@@ -1281,6 +1503,7 @@ def supervise(a) -> int:
     v["pcheck"] = dict(verdict=None) if pc is None else {k: pc.get(k) for k in (
         "verdict", "profile", "arena_pages", "line_gib", "min_free_held_gib", "rc", "stopped", "seconds_total")}
     v["ptimed"] = ((pc or {}).get("timed") or {}).get("summary")  # (plan 31 step 2's lines)
+    v["pdrop"] = (pc or {}).get("drops")  # (plan 37's forced drop sites)
     nrt = {}  # plan 31's KILL line: any runtime error or timeout (outside the free-HBM probes' refusal dumps)
     for lp in [*logs, *logs2]:
         if lp.exists():
@@ -1294,13 +1517,21 @@ def supervise(a) -> int:
                    startup=res.get("startup"), arenas=placed, nodes=nodes, health_before=health0, health_after=health1,
                    validity=VALIDITY, outside=[w for w in res.get("timed", [])])
     (out / "pd_loopback.json").write_text(json.dumps(summary, indent=1, default=str))
-    for k in ("warm", "1a", "1b", "L4", "L5", "L6", "L7", "health", "kda_lines", "timed", "pcheck", "nrt_errors"):
-        print(f"{k}: {(v[k] or {}).get('verdict')}", flush=True)
+    for k in ("warm", "1a", "1b", "L4", "L5", "L6", "L7", "health", "kda_lines", "timed", "pcheck", "pdrop",
+              "nrt_errors"):
+        if k in v:
+            print(f"{k}: {(v[k] or {}).get('verdict')}", flush=True)
     print(f"PTIMED_SUMMARY {json.dumps(v['ptimed'], default=str)}", flush=True)
-    print(f"timed: {json.dumps(v['timed'])}\nrc {sorted(set(rc))}, stopped {stopped}", flush=True)
+    if a.pdrop:  # plan 37: the drops per site (counts, waits), the bitwise checks
+        d = v["pdrop"] or {}
+        keep = ("verdict", "skipped", "bitwise", "forced", "s2_ahead_as_planned", "sites", "totals", "rank0")
+        print(f"PDROP_SUMMARY {json.dumps({k: d.get(k) for k in keep}, default=str)}", flush=True)
+    print(f"timed: {json.dumps(v.get('timed'))}\nrc {sorted(set(rc))}, stopped {stopped}", flush=True)
     for ar in arenas:
         ar.close()
-    return 1 if stopped or (pc is not None and pc.get("stopped")) or (any(rc) and not res.get("L7_started")) else 0
+    bad_drop = a.pdrop and not a.dry and ((pc or {}).get("drops") or {}).get("verdict") != "PASS"
+    return 1 if stopped or (pc is not None and pc.get("stopped")) or (any(rc) and not res.get("L7_started")) \
+        or bad_drop else 0
 
 
 def main() -> None:
@@ -1315,6 +1546,8 @@ def main() -> None:
     ap.add_argument("--pcheck-first", type=int, default=0)  # 1: the P-pool part before the loopback (plan 31 step 2)
     ap.add_argument("--ptimed", type=int, default=0)  # 1: plan 31 step 2's timed export arms in the P-pool part
     ap.add_argument("--repeats", type=int, default=1)  # 0: no prefill-repeat phases (plan 19's digests: information)
+    ap.add_argument("--pdrop", type=int, default=0)  # 1: plan 37's forced drop sites in the P-pool part (`p_drops`)
+    ap.add_argument("--loopback", type=int, default=1)  # 0: no loopback part (plan 37: the P-pool part alone)
     ap.add_argument("--quiet-wait-s", type=float, default=1200.0)
     ap.add_argument("--arena-gb", type=float, default=16.0)
     ap.add_argument("--timeout-s", type=float, default=8400.0)

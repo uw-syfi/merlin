@@ -941,6 +941,8 @@ def _replica_state(r: Replica) -> dict:
     out = {k: s.get(k, 0) for k in keys}
     out["prefill_steps_by_groups"] = list(s.get("prefill_steps_by_groups") or [])  # plan 5 (index = groups - 1)
     out["spec_accept_hist"] = list(s.get("spec_accept_hist") or [])
+    if s.get("xfer") is not None:  # plan 37: a P/D pool leader's hand-off counters (its rank's, group 0)
+        out["xfer"] = s["xfer"]
     if s.get("prefix_cache") is not None:  # AgentX stage 1
         out["prefix_cache"] = s["prefix_cache"]
         out["arena_free"] = s.get("arena_free")

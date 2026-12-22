@@ -587,6 +587,9 @@ class Leader:
                                      entries=[len(x) for x in cache.entries],
                                      snap_free=[len(x) for x in cache.snap_free],
                                      host_entries=[len(x) for x in cache.hosts], host_used=list(cache.host_used))
+        xfer = getattr(self.sched, "xfer", None)
+        if xfer is not None:  # plan 37: a P/D pool leader's hand-off counters (pd_xfer.RankXfer.stats)
+            d["xfer"] = dict(xfer.stats)
         self.link.send(("stats", d))
         self.t_stats = time.monotonic()
 
