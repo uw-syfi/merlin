@@ -15,7 +15,9 @@
   window (simulated kernels) the rows below 131,072 equal the 131,072 bucket's one-pass union on the same operands
   bit for bit after the cross-shard merge, and every row is within the union's tolerance of the host reference;
 - the engine keys the 262k bucket's prefill to the split back's stage list (`Engine.prefill_key`), whose regions
-  hold one key half's back each at every granularity.
+  hold one key half's back each at every granularity, and with EngineConfig.mtp_split_back (the 200M prefill pools')
+  its MTP window step likewise (`Engine.mtp_prefill_key`); plan 62 (g)'s pad-row mask follows
+  EngineConfig.union_pad_rows (the 200M pools'), in the stage lists and in the startup self-test.
 
     python -m pytest merlin/serving/qwen3_8_flash_next/neuron/tests/test_qsa_union_engine.py -q
 """
@@ -54,6 +56,12 @@ def _rs_head_group(k: int):
     """Single-rank stand-in of the KV head's reduce-scatter: head group k's chunk (with `_ag_repeat` the merge's max
     is the rank's own, so the result is head group k's normalized attention of this shard)."""
     return lambda x: x.view(SH.KV_SHARDS, -1, *x.shape[1:])[k]
+
+
+def _no_kv():
+    """The cache of the tests that stub the union kernels: only its dtype is read (bf16, so the FP8 KV scales stay
+    1.0)."""
+    return {"k": torch.empty(0, dtype=torch.bfloat16), "v": torch.empty(0, dtype=torch.bfloat16)}
 
 
 def _window(C, T, start, shard_i, seed):
@@ -137,7 +145,7 @@ def test_build_is_fixed_and_self_test_glue(ks2, monkeypatch):
     monkeypatch.setattr(UP, "PD_VARIANT", "full")
     monkeypatch.setattr(UP, "union_kernel_outputs", kout)
     with pytest.raises(StopIteration):
-        SH.attention_union_pd(torch.zeros(1, 10, 6, 256, dtype=torch.bfloat16), {"k": None, "v": None},
+        SH.attention_union_pd(torch.zeros(1, 10, 6, 256, dtype=torch.bfloat16), _no_kv(),
                               torch.zeros(1, 1600, dtype=torch.int32), torch.arange(10).view(1, 10),
                               torch.zeros(1, 10, 12800, dtype=torch.bfloat16), torch.tensor([0]), SH._ag_repeat, None)
     assert seen["kout"] == (1024, "pe", "syncpk", 2, (10, 16384), (1, 2048))  # 100k: padded to the prep's width
@@ -153,6 +161,9 @@ def test_build_is_fixed_and_self_test_glue(ks2, monkeypatch):
     k = seen["st"]
     assert k["shapes"] == ((512, 131072), (512, 65536)) and k["kts"] == (1024,) and k["shards"] == 2
     assert (k["variant"], k["oob"], k["halves_mode"], k["windows"]) == ("pe", "syncpk", "split", 1)
+    assert k["pad_rows"] is False  # main's self-test: the pad-row check only with the engine's union_pad_rows
+    SH.union_pd_self_test("cpu", 512, {65536}, pad_rows=True)  # plan 62 (g): the 200M prefill pools' check
+    assert seen["st"]["pad_rows"] is True and seen["st"]["shapes"] == ((512, 65536),)
     SH.union_pd_self_test("cpu", 512, {102400, 131072, 262144}, windows=4)  # 100k runs the kernels at 131k's shapes
     k = seen["st"]
     assert k["shapes"] == ((512, 262144), (512, 131072)) and (k["halves_mode"], k["windows"]) == ("split", 4)
@@ -167,7 +178,7 @@ def test_262k_runs_the_131k_kernel_shapes(ks2, monkeypatch):
     build, h0's q12 and partials passed to h1; `attention_union_pd` refuses the two-half width in one call."""
     calls = []
 
-    def kout(q12, k, v, lbt, pos, gb, shard, shards, kt, kernels=None, variant=None, oob=None):
+    def kout(q12, k, v, lbt, pos, gb, shard, shards, kt, kernels=None, variant=None, oob=None, k_scale=1.0):
         calls.append(dict(shapes=(tuple(q12.shape), tuple(lbt.shape), tuple(pos.shape), tuple(gb.shape)),
                           lbt=lbt.clone(), pos=pos.clone(), gb=gb.clone(), build=(shards, kt, variant, oob), q12=q12))
         rows = UP.prep_geometry(q12.shape[0], gb.shape[-1])[1] + 2
@@ -184,16 +195,16 @@ def test_262k_runs_the_131k_kernel_shapes(ks2, monkeypatch):
         lbt = torch.randint(1, 5000, (1, LB), generator=g, dtype=torch.int32)
         gb = (torch.rand(1, T, C // 8, generator=g) < 0.99).to(torch.bfloat16) * SH.GROUP_BIAS
         if C == 131072:
-            out = SH.attention_union_pd(q, {"k": None, "v": None}, lbt, pos, gb, torch.tensor([1]), SH._ag_repeat,
+            out = SH.attention_union_pd(q, _no_kv(), lbt, pos, gb, torch.tensor([1]), SH._ag_repeat,
                                         _rs_head_group(0))
         else:
             with pytest.raises(AssertionError, match="split back"):
-                SH.attention_union_pd(q, {"k": None, "v": None}, lbt, pos, gb, torch.tensor([1]), SH._ag_repeat,
+                SH.attention_union_pd(q, _no_kv(), lbt, pos, gb, torch.tensor([1]), SH._ag_repeat,
                                       _rs_head_group(0))
-            h = SH.prefill_back_h0(q[0], gb, {"k": None, "v": None}, pos.view(T), lbt.view(LB), torch.tensor([1]),
+            h = SH.prefill_back_h0(q[0], gb, _no_kv(), pos.view(T), lbt.view(LB), torch.tensor([1]),
                                    ag=SH._ag_repeat)
             assert len(h) == 4 and torch.equal(h[0], SH._gather_q(q[0], SH._ag_repeat))
-            out = SH.prefill_back_h1(*h, q[0], gb, {"k": None, "v": None}, pos.view(T), lbt.view(LB),
+            out = SH.prefill_back_h1(*h, q[0], gb, _no_kv(), pos.view(T), lbt.view(LB),
                                      torch.tensor([1]), None, ag=SH._ag_repeat, rs=_rs_head_group(0))
             out = out[None]
         assert tuple(out.shape) == (1, T, 6, 256)
@@ -262,9 +273,12 @@ def test_union_pd_262k_window(ks2, start, shard):
 
 def test_engine_self_test_on_simulated_kernels(ks2):
     """The engine's startup call at its chunk rows on its own pools passes on the simulated kernels (64k: the
-    narrowest union bucket job 2 runs), the union prep's draws (fe63d18) at its launch shape included."""
-    stats = SH.union_pd_self_test("cpu", 512, [65536], log=lambda *a: None)
-    assert set(stats) == {"512x65536_kt1024", "prep"} and stats["512x65536_kt1024"]["rel_l2"] < UP.UNION_TOL["rel_l2"]
+    narrowest union bucket job 2 runs), the union prep's draws (fe63d18) at its launch shape included, with the 200M
+    prefill pools' pad-row check (EngineConfig.union_pad_rows)."""
+    stats = SH.union_pd_self_test("cpu", 512, [65536], log=lambda *a: None, pad_rows=True)
+    assert set(stats) == {"512x65536_kt1024", "512x65536_kt1024_pad_rows", "prep"}  # the pad mask's check
+    assert stats["512x65536_kt1024"]["rel_l2"] < UP.UNION_TOL["rel_l2"]
+    assert all(v["invariant"] for v in stats["512x65536_kt1024_pad_rows"].values())
     assert stats["prep"]["shapes"] == [[512, 65536]], stats["prep"]
 
 

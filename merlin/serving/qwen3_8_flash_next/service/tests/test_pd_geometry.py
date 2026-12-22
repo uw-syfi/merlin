@@ -140,3 +140,5 @@ def test_unbuildable_program_fails_the_gate(monkeypatch):
     assert res["status"] == "fail" and res["programs"]["decode"]["errors"] == 2
     assert {d["name"] for d in res["diff"]} == {"decode ['prefill', 1] layer", "decode ['mtp_prefill', 1] layer"}
     assert all(d["field"] == "program" and d["error"] == "KeyError: 'fused_decode'" for d in res["diff"])
+
+

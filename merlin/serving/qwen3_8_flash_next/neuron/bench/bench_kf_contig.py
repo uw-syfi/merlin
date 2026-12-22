@@ -281,5 +281,298 @@ def _load_device_kernels():
     return {k: wrap_nki(nki.jit(fn))[2] for k, fn in entries.items()}
 
 
+def _run_dry_cpu(dtype: torch.dtype) -> None:
+    """CPU dry-run of S1 bit-exactness using `_nki_cpu_verifier.py` (no Neuron device required)."""
+    global nl, _PAGED_KF_MOD
+    from merlin.serving.qwen3_8_flash_next.neuron.tests import _nki_cpu_verifier as ver
+
+    nki_pkg, nisa_m, nl_m = ver._build_mock_nki_modules()
+    nl = nl_m
+    orig_ap = ver.SimTensor.ap
+
+    def _ap_with_dtype(self, pattern, offset=0, scalar_offset=None, vector_offset=None, indirect_dim=0, dtype=None):
+        if dtype is not None and dtype is not self.dtype:
+            t_view = ver.SimTensor(self._raw.view(dtype.torch_dtype), dtype, self.buffer, self._loop_depth)
+            return orig_ap(t_view, pattern, offset=offset, scalar_offset=scalar_offset,
+                           vector_offset=vector_offset, indirect_dim=indirect_dim)
+        return orig_ap(self, pattern, offset=offset, scalar_offset=scalar_offset,
+                       vector_offset=vector_offset, indirect_dim=indirect_dim)
+
+    def _tensor_scalar_cumulative(dst, src, op0, op1, imm0, reverse0=False, engine=None):
+        d, _ = ver._read_val(src)
+        o0 = ver._unwrap_scalar_or_vec(imm0, d.shape, require_f32_sbuf=True)
+        t = ver._apply_op(op0, o0, d) if reverse0 else ver._apply_op(op0, d, o0)
+        assert op1 == "add", op1
+        ver._write_val(dst, torch.cumsum(t.to(torch.float32), dim=-1))
+
+    ver.SimTensor.ap = _ap_with_dtype
+    nisa_m.tensor_scalar_cumulative = _tensor_scalar_cumulative
+    sys.modules["nki"] = nki_pkg
+    sys.modules["nki.isa"] = nisa_m
+    sys.modules["nki.language"] = nl_m
+    if "nkilib.core.utils.kernel_assert" not in sys.modules:
+        ka = types.ModuleType("nkilib.core.utils.kernel_assert")
+        ka.kernel_assert = lambda c, m="": (_ for _ in ()).throw(AssertionError(m)) if not c else None
+        for mod_n in ("nkilib", "nkilib.core", "nkilib.core.utils"):
+            sys.modules[mod_n] = types.ModuleType(mod_n)
+        sys.modules["nkilib.core.utils.kernel_assert"] = ka
+
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_front_pd_nki as KF
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_front_scores_contig_nki as KC
+
+    _PAGED_KF_MOD = KF
+    SH.configure(2, sink=True)
+    for R, L, C in ((16, 4, 16384), (16, 1, 16384)):
+        d = make_pools_and_inputs(R, L, C, nblk=512, num_slots=24, max_nlb=512, dtype=dtype, seed=400 + R + C)
+        c_p, m_p = ver.run_nki_lnc2(KF.KF_DBG_ENTRIES[L], d["q_idx"], d["comp_pool"], d["lbt"], d["gid_bucket"],
+                                    d["pos"], nprog=2)
+        c_c, m_c = ver.run_nki_lnc2(KC.KF_CONTIG_DBG_ENTRIES[L], d["q_idx"], d["comp_slot"], d["seq_slots"],
+                                    d["gid_bucket"], d["pos"], nprog=2)
+        bad_m = int((m_p.view(torch.int32) != m_c.view(torch.int32)).sum())
+        bad_v, bad_g = FP.cand_set_bad(c_c, c_p[0], c_p[1])
+        assert bad_m == 0 and bad_v is None and bad_g is None, (R, L, C, bad_m, bad_v, bad_g)
+        print(f"DRY-CPU S1 PASS: R={R} L={L} C={C} dtype={dtype}: masked_diff=0 cand_set_bad=(None, None)", flush=True)
 
 
+def main():
+    ap = argparse.ArgumentParser(description="1-core silicon A/B bench for F3 contiguous comp_slot K_F")
+    ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--warm", type=int, default=5)
+    ap.add_argument("--dtype", choices=("fp8", "bf16"), default="fp8")
+    ap.add_argument("--nblk", type=int, default=26000, help="Paged comp_pool local blocks per shard (52000 / 2)")
+    ap.add_argument("--num-slots", type=int, default=32, help="Decode slots in comp_slot (S_SLOTS)")
+    ap.add_argument("--max-ctx", type=int, default=262144, help="Max context allocated in comp_slot (131072 or 262144)")
+    ap.add_argument("--shapes", type=str, default="", help="Comma-separated RxLxC list (overrides defaults)")
+    ap.add_argument("--quick", action="store_true", help="Only run 64x4x131072 and 16x1x131072")
+    ap.add_argument("--skip-s1", action="store_true")
+    ap.add_argument("--dry-cpu", action="store_true", help="Verify S1 bit-exactness on CPU verifier")
+    ap.add_argument("--out", type=str, default="", help="Optional JSON output path")
+    args = ap.parse_args()
+
+    dtype = Q.FP8 if args.dtype == "fp8" else torch.bfloat16
+    if args.dry_cpu:
+        _run_dry_cpu(dtype)
+        return
+
+    from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+
+    SH.configure(2, sink=True)
+    dev = rt.device(0)
+    max_nlb = args.max_ctx // SH.TOK_PER_SB
+    shapes = (
+        parse_shapes(args.shapes) if args.shapes
+        else [(64, 4, 131072), (16, 1, 131072)] if args.quick
+        else [sh for sh in DEFAULT_SHAPES if sh[2] <= args.max_ctx]
+    )
+    eff_slots = max(args.num_slots, max((r // l for r, l, _ in shapes), default=1) + 1)
+    kerns = _load_device_kernels()
+
+    print(
+        f"=== bench_kf_contig (core={os.environ.get('NEURON_RT_VISIBLE_CORES', '0')}, dtype={args.dtype}, "
+        f"nblk={args.nblk}, S_SLOTS={eff_slots}, MAX_NLB={max_nlb} [{args.max_ctx // 1024}k]) ===",
+        flush=True,
+    )
+
+    # ------------------------------------------------------------------ S1: Bit-exact correctness gate
+    s1_results = []
+    if not args.skip_s1:
+        s1_list = [sh for sh in S1_SHAPES if sh[2] <= args.max_ctx]
+        if args.quick:
+            s1_list = [(64, 4, 16384), (64, 4, 131072), (16, 1, 131072)]
+        for R, L, C in s1_list:
+            t0 = time.time()
+            d = make_pools_and_inputs(R, L, C, nblk=args.nblk, num_slots=eff_slots, max_nlb=max_nlb,
+                                      dtype=dtype, seed=1000 + R + L + C)
+            q_d = d["q_idx"].to(dev)
+            cp_d = d["comp_pool"].to(dev)
+            cs_d = d["comp_slot"].to(dev)
+            lbt_d = d["lbt"].to(dev)
+            sl_d = d["seq_slots"].to(dev)
+            gid_d = d["gid_bucket"].to(dev)
+            pos_d = d["pos"].to(dev)
+
+            c_p, m_p = [t.cpu() for t in rt.compile(kerns[f"paged_l{L}_v4_dbg"])(q_d, cp_d, lbt_d, gid_d, pos_d)]
+            c_c, m_c = [t.cpu() for t in rt.compile(kerns[f"contig_k16_l{L}_dbg"])(q_d, cs_d, sl_d, gid_d, pos_d)]
+            c_k4 = rt.compile(kerns[f"contig_k4_l{L}"])(q_d, cs_d, sl_d, gid_d, pos_d).cpu()
+            m_s16 = rt.compile(kerns[f"contig_l{L}_scores_k16"])(q_d, cs_d, sl_d, gid_d, pos_d).cpu()
+            m_s4 = rt.compile(kerns[f"contig_l{L}_scores_k4"])(q_d, cs_d, sl_d, gid_d, pos_d).cpu()
+
+            bad_m = int((m_p.view(torch.int32) != m_c.view(torch.int32)).sum())
+            bad_s16 = int((m_p.view(torch.int32) != m_s16.view(torch.int32)).sum())
+            bad_s4 = int((m_p.view(torch.int32) != m_s4.view(torch.int32)).sum())
+            bad_v16, bad_g16 = FP.cand_set_bad(c_c, c_p[0], c_p[1])
+            bad_v4, bad_g4 = FP.cand_set_bad(c_k4, c_p[0], c_p[1])
+            bad_s1 = 0
+            if L == 4:
+                m_s1 = rt.compile(kerns["contig_l4_scores_k1"])(q_d, cs_d, sl_d, gid_d, pos_d).cpu()
+                bad_s1 = int((m_p.view(torch.int32) != m_s1.view(torch.int32)).sum())
+            ok = (bad_m == 0 and bad_s16 == 0 and bad_s4 == 0 and bad_s1 == 0
+                  and bad_v16 is None and bad_g16 is None and bad_v4 is None and bad_g4 is None)
+            row = dict(R=R, L=L, C=C, ok=ok, bad_m=bad_m, bad_s16=bad_s16, bad_s4=bad_s4, bad_s1=bad_s1,
+                       bad_v16=bad_v16, bad_g16=bad_g16, bad_v4=bad_v4, bad_g4=bad_g4,
+                       wall_s=round(time.time() - t0, 1))
+            s1_results.append(row)
+            print(f"S1 R={R:3d} L={L} C={C // 1024:3d}k: {'PASS' if ok else 'FAIL'} {json.dumps(row)}", flush=True)
+            if not ok:
+                raise SystemExit(1)
+
+        # Also verify S1 mirror scatter (`qsa_dec_post_proj_write_kvrc_cs_s2`) + `matmul_wt` parity on silicon
+        from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_write as DW
+        dw_res = DW.post_proj_self_test(
+            dev, num_blocks=512, rows=64, lb=2048, ring=8, sink_block=1, shard=1,
+            kv_dtype=dtype, comp_dtype=dtype, test_comp_slot=True, compile_fn=rt.compile,
+        )
+        s1_results.append(dict(kind="post_proj_write_cs", **dw_res))
+
+    # ------------------------------------------------------------------ Timing: 1-core silicon A/B (100% fast-path!)
+    timings = {}
+    for R, L, C in shapes:
+        key = f"{R}x{L}x{C // 1024}k"
+        d = make_fast_path_inputs(R, L, C, nblk=args.nblk, num_slots=eff_slots, max_nlb=max_nlb,
+                                  dtype=dtype, seed=2000 + R + L + C)
+        q_d = d["q_idx"].to(dev)
+        cp_d = d["comp_pool"].to(dev)
+        cs_d = d["comp_slot"].to(dev)
+        lbt_d = d["lbt"].to(dev)
+        sl_d = d["seq_slots"].to(dev)
+        gid_d = d["gid_bucket"].to(dev)
+        pos_d = d["pos"].to(dev)
+
+        paged_args = (q_d, cp_d, lbt_d, gid_d, pos_d)
+        contig_args = (q_d, cs_d, sl_d, gid_d, pos_d)
+
+        # Verify ok == R/R (0 fallback rows) before timing!
+        masked_d = rt.compile(kerns[f"contig_l{L}_scores_k16"])(*contig_args)
+        _, ok_d = rt.compile(kerns["select_v4_probe"])(masked_d, gid_d)
+        ok_n = int((ok_d.cpu() > 0.5).sum().item())
+        assert ok_n == R, f"Timing batch {key} fell back on {R - ok_n}/{R} rows!"
+
+        rec = {"fast_path_ok": f"{ok_n}/{R}"}
+        rec["paged_kf_v21"] = _measure_us(rt, kerns[f"paged_l{L}"], paged_args, iters=args.iters, warm=args.warm)
+        rec["paged_kf"] = _measure_us(rt, kerns[f"paged_l{L}_v4"], paged_args, iters=args.iters, warm=args.warm)
+        if f"contig_k16_l{L}_v3" in kerns:
+            rec["contig_k16_v3"] = _measure_us(rt, kerns[f"contig_k16_l{L}_v3"], contig_args,
+                                               iters=args.iters, warm=args.warm)
+        rec["contig_k16"] = _measure_us(rt, kerns[f"contig_k16_l{L}"], contig_args, iters=args.iters, warm=args.warm)
+        if f"contig_k4_l{L}" in kerns:
+            rec["contig_k4"] = _measure_us(rt, kerns[f"contig_k4_l{L}"], contig_args, iters=args.iters, warm=args.warm)
+        rec["paged_scores"] = _measure_us(rt, kerns[f"paged_l{L}_scores"], paged_args, iters=args.iters, warm=args.warm)
+        rec["contig_scores_k16"] = _measure_us(rt, kerns[f"contig_l{L}_scores_k16"], contig_args,
+                                               iters=args.iters, warm=args.warm)
+        if f"contig_l{L}_scores_k4" in kerns:
+            rec["contig_scores_k4"] = _measure_us(rt, kerns[f"contig_l{L}_scores_k4"], contig_args,
+                                                  iters=args.iters, warm=args.warm)
+        if L == 4:
+            rec["contig_scores_k1"] = _measure_us(rt, kerns["contig_l4_scores_k1"], contig_args,
+                                                  iters=args.iters, warm=args.warm)
+        rec["select_only"] = _measure_us(rt, kerns["select_v4"], (masked_d, gid_d),
+                                         iters=args.iters, warm=args.warm)
+
+        timings[key] = rec
+        p_v21 = rec["paged_kf_v21"]["inblock_us"]
+        p_kf = rec["paged_kf"]["inblock_us"]
+        c16_kf = rec["contig_k16"]["inblock_us"]
+        c3_str = (f"  k16_v3={rec['contig_k16_v3']['inblock_us']:6.1f}us"
+                  if "contig_k16_v3" in rec else "")
+        p_sc = rec["paged_scores"]["inblock_us"]
+        c16_sc = rec["contig_scores_k16"]["inblock_us"]
+        sel_us = rec["select_only"]["inblock_us"]
+        print(
+            f"TIME {key:11s} [ok={ok_n}/{R}] | K_F: paged_v21={p_v21:5.1f}  paged_v4={p_kf:5.1f}  "
+            f"contig_v4={c16_kf:5.1f}us ({c16_kf - p_kf:+5.1f}us vs v4, {c16_kf - p_v21:+5.1f}us vs v21)"
+            f"{c3_str} | _scores: {p_sc:5.1f}->{c16_sc:5.1f}us ({c16_sc - p_sc:+5.1f}us) | _select_v4={sel_us:5.1f}us",
+            flush=True,
+        )
+
+    # Mirror-scatter overhead A/B: `post_proj_write_kvrc_s2` vs `post_proj_write_kvrc_cs_s2` + `F.linear` vs `matmul_wt`
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_write as DW
+    g_w = torch.Generator().manual_seed(4242)
+    R_w, H_w, W_w, NBLK_w, LB_w = 64, 2560, 4224, 512, 2048
+    x_w = (torch.randn(R_w, H_w, generator=g_w) * 0.5).to(torch.bfloat16).to(dev)
+    w_proj = (torch.randn(W_w, H_w, generator=g_w) * 0.02).to(torch.bfloat16).to(dev)
+    w_proj_t = w_proj.cpu().t().contiguous().to(w_proj.device)
+    t_flin = _measure_us(rt, lambda x_, wp_: torch.nn.functional.linear(x_, wp_), (x_w, w_proj),
+                         iters=args.iters, warm=args.warm)
+    t_mwt = _measure_us(rt, lambda x_, wt_: torch.matmul(x_, wt_), (x_w, w_proj_t),
+                        iters=args.iters, warm=args.warm)
+    ao_w = torch.matmul(x_w, w_proj_t)
+    rt.wait(ao_w)
+    c_w = Q.new_cache(NBLK_w, 1, device=dev, dtype=dtype, ring=8, comp_dtype=dtype)
+    c_w["comp_slot"] = torch.zeros(eff_slots, max_nlb, SH.GPB, Q.IDX_DIM, dtype=dtype, device=dev)
+    rt_w = Q.make_rope_table(131072 + 64).to(dev)
+    lbt_w = torch.randint(2, NBLK_w, (R_w, LB_w), generator=g_w, dtype=torch.int32).to(dev)
+    pos_w = torch.tensor([(b * 64 + 32 + 3 + j) for b in range(R_w // 4) for j in range(4)], dtype=torch.int64).to(dev)
+    sh_w = torch.tensor([1], dtype=torch.int64).to(dev)
+    cs_w = torch.arange(1, R_w // 4 + 1, dtype=torch.int32, device=dev)
+    norms_w = {
+        "q_norm": torch.zeros(Q.HEAD_DIM, dtype=torch.bfloat16, device=dev),
+        "k_norm": torch.zeros(Q.HEAD_DIM, dtype=torch.bfloat16, device=dev),
+        "idx_q_ln": torch.zeros(Q.IDX_DIM, dtype=torch.bfloat16, device=dev),
+        "idx_k_ln": torch.zeros(Q.IDX_DIM, dtype=torch.bfloat16, device=dev),
+    }
+
+    def _run_ppw_base(ao_, rt_, lbt_, pos_, sh_, qn_, kn_, iq_, ik_, kp_, vp_, rp_, cp_):
+        return DW.post_proj_write(
+            ao_, {"q_norm": qn_, "k_norm": kn_, "idx_q_ln": iq_, "idx_k_ln": ik_},
+            {"k": kp_, "v": vp_, "raw": rp_, "comp": cp_}, rt_, pos_, lbt_, sh_, sink_block=1,
+        )
+
+    def _run_ppw_cs(ao_, rt_, lbt_, pos_, sh_, qn_, kn_, iq_, ik_, kp_, vp_, rp_, cp_, cs_, csl_):
+        return DW.post_proj_write(
+            ao_, {"q_norm": qn_, "k_norm": kn_, "idx_q_ln": iq_, "idx_k_ln": ik_},
+            {"k": kp_, "v": vp_, "raw": rp_, "comp": cp_, "comp_slot": cs_}, rt_, pos_, lbt_, sh_,
+            sink_block=1, comp_slots=csl_,
+        )
+
+    ppw_base_args = (ao_w, rt_w, lbt_w, pos_w, sh_w, norms_w["q_norm"], norms_w["k_norm"],
+                     norms_w["idx_q_ln"], norms_w["idx_k_ln"], c_w["k"], c_w["v"], c_w["raw"], c_w["comp"])
+    t_ppw_base = _measure_us(rt, _run_ppw_base, ppw_base_args, iters=args.iters, warm=args.warm)
+    t_ppw_cs = _measure_us(rt, _run_ppw_cs, ppw_base_args + (c_w["comp_slot"], cs_w),
+                           iters=args.iters, warm=args.warm)
+    timings["qkv_gemm_R64"] = dict(flin=t_flin, matmul_wt=t_mwt,
+                                   delta_us=round(t_mwt["inblock_us"] - t_flin["inblock_us"], 2))
+    timings["post_proj_write_R64"] = dict(base=t_ppw_base, cs=t_ppw_cs,
+                                          delta_us=round(t_ppw_cs["inblock_us"] - t_ppw_base["inblock_us"], 2))
+    print(
+        f"TIME qkv_gemm R64   | flin={t_flin['inblock_us']:5.1f}us  matmul_wt={t_mwt['inblock_us']:5.1f}us "
+        f"({t_mwt['inblock_us'] - t_flin['inblock_us']:+5.1f}us)",
+        flush=True,
+    )
+    print(
+        f"TIME post_proj R64  | base={t_ppw_base['inblock_us']:5.1f}us  cs_mirror={t_ppw_cs['inblock_us']:5.1f}us "
+        f"({t_ppw_cs['inblock_us'] - t_ppw_base['inblock_us']:+5.1f}us)",
+        flush=True,
+    )
+
+    # Projected decode-step savings (12 main QSA + 1 MTP pass-1 compacted + 2x MTP pass 2..3 = 12x L=4 + 3x L=1)
+    summary = dict(s1=s1_results, timings=timings, projected_step_savings_ms={})
+    for label, k_l4, k_l1 in (
+        ("B16_K3_131k", "64x4x131k", "16x1x131k"),
+        ("B16_K3_262k", "64x4x262k", "16x1x262k"),
+        ("B24_K3_131k", "96x4x131k", "24x1x131k"),
+    ):
+        if k_l4 in timings and k_l1 in timings:
+            for variant in ("contig_k16", "contig_k4"):
+                d_l4 = timings[k_l4]["paged_kf"]["inblock_us"] - timings[k_l4][variant]["inblock_us"]
+                d_l1 = timings[k_l1]["paged_kf"]["inblock_us"] - timings[k_l1][variant]["inblock_us"]
+                step_ms = (12.0 * d_l4 + 3.0 * d_l1) / 1e3
+                summary["projected_step_savings_ms"][f"{label}_{variant}_vs_v4"] = round(step_ms, 3)
+                d_l4_v21 = timings[k_l4]["paged_kf_v21"]["inblock_us"] - timings[k_l4][variant]["inblock_us"]
+                d_l1_v21 = timings[k_l1]["paged_kf_v21"]["inblock_us"] - timings[k_l1][variant]["inblock_us"]
+                step_ms_v21 = (12.0 * d_l4_v21 + 3.0 * d_l1_v21) / 1e3
+                summary["projected_step_savings_ms"][f"{label}_{variant}_vs_v21"] = round(step_ms_v21, 3)
+                print(
+                    f"STEP SAVING {label} ({variant}): vs paged_v4 = 12x {d_l4:+.1f} + 3x {d_l1:+.1f} = {step_ms:+.3f} ms/step"
+                    f" | vs paged_v21 = {step_ms_v21:+.3f} ms/step",
+                    flush=True,
+                )
+
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(summary, indent=2) + "\n")
+        print(f"Wrote {out_p}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -208,6 +208,22 @@ def _vtile(pk, base, NSUB):
     return V.reshape(10, -1)
 
 
+def test_prep_barrier_and_delay_variants_keep_the_records():
+    """Plan 62: the prep with its core barrier (served, PREP_BARRIER), without it (Job D's), and with program 1 delayed
+    (the test-only skew, both barrier settings) writes the same records on the simulator, which runs the programs in
+    turn (so no race here: the device job checks the race)."""
+    assert UK.PREP_BARRIER is True
+    rng = np.random.default_rng(11)
+    T, NL = 128, 2048
+    sel = rng.random((T, NL)) < 0.03
+    lbt = torch.from_numpy(rng.integers(1, 9000, (1, NL // 8)).astype(np.int32))
+    gb = torch.from_numpy(np.where(sel, 0.0, 2.0 ** 22).astype(np.float32)).to(torch.bfloat16)
+    ref = SIM["qsa_union_prep_pd"](gb, lbt)
+    _check_prep(sel, lbt.numpy(), ref[0].numpy(), ref[1].numpy())
+    for b, d in ((True, 0), (False, 0), (True, 16), (False, 16)):
+        rec, ucnt = Sim(UK.prep_variant(UK.PREP_LOOKUP, barrier=b, delay=d))[2](gb, lbt)
+        assert torch.equal(rec, ref[0]) and torch.equal(ucnt, ref[1]), (b, d)
+    assert UK.prep_variant("chunk", barrier=False, delay=16).__name__ == "qsa_union_prep_pd_chunk_b0_d16"
 
 
 @pytest.mark.parametrize("KT,pbase", [(1024, 100003.0 - 32), (2048, 100003.0 - 32), (1024, -288.0)])
@@ -308,6 +324,93 @@ def test_union_partials(C, T, start, shard, KT, kernel, shards):
         ok = rl > 0
         assert torch.equal(m[ok], smx[ok]) and bool((smx[~ok] <= -1e28).all())
         assert st["rel_l2"] <= 1.5 * UP.partials_stats(so, smx, sl, ro, rm, rl)["rel_l2"] + 2e-4
+
+
+def test_pad_rows_unselected_masks_whole_pad_rows():
+    """Plan 62 (g): over W windows of consecutive positions, the rows at positions >= their window's seq_end become
+    GROUP_BIAS on every column (their open group too); the real rows are unchanged; seq_end at the window's start
+    masks it all."""
+    T, NL = 40, 64
+    gb = torch.zeros(T, NL, dtype=torch.bfloat16)
+    gb[:, ::3] = SH.GROUP_BIAS
+    pos = torch.cat([torch.arange(100, 120), torch.arange(500, 520)])
+    out = UP.pad_rows_unselected(gb, pos.view(1, T), torch.tensor([107, 520]))
+    pad = torch.zeros(T, dtype=torch.bool)
+    pad[7:20] = True
+    assert bool((out[pad] == SH.GROUP_BIAS).all()) and torch.equal(out[~pad], gb[~pad])
+    assert bool((UP.pad_rows_unselected(gb[:20], pos[:20], torch.tensor([100])) == SH.GROUP_BIAS).all())
+
+
+def _pad_case(C, start, shard, n, seed):
+    """`_case` at T 40 with random ~512-group visible selections: n real rows, and two pad-row selection sets."""
+    T = 40
+    cache, lbt, sh, pos, _, q12, Kf, Vf = _case(C, T, start, shard, seed, 2)
+    NL = C // 8
+    gid = UP.local_group_ids_ks(NL, sh, 2).long()
+    vis = 4 * gid[None, :] + 3 <= pos.view(T, 1)
+
+    def pick(s):
+        r = torch.rand(T, NL, generator=torch.Generator().manual_seed(s))
+        return vis & (r < 512.0 / vis.sum(-1, keepdim=True).clamp_min(1))
+
+    real = torch.arange(T).view(T, 1) < n
+    sels = [torch.where(real, pick(seed + 1), pick(seed + k)) for k in (2, 3)]
+    return cache, lbt, sh, pos, q12, Kf, Vf, [UP.group_bias_ks(x, pos, sh, 2) for x in sels]
+
+
+@pytest.mark.parametrize("C,start,shard,n", [(16384, 12001, 0, 31), (16384, 12001, 1, 31), (65536, 60001, 0, 7),
+                                             (16384, 9001, 1, 0)])
+def test_pad_rows_mask_real_rows_invariant(C, start, shard, n):
+    """Plan 62 (g), simulator, the served build ("pe", syncpk), one 40-row window with n real rows: unmasked, another
+    pad-row selection changes real rows of the last real row's 10-row tile (shared with pads) and no others; with
+    seq_end = start + n the real rows' o / m / l are bitwise invariant to the pads' selections and bitwise those of
+    the host-masked selection, and the pad rows are empty. n = 0, the all-pad window: every tile's union is empty and
+    the plan's n_iter (one value, both programs) is still >= 1."""
+    cache, lbt, sh, pos, q12, Kf, Vf, (ga, gb) = _pad_case(C, start, shard, n, C + n)
+    T = q12.shape[0]
+    se = torch.tensor([start + n])
+
+    def run(g, seq_end=None):
+        raw = UP.union_kernel_outputs(q12, cache["k"], cache["v"], lbt, pos, g, sh, 2, 1024, kernels=SIM,
+                                      variant="pe", oob="syncpk", seq_end=seq_end)
+        return UP.union_attn_outputs(*raw, T)
+
+    if n % UP.TR:  # the control: the real rows of the pads' tile follow the pads, the tiles before it do not
+        a, b = run(ga), run(gb)
+        diff = [r for r in range(n) if not all(torch.equal(x[r], y[r]) for x, y in zip(a, b))]
+        assert diff and set(diff) <= set(range((n - 1) // UP.TR * UP.TR, n)), diff
+    ma, mb = run(ga, se), run(gb, se)
+    ref = run(UP.pad_rows_unselected(ga, pos, se))
+    for x, y, z in zip(ma, mb, ref):
+        assert torch.equal(x[:n], y[:n]) and torch.equal(x[:n], z[:n])
+    o, m, l = ma
+    assert bool((m[n:] <= -1e28).all()) and float(l[n:].abs().sum()) == 0.0 and float(o[n:].abs().sum()) == 0.0
+    if n:
+        rm, rl, ro = UP.sparse_partials_ref(q12[:n], Kf, Vf, UP.pad_rows_unselected(ga, pos, se)[:n], pos[:, :n],
+                                            sh, 2)
+        UP.check_partials(o[:n], m[:n], l[:n], ro, rm, rl, "pad rows")
+    else:
+        g2, lb, _, pbase = UP.union_glue(q12, lbt, pos, ga, sh, 2)
+        rec, ucnt = SIM["qsa_union_prep_pd"](UP.pad_rows_unselected(g2, pos, se), lb)
+        n_iter = SIM["qsa_union_plan_pd"](rec, ucnt, pbase, UP.geom_arg(2, 1024, "cpu"))[3]
+        assert int(ucnt.sum()) == 0 and int(n_iter.reshape(-1)[0]) >= 1
+
+
+def test_self_test_pad_rows_on_simulated_kernels(ks2, monkeypatch):
+    """Plan 62 (g): union_pd_self_test(pad_rows=True) runs `_pad_rows_check` (partial and all-pad windows, real rows
+    bitwise pad-selection invariant and equal to the host-masked reference, pads empty) on the simulated kernels;
+    with the mask taken out it fails on the 31-row tail."""
+    monkeypatch.setattr(UP, "_JIT", SIMS)
+    stats = UP.union_pd_self_test("cpu", ((40, 16384),), kts=(1024,), log=lambda *a: None, variant="pe",
+                                  oob="syncpk", prep_draws=0, pad_rows=True)
+    st = stats["40x16384_kt1024_pad_rows"]
+    assert set(st) == {f"n{n}" for n in UP.PAD_ROWS_CASES} and all(v["invariant"] for v in st.values())
+    assert st["n31"]["rel_l2"] < 3e-3 and st["n0"]["pad_rows"] == 40
+    monkeypatch.setattr(UP, "PAD_ROWS_CASES", (31,))
+    monkeypatch.setattr(UP, "pad_rows_unselected", lambda gb, positions, seq_end: gb)
+    with pytest.raises(RuntimeError, match="differ under other pad selections"):
+        UP.union_pd_self_test("cpu", ((40, 16384),), kts=(1024,), log=lambda *a: None, variant="pe", oob="syncpk",
+                              prep_draws=0, pad_rows=True)
 
 
 @pytest.mark.parametrize("name", ["nodma", "gather"])
@@ -526,6 +629,26 @@ def test_halves_self_test_on_simulated_kernels(mode, monkeypatch):
         assert st["rel_l2"] <= UP.HALF_TOL["rel_l2"] and st["key_rows_differ"] == 0, (c, st)
         want = {"shallow": 60, "straddle": 30}.get(c.split("_")[0], 0)
         assert st["shallow_rows"] in (want, want - 7) and st.get("shallow_bit_diff", 0) == 0, (c, st)
+
+
+def test_halves_pad_rows_on_simulated_kernels(monkeypatch):
+    """Plan 62 (g) on the 262,144 bucket's split back: union_pd_self_test(pad_rows=True, halves_mode "split") runs
+    `_pad_rows_check` through the two regions with the mask (rows deep in key half 1, so both halves' unions see the
+    pads): real rows bitwise pad-selection invariant and equal to the host-masked reference, within HALF_TOL, pads
+    empty, the all-pad window included; with the mask taken out it fails on the 31-row tail (its pad rows are not
+    empty; here row 30's selection leaves its rounding unmoved by these pads)."""
+    monkeypatch.setattr(UP, "_JIT", SIMS)
+    monkeypatch.setattr(UP, "halves_cases", lambda T, C: (("deep_s1", 15 * C // 16 - T, 1),))
+    kw = dict(kts=(1024,), log=lambda *a: None, variant="pe", oob="syncpk", halves_mode="split", prep_draws=0,
+              pad_rows=True)
+    stats = UP.union_pd_self_test("cpu", ((40, 262144),), **kw)
+    st = stats["40x262144_kt1024_pad_rows"]
+    assert set(st) == {f"n{n}" for n in UP.PAD_ROWS_CASES} and all(v["invariant"] for v in st.values())
+    assert st["n31"]["rel_l2"] <= UP.HALF_TOL["rel_l2"] and st["n0"]["pad_rows"] == 40
+    monkeypatch.setattr(UP, "PAD_ROWS_CASES", (31,))
+    monkeypatch.setattr(UP, "pad_rows_unselected", lambda gb, positions, seq_end: gb)
+    with pytest.raises(RuntimeError, match="differ under other pad selections|pad rows\\): m"):
+        UP.union_pd_self_test("cpu", ((40, 262144),), **kw)
 
 
 def test_prep_pass_shapes_halve_the_split_contexts():
