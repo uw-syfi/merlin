@@ -35,7 +35,7 @@ The frontend sees one replica: its records go to `PDRouter.inbox` and the router
    **Early finish**: a request whose whole output is y1 (max_tokens <= 1, or a stop y1 without ignore_eos) ends at step
    2 in either mode: the router streams y1 with its finish reason and cancels it in both pools (no extent, export or
    import). The prefill pool's release is the one an export ends with, so the session's snapshots stay in its trie and
-   host tier for the next turn; the decode pool drops its announce (and its pin). FLASHNEXT_PD_EARLY_FINISH=0 keeps
+   host tier for the next turn; the decode pool drops its announce (and its pin). Passing `early_finish=False` keeps
    such requests on the decode path under `first_token` "decode" (y1 streamed at import).
 5. **cancel** (frontend): forwarded to the prefill pool while it holds the request and to the decode pool always; the
    extent is freed only when its bytes can no longer be read or written (`exported` or the prefill's `cancelled` ack
@@ -65,6 +65,7 @@ import time
 from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
 
 from . import cpu_diag
+from .env import env_float
 from .frontend import HINT_EVERY, HINT_MAX, STICKY_MAX, block_hashes, snapshot_blocks
 from .pd_arena import ExtentAllocator, UNIT, touched_bytes
 from .profiles import BLOCK_SIZE, CORES_PER_CHIP
@@ -72,8 +73,8 @@ from .prefix_cache import check_ph
 from .prompt_slab import prompt_len
 from .protocol import announce_mode, kv_diag_enabled, pd_debug_enabled, strip_ph
 
-STALL_S = float(os.environ.get("FLASHNEXT_PD_POOL_STALL_S", "") or 300.0)
-PROGRESS_STALL_S = float(os.environ.get("FLASHNEXT_PD_PROGRESS_STALL_S", "") or 300.0)
+STALL_S = env_float("FLASHNEXT_PD_POOL_STALL_S", 300.0)
+PROGRESS_STALL_S = env_float("FLASHNEXT_PD_PROGRESS_STALL_S", 300.0)
 # The router's placement of new requests (the deployment's `router_placement`): "hint" is main's, "cost" the served
 # deployment's (module docstring, step 1; PDRouter._place)
 ROUTER_PLACEMENTS = ("hint", "cost")
@@ -114,11 +115,6 @@ def silent_kill_s(stall_s: float, env=None) -> float:
 # warm-up), the watchdog sends that prefill pool one record op "profile" (pd_prefill_sched: an NRT system profile of
 # the next `steps` carrying steps on every rank, under dir); once per service lifetime
 PROFILE_TRIGGER_ENV = "FLASHNEXT_PD_PROFILE_TRIGGER"
-EARLY_FINISH_ENV = "FLASHNEXT_PD_EARLY_FINISH"
-
-
-def early_finish_enabled(env=None) -> bool:
-    return (os.environ if env is None else env).get(EARLY_FINISH_ENV, "1") != "0"
 WATCH_PERIOD_S = 5.0
 STALL_TRACE = 16  # the decode pool's last step-trace rows in a stall dump
 # pool events that mean a request moved (`announced` does not: it comes on arrival, whatever the pools' state)
@@ -169,7 +165,8 @@ def _pcts(xs) -> dict:
 
 class PDRouter:
     def __init__(self, profile, groups, arenas, inboxes, *, log=print, fail=None, options=None, stall_s=None,
-                 progress_s=None, kill_s=None, idle_pool_s=None, min_hint_tokens=None, on_stall=None):
+                 progress_s=None, kill_s=None, idle_pool_s=None, min_hint_tokens=None, on_stall=None,
+                 early_finish: bool = True):
         self.profile, self.groups, self.arenas, self.inboxes = profile, groups, arenas, inboxes
         self.log, self.fail_cb = log, fail
         self.prefill = [g.index for g in groups if g.role == "prefill"]
@@ -183,7 +180,7 @@ class PDRouter:
         self._last_hint_tokens: int = 0
         self.first_token = getattr(profile, "first_token", "decode")
         assert self.first_token in ("decode", "prefill"), self.first_token
-        self.early_finish = early_finish_enabled()
+        self.early_finish = bool(early_finish)
         self.announce = announce_mode(default=getattr(profile, "announce", None))  # the decode leader: rank_env
         self.stall_s = STALL_S if stall_s is None else stall_s
         self.progress_s = PROGRESS_STALL_S if progress_s is None else progress_s

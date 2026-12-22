@@ -57,8 +57,6 @@ from .weights import load_rank_weights
 I64, I32 = torch.int64, torch.int32
 # per-copy host tier lines (spill / restore): debug level, off unless logging is configured for it
 _host_log = logging.getLogger(__name__)
-_SYNC_INPUTS = __import__("os").environ.get("FLASHNEXT_SYNC_INPUTS", "0") == "1"
-_SYNC_RESET = __import__("os").environ.get("FLASHNEXT_SYNC_RESET", "1") == "1"
 _DEBUG_DUMP = __import__("os").environ.get("FLASHNEXT_DEBUG_DUMP", "")
 # Defer prefill `ple_emb` / `ngram_ctx` (and next-step `_ple_prefetch`) until right before the first region that reads
 # them (`L1.ple_post`, r3 under `layer` / r2 under `gdn_layer`) so `embed` and `L0` run while the 20 MiB PLE H2D runs.
@@ -253,7 +251,7 @@ class Engine:
         self._ple_lock_fd = None
         self._build = None  # prefill_windows' input-build timers while it builds (build_split)
         self.build_split = None
-        # PLE prefetch (plan 57 Job E, prefill window engines with host PLE rows; FLASHNEXT_PLE_PREFETCH=0: off): the
+        # PLE prefetch (plan 57 Job E, prefill window engines with host PLE rows): the
         # scheduler sets ple_next = its prediction of this group's next window step [(window, tokens, ctx)] before
         # prefill_windows, which embeds this rank's share of it on the table's prefetch thread once its own inputs
         # are built; the next build reuses the rows of every window that matches exactly (HostNgramTable.embed_windows)
@@ -777,9 +775,6 @@ class Engine:
             inputs = inputs | {"moe_live": self._moe_live([True] * self.n_groups, n, key[0])}
         env = dict(self.static_env)
         env.update(inputs)
-        if _SYNC_INPUTS:
-            for t in inputs.values():
-                rt.wait(t)
         fast = deferred is not None or key[0] == prog.CHAIN_PHASE or self.deferred_launch
         if fast:
             # the previous step's `_keep` stays alive until every region of this step is enqueued (`finally:` below),
@@ -851,9 +846,6 @@ class Engine:
                     if any(n in keys_set for n in need):
                         rem.pop(i)
                         built = fn()
-                        if _SYNC_INPUTS:
-                            for t in built.values():
-                                rt.wait(t)
                         env.update(built)
                         keep_in.update(built)
                         if settles:
@@ -934,8 +926,7 @@ class Engine:
                 out = self._from_bank_launch(prefix.slot - self.ecfg.num_slots, r.slot)
             else:
                 out = self._copy_launch(prefix.slot, r.slot)
-            if _SYNC_RESET:
-                rt.wait(out)
+            rt.wait(out)
             self.launches += 1
             if getattr(self, "comp_slot_on", False) and prefix is not None and prefix.depth > 0:
                 pd_export.sync_comp_slot_from_paged(
@@ -964,8 +955,7 @@ class Engine:
         h = a.alloc_bank() if bank else a.alloc_slot()
         if r.group == self.own:
             out = self._to_bank_launch(r.slot, h - self.ecfg.num_slots) if bank else self._copy_launch(r.slot, h)
-            if _SYNC_RESET:
-                rt.wait(out)
+            rt.wait(out)
             self.launches += 1
         return h
 
@@ -976,8 +966,7 @@ class Engine:
         h = a.alloc_bank()
         if group == self.own:
             out = self._to_bank_launch(slot, h - self.ecfg.num_slots)
-            if _SYNC_RESET:
-                rt.wait(out)
+            rt.wait(out)
             self.launches += 1
         a.free_slot(slot)
         return h
@@ -1616,7 +1605,7 @@ class Engine:
           flock under /dev/shm keyed by the supervisor's pid) mlocks it. On a background thread; ple_resident
           reports it."""
         if ecfg.host_kv_bytes and self.window:
-            self.ple_prefetch_on = os.environ.get("FLASHNEXT_PLE_PREFETCH", "1") != "0"
+            self.ple_prefetch_on = True
             if os.environ.get("FLASHNEXT_PLE_SHARED", "1") != "0" and ecfg.tp > 1 and self.lay.split:
                 fds = [int(x) for x in os.environ.get(RING_FDS_ENV, "").split(",") if x.strip()]
                 if self.own < len(fds):  # the supervisor's memfd of this DP group (service pd_arena.create_rings)
@@ -1684,14 +1673,15 @@ class Engine:
         """Host -> device input copy whose CPU source stays referenced until the next step starts. The copy is
         asynchronous: a freed (and reused) source buffer gave intermittently wrong inputs (wrong tokens for ~1 in 8
         requests, never with a host sync after building the inputs)."""
-        self._hold.append(t)
+        src = t if t.is_contiguous() else t.contiguous()
+        self._hold.append(src)
         b = getattr(self, "_build", None)  # engines built by __new__ (test stubs) have none
         t0 = time.perf_counter() if b is not None else 0.0
         pool_ctx = self.__dict__.get("_h2d_reuse_ctx")
         max_b = self.__dict__.get("_h2d_reuse_max", H2D_REUSE_MAX_BYTES) if pool_ctx is not None else 0
-        if pool_ctx is not None and max_b > 0 and t.numel() * t.element_size() <= max_b:
+        if pool_ctx is not None and max_b > 0 and src.numel() * src.element_size() <= max_b:
             bank, cursors = pool_ctx
-            key = (tuple(t.shape), t.dtype)
+            key = (tuple(src.shape), src.dtype)
             idx = cursors.get(key, 0)
             cursors[key] = idx + 1
             bufs = bank.get(key)
@@ -1699,12 +1689,12 @@ class Engine:
                 bufs = bank[key] = []
             if idx < len(bufs):
                 out = bufs[idx]
-                out.copy_(t if t.is_contiguous() else t.contiguous())
+                out.copy_(src)
             else:
-                out = t.clone() if self.dev.type == "cpu" else t.to(self.dev)
+                out = src.clone() if torch.device(self.dev).type == "cpu" else src.to(self.dev)
                 bufs.append(out)
         else:
-            out = t.to(self.dev)
+            out = src.to(self.dev)
         if b is not None:
             b["h2d"] += time.perf_counter() - t0
         return out
@@ -2337,6 +2327,10 @@ class Engine:
                 og = []
                 for b, r in enumerate(reqs):  # `_commit_group`'s ids and seq_len, nothing else
                     a = int(v[BL + b]) if is_float else v[BL + b]
+                    if not (0 <= a <= len(r.drafts) and a < L):
+                        raise RuntimeError(
+                            f"own-first decode commit: invalid accepted count a={a} for req {r.rid} "
+                            f"(drafts={len(r.drafts)}, L={L})")
                     r.seq_len += 1 + a
                     ya = v[b * L + a]
                     og.append([ya] if a == 0 else [r.drafts[0], ya] if a == 1 else list(r.drafts[:a]) + [ya])

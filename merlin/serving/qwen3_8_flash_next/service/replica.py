@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import cpu_diag, host_budget, lifecycle
+from .env import env_bool
 from .agentx_scheduler import AgentXScheduler
 from .inbox import IDLE_WAIT_S, LeaderInbox
 from .profiles import PROFILES
@@ -35,10 +36,7 @@ EXCH_HDR_NP_ENV = "FLASHNEXT_EXCH_HDR_NP"
 
 
 def exch_hdr_np_of(env=None) -> bool:
-    v = (os.environ if env is None else env).get(EXCH_HDR_NP_ENV, "").strip() or "0"
-    if v not in ("0", "1"):
-        raise ValueError(f"{EXCH_HDR_NP_ENV} must be 0 or 1, got {v!r}")
-    return v == "1"
+    return env_bool(EXCH_HDR_NP_ENV, False, env, strict=True)
 
 
 def header_view(header):

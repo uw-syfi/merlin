@@ -59,6 +59,7 @@ def split(mm, nbytes: int | None = None, chunk: int | None = None, log=None) -> 
     n = len(mm) if nbytes is None else min(int(nbytes), len(mm))
     if chunk <= 0 or n < MIN_CHUNKS * chunk:
         return 1
+    pieces = -(-n // chunk)
     for off in range(chunk, n, 2 * chunk):
         try:
             mm.madvise(MADV_DONTDUMP, off, min(chunk, n - off))
@@ -72,8 +73,7 @@ def split(mm, nbytes: int | None = None, chunk: int | None = None, log=None) -> 
             else:
                 log(msg)
             break
-    else:
-        pieces = -(-n // chunk)
-    STATS["mappings"] += 1
-    STATS["pieces"] += pieces
+    if pieces > 1:
+        STATS["mappings"] += 1
+        STATS["pieces"] += pieces
     return pieces

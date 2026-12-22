@@ -539,6 +539,10 @@ class Supervisor:
         if cpu_diag.get() is not None:
             loop.create_task(cpu_diag.loop_lag(self.stop_event))
         await self.stop_event.wait()
+        if self.late_task is not None and not self.late_task.done():
+            self.late_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.late_task
         server.close()
         return self.exit_code if self.exit_code is not None else lifecycle.EXIT_OK
 
@@ -564,6 +568,10 @@ class Supervisor:
                 bad += 1
                 self.log(f"outbox reader of {name}: message {bad} dropped: {type(e).__name__}: {e}\n"
                          f"{traceback.format_exc()}")
+                if bad >= 32:
+                    self.log(f"outbox reader of {name}: aborting after {bad} consecutive read errors")
+                    return
+                time.sleep(min(0.01 * bad, 0.25))
                 continue
             try:
                 self.loop.call_soon_threadsafe(self._on_leader_message, k, msg)

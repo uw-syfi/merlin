@@ -17,6 +17,10 @@
 
 *Amazon Ergo tokens per dollar vs. interactivity: AgentX at P90 interactivity; H100 / H200 are SemiAnalysis InferenceX baselines (vLLM, FP4 + DSPARK, Pareto-frontier points).*
 
+![Qwen3.8-Flash-Next on AgentX: Trn2 vs. H200 and H100 (GPU data: SemiAnalysis InferenceX)](docs/assets/qwen3_8_flash_next_agentx_pareto.svg)
+
+*Qwen3.8-Flash-Next tokens per dollar vs. interactivity: AgentX at median interactivity (`16× Trn2` 8P:8D, FP8 + K=3 MTP, `j785`: **160.9M tok/$**, **25,929 tok/s/chip** at **29.2 tok/s/user** — 6.5× H100 peak tok/$); H100 / H200 are SemiAnalysis InferenceX baselines (SGLang, FP8, Pareto-frontier points).*
+
 ---
 
 ## Model Support (AWS Trainium2)
@@ -29,7 +33,7 @@ Validated benchmark scorecards across all stacks are tracked in [`docs/LEADERBOA
 |---|---|---|---|---|---|
 | **Amazon Ergo** | 1.1T total / 55B active MoE (64L hybrid local+global, 6-bit E4M1 / FP8) | [`merlin/serving/ergo/`](merlin/serving/ergo/) | CP4 global attention, FP8 KV + windowed host slab (`ERGO_KV_SLAB v3`), `nkiv` local verify, DP-local adaptive batched/pipelined DSPARK, pipelined prefill MoE | `trn2.48xlarge` (16 chips) | **1,414.2 tok/s/chip** (1h C32 meas.), **~1,875 tok/s/chip** (`main` est.), **35.1 tok/s** P90 (C1) |
 | **GLM-5.3-Flash** | MoE + KDA + DSA (45L + MTP, FP8) | [`merlin/serving/glm5_flash/`](merlin/serving/glm5_flash/) | CP8 1M-context arena, host-DRAM prefix tier, MTP `k=1/3`, NKI DSA/KDA/MoE/mHC kernels | `trn2.48xlarge` (16 chips) | **1,349 tok/s/chip** (8k/1k C128), **3,926 tok/s/chip** (AgentX 1h C32), **54.2 tok/s** P90 (AgentX 1h C1) |
-| **Qwen3.8-Flash-Next** | 48L GDN + QSA + PLE + HC + 512-expert MoE (BF16 / FP8) | [`merlin/serving/qwen3_8_flash_next/`](merlin/serving/qwen3_8_flash_next/) | DP8/TP4 + MTP-1, NKI MoE routing & active-expert decode, exact masked-dense QSA prefill | `trn2.48xlarge` (16 chips) | **25,929.07 tok/s/chip** (AgentX 900 s C256, 8P:8D, FP8 checkpoint), **29.22 tok/s** median interactivity; **1,245.1 tok/s** total (Profile A, **77.8 tok/s/chip**, 3.1× over 12 rounds) |
+| **Qwen3.8-Flash-Next** | 48L GDN + QSA + PLE + HC + 512-expert MoE (BF16 / FP8) | [`merlin/serving/qwen3_8_flash_next/`](merlin/serving/qwen3_8_flash_next/) | Disaggregated 8P:8D P/D (`T=4096` prefill, `B=24` `K=3` MTP decode), FP8 KV/indexer, BF16 GDN SSM, host-DRAM coded prefix tier + relink, NKI QSA V2.7/STQ + GDN + MoE v2g/v26, native C++ PLE/trie/SHM ring | `trn2.48xlarge` (16 chips) | **25,929.07 tok/s/chip** (**160.9M tok/$**, AgentX 900 s C256, 8P:8D, FP8 checkpoint), **29.22 tok/s** median interactivity; **1,245.1 tok/s** total (Profile A, **77.8 tok/s/chip**, 3.1× over 12 rounds) |
 | **Qwen3.8-27B** | 64L GDN + FullAttn hybrid (BF16) | [`merlin/serving/qwen3_8_27b/`](merlin/serving/qwen3_8_27b/) | TP4, NKI GDN decode, NKI decode attention, NKI prefill GEMM, pipelined async decode | `trn2.3xlarge` (1 chip) | **860.7 tok/s** (C64 1k/1k, 4.4× over 37 rounds) |
 
 ### Speech & Audio Models

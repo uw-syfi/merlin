@@ -36,6 +36,8 @@ from __future__ import annotations
 import gc
 import json
 import os
+
+from .env import env_bool, env_float
 import time
 
 from . import cpu_diag, flight, host_budget, lifecycle, native_trie, numa_place, prompt_slab, shm_ring
@@ -50,10 +52,9 @@ from .replica import (STATS_PERIOD_S, RankSpec, RecordExchange, rank_logger, set
 
 # hint: ANNOUNCE=soft (decode); malloc: plan 164 late, the trim threshold (LateTrim: it never reaches a scheduler)
 PD_OPS = ("new", "cancel", "export", "import", "profile", "host_cap", "hint", "malloc")
-CHECK_RECORDS = os.environ.get("FLASHNEXT_PD_CHECK_RECORDS", "") == "1"  # pd_record.check on every import
-SELFTEST = os.environ.get("FLASHNEXT_PD_SELFTEST", "1") != "0"
+SELFTEST = env_bool("FLASHNEXT_PD_SELFTEST", True)
 # the decode engine's whole-pool check at ready (EngineConfig.decode_pool_check, on in PD_DECODE_8C): "0" skips it
-POOL_CHECK = os.environ.get("FLASHNEXT_PD_POOL_CHECK", "1") != "0"
+POOL_CHECK = env_bool("FLASHNEXT_PD_POOL_CHECK", True)
 # plan 56's MTP protocol self-test on decode pools (under SELFTEST): "report" (default: a failure is logged with its
 # report and recorded in the ready info, start-up continues), "gate" (a failure fails start-up) or "off". Report by
 # default since job 217: the self-test's arms and groups differ at positions where one side's margin is up to 5.6
@@ -62,7 +63,6 @@ POOL_CHECK = os.environ.get("FLASHNEXT_PD_POOL_CHECK", "1") != "0"
 # 1.0, no difference from the AGENTX_2CHIP control at control margin >= 1); a 1-logit bar cannot gate start-up yet
 MTP_SELFTEST_ENV = "FLASHNEXT_PD_MTP_SELFTEST"
 ACCEPT_TAG = "PD decode acceptance: "  # one line per decode core at start-up (the job driver checks them all)
-MTP_PROBE_ENV = "FLASHNEXT_PD_MTP_PROBE"  # "1": after a reported failure, mtp_margin_probe's traced re-run (job 217)
 # the overlapped hand-off (plan 57): "1" imports in rounds inside the decode steps (pd_decode_sched "async import") and
 # exports with the gathers' readback inside the next prefill step; default off (the synchronous hand-off)
 ASYNC_HANDOFF_ENV = "FLASHNEXT_PD_ASYNC_HANDOFF"
@@ -82,10 +82,6 @@ EXPORT_MAX_CHUNKS_ENV = "FLASHNEXT_PD_EXPORT_MAX_CHUNKS"  # override prefill asy
 # past it at most). 0 or FLASHNEXT_PD_EXPORT_PIECE_MS=0: a round's whole readback in one piece (export_request_read /
 # export_request_finish + pd_wire.pack, as plan 57's Job D)
 EXPORT_PIECE_MS = 4.0
-# export2's final form: KV items are read from their device output straight into the arena extent (dst.copy_(t): no
-# host intermediate, no fresh mmap of a > 4 MiB temporary under plan 67's malloc policy). j267: 0.18 ms per MiB vs
-# 0.23 for .cpu() then a copy (p50), a whole chunk tensor by tensor 7.26 vs 7.59 ms. "0": .cpu() then a copy (A/B)
-EXPORT_COPY_INTO_ENV = "FLASHNEXT_PD_EXPORT_COPY_INTO"
 
 
 # the prefill pools' one-shot profile (record op "profile"): "nrt" (default: NrtProfiler) or "dry" (CPU tests: no
@@ -381,7 +377,7 @@ class ArenaIO:
             if list(m["ngram_ctx"]) != meta["ngram_ctx"]:
                 raise ValueError(f"arena record of request {rec['rid']}: ngram_ctx {m['ngram_ctx']} != "
                                  f"{meta['ngram_ctx']}")
-            if CHECK_RECORDS or getattr(s, "pd", None):  # every record, or a debug-knob (smoke) request's
+            if getattr(s, "pd", None):  # debug-knob (smoke) request's integrity check
                 errs = self.wire.check(m, arrays)
                 if errs:
                     raise ValueError(f"arena record of request {rec['rid']} fails pd_record.check: {errs[:4]}")
@@ -416,10 +412,9 @@ class AsyncExport:
         self.chunk = pd_export.CHUNK  # blocks per gather (the engine's export_begin chunk)
         self.chunks = lambda c0, c1: pd_export.import_chunks(c0, c1, io.S, self.chunk)  # per core: the busiest shard's
         if piece_ms is None:
-            env = os.environ.get("FLASHNEXT_PD_EXPORT_PIECE_MS")
-            piece_ms = EXPORT_PIECE_MS if env in (None, "") else float(env)
+            piece_ms = env_float("FLASHNEXT_PD_EXPORT_PIECE_MS", EXPORT_PIECE_MS)
         self.piece_s = piece_ms / 1e3 if piece_ms > 0 and hasattr(io.eng, "export_request_packer") else 0.0
-        self.copy_into = os.environ.get(EXPORT_COPY_INTO_ENV, "1") != "0"
+        self.copy_into = True
         io.counters.update(export_launch_s=0.0, export_read_s=0.0, export_pieces=0, export_max_piece_s=0.0,
                            export_launches=0, export_max_launch_s=0.0)
         # plan 96 (the pool profile's host_export): host-sourced exports' host rows run on a HostPlane of their own
@@ -1272,18 +1267,6 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                     raise
                 out["mtp_selftest"] = dict(ok=False, mode=mtp_mode, s=round(time.perf_counter() - t0, 1),
                                            error=f"{type(e).__name__}: {e}", report=rep)
-                if os.environ.get(MTP_PROBE_ENV) == "1":  # opt-in (job 217's evidence run): a traced re-run
-                    t1 = time.perf_counter()
-                    try:  # the margins at the differences; a crash is not re-run
-                        if not isinstance(e, RuntimeError) or getattr(e, "self_test_report", None) is None:
-                            raise RuntimeError("no margin probe: the self-test did not finish with a report")
-                        probe = mtp_margin_probe(eng, mtp_fn)
-                    except Exception as pe:  # noqa: BLE001 - the probe is evidence only; start-up goes on
-                        probe = dict(group=eng.own, error=f"{type(pe).__name__}: {pe}")
-                    probe["s"] = round(time.perf_counter() - t1, 1)
-                    if eng.tp_rank == 0:  # one line per DP group (the job driver collects them from the service log)
-                        log(f"MTP self-test margin probe group {eng.own}: {json.dumps(probe, default=str)}")
-                    out["mtp_selftest"]["probe"] = probe
             else:
                 out["mtp_selftest"] = dict(ok=True, mode=mtp_mode, s=round(time.perf_counter() - t0, 1),
                                            report=_compact(rep))

@@ -1668,8 +1668,6 @@ def export_record(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn) 
     (meta, None). meta: the fields the engine does not hold (session, sampling: temperature / top_k / top_p, seed).
     drafts: r.drafts ([d1] with EngineConfig.pd_mtp, whose "qsa_cache.Lmtp" pool exports as layer "mtp"; else [] and
     no "mtp" layer)."""
-    from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_record as PR
-
     return _pd_record(eng, r.rid, c0, meta, export_request(eng, r, c0, compile_fn=compile_fn))
 
 

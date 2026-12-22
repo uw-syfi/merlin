@@ -48,6 +48,7 @@ import os
 import sys
 
 from . import procutil
+from .env import env_bool, env_float
 
 GB = 10**9
 GiB = 1 << 30
@@ -59,12 +60,11 @@ TRIM_ENV = "FLASHNEXT_MALLOC_TRIM"
 
 
 def _env_gb(name: str, default: float) -> float:
-    v = os.environ.get(name)
-    return default if v in (None, "") else float(v)
+    return env_float(name, default)
 
 
 def guard_enabled() -> bool:
-    return os.environ.get(GUARD_ENV, "1") != "0"
+    return env_bool(GUARD_ENV, True)
 
 
 def guard_params(profile=None) -> dict:

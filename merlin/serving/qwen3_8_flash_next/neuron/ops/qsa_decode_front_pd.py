@@ -519,8 +519,8 @@ def front_select(q_idx, comp, lbt, positions, gid_tab, ag, L=None, dbg=False, co
         out = groups.view(R, 1, SH.K_SEL + 1), vmask.view(R, 1, (SH.K_SEL + 1) * Q.RATIO)
         if cands:
             out = out + (cand, cand_all)
-        return out + (cand, masked) if dbg else out
-    cands, maskeds, pos_cs = [], [], []
+        return (out + (masked,) if cands else out + (cand, masked)) if dbg else out
+    cand_chunks, maskeds, pos_cs = [], [], []
     for ci, (r0, rc) in enumerate(chunks):
         kf_c = kernel(f"{kf_name}_c1")[PROGRAMS] if (ci > 0 and f"{kf_name}_c1" in _KERNELS) else k_kf
         if use_contig:
@@ -531,11 +531,11 @@ def front_select(q_idx, comp, lbt, positions, gid_tab, ag, L=None, dbg=False, co
         pos_cs.append(args[4])
         if dbg:
             c, m = kf_c(*args)
-            cands.append(c)
+            cand_chunks.append(c)
             maskeds.append(m)
         else:
-            cands.append(kf_c(*args))
-    cand = torch.cat(cands, dim=1).contiguous()
+            cand_chunks.append(kf_c(*args))
+    cand = torch.cat(cand_chunks, dim=1).contiguous()
     cand_all = ag(cand)
     gs, vs = [], []
     for ci, ((r0, rc), pos_c) in enumerate(zip(chunks, pos_cs)):
@@ -547,7 +547,12 @@ def front_select(q_idx, comp, lbt, positions, gid_tab, ag, L=None, dbg=False, co
     groups = torch.cat(gs, dim=0)
     vmask = torch.cat(vs, dim=0)
     out = groups.view(R, 1, SH.K_SEL + 1), vmask.view(R, 1, (SH.K_SEL + 1) * Q.RATIO)
-    return out + (cand, torch.cat(maskeds, dim=0)) if dbg else out
+    if cands:
+        out = out + (cand, cand_all)
+    if dbg:
+        m_all = torch.cat(maskeds, dim=0)
+        return out + (m_all,) if cands else out + (cand, m_all)
+    return out
 
 
 def decode_front_pd(x, w, cache, rope_tab, positions, block_tables, kv_shard, *, ag, gid_tab, comp_slots=None,
