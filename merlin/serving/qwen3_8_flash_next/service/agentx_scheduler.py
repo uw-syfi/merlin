@@ -147,7 +147,7 @@ def snapshot_depth(prompt_len: int) -> int:
 
 class Seq:
     __slots__ = ("rid", "request_id", "prompt", "max_new", "ignore_eos", "eos", "temperature", "top_k", "top_p",
-                 "seed", "affinity", "req", "group", "target", "why", "done_prompt", "n_out", "depth", "snap_S",
+                 "seed", "affinity", "salt", "req", "group", "target", "why", "done_prompt", "n_out", "depth", "snap_S",
                  "branch_depth", "cuts", "cands", "turn", "arrival_best", "arrival_step", "host_path", "memo", "adm",
                  "phash", "keys", "share", "share_b", "share_want", "share_cuts", "share_fol", "share_ix", "src")
 
@@ -163,6 +163,7 @@ class Seq:
         self.top_p = float(rec.get("top_p", 1.0) if rec.get("top_p") is not None else 1.0)
         self.seed = rec.get("seed")
         self.affinity = rec.get("affinity")
+        self.salt = rec.get("salt") or None
         self.req = None
         self.group = None
         self.target = None
@@ -416,6 +417,8 @@ class AgentXScheduler:
                 s = Seq(rec, self.step_no)
                 if len(s.prompt) + s.max_new > self.max_context:
                     raise ValueError(f"request {rid} exceeds max_context {self.max_context}")
+                if s.salt is not None and not self.native_tier:
+                    s.keys = block_keys(s.prompt, s.salt)
                 ph = rec.get("ph")
                 if ph is not None:  # plan 105 (the deployment's record_hashes): the frontend's prefix hashes, checked
                     self._shipped_phash(s, ph)
@@ -454,7 +457,7 @@ class AgentXScheduler:
             m = s.memo[g] = [None, None, None, None]  # device version, device match, host version, host match
         if device and m[0] != tr.version:
             if m[0] is None:  # the first lookup (placement)
-                m[1] = tr.match(s.prompt)
+                m[1] = tr.match(s.prompt) if s.keys is None else tr.match_keys(len(s.prompt), s.keys)
             else:
                 bw = self.boundary
                 walk = True
@@ -474,11 +477,16 @@ class AgentXScheduler:
             hv = tr.host.version if tr.host is not None else 0
             if m[2] != hv:
                 if m[2] is None or tr.host is None:
-                    m[3] = tr.host_match(s.prompt)
+                    if tr.host is None:
+                        m[3] = None
+                    elif s.keys is None:
+                        m[3] = tr.host_match(s.prompt)
+                    else:
+                        m[3] = tr.host.match_path_keys(s.prompt, s.keys)[0]
                 else:  # only the host trie's changes since the memo's version that can alter it re-walk the prompt
                     if s.phash is None:
                         self._phash(s)
-                    if self.native_tier:  # plan 114: a full walk reads the prompt's keys when built (the same match)
+                    if self.native_tier or s.keys is not None:
                         m[3] = tr.host.rematch(s.prompt, s.phash, m[2], m[3], keys=s.keys)
                     else:
                         m[3] = tr.host.rematch(s.prompt, s.phash, m[2], m[3])
@@ -488,7 +496,7 @@ class AgentXScheduler:
     def _phash(self, s: Seq) -> list:
         """s.phash = prefix_hashes(s.prompt), once per request (from its block keys when built: the same values)."""
         t0 = time.perf_counter()
-        s.phash = prefix_hashes(s.prompt) if s.keys is None else prefix_hashes_keys(s.keys)
+        s.phash = prefix_hashes(s.prompt, s.salt) if s.keys is None else prefix_hashes_keys(s.keys)
         self.boundary["phash_s"] += time.perf_counter() - t0
         return s.phash
 
@@ -496,7 +504,7 @@ class AgentXScheduler:
         """s.phash = the record's "ph" (frontend.block_hashes of the prompt: prefix_hashes' values) once check_ph's
         spot check of its chain passes (ValueError otherwise)."""
         t0 = time.perf_counter()
-        check_ph(s.prompt, ph, s.keys)
+        check_ph(s.prompt, ph, s.keys, salt=s.salt)
         s.phash = ph
         self.boundary["phash_s"] += time.perf_counter() - t0
 
@@ -506,7 +514,8 @@ class AgentXScheduler:
         k = s.keys
         if k is None:
             t0 = time.perf_counter()
-            k = s.keys = self._block_keys(s.prompt)
+            k = s.keys = (block_keys(s.prompt, s.salt) if (s.salt is not None and not self.native_tier)
+                          else self._block_keys(s.prompt))
             self.boundary["keys_s"] += time.perf_counter() - t0
         return k
 
@@ -534,7 +543,11 @@ class AgentXScheduler:
         sticky = self.sticky.get(s.affinity) if s.affinity is not None else None
         if self.branch_snapshot and sticky is None:
             if pdepths is None:
-                pdepths = [self.tries[g].best_path_depth(s.prompt) for g in range(self.G)]
+                pdepths = [
+                    self.tries[g].best_path_depth(s.prompt)
+                    if s.keys is None else self.tries[g].best_path_depth_keys(len(s.prompt), s.keys)
+                    for g in range(self.G)
+                ]
             best_path = max(pdepths)
             if best_path - best >= self.branch_min_gain:
                 loads = self._loads()

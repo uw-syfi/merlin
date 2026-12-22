@@ -236,6 +236,11 @@ class ChatRequest:
     seed: int | None
     stream: bool
     include_usage: bool
+    stop: tuple[str, ...] = ()
+    cache_salt: str | None = None
+
+
+QWEN_REASONING_EFFORTS = ("low", "medium", "xhigh")
 
 
 def _check_content(i, msg):
@@ -284,6 +289,50 @@ def validate_chat(body, profile: Profile) -> ChatRequest:
     for bad in ("messages", "tools", "add_generation_prompt", "tokenize", "conversation"):
         if bad in kwargs:
             raise InvalidRequest(400, f"chat_template_kwargs may not set {bad!r}")
+    effort = body.get("reasoning_effort")
+    if effort is not None:
+        if type(effort) is not str or effort not in QWEN_REASONING_EFFORTS:
+            raise InvalidRequest(400, f"reasoning_effort must be one of {list(QWEN_REASONING_EFFORTS)}")
+        kwargs = dict(kwargs)
+        kwargs.setdefault("reasoning_effort", effort)
+    stop_raw = body.get("stop")
+    if stop_raw is None:
+        stop: tuple[str, ...] = ()
+    elif type(stop_raw) is str:
+        stop = (stop_raw,) if stop_raw else ()
+    elif type(stop_raw) is list and all(type(s) is str for s in stop_raw):
+        stop = tuple(s for s in stop_raw if s)
+    else:
+        raise InvalidRequest(400, "stop must be a string or a list of strings")
+    salt = body.get("cache_salt")
+    if salt is not None and type(salt) is not str:
+        raise InvalidRequest(400, "cache_salt must be a string")
+    cache_salt = salt if salt else None
+    for name, neutral in (("presence_penalty", 0), ("frequency_penalty", 0), ("repetition_penalty", 1), ("min_p", 0)):
+        v = body.get(name)
+        if v is not None and (not _is_number(v) or v != neutral):
+            raise InvalidRequest(400, f"{name} is not supported")
+    lb = body.get("logit_bias")
+    if lb is not None and lb != {}:
+        raise InvalidRequest(400, "logit_bias is not supported")
+    for name in ("n", "best_of"):
+        v = body.get(name)
+        if v is not None and (not _is_int(v) or v != 1):
+            raise InvalidRequest(400, f"{name} is not supported")
+    lp = body.get("logprobs")
+    if lp is not None and lp is not False:
+        raise InvalidRequest(400, "logprobs is not supported")
+    if body.get("top_logprobs") is not None:
+        raise InvalidRequest(400, "top_logprobs is not supported")
+    tc = body.get("tool_choice")
+    if tc is not None and tc != "auto":
+        raise InvalidRequest(400, "tool_choice is not supported")
+    ptc = body.get("parallel_tool_calls")
+    if ptc is not None and ptc is not True:
+        raise InvalidRequest(400, "parallel_tool_calls is not supported")
+    rf = body.get("response_format")
+    if rf is not None and not (type(rf) is dict and rf.get("type") == "text" and len(rf) == 1):
+        raise InvalidRequest(400, "response_format is not supported")
     max_tokens = body.get("max_completion_tokens")
     if max_tokens is None:
         max_tokens = body.get("max_tokens")
@@ -322,7 +371,7 @@ def validate_chat(body, profile: Profile) -> ChatRequest:
     if model is not None and type(model) is not str:
         raise InvalidRequest(400, "model must be a string")
     return ChatRequest(messages, tools or None, kwargs, max_tokens, ignore_eos, float(temperature), top_k,
-                       float(top_p), seed, stream, include_usage)
+                       float(top_p), seed, stream, include_usage, stop, cache_salt)
 
 
 def chat_budget(req: ChatRequest, prompt_len: int, profile: Profile) -> int:
@@ -429,13 +478,16 @@ def chat_record(rid: int, request_id: str, prompt: list | None, max_new: int, re
     """A chat `new` record: the chat-template prompt ids, the token budget, the sampling parameters and the
     conversation's affinity key (X-Correlation-ID). pt (plan 121, FLASHNEXT_PROMPT_SLAB=1): the prompt's slab
     reference [offset, n, crc32], in the place of "prompt" (prompt_slab.py)."""
+    rec = {"op": "new", "rid": rid, "request_id": request_id}
     if pt is None:
-        return _dumps({"op": "new", "rid": rid, "request_id": request_id, "prompt": prompt, "max_new": max_new,
-                       "ignore_eos": req.ignore_eos, "eos": list(NATURAL_EOS), "temperature": req.temperature,
-                       "top_k": req.top_k, "top_p": req.top_p, "seed": req.seed, "affinity": affinity}).encode()
-    return _dumps({"op": "new", "rid": rid, "request_id": request_id, "pt": pt, "max_new": max_new,
-                   "ignore_eos": req.ignore_eos, "eos": list(NATURAL_EOS), "temperature": req.temperature,
-                   "top_k": req.top_k, "top_p": req.top_p, "seed": req.seed, "affinity": affinity}).encode()
+        rec["prompt"] = prompt
+    else:
+        rec["pt"] = pt
+    rec.update(max_new=max_new, ignore_eos=req.ignore_eos, eos=list(NATURAL_EOS), temperature=req.temperature,
+               top_k=req.top_k, top_p=req.top_p, seed=req.seed, affinity=affinity)
+    if req.cache_salt is not None:
+        rec["salt"] = req.cache_salt
+    return _dumps(rec).encode()
 
 
 def cancel_record(rid: int) -> bytes:

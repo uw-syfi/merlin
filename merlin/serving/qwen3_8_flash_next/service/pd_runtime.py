@@ -505,12 +505,13 @@ class PDRouter:
             # record, and decode gets the record without them (R.raw: today's bytes). FLASHNEXT_CPU_DIAG's router.hash
             # then times the check and the strip instead of the block hashes
             ph = rec.pop("ph", None)
+            salt = rec.get("salt")
             if ph is not None:
-                check_ph(self._tokens(rec), ph)
+                check_ph(self._tokens(rec), ph, salt=salt)
             if not self.reqs:
                 self.last_progress = time.monotonic()  # nothing was in flight: the clock starts now
             R = Req(rid, rec, raw if ph is None else strip_ph(raw))
-            hashes = block_hashes(self._tokens(rec)) if ph is None else ph
+            hashes = block_hashes(self._tokens(rec), salt) if ph is None else ph
             if D is not None:
                 t2 = time.perf_counter()
                 D.add("router.hash", t2 - t1)

@@ -102,6 +102,7 @@ from __future__ import annotations
 
 import bisect
 import collections
+import hashlib
 import os
 import time
 
@@ -215,7 +216,17 @@ class Entry:
         return f"Entry(g={self.group}, depth={self.depth}, slot={self.slot}, last_used={self.last_used})"
 
 
-def _key(tokens, j):
+def salt_id(salt: str | None) -> int | None:
+    """Deterministic 64-bit signed integer derived from a non-empty `cache_salt` string (process-independent)."""
+    if not salt:
+        return None
+    return int.from_bytes(hashlib.blake2b(b"salt:" + salt.encode("utf-8"), digest_size=8).digest(),
+                          "little", signed=True)
+
+
+def _key(tokens, j, salt=None):
+    if j == 0 and salt:
+        return (salt_id(salt), *tokens[:BLOCK])
     return tuple(tokens[j * BLOCK:(j + 1) * BLOCK])
 
 
@@ -227,20 +238,21 @@ def _seq(e: Entry):
     return e.seq
 
 
-def prefix_hashes(tokens) -> list[int]:
+def prefix_hashes(tokens, salt=None) -> list[int]:
     """Chained hashes of tokens' whole 32-token blocks: entry j covers blocks 0 .. j (HostNode.ph of that path). Python's
     int / tuple hashing is unsalted, so every rank computes the same values."""
     h, out = 0, []
     for j in range(len(tokens) // BLOCK):
-        h = hash((h, _key(tokens, j)))
+        h = hash((h, _key(tokens, j, salt)))
         out.append(h)
     return out
 
 
-def block_keys(tokens) -> list[tuple]:
-    """The trie keys of tokens' whole 32-token blocks (key j = tuple(tokens[32 j : 32 (j + 1)])), built once per prompt
-    so that its walks slice and hash nothing again (plan 105: CPython 3.14 caches a tuple's hash)."""
-    return [tuple(tokens[j * BLOCK:(j + 1) * BLOCK]) for j in range(len(tokens) // BLOCK)]
+def block_keys(tokens, salt=None) -> list[tuple]:
+    """The trie keys of tokens' whole 32-token blocks (key j = tuple(tokens[32 j : 32 (j + 1)]), with block 0 prefixed
+    by `salt_id(salt)` when `salt` is set), built once per prompt so that its walks slice and hash nothing again
+    (plan 105: CPython 3.14 caches a tuple's hash)."""
+    return [_key(tokens, j, salt) for j in range(len(tokens) // BLOCK)]
 
 
 def prefix_hashes_keys(keys) -> list[int]:
@@ -258,7 +270,7 @@ def prefix_hashes_keys(keys) -> list[int]:
 PH_CHECK_EVERY = 256  # check_ph: one chained position checked per this many blocks (plus the first and the last)
 
 
-def check_ph(tokens, ph, keys=None) -> None:
+def check_ph(tokens, ph, keys=None, salt=None) -> None:
     """Raise ValueError unless `ph` (prefix_hashes(tokens) as shipped with a record, plan 105) has one entry per whole
     block of tokens and chains at block 0, the last block and every PH_CHECK_EVERY-th: ph[j] == hash((ph[j - 1],
     block j's key)) (keys: tokens' block_keys when built). O(1) per checked block."""
@@ -266,7 +278,7 @@ def check_ph(tokens, ph, keys=None) -> None:
     if type(ph) is not list or len(ph) != n:
         raise ValueError(f"record hashes: {len(ph) if type(ph) is list else type(ph).__name__} for {n} blocks")
     for j in sorted({0, n - 1, *range(PH_CHECK_EVERY - 1, n, PH_CHECK_EVERY)}) if n else ():
-        if ph[j] != hash((ph[j - 1] if j else 0, _key(tokens, j) if keys is None else keys[j])):
+        if ph[j] != hash((ph[j - 1] if j else 0, _key(tokens, j, salt) if keys is None else keys[j])):
             raise ValueError(f"record hashes do not chain at block {j} of {n}")
 
 
@@ -604,13 +616,13 @@ class HostTier:
         return self.census
 
     # ---------------------------------------------------------------------------------------------- lookup
-    def match(self, tokens) -> HostEntry | None:
+    def match(self, tokens, salt=None) -> HostEntry | None:
         """Deepest host entry over every host lineage whose prefix equals tokens[:depth] exactly, with depth <
         len(tokens) (and, MTP, nxt == tokens[depth]); ties go to the lowest seq."""
         n = len(tokens)
         frontier, best = (self.root,), None
         for j in range(n // BLOCK):
-            frontier = _level(frontier, _key(tokens, j))
+            frontier = _level(frontier, _key(tokens, j, salt))
             if not frontier:
                 break
             if (j + 1) * BLOCK < n:
@@ -620,7 +632,7 @@ class HostTier:
                     best = min(found, key=_seq)
         return best
 
-    def path_match(self, tokens) -> int:
+    def path_match(self, tokens, salt=None) -> int:
         """Deepest 32-token block depth (< len(tokens)) matching any cached KV path in the host trie, whether or not
         a state snapshot sits at that depth (0 when block 0 is absent)."""
         n = len(tokens)
@@ -629,7 +641,7 @@ class HostTier:
             d = (j + 1) * BLOCK
             if d >= n:
                 break
-            frontier = _level(frontier, _key(tokens, j))
+            frontier = _level(frontier, _key(tokens, j, salt))
             if not frontier:
                 break
             depth = d
@@ -658,7 +670,7 @@ class HostTier:
                 best = min(found, key=_seq)
         return best, depth
 
-    def rematch(self, tokens, hashes, v: int, prev: HostEntry | None, keys=None) -> HostEntry | None:
+    def rematch(self, tokens, hashes, v: int, prev: HostEntry | None, keys=None, salt=None) -> HostEntry | None:
         """match(tokens), given prev = match(tokens) at version v and hashes = prefix_hashes(tokens): the full walk
         runs only when a change since v can alter the result. A drop alters it only when it drops prev; an added
         entry only when it is deeper than prev, shorter than tokens and its path hash equals the prompt's at its
@@ -668,7 +680,7 @@ class HostTier:
         if v == self.version:
             return prev
         if v < self._log_floor:
-            return self.match(tokens) if keys is None else self.match_path_keys(tokens, keys)[0]
+            return self.match(tokens, salt=salt) if keys is None else self.match_path_keys(tokens, keys)[0]
         n, d0 = len(tokens), (prev.depth if prev is not None else 0)
         seq = prev.seq if prev is not None else None  # entry seqs are unique per tier and never reused
         for ver, kind, key in reversed(self._log):
@@ -677,9 +689,9 @@ class HostTier:
             if kind == "add":
                 d, ph = key
                 if d0 < d < n and hashes[d // BLOCK - 1] == ph:
-                    return self.match(tokens) if keys is None else self.match_path_keys(tokens, keys)[0]
+                    return self.match(tokens, salt=salt) if keys is None else self.match_path_keys(tokens, keys)[0]
             elif kind == "any" or key == seq:
-                return self.match(tokens) if keys is None else self.match_path_keys(tokens, keys)[0]
+                return self.match(tokens, salt=salt) if keys is None else self.match_path_keys(tokens, keys)[0]
         return prev
 
     def _changed(self, kind: str, he: HostEntry | None) -> None:
@@ -1220,13 +1232,13 @@ class PrefixCache:
             del log[:-DEV_LOG]
 
     # ------------------------------------------------------------------------------------------ lookup
-    def match(self, tokens) -> Entry | None:
+    def match(self, tokens, salt=None) -> Entry | None:
         """Deepest entry, over every lineage, whose prefix equals tokens[:depth] exactly, with depth < len(tokens)
         (at least one prompt token is left to compute the next-token logits); ties go to the lowest insertion seq."""
         n = len(tokens)
         frontier, best = (self.root,), None
         for j in range(n // BLOCK):
-            frontier = _level(frontier, _key(tokens, j))
+            frontier = _level(frontier, _key(tokens, j, salt))
             if not frontier:
                 break
             if (j + 1) * BLOCK < n:
@@ -1279,11 +1291,11 @@ class PrefixCache:
             return prev
         return self.match(tokens) if keys is None else self.match_keys(len(tokens), keys)
 
-    def match_depth(self, tokens) -> int:
-        e = self.match(tokens)
+    def match_depth(self, tokens, salt=None) -> int:
+        e = self.match(tokens, salt=salt)
         return 0 if e is None else e.depth
 
-    def path_match(self, tokens) -> int:
+    def path_match(self, tokens, salt=None) -> int:
         """Deepest 32-token block depth (< len(tokens)) matching any cached KV path in the device trie, whether or not
         a state snapshot sits at that depth (0 when block 0 is absent)."""
         n = len(tokens)
@@ -1292,28 +1304,28 @@ class PrefixCache:
             d = (j + 1) * BLOCK
             if d >= n:
                 break
-            frontier = _level(frontier, _key(tokens, j))
+            frontier = _level(frontier, _key(tokens, j, salt))
             if not frontier:
                 break
             depth = d
         return depth
 
-    def host_match(self, tokens):
+    def host_match(self, tokens, salt=None):
         """The deepest host-tier entry of tokens (HostTier.match), None without a host tier."""
-        return self.host.match(tokens) if self.host is not None else None
+        return self.host.match(tokens, salt=salt) if self.host is not None else None
 
-    def host_path_match(self, tokens) -> int:
+    def host_path_match(self, tokens, salt=None) -> int:
         """Deepest 32-token block depth (< len(tokens)) matching any cached KV path in the host trie."""
-        return self.host.path_match(tokens) if self.host is not None else 0
+        return self.host.path_match(tokens, salt=salt) if self.host is not None else 0
 
-    def best_depth(self, tokens) -> int:
+    def best_depth(self, tokens, salt=None) -> int:
         """The deepest restorable prefix of tokens on the device or in the host tier."""
-        h = self.host_match(tokens)
-        return max(self.match_depth(tokens), 0 if h is None else h.depth)
+        h = self.host_match(tokens, salt=salt)
+        return max(self.match_depth(tokens, salt=salt), 0 if h is None else h.depth)
 
-    def best_path_depth(self, tokens) -> int:
+    def best_path_depth(self, tokens, salt=None) -> int:
         """Deepest 32-token block depth (< len(tokens)) matching any cached KV path on the device or in the host tier."""
-        return max(self.path_match(tokens), self.host_path_match(tokens))
+        return max(self.path_match(tokens, salt=salt), self.host_path_match(tokens, salt=salt))
 
     # plan 105 (the profile's sched_keys): the same walks over a prompt's block_keys, built once per request
     def match_path_keys(self, n: int, keys) -> tuple:
@@ -1337,13 +1349,13 @@ class PrefixCache:
         """best_path_depth(tokens) of the prompt of length n whose block_keys are `keys`."""
         return max(_path_keys(self.root, n, keys), 0 if self.host is None else _path_keys(self.host.root, n, keys))
 
-    def find(self, tokens, depth: int, keys=None) -> Entry | None:
+    def find(self, tokens, depth: int, keys=None, salt=None) -> Entry | None:
         """An entry (lowest seq) of any lineage whose prefix is exactly tokens[:depth], else None (keys: tokens'
         block_keys, plan 105)."""
         assert depth % BLOCK == 0 and depth > 0 and len(tokens) >= depth, (depth, len(tokens))
         frontier = (self.root,)
         for j in range(depth // BLOCK):
-            frontier = _level(frontier, _key(tokens, j) if keys is None else keys[j])
+            frontier = _level(frontier, _key(tokens, j, salt) if keys is None else keys[j])
             if not frontier:
                 return None
         found = [c.entry for c in frontier if c.entry is not None]
@@ -1366,12 +1378,12 @@ class PrefixCache:
         self.counters["moves"] += 1
 
     # ------------------------------------------------------------------------------------------ insert
-    def _walk(self, blocks, tokens, depth, keys=None):
+    def _walk(self, blocks, tokens, depth, keys=None, salt=None):
         """Follow the lineage of `blocks` from the root: (deepest existing node of it, its block count)."""
         node = self.root
         for j in range(depth // BLOCK):
             b = blocks[j]
-            for child in node.children.get(_key(tokens, j) if keys is None else keys[j], ()):
+            for child in node.children.get(_key(tokens, j, salt) if keys is None else keys[j], ()):
                 if child.block == b:
                     node = child
                     break
@@ -1404,7 +1416,7 @@ class PrefixCache:
 
     def insert(self, blocks, tokens, depth: int, slot: int, ngram_ctx, step: int, near: bool = False,
                turn: list | None = None, host_path=None, branch: bool = False, keys=None,
-               relink: list | None = None) -> Entry | None:
+               relink: list | None = None, salt=None) -> Entry | None:
         """Cache tokens[:depth] (physical blocks blocks[:depth // 32], the request's own lineage) with the state
         snapshot in `slot` (a state handle). `near`: a near-end snapshot (S - 2,048 / S - 512); `turn`: the list
         shared by every entry of the inserting request (None: a turn of its own); `host_path`: the host nodes of a
@@ -1418,17 +1430,17 @@ class PrefixCache:
         holds an entry with the same tokens at that depth."""
         assert depth % BLOCK == 0 and depth > 0, depth
         assert len(blocks) >= depth // BLOCK and len(tokens) >= depth, (len(blocks), len(tokens), depth)
-        if self.find(tokens, depth, keys) is not None:
+        if self.find(tokens, depth, keys, salt=salt) is not None:
             self.counters["insert_duplicates"] += 1
             return None
-        node, j = self._walk(blocks, tokens, depth, keys)
+        node, j = self._walk(blocks, tokens, depth, keys, salt=salt)
         if relink is not None:
             host_path = self._relink_choice(self._relink_sources(relink, blocks), node, j, depth // BLOCK, host_path,
                                             blocks)
         new = []
         log = self._log
         for jj in range(j, depth // BLOCK):
-            child = Node(_key(tokens, jj) if keys is None else keys[jj], blocks[jj], node, (jj + 1) * BLOCK)
+            child = Node(_key(tokens, jj, salt) if keys is None else keys[jj], blocks[jj], node, (jj + 1) * BLOCK)
             if log is not None:
                 child.ph = hash((node.ph, child.key))
             if host_path is not None and jj < len(host_path) and not host_path[jj].dead:

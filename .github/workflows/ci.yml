@@ -115,6 +115,7 @@ jobs:
             merlin/serving/ergo/tests/test_engine_weights.py \
             merlin/serving/ergo/tests/test_ergo_sim.py \
             merlin/serving/ergo/tests/test_host_state_pregate.py \
+            merlin/serving/ergo/tests/test_chat_params.py \
             merlin/serving/ergo/dspark/tests/test_accept.py \
             merlin/serving/ergo/dspark/tests/test_dspark_sched.py \
             merlin/serving/ergo/dspark/tests/test_dspark_pipeline.py \
@@ -290,4 +291,5 @@ jobs:
             merlin/serving/qwen3_8_flash_next/service/tests/test_flight.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_host_relink.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_prompt_slab.py \
-            merlin/serving/qwen3_8_flash_next/service/tests/test_env_and_fixes.py
+            merlin/serving/qwen3_8_flash_next/service/tests/test_env_and_fixes.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_chat_params.py

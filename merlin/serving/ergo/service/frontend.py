@@ -617,14 +617,28 @@ def _params(body: dict, chat: bool, greedy_default: bool = True) -> dict:
         v = _int_param(body, name)
         if v is not None and v != 1:
             raise BadRequest(f"{name} must be 1")
-    for name, neutral in (("presence_penalty", 0), ("frequency_penalty", 0), ("repetition_penalty", 1)):
+    for name, neutral in (("presence_penalty", 0), ("frequency_penalty", 0), ("repetition_penalty", 1), ("min_p", 0)):
         v = body.get(name)
-        if v is not None and v != neutral:
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v != neutral):
             raise BadRequest(f"{name} is not supported")
     if body.get("logit_bias"):
         raise BadRequest("logit_bias is not supported")
     if body.get("echo"):
         raise BadRequest("echo is not supported")
+    lp = body.get("logprobs")
+    if lp is not None and lp is not False:
+        raise BadRequest("logprobs is not supported")
+    if body.get("top_logprobs") is not None:
+        raise BadRequest("top_logprobs is not supported")
+    tc = body.get("tool_choice")
+    if tc is not None and tc != "auto":
+        raise BadRequest("tool_choice is not supported")
+    ptc = body.get("parallel_tool_calls")
+    if ptc is not None and ptc is not True:
+        raise BadRequest("parallel_tool_calls is not supported")
+    rf = body.get("response_format")
+    if rf is not None and not (isinstance(rf, dict) and rf.get("type") == "text" and len(rf) == 1):
+        raise BadRequest("response_format is not supported")
     stop = body.get("stop")
     if stop is None:
         stop = []
