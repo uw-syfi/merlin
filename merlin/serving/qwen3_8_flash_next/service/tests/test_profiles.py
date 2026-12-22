@@ -445,18 +445,22 @@ J754_RANK_ENV = dict(FLASHNEXT_PD_ANNOUNCE="soft", FLASHNEXT_PD_ASYNC_HANDOFF="1
                      FLASHNEXT_PLE_RESIDENT="populate", FLASHNEXT_RANK_THREADS="1", FLASHNEXT_INBOX_READER="1",
                      FLASHNEXT_NATIVE_TRIE="dec,tier", FLASHNEXT_SHM_RING="exchange,agree,cdll",
                      FLASHNEXT_EXCH_HDR_NP="1")
+# E2E14 j785's launch.json: the plan 141 rank switches it added to j754's (the served deployment's fields)
+J785_RANK_ENV = dict(J754_RANK_ENV, FLASHNEXT_DECODE_PLE_NATIVE="1", FLASHNEXT_DECODE_OWN_FIRST="1")
 # the native host paths' profile fields (plans 114, 121, 142): the ranks' three through RANK_ENV, the supervisor's two
 HOST_PATH_FIELDS = ("native_trie", "shm_ring", "exch_hdr_np", "prompt_slab", "tokenize_memo")
 
 
-def test_the_served_deployment_carries_j754s_switches(monkeypatch):
-    """AGENTX_PD16_200M_B24_K3_T4096 (E2E12's deployment) sets as fields what j754's launch set as variables: the
+def test_the_served_deployment_carries_j785s_switches(monkeypatch):
+    """AGENTX_PD16_200M_B24_K3_T4096 (E2E14's deployment) sets as fields what j785's launch set as variables: the
     rank switches (rank_env, exported by the supervisor at spawn), and the supervisor's own: the arenas (20 GB in whole
     units, as pd_arena.arena_bytes rounded j754's FLASHNEXT_PD_ARENA_GB=20 and /config reported it), the RAM guard's
     reserve (95 GB), the decode CPU share of the NUMA split (0.4), the supervisor's GC (freeze:30), the router's
     announce and the native host paths (the ranks' native tries and tiers, rings for exchange and agree with the CDLL
-    binding, the exchange header view; the supervisor's prompt slab and tokenize memo); and the engine switches, as its
-    pools' EngineConfig: the prefill pools' Layer-1 PLE over TP4 and deferred PLE inputs
+    binding, the exchange header view; the supervisor's prompt slab and tokenize memo); E2E14 j785's additions (the
+    decode ranks' native PLE embed and own-first read-back, FLASHNEXT_DECODE_PLE_NATIVE=1 and
+    FLASHNEXT_DECODE_OWN_FIRST=1; the decode pool's DMA row select, FLASHNEXT_ROW_SELECT=dma); and the engine
+    switches, as its pools' EngineConfig: the prefill pools' Layer-1 PLE over TP4 and deferred PLE inputs
     (FLASHNEXT_PREFILL_PLE_TP_SHARD=1, FLASHNEXT_PREFILL_DEFER_PLE=1), the decode pool's PLE over TP4 and its chain
     (FLASHNEXT_DECODE_CHAIN=block12_fast0, MTP pass 1 compacted), every pool's direct AOT dispatch and msgspec record
     parse (FLASHNEXT_DIRECT_AOT=1, FLASHNEXT_RECORD_MSGSPEC=1, FLASHNEXT_DECODE_RECORD_MSGSPEC=1); the decode chain's
@@ -471,11 +475,11 @@ def test_the_served_deployment_carries_j754s_switches(monkeypatch):
     for k in (pd_arena.ARENA_ENV, "FLASHNEXT_HOST_RESERVE_GB", numa_place.DECODE_CPU_FRAC_ENV,
               numa_place.SPLIT_ROLES_ENV, supervisor.SUPERVISOR_GC_ENV, *(v for _, v in RANK_ENV),
               C.PLE_TP_SHARD_ENV, C.PREFILL_PLE_TP_SHARD_ENV, E.PREFILL_DEFER_PLE_ENV,
-              prompt_slab.SLAB_ENV, tokenize_memo.MEMO_ENV):
+              prompt_slab.SLAB_ENV, tokenize_memo.MEMO_ENV, C.ROW_SELECT_ENV):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
     p = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
-    assert p.rank_env() == J754_RANK_ENV
+    assert p.rank_env() == J785_RANK_ENV
     assert pd_arena.arena_bytes(p) == pd_arena.arena_bytes(p, env={pd_arena.ARENA_ENV: "20"}) == p.arena_bytes
     assert p.config_json()["arena_bytes"] == 20 * 10**9 // pd_arena.UNIT * pd_arena.UNIT
     assert host_budget.guard_params(p)["reserve"] == 95 * host_budget.GB
@@ -490,6 +494,7 @@ def test_the_served_deployment_carries_j754s_switches(monkeypatch):
         assert e.direct_aot and pp.record_msgspec, ps.name
         chain = ("block12_fast0", True) if ps.role == "decode" else (None, False)
         assert (e.decode_chain, e.mtp_p1_compact) == chain, ps.name
+        assert e.row_select == ("dma" if ps.role == "decode" else "index"), ps.name  # plan 165 route c
         roles.append(ps.role)
     assert roles == ["prefill", "prefill", "decode"]
     # the supervisor's own host paths: the slab and the rings it creates, the frontend's memo
@@ -508,12 +513,13 @@ def test_the_served_deployment_carries_j754s_switches(monkeypatch):
         for _, pp in PROFILES[name].pool_profiles():
             e = EngineConfig(**pp.engine_kwargs())
             assert e.decode_chain is None and not (e.mtp_p1_compact or e.direct_aot or pp.record_msgspec), pp.name
+            assert e.row_select == "index", pp.name
     assert not hasattr(PROFILES["AGENTX_2CHIP"], "rank_env")
     e = EngineConfig(**PROFILES["AGENTX_2CHIP"].engine_kwargs())
     assert not e.prefill_defer_ple and e.decode_chain is None and not (e.mtp_p1_compact or e.direct_aot)
     # the view pd16_job takes of the ranks' environment: the service's own variables win over the profile's
     env = profile_env(p, {"FLASHNEXT_PD_GC_SYNC": "4,5", "OTHER": "x"})
-    assert env == dict(J754_RANK_ENV, FLASHNEXT_PD_GC_SYNC="4,5", OTHER="x")
+    assert env == dict(J785_RANK_ENV, FLASHNEXT_PD_GC_SYNC="4,5", OTHER="x")
     assert profile_env(PROFILES["AGENTX_2CHIP"], {"OTHER": "x"}) == {"OTHER": "x"}
 
 

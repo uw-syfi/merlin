@@ -93,6 +93,7 @@ def prepare(eng, batches, B: int | None = None, C: int | None = None, pending=No
     Steady-state hits reuse the previous prepared device tensors when `_key` is unchanged (~95%+ of steps: zero
     `torch.stack` of 1 MB block tables and zero `_h2d` DMAs)."""
     assert chain_on(eng), "lookahead halves: the decode chain only"
+    _commit_rest(eng)  # plan 141 own-first: the step before's deferred commits precede this prepare
     L = eng.ecfg.mtp_k + 1
     nmax = max(len(b) for b in batches)
     B = B or pick_bucket(eng.ecfg.decode_buckets, nmax)
@@ -180,13 +181,21 @@ def launch(eng, batches, sampling=None, accept=None, prep=None, B: int | None = 
         out = eng._chain_launch(batches, rows, B, C, samp, accept, static=static)
     if pp is not None:
         pp.launched(eng, used, batches, B, C)
+    _commit_rest(eng)  # plan 141 own-first: the other groups' commits, now that this step's regions are queued
     del _prev_hold
     return out
 
 
+def _commit_rest(eng) -> None:
+    fn = getattr(eng, "commit_rest", None)
+    if fn is not None:
+        fn()
+
+
 def complete(eng, h: dict):
-    """Read the step's chain.out and commit (per group, per request the emitted tokens)."""
-    out = eng._chain_complete(h)
+    """Read the step's chain.out and commit (per group, per request the emitted tokens). Under plan 141's own-first
+    (Engine._own_first) the other groups' commits wait for the next launch (`_commit_rest`); their ids are final."""
+    out = eng._chain_complete(h, own_first=True)
     pp = eng.__dict__.get("_prep_patcher")
     if pp is not None:
         pp.inflight = ()  # the step's inputs were read: its parities may be written again
@@ -867,6 +876,8 @@ def self_test(eng, n_steps: int = SELF_TEST_STEPS, quotas=SELF_TEST_QUOTAS, log=
     saved = _alloc_saved(eng)
     fwds = getattr(eng, "forwards", None)
     stats0, n_fwd = dict(eng.stats), len(fwds or ())
+    ofs = eng.__dict__.get("own_first_stats")  # plan 141 own-first's served-step counts: not the self-test's
+    ofs0 = dict(ofs) if ofs is not None else None
 
     def accept_of(batches):
         return [[1 if r.lt_i == 1 else None for r in rs] for rs in batches]
@@ -904,9 +915,11 @@ def self_test(eng, n_steps: int = SELF_TEST_STEPS, quotas=SELF_TEST_QUOTAS, log=
                         batches = [[r for r in rs if any(r is x for x in lv)] for rs, lv in zip(composed, live)]
                         h = launch(eng, batches, accept=accept_of(batches), prep=prep, B=B, C=C)
                     commit(complete(eng, h), batches)
+                    _commit_rest(eng)  # plan 141 own-first: the last read-back's deferred commits
             out["steps"] = dg.steps
             return out
         finally:
+            eng.__dict__.pop("_own_first_rest", None)  # a pass that raised: its requests are released below
             for rs in reqs:
                 for r in rs:
                     eng.release(r)
@@ -925,11 +938,16 @@ def self_test(eng, n_steps: int = SELF_TEST_STEPS, quotas=SELF_TEST_QUOTAS, log=
         eng.stats.update(stats0)
         if fwds is not None:
             del fwds[n_fwd:]
+        if ofs0 is not None:  # the lookahead pass's own-first read-backs (deferred: the other groups' commits)
+            of_def = ofs.get("deferred", 0) - ofs0.get("deferred", 0)
+            ofs.clear()
+            ofs.update(ofs0)
     st = {k: v - st0.get(k, 0) for k, v in stats(eng).items()}
     eng.lookahead_stats = st0  # the self-test's halves do not count as served steps
     ok = got == ref or got == ref2
     rep = dict(passed=ok, steps=len(got["steps"]), n_req=n_req, quotas=list(quotas), B=B, C=C or Cp,
-               sync_equal=ref2 is None or ref2 == ref, prep=st, s=round(time.time() - t0, 1))
+               sync_equal=ref2 is None or ref2 == ref, prep=st, s=round(time.time() - t0, 1),
+               own_first=bool(eng.__dict__.get("_own_first")), own_first_deferred=of_def if ofs0 is not None else None)
     if not ok:
         bad = next((i for i, (x, y) in enumerate(zip(ref["steps"], got["steps"])) if x != y), None)
         rep.update(first_input_diff=bad, ids_sync=ref["ids"][:n_steps], ids_lookahead=got["ids"][:n_steps],

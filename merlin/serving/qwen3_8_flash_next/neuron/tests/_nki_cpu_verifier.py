@@ -886,6 +886,32 @@ def ops_import_restore(snap: tuple) -> None:
             setattr(pkg, k, v)
 
 
+def snapshot_package(pkg: str):
+    """Take before a fixture imports `pkg`'s kernel modules under the mock `nki` (and hand to `restore_package`).
+
+    Importing `pkg.X` binds the module as the attribute `X` of `pkg`, and restoring `sys.modules` afterwards does not
+    undo that. A later `from pkg import X` (a test's lazy import, an op's `from . import X`) reads the attribute, so
+    without the restore it gets the mock-bound kernels, whose `nl.program_ndim()` and the like then fail on the real
+    simulator ('_thread._local' object has no attribute 'ctx')."""
+    mod = importlib.import_module(pkg)
+    return mod, dict(vars(mod)), set(sys.modules)
+
+
+def restore_package(snap) -> None:
+    """After the fixture's own `sys.modules` restore: drop the package's modules first loaded since `snapshot_package`
+    and put the package's attributes back as they were."""
+    mod, attrs, loaded = snap
+    prefix = mod.__name__ + "."
+    for k in set(sys.modules) - loaded:
+        if k.startswith(prefix):
+            sys.modules.pop(k, None)
+    for name in set(vars(mod)) - set(attrs):
+        delattr(mod, name)
+    for name, val in attrs.items():
+        if vars(mod).get(name) is not val:
+            setattr(mod, name, val)
+
+
 # --------------------------------------------------------------------------------------------- Loader & Runner
 _LOADED_MODS: dict[str, types.ModuleType] = {}
 

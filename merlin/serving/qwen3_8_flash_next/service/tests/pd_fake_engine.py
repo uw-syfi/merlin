@@ -700,6 +700,7 @@ class FakePDDecodeEngine:
 
     def decode_prepare(self, batches, B=None, C=None, pending=None):
         self._check_b(batches, B)
+        self.commit_rest()  # plan 141 own-first: the step before's deferred commits precede a prepare
         st = self.lookahead_stats
         st["prepared"] += 1
         return dict(key=[[id(r) for r in b] for b in batches])
@@ -712,10 +713,17 @@ class FakePDDecodeEngine:
             st["unprepared"] += 1
         else:
             st["prep_hit" if prep["key"] == [[id(r) for r in b] for b in batches] else "prep_miss"] += 1
-        return self._decode_read(batches, sampling, accept, C)
+        h = self._decode_read(batches, sampling, accept, C)
+        self.commit_rest()  # plan 141 own-first: the other groups' commits once the step's reads are issued
+        return h
 
     def decode_complete(self, h):
-        return self._decode_commit(h)
+        return self._decode_commit(h, own_first=True)
+
+    def commit_rest(self) -> None:
+        """Plan 141 own-first (Engine.commit_rest's protocol): the deferred commits of the other groups, in order."""
+        for fn in self.__dict__.pop("_own_first_rest", None) or ():
+            fn()
 
     def _decode_read(self, batches, sampling, accept, C):
         assert len(batches) == self.n_groups
@@ -745,11 +753,18 @@ class FakePDDecodeEngine:
                     x[g, b, 2] = s & M31
         return dict(batches=batches, x=x, sampling=sampling, accept=accept, C=C, nmax=nmax)
 
-    def _decode_commit(self, h):
+    def _decode_commit(self, h, own_first: bool = False):
+        """The step's commits. Plan 141 own-first (`_own_first`, the lookahead read-back only; Engine._chain_commit's
+        protocol): the own group commits here; every other group's requests advance seq_len and hand out their
+        emitted ids, the rest of their commits waits for `commit_rest` (the next launch / prepare / read-back)."""
+        self.commit_rest()
         batches, sampling, accept, C, nmax = h["batches"], h["sampling"], h["accept"], h["C"], h["nmax"]
         k = self.ecfg.mtp_k
         L = k + 1
         x = self._allreduce(h["x"])
+        on = own_first and bool(self.__dict__.get("_own_first"))
+        defer = on and all(r.group == g for g, reqs in enumerate(batches) for r in reqs)
+        rest = []
         out = []
         for g, reqs in enumerate(batches):
             og = []
@@ -783,30 +798,45 @@ class FakePDDecodeEngine:
                         if (p // BLOCK) % self.kv_shards == self.kv_shard:
                             self._write(r, p, ss[q][0], rows[q])
                     self.state.pop(r.slot, None)
-                if L > 1:
-                    r.slot = r.slots[j]
-                if g == self.own:
-                    self.state[r.slot] = _state_arrays(ss[j][0], r.seq_len + j + 1)
-                r.seq_len += j + 1
-                r.n_out += len(emitted)
-                r.next_tok = emitted[-1]
-                # drafts: the exact greedy guesses of the next outputs, some deliberately wrong
-                c2, s2, nxt, d = ss[j][0], ss[j][1], r.next_tok, []
-                for q in range(k):
-                    s2 = (s2 + (c2 & M31)) & M31
-                    c2 = chain(c2, nxt)
-                    guess = model_token(c2, s2, None, r.n_out + q)
-                    d.append(guess if fake_accept(c2, q) else guess ^ 1)
-                    nxt = d[-1]
-                r.drafts = d
-                self.stats["drafted"] += k
-                self.stats["accepted"] += j
-                self.stats["verify_rows"] += 1
+                if defer and g != self.own:  # own-first: seq_len now, the rest at the next launch
+                    r.seq_len += j + 1
+                    rest.append(lambda r=r, g=g, j=j, emitted=emitted, ss=ss: self._commit_fields(
+                        r, g, j, emitted, ss, k, L, advanced=True))
+                else:
+                    self._commit_fields(r, g, j, emitted, ss, k, L)
                 og.append(emitted)
             out.append(og)
+        if rest:
+            self._own_first_rest = rest
+        if on and self.__dict__.get("own_first_stats") is not None:
+            self.own_first_stats["deferred" if rest else "in_order"] += 1
         self.launches += 2
         self.forwards.append(dict(phase="decode", L=L, B=nmax, C=C, rows=nmax * L, n_regions=1, wall_ms=0.0))
         return out
+
+
+    def _commit_fields(self, r, g, j, emitted, ss, k, L, advanced=False) -> None:
+        """One request's commits after its emitted ids (advanced: seq_len was advanced at the read-back)."""
+        if L > 1:
+            r.slot = r.slots[j]
+        if g == self.own:
+            self.state[r.slot] = _state_arrays(ss[j][0], r.seq_len + j + 1)
+        if not advanced:
+            r.seq_len += j + 1
+        r.n_out += len(emitted)
+        r.next_tok = emitted[-1]
+        # drafts: the exact greedy guesses of the next outputs, some deliberately wrong
+        c2, s2, nxt, d = ss[j][0], ss[j][1], r.next_tok, []
+        for q in range(k):
+            s2 = (s2 + (c2 & M31)) & M31
+            c2 = chain(c2, nxt)
+            guess = model_token(c2, s2, None, r.n_out + q)
+            d.append(guess if fake_accept(c2, q) else guess ^ 1)
+            nxt = d[-1]
+        r.drafts = d
+        self.stats["drafted"] += k
+        self.stats["accepted"] += j
+        self.stats["verify_rows"] += 1
 
 
 class FakeImportStager:

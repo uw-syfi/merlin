@@ -72,6 +72,7 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as qsa_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v2
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v27 as qsa_v27
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
+from merlin.serving.qwen3_8_flash_next.neuron.ops import rank_select as rsel_ops
 from merlin.serving.qwen3_8_flash_next.neuron.ops import sampling as samp_ops
 
 
@@ -215,16 +216,26 @@ def seq_parallel(ecfg, phase: str) -> bool:
     return phase == "prefill" and ecfg.world == ecfg.tp > 1 and not getattr(ecfg, "mtp_k", 0)
 
 
-def world_gather_rows(x, lay: Layout, tp_rank):
+# plan 165: the static input each EngineConfig.row_select mode's decode MoE row gather reads (the engine's env)
+ROW_SELECT_INPUT = {"index": "tp_rank", "dma": "tp_index"}
+
+
+def world_gather_rows(x, lay: Layout, tp_rank, tp_index=None):
     """Tokens of every TP group for a world-sharded op (split DP). x [N, ...] replicated within the TP group.
     Padded (`Layout.padded`): x gets slice_rows(N) - N zero rows (step input moe_live 0.0: the fused decode MoE's fill
-    replaces them by a live row), then is sliced -> [dp * slice_rows(N)] group-major."""
+    replaces them by a live row), then is sliced -> [dp * slice_rows(N)] group-major. The rank's slice: block tp_rank
+    by index_select; with tp_index (plan 165, EngineConfig.row_select "dma": the engine's static per-rank [1, 1] int32
+    block index) by `rank_select.rank_block` (dynamic-offset HBM -> HBM DMAs of the block): the same bits."""
     N = x.shape[0]
     if lay.padded(N):
         x = torch.cat([x, x.new_zeros(lay.slice_rows(N) - N, *x.shape[1:])], 0)
         N = x.shape[0]
     if lay.sliced(N):
-        part = x.reshape(lay.tp, N // lay.tp, *x.shape[1:]).index_select(0, tp_rank)[0]
+        parts = x.reshape(lay.tp, N // lay.tp, *x.shape[1:])
+        if tp_index is not None:
+            part = rsel_ops.rank_block(parts, tp_index)
+        else:
+            part = parts.index_select(0, tp_rank)[0]
         return _all_gather(part, "world")  # [dp*N] group-major
     return _all_gather(x, "world")  # [world*N]: every rank's copy
 
@@ -402,6 +413,10 @@ class _Builder:
         # contiguous row groups of a world-gathered MoE block, each with its live rows first (fused decode MoE's
         # padded-row fill, decode_pd.fill_padded): the DP groups (split DP), else the one group
         self.moe_groups = self.lay.dp if self.lay.split else 1
+        # plan 165 (EngineConfig.row_select): the decode-like phases' MoE world row gather takes the rank's quarter by
+        # rank_select.rank_block on the static input tp_index ("dma") instead of index_select(0, tp_rank) ("index"; the
+        # prefill-like phases always)
+        self.row_sel = "index" if self.pre else getattr(ecfg, "row_select", "index")
         # Hoist step-constant v2g fill_index_dev(moe_live, moe_groups) once per decode forward instead of 48x/step
         self.v2g_fidx = bool(
             phase == "decode"
@@ -476,7 +491,7 @@ class _Builder:
 
     # ---- MoE-style world collectives (replicate: all-reduce; split: gather / scatter)
     def world_block(self, name, x_name, out_name, compute, kind, reads, layer, part, seg=0, x_slice=False,
-                    dedup=False, stages=None, tail=False, gather=True):
+                    dedup=False, stages=None, tail=False, gather=True, row_sel="index"):
         """compute(env, rows) -> partial [M, H]; result (summed over the world) -> env[out_name] [N, H]. stages
         (split DP / sequence parallel only, no dedup): [(suffix, kind, fn(env), reads, writes)] in place of compute,
         reading env[f"{name}.rows"] and ending with env[f"{name}.part"] (one region each at "op" granularity).
@@ -486,7 +501,9 @@ class _Builder:
         sequence parallelism only): the partial is in the chunk-tail layout (`moe_esplit.out_layout`: each rank's
         rows, then tail rows, world chunks of equal size), reduce-scattered whole; the rank keeps its chunk's first
         rows. gather=False (with stages): the stages hold the block's all-gather themselves (plan 72's FP8 dispatch
-        gathers K1 v2's payload after the route records), no "{name}.ag" stage here."""
+        gathers K1 v2's payload after the route records), no "{name}.ag" stage here. row_sel (plan 165, the decode
+        MoE block under EngineConfig.row_select): the split gather's slice by `rank_select.rank_block` on the static
+        input tp_index ("dma"), read in place of tp_rank, instead of index_select(0, tp_rank) ("index")."""
         lay = self.lay
         if not lay.split and not (x_slice and self.rsag):
             self.add(f"{name}", kind, lambda env: env.__setitem__(f"{name}.part", compute(env, env[x_name])),
@@ -500,14 +517,16 @@ class _Builder:
         def gather_rows(env):
             if x_slice and self.sp(env):
                 env[f"{name}.rows"] = _all_gather(env[x_name], "world")
+            elif lay.split and row_sel == "dma":
+                env[f"{name}.rows"] = world_gather_rows(env[x_name], lay, None, tp_index=env["tp_index"])
             elif lay.split:
                 env[f"{name}.rows"] = world_gather_rows(env[x_name], lay, env["tp_rank"])
             else:
                 env[f"{name}.rows"] = env[x_name]
 
         if gather or stages is None:
-            self.add(f"{name}.ag", "all_gather", gather_rows, [x_name, "tp_rank"] + self.spr, [f"{name}.rows"], layer,
-                     part, seg)
+            self.add(f"{name}.ag", "all_gather", gather_rows, [x_name, ROW_SELECT_INPUT[row_sel]] + self.spr,
+                     [f"{name}.rows"], layer, part, seg)
         if stages is not None:
             assert not dedup, name
             for suffix, k, fn, rd, wr in stages:
@@ -1441,7 +1460,7 @@ class _Builder:
 
             moe_reads = [f"w.{L}.moe", moe_live] + (["moe_fidx"] if self.v2g_fidx else [])
             self.world_block(f"{L}.moe", f"{L}.mx", f"{L}.my", moe, "moe_block", moe_reads, i, "mlp",
-                             seg, x_slice=self.rsag, dedup=True)
+                             seg, x_slice=self.rsag, dedup=True, row_sel=self.row_sel)
         if self.fuse:  # deferred: fused into the next layer's attn mix, else flushed as a torch stage
             self.pending = (f"{L}.s_attn", f"{L}.my", f"{L}.minj", f"{L}.out", i, "mlp", seg)
             return f"{L}.out"
