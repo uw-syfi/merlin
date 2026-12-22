@@ -300,7 +300,220 @@ def test_out_reuse_sdk_contract_none_pm_alias_info_io_mutation_and_executor_for(
                     sys.modules[k] = v
 
 
+def test_engine_chain_launch_out_reuse_parity_sync_gran_clear_lru_and_debug_dump(monkeypatch):
+    """Engine._chain_launch syncs out_reuse slot with H2D_REUSE parity, clears banks on granularity change,
+    keeps at most 2 LRU (g, B, C, L) tags, and disables out_reuse when `_DEBUG_DUMP` is truthy."""
+    with _fake_nb_env() as (rt, nb, _, orig_calls):
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import engine as eng_mod
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.state import Request
+
+        monkeypatch.setattr(eng_mod, "_DEBUG_DUMP", "")
+
+        art = _make_artifact("chain_r0", [((4, 4), torch.float32)])
+        recorded_slots = []
+        recorded_ids = []
+        recorded_outs = []
+
+        def r0_fn(ids, moe_live):
+            ctx = getattr(rt._OUT_REUSE_TL, "ctx", None)
+            recorded_slots.append(None if ctx is None else ctx.slot)
+            recorded_ids.append(id(ids))
+            res = nb._lite_execute(art, [ids, moe_live])
+            out = res[0] if isinstance(res, tuple) and isinstance(res[0], torch.Tensor) else torch.zeros(4, 4)
+            recorded_outs.append(out)
+            return (out,)
+
+        def make_regs(g):
+            return [prog.Region(name=f"R0_{g}", stages=[], inputs=("ids", "moe_live"), outputs=("chain.out",),
+                                fn=r0_fn, kinds=("head",), sig=(g,))]
+
+        eng = Engine.__new__(Engine)
+        eng.own, eng.n_groups, eng.dev = 0, 1, torch.device("cpu")
+        eng.static_env, eng._static_keys, eng._hold = {}, frozenset(), []
+        eng.timing = eng.progress = eng.ple_host = None
+        eng.launches, eng.sync_every, eng.prefill_sync_every, eng.prefill_wait_lag = 0, 1000, 1, 0
+        eng.lay = SimpleNamespace(padded=lambda n: False, split=True)
+        cur_g = {"g": "block"}
+        eng.ecfg = SimpleNamespace(
+            mtp_k=3, pad_token=0, num_slots=16, sample_k=0, ple_window=False, decode_chain="block",
+            impls={}, granularity_for=lambda ph: cur_g["g"],
+        )
+        eng.cfg = SimpleNamespace(ngram_size=3, eos_token_id=2, ple_layer_ids=(), ple_conv_state_len=9)
+        regs_by_g = {"block": make_regs("block"), "block12_fast0": make_regs("block12_fast0")}
+        eng._region_cache = {(g, (prog.CHAIN_PHASE, 4)): rs for g, rs in regs_by_g.items()}
+        eng._release = {(g, (prog.CHAIN_PHASE, 4)): [()] for g in regs_by_g}
+        eng.regions = lambda key, g, extra=(): regs_by_g[g]
+        eng._held_internal = lambda key, g, hold: ()
+        eng._block_table_t = lambda r, C: torch.arange(4, dtype=torch.int32)
+        eng._moe_live = lambda live, n, ph: eng._h2d(torch.ones(n))
+
+        req = Request(rid=1, slot=1, seq_len=10, blocks=[1], slots=[1], next_tok=5, drafts=[6, 7, 8], ngram_ctx=[2, 2])
+        batches = [[req]]
+        rows = [(req, [5, 6, 7, 8])]
+        static = {"moe_live": torch.ones(8), "slots": torch.ones(2, dtype=torch.int64)}
+
+        # 4 steps on block C=262144: parity 0, 1, 0, 1 synced with the H2D reuse `ids` bank!
+        for _ in range(4):
+            eng._chain_launch(batches, rows, B=2, C=262144, samp=None, accept=None, static=static)
+        assert recorded_slots == [0, 1, 0, 1]
+        assert recorded_ids[0] == recorded_ids[2] and recorded_ids[1] == recorded_ids[3]
+        assert recorded_ids[0] != recorded_ids[1]
+        assert recorded_outs[0] is recorded_outs[2] and recorded_outs[1] is recorded_outs[3]
+        assert recorded_outs[0] is not recorded_outs[1]
+        assert list(eng._out_reuse_banks.keys()) == [("block", 2, 262144, 4)]
+
+        # Add C=131072, touch C=262144, then add C=65536 -> C=131072 (LRU) evicted!
+        eng._chain_launch(batches, rows, B=2, C=131072, samp=None, accept=None, static=static)
+        assert list(eng._out_reuse_banks.keys()) == [("block", 2, 262144, 4), ("block", 2, 131072, 4)]
+        eng._chain_launch(batches, rows, B=2, C=262144, samp=None, accept=None, static=static)
+        eng._chain_launch(batches, rows, B=2, C=65536, samp=None, accept=None, static=static)
+        assert list(eng._out_reuse_banks.keys()) == [("block", 2, 262144, 4), ("block", 2, 65536, 4)]
+
+        # Switching granularity clears all prior "block" banks immediately.
+        cur_g["g"] = "block12_fast0"
+        eng._chain_launch(batches, rows, B=2, C=262144, samp=None, accept=None, static=static)
+        assert list(eng._out_reuse_banks.keys()) == [("block12_fast0", 2, 262144, 4)]
+        assert orig_calls == []
+
+        # _DEBUG_DUMP disables out_reuse cleanly.
+        monkeypatch.setattr(eng_mod, "_DEBUG_DUMP", "1")
+        eng._chain_launch(batches, rows, B=2, C=262144, samp=None, accept=None, static=static)
+        assert recorded_slots[-1] is None
+        assert orig_calls == ["chain_r0"]
+
+        # keep=True and hold suspend active out_reuse inside Engine.run_regions.
+        monkeypatch.setattr(eng_mod, "_DEBUG_DUMP", "")
+        with rt.out_reuse_scope(eng._out_reuse_banks, ("block12_fast0", 2, 262144, 4), 0):
+            eng.run_regions((prog.CHAIN_PHASE, 4), {"ids": torch.zeros(8, dtype=torch.int32),
+                                                    "moe_live": torch.ones(8)}, keep=True)
+            assert rt.out_reuse_active() is True
+            eng.run_regions((prog.CHAIN_PHASE, 4), {"ids": torch.zeros(8, dtype=torch.int32),
+                                                    "moe_live": torch.ones(8)}, hold=("ids",))
+            assert rt.out_reuse_active() is True
+        assert recorded_slots[-2:] == [None, None]
+        assert orig_calls == ["chain_r0", "chain_r0", "chain_r0"]
 
 
+def test_decode_prepare_two_slot_h2d_reuse_on_miss(monkeypatch):
+    """decode_lookahead.prepare returns the exact same tensor on cache hit, writes the alternate ping-pong slot on
+    miss (never clobbering the prior step's tensor), and reuses slot 0 on the second miss."""
+    with _fake_nb_env() as (rt, _, _, _):
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_lookahead as DLA
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import engine as eng_mod
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.state import Request
+
+        monkeypatch.setattr(eng_mod, "_DEBUG_DUMP", "")
+
+        eng = Engine.__new__(Engine)
+        eng.own, eng.n_groups, eng.dev = 0, 1, torch.device("cpu")
+        eng._hold = []
+        eng.comp_slot_on = True
+        DLA.set_prep_patch(eng, False)  # the plain prepare (its patcher: test_decode_prep_patch)
+        eng.ecfg = SimpleNamespace(
+            decode_chain="block12_fast0", mtp_k=3, num_slots=16, ple_window=True,
+            decode_buckets=(4,), context_buckets=(16384, 262144), impls={"gdn_decode": "g1"},
+        )
+        eng._block_table_t = lambda r, C: (torch.zeros(4096, dtype=torch.int32)
+                                           if r is None else torch.full((4096,), r.blocks[-1], dtype=torch.int32))
+        eng._moe_live = lambda live, n, ph: eng._h2d(torch.full((n,), float(live[0]), dtype=torch.float32))
+
+        r0 = Request(rid=1, slot=2, seq_len=100, blocks=[1, 10], slots=[2], comp_slot=1)
+        batches = [[r0]]
+
+        # Miss 0 -> slot 0
+        p0 = DLA.prepare(eng, batches, B=4, C=262144)
+        bt0 = p0["inputs"]["block_tables"]
+        assert int(bt0[0, 0]) == 10
+        assert eng._h2d_reuse_ctx is None
+
+        # Hit -> exact same tensor object, parity unchanged
+        p0_hit = DLA.prepare(eng, batches, B=4, C=262144)
+        assert p0_hit["inputs"]["block_tables"] is bt0
+
+        # Miss 1 -> slot 1 (distinct object; bt0 MUST remain intact with value 10!)
+        r0.blocks.append(20)
+        p1 = DLA.prepare(eng, batches, B=4, C=262144)
+        bt1 = p1["inputs"]["block_tables"]
+        assert bt1 is not bt0
+        assert int(bt0[0, 0]) == 10 and int(bt1[0, 0]) == 20
+
+        # Miss 2 -> reuses slot 0 (`bt0`), leaves `bt1` intact with value 20!
+        r0.blocks.append(30)
+        p2 = DLA.prepare(eng, batches, B=4, C=262144)
+        bt2 = p2["inputs"]["block_tables"]
+        assert bt2 is bt0 and bt2 is not bt1
+        assert int(bt2[0, 0]) == 30 and int(bt1[0, 0]) == 20
+
+        # The prepare's own byte cap covers block tables wider than H2D_REUSE_MAX_BYTES (256 KB here, 1.5 MB at
+        # B=24), and FLASHNEXT_DEBUG_DUMP turns the banks off cleanly (fresh tensors).
+        assert DLA._PREP_H2D_MAX_BYTES >= eng_mod.H2D_REUSE_MAX_BYTES
+        monkeypatch.setattr(eng_mod, "_DEBUG_DUMP", "1")
+        r0.blocks.append(40)
+        p3 = DLA.prepare(eng, batches, B=4, C=262144)
+        assert p3["inputs"]["block_tables"] is not bt0 and p3["inputs"]["block_tables"] is not bt1
+        assert int(p3["inputs"]["block_tables"][0, 0]) == 40 and int(bt1[0, 0]) == 20
 
 
+def test_out_reuse_parity_on_both_launch_paths_env_meta_and_missing_backend(monkeypatch):
+    """The deferred launch path takes its output-bank slot from the H2D reuse parity; the eager path (an instance
+    `_decode_dynamic`) toggles `_out_reuse_parity`; `env_meta` logs `NEURON_RT_IO_RING_CACHE_SIZE`; a missing
+    `native_backend` is a harmless no-op."""
+    from merlin.serving.qwen3_8_flash_next.neuron.bench.probe_2chip import common
+
+    monkeypatch.setenv("NEURON_RT_IO_RING_CACHE_SIZE", "16")
+    meta = common.env_meta()
+    assert meta["NEURON_RT_IO_RING_CACHE_SIZE"] == "16"
+
+    with _fake_nb_env() as (rt, _, _, _):
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import engine as eng_mod
+        from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.engine import Engine
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.state import Request
+
+        monkeypatch.setattr(eng_mod, "_DEBUG_DUMP", "")
+        slots = []
+
+        def r0_fn(ids, moe_live):
+            ctx = getattr(rt._OUT_REUSE_TL, "ctx", None)
+            slots.append(None if ctx is None else ctx.slot)
+            return (torch.zeros(2),)
+
+        regs = [prog.Region(name="R0", stages=[], inputs=("ids", "moe_live"), outputs=("chain.out",),
+                            fn=r0_fn, kinds=("head",), sig=("s",))]
+        eng = Engine.__new__(Engine)
+        eng.own, eng.n_groups, eng.dev = 0, 1, torch.device("cpu")
+        eng.static_env, eng._static_keys, eng._hold = {}, frozenset(), []
+        eng.timing = eng.progress = eng.ple_host = None
+        eng.launches, eng.sync_every, eng.prefill_sync_every, eng.prefill_wait_lag = 0, 1000, 1, 0
+        eng.lay = SimpleNamespace(padded=lambda n: False, split=True)
+        eng.ecfg = SimpleNamespace(
+            mtp_k=1, pad_token=0, num_slots=8, sample_k=0, ple_window=False, decode_chain="block12_fast0",
+            impls={}, granularity_for=lambda ph: "block12_fast0",
+        )
+        eng.cfg = SimpleNamespace(ngram_size=3, eos_token_id=2, ple_layer_ids=(), ple_conv_state_len=9)
+        eng._release = {("block12_fast0", (prog.CHAIN_PHASE, 2)): [()]}
+        eng.regions = lambda key, g, extra=(): regs
+        eng._held_internal = lambda key, g, hold: ()
+        req = Request(rid=1, slot=1, seq_len=4, blocks=[1], slots=[1], next_tok=3, drafts=[4], ngram_ctx=[2, 2])
+        static = {"moe_live": torch.ones(4), "slots": torch.ones(2, dtype=torch.int64)}
+        for _ in range(3):
+            eng._chain_launch([[req]], [(req, [3, 4])], B=2, C=16384, samp=None, accept=None, static=static)
+        assert slots == [0, 1, 0] and eng._h2d_reuse_parity == 1 and "_out_reuse_parity" not in eng.__dict__
+
+        # The eager path also wraps run_regions in out_reuse_scope and toggles _out_reuse_parity.
+        eng._decode_dynamic = lambda rows, B, L, C, samp=None, have=None: {"ids": torch.zeros(B * L, dtype=torch.int32)}
+        for _ in range(2):
+            eng._chain_launch([[req]], [(req, [3, 4])], B=2, C=16384, samp=None, accept=None, static=static)
+        assert slots == [0, 1, 0, 0, 1] and eng._h2d_reuse_parity == 1
+
+    # Missing libtorch_neuronx_lite.compile.native_backend is a no-op (even if installed on disk).
+    monkeypatch.setitem(sys.modules, _NB_MOD, None)
+    monkeypatch.setitem(sys.modules, "libtorch_neuronx_lite.compile", None)
+    rt = importlib.import_module("merlin.serving.qwen3_8_flash_next.neuron.runtime")
+    bank: dict = {}
+    with rt.out_reuse_scope(bank, ("block12_fast0", 2, 16384, 2), 0):
+        assert rt.out_reuse_active() is True
+    assert rt.out_reuse_active() is False

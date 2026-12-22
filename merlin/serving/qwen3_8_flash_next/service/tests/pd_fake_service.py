@@ -24,12 +24,16 @@ def fake_pd16(options: dict) -> AgentXPD16Profile:
                                   decode_buckets=options.get("decode_buckets"),  # plan 100's rung ladder, e.g. [2, 4]
                                   decode_rungs=bool(options.get("decode_rungs", False)),
                                   rung_hold=int(options.get("rung_hold", 64)))
+    # the prefill pools' overrides, e.g. inflight_share (JSON lists as tuples)
+    pov = tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in (options.get("prefill") or {}).items())
+    pools = tuple(PoolSpec(f"prefill{i}", "prefill", pre, 1, pov) for i in range(2))
     return AgentXPD16Profile(
-        "FAKE_PD16", pool_specs=(PoolSpec("prefill0", "prefill", pre, 1), PoolSpec("prefill1", "prefill", pre, 1),
-                                 PoolSpec("decode", "decode", dec, 1)),
+        "FAKE_PD16", pool_specs=pools + (PoolSpec("decode", "decode", dec, 1),),
         bench_concurrency=8, arena_bytes=int(options.get("arena_units", 64)) * UNIT,
         first_token=options.get("first_token", "decode"),
-        numa_place=bool(options.get("numa_place", False)))  # on: FLASHNEXT_NEURON_LS names the test's core table
+        numa_place=bool(options.get("numa_place", False)),  # on: FLASHNEXT_NEURON_LS names the test's core table
+        # further deployment fields, e.g. the rank switches (profiles.RANK_ENV); JSON lists as tuples
+        **{k: tuple(v) if isinstance(v, list) else v for k, v in (options.get("deployment") or {}).items()})
 
 
 if __name__ == "__main__":

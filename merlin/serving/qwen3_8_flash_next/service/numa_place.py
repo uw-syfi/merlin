@@ -45,6 +45,9 @@ import threading
 import time
 
 ENV = "FLASHNEXT_NUMA_PLACE"
+SPLIT_ROLES_ENV = "FLASHNEXT_NUMA_SPLIT_ROLES"  # "1": split shared NUMA node CPUs disjointly between prefill & decode
+DECODE_CPU_FRAC_ENV = "FLASHNEXT_NUMA_DECODE_CPU_FRAC"  # fraction of shared node CPUs for decode (default 1/3)
+DEFAULT_DECODE_CPU_FRAC = 1.0 / 3.0
 NEURON_LS = "/opt/aws/neuron/bin/neuron-ls"
 MPOL_PREFERRED, MPOL_BIND = 1, 2
 MPOL_NAMES = {0: "default", 1: "preferred", 2: "bind", 3: "interleave", 4: "local", 5: "preferred_many",
@@ -59,6 +62,46 @@ RANK_REPORT: dict | None = None  # place_rank's report in this process (the rank
 
 def enabled(profile) -> bool:
     return bool(getattr(profile, "numa_place", False)) and os.environ.get(ENV, "1") != "0"
+
+
+def split_roles_enabled(profile=None, env=None) -> bool:
+    """Whether to partition a shared NUMA node's CPUs disjointly between prefill and decode ranks."""
+    v = (os.environ if env is None else env).get(SPLIT_ROLES_ENV, "").strip()
+    if v:
+        return v == "1"
+    return bool(getattr(profile, "numa_split_roles", False))
+
+
+def decode_cpu_frac(profile=None, env=None) -> float:
+    """The decode ranks' share of a shared node's CPUs under the role split, clamped to [1/8, 3/4]:
+    FLASHNEXT_NUMA_DECODE_CPU_FRAC when the environment sets it (even to "": DEFAULT_DECODE_CPU_FRAC, as on main),
+    else the deployment profile's numa_decode_cpu_frac, else DEFAULT_DECODE_CPU_FRAC."""
+    v = (os.environ if env is None else env).get(DECODE_CPU_FRAC_ENV)
+    if v is None:
+        f = getattr(profile, "numa_decode_cpu_frac", None) or DEFAULT_DECODE_CPU_FRAC
+    else:
+        f = float(v) if v.strip() else DEFAULT_DECODE_CPU_FRAC
+    return min(0.75, max(0.125, f))
+
+
+def _split_node_cpus(cpus: list[int], dec_frac: float) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Split a NUMA node's sorted CPU list into disjoint (prefill_cpus, decode_cpus).
+    When the list is two equal-length contiguous runs (typical x86 SMT siblings, e.g. 0-47,96-143),
+    split both halves at the same index so decode and prefill share zero physical SMT cores."""
+    cs = sorted(set(cpus))
+    runs: list[list[int]] = []
+    for c in cs:
+        if runs and c == runs[-1][-1] + 1:
+            runs[-1].append(c)
+        else:
+            runs.append([c])
+    if len(runs) == 2 and len(runs[0]) == len(runs[1]) and len(runs[0]) >= 2:
+        half = len(runs[0])
+        dec_half = max(1, min(half - 1, int(round(half * dec_frac))))
+        cut = half - dec_half
+        return tuple(runs[0][:cut] + runs[1][:cut]), tuple(runs[0][cut:] + runs[1][cut:])
+    n_dec = max(2, min(len(cs) - 2, int(round(len(cs) * dec_frac))))
+    return tuple(cs[:-n_dec]), tuple(cs[-n_dec:])
 
 
 def parse_cpulist(s) -> list:
@@ -161,27 +204,76 @@ def populate_write(addr: int, length: int) -> None:
 
 # ---------------------------------------------------------------------------------------------- the service
 class ServicePlacement:
-    """The supervisor's plan: per rank core its (node, cpus); per prefill pool the arena end it allocates from."""
+    """The supervisor's plan: per rank core its (node, cpus); per prefill pool/chip the arena end it allocates from."""
 
-    def __init__(self, on: bool, reason: str | None = None, table: dict | None = None, groups=()):
+    def __init__(self, on: bool, reason: str | None = None, table: dict | None = None, groups=(), *,
+                 split_roles: bool = False, decode_cpu_frac: float = DEFAULT_DECODE_CPU_FRAC):
         self.on, self.reason, self.table = on and table is not None, reason, table or {}
         self.groups = list(groups)
         self.pool_nodes = {}  # group index -> sorted nodes of its cores
         for g in self.groups:
             self.pool_nodes[g.index] = sorted({self.table[c]["node"] for c in g.cores if c in self.table})
         pre = [g for g in self.groups if g.role == "prefill"]
-        self.arena_nodes: list = []  # [low half's node, high half's node] when the two prefill pools sit apart
+        self.arena_nodes: list = []  # [low half's node, high half's node] when prefill pools span 2 nodes
         self.arena_top: dict = {}  # prefill group index -> allocates from the top (the high half)
-        if self.on and len(pre) == 2 and all(len(self.pool_nodes[g.index]) == 1 for g in pre):
-            lo, hi = self.pool_nodes[pre[0].index][0], self.pool_nodes[pre[1].index][0]
-            if lo != hi:
+        self.arena_chip_top: dict = {}  # prefill chip id -> allocates from the top (single multi-node pool: 1x8P)
+        if self.on and len(pre) >= 2 and all(len(self.pool_nodes[g.index]) == 1 for g in pre):
+            # Preserve pre[0]'s node as low half (backward-compatible for 2 pools) and the other node as high half
+            # when prefill pools span exactly 2 NUMA nodes (e.g., 2 x 4P on nodes {1, 0}, or 3 x 4P on {1, 0, 0}).
+            seen_nodes = []
+            for g in pre:
+                n = self.pool_nodes[g.index][0]
+                if n not in seen_nodes:
+                    seen_nodes.append(n)
+            if len(seen_nodes) == 2:
+                lo, hi = seen_nodes
                 self.arena_nodes = [lo, hi]
-                self.arena_top = {pre[0].index: False, pre[1].index: True}
+                self.arena_top = {g.index: (self.pool_nodes[g.index][0] == hi) for g in pre}
+        elif self.on and len(pre) == 1 and len(self.pool_nodes[pre[0].index]) == 2:
+            # Single multi-node prefill pool (e.g. 1x8P spanning nodes {1, 0}): keep chip 0's node as low half,
+            # the other node as high half, and route arena extents per prefill chip so every export is NUMA-local.
+            seen_nodes = []
+            for c in pre[0].cores:
+                n = self.table.get(c, {}).get("node")
+                if n is not None and n not in seen_nodes:
+                    seen_nodes.append(n)
+            if len(seen_nodes) == 2:
+                lo, hi = seen_nodes
+                self.arena_nodes = [lo, hi]
+                self.arena_top = {pre[0].index: False}
+                for c in pre[0].cores:
+                    e = self.table.get(c)
+                    if e is not None:
+                        self.arena_chip_top[c // 4] = (e["node"] == hi)
+        # Optional disjoint CPU partitioning when prefill and decode share a NUMA node (stops prefill host-tier /
+        # PLE / zstd threads from preempting decode's latency-sensitive ranks and vice versa).
+        self.split_roles = bool(split_roles) and self.on
+        self.role_cpus: dict[tuple[int, str], tuple[int, ...]] = {}
+        if self.split_roles:
+            roles_on_node: dict[int, set[str]] = {}
+            cpus_on_node: dict[int, set[int]] = {}
+            for g in self.groups:
+                for c in g.cores:
+                    e = self.table.get(c)
+                    if e is not None:
+                        roles_on_node.setdefault(e["node"], set()).add(g.role)
+                        cpus_on_node.setdefault(e["node"], set()).update(e["cpus"])
+            for node, roles in roles_on_node.items():
+                cs = sorted(cpus_on_node.get(node, ()))
+                if {"prefill", "decode"} <= roles and len(cs) >= 4:
+                    pre_c, dec_c = _split_node_cpus(cs, decode_cpu_frac)
+                    self.role_cpus[(node, "prefill")] = pre_c
+                    self.role_cpus[(node, "decode")] = dec_c
 
-    def rank(self, core: int):
+    def rank(self, core: int, role: str | None = None):
         """A rank's placement (node, cpus) for its RankSpec, or None."""
         e = self.table.get(core) if self.on else None
-        return None if e is None else (e["node"], tuple(e["cpus"]))
+        if e is None:
+            return None
+        node = e["node"]
+        if role is not None and (node, role) in self.role_cpus:
+            return (node, self.role_cpus[(node, role)])
+        return (node, tuple(e["cpus"]))
 
     def report(self) -> dict:
         nodes = {}
@@ -192,11 +284,17 @@ class ServicePlacement:
             for n in self.pool_nodes.get(g.index, []):
                 per_node.setdefault(n, 0)
                 per_node[n] += sum(1 for c in g.cores if self.table.get(c, {}).get("node") == n)
-        return dict(on=self.on, reason=self.reason, pools={g.name: self.pool_nodes.get(g.index) for g in self.groups},
-                    ranks_per_node={str(n): k for n, k in sorted(per_node.items())},
-                    cpus_per_node={str(n): len(c) for n, c in sorted(nodes.items())},
-                    arena_nodes=self.arena_nodes,
-                    arena_top={self.groups[k].name: v for k, v in self.arena_top.items()})
+        out = dict(on=self.on, reason=self.reason, pools={g.name: self.pool_nodes.get(g.index) for g in self.groups},
+                   ranks_per_node={str(n): k for n, k in sorted(per_node.items())},
+                   cpus_per_node={str(n): len(c) for n, c in sorted(nodes.items())},
+                   arena_nodes=self.arena_nodes,
+                   arena_top={self.groups[k].name: v for k, v in self.arena_top.items()})
+        if self.arena_chip_top:
+            out["arena_chip_top"] = {str(ch): v for ch, v in sorted(self.arena_chip_top.items())}
+        if self.role_cpus:
+            out["split_roles"] = True
+            out["role_cpus"] = {f"n{n}:{role}": fmt_cpulist(cs) for (n, role), cs in sorted(self.role_cpus.items())}
+        return out
 
 
 def plan_service(profile, groups, log=print) -> ServicePlacement:
@@ -215,7 +313,8 @@ def plan_service(profile, groups, log=print) -> ServicePlacement:
     if missing:
         log(f"NUMA placement off: cores {missing[:8]} not in neuron-ls")
         return ServicePlacement(False, f"cores {missing[:8]} not in neuron-ls")
-    sp = ServicePlacement(True, None, table, groups)
+    sp = ServicePlacement(True, None, table, groups, split_roles=split_roles_enabled(profile),
+                          decode_cpu_frac=decode_cpu_frac(profile))
     log(f"NUMA placement: {json.dumps(sp.report())}")
     return sp
 

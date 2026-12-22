@@ -80,17 +80,76 @@ ANNOUNCE_ENV = "FLASHNEXT_PD_ANNOUNCE"
 ANNOUNCE_MODES = ("arrival", "prefilled", "soft")  # soft: the announce at "prefilled", a soft hint at arrival
 
 
-def announce_mode(env=None) -> str:
-    mode = (os.environ if env is None else env).get(ANNOUNCE_ENV, "") or "arrival"
+def announce_mode(env=None, default: str | None = None) -> str:
+    """FLASHNEXT_PD_ANNOUNCE when the environment sets it, even to "" (supervisor.rank_env leaves a set variable to the
+    ranks, so the router and the decode leader agree), else `default` (the router: its deployment profile's
+    announce); empty or neither is "arrival"."""
+    v = (os.environ if env is None else env).get(ANNOUNCE_ENV)
+    mode = (default if v is None else v) or "arrival"
     if mode not in ANNOUNCE_MODES:
         raise ValueError(f"{ANNOUNCE_ENV}={mode!r}: expected one of {ANNOUNCE_MODES}")
     return mode
+
+
+# plan 116: the seconds between a P/D pool leader's statistics emits (pd_rank.serve_pd; replica.STATS_PERIOD_S, 0.5 s,
+# for both pools by default). Statistics only: no placement, admission or scheduling decision reads them. The router
+# reads their arrival as the pool's heartbeat (silent-pool watchdog: FLASHNEXT_PD_POOL_STALL_S, 300 s) and the prefill
+# pools' step counts for its idle-pool watchdog (the deployment's idle_pool_s); /state, /metrics and the job driver
+# (pd16_job.state_fresh_s) read their values, as old as one period plus the router's push (pd_runtime.STATS_PUSH_S).
+STATS_PERIOD_ENV = "FLASHNEXT_PD_STATS_PERIOD_S"
+STATS_PERIOD_MAX_S = 10.0  # well inside both watchdogs' windows
+
+
+def stats_period_s(role: str, default: float, env=None) -> float:
+    """FLASHNEXT_PD_STATS_PERIOD_S: "" (`default` for both pools), one value (both) or "P,D" (the prefill / decode
+    pools'; an empty side keeps `default`), in seconds, each in (0, STATS_PERIOD_MAX_S]."""
+    v = (os.environ if env is None else env).get(STATS_PERIOD_ENV, "").strip()
+    p, sep, d = v.partition(",")
+    s = (p if role == "prefill" or not sep else d).strip()
+    if not s:
+        return default
+    x = float(s)
+    if not 0 < x <= STATS_PERIOD_MAX_S:
+        raise ValueError(f"{STATS_PERIOD_ENV}={v!r}: seconds in (0, {STATS_PERIOD_MAX_S:g}] per pool")
+    return x
+
+
+KV_DIAG_ENV = "FLASHNEXT_PD_KV_DIAG"
+
+
+def kv_diag_enabled(env=None) -> bool:
+    """Opt-in P/D KV diagnostics (plan 95): the decode pool's per chip KV composition and its retention evictions by
+    victim class in its statistics, the router's per-import c_d / c1 and hand-off times in the request records
+    (`place.kv`), the job driver's S-P4 token ids. Off unless FLASHNEXT_PD_KV_DIAG=1; no decision reads them."""
+    return (os.environ if env is None else env).get(KV_DIAG_ENV, "") == "1"
 
 
 def pd_debug_enabled(env=None) -> bool:
     """The P/D smoke's debug knobs (plan 57's job driver, service/pd16_job.py): off unless FLASHNEXT_PD_DEBUG=1, which
     no served profile, check or measure sets."""
     return (os.environ if env is None else env).get(PD_DEBUG_ENV, "") == "1"
+
+
+# plan 105 (the deployment's record_hashes, AgentXPD16Profile): the frontend appends the prompt's block hashes
+# (frontend.block_hashes, which its tokenizer thread computes anyway) to each chat record as its last field "ph". The
+# P/D router places with them and announces the record to decode without them (strip_ph: today's bytes); prefill ranks
+# take them as the prompt's prefix_hashes after a spot check of the chain (prefix_cache.check_ph). Off: no ph
+PH_TAG = b',"ph":['  # never inside a JSON string (its quote would be escaped): only ph's own key
+
+
+def append_ph(raw: bytes, ph) -> bytes:
+    """The bytes of record `raw` (a compact JSON object) with "ph": ph (a list of ints) appended as its last field."""
+    if raw[-1:] != b"}" or PH_TAG in raw:
+        raise ValueError("append_ph: not a record without ph")
+    return raw[:-1] + b',"ph":' + _dumps(ph).encode() + b"}"
+
+
+def strip_ph(raw: bytes) -> bytes:
+    """append_ph's inverse: the bytes of the record without its last field "ph"."""
+    i = raw.rindex(PH_TAG)
+    if raw[-2:] != b"]}":
+        raise ValueError("strip_ph: ph is not the record's last field")
+    return raw[:i] + b"}"
 
 
 def pd_debug_knobs(value, profile: Profile) -> dict:
@@ -351,11 +410,16 @@ def chat_completion(completion_id: str, text: str, reason: str, prompt_tokens: i
 
 
 # ---------------------------------------------------------------------------------------- leader records
-def new_record(rid: int, req: GenerateRequest) -> bytes:
+def new_record(rid: int, req: GenerateRequest, pt: list | None = None) -> bytes:
     """One /generate `new` record (greedy, no affinity), pre-encoded by the frontend; the leader joins records
-    without re-encoding them."""
-    rec = {"op": "new", "rid": rid, "request_id": req.request_id, "prompt": req.token_ids,
-           "max_new": req.max_new_tokens, "ignore_eos": req.ignore_eos, "eos": req.eos_token_ids}
+    without re-encoding them. pt (plan 121, FLASHNEXT_PROMPT_SLAB=1): the prompt's slab reference [offset, n, crc32],
+    in the place of "prompt" (prompt_slab.py)."""
+    rec = {"op": "new", "rid": rid, "request_id": req.request_id}
+    if pt is None:
+        rec["prompt"] = req.token_ids
+    else:
+        rec["pt"] = pt
+    rec.update(max_new=req.max_new_tokens, ignore_eos=req.ignore_eos, eos=req.eos_token_ids)
     if req.pd:  # FLASHNEXT_PD_DEBUG=1 only (pd_debug_knobs): the router and both pools read rec["pd"]
         rec["pd"] = req.pd
         if "sample" in req.pd:
@@ -364,11 +428,16 @@ def new_record(rid: int, req: GenerateRequest) -> bytes:
     return _dumps(rec).encode()
 
 
-def chat_record(rid: int, request_id: str, prompt: list, max_new: int, req: ChatRequest,
-                affinity: str | None) -> bytes:
+def chat_record(rid: int, request_id: str, prompt: list | None, max_new: int, req: ChatRequest,
+                affinity: str | None, pt: list | None = None) -> bytes:
     """A chat `new` record: the chat-template prompt ids, the token budget, the sampling parameters and the
-    conversation's affinity key (X-Correlation-ID)."""
-    return _dumps({"op": "new", "rid": rid, "request_id": request_id, "prompt": prompt, "max_new": max_new,
+    conversation's affinity key (X-Correlation-ID). pt (plan 121, FLASHNEXT_PROMPT_SLAB=1): the prompt's slab
+    reference [offset, n, crc32], in the place of "prompt" (prompt_slab.py)."""
+    if pt is None:
+        return _dumps({"op": "new", "rid": rid, "request_id": request_id, "prompt": prompt, "max_new": max_new,
+                       "ignore_eos": req.ignore_eos, "eos": list(NATURAL_EOS), "temperature": req.temperature,
+                       "top_k": req.top_k, "top_p": req.top_p, "seed": req.seed, "affinity": affinity}).encode()
+    return _dumps({"op": "new", "rid": rid, "request_id": request_id, "pt": pt, "max_new": max_new,
                    "ignore_eos": req.ignore_eos, "eos": list(NATURAL_EOS), "temperature": req.temperature,
                    "top_k": req.top_k, "top_p": req.top_p, "seed": req.seed, "affinity": affinity}).encode()
 

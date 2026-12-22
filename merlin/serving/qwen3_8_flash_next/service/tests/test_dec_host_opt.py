@@ -2,6 +2,10 @@
   1. RetentionTrie.reclaimable() O(1) exact parity vs brute-force tree walk across 200+ randomized transitions
      (insert, pin, unpin, shared requests, evict, multi-shard, duplicate-block fallback).
   2. RetentionTrie.match() shared block-tuple cache across 8 chips matches unshared match() bit-for-bit.
+  3. PDDecodeLookahead incremental _ucache + _own_sampling_only matches exact random.Random(f'{key}:{i}').random()
+     and prunes completed request ids.
+  4. step_loop.run_lookahead book_after_exchange ordering (exchange runs BEFORE chip-local st.issue(), parity uses
+     p.step % 2, stop() still invokes book_step) + side_ms sub-timers (exch_ms, book_ms, prep_ms, bg_ms).
 """
 
 from __future__ import annotations
@@ -15,7 +19,9 @@ from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
 from merlin.serving.qwen3_8_flash_next.neuron.engine.state import BLOCK, Alloc
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_front_pd as FPD
 from merlin.serving.qwen3_8_flash_next.service import decode_shapes
+from merlin.serving.qwen3_8_flash_next.service import pd_decode_lookahead as PDLA
 from merlin.serving.qwen3_8_flash_next.service.pd_decode_sched import PDDecodeScheduler, RetentionTrie
+from merlin.serving.qwen3_8_flash_next.service.step_loop import run_lookahead
 
 
 def _brute_reclaimable(tr: RetentionTrie) -> list[int]:
@@ -110,3 +116,121 @@ def test_retention_trie_shared_match_keys_across_chips():
         assert [nd.block for nd in p_shared] == [nd.block for nd in p_plain]
     # Maximum match across chips was 10 blocks -> at most 11 block keys sliced once (instead of 8x).
     assert len(shared_keys) <= 11
+
+
+def test_pd_decode_lookahead_ucache_and_own_only():
+    """Incremental _ucache produces bit-exact uniforms vs direct random.Random and respects _own_sampling_only."""
+    L = 4
+    G = 4
+
+    class StubEng:
+        def __init__(self, own_only: bool):
+            self.own = 1
+            self.n_groups = G
+            self._own_sampling_only = own_only
+            self.ecfg = SimpleNamespace(mtp_k=L - 1, decode_chain="block12_fast0", decode_buckets=(16,))
+
+        def decode_prepare(self, batches, pending=None):
+            return {"ok": True}
+
+    def run_check(own_only: bool):
+        eng = StubEng(own_only)
+        sc = SimpleNamespace(
+            eng=eng, stager=object(), L=L, G=G,
+            _key=lambda s: f"s{s.seed}" if s.seed is not None else f"r{s.rid}",
+        )
+        la = PDLA.PDDecodeLookahead(sc)
+        reqs = [
+            [SimpleNamespace(rid=100 * g + b, seed=b if b % 2 else None, temperature=0.8, top_k=20, top_p=0.95,
+                             n_out=0, req=SimpleNamespace(rid=100 * g + b))
+             for b in range(3)]
+            for g in range(G)
+        ]
+        for step in range(5):
+            p = PDLA.Plan(step + 1)
+            p.dec = reqs
+            p.has_dec = True
+            la.prepare_step(p)
+            if own_only:
+                assert set(p.umemo) == {s.rid for s in reqs[eng.own]}
+            else:
+                assert set(p.umemo) == {s.rid for d in reqs for s in d}
+            # Simulate previous step advancing n_out by 1..L tokens before launch_step reads p.umemo.
+            for d in reqs:
+                for s in d:
+                    s.n_out += (step + s.rid) % L + 1
+            for g, d in enumerate(reqs):
+                if own_only and g != eng.own:
+                    continue
+                for s in d:
+                    got = la._sampling(s, p.umemo)
+                    key = sc._key(s)
+                    want = [(s.temperature, s.top_k, s.top_p, random.Random(f"{key}:{i}").random())
+                            for i in range(s.n_out, s.n_out + L)]
+                    assert got == want, (own_only, step, s.rid, got, want)
+
+    run_check(False)
+    run_check(True)
+
+
+def test_step_loop_book_after_exchange_and_side_subtimers():
+    """Verify exchange runs BEFORE book_step when book_after_exchange=True, stop() still books, and sub-timers log."""
+    trace = []
+    recorded = {}
+
+    class Src:
+        book_after_exchange = True
+
+        def __init__(self):
+            self.overlap = dict(ahead=0, fallback=0)
+            self.step = 0
+            self.done = False
+
+        def record_side(self, name, ms):
+            recorded.setdefault(name, []).append(ms)
+
+        def idle(self):
+            return False
+
+        def schedule_step(self, records):
+            self.step += 1
+            trace.append(("sched", self.step))
+            return SimpleNamespace(step=self.step, token_dep=False, ts=0.0, t_x=0.0, n_records=0), []
+
+        def prepare_step(self, p):
+            trace.append(("prep", p.step))
+
+        def launch_step(self, p, side, flush):
+            trace.append(("launch", p.step))
+            flush()
+            if p.step >= 3:
+                self.done = True
+            side(p)
+
+        def book_step(self, p):
+            trace.append(("book", p.step))
+
+        def readback_step(self, p):
+            trace.append(("readback", p.step))
+
+        def finish_step(self, p, on_step):
+            trace.append(("finish", p.step))
+
+        def emit_events(self, events):
+            pass
+
+    src = Src()
+
+    def exch(idle):
+        trace.append(("exch", src.step + 1))
+        return []
+
+    run_lookahead(src, exch, background=lambda: trace.append(("bg", src.step)), stop=lambda: src.done)
+
+    # For step 1 & 2, exchange+sched of next step happens BEFORE book_step of current step!
+    assert trace.index(("exch", 2)) < trace.index(("book", 1)) < trace.index(("prep", 2))
+    assert trace.index(("exch", 3)) < trace.index(("book", 2)) < trace.index(("prep", 3))
+    # Even when stop() became True on step 3, book_step(3) still ran cleanly!
+    assert ("book", 3) in trace
+    assert set(recorded) == {"exch_ms", "book_ms", "prep_ms", "bg_ms"}
+    assert len(recorded["book_ms"]) == 3 and len(recorded["exch_ms"]) == 2

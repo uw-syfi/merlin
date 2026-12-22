@@ -84,7 +84,9 @@ import weakref
 import torch
 
 from . import decode_pd
-from .pd_wire import STATE_POOLS, ple_window_rows
+from . import launch_clock as _lc
+from .host_plane import HostPlane
+from .pd_wire import STATE_POOLS, ple_shard_factor, ple_window_rows
 
 LAYOUT_VERSION = "qwen-pd-export/2"
 BLOCK = 32
@@ -362,26 +364,49 @@ def _state_keys(pools: dict) -> list[str]:
     return sorted((k for k in pools if k.startswith(STATE_POOLS)), key=lambda k: (_layer_order(k), k))
 
 
+def _ple_shard(eng) -> int:
+    return ple_shard_factor(eng.ecfg, getattr(getattr(eng, "cfg", None), "hc_count", 4))
 
 
 def _record_state(eng, key: str, t):
-    """A pool's state row -> the record's: the PLE window's extra rows (EngineConfig.ple_window) dropped."""
-    w = ple_window_rows(eng.ecfg)
-    return t[:t.shape[0] - w] if w and key.startswith("ple_conv.") else t
+    """A pool's state row -> the record's: the PLE window's extra rows (EngineConfig.ple_window) dropped, and a
+    TP-stream-sharded PLE conv pool placed in its rank's stream slice of the full wire tensor (zeros elsewhere)."""
+    if key.startswith("ple_conv."):
+        w = ple_window_rows(eng.ecfg)
+        if w:
+            t = t[:t.shape[0] - w]
+        f = _ple_shard(eng)
+        if f > 1:
+            c_loc = t.shape[-1]
+            out = t.new_zeros(tuple(t.shape[:-1]) + (c_loc * f,))
+            s = eng.tp_rank * c_loc
+            out[..., s:s + c_loc] = t
+            return out
+    return t
 
 
 def _record_shape(eng, key: str, pool) -> tuple:
-    shape = tuple(pool.shape[1:])
-    w = ple_window_rows(eng.ecfg) if key.startswith("ple_conv.") else 0
-    return (shape[0] - w,) + shape[1:]
+    shape = list(pool.shape[1:])
+    if key.startswith("ple_conv."):
+        shape[0] -= ple_window_rows(eng.ecfg)
+        f = _ple_shard(eng)
+        if f > 1 and len(shape) >= 2:
+            shape[-1] *= f
+    return tuple(shape)
 
 
 def _pool_state(eng, key: str, t):
-    """The record's state row -> the pool's: the PLE window's rows past the state zero (a fresh request's first verify
-    reads rows [0, Ls) at acc 0: decode_pd.ple_window_rows)."""
-    w = ple_window_rows(eng.ecfg)
-    if w and key.startswith("ple_conv."):
-        return torch.cat([t, t.new_zeros((w,) + tuple(t.shape[1:]))], 0)
+    """The record's state row -> the pool's: slices a TP-stream-sharded PLE conv state to this rank's streams, then
+    pads the PLE window's extra rows with zeros (a fresh request's first verify reads rows [0, Ls) at acc 0)."""
+    if key.startswith("ple_conv."):
+        f = _ple_shard(eng)
+        if f > 1:
+            c_loc = t.shape[-1] // f
+            s = eng.tp_rank * c_loc
+            t = t[..., s:s + c_loc].contiguous()
+        w = ple_window_rows(eng.ecfg)
+        if w:
+            return torch.cat([t, t.new_zeros((w,) + tuple(t.shape[1:]))], 0)
     return t
 
 
@@ -529,6 +554,7 @@ def export_request(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int
     S, s = eng.kv_shards, eng.kv_shard
     pools = eng.state.pools
     reg = _regions(eng, compile_fn)
+    bulk = _bulk_io(eng)
     j0, j1 = m["blocks"]
     own = _own_blocks(j0, j1, S, s)
     local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own]
@@ -536,12 +562,24 @@ def export_request(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int
     names = [_layer_name(k) for k in qk]
     kv_pools = [pools[k][kind] for k in qk for kind in KINDS]
     got = [[] for _ in kv_pools]
-    for c in range(0, len(local), chunk):
-        ids = local[c:c + chunk]
-        idx = eng._h2d(torch.tensor(ids + [0] * (chunk - len(ids)), dtype=torch.int64))
-        _launched(eng)
-        for out, t in zip(got, reg["take"](kv_pools, idx)):
-            out.append(t.cpu()[:len(ids)])
+    if bulk:
+        kv_plan = _pack_plan(kv_pools)
+        kv_groups = [g["pools"] for g in kv_plan]
+        for c in range(0, len(local), chunk):
+            ids = local[c:c + chunk]
+            idx = eng._h2d(torch.tensor(ids + [0] * (chunk - len(ids)), dtype=torch.int64))
+            _launched(eng)
+            for grp, t in zip(kv_plan, reg["take_bulk"](kv_groups, idx)):
+                h = t.cpu()
+                for orig_i, sl in _unpack_flat(h, grp, chunk, len(ids)):
+                    got[orig_i].append(sl)
+    else:
+        for c in range(0, len(local), chunk):
+            ids = local[c:c + chunk]
+            idx = eng._h2d(torch.tensor(ids + [0] * (chunk - len(ids)), dtype=torch.int64))
+            _launched(eng)
+            for out, t in zip(got, reg["take"](kv_pools, idx)):
+                out.append(t.cpu()[:len(ids)])
     nk = len(KINDS)
     kv = {}
     for n, L in enumerate(names):
@@ -559,19 +597,42 @@ def export_request(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int
         R = pools[qk[0]]["raw"].shape[1]
         lb = r.blocks[opos[0] // BLOCK] // S if S > 1 else r.blocks[opos[0] // BLOCK]
         n = len(opos)
-        blk = eng._h2d(torch.tensor([lb] * n + [0] * (OPEN_MAX - n), dtype=torch.int64))
-        slot = eng._h2d(torch.tensor([p % R for p in opos] + list(range(n, OPEN_MAX)), dtype=torch.int64))
-        _launched(eng)
-        for L, t in zip(names, reg["ring_take"]([pools[k]["raw"] for k in qk], blk, slot)):
-            open_keys[L] = {"pos": torch.tensor(opos, dtype=torch.int64),
-                            "src_slot": torch.tensor([p % R for p in opos], dtype=torch.int64), "raw": t.cpu()[:n]}
+        raw_pools = [pools[k]["raw"] for k in qk]
+        pos_t = torch.tensor(opos, dtype=torch.int64)
+        slot_t = torch.tensor([p % R for p in opos], dtype=torch.int64)
+        if bulk:
+            raw_plan = _pack_plan(raw_pools, is_ring=True)
+            blk_slot = eng._h2d(torch.tensor(
+                [[lb] * n + [0] * (OPEN_MAX - n), [p % R for p in opos] + list(range(n, OPEN_MAX))],
+                dtype=torch.int64))
+            _launched(eng)
+            for grp, t in zip(raw_plan, reg["ring_take_bulk"]([g["pools"] for g in raw_plan], blk_slot)):
+                h = t.cpu()
+                for orig_i, sl in _unpack_flat(h, grp, OPEN_MAX, n):
+                    open_keys[names[orig_i]] = {"pos": pos_t.clone(), "src_slot": slot_t.clone(), "raw": sl}
+        else:
+            blk = eng._h2d(torch.tensor([lb] * n + [0] * (OPEN_MAX - n), dtype=torch.int64))
+            slot = eng._h2d(torch.tensor([p % R for p in opos] + list(range(n, OPEN_MAX)), dtype=torch.int64))
+            _launched(eng)
+            for L, t in zip(names, reg["ring_take"](raw_pools, blk, slot)):
+                open_keys[L] = {"pos": pos_t.clone(), "src_slot": slot_t.clone(), "raw": t.cpu()[:n]}
     sk = _state_keys(pools)
+    st_pools = [pools[k] for k in sk]
     src = eng._h2d(torch.tensor([r.slot], dtype=torch.int64))
     _launched(eng)
     rec = {"meta": m, "kv": kv, "open_keys": open_keys, "gdn": {}, "ple": {}}
-    for k, t in zip(sk, reg["take"]([pools[k] for k in sk], src)):
-        sec, L, field = _state_slot(k)
-        rec[sec].setdefault(L, {})[field] = _record_state(eng, k, t.cpu()[0])
+    if bulk:
+        st_plan = _pack_plan(st_pools)
+        for grp, t in zip(st_plan, reg["st_take_bulk"]([g["pools"] for g in st_plan], src)):
+            h = t.cpu()
+            for orig_i, sl in _unpack_flat(h, grp, 1, 1):
+                k = sk[orig_i]
+                sec, L, field = _state_slot(k)
+                rec[sec].setdefault(L, {})[field] = _record_state(eng, k, sl[0])
+    else:
+        for k, t in zip(sk, reg["take"](st_pools, src)):
+            sec, L, field = _state_slot(k)
+            rec[sec].setdefault(L, {})[field] = _record_state(eng, k, t.cpu()[0])
     return rec
 
 
@@ -831,6 +892,7 @@ class ImportStager:
         self._plane = None
         self._plane_fin = None
         self._pref = [None] * HOST_PACK_SLOTS
+        self.pack_stats = dict(prefetches=0, hits=0, misses=0, wait_s=0.0)
         if self.bulk:
             self.kv_plan = _pack_plan(self.kv_pools)
             self.kv_groups = [g["pools"] for g in self.kv_plan]
@@ -902,6 +964,11 @@ class ImportStager:
         self.pad_hi = [[0] * per_step for _ in range(2)]
         self.hold = [[], []]
         self.last = None
+        # plan 98: the host time of `issue` split (diagnostics only, no decision reads them): `last_issue` the last
+        # call's, `issue_stats` cumulative. pack_wait: the HostPlane pre-pack's result wait (or the main-thread pack);
+        # copy: the H2D copy_ calls into the staging set; launch: the put regions' launches
+        self.last_issue = None
+        self.issue_stats = dict(rounds=0, pack_wait_s=0.0, copy_s=0.0, launch_s=0.0, launches=0, bytes=0)
         self.chunk_bytes = sum(C * p[0].numel() * p.element_size() for p in self.kv_pools) + (
             24 * C if self.has_cs else 8 * C)
         self.final_bytes = (sum(p[0].numel() * p.element_size() for p in self.st_pools) + 8 * (1 + 2 * OPEN_MAX)
@@ -965,17 +1032,277 @@ class ImportStager:
         self.pad_hi[parity][i] = n
         return bufs
 
-    def issue(self, work: list, finals: list, parity: int):
-        """Launch one round on the importing core: work [(job, c)] (chunk c of job; at most per_step), then finals
-        [job] (at most one: its open keys and state). No wait. Returns (the last launch's output | None, bytes)."""
+    def _h_kv_bufs(self, hslot: int, i: int) -> list:
+        bufs = self._h_kv[hslot][i]
+        if bufs is None:
+            C = self.chunk
+            bufs = self._h_kv[hslot][i] = [torch.zeros(C * g["total_row_elems"], dtype=g["dtype"])
+                                           for g in self.kv_plan]
+        return bufs
+
+    def _h_raw_bufs(self, hslot: int) -> list:
+        bufs = self._h_raw[hslot]
+        if bufs is None:
+            bufs = self._h_raw[hslot] = [torch.zeros(OPEN_MAX * g["total_row_elems"], dtype=g["dtype"])
+                                         for g in self.raw_plan]
+        return bufs
+
+    def _h_st_bufs(self, hslot: int) -> list:
+        bufs = self._h_st[hslot]
+        if bufs is None:
+            bufs = self._h_st[hslot] = [torch.empty(g["total_row_elems"], dtype=g["dtype"]) for g in self.st_plan]
+        return bufs
+
+    @staticmethod
+    def _round_key(work: list, finals: list) -> tuple:
+        return (tuple((id(job), c) for job, c in work), tuple(id(job) for job in finals))
+
+    def _ensure_plane(self) -> HostPlane:
+        if self._plane is None:
+            self._plane = HostPlane(name=f"pd-imp-r{getattr(self.eng, 'rank', 0)}")
+            self._plane_fin = weakref.finalize(self, _close_plane, self._plane)
+        return self._plane
+
+    def _g1_perm(self):
+        perm = self.eng.__dict__.get("_pd_g1_perm")
+        if perm is None:
+            L = self.wk[0][len("gdn_win."):]
+            pools = self.eng.state.pools
+            c, ssm = pools[f"gdn_conv.{L}"], pools[f"gdn_ssm.{L}"]
+            cpu_perm = decode_pd.g1_perm_of(c, ssm).to(torch.int64)
+            self.eng._pd_g1_perm_cpu = cpu_perm
+            perm = self.eng._pd_g1_perm = self.eng._h2d(cpu_perm)
+        return perm
+
+    def _pack_round(self, hslot: int, work: list, finals: list) -> dict:
+        """Pack one round's host staging tensors into host slot `hslot` (pure CPU torch ops: releases GIL, zero device
+        access). Safe to run on the background HostPlane worker while the current decode step runs on NeuronCore."""
+        C = self.chunk
+        chunks_out = []
+        for i, (job, c) in enumerate(work):
+            assert job.own and 0 <= c < job.n_chunks, (job.own, c, job.n_chunks)
+            if c < job.n_pre_chunks:
+                ids = job.pre_local[c * C:(c + 1) * C]
+                lbs = job.pre_lb[c * C:(c + 1) * C]
+                n = len(ids)
+                idx3 = torch.tensor(
+                    [ids + [0] * (C - n), [job.r.comp_slot] * n + [0] * (C - n), lbs + [0] * (C - n)],
+                    dtype=torch.int64)
+                chunks_out.append((True, idx3, None))
+                continue
+            dc = c - job.n_pre_chunks
+            ids = job.local[dc * C:(dc + 1) * C]
+            n = len(ids)
+            h_kv = self._h_kv_bufs(hslot, i)
+            hi = self._h_kv_hi[hslot][i]
+            for h_flat, grp in zip(h_kv, self.kv_plan):
+                _pack_flat_into(h_flat, grp, job.rows, C, n, hi, src_row0=dc * C)
+            self._h_kv_hi[hslot][i] = n
+            if self.has_cs:
+                lbs = job.own_lb[dc * C:(dc + 1) * C]
+                idx_t = torch.tensor(
+                    [ids + [0] * (C - n), [job.r.comp_slot] * n + [0] * (C - n), lbs + [0] * (C - n)],
+                    dtype=torch.int64)
+            else:
+                idx_t = torch.tensor(ids + [0] * (C - n), dtype=torch.int64)
+            chunks_out.append((False, idx_t, h_kv))
+        fin_out = None
+        if finals:
+            job = finals[0]
+            assert job.own
+            r = job.r
+            bs, h_raw = None, None
+            if job.open or self.has_g1:
+                n = len(job.opos) if job.open else 0
+                bs = torch.tensor(
+                    [[job.olb] * n + [0] * (OPEN_MAX - n),
+                     ([p % self.R for p in job.opos] if n else []) + list(range(n, OPEN_MAX))],
+                    dtype=torch.int64)
+                h_raw = self._h_raw_bufs(hslot)
+                hi = self._h_raw_hi[hslot]
+                for h_flat, grp in zip(h_raw, self.raw_plan):
+                    _pack_flat_into(h_flat, grp, job.oraws, OPEN_MAX, n, hi)
+                self._h_raw_hi[hslot] = n
+            dst = torch.tensor([r.slot], dtype=torch.int64)
+            h_st = self._h_st_bufs(hslot)
+            for h_flat, grp in zip(h_st, self.st_plan):
+                _pack_flat_into(h_flat, grp, job.state, 1, 1, 0)
+            fin_out = (job.open, dst, h_st, bs, h_raw)
+        return dict(chunks=chunks_out, fin=fin_out)
+
+    def prefetch(self, work: list, finals: list, hslot: int) -> None:
+        """Asynchronously pack `(work, finals)` into host slot `hslot % HOST_PACK_SLOTS` on the HostPlane worker.
+        No-op without bulk I/O (main's per-tensor rounds), if the round is empty, or if the exact same round is already
+        queued/ready in `hslot`. Strictly waits for any prior mismatched job in `hslot` before reusing its buffers."""
+        if not self.bulk or (not work and not finals):
+            return
         assert len(work) <= self.per_step and len(finals) <= 1, (len(work), len(finals))
+        hs = hslot % HOST_PACK_SLOTS
+        key = self._round_key(work, finals)
+        prev = self._pref[hs]
+        if prev is not None:
+            if prev[0] == key:
+                return
+            self._pref[hs] = None
+            self._plane.result(prev[1])
+        plane = self._ensure_plane()
+        w_snap, f_snap = list(work), list(finals)
+        pj = plane.submit(self._pack_round, hs, w_snap, f_snap, name=f"pack_s{hs}")
+        self._pref[hs] = (key, pj, (w_snap, f_snap))
+        self.pack_stats["prefetches"] += 1
 
+    def flush_prefetch(self) -> None:
+        """Wait for any in-flight background pack jobs (called before releasing cancelled arena extents or closing)."""
+        if self._plane is None:
+            return
+        for hs in range(HOST_PACK_SLOTS):
+            pref = self._pref[hs]
+            if pref is not None:
+                self._pref[hs] = None
+                self._plane.result(pref[1])
 
+    def close(self) -> None:
+        """Drain background pack jobs and stop the HostPlane worker thread."""
+        self.flush_prefetch()
+        plane, self._plane = self._plane, None
+        if self._plane_fin is not None:
+            self._plane_fin.detach()
+            self._plane_fin = None
+        if plane is not None:
+            plane.close()
 
+    def _bulk_round(self, packed: dict, st: dict, hold: list, h2d, put, g1_launch) -> int:
+        """A packed bulk round over staging set st, in `issue`'s order: per chunk its H2D copies (h2d(dst, src,
+        index)) then its put (put(name, *args)), then the final's copies and puts (g1_launch(dst): the G1 window
+        launch). hold: the host sources. Returns the round's payload bytes (chunk_bytes per KV chunk, final_bytes per
+        final)."""
+        nbytes = 0
+        for i, (is_pre, idx_t, h_kv) in enumerate(packed["chunks"]):
+            slot = st["chunks"][i]
+            if is_pre:
+                hold.append(idx_t)
+                h2d(slot["idx"], idx_t, index=True)
+                put("cs_fill_idx3", self.comp_pools, self.cs_pools, slot["idx"])
+                continue
+            hold.append(h_kv)
+            for d, h_flat in zip(slot["flats"], h_kv):
+                h2d(d, h_flat)
+            hold.append(idx_t)
+            h2d(slot["idx"], idx_t, index=True)
+            if self.has_cs:
+                put("put_cs_bulk", self.kv_groups, self.cs_pools, slot["idx"], slot["flats"])
+            else:
+                put("put_bulk", self.kv_groups, slot["idx"], slot["flats"])
+            nbytes += self.chunk_bytes
+        fin = st["fin"]
+        if packed["fin"] is not None:
+            is_open, dst, h_st, bs, h_raw = packed["fin"]
+            if self.has_g1:
+                hold += [dst, h_st, bs, h_raw]
+                h2d(fin["dst"], dst, index=True)
+                for d, h_flat in zip(fin["st_flats"], h_st):
+                    h2d(d, h_flat)
+                h2d(fin["blk_slot"], bs, index=True)
+                for d, h_flat in zip(fin["raw_flats"], h_raw):
+                    h2d(d, h_flat)
+                put("final_put_g1_bulk",
+                    self.conv_plan["pools"], fin["st_flats"][0],
+                    self.other_st_groups, fin["st_flats"][1:],
+                    self.win_pools, self._g1_perm(),
+                    self.raw_groups, fin["blk_slot"], fin["raw_flats"],
+                    fin["dst"])
+            else:
+                if is_open:
+                    hold += [bs, h_raw]
+                    h2d(fin["blk_slot"], bs, index=True)
+                    for d, h_flat in zip(fin["raw_flats"], h_raw):
+                        h2d(d, h_flat)
+                    put("ring_put_bulk", self.raw_groups, fin["blk_slot"], fin["raw_flats"])
+                hold += [dst, h_st]
+                h2d(fin["dst"], dst, index=True)
+                for d, h_flat in zip(fin["st_flats"], h_st):
+                    h2d(d, h_flat)
+                put("st_put_bulk", self.st_groups, fin["dst"], fin["st_flats"])
+                g1_launch(fin["dst"])
+            nbytes += self.final_bytes
+        return nbytes
+
+    def issue(self, work: list, finals: list, parity: int, hslot: int | None = None, *, payload: bool = True,
+              launch: bool = True):
+        """Launch one round on the importing core: work [(job, c)] (chunk c of job; at most per_step), then finals
+        [job] (at most one: its open keys and state). No wait. Returns (the last launch's output | None, bytes).
+        payload / launch: diagnostics only (bench_pd_decode's import-load attribution arms; the serving loop passes
+        neither). payload False skips the round's KV / state payload copies into the staging set (the index rows
+        still go: its regions write the set's previous payload into this round's blocks and slot); launch False
+        skips its region launches. The host time split lands in `last_issue` / `issue_stats`."""
+        assert len(work) <= self.per_step and len(finals) <= 1, (len(work), len(finals))
+        assert self.bulk or (payload and launch), "payload / launch switches: bulk I/O only"
         eng, C = self.eng, self.chunk
         st = self.sets[parity]
         hold = self.hold[parity] = []  # this set's previous sources: consumed (the step in between was read back)
         out, nbytes = None, 0
+        if self.bulk:
+            t_in = time.perf_counter()
+            n0 = getattr(eng, "launches", 0)
+            tm = [0.0, 0.0]  # host seconds in the H2D copies, in the region launches
+            last = [None]  # the round's last launch output (never truth-tested: a region returns a device tensor)
+
+            def h2d(d, h, index=False):
+                if payload or index:
+                    t = time.perf_counter()
+                    d.copy_(h)
+                    tm[0] += time.perf_counter() - t
+
+            def put(name, *args):
+                if launch:
+                    t = time.perf_counter()
+                    last[0] = self.reg[name](*args)
+                    _launched(eng)
+                    tm[1] += time.perf_counter() - t
+
+            def g1_launch(dst):
+                if launch:
+                    t = time.perf_counter()
+                    g1 = _g1_launch(eng, self.reg, dst)
+                    if g1 is not None:
+                        last[0] = g1
+                    tm[1] += time.perf_counter() - t
+
+            hs = parity if hslot is None else (hslot % HOST_PACK_SLOTS)
+            key = self._round_key(work, finals)
+            pref = self._pref[hs]
+            packed = None
+            if pref is not None:
+                self._pref[hs] = None
+                t_w = time.perf_counter()
+                val = self._plane.result(pref[1])
+                self.pack_stats["wait_s"] += time.perf_counter() - t_w
+                if pref[0] == key:
+                    packed = val
+                    self.pack_stats["hits"] += 1
+                else:
+                    self.pack_stats["misses"] += 1
+            if packed is None and (work or finals):
+                packed = self._pack_round(hs, work, finals)
+            if packed is None:
+                return None, 0
+            t_pack = time.perf_counter() - t_in
+            nbytes = self._bulk_round(packed, st, hold, h2d, put, g1_launch)
+            out = last[0]
+            if out is not None:
+                self.last = out
+            n = getattr(eng, "launches", 0) - n0
+            self.last_issue = dict(pack_wait_ms=round(1e3 * t_pack, 3), copy_ms=round(1e3 * tm[0], 3),
+                                   launch_ms=round(1e3 * tm[1], 3), launches=n, bytes=nbytes,
+                                   ms=round(1e3 * (time.perf_counter() - t_in), 3))
+            s = self.issue_stats
+            s["rounds"] += 1
+            s["pack_wait_s"] += t_pack
+            s["copy_s"] += tm[0]
+            s["launch_s"] += tm[1]
+            s["launches"] += n
+            s["bytes"] += nbytes
+            return out, nbytes
         for i, (job, c) in enumerate(work):
             assert job.own and 0 <= c < job.n_chunks, (job.own, c, job.n_chunks)
             slot = st["chunks"][i]
@@ -1050,18 +1377,30 @@ class ImportStager:
 
     def drain(self) -> None:
         """Complete every launch issued so far (a step without a decode step to read back)."""
+        self.flush_prefetch()
         if self.last is not None and self.wait_fn is not None:
             self.wait_fn(self.last)
         self.last = None
 
 
-def export_begin(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int = CHUNK, chunks: int | None = None) -> dict:
+def export_begin(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int = CHUNK, chunks: int | None = None,
+                 host: dict | None = None) -> dict:
     """export_request's launches only (the prefill pool's async hand-off, plan 57): every gather into fresh device
     outputs, no readback; `export_finish` reads them back into export_request's record (bitwise the same). The
     request must keep its blocks and slot until export_finish returns. The index rows' host sources are held by the
     returned job (Engine._h2d's hold ends when the next step starts). chunks: launch only the first `chunks` KV
     chunks (with the state and the open keys); `export_more` launches the rest in later rounds, `export_read` reads
-    a round back (its device outputs go), so at most one round's gathers are on the device."""
+    a round back (its device outputs go), so at most one round's gathers are on the device.
+
+    host (plan 96, the prefill scheduler's host-sourced exports): {"c_h": the host boundary (32-aligned, c0 <= c_h <=
+    c1), "hbs": the host block ids of logical blocks [c0 // 32, c_h // 32)} of a request whose device blocks below c_h
+    are bit copies of those host units (its host restore). The own blocks below c_h are not gathered: job["host_rows"]
+    names their host blocks (record rows 0 .., in own-block order), which ExportPacker copies from the rank's host
+    tier; the gathers cover the own blocks in [c_h // 32, j1) only (record rows from len(host_rows) on). Packer only
+    (export_finish refuses such a job).
+
+    EngineConfig.pd_bulk_io: the bulk gathers (export_request's with the field: one flat output per dtype group);
+    without it main's per-tensor gathers. The same record either way."""
     m = meta(eng, r, c0, sampling)
     job = {"meta": m, "hold": []}
     if m["core"] is None:
@@ -1075,30 +1414,64 @@ def export_begin(eng, r, c0: int = 0, sampling=None, *, compile_fn, chunk: int =
     S, s = eng.kv_shards, eng.kv_shard
     pools = eng.state.pools
     reg = _regions(eng, compile_fn)
+    bulk = _bulk_io(eng)
     j0, j1 = m["blocks"]
     own = _own_blocks(j0, j1, S, s)
-    local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own]
+    jh, host_rows = j0, None
+    if host is not None:  # plan 96: the own blocks below c_h come from the host tier (ExportPacker's host job)
+        c_h, hbs = int(host["c_h"]), list(host["hbs"])
+        jh = c_h // BLOCK
+        if c_h % BLOCK or c0 % BLOCK or not j0 <= jh <= j1 or len(hbs) != jh - j0 \
+                or c_h > r.seq_len // RATIO * RATIO:
+            raise ValueError(f"host export of request {r.rid}: c0 {c0}, c_h {c_h}, c1 {r.seq_len}, {len(hbs)} host "
+                             f"blocks for logical blocks [{j0}, {jh})")
+        host_rows = [hbs[j - j0] for j in own if j < jh]  # no pd_record zeros there: every token and group in [c0, c1)
+    local = [r.blocks[j] // S if S > 1 else r.blocks[j] for j in own if j >= jh]
     qk = _qsa_keys(pools)
     kv_pools = [pools[k][kind] for k in qk for kind in KINDS]
+    kv_plan = _pack_plan(kv_pools) if bulk else None
+    kv_groups = [g["pools"] for g in kv_plan] if bulk else None
     job.update(local=local, chunk=chunk, next=0, parts=[], got=[[] for _ in kv_pools], kv_pools=kv_pools,
-               reg=reg, h2d=h2d)
+               reg=reg, h2d=h2d, bulk=bulk, kv_plan=kv_plan, kv_groups=kv_groups, host_rows=host_rows)
     export_more(eng, job, -(-len(local) // chunk) if chunks is None else chunks)
     opos = open_positions(r.seq_len)
     ring = None
+    raw_plan = None
+    ring_stamp = 0
     if opos and qk and (S == 1 or (opos[0] // BLOCK) % S == s):
         R = pools[qk[0]]["raw"].shape[1]
         lb = r.blocks[opos[0] // BLOCK] // S if S > 1 else r.blocks[opos[0] // BLOCK]
         n = len(opos)
-        blk = h2d(torch.tensor([lb] * n + [0] * (OPEN_MAX - n), dtype=torch.int64))
-        slot = h2d(torch.tensor([p % R for p in opos] + list(range(n, OPEN_MAX)), dtype=torch.int64))
-        _launched(eng)
-        ring = (R, reg["ring_take"]([pools[k]["raw"] for k in qk], blk, slot))
+        raw_pools = [pools[k]["raw"] for k in qk]
+        if bulk:
+            raw_plan = _pack_plan(raw_pools, is_ring=True)
+            blk_slot = h2d(torch.tensor(
+                [[lb] * n + [0] * (OPEN_MAX - n), [p % R for p in opos] + list(range(n, OPEN_MAX))],
+                dtype=torch.int64))
+            _launched(eng)
+            ring = (R, reg["ring_take_bulk"]([g["pools"] for g in raw_plan], blk_slot))
+            ring_stamp = _lc.CLOCK.stamp()
+        else:
+            blk = h2d(torch.tensor([lb] * n + [0] * (OPEN_MAX - n), dtype=torch.int64))
+            slot = h2d(torch.tensor([p % R for p in opos] + list(range(n, OPEN_MAX)), dtype=torch.int64))
+            _launched(eng)
+            ring = (R, reg["ring_take"](raw_pools, blk, slot))
+            ring_stamp = _lc.CLOCK.stamp()
     sk = _state_keys(pools)
+    st_pools = [pools[k] for k in sk]
     src = h2d(torch.tensor([r.slot], dtype=torch.int64))
     _launched(eng)
+    if bulk:
+        st_plan = _pack_plan(st_pools)
+        state = reg["st_take_bulk"]([g["pools"] for g in st_plan], src)
+    else:
+        st_plan = None
+        state = reg["take"](st_pools, src)
+    state_stamp = _lc.CLOCK.stamp()
     job.update(eng=eng, own=own, qk=qk, kv_shapes=[(tuple(p.shape[1:]), p.dtype) for p in kv_pools],
                raw_meta=[(pools[k]["raw"].shape[2], pools[k]["raw"].dtype) for k in qk], opos=opos, ring=ring,
-               sk=sk, state=reg["take"]([pools[k] for k in sk], src))
+               raw_plan=raw_plan, ring_host=False, sk=sk, st_plan=st_plan, state=state, state_host=False,
+               ring_stamp=ring_stamp, state_stamp=state_stamp)
     return job
 
 
@@ -1112,11 +1485,13 @@ def export_more(eng, job: dict, k: int) -> None:
     if "local" not in job:
         return
     local, chunk = job["local"], job["chunk"]
+    bulk = job.get("bulk", False)
     for c in range(job["next"] * chunk, min(len(local), (job["next"] + k) * chunk), chunk):
         ids = local[c:c + chunk]
         idx = job["h2d"](torch.tensor(ids + [0] * (chunk - len(ids)), dtype=torch.int64))
         _launched(eng)
-        job["parts"].append((len(ids), job["reg"]["take"](job["kv_pools"], idx)))
+        outs = job["reg"]["take_bulk"](job["kv_groups"], idx) if bulk else job["reg"]["take"](job["kv_pools"], idx)
+        job["parts"].append((len(ids), outs, _lc.CLOCK.stamp()))  # plan 131: the gather's launch stamp
         job["next"] += 1
 
 
@@ -1125,7 +1500,34 @@ def export_read(job: dict) -> None:
     keys too)."""
     if "parts" not in job:
         return
-    for n, outs in job["parts"]:
+    if job.get("bulk", False):
+        chunk = job["chunk"]
+        kv_plan = job["kv_plan"]
+        for n, outs, _ in job["parts"]:
+            for grp, t in zip(kv_plan, outs):
+                h = t.cpu()
+                for orig_i, sl in _unpack_flat(h, grp, chunk, n):
+                    job["got"][orig_i].append(sl)
+        job["parts"] = []
+        if not job.get("state_host"):
+            st_host = [None] * len(job["sk"])
+            for grp, t in zip(job["st_plan"], job["state"]):
+                h = t.cpu()
+                for orig_i, sl in _unpack_flat(h, grp, 1, 1):
+                    st_host[orig_i] = sl
+            job["state"] = st_host
+            job["state_host"] = True
+        if job["ring"] is not None and not job.get("ring_host"):
+            R, outs = job["ring"]
+            raw_host = [None] * len(job["qk"])
+            for grp, t in zip(job["raw_plan"], outs):
+                h = t.cpu()
+                for orig_i, sl in _unpack_flat(h, grp, OPEN_MAX, OPEN_MAX):
+                    raw_host[orig_i] = sl
+            job["ring"] = (R, raw_host)
+            job["ring_host"] = True
+        return
+    for n, outs, _ in job["parts"]:
         for g, t in zip(job["got"], outs):
             g.append(t.cpu()[:n])
     job["parts"] = []
@@ -1139,6 +1541,8 @@ def export_finish(job: dict) -> dict:
     m = job["meta"]
     if m["core"] is None:
         return {"meta": m}
+    if job.get("host_rows"):
+        raise ValueError("export_finish: a host-sourced export (plan 96) is read back by its ExportPacker only")
     export_more(job["eng"], job, export_chunks_left(job))  # normally none left: the caller's rounds launched them
     export_read(job)
     qk = job["qk"]
@@ -1270,10 +1674,10 @@ def export_record(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn) 
 
 
 def export_record_begin(eng, r, c0: int = 0, meta: dict | None = None, *, compile_fn, chunks: int | None = None,
-                        chunk: int = CHUNK) -> dict:
+                        chunk: int = CHUNK, host: dict | None = None) -> dict:
     """export_record's launches (export_begin; chunks: its first round only); export_record_finish returns the same
-    (meta, arrays)."""
-    job = export_begin(eng, r, c0, compile_fn=compile_fn, chunk=chunk, chunks=chunks)
+    (meta, arrays). host: plan 96's host-sourced span (export_begin; ExportPacker only)."""
+    job = export_begin(eng, r, c0, compile_fn=compile_fn, chunk=chunk, chunks=chunks, host=host)
     return {"rid": r.rid, "c0": c0, "extra": meta, "job": job}
 
 
@@ -1328,8 +1732,70 @@ def _pd_record(eng, rid: int, c0: int, meta: dict | None, rec: dict) -> tuple[di
     return out, arrays
 
 
+# ---- plan 96: the host-sourced rows of an export (ExportPacker's host job)
+def _host_unit_cols(h, kv_pools: list) -> list:
+    """(byte offset, bytes) of each record KV pool's block inside a host unit, in kv_pools' (the record's) order. A
+    unit is HostKV's: its dtype groups (sorted by str(dtype)) back to back, each group the engine's pools in their
+    order; the record's pools are matched to them by identity (the same tensors), so any mismatch raises."""
+    at, off = {}, 0
+    for g in h.kv_groups:
+        for p in g:
+            w = p[0].numel() * p.element_size()
+            at[id(p)] = (off, w, p)
+            off += w
+    if off != h.unit_bytes:
+        raise ValueError(f"host unit of {h.unit_bytes} B, its pools sum to {off} B")
+    out = []
+    for i, p in enumerate(kv_pools):
+        hit = at.get(id(p))
+        if hit is None or hit[2] is not p:
+            raise ValueError(f"record KV pool {i} ({p.dtype} {tuple(p.shape)}) is not one of the host tier's pools")
+        out.append(hit[:2])
+    return out
+
+
+def decodes_kv(h) -> bool:
+    """The host tier decodes KV records on reads (the export host job then reads one block per call, on its own
+    thread): plan 71's CodedStore (EngineConfig.host_codec) coding KV records."""
+    c = getattr(h, "codec", None)
+    return c is not None and bool(getattr(c, "code_kv", False))
+
+
+def host_slice_rows(h, src, n: int, buf, coded_one: bool) -> None:
+    """A slice's host units (a HostKV.restore_src of n blocks) into buf's leading n rows: HostKV.rows_from, or with
+    coded_one one block per call (a coded tier then decodes on the calling thread only: CodedStore.get_rows hands
+    several missing blocks to its shared inline pool, the restores')."""
+    if not coded_one:
+        h.rows_from(src, buf, n)
+        return
+    for i in range(n):
+        h.rows_from(src[i:i + 1], buf[i:i + 1], 1)
+
+
+def _host_rows_job(h, srcs: list, cols: list, out, stop: list, coded_one: bool, stage: list):
+    """ExportPacker's host job (on its HostPlane's thread, or inline): per slice (row0, n, restore_src) the units into
+    the staging buffer, then each record KV array's columns into its rows [row0, row0 + n) of the extent. Stops
+    between slices once stop[0] is set. Returns (bytes written, seconds, slices)."""
+    t0 = time.perf_counter()
+    C = max(n for _, n, _ in srcs)
+    buf = stage[0]
+    if buf is None or buf.shape[0] < C or buf.shape[1] != h.unit_bytes:
+        buf = stage[0] = torch.empty((C, h.unit_bytes), dtype=torch.uint8)
+    nbytes = slices = 0
+    for row0, n, src in srcs:
+        if stop[0]:
+            break
+        host_slice_rows(h, src, n, buf, coded_one)
+        for uoff, w, pos, rb in cols:
+            p = pos + row0 * rb
+            out[p:p + n * rb].view(n, rb).copy_(buf[:n, uoff:uoff + w])
+            nbytes += n * w
+        slices += 1
+    return nbytes, time.perf_counter() - t0, slices
+
+
 class ExportPacker:
-    """export_record_begin's record read back tensor by tensor straight into its wire extent (plan 57's export2: the
+    """export_record_begin's record read back item by item straight into its wire extent (plan 57's export2: the
     async export's readback in time-boxed pieces between the step's region launches, no torch.cat, no record dict).
 
     Work items in launch order: the first round's state rows and open-group raw keys, then every launched KV chunk's
@@ -1341,22 +1807,47 @@ class ExportPacker:
     arrays at the same offsets, the same header (alignment padding untouched, as pack). A rank outside the request's
     group: no extent work (finish returns None).
 
+    Bulk (`bulk`: export_begin's bulk gathers, EngineConfig.pd_bulk_io; the served deployment's pools): one flat item
+    per dtype group instead, the first round's state (2 items, 1 when its dtypes are uniform) and open-group raw keys
+    (1), then every launched KV chunk (1 per KV dtype group), each read into a reused host buffer and then each
+    array's rows into the extent; a finite budget reads one item per call (one 64-block chunk or a state group, <= ~1.5
+    ms), so a between hook never bursts. The same record bytes.
+
     export2's final form (plan 57 Job E): every queued item carries the caller's `tick` of its launch (the begin's
     for the state and open keys, `queue(tick)` after each export_more), and piece(budget_s, upto) reads only items
     launched at a tick <= upto: the caller passes the last tick whose launches a waited region follows, so a read never
     waits behind the step's queued regions. copy_into: a KV item is copied straight from its device output into the
-    extent (`dst.copy_(t)`: no host intermediate) instead of `.cpu()` then a copy."""
+    extent (`dst.copy_(t)`: no host intermediate) instead of `.cpu()` then a copy (no effect on a bulk item: it is
+    read into a host buffer first).
 
-    def __init__(self, eng, b: dict, buf, offset: int, cap: int, geom: dict, tick: int = 0, copy_into: bool = False):
+    Plan 96 (a job with host_rows, export_begin's `host`): KV rows [0, n_host) are the host tier's units of the own
+    blocks below c_h, copied by a HOST JOB started here on `host_plane` (a HostPlane of its own: never the restore
+    stager's): per slice of up to `eng.host.chunk` rows, the units into a staging buffer (HostKV.rows_from, from
+    sources HostKV.restore_src resolved here, on the calling thread; a coded tier (EngineConfig.host_codec) decodes
+    them one block per call on the job's thread, never on the codec's shared inline pool), then each record KV
+    array's columns of the unit into its rows (39 copies). No pd_record zeros apply to those rows (c0 and c_h are
+    32-aligned, c_h <= c1). The device items fill rows [n_host, n_own). `host_busy` / `host_join` / `host_cancel`;
+    `finish` joins the host job before the row check and the header. The caller keeps the host entries (HostTier
+    export holds) and the extent until the job is joined. Without a host_plane the job runs here, synchronously."""
+
+    # export_begin's layout, set per export (__init__): True when every item is one bulk gather (a finite piece then
+    # reads one and the prefill scheduler's _xread ends its between hook after it), False for main's per-tensor items
+    bulk = False
+
+    def __init__(self, eng, b: dict, buf, offset: int, cap: int, geom: dict, tick: int = 0, copy_into: bool = False,
+                 host_plane: HostPlane | None = None, host_stage: list | None = None):
         from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
 
         self.eng, self.b, self.job = eng, b, b["job"]
         m0 = self.job["meta"]
         self.meta = _record_meta(eng, b["rid"], b["c0"], b["extra"], m0)
-        self.items = collections.deque()  # (kind, key, tensor, extra, tick) in launch order
+        self.items = collections.deque()  # (kind, key, tensor, extra, tick, launch stamp) in launch order
         self.stats = dict(items=0, pieces=0, read_s=0.0, max_piece_s=0.0, bytes=0)
         self.total = None
         self.copy_into = copy_into
+        # plan 96: the host job (its rows, bytes, worker seconds and the waits for it), None without host rows
+        self.n_host, self.hjob, self.hplane, self._hstop = 0, None, None, None
+        self.hstats = dict(rows=0, bytes=0, busy_s=0.0, wait_s=0.0, waits=0, slices=0)
         self.bulk = bool(self.job.get("bulk", False))
         if m0["core"] is None:
             return
@@ -1380,16 +1871,107 @@ class ExportPacker:
         if job["ring"] is not None:  # the open group's raw keys (this core owns their block): positions now, keys read
             R, outs = job["ring"]
             opos = job["opos"]
-            for n, t in zip(self.names, outs):
-                self._write(f"raw.{n}.pos", 0, torch.tensor(opos, dtype=torch.int64), full=True)
-                self.items.append(("raw", n, t, len(opos), tick))
+            pos_t = torch.tensor(opos, dtype=torch.int64)
+            for n in self.names:
+                self._write(f"raw.{n}.pos", 0, pos_t, full=True)
+            rst = job.get("ring_stamp", 0)
+            if self.bulk:
+                for grp, t in zip(job["raw_plan"], outs):
+                    self.items.append(("raw", grp, t, len(opos), tick, rst))
+            else:
+                for n, t in zip(self.names, outs):
+                    self.items.append(("raw", n, t, len(opos), tick, rst))
             job["ring"] = (R, None)
-        for k, t in zip(job["sk"], job["state"]):
-            self.items.append(("state", k, t, None, tick))
+        sst = job.get("state_stamp", 0)
+        if self.bulk:
+            for grp, t in zip(job["st_plan"], job["state"]):
+                self.items.append(("state", grp, t, None, tick, sst))
+        else:
+            for k, t in zip(job["sk"], job["state"]):
+                self.items.append(("state", k, t, None, tick, sst))
         job["state"] = []
-        self.row0 = 0  # KV rows of the chunks queued so far
+        hrows = job.get("host_rows") or []
+        self.n_host = len(hrows)
+        self.row0 = self.n_host  # KV rows of the chunks queued so far (after plan 96's host rows)
         self.tick = tick
         self._take_parts()
+        if self.n_host:
+            self._host_start(hrows, host_plane, host_stage)
+
+    # ---- plan 96: the host-sourced rows
+    def _host_start(self, hbs: list, plane, stage) -> None:
+        from merlin.serving.qwen3_8_flash_next.neuron.engine.pd_wire import _dtype_name
+
+        h = self.eng.host
+        cols = []
+        pools = self.job["kv_pools"]
+        units = _host_unit_cols(h, pools)
+        nk = len(KINDS)
+        for i, (uoff, w) in enumerate(units):
+            name = f"kv.{self.names[i // nk]}.{KINDS[i % nk]}"
+            pos, nb, dt, shape = self.at[name]
+            rb = nb // shape[0] if shape[0] else 0
+            if rb != w or shape[0] < self.n_host or dt != _dtype_name(pools[i].dtype):
+                raise ValueError(f"{name}: record rows of {rb} B {dt} x {shape[0]}, host unit columns of {w} B "
+                                 f"{_dtype_name(pools[i].dtype)} ({self.n_host} host rows)")
+            cols.append((uoff, w, pos, rb))
+        C = int(h.chunk)
+        srcs = [(i, min(C, self.n_host - i), h.restore_src(hbs[i:i + C])) for i in range(0, self.n_host, C)]
+        coded_one = decodes_kv(h)
+        self._hstop = [False]
+        if stage is None:
+            stage = [None]
+        args = (h, srcs, cols, self.out, self._hstop, coded_one, stage)
+        if plane is None:
+            self._host_done(_host_rows_job(*args))
+            return
+        self.hplane = plane
+        self.hjob = plane.submit(_host_rows_job, *args, name=f"export host rows ({self.n_host} rows, request "
+                                                             f"{self.b['rid']})")
+
+    def _host_done(self, value) -> None:
+        nbytes, busy, slices = value
+        st = self.hstats
+        st["rows"] += self.n_host
+        st["bytes"] += nbytes
+        st["busy_s"] += busy
+        st["slices"] += slices
+        for name in self.at:
+            if name.startswith("kv.") and not name.endswith(".blocks"):
+                self.rows[name] = self.rows.get(name, 0) + self.n_host
+
+    def host_busy(self) -> bool:
+        """The host job is still running (or queued)."""
+        return self.hjob is not None and not self.hjob.done
+
+    def host_join(self) -> float:
+        """Wait for the host job (a worker failure raises HostPlaneError here); the seconds waited."""
+        j = self.hjob
+        if j is None:
+            return 0.0
+        t0 = time.perf_counter()
+        waited = not j.done
+        value = self.hplane.result(j)
+        self.hjob = None
+        self._host_done(value)
+        d = time.perf_counter() - t0
+        if waited:
+            self.hstats["wait_s"] += d
+            self.hstats["waits"] += 1
+        return d if waited else 0.0
+
+    def host_cancel(self) -> None:
+        """An export dropped (its request cancelled): stop the host job at its next slice and wait for it, so nothing
+        writes the extent after this returns (its error, if any, is dropped with the export)."""
+        if self._hstop is not None:
+            self._hstop[0] = True
+        j = self.hjob
+        if j is not None:
+            try:
+                self.hplane.result(j)
+            except Exception:  # noqa: BLE001 - the export is gone; a failed worker shows at its next job
+                pass
+            self.hjob = None
 
     def queue(self, tick: int) -> None:
         """Queue the KV chunks export_more launched since the last call, launched at `tick`."""
@@ -1409,9 +1991,9 @@ class ExportPacker:
             job["parts"] = []
             return
         nk = len(KINDS)
-        for n, outs in job["parts"]:
+        for n, outs, st in job["parts"]:
             for i, t in enumerate(outs):
-                self.items.append(("kv", (self.names[i // nk], KINDS[i % nk]), t, (self.row0, n), self.tick))
+                self.items.append(("kv", (self.names[i // nk], KINDS[i % nk]), t, (self.row0, n), self.tick, st))
             self.row0 += n
         job["parts"] = []
 
@@ -1455,7 +2037,7 @@ class ExportPacker:
         return self.out[p:p + rows * row_b].view(like.dtype).view(rows, *like.shape[1:])
 
     def _item(self) -> None:
-        kind, key, t, extra, _ = self.items.popleft()
+        kind, key, t, extra, _, _ = self.items.popleft()
         if self.bulk:
             grp = key
             h = _get_hbuf(self.eng, kind, tuple(t.shape), t.dtype)
@@ -1573,6 +2155,7 @@ class ExportPacker:
         export_more(job["eng"], job, export_chunks_left(job))  # normally none left: the caller's rounds launched them
         while self.piece(float("inf")):
             pass
+        self.host_join()  # plan 96: the host rows (normally done: the caller finishes once host_busy() is False)
         for name, _, shape, _, _ in self.table:
             if name.startswith("kv.") and not name.endswith(".blocks") and self.rows.get(name, 0) != shape[0]:
                 raise ValueError(f"{name}: {self.rows.get(name, 0)} rows exported, the geometry's {shape[0]}")

@@ -23,8 +23,32 @@ def _all_cores(monkeypatch):
     monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
 
 
+TRACK1B_PROFILES = (
+    ("AGENTX_PD16_B16_V2G_LA", 2, 2.06, 2, 8),
+    ("AGENTX_PD16_B16_V2G_K3", 3, 2.32, 2, 8),
+    ("AGENTX_PD16_B24_V2G_K3", 3, 2.32, 2, 8),
+)
 
 
+@pytest.mark.parametrize("name,k,al,n_pre,dec_chips", TRACK1B_PROFILES)
+def test_track1b_profiles_geometry_config_and_hbm(name, k, al, n_pre, dec_chips):
+    p = PROFILES[name]
+    cfg = p.config_json()
+    assert cfg["chips"] == 16 and cfg["cores"] == 64
+    assert cfg["draft_tokens"] == k and cfg["mtp_al"] == al
+    pre_pools = [x for x in cfg["pools"] if x["role"] == "prefill"]
+    dec_pools = [x for x in cfg["pools"] if x["role"] == "decode"]
+    assert len(pre_pools) == n_pre and len(dec_pools) == 1 and len(dec_pools[0]["chips"]) == dec_chips
+    dec = p.pool_profile("decode")
+    assert dec.engine_kwargs()["decode_chain"] == "block"
+    # HBM pool budget check: K=2/3 (ring=8) stays within 27500 blocks' pool
+    assert dec_chips == 8 and qsa_sh.pool_bytes(dec.num_blocks, layers=13, ring=8) <= qsa_sh.pool_bytes(27500, layers=13,
+                                                                                                        ring=8)
+    # Full CPU P/D geometry + warm-up program check
+    res = G.check(name)
+    assert res["status"] == "pass" and res["diff"] == [], (name, res["diff"][:4])
+    assert len(res["programs"]) == n_pre + 1
+    assert all(v["errors"] == 0 for v in res["programs"].values())
 
 
 @pytest.mark.parametrize("k,target", [(2, 2.06), (3, 2.32), (4, 2.47), (5, 2.59)])
@@ -119,9 +143,129 @@ def test_12p4d_router_three_prefill_pools_full_lifecycle(accept_mode, al):
             os.close(a.fd)
 
 
+def test_numa_place_three_prefill_pools_two_nodes():
+    """ServicePlacement binds arena halves cleanly for 12P:4D (3 single-node prefill pools spanning 2 NUMA nodes)."""
+    g = lambda i, name, role, cores: SimpleNamespace(index=i, name=name, role=role, cores=tuple(cores))  # noqa: E731
+    groups = [
+        g(0, "prefill0", "prefill", range(0, 16)),
+        g(1, "prefill1", "prefill", range(16, 32)),
+        g(2, "prefill2", "prefill", range(32, 48)),
+        g(3, "decode", "decode", range(48, 64)),
+    ]
+    # trn2.48xlarge physical layout: chips 0-3 (cores 0-15) & 12-15 (48-63) on node 1; chips 4-11 (16-47) on node 0
+    table = {}
+    for c in range(64):
+        node = 1 if (c < 16 or c >= 48) else 0
+        table[c] = dict(device=c // 4, node=node, cpus=tuple(range(node * 48, (node + 1) * 48)))
+    sp = NP.ServicePlacement(True, None, table, groups)
+    assert sp.on
+    assert sp.arena_nodes == [1, 0]
+    assert sp.arena_top == {0: False, 1: True, 2: True}
+    rep = sp.report()
+    assert rep["arena_top"] == {"prefill0": False, "prefill1": True, "prefill2": True}
 
 
+def test_pd16_job_al_target_and_three_prefill_pools():
+    """pd16_job auto-derives --al-target from profile, honors explicit override, grades verdict with al_target,
+    and attributes all 3 prefill pools for 12P:4D."""
+    assert J.parse_args(["--profile", "AGENTX_PD16"]).al_target == 2.06
+    assert J.parse_args(["--profile", "AGENTX_PD16_B16_V2G_LA"]).al_target == 2.06
+    assert J.parse_args(["--profile", "AGENTX_PD16_B16_V2G_K3"]).al_target == 2.32
+    assert J.parse_args(["--profile", "AGENTX_PD16_B24_V2G_K3"]).al_target == 2.32
+    assert J.parse_args(["--profile", "AGENTX_PD16_B16_V2G_K3", "--al-target", "2.59"]).al_target == 2.59
+
+    # Verdict grades synthetic AL against al_target (2.32 for K=3, 2.47 for K=4), NOT hardcoded 2.06!
+    def check_al(al_val, al_target):
+        S = dict(kills=[], flags=[], suites={}, args=dict(al_target=al_target, al_tol=0.02),
+                 agentx=dict(al=al_val, metrics=dict(tput_per_chip=33000.0, valid=True)))
+        J.verdict(S)
+        return [f for f in S["flags"] if "synthetic AL" in f]
+
+    assert check_al(2.31, 2.32) == []
+    assert check_al(2.46, 2.47) == []
+    assert len(check_al(2.06, 2.32)) == 1 and "2.32" in check_al(2.06, 2.32)[0]
+    assert len(check_al(2.32, 2.06)) == 1 and "2.06" in check_al(2.32, 2.06)[0]
+
+    # 3-prefill-pool attribution (prefill0, prefill1, prefill2)
+    s0 = dict(t=0.0, frontend=dict(generation_tokens=0, prompt_tokens=0), decode=dict(running=16, waiting=0,
+              step_wall_s=dict(decode=0.0)),
+              prefill={f"prefill{i}": dict(step_wall_s=dict(prefill=0.0)) for i in range(3)})
+    s1 = dict(t=10.0, frontend=dict(generation_tokens=1000, prompt_tokens=50000), decode=dict(running=16, waiting=0,
+              step_wall_s=dict(decode=9.0)),
+              prefill={f"prefill{i}": dict(step_wall_s=dict(prefill=5.0 + i)) for i in range(3)})
+    att = J.attribution([s0, s1], chips=16)
+    assert (att["prefill0_busy_frac"], att["prefill1_busy_frac"], att["prefill2_busy_frac"]) == (0.5, 0.6, 0.7)
 
 
+G1_VARIANT_OF = {  # PDDecodeProfile.gdn_g1_variant as each decode profile resolves it
+    "PD_DECODE_8C": "g1_main",  # main's profile: origin/main's kernel and launch (the field's default)
+    "PD_DECODE_8C_B16": "g1",  # the campaign's G1, which every 200M decode profile derives from
+    "PD_DECODE_8C_B16_V2G": "g1",
+    "PD_DECODE_8C_B16_V2G_K2_FP8KV_LA": "d2h9_ring8",
+    "PD_DECODE_8C_B16_V2G_K3_FP8KV_LA": "d2h9_ring8",
+    "PD_DECODE_8C_B24_V2G_K2_FP8KV_LA": "d2h9_ring8",
+    "PD_DECODE_8C_B24_V2G_K3_FP8KV_LA": "d2h10_stream",  # the served pool (E2E12 j766's FLASHNEXT_GDN_G1_VARIANT)
+}
 
 
+def test_gdn_g1_variant_profiles_and_wiring(monkeypatch):
+    """PDDecodeProfile.gdn_g1_variant with no env: main's kernel on PD_DECODE_8C, the served pool's d2h10_stream (j766's
+    value) in one launch at both of its rungs, no env override; decode_pd.g1_gdn forwarding variant + distinct B03
+    tags."""
+    import torch
+
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
+    from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import gdn_layer as GL
+
+    monkeypatch.delenv("FLASHNEXT_GDN_G1_VARIANT", raising=False)
+    for name, v in G1_VARIANT_OF.items():
+        ecfg = EngineConfig(**PROFILES[name].engine_kwargs())
+        assert (ecfg.impls["gdn_decode"], ecfg.gdn_g1_variant) == ("g1", v), name
+    served = dict((ps.role, p) for ps, p in PROFILES["AGENTX_PD16_200M_B24_K3_T4096"].pool_profiles())["decode"]
+    e = EngineConfig(**served.engine_kwargs())
+    assert (e.gdn_g1_variant, e.decode_buckets, e.mtp_k) == ("d2h10_stream", (16, 24), 3)
+    assert DP.g1_max_batch(e.mtp_k + 1, variant=e.gdn_g1_variant) >= max(e.decode_buckets)  # one launch per layer
+    main_pd = dict((ps.role, p) for ps, p in PROFILES["AGENTX_PD16"].pool_profiles())["decode"]
+    assert EngineConfig(**main_pd.engine_kwargs()).gdn_g1_variant == "g1_main"
+    # the old env override is gone: the profile alone decides
+    monkeypatch.setenv("FLASHNEXT_GDN_G1_VARIANT", "g1")
+    assert EngineConfig(**served.engine_kwargs()).gdn_g1_variant == "d2h10_stream"
+    assert PROFILES["PD_DECODE_8C"].engine_kwargs()["gdn_g1_variant"] == "g1_main"
+    monkeypatch.delenv("FLASHNEXT_GDN_G1_VARIANT")
+    # "g1_main" keeps main's bounds: one launch (B24 x L3 needs the campaign's chunks) and fp32 SSM rows. Main's QSA
+    # decode kernels take <= 64 verify rows, so B24 x L3 with the campaign's G1 builds on the 200M decode root only.
+    kw = PROFILES["PD_DECODE_8C"].engine_kwargs()
+    with pytest.raises(AssertionError, match="exceeds gdn_core_tkg's tiles"):
+        EngineConfig(**dict(kw, decode_buckets=(24,), num_slots=48))
+    with pytest.raises(ValueError, match="must be <= 64"):
+        EngineConfig(**dict(kw, decode_buckets=(24,), num_slots=48, gdn_g1_variant="g1"))
+    kw200 = PROFILES["PD_DECODE_8C_B16"].engine_kwargs()
+    EngineConfig(**dict(kw200, decode_buckets=(24,), num_slots=48))
+    with pytest.raises(AssertionError, match="exceeds gdn_core_tkg's tiles"):
+        EngineConfig(**dict(kw200, decode_buckets=(24,), num_slots=48, gdn_g1_variant="g1_main"))
+    with pytest.raises(AssertionError, match="g1_main"):
+        EngineConfig(**dict(kw, gdn_ssm_dtype="bf16"))
+    # Non-hkv variants rejected until pkhv pool layout is wired
+    with pytest.raises(AssertionError):
+        EngineConfig(gdn_g1_variant="d2")
+    assert {"g1", "d2h", "d2h9_ring8", "d2h10_stream"} <= set(GL.G1_PREBUILD_VARIANTS)
+
+    # decode_pd.g1_gdn forwards variant and distinct B03 tags on multi-chunk B=24 L=4 (12 + 12)
+    seen = []
+
+    def fake_core(x, w, conv_v, ssm_v, pend, sl, crd, cwr, sel, variant="g1", floor=False, tag=""):
+        seen.append((x.shape[0], sl.shape[-1], variant, tag))
+        return torch.zeros_like(x)
+
+    monkeypatch.setattr(GL, "gdn_core", fake_core)
+    L, B, H, S = 4, 24, 64, 32
+    x = torch.zeros(B * L, H, dtype=torch.bfloat16)
+    win = torch.zeros(S, 3 + L, 16)
+    ssm = torch.zeros(S, 4, 16)
+    pend = torch.zeros(S, 16)
+    inp = DP.g1_inputs(list(range(1, B + 1)), [0] * B, B, L, S)
+    y = DP.g1_gdn(x, {}, win, ssm, pend, inp["g1_slots"], inp["g1_crd"], inp["g1_cwr"], inp["g1_sel"], L,
+                  tag=DP.g1_tag(0), variant="d2h")
+    assert y.shape == (B * L, H)
+    assert seen == [(48, 12, "d2h", "g0"), (48, 12, "d2h", "g0b")]

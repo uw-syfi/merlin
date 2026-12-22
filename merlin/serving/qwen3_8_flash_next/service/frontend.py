@@ -33,10 +33,13 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import cpu_diag
 from .profiles import BLOCK_SIZE, MODEL, NATURAL_EOS, Profile
-from .protocol import (MAX_BODY_BYTES, ChatChunks, InvalidRequest, cancel_record, chat_budget, chat_completion,
-                       chat_record, decode_body, done_event, error_body, new_record, token_event, validate_chat,
-                       validate_generate)
+from .prompt_slab import as_u32
+from .protocol import (MAX_BODY_BYTES, ChatChunks, InvalidRequest, append_ph, cancel_record, chat_budget,
+                       chat_completion, chat_record, decode_body, done_event, error_body, new_record, token_event,
+                       validate_chat, validate_generate)
+from .tokenize_memo import TokenizeMemo, memo_config_of
 
 HEAD_TIMEOUT_S = 60.0
 STREAM_LIMIT = 2**20
@@ -146,6 +149,8 @@ class Frontend:
         self.placement = dict(sticky=0, prefix_hint=0, least_loaded=0)
         self.sticky: collections.OrderedDict = collections.OrderedDict()
         self.hints: collections.OrderedDict = collections.OrderedDict()
+        # plan 105: chat records carry their block hashes ("ph"): the deployment's record_hashes
+        self.record_hashes: bool = bool(getattr(profile, "record_hashes", False))
         self.requests_log = open(Path(log_dir) / "requests.jsonl", "a", buffering=1)
         self.model_dir = model_dir or profile.model_dir
         self.model = profile.model
@@ -153,6 +158,14 @@ class Frontend:
         self.tok_pool: queue_mod.Queue = queue_mod.Queue()
         self.detok_tok = None
         self.tok_loaded = None  # concurrent.futures.Future of the tokenizer load
+        # plan 121 (FLASHNEXT_PROMPT_SLAB=1, P/D): the supervisor's prompt_slab.PromptSlab. Prompts are then held as
+        # array('I') from the tokenizer on, written to the slab once, and records carry "pt" (prompt_slab.py)
+        self.slab = None
+        # plan 142 (the profile's tokenize_memo; FLASHNEXT_TOKENIZE_MEMO overrides): exact memoized tokenization
+        # (tokenize_memo.py), built with the tokenizers; None (off, unsupported tokenizer, failed self-test): today's
+        # path
+        self.memo_config = memo_config_of(default=getattr(profile, "tokenize_memo", None))
+        self.memo: TokenizeMemo | None = None
 
     # ------------------------------------------------------------------------------------------ tokenizer
     def start(self) -> None:
@@ -169,6 +182,13 @@ class Frontend:
         except Exception as e:  # noqa: BLE001 - reported per chat request (500), /generate unaffected
             self.log(f"frontend: tokenizer load failed: {type(e).__name__}: {e}")
             raise
+        if self.memo_config is not None:  # plan 142: checked and self-tested on an encoder no request uses yet
+            try:
+                self.memo = TokenizeMemo(toks[0], self.memo_config, log=self.log)
+                self.log(f"frontend: tokenize memo on ({self.memo_config.budget_bytes >> 20} MiB, audit every "
+                         f"{self.memo_config.audit_every}): configuration checked, self-test passed")
+            except Exception as e:  # noqa: BLE001 - MemoUnsupported or anything else: today's path
+                self.log(f"frontend: tokenize memo off: {type(e).__name__}: {e}")
         self.detok_tok = toks.pop()
         for t in toks:
             self.tok_pool.put(t)
@@ -176,6 +196,10 @@ class Frontend:
 
     def _tokenize(self, raw: bytes):
         """Thread pool: JSON body -> (ChatRequest, prompt ids, block hashes); raises InvalidRequest."""
+        if self.memo is not None:  # plan 142 (set before the tokenizer load completes; flag off: never)
+            return self._tokenize_memo(raw, cpu_diag.get())
+        if cpu_diag.get() is not None:
+            return self._tokenize_diag(raw, cpu_diag.get())
         req = validate_chat(decode_body(raw), self.profile)
         self.tok_loaded.result()
         tok = self.tok_pool.get()
@@ -193,7 +217,81 @@ class Frontend:
         if ids and isinstance(ids[0], list):  # batched form
             ids = ids[0]
         ids = [int(x) for x in ids]
-        return req, ids, block_hashes(ids)
+        hashes = block_hashes(ids)
+        if self.slab is not None:  # plan 121: the uint32 array from here on (hashed as the list: faster, same values)
+            ids = as_u32(ids) or ids
+        return req, ids, hashes
+
+    def _tokenize_diag(self, raw: bytes, D):
+        """_tokenize with FLASHNEXT_CPU_DIAG timers (cpu_diag): body parse and validation, the tokenizer-pool wait,
+        the chat template (render + encode), the id list, the block hashes."""
+        pc = time.perf_counter
+        t0 = pc()
+        req = validate_chat(decode_body(raw), self.profile)
+        t1 = pc()
+        self.tok_loaded.result()
+        tok = self.tok_pool.get()
+        t2 = pc()
+        try:
+            try:
+                out = tok.apply_chat_template(req.messages, tools=req.tools, add_generation_prompt=True,
+                                              tokenize=True, **req.chat_template_kwargs)
+            except Exception as e:  # noqa: BLE001 - a template error is the client's (bad messages/kwargs)
+                raise InvalidRequest(400, f"chat template failed: {type(e).__name__}: {e}") from None
+        finally:
+            self.tok_pool.put(tok)
+        t3 = pc()
+        if isinstance(out, dict) or hasattr(out, "keys"):
+            out = out["input_ids"]
+        ids = list(out)
+        if ids and isinstance(ids[0], list):  # batched form
+            ids = ids[0]
+        ids = [int(x) for x in ids]
+        t4 = pc()
+        hashes = block_hashes(ids)
+        t5 = pc()
+        if self.slab is not None:  # plan 121: the uint32 array from here on (hashed as the list: faster, same values)
+            ids = as_u32(ids) or ids
+            D.add("tokenize.u32", pc() - t5)
+        D.add("tokenize.body", t1 - t0)
+        D.add("tokenize.pool_wait", t2 - t1)
+        D.add("tokenize.chat_template", t3 - t2)
+        D.add("tokenize.ids", t4 - t3)
+        D.add("tokenize.block_hashes", t5 - t4)
+        D.count("tokenize.body_bytes", len(raw))
+        D.count("tokenize.tokens", len(ids))
+        return req, ids, hashes
+
+    def _tokenize_memo(self, raw: bytes, D):
+        """Plan 142: _tokenize through the memo (tokenize_memo.TokenizeMemo.ids: today's render, each piece between
+        added tokens encoded once; audits and fallbacks take today's path). The prompt is array('I') from the memo on
+        (the slab's form; a list when the slab is off: today's inline record). With FLASHNEXT_CPU_DIAG, today's timers
+        (tokenize.chat_template = render + memo lookups + encode of new pieces) plus tokenize.render,
+        tokenize.memo_encode, tokenize.memo_audit and the memo_* counters."""
+        pc = time.perf_counter
+        t0 = pc()
+        req = validate_chat(decode_body(raw), self.profile)
+        t1 = pc()
+        tok = self.tok_pool.get()
+        t2 = pc()
+        try:
+            ids = self.memo.ids(tok, req, D)
+        finally:
+            self.tok_pool.put(tok)
+        t3 = pc()
+        hashes = block_hashes(ids)
+        t4 = pc()
+        if self.slab is None:
+            ids = ids.tolist()
+        if D is not None:
+            D.add("tokenize.body", t1 - t0)
+            D.add("tokenize.pool_wait", t2 - t1)
+            D.add("tokenize.chat_template", t3 - t2)
+            D.add("tokenize.block_hashes", t4 - t3)
+            D.add("tokenize.ids", pc() - t4)
+            D.count("tokenize.body_bytes", len(raw))
+            D.count("tokenize.tokens", len(ids))
+        return req, ids, hashes
 
     # ------------------------------------------------------------------------------------------ HTTP
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -398,7 +496,8 @@ class Frontend:
         st = self._new_stream("generate", req.request_id, k, len(req.token_ids), req.max_new_tokens,
                               req.ignore_eos, t_receive)
         self.inflight.add(req.request_id)
-        self.inboxes[k].put(new_record(st.rid, req))  # non-blocking: the queue's feeder thread does IPC
+        pt = self.slab.put(req.token_ids) if self.slab is not None else None  # plan 121: None -> inline
+        self.inboxes[k].put(new_record(st.rid, req, pt=pt))  # non-blocking: the queue's feeder thread does IPC
 
         def render(kind, value) -> bytes:  # one JSON line per engine forward, then the done line
             return token_event(st.request_id, value) if kind == "tokens" else done_event(st.request_id, value)
@@ -531,9 +630,34 @@ class Frontend:
         self._remember(k, affinity, hashes, len(ids))
         request_id = "chatcmpl-" + uuid.uuid4().hex
         st = self._new_stream("chat", request_id, k, len(ids), max_new, req.ignore_eos, t_receive, affinity)
-        self.inboxes[k].put(chat_record(st.rid, request_id, ids, max_new, req, affinity))
+        D = cpu_diag.get()
+        if D is not None:
+            t0 = time.perf_counter()
+            raw = self._chat_record(st.rid, request_id, ids, max_new, req, affinity)
+            if self.record_hashes:  # plan 105 F5, as below: chat.record times the record's bytes with ph
+                raw = append_ph(raw, hashes)
+            t1 = time.perf_counter()
+            self.inboxes[k].put(raw)  # P/D: RouterInbox -> PDRouter.on_frontend on this loop (router.* timers)
+            D.add("chat.record", t1 - t0)
+            D.add("chat.put", time.perf_counter() - t1)
+            D.add("chat.receive_to_put", time.time() - t_receive)
+        else:
+            raw = self._chat_record(st.rid, request_id, ids, max_new, req, affinity)
+            self.inboxes[k].put(append_ph(raw, hashes) if self.record_hashes else raw)
+        if self.slab is not None:
+            ids = hashes = raw = None  # plan 121: the stream holds no prompt (the slab and the router have it)
         await self._respond(reader, writer, st, SSE_HEAD if req.stream else None,
                             chat_renderer(st, req, Detokenizer(self.detok_tok), self.model))
+
+    def _chat_record(self, rid: int, request_id: str, ids, max_new: int, req, affinity) -> bytes:
+        """The chat record: the prompt by slab reference (plan 121, FLASHNEXT_PROMPT_SLAB=1), else inline."""
+        if self.slab is not None:
+            pt = self.slab.put(ids)
+            if pt is not None:
+                return chat_record(rid, request_id, None, max_new, req, affinity, pt=pt)
+            if not isinstance(ids, list):
+                ids = ids.tolist()  # the slab is full: inline, today's format
+        return chat_record(rid, request_id, ids, max_new, req, affinity)
 
     # ------------------------------------------------------------------------------------------ leader events
     def set_ready_info(self, replica: int, info: dict) -> None:
@@ -574,6 +698,11 @@ class Frontend:
                     self.metrics["prompt_tokens"] += st.prompt_len
                     self.metrics["prefix_queries"] += st.prompt_len
                     self.metrics["prefix_hits"] += st.cached_tokens
+        elif kind == "place":  # P/D (FLASHNEXT_PD_KV_DIAG): (rid, fields) added to the request's placement record
+            for rid, extra in items:
+                st = self.streams.get((replica, rid))
+                if st is not None:
+                    st.place = dict(st.place or {}, **extra)
         elif kind == "cancelled":
             for rid in items:
                 st = self.streams.pop((replica, rid), None)

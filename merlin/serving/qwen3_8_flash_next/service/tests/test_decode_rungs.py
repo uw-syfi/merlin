@@ -124,6 +124,19 @@ def test_place_diverts_only_below_the_top_rung_and_never_refuses():
     assert ru.counters["diverted"] == 0  # a single B24 rung: never diverted
 
 
+def test_profile_fields_and_knobs():
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    assert DR.RUNG_HOLD == 64 and DR.RUNG_SLACK == 0
+    assert not PROFILES["PD_DECODE_8C"].decode_rungs and PROFILES["PD_DECODE_8C"].decode_rung_hold == DR.RUNG_HOLD
+    served = PROFILES["PD_DECODE_8C_B24_V2G_K3_FP8KV_LA"]
+    assert served.decode_rungs and served.decode_buckets == (16, 24) and served.decode_rung_hold == DR.RUNG_HOLD
+    prof = SimpleNamespace(decode_buckets=(12, 16, 24), decode_rungs=False, decode_rung_hold=32)
+    assert DR.make_rungs(prof, 8, 24) is None
+    prof.decode_rungs = True
+    ru = DR.make_rungs(prof, 8, 24)
+    assert ru.ladder == (12, 16, 24) and ru.hold == 32 and ru.rung == 12 and ru.slack == DR.RUNG_SLACK
+    assert DR.make_rungs(prof, 8, 16).ladder == (12, 16)  # max_seqs 16: the rungs that can hold it
 
 
 # ------------------------------------------------------------------------------------------ warm-up grid, fallback
@@ -143,11 +156,53 @@ def test_decode_grid_and_warmed_shape():
         warmed_shape({(24, 16384)}, 16, 65536)
 
 
+def test_served_profile_warmup_shapes():
+    from dataclasses import replace
+
+    from merlin.serving.qwen3_8_flash_next.service import pd_rank as PDR
+    from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
+
+    P = PROFILES["PD_DECODE_8C_B24_V2G_K3_FP8KV_LA"]
+    topo = PROFILES["AGENTX_PD16_200M_B24_K3_T4096"]
+    base = [("decode", B, C) for C in CTX for B in (16, 24)]
+    assert PDR.role_shapes(replace(P, decode_rungs=False), "decode", 32) == base  # rungs off: the base grid
+    served = [("decode", 24, 16384), ("decode", 24, 65536), ("decode", 24, 131072), ("decode", 16, 262144),
+              ("decode", 24, 262144)]
+    assert PDR.role_shapes(P, "decode", 32) == served
+    dec = topo.pool_profile("decode")
+    assert PDR.role_shapes(dec, "decode", 32) == served and dec.max_num_seqs == 24
+    assert dec.engine_kwargs()["decode_buckets"] == (16, 24)
+    ladder3 = replace(P, decode_buckets=(12, 16, 24))
+    assert PDR.role_shapes(ladder3, "decode", 32) == served[:3] + [("decode", 12, 262144)] + served[3:]
 
 
+def test_engine_launches_a_warmed_shape():
+    """Engine._decode_begin and decode_lookahead.prepare move an unwarmed (B, C) to a warmed one alike: the prepared
+    step hits; with decode_grid None the shape is the base's."""
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_decode_lookahead import _engine, _start
+
+    for grid, want in ((None, 16384), (frozenset({(8, 65536)}), 65536)):
+        eng = _engine(2, slots_per_request=1)
+        eng.ecfg.context_buckets = (16384, 65536)
+        eng.decode_grid = grid
+        reqs = _start(eng, 2)
+        p = eng.decode_prepare(reqs, B=8, pending=set())
+        assert p["key"][:2] == (8, want)
+        h = eng.decode_launch(reqs, prep=p, B=8)
+        assert eng.lookahead_stats["prep_hit"] == 1 and eng.lookahead_stats["prep_miss"] == 0
+        eng.decode_complete(h)
+        assert eng._decode_begin(reqs, 8, None)[:2] == (8, want)
+    eng.decode_grid = frozenset({(16, 65536)})
+    with pytest.raises(ValueError):  # nothing warmed holds it: refused rather than compiled at its first launch
+        eng._decode_begin(reqs, 24, None)
 
 
 # ------------------------------------------------------------------------------------------ the scheduler (j243)
+@pytest.fixture(scope="module")
+def j243():
+    from . import test_pd_lookahead as TL
+
+    return TL, TL.build_requests(TL.load_trace())
 
 
 def _replay(TL, reqs, lookahead, monkeypatch, ladder=None, flag=False):
@@ -199,16 +254,160 @@ def _replay(TL, reqs, lookahead, monkeypatch, ladder=None, flag=False):
     return out
 
 
+def _same(a, b, keys=("steps", "calls", "events", "tokens", "reasons", "counters", "spec", "spec_g", "syn")):
+    from . import test_pd_lookahead as TL
+
+    for k in keys:
+        if k in ("steps", "calls", "events"):
+            assert TL._first_diff(a[k], b[k]) is None, (k, TL._first_diff(a[k], b[k]))
+        else:
+            assert a[k] == b[k], k
 
 
+def test_j243_flag_off_passes_no_bucket_and_flag_on_changes_only_b(j243, monkeypatch):
+    TL, reqs = j243
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", "prefilled")
+    monkeypatch.setenv("FLASHNEXT_MTP_AL_TABLE", '{"2": 2.06}')
+    ladder = (4, 6, 8)
+    off = {la: _replay(TL, reqs, la, monkeypatch, ladder=ladder) for la in (False, True)}
+    on = {la: _replay(TL, reqs, la, monkeypatch, ladder=ladder, flag=True) for la in (False, True)}
+    for la in (False, True):
+        o = off[la]
+        assert o["rungs"] is None and not o["stats_has_rungs"]
+        assert all(b is None for b, _ in o["launch"]) and all(b is None for b in o["prepare"])  # the base calls
+        # requests pinned to their j243 chip: the rung changes the bucket only (the fake engine's outputs ignore B)
+        _same(on[la], o)
+        bs = [b for b, _ in on[la]["launch"]]
+        assert all(b in ladder and b >= n for b, n in on[la]["launch"])
+        assert len(set(bs)) == 3 and on[la]["stats_has_rungs"]
+    # the two loops run the same B sequence; the lookahead prepares at the B it launches, but for rows that finish
+    # in the step in flight (repicks: a prep miss)
+    assert on[True]["launch"] == on[False]["launch"]
+    r = on[True]["rungs"]
+    assert r == dict(on[False]["rungs"], repicks=r["repicks"]) and on[False]["rungs"]["repicks"] == 0
+    assert r["ups"] > 10 and r["downs"] > 10 and r["repicks"] <= r["ups"] + r["downs"]
+    assert all(b is not None for b in on[True]["prepare"])
 
 
+def test_j243_unpinned_placement_cap_lowers_the_largest_group(j243, monkeypatch):
+    """Requests placed by the scheduler (no pd.chip), a session's turn drawn to its retained prefix: MATCH_MIN scaled
+    as the replay's prompts are (32 tokens: one block). The two loops place differently already in the base (an
+    announce sees the step's blocks allocated in one loop and not yet in the other: the free-blocks tie-break), so
+    each loop is compared with itself, flag off against flag on."""
+    from merlin.serving.qwen3_8_flash_next.service import pd_decode_sched as PDS
+
+    TL, reqs = j243
+    monkeypatch.setenv("FLASHNEXT_PD_ANNOUNCE", "prefilled")
+    monkeypatch.setenv("FLASHNEXT_MTP_AL_TABLE", '{"2": 2.06}')
+    monkeypatch.setattr(PDS, "MATCH_MIN", 32)
+    free = [dict(q, rec={k: v for k, v in q["rec"].items() if k != "pd"}) for q in reqs]  # the scheduler places
+    ladder = (4, 6, 8)
+    for la in (False, True):
+        off = _replay(TL, free, la, monkeypatch, ladder=ladder)
+        on = _replay(TL, free, la, monkeypatch, ladder=ladder, flag=True)
+        r = on["rungs"]
+        assert r["diverted"] > 100 and r["capped_home"] == 0 and r["diverted_hits"] <= r["diverted"]
+        assert r["steps_at"]["4"] > 0 and r["steps_at"]["6"] > 0  # the lower rungs ran
+        # a diverted turn gives up its retained prefix: fewer c_d hits than the base, by about the diverted hits
+        lost = off["counters"]["cd_hits"] - on["counters"]["cd_hits"]
+        assert r["diverted_hits"] / 2 <= lost <= 2 * r["diverted_hits"]
+        assert all(b in ladder and b >= n for b, n in on["launch"])
+        # every request ends, none refused or lost; the same requests run to their length or EOS
+        assert sorted(on["reasons"]) == sorted(off["reasons"]) == sorted(q["rec"]["rid"] for q in reqs
+                                                                         if q["new"] is not None)
+        done = {k for k, v in off["reasons"].items() if v != "cancelled"}
+        assert {k for k, v in on["reasons"].items() if v != "cancelled"} == done
+        # (a cancel may land before or after its import as placement moves admissions)
+        assert abs(on["counters"]["imported"] - off["counters"]["imported"]) <= off["counters"]["imported"] // 100
+
+        def mean_nmax(x):
+            return sum(n for _, n in x["launch"]) / len(x["launch"])
+
+        assert mean_nmax(on) < mean_nmax(off)
 
 
 # ------------------------------------------------------------------------------------------ the P/D service
+@pytest.mark.parametrize("mode", ["sync", "async-prefilled-lookahead"])
+def test_pd_service_diverts_under_the_cap_and_stays_exact(tmp_path, mode):
+    """test_pd_service's P/D service (supervisor, router, prefill export, decode import, pd_rank.serve_pd over gloo
+    ranks; pd_fake_engine's token model: a block that is missing, misplaced or from another lineage changes the
+    stream) with the decode rungs on and the decode ladder (2, 4) on its 2 DP groups. Five requests share a prefix retained on
+    one chip; the cap (2 while the pool holds <= 3) sends the third to the other chip (its c_d shrinks to that chip's
+    match: none), and the fourth unless the third's prefix is already retained there; the fifth (cap 4: the top
+    rung) takes the base choice. Every token stream is exact; the fake engine checks that every launch's B is a
+    bucket holding every group's rows."""
+    from merlin.serving.qwen3_8_flash_next.service import lifecycle
+
+    from .pd_fake_engine import pd_expected
+    from .test_pd_service import Service, prompt_of
+
+    asy = mode != "sync"
+    svc = Service(tmp_path, options=dict(arena_units=48, lookahead="lookahead" in mode, decode_buckets=[2, 4],
+                                         decode_rungs=True, rung_hold=2),
+                  env={"FLASHNEXT_PD_ASYNC_HANDOFF": "1" if asy else "0",
+                       "FLASHNEXT_PD_ANNOUNCE": "prefilled" if asy else "arrival"})
+    try:
+        svc.wait_ready()
+        ready = svc.get("/state")[1]["replicas"][0]["ready"]["pools"]["decode"]["pd"]["decode_rungs"]
+        assert ready["ladder"] == [2, 4] and ready["hold"] == 2, ready
+        p0 = prompt_of(900, 2100)  # retained on its chip: a match >= MATCH_MIN (2048) draws the next turns there
+        o0, _ = svc.generate("r0", p0, 30)
+        assert o0 == pd_expected(p0, 30)
+
+        def stats():
+            st = svc.router()["replicas"][0]["stats"]
+            return st["pools"]["decode"]["decode_rungs"], st["router"]["counters"]
+
+        ru0, c0 = stats()
+        reqs = [(f"r{i}", p0 + o0 + prompt_of(900 + i, 40 + 7 * i), 160) for i in range(1, 6)]
+        with ThreadPoolExecutor(len(reqs)) as ex:
+            outs = list(ex.map(lambda a: svc.generate(*a), reqs))
+        for (rid, p, m), (toks, reason) in zip(reqs, outs):
+            assert toks == pd_expected(p, m) and reason == "length", rid
+        ru, c = stats()
+        dv = ru["diverted"] - ru0["diverted"]
+        assert ru["placed"] - ru0["placed"] == 5 and ru["capped_home"] == 0, ru
+        assert 1 <= dv <= 2 and ru["diverted_hits"] - ru0["diverted_hits"] == dv, (ru0, ru)
+        assert ru["steps_at"]["2"] > 0 and ru["steps"] > ru0["steps"], ru
+        # the first two and the last import a retained prefix; a diverted request imports its whole prompt unless the
+        # other chip already retains the shared prefix
+        hits = c["cd_hits"] - c0["cd_hits"]
+        assert 5 - dv <= hits <= 4, (c0, c, ru)
+    finally:
+        code = svc.stop()
+        assert code == lifecycle.EXIT_OK, (code, svc.output()[-3000:])
 
 
 # ------------------------------------------------------------------------------------------ the bench's arm
+def test_bench_rung_switch_arm_schedules_b():
+    from merlin.serving.qwen3_8_flash_next.neuron.bench import bench_pd_decode as BD
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_pd_import_load import _LoopEng, _LoopStager
+
+    assert BD.parse_rung_switch("24,16,12,16:8") == ((24, 16, 12, 16), 8) and BD.parse_rung_switch("") is None
+    with pytest.raises(ValueError):
+        BD.parse_rung_switch("24:8")
+
+    class Eng(_LoopEng):
+        def decode_prepare(self, reqs, B=None, pending=None):
+            self.calls.append(("prep", B))
+            return B
+
+        def decode_launch(self, reqs, prep=None, B=None):
+            self.launches += 12
+            self.calls.append(("launch", B, prep))
+            return len(self.calls)
+
+    G, n_total = 4, 40
+    eng = Eng(G, 1)
+    stg = _LoopStager(eng, 1)
+    sch = BD.round_scheduler(eng, G, stg)
+    eng.sch = sch
+    rungs, hold = (24, 16, 12, 16), 3
+    sched = lambda si: rungs[(si // hold) % len(rungs)]  # noqa: E731
+    BD.import_loop(eng, sch, stg, [[1]] * G, sched, n_total, BD.ImportArrivals(0.0, 1, G), None, lambda: None, 1)
+    launches = [c for c in eng.calls if c[0] == "launch"]
+    assert [c[1] for c in launches] == [sched(si) for si in range(n_total)]
+    assert all(c[2] == c[1] for c in launches)  # prepared at the B it launches
 
 
 # ------------------------------------------------------------------------------------------ the j679 replay

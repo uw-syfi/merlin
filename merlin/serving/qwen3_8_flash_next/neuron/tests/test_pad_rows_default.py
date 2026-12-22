@@ -36,6 +36,13 @@ def _engine(ecfg, cfg, mtp=False):
     return e
 
 
+def test_union_pad_rows_is_the_200m_prefill_pools_field():
+    """Off by default and in main's prefill pools; on in every FP8 KV prefill pool (the 200M deployments')."""
+    assert EngineConfig().union_pad_rows is False
+    pools = {n: p for n, p in PROFILES.items() if isinstance(p, PDPrefillProfile)}
+    assert {"PD_PREFILL_4C", "PD_PREFILL_4C_MTP", "PD_PREFILL_4C_MTP_FP8KV_T4096"} <= set(pools)
+    for n, p in pools.items():
+        assert EngineConfig(**p.engine_kwargs()).union_pad_rows is (p.kv_dtype == "fp8"), n
 
 
 def test_main_prefill_pool_keeps_the_unmasked_backs(ks2, cfg):
@@ -63,3 +70,20 @@ def test_main_prefill_pool_keeps_the_unmasked_backs(ks2, cfg):
         assert len(mtp) == (2 * W if on else 1) and all(("seq_end" in s.reads) == on for s in mtp), on
 
 
+def test_pad_rows_gate_follows_the_back(ks2, cfg):
+    """_Builder.pad_rows: with union_pad_rows on for the window union back and off for a window back that is not the
+    union one (its kernels never read seq_end); off without the field (main's prefill pools); on for the served
+    V2.7 back (the T4096 pools)."""
+    kw = dict(PROFILES["PD_PREFILL_4C"].engine_kwargs(), context_buckets=(131072,), granularity="layer")
+    for imp, union in ((dict(), True), (dict(qsa_prefill_attn="auto"), False)):
+        for on in (False, True):
+            ecfg = EngineConfig(**dict(kw, impls=dict(kw["impls"], **imp), union_pad_rows=on))
+            want = union and on
+            assert prog._Builder(ecfg, cfg, "prefill").pad_rows() is want, (imp, on)
+            backs = [s for s in _engine(ecfg, cfg).stage_list(("prefill", 1)) if ".qsa_back" in s.name]
+            assert backs and all(("seq_end" in s.reads) == want for s in backs), (imp, on)
+    served = EngineConfig(**PROFILES["PD_PREFILL_4C_MTP_FP8KV_T4096"].engine_kwargs())
+    assert served.impls["qsa_back"] == "chunk_v27" and served.union_pad_rows
+    assert prog._Builder(served, cfg, "prefill").pad_rows() is True
+    off = EngineConfig(**dict(served.to_dict(), union_pad_rows=False))
+    assert prog._Builder(off, cfg, "prefill").pad_rows() is False

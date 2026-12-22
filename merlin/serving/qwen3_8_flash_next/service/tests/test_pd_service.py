@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import http.client
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,7 @@ class Service:
         e = dict(os.environ, PYTHONPATH=str(ROOT), OMP_NUM_THREADS="1", FLASHNEXT_RANK_THREADS="1",
                  NEURON_RT_VISIBLE_CORES="0-11", FLASHNEXT_FAKE_PD_OPTIONS=json.dumps(options or {}))
         e.update(env or {})
+        self.env = e
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "merlin.serving.qwen3_8_flash_next.service.tests.pd_fake_service",
              "--profile", "AGENTX_PD16", "--host", "127.0.0.1", "--port", str(self.port), "--log-dir",
@@ -91,8 +93,15 @@ class Service:
         finally:
             c.close()
 
-    def router(self, settle=1.5) -> dict:
-        time.sleep(settle)  # the router's statistics reach the frontend every 0.5 s with the leaders' stats
+    def router(self, settle=None) -> dict:
+        """/state once the leaders' statistics caught up: they reach the frontend every 0.5 s (the router's push of
+        the leaders' stats, emitted every 0.5 s unless FLASHNEXT_PD_STATS_PERIOD_S says otherwise: the job driver's
+        wait, pd16_job.state_fresh_s, 1.5 s at the default)."""
+        if settle is None:
+            from merlin.serving.qwen3_8_flash_next.service.pd16_job import state_fresh_s
+
+            settle = state_fresh_s(self.env)
+        time.sleep(settle)
         return self.get("/state")[1]
 
     def stop(self, timeout=120.0) -> int:
@@ -108,25 +117,58 @@ class Service:
             self.out.close()
 
 
+def rank_dirs(svc) -> list[str]:
+    """Every rank's working folder (/proc/<pid>/cwd of provenance.json's rank pids) and their folder: one fresh
+    qfn_r<rank>_* folder per rank, all inside the supervisor's qfn_svc_* folder under TMPDIR (plan 145)."""
+    prov = json.loads((svc.log_dir / "service" / "provenance.json").read_text())
+    ranks = [(r, pid) for g in prov["replicas"] for r, pid in enumerate(g["rank_pids"])]
+    dirs = [os.readlink(f"/proc/{pid}/cwd") for _, pid in ranks]
+    assert len(set(dirs)) == len(dirs) == 12, dirs
+    assert all(os.path.basename(d).startswith(f"qfn_r{r}_") for (r, _), d in zip(ranks, dirs)), dirs
+    roots = {os.path.dirname(d) for d in dirs}
+    assert len(roots) == 1, roots
+    root = roots.pop()
+    assert os.path.basename(root).startswith("qfn_svc_") and os.path.dirname(root) == tempfile.gettempdir(), root
+    return dirs + [root]
+
+
 def prompt_of(seed, n):
     rnd = random.Random(seed)
     return [rnd.randrange(100, 50000) for _ in range(n)]
 
 
-@pytest.fixture(scope="module", params=["sync", "async", "async-prefilled"])
+@pytest.fixture(scope="module", params=["sync", "async", "async-prefilled", "async-prefilled-lookahead",
+                                        "async-prefilled-lookahead-reader",
+                                        "async-soft-lookahead-reader-slab", "async-soft-lookahead-reader-slab-ring"])
 def service(tmp_path_factory, request):
     """One service per hand-off mode: the synchronous one and FLASHNEXT_PD_ASYNC_HANDOFF=1 (imports in rounds inside
     the decode steps, exports read back inside the next prefill step), the latter also with
-    FLASHNEXT_PD_ANNOUNCE=prefilled (job C's: the decode pool hears of a request once its prompt is done); the tests
-    below hold for all three."""
-    mode, _, announce = request.param.partition("-")
+    FLASHNEXT_PD_ANNOUNCE=prefilled (job C's: the decode pool hears of a request once its prompt is done), and that
+    under plan 68's one-step-lookahead decode loop (pd_decode_lookahead: the decode engine "runs the chain"), and that
+    with plan 97's leader inbox reader thread (FLASHNEXT_INBOX_READER=1); and plan
+    121's prompt slab (FLASHNEXT_PROMPT_SLAB=1: prompts by reference) under the soft announce (a hint at arrival, the
+    announce at "prefilled"), the decode lookahead and the reader; and with it plan 121's shared-memory ring
+    (FLASHNEXT_SHM_RING=exchange,agree,cdll, the served binding: every pool's exchange and the prefill export agree,
+    cross-checked through Gloo every 8 exchanges); the tests below hold for all seven."""
+    mode, *rest = request.param.split("-")
+    announce = "prefilled" if "prefilled" in rest else "soft" if "soft" in rest else ""
+    lookahead = "lookahead" in rest
+    reader = "reader" in rest
+    slab = "slab" in rest
+    ring = "ring" in rest
     gc_sync = "2,3" if announce else ""  # job C's variant also collects in step with the pool (pd_rank.SyncGc)
-    svc = Service(tmp_path_factory.mktemp("pd_service"), options=dict(arena_units=48),
+    svc = Service(tmp_path_factory.mktemp("pd_service"), options=dict(arena_units=48, lookahead=lookahead),
                   env=dict(FLASHNEXT_PD_ASYNC_HANDOFF="1" if mode == "async" else "0",
-                           FLASHNEXT_PD_ANNOUNCE=announce or "arrival", FLASHNEXT_PD_GC_SYNC=gc_sync))
-    svc.mode, svc.announce, svc.gc_sync = mode, announce or "arrival", gc_sync
+                           FLASHNEXT_PD_ANNOUNCE=announce or "arrival", FLASHNEXT_PD_GC_SYNC=gc_sync,
+                           FLASHNEXT_INBOX_READER="1" if reader else "0",
+                           FLASHNEXT_PROMPT_SLAB="1" if slab else "0",
+                           FLASHNEXT_SHM_RING="exchange,agree,cdll" if ring else "0",
+                           FLASHNEXT_SHM_RING_CHECK_EVERY="8"))
+    svc.mode, svc.announce, svc.gc_sync, svc.lookahead = mode, announce or "arrival", gc_sync, lookahead
+    svc.reader, svc.slab, svc.ring = reader, slab, ring
     try:
         svc.wait_ready()
+        svc.rank_dirs = rank_dirs(svc)
         yield svc
     finally:
         code = svc.stop()
@@ -134,6 +176,9 @@ def service(tmp_path_factory, request):
         # every rank exited with the supervisor (prctl death signal + group stop): nothing of the tree remains
         out = subprocess.run(["pgrep", "-s", str(svc.proc.pid)], capture_output=True, text=True).stdout.split()
         assert not out, out
+        # nor of the ranks' working folders (the ranks end on SIGTERM; the supervisor removes its folder of them)
+        left = [d for d in getattr(svc, "rank_dirs", []) if os.path.exists(d)]
+        assert not left, left
 
 
 def test_config_reports_the_pools(service):
@@ -159,6 +204,8 @@ def test_config_reports_the_pools(service):
     else:
         assert dec["pd"]["async_handoff"] is None and "async" not in dec["pd_selftest"]
         assert all(p["pd"]["async_handoff"] is None and "async" not in p["pd_selftest"] for p in pre)
+    assert dec["pd"]["lookahead"] is service.lookahead  # plan 68: the decode loop, and its start-up self-test
+    assert (dec.get("lookahead_selftest") or {}).get("ok") is (True if service.lookahead else None)
 
 
 def test_concurrent_requests_are_exact(service):
@@ -185,8 +232,95 @@ def test_concurrent_requests_are_exact(service):
         assert d["latency_ms"]["import_step_ms"].get("n", 0) == 0
     else:
         assert "async_handoff" not in d and d["latency_ms"]["import_step_ms"].get("n", 0) > 0
+    if service.lookahead:  # every decode step launched under the previous one's host work, none synchronously
+        la = d["lookahead"]
+        assert la["overlap"]["fallback"] == 0 and la["overlap"]["ahead"] >= d["pd"]["decode_steps"] > 0, la
+        assert la["prepare"]["launches"] == d["pd"]["decode_steps"] and la["prepare"]["unprepared"] == 0, la
+    else:
+        assert "lookahead" not in d
 
 
+def test_prompts_travel_through_the_slab(service):
+    """Plan 121 stage 2a: with FLASHNEXT_PROMPT_SLAB=1 every rank attached the slab (its header checked before the
+    warm-up), every request's prompt went by reference (none inline), the outputs are exact, and every retired
+    request's region is held for reuse; without it, no slab anywhere."""
+    pools = service.get("/state")[1]["replicas"][0]["ready"]["pools"]
+    for name, info in pools.items():
+        sl = info["pd"]["prompt_slab"]
+        assert (sl is not None) is service.slab, (name, sl)
+        if sl is not None:
+            assert sl["bytes"] == 2 * 2**30 and sl["unit"] == 4096 and sl["version"] == 1, sl
+    before = service.router()["replicas"][0]["stats"]["router"].get("prompt_slab")
+    assert (before is not None) is service.slab
+    # (not a 1-token prompt with an import: the router's n-gram context [t0] differs from the export's [eos, t0] and
+    # the decode pool refuses the record, with or without the slab)
+    reqs = [(f"sl{i}", prompt_of(1100 + i, n), m) for i, n, m in ((0, 11_000, 3), (1, 2, 2), (2, 2049, 9))]
+    with ThreadPoolExecutor(len(reqs)) as ex:
+        outs = list(ex.map(lambda a: service.generate(*a, timeout=240), reqs))
+    assert [o[0] for o in outs] == [pd_expected(p, m) for _, p, m in reqs]
+    if not service.slab:
+        return
+    after = service.router()["replicas"][0]["stats"]["router"]["prompt_slab"]
+    assert after["puts"] - before["puts"] == len(reqs) and after["inline"] == 0, (before, after)
+    assert after["put_tokens"] - before["put_tokens"] == 11_000 + 2 + 2049
+    assert after["frees"] == after["puts"] and after["held"] + after["reused"] == after["frees"], after
+
+
+def test_pools_exchange_through_the_shm_ring(service):
+    """Plan 121 step 1: with FLASHNEXT_SHM_RING=exchange,agree,cdll every pool attached its ring, passed the self-test
+    against Gloo (64 payloads over the ring's end, 64 agrees) and serves through it: the outputs are exact, every rank
+    of every pool consumed the same messages (the Gloo cross-checks every 8 exchanges passed) and the prefill pools'
+    export agrees went through it; without the flag, no ring anywhere."""
+    reqs = [(f"rg{i}", prompt_of(1300 + i, n), m) for i, n, m in ((0, 9000, 5), (1, 40, 3), (2, 3000, 8), (3, 700, 2))]
+    with ThreadPoolExecutor(len(reqs)) as ex:
+        outs = list(ex.map(lambda a: service.generate(*a, timeout=240), reqs))
+    assert [o[0] for o in outs] == [pd_expected(p, m) for _, p, m in reqs]
+    rep = service.router()["replicas"][0]
+    for name in ("prefill0", "prefill1", "decode"):
+        info = rep["ready"]["pools"][name]["pd"]["shm_ring"]
+        st = rep["stats"]["pools"][name].get("shm_ring")
+        if not service.ring:
+            assert info is None and st is None, (name, info, st)
+            continue
+        assert info["transport"] == "ring" and info["parts"] == ["agree", "exchange"], (name, info)
+        assert info["binding"] == st["binding"] == "cdll", (name, info, st)
+        assert info["self_test"]["ok"] and info["self_test"]["payloads"] == 64 and info["build"]["sha256"], info
+        assert st["messages"] > 0 and st["checks"] > 0 and st["check_every"] == 8, (name, st)
+        if name != "decode":  # export2's agree (the stub's async hand-off)
+            assert st["agrees"] > 0, (name, st)
+
+
+def test_a_host_without_a_compiler_serves_on_the_fallbacks(tmp_path):
+    """Plans 114 and 121 on a host that cannot build the native libraries ($CXX names a missing compiler), with the
+    served deployment's native host paths (native tries and tiers, rings for exchange and agree, the slab): the
+    service still starts. Every rank falls back with one log line (the rings to Gloo by the pool's vote, the tries and
+    tiers to their exact Python twins), every pool's ready info and the supervisor's ready line name the fallback,
+    and the outputs are exact."""
+    svc = Service(tmp_path, options=dict(arena_units=48),
+                  env=dict(FLASHNEXT_NATIVE_TRIE="dec,tier", FLASHNEXT_SHM_RING="exchange,agree,cdll",
+                           FLASHNEXT_PROMPT_SLAB="1", FLASHNEXT_EXCH_HDR_NP="1", CXX="/nonexistent/g++",
+                           FLASHNEXT_NATIVE_DIR=str(tmp_path / "native")))
+    try:
+        svc.wait_ready()
+        reqs = [(f"nc{i}", prompt_of(1500 + i, n), m) for i, n, m in ((0, 3000, 5), (1, 40, 3))]
+        with ThreadPoolExecutor(len(reqs)) as ex:
+            outs = list(ex.map(lambda a: svc.generate(*a, timeout=240), reqs))
+        assert [o[0] for o in outs] == [pd_expected(p, m) for _, p, m in reqs]
+        pools = svc.router()["replicas"][0]["ready"]["pools"]
+        for name in ("prefill0", "prefill1", "decode"):
+            pd = pools[name]["pd"]
+            assert pd["shm_ring"]["transport"] == "gloo", (name, pd["shm_ring"])
+            nat = pd["native_trie" if name == "decode" else "native_tier"]
+            assert nat["backend"] == "py" and "/nonexistent/g++" in nat["fallback"], (name, nat)
+        out = svc.output()
+        for name in ("prefill0", "prefill1", "decode"):
+            line = next(x for x in out.splitlines() if f"{name} (" in x and ") ready: " in x)
+            assert "FALLBACK shm ring -> Gloo" in line and "-> Python" in line, line
+        assert out.count("native trie: FALLBACK to the Python tries") == 4, out[-3000:]  # the decode pool's ranks
+        assert out.count("native tier: FALLBACK to the Python tiers") == 8, out[-3000:]  # the prefill pools' ranks
+    finally:
+        code = svc.stop()
+        assert code == lifecycle.EXIT_OK, (code, svc.output()[-3000:])
 
 
 def test_pools_report_their_gc_pauses(service):
@@ -255,11 +389,67 @@ def test_client_disconnect_cancels_and_frees(service):
     assert toks == pd_expected(prompt_of(601, 100), 5)
 
 
-def test_a_hung_pool_fails_the_whole_service(tmp_path):
+def test_prompts_larger_than_the_inbox_pipe_are_exact(service):
+    """Records larger than the leader inbox's 64 KiB pipe (11,000 token ids: ~66 kB of JSON; the feeder blocks
+    mid-record until the leader reads), a burst of them with short ones between, and an early finish."""
+    reqs = [(f"big{i}", prompt_of(800 + i, 11_000 if i % 2 == 0 else 400), 1 if i == 3 else 4) for i in range(6)]
+    with ThreadPoolExecutor(len(reqs)) as ex:
+        outs = list(ex.map(lambda a: service.generate(*a, timeout=240), reqs))
+    for (rid, p, m), (toks, reason) in zip(reqs, outs):
+        assert toks == pd_expected(p, m) and reason == "length", rid
+    router = service.router()["replicas"][0]["stats"]["router"]
+    assert router["inflight"] == 0 and router["arena"]["used_units"] == 0, router
+
+
+def test_leaders_report_their_inbox(service):
+    """Plan 97: every pool leader counts its inbox drains (stats arena_io.inbox; ready pd.inbox names the mode: poll,
+    or the reader thread under FLASHNEXT_INBOX_READER=1): every record it drained was parsed and counted by op, none
+    is left upstream or in a reader's buffer once the service is idle, and every prefill step-trace row carries the
+    drains since the previous row."""
+    reqs = [(f"ib{i}", prompt_of(900 + i, 1200), 6) for i in range(8)]  # concurrent: both prefill pools get some
+    with ThreadPoolExecutor(len(reqs)) as ex:
+        outs = list(ex.map(lambda a: service.generate(*a), reqs))
+    assert [o[0] for o in outs] == [pd_expected(p, m) for _, p, m in reqs]
+    rep = service.router()["replicas"][0]
+    mode = "reader" if service.reader else "poll"
+    for name in ("prefill0", "prefill1", "decode"):
+        assert rep["ready"]["pools"][name]["pd"]["inbox"] == dict(
+            mode=mode, step_bytes=16 << 20 if service.reader else None)
+        ib = rep["stats"]["pools"][name]["arena_io"]["inbox"]
+        assert ib["mode"] == mode and ib["records"] > 0 and sum(ib["ops"].values()) == ib["records"], (name, ib)
+        assert ib["q_now"] == 0 and ib["drains"] >= rep["stats"]["pools"][name]["steps"]["total"], (name, ib)
+        assert ib["ops"].get("import" if name == "decode" else "new", 0) > 0, (name, ib)
+        if service.reader:
+            assert ib["read"] == ib["records"] and ib["buffered"] == 0 and ib["error"] is None, (name, ib)
+        else:
+            assert "read" not in ib, (name, ib)
+        if name == "decode":  # every decode step's row carries the fields too (the import queues as sched_waiting)
+            tr = rep["stats"]["pools"][name]["step_trace"]
+            assert tr and all("inbox_n" in r and type(r["sched_waiting"]) is int for r in tr), tr[-3:]
+            continue
+        assert ib["ops"].get("export", 0) > 0, (name, ib)
+        tr = rep["stats"]["pools"][name]["step_trace"]
+        assert tr and all(r["inbox_drains"] >= 1 and r["inbox_n"] >= 0 and "inbox_q" in r for r in tr), tr[-3:]
+        assert sum(r["inbox_n"] for r in tr) <= ib["records"] and any(r["inbox_n"] for r in tr), tr[-3:]
+        assert all((r["inbox_buf"] is None) is (not service.reader) for r in tr), tr[-3:]
+        assert all(type(r["sched_waiting"]) is int and r["sched_waiting"] >= 0 for r in tr), tr[-3:]
+        assert tr[-1]["sched_waiting"] == 0  # idle: nothing left unadmitted
+
+
+@pytest.mark.parametrize("ring", [False, True])
+def test_a_hung_pool_fails_the_whole_service(tmp_path, ring):
+    """A decode rank that never returns from its decode step (rank 1; its leader then waits in the step's collective):
+    at FLASHNEXT_PD_POOL_STALL_S the router takes a stall dump (the pools' state and the supervisor's rank dump: every
+    rank's flight record and faulthandler stack, written under service/stalls/ and service/stacks/) without failing;
+    at FLASHNEXT_PD_POOL_KILL_S (default: past the ranks' NRT execution timeout, so that a hung NEFF times out and is
+    named first) a second dump, then the service fails. The same with plan 121's ring (the other ranks then wait in
+    the ring's futex sleeps, not in Gloo)."""
     svc = Service(tmp_path, options=dict(hang=dict(pool="decode", rank=1, after=3)),
-                  env=dict(FLASHNEXT_PD_POOL_STALL_S="4"))
+                  env=dict(FLASHNEXT_PD_POOL_STALL_S="4", FLASHNEXT_PD_POOL_KILL_S="10", FLASHNEXT_STALL_PYSPY="0",
+                           FLASHNEXT_SHM_RING="exchange,agree,cdll" if ring else "0"))
     try:
         svc.wait_ready()
+        dirs = rank_dirs(svc)
         with ThreadPoolExecutor(1) as ex:
             fut = ex.submit(lambda: svc.generate("h", prompt_of(700, 200), 50, timeout=60))
             code = svc.proc.wait(60)
@@ -267,7 +457,30 @@ def test_a_hung_pool_fails_the_whole_service(tmp_path):
                 fut.result()
         out = svc.output()
         assert code == lifecycle.EXIT_INTERNAL, (code, out[-3000:])
+        assert not [d for d in dirs if os.path.exists(d)]  # a failed service removes its ranks' folders too
         assert "pool decode (decode) leader silent" in out, out[-3000:]
+        assert "watchdog: silent pool dump at 4s, fail at 10s" in out, out[-3000:]
+        i1, i2 = out.index("router: stall dump 1 ("), out.index("router: stall dump 2 (")
+        assert "fail at 10s" in out[i1:i2] and "failing (limit 10s)" in out[i2:], out[i1:i1 + 600]
+        assert out.index("FATAL") > i2  # both dumps before the service fails
+        sdir = svc.log_dir / "service"
+        dumps = [json.loads((sdir / "stalls" / f"stall_{n}.json").read_text()) for n in (1, 2)]
+        for d in dumps:
+            fl = {(r["pool"], r["rank"]): r for r in d["flight"]}
+            assert len(fl) == 12 and all(r["pid"] > 0 for r in fl.values())  # 3 pools x 4 ranks
+            hung = fl[("decode", 1)]
+            assert hung["stage"] == "decode" and hung["note"].startswith("reqs ") and hung["stage_age_s"] >= 3.0, hung
+            # the first dump comes at the first watchdog tick past the 4 s stall limit, but the router records the
+            # heartbeat age rounded to 0.1 s: an age in (4.0, 4.05) reads 4.0
+            assert d["router"]["pools"]["decode"]["heartbeat_age_s"] >= 4.0 and d["router"]["reason"].startswith(
+                "pool decode (decode) leader silent")
+            assert d["stacks"]["pyspy"] in ("off", "not on PATH")
+            assert sum(1 for r in d["stacks"]["ranks"] if r.get("stack_bytes")) == 12, d["stacks"]
+        stacks = (sdir / "stacks" / "decode_r1.txt").read_text()
+        assert stacks.count("=== stack dump: stall dump") == 2 and " in wrapped" in stacks, stacks[-2000:]
+        assert "stacks 12/12 live ranks" in out, out[-3000:]
+        fail = json.loads((sdir / "failure.json").read_text())
+        assert fail["ranks"]["file"].endswith("stall_2.json") and fail["ranks"]["stacks_dumped"] == 12
     finally:
         svc.stop()
 
@@ -411,3 +624,115 @@ def pd_arena_unit() -> int:
     from merlin.serving.qwen3_8_flash_next.service.pd_arena import UNIT
 
     return UNIT
+
+
+def _served_pools(svc, tag: str, n: int = 6, base: int = 800) -> dict:
+    """n concurrent requests (spread over both prefill pools by the router's least-queued rule), outputs exact; then
+    the pools' statistics from /state."""
+    reqs = {f"{tag}{i}": prompt_of(base + i, 600 + 150 * i) for i in range(n)}
+    with ThreadPoolExecutor(n) as ex:
+        got = dict(zip(reqs, ex.map(lambda kv: svc.generate(kv[0], kv[1], 8), reqs.items())))
+    for rid, p in reqs.items():
+        assert got[rid] == (pd_expected(p, 8), "length"), rid
+    return svc.router()["replicas"][0]["stats"]["pools"]
+
+
+def test_the_deployments_rank_switches_reach_the_ranks(tmp_path):
+    """The served pattern (profiles.RANK_ENV, supervisor.rank_env): a deployment that sets its rank switches as fields,
+    with none of their variables in the service's environment, serves as those variables would. The router announces
+    softly (its own field), the decode pool runs the async hand-off's lookahead loop, the pools' leaders emit their
+    statistics at the deployment's periods, and the service's own FLASHNEXT_PD_GC_SYNC overrides the deployment's
+    gc_sync. Provenance records what the ranks got. Outputs exact."""
+    from merlin.serving.qwen3_8_flash_next.service.profiles import RANK_ENV
+
+    assert not any(os.environ.get(k) for _, k in RANK_ENV), "the test's environment sets a rank switch"
+    dep = dict(announce="soft", async_handoff=True, gc_sync=[2, 3], stats_period_s=[1.0, 2.0])
+    svc = Service(tmp_path, options=dict(arena_units=48, lookahead=True, deployment=dep),
+                  env=dict(FLASHNEXT_PD_GC_SYNC="4,5"))
+    try:
+        svc.wait_ready()
+        rep = svc.get("/state")[1]["replicas"][0]
+        assert rep["ready"]["announce"] == "soft", rep["ready"].keys()
+        assert {n: p["pd"]["stats_period_s"] for n, p in rep["ready"]["pools"].items()} == dict(
+            prefill0=1.0, prefill1=1.0, decode=2.0)
+        pools = _served_pools(svc, "rk", base=950)
+        assert pools["decode"]["lookahead"]["on"] is True, pools["decode"].keys()
+        assert {n: pools[n]["gc"]["sync_every"] for n in ("prefill0", "prefill1", "decode")} == dict(
+            prefill0=4, prefill1=4, decode=5)
+        prov = json.loads((svc.log_dir / "service" / "provenance.json").read_text())
+        assert prov["rank_env"] == dict(FLASHNEXT_PD_ANNOUNCE="soft", FLASHNEXT_PD_ASYNC_HANDOFF="1",
+                                        FLASHNEXT_PD_GC_SYNC="4,5", FLASHNEXT_PD_STATS_PERIOD_S="1,2"), prov["rank_env"]
+        assert not any(k in prov["env"] for k in ("FLASHNEXT_PD_ANNOUNCE", "FLASHNEXT_PD_ASYNC_HANDOFF"))
+    finally:
+        code = svc.stop()
+        assert code == lifecycle.EXIT_OK, (code, svc.output()[-3000:])
+
+
+@pytest.mark.parametrize("loop", ["plain", "diag", "lookahead"])
+def test_stats_period_is_per_pool(tmp_path, loop):
+    """Plan 116 (item 4): FLASHNEXT_PD_STATS_PERIOD_S=1,2: the prefill pools' leaders emit their statistics every 1 s
+    and the decode pool's every 2 s instead of every 0.5 s, from the plain serve loops, the FLASHNEXT_CPU_DIAG loops
+    or (decode) the lookahead's background(); each pool's ready info states its period. Seen at /state while idle: every emit carries a new GC count
+    (FLASHNEXT_PD_GC_SYNC: a young collection every iteration). Requests are served
+    exactly, and the harness's wait (pd16_job.state_fresh_s: 3 s) reads the decode pool's final counters."""
+    la = loop == "lookahead"
+    env = dict(FLASHNEXT_PD_ASYNC_HANDOFF="1" if la else "0", FLASHNEXT_PD_ANNOUNCE="prefilled",
+               FLASHNEXT_PD_GC_SYNC="2,3", FLASHNEXT_PD_STATS_PERIOD_S="1,2")
+    if loop.endswith("diag"):
+        env.update(FLASHNEXT_CPU_DIAG="1")
+    svc = Service(tmp_path, options=dict(arena_units=48, lookahead=la), env=env)
+    try:
+        svc.wait_ready()
+        rep = svc.get("/state")[1]["replicas"][0]
+        assert {n: p["pd"]["stats_period_s"] for n, p in rep["ready"]["pools"].items()} == dict(
+            prefill0=1.0, prefill1=1.0, decode=2.0), rep["ready"]["pools"].keys()
+
+        def pools_now():  # each pool's latest statistics at /state (None until its leader's first emit is pushed)
+            return ((svc.get("/state")[1]["replicas"][0].get("stats") or {}).get("pools") or {})
+
+        t0 = time.monotonic()
+        while not all(pools_now().get(n) for n in ("prefill0", "prefill1", "decode")):
+            assert time.monotonic() - t0 < 30, pools_now()
+            time.sleep(0.1)
+        seen, t0 = dict(prefill0=set(), prefill1=set(), decode=set()), time.monotonic()
+        while time.monotonic() - t0 < 6.0:
+            pools = pools_now()
+            for n, v in seen.items():
+                v.add(pools[n]["gc"]["n"])
+            time.sleep(0.05)
+        n_seen = {n: len(v) for n, v in seen.items()}
+        # at most one value per emit (the router pushes the latest): in 6 s <= 4 decode and <= 7 prefill values (every
+        # 0.5 s: ~12 each on a quiet host); at least one new one (a loaded host stretches the leaders' iterations)
+        assert 2 <= n_seen["decode"] <= 5 and all(2 <= n_seen[n] <= 9 for n in ("prefill0", "prefill1")), n_seen
+        before = svc.router()["replicas"][0]["stats"]["pools"]["decode"]["requests"]["finished"]
+        pools = _served_pools(svc, "sp", base=1000)
+        assert pools["decode"]["requests"]["finished"] == before + 6, pools["decode"]["requests"]
+        assert pools["decode"]["lookahead"]["on"] is True if la else "lookahead" not in pools["decode"]
+        assert svc.env["FLASHNEXT_PD_STATS_PERIOD_S"] == "1,2"
+    finally:
+        code = svc.stop()
+        assert code == lifecycle.EXIT_OK, (code, svc.output()[-3000:])
+    logs = [(tmp_path / "service.out").read_text()] + [f.read_text() for f in (tmp_path / "logs").rglob("*.log")]
+    for period, leaders in (("1", 2), ("2", 1)):  # the prefill pools' leaders, the decode pool's
+        assert sum(t.count(f"stats: emitted every {period} s (FLASHNEXT_PD_STATS_PERIOD_S)") for t in logs) == leaders
+    assert loop.endswith("diag") == (tmp_path / "logs" / "service" / "cpu_diag" / "decode_r0.jsonl").exists()
+
+
+def test_supervisor_gc_freeze_runs_before_serving(tmp_path):
+    """Plan 116 (item 6): FLASHNEXT_SUPERVISOR_GC=freeze: at ready, before the frontend answers its first request
+    (503 until then: no stream and no router request exists at the freeze), the supervisor collects and freezes its
+    start-up heap once and sets the generation-2 threshold to 100; the log has the freeze before "service ready";
+    provenance.json records it; requests are served exactly."""
+    svc = Service(tmp_path, options=dict(arena_units=48), env=dict(FLASHNEXT_SUPERVISOR_GC="freeze"))
+    try:
+        svc.wait_ready()
+        prov = json.loads((tmp_path / "logs" / "service" / "provenance.json").read_text())
+        g = prov["supervisor_gc"]
+        assert g["mode"] == "freeze" and "skipped" not in g and g["frozen"] > 0 and g["streams"] == g["requests"] == 0
+        assert g["threshold"][2] == 100 and g["threshold"][:2] == g["threshold_was"][:2], g
+        _served_pools(svc, "sg", base=1100)
+        out = svc.output()
+        assert out.count("supervisor gc: ") == 1 and out.index("supervisor gc: ") < out.index("service ready after")
+    finally:
+        code = svc.stop()
+        assert code == lifecycle.EXIT_OK, (code, (tmp_path / "service.out").read_text()[-3000:])

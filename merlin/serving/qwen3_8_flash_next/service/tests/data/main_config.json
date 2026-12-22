@@ -1,0 +1,576 @@
+{
+ "source": "origin/main 51d52440 (#165): PROFILES[name].config_json()",
+ "profiles": {
+  "AGENTX_2CHIP": {
+   "profile": "AGENTX_2CHIP",
+   "model": "Qwen/Qwen3.8-Flash-Next-FP8",
+   "layers": 48,
+   "replicas": 1,
+   "cores": 8,
+   "attn_dp": 1,
+   "attn_tp": 8,
+   "gdn_tp": 8,
+   "moe_ep": 8,
+   "moe_tp": 1,
+   "moe_dispatch": "all_gather",
+   "granularity": "layer",
+   "tp_collective": "reduce_scatter_all_gather",
+   "num_blocks": 11777,
+   "num_slots": 24,
+   "context_buckets": [
+    16384,
+    65536,
+    131072,
+    262144
+   ],
+   "decode_buckets": [
+    4,
+    8,
+    16
+   ],
+   "prefill_buckets": [
+    512,
+    1024
+   ],
+   "max_batch_tokens": 1024,
+   "draft_tokens": 0,
+   "decode_before_prefill": true,
+   "max_prefill_chunks_per_group": 1,
+   "max_context": 262144,
+   "prefix_cache": true,
+   "block_size": 32,
+   "kv_shards": 4,
+   "kv_tokens_per_group": 1507328,
+   "snapshot_bank": 24,
+   "big_prefill": {
+    "1024": [
+     16384,
+     65536,
+     131072
+    ]
+   },
+   "max_num_seqs": 16,
+   "sample_top_k_max": 64,
+   "weight_dtype": "fp8-checkpoint",
+   "activation_dtype": "bf16",
+   "kv_dtype": "bf16",
+   "chips": 2,
+   "bench_concurrency": 16,
+   "tp": 8,
+   "dp": 1,
+   "ep": 8,
+   "gdn_state_dtype": "fp32",
+   "ple_table": "host",
+   "decode_granularity": "block"
+  },
+  "AGENTX_PD16_COLOC": {
+   "profile": "AGENTX_PD16_COLOC",
+   "model": "Qwen/Qwen3.8-Flash-Next-FP8",
+   "layers": 48,
+   "replicas": 8,
+   "cores": 64,
+   "attn_dp": 1,
+   "attn_tp": 8,
+   "gdn_tp": 8,
+   "moe_ep": 8,
+   "moe_tp": 1,
+   "moe_dispatch": "all_gather",
+   "granularity": "layer",
+   "tp_collective": "reduce_scatter_all_gather",
+   "num_blocks": 11777,
+   "num_slots": 24,
+   "context_buckets": [
+    16384,
+    65536,
+    131072,
+    262144
+   ],
+   "decode_buckets": [
+    4,
+    8,
+    16
+   ],
+   "prefill_buckets": [
+    512,
+    1024
+   ],
+   "max_batch_tokens": 1024,
+   "draft_tokens": 0,
+   "decode_before_prefill": true,
+   "max_prefill_chunks_per_group": 1,
+   "max_context": 262144,
+   "prefix_cache": true,
+   "block_size": 32,
+   "kv_shards": 4,
+   "kv_tokens_per_group": 1507328,
+   "snapshot_bank": 24,
+   "big_prefill": {
+    "1024": [
+     16384,
+     65536,
+     131072
+    ]
+   },
+   "max_num_seqs": 16,
+   "sample_top_k_max": 64,
+   "weight_dtype": "fp8-checkpoint",
+   "activation_dtype": "bf16",
+   "kv_dtype": "bf16",
+   "chips": 16,
+   "bench_concurrency": 144,
+   "tp": 8,
+   "dp": 1,
+   "ep": 8,
+   "gdn_state_dtype": "fp32",
+   "ple_table": "host",
+   "decode_granularity": "block",
+   "pools": [
+    {
+     "name": "replica0",
+     "role": "colocated",
+     "chips": [
+      0,
+      1
+     ],
+     "world": 8,
+     "instances": 1,
+     "tp": 8,
+     "dp": 1,
+     "ep": 8,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 1507328,
+     "host_kv_bytes": 8589934592,
+     "draft_tokens": 0
+    },
+    {
+     "name": "replica1",
+     "role": "colocated",
+     "chips": [
+      2,
+      3
+     ],
+     "world": 8,
+     "instances": 1,
+     "tp": 8,
+     "dp": 1,
+     "ep": 8,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 1507328,
+     "host_kv_bytes": 8589934592,
+     "draft_tokens": 0
+    },
+    {
+     "name": "replica2",
+     "role": "colocated",
+     "chips": [
+      4,
+      5
+     ],
+     "world": 8,
+     "instances": 1,
+     "tp": 8,
+     "dp": 1,
+     "ep": 8,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 1507328,
+     "host_kv_bytes": 8589934592,
+     "draft_tokens": 0
+    },
+    {
+     "name": "replica3",
+     "role": "colocated",
+     "chips": [
+      6,
+      7
+     ],
+     "world": 8,
+     "instances": 1,
+     "tp": 8,
+     "dp": 1,
+     "ep": 8,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 1507328,
+     "host_kv_bytes": 8589934592,
+     "draft_tokens": 0
+    },
+    {
+     "name": "replica4",
+     "role": "colocated",
+     "chips": [
+      8,
+      9
+     ],
+     "world": 8,
+     "instances": 1,
+     "tp": 8,
+     "dp": 1,
+     "ep": 8,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 1507328,
+     "host_kv_bytes": 8589934592,
+     "draft_tokens": 0
+    },
+    {
+     "name": "replica5",
+     "role": "colocated",
+     "chips": [
+      10,
+      11
+     ],
+     "world": 8,
+     "instances": 1,
+     "tp": 8,
+     "dp": 1,
+     "ep": 8,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 1507328,
+     "host_kv_bytes": 8589934592,
+     "draft_tokens": 0
+    },
+    {
+     "name": "replica6",
+     "role": "colocated",
+     "chips": [
+      12,
+      13
+     ],
+     "world": 8,
+     "instances": 1,
+     "tp": 8,
+     "dp": 1,
+     "ep": 8,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 1507328,
+     "host_kv_bytes": 8589934592,
+     "draft_tokens": 0
+    },
+    {
+     "name": "replica7",
+     "role": "colocated",
+     "chips": [
+      14,
+      15
+     ],
+     "world": 8,
+     "instances": 1,
+     "tp": 8,
+     "dp": 1,
+     "ep": 8,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 1507328,
+     "host_kv_bytes": 8589934592,
+     "draft_tokens": 0
+    }
+   ]
+  },
+  "AGENTX_PD16": {
+   "profile": "AGENTX_PD16",
+   "model": "Qwen/Qwen3.8-Flash-Next-FP8",
+   "layers": 48,
+   "weight_dtype": "fp8-checkpoint",
+   "activation_dtype": "bf16",
+   "kv_dtype": "bf16",
+   "gdn_state_dtype": "fp32",
+   "ple_table": "host",
+   "chips": 16,
+   "cores": 64,
+   "replicas": 1,
+   "max_context": 262144,
+   "bench_concurrency": 144,
+   "prefix_cache": true,
+   "block_size": 32,
+   "tp": 4,
+   "dp": 8,
+   "ep": 32,
+   "kv_shards": 2,
+   "prefill_buckets": [
+    2048
+   ],
+   "decode_buckets": [
+    8
+   ],
+   "context_buckets": [
+    16384,
+    65536,
+    131072,
+    262144
+   ],
+   "max_num_seqs": 8,
+   "kv_tokens_per_group": 1759936,
+   "sample_top_k_max": 20,
+   "draft_tokens": 2,
+   "mtp_draft_tokens": 2,
+   "mtp_al": 2.06,
+   "disaggregated": true,
+   "first_token": "decode",
+   "arena_bytes": 20000000000,
+   "pools": [
+    {
+     "name": "prefill0",
+     "role": "prefill",
+     "chips": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "world": 16,
+     "instances": 1,
+     "engine": "PD_PREFILL_4C_MTP@AGENTX_PD16.prefill0",
+     "tp": 4,
+     "dp": 4,
+     "ep": 16,
+     "kv_shards": 2,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 524288,
+     "host_kv_bytes": 22548578304,
+     "draft_tokens": 0,
+     "sample_k": 64,
+     "prefill_buckets": [
+      2048
+     ],
+     "decode_buckets": [
+      4
+     ],
+     "context_buckets": [
+      16384,
+      65536,
+      131072,
+      262144
+     ]
+    },
+    {
+     "name": "prefill1",
+     "role": "prefill",
+     "chips": [
+      4,
+      5,
+      6,
+      7
+     ],
+     "world": 16,
+     "instances": 1,
+     "engine": "PD_PREFILL_4C_MTP@AGENTX_PD16.prefill1",
+     "tp": 4,
+     "dp": 4,
+     "ep": 16,
+     "kv_shards": 2,
+     "max_num_seqs": 16,
+     "kv_tokens_per_group": 524288,
+     "host_kv_bytes": 22548578304,
+     "draft_tokens": 0,
+     "sample_k": 64,
+     "prefill_buckets": [
+      2048
+     ],
+     "decode_buckets": [
+      4
+     ],
+     "context_buckets": [
+      16384,
+      65536,
+      131072,
+      262144
+     ]
+    },
+    {
+     "name": "decode",
+     "role": "decode",
+     "chips": [
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+     ],
+     "world": 32,
+     "instances": 1,
+     "engine": "PD_DECODE_8C@AGENTX_PD16.decode",
+     "tp": 4,
+     "dp": 8,
+     "ep": 32,
+     "kv_shards": 2,
+     "max_num_seqs": 8,
+     "kv_tokens_per_group": 1759936,
+     "host_kv_bytes": 0,
+     "draft_tokens": 2,
+     "sample_k": 20,
+     "prefill_buckets": [
+      512
+     ],
+     "decode_buckets": [
+      8
+     ],
+     "context_buckets": [
+      16384,
+      65536,
+      131072,
+      262144
+     ]
+    }
+   ]
+  },
+  "PD_PREFILL_4C": {
+   "profile": "PD_PREFILL_4C",
+   "model": "Qwen/Qwen3.8-Flash-Next-FP8",
+   "layers": 48,
+   "replicas": 1,
+   "cores": 16,
+   "attn_dp": 4,
+   "attn_tp": 4,
+   "gdn_tp": 4,
+   "moe_ep": 16,
+   "moe_tp": 1,
+   "moe_dispatch": "all_gather",
+   "granularity": "layer",
+   "tp_collective": "reduce_scatter_all_gather",
+   "num_blocks": 8193,
+   "num_slots": 16,
+   "context_buckets": [
+    16384,
+    65536,
+    131072,
+    262144
+   ],
+   "decode_buckets": [
+    4
+   ],
+   "prefill_buckets": [
+    2048
+   ],
+   "max_batch_tokens": 8192,
+   "draft_tokens": 0,
+   "decode_before_prefill": true,
+   "max_prefill_chunks_per_group": 1,
+   "max_context": 262144,
+   "prefix_cache": true,
+   "block_size": 32,
+   "kv_shards": 2,
+   "kv_tokens_per_group": 524288,
+   "snapshot_bank": 0,
+   "big_prefill": {},
+   "max_num_seqs": 16,
+   "sample_top_k_max": 0,
+   "weight_dtype": "fp8-checkpoint",
+   "activation_dtype": "bf16",
+   "kv_dtype": "bf16",
+   "chips": 4,
+   "bench_concurrency": 0,
+   "tp": 4,
+   "dp": 4,
+   "ep": 16,
+   "gdn_state_dtype": "fp32",
+   "ple_table": "host",
+   "decode_granularity": "layer"
+  },
+  "PD_PREFILL_4C_MTP": {
+   "profile": "PD_PREFILL_4C_MTP",
+   "model": "Qwen/Qwen3.8-Flash-Next-FP8",
+   "layers": 48,
+   "replicas": 1,
+   "cores": 16,
+   "attn_dp": 4,
+   "attn_tp": 4,
+   "gdn_tp": 4,
+   "moe_ep": 16,
+   "moe_tp": 1,
+   "moe_dispatch": "all_gather",
+   "granularity": "layer",
+   "tp_collective": "reduce_scatter_all_gather",
+   "num_blocks": 8193,
+   "num_slots": 16,
+   "context_buckets": [
+    16384,
+    65536,
+    131072,
+    262144
+   ],
+   "decode_buckets": [
+    4
+   ],
+   "prefill_buckets": [
+    2048
+   ],
+   "max_batch_tokens": 8192,
+   "draft_tokens": 0,
+   "decode_before_prefill": true,
+   "max_prefill_chunks_per_group": 1,
+   "max_context": 262144,
+   "prefix_cache": true,
+   "block_size": 32,
+   "kv_shards": 2,
+   "kv_tokens_per_group": 524288,
+   "snapshot_bank": 0,
+   "big_prefill": {},
+   "max_num_seqs": 16,
+   "sample_top_k_max": 64,
+   "weight_dtype": "fp8-checkpoint",
+   "activation_dtype": "bf16",
+   "kv_dtype": "bf16",
+   "chips": 4,
+   "bench_concurrency": 0,
+   "tp": 4,
+   "dp": 4,
+   "ep": 16,
+   "gdn_state_dtype": "fp32",
+   "ple_table": "host",
+   "decode_granularity": "layer"
+  },
+  "PD_DECODE_8C": {
+   "profile": "PD_DECODE_8C",
+   "model": "Qwen/Qwen3.8-Flash-Next-FP8",
+   "layers": 48,
+   "replicas": 1,
+   "cores": 32,
+   "attn_dp": 8,
+   "attn_tp": 4,
+   "gdn_tp": 4,
+   "moe_ep": 32,
+   "moe_tp": 1,
+   "moe_dispatch": "all_gather",
+   "granularity": "layer",
+   "tp_collective": "all_reduce",
+   "num_blocks": 27500,
+   "num_slots": 32,
+   "context_buckets": [
+    16384,
+    65536,
+    131072,
+    262144
+   ],
+   "decode_buckets": [
+    8
+   ],
+   "prefill_buckets": [
+    512
+   ],
+   "max_batch_tokens": 512,
+   "draft_tokens": 2,
+   "decode_before_prefill": true,
+   "max_prefill_chunks_per_group": 1,
+   "max_context": 262144,
+   "prefix_cache": true,
+   "block_size": 32,
+   "kv_shards": 2,
+   "kv_tokens_per_group": 1759936,
+   "snapshot_bank": 0,
+   "big_prefill": {},
+   "max_num_seqs": 8,
+   "sample_top_k_max": 20,
+   "weight_dtype": "fp8-checkpoint",
+   "activation_dtype": "bf16",
+   "kv_dtype": "bf16",
+   "chips": 8,
+   "bench_concurrency": 0,
+   "tp": 4,
+   "dp": 8,
+   "ep": 32,
+   "gdn_state_dtype": "fp32",
+   "ple_table": "host",
+   "decode_granularity": "block"
+  }
+ }
+}

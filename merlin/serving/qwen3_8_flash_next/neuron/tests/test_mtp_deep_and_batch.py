@@ -7,6 +7,7 @@ Covers:
 - decode_pd: v2_tag (m1..m6), v2_launch_rows (512 < T <= 1024 -> T//2), g1_max_batch (3..6), g1_gdn batch chunking
   exactness for B24 (12+12) and B32 (16+16), fused_routed two-slice exactness for T=640/768/1024;
 - program.build_chain_stages + group_regions + chain_accept at K=3 (L=4) and K=4 (L=5) with unique B03-safe tags;
+- decode_lookahead.self_test bit-exact equivalence at K=3 and K=4.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import random
 import pytest
 import torch
 
+from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_lookahead as LA
 from merlin.serving.qwen3_8_flash_next.neuron.engine import decode_pd as DP
 from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
 from merlin.serving.qwen3_8_flash_next.neuron.engine import synth_checkpoint as S
@@ -220,6 +222,20 @@ def test_chain_accept_k3_and_k4(k):
         assert tok[b, :a + 1].tolist() == ds[b][:a] + [ys[b][a]]
 
 
+@pytest.mark.parametrize("k", [3, 4])
+def test_decode_lookahead_self_test_at_k3_and_k4(k):
+    """P68 decode lookahead self-test passes bit-exactly at MTP K=3 (L=4) and K=4 (L=5)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.tests.test_decode_chain import _chain_oracle_engine
+
+    eng = _chain_oracle_engine(3, chain=True)
+    del eng._decode_inputs, eng._moe_live
+    eng.ecfg.mtp_k = k
+    eng.ecfg.slots_per_request = 1
+    eng.ecfg.num_slots = 48
+    for a in eng.state.allocs:
+        a.free_slots = list(range(1, 48))
+    rep = LA.self_test(eng, n_steps=10, quotas=(5, 40, 9), B=8, log=lambda *_: None)
+    assert rep["passed"] and rep["steps"] == 10 and rep["prep"]["prep_hit"] >= 1, rep
 
 
 def test_qsa_attn_single_launch_and_b03_chunks(monkeypatch):

@@ -535,6 +535,7 @@ class _ShellEngine:
     def __init__(self, sh, chunk: int):
         self.sh, self.chunk, self.rounds = sh, chunk, []
         self.tp_rank, self.n_groups, self.own = sh.tp_rank, sh.n_groups, sh.own
+        self.ecfg = sh.ecfg  # pd_rank._selftest_equal reads the PLE shard factor and pd_mtp from it
 
     def import_request(self, meta, arrays, group, r=None, rid=None, prefix=None):
         return X.import_record(self.sh, meta, arrays, group=group, r=r, rid=rid, prefix=prefix, **ID)
@@ -568,9 +569,10 @@ def test_selftest_export_rounds_round_trips_a_spilled_record(t, cap, piece_s, co
     units (2-block chunks): a synthetic record of cap chunks per core imported into both groups, exported as two steps'
     rounds (cap - 1 chunks with the state, then 1) and compared bitwise; every block is free again after. A read that
     returns wrong rows for a round (here: zeros) fails it. export2 (piece_s > 0): the same rounds again through the
-    piecewise packer (1e-9: one tensor per piece), its wire bytes unpacked bitwise the imported record; then export2's
-    final form (a begin with no chunk, a chunk per piece, reads behind the launches, carried over a step; copy_into:
-    device -> extent copies), bitwise too, and a wrong row in it fails the check."""
+    piecewise packer (1e-9: one tensor per piece; one bulk item with EngineConfig.pd_bulk_io), its wire bytes unpacked
+    bitwise the imported record; then export2's final form (a begin with no chunk, a chunk per piece, reads behind the
+    launches, carried over a step; copy_into: device -> extent copies), bitwise too, and a wrong row in it fails the
+    check."""
     from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_wire
     from merlin.serving.qwen3_8_flash_next.service import pd_rank
 
@@ -587,11 +589,17 @@ def test_selftest_export_rounds_round_trips_a_spilled_record(t, cap, piece_s, co
     assert out["rounds_test"] == [cap - 1, 1] and out["rounds_chunks"] == cap
     assert eng.rounds == ([cap - 1, 1] * 2 + [0] + [1] * cap if piece_s else [cap - 1, 1])
     if piece_s:
-        assert out["final_form_items"] in (3 * cap + 5, 3 * cap + 6) and out["final_form_copy_into"] is copy_into
-        items = 3 * cap + 5  # 3 KV tensors a chunk; 2 GDN layers x (conv, ssm) + the PLE conv state rows
-        assert out["pieces_items"] in (items, items + 1), out  # + the open keys on the core owning their block
-        # one tensor per piece but the last round's (finish reads its 3 in one piece); else a piece per round
-        assert out["pieces_test"] >= (out["pieces_items"] - 2 if piece_s < 1e-6 else 2), out
+        if X._bulk_io(eng.sh):
+            items = cap + 2  # 1 bulk KV group a chunk; 2 state dtype groups (bf16 + fp32)
+            assert out["final_form_items"] in (items, items + 1) and out["final_form_copy_into"] is copy_into
+            assert out["pieces_items"] in (items, items + 1), out  # + 1 bulk open-keys item on owner shard
+            assert out["pieces_test"] == out["pieces_items"], out
+        else:
+            assert out["final_form_items"] in (3 * cap + 5, 3 * cap + 6) and out["final_form_copy_into"] is copy_into
+            items = 3 * cap + 5  # 3 KV tensors a chunk; 2 GDN layers x (conv, ssm) + the PLE conv state rows
+            assert out["pieces_items"] in (items, items + 1), out  # + the open keys on the core owning their block
+            # one tensor per piece but the last round's (finish reads its 3 in one piece); else a piece per round
+            assert out["pieces_test"] >= (out["pieces_items"] - 2 if piece_s < 1e-6 else 2), out
     else:
         assert "pieces_test" not in out
     assert out["rounds_tokens"] == cap * 2 * S * 32 - 30
@@ -633,8 +641,8 @@ def test_selftest_export_rounds_round_trips_a_spilled_record(t, cap, piece_s, co
                 packers.append(self)
             if len(packers) == 2 and not hit and self.items[0][0] == "kv":
                 hit.append(1)
-                kind, key, t, extra, tick = self.items[0]
-                self.items[0] = (kind, key, -t - 1, extra, tick)
+                kind, key, t, extra, tick, *stamp = self.items[0]  # stamp: the gather's launch stamp
+                self.items[0] = (kind, key, -t - 1, extra, tick, *stamp)
             return real_item(self)
         with um.patch.object(X.ExportPacker, "_item", shifted), \
                 pytest.raises(RuntimeError, match=r"export2's final form .* differs in \['kv\."):

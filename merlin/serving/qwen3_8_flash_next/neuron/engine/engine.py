@@ -42,11 +42,13 @@ from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v2 as qsa_v
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_prefill_v27 as qsa_v27
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as qsa_sh
 
+from . import decode_lookahead
 from . import decode_pd
 from . import pd_export
 from . import program as prog
 from .config import EngineConfig, pick_bucket, warmed_shape
 from .host_kv import HOST_KV_KINDS, HOST_KV_KINDS_NORAW, HostKV, RestoreStager, async_restore_enabled
+from .host_plane import HostPlane
 from .ple_host import RING_FDS_ENV, HostNgramTable, SharedEmbed
 from .state import BLOCK, Alloc, Request, StateManager, bank_to_slot, copy_slot, slot_to_bank
 from .weights import load_rank_weights
@@ -57,7 +59,10 @@ _host_log = logging.getLogger(__name__)
 _SYNC_INPUTS = __import__("os").environ.get("FLASHNEXT_SYNC_INPUTS", "0") == "1"
 _SYNC_RESET = __import__("os").environ.get("FLASHNEXT_SYNC_RESET", "1") == "1"
 _DEBUG_DUMP = __import__("os").environ.get("FLASHNEXT_DEBUG_DUMP", "")
+# Defer prefill `ple_emb` / `ngram_ctx` (and next-step `_ple_prefetch`) until right before the first region that reads
+# them (`L1.ple_post`, r3 under `layer` / r2 under `gdn_layer`) so `embed` and `L0` run while the 20 MiB PLE H2D runs.
 # EngineConfig.prefill_defer_ple (the served T4096 prefill pools') turns it on; a non-empty value of this overrides.
+PREFILL_DEFER_PLE_ENV = "FLASHNEXT_PREFILL_DEFER_PLE"
 # The decode chain's launch path (Engine._chain_launch): its inputs that Region 0 does not read are built right before
 # their first reader region (`_DEFER_*`: Region 0 launches at once while NeuronCore overlaps the remaining CPU / H2D
 # prep), the PLE embed runs on a background HostPlane worker submitted right before Region 0, small (<= 1 MiB)
@@ -71,6 +76,11 @@ _DEFER_CHAIN_MOE_LIVE = frozenset(("chain.moe_live",))
 _DEFER_PLE = frozenset(("ple_rows", "ple_emb", "ngram_ctx"))
 _DEFER_POS = frozenset(("positions",))
 _DEFER_HEAD = frozenset(("samp", "drafts", "ndrafts", "acc_force"))
+
+
+def prefill_defer_ple_enabled(env=None, default: bool = False) -> bool:
+    v = (os.environ if env is None else env).get(PREFILL_DEFER_PLE_ENV, "").strip().lower()
+    return v not in ("0", "false", "no", "off") if v else default
 
 
 def _ple_build_ctx_arr(ple_spec: list, B: int, L: int, nk: int, eos: int) -> np.ndarray:
@@ -186,6 +196,8 @@ class HostPieces:
             self.more = self.fn() is True
 
 class Engine:
+    _own_sampling_only = True  # decode_launch only reads sampling[self.own] (pd_decode_lookahead skips other groups)
+    _decode_begin_checks_writable = True  # _decode_begin enforces assert_writable (skip duplicate loop in caller)
     # the warmed decode (B, C) shapes when the warm-up covers only some (plan 100's decode rungs: the lower
     # rungs at the served context buckets only, set by pd_rank.serve_pd): every decode step launches a warmed shape
     # (config.warmed_shape); None: the whole decode_buckets x context_buckets grid is warmed, (B, C) as picked
@@ -485,7 +497,8 @@ class Engine:
             kv = [caches[k][kind] for k in sorted(caches) for kind in kinds]
             self.host = HostKV(kv, slot_pools, self._bank_pools, shard=self.kv_shard, shards=self.kv_shards,
                                budget_bytes=ecfg.host_kv_bytes, reserve_bytes=ecfg.host_kv_reserve_bytes,
-                               device=self.dev, compile_fn=rt.compile, wait_fn=rt.wait, log=log)
+                               device=self.dev, compile_fn=rt.compile, wait_fn=rt.wait, log=log,
+                               thp=ecfg.host_kv_thp, coded=ecfg.host_codec)
         self._stager = None  # host_stager: async host restores (plan 62, FLASHNEXT_PD_ASYNC_RESTORE)
         # wait on the latest output every this many regions (NRT's 63-execution queue cap), then drop the outputs
         # no later region reads (prog.run_region_list). Prefill waits after every region: with a wait every 2+
@@ -712,7 +725,15 @@ class Engine:
         rows): a held name internal to a region at this granularity runs the step on a variant region list that
         outputs it (`regions(extra=...)`; one more compiled region, the one that makes it). between (HostPieces):
         one piece of the caller's host work after each region launch from region `between_after` on, while the
-        regions queued behind the lagged wait run (a prefill run_regions drains its queue before it returns)."""
+        regions queued behind the lagged wait run (a prefill run_regions drains its queue before it returns).
+        Deferred inputs (`_deferred_inputs`: the decode chain's launch path, a prefill window step's deferred PLE) are
+        built right before their first reader region. On an engine with such a launch path (`deferred_launch`) every
+        step keeps a copy of its inputs (and the deferred ones) to the next step, pins the previous step's until its
+        own regions are enqueued (their frees overlap the step's tail) and computes the protected names only when a
+        region list settles; other engines keep the inputs themselves (main's path)."""
+        deferred = getattr(self, "_deferred_inputs", None)
+        if deferred is not None:
+            self._deferred_inputs = None
         if isinstance(key, str):  # slice API: "prefill" / "decode"
             key = (key, 1)
         if "moe_live" not in inputs:
@@ -725,7 +746,15 @@ class Engine:
         if _SYNC_INPUTS:
             for t in inputs.values():
                 rt.wait(t)
-        self._keep = inputs  # host->device input copies stay referenced until the next step
+        fast = deferred is not None or key[0] == prog.CHAIN_PHASE or self.deferred_launch
+        if fast:
+            # the previous step's `_keep` stays alive until every region of this step is enqueued (`finally:` below),
+            # so freeing its dynamic device tensors (`nrt_tensor_free`) overlaps the long execution tail instead of
+            # delaying Region 0 or the short `R0 -> R1` gap
+            prev_keep = self.__dict__.get("_keep")  # noqa: F841 - pins previous _keep alive until finally
+            keep_in = self._keep = dict(inputs)  # with the deferred inputs, referenced until the next step
+        else:
+            self._keep = inputs  # host->device input copies stay referenced until the next step
         tl = self.timing
         t_all = time.perf_counter()
         pos = inputs.get("positions")
@@ -766,10 +795,47 @@ class Engine:
                 if rtr is not None:
                     rtr.append(("B", key[0], t, time.perf_counter()))
 
-        n_coll = prog.run_region_list(regs, env, every, wait, release,
-                                      protect=self.static_env.keys() | inputs.keys() | set(hold), hook=hook, lag=lag)
+        settles = fast and release is not None and (lag > 0 or len(regs) >= every)  # run_region_list reads protect
+        if not fast:
+            protect = self.static_env.keys() | inputs.keys() | set(hold)
+        elif settles:
+            sk = getattr(self, "_static_keys", None)
+            protect = set(sk if sk is not None else self.static_env.keys()) | set(inputs.keys()) | set(hold)
+        else:
+            protect = ()
+        materialize = None
+        if deferred:
+            rem = list(deferred)
 
+            def materialize(r):
+                if not rem:
+                    return
+                need = r.inputs
+                i = 0
+                while i < len(rem):
+                    keys_set, fn = rem[i]
+                    if any(n in keys_set for n in need):
+                        rem.pop(i)
+                        built = fn()
+                        if _SYNC_INPUTS:
+                            for t in built.values():
+                                rt.wait(t)
+                        env.update(built)
+                        keep_in.update(built)
+                        if settles:
+                            protect.update(built.keys())
+                    else:
+                        i += 1
 
+        suspend_or = bool((keep or hold or _DEBUG_DUMP) and rt.out_reuse_active())
+        saved_or = rt._suspend_out_reuse() if suspend_or else None
+        try:
+            n_coll = prog.run_region_list(regs, env, every, wait, release, protect=protect, hook=hook, lag=lag,
+                                          materialize=materialize)
+        finally:
+            if suspend_or:
+                rt._restore_out_reuse(saved_or)
+            prev_keep = None  # noqa: F841 - the previous step's inputs go once this step's regions are enqueued
         self._fwd = dict(phase=key[0], L=key[1], granularity=g, n_regions=len(regs), n_coll_regions=n_coll,
                          launch_ms=(time.perf_counter() - t_all) * 1e3, t0=t_all)
         return env
@@ -917,6 +983,16 @@ class Engine:
         """The serving cap per rank (record op host_cap, after the scheduler dropped host entries down to it)."""
         self.host.set_cap(units)
 
+    # plan 71 (host_codec.py, EngineConfig.host_codec): the coded tier's physical budget and usage
+    def host_set_phys(self, units: int) -> None:
+        self.host.set_phys(units)
+
+    def host_codec_usage(self) -> dict | None:
+        return None if self.host is None else self.host.codec_usage()
+
+    def host_codec_stats(self) -> dict | None:
+        return None if self.host is None or self.host.codec is None else dict(self.host.codec.stats)
+
     def host_spill(self, group: int, pairs, state=None):
         """Device -> host before the scheduler releases them: pairs [(global block, hb)]; state (handle, hs), the
         handle a state slot or a snapshot-bank entry. Only the group's ranks copy (each its own shard / slice)."""
@@ -942,6 +1018,16 @@ class Engine:
         if group == self.own:
             self.host.free_ids(hbs, hss)
 
+    def host_census_compare(self, group: int, sid: int, pairs) -> None:
+        """Plan 99's census: byte-compare sampled duplicate host blocks with their twins (HostKV.census_compare, on
+        the spills' host-plane worker or the restore stager's); only the group's ranks compare, each its own shard."""
+        if group == self.own and self.host is not None:
+            self.host.census_compare(group, sid, pairs, plane=getattr(self._stager, "plane", None))
+
+    def host_census_drain(self) -> list:
+        """This rank's finished census comparisons [(group, sid, blocks, bit-identical, differing bytes)]."""
+        return [] if self.host is None else self.host.census_drain()
+
     def new_request_host(self, group: int, rid: int, prefix) -> Request:
         """A host-tier hit (prefix: .depth, .hbs host block ids of its depth // 32 blocks, .hs state id,
         .ngram_ctx): fresh blocks for [0, depth) and a fresh slot, filled bit-exactly from the host (no slot reset:
@@ -955,7 +1041,8 @@ class Engine:
         k = self.cfg.ngram_size - 1
         r.ngram_ctx = ([self.cfg.eos_token_id] * k + list(prefix.ngram_ctx))[-k:]
         if group == self.own and getattr(self, "_stager", None) is not None:  # async: the scheduler's between pieces
-            self._stager.add(list(zip(prefix.hbs, r.blocks)), (prefix.hs, r.slot))
+            # (group=: the stager's per-group tally, from which plan 111's drain rule reads whose restores it holds)
+            self._stager.add(list(zip(prefix.hbs, r.blocks)), (prefix.hs, r.slot), group=group)
         elif group == self.own:
             t = time.perf_counter()
             self.host.fill(list(zip(prefix.hbs, r.blocks)), (prefix.hs, r.slot))
@@ -986,6 +1073,8 @@ class Engine:
                                   to_bank=(lambda s, e: self._to_bank_launch(s, e)) if bank is not None else None,
                                   fill_b=fill_b)
         out["async_restore"] = fill_b is not None
+        if self.host.codec is not None:  # plan 71: the coded store's restore paths, bitwise, on this device
+            out["codec"] = self.host.codec_self_test(free_local, (1, 2), fill_b=fill_b)
         self.log(f"[rank {self.rank}] host tier self-test passed: {self.host_layout()} {out}")
         return out
 
@@ -1001,10 +1090,13 @@ class Engine:
         """The async hand-off's importer (pd_export.ImportStager; its staging buffers are allocated here, once)."""
         return pd_export.ImportStager(self, per_step, compile_fn=rt.compile, wait_fn=rt.wait)
 
-    def export_request_begin(self, r, c0: int = 0, meta: dict | None = None, chunks: int | None = None) -> dict:
+    def export_request_begin(self, r, c0: int = 0, meta: dict | None = None, chunks: int | None = None,
+                             host: dict | None = None) -> dict:
         """export_request's gathers, launched without readback (pd_export.export_record_begin); chunks: the first
-        round's KV chunks only (export_request_more launches the rest, export_request_read reads a round back)."""
-        return pd_export.export_record_begin(self, r, c0, meta, compile_fn=rt.compile, chunks=chunks)
+        round's KV chunks only (export_request_more launches the rest, export_request_read reads a round back).
+        host: plan 96's host-sourced span {"c_h", "hbs"} (the own blocks below c_h come from this rank's host tier,
+        export_request_packer's host job; gathers cover the rest)."""
+        return pd_export.export_record_begin(self, r, c0, meta, compile_fn=rt.compile, chunks=chunks, host=host)
 
     def export_request_more(self, begun: dict, k: int) -> None:
         pd_export.export_more(self, begun["job"], k)
@@ -1013,11 +1105,13 @@ class Engine:
         pd_export.export_read(begun["job"])
 
     def export_request_packer(self, begun: dict, buf, offset: int, cap: int, geom: dict, tick: int = 0,
-                              copy_into: bool = False):
+                              copy_into: bool = False, host_plane=None, host_stage: list | None = None):
         """export_request_begin's record read back in pieces straight into its wire extent buf[offset:offset + cap]
         (pd_export.ExportPacker: queue / ready / piece / pending / finish); export_request_more still launches the
-        later rounds. tick: the begin's launch tick (piece reads up to a tick); copy_into: device -> extent copies."""
-        return pd_export.ExportPacker(self, begun, buf, offset, cap, geom, tick=tick, copy_into=copy_into)
+        later rounds. tick: the begin's launch tick (piece reads up to a tick); copy_into: device -> extent copies.
+        host_plane / host_stage: where a host-sourced begin's host rows are copied (plan 96; None: inline)."""
+        return pd_export.ExportPacker(self, begun, buf, offset, cap, geom, tick=tick, copy_into=copy_into,
+                                      host_plane=host_plane, host_stage=host_stage)
 
     def export_request_finish(self, begun: dict):
         """The readback of export_request_begin: export_request's (meta, arrays), bitwise."""
@@ -1102,7 +1196,7 @@ class Engine:
                 inp["samp"] = self._h2d(torch.tensor([list(samp or (0.0, 0.0, 0.0, 0.0))], dtype=torch.float32))
         return inp
 
-    def _window_inputs(self, wins, T: int, C: int, sampling=None) -> dict:
+    def _window_inputs(self, wins, T: int, C: int, sampling=None, ple_args: list | None = None) -> dict:
         """Varlen window step inputs of this rank's group: wins = W = T / prefill_window entries, each None (a pad
         window: positions 0.., n_valid 0, scratch slot 0, NULL block table, nothing written) or (req, tokens, start,
         ngram ctx before the window). Per-window inputs: slot / n_valid / seq_end / last_row [W] (last_row: the
@@ -1138,7 +1232,10 @@ class Engine:
             "n_valid": self._h2d(torch.tensor(nv, dtype=I64)),
             "slot": self._h2d(torch.tensor(sl, dtype=I64)),
         }
-        inp.update(self._ple_inputs(toks, ctxs, shared=True))
+        if ple_args is not None:
+            ple_args.append((toks, ctxs))
+        else:
+            inp.update(self._ple_inputs(toks, ctxs, shared=True))
         if self.ecfg.sample_k:  # the window step's head reads W rows: each window its request's sampling (or greedy)
             sm = [list((sampling or {}).get(it[0].rid) or (0.0,) * 4) if it is not None else [0.0] * 4 for it in wins]
             inp["samp"] = self._h2d(torch.tensor(sm, dtype=torch.float32))
@@ -1194,7 +1291,14 @@ class Engine:
         [d1] when it advances)."""
         assert self.window and len(windows) == self.n_groups
         assert read or not advance
+        h = self._pw_launch(windows, C, keep, hold, follow, sampling, between, read=read)
+        if not read:
+            return None, h["env"]
+        return self._pw_complete(h, advance), h["env"]
 
+    def _pw_launch(self, windows, C, keep, hold, follow, sampling, between, read: bool = True) -> dict:
+        """prefill_windows up to its read-back: the plan, the inputs, the target's and MTP's launches (drained), the
+        caller's leftover pieces. Returns the step's handle."""
         t_b = time.perf_counter()
         if read:
             self._hold = []
@@ -1202,7 +1306,8 @@ class Engine:
         W = T // self.window
         k = self.cfg.ngram_size - 1
         plan, ends = [], []
-        wy = self.ecfg.impls.get("gdn_prefill") == "nki_wy"  # chains a continued request inside the kernel
+        # chains a continued request inside the kernel
+        wy = self.ecfg.impls.get("gdn_prefill") in ("nki_wy", "nki_wy_fused")
         for g, wins in enumerate(windows):
             assert len(wins) == W, (g, len(wins), W)
             done, gp = {}, []
@@ -1226,19 +1331,43 @@ class Engine:
                 ends.append(start + len(chunk))
             plan.append(gp)
         C = C or self._ctx_bucket(max(ends) if ends else 1)
+        if getattr(self, "flight", None) is not None:
+            self.flight.shape(T, C)
         bt = self._build = dict(t0=t_b, ple=0.0, ple_wait=0.0, h2d=0.0)
+        defer_ple = (prefill_defer_ple_enabled(default=getattr(self.ecfg, "prefill_defer_ple", False))
+                     and bool(getattr(self.cfg, "ple_layer_ids", ()))
+                     and "_window_inputs" not in self.__dict__ and self._uses_engine_run_regions())
+        ple_args: list | None = [] if defer_ple else None
         try:
             live = self._h2d(self.window_live(windows))
-            tin = self._window_inputs(plan[self.own], T, C, sampling)
+            tin = self._window_inputs(plan[self.own], T, C, sampling, ple_args=ple_args)
         finally:
             self._build = None
         nxt, self.ple_next = self.ple_next, None
-        if nxt and self.ple_prefetch_on:  # the next step's predicted windows, embedded while this step runs
+        ple_built = [False]
+        if defer_ple and ple_args:
+            toks_p, ctxs_p = ple_args[0]
+
+            def _build_prefill_ple():
+                ple_built[0] = True
+                prev_b = getattr(self, "_build", None)
+                self._build = bt
+                try:
+                    out_p = self._ple_inputs(toks_p, ctxs_p, shared=True)
+                finally:
+                    self._build = prev_b
+                if nxt and self.ple_prefetch_on:
+                    self._ple_prefetch(nxt, W)
+                return out_p
+
+            self._deferred_inputs = [(_DEFER_PLE, _build_prefill_ple)]
+        elif nxt and self.ple_prefetch_on:  # the next step's predicted windows, embedded while this step runs
             self._ple_prefetch(nxt, W)
         # the input build's split (the scheduler's step trace and rank spread): the PLE rows (embed, the shared
         # ring's wait for TP peers and the prefetch job's inside it) and the host -> device copy calls; the rest is
         # block tables and lists
-        self.build_split = dict(build_ms=1e3 * (time.perf_counter() - t_b), ple_ms=1e3 * bt["ple"],
+        build_pre_ms = 1e3 * (time.perf_counter() - t_b)
+        self.build_split = dict(build_ms=build_pre_ms, ple_ms=1e3 * bt["ple"],
                                 ple_wait_ms=1e3 * bt["ple_wait"], h2d_ms=1e3 * bt["h2d"],
                                 ple_ids_ms=1e3 * bt.get("ids", 0.0), ple_gather_ms=1e3 * bt.get("gather", 0.0),
                                 ple_decode_ms=1e3 * bt.get("decode", 0.0),
@@ -1250,23 +1379,47 @@ class Engine:
         # then the MTP step's; run_regions drains its queue before it returns, so only a remainder is exposed
         bw = HostPieces(between) if between is not None else None
         bkw = dict(between=bw, between_after=getattr(self, "prefill_wait_lag", 0)) if bw is not None else {}
-        env = self.run_regions(self.prefill_key(C), tin | {"moe_live": live}, keep=keep, hold=hold, **bkw)
+        try:
+            env = self.run_regions(self.prefill_key(C), tin | {"moe_live": live}, keep=keep, hold=hold, **bkw)
+        finally:
+            if defer_ple:
+                self._deferred_inputs = None
+        if ple_built[0]:
+            self.build_split.update(ple_ms=1e3 * bt["ple"], ple_wait_ms=1e3 * bt["ple_wait"],
+                                    h2d_ms=1e3 * bt["h2d"], ple_ids_ms=1e3 * bt.get("ids", 0.0),
+                                    ple_gather_ms=1e3 * bt.get("gather", 0.0),
+                                    ple_decode_ms=1e3 * bt.get("decode", 0.0),
+                                    ple_pf_wait_ms=1e3 * bt.get("pf_wait", 0.0), ple_pf_hits=bt.get("pf_hits", 0),
+                                    ple_pf_misses=bt.get("pf_misses", 0))
         fwd = self._fwd
+        front = False
+        menv = mfwd = None
         if self.ecfg.pd_mtp:
-            menv = self.run_regions(("mtp_prefill", 1), self._mtp_window_inputs(plan[self.own], tin, follow) | {
-                "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden], "moe_live": live},
-                **(dict(between=bw) if bw is not None else {}))
+            front = self.mtp_front_step(plan, follow)  # plan 81: no delta ends here, only the MTP cache writes
+            self.mtp_front_steps, self.mtp_front_last = getattr(self, "mtp_front_steps", 0) + front, front
+            mkw = dict(between=bw) if bw is not None else {}
+            menv = self.run_regions(prog.MTP_FRONT_KEY if front else self.mtp_prefill_key(C),
+                                    self._mtp_window_inputs(plan[self.own], tin, follow) | {
+                                        "next_ids": env["next_ids"], "mtp.hsrc": env[self.hidden], "moe_live": live},
+                                    **mkw)
             env["mtp.next_ids"], mfwd, self._fwd = menv["mtp.next_ids"], self._fwd, fwd
         if bw is not None:  # what the regions' hooks left: after both drains, exposed
             while bw.more:
                 bw.step()
-        if not read:
-            return None, env
+        return dict(env=env, menv=menv, fwd=fwd, mfwd=mfwd, plan=plan, windows=windows, T=T, C=C, front=front,
+                    follow=follow, build_split=self.build_split, mtp_front=front if self.ecfg.pd_mtp else None)
+
+    def _pw_complete(self, h: dict, advance: bool) -> list:
+        """prefill_windows' read-back: ids (completes the step), MTP drafts, then each request's advance, next_tok and
+        drafts."""
+        env, menv, plan, windows, T, C = h["env"], h["menv"], h["plan"], h["windows"], h["T"], h["C"]
+        follow = h["follow"]
+        self._fwd = h["fwd"]
         ids = self._group_ids(self._finish(env, "next_ids", T=T, C=C, B=sum(it is not None for w in windows
                                                                              for it in w), rows=T))
         d1 = None
         if self.ecfg.pd_mtp:
-            self._fwd = mfwd
+            self._fwd = h["mfwd"]
             d1 = self._group_ids(self._finish(menv, "mtp.next_ids", T=T, C=C, rows=T))
         out = []
         for g, gp in enumerate(plan):
@@ -1284,44 +1437,104 @@ class Engine:
                 if d1 is not None:
                     r.drafts = [] if (follow or {}).get(r.rid) is not None else [d]
             out.append(og)
-        return out, env
+        return out
 
     def _decode_inputs(self, rows, B: int, L: int, C: int, samp=None) -> dict:
         """rows: list of (req, tokens[L]) for this rank's group; padded to B requests. samp: per row (temperature,
-        top_k, top_p, u) or None (greedy)."""
-        d, cfg = self.dev, self.cfg
-        k = cfg.ngram_size - 1
-        eos = cfg.eos_token_id
-        ids, pos, bts, ctxs, slots, outs = [], [], [], [], [], []
+        top_k, top_p, u) or None (greedy). The token-independent part (`_decode_static`) and the part the tokens just
+        read back decide (`_decode_dynamic`); the lookahead loop (plan 68) builds the first while the previous step
+        runs."""
+        st = self._decode_static([r for r, _ in rows], B, L, C)
+        inp = self._decode_dynamic(rows, B, L, C, samp=samp, have=st) | st
+        head = ("ids", "positions", "slots", "out_slots", "block_tables")  # the inputs' historical order
+        return {k: inp[k] for k in head} | {k: v for k, v in inp.items() if k not in head}
+
+    def _decode_slots(self, reqs, B: int, L: int) -> dict:
+        """slots / out_slots of a decode step's requests (candidate slots: one slot per request with every state
+        windowed: unused, the home slot repeated); padded requests: scratch slot 0."""
+        slots = [r.slot for r in reqs] + [0] * (B - len(reqs))
+        outs = [list(r.slots[:L]) if L > 1 and len(r.slots) >= L else [r.slot] * L for r in reqs]
+        outs += [[0] * L for _ in range(B - len(reqs))]
+        return {"slots": self._h2d(torch.tensor(slots, dtype=I64)),
+                "out_slots": self._h2d(torch.tensor(outs, dtype=I64).reshape(B, L))}
+
+    def _decode_static_kv(self, reqs, B: int, L: int, C: int, bt: torch.Tensor | None = None) -> dict:
+        """The KV-addressing static inputs of a decode step: `block_tables` (L rows per request) and F3 `comp_slots`.
+        bt: the block tables' CPU source already built (plan 118's prepare patcher: its patched table, equal to the
+        stack below), else stacked here."""
+        if bt is None:
+            null = self._block_table_t(None, C)
+            bt = torch.stack([row for r in reqs for row in [self._block_table_t(r, C)] * L]
+                             + [null] * (L * (B - len(reqs))))
+        inp = {"block_tables": self._h2d(bt)}
+        if getattr(self, "comp_slot_on", False):
+            cs = [r.comp_slot for r in reqs] + [0] * (B - len(reqs))
+            inp["comp_slots"] = self._h2d(torch.tensor(cs, dtype=I32))
+        return inp
+
+    def _decode_static(self, reqs, B: int, L: int, C: int, bt: torch.Tensor | None = None) -> dict:
+        """A decode step's inputs that no token decides: the block tables at bucket C (L rows per request, padded
+        requests NULL / SINK), F3 `comp_slots [B]` int32 (pad requests: slot 0), and — when every request has one
+        home state slot (G1 with the PLE window: r.slot never moves) — `slots`, `out_slots`, and token-independent G1
+        inputs `g1_slots` & `g1_cwr` (-2 H2Ds on the inter-step critical path). bt: `_decode_static_kv`'s."""
+        inp = self._decode_static_kv(reqs, B, L, C, bt=bt)
+        if all(len(r.slots) <= 1 for r in reqs):
+            inp.update(self._decode_slots(reqs, B, L))
+            if decode_pd.uses_g1(self.ecfg):
+                assert L == self.ecfg.mtp_k + 1, (L, self.ecfg.mtp_k)
+                g1s = decode_pd.g1_static([(r.slots or [r.slot])[0] for r in reqs], B, L, self.ecfg.num_slots)
+                inp.update({k: self._h2d(v) for k, v in g1s.items()})
+        return inp
+
+    def _build_samp(self, samp, B: int, L: int) -> torch.Tensor:
+        """Build the `[B * L, 4]` fp32 sampling input tensor for decode / decode_chain."""
+        # per request: None (greedy), one (temperature, top_k, top_p, u) tuple (its L rows share it: L == 1, or a
+        # greedy row) or L tuples, one uniform per verify row (MTP sampled verify: the one-hot acceptance rule
+        # d_j == y_j is exact only when each row's y_j is sampled with its own uniform)
+        sm = []
+        for x in (samp or []):
+            if x is None:
+                sm += [[0.0] * 4] * L
+            elif isinstance(x[0], (list, tuple)):
+                assert len(x) == L, (len(x), L)
+                sm += [list(t) for t in x]
+            else:
+                if L > 1 and x[0] > 0:
+                    raise ValueError("sampled MTP verify needs one uniform per row: pass L sampling tuples")
+                sm += [list(x)] * L
+        sm = sm[: B * L] + [[0.0] * 4] * (B * L - len(sm))
+        return self._h2d(torch.tensor(sm, dtype=torch.float32))
+
+    def _decode_dynamic(self, rows, B: int, L: int, C: int, samp=None, have=()) -> dict:
+        """The rest of `_decode_inputs` (rows' tokens and positions, G1 / PLE window rows, PLE, sampling rows); keys
+        in `have` (a `_decode_static` dict) are not rebuilt."""
+        k = self.cfg.ngram_size - 1
+        eos = self.cfg.eos_token_id
+        ids, pos, ctxs = [], [], []
         for r, toks in rows:
-            bt = self._block_table_t(r, C)
-            slots.append(r.slot)
-            outs.append(list(r.slots[:L]) if L > 1 and len(r.slots) >= L else [r.slot] * L)
             for j, t in enumerate(toks):
                 ids.append(t)
                 pos.append(r.seq_len + j)
-                bts.append(bt)
                 ctxs.append((r.ngram_ctx + list(toks[:j]))[-k:])
-        null = self._block_table_t(None, C)
         for _ in range(B - len(rows)):
-            slots.append(0)
-            outs.append([0] * L)
             for _ in range(L):
                 ids.append(self.ecfg.pad_token)
                 pos.append(0)
-                bts.append(null)
                 ctxs.append([eos] * k)
         inp = {
             "ids": self._h2d(torch.tensor(ids, dtype=I32)),
             "positions": self._h2d(torch.tensor(pos, dtype=I64)),
-            "slots": self._h2d(torch.tensor(slots, dtype=I64)),
-            "out_slots": self._h2d(torch.tensor(outs, dtype=I64).reshape(B, L)),
-            "block_tables": self._h2d(torch.stack(bts)),
         }
+        if "slots" not in have:
+            inp.update(self._decode_slots([r for r, _ in rows], B, L))
         if decode_pd.uses_g1(self.ecfg):  # G1: home slot slots[0] and the previous verify's committed count per request
             assert L == self.ecfg.mtp_k + 1, (L, self.ecfg.mtp_k)
-            g1 = decode_pd.g1_inputs([(r.slots or [r.slot])[0] for r, _ in rows], [r.g1_acc for r, _ in rows], B, L,
-                                     self.ecfg.num_slots)
+            g1_sl = [(r.slots or [r.slot])[0] for r, _ in rows]
+            g1_ac = [r.g1_acc for r, _ in rows]
+            if "g1_slots" in have and "g1_cwr" in have:
+                g1 = decode_pd.g1_dynamic(g1_sl, g1_ac, B, L, self.ecfg.num_slots)
+            else:
+                g1 = decode_pd.g1_inputs(g1_sl, g1_ac, B, L, self.ecfg.num_slots)
             inp.update({k: self._h2d(v) for k, v in g1.items()})
         if getattr(self.ecfg, "ple_window", False) and getattr(self.cfg, "ple_layer_ids", ()):
             Ls = self.cfg.ple_conv_state_len  # the PLE window: rows [acc, acc + Ls) of each home slot
@@ -1329,22 +1542,7 @@ class Engine:
             inp["ple_rows"] = self._h2d(pr)
         inp.update(self._ple_inputs(np.asarray(ids, np.int64).reshape(-1, 1), ctxs))
         if self.ecfg.sample_k:
-            # per request: None (greedy), one (temperature, top_k, top_p, u) tuple (its L rows share it: L == 1, or a
-            # greedy row) or L tuples, one uniform per verify row (MTP sampled verify: the one-hot acceptance rule
-            # d_j == y_j is exact only when each row's y_j is sampled with its own uniform)
-            sm = []
-            for x in (samp or []):
-                if x is None:
-                    sm += [[0.0] * 4] * L
-                elif isinstance(x[0], (list, tuple)):
-                    assert len(x) == L, (len(x), L)
-                    sm += [list(t) for t in x]
-                else:
-                    if L > 1 and x[0] > 0:
-                        raise ValueError("sampled MTP verify needs one uniform per row: pass L sampling tuples")
-                    sm += [list(x)] * L
-            sm = sm[: B * L] + [[0.0] * 4] * (B * L - len(sm))
-            inp["samp"] = self._h2d(torch.tensor(sm, dtype=torch.float32))
+            inp["samp"] = self._build_samp(samp, B, L)
         return inp
 
     def _mtp_decode_inputs(self, rows, R: int, C: int, hsrc, seq_L: int = 1) -> dict:
@@ -1773,51 +1971,387 @@ class Engine:
         acceptance, MTP passes 1..k in one forward and ONE host read of `chain.out` (every group's verify ids,
         acceptance and next drafts). Same commits as the host path: [d1 .. da, y_a], state slot slots[a]; the
         device's exact acceptance is checked against the host's rule on the same ids (a mismatch raises). between:
-        decode_step's (after the chain's launches, before its one read)."""
+        decode_step's (after the chain's launches, before its one read). Its two halves are the lookahead loop's
+        (plan 68: decode_launch / decode_complete)."""
+        h = self._chain_launch(batches, rows, B, C, samp, accept)  # live == [len(b) * L]: `_chain_masks`
+        if between is not None:  # the caller's launches while the chain runs (plan 57's async import rounds)
+            between()
+        return self._chain_complete(h)
+
+    def _ensure_ple_plane(self) -> HostPlane:
+        plane = self.__dict__.get("_ple_plane")
+        if plane is None:
+            plane = self._ple_plane = HostPlane(name=f"ple-dec-r{getattr(self, 'rank', 0)}")
+            self._ple_plane_fin = weakref.finalize(self, _close_ple_plane, plane)
+        return plane
+
+    def _uses_engine_run_regions(self) -> bool:
+        rr = self.run_regions
+        return (getattr(rr, "__func__", None) is Engine.run_regions
+                or bool(getattr(rr, "_is_engine_run_regions", False)))
+
+    @property
+    def deferred_launch(self) -> bool:
+        """The engine launches steps with deferred inputs: a decode chain (EngineConfig.decode_chain: the 200M decode
+        pool's) or the window prefill's deferred PLE (EngineConfig.prefill_defer_ple: the 200M T4096 prefill
+        pools'). Engine.run_regions then pins each step's inputs to the next step (main's profiles: neither)."""
+        e = getattr(self, "ecfg", None)
+        return getattr(e, "decode_chain", None) is not None or bool(getattr(e, "prefill_defer_ple", False))
+
+    def _can_defer_inputs(self) -> bool:
+        """True when `self.run_regions` executes `Engine.run_regions` (so `self._deferred_inputs` is consumed cleanly)
+        and `_decode_inputs` / `_decode_dynamic` are not overridden on this instance."""
+        if "_decode_inputs" in self.__dict__ or "_decode_dynamic" in self.__dict__:
+            return False
+        return self._uses_engine_run_regions()
+
+    def _chain_r0_reads_ple(self, key, n_rows: int) -> bool:
+        """True when Region 0 of `key` reads `ple_emb` (so submitting HostPlane PLE has zero overlap)."""
+        g = self.granularity_of(key, n_rows)
+        if "regions" in self.__dict__:
+            regs = self.regions(key, g)
+        else:
+            rc = self.__dict__.get("_region_cache")
+            regs = rc.get((g, key)) if rc is not None else None
+            if regs is None:
+                regs = self.regions(key, g)
+        if not regs:
+            return False
+        r0 = regs[0]
+        cached = self.__dict__.get("_r0_ple_cache")
+        if cached is not None and cached[0] is r0:
+            return cached[1]
+        has = "ple_emb" in r0.inputs
+        self._r0_ple_cache = (r0, has)
+        return has
+
+    def _out_reuse_enter(self, key, B: int, C: int, L: int, slot: int):
+        """Return an `rt.out_reuse_scope` for `(g, B, C, L)`, clearing banks on granularity change and capping at
+        `OUT_REUSE_MAX_TAGS` LRU entries."""
+        g = self.granularity_of(key, B * L)
+        banks = self.__dict__.get("_out_reuse_banks")
+        if banks is None:
+            banks = self._out_reuse_banks = OrderedDict()
+        if self.__dict__.get("_out_reuse_last_g") != g:
+            banks.clear()
+            self._out_reuse_last_g = g
+        tag = (g, B, C, L)
+        if tag in banks:
+            banks.move_to_end(tag)
+        else:
+            while len(banks) >= OUT_REUSE_MAX_TAGS:
+                banks.popitem(last=False)
+            banks[tag] = {}
+        return rt.out_reuse_scope(banks, tag, slot)
+
+    def _chain_launch(self, batches, rows, B: int, C: int, samp, accept, static=None, deferred_static=None) -> dict:
+        """Build the chain's inputs and launch its regions (no wait). static: the step's token-independent inputs
+        prepared ahead (decode_prepare: block tables, slots, g1_slots/g1_cwr, MoE row masks), else built here.
+        deferred_static (with static): [(input names, builder)] of static inputs built right before their first
+        reader region (plan 118's launch-time patch: the own group's block tables and slots after a dead own row);
+        built at once where inputs are not deferred.
+        With Engine.run_regions (`_can_defer_inputs`; else every input is built up front):
+        - Reuses 2-slot ping-pong device buffers for small transient step inputs (H2D_REUSE_MAX_BYTES).
+        - Unless FLASHNEXT_DEBUG_DUMP, wraps the chain `run_regions` in a 2-slot ping-pong output buffer bank
+          (`rt.out_reuse_scope`) synced with the H2D reuse parity. The banks act on Engine.run_regions' compiled
+          regions; on the eager path, too, they apply only where Engine.run_regions runs the chain (a replaced
+          run_regions, such as the tests' host oracles, launches none).
+        - Issues `ids` + `g1_crd`/`g1_sel` H2Ds immediately, then submits lightweight `ple_spec` to the background
+          HostPlane worker right before Region 0, so `ctx_arr` build + `ple_host._embed` run off the pre-R0 main
+          thread (synchronously before Region 1 when Region 0 reads `ple_emb`).
+        - Materializes `(ple_rows, ple_emb)` right before Region 1 (`[L1]`), `positions` (+ uncached `block_tables`)
+          right before Region 2 (`[L2..L3 front]`), and `(samp, drafts, ndrafts, acc_force)` before `lm_head`."""
         k = self.ecfg.mtp_k
         L = k + 1
         mine = batches[self.own]
-        inp = self._decode_inputs(rows, B, L, C, samp=samp) | self._chain_inputs(
-            mine, B, None if accept is None else accept[self.own]) | {
-            "moe_live": self._moe_live(live, B * L, "decode"),
-            "chain.moe_live": self._moe_live([len(b) for b in batches], B, "mtp_decode")}
-        env = self.run_regions((prog.CHAIN_PHASE, L), inp)
-        if between is not None:  # the caller's launches while the chain runs (plan 57's async import rounds)
-            between()
-        res = self._finish(env, "chain.out", B=B, rows=B * L, C=C).reshape(self.world, -1)
+        chain_key = (prog.CHAIN_PHASE, L)
+        use_out_reuse = not _DEBUG_DUMP and self._uses_engine_run_regions()
+        if self._can_defer_inputs():
+            banks = self.__dict__.get("_h2d_reuse_banks")
+            if banks is None:
+                banks = self._h2d_reuse_banks = ({}, {})
+            out_slot = self.__dict__.get("_h2d_reuse_parity", 0)
+            self._h2d_reuse_parity = out_slot ^ 1
+            self._h2d_reuse_ctx = (banks[out_slot], {})
+            self._h2d_reuse_max = H2D_REUSE_MAX_BYTES
+            ple_job = None
+            ple_t0 = 0.0
+            try:
+                ids_arr = np.full(B * L, self.ecfg.pad_token, dtype=np.int32)
+                off = 0
+                for _, toks in rows:
+                    nt = len(toks)
+                    ids_arr[off:off + nt] = toks
+                    off += nt
+                inp = {"ids": self._h2d(torch.from_numpy(ids_arr))}
+                if decode_pd.uses_g1(self.ecfg):
+                    g1_sl = [(r.slots or [r.slot])[0] for r, _ in rows]
+                    g1_ac = [r.g1_acc for r, _ in rows]
+                    if static is not None and "g1_slots" in static and "g1_cwr" in static:
+                        g1 = decode_pd.g1_dynamic(g1_sl, g1_ac, B, L, self.ecfg.num_slots)
+                    else:
+                        g1 = decode_pd.g1_inputs(g1_sl, g1_ac, B, L, self.ecfg.num_slots)
+                    for gk, gv in g1.items():
+                        inp[gk] = self._h2d(gv)
+                ple_spec = None
+                if (self.ple_host is not None and hasattr(self.ple_host, "_embed") and "_ple_inputs" not in self.__dict__
+                        and not self._chain_r0_reads_ple(chain_key, B * L)):
+                    nk = self.cfg.ngram_size - 1
+                    eos = self.cfg.eos_token_id
+                    ple_spec = [(r.ngram_ctx, toks) for r, toks in rows]
+                    ple_t0 = time.perf_counter()
+                    ple_job = self._ensure_ple_plane().submit(
+                        _ple_embed_rows, self.ple_host, ids_arr, ple_spec, B, L, nk, eos, name="ple_dec",
+                    )
+                deferred = []
+                if static is not None:
+                    inp.update(static)
+                    extra = list(deferred_static or ())
+                    if "slots" not in static and not any("slots" in ks for ks, _ in extra):
+                        deferred.append((_DEFER_SLOTS,
+                                         lambda: self._decode_slots([r for r, _ in rows], B, L)))
+                    deferred.extend(extra)
+                else:
+                    inp["moe_live"] = self._moe_live([len(b) * L for b in batches], B * L, "decode")
+                    slots_built = [False]
+
+                    def _build_slots():
+                        slots_built[0] = True
+                        return self._decode_slots([r for r, _ in rows], B, L)
+
+                    deferred.append((_DEFER_SLOTS, _build_slots))
+
+                    def _build_static_kv():
+                        if "_decode_static" in self.__dict__:
+                            st = self._decode_static([r for r, _ in rows], B, L, C)
+                            skip = set(inp) | ({"slots", "out_slots"} if slots_built[0] else set())
+                            return {sk: sv for sk, sv in st.items() if sk not in skip}
+                        return self._decode_static_kv([r for r, _ in rows], B, L, C)
+
+                    deferred.append((_DEFER_STATIC_KV, _build_static_kv))
+                    deferred.append((_DEFER_CHAIN_MOE_LIVE,
+                                     lambda: {"chain.moe_live": self._moe_live([len(b) for b in batches], B,
+                                                                               "mtp_decode")}))
+
+                def _build_ple():
+                    nonlocal ple_job
+                    out = {}
+                    if getattr(self.ecfg, "ple_window", False) and getattr(self.cfg, "ple_layer_ids", ()):
+                        Ls = self.cfg.ple_conv_state_len
+                        pr = decode_pd.ple_window_rows([r.slot for r, _ in rows], [r.g1_acc for r, _ in rows],
+                                                       B, Ls, Ls + L)
+                        out["ple_rows"] = self._h2d(pr)
+                    if ple_job is not None:
+                        emb = self._ple_plane.result(ple_job)
+                        ple_job = None
+                        b = getattr(self, "_build", None)
+                        if b is not None:
+                            b["ple"] += time.perf_counter() - ple_t0
+                        out["ple_emb"] = self._h2d(emb)
+                    else:
+                        nk_l = self.cfg.ngram_size - 1
+                        eos_l = self.cfg.eos_token_id
+                        spec_l = ple_spec if ple_spec is not None else [(r.ngram_ctx, toks) for r, toks in rows]
+                        out.update(self._ple_inputs(ids_arr.astype(np.int64).reshape(-1, 1),
+                                                    _ple_build_ctx_arr(spec_l, B, L, nk_l, eos_l)))
+                    return out
+
+                def _build_positions():
+                    pos_arr = np.zeros(B * L, dtype=np.int64)
+                    poff = 0
+                    for r, toks in rows:
+                        sl = r.seq_len
+                        nt = len(toks)
+                        for j in range(nt):
+                            pos_arr[poff + j] = sl + j
+                        poff += nt
+                    return {"positions": self._h2d(torch.from_numpy(pos_arr))}
+
+                def _build_head_chain():
+                    out = self._chain_inputs(mine, B, None if accept is None else accept[self.own])
+                    if self.ecfg.sample_k:
+                        out["samp"] = self._build_samp(samp, B, L)
+                    return out
+
+                deferred.append((_DEFER_PLE, _build_ple))
+                deferred.append((_DEFER_POS, _build_positions))
+                deferred.append((_DEFER_HEAD, _build_head_chain))
+                self._deferred_inputs = deferred
+                if use_out_reuse:
+                    with self._out_reuse_enter(chain_key, B, C, L, out_slot):
+                        env = self.run_regions(chain_key, inp)
+                else:
+                    env = self.run_regions(chain_key, inp)
+            finally:
+                self._deferred_inputs = None
+                self._h2d_reuse_ctx = None
+                if ple_job is not None:
+                    try:
+                        self._ple_plane.result(ple_job)
+                    except Exception:  # noqa: BLE001 - do not mask primary run_regions exception
+                        pass
+            return dict(env=env, batches=batches, B=B, C=C, L=L, accept=accept, fwd=getattr(self, "_fwd", None))
+        if static is None:
+            inp = self._decode_inputs(rows, B, L, C, samp=samp) | self._chain_masks(batches, B, L)
+        else:
+            for _, fn in deferred_static or ():
+                static = static | fn()
+            inp = self._decode_dynamic(rows, B, L, C, samp=samp, have=static) | static
+        inp |= self._chain_inputs(mine, B, None if accept is None else accept[self.own])
+        if use_out_reuse:
+            out_slot = self.__dict__.get("_out_reuse_parity", 0)
+            self._out_reuse_parity = out_slot ^ 1
+            with self._out_reuse_enter(chain_key, B, C, L, out_slot):
+                env = self.run_regions(chain_key, inp)
+        else:
+            env = self.run_regions(chain_key, inp)
+        return dict(env=env, batches=batches, B=B, C=C, L=L, accept=accept, fwd=getattr(self, "_fwd", None))
+
+    def _chain_masks(self, batches, B: int, L: int) -> dict:
+        """The chain's MoE row masks: the verify's (and MTP pass 1's) B x L rows, passes 2..k's B rows."""
+        return {"moe_live": self._moe_live([len(b) * L for b in batches], B * L, "decode"),
+                "chain.moe_live": self._moe_live([len(b) for b in batches], B, "mtp_decode")}
+
+    def _chain_complete(self, h: dict):
+        """Read the chain's one output and commit: per group, per request the emitted tokens."""
+        k = self.ecfg.mtp_k
+        batches, B, C, L, accept = h["batches"], h["B"], h["C"], h["L"], h["accept"]
+        if h["fwd"] is not None:  # this forward's record (another forward may have launched since: lookahead)
+            self._fwd = h["fwd"]
+        res = self._finish(h["env"], "chain.out", B=B, rows=B * L, C=C).reshape(self.world, -1)
+        tp = self.ecfg.tp
+        is_float = res.is_floating_point()
+        rows_v = res[:len(batches) * tp:tp].tolist()
+        BL = B * L
+        BLB = BL + B
+        B2 = B * 2
+        allocs = self.state.allocs
+        k_ng = self.cfg.ngram_size - 1
+        tot_drafted = 0
+        tot_accepted = 0
+        tot_verify = 0
         out = []
         for g, reqs in enumerate(batches):
-            v = res[g * self.ecfg.tp].tolist()
-            y_all, acc, d_all = v[:B * L], v[B * L:B * L + B], v[B * L + B:]
+            if not reqs:
+                out.append([])
+                continue
+            v = rows_v[g]
+            acc_g = None if accept is None else accept[g]
+            ag_def = allocs[g]
+            fast_adv = type(ag_def).advance is Alloc.advance and "advance" not in ag_def.__dict__
             og = []
             for b, r in enumerate(reqs):
-                y = y_all[b * L:(b + 1) * L]
-                a = int(acc[b])
-                f = None if accept is None else accept[g][b]
+                off = b * L
+                a = int(v[BL + b]) if is_float else v[BL + b]
+                dr = r.drafts
+                ndr = len(dr)
+                f = None if acc_g is None else acc_g[b]
                 if f is not None:
-                    want = max(0, min(int(f), len(r.drafts)))
+                    fi = int(f)
+                    want = 0 if fi <= 0 else (ndr if fi >= ndr else fi)
                 else:
                     want = 0
-                    while want < len(r.drafts) and r.drafts[want] == y[want]:
+                    while want < ndr and dr[want] == v[off + want]:
                         want += 1
                 if a != want:
-                    raise RuntimeError(f"decode chain: device acceptance {a} != host rule {want} (group {g} request "
-                                       f"{r.rid}: drafts {r.drafts}, verify ids {y}, forced "
-                                       f"{None if accept is None else accept[g][b]})")
-                og.append(list(r.drafts[:a]) + [y[a]])
-                r.n_drafted = getattr(r, "n_drafted", 0) + len(r.drafts)
-                r.n_accepted = getattr(r, "n_accepted", 0) + a
-                self.stats["drafted"] += len(r.drafts)
-                self.stats["accepted"] += a
-                self.stats["verify_rows"] += 1
-                self.state.allocs[r.group].advance(r, [r.next_tok] + list(r.drafts[:a]))
+                    raise RuntimeError(
+                        f"decode chain: device acceptance {a} != host rule {want} (group {g} request "
+                        f"{r.rid}: drafts {dr}, verify ids {v[off:off + L]}, forced {f})")
+                ya = v[off + a]
+                if a == 0:
+                    og.append([ya])
+                elif a == 1:
+                    og.append([dr[0], ya])
+                else:
+                    og.append(list(dr[:a]) + [ya])
+                tot_drafted += ndr
+                tot_accepted += a
+                tot_verify += 1
+                if type(r) is Request:
+                    r.n_drafted += ndr
+                    r.n_accepted += a
+                else:
+                    r.n_drafted = getattr(r, "n_drafted", 0) + ndr
+                    r.n_accepted = getattr(r, "n_accepted", 0) + a
+                nt = r.next_tok
+                if fast_adv and r.group == g:
+                    r.seq_len += 1 + a
+                    rtoks = r.tokens
+                    if a == 0:
+                        rtoks.append(nt)
+                        if k_ng == 2:
+                            ng = r.ngram_ctx
+                            if len(ng) >= 2:
+                                r.ngram_ctx = [ng[-1], nt]
+                            else:
+                                r.ngram_ctx = (ng + [nt])[-2:]
+                        elif k_ng > 0:
+                            r.ngram_ctx = (r.ngram_ctx + [nt])[-k_ng:]
+                        else:
+                            r.ngram_ctx = r.ngram_ctx + [nt]
+                    elif a == 1:
+                        d0 = dr[0]
+                        rtoks.append(nt)
+                        rtoks.append(d0)
+                        if k_ng == 2:
+                            r.ngram_ctx = [nt, d0]
+                        elif k_ng > 0:
+                            r.ngram_ctx = (r.ngram_ctx + [nt, d0])[-k_ng:]
+                        else:
+                            r.ngram_ctx = r.ngram_ctx + [nt, d0]
+                    else:
+                        da = list(dr[:a])
+                        rtoks.append(nt)
+                        rtoks.extend(da)
+                        if k_ng == 2:
+                            r.ngram_ctx = [da[-2], da[-1]]
+                        elif k_ng > 0:
+                            if 1 + a >= k_ng:
+                                r.ngram_ctx = ([nt] + da)[-k_ng:]
+                            else:
+                                r.ngram_ctx = (r.ngram_ctx + [nt] + da)[-k_ng:]
+                        else:
+                            r.ngram_ctx = r.ngram_ctx + [nt] + da
+                else:
+                    allocs[r.group].advance(r, [nt] + list(dr[:a]))
                 if len(r.slots) > 1:
                     r.slot = r.slots[a]
                 r.g1_acc = a + 1
-                r.next_tok = y[a]
-                r.drafts = [int(d_all[i * B + b]) for i in range(k)]
+                r.next_tok = ya
+                if is_float:
+                    r.drafts = [int(v[BLB + i * B + b]) for i in range(k)]
+                elif k == 3:
+                    r.drafts = [v[BLB + b], v[BLB + B + b], v[BLB + B2 + b]]
+                elif k == 2:
+                    r.drafts = [v[BLB + b], v[BLB + B + b]]
+                elif k == 1:
+                    r.drafts = [v[BLB + b]]
+                else:
+                    r.drafts = [v[BLB + i * B + b] for i in range(k)]
             out.append(og)
+        self.stats["drafted"] += tot_drafted
+        self.stats["accepted"] += tot_accepted
+        self.stats["verify_rows"] += tot_verify
         return out
+
+    # ------------------------------------------------------------------ lookahead halves (plan 68: decode chain)
+    def decode_prepare(self, batches, B: int | None = None, C: int | None = None, pending=None) -> dict:
+        """A composed chain step's token-independent inputs, built while the previous step runs
+        (decode_lookahead.prepare)."""
+        return decode_lookahead.prepare(self, batches, B=B, C=C, pending=pending)
+
+    def decode_launch(self, batches, sampling=None, accept=None, prep=None, B: int | None = None,
+                      C: int | None = None) -> dict:
+        """Launch a chain step of the live rows after the previous step's read-back (decode_lookahead.launch)."""
+        return decode_lookahead.launch(self, batches, sampling=sampling, accept=accept, prep=prep, B=B, C=C)
+
+    def decode_complete(self, h: dict):
+        """The launched chain step's one read-back and commits (decode_step's result)."""
+        return decode_lookahead.complete(self, h)
+
+    def lookahead_self_test(self, log=None, **kw) -> dict:
+        """Start-up check of the lookahead order (decode_lookahead.self_test); raises on a mismatch."""
+        return decode_lookahead.self_test(self, log=log or self.log, **kw)
 
     def decode_test_rows(self) -> int:
         """Rows of the sharded decode kernels' start-up checks: the MTP verify's front rows, max bucket x (k + 1)

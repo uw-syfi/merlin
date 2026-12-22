@@ -5,7 +5,8 @@ import random
 
 import pytest
 
-from merlin.serving.qwen3_8_flash_next.service.prefix_cache import BLOCK, PrefixCache
+from merlin.serving.qwen3_8_flash_next.service.prefix_cache import (BLOCK, PrefixCache, block_keys, prefix_hashes,
+                                                                 prefix_hashes_keys)
 from merlin.serving.qwen3_8_flash_next.service.tests.fake_engine import fake_alloc
 
 
@@ -382,3 +383,174 @@ def test_two_instances_fed_the_same_operations_are_identical():
     b = run_ops(5)
     assert a[3] == b[3] and a[4] == b[4] and dump(a[1]) == dump(b[1])
     assert a[0].free_counts() == b[0].free_counts() and a[0].refs == b[0].refs and a[0].free_slots == b[0].free_slots
+
+
+# ---------------------------------------------------------------------------------------------- plan 105: rematch
+def rematch_ops(seed, steps=200, n_conv=5, n_wait=14, keyed=False):
+    """A random lineage workload on one trie with its change log on (growth turns, pull-backs, concurrent twins in
+    sibling lineages, restores that touch their entry, state moves, KV-block and state-slot pressure), plus waiting
+    prompts with memos of random age; yields after every insert and eviction (every version bump) with (trie,
+    waiting, rng). keyed: the admissions' match, the duplicate check and the insert run over the prompt's block keys."""
+    rng = random.Random(seed)
+    al = fake_alloc(num_blocks=80, num_slots=12, kv_shards=4)
+    tr = PrefixCache(0, al, al.free_slots.append)
+    tr.enable_log()
+    convs = [PREAMBLE + toks(rng.randint(20, 300), 1000 * seed + i) for i in range(n_conv)]
+    live, waiting = [], []
+
+    def waiter():
+        """A prompt the trie may hold a prefix of: a conversation cut anywhere (block and entry depths included),
+        extended, with one token changed, or unrelated."""
+        p = list(rng.choice(convs))
+        r = rng.random()
+        if r < 0.3:
+            ends = [e.depth for e in tr.entries] or [BLOCK]
+            cut = rng.choice(ends) + rng.choice([0, 0, 1, -1, BLOCK])
+            p = p[:max(1, cut)]
+        elif r < 0.6:
+            p = p + toks(rng.randint(1, 200), rng.randrange(1 << 30))
+        elif r < 0.8 and len(p) > BLOCK:
+            p[rng.randrange(len(p))] += 1
+        else:
+            p = toks(rng.randint(1, 400), rng.randrange(1 << 30))
+        e = tr.match(p)
+        return [p, prefix_hashes(p), block_keys(p), tr.version, e, rng.choice([0.9, 0.5, 0.05])]  # refresh rate
+
+    def fits(need):
+        return all(f >= n for f, n in zip(al.free_counts(), need))
+
+    for step in range(steps):
+        i = rng.randrange(n_conv)
+        p = convs[i]
+        if rng.random() < 0.2:
+            p = p[:rng.randint(32, len(p))]
+        if len(p) > 4000:
+            p = p[:rng.randint(32, 600)]
+        p = p + toks(rng.randint(1, 400), 7 * step + seed)
+        convs[i] = p
+        keys = block_keys(p) if keyed else None
+        while len(waiting) < n_wait:
+            waiting.append(waiter())
+        if rng.random() < 0.3:
+            waiting.pop(rng.randrange(len(waiting)))
+        while live and (len(live) >= 4 or rng.random() < 0.3):
+            al.release(live.pop(rng.randrange(len(live))))
+        if tr.entries and al.free_slots and rng.random() < 0.2:  # a state moves to another handle (no version bump)
+            e = tr.entries[rng.randrange(len(tr.entries))]
+            old = e.slot
+            tr.move(e, al.free_slots.pop(0))
+            al.free_slots.append(old)
+        for _ in range(2 if rng.random() < 0.15 else 1):  # sometimes a concurrent twin (a sibling lineage)
+            e = tr.match(p) if keys is None else tr.match_keys(len(p), keys)
+            pinned = (e,) if e is not None else ()
+            need = al.blocks_needed(len(e.blocks) if e else 0, len(p))
+            while not fits(need) and (v := tr.victim(pinned, leaves_only=True)) is not None:
+                tr.evict(v)
+                yield tr, waiting, rng
+            if not fits(need):
+                continue
+            if not al.free_slots:
+                v = tr.victim(pinned)
+                if v is None:
+                    continue
+                tr.evict(v)
+                yield tr, waiting, rng
+            r = restore(al, e, len(p), step) if e is not None else req(al, len(p), step)
+            if e is not None:
+                tr.touch(e, step)  # recency only (no version bump)
+            live.append(r)
+            S = snap(len(p))
+            if S < BLOCK or S <= (e.depth if e else 0) or tr.find(p, S, keys) is not None:
+                continue
+            if not al.free_slots:
+                v = tr.victim()
+                if v is None:
+                    continue
+                tr.evict(v)
+                yield tr, waiting, rng
+            tr.insert(r.blocks, p, S, al.free_slots.pop(0), p[S - 2:S], step, keys=keys)
+            yield tr, waiting, rng
+
+
+@pytest.mark.parametrize("seed,dev_log", [(11, None), (12, None), (13, 6)])
+def test_rematch_equals_match_random(monkeypatch, seed, dev_log):
+    """Plan 105 fix B: with the device trie's change log on, rematch and its keyed walk (fix A) return match(p) for
+    every waiting prompt after every insert and eviction (whatever version its memo is from: memos refresh at random
+    rates, and a short log sends old memos below the floor), match_keys equals match, and the log skips most walks.
+    Every version bump logs one record (touch and move change no match and bump nothing)."""
+    from merlin.serving.qwen3_8_flash_next.service import prefix_cache as PC
+
+    if dev_log is not None:
+        monkeypatch.setattr(PC, "DEV_LOG", dev_log)
+    n = dict(checks=0, behind=0, skipped=0, adds=0, drops=0, floor=0)
+    last = 0
+    for tr, waiting, rng in rematch_ops(seed):
+        assert tr.version == last + 1 and tr._log[-1][0] == tr.version  # one log record per version bump
+        last = tr.version
+        n["adds" if tr._log[-1][1] == "add" else "drops"] += 1
+        for w in waiting:
+            p, hs, keys, v, prev, refresh = w
+            want = tr.match(p)
+            assert tr.match_keys(len(p), keys) is want
+            stale = tr.stale(len(p), hs, v, prev)
+            assert stale or prev is want, (v, tr.version)
+            assert tr.rematch(p, hs, v, prev) is want and tr.rematch(p, hs, v, prev, keys=keys) is want
+            n["checks"] += 1
+            n["behind"] += v != tr.version
+            n["skipped"] += not stale
+            n["floor"] += v < tr._log_floor
+            if rng.random() < refresh:
+                w[3], w[4] = tr.version, want
+    stack = [tr.root]
+    while stack:  # every node carries its path hash (prefix_hashes of its path, last entry)
+        node = stack.pop()
+        for kids in node.children.values():
+            for c in kids:
+                assert c.ph == hash((node.ph, c.key))
+                stack.append(c)
+    for e in tr.entries:
+        path, node = [], e.node
+        while node is not tr.root:
+            path.append(node.key)
+            node = node.parent
+        toks_ = [t for k in reversed(path) for t in k]
+        assert prefix_hashes(toks_)[-1] == e.node.ph and prefix_hashes_keys(block_keys(toks_)) == prefix_hashes(toks_)
+    assert n["adds"] > 40 and n["drops"] > 20 and n["checks"] > 3000
+    assert n["skipped"] > 0.8 * (n["behind"] - n["floor"]), n  # most changes cannot alter a given prompt's match
+    assert (n["floor"] > 20) == (dev_log is not None), n
+    assert len(tr._log) <= 2 * PC.DEV_LOG
+
+
+def test_keyed_walks_leave_an_identical_trie():
+    """Plan 105 (the profile's sched_keys): the same operations with the admissions' match, the duplicate check and
+    the insert over block keys leave the same trie (nodes, keys, blocks, path hashes, entries, seqs, subtree counts,
+    counters) and the same change log as over tokens."""
+    def full(tr):
+        out, stack = [], [tr.root]
+        while stack:
+            node = stack.pop()
+            out.append((node.depth, node.key, node.block, node.n_below, node.n_children, node.ph,
+                        None if node.entry is None else node.entry.seq))
+            for kids in node.children.values():
+                stack.extend(kids)
+        return out
+
+    tries = []
+    for keyed in (False, True):
+        for tr, _, _ in rematch_ops(14, keyed=keyed):
+            pass
+        tries.append(tr)
+    a, b = tries
+    assert a.counters["inserts"] > 40 and a.counters["evictions"] > 20 and a.counters["moves"] > 5
+    assert dump(a) == dump(b) and full(a) == full(b) and a._log == b._log
+    assert (a.version, a.n_nodes, a.n_branches, a.n_siblings) == (b.version, b.n_nodes, b.n_branches, b.n_siblings)
+
+
+def test_enable_log_starts_with_the_trie():
+    al, tr, _ = setup()
+    tr.enable_log()
+    tr.insert(req(al, 100).blocks, toks(100, 3), 64, 5, [1, 2], step=1)
+    _, tr2, _ = setup()
+    tr2.insert(req(tr2.alloc, 100).blocks, toks(100, 3), 64, 5, [1, 2], step=1)
+    with pytest.raises(AssertionError):
+        tr2.enable_log()  # nodes inserted before the log have no path hash

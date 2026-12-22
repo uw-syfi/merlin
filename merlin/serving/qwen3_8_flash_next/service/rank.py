@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import signal
 
-from . import host_budget, lifecycle, numa_place, pd_arena, procutil
+from . import cpu_diag, flight, host_budget, lifecycle, numa_place, pd_arena, procutil
 from .profiles import PROFILES
 from .replica import RankSpec, rank_logger, set_phase, warm_and_serve
 
@@ -29,6 +29,8 @@ def prepare_rank_process(spec: RankSpec) -> None:
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
     signal.signal(signal.SIGTERM, signal.SIG_DFL)  # the group SIGTERM ends a rank immediately
     signal.signal(signal.SIGINT, signal.SIG_IGN)   # interactive Ctrl-C: the supervisor stops the ranks
+    flight.register_stack_dump(spec.log_dir, spec.pool or f"replica{spec.replica}", spec.rank)
+    cpu_diag.start(spec.log_dir, f"{spec.pool or f'replica{spec.replica}'}_r{spec.rank}")  # FLASHNEXT_CPU_DIAG=1 only
     set_phase(spec, lifecycle.PHASE_SPAWNED)
     os.environ["NEURON_RT_ROOT_COMM_ID"] = f"127.0.0.1:{spec.comm_port}"
     host_budget.apply_malloc_env()  # FLASHNEXT_MALLOC_ARENA_MAX / _MMAP_THRESHOLD (the profile's policy; plan 67)
@@ -39,7 +41,7 @@ def rank_entry(spec: RankSpec) -> None:
     prepare_rank_process(spec)
     from merlin.serving.qwen3_8_flash_next.neuron.engine.launch import _worker
 
-    _worker(rank_main, spec.rank, list(spec.cores), spec.gloo_port, spec)
+    _worker(rank_main, spec.rank, list(spec.cores), spec.gloo_port, spec, root=spec.work_root)
 
 
 def rank_main(rank: int, world: int, spec: RankSpec) -> None:

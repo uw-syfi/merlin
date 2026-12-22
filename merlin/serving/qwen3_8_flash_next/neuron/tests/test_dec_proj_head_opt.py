@@ -118,6 +118,19 @@ def test_fused_qsa_and_indexer_project_parity(tp, N):
         assert torch.equal(a, b)
 
 
+def test_state_manager_accepts_packed_and_unpacked_qsa_weights():
+    cfg, _ = pd_geometry.text_config()
+    ecfg = EngineConfig(**PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"].engine_kwargs())
+    ecfg.layers = (3,)
+    ecfg.num_blocks = 32
+    ecfg.num_slots = 8
+    ws = Q.shard_qsa_weights(_random_qsa_weights(seed=5), rank=0, size=4)
+    wp = Q.prepare_qsa_weights(ws)
+    st_u = StateManager(ecfg, cfg, {"layers": {3: {"kind": "qsa", "qsa": ws}}}, torch.device("meta"))
+    st_p = StateManager(ecfg, cfg, {"layers": {3: {"kind": "qsa", "qsa": wp}}}, torch.device("meta"))
+    for k in ("k", "v", "raw", "comp"):
+        assert st_u.pools["qsa_cache.L3"][k].shape == st_p.pools["qsa_cache.L3"][k].shape
+        assert st_u.pools["qsa_cache.L3"][k].dtype == st_p.pools["qsa_cache.L3"][k].dtype
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, Q.FP8])
@@ -278,5 +291,90 @@ def test_local_topk_chunks_bf16_and_argmax_from_topk(tp, k):
             assert want_k <= got_cand
 
 
+def test_program_head_sample_k_packed_ag_and_e2e_parity(monkeypatch):
+    cfg, _ = pd_geometry.text_config()
+    w_meta = pd_geometry.meta_weights(EngineConfig(**PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"].engine_kwargs()), cfg)
+    w_meta["layers"] = {0: w_meta["layers"][0]}
+
+    # Target head with sample_k=20: NO max_v/max_i, ONE packed all_top collective
+    ecfg_s = EngineConfig(**PROFILES["PD_DECODE_8C_B16_V2G_K3_FP8KV_LA"].engine_kwargs())
+    ecfg_s.layers = (0,)
+    SH.configure(2, sink=True)
+    try:
+        st_s = prog.build_stages(ecfg_s, cfg, w_meta, "decode", L=4)
+        st_m = prog.build_mtp_stages(ecfg_s, cfg, w_meta, "mtp_decode")
+    finally:
+        SH.configure(4, sink=False)
+    lm_s = next(s for s in st_s if s.name == "lm_head")
+    ag_s = next(s for s in st_s if s.name == "lm_head.ag")
+    cb_s = next(s for s in st_s if s.name == "argmax_combine")
+    assert lm_s.writes == ("top_v", "top_i")
+    assert ag_s.reads == ("top_v", "top_i") and ag_s.writes == ("all_top",)
+    assert cb_s.reads == ("all_top", "samp")
+
+    # MTP draft head stays greedy (sample_k = 0)
+    lm_m = next(s for s in st_m if s.name == "mtp.next_ids.lm_head")
+    ag_m = next(s for s in st_m if s.name == "mtp.next_ids.lm_head.ag")
+    assert lm_m.writes == ("mtp.next_ids.max_v", "mtp.next_ids.max_i")
+    assert ag_m.writes == ("mtp.next_ids.all_v", "mtp.next_ids.all_i")
+
+    # End-to-end execution of the built lm_head + lm_head.ag + argmax_combine stages across 4 TP ranks
+    tp, vl, N, H, K = 4, 8192, 6, 64, ecfg_s.sample_k
+    g = torch.Generator().manual_seed(303)
+    x = (torch.randn(N, H, generator=g) * 0.5).to(torch.bfloat16)
+    w_full = (torch.randn(tp * vl, H, generator=g) * 0.25).to(torch.bfloat16)
+    # Build exact full logits from per-shard F.linear (compact H=64, Vl=8192 -> exercises multi-chunk topk cleanly)
+    w_shards = [w_full[r * vl : (r + 1) * vl].contiguous() for r in range(tp)]
+    samp = torch.tensor([
+        [0.0, 0.0, 0.0, 0.0],       # greedy
+        [0.0, 20.0, 0.95, 0.5],     # greedy
+        [1.0, 1.0, 1.0, 0.5],       # top_k=1 == greedy
+        [1.0, 20.0, 0.95, 0.123],   # sampled
+        [0.7, 10.0, 0.9, 0.876],    # sampled
+        [1.2, 20.0, 1.0, 0.456],    # sampled
+    ], dtype=torch.float32)
+
+    # Run lm_head stage on each rank
+    envs = []
+    packs = []
+    for r in range(tp):
+        env = {
+            "sample": x,
+            "w.head": {"lm_head": w_shards[r], "vocab_start": torch.tensor([r * vl], dtype=torch.int32)},
+            "samp": samp,
+        }
+        lm_s.fn(env)
+        envs.append(env)
+        packs.append(torch.stack([env["top_v"].contiguous().view(torch.int32), env["top_i"].to(torch.int32)], dim=0))
+
+    # Simulate TP all_gather of packed int32 [tp, 2, N, K]
+    gathered = torch.stack(packs, dim=0)
+    monkeypatch.setattr(prog, "_all_gather", lambda t, scope="tp": gathered)
+    ag_s.fn(envs[0])
+    cb_s.fn(envs[0])
+    got_ids = envs[0]["next_ids.local"]
+
+    # Reference via separate argmax_local_bf16 + local_topk_bf16 + argmax_combine + sample_rows
+    vs, is_, tvs, tis = [], [], [], []
+    for r in range(tp):
+        lg_r = torch.nn.functional.linear(x, w_shards[r])
+        st_r = torch.tensor([r * vl], dtype=torch.int32)
+        v_, i_ = head_ops.argmax_local_bf16(lg_r, st_r)
+        tv_, ti_ = SP.local_topk_bf16(lg_r, K, st_r)
+        vs.append(v_), is_.append(i_), tvs.append(tv_), tis.append(ti_)
+    greedy_ref = head_ops.argmax_combine(torch.stack(vs), torch.stack(is_))
+    cv_ref = torch.stack(tvs).permute(1, 0, 2).reshape(N, -1)
+    ci_ref = torch.stack(tis).permute(1, 0, 2).reshape(N, -1)
+    want_ids = SP.sample_rows(cv_ref, ci_ref, samp, greedy_ref, K)
+    assert torch.equal(got_ids, want_ids)
+    assert torch.equal(got_ids[:3], greedy_ref[:3])
 
 
+@pytest.mark.parametrize(
+    "profile_name",
+    ["AGENTX_PD16_200M_B16_K2", "AGENTX_PD16_200M_B16_K3", "AGENTX_PD16_200M_B24_K2", "AGENTX_PD16_200M_B24_K3"],
+)
+def test_pd_geometry_all_200m_profiles(profile_name):
+    res = pd_geometry.check(profile_name)
+    assert res["status"] == "pass", res
+    assert res["diff"] == [], res["diff"]

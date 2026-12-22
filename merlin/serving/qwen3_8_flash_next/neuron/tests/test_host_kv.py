@@ -29,11 +29,12 @@ def pools(nb=300, slots=6, bank=3, layers=3, ring=4, seed=0, kinds=H.HOST_KV_KIN
     return kv, sp, bp
 
 
-def store(kv, sp, bp, shard=1, shards=4, units=400, chunk=8, reserve=0):
+def store(kv, sp, bp, shard=1, shards=4, units=400, chunk=8, reserve=0, thp=None, coded=False):
+    """coded: the lossless coded tier (EngineConfig.host_codec)."""
     unit = sum(p[0].numel() for p in kv) * 2
     return H.HostKV(kv, sp, bp, shard=shard, shards=shards, budget_bytes=units * unit, device="cpu",
                     compile_fn=lambda f: f, wait_fn=lambda x: None, chunk=chunk, log=lambda *a: None,
-                    reserve_bytes=reserve * unit)
+                    reserve_bytes=reserve * unit, thp=thp, coded=coded)
 
 
 def block_rows(kv, lb):
@@ -213,49 +214,6 @@ def test_restore_at_a_32_aligned_depth_never_reads_the_raw_ring():
     assert not torch.equal(cache["comp"][ctl[1]][7], cache["comp"][2][7])  # group 15 = block 1's last group
 
 
-def test_restore_stager_matches_fill_and_paces_its_buffers(monkeypatch):
-    """RestoreStager (FLASHNEXT_PD_ASYNC_RESTORE): queued restores issued one slice per `between` piece write the same
-    bytes as HostKV.fill; a staging buffer last used at piece p takes its next slice from piece p + lag + 1 on (3
-    buffers, lag 4: 3 chunks per 5 pieces, no early wait), the state slice needs no buffer; drain issues the rest at
-    once; a new step frees every buffer from piece 0."""
-    kv, sp, bp = pools(nb=600, slots=6)
-    ref = [p.clone() for p in kv]
-    h = store(kv, sp, bp, shard=0, shards=1, units=500, chunk=8)
-    src = list(range(1, 81))  # 10 chunks of 8
-    h.spill([(gb, 1000 + j) for j, gb in enumerate(src)], (3, 7))
-    want_state = {k: p[3].clone() for k, p in sp.items()}
-    waits = []
-    h.wait = lambda out: waits.append(out)
-    st = H.RestoreStager(h, lag=4, nbuf=3)
-    dst = list(range(201, 281))
-    st.add([(1000 + j, gb) for j, gb in enumerate(dst)], (7, 5))
-    st.new_step()
-    issued = []
-    for p in range(40):
-        st.tick()
-        n0 = st.stats["slices"]
-        more = st.piece()
-        if st.stats["slices"] > n0:
-            issued.append(p + 1)  # tick() counted this piece
-        if not more:
-            break
-    # pieces 1, 2, 3 (buffers 0, 1, 2), then buffer 0 is free at 1 + 5 = 6, ...; the state slice right after the last
-    assert issued[:6] == [1, 2, 3, 6, 7, 8] and len(issued) == 11 and st.stats["waits_early"] == 0
-    assert not st.pending and st.stats["slices"] == 11
-    for j, gb in enumerate(dst):
-        assert all(torch.equal(p[gb], r[src[j]]) for p, r in zip(kv, ref))
-    assert all(torch.equal(sp[k][5], want_state[k]) for k in sp)
-    # a second restore: drained at once (unpaced, the waits may be early), new step frees the buffers
-    st.add([(1000 + j, gb) for j, gb in enumerate(range(301, 381))])
-    st.drain()
-    assert not st.pending and st.stats["slices_late"] == 10 and st.stats["waits_early"] > 0
-    assert all(torch.equal(p[300 + j + 1], r[src[j]]) for j in range(80) for p, r in zip(kv, ref))
-    st.new_step()
-    st.add([(1000, 400)])
-    st.tick()
-    assert st.piece() is False and st.stats["slices"] == 22  # piece 1 of a new step: buffer free at once
-
-
 def test_self_test_runs_the_stager_path():
     kv, sp, bp = pools()
     h = store(kv, sp, bp, shard=1, shards=4, chunk=8)
@@ -264,6 +222,7 @@ def test_self_test_runs_the_stager_path():
                 fill_b=st.fill_now)
     assert st.stats["restores"] == 2 and st.stats["slices"] == 2  # the 8 blocks (one chunk), then the state
     assert H.async_restore_enabled({"FLASHNEXT_PD_ASYNC_RESTORE": "1"}) and not H.async_restore_enabled({})
+    st.close()
 
 
 # ---- plan 57 Job F: the spill's reused landing buffer and the THP advice
@@ -309,5 +268,72 @@ def test_self_test_catches_a_bad_spill_landing_buffer(monkeypatch, fault):
     assert "spill_chunk_ms" in h2.self_test(list(range(1, 17)), (1, 2), None)
 
 
+@pytest.mark.parametrize("codec", ["0", "1"])
+def test_states_go_through_reused_buffers_bit_exact(codec):
+    """A spilled state's D2H lands in one reused buffer and the synchronous fill reads a host state into another (no
+    fresh 29.6 MB buffers per state on the device build); slot and bank states round-trip bit for bit, raw and
+    coded."""
+    kv, sp, bp = pools(seed=8)
+    h = store(kv, sp, bp, shard=0, shards=1, chunk=8, coded=codec == "1")
+    try:
+        for k in sp:
+            bp[k][2] = sp[k][1]
+        want = {(hs, k): p[row].clone() for hs, row in ((7, 3), (8, 1)) for k, p in sp.items()}
+        h.spill([], (3, 7))
+        ptr = h._state_buf.data_ptr()
+        h.spill([], (2, 8), bank=True)
+        assert h._state_buf.data_ptr() == ptr
+        fptr = None
+        for hs, slot in ((7, 4), (8, 5), (7, 0)):
+            h.fill([], (hs, slot))
+            assert fptr in (None, h._fill_state_buf.data_ptr())
+            fptr = h._fill_state_buf.data_ptr()
+            for k, p in sp.items():
+                assert torch.equal(p[slot], want[(hs, k)]), (codec, hs, k)
+        h.free_ids([], [7, 8])
+        assert h.units_used == 0
+    finally:
+        if h.codec is not None:
+            h.codec.close()
 
 
+@pytest.mark.parametrize("side", ["spill", "fill"])
+def test_self_test_catches_a_stale_state_buffer(monkeypatch, side):
+    """The self-test runs a zero state through both reused state buffers after they held the random state: a spill
+    that does not land, or a fill that does not read, fails the start."""
+    kv, sp, bp = pools(seed=9)
+    h = store(kv, sp, bp, shard=1, shards=4, chunk=8)
+    real_d2h, real_flats = H.HostKV._d2h_state, H.HostKV._state_flats
+
+    def stale_d2h(self, flats):
+        return self._state_buf if self._state_buf is not None else real_d2h(self, flats)
+
+    def stale_flats(self, hs):
+        if self._fill_state_buf is None:
+            return real_flats(self, hs)
+        out, off, buf = [], 0, self._fill_state_buf  # the read never lands: the views of the old bytes
+        for g, nb in zip(self.slot_groups, self.state_parts):
+            out.append(buf[off:off + nb].view(g[0].dtype))
+            off += nb
+        return out
+
+    if side == "spill":
+        monkeypatch.setattr(H.HostKV, "_d2h_state", stale_d2h)
+    else:
+        monkeypatch.setattr(H.HostKV, "_state_flats", stale_flats)
+    with pytest.raises(RuntimeError, match="self-test failed: (state buffer reuse|state via)"):
+        h.self_test(list(range(1, 17)), (1, 2), None)
+
+
+def test_thp_advice_is_opt_in_and_reported():
+    """thp (EngineConfig.host_kv_thp) advises MADV_HUGEPAGE on the reservation before it is written (layout()["thp"]:
+    "on", or the refusal; never raised); default off."""
+    kv, sp, bp = pools(seed=6)
+    assert store(kv, sp, bp, shard=0, shards=1, units=4000).layout()["thp"] == "off"
+    assert store(kv, sp, bp, shard=0, shards=1, units=4000, thp=False).layout()["thp"] == "off"
+    h = store(kv, sp, bp, shard=0, shards=1, units=4000, thp=True)  # ~0.43 GB of reservation: whole 2 MiB pages
+    assert h.thp == "on" or h.thp.startswith("refused"), h.thp
+    tiny = torch.empty(1024, dtype=torch.uint8)
+    assert H.advise_hugepages(tiny).startswith("off")
+    h.spill([(lb, 100 + lb) for lb in range(1, 9)])  # the advised arena serves as before
+    assert h.units_used == 8

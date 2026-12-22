@@ -167,6 +167,48 @@ def test_hc_main_v2_and_served_v3_bitwise_lnc2_verifier():
 
 
 # ============================================================================================= TARGET 2: GDN d2h2/d2h3/d2p
+def test_gdn_d2h3_config_names_and_pd_geometry():
+    """Verify `d2h2`, `d2h3a`, `d2h3`, `d2p` wire cleanly into config, B03 names, floor kernels, and `pd_geometry`."""
+    mod = load_nki_module("gdn_layer_nki.py")
+    for v in ("d2h2", "d2h3a", "d2h3", "d2p", "d2h4_dir", "d2h4_nop", "d2h4", "d2h4_stw",
+              "d2h5_mb8", "d2h5_mb8_s1", "d2h5_mb8_pre", "d2h5_mb8_s1_early", "d2h6_mb4", "d2h6_mb4_s1"):
+        assert v in mod.CORE_VARIANTS
+        assert v in GL.G1_PREBUILD_VARIANTS
+    for v in ("d2h2", "d2h3a", "d2h3", "d2p", "d2h4_stw"):
+        assert v in mod.FLOOR_KERNELS
+    for v in ("d2h2", "d2h3a", "d2h3", "d2h4_dir", "d2h4_nop", "d2h4", "d2h4_stw",
+              "d2h5_mb8", "d2h5_mb8_s1", "d2h5_mb8_pre", "d2h5_mb8_s1_early", "d2h6_mb4", "d2h6_mb4_s1"):
+        assert v in cfg_mod.GDN_G1_VARIANTS
+        assert GL.ssm_layout(v) == "hkv"
+        assert mod.CORE_VARIANTS[v][1] == "hkv"
+    assert GL.ssm_layout("d2p") == "pkhv" and mod.CORE_VARIANTS["d2p"][1] == "pkhv"
+
+    names = {
+        mod.kernel_name("g1"),
+        mod.kernel_name("d2h"),
+        mod.kernel_name("d2h2"),
+        mod.kernel_name("d2h3a"),
+        mod.kernel_name("d2h3"),
+        mod.kernel_name("d2p"),
+        mod.kernel_name("d2h4_dir"),
+        mod.kernel_name("d2h4_nop"),
+        mod.kernel_name("d2h4"),
+        mod.kernel_name("d2h4_stw"),
+        mod.kernel_name("d2h5_mb8"),
+        mod.kernel_name("d2h5_mb8_s1"),
+        mod.kernel_name("d2h5_mb8_pre"),
+        mod.kernel_name("d2h5_mb8_s1_early"),
+        mod.kernel_name("d2h6_mb4"),
+        mod.kernel_name("d2h6_mb4_s1"),
+        mod.kernel_name("d2h6_mb4_s1", tag="g0"),
+        mod.kernel_name("d2h2", ablate="no_in_proj"),
+        mod.kernel_name("d2h2", ablate="no_conv_recur"),
+        mod.kernel_name("d2h2", ablate="no_out_proj"),
+    }
+    assert len(names) == 20
+
+    res = pd_geometry.check("AGENTX_PD16_200M_B16_K3")
+    assert res["status"] == "pass" and res["diff"] == [], res
 
 
 def _run_gdn_chained_verifier(mod, w_host, dims, variant: str, B: int, L: int, ssm_dtype, steps: int = 4):
