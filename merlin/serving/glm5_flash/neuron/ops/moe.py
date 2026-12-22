@@ -941,19 +941,27 @@ def _active_kernel(w, M: int = 0):
     return _FP8_ACTIVE_M128 if M > BLOCK_MAX_M else _FP8_ACTIVE
 
 
-def kernel_rows(M: int) -> int:
-    """glm-agentx-uc-c32 plan 11: the routed decode kernels' row count for M gathered rows. The M <= 128 body
-    (`moe_fp8_m128_nki`, block and per-channel) splits its down / scatter PSUM tiles for IL x M <= 512 (M <= 64) or
-    M 128 only (its kernel_assert refuses M 96: "down / scatter PSUM split IL=8 M=96 TS=1 SS=1"), so a count between the
-    two kernels' sizes (64 < M < 128: the decode-only replica's 24-row verify, M 96) runs on 128 rows; M otherwise."""
-    return ACTIVE_MAX_M if BLOCK_MAX_M < M < ACTIVE_MAX_M else M
+PAD_ROWS = ACTIVE_MAX_M  # plan 11's padded control: 64 < M < 128 gathered rows on the M 128 kernel's 128 rows
+
+
+def kernel_rows(M: int, m_kernel: int | None = None) -> int:
+    """The routed decode kernels' row count for M gathered rows. glm-agentx-uc-c32 plan 34: M itself (the M <= 128 body,
+    `moe_fp8_m128_nki` block and per-channel, splits its down / scatter PSUM tiles with ceil division, so the
+    decode-only replica's 24-row verify, M 96, runs natively on M 128's split structure). m_kernel: an explicit row
+    count >= M (the control: PAD_ROWS for plan 11's form, which padded 64 < M < 128 to 128 rows while plan 12's floor
+    split refused M 96: "down / scatter PSUM split IL=8 M=96 TS=1 SS=1")."""
+    if m_kernel is None:
+        return M
+    if not M <= m_kernel <= ACTIVE_MAX_M:
+        raise ValueError(f"kernel rows {m_kernel} for {M} gathered rows: need M <= rows <= {ACTIVE_MAX_M}")
+    return m_kernel
 
 
 def _pad_rows(t, M: int):
     """Plan 11: t [m, ...] with M - m zero rows appended (t itself when m == M). The extra rows get no work item (the
     fused path: validity 0, so no routing weight, `keep_routing`; the torch glue: no item columns, `row_items`
     m_kernel), so every real row's partial is computed on its own as before (i15 plan 2: rows are independent); the
-    output keeps the real rows only."""
+    output keeps the real rows only. Plan 34: used by the padded control only (`kernel_rows` m_kernel)."""
     return t if t.shape[0] == M else torch.cat([t, t.new_zeros((M - t.shape[0],) + tuple(t.shape[1:]))])
 
 
@@ -1257,11 +1265,12 @@ def route_vs_reference(x, w_cpu, outs, ids_other=None) -> dict:
     return res
 
 
-def routed_fp8_active_fused(x, w, keep=None):
+def routed_fp8_active_fused(x, w, keep=None, m_kernel: int | None = None):
     """i15 plan 21: `routed_fp8_active` with the routing and the work items computed by the routing kernel
-    (`route_tables`) instead of the torch glue: the routed-row kernel (unchanged) on its tables. -> fp32 [M, H]."""
+    (`route_tables`) instead of the torch glue: the routed-row kernel (unchanged) on its tables. -> fp32 [M, H].
+    m_kernel (plan 34): the kernels' row count (`kernel_rows`; None: M, native; PAD_ROWS: plan 11's padded control)."""
     M = x.shape[0]
-    Mk = kernel_rows(M)
+    Mk = kernel_rows(M, m_kernel)
     if Mk != M:  # plan 11: zero rows of validity 0 up to the kernels' row count (`kernel_rows`)
         keep = torch.ones(M, 1, dtype=torch.float32, device=x.device) if keep is None else keep
         x, keep = _pad_rows(x, Mk), _pad_rows(keep, Mk)
@@ -1277,7 +1286,7 @@ def routed_fp8_active_fused(x, w, keep=None):
     return y if Mk == M else y[:M]
 
 
-def routed_fp8_active(x, aff, w):
+def routed_fp8_active(x, aff, w, m_kernel: int | None = None):
     """This rank's routed experts over their routed rows only: the NKI kernel `moe_fp8_nki.moe_fp8_rows_tkg` on the
     LNC2 grid loops over the work items of `row_items` (a runtime trip count): each item is one active local expert and
     up to ITEM_ROWS of its routed rows, gathered exactly on TensorE; the expert's FP8 bytes are streamed once per item
@@ -1287,11 +1296,12 @@ def routed_fp8_active(x, aff, w):
     projection (whose bf16 input is scattered back to the rows exactly); the two programs' fp32 partials summed in
     fp32. -> fp32 [M, H]. M outside (0, ACTIVE_MAX_M] or a missing kernel raise (there is no fallback). Round 7: the
     refined kernel (block-interleaved stationaries, one fused scale-accumulate per PSUM tile; same numerics, same DMA
-    forms, same work items)."""
+    forms, same work items). m_kernel (plan 34): the kernel's row count (`kernel_rows`; None: M, native; PAD_ROWS:
+    plan 11's padded control)."""
     M = x.shape[0]
     if not 0 < M <= ACTIVE_MAX_M:
         raise ValueError(f"routed_fp8_active needs 0 < M <= {ACTIVE_MAX_M} gathered rows, got {M}")
-    Mk = kernel_rows(M)
+    Mk = kernel_rows(M, m_kernel)
     if Mk != M:  # plan 11: zero rows up to the kernel's row count (`kernel_rows`), in no work item (`kernel_args`)
         x = _pad_rows(x, Mk)
     args = kernel_args(x, aff, w)

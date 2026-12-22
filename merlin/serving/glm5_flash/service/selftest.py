@@ -31,6 +31,12 @@ Tests (each once per rank; rel err vs the CPU fp32 torch reference <= TOL = 2e-2
                     every selected (row, expert) over the 32 ranks), and the production routed path
                     (`moe.routed_fp8_active_fused`: the 13-row stack, item_e = weight rows) against the fp32 reference
                     of the kernel's owned affinities (rel err <= TOL; inf on a failed exact check).
+                    glm-agentx-uc-c32 plan 34 (a profile whose verify gathers 64 < M < 128 rows: the decode-only
+                    replica's M 96), under moe_m64's codes after the moe_m<M>_<routing> cases: moe_m<M>_native runs
+                    the served routed path at M rows natively (the M <= 128 body's ceil PSUM splits) and on plan 11's
+                    padded control (the same rows padded to 128 with validity 0); every row's partial must be bit
+                    for bit the control's (else inf), and the native partial within TOL of the fp32 reference
+                    (`moe_native_check`).
   dsa_b8, dsa_b16   DSA decode with the pooled-key cache at B = 8 (7 rows + 1 padded row) / 16 rows (layer 3, this
                     rank's TP head shard) at C = cmax over contexts of 2100-9100 tokens (exact top-512 live), half the
                     rows at pool-completing positions (pos % 4 == 3) whose cached pool holds garbage before the step.
@@ -928,6 +934,38 @@ def _moe_fused_region(x, keep, w):
     from merlin.serving.glm5_flash.neuron.ops import moe
 
     return moe.routed_fp8_active_fused(x, w, keep).contiguous()
+
+
+def _moe_fused_pad_region(x, keep, w):
+    """glm-agentx-uc-c32 plan 34: `_moe_fused_region` on plan 11's padded control (`moe.routed_fp8_active_fused`
+    m_kernel PAD_ROWS: the rows padded with validity 0 to the M 128 kernel's 128 rows) as one region."""
+    from merlin.serving.glm5_flash.neuron.ops import moe
+
+    return moe.routed_fp8_active_fused(x, w, keep, m_kernel=moe.PAD_ROWS).contiguous()
+
+
+def _moe_pad_region(x, aff, w):
+    """glm-agentx-uc-c32 plan 34: `_moe_region` on plan 11's padded control (`moe.routed_fp8_active` m_kernel
+    PAD_ROWS) as one region."""
+    from merlin.serving.glm5_flash.neuron.ops import moe
+
+    return moe.routed_fp8_active(x, aff, w, m_kernel=moe.PAD_ROWS).contiguous()
+
+
+def moe_native_check(y_nat, y_pad, y_ref) -> tuple[float, dict]:
+    """glm-agentx-uc-c32 plan 34 (moe_m<M>_native): the routed partial of a native M-row call (64 < M < 128, the
+    M <= 128 body's ceil PSUM splits) against plan 11's padded control on the same rows and routing, bit for bit (raw
+    bytes, `bits_equal`), and against the fp32 reference -> (score, info): the native call's rel err vs fp32 when
+    bitwise, else inf (the moe test's exit code)."""
+    import torch
+
+    y_nat, y_pad = y_nat.detach().cpu().contiguous(), y_pad.detach().cpu().contiguous()
+    bit = bits_equal(y_nat, y_pad)
+    rows = None
+    if not bit and y_nat.shape == y_pad.shape and y_nat.dtype == y_pad.dtype == torch.float32:
+        rows = [int(r) for r in (y_nat.view(torch.int32) != y_pad.view(torch.int32)).any(1).nonzero().view(-1)]
+    info = dict(bitwise=bit, rows_differ=rows, rel_vs_fp32=_rel(y_nat, y_ref), pad_rel_vs_fp32=_rel(y_pad, y_ref))
+    return (info["rel_vs_fp32"] if bit else float("inf")), info
 
 
 def stack_slot_weights(w):
@@ -1918,7 +1956,42 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     moe_router_fn = compile_fn(_moe_router_region)  # round 13: the production slot mapping + the kernel
     route_fn = compile_fn(_moe_route_region)  # i15 plan 21: the decode routing kernel (moe_m64_router)
     fused_fn = compile_fn(_moe_fused_region)  # plan 4: the production 12-slot routed path (moe_m32/m64_router)
+    fused_pad_fn = compile_fn(_moe_fused_pad_region)  # glm-agentx-uc-c32 plan 34: its padded control (moe_m96_native)
+    moe_pad_fn = compile_fn(_moe_pad_region)  # plan 34: the routed kernel's padded control (shards without copies)
     cases = []
+
+    def moe_native_case(M: int):
+        """glm-agentx-uc-c32 plan 34: the served routed path at M rows (64 < M < 128) natively against plan 11's padded
+        control (the same rows padded to 128 with validity 0), bitwise on every row, and against the fp32 reference.
+        A shard with the decode copies (the decode-only replica's): the fused path (the routing kernel's owner form +
+        the routed kernel on the 13-row stack, `route_keep` rows invalid), the reference on the routing kernel's own
+        owned affinities; else the routed kernel on the layer router's affinities."""
+        def fn():
+            x = _normed_rows(M, moe.HIDDEN, seed=5000 + M, norm_w=norm_w)
+            if moe.owner_on(wd_ffn) and moe.ROUTE_KERNEL and "gate_kpx" in wd_ffn:
+                keep = route_keep(M).to(dev)
+                y_nat = fused_fn(x.to(dev), keep, wd_ffn).cpu()
+                y_pad = fused_pad_fn(x.to(dev), keep, wd_ffn).cpu()
+                aff = [o.cpu() for o in route_fn(x.to(dev), keep, wd_ffn)][6]  # the kernel's owned 12-slot weights
+                ref, path = moe_reference(x, stack_slot_weights(w_ffn), aff), "fused 12-slot routed path"
+            else:
+                wts, ids = moe.router(x, w_ffn)
+                aff = PL.python_affinities(wts, ids, LAYER, rank)
+                y_nat = moe_fn(x.to(dev), aff.to(dev), wd_ffn).cpu()
+                y_pad = moe_pad_fn(x.to(dev), aff.to(dev), wd_ffn).cpu()
+                ref, path = moe_reference(x, w_ffn, aff), "routed kernel"
+            score, info = moe_native_check(y_nat, y_pad, ref)
+            n_items = int(moe.row_items(aff, moe.item_rows(M))[4])
+            log(f"selftest moe M={M} native vs padded to {moe.PAD_ROWS} rows ({path}, {n_items} work items): bitwise "
+                f"{info['bitwise']}, native vs fp32 {info['rel_vs_fp32']:.3e}, padded vs fp32 "
+                f"{info['pad_rel_vs_fp32']:.3e}")
+            if not info["bitwise"]:
+                r = (info["rows_differ"] or [0])[0]
+                log(f"  rows differing {info['rows_differ']}; row {r} native {y_nat[r].flatten()[:8].tolist()}")
+                log(f"  row {r} padded {y_pad[r].flatten()[:8].tolist()}")
+            return score
+
+        return fn
 
     def moe_case(M: int, routing: str):
         def fn():
@@ -1983,6 +2056,8 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     for M in (m for m in spec_ms if moe.BLOCK_MAX_M < m < moe.ACTIVE_MAX_M):
         for routing in MOE_ROUTINGS:
             cases.append(Case(f"moe_m{M}_{routing}", "moe_m64", moe_case(M, routing)))
+        # plan 34: that width runs natively (ceil PSUM splits); bitwise its padded 128-row control, + the fp32 line
+        cases.append(Case(f"moe_m{M}_native", "moe_m64", moe_native_case(M)))
 
     # the self-test's own host pools (never the engine's): at least 17 slots (B 16 cases + scratch), whatever the
     # profile's request slots (AgentX stage 0: 5); cmax: the retained per-slot DSA cases' cache length

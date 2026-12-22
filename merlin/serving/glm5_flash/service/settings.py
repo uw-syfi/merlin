@@ -345,12 +345,12 @@ PROFILES["AGENTX_UC_PD_PREFILL"] = Profile(
     small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
 # glm-agentx-uc-c32 plan 11: AGENTX_UC_C32_D, the P/D design's decode-only replica (decode_layout "pd_decode"; one
 # 32-rank replica, TP8 x DP4 x EP32 as AGENTX_UC_C32's): up to 8 requests per DP group (slots 9) in the 16 / 24 /
-# 32-row MTP k = 3 verify buckets (routed MoE M 64 / 96 / 128; M 96 runs on the M 128 kernel's rows,
-# moe.kernel_rows), over an 8-bucket 131,072-token step verify ladder (a step's cost follows its bucket, not the
-# corpus's deepest context: ~1.4 us per row per 1k tokens of bucket); no KDA snapshot pool and no host tier (prefix
-# reuse lives on the prefill replicas), the 90-page arena. Its warm shapes and startup self-tests are the verify path's
-# only (`warm_shapes`, selftest.pd_decode_case). The bucket ladder is a workload-shape choice (AgentX C32's decoders sit
-# at 131k-1M of context), not a property of the model.
+# 32-row MTP k = 3 verify buckets (routed MoE M 64 / 96 / 128; plan 34: M 96 runs natively on the M 128 kernel's
+# split structure, moe.kernel_rows), over an 8-bucket 131,072-token step verify ladder (a step's cost follows its
+# bucket, not the corpus's deepest context: ~1.4 us per row per 1k tokens of bucket); no KDA snapshot pool and no host
+# tier (prefix reuse lives on the prefill replicas), the 90-page arena. Its warm shapes and startup self-tests are the
+# verify path's only (`warm_shapes`, selftest.pd_decode_case). The bucket ladder is a workload-shape choice (AgentX
+# C32's decoders sit at 131k-1M of context), not a property of the model.
 AGENTX_UC_D_SPEC_ROWS = (16, 24, 32)
 AGENTX_UC_D_SPEC_BUCKETS = tuple(131072 * i for i in range(1, 9))  # 131,072 .. 1,048,576
 AGENTX_UC_D_SLOTS = 9  # 8 request slots per DP group + scratch slot 0
