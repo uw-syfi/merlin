@@ -93,6 +93,10 @@ def test_dp_profiles_keep_their_engine_config(monkeypatch):
     for p in S.PROFILES.values():
         if p.decode_layout == "l64":
             continue
+        if p.decode_layout == "pd_prefill":  # glm-agentx-uc-c32 plan 10: the P/D prefill-only replica's own layout
+            e = S.engine_config(prof=p)
+            assert (e.decode_layout, e.halves, e.pgroups, e.prefill_xhalf) == ("pd_prefill", 1, e.dp, False)
+            continue
         e = S.engine_config(prof=p)
         assert (e.decode_layout, e.halves, e.pgroups, e.prefill_xhalf) == ("dp", 1, e.dp, False) and e.world == p.world
 

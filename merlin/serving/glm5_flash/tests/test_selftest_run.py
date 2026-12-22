@@ -666,7 +666,9 @@ def test_union_t_codes_and_cases():
             p = dataclasses.replace(p, arena_cp=S.AGENTX_ARENA_CP, arena_tokens=S.AGENTX_ARENA_TOKENS)
         e = S.engine_config(prof=p)
         got = selftest.union_t_cases(e, e.tp)
-        if name.startswith("AGENTX"):
+        if name.startswith("AGENTX") and S.PROFILES[name].decode_layout == "pd_prefill":  # plan 10: 2048 rows to 1M
+            assert got == {"dsa_union_t_t2048_c262144": (2048, 262144)}, name
+        elif name.startswith("AGENTX"):
             assert got == want, name
             for T, C in got.values():
                 assert ("prefill", T, C) in S.warm_shapes(e) and dsa.split_ok(T, e.tp) and dsa.union_t_on(C), name
@@ -726,7 +728,7 @@ def test_watchdog_scale_per_test(monkeypatch):
     out, code, _ = _run(cases, timeout_s=100.0)
     assert code is None and len(out) == 4
     assert armed == [("dsa_t512_union", 200.0), ("dsa_union_t", 100.0)], armed
-    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0}
+    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0, "dsa_union_seg": 3.0}  # (plan 10: dsa_union_seg 3)
 
 
 def test_l64_codes():
@@ -750,7 +752,8 @@ def test_l64_codes():
     xhalf = [selftest.exit_code("xhalf_prefill", k) for k in selftest.KINDS]  # the cross-half wavefront prefill (C1)
     assert selftest.XHALF_TESTS == ("xhalf_prefill",) and xhalf == [117, 118, 119]
     assert [selftest.describe(c) for c in xhalf] == [f"selftest xhalf_prefill {k}" for k in selftest.KINDS]
-    assert selftest.describe(120) is None and selftest.tol_of("xhalf_prefill") == 0.0
+    assert selftest.describe(120) == "selftest dsa_union_seg fail"  # (glm-agentx-uc-c32 plan 10: dsa_union_seg 120-122)
+    assert selftest.describe(123) is None and selftest.tol_of("xhalf_prefill") == 0.0
     assert [selftest.describe(c) for c in (87, 88, 89)] == [f"selftest dsa_t512_union {k}" for k in selftest.KINDS]
     assert [selftest.describe(c) for c in (108, 109, 110)] == [f"selftest dsa_union_t {k}" for k in selftest.KINDS]
     assert [selftest.describe(c) for c in (90, 91, 92)] == [f"selftest mhc_prefill_vs_torch {k}" for k in selftest.KINDS]

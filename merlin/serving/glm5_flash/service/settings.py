@@ -315,6 +315,24 @@ PROFILES["AGENTX_UC_C16"] = Profile("AGENTX_UC_C16", 16, spec_rows=(16,), coales
 # AGENTX_UC_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo) and the fused CP decode
 # site (dsa_cp_fuse 2)
 PROFILES["AGENTX_UC_C1"] = Profile("AGENTX_UC_C1", 1, spec_rows=(8, 16), spec_solo=True, dsa_cp_fuse=2, **_AGENTX_UC)
+# glm-agentx-uc-c32 plan 10: the prefill-only replica of an 8P:8D P/D layout of AGENTX_UC_C32 (decode_layout
+# "pd_prefill", EngineConfig.pd_prefill): one 32-rank replica (TP8 x DP4, EP32, the CP-8 arena: the decode replica's
+# rank t holds the same stripe) that prefills every lane's prompts and never decodes: no decode buckets, no MoE decode
+# copy slots (3.19 GB per rank), no verify KDA ring; the MTP layer's caches are filled per chunk (MTP k 3, the decode
+# replica's). Every chunk runs 2048 rows at every depth (j31: 512 / 1024-row steps past 196k cost 203-516 us per row
+# against 122-148 at 2048; their cut was a colocated limit, decode-resident HBM and decode stalls), the 512-row bucket
+# for tails from 131k; each DP group serves its pending prefills shortest-remaining-first (scheduler.py) over 8 request
+# slots; 16 KDA snapshot slots per group. The arena stays at 90 pages until a device probe measures the HBM the layout
+# frees (bench/pd_prefill_probe.py). Workload dependence: the 32 lanes' prefixes on one replica (concurrency 32).
+AGENTX_UC_PD_PREFILL_SLOTS = 9  # 8 request slots per DP group + scratch 0
+AGENTX_UC_PD_PREFILL_KDA_SNAPS = 16
+PROFILES["AGENTX_UC_PD_PREFILL"] = Profile(
+    "AGENTX_UC_PD_PREFILL", 32, (), AGENTX_UC_PD_PREFILL_SLOTS - 1, replicas=1, slots=AGENTX_UC_PD_PREFILL_SLOTS,
+    decode_layout="pd_prefill", spec_rows=(16,), mtp_k=3, cmax=AGENTX_UC_CMAX, chunk=AGENTX_CHUNK,
+    context_buckets=AGENTX_UC_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_UC_SPEC_BUCKETS,
+    arena_tokens=AGENTX_UC_ARENA_TOKENS, arena_cp=AGENTX_UC_ARENA_CP, continuous=True, warmup_stall_s=3600.0,
+    greedy_default=True, kda_snaps=AGENTX_UC_PD_PREFILL_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
+    small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
 
 # Single Trainium2 chip (trn2.3xlarge, 4 LNC2 cores / 96 GB HBM) dev bring-up profile:
 # 1 replica x 4 ranks (tp=2, dp=2, ep=4) exercising real CP-2 striped DSA token arena,
@@ -570,6 +588,8 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
     if prof.decode_layout == "l64":  # (the CPU stub runs it on its own "dp" layout)
         l64 = dict(slots=SLOTS) if stub_enabled() else l64_config(prof)
         w = l64.pop("world", w)
+    elif prof.decode_layout == "pd_prefill":  # plan 10: the prefill-only replica (the CPU stub runs it too)
+        l64 = dict(decode_layout="pd_prefill")
     return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=l64.pop("slots", prof.slots), cmax=prof.cmax,
                         prefill_buckets=((prof.huge_chunk,) if prof.huge_chunk else ())
                         + ((prof.long_chunk,) if prof.long_chunk else ()) + (prof.chunk,),
@@ -628,6 +648,6 @@ def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:
             out += [("spec", Bs, C, "solo") for C in (sorted(ecfg.spec_buckets, reverse=True)
                                                       if getattr(ecfg, "arena_tokens", 0) else ecfg.spec_buckets)]
         out += [("decode", B, ecfg.decode_shape(B, chunk)[1]) for B in ecfg.decode_buckets]
-    else:
+    elif not getattr(ecfg, "pd_prefill", False):  # (plan 10: the prefill-only replica launches no decode shape)
         out += [("decode", B, C) for B in ecfg.decode_buckets for C in ecfg.context_buckets]
     return out

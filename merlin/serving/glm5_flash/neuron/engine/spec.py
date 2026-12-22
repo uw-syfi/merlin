@@ -64,12 +64,13 @@ MTP_LAYER = 45
 D = 4096
 
 
-def shard_mtp(ck, rank: int, tp_rank: int, tp: int, world: int, scales: str = "block") -> dict:
+def shard_mtp(ck, rank: int, tp_rank: int, tp: int, world: int, scales: str = "block", ffn: bool = True) -> dict:
     """This rank's MTP layer (checkpoint layers.45, DeepSeek-V3 style, no mHC): the whole eh_proj [4096, 8192] bf16
     (each rank projects its own sequence-parallel rows), the five norms, the DSA attention on TP shard tp_rank (as the
     main DSA layers) and the MoE over the world (`moe.shard_ffn` with layer 44's placement tables, moe_placement
     MTP_TABLE_LAYER; scales: the routed experts' FP8 scales, as the main layers'). The head and the embedding are the
-    main model's (`Engine.w_head`)."""
+    main model's (`Engine.w_head`). ffn False (glm-agentx-uc-c32 plan 10: a layout without the verify, whose prompt
+    fill `r_mtp_fill` reads no MoE): no "ffn"."""
     from ..ops import dsa, moe
 
     p = f"layers.{MTP_LAYER}."
@@ -79,10 +80,12 @@ def shard_mtp(ck, rank: int, tp_rank: int, tp: int, world: int, scales: str = "b
     def norm(name):
         return ck.raw(p + name + ".weight").to(torch.bfloat16).contiguous()
 
-    return {"eh": eh, "enorm": norm("enorm"), "hnorm": norm("hnorm"), "in_norm": norm("input_layernorm"),
-            "post_norm": norm("post_attention_layernorm"), "head_norm": norm("shared_head.norm"),
-            "attn": dsa.shard_dsa(ck, MTP_LAYER, tp_rank, tp),
-            "ffn": moe.shard_ffn(ck, MTP_LAYER, rank, world, views=False, moe=True, scales=scales)}
+    out = {"eh": eh, "enorm": norm("enorm"), "hnorm": norm("hnorm"), "in_norm": norm("input_layernorm"),
+           "post_norm": norm("post_attention_layernorm"), "head_norm": norm("shared_head.norm"),
+           "attn": dsa.shard_dsa(ck, MTP_LAYER, tp_rank, tp)}
+    if ffn:
+        out["ffn"] = moe.shard_ffn(ck, MTP_LAYER, rank, world, views=False, moe=True, scales=scales)
+    return out
 
 
 # ------------------------------------------------------------------------------------------- pure helpers (CPU-tested)
@@ -330,11 +333,15 @@ class SpecHandle:
 
 
 def load(eng, ck) -> None:
-    """Engine construction (mtp_k 1): the MTP layer's weights (its DSA caches: `alloc_pools`, with the main pools)."""
+    """Engine construction (mtp_k 1): the MTP layer's weights (its DSA caches: `alloc_pools`, with the main pools).
+    Plan 10: its MoE only where the verify's MTP pass runs (`EngineConfig.dp_spec`); the prefill-only layout fills the
+    caches alone (`r_mtp_fill`), ~0.33 GB per rank less."""
     from ..ops import moe
 
-    eng.wm = C.to_device(shard_mtp(ck, eng.rank, eng.tp_rank, eng.tp, eng.world, eng.ecfg.expert_scales), eng.dev)
-    moe.decode_views(eng.wm["ffn"])
+    eng.wm = C.to_device(shard_mtp(ck, eng.rank, eng.tp_rank, eng.tp, eng.world, eng.ecfg.expert_scales,
+                                   ffn=eng.ecfg.dp_spec), eng.dev)
+    if "ffn" in eng.wm:
+        moe.decode_views(eng.wm["ffn"])
 
 
 def alloc_pools(eng) -> tuple:

@@ -120,8 +120,9 @@ def l64_spec_warm_off(ecfg) -> int:
 def pipeline_launcher(eng):
     """Plan 4: the pipelined decode launch fb(batches, prev_handle, src_rows) of this engine, or None when the
     pipeline is off (GLM_DECODE_PIPELINE=0) or the latency layout runs its speculative loop (one iteration in flight
-    inside the engine; each decode step returns its committed tokens)."""
-    if not S.DECODE_PIPELINE or eng.l64spec is not None:
+    inside the engine; each decode step returns its committed tokens). Plan 10: None on the prefill-only layout (it
+    never decodes)."""
+    if not S.DECODE_PIPELINE or eng.l64spec is not None or getattr(eng.ecfg, "pd_prefill", False):
         return None
     if S.stub_enabled():
         return eng.decode_launch_fb

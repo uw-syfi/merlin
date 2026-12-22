@@ -941,7 +941,8 @@ class Engine:
             moe.decode_views(self.w[L]["ffn"])  # the 9 decode slots: views of the device's 10-slot stacks (no copy)
         self.w_head = C.to_device(mhc.shard_head(ck, self.tp_rank, self.tp, self.cfg.vocab_size), self.dev)
         self.wm, self.mpools = None, ()
-        if ecfg.dp_spec:  # gpu-mtp plan 4: the MTP layer (checkpoint layers.45) and its DSA caches (engine/spec.py)
+        if ecfg.mtp_fill:  # gpu-mtp plan 4: the MTP layer (checkpoint layers.45) and its DSA caches (engine/spec.py;
+            # plan 10: also on the prefill-only layout, which fills them without verify state)
             assert ecfg.mtp_k in (1, 3), ("MTP k: the KDA chain kernels serve k = 1 (pairs) and k = 3 (chains of 4)", ecfg.mtp_k)
             from . import spec
 
@@ -950,8 +951,8 @@ class Engine:
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
         if ecfg.decode_layout == "l64":
             self._attach_l64(ck, spec)
-        elif ecfg.decode_layout != "dp":
-            raise ValueError(f"decode_layout {ecfg.decode_layout!r}: 'dp' or 'l64'")
+        elif ecfg.decode_layout not in ("dp", "pd_prefill"):  # (plan 10: the prefill-only replica never decodes)
+            raise ValueError(f"decode_layout {ecfg.decode_layout!r}: 'dp', 'l64' or 'pd_prefill'")
         self.pool_bytes = None
         if not defer_pools:
             self.alloc_pools()
@@ -967,7 +968,7 @@ class Engine:
         if self.pool_bytes is not None:
             return
         self._alloc_pools()
-        if self.ecfg.dp_spec:
+        if self.ecfg.mtp_fill:  # (plan 10: the prefill-only layout's MTP caches too)
             from . import spec
 
             self.mpools = spec.alloc_pools(self)
@@ -1357,7 +1358,7 @@ class Engine:
         streams = self._compiled("embed", r_embed)(ids, self.w_head, self.cfg.hc_mult)
         self._throttle(pend, streams)
         streams = self._layers(streams, "prefill", meta, pend)
-        if self.ecfg.dp_spec:  # gpu-mtp plan 4 stage 3c: the MTP layer's caches over the chunk (engine/spec.py)
+        if self.ecfg.mtp_fill:  # gpu-mtp plan 4 stage 3c: the MTP layer's caches over the chunk (engine/spec.py)
             from . import spec
 
             spec.mtp_fill(self, streams, mine, T, Cb, meta, pend)

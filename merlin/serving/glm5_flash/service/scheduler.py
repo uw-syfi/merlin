@@ -280,6 +280,10 @@ class ReplicaScheduler:
         slot_end = ecfg.slots if spec is None else min(ecfg.slots, max(ecfg.spec_rows) // (ecfg.mtp_k + 1) + 1)
         self.free: list[list[int]] = [list(range(1, slot_end)) for _ in range(self.dp)]
         self.rr = [0] * self.dp
+        # glm-agentx-uc-c32 plan 10: the prefill-only layout (EngineConfig.pd_prefill) picks each group's chunk
+        # shortest-remaining-first (`_pick`), and nothing decodes there: no decode step is ever planned (a request
+        # whose prefill is done waits in its slot for the hand-off to the decode replica)
+        self.pd_prefill = bool(getattr(ecfg, "pd_prefill", False))
         self.waiting: deque[Seq] = deque()
         self.by_rid: dict[int, Seq] = {}
         self.wave_ft_steps = 0  # decode steps of the current wave that emitted a first token
@@ -518,7 +522,16 @@ class ReplicaScheduler:
         return any(pre) and not self._hold(pre, self._decoding())
 
     def _decoding(self) -> bool:
-        return self.continuous and any(s.pos >= s.pre and not s.done for grp in self.groups for s in grp)
+        return self.continuous and not self.pd_prefill and any(s.pos >= s.pre and not s.done for grp in self.groups
+                                                               for s in grp)
+
+    def _pick(self, g: int, pending: list) -> Seq:
+        """The request whose chunk DP group g runs next among its pending prefills (admission order): round-robin
+        (`rr`), or on the prefill-only layout (plan 10) the shortest remaining prefill, ties to the earliest admitted.
+        A pure function of scheduler state (every rank plans the same step)."""
+        if self.pd_prefill:
+            return min(pending, key=lambda s: s.pre - s.pos)
+        return pending[self.rr[g] % len(pending)]
 
     def _hold(self, pre, decoding: bool) -> bool:
         """Plan 5: keep the pending chunks `pre` (per group) back for now: some request decodes, fewer than co_groups
@@ -629,7 +642,7 @@ class ReplicaScheduler:
         if any(pre) and not (decoding and self.last_kind == "prefill") and not hold and not self.deferring():
             seqs, items = [], []
             # AgentX stage 0: a step with a chunk past EngineConfig.long_chunk_from runs the small chunk in every group
-            heads = [pre[g][self.rr[g] % len(pre[g])] for g in range(self.dp) if pre[g]]
+            heads = [self._pick(g, pre[g]) for g in range(self.dp) if pre[g]]
             step = self.e.chunk_rows([s.pos for s in heads]) if (getattr(self.e, "long_chunk_from", 0)
                                                                  and self.e.long_prefill([s.pos for s in heads])) \
                 else self.chunk
@@ -638,7 +651,7 @@ class ReplicaScheduler:
                     seqs.append(None)
                     items.append(None)
                     continue
-                s = pre[g][self.rr[g] % len(pre[g])]
+                s = self._pick(g, pre[g])
                 n = min(step, s.pre - s.pos)
                 if s.pos < s.snap_at < s.pos + n:  # AgentX stage 1: a chunk ends at the snapshot position
                     n = s.snap_at - s.pos
@@ -651,6 +664,8 @@ class ReplicaScheduler:
             plan = Plan("prefill", seqs, items, ("prefill",) + self.e.prefill_shape([(it.start, len(it.ids)) for it in act]),
                         need_ids=any(s is not None and s.pre == len(s.prompt) and s.pos + len(it.ids) == s.pre
                                      for s, it in zip(seqs, items)))
+        elif self.pd_prefill:  # plan 10: no decode step on the prefill-only layout
+            return None
         elif self.n_admitted() and self.spec is not None:
             plan = self._plan_spec(None)
         elif self.n_admitted():
