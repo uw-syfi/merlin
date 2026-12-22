@@ -951,7 +951,10 @@ def main() -> None:
     a = ap.parse_args()
     if a.rank is not None:
         rank_main(a)
-        return
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)  # (its outputs are written and the pool passed its last barrier: no interpreter / gloo teardown,
+        # which can hang a rank at exit (the CPU dry run's P-pool check, one run in three))
     sys.exit(supervise(a))
 
 

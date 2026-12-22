@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -88,9 +89,17 @@ def main() -> int:
     hook = Path(tempfile.mkdtemp(prefix="pd_stub_hook_"))
     (hook / "sitecustomize.py").write_text(HOOK)
     rows = out / "constructor_audit.jsonl"
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    rows.unlink(missing_ok=True)  # (rows are appended: a stale file would add a previous run's engines)
+    port = None  # outside the kernel's ephemeral range (32768-60999): the 64 ranks' gloo sockets never take it
+    for cand in random.Random(os.getpid()).sample(range(64000, 65000), 64):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", cand))
+            except OSError:
+                continue
+        port = cand
+        break
+    assert port is not None, "no free port in 64000-64999"
     env = dict(os.environ, PYTHONPATH=f"{hook}{os.pathsep}{ROOT}", GLM_SERVICE_TEST_STUB="1", GLM_STUB_WORLD="32",
                GLM_STUB_TP="8", GLM_STUB_PREFILL_MS="0", GLM_STUB_DECODE_MS="0", GLM_STUB_DECODE16_MS="0",
                **{AUDIT_ENV: str(rows), "GLM_PD_STUB_W": str(c["model"]["min_weight_bytes_per_rank"] + 1)})

@@ -443,6 +443,27 @@ UNION_SEG_TESTS = ("dsa_union_seg",)
 UNION_SEG_CODE_BASE = 120  # 120-122
 UNION_SEG_TIE = 1e-5
 UNION_SEG_OWN_FRAC = (0.0, 0.25, 0.5, 0.75)  # own-row indices (x nr) of the selection / scores checks, + the last valid
+# glm-agentx-uc-c32 plan 15 (plan 19's j57): with Profile.union_debug off (every served profile) dsa_union_t and
+# dsa_union_seg run the SERVED region only (no debug-output or torch-front instantiation), checked by
+# `union_served_check`. The failure class the gate is for (j46, j57's G4) is a chip-local whole-chunk y error (j46: y
+# rel 0.25-0.43 on every row of ranks 28-31; G4: groups 2 and 3 wrong alike). PRIMARY: cross-group bitwise equality:
+# the case's inputs are a function of the TP position (t512_union_case_inputs takes the TP rank), so every DP group's
+# rank at position t computes the same y; each rank's y digest is exchanged over the replica's gloo world and all the
+# groups must agree at every position (`cross_group_agree`: j57 found the served outputs bitwise equal across groups),
+# whatever the error's size and immune to near-tie noise. BACKSTOP: against the CPU fp32 reference over the
+# REFERENCE's own selection (the served region exposes none), at most UNION_SERVED_ROW_FRAC of the checked valid rows
+# may be off by more than UNION_SERVED_ROW_GROSS; and finite y and the latent writes (<= TOL) as before. The device's
+# index scores sit 3.4e-3 .. 5.0e-3 (rel) off the fp32 reference (j55's debug runs, every rank), so its top-512
+# differs from the reference's on most rows at these depths: bench/union_select_emulation.py (the self-test's inputs,
+# rows and buckets, layer 3's checkpoint shard; the device's bf16-input scores as a +-eps relative noise on q_idx and
+# the head weights, eps 0.004 matching that error; union_emul2.json sha256 88bd2e24...) flips the selection on 109 of
+# 112 rows (97.3%; 80 of 112 at eps 0.002, all 112 at 0.008) and moves such a row's y by up to 0.102 (0.134 at eps
+# 0.008), past TOL but never past 0.2. So a row is "off" only past 0.2 (above every emulated swap, below j46's
+# failure), and F = max(5%, 3 x the emulated mismatch fraction) capped at 20% (the lead's rule): 20%.
+UNION_SERVED_EMULATED_FRAC = 109 / 112  # rows whose emulated device selection differs from the reference's (eps 0.004)
+UNION_SERVED_SWAP_Y_MAX = (0.1023, 0.1339)  # the emulated swaps' largest y rel at eps 0.004 / 0.008
+UNION_SERVED_ROW_GROSS = 0.2
+UNION_SERVED_ROW_FRAC = min(0.20, max(0.05, 3.0 * (UNION_SERVED_EMULATED_FRAC or 0.0)))  # (= union_row_frac())
 # The latency decode layout (decode_layout "l64": C1; glm5-trn2 47f5cc73 / 4940ef4c / 791dd779, codes 75-89
 # there): codes from 93, after selftest_mhc_prefill's 90-92. Every rank of the launch runs them in the same order.
 #   l64_moe, l64_kda, l64_mhc  device cases after `device_cases` (`l64_cases`): the latency layout's MoE, KDA and (1 row:
@@ -2630,17 +2651,18 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                                               E._tp_gather, E._tp_rs, *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
             # integration plan 7: the TP-split row-packed union route of the served T >= 1024 chunks (UNION_T_TESTS)
             if E._GROUPS.get("tp") is not None and getattr(eng, "tp", 1) == cpw:
+                dbg = union_debug_on()  # plan 15: the debug sub-runs only with Profile.union_debug (off when served)
                 for name, (T_u, C_u) in union_t_cases(eng.ecfg, cpw).items():
                     cases.append(Case(name, "dsa_union_t", lambda T_u=T_u, C_u=C_u: union_t_case_run(
                         T_u, C_u, cpw, eng.tp_rank, eng._own_rows(T_u, C_u).cpu().tolist(), wd_attn, w_attn,
                         compile_fn, dev, log, E._tp_gather, E._tp_rs,
-                        *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
+                        *t512_union_cpu_colls(E._GROUPS["tp"], cpw), debug=dbg)))
                 # plan 10: the same route on the segmented path (chunks of T >= 1024 warmed past 262,144)
                 for name, (T_u, C_u) in union_seg_cases(eng.ecfg, cpw).items():
                     cases.append(Case(name, "dsa_union_seg", lambda T_u=T_u, C_u=C_u: union_seg_case_run(
                         T_u, C_u, cpw, eng.tp_rank, eng._own_rows(T_u, C_u).cpu().tolist(), wd_attn, w_attn,
                         compile_fn, dev, log, E._tp_gather, E._tp_rs,
-                        *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
+                        *t512_union_cpu_colls(E._GROUPS["tp"], cpw), debug=dbg)))
     if getattr(eng.ecfg, "pd_decode", False):  # plan 11: the decode-only replica runs its verify path's cases only
         cases = [c for c in cases if pd_decode_case(c)]
     return cases
@@ -3220,8 +3242,107 @@ def union_t_case_rows(T: int, own: list[int]) -> tuple[tuple[int, ...], tuple[in
     return tuple(rows), (0, max(i for i, t in enumerate(own) if t < nv))
 
 
+def union_debug_on(prof=None) -> bool:
+    """Plan 15: does this profile run the union self-tests' debug sub-runs (Profile.union_debug; off when served)?"""
+    from . import settings as _S
+
+    return bool(getattr(prof or _S.profile(), "union_debug", False))
+
+
+def union_row_frac(F: float | None = None) -> float:
+    """Plan 15: the served-only check's row-fraction bound: max(5%, 3 x the emulated selection-mismatch fraction),
+    capped at 20% (so a whole-chunk error, >= 90% of the rows, always fails)."""
+    f = UNION_SERVED_EMULATED_FRAC if F is None else F
+    return min(0.20, max(0.05, 3.0 * float(f)))
+
+
+def union_ref_selection(inputs, w_cpu, post, own, own_idx, rows, C: int, cp: int, gather):
+    """Plan 15: the CPU fp32 reference's own selection for `union_served_check` (the served region exposes none):
+    each row's index scores over the post-write pooled keys (as `t512_union_check` scores its own rows) and their exact
+    top-512 (tie "lift") -> (the own rows' scores [n, P], the mask at `rows`, the mask at the own rows), in the debug
+    outputs' places. The same on every rank (the chunk and the gathered keys are): the check's gathers stay aligned."""
+    import torch
+    import torch.nn.functional as F
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    x, _, _, _, start, _ = inputs
+    st, P, S = int(start[0]), C // dsa.KPOOL, dsa.stripe(cp)
+    pk = _stripes_logical(gather(post["pk"]), dsa.PK_PAGE, cp)[S // dsa.KPOOL:S // dsa.KPOOL + P].float()
+
+    def scores(t):
+        _, _, q_idx, _, _, wts = dsa.project(x[0, t].view(1, -1), w_cpu)
+        nvis = min((st + t + 1) // dsa.KPOOL, P)
+        s = torch.zeros(P)
+        s[:nvis] = (F.relu(torch.matmul(q_idx.to(torch.bfloat16).float(), pk[:nvis].t()) * (dsa.IDX_DIM ** -0.5))
+                    * wts[..., None]).sum(1)[0]
+        return s
+
+    def mask(t, s):
+        return dsa.select_pools(s.view(1, 1, P), torch.tensor([[st + t]], dtype=torch.int32), tie="lift")[0, 0]
+
+    so = [scores(own[i]) for i in own_idx]
+    sel_own = [mask(own[i], s) for i, s in zip(own_idx, so)]
+    return torch.stack(so), torch.stack([mask(t, scores(t)) for t in rows]).float(), torch.stack(sel_own).float()
+
+
+def cross_group_agree(digests: list, tp: int) -> dict:
+    """Plan 15: the served union check's primary gate: digests holds one y digest per rank of the replica in rank
+    order (group-major: rank = g x tp + t; None or absent = a rank without one); every TP position's digests must be
+    present and equal across the DP groups. -> {ok, positions (those that disagree or miss one), groups}."""
+    groups = max(1, -(-len(digests) // tp))
+    bad = []
+    for t in range(tp):
+        ds = [digests[g * tp + t] if g * tp + t < len(digests) else None for g in range(groups)]
+        if any(d is None for d in ds) or len(set(ds)) > 1:
+            bad.append(t)
+    return dict(ok=not bad, positions=bad, groups=groups)
+
+
+def _world_gather(value) -> list:
+    """Every rank's `value` over the replica's gloo world (worker.replica_gather's collective; one rank alone)."""
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return [value]
+    out = [None] * dist.get_world_size()
+    dist.all_gather_object(out, value)
+    return out
+
+
+def union_served_check(name: str, inputs, w_cpu, y, post, own, own_idx, rows, C: int, cp: int, rank: int, gather,
+                       total, log, world_gather=None) -> float:
+    """Plan 15: the served region's check with the debug sub-runs off (see UNION_SERVED_ROW_FRAC): y bitwise equal
+    across the DP groups at this TP position (every rank's digest over `world_gather`, default the replica's gloo
+    world: every rank of the replica must call it); finite y over the valid rows; the latent writes against the CPU
+    fp32 reference (rel <= TOL); at most union_row_frac() of the checked valid rows off the reference (over its own
+    selection) by more than UNION_SERVED_ROW_GROSS. Every row's y rel is logged.
+    -> the latent rel (inf on a cross-group difference, a non-finite row or too many off rows)."""
+    import hashlib
+
+    T = y.shape[0]
+    nv = int(inputs[5][0])
+    yv = y.view(T, -1)
+    d = hashlib.blake2b(yv[:nv].float().contiguous().numpy().tobytes(), digest_size=16).hexdigest()
+    xg = cross_group_agree((world_gather or _world_gather)(d), cp)
+    ref = union_ref_selection(inputs, w_cpu, post, own, own_idx, rows, C, cp, gather)
+    r = t512_union_check(inputs, w_cpu, (yv,) + ref, post, own, own_idx, rows, C, cp, rank, gather, total)
+    ys = sorted(r["y"].values())
+    off = sum(1 for v in ys if not v <= UNION_SERVED_ROW_GROSS)
+    F = union_row_frac()
+    ok = xg["ok"] and r["finite"] and off <= F * len(ys)
+    tol = sum(1 for v in ys if not v <= TOL)
+    log(f"selftest {name} (served only: Profile.union_debug off; rank {rank}, {nv} valid rows): y bitwise equal "
+        f"across {xg['groups']} DP groups at every TP position {xg['ok']} (positions off {xg['positions']}); finite "
+        f"{r['finite']}, latent write rel max {r['latent']:.3e}; y rel over the fp32 reference's own selection on "
+        f"{len(ys)} rows: {off} > {UNION_SERVED_ROW_GROSS:g} (bound {F:.0%}: "
+        f"{'ok' if off <= F * len(ys) else 'FAIL'}), {tol} > {TOL:g} (near-tie swaps: reported), per row "
+        f"{[round(v, 5) for v in ys]}")
+    return r["latent"] if ok else float("inf")
+
+
 def union_t_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cpu, compile_fn, dev, log, ag, rs,
-                     gather, total, seed: int = 36000) -> float:
+                     gather, total, seed: int = 36000, debug: bool = False) -> float:
     """Integration plan 7: one dsa_union_t case (see UNION_T_TESTS) on this TP rank (every rank of the TP group runs it:
     collectives). own: this rank's rows of the chunk as the engine gives them (`Engine._own_rows(T, C)`). The debug
     region against the fp32 reference (`t512_union_check`), then the served region's y against the same reference ->
@@ -3236,6 +3357,10 @@ def union_t_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cp
     inputs = t512_union_case_inputs(C, cp, rank, seed + C + T, n_valid=nv, T=T)
     name = f"dsa_union_t_t{T}_c{C}"
     reg = functools.partial(_t512_union_region, C=C, ag=ag, rs=rs)
+    if not debug:  # plan 15: the served region only (Profile.union_debug off)
+        y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)
+        return union_served_check(name, inputs, w_cpu, y_s.float(), post_s, own, oi, rows, C, cp, rank, gather, total,
+                                  log)
     out, post = t512_union_run_layout(compile_fn(functools.partial(reg, rows=rows, own_idx=oi)), w, inputs, own, dev)
     r = t512_union_check(inputs, w_cpu, out, post, own, oi, rows, C, cp, rank, gather, total)
     y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)  # the served instantiation (no debug)
@@ -3312,7 +3437,7 @@ def union_seg_front_check(out_f, out_t, own: list[int], own_idx, start: int, C: 
 
 
 def union_seg_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cpu, compile_fn, dev, log, ag, rs,
-                       gather, total, seed: int = 37000) -> float:
+                       gather, total, seed: int = 37000, debug: bool = False) -> float:
     """Plan 10: one dsa_union_seg case (see UNION_SEG_TESTS) on this TP rank (every rank of the TP group runs it:
     collectives); own: this rank's rows of the chunk as the engine gives them (`Engine._own_rows(T, C)`). The debug and
     served runs (the fused front) and the torch front's run, each against the fp32 reference (`t512_union_check`),
@@ -3332,6 +3457,11 @@ def union_seg_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_
     name = f"dsa_union_seg_t{T}_c{C}"
     reg = functools.partial(_t512_union_region, C=C, ag=ag, rs=rs)
     head = f"selftest {name} (nr {len(own)}, start {st}, {nv} valid rows, own rows {[own[i] for i in oi]}, rank {rank})"
+
+    if not debug:  # plan 15: the served region only (Profile.union_debug off: no fused-debug, no torch-front run)
+        y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)
+        return union_served_check(name, inputs, w_cpu, y_s.float(), post_s, own, oi, rows, C, cp, rank, gather, total,
+                                  log)
 
     def summary(r):
         return (f"selection exact on its own scores {r['exact']}, finite {r['finite']}, y rel max "

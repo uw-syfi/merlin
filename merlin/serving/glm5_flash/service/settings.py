@@ -182,6 +182,11 @@ class Profile:
     # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there; GLM_PD_NUMA=0 off
     numa_place: bool = False
     cpu_exclude: str = ""
+    # plan 15 (plan 19's j57): the dsa_union_t / dsa_union_seg startup self-tests' DEBUG sub-runs (the debug-output
+    # instantiations of the union regions and the torch front's): diagnostics only, off in the served profiles (their
+    # graphs crash or return wrong y on some chips, and pin ~4.1 GiB of scratchpad); the served region is checked
+    # either way (selftest.union_served_check when off)
+    union_debug: bool = False
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
