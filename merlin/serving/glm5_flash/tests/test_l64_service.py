@@ -98,7 +98,9 @@ def test_dp_profiles_keep_their_engine_config(monkeypatch):
             assert (e.decode_layout, e.halves, e.pgroups, e.prefill_xhalf) == ("pd_prefill", 1, e.dp, False)
             continue
         e = S.engine_config(prof=p)
-        assert (e.decode_layout, e.halves, e.pgroups, e.prefill_xhalf) == ("dp", 1, e.dp, False) and e.world == p.world
+        # (glm-agentx-uc-c32 plan 11: the decode-only replica keeps its own layout name, "dp" decode)
+        want = "pd_decode" if p.decode_layout == "pd_decode" else "dp"
+        assert (e.decode_layout, e.halves, e.pgroups, e.prefill_xhalf) == (want, 1, e.dp, False) and e.world == p.world
 
 
 def _sched(name, **kw):

@@ -1953,6 +1953,12 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
         # moe_m64 test's exit codes; c64-mtp plan 1: only when the profile's verify gathers more than 64 rows
         for routing in MOE_ROUTINGS:
             cases.append(Case(f"moe_m128_{routing}", "moe_m64", moe_case(128, routing)))
+    # glm-agentx-uc-c32 plan 11: a verify width between M 64 and M 128 (the decode-only replica's 24-row bucket: M 96,
+    # the M 128 kernel's generic windows), under the moe_m64 test's exit codes
+    spec_ms = sorted({eng.ecfg.dp * B for B in eng.ecfg.spec_rows}) if getattr(eng.ecfg, "dp_spec", False) else []
+    for M in (m for m in spec_ms if moe.BLOCK_MAX_M < m < moe.ACTIVE_MAX_M):
+        for routing in MOE_ROUTINGS:
+            cases.append(Case(f"moe_m{M}_{routing}", "moe_m64", moe_case(M, routing)))
 
     # the self-test's own host pools (never the engine's): at least 17 slots (B 16 cases + scratch), whatever the
     # profile's request slots (AgentX stage 0: 5); cmax: the retained per-slot DSA cases' cache length
@@ -2189,6 +2195,10 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     for N in MHC_NORM_ROWS:
         for which in ("attn", "ffn"):
             cases.append(Case(f"mhc_norm_vs_torch_n{N}_{which}", "mhc_norm_vs_torch", mhc_norm_case(N, which)))
+    if getattr(eng.ecfg, "pd_decode", False):  # plan 11: the decode-only replica's per-rank verify rows (B / tp: 3, 4)
+        for N in sorted({B // eng.ecfg.tp for B in eng.ecfg.spec_rows} - set(MHC_NORM_ROWS)):
+            for which in ("attn", "ffn"):
+                cases.append(Case(f"mhc_norm_vs_torch_n{N}_{which}", "mhc_norm_vs_torch", mhc_norm_case(N, which)))
     # round 16: the prefill FP8 MoE kernel on device (layer 3, this rank's table experts) at M 4096 and the engine's
     # M 16384 (one region per M), from a routing through the production slot mapping, onto a shared partial; sparse
     # fp32 reference on sampled routed rows
@@ -2601,6 +2611,15 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                                       lambda C_f=C_f: cp_decode_fuse_case_run(
                                           cpw, eng.tp_rank, wd_attn, compile_fn, dev, log, E._tp_gather, E._tp_rs,
                                           C_f, lvl_f)))
+            # glm-agentx-uc-c32 plan 11: a verify bucket above 16 rows runs the select kernels per row chunk: its
+            # widest bucket at Pl 32768 (C 1,048,576), NKI route vs torch route bitwise
+            B_ch = max(eng.ecfg.spec_rows) if getattr(eng.ecfg, "dp_spec", False) else 0
+            pl_ch = _dsa.cp_local_pages(CP_DECODE_CHUNKED_C, cpw) * _dsa.PK_PAGE
+            if (B_ch > _dsa.CP_SELECT_MAX_ROWS and _dsa.cp_select_uses_kernel(B_ch, pl_ch, cpw)
+                    and E._GROUPS.get("tp") is not None and getattr(eng, "tp", 1) == cpw):
+                cases.append(Case(f"dsa_cp_decode_select_b{B_ch}", "dsa_arena",
+                                  lambda: cp_decode_chunked_case_run(B_ch, cpw, eng.tp_rank, wd_attn, compile_fn, dev,
+                                                                     log, E._tp_gather, E._tp_rs)))
             # glm-agentx-uc-c32 plan 1: the T 512 whole-block layout of the row-packed union form vs the row split
             if E._GROUPS.get("tp") is not None and getattr(eng, "tp", 1) == cpw and _dsa.block_dup_ok(512, cpw):
                 for C in T512_UNION_CASES:
@@ -2622,6 +2641,8 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                         T_u, C_u, cpw, eng.tp_rank, eng._own_rows(T_u, C_u).cpu().tolist(), wd_attn, w_attn,
                         compile_fn, dev, log, E._tp_gather, E._tp_rs,
                         *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
+    if getattr(eng.ecfg, "pd_decode", False):  # plan 11: the decode-only replica runs its verify path's cases only
+        cases = [c for c in cases if pd_decode_case(c)]
     return cases
 
 
@@ -2785,6 +2806,96 @@ def cp_decode_select_case_run(cp: int, rank: int, w, compile_fn, dev, log, ag, r
         f"{dsa.cp_local_pages(C, cp) * dsa.PK_PAGE}, start {list(CP_DECODE_SELECT_START)}, filler -FLT_MAX; NKI vs "
         f"torch route, o bitwise, rank {rank}): {ok}")
     return 0.0 if ok else float("inf")
+
+
+# glm-agentx-uc-c32 plan 11: the row-chunked CP select (`dsa.cp_select_row_chunks`: > 16 rows call both select kernels
+# per <= 16-row chunk) at the decode-only replica's widest verify bucket and the largest local pool count the kernels
+# serve (C 1,048,576: Pl 32768 at cp 8), NKI route vs torch route bitwise, the real TP collectives. Requests (4 rows
+# each, consecutive positions as a verify block) at their own arena bases (`cp_decode_chunked_reqs`).
+CP_DECODE_CHUNKED_C = 1048576
+
+
+def cp_decode_chunked_reqs(C: int) -> tuple[tuple[int, int], ...]:
+    """Plan 11: the chunked case's requests at bucket C, (base page, first row's position) in row order (B / 4 of them):
+    every pool visible; mid; 7-8 pools (< 512 candidates over the group: the filler); across a stripe edge; rank 0 just
+    past 512 local pools; a quarter; one stripe short of the end; 512 -> 513 visible pools inside the block."""
+    st = 16384  # the stripe at cp 8 (positions only: any cp sees the same rows)
+    return ((1, C - 5), (3, (C * 57 // 100) | 1), (5, 30), (8, st * max(2, C * 37 // 64 // st) - 2),
+            (2, 513 * 4 * 8 - 3), (6, C // 4 + 7), (4, C - st - 1), (7, 2049))
+
+
+def cp_decode_chunked_case_inputs(B: int, cp: int, Hl: int, rank: int, seed: int, C: int = CP_DECODE_CHUNKED_C):
+    """Plan 11: (q [B, Hl, 256] bf16, q_idx [B, 32, 128] bf16, wts [B, 32] fp32, lat, pk (this rank's physical arena:
+    the highest base page + C's local pages, random), base_r [B] int32 (request r at its base page x the stripe, +
+    rank), start [B] int32 (request r's rows at its position + 0 .. 3)). q / q_idx / wts are the same on every rank
+    (seed); the arena differs per rank (seed + 1 + rank)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    n = 4
+    reqs = cp_decode_chunked_reqs(C)[:B // n]
+    assert B % n == 0 and len(reqs) == B // n, (B, len(reqs))
+    g = torch.Generator().manual_seed(seed)
+    q = (torch.randn(B, Hl, dsa.QK_DIM, generator=g) * 0.5).to(torch.bfloat16)
+    q_idx = torch.randn(B, 32, dsa.IDX_DIM, generator=g).to(torch.bfloat16)
+    wts = torch.rand(B, 32, generator=g) * 0.2
+    ga = torch.Generator().manual_seed(seed + 1 + rank)
+    npg = max(b0 for b0, _ in reqs) + dsa.cp_local_pages(C, cp)  # every request's extent inside the arena
+    lat = (torch.randn(npg * dsa.ARENA_PAGE, dsa.KV_LORA, generator=ga) * 0.5).to(torch.bfloat16)
+    pk = torch.randn(npg * dsa.PK_PAGE, dsa.IDX_DIM, generator=ga).to(torch.bfloat16)
+    base_r = torch.tensor([b0 * dsa.stripe(cp) + rank for b0, _ in reqs for _ in range(n)], dtype=torch.int32)
+    start = torch.tensor([p + j for _, p in reqs for j in range(n)], dtype=torch.int32)
+    assert 0 <= int(start.min()) and int(start.max()) < C, (start.tolist(), C)
+    return q, q_idx, wts, lat, pk, base_r, start
+
+
+def cp_decode_chunked_case_run(B: int, cp: int, rank: int, w, compile_fn, dev, log, ag, rs, seed: int = 36000,
+                               C: int = CP_DECODE_CHUNKED_C) -> float:
+    """Plan 11: `dsa.cp_decode` in a compiled graph at B rows (> 16: the select kernels per row chunk) and bucket C
+    (CP_DECODE_CHUNKED_C: Pl 32768 at cp 8) on `cp_decode_chunked_case_inputs`, with a -FLT_MAX filler: the NKI route
+    against the torch route (the same rule row for row), o bitwise on this rank -> 0.0, else inf (both printed). Every
+    rank of the TP group runs it (collectives). w: this rank's DSA layer weights on device (w_uk / w_uv)."""
+    import functools
+
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    Hl = w["w_uk"].shape[0]
+    fill = -torch.finfo(torch.float32).max
+    q, q_idx, wts, lat, pk, base_r, start = cp_decode_chunked_case_inputs(B, cp, Hl, rank, seed, C)
+    args = [t.to(dev) for t in (q, q_idx, wts)] + [w] + [t.to(dev) for t in (lat, pk, base_r, start)]
+    outs = {}
+    for route in ("nki", "torch"):
+        f = compile_fn(functools.partial(_cp_decode_select_region, C=C, cp=cp, ag=ag, rs=rs, route=route, fill=fill))
+        outs[route] = f(*args).cpu()
+    del args
+    ok = bits_equal(outs["nki"], outs["torch"])
+    Pl = dsa.cp_local_pages(C, cp) * dsa.PK_PAGE
+    name = f"dsa_cp_decode_select_b{B}"
+    if not ok:
+        diff = (outs["nki"].float() - outs["torch"].float()).abs().flatten(1)
+        bad = [b for b in range(B) if float(diff[b].max()) > 0]
+        log(f"selftest {name} MISMATCH (rank {rank}): max |nki - torch| {float(diff.max()):.3e}, rows differing {bad} "
+            f"(positions {[int(start[b]) for b in bad]})")
+        for b in bad[:4]:
+            log(f"  row {b} nki   {outs['nki'][b].float().flatten()[:8].tolist()}")
+            log(f"  row {b} torch {outs['torch'][b].float().flatten()[:8].tolist()}")
+    log(f"selftest {name} (cp_decode compiled, B {B} n 4, C {C}, Pl {Pl}, select kernel calls per site "
+        f"{list(dsa.cp_select_row_chunks(B))}, requests (base page, position) {list(cp_decode_chunked_reqs(C)[:B // 4])}"
+        f", filler -FLT_MAX; NKI vs torch route, o bitwise, rank {rank}): {ok}")
+    return 0.0 if ok else float("inf")
+
+
+def pd_decode_case(case: Case) -> bool:
+    """Plan 11: is `case` on the decode-only replica's (decode_layout "pd_decode") verify path? It runs no prefill:
+    the prefill kernels' cases (KDA / MoE / DSA prefill, the arena prefill, the union prefill routes) are dropped from
+    its startup self-test (they never run there)."""
+    if case.test in ("kda_prefill", "kda_vs_torch", "dsa_prefill", "dsa_t512_union", "dsa_union_t", "dsa_union_seg") \
+            or case.test in MOE_PREFILL_TESTS:  # (dsa_union_seg: plan 10's segmented prefill route)
+        return False
+    return not (case.name in ARENA_CASES and ARENA_CASES[case.name][0] == "prefill")
 
 
 def cp_decode_fuse_buckets(ecfg) -> tuple[int, ...]:

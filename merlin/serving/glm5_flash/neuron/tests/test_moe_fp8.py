@@ -741,7 +741,8 @@ def test_default_path_runs_the_refined_kernel(monkeypatch):
 
 
 def test_routed_fp8_active_guards():
-    for M in (0, 65):
+    for M in (0, moe.ACTIVE_MAX_M + 1):  # (glm-agentx-uc-c32 plan 11: 64 < M < 128 runs on 128 kernel rows,
+        # `moe.kernel_rows`: test_moe_rows_pad.py)
         with pytest.raises(ValueError):
             moe.routed_fp8_active(torch.zeros(M, H, dtype=torch.bfloat16), torch.zeros(M, EL), {})
         with pytest.raises(ValueError):

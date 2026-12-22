@@ -951,8 +951,9 @@ class Engine:
         self.log(f"weights loaded in {time.time() - t0:.0f} s ({self.weight_bytes / 1e9:.2f} GB on device)")
         if ecfg.decode_layout == "l64":
             self._attach_l64(ck, spec)
-        elif ecfg.decode_layout not in ("dp", "pd_prefill"):  # (plan 10: the prefill-only replica never decodes)
-            raise ValueError(f"decode_layout {ecfg.decode_layout!r}: 'dp', 'l64' or 'pd_prefill'")
+        elif ecfg.decode_layout not in ("dp", "pd_prefill", "pd_decode"):  # (plan 10: the prefill-only replica never
+            # decodes; plan 11: the P/D decode-only replica decodes as "dp")
+            raise ValueError(f"decode_layout {ecfg.decode_layout!r}: 'dp', 'l64', 'pd_prefill' or 'pd_decode'")
         self.pool_bytes = None
         if not defer_pools:
             self.alloc_pools()

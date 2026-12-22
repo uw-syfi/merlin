@@ -93,6 +93,9 @@ class EngineConfig:
     # decodes, so it loads no decode-only state (no MoE decode copy slots, no verify KDA ring or verify NEFFs); the MTP
     # layer's DSA caches are still filled over every chunk (`mtp_fill`) for the hand-off to the decode replica; every
     # chunk runs max(prefill_buckets) rows at every depth (the small buckets for tails, `prefill_shape`).
+    # glm-agentx-uc-c32 plan 11: "pd_decode", the P/D design's decode-only replica: the "dp" layout's decode (its MoE
+    # decode copy slots, MTP verify iterations, KDA ring) with no prefill of its own (the profile warms only verify
+    # shapes; a request's caches arrive from a prefill replica).
     decode_layout: str = "dp"
 
     @property
@@ -177,9 +180,16 @@ class EngineConfig:
 
     @property
     def dp_decode(self) -> bool:
-        """Does this layout decode (decode_layout "dp")? The latency layout decodes on its own shards (engine/l64.py),
-        so its prefill halves load no decode-only weights (the MoE shards' decode copy slots)."""
-        return self.decode_layout == "dp"
+        """Does this layout decode (decode_layout "dp", or plan 11's decode-only "pd_decode")? The latency layout decodes
+        on its own shards (engine/l64.py), so its prefill halves load no decode-only weights (the MoE shards' decode
+        copy slots)."""
+        return self.decode_layout == "dp" or self.pd_decode
+
+    @property
+    def pd_decode(self) -> bool:
+        """glm-agentx-uc-c32 plan 11: the P/D decode-only replica (decode_layout "pd_decode"): it decodes as "dp" and
+        runs no prefill step (warm-up, self-tests: verify shapes only)."""
+        return self.decode_layout == "pd_decode"
 
     @property
     def pd_prefill(self) -> bool:

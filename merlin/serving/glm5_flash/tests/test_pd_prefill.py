@@ -81,7 +81,7 @@ def test_engine_loads_no_decode_only_state():
     src = inspect.getsource(E.Engine)
     assert "decode_copies=ecfg.dp_decode" in src
     assert src.count("ecfg.mtp_fill") >= 3 and "if ecfg.dp_spec:" not in src and "if self.ecfg.dp_spec:" not in src
-    assert '("dp", "pd_prefill")' in src
+    assert '("dp", "pd_prefill", "pd_decode")' in src  # (with plan 11's decode-only layout)
     assert '"ffn"' not in inspect.getsource(spec.r_mtp_fill) and '"ffn"' not in inspect.getsource(spec.mtp_fill)
 
     class Ck:
@@ -253,7 +253,8 @@ def test_union_seg_cases_codes_and_scale():
     assert not set(codes) & set(others + [selftest.SETUP_CODE]) and not set(codes) & set(worker.EXIT_CODES.values())
     assert not set(codes) & {frontend.EXIT_OK, frontend.EXIT_ARGS, frontend.EXIT_RANK_DIED, frontend.EXIT_WARMUP_FAILED,
                              frontend.EXIT_WARMUP_STALLED, frontend.EXIT_STARTUP}
-    assert selftest.describe(123) is None and max(codes) < 128
+    assert selftest.describe(123) == "selftest pd_handoff fail"  # (plan 15's P->D hand-off self-test: 123-125)
+    assert selftest.describe(126) is None and max(codes) < 128
     assert selftest.tol_of("dsa_union_seg") == selftest.TOL and "dsa_union_seg" not in selftest.ALL_TESTS
     assert selftest.TEST_TIMEOUT_SCALE["dsa_union_seg"] == 3.0
     for r in range(8):  # the checked own rows: 0, nr/4, nr/2, 3nr/4 and the last valid own row of every rank
