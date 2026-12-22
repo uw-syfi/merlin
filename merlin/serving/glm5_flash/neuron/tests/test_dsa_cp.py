@@ -755,8 +755,22 @@ def test_selftest_t512_union_case(overrides, monkeypatch, fault):
 UNION_T_PROFILES = ("AGENTX_UC_C32", "AGENTX_UC_C16", "AGENTX_UC_C1", "AGENTX_C1", "AGENTX_C22")
 
 
-@pytest.mark.parametrize("T", [2048, 1024])
-def test_union_t_case_takes_the_engine_route(overrides, monkeypatch, T):
+class _ThreadWorld:
+    """`selftest._world_gather` for emulated ranks: every thread's value, in rank order (a barrier exchange)."""
+
+    def __init__(self, world):
+        self.box, self.bar = [None] * world, threading.Barrier(world, timeout=1800)
+
+    def __call__(self, r, value):
+        self.box[r] = value
+        self.bar.wait()
+        out = list(self.box)
+        self.bar.wait()
+        return out
+
+
+@pytest.mark.parametrize("T,debug", [(2048, True), (1024, True), (2048, False), (1024, False)])
+def test_union_t_case_takes_the_engine_route(overrides, monkeypatch, T, debug):
     """Integration plan 7: dsa_union_t's case runs the engine's route for its shape. On every AgentX profile its cases
     are (2048, 196608) and (1024, 262144) (`union_t_cases`: warmed shapes the TP split takes, the largest flat bucket
     with the union form), at which the served predicates hold: `Engine._own_rows` is `split_rows` (nr T / 8, no
@@ -765,7 +779,11 @@ def test_union_t_case_takes_the_engine_route(overrides, monkeypatch, T):
     kernel) the case (`union_t_case_run`, own rows from `Engine._own_rows`) and the engine's own prefill DSA call
     (`engine._attn_dsa` with the case's inputs and the TP collectives) record the same route (the front at nr T / 8 with
     rows_t, `arena_union_prep_t` and the row-packed union attention at row_tp 8, never PR #67's prep), the case's
-    served y equals the engine's partial bit for bit, and the case passes TOL."""
+    served y equals the engine's partial bit for bit, and the case passes TOL.
+    Plan 30 (debug False, every profile's route): the case is the served run (that route) plus the front-only run, which
+    records the front alone (no prep, no union attention), and passes main's strict check (the selection exact on its
+    own scores, y over the device's selection, post-write caches bitwise the served run's, the digests agreeing over
+    the TP positions); debug True: plan 15's debug sub-runs (Profile.union_debug), unchanged."""
     import types
 
     from merlin.serving.glm5_flash.neuron.engine import engine as E
@@ -818,6 +836,8 @@ def test_union_t_case_takes_the_engine_route(overrides, monkeypatch, T):
     monkeypatch.setattr(E, "_rs", lambda t, g: t)
     monkeypatch.setattr(E, "_tp_gather", lambda t: coll.ag(tl.r)(t))
     monkeypatch.setattr(E, "_cp_coll", lambda: (coll.ag(tl.r), coll.rs(tl.r)))
+    world = _ThreadWorld(W)
+    monkeypatch.setattr(selftest, "_world_gather", lambda v: world(tl.r, v))  # (the replica's gloo world on device)
     logs = [[] for _ in range(W)]
 
     def one(r):
@@ -828,7 +848,7 @@ def test_union_t_case_takes_the_engine_route(overrides, monkeypatch, T):
         total = lambda t: cpu.ag(r)(t.unsqueeze(0)).sum(0)  # noqa: E731
         err = selftest.union_t_case_run(T, C, W, r, own.tolist(), w, w, lambda f: f, torch.device("cpu"),
                                         logs[r].append, coll.ag(r), coll.rs(r), gather, total,
-                                        debug=True)  # (plan 15: the debug sub-runs are Profile.union_debug's)
+                                        debug=debug)  # (plan 15: the debug sub-runs are Profile.union_debug's)
         case_rec = list(rec[r])
         rec[r].clear()
         x, c, slots, base, start, nv = selftest.t512_union_case_inputs(C, W, r, 36000 + C + T, n_valid=T - 14, T=T)
@@ -843,11 +863,292 @@ def test_union_t_case_takes_the_engine_route(overrides, monkeypatch, T):
     res = _run_ranks(one)
     for r, (err, case_rec, eng_rec, part, y_case) in enumerate(res):
         served = [("front", nr, True), ("arena_union_prep_t", W), ("union_t", C // dsa.ARENA_PAGE, W, False)]
-        # the case: its debug run, then its served run; the engine's call, then the case's served region alone
-        assert case_rec == served * 2 and eng_rec == served * 2, (r, case_rec, eng_rec)
+        # the case: its debug run, then its served run (plan 30: its served run, then its front-only run: the front
+        # alone); the engine's call, then the case's served region alone
+        want = served * 2 if debug else served + [("front", nr, True)]
+        assert case_rec == want and eng_rec == served * 2, (r, case_rec, eng_rec)
         assert torch.equal(part.view(T, -1), y_case.view(T, -1)), r
         assert err <= selftest.TOL, (r, err, logs[r])
-        assert any("bitwise the debug run's y True" in ln for ln in logs[r]), logs[r]
+        if debug:
+            assert any("bitwise the debug run's y True" in ln for ln in logs[r]), logs[r]
+        else:
+            assert any("strict, the front-only run's selection" in ln and "selection exact on its own scores True, "
+                       "finite True" in ln and "post-write caches bitwise the served run's True" in ln and
+                       "across 1 DP groups at every TP position True" in ln for ln in logs[r]), logs[r]
+
+
+# ------------------------------------------------------------------------------------------- plan 30: front-only check
+@pytest.mark.parametrize("path", ["flat", "segmented"])
+@pytest.mark.parametrize("T", [2048, 1024])
+def test_front_only_is_the_steps_selection(overrides, monkeypatch, path, T):
+    """Plan 30 (a): `dsa.arena_forward(front_only=True)` (the self-test's front-only selection graph) on 8 emulated
+    ranks of the CP-8 striped arena returns the row-packed mask as the TP all-gather leaves it and the front's own-row
+    scores, bitwise the full step's own (its debug dict: the chunk-order mask and the scores), on the flat and the
+    segmented CP paths, at nr 256 (T 2048) and nr 128 (T 1024: a block shared by the two LNC2 programs); row_tp is
+    8; the host unpack of every chunk row (`selftest.union_seg_rows`) is the step's whole-chunk unpack; its post-write
+    caches are the full step's bit for bit; it runs no union prep and no union attention. The fused front is the
+    kernel under the NKI simulator: its debug 0 instantiation packs the same mask as debug 1 (the scores alone move to
+    an output)."""
+    from merlin.serving.glm5_flash.service import selftest
+
+    F = pytest.importorskip("merlin.serving.glm5_flash.neuron.tests.test_dsa_front_long_nki")
+    C = 32768
+    nr, P = T // W, C // dsa.KPOOL
+    if path == "segmented":
+        monkeypatch.setattr(dsa, "CP_SEG_FROM_TOKENS", C // 2)
+        monkeypatch.setattr(dsa, "CP_SEG_TOKENS", dsa.stripe(W))
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG_MIN_C", 0)
+    lock, tl = threading.Lock(), threading.local()
+    rec = [[] for _ in range(W)]
+
+    def sim(q, *a, **kw):
+        rec[tl.r].append(("front", tl.phase, q.shape[0], kw.get("debug", 0), kw.get("rows_t", 0)))
+        with lock:  # (the NKI simulator's backend is process-global: one simulated call at a time)
+            return F.sim_front(q, *a, **kw)
+
+    monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", sim)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE",
+                        lambda *a, **k: rec[tl.r].append(("union_t", tl.phase)) or _union_t_ref_kernel(*a, **k))
+    for name in ("arena_union_prep_t", "arena_union_prep_t_seg"):
+        real = getattr(dsa, name)
+        monkeypatch.setattr(dsa, name, lambda *a, _f=real, _n=name, **k: rec[tl.r].append((_n, tl.phase)) or _f(*a, **k))
+    assert dsa.split_ok(T, W) and not dsa.block_dup_ok(T, W) and dsa.union_t_on(C) and dsa.front_long_t_ok(nr, C)
+    assert (C > dsa.CP_SEG_FROM_TOKENS) == (path == "segmented")
+    coll = _Coll(W)
+
+    def one(r):
+        tl.r = r
+        w = _weights(64 // W, r)
+        own = torch.tensor(dsa.split_rows(T, W, r), dtype=torch.int32)
+        x, c, slots, base, start, nv = selftest.t512_union_case_inputs(C, W, r, 4321 + T, n_valid=T - 14, T=T)
+
+        def step(phase, **kw):
+            tl.phase = phase
+            cc = {k: v.clone() for k, v in c.items()}
+            out = dsa.arena_forward(x, w, cc["lat"], cc["pk"], cc["rik"], cc["rig"], slots, base, start, nv, C,
+                                    own_rows=own, mask_gather=coll.ag(r), coll=(coll.ag(r), coll.rs(r)), **kw)
+            return out, cc
+
+        return step("full", debug=True), step("front", debug=True, front_only=True), \
+            step("front0", debug=False, front_only=True)
+
+    res = _run_ranks(one)
+    for r, ((full, c_full), (fo, c_fo), (fo0, c_fo0)) in enumerate(res):
+        prep = "arena_union_prep_t_seg" if path == "segmented" else "arena_union_prep_t"
+        assert [x for x in rec[r] if x[1] != "full"] == [("front", "front", nr, 1, 1), ("front", "front0", nr, 0, 1)]
+        assert ("front", "full", nr, 1, 1) in rec[r] and (prep, "full") in rec[r], rec[r]
+        assert fo["row_tp"] == fo0["row_tp"] == W and fo0["scores"] is None, (r, fo["row_tp"])
+        assert fo["sel_t"].shape == (T // 128 * P, 16) and fo["sel_t"].dtype == torch.bfloat16
+        assert selftest.bits_equal(fo0["sel_t"], fo["sel_t"]), r  # the kernel's debug 0 and 1: the same mask
+        mask = full["poolsel"][0]  # the step's chunk-order mask (`unpack_rows_t` + `split_unpermute` in its graph)
+        assert torch.equal(selftest.union_seg_rows(fo["sel_t"], list(range(T)), P, W), mask), r
+        assert torch.equal(dsa.split_unpermute(dsa.unpack_rows_t(fo["sel_t"], P), W), mask), r
+        assert selftest.bits_equal(fo["scores"].reshape(nr, P), full["scores"].reshape(nr, P)), r
+        for k in ("lat", "pk", "rik", "rig"):
+            assert selftest.bits_equal(c_fo[k], c_full[k]) and selftest.bits_equal(c_fo0[k], c_full[k]), (r, k)
+
+
+def _device_front(eps: float, seed: int):
+    """`dsa.prefill_front_long`'s contract with the device's index-score error emulated (plan 30's control): the bf16
+    q_idx and the head weights perturbed by a fixed uniform relative noise of +-eps (seeded by the rows' first
+    position: the served and the front-only run of a rank draw the same), as bench/union_select_emulation.py does
+    (eps 0.004: j55's device scores sit 3.4e-3 .. 5.0e-3 rel off fp32); the mask the exact top-512 of those scores
+    (`select_pools`, tie lift), packed as the kernel packs it; the scores out when debug."""
+    import torch.nn.functional as Fn
+
+    def front(q_rows, w_rows, pk, base, pos_rows, P, debug=False, rows_t=False):
+        n = q_rows.shape[0]
+        g = torch.Generator().manual_seed(seed + int(pos_rows.view(-1)[0]))
+        q = q_rows.reshape(n, dsa.IDX_HEADS, dsa.IDX_DIM).to(torch.bfloat16).float()
+        q = q * (1 + eps * (2 * torch.rand(q.shape, generator=g) - 1))
+        wv = w_rows.reshape(n, dsa.IDX_HEADS).float()
+        wv = wv * (1 + eps * (2 * torch.rand(wv.shape, generator=g) - 1))
+        pkt = dsa.arena_pk_ctx(pk, base.reshape(-1)[:1], P)[0].float().t()
+        s = torch.cat([(Fn.relu(torch.matmul(q[i:i + 32], pkt) * dsa.IDX_DIM ** -0.5) * wv[i:i + 32, :, None]).sum(1)
+                       for i in range(0, n, 32)])
+        sel = dsa.select_pools(s.view(1, n, P), pos_rows.view(1, n), tie="lift").view(n, P)
+        return (dsa.pack_rows_t(sel) if rows_t else dsa.pack_pools(sel)), (s if debug else None)
+
+    return front
+
+
+@pytest.mark.parametrize("path", ["flat", "segmented"])
+def test_union_strict_check_and_controls(overrides, monkeypatch, path):
+    """Plan 30: the strict route of a 2048-row union case end to end on 8 emulated ranks (the CP-8 striped arena at C
+    32768; the segmented path with CP_SEG_FROM_TOKENS lowered) with a front that emulates the device's index-score
+    error (`_device_front`, eps 0.004) and the reference union kernel: every rank passes (`union_strict_case`: the own
+    rows' masks the exact top-512 of the device's own scores, scores and latent writes vs fp32, the served y vs fp32
+    over the device's selection on 32 rows, post-write caches equal, digests agreeing). eps 0.004 is the device's error
+    on these inputs too (calibration over the 32 checked rows, the fp32 reference's math: the emulated scores sit
+    3.5e-3 median, 4.9e-3 max rel off fp32, j55's device 3.4e-3 .. 5.0e-3; 29 of 32 rows then select other pools than
+    the reference, each moving y by 0.03 .. 0.08: none past 0.17). Host-side controls on the same outputs (the
+    probe's), each on every rank:
+      (i) the fp32 reference's OWN selection in the device's place (plan 15's mode, `union_ref_selection`) fails TOL on
+          at least 28 of the 32 checked rows (j75: 28-32 on the device);
+      (ii) y x 1.03 (a systematic error every group shares) fails the strict check, and plan 15's gate
+          (`union_served_check`) passes it;
+      (iii) a front-only selection that is not the served one (the front's noise drawn anew) fails: rows past TOL;
+      (iv) a non-finite row, a second DP group whose digest differs: inf; two agreeing groups: the case's value;
+          post-write caches that differ by one bit: the case's value (information only, the lead's ruling after j81),
+          post_diff naming the cache."""
+    import functools
+
+    from merlin.serving.glm5_flash.service import selftest
+
+    C, T = 32768, 2048
+    nv = T - selftest.UNION_T_PAD
+    if path == "segmented":
+        monkeypatch.setattr(dsa, "CP_SEG_FROM_TOKENS", C // 2)
+        monkeypatch.setattr(dsa, "CP_SEG_TOKENS", dsa.stripe(W))
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG_MIN_C", 0)
+    monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", lambda *a, **k: None)  # (a kernel: replaced below)
+    monkeypatch.setattr(dsa, "prefill_front_long", _device_front(0.004, 11))
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", _union_t_ref_kernel)
+    assert dsa.front_long_t_ok(T // W, C) and (C > dsa.CP_SEG_FROM_TOKENS) == (path == "segmented")
+    coll, cpu, world, tl = _Coll(W), _Coll(W), _ThreadWorld(W), threading.local()
+    monkeypatch.setattr(selftest, "_world_gather", lambda v: world(tl.r, v))
+    logs = [[] for _ in range(W)]
+    dev = torch.device("cpu")
+
+    def one(r):
+        tl.r = r
+        w = _weights(64 // W, r)
+        own = dsa.split_rows(T, W, r)
+        gather = lambda t: list(cpu.ag(r)(t.unsqueeze(0)).unbind(0))  # noqa: E731
+        total = lambda t: cpu.ag(r)(t.unsqueeze(0)).sum(0)  # noqa: E731
+        rows, oi = selftest.union_t_case_rows(T, own)
+        inputs = selftest.t512_union_case_inputs(C, W, r, 36000 + C + T, n_valid=nv, T=T)
+        reg = functools.partial(selftest._t512_union_region, C=C, ag=coll.ag(r), rs=coll.rs(r))
+        front = functools.partial(selftest._union_front_region, C=C, ag=coll.ag(r), rs=coll.rs(r), own_idx=oi)
+        value = selftest.union_strict_case("case", reg, front, w, w, lambda f: f, dev, logs[r].append, inputs, own,
+                                           oi, rows, C, W, r, gather, total)
+        y, post = selftest.t512_union_run_layout(reg, w, inputs, own, dev)  # (the case's runs again: deterministic)
+        fo, post_f = selftest.t512_union_run_layout(front, w, inputs, own, dev)
+
+        def ev(y_, fo_=fo, post_f_=post_f, wg=None):
+            return selftest.union_strict_eval(inputs, w, y_, post, fo_, post_f_, own, oi, rows, C, W, r, gather, total,
+                                              wg)
+
+        again = ev(y)
+        ref = selftest.union_ref_selection(inputs, w, post, own, oi, rows, C, W, gather)
+        ctl_i = selftest.t512_union_check(inputs, w, (y.float().reshape(T, -1),) + ref, post, own, oi, rows, C, W, r,
+                                          gather, total)
+        ctl_ii = ev(y * 1.03)
+        gate_ii = selftest.union_served_check("case", inputs, w, (y * 1.03).float().reshape(T, -1), post, own, oi, rows,
+                                              C, W, r, gather, total, logs[r].append)
+        front11 = dsa.prefill_front_long
+        dsa.prefill_front_long = _device_front(0.004, 977)  # (shared by the threads: every rank sets the same front)
+        world(r, None)  # (a barrier: every rank's front calls above drew seed 11)
+        fo_x, post_x = selftest.t512_union_run_layout(front, w, inputs, own, dev)
+        world(r, None)
+        dsa.prefill_front_long = front11
+        ctl_iii = ev(y, fo_x, post_x)
+        y_nan = y.clone()
+        y_nan.reshape(T, -1)[rows[3], 0] = float("nan")
+        post_bit = {k: v.clone() for k, v in post_f.items()}
+        post_bit["lat"].reshape(-1).view(torch.int16)[-1] ^= 1
+        pbit = ev(y, post_f_=post_bit)
+        bad = [ev(y_nan)["value"], ev(y, wg=lambda d: [d] * W + ["other"] * W)["value"]]
+        two = ev(y, wg=lambda d: [d] * (2 * W))["value"]
+        return value, again, ctl_i, ctl_ii, gate_ii, ctl_iii, bad, two, pbit
+
+    res = _run_ranks(one)
+    for r, (value, again, ctl_i, ctl_ii, gate_ii, ctl_iii, bad, two, pbit) in enumerate(res):
+        print(r, f"value {value:.3e}", "i:", sum(v > selftest.TOL for v in ctl_i["y"].values()), "of", len(ctl_i["y"]),
+              f"max {max(ctl_i['y'].values()):.3f}", "ii:", f"{ctl_ii['value']:.3e} gate {gate_ii:.3e}",
+              "iii:", sum(v > selftest.TOL for v in ctl_iii["y"].values()))
+        assert value <= selftest.TOL and again["value"] == value and again["exact"] and again["post_equal"], (r, logs[r])
+        assert 2e-3 <= again["scores"] <= 6e-3, (r, again["scores"])  # (the emulation: the device's score error)
+        assert any("strict, the front-only run's selection" in ln and "selection exact on its own scores True, finite "
+                   "True" in ln and "post-write caches bitwise the served run's True" in ln for ln in logs[r]), logs[r]
+        assert len(ctl_i["y"]) == 32 and sum(v > selftest.TOL for v in ctl_i["y"].values()) >= 28, (r, ctl_i["y"])
+        assert not ctl_ii["value"] <= selftest.TOL and ctl_ii["exact"] and ctl_ii["post_equal"], (r, ctl_ii)
+        assert gate_ii <= selftest.TOL, (r, gate_ii, logs[r])
+        assert not ctl_iii["value"] <= selftest.TOL and any(v > selftest.TOL for v in ctl_iii["y"].values()), r
+        assert all(v == float("inf") for v in bad) and two == value, (r, bad, two)
+        assert pbit["value"] == value and not pbit["post_equal"] and pbit["post_diff"] == {"lat": 1, "pk": 0}, pbit
+
+
+@pytest.mark.parametrize("inject", ["post", "selection", "scale", "nan"])
+def test_union_t_1024_startup_case_post_write_is_information(overrides, monkeypatch, inject):
+    """Plan 30 step 2 (the lead's ruling after j81, where 1024 x 262,144 scored inf on every rank on a post-write
+    difference alone): the colocated 1024-row startup case (`union_t_case_run`, T 1024, nr 128: one block per rank,
+    shared by the two LNC2 programs; the flat CP path at C 32768 standing for 262,144) on 8 emulated ranks with the
+    emulated device front (`_device_front`):
+      post       the front-only run's post-write caches differ from the served run's (one latent element flipped after
+                 its writes, as separately compiled graphs may round them): every rank PASSES, and the line reports the
+                 difference as information (lat 1 element, pk 0);
+      selection  the front-only run's selection is not the served run's (the front's noise drawn anew for that run: its
+                 own top-512 is exact, the served y was computed over the other): every rank FAILS (rows past TOL);
+      scale      the served y x 1.03 (a systematic error every group shares): every rank FAILS;
+      nan        a non-finite row of the served y: every rank FAILS (inf)."""
+    from merlin.serving.glm5_flash.service import selftest
+
+    C, T = 32768, 1024
+    monkeypatch.setattr(dsa, "PREFILL_UNION_MIN_C", 0)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG", True)
+    monkeypatch.setattr(dsa, "PREFILL_FRONT_LONG_MIN_C", 0)
+    monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", lambda *a, **k: None)  # (a kernel: replaced below)
+    front11, front977 = _device_front(0.004, 11), _device_front(0.004, 977)
+    monkeypatch.setattr(dsa, "prefill_front_long", front11)
+    monkeypatch.setattr(dsa, "_ARENA_UNION_T_OVERRIDE", _union_t_ref_kernel)
+    assert dsa.split_ok(T, W) and not dsa.block_dup_ok(T, W) and dsa.front_long_t_ok(T // W, C)
+    assert dsa.union_t_on(C) and C <= dsa.CP_SEG_FROM_TOKENS
+    coll, cpu, world, tl = _Coll(W), _Coll(W), _ThreadWorld(W), threading.local()
+    monkeypatch.setattr(selftest, "_world_gather", lambda v: world(tl.r, v))
+    real_front, real_served = selftest._union_front_region, selftest._t512_union_region
+
+    def front_region(*a, **k):  # (args: x, w, lat, pk, ...: the run's fresh copies of the caches)
+        if inject == "selection":  # (every rank's served front call is done: the served mask gather needs them all)
+            dsa.prefill_front_long = front977
+        try:
+            out = real_front(*a, **k)
+        finally:  # (every rank's front-only front call is done: its mask gather needs them all)
+            dsa.prefill_front_long = front11
+        if inject == "post":
+            a[2].reshape(-1).view(torch.int16)[-1] ^= 1
+        return out
+
+    def served_region(*a, **k):
+        y = real_served(*a, **k)
+        if inject == "scale":
+            return y * 1.03
+        if inject == "nan":
+            y = y.clone()
+            y.reshape(T, -1)[0, 0] = float("nan")
+        return y
+
+    monkeypatch.setattr(selftest, "_union_front_region", front_region)
+    monkeypatch.setattr(selftest, "_t512_union_region", served_region)
+    logs = [[] for _ in range(W)]
+
+    def one(r):
+        tl.r = r
+        w = _weights(64 // W, r)
+        gather = lambda t: list(cpu.ag(r)(t.unsqueeze(0)).unbind(0))  # noqa: E731
+        total = lambda t: cpu.ag(r)(t.unsqueeze(0)).sum(0)  # noqa: E731
+        return selftest.union_t_case_run(T, C, W, r, dsa.split_rows(T, W, r), w, w, lambda f: f, torch.device("cpu"),
+                                         logs[r].append, coll.ag(r), coll.rs(r), gather, total)
+
+    errs = _run_ranks(one)
+    print(inject, errs, *logs[0][:1], sep="\n")
+    for r, e in enumerate(errs):
+        line = next(ln for ln in logs[r] if "strict, the front-only run's selection" in ln)
+        if inject == "post":
+            assert e <= selftest.TOL, (r, e, line)
+            assert "post-write caches bitwise the served run's False (information, not gated: elements differing " \
+                   "lat 1 of " in line and ", pk 0 of " in line, line
+        else:
+            assert not e <= selftest.TOL and any("FAIL rank" in ln for ln in logs[r]), (r, e, line)
+            assert "post-write caches bitwise the served run's True" in line, line
+        if inject == "nan":
+            assert e == float("inf") and "finite False" in line, line
+        if inject == "selection":
+            assert "selection exact on its own scores True" in line, line
 
 
 def test_bench_logical_inverts_stripe():

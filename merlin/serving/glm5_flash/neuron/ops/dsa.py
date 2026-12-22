@@ -1850,8 +1850,15 @@ def arena_prefill_attn(q, w, lat, base, start, poolsel, pos, C: int, row_tp: int
     return torch.einsum("thr,hvr->thv", o_lat, w["w_uv"]).unsqueeze(0)
 
 
+def _front_only_out(sel_t, sc, row_tp: int) -> dict:
+    """glm-agentx-uc-c32 plan 30: `arena_forward(front_only=True)`'s result (see its docstring)."""
+    if sel_t is None:
+        raise ValueError("front_only: the row-packed union route only (union_t_on(C), whole 128-row blocks per rank)")
+    return {"sel_t": sel_t, "scores": sc, "row_tp": row_tp}
+
+
 def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, n: int = 1, own_rows=None,
-                  mask_gather=None, debug: bool = False, coll=None):
+                  mask_gather=None, debug: bool = False, coll=None, front_only: bool = False):
     """One DSA step on one TP rank over the token arena (AgentX stage 0; see the section comment).
 
     x [B, T, 4096] bf16; w = shard_dsa(...); lat / pk / rik / rig the layer's arena caches (mutated in place); slots
@@ -1865,9 +1872,17 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
     scores and the pool mask of the rows the front ran on).
     coll (AgentX stage 3a): (all-gather, reduce-scatter) over the TP group (dim 0, rank order): with ARENA_CP > 1 the
     arena is the rank's stripe of a CP-striped arena (section "the CP-striped arena"; base = the request's base +
-    tp_rank); None: the replicated arena (ARENA_CP ignored)."""
+    tp_rank); None: the replicated arena (ARENA_CP ignored).
+    front_only (glm-agentx-uc-c32 plan 30; the startup self-test's front-only selection graph, prefill on the
+    row-packed union route only): the step up to the TP all-gather of the row-packed pool mask and nothing past it
+    (no union prep, no attention, no o_proj; on the flat CP path the pooled keys are gathered alone, `cp_gather_pk`:
+    the latent feeds only the attention) -> {"sel_t": the gathered mask [T / 128 * P, 16] bf16 (`pack_rows_t` blocks
+    in gather order), "scores": the front's own-row scores [nr, P] fp32 (None from the fused front without debug),
+    "row_tp": the gather's block order (`split_unpermute`)}. Every op before the return is the served step's own."""
     B, T, D = x.shape
     assert C % KPOOL == 0 and PK_BF16 and pk.dtype == torch.bfloat16, (C, PK_BF16, pk.dtype)
+    if front_only and (T == 1 or B != 1):
+        raise ValueError(f"front_only: a prefill chunk only (B 1, T > 1), got B {B}, T {T}")
     P = C // KPOOL
     cp = ARENA_CP if coll is not None else 1
     split = (T > 1 and own_rows is not None and mask_gather is not None and B == 1
@@ -1892,8 +1907,11 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         if C > CP_SEG_FROM_TOKENS:  # long contexts: the attention one context segment at a time
             return _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base, start, n_valid, C,
                                          own_rows if split else None, mask_gather if split else None, coll[0], cp,
-                                         debug)
-        lat, pk = cp_gather_ctx(lat, pk, base, C, coll[0], cp)  # the transient logical-order context
+                                         debug, front_only=front_only)
+        if front_only:  # plan 30: the pooled keys alone (bitwise `cp_gather_ctx`'s: the same pages, one all-gather)
+            pk = cp_gather_pk(pk, base, C, coll[0], cp)
+        else:
+            lat, pk = cp_gather_ctx(lat, pk, base, C, coll[0], cp)  # the transient logical-order context
         base = torch.zeros_like(base)
     else:
         arena_writes(lat, pk, rik, rig, slots, base, start, n_valid, latent.view(B, T, KV_LORA),
@@ -1966,6 +1984,8 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base.expand(T), P, T)
             poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift")).view(1, T, P // 8)
         row_tp = 1
+    if front_only:  # plan 30: the selection as gathered, nothing past it
+        return _front_only_out(sel_t, sc, row_tp)
     o = arena_prefill_attn(q.view(1, T, Hl, QK_DIM), w, lat, base, start, poolsel, pos, C, row_tp, sel_t=sel_t)
     y = lin(o.reshape(T, Hl * V_DIM), w["o"]).float().view(1, T, HIDDEN)
     if debug:
@@ -2908,11 +2928,12 @@ def use_arena_union_lse_kernel(fn):
 
 
 def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid, C: int, own_rows, mask_gather, ag,
-                          cp: int, debug: bool):
+                          cp: int, debug: bool, front_only: bool = False):
     """CP prefill above CP_SEG_FROM_TOKENS (contexts past 262,144 tokens, up to 1,048,576): the indexer front as
     the unsegmented path (on the all-gathered pooled keys: 64 MiB at 1M), then the attention per context segment of
     `cp_seg_pages` logical pages (its latent all-gathered: 128 MiB at CP_SEG_TOKENS) by `dsa_prefill_attn_arena_lse`
-    (normalised partial + (max, sum) per row and head), the segments combined by log-sum-exp in segment order (fp32)."""
+    (normalised partial + (max, sum) per row and head), the segments combined by log-sum-exp in segment order (fp32).
+    front_only (plan 30, `arena_forward`'s): the front and the mask's TP all-gather only -> `_front_only_out`."""
     T = x2.shape[0]
     Hl = q.shape[1]
     P = C // KPOOL
@@ -2968,6 +2989,8 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
             poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P))
         row_tp = 1
+    if front_only:  # plan 30: the selection as gathered, nothing past it
+        return _front_only_out(sel_t, sc, row_tp)
     q_lat = (torch.einsum("thd,hdr->thr", q.view(T, Hl, QK_DIM), w["w_uk"]) * SCALE).contiguous()
     o_lat = cp_segmented_attn(q_lat, poolsel, pos[0], start, C, cp_seg_pages(cp), row_tp,
                               lambda a, ns: cp_gather_pages(lat, base_r, a // cp, a // cp + -(-ns // cp), ag, cp),

@@ -11,10 +11,12 @@ the fused front replaced by a recording torch equivalent.
 - A fused front that swaps one selected pool of rank 3's first own row for an unselected one fails rank 3 (inf) and
   only rank 3 (the others' rows are right; their y follows the gathered mask they were given); at T 1024 (nr 128).
   Both with the debug sub-runs (`debug=True`: Profile.union_debug's form).
-- Served-only (plan 15: Profile.union_debug off, every served profile): the fused front's served run alone, one front
-  and one prep per rank; every rank within TOL, and the served check's log (the ranks' y digests, gathered over the
-  threads in place of the replica's gloo world, agree at every TP position of the 1 DP group; finite; at most 20% of
-  the rows off the fp32 reference by more than 0.2).
+- Strict (plan 30: Profile.union_debug off, every profile): the fused front's served run, then the front-only run (the
+  front alone: no prep, no union attention); every rank within TOL, and the strict check's log (the own rows' masks
+  the exact top-512 of their own scores, finite, the post-write caches of the two runs bitwise equal, the ranks'
+  digests, gathered over the threads in place of the replica's gloo world, agreeing at every TP position of the 1 DP
+  group). The faulty front fails rank 3 (its first own row's mask is not the top-512 of its scores) and only rank 3,
+  as in the debug route.
 The threads share dsa's module flag (a device rank is its own process): the case reads it before its first collective,
 so every rank restores the served value."""
 
@@ -30,7 +32,8 @@ from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import (W, _Coll, _run_r
                                                                 _weights, overrides)
 
 
-@pytest.mark.parametrize("fault,T,debug", [(None, 2048, True), ("front", 1024, True), (None, 2048, False)])
+@pytest.mark.parametrize("fault,T,debug", [(None, 2048, True), ("front", 1024, True), (None, 2048, False),
+                                           ("front", 1024, False)])
 def test_union_seg_case_route_and_verdict(overrides, monkeypatch, fault, T, debug):  # noqa: F811 (imported fixture)
     from merlin.serving.glm5_flash.service import selftest
 
@@ -68,7 +71,7 @@ def test_union_seg_case_route_and_verdict(overrides, monkeypatch, fault, T, debu
                         lambda *a, **k: rec[tl.r].append(("prep_t_seg",)) or real_prep(*a, **k))
     coll, cpu = _Coll(W), _Coll(W)
     logs = [[] for _ in range(W)]
-    if not debug:  # plan 15: the served-only check gathers every rank's y digest (the replica's gloo world on device)
+    if not debug:  # plan 30: the strict check gathers every rank's digest (the replica's gloo world on device)
         box, bar = [None] * W, threading.Barrier(W)
 
         def world_gather(v):
@@ -92,12 +95,19 @@ def test_union_seg_case_route_and_verdict(overrides, monkeypatch, fault, T, debu
     errs = _run_ranks(one)
     print(errs, *logs[3], sep="\n")
     assert dsa.PREFILL_FRONT_LONG  # restored after the torch front's instantiation
-    if not debug:  # plan 15 (Profile.union_debug off, as served): the fused front's served run alone, one prep
-        assert all(rec[r] == [("front", nr, True), ("prep_t_seg",)] for r in range(W)), rec
-        assert all(e <= selftest.TOL for e in errs), (errs, logs[0])
-        for lg in logs:
-            assert any("served only: Profile.union_debug off" in ln and "across 1 DP groups at every TP position True"
-                       in ln and "finite True" in ln and "bound 20%: ok" in ln for ln in lg), lg
+    if not debug:  # plan 30 (Profile.union_debug off, every profile): the served run, then the front-only run's front
+        assert all(rec[r] == [("front", nr, True), ("prep_t_seg",), ("front", nr, True)] for r in range(W)), rec
+        if fault is None:
+            assert all(e <= selftest.TOL for e in errs), (errs, logs[0])
+            for lg in logs:
+                assert any("strict, the front-only run's selection" in ln and "selection exact on its own scores "
+                           "True, finite True" in ln and "post-write caches bitwise the served run's True" in ln and
+                           "across 1 DP groups at every TP position True" in ln for ln in lg), lg
+        else:
+            assert errs[3] == float("inf") and all(e <= selftest.TOL for r, e in enumerate(errs) if r != 3), errs
+            assert any("strict, the front-only run's selection" in ln and "selection exact on its own scores False"
+                       in ln for ln in logs[3]), logs[3]
+            assert any("FAIL rank 3" in ln for ln in logs[3]), logs[3]
         return
     for r in range(W):  # fused debug, fused served, torch front: one segmented prep each, the fused front twice
         assert rec[r] == [("front", nr, True), ("prep_t_seg",)] * 2 + [("prep_t_seg",)], (r, rec[r])

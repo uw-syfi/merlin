@@ -276,7 +276,8 @@ seconds, well inside TIMEOUT_S) runs in a thread: device waits release the GIL. 
 takes a multiple of TIMEOUT_S (`TEST_TIMEOUT_SCALE`, at least twice its expected cold time): integration plan 7's
 dsa_t512_union (two debug regions per bucket, j12: ~130 s at 262,144 and ~350 s at 1,048,576 cold) 2 x; dsa_union_t
 (a debug and a served region per case, ~190-300 s cold for both cases) keeps TIMEOUT_S; dsa_union_seg (three regions
-at 2048 x 1M: the fused front's debug and served, the torch front's debug) 3 x.
+at 2048 x 1M: the fused front's debug and served, the torch front's debug) 3 x. Plan 30 (every profile: the served
+region and the front-only selection region per case, `UNION_STRICT_TESTS`): within both.
 """
 
 from __future__ import annotations
@@ -449,8 +450,29 @@ UNION_SEG_TESTS = ("dsa_union_seg",)
 UNION_SEG_CODE_BASE = 120  # 120-122
 UNION_SEG_TIE = 1e-5
 UNION_SEG_OWN_FRAC = (0.0, 0.25, 0.5, 0.75)  # own-row indices (x nr) of the selection / scores checks, + the last valid
-# glm-agentx-uc-c32 plan 15 (plan 19's j57): with Profile.union_debug off (every served profile) dsa_union_t and
-# dsa_union_seg run the SERVED region only (no debug-output or torch-front instantiation), checked by
+# glm-agentx-uc-c32 plan 30 (every profile: Profile.union_debug off), `UNION_STRICT_TESTS`: dsa_union_t and dsa_union_seg
+# run the SERVED region (`_t512_union_region`, the NKI kernels the warm-up runs) and, on fresh copies of the same inputs,
+# the FRONT-ONLY selection region (`_union_front_region`: `dsa.arena_forward(front_only=True)`, the served step's ops up
+# to the TP all-gather of the row-packed pool mask, with the fused front's debug scores; no union prep, no union
+# attention, no o_proj: none of the debug graphs' faulting gathers, j47 / j57), and main's strict check
+# (`t512_union_check`, `union_strict_check`) on the served y with the device's own selection: the own rows' masks the
+# exact top-512 of the device's own scores, those scores and the latent writes against the CPU fp32 reference, y on the
+# first and last valid row of every block against the fp32 reference over the device's selection (the masks unpacked on
+# the host, `union_seg_rows`); max(y rel, 2 x scores rel, latent rel) <= TOL, inf on a non-exact selection or a
+# non-finite row. Also inf: the served y and the gathered mask not bitwise equal across the DP groups at a TP position
+# (`cross_group_agree`, plan 15's digest). The two runs' post-write caches are compared bitwise as INFORMATION only (the
+# lead's ruling after j81, every profile): separately compiled graphs may round the chunk's writes differently (j81:
+# 1024 x 262,144 on every rank, with the check itself passing: exact selection, y rel <= 4.45e-3), and the front-only
+# run writes only fresh copies, so the served state is untouched; which cache and how many elements differ is logged and
+# recorded. A front-only selection that is not the served one still fails loudly: its rows' y misses TOL. j40 (strict
+# debug route, these inputs): y rel 3.7e-3 .. 6.1e-3, values <= 1.03e-2 against TOL 2e-2; over the REFERENCE's own
+# selection the same rows sit at 0.03 .. 0.095 (j75), which is why plan 15's gate below could not bound them.
+# Profile.union_debug True: the debug sub-runs, unchanged (diagnostics).
+UNION_STRICT_TESTS = ("dsa_union_t", "dsa_union_seg")
+UNION_STRICT_LOG: list = []  # plan 30: one record per strict union case run in this process (the device probe reads it)
+# glm-agentx-uc-c32 plan 15 (plan 19's j57), RETIRED as the gate by plan 30 and no longer run at startup (the function
+# stays: B's served-only check, the plan-30 probe's control and its tests): with Profile.union_debug off dsa_union_t and
+# dsa_union_seg ran the SERVED region only (no debug-output or torch-front instantiation), checked by
 # `union_served_check`. The failure class the gate is for (j46, j57's G4) is a chip-local whole-chunk y error (j46: y
 # rel 0.25-0.43 on every row of ranks 28-31; G4: groups 2 and 3 wrong alike). PRIMARY: cross-group bitwise equality:
 # the case's inputs are a function of the TP position (t512_union_case_inputs takes the TP rank), so every DP group's
@@ -3461,7 +3483,8 @@ def union_served_check(name: str, inputs, w_cpu, y, post, own, own_idx, rows, C:
     world: every rank of the replica must call it); finite y over the valid rows; the latent writes against the CPU
     fp32 reference (rel <= TOL); at most union_row_frac() of the checked valid rows off the reference (over its own
     selection) by more than UNION_SERVED_ROW_GROSS. Every row's y rel is logged.
-    -> the latent rel (inf on a cross-group difference, a non-finite row or too many off rows)."""
+    -> the latent rel (inf on a cross-group difference, a non-finite row or too many off rows).
+    Plan 30: no longer the startup gate (`union_strict_check` is); kept for the plan-30 probe's control and tests."""
     import hashlib
 
     T = y.shape[0]
@@ -3485,12 +3508,141 @@ def union_served_check(name: str, inputs, w_cpu, y, post, own, own_idx, rows, C:
     return r["latent"] if ok else float("inf")
 
 
+def union_seg_rows(sel_t, rows, P: int, row_tp: int):
+    """Plan 10 (84aa6695's host unpack; plan 30: both union paths): the pool masks [len(rows), P] bool of chunk rows
+    `rows` from a gathered row-packed mask sel_t [nblk * P (+ pad rows), 16] (`dsa.pack_rows_t` blocks; row_tp > 1:
+    the TP ranks' `split_rows` blocks in rank order, chunk block k * row_tp + r at r * nblk / row_tp + k) -> bitwise
+    those rows of `dsa.unpack_rows_t` + `dsa.split_unpermute` (CPU)."""
+    import torch
+
+    nblk = sel_t.shape[0] // P
+    v = sel_t[:nblk * P].to(torch.int32).view(nblk, P, 16)
+    nk = nblk // row_tp
+    out = []
+    for t in rows:
+        cb, i = divmod(int(t), 128)
+        out.append((v[(cb % row_tp) * nk + cb // row_tp, :, i // 8] >> (i % 8)) & 1)
+    return torch.stack(out) > 0
+
+
+def _union_front_region(x, w, lat, pk, rik, rig, slots, base, start, n_valid, own_rows, C, ag, rs, own_idx=(0,),
+                        debug: bool = True):
+    """Plan 30: the front-only selection graph of a dsa_union_t / dsa_union_seg case: `dsa.arena_forward` of the chunk
+    with this TP rank's own rows (as `_t512_union_region`) with front_only -> (the row-packed pool mask as the TP
+    all-gather leaves it [T / 128 * P, 16] bf16, the own rows' scores at own-row indices own_idx [len(own_idx), P] fp32:
+    the fused front's debug instantiation, whose debug flag only moves its scores to an output). debug False (the
+    probe's front kernel debug=0 control): the mask alone. The gather must be the chunk in rank order (row_tp = tp, no
+    duplicated blocks: the TP split of a T >= 1024 chunk; checked when traced)."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    out = dsa.arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C, own_rows=own_rows,
+                            mask_gather=ag, debug=debug, coll=(ag, rs), front_only=True)
+    nr = own_rows.shape[0]
+    if out["row_tp"] * nr != x.shape[1]:
+        raise ValueError(f"front-only region: the gather is not the chunk in rank order (row_tp {out['row_tp']}, nr "
+                         f"{nr}, T {x.shape[1]})")
+    if not debug:
+        return out["sel_t"]
+    return out["sel_t"], out["scores"].reshape(nr, -1)[list(own_idx)]
+
+
+def union_strict_eval(inputs, w_cpu, y, post, front, post_f, own, own_idx, rows, C: int, cp: int, rank: int, gather,
+                      total, world_gather=None) -> dict:
+    """Plan 30: main's strict check of a dsa_union_t / dsa_union_seg case on the served run's y (`_t512_union_region`)
+    and post-write caches `post`, with the selection the front-only run (`_union_front_region`, on fresh copies of the
+    same inputs) returned: front = (sel_t, the own rows' scores at own_idx), post_f its post-write caches.
+    `t512_union_check` on (y, those scores, the masks of `rows` and of the own rows unpacked on the host by
+    `union_seg_rows`): the own rows' masks the exact top-512 of their own scores, the scores and the latent writes vs the
+    CPU fp32 reference, y vs the fp32 reference over the device's selection; and a digest of y's valid rows and sel_t
+    equal across the DP groups at this TP position (`cross_group_agree` over `world_gather`, default the replica's gloo
+    world: every rank of the replica calls it, after the TP group's gather / total of the check). The two runs'
+    post-write caches are compared bitwise as information only (UNION_STRICT_TESTS): post_equal, post_diff = the
+    differing elements per cache. -> t512_union_check's dict with value inf on a cross-group difference (check_value:
+    the check's own), post_equal, post_diff, post_numel, cross_group, digest, own_rows."""
+    import hashlib
+
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    T = inputs[0].shape[1]
+    nv = int(inputs[5][0])
+    P = C // dsa.KPOOL
+    row_tp = T // len(own)  # the TP split's gather: the chunk in rank order (`_union_front_region` checks it)
+    sel_t, sc = front[0], front[1].float()
+    own_rows = [own[i] for i in own_idx]
+    yv = y.float().reshape(T, -1)
+    out = (yv, sc, union_seg_rows(sel_t, rows, P, row_tp), union_seg_rows(sel_t, own_rows, P, row_tp))
+    r = t512_union_check(inputs, w_cpu, out, post, own, own_idx, rows, C, cp, rank, gather, total)
+    post_diff = {k: elements_differ(post[k], post_f[k]) for k in ("lat", "pk")}
+    h = hashlib.blake2b(digest_size=16)
+    h.update(yv[:nv].contiguous().numpy().tobytes())
+    h.update(sel_t.contiguous().view(torch.int16).numpy().tobytes())
+    d = h.hexdigest()
+    xg = cross_group_agree((world_gather or _world_gather)(d), cp)
+    value = r["value"] if xg["ok"] else float("inf")
+    return dict(r, value=value, check_value=r["value"], post_equal=not any(post_diff.values()), post_diff=post_diff,
+                post_numel={k: post[k].numel() for k in post_diff}, cross_group=xg, digest=d, own_rows=own_rows)
+
+
+def elements_differ(a, b) -> int:
+    """The elements of two CPU tensors whose bits differ (a shape or dtype mismatch: every element)."""
+    import torch
+
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return max(a.numel(), b.numel())
+    dt = {8: torch.int64, 4: torch.int32, 2: torch.int16, 1: torch.uint8}[a.element_size()]
+    return int((a.contiguous().view(-1).view(dt) != b.contiguous().view(-1).view(dt)).sum())
+
+
+def union_strict_check(name: str, inputs, w_cpu, y, post, front, post_f, own, own_idx, rows, C: int, cp: int,
+                       rank: int, gather, total, log, world_gather=None, times: dict | None = None) -> float:
+    """Plan 30: `union_strict_eval`, logged (every checked row's y rel when it fails) and recorded in
+    UNION_STRICT_LOG -> its value (<= TOL passes)."""
+    t0 = time.monotonic()
+    r = union_strict_eval(inputs, w_cpu, y, post, front, post_f, own, own_idx, rows, C, cp, rank, gather, total,
+                          world_gather)
+    tm = dict(times or {}, check=time.monotonic() - t0)
+    xg, ys, pd, pn = r["cross_group"], r["y"], r["post_diff"], r["post_numel"]
+    log(f"selftest {name} (strict, the front-only run's selection: nr {len(own)}, start {int(inputs[4][0])}, "
+        f"{int(inputs[5][0])} valid rows, own rows {r['own_rows']}, rank {rank}): selection exact on its own scores "
+        f"{r['exact']}, finite {r['finite']}, y rel max {max(ys.values()):.3e}, scores rel max {r['scores']:.3e}, "
+        f"latent write rel max {r['latent']:.3e}: {r['check_value']:.3e}; post-write caches bitwise the served run's "
+        f"{r['post_equal']} (information, not gated: elements differing lat {pd['lat']} of {pn['lat']}, pk "
+        f"{pd['pk']} of {pn['pk']}); y and selection bitwise equal across {xg['groups']} DP groups at every TP "
+        f"position {xg['ok']} (positions off {xg['positions']}); "
+        + ", ".join(f"{k} {v:.1f} s" for k, v in tm.items()) + f": {r['value']:.3e} (<= {TOL:g})")
+    if not r["value"] <= TOL:
+        log(f"selftest {name} FAIL rank {rank}: y rel per row {ys}; scores rel max {r['scores']:.3e}")
+    UNION_STRICT_LOG.append(dict(name=name, rank=rank, value=r["value"], check_value=r["check_value"],
+                                 exact=r["exact"], finite=r["finite"], y={int(k): v for k, v in ys.items()},
+                                 scores=r["scores"], latent=r["latent"], post_equal=r["post_equal"], post_diff=pd,
+                                 cross_group=xg, digest=r["digest"], own_rows=r["own_rows"], seconds=tm))
+    return r["value"]
+
+
+def union_strict_case(name: str, reg, front, w, w_cpu, compile_fn, dev, log, inputs, own, own_idx, rows, C: int,
+                      cp: int, rank: int, gather, total) -> float:
+    """Plan 30: one strict union case: the served region `reg` and the front-only region `front` (each compiled with
+    compile_fn and run once on fresh device copies of the case's caches, `t512_union_run_layout`), then
+    `union_strict_check` -> its value."""
+    t0 = time.monotonic()
+    y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)
+    t1 = time.monotonic()
+    fo, post_f = t512_union_run_layout(compile_fn(front), w, inputs, own, dev)
+    t2 = time.monotonic()
+    return union_strict_check(name, inputs, w_cpu, y_s, post_s, fo, post_f, own, own_idx, rows, C, cp, rank, gather,
+                              total, log, times=dict(served=t1 - t0, front_only=t2 - t1))
+
+
 def union_t_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cpu, compile_fn, dev, log, ag, rs,
                      gather, total, seed: int = 36000, debug: bool = False) -> float:
     """Integration plan 7: one dsa_union_t case (see UNION_T_TESTS) on this TP rank (every rank of the TP group runs it:
-    collectives). own: this rank's rows of the chunk as the engine gives them (`Engine._own_rows(T, C)`). The debug
-    region against the fp32 reference (`t512_union_check`), then the served region's y against the same reference ->
-    the worse value (<= TOL passes; inf on a non-exact selection or a non-finite row)."""
+    collectives). own: this rank's rows of the chunk as the engine gives them (`Engine._own_rows(T, C)`). Plan 30
+    (debug False, every profile): the served region and the front-only selection region, `union_strict_case` (see
+    UNION_STRICT_TESTS). debug (Profile.union_debug): the debug region against the fp32 reference
+    (`t512_union_check`), then the served region's y against the same reference -> the worse value (<= TOL passes; inf
+    on a non-exact selection or a non-finite row)."""
     import torch
 
     from merlin.serving.glm5_flash.neuron.ops import dsa
@@ -3501,10 +3653,10 @@ def union_t_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cp
     inputs = t512_union_case_inputs(C, cp, rank, seed + C + T, n_valid=nv, T=T)
     name = f"dsa_union_t_t{T}_c{C}"
     reg = functools.partial(_t512_union_region, C=C, ag=ag, rs=rs)
-    if not debug:  # plan 15: the served region only (Profile.union_debug off)
-        y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)
-        return union_served_check(name, inputs, w_cpu, y_s.float(), post_s, own, oi, rows, C, cp, rank, gather, total,
-                                  log)
+    if not debug:  # plan 30: the served region, the front-only selection, main's strict check
+        front = functools.partial(_union_front_region, C=C, ag=ag, rs=rs, own_idx=oi)
+        return union_strict_case(name, reg, front, w, w_cpu, compile_fn, dev, log, inputs, own, oi, rows, C, cp, rank,
+                                 gather, total)
     out, post = t512_union_run_layout(compile_fn(functools.partial(reg, rows=rows, own_idx=oi)), w, inputs, own, dev)
     r = t512_union_check(inputs, w_cpu, out, post, own, oi, rows, C, cp, rank, gather, total)
     y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)  # the served instantiation (no debug)
@@ -3583,10 +3735,12 @@ def union_seg_front_check(out_f, out_t, own: list[int], own_idx, start: int, C: 
 def union_seg_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cpu, compile_fn, dev, log, ag, rs,
                        gather, total, seed: int = 37000, debug: bool = False) -> float:
     """Plan 10: one dsa_union_seg case (see UNION_SEG_TESTS) on this TP rank (every rank of the TP group runs it:
-    collectives); own: this rank's rows of the chunk as the engine gives them (`Engine._own_rows(T, C)`). The debug and
-    served runs (the fused front) and the torch front's run, each against the fp32 reference (`t512_union_check`),
-    and the two fronts' selections on the checked own rows (`union_seg_front_check`) -> the worst run's value (<= TOL
-    passes; inf on a non-exact selection, a non-finite row or a front mismatch)."""
+    collectives); own: this rank's rows of the chunk as the engine gives them (`Engine._own_rows(T, C)`). Plan 30
+    (debug False, every profile): the served region and the front-only selection region, `union_strict_case` (see
+    UNION_STRICT_TESTS). debug (Profile.union_debug): the debug and served runs (the fused front) and the torch front's
+    run, each against the fp32 reference (`t512_union_check`), and the two fronts' selections on the checked own rows
+    (`union_seg_front_check`) -> the worst run's value (<= TOL passes; inf on a non-exact selection, a non-finite row or
+    a front mismatch)."""
     import torch
 
     from merlin.serving.glm5_flash.neuron.ops import dsa
@@ -3602,10 +3756,10 @@ def union_seg_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_
     reg = functools.partial(_t512_union_region, C=C, ag=ag, rs=rs)
     head = f"selftest {name} (nr {len(own)}, start {st}, {nv} valid rows, own rows {[own[i] for i in oi]}, rank {rank})"
 
-    if not debug:  # plan 15: the served region only (Profile.union_debug off: no fused-debug, no torch-front run)
-        y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)
-        return union_served_check(name, inputs, w_cpu, y_s.float(), post_s, own, oi, rows, C, cp, rank, gather, total,
-                                  log)
+    if not debug:  # plan 30: the served region, the front-only selection (fused front), main's strict check
+        front = functools.partial(_union_front_region, C=C, ag=ag, rs=rs, own_idx=oi)
+        return union_strict_case(name, reg, front, w, w_cpu, compile_fn, dev, log, inputs, own, oi, rows, C, cp, rank,
+                                 gather, total)
 
     def summary(r):
         return (f"selection exact on its own scores {r['exact']}, finite {r['finite']}, y rel max "
