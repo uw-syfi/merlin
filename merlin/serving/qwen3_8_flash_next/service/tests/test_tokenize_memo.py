@@ -267,6 +267,7 @@ MODEL_DIR = os.environ.get("FLASHNEXT_TEST_TOKENIZER_DIR") or "/scratch/models/Q
 
 @pytest.mark.skipif(not (Path(MODEL_DIR) / "tokenizer.json").exists(), reason="served checkpoint not on disk")
 def test_served_tokenizer_memo_equals_today():
+    pytest.importorskip("transformers")
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(MODEL_DIR)

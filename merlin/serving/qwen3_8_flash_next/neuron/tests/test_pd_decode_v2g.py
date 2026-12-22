@@ -28,6 +28,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+pytest.importorskip("nki")
+
 from merlin.serving.qwen3_8_flash_next.neuron.tests.test_pd_decode import DP, MF, PROFILES, _fake_rank, _layer, \
     _v2_fake
 from merlin.serving.qwen3_8_flash_next.neuron.ops import moe as M

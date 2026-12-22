@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 import torch
 
+pytest.importorskip("nki")
+
 from merlin.serving.qwen3_8_flash_next.neuron.ops import head as Hd
 from merlin.serving.qwen3_8_flash_next.neuron.ops import lm_head as LM
 from merlin.serving.qwen3_8_flash_next.neuron.ops import lm_head_nki as LMK

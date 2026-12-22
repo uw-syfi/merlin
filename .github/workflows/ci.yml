@@ -55,6 +55,7 @@ jobs:
               - 'merlin/serving/qwen3_8_27b/**'
             qwen3_8_flash_next:
               - 'merlin/serving/qwen3_8_flash_next/**'
+              - '.vibesys/tasks/qwen-**'
             megakernel:
               - 'merlin/serving/qwen3_0_6b/**'
               - 'merlin/serving/qwen3_30b_a3b/**'
@@ -260,6 +261,8 @@ jobs:
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install -e ".[dev,qwen3_8_flash_next]"
+      - name: Verify CPU-only pytest collection across all Qwen3.8-Flash-Next tests
+        run: pytest --collect-only -q merlin/serving/qwen3_8_flash_next
       - name: Run Qwen3.8-Flash-Next weightless CPU unit tests (no NKI SDK / no Neuron hardware)
         run: |
           pytest -q \
@@ -269,6 +272,10 @@ jobs:
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_sampling.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_state_sharded.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_moe_dedup.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_moe_esplit.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_moe_esplit_pd.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_moe_prep.py \
+            merlin/serving/qwen3_8_flash_next/neuron/tests/test_decode_chain.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_fp8_checkpoint.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_synth_checkpoint.py \
             merlin/serving/qwen3_8_flash_next/neuron/tests/test_region_release.py \
@@ -290,4 +297,26 @@ jobs:
             merlin/serving/qwen3_8_flash_next/service/tests/test_flight.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_host_relink.py \
             merlin/serving/qwen3_8_flash_next/service/tests/test_prompt_slab.py \
-            merlin/serving/qwen3_8_flash_next/service/tests/test_env_and_fixes.py
+            merlin/serving/qwen3_8_flash_next/service/tests/test_env_and_fixes.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_branch_snapshot.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_dec_host_opt.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_e2e4_fixes.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_host_budget.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_host_census.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_host_codec_ctl.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_host_decisions.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_host_prune.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_malloc_policy.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_mtp_lookahead_12p4d.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_numa_place.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_pd16_sp4.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_pd_geometry.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_pd_router_placement.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_ple_rings.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_rank_skew.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_record_msgspec_decode.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_slab_msgspec_decode.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_snapshot_align.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_step_loop.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_tokenize_memo.py \
+            merlin/serving/qwen3_8_flash_next/service/tests/test_track_a_prefill_cache.py

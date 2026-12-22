@@ -142,7 +142,7 @@ def test_k2_handoff_variants_simulator(variant):
 
 
 def _bf(np, t):
-    import ml_dtypes
+    ml_dtypes = pytest.importorskip("ml_dtypes")
 
     return t.contiguous().view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
 
@@ -213,6 +213,7 @@ K1_TILES = {512: 2, 8192: 32}  # 128-row tiles per program
 @pytest.mark.parametrize("variant,nmb", [(v, 72) for v in (P.K.PREP_VARIANTS if P.K else ["k2"])] + [("k2", 648)])
 def test_lowering_k2(variant, nmb, tmp_path, monkeypatch):
     np = pytest.importorskip("numpy")
+    pytest.importorskip("nki")
     from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prep_nki as K
 
     _, _, a = _k2_args(np, 8192, 32, "uniform", 16, 256, nmb=nmb)
@@ -225,6 +226,7 @@ def test_lowering_k2(variant, nmb, tmp_path, monkeypatch):
 @pytest.mark.parametrize("R", [512, 8192])
 def test_lowering_k1(R, tmp_path, monkeypatch):
     np = pytest.importorskip("numpy")
+    pytest.importorskip("nki")
     from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prep_nki as K
 
     x, gate = _router_case(R)

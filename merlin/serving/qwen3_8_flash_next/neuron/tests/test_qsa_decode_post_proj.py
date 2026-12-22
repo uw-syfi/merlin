@@ -16,6 +16,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+pytest.importorskip("nki")
+
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as Q
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_write as DW
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_write_nki as DWK
