@@ -29,6 +29,21 @@ Examples:
     python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --profile-override coalesce=3:8 \
         --trace agentx-export --export profile_export.jsonl --corpus traces.jsonl
 
+    # Calibration 004 (glm-agentx-uc-c32 plan 13): calibration 003c's costs with per-conversation prefix salts reproduce
+    # j16 (colocated); the 8P:8D P/D deployment (`pd_runner.py`) at a ladder rung, priced from measured tables
+    # (`measured_tables.py`), with plan 8's keep-on-hit; --progress-at: the cumulative tok/s/chip at j16's rt times too:
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-corpus --corpus traces.jsonl \
+        --cost-preset agentx_c003c --salt conv --window 3600 --entries 112 --progress-at 293.16,593.23,893.33,3595.15
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-corpus --corpus traces.jsonl \
+        --cost-preset agentx_c003c_deep2048 --salt conv --keep-host --deployment pd --pd-preset pd8_10_11 \
+        --table verify32.json  # (--variant 1..3: calibration 003c's chaos variants)
+
+    # Calibration 005 (plan 13's follow-up): the same rungs priced from the measured P/D tables (plan 11 j53's decode
+    # pool, plan 10 j40's deep prefill steps and 156-page arena, plan 12 j50 / j54's hand-off); the first P/D E2E is
+    # pd8_10_11_12_c24 (the decode pool capped at 16 | 24 rows); --calibration 004 (the default) keeps every earlier line:
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-corpus --corpus traces.jsonl \
+        --calibration 005 --salt conv --keep-host --entries 48 --window 900 --deployment pd --pd-preset pd8_10_11_12_c24
+
     # The full-hour runs' predictions (bench/agentx_run.py): the window's running tok/s/chip every 300 s, the lanes
     # from the profile's bench_concurrency (C1: --grace 600):
     python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C16 --trace agentx-uc --window 3600 --seed 42
@@ -53,7 +68,9 @@ from merlin.serving.glm5_flash.service import settings as S
 from merlin.sim.runner import ReplaySummary
 
 from . import agentx_harness, agentx_uc
-from .cost_model import Glm5CostConfig, Glm5CostModel
+from .cost_model import C003C_VARIANTS, Glm5CostConfig, Glm5CostModel
+from .measured_tables import MeasuredTable, apply_tables, load_table
+from .pd_runner import CALIBRATIONS, LADDER, PDConfig, pd_preset
 from .sim_runner import Glm5SimRunner
 
 
@@ -362,6 +379,18 @@ COST_PRESETS = {
     "agentx": Glm5CostConfig.agentx_uc_c32,
     "agentx_merged": Glm5CostConfig.agentx_merged,
     "agentx_i15": Glm5CostConfig.agentx_i15,
+    "agentx_c003c": Glm5CostConfig.agentx_c003c,
+    # + plan 10's estimated deep 2048-row prefill steps (its prefill-only replica's chunk ladder; `PLAN10_DEEP2048_MS`)
+    "agentx_c003c_deep2048": lambda: Glm5CostConfig.agentx_c003c(deep2048="central"),
+    "agentx_c003c_deep2048_opt": lambda: Glm5CostConfig.agentx_c003c(deep2048="optimistic"),
+    "agentx_c003c_deep2048_pes": lambda: Glm5CostConfig.agentx_c003c(deep2048="pessimistic"),
+    # calibration 005 (`--calibration 005` / `005w` picks these): plan 10 j40's deep 2048-row steps and the verify rows of
+    # cost_model.c005_verify_rows: the P/D decode pool from plan 11 j53 (slots form; _warm: its warm form), the colocated
+    # replicas j16's 16-row fit + j53's 24 / 32-row increments
+    "agentx_c005_pd": lambda: Glm5CostConfig.agentx_c005("pd", "slots"),
+    "agentx_c005_pd_warm": lambda: Glm5CostConfig.agentx_c005("pd", "warm"),
+    "agentx_c005": lambda: Glm5CostConfig.agentx_c005("colocated", "slots"),
+    "agentx_c005_warm": lambda: Glm5CostConfig.agentx_c005("colocated", "warm"),
     "agentx_c1": Glm5CostConfig.agentx_c1,
     "1chip": Glm5CostConfig.trn2_1chip,
 }
@@ -437,21 +466,44 @@ def run_agentx_corpus(
     mtp_al: float | None = None,
     xmove: bool = False,
     snap_align: int | None = None,
+    salt: str = "tree",
+    keep_host: bool = False,
+    deployment: str = "colocated",
+    pd: PDConfig | None = None,
+    tables: list[Path | str | MeasuredTable] | tuple = (),
+    progress_s: tuple = (),
 ) -> dict[str, Any]:
     """Calibration 002: the agentx-harness run replayed from the pinned corpus (`agentx_harness.run_corpus_window`),
     or, with `export`, a measured run's request stream (its profile_export.jsonl) closed loop. snap_align: the prefix
-    cache's snapshot alignment, when the served code set another than the service's default (glm5-trn2 j42: 64)."""
+    cache's snapshot alignment, when the served code set another than the service's default (glm5-trn2 j42: 64).
+    Plan 13: salt / keep_host / deployment / pd / progress_s (`agentx_harness` "Options"); tables: measured table files
+    (`measured_tables`) pricing the cost model and the P/D hand-off (their provenance in the result's "tables")."""
     prof, cost_model, eff_mtp_k = _profile_and_cost_model(
         profile_name, profile_overrides=profile_overrides, cost_preset=cost_preset, cost_overrides=cost_overrides,
         bench_paths=bench_paths, mtp_k=mtp_k)
+    if deployment == "pd" and pd is None:
+        pd = PDConfig.proto()
+    provenance: list[dict[str, Any]] = []
+    if tables:
+        loaded = [t if isinstance(t, MeasuredTable) else load_table(t) for t in tables]
+        cfg, pd, provenance = apply_tables(loaded, cost_model.cfg, pd if deployment == "pd" else None)
+        cost_model = Glm5CostModel(cfg)
+        for bp in bench_paths or ():
+            cost_model = cost_model.with_bench_rows(bp)
     if export is not None:
+        if deployment != "colocated" or salt != "tree" or keep_host:
+            raise ValueError("the export replay runs the colocated deployment with tree salts only")
         res = agentx_harness.run_export_window(prof, cost_model, export, corpus=corpus, window_s=window_s,
                                                grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al, snap_align=snap_align)
         res.update(seed=seed, lanes=prof.concurrency)
         return res
-    return agentx_harness.run_corpus_window(prof, cost_model, corpus=corpus, entries=entries, lanes=lanes, seed=seed,
-                                            window_s=window_s, grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al,
-                                            xmove=xmove, snap_align=snap_align)
+    res = agentx_harness.run_corpus_window(prof, cost_model, corpus=corpus, entries=entries, lanes=lanes, seed=seed,
+                                           window_s=window_s, grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al,
+                                           xmove=xmove, snap_align=snap_align, salt=salt, keep_host=keep_host,
+                                           deployment=deployment, pd=pd, progress_s=progress_s)
+    if provenance:
+        res["tables"] = provenance
+    return res
 
 
 def run_replay(
@@ -601,8 +653,10 @@ def _print_diff(base: ReplaySummary, bstats: dict[str, Any], cand: ReplaySummary
 
 def _print_window(label: str, res: dict[str, Any], window_s: float, grace_s: float) -> None:
     trace = "agentx-corpus" if "handoff_streams" in res else "agentx-uc"
+    dep = f", {res['deployment']}, salt {res['salt']}{', keep-on-hit' if res.get('keep_host') else ''}" \
+        if "deployment" in res else ""
     print(f"=== {label} ({res['cost_model']}, {trace} seed {res['seed']}, {res['lanes']} lanes, window "
-          f"{window_s:.0f} s + {grace_s:.0f} s grace) ===")
+          f"{window_s:.0f} s + {grace_s:.0f} s grace{dep}) ===")
     if res["window_start_s"] is None:
         print("  the warm-up did not finish: no window")
         return
@@ -615,6 +669,18 @@ def _print_window(label: str, res: dict[str, Any], window_s: float, grace_s: flo
     print("  running tok/s/chip (requests, P90 interactivity) at " + "  ".join(
         f"{c['t_s'] / 60:.0f} min {c['tput_per_chip']:.0f} ({c['requests']}, {c['p90_intvty']:.1f})"
         for c in res["checkpoints"]))
+    if res.get("progress"):
+        print("  cumulative tok/s/chip (requests) at " + "  ".join(
+            f"{c['t_s']:.2f} s {c['tput_per_chip']:.1f} ({c['requests']})" for c in res["progress"]))
+    pd = res.get("pd")
+    if pd:
+        print(f"  P/D: decode iterations={pd['d_iters']} (rows {pd['d_rows_hist']})  live mean/max="
+              f"{pd['d_live_mean']:.2f}/{pd['d_live_max']}  decode busy={pd['d_busy_s']:.1f} s  blocked P/D="
+              f"{pd['p_block_s']:.1f}/{pd['d_block_s']:.1f} s  hand-offs={pd['handoffs']} (p50 "
+              f"{(pd['xfer_s_p50'] or 0) * 1e3:.0f} ms)  seat wait={pd['d_queue_wait_s']:.1f} s")
+    for t in res.get("tables", ()):
+        print(f"  table {t['kind']} from {t['job']} ({t['source_file']} sha256 {t['source_sha256'][:12]}..., "
+              f"{'checked' if t['source_verified'] else 'not checked'})")
     print(f"  in window: prefill steps={res['prefill_steps']} (by busy groups {res['prefill_steps_by_groups']})  "
           f"verify steps={res['verify_steps']}  spec_al={res['spec_al']}  prefix hits={res['cache_hits']} "
           f"(host tier {res['host_tier_hits']})")
@@ -632,16 +698,31 @@ def _main_agentx_uc(ns: argparse.Namespace, base_prof_ov: dict[str, Any], base_c
     kw = dict(seed=ns.seed, window_s=ns.window, grace_s=ns.grace, lanes=ns.lanes, cost_preset=ns.cost_preset,
               mtp_k=ns.mtp_k, mtp_al=ns.mtp_al)
     run_agentx_uc = globals()["run_agentx_uc"]
+    if ns.calibration != "004":
+        if ns.trace not in ("agentx-corpus", "agentx-export"):
+            raise SystemExit("--calibration 005 / 005w needs --trace agentx-corpus (or agentx-export)")
+        if ns.cost_preset:
+            raise SystemExit(f"--calibration {ns.calibration} sets the cost preset (agentx_c005*): drop --cost-preset")
+        kw["cost_preset"] = (("agentx_c005_pd" if ns.deployment == "pd" else "agentx_c005")
+                             + ("_warm" if ns.calibration == "005w" else ""))
     if ns.trace in ("agentx-corpus", "agentx-export"):
         if ns.trace == "agentx-export" and ns.export is None:
             raise SystemExit("--trace agentx-export needs --export <profile_export.jsonl>")
+        pd = None
+        if ns.deployment == "pd":
+            pd = pd_preset(ns.pd_preset, ns.calibration).with_overrides(_parse_kv(ns.pd))
+        progress = tuple(float(x) for x in ns.progress_at.split(",") if x.strip()) if ns.progress_at else ()
         extra = dict(corpus=ns.corpus, entries=ns.entries, export=ns.export if ns.trace == "agentx-export" else None,
-                     snap_align=ns.snap_align)
+                     snap_align=ns.snap_align, salt=ns.salt, keep_host=ns.keep_host, deployment=ns.deployment, pd=pd,
+                     tables=list(ns.table), progress_s=progress)
 
         def run_agentx_uc(profile_name, **k):  # noqa: F811 -- the corpus / export modes share the A/B driver
             return run_agentx_corpus(profile_name, **extra, **k)
+    elif ns.deployment != "colocated" or ns.salt != "tree" or ns.keep_host or ns.table or ns.progress_at:
+        raise SystemExit("--deployment / --salt / --keep-host / --table / --progress-at need --trace agentx-corpus")
     base = run_agentx_uc(ns.profile, profile_overrides=base_prof_ov, cost_overrides=base_cost_ov,
                          bench_paths=ns.bench, xmove=ns.xmove, **kw)
+    base["calibration"] = ns.calibration
     _print_window("Baseline", base, ns.window, ns.grace)
     out_obj: dict[str, Any] = {"baseline": base}
     if ns.compare_cost or ns.compare_profile or ns.compare_bench or ns.compare_xmove or ns.compare_option_a:
@@ -650,6 +731,7 @@ def _main_agentx_uc(ns: argparse.Namespace, base_prof_ov: dict[str, Any], base_c
             ns.profile, profile_overrides={**base_prof_ov, **a_prof, **_parse_kv(ns.compare_profile)},
             cost_overrides={**base_cost_ov, **a_cost, **_parse_kv(ns.compare_cost)},
             bench_paths=list(ns.bench) + list(ns.compare_bench), xmove=ns.xmove or ns.compare_xmove, **kw)
+        cand["calibration"] = ns.calibration
         _print_window("Candidate", cand, ns.window, ns.grace)
         a, b = base["tput_per_chip"], cand["tput_per_chip"]
         print(f"\n=== A/B (same seed) ===\n  tok/s/chip {a:.1f} -> {b:.1f} ({100.0 * (b - a) / a:+.1f}%)" if a else "")
@@ -697,11 +779,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--snap-align", type=int, default=None,
                     help="agentx-corpus / agentx-export: the prefix cache's snapshot alignment (default: the service's, "
                          "2048; glm5-trn2 plan 12 runs served 64)")
+    ap.add_argument("--variant", type=int, default=0, choices=range(len(C003C_VARIANTS)),
+                    help="calibration 003c's chaos variant (cost overrides C003C_VARIANTS[n]: the replay's own spread)")
+    ap.add_argument("--salt", default="tree", choices=["tree", "conv"],
+                    help="agentx-corpus: the prefix cache's salt per tree, or per conversation stream (calibration 004)")
+    ap.add_argument("--keep-host", action="store_true",
+                    help="agentx-corpus: plan 8 keep-on-hit (a host-tier hit keeps its host entry; sim-only)")
+    ap.add_argument("--deployment", default="colocated", choices=["colocated", "pd"],
+                    help="agentx-corpus: the profile's colocated replicas, or 8P:8D prefill / decode pools (pd_runner)")
+    ap.add_argument("--pd-preset", default="proto", choices=["proto"] + list(LADDER),
+                    help="--deployment pd: the P/D config (proto: the design prototype; pd8 .. pd8_10_11_12: the "
+                         "roadmap-006 ladder rungs; plan15: plan 15's frozen design)")
+    ap.add_argument("--pd", action="append", default=[], help="--deployment pd: k=v PDConfig override(s)")
+    ap.add_argument("--calibration", default="004", choices=list(CALIBRATIONS),
+                    help="agentx-corpus: 004 = the cost preset and P/D preset as given (calibration 004's ladder); "
+                         "005 = calibration 005, measured P/D tables (cost preset agentx_c005_pd / agentx_c005, "
+                         "plan 12's j50 / j54 hand-off, plan 10's 156-page arena; set no --cost-preset); "
+                         "005w = 005 with j53's warm-form verify rows")
+    ap.add_argument("--table", action="append", default=[], type=Path,
+                    help="agentx-corpus: a measured table file (measured_tables.py: job id + source sha256)")
+    ap.add_argument("--progress-at", default=None,
+                    help="agentx-corpus: comma-separated window times (s) to report the cumulative tok/s/chip at too "
+                         "(a measured run's progress-line rt, e.g. j16's 293.16,593.23,893.33,3595.15)")
     ap.add_argument("--json-out", type=Path, default=None)
     ns = ap.parse_args(argv)
 
     base_prof_ov = {**(OPTION_A_PROFILE if ns.option_a else {}), **_parse_kv(ns.profile_override)}
-    base_cost_ov = {**(OPTION_A_COST if ns.option_a else {}), **_parse_kv(ns.cost_override)}
+    base_cost_ov = {**(OPTION_A_COST if ns.option_a else {}), **C003C_VARIANTS[ns.variant], **_parse_kv(ns.cost_override)}
     if ns.trace in ("agentx-uc", "agentx-corpus", "agentx-export"):
         return _main_agentx_uc(ns, base_prof_ov, base_cost_ov)
     if ns.trace == "infx-8k1k":  # the InferenceX 8k1k client run on in-service step tables (calibration-8k1k-001)

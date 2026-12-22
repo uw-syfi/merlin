@@ -260,6 +260,34 @@ class _StickyWaitRecorder:
         return d
 
 
+def keep_on_host_hit(cache) -> None:
+    """glm-agentx-uc-c32 plan 8 (keep-on-hit), sim-only until the plan lands in `PrefixCache`: a host-tier hit no
+    longer consumes its host entry. The real `_place_host` runs (fresh extent, evictions, fill ops); the entry is then
+    indexed again, LRU-refreshed, and the group's host budget is restored by LRU drops of its other entries (records
+    runs/c32-miss-j31 run3.py drop_fix=3, the sim of plan 8 the design study and the P/D prototype used). Binds the
+    wrapper on this cache instance only."""
+    from merlin.serving.glm5_flash.service import prefix_cache as PC
+
+    place = cache._place_host
+
+    def _place_host_keep(rid, prompt, salt, need, h, ok):
+        d = place(rid, prompt, salt, need, h, ok)
+        if d is not None and h.hid not in cache.hosts[h.group]:
+            g = h.group
+            h.used = cache.tick
+            cache.hosts[g][h.hid] = h
+            cache.host_used[g] += h.nbytes
+            cache.hroots[g].setdefault(PC.root_key(h.tokens, h.salt), set()).add(h.hid)
+            for ph in PC.page_hashes(h.tokens, h.valid // PC.PAGE, h.salt):
+                cache.hindex[g].setdefault(ph, set()).add(h.hid)
+            while cache.host_used[g] > cache.host_bytes:
+                cache._host_drop(min((o for o in cache.hosts[g].values() if o is not h), key=lambda o: (o.used, o.hid)))
+        return d
+
+    cache._place_host = _place_host_keep
+    cache.keep_on_hit = True
+
+
 class Glm5SimRunner:
     """Multi-replica virtual-clock driver around GLM-5.3-Flash's real `ReplicaScheduler`."""
 
@@ -277,11 +305,13 @@ class Glm5SimRunner:
         wave_cap_s: float = S.WAVE_CAP_S,
         xmove: bool = False,
         snap_align: int | None = None,
+        keep_host: bool = False,
     ) -> None:
         """xmove (issue 19 option B, sim-only): the prefix cache migrates a sticky hit to another DP group with a free
         slot and room instead of waiting (`PrefixCache(xmove=True)`). snap_align: the prefix cache's snapshot alignment
         instead of the service's (`settings.prefix_config`: SNAP_ALIGN_DEFAULT 2048), for a run whose code set another
-        (glm5-trn2 plan 12, j42: 64)."""
+        (glm5-trn2 plan 12, j42: 64). keep_host (glm-agentx-uc-c32 plan 8, sim-only): a host-tier hit keeps its host
+        entry (`keep_on_host_hit`)."""
         self.prof = prof
         # (a latency-layout profile's own MTP, Profile.mtp_k with decode_layout "l64", is not modelled: its decode is
         # priced as the "dp" plain step, like its plain decode)
@@ -341,6 +371,8 @@ class Glm5SimRunner:
                 defer_steps=defer_steps,
             )
             self.replicas.append(_ReplicaState(replica_id=r, sched=sched))
+            if keep_host and sched.cache is not None:
+                keep_on_host_hit(sched.cache)
         # Issue 19: sticky-wait accounting (prefix-cache profiles only)
         self._sticky = [_StickyWaitRecorder(r) for r in self.replicas if r.sched.cache is not None]
         self.dec_ctx: dict[int, list[float]] = {}  # verify / decode context bucket -> [steps, priced ms] (run_totals)
@@ -404,6 +436,10 @@ class Glm5SimRunner:
                 extra={"shape_b": 16, "shape_c": self.ecfg.cmax, "pipelined": False},
             )
         return self.cost_model.price_step(s).total_ms
+
+    def route_targets(self) -> list:
+        """The replicas a frontend routes new requests to (all of them; a P/D runner: its prefill pool)."""
+        return self.replicas
 
     def choose_replica(self, *, session_id: int | None = None) -> _ReplicaState:
         """Frontend replica routing: session-sticky for cached AgentX turns, else least-loaded."""
