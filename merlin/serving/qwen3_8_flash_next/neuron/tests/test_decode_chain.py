@@ -22,6 +22,7 @@ import torch
 from merlin.serving.qwen3_8_flash_next.neuron.engine import program as prog
 from merlin.serving.qwen3_8_flash_next.neuron.engine import synth_checkpoint as S
 from merlin.serving.qwen3_8_flash_next.neuron.engine.config import EngineConfig
+from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_decode_fused as MF
 from merlin.serving.qwen3_8_flash_next.reference.config import TextConfig
 from merlin.serving.qwen3_8_flash_next.service.profiles import PROFILES
 
@@ -150,6 +151,20 @@ def test_chain_stage_list_is_closed(cfg, k, gdn):
     for r in blk:
         assert not (set(r.inputs) & (set(writes) - produced)), r.name  # no region reads a later region's output
         produced.update(r.outputs)
+
+
+def _moe_tag(fn):
+    """The v2 instance tag a MoE stage function launches (through `_renamed` / `_world_compute` closures)."""
+    import inspect
+
+    cv = dict(inspect.getclosurevars(fn).nonlocals)
+    cv.update({k: p.default for k, p in inspect.signature(fn).parameters.items() if p.default is not p.empty})
+    for k in ("fn0", "compute"):
+        if k in cv:
+            return _moe_tag(cv[k])
+    return cv.get("tag")
+
+
 
 
 def test_config_decode_chain():

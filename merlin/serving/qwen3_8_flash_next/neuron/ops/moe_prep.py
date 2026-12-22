@@ -270,6 +270,44 @@ def route_records(x: torch.Tensor, gt: torch.Tensor, variant: str = "k1") -> tor
     return _KERNELS[variant][NPROG](x, gt)
 
 
+def route_records_x8(x: torch.Tensor, gt: torch.Tensor) -> tuple:
+    """K1 v2 (plan 72) on rows x [R, H] BF16 -> (rec [R, 20] fp32, the rows' FP8 dispatch payload [R, H / 2 + 2]
+    BF16: `x8_payload_ref`'s bytes)."""
+    rec, pay = _KERNELS["k1x8"][NPROG](x, gt)
+    return rec, pay
+
+
+# ---------------------------------------------------------------------------------------------------- FP8 dispatch
+def x8_cols(H: int) -> int:
+    """The payload row in BF16 columns: H E4M3 bytes, then A's fp32 bits (moe_prep_nki.x8_cols)."""
+    return H // 2 + 2
+
+
+def x8_payload_ref(x: torch.Tensor) -> torch.Tensor:
+    """Host emulation of K1 v2's payload (plan 72): per row A = `fp8_dynamic.token_scale`(amax |x|) (a power of two),
+    the E4M3 bytes of x / A (es_dr's x side: x / A exact in BF16, one E4M3 rounding), then A's fp32 bits; as a BF16
+    view [R, H / 2 + 2] (a collective moves the bytes as they are). The E4M3 values stay within +-240, where the
+    host's float8_e4m3fn and Trainium's e4m3 share their encoding."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8_dynamic as FD
+
+    xf = x.float()
+    A, iA = FD.token_scale(xf.abs().amax(-1, keepdim=True))
+    q = (xf * iA).to(torch.bfloat16).float().to(FD.F8)
+    raw = torch.cat([q.contiguous().view(torch.uint8), A.float().contiguous().view(torch.uint8)], 1)
+    return raw.contiguous().view(torch.bfloat16)
+
+
+def x8_decode(pay: torch.Tensor, H: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Payload [R, H / 2 + 2] -> (the E4M3 values of x / A as fp32 [R, H], A fp32 [R]) (host checks)."""
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import fp8_dynamic as FD
+
+    raw = pay.cpu().contiguous().view(torch.uint8)
+    assert raw.shape[1] == H + 4, (tuple(pay.shape), H)
+    q = raw[:, :H].contiguous().view(FD.F8).float()
+    A = raw[:, H:].contiguous().view(torch.float32)[:, 0]
+    return q, A
+
+
 def prep_tables(rec: torch.Tensor, e0: torch.Tensor, sdim: torch.Tensor, wd: torch.Tensor,
                 variant: str = "k2") -> dict:
     """K2 on gathered records rec [T, 20] fp32, e0 [1, 1] int32 (the rank's first expert) -> the esplit tables (+

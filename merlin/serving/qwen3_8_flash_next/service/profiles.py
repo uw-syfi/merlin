@@ -302,6 +302,9 @@ class AgentXFP8Profile(AgentXProfile):
     # one layer region (0.805 GB at B 8/16 x C 16k-262k with the whole-layer dequant: the compiler reuses the buffer);
     # each block decode shape loads ~30 MB more NEFF code and DMA rings than its layer regions (j75).
     decode_granularity: str | None = "block"
+    kv_dtype: str = "bf16"          # QSA k/v pool dtype ("bf16" | "fp8")
+    comp_dtype: str = "bf16"        # QSA compressed indexer key pool dtype ("bf16" | "fp8")
+    gdn_ssm_dtype: str = "fp32"     # GDN SSM state pool storage dtype ("fp32" | "bf16")
 
     @property
     def model_dir(self) -> str:
@@ -311,10 +314,11 @@ class AgentXFP8Profile(AgentXProfile):
         cfg = super().config_json()
         del cfg["dtype"]
         cfg.update(
-            model=self.model, weight_dtype="fp8-checkpoint", activation_dtype="bf16", kv_dtype="bf16",
+            model=self.model, weight_dtype="fp8-checkpoint", activation_dtype="bf16", kv_dtype=self.kv_dtype,
             chips=self.chips, cores=CORES_PER_CHIP * self.chips, replicas=self.replicas,
             bench_concurrency=self.bench_concurrency, tp=self.attn_tp, dp=self.attn_dp, ep=self.moe_ep,
-            gdn_state_dtype="fp32", ple_table="host", decode_granularity=self.decode_granularity or self.granularity)
+            gdn_state_dtype=self.gdn_ssm_dtype, ple_table="host",
+            decode_granularity=self.decode_granularity or self.granularity)
         return cfg
 
     def engine_kwargs(self) -> dict:
@@ -322,6 +326,7 @@ class AgentXFP8Profile(AgentXProfile):
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import AGENTX_2CHIP_IMPLS
 
         return dict(super().engine_kwargs(), model_dir=self.model_dir, ple_table="host", gdn_conv_dtype="fp32",
+                    gdn_ssm_dtype=self.gdn_ssm_dtype, kv_dtype=self.kv_dtype, comp_dtype=self.comp_dtype,
                     load_mtp=False, impls=dict(AGENTX_2CHIP_IMPLS))
 
 
@@ -341,10 +346,14 @@ class PDPrefillProfile(AgentXFP8Profile):
     chips: int = 4
     decode_granularity: str | None = None
     mtp_export: bool = False
+    # the window step's PLE inputs built right before their first reader region (EngineConfig.prefill_defer_ple)
+    prefill_defer_ple: bool = False
     # the host tier's arena reservation per rank (EngineConfig.host_kv_reserve_bytes; 0: host_kv_bytes): the P/D RAM
     # guard (host_budget.py) sets the serving cap within it at ready
     host_kv_reserve_bytes: int = 0
     host_kv_raw: bool = True  # host units with the raw-key ring rows (EngineConfig.host_kv_raw)
+    # the regions compile through runtime.compile_direct_aot (EngineConfig.direct_aot; the T4096 pools': PD_T4096_HOST)
+    direct_aot: bool = False
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_PREFILL_IMPLS
@@ -353,6 +362,8 @@ class PDPrefillProfile(AgentXFP8Profile):
                   host_kv_reserve_bytes=self.host_kv_reserve_bytes, host_kv_raw=self.host_kv_raw)
         if self.mtp_export:
             kw.update(load_mtp=True, pd_mtp=True)
+        kw["prefill_defer_ple"] = self.prefill_defer_ple
+        kw["direct_aot"] = self.direct_aot
         return kw
 
 
@@ -388,13 +399,51 @@ class PDDecodeProfile(AgentXFP8Profile):
     regression draws); the shape has no device pass yet (decode_shapes: pd16_job warns). Pin budget 23,401 of 27,498
     blocks per shard (85.1%). Prefill (prefill_buckets (512,), layer regions) only builds bench contexts.
     Served set (plan 56 job 2, j221's S1 on device): G1 GDN decode with the PLE window (one state slot per request,
-    the classic GDN in / out layouts dropped: -1.04 GB), plan 58's fused QSA front (fused_pd); no device chain in
+    the classic GDN in / out layouts dropped: -1.04 GB), plan 58's fused QSA front (origin/main's "fused_pd"; the
+    200M pools serve "fused_pd_v4" through decode_impls); no device chain in
     Job D (j230's block chain failed its suite, unresolved; the one-region "step" chain fails neuronx-cc with
     NCC_INLA001; EngineConfig decode_chain "block" is the bench's arm), and
     B10's verify steps and chains at "block_front" (Engine.granularity_of: a cut before every QSA front, 25 regions;
     a front with four fused-MoE launches at T = 256 in one region fails NCC_INLA001)."""
     chips: int = 8
     bench_concurrency: int = 0
+    # the routed-expert decode MoE: plan 50's round 1 kernel ("fused_decode", self-tested to T = 256: B8) or plan 65's
+    # one-launch v2 ("fused_decode_v2", self-tested at every decode row count incl. B16's T = 384; PD_DECODE_8C_B16)
+    # or plan 86's v2g ("fused_decode_v2g": the whole MoE block in one launch, self-tested against v2;
+    # PD_DECODE_8C_B16_V2G)
+    decode_moe: str = "fused_decode"
+    # P68 decode lookahead (neuron/engine/decode_lookahead.py, service/pd_decode_lookahead.py): None = standard
+    # step-by-step verify + draft; "block" = block-level chain + lookahead overlap; "block12_fast0" = the chain in
+    # 12-layer blocks after a fast-ignition ramp (EngineConfig decode_chain; the 200M decode pool's).
+    decode_chain: str | None = None
+    # the chain's MTP pass 1 on the accepted rows only (EngineConfig.mtp_p1_compact; the 200M decode pool's)
+    mtp_p1_compact: bool = False
+    # the regions compile through runtime.compile_direct_aot (EngineConfig.direct_aot; the 200M decode pool's)
+    direct_aot: bool = False
+    # the decode kernel set: neuron/engine/config.py PD_DECODE_IMPLS with these (op, impl) pairs replaced
+    # (PD_DECODE_200M_IMPLS: the 200M decode pools'; their kernels are described there)
+    decode_impls: tuple = ()
+    # the G1 GDN decode kernel (EngineConfig.gdn_g1_variant): "g1_main" origin/main's kernel and launch (main's
+    # profiles: PD_DECODE_8C); the campaign's pools name theirs from PD_DECODE_8C_B16's "g1" (static weights) on, e.g.
+    # "d2h" dual-queue Sync+Scalar HW-DGE on "hkv" layout (j376/j378: -8.09 to -10.88 ms/step on 36 GDN layers)
+    gdn_g1_variant: str = "g1_main"
+    # TP stream-sharded Layer-1 PLE dense ops (`key_proj`, norms, conv, `ple_conv.L1` pool -> 4x smaller at TP4 with
+    # 1 intra-chip TP all_gather; -45.8 MB HBM/rank, P/D wire format unchanged; FLASHNEXT_PLE_TP_SHARD=0/1 overrides).
+    ple_tp_shard: bool = False
+    # plan 100's occupancy-matched decode rungs over a bucket ladder (service/decode_rungs.py; pd_rank, the scheduler)
+    # and the steps that must fit a lower rung before the pool steps down (decode_rungs.RUNG_HOLD)
+    decode_rungs: bool = False
+    decode_rung_hold: int = 64
+    # the async hand-off's import chunks per chip and decode step (pd_rank.AsyncImport; IMPORT_CHUNKS_PER_STEP 2)
+    import_chunks_per_step: int = 2
+
+    def grid(self) -> Grid:
+        """Every decode bucket at every context bucket; with plan 100's decode rungs the lower rungs only at the
+        largest context bucket (decode_rungs.decode_grid; Engine.decode_grid launches a warmed shape)."""
+        from .decode_rungs import decode_grid
+
+        pre = frozenset((T, C) for T in self.prefill_buckets for C in self.context_buckets if self.prefill_ok(T, C))
+        return Grid(pre, decode_grid(self.decode_buckets, self.context_buckets, self.decode_rungs))
 
     def engine_kwargs(self) -> dict:
         from merlin.serving.qwen3_8_flash_next.neuron.engine.config import PD_DECODE_IMPLS
@@ -582,17 +631,21 @@ class AgentXPD16Profile:
         return None
 
     def config_json(self) -> dict:
+        from . import pd_arena
+
         pre, dec = self.pool_profile("prefill"), self.pool_profile("decode")
+        arena_b = pd_arena.arena_bytes(self) if os.environ.get(pd_arena.ARENA_ENV) else self.arena_bytes
         return dict(
             profile=self.name, model=self.model, layers=LAYERS, weight_dtype="fp8-checkpoint", activation_dtype="bf16",
-            kv_dtype="bf16", gdn_state_dtype="fp32", ple_table="host", chips=self.chips, cores=self.world,
+            kv_dtype=dec.kv_dtype, gdn_state_dtype=dec.gdn_ssm_dtype, ple_table="host", chips=self.chips,
+            cores=self.world,
             replicas=self.replicas, max_context=self.max_context, bench_concurrency=self.bench_concurrency,
             prefix_cache=True, block_size=BLOCK_SIZE, tp=dec.attn_tp, dp=dec.attn_dp, ep=dec.moe_ep,
             kv_shards=dec.kv_shards, prefill_buckets=list(pre.prefill_buckets),
             decode_buckets=list(dec.decode_buckets), context_buckets=list(dec.context_buckets),
             max_num_seqs=dec.max_num_seqs, kv_tokens_per_group=dec.kv_tokens_per_group,
             sample_top_k_max=self.sample_k, draft_tokens=self.draft_tokens, mtp_draft_tokens=self.draft_tokens,
-            mtp_al=self.mtp_al, disaggregated=True, first_token=self.first_token, arena_bytes=self.arena_bytes,
+            mtp_al=self.mtp_al, disaggregated=True, first_token=self.first_token, arena_bytes=arena_b,
             pools=self.pools())
 
 
@@ -600,6 +653,12 @@ class AgentXPD16Profile:
 # serves B10 while a chip holds 9-10 requests; (8,) is job A's B8 (j221: the B10 block region hit neuronx-cc INTERNAL,
 # so B10 ships only with a variant proven to compile)
 PD_DECODE_BUCKETS = (8,)  # B10 out (j230: 148 ms per step at 131k vs B8's 70.5)
+# Job G's decode-batch switch (plan 65 ported onto Job F): B16 per chip (48 verify rows, T = 384) next to B8, on the v2
+# decode MoE (round 1 is self-tested only to T = 256), plan 65's fused QSA front at 48 rows and G1 at B16. Off by
+# default (AGENTX_PD16 serves B8) until a device run passes the decode self-test at (2, 262144, 48, 27500) and times
+# the B8 / B16 steps (j293, plan 73 on the plan 65 branch at 24,000 blocks: 131k block chain 67.4 ms at B8, 88.8 ms
+# at B16, i.e. 16 vs 8 requests per chip for +32% step time).
+PD_DECODE_B16_BUCKETS = (8, 16)
 PROFILES = {
     "A": Profile("A", attn_dp=8, attn_tp=4, max_batch_tokens=512, prefill_buckets=(128, 256, 512), draft_tokens=1),
     "B": Profile("B", attn_dp=4, attn_tp=8, max_batch_tokens=1024, prefill_buckets=(128, 256, 512, 1024),
@@ -633,6 +692,28 @@ PROFILES = {
         decode_granularity="block", dp_mode="split", tp_collective="all_reduce", moe_dispatch="all_gather", world=32,
         replicas=1, chips=8, bench_concurrency=0, host_kv_bytes=0, prefill_wait_lag=4),
 }
+# The 200M kernel set (neuron/engine/config.py describes each key; origin/main's profiles keep main's): the HC, LM head
+# and QSA projection / ring choices of every 200M pool, prefill and decode (PDPrefillProfile.prefill_impls,
+# PDDecodeProfile.decode_impls) ...
+PD_200M_MODEL_IMPLS = (("hc_mix", "nki_fused_v3"), ("lm_head_argmax", "nki_wt"), ("qsa_proj", "packed"),
+                       ("qsa_ring_gather", "2idx"))
+# ... and the 200M decode pools' QSA decode: the V4 fused front on the contiguous comp_slot pools with the Q3.2_fast
+# attention, the fused post-projection write and the fused merge + gate back (ag1_gate; the served pool's a2a_gate_wt)
+PD_DECODE_200M_IMPLS = PD_200M_MODEL_IMPLS + (("qsa_decode_scores", "fused_pd_v4"), ("qsa_decode_attn", "nki_fast"),
+                                              ("qsa_decode_write", "fused"), ("qsa_decode_back", "ag1_gate"))
+# Job G's B16 decode engine (PD_DECODE_B16_BUCKETS): the same pool and knobs, buckets (8, 16), the v2 decode MoE, the
+# campaign's G1 ("g1": B03-tagged launches, chunked above g1_max_batch) and the 200M decode kernel set, which every
+# 200M decode pool derives from.
+# Plan 86's served-form decode MoE on Job G's B16 engine (off by default: no deployment names it): one v2g launch per
+# MoE block (fill + v2's routed sum with hot-expert overflow trips + the shared slice + the bf16 add) instead of v2's
+# launch with its XLA glue; j304: -102.5 us per launch at T 384 on typical routes, -208.3 on hot ones. Its startup
+# self-test (decode_pd.fused_self_test v2g) checks it against v2 on the device at every decode row count.
+# Track 1B: P68 decode lookahead + deeper MTP (K=3) + B24 decode engines (opt-in profiles).
+# - PD_DECODE_8C_B16_V2G_LA: B16 v2g + P68 block-chain decode lookahead (j301 proved zero chain bug; -12..-17 ms gap).
+# - PD_DECODE_8C_B16_V2G_K3: B16 K=3 (L=4) golden sweet spot: rows=64 (1 QSA front/attn launch), T=512 (1 v2g launch),
+#   W6*B=112<=128 (1 GDN G1 launch), ring_width(3)=8 (zero extra KV HBM vs K=2), golden AL=2.32.
+# - PD_DECODE_8C_B24_V2G_K3: SINGLE-LAUNCH v2g MoE (T=768 <= MAX_T=1024, loads local FP8 experts ONCE per layer) and
+#   SINGLE-LAUNCH QSA front (R=96 <= 128), 2x G1 GDN (12+12), num_slots=48.
 # The same engine for the P/D runtime (plan 57): y1 sampled on device, the MTP layer's KV and d1 in the hand-off.
 PROFILES["PD_PREFILL_4C_MTP"] = replace(PROFILES["PD_PREFILL_4C"], name="PD_PREFILL_4C_MTP", sample_k=64,
                                         mtp_export=True)
@@ -661,6 +742,7 @@ PROFILES["AGENTX_PD16"] = AgentXPD16Profile(
 # (2,189 -> 1,788 GB per hour at j258's tier); cache read +0.5 pt at j258's tier, +0.2 / -0.5 pt (seeds 42 / 43) at
 # plan 71's x1.34 tier, where tok/s/chip is +0.7 / +0.6%
 PD_PREFILL_SNAPSHOTS = (("near_end", ()),)
+# kernels are described there): the 200M HC / LM head / QSA projection and ring set (PD_200M_MODEL_IMPLS, every FP8 KV
 # The ancestor-state prune (host_prune) stays off here: on top of near_end=() it added +0.7 pt of cache read at j258's
 # tier (seed 42) but +0.1 / -0.25 pt at plan 71's x1.34 tier (seeds 42 / 43); the field host_prune turns it on
 # snapshots, hand-off arenas 4 x 28 GB (Job E: 20; FLASHNEXT_PD_ARENA_GB overrides) and the RAM guard's reserve
@@ -672,6 +754,16 @@ PD_PREFILL_SNAPSHOTS = (("near_end", ()),)
 # ~28 GB of growth; at Job F's ~1.25x request rate ~35 GB. Peak = 1,340 - 63 + 35 = ~1,312 GB, below the guard's
 # 1,340 bound and the 1,360 kill line. If plan 78 did not hold on device, the peak would be ~1,383 GB: the job's
 # memory samples (private bytes per interval) show that climb long before the end.
+PD16_JOB_F = replace(
+    PROFILES["AGENTX_PD16"], name="AGENTX_PD16_JOB_F",
+    pool_specs=(PoolSpec("prefill0", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+                PoolSpec("prefill1", "prefill", "PD_PREFILL_4C_MTP", 4, PD_HOST_TIER + PD_PREFILL_SNAPSHOTS),
+                PoolSpec("decode", "decode", "PD_DECODE_8C", 8)),
+    host_reserve_gb=63.0, arena_bytes=28 * 10**9)
+# Job G's decode-batch switch (off by default: AGENTX_PD16 is B8): the same deployment with the B16 decode pool.
+# Plan 86 stage 2's hook (off by default): the same deployment with the v2g decode MoE, registered only when its decode
+# profile PD_DECODE_8C_B16_V2G exists (kernel/qwen-moe-v2g-s2 merged after its device GO); pd16_job --decode-moe v2g
+# serves it. Its decode self-test shape is B16's: v2g changes the MoE launch, not the QSA decode kernels.
 
 
 def parse_cores(value: str) -> list[int]:

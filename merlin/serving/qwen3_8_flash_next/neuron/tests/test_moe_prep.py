@@ -124,6 +124,21 @@ def test_k2_ablations_simulator(variant):
         assert torch.equal(got["LH"].flatten().long(), aux["LH"])
 
 
+@pytest.mark.parametrize("variant", ["k2_b0", "k2_d", "k2_db0"])
+def test_k2_handoff_variants_simulator(variant):
+    """Plan 62: K2 without its hand-off barriers (cnt, tt) and with program 0's count row delayed (test-only) writes
+    the same tables (the simulator runs the programs in turn: the race itself is the device's)."""
+    np = _np()
+    import nki
+
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_prep_nki as K
+
+    assert K.HANDOFF_BARRIER is True
+    rec, nmb, a = _k2_args(np, 1024, 32, "skew", 16, 16)
+    kw = dict(K.PREP_SPECS[variant], **({"delay": 8} if "delay" in K.PREP_SPECS[variant] else {}))  # a short skew
+    got = _as_tables(np, nki.simulate(nki.jit(K._prep_variant(variant + "_t", **kw)))[NPROG](*a), nmb)
+    ref, aux = P.prep_tables_ref(rec, 16, 32, world=16, nmb=nmb, aux=True)
+    assert all(v is None for v in P.tables_equal(got, ref).values()), P.tables_equal(got, ref)
 
 
 def _bf(np, t):
@@ -190,7 +205,8 @@ def _lower(fn, args, tmp_path, monkeypatch):
 # MATMUL instructions per program (PE transposes count as MATMUL). K2 at T = 8192: the two fp32 prefix / total
 # matmuls (2 instructions each), 32 list-mask transposes and 32 count matmuls (rule D1: the ablations keep them); K1
 # per 128-row tile: 20 x^T transposes and 20 logit matmuls.
-K2_MATMULS = {"k2": 68, "k2_nonz": 68, "k2_AB": 68, "k2_A": 4}
+K2_MATMULS = {"k2": 68, "k2_nonz": 68, "k2_AB": 68, "k2_A": 4, "k2_b0": 68, "k2_d": 68, "k2_db0": 68,
+              "k2v2": 300, "k2v2_d": 300}  # K2 v2 (plan 72): test_moe_x8.test_lowering_k2v2's count
 K1_TILES = {512: 2, 8192: 32}  # 128-row tiles per program
 
 

@@ -1,5 +1,7 @@
-"""The sharded QSA decode kernels (`ops/qsa_sharded_decode_nki.py`) and the select "radix" chain in the NKI CPU
-simulator, at the engine's per-rank shapes (TP8, kv_shards 4: 3 Q heads, 12 per KV head, C / 16 local groups):
+"""The sharded QSA decode kernels and the select "radix" chain in the NKI CPU simulator, at the engine's per-rank
+shapes (TP8, kv_shards 4: 3 Q heads, 12 per KV head, C / 16 local groups). Two kernel sets (qsa_decode_attn):
+"nki" (origin/main's `ops/qsa_sharded_decode_main_nki.py`: AGENTX_2CHIP and main's P/D profiles) and "nki_fast"
+(`ops/qsa_sharded_decode_nki.py`, the 200M pools; its attention kernel runs where Q3.2_fast is absent):
 
 - `qsa_decode_scores` (`decode_masked_nki`) vs `qsa_sharded._mask4` of the torch fp32 scores: the same -1e30 mask,
   values within the fp32 summation-order bound of the dots (`scores_tolerance`), with exact score ties (repeated and
@@ -11,9 +13,9 @@ simulator, at the engine's per-rank shapes (TP8, kv_shards 4: 3 Q heads, 12 per 
   shards in threads) has the same selected sets, open groups and tails as the CPU stable-sort reference on forced
   exact ties; the counting kernel at 16 / 32 rows and `count_threshold_nki`'s 32-row launches (64 rows) are bitwise
   `count_threshold`;
-- `qsa_decode_attn` partials (m, l, o; `decode_partials_nki`, 2 .. 70 rows) vs `qsa_sharded._partial` over the
-  torch-gathered slots, a row with no key on the rank (m = -1e29, l = o = 0), group rows past 2^16 and clamped ids;
-  `attention_nki` (4 shards in threads, LSE merge) vs `attention` within BF16;
+- `qsa_decode_attn` partials (m, l, o; `decode_partials_nki`, 2 .. 70 rows "nki", 2 .. 128 "nki_fast") vs
+  `qsa_sharded._partial` over the torch-gathered slots, a row with no key on the rank (m = -1e29, l = o = 0), group
+  rows past 2^16 and clamped ids; `attention_nki` (4 shards in threads, LSE merge) vs `attention` within BF16;
 - `decode_self_test` on an engine's (empty) pools: passes on the simulated kernels and hands the pools back all zero;
   `_fill_pools` gives distinct rows, k != v, comp block 5 zero, and zeroes them again;
 - the engine's decode knobs end to end (`AGENTX_2CHIP_IMPLS`: decode_front select "radix" + scores "nki", decode_back
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import threading
 
 import numpy as np
@@ -33,10 +36,12 @@ import torch
 
 nki = pytest.importorskip("nki")
 os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+NEURONX_CC = shutil.which("neuronx-cc") is not None
 
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as Q  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded as SH  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded_count_nki as KC  # noqa: E402
+from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded_decode_main_nki as DKM  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_sharded_decode_nki as DK  # noqa: E402
 from merlin.serving.qwen3_8_flash_next.neuron.ops.qsa_decode_select_nki import (  # noqa: E402
     qsa_topk512, qsa_topk512v, select_consts)
@@ -51,7 +56,9 @@ def _np(t):
     import ml_dtypes
 
     if t.dtype == torch.bfloat16:
-        return t.float().numpy().astype(ml_dtypes.bfloat16)
+        return t.contiguous().view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
+    if t.dtype == torch.float8_e4m3fn:
+        return t.contiguous().view(torch.uint8).numpy().view(ml_dtypes.float8_e4m3fn)
     return t.contiguous().numpy()
 
 
@@ -89,6 +96,9 @@ def _sim_radix_vi32(x, k):
 @pytest.fixture
 def sim_kernels(monkeypatch):
     monkeypatch.setattr(SH, "_DECODE_NKI", {"scores": Sim(DK.qsa_decode_scores), "attn": Sim(DK.qsa_decode_attn)})
+    monkeypatch.setattr(SH, "_DECODE_NKI_MAIN", {"scores": Sim(DKM.qsa_decode_scores),
+                                                 "attn": Sim(DKM.qsa_decode_attn)})
+    monkeypatch.setattr(SH, "_DECODE_ATTN_FAST", {})
     monkeypatch.setattr(SH, "_COUNT_NKI", {b: Sim(KC.KERNELS[b]) for b in SH.NKI_GID_BITS})
 
 
@@ -110,10 +120,11 @@ def _scores_case(B, C, seed, shard=1, nblk=300):
 
 @pytest.mark.parametrize("B,C", [(1, 16384), (2, 16384), (5, 16384), (16, 16384), (8, 32768), (64, 16384),
                                  (70, 16384)])
-def test_scores_kernel(sim_kernels, B, C):
+@pytest.mark.parametrize("attn_impl", SH.DECODE_ATTN_IMPLS)
+def test_scores_kernel(sim_kernels, B, C, attn_impl):
     q, comp, lbt, pos, gid = _scores_case(B, C, seed=B + C)
     want = SH._mask4(Q.indexer_scores(q[:, None], Q.gather_context(comp, lbt)), pos.view(B, 1), gid)
-    got = SH.decode_masked_nki(q, comp, lbt, pos, gid)
+    got = SH.decode_masked_nki(q, comp, lbt, pos, gid, attn_impl=attn_impl)
     assert got.shape == want.shape == (B, 1, C // 16)
     assert torch.equal(got == Q._NEG, want == Q._NEG)
     tol = SH.scores_tolerance(q, comp, lbt)                           # fp32 summation-order bound of the dots
@@ -122,15 +133,16 @@ def test_scores_kernel(sim_kernels, B, C):
     assert torch.equal(got[0, 0][want[0, 0] != Q._NEG], zero_row) and bool((zero_row <= 0).all())
 
 
-def test_scores_kernel_column_chunks(sim_kernels, monkeypatch):
+@pytest.mark.parametrize("attn_impl", SH.DECODE_ATTN_IMPLS)
+def test_scores_kernel_column_chunks(sim_kernels, monkeypatch, attn_impl):
     """More local blocks than one launch holds (SCORES_MAX_NLB; kv_shards 2 at C 262k: 4,096 > 2,048) run as column
     chunks with their gid slices: bitwise the single launch's values, and the reference's within the dot bound."""
     B, C = 8, 32768
     q, comp, lbt, pos, gid = _scores_case(B, C, seed=11)
-    one = SH.decode_masked_nki(q, comp, lbt, pos, gid)
+    one = SH.decode_masked_nki(q, comp, lbt, pos, gid, attn_impl=attn_impl)
     monkeypatch.setattr(SH, "SCORES_MAX_NLB", lbt.shape[1] // 2)
     calls = []
-    real = SH._decode_kernel("scores")
+    real = SH._decode_kernel("scores", attn_impl)
 
     class Count:
         def __getitem__(self, grid):
@@ -139,8 +151,8 @@ def test_scores_kernel_column_chunks(sim_kernels, monkeypatch):
                 return real[grid](*a)
             return call
 
-    monkeypatch.setitem(SH._DECODE_NKI, "scores", Count())
-    two = SH.decode_masked_nki(q, comp, lbt, pos, gid)
+    monkeypatch.setitem(SH._DECODE_NKI_MAIN if attn_impl == "nki" else SH._DECODE_NKI, "scores", Count())
+    two = SH.decode_masked_nki(q, comp, lbt, pos, gid, attn_impl=attn_impl)
     assert calls == [lbt.shape[1] // 2] * 2
     assert torch.equal(two.view(torch.int32), one.view(torch.int32))
     want = SH._mask4(Q.indexer_scores(q[:, None], Q.gather_context(comp, lbt)), pos.view(B, 1), gid)
@@ -210,9 +222,13 @@ def test_radix_selection_forced_ties(sim_kernels):
 def test_kernel_rows():
     """Launch rows: even, per program <= 4 or a multiple of the attention kernel's softmax group."""
     assert SH.SGROUP_NKI == DK.SGROUP and SH.DECODE_PROGRAMS * 32 == SH.DECODE_KERNEL_ROWS
-    assert [SH.decode_kernel_rows(n) for n in (1, 2, 3, 5, 8, 9, 10, 16, 17, 33, 64)] == \
-        [2, 2, 4, 6, 8, 16, 16, 16, 24, 40, 64]
+    assert SH.DECODE_PROGRAMS * DK.ATTN_MAX_BP == SH.ATTN_KERNEL_ROWS == 128
+    assert [SH.decode_kernel_rows(n) for n in (1, 2, 3, 5, 8, 9, 10, 16, 17, 33, 64, 80, 96, 128)] == \
+        [2, 2, 4, 6, 8, 16, 16, 16, 24, 40, 64, 80, 96, 128]
     assert SH._row_launches(70) == [(0, 64, 64), (64, 6, 6)]
+    assert SH._attn_launches(96) == [(0, 96, 96)]
+    assert SH._attn_launches(128) == [(0, 128, 128)]
+    assert SH._attn_launches(160) == [(0, 128, 128), (128, 32, 32)]
 
 
 def _partial64(q12, K, V, mask):
@@ -227,8 +243,35 @@ def _partial64(q12, K, V, mask):
     return m.float(), p.sum(dim=-1).float(), o.float()
 
 
+def _partial64_online(q12, K, V, mask):
+    """Stage-matched FP64 reference for Q3.2 2-stage online-softmax `qsa_decode_attn` (Phase 1: slots 0..319 + open
+    group 512; Phase 2: slots 320..511). Quantises each stage's `p` to bf16 under that stage's running max `m_new`
+    and merges `(m, l, o)` in float64 so `o` isolates pure FP32 accumulation diff."""
+    B, H, D = q12.shape
+    R = Q.RATIO
+    logits = torch.matmul(q12.double(), K.double().transpose(-1, -2)) / math.sqrt(D)
+    logits = logits.masked_fill(~mask[:, None, :], Q._NEG)
+    Vd = V.double()
+    m = torch.full((B, H), -1e29, dtype=torch.float64)
+    l = torch.zeros((B, H), dtype=torch.float64)
+    o = torch.zeros((B, H, D), dtype=torch.float64)
+    idx_p1 = list(range(0, DK.N_MAIN_COMPACT * R)) + list(range(512 * R, 513 * R))
+    for st in (idx_p1, slice(DK.N_MAIN_COMPACT * R, 512 * R)):
+        ls = logits[:, :, st]
+        ms = mask[:, None, st]
+        mt = ls.amax(dim=-1).clamp_min(-1e29)
+        m_new = torch.maximum(m, mt)
+        alpha = torch.exp(m - m_new)
+        p = torch.exp(ls - m_new[..., None]) * ms.double()
+        l = l * alpha + p.sum(dim=-1)
+        o = o * alpha[..., None] + torch.matmul(p.float().to(torch.bfloat16).double(), Vd[:, st, :])
+        m = m_new
+    return m.float(), l.float(), o.float()
+
+
 @pytest.mark.parametrize("B", [2, 5, 10, 16, 64, 70])
-def test_attention_kernel_partials(sim_kernels, B):
+def test_attention_kernel_partials_main(sim_kernels, B):
+    """attn_impl "nki" (origin/main's kernel, one launch per 64 rows)."""
     cache, lbt, pos, groups, valid = _attn_case(B, 16384, seed=B, shard=2)
     q12 = torch.randn(B, 12, Q.HEAD_DIM, generator=torch.Generator().manual_seed(B)).to(torch.bfloat16)
     W = (SH.K_SEL + 1) * Q.RATIO
@@ -244,9 +287,34 @@ def test_attention_kernel_partials(sim_kernels, B):
     assert bool((km[~ok] == -1e29).all()) and float(kl[~ok].abs().max()) == 0 and float(ko[~ok].abs().max()) == 0
 
 
-def test_attention_kernel_ids(sim_kernels):
+@pytest.mark.parametrize("B", [2, 5, 10, 16, 64, 70, 96, 128])
+def test_attention_kernel_partials(sim_kernels, B):
+    """attn_impl "nki_fast" without the fast kernels (`qsa_sharded_decode_nki.qsa_decode_attn`, one launch per 128
+    rows)."""
+    cache, lbt, pos, groups, valid = _attn_case(B, 16384, seed=B, shard=2)
+    q12 = torch.randn(B, 12, Q.HEAD_DIM, generator=torch.Generator().manual_seed(B)).to(torch.bfloat16)
+    W = (SH.K_SEL + 1) * Q.RATIO
+    Kg = Q.gather_selected(cache["k"], lbt, groups).reshape(B, W, Q.HEAD_DIM)
+    Vg = Q.gather_selected(cache["v"], lbt, groups).reshape(B, W, Q.HEAD_DIM)
+    vm = valid.reshape(B, W)
+    m, l, o = _partial64(q12, Kg, Vg, vm)
+    _, lo_ref, oo_ref = _partial64_online(q12, Kg, Vg, vm)
+    km, kl, ko = SH.decode_partials_nki(q12, cache, lbt, groups, valid, attn_impl="nki_fast")
+    ok = l > 0
+    assert bool(ok.any()) and not bool(ok[1].any())
+    assert float((km - m)[ok].abs().max()) <= 1e-5 and float(((kl - l) / l.clamp_min(1e-30))[ok].abs().max()) <= 1e-5
+    on, kn = o / l.clamp_min(1e-30)[..., None], ko / kl.clamp_min(1e-30)[..., None]
+    oo_n = oo_ref / lo_ref.clamp_min(1e-30)[..., None]
+    assert float((kn - on)[ok].norm() / on[ok].norm()) <= 2e-3
+    assert float((kn - oo_n)[ok].norm() / oo_n[ok].norm()) <= 2e-4
+    assert bool((km[~ok] == -1e29).all()) and float(kl[~ok].abs().max()) == 0 and float(ko[~ok].abs().max()) == 0
+
+
+@pytest.mark.parametrize("attn_impl", SH.DECODE_ATTN_IMPLS)
+def test_attention_kernel_ids(sim_kernels, attn_impl):
     """The kernel's in-SBUF group rows: a pool past 2^16 group rows (all three 8-bit digits of the transposed layout),
-    block ids past the pool, group ids below 0 and past the block table (clamped as `group_slots` + clamp)."""
+    block ids past the pool, group ids below 0 and past the block table (clamped as `group_slots` + clamp).
+    "nki_fast" also matches the stage-matched online reference."""
     B, nblk = 4, 8300
     cache, lbt, pos, groups, valid = _attn_case(B, 16384, seed=7, shard=1, nblk=nblk)
     lbt = (lbt + 8100).clamp_max(nblk - 1)
@@ -264,17 +332,25 @@ def test_attention_kernel_ids(sim_kernels):
     assert int(rows.max()) >= 1 << 16
     Kg = cache["k"].reshape(NR, Q.RATIO, Q.HEAD_DIM)[rows].reshape(B, W, Q.HEAD_DIM)
     Vg = cache["v"].reshape(NR, Q.RATIO, Q.HEAD_DIM)[rows].reshape(B, W, Q.HEAD_DIM)
-    m, l, o = _partial64(q12, Kg, Vg, valid.reshape(B, W))
-    km, kl, ko = SH.decode_partials_nki(q12, cache, lbt, g, valid)
+    vm = valid.reshape(B, W)
+    m, l, o = _partial64(q12, Kg, Vg, vm)
+    _, lo_ref, oo_ref = _partial64_online(q12, Kg, Vg, vm)
+    km, kl, ko = SH.decode_partials_nki(q12, cache, lbt, g, valid, attn_impl=attn_impl)
     ok = l > 0
     assert bool(ok[2].all())
     assert float((km - m)[ok].abs().max()) <= 1e-5 and float(((kl - l) / l.clamp_min(1e-30))[ok].abs().max()) <= 1e-5
     on, kn = o / l.clamp_min(1e-30)[..., None], ko / kl.clamp_min(1e-30)[..., None]
-    assert float((kn - on)[ok].norm() / on[ok].norm()) <= 2e-4
+    if attn_impl == "nki":  # origin/main's bound
+        assert float((kn - on)[ok].norm() / on[ok].norm()) <= 2e-4
+        return
+    oo_n = oo_ref / lo_ref.clamp_min(1e-30)[..., None]
+    assert float((kn - on)[ok].norm() / on[ok].norm()) <= 2e-3
+    assert float((kn - oo_n)[ok].norm() / oo_n[ok].norm()) <= 2e-4
 
 
+@pytest.mark.parametrize("K", [DKM, DK], ids=["nki", "nki_fast"])
 @pytest.mark.parametrize("lookup", DK.LOOKUPS)
-def test_attention_lookups_on_failing_draws(lookup):
+def test_attention_lookups_on_failing_draws(lookup, K):
     """Plan 56: every block lookup of the attention kernel on the device-failing draws (the self-test's seed-4321
     inputs at (24,000 blocks, 24 rows) and (18,433, 30) at kv_shards 2, C 262k: NLB 4,096; the original "gather" read
     block 0 for some slots of one row of each on device, j236 / j239 / j242), their block ids folded into a 3,000-block
@@ -288,7 +364,7 @@ def test_attention_lookups_on_failing_draws(lookup):
         n_local, N = 262144 // (SH.KV_SHARDS * Q.RATIO), 3000
         pools = Q.new_cache(N, 1)
         SH._fill_pools(pools, names=("k", "v"))
-        kern = Sim(DK.attn_variant(lookup, dump=True))
+        kern = Sim(K.attn_variant(lookup, dump=True))
         W = (SH.K_SEL + 1) * Q.RATIO
         draws = [SH.regression_draw(nb, R, n_local, N) for nb, R in SH.ATTN_REGRESSION]
         draws += [SH.attn_draw(7 + i, R, N, 4096) for i, R in enumerate((6, 16))]
@@ -315,7 +391,8 @@ def test_attention_lookups_on_failing_draws(lookup):
         SH.configure(4)
 
 
-def test_attention_nki_merge(sim_kernels):
+@pytest.mark.parametrize("attn_impl", SH.DECODE_ATTN_IMPLS)
+def test_attention_nki_merge(sim_kernels, attn_impl):
     """attention_nki == attention (4 shards in threads: q all-gather, partials, LSE merge) within BF16."""
     B, C = 16, 16384
     cases = [_attn_case(B, C, seed=40 + s, shard=s) for s in range(S)]
@@ -327,7 +404,7 @@ def test_attention_nki_merge(sim_kernels):
     def body(s, ag, rs):
         cache, lbt, pos, groups, valid = cases[s]
         shv = torch.tensor([s])
-        return (SH.attention_nki(q[s], cache, lbt, pos.view(B, 1), groups, valid, shv, ag, rs),
+        return (SH.attention_nki(q[s], cache, lbt, pos.view(B, 1), groups, valid, shv, ag, rs, attn_impl=attn_impl),
                 SH.attention(q[s], cache, lbt, pos.view(B, 1), groups, valid, shv, ag, rs))
     for s, (got, want) in enumerate(run_shards(body)):
         assert got.shape == want.shape == (B, 1, 3, Q.HEAD_DIM) and got.dtype == torch.bfloat16
@@ -382,13 +459,14 @@ def test_fill_pools():
     assert not any(bool(t.any()) for t in c.values())
 
 
-def test_self_test_on_engine_pools(sim_kernels, monkeypatch):
+@pytest.mark.parametrize("attn_impl", SH.DECODE_ATTN_IMPLS)
+def test_self_test_on_engine_pools(sim_kernels, monkeypatch, attn_impl):
     """The engine's call: `decode_self_test` on one layer's empty pools (here 300 blocks, C = 16,384, 16 rows) passes
-    on the simulated kernels, reports the pool size and leaves the pools all zero."""
+    on the simulated kernels of either kernel set, reports the pool size and leaves the pools all zero."""
     monkeypatch.setitem(SH._DECODE_NKI, "topkv", _TOPKV_SIM)
     monkeypatch.setattr(Q, "_RADIX", Q._RADIX or object())  # the radix envelope's "kernel importable" (CPU host)
     pools = Q.new_cache(300, 1)
-    stats = SH.decode_self_test("cpu", 1024, rows=16, log=lambda *a: None, cache=pools, draws=3)
+    stats = SH.decode_self_test("cpu", 1024, rows=16, log=lambda *a: None, cache=pools, draws=3, attn_impl=attn_impl)
     assert stats["pool_blocks"] == 300 and stats["topk_values_mismatch"] == 0 and stats["attn_rel_l2"] <= 2e-3
     assert stats["attn_draws"] == 3 and stats["attn_draws_rel"] <= 2e-3
     assert not any(bool(t.any()) for t in pools.values())
@@ -417,7 +495,7 @@ def test_self_test_draws_catch_a_pattern_fault(sim_kernels, monkeypatch):
     naming the draw; at kv_shards 2 the known failing draws run too (ids folded into the 300-block pool)."""
     monkeypatch.setitem(SH._DECODE_NKI, "topkv", _TOPKV_SIM)
     monkeypatch.setattr(Q, "_RADIX", Q._RADIX or object())
-    real, calls = SH._DECODE_NKI["attn"], []
+    real, calls = SH._DECODE_NKI_MAIN["attn"], []  # attn_impl "nki" (the default): origin/main's kernel
 
     class Faulty:
         def __getitem__(self, grid):
@@ -428,15 +506,176 @@ def test_self_test_draws_catch_a_pattern_fault(sim_kernels, monkeypatch):
                     lbt[:2, :8] = 0
                 return real[grid](q, k, v, lbt, groups, vmask)
             return call
-    monkeypatch.setitem(SH._DECODE_NKI, "attn", Faulty())
+    monkeypatch.setitem(SH._DECODE_NKI_MAIN, "attn", Faulty())
     with pytest.raises(RuntimeError, match="attention partials, draw 1"):
         SH.decode_self_test("cpu", 1024, rows=16, log=lambda *a: None, cache=Q.new_cache(300, 1), draws=3)
     assert len(calls) == 5
-    monkeypatch.setitem(SH._DECODE_NKI, "attn", real)
+    monkeypatch.setitem(SH._DECODE_NKI_MAIN, "attn", real)
     SH.configure(2, sink=True)
     try:
-        monkeypatch.setattr(SH._FPD, "front_pd_self_test", lambda *a, **k: {})
+        monkeypatch.setattr(SH._FPD_MAIN, "front_pd_self_test", lambda *a, **k: {})  # scores "fused_pd": main's front
         stats = SH.decode_self_test("cpu", 2048, rows=24, log=lambda *a: None, cache=Q.new_cache(300, 1), draws=1)
         assert stats["attn_draws"] == 1 + len(SH.ATTN_REGRESSION) and stats["attn_draws_rel"] <= 2e-3
     finally:
         SH.configure(4)
+
+
+def _check_attn_case(q12, k_pool, v_pool, lbt, groups, vmask, kern, g_count=None):
+    """Run simulated `qsa_decode_attn` (with or without explicit `g_count`) and assert exact match vs `_partial64`
+    (m/l <= 1e-5, o <= 2e-4 when Phase 2 is skipped else <= 2e-3) AND stage-matched `_partial64_online` (<= 2e-4)."""
+    B = q12.shape[0]
+    NR = k_pool.shape[0] * SH.GPB
+    W = (SH.K_SEL + 1) * Q.RATIO
+    rows = Q.group_slots(lbt, groups).clamp(0, NR - 1).long()
+    Kg = k_pool.float().reshape(NR, Q.RATIO, Q.HEAD_DIM)[rows].reshape(B, W, Q.HEAD_DIM)
+    Vg = v_pool.float().reshape(NR, Q.RATIO, Q.HEAD_DIM)[rows].reshape(B, W, Q.HEAD_DIM)
+    vm = vmask > 0.5
+    m, l, o = _partial64(q12, Kg, Vg, vm)
+    _, lo_ref, oo_ref = _partial64_online(q12, Kg, Vg, vm)
+    args = (q12.contiguous(), k_pool, v_pool, lbt.contiguous(), groups.contiguous(), vmask.contiguous())
+    if g_count is not None:
+        args = args + (g_count.contiguous(),)
+    ko, st = kern[SH.DECODE_PROGRAMS](*args)
+    km, kl = st[0].view(B, 12), st[1].view(B, 12)
+    ok = l > 0
+    if bool(ok.any()):
+        assert float((km - m)[ok].abs().max()) <= 1e-5, float((km - m)[ok].abs().max())
+        assert float(((kl - l) / l.clamp_min(1e-30))[ok].abs().max()) <= 1e-5
+        on, kn = o / l.clamp_min(1e-30)[..., None], ko / kl.clamp_min(1e-30)[..., None]
+        oo_n = oo_ref / lo_ref.clamp_min(1e-30)[..., None]
+        has_p2 = bool(vm[:, DK.N_MAIN_COMPACT * Q.RATIO:512 * Q.RATIO].any())
+        assert float((kn - on)[ok].norm() / on[ok].norm()) <= (2e-3 if has_p2 else 2e-4)
+        assert float((kn - oo_n)[ok].norm() / oo_n[ok].norm()) <= 2e-4
+    if bool((~ok).any()):
+        assert bool((km[~ok] == -1e29).all()) and float(kl[~ok].abs().max()) == 0.0
+        assert float(ko[~ok].abs().max()) == 0.0
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("mode", ["auto", "explicit_g_count"])
+def test_attention_compacted_dynamic_skip_sim(kv_dtype, mode):
+    """Q3.2 static-320 Phase 1 (2x128 + 2-row-packed 64g) + single 0/1 Stage 2 (320..511: 2-row-packed 64g + 128g) +
+    FP8 ScalarE de-contention: verifies exact partials vs `_partial64` (<= 2e-4 for g_count <= 320!) and
+    `_partial64_online` (<= 2e-4 always) across every boundary `{0, 128, 256, 257, 319, 320, 321, 384, 385, 512}`,
+    odd Bp (B=2, 6), asymmetric LNC2 triggers (prog 0 <= 320, prog 1 > 320), empty Phase 1 merges, and B=64."""
+    nblk, NLB, K = 400, 128, SH.K_SEL
+    W = (K + 1) * Q.RATIO
+    g = torch.Generator().manual_seed(317 if kv_dtype == torch.bfloat16 else 419)
+    k_pool = (torch.randn(nblk, 32, 1, Q.HEAD_DIM, generator=g) * 0.5).clamp(-240.0, 240.0).to(kv_dtype)
+    v_pool = (torch.randn(nblk, 32, 1, Q.HEAD_DIM, generator=g) * 0.5).clamp(-240.0, 240.0).to(kv_dtype)
+    kern = Sim(DK.attn_variant(None, with_g_count=(mode == "explicit_g_count")))
+
+    def make_batch(counts, tails, seed):
+        B = len(counts)
+        gg = torch.Generator().manual_seed(seed)
+        q12 = torch.randn(B, 12, Q.HEAD_DIM, generator=gg).to(torch.bfloat16)
+        lbt = torch.randint(1, nblk, (B, NLB), generator=gg, dtype=torch.int32)
+        groups = torch.zeros(B, K + 1, dtype=torch.int32)
+        vmask = torch.zeros(B, W, dtype=torch.bfloat16)
+        for r, (nv, tl) in enumerate(zip(counts, tails)):
+            if nv > 0:
+                groups[r, :nv] = torch.randint(0, NLB * SH.GPB, (nv,), generator=gg, dtype=torch.int32)
+                vmask[r, :nv * Q.RATIO] = 1.0
+            groups[r, K] = int(torch.randint(0, NLB * SH.GPB, (1,), generator=gg))
+            if tl > 0:
+                vmask[r, K * Q.RATIO:K * Q.RATIO + tl] = 1.0
+        gc = torch.tensor(counts, dtype=torch.int32) if mode == "explicit_g_count" else None
+        return q12, lbt, groups, vmask, gc
+
+    # 1. Every exact Q3.2 boundary {0, 128, 256, 257, 319, 320, 321, 384, 385, 512}
+    for nv in (0, 128, 256, 257, 319, 320, 321, 384, 385, 512):
+        q12, lbt, groups, vmask, gc = make_batch([nv] * 8, [0, 1, 2, 3, 0, 2, 0, 3], seed=100 + nv)
+        _check_attn_case(q12, k_pool, v_pool, lbt, groups, vmask, kern, g_count=gc)
+
+    # 1b. Odd Bp (B=2 -> Bp=1, B=6 -> Bp=3): exercises 2-row-packed padding (Bq = Bp + 1, NR2q even)
+    for counts_o, tails_o, seed_o in (([300, 350], [2, 1], 211), ([280, 0, 320, 321, 400, 512], [0, 1, 3, 2, 0, 1], 213)):
+        q12, lbt, groups, vmask, gc = make_batch(counts_o, tails_o, seed=seed_o)
+        _check_attn_case(q12, k_pool, v_pool, lbt, groups, vmask, kern, g_count=gc)
+
+    # 2. Mixed batch with asymmetric LNC2 stage triggers (prog 0: <= 320 skipped, prog 1: > 320 active)
+    counts_mix = [0, 0, 128, 256, 280, 319, 320, 0, 257, 320, 321, 384, 385, 512, 0, 300]
+    tails_mix = [0, 2, 0, 1, 3, 0, 2, 0, 0, 1, 3, 2, 0, 1, 0, 0]
+    q12, lbt, groups, vmask, gc = make_batch(counts_mix, tails_mix, seed=555)
+    if mode == "auto":
+        # Empty Phase 1 + active Stage 2 packed-64g merge from -1e29 on row 14 (slots 320..336)
+        vmask[14, :] = 0.0
+        groups[14, 320:336] = torch.arange(16, dtype=torch.int32)
+        vmask[14, 320 * Q.RATIO:336 * Q.RATIO] = 1.0
+    _check_attn_case(q12, k_pool, v_pool, lbt, groups, vmask, kern, g_count=gc)
+
+    if mode == "auto":
+        # 2b. Empty Phase 1 + Stage 2 128g-only (384..400) activation (slots 320..383 empty)
+        q12, lbt, groups, vmask, _ = make_batch([128] * 8, [0, 1, 2, 0, 0, 0, 3, 1], seed=784)
+        vmask[4, :] = 0.0
+        groups[4, 384:400] = torch.arange(16, dtype=torch.int32)
+        vmask[4, 384 * Q.RATIO:400 * Q.RATIO] = 1.0
+        groups[5, 384:396] = torch.arange(20, 32, dtype=torch.int32)
+        vmask[5, 384 * Q.RATIO:396 * Q.RATIO] = 1.0
+        _check_attn_case(q12, k_pool, v_pool, lbt, groups, vmask, kern)
+
+    # 3. Served-scale B=64 compacted batch (ks=2 distribution: prog 0 <= 320, prog 1 hits > 320)
+    gg = torch.Generator().manual_seed(640)
+    counts_64 = torch.randint(200, 315, (64,), generator=gg).tolist()
+    counts_64[0], counts_64[1], counts_64[31], counts_64[32], counts_64[63] = 0, 256, 320, 321, 512
+    tails_64 = [r % 4 for r in range(64)]
+    q12, lbt, groups, vmask, gc = make_batch(counts_64, tails_64, seed=641)
+    _check_attn_case(q12, k_pool, v_pool, lbt, groups, vmask, kern, g_count=gc)
+
+
+@pytest.mark.skipif(not NEURONX_CC, reason="needs neuronx-cc (task image)")
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("B,NLB", [(16, 2048), (48, 2048), (64, 2048), (96, 4096), (128, 4096)])
+def test_attention_compiles(kv_dtype, B, NLB, tmp_path, monkeypatch):
+    """neuronx-cc compile gate for Q3.1 `qsa_decode_attn` (BF16 & FP8, B=16..128, C=131k..262k): compiles cleanly
+    with zero out-of-bounds-skipping DMAs (`oob_is_err=false == 0`) and valid SBUF/PSUM allocation."""
+    import ml_dtypes
+    from nki.framework.compiled import StandaloneKernel
+
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
+    monkeypatch.setenv("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+    monkeypatch.chdir(tmp_path)
+    nblk = 400
+    args = [torch.zeros(B, 12, Q.HEAD_DIM, dtype=torch.bfloat16),
+            torch.zeros(nblk, 32, 1, Q.HEAD_DIM, dtype=kv_dtype),
+            torch.zeros(nblk, 32, 1, Q.HEAD_DIM, dtype=kv_dtype),
+            torch.zeros(B, NLB, dtype=torch.int32),
+            torch.zeros(B, SH.K_SEL + 1, dtype=torch.int32),
+            torch.zeros(B, (SH.K_SEL + 1) * Q.RATIO, dtype=torch.bfloat16)]
+    np_args = [v.view(np.uint8).view(ml_dtypes.float8_e4m3) if v.dtype == ml_dtypes.float8_e4m3fn else v
+               for v in (_np(a) for a in args)]
+    k = nki.jit(DK.qsa_decode_attn)._to_subclass(StandaloneKernel, target="trn2", _enable_simulation=False,
+                                                 artifacts_dir=str(tmp_path), _executor=lambda *a, **k: None)
+    k[SH.DECODE_PROGRAMS](*np_args)
+    stats = tmp_path / "nc00/sg00/instruction_stats.txt"
+    assert stats.is_file(), sorted(p.name for p in tmp_path.rglob("*"))[:40]
+    mlir = (tmp_path / "module.mlir").read_text()
+    assert mlir.count("oob_is_err=false") == 0, f"qsa_decode_attn: {mlir.count('oob_is_err=false')} DMAs skip OOB"
+    assert mlir.count("oob_is_err=true") > 0
+
+
+@pytest.mark.skipif(not NEURONX_CC, reason="needs neuronx-cc (task image)")
+def test_attention_gc_compiles(tmp_path, monkeypatch):
+    """neuronx-cc compile gate for explicit `g_count` variant of Q3.1 `qsa_decode_attn` (FP8, B=64, C=131k)."""
+    import ml_dtypes
+    from nki.framework.compiled import StandaloneKernel
+
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
+    monkeypatch.setenv("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+    monkeypatch.chdir(tmp_path)
+    B, NLB, nblk = 64, 2048, 400
+    args = [torch.zeros(B, 12, Q.HEAD_DIM, dtype=torch.bfloat16),
+            torch.zeros(nblk, 32, 1, Q.HEAD_DIM, dtype=torch.float8_e4m3fn),
+            torch.zeros(nblk, 32, 1, Q.HEAD_DIM, dtype=torch.float8_e4m3fn),
+            torch.zeros(B, NLB, dtype=torch.int32),
+            torch.zeros(B, SH.K_SEL + 1, dtype=torch.int32),
+            torch.zeros(B, (SH.K_SEL + 1) * Q.RATIO, dtype=torch.bfloat16),
+            torch.zeros(B, dtype=torch.int32)]
+    np_args = [v.view(np.uint8).view(ml_dtypes.float8_e4m3) if v.dtype == ml_dtypes.float8_e4m3fn else v
+               for v in (_np(a) for a in args)]
+    k = nki.jit(DK.attn_variant(None, with_g_count=True))._to_subclass(
+        StandaloneKernel, target="trn2", _enable_simulation=False,
+        artifacts_dir=str(tmp_path), _executor=lambda *a, **k: None)
+    k[SH.DECODE_PROGRAMS](*np_args)
+    assert (tmp_path / "nc00/sg00/instruction_stats.txt").is_file()
+    mlir = (tmp_path / "module.mlir").read_text()
+    assert mlir.count("oob_is_err=false") == 0 and mlir.count("oob_is_err=true") > 0

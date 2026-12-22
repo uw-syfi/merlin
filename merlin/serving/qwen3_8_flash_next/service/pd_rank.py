@@ -37,6 +37,7 @@ import os
 import time
 
 from . import lifecycle, numa_place
+from .decode_rungs import RUNG_HOLD
 from .pd_decode_sched import PDDecodeScheduler, check_accept_hook, mtp_accept_mode, mtp_al
 from .pd_prefill_sched import GcMeter, PDPrefillScheduler
 from .rank import prepare_rank_process
@@ -59,7 +60,9 @@ MTP_PROBE_ENV = "FLASHNEXT_PD_MTP_PROBE"  # "1": after a reported failure, mtp_m
 # the overlapped hand-off (plan 57): "1" imports in rounds inside the decode steps (pd_decode_sched "async import") and
 # exports with the gathers' readback inside the next prefill step; default off (the synchronous hand-off)
 ASYNC_HANDOFF_ENV = "FLASHNEXT_PD_ASYNC_HANDOFF"
-IMPORT_CHUNKS_PER_STEP = 2  # per chip and decode step: 2 x 64 blocks per core = 8,192 tokens at kv_shards 2
+# per chip and decode step: 2 x 64 blocks per core = 8,192 tokens at kv_shards 2 (PDDecodeProfile.import_chunks_per_step
+# sets a pool's own)
+IMPORT_CHUNKS_PER_STEP = 2
 # prefill: the gathers of one step's async export rounds stay on the device until their readback inside the step. At
 # most this many units per core per step: a 64-block KV chunk (13 QSA layers x 64 x 34,816 B = 28.97 MB) or a new
 # export's state slot (29.60 MB). From j243's device memory (prefill cores, GB = 1e9): ready 17.594; the step's own
@@ -67,6 +70,7 @@ IMPORT_CHUNKS_PER_STEP = 2  # per chip and decode step: 2 x 64 blocks per core =
 # that + ~5 units. 17.594 + 0.368 + 21 x 0.0296 = 18.584 <= 18.6 (22: 18.613). An export larger than what is left of
 # a step's units continues in the next steps' rounds (pd_prefill_sched.begin_exports; AsyncExport.spill).
 EXPORT_ASYNC_CHUNKS = 21
+EXPORT_MAX_CHUNKS_ENV = "FLASHNEXT_PD_EXPORT_MAX_CHUNKS"  # override prefill async export max units/step (default 21)
 # export2: an async export's readback in time-boxed pieces between the step's region launches (pd_export.ExportPacker:
 # one tensor read ~1 MB / ~0.5 ms, packed straight into the arena extent), at most this long per piece (ms; one item
 # past it at most). 0 or FLASHNEXT_PD_EXPORT_PIECE_MS=0: a round's whole readback in one piece (export_request_read /
@@ -145,6 +149,15 @@ def async_handoff(env=None) -> bool:
     if v not in ("0", "1"):
         raise ValueError(f"{ASYNC_HANDOFF_ENV} must be 0 or 1, got {v!r}")
     return v == "1"
+
+
+def export_max_chunks(env=None) -> int:
+    """Prefill async export max units per chip per step: FLASHNEXT_PD_EXPORT_MAX_CHUNKS when set, else EXPORT_ASYNC_CHUNKS."""
+    v = (os.environ if env is None else env).get(EXPORT_MAX_CHUNKS_ENV, "").strip()
+    n = int(v) if v else EXPORT_ASYNC_CHUNKS
+    if n < 1:
+        raise ValueError(f"{EXPORT_MAX_CHUNKS_ENV}={v!r}: max chunks must be >= 1")
+    return n
 
 
 def mtp_selftest_mode(env=None) -> str:
@@ -263,10 +276,12 @@ class AsyncExport:
     what was launched at a tick <= upto (behind a waited region). Counters: launches, launch time, the longest launch
     and piece."""
 
-    def __init__(self, io: ArenaIO, max_chunks: int = EXPORT_ASYNC_CHUNKS, spill: bool = True,
+    def __init__(self, io: ArenaIO, max_chunks: int | None = None, spill: bool = True,
                  piece_ms: float | None = None):
         from merlin.serving.qwen3_8_flash_next.neuron.engine import pd_export
 
+        if max_chunks is None:
+            max_chunks = export_max_chunks()
         self.io, self.eng, self.max_chunks, self.spill = io, io.eng, max_chunks, spill
         self.chunk = pd_export.CHUNK  # blocks per gather (the engine's export_begin chunk)
         self.chunks = lambda c0, c1: pd_export.import_chunks(c0, c1, io.S, self.chunk)  # per core: the busiest shard's
@@ -380,11 +395,23 @@ class AsyncImport:
         c["import_s"] += time.perf_counter() - t0
         return job.r, job
 
-    def issue(self, group: int, work, finals, parity: int):
+    def prefetch(self, group: int, work, finals, hslot: int) -> None:
+        if group != self.eng.own:
+            return
+        if hasattr(self.st, "prefetch"):
+            self.st.prefetch(work, finals, hslot)
+
+    def flush_prefetch(self) -> None:
+        if hasattr(self.st, "flush_prefetch"):
+            self.st.flush_prefetch()
+
+    def issue(self, group: int, work, finals, parity: int, hslot: int | None = None):
         if group != self.eng.own:
             return None, 0
         t0 = time.perf_counter()
-        out, n = self.st.issue(work, finals, parity)
+        out, n = (self.st.issue(work, finals, parity, hslot=hslot)
+                  if (hslot is not None and hasattr(self.st, "prefetch"))
+                  else self.st.issue(work, finals, parity))
         c = self.io.counters
         c["staged_bytes"] += n
         c["issue_s"] += time.perf_counter() - t0
@@ -393,6 +420,10 @@ class AsyncImport:
 
     def drain(self) -> None:
         self.st.drain()
+
+    def close(self) -> None:
+        if hasattr(self.st, "close"):
+            self.st.close()
 
 
 # ---------------------------------------------------------------------------------------------- self-tests
@@ -563,10 +594,12 @@ def synthetic_record(io: ArenaIO, tp_rank: int, c0: int, c1: int, seed: int, rid
         tok = (jb[:, None] * PR.BLOCK + torch.arange(PR.BLOCK)[None]) < c1
         for kind in ("k", "v"):
             a = arrays[f"kv.{L}.{kind}"]
-            a.masked_fill_(~tok.view(len(jb), PR.BLOCK, 1, 1).expand_as(a), 0)
+            m = tok.view(len(jb), PR.BLOCK, 1, 1).expand_as(a)
+            arrays[f"kv.{L}.{kind}"] = torch.where(m, a, torch.zeros_like(a))
         glast = jb[:, None] * PR.BLOCK + torch.arange(PR.GPB)[None] * PR.RATIO + PR.RATIO - 1
         a = arrays[f"kv.{L}.comp"]
-        a.masked_fill_(~(glast < c1 // PR.RATIO * PR.RATIO).view(len(jb), PR.GPB, 1).expand_as(a), 0)
+        m = (glast < c1 // PR.RATIO * PR.RATIO).view(len(jb), PR.GPB, 1).expand_as(a)
+        arrays[f"kv.{L}.comp"] = torch.where(m, a, torch.zeros_like(a))
     return dict(version=PR.VERSION, rid=rid, session=None, c0=c0, c1=c1, y1=0, drafts=[0], ngram_ctx=[0, 0],
                 temperature=0.0, top_k=0, top_p=1.0, seed=0, tp=io.tp, kv_shards=io.S, tp_rank=tp_rank), arrays
 
@@ -602,7 +635,11 @@ def selftest_import(eng, io: ArenaIO, log, aimp: AsyncImport | None = None) -> d
                 work = [(job, c) for c in range(nxt, min(job.n_chunks, nxt + aimp.per_step))]
                 nxt += len(work)
                 fin = [job] if nxt == job.n_chunks else []
-                aimp.st.issue(work, fin, parity)
+                if hasattr(aimp.st, "prefetch"):
+                    aimp.st.prefetch(work, fin, parity)
+                    aimp.st.issue(work, fin, parity, hslot=parity)
+                else:
+                    aimp.st.issue(work, fin, parity)
                 aimp.st.drain()
                 parity ^= 1
                 if fin:
@@ -766,6 +803,14 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     assert role in ("prefill", "decode"), role
     # the rank's flight record (flight.py: every region launch and wait from here on, warm-up included; the scheduler's
     # step, stage and note while serving), read by the supervisor's stall dump
+    rungs = None
+    if role == "decode" and getattr(profile, "decode_rungs", False):
+        # plan 100 (decode_rungs.py): the warm-up below covers the lower rungs at the served context buckets only;
+        # every decode step from here on (the self-tests' included) launches a warmed (B, C)
+        eng.decode_grid = profile.grid().decode
+        rungs = dict(ladder=sorted(profile.decode_buckets), hold=getattr(profile, "decode_rung_hold", RUNG_HOLD),
+                     warmed=sorted(eng.decode_grid))
+        log(f"decode rungs: {json.dumps(rungs)}")
     accept = None
     if role == "decode":
         # every decode core states the acceptance it will serve, before the warm-up (the job driver refuses a service
@@ -776,7 +821,8 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
     if role == "decode" and ecfg.mtp_k and mtp_accept_mode() == "synthetic":
         check_accept_hook(eng)  # before the warm-up: a measure launch must not compile for minutes and then fail
     io = ArenaIO(eng, spec, log=log)
-    aimp = AsyncImport(io) if role == "decode" and async_handoff() else None  # staging allocated once, here
+    aimp = (AsyncImport(io, per_step=getattr(profile, "import_chunks_per_step", IMPORT_CHUNKS_PER_STEP))
+            if role == "decode" and async_handoff() else None)  # staging allocated once, here
     aexp = AsyncExport(io) if role == "prefill" and async_handoff() else None
     if aimp is not None:
         log(f"async hand-off: decode staging {aimp.staging_bytes} B per core (2 sets x {aimp.per_step} chunks x "
@@ -850,6 +896,8 @@ def serve_pd(eng, ecfg, spec: RankSpec, *, block: int, barrier, log, extra_ready
                        async_handoff=dict(per_step=aimp.per_step, chunk_bytes=aimp.chunk_bytes,
                                           final_bytes=aimp.final_bytes, staging_bytes=aimp.staging_bytes)
                        if aimp is not None else dict(max_chunks=aexp.max_chunks) if aexp is not None else None)
+    if rungs is not None:
+        ready["pd"]["decode_rungs"] = rungs
     ready.update(extra_ready or {})
     # every rank's NUMA placement (node, allowed CPUs, memory policy: numa_place.place_rank at spawn), gathered once
     ready["numa"] = numa_place.pool_report(log)

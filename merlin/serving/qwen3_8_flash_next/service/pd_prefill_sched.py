@@ -603,6 +603,8 @@ class PDPrefillScheduler(AgentXScheduler):
                 ax.piece(e.b, max(left, 0.0), upto)
                 self._xc["read_s"] += time.perf_counter() - t1
                 did = True
+                if getattr(e.b.get("packer"), "bulk", False) and budget_s < float("inf"):
+                    return did, False  # cap synchronous bulk D2H at 1 chunk/state per between() hook (<= ~1.5 ms)
                 if time.perf_counter() - t0 >= budget_s:
                     return did, False
         return did, True

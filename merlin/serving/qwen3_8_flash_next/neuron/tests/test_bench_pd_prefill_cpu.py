@@ -168,3 +168,186 @@ def test_summarize_esplit_vs_served(tmp_path, off):
     assert 0.005 < o["logits_rel_max"] < 0.02
     (tmp_path / "pd_E64k_out_g3.pt").unlink()
     assert "missing" in B.compare_outputs(tmp_path, "E64k", off + "64k", 4)["error"]
+
+
+# ------------------------------------------------------------------------------------------------ plan 72
+def _pb_varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        out.append(b | (0x80 if v else 0))
+        if not v:
+            return bytes(out)
+
+
+def _pb_event(typ, phase, pid, attrs):
+    """One ntrace event as NRT writes it: field 7 the type, 14 the phase, 15 the pair id, 12 the attributes."""
+    m = _pb_varint(7 << 3) + _pb_varint(typ) + _pb_varint(14 << 3) + _pb_varint(phase)
+    m += _pb_varint(15 << 3) + _pb_varint(pid)
+    for k, v in attrs.items():
+        kv = _pb_varint(1 << 3 | 2) + _pb_varint(len(k)) + k.encode() + _pb_varint(2 << 3 | 2)
+        kv += _pb_varint(len(v)) + v.encode()
+        m += _pb_varint(12 << 3 | 2) + _pb_varint(len(kv)) + kv
+    import struct
+
+    return struct.pack("<I", len(m)) + m
+
+
+def _ntrace(path, regions, reps, cc_of):
+    """2 x reps steps of `regions` (names): two physical-core exec events per execution, cc_of(name) -> [(offset us,
+    dur us)] collectives; region k of step i spans 1000 + 10 k us."""
+    import gzip
+
+    b, pid, t, eid = bytearray(), 0, 10**9, 500
+    for i in range(2 * reps):
+        for k, nm in enumerate(regions):
+            dur = (1000 + 10 * k) * 1000
+            for core, skew in ((4, 0), (5, 300)):
+                b += _pb_event(7, 1, pid, dict(exec_id=str(eid), device_core_idx=str(core),
+                                               nc_timestamp_ns=str(t + skew)))
+                b += _pb_event(7, 2, pid, dict(nc_timestamp_ns=str(t + dur - skew)))
+                pid += 1
+            for o, d in cc_of(nm):
+                b += _pb_event(8, 1, pid, dict(exec_id=str(eid), op_id="1", nc_timestamp_ns=str(t + int(o * 1000))))
+                b += _pb_event(8, 2, pid, dict(nc_timestamp_ns=str(t + int((o + d) * 1000))))
+                pid += 1
+            b += _pb_event(9, 1, pid, dict(size="2"))  # another event type: skipped
+            pid += 1
+            t += dur + 50_000
+            eid += 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wb") as f:
+        f.write(bytes(b))
+
+
+def test_cc_offsets_from_ntrace(tmp_path):
+    """Per region kind (GDN / QSA layers masked apart), over sync steps 1 .. reps - 1: the device span and each
+    collective's start offset and duration (us)."""
+    regions = ["L0.attn_mix..L0.mlp_mix", "L0.moe.router..L0.moe.post", "L3.moe.router..L3.moe.post", "lm_head"]
+    cc = {"L0.moe.router..L0.moe.post": [(20.0, 60.0), (85.0, 125.0), (700.0, 260.0)],
+          "L3.moe.router..L3.moe.post": [(40.0, 60.0), (105.0, 125.0), (900.0, 260.0)],
+          "L0.attn_mix..L0.mlp_mix": [(5.0, 50.0)]}
+    _ntrace(tmp_path / "i-1" / "s" / "ntrace.pb.gz", regions, 3, lambda nm: cc.get(nm, []))
+    names = regions * 6
+    r = B.cc_offsets(tmp_path, names, len(regions), 3, {3})
+    assert set(r) == {"Lg.attn_mix..Lg.mlp_mix", "Lg.moe.router..Lg.moe.post", "Lq.moe.router..Lq.moe.post"}
+    g = r["Lg.moe.router..Lg.moe.post"]
+    assert g["n"] == 2 and g["span_us"] == 1010.0 and g["cc"] == [[20.0, 60.0], [85.0, 125.0], [700.0, 260.0]]
+    assert r["Lq.moe.router..Lq.moe.post"]["cc"][2] == [900.0, 260.0]
+    with pytest.raises(RuntimeError, match="executions in the ntrace"):
+        B.cc_offsets(tmp_path, names[:-1], len(regions), 3, {3})
+
+
+def _plan72_files(tmp_path, f_region_ms=2.6, f_step_gain=20.0, sha_bad=(), logit_bad=False, st_fail=()):
+    """E128k / F128k rank files at "layer": 4 layers (L3 QSA), each MoE region 2.9 ms (E) / f_region_ms (F), the rest
+    of the step f_step_gain ms faster in F; each rank's out_sha, k2_timing, self-test, the groups' logits."""
+    import json
+
+    import torch
+
+    names = ["L0.attn_mix..L0.mlp_mix", "L0.moe.ag..L0.moe.post", "L1.attn_mix..L1.mlp_mix", "L1.moe.ag..L1.moe.post",
+             "L2.attn_mix..L2.mlp_mix", "L2.moe.ag..L2.moe.post", "L3.attn_mix..L3.qsa_front",
+             "L3.qsa_back..L3.mlp_mix", "L3.moe.ag..L3.moe.post", "lm_head"]
+    moe = ["all_gather", "moe_router", "all_gather", "moe_map", "moe_experts", "reduce_scatter"]
+    kinds = [["gdn_prefill"], moe, ["gdn_prefill"], moe, ["gdn_prefill"], moe, ["qsa_prefill_front"],
+             ["qsa_prefill_back"], moe, ["lm_head_argmax"]]
+    n, reps = len(names), 4
+    for tag in ("E128k", "F128k"):
+        f = tag[0] == "F"
+        ms = [(f_region_ms if f else 2.9) if "moe_experts" in k else (5.0 - (f_step_gain / 6 if f else 0.0))
+              for k in kinds]
+        for r in range(16):
+            d = _rank(n=n, reps=reps)
+            p, t = d["profiles"].pop("65536"), d["timing"].pop("65536")
+            ex, i = [], 0
+            for s in range(2 * reps):
+                t0 = 1e6 + s * 1e3
+                for k in range(n):
+                    ex.append((t0, t0 + ms[k], ms[k], None))
+                    t0 += ms[k] + 0.01
+            rec = [(0, 0, names[k % n]) for k in range(2 * reps * n)]
+            for s in range(reps):  # the launch records: region 0's host time 3 ms before its device start
+                h = int((ex[s * n][0] - 3.0) * 1e6)
+                rec[s * n] = (h, h + 7, names[0])
+            p.update(executions=ex, rec=rec, region_names=names, region_kinds=kinds,
+                     cc={"Lg.moe.ag..Lg.moe.post": dict(n=6, span_us=ms[1] * 1e3,
+                                                        cc=[[30.0, 60.0], [95.0, 120.0], [2000.0, 600.0]])})
+            wall = sum(ms) + 3.0
+            t.update(sync_wall_ms=[wall] * reps)
+            d.update(rank=r, profiles={"layer": p}, timing={"layer": t}, phase="done", fails=[], ctx=131072,
+                     out_sha="ab" * 16 if not (f and r in sha_bad) else "cd" * 16, out_sha_repeat_equal=True,
+                     k2_timing=dict(T=8192, tables_equal=True, k2_us=415.0, k2v2_us=260.0 + r))
+            d["esplit_pd_self_test"] = dict(fails=[])
+            if f:
+                d["esplit_pd_self_test"]["x8"] = dict(fails=list(st_fail) if r == 5 else [])
+            (tmp_path / f"pd_{tag}_rank{r}.json").write_text(json.dumps(d))
+    g = torch.Generator().manual_seed(0)
+    for grp in range(4):
+        base = torch.randn(4, 100, generator=g).bfloat16()
+        ids = [int(x) for x in base.float().argmax(1)]
+        torch.save(dict(group=grp, ids=ids, logits=base), tmp_path / f"pd_E128k_out_g{grp}.pt")
+        on = base.clone()
+        if logit_bad and grp == 1:
+            on.view(torch.int16)[0, 0] ^= 1
+        torch.save(dict(group=grp, ids=ids, logits=on), tmp_path / f"pd_F128k_out_g{grp}.pt")
+
+
+@pytest.mark.parametrize("case", ["go", "between", "kill_region", "kill_sha", "kill_logits", "kill_selftest"])
+def test_plan72_pair(tmp_path, case):
+    """Summary "x8_vs_e": F vs E at 131k against PLAN72's frozen lines: GO (region <= 2.75, step <= E - 18,
+    bitwise everywhere), KILL (region > 2.95, any non-bitwise output, any self-test failure), else BETWEEN."""
+    from types import SimpleNamespace
+
+    kw = dict(go={}, between=dict(f_step_gain=10.0), kill_region=dict(f_region_ms=3.0), kill_sha=dict(sha_bad=(7,)),
+              kill_logits=dict(logit_bad=True), kill_selftest=dict(st_fail=("k2v2",)))[case]
+    _plan72_files(tmp_path, **kw)
+    S = B.summarize_attrib(tmp_path, 16, SimpleNamespace(ctx=131072), {"E128k": 0, "F128k": 0})
+    P = S["x8_vs_e"]["128k"]
+    want = {"go": "GO", "between": "BETWEEN"}.get(case, "KILL")
+    assert P["verdict"] == want, P
+    reg = P["moe_region_gdn_ms_F128k"]
+    assert reg["layers"] == 3 and reg["median"] == pytest.approx(kw.get("f_region_ms", 2.6))
+    assert P["moe_region_qsa_ms_E128k"]["layers"] == 1 and P["moe_region_gdn_ms_E128k"]["median"] == pytest.approx(2.9)
+    gain = kw.get("f_step_gain", 20.0)
+    assert P["step_delta_wall_ms"] == pytest.approx(4 * (kw.get("f_region_ms", 2.6) - 2.9) - gain)
+    assert P["k2"]["k2_us_med"] == 415.0 and P["k2"]["k2v2_us_max"] == 275.0 and P["k2"]["tables_equal"]
+    assert P["cc_offsets_us"]["F128k"]["Lg.moe.ag..Lg.moe.post"]["cc"][1] == [95.0, 120.0]
+    o = P["outputs"]
+    assert o["bitwise"] == (case not in ("kill_sha", "kill_logits"))
+    assert o["differ"] == ([7] if case == "kill_sha" else []) and o["repeat_equal"] == {"E128k": True, "F128k": True}
+    assert P["self_test"]["pass"] == (case != "kill_selftest") and P["self_test"]["ranks"] == 16
+
+
+def test_k2_timing_glue(tmp_path, monkeypatch):
+    """K2 / K2 v2 timed alone: T = the world rows of the largest prefill bucket, both on the same records, the
+    tables compared, device us per label from the profile (kernels and the profiler stood in)."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
+    from merlin.serving.qwen3_8_flash_next.neuron.engine import profile as PR
+    from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_pd as A
+
+    seen = []
+
+    def tables(rec, w, world, variant="k2"):
+        seen.append((variant, tuple(rec.shape), world))
+        return tuple(torch.zeros(2) for _ in range(7))
+
+    monkeypatch.setattr(A, "tables", tables)
+    monkeypatch.setattr(A, "tables8", lambda rec, w, world: tables(rec, w, world, A.X8_PREP))
+    monkeypatch.setattr(rt, "compile", lambda fn, **kw: fn)
+
+    def prof(fn, iters, labels, prof_dir=None, warm=2):
+        fn()
+        return dict(ok=True, per_label={"k2": [0.41] * iters, "k2v2": [0.26] * iters})
+
+    monkeypatch.setattr(PR, "profile_calls", prof)
+    w = {"f_w_gu": torch.zeros(32, 1), "expert_start": torch.tensor([64]), "f_e0": torch.zeros(1)}
+    eng = SimpleNamespace(static_env={"w.head": {}, "w.L0.moe": w}, world=16, dev="cpu",
+                          ecfg=SimpleNamespace(prefill_buckets=(2048,), tp=4))
+    r = B.k2_timing(eng, tmp_path / "k2")
+    assert r == dict(T=8192, iters=10, tables_equal=True, k2_us=410.0, k2v2_us=260.0)
+    assert {v for v, _, _ in seen} == {"k2", A.X8_PREP} and all(s == (8192, 20) and wd == 16 for _, s, wd in seen)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 
 _NEG = -1.0e30
+TOPK_CHUNK_MAX = 2048
 
 
 def local_topk(logits, k: int, vocab_start):
@@ -34,6 +35,59 @@ def local_topk(logits, k: int, vocab_start):
     else:
         v, i = torch.topk(x, k, dim=-1, sorted=False)
     return v, i.to(torch.int32) + vocab_start
+
+
+def _topk_chunks(V: int, k: int, max_chunk: int = TOPK_CHUNK_MAX) -> int:
+    """Power-of-2 chunk count `nc` dividing `V` so each stage-1 `torch.topk` row width `V // nc <= max_chunk`
+    (and `>= k`). At TP4 (`V=62080`, max_chunk 4096): `16 x 3880` (vs local_topk's `2 x 31040`); at TP8
+    (`V=31040`): `8 x 3880`."""
+    if V <= max_chunk:
+        return 1
+    nc = 1
+    while V % (nc * 2) == 0 and (V // (nc * 2)) >= k and (V // nc) > max_chunk:
+        nc *= 2
+    return nc
+
+
+def local_topk_bf16(logits, k: int, vocab_start, max_chunk: int = TOPK_CHUNK_MAX):
+    """local_topk for lm_head_argmax "nki_wt"'s torch fallback: compares BF16 directly (BF16 total order == fp32
+    order; casts only the `[N, k]` winners to fp32) and splits wide vocab shards into `<= max_chunk`-column chunks so
+    stage-1 `torch.topk` stays SBUF-resident. Exact top-k, like local_topk."""
+    N, V = logits.shape
+    x = logits if logits.dtype in (torch.bfloat16, torch.float32) else logits.float()
+    nc = _topk_chunks(V, k, max_chunk)
+    if nc > 1:
+        h = V // nc
+        v2, i2 = torch.topk(x.view(N, nc, h), k, dim=-1, sorted=False)              # [N, nc, k]
+        i2 = i2.to(torch.int32) + (torch.arange(nc, device=x.device, dtype=torch.int32) * h)[None, :, None]
+        v, j = torch.topk(v2.reshape(N, nc * k), k, dim=-1, sorted=False)
+        i = torch.gather(i2.reshape(N, nc * k), -1, j)
+    else:
+        v, i = torch.topk(x, k, dim=-1, sorted=False)
+        i = i.to(torch.int32)
+    return v.float(), i + vocab_start.to(torch.int32)
+
+
+def lm_head_local_topk(x: torch.Tensor, w_t: torch.Tensor, k: int, vocab_start: torch.Tensor
+                       ) -> tuple[torch.Tensor, torch.Tensor]:
+    """lm_head_argmax "nki_wt"'s sampled head on the transposed weight `w_t = lm_head_t [H, Vl]`: the fused NKI
+    `lm_head + local top-k` (ops/lm_head.py); the BF16 GEMM + local_topk_bf16 where the kernel does not fit (a CPU
+    tensor). Without the kernels the impl keeps lm_head and runs local_topk_bf16(F.linear(x, w)) (engine/program.py)."""
+    from . import lm_head as lm_head_ops
+
+    if lm_head_ops.can_use_local_topk(x, w_t, k):
+        return lm_head_ops.lm_head_local_topk_nki(x, w_t, k, vocab_start)
+    return local_topk_bf16(torch.matmul(x, w_t), k, vocab_start)
+
+
+def local_argmax_from_topk(top_v: torch.Tensor, top_i: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact `(max_v [N] fp32, max_i [N] int32)` from candidate `(top_v [N, M], top_i [N, M])`, resolving exact
+    ties to the lowest global token id (matches `argmax_combine` / `torch.max` whenever `<= k` entries per shard
+    tie at the maximum)."""
+    max_v = top_v.amax(dim=-1)
+    big = torch.full_like(top_i, 0x7FFFFFFF)
+    max_i = torch.min(torch.where(top_v == max_v[:, None], top_i, big), dim=-1).values
+    return max_v, max_i
 
 
 def sample_rows(cand_v, cand_i, samp, greedy_ids, k: int):

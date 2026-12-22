@@ -306,8 +306,9 @@ def test_engine_262k_split_back_regions(ks2, cfg, gran, monkeypatch):
     e._stages, e._region_cache, e._templates, e._release = {}, {}, {}, {}
     e.window = ecfg.prefill_window
     real = prog.compile_region
-    monkeypatch.setattr(prog, "compile_region",
-                        lambda r, compile_fn=None, templates=None: real(r, compile_fn=lambda f: f, templates=templates))
+    monkeypatch.setattr(prog, "compile_region",  # **kw: static_names / direct_aot (EngineConfig.direct_aot)
+                        lambda r, compile_fn=None, templates=None, **kw: real(r, compile_fn=lambda f: f,
+                                                                               templates=templates))
     assert e.prefill_key(262144) == ("prefill", 1, "h2")
     assert e.prefill_key(131072) == e.prefill_key(65536) == ("prefill", 1)
     W = max(ecfg.prefill_buckets) // ecfg.prefill_window
