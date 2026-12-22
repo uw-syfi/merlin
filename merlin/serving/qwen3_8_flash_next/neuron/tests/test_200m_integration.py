@@ -13,7 +13,7 @@ Covers all 3 cross-track seams + all 4 integrated `AGENTX_PD16_200M_*` deploymen
     - `pd16_job.parse_args` auto-resolving `--al-target` and `--al-band` for K=2 and K=3 200M profiles.
   Seam 2 (Track 1A FP8 KV/comp  x  QSA Prefill V2.7, the served prefill QSA):
     - The served V2.7 kernels (`qsa_prefill_v27_nki.py`, and V2's `K_SA_V2`, `K_B2_EMIT_V2`, `K_PREP_V2`, `K_PLAN_V2`
-      and `K_ATTN_V2`) through `prefill_v27_self_test` under `NkiCpuVerifier` (enforcing E4M3->BF16
+      plus plan 138's stq `K_ATTN_V2`) through `prefill_v27_self_test` under `NkiCpuVerifier` (enforcing E4M3->BF16
       before `nc_transpose`, native FP8 `nisa.memset`, native BF16 x FP8 `P@V`, no mixed arith+bitwise
       `tensor_scalar`, B01/B02/B07/B08/B14) on FP8 KV + FP8 comp (both single-shot `NL=2048` and streaming
       `NL=8192`).
@@ -482,7 +482,7 @@ def test_seam2_qsa_prefill_v27_self_test_fp8_kv_and_comp(NL):
         assert res["sa_bad"] == 0 and res["mrg_a2a_rel"] < 5e-3 and res["mrg_a2a_s_rel"] < 5e-3, res
         ran = {name for name, _ in stats_log}  # every kernel the bucket's self-test covers ran, invariants verified
         assert ran == ({"v2_scores_topk", "sel_to_gb", "masked_chunk"} if NL <= 2048 else
-                       {"scores_topk", "v2_union_prep", "v2_union_plan", "v2_union_attn", "pack_olm_rows"}
+                       {"scores_topk", "v2_union_prep", "v2_union_plan", "v2_union_attn_stq", "pack_olm_rows"}
                        ) | {"pack_olm", "merge_gate_a2a", "merge_gate_a2a_scaled"}, ran
     finally:
         QS.KV_SHARDS, QS.TOK_PER_SB, QS.SINK_BLOCK = saved

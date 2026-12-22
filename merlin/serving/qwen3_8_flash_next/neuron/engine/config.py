@@ -75,8 +75,8 @@ PD_PREFILL_IMPLS = dict(DEFAULT_IMPLS, moe_shared="torch_own", moe_routed="fp8_e
 # PD_PREFILL_IMPLS; the served deployment's T=4096 pools, at region granularity "gdn_layer"):
 # - qsa_front / qsa_back chunk_v27, qsa_prefill_attn union_v27 (ops/qsa_prefill_v27.py, QSA prefill V2.7): the step's
 #   windows as ONE front (fused q / k / v / index projection, K_SA_V27, the 16k masked_chunk) and ONE union back
-#   (K_PREP_V2 split between the two TP ranks of a kv_shard, plan 104; K_PLAN_V2; K_ATTN_V2; the a2a merge and
-#   gate), each self-tested at start;
+#   (K_PREP_V2 split between the two TP ranks of a kv_shard, plan 104; K_PLAN_V2; the stq K_ATTN_V2, plan 138; the
+#   a2a merge and gate), each self-tested at start;
 # - moe_routed fp8_prefill_v24 (ops/moe_prefill_v2.py): the v24 prefill MoE with plan 134's v26_p2_m4 experts kernel,
 #   self-tested against v25_ovl_pre_r1 at start;
 # - gdn_prefill nki_wy_fused: in_proj, the WY GDN prefill and out_proj in one kernel.

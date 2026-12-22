@@ -441,6 +441,19 @@ class Engine:
                                               shard=self.kv_shard, compile_fn=rt.compile,
                                               log=lambda m: log(f"[rank {rank}] {m}"), strict=True,
                                               kv_dtype=kv_dt, comp_dtype=comp_dt, mode="hybrid")
+        self.back_stq_selftest = None
+        if self.window and ecfg.kv_shards == 2 and sparse and ecfg.impls.get("qsa_back") == "chunk_v27":
+            # plan 138: the union back's K_ATTN_V2 stq revision against rev 8 on the same
+            # K_PREP_V2 + K_PLAN_V2 outputs, bit for bit on (o, m, l) over the NTP tiles, at the engine's rows and
+            # every union bucket it serves, on the served K / V pool shape (the served NEFFs), with partial windows,
+            # clean and with a Sort-2 overflow tile per half (raises on any difference; no fallback)
+            stq_nl = sorted({C // (ecfg.kv_shards * qsa_ops.RATIO) for C in ecfg.context_buckets
+                             if not qsa_sh.dense(C) and C >= qsa_sh.UNION_PD_MIN_C})
+            if stq_nl:
+                self.back_stq_selftest = qsa_v2.union_attn_stq_self_test(
+                    self.dev, max(ecfg.prefill_buckets), self.window, stq_nl, self.kv_shard, compile_fn=rt.compile,
+                    log=lambda m: log(f"[rank {rank}] {m}"), strict=True, kv_dtype=kv_dt,
+                    pool_blocks=ecfg.num_blocks)
         if self.prep_pair and sparse:
             # plan 104: the pair split of K_PREP_V2 (each rank of a kv_shard the fast pass on its KV head's half of the
             # windows + one TP all-gather of the rows K_PLAN_V2 reads + the exact fallback re-run on both ranks) bit

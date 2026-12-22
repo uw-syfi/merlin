@@ -13,7 +13,7 @@ zero extra HBM):
   4. `C >= 32768` (`65k / 131k / 262k`) Hybrid Back: V2.6's fast `TR = 10` `K_PREP_V2 + K_PLAN_V2 + K_ATTN_V2` +
      zero-copy `qsa_pf_pack_olm_rows_s2` + ONE `a2a_kv` (half wire volume!) + fused `qsa_pf_merge_gate_a2a[_scaled]_s2`
      (`1.83 -> 0.62 ms/L`, -14.5 ms/12L!). Its K_PREP_V2 runs split between the two TP ranks of a kv_shard (plan 104,
-     `qsa_prefill_v2.union_prep_pair_trim`).
+     `qsa_prefill_v2.union_prep_pair_trim`) and its K_ATTN_V2 is the stq revision (plan 138, `qsa_back_stq_nki`).
 """
 
 from __future__ import annotations
@@ -91,10 +91,10 @@ def v27_kernel(name: str, kernels: dict | None = None, grid: int = 2):
 
 def _v2_sub_kernels(kernels: dict | None) -> dict | None:
     """The `V2.union_kernel_outputs_v2` kernels of a V2.7 `kernels` override (None on silicon -> `V2._JIT_V2`): its
-    `v2_union_prep`, `v2_union_plan` and `v2_union_attn` entries, and the pair trim's two when present."""
+    `v2_union_prep`, `v2_union_plan` and `v2_union_attn_stq` entries, and the pair trim's two when present."""
     if kernels is None:
         return None
-    out = {name: kernels[f"v2_{name}"] for name in ("union_prep", "union_plan", "union_attn")}
+    out = {name: kernels[f"v2_{name}"] for name in ("union_prep", "union_plan", "union_attn_stq")}
     for name in ("union_prep_fast", "union_prep_fb"):  # plan 104's pair trim (only pair calls need them)
         if f"v2_{name}" in kernels:
             out[name] = kernels[f"v2_{name}"]
@@ -286,7 +286,8 @@ def prefill_back_v27_union_v2(q, gate, sel_gid, cache, positions, block_table, k
                               ag, a2a, window: int, seq_end=None, kernels: dict | None = None, o_w_t=None,
                               pair=None):
     """Production Hybrid V2.7 union back for `C >= 32768` (`65k / 131k / 262k`):
-    1. V2.6's silicon-fast `TR = 10` `K_PREP_V2 + K_PLAN_V2 + K_ATTN_V2` (`union_kernel_outputs_v2`).
+    1. V2.6's silicon-fast `TR = 10` `K_PREP_V2 + K_PLAN_V2 + K_ATTN_V2` (`union_kernel_outputs_v2`; K_ATTN_V2's stq
+       revision).
     2. Zero-copy `qsa_pf_pack_olm_rows_s2` (directly skipping 10-row pad tiles & sink rows when `Tw % 128 == 0`!)
        -> ONE `a2a_kv` -> fused `qsa_pf_merge_gate_a2a[_scaled]_s2` (`1.83 -> 0.62 ms/L`, `-14.5 ms/12L`!).
     3. ONE `o_proj`!
@@ -439,7 +440,7 @@ def prefill_v27_self_test(device, NL: int = 32768, T: int = 2048, window: int = 
                           kv_dtype=torch.bfloat16, comp_dtype=torch.bfloat16, mode: str = "hybrid") -> dict:
     """Start-up verification of the served QSA Prefill V2.7 NKI kernels (device, nki.simulate, or CPU verifier):
     `K_SA_V2` at `NL<=2048` or `K_SA_V27` at `NL>2048`, `sel_to_gb + masked_chunk` at `NL=2048`, the `V2.6 TR=10`
-    union + zero-copy `pack_olm_rows` at `NL>2048`, and `pack_olm` + `merge_gate_a2a[_scaled]`.
+    union (stq K_ATTN_V2) + zero-copy `pack_olm_rows` at `NL>2048`, and `pack_olm` + `merge_gate_a2a[_scaled]`.
     `mode`: "hybrid" (the served kernels; the only mode)."""
     if mode != "hybrid":
         raise ValueError(f"prefill_v27_self_test: mode={mode!r}, expected 'hybrid'")
