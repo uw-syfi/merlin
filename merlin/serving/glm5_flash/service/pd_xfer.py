@@ -19,12 +19,20 @@ seated, after waiting for the slice's complete record (IMPORT_WAIT_S). Stage 3 s
 12's case (c) in the served step loops): the pieces run between a step's launch and its read (`pump`), at most one per
 DP group per step, and a request's piece count is a function of its length alone, so every rank of the pool completes
 it in the same step (P: "pd_export_done"; D: `imported`) with no collective; only a request with digests (the
-self-test's) agrees on a verdict at its completion. The record is the engine's (`record_of`):
-- `DeviceRecord`: plan 12's record (rings, KDA state, pages) through Engine.export_begin / import_begin (pd_handoff
-  Exporter / Importer over engine.HandoffXfer). The export gathers GATHER_PAGES pages per region and launches the next
-  gather before it copies the previous one's outputs; the import's pieces cycle the staging sets, each refilled only
-  after the scatter that last read it has run. `warm` runs every region once at startup (before the warm-up's
-  collectives) on a private record, round trip checked bit for bit, so no region compiles later inside a pool's step.
+self-test's) agrees on a verdict at its completion.
+Plan 31 (j79) threads the export (`ThreadedExport`): the group's ranks launch the record's gathers (in at most
+EXPORT_CAP bytes of outputs per wave, `RankXfer.export_plan`); step 2b (j80: launching them at the event cost the
+lockstep pool 17.3 ms a step) launches a one-wave record's at the pump point after it is prefilled, under the step's
+queued tail regions (`RankXfer._prelaunch`), so at the "pd_export" event they have run: the ranks wait for the last (at
+once) and hand the retired outputs to the rank's helper thread, which builds the record's views and copies the outputs
+into the slice (PAGES per unit, TAIL last). A one-wave record completes at the event (its prefill slot is freed there),
+a longer one launches a wave per pump. The router imports once every slice shows TAIL (pd_router). The record is the
+engine's (`record_of`):
+- `DeviceRecord`: plan 12's record (rings, KDA state, pages) through engine.HandoffXfer's regions (export: the gathers
+  r_page_pack (GATHER_PAGES pages), r_ring_gather, r_kda_pack; import: pd_handoff Importer pieces that cycle the staging
+  sets, each refilled only after the scatter that last read it has run). `warm` runs every region once at startup
+  (before the warm-up's collectives) on a private record, round trip checked bit for bit, so no region compiles later
+  inside a pool's step.
 - `StubRecord`: the CPU stub's model state (stub.py pd_pack / pd_unpack: bytes after the header).
 """
 
@@ -45,6 +53,7 @@ IMPORT_WAIT_S = float(os.environ.get("GLM_PD_IMPORT_WAIT_S", "120"))  # a decode
 ARENAS_ENV = "GLM_PD_ARENAS"  # "fd:bytes;fd:bytes" (the frontend's memfds, inherited by every pool rank)
 PAGE = 2048  # tokens per arena page (dsa.ARENA_PAGE)
 GATHER_PAGES = 2  # pages per export gather (plan 12's)
+EXPORT_CAP = 1 << 30  # plan 31: gather outputs in flight per prefill rank (j60: 3.391 GiB free at 156 pages)
 
 
 def digest(views) -> bytes:
@@ -206,8 +215,39 @@ class StubRecord:
     def readback(self, s) -> bytes:
         return digest([self.eng.pd_pack(s.group, s.slot, s.base, s.pre)])
 
-    def export_job(self, a: Arena, off: int, cap: int, s):
-        return None  # (streamed: the whole record is written at the completion)
+    def export_unit_bytes(self) -> tuple[int, int]:
+        return 0, 0  # (plan 31: one wave, the body)
+
+    def units_bytes(self, units) -> int:
+        return 0
+
+    def export_units(self, s, waves: int, per: int):
+        """Plan 31: (context, units per wave): the stub's whole body in the first wave."""
+        return (s, len(own_pages(-(-s.pre // PAGE), self.cp, self.tp, self.t))), [[("body",)]] + [
+            [] for _ in range(waves - 1)]
+
+    def export_slice(self, a: Arena, off: int, cap: int, s, ctx) -> Slice:
+        """Plan 31: rank t's record begun in its slice (counters zeroed before the rid)."""
+        slc = Slice(a, off, None)
+        slc.begin(s.rid, ctx[1])
+        slc.limit = cap
+        return slc
+
+    def export_gather(self, ctx, slot: int, units) -> list:
+        """Plan 31, the stub's "gathers": the body packed now (the state at this point) -> [(unit, [body], None)]."""
+        if not units:
+            return []
+        s = ctx[0]
+        return [(units[0], [self.eng.pd_pack(s.group, s.slot, s.base, s.pre)], None)]
+
+    def export_items(self, slc: Slice, ctx, gathered) -> tuple[list, list]:
+        """Plan 31: the body's copy into the record, then PAGES and TAIL (the body's length first, at H_BODY)."""
+        if not gathered:
+            return [], []
+        body = gathered[0][1][0]
+        assert HEADER + len(body) <= slc.limit, ("record larger than its slice", len(body), slc.limit)
+        slc.a.set(slc.off + H_BODY, len(body))
+        return [(slc.a.bytes_view(slc.off + HEADER, len(body)), body, ((C_PAGES, ctx[1]), (C_TAIL, 1)))], []
 
     def import_job(self, a: Arena, off: int, s, rx):
         return None  # (streamed: the whole record is read at the completion)
@@ -238,11 +278,64 @@ class DeviceRecord:
             job.read(upto=i)
             i += 1
 
-    def export_job(self, a: Arena, off: int, cap: int, s):
-        """Stage 3: the streamed export's pd_handoff.Exporter (the header is begun here; its units launch later)."""
-        pages, g = self.pages(s.base, s.pre), self.x.geom
+    def export_unit_bytes(self) -> tuple[int, int]:
+        """Plan 31: the gather outputs of one GATHER_PAGES-page unit, and of the rings + KDA state (bytes)."""
+        g = self.x.geom
+        return GATHER_PAGES * g.page_bytes, g.ring_bytes + g.kda_bytes
+
+    def units_bytes(self, units) -> int:
+        g = self.x.geom
+        return sum((u[2] - u[1]) * g.page_bytes if u[0] == "pages" else g.ring_bytes if u[0] == "rings" else
+                   g.kda_bytes for u in units)
+
+    def export_units(self, s, waves: int, per: int):
+        """Plan 31: (rank t's pages of s, units per wave): its GATHER_PAGES-page gathers (record pages [j0, j1)) in
+        `waves` waves of `per` (RankXfer.export_plan: one split for the whole pool, so a rank with fewer pages may have an
+        empty wave), the rings and KDA state in the last."""
+        pages = self.pages(s.base, s.pre)
+        units = [("pages", j, min(j + GATHER_PAGES, len(pages))) for j in range(0, len(pages), GATHER_PAGES)]
+        out = [units[i * per:(i + 1) * per] for i in range(waves)]
+        out[-1] = out[-1] + [("rings",), ("kda",)]
+        return pages, out
+
+    def export_slice(self, a: Arena, off: int, cap: int, s, pages: list[int]) -> Slice:
+        """Plan 31: rank t's record of s begun in its slice (counters zeroed before the rid)."""
+        g = self.x.geom
         assert g.slice_bytes(len(pages)) <= cap, ("record larger than its slice", g.slice_bytes(len(pages)), cap)
-        return self.eng.export_begin(Slice(a, off, g), pages, s.slot, gather_pages=GATHER_PAGES, rid=s.rid)
+        slc = Slice(a, off, g)
+        slc.begin(s.rid, len(pages))
+        return slc
+
+    def export_gather(self, pages: list[int], slot: int, units) -> list:
+        """Plan 31: every gather of `units` launched (the served regions r_page_pack, r_ring_gather, r_kda_pack; no wait)
+        -> [(unit, outputs, the index tensor it reads)] in record order."""
+        out = []
+        for u in units:
+            if u[0] == "pages":
+                outs, idx = self.x.pack_pages(pages[u[1]:u[2]])
+            elif u[0] == "rings":
+                o, idx = self.x.pack_rings(slot)
+                outs = [o]
+            else:
+                outs, idx = self.x.pack_kda(slot)
+            out.append((u, list(outs), idx))
+        return out
+
+    def export_items(self, slc: Slice, pages, gathered) -> tuple[list, list]:
+        """Plan 31: gathered units' copy items into slc: ([(record view, output, counters set after it)], the index
+        tensors)."""
+        g, items, hold = self.x.geom, [], []
+        for u, outs, idx in gathered:
+            if u[0] == "pages":
+                views, c = [slc.page_layer(j, i) for j in range(u[1], u[2]) for i in range(g.layers)], ((C_PAGES, u[2]),)
+            elif u[0] == "rings":
+                views, c = [slc.rings()], ()
+            else:
+                views, c = [slc.conv()] + [slc.ssm(lo, hi) for lo, hi in g.ssm_groups()], ((C_TAIL, 1),)
+            assert len(outs) == len(views), (u[0], len(outs), len(views))
+            hold.append(idx)
+            items += [(v, o, c if k == len(outs) - 1 else ()) for k, (v, o) in enumerate(zip(views, outs))]
+        return items, hold
 
     def import_job(self, a: Arena, off: int, s, rx):
         """Stage 3: the streamed import into s's seat (`ThreadedImport`: its pieces run later, rx's helper thread)."""
@@ -445,6 +538,60 @@ class ThreadedImport:
         self.tail_issued = True
 
 
+def copy_wave(rec, slc: Slice, ctx, gathered, clock=time.perf_counter) -> dict:
+    """Plan 31, on a prefill rank's helper thread: one wave's copy items built (the record's views: plan 31 step 2b
+    builds them here, off the main thread) and its retired gather outputs copied into the record in record order
+    (`view.copy_(output)`, straight into the arena), each unit's counters set after its last output (PAGES per page unit,
+    TAIL after the KDA state: x86 keeps the stores in order, and a copy has landed when its copy_ returns). It keeps no
+    reference past its return: the main thread holds the outputs and drops them when it joins this copy."""
+    t0 = clock()
+    items, _ = rec.export_items(slc, ctx, gathered)
+    t1, nb = clock(), 0
+    for dst, src, cs in items:
+        if isinstance(src, (bytes, bytearray)):  # (the CPU stub's record body)
+            dst[:] = src
+            nb += len(src)
+        else:
+            dst.copy_(src)
+            nb += dst.numel() * dst.element_size()
+        for c in cs:
+            slc.set(*c)
+    return dict(t0=t0, t1=clock(), views_s=t1 - t0, bytes=nb)
+
+
+class ThreadedExport:
+    """Plan 31 (j79: a helper thread's D2H of retired gather outputs runs beside queued prefill regions at ~4 GB/s per
+    rank, never behind them): one request's export on a prefill rank of its DP group, record order and counters as
+    pd_handoff.Exporter's. Its waves (`RankXfer.export_plan`) are LAUNCHED on the main thread (the gathers: step 2b
+    launches a one-wave record's at the pump point before its event, `RankXfer._prelaunch`; else `RankXfer._wave` at the
+    event or a later pump) and, at the event (`open`: the extent arrives with it) or the pump, waited on (every gather
+    runs before any later write to the request's pages, rings or KDA slot) and COPIED on the rank's helper thread
+    (`copy_wave`); the main thread keeps every output and index tensor until it joins the copy (`RankXfer._join`) and
+    frees them there."""
+
+    def __init__(self, rec, s, waves: int, per: int):
+        self.rec, self.rid, self.slot = rec, s.rid, s.slot
+        self.ctx, self.waves = rec.export_units(s, waves, per)
+        self.s = None  # the record's slice: opened at the export event (`open`)
+        self.i = 0  # the next wave
+        self.ahead, self.ahead_bytes = None, 0  # step 2b: wave 0's gathers, launched before the event
+        self.t0 = None  # the export event
+        self.copies: list = []  # this record's waves handed to the helper (RankXfer.flight's entries)
+        self.stats = dict(ahead_s=0.0, launch_s=0.0, wait_s=0.0, views_s=0.0, copy_s=0.0, join_s=0.0, bytes=0)
+
+    def open(self, a: Arena, off: int, cap: int, s) -> None:
+        self.t0 = time.perf_counter()
+        self.s = self.rec.export_slice(a, off, cap, s, self.ctx)
+
+    def drop(self) -> None:
+        """Its launched-ahead outputs released (on the main thread): no event will use them."""
+        self.ahead, self.ahead_bytes = None, 0
+
+    @property
+    def launched(self) -> bool:
+        return self.i >= len(self.waves)
+
+
 # ------------------------------------------------------------------------------------------------------ a rank's side
 class SelfTestMismatch(RuntimeError):
     pass
@@ -486,9 +633,14 @@ class RankXfer:
             raise RuntimeError(f"no hand-off arena ({ARENAS_ENV} is empty)")
         self.on_selftest = on_selftest
         self.sched, self.q = None, []  # stage 3: the scheduler streamed (`stream`), its DP groups' jobs (FIFO each)
-        self._pool = None  # stage 3: the import's helper thread (ThreadedImport), started on the first import
+        self._pool = None  # the rank's helper thread (the import's ThreadedImport; plan 31: the export's copies)
+        self.flight: deque = deque()  # plan 31: export waves handed to the helper, not joined yet (oldest first)
+        self.early: dict = {}  # plan 31 step 2b: rid -> ThreadedExport whose wave 0 was launched before its event
+        self.export_log: deque = deque(maxlen=4096)  # plan 31: per record exported here, its timings (`_join`)
         self.stats = dict(exports=0, export_bytes=0, export_s=0.0, imports=0, import_bytes=0, import_s=0.0,
-                          import_wait_s=0.0, pieces=0)
+                          import_wait_s=0.0, pieces=0, export_waves=0, export_launch_s=0.0, export_wait_s=0.0,
+                          export_copy_s=0.0, export_join_s=0.0, export_ahead=0, export_ahead_s=0.0,
+                          export_ahead_dropped=0)
         self.times: list = []  # per export / import: (kind, rid, t0, t1) blocking, (kind, rid, s, pieces) streamed
 
     def _slice(self, x: dict) -> tuple[Arena, int]:
@@ -604,21 +756,152 @@ class RankXfer:
         return dict(rid=s.rid, s=s, x=x, total=total, n=0, mine=s.group == self.g, a=a, off=off, job=None,
                     open=False, err=None, t=0.0)
 
-    def _export_begin(self, s, x: dict, ops) -> bool:
-        """PrefillScheduler's export (every rank, at the "pd_export" event): the queued prefix-cache ops run now (as
-        before a launched step), the record streams from the next step on."""
+    def _export_begin(self, s, x: dict, ops) -> bool | None:
+        """PrefillScheduler's export (every rank, at the "pd_export" event: nothing in flight): the queued prefix-cache
+        ops run now, then plan 31's threaded export: wave 0 on the ranks of the request's group (`_wave`). A one-wave
+        record completes at this event (None: its slot is freed and its extent goes back to the prefix cache now; its
+        copies land on the helper threads and the router imports once every slice shows TAIL); a longer one launches a
+        wave per pump (False) and completes at its last ("pd_export_done"). A request with digests (the self-test's)
+        is joined at its completion, digested and agreed on, as before."""
         if ops and any(ops):
             self.eng.run_ops(ops)
-        j = self._job(s, x, self.pieces(s.pre, GATHER_PAGES, 3))
+        waves, per = self.export_plan(s.pre)
+        j = self._job(s, x, waves)
+        t0 = time.perf_counter()
         if j["mine"]:
-            j["job"] = self.rec.export_job(j["a"], j["off"], x["slice_bytes"], s)
-        self.q[s.group].append(j)
-        return False
+            e = self.early.pop(s.rid, None) or ThreadedExport(self.rec, s, waves, per)  # (step 2b: launched ahead)
+            e.open(j["a"], j["off"], x["slice_bytes"], s)
+            j["job"] = e
+            self._wave(e)
+        j["n"], j["t"] = 1, time.perf_counter() - t0
+        if waves > 1:
+            self.q[s.group].append(j)
+            return False
+        self._complete(j, event=True)
+        return None
+
+    def export_plan(self, n: int) -> tuple[int, int]:
+        """Plan 31: (waves, page units per wave) of a request prefilled to n, one pair for the whole pool (every rank
+        launches wave i at the same event or pump): its most loaded rank's GATHER_PAGES-page units, at most EXPORT_CAP
+        bytes of gather outputs per wave with the rings and KDA state in the last, balanced over the waves."""
+        units = self.pieces(n, GATHER_PAGES, 0)
+        unit, tail = self.rec.export_unit_bytes()
+        if not unit:
+            return 1, max(1, units)
+        waves = max(1, -(-units // max(1, (EXPORT_CAP - tail) // unit)))
+        return waves, max(1, -(-units // waves))
+
+    def _wave(self, e: ThreadedExport) -> None:
+        """Plan 31: e's next wave on this rank: its gathers (launched ahead for wave 0 when `_prelaunch` could, else now,
+        after older copies are joined while the outputs held would pass EXPORT_CAP), a wait for the last (on the main
+        thread: executions retire in order), then the copy on the helper thread (which builds the record's views)."""
+        units, gathered = e.waves[e.i], (e.ahead if e.i == 0 else None)
+        nb = e.ahead_bytes if gathered is not None else e.rec.units_bytes(units)
+        t0 = time.perf_counter()
+        if gathered is None:
+            self._reap(room=nb)
+            t0 = time.perf_counter()
+            gathered = e.rec.export_gather(e.ctx, e.slot, units)
+        e.ahead, e.ahead_bytes = None, 0
+        t1 = time.perf_counter()
+        last = gathered[-1][1][-1] if gathered else None
+        if last is not None and hasattr(last, "device"):
+            wait(last)
+        t2 = time.perf_counter()
+        e.i += 1
+        f = dict(fut=self.pool().submit(copy_wave, e.rec, e.s, e.ctx, gathered) if gathered else None,
+                 gathered=gathered, bytes=nb, job=e, last=e.launched, t=t2)
+        self.flight.append(f)
+        e.copies.append(f)
+        e.stats["launch_s"] += t1 - t0
+        e.stats["wait_s"] += t2 - t1
+        self.stats["export_waves"] += 1
+        self.stats["export_launch_s"] += t1 - t0
+        self.stats["export_wait_s"] += t2 - t1
+
+    def _held(self) -> int:
+        """Plan 31: this rank's export gather outputs not yet freed (copies in flight and waves launched ahead), bytes."""
+        return sum(f["bytes"] for f in self.flight) + sum(e.ahead_bytes for e in self.early.values())
+
+    def _reap(self, room: int = 0) -> None:
+        """Plan 31: join the export copies that have landed (`_join`), and the oldest still running while the outputs
+        held plus `room` bytes would pass EXPORT_CAP (then step 2b's launched-ahead waves, dropped: their events launch
+        them); a copy still running after IMPORT_WAIT_S raises."""
+        while self.flight:
+            f = self.flight[0]
+            if f["fut"] is not None and not f["fut"].done() and self._held() + room <= EXPORT_CAP:
+                if time.perf_counter() - f["t"] > IMPORT_WAIT_S:
+                    raise TimeoutError(f"P/D export of request {f['job'].rid}: a copy still runs after "
+                                       f"{IMPORT_WAIT_S:.0f} s")
+                return
+            self._join()
+        while room and self.early and self._held() + room > EXPORT_CAP:
+            self.early.pop(next(iter(self.early))).drop()
+            self.stats["export_ahead_dropped"] += 1
+
+    def _join(self) -> None:
+        """Plan 31: the oldest export copy joined (the helper runs them in order): its error raised here, its outputs and
+        index tensors dropped here, on the main thread; a record's last wave logs its timings."""
+        f = self.flight[0]
+        t0 = time.perf_counter()
+        r = f["fut"].result(timeout=IMPORT_WAIT_S) if f["fut"] is not None else None
+        waited = time.perf_counter() - t0
+        self.flight.popleft()
+        f["gathered"].clear()
+        e = f["job"]
+        e.stats["join_s"] += waited
+        self.stats["export_join_s"] += waited
+        if r is not None:
+            e.stats["copy_s"] += r["t1"] - r["t0"] - r["views_s"]
+            e.stats["views_s"] += r["views_s"]
+            e.stats["bytes"] += r["bytes"]
+            self.stats["export_copy_s"] += r["t1"] - r["t0"]
+        if f["last"]:  # (TAIL: written by this copy, after the data)
+            t_tail = r["t1"] if r is not None else f["t"]
+            self.export_log.append(dict(rid=e.rid, waves=len(e.waves), tail_s=t_tail - e.t0, **e.stats))
+
+    def drain(self) -> None:
+        """Every export copy joined, every launched-ahead wave dropped (a step loop's stop: nothing left running)."""
+        while self.flight:
+            self._join()
+        while self.early:
+            self.early.pop(next(iter(self.early))).drop()
+
+    def _prelaunch(self) -> None:
+        """Plan 31 step 2b (j80: the gathers' host launch at the event cost the lockstep pool 17.3 ms a step): wave 0 of
+        every prefilled request of this rank's group (the scheduler's `ready`, not exporting yet) launched at the pump
+        point before its "pd_export" event: with a step in flight, under its queued tail regions, which run first and
+        never write a prefilled request's state; at the event only the wait (normally retired) and the hand-off remain.
+        A one-wave record only, within EXPORT_CAP with what is held; a request that left `ready` without its event
+        (cancelled) has its outputs dropped. Local to the rank: no scheduler state depends on it."""
+        ready = getattr(self.sched, "ready", None) or {}
+        for rid in [r for r in self.early if r not in ready]:
+            self.early.pop(rid).drop()
+        for rid, s in ready.items():
+            if rid in self.early or s.group != self.g or getattr(s, "exporting", False):
+                continue
+            waves, per = self.export_plan(s.pre)
+            if waves > 1:
+                continue  # (a record past the cap: its waves at the event and the pumps after it)
+            e = ThreadedExport(self.rec, s, waves, per)
+            nb = e.rec.units_bytes(e.waves[0])
+            if self._held() + nb > EXPORT_CAP:
+                continue  # (its event launches it)
+            t0 = time.perf_counter()
+            e.ahead, e.ahead_bytes = e.rec.export_gather(e.ctx, e.slot, e.waves[0]), nb
+            e.stats["ahead_s"] = time.perf_counter() - t0
+            self.early[rid] = e
+            self.stats["export_ahead"] += 1
+            self.stats["export_ahead_s"] += e.stats["ahead_s"]
 
     def pump(self, in_flight: bool) -> bool:
         """The worker's step loops, between a step's launch and its read (in_flight) or with nothing in flight: one
-        piece of each DP group's head request (in_flight), else every piece left. -> whether any piece ran."""
+        piece of each DP group's head request (in_flight), else every piece left (plan 31: the prefill pool's pieces are
+        export waves; every loop first joins the copies that have landed). -> whether any piece ran."""
         sched, moved = self.sched, False
+        if sched.role == "prefill":
+            self._reap()
+            self._prelaunch()  # (step 2b)
         if sched.role == "decode":
             for rid, g, *_ in sched.take_seated():
                 s = sched.seating[rid]
@@ -654,7 +937,8 @@ class RankXfer:
         if self._pool is None:
             from concurrent.futures import ThreadPoolExecutor
 
-            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-h2d")
+            name = "pd-d2h" if getattr(getattr(self, "sched", None), "role", None) == "prefill" else "pd-h2d"
+            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
         return self._pool
 
     def next_stage(self) -> int:
@@ -667,12 +951,9 @@ class RankXfer:
     def _piece(self, j: dict) -> None:
         """One piece on a rank of the request's group (no wait for the step in flight)."""
         self.stats["pieces"] += 1
-        if self.sched.role == "prefill":  # launch the next gather, copy the ones launched at earlier pieces
-            e, i = j["job"], j["n"]
-            if e is not None:
-                if e.units:
-                    e.launch(tick=i)
-                e.read(upto=i - 1)
+        if self.sched.role == "prefill":  # plan 31: the record's next wave (its copy on the helper thread)
+            if j["job"] is not None:
+                self._wave(j["job"])
             return
         if not j["open"]:
             self._open(j)
@@ -701,9 +982,10 @@ class RankXfer:
                 j["err"] = self._mismatch(j["s"], "received record", got, theirs)
         j["job"], j["open"] = self.rec.import_job(a, off, j["s"], self), True
 
-    def _complete(self, j: dict) -> None:
-        """Every rank, in the step the request's last piece ran: its own side finished (normally already done), the
-        digests checked and agreed for a self-test request, then the scheduler's completion."""
+    def _complete(self, j: dict, event: bool = False) -> None:
+        """Every rank, in the step the request's last piece ran (plan 31, `event`: at its export event, which the
+        scheduler completes itself): its own side finished (normally already done), the digests checked and agreed for
+        a self-test request, then the scheduler's completion."""
         s, x, a, off = j["s"], j["x"], j["a"], j["off"]
         want = bool(x.get("digest")) and self.on_selftest is not None
         verdict = 0
@@ -736,21 +1018,21 @@ class RankXfer:
                 self.on_selftest(k, text)  # (the worker exits here)
                 raise SelfTestMismatch(text)
         if self.sched.role == "prefill":
-            self.sched.apply_events([("pd_export_done", s.rid)])
+            if not event:
+                self.sched.apply_events([("pd_export_done", s.rid)])
         else:
             self.sched.imported(s.rid)
 
     def _export_end(self, j: dict) -> None:
-        s, x, a, off = j["s"], j["x"], j["a"], j["off"]
-        want = bool(x.get("digest"))
-        if j["job"] is not None:
-            j["job"].finish()  # (every gather launched and read by now: nothing left)
-            d = digest(Slice(a, off, self.rec.x.geom).area_bytes(len(j["job"].pages))) if want else None
-        else:
-            d = self.rec.write(a, off, x["slice_bytes"], s, want)
-        if d is not None:
-            a.bytes_view(off + H_DIGEST_P, DIGEST)[:] = d
-            a.set(off + H_DIGEST_RID, s.rid)  # (after the digest: D reads it once it sees this rid here)
+        """Plan 31: every wave is launched; a request with digests (the self-test's) has its copies joined now and the
+        record as written digested (else its copies land on the helper thread)."""
+        s, x, a, off, e = j["s"], j["x"], j["a"], j["off"], j["job"]
+        if not x.get("digest"):
+            return
+        while e.copies and any(f is e.copies[-1] for f in self.flight):
+            self._join()
+        a.bytes_view(off + H_DIGEST_P, DIGEST)[:] = self.rec.received(a, off)
+        a.set(off + H_DIGEST_RID, s.rid)  # (after the digest: D reads it once it sees this rid here)
 
     def _import_end(self, j: dict) -> None:
         s, x, a, off = j["s"], j["x"], j["a"], j["off"]

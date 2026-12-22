@@ -11,13 +11,16 @@ the token queue). Per request:
             prompt-tail pair); the router allocates an extent of TP slices (pd_xfer.slice_bytes of the P pool's
             record geometry, x tp) in the arena of P's group's node (pd_roles.arena_of), FIFO: a request that does not
             fit waits (backpressure: P keeps it in its slot and prefills on), then ("pd_export", rid, extent) to P
-  exported  P's ranks wrote their slices and completed the request (slot freed, the prefix kept): ("pd_exported",
-            [(rid, ok)]); the router sends ("pd_import", rid, ids, max_tokens, ignore_eos, handoff, extent) to D
+  exported  P's ranks launched their slices' gathers and completed the request (slot freed, the prefix kept):
+            ("pd_exported", [(rid, ok)]); plan 31: their helper threads may still be copying, so the request is
+            WRITING (its extent cannot be freed) until every slice shows TAIL (`_when_written`, POLL_S polls); then the
+            router sends ("pd_import", rid, ids, max_tokens, ignore_eos, handoff, extent) to D
   imported  D's decode-only admission seated it ("pd_seated") and its ranks imported their slices ("pd_imported");
             the extent is freed once every slice is DONE (pd_xfer.extent_quiet). D's first iteration verifies the
             prompt-tail pair (token 1) and D streams every token ("tok") to the frontend; D's finish frees its seat.
   cancel    while P holds it, to P; once the import was sent, to D (both acknowledge with "freed"); a request
-            waiting for an extent leaves the queue. An extent is freed only when no rank will touch it again: every
+            waiting for an extent leaves the queue; one cancelled while WRITING gets no import (its extent is freed
+            once every slice shows TAIL). An extent is freed only when no rank will touch it again: every
             written slice complete (TAIL) and every read slice DONE. The frontend's request is released (its queue
             gets None) when both pools have let it go.
   early     a request that ends with its first token (max_tokens 1, EOS) ends on D's first iteration (D frees its
@@ -51,7 +54,7 @@ DEVICE_ARENA_GB = 32  # per NUMA node: 18 mean (131k-token) records of 1.86 GB, 
 class PDReq:
     __slots__ = ("rid", "ids", "max_tokens", "ignore_eos", "safe", "salt", "p", "d", "h", "ext", "export_sent",
                  "seated", "cancelling", "selftest", "tokens", "t0", "t_ready", "t_export", "t_imported", "d_group",
-                 "finished", "place")
+                 "finished", "place", "writing")
 
     def __init__(self, rid, ids, max_tokens, ignore_eos, safe, salt, selftest_=False, place=None):
         self.rid, self.ids, self.max_tokens, self.ignore_eos = rid, ids, max_tokens, ignore_eos
@@ -62,6 +65,7 @@ class PDReq:
         self.h: Handoff | None = None
         self.ext: pd_xfer.Extent | None = None
         self.export_sent = self.seated = self.cancelling = self.finished = False
+        self.writing = False  # plan 31: P reported it exported, its slices are not all TAIL yet (no import, no free)
         self.selftest = selftest_
         self.tokens: list = []
         self.t0 = time.monotonic()
@@ -96,7 +100,8 @@ class PDRouter:
         self.st = None  # the self-test's request (PDReq) while it runs
         self.st_result = None
         self.counters = collections.Counter()
-        self.samples = {k: collections.deque(maxlen=4096) for k in ("ready_to_import_ms", "export_ms", "backlog_ms")}
+        self.samples = {k: collections.deque(maxlen=4096) for k in ("ready_to_import_ms", "export_ms", "written_ms",
+                                                                     "backlog_ms")}
 
     # ------------------------------------------------------------------ spawn plumbing
     def pools(self, replica_cls) -> list:
@@ -266,11 +271,21 @@ class PDRouter:
             if not ok or R.cancelling:
                 self._settle(R)
                 continue
-            spec = selftest_pd.corrupt_spec(self.stub) if R.selftest else None
-            if spec is not None:  # TEST-ONLY: flip one byte of the record once every slice is complete
-                self._when_written(R, lambda R=R, spec=spec: self._corrupt_then_import(R, spec))
-                continue
-            self._import(R)
+            R.writing = True  # plan 31: the copies may still land; import (or free) once every slice shows TAIL
+            self._when_written(R, lambda R=R: self._written(R))
+
+    def _written(self, R: PDReq) -> None:
+        """Plan 31: every slice of R's record shows TAIL: the import (none when cancelled meanwhile: its extent is
+        freed now that no rank writes it)."""
+        R.writing = False
+        if R.t_export is not None:
+            self.samples["written_ms"].append(1e3 * (time.monotonic() - R.t_export))
+        if R.cancelling:
+            return self._settle(R)
+        spec = selftest_pd.corrupt_spec(self.stub) if R.selftest else None
+        if spec is not None:  # TEST-ONLY: flip one byte of the record (every slice is complete)
+            return self._corrupt_then_import(R, spec)
+        self._import(R)
 
     def _import(self, R: PDReq) -> None:
         R.d = "queued"
@@ -402,6 +417,8 @@ class PDRouter:
 
     def _releasable(self, R: PDReq) -> bool:
         """No rank will start touching R's extent any more (its last accesses may still be landing: `_quiet`)."""
+        if R.writing:  # plan 31: between P's report and TAIL (the import, or a cancel's free, follows)
+            return False
         if R.d is None:  # never sent to D: free once P is done with it (its export, if any, completes on P)
             return R.p == "done" or (R.cancelling and not R.export_sent)
         return R.d in ("running", "done")

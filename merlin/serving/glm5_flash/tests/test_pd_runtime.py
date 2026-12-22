@@ -729,8 +729,8 @@ class _Svc:
 class _PD:
     """The two pools and the real router in one process."""
 
-    def __init__(self, monkeypatch, world=4, tp=1, mtp=3, arena_mb=64):
-        for k, v in STUB_FAST.items():
+    def __init__(self, monkeypatch, world=4, tp=1, mtp=3, arena_mb=64, stub_env=None):
+        for k, v in {**STUB_FAST, **(stub_env or {})}.items():
             monkeypatch.setenv(k, v)
         monkeypatch.setenv("GLM_PD_ARENA_MB", str(arena_mb))
         self.svc = _Svc()
@@ -865,9 +865,10 @@ def test_debug_place_pins_both_pools_groups(monkeypatch):
 def test_packed_decode_rows_through_the_router(monkeypatch):
     """Plan 11's decode layout (16 / 24 / 32 rows, 8 seats per group) behind the router: six requests pinned to decode
     group 0 end at different times from the middle slots; each streams the colocated stub's tokens, and the decode
-    pool's rows went from 24 to the live count's 16 (a repack)."""
+    pool's rows went from 24 to the live count's 16 (a repack). (Plan 31: a D iteration takes 2 ms here, so the
+    imports, which follow each record's TAIL a poll or two after P's report, find the earlier requests still live.)"""
     monkeypatch.setitem(S.PROFILES, PDD, dataclasses.replace(S.PROFILES[PDD], rows_per_group=8, **PLAN11))
-    pd = _PD(monkeypatch)
+    pd = _PD(monkeypatch, stub_env={"GLM_STUB_DECODE_MS": "2"})
     reqs = [(prompt(3000, 60 + i), n) for i, n in enumerate([120, 30, 120, 40, 120, 120])]
 
     async def go():
@@ -1204,8 +1205,9 @@ def test_streamed_decode_seats_in_flight_and_drains_only_for_the_join():
 def test_streamed_handoff_under_running_iterations_in_process(monkeypatch):
     """Stage 3 end to end in-process (the real router, both pools' schedulers and RankXfer on stub engines): B's record
     streams into D one piece per D step while A's iterations run, for exactly its piece count, and B joins after its
-    last piece with the stub's tokens; C, cancelled while it streams, leaves no seat and no extent behind."""
-    pd = _PD(monkeypatch, arena_mb=128)
+    last piece with the stub's tokens; C, cancelled while it streams, leaves no seat and no extent behind. (Plan 31: a D
+    iteration takes 1 ms here, so A still decodes when B's import follows its record's TAIL.)"""
+    pd = _PD(monkeypatch, arena_mb=128, stub_env={"GLM_STUB_DECODE_MS": "1"})
     a, b, c = prompt(3000, 1), prompt(40000, 2), prompt(40000, 3)
     calls = collections.defaultdict(list)  # rid -> (D rank, in_flight) per pump that ran one of its pieces
     for x in pd.D.ranks:
@@ -1241,7 +1243,8 @@ def test_streamed_handoff_under_running_iterations_in_process(monkeypatch):
     for x in pd.D.ranks:  # every rank ran B's pieces in the same steps, each under A's iteration in flight
         assert [f for r, f in calls[rb] if r is x] == [True] * total
     assert pd.svc.released[rc] is False and pd.quiet() and not any(x.sched.seating for x in pd.D.ranks)
-    assert [t[3] for x in pd.P.ranks for t in x.xfer.times if t[:2] == ("export", rb)] == [13]  # P: 10 + 3
+    assert [t[3] for x in pd.P.ranks for t in x.xfer.times if t[:2] == ("export", rb)] == [1]  # P (plan 31): one
+    # wave, launched and handed to the helper thread at the export event
 
 
 class _FakeXfer:
@@ -1368,3 +1371,221 @@ def test_threaded_import_cancel_mid_piece_frees_cleanly(monkeypatch):
     assert len(x.launches) == 1 and not imp.done  # (nothing more is issued or landed)
     rx._pool.shutdown()
     a.close()
+
+
+# ---------------------------------------------------------------------------------------------- plan 31: threaded export
+def test_threaded_export_plan_is_one_split_for_the_pool():
+    """Plan 31: a request's export is one (waves, units per wave) pair for the whole pool (every rank launches wave i
+    at the same event or pump), every rank's every wave holds at most EXPORT_CAP bytes of gather outputs (the rings
+    and KDA state in the last), and only a record past the cap takes more than one wave (TP8 x CP8, GLM's geometry)."""
+    from merlin.serving.glm5_flash.service import pd_handoff as H
+
+    g = H.Geometry.glm()
+    unit, tail = pd_xfer.GATHER_PAGES * g.page_bytes, g.ring_bytes + g.kda_bytes
+    x = types.SimpleNamespace(tp=8, cp=8, rec=types.SimpleNamespace(export_unit_bytes=lambda: (unit, tail)))
+    x.pieces = types.MethodType(pd_xfer.RankXfer.pieces, x)
+    for n in (1, 2047, 98302, 131070, 399322, 622590, 622594, 655358, 990014, 1048000):
+        waves, per = pd_xfer.RankXfer.export_plan(x, n)
+        k = -(-n // pd_xfer.PAGE)
+        units = [-(-len(pd_xfer.own_pages(k, 8, 8, t)) // pd_xfer.GATHER_PAGES) for t in range(8)]
+        assert waves * per >= max(units) and (waves - 1) * per < max(units), (n, waves, per)
+        for u in units:  # every rank's waves (its units split at the pool's boundaries)
+            sizes = [min(per, max(0, u - i * per)) * unit for i in range(waves)]
+            sizes[-1] += tail
+            assert max(sizes) <= pd_xfer.EXPORT_CAP, (n, sizes)
+        assert (waves == 1) == (max(units) * unit + tail <= pd_xfer.EXPORT_CAP), (n, waves)
+    assert pd_xfer.RankXfer.export_plan(x, 131070) == (1, 4)  # the mean request: one wave at its event
+    assert pd_xfer.RankXfer.export_plan(x, 990014) == (2, 16)  # a 990k record: 2 waves of ~0.8 GiB (j79)
+
+
+def _xfer_pair(cps, ar):
+    """Two prefill ranks (TP ranks 0 and 1 of one CP-2 group) over CPU pools (the device record's regions, eager), as
+    RankXfer streams them, each with its own fake scheduler that records the events it is handed."""
+    out = []
+    for t in range(2):
+        eng = _shell(cps, t=t)
+        x = pd_xfer.RankXfer(eng, eng.ecfg, t, lambda *_: None, arenas=[ar])
+        ev = []
+        x.stream(types.SimpleNamespace(role="prefill", dp=1, apply_events=ev.extend))
+        out.append((x, ev))
+    return out
+
+
+@pytest.mark.parametrize("n_logical, waves", [(2, 1), (5, 2)])
+def test_threaded_export_is_bitwise_and_lockstep_per_wave(monkeypatch, n_logical, waves):
+    """Plan 31 on CPU pools: the threaded export of a record equals the blocking export bit for bit on every rank; a
+    one-wave record completes at its event (the scheduler frees the slot there), a longer one returns False, launches
+    one wave per pump on every rank alike (TP rank 0 holds 3 pages, rank 1 two: rank 1's last wave is the tail alone)
+    and completes with "pd_export_done" after its last; the outputs in flight never pass EXPORT_CAP (the cap of one
+    wave here: the next wave waits for the previous copy), and the main thread drops every output at its join."""
+    import torch
+
+    ar = pd_xfer.Arena.create(8 << 20 << 4, "pd_test_threaded")
+    try:
+        (x0, ev0), (x1, ev1) = _xfer_pair(11, ar)
+        unit, tail = x0.rec.export_unit_bytes()
+        monkeypatch.setattr(pd_xfer, "EXPORT_CAP", unit + tail)  # (one unit and the tail per wave)
+        n = (n_logical - 1) * pd_xfer.PAGE + 5
+        geom = pd_xfer.geometry_of(x0.eng, x0.eng.ecfg)
+        sb = pd_xfer.slice_bytes(geom, n)
+        xd = pd_xfer.Extent(0, 0, sb, 2).to_dict()
+        s = types.SimpleNamespace(rid=9, group=0, slot=1, base=0, pre=n)
+        peak = []
+        orig = pd_xfer.RankXfer._wave
+
+        def wave(self, e):
+            orig(self, e)
+            peak.append(sum(f["bytes"] for f in self.flight))
+
+        monkeypatch.setattr(pd_xfer.RankXfer, "_wave", wave)
+        got = [x._export_begin(s, xd, None) for x, _ in ((x0, ev0), (x1, ev1))]
+        assert got == ([None, None] if waves == 1 else [False, False]) and x0.export_plan(n) == x1.export_plan(n)
+        pumps = 0
+        while not (ev0 and ev1) and waves > 1:
+            assert x0.pump(True) and x1.pump(True)
+            pumps += 1
+            assert (ev0 == [("pd_export_done", 9)]) == (ev1 == [("pd_export_done", 9)]) == (pumps == waves - 1)
+        assert pumps == waves - 1 and max(peak) <= pd_xfer.EXPORT_CAP
+        for x, _ in ((x0, ev0), (x1, ev1)):
+            x.drain()
+            assert not x.flight and x.stats["export_waves"] == waves and x.export_log[-1]["waves"] == waves
+            off = x._slice(xd)[1]
+            ref = pd_xfer.Arena.create(sb, "pd_test_ref")
+            try:
+                want = x.rec.write(ref, 0, sb, s, True)  # the blocking export (plan 12's Exporter) of the same state
+                assert x.rec.received(ar, off) == want and ar.get(off + pd_xfer.C_TAIL) == 1
+                assert ar.get(off + pd_xfer.C_PAGES) == len(x.rec.pages(0, n))
+            finally:
+                ref.close()
+        assert torch.is_tensor(x0.eng.lat[1])  # (the pools themselves untouched by the export)
+    finally:
+        ar.close()
+
+
+def test_router_imports_on_tail_and_frees_only_quiet_extents(monkeypatch):
+    """Plan 31 through the real router and both pools in-process, every P copy slowed (the helper sleeps before it
+    writes): P reports requests exported before their records are complete; the import goes out only once every slice
+    shows TAIL; no extent is ever freed before every written slice shows TAIL and every read slice DONE (checked at
+    every free: the step-2 KILL line's race); a request cancelled while its copy runs gets no import and its extent is
+    freed after TAIL; the tokens equal the colocated stub's and both pools end quiet."""
+    orig_copy = pd_xfer.copy_wave
+
+    def slow_copy(rec, slc, ctx, gathered, clock=time.perf_counter):
+        time.sleep(0.03)
+        return orig_copy(rec, slc, ctx, gathered, clock)
+
+    monkeypatch.setattr(pd_xfer, "copy_wave", slow_copy)
+    pd = _PD(monkeypatch, arena_mb=128, stub_env={"GLM_STUB_DECODE_MS": "1"})
+    r = pd.router
+    early, bad, imports, cancel_at_export = [], [], [], set()
+    orig_exported, orig_import = r._p_pd_exported, r._import
+
+    def exported(items):
+        for rid, ok in items:
+            R = r.reqs.get(rid)
+            if ok and R is not None and R.ext is not None and not pd_xfer.extent_written(r.arenas[R.ext.arena], R.ext,
+                                                                                         rid):
+                early.append(rid)
+        orig_exported(items)
+        for rid, ok in items:
+            if rid in cancel_at_export:
+                r.cancel(rid)  # (while its copy runs: writing)
+
+    def imp(R):
+        if not pd_xfer.extent_written(r.arenas[R.ext.arena], R.ext, R.rid):
+            bad.append(("import before TAIL", R.rid))
+        imports.append(R.rid)
+        return orig_import(R)
+
+    r._p_pd_exported, r._import = exported, imp
+    for k, al in enumerate(r.allocs):
+        def free(off, k=k, orig=al.free):
+            a = r.arenas[k]
+            for R in [R for R in r.reqs.values() if R.ext is not None and (R.ext.arena, R.ext.offset) == (k, off)]:
+                for t in range(R.ext.ranks):
+                    o = R.ext.slice_off(t)
+                    if R.export_sent and (a.get(o + pd_xfer.H_RID) != R.rid or a.get(o + pd_xfer.C_TAIL) != 1):
+                        bad.append(("freed before TAIL", R.rid, t))
+                    if R.seated and a.get(o + pd_xfer.C_DONE) != 1:
+                        bad.append(("freed before DONE", R.rid, t))
+            return orig(off)
+
+        al.free = free
+    a, b, c = prompt(3000, 21), prompt(9000, 22), prompt(40000, 23)
+
+    async def go():
+        pd.ready()
+        await pd.run(lambda: pd.svc.ready)
+        rb = pd.submit(b, 24)
+        cancel_at_export.add(rb)
+        ra = pd.submit(a, 48)
+        rc = pd.submit(c, 16)
+        await pd.run(pd.done(ra, rb, rc))
+        await pd.run(pd.quiet)
+        return ra, rb, rc
+
+    ra, rb, rc = asyncio.run(go())
+    assert not bad, bad
+    assert {ra, rc} <= set(early) and rb in early  # (reported before TAIL: the slow copies)
+    assert ra in imports and rc in imports and rb not in imports  # (cancelled while writing: no import)
+    assert [t for t, _ in pd.svc.tokens[ra]] == stub_out(a, 48) and [t for t, _ in pd.svc.tokens[rc]] == stub_out(c, 16)
+    assert pd.svc.released[rb] is False and pd.quiet() and r.stats()["latency_ms"]["written_ms"]["n"] >= 3
+
+
+def test_threaded_export_launched_ahead_at_the_pump(monkeypatch):
+    """Plan 31 step 2b on CPU pools: a prefilled request of the rank's group (the scheduler's `ready`) has its record's
+    gathers launched at the pump, before its event; the event then launches nothing (it waits and hands off), completes
+    the request (None) and the record equals the blocking export bit for bit; a request that leaves `ready` without its
+    event has its outputs dropped at the next pump; past EXPORT_CAP the pump launches nothing and the event does."""
+    ar = pd_xfer.Arena.create(8 << 20 << 4, "pd_test_ahead")
+    try:
+        (x0, _), (x1, _) = _xfer_pair(13, ar)
+        n = pd_xfer.PAGE + 5  # 2 logical pages: one each on TP ranks 0 and 1, one wave
+        geom = pd_xfer.geometry_of(x0.eng, x0.eng.ecfg)
+        sb = pd_xfer.slice_bytes(geom, n)
+        calls = collections.Counter()
+        for x in (x0, x1):
+            orig = x.rec.export_gather
+
+            def gather(*a, x=x, orig=orig):
+                calls[x.t] += 1
+                return orig(*a)
+
+            x.rec.export_gather = gather
+
+        def check(x, s, xd):
+            x.drain()
+            ar_, off = x._slice(xd)
+            ref = pd_xfer.Arena.create(sb, "pd_test_ahead_ref")
+            try:
+                assert x.rec.received(ar_, off) == x.rec.write(ref, 0, sb, s, True) and ar_.get(off + pd_xfer.C_TAIL) == 1
+            finally:
+                ref.close()
+
+        for rid, cap in ((9, None), (11, 0)):
+            if cap is not None:
+                monkeypatch.setattr(pd_xfer, "EXPORT_CAP", cap)  # (nothing fits: the event launches)
+            s = types.SimpleNamespace(rid=rid, group=0, slot=1, base=0, pre=n)
+            xd = pd_xfer.Extent(0, 0, sb, 2).to_dict()
+            calls.clear()
+            for x in (x0, x1):
+                x.sched.ready = {rid: s}
+                x.pump(True)
+                assert (rid in x.early) == (cap is None) and calls[x.t] == (cap is None)
+            for x in (x0, x1):
+                assert x._export_begin(s, xd, None) is None and calls[x.t] == 1  # (once in all: ahead, or at the event)
+                assert rid not in x.early
+                x.sched.ready = {}
+                check(x, s, xd)
+                assert (x.export_log[-1]["ahead_s"] > 0) == (cap is None) and x.export_log[-1]["rid"] == rid
+        monkeypatch.setattr(pd_xfer, "EXPORT_CAP", 1 << 30)
+        s = types.SimpleNamespace(rid=10, group=0, slot=1, base=0, pre=n)  # launched ahead, then cancelled
+        for x in (x0, x1):
+            x.sched.ready = {10: s}
+            x.pump(True)
+            assert 10 in x.early and x._held() > 0
+            x.sched.ready = {}
+            x.pump(True)
+            assert not x.early and x._held() == 0
+    finally:
+        ar.close()
