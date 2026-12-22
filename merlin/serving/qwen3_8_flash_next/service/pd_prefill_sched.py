@@ -46,7 +46,7 @@ snapshots, host tier and isolation fan-out logic, unchanged (subclass), on plan 
 - **Rank spread** (stats `rank_spread`): every RANK_GATHER_EVERY carrying steps one gloo all_gather of every rank's
   per-step rows (prefill_windows wall, step wall, CPU, GC): per step the min / median / max wall over the pool's ranks
   and the slowest rank.
-- **Region timeline** (stats `region_trace`, one step in REGION_TRACE_EVERY, FLASHNEXT_PD_REGION_TRACE_EVERY): the
+- **Region timeline** (stats `region_trace`, one step in `REGION_TRACE_EVERY`): the
   leader's per-region launch start / end and wait start / end in ms from the prefill_windows call (Engine.
   region_trace).
 - **Host cap** (record op `host_cap`, sent once by the router before the first request: the supervisor's RAM guard,
@@ -148,7 +148,7 @@ TRACE_FIELDS = ("step", "t", "rows", "segs", "reqs", "windows", "ctx_max", "ctx_
                 # (pd_rank.timed_parse: the payloads parsed since the previous row, this step's included)
                 "rewalk_n", "rewalk_ms", "rematch_ms", "phash_ms", "keys_ms", "place_ms", "path_ms", "parse_ms")
 # one step in REGION_TRACE_EVERY (0: never): the leader's per-region launch start / end and wait start / end
-REGION_TRACE_EVERY = int(os.environ.get("FLASHNEXT_PD_REGION_TRACE_EVERY", "") or 50)
+REGION_TRACE_EVERY = 50
 RANK_GATHER_EVERY = 16  # carrying steps per gather of every rank's rows (one gloo all_gather of 16 x 25 floats)
 # gc_full: the rank's full collections since start (GcMeter), equal on every rank when they collect in step
 # (pd_rank.SyncGc): rank_spread's gc_full_agree. build_ms: prefill_windows' host input build before the first target
@@ -600,6 +600,15 @@ class PDPrefillScheduler(AgentXScheduler):
                         self.codec_ctl["applied"].append(dict(step=self.step_no, **r))
             else:
                 raise ValueError(f"prefill pool: unexpected record op {op!r}")
+        # If any cancelled request still has queued async-restore slices in the stager, drain the stager
+        # before releasing its device KV blocks and state slot so queued scatters cannot overwrite a
+        # newly admitted request that reuses those blocks/slot in the same step.
+        if self.stager is not None and self.restoring:
+            cancelling = {rec["rid"] for rec in base if rec["op"] == "cancel"}
+            if cancelling & self.restoring.keys():
+                self.stager.drain()
+                for rid in cancelling:
+                    self.restoring.pop(rid, None)
         cancelled = super().apply(base)
         if cancelled:
             gone = set(cancelled)

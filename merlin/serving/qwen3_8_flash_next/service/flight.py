@@ -62,9 +62,10 @@ class FlightRecorder:
         slot.pid = os.getpid()
 
     def _e(self, s: str, n: int) -> bytes:
-        b = self._enc.get(s)
+        key = (s, n)
+        b = self._enc.get(key)
         if b is None:
-            b = self._enc[s] = _b(s, n)
+            b = self._enc[key] = _b(s, n)
         return b
 
     def step(self, n: int, stage: str = "step", note: str = "") -> None:
@@ -90,7 +91,10 @@ class FlightRecorder:
 
     def wait_begin(self, phase: str, what: str) -> None:
         s = self.s
-        s.wait, s.t_wait0, s.t_wait1 = self._e(f"{phase}:{what}", 32), time.time(), 0.0
+        # Clear t_wait1 before updating t_wait0 so a concurrent reader never observes t_wait0 > t_wait1 > 0.
+        s.wait = self._e(f"{phase}:{what}", 32)
+        s.t_wait1 = 0.0
+        s.t_wait0 = time.time()
 
     def wait_end(self) -> None:
         self.s.t_wait1 = time.time()
@@ -127,12 +131,13 @@ def read_slot(s: FlightSlot, now: float | None = None) -> dict:
     def age(t):
         return None if not t else round(now - t, 3)
 
-    waiting = bool(s.t_wait0) and not s.t_wait1
+    t_wait0, t_wait1 = s.t_wait0, s.t_wait1
+    waiting = bool(t_wait0) and not t_wait1
+    wait_s = (round(now - t_wait0, 3) if waiting else
+              round(max(0.0, t_wait1 - t_wait0), 3) if t_wait0 and t_wait1 else None)
     return dict(pid=s.pid, step=s.step, step_age_s=age(s.t_step), stage=_s(s.stage), stage_age_s=age(s.t_stage),
                 B=s.B, C=s.C, launches=s.launches, phase=_s(s.phase), k=s.k, region=_s(s.region),
-                launch_age_s=age(s.t_launch), wait=_s(s.wait), waiting=waiting,
-                wait_s=(round(now - s.t_wait0, 3) if waiting else
-                        round(s.t_wait1 - s.t_wait0, 3) if s.t_wait0 and s.t_wait1 else None),
+                launch_age_s=age(s.t_launch), wait=_s(s.wait), waiting=waiting, wait_s=wait_s,
                 note=_s(s.note))
 
 
@@ -166,6 +171,8 @@ def register_stack_dump(log_dir, pool: str, rank: int) -> Path | None:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {STACK_SIGNAL})
         faulthandler.register(STACK_SIGNAL, file=f, all_threads=True, chain=False)
     except (OSError, ValueError, RuntimeError, AttributeError):
+        if p is not None:
+            f.close()
         signal.signal(STACK_SIGNAL, signal.SIG_IGN)
         return None
     if p is not None:
@@ -193,11 +200,18 @@ def dump_stacks(log_dir, ranks, reason: str, *, wait_s: float = FAULTHANDLER_WAI
         except (OSError, ProcessLookupError) as e:
             sizes[(pool, rank)] = None
             out["ranks"].append(dict(pool=pool, rank=rank, pid=pid, error=f"{type(e).__name__}: {e}"))
-    end = time.monotonic() + wait_s
+    end = time.monotonic() + max(0.0, wait_s)
     grown = {}
-    while time.monotonic() < end:
-        grown = {k: (files[k].stat().st_size - s0) for k, s0 in sizes.items() if s0 is not None}
-        if grown and all(v > 0 for v in grown.values()):
+    while True:
+        grown = {}
+        for k, s0 in sizes.items():
+            if s0 is None:
+                continue
+            try:
+                grown[k] = files[k].stat().st_size - s0
+            except OSError:
+                grown[k] = 0
+        if (grown and all(v > 0 for v in grown.values())) or time.monotonic() >= end:
             break
         time.sleep(0.05)
     spy = {}
@@ -205,6 +219,7 @@ def dump_stacks(log_dir, ranks, reason: str, *, wait_s: float = FAULTHANDLER_WAI
         procs = {}
         for pool, rank, pid in ranks:
             p = Path(log_dir) / STACKS_DIR / f"pyspy_{pool}_r{rank}.txt"
+            fo = None
             try:
                 fo = open(p, "a")  # noqa: SIM115 - closed below
                 fo.write(f"\n=== py-spy dump: {reason} (unix {time.time():.3f}) ===\n")
@@ -212,6 +227,8 @@ def dump_stacks(log_dir, ranks, reason: str, *, wait_s: float = FAULTHANDLER_WAI
                 procs[(pool, rank)] = (subprocess.Popen(["py-spy", "dump", "--pid", str(pid)], stdout=fo,
                                                         stderr=subprocess.STDOUT), fo)
             except OSError as e:
+                if fo is not None:
+                    fo.close()
                 spy[(pool, rank)] = f"{type(e).__name__}: {e}"
         deadline = time.monotonic() + pyspy_budget_s
         for key, (pr, fo) in procs.items():
