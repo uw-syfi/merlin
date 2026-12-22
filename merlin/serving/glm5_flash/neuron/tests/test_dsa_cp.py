@@ -827,7 +827,8 @@ def test_union_t_case_takes_the_engine_route(overrides, monkeypatch, T):
         gather = lambda t: list(cpu.ag(r)(t.unsqueeze(0)).unbind(0))  # noqa: E731
         total = lambda t: cpu.ag(r)(t.unsqueeze(0)).sum(0)  # noqa: E731
         err = selftest.union_t_case_run(T, C, W, r, own.tolist(), w, w, lambda f: f, torch.device("cpu"),
-                                        logs[r].append, coll.ag(r), coll.rs(r), gather, total)
+                                        logs[r].append, coll.ag(r), coll.rs(r), gather, total,
+                                        debug=True)  # (plan 15: the debug sub-runs are Profile.union_debug's)
         case_rec = list(rec[r])
         rec[r].clear()
         x, c, slots, base, start, nv = selftest.t512_union_case_inputs(C, W, r, 36000 + C + T, n_valid=T - 14, T=T)

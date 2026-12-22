@@ -10,6 +10,11 @@ the fused front replaced by a recording torch equivalent.
   the served y is bitwise the debug run's, and the flag is restored.
 - A fused front that swaps one selected pool of rank 3's first own row for an unselected one fails rank 3 (inf) and
   only rank 3 (the others' rows are right; their y follows the gathered mask they were given); at T 1024 (nr 128).
+  Both with the debug sub-runs (`debug=True`: Profile.union_debug's form).
+- Served-only (plan 15: Profile.union_debug off, every served profile): the fused front's served run alone, one front
+  and one prep per rank; every rank within TOL, and the served check's log (the ranks' y digests, gathered over the
+  threads in place of the replica's gloo world, agree at every TP position of the 1 DP group; finite; at most 20% of
+  the rows off the fp32 reference by more than 0.2).
 The threads share dsa's module flag (a device rank is its own process): the case reads it before its first collective,
 so every rank restores the served value."""
 
@@ -25,8 +30,8 @@ from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import (W, _Coll, _run_r
                                                                 _weights, overrides)
 
 
-@pytest.mark.parametrize("fault,T", [(None, 2048), ("front", 1024)])
-def test_union_seg_case_route_and_verdict(overrides, monkeypatch, fault, T):  # noqa: F811 (the imported fixture)
+@pytest.mark.parametrize("fault,T,debug", [(None, 2048, True), ("front", 1024, True), (None, 2048, False)])
+def test_union_seg_case_route_and_verdict(overrides, monkeypatch, fault, T, debug):  # noqa: F811 (imported fixture)
     from merlin.serving.glm5_flash.service import selftest
 
     C = 32768
@@ -63,6 +68,17 @@ def test_union_seg_case_route_and_verdict(overrides, monkeypatch, fault, T):  # 
                         lambda *a, **k: rec[tl.r].append(("prep_t_seg",)) or real_prep(*a, **k))
     coll, cpu = _Coll(W), _Coll(W)
     logs = [[] for _ in range(W)]
+    if not debug:  # plan 15: the served-only check gathers every rank's y digest (the replica's gloo world on device)
+        box, bar = [None] * W, threading.Barrier(W)
+
+        def world_gather(v):
+            box[tl.r] = v
+            bar.wait()
+            out = list(box)
+            bar.wait()
+            return out
+
+        monkeypatch.setattr(selftest, "_world_gather", world_gather)
 
     def one(r):
         tl.r = r
@@ -70,11 +86,19 @@ def test_union_seg_case_route_and_verdict(overrides, monkeypatch, fault, T):  # 
         gather = lambda t: list(cpu.ag(r)(t.unsqueeze(0)).unbind(0))  # noqa: E731
         total = lambda t: cpu.ag(r)(t.unsqueeze(0)).sum(0)  # noqa: E731
         return selftest.union_seg_case_run(T, C, W, r, dsa.split_rows(T, W, r), w, w, lambda f: f,
-                                           torch.device("cpu"), logs[r].append, coll.ag(r), coll.rs(r), gather, total)
+                                           torch.device("cpu"), logs[r].append, coll.ag(r), coll.rs(r), gather, total,
+                                           debug=debug)
 
     errs = _run_ranks(one)
     print(errs, *logs[3], sep="\n")
     assert dsa.PREFILL_FRONT_LONG  # restored after the torch front's instantiation
+    if not debug:  # plan 15 (Profile.union_debug off, as served): the fused front's served run alone, one prep
+        assert all(rec[r] == [("front", nr, True), ("prep_t_seg",)] for r in range(W)), rec
+        assert all(e <= selftest.TOL for e in errs), (errs, logs[0])
+        for lg in logs:
+            assert any("served only: Profile.union_debug off" in ln and "across 1 DP groups at every TP position True"
+                       in ln and "finite True" in ln and "bound 20%: ok" in ln for ln in lg), lg
+        return
     for r in range(W):  # fused debug, fused served, torch front: one segmented prep each, the fused front twice
         assert rec[r] == [("front", nr, True), ("prep_t_seg",)] * 2 + [("prep_t_seg",)], (r, rec[r])
     if fault is None:
