@@ -319,3 +319,109 @@ def test_record_hashes_bytes(tmp_path, monkeypatch):
     raw, want = asyncio.run(put("1"))
     assert raw == append_ph(want, block_hashes(ids)) and strip_ph(raw) == want
     assert json.loads(raw)["ph"] == prefix_hashes(ids) and len(json.loads(raw)["ph"]) == 70
+
+
+def test_tool_call_string_arguments_render_and_prefix_cache_equivalence(tmp_path):
+    """Issue #169: OpenAI wire-format string `tool_calls[].function.arguments` normalizes to dict in the tokenizer
+    thread so Qwen's `tool_call.arguments|items` template renders identically to dict arguments with unchanged turn-2
+    prefix-cache hit depth."""
+    from concurrent.futures import Future
+
+    import jinja2
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+    import pytest
+
+    from merlin.serving.qwen3_8_flash_next.service.protocol import InvalidRequest, normalize_tool_call_arguments
+    from merlin.serving.qwen3_8_flash_next.service import tokenize_memo as TM
+
+    # Minimal Qwen-style template exercising `tool_call.arguments|items` (raises TypeError on str).
+    tmpl = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m.role }}\n"
+        "{%- if m.content %}{{ m.content }}{% endif -%}"
+        "{%- if m.tool_calls -%}"
+        "{%- for tc in m.tool_calls -%}"
+        "{%- set f = tc.function if tc.function is defined else tc -%}"
+        "<tool_call><function={{ f.name }}>"
+        "{%- for k, v in f.arguments|items %}<parameter={{ k }}>{{ v }}</parameter>{% endfor -%}"
+        "</function></tool_call>"
+        "{%- endfor -%}"
+        "{%- endif -%}"
+        "<|im_end|>\n"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt %}<|im_start|>assistant\n{% endif -%}"
+    )
+
+    class _JinjaTok:
+        def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=True, **kw):
+            text = tmpl.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt)
+            return list(text.encode("utf-8")) if tokenize else text
+
+    fe = frontend(tmp_path)
+    fut: Future = Future()
+    fut.set_result(None)
+    fe.tok_loaded = fut
+    fe.tok_pool.put(_JinjaTok())
+
+    # Long enough user turn to span multiple 32-token blocks so prefix-cache hit depth on turn 2 is non-zero.
+    user_turn = {"role": "user", "content": "Read README.md and summarize all sections carefully. " * 6}
+    turn1_body = json.dumps({"messages": [user_turn], "max_completion_tokens": 8}).encode()
+    _, ids_t1, hashes_t1 = fe._tokenize(turn1_body)
+    assert len(hashes_t1) >= 8
+
+    # 3-turn tool conversation: string arguments (OpenAI wire format) vs dict arguments.
+    msgs_str = [
+        user_turn,
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "call_1", "type": "function",
+                         "function": {"name": "read_file", "arguments": '{"path": "README.md", "limit": 50}'}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "# Merlin\nFast Trainium serving."},
+    ]
+    msgs_dict = [
+        user_turn,
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "call_1", "type": "function",
+                         "function": {"name": "read_file", "arguments": {"path": "README.md", "limit": 50}}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "# Merlin\nFast Trainium serving."},
+    ]
+    orig_args_ref = msgs_str[1]["tool_calls"][0]["function"]["arguments"]
+
+    req_s, ids_s, hashes_s = fe._tokenize(json.dumps({"messages": msgs_str, "max_completion_tokens": 8}).encode())
+    req_d, ids_d, hashes_d = fe._tokenize(json.dumps({"messages": msgs_dict, "max_completion_tokens": 8}).encode())
+    assert ids_s == ids_d
+    assert hashes_s == hashes_d
+    # Turn-2 prefix-cache hit depth against turn 1 is identical.
+    hit_s = sum(1 for a, b in zip(hashes_t1, hashes_s) if a == b)
+    hit_d = sum(1 for a, b in zip(hashes_t1, hashes_d) if a == b)
+    assert hit_s == hit_d >= 8
+    # TokenizeMemo helpers also produce identical text and ids.
+    tok = _JinjaTok()
+    assert TM.render(tok, req_s) == TM.render(tok, req_d)
+    assert TM.full_ids(tok, req_s) == ids_d
+    # Caller dict was not mutated in place.
+    assert msgs_str[1]["tool_calls"][0]["function"]["arguments"] == orig_args_ref
+    assert isinstance(msgs_str[1]["tool_calls"][0]["function"]["arguments"], str)
+
+    # Empty/whitespace string arguments become {} (vLLM behavior).
+    empty_msgs = [
+        user_turn,
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "ping", "arguments": "  "}}]},
+        {"role": "tool", "tool_call_id": "c0", "content": "pong"},
+    ]
+    _, ids_empty, _ = fe._tokenize(json.dumps({"messages": empty_msgs, "max_completion_tokens": 4}).encode())
+    assert b"<function=ping></function>" in bytes(ids_empty)
+
+    # Malformed JSON or non-dict JSON strings pass through unchanged -> 400 chat template failed.
+    for bad in ("{not valid json", "[1, 2, 3]"):
+        bad_msgs = [
+            user_turn,
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "cb", "type": "function", "function": {"name": "f", "arguments": bad}}]},
+        ]
+        norm = normalize_tool_call_arguments(bad_msgs)
+        assert norm is bad_msgs  # zero-copy passthrough
+        with pytest.raises(InvalidRequest) as exc:
+            fe._tokenize(json.dumps({"messages": bad_msgs, "max_completion_tokens": 4}).encode())
+        assert exc.value.status == 400 and "chat template failed" in exc.value.message
+        assert jinja2  # keep import used
