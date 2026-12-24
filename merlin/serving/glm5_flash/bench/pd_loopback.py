@@ -1,33 +1,43 @@
-"""glm-agentx-uc-c32 plan 15 stage 2: the P/D hand-off loopback (one command job, 32 cores).
+"""glm-agentx-uc-c32 plan 15 stages 2-3: the P/D hand-off loopback (one command job, 32 cores).
 
-One 32-rank AGENTX_UC_C32 engine (the colocated profile: its NEFFs, its TP8 groups and its world-32 EP group; no new
-collective group) plays both pools in lockstep phases. A phase is one worker.serve_spec loop on every rank over a fresh
-scheduler of the service's own classes (pd_sched.scheduler_class): P (PrefillScheduler, the colocated prefix config)
-prefills and exports each record through pd_xfer.RankXfer into two memfd arenas (one per NUMA node, prefaulted from
-that node's CPUs); D (DecodeScheduler) imports records into the same or other DP groups and decodes; C
-(ReplicaScheduler) is the colocated control. Rank 0's link to its worker.Leader is the router (plan 12's
-ExtentAllocator). Every hand-off carries per-slice blake2b-16 digests (P's record, D's received bytes, D's readback of
-its pools): a difference exits every rank with 123. Startup mirrors worker.main, with the hand-off regions compiled
-and round-tripped bit for bit (pd_xfer.warm) before the warm-up. Ranks are placed by the pools' numa_place
-(pd_roles.place_rank); the supervisor, its sampler and the ranks stay off plan 12's CAP CPUs.
+Stage 3 (job 2): first the P-POOL CHECK, then the loopback.
+- P-pool check (the lead's frozen condition on the 156-page arena): 32 ranks start the prefill pool's profile
+  (AGENTX_UC_C32_PD_P) as worker.main starts a pool rank (the self-test, the hand-off regions with the import staging
+  freed, the warm-up, the determinism cases); then the streamed export's most in-flight gather outputs (the pump's two
+  adjacent units, the largest pair) are held while the free-HBM probe runs. Line: >= 0.4 GiB free on every rank.
+- Loopback: one 32-rank AGENTX_UC_C32_COLO engine (the colocated replica: its NEFFs, its TP8 groups and its world-32 EP
+  group; no new collective group) plays both pools in lockstep phases. A phase is one worker.serve_spec loop on every
+  rank over a fresh scheduler of the service's own classes (pd_sched.scheduler_class) with the served hand-off attached
+  (pd_xfer.attach_rank: STREAMED since stage 3, its pieces between each step's launch and its read): P
+  (PrefillScheduler, the colocated prefix config) prefills and exports each record into two memfd arenas (one per NUMA
+  node, prefaulted from that node's CPUs); D (DecodeScheduler) imports records into the same or other DP groups and
+  decodes; C (ReplicaScheduler) is the colocated control. Rank 0's link to its worker.Leader is the router (plan 12's
+  ExtentAllocator). Every hand-off carries per-slice blake2b-16 digests (P's record, D's received bytes, D's readback of
+  its pools, checked at the streamed import's completion): a difference exits every rank with 123. Startup mirrors
+  worker.main, with the hand-off regions compiled and round-tripped bit for bit (pd_xfer.warm) before the warm-up.
+  Ranks are placed by the pools' numa_place (pd_roles.place_rank); the supervisor, its sampler and the ranks stay off
+  plan 12's CAP CPUs.
 
-Cases (plan 15's frozen stage-2 lines: 1a digests, 1b same group bitwise vs C, 1c cross group reported, L4-L7, timed):
+Cases (stage 2's frozen lines, again in stage 3: 1a digests, 1b same group bitwise vs C, 1c cross group reported,
+L4-L7; stage 3's timed line):
   L1 the P->D self-test prompt; L2 2k / 18k / 131k text; L3 a 3-turn session (P and C keep their prefix caches over
      the turns): P on all 4 groups at once (one request per group: block 0); D phases "id" (g -> g at a fresh slot and
      extent: 1b), "pair" (0<->1, 2<->3) and "cross" (0<->2, 1<->3) (1c); C on all 4 groups. The 131k prompts (and L4)
      are prefilled twice: P's record digests run to run (plan 19's union kernels; information).
   L4 the check's v400k_t1 (its pinned ~400k-token text and needle): P on group 1 -> D on group 3; C on group 3.
-  L5 3 records imported into group 0 (the first ends first), then one into group 1: its seat drains the pipeline and
+  L5 3 records imported into group 0 (the first ends first), then one into group 1: its join drains the pipeline and
      the fresh launch must hold group 0's other two requests in blocks 0-1.
   L6 an import queued and cancelled during decode, a max_tokens 1 request, a cancel mid-decode: D's slots and arena
      and the router's allocator return to their start values.
-  timed (not before --timed-not-before; plan 12's outside-load gate): cycles of one synchronous spec iteration
-     (worker.spec_full_plan, the 131k bucket) and two barriers, with (A) or without (B) a 131k-token record exported by
-     group a and imported by group b between them; ABBA twice per pair (0->1 same node, 0->2 cross node).
+  timed (not before --timed-not-before; the lead's gate ruling): windows of --iters pipelined spec iterations
+     (worker.spec_full_plan at the 131k bucket, each fed on device from the one before, as the served D loop's), with
+     (A) or without (B) one streamed import piece on every rank between each launch and the previous read (the served
+     pd_xfer.RankXfer._piece: a 131k-token record into request slot 4, restarted after its last piece); ABBA twice.
+     Line: the A - B iteration time <= +2 ms and <= +3%.
   L7 (last) one byte of a record flipped before its import: every rank exits 123.
 Outputs (--out, default $VIBESYS_ARTIFACTS_DIR): pd_loopback.json (verdicts and measurements), pd_loopback_rank0.json
-(rank 0's raw results), lb_r<NN>.log, outside.jsonl (1 s host samples). --dry: the CPU stub (8 ranks, TP 2) and short
-prompts, a CPU run of the script itself.
+(rank 0's raw results), pcheck.json (the P-pool check), lb_r<NN>.log / pc_r<NN>.log, outside.jsonl (1 s host
+samples). --dry: the CPU stub (8 ranks, TP 2) and short prompts, a CPU run of the script itself.
 """
 
 from __future__ import annotations
@@ -49,21 +59,23 @@ from merlin.serving.glm5_flash.bench import pd_xfer_probe as X
 
 MOD = "merlin.serving.glm5_flash.bench.pd_loopback"
 ROOT = Path(__file__).resolve().parents[4]
-PROFILE, PLACE_PROFILE = "AGENTX_UC_C32", "AGENTX_UC_C32_PD_D"  # the engine; the pools' placement
+PROFILE, PLACE_PROFILE = "AGENTX_UC_C32_COLO", "AGENTX_UC_C32_PD_D"  # the loopback's engine; its placement
+P_PROFILE = "AGENTX_UC_C32_PD_P"  # the P-pool check's (156-page arena; its own numa_place)
+PCHECK_LINE_GIB = 0.4  # the lead's frozen line: min free HBM per rank with the streamed-export buffers held
+INFL_LINE = (2.0, 3.0)  # the timed line: A - B iteration time <= 2 ms and <= 3 %
 COMM_PORT, EXEC_TIMEOUT = 62700, "600"  # NEURON_RT_EXEC_TIMEOUT: the lead's ruling (colocated groups only)
-MEAN_N = 131072  # the mean request: 64 pages, 8 per rank (plan 13's rung-B price)
-PRICE_MS = {"export": 77.5, "import": 61.2, "line": 173.3}  # 3.0 / 3.8 GB/s/rank; the line: 1.25 x their sum
+MEAN_N = 131072  # the mean request: 64 pages, 8 per rank (4 page pieces + the tail per import)
 GROUPS = (0, 1, 2, 3)
 PERMS = {"id": (0, 1, 2, 3), "pair": (1, 0, 3, 2), "cross": (2, 3, 0, 1)}  # D group of P group g
 CASES = (("L1", ("st",), 32, False), ("L2_2k", ("2k",), 64, False), ("L2_18k", ("18k",), 64, False),
          ("L2_131k", ("131k",), 64, True), ("L3", ("t1", "t2", "t3"), 32, False))
-TIMED_PAIRS, ORDER = ((0, 1), (0, 2)), "ABBAABBA"
-VALIDITY = ("plan 12's job-4 line: a timed window is VALID iff (1) its gate sample, the outside load (host /proc/stat "
+ORDER = "ABBACBBCCBBCABBA"  # A: pieces on every rank (the line); C: on DP group 1's ranks only (information); B: none
+VALIDITY = ("the lead's stage-3 ruling: a timed window is VALID iff its gate sample, the outside load (host /proc/stat "
             "user+nice+system+steal minus the job container's cgroup cpu.stat usage) over the last 2 whole 1 s sampler "
-            "intervals taken while every rank sat idle before the window, is <= 100% of one CPU, and (2) the outside "
-            "load over the 1 s sampler intervals covering the window is <= 100% of one CPU; NOT_COMPUTABLE if either "
-            "is; every window is INVALID if a rank's KDA import fell back to r_kda_scatter (PD_KDA_FALLBACK); the cap "
-            "CPUs' busy, cs/s and the window-boundary reading are reported only")
+            "intervals taken while every rank sat idle before the window, is <= 100% of one CPU (inside an enforced "
+            "quiet window); NOT_COMPUTABLE if it is; the covering-interval reading, the cap CPUs' busy, cs/s and the "
+            "window-boundary reading are reported only (j55: the A arm's own out-of-cgroup copy work reads as outside "
+            "load); every window is INVALID if a rank's KDA import fell back to r_kda_scatter (PD_KDA_FALLBACK)")
 
 
 def _fallback(eng):
@@ -137,7 +149,8 @@ def rank_main(a) -> None:
     if hasattr(eng, "alloc_pools"):
         eng.alloc_pools()
     t.append(time.time())
-    pd_warm = pd_xfer.warm(eng, ecfg, a.rank, log)  # (before the warm-up: no warm-up collective waits on a compile)
+    pd_warm = pd_xfer.warm(eng, ecfg, a.rank, log, keep_staging=a.mode != "pcheck")  # (before the warm-up: no
+    # warm-up collective waits on a compile; the P-pool check frees the import staging, as the prefill pool does)
     warm_all = W.replica_gather({k: pd_warm.get(k) for k in ("ok", "static_slots", "kda_fallback", "regions_s")})
     t.append(time.time())
     warmed, timing = W.warmup(eng, ecfg, None, log)
@@ -146,10 +159,27 @@ def rank_main(a) -> None:
     det = selftest.run_determinism(eng, ecfg, a.rank, log, None, combine=W.replica_failures, gather=W.replica_gather,
                                    admit=eng.on_admit if stub else None, stub=stub, fb=W.pipeline_launcher(eng))
     W._release(log, "warm-up")
-    free = W.free_hbm_probe(eng, log)
-    free = W.replica_gather(free) if free is not None else None  # (every rank's, as worker.main reports them)
+    mine = W.free_hbm_probe(eng, log)
+    free = W.replica_gather(mine) if mine is not None else None  # (every rank's, as worker.main reports them)
     t.append(time.time())
     bar = lambda: dist.all_reduce(torch.zeros(1))  # noqa: E731 - a gloo barrier (dist.barrier trips the device hooks)
+    if a.mode == "pcheck":
+        held, finish = hold_export(eng, ecfg, a.rank)
+        with_held = W.free_hbm_probe(eng, log) if held is not None else None
+        finish()
+        rows = W.replica_gather(dict(rank=a.rank, core=os.environ.get("NEURON_RT_VISIBLE_CORES"), free_gib=mine,
+                                     free_held_gib=with_held, held=held))
+        if a.rank == 0:
+            low = [r["free_held_gib"] for r in rows if r["free_held_gib"] is not None]
+            res = dict(profile=prof.name, arena_pages=ecfg.arena_tokens // pd_xfer.PAGE, line_gib=PCHECK_LINE_GIB,
+                       min_free_held_gib=min(low) if low else None,
+                       verdict=None if not low else "PASS" if min(low) >= PCHECK_LINE_GIB else "FAIL", ranks=rows,
+                       seconds=dict(engine=t[1] - t[0], selftest=t[2] - t[1], pd_warm=t[3] - t[2], warmup=t[4] - t[3]),
+                       selftest=st, determinism=det, warm_all=warm_all, warm_ms=timing, placement=placed)
+            (Path(a.out) / "pcheck.json").write_text(json.dumps(res, default=str))
+        bar()
+        log("pcheck done")
+        return
     bar()
     log("loopback: warm-up done")
     cap = prof.rows_per_group if prof.rows_per_group is not None else W.cap_probe(eng, ecfg, a.rank, log)[0]
@@ -172,6 +202,33 @@ def rank_main(a) -> None:
         B.save()
     bar()
     log("loopback done")
+
+
+def hold_export(eng, ecfg, rank: int):
+    """The P-pool check: a streamed export's most in-flight gather outputs on this rank (the pump launches one unit per
+    piece and reads the one before: two adjacent units of a 4-page record, the largest pair), held until finish().
+    -> (info, finish); (None, no-op) on the CPU stub."""
+    from merlin.serving.glm5_flash.service import pd_handoff as H
+    from merlin.serving.glm5_flash.service import pd_xfer
+
+    if not hasattr(eng, "handoff"):
+        return None, lambda: None
+    g = pd_xfer.record_of(eng, rank % ecfg.tp, ecfg.tp, pd_xfer.cp_of(ecfg)).x.geom
+    sizes = [2 * g.page_bytes, 2 * g.page_bytes, g.ring_bytes, g.kda_bytes]  # its units: 2 + 2 pages, rings, KDA
+    i = max(range(1, 4), key=lambda k: sizes[k - 1] + sizes[k])
+    npg = ecfg.arena_tokens // pd_xfer.PAGE
+    a = H.Arena.create(g.slice_bytes(4), "glm_pd_pcheck")
+    e = eng.export_begin(H.Slice(a, 0, g), [npg - 4, npg - 3, npg - 2, npg - 1], 1, gather_pages=pd_xfer.GATHER_PAGES,
+                         rid=1)
+    for k in range(i + 1):  # units i - 1 and i launched and unread
+        e.launch(tick=k)
+        e.read(upto=k - 2)
+
+    def finish():
+        e.finish()
+        a.close()
+
+    return dict(units=[i - 1, i], bytes=sizes[i - 1] + sizes[i]), finish
 
 
 def run_phase(ph: dict, c, B) -> None:
@@ -211,54 +268,79 @@ def run_phase(ph: dict, c, B) -> None:
 
 
 def timed(ph: dict, c, B) -> None:
-    """The timed cycles (module docstring) on every rank; rank 0 gates, times and records each window."""
+    """The timed windows (module docstring) on every rank; rank 0 gates, times and records each window."""
+    import dataclasses
+    from collections import deque
+
     from merlin.serving.glm5_flash.service import pd_xfer
     from merlin.serving.glm5_flash.service import settings as S
     from merlin.serving.glm5_flash.service import worker as W
 
     e, perf = c.ecfg, time.perf_counter
-    t, g = c.rank % e.tp, c.rank // e.tp
-    rec = pd_xfer.record_of(c.eng, t, e.tp, pd_xfer.cp_of(e))
-    plan = W.spec_full_plan(e, max(e.spec_rows), ph["C"], mode=S.MTP_ACCEPT)
+    g = c.rank // e.tp
+    x = pd_xfer.RankXfer(c.eng, e, c.rank, c.log)  # (the served pieces, outside a scheduler: its D-side state only)
+    x.sched, x.stage, x.outs = NS(role="decode"), 0, deque()
+    fresh = W.spec_full_plan(e, max(e.spec_rows), ph["C"], mode=S.MTP_ACCEPT)
+    pipe = dataclasses.replace(fresh, spec=dict(fresh.spec, fresh=None))  # (fed on device from the one before)
+    xd, rid = ph["ext"], 990
+    if g == 0:  # group 0's ranks write the record once (rank t: slice t, from slot 1's state)
+        a, off = x._slice(xd)
+        x.rec.write(a, off, xd["slice_bytes"], NS(rid=rid, group=0, slot=1, base=0, pre=MEAN_N - 2), False)
+    c.bar()
+    si = NS(rid=rid, group=g, slot=e.slots - 1, base=0, pre=MEAN_N - 2)  # every group imports it into its slot 4
+    total = x.import_pieces(si.pre)
+    st = {"job": None}
+
+    def piece():
+        j = st["job"]
+        if j is None or j["n"] >= total:
+            if j is not None:
+                x._import_end(j)  # (done after its last piece: nothing left)
+            j = st["job"] = x._job(si, xd, total)
+        t0 = perf()
+        x._piece(j)
+        j["n"] += 1
+        return perf() - t0
+
+    def window(arm, n):
+        per, pcs = [], []
+        h = c.eng.spec_launch(fresh)
+        tl = perf()
+        for _ in range(n):
+            h2 = c.eng.spec_launch(pipe, h)
+            if arm == "A" or (arm == "C" and g == 1):
+                pcs.append(piece())
+            c.eng.spec_read(h)
+            tn = perf()
+            per.append(tn - tl)
+            tl, h = tn, h2
+        c.eng.spec_read(h)
+        return per, pcs
+
     if B:
         B.wait_until(ph["not_before"])
     c.bar()
     c.log("LOOPBACK timed: start")
     fb0 = _fallback(c.eng)
-    for (pa, pb), x in zip(ph["pairs"], ph["ext"]):
-        ar, off = pd_xfer.arenas_from_env()[x["arena"]], x["offset"] + t * x["slice_bytes"]
-        se = NS(rid=900 + pb, group=pa, slot=1, base=0, pre=MEAN_N - 2)
-        si = NS(rid=900 + pb, group=pb, slot=e.slots - 1, base=0, pre=MEAN_N - 2)
-
-        def cycle(arm):
-            t0 = perf()
-            c.eng.spec_read(c.eng.spec_launch(plan))
-            t1 = perf()
-            if arm == "A" and g == pa:
-                rec.write(ar, off, x["slice_bytes"], se, False)
-            c.bar()
-            t2 = perf()
-            if arm == "A" and g == pb:
-                rec.read(ar, off, si)
-            c.bar()
-            t3 = perf()
-            return t1 - t0, t2 - t1, t3 - t2, t3 - t0
-
-        gc.collect()
-        gc.disable()  # (as worker.serve_spec while serving)
-        for _ in range(2):
-            cycle("A")  # (first calls, not timed)
-        for arm in ORDER:
-            gate = B.gate() if B else None  # (the other ranks idle at the barrier meanwhile)
-            c.bar()
-            s0 = B.hl.snap() if B else None
-            ts = [cycle(arm) for _ in range(ph["cycles"])]
-            if B:
-                B.window((pa, pb), arm, ts, s0, B.hl.snap(), gate)
-        gc.enable()
-    new = [r for r, x in enumerate(W.replica_gather(fb0 is None and _fallback(c.eng) is not None)) if x]
+    gc.collect()
+    gc.disable()  # (as worker.serve_spec while serving)
+    window("A", 6)  # (first calls: untimed)
+    c.bar()
+    for arm in ORDER:
+        gate = B.gate() if B else None  # (the other ranks idle at the barrier meanwhile)
+        c.bar()
+        s0 = B.hl.snap() if B else None
+        per, pcs = window(arm, ph["iters"])
+        if B:
+            B.window(arm, per, pcs, s0, B.hl.snap(), gate)
+        c.bar()
+    gc.enable()
+    if st["job"] is not None:
+        x._import_end(st["job"])
+    new = [r for r, v in enumerate(W.replica_gather(fb0 is None and _fallback(c.eng) is not None)) if v]
+    stats = W.replica_gather({k: x.stats.get(k) for k in ("pieces", "import_wait_s", "import_copy_s")})
     if B:
-        B.res["timed_kda_fallback"] = new
+        B.res["timed_kda_fallback"], B.res["timed_xfer"] = new, stats
 
 
 def _ms(xs) -> dict | None:
@@ -520,20 +602,21 @@ class Bench:
             return
         from merlin.serving.glm5_flash.service import pd_xfer
 
-        sb, e, exts = pd_xfer.slice_bytes(self.geom, MEAN_N - 2), self.c.ecfg, []
-        for pa, _ in TIMED_PAIRS:
-            k = self.nodes[pa] % len(self.arenas)
-            exts.append(pd_xfer.Extent(k, self.allocs[k].alloc(sb * self.tp), sb, self.tp).to_dict())
+        sb, e = pd_xfer.slice_bytes(self.geom, MEAN_N - 2), self.c.ecfg
+        k = self.nodes[0] % len(self.arenas)  # (group 0's node: it writes the record)
+        ext = pd_xfer.Extent(k, self.allocs[k].alloc(sb * self.tp), sb, self.tp).to_dict()
         self.cur = None
-        yield dict(kind="timed", not_before=self.a.timed_not_before, pairs=TIMED_PAIRS, ext=exts, cycles=self.a.cycles,
+        yield dict(kind="timed", not_before=self.a.timed_not_before, ext=ext, iters=self.a.iters,
                    C=e.bucket(e.spec_buckets, MEAN_N))
-        for x in exts:
-            self.allocs[x["arena"]].free(x["offset"])
+        self.allocs[ext["arena"]].free(ext["offset"])
         time.sleep(2.0)  # (a sampler interval after the last window: its covering samples)
-        X.job4_marks(self.res["timed"], self.out / "outside.jsonl")
-        for w in self.res["timed"] if self.res.get("timed_kda_fallback") else ():
-            w["mark"], w["why"] = "INVALID", "KDA import fell back to r_kda_scatter"
-        self.res["timed_summary"] = self.timed_summary(sb)
+        X.job4_marks(self.res["timed"], self.out / "outside.jsonl")  # (the covering reading: reported only)
+        for w in self.res["timed"]:
+            o = (w.get("gate") or {}).get("outside_pct")
+            w["mark"] = "NOT_COMPUTABLE" if o is None else "ok" if o <= 100.0 else "INVALID"  # (the gate governs)
+            if self.res.get("timed_kda_fallback"):
+                w["mark"], w["why"] = "INVALID", "KDA import fell back to r_kda_scatter"
+        self.res["timed_summary"] = self.timed_summary()
         self.save()
 
     def wait_until(self, t: float) -> None:
@@ -564,33 +647,34 @@ class Bench:
         self.res["gates"].append(waited)
         return dict(waited=waited, **{x: w.get(x) for x in ("t0", "t1", "outside_pct", "cap_busy_pct", "mark")})
 
-    def window(self, pair, arm, ts, s0, s1, gate) -> None:
-        load = self.hl.window(s0, s1)  # (the window-boundary reading: reported only; job4_marks sets "mark")
-        self.res["timed"].append(dict(pair=list(pair), arm=arm, t0=s0["t"], t1=s1["t"], gate=gate,
-                                      mark=load.get("mark"), load=load,
-                                      cycles_ms=[[round(1e3 * x, 3) for x in t] for t in ts]))
+    def window(self, arm, per, pcs, s0, s1, gate) -> None:
+        load = self.hl.window(s0, s1)  # (the window-boundary reading: reported only)
+        self.res["timed"].append(dict(arm=arm, t0=s0["t"], t1=s1["t"], gate=gate, mark=None, load=load,
+                                      period_ms=[round(1e3 * v, 3) for v in per],
+                                      piece_ms=[round(1e3 * v, 3) for v in pcs]))
 
-    def timed_summary(self, sb: int) -> dict:
-        out = {}
-        for pair in TIMED_PAIRS:
-            ws = [w for w in self.res["timed"] if tuple(w["pair"]) == pair]
-            ok = [w for w in ws if w.get("mark") == "ok"]
+    def timed_summary(self) -> dict:
+        """Each window's median iteration period (after its first 2: the fresh launch and its successor), the arms'
+        means over the valid windows, and the line on their difference."""
+        def med(w):
+            return statistics.median(w["period_ms"][2:] or w["period_ms"])
 
-            def med(arm, i, ws=ok):
-                v = [statistics.median(c[i] for c in w["cycles_ms"]) for w in ws if w["arm"] == arm]
-                return round(statistics.mean(v), 2) if v else None
+        def arm(ws, a):
+            v = [med(w) for w in ws if w["arm"] == a]
+            return round(statistics.mean(v), 3) if v else None
 
-            a, b = med("A", 3), med("B", 3)
-            d = None if a is None or b is None else round(a - b, 2)
-            exp, imp = med("A", 1), med("A", 2)
-            out[f"{pair[0]}->{pair[1]}"] = dict(
-                windows=len(ws), valid=len(ok), cycle_A_ms=a, cycle_B_ms=b, handoff_ms=d, line_ms=PRICE_MS["line"],
-                verdict=None if d is None else ("PASS" if d <= PRICE_MS["line"] else "ABOVE (re-price the sim)"),
-                export_ms=exp, import_ms=imp, price_ms=[PRICE_MS["export"], PRICE_MS["import"]],
-                gbps_rank=[None if v is None else round((sb - 4096) / v / 1e6, 2) for v in (exp, imp)],
-                iteration_ms=[med("A", 0), med("B", 0)], all_windows_handoff_ms=None if not ws else round(
-                    (med("A", 3, ws) or 0) - (med("B", 3, ws) or 0), 2))
-        return out
+        ws = self.res["timed"]
+        ok = [w for w in ws if w.get("mark") == "ok"]
+        a, b, cg = arm(ok, "A"), arm(ok, "B"), arm(ok, "C")
+        d = None if a is None or b is None else round(a - b, 3)
+        pct = None if d is None else round(100.0 * d / b, 2)
+        pcs = [v / 1e3 for w in ws if w["arm"] == "A" for v in w["piece_ms"]]  # (_ms takes seconds)
+        return dict(windows=len(ws), valid=len(ok), iter_A_ms=a, iter_B_ms=b, inflation_ms=d, inflation_pct=pct,
+                    line=dict(ms=INFL_LINE[0], pct=INFL_LINE[1]),
+                    verdict=None if d is None else "PASS" if d <= INFL_LINE[0] and pct <= INFL_LINE[1] else "FAIL",
+                    one_group=dict(iter_C_ms=cg, inflation_ms=None if cg is None or b is None else round(cg - b, 3)),
+                    all_windows=dict(iter_A_ms=arm(ws, "A"), iter_B_ms=arm(ws, "B"), iter_C_ms=arm(ws, "C")),
+                    piece_host_ms=_ms(pcs), window_ms=[(w["arm"], round(med(w), 3)) for w in ws])
 
     def drains(self) -> dict:
         """Information for the sim: D's spec iterations by kind (steady: pipelined, read to read; fresh after a seat /
@@ -690,13 +774,13 @@ def verdicts(res: dict, rc: list, P: dict, dec) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------------ the job
-def rank_env(r: int, n: int, core: int, master: int, extra: dict) -> dict:
+def rank_env(r: int, n: int, core: int, master: int, extra: dict, profile: str = PROFILE) -> dict:
     """The service's rank environment (frontend._spawn_all / Replica.spawn), NEURON_RT_EXEC_TIMEOUT 600."""
     from merlin.serving.glm5_flash.service import settings as S
 
     env = dict(os.environ)
-    env[S.PROFILE_ENV] = PROFILE
-    env.setdefault("GLM_MTP", str(S.PROFILES[PROFILE].mtp_k))
+    env[S.PROFILE_ENV] = profile
+    env.setdefault("GLM_MTP", str(S.PROFILES[profile].mtp_k))
     if os.environ.get("GLM_EXEC_BARRIER", "0") != "1":
         env["NEURON_RT_DISABLE_EXECUTION_BARRIER"] = "1"
     env.setdefault("NEURON_LIBTORCH_COMPILATION_TIMEOUT", "7200")
@@ -748,52 +832,72 @@ def supervise(a) -> int:
     pf = threading.Thread(target=prefault, daemon=True)
     if not a.dry:
         pf.start()
-    prof, master = S.PROFILES[PLACE_PROFILE], X._free_port()
-    argv = ["--out", str(out), "--work", str(work), "--nodes", ",".join(map(str, nodes)), "--port", str(master),
-            "--world", str(world), "--timed-not-before", str(a.timed_not_before), "--cycles", str(a.cycles),
-            "--quiet-wait-s", str(a.quiet_wait_s)] + (["--dry"] if a.dry else [])
-    procs, logs, cwds = [], [], []
-    for r, core in enumerate(cores):
-        cwds.append(tempfile.mkdtemp(prefix=f"lb_r{r}_"))  # (neuronx-cc runs in a fresh directory)
-        env = rank_env(r, world, core, master, {pd_xfer.ARENAS_ENV: pd_xfer.arenas_env(arenas),
-                                                **pd_roles.placement_env(core, prof, table, a.dry)})
-        logs.append(out / f"lb_r{r:02d}.log")
-        with open(logs[-1], "wb") as fh:
-            procs.append(subprocess.Popen([sys.executable, "-m", MOD, "--rank", str(r), *argv], env=env, cwd=cwds[-1],
-                                          stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
-                                          pass_fds=tuple(ar.fd for ar in arenas)))
-    print(f"{len(procs)} ranks on cores {cores[0]}-{cores[-1]}, group nodes {nodes}, gloo {master}", flush=True)
-    marks, sizes, last, stopped, failed_at, pos = {}, None, time.time(), None, None, 0
-    want = {"selftest": "SELFTEST all ", "warm": "loopback: warm-up done", "timed": "LOOPBACK timed: start",
-            "L7": "LOOPBACK d L7"}
-    while any(p.poll() is None for p in procs):
-        time.sleep(5)
-        s = [lp.stat().st_size if lp.exists() else 0 for lp in logs]
-        if s != sizes:
-            sizes, last = s, time.time()
-        if s[0] > pos:
-            with open(logs[0], "rb") as fh:
-                fh.seek(max(0, pos - 256))
-                chunk = fh.read().decode(errors="replace")
-            pos = s[0]
-            for k, m in want.items():
-                if k not in marks and m in chunk:
-                    marks[k] = round(time.time() - t0, 1)
-                    print(f"[{marks[k]:8.1f}s] rank 0: {k}", flush=True)
-        bad = [r for r, p in enumerate(procs) if p.poll() not in (None, 0)]
-        failed_at = failed_at or (time.time() if bad else None)
-        if failed_at is not None and time.time() - failed_at > 120:
-            stopped = f"rank(s) {bad} exited non-zero"
-        elif time.time() - last > (a.stall_s if "warm" in marks else a.startup_stall_s):
-            stopped = "stall: no rank printed"
-        elif time.time() - t0 > a.timeout_s:
-            stopped = "timeout"
-        if stopped:
-            for p in procs:
-                if p.poll() is None:
-                    p.kill()
-            break
+    def spawn(mode: str, profile: str, place: str, tag: str) -> tuple[list, list, list]:
+        master = X._free_port()
+        argv = ["--out", str(out), "--work", str(work), "--nodes", ",".join(map(str, nodes)), "--port", str(master),
+                "--world", str(world), "--timed-not-before", str(a.timed_not_before), "--iters", str(a.iters),
+                "--quiet-wait-s", str(a.quiet_wait_s), "--mode", mode] + (["--dry"] if a.dry else [])
+        procs, logs, cwds = [], [], []
+        for r, core in enumerate(cores):
+            cwds.append(tempfile.mkdtemp(prefix=f"{tag}_r{r}_"))  # (neuronx-cc runs in a fresh directory)
+            env = rank_env(r, world, core, master, {pd_xfer.ARENAS_ENV: pd_xfer.arenas_env(arenas), **pd_roles
+                                                    .placement_env(core, S.PROFILES[place], table, a.dry)}, profile)
+            logs.append(out / f"{tag}_r{r:02d}.log")
+            with open(logs[-1], "wb") as fh:
+                procs.append(subprocess.Popen([sys.executable, "-m", MOD, "--rank", str(r), *argv], env=env,
+                                              cwd=cwds[-1], stdin=subprocess.DEVNULL, stdout=fh,
+                                              stderr=subprocess.STDOUT, pass_fds=tuple(ar.fd for ar in arenas)))
+        print(f"{mode}: {len(procs)} ranks ({profile}) on cores {cores[0]}-{cores[-1]}, group nodes {nodes}, gloo "
+              f"{master}", flush=True)
+        return procs, logs, cwds
+
+    def watch(procs, logs, want: dict, t_start: float, limit_s: float) -> tuple[str | None, dict]:
+        marks, sizes, last, stopped, failed_at, pos = {}, None, time.time(), None, None, 0
+        while any(p.poll() is None for p in procs):
+            time.sleep(5)
+            sz = [lp.stat().st_size if lp.exists() else 0 for lp in logs]
+            if sz != sizes:
+                sizes, last = sz, time.time()
+            if sz[0] > pos:
+                with open(logs[0], "rb") as fh:
+                    fh.seek(max(0, pos - 256))
+                    chunk = fh.read().decode(errors="replace")
+                pos = sz[0]
+                for k, m in want.items():
+                    if k not in marks and m in chunk:
+                        marks[k] = round(time.time() - t0, 1)
+                        print(f"[{marks[k]:8.1f}s] rank 0: {k}", flush=True)
+            bad = [r for r, p in enumerate(procs) if p.poll() not in (None, 0)]
+            failed_at = failed_at or (time.time() if bad else None)
+            if failed_at is not None and time.time() - failed_at > 120:
+                stopped = f"rank(s) {bad} exited non-zero"
+            elif time.time() - last > (a.stall_s if "warm" in marks else a.startup_stall_s):
+                stopped = "stall: no rank printed"
+            elif time.time() - t_start > limit_s:
+                stopped = "timeout"
+            if stopped:
+                for p in procs:
+                    if p.poll() is None:
+                        p.kill()
+                break
+        return stopped, marks
+
+    procs, logs, cwds = spawn("loopback", PROFILE, PLACE_PROFILE, "lb")
+    stopped, marks = watch(procs, logs, {"selftest": "SELFTEST all ", "warm": "loopback: warm-up done",
+                                         "timed": "LOOPBACK timed: start", "L7": "LOOPBACK d L7"}, t0, a.timeout_s)
     rc = [p.wait() for p in procs]
+    pc, pc_cwds = None, []
+    if a.pcheck:  # (after the loopback's ranks are gone: L7 exits them with 123)
+        f = out / "pcheck.json"
+        procs2, logs2, pc_cwds = spawn("pcheck", P_PROFILE, P_PROFILE, "pc")
+        t2 = time.time()
+        stopped2, marks2 = watch(procs2, logs2, {"selftest": "SELFTEST all ", "warm": "pcheck done"}, t2,
+                                 a.pcheck_timeout_s)
+        rc2 = [p.wait() for p in procs2]
+        pc = json.loads(f.read_text()) if f.exists() else {}
+        pc.update(rc=sorted(set(rc2)), stopped=stopped2, marks=marks2, seconds_total=round(time.time() - t2, 1))
+        if not f.exists() or stopped2 or any(rc2):
+            pc["verdict"] = "FAIL"
     stop.set()
     if pf.is_alive():
         pf.join(60)
@@ -801,7 +905,7 @@ def supervise(a) -> int:
     res = json.loads(f0.read_text()) if f0.exists() else {}
     health1 = X.read_health()
     devs = range(4, 16) if not a.dry else ()
-    cores_found = [str(p) for d in [out, work, *cwds] for p in Path(d).rglob("core*")
+    cores_found = [str(p) for d in [out, work, *cwds, *pc_cwds] for p in Path(d).rglob("core*")
                    if p.is_file() and (p.name == "core" or p.name[5:].isdigit() and p.name[4] == ".")]  # (core dumps)
     v = verdicts(res, rc, prompts, dec)
     lines = {r: lp.read_text(errors="replace").count("PD_KDA_FALLBACK") for r, lp in enumerate(logs) if lp.exists()}
@@ -812,16 +916,18 @@ def supervise(a) -> int:
     v["health"] = dict(before_ok=X.health_ok(health0, devs), after_ok=X.health_ok(health1, devs),
                        unchanged=health0 == health1, verdict="PASS" if health0 == health1 and X.health_ok(
                            health1, devs) and not cores_found else "FAIL", core_files=cores_found)
-    summary = dict(verdicts=v, rc=rc, stopped=stopped, marks=marks, seconds=round(time.time() - t0, 1),
+    v["pcheck"] = dict(verdict=None) if pc is None else {k: pc.get(k) for k in (
+        "verdict", "profile", "arena_pages", "line_gib", "min_free_held_gib", "rc", "stopped", "seconds_total")}
+    summary = dict(verdicts=v, rc=rc, stopped=stopped, marks=marks, seconds=round(time.time() - t0, 1), pcheck=pc,
                    startup=res.get("startup"), arenas=placed, nodes=nodes, health_before=health0, health_after=health1,
                    validity=VALIDITY, outside=[w for w in res.get("timed", [])])
     (out / "pd_loopback.json").write_text(json.dumps(summary, indent=1, default=str))
-    for k in ("warm", "1a", "1b", "L4", "L5", "L6", "L7", "health", "kda_lines"):
-        print(f"{k}: {v[k].get('verdict')}", flush=True)
+    for k in ("warm", "1a", "1b", "L4", "L5", "L6", "L7", "health", "kda_lines", "timed", "pcheck"):
+        print(f"{k}: {(v[k] or {}).get('verdict')}", flush=True)
     print(f"timed: {json.dumps(v['timed'])}\nrc {sorted(set(rc))}, stopped {stopped}", flush=True)
     for ar in arenas:
         ar.close()
-    return 1 if stopped or (any(rc) and not res.get("L7_started")) else 0
+    return 1 if stopped or (pc is not None and pc.get("stopped")) or (any(rc) and not res.get("L7_started")) else 0
 
 
 def main() -> None:
@@ -829,7 +935,10 @@ def main() -> None:
     ap.add_argument("--out", default="")
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--timed-not-before", type=float, default=0.0, help="epoch seconds; 0: no timed part")
-    ap.add_argument("--cycles", type=int, default=20)
+    ap.add_argument("--iters", type=int, default=24)  # pipelined iterations per timed window
+    ap.add_argument("--mode", default="loopback", choices=("loopback", "pcheck"))
+    ap.add_argument("--pcheck", type=int, default=1)  # 0: no P-pool check after the loopback
+    ap.add_argument("--pcheck-timeout-s", type=float, default=3600.0)
     ap.add_argument("--quiet-wait-s", type=float, default=1200.0)
     ap.add_argument("--arena-gb", type=float, default=16.0)
     ap.add_argument("--timeout-s", type=float, default=8400.0)
@@ -843,7 +952,10 @@ def main() -> None:
     a = ap.parse_args()
     if a.rank is not None:
         rank_main(a)
-        return
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)  # (its outputs are written and the pool passed its last barrier: no interpreter / gloo teardown,
+        # which can hang a rank at exit (the CPU dry run's P-pool check, one run in three))
     sys.exit(supervise(a))
 
 

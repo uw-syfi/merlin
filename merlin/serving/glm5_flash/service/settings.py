@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 PROFILE = "R1"  # the default profile (round 3 onwards); `--profile` picks one of PROFILES (plan 27)
 MODEL_ID = "zai-org/GLM-5.3-Flash"
@@ -182,6 +182,11 @@ class Profile:
     # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there; GLM_PD_NUMA=0 off
     numa_place: bool = False
     cpu_exclude: str = ""
+    # plan 15 (plan 19's j57): the dsa_union_t / dsa_union_seg startup self-tests' DEBUG sub-runs (the debug-output
+    # instantiations of the union regions and the torch front's): diagnostics only, off in the served profiles (their
+    # graphs crash or return wrong y on some chips, and pin ~4.1 GiB of scratchpad); the served region is checked
+    # either way (selftest.union_served_check when off)
+    union_debug: bool = False
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -376,20 +381,24 @@ PROFILES["TRN2_1CHIP"] = Profile(
     host_tier_gb=1.0,
     coalesce=(2, 4),
 )
-# glm-agentx-uc-c32 plan 15: AGENTX_UC_C32's 8P:8D form (service/pd_router.py), beside the colocated profile (task.json
-# names AGENTX_UC_C32; it switches to this form when the P/D runtime is measured). One frontend, two 32-rank pools
-# (TP8 x DP4 x EP32 each, the colocated replica's groups): the prefill pool prefills prompt[:L - 2] (the prefix cache,
-# its host tier and the snapshots live there) and hands each request's arena pages, indexer rings and KDA state to a
-# decode pool group (rank t -> rank t through host shared memory, pd_xfer.py), which verifies the prompt-tail pair in
-# its first MTP iteration (the colocated numerics) and streams every token. Pool cores (today's two replicas'):
-# pd_roles.PD_CHIPS; each rank on its device's NUMA node (numa_place). The pool profiles are today's engine: plan 10's prefill-only layout (AGENTX_UC_PD_PREFILL) and
-# plan 11's decode-only layout (AGENTX_UC_C32_D) replace them when they land (the deployment names its pools).
-PROFILES["AGENTX_UC_C32_PD_P"] = Profile("AGENTX_UC_C32_PD_P", 32, spec_rows=(16,), replicas=1, numa_place=True,
-                                         coalesce=AGENTX_UC_C32_COALESCE, **_AGENTX_UC)
-PROFILES["AGENTX_UC_C32_PD_D"] = Profile("AGENTX_UC_C32_PD_D", 32, spec_rows=(16,), replicas=1, numa_place=True,
-                                         **dict(_AGENTX_UC, kda_snaps=0, host_tier_gb=0.0))
-PROFILES["AGENTX_UC_C32_PD"] = Profile("AGENTX_UC_C32_PD", 32, spec_rows=(16,), coalesce=AGENTX_UC_C32_COALESCE,
-                                       pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"), **_AGENTX_UC)
+# glm-agentx-uc-c32 plan 15 (stage 3, integration B: calibration-005's rung B, pd8_10_11_12_c24): AGENTX_UC_C32 is the
+# 8P:8D deployment (service/pd_router.py). One frontend, two 32-rank pools (TP8 x DP4 x EP32 each): the prefill pool
+# prefills prompt[:L - 2] (the prefix cache, its host tier and the snapshots live there) and streams each request's
+# arena pages, indexer rings and KDA state through host shared memory (pd_xfer.py) to a decode pool group, which
+# verifies the prompt-tail pair in its first MTP iteration (the colocated numerics) and streams every token. Pool cores:
+# pd_roles.PD_CHIPS (P on chips 0-7, D on 8-15); each rank on its device's NUMA node (numa_place).
+# P = plan 10's prefill-only replica with the arena at 156 pages (j40's 2.156 GiB free at 90, its 0.5 GiB margin);
+# D = plan 11's decode-only replica with the verify rows capped at 16 | 24, i.e. 6 requests per DP group.
+# The deployment's own fields stay the colocated replica's (/config's layout; AGENTX_UC_C32_COLO is that replica).
+AGENTX_UC_PD_P_ARENA_PAGES = 156
+AGENTX_UC_PD_D_SEATS = 6
+PROFILES["AGENTX_UC_C32_PD_P"] = replace(PROFILES["AGENTX_UC_PD_PREFILL"], name="AGENTX_UC_C32_PD_P", numa_place=True,
+                                         arena_tokens=AGENTX_UC_PD_P_ARENA_PAGES * 2048)
+PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGENTX_UC_C32_PD_D", numa_place=True,
+                                         spec_rows=(16, 24), rows_per_group=AGENTX_UC_PD_D_SEATS,
+                                         slots=AGENTX_UC_PD_D_SEATS + 1)
+PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
+PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
 PROFILE_ENV = "GLM_PROFILE"  # set by the frontend from `--profile` for its rank processes
 

@@ -32,6 +32,9 @@ DecodeScheduler (the decode pool; no prefix cache, no prefill):
   iteration may still run a finished request's (zombie) rows on its slot's KDA ring and its old pages, which the import
   must not race. So `plan_spec_next` / `plan_next` return None (the loop drains, as for a prefill in a colocated
   replica) while the queue's head could be seated, and the seat happens at the next apply_* with nothing in flight.
+  Stage 3 (`stream`, the streamed import: pd_xfer.RankXfer.stream): a seat is taken whenever it fits, in flight or
+  not; the import's scatters are launched after every iteration launched so far (executions retire in order, so the
+  zombie rows run first), and the seated request is in no plan until `imported`. Only its join drains.
 - The seated request holds its slot and extent but stays out of every plan until its state is in: `load(seq)` (the
   worker's synchronous import) runs at the seat; without it the caller imports each `take_seated()` seat and calls
   `imported(rid)` (or the event ("pd_imported", rid)).
@@ -212,7 +215,8 @@ class DecodeScheduler(ReplicaScheduler):
         super().__init__(ecfg, eos_ids, **kw)
         assert self.arena, "the decode pool imports into the token arena (EngineConfig.arena_tokens)"
         self.near, self.load = near, load
-        self.inflight = 0  # plans handed out and not yet applied (a seat waits for 0)
+        self.stream = False  # stage 3: seats taken with an iteration in flight (the streamed import)
+        self.inflight = 0  # plans handed out and not yet applied (a seat waits for 0 unless `stream`)
         self.seating: dict[int, Seq] = {}  # rid -> seated, state not yet in (slot and pages held, in no plan)
         self.record = True
         self.seated: list[tuple[int, int]] = []  # (rid, group) per seat, for the reports
@@ -251,7 +255,7 @@ class DecodeScheduler(ReplicaScheduler):
         return bool(self.waiting) and bool(self._room(self.waiting[0], self._need(self.waiting[0])))
 
     def _admit(self) -> None:
-        if self.inflight:
+        if self.inflight and not self.stream:
             return  # (an iteration in flight may still touch a freed slot's KDA ring / pages: seat after it)
         placed = 0
         while self.waiting:
@@ -335,7 +339,8 @@ class DecodeScheduler(ReplicaScheduler):
         """The pipelined step must not be launched: an imported request is not in it (it joins a fresh launch), or the
         queue's head could be seated (a seat waits for nothing in flight)."""
         cont = {id(s) for s in seqs if s is not None}
-        if self._seatable() or any(id(s) not in cont and not s.done for grp in self.groups for s in grp):
+        if (not self.stream and self._seatable()) or any(id(s) not in cont and not s.done for grp in self.groups
+                                                         for s in grp):
             self.stats.import_drains += 1
             return True
         return False
