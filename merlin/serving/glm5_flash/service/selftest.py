@@ -563,6 +563,9 @@ TEST_TIMEOUT_SCALE["dsa_union_seg"] = 3.0  # plan 10: three cold single-layer NE
 # glm-agentx-uc-c32 plan 9 step 3: dsa_arena's fused-site cases (`cp_decode_fuse_cases`) add AGENTX_UC_C32_PD_D's 14
 # (B 16 / 24 at 7 buckets: 28 cold site regions of ~10 s) to the group's (one watchdog per group: TIMEOUT_S x the scale)
 TEST_TIMEOUT_SCALE["dsa_arena"] = 2.0
+# glm-agentx-uc-c32 plan 40 step 2: at level 3 those 14 cases compile the one-program site cold (their fused side) and
+# `cp_site_cases` adds 4 shapes x (level 2 + level 3) regions: headroom for ~20 more cold regions of ~20-40 s
+TEST_TIMEOUT_SCALE["dsa_arena"] = 3.0
 INJECT_ENV = "GLM_SELFTEST_INJECT"  # TEST-ONLY (honored with the CPU stub engine only): "<test>:<kind>"
 
 
@@ -2724,6 +2727,13 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                 cases.append(Case("dsa_cp_decode_select", "dsa_arena",
                                   lambda: cp_decode_select_case_run(cpw, eng.tp_rank, wd_attn, compile_fn, dev, log,
                                                                     E._tp_gather, E._tp_rs)))
+                # glm-agentx-uc-c32 plan 40 step 2: at level 3 the one-program site against level 2, bit for bit (o),
+                # at D's smallest and largest site buckets, 16 / 24 rows, deep rows + exact-tie inputs, every rank
+                for B_s, C_s in cp_site_cases(eng.ecfg):
+                    cases.append(Case(cp_site_case_name(B_s, C_s), "dsa_arena",
+                                      lambda B_s=B_s, C_s=C_s: cp_site_case_run(
+                                          cpw, eng.tp_rank, wd_attn, compile_fn, dev, log, E._tp_gather, E._tp_rs,
+                                          C_s, B_s)))
                 # issue #21: the fused CP decode site against the unfused one (real collectives), at the profile's
                 # level only (none at level 0); glm-agentx-uc-c32 plan 9: also at the B 16 verify block (4 requests)
                 lvl_f = int(getattr(eng.ecfg, "dsa_cp_fuse", 0) or 0)
@@ -3135,6 +3145,82 @@ def cp_decode_fuse_case_run(cp: int, rank: int, w, compile_fn, dev, log, ag, rs,
     log(f"selftest {cp_decode_fuse_case_name(B, C)} (cp_decode fuse {level} vs 0, B {B} n 4, rank {rank}; "
         f"{'bitwise' if exact else 'rel'}): {errs}")
     return err
+
+
+CP_SITE_KINDS = ("deep", "ties", "equal")  # plan 40 step 2: the inputs of `cp_site_case_run`
+
+
+def cp_site_cases(ecfg) -> tuple[tuple[int, int], ...]:
+    """glm-agentx-uc-c32 plan 40 step 2: the one-program site's self-test shapes ((rows B, context bucket C), ...): none
+    below level 3; else every multi-request row count the profile fuses (EngineConfig.dsa_cp_fuse_rows) at the
+    smallest and the largest verify bucket where it runs the site (`dsa._fuse_level` 3: Pl >= 8192, `dsa._site_ok`)."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    level = int(getattr(ecfg, "dsa_cp_fuse", 0) or 0)
+    cp = int(getattr(ecfg, "arena_cp", 1) or 1)
+    if level < 3 or cp <= 1:
+        return ()
+    out = []
+    for B in tuple(getattr(ecfg, "dsa_cp_fuse_rows", ()) or ()):
+        bk = [C for C in sorted(set(ecfg.spec_buckets))
+              if dsa._qk_ok(B, 4, dsa.cp_local_pages(C, cp) * dsa.PK_PAGE)
+              and dsa._site_ok(B, 4, dsa.cp_local_pages(C, cp) * dsa.PK_PAGE)]
+        out += [(B, C) for C in sorted({bk[0], bk[-1]})] if bk else []
+    return tuple(out)
+
+
+def cp_site_case_name(B: int, C: int) -> str:
+    return f"dsa_cp_site_b{B}_{C}"
+
+
+def cp_site_case_inputs(cp: int, Hl: int, rank: int, seed: int, C: int, B: int, kind: str):
+    """Plan 40 step 2: `cp_decode_fuse_case_inputs` (B rows of B / 4 requests, deep rows, this rank's random arena)
+    with kind's edits, the same on every rank except the rank's own arena: "deep" as is; "ties" runs of 700 identical
+    pooled keys in every 1024 of the arena and the rows' queries pulled toward that key (rank-independent), so exact
+    ties straddle every row's 512th score; "equal" zero queries for requests 0, 2, 4 (every visible pool ties at 0).
+    -> (q, q_idx, wts, lat, pk, base_r, start)."""
+    import torch
+
+    q, q_idx, wts, lat, pk, base_r, starts = cp_decode_fuse_case_inputs(cp, Hl, rank, seed, C, B)
+    if kind == "ties":
+        g = torch.Generator().manual_seed(seed + 7)
+        kv = torch.randn(pk.shape[1], generator=g).to(pk.dtype)  # rank-independent
+        for r0 in range(0, pk.shape[0], 1024):
+            pk[r0:r0 + 700] = kv
+        q_idx = (q_idx.float() * 0.25 + kv.float().view(1, 1, -1)).to(q_idx.dtype)
+    elif kind == "equal":
+        for j in range(0, B // 4, 2):
+            q_idx[4 * j:4 * j + 4] = 0
+    return q, q_idx, wts, lat, pk, base_r, torch.tensor(starts[0], dtype=torch.int32)
+
+
+def cp_site_case_run(cp: int, rank: int, w, compile_fn, dev, log, ag, rs, C: int, B: int, seed: int = 36000) -> float:
+    """glm-agentx-uc-c32 plan 40 step 2: `dsa.cp_decode` at level 3 (the one-program site, its in-kernel TP
+    all-gather) against level 2 in compiled graphs with the real TP collectives, B rows of B / 4 requests deep in
+    bucket C, on CP_SITE_KINDS' inputs: 0.0 when every o is bit for bit level 2's, else inf (fails closed: a site
+    that is not level 2 exactly never serves). Every rank of the TP group runs it."""
+    import functools
+
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    Pl = dsa.cp_local_pages(C, cp) * dsa.PK_PAGE
+    lv = {lvl: dsa._fuse_level(lvl, dsa.cp_select_uses_kernel(B, Pl, cp), B, 4, Pl) for lvl in (2, 3)}
+    if lv != {2: 2, 3: 3}:  # the shape must run level 2 and the site (`dsa.CP_FUSE_ROWS`, `_site_ok`)
+        log(f"selftest {cp_site_case_name(B, C)} SETUP: B {B} n 4 at Pl {Pl} runs levels {lv} (CP_FUSE_ROWS "
+            f"{sorted(dsa.CP_FUSE_ROWS)}, rank {rank})")
+        return float("inf")
+    fns = {lvl: compile_fn(functools.partial(_cp_decode_fuse_region, C=C, cp=cp, ag=ag, rs=rs, fuse=lvl))
+           for lvl in (2, 3)}
+    res = {}
+    for kind in CP_SITE_KINDS:
+        ins = cp_site_case_inputs(cp, w["w_uk"].shape[0], rank, seed, C, B, kind)
+        args = [t.to(dev) for t in ins[:3]] + [w] + [t.to(dev) for t in ins[3:]]
+        a, b = (fns[lvl](*args).cpu() for lvl in (2, 3))
+        res[kind] = bool(bits_equal(a, b)) and bool(torch.isfinite(a.float()).all())
+    log(f"selftest {cp_site_case_name(B, C)} (cp_decode level 3 vs 2, B {B} n 4, rank {rank}; bitwise o): {res}")
+    return 0.0 if all(res.values()) else float("inf")
 
 
 def cp_decode_fuse_case_name(B: int, C: int) -> str:

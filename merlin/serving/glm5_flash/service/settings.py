@@ -412,7 +412,9 @@ PROFILES["AGENTX_UC_C32_PD_P"] = replace(PROFILES["AGENTX_UC_PD_PREFILL"], name=
 # site with the indexer scores in the select kernel (level 2) from Pl 8192 (the 262,144 bucket) up; j61: the
 # colocated 16-row step at 1M 75.6 -> 62.6 ms. Only D: the P pool, the C1 profiles and the plain-decode sites stay as
 # they were.
-AGENTX_UC_PD_D_CP_FUSE = 2
+# glm-agentx-uc-c32 plan 40 step 2: level 3, those sites as ONE NKI program each (dsa_cp_site_nki: the candidates' TP
+# all-gather in the kernel, the request groups pipelined), bitwise level 2; level 0 below Pl 8192 as before.
+AGENTX_UC_PD_D_CP_FUSE = 3
 AGENTX_UC_PD_D_CP_FUSE_ROWS = (16, 24)
 # glm-agentx-uc-c32 plan 41: D's admission backfills (Profile.decode_admit). D1's FIFO (j95) let a ~700k-token turn,
 # which needs 43-44 of a group's 89 free stripes contiguous, hold every request behind it until some group drained such
