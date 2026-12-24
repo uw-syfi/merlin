@@ -74,7 +74,8 @@ def test_two_pool_profile_beside_the_colocated_one():
     assert p.decode_layout == "pd_prefill" and (p.slots, p.rows_per_group, p.kda_snaps) == (9, 8, 16)
     assert d == dataclasses.replace(S.PROFILES["AGENTX_UC_C32_D"], name=PDD, numa_place=True, spec_rows=(16, 24),
                                     rows_per_group=6, slots=7,
-                                    dsa_cp_fuse=2, dsa_cp_fuse_rows=(16, 24))  # (plan 9 step 3: fuse 2)
+                                    dsa_cp_fuse=2, dsa_cp_fuse_rows=(16, 24),  # (plan 9 step 3: fuse 2)
+                                    decode_admit="backfill")  # (plan 41: the backfill admission)
     assert d.decode_layout == "pd_decode" and d.arena_tokens == colo.arena_tokens
     assert p.host_tier_gb == colo.host_tier_gb and d.kda_snaps == 0 and d.host_tier_gb == 0  # (D: no prefix cache)
     assert S.kda_snaps(d) == 0 and S.prefix_config(ecfg(PDD), d) is None
@@ -606,7 +607,8 @@ class _Rank:
         self.sched = pd_sched.scheduler_class(role)(
             self.e, S.EOS_IDS, chunk=prof.chunk, max_rows=prof.rows_per_group, on_admit=self.eng.on_admit,
             wave_capacity=prof.wave_capacity(self.e.pgroups, prof.rows_per_group), spec=SPEC if mtp else None,
-            continuous=prof.continuous, prefix=pcfg, coalesce=S.coalesce_config(prof))
+            continuous=prof.continuous, prefix=pcfg, coalesce=S.coalesce_config(prof),
+            **pd_sched.pool_options(role, prof))  # (the worker's: the decode pool's admission rule, plan 41)
         self.xfer = None
         if role is not None:
             self.xfer = pd_xfer.attach_rank(self.sched, self.eng, self.e, rank, lambda *_: None, arenas=arenas,

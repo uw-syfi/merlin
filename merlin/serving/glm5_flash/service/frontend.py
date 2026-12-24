@@ -962,6 +962,8 @@ def _replica_state(r: Replica) -> dict:
     if s.get("prefix_cache") is not None:  # AgentX stage 1
         out["prefix_cache"] = s["prefix_cache"]
         out["arena_free"] = s.get("arena_free")
+    if s.get("admit"):  # glm-agentx-uc-c32 plan 41: a P/D decode pool's admission telemetry (pd_sched.DecodeScheduler)
+        out["admit"] = s["admit"]
     waves = s.get("waves", 0)
     out.update(
         wave_rows_mean=round(s.get("wave_rows_total", 0) / waves, 2) if waves else None,

@@ -187,6 +187,11 @@ class Profile:
     # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there; GLM_PD_NUMA=0 off
     numa_place: bool = False
     cpu_exclude: str = ""
+    # glm-agentx-uc-c32 plan 41: a P/D decode pool's admission rule (pd_sched.DecodeScheduler `admit`): "fifo" (a queued
+    # request that fits no group's contiguous arena room holds the queue) | "backfill" (EASY backfilling: that request
+    # reserves the group that clears first for it, the requests behind it are seated wherever they fit without moving
+    # that clearance later). Scheduling only: no kernel, shape or launch depends on it.
+    decode_admit: str = "fifo"
     # plan 15 (plan 19's j57): the dsa_union_t / dsa_union_seg startup self-tests' DEBUG sub-runs (the debug-output
     # instantiations of the union regions and the torch front's): opt-in diagnostics only, off in every profile (their
     # graphs crash or return wrong y on some chips, and pin ~4.1 GiB of scratchpad). Off, plan 30's strict check gates
@@ -409,10 +414,17 @@ PROFILES["AGENTX_UC_C32_PD_P"] = replace(PROFILES["AGENTX_UC_PD_PREFILL"], name=
 # they were.
 AGENTX_UC_PD_D_CP_FUSE = 2
 AGENTX_UC_PD_D_CP_FUSE_ROWS = (16, 24)
+# glm-agentx-uc-c32 plan 41: D's admission backfills (Profile.decode_admit). D1's FIFO (j95) let a ~700k-token turn,
+# which needs 43-44 of a group's 89 free stripes contiguous, hold every request behind it until some group drained such
+# a hole: first-token convoys. The calibration-007 replay of the served rule (sim d_admit "backfill"; seed 42 v0-v3 +
+# seeds 43-49, paired against D1's FIFO): +1.85 +- 0.39% tok/s/chip (median +1.92%, 11/11 up), TTFT p90 14.3 -> 13.1 s,
+# the deep (> 500k) turns' longest decode-queue wait in the window 21.9 -> 12.2 s (medians over the samples).
+AGENTX_UC_PD_D_ADMIT = "backfill"
 PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGENTX_UC_C32_PD_D", numa_place=True,
                                          spec_rows=(16, 24), rows_per_group=AGENTX_UC_PD_D_SEATS,
                                          slots=AGENTX_UC_PD_D_SEATS + 1, dsa_cp_fuse=AGENTX_UC_PD_D_CP_FUSE,
-                                         dsa_cp_fuse_rows=AGENTX_UC_PD_D_CP_FUSE_ROWS)
+                                         dsa_cp_fuse_rows=AGENTX_UC_PD_D_CP_FUSE_ROWS,
+                                         decode_admit=AGENTX_UC_PD_D_ADMIT)
 PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
 PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)

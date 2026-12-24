@@ -50,6 +50,9 @@ chips (`d_groups` DP groups), joined by a host-staged hand-off.
                 FIFO: a deep head holds the queue), each request's stage times (`request_record` "stages") and the
                 router's samples as the runtime takes them (`pd_stats` "router_ms"); the frontend's pre-submit time is
                 the harness's (agentx_harness `frontend`).
+  plan 41       `d_admit` "backfill": the decode-only admission's EASY backfilling as DecodeScheduler admit "backfill"
+                serves it (the AGENTX_UC_C32_PD_D profile's; tests/test_pd_admit.py drives both with the same arrivals
+                and checks the same seats), its telemetry as /state's (`pd_stats` "d_admit").
 Accounting is the base runner's: TTFT from the arrival to y1, TPOT over the request's tokens after y1, tok/s/chip over
 16 chips (`cost_model.cfg.chips`). Not modeled: the router's own latency, D-side prefix retention, the hand-off's host
 DRAM, the prefill pool's HBM (its page / snapshot counts are inputs); "runtime" also leaves out the decode pool's repack
@@ -165,12 +168,18 @@ class PDConfig:
     # to their end); calibrations <= 006 let a threaded export whose slot was freed at its event wait for the
     # replica's next step, never taken once nothing else was left (a stalled primer phase at some seeds)
     p_active_exports: bool = False
-    # what-ifs (calibration 007's re-pricing; bounds for levers the runtime does not have): the decode admission's
-    # order, "fifo" (DecodeScheduler: a head that fits nowhere holds the queue) | "skip" (the first queued request that
-    # fits is seated: a deep head no longer holds the shorter ones behind it); x every decode-pool iteration (the
-    # design study's crude pool scaling for other P:D chip splits, with d_groups and p_step_scale)
+    # the decode admission's order ("runtime"): "fifo" (DecodeScheduler admit "fifo", D1: a head that fits nowhere holds
+    # the queue) | "backfill" (plan 41, DecodeScheduler admit "backfill": the oldest request that fits nowhere reserves
+    # the group that clears first for it, the others are seated wherever they fit without moving that clearance later;
+    # `_admit_d_runtime`, DecodeSched.clears / no_delay) | "skip" (what-if, calibration 007's ceiling: the first queued
+    # request that fits is seated, a deep head waits unbounded); x every decode-pool iteration (the design study's
+    # crude pool scaling for other P:D chip splits, with d_groups and p_step_scale)
     d_admit: str = "fifo"
     d_step_scale: float = 1.0
+    # plan 41 ("backfill"): a request tested in the holder's group ends its output plus its streamed import's iterations
+    # x (k + 1) tokens later (DecodeScheduler._margin, the served rule); False: no margin (planner-admit's frozen
+    # what-if, admit3_on_063d1160.diff's d_admit "reserve" + d_resv_rule "nodelay")
+    d_backfill_margin: bool = True
     # what-if, not calibrated (calibration-007.json "residual"): the pool leaders' links (service/link.py: pickled
     # frames over a socketpair; a busy leader drains what the socket holds at its one event exchange per step, an idle
     # one drains until a message is whole). link_buf: bytes a busy leader takes per exchange (0: every message applies
@@ -328,6 +337,13 @@ C007_RUNTIME = dict(rt_export_start="pump", d_arena_fit="stripe", p_active_expor
 C007_FRONTEND = (11.0, 2.5)
 
 
+def _pcts(xs) -> dict:
+    """n, p50, p90 and max of a sample (pd_router's and DecodeScheduler's definition); {"n": 0} when empty."""
+    xs = sorted(xs)
+    return dict(n=len(xs), p50=xs[len(xs) // 2], p90=xs[min(len(xs) - 1, int(0.9 * len(xs)))], max=xs[-1]) \
+        if xs else dict(n=0)
+
+
 def rank_pages(n: int, cp: int = 8, tp: int = TP_RANKS) -> int:
     """The largest per-rank page count of a request prefilled to n positions (pd_xfer.own_pages: page p on rank p %
     cp, the extent on a whole stripe)."""
@@ -479,6 +495,13 @@ class DecodeSched:
         self.max_live = 0
         self.wait_s = 0.0
         self.imp: list[deque] = [deque() for _ in range(groups)]  # "runtime": seated imports per group (FIFO)
+        # plan 41 (d_admit "backfill"): the reservation (holder rid, group, its span, iteration, time) and the served
+        # telemetry (DecodeScheduler stats.admit; the waits in iterations and seconds)
+        self.resv: tuple | None = None
+        self.admit = dict(blocked_iters=0, bypass=0, bypass_resv=0, resv=0, resv_kept=0)
+        self.waits: dict[str, list] = {"queue_wait_iters": [], "holder_wait_iters": [], "queue_wait_s": [],
+                                       "holder_wait_s": []}
+        self.blocked_at = -1
 
     def idle(self) -> bool:
         return (not self.ready and not self.queue and not any(self.live) and not any(self.imp)
@@ -517,6 +540,9 @@ class DecodeSched:
                 else:
                     sp[i][0] = lo + need
                 return
+            if lo < base and base + need <= hi:  # (plan 41: a placement inside a range, the backfill's top one)
+                sp[i:i + 1] = [[lo, base]] + ([[base + need, hi]] if base + need < hi else [])
+                return
         raise AssertionError((g, base, need, sp))
 
     def release(self, g: int, base: int, need: int) -> None:
@@ -533,6 +559,70 @@ class DecodeSched:
             else:
                 merged.append([lo, hi])
         self.space[g] = merged
+
+    # plan 41 (d_admit "backfill", d_arena_fit "stripe"): DecodeScheduler._clears / _no_delay on this model's state
+    # (planner-admit's admit3 what-if: predicted_wait and the nodelay placement)
+    @staticmethod
+    def _merge(space: list) -> list:
+        space.sort()
+        merged = [space[0]]
+        for lo, hi in space[1:]:
+            if lo == merged[-1][1]:
+                merged[-1][1] = hi
+            else:
+                merged.append([lo, hi])
+        return merged
+
+    def clears(self, g: int, need: int, extra: tuple | None = None) -> float:
+        """Output tokens of lockstep progress until group g has a seat and a contiguous range of `need` if nothing else
+        were seated there: its requests (decoding, or seated with an import on the way) end in order of their remaining
+        output (ties: arena order), each freeing its seat and extent (0: room now; inf: never). extra (remaining, base,
+        span): as if that request were seated there too (EASY's no-delay test)."""
+        reqs = [(q["want"] - q["out"], q["base"], q["need"]) for q in self.live[g]] + \
+               [(q["want"] - q["out"], q["base"], q["need"]) for q in self.imp[g]]
+        space = [list(r) for r in self.space[g]]
+        if extra is not None:
+            rem, b0, nd = extra
+            out = []
+            for lo, hi in space:
+                if lo < b0 + nd and b0 < hi:
+                    if lo < b0:
+                        out.append([lo, b0])
+                    if b0 + nd < hi:
+                        out.append([b0 + nd, hi])
+                else:
+                    out.append([lo, hi])
+            space = out
+            reqs.append(extra)
+        reqs.sort()
+        load = len(reqs)
+        if load < self.rows and any(hi - lo >= need for lo, hi in space):
+            return 0.0
+        for rem, base, nd in reqs:
+            space = self._merge(space + [[base, base + nd]])
+            load -= 1
+            if load < self.rows and any(hi - lo >= need for lo, hi in space):
+                return float(rem)
+        return float("inf")
+
+    def no_delay(self, g: int, hold: int, rem: int, need: int) -> int | None:
+        """A placement of a `need`-token request with `rem` tokens to go in the holder's group g (each fitting free
+        range's start, then its top) after which the holder's (span `hold`) clearance there is no later, or None."""
+        now_w = self.clears(g, hold)
+        cands = []
+        for lo, hi in self.space[g]:
+            if hi - lo >= need:
+                cands += [lo] + ([hi - need] if hi - need != lo else [])
+        for b0 in cands:
+            if self.clears(g, hold, (rem, b0, need)) <= now_w:
+                return b0
+        return None
+
+    def blocked(self, it: int) -> None:
+        """Telemetry: a pass found a request that fits nowhere while a seat was free (once per decode iteration)."""
+        if self.blocked_at != it:
+            self.blocked_at = it
+            self.admit["blocked_iters"] += 1
 
 
 class DecodePool:
@@ -578,6 +668,8 @@ class PDSimRunner(Glm5SimRunner):
         self.n_prefill = len(self.replicas)
         self.dpool = DecodePool(len(self.replicas), DecodeSched(pd.d_groups, pd.d_seats, int(pd.d_arena_tokens),
                                                                 fit=pd.d_arena_fit, k=self.k))
+        if pd.d_admit == "backfill" and pd.d_arena_fit != "stripe":
+            raise ValueError("d_admit 'backfill' places requests in the stripe arena's free ranges: d_arena_fit 'stripe'")
         self.replicas.append(self.dpool)
         self.arrival_hint: Callable[[], float | None] | None = None  # the harness's next send time (idle bound)
         self.prompt_len: dict[int, int] = {}
@@ -1062,27 +1154,46 @@ class PDSimRunner(Glm5SimRunner):
 
     # ------------------------------------------------------------------------------------------------- decode pool
     def _admit_d_runtime(self) -> None:
-        """DecodeScheduler's decode-only admission (0c843099): FIFO (a head that fits nowhere holds the queue), the
-        least-loaded group with a seat (live + importing < d_seats) and arena room, on a tie a group on the prefill
-        group's node; the seat's import then runs one piece per iteration (`_pump_imports`)."""
+        """DecodeScheduler's decode-only admission (0c843099): the least-loaded group with a seat (live + importing <
+        d_seats) and arena room, on a tie a group on the prefill group's node; the seat's import then runs one piece
+        per iteration (`_pump_imports`). Which queued request goes next is `d_admit`'s: "fifo" (a head that fits
+        nowhere holds the queue), "backfill" (plan 41: the oldest request that fits nowhere while a seat is free
+        reserves the group that clears first for it, `DecodeSched.clears`; the others are seated in any other group
+        they fit, in the reserved one only at a placement that does not move that clearance later, `no_delay`; the
+        holder as soon as it fits anywhere) or "skip" (what-if)."""
         d, ds, pd = self.dpool, self.dpool.sched, self.pd
         now = d.clock.now_s
         while ds.ready and ds.ready[0][0] <= now + 1e-12:
-            ds.queue.append(heapq.heappop(ds.ready)[2])
+            q = heapq.heappop(ds.ready)[2]
+            q["it_q"] = self.d_iters  # (telemetry: the queue wait in iterations)
+            ds.queue.append(q)
         d_kda = pd.exposed_kda_ms if pd.d_exposed_kda_ms is None else pd.d_exposed_kda_ms
         rt = RUNTIME_HANDOFF
-        if pd.d_admit not in ("fifo", "skip"):
-            raise ValueError(f"d_admit {pd.d_admit!r}: 'fifo' | 'skip'")
+        if pd.d_admit not in ("fifo", "skip", "backfill"):
+            raise ValueError(f"d_admit {pd.d_admit!r}: 'fifo' | 'backfill' | 'skip'")
+        backfill = pd.d_admit == "backfill"
         skipped: list = []
         while ds.queue:
             q = ds.queue[0]
             need = ds.need(q["ctx"], q["want"])  # (d_arena_fit "stripe": the arena_span of whole stripes)
             seats = [g for g in range(ds.dp) if ds.load(g) < ds.rows]
-            room = [g for g in seats if ds.fit(g, need) is not None]
+            fits = {g: ds.fit(g, need) for g in seats}
+            r = ds.resv
+            if backfill and r is not None and r[0] != q["rid"] and fits.get(r[1]) is not None:  # the holder's group
+                fits[r[1]] = ds.no_delay(r[1], r[2], q["want"] - q["out"] + self._d_margin(q), need)
+            room = [g for g in seats if fits[g] is not None]
             if not room:
                 if seats:
                     ds.fit_waits += 1
+                    ds.blocked(self.d_iters)
                 if pd.d_admit == "skip" and seats:  # (what-if: the next one that fits goes ahead)
+                    skipped.append(ds.queue.popleft())
+                    continue
+                if backfill and seats:
+                    if ds.resv is None:  # the oldest request that fits nowhere reserves the group that clears first
+                        g = min(range(ds.dp), key=lambda g: (ds.clears(g, need), ds.load(g), g))
+                        ds.resv = (q["rid"], g, need, self.d_iters, now)
+                        ds.admit["resv"] += 1
                     skipped.append(ds.queue.popleft())
                     continue
                 break
@@ -1090,20 +1201,37 @@ class PDSimRunner(Glm5SimRunner):
             node = rt["p_group_node"][h["group"]] if h["group"] < len(rt["p_group_node"]) else None
             near = {g for g in range(ds.dp) if g < len(rt["d_group_node"]) and rt["d_group_node"][g] == node}
             g = min(room, key=lambda g: (ds.load(g), g not in near, g))
+            if ds.resv is not None and ds.resv[0] == q["rid"]:  # the holder: seated as soon as it fits anywhere
+                ds.admit["resv_kept"] += g == ds.resv[1]
+                ds.waits["holder_wait_iters"].append(self.d_iters - ds.resv[3])
+                ds.waits["holder_wait_s"].append(now - ds.resv[4])
+                ds.resv = None
+            elif skipped:  # seated past an older request that fits nowhere
+                ds.admit["bypass"] += 1
+                ds.admit["bypass_resv"] += ds.resv is not None and g == ds.resv[1]
             ds.queue.popleft()
             ds.wait_s += now - q["t_ready"]
+            ds.waits["queue_wait_iters"].append(self.d_iters - q.get("it_q", self.d_iters))
+            ds.waits["queue_wait_s"].append(now - q["t_ready"])
             self._mark(q["rid"], "seat", now)
             if pd.d_exposed_ms_per_page or d_kda:
                 ms = h["pages"] * pd.d_exposed_ms_per_page + d_kda
                 d.clock.advance_ms(ms)
                 self.d_block_s += ms / 1e3
                 now = d.clock.now_s
-            q["need"], q["base"] = need, ds.fit(g, need)
+            q["need"], q["base"] = need, fits[g]
             q["pieces"] = q["left"] = -(-h["pages"] // pd.rt_import_pages) + pd.rt_import_extra
             ds.take(g, q["base"], need)
             ds.imp[g].append(q)
         if skipped:  # (the skipped heads keep their places, ahead of the rest)
             ds.queue.extendleft(reversed(skipped))
+
+    def _d_margin(self, q: dict) -> int:
+        """Plan 41: DecodeScheduler._margin, the tokens the others commit while q's streamed import runs (its pieces x
+        (k + 1)); 0 without d_backfill_margin."""
+        if not self.pd.d_backfill_margin:
+            return 0
+        return (-(-q["h"]["pages"] // self.pd.rt_import_pages) + self.pd.rt_import_extra) * (self.k + 1)
 
     def _pump_imports(self, in_flight: bool) -> None:
         """RankXfer.pump on the decode pool: one piece of each group's head import per iteration in flight, else every
@@ -1366,6 +1494,8 @@ class PDSimRunner(Glm5SimRunner):
             "d_queue_wait_s": ds.wait_s,
             "d_arena_fit": ds.fit_mode,
             "d_fit_waits": ds.fit_waits,
+            # plan 41: the decode-only admission's telemetry as the service's /state replicas[].admit (whole run)
+            "d_admit": dict(rule=self.pd.d_admit, **ds.admit, **{k: _pcts(v) for k, v in ds.waits.items()}),
             "d_spec_al": ds.stats.spec_committed_tokens / ds.stats.spec_verify_steps if ds.stats.spec_verify_steps else 0.0,
             **(self._runtime_stats() if self.runtime else {}),
         }

@@ -716,10 +716,13 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
     sched = pd_sched.scheduler_class(role)(
         ecfg, S.EOS_IDS, chunk=S.chunk(prof), max_rows=cap, warmed=warmed, on_admit=on_admit,
         wave_capacity=prof.wave_capacity(ecfg.pgroups, cap), spec=spec, continuous=prof.continuous, prefix=pcfg,
-        coalesce=S.coalesce_config(prof), defer_steps=S.prefill_defer_steps(prof), xhalf=ecfg.prefill_xhalf)
+        coalesce=S.coalesce_config(prof), defer_steps=S.prefill_defer_steps(prof), xhalf=ecfg.prefill_xhalf,
+        **pd_sched.pool_options(role, prof))  # (plan 41: the decode pool's admission rule)
     if role is not None:
         pd_xfer.attach_rank(sched, eng, ecfg, rank, log, on_selftest=lambda kind, text: selftest._exit(
             selftest.exit_code("pd_handoff", kind), log, True))
+    if role == "decode":
+        log(f"decode-only admission: {sched.admit} (Profile.decode_admit)")
     if sched.cache is not None:
         log(f"prefix reuse on: {ecfg.kda_snaps} KDA snapshot slots per DP group, arena {ecfg.arena_tokens} tokens, "
             f"host tier {sched.cache.host_bytes / 2**30:.2f} GiB per rank (page {sched.cache.page_bytes} B, "

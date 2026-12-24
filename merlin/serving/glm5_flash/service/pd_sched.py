@@ -22,12 +22,34 @@ PrefillScheduler (the prefill pool):
   ("pd_export_done", rid). A cancel while it streams completes it at that event.
 DecodeScheduler (the decode pool; no prefix cache, no prefill):
 - ("pd_import", rid, prompt, max_tokens, ignore_eos, handoff, xfer) (or `submit_import`) queues a handed-off request
-  prefilled to n = handoff.n. The decode-only admission (FIFO: a head that fits nowhere holds the queue) seats it at
-  position n, lowest slot first, in a DP group with a free request slot (the row-bucket rule as its inputs: `max_rows`
-  requests per group, the profile's rows_per_group, and the verify-capable slots of ecfg.spec_rows at k + 1 rows each:
-  plan 11's (16, 24, 32) with 8 seats) and arena room for its whole span (`arena_span(L, max_tokens, k)`). WHICH group
-  is one pure function, `pick_group` (plan 16's hook): the least loaded, on a tie the groups `near` its prefill group
-  (NUMA: pd_roles.near_groups), then the lowest index.
+  prefilled to n = handoff.n. The decode-only admission seats it at position n, lowest slot first, in a DP group with a
+  free request slot (the row-bucket rule as its inputs: `max_rows` requests per group, the profile's rows_per_group,
+  and the verify-capable slots of ecfg.spec_rows at k + 1 rows each: plan 11's (16, 24, 32) with 8 seats) and arena
+  room for its whole span (`arena_span(L, max_tokens, k)`: a contiguous first fit of whole stripes). WHICH group is one
+  pure function, `pick_group` (plan 16's hook): the least loaded, on a tie the groups `near` its prefill group (NUMA:
+  pd_roles.near_groups), then the lowest index. WHICH queued request goes next is the profile's rule
+  (Profile.decode_admit, `admit`):
+  - "fifo": in order; a head that fits nowhere holds the queue (a long request is never overtaken).
+  - "backfill" (glm-agentx-uc-c32 plan 41, EASY backfilling with one reservation): every pass scans the whole queue in
+    order. The oldest request that fits nowhere while some group has a free seat is the holder: it reserves the group
+    that clears first for it (`_clears`: the output tokens of lockstep progress until the group has a free seat and
+    the holder's span contiguous if nothing else were seated there, its requests ending in order of max_tokens -
+    n_out; ties to the least loaded, then the lowest index; a `place`-pinned holder reserves its own group). Every
+    other request is seated in any other group it fits; in the reserved group only at a placement (a fitting free
+    range's start, then its top) after which that clearance, with the request counted as ending its output plus its
+    streamed import's iterations x (k + 1) tokens later (`_margin`), is no later than before. The holder is scanned
+    first on every pass and seated as soon as it fits anywhere; its seat or cancel ends the reservation. With no free
+    seat anywhere the scan stops (the order is kept). Every input is scheduler state, so every rank decides alike.
+    Bound: let C be the holder's predicted clearance (tokens) at its reservation. A seat in the reserved group never
+    moves it later: the request sits outside the room the holder needs, or it ends (output and import) within C
+    tokens; every imported request commits >= 1 token per iteration. So the holder is seated within C iterations of
+    its reservation, plus the iterations its group's imports queue behind one another (one piece per group per
+    iteration) and the imports still running at the reservation. Where the model is exact (every live request the
+    same tokens per iteration, instant imports), within C tokens of progress (tests/test_pd_admit.py).
+  Telemetry (`stats.admit`, the frontend's /state replicas[].admit; decode iterations as the clock): the iterations at
+  which a pass found a request that fits nowhere while a seat was free (FIFO's convoy condition), the requests seated
+  past such a request (and of them in the reserved group), the reservations (and the holders seated in their group),
+  every request's queue wait (pd_import to seat) and the holders' waits (reservation to seat), n / p50 / p90 / max.
 - A seat is taken only with nothing in flight on the pool (no plan handed out and not yet applied): a pipelined
   iteration may still run a finished request's (zombie) rows on its slot's KDA ring and its old pages, which the import
   must not race. So `plan_spec_next` / `plan_next` return None (the loop drains, as for a prefill in a colocated
@@ -57,10 +79,20 @@ Reports (`take_reports`, the pool leader's link messages, before its "tok" / "fr
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
+from collections import deque
 from typing import NamedTuple, Sequence
 
-from .scheduler import ReplicaScheduler, Seq, UnwarmedShape, arena_span
+from .scheduler import ARENA_PAGE, ReplicaScheduler, Seq, UnwarmedShape, arena_span
+
+ADMIT_RULES = ("fifo", "backfill")  # the decode-only admission's rules (Profile.decode_admit; module docstring)
+# plan 41: the margin of a request seated in the holder's group is its streamed import's iterations (pd_xfer.RankXfer.
+# import_pieces: its most loaded rank's pages in GATHER_PAGES-page pieces, plus the tail's issue and the last landing;
+# on a CP-striped arena rank t holds every cp-th page) x the k + 1 tokens every other request may commit meanwhile
+IMPORT_PIECE_PAGES = 2  # = pd_xfer.GATHER_PAGES
+IMPORT_EXTRA_PIECES = 2
+WAIT_SAMPLES = 4096  # the telemetry's waits: the last 4096 of each kind (as pd_router's latency samples)
 
 
 class Handoff(NamedTuple):
@@ -91,6 +123,62 @@ def pick_group(n: int, views: Sequence[GroupView]) -> int:
     on a tie a group on the prefill group's NUMA node, then the lowest index. Pure, and the only place the choice is
     made (plan 16's depth-spreading admission replaces it; the simulator can call it as is)."""
     return min(views, key=lambda v: (v.load, not v.near, v.group)).group
+
+
+class Reservation(NamedTuple):
+    """The backfill rule's reservation (DecodeScheduler, admit "backfill")."""
+
+    rid: int  # its holder: the oldest queued request that fits no group while a seat is free
+    group: int  # the group that clears first for it (`DecodeScheduler._clears`)
+    need: int  # the holder's arena span
+    at: int  # decode iterations applied when it was made (the holder-wait telemetry)
+
+
+def pool_options(role: str | None, prof) -> dict:
+    """A pool scheduler's own options from its engine profile (worker.serve): the decode pool's admission rule."""
+    return {"admit": prof.decode_admit} if role == "decode" else {}
+
+
+def _cut(space: list, lo: int, hi: int) -> list:
+    """Free ranges `space` without [lo, hi) (a placement inside one of them)."""
+    out = []
+    for a, b in space:
+        if a < hi and lo < b:
+            if a < lo:
+                out.append([a, lo])
+            if hi < b:
+                out.append([hi, b])
+        else:
+            out.append([a, b])
+    return out
+
+
+def _merged(space: list) -> list:
+    """Free ranges sorted, adjacent ones merged (ReplicaScheduler._release's)."""
+    space = sorted(space)
+    out = [list(space[0])]
+    for lo, hi in space[1:]:
+        if lo == out[-1][1]:
+            out[-1][1] = hi
+        else:
+            out.append([lo, hi])
+    return out
+
+
+class _Waits:
+    """The last WAIT_SAMPLES waits (decode iterations), kept sorted: n, p50, p90 and max as pd_router's samples."""
+
+    def __init__(self):
+        self.order: deque[int] = deque()
+        self.sorted: list[int] = []
+
+    def add(self, w: int) -> dict:
+        self.order.append(w)
+        bisect.insort(self.sorted, w)
+        if len(self.order) > WAIT_SAMPLES:
+            del self.sorted[bisect.bisect_left(self.sorted, self.order.popleft())]
+        s, n = self.sorted, len(self.sorted)
+        return dict(n=n, p50=s[n // 2], p90=s[min(n - 1, int(0.9 * n))], max=s[-1])
 
 
 class PrefillScheduler(ReplicaScheduler):
@@ -205,16 +293,27 @@ class PrefillScheduler(ReplicaScheduler):
 class DecodeScheduler(ReplicaScheduler):
     """The decode pool's scheduler (module docstring). near(prefill group) -> the decode groups on its NUMA node (the
     admission's tie preference; None: none). load(seq): the rank's synchronous import of a seated request's state
-    (the worker's; None: the caller imports `take_seated()` and calls `imported`, as the simulator)."""
+    (the worker's; None: the caller imports `take_seated()` and calls `imported`, as the simulator). admit: which
+    queued request is seated next, "fifo" | "backfill" (Profile.decode_admit, `pool_options`)."""
 
     role = "decode"
 
-    def __init__(self, ecfg, eos_ids, *, near=None, load=None, **kw):
+    def __init__(self, ecfg, eos_ids, *, near=None, load=None, admit: str = "fifo", **kw):
         assert kw.get("prefix") is None, "the decode pool holds no prefix cache (it lives on the prefill pool)"
+        if admit not in ADMIT_RULES:
+            raise ValueError(f"decode admission {admit!r}: one of {', '.join(ADMIT_RULES)}")
         kw["continuous"] = True
         super().__init__(ecfg, eos_ids, **kw)
         assert self.arena, "the decode pool imports into the token arena (EngineConfig.arena_tokens)"
         self.near, self.load = near, load
+        self.admit = admit
+        self.mtp = int(getattr(ecfg, "mtp_k", 0) or 0)
+        self.resv: Reservation | None = None  # "backfill": the holder's reservation
+        self.queued_at: dict[int, int] = {}  # rid -> decode iterations applied when it was queued (telemetry)
+        self.waits = {"queue_wait_iters": _Waits(), "holder_wait_iters": _Waits()}
+        self.blocked_at = -1  # the last iteration counted in stats.admit["blocked_iters"]
+        self.stats.admit = dict(rule=admit, blocked_iters=0, bypass=0, bypass_resv=0, resv=0, resv_kept=0,
+                                queue_wait_iters={}, holder_wait_iters={})
         self.stream = False  # stage 3: seats taken with an iteration in flight (the streamed import)
         self.inflight = 0  # plans handed out and not yet applied (a seat waits for 0 unless `stream`)
         self.seating: dict[int, Seq] = {}  # rid -> seated, state not yet in (slot and pages held, in no plan)
@@ -239,6 +338,7 @@ class DecodeScheduler(ReplicaScheduler):
         s.handoff, s.xfer, s.place = h, xfer, place  # (the import reads both)
         self.by_rid[h.rid] = s
         self.waiting.append(s)
+        self.queued_at[h.rid] = self.stats.steps_decode
 
     def _load(self, g: int) -> int:
         return len(self.groups[g]) + sum(1 for s in self.seating.values() if s.group == g)
@@ -247,45 +347,179 @@ class DecodeScheduler(ReplicaScheduler):
         return tuple(len(s.prompt) + s.n_out for s in self.groups[g]) + tuple(
             len(s.prompt) + s.n_out for s in self.seating.values() if s.group == g)
 
-    def _room(self, s: Seq, need: int) -> list[int]:
-        return [g for g in range(self.dp) if self.free[g] and self._load(g) < self.max_rows
-                and (s.place is None or g == s.place) and self._fit(g, need) is not None]
+    def _seat_free(self, g: int) -> bool:
+        return bool(self.free[g]) and self._load(g) < self.max_rows
+
+    def _room(self, s: Seq, need: int) -> dict[int, int]:
+        """The groups s can take now -> its base there (a contiguous first fit), in group order."""
+        room = {}
+        for g in range(self.dp):
+            if self._seat_free(g) and (s.place is None or g == s.place):
+                base = self._fit(g, need)
+                if base is not None:
+                    room[g] = base
+        return room
 
     def _seatable(self) -> bool:
+        if self.admit == "backfill":
+            return self._admit_backfill(dry=True)
         return bool(self.waiting) and bool(self._room(self.waiting[0], self._need(self.waiting[0])))
 
     def _admit(self) -> None:
         if self.inflight and not self.stream:
             return  # (an iteration in flight may still touch a freed slot's KDA ring / pages: seat after it)
+        if self.admit == "backfill":
+            self._admit_backfill()
+            return
         placed = 0
         while self.waiting:
             s = self.waiting[0]
             need = self._need(s)
             room = self._room(s, need)
             if not room:
+                if any(self._seat_free(g) for g in range(self.dp)):
+                    self._blocked()
                 break  # FIFO: the head waits for a seat / pages (a long request is never overtaken forever)
-            near = (self.near(s.handoff.group) if self.near is not None else None) or ()
-            g = pick_group(s.pos, [GroupView(k, self._load(k), k in near, self._depths(k)) for k in room])
-            self.waiting.popleft()
-            self.free[g].sort()  # lowest slot first (the verify blocks are packed by live count: `_pack`)
-            s.group, s.slot = g, self.free[g].pop(0)
-            s.base = self._fit(g, need)
-            self._take(g, s.base, need)
-            s.alloc = need
-            self.seating[s.rid] = s
+            g = self._pick(s, room)
+            self._seat(0, s, g, room[g], need)
             placed += 1
-            if self.record:
-                self.seated.append((s.rid, g))
-            if self.on_admit is not None:
-                self.on_admit(g, s.slot, s.prompt, s.pos)
-            if self.load is None:
-                self.seats.append((s.rid, g, s.slot, s.base, s.pos))
-            else:
-                self.load(s)
-                self.imported(s.rid)
         if placed:
             self.stats.waves += 1
             self.stats.wave_rows_total += placed
+
+    def _admit_backfill(self, dry: bool = False) -> bool:
+        """The "backfill" rule's pass (module docstring) -> whether it seated a request. dry (`_seatable`): whether it
+        would seat one now, nothing changed."""
+        resv, placed, i, ad = self.resv, 0, 0, self.stats.admit
+        clear = None  # the holder's clearance in its group (this pass's, until a seat there)
+        while i < len(self.waiting):
+            s = self.waiting[i]
+            need = self._need(s)
+            room = self._room(s, need)
+            if resv is not None and resv.rid != s.rid and resv.group in room:  # the holder's group: no delay
+                if clear is None:
+                    clear = self._clears(resv.group, resv.need)
+                base = self._no_delay(s, need, resv, clear)
+                if base is None:
+                    del room[resv.group]
+                else:
+                    room[resv.group] = base
+            if not room:
+                if not any(self._seat_free(g) for g in range(self.dp)):
+                    break  # no free seat anywhere: nothing can be seated now
+                if resv is None:  # the oldest request that fits nowhere reserves the group that clears first for it
+                    gs = [s.place] if s.place is not None else range(self.dp)
+                    resv = Reservation(s.rid, min(gs, key=lambda k: (self._clears(k, need), self._load(k), k)), need,
+                                       self.stats.steps_decode)
+                    clear = None
+                    if not dry:
+                        self.resv = resv
+                        ad["resv"] += 1
+                if not dry:
+                    self._blocked()
+                i += 1
+                continue
+            if dry:
+                return True
+            g = self._pick(s, room)
+            self._seat(i, s, g, room[g], need)
+            placed += 1
+            if resv is not None and g == resv.group:
+                clear = None
+            if resv is not None and resv.rid == s.rid:  # the holder: seated as soon as it fits anywhere
+                ad["resv_kept"] += g == resv.group
+                ad["holder_wait_iters"] = self.waits["holder_wait_iters"].add(self.stats.steps_decode - resv.at)
+                resv = self.resv = None
+                clear = None
+            elif i:  # seated past an older request that fits nowhere (the reservation's holder)
+                ad["bypass"] += 1
+                ad["bypass_resv"] += resv is not None and g == resv.group
+        if placed:
+            self.stats.waves += 1
+            self.stats.wave_rows_total += placed
+        return bool(placed)
+
+    def _pick(self, s: Seq, room) -> int:
+        near = (self.near(s.handoff.group) if self.near is not None else None) or ()
+        return pick_group(s.pos, [GroupView(k, self._load(k), k in near, self._depths(k)) for k in room])
+
+    def _seat(self, i: int, s: Seq, g: int, base: int, need: int) -> None:
+        """Seat waiting[i] = s in group g at arena offset base, lowest slot first."""
+        del self.waiting[i]
+        self.free[g].sort()  # lowest slot first (the verify blocks are packed by live count: `_pack`)
+        s.group, s.slot = g, self.free[g].pop(0)
+        s.base = base
+        self._take(g, base, need)
+        s.alloc = need
+        self.seating[s.rid] = s
+        now = self.stats.steps_decode
+        self.stats.admit["queue_wait_iters"] = self.waits["queue_wait_iters"].add(now - self.queued_at.pop(s.rid, now))
+        if self.record:
+            self.seated.append((s.rid, g))
+        if self.on_admit is not None:
+            self.on_admit(g, s.slot, s.prompt, s.pos)
+        if self.load is None:
+            self.seats.append((s.rid, g, s.slot, s.base, s.pos))
+        else:
+            self.load(s)
+            self.imported(s.rid)
+
+    def _blocked(self) -> None:
+        """Telemetry: a pass found a request that fits nowhere while a seat was free (once per decode iteration)."""
+        if self.blocked_at != self.stats.steps_decode:
+            self.blocked_at = self.stats.steps_decode
+            self.stats.admit["blocked_iters"] += 1
+
+    # ------------------------------------------------------------------ plan 41: the backfill rule's model
+    @staticmethod
+    def _left(s: Seq) -> int:
+        """Output tokens s may still write (exact under ignore_eos, an upper bound otherwise)."""
+        return max(0, s.max_tokens - s.n_out)
+
+    def _margin(self, s: Seq) -> int:
+        """The tokens every other request may commit while s's streamed import runs (module docstring)."""
+        pages = -(-s.pre // ARENA_PAGE)  # its logical pages
+        rank = -(-pages // self.cp)  # the most loaded rank's
+        return (-(-rank // IMPORT_PIECE_PAGES) + IMPORT_EXTRA_PIECES) * (self.mtp + 1)
+
+    def _clears(self, g: int, need: int, extra: tuple | None = None) -> float:
+        """Output tokens of lockstep progress until group g has a free request slot and `need` contiguous arena tokens
+        if nothing else were seated there: its requests (decoding or seating) end in order of `_left` (ties: arena
+        order), each freeing its slot and extent. extra (left, base, alloc): as if one more were seated there. 0: room
+        now; inf: never."""
+        reqs = [(self._left(x), x.base, x.alloc) for x in self.groups[g]]
+        reqs += [(self._left(x), x.base, x.alloc) for x in self.seating.values() if x.group == g]
+        space, slots = [list(r) for r in self.space[g]], len(self.free[g])
+        if extra is not None:
+            space = _cut(space, extra[1], extra[1] + extra[2])
+            reqs.append(tuple(extra))
+            slots -= 1
+        reqs.sort()
+        load = len(reqs)
+        if slots > 0 and load < self.max_rows and any(hi - lo >= need for lo, hi in space):
+            return 0.0
+        for left, base, alloc in reqs:
+            space = _merged(space + [[base, base + alloc]])
+            slots += 1
+            load -= 1
+            if slots > 0 and load < self.max_rows and any(hi - lo >= need for lo, hi in space):
+                return float(left)
+        return float("inf")
+
+    def _no_delay(self, s: Seq, need: int, resv: Reservation, now: float) -> int | None:
+        """s's first placement in the holder's group (each fitting free range's start, then its top) after which the
+        holder's clearance there, `now`, is no later, or None."""
+        g = resv.group
+        left = self._left(s) + self._margin(s)
+        if left <= now:  # it ends first: no placement moves the clearance (so the first, the first fit)
+            return self._fit(g, need)
+        for lo, hi in self.space[g]:
+            if hi - lo < need:
+                continue
+            for base in (lo, hi - need) if hi - need != lo else (lo,):
+                if self._clears(g, resv.need, (left, base, need)) <= now:
+                    return base
+        return None
 
     def take_seated(self) -> list[tuple]:
         """(rid, group, slot, base, n) of the requests seated since the last call (without a `load` callback): import
@@ -305,6 +539,9 @@ class DecodeScheduler(ReplicaScheduler):
         return True
 
     def _cancel(self, rid: int) -> None:
+        if self.resv is not None and self.resv.rid == rid:
+            self.resv = None  # (the holder's cancel ends its reservation; the next pass may make another)
+        self.queued_at.pop(rid, None)
         s = self.seating.pop(rid, None)
         if s is None:
             return super()._cancel(rid)
@@ -336,8 +573,8 @@ class DecodeScheduler(ReplicaScheduler):
 
     # ------------------------------------------------------------------ the step loop
     def _drain(self, seqs) -> bool:
-        """The pipelined step must not be launched: an imported request is not in it (it joins a fresh launch), or the
-        queue's head could be seated (a seat waits for nothing in flight)."""
+        """The pipelined step must not be launched: an imported request is not in it (it joins a fresh launch), or a
+        queued request could be seated (the admission rule's: a seat waits for nothing in flight)."""
         cont = {id(s) for s in seqs if s is not None}
         if (not self.stream and self._seatable()) or any(id(s) not in cont and not s.done for grp in self.groups
                                                          for s in grp):
