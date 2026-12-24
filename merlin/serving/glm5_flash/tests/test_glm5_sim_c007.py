@@ -286,13 +286,15 @@ def test_c007_measured_runs_take_their_own_service_configuration():
 
 def test_c007_pd_presets_replay_d1_and_b_not_the_live_e1_profiles():
     """Integration E1 (ff99c16f) serves plan 41's backfill admission (AGENTX_UC_C32_PD_D decode_admit), plan 42's late
-    prefill-leader exchange (AGENTX_UC_PD_PREFILL late_exchange) and its 8 MiB router link; D1 (j95) and B (j75) ran
-    none of them. Their presets are the sim's own constants, whatever the live profiles say: FIFO admission, no link,
-    no late exchange, no per-shape delta."""
+    prefill-leader exchange (AGENTX_UC_PD_PREFILL late_exchange) and its 8 MiB router link, and plan 44 (802bc1d2) a
+    512 GiB pool-wide host tier with a 32 GiB cap on AGENTX_UC_C32_PD_P; D1 (j95) and B (j75) ran none of them. Their
+    presets are the sim's own constants, whatever the live profiles say: FIFO admission, no link, no late exchange, no
+    per-shape delta, the 8 GiB per-group host tier and no pool."""
     for preset in ("pd_d1", "pd8_10_11_12_c24"):
         for cal in ("006", "007"):
             p = PD.pd_preset(preset, cal)
-            assert (p.d_admit, p.link_buf, p.link_late, p.d_step_delta_at) == ("fifo", 0, 0.0, ()), (preset, cal)
+            assert (p.d_admit, p.link_buf, p.link_late, p.d_step_delta_at, p.p_host_gb, p.p_host_pool_gb) == (
+                "fifo", 0, 0.0, (), 8.0, 0.0), (preset, cal)
 
 
 # --------------------------------------------------------------------------------- the measured runs (pinned corpus)

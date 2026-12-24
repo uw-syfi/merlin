@@ -68,6 +68,15 @@ evicted pages / snapshot slot are reused right after).
   ("fill", hid, chunk, pages)      host chunk -> logical pages (same chunking as the spill, same rank residues)
   ("fill_snap", hid, kda_slot)     host snapshot -> a request's KDA slot (the scheduler fills the slot); hid is kept
   ("hdrop", hid)                   free host entry hid (no device work)
+Pool-wide budget (glm-agentx-uc-c32 plan 44; PrefixCache(host_pool_bytes=...), None: off). The DP groups' host
+entries share one budget: sum(host_used) <= host_pool_bytes, in host_used's unit (bytes per rank of a group, so a
+pool of R ranks per group holds at most R x host_pool_bytes), and host_bytes is each group's cap. A spill first drops
+its own group's LRU host entries past the cap (as without the pool), then the least recently used host entry of ANY
+group until the pool fits it (the cap's drops are forced, so this order drops a subset of what the reverse order
+would). A dropped entry's "hdrop" is queued on its own group, after that group's earlier ops (its ranks hold the
+entry's stripes and run the op). Every rank's cache tracks every group and sees the same events, so the cross-group
+drops are the same on every rank. Plan 8's kept entry is never dropped by its own admission's spills, whatever its
+group: a spill that fits the cap or the pool only without it is skipped.
 
 Cross-group prefix migration (issue 19 option B, `xmove`; PrefixCache(xmove=True), off by default and SIM-ONLY:
 `Engine.run_ops` has no xexport / ximport yet and `settings.prefix_config` never turns it on). A request whose deepest
@@ -225,13 +234,16 @@ class Decision:
 class PrefixCache:
     def __init__(self, dp: int, arena_tokens: int, nsnap: int, sticky: int = STICKY, copy: bool = True,
                  align: int = SNAP_ALIGN, gran: int = PAGE, host_bytes: int = 0, page_bytes: int = 0,
-                 snap_bytes: int = 0, host_min: int = HOST_MIN, xmove: bool = False, memo: bool = True):
+                 snap_bytes: int = 0, host_min: int = HOST_MIN, xmove: bool = False, memo: bool = True,
+                 host_pool_bytes: int | None = None):
         """gran (AgentX stage 3a): the extent granule and the scratch region, a multiple of PAGE: PAGE on a replicated
         arena; a stripe (arena_cp pages) on a CP-striped one, whose logical page p lives on rank p % arena_cp, so
         stripe-aligned extents keep every page copy (src page i -> dst page i) on one rank. A copy op then carries
         up to COPY_PAGES pages per rank (COPY_PAGES x gran / PAGE logical pages).
         host_bytes (plan 2): the host tier's budget per rank (0: off); page_bytes / snap_bytes: the host bytes of one
-        physical arena page / one KDA snapshot on a rank. xmove (issue 19, sim-only): migrate a sticky hit to another
+        physical arena page / one KDA snapshot on a rank. host_pool_bytes (plan 44): one budget for every group's host
+        entries together, in host_used's unit (module docstring, "Pool-wide budget"); host_bytes is then each group's
+        cap. None: each group's own budget only. xmove (issue 19, sim-only): migrate a sticky hit to another
         group instead of waiting (module docstring). memo (issue 14, default on): reuse unchanged wait verdicts and per-request page
         hashes (module docstring, "Admission memo")."""
         assert gran % PAGE == 0, gran
@@ -251,9 +263,12 @@ class PrefixCache:
         self.stats = dict(lookups=0, hits=0, misses=0, inplace=0, copies=0, copied_pages=0, waits=0, prompt_tokens=0,
                           cached_tokens=0, snapshots=0, snapshot_skipped=0, snap_evictions=0, evictions=0,
                           evicted_tokens=0, host_spills=0, host_spilled_tokens=0, host_hits=0, host_tokens=0,
-                          host_drops=0, xmoves=0, xmoved_pages=0, xmoved_tokens=0, waits_memo=0, hash_memo=0)
+                          host_drops=0, xmoves=0, xmoved_pages=0, xmoved_tokens=0, waits_memo=0, hash_memo=0,
+                          host_pool_drops=0)
         # host tier (plan 2)
         self.host_bytes, self.page_bytes, self.snap_bytes = int(host_bytes), int(page_bytes), int(snap_bytes)
+        assert host_pool_bytes is None or int(host_pool_bytes) >= 0, host_pool_bytes
+        self.host_pool_bytes = None if host_pool_bytes is None else int(host_pool_bytes)  # plan 44 (None: off)
         self.host_min = int(host_min)
         self.cp = gran // PAGE
         self.host_pages = HOST_PAGES * self.cp  # logical pages per host chunk
@@ -429,19 +444,27 @@ class PrefixCache:
     def _spill(self, e: Entry, keep: HostEntry | None = None) -> None:
         """Copy idle entry e's reusable prefix to the host tier, dropping LRU host entries past the budget, never
         `keep` (plan 8: the host entry whose admission drops e; its fill ops run after these drops). A spill that would
-        fit only by dropping `keep` is skipped, decided before anything is dropped."""
+        fit only by dropping `keep` is skipped, decided before anything is dropped. Plan 44, a pool-wide budget: past
+        e's group's cap, then the LRU host entries of every group until the pool fits it (module docstring)."""
         v = e.valid
         if not self.host_bytes or v < self.host_min:
             return
         g = e.group
         n = -(-v // PAGE)
         cost = self._host_cost(n)
-        if keep is not None and keep.group != g:
-            keep = None
-        if cost + (keep.nbytes if keep is not None else 0) > self.host_bytes:
+        gkeep = keep if keep is not None and keep.group == g else None  # (the cap counts group g's entries only)
+        if cost + (gkeep.nbytes if gkeep is not None else 0) > self.host_bytes:
             return
+        pool = self.host_pool_bytes
+        if pool is not None and cost + (keep.nbytes if keep is not None else 0) > pool:
+            return  # (the pool counts keep whatever its group)
         while self.host_used[g] + cost > self.host_bytes:
-            self._host_drop(min((h for h in self.hosts[g].values() if h is not keep), key=lambda h: (h.used, h.hid)))
+            self._host_drop(min((h for h in self.hosts[g].values() if h is not gkeep), key=lambda h: (h.used, h.hid)))
+        if pool is not None:
+            while sum(self.host_used) + cost > pool:
+                self._host_drop(min((h for hs in self.hosts for h in hs.values() if h is not keep),
+                                    key=lambda h: (h.used, h.hid)))
+                self.stats["host_pool_drops"] += 1
         h = HostEntry(self.next_hid, g, _pack(e.tokens), e.salt, v, n, cost, used=e.used)
         self.next_hid += 1
         src = [e.base // PAGE + i for i in range(n)]
@@ -835,7 +858,10 @@ class PrefixCache:
 
     # ------------------------------------------------------------------ checks
     def check(self) -> None:
-        """Invariants (tests): free ranges and extents tile the arena exactly; snapshot slots are each owned once."""
+        """Invariants (tests): free ranges and extents tile the arena exactly; snapshot slots are each owned once; the
+        host tier within each group's budget (cap) and, with one, the pool-wide budget (plan 44)."""
+        assert self.host_pool_bytes is None or sum(self.host_used) <= self.host_pool_bytes, (self.host_used,
+                                                                                            self.host_pool_bytes)
         for g in range(self.dp):
             spans = sorted([(lo, hi, "free") for lo, hi in self.free[g]]
                            + [(e.base, e.base + e.alloc, e.eid) for e in self.entries[g].values()])

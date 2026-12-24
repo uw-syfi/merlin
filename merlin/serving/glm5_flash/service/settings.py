@@ -156,6 +156,10 @@ class Profile:
     small_from_ctx: int = 32768
     # glm-agentx-uc-c32 plan 2: the prefix cache's host-DRAM tier, GiB per rank (0: off; GLM_HOST_TIER_GB overrides)
     host_tier_gb: float = 0.0
+    # glm-agentx-uc-c32 plan 44: one host-tier budget for every DP group of the replica together, GiB of host DRAM over
+    # all its ranks (`host_pool_bytes`; the LRU then drops the least recently used host entry of any group), with
+    # host_tier_gb each group's cap per rank. None: each group's own host_tier_gb per rank (plan 2's rule).
+    host_pool_gb: float | None = None
     # glm-agentx-c22 plan 5: cross-group prefill coalescing (G, H) of a continuous profile (scheduler.py): while a
     # request decodes, a prefill step waits for >= G DP groups with a pending chunk or a chunk held H decode iterations.
     # H 0: off (the plain prefill / decode alternation).
@@ -412,8 +416,22 @@ PROFILES["TRN2_1CHIP"] = Profile(
 # The deployment's own fields stay the colocated replica's (/config's layout; AGENTX_UC_C32_COLO is that replica).
 AGENTX_UC_PD_P_ARENA_PAGES = 156
 AGENTX_UC_PD_D_SEATS = 6
+# glm-agentx-uc-c32 plan 44: P's host tier is ONE budget over the pool's 32 ranks, 512 GiB (the colocated profile's
+# total: 8 GiB per rank x 64 ranks), its LRU over every DP group, each group capped at 32 GiB per rank (Profile
+# host_pool_gb; prefix_cache.py "Pool-wide budget"). With 8 GiB per rank and group (256 GiB for the pool), D1's j95
+# filled three of the four groups ([7.53, 8.48, 8.39, 2.27] GB per rank; 64 drops) while sessions spread unevenly over
+# them, and two idle ~100k-token sessions came back fully cold (TTFT 31.9 s, 50.1 s). The calibration-007 replay of
+# this option on an E2-like arm (plan 41's backfill + E2's decode parts as their frozen step deltas; seed 42 v0-v3 +
+# seeds 43-49, paired against the per-group 8 GiB rule): +1.54 +- 0.40% tok/s/chip (median +1.67%, 8/11 up, none
+# down), host drops 4-80 -> 0-5 per run; on D1's FIFO decode admission it loses (-0.84%: freed prefill becomes decode
+# convoys), so it rides plan 41 and E2's decode parts. GLM_HOST_TIER_GB=8 restores the per-group 8 GiB rule (the pool
+# then never binds). Scheduling only: no kernel, shape or launch depends on it.
+AGENTX_UC_PD_P_HOST_POOL_GB = 512.0
+AGENTX_UC_PD_P_HOST_CAP_GB = 32.0
 PROFILES["AGENTX_UC_C32_PD_P"] = replace(PROFILES["AGENTX_UC_PD_PREFILL"], name="AGENTX_UC_C32_PD_P", numa_place=True,
-                                         arena_tokens=AGENTX_UC_PD_P_ARENA_PAGES * 2048)
+                                         arena_tokens=AGENTX_UC_PD_P_ARENA_PAGES * 2048,
+                                         host_tier_gb=AGENTX_UC_PD_P_HOST_CAP_GB,
+                                         host_pool_gb=AGENTX_UC_PD_P_HOST_POOL_GB)
 # glm-agentx-uc-c32 plan 9 step 3: D's 16- and 24-row verify sites (4 / 6 requests x 4 rows) run the fused CP decode
 # site with the indexer scores in the select kernel (level 2) from Pl 8192 (the 262,144 bucket) up; j61: the
 # colocated 16-row step at 1M 75.6 -> 62.6 ms. Only D: the P pool, the C1 profiles and the plain-decode sites stay as
@@ -648,10 +666,14 @@ def prefix_config(ecfg, prof: Profile | None = None) -> dict | None:
     n = int(getattr(ecfg, "kda_snaps", 0) or 0)
     if not n:
         return None
-    return {"snaps": n, "copy": os.environ.get("GLM_PREFIX_COPY", "1") != "0",
-            "snapshots": os.environ.get("GLM_NO_SNAPSHOT", "") != "1",  # (diagnostics: no snapshot is ever taken)
-            "align": int(os.environ.get("GLM_SNAP_ALIGN", str(SNAP_ALIGN_DEFAULT))),
-            "host_bytes": host_tier_bytes(prof)}
+    cfg = {"snaps": n, "copy": os.environ.get("GLM_PREFIX_COPY", "1") != "0",
+           "snapshots": os.environ.get("GLM_NO_SNAPSHOT", "") != "1",  # (diagnostics: no snapshot is ever taken)
+           "align": int(os.environ.get("GLM_SNAP_ALIGN", str(SNAP_ALIGN_DEFAULT))),
+           "host_bytes": host_tier_bytes(prof)}
+    pool = host_pool_bytes(ecfg, prof)
+    if pool is not None:  # plan 44 (only on a profile with host_pool_gb: every other profile's config is unchanged)
+        cfg["host_pool_bytes"] = pool
+    return cfg
 
 
 def host_tier_bytes(prof: Profile | None = None) -> int:
@@ -661,6 +683,17 @@ def host_tier_bytes(prof: Profile | None = None) -> int:
     if not kda_snaps(prof):
         return 0
     return int(float(os.environ.get("GLM_HOST_TIER_GB", str(prof.host_tier_gb))) * 2 ** 30)
+
+
+def host_pool_bytes(ecfg, prof: Profile | None = None) -> int | None:
+    """Plan 44: the prefix cache's pool-wide host budget (PrefixCache host_pool_bytes; None: off): the profile's
+    host_pool_gb of host DRAM over the replica's ranks, in the cache's unit (bytes per rank of a DP group, summed over
+    the groups), i.e. divided by the ranks of one scheduler group (ecfg.world // ecfg.pgroups: 8 on a TP8 x DP4 pool,
+    512 GiB -> 64 GiB). Only with a host tier."""
+    prof = prof or profile()
+    if prof.host_pool_gb is None or not host_tier_bytes(prof):
+        return None
+    return int(float(prof.host_pool_gb) * 2 ** 30) // (int(ecfg.world) // int(ecfg.pgroups))
 
 
 def small_prefill(prof: Profile | None = None) -> tuple[int, ...]:

@@ -4,7 +4,9 @@ of calibration 007's P/D runtime, on CPU (no corpus):
   D pool serves level 2 today, buckets >= 262,144; plan 25's per-shape savings);
 - `PDConfig.link_late`: plan 42 step 3's late prefill-leader exchange on the link what-if (`link_buf`);
 - the window's pool shares (`pd["window"]`): each pool's stepped seconds over window + grace, the prefill steps' busy
-  DP groups.
+  DP groups;
+- `PDConfig.p_host_pool_gb`: plan 44's pool-wide host budget (802bc1d2) on the prefill pool, the service's own option,
+  under the sim's pinned plan-8 host-hit rule.
 Every knob is off by default: calibrations 004-007 replay unchanged."""
 
 from __future__ import annotations
@@ -15,6 +17,8 @@ from merlin.serving.glm5_flash.service import settings as S
 from merlin.serving.glm5_flash.sim import agentx_harness as H
 from merlin.serving.glm5_flash.sim import pd_runner as PD
 from merlin.serving.glm5_flash.sim.cost_model import Glm5CostConfig, Glm5CostModel
+from merlin.serving.glm5_flash.sim.sim_runner import pin_host_hit
+from merlin.serving.glm5_flash.tests import test_plan44_host_pool as P44
 from merlin.serving.glm5_flash.tests.test_glm5_sim_pd import _corpus
 
 PROF = S.PROFILES["AGENTX_UC_C32"]
@@ -142,3 +146,40 @@ def test_window_reports_each_pools_share(tmp_path):
     assert w["p_groups_per_step"] == pytest.approx(sum((i + 1) * c for i, c in enumerate(by)) / sum(by))
     fast = H.run_corpus_window(PROF, cm, pd=pd.with_overrides({"p_step_scale": 0.5}), **kw)["pd"]["window"]
     assert fast["p_busy_s"] < w["p_busy_s"]
+
+
+# ------------------------------------------------------------------------------------------ plan 44 (802bc1d2)
+def test_plan44_knob_gives_the_prefill_pool_the_served_budgets():
+    """--pd p_host_gb=32 --pd p_host_pool_gb=512 gives the prefill pool's cache AGENTX_UC_C32_PD_P's budgets through the
+    service's own option: a 32 GiB cap per rank and group, and 512 GiB over the pool's ranks = 64 GiB per rank of a
+    group in the cache's unit (settings.host_pool_bytes). Off by default: every measured run's per-group rule."""
+    on = _runner(p_host_gb=32, p_host_pool_gb=512)
+    assert [(r.sched.cache.host_bytes, r.sched.cache.host_pool_bytes) for r in on.replicas[:on.n_prefill]] == [
+        (32 * 2 ** 30, 68_719_476_736)]
+    served = S.PROFILES["AGENTX_UC_C32_PD_P"]  # (conformance: the profile E1 + plan 44 serves)
+    assert (served.host_tier_gb, served.host_pool_gb) == (32.0, 512.0)
+    off = _runner()
+    assert [(r.sched.cache.host_bytes, r.sched.cache.host_pool_bytes) for r in off.replicas[:off.n_prefill]] == [
+        (8 * 2 ** 30, None)]
+    assert PD.PDConfig().p_host_pool_gb == 0.0 and PD.pd_preset("pd_d1", "007").p_host_pool_gb == 0.0
+
+
+@pytest.mark.parametrize("seed,steps,host,pool", [(4, 900, 50000, 110000), (5, 900, 50000, 110000),
+                                                  (3, 600, 10 ** 6, 3 * 16000)])
+def test_pinned_keep_rule_runs_plan_44s_pool_as_the_live_cache(seed, steps, host, pool):
+    """The sim's pinned plan-8 rule (pin_host_hit keep) over plan 44's live `_spill` makes every decision, op and state
+    the live PrefixCache makes, with the group cap and the pool binding in turn (plan 44's own op-sequence driver and
+    configurations: test_plan44_host_pool's both-budgets and every-rank-alike cases)."""
+    live, pinned = P44._cache(host=host, pool=pool), P44._cache(host=host, pool=pool)
+    pin_host_hit(pinned, True)
+    a, b = P44._drive(live, seed=seed, steps=steps), P44._drive(pinned, seed=seed, steps=steps)
+    assert a == b and live.stats == pinned.stats
+    assert live.stats["host_pool_drops"] > 0 and live.stats["host_hits"] > 0 and pinned.host_hit == "keep"
+
+
+def test_pinned_keep_rule_replays_e1s_recorded_sequence():
+    """With the pool off, the pinned plan-8 rule reproduces the op sequence plan 44's worker recorded on E1's
+    prefix_cache.py (398 steps, 9 host hits whose spills drop) to its digest."""
+    c = P44._cache()
+    pin_host_hit(c, True)
+    assert P44._digest(P44._drive(c, seed=1), c.stats) == P44.E1_RECORDED

@@ -56,8 +56,10 @@ chips (`d_groups` DP groups), joined by a host-staged hand-off.
   E's price     (calibration 008's worker; what-ifs, off by default) `link_late`: plan 42 step 3's late prefill-leader
                 exchange on the link what-if (`link_buf`); `d_step_delta_at`: a decode-iteration saving per (rows,
                 bucket) shape; the harness reports each pool's stepped seconds and share of window + grace and the
-                prefill steps' busy DP groups (`pd["window"]`). Every preset is the sim's own constant: a replay of
-                j75 / j95 never reads the live tree's P/D profiles (plan 41's backfill, plan 42's late exchange).
+                prefill steps' busy DP groups (`pd["window"]`); `p_host_pool_gb`: plan 44's pool-wide host budget
+                (802bc1d2) on the prefill pool, the service's own option. Every preset is the sim's own constant: a
+                replay of j75 / j95 never reads the live tree's P/D profiles (plan 41's backfill, plan 42's late
+                exchange, plan 44's pool).
 Accounting is the base runner's: TTFT from the arrival to y1, TPOT over the request's tokens after y1, tok/s/chip over
 16 chips (`cost_model.cfg.chips`). Not modeled: the router's own latency, D-side prefix retention, the hand-off's host
 DRAM, the prefill pool's HBM (its page / snapshot counts are inputs); "runtime" also leaves out the decode pool's repack
@@ -94,6 +96,11 @@ class PDConfig:
     p_replicas: int = 1
     p_arena_pages: int | None = None  # physical arena pages per rank (None: the profile's, 90)
     p_host_gb: float = 16.0  # host tier GiB per rank (the node's 512 GiB over the pool's 32 ranks)
+    # what-if (plan 44, 802bc1d2; worker-p44's knob): the prefill profile's Profile.host_pool_gb, GiB of host DRAM over
+    # the pool's ranks: the service's own pool-wide budget (settings.host_pool_bytes -> PrefixCache(host_pool_bytes=),
+    # p_host_gb then each DP group's cap per rank; AGENTX_UC_C32_PD_P serves 512 with a 32 GiB cap). 0: off (plan 2's
+    # per-group rule, every measured run's)
+    p_host_pool_gb: float = 0.0
     p_profile: tuple = ()  # ((Profile field, value), ...) for the prefill replicas only
     p_pick: str = "rr"  # the prefill pick per DP group: "rr" (the scheduler's round robin) | "srf" (shortest remaining)
     # decode pool
@@ -702,6 +709,8 @@ class PDSimRunner(Glm5SimRunner):
     def __init__(self, prof: S.Profile, cost_model=None, *, pd: PDConfig | None = None, **kw) -> None:
         pd = pd or PDConfig.proto()
         over: dict[str, Any] = dict(replicas=pd.p_replicas, coalesce=(1, 0), host_tier_gb=pd.p_host_gb)
+        if pd.p_host_pool_gb:  # (what-if: plan 44's pool-wide budget on the prefill pool, the served option)
+            over["host_pool_gb"] = float(pd.p_host_pool_gb)
         over.update(dict(pd.p_profile))
         if pd.p_arena_pages is not None:
             over["arena_tokens"] = int(pd.p_arena_pages) * 2048
