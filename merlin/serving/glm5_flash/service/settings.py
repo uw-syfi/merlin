@@ -193,6 +193,9 @@ class Profile:
     # the served region on every profile: the served y against the fp32 reference over the device's own selection,
     # taken from a front-only selection graph (selftest.union_strict_case, UNION_STRICT_TESTS)
     union_debug: bool = False
+    # glm-agentx-uc-c32 plan 42 step 3: a P/D prefill pool's late exchange (worker.serve; LATE_* below); on in the
+    # AgentX P/D prefill profile only, GLM_LATE_EXCHANGE=0 / 1 overrides it (`late_exchange()`)
+    late_exchange: bool = False
 
     def wave_capacity(self, dp: int, rows: int) -> int:
         """Requests that start a replica's wave at once (held adds >= this release it without the quiet window)."""
@@ -343,7 +346,7 @@ PROFILES["AGENTX_UC_PD_PREFILL"] = Profile(
     context_buckets=AGENTX_UC_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_UC_SPEC_BUCKETS,
     arena_tokens=AGENTX_UC_ARENA_TOKENS, arena_cp=AGENTX_UC_ARENA_CP, continuous=True, warmup_stall_s=3600.0,
     greedy_default=True, kda_snaps=AGENTX_UC_PD_PREFILL_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
-    small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
+    small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB, late_exchange=True)
 # glm-agentx-uc-c32 plan 11: AGENTX_UC_C32_D, the P/D design's decode-only replica (decode_layout "pd_decode"; one
 # 32-rank replica, TP8 x DP4 x EP32 as AGENTX_UC_C32's): up to 8 requests per DP group (slots 9) in the 16 / 24 /
 # 32-row MTP k = 3 verify buckets (routed MoE M 64 / 96 / 128; plan 34: M 96 runs natively on the M 128 kernel's
@@ -419,6 +422,39 @@ PROFILE_ENV = "GLM_PROFILE"  # set by the frontend from `--profile` for its rank
 def profile(name: str | None = None) -> Profile:
     """The named profile, else this process's (GLM_PROFILE, set by the frontend; default R1)."""
     return PROFILES[name or os.environ.get(PROFILE_ENV) or PROFILE]
+
+
+# glm-agentx-uc-c32 plan 42 step 3: the P/D prefill pool's late exchange (worker.serve, worker.Leader.late_events). A
+# busy leader reads its link once per step, right after the launch, and the frames it gets are applied after that
+# step's collect: a frame arriving during step n waits for step n + 1's exchange and is planned into step n + 2. Every
+# rank of the prefill pool runs a second exchange before collect (the branch: the pool's role and profile and a step
+# in flight, the same on every rank); the leader times it at launch + LATE_FRAC x the running-average step time of the
+# step's key (its shape and whether it runs prefix-cache ops), so a frame that arrived before then is applied after
+# step n. Fail-safe (the late exchange delays collect only if it outlasts the device step), all on the leader:
+# - no wait and an empty batch while the key has fewer than LATE_MIN_STEPS steps or averages under LATE_FLOOR_MS:
+#   250 ms, under j95's shortest served prefill step (512 x 131072, 311.6 ms warm; the 14 shapes run 311.6-1,262.3 ms)
+#   with 20% to spare; its 25% window still carries 0.92 MB at LATE_NS_PER_BYTE, above the corpus's mean add (219k
+#   tokens, ~0.68 MB), and the CPU stub's default 40 ms steps never run it;
+# - the read at LATE_FRAC x the shorter of the average and the key's shortest recent step (`lo`, of the last 16);
+# - the link's pending bytes taken only if LATE_COST_MS + LATE_NS_PER_BYTE each (the leader's read and decode, the
+#   broadcast, every rank's decode) ends LATE_GUARD_MS before launch + lo, and no byte that arrives after that check;
+#   otherwise they wait for the next step's exchange, as without the late exchange.
+# CPU calibration (task image, 4 capped cores; worker-p42 calib_late.py): an empty exchange 0.3-0.6 ms (p50), a frame
+# 18-21 ns/B at 2 ranks, 20-24 at 4, 26-28 at 8 (worst sample 32): LATE_NS_PER_BYTE is twice the 32-rank estimate.
+LATE_ENV = "GLM_LATE_EXCHANGE"  # "0" / "1": override Profile.late_exchange (A/B)
+LATE_FRAC = 0.75
+LATE_MIN_STEPS = 3  # a key's steps before its late exchange runs (its shortest step is then not a lone sample)
+LATE_FLOOR_MS = 250.0
+LATE_GUARD_MS = 5.0
+LATE_COST_MS = 2.0
+LATE_NS_PER_BYTE = 60.0
+LATE_HELD_MS = 1.0  # collect waiting less than this after a late exchange: the device step had ended (link.late.held)
+
+
+def late_exchange(prof: Profile | None = None) -> bool:
+    """Plan 42 step 3: whether this profile's prefill pool runs the late exchange (GLM_LATE_EXCHANGE overrides)."""
+    v = os.environ.get(LATE_ENV, "")
+    return v == "1" if v in ("0", "1") else bool((prof or profile()).late_exchange)
 
 
 # Decode-protected waves: queued requests wait for an empty replica; a full wave (enough requests to fill every DP
