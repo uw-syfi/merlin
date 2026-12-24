@@ -7,13 +7,13 @@
   frame that would not stays for the next step's exchange, which reads it whole); the counters;
 - worker.serve() of a one-rank prefill pool on the CPU stub (stub prefill steps of 400 or 300 ms, a gloo world of 1),
   the test as its frontend: an add that arrives mid-step is planned into the next step with the late exchange and
-  into the one after without it (GLM_LATE_EXCHANGE=0); a 3.1 MB add that arrives mid-step of a 300 ms step is left to
-  the next step's exchange; 14 frames of 0.06-3.1 MB at random phases never make a collect start late (the stub's own
-  step deadlines); and the residual the fail-safe cannot see, measured: a step that suddenly runs at half its key's
-  history is held until 75% of the history (once, then a quarter of that, then never), counted in link.late.held;
-- the multi-process P/D service on the stub (4-rank pools over gloo, 300 ms prefill steps): every prefill rank runs
-  both exchanges in lockstep (the stub's tokens, a clean stop) with the late exchange on and off, and /state's link
-  block counts it.
+  into the one after without it (Profile.late_exchange off); a 3.1 MB add that arrives mid-step of a 300 ms step is
+  left to the next step's exchange; 14 frames of 0.06-3.1 MB at random phases never make a collect start late (the
+  stub's own step deadlines); and the residual the fail-safe cannot see, measured: a step that suddenly runs at half
+  its key's history is held until 75% of the history (once, then a quarter of that, then never), counted in
+  link.late.held;
+- the multi-process P/D service on the stub (4-rank pools over gloo, 300 ms prefill steps), as served: every prefill
+  rank runs both exchanges in lockstep (the stub's tokens, a clean stop), and /state's link block counts it.
 """
 
 from __future__ import annotations
@@ -197,17 +197,19 @@ def _until(cond, what, timeout=60.0):
 
 def _pool(monkeypatch, step_ms: int, late: str, scenario):
     """worker.serve() of a one-rank AGENTX_UC_C32_PD_P prefill pool (the CPU stub, stub prefill steps of step_ms, a
-    gloo world of 1) in a thread; scenario(front, launches, collects, eng) drives it. launches: (monotonic time,
-    first prompt token per group, the step's deadline); collects: (monotonic time collect began, the step's deadline)."""
+    gloo world of 1) in a thread, its late exchange on ("1", as served) or off ("0": the profile's switch,
+    Profile.late_exchange); scenario(front, launches, collects, eng) drives it. launches: (monotonic time, first
+    prompt token per group, the step's deadline); collects: (monotonic time collect began, the step's deadline)."""
     pytest.importorskip("torch")
     import torch.distributed as dist
 
     from merlin.serving.glm5_flash.service import pd_xfer
     from merlin.serving.glm5_flash.service.stub import StubEngine
 
-    for k, v in {S.STUB_FLAG: "1", S.PROFILE_ENV: PROF, pd_roles.ROLE_ENV: "prefill", S.LATE_ENV: late,
+    for k, v in {S.STUB_FLAG: "1", S.PROFILE_ENV: PROF, pd_roles.ROLE_ENV: "prefill",
                  "GLM_STUB_PREFILL_MS": str(step_ms)}.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setitem(S.PROFILES, PROF, dataclasses.replace(S.PROFILES[PROF], late_exchange=late == "1"))
     monkeypatch.setattr(pd_xfer, "_ATTACHED", {})
     arenas = [pd_xfer.Arena.create(64 << 20, "glm_pd_arena_t42")]
     monkeypatch.setenv(pd_xfer.ARENAS_ENV, pd_xfer.arenas_env(arenas))
@@ -377,11 +379,10 @@ def test_a_step_far_shorter_than_its_key_history_is_the_residual(monkeypatch):
 
 
 # ---------------------------------------------------------------------------------------------- the service
-@pytest.mark.parametrize("late", ["1", "0"])
-def test_service_prefill_ranks_exchange_in_lockstep(tmp_path, monkeypatch, late):
-    """The P/D service on the stub (4-rank pools over gloo, 300 ms prefill steps): two concurrent 3-turn sessions give
-    the stub's tokens and the service stops cleanly whether or not every prefill rank runs the late exchange; /state
-    counts it (link.late)."""
+def test_service_prefill_ranks_exchange_in_lockstep(tmp_path, monkeypatch):
+    """The P/D service on the stub (4-rank pools over gloo, 300 ms prefill steps), its profiles as served (the late
+    exchange on the prefill pool only): two concurrent 3-turn sessions give the stub's tokens and the service stops
+    cleanly while every prefill rank runs both exchanges; /state counts them (link.late), none on the decode pool."""
     from test_pd_runtime import PD, _drained, _generate, _service, _session, stub_out
 
     sessions = [_session(seed=s, n1=9000) for s in (4, 5)]
@@ -400,16 +401,13 @@ def test_service_prefill_ranks_exchange_in_lockstep(tmp_path, monkeypatch, late)
         assert await _drained(svc)
         return res, json.loads((await svc.h_state(None)).body)
 
-    code, out = _service(PD, tmp_path, monkeypatch, scenario, extra={"GLM_STUB_PREFILL_MS": "300", S.LATE_ENV: late})
+    code, out = _service(PD, tmp_path, monkeypatch, scenario, extra={"GLM_STUB_PREFILL_MS": "300"})
     assert code == 0, code
     res, st = out["result"]
     for turns, got in zip(sessions, res):
         assert got == [(stub_out(ids, 7), "length") for ids, _ in turns]
     P, D = (r["link"]["late"] for r in st["replicas"])
-    print(f"late exchange {late}: prefill pool link.late {P}")
+    print(f"prefill pool link.late {P}")
     assert D["count"] == D["skipped"] == 0
-    if late == "1":
-        assert P["count"] >= 1 and P["skipped"] >= 1 and P["held"] == 0 and P["overrun_ms"]["max"] < 15.0, P
-        assert P["collect_wait_ms"]["min"] > S.LATE_HELD_MS, P
-    else:
-        assert P["count"] == P["skipped"] == 0 and P["overrun_ms"] == {}, P
+    assert P["count"] >= 1 and P["skipped"] >= 1 and P["held"] == 0 and P["overrun_ms"]["max"] < 15.0, P
+    assert P["collect_wait_ms"]["min"] > S.LATE_HELD_MS, P

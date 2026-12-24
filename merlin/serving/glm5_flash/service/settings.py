@@ -199,7 +199,7 @@ class Profile:
     # taken from a front-only selection graph (selftest.union_strict_case, UNION_STRICT_TESTS)
     union_debug: bool = False
     # glm-agentx-uc-c32 plan 42 step 3: a P/D prefill pool's late exchange (worker.serve; LATE_* below); on in the
-    # AgentX P/D prefill profile only, GLM_LATE_EXCHANGE=0 / 1 overrides it (`late_exchange()`)
+    # AgentX P/D prefill profile only (`late_exchange()`)
     late_exchange: bool = False
 
     def wave_capacity(self, dp: int, rows: int) -> int:
@@ -451,9 +451,8 @@ def profile(name: str | None = None) -> Profile:
 # - the link's pending bytes taken only if LATE_COST_MS + LATE_NS_PER_BYTE each (the leader's read and decode, the
 #   broadcast, every rank's decode) ends LATE_GUARD_MS before launch + lo, and no byte that arrives after that check;
 #   otherwise they wait for the next step's exchange, as without the late exchange.
-# CPU calibration (task image, 4 capped cores; worker-p42 calib_late.py): an empty exchange 0.3-0.6 ms (p50), a frame
-# 18-21 ns/B at 2 ranks, 20-24 at 4, 26-28 at 8 (worst sample 32): LATE_NS_PER_BYTE is twice the 32-rank estimate.
-LATE_ENV = "GLM_LATE_EXCHANGE"  # "0" / "1": override Profile.late_exchange (A/B)
+# CPU calibration (task image, 4 capped cores; gloo exchanges of 2-8 ranks): an empty exchange 0.3-0.6 ms (p50), a
+# frame 18-21 ns/B at 2 ranks, 20-24 at 4, 26-28 at 8 (worst sample 32): LATE_NS_PER_BYTE is twice the 32-rank estimate.
 LATE_FRAC = 0.75
 LATE_MIN_STEPS = 3  # a key's steps before its late exchange runs (its shortest step is then not a lone sample)
 LATE_FLOOR_MS = 250.0
@@ -464,9 +463,8 @@ LATE_HELD_MS = 1.0  # collect waiting less than this after a late exchange: the 
 
 
 def late_exchange(prof: Profile | None = None) -> bool:
-    """Plan 42 step 3: whether this profile's prefill pool runs the late exchange (GLM_LATE_EXCHANGE overrides)."""
-    v = os.environ.get(LATE_ENV, "")
-    return v == "1" if v in ("0", "1") else bool((prof or profile()).late_exchange)
+    """Plan 42 step 3: whether this profile's prefill pool runs the late exchange (Profile.late_exchange)."""
+    return bool((prof or profile()).late_exchange)
 
 
 # Decode-protected waves: queued requests wait for an empty replica; a full wave (enough requests to fill every DP
