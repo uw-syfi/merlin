@@ -196,6 +196,15 @@ def make_groups(world: int, tp: int, rank: int):
     return mine, dist.group.WORLD
 
 
+def _launch_world(world: int) -> int:
+    """glm-agentx-uc-c32 plan 40 step 2: the collective world of this launch (`make_groups`' W: the engine's `world`
+    ranks, or the latency layout's whole launch), whose contiguous TP cells an in-kernel collective's replica groups
+    partition (`dsa.set_cp_fuse` level 3); `world` before torch.distributed is up (CPU tests)."""
+    import torch.distributed as dist
+
+    return dist.get_world_size() if dist.is_available() and dist.is_initialized() else world
+
+
 def _make_sub_groups(world: int, tp: int, grank: int, W: int):
     """The launch's W ranks hold W / world engines of `world` contiguous ranks each (the latency layout's prefill
     halves): every rank creates every half's group and every TP cell (in the same order) and registers both
@@ -921,9 +930,11 @@ class Engine:
         assert cp in (1, ecfg.tp), ("the CP stripe width must equal the attention TP group (rank encoding, the TP "
                                     "collectives of the merge and combine)", cp, ecfg.tp)
         dsa.ARENA_CP = cp  # AgentX stage 3a (every rank the same value before any region is traced)
+        dsa.CP_SITE_WORLD = _launch_world(world)  # glm-agentx-uc-c32 plan 40 step 2: level 3's in-kernel all-gather
         dsa.set_cp_fuse(int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) if cp > 1 else 0,  # issue #21 (the profile's level)
                         rows=tuple((B, ecfg.spec_n) for B in getattr(ecfg, "dsa_cp_fuse_rows", ()) or ()) if cp > 1
                         else ())  # plan 9 step 3: the profile's multi-request verify sites at level 2
+        moe.set_decode_local(getattr(ecfg, "moe_local", "") or "")  # plan 38: the profile's item-local decode MoE
         if ecfg.arena_tokens:  # plan 7: the served union / fused-front arena prefill kernels (none without an arena)
             dsa.prefill_long_kernels()
         self.cp = cp

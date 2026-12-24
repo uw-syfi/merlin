@@ -351,10 +351,20 @@ def test_fuse_gates(monkeypatch):
     monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(16, 4), (24, 4)}))  # AGENTX_UC_C32_PD_D's
     for Pl in (8192, 12288, 32768):
         assert dsa._fuse_level(2, True, 16, 4, Pl) == 2 and dsa._fuse_level(2, True, 24, 4, Pl) == 2, Pl
-        assert dsa._fuse_level(None, True, 16, 4, Pl) == dsa.CP_FUSE * (dsa.CP_FUSE == 2), Pl
+        assert dsa._fuse_level(None, True, 16, 4, Pl) == dsa.CP_FUSE * (dsa.CP_FUSE >= 2), Pl  # (plan 40: 3 too)
     for B, n, Pl in ((16, 4, 4096), (24, 4, 1024), (16, 4, 65536), (8, 4, 32768), (32, 4, 32768), (8, 1, 32768)):
         assert dsa._fuse_level(2, True, B, n, Pl) == 0, (B, n, Pl)  # below / above the scores' range; not D's rows
     assert dsa._fuse_level(1, True, 16, 4, 32768) == 0 and dsa._fuse_level(2, False, 16, 4, 32768) == 0
+    # glm-agentx-uc-c32 plan 40 step 2: level 3 runs the one-program site exactly where level 2 runs (D's blocks, the
+    # scores in the kernel); a solo block runs level 2; nothing else changes (level 0 below Pl 8192)
+    for Pl in (8192, 12288, 24576, 32768):
+        assert dsa._fuse_level(3, True, 16, 4, Pl) == 3 and dsa._fuse_level(3, True, 24, 4, Pl) == 3, Pl
+    assert dsa._fuse_level(3, True, 4, 4, 32768) == 2 and dsa._fuse_level(3, True, 4, 4, 1024) == 2
+    for B, n, Pl in ((16, 4, 4096), (24, 4, 1024), (16, 4, 65536), (8, 4, 32768), (32, 4, 32768)):
+        assert dsa._fuse_level(3, True, B, n, Pl) == 0, (B, n, Pl)
+    assert dsa._fuse_level(3, False, 16, 4, 32768) == 0
+    assert dsa._site_ok(16, 4, 8192) and dsa._site_ok(24, 4, 32768) and not dsa._site_ok(4, 4, 8192)
+    assert not dsa._site_ok(12, 4, 8192) and not dsa._site_ok(16, 4, 10240) and not dsa._site_ok(16, 2, 8192)
     assert dsa._fuse_level(2, False, 4, 4) == 0 and dsa._fuse_level(2, True, 6, 4, 32768) == 0  # torch route; B % n
     assert dsa._qk_ok(4, 4, 12288) and dsa._qk_ok(4, 4, 8192) and dsa._qk_ok(4, 4, 32768)
     assert dsa._qk_ok(16, 4, 8192) and dsa._qk_ok(16, 4, 32768) and dsa._qk_ok(8, 4, 12288)  # 2 / 4 requests
@@ -383,8 +393,23 @@ def test_set_cp_fuse(monkeypatch):
     assert dsa.CP_FUSE == 2 and dsa.CP_FUSE_ROWS == frozenset({(16, 4), (24, 4)})
     dsa.set_cp_fuse(0)
     assert dsa.CP_FUSE == 0 and dsa.CP_FUSE_ROWS == frozenset()
+    # glm-agentx-uc-c32 plan 40 step 2: level 3 needs its all-gather's world (an argument, else CP_SITE_WORLD: the
+    # engine's launch world, set before this call); only level 3 builds the one-program site
+    site = []
+    monkeypatch.setattr(dsa, "cp_site_kernel", lambda: site.append(1))
+    monkeypatch.setattr(dsa, "CP_SITE_WORLD", 0)
     with pytest.raises(AssertionError):
         dsa.set_cp_fuse(3)
+    with pytest.raises(AssertionError):
+        dsa.set_cp_fuse(4, world=32)
+    dsa.set_cp_fuse(3, rows=((16, 4), (24, 4)), world=32)
+    assert dsa.CP_FUSE == 3 and dsa.CP_SITE_WORLD == 32 and site == [1] and built[-1] == 1
+    dsa.set_cp_fuse(2, rows=((16, 4), (24, 4)))
+    assert dsa.CP_FUSE == 2 and dsa.CP_SITE_WORLD == 32 and site == [1]  # the site only at level 3
+    dsa.CP_SITE_WORLD = 16
+    dsa.set_cp_fuse(3, rows=((16, 4), (24, 4)))  # the engine's form: the world set beside ARENA_CP
+    assert dsa.CP_FUSE == 3 and dsa.CP_SITE_WORLD == 16 and site == [1, 1]
+    dsa.set_cp_fuse(0)
 
 
 @pytest.mark.parametrize("B,level", [(4, 1), (4, 2), (16, 2), (24, 2)])

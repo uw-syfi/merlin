@@ -88,6 +88,10 @@ class EngineConfig:
     # "channel" (i15-gpu plan 1: re-encoded at load to one fp32 scale per output channel; the per-channel prefill /
     # decode kernels). Every MoE shard of the engine, the MTP layer's included, is built with it.
     expert_scales: str = "block"
+    # glm-agentx-uc-c32 plan 38: the routed decode MoE's item-local down projection at 64 < M <= 128 gathered rows
+    # (Profile.moe_local; the Engine sets moe.DECODE_LOCAL from it, `moe.set_decode_local`): "a" bitwise the M <= 128
+    # body, "b" re-associated; "" (default) the M <= 128 body. M <= 64 and per-channel shards are unaffected.
+    moe_local: str = ""
     # The latency layout (engine/l64.py): "dp" decodes on this layout; "l64" prefills on it and decodes on the 64-rank
     # latency replica over every core of the launch, this layout being one of its `halves` prefill halves of `world`
     # ranks; its one decode bucket is the latency decode's row bucket (`l64_rows`). The scheduler's groups are then the

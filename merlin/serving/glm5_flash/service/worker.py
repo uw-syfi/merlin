@@ -724,9 +724,13 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
     if role == "decode":
         log(f"decode-only admission: {sched.admit} (Profile.decode_admit)")
     if sched.cache is not None:
+        pool = sched.cache.host_pool_bytes  # plan 44: the host tier's pool-wide budget (None: per group only)
         log(f"prefix reuse on: {ecfg.kda_snaps} KDA snapshot slots per DP group, arena {ecfg.arena_tokens} tokens, "
             f"host tier {sched.cache.host_bytes / 2**30:.2f} GiB per rank (page {sched.cache.page_bytes} B, "
-            f"snapshot {sched.cache.snap_bytes} B)")
+            f"snapshot {sched.cache.snap_bytes} B)" + ("" if pool is None else
+                                                      f"; pool-wide budget {pool / 2**30:.2f} GiB per rank summed over "
+                                                      f"the {sched.cache.dp} DP groups (plan 44), the host tier above "
+                                                      f"each group's cap"))
     if sched.co_iters:
         log(f"prefill coalescing on: >= {sched.co_groups} DP groups or a chunk held {sched.co_iters} decode iterations")
     if spec is not None:

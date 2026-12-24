@@ -1,8 +1,9 @@
 """Issue #21: the CP decode site fusion is a profile setting (Profile.dsa_cp_fuse -> EngineConfig.dsa_cp_fuse ->
 dsa.CP_FUSE), on CPU.
 
-  profiles   level 2 on the AgentX C1 profiles (AGENTX_C1, AGENTX_UC_C1) and (glm-agentx-uc-c32 plan 9 step 3) the P/D
-             decode pool AGENTX_UC_C32_PD_D, whose 16- and 24-row verify blocks (4 / 6 requests) are its fused rows
+  profiles   level 2 on the AgentX C1 profiles (AGENTX_C1, AGENTX_UC_C1) and (glm-agentx-uc-c32 plan 9 step 3; plan 40
+             step 2: level 3, the one-program site, where level 2 ran) the P/D decode pool AGENTX_UC_C32_PD_D, whose
+             16- and 24-row verify blocks (4 / 6 requests) are its fused rows
              (Profile.dsa_cp_fuse_rows); 0 and no rows on every other profile (the P pool, the colocated C32 / C16);
              the engine config carries them only on a CP-striped arena
   engine     `Engine.__init__` sets dsa.CP_FUSE and dsa.CP_FUSE_ROWS from its config beside dsa.ARENA_CP (0 / none on a
@@ -24,7 +25,7 @@ import pytest
 from merlin.serving.glm5_flash.service import settings as S
 
 STRIPED_ARENA = True  # conftest.py: keep the served AGENTX profiles (arena_cp 8) here
-FUSED = {"AGENTX_C1": 2, "AGENTX_UC_C1": 2, "AGENTX_UC_C32_PD_D": 2}
+FUSED = {"AGENTX_C1": 2, "AGENTX_UC_C1": 2, "AGENTX_UC_C32_PD_D": 3}  # plan 40 step 2: PD_D's site at level 3
 FUSED_ROWS = {"AGENTX_UC_C32_PD_D": (16, 24)}  # plan 9 step 3: the multi-request verify blocks fused at level 2
 PD_D_BUCKETS = (262144, 393216, 524288, 655360, 786432, 917504, 1048576)  # its verify buckets with Pl >= 8192
 PKG = Path(__file__).resolve().parents[1]  # merlin/serving/glm5_flash
@@ -52,8 +53,9 @@ def test_profile_levels():
         saved = dsa.CP_FUSE_ROWS
         dsa.CP_FUSE_ROWS = rows
         try:
-            for B in p.dsa_cp_fuse_rows:
-                assert dsa._fuse_level(p.dsa_cp_fuse, True, B, n, 8192) == 2 and dsa._qk_ok(B, n, 8192), (name, B)
+            for B in p.dsa_cp_fuse_rows:  # plan 40 step 2: level 3 (the one-program site) where level 2 runs
+                want = 3 if p.dsa_cp_fuse >= 3 and dsa._site_ok(B, n, 8192) else 2
+                assert dsa._fuse_level(p.dsa_cp_fuse, True, B, n, 8192) == want and dsa._qk_ok(B, n, 8192), (name, B)
                 assert dsa._fuse_level(p.dsa_cp_fuse, True, B, n, 4096) == 0, (name, B)  # 131,072: unfused
             for B in set(p.spec_rows) - set(p.dsa_cp_fuse_rows):
                 assert dsa._fuse_level(p.dsa_cp_fuse, True, B, n, 8192) == 0, (name, B)
@@ -104,6 +106,7 @@ def test_engine_sets_cp_fuse(name, cp, monkeypatch):
     monkeypatch.setattr(E, "make_groups", lambda world, tp, rank: (None, None))
     monkeypatch.setattr(E, "_GROUPS", {})
     monkeypatch.setattr(dsa, "set_cp_fuse", lambda level, rows=(): levels.append((level, tuple(rows))))
+    monkeypatch.setattr(dsa, "CP_SITE_WORLD", 0)
     monkeypatch.setattr(dsa, "ARENA_CP", dsa.ARENA_CP)
     p = S.PROFILES[name]
     if cp != p.arena_cp:
@@ -114,6 +117,7 @@ def test_engine_sets_cp_fuse(name, cp, monkeypatch):
     assert dsa.ARENA_CP == (cp if p.arena_tokens else 1)
     rows = tuple((B, 4) for B in FUSED_ROWS.get(name, ())) if cp > 1 else ()
     assert levels == [(FUSED.get(name, 0) if cp > 1 else 0, rows)], levels
+    assert dsa.CP_SITE_WORLD == E._launch_world(ecfg.world)  # plan 40 step 2: level 3's all-gather world (the launch's)
 
 
 def test_selftest_cases_from_level(monkeypatch):
@@ -123,6 +127,7 @@ def test_selftest_cases_from_level(monkeypatch):
 
     monkeypatch.setattr(S, "MTP_K", 3)  # (the frontend's apply_profile_mtp: GLM_MTP = the AgentX profiles' k)
     want = {"AGENTX_C1": (32768, 262144), "AGENTX_UC_C1": (32768, 1048576), "AGENTX_UC_C32_PD_D": (131072, 1048576)}
+    src = (PKG / "service" / "selftest.py").read_text()
     want_cases = {"AGENTX_C1": ((4, 32768), (4, 262144)), "AGENTX_UC_C1": ((4, 32768), (4, 1048576)),
                   "AGENTX_UC_C32_PD_D": tuple((B, C) for B in (16, 24) for C in PD_D_BUCKETS)}
     for name, p in S.PROFILES.items():
@@ -131,9 +136,16 @@ def test_selftest_cases_from_level(monkeypatch):
         assert ST.cp_decode_fuse_cases(e) == want_cases.get(name, ()), name
         assert ST.cp_decode_fuse_buckets(dataclasses.replace(e, dsa_cp_fuse=0)) == (), name
         assert ST.cp_decode_fuse_cases(dataclasses.replace(e, dsa_cp_fuse=0)) == (), name
+    # plan 40 step 2: the one-program site's bitwise cases (level 3 vs 2) at D's smallest / largest site buckets
+    for name, p in S.PROFILES.items():
+        e = S.engine_config(prof=p)
+        want_site = tuple((B, C) for B in (16, 24) for C in (262144, 1048576)) if name == "AGENTX_UC_C32_PD_D" else ()
+        assert ST.cp_site_cases(e) == want_site, (name, ST.cp_site_cases(e))
+        assert ST.cp_site_cases(dataclasses.replace(e, dsa_cp_fuse=2)) == (), name
+    assert ST.cp_site_case_name(24, 262144) == "dsa_cp_site_b24_262144"
+    assert "for B_s, C_s in cp_site_cases(eng.ecfg):" in src  # device_cases
     assert ST.cp_decode_fuse_case_name(4, 32768) == "dsa_cp_decode_fuse_32768"  # issue #21's names
     assert ST.cp_decode_fuse_case_name(24, 262144) == "dsa_cp_decode_fuse_b24_262144"
-    src = (PKG / "service" / "selftest.py").read_text()
     assert "for B_f, C_f in cp_decode_fuse_cases(eng.ecfg):" in src  # device_cases
 
 

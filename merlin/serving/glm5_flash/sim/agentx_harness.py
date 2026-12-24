@@ -443,9 +443,23 @@ class HarnessReplay:
         self.at_w = {"breakdown_s": dict(self.runner.breakdown_s), "prefill_steps": self.runner.prefill_steps,
                      "verify_steps": self.runner.verify_steps + self.runner.decode_steps,
                      "by_groups": list(self.runner.packing_stats()["prefill_steps_by_groups"]),
-                     "by_row": dict(getattr(self.runner, "busy_by_row", {}))}
+                     "by_row": dict(getattr(self.runner, "busy_by_row", {})),
+                     "pool_s": (getattr(self.runner, "d_busy_s", 0.0), getattr(self.runner, "p_busy_s", 0.0))}
 
     # --------------------------------------------------------------------------------------------------- results
+    def _pool_window(self, res: dict[str, Any]) -> dict[str, Any]:
+        """P/D: each pool's stepped seconds from the window's start to the run's end (window + grace; a step is counted
+        at its launch, as the runner charges it: inflation, scales and what-if deltas included) and their share of
+        window + grace (the prefill pool's per prefill replica), with the prefill steps' mean busy DP groups."""
+        run, (d0, p0) = self.runner, getattr(self, "at_w", {}).get("pool_s", (0.0, 0.0))
+        span = self.window_s + self.grace_s
+        d_s, p_s = run.d_busy_s - d0, run.p_busy_s - p0
+        by = res.get("prefill_steps_by_groups") or []
+        n = sum(by)
+        return dict(span_s=span, d_busy_s=d_s, p_busy_s=p_s, d_busy_share=d_s / span,
+                    p_step_share=p_s / span / max(1, run.n_prefill),
+                    p_groups_per_step=sum((i + 1) * c for i, c in enumerate(by)) / n if n else 0.0)
+
     def result(self) -> dict[str, Any]:
         res = window_result(self.runner, self.meta, self.t0, self.window_s, self.grace_s, getattr(self, "at_w", {}),
                             progress_s=self.progress_s, phase_duration=self.phase_duration)
@@ -454,6 +468,7 @@ class HarnessReplay:
                                  if r.sched.cache is not None))
         if hasattr(self.runner, "pd_stats"):
             res["pd"] = self.runner.pd_stats()
+            res["pd"]["window"] = self._pool_window(res)
         reqs = []
         in_flight = self.runner.in_flight()
         for r_id, m in self.meta.items():

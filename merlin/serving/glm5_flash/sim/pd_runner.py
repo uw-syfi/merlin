@@ -53,6 +53,13 @@ chips (`d_groups` DP groups), joined by a host-staged hand-off.
   plan 41       `d_admit` "backfill": the decode-only admission's EASY backfilling as DecodeScheduler admit "backfill"
                 serves it (the AGENTX_UC_C32_PD_D profile's; tests/test_pd_admit.py drives both with the same arrivals
                 and checks the same seats), its telemetry as /state's (`pd_stats` "d_admit").
+  E's price     (calibration 008's worker; what-ifs, off by default) `link_late`: plan 42 step 3's late prefill-leader
+                exchange on the link what-if (`link_buf`); `d_step_delta_at`: a decode-iteration saving per (rows,
+                bucket) shape; the harness reports each pool's stepped seconds and share of window + grace and the
+                prefill steps' busy DP groups (`pd["window"]`); `p_host_pool_gb`: plan 44's pool-wide host budget
+                (802bc1d2) on the prefill pool, the service's own option. Every preset is the sim's own constant: a
+                replay of j75 / j95 never reads the live tree's P/D profiles (plan 41's backfill, plan 42's late
+                exchange, plan 44's pool).
 Accounting is the base runner's: TTFT from the arrival to y1, TPOT over the request's tokens after y1, tok/s/chip over
 16 chips (`cost_model.cfg.chips`). Not modeled: the router's own latency, D-side prefix retention, the hand-off's host
 DRAM, the prefill pool's HBM (its page / snapshot counts are inputs); "runtime" also leaves out the decode pool's repack
@@ -89,6 +96,11 @@ class PDConfig:
     p_replicas: int = 1
     p_arena_pages: int | None = None  # physical arena pages per rank (None: the profile's, 90)
     p_host_gb: float = 16.0  # host tier GiB per rank (the node's 512 GiB over the pool's 32 ranks)
+    # what-if (plan 44, 802bc1d2; worker-p44's knob): the prefill profile's Profile.host_pool_gb, GiB of host DRAM over
+    # the pool's ranks: the service's own pool-wide budget (settings.host_pool_bytes -> PrefixCache(host_pool_bytes=),
+    # p_host_gb then each DP group's cap per rank; AGENTX_UC_C32_PD_P serves 512 with a 32 GiB cap). 0: off (plan 2's
+    # per-group rule, every measured run's)
+    p_host_pool_gb: float = 0.0
     p_profile: tuple = ()  # ((Profile field, value), ...) for the prefill replicas only
     p_pick: str = "rr"  # the prefill pick per DP group: "rr" (the scheduler's round robin) | "srf" (shortest remaining)
     # decode pool
@@ -189,6 +201,18 @@ class PDConfig:
     link_buf: int = 0
     link_bpt: float = 2.9
     link_hdr: int = 160
+    # what-if (calibration 008's worker, for integration E's price; plan 42 step 3, 624e4295 worker.serve): the prefill
+    # leader's late exchange with link_buf, a second read of its link at launch + link_late x the step (plan 42's
+    # LATE_FRAC 0.75) whose frames apply after that step's collect, so a frame that arrived by then is planned into the
+    # next step instead of the one after. All or nothing, as the served rule: every frame that arrived by then (FIFO)
+    # if reading them (LATE_COST_MS + LATE_NS_PER_BYTE per byte) ends LATE_GUARD_MS before the step's end, on steps of
+    # at least LATE_FLOOR_MS; otherwise they wait for the next step's exchange. 0: off (calibrations <= 007).
+    link_late: float = 0.0
+    # what-if (calibration 008's worker, for integration E's price): + ms on the decode-pool iterations of single
+    # (rows, bucket) shapes, ((rows, bucket, ms), ...), on top of the d_step_delta* terms: a lever priced by shape (plan
+    # 40's site program only at the buckets where the D pool serves level 2 today; plan 25's per-shape savings).
+    # CLI: --pd d_step_delta_at=16x262144=-4.2/24x786432=-10.4 (";" also separates shapes). (): none.
+    d_step_delta_at: tuple = ()
 
     @classmethod
     def proto(cls, **kw) -> "PDConfig":
@@ -202,6 +226,8 @@ class PDConfig:
             cur = getattr(self, k)
             if k == "p_profile":
                 kw[k] = tuple(sorted({**dict(cur), **dict(v)}.items())) if isinstance(v, (dict, tuple, list)) else v
+            elif k == "d_step_delta_at":
+                kw[k] = delta_at(v)
             elif isinstance(cur, bool):
                 kw[k] = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes")
             elif isinstance(cur, tuple):
@@ -335,6 +361,33 @@ C007_RUNTIME = dict(rt_export_start="pump", d_arena_fit="stripe", p_active_expor
 # chat template, the tokenizer, the route table) over the window's requests, least squares: j95 11.0 ms + 2.499 us,
 # j96 3.6 + 2.772, j75 15.4 + 2.298, j74 29.9 + 2.577 (mean 0.22-0.26 s per request at ~90k tokens)
 C007_FRONTEND = (11.0, 2.5)
+
+# Plan 42 step 3's late exchange as integration E1 (ff99c16f) serves it (service/settings.py LATE_*, worker.serve),
+# pinned here so a replay keeps them whatever a later tree sets: the read at LATE_FRAC of the step; none on steps under
+# LATE_FLOOR_MS; the pending bytes taken only if LATE_COST_MS + LATE_NS_PER_BYTE each end LATE_GUARD_MS before the
+# step's end (`PDConfig.link_late`).
+LATE_FRAC = 0.75
+LATE_FLOOR_MS = 250.0
+LATE_GUARD_MS = 5.0
+LATE_COST_MS = 2.0
+LATE_NS_PER_BYTE = 60.0
+
+
+def delta_at(v) -> tuple:
+    """`PDConfig.d_step_delta_at` from ((rows, bucket, ms), ...) or "RxC=ms/RxC=ms" ("/" or ";" between shapes) ->
+    ((rows, bucket, ms), ...), sorted; one entry per shape."""
+    if isinstance(v, str):
+        items = []
+        for part in v.replace(";", "/").split("/"):
+            if part.strip():
+                shape, _, ms = part.partition("=")
+                rows, _, bucket = shape.strip().lower().partition("x")
+                items.append((rows, bucket, ms))
+        v = items
+    out = tuple(sorted((int(r), int(c), float(ms)) for r, c, ms in v))
+    if len({(r, c) for r, c, _ in out}) != len(out):
+        raise ValueError(f"d_step_delta_at: one entry per (rows, bucket): {out}")
+    return out
 
 
 def _pcts(xs) -> dict:
@@ -656,6 +709,8 @@ class PDSimRunner(Glm5SimRunner):
     def __init__(self, prof: S.Profile, cost_model=None, *, pd: PDConfig | None = None, **kw) -> None:
         pd = pd or PDConfig.proto()
         over: dict[str, Any] = dict(replicas=pd.p_replicas, coalesce=(1, 0), host_tier_gb=pd.p_host_gb)
+        if pd.p_host_pool_gb:  # (what-if: plan 44's pool-wide budget on the prefill pool, the served option)
+            over["host_pool_gb"] = float(pd.p_host_pool_gb)
         over.update(dict(pd.p_profile))
         if pd.p_arena_pages is not None:
             over["arena_tokens"] = int(pd.p_arena_pages) * 2048
@@ -685,6 +740,12 @@ class PDSimRunner(Glm5SimRunner):
         self.syn_s = self.syn_c = 0
         self.xfer_s: list[float] = []
         self.p_block_s = self.d_block_s = self.d_busy_s = 0.0
+        self.p_busy_s = 0.0  # the prefill pool's stepped seconds (step prices as charged: inflation and scale included)
+        self._delta_at = {(r, c): ms for r, c, ms in delta_at(pd.d_step_delta_at)}
+        if pd.link_late and not (0.0 < pd.link_late < 1.0 and pd.link_buf and pd.handoff == "runtime"):
+            raise ValueError("link_late: a fraction of the step in (0, 1), with link_buf and handoff 'runtime'")
+        self._late: dict[int, tuple[float, float]] = {}  # link_late: replica -> (its late read's time, budget ms)
+        self.late_stats = dict(reads=0, frames=0, empty=0, refused=0, floor=0)
         self.d_iters = self.d_live_sum = 0
         self.d_rows_hist: dict[int, int] = {}
         self.dec_rows_ctx: dict[str, list] = {}  # "BxC" -> [iterations, ms]: j75's final_state decode_ms_by_rows_ctx
@@ -731,7 +792,7 @@ class PDSimRunner(Glm5SimRunner):
             r = self.replicas[replica]
             if self.plink or self._p_busy(r):  # (an idle leader takes it at once)
                 self.plink.append([self.pd.link_hdr + self.pd.link_bpt * len(prompt_ids), "add",
-                                   (rid, prompt_ids, dict(safe=safe, salt=salt, replica=replica))])
+                                   (rid, prompt_ids, dict(safe=safe, salt=salt, replica=replica)), float(arrive_s)])
                 return replica
         return super().submit(rid, prompt_ids, 1, arrive_s, safe=safe, salt=salt, session_id=None, replica=replica)
 
@@ -751,6 +812,37 @@ class PDSimRunner(Glm5SimRunner):
             if m[0] > 1e-9:
                 break
             self.plink.popleft()
+            if m[1] == "add":
+                rid, ids, kw = m[2]
+                super().submit(rid, ids, 1, now, session_id=None, **kw)
+            else:
+                m[2]["delivered"] = True
+
+    def _p_link_late(self, r) -> None:
+        """link_late (what-if, plan 42 step 3): the late exchange of the prefill step that just ended on r, applied
+        after its collect (now): every frame that arrived by the late read, in order, if reading them all fits the
+        read's budget (`PDConfig.link_late`); otherwise none (they wait for the next step's exchange)."""
+        late = self._late.pop(r.replica_id, None)
+        if late is None:
+            return
+        t_read, budget_ms = late
+        n, nbytes = 0, 0.0
+        for m in self.plink:
+            if m[3] > t_read + 1e-12:
+                break
+            n += 1
+            nbytes += m[0]
+        if not n:
+            self.late_stats["empty"] += 1
+            return
+        if LATE_COST_MS + LATE_NS_PER_BYTE * nbytes * 1e-6 > budget_ms or nbytes > self.pd.link_buf:
+            self.late_stats["refused"] += 1
+            return
+        self.late_stats["reads"] += 1
+        self.late_stats["frames"] += n
+        now = r.clock.now_s
+        for _ in range(n):
+            m = self.plink.popleft()
             if m[1] == "add":
                 rid, ids, kw = m[2]
                 super().submit(rid, ids, 1, now, session_id=None, **kw)
@@ -845,7 +937,7 @@ class PDSimRunner(Glm5SimRunner):
                 self.exports[h["rep"]][h["group"]].append(h)
                 if self.pd.link_buf:  # (what-if: its "pd_export" frame behind the link's backlog)
                     h["deferred"], h["delivered"] = True, False
-                    self.plink.append([self.pd.link_hdr, "pd_export", h])
+                    self.plink.append([self.pd.link_hdr, "pd_export", h, now])
                 elif self.pd.rt_export_start == "pump":
                     h["deferred"] = True  # (its "pd_export" event lands at the pool's next pump: calibration 007)
                 elif self.pd.rt_export_mode == "threaded":
@@ -979,6 +1071,8 @@ class PDSimRunner(Glm5SimRunner):
 
     def _step_prefill_runtime(self, r) -> list[int]:
         sched = r.sched
+        if self.pd.link_late:  # (what-if: the last step's late exchange, applied after its collect: now)
+            self._p_link_late(r)
         if self.pd.p_pick == "srf":
             self._pick_shortest(r)
         if self.pd.link_buf and self.plink and not self._p_busy(r):  # (an idle leader takes every frame)
@@ -1010,7 +1104,15 @@ class PDSimRunner(Glm5SimRunner):
                 step_ms = step_ms * (1.0 + self.pd.p_export_infl_one) + self.pd.p_export_add_one_ms
             elif n >= 2:
                 step_ms = step_ms * (1.0 + self.pd.p_export_infl_multi) + self.pd.p_export_add_multi_ms
+        t_launch = r.clock.now_s
         r.clock.advance_ms(step_ms)
+        self.p_busy_s += step_ms / 1e3
+        if self.pd.link_late:  # (what-if: this step's late read, at launch + link_late x the step, if it runs one)
+            if step_ms >= LATE_FLOOR_MS:
+                self._late[r.replica_id] = (t_launch + self.pd.link_late * step_ms / 1e3,
+                                            (1.0 - self.pd.link_late) * step_ms - LATE_GUARD_MS)
+            else:
+                self.late_stats["floor"] += 1
         r.last_step_kind = plan.kind
         self.last_summary, self.last_cost = summary, cost
         self.total_steps += 1
@@ -1069,6 +1171,7 @@ class PDSimRunner(Glm5SimRunner):
         if self.pd.p_inflation and plan.kind == "prefill":
             step_ms *= 1.0 + self.pd.p_inflation
         r.clock.advance_ms(step_ms)
+        self.p_busy_s += step_ms / 1e3
         r.last_step_kind = plan.kind
         self.last_summary, self.last_cost = summary, cost
         self.total_steps += 1
@@ -1422,7 +1525,8 @@ class PDSimRunner(Glm5SimRunner):
         step_ms = cost.total_ms * (1.0 + self.pd.d_inflation) if self.pd.d_inflation else cost.total_ms
         step_ms *= self.pd.d_step_scale
         step_ms = max(1.0, step_ms + self.pd.d_step_delta_ms
-                      + (self.pd.d_step_delta16_ms if rows == 16 else self.pd.d_step_delta24_ms if rows == 24 else 0.0))
+                      + (self.pd.d_step_delta16_ms if rows == 16 else self.pd.d_step_delta24_ms if rows == 24 else 0.0)
+                      + self._delta_at.get((rows, shape_c), 0.0))
         d.clock.advance_ms(step_ms)
         now = d.clock.now_s
         row = f"verify{rows} x{shape_c}"
@@ -1485,6 +1589,8 @@ class PDSimRunner(Glm5SimRunner):
             "d_rows_ctx_hist": {k: v[0] for k, v in sorted(self.dec_rows_ctx.items())},
             "d_join_sync": self.pd.d_join_sync,
             "d_busy_s": self.d_busy_s,
+            "p_busy_s": self.p_busy_s,
+            **({"link_late": dict(self.late_stats)} if self.pd.link_late else {}),
             "p_block_s": self.p_block_s,
             "d_block_s": self.d_block_s,
             "handoffs": len(xs),

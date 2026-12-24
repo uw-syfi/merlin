@@ -156,6 +156,10 @@ class Profile:
     small_from_ctx: int = 32768
     # glm-agentx-uc-c32 plan 2: the prefix cache's host-DRAM tier, GiB per rank (0: off; GLM_HOST_TIER_GB overrides)
     host_tier_gb: float = 0.0
+    # glm-agentx-uc-c32 plan 44: one host-tier budget for every DP group of the replica together, GiB of host DRAM over
+    # all its ranks (`host_pool_bytes`; the LRU then drops the least recently used host entry of any group), with
+    # host_tier_gb each group's cap per rank. None: each group's own host_tier_gb per rank (plan 2's rule).
+    host_pool_gb: float | None = None
     # glm-agentx-c22 plan 5: cross-group prefill coalescing (G, H) of a continuous profile (scheduler.py): while a
     # request decodes, a prefill step waits for >= G DP groups with a pending chunk or a chunk held H decode iterations.
     # H 0: off (the plain prefill / decode alternation).
@@ -180,11 +184,17 @@ class Profile:
     # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
     # per-channel prefill (`moe_fp8_prefill_iprbw`) and decode (`moe_fp8_rows_tkg_m128_pc`) kernels
     expert_scales: str = "block"
+    # glm-agentx-uc-c32 plan 38: the routed decode MoE's item-local down projection at 64 < M <= 128 gathered rows
+    # (EngineConfig.moe_local -> moe.DECODE_LOCAL; `moe_fp8_loc_nki`): "a" = bitwise the M <= 128 body (each work item's
+    # down matmuls and scale-accumulates on its <= 16 rows instead of all M; acc_y's values at the item's rows gathered
+    # first, accumulated in the served order, written back); "" = the M <= 128 body. Startup self-test cases
+    # moe_m<M>_local check it against that body (selftest.py).
+    moe_local: str = ""
     # glm-agentx-uc-c32 plan 15: a two-pool P/D deployment (service/pd_router.py): the PROFILES names of its prefill
     # pool's and its decode pool's engine profiles, each one `world`-rank pool (replicas = 2 pools); () = colocated
     pd: tuple[str, ...] = ()
     # plan 15: a pool rank's NUMA placement (pd_roles, Qwen's numa_place convention): pinned to its device's node's CPUs
-    # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there; GLM_PD_NUMA=0 off
+    # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there
     numa_place: bool = False
     cpu_exclude: str = ""
     # glm-agentx-uc-c32 plan 41: a P/D decode pool's admission rule (pd_sched.DecodeScheduler `admit`): "fifo" (a queued
@@ -406,13 +416,29 @@ PROFILES["TRN2_1CHIP"] = Profile(
 # The deployment's own fields stay the colocated replica's (/config's layout; AGENTX_UC_C32_COLO is that replica).
 AGENTX_UC_PD_P_ARENA_PAGES = 156
 AGENTX_UC_PD_D_SEATS = 6
+# glm-agentx-uc-c32 plan 44: P's host tier is ONE budget over the pool's 32 ranks, 512 GiB (the colocated profile's
+# total: 8 GiB per rank x 64 ranks), its LRU over every DP group, each group capped at 32 GiB per rank (Profile
+# host_pool_gb; prefix_cache.py "Pool-wide budget"). With 8 GiB per rank and group (256 GiB for the pool), D1's j95
+# filled three of the four groups ([7.53, 8.48, 8.39, 2.27] GB per rank; 64 drops) while sessions spread unevenly over
+# them, and two idle ~100k-token sessions came back fully cold (TTFT 31.9 s, 50.1 s). The calibration-007 replay of
+# this option on an E2-like arm (plan 41's backfill + E2's decode parts as their frozen step deltas; seed 42 v0-v3 +
+# seeds 43-49, paired against the per-group 8 GiB rule): +1.54 +- 0.40% tok/s/chip (median +1.67%, 8/11 up, none
+# down), host drops 4-80 -> 0-5 per run; on D1's FIFO decode admission it loses (-0.84%: freed prefill becomes decode
+# convoys), so it rides plan 41 and E2's decode parts. GLM_HOST_TIER_GB=8 restores the per-group 8 GiB rule (the pool
+# then never binds). Scheduling only: no kernel, shape or launch depends on it.
+AGENTX_UC_PD_P_HOST_POOL_GB = 512.0
+AGENTX_UC_PD_P_HOST_CAP_GB = 32.0
 PROFILES["AGENTX_UC_C32_PD_P"] = replace(PROFILES["AGENTX_UC_PD_PREFILL"], name="AGENTX_UC_C32_PD_P", numa_place=True,
-                                         arena_tokens=AGENTX_UC_PD_P_ARENA_PAGES * 2048)
+                                         arena_tokens=AGENTX_UC_PD_P_ARENA_PAGES * 2048,
+                                         host_tier_gb=AGENTX_UC_PD_P_HOST_CAP_GB,
+                                         host_pool_gb=AGENTX_UC_PD_P_HOST_POOL_GB)
 # glm-agentx-uc-c32 plan 9 step 3: D's 16- and 24-row verify sites (4 / 6 requests x 4 rows) run the fused CP decode
 # site with the indexer scores in the select kernel (level 2) from Pl 8192 (the 262,144 bucket) up; j61: the
 # colocated 16-row step at 1M 75.6 -> 62.6 ms. Only D: the P pool, the C1 profiles and the plain-decode sites stay as
 # they were.
-AGENTX_UC_PD_D_CP_FUSE = 2
+# glm-agentx-uc-c32 plan 40 step 2: level 3, those sites as ONE NKI program each (dsa_cp_site_nki: the candidates' TP
+# all-gather in the kernel, the request groups pipelined), bitwise level 2; level 0 below Pl 8192 as before.
+AGENTX_UC_PD_D_CP_FUSE = 3
 AGENTX_UC_PD_D_CP_FUSE_ROWS = (16, 24)
 # glm-agentx-uc-c32 plan 41: D's admission backfills (Profile.decode_admit). D1's FIFO (j95) let a ~700k-token turn,
 # which needs 43-44 of a group's 89 free stripes contiguous, hold every request behind it until some group drained such
@@ -420,11 +446,15 @@ AGENTX_UC_PD_D_CP_FUSE_ROWS = (16, 24)
 # seeds 43-49, paired against D1's FIFO): +1.85 +- 0.39% tok/s/chip (median +1.92%, 11/11 up), TTFT p90 14.3 -> 13.1 s,
 # the deep (> 500k) turns' longest decode-queue wait in the window 21.9 -> 12.2 s (medians over the samples).
 AGENTX_UC_PD_D_ADMIT = "backfill"
+# glm-agentx-uc-c32 plan 38: D's 24-row verify (M 96 gathered rows: 4 DP groups x 6 requests x 4 rows; the MTP layer's
+# draft passes too) runs the routed MoE's item-local down projection, form "a" (bitwise the M <= 128 body: startup
+# self-test cases moe_m96_local / moe_m128_local); the 16-row verify (M 64) keeps the served M <= 64 kernel. Only D.
+AGENTX_UC_PD_D_MOE_LOCAL = "a"
 PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGENTX_UC_C32_PD_D", numa_place=True,
                                          spec_rows=(16, 24), rows_per_group=AGENTX_UC_PD_D_SEATS,
                                          slots=AGENTX_UC_PD_D_SEATS + 1, dsa_cp_fuse=AGENTX_UC_PD_D_CP_FUSE,
                                          dsa_cp_fuse_rows=AGENTX_UC_PD_D_CP_FUSE_ROWS,
-                                         decode_admit=AGENTX_UC_PD_D_ADMIT)
+                                         decode_admit=AGENTX_UC_PD_D_ADMIT, moe_local=AGENTX_UC_PD_D_MOE_LOCAL)
 PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
 PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
@@ -636,10 +666,14 @@ def prefix_config(ecfg, prof: Profile | None = None) -> dict | None:
     n = int(getattr(ecfg, "kda_snaps", 0) or 0)
     if not n:
         return None
-    return {"snaps": n, "copy": os.environ.get("GLM_PREFIX_COPY", "1") != "0",
-            "snapshots": os.environ.get("GLM_NO_SNAPSHOT", "") != "1",  # (diagnostics: no snapshot is ever taken)
-            "align": int(os.environ.get("GLM_SNAP_ALIGN", str(SNAP_ALIGN_DEFAULT))),
-            "host_bytes": host_tier_bytes(prof)}
+    cfg = {"snaps": n, "copy": os.environ.get("GLM_PREFIX_COPY", "1") != "0",
+           "snapshots": os.environ.get("GLM_NO_SNAPSHOT", "") != "1",  # (diagnostics: no snapshot is ever taken)
+           "align": int(os.environ.get("GLM_SNAP_ALIGN", str(SNAP_ALIGN_DEFAULT))),
+           "host_bytes": host_tier_bytes(prof)}
+    pool = host_pool_bytes(ecfg, prof)
+    if pool is not None:  # plan 44 (only on a profile with host_pool_gb: every other profile's config is unchanged)
+        cfg["host_pool_bytes"] = pool
+    return cfg
 
 
 def host_tier_bytes(prof: Profile | None = None) -> int:
@@ -649,6 +683,17 @@ def host_tier_bytes(prof: Profile | None = None) -> int:
     if not kda_snaps(prof):
         return 0
     return int(float(os.environ.get("GLM_HOST_TIER_GB", str(prof.host_tier_gb))) * 2 ** 30)
+
+
+def host_pool_bytes(ecfg, prof: Profile | None = None) -> int | None:
+    """Plan 44: the prefix cache's pool-wide host budget (PrefixCache host_pool_bytes; None: off): the profile's
+    host_pool_gb of host DRAM over the replica's ranks, in the cache's unit (bytes per rank of a DP group, summed over
+    the groups), i.e. divided by the ranks of one scheduler group (ecfg.world // ecfg.pgroups: 8 on a TP8 x DP4 pool,
+    512 GiB -> 64 GiB). Only with a host tier."""
+    prof = prof or profile()
+    if prof.host_pool_gb is None or not host_tier_bytes(prof):
+        return None
+    return int(float(prof.host_pool_gb) * 2 ** 30) // (int(ecfg.world) // int(ecfg.pgroups))
 
 
 def small_prefill(prof: Profile | None = None) -> tuple[int, ...]:
@@ -690,7 +735,8 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         dsa_cp_fuse_rows=tuple(prof.dsa_cp_fuse_rows) if prof.arena_tokens and prof.arena_cp > 1
                         and prof.dsa_cp_fuse >= 2 and MTP_K == 3 else (),  # plan 9 step 3 (k 3: the self-tested blocks)
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
-                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales, **l64)
+                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales,
+                        moe_local=prof.moe_local, **l64)  # plan 38: the item-local decode MoE (PD_D: "a")
 
 
 def dtype(prof: Profile | None = None) -> str:

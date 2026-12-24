@@ -32,7 +32,14 @@ chips report an unhealthy component) and after, the 1 s load sampler, the rank p
 fresh temp working directories with the service's rank environment (GLM_PROFILE, GLM_MTP = the profile's k, one
 NEURON_RT_ROOT_COMM_ID, NEURON_RT_EXEC_TIMEOUT from the job), and its watchdogs (a shape's pass 0 past --warm-stall-s,
 no rank output for --stall-s while no neuronx-cc runs, --timeout-s, a failed rank). Writes DIR/result.json (rank 0).
-With GLM_SERVICE_TEST_STUB=1 and --world 8: the CPU plumbing only (stub engine and self-test, no arms)."""
+With GLM_SERVICE_TEST_STUB=1 and --world 8: the CPU plumbing only (stub engine and self-test, no arms).
+
+glm-agentx-uc-c32 plan 40 step 2 (`--ab f2f3`): the same ladder with arms "f2" (dsa.CP_FUSE 2: D1's served level-2
+site) and "f3" (level 3, the profile's: the one-program site with its in-kernel TP all-gather), ABBA (f2, f3, f3, f2),
+SHAPES 24 x 786,432 (the frozen shape) and 16 x 786,432 (information); the self-test is the served one (with the site's
+level 3 vs 2 bitwise cases). Statistic: per shape the median over counting rounds of mean(f2) - mean(f3) ms per
+verify iteration. Frozen lines (plan 40, before data): GO if the 24 x 786k iteration improves >= 8 ms with every
+self-test passed; KILL if a self-test fails or it improves < 8 ms; INVALID below 5 counting rounds."""
 
 from __future__ import annotations
 
@@ -57,6 +64,14 @@ BUCKETS = (262144, 393216, 786432, 1048576)
 SHAPES = tuple((B, C) for B in ROWS for C in BUCKETS)
 ARMS = {"u": 0, "f2": 2}
 ABBA = ("u", "f2", "f2", "u")
+BASE, NEW = "u", "f2"  # the arms the statistic compares (mean(BASE) - mean(NEW))
+MODE = "uf2"
+AB_MODES = {  # --ab: plan 9's ladder (u vs f2) or plan 40 step 2's (f2 vs f3)
+    "uf2": dict(arms={"u": 0, "f2": 2}, abba=("u", "f2", "f2", "u"), shapes=SHAPES, base="u", new="f2"),
+    "f2f3": dict(arms={"f2": 2, "f3": 3}, abba=("f2", "f3", "f3", "f2"), shapes=((24, 786432), (16, 786432)),
+                 base="f2", new="f3"),
+}
+P40_GO_24 = 8.0  # plan 40 step 2's line: >= 8 ms saved per 24 x 786k verify iteration (f2 - f3); --go-ms sets it
 ITERS = 20
 GO_16, GO_24, KILL_16 = 8.0, 10.0, 3.0  # ms per verify iteration at 1M (the lead's frozen lines)
 SALT = 1
@@ -64,6 +79,15 @@ T0 = time.time()
 
 
 # ---------------------------------------------------------------------------------------------- pure (CPU-tested)
+
+
+def configure(ab: str, go_ms: float | None = None) -> None:
+    """Select the ladder's arms, ABBA order, shapes and compared pair (`AB_MODES`); go_ms: f2f3's GO line."""
+    global ARMS, ABBA, SHAPES, BASE, NEW, MODE, P40_GO_24
+    if go_ms is not None:
+        P40_GO_24 = float(go_ms)
+    m = AB_MODES[ab]
+    ARMS, ABBA, SHAPES, BASE, NEW, MODE = dict(m["arms"]), tuple(m["abba"]), tuple(m["shapes"]), m["base"], m["new"], ab
 
 
 def summarize(visits: list[dict], rounds: list[dict]) -> dict:
@@ -74,22 +98,31 @@ def summarize(visits: list[dict], rounds: list[dict]) -> dict:
     for B, C in SHAPES:
         diffs, us, fs = [], [], []
         for r in counting:
-            u = [v["chain_ms"] for v in visits if v["round"] == r and (v["B"], v["C"]) == (B, C) and v["arm"] == "u"]
-            f = [v["chain_ms"] for v in visits if v["round"] == r and (v["B"], v["C"]) == (B, C) and v["arm"] == "f2"]
+            u = [v["chain_ms"] for v in visits if v["round"] == r and (v["B"], v["C"]) == (B, C) and v["arm"] == BASE]
+            f = [v["chain_ms"] for v in visits if v["round"] == r and (v["B"], v["C"]) == (B, C) and v["arm"] == NEW]
             if u and f:
                 diffs.append(sum(u) / len(u) - sum(f) / len(f))
                 us += u
                 fs += f
         per[f"{B}x{C}"] = dict(B=B, C=C, rounds=len(diffs), improve_ms=statistics.median(diffs) if diffs else None,
                                improve_min=min(diffs) if diffs else None, improve_max=max(diffs) if diffs else None,
-                               u_ms=statistics.median(us) if us else None, f2_ms=statistics.median(fs) if fs else None)
+                               **{f"{BASE}_ms": statistics.median(us) if us else None,
+                                  f"{NEW}_ms": statistics.median(fs) if fs else None})
     s = dict(counting_rounds=len(counting), rounds=len(rounds), shapes=per)
     s["verdict"], s["conditions"] = verdict(s)
     return s
 
 
 def verdict(s: dict, selftest_ok: bool = True) -> tuple[str, dict]:
-    """The lead's frozen lines on the 1M improvements (16 and 24 rows)."""
+    """The lead's frozen lines on the 1M improvements (16 and 24 rows); --ab f2f3: plan 40's on 24 x 786k."""
+    if MODE == "f2f3":
+        i24 = s["shapes"].get("24x786432", {}).get("improve_ms")
+        c = dict(counting_rounds=s["counting_rounds"], improve_24_786k=i24, selftest_ok=selftest_ok)
+        if not selftest_ok:
+            return "KILL (a startup self-test failed)", c
+        if s["counting_rounds"] < DP.MIN_ROUNDS or i24 is None:
+            return "INVALID", c
+        return ("GO", c) if i24 >= P40_GO_24 else (f"KILL (24 x 786k improvement {i24:.2f} ms < {P40_GO_24:g})", c)
     i16 = s["shapes"].get(f"16x{BUCKETS[-1]}", {}).get("improve_ms")
     i24 = s["shapes"].get(f"24x{BUCKETS[-1]}", {}).get("improve_ms")
     c = dict(counting_rounds=s["counting_rounds"], improve_16_1M=i16, improve_24_1M=i24, selftest_ok=selftest_ok)
@@ -129,7 +162,7 @@ def spawn(a, out: Path, comm_port: int) -> dict:
         argv = [sys.executable, "-m", MOD, "--worker", "--out", str(out), "--rank", str(r), "--world", str(a.world),
                 "--port", str(port), "--t0", str(a.t0), "--time-end-s", str(a.time_end_s), "--rounds", str(a.rounds),
                 "--max-rounds", str(a.max_rounds), "--gate-line", str(a.gate_line), "--gate-max-wait-s",
-                str(a.gate_max_wait_s)]
+                str(a.gate_max_wait_s), "--ab", a.ab, "--go-ms", str(a.go_ms)]
         with open(lp, "wb") as fh:
             procs.append(subprocess.Popen(argv, env=env, cwd=wd, stdin=subprocess.DEVNULL, stdout=fh,
                                           stderr=subprocess.STDOUT))
@@ -236,7 +269,7 @@ def graphs() -> int:
 def set_arm(arm: str) -> None:
     from merlin.serving.glm5_flash.neuron.ops import dsa
 
-    dsa.CP_FUSE = ARMS[arm]
+    dsa.CP_FUSE = ARMS[arm]  # (level 3's site kernel and its world are built by the engine at the profile's level 3)
 
 
 def chain(eng, ecfg, B: int, C: int, xch) -> dict:
@@ -291,10 +324,10 @@ def worker(a) -> None:
     stub = S.stub_enabled()
     ecfg = S.engine_config(world=a.world) if stub else S.engine_config()
     assert S.profile().name == PROFILE and ecfg.world == a.world and ecfg.spec_n == 4, (S.profile().name, ecfg.world)
-    assert set(ROWS) <= set(ecfg.spec_rows) and all(C in ecfg.spec_buckets for C in BUCKETS), (ecfg.spec_rows,
-                                                                                               ecfg.spec_buckets)
-    if not stub:
-        assert ecfg.dsa_cp_fuse == 2 and tuple(ecfg.dsa_cp_fuse_rows) == ROWS, (ecfg.dsa_cp_fuse, ecfg.dsa_cp_fuse_rows)
+    assert all(B in ecfg.spec_rows and C in ecfg.spec_buckets for B, C in SHAPES), (ecfg.spec_rows, ecfg.spec_buckets)
+    if not stub:  # the profile's level serves the ladder's highest arm (plan 40: level 3, so f2 / f3 both trace)
+        assert ecfg.dsa_cp_fuse >= max(ARMS.values()) and tuple(ecfg.dsa_cp_fuse_rows) == ROWS, (
+            ecfg.dsa_cp_fuse, ecfg.dsa_cp_fuse_rows, ARMS)
     rec("config", profile=PROFILE, ecfg=ecfg.to_dict() if hasattr(ecfg, "to_dict") else {}, stub=stub)
     t0 = time.time()
     eng = W.build_engine(ecfg, a.rank, a.world, log)
@@ -308,7 +341,7 @@ def worker(a) -> None:
                         release=None if stub else W._release_quiet)
     rec("selftest", seconds=round(time.time() - t0, 1), cases=res)
     if a.rank == 0:
-        fused = [c for c in res if "dsa_cp_decode_fuse" in str(c.get("name", c))]
+        fused = [c for c in res if "dsa_cp_decode_fuse" in str(c.get("name", c)) or "dsa_cp_site" in str(c.get("name", c))]
         say(f"SELFTEST passed: {len(res)} cases in {time.time() - t0:.0f} s, {len(fused)} fused-site cases")
     W._release(log, "self-test")
     # 2. the request pools
@@ -317,7 +350,7 @@ def worker(a) -> None:
     W._release(log, "pools")
     # 3. warm-up: every shape in each arm (u first: today's graphs), pass 0 then pass 1
     xch = W.Exchange(a.rank)
-    arms = ("u", "f2") if not stub else ("u",)
+    arms = tuple(ARMS) if not stub else (BASE,)
     g_before = {}
     for arm in arms:
         if not stub:
@@ -345,8 +378,9 @@ def worker(a) -> None:
             rec("graphs", arm=arm, new=new)
             if a.rank == 0:
                 say(f"arm {arm}: {new} graphs compiled in its warm-up")
-            if arm == "f2" and new <= 0:
-                raise RuntimeError("switching dsa.CP_FUSE to 2 compiled no new graph: the arms would share graphs")
+            if arm == NEW and new <= 0:
+                raise RuntimeError(f"switching dsa.CP_FUSE to {ARMS[NEW]} compiled no new graph: the arms would share "
+                                   "graphs")
     g_timed = graphs() if not stub else 0
     W._release(log, "warm-up")
     # 4. the timed rounds
@@ -354,7 +388,7 @@ def worker(a) -> None:
     visits, rounds = [], []
     n_count, r = 0, 0
     if a.rank == 0:
-        say(f"timed phase: rounds over {len(SHAPES)} shapes x arms {ABBA if not stub else ('u',)} x (1 fresh + {ITERS}"
+        say(f"timed phase: rounds over {len(SHAPES)} shapes x arms {ABBA if not stub else (BASE,)} x (1 fresh + {ITERS}"
             f" pipelined iterations); gate: pre-window {DP.GATE_WIN_S:g} s outside <= {a.gate_line:g} core (wait <= "
             f"{a.gate_max_wait_s:g} s); until {a.rounds} count (max {a.max_rounds}, none past {a.time_end_s:.0f} s)")
     idle_from = time.time()
@@ -365,7 +399,7 @@ def worker(a) -> None:
         g = DP.gate(a, hl1, dist, say, idle_from)
         tr0 = time.time()
         for B, C in SHAPES:
-            for arm in (ABBA if not stub else ("u",)):
+            for arm in (ABBA if not stub else (BASE,)):
                 if not stub:
                     set_arm(arm)
                 DP._barrier(dist, torch)
@@ -395,12 +429,15 @@ def worker(a) -> None:
         n_count += int(rr["counts"])
         r += 1
     if not stub:
-        set_arm("f2")  # (the profile's level)
+        from merlin.serving.glm5_flash.neuron.ops import dsa
+
+        dsa.CP_FUSE = ecfg.dsa_cp_fuse  # (the profile's level)
     if a.rank == 0:
         s = write_result(out, visits, rounds, final=True)
         for key, v in s["shapes"].items():
             say(f"RESULT {key}: improvement {_f(v['improve_ms'])} ms per iteration (rounds {v['rounds']}, range "
-                f"{_f(v['improve_min'])}..{_f(v['improve_max'])}); u {_f(v['u_ms'])}, f2 {_f(v['f2_ms'])}")
+                f"{_f(v['improve_min'])}..{_f(v['improve_max'])}); {BASE} {_f(v[BASE + '_ms'])}, {NEW} "
+                f"{_f(v[NEW + '_ms'])}")
         say(f"VERDICT {s['verdict']}: {json.dumps(s['conditions'])}")
     DP._barrier(dist, torch)
     rec("done")
@@ -414,8 +451,9 @@ def _f(x) -> str:
 
 def write_result(out: Path, visits: list, rounds: list, final: bool) -> dict:
     s = summarize(visits, rounds)
-    res = dict(final=final, profile=PROFILE, shapes=[list(x) for x in SHAPES], arms=ARMS, abba=ABBA, iters=ITERS,
-               lines=dict(go_16=GO_16, go_24=GO_24, kill_16=KILL_16), summary=s, rounds=rounds, visits=visits)
+    lines = dict(go_24_786k=P40_GO_24) if MODE == "f2f3" else dict(go_16=GO_16, go_24=GO_24, kill_16=KILL_16)
+    res = dict(final=final, profile=PROFILE, mode=MODE, shapes=[list(x) for x in SHAPES], arms=ARMS, abba=ABBA,
+               iters=ITERS, lines=lines, summary=s, rounds=rounds, visits=visits)
     (out / "result.json").write_text(json.dumps(res, indent=1, default=str))
     return s
 
@@ -434,11 +472,16 @@ def main() -> int:
     ap.add_argument("--comm-port", type=int, default=None)
     ap.add_argument("--gate-line", type=float, default=DP.GATE_LINE)
     ap.add_argument("--gate-max-wait-s", type=float, default=DP.GATE_MAX_WAIT_S)
+    ap.add_argument("--ab", choices=sorted(AB_MODES), default="uf2",
+                    help="arms: uf2 = plan 9's (u vs f2), f2f3 = plan 40 step 2's (f2 vs f3)")
+    ap.add_argument("--go-ms", type=float, default=P40_GO_24,
+                    help="--ab f2f3: GO when the 24 x 786k iteration improves by at least this (ms), else KILL")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--rank", type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     a = ap.parse_args()
     a.t0 = a.t0 or T0
+    configure(a.ab, a.go_ms)
     if a.worker:
         worker(a)
         return 0
