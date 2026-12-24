@@ -1850,8 +1850,15 @@ def arena_prefill_attn(q, w, lat, base, start, poolsel, pos, C: int, row_tp: int
     return torch.einsum("thr,hvr->thv", o_lat, w["w_uv"]).unsqueeze(0)
 
 
+def _front_only_out(sel_t, sc, row_tp: int) -> dict:
+    """glm-agentx-uc-c32 plan 30: `arena_forward(front_only=True)`'s result (see its docstring)."""
+    if sel_t is None:
+        raise ValueError("front_only: the row-packed union route only (union_t_on(C), whole 128-row blocks per rank)")
+    return {"sel_t": sel_t, "scores": sc, "row_tp": row_tp}
+
+
 def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, n: int = 1, own_rows=None,
-                  mask_gather=None, debug: bool = False, coll=None):
+                  mask_gather=None, debug: bool = False, coll=None, front_only: bool = False):
     """One DSA step on one TP rank over the token arena (AgentX stage 0; see the section comment).
 
     x [B, T, 4096] bf16; w = shard_dsa(...); lat / pk / rik / rig the layer's arena caches (mutated in place); slots
@@ -1865,9 +1872,17 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
     scores and the pool mask of the rows the front ran on).
     coll (AgentX stage 3a): (all-gather, reduce-scatter) over the TP group (dim 0, rank order): with ARENA_CP > 1 the
     arena is the rank's stripe of a CP-striped arena (section "the CP-striped arena"; base = the request's base +
-    tp_rank); None: the replicated arena (ARENA_CP ignored)."""
+    tp_rank); None: the replicated arena (ARENA_CP ignored).
+    front_only (glm-agentx-uc-c32 plan 30; the startup self-test's front-only selection graph, prefill on the
+    row-packed union route only): the step up to the TP all-gather of the row-packed pool mask and nothing past it
+    (no union prep, no attention, no o_proj; on the flat CP path the pooled keys are gathered alone, `cp_gather_pk`:
+    the latent feeds only the attention) -> {"sel_t": the gathered mask [T / 128 * P, 16] bf16 (`pack_rows_t` blocks
+    in gather order), "scores": the front's own-row scores [nr, P] fp32 (None from the fused front without debug),
+    "row_tp": the gather's block order (`split_unpermute`)}. Every op before the return is the served step's own."""
     B, T, D = x.shape
     assert C % KPOOL == 0 and PK_BF16 and pk.dtype == torch.bfloat16, (C, PK_BF16, pk.dtype)
+    if front_only and (T == 1 or B != 1):
+        raise ValueError(f"front_only: a prefill chunk only (B 1, T > 1), got B {B}, T {T}")
     P = C // KPOOL
     cp = ARENA_CP if coll is not None else 1
     split = (T > 1 and own_rows is not None and mask_gather is not None and B == 1
@@ -1892,8 +1907,11 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
         if C > CP_SEG_FROM_TOKENS:  # long contexts: the attention one context segment at a time
             return _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base, start, n_valid, C,
                                          own_rows if split else None, mask_gather if split else None, coll[0], cp,
-                                         debug)
-        lat, pk = cp_gather_ctx(lat, pk, base, C, coll[0], cp)  # the transient logical-order context
+                                         debug, front_only=front_only)
+        if front_only:  # plan 30: the pooled keys alone (bitwise `cp_gather_ctx`'s: the same pages, one all-gather)
+            pk = cp_gather_pk(pk, base, C, coll[0], cp)
+        else:
+            lat, pk = cp_gather_ctx(lat, pk, base, C, coll[0], cp)  # the transient logical-order context
         base = torch.zeros_like(base)
     else:
         arena_writes(lat, pk, rik, rig, slots, base, start, n_valid, latent.view(B, T, KV_LORA),
@@ -1966,6 +1984,8 @@ def arena_forward(x, w, lat, pk, rik, rig, slots, base, start, n_valid, C: int, 
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pk, base.expand(T), P, T)
             poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift")).view(1, T, P // 8)
         row_tp = 1
+    if front_only:  # plan 30: the selection as gathered, nothing past it
+        return _front_only_out(sel_t, sc, row_tp)
     o = arena_prefill_attn(q.view(1, T, Hl, QK_DIM), w, lat, base, start, poolsel, pos, C, row_tp, sel_t=sel_t)
     y = lin(o.reshape(T, Hl * V_DIM), w["o"]).float().view(1, T, HIDDEN)
     if debug:
@@ -2262,11 +2282,11 @@ def cp_merge_select_ref(g, base_r, cp: int, debug: int = 0):
 
 
 def cp_local_select_qk_ref(q, wts, pkc, base_r, start, cp: int, debug: int = 0):
-    """`dsa_cp_select_nki.cp_local_select_qk_tkg`'s contract in torch: q [B, 32, 128] bf16, wts [B, 32] fp32, pkc [1,
-    Pl, 128] bf16 -> (sel, cand[, sc, pick]): `arena_scores`' expression on the gathered keys, then
-    `cp_local_select_ref(cand=1)`."""
-    B = q.shape[0]
-    s = torch.matmul(q.reshape(1, B * IDX_HEADS, IDX_DIM).float(), pkc.transpose(1, 2).float())
+    """`dsa_cp_select_nki.cp_local_select_qk_tkg`'s contract in torch: q [B, 32, 128] bf16, wts [B, 32] fp32, pkc [R,
+    Pl, 128] bf16 (request j's keys for rows j n .. j n + n - 1, n = B / R) -> (sel, cand[, sc, pick]):
+    `arena_scores`' expression on the gathered keys, then `cp_local_select_ref(cand=1)`."""
+    B, R = q.shape[0], pkc.shape[0]
+    s = torch.matmul(q.reshape(R, B // R * IDX_HEADS, IDX_DIM).float(), pkc.transpose(1, 2).float())
     s = F.relu(s * (IDX_DIM ** -0.5)).view(B, IDX_HEADS, -1)
     sc = (s * wts.view(B, IDX_HEADS, 1)).sum(1)
     out = cp_local_select_ref(sc, base_r, start, cp, debug=debug, cand=1)
@@ -2279,8 +2299,11 @@ CP_SELECT_REF = (cp_local_select_ref, cp_merge_select_ref, cp_local_select_qk_re
 
 
 # Issue #21: the CP decode site fusion level, set per engine from its profile (EngineConfig.dsa_cp_fuse -> `set_cp_fuse`;
-# 2 on the AgentX C1 profiles, 0 elsewhere). It applies only to one-request `cp_decode` calls on the select kernels
-# (B == n: the C1 solo verify and draft sites, `_fuse_level`); every other call runs the unfused site.
+# 2 on the AgentX C1 profiles and the P/D decode pool AGENTX_UC_C32_PD_D, 0 elsewhere). It applies to `cp_decode` calls
+# on the select kernels whose rows are grouped per request (`_fuse_level`): one request's rows (B == n: the C1 solo
+# verify block) at the profile's level, and (glm-agentx-uc-c32 plan 9 step 3) the multi-request verify blocks of the
+# profile's rows (`CP_FUSE_ROWS`: D's 16 / 24 rows = 4 / 6 requests x 4) at level 2 where the scores fit the kernel
+# (`_qk_ok`); every other call runs the unfused site.
 # - 1 (bitwise the unfused site): the local select kernel also emits the merge candidates [B, 2, 512] (score, global
 #   index: `cp_candidates`, the cs / cj gathers + stack), and the 64-head attention kernel builds its gather list, key
 #   mask, open-pool row and tail mask from (sel, keep, base_r, start) (`dsa_decode_nki.dsa_decode_tkg_lse_cp`: in place
@@ -2290,6 +2313,7 @@ CP_SELECT_REF = (cp_local_select_ref, cp_merge_select_ref, cp_local_select_qk_re
 #   exact on the kernel's own scores (round 14's front contract). Only at CP_FUSE_SCORES_MIN_POOLS <= Pl <=
 #   CP_FUSE_SCORES_MAX_POOLS (`_qk_ok`); level 1 below.
 CP_FUSE = 0
+CP_FUSE_ROWS = frozenset()  # plan 9 step 3: the (B, n) multi-request blocks fused at level 2 (`set_cp_fuse` rows)
 CP_FUSE_SCORES_MIN_POOLS = 8192  # device (B 4, cp 8): Pl 1024 / 4096 run 5 / 12 us slower per site than level 1
 CP_FUSE_SCORES_MAX_POOLS = 32768  # the select kernel's limit (the 1,048,576 bucket at cp 8)
 _CP_FUSE_KERNELS = None  # (local + candidates, local with the scores, attention) callers: `cp_fuse_kernels`
@@ -2315,12 +2339,14 @@ def cp_fuse_kernels():
     return _CP_FUSE_KERNELS
 
 
-def set_cp_fuse(level: int) -> None:
-    """Set CP_FUSE (0 / 1 / 2). The engine calls it beside `ARENA_CP`, on every rank before any region is traced; a
-    level >= 1 builds the fused site's kernels then (`cp_fuse_kernels`)."""
-    global CP_FUSE
+def set_cp_fuse(level: int, rows=()) -> None:
+    """Set CP_FUSE (0 / 1 / 2) and CP_FUSE_ROWS (plan 9 step 3: the (B, n) multi-request verify blocks fused at level
+    2; the profile's). The engine calls it beside `ARENA_CP`, on every rank before any region is traced; a level >= 1
+    builds the fused site's kernels then (`cp_fuse_kernels`)."""
+    global CP_FUSE, CP_FUSE_ROWS
     assert level in (0, 1, 2), ("dsa_cp_fuse: 0, 1 or 2", level)
     CP_FUSE = int(level)
+    CP_FUSE_ROWS = frozenset((int(B), int(n)) for B, n in rows)
     if CP_FUSE:
         cp_fuse_kernels()
 
@@ -2345,18 +2371,26 @@ def _cp_select_call(i: int, *args, cp: int, debug: int, cand: int = 0):
     return _cp_select_kernel(i, cand)[2 if B % 2 == 0 else 1](*args, cp=cp, debug=debug)
 
 
-def _fuse_level(fuse: int | None, kern: bool, B: int, n: int) -> int:
-    """Static: the fusion level `cp_decode` runs (fuse None: CP_FUSE): 0 unless the select kernels run (`kern`) on one
-    request's rows (B == n)."""
-    return int(CP_FUSE if fuse is None else fuse) if kern and B == n else 0
+def _fuse_level(fuse: int | None, kern: bool, B: int, n: int, Pl: int = 0) -> int:
+    """Static: the fusion level `cp_decode` runs (fuse None: CP_FUSE): 0 unless the select kernels run (`kern`) on rows
+    grouped per request. One request's rows (B == n, issue #21's solo block): the level. Several requests (B = R n,
+    R > 1; glm-agentx-uc-c32 plan 9 step 3): only a block of the profile's (`CP_FUSE_ROWS`) at level 2 with the scores
+    in the kernel (`_qk_ok`: Pl >= CP_FUSE_SCORES_MIN_POOLS), else 0 (the unfused site; no level 1 there)."""
+    lvl = int(CP_FUSE if fuse is None else fuse)
+    if not kern or B % n:
+        return 0
+    if B == n:
+        return lvl
+    return lvl if lvl >= 2 and (B, n) in CP_FUSE_ROWS and _qk_ok(B, n, Pl) else 0
 
 
 def _qk_ok(B: int, n: int, Pl: int) -> bool:
-    """Static: can `cp_decode` run the in-kernel scores (CP_FUSE 2)? One request per call (B == n: the solo verify
-    block), <= 4 rows per program (the [(row, head), 128] query tile), CP_FUSE_SCORES_MIN_POOLS <= Pl <=
-    CP_FUSE_SCORES_MAX_POOLS (below: slower than the torch scores on device; above: the select kernel's limit)."""
-    return (B == n and (B % 2 == 0 and B // 2 <= 4 or B <= 4)
-            and CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS)
+    """Static: can `cp_decode` run the in-kernel scores (CP_FUSE 2)? Rows grouped per request (B = R n) with <= 4 rows
+    of one request in each program of the LNC2 grid (the [(row, head), 128] query tile; the B 16 verify block of 4
+    requests x 4 rows: 2 requests per program), CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS (below:
+    slower than the torch scores on device; above: the select kernel's limit)."""
+    Bp = B // 2 if B % 2 == 0 else B  # one program's rows (`_cp_select_call`: the grid is 1 for an odd B)
+    return B % n == 0 and min(n, Bp) <= 4 and CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS
 
 
 _DECODE_LSE_CP_OVERRIDE = None  # test hook: fn(q_lat, lat_rows, sel, keep, base_r, start, cp=) -> (o_lat, stats)
@@ -2515,7 +2549,7 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     tp_rank [B], start [B] -> o [B, Hl, 256] (this rank's heads). ag / rs: the TP all-gather / reduce-scatter (sum)
     along dim 0, rank order. select (None: CP_SELECT) / fill (None: -inf, the empty candidate slots' score): the
     self-test `dsa_cp_decode_select` passes them (route "nki" vs "torch", fill -FLT_MAX); no module state switches.
-    fuse (None: CP_FUSE; issue #21; 0 / 1 / 2), on one request's rows with the select kernels (`_fuse_level`): 1: the
+    fuse (None: CP_FUSE; issue #21; 0 / 1 / 2), on request-grouped rows with the select kernels (`_fuse_level`): 1: the
     candidates come from the local kernel and the attention kernel builds its own arguments (the empty slots' score is
     then -inf whatever `fill`: the merge kernel takes validity from the index), bitwise the unfused path; 2: also the
     scores in the local kernel (`_qk_ok` shapes; selection exact on the kernel's scores). Level 0 traces the unfused
@@ -2527,18 +2561,25 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     Pl = n_loc * PK_PAGE
     pbase_tok = torch.div(base, stripe(cp), rounding_mode="floor") * ARENA_PAGE  # the extent's first physical token
     kern = cp_select_uses_kernel(B, Pl, cp, select)  # uc-c1 plan 5 (static)
-    lvl = _fuse_level(fuse, kern, B, n)  # issue #21 (static)
+    lvl = _fuse_level(fuse, kern, B, n, Pl)  # issue #21 (static); plan 9 step 3: multi-request blocks by profile
     fz = lvl >= 1
     qk = lvl >= 2 and _qk_ok(B, n, Pl)
     sc = None if qk else arena_scores(q_idx, wts, pk, pbase_tok, Pl, n)  # [B, Pl] this rank's pools
     gidx = cp_local_pool_index(n_loc, rank, cp)  # [B, Pl]
     nvis = torch.div(start + 1, KPOOL, rounding_mode="floor")
     if qk:  # the scores in the local select kernel too
-        pkc = arena_pk_ctx(pk, pbase_tok[:1], Pl)  # [1, Pl, 128] bf16
-        out = _cp_select_call(2, q_idx.to(torch.bfloat16), wts, pkc, base_r, start, cp=cp, debug=int(debug))
-        sel, cand = out[0], out[1]
-        sc = out[2] if debug else None
-        lsel = out[3] > 0 if debug else None
+        if B == n:  # one request (issue #21's solo block: the parent revision's gather)
+            pkc = arena_pk_ctx(pk, pbase_tok[:1], Pl)  # [1, Pl, 128] bf16
+        else:  # plan 9: request j's keys for its rows j n .. j n + n - 1
+            pkc = arena_pk_ctx(pk, pbase_tok.view(B // n, n)[:, 0], Pl)  # [R, Pl, 128] bf16, one per request
+        chunks = cp_select_row_chunks(B)  # plan 9 step 3: a call per <= 16-row chunk (24 rows: 16 + 8), whole requests
+        assert all(i % n == 0 and j % n == 0 for i, j in chunks), ("fused select chunks split a request", B, n, chunks)
+        qb = q_idx.to(torch.bfloat16)
+        outs = [_cp_select_call(2, *_row_chunk((qb, wts), i, j, B), pkc if (i, j) == (0, B) else pkc[i // n:j // n],
+                                *_row_chunk((base_r, start), i, j, B), cp=cp, debug=int(debug)) for i, j in chunks]
+        sel, cand = _cat_rows([o[0] for o in outs]), _cat_rows([o[1] for o in outs])
+        sc = _cat_rows([o[2] for o in outs]) if debug else None
+        lsel = _cat_rows([o[3] for o in outs]) > 0 if debug else None
     elif fz:  # the local select kernel with the merge candidates
         out = _cp_select_call(0, sc, base_r, start, cp=cp, debug=int(debug), cand=1)
         sel, cand = out[0], out[1]
@@ -2887,11 +2928,12 @@ def use_arena_union_lse_kernel(fn):
 
 
 def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid, C: int, own_rows, mask_gather, ag,
-                          cp: int, debug: bool):
+                          cp: int, debug: bool, front_only: bool = False):
     """CP prefill above CP_SEG_FROM_TOKENS (contexts past 262,144 tokens, up to 1,048,576): the indexer front as
     the unsegmented path (on the all-gathered pooled keys: 64 MiB at 1M), then the attention per context segment of
     `cp_seg_pages` logical pages (its latent all-gathered: 128 MiB at CP_SEG_TOKENS) by `dsa_prefill_attn_arena_lse`
-    (normalised partial + (max, sum) per row and head), the segments combined by log-sum-exp in segment order (fp32)."""
+    (normalised partial + (max, sum) per row and head), the segments combined by log-sum-exp in segment order (fp32).
+    front_only (plan 30, `arena_forward`'s): the front and the mask's TP all-gather only -> `_front_only_out`."""
     T = x2.shape[0]
     Hl = q.shape[1]
     P = C // KPOOL
@@ -2947,6 +2989,8 @@ def _cp_prefill_segmented(x2, q, q_idx, wts, w, lat, pk, base_r, start, n_valid,
             sc = arena_scores(q_idx.view(T, IDX_HEADS, IDX_DIM), wts.view(T, IDX_HEADS), pkc, zero.expand(T), P, T)
             poolsel = pack_pools(select_pools(sc.view(1, T, P), pos, tie="lift").view(T, P))
         row_tp = 1
+    if front_only:  # plan 30: the selection as gathered, nothing past it
+        return _front_only_out(sel_t, sc, row_tp)
     q_lat = (torch.einsum("thd,hdr->thr", q.view(T, Hl, QK_DIM), w["w_uk"]) * SCALE).contiguous()
     o_lat = cp_segmented_attn(q_lat, poolsel, pos[0], start, C, cp_seg_pages(cp), row_tp,
                               lambda a, ns: cp_gather_pages(lat, base_r, a // cp, a // cp + -(-ns // cp), ag, cp),

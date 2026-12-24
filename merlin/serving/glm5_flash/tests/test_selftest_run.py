@@ -717,8 +717,9 @@ def test_8k1k_profiles_never_reach_the_arena_prefill_paths():
 
 
 def test_watchdog_scale_per_test(monkeypatch):
-    """Integration plan 7: `run` arms each test's watchdog once, at TIMEOUT_S times its `TEST_TIMEOUT_SCALE` (dsa_t512_union
-    2: two cold debug regions per bucket, ~480 s on the UC profiles; dsa_union_t and the others 1)."""
+    """Integration plan 7: `run` arms each test's watchdog once, at TIMEOUT_S times its `TEST_TIMEOUT_SCALE`
+    (dsa_t512_union 2: two cold debug regions per bucket, ~480 s on the UC profiles; plan 10: dsa_union_seg 3;
+    glm-agentx-uc-c32 plan 9: dsa_arena 2, its fused-site cases' cold regions; dsa_union_t and the others 1)."""
     armed = []
     monkeypatch.setattr(selftest._Watchdog, "arm", lambda self, test, t: armed.append((test, t)))
     cases = [Case("dsa_t512_union_c262144", "dsa_t512_union", lambda: 1e-3),
@@ -728,7 +729,7 @@ def test_watchdog_scale_per_test(monkeypatch):
     out, code, _ = _run(cases, timeout_s=100.0)
     assert code is None and len(out) == 4
     assert armed == [("dsa_t512_union", 200.0), ("dsa_union_t", 100.0)], armed
-    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0, "dsa_union_seg": 3.0}  # (plan 10: dsa_union_seg 3)
+    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0, "dsa_union_seg": 3.0, "dsa_arena": 2.0}
 
 
 def test_l64_codes():
@@ -782,14 +783,17 @@ def _union_fakes(monkeypatch):
 
     from merlin.serving.glm5_flash.neuron.ops import dsa
 
-    calls = {"runs": [], "checks": 0, "served": 0}
+    calls = {"runs": [], "checks": 0, "served": 0, "strict": 0}
 
     def run(f, w, inputs, own, dev):
         kw = f.keywords if isinstance(f, functools.partial) else {}
         debug = "rows" in kw
-        calls["runs"].append(("debug" if debug else "served", dsa.PREFILL_FRONT_LONG))
+        front = getattr(f, "func", None) is selftest._union_front_region
+        calls["runs"].append(("front" if front else "debug" if debug else "served", dsa.PREFILL_FRONT_LONG))
         T = inputs[0].shape[1]
         y = torch.zeros(T, 8)
+        if front:
+            return (torch.zeros(T // 128 * 4, 16), torch.zeros(len(kw["own_idx"]), 4)), {}
         return ((y, torch.zeros(2, 4), torch.zeros(1, 4), torch.zeros(1, 4)) if debug else y), {}
 
     def check(*a, **k):
@@ -800,9 +804,14 @@ def _union_fakes(monkeypatch):
         calls["served"] += 1
         return 0.0
 
+    def strict(*a, **k):
+        calls["strict"] += 1
+        return 0.0
+
     monkeypatch.setattr(selftest, "t512_union_run_layout", run)
     monkeypatch.setattr(selftest, "t512_union_check", check)
     monkeypatch.setattr(selftest, "union_served_check", served)
+    monkeypatch.setattr(selftest, "union_strict_check", strict)
     monkeypatch.setattr(selftest, "union_seg_front_check", lambda *a, **k: dict(rows=1, equal=1, near_tie=0,
                                                                                  mismatch=0, ok=True))
     monkeypatch.setattr(selftest, "t512_union_case_inputs", lambda C, cp, rank, seed, n_valid=0, T=512: (
@@ -811,9 +820,11 @@ def _union_fakes(monkeypatch):
 
 
 def test_union_debug_sub_runs_are_opt_in(monkeypatch):
-    """Plan 15 (plan 19's j57): Profile.union_debug off (every profile, the 8P:8D pools included) runs the served
-    region only in dsa_union_t / dsa_union_seg, checked by union_served_check; on: today's debug + served (union_t) and
-    fused debug + served + torch front (union_seg) runs and checks, unchanged."""
+    """Plan 15 (plan 19's j57) and plan 30: Profile.union_debug off (every profile, the 8P:8D pools included) runs, in
+    dsa_union_t / dsa_union_seg, the served region and the front-only selection region (`_union_front_region`, its own
+    rows' scores at the case's own-row indices), checked by main's strict check (`union_strict_check`), never plan 15's
+    served-only gate; on: today's debug + served (union_t) and fused debug + served + torch front (union_seg) runs and
+    checks, unchanged."""
     import dataclasses
     from pathlib import Path
 
@@ -824,21 +835,132 @@ def test_union_debug_sub_runs_are_opt_in(monkeypatch):
     assert selftest.union_debug_on(dataclasses.replace(S.PROFILES["AGENTX_UC_C32_PD_P"], union_debug=True))
     src = Path(selftest.__file__).read_text()
     assert src.count("debug=dbg)))") == 2 and "dbg = union_debug_on()" in src
+    assert selftest.UNION_STRICT_TESTS == selftest.UNION_T_TESTS + selftest.UNION_SEG_TESTS
     calls = _union_fakes(monkeypatch)
     cpw, own = 8, list(range(256))
     args = (cpw, 0, own, None, None, lambda f: f, None, lambda *_: None, None, None, None, None)
-    for debug, runs, checks, served in ((False, [("served", dsa.PREFILL_FRONT_LONG)], 0, 1),
-                                        (True, [("debug", dsa.PREFILL_FRONT_LONG), ("served", dsa.PREFILL_FRONT_LONG)],
-                                         2, 0)):
-        calls.update(runs=[], checks=0, served=0)
+    strict = [("served", dsa.PREFILL_FRONT_LONG), ("front", dsa.PREFILL_FRONT_LONG)]
+    for debug, runs, checks, served, n_strict in (
+            (False, strict, 0, 0, 1),
+            (True, [("debug", dsa.PREFILL_FRONT_LONG), ("served", dsa.PREFILL_FRONT_LONG)], 2, 0, 0)):
+        calls.update(runs=[], checks=0, served=0, strict=0)
         assert selftest.union_t_case_run(2048, 196608, *args, debug=debug) == 0.0
-        assert (calls["runs"], calls["checks"], calls["served"]) == (runs, checks, served), debug
-    for debug, runs, checks, served in ((False, [("served", dsa.PREFILL_FRONT_LONG)], 0, 1),
-                                        (True, [("debug", dsa.PREFILL_FRONT_LONG), ("served", dsa.PREFILL_FRONT_LONG),
-                                                ("debug", False)], 3, 0)):
-        calls.update(runs=[], checks=0, served=0)
+        assert (calls["runs"], calls["checks"], calls["served"], calls["strict"]) == (runs, checks, served,
+                                                                                         n_strict), debug
+    for debug, runs, checks, served, n_strict in (
+            (False, strict, 0, 0, 1),
+            (True, [("debug", dsa.PREFILL_FRONT_LONG), ("served", dsa.PREFILL_FRONT_LONG), ("debug", False)], 3, 0,
+             0)):
+        calls.update(runs=[], checks=0, served=0, strict=0)
         assert selftest.union_seg_case_run(2048, 1048576, *args, debug=debug) == 0.0
-        assert (calls["runs"], calls["checks"], calls["served"]) == (runs, checks, served), debug
+        assert (calls["runs"], calls["checks"], calls["served"], calls["strict"]) == (runs, checks, served,
+                                                                                         n_strict), debug
+
+
+def test_union_strict_check_gates(monkeypatch):
+    """Plan 30: `union_strict_eval` / `union_strict_check` on fixed outputs (`t512_union_check` replaced by a recorder
+    of what it is given): the masks it checks are the host unpack of the front-only run's gathered mask at the case's
+    rows and own rows (`union_seg_rows`, row_tp = T / nr), the scores the front-only run's; the value is the check's,
+    and inf when a second DP group's digest (y and the mask) differs at a TP position; a non-exact or non-finite check
+    (inf) stays inf. The two runs' post-write caches differing by one bit is information only (the lead's ruling after
+    j81): the value stays the check's, post_equal False, post_diff names the cache and its count, and the line says so.
+    The case's record lands in UNION_STRICT_LOG and its line carries the verdict, the sub-run times and, on a failure,
+    every row's y rel."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    T, C, cp = 1024, 4096, 8
+    P, nr = C // dsa.KPOOL, T // cp
+    own = dsa.split_rows(T, cp, 5)
+    rows, oi = selftest.union_t_case_rows(T, own)
+    g = torch.Generator().manual_seed(3)
+    mask = torch.rand(T, P, generator=g) < 0.3
+    sel_t = torch.cat([dsa.pack_rows_t(mask[dsa.split_rows(T, cp, r)]) for r in range(cp)])
+    sc = torch.randn(len(oi), P, generator=g)
+    inputs = (torch.zeros(1, T, 4), None, None, None, torch.tensor([C - T]), torch.tensor([T - 14]))
+    got = {}
+
+    def check(inputs_, w_cpu, out, post, own_, own_idx, rows_, C_, cp_, rank, gather, total):
+        got.update(out=out, own_idx=own_idx, rows=rows_)
+        return dict(exact=got.get("exact", True), finite=True, y={t: 1e-3 for t in rows_}, scores=2e-3, latent=3e-3,
+                    value=got.get("value", 4e-3))
+
+    monkeypatch.setattr(selftest, "t512_union_check", check)
+    post = {"lat": torch.randn(64, 8).to(torch.bfloat16), "pk": torch.randn(16, 8).to(torch.bfloat16)}
+    one = lambda d: [d] * cp  # noqa: E731 - one DP group
+    y = torch.randn(1, T, 4)
+
+    def ev(post_f=post, wg=one, front=(sel_t, sc)):
+        return selftest.union_strict_eval(inputs, None, y, post, front, post_f, own, oi, rows, C, cp, 5, None, None,
+                                          wg)
+
+    r = ev()
+    assert r["value"] == 4e-3 and r["post_equal"] and r["cross_group"]["ok"] and r["own_rows"] == [own[i] for i in oi]
+    assert r["post_diff"] == {"lat": 0, "pk": 0} and r["post_numel"] == {"lat": 512, "pk": 128}
+    yv, sc_, m_rows, m_own = got["out"]
+    assert torch.equal(yv, y.reshape(T, -1)) and torch.equal(sc_, sc)
+    assert torch.equal(m_rows, mask[list(rows)]) and torch.equal(m_own, mask[[own[i] for i in oi]])
+    bit = {k: v.clone() for k, v in post.items()}
+    bit["pk"].view(torch.int16)[3, 2] ^= 1
+    rb = ev(post_f=bit)  # (information only: the check's value stands)
+    assert rb["value"] == 4e-3 and not rb["post_equal"] and rb["post_diff"] == {"lat": 0, "pk": 1}
+    two_bad = lambda d: [d] * cp + [d] * 5 + ["x"] + [d] * 2  # noqa: E731 - group 1 off at TP position 5
+    assert ev(wg=two_bad)["value"] == float("inf") and ev(wg=two_bad)["cross_group"]["positions"] == [5]
+    assert ev(wg=lambda d: [d] * (2 * cp))["value"] == 4e-3  # two DP groups that agree
+    sel_x = sel_t.clone()  # another mask: another digest (compared across the groups)
+    sel_x.view(torch.int16)[7, 1] ^= 1
+    assert ev(front=(sel_x, sc))["digest"] != r["digest"]
+    got.update(exact=False, value=float("inf"))
+    assert ev()["value"] == float("inf")
+    got.update(exact=True, value=4e-3)
+    lines = []
+    selftest.UNION_STRICT_LOG.clear()
+    assert selftest.union_strict_check("dsa_union_t_t1024_c4096", inputs, None, y, post, (sel_t, sc), post, own, oi,
+                                       rows, C, cp, 5, None, None, lines.append, world_gather=one,
+                                       times=dict(served=1.0, front_only=2.0)) == 4e-3
+    assert len(lines) == 1 and "strict, the front-only run's selection" in lines[0] and "served 1.0 s" in lines[0]
+    assert "front_only 2.0 s" in lines[0] and lines[0].endswith("4.000e-03 (<= 0.02)")
+    rec = selftest.UNION_STRICT_LOG[-1]
+    assert rec["name"] == "dsa_union_t_t1024_c4096" and rec["rank"] == 5 and rec["value"] == 4e-3
+    assert set(rec["seconds"]) == {"served", "front_only", "check"} and rec["post_equal"]
+    assert rec["post_diff"] == {"lat": 0, "pk": 0}
+    assert selftest.union_strict_check("c", inputs, None, y, post, (sel_t, sc), bit, own, oi, rows, C, cp, 5, None,
+                                       None, lines.append, world_gather=one) == 4e-3
+    assert "post-write caches bitwise the served run's False (information, not gated: elements differing lat 0 of " \
+           "512, pk 1 of 128)" in lines[-1] and "FAIL" not in lines[-1]
+    assert not selftest.UNION_STRICT_LOG[-1]["post_equal"] and selftest.UNION_STRICT_LOG[-1]["post_diff"]["pk"] == 1
+    assert selftest.union_strict_check("c", inputs, None, y, post, (sel_t, sc), post, own, oi, rows, C, cp, 5, None,
+                                       None, lines.append, world_gather=two_bad) == float("inf")
+    assert "FAIL rank 5" in lines[-1] and "y rel per row" in lines[-1]
+    selftest.UNION_STRICT_LOG.clear()
+
+
+@pytest.mark.parametrize("T,tp", [(2048, 8), (1024, 8), (512, 1)])
+def test_union_seg_rows_is_the_graph_unpack(T, tp):
+    """Plan 30 (84aa6695's host unpack, both union paths): `union_seg_rows` on the row-packed mask as the TP all-gather
+    leaves it (each rank's `split_rows` blocks, rank order; tp 1: chunk order) is bitwise those rows of the graph's
+    whole-chunk unpack (`dsa.unpack_rows_t` + `dsa.split_unpermute`, the debug dict's poolsel) and of the chunk-order
+    mask, with the pad row `arena_union_prep_t` appends ignored."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    P = 96
+    g = torch.Generator().manual_seed(T + tp)
+    mask = torch.rand(T, P, generator=g) < 0.3
+    if tp > 1:
+        sel_t = torch.cat([dsa.pack_rows_t(mask[dsa.split_rows(T, tp, r)]) for r in range(tp)])
+        full = dsa.split_unpermute(dsa.unpack_rows_t(sel_t, P), tp)
+    else:
+        sel_t = dsa.pack_rows_t(mask)
+        full = dsa.unpack_rows_t(sel_t, P)
+    assert torch.equal(full, mask)
+    rows = list(range(T)) if T <= 1024 else [0, 1, 7, 8, 127, 128, 129, 1023, 1024, 1500, T - 1]
+    padded = torch.cat([sel_t, torch.zeros(1, 16, dtype=sel_t.dtype)])
+    for st in (sel_t, padded):
+        got = selftest.union_seg_rows(st, rows, P, tp)
+        assert got.dtype == torch.bool and torch.equal(got, mask[rows])
 
 
 # bench/union_select_emulation.py (union_emul2.json sha256 88bd2e24...): every checked row's y rel over the emulated

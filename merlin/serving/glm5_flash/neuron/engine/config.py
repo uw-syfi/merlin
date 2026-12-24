@@ -59,6 +59,10 @@ class EngineConfig:
     # Profile.dsa_cp_fuse): 0 the unfused site; 1 / 2 fold its torch glue (2: also the indexer scores) into its kernels
     # on one-request sites (ops/dsa.md "CP decode site fusion")
     dsa_cp_fuse: int = 0
+    # glm-agentx-uc-c32 plan 9 step 3: the verify row buckets (spec_rows; spec_n rows per request) whose multi-request
+    # sites also run level 2 with the indexer scores in the select kernel (`dsa.set_cp_fuse` rows, `dsa._fuse_level`;
+    # Profile.dsa_cp_fuse_rows); empty: only one-request sites fuse (as before)
+    dsa_cp_fuse_rows: tuple = ()
     # AgentX stage 0 (j17): a prefill step whose deepest chunk start + the full chunk (max(prefill_buckets)) passes
     # this position runs the small chunk (min(prefill_buckets) rows) at the top context bucket; every other step the
     # full chunk at its own bucket (0: the plain bucket rule). The long-context prefill DSA region's scratch is

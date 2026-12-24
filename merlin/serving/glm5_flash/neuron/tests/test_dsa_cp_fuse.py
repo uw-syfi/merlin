@@ -5,17 +5,23 @@
     reads as +0.0): random scores, few-level ties, +-0.0, rows with few / no visible pools, every Pl regime;
 (b) `cp_local_select_qk_tkg` (the scores in the kernel, level 2): scores within 1e-6 rel of `arena_scores`' expression,
     sel / candidates exact on the kernel's own scores (the reference select run on the kernel's scores), exact ties;
+    glm-agentx-uc-c32 plan 9: R requests per call (pkc [R, Pl, 128], n = B / R rows each: the B 16 verify block of 4
+    requests at Pl 8192 / 32768, a request's rows split over the two programs, one-row requests);
 (c) `dsa_decode_tkg_lse_cp` (the 64-head attention with its arguments built in-kernel): bitwise `dsa_decode_tkg_lse`
     on `decode_kernel_args_cp`'s arguments, rows whose open pool another rank owns, tail counts 0-3, kept / dropped /
     padded entries, row ids clamped at the arena end;
 (d) `cp_decode` in an 8-rank emulation (threads, barrier collectives; `test_dsa_cp`'s case) with the kernels'
-    contracts (reference hooks): on the solo block (B 4 = n) fuse 1 is bitwise fuse 0 on every rank and fuse 2 equals
-    the replicated arena's selection, y within 1e-2 (test_dsa_cp's bar); two requests per call (B 8, n 4) never take
-    the fused path (bitwise fuse 0 at every level);
-(e) the same with the real kernels under the NKI simulator, one solo verify block (B 4, n 4, C 32768: Pl 1024) on
-    every rank: fuse 1 bitwise fuse 0; fuse 2 bitwise too on these inputs (equal selections);
-(f) the wiring: the fusion level gate (`_fuse_level`, `_qk_ok`), `set_cp_fuse` (CP_FUSE 0 by default, kernels built
-    only at a level >= 1) and the startup self-test `cp_decode_fuse_case_run` in the 8-rank emulation at levels 1 / 2.
+    contracts (reference hooks): on the solo block (B 4 = n) fuse 1 is bitwise fuse 0 on every rank; on it and on the
+    multi-request blocks a profile fuses (plan 9 step 3: `dsa.CP_FUSE_ROWS`; two requests (B 8), four (B 16) and six
+    (B 24: two select calls, 16 + 8 rows)) fuse 2 equals the replicated arena's selection, y within 1e-2 (test_dsa_cp's
+    bar), and a multi-request block outside CP_FUSE_ROWS runs the unfused site;
+(e) the same with the real kernels under the NKI simulator, C 32768 (Pl 1024): the solo block, the B 16 block of 4
+    requests and the B 24 block of 6 on every rank: fuse 2 bitwise fuse 0 on these inputs (equal selections), fuse 1
+    too on the solo block;
+(f) the wiring: the fusion level gate (`_fuse_level`: one-request blocks at the level, multi-request ones only from
+    CP_FUSE_ROWS at level 2 with `_qk_ok`), `set_cp_fuse` (CP_FUSE 0 and no rows by default, kernels built only at a
+    level >= 1) and the startup self-test `cp_decode_fuse_case_run` in the 8-rank emulation (B 4 at levels 1 / 2;
+    B 16 / 24 at level 2, and a block the profile fuses that the gate would not run fused fails it).
 
     python3 -m pytest -q merlin/serving/glm5_flash/neuron/tests/test_dsa_cp_fuse.py   (through runpytest.py / run2.sh)
 """
@@ -66,7 +72,8 @@ def _rows(B, Pl, cp, rank, g, few=True):
 @nki_only
 @pytest.mark.parametrize("cp,Pl,B,kind", [(8, 1024, 4, "rand"), (8, 12288, 4, "rand"), (8, 12288, 4, "ties"),
                                           (8, 2048, 2, "zero"), (8, 4096, 3, "rand"), (8, 1024, 8, "ties"),
-                                          (4, 8192, 8, "rand"), (8, 32768, 4, "ties")])
+                                          (4, 8192, 8, "rand"), (8, 32768, 4, "ties"), (8, 32768, 16, "rand"),
+                                          (8, 12288, 16, "ties")])
 def test_local_candidates(cp, Pl, B, kind):
     g = torch.Generator().manual_seed(Pl + B + cp)
     if kind == "ties":
@@ -89,14 +96,18 @@ def test_local_candidates(cp, Pl, B, kind):
 
 
 @nki_only
-@pytest.mark.parametrize("Pl,B", [(1024, 4), (12288, 4), (2048, 2), (4096, 3), (1024, 1), (32768, 4)])
-def test_local_qk(Pl, B):
+@pytest.mark.parametrize("Pl,B,R", [(1024, 4, 1), (12288, 4, 1), (2048, 2, 1), (4096, 3, 1), (1024, 1, 1),
+                                    (32768, 4, 1), (8192, 16, 4), (32768, 16, 4), (12288, 8, 2), (2048, 6, 3),
+                                    (8192, 12, 3), (4096, 8, 8), (8192, 8, 2), (32768, 8, 2)])
+def test_local_qk(Pl, B, R):
+    """R requests of n = B / R rows (plan 9: R > 1; (2048, 6, 3) and (8192, 12, 3) split a request's rows over the two
+    programs, (4096, 8, 8) has one-row requests). Every request has its own keys, ties and a zero row."""
     cp = 8
-    g = torch.Generator().manual_seed(Pl * 3 + B)
+    g = torch.Generator().manual_seed(Pl * 3 + B + 1000 * (R - 1))
     q = torch.randn(B, 32, 128, generator=g).to(torch.bfloat16)
     wts = torch.rand(B, 32, generator=g) * 0.2 - 0.05
-    pkc = torch.randn(1, Pl, 128, generator=g).to(torch.bfloat16)
-    pkc[0, 100:160] = pkc[0, 7]  # exact ties among the top scores
+    pkc = torch.randn(R, Pl, 128, generator=g).to(torch.bfloat16)
+    pkc[:, 100:160] = pkc[:, 7:8]  # exact ties among the top scores
     q[min(1, B - 1)] = 0  # a row of zero scores
     for rank in (0, 5):
         base_r, start = _rows(B, Pl, cp, rank, g)
@@ -104,6 +115,13 @@ def test_local_qk(Pl, B):
         _, _, e_sc, _ = dsa.cp_local_select_qk_ref(q, wts, pkc, base_r, start, cp, debug=1)
         den = e_sc.norm(dim=1).clamp_min(1e-30)
         assert float(((sc - e_sc).norm(dim=1) / den).max()) <= 1e-6
+        n = B // R
+        for j in range(R):  # each request's rows against its own keys (the one-request contract on pkc[j])
+            rows = slice(j * n, (j + 1) * n)
+            _, _, e_j, _ = dsa.cp_local_select_qk_ref(q[rows], wts[rows], pkc[j:j + 1], base_r[rows], start[rows], cp,
+                                                      debug=1)
+            assert torch.equal(e_sc[rows], e_j) or float(((e_sc[rows] - e_j).norm(dim=1) / e_j.norm(
+                dim=1).clamp_min(1e-30)).max()) <= 1e-7, j
         o_sel, o_cand, o_pick = dsa.cp_local_select_ref(sc, base_r, start, cp, debug=1, cand=1)
         assert bits_equal(sel, o_sel) and bits_equal(pick, o_pick), rank
         assert bits_equal(_pz(cand), _pz(o_cand)), rank
@@ -234,38 +252,82 @@ def _solo(c):
     return d
 
 
-@pytest.mark.parametrize("solo", [False, True])
-def test_cp_decode_fuse_emulated(solo, monkeypatch):
+def _quad(C=65536, seed=3, R=4):
+    """glm-agentx-uc-c32 plan 9: the B 16 verify block of AGENTX_UC_C32 in test_dsa_cp's decode form: 4 requests x 4
+    rows (n 4), request j at base S + j C on its own pages and slot, at its own depth in C; exact ties among request 0's
+    top pools (64 copies of one pooled key spread over every stripe, as test_dsa_cp's case). R (plan 9 step 3): R
+    requests (R 6: the P/D decode pool's B 24 block, two select calls of 16 + 8 rows)."""
     from merlin.serving.glm5_flash.neuron.tests import test_dsa_cp as T
 
-    monkeypatch.setattr(dsa, "CP_FUSE_SCORES_MIN_POOLS", 0)  # (the case's Pl 2048: level 2 is gated off by default)
+    B = 4 * R
+    S = dsa.stripe(T.W)
+    NL = -(-(2 * S + R * C) // S) * S  # scratch stripe, the R extents (+ room)
+    ar = T._arena(NL, seed)
+    if R + 1 > ar["rik"].shape[0]:  # (test_dsa_cp's arena rings hold 5 slots: slot 0 + 4 requests)
+        gr = torch.Generator().manual_seed(seed + 2)
+        shp = (R + 1,) + tuple(ar["rik"].shape[1:])
+        ar["rik"] = torch.randn(shp, generator=gr).to(torch.bfloat16)
+        ar["rig"] = torch.randn(shp, generator=gr).to(torch.bfloat16)
+    g = torch.Generator().manual_seed(seed + 1)
+    pos = ([C - 7, C // 2 + 5, C - 2001, C // 3 + 2] + [C - 4 - 777 * j for j in range(4, R)])[:R]
+    P = (pos[0] + 1) // 4
+    tgt = S // 4 + torch.linspace(5, P - 50, 64).long()
+    ar["pk"][tgt] = ar["pk"][S // 4 + 1234].clone()
+    x = torch.randn(B, 1, 4096, generator=g)
+    x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True))).to(torch.bfloat16)
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
+    return dict(Hl=64 // T.W, C=C, ar=ar, x=x, base=i32([S + (b // 4) * C for b in range(B)]),
+                start=i32([pos[b // 4] + b % 4 for b in range(B)]), slots=i32([1 + b // 4 for b in range(B)]),
+                nv=i32([1] * B), B=B, T=1, n=4)
+
+
+@pytest.mark.parametrize("reqs", [1, 2, 4, 6])
+def test_cp_decode_fuse_emulated(reqs, monkeypatch):
+    """reqs requests of 4 rows per call: 1 the C1 solo block (B 4: levels 1 and 2), 2 test_dsa_cp's decode case (B 8), 4
+    the colocated verify block (B 16) and 6 the P/D decode pool's (B 24: two select calls, 16 + 8 rows); a multi-request
+    block runs level 2 only as one of the profile's (`dsa.CP_FUSE_ROWS`, plan 9 step 3), the unfused site otherwise."""
+    from merlin.serving.glm5_flash.neuron.tests import test_dsa_cp as T
+
+    monkeypatch.setattr(dsa, "CP_FUSE_SCORES_MIN_POOLS", 0)  # (the cases' Pl 2048: level 2 is gated off by default)
     fused = []
     restore = _fuse_overrides(real=False, fused=fused)
     dsa.ARENA_CP = T.W
     try:
-        c = T._case("decode")
-        if solo:
-            c = _solo(c)
+        c = {1: lambda: _solo(T._case("decode")), 2: lambda: T._case("decode"), 4: _quad,
+             6: lambda: _quad(R=6)}[reqs]()
+        assert c["B"] == 4 * reqs and dsa._qk_ok(c["B"], 4, dsa.cp_local_pages(c["C"], T.W) * K)
         base = _run_level(c, 0, monkeypatch)
         n_base = len(fused)
-        f1 = _run_level(c, 1, monkeypatch)
+        if reqs > 1:  # not one of the profile's blocks: unfused at every level
+            monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset())
+            off = _run_level(c, 2, monkeypatch)
+            assert len(fused) == n_base and all(bits_equal(off[r][0]["y"], base[r][0]["y"]) for r in range(T.W))
+            monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(c["B"], 4)}))
+            f1 = None
+        else:
+            f1 = _run_level(c, 1, monkeypatch)
+        n1 = len(fused)
         f2 = _run_level(c, 2, monkeypatch)
         rep = T._replicated(c)
     finally:
         restore()
-    assert n_base == 0 and bool(fused) == solo, (n_base, len(fused))  # B 8 = 2 requests: the unfused site
-    if solo:  # per site: level 1 the local + candidates kernel and the attention, level 2 the scores kernel instead
-        n1 = fused.count(("select", 0))
-        assert n1 >= T.W and fused.count(("select", 2)) == n1 and fused.count("attn") == 2 * n1, fused
+    # per site: level 1 the local + candidates kernel and one attention call per 4 rows; level 2 the scores kernel once
+    # per select row chunk (B 24: 2) and one attention call per 4 rows
+    assert n_base == 0, n_base
+    calls = len(dsa.cp_select_row_chunks(c["B"]))
+    if f1 is not None:
+        m = fused[:n1].count(("select", 0))
+        assert m >= T.W and fused[:n1].count("attn") == m * reqs, fused[:n1]
+    f2_tags = fused[n1:]
+    m2 = f2_tags.count(("select", 2))
+    assert m2 >= T.W * calls and m2 % calls == 0 and f2_tags.count("attn") == m2 // calls * reqs, f2_tags
     P = c["C"] // 4
     for r in range(T.W):
-        assert bits_equal(f1[r][0]["y"], base[r][0]["y"]), r
-        for k in ("lat", "pk", "rik", "rig"):
-            assert torch.equal(f1[r][1][k], base[r][1][k]), (r, k)
-        assert torch.equal(f1[r][0]["keep_all"], base[r][0]["keep_all"]), r
-        if not solo:
-            assert bits_equal(f2[r][0]["y"], base[r][0]["y"]), r
-            continue
+        if f1 is not None:
+            assert bits_equal(f1[r][0]["y"], base[r][0]["y"]), r
+            for k in ("lat", "pk", "rik", "rig"):
+                assert torch.equal(f1[r][1][k], base[r][1][k]), (r, k)
+            assert torch.equal(f1[r][0]["keep_all"], base[r][0]["keep_all"]), r
         # level 2: the selection is the replicated arena's (the kernel contract's scores are torch's expression)
         keep, gj = f2[r][0]["keep_all"], f2[r][0]["gj"]
         for b in range(c["B"]):
@@ -275,36 +337,62 @@ def test_cp_decode_fuse_emulated(solo, monkeypatch):
         assert T._rel(f2[r][0]["y"], rep[r][0]["y"]) <= 1e-2, r
 
 
-def test_fuse_gates():
-    """The fusion runs only on one-request calls on the select kernels (`_fuse_level`); level 2's scores only at
-    CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS (`_qk_ok`)."""
+def test_fuse_gates(monkeypatch):
+    """One request's rows (B == n) fuse at the level on the select kernels, as issue #21; several requests' (B = R n,
+    R > 1) only as one of the profile's blocks (`CP_FUSE_ROWS`, plan 9 step 3) at level 2 with the scores in the kernel
+    (`_qk_ok`: <= 4 rows of one request per program, CP_FUSE_SCORES_MIN_POOLS <= Pl <= CP_FUSE_SCORES_MAX_POOLS), the
+    unfused site otherwise (no level 1 there)."""
+    monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset())
     assert dsa._fuse_level(2, True, 4, 4) == 2 and dsa._fuse_level(1, True, 1, 1) == 1
-    assert dsa._fuse_level(2, True, 8, 4) == 0 and dsa._fuse_level(2, True, 16, 4) == 0  # 2 / 4 requests per call
-    assert dsa._fuse_level(2, False, 4, 4) == 0  # the torch route
+    assert dsa._fuse_level(2, True, 8, 8) == 2 and dsa._fuse_level(2, True, 4, 4, 1024) == 2  # (B == n: no Pl gate)
+    assert dsa._fuse_level(1, True, 4, 4, 32768) == 1
+    for B, n in ((8, 4), (16, 4), (24, 4), (8, 1), (16, 2)):  # no profile rows: every multi-request block unfused
+        assert dsa._fuse_level(2, True, B, n, 32768) == 0 and dsa._fuse_level(1, True, B, n, 32768) == 0, (B, n)
+    monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(16, 4), (24, 4)}))  # AGENTX_UC_C32_PD_D's
+    for Pl in (8192, 12288, 32768):
+        assert dsa._fuse_level(2, True, 16, 4, Pl) == 2 and dsa._fuse_level(2, True, 24, 4, Pl) == 2, Pl
+        assert dsa._fuse_level(None, True, 16, 4, Pl) == dsa.CP_FUSE * (dsa.CP_FUSE == 2), Pl
+    for B, n, Pl in ((16, 4, 4096), (24, 4, 1024), (16, 4, 65536), (8, 4, 32768), (32, 4, 32768), (8, 1, 32768)):
+        assert dsa._fuse_level(2, True, B, n, Pl) == 0, (B, n, Pl)  # below / above the scores' range; not D's rows
+    assert dsa._fuse_level(1, True, 16, 4, 32768) == 0 and dsa._fuse_level(2, False, 16, 4, 32768) == 0
+    assert dsa._fuse_level(2, False, 4, 4) == 0 and dsa._fuse_level(2, True, 6, 4, 32768) == 0  # torch route; B % n
     assert dsa._qk_ok(4, 4, 12288) and dsa._qk_ok(4, 4, 8192) and dsa._qk_ok(4, 4, 32768)
-    assert not dsa._qk_ok(4, 4, 4096) and not dsa._qk_ok(8, 4, 12288) and not dsa._qk_ok(16, 16, 12288)
+    assert dsa._qk_ok(16, 4, 8192) and dsa._qk_ok(16, 4, 32768) and dsa._qk_ok(8, 4, 12288)  # 2 / 4 requests
+    assert dsa._qk_ok(24, 4, 8192) and dsa._qk_ok(24, 4, 32768)  # 6 requests (per call: 16 + 8 rows)
+    assert dsa._qk_ok(12, 3, 8192) and dsa._qk_ok(6, 3, 8192) and dsa._qk_ok(3, 3, 8192)  # requests split by programs
+    assert not dsa._qk_ok(4, 4, 4096) and not dsa._qk_ok(16, 4, 4096) and not dsa._qk_ok(16, 4, 65536)
+    assert not dsa._qk_ok(16, 16, 12288) and not dsa._qk_ok(16, 8, 12288)  # 8 rows of one request in a program
+    assert not dsa._qk_ok(10, 5, 8192) and not dsa._qk_ok(5, 5, 8192) and not dsa._qk_ok(6, 4, 8192)
+    assert all(i % 4 == 0 and j % 4 == 0 for B in (16, 24) for i, j in dsa.cp_select_row_chunks(B))  # whole requests
 
 
 def test_set_cp_fuse(monkeypatch):
-    """CP_FUSE is 0 until the engine sets the profile's level; only a level >= 1 builds the fused kernels."""
-    assert dsa.CP_FUSE == 0
+    """CP_FUSE is 0 and CP_FUSE_ROWS empty until the engine sets the profile's; only a level >= 1 builds the fused
+    kernels."""
+    assert dsa.CP_FUSE == 0 and dsa.CP_FUSE_ROWS == frozenset()
     built = []
     monkeypatch.setattr(dsa, "cp_fuse_kernels", lambda: built.append(1))
     monkeypatch.setattr(dsa, "CP_FUSE", 0)
+    monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset())
     dsa.set_cp_fuse(0)
-    assert dsa.CP_FUSE == 0 and not built
+    assert dsa.CP_FUSE == 0 and not built and dsa.CP_FUSE_ROWS == frozenset()
     for level in (1, 2):
         dsa.set_cp_fuse(level)
-        assert dsa.CP_FUSE == level and len(built) == level
+        assert dsa.CP_FUSE == level and len(built) == level and dsa.CP_FUSE_ROWS == frozenset()
+    dsa.set_cp_fuse(2, rows=((16, 4), (24, 4)))
+    assert dsa.CP_FUSE == 2 and dsa.CP_FUSE_ROWS == frozenset({(16, 4), (24, 4)})
+    dsa.set_cp_fuse(0)
+    assert dsa.CP_FUSE == 0 and dsa.CP_FUSE_ROWS == frozenset()
     with pytest.raises(AssertionError):
         dsa.set_cp_fuse(3)
 
 
-@pytest.mark.parametrize("level", [1, 2])
-def test_cp_decode_fuse_selftest(level, monkeypatch):
+@pytest.mark.parametrize("B,level", [(4, 1), (4, 2), (16, 2), (24, 2)])
+def test_cp_decode_fuse_selftest(level, B, monkeypatch):
     """The startup self-test `selftest.cp_decode_fuse_case_run` in the 8-rank emulation (kernels' contracts as the
-    hooks): every rank passes at Pl 1024 (both start sets, bitwise) and, at level 2, at Pl 8192 (the scores in the
-    kernel contract: rel)."""
+    hooks), on the solo block (B 4) and the P/D decode pool's blocks (B 16 / 24: 4 / 6 requests, plan 9 step 3, as one
+    of the profile's rows): every rank passes at Pl 1024 (B 4: both start sets, bitwise) and at Pl 8192 (the scores in
+    the kernel contract: rel); a multi-request block outside CP_FUSE_ROWS fails it (inf: the gate would not fuse it)."""
     from merlin.serving.glm5_flash.neuron.tests.test_dsa_cp import W, _Coll, _run_ranks, _weights
     from merlin.serving.glm5_flash.service import selftest as ST
 
@@ -313,39 +401,59 @@ def test_cp_decode_fuse_selftest(level, monkeypatch):
     logs = []
     restore = _fuse_overrides(real=False)
     dsa.ARENA_CP = W
+    monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(B, 4)} if B > 4 else ()))
     try:
-        for C in (ST.CP_DECODE_SELECT_C,) + ((262144,) if level == 2 else ()):
+        Cs = ((ST.CP_DECODE_SELECT_C,) if B == 4 else ()) + ((262144,) if level == 2 else ())
+        for C in Cs:
             res = _run_ranks(lambda r: ST.cp_decode_fuse_case_run(W, r, _weights(64 // W, r), lambda f: f, "cpu",
-                                                                  logs.append, coll.ag(r), coll.rs(r), C, level))
+                                                                  logs.append, coll.ag(r), coll.rs(r), C, level, B=B))
             exact = C == ST.CP_DECODE_SELECT_C
             assert all((e == 0.0) if exact else (e <= ST.TOL) for e in res), (C, res)
+        if B > 4:  # not one of the profile's blocks: the case fails before compiling anything
+            monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset())
+            res = [ST.cp_decode_fuse_case_run(W, r, _weights(64 // W, r), lambda f: f, "cpu", logs.append, None, None,
+                                              262144, level, B=B) for r in range(2)]
+            assert res == [float("inf")] * 2 and all("SETUP" in m for m in logs[-2:]), logs[-2:]
     finally:
         restore()
-    assert len(logs) == W * (1 + (level == 2)) and all(f"fuse {level} vs 0" in m for m in logs), logs[:2]
+    n_ok = W * len(Cs)
+    assert all(f"fuse {level} vs 0, B {B} n 4" in m for m in logs[:n_ok]), logs[:2]
+    assert all(m.startswith(f"selftest {ST.cp_decode_fuse_case_name(B, 0)[:-1]}") for m in logs), logs[:2]
 
 
 # ------------------------------------------------------------------------------------------------ (e) simulated kernels
 
 
 @nki_only
-def test_cp_decode_fuse_simulated_kernels(monkeypatch):
+@pytest.mark.parametrize("reqs", [1, 4, 6])
+def test_cp_decode_fuse_simulated_kernels(reqs, monkeypatch):
+    """The real kernels under the NKI simulator, C 32768 (Pl 1024): the solo block (B 4), the B 16 block (4 requests)
+    and the P/D decode pool's B 24 block (6 requests: two scores-kernel calls, 16 + 8 rows; plan 9 step 3), the
+    multi-request ones as the profile's rows (`CP_FUSE_ROWS`)."""
     from merlin.serving.glm5_flash.neuron.tests import test_dsa_cp as T
 
     monkeypatch.setattr(dsa, "CP_FUSE_SCORES_MIN_POOLS", 0)  # (Pl 1024: level 2 is gated off by default)
     restore = _fuse_overrides(real=True)
     dsa.ARENA_CP = T.W
     try:
-        c = _solo(T._case("decode"))
-        c["C"] = 32768
-        c["start"] = torch.tensor([32768 - 1999 + i for i in range(4)], dtype=torch.int32)
-        assert dsa.cp_select_uses_kernel(4, dsa.cp_local_pages(c["C"], T.W) * K, T.W)
-        assert dsa._qk_ok(4, 4, dsa.cp_local_pages(c["C"], T.W) * K)
+        if reqs == 1:
+            c = _solo(T._case("decode"))
+            c["C"] = 32768
+            c["start"] = torch.tensor([32768 - 1999 + i for i in range(4)], dtype=torch.int32)
+        else:
+            c = _quad(C=32768, R=reqs)
+        B = c["B"]
+        monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(B, 4)} if reqs > 1 else ()))
+        Pl = dsa.cp_local_pages(c["C"], T.W) * K
+        assert dsa.cp_select_uses_kernel(B, Pl, T.W) and dsa._qk_ok(B, 4, Pl)
+        assert dsa._fuse_level(2, True, B, 4, Pl) == 2
         base = _run_level(c, 0, monkeypatch)
-        f1 = _run_level(c, 1, monkeypatch)
+        f1 = _run_level(c, 1, monkeypatch) if reqs == 1 else None
         f2 = _run_level(c, 2, monkeypatch)
     finally:
         restore()
     for r in range(T.W):
-        assert bits_equal(f1[r][0]["y"], base[r][0]["y"]), r
+        if f1 is not None:
+            assert bits_equal(f1[r][0]["y"], base[r][0]["y"]), r
         assert torch.equal(f2[r][0]["keep_all"], base[r][0]["keep_all"]), r
         assert bits_equal(f2[r][0]["y"], base[r][0]["y"]), r

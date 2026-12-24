@@ -170,6 +170,11 @@ class Profile:
     # site fusion"): 0 the unfused site; 2 on the AgentX C1 profiles, whose every verify step is solo (14 one-request
     # sites per step). It applies to one-request sites on the CP-striped arena only.
     dsa_cp_fuse: int = 0
+    # glm-agentx-uc-c32 plan 9 step 3: the verify row buckets whose multi-request sites (spec_n rows per request) also
+    # run level 2 with the indexer scores in the select kernel, at local pool counts >= dsa.CP_FUSE_SCORES_MIN_POOLS
+    # (unfused below); each has startup self-test cases (`selftest.cp_decode_fuse_cases`). Empty: one-request sites
+    # only.
+    dsa_cp_fuse_rows: tuple = ()
     # The routed experts' FP8 weight scales (EngineConfig.expert_scales -> `moe.shard_ffn`; /config.expert_scales and
     # /config.dtype report it): "block" = the checkpoint's 128x128 block scales; "channel" = re-encoded once at load to
     # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
@@ -183,9 +188,10 @@ class Profile:
     numa_place: bool = False
     cpu_exclude: str = ""
     # plan 15 (plan 19's j57): the dsa_union_t / dsa_union_seg startup self-tests' DEBUG sub-runs (the debug-output
-    # instantiations of the union regions and the torch front's): diagnostics only, off in the served profiles (their
-    # graphs crash or return wrong y on some chips, and pin ~4.1 GiB of scratchpad); the served region is checked
-    # either way (selftest.union_served_check when off)
+    # instantiations of the union regions and the torch front's): opt-in diagnostics only, off in every profile (their
+    # graphs crash or return wrong y on some chips, and pin ~4.1 GiB of scratchpad). Off, plan 30's strict check gates
+    # the served region on every profile: the served y against the fp32 reference over the device's own selection,
+    # taken from a front-only selection graph (selftest.union_strict_case, UNION_STRICT_TESTS)
     union_debug: bool = False
 
     def wave_capacity(self, dp: int, rows: int) -> int:
@@ -340,12 +346,12 @@ PROFILES["AGENTX_UC_PD_PREFILL"] = Profile(
     small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
 # glm-agentx-uc-c32 plan 11: AGENTX_UC_C32_D, the P/D design's decode-only replica (decode_layout "pd_decode"; one
 # 32-rank replica, TP8 x DP4 x EP32 as AGENTX_UC_C32's): up to 8 requests per DP group (slots 9) in the 16 / 24 /
-# 32-row MTP k = 3 verify buckets (routed MoE M 64 / 96 / 128; M 96 runs on the M 128 kernel's rows,
-# moe.kernel_rows), over an 8-bucket 131,072-token step verify ladder (a step's cost follows its bucket, not the
-# corpus's deepest context: ~1.4 us per row per 1k tokens of bucket); no KDA snapshot pool and no host tier (prefix
-# reuse lives on the prefill replicas), the 90-page arena. Its warm shapes and startup self-tests are the verify path's
-# only (`warm_shapes`, selftest.pd_decode_case). The bucket ladder is a workload-shape choice (AgentX C32's decoders sit
-# at 131k-1M of context), not a property of the model.
+# 32-row MTP k = 3 verify buckets (routed MoE M 64 / 96 / 128; plan 34: M 96 runs natively on the M 128 kernel's
+# split structure, moe.kernel_rows), over an 8-bucket 131,072-token step verify ladder (a step's cost follows its
+# bucket, not the corpus's deepest context: ~1.4 us per row per 1k tokens of bucket); no KDA snapshot pool and no host
+# tier (prefix reuse lives on the prefill replicas), the 90-page arena. Its warm shapes and startup self-tests are the
+# verify path's only (`warm_shapes`, selftest.pd_decode_case). The bucket ladder is a workload-shape choice (AgentX
+# C32's decoders sit at 131k-1M of context), not a property of the model.
 AGENTX_UC_D_SPEC_ROWS = (16, 24, 32)
 AGENTX_UC_D_SPEC_BUCKETS = tuple(131072 * i for i in range(1, 9))  # 131,072 .. 1,048,576
 AGENTX_UC_D_SLOTS = 9  # 8 request slots per DP group + scratch slot 0
@@ -394,9 +400,16 @@ AGENTX_UC_PD_P_ARENA_PAGES = 156
 AGENTX_UC_PD_D_SEATS = 6
 PROFILES["AGENTX_UC_C32_PD_P"] = replace(PROFILES["AGENTX_UC_PD_PREFILL"], name="AGENTX_UC_C32_PD_P", numa_place=True,
                                          arena_tokens=AGENTX_UC_PD_P_ARENA_PAGES * 2048)
+# glm-agentx-uc-c32 plan 9 step 3: D's 16- and 24-row verify sites (4 / 6 requests x 4 rows) run the fused CP decode
+# site with the indexer scores in the select kernel (level 2) from Pl 8192 (the 262,144 bucket) up; j61: the
+# colocated 16-row step at 1M 75.6 -> 62.6 ms. Only D: the P pool, the C1 profiles and the plain-decode sites stay as
+# they were.
+AGENTX_UC_PD_D_CP_FUSE = 2
+AGENTX_UC_PD_D_CP_FUSE_ROWS = (16, 24)
 PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGENTX_UC_C32_PD_D", numa_place=True,
                                          spec_rows=(16, 24), rows_per_group=AGENTX_UC_PD_D_SEATS,
-                                         slots=AGENTX_UC_PD_D_SEATS + 1)
+                                         slots=AGENTX_UC_PD_D_SEATS + 1, dsa_cp_fuse=AGENTX_UC_PD_D_CP_FUSE,
+                                         dsa_cp_fuse_rows=AGENTX_UC_PD_D_CP_FUSE_ROWS)
 PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
 PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
@@ -628,6 +641,8 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         arena_tokens=prof.arena_tokens,
                         arena_cp=prof.arena_cp if prof.arena_tokens else 1,  # the profile's stripe width
                         dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
+                        dsa_cp_fuse_rows=tuple(prof.dsa_cp_fuse_rows) if prof.arena_tokens and prof.arena_cp > 1
+                        and prof.dsa_cp_fuse >= 2 and MTP_K == 3 else (),  # plan 9 step 3 (k 3: the self-tested blocks)
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
                         small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales, **l64)
 
