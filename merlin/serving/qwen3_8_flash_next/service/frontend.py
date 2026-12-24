@@ -34,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import cpu_diag
+from .prefix_cache import prefix_hashes
 from .profiles import BLOCK_SIZE, MODEL, NATURAL_EOS, Profile
 from .prompt_slab import as_u32
 from .protocol import (MAX_BODY_BYTES, ChatChunks, InvalidRequest, append_ph, cancel_record, chat_budget,
@@ -61,13 +62,42 @@ GET_ROUTES = ("/health", "/config")
 AGENTX_GET_ROUTES = ("/v1/models", "/state", "/metrics")
 
 
-def block_hashes(ids) -> list[int]:
-    """h[j] = chained hash of the first (j + 1) * 32 tokens (exact token ids; ints hash deterministically)."""
-    out, h = [], 0
-    for j in range(len(ids) // BLOCK_SIZE):
-        h = hash((h, tuple(ids[j * BLOCK_SIZE:(j + 1) * BLOCK_SIZE])))
-        out.append(h)
-    return out
+def block_hashes(ids, salt: str | None = None) -> list[int]:
+    """h[j] = chained hash of the first (j + 1) * 32 tokens (salted by `cache_salt` when set; deterministic across
+    processes)."""
+    return prefix_hashes(ids, salt)
+
+
+class StopMatcher:
+    """Apply OpenAI `stop` strings on streamed or buffered text: emits text up to the first match and holds back any
+    suffix that could still begin a stop string."""
+
+    def __init__(self, stops):
+        self.stops = [s for s in stops if s]
+        self.pending = ""
+
+    def feed(self, delta: str, final: bool) -> tuple[str, bool]:
+        """-> (text to emit now, matched). After a match the request is over."""
+        text = self.pending + delta
+        best = -1
+        for s in self.stops:
+            i = text.find(s)
+            if i >= 0 and (best < 0 or i < best):
+                best = i
+        if best >= 0:
+            self.pending = ""
+            return text[:best], True
+        if final:
+            self.pending = ""
+            return text, False
+        hold = 0
+        for s in self.stops:
+            for k in range(min(len(s) - 1, len(text)), hold, -1):
+                if text.endswith(s[:k]):
+                    hold = k
+                    break
+        self.pending = text[len(text) - hold:] if hold else ""
+        return text[:len(text) - hold], False
 
 
 def snapshot_blocks(n_prompt: int) -> int:
@@ -217,7 +247,7 @@ class Frontend:
         if ids and isinstance(ids[0], list):  # batched form
             ids = ids[0]
         ids = [int(x) for x in ids]
-        hashes = block_hashes(ids)
+        hashes = block_hashes(ids, req.cache_salt)
         if self.slab is not None:  # plan 121: the uint32 array from here on (hashed as the list: faster, same values)
             ids = as_u32(ids) or ids
         return req, ids, hashes
@@ -248,7 +278,7 @@ class Frontend:
             ids = ids[0]
         ids = [int(x) for x in ids]
         t4 = pc()
-        hashes = block_hashes(ids)
+        hashes = block_hashes(ids, req.cache_salt)
         t5 = pc()
         if self.slab is not None:  # plan 121: the uint32 array from here on (hashed as the list: faster, same values)
             ids = as_u32(ids) or ids
@@ -279,7 +309,7 @@ class Frontend:
         finally:
             self.tok_pool.put(tok)
         t3 = pc()
-        hashes = block_hashes(ids)
+        hashes = block_hashes(ids, req.cache_salt)
         t4 = pc()
         if self.slab is None:
             ids = ids.tolist()
@@ -542,7 +572,7 @@ class Frontend:
                         gone = True
                         break
                     parts.append(render(kind, value))
-                    if kind == "done":
+                    if kind == "done" or getattr(render, "stopped", False):
                         terminal = True
                         break
                 payload = b"".join(parts)
@@ -626,8 +656,9 @@ class Frontend:
         if req.max_tokens is None:
             self.counts["chat_no_limit"] += 1
         affinity = headers.get("x-correlation-id") or None
-        k = self._choose_replica(affinity, hashes, len(ids))
-        self._remember(k, affinity, hashes, len(ids))
+        sticky_key = affinity if req.cache_salt is None else (affinity, req.cache_salt)
+        k = self._choose_replica(sticky_key, hashes, len(ids))
+        self._remember(k, sticky_key, hashes, len(ids))
         request_id = "chatcmpl-" + uuid.uuid4().hex
         st = self._new_stream("chat", request_id, k, len(ids), max_new, req.ignore_eos, t_receive, affinity)
         D = cpu_diag.get()
@@ -736,20 +767,13 @@ def http_response(status: int, body: bytes, ctype: str) -> bytes:
 def chat_renderer(st: Stream, req, detok: Detokenizer, model: str = MODEL):
     """render(kind, value) -> bytes of one chat completion: streaming, one SSE chunk per generated model token, then
     the finish chunk, the usage chunk (stream_options.include_usage) and [DONE]; not streaming, nothing until `done`,
-    then the whole JSON response. Token counts exclude the stop token (on_leader drops it)."""
+    then the whole JSON response. Token counts exclude the stop token (on_leader drops it). When `req.stop` is set,
+    `StopMatcher` holds back any potential stop-string prefix and terminates with `finish_reason: "stop"` on match."""
     chunks = ChatChunks(st.request_id, model=model)
+    matcher = StopMatcher(req.stop) if getattr(req, "stop", ()) else None
     text, count = [], [0]
 
-    def render(kind, value) -> bytes:
-        if kind == "tokens":
-            count[0] += len(value)
-            pieces = [detok.add(t) for t in value]
-            if req.stream:
-                return b"".join(chunks.token(p) for p in pieces)
-            text.extend(pieces)
-            return b""
-        reason = "stop" if value == "eos" else "length"
-        tail = detok.flush()
+    def _finish_bytes(reason: str, tail: str) -> bytes:
         cached = st.cached_tokens or 0
         if not req.stream:
             obj = chat_completion(st.request_id, "".join(text) + tail, reason, st.prompt_len, count[0], cached,
@@ -760,4 +784,45 @@ def chat_renderer(st: Stream, req, detok: Detokenizer, model: str = MODEL):
             out += chunks.usage(st.prompt_len, count[0], cached)
         return out + chunks.done()
 
+    def render(kind, value) -> bytes:
+        if render.stopped:
+            return b""
+        if kind == "tokens":
+            if matcher is None:
+                count[0] += len(value)
+                pieces = [detok.add(t) for t in value]
+                if req.stream:
+                    return b"".join(chunks.token(p) for p in pieces)
+                text.extend(pieces)
+                return b""
+            out = []
+            for t in value:
+                count[0] += 1
+                piece, hit = matcher.feed(detok.add(t), False)
+                if hit:
+                    render.stopped = True
+                    st.reason = "stop"
+                    if req.stream:
+                        if piece:
+                            out.append(chunks.token(piece))
+                        out.append(_finish_bytes("stop", ""))
+                        return b"".join(out)
+                    if piece:
+                        text.append(piece)
+                    return _finish_bytes("stop", "")
+                if req.stream:
+                    if piece:
+                        out.append(chunks.token(piece))
+                elif piece:
+                    text.append(piece)
+            return b"".join(out) if req.stream else b""
+        reason = "stop" if value == "eos" else "length"
+        tail = detok.flush()
+        if matcher is not None:
+            tail, hit = matcher.feed(tail, True)
+            if hit:
+                reason = "stop"
+        return _finish_bytes(reason, tail)
+
+    render.stopped = False
     return render
