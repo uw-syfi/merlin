@@ -120,8 +120,9 @@ def l64_spec_warm_off(ecfg) -> int:
 def pipeline_launcher(eng):
     """Plan 4: the pipelined decode launch fb(batches, prev_handle, src_rows) of this engine, or None when the
     pipeline is off (GLM_DECODE_PIPELINE=0) or the latency layout runs its speculative loop (one iteration in flight
-    inside the engine; each decode step returns its committed tokens)."""
-    if not S.DECODE_PIPELINE or eng.l64spec is not None:
+    inside the engine; each decode step returns its committed tokens). Plan 10: None on the prefill-only layout (it
+    never decodes)."""
+    if not S.DECODE_PIPELINE or eng.l64spec is not None or getattr(eng.ecfg, "pd_prefill", False):
         return None
     if S.stub_enabled():
         return eng.decode_launch_fb
@@ -248,12 +249,12 @@ def warmup(eng, ecfg, link, log, fb=_DEFAULT):
             from .prefix_cache import HOST_PAGES
 
             cp = int(getattr(ecfg, "arena_cp", 1) or 1)
-            for rep in (0, 1):  # (a round trip of the empty arena's first pages: the same bits written back)
-                t0 = time.perf_counter()
+            for rep in (0, 1):  # (a round trip of the empty arena's first pages: the same bits written back; the
+                t0 = time.perf_counter()  # fill_snap keeps the host entry (plan 8), the hdrop frees it)
                 for k in range(1, HOST_PAGES + 1):
                     pages = tuple(range(k * cp))
                     eng.run_ops([[("spill", -1, 0, pages), ("fill", -1, 0, pages), ("spill_snap", -1, 0),
-                                  ("fill_snap", -1, 0)] for _ in range(ecfg.dp)], sync=True)
+                                  ("fill_snap", -1, 0), ("hdrop", -1)] for _ in range(ecfg.dp)], sync=True)
                 dt = time.perf_counter() - t0
                 if rep:
                     timing["host_tier_ops"] = round(dt * 1e3, 2)

@@ -54,15 +54,19 @@ entry whose reusable prefix is at least HOST_MIN tokens spills it instead of los
 stripes), and the entry moves to a host index (the same root key / chained page hashes, exact LCP on the host ids). A
 lookup whose host reuse point is deeper than every device one by at least HOST_GAIN tokens is admitted as "host": a
 fresh extent in the host entry's group (sessions are sticky; the data lives on that group's ranks), ops "fill" (host ->
-the extent's pages) and ("fill_snap": host snapshot -> the request's KDA slot, like "restore"), prefill from r; the host
-entry is consumed (the worker frees it after its fill_snap). Host entries are dropped LRU past the budget ("hdrop").
-The copies are bitwise, so a reloaded prefix decodes exactly as the evicted one did. Ops a drop queues are emitted
-through `take_ops()` and must run before the ops of the decision that caused them (the evicted pages / snapshot slot
-are reused right after).
+the extent's pages) and ("fill_snap": host snapshot -> the request's KDA slot, like "restore"), prefill from r. The
+host entry is kept (plan 8): refreshed to most recent and still indexed, so the session's next turn can reload it again
+(a turn whose prompt ends inside its reuse point's snapshot page takes no snapshot of its own, and its device entry is
+dropped at release: with the entry consumed, that next turn re-prefilled from 0). The spills of the entries its own
+admission drops never drop it (a spill that fits only without it is skipped): those hdrops run before its fill ops.
+Host entries are dropped LRU past the budget ("hdrop", the only op that frees one). The copies are bitwise and the
+reads leave the host copy unchanged, so a reloaded prefix decodes exactly as the evicted one did, on every reload. Ops
+a drop queues are emitted through `take_ops()` and must run before the ops of the decision that caused them (the
+evicted pages / snapshot slot are reused right after).
   ("spill", hid, chunk, pages)     logical pages (HOST_PAGES per rank at most) -> host chunk `chunk` of entry hid
   ("spill_snap", hid, snap_slot)   a snapshot slot -> host
   ("fill", hid, chunk, pages)      host chunk -> logical pages (same chunking as the spill, same rank residues)
-  ("fill_snap", hid, kda_slot)     host snapshot -> a request's KDA slot (the scheduler fills the slot), then free hid
+  ("fill_snap", hid, kda_slot)     host snapshot -> a request's KDA slot (the scheduler fills the slot); hid is kept
   ("hdrop", hid)                   free host entry hid (no device work)
 
 Cross-group prefix migration (issue 19 option B, `xmove`; PrefixCache(xmove=True), off by default and SIM-ONLY:
@@ -353,11 +357,12 @@ class PrefixCache:
         self.snap_free[e.group].append(e.snaps.pop(pos))
         self.snap_free[e.group].sort()
 
-    def _evict(self, e: Entry, spill: bool = True) -> None:
-        """Drop an idle entry: its snapshots and its pages (spilled to the host tier first when it has one)."""
+    def _evict(self, e: Entry, spill: bool = True, keep: HostEntry | None = None) -> None:
+        """Drop an idle entry: its snapshots and its pages (spilled to the host tier first when it has one; the spill
+        never drops the host entry `keep`)."""
         assert e.owner is None, ("evicting a live extent", e.eid, e.owner)
         if spill:
-            self._spill(e)
+            self._spill(e, keep)
         self._unindex(e, 0)
         for p in list(e.snaps):
             self._drop_snap(e, p)
@@ -421,17 +426,22 @@ class PrefixCache:
         """Host bytes per rank of a spilled entry: its pages on the most loaded rank of the stripe, plus a snapshot."""
         return -(-npages // self.cp) * self.page_bytes + self.snap_bytes
 
-    def _spill(self, e: Entry) -> None:
+    def _spill(self, e: Entry, keep: HostEntry | None = None) -> None:
+        """Copy idle entry e's reusable prefix to the host tier, dropping LRU host entries past the budget, never
+        `keep` (plan 8: the host entry whose admission drops e; its fill ops run after these drops). A spill that would
+        fit only by dropping `keep` is skipped, decided before anything is dropped."""
         v = e.valid
         if not self.host_bytes or v < self.host_min:
             return
         g = e.group
         n = -(-v // PAGE)
         cost = self._host_cost(n)
-        if cost > self.host_bytes:
+        if keep is not None and keep.group != g:
+            keep = None
+        if cost + (keep.nbytes if keep is not None else 0) > self.host_bytes:
             return
         while self.host_used[g] + cost > self.host_bytes:
-            self._host_drop(min(self.hosts[g].values(), key=lambda h: (h.used, h.hid)))
+            self._host_drop(min((h for h in self.hosts[g].values() if h is not keep), key=lambda h: (h.used, h.hid)))
         h = HostEntry(self.next_hid, g, _pack(e.tokens), e.salt, v, n, cost, used=e.used)
         self.next_hid += 1
         src = [e.base // PAGE + i for i in range(n)]
@@ -515,16 +525,17 @@ class PrefixCache:
 
     def _place_host(self, rid, prompt, salt, need: int, h: HostEntry, ok) -> Decision | None:
         """A host hit: a fresh extent in h's group (dropping LRU idle entries there, which spill in turn), fill ops,
-        prefill from h.valid. None when the group has no slot or no room now."""
+        prefill from h.valid. h is kept (plan 8; module docstring). None when the group has no slot or no room now (a
+        wait: nothing changes, h's LRU tick included)."""
         g = h.group
         if not ok(g):
             return None
         base, drop = self._fit_evicting(g, need)
         if base is None:
             return None
-        self._host_forget(h)  # consumed (first: the drops below spill and must not drop h); freed after fill_snap
+        h.used = self.tick  # kept, most recent
         for o in drop:
-            self._evict(o)
+            self._evict(o, keep=h)  # (their spills' host drops run before h's fill ops: never h)
         base = self._fit(g, need)
         self._take(g, base, base + need)
         e = self._new_entry(g, base, need, prompt, salt, rid)

@@ -315,6 +315,39 @@ PROFILES["AGENTX_UC_C16"] = Profile("AGENTX_UC_C16", 16, spec_rows=(16,), coales
 # AGENTX_UC_C1 (one request): the 8-row verify bucket beside 16, its solo form (spec_solo) and the fused CP decode
 # site (dsa_cp_fuse 2)
 PROFILES["AGENTX_UC_C1"] = Profile("AGENTX_UC_C1", 1, spec_rows=(8, 16), spec_solo=True, dsa_cp_fuse=2, **_AGENTX_UC)
+# glm-agentx-uc-c32 plan 10: the prefill-only replica of an 8P:8D P/D layout of AGENTX_UC_C32 (decode_layout
+# "pd_prefill", EngineConfig.pd_prefill): one 32-rank replica (TP8 x DP4, EP32, the CP-8 arena: the decode replica's
+# rank t holds the same stripe) that prefills every lane's prompts and never decodes: no decode buckets, no MoE decode
+# copy slots (3.19 GB per rank), no verify KDA ring; the MTP layer's caches are filled per chunk (MTP k 3, the decode
+# replica's). Every chunk runs 2048 rows at every depth (j31: 512 / 1024-row steps past 196k cost 203-516 us per row
+# against 122-148 at 2048; their cut was a colocated limit, decode-resident HBM and decode stalls), the 512-row bucket
+# for tails from 131k; each DP group serves its pending prefills shortest-remaining-first (scheduler.py) over 8 request
+# slots; 16 KDA snapshot slots per group. The arena stays at 90 pages until a device probe measures the HBM the layout
+# frees (bench/pd_prefill_probe.py). Workload dependence: the 32 lanes' prefixes on one replica (concurrency 32).
+AGENTX_UC_PD_PREFILL_SLOTS = 9  # 8 request slots per DP group + scratch 0
+AGENTX_UC_PD_PREFILL_KDA_SNAPS = 16
+PROFILES["AGENTX_UC_PD_PREFILL"] = Profile(
+    "AGENTX_UC_PD_PREFILL", 32, (), AGENTX_UC_PD_PREFILL_SLOTS - 1, replicas=1, slots=AGENTX_UC_PD_PREFILL_SLOTS,
+    decode_layout="pd_prefill", spec_rows=(16,), mtp_k=3, cmax=AGENTX_UC_CMAX, chunk=AGENTX_CHUNK,
+    context_buckets=AGENTX_UC_CONTEXT_BUCKETS, spec_context_buckets=AGENTX_UC_SPEC_BUCKETS,
+    arena_tokens=AGENTX_UC_ARENA_TOKENS, arena_cp=AGENTX_UC_ARENA_CP, continuous=True, warmup_stall_s=3600.0,
+    greedy_default=True, kda_snaps=AGENTX_UC_PD_PREFILL_KDA_SNAPS, small_prefill=AGENTX_SMALL_PREFILL,
+    small_from_ctx=AGENTX_SMALL_FROM_CTX, host_tier_gb=AGENTX_UC_HOST_TIER_GB)
+# glm-agentx-uc-c32 plan 11: AGENTX_UC_C32_D, the P/D design's decode-only replica (decode_layout "pd_decode"; one
+# 32-rank replica, TP8 x DP4 x EP32 as AGENTX_UC_C32's): up to 8 requests per DP group (slots 9) in the 16 / 24 /
+# 32-row MTP k = 3 verify buckets (routed MoE M 64 / 96 / 128; M 96 runs on the M 128 kernel's rows,
+# moe.kernel_rows), over an 8-bucket 131,072-token step verify ladder (a step's cost follows its bucket, not the
+# corpus's deepest context: ~1.4 us per row per 1k tokens of bucket); no KDA snapshot pool and no host tier (prefix
+# reuse lives on the prefill replicas), the 90-page arena. Its warm shapes and startup self-tests are the verify path's
+# only (`warm_shapes`, selftest.pd_decode_case). The bucket ladder is a workload-shape choice (AgentX C32's decoders sit
+# at 131k-1M of context), not a property of the model.
+AGENTX_UC_D_SPEC_ROWS = (16, 24, 32)
+AGENTX_UC_D_SPEC_BUCKETS = tuple(131072 * i for i in range(1, 9))  # 131,072 .. 1,048,576
+AGENTX_UC_D_SLOTS = 9  # 8 request slots per DP group + scratch slot 0
+PROFILES["AGENTX_UC_C32_D"] = Profile(
+    "AGENTX_UC_C32_D", 32, spec_rows=AGENTX_UC_D_SPEC_ROWS, decode_layout="pd_decode", replicas=1,
+    **dict(_AGENTX_UC, rows_per_group=AGENTX_UC_D_SLOTS - 1, slots=AGENTX_UC_D_SLOTS,
+           spec_context_buckets=AGENTX_UC_D_SPEC_BUCKETS, kda_snaps=0, host_tier_gb=0.0))
 
 # Single Trainium2 chip (trn2.3xlarge, 4 LNC2 cores / 96 GB HBM) dev bring-up profile:
 # 1 replica x 4 ranks (tp=2, dp=2, ep=4) exercising real CP-2 striped DSA token arena,
@@ -570,6 +603,10 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
     if prof.decode_layout == "l64":  # (the CPU stub runs it on its own "dp" layout)
         l64 = dict(slots=SLOTS) if stub_enabled() else l64_config(prof)
         w = l64.pop("world", w)
+    elif prof.decode_layout == "pd_prefill":  # plan 10: the prefill-only replica (the CPU stub runs it too)
+        l64 = dict(decode_layout="pd_prefill")
+    if prof.decode_layout == "pd_decode":  # plan 11: the decode-only replica (its own layout name, "dp" decode)
+        l64["decode_layout"] = "pd_decode"
     return EngineConfig(world=world or w, tp=tp or t, layers=None, slots=l64.pop("slots", prof.slots), cmax=prof.cmax,
                         prefill_buckets=((prof.huge_chunk,) if prof.huge_chunk else ())
                         + ((prof.long_chunk,) if prof.long_chunk else ()) + (prof.chunk,),
@@ -598,6 +635,9 @@ def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:
     ecfg holds only the buckets it can launch). Plan 7: a decode shape's step is the
     engine's decode block regions (engine.DECODE_BLOCKS): its first warm-up step compiles the KKK block (per row bucket)
     and the DKKK and DK blocks (per row and context bucket); the shapes themselves are unchanged."""
+    if getattr(ecfg, "pd_decode", False):  # plan 11: the decode-only replica launches verify iterations only (no
+        # prefill, no plain decode): every (rows, bucket), the deepest bucket first (largest transients load first)
+        return [("spec", B, C) for B in ecfg.spec_rows for C in sorted(ecfg.spec_buckets, reverse=True)]
     chunk = chunk or ecfg.prefill_buckets[-1]
     out = []
     if getattr(ecfg, "long_chunk_from", 0):  # AgentX stage 0: full chunks below long_chunk_from, the small chunk at
@@ -628,6 +668,6 @@ def warm_shapes(ecfg, chunk: int | None = None) -> list[tuple[str, int, int]]:
             out += [("spec", Bs, C, "solo") for C in (sorted(ecfg.spec_buckets, reverse=True)
                                                       if getattr(ecfg, "arena_tokens", 0) else ecfg.spec_buckets)]
         out += [("decode", B, ecfg.decode_shape(B, chunk)[1]) for B in ecfg.decode_buckets]
-    else:
+    elif not getattr(ecfg, "pd_prefill", False):  # (plan 10: the prefill-only replica launches no decode shape)
         out += [("decode", B, C) for B in ecfg.decode_buckets for C in ecfg.context_buckets]
     return out

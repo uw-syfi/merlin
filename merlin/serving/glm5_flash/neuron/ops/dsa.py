@@ -2140,7 +2140,9 @@ def cp_merge_select(cs, cj, k: int = TOPK_POOLS):
 # (`cp_merge_select` + this rank's slice), the same rule bit for bit. "torch": the reference functions (the parent
 # revision's graph). The kernels serve a local pool count Pl in (512, CP_SELECT_MAX_POOLS] (up to
 # dsa_cp_select_nki.NT_MAX * 128 = 32768, the 1,048,576 bucket at cp 8, using GpSimd-free one-hot matmul compaction)
-# and B <= 16 rows; any other shape runs the torch functions.
+# and B <= 16 rows per call; any other shape runs the torch functions. glm-agentx-uc-c32 plan 11: a site of more rows
+# (the decode-only replica's 24 / 32-row verify buckets) calls both kernels once per row chunk of <= 16 rows
+# (`cp_select_row_chunks`), the same rule row for row.
 CP_SELECT = "nki"
 CP_SELECT_MAX_POOLS = 32768
 CP_SELECT_MAX_ROWS = 16
@@ -2173,12 +2175,46 @@ def use_cp_select(fns):
     return prev
 
 
+def _cp_select_rows_ok(B: int) -> bool:
+    """Static: one select-kernel call serves B rows (an even B on the LNC2 grid, an odd one on one program up to half
+    of CP_SELECT_MAX_ROWS)."""
+    return 0 < B <= CP_SELECT_MAX_ROWS and (B % 2 == 0 or B <= CP_SELECT_MAX_ROWS // 2)
+
+
+def cp_select_row_chunks(B: int) -> tuple[tuple[int, int], ...]:
+    """glm-agentx-uc-c32 plan 11 (static): the select kernels' calls [i, j) of a B-row `cp_decode` site: one call of B
+    rows up to CP_SELECT_MAX_ROWS, else chunks of CP_SELECT_MAX_ROWS rows and the remainder (an odd remainder above half
+    the cap ends in a one-row call). Exact row for row: a row's local selection reads only its own scores, base and
+    position, its merge only its own all-gathered candidates (24 rows: 16 + 8; 32 rows: 16 + 16)."""
+    if B <= CP_SELECT_MAX_ROWS:
+        return ((0, B),) if B > 0 else ()
+    out, i = [], 0
+    while i < B:
+        j = min(B, i + CP_SELECT_MAX_ROWS)
+        if not _cp_select_rows_ok(j - i):
+            j -= 1  # an odd remainder in (cap / 2, cap): its last row in a call of its own
+        out.append((i, j))
+        i = j
+    return tuple(out)
+
+
 def cp_select_uses_kernel(B: int, Pl: int, cp: int, select: str | None = None) -> bool:
-    """Static: does `cp_decode` at B rows, Pl local pools and stripe width cp run the select kernels? select: the
-    route ("nki" | "torch"; None: CP_SELECT)."""
+    """Static: does `cp_decode` at B rows, Pl local pools and stripe width cp run the select kernels (one call per
+    `cp_select_row_chunks(B)` chunk)? select: the route ("nki" | "torch"; None: CP_SELECT)."""
     return ((CP_SELECT if select is None else select) == "nki" and cp > 1 and cp & (cp - 1) == 0
             and TOPK_POOLS < Pl <= CP_SELECT_MAX_POOLS and Pl % TOPK_POOLS == 0
-            and 0 < B <= CP_SELECT_MAX_ROWS and (B % 2 == 0 or B <= CP_SELECT_MAX_ROWS // 2))
+            and B > 0 and all(_cp_select_rows_ok(j - i) for i, j in cp_select_row_chunks(B)))
+
+
+def _row_chunk(ts, i: int, j: int, B: int):
+    """Rows [i, j) of each tensor of ts (dim 0); ts itself when [i, j) is every row (the one-call site's graph keeps
+    the parent revision's ops: no slice)."""
+    return tuple(ts) if (i, j) == (0, B) else tuple(t[i:j] for t in ts)
+
+
+def _cat_rows(ts):
+    """The row chunks' outputs back in row order (dim 0); a single chunk's as it is."""
+    return ts[0] if len(ts) == 1 else torch.cat(ts, 0)
 
 
 def cp_local_g0(Pl: int, cp: int, device=None):
@@ -2510,10 +2546,12 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     elif kern:  # the local select + compaction kernel (vis: gidx < nvis <=> g0 < nvis - 512 rank)
         # (the kernels take the raw int32 base_r / start and derive rank / nvis themselves by bitvec ops: j12's
         # int32 rank shared with `arena_writes_cp` made neuronx-cc fail ([NCC_ILSA901], solo MTP region); j13's fp32
-        # floor(x / cp) form compiled but broke the selection on device (the oracle check))
-        out = _cp_select_call(0, sc, base_r, start, cp=cp, debug=int(debug))
-        sel, lsel = out if debug else (out, None)
-        lsel = lsel > 0 if debug else None
+        # floor(x / cp) form compiled but broke the selection on device (the oracle check)); plan 11: one call per
+        # row chunk (`cp_select_row_chunks`: a single call up to 16 rows)
+        outs = [_cp_select_call(0, *_row_chunk((sc, base_r, start), i, j, B), cp=cp, debug=int(debug))
+                for i, j in cp_select_row_chunks(B)]
+        sel = _cat_rows([o[0] for o in outs] if debug else outs)
+        lsel = _cat_rows([o[1] for o in outs]) > 0 if debug else None
     else:
         lsel = cp_local_select(sc, gidx, nvis)
         sel, _ = compact_pools(lsel)  # [B, 512] local ids, -1 pads
@@ -2522,11 +2560,14 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     g = ag(cand).view(cp, B, 2, TOPK_POOLS)  # rank order
     gs = g[:, :, 0].permute(1, 0, 2).reshape(B, cp * TOPK_POOLS)
     gj = g[:, :, 1].permute(1, 0, 2).reshape(B, cp * TOPK_POOLS)
-    if kern:  # the merge-select kernel on the all-gather itself, this rank's slice
-        out = _cp_select_call(1, g.reshape(-1), base_r, cp=cp, debug=int(debug))
-        keepf, keep_all = out if debug else (out, None)
+    if kern:  # the merge-select kernel on the all-gather itself, this rank's slice; plan 11: per row chunk, on the
+        # chunk's rows of every rank's candidates ([cp, rows, 2, 512], rank order: the kernel's layout at that B)
+        outs = [_cp_select_call(1, g.reshape(-1) if (i, j) == (0, B) else g[:, i:j].reshape(-1),
+                                *_row_chunk((base_r,), i, j, B), cp=cp, debug=int(debug))
+                for i, j in cp_select_row_chunks(B)]
+        keepf = _cat_rows([o[0] for o in outs] if debug else outs)
         keep = keepf > 0
-        keep_all = keep_all > 0 if debug else None
+        keep_all = _cat_rows([o[1] for o in outs]) > 0 if debug else None
     else:
         keep_all = cp_merge_select(gs, gj)  # [B, cp * 512]
         keep = keep_all.to(torch.float32).view(B, cp, TOPK_POOLS).gather(

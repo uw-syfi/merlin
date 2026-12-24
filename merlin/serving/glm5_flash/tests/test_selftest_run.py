@@ -464,6 +464,64 @@ def test_engine_error_in_a_case_exits_with_its_error_code(monkeypatch):
     assert any(ln.startswith("SELFTEST FAIL determinism_decode_b8 error RuntimeError: nrta status=5") for ln in lines)
 
 
+def _host_tier_stub(monkeypatch, profile="AGENTX_UC_C32"):
+    """The CPU stub engine on an AgentX profile with the host tier on (arena, KDA snapshots, host_tier_gb), after the
+    worker's warm-up (its host-tier round trip included)."""
+    from merlin.serving.glm5_flash.service import settings as S
+    from merlin.serving.glm5_flash.service import worker
+    from merlin.serving.glm5_flash.service.stub import StubEngine
+
+    monkeypatch.delenv(selftest.INJECT_ENV, raising=False)
+    monkeypatch.setenv(S.STUB_FLAG, "1")
+    monkeypatch.setenv("GLM_PROFILE", profile)
+    monkeypatch.setenv("GLM_STUB_PREFILL_MS", "0")
+    monkeypatch.setenv("GLM_STUB_DECODE_MS", "0")
+    e = S.engine_config(prof=S.PROFILES[profile])
+    assert S.host_tier_bytes() > 0 and e.arena_tokens and e.kda_snaps and e.slots - 1 >= 4
+    eng = StubEngine(e, 0, e.world, log=lambda *a: None)
+    worker.warmup(eng, e, None, lambda *a: None, fb=None)
+    return e, eng
+
+
+@pytest.mark.parametrize("profile", ["AGENTX_UC_C32", "AGENTX_UC_C1"])
+def test_host_tier_startup_path_on_the_stub(monkeypatch, profile):
+    """Plan 8 (a host reload keeps its entry: fill_snap reads it, only hdrop frees it): the startup path of a profile
+    with the host tier on, on the CPU stub. The warm-up's host round trip ends with an empty host store (its hdrop);
+    determinism_reuse's host case passes: the reload, a second reload of the kept entry into slot 4 after B overwrote
+    it (bitwise the reference again), the entry's hdrop, the many-chunk round trip, an empty store at the end."""
+    e, eng = _host_tier_stub(monkeypatch, profile)
+    warm = [op[1] for op in eng.ops_run if op[2] == -1]
+    assert warm == ["spill", "fill", "spill_snap", "fill_snap", "hdrop"] * (2 * 2 * e.dp)  # 2 passes x 1-2 pages
+    assert not eng.host
+    eng.ops_run.clear()
+    out, code, lines = _det(eng, e, 0)
+    assert code is None and out[-1]["name"] == "determinism_reuse" and all(r["ok"] for r in out), lines[-3:]
+    line = next(ln for ln in lines if ln.startswith("SELFTEST PASS determinism_reuse"))
+    for key in ("host_reload_equal", "host_refill_equal", "host_kept_freed", "host_roundtrip_equal"):
+        assert f"'{key}': True" in line, (key, line)
+    assert "'host_left': 0" in line and not eng.host
+    kept = [op[1] for op in eng.ops_run if op[2] == -11]
+    assert kept.count("fill_snap") == 2 * e.dp and kept[-e.dp:] == ["hdrop"] * e.dp
+
+
+def test_host_tier_refill_checked_on_the_stub(monkeypatch):
+    """Plan 8: determinism_reuse's second reload reads the kept host entry: a kept entry whose snapshot changed after
+    its first reload fails the case (the stub's device model rejects the continued KDA state: the case's error code)."""
+    e, eng = _host_tier_stub(monkeypatch)
+    real, seen = eng.run_ops, []
+
+    def corrupt_after_first_reload(ops, sync=True):
+        real(ops, sync)
+        if any(op[0] == "fill_snap" and op[1] == -11 for o in ops for op in o):
+            seen.append(1)
+            if len(seen) == 1:
+                eng.host[-11]["snap"] = "dirty"
+
+    eng.run_ops = corrupt_after_first_reload
+    _, code, lines = _det(eng, e, 0)
+    assert len(seen) == 2 and code == selftest.exit_code("determinism_reuse", "error") == 85, lines[-3:]
+
+
 def test_handle_without_streams_is_an_error(monkeypatch):
     """The comparison needs the production step's final streams: a handle without them is an error, not a pass."""
     monkeypatch.delenv(selftest.INJECT_ENV, raising=False)
@@ -608,7 +666,9 @@ def test_union_t_codes_and_cases():
             p = dataclasses.replace(p, arena_cp=S.AGENTX_ARENA_CP, arena_tokens=S.AGENTX_ARENA_TOKENS)
         e = S.engine_config(prof=p)
         got = selftest.union_t_cases(e, e.tp)
-        if name.startswith("AGENTX"):
+        if name.startswith("AGENTX") and S.PROFILES[name].decode_layout == "pd_prefill":  # plan 10: 2048 rows to 1M
+            assert got == {"dsa_union_t_t2048_c262144": (2048, 262144)}, name
+        elif name.startswith("AGENTX") and p.decode_layout != "pd_decode":  # (plan 11's decode-only replica: no prefill)
             assert got == want, name
             for T, C in got.values():
                 assert ("prefill", T, C) in S.warm_shapes(e) and dsa.split_ok(T, e.tp) and dsa.union_t_on(C), name
@@ -668,7 +728,7 @@ def test_watchdog_scale_per_test(monkeypatch):
     out, code, _ = _run(cases, timeout_s=100.0)
     assert code is None and len(out) == 4
     assert armed == [("dsa_t512_union", 200.0), ("dsa_union_t", 100.0)], armed
-    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0}
+    assert selftest.TEST_TIMEOUT_SCALE == {"dsa_t512_union": 2.0, "dsa_union_seg": 3.0}  # (plan 10: dsa_union_seg 3)
 
 
 def test_l64_codes():
@@ -692,7 +752,9 @@ def test_l64_codes():
     xhalf = [selftest.exit_code("xhalf_prefill", k) for k in selftest.KINDS]  # the cross-half wavefront prefill (C1)
     assert selftest.XHALF_TESTS == ("xhalf_prefill",) and xhalf == [117, 118, 119]
     assert [selftest.describe(c) for c in xhalf] == [f"selftest xhalf_prefill {k}" for k in selftest.KINDS]
-    assert selftest.describe(120) is None and selftest.tol_of("xhalf_prefill") == 0.0
+    assert selftest.describe(120) == "selftest dsa_union_seg fail"  # (glm-agentx-uc-c32 plan 10: dsa_union_seg 120-122)
+    assert selftest.describe(123) == "selftest pd_handoff fail"  # (plan 15's P->D hand-off self-test: 123-125)
+    assert selftest.describe(126) is None and selftest.tol_of("xhalf_prefill") == 0.0
     assert [selftest.describe(c) for c in (87, 88, 89)] == [f"selftest dsa_t512_union {k}" for k in selftest.KINDS]
     assert [selftest.describe(c) for c in (108, 109, 110)] == [f"selftest dsa_union_t {k}" for k in selftest.KINDS]
     assert [selftest.describe(c) for c in (90, 91, 92)] == [f"selftest mhc_prefill_vs_torch {k}" for k in selftest.KINDS]

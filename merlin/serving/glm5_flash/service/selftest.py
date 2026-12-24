@@ -256,7 +256,8 @@ Exit codes (the rank exits with the code; the frontend exits with the same one, 
   (glm-agentx-uc-c32 integration plan 7: the TP-split row-packed union route of the served T >= 1024 chunks,
   `UNION_T_TESTS`), the latency layout's l64_dsa 111-113 (`L64_DSA_TESTS`, glm-8k1k-c1 j5), the latency layout's
   MTP verify KDA chain mtp_kda 114-116 (`MTP_KDA_TESTS`), the latency layout's cross-half wavefront prefill
-  xhalf_prefill 117-119 (`XHALF_TESTS`, a determinism-stage case).
+  xhalf_prefill 117-119 (`XHALF_TESTS`, a determinism-stage case), dsa_union_seg 120-122 (glm-agentx-uc-c32 plan 10:
+  dsa_union_t's route on the segmented path, fused and torch fronts, `UNION_SEG_TESTS`).
 The watchdog (TIMEOUT_S per test, sized for a cold compile of the test's region with every rank waiting on the shared
 compile cache; kda_vs_torch compiles one new region, the torch block, and reuses kda_prefill's; kda_decode_vs_torch
 compiles four small decode regions (NKI and torch at B 8 and 16), well inside 900 s: round 10's cold T 2048 torch
@@ -268,7 +269,8 @@ region-compile gate (scripts/region_compile_gate.py) compiles each in ~1 min on 
 seconds, well inside TIMEOUT_S) runs in a thread: device waits release the GIL. A test whose cold compiles need more
 takes a multiple of TIMEOUT_S (`TEST_TIMEOUT_SCALE`, at least twice its expected cold time): integration plan 7's
 dsa_t512_union (two debug regions per bucket, j12: ~130 s at 262,144 and ~350 s at 1,048,576 cold) 2 x; dsa_union_t
-(a debug and a served region per case, ~190-300 s cold for both cases) keeps TIMEOUT_S.
+(a debug and a served region per case, ~190-300 s cold for both cases) keeps TIMEOUT_S; dsa_union_seg (three regions
+at 2048 x 1M: the fused front's debug and served, the torch front's debug) 3 x.
 """
 
 from __future__ import annotations
@@ -421,6 +423,26 @@ T512_UNION_OWN_IDX = {"blocks": (0, 113), "rowsplit": (0, 61)}  # own-row indice
 UNION_T_TESTS = ("dsa_union_t",)
 UNION_T_CODE_BASE = 108  # 108-110
 UNION_T_PAD = 14  # padding rows of the case's chunk (n_valid = T - 14: the last valid row's pool open, 2 keys)
+# glm-agentx-uc-c32 plan 10 (device only, on a CP-striped arena at TP = CP): dsa_union_seg is dsa_union_t on the
+# SEGMENTED path (`dsa._cp_prefill_segmented`: contexts past CP_SEG_FROM_TOKENS), for every chunk T >= 1024 the row
+# split takes that the engine warms past 262,144 (the prefill-only layout's 2048-row chunks to 1M; no other profile
+# warms one), at the deepest chunk (UNION_T_PAD padding rows) of the largest such bucket (`union_seg_cases`). With the
+# engine's own rows (nr = T / tp) `_t512_union_region` runs three times: with debug outputs (the fused rows_t front on
+# the gathered pooled keys, the TP all-gather of the row-packed mask, `arena_union_prep_t_seg` and the union LSE kernel
+# per context segment, their log-sum-exp combine), in the served instantiation (no debug outputs: the NKI kernels the
+# warm-up runs) and with the torch front (dsa.PREFILL_FRONT_LONG False: `arena_scores` + `select_pools(tie="lift")` +
+# `pack_rows_t`, the reference front; the same segmented attention). Each run is checked against the CPU fp32
+# reference as dsa_union_t's (`t512_union_check`: the exact top-512 of its own scores on UNION_SEG_OWN_FRAC own rows per
+# rank, their scores, y on the first and last valid row of every 128-row block, the latent writes; max(y rel, 2 x scores
+# rel, latent rel), inf on a non-exact selection or a non-finite row), and the fused front against the torch front on
+# those own rows: equal selections, or pools that differ only at a near tie of the torch front's scores (|s - kth| <=
+# UNION_SEG_TIE x the row's max |s|: the two fronts' fp32 score sums round differently); y fused vs torch and served
+# vs debug (bitwise) reported. Value: the worst run's, inf on a front mismatch; <= TOL. Exit codes 120-122; its own
+# watchdog, 3 x TIMEOUT_S (TEST_TIMEOUT_SCALE: three cold single-layer NEFFs at 2048 x 1M).
+UNION_SEG_TESTS = ("dsa_union_seg",)
+UNION_SEG_CODE_BASE = 120  # 120-122
+UNION_SEG_TIE = 1e-5
+UNION_SEG_OWN_FRAC = (0.0, 0.25, 0.5, 0.75)  # own-row indices (x nr) of the selection / scores checks, + the last valid
 # The latency decode layout (decode_layout "l64": C1; glm5-trn2 47f5cc73 / 4940ef4c / 791dd779, codes 75-89
 # there): codes from 93, after selftest_mhc_prefill's 90-92. Every rank of the launch runs them in the same order.
 #   l64_moe, l64_kda, l64_mhc  device cases after `device_cases` (`l64_cases`): the latency layout's MoE, KDA and (1 row:
@@ -488,6 +510,7 @@ TEST_TOL.update({t: 1.0 for t in DSA_FRONT_TESTS + PAIR_TESTS})  # round 14: sco
 #   (round 17's mhc_norm_vs_torch passes at rel err <= TOL against the fp32 reference, inf on any exact check)
 TEST_TIMEOUT_SCALE = {"dsa_t512_union": 2.0}  # integration plan 7: a test's watchdog in TIMEOUT_S when not 1 (see the
 #   module docstring: >= 2 x its cold compile time)
+TEST_TIMEOUT_SCALE["dsa_union_seg"] = 3.0  # plan 10: three cold single-layer NEFFs at 2048 x 1M (UNION_SEG_TESTS)
 INJECT_ENV = "GLM_SELFTEST_INJECT"  # TEST-ONLY (honored with the CPU stub engine only): "<test>:<kind>"
 
 
@@ -520,6 +543,8 @@ def exit_code(test: str, kind: str) -> int:
         return T512_CODE_BASE + len(KINDS) * T512_TESTS.index(test) + KINDS.index(kind)
     if test in UNION_T_TESTS:
         return UNION_T_CODE_BASE + len(KINDS) * UNION_T_TESTS.index(test) + KINDS.index(kind)
+    if test in UNION_SEG_TESTS:
+        return UNION_SEG_CODE_BASE + len(KINDS) * UNION_SEG_TESTS.index(test) + KINDS.index(kind)
     if test in L64_TESTS:
         return L64_CODE_BASE + len(KINDS) * L64_TESTS.index(test) + KINDS.index(kind)
     if test in L64_DSA_TESTS:
@@ -611,6 +636,9 @@ def describe(code: int) -> str | None:
     k = code - XHALF_CODE_BASE
     if 0 <= k < len(XHALF_TESTS) * len(KINDS):
         return f"selftest {XHALF_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
+    k = code - UNION_SEG_CODE_BASE
+    if 0 <= k < len(UNION_SEG_TESTS) * len(KINDS):
+        return f"selftest {UNION_SEG_TESTS[k // len(KINDS)]} {KINDS[k % len(KINDS)]}"
     return None
 
 
@@ -1925,6 +1953,12 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
         # moe_m64 test's exit codes; c64-mtp plan 1: only when the profile's verify gathers more than 64 rows
         for routing in MOE_ROUTINGS:
             cases.append(Case(f"moe_m128_{routing}", "moe_m64", moe_case(128, routing)))
+    # glm-agentx-uc-c32 plan 11: a verify width between M 64 and M 128 (the decode-only replica's 24-row bucket: M 96,
+    # the M 128 kernel's generic windows), under the moe_m64 test's exit codes
+    spec_ms = sorted({eng.ecfg.dp * B for B in eng.ecfg.spec_rows}) if getattr(eng.ecfg, "dp_spec", False) else []
+    for M in (m for m in spec_ms if moe.BLOCK_MAX_M < m < moe.ACTIVE_MAX_M):
+        for routing in MOE_ROUTINGS:
+            cases.append(Case(f"moe_m{M}_{routing}", "moe_m64", moe_case(M, routing)))
 
     # the self-test's own host pools (never the engine's): at least 17 slots (B 16 cases + scratch), whatever the
     # profile's request slots (AgentX stage 0: 5); cmax: the retained per-slot DSA cases' cache length
@@ -2161,6 +2195,10 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     for N in MHC_NORM_ROWS:
         for which in ("attn", "ffn"):
             cases.append(Case(f"mhc_norm_vs_torch_n{N}_{which}", "mhc_norm_vs_torch", mhc_norm_case(N, which)))
+    if getattr(eng.ecfg, "pd_decode", False):  # plan 11: the decode-only replica's per-rank verify rows (B / tp: 3, 4)
+        for N in sorted({B // eng.ecfg.tp for B in eng.ecfg.spec_rows} - set(MHC_NORM_ROWS)):
+            for which in ("attn", "ffn"):
+                cases.append(Case(f"mhc_norm_vs_torch_n{N}_{which}", "mhc_norm_vs_torch", mhc_norm_case(N, which)))
     # round 16: the prefill FP8 MoE kernel on device (layer 3, this rank's table experts) at M 4096 and the engine's
     # M 16384 (one region per M), from a routing through the production slot mapping, onto a shared partial; sparse
     # fp32 reference on sampled routed rows
@@ -2573,6 +2611,15 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                                       lambda C_f=C_f: cp_decode_fuse_case_run(
                                           cpw, eng.tp_rank, wd_attn, compile_fn, dev, log, E._tp_gather, E._tp_rs,
                                           C_f, lvl_f)))
+            # glm-agentx-uc-c32 plan 11: a verify bucket above 16 rows runs the select kernels per row chunk: its
+            # widest bucket at Pl 32768 (C 1,048,576), NKI route vs torch route bitwise
+            B_ch = max(eng.ecfg.spec_rows) if getattr(eng.ecfg, "dp_spec", False) else 0
+            pl_ch = _dsa.cp_local_pages(CP_DECODE_CHUNKED_C, cpw) * _dsa.PK_PAGE
+            if (B_ch > _dsa.CP_SELECT_MAX_ROWS and _dsa.cp_select_uses_kernel(B_ch, pl_ch, cpw)
+                    and E._GROUPS.get("tp") is not None and getattr(eng, "tp", 1) == cpw):
+                cases.append(Case(f"dsa_cp_decode_select_b{B_ch}", "dsa_arena",
+                                  lambda: cp_decode_chunked_case_run(B_ch, cpw, eng.tp_rank, wd_attn, compile_fn, dev,
+                                                                     log, E._tp_gather, E._tp_rs)))
             # glm-agentx-uc-c32 plan 1: the T 512 whole-block layout of the row-packed union form vs the row split
             if E._GROUPS.get("tp") is not None and getattr(eng, "tp", 1) == cpw and _dsa.block_dup_ok(512, cpw):
                 for C in T512_UNION_CASES:
@@ -2588,6 +2635,14 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
                         T_u, C_u, cpw, eng.tp_rank, eng._own_rows(T_u, C_u).cpu().tolist(), wd_attn, w_attn,
                         compile_fn, dev, log, E._tp_gather, E._tp_rs,
                         *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
+                # plan 10: the same route on the segmented path (chunks of T >= 1024 warmed past 262,144)
+                for name, (T_u, C_u) in union_seg_cases(eng.ecfg, cpw).items():
+                    cases.append(Case(name, "dsa_union_seg", lambda T_u=T_u, C_u=C_u: union_seg_case_run(
+                        T_u, C_u, cpw, eng.tp_rank, eng._own_rows(T_u, C_u).cpu().tolist(), wd_attn, w_attn,
+                        compile_fn, dev, log, E._tp_gather, E._tp_rs,
+                        *t512_union_cpu_colls(E._GROUPS["tp"], cpw))))
+    if getattr(eng.ecfg, "pd_decode", False):  # plan 11: the decode-only replica runs its verify path's cases only
+        cases = [c for c in cases if pd_decode_case(c)]
     return cases
 
 
@@ -2751,6 +2806,96 @@ def cp_decode_select_case_run(cp: int, rank: int, w, compile_fn, dev, log, ag, r
         f"{dsa.cp_local_pages(C, cp) * dsa.PK_PAGE}, start {list(CP_DECODE_SELECT_START)}, filler -FLT_MAX; NKI vs "
         f"torch route, o bitwise, rank {rank}): {ok}")
     return 0.0 if ok else float("inf")
+
+
+# glm-agentx-uc-c32 plan 11: the row-chunked CP select (`dsa.cp_select_row_chunks`: > 16 rows call both select kernels
+# per <= 16-row chunk) at the decode-only replica's widest verify bucket and the largest local pool count the kernels
+# serve (C 1,048,576: Pl 32768 at cp 8), NKI route vs torch route bitwise, the real TP collectives. Requests (4 rows
+# each, consecutive positions as a verify block) at their own arena bases (`cp_decode_chunked_reqs`).
+CP_DECODE_CHUNKED_C = 1048576
+
+
+def cp_decode_chunked_reqs(C: int) -> tuple[tuple[int, int], ...]:
+    """Plan 11: the chunked case's requests at bucket C, (base page, first row's position) in row order (B / 4 of them):
+    every pool visible; mid; 7-8 pools (< 512 candidates over the group: the filler); across a stripe edge; rank 0 just
+    past 512 local pools; a quarter; one stripe short of the end; 512 -> 513 visible pools inside the block."""
+    st = 16384  # the stripe at cp 8 (positions only: any cp sees the same rows)
+    return ((1, C - 5), (3, (C * 57 // 100) | 1), (5, 30), (8, st * max(2, C * 37 // 64 // st) - 2),
+            (2, 513 * 4 * 8 - 3), (6, C // 4 + 7), (4, C - st - 1), (7, 2049))
+
+
+def cp_decode_chunked_case_inputs(B: int, cp: int, Hl: int, rank: int, seed: int, C: int = CP_DECODE_CHUNKED_C):
+    """Plan 11: (q [B, Hl, 256] bf16, q_idx [B, 32, 128] bf16, wts [B, 32] fp32, lat, pk (this rank's physical arena:
+    the highest base page + C's local pages, random), base_r [B] int32 (request r at its base page x the stripe, +
+    rank), start [B] int32 (request r's rows at its position + 0 .. 3)). q / q_idx / wts are the same on every rank
+    (seed); the arena differs per rank (seed + 1 + rank)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    n = 4
+    reqs = cp_decode_chunked_reqs(C)[:B // n]
+    assert B % n == 0 and len(reqs) == B // n, (B, len(reqs))
+    g = torch.Generator().manual_seed(seed)
+    q = (torch.randn(B, Hl, dsa.QK_DIM, generator=g) * 0.5).to(torch.bfloat16)
+    q_idx = torch.randn(B, 32, dsa.IDX_DIM, generator=g).to(torch.bfloat16)
+    wts = torch.rand(B, 32, generator=g) * 0.2
+    ga = torch.Generator().manual_seed(seed + 1 + rank)
+    npg = max(b0 for b0, _ in reqs) + dsa.cp_local_pages(C, cp)  # every request's extent inside the arena
+    lat = (torch.randn(npg * dsa.ARENA_PAGE, dsa.KV_LORA, generator=ga) * 0.5).to(torch.bfloat16)
+    pk = torch.randn(npg * dsa.PK_PAGE, dsa.IDX_DIM, generator=ga).to(torch.bfloat16)
+    base_r = torch.tensor([b0 * dsa.stripe(cp) + rank for b0, _ in reqs for _ in range(n)], dtype=torch.int32)
+    start = torch.tensor([p + j for _, p in reqs for j in range(n)], dtype=torch.int32)
+    assert 0 <= int(start.min()) and int(start.max()) < C, (start.tolist(), C)
+    return q, q_idx, wts, lat, pk, base_r, start
+
+
+def cp_decode_chunked_case_run(B: int, cp: int, rank: int, w, compile_fn, dev, log, ag, rs, seed: int = 36000,
+                               C: int = CP_DECODE_CHUNKED_C) -> float:
+    """Plan 11: `dsa.cp_decode` in a compiled graph at B rows (> 16: the select kernels per row chunk) and bucket C
+    (CP_DECODE_CHUNKED_C: Pl 32768 at cp 8) on `cp_decode_chunked_case_inputs`, with a -FLT_MAX filler: the NKI route
+    against the torch route (the same rule row for row), o bitwise on this rank -> 0.0, else inf (both printed). Every
+    rank of the TP group runs it (collectives). w: this rank's DSA layer weights on device (w_uk / w_uv)."""
+    import functools
+
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    Hl = w["w_uk"].shape[0]
+    fill = -torch.finfo(torch.float32).max
+    q, q_idx, wts, lat, pk, base_r, start = cp_decode_chunked_case_inputs(B, cp, Hl, rank, seed, C)
+    args = [t.to(dev) for t in (q, q_idx, wts)] + [w] + [t.to(dev) for t in (lat, pk, base_r, start)]
+    outs = {}
+    for route in ("nki", "torch"):
+        f = compile_fn(functools.partial(_cp_decode_select_region, C=C, cp=cp, ag=ag, rs=rs, route=route, fill=fill))
+        outs[route] = f(*args).cpu()
+    del args
+    ok = bits_equal(outs["nki"], outs["torch"])
+    Pl = dsa.cp_local_pages(C, cp) * dsa.PK_PAGE
+    name = f"dsa_cp_decode_select_b{B}"
+    if not ok:
+        diff = (outs["nki"].float() - outs["torch"].float()).abs().flatten(1)
+        bad = [b for b in range(B) if float(diff[b].max()) > 0]
+        log(f"selftest {name} MISMATCH (rank {rank}): max |nki - torch| {float(diff.max()):.3e}, rows differing {bad} "
+            f"(positions {[int(start[b]) for b in bad]})")
+        for b in bad[:4]:
+            log(f"  row {b} nki   {outs['nki'][b].float().flatten()[:8].tolist()}")
+            log(f"  row {b} torch {outs['torch'][b].float().flatten()[:8].tolist()}")
+    log(f"selftest {name} (cp_decode compiled, B {B} n 4, C {C}, Pl {Pl}, select kernel calls per site "
+        f"{list(dsa.cp_select_row_chunks(B))}, requests (base page, position) {list(cp_decode_chunked_reqs(C)[:B // 4])}"
+        f", filler -FLT_MAX; NKI vs torch route, o bitwise, rank {rank}): {ok}")
+    return 0.0 if ok else float("inf")
+
+
+def pd_decode_case(case: Case) -> bool:
+    """Plan 11: is `case` on the decode-only replica's (decode_layout "pd_decode") verify path? It runs no prefill:
+    the prefill kernels' cases (KDA / MoE / DSA prefill, the arena prefill, the union prefill routes) are dropped from
+    its startup self-test (they never run there)."""
+    if case.test in ("kda_prefill", "kda_vs_torch", "dsa_prefill", "dsa_t512_union", "dsa_union_t", "dsa_union_seg") \
+            or case.test in MOE_PREFILL_TESTS:  # (dsa_union_seg: plan 10's segmented prefill route)
+        return False
+    return not (case.name in ARENA_CASES and ARENA_CASES[case.name][0] == "prefill")
 
 
 def cp_decode_fuse_buckets(ecfg) -> tuple[int, ...]:
@@ -3105,6 +3250,127 @@ def union_t_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cp
     value = max(r["value"], rs_["value"])
     if not value <= TOL:
         log(f"selftest {name} FAIL rank {rank}: debug y rel per row {r['y']}; served y rel per row {rs_['y']}")
+    return value
+
+
+def union_seg_cases(ecfg, tp: int) -> dict:
+    """Plan 10: dsa_union_seg's cases {name: (T, C)}: for every prefill chunk T >= 1024 warmed on this engine that the
+    TP row split takes, the largest SEGMENTED bucket (C > CP_SEG_FROM_TOKENS) it is warmed at whose prefill takes the
+    row-packed union form; none without a CP-striped arena at tp (as `union_t_cases`)."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    from . import settings as _S
+
+    if not getattr(ecfg, "arena_tokens", 0) or tp <= 1 or int(getattr(ecfg, "arena_cp", 1) or 1) != tp:
+        return {}
+    best = {}
+    for kind, T, C, *_ in _S.warm_shapes(ecfg):
+        if (kind == "prefill" and T >= 1024 and dsa.split_ok(T, tp) and dsa.union_t_on(C)
+                and C > dsa.CP_SEG_FROM_TOKENS and C > best.get(T, 0)):
+            best[T] = C
+    return {f"dsa_union_seg_t{T}_c{C}": (T, C) for T, C in sorted(best.items(), reverse=True)}
+
+
+def union_seg_own_idx(own: list[int], n_valid: int) -> tuple[int, ...]:
+    """Plan 10: the own-row indices of dsa_union_seg's selection / scores checks: UNION_SEG_OWN_FRAC of the rank's own
+    rows and its last valid one (n_valid rows)."""
+    nr = len(own)
+    last = max(i for i, t in enumerate(own) if t < n_valid)
+    return tuple(sorted({min(int(f * nr), last) for f in UNION_SEG_OWN_FRAC} | {last}))
+
+
+def union_seg_front_check(out_f, out_t, own: list[int], own_idx, start: int, C: int) -> dict:
+    """Plan 10: the fused front's selection against the torch front's on the checked own rows (the debug outputs
+    (y, own scores, mask at rows, mask at own rows) of the two runs): per row equal, or differing only in pools whose
+    torch-front score is within UNION_SEG_TIE x the row's max |score| of its k-th largest visible score (a near tie);
+    -> {rows, equal, near_tie, mismatch, ok}."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    P = C // dsa.KPOOL
+    m_f, m_t = out_f[3].float() > 0, out_t[3].float() > 0
+    s_t = out_t[1].float()
+    eq = tie = bad = 0
+    for j, i in enumerate(own_idx):
+        if torch.equal(m_f[j], m_t[j]):
+            eq += 1
+            continue
+        nvis = min((start + own[i] + 1) // dsa.KPOOL, P)
+        d = (m_f[j] ^ m_t[j]).nonzero().flatten()
+        s = s_t[j][:nvis]
+        if nvis <= dsa.TOPK_POOLS or int(d.max()) >= nvis:  # every visible pool is selected: no tie can explain it
+            bad += 1
+            continue
+        kth = torch.topk(s, dsa.TOPK_POOLS).values[-1]
+        near = (s_t[j][d] - kth).abs() <= UNION_SEG_TIE * s.abs().max()
+        if bool(near.all()):
+            tie += 1
+        else:
+            bad += 1
+    return dict(rows=len(own_idx), equal=eq, near_tie=tie, mismatch=bad, ok=bad == 0)
+
+
+def union_seg_case_run(T: int, C: int, cp: int, rank: int, own: list[int], w, w_cpu, compile_fn, dev, log, ag, rs,
+                       gather, total, seed: int = 37000) -> float:
+    """Plan 10: one dsa_union_seg case (see UNION_SEG_TESTS) on this TP rank (every rank of the TP group runs it:
+    collectives); own: this rank's rows of the chunk as the engine gives them (`Engine._own_rows(T, C)`). The debug and
+    served runs (the fused front) and the torch front's run, each against the fp32 reference (`t512_union_check`),
+    and the two fronts' selections on the checked own rows (`union_seg_front_check`) -> the worst run's value (<= TOL
+    passes; inf on a non-exact selection, a non-finite row or a front mismatch)."""
+    import torch
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
+    nv = T - UNION_T_PAD
+    assert dsa.split_ok(T, cp) and len(own) == T // cp and dsa.union_t_on(C) and C > dsa.CP_SEG_FROM_TOKENS, (T, C)
+    prev = dsa.PREFILL_FRONT_LONG  # (read before the first collective: every rank of the group sees the served value)
+    rows, _ = union_t_case_rows(T, own)
+    oi = union_seg_own_idx(own, nv)
+    inputs = t512_union_case_inputs(C, cp, rank, seed + C + T, n_valid=nv, T=T)
+    st = int(inputs[4])
+    name = f"dsa_union_seg_t{T}_c{C}"
+    reg = functools.partial(_t512_union_region, C=C, ag=ag, rs=rs)
+    head = f"selftest {name} (nr {len(own)}, start {st}, {nv} valid rows, own rows {[own[i] for i in oi]}, rank {rank})"
+
+    def summary(r):
+        return (f"selection exact on its own scores {r['exact']}, finite {r['finite']}, y rel max "
+                f"{max(r['y'].values()):.3e}, scores rel max {r['scores']:.3e}, latent write rel max "
+                f"{r['latent']:.3e}: {r['value']:.3e}")
+
+    t0 = time.monotonic()
+    out, post = t512_union_run_layout(compile_fn(functools.partial(reg, rows=rows, own_idx=oi)), w, inputs, own, dev)
+    t1 = time.monotonic()
+    r = t512_union_check(inputs, w_cpu, out, post, own, oi, rows, C, cp, rank, gather, total)
+    log(f"{head}: fused front, debug ({t1 - t0:.0f} s on device): {summary(r)}")
+    t0 = time.monotonic()
+    y_s, post_s = t512_union_run_layout(compile_fn(reg), w, inputs, own, dev)  # the served instantiation (no debug)
+    t1 = time.monotonic()
+    y_s = y_s.float().view(T, -1)
+    rs_ = t512_union_check(inputs, w_cpu, (y_s,) + tuple(out[1:]), post_s, own, oi, rows, C, cp, rank, gather, total)
+    bitwise = bool(torch.equal(y_s[:nv], out[0].float().view(T, -1)[:nv]))
+    log(f"{head}: served ({t1 - t0:.0f} s on device): y rel max {max(rs_['y'].values()):.3e}, finite {rs_['finite']}, "
+        f"bitwise the debug run's y {bitwise}: {rs_['value']:.3e}")
+    dsa.PREFILL_FRONT_LONG = False  # the torch front (traced with the flag off; dynamo guards on it)
+    try:
+        assert not dsa.front_long_t_ok(len(own), C)
+        t0 = time.monotonic()
+        out_t, post_t = t512_union_run_layout(compile_fn(functools.partial(reg, rows=rows, own_idx=oi)), w, inputs,
+                                              own, dev)
+        t1 = time.monotonic()
+    finally:
+        dsa.PREFILL_FRONT_LONG = prev
+    r_t = t512_union_check(inputs, w_cpu, out_t, post_t, own, oi, rows, C, cp, rank, gather, total)
+    fr = union_seg_front_check(out, out_t, own, oi, st, C)
+    y_f, y_t = out[0].float().view(T, -1), out_t[0].float().view(T, -1)
+    y_ft = max(_rel(y_f[t], y_t[t]) for t in rows if t < nv)
+    log(f"{head}: torch front ({t1 - t0:.0f} s on device): {summary(r_t)}; fused vs torch front: selections on "
+        f"{fr['rows']} own rows equal {fr['equal']}, near ties {fr['near_tie']}, mismatches {fr['mismatch']}; y rel "
+        f"max (reported) {y_ft:.3e}")
+    value = max(r["value"], rs_["value"], r_t["value"]) if fr["ok"] else float("inf")
+    if not value <= TOL:
+        log(f"selftest {name} FAIL rank {rank}: debug y rel per row {r['y']}; served {rs_['y']}; torch front "
+            f"{r_t['y']}; front check {fr}")
     return value
 
 
@@ -4005,15 +4271,18 @@ def determinism_cases(eng, ecfg, rank: int, log, gather, admit=None, fb=None) ->
     def case_host(n, src, B_, full, ref_out, detail) -> bool:
         """glm-agentx-uc-c32 plan 2 (host tier), in determinism_reuse: (1) A's pages (slot 2) and its KDA snapshot
         (snapshot slot 1) spilled to the host and filled into slot 4's pages and KDA slot (the reload path of a host
-        hit), then B at start T in slot 4: streams and ids bitwise the reference's; (2) at the largest page count per
-        launch (HOST_PAGES physical pages per rank), HOST_RT_CHUNKS chunks in one run_ops (j10: a many-chunk reload
-        ran out of HBM): slots 1-4's pages -> host -> the arena's last pages -> host again, bitwise equal to the first
-        copy (the last pages are restored)."""
+        hit), then B at start T in slot 4: streams and ids bitwise the reference's; plan 8 (a reload keeps the host
+        entry): slot 4 overwritten (B prefilled at 0), filled again from the same host entry, then B at start T again:
+        bitwise the reference's too, and the entry freed by its hdrop; (2) at the largest page count per launch
+        (HOST_PAGES physical pages per rank), HOST_RT_CHUNKS chunks in one run_ops (j10: a many-chunk reload ran out
+        of HBM): slots 1-4's pages -> host -> the arena's last pages -> host again, bitwise equal to the first copy
+        (the last pages are restored)."""
         H = -11
         dst = tuple(det_base(4) // 2048 + i for i in range(n))
+        fill = ([("fill", H, c, dst[i:i + 4]) for c, i in enumerate(range(0, n, 4))]
+                + [("fill_snap", H, ecfg.kslot(4, 0))])
         ops = ([("spill", H, c, src[i:i + 4]) for c, i in enumerate(range(0, n, 4))] + [("spill_snap", H, 1)]
-               + [("fill", H, c, dst[i:i + 4]) for c, i in enumerate(range(0, n, 4))]
-               + [("fill_snap", H, ecfg.kslot(4, 0))])
+               + fill)
         eng.run_ops([list(ops) for _ in range(dp)])
         if admit is not None:
             for g in range(dp):
@@ -4021,7 +4290,24 @@ def determinism_cases(eng, ecfg, rank: int, log, gather, admit=None, fb=None) ->
         host_out = det_step_outputs(eng, pf_host(4, T, B_, full))
         clean.discard(4)
         ok = det_same(ref_out, host_out)
-        detail.update(host_reload_equal=ok, host_ids=host_out[1])
+        # plan 8: the second reload of the kept entry, into slot 4 overwritten first (its pages [0, T) and KDA state
+        # then hold B's prefix, not A's: only the fill restores A)
+        other = B_ + [det_token(0, 4)]
+        if admit is not None:
+            for g in range(dp):
+                admit(g, 4, other)
+        det_step_outputs(eng, pf_host(4, 0, B_, other))
+        eng.run_ops([list(fill) for _ in range(dp)])
+        eng.run_ops([[("hdrop", H)] for _ in range(dp)])  # (its own run_ops: the CPU stub keeps one store for all groups)
+        if admit is not None:
+            for g in range(dp):
+                admit(g, 4, full, T)
+        refill_out = det_step_outputs(eng, pf_host(4, T, B_, full))
+        refill_ok = det_same(ref_out, refill_out)
+        kept_left = H in getattr(eng, "host", {})
+        detail.update(host_reload_equal=ok, host_ids=host_out[1], host_refill_equal=refill_ok,
+                      host_refill_ids=refill_out[1], host_kept_freed=not kept_left)
+        ok = ok and refill_ok and not kept_left
         cp = gran // 2048
         tot = arena // 2048
         from .prefix_cache import HOST_PAGES

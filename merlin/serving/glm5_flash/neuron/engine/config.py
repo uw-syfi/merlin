@@ -89,6 +89,13 @@ class EngineConfig:
     # ranks; its one decode bucket is the latency decode's row bucket (`l64_rows`). The scheduler's groups are then the
     # `pgroups` = dp x halves (half, group) pairs, interleaved: scheduler group v is group v // halves of half
     # v % halves, so the least-loaded placement alternates halves and each half prefills its own requests' chunks.
+    # glm-agentx-uc-c32 plan 10: "pd_prefill", the prefill-only replica of a P/D layout (`pd_prefill`): it never
+    # decodes, so it loads no decode-only state (no MoE decode copy slots, no verify KDA ring or verify NEFFs); the MTP
+    # layer's DSA caches are still filled over every chunk (`mtp_fill`) for the hand-off to the decode replica; every
+    # chunk runs max(prefill_buckets) rows at every depth (the small buckets for tails, `prefill_shape`).
+    # glm-agentx-uc-c32 plan 11: "pd_decode", the P/D design's decode-only replica: the "dp" layout's decode (its MoE
+    # decode copy slots, MTP verify iterations, KDA ring) with no prefill of its own (the profile warms only verify
+    # shapes; a request's caches arrive from a prefill replica).
     decode_layout: str = "dp"
 
     @property
@@ -173,9 +180,28 @@ class EngineConfig:
 
     @property
     def dp_decode(self) -> bool:
-        """Does this layout decode (decode_layout "dp")? The latency layout decodes on its own shards (engine/l64.py),
-        so its prefill halves load no decode-only weights (the MoE shards' decode copy slots)."""
-        return self.decode_layout == "dp"
+        """Does this layout decode (decode_layout "dp", or plan 11's decode-only "pd_decode")? The latency layout decodes
+        on its own shards (engine/l64.py), so its prefill halves load no decode-only weights (the MoE shards' decode
+        copy slots)."""
+        return self.decode_layout == "dp" or self.pd_decode
+
+    @property
+    def pd_decode(self) -> bool:
+        """glm-agentx-uc-c32 plan 11: the P/D decode-only replica (decode_layout "pd_decode"): it decodes as "dp" and
+        runs no prefill step (warm-up, self-tests: verify shapes only)."""
+        return self.decode_layout == "pd_decode"
+
+    @property
+    def pd_prefill(self) -> bool:
+        """glm-agentx-uc-c32 plan 10: the prefill-only replica of a P/D layout (decode_layout "pd_prefill")."""
+        return self.decode_layout == "pd_prefill"
+
+    @property
+    def mtp_fill(self) -> bool:
+        """The MTP layer (engine/spec.py) is loaded and its DSA caches filled over every prefill chunk: with the "dp"
+        layout's verify (`dp_spec`), and on the prefill-only replica (plan 10: no verify state; the decode replica
+        reads the filled caches after the hand-off). The latency layout fills its own (engine/l64_spec.py)."""
+        return self.dp_spec or (bool(self.mtp_k) and self.pd_prefill)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -190,8 +216,10 @@ class EngineConfig:
 
     def prefill_shape(self, chunks) -> tuple[int, int]:
         """Compiled (T, C) of a prefill step whose active groups run `chunks` = [(start, n_tokens)] (shared by the
-        engine and the service scheduler, so the scheduler knows every shape it will launch)."""
-        if self.long_chunk_from:  # AgentX stage 0: two shapes only (see long_chunk_from)
+        engine and the service scheduler, so the scheduler knows every shape it will launch). Plan 10: the prefill-only
+        layout takes the branch below with long_chunk_from 0: the full chunk at every depth, a small bucket for a step
+        whose longest chunk fits one at a context bucket >= small_from_ctx."""
+        if self.long_chunk_from or self.pd_prefill:  # AgentX stage 0: two shapes only (see long_chunk_from)
             nmax = max((n for _, n in chunks), default=1)
             if self.long_prefill([s for s, _ in chunks]):
                 T = self.chunk_rows([s for s, _ in chunks])
