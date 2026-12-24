@@ -239,6 +239,59 @@ def test_c007_frontend_delays_the_arrival_not_the_send(tmp_path):
     assert (b["first"] - b["sent"]) - (a["first"] - a["sent"]) == pytest.approx(fe, rel=1e-6)  # its TTFT holds it
 
 
+# ---------------------------------------------------------------------------- each run replays its own configuration
+# Calibration 008's worker (12-22) found integration B's plan 8 (34544d51: PrefixCache keeps a host hit's entry) leaking
+# into the replays of the runs before it (j74, j96) through the live PrefixCache; the sim now binds each run's host-hit
+# rule (sim_runner.pin_host_hit; test_glm5_sim_pd.py). These guards keep the rest of each replay's service-side input
+# the measured run's own, without the corpus.
+def _replay_service_config(prof) -> str:
+    """sha256 of what a replay of `prof` takes from the live tree besides the scheduler's and the prefix cache's code
+    (Glm5SimRunner.__init__, the harness): the engine config (with the profile's MTP k, as the runner sets it: the
+    process's GLM_MTP never reaches a replay), the prefix cache's config, coalescing, the prefill deferral, the warm
+    shapes, the wave capacity, the lanes and the module constants it reads."""
+    import dataclasses
+    import hashlib
+
+    ecfg = dataclasses.replace(S.engine_config(prof=prof), mtp_k=prof.mtp_k)
+    cfg = dict(engine=ecfg.to_dict(), prefix=S.prefix_config(ecfg, prof), coalesce=S.coalesce_config(prof),
+               defer=S.prefill_defer_steps(prof), warm=S.warm_shapes(ecfg), rows=prof.rows_per_group,
+               wave_cap=prof.wave_capacity(ecfg.pgroups, prof.rows_per_group), lanes=prof.concurrency,
+               mtp_k=prof.mtp_k, replicas=prof.replicas, world=prof.world, chunk=prof.chunk, continuous=prof.continuous,
+               consts={k: getattr(S, k) for k in ("EOS_IDS", "WAVE_QUIET_S", "WAVE_CAP_S", "MTP_AL_TABLE_DEFAULT",
+                                                   "AGENTX_UC_ARENA_TOKENS", "AGENTX_UC_ARENA_CP",
+                                                   "AGENTX_UC_SPEC_BUCKETS", "CORES_PER_CHIP")})
+    return hashlib.sha256(json.dumps(cfg, sort_keys=True, default=str).encode()).hexdigest()
+
+
+# Recorded on integration E1 (ff99c16f) by calibration 008's worker, where they are each measured run's own: the
+# AGENTX_UC_C32 that main 51d52440 (j96), B 0c843099 (j75) and D1 4e5f1a40 (j95) define gives every one of these values
+# (their prefill pools start from it), and the head 629d74a9 (j74) the same with its coalescing (3, 8), which its replay
+# sets; EngineConfig fields added since (decode_layout, dsa_cp_fuse, dsa_cp_fuse_rows, expert_scales) sit at their
+# defaults, the older trees' behaviour.
+MEASURED_SERVICE_CONFIG = {"main / B / D1": "426a5bfc03e898847a4a2432e30d8b8f655f75c31cbeb42e84c554bb1afb6db2",
+                           "head 629d74a9": "532750eebc0e452f6d50e91cfced4090390b92583266f87838726f221c88ec5a"}
+
+
+def test_c007_measured_runs_take_their_own_service_configuration():
+    """A failure here means the live tree changed what the replays of j74 / j75 / j95 / j96 take from it: pin the
+    measured runs' values in sim/ (as pin_host_hit and HEAD_629D74A9_COALESCE do) before re-recording."""
+    from merlin.serving.glm5_flash.sim.cost_model import HEAD_629D74A9_COALESCE
+
+    head = R._apply_profile_overrides(PROF, {"coalesce": ":".join(map(str, HEAD_629D74A9_COALESCE))})
+    assert {"main / B / D1": _replay_service_config(PROF), "head 629d74a9": _replay_service_config(head)} == \
+        MEASURED_SERVICE_CONFIG
+
+
+def test_c007_pd_presets_replay_d1_and_b_not_the_live_e1_profiles():
+    """Integration E1 (ff99c16f) serves plan 41's backfill admission (AGENTX_UC_C32_PD_D decode_admit), plan 42's late
+    prefill-leader exchange (AGENTX_UC_PD_PREFILL late_exchange) and its 8 MiB router link; D1 (j95) and B (j75) ran
+    none of them. Their presets are the sim's own constants, whatever the live profiles say: FIFO admission, no link."""
+    for preset in ("pd_d1", "pd8_10_11_12_c24"):
+        for cal in ("006", "007"):
+            p = PD.pd_preset(preset, cal)
+            assert (p.d_admit, p.link_buf) == ("fifo", 0), (preset, cal)
+
+
 # --------------------------------------------------------------------------------- the measured runs (pinned corpus)
 J95 = dict(tput=5731.54, ttft50=5.903, ttft90=17.756, tpot50=27.156, tpot90=27.619, requests=864,
            export_ms50=736.6, written_ms50=811.1, rti_ms50=2524.0, rti_ms90=11185.1)

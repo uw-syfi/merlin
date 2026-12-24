@@ -21,7 +21,7 @@ from merlin.serving.glm5_flash.sim import measured_tables as MT
 from merlin.serving.glm5_flash.sim import pd_runner as PD
 from merlin.serving.glm5_flash.sim.cost_model import (C003C_PREFILL_MS, C003C_SPEC16_MS, C003C_VARIANTS,
                                                       PIPELINED_TO_SYNC_MS, Glm5CostConfig, Glm5CostModel)
-from merlin.serving.glm5_flash.sim.sim_runner import keep_on_host_hit
+from merlin.serving.glm5_flash.sim.sim_runner import HOST_HIT_RULES, keep_on_host_hit, pin_host_hit
 from merlin.sim.schema import StepSummary
 
 PROF = S.PROFILES["AGENTX_UC_C32"]
@@ -290,13 +290,17 @@ def _text(seed, n):
     return [rng.randrange(100, 150_000) for _ in range(n)]
 
 
-@pytest.mark.parametrize("keep", [False, True])
-def test_keep_on_host_hit_keeps_the_host_entry(keep):
-    """Plan 8's keep-on-hit is merged (glm-agentx-uc-c32 integration B): PrefixCache itself keeps a host hit's entry,
-    so the sim's keep_on_host_hit wrapper is a no-op there and both cases keep it."""
+@pytest.mark.parametrize("rule", ["live", "consume", "keep"])
+def test_host_hit_rule_is_pinned_whatever_the_live_cache_does(rule):
+    """The host-tier hit rule is the replayed run's (sim_runner.pin_host_hit), not the live PrefixCache's: "consume"
+    (before plan 8: j74, j96) forgets the hit's host entry; "keep" (plan 8, 34544d51: j75, j95) keeps it indexed and
+    most recent. This tree's PrefixCache is plan 8's ("live" keeps: the rule j74 / j96's replays took from it on
+    integration D1's tree, the leak calibration 008's worker located)."""
     c = PrefixCache(2, 64 * PAGE, 4, host_bytes=10 ** 6, page_bytes=1000, snap_bytes=100)
-    if keep:
-        keep_on_host_hit(c)
+    if rule == "keep":
+        keep_on_host_hit(c)  # (= pin_host_hit(c, True))
+    elif rule == "consume":
+        pin_host_hit(c, False)
     p = _text(71, 40000)
     d = c.admit(1, p, None, 39998, 20 * PAGE, lambda g: True)
     assert c.snapshot(d.entry, 36864) is not None
@@ -305,11 +309,63 @@ def test_keep_on_host_hit_keeps_the_host_entry(keep):
     c.take_ops()
     q = p[:36865] + _text(72, 3000)
     d2 = c.admit(2, q, None, len(q) - 2, 22 * PAGE, lambda g: True)
-    assert d2.kind == "host" and d2.r == 36864
-    # the entry stays indexed (MRU) and a later turn may reload it again (plan 8: with or without the wrapper)
-    assert len(c.hosts[0]) == 1 and c.host_used[0] > 0 and c.host_lookup(p, None, 36864)[0][0] == 36864
-    assert next(iter(c.hosts[0].values())).used == c.tick
+    assert d2.kind == "host" and d2.r == 36864 and d2.ops[-1][0] == "fill_snap"
+    if rule == "consume":  # the entry is gone: a later turn cannot reload it
+        assert not c.hosts[0] and c.host_used == [0, 0] and c.host_lookup(p, None, 36864) == []
+    else:  # the entry stays indexed (MRU) and a later turn may reload it again
+        assert len(c.hosts[0]) == 1 and c.host_used[0] > 0 and c.host_lookup(p, None, 36864)[0][0] == 36864
+        assert next(iter(c.hosts[0].values())).used == c.tick
+    assert getattr(c, "host_hit", "keep") == ("keep" if rule == "live" else rule)
     c.check()
+
+
+@pytest.mark.parametrize("rule", ["live", "consume", "keep"])
+def test_host_hit_rules_order_the_admissions_own_spills(rule):
+    """Where the two rules part: a host hit whose extent drops an idle device entry that spills, with room on the host
+    tier for one entry. "consume" forgets the hit's entry first, so the dropped entry's spill takes its bytes
+    (7205ebac); "keep" never drops the kept entry, so that spill is skipped (34544d51). One group, a 40-page arena,
+    20,000 host bytes (an 18-page entry costs 18,100)."""
+    c = PrefixCache(1, 40 * PAGE, 4, host_bytes=20_000, page_bytes=1000, snap_bytes=100)
+    if rule != "live":
+        pin_host_hit(c, rule == "keep")
+    ok = lambda g: True  # noqa: E731
+    pa, pb = _text(81, 40000), _text(82, 40000)
+    da = c.admit(1, pa, None, 39998, 20 * PAGE, ok)
+    assert c.snapshot(da.entry, 36864) is not None
+    c.release(da.entry)
+    c._evict(da.entry)  # A's prefix -> the host tier (18 pages: 18,100 B)
+    db = c.admit(2, pb, None, 39998, 22 * PAGE, ok)
+    assert c.snapshot(db.entry, 36864) is not None
+    c.release(db.entry)  # B stays idle on the device (pages 1-22 of 39)
+    c.take_ops()
+    (ha,) = c.hosts[0].values()
+    q = pa[:36865] + _text(83, 3000)
+    d = c.admit(3, q, None, len(q) - 2, 22 * PAGE, ok)  # A's next turn: a host hit that must drop B
+    assert d.kind == "host" and d.r == 36864 and not c.entries[0].get(db.entry.eid)
+    spilled = [h for h in c.hosts[0].values() if h is not ha]
+    if rule == "consume":
+        assert ha.hid not in c.hosts[0] and len(spilled) == 1 and spilled[0].valid == 36864
+        assert c.host_used[0] == spilled[0].nbytes == 18_100 and c.stats["host_spills"] == 2
+        assert c.host_lookup(pb, None, 36864)[0][0] == 36864 and c.host_lookup(pa, None, 36864) == []
+    else:
+        assert list(c.hosts[0]) == [ha.hid] and c.host_used[0] == ha.nbytes and c.stats["host_spills"] == 1
+        assert c.host_lookup(pa, None, 36864)[0][0] == 36864 and c.host_lookup(pb, None, 36864) == []
+    c.check()
+
+
+def test_runner_pins_the_replayed_runs_host_hit_rule():
+    """Glm5SimRunner (colocated) and PDSimRunner (its prefill pool) bind keep_host's rule on every replica's cache:
+    without keep_host the rule before plan 8, with it plan 8's, on this tree whose PrefixCache keeps."""
+    from merlin.serving.glm5_flash.sim.sim_runner import Glm5SimRunner
+
+    for runner, keep in ((Glm5SimRunner(PROF, _cm()), False), (Glm5SimRunner(PROF, _cm(), keep_host=True), True),
+                         (_runner(), False), (_runner(keep_host=True), True)):
+        caches = [r.sched.cache for r in runner.replicas if getattr(r.sched, "cache", None) is not None]
+        assert caches and all(c.host_bytes for c in caches)
+        assert {c.host_hit for c in caches} == {"keep" if keep else "consume"}
+        assert {c.keep_on_hit for c in caches} == {keep}
+        assert all("_place_host" in vars(c) for c in caches)  # (bound on the instance: the live method never runs)
+    assert HOST_HIT_RULES == ("consume", "keep")
 
 
 # --------------------------------------------------------------------------------------------- measured tables

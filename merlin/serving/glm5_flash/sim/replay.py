@@ -853,7 +853,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--salt", default="tree", choices=["tree", "conv"],
                     help="agentx-corpus: the prefix cache's salt per tree, or per conversation stream (calibration 004)")
     ap.add_argument("--keep-host", action="store_true",
-                    help="agentx-corpus: plan 8 keep-on-hit (a host-tier hit keeps its host entry; sim-only)")
+                    help="agentx-corpus: the replayed run's host-tier hit rule is plan 8's keep-on-hit (a host-tier "
+                         "hit keeps its host entry: integration B onwards, j75 / j95); without it the rule before plan "
+                         "8 (the hit consumes the entry: the head j74, main j96). The sim binds the rule itself "
+                         "(sim_runner.pin_host_hit), whatever the live tree's PrefixCache does")
     ap.add_argument("--deployment", default="colocated", choices=["colocated", "pd"],
                     help="agentx-corpus: the profile's colocated replicas, or 8P:8D prefill / decode pools (pd_runner)")
     ap.add_argument("--pd-preset", default="proto", choices=["proto"] + list(LADDER),

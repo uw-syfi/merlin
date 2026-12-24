@@ -28,8 +28,9 @@ tokens per request (they shift the 256-token block boundaries the route table ha
 Options (glm-agentx-uc-c32 plan 13): deployment "colocated" (the profile's replicas, `Glm5SimRunner`) or "pd" (one
 prefill pool and one decode pool, `pd_runner.PDSimRunner` with a `PDConfig`); salt "tree" (the prefix cache's salt is the
 tree: every stream of a tree shares its prefixes) or "conv" (one salt per conversation stream, (tree, stream): the
-corpus' streams share no KV, the salting that reproduces j16, calibration 003c and runs/c32-miss-j31); keep_host (plan 8
-keep-on-hit, `sim_runner.keep_on_host_hit`). `progress_s`: the window's cumulative tok/s/chip at these times too (a
+corpus' streams share no KV, the salting that reproduces j16, calibration 003c and runs/c32-miss-j31); keep_host: the
+replayed run's host-tier hit rule (`sim_runner.pin_host_hit`), plan 8's keep-on-hit (integration B onwards) or, without
+it, the consume rule of every run before plan 8. `progress_s`: the window's cumulative tok/s/chip at these times too (a
 measured run's progress lines report its harness's running totals at their block times, e.g. j16's rt).
 Calibration 006 (j74 / j75): `primer_order` (the service's arrival order of the primers sent at once: "lane", "length"
 = shortest prompt first as the client delivers them, or a measured run's order, `primer_order_of`) and `phase_duration`
