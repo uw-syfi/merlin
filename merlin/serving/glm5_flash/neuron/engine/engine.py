@@ -934,6 +934,7 @@ class Engine:
         dsa.set_cp_fuse(int(getattr(ecfg, "dsa_cp_fuse", 0) or 0) if cp > 1 else 0,  # issue #21 (the profile's level)
                         rows=tuple((B, ecfg.spec_n) for B in getattr(ecfg, "dsa_cp_fuse_rows", ()) or ()) if cp > 1
                         else ())  # plan 9 step 3: the profile's multi-request verify sites at level 2
+        moe.set_decode_local(getattr(ecfg, "moe_local", "") or "")  # plan 38: the profile's item-local decode MoE
         if ecfg.arena_tokens:  # plan 7: the served union / fused-front arena prefill kernels (none without an arena)
             dsa.prefill_long_kernels()
         self.cp = cp

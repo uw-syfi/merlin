@@ -267,9 +267,11 @@ def _replay_service_config(prof) -> str:
 # AGENTX_UC_C32 that main 51d52440 (j96), B 0c843099 (j75) and D1 4e5f1a40 (j95) define gives every one of these values
 # (their prefill pools start from it), and the head 629d74a9 (j74) the same with its coalescing (3, 8), which its replay
 # sets; EngineConfig fields added since (decode_layout, dsa_cp_fuse, dsa_cp_fuse_rows, expert_scales) sit at their
-# defaults, the older trees' behaviour.
-MEASURED_SERVICE_CONFIG = {"main / B / D1": "426a5bfc03e898847a4a2432e30d8b8f655f75c31cbeb42e84c554bb1afb6db2",
-                           "head 629d74a9": "532750eebc0e452f6d50e91cfced4090390b92583266f87838726f221c88ec5a"}
+# defaults, the older trees' behaviour. Re-recorded on integration E2 (plan 51) for plan 38's EngineConfig.moe_local
+# (21e5d272), added at its default "" (the M <= 128 decode MoE body; only AGENTX_UC_C32_PD_D sets "a"): the hashed
+# dicts differ from E1's in /engine/moe_local alone (E1's 426a5bfc... / 532750ee...), and the sim never reads it.
+MEASURED_SERVICE_CONFIG = {"main / B / D1": "03797ec91f92f90690ddb89e355dc7a772c2b2e86af196bef787f9eac96c9501",
+                           "head 629d74a9": "3a8acc5402304c0c0c9568e74d14fc3af6dc507df03d259a18c6976bc227e542"}
 
 
 def test_c007_measured_runs_take_their_own_service_configuration():

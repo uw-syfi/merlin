@@ -37,6 +37,14 @@ Tests (each once per rank; rel err vs the CPU fp32 torch reference <= TOL = 2e-2
                     padded control (the same rows padded to 128 with validity 0); every row's partial must be bit
                     for bit the control's (else inf), and the native partial within TOL of the fp32 reference
                     (`moe_native_check`).
+                    glm-agentx-uc-c32 plan 38 (a profile with an item-local decode MoE, Profile.moe_local: the decode
+                    pool AGENTX_UC_C32_PD_D, form "a"), under moe_m64's codes after the native cases: moe_m<M>_local at
+                    each such verify width and at M 128 runs the served routed path (the item-local kernel; the
+                    served `moe.DECODE_LOCAL` must be the config's form, else inf) against the M <= 128 body on the
+                    same rows and routing: form "a" every element bit for bit (else inf; form "b" the frozen lines
+                    1e-6 and the fp32 reference x 1.01 + 1e-7), and within TOL of the fp32 reference
+                    (`moe_local_check`). A group with these cases gets LOCAL_TIMEOUT_SCALE x its watchdog (their
+                    cold regions).
   dsa_b8, dsa_b16   DSA decode with the pooled-key cache at B = 8 (7 rows + 1 padded row) / 16 rows (layer 3, this
                     rank's TP head shard) at C = cmax over contexts of 2100-9100 tokens (exact top-512 live), half the
                     rows at pool-completing positions (pos % 4 == 3) whose cached pool holds garbage before the step.
@@ -766,11 +774,13 @@ def run(cases: list[Case], log, progress=None, timeout_s: float = TIMEOUT_S, exi
     out = []
     dog = _Watchdog(log, exit)
     cur = None
+    local_tests = {c.test for c in cases if is_local_case(c.name)}  # plan 38: groups with item-local cases
     try:
         for case in cases:
             if case.test != cur:
                 cur = case.test
-                dog.arm(cur, timeout_s * TEST_TIMEOUT_SCALE.get(cur, 1.0))
+                dog.arm(cur, timeout_s * TEST_TIMEOUT_SCALE.get(cur, 1.0)
+                        * (LOCAL_TIMEOUT_SCALE if cur in local_tests else 1.0))
             if release is not None:
                 release()
             t0 = time.monotonic()
@@ -991,6 +1001,64 @@ def moe_native_check(y_nat, y_pad, y_ref) -> tuple[float, dict]:
         rows = [int(r) for r in (y_nat.view(torch.int32) != y_pad.view(torch.int32)).any(1).nonzero().view(-1)]
     info = dict(bitwise=bit, rows_differ=rows, rel_vs_fp32=_rel(y_nat, y_ref), pad_rel_vs_fp32=_rel(y_pad, y_ref))
     return (info["rel_vs_fp32"] if bit else float("inf")), info
+
+
+def _moe_fused_parent_region(x, keep, w):
+    """glm-agentx-uc-c32 plan 38: `_moe_fused_region` on the M <= 128 body (`moe.routed_fp8_active_fused` local "",
+    the item-local form's parent) as one region (moe_m<M>_local's reference)."""
+    from merlin.serving.glm5_flash.neuron.ops import moe
+
+    return moe.routed_fp8_active_fused(x, w, keep, local="").contiguous()
+
+
+def _moe_parent_region(x, aff, w):
+    """Plan 38: `_moe_region` on the M <= 128 body (`moe.routed_fp8_active` local "") as one region (a shard without
+    the decode copies)."""
+    from merlin.serving.glm5_flash.neuron.ops import moe
+
+    return moe.routed_fp8_active(x, aff, w, local="").contiguous()
+
+
+LOCAL_TOL_B = 1e-6  # plan 38 form "b": max |y_local - y_parent| / max |y_parent| (the lead's frozen line, 12-22 16:20Z)
+LOCAL_REF_X, LOCAL_REF_ADD = 1.01, 1e-7  # form "b": the fp32-reference error <= the parent's x 1.01 + 1e-7
+LOCAL_TIMEOUT_SCALE = 2.0  # plan 38: a test group holding moe_m<M>_local cases (their cold item-local and parent
+#   regions at M 96 / 128 beside the group's own: PD_D) gets this many TIMEOUT_S (`run`)
+
+
+def is_local_case(name: str) -> bool:
+    """Plan 38: is `name` an item-local decode MoE case (moe_m<M>_local)?"""
+    head, _, m = name.partition("_m")
+    return head == "moe" and m.endswith("_local") and m[:-len("_local")].isdigit()
+
+
+def moe_local_check(y_loc, y_par, y_ref, form: str) -> tuple[float, dict]:
+    """glm-agentx-uc-c32 plan 38 (moe_m<M>_local): the served routed path with the item-local decode kernel (form "a" /
+    "b", `moe.DECODE_LOCAL`) against its parent, the M <= 128 body, on the same rows and routing -> (score, info): the
+    local call's rel err vs the fp32 reference when its line holds, else inf (the moe test's exit code). Form "a":
+    every element bit for bit the parent's (raw bytes). Form "b" (the lead's frozen lines): max |y_loc - y_par| /
+    max |y_par| <= LOCAL_TOL_B and the fp32-reference error <= the parent's x LOCAL_REF_X + LOCAL_REF_ADD."""
+    import torch
+
+    y_loc, y_par = y_loc.detach().cpu().contiguous(), y_par.detach().cpu().contiguous()
+    bit = bits_equal(y_loc, y_par)
+    rows, maxrel = None, None
+    same = y_loc.shape == y_par.shape and y_loc.dtype == y_par.dtype == torch.float32
+    if not bit and same:
+        rows = [int(r) for r in (y_loc.view(torch.int32) != y_par.view(torch.int32)).any(1).nonzero().view(-1)]
+    if same:
+        den = float(y_par.abs().max())
+        maxrel = float((y_loc - y_par).abs().max()) / den if den > 0 else (0.0 if bit else float("inf"))
+    info = dict(form=form, bitwise=bit, rows_differ=rows, maxrel_vs_parent=maxrel, rel_vs_fp32=_rel(y_loc, y_ref),
+                parent_rel_vs_fp32=_rel(y_par, y_ref))
+    if form == "a":
+        ok = bit
+    elif form == "b":
+        ok = (maxrel is not None and maxrel <= LOCAL_TOL_B
+              and info["rel_vs_fp32"] <= LOCAL_REF_X * info["parent_rel_vs_fp32"] + LOCAL_REF_ADD)
+    else:
+        ok = False  # an unknown form fails closed
+    info["ok"] = bool(ok)
+    return (info["rel_vs_fp32"] if ok else float("inf")), info
 
 
 def stack_slot_weights(w):
@@ -1983,7 +2051,47 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
     fused_fn = compile_fn(_moe_fused_region)  # plan 4: the production 12-slot routed path (moe_m32/m64_router)
     fused_pad_fn = compile_fn(_moe_fused_pad_region)  # glm-agentx-uc-c32 plan 34: its padded control (moe_m96_native)
     moe_pad_fn = compile_fn(_moe_pad_region)  # plan 34: the routed kernel's padded control (shards without copies)
+    local = getattr(eng.ecfg, "moe_local", "") or ""  # plan 38: the profile's item-local decode MoE ("" off)
+    if local:  # its parent, the M <= 128 body (moe_m<M>_local's reference)
+        fused_parent_fn, moe_parent_fn = compile_fn(_moe_fused_parent_region), compile_fn(_moe_parent_region)
     cases = []
+
+    def moe_local_case(M: int):
+        """glm-agentx-uc-c32 plan 38: the served routed path at M rows (64 < M <= 128) with the profile's item-local
+        decode kernel (`moe.DECODE_LOCAL`, which must be the engine config's form) against the M <= 128 body on the
+        same rows and routing (`moe_local_check`: bitwise for form "a"), and against the fp32 reference. A shard with
+        the decode copies: the fused path (the routing kernel's owner form, `route_keep` rows invalid), the reference
+        on the routing kernel's own owned affinities; else the routed kernel on the layer router's affinities."""
+        def fn():
+            if moe.DECODE_LOCAL != local:  # the served dispatch is not the profile's form: fail closed
+                log(f"selftest moe M={M} item-local: served moe.DECODE_LOCAL {moe.DECODE_LOCAL!r} != the engine "
+                    f"config's moe_local {local!r}")
+                return float("inf")
+            x = _normed_rows(M, moe.HIDDEN, seed=7000 + M, norm_w=norm_w)
+            if moe.owner_on(wd_ffn) and moe.ROUTE_KERNEL and "gate_kpx" in wd_ffn:
+                keep = route_keep(M).to(dev)
+                y_loc = fused_fn(x.to(dev), keep, wd_ffn).cpu()
+                y_par = fused_parent_fn(x.to(dev), keep, wd_ffn).cpu()
+                aff = [o.cpu() for o in route_fn(x.to(dev), keep, wd_ffn)][6]  # the kernel's owned 12-slot weights
+                ref, path = moe_reference(x, stack_slot_weights(w_ffn), aff), "fused 12-slot routed path"
+            else:
+                wts, ids = moe.router(x, w_ffn)
+                aff = PL.python_affinities(wts, ids, LAYER, rank)
+                y_loc = moe_fn(x.to(dev), aff.to(dev), wd_ffn).cpu()
+                y_par = moe_parent_fn(x.to(dev), aff.to(dev), wd_ffn).cpu()
+                ref, path = moe_reference(x, w_ffn, aff), "routed kernel"
+            score, info = moe_local_check(y_loc, y_par, ref, local)
+            n_items = int(moe.row_items(aff, moe.item_rows(M))[4])
+            log(f"selftest moe M={M} item-local form {local} vs the M <= 128 body ({path}, {n_items} work items): "
+                f"bitwise {info['bitwise']}, max rel {info['maxrel_vs_parent']}, local vs fp32 "
+                f"{info['rel_vs_fp32']:.3e}, parent vs fp32 {info['parent_rel_vs_fp32']:.3e}, line ok {info['ok']}")
+            if not info["ok"]:
+                r = (info["rows_differ"] or [0])[0]
+                log(f"  rows differing {info['rows_differ']}; row {r} local {y_loc[r].flatten()[:8].tolist()}")
+                log(f"  row {r} parent {y_par[r].flatten()[:8].tolist()}")
+            return score
+
+        return fn
 
     def moe_native_case(M: int):
         """glm-agentx-uc-c32 plan 34: the served routed path at M rows (64 < M < 128) natively against plan 11's padded
@@ -2083,6 +2191,9 @@ def device_cases(eng, rank: int, world: int, log, compile_fn=None) -> list[Case]
             cases.append(Case(f"moe_m{M}_{routing}", "moe_m64", moe_case(M, routing)))
         # plan 34: that width runs natively (ceil PSUM splits); bitwise its padded 128-row control, + the fp32 line
         cases.append(Case(f"moe_m{M}_native", "moe_m64", moe_native_case(M)))
+    if local:  # plan 38: the item-local form at those widths and at M 128, against the M <= 128 body, + the fp32 line
+        for M in sorted({m for m in spec_ms if moe.BLOCK_MAX_M < m < moe.ACTIVE_MAX_M} | {moe.ACTIVE_MAX_M}):
+            cases.append(Case(f"moe_m{M}_local", "moe_m64", moe_local_case(M)))
 
     # the self-test's own host pools (never the engine's): at least 17 slots (B 16 cases + scratch), whatever the
     # profile's request slots (AgentX stage 0: 5); cmax: the retained per-slot DSA cases' cache length

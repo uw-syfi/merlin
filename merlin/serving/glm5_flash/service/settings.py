@@ -180,6 +180,12 @@ class Profile:
     # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
     # per-channel prefill (`moe_fp8_prefill_iprbw`) and decode (`moe_fp8_rows_tkg_m128_pc`) kernels
     expert_scales: str = "block"
+    # glm-agentx-uc-c32 plan 38: the routed decode MoE's item-local down projection at 64 < M <= 128 gathered rows
+    # (EngineConfig.moe_local -> moe.DECODE_LOCAL; `moe_fp8_loc_nki`): "a" = bitwise the M <= 128 body (each work item's
+    # down matmuls and scale-accumulates on its <= 16 rows instead of all M; acc_y's values at the item's rows gathered
+    # first, accumulated in the served order, written back); "b" = each item's I-block partials summed before one add;
+    # "" = the M <= 128 body. Startup self-test cases moe_m<M>_local check it against that body (selftest.py).
+    moe_local: str = ""
     # glm-agentx-uc-c32 plan 15: a two-pool P/D deployment (service/pd_router.py): the PROFILES names of its prefill
     # pool's and its decode pool's engine profiles, each one `world`-rank pool (replicas = 2 pools); () = colocated
     pd: tuple[str, ...] = ()
@@ -422,11 +428,15 @@ AGENTX_UC_PD_D_CP_FUSE_ROWS = (16, 24)
 # seeds 43-49, paired against D1's FIFO): +1.85 +- 0.39% tok/s/chip (median +1.92%, 11/11 up), TTFT p90 14.3 -> 13.1 s,
 # the deep (> 500k) turns' longest decode-queue wait in the window 21.9 -> 12.2 s (medians over the samples).
 AGENTX_UC_PD_D_ADMIT = "backfill"
+# glm-agentx-uc-c32 plan 38: D's 24-row verify (M 96 gathered rows: 4 DP groups x 6 requests x 4 rows; the MTP layer's
+# draft passes too) runs the routed MoE's item-local down projection, form "a" (bitwise the M <= 128 body: startup
+# self-test cases moe_m96_local / moe_m128_local); the 16-row verify (M 64) keeps the served M <= 64 kernel. Only D.
+AGENTX_UC_PD_D_MOE_LOCAL = "a"
 PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGENTX_UC_C32_PD_D", numa_place=True,
                                          spec_rows=(16, 24), rows_per_group=AGENTX_UC_PD_D_SEATS,
                                          slots=AGENTX_UC_PD_D_SEATS + 1, dsa_cp_fuse=AGENTX_UC_PD_D_CP_FUSE,
                                          dsa_cp_fuse_rows=AGENTX_UC_PD_D_CP_FUSE_ROWS,
-                                         decode_admit=AGENTX_UC_PD_D_ADMIT)
+                                         decode_admit=AGENTX_UC_PD_D_ADMIT, moe_local=AGENTX_UC_PD_D_MOE_LOCAL)
 PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
 PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
@@ -692,7 +702,8 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         dsa_cp_fuse_rows=tuple(prof.dsa_cp_fuse_rows) if prof.arena_tokens and prof.arena_cp > 1
                         and prof.dsa_cp_fuse >= 2 and MTP_K == 3 else (),  # plan 9 step 3 (k 3: the self-tested blocks)
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
-                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales, **l64)
+                        small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales,
+                        moe_local=prof.moe_local, **l64)  # plan 38: the item-local decode MoE (PD_D: "a")
 
 
 def dtype(prof: Profile | None = None) -> str:

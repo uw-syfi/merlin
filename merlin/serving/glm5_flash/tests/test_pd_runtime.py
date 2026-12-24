@@ -72,6 +72,8 @@ def test_two_pool_profile_beside_the_colocated_one():
     assert p == dataclasses.replace(S.PROFILES["AGENTX_UC_PD_PREFILL"], name=PP, numa_place=True,
                                     arena_tokens=156 * 2048)
     assert p.decode_layout == "pd_prefill" and (p.slots, p.rows_per_group, p.kda_snaps) == (9, 8, 16)
+    assert d.moe_local == "a" and p.moe_local == colo.moe_local == ""  # plan 38: D's item-local decode MoE (form a)
+    d = dataclasses.replace(d, moe_local="")  # (the rest of D: plan 11's replica as below)
     assert d == dataclasses.replace(S.PROFILES["AGENTX_UC_C32_D"], name=PDD, numa_place=True, spec_rows=(16, 24),
                                     rows_per_group=6, slots=7,
                                     dsa_cp_fuse=3, dsa_cp_fuse_rows=(16, 24),  # (plan 9 step 3: fuse 2)

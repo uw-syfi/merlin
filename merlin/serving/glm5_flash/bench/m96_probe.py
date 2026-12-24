@@ -1,10 +1,13 @@
-"""glm-agentx-uc-c32 plan 34, step 1 (one LNC2 core, a world of 1, no collective): on-device timing of the decode pool's
-routed kernel natively at M 96 (`moe_fp8_m128_nki.moe_fp8_rows_tkg_m128` with plan 34's ceil PSUM splits) against the
-parent's served form (the same work items padded to 128 kernel rows), on real layer-3 and layer-44 weights of the
-critical rank's 13-row stack (decode copies) and the owner rule's tables on generic text; M 64 (the M <= 64 kernel, its
-own steps) is the control.
+"""glm-agentx-uc-c32 plan 38, step 1 (one LNC2 core, a world of 1, no collective): on-device numerics and timing of the
+decode pool's routed kernel at M 96 with an ITEM-LOCAL down projection (`moe_fp8_loc_nki`: form (a)
+`moe_fp8_rows_tkg_loc_a`, bitwise; form (b) `moe_fp8_rows_tkg_loc_b`, each item's I-block partials summed first)
+against the served native M 96 (`moe_fp8_m128_nki.moe_fp8_rows_tkg_m128`, plan 34), on real layer-3 and layer-44
+weights of the critical rank's 13-row stack (decode copies) and the owner rule's tables on generic text; M 64 (the
+served M <= 64 kernel, its own steps) is the control. Plan 34's step 1 (j84, commit 7da41633) ran this file's previous
+form: the same rows, tables, weights, chain statistic and job-4 gate; its arm P128 (the padded form, no longer served)
+and the fused-path check are gone, L96a / L96b and their numerics lines are new.
 
-    python -m merlin.serving.glm5_flash.bench.m96_probe --out DIR [--not-before HH:MM] [--rounds 4]
+    python -m merlin.serving.glm5_flash.bench.m96_probe --out DIR [--rounds 4] [--not-before EPOCH_S]
 
 Rows, per MoE layer of LAYERS (3, 44) and M (96; 64 the control), STEPS = 8 steps of M rows (plan 21 step 1's j62 rows):
   ids     the top-8 expert ids of the served engine's decode on generic natural text (glm5-trn2 plan 4 job j8, set
@@ -15,44 +18,44 @@ Rows, per MoE layer of LAYERS (3, 44) and M (96; 64 the control), STEPS = 8 step
   tables  the owner rule (`moe_placement.owner_reference`: the routing kernel's owner stage, which `moe.owner_audit`
           checks bit for bit) -> the step's critical rank (the largest load, the lowest id on ties) -> its owned decode
           slots (`owned_slots`) -> `moe.row_items` / `first_item_expert` over its 12 decode slots on the 13-row stack
-          (the routing kernel's tables, `moe.route_audit`): N96 / N64 on their own rows; P128 the same items with the
-          gather / scatter columns widened to 128 rows (m_kernel PAD_ROWS: the parent's `moe.kernel_rows` padding);
+          (the routing kernel's tables, `moe.route_audit`); every M 96 arm runs the same tables;
   weights `moe.shard_ffn(decode_copies=True)` of each step's critical rank (the D pool's shard) on the core.
-Arms, each the routed kernel alone in a compiled region (`moe._active_kernel`; the routing is not timed):
-  N96   M 96 natively (this commit: TS = SS = 2, M 128's down windows);
-  P128  the parent's served form: the same M 96 items on 128 kernel rows (32 zero rows in no work item);
-  N64   the control: `moe_fp8_rows_tkg` (the M <= 64 kernel, unchanged) at M 64 on its own steps.
-Checks first (safeguard 1; on a failure both sides are printed and recorded and the probe exits 3 before any timing):
-  bitwise  (the frozen line) every M 96 step of both layers: N96's partials [2, H, 96] bit for bit P128's on the 96
-           rows (raw bytes); and the served fused path (`moe.routed_fp8_active_fused`: the routing kernel's owner form +
-           the routed kernel) natively vs padded (m_kernel PAD_ROWS) on 96 normed rows with `selftest.route_keep`
-           validity, on each layer's first critical rank, through `selftest.moe_native_check`;
-  fp32     N96 and N64 on their first step and the fused path vs the fp32 CPU reference (`selftest.moe_reference`, exact
-           block dequant) of the rank's owned pairs, <= TOL_REF;
-  repeat   N96 twice on the same inputs: bit for bit;
-  items    every step: the native tables' item count = the owner rule's load of the critical rank.
+Arms, each the routed kernel alone in a compiled region (the routing is not timed):
+  N96   the served native M 96 (`moe._active_kernel(w, 96)`, unchanged);
+  L96a  form (a) on the same work items; L96b  form (b) on the same work items;
+  N64   the control: the served M <= 64 kernel (`moe._active_kernel(w, 64)`, unchanged) at M 64 on its own steps.
+Checks first (safeguard 1; the numerics lines are frozen; on a failure both sides are printed and recorded; a form that
+fails its line is KILLED and never timed; a common-check failure, or both forms killed, exits 3 before any timing):
+  (a)      every M 96 step of both layers: L96a's partials [2, H, 96] bit for bit N96's (raw bytes; every row is real);
+  (b)      per layer, max over its steps of max |y_b - y_n| / max |y_n| <= TOL_B (1e-6; y = the two programs' fp32 sum,
+           the kernel's result as the caller consumes it), and on every step L96b's fp32-reference error
+           (`selftest._rel` against `selftest.moe_reference` of the rank's owned pairs) <= N96's x REF_X + REF_ADD
+           (1.01, 1e-7); the parts-level max, the rows that differ and the rows met by several items are recorded;
+  common   repeat calls bit for bit (N96, L96a, L96b on step 0 and N64 on its step 0, each layer); items = the owner
+           load on every step; N96 and N64 vs fp32 <= TOL_REF (j84's); the NKI compile-cache salts of the served and new
+           entries (`nki_cache_key.source_salt`) are recorded (N64 / N96 are the served kernel objects, unchanged).
 Timing (no profiler, no NTFF, no DGE notifications; host wall clock), j62's: per step WARM launches, then N_BEST waited
 launches (the fastest: best) and N_CHAIN chains of CHAIN_K back-to-back launches waited once (the fastest chain /
-CHAIN_K: chain). ROUNDS rounds; per round and layer the windows ROUND_ORDER (even rounds N64 P128 N96 N96 P128 N64, odd
-rounds N64 N96 P128 P128 N96 N64), each window all STEPS steps of its arm.
+CHAIN_K: chain). ROUNDS rounds; per round and layer the windows of `round_order` (both forms: even rounds N64 N96 L96a
+L96b L96b L96a N96 N64, odd rounds N64 L96b L96a N96 N96 L96a L96b N64; passing forms only), each window all STEPS
+steps.
 Validity (frozen, the job-4 gate): a window is VALID iff its gate sample, the outside load (host /proc/stat
 user+nice+system+steal minus the job container's cgroup cpu.stat usage) over the last 2 whole 1 s sampler intervals
 taken with the job idle before it, is <= --valid-cores (1.0) CPU (the sampler off the agents' cap 25-28,121-124);
-NOT_COMPUTABLE (not valid) if unreadable; the gate waits 10 s at a time while above the line (--quiet-wait-s in all,
-then the windows run and their samples mark them); the covering seconds are reported only; a round is VALID iff all of
-its windows are. No timed window before --not-before.
-Statistic (frozen before data): per (round, layer, arm) and step, the better (min) of the arm's two chain values in the
-round; the arm's per-layer value = the mean over the STEPS steps; the round's paired delta per layer = P128 - N96 (us),
-the round's delta = the mean over the two layers; governing = the median over the VALID rounds of the round delta.
+NOT_COMPUTABLE (not valid) if unreadable; the gate waits 10 s at a time while above the line (--quiet-wait-s per round,
+then the windows run and their samples mark them INVALID); the covering seconds are reported only; a round is VALID iff
+all of its windows are. No timed window before --not-before (epoch seconds).
+Statistic (frozen before data, j84's): per (round, layer, arm) and step, the better (min) of the arm's two chain values
+in the round; the arm's per-layer value = the mean over the STEPS steps; the round's paired delta per form and layer =
+N96 - L96x (us), the round's delta = the mean over the two layers; governing = the median over the VALID rounds.
 Reported: best-of-N, N64, each arm's per-layer value, per-layer deltas and per item of the critical rank, the governing
-value x 42 MoE layers (the 24-row verify iteration's main layers; arithmetic, the MTP layer not counted).
-Lines (plan 34, frozen by the lead 2026-12-21 ~20:50Z, before data):
-  BITWISE  any difference in the bitwise checks: KILL (nothing is timed);
-  GO       governing >= GO_US (90 us per layer) with >= 2 VALID rounds;
-  KILL     governing < KILL_US (45 us);
+value x 42 MoE layers and x 45 (+ the MTP layer's 3 draft passes; arithmetic).
+Lines (plan 38, frozen by the lead 2026-12-22 16:20Z, before any build), per form that passes its numerics:
+  GO       governing >= GO_US (100 us per layer) with >= 2 VALID rounds;
+  KILL     governing < KILL_US (50 us);
   PARTIAL  in between (the lead decides); fewer than 2 VALID rounds: NOT EVALUATED.
 Information (no line, after the rounds while time allows): layer 3's first critical rank with synthetic tables of 5 / 7
-/ 9 items (16 rows each) at M 96, N96 vs P128 in one ABBA round, gated as above: each form's per-item slope.
+/ 9 items (16 rows each) at M 96, N96 and the timed forms in one ABBA round, gated as above: each form's per-item slope.
 --dry (CPU only, the NKI simulator, uncompiled regions; plumbing): one step per (layer, M), the checks on real weights,
 then the timing loop and the report on a stand-in kernel (no number from it is a measurement).
 Writes DIR/summary.json (records, checks, windows, rounds, the statistic and lines, health before / after),
@@ -80,26 +83,43 @@ MOD = "merlin.serving.glm5_flash.bench.m96_probe"
 ROOT = str(Path(__file__).resolve().parents[4])
 DATA = Path(__file__).with_name("data") / "plan21_generic_routing.npz"
 WORLD = 32  # the decode-only replica's EP ranks (the owner rule's world); this probe runs one rank's kernels
-LAYERS = (3, 44)  # the first MoE layer and the last main-model one (j45 / j51 / j62's layers)
-M_NAT, M_PAD, M_CTL = 96, 128, 64  # the 24-row verify's rows natively, padded (the parent), the 16-row control
-ARMS = ("N96", "P128", "N64")
+LAYERS = (3, 44)  # the first MoE layer and the last main-model one (j45 / j51 / j62 / j84's layers)
+M_NAT, M_CTL = 96, 64  # the 24-row verify's rows, the 16-row control
+FORMS = ("L96a", "L96b")
+ARMS = ("N96",) + FORMS + ("N64",)
 STEPS = 8
 WARM, N_BEST, N_CHAIN, CHAIN_K = 3, 10, 3, 8  # j62's
 SEED = 2100  # j62's row seeds
-TOL_REF = 1e-2  # the served kernel vs the fp32 reference of the owned pairs (j62's TOL_OWN; measured ~5e-5)
+TOL_REF = 1e-2  # the served kernels vs the fp32 reference of the owned pairs (j84's; measured 2e-5 / 5e-6)
+TOL_B = 1e-6  # plan 38's frozen line: max |L96b - N96| / max |N96| per layer
+REF_X, REF_ADD = 1.01, 1e-7  # plan 38's frozen line: L96b's fp32-reference error <= N96's x 1.01 + 1e-7
 ROUNDS = 4
-ROUND_ORDER = (("N64", "P128", "N96", "N96", "P128", "N64"), ("N64", "N96", "P128", "P128", "N96", "N64"))
-GO_US, KILL_US = 90.0, 45.0  # the frozen lines: P128 - N96 per layer (us)
+GO_US, KILL_US = 100.0, 50.0  # the frozen lines: N96 - L96 per layer (us)
 MIN_VALID_ROUNDS = 2
 MOE_LAYERS_PER_ITER = 42  # main-model MoE layers (3 .. 44) of a verify iteration
+MTP_PASSES = 3  # the MTP layer's draft passes per 24-row iteration (the same kernel at M 96; plan 38's x 45)
 SWEEP_ITEMS = (5, 7, 9)
-SWEEP_ORDER = ("P128", "N96", "N96", "P128")
-COMM_PORT = 61900
+COMM_PORT = 61938  # plan 38's job (j84: 61900); the job's NEURON_RT_ROOT_COMM_ID wins when set
 GATE_N = 2  # job 4: whole 1 s sampler intervals in a gate sample, the job idle
 GATE_POLL_S = 10.0
 # the brief's device health table (hw_error_event, unhealthy_components); neuron0 / 3: stale fabric_error (12-21)
 EXPECT_HEALTH = {0: ("5", "fabric_error"), 3: ("5", "fabric_error"), 10: ("2", ""), 14: ("2", ""), 15: ("2", "")}
 T0 = time.time()
+
+
+def _make_loc(bitwise: bool):
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from merlin.serving.glm5_flash.neuron.ops import moe_fp8_loc_nki as L
+    except ImportError:  # CPU-only host without nki / libtorch_neuronx_lite
+        return None
+    return wrap_nki(nki.jit(L.moe_fp8_rows_tkg_loc_a if bitwise else L.moe_fp8_rows_tkg_loc_b))
+
+
+# built at import time (as moe's kernels: an nki.jit defined while dynamo traces fails)
+LOC = {"L96a": _make_loc(True), "L96b": _make_loc(False)}
 
 
 def expected_health(d: int) -> dict:
@@ -136,8 +156,7 @@ def step_rows(L: int, M: int, b: int, norm_w, gen_ids):
 
 def owner_tables(ids, wts, L: int, M: int, rank: int | None = None) -> dict:
     """The step's owner choice -> the critical rank (largest load, lowest id on ties; `rank` overrides), its owned
-    decode-slot affinities aff12 [M, 12], its tables natively (M rows) and padded (PAD_ROWS rows, M 96 only), the
-    owner rule's loads and the rank's item count."""
+    decode-slot affinities aff12 [M, 12], its tables (M rows), the owner rule's loads and the rank's item count."""
     import torch
 
     from merlin.serving.glm5_flash.neuron.ops import moe
@@ -156,14 +175,13 @@ def owner_tables(ids, wts, L: int, M: int, rank: int | None = None) -> dict:
     rows = PL.decode_slot_rows()
     e_first = moe.first_item_expert(aff12, Tb, rows)
     nat = moe.row_items(aff12, Tb, rows=rows) + (e_first,)
-    pad = moe.row_items(aff12, Tb, rows=rows, m_kernel=moe.PAD_ROWS) + (e_first,) if M == M_NAT else None
-    return dict(rank=rank, aff12=aff12, tables=nat, tables_pad=pad, load=load, items=int(nat[4].item()),
+    return dict(rank=rank, aff12=aff12, tables=nat, load=load, items=int(nat[4].item()),
                 moves=[int(sum(g)) for g in moved])
 
 
 def sweep_tables(k: int, M: int = M_NAT, seed: int = 3400) -> dict:
     """Synthetic aff12 [M, 12] with k work items: decode slots 0 .. k-1 each routed from exactly 16 rows (rows 16 j ..
-    16 j + 15 mod M), seeded weights in [0.1, 1.1) -> aff12 and its tables natively and padded."""
+    16 j + 15 mod M), seeded weights in [0.1, 1.1) -> aff12 and its tables."""
     import torch
 
     from merlin.serving.glm5_flash.neuron.ops import moe
@@ -176,8 +194,24 @@ def sweep_tables(k: int, M: int = M_NAT, seed: int = 3400) -> dict:
         aff12[rows, j] = torch.rand(16, generator=g) + 0.1
     Tb, rws = moe.item_rows(M), PL.decode_slot_rows()
     e_first = moe.first_item_expert(aff12, Tb, rws)
-    return dict(aff12=aff12, items=k, tables=moe.row_items(aff12, Tb, rows=rws) + (e_first,),
-                tables_pad=moe.row_items(aff12, Tb, rows=rws, m_kernel=moe.PAD_ROWS) + (e_first,))
+    return dict(aff12=aff12, items=k, tables=moe.row_items(aff12, Tb, rows=rws) + (e_first,))
+
+
+def round_order(forms, rnd: int) -> list:
+    """The windows of one round and layer: ABBA around N96 for the timed forms, the control at both ends."""
+    forms = list(forms)
+    if rnd % 2 == 0:
+        return ["N64", "N96"] + forms + forms[::-1] + ["N96", "N64"]
+    return ["N64"] + forms[::-1] + ["N96", "N96"] + forms + ["N64"]
+
+
+def numerics_b(steps: list) -> dict:
+    """Form (b)'s frozen lines on one layer's per-step records: max |y_b - y_n| / max |y_n| <= TOL_B (the max over the
+    steps) and, on every step, the fp32-reference error <= N96's x REF_X + REF_ADD."""
+    mx = max(s["b_maxrel_y"] for s in steps)
+    ref_ok = all(s["l96b_vs_fp32"] <= REF_X * s["n96_vs_fp32"] + REF_ADD for s in steps)
+    return dict(maxrel=mx, maxrel_ok=mx <= TOL_B, ref_ok=ref_ok, ok=mx <= TOL_B and ref_ok,
+                ref_margin_min=min(REF_X * s["n96_vs_fp32"] + REF_ADD - s["l96b_vs_fp32"] for s in steps))
 
 
 def _mean(v):
@@ -188,7 +222,7 @@ def _r(v, n=4):
     return None if v is None else round(v, n)
 
 
-def per_round(wins: list) -> list:
+def per_round(wins: list, forms) -> list:
     """The frozen statistic's per-round values from the window records (module docstring)."""
     rounds = {}
     for w in wins:
@@ -196,8 +230,8 @@ def per_round(wins: list) -> list:
     out = []
     for rnd in sorted(rounds):
         ws = rounds[rnd]
-        row = dict(round=rnd, windows=len(ws), valid=bool(len(ws) == len(LAYERS) * len(ROUND_ORDER[0])
-                                                          and all(w["valid"] for w in ws)), layers={})
+        want = len(LAYERS) * len(round_order(forms, rnd))
+        row = dict(round=rnd, windows=len(ws), valid=bool(len(ws) == want and all(w["valid"] for w in ws)), layers={})
         for L in LAYERS:
             v = {}
             for arm in ARMS:
@@ -208,46 +242,51 @@ def per_round(wins: list) -> list:
                         continue
                     n = min(len(w[stat]) for w in reps)
                     v[f"{arm}_{stat}"] = _r(_mean([min(w[stat][s] for w in reps) for s in range(n)]))
-            for stat in ("chain", "best"):
-                p, q = v.get(f"P128_{stat}_ms"), v.get(f"N96_{stat}_ms")
-                v[f"delta_{stat}_us"] = None if p is None or q is None else round(1e3 * (p - q), 2)
+            for f in forms:
+                for stat in ("chain", "best"):
+                    p, q = v.get(f"N96_{stat}_ms"), v.get(f"{f}_{stat}_ms")
+                    v[f"delta_{f}_{stat}_us"] = None if p is None or q is None else round(1e3 * (p - q), 2)
             row["layers"][str(L)] = v
-        for stat in ("chain", "best"):
-            d = [row["layers"][str(L)][f"delta_{stat}_us"] for L in LAYERS]
-            row[f"delta_{stat}_us"] = None if None in d else round(_mean(d), 2)
+        for f in forms:
+            for stat in ("chain", "best"):
+                d = [row["layers"][str(L)][f"delta_{f}_{stat}_us"] for L in LAYERS]
+                row[f"delta_{f}_{stat}_us"] = None if None in d else round(_mean(d), 2)
         out.append(row)
     return out
 
 
-def verdict(rounds: list, bitwise_ok: bool | None) -> dict:
-    """The frozen lines on the per-round values: BITWISE first, then GO / PARTIAL / KILL on the governing statistic
-    (the median over VALID rounds of the round's chain delta), NOT EVALUATED below MIN_VALID_ROUNDS."""
-    valid = [r for r in rounds if r["valid"] and r["delta_chain_us"] is not None]
-    gov = round(statistics.median(r["delta_chain_us"] for r in valid), 2) if len(valid) >= MIN_VALID_ROUNDS else None
+def verdict(rounds: list, form: str, numerics_ok: bool | None) -> dict:
+    """The frozen lines for one form: its numerics first, then GO / PARTIAL / KILL on the governing statistic (the
+    median over VALID rounds of the round's chain delta N96 - form), NOT EVALUATED below MIN_VALID_ROUNDS."""
+    key = f"delta_{form}_chain_us"
+    valid = [r for r in rounds if r["valid"] and r.get(key) is not None]
+    gov = round(statistics.median(r[key] for r in valid), 2) if len(valid) >= MIN_VALID_ROUNDS else None
     per_layer = {}
     for L in LAYERS:
-        per_layer[str(L)] = {
-            k: (round(statistics.median(r["layers"][str(L)][k] for r in valid), 4)
-                if valid and all(r["layers"][str(L)][k] is not None for r in valid) else None)
-            for k in ("delta_chain_us", "delta_best_us", "N96_chain_ms", "P128_chain_ms", "N64_chain_ms",
-                      "N96_best_ms", "P128_best_ms", "N64_best_ms")}
-    if bitwise_ok is False:
-        v = "KILL (bitwise)"
-    elif bitwise_ok is None:
-        v = "NOT EVALUATED (bitwise checks missing)"
+        ks = (f"delta_{form}_chain_us", f"delta_{form}_best_us", "N96_chain_ms", f"{form}_chain_ms", "N64_chain_ms",
+              "N96_best_ms", f"{form}_best_ms", "N64_best_ms")
+        per_layer[str(L)] = {k: (round(statistics.median(r["layers"][str(L)][k] for r in valid), 4)
+                                 if valid and all(r["layers"][str(L)].get(k) is not None for r in valid) else None)
+                             for k in ks}
+    if numerics_ok is False:
+        v = "KILL (numerics)"
+    elif numerics_ok is None:
+        v = "NOT EVALUATED (numerics checks missing)"
     elif gov is None:
         v = f"NOT EVALUATED (< {MIN_VALID_ROUNDS} valid rounds)"
     else:
         v = "GO" if gov >= GO_US else "KILL" if gov < KILL_US else "PARTIAL"
-    return dict(verdict=v, governing_us=gov, valid_rounds=[r["round"] for r in valid], rounds=len(rounds),
-                go_us=GO_US, kill_us=KILL_US, per_layer_median=per_layer,
-                per_iteration_ms_42=None if gov is None else round(gov * MOE_LAYERS_PER_ITER / 1e3, 3))
+    return dict(form=form, verdict=v, governing_us=gov, valid_rounds=[r["round"] for r in valid],
+                round_deltas_us=[r.get(key) for r in rounds], rounds=len(rounds), go_us=GO_US, kill_us=KILL_US,
+                per_layer_median=per_layer,
+                per_iteration_ms_42=None if gov is None else round(gov * MOE_LAYERS_PER_ITER / 1e3, 3),
+                per_iteration_ms_45=None if gov is None else round(gov * (MOE_LAYERS_PER_ITER + MTP_PASSES) / 1e3, 3))
 
 
-def sweep_fit(sw: list) -> dict:
+def sweep_fit(sw: list, arms) -> dict:
     """Each arm's chain per item count (the better of its reps) and its least-squares slope / intercept (ms)."""
     out = {}
-    for arm in ("N96", "P128"):
+    for arm in arms:
         reps = [w for w in sw if w["arm"] == arm]
         if not reps:
             continue
@@ -259,8 +298,9 @@ def sweep_fit(sw: list) -> dict:
         out[arm] = dict(items=ks, chain_ms=[round(y, 4) for y in ys], slope_ms=_r(slope, 5),
                         intercept_ms=None if slope is None else round(_mean(ys) - slope * kx, 4),
                         valid=all(w["valid"] for w in reps))
-    if "N96" in out and "P128" in out and None not in (out["N96"]["slope_ms"], out["P128"]["slope_ms"]):
-        out["delta_slope_us_per_item"] = round(1e3 * (out["P128"]["slope_ms"] - out["N96"]["slope_ms"]), 2)
+    for f in FORMS:
+        if "N96" in out and f in out and None not in (out["N96"]["slope_ms"], out[f]["slope_ms"]):
+            out[f"delta_slope_{f}_us_per_item"] = round(1e3 * (out["N96"]["slope_ms"] - out[f]["slope_ms"]), 2)
     return out
 
 
@@ -297,7 +337,8 @@ class Ctx:
 
     def gate(self) -> dict:
         """The job-4 gate: the outside load over the last GATE_N whole 1 s sampler intervals since the job went idle;
-        while above the line wait GATE_POLL_S (quiet_left in all, then the window runs) -> the gate sample + mark."""
+        while above the line wait GATE_POLL_S (quiet_left in the round, then the window runs) -> the gate sample +
+        mark."""
         path = self.out / "outside.jsonl"
         while time.time() < self.a.not_before:
             self.say(f"quiet gate: {self.a.not_before - time.time():.0f} s to the not-before time")
@@ -316,7 +357,7 @@ class Ctx:
                 break
             if time.time() - told >= 60.0:
                 self.say(f"quiet gate: outside {o}% of a CPU with the job idle (cap {w.get('cap_busy_pct')}%): waiting "
-                         f"({self.quiet_left:.0f} s of quiet wait left)")
+                         f"({self.quiet_left:.0f} s of quiet wait left in this round)")
                 told = time.time()
             time.sleep(GATE_POLL_S)
             waited += GATE_POLL_S
@@ -363,6 +404,20 @@ def time_steps(fn, args_list, wait, counts=(WARM, N_BEST, N_CHAIN, CHAIN_K)) -> 
     return res
 
 
+def _salts() -> dict:
+    """The NKI compile-cache salts (`nki_cache_key.source_salt`) of the served decode entries and the new ones, and
+    whether the salted key is installed in this process."""
+    from merlin.serving.glm5_flash.neuron import nki_cache_key as NK
+    from merlin.serving.glm5_flash.neuron.ops import moe_fp8_loc_nki as LM
+    from merlin.serving.glm5_flash.neuron.ops import moe_fp8_m128_nki as K128
+    from merlin.serving.glm5_flash.neuron.ops import moe_fp8_nki as K64
+
+    fns = dict(moe_fp8_rows_tkg=K64.moe_fp8_rows_tkg, moe_fp8_rows_tkg_m128=K128.moe_fp8_rows_tkg_m128,
+               moe_fp8_rows_tkg_loc_a=LM.moe_fp8_rows_tkg_loc_a, moe_fp8_rows_tkg_loc_b=LM.moe_fp8_rows_tkg_loc_b)
+    return dict(installed=NK.installed(), salts={k: NK.source_salt(f) for k, f in fns.items()},
+                closures={k: [n for n, _ in NK.module_closure(f.__module__)] for k, f in fns.items()})
+
+
 def worker(a) -> None:
     import numpy as np
     import torch
@@ -381,6 +436,11 @@ def worker(a) -> None:
     else:
         rt.backend()
         dev, compile_, wait = rt.device(0), rt.compile, rt.wait
+    if any(k is None for k in LOC.values()):
+        ctx.fail("the item-local kernels are not importable (nki / libtorch_neuronx_lite)")
+    keys = _salts()
+    ctx.rec("cache_keys", **keys)
+    ctx.say(f"NKI keys: installed {keys['installed']}, salts {keys['salts']}")
     steps = 1 if a.dry else STEPS
     z = np.load(DATA)
     gen = {int(L): torch.from_numpy(z["ids"][:, i].astype(np.int64).reshape(-1, moe.TOP_K))
@@ -397,113 +457,148 @@ def worker(a) -> None:
                 plan[(L, M)].append(dict(x=x, **owner_tables(ids, wts, L, M)))
             ctx.rec("steps", layer=L, M=M, ranks=[s["rank"] for s in plan[(L, M)]],
                     items=[s["items"] for s in plan[(L, M)]], loads=[s["load"] for s in plan[(L, M)]],
-                    moves=[s["moves"] for s in plan[(L, M)]])
+                    moves=[s["moves"] for s in plan[(L, M)]],
+                    multi_item_rows=[int(((s["aff12"] != 0).sum(1) > 1).sum()) for s in plan[(L, M)]])
             ctx.say(f"L{L} M{M}: critical ranks {[s['rank'] for s in plan[(L, M)]]}, items "
                     f"{[s['items'] for s in plan[(L, M)]]}")
-    f = {Mk: compile_(functools.partial(_call, moe._active_kernel({}, Mk))) for Mk in (M_CTL, M_NAT, M_PAD)}
-    f_fused, f_fused_pad = compile_(ST._moe_fused_region), compile_(ST._moe_fused_pad_region)
-    f_route = compile_(ST._moe_route_region)
-    fused_keys = ("w_gu13", "w_gu_sc13", "w_dn13", "w_dn_sc13", "gate_kpx", "oh_kp", "bias_r", "own_hs", "own_po")
-    stacks, cpu_w, fused_w = {}, {}, {}
+    f = {"N96": compile_(functools.partial(_call, moe._active_kernel({}, M_NAT))),
+         "N64": compile_(functools.partial(_call, moe._active_kernel({}, M_CTL))),
+         "L96a": compile_(functools.partial(_call, LOC["L96a"])),
+         "L96b": compile_(functools.partial(_call, LOC["L96b"]))}
+    stacks, refw = {}, {}
     for L in LAYERS:
-        firsts = {plan[(L, M)][0]["rank"] for M in (M_NAT, M_CTL)}
+        need_ref = {s["rank"] for s in plan[(L, M_NAT)]} | {plan[(L, M_CTL)][0]["rank"]}
         for r in sorted({s["rank"] for M in (M_NAT, M_CTL) for s in plan[(L, M)]}):
             t0 = time.time()
             w = moe.shard_ffn(ck, L, r, WORLD, cfg, decode_copies=True)  # the D pool's shard: the 13-row stack
             if not moe.owner_on(w):
                 ctx.fail(f"layer {L} rank {r}: the shard has no decode copies")
             stacks[(L, r)] = tuple(t.contiguous().to(dev) for t in moe.stack_weights(w))
-            if r in firsts:  # the fp32 references and the fused check
-                cpu_w[(L, r)] = w
-            if r == plan[(L, M_NAT)][0]["rank"]:
-                fused_w[L] = {k: w[k].contiguous().to(dev) for k in fused_keys}
+            if r in need_ref:  # the fp32 references (CPU): the 12 decode slots' weights
+                refw[(L, r)] = ST.stack_slot_weights(w)
             ctx.log(f"layer {L} rank {r}: 13-row stack on the core in {time.time() - t0:.1f} s")
             del w
     ctx.say(f"shards loaded: {sorted(stacks)}")
 
-    def args_for(L, s, Mk):
-        tabs = s["tables_pad"] if Mk == M_PAD else s["tables"]
-        x = s["x"] if Mk == s["x"].shape[0] else moe._pad_rows(s["x"], Mk)
-        return (x.contiguous().to(dev),) + stacks[(L, s["rank"])] + tuple(t.contiguous().to(dev) for t in tabs)
+    def args_for(L, s):
+        return (s["x"].contiguous().to(dev),) + stacks[(L, s["rank"])] + tuple(t.contiguous().to(dev)
+                                                                              for t in s["tables"])
 
+    i32 = torch.int32
     # ---- checks (safeguard 1): every result recorded before any verdict
-    bad = []
+    bad, kill, numerics, errors = [], {fm: [] for fm in FORMS}, {}, {}
+
+    def run_form(fm, args):
+        """A form's call, or None after an error (compile / runtime: recorded, the form KILLED, the other goes on)."""
+        if fm in errors:
+            return None
+        try:
+            return f[fm](*args).cpu()
+        except Exception as exc:  # noqa: BLE001 - one form's failure must not cost the other form's measurement
+            errors[fm] = f"{type(exc).__name__}: {str(exc)[-1500:]}"
+            kill[fm].append(f"error: {errors[fm][:300]}")
+            ctx.log(f"{fm} FAILED: {errors[fm]}")
+            ctx.rec("form_error", form=fm, error=errors[fm])
+            return None
+
     for L in LAYERS:
-        rows = []
+        recs, first = [], {}
         for b, s in enumerate(plan[(L, M_NAT)]):
             if s["items"] != s["load"][s["rank"]]:
                 bad.append(f"L{L} M96 step {b}: items {s['items']} != the owner load {s['load'][s['rank']]}")
-            pn = f[M_NAT](*args_for(L, s, M_NAT)).cpu()
-            pp = f[M_PAD](*args_for(L, s, M_PAD)).cpu()
-            pp96 = pp[..., :M_NAT].contiguous()
-            ok = ST.bits_equal(pn, pp96)
-            nd = int((pn.view(torch.int32) != pp96.view(torch.int32)).sum()) if pn.shape == pp96.shape else -1
-            rows.append(dict(step=b, rank=s["rank"], items=s["items"], bitwise=ok, elements_differ=nd,
-                             finite=bool(torch.isfinite(pn).all())))
-            if not ok:
-                bad.append(f"L{L} M96 step {b} (rank {s['rank']}): native vs padded differ in {nd} elements")
-                r0 = int((pn.view(torch.int32) != pp96.view(torch.int32)).any(0).any(0).nonzero()[0])
-                ctx.log(f"  L{L} step {b} row {r0} native {pn.sum(0)[:8, r0].tolist()} padded "
-                        f"{pp96.sum(0)[:8, r0].tolist()}")
+            t0 = time.time()
+            args = args_for(L, s)
+            out = {"N96": f["N96"](*args).cpu()}
+            for fm in FORMS:
+                out[fm] = run_form(fm, args)
+                if out[fm] is None:  # killed by an error: compared as a copy of N96 below, never timed
+                    out[fm] = out["N96"].clone()
             if b == 0:
-                s0n = pn
-        ctx.rec("bitwise", layer=L, steps=rows)
-        ctx.say(f"L{L} bitwise native vs padded on {len(rows)} M96 steps: {sum(r['bitwise'] for r in rows)} equal")
+                first = out
+            pn, pa, pb = out["N96"], out["L96a"], out["L96b"]
+            nd_a = int((pa.view(i32) != pn.view(i32)).sum()) if pa.shape == pn.shape else -1
+            rows_a = ([int(r) for r in (pa.view(i32) != pn.view(i32)).any(0).any(0).nonzero().view(-1)]
+                      if nd_a > 0 else [])
+            yn, ya, yb = (p.sum(0).t() for p in (pn, pa, pb))
+            dif_b = (yb.view(i32) != yn.view(i32)).any(1)
+            multi = (s["aff12"] != 0).sum(1) > 1
+            ref = ST.moe_reference(s["x"], refw[(L, s["rank"])], s["aff12"])
+            rec = dict(step=b, rank=s["rank"], items=s["items"], a_bitwise=nd_a == 0, a_elements_differ=nd_a,
+                       a_rows_differ=rows_a[:32], b_maxrel_y=float((yb - yn).abs().max() / yn.abs().max()),
+                       b_maxrel_parts=float((pb - pn).abs().max() / pn.abs().max()), b_rows_differ=int(dif_b.sum()),
+                       multi_item_rows=int(multi.sum()), b_rows_differ_single=int((dif_b & ~multi).sum()),
+                       n96_vs_fp32=ST._rel(yn, ref), l96a_vs_fp32=ST._rel(ya, ref), l96b_vs_fp32=ST._rel(yb, ref),
+                       finite=bool(torch.isfinite(pn).all() and torch.isfinite(pa).all() and torch.isfinite(pb).all()),
+                       secs=round(time.time() - t0, 1))
+            recs.append(rec)
+            if nd_a != 0:
+                r0 = rows_a[0] if rows_a else 0
+                kill["L96a"].append(f"L{L} step {b} (rank {s['rank']}): {nd_a} elements differ, rows {rows_a[:8]}")
+                ctx.log(f"  L{L} step {b} row {r0}: N96 {yn[r0, :6].tolist()} L96a {ya[r0, :6].tolist()}")
+            if rec["n96_vs_fp32"] > TOL_REF or not rec["finite"]:
+                bad.append(f"L{L} step {b}: N96 vs fp32 {rec['n96_vs_fp32']:.3e} > {TOL_REF} or non-finite")
+        nb = numerics_b(recs)
+        if not nb["maxrel_ok"]:
+            kill["L96b"].append(f"L{L}: max |L96b - N96| / max |N96| {nb['maxrel']:.3e} > {TOL_B}")
+        if not nb["ref_ok"]:
+            kill["L96b"].append(f"L{L}: L96b's fp32-reference error above N96's x {REF_X} + {REF_ADD} on a step")
+        # repeat calls (step 0 of each M) and the control vs fp32
         s0 = plan[(L, M_NAT)][0]
-        rep = f[M_NAT](*args_for(L, s0, M_NAT)).cpu()
-        if not ST.bits_equal(s0n, rep):
-            bad.append(f"L{L} M96 step 0: a repeated native call differs")
-        ref96 = ST.moe_reference(s0["x"], ST.stack_slot_weights(cpu_w[(L, s0["rank"])]), s0["aff12"])
-        e96 = ST._rel(s0n.sum(0).t(), ref96)
+        rep = {"N96": ST.bits_equal(first["N96"], f["N96"](*args_for(L, s0)).cpu())}
+        for fm in FORMS:
+            again = run_form(fm, args_for(L, s0))
+            rep[fm] = again is not None and fm not in errors and ST.bits_equal(first[fm], again)
         c0 = plan[(L, M_CTL)][0]
-        p64 = f[M_CTL](*args_for(L, c0, M_CTL)).cpu()
-        e64 = ST._rel(p64.sum(0).t(), ST.moe_reference(c0["x"], ST.stack_slot_weights(cpu_w[(L, c0["rank"])]),
-                                                       c0["aff12"]))
-        x = ST._normed_rows(M_NAT, moe.HIDDEN, seed=5000 + M_NAT, norm_w=norm[L])
-        keep = ST.route_keep(M_NAT)
-        wf = fused_w[L]
-        yn = f_fused(x.to(dev), keep.to(dev), wf).cpu()
-        yp = f_fused_pad(x.to(dev), keep.to(dev), wf).cpu()
-        aff = [o.cpu() for o in f_route(x.to(dev), keep.to(dev), wf)][6]
-        score, info = ST.moe_native_check(yn, yp, ST.moe_reference(x, ST.stack_slot_weights(cpu_w[(L, s0["rank"])]),
-                                                                   aff))
-        n_f = int(moe.row_items(aff, moe.item_rows(M_NAT))[4])
-        chk = dict(layer=L, rank=s0["rank"], repeat_bitwise=ST.bits_equal(s0n, rep), n96_vs_fp32=e96, n64_vs_fp32=e64,
-                   fused_bitwise=info["bitwise"], fused_rows_differ=info["rows_differ"],
-                   fused_vs_fp32=info["rel_vs_fp32"], fused_pad_vs_fp32=info["pad_rel_vs_fp32"], fused_items=n_f)
-        ctx.rec("check", **chk)
-        ctx.say(f"L{L} checks: {chk}")
-        if not info["bitwise"]:
-            bad.append(f"L{L} fused path: native vs padded differ on rows {info['rows_differ']}")
-        if not (e96 <= TOL_REF and e64 <= TOL_REF and info["rel_vs_fp32"] <= TOL_REF):
-            bad.append(f"L{L}: vs fp32 {e96:.3e} / {e64:.3e} / fused {info['rel_vs_fp32']:.3e} > {TOL_REF}")
-        del s0n, rep
+        p64 = f["N64"](*args_for(L, c0)).cpu()
+        rep["N64"] = ST.bits_equal(p64, f["N64"](*args_for(L, c0)).cpu())
+        e64 = ST._rel(p64.sum(0).t(), ST.moe_reference(c0["x"], refw[(L, c0["rank"])], c0["aff12"]))
+        for arm in ("N96", "N64"):
+            if not rep[arm]:
+                bad.append(f"L{L}: a repeated {arm} call differs")
+        for fm in FORMS:
+            if not rep[fm]:
+                kill[fm].append(f"L{L}: a repeated {fm} call differs")
+        if e64 > TOL_REF:
+            bad.append(f"L{L}: N64 vs fp32 {e64:.3e} > {TOL_REF}")
+        numerics[L] = dict(steps=recs, b=nb, a_ok=all(r["a_bitwise"] for r in recs) and "L96a" not in errors,
+                           repeat_bitwise=rep, n64_vs_fp32=e64, errors=dict(errors))
+        if "L96b" in errors:
+            numerics[L]["b"] = dict(nb, ok=False)
+        ctx.rec("numerics", layer=L, **numerics[L])
+        ctx.say(f"L{L} numerics: (a) bitwise on {sum(r['a_bitwise'] for r in recs)}/{len(recs)} steps; (b) max rel "
+                f"{nb['maxrel']:.3e} (line {TOL_B}), ref ok {nb['ref_ok']} (min margin {nb['ref_margin_min']:.3e}); "
+                f"repeat {rep}; N96 vs fp32 {[round(r['n96_vs_fp32'], 8) for r in recs]}; L96b vs fp32 "
+                f"{[round(r['l96b_vs_fp32'], 8) for r in recs]}; N64 vs fp32 {e64:.3e}")
     for c in [s for (L, M), ss in plan.items() if M == M_CTL for s in ss]:
         if c["items"] != c["load"][c["rank"]]:
             bad.append(f"M64: items {c['items']} != the owner load {c['load'][c['rank']]}")
-    ctx.rec("checks_done", ok=not bad, failures=bad)
-    if bad:
-        ctx.fail("checks", failures=bad)
-    cpu_w.clear()
-    fused_w.clear()
+    forms = [fm for fm in FORMS if not kill[fm]]
+    ctx.rec("checks_done", ok=not bad, failures=bad, kill=kill, timed_forms=forms, errors=errors)
+    killed = {k: v for k, v in kill.items() if v}
+    ctx.say(f"checks: common {'ok' if not bad else bad}; killed {killed}; timed {forms}")
+    if bad or not forms:
+        ctx.fail("checks", failures=bad, kill=kill)
+    refw.clear()
 
     # ---- timing
-    args = {(L, arm): [args_for(L, s, Mk) for s in plan[(L, M)]]
-            for L in LAYERS for arm, M, Mk in (("N96", M_NAT, M_NAT), ("P128", M_NAT, M_PAD), ("N64", M_CTL, M_CTL))}
-    fns = {"N96": f[M_NAT], "P128": f[M_PAD], "N64": f[M_CTL]}
+    args = {(L, arm): [args_for(L, s) for s in plan[(L, M_CTL if arm == "N64" else M_NAT)]]
+            for L in LAYERS for arm in ("N96", "N64") + tuple(forms)}
+    fns = dict(f)
     counts = (WARM, N_BEST, N_CHAIN, CHAIN_K)
     if a.dry:  # plumbing only: a stand-in kernel with the routed kernel's output shape
         fns = {arm: (lambda *xs: torch.zeros(2, moe.HIDDEN, xs[0].shape[0])) for arm in ARMS}
         counts = (1, 2, 1, 2)
     for key, al in args.items():  # every (layer, arm) once more, untimed: its NEFF loaded and warm before the gate
         wait(fns[key[1]](*al[0]))
-    ctx.say(f"TIMED START: {a.rounds} rounds x {len(LAYERS)} layers x {len(ROUND_ORDER[0])} windows (job-4 gate)")
+    ctx.say(f"TIMED START: {a.rounds} rounds x {len(LAYERS)} layers x {len(round_order(forms, 0))} windows (job-4 "
+            f"gate), forms {forms}")
     for rnd in range(a.rounds):
         if time.time() - a.t0 > a.round_end_s:
             ctx.say(f"no new round past {a.round_end_s:.0f} s")
             break
+        ctx.quiet_left = a.quiet_wait_s  # the gate may wait this long in each round
         for L in LAYERS:
-            for pos, arm in enumerate(ROUND_ORDER[rnd % 2]):
+            for pos, arm in enumerate(round_order(forms, rnd)):
                 g = ctx.gate()
                 tw0 = time.time()
                 res = time_steps(fns[arm], args[(L, arm)], wait, counts)
@@ -518,15 +613,15 @@ def worker(a) -> None:
     if time.time() - a.t0 <= a.sweep_end_s:  # information: the per-item slope of each form
         L = LAYERS[0]
         r0 = plan[(L, M_NAT)][0]["rank"]
-        sw = [sweep_tables(k) for k in SWEEP_ITEMS]
         x = plan[(L, M_NAT)][0]["x"]
-        sargs = {"N96": [args_for(L, dict(x=x, rank=r0, **t), M_NAT) for t in sw],
-                 "P128": [args_for(L, dict(x=x, rank=r0, **t), M_PAD) for t in sw]}
-        for arm in ("N96", "P128"):
-            wait(fns[arm](*sargs[arm][0]))
-        for pos, arm in enumerate(SWEEP_ORDER):
+        sargs = [args_for(L, dict(x=x, rank=r0, **sweep_tables(k))) for k in SWEEP_ITEMS]
+        sw_arms = ["N96"] + forms
+        for arm in sw_arms:
+            wait(fns[arm](*sargs[0]))
+        ctx.quiet_left = a.quiet_wait_s
+        for pos, arm in enumerate(sw_arms + sw_arms[::-1]):
             g = ctx.gate()
-            res = time_steps(fns[arm], sargs[arm], wait, counts)
+            res = time_steps(fns[arm], sargs, wait, counts)
             ctx.rec("sweep_window", layer=L, rank=r0, arm=arm, pos=pos, valid=g["mark"] == "ok", gate=g,
                     items=list(SWEEP_ITEMS), best_ms=[q[0] for q in res], chain_ms=[q[1] for q in res])
             ctx.say(f"sweep L{L} rank {r0} {arm} pos {pos}: {g['mark']}; chain per item count "
@@ -614,27 +709,32 @@ def report(out: Path) -> dict:
     wins = [x for x in recs if x["kind"] == "window"]
     for w in wins:
         w["cover"] = covering(out / "outside.jsonl", w["t0"], w["t1"])
-    bit = [x for x in recs if x["kind"] == "bitwise"]
-    chk = [x for x in recs if x["kind"] == "check"]
+    num = {x["layer"]: x for x in recs if x["kind"] == "numerics"}
     done = next((x for x in recs if x["kind"] == "checks_done"), None)
-    bitwise_ok = None
-    if len(bit) == len(LAYERS) and len(chk) == len(LAYERS):
-        bitwise_ok = all(r["bitwise"] for b in bit for r in b["steps"]) and all(c["fused_bitwise"] for c in chk)
-    rounds = per_round(wins)
-    steps = {f"L{x['layer']}_M{x['M']}": dict(ranks=x["ranks"], items=x["items"]) for x in recs if x["kind"] == "steps"}
-    v = verdict(rounds, bitwise_ok)
-    for L in LAYERS:  # per item of the critical rank (the M 96 steps' mean items)
-        it = steps.get(f"L{L}_M{M_NAT}", {}).get("items")
-        d = v["per_layer_median"][str(L)]["delta_chain_us"]
-        v["per_layer_median"][str(L)]["mean_items"] = _mean(it) if it else None
-        v["per_layer_median"][str(L)]["delta_chain_us_per_item"] = (round(d / _mean(it), 2) if it and d is not None
-                                                                    else None)
+    forms = done["timed_forms"] if done else []
+    rounds = per_round(wins, forms)
+    steps = {f"L{x['layer']}_M{x['M']}": dict(ranks=x["ranks"], items=x["items"], multi_item_rows=x["multi_item_rows"])
+             for x in recs if x["kind"] == "steps"}
+    complete = len(num) == len(LAYERS)
+    ok = {"L96a": (all(n["a_ok"] and n["repeat_bitwise"]["L96a"] for n in num.values()) if complete else None),
+          "L96b": (all(n["b"]["ok"] and n["repeat_bitwise"]["L96b"] for n in num.values()) if complete else None)}
+    verdicts = {}
+    for fm in FORMS:
+        v = verdict(rounds, fm, ok[fm])
+        for L in LAYERS:  # per item of the critical rank (the M 96 steps' mean items)
+            it = steps.get(f"L{L}_M{M_NAT}", {}).get("items")
+            d = v["per_layer_median"][str(L)][f"delta_{fm}_chain_us"]
+            v["per_layer_median"][str(L)]["mean_items"] = _mean(it) if it else None
+            v["per_layer_median"][str(L)]["delta_chain_us_per_item"] = (round(d / _mean(it), 2) if it and d is not None
+                                                                        else None)
+        verdicts[fm] = v
     sw = [x for x in recs if x["kind"] == "sweep_window"]
-    return dict(verdict=v, bitwise=dict(ok=bitwise_ok, layers=bit), checks=chk, checks_done=done, steps=steps,
+    keys = next((x for x in recs if x["kind"] == "cache_keys"), None)
+    return dict(verdicts=verdicts, numerics_ok=ok, numerics=num, checks_done=done, cache_keys=keys, steps=steps,
                 rounds=rounds, windows=dict(total=len(wins), invalid=sum(1 for w in wins if not w["valid"]),
                                             records=wins),
-                sweep=dict(fit=sweep_fit(sw), windows=sw), failed=[x for x in recs if x["kind"] == "check_failed"],
-                done=any(x["kind"] == "done" for x in recs))
+                sweep=dict(fit=sweep_fit(sw, ["N96"] + forms), windows=sw),
+                failed=[x for x in recs if x["kind"] == "check_failed"], done=any(x["kind"] == "done" for x in recs))
 
 
 def main() -> None:
@@ -642,12 +742,12 @@ def main() -> None:
     ap.add_argument("--out", default=os.environ.get("VIBESYS_ARTIFACTS_DIR") or ".")
     ap.add_argument("--rounds", type=int, default=ROUNDS)
     ap.add_argument("--valid-cores", type=float, default=1.0, help="the frozen line: the gate sample's outside load")
-    ap.add_argument("--quiet-wait-s", type=float, default=1200.0, help="the gate's total waiting")
-    ap.add_argument("--not-before", default="", help="no timed window before this: HH:MM[:SS] UTC today, or epoch s")
-    ap.add_argument("--stall-s", type=float, default=600.0)
+    ap.add_argument("--quiet-wait-s", type=float, default=1800.0, help="the gate's waiting per round")
+    ap.add_argument("--not-before", default="", help="no timed window before this: epoch seconds")
+    ap.add_argument("--stall-s", type=float, default=900.0)
     ap.add_argument("--timeout-s", type=float, default=3300.0, help="the probe process is killed past this")
-    ap.add_argument("--round-end-s", type=float, default=2700.0, help="no new round past this (from the start)")
-    ap.add_argument("--sweep-end-s", type=float, default=2900.0, help="no sweep past this (from the start)")
+    ap.add_argument("--round-end-s", type=float, default=2900.0, help="no new round past this (from the start)")
+    ap.add_argument("--sweep-end-s", type=float, default=3000.0, help="no sweep past this (from the start)")
     ap.add_argument("--comm-port", type=int, default=COMM_PORT)
     ap.add_argument("--dry", action="store_true", help="CPU plumbing run (the NKI simulator; no measurement)")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -664,12 +764,14 @@ def main() -> None:
     core = DP._cores(1)[0] if not a.dry else None
     mine = [] if core is None else [core // 4]
     head = os.popen(f"git -C {ROOT} rev-parse HEAD 2>/dev/null").read().strip()
-    print(f"[{time.time() - T0:8.1f}s] m96_probe (plan 34 step 1): head {head} core {core} job cpus {len(cpus)} (off "
+    print(f"[{time.time() - T0:8.1f}s] m96_probe (plan 38 step 1): head {head} core {core} job cpus {len(cpus)} (off "
           f"the cap); valid: gate outside <= {a.valid_cores:g} CPU; health before {h0}", flush=True)
     dev_bad = health_deviations(h0, mine)
     summ = dict(head=head, core=core, health_before=h0, health_deviations_before=health_deviations(h0),
                 valid_cores=a.valid_cores, rounds_planned=a.rounds, layers=LAYERS, steps=STEPS, warm=WARM,
-                n_best=N_BEST, n_chain=N_CHAIN, chain_k=CHAIN_K, data=DATA.name, dry=a.dry)
+                n_best=N_BEST, n_chain=N_CHAIN, chain_k=CHAIN_K, data=DATA.name, dry=a.dry,
+                lines=dict(tol_b=TOL_B, ref_x=REF_X, ref_add=REF_ADD, go_us=GO_US, kill_us=KILL_US,
+                           min_valid_rounds=MIN_VALID_ROUNDS))
     if dev_bad:  # the in-job gate: this job's device must read as the brief's table
         summ.update(refused=f"device health differs from the brief's table: {dev_bad}")
         (out / "summary.json").write_text(json.dumps(summ, indent=1, default=str))
@@ -691,16 +793,22 @@ def main() -> None:
     h1 = X.read_health()
     summ.update(report(out), run=run, health_after=h1, health_deviations_after=health_deviations(h1))
     (out / "summary.json").write_text(json.dumps(summ, indent=1, default=str))
-    v = summ["verdict"]
-    print(json.dumps(dict(verdict=v, bitwise_ok=summ["bitwise"]["ok"], checks=summ["checks"],
+    print(json.dumps(dict(verdicts={k: {kk: v[kk] for kk in ("verdict", "governing_us", "valid_rounds",
+                                                               "round_deltas_us", "per_iteration_ms_42",
+                                                               "per_iteration_ms_45")}
+                                    for k, v in summ["verdicts"].items()},
+                          numerics_ok=summ["numerics_ok"],
+                          numerics={L: dict(b=n["b"], a_ok=n["a_ok"], repeat=n["repeat_bitwise"],
+                                            n64_vs_fp32=n["n64_vs_fp32"]) for L, n in summ["numerics"].items()},
                           windows=dict(total=summ["windows"]["total"], invalid=summ["windows"]["invalid"]),
                           sweep=summ["sweep"]["fit"], health_deviations_after=summ["health_deviations_after"]),
                      indent=1, default=str), flush=True)
+    forms = (summ.get("checks_done") or {}).get("timed_forms") or []
     for r in summ["rounds"]:
-        print(f"round {r['round']} ({'VALID' if r['valid'] else 'INVALID'}): delta chain {r['delta_chain_us']} us, "
-              f"best {r['delta_best_us']} us; " + "; ".join(
-                  f"L{L}: N96 {x['N96_chain_ms']} P128 {x['P128_chain_ms']} N64 {x['N64_chain_ms']} ms "
-                  f"(delta {x['delta_chain_us']} us)" for L, x in r["layers"].items()), flush=True)
+        print(f"round {r['round']} ({'VALID' if r['valid'] else 'INVALID'}): " + "; ".join(
+            f"{fm} delta chain {r.get(f'delta_{fm}_chain_us')} us" for fm in forms) + "; " + "; ".join(
+            f"L{L}: N96 {x['N96_chain_ms']} " + " ".join(f"{fm} {x[f'{fm}_chain_ms']}" for fm in forms)
+            + f" N64 {x['N64_chain_ms']} ms" for L, x in r["layers"].items()), flush=True)
     sys.exit(3 if run["rc"] == 3 else 4 if run["stopped"] or run["rc"] else 0)
 
 
