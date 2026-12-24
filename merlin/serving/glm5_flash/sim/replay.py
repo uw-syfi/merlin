@@ -44,6 +44,27 @@ Examples:
     python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-corpus --corpus traces.jsonl \
         --calibration 005 --salt conv --keep-host --entries 48 --window 900 --deployment pd --pd-preset pd8_10_11_12_c24
 
+    # Calibration 006 (plan 13, against the first measured E2Es j74 / j75): P/D with the runtime's hand-off as integration
+    # B ran it (pd_runner RUNTIME_HANDOFF: export paced by the prefill steps, held prefill slots, first-fit hand-off
+    # arenas, paced import, join drains, every first token from the decode pool), the decode pool's in-run excess fitted
+    # to j75, the prefill pool's 8 GiB host tier, aiperf's phase duration and the primers' arrival by prompt length;
+    # integration C's decode pool with --cost-preset agentx_c006_pd_c; colocated = the result head 629d74a9's own path
+    # (check j7's prefill rows, j74's in-run verify, coalescing 3:8):
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-corpus --corpus traces.jsonl \
+        --calibration 006 --salt conv --keep-host --entries 48 --window 900 --deployment pd --pd-preset pd8_10_11_12_c24
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-corpus --corpus traces.jsonl \
+        --calibration 006 --salt conv --entries 48 --window 900  # (--primer-order <a run's profile_export.jsonl>)
+
+    # Calibration 007 (plan 13, against integration D1's j95, B's j75 and main's j96): 006 + the export event one
+    # prefill step after pd_ready, the decode pool's stripe first-fit arena (pd_runner C007_RUNTIME) and the frontend's
+    # pre-submit time (--frontend 11,2.5); integration D1 = --pd-preset pd_d1 --cost-preset agentx_c006_pd_cp (plan 31's
+    # threaded export, plan 34); colocated = main 51d52440's path (agentx_c007_main, coalescing 4:32):
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-corpus --corpus traces.jsonl \
+        --calibration 007 --salt conv --keep-host --entries 48 --window 900 --deployment pd --pd-preset pd_d1 \
+        --cost-preset agentx_c006_pd_cp
+    python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C32 --trace agentx-corpus --corpus traces.jsonl \
+        --calibration 007 --salt conv --entries 48 --window 900
+
     # The full-hour runs' predictions (bench/agentx_run.py): the window's running tok/s/chip every 300 s, the lanes
     # from the profile's bench_concurrency (C1: --grace 600):
     python -m merlin.serving.glm5_flash.sim.replay --profile AGENTX_UC_C16 --trace agentx-uc --window 3600 --seed 42
@@ -68,9 +89,9 @@ from merlin.serving.glm5_flash.service import settings as S
 from merlin.sim.runner import ReplaySummary
 
 from . import agentx_harness, agentx_uc
-from .cost_model import C003C_VARIANTS, Glm5CostConfig, Glm5CostModel
+from .cost_model import C003C_VARIANTS, HEAD_629D74A9_COALESCE, Glm5CostConfig, Glm5CostModel
 from .measured_tables import MeasuredTable, apply_tables, load_table
-from .pd_runner import CALIBRATIONS, LADDER, PDConfig, pd_preset
+from .pd_runner import C007_FRONTEND, CALIBRATIONS, LADDER, PDConfig, pd_preset
 from .sim_runner import Glm5SimRunner
 
 
@@ -391,6 +412,17 @@ COST_PRESETS = {
     "agentx_c005_pd_warm": lambda: Glm5CostConfig.agentx_c005("pd", "warm"),
     "agentx_c005": lambda: Glm5CostConfig.agentx_c005("colocated", "slots"),
     "agentx_c005_warm": lambda: Glm5CostConfig.agentx_c005("colocated", "warm"),
+    # calibration 006 (`--calibration 006` picks these): the P/D pools with the decode pool's in-run excess fitted to j75,
+    # and the result head 629d74a9's own serving path (j7 prefill rows, j74's in-run verify; coalescing (3, 8))
+    "agentx_c006_pd": lambda: Glm5CostConfig.agentx_c006("pd"),
+    "agentx_c006_pd_c": lambda: Glm5CostConfig.agentx_c006("pd_c"),  # integration C's decode pool (fuse 2 + pass)
+    "agentx_c006_pd_cp": lambda: Glm5CostConfig.agentx_c006("pd_cp"),  # C-prime / D1 (fuse 2 only; plans 31 / 35)
+    "agentx_c006_pd_cj88": lambda: Glm5CostConfig.agentx_c006("pd_cj88"),  # C-prime + the pass at j88's deltas (D2)
+    "agentx_c006_head": lambda: Glm5CostConfig.agentx_c006("head"),
+    # calibration 007 (`--calibration 007`): the P/D presets above (cost side unchanged; C-prime / D1 price with
+    # agentx_c006_pd_cp) and, colocated, main 51d52440's own path (j96): calibration 005's colocated costs (j16's
+    # tables, main b6818f5b's serving path) with the profile's coalescing (4, 32)
+    "agentx_c007_main": lambda: Glm5CostConfig.agentx_c005("colocated", "slots"),
     "agentx_c1": Glm5CostConfig.agentx_c1,
     "1chip": Glm5CostConfig.trn2_1chip,
 }
@@ -472,6 +504,9 @@ def run_agentx_corpus(
     pd: PDConfig | None = None,
     tables: list[Path | str | MeasuredTable] | tuple = (),
     progress_s: tuple = (),
+    phase_duration: bool = False,
+    primer_order: Any = None,
+    frontend: tuple = (0.0, 0.0),
 ) -> dict[str, Any]:
     """Calibration 002: the agentx-harness run replayed from the pinned corpus (`agentx_harness.run_corpus_window`),
     or, with `export`, a measured run's request stream (its profile_export.jsonl) closed loop. snap_align: the prefix
@@ -494,13 +529,16 @@ def run_agentx_corpus(
         if deployment != "colocated" or salt != "tree" or keep_host:
             raise ValueError("the export replay runs the colocated deployment with tree salts only")
         res = agentx_harness.run_export_window(prof, cost_model, export, corpus=corpus, window_s=window_s,
-                                               grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al, snap_align=snap_align)
+                                               grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al, snap_align=snap_align,
+                                               phase_duration=phase_duration)
         res.update(seed=seed, lanes=prof.concurrency)
         return res
     res = agentx_harness.run_corpus_window(prof, cost_model, corpus=corpus, entries=entries, lanes=lanes, seed=seed,
                                            window_s=window_s, grace_s=grace_s, mtp_k=eff_mtp_k, mtp_al=mtp_al,
                                            xmove=xmove, snap_align=snap_align, salt=salt, keep_host=keep_host,
-                                           deployment=deployment, pd=pd, progress_s=progress_s)
+                                           deployment=deployment, pd=pd, progress_s=progress_s,
+                                           phase_duration=phase_duration, primer_order=primer_order,
+                                           frontend=frontend)
     if provenance:
         res["tables"] = provenance
     return res
@@ -694,6 +732,24 @@ def _print_window(label: str, res: dict[str, Any], window_s: float, grace_s: flo
         print(f"  busy {name} {sum(pct[k] for k in keys):.1f}%: {parts}")
 
 
+def _primer_order(ns: argparse.Namespace):
+    """--primer-order: lane | length | a measured run's profile_export.jsonl (its order); default: calibration 006
+    "length", else "lane" (calibrations <= 005 unchanged)."""
+    v = ns.primer_order or ("length" if ns.calibration in ("006", "007") else "lane")
+    if v in ("lane", "length"):
+        return v
+    return agentx_harness.primer_order_of(v)
+
+
+def _frontend(ns: argparse.Namespace) -> tuple:
+    """--frontend MS,US: the frontend's pre-submit time (agentx_harness `frontend`); default: calibration 007's
+    C007_FRONTEND, else none."""
+    if ns.frontend:
+        ms, us = (float(x) for x in ns.frontend.split(","))
+        return (ms, us)
+    return C007_FRONTEND if ns.calibration == "007" else (0.0, 0.0)
+
+
 def _main_agentx_uc(ns: argparse.Namespace, base_prof_ov: dict[str, Any], base_cost_ov: dict[str, Any]) -> int:
     kw = dict(seed=ns.seed, window_s=ns.window, grace_s=ns.grace, lanes=ns.lanes, cost_preset=ns.cost_preset,
               mtp_k=ns.mtp_k, mtp_al=ns.mtp_al)
@@ -701,10 +757,22 @@ def _main_agentx_uc(ns: argparse.Namespace, base_prof_ov: dict[str, Any], base_c
     if ns.calibration != "004":
         if ns.trace not in ("agentx-corpus", "agentx-export"):
             raise SystemExit("--calibration 005 / 005w needs --trace agentx-corpus (or agentx-export)")
-        if ns.cost_preset:
-            raise SystemExit(f"--calibration {ns.calibration} sets the cost preset (agentx_c005*): drop --cost-preset")
-        kw["cost_preset"] = (("agentx_c005_pd" if ns.deployment == "pd" else "agentx_c005")
-                             + ("_warm" if ns.calibration == "005w" else ""))
+        ok = {"006": ("agentx_c006",), "007": ("agentx_c006", "agentx_c007")}.get(ns.calibration, ())
+        if ns.cost_preset and not ns.cost_preset.startswith(ok or ("-",)):
+            raise SystemExit(f"--calibration {ns.calibration} sets the cost preset (agentx_c00*): drop --cost-preset "
+                             "(006 takes an agentx_c006* one: agentx_c006_pd_c = integration C's decode pool; 007 an "
+                             "agentx_c006* / agentx_c007* one: agentx_c006_pd_cp = C-prime / D1)")
+        if ns.calibration == "006":  # P/D: the runtime hand-off (pd_runner calibrate_pd); colocated: the head 629d74a9
+            kw["cost_preset"] = ns.cost_preset or ("agentx_c006_pd" if ns.deployment == "pd" else "agentx_c006_head")
+            if ns.deployment != "pd" and "coalesce" not in base_prof_ov:
+                base_prof_ov = {**base_prof_ov, "coalesce": ":".join(map(str, HEAD_629D74A9_COALESCE))}
+        elif ns.calibration == "007":  # P/D: 006 + the export event / decode arena (C007_RUNTIME); colocated: main
+            kw["cost_preset"] = ns.cost_preset or ("agentx_c006_pd" if ns.deployment == "pd" else "agentx_c007_main")
+            if ns.deployment != "pd" and "coalesce" not in base_prof_ov and kw["cost_preset"] == "agentx_c006_head":
+                base_prof_ov = {**base_prof_ov, "coalesce": ":".join(map(str, HEAD_629D74A9_COALESCE))}
+        else:
+            kw["cost_preset"] = (("agentx_c005_pd" if ns.deployment == "pd" else "agentx_c005")
+                                 + ("_warm" if ns.calibration == "005w" else ""))
     if ns.trace in ("agentx-corpus", "agentx-export"):
         if ns.trace == "agentx-export" and ns.export is None:
             raise SystemExit("--trace agentx-export needs --export <profile_export.jsonl>")
@@ -714,7 +782,8 @@ def _main_agentx_uc(ns: argparse.Namespace, base_prof_ov: dict[str, Any], base_c
         progress = tuple(float(x) for x in ns.progress_at.split(",") if x.strip()) if ns.progress_at else ()
         extra = dict(corpus=ns.corpus, entries=ns.entries, export=ns.export if ns.trace == "agentx-export" else None,
                      snap_align=ns.snap_align, salt=ns.salt, keep_host=ns.keep_host, deployment=ns.deployment, pd=pd,
-                     tables=list(ns.table), progress_s=progress)
+                     tables=list(ns.table), progress_s=progress, phase_duration=ns.calibration in ("006", "007"),
+                     primer_order=_primer_order(ns), frontend=_frontend(ns))
 
         def run_agentx_uc(profile_name, **k):  # noqa: F811 -- the corpus / export modes share the A/B driver
             return run_agentx_corpus(profile_name, **extra, **k)
@@ -784,7 +853,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--salt", default="tree", choices=["tree", "conv"],
                     help="agentx-corpus: the prefix cache's salt per tree, or per conversation stream (calibration 004)")
     ap.add_argument("--keep-host", action="store_true",
-                    help="agentx-corpus: plan 8 keep-on-hit (a host-tier hit keeps its host entry; sim-only)")
+                    help="agentx-corpus: the replayed run's host-tier hit rule is plan 8's keep-on-hit (a host-tier "
+                         "hit keeps its host entry: integration B onwards, j75 / j95); without it the rule before plan "
+                         "8 (the hit consumes the entry: the head j74, main j96). The sim binds the rule itself "
+                         "(sim_runner.pin_host_hit), whatever the live tree's PrefixCache does")
     ap.add_argument("--deployment", default="colocated", choices=["colocated", "pd"],
                     help="agentx-corpus: the profile's colocated replicas, or 8P:8D prefill / decode pools (pd_runner)")
     ap.add_argument("--pd-preset", default="proto", choices=["proto"] + list(LADDER),
@@ -795,7 +867,20 @@ def main(argv: list[str] | None = None) -> int:
                     help="agentx-corpus: 004 = the cost preset and P/D preset as given (calibration 004's ladder); "
                          "005 = calibration 005, measured P/D tables (cost preset agentx_c005_pd / agentx_c005, "
                          "plan 12's j50 / j54 hand-off, plan 10's 156-page arena; set no --cost-preset); "
-                         "005w = 005 with j53's warm-form verify rows")
+                         "005w = 005 with j53's warm-form verify rows; 006 = calibration 006: P/D with the runtime's "
+                         "hand-off (pd_runner RUNTIME_HANDOFF, j75) and the decode pool's in-run excess (agentx_c006_pd); "
+                         "colocated = the result head 629d74a9's own path (agentx_c006_head, coalescing 3:8); 007 = "
+                         "calibration 007: 006 + the export event a prefill step after pd_ready, the decode pool's "
+                         "stripe first-fit arena (C007_RUNTIME, j95) and the frontend's pre-submit time; colocated = "
+                         "main 51d52440's path (agentx_c007_main, coalescing 4:32; j96)")
+    ap.add_argument("--primer-order", default=None,
+                    help="agentx-corpus: the arrival order of the primers sent at once: lane | length (shortest prompt "
+                         "first, the client's encoding order) | a measured run's profile_export.jsonl (its own order); "
+                         "default: length with --calibration 006 / 007, else lane")
+    ap.add_argument("--frontend", default=None,
+                    help="agentx-corpus: the frontend's pre-submit time 'MS,US' (ms + us per prompt token: the "
+                         "request reaches the service that long after its send; TTFT counts from the send); default: "
+                         "calibration 007's 11,2.5, else 0,0")
     ap.add_argument("--table", action="append", default=[], type=Path,
                     help="agentx-corpus: a measured table file (measured_tables.py: job id + source sha256)")
     ap.add_argument("--progress-at", default=None,

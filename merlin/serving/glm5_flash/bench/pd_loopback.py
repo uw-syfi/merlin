@@ -52,6 +52,16 @@ value line, P_VALUE); KILL on any runtime error or timeout in a rank log (`nrt_e
 allocation refusals) or free HBM < 1.0 GiB with the cap held; step 2's T1 <= +2% / T4 <= +3% are information. Then the
 loopback above checks 1a / 1b / L4-L7 through the threaded export (its requests carry digests: each export is joined at
 its event), without the prefill repeats or the D timed part.
+Plan 37 (`--pcheck-first 1 --pdrop 1 --ptimed 0 --loopback 0`): after the P-pool part's startup and its free-HBM probes,
+two arms of D_ROUNDS rounds (`p_drops`), the same records, P steps and events in both: "control" launches nothing ahead
+(no drop), then "drop" forces the drop sites of a launched-ahead wave: S1 its request leaves `ready` (a cancel: the next
+pump's `_prelaunch`), S2 another request's event needs its room, S4 a 2-wave record's next wave needs its room in the
+pump that launched it (its gathers queued behind the P step's tail regions), S3 `drain`; every site on every rank of
+every DP group, each dropped request then exported by its own event. Every record is checked against the blocking export
+of the same state (a correctness probe: nothing is timed or gated); a mismatch keeps its failing conditions, its
+differing bytes and their first place (page, layer, rings or KDA state), and the verdict of a reference taken again at
+once and a second read of the slice (j97's follow-up); the 2-wave record's waves are compared apart. In pcheck.json
+"drops" and the PDROP_SUMMARY / PDROP_MISMATCH / PDROP_W3 lines; exit 1 unless its verdict is PASS; no loopback part.
 Outputs (--out, default $VIBESYS_ARTIFACTS_DIR): pd_loopback.json (verdicts and measurements), pd_loopback_rank0.json
 (rank 0's raw results), pcheck.json (the P-pool check), lb_r<NN>.log / pc_r<NN>.log, outside.jsonl (1 s host
 samples). --dry: the CPU stub (8 ranks, TP 2) and short prompts, a CPU run of the script itself.
@@ -85,6 +95,10 @@ P_MEAN_N = 48 * 2048 - 2  # the mean record (plan 31 step 1's): 6 pages per rank
 P_REC_PAGE = 1152  # its extent's first logical page (a CP stripe): past the [0, 192) the timed step reads, < 156 x 8
 P_CAP_N, P_CAP_PAGE = 38 * 8 * 2048 - 2, 896  # the largest one-wave record (19 two-page units + rings + KDA per rank)
 P_ARMS, P_ROUNDS, P_STEPS, P_WARM = ("A", "T1", "T4", "T4", "T1", "A"), 3, 8, 3
+D_ROUNDS = 4  # plan 37: rounds per arm of the probe (module docstring, "pdrop")
+D_ARMS = ("control", "drop")  # plan 37 (j97's follow-up): the no-drop control (nothing launched ahead), then drops
+D_W_PAGE = 192  # plan 37: the 2-wave record's first logical page (a CP stripe past the [0, 192) the P step reads)
+D_CHUNK = 64 << 20  # plan 37: bytes per comparison chunk (a mismatch's byte diff against its reference)
 P_LINES = dict(t1_ms=150.0, t4_ms=300.0, info_t1_pct=2.0, info_t4_pct=3.0)  # the lead's frozen step-2b lines (21:32Z)
 P_VALUE = ("the governing value line (lead 21:32Z): T1 / T4 inflation priced by planner-export's method (cal-006, 11 "
            "paired vs B, on C-prime): GO if C-prime + 31 >= +25.0%, KILL if < +23.0%, the lead decides in between")
@@ -214,6 +228,15 @@ def rank_main(a) -> None:
             gc.enable()
             if a.rank == 0:
                 res.update(timed=pt, stop=pt.get("stop"))
+                (Path(a.out) / "pcheck.json").write_text(json.dumps(res, default=str))
+            bar()
+        if a.pdrop:  # plan 37: the forced drop sites of a launched-ahead wave (every rank)
+            gc.collect()
+            gc.disable()  # (as worker.serve while serving)
+            pdr = p_drops(a, NS(ecfg=ecfg, eng=eng, rank=a.rank, log=log, gather=W.replica_gather))
+            gc.enable()
+            if a.rank == 0:
+                res.update(drops=pdr)
                 (Path(a.out) / "pcheck.json").write_text(json.dumps(res, default=str))
             bar()
         log("pcheck done")
@@ -572,6 +595,402 @@ def profile_summary(rows: list) -> dict | None:
         v = [r[point].get("views_ms") for r in rows if r.get(point, {}).get("views_ms") is not None]
         out[f"{point}_views_ms"] = round(statistics.median(v), 3) if v else None
     out["alloc_rank0"] = dict(before=rows[0].get("alloc_before"), after=rows[0].get("alloc_after"))
+    return out
+
+
+def drops_layout(x, cp: int) -> dict:
+    """Plan 37: the probe's records on the prefill pool's profile, kind -> (n, first logical page): M the mean record
+    (P_MEAN_N: 6 pages per rank, one wave), K the largest one-wave record (2 x u pages per rank: the u page units a
+    wave holds at EXPORT_CAP beside the rings and KDA state), W the smallest 2-wave one (2 x (u + 1) pages per rank);
+    each starts on a CP stripe and none touches the [0, 192) pages the P step reads (it writes page 191)."""
+    from merlin.serving.glm5_flash.service import pd_xfer
+
+    unit, tail = x.rec.export_unit_bytes()
+    u, pg = (pd_xfer.EXPORT_CAP - tail) // unit, pd_xfer.PAGE
+    return {"M": (P_MEAN_N, P_REC_PAGE), "K": (2 * u * cp * pg - 2, P_CAP_PAGE), "W": (2 * (u + 1) * cp * pg - 2,
+                                                                                      D_W_PAGE)}
+
+
+def area_ranges(g, npages: int) -> list:
+    """Plan 37: a record slice's payload areas in the digest's order: (name, offset in the slice, bytes)."""
+    return [("pages", g.pages_off, npages * g.page_bytes), ("rings", g.ring_off, g.ring_bytes),
+            ("conv", g.conv_off, g.conv_bytes), ("ssm", g.ssm_off, g.ssm_bytes)]
+
+
+def wave_ranges(g, units) -> list:
+    """Plan 37: one export wave's areas of the slice, as area_ranges: its page units (contiguous), the rings, the KDA
+    state."""
+    pg = [u for u in units if u[0] == "pages"]
+    out = [("pages", g.page_off(pg[0][1]), (pg[-1][2] - pg[0][1]) * g.page_bytes)] if pg else []
+    if any(u[0] == "rings" for u in units):
+        out.append(("rings", g.ring_off, g.ring_bytes))
+    if any(u[0] == "kda" for u in units):
+        out += [("conv", g.conv_off, g.conv_bytes), ("ssm", g.ssm_off, g.ssm_bytes)]
+    return out
+
+
+def where(g, off: int) -> dict:
+    """Plan 37: a slice offset as its place in the record: a page (its index in the slice, its GATHER_PAGES unit, the
+    layer, a latent or pooled-key row), the rings (layer), the KDA state (conv / ssm layer, the ssm's export group)."""
+    from merlin.serving.glm5_flash.service import pd_xfer
+
+    if off >= g.pages_off:
+        j, r = divmod(off - g.pages_off, g.page_bytes)
+        i, el = divmod(r // 2, g.layer_elems)
+        part, row = ("latent", el // g.lat_d) if el < g.lat_elems else ("pooled_key", (el - g.lat_elems) // g.pk_d)
+        return dict(off=off, area="pages", page=j, unit=j // pd_xfer.GATHER_PAGES, layer=i, part=part, row=row)
+    if off >= g.ssm_off:
+        layer = (off - g.ssm_off) // 4 // g.ssm_elems
+        return dict(off=off, area="kda_ssm", layer=layer, group=layer // max(1, g.kda_group))
+    if off >= g.conv_off:
+        return dict(off=off, area="kda_conv", layer=(off - g.conv_off) // 2 // g.conv_elems)
+    if off >= g.ring_off:
+        return dict(off=off, area="rings", layer=(off - g.ring_off) // 2 // (2 * g.ring_n * g.ring_d))
+    return dict(off=off, area="header")
+
+
+def byte_diff(ua, a0: int, ub, b0: int, n: int, chunk: int = D_CHUNK) -> tuple:
+    """Plan 37: (differing bytes, the first one's index, how many of them hold the probe's scribble 0xA5 in ua: never
+    written) of ua[a0:a0 + n] against ub[b0:b0 + n] (uint8 tensors), chunk by chunk (an equal chunk costs one
+    comparison)."""
+    import torch
+
+    nd, first, a5 = 0, None, 0
+    for s in range(0, n, chunk):
+        m = min(chunk, n - s)
+        p, q = ua[a0 + s:a0 + s + m], ub[b0 + s:b0 + s + m]
+        if torch.equal(p, q):
+            continue
+        ne = p != q
+        nd += int(ne.sum())
+        a5 += int((p[ne] == 0xA5).sum())
+        if first is None:
+            first = s + int(torch.argmax(ne.to(torch.uint8)))
+    return nd, first, a5
+
+
+def slice_diff(g, npages: int, ua, off: int, ub, ref_off: int = 0, ranges=None) -> dict:
+    """Plan 37: the slice at `off` of ua against the reference slice at ref_off of ub over its payload areas (or the
+    given area_ranges-style ranges): differing bytes in all and per area (and how many hold the scribble), each area's
+    and the slice's first differing place (`where`), 16 bytes of both from there (hex)."""
+    out, first = dict(n_diff=0, n_scribble=0, areas={}), None
+    for name, o, n in ranges or area_ranges(g, npages):
+        nd, f, a5 = byte_diff(ua, off + o, ub, ref_off + o, n)
+        if nd:
+            out["areas"][name] = dict(n_diff=nd, n_scribble=a5, first=where(g, o + f))
+            out["n_diff"] += nd
+            out["n_scribble"] += a5
+            first = o + f if first is None else min(first, o + f)
+    out["first"] = None if first is None else where(g, first)
+    if first is not None:
+        out["sample"] = dict(export=bytes(ua[off + first:off + first + 16].tolist()).hex(),
+                             ref=bytes(ub[ref_off + first:ref_off + first + 16].tolist()).hex())
+    return out
+
+
+def page_identity(ua, a0: int, ub, b0: int, npages: int, page_bytes: int) -> dict:
+    """Plan 37: an exported page (ua[a0:a0 + page_bytes]) against every page of the reference's page area (from b0):
+    the first reference page it equals (another one: the gather read the wrong page; None: none), and whether it is all
+    zeros or all the scribble (never written)."""
+    import torch
+
+    p = ua[a0:a0 + page_bytes]
+    same = next((j for j in range(npages) if torch.equal(p, ub[b0 + j * page_bytes:b0 + (j + 1) * page_bytes])), None)
+    return dict(same_as_ref_page=same, zero=bool((p == 0).all()), scribble=bool((p == 0xA5).all()))
+
+
+def mismatch_verdict(fail: list, export: bytes, ref: bytes, retaken: bytes, reread: bytes) -> str:
+    """Plan 37: a mismatching record's verdict from its digests: the export as first read, the first reference, the
+    reference taken again right after (the same state, blocking export) and the export's slice read again after that.
+    The re-read equal to the reference: the copy landed late (host / device ordering); the re-taken reference equal to
+    the export: the first reference was wrong (a probe artifact); equal to the first reference: the export was wrong;
+    neither: the state changed."""
+    if "digest" not in fail:
+        return "header only (payload equal)"
+    if reread == ref:
+        return "export landed late"
+    if retaken == export:
+        return "reference wrong"
+    return "export wrong" if retaken == ref else "state changed"
+
+
+def p_drops(a, c, layout: dict | None = None, rounds: int = D_ROUNDS, arms=D_ARMS) -> dict | None:
+    """Plan 37's device probe (module docstring, "pdrop"), every rank in lockstep through the served RankXfer (outside a
+    scheduler, as p_timed), in two arms of `rounds` rounds each, the same records, P steps and events in both: "control"
+    launches nothing ahead (no drop: each record launched at its event, plan 31 step 2's path), then "drop" forces every
+    drop site of a launched-ahead wave on every rank of every DP group, with a full-width served P step (P_STEP: the
+    profile's TP8 / EP32 collectives) in flight where the served loop has one:
+      S1 (cancel) a mean record launched ahead at a pump leaves `ready`: the next pump's `_prelaunch` drops it;
+      S2 (event) a mean record (M2) launched ahead; then the event of a cap-size record (K2: never launched ahead, it
+         does not fit beside it) needs its room: `_reap(room)` drops M2, whose own event (after K2's copy is joined)
+         launches it again;
+      S4 (pump) a 2-wave record's (W3) event launches its wave 0; once that copy landed, the next step's pump launches a
+         cap-size record (K3) ahead (it fits alone), then W3's wave 1 needs its room: `_reap(room)` drops K3, its
+         gathers queued behind the step's tail regions; K3's own event launches it again;
+      S3 (drain) a mean record (M4) launched ahead, then `drain` (the bench's phase stop); its own event launches it.
+    Every record a rank exports (K2, M2, W3, K3, M4) is checked against the blocking export (plan 12's Exporter) of the
+    same state, taken before the arms and kept: its TAIL, its rid and the blake2b of its slice (scribbled 0xA5 first).
+    For a mismatch (`check`): the failing conditions, the differing bytes against the reference (in all, per area, the
+    first one's place: `slice_diff`), the reference taken again at once and the slice read again after it
+    (`mismatch_verdict`). W3's waves are compared apart: wave 1 once its copy landed (before W3's wave 2 and its join)
+    and again at the end, wave 2 (with the rings and KDA state) at the end. A phase whose extents reuse an earlier
+    phase's space starts after every rank checked that phase (a P step's collectives, or `c.gather` as a barrier):
+    without it (j97, j99) a faster rank's 0xA5 fill of its W3 / K3 slice landed on a slower rank's M2 / K2 / W3 slice
+    before its check. -> on rank 0 `drops_summary`; None elsewhere. layout: kind -> (n, first logical page) (None:
+    `drops_layout`); c.gather: every rank's value in rank order (worker.replica_gather)."""
+    import types
+
+    from merlin.serving.glm5_flash.service import pd_xfer
+    from merlin.serving.glm5_flash.service.pd_handoff import Slice
+    from merlin.serving.glm5_flash.service.scheduler import PrefillChunk
+
+    e, eng, rank, log, perf = c.ecfg, c.eng, c.rank, c.log, time.perf_counter
+    g, tp = rank // e.tp, e.tp
+    x = pd_xfer.RankXfer(eng, e, rank, log, arenas=getattr(c, "arenas", None))
+    x.stream(types.SimpleNamespace(role="prefill", dp=e.dp, apply_events=lambda ev: None, ready={}))
+    if not hasattr(x.rec, "x"):  # (every rank alike)
+        return dict(verdict=None, skipped="the CPU stub: no device record") if rank == 0 else None
+    X_, C_ = P_STEP
+    items = [PrefillChunk(0, C_ - X_, [(1000 + 7919 * i) % 150000 for i in range(X_)]) for _ in range(e.pgroups)]
+    kinds = layout or drops_layout(x, x.cp)
+    geom, G = pd_xfer.geometry_of(eng, e), x.rec.x.geom
+    sb = {k: pd_xfer.slice_bytes(geom, n) for k, (n, _) in kinds.items()}
+    plan = {k: x.export_plan(n) for k, (n, _) in kinds.items()}
+    assert plan["M"][0] == plan["K"][0] == 1 and plan["W"][0] == 2, plan
+    pages = int(e.arena_tokens) // pd_xfer.PAGE * x.cp  # (a group's logical arena pages)
+    assert all(p % x.cp == 0 and p + -(-n // pd_xfer.PAGE) <= pages for n, p in kinds.values()), (kinds, pages)
+    nodes = [int(v) for v in a.nodes.split(",")]
+    region = tp * max(sb["K"] + sb["M"], sb["W"])  # (a group's extents at once: each phase's, checked before the next)
+
+    def ext(gg: int, k: str, at: int = 0) -> dict:  # group gg's record of kind k: its node's arena, after its mates'
+        ka = nodes[gg] % len(x.arenas)
+        mates = [h for h in range(e.dp) if nodes[h] % len(x.arenas) == ka]
+        assert len(mates) * region <= x.arenas[ka].size, ("arena too small", len(mates), region, x.arenas[ka].size)
+        return pd_xfer.Extent(ka, mates.index(gg) * region + at, sb[k], tp).to_dict()
+
+    def rec(r: int, gg: int, k: str):
+        n, p = kinds[k]
+        return types.SimpleNamespace(rid=r, group=gg, slot=e.slots - 1, base=p * pd_xfer.PAGE, pre=n)
+
+    npg = {k: len(x.rec.pages(rec(1, g, k).base, rec(1, g, k).pre)) for k in kinds}  # (this rank's pages of each)
+    def retake(k: str) -> bytes:  # the blocking export of kind k's state now, into a private record: its digest
+        tmp = pd_xfer.Arena.create(sb[k], "glm_pd_pdrop_retake")
+        try:
+            return x.rec.write(tmp, 0, sb[k], rec(1, g, k), True)
+        finally:
+            tmp.close()
+
+    refs = {}  # kind -> (its reference: the blocking export of its state on this rank, kept for byte diffs; digest)
+    for k in kinds:
+        ref = pd_xfer.Arena.create(sb[k], "glm_pd_pdrop_ref")
+        refs[k] = (ref, x.rec.write(ref, 0, sb[k], rec(1, g, k), True))
+    ref_twice = {k: retake(k) == refs[k][1] for k in kinds}  # (the blocking export is repeatable: taken again at once)
+    wr = [wave_ranges(G, u) for u in x.rec.export_units(rec(1, g, "W"), *plan["W"])[1]]  # (W's areas per wave)
+    rid, kind_of, phase_of, checks, bad, waves, rows = [1000], {}, {}, [], [], [], []
+    keys = ["export_ahead_dropped", "export_drop_wait_s"] + [f"export_drop_{s}{u}" for s in pd_xfer.DROP_SITES
+                                                             for u in ("", "_s")]
+
+    def new(k: str, phase: str) -> dict:  # one record of kind k per DP group
+        out = {}
+        for gg in range(e.dp):
+            rid[0] += 1
+            out[gg], kind_of[rid[0]], phase_of[rid[0]] = rec(rid[0], gg, k), k, phase
+        return out
+
+    def ready(*recs) -> None:  # the prefilled requests waiting for their events (PrefillScheduler.ready)
+        x.sched.ready = {s.rid: s for r in recs for s in r.values()}
+
+    def event(recs: dict, at: int = 0) -> dict:  # every rank applies every group's "pd_export" (the group's ranks work)
+        xs = {gg: ext(gg, kind_of[s.rid], at) for gg, s in recs.items()}
+        ar, off = x._slice(xs[g])
+        ar.u8()[off:off + xs[g]["slice_bytes"]].fill_(0xA5)  # (this rank's slice: a record not written fails)
+        for gg, s in recs.items():
+            x.sched.ready.pop(s.rid, None)
+            x._export_begin(s, xs[gg], None)
+        return xs
+
+    def step(fn=None) -> float:  # a served P step with the pump (or fn) at its pump point -> that point's seconds
+        h = eng.prefill_launch(items)
+        t0 = perf()
+        (fn or (lambda: x.pump(True)))()
+        dt = perf() - t0
+        eng.collect(h)
+        return dt
+
+    def dig(ar, off: int, k: str) -> bytes:  # the digest of this rank's slice at off as a record of kind k
+        return pd_xfer.digest(Slice(ar, off, G).area_bytes(npg[k]))
+
+    def check(recs: dict, xs: dict, arm: str, rd: int) -> None:
+        while x.flight:  # (every copy joined: its outputs freed on the main thread)
+            x._join()
+        s = recs[g]
+        k, (ref, want) = kind_of[s.rid], refs[kind_of[s.rid]]
+        ar, off = x._slice(xs[g])
+        d = dig(ar, off, k)
+        fail = [n for n, ok in (("tail", ar.get(off + pd_xfer.C_TAIL) == 1), ("rid", ar.get(off + pd_xfer.H_RID) ==
+                                                                               s.rid), ("digest", d == want)) if not ok]
+        checks.append((arm, s.rid, not fail))
+        if not fail:
+            return
+        m = dict(arm=arm, round=rd, phase=phase_of[s.rid], rid=s.rid, kind=k, rank=rank, group=g, t=x.t, fail=fail)
+        m.update(slice_diff(G, npg[k], ar.u8(), off, ref.u8()))
+        if (m["first"] or {}).get("area") == "pages":  # (its first differing page: another page, zeros, unwritten?)
+            m["page"] = page_identity(ar.u8(), off + G.page_off(m["first"]["page"]), ref.u8(), G.pages_off, npg[k],
+                                      G.page_bytes)
+        d2 = retake(k)  # (the reference again, now: the same state)
+        d3 = dig(ar, off, k)  # (the export's slice read again, after the re-take)
+        m.update(retaken_eq_export=d2 == d, retaken_eq_ref=d2 == want, reread_eq_first=d3 == d,
+                 reread_eq_ref=d3 == want, verdict=mismatch_verdict(fail, d, want, d2, d3))
+        bad.append(m)
+        log(f"PDROP mismatch {json.dumps(m, default=str)}")
+
+    def drops(fn) -> dict:  # this rank's drops during fn: counter deltas (and the pump point's seconds)
+        b = {k: x.stats[k] for k in keys}
+        t = fn()
+        return dict({k: x.stats[k] - b[k] for k in keys}, pump_s=t if isinstance(t, float) else None)
+
+    def wave_diff(xd: dict, w: int) -> dict:  # this rank's W slice against its reference, over wave w's areas
+        ar, off = x._slice(xd)
+        return slice_diff(G, npg["W"], ar.u8(), off, refs["W"][0].u8(), ranges=wr[w])
+
+    if rank == 0:
+        log(f"PDROP start {time.strftime('%H:%M:%S')}: arms {arms}, {rounds} rounds each, records {kinds}, "
+            f"plans {plan}, slices {sb}")
+    for arm in arms:
+        ahead = arm == "drop"
+
+        def offer(*recs) -> None:  # (the control arm launches nothing ahead: its pumps see no prefilled request)
+            ready(*(recs if ahead else ()))
+
+        for rd in range(rounds):
+            row = dict(arm=arm, round=rd)
+            m1 = new("M", "M1")  # S1
+            offer(m1)
+            step()  # (drop arm: m1 launched ahead, under the step's tail regions)
+            ready()
+            row["S1"] = drops(step)  # (drop arm: cancelled, dropped at this step's pump, the step in flight)
+            m2, k2 = new("M", "M2"), new("K", "K2")  # S2
+            offer(m2, k2)  # (drop arm: m2 first, launched ahead; then k2 does not fit beside it)
+            step()
+            row["S2_ahead"] = [m2[g].rid in x.early, k2[g].rid in x.early]
+            xk2 = {}
+            row["S2"] = drops(lambda: xk2.update(event(k2)))  # (drop arm: k2's event needs its room, m2 dropped)
+            xm2 = event(m2, tp * sb["K"])  # (m2's own event, after k2's copy is joined: launched there)
+            check(k2, xk2, arm, rd)
+            check(m2, xm2, arm, rd)
+            w3, k3 = new("W", "W3"), new("K", "K3")  # S4
+            ready()
+            c.gather(None)  # (j99: W3's extent reuses K2's and M2's space: every rank has checked them first)
+            xw3 = event(w3)  # (its wave 1 at the event, wave 2 at the next pump)
+            for f in list(x.flight):  # (wave 1's copy landed: the next pump's `_reap` joins it, so k3 fits)
+                if f["fut"] is not None:
+                    f["fut"].result(timeout=pd_xfer.IMPORT_WAIT_S)
+            landed = wave_diff(xw3[g], 0)  # (W3's wave 1 as it landed, before its join and wave 2)
+            offer(k3)
+            row["S4"] = drops(step)  # (drop arm: k3 launched ahead at the pump, then w3's wave 2 needs its room)
+            check(w3, xw3, arm, rd)
+            waves.append(dict(arm=arm, round=rd, rid=w3[g].rid, rank=rank, wave1_landed=landed,
+                              wave1_final=wave_diff(xw3[g], 0), wave2_final=wave_diff(xw3[g], 1)))
+            c.gather(None)  # (j99: K3's extent reuses W3's space: every rank has checked W3 first)
+            xk3 = event(k3)  # (k3's own event: launched there, in w3's checked space)
+            check(k3, xk3, arm, rd)
+            m4 = new("M", "M4")  # S3
+            offer(m4)
+            step()  # (drop arm: m4 launched ahead)
+            row["S3"] = drops(x.drain)
+            xm4 = event(m4)  # (m4's own event: launched there)
+            check(m4, xm4, arm, rd)
+            rows.append(row)
+            if rank == 0:
+                log(f"PDROP {arm} round {rd}: " + "; ".join(
+                    f"{s} {k} {row[s][f'export_drop_{k}']} wait {1e3 * row[s][f'export_drop_{k}_s']:.3f} ms" for s, k in
+                    (("S1", "cancel"), ("S2", "event"), ("S4", "pump"), ("S3", "drain")))
+                    + f"; checks {checks[-5:]}")
+    x.drain()
+    ref_end = {k: retake(k) == refs[k][1] for k in kinds}  # (each kind's state at the end: as when first taken)
+    for ref, _ in refs.values():
+        ref.close()
+    mine = dict(rank=rank, group=g, rounds=rows, checks=checks, bad=bad, waves=waves, ref_twice=ref_twice,
+                ref_end=ref_end,
+                stats={k: x.stats[k] for k in keys + ["exports", "export_waves", "export_ahead", "export_wait_s",
+                                                      "export_join_s"]},
+                log=[(r["rid"], kind_of.get(r["rid"]), r["waves"], round(1e3 * r["tail_s"], 2), r["ahead_s"] > 0)
+                     for r in x.export_log])
+    every = c.gather(mine)
+    if x._pool is not None:
+        x._pool.shutdown()
+    if rank != 0:
+        return None
+    out = drops_summary(every, rounds, arms)
+    out.update(kinds=kinds, plans=plan, slice_bytes=sb, wave_ranges=wr)
+    log(f"PDROP end {time.strftime('%H:%M:%S')}: {json.dumps({k: out[k] for k in ('verdict', 'arms')}, default=str)}")
+    return out
+
+
+def drops_summary(rows: list, rounds: int, arms=D_ARMS) -> dict:
+    """Plan 37: the probe's ranks (p_drops) -> per arm: per site its drops over every rank and round (expected: one per
+    rank and round in the drop arm, none in the control arm, none at another site), the waits (ms) and the S1 / S4 pump
+    points (ms); the records checked and the mismatches by phase, verdict, failing condition, first area and page
+    identity, their differing and scribble bytes; W3's waves (dirty as landed / at the end); then every mismatch in
+    full, the references that did not repeat at once or changed by the end, the served counters summed over the ranks
+    (rank 0's are what the frontend's /state shows). Verdict PASS iff no record of either arm differs from the blocking
+    export and every arm's drops are as planned on every rank in every round."""
+    import collections
+
+    def ms(xs):
+        xs = sorted(xs)
+        return dict(n=len(xs), median=round(statistics.median(xs), 3), p90=round(xs[int(0.9 * (len(xs) - 1))], 3),
+                    max=round(xs[-1], 3)) if xs else None
+
+    def ident(p: dict) -> str:  # (a mismatching page: `page_identity`)
+        return ("other ref page" if p.get("same_as_ref_page") is not None else "zeros" if p.get("zero") else
+                "scribble (unwritten)" if p.get("scribble") else "no ref page")
+
+    sites, ok = {"S1": "cancel", "S2": "event", "S4": "pump", "S3": "drain"}, bool(rows)
+    bad = sorted((m for row in rows for m in row["bad"]),
+                 key=lambda m: (arms.index(m["arm"]), m["round"], m["rid"], m["rank"]))
+    out = dict(arms={}, mismatches=bad)
+    for arm in arms:
+        rr, st = [r for row in rows for r in row["rounds"] if r["arm"] == arm], {}
+        for site, key in sites.items():
+            got = [r[site] for r in rr]
+            st[site] = dict(site=key, drops=sum(d[f"export_drop_{key}"] for d in got),
+                            expected=len(rows) * rounds if arm == "drop" else 0,
+                            other_sites=sum(d[k] for d in got for k in d if k.startswith("export_drop_") and not
+                                            k.endswith("_s") and k != f"export_drop_{key}"),
+                            wait_ms=ms([1e3 * d[f"export_drop_{key}_s"] for d in got if d[f"export_drop_{key}"]]),
+                            pump_ms=ms([1e3 * d["pump_s"] for d in got if d.get("pump_s") is not None]))
+        mm = [m for m in bad if m["arm"] == arm]
+        n = sum(1 for row in rows for ck in row["checks"] if ck[0] == arm)
+        wv = [w for row in rows for w in row["waves"] if w["arm"] == arm]
+        forced = all(v["drops"] == v["expected"] and not v["other_sites"] for v in st.values())
+        ahead = all(r["S2_ahead"] == ([True, False] if arm == "drop" else [False, False]) for r in rr)
+        out["arms"][arm] = dict(
+            records=n, expected=len(rows) * rounds * 5, mismatches=len(mm),
+            by_phase=dict(collections.Counter(m["phase"] for m in mm)),
+            by_verdict=dict(collections.Counter(m["verdict"] for m in mm)),
+            by_fail=dict(collections.Counter("+".join(m["fail"]) for m in mm)),
+            by_first_area=dict(collections.Counter(str((m.get("first") or {}).get("area")) for m in mm)),
+            by_page_identity=dict(collections.Counter(ident(m["page"]) for m in mm if m.get("page"))),
+            scribble_bytes=sum(m.get("n_scribble", 0) for m in mm),
+            differing_bytes=sum(m.get("n_diff", 0) for m in mm),
+            ranks=sorted({m["rank"] for m in mm}),
+            w3_waves=dict(records=len(wv), **{f"{k}_dirty": sum(1 for w in wv if w[k]["n_diff"]) for k in (
+                "wave1_landed", "wave1_final", "wave2_final")}),
+            sites=st, forced=forced, s2_ahead_as_planned=ahead)
+        ok = ok and not mm and forced and ahead and n == len(rows) * rounds * 5
+    out.update(verdict="PASS" if ok else "FAIL",
+               references=dict(not_repeatable=[(row["rank"], k) for row in rows for k, v in row["ref_twice"].items()
+                                               if not v],
+                               changed_by_the_end=[(row["rank"], k) for row in rows for k, v in row["ref_end"].items()
+                                                   if not v]),
+               w3_waves_dirty=[w for row in rows for w in row["waves"]
+                               if any(w[k]["n_diff"] for k in ("wave1_landed", "wave1_final", "wave2_final"))],
+               totals={k: round(sum(row["stats"][k] for row in rows), 6) for k in rows[0]["stats"]},
+               rank0=rows[0]["stats"],
+               wait_ms_per_rank={row["rank"]: {s: [round(1e3 * r[s][f"export_drop_{k}_s"], 3) for r in row["rounds"]
+                                                   if r["arm"] == "drop"] for s, k in sites.items()} for row in rows},
+               export_log_rank0=rows[0]["log"])
     return out
 
 
@@ -1185,7 +1604,7 @@ def supervise(a) -> int:
         argv = ["--out", str(out), "--work", str(work), "--nodes", ",".join(map(str, nodes)), "--port", str(master),
                 "--world", str(world), "--timed-not-before", str(a.timed_not_before), "--iters", str(a.iters),
                 "--quiet-wait-s", str(a.quiet_wait_s), "--mode", mode, "--ptimed", str(a.ptimed), "--repeats",
-                str(a.repeats)] + (
+                str(a.repeats), "--pdrop", str(a.pdrop)] + (
                     ["--dry"] if a.dry else [])
         procs, logs, cwds = [], [], []
         for r, core in enumerate(cores):
@@ -1240,7 +1659,8 @@ def supervise(a) -> int:
         procs2, logs2, pc_cwds = spawn("pcheck", P_PROFILE, P_PROFILE, "pc")
         t2 = time.time()
         stopped2, marks2 = watch(procs2, logs2, {"selftest": "SELFTEST all ", "warm": "pcheck done",
-                                                 "ptimed": "PTIMED start"}, t2, a.pcheck_timeout_s)
+                                                 "ptimed": "PTIMED start", "pdrop": "PDROP start"}, t2,
+                                 a.pcheck_timeout_s)
         rc2 = [p.wait() for p in procs2]
         pc = json.loads(f.read_text()) if f.exists() else {}
         pc.update(rc=sorted(set(rc2)), stopped=stopped2, marks=marks2, seconds_total=round(time.time() - t2, 1))
@@ -1252,7 +1672,7 @@ def supervise(a) -> int:
     procs, logs, cwds, stopped, marks, rc = [], [], [], None, {}, []
     if pc is not None and pc.get("stop"):  # STOP: a byte differed in the P-pool part; nothing more runs
         stopped = f"not run: the P-pool part stopped ({pc.get('stop')})"
-    else:
+    elif a.loopback:
         procs, logs, cwds = spawn("loopback", PROFILE, PLACE_PROFILE, "lb")
         stopped, marks = watch(procs, logs, {"selftest": "SELFTEST all ", "warm": "loopback: warm-up done",
                                              "timed": "LOOPBACK timed: start", "L7": "LOOPBACK d L7"}, time.time(),
@@ -1269,11 +1689,11 @@ def supervise(a) -> int:
     devs = range(4, 16) if not a.dry else ()
     cores_found = [str(p) for d in [out, work, *cwds, *pc_cwds] for p in Path(d).rglob("core*")
                    if p.is_file() and (p.name == "core" or p.name[5:].isdigit() and p.name[4] == ".")]  # (core dumps)
-    v = verdicts(res, rc, prompts, dec)
+    v = verdicts(res, rc, prompts, dec) if a.loopback else {}  # (plan 37 `--loopback 0`: the P-pool part only)
     lines = {r: lp.read_text(errors="replace").count("PD_KDA_FALLBACK") for r, lp in enumerate(logs) if lp.exists()}
     lines = {r: n for r, n in lines.items() if n}  # (every fallback line must be one a verdict above already failed)
-    attributed = v["warm"]["kda_fallback"] or any(v[k].get("kda_fallback") for k in ("1a", "1b", "L4", "L5", "L6")) \
-        or res.get("timed_kda_fallback")
+    attributed = a.loopback and (v["warm"]["kda_fallback"] or any(v[k].get("kda_fallback") for k in (
+        "1a", "1b", "L4", "L5", "L6")) or res.get("timed_kda_fallback"))
     v["kda_lines"] = dict(ranks=lines, verdict="PASS" if not lines else "FAIL" if not attributed else "attributed")
     v["health"] = dict(before_ok=X.health_ok(health0, devs), after_ok=X.health_ok(health1, devs),
                        unchanged=health0 == health1, verdict="PASS" if health0 == health1 and X.health_ok(
@@ -1281,6 +1701,7 @@ def supervise(a) -> int:
     v["pcheck"] = dict(verdict=None) if pc is None else {k: pc.get(k) for k in (
         "verdict", "profile", "arena_pages", "line_gib", "min_free_held_gib", "rc", "stopped", "seconds_total")}
     v["ptimed"] = ((pc or {}).get("timed") or {}).get("summary")  # (plan 31 step 2's lines)
+    v["pdrop"] = (pc or {}).get("drops")  # (plan 37's forced drop sites)
     nrt = {}  # plan 31's KILL line: any runtime error or timeout (outside the free-HBM probes' refusal dumps)
     for lp in [*logs, *logs2]:
         if lp.exists():
@@ -1294,13 +1715,31 @@ def supervise(a) -> int:
                    startup=res.get("startup"), arenas=placed, nodes=nodes, health_before=health0, health_after=health1,
                    validity=VALIDITY, outside=[w for w in res.get("timed", [])])
     (out / "pd_loopback.json").write_text(json.dumps(summary, indent=1, default=str))
-    for k in ("warm", "1a", "1b", "L4", "L5", "L6", "L7", "health", "kda_lines", "timed", "pcheck", "nrt_errors"):
-        print(f"{k}: {(v[k] or {}).get('verdict')}", flush=True)
+    for k in ("warm", "1a", "1b", "L4", "L5", "L6", "L7", "health", "kda_lines", "timed", "pcheck", "pdrop",
+              "nrt_errors"):
+        if k in v:
+            print(f"{k}: {(v[k] or {}).get('verdict')}", flush=True)
     print(f"PTIMED_SUMMARY {json.dumps(v['ptimed'], default=str)}", flush=True)
-    print(f"timed: {json.dumps(v['timed'])}\nrc {sorted(set(rc))}, stopped {stopped}", flush=True)
+    if a.pdrop:  # plan 37: per arm the drops per site (counts, waits) and the checks; every mismatch, one line each
+        d = v["pdrop"] or {}
+        keep = ("verdict", "skipped", "arms", "references", "totals")
+        print(f"PDROP_SUMMARY {json.dumps({k: d.get(k) for k in keep}, default=str)}", flush=True)
+        for m in d.get("mismatches") or []:
+            f, ar_ = m.get("first") or {}, {k: x_["n_diff"] for k, x_ in m["areas"].items()}
+            cols = ("arm", "round", "phase", "rid", "kind", "rank", "group", "fail", "n_diff", "n_scribble", "verdict")
+            print("PDROP_MISMATCH " + " ".join(f"{k}={m.get(k)}" for k in cols)
+                  + f" first={json.dumps(f)} areas={json.dumps(ar_)} page={json.dumps(m.get('page'))} "
+                    f"sample={json.dumps(m.get('sample'))}", flush=True)
+        for w in d.get("w3_waves_dirty") or []:
+            print("PDROP_W3 " + json.dumps({k: (w[k] if k in ("arm", "round", "rid", "rank") else
+                                                dict(n_diff=w[k]["n_diff"], first=w[k]["first"])) for k in w}),
+                  flush=True)
+    print(f"timed: {json.dumps(v.get('timed'))}\nrc {sorted(set(rc))}, stopped {stopped}", flush=True)
     for ar in arenas:
         ar.close()
-    return 1 if stopped or (pc is not None and pc.get("stopped")) or (any(rc) and not res.get("L7_started")) else 0
+    bad_drop = a.pdrop and not a.dry and ((pc or {}).get("drops") or {}).get("verdict") != "PASS"
+    return 1 if stopped or (pc is not None and pc.get("stopped")) or (any(rc) and not res.get("L7_started")) \
+        or bad_drop else 0
 
 
 def main() -> None:
@@ -1315,6 +1754,8 @@ def main() -> None:
     ap.add_argument("--pcheck-first", type=int, default=0)  # 1: the P-pool part before the loopback (plan 31 step 2)
     ap.add_argument("--ptimed", type=int, default=0)  # 1: plan 31 step 2's timed export arms in the P-pool part
     ap.add_argument("--repeats", type=int, default=1)  # 0: no prefill-repeat phases (plan 19's digests: information)
+    ap.add_argument("--pdrop", type=int, default=0)  # 1: plan 37's forced drop sites in the P-pool part (`p_drops`)
+    ap.add_argument("--loopback", type=int, default=1)  # 0: no loopback part (plan 37: the P-pool part alone)
     ap.add_argument("--quiet-wait-s", type=float, default=1200.0)
     ap.add_argument("--arena-gb", type=float, default=16.0)
     ap.add_argument("--timeout-s", type=float, default=8400.0)

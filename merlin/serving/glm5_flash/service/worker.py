@@ -35,6 +35,7 @@ progress and step statistics back to the frontend.
 from __future__ import annotations
 
 import argparse
+import collections
 import ctypes
 import gc
 import os
@@ -444,6 +445,27 @@ class StepTimer:
                     dec_rc={k: tuple(v) for k, v in self.dec_rc.items()})
 
 
+class _StepTime:
+    """Plan 42 step 3: one step key's step times (launch to ids, s) on the leader (Leader.step_key): the running
+    average the late exchange is timed by (EMA) and the shortest of the last RECENT steps (its fail-safe's end)."""
+
+    RECENT = 16
+    ALPHA = 0.125
+
+    __slots__ = ("avg", "recent")
+
+    def __init__(self, s: float):
+        self.avg = s
+        self.recent = collections.deque([s], maxlen=self.RECENT)
+
+    def add(self, s: float) -> None:
+        self.avg += self.ALPHA * (s - self.avg)
+        self.recent.append(s)
+
+    def lo(self) -> float:
+        return min(self.recent)
+
+
 class Leader:
     """Rank 0's frontend side: wave admission gate, cancels, token and statistics reports."""
 
@@ -460,6 +482,9 @@ class Leader:
         self.was_idle = True
         self.timer = StepTimer()
         self.t_stats = 0.0
+        self.lm = getattr(link, "meter", None)  # plan 42: the link's counters (link.LinkMeter; test links have none)
+        self.steps: dict = {}  # plan 42 step 3: step_key -> _StepTime (the late exchange's timing)
+        self.late_run = None  # (launch, shortest step, decode s) of the step's late exchange, for its overrun
 
     # ------------------------------------------------------------------ admission gate
     def _deadline(self) -> float | None:
@@ -481,7 +506,10 @@ class Leader:
         return min(max(self.last_arrival, self.idle_since) + S.WAVE_QUIET_S, first + S.WAVE_CAP_S)
 
     def _absorb(self, msgs, out: list) -> None:
+        lm = self.lm
         for m in msgs:
+            if lm is not None:
+                lm.take(m)  # plan 42: the frame's link record joins this step's batch (an add's: once released)
             kind = m[0]
             if kind == "add":
                 now = time.monotonic()
@@ -491,6 +519,8 @@ class Leader:
                 for i, (_, a) in enumerate(self.held):
                     if a[1] == m[1]:
                         del self.held[i]
+                        if lm is not None:
+                            lm.held.pop(m[1], None)
                         self.link.send(("freed", [m[1]]))
                         break
                 else:
@@ -500,24 +530,32 @@ class Leader:
             elif kind.startswith("pd_"):  # glm-agentx-uc-c32 plan 15: the router's hand-off steps (pd_sched.py)
                 out.append(m)
 
-    def events(self, idle: bool) -> list:
+    def events(self, idle: bool, limit: int | None = None) -> list:
         """This step's event batch. Busy: drain without blocking. Idle: wait for a message, the wave deadline or the
-        1 s keep-alive (non-leaders block in the broadcast meanwhile)."""
+        1 s keep-alive (non-leaders block in the broadcast meanwhile). limit (plan 42 step 3, the late exchange): read
+        at most `limit` bytes of the link."""
         out: list = []
+        lm = self.lm
+        if lm is not None:
+            lm.begin(not idle)  # plan 42: one exchange
         t_end = time.monotonic() + (1.0 if idle else 0.0)
         while True:
             wait = 0.0
             if idle and not out:
                 dl = self._deadline()
                 wait = max(0.0, min(t_end, dl if dl is not None else t_end) - time.monotonic())
-            self._absorb(self.link.recv(wait), out)
+            self._absorb(self.link.recv(wait) if limit is None else self.link.recv(wait, limit=limit), out)
             dl = self._deadline()
             now = time.monotonic()
             if dl is not None and now >= dl:
                 self._release(now)
+                if lm is not None:
+                    lm.release(m[1] for _, m in self.held)
                 out.extend(m for _, m in self.held)
                 self.held.clear()
             if out or not idle or now >= t_end:
+                if lm is not None:
+                    lm.end()
                 return out
 
     def _release(self, now: float) -> None:
@@ -545,8 +583,65 @@ class Leader:
         for m in getattr(self.sched, "take_reports", tuple)():  # glm-agentx-uc-c32 plan 15: a P/D pool's hand-off
             self.link.send(m)
 
+    @staticmethod
+    def step_key(plan) -> tuple:
+        """Plan 42 step 3: the step-time population of a plan: its shape and whether it runs prefix-cache ops (a
+        host-tier reload or a snapshot copy lengthens a step: a step without ops is timed by steps without ops)."""
+        return plan.shape, bool(plan.ops)
+
+    def late_events(self, plan, t_launch: float) -> list:
+        """Plan 42 step 3: the prefill pool's late exchange of the step in flight (every rank exchanges, see serve):
+        the frames that arrived since the step's first exchange, read at t_launch (time.perf_counter() of the launch)
+        + LATE_FRAC x the running-average step time of the plan's `step_key` (or of its shortest recent step, `lo`,
+        when shorter) and applied with the step's batch. Fail-safe (the late exchange delays collect only if it
+        outlasts the device step): an empty batch at once while the key has fewer than LATE_MIN_STEPS steps or
+        averages under LATE_FLOOR_MS; the link's pending bytes read only if LATE_COST_MS + LATE_NS_PER_BYTE each still
+        ends by `end`, LATE_GUARD_MS before t_launch + lo (else they wait for the next step's exchange), and at most
+        those bytes (no frame that arrives meanwhile)."""
+        lm, est, perf = self.lm, self.steps.get(self.step_key(plan)), time.perf_counter
+        if est is None or len(est.recent) < S.LATE_MIN_STEPS or est.avg * 1e3 < S.LATE_FLOOR_MS:
+            if lm is not None:
+                lm.n_late_skip += 1
+            return []
+        lo = est.lo()
+        end = t_launch + lo - S.LATE_GUARD_MS / 1e3
+        cost = S.LATE_COST_MS / 1e3
+        dt = t_launch + S.LATE_FRAC * min(est.avg, lo) - perf()
+        if dt > 0:
+            time.sleep(dt)
+        t0 = perf()
+        self.late_run = (t_launch, lo, 0.0)
+        if lm is not None:
+            lm.n_late += 1
+        queued, partial = self.link.pending()
+        if not queued:
+            return []
+        if t0 + cost + (queued + partial) * S.LATE_NS_PER_BYTE * 1e-9 > end:
+            if lm is not None:
+                lm.n_late_budget += 1
+            return []
+        if lm is not None:
+            lm.late = True
+        out = self.events(False, limit=queued)
+        if lm is not None:
+            lm.late = False
+        self.late_run = (t_launch, lo, perf() - t0)  # (the read and decode: about every rank's decode of the batch)
+        return out
+
     def after_step(self, plan, toks, t_launch: float, t_collect: float, t_ids: float) -> None:
         self.timer.record(plan.kind, t_launch, t_collect, t_ids, plan.shape[2], rows_key(plan.shape))
+        key = self.step_key(plan)  # plan 42 step 3: the step times the late exchange is timed by
+        st = self.steps.get(key)
+        if st is None:
+            self.steps[key] = _StepTime(t_ids - t_launch)
+        else:
+            st.add(t_ids - t_launch)
+        if self.late_run is not None:  # (its late exchange: how far past the shortest step's end it may have held
+            t0, lo, dec = self.late_run  # collect, and how long collect still waited for the device)
+            self.late_run = None
+            if self.lm is not None:
+                w = 1e3 * (t_ids - t_collect)
+                self.lm.overrun(max(0.0, 1e3 * (t_collect + dec - t0 - lo)), w, w < S.LATE_HELD_MS)
         if STEP_LOG and (plan.kind == "prefill" or plan.ops or any(f is not None for _, _, f in toks)):
             # AgentX stage 1 diagnostics (GLM_STEP_LOG=1): prefill steps, steps with prefix-cache ops, finishes
             items = [(it.start, len(it.ids), it.base) if it is not None else None for it in plan.items] \
@@ -560,6 +655,8 @@ class Leader:
             self.send_stats()
 
     def after_events(self, freed: list) -> None:
+        if self.lm is not None:
+            self.lm.applied()  # plan 42: this step's link frames are applied (before an idle transition's stats)
         self._cached()
         if freed:
             self.link.send(("freed", freed))
@@ -579,6 +676,8 @@ class Leader:
         d["running"] = self.sched.n_admitted()
         d["queued"] = len(self.held) + len(self.sched.waiting)
         d["row_cap"] = self.sched.max_rows
+        if self.lm is not None:  # plan 42: the link counters since the previous stats (the frontend keeps them)
+            d["link"] = self.lm.report()
         if getattr(self.sched, "arena", 0):
             d["arena_free"] = self.sched.arena_free()
         cache = getattr(self.sched, "cache", None)
@@ -587,6 +686,9 @@ class Leader:
                                      entries=[len(x) for x in cache.entries],
                                      snap_free=[len(x) for x in cache.snap_free],
                                      host_entries=[len(x) for x in cache.hosts], host_used=list(cache.host_used))
+        xfer = getattr(self.sched, "xfer", None)
+        if xfer is not None:  # plan 37: a P/D pool leader's hand-off counters (pd_xfer.RankXfer.stats)
+            d["xfer"] = dict(xfer.stats)
         self.link.send(("stats", d))
         self.t_stats = time.monotonic()
 
@@ -614,10 +716,13 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
     sched = pd_sched.scheduler_class(role)(
         ecfg, S.EOS_IDS, chunk=S.chunk(prof), max_rows=cap, warmed=warmed, on_admit=on_admit,
         wave_capacity=prof.wave_capacity(ecfg.pgroups, cap), spec=spec, continuous=prof.continuous, prefix=pcfg,
-        coalesce=S.coalesce_config(prof), defer_steps=S.prefill_defer_steps(prof), xhalf=ecfg.prefill_xhalf)
+        coalesce=S.coalesce_config(prof), defer_steps=S.prefill_defer_steps(prof), xhalf=ecfg.prefill_xhalf,
+        **pd_sched.pool_options(role, prof))  # (plan 41: the decode pool's admission rule)
     if role is not None:
         pd_xfer.attach_rank(sched, eng, ecfg, rank, log, on_selftest=lambda kind, text: selftest._exit(
             selftest.exit_code("pd_handoff", kind), log, True))
+    if role == "decode":
+        log(f"decode-only admission: {sched.admit} (Profile.decode_admit)")
     if sched.cache is not None:
         log(f"prefix reuse on: {ecfg.kda_snaps} KDA snapshot slots per DP group, arena {ecfg.arena_tokens} tokens, "
             f"host tier {sched.cache.host_bytes / 2**30:.2f} GiB per rank (page {sched.cache.page_bytes} B, "
@@ -638,6 +743,11 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
     lead = Leader(link, sched, log) if rank == 0 else None
     exchange = Exchange(rank)
     pump = getattr(sched, "pump", None)  # plan 15 stage 3: a P/D pool's streamed hand-off (pd_xfer.RankXfer.pump)
+    late_on = role == "prefill" and S.late_exchange(prof)  # plan 42 step 3 (the pool's role and profile: every rank)
+    if late_on:
+        log(f"late exchange on: at {S.LATE_FRAC:g} x the step key's average (or shortest recent) step from launch, "
+            f"from {S.LATE_MIN_STEPS} steps and a {S.LATE_FLOOR_MS:g} ms average, ending {S.LATE_GUARD_MS:g} ms before "
+            f"the key's shortest recent step ({S.LATE_COST_MS:g} ms + {S.LATE_NS_PER_BYTE:g} ns per pending byte)")
     perf = time.perf_counter
     gc.collect()
     gc.freeze()
@@ -669,6 +779,10 @@ def serve(eng, ecfg, rank: int, link, warmed, log, cap: int, fb=_DEFAULT) -> Non
                 nxt = (np_, fb(np_.items, h, np_.src))
         moved = pump(plan is not None) if pump is not None else False  # (plan 15 stage 3: the hand-off's pieces)
         events = exchange(lead.events(plan is None and not moved) if lead else None)
+        if late_on and plan is not None:  # plan 42 step 3: every rank, a step in flight; the leader times it
+            late = exchange(lead.late_events(plan, t_launch) if lead else None)
+            if late:
+                events = events + late  # (applied after the first exchange's)
         if plan is not None:
             t_collect = perf()
             ids = eng.collect(h)

@@ -40,7 +40,7 @@ from aiohttp import web
 
 from . import pd_roles, pd_router, selftest
 from . import settings as S
-from .link import FrameBuffer, frame
+from .link import FrameBuffer, frame, router_link
 from .textstream import StopMatcher, TextStream
 
 DEBUG_PLACE = os.environ.get("GLM_DEBUG_PLACE", "") == "1"  # AgentX stage 1 diagnostics: request-pinned placement
@@ -150,11 +150,14 @@ class Replica:
         self.last_progress = time.monotonic()
         self.active = 0  # registered requests routed here (queued, running, or awaiting cancel confirmation)
         self.stats: dict = {}
+        self.tx = None  # plan 42: the link's router-side counters (link.LinkTx, from spawn)
 
     def spawn(self, base_env: dict, log_dir: Path) -> None:
         cores = self.cores
         master = _free_port()
         fsock, lsock = socket.socketpair()
+        # plan 42: an 8 MiB router send buffer, so that one busy leader exchange drains a whole frame
+        self.tx = router_link(fsock, lsock, S.max_context(self.svc.prof))
         comm = S.COMM_PORTS[self.index]
         for rank, core in enumerate(cores):
             env = dict(base_env)
@@ -177,6 +180,14 @@ class Replica:
         self.sock = fsock
         log.info("replica %d: %d ranks on cores %d-%d (gloo port %d, NEURON_RT_ROOT_COMM_ID port %d)", self.index,
                  self.world, cores[0], cores[-1], master, comm)
+        tx = self.tx
+        log.info("replica %d link: router end SO_SNDBUF %d B granted (%d B asked), leader end SO_RCVBUF %d B / "
+                 "SO_SNDBUF %d B; one frame <= %d B", self.index, tx.sndbuf, tx.want, tx.leader_bufs["rcvbuf"],
+                 tx.leader_bufs["sndbuf"], tx.max_frame)
+        if tx.short:
+            log.warning("replica %d link: the router end's SO_SNDBUF (%d B granted) is smaller than one frame of the "
+                        "largest prompt (%d B): such a frame takes more than one busy leader exchange (raise "
+                        "net.core.wmem_max to >= %d)", self.index, tx.sndbuf, tx.max_frame, tx.want // 2)
         if self.pd is not None:
             log.info("replica %d is the %s pool (profile %s) on cores %s", self.index, self.pd["role"],
                      self.pd["profile"], pd_roles.fmt_cpulist(cores))
@@ -187,7 +198,10 @@ class Replica:
 
     def send(self, msg) -> None:
         if self.writer is not None and not self.writer.is_closing():
-            self.writer.write(frame(msg))
+            data = frame(msg)
+            if self.tx is not None:  # plan 42: its end offset, send time and kind, the transport's backlog ahead of it
+                self.tx.sent_frame(len(data), msg[0], self.writer.transport.get_write_buffer_size())
+            self.writer.write(data)
 
     async def _read(self, reader: asyncio.StreamReader) -> None:
         buf = FrameBuffer()
@@ -378,6 +392,8 @@ class Service:
                     req.cached = int(n)
                     req.group = g[0] if g else None
         elif kind == "stats":
+            if rep.tx is not None:  # plan 42: the leader's link counters since its previous stats
+                rep.tx.report(msg[1].pop("link", None))
             rep.stats = msg[1]
         elif kind == "warm":
             _, done, total, label, secs = msg
@@ -941,9 +957,13 @@ def _replica_state(r: Replica) -> dict:
     out = {k: s.get(k, 0) for k in keys}
     out["prefill_steps_by_groups"] = list(s.get("prefill_steps_by_groups") or [])  # plan 5 (index = groups - 1)
     out["spec_accept_hist"] = list(s.get("spec_accept_hist") or [])
+    if s.get("xfer") is not None:  # plan 37: a P/D pool leader's hand-off counters (its rank's, group 0)
+        out["xfer"] = s["xfer"]
     if s.get("prefix_cache") is not None:  # AgentX stage 1
         out["prefix_cache"] = s["prefix_cache"]
         out["arena_free"] = s.get("arena_free")
+    if s.get("admit"):  # glm-agentx-uc-c32 plan 41: a P/D decode pool's admission telemetry (pd_sched.DecodeScheduler)
+        out["admit"] = s["admit"]
     waves = s.get("waves", 0)
     out.update(
         wave_rows_mean=round(s.get("wave_rows_total", 0) / waves, 2) if waves else None,
@@ -969,6 +989,8 @@ def _replica_state(r: Replica) -> dict:
         out["cap_probe_ms"] = (r.info.get("cap_probe") or {}).get("medians_ms")
         if r.info.get("free_hbm_gib") is not None:  # (GLM_FREE_HBM_PROBE=1: every rank's free HBM after warm-up)
             out["free_hbm_gib"] = r.info["free_hbm_gib"]
+    if getattr(r, "tx", None) is not None:  # plan 42: the link's drain (granted buffers, per exchange, per frame, age)
+        out["link"] = r.tx.state()
     return out
 
 

@@ -26,8 +26,10 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import types
+import weakref
 from pathlib import Path
 
 import pytest
@@ -72,7 +74,8 @@ def test_two_pool_profile_beside_the_colocated_one():
     assert p.decode_layout == "pd_prefill" and (p.slots, p.rows_per_group, p.kda_snaps) == (9, 8, 16)
     assert d == dataclasses.replace(S.PROFILES["AGENTX_UC_C32_D"], name=PDD, numa_place=True, spec_rows=(16, 24),
                                     rows_per_group=6, slots=7,
-                                    dsa_cp_fuse=2, dsa_cp_fuse_rows=(16, 24))  # (plan 9 step 3: fuse 2)
+                                    dsa_cp_fuse=2, dsa_cp_fuse_rows=(16, 24),  # (plan 9 step 3: fuse 2)
+                                    decode_admit="backfill")  # (plan 41: the backfill admission)
     assert d.decode_layout == "pd_decode" and d.arena_tokens == colo.arena_tokens
     assert p.host_tier_gb == colo.host_tier_gb and d.kda_snaps == 0 and d.host_tier_gb == 0  # (D: no prefix cache)
     assert S.kda_snaps(d) == 0 and S.prefix_config(ecfg(PDD), d) is None
@@ -604,7 +607,8 @@ class _Rank:
         self.sched = pd_sched.scheduler_class(role)(
             self.e, S.EOS_IDS, chunk=prof.chunk, max_rows=prof.rows_per_group, on_admit=self.eng.on_admit,
             wave_capacity=prof.wave_capacity(self.e.pgroups, prof.rows_per_group), spec=SPEC if mtp else None,
-            continuous=prof.continuous, prefix=pcfg, coalesce=S.coalesce_config(prof))
+            continuous=prof.continuous, prefix=pcfg, coalesce=S.coalesce_config(prof),
+            **pd_sched.pool_options(role, prof))  # (the worker's: the decode pool's admission rule, plan 41)
         self.xfer = None
         if role is not None:
             self.xfer = pd_xfer.attach_rank(self.sched, self.eng, self.e, rank, lambda *_: None, arenas=arenas,
@@ -1106,7 +1110,8 @@ def _session_tokens(profile, tmp_path, monkeypatch):
             toks, fin, req = await _generate(svc, ids, 29, safe, "sess")
             res.append((toks, fin, req.cached))
         assert await _drained(svc)
-        return res, (svc.router.stats() if svc.router is not None else None)
+        state = json.loads((await svc.h_state(None)).body)  # (plan 37: /state, as the evaluator's final_state)
+        return res, (svc.router.stats() if svc.router is not None else None), state
 
     code, out = _service(profile, tmp_path, monkeypatch, scenario)
     assert code == 0, code
@@ -1116,8 +1121,14 @@ def _session_tokens(profile, tmp_path, monkeypatch):
 def test_service_three_turn_session_equals_the_colocated_service(tmp_path, monkeypatch):
     turns, pd = _session_tokens(PD, tmp_path, monkeypatch)
     _, colo = _session_tokens(COLO, tmp_path, monkeypatch)
-    res_pd, stats = pd["result"]
-    res_colo, _ = colo["result"]
+    res_pd, stats, state = pd["result"]
+    res_colo, _, state_colo = colo["result"]
+    # plan 37 (T4): each pool leader's hand-off counters reach /state through the worker's link (replicas[k].xfer);
+    # the colocated replica has none; the evaluator writes final_state as strict JSON
+    xp, xd = (rep.get("xfer") or {} for rep in state["replicas"])
+    assert {"exports", "export_waves", "export_ahead_dropped", "export_drop_wait_s", "export_drop_pump_s"} <= set(xp)
+    assert {"imports", "import_wait_s"} <= set(xd) and not any("xfer" in rep for rep in state_colo["replicas"])
+    json.dumps(state, allow_nan=False)
     assert [(t, f) for t, f, _ in res_pd] == [(t, f) for t, f, _ in res_colo]
     for (toks, fin, _), (ids, _) in zip(res_pd, turns):
         assert toks == stub_out(ids, 29) and fin == "length"
@@ -1536,7 +1547,9 @@ def test_threaded_export_launched_ahead_at_the_pump(monkeypatch):
     """Plan 31 step 2b on CPU pools: a prefilled request of the rank's group (the scheduler's `ready`) has its record's
     gathers launched at the pump, before its event; the event then launches nothing (it waits and hands off), completes
     the request (None) and the record equals the blocking export bit for bit; a request that leaves `ready` without its
-    event has its outputs dropped at the next pump; past EXPORT_CAP the pump launches nothing and the event does."""
+    event has its outputs dropped at the next pump; past EXPORT_CAP the pump launches nothing and the event does.
+    Plan 37 (T2): a wave launched ahead and dropped for another request's room at that request's event is launched
+    again by its own event, and both records equal the blocking export bit for bit; nothing stays held."""
     ar = pd_xfer.Arena.create(8 << 20 << 4, "pd_test_ahead")
     try:
         (x0, _), (x1, _) = _xfer_pair(13, ar)
@@ -1587,5 +1600,335 @@ def test_threaded_export_launched_ahead_at_the_pump(monkeypatch):
             x.sched.ready = {}
             x.pump(True)
             assert not x.early and x._held() == 0
+            assert x.stats["export_drop_cancel"] == x.stats["export_ahead_dropped"] == 1  # (plan 37: counted)
+        # plan 37 (T2): 20 launched ahead; 21's event needs room for one such wave beside it: 20 is dropped there, 21
+        # launched; 20's own event then launches it again (its gathers twice in all)
+        s20, s21 = (types.SimpleNamespace(rid=r, group=0, slot=1, base=0, pre=n) for r in (20, 21))
+        xd20, xd21 = (pd_xfer.Extent(0, k * 2 * sb, sb, 2).to_dict() for k in (1, 2))
+        for x in (x0, x1):
+            monkeypatch.setattr(pd_xfer, "EXPORT_CAP", 1 << 30)
+            calls.clear()
+            x.sched.ready = {20: s20}
+            x.pump(True)
+            assert 20 in x.early and calls[x.t] == 1
+            monkeypatch.setattr(pd_xfer, "EXPORT_CAP", 2 * x._held() - 1)  # (room for one such wave, not two)
+            x.sched.ready = {20: s20, 21: s21}
+            d0 = x.stats["export_drop_event"]
+            assert x._export_begin(s21, xd21, None) is None and calls[x.t] == 2  # (21 at its event: 20 dropped)
+            assert 20 not in x.early and x.stats["export_drop_event"] == d0 + 1
+            x.sched.ready = {20: s20}
+            assert x._export_begin(s20, xd20, None) is None and calls[x.t] == 3  # (20 again, at its own event)
+            x.sched.ready = {}
+            check(x, s21, xd21)
+            check(x, s20, xd20)
+            assert x._held() == 0 and not x.early and not x.flight
+            assert x.export_log[-1]["rid"] == 20 and x.export_log[-1]["ahead_s"] == 0  # (launched at the event)
     finally:
         ar.close()
+
+
+_WAVES = itertools.count()
+
+
+def _tag_waves(x, log, tags):
+    """Plan 37: every wave of x's gathers tagged (its last output's id -> tag) and each of its tensors' release (the
+    outputs and the index tensors, weakref finalizers) logged as ("free", tag)."""
+    orig = x.rec.export_gather
+
+    def gather(*a):
+        out = orig(*a)
+        if out:
+            tag, last = f"t{x.t}.w{next(_WAVES)}", out[-1][1][-1]
+            tags[id(last)] = tag
+            for _u, outs, idx in out:
+                for o in list(outs) + [idx]:
+                    weakref.finalize(o, log.append, ("free", tag))
+            weakref.finalize(last, tags.pop, id(last), None)  # (an id is reused once its tensor is gone)
+            log.append(("launch", tag))
+        return out
+
+    x.rec.export_gather = gather
+
+
+@pytest.mark.parametrize("site", ["S1_cancel", "S2_event", "S3_drain", "S4_pump"])
+def test_threaded_export_drop_waits_before_release(monkeypatch, site):
+    """Plan 37 (T1) on CPU pools: a launched-ahead wave that is dropped is released (its gather outputs and the index
+    tensors they read) only after a wait on its last output (the gather launched last: executions retire in order),
+    at each drop site: S1 its request left `ready` (a cancel: the next pump's `_prelaunch`), S2 another request's event
+    needs its room (`_reap(room)`), S3 `drain`, S4 a 2-wave record's next wave needs its room in the same pump that
+    launched it (`_reap(room)` right after `_prelaunch`). Every drop is counted, in all and per site, with the seconds
+    waited."""
+    log, tags = [], {}
+    orig_wait = pd_xfer.wait
+
+    def rec_wait(out):
+        o = out
+        while isinstance(o, (tuple, list)):
+            o = o[0]
+        log.append(("wait", tags.get(id(o), "?")))
+        time.sleep(0.002)  # (a wait the counters must show)
+        return orig_wait(out)
+
+    monkeypatch.setattr(pd_xfer, "wait", rec_wait)
+    ar = pd_xfer.Arena.create(8 << 20 << 4, "pd_test_drop")
+    try:
+        (x, _), _ = _xfer_pair(13, ar)
+        _tag_waves(x, log, tags)
+        geom = pd_xfer.geometry_of(x.eng, x.eng.ecfg)
+        n1 = pd_xfer.PAGE + 5  # 2 logical pages: one per TP rank, one wave
+
+        def S(rid, n):
+            return types.SimpleNamespace(rid=rid, group=0, slot=1, base=0, pre=n)
+
+        def xd(k, n):
+            return pd_xfer.Extent(0, k * (32 << 20), pd_xfer.slice_bytes(geom, n), 2).to_dict()
+
+        def ahead(rid):  # rid's wave launched at a pump: -> its tag
+            k = len(log)
+            x.sched.ready = {rid: S(rid, n1)}
+            x.pump(True)
+            assert rid in x.early
+            return [t for kind, t in log[k:] if kind == "launch"][0]
+
+        before = dict(x.stats)
+        if site == "S1_cancel":
+            tag = ahead(10)
+            x.sched.ready = {}  # (cancelled before its event)
+            x.pump(True)
+        elif site == "S2_event":
+            tag = ahead(20)
+            monkeypatch.setattr(pd_xfer, "EXPORT_CAP", 2 * x._held() - 1)  # (room for one such wave, not two)
+            x.sched.ready = {20: S(20, n1), 21: S(21, n1)}
+            assert x._export_begin(S(21, n1), xd(1, n1), None) is None  # (21 was never launched ahead: its event)
+        elif site == "S3_drain":
+            tag = ahead(30)
+            x.drain()
+        else:
+            unit, ring_kda = x.rec.export_unit_bytes()
+            monkeypatch.setattr(pd_xfer, "EXPORT_CAP", unit + ring_kda)  # (one unit and the tail per wave)
+            n5 = 4 * pd_xfer.PAGE + 5  # 5 logical pages: TP rank 0 holds 3 (2 units), rank 1 two
+            assert x.export_plan(n5)[0] == 2
+            x.sched.ready = {}
+            assert x._export_begin(S(40, n5), xd(2, n5), None) is False  # (wave 0 at its event, wave 1 at a pump)
+            while x.flight:  # (wave 0's copy landed and joined: the pump's prelaunch fits)
+                x._join()
+            k = len(log)
+            x.sched.ready = {41: S(41, n1)}
+            x.pump(True)  # (41 launched ahead, then 40's wave 1 needs its room: 41 dropped in the same pump)
+            launched = [t for kind, t in log[k:] if kind == "launch"]
+            assert len(launched) == 2, launched
+            tag = launched[0]
+        mine = [kind for kind, t in log if t == tag]
+        assert "free" in mine, (site, "the dropped wave was never released", mine)
+        assert "wait" in mine and mine.index("wait") < mine.index("free"), (site, "released before a wait on its last "
+                                                                                  "output", mine)
+        assert not x.early
+        key ={"S1_cancel": "cancel", "S2_event": "event", "S3_drain": "drain", "S4_pump": "pump"}[site]
+        dropped = {k: x.stats[k] - before.get(k, 0) for k in x.stats if k.startswith("export_drop") or k ==
+                   "export_ahead_dropped"}
+        assert dropped["export_ahead_dropped"] == 1 and dropped[f"export_drop_{key}"] == 1, dropped
+        assert sum(v for k, v in dropped.items() if k.startswith("export_drop_") and not k.endswith("_s")) == 1
+        assert dropped[f"export_drop_{key}_s"] >= 0.002 and dropped["export_drop_wait_s"] >= 0.002, dropped
+        x.drain()
+    finally:
+        ar.close()
+
+
+def _pdrop_cpu(monkeypatch, rounds=2, corrupt=None):
+    """Plan 37's device probe (bench/pd_loopback.py `p_drops`, the job's `--pdrop 1`) on one CPU pool rank (the device
+    record's regions, eager; no P step) at the cap of one unit and the tail per wave: M one page on this rank, K the
+    largest one-wave record (2 pages), W two waves of one unit (4 pages). corrupt(slc, gathered): called after each
+    wave's copy (a test's fault). -> (rank 0's summary, the geometry)."""
+    from merlin.serving.glm5_flash.bench import pd_loopback as LB
+
+    ar = pd_xfer.Arena.create(8 << 20 << 4, "pd_test_pdrop")
+    try:
+        eng = _shell(13, t=0)
+        eng.prefill_launch, eng.collect = (lambda items: None), (lambda h: None)
+        e = types.SimpleNamespace(tp=2, dp=1, slots=5, pgroups=1, arena_tokens=8 * pd_xfer.PAGE, arena_cp=2)
+        x = pd_xfer.RankXfer(eng, e, 0, lambda *_: None, arenas=[ar])
+        unit, ring_kda = x.rec.export_unit_bytes()
+        monkeypatch.setattr(pd_xfer, "EXPORT_CAP", unit + ring_kda)  # (one unit and the tail per wave)
+        if corrupt is not None:
+            orig = pd_xfer.copy_wave
+
+            def copy(rec, slc, ctx, gathered, clock=time.perf_counter):
+                r = orig(rec, slc, ctx, gathered, clock)
+                corrupt(slc, gathered)
+                return r
+
+            monkeypatch.setattr(pd_xfer, "copy_wave", copy)
+        pg = pd_xfer.PAGE
+        layout = {"M": (2 * pg - 2, 12), "K": (4 * pg - 2, 8), "W": (8 * pg - 2, 0)}  # (1, 2 and 4 pages on rank 0)
+        assert {k: x.export_plan(n)[0] for k, (n, _) in layout.items()} == {"M": 1, "K": 1, "W": 2}
+        c = types.SimpleNamespace(ecfg=e, eng=eng, rank=0, log=lambda *_: None, gather=lambda v: [v], arenas=[ar])
+        return LB.p_drops(types.SimpleNamespace(nodes="0"), c, layout=layout, rounds=rounds), x.rec.x.geom
+    finally:
+        ar.close()
+
+
+def test_pdrop_probe_forces_every_site_on_cpu_pools(monkeypatch):
+    """Plan 37's device probe on a CPU pool rank: the control arm launches nothing ahead and drops nothing, the drop
+    arm forces every drop site once per round as planned (S2's mean record launched ahead and its cap-size one not),
+    and every record either arm exports equals the blocking export (W3's waves too, as landed and at the end)."""
+    out, _ = _pdrop_cpu(monkeypatch)
+    assert out["verdict"] == "PASS" and out["mismatches"] == [] and out["w3_waves_dirty"] == [], out
+    for arm, n in (("control", 0), ("drop", 2)):
+        a = out["arms"][arm]
+        assert (a["records"], a["expected"], a["mismatches"], a["forced"], a["s2_ahead_as_planned"]) == (
+            10, 10, 0, True, True), a
+        assert a["w3_waves"] == dict(records=2, wave1_landed_dirty=0, wave1_final_dirty=0, wave2_final_dirty=0)
+        for site, key in (("S1", "cancel"), ("S2", "event"), ("S4", "pump"), ("S3", "drain")):
+            v = a["sites"][site]
+            assert (v["site"], v["drops"], v["expected"], v["other_sites"]) == (key, n, n, 0), (arm, v)
+    assert out["totals"]["export_ahead_dropped"] == 8 and out["rank0"]["export_drop_wait_s"] > 0
+    assert [r[4] for r in out["export_log_rank0"]] == [False] * 20  # (every record exported at its own event)
+
+
+def test_pdrop_probe_diagnoses_a_corrupted_record(monkeypatch):
+    """Plan 37 (j97's follow-up) on a CPU pool rank, three faults as copies land: one byte of the first W3's wave 2
+    (page 3, layer 1, latent element 3), one of the next M record's rings, and the next K record's page 1 replaced by
+    its page 0 (a wrong page gathered). Each mismatch names its arm, round, phase, rid, kind and rank, the failing
+    condition (the digest), its differing bytes and their first place, the page it holds (none of the reference's, or
+    reference page 0), and the verdict "export wrong" (the reference taken again equals the first one, the slice read
+    again still differs); W3's wave 1 is clean as landed and at the end, its wave 2 is not; the references are
+    repeatable and unchanged at the end; the verdict function covers its other outcomes."""
+    from merlin.serving.glm5_flash.bench import pd_loopback as LB
+
+    hits = []
+
+    def corrupt(slc, gathered):
+        kinds, u = [un[0] for un, _, _ in gathered], slc.a.u8()
+        if slc.npages() == 4 and "kda" in kinds and not hits:  # (W: its wave 2 carries the KDA state)
+            u[slc.off + slc.g.page_off(3) + 2 * (slc.g.layer_elems + 3)] ^= 0x01
+            hits.append(("W", slc.rid()))
+        elif slc.npages() == 1 and len(hits) == 1 and slc.rid() > hits[0][1]:  # (the next M record: its rings)
+            u[slc.off + slc.g.ring_off + 7] ^= 0x10
+            hits.append(("M", slc.rid()))
+        elif slc.npages() == 2 and len(hits) == 2:  # (the next K record: page 1 holds its page 0)
+            p0, p1, n = slc.off + slc.g.page_off(0), slc.off + slc.g.page_off(1), slc.g.page_bytes
+            u[p1:p1 + n] = u[p0:p0 + n].clone()
+            hits.append(("K", slc.rid()))
+
+    out, geom = _pdrop_cpu(monkeypatch, corrupt=corrupt)
+    assert [h[0] for h in hits] == ["W", "M", "K"] and out["verdict"] == "FAIL"
+    mm = {m["rid"]: m for m in out["mismatches"]}
+    assert sorted(mm) == sorted(h[1] for h in hits), out["mismatches"]
+    w, m, k = (mm[h[1]] for h in hits)
+    assert (w["arm"], w["round"], w["phase"], w["kind"], w["rank"], w["group"]) == ("control", 0, "W3", "W", 0, 0)
+    assert (w["fail"], w["n_diff"], w["verdict"]) == (["digest"], 1, "export wrong") and w["areas"].keys() == {"pages"}
+    assert w["first"] == dict(off=geom.page_off(3) + 2 * (geom.layer_elems + 3), area="pages", page=3, unit=1,
+                              layer=1, part="latent", row=0)
+    assert w["page"] == dict(same_as_ref_page=None, zero=False, scribble=False) and 0 <= w["n_scribble"] <= 1
+    assert w["retaken_eq_ref"] and not w["retaken_eq_export"] and w["reread_eq_first"] and not w["reread_eq_ref"]
+    assert len(bytes.fromhex(w["sample"]["export"])) == 16 and w["sample"]["export"] != w["sample"]["ref"]
+    assert (m["phase"], m["kind"], m["fail"], m["n_diff"], m["verdict"]) == ("M4", "M", ["digest"], 1, "export wrong")
+    assert m["first"] == dict(off=geom.ring_off + 7, area="rings", layer=0) and "page" not in m
+    assert (k["arm"], k["round"], k["phase"], k["fail"], k["verdict"]) == ("control", 1, "K2", ["digest"],
+                                                                           "export wrong")
+    assert k["first"]["area"] == "pages" and k["first"]["page"] == 1 and k["page"]["same_as_ref_page"] == 0
+    assert 0 < k["n_diff"] <= geom.page_bytes
+    a = out["arms"]["control"]
+    assert a["mismatches"] == 3 and a["by_phase"] == {"W3": 1, "M4": 1, "K2": 1}
+    assert a["by_verdict"] == {"export wrong": 3} and a["by_page_identity"] == {"no ref page": 1, "other ref page": 1}
+    assert a["w3_waves"] == dict(records=2, wave1_landed_dirty=0, wave1_final_dirty=0, wave2_final_dirty=1)
+    (dirty,) = out["w3_waves_dirty"]
+    assert dirty["rid"] == w["rid"] and dirty["wave2_final"]["first"] == w["first"]
+    assert out["arms"]["drop"]["mismatches"] == 0
+    assert out["references"] == dict(not_repeatable=[], changed_by_the_end=[])
+    V = LB.mismatch_verdict
+    assert V(["tail"], b"e", b"e", b"e", b"e") == "header only (payload equal)"
+    assert V(["digest"], b"e", b"r", b"x", b"r") == "export landed late"
+    assert V(["digest"], b"e", b"r", b"e", b"e") == "reference wrong"
+    assert V(["digest"], b"e", b"r", b"x", b"e") == "state changed"
+
+
+def test_router_written_deadline_fails_closed(monkeypatch):
+    """Plan 37 (T3) through the real router and both pools in-process: one request's P copy is held (its helper thread
+    blocks before it writes), so its slice never shows TAIL; WRITTEN_WAIT_S after P reported it exported the router
+    stops the service with EXIT_RANK_DIED (3), naming the request and its slice without TAIL, and never sends its
+    import, not even once the copy is released and TAIL lands; the released copy leaves no thread behind."""
+    from merlin.serving.glm5_flash.service.frontend import EXIT_RANK_DIED
+
+    gate, held, target = threading.Event(), [], []
+    orig_copy = pd_xfer.copy_wave
+
+    def copy(rec, slc, ctx, gathered, clock=time.perf_counter):
+        if target and slc.rid() == target[0]:
+            held.append(threading.current_thread())
+            assert gate.wait(60)
+        return orig_copy(rec, slc, ctx, gathered, clock)
+
+    monkeypatch.setattr(pd_xfer, "copy_wave", copy)
+    monkeypatch.setattr(pd_router, "WRITTEN_WAIT_S", 0.2)
+    pd = _PD(monkeypatch)
+    r, imports = pd.router, []
+    orig_import = r._import
+
+    def imp(R):
+        imports.append(R.rid)
+        return orig_import(R)
+
+    r._import = imp
+
+    async def go():
+        pd.ready()
+        await pd.run(lambda: pd.svc.ready)
+        rid = pd.submit(prompt(3000, 31), 8)
+        target.append(rid)
+        t0 = time.monotonic()
+        await pd.run(lambda: pd.svc.stopped is not None)
+        waited = time.monotonic() - t0
+        R = r.reqs[rid]
+        a, before = r.arenas[R.ext.arena], pd_xfer.extent_written(r.arenas[R.ext.arena], R.ext, rid)
+        gate.set()
+        for _ in range(500):  # (the copy lands now: TAIL; the router polls no more)
+            if pd_xfer.extent_written(a, R.ext, rid):
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)  # (any poll still scheduled would run here)
+        return rid, waited, before, pd_xfer.extent_written(a, R.ext, rid)
+
+    rid, waited, before, after = asyncio.run(go())
+    code, why = pd.svc.stopped
+    assert code == EXIT_RANK_DIED == 3 and f"request {rid}:" in why and "slice(s) [0]" in why, pd.svc.stopped
+    assert waited >= 0.2 and r.counters["written_timeouts"] == 1 and len(held) == 1
+    assert not before and after and rid not in imports and r.reqs[rid].d is None  # (no import, even after TAIL)
+    for x in pd.P.ranks:
+        if x.xfer._pool is not None:
+            x.xfer._pool.shutdown(wait=True)
+    assert not any(t.is_alive() for t in held)
+
+
+def test_xfer_counters_reach_the_frontend_state(monkeypatch):
+    """Plan 37 (T4): a P/D pool leader's stats carry its rank's hand-off counters (pd_xfer.RankXfer.stats as `xfer`:
+    exports, waves, launched-ahead drops in all and per site with their waits; D: imports) and the frontend's /state
+    passes them through as replicas[k].xfer, strict JSON as the evaluator writes final_state; a colocated replica has
+    none."""
+    from merlin.serving.glm5_flash.service import frontend
+
+    pd = _PD(monkeypatch)
+
+    async def go():
+        pd.ready()
+        await pd.run(lambda: pd.svc.ready)
+        rid = pd.submit(prompt(3000, 41), 8, place=(0, 0))  # (prefill and decode DP group 0: the leaders' own)
+        await pd.run(pd.done(rid))
+        await pd.run(pd.quiet)
+
+    asyncio.run(go())
+    keys = {"exports", "export_waves", "export_ahead_dropped", "export_drop_wait_s"} | {
+        f"export_drop_{site}{u}" for site in pd_xfer.DROP_SITES for u in ("", "_s")}
+    assert keys <= set(pd.P.ranks[0].xfer.stats)
+    for pool, kind in ((pd.P, "exports"), (pd.D, "imports")):
+        pool.link.sent.clear()
+        pool.lead.send_stats()
+        (_, d), = [m for m in pool.link.sent if m[0] == "stats"]
+        mine = pool.ranks[0].xfer.stats
+        assert d["xfer"] == mine and d["xfer"] is not mine and mine[kind] >= 1, (kind, d["xfer"])
+        out = frontend._replica_state(types.SimpleNamespace(stats=d, active=0, info={}))
+        assert out["xfer"] == mine
+        json.dumps(out, allow_nan=False)
+    colo = _Colo(monkeypatch).pool
+    colo.lead.send_stats()
+    assert colo.link.sent[-1][0] == "stats" and "xfer" not in colo.link.sent[-1][1]

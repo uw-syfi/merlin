@@ -13,8 +13,9 @@ the token queue). Per request:
             fit waits (backpressure: P keeps it in its slot and prefills on), then ("pd_export", rid, extent) to P
   exported  P's ranks launched their slices' gathers and completed the request (slot freed, the prefix kept):
             ("pd_exported", [(rid, ok)]); plan 31: their helper threads may still be copying, so the request is
-            WRITING (its extent cannot be freed) until every slice shows TAIL (`_when_written`, POLL_S polls); then the
-            router sends ("pd_import", rid, ids, max_tokens, ignore_eos, handoff, extent) to D
+            WRITING (its extent cannot be freed) until every slice shows TAIL (`_when_written`, POLL_S polls; plan 37:
+            a slice still without it WRITTEN_WAIT_S after the report stops the service); then the router sends
+            ("pd_import", rid, ids, max_tokens, ignore_eos, handoff, extent) to D
   imported  D's decode-only admission seated it ("pd_seated") and its ranks imported their slices ("pd_imported");
             the extent is freed once every slice is DONE (pd_xfer.extent_quiet). D's first iteration verifies the
             prompt-tail pair (token 1) and D streams every token ("tok") to the frontend; D's finish frees its seat.
@@ -47,6 +48,9 @@ from .pd_sched import Handoff
 
 log = logging.getLogger("merlin.serving.glm5_flash.service")
 POLL_S = 0.002  # extents waiting for their last counters (a rank behind its leader by one event batch)
+# plan 37: the longest a reported export may lack TAIL before the router stops the service (`_when_written`): 3 x the
+# prefill rank's own limit, whose error can take 2 x (the age check, then a `_join` blocked at the cap): it comes first
+WRITTEN_WAIT_S = float(os.environ.get("GLM_PD_WRITTEN_WAIT_S", 3 * pd_xfer.IMPORT_WAIT_S))
 STUB_ARENA_MB = 64
 DEVICE_ARENA_GB = 32  # per NUMA node: 18 mean (131k-token) records of 1.86 GB, or two 1M ones of 13.8 GB
 
@@ -292,12 +296,27 @@ class PDRouter:
         self.D.send(("pd_import", R.rid, R.ids, R.max_tokens, R.ignore_eos, tuple(R.h),
                      R.ext.to_dict(digest=R.selftest)) + ((R.place[1],) if R.place is not None else ()))
 
-    def _when_written(self, R: PDReq, fn) -> None:
+    def _when_written(self, R: PDReq, fn, t0: float | None = None) -> None:
+        """fn() once every slice of R's record shows TAIL (POLL_S polls from t0, the first). Plan 37: a slice still
+        without it WRITTEN_WAIT_S later stops the service (fails closed; fn never runs): a copy that hangs blocks its
+        prefill rank's in-order helper, so that group's later exports would hang too."""
         if self.closed or R.ext is None:
             return
-        if pd_xfer.extent_written(self.arenas[R.ext.arena], R.ext, R.rid):
+        a, now = self.arenas[R.ext.arena], time.monotonic()
+        if pd_xfer.extent_written(a, R.ext, R.rid):
             return fn()
-        asyncio.get_running_loop().call_later(POLL_S, self._when_written, R, fn)
+        t0 = now if t0 is None else t0
+        if now - t0 > WRITTEN_WAIT_S:
+            from .frontend import EXIT_RANK_DIED, EXIT_WARMUP_FAILED
+
+            late = [t for t in range(R.ext.ranks) if a.get(R.ext.slice_off(t) + pd_xfer.H_RID) != R.rid
+                    or a.get(R.ext.slice_off(t) + pd_xfer.C_TAIL) != 1]
+            self.counters["written_timeouts"] += 1
+            return self.svc.stop(EXIT_RANK_DIED if self.svc.ready else EXIT_WARMUP_FAILED,
+                                 f"P/D export of request {R.rid}: slice(s) {late} of its extent show no TAIL "
+                                 f"{now - t0:.0f} s after its prefill pool reported it exported (WRITTEN_WAIT_S "
+                                 f"{WRITTEN_WAIT_S:.0f} s): its import is never sent")
+        asyncio.get_running_loop().call_later(POLL_S, self._when_written, R, fn, t0)
 
     def _corrupt_then_import(self, R: PDReq, spec) -> None:
         t, b = spec

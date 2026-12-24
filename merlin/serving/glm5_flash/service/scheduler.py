@@ -226,6 +226,8 @@ class SchedStats:
     defer_steps: int = 0  # glm-agentx-c1-p90 plan 3: decode iterations run while a prefill was deferred
     defer_cap_hits: int = 0  # deferral spells that reached the cap (the alternation resumed)
     xhalf_steps: int = 0  # prefill steps that ran a cross-half wavefront pair (module docstring)
+    # glm-agentx-uc-c32 plan 41: a P/D decode pool's admission telemetry (pd_sched.DecodeScheduler; empty elsewhere)
+    admit: dict = field(default_factory=dict)
 
 
 def rows_key(shape: tuple):
@@ -478,12 +480,17 @@ class ReplicaScheduler:
         return None
 
     def _take(self, g: int, base: int, need: int) -> None:
+        """Take [base, base + need) of group g's arena: the start of a free range (first fit) or a part inside one
+        (plan 41: the decode-only admission's placement at the top of a free range)."""
         for i, (lo, hi) in enumerate(self.space[g]):
             if lo == base:
                 if hi - lo == need:
                     del self.space[g][i]
                 else:
                     self.space[g][i][0] = lo + need
+                return
+            if lo < base and base + need <= hi:
+                self.space[g][i:i + 1] = [[lo, base]] + ([[base + need, hi]] if base + need < hi else [])
                 return
         raise AssertionError((g, base, need, self.space[g]))
 
