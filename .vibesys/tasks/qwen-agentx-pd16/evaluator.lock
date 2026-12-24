@@ -1,0 +1,29 @@
+{
+ "evaluator": ".vibesys/evaluators/qwen-flash-next",
+ "files": {
+  "CONTRACT-agentx.md": "3791c801a6550df042ed72ad33be31c0020c17c4d432dcf270f293dbcad0b30d",
+  "agentx_bench.py": "cde9bb17126d6224464f39f4c98a526625cff94644bd108f8dd8c91ec9afddf4",
+  "checks_agentx.py": "a4186906a4ab774f42574652b7bc221a274c0e3795635cbcb74741c8165ce015",
+  "checks_common.py": "28721f80ce1d44290ee36d0fed37c434f1de08443f620f772b4daaca9c15d561",
+  "contract.py": "44151a80e45f3747a836bb8bdab16e8dd7e7ff9d4660f2b025f7c87c21a6a712",
+  "device_gate.py": "959fbdbd6e4f4b62b3de4f3104632ff469d065d040369e969c1def56e909854d",
+  "evaluate.py": "fd08d0bff6a48f91191b500b46bab6df1a165406a090463c4d19a6cf878b3ee4",
+  "hardware_lock.py": "c5bcdf7e7ef55a33873f63509414de656ea5064636f7b776a5ccf88c80410e64",
+  "instrumentation/sitecustomize.py": "bbb25e9f978ae9e814afed68d05a0f1c2503719eeed2a10332942314d735c12d",
+  "lock.py": "71ee1cc24eba911dcb8e3a1cd7af158632933a9220ffdbb70b85e135f24b6d2c",
+  "mock_agentx.py": "dafc418e76dfedff54162dfbe513affea0252114d8e512e68032476a4f9744fe",
+  "mock_server.py": "87322f542963f70680128c0e12897da34e376ff1cbda56f3fe3ea9d1bf1d1e70",
+  "mtp.py": "121b421fc5871093d27c38fd8791f33f4755e1e71648b839eee94e4e49c610c0",
+  "provenance.py": "0c7e90f94496c6c98553e9fdbb2c037938dda8e463ecec25fbacd305d214c946",
+  "reference/meta.json": "12787248e4b5b76bec949a90a80e420e37dd95e6b381274c4b61f4de51bd1856",
+  "reference/model_pins.json": "070319782e97a9d41d6f3ac3bda79d339396b4a909d93e7954729aa1e976e2ea",
+  "reference/oracle/code.json": "f5d921dd89e3e8852e294b8cd7d885a16ce26109a90dc9b2008fc6858110214b",
+  "reference/oracle/france.json": "79ac349ac047cbf4fca1789ddce8451d2ea40413749e61eaab75f6e40097af7b",
+  "reference/oracle/long.json": "967190b5fd5440a5024dc50d9355e8ac278f0133ab2596899e7efea2b269f498",
+  "reference/oracle/sky.json": "658ae93094f24d2102aeaa12eabe382677b2c6b4df90aeb76e82b920d9f57b4f",
+  "reference/oracle/story.json": "be7e7b6b79e0b55116f0d1a6b80bd7ad18ac74cb9ff0c44aa7b92f8d8350950c",
+  "reference/oracle_hashes.json": "4333e9325123327f72da0d330ac01b28e9f657205535e7022b349c2bcaac4f82",
+  "scope.py": "0695dda15dc6c6a52bc46f0595f83412d13eb7127f2be50cbeb05af098b92950",
+  "selftest.py": "a412edd09b60f5a6a509908e61dd7d4c857f8106a0383902100c6de0c1500f6c"
+ }
+}

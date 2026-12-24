@@ -1,0 +1,19 @@
+{
+ "cores": 64,
+ "host_private_gb": 1400,
+ "allowed_mtp_draft_tokens": [
+  0,
+  2
+ ],
+ "objectives": {
+  "throughput": "agentx_pd16_tput_per_chip",
+  "interactivity": "agentx_pd16_median_intvty"
+ },
+ "milestone": {
+  "name": "M1",
+  "tput_per_chip": 25500.0,
+  "median_intvty": 35.0,
+  "p90_intvty": 30.0
+ },
+ "note": "The deployment contract of qwen-agentx-pd16 on top of the shared contract (task.json, .vibesys/evaluators/qwen-flash-next/CONTRACT-agentx.md); evaluator/pd16_contract.py validates it. cores: a check and a measure run on the whole node, all 64 LNC2 cores (16 chips), and every one of them must hold exactly one engine rank. host_private_gb: the whole deployment's private host memory (anonymous + shmem PSS of the service's process tree), checked as MemAvailable before launch and as the peak while it runs (the 8 x 150 GB of qwen-agentx-2chip was 1,200 GB; 1,400 GB leaves room for a decode pool's host KV tier and still keeps ~700 GB of the 2.1 TB host for the page cache, the harness and the OS). allowed_mtp_draft_tokens: MTP off (the base) or k = 2 with InferenceX's golden AL 2.06 (the operator's spec, 2026-12-12); any other k is refused. objectives: the [pareto] pair, both 0 unless the run is valid. milestone: the operator's Milestone 1 (25.5k tok/s/chip at >= 35 / 30 tok/s/user p50 / p90), reported as meets_m1 (1.0 when all three hold on a valid run, else 0.0) and not scored."
+}
