@@ -37,8 +37,8 @@ from . import cpu_diag
 from .profiles import BLOCK_SIZE, MODEL, NATURAL_EOS, Profile
 from .prompt_slab import as_u32
 from .protocol import (MAX_BODY_BYTES, ChatChunks, InvalidRequest, append_ph, cancel_record, chat_budget,
-                       chat_completion, chat_record, decode_body, done_event, error_body, new_record, token_event,
-                       validate_chat, validate_generate)
+                       chat_completion, chat_record, decode_body, done_event, error_body, new_record,
+                       normalize_tool_call_arguments, token_event, validate_chat, validate_generate)
 from .tokenize_memo import TokenizeMemo, memo_config_of
 
 HEAD_TIMEOUT_S = 60.0
@@ -201,11 +201,12 @@ class Frontend:
         if cpu_diag.get() is not None:
             return self._tokenize_diag(raw, cpu_diag.get())
         req = validate_chat(decode_body(raw), self.profile)
+        msgs = normalize_tool_call_arguments(req.messages)
         self.tok_loaded.result()
         tok = self.tok_pool.get()
         try:
             try:
-                out = tok.apply_chat_template(req.messages, tools=req.tools, add_generation_prompt=True,
+                out = tok.apply_chat_template(msgs, tools=req.tools, add_generation_prompt=True,
                                               tokenize=True, **req.chat_template_kwargs)
             except Exception as e:  # noqa: BLE001 - a template error is the client's (bad messages/kwargs)
                 raise InvalidRequest(400, f"chat template failed: {type(e).__name__}: {e}") from None
@@ -228,13 +229,14 @@ class Frontend:
         pc = time.perf_counter
         t0 = pc()
         req = validate_chat(decode_body(raw), self.profile)
+        msgs = normalize_tool_call_arguments(req.messages)
         t1 = pc()
         self.tok_loaded.result()
         tok = self.tok_pool.get()
         t2 = pc()
         try:
             try:
-                out = tok.apply_chat_template(req.messages, tools=req.tools, add_generation_prompt=True,
+                out = tok.apply_chat_template(msgs, tools=req.tools, add_generation_prompt=True,
                                               tokenize=True, **req.chat_template_kwargs)
             except Exception as e:  # noqa: BLE001 - a template error is the client's (bad messages/kwargs)
                 raise InvalidRequest(400, f"chat template failed: {type(e).__name__}: {e}") from None

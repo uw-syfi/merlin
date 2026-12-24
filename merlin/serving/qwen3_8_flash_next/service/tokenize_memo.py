@@ -40,7 +40,7 @@ from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from .protocol import InvalidRequest
+from .protocol import InvalidRequest, normalize_tool_call_arguments
 
 MEMO_ENV = "FLASHNEXT_TOKENIZE_MEMO"
 DEFAULT_MB = 512          # ~64M tokens of pieces (str + uint32 ids ~7.6 B/token on AgentX text)
@@ -123,8 +123,9 @@ def memo_unsupported(tok) -> str | None:
 
 def full_ids(tok, req) -> list:
     """Today's path (frontend._tokenize before plan 142): apply_chat_template(tokenize=True) -> list of ints."""
+    msgs = normalize_tool_call_arguments(req.messages)
     try:
-        out = tok.apply_chat_template(req.messages, tools=req.tools, add_generation_prompt=True,
+        out = tok.apply_chat_template(msgs, tools=req.tools, add_generation_prompt=True,
                                       tokenize=True, **req.chat_template_kwargs)
     except Exception as e:  # noqa: BLE001 - a template error is the client's (bad messages/kwargs)
         raise InvalidRequest(400, f"chat template failed: {type(e).__name__}: {e}") from None
@@ -138,8 +139,9 @@ def full_ids(tok, req) -> list:
 
 def render(tok, req) -> str:
     """Today's render: the text apply_chat_template(tokenize=True) encodes."""
+    msgs = normalize_tool_call_arguments(req.messages)
     try:
-        return tok.apply_chat_template(req.messages, tools=req.tools, add_generation_prompt=True,
+        return tok.apply_chat_template(msgs, tools=req.tools, add_generation_prompt=True,
                                        tokenize=False, **req.chat_template_kwargs)
     except Exception as e:  # noqa: BLE001 - the same error today's call raises (it renders first)
         raise InvalidRequest(400, f"chat template failed: {type(e).__name__}: {e}") from None

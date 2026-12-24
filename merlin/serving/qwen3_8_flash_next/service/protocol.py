@@ -258,6 +258,69 @@ def _optional(body, name, default):
     return default if value is None else value
 
 
+def normalize_tool_call_arguments(messages: list) -> list:
+    """Parse OpenAI-wire JSON string `tool_calls[].function.arguments` into dicts for chat templates.
+
+    Matches vLLM's `_postprocess_messages`: empty/whitespace strings become `{}`; valid JSON object strings are
+    replaced with the parsed dict; non-dict JSON or malformed JSON strings are left untouched so the template either
+    handles them or raises a client 400 error. Returns the original list untouched when no change is needed, and
+    never mutates caller dicts in place.
+    """
+    out = None
+    for i, msg in enumerate(messages):
+        if type(msg) is not dict or msg.get("role") != "assistant":
+            continue
+        calls = msg.get("tool_calls")
+        if type(calls) is not list or not calls:
+            continue
+        new_calls = None
+        for j, tc in enumerate(calls):
+            if type(tc) is not dict:
+                continue
+            fn = tc.get("function")
+            if type(fn) is dict and isinstance(fn.get("arguments"), str):
+                raw = fn["arguments"]
+                parsed = {} if not raw.strip() else None
+                if parsed is None:
+                    try:
+                        val = json.loads(raw)
+                        if isinstance(val, dict):
+                            parsed = val
+                    except json.JSONDecodeError:
+                        pass
+                if parsed is not None:
+                    if new_calls is None:
+                        new_calls = list(calls)
+                    new_fn = dict(fn)
+                    new_fn["arguments"] = parsed
+                    new_tc = dict(tc)
+                    new_tc["function"] = new_fn
+                    new_calls[j] = new_tc
+            elif "function" not in tc and isinstance(tc.get("arguments"), str):
+                raw = tc["arguments"]
+                parsed = {} if not raw.strip() else None
+                if parsed is None:
+                    try:
+                        val = json.loads(raw)
+                        if isinstance(val, dict):
+                            parsed = val
+                    except json.JSONDecodeError:
+                        pass
+                if parsed is not None:
+                    if new_calls is None:
+                        new_calls = list(calls)
+                    new_tc = dict(tc)
+                    new_tc["arguments"] = parsed
+                    new_calls[j] = new_tc
+        if new_calls is not None:
+            if out is None:
+                out = list(messages)
+            new_msg = dict(msg)
+            new_msg["tool_calls"] = new_calls
+            out[i] = new_msg
+    return messages if out is None else out
+
+
 def validate_chat(body, profile: Profile) -> ChatRequest:
     """POST /v1/chat/completions body -> ChatRequest (no tokenizer needed), or InvalidRequest(400).
     Unknown fields are ignored (OpenAI clients send many)."""
