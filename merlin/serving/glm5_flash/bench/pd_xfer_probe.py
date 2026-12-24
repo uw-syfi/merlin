@@ -11,7 +11,7 @@ NEURON_RT_ROOT_COMM_ID (every NEFF loads collectives: neuron/NOTES.md; j42 faile
 
     vibesys-cli submit command <sha> --image harness --gpus 48 --plan 12 --outputs --timeout 2h --note "..." -- \
         bash -c 'ulimit -c 0 || exit 2; export NEURON_RT_EXEC_TIMEOUT=60; python -m merlin.serving.glm5_flash.bench.pd_xfer_probe'
-    (job 4: --gpus 16 and `... pd_xfer_probe --cases c`)
+    (job 4: --gpus 16 and `... pd_xfer_probe --cases c`; plan 31's job 5: --gpus 16 --plan 31 and `--cases t`)
 
 Groups. 8 consecutive cores of the job = one TP8 group of 2 chips. The pairs come from the cores the job was given and
 their NUMA nodes (`neuron-ls -j`): S = the 1st and 3rd group of the node holding the most groups (same node), X = that
@@ -63,6 +63,22 @@ job's processes are pinned off the cap CPUs 25-28,121-124.
 Job 4 (`--cases c`, 16 cores): (c) alone on S = G1 -> G2 (one P and one D group per 4-chip block), the KDA import in its
 static per-slot form (`HandoffXfer.unpack_kda`), every slot (c) imports into built and run in (c)'s untimed warm-up.
 
+Job 5, plan 31 step 1 (`--cases t`, 16 cores = one 4-chip block: G1 = its first 2 chips, G2 the other 2, so each of
+the block's 2 PCIe switches carries one chip of each group: the same-direction worst case): (t) threaded export. Every
+rank runs (c)'s prefill-like chain; at each chain boundary (nothing in flight) an exporting rank joins the copy it
+handed off at the previous boundary (r7), launches every gather of one wave of a record (the served regions: 2-page
+r_page_pack, r_ring_gather, r_kda_pack), waits for the last, hands the outputs to its helper thread and starts the next
+chain at once; the helper copy_s them into the rank's memfd slice in record order, PAGES after each page unit and TAIL
+last (after the data). The main thread holds every output until it joins the copy. Records (this rank's pages): mean
+6 (179 MB with rings and KDA), p90 10 (286 MB), r990k 62 (1.66 GB) in 2 waves, the second at the next boundary. Per
+size, after warm-up, ABBA x2 as A T1 T2 T2 T1 A (A: chains alone; T1: G1 exports one record per chain, G2 chains alone;
+T2: both export), t_chains chains per phase, one slice per record, each scribbled before its phase and checked after it
+(counters, blake2b against the source read through the host tier's regions; rc 3 on a difference); then one untimed
+import per size into other pages and slot (the 990k: its own pages, poisoned first) read back the same way. Readings:
+r1 helper D2H GB/s per rank, r2 boundary -> TAIL, r3 main-thread boundary time, r4 period (boundary + chain) inflation
+T over A per rank, r5 free HBM with a wave's outputs held (allocate until refused), r6 bitwise, r7 join waits; the job
+reads its frozen lines (T_LINES) under its validity rule (T_VALIDITY) and gates on the brief's device health (T_HEALTH).
+
 Outputs ($VIBESYS_ARTIFACTS_DIR): pd_xfer_summary.json (tables against the plan's predictions and kill lines),
 pd_xfer_rank<NN>.json (every rank's raw timings, digests and windows), pd_xfer_r<NN>.log, pd_xfer_plan.json (groups,
 pairs, arenas, placement), pd_xfer_outside.jsonl (1 s host samples), health before / after. rc 0: done; 3: a byte
@@ -103,6 +119,20 @@ VALIDITY = ("job 4: a timed window is VALID iff (1) its gate sample, the outside
             "load over the 1 s sampler intervals covering the window is <= 100% of one CPU; NOT_COMPUTABLE if either "
             "is; (c) is INVALID if the KDA import fell back to r_kda_scatter or a graph compiled inside a timed (c) "
             "window; the cap CPUs' busy, cs/s and the window-boundary reading (jobs 2-3's line) are reported only")
+T_VALIDITY = ("job 5 (plan 31, the lead's job-4 gate): a timed window is VALID iff its gate sample, the outside load "
+              "(host /proc/stat user+nice+system+steal minus the job container's cgroup cpu.stat usage) over the last 2 "
+              "whole 1 s sampler intervals taken while every rank sat idle before the window, is <= 100% of one CPU (the "
+              "sampler pinned off CPUs 25-28,121-124); NOT_COMPUTABLE if it is; INVALID if any rank compiled a graph in "
+              "it; the covering intervals' outside load, the cap CPUs' busy, cs/s and the window-boundary reading are "
+              "reported only. A round (A T1 T2 T2 T1 A) is valid iff its 6 windows are; r4 uses valid rounds, r1-r3 and "
+              "r7 valid windows; with fewer than 2 valid mean-record rounds the timing lines are not evaluated")
+T_LINES = ("frozen 12-21 19:10Z, read on the mean record (r2: median over the arm's exporting ranks of each rank's median "
+           "boundary -> TAIL; r4: median over them of each rank's mean period / A's - 1, period = boundary + chain): "
+           "PASS iff bitwise everywhere, r2 T1 <= 150 ms, r2 T2 <= 300 ms, r4 T1 <= +1.5%, r4 T2 <= +3%; KILL the "
+           "helper-thread copy if r4 T1 > +3% or r2 T1 >= one chain (A's median period); STOP on any byte mismatch")
+# the brief's device health since the 12-21 reset (neuron0/3: a stale fabric_error flag, j73-j78 ran on every chip);
+# case (t) runs only if every device of the job reads exactly this ((hw_error_event, unhealthy_components); else 1, "")
+T_HEALTH = {0: ("5", "fabric_error"), 3: ("5", "fabric_error"), 10: ("2", ""), 14: ("2", ""), 15: ("2", "")}
 # j6 (glm5-trn2 h2d_probe, chips 0-1, 8 ranks): GB/s per rank
 J6 = {"spill2": (2.90, 3.03), "spill4": (1.41, 1.45), "fill2": (3.31, 4.29), "fill4": (3.39, 4.56),
       "kda_spill": (3.23, 4.11), "kda_fill": (1.07, 1.26)}
@@ -155,6 +185,18 @@ class Cfg:
     stall_s: float = 900.0
     deadline_s: float = 6600.0
     compile_deadline_s: float = 3600.0
+    # (t), plan 31 step 1 (module doc): this rank's record pages, sources, import destinations (r990k: its own pages,
+    # 62 + 62 > 89), waves per record, pages per gather (pd_xfer.GATHER_PAGES), chains per phase
+    t_sizes: tuple = ("mean", "p90", "r990k")
+    t_reqs: dict = field(default_factory=lambda: {"mean": 6, "p90": 10, "r990k": 62})
+    t_src: dict = field(default_factory=lambda: {"mean": (63, 69), "p90": (69, 79), "r990k": (1, 63)})
+    t_dst: dict = field(default_factory=lambda: {"mean": (79, 85), "p90": (79, 89), "r990k": (1, 63)})
+    t_waves: dict = field(default_factory=lambda: {"mean": 1, "p90": 1, "r990k": 2})
+    t_gather: int = 2
+    t_chains: int = 4
+    t_rounds: int = 2  # ABBA rounds per size (A T1 T2 T2 T1 A each)
+    t_join_s: float = 60.0  # a helper copy not joined by then fails the rank (no silent hang)
+    t_phase_s: float = 300.0  # a phase past this dumps every thread's stack and exits the rank
     cases: str = "abcde"
     dry: bool = False
     dry_fallback: bool = False  # --dry only: every static KDA import region refuses to compile (the fallback path)
@@ -167,7 +209,9 @@ class Cfg:
                    pieces=(1, 2, 4), reps={"tail": 2, "mean": 2, "r990k": 1}, arena_gib=1.0, a_iters=2,
                    a_pages=(2,), pf_k=2, pf_rows=64, dim=128, regions=12, lag=4, dec_rows=8, dec_w=2, dec_r=2,
                    dec_launch=3, phase_s=0.3, warm_cap_s=2.0, quiet_wait_s=0.0, sample_s=0.2, kda_reps=2, rounds=1,
-                   d_reps=1,
+                   d_reps=1, t_reqs={"mean": 2, "p90": 3, "r990k": 6},
+                   t_src={"mean": (7, 9), "p90": (7, 10), "r990k": (1, 7)},
+                   t_dst={"mean": (10, 12), "p90": (10, 13), "r990k": (1, 7)},
                    stall_s=600.0, deadline_s=1500.0, compile_deadline_s=600.0, dry=True)
 
     @property
@@ -362,6 +406,15 @@ def layout(cfg: Cfg, groups: list[dict], geom) -> dict:
     out["big_ext"] = big
     for nd in nodes:
         out["need"][nd] = out["case_base"][nd] + max(big, 6 * mean)
+    if "t" in cfg.cases:  # (t): one region per rank (its node's case region), a phase's slices of every size fit
+        reg, k = max(cfg.t_chains // cfg.t_waves[s] * geom.slice_bytes(cfg.t_reqs[s]) for s in cfg.t_sizes), {}
+        out["t"], out["t_region"] = {}, reg
+        for g in groups:
+            for t in range(cfg.group):
+                out["t"][g["index"] * cfg.group + t] = (g["node"], out["case_base"][g["node"]] + k.get(g["node"], 0) * reg)
+                k[g["node"]] = k.get(g["node"], 0) + 1
+        for nd in nodes:
+            out["need"][nd] = max(out["need"][nd], out["case_base"][nd] + k.get(nd, 0) * reg)
     return out
 
 
@@ -397,16 +450,28 @@ def supervise(cfg: Cfg, out: Path) -> int:
                       for g in groups)
           + "; pairs " + ", ".join(f"{k}: {groups[v[0]]['name']} -> {groups[v[1]]['name']}" for k, v in pairs.items()),
           flush=True)
-    if not cfg.dry and not health_ok(h0, devices):
+    shared = None
+    if "t" in cfg.cases:  # (t): the brief's health table, not "clean" (neuron0/3 keep a stale fabric_error flag)
+        from merlin.serving.glm5_flash.service.pd_roles import SWITCH_PAIRS
+
+        bad = {d: h0.get(f"neuron{d}") for d in devices if not cfg.dry and (
+            (h0.get(f"neuron{d}") or {}).get("hw_error_event"),
+            (h0.get(f"neuron{d}") or {}).get("unhealthy_components")) != T_HEALTH.get(d, ("1", ""))}
+        if bad:
+            print(f"device health before: the job's devices {sorted(bad)} differ from the brief's table: {bad}", flush=True)
+            return 1
+        shared = [p for p in SWITCH_PAIRS if len(groups) == 2 and len(set(p) & set(groups[0]["devices"])) == 1
+                  and len(set(p) & set(groups[1]["devices"])) == 1]
+        print(f"[{time.time() - T0:7.1f}s] (t): PCIe switches carrying one chip of each group: {shared} (pd_roles "
+              f"SWITCH_PAIRS, j44); health of the job's devices as the brief's table", flush=True)
+    elif not cfg.dry and not health_ok(h0, devices):
         print(f"device health before: not clean on the job's devices {devices}: {h0}", flush=True)
         return 1
     geom = H.Geometry.glm(layers=cfg.ndsa, kda_layers=cfg.nkda)
     lay = layout(cfg, groups, geom)
-    size = int(cfg.arena_gib * (1 << 30))
-    for nd, need in lay["need"].items():
-        assert need <= size, f"node {nd} arena needs {need} bytes > {size}"
     arenas, place = {}, {}
     for nd in sorted(lay["need"]):
+        size = H.align(max(int(cfg.arena_gib * (1 << 30)), lay["need"][nd]))
         a = H.Arena.create(size, f"pd_arena_n{nd}")
         cpus = sorted((set(H.node_cpus(nd)) if not cfg.dry else allowed) & off_cap) or sorted(off_cap)
         r = H.prefault(a, cpus, threads=8)
@@ -416,9 +481,10 @@ def supervise(cfg: Cfg, out: Path) -> int:
               f"({r['method']}), pages per node {place[nd]['numa_pages']}", flush=True)
     plan = dict(cfg=asdict(cfg), cores=cores, groups=groups, pairs=pairs, layout={
         "self": {str(k): v for k, v in lay["self"].items()}, "case_base": {str(k): v for k, v in lay["case_base"].items()},
-        "case_end": {str(k): v for k, v in lay["need"].items()}, "mean_ext": lay["mean_ext"], "big_ext": lay["big_ext"]},
+        "case_end": {str(k): v for k, v in lay["need"].items()}, "mean_ext": lay["mean_ext"], "big_ext": lay["big_ext"],
+        "t": {str(k): v for k, v in lay.get("t", {}).items()}, "t_region": lay.get("t_region")},
         arenas={str(nd): dict(fd=a.fd, size=a.size) for nd, a in arenas.items()}, placement=place,
-        validity=VALIDITY, geometry=asdict(geom))
+        validity=T_VALIDITY if "t" in cfg.cases else VALIDITY, geometry=asdict(geom), switches_shared=shared)
     plan_path = out / "pd_xfer_plan.json"
     plan_path.write_text(json.dumps(plan, indent=1, default=list))
     stop = threading.Event()
@@ -577,6 +643,124 @@ def summarize(cfg: Cfg, plan: dict, out: Path, rc, stopped) -> dict:
                                  if p.get("round", -1) >= 0 and p.get("graphs_compiled")]
     s["quiet"] = dict(gates=r0.get("quiet_gates"), waited=r0.get("quiet_waits"), wait_s=r0.get("quiet_wait_s"))
     s["verdict"] = verdict(s, cfg)
+    if "t" in cfg.cases:
+        s["t"] = t_summary(cfg, ranks, out, s["bitwise_ok"], rc, stopped)
+    return s
+
+
+def t_marks(wins: list, path: Path) -> None:
+    """(t)'s line (T_VALIDITY): the gate sample decides each window; its covering 1 s intervals are reported only."""
+    try:
+        rows = [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+    except (OSError, ValueError):
+        rows = []
+    for r in rows:
+        r["cap"] = {int(k): v for k, v in (r.get("cap") or {}).items()}
+    for w in wins:
+        a, b = [r for r in rows if r["t"] <= w["t0"]], [r for r in rows if r["t"] >= w["t1"]]
+        cov = HostLoad().window(a[-1], b[0]) if a and b else {}
+        w["cover"] = {k: cov.get(k) for k in ("s", "outside_pct", "cap_busy_pct", "cs_per_s")}
+        w["boundary_mark"], o = w.get("mark"), (w.get("gate") or {}).get("outside_pct")
+        w["mark"] = "NOT_COMPUTABLE" if o is None else "ok" if o <= 100.0 else "INVALID"
+
+
+def t_summary(cfg: Cfg, ranks: dict, out: Path, bitwise_ok, rc=(), stopped=None) -> dict:
+    """(t): per size and arm the readings (module doc) over valid windows (r4: valid rounds), then T_LINES' verdict."""
+    got = {r: v["t"] for r, v in ranks.items() if v and v.get("t")}
+    wins = (got.get(0) or {}).get("windows", [])
+    t_marks(wins, out / "pd_xfer_outside.jsonl")
+    comp = sorted({p["name"] for v in got.values() for p in v["phases"] if p.get("graphs_compiled")})
+    for w in wins:
+        w["mark"] = "INVALID" if w["name"] in comp else w["mark"]
+    ok = {w["name"]: w["mark"] == "ok" for w in wins}
+    G, world = cfg.group, cfg.group * cfg.ngroups
+    ms = lambda xs: [1e3 * x for x in xs if x is not None]  # noqa: E731
+    mx = lambda xs: round(max(xs), 3) if xs else None  # noqa: E731
+    s = dict(validity=T_VALIDITY, lines=T_LINES, compiled_in_window=comp, sizes={},
+             windows=[{k: w.get(k) for k in ("name", "s", "mark", "boundary_mark", "gate", "cover")} for w in wins],
+             dcheck={r: v.get("dcheck") for r, v in got.items()}, hbm_gib={r: v.get("hbm") for r, v in got.items()},
+             slices_checked=sum(v.get("slices", 0) for v in got.values()))
+    for size in cfg.t_sizes:
+        rw = {rd: [w for w in wins if w["size"] == size and w["round"] == rd] for rd in range(cfg.t_rounds)}
+        rds = [rd for rd, ws in rw.items() if ws and all(ok[w["name"]] for w in ws)]
+
+        def phs(r, arm, rounds=None):
+            return [p for p in got.get(r, {}).get("phases", []) if p["size"] == size and p["arm"] == arm
+                    and p["round"] >= 0 and ok.get(p["name"]) and (rounds is None or p["round"] in rounds)]
+
+        def infl(r, arm, rounds, skip=0):
+            a = [c["period_s"] for p in phs(r, "A", rounds) for c in p["chains"][skip:]]
+            t = [c["period_s"] for p in phs(r, arm, rounds) for c in p["chains"][skip:]]
+            return 100.0 * (statistics.mean(t) / statistics.mean(a) - 1.0) if a and t else None
+
+        z = dict(valid_rounds=rds, A_period_ms=_med([1e3 * statistics.mean(c["period_s"] for p in phs(r, "A", rds)
+                                                                         for c in p["chains"])
+                                                     for r in got if phs(r, "A", rds)]))
+        for arm, who in (("T1", range(G)), ("T2", range(world))):
+            who = [r for r in who if r in got]
+            ex = [c for r in who for p in phs(r, arm) for c in p["chains"]]
+            recs = {r: [x for p in phs(r, arm) for x in p["recs"]] for r in who}
+            waves = [w for x in recs.values() for rc in x for w in rc["waves"]]
+            lat = [_med(ms([x["latency_s"] for x in recs[r]])) for r in who if recs[r]]
+            grp = {}  # the record's group-level latency (the router imports once every slice shows TAIL)
+            for r in who:
+                for p in phs(r, arm):
+                    for x in p["recs"]:
+                        grp.setdefault((p["name"], x["k"], r // G), []).append(x["latency_s"])
+            per_round = {rd: _med([infl(r, arm, [rd]) for r in who]) for rd in range(cfg.t_rounds)}
+            z[arm] = dict(
+                r4_inflation_pct=dict(median=_med([infl(r, arm, rds) for r in who]),
+                                      range=_rng([infl(r, arm, rds) for r in who]), per_round=per_round,
+                                      steady_median=_med([infl(r, arm, rds, 1) for r in who])),
+                r2_latency_ms=dict(median=_med(lat), range=_rng(lat),
+                                   group_max=dict(median=_med(ms([max(v) for v in grp.values()])),
+                                                  max=mx(ms([max(v) for v in grp.values()])))),
+                r1_d2h_GBps_rank=dict(median=_med([w["d2h_GBps"] for w in waves]),
+                                      range=_rng([w["d2h_GBps"] for w in waves])),
+                r3_boundary_ms=dict(median=_med(ms([c["boundary_s"] for c in ex])),
+                                    max=mx(ms([c["boundary_s"] for c in ex])),
+                                    launch_median=_med(ms([c.get("launch_s") for c in ex])),
+                                    gather_wait_median=_med(ms([c.get("gather_wait_s") for c in ex]))),
+                r7_join_wait_ms=dict(median=_med(ms([c["join_s"] for c in ex if "join_s" in c])),
+                                     max=mx(ms([c["join_s"] for c in ex if "join_s" in c])),
+                                     after_window_max=mx(ms([w["join_wait_s"] for w in waves if w.get("after")]))),
+                copy_ms=dict(median=_med(ms([w["copy_s"] for w in waves])), max=mx(ms([w["copy_s"] for w in waves])),
+                             start_delay_max=mx(ms([w["start_delay_s"] for w in waves])),
+                             item_max=mx(ms([w["max_item_s"] for w in waves]))),
+                records=sum(len(x) for x in recs.values()), waves=len(waves))
+            if arm == "T1":
+                z["T1_neighbours_r4_pct"] = _med([infl(r, "T1", rds) for r in range(G, world) if r in got])
+            else:
+                sk = {}
+                for r in who:
+                    for p in phs(r, arm):
+                        for c in p["chains"]:
+                            sk.setdefault((p["name"], c["k"]), []).append(c["wall"])
+                z["T2_boundary_skew_ms"] = dict(median=_med(ms([max(v) - min(v) for v in sk.values()])),
+                                                max=mx(ms([max(v) - min(v) for v in sk.values()])))
+        s["sizes"][size] = z
+    m = s["sizes"].get("mean") or {}
+    ev = len(m.get("valid_rounds", [])) >= 2
+    bit = False if bitwise_ok is False or not all(all(d.values()) for d in s["dcheck"].values() if d) else (
+        None if bitwise_ok is None else True)
+    failed = [r for r, c in enumerate(rc) if c] + (["stopped: " + stopped] if stopped else [])
+    g = lambda arm, k: ((m.get(arm) or {}).get(k) or {}).get("median")  # noqa: E731
+    l1, l2, i1, i2, ch = g("T1", "r2_latency_ms"), g("T2", "r2_latency_ms"), g("T1", "r4_inflation_pct"), g(
+        "T2", "r4_inflation_pct"), m.get("A_period_ms")
+    chk = lambda v, f: None if not ev or v is None else bool(f(v))  # noqa: E731
+    v = dict(evaluated=ev, bitwise_everywhere=bit, failed_ranks=failed,
+             r2_T1_le_150ms=dict(ms=l1, ok=chk(l1, lambda x: x <= 150.0)),
+             r2_T2_le_300ms=dict(ms=l2, ok=chk(l2, lambda x: x <= 300.0)),
+             r4_T1_le_1_5pct=dict(pct=i1, ok=chk(i1, lambda x: x <= 1.5)),
+             r4_T2_le_3pct=dict(pct=i2, ok=chk(i2, lambda x: x <= 3.0)),
+             kill_r4_T1_gt_3pct=chk(i1, lambda x: x > 3.0),
+             kill_r2_T1_ge_chain=dict(chain_ms=ch, killed=chk(l1, lambda x: ch is not None and x >= ch)))
+    oks = [v[k]["ok"] for k in ("r2_T1_le_150ms", "r2_T2_le_300ms", "r4_T1_le_1_5pct", "r4_T2_le_3pct")]
+    v["verdict"] = ("STOP (a byte differs)" if bit is False else "INCOMPLETE (rank failures or results missing)"
+                    if bit is None or failed else "NOT EVALUATED (fewer than 2 valid mean-record rounds)"
+                    if not ev else "KILL" if v["kill_r4_T1_gt_3pct"] or v["kill_r2_T1_ge_chain"]["killed"]
+                    else "PASS" if all(oks) else "FAIL (no kill line crossed)")
+    s["verdict"] = v
     return s
 
 
@@ -804,6 +988,17 @@ def print_summary(s: dict) -> None:
     print("PD_XFER_C_VALIDITY " + json.dumps((s.get("verdict") or {}).get("c_validity")), flush=True)
     print("PD_XFER_VERDICT " + json.dumps(s.get("verdict")), flush=True)
     print("PD_XFER_OUTSIDE_PER_CASE " + json.dumps(s.get("outside_per_case")), flush=True)
+    t = s.get("t")
+    if t:
+        for size, z in t["sizes"].items():
+            print(f"PD_XFER_T {size} " + json.dumps(z), flush=True)
+        print("PD_XFER_T_WINDOWS [name, mark, gate outside %, gate waited, covering outside %] " + json.dumps(
+            [[w["name"], w["mark"], (w.get("gate") or {}).get("outside_pct"), (w.get("gate") or {}).get("waited"),
+              (w.get("cover") or {}).get("outside_pct")] for w in t["windows"]]), flush=True)
+        print("PD_XFER_T_BITWISE " + json.dumps(dict(slices_checked=t["slices_checked"], dcheck=t["dcheck"],
+                                                     compiled_in_window=t["compiled_in_window"])), flush=True)
+        print("PD_XFER_T_HBM_GIB " + json.dumps(t["hbm_gib"]), flush=True)
+        print("PD_XFER_T_VERDICT " + json.dumps(t["verdict"]), flush=True)
 
 
 # ------------------------------------------------------------------------------------------------- rank side
@@ -820,6 +1015,21 @@ def r_dec_region(x, ws, r: int):
         for w in ws:
             x = x @ w
     return x
+
+
+def t_copy(slc, items, clock) -> dict:
+    """(t), on the rank's helper thread: the retired gather outputs into the record in record order, a unit's counter
+    after its last output (PAGES per page unit, TAIL after the KDA state). It keeps no reference past its return: the
+    main thread holds every output and frees it when it joins this copy."""
+    t0, nb, mx = clock(), 0, 0.0
+    for v, t, c in items:
+        a = clock()
+        v.copy_(t)
+        mx = max(mx, clock() - a)
+        nb += v.numel() * v.element_size()
+        if c is not None:
+            slc.set(*c)
+    return dict(t0=t0, t1=clock(), bytes=nb, max_item_s=mx)
 
 
 def _no_compile(fn):
@@ -1021,7 +1231,13 @@ class Rank:
         node, off = lay["self"][str(self.rank)]
         r = self.H.prefault(self.arenas[node], (), threads=1, start=off, end=off + self.geom.slice_bytes(self.cfg.self_n))
         out["self"] = r["seconds"]
+        if "t" in self.cfg.cases:  # (t): only this rank's own region (no rank touches another's)
+            nd, off = lay["t"][str(self.rank)]
+            r = self.H.prefault(self.arenas[nd], (), threads=2, start=off, end=off + int(lay["t_region"]))
+            out["t"], out["method"] = r["seconds"], r["method"]
         for nd, a in self.arenas.items():
+            if "t" in self.cfg.cases and not set(self.cfg.cases) & set("bcde"):
+                break
             r = self.H.prefault(a, (), threads=2, start=int(lay["case_base"][str(nd)]), end=int(lay["case_end"][str(nd)]))
             out[f"case_n{nd}"] = r["seconds"]
             out["method"] = r["method"]
@@ -1252,7 +1468,7 @@ class Rank:
             tasks += [("kda_gather_snap", a_group,
                        lambda: self.old("kda_gather_snap")(self.sconv, self.sssm, self.i32([0]))),
                       ("kda_scatter_snap", a_group, lambda: self._a_kda_warm())]
-        tasks += [("pf_region", S[0], lambda: self._pf_warm()),
+        tasks += [("pf_region", None if "t" in cfg.cases else S[0], lambda: self._pf_warm()),  # (t): every rank
                   ("dec_region", S[1], lambda: self._dec_warm())]
         self.res["compile_tasks"] = [t[0] for t in tasks]
         # 1. compile: task i on one rank (spread over the ranks allowed to run it)
@@ -1791,6 +2007,212 @@ class Rank:
         for n in sorted({cfg.c_pages, max(cfg.pieces)}):
             self.run_seq(f"e/S/mean/n{n}", [("S", *S)], "mean", n, 0, {"S": (nd, base)}, "S", scribble=True)
 
+    # -------------------------------------------------------------- (t), plan 31 step 1
+    def t_waves(self, size: str) -> list:
+        """The record's gather units in record order (t_gather-page units (record pages [j0, j1)), the rings, the KDA
+        state) in t_waves[size] waves of whole units; the last wave holds the rings and KDA."""
+        cfg, n = self.cfg, self.cfg.t_reqs[size]
+        units = [("pages", j, min(j + cfg.t_gather, n)) for j in range(0, n, cfg.t_gather)]
+        per = -(-len(units) // cfg.t_waves[size])
+        waves = [units[i:i + per] for i in range(0, len(units), per)]
+        waves[-1] = waves[-1] + [("rings",), ("kda",)]
+        return waves
+
+    def t_launch(self, slc, units: list, pages: list, slot: int) -> tuple:
+        """Every gather of `units` launched (the served regions, no wait) -> items [(record view, output, counter
+        or None)] in record order, and the index tensors the launches read."""
+        g, H, items, hold = self.geom, self.H, [], []
+        for u in units:
+            if u[0] == "pages":
+                outs, idx = self.x.pack_pages(pages[u[1]:u[2]])
+                views, c = [slc.page_layer(j, i) for j in range(u[1], u[2]) for i in range(g.layers)], (H.C_PAGES, u[2])
+            elif u[0] == "rings":
+                (out, idx), c = self.x.pack_rings(slot), None
+                outs, views = [out], [slc.rings()]
+            else:
+                (outs, idx), c = self.x.pack_kda(slot), (H.C_TAIL, 1)
+                views = [slc.conv()] + [slc.ssm(a, b) for a, b in g.ssm_groups()]
+            assert len(outs) == len(views), (u[0], len(outs), len(views))
+            hold.append(idx)
+            items += [(v, t, c if k == len(outs) - 1 else None) for k, (v, t) in enumerate(zip(views, outs))]
+        return items, hold
+
+    def t_slices(self, size: str) -> list:
+        """This rank's slices for one phase of `size`: one per record, in its region of the arena (layout)."""
+        node, off = self.plan["layout"]["t"][str(self.rank)]
+        sb = self.geom.slice_bytes(self.cfg.t_reqs[size])
+        return [self.H.Slice(self.arenas[node], off + j * sb, self.geom)
+                for j in range(self.cfg.t_chains // self.cfg.t_waves[size])]
+
+    def t_phase(self, export: bool, size: str, slices, pool) -> dict:
+        """t_chains chains of (c)'s prefill-like regions; with `export`, each boundary (nothing in flight) first joins
+        the copy handed off at the previous one, launches one wave's gathers, waits for the last, hands the outputs to
+        the helper thread, then starts the chain. -> per chain its times, the records completed, the copy pending."""
+        cfg, now = self.cfg, time.perf_counter
+        pf, cw = self.compiled("pf_region", r_pf_region), self._chain_weights()
+        pages, waves = list(range(*cfg.t_src[size])), self.t_waves(size)
+        chains, recs, pend, rec = [], [], None, None
+        for k in range(cfg.t_chains):
+            tb0, b = now(), dict(k=k, wall=time.time())
+            if export:
+                if pend is not None:
+                    b["join_s"], pend = self.t_join(pend, recs), None
+                wi = k % len(waves)
+                if wi == 0:
+                    rec = dict(k=k // len(waves), tb0=tb0, waves=[])
+                    slices[rec["k"]].begin(1000 * self.rank + k, cfg.t_reqs[size])
+                t1 = now()
+                items, hold = self.t_launch(slices[rec["k"]], waves[wi], pages, cfg.p_slot)
+                t2 = now()
+                self.wait(items[-1][1])  # the last gather (executions retire in order: every one of them has run)
+                t3 = now()
+                pend = dict(fut=pool.submit(t_copy, slices[rec["k"]], items, now), items=items, hold=hold, rec=rec,
+                            last=wi == len(waves) - 1, t_submit=now())
+                b.update(launch_s=t2 - t1, gather_wait_s=t3 - t2, wave=wi)
+            tb1 = now()
+            outs, y = deque([cw["x"]]), cw["x"]
+            for i in range(cfg.regions):
+                y = pf(y, cw["w"], cfg.pf_k)
+                outs.append(y)
+                if i >= cfg.lag:
+                    self.wait(outs[-1 - cfg.lag])
+                    while len(outs) > cfg.lag + 1:
+                        outs.popleft()
+            self.wait(y)
+            te = now()
+            b.update(boundary_s=tb1 - tb0, chain_s=te - tb1, period_s=te - tb0)
+            chains.append(b)
+        return dict(chains=chains, recs=recs, pend=pend)
+
+    def t_join(self, pend: dict, recs: list, after: bool = False) -> float:
+        """A wave's copy joined on the main thread, which drops its outputs and index tensors here -> the wait."""
+        w0 = time.perf_counter()
+        r = pend["fut"].result(timeout=self.cfg.t_join_s)
+        wait = time.perf_counter() - w0
+        pend["items"].clear()
+        pend["hold"].clear()
+        rec = pend["rec"]
+        rec["waves"].append(dict(bytes=r["bytes"], copy_s=r["t1"] - r["t0"], start_delay_s=r["t0"] - pend["t_submit"],
+                                 max_item_s=r["max_item_s"], d2h_GBps=r["bytes"] / max(r["t1"] - r["t0"], 1e-9) / 1e9,
+                                 join_wait_s=wait, after=after))
+        if pend["last"]:
+            rec["latency_s"] = r["t1"] - rec.pop("tb0")
+            recs.append(rec)
+        return wait
+
+    def t_verify(self, name: str, size: str, slices) -> None:
+        """Every record this rank exported in the phase: counters complete, blake2b equal to the source's (read
+        through the host tier's regions); every rank's verdict gathered; a difference stops the job (rc 3)."""
+        npg, H = self.cfg.t_reqs[size], self.H
+        bad = [j for j, s in enumerate(slices or []) if s.get(H.C_PAGES) != npg or s.get(H.C_TAIL) != 1
+               or self.rec_digest(s, npg) != self.src_t[size]]
+        self.res["t"]["slices"] += len(slices or [])
+        self.res["bitwise_runs"] += 1
+        flags = self.gather(bad)
+        if any(flags):
+            self.res["bitwise_ok"] = False
+            self.fail(f"bitwise mismatch in t/{name}: records per rank {flags}")
+
+    def t_dcheck(self, size: str) -> None:
+        """r6's untimed import: this rank's first record of the size's last export (2-page pieces, the served import
+        regions) into t_dst and d_slot, poisoned first, read back through the host tier's regions = the source."""
+        cfg = self.cfg
+        dst = list(range(*cfg.t_dst[size]))
+        self.poison(dst, cfg.d_slot)
+        self.import_seq(self.t_slices(size)[0], dst, cfg.d_slot, cfg.t_gather)
+        self.res["t"]["dcheck"][size] = ok = self.dev_digest(dst, cfg.d_slot) == self.src_t[size]
+        if not all(self.gather(ok)):
+            self.res["bitwise_ok"] = False
+            self.fail(f"bitwise mismatch in t/import/{size}")
+
+    def t_hbm(self) -> dict:
+        """r5: free HBM (allocate until refused, as bench.dpool) with nothing held, then with each size's largest wave
+        of gather outputs launched, waited and held."""
+        if self.cfg.dry:
+            return {}
+        from types import SimpleNamespace
+
+        from merlin.serving.glm5_flash.bench.dpool import free_hbm_bytes
+
+        eng, out = SimpleNamespace(dev=self.dev), {}
+        out["none"] = round(free_hbm_bytes(eng)[0] / 2**30, 3)
+        for size in self.cfg.t_sizes:
+            w = max(self.t_waves(size), key=lambda u: sum(x[2] - x[1] if x[0] == "pages" else 0.7 for x in u))
+            items, hold = self.t_launch(self.t_slices(size)[0], w, list(range(*self.cfg.t_src[size])), self.cfg.p_slot)
+            self.wait(items[-1][1])
+            out[size] = dict(held=round(sum(t.numel() * t.element_size() for _, t, _ in items) / 2**30, 3),
+                             free=round(free_hbm_bytes(eng)[0] / 2**30, 3))
+            items.clear()
+            hold.clear()
+            self.rt.release_cached()
+        return out
+
+    def case_t(self):
+        """Plan 31 step 1 (module doc, job 5)."""
+        import faulthandler
+        from concurrent.futures import ThreadPoolExecutor
+
+        cfg, lead = self.cfg, self.rank == 0
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-d2h")
+        pool.submit(int).result()  # (the helper thread exists before any window)
+        self.src_t = {s: self.dev_digest(list(range(*cfg.t_src[s])), cfg.p_slot) for s in cfg.t_sizes}
+        res = self.res["t"] = dict(phases=[], windows=[], dcheck={}, slices=0)
+        self.barrier()
+        t0, voted = time.time(), False  # warm-up: chains until every rank's last two differ < plateau (or the cap)
+        while True:
+            p = [c["chain_s"] for c in self.t_phase(False, "mean", None, None)["chains"]]
+            if not voted and (abs(p[-1] / p[-2] - 1) < cfg.plateau or time.time() - t0 > cfg.warm_cap_s):
+                voted = bool(self.store.add("t/warm", 1))
+            if voted and self.store.add("t/warm", 0) >= self.world:
+                break
+        for size in cfg.t_sizes:
+            slices = self.t_slices(size)
+            order = [(f"{size}/warmT", "T2", -1)] + [
+                (f"{size}/{a}{rd}{x}", a, rd) for rd in range(cfg.t_rounds)
+                for a, x in (("A", "a"), ("T1", "a"), ("T2", "a"), ("T2", "b"), ("T1", "b"), ("A", "b"))]
+            for name, arm, rd in order:
+                export = arm == "T2" or (arm == "T1" and self.g == 0)
+                if export:  # the slices this phase writes, scribbled: a record not written fails its check
+                    for s in slices:
+                        s.a.u8()[s.off:s.off + self.geom.slice_bytes(cfg.t_reqs[size])].fill_(0xA5)
+                self.barrier()
+                gate = self.quiet() if rd >= 0 else None
+                for _ in range(3):  # a gate that waited (the chains cooled): re-warm, then gate again with the job idle
+                    if not gate or not gate["waited"]:
+                        break
+                    self.t_phase(False, size, None, None)
+                    gate = self.quiet()
+                if lead and name == f"{cfg.t_sizes[0]}/A0a":
+                    self.log(f"T_TIMED_START {datetime.datetime.now(datetime.timezone.utc):%H:%M:%SZ}")
+                g0, w0 = self.graphs(), self.snap(lead)
+                faulthandler.dump_traceback_later(cfg.t_phase_s, exit=True)
+                ph = self.t_phase(export, size, slices, pool)
+                w1 = self.snap(lead)
+                if ph["pend"] is not None:  # (after the window: the last copy ran during the last chain)
+                    self.t_join(ph.pop("pend"), ph["recs"], after=True)
+                faulthandler.cancel_dump_traceback_later()
+                ph.pop("pend", None)
+                ph.update(name=name, arm=arm, round=rd, size=size, export=export, graphs_compiled=self.graphs() - g0)
+                res["phases"].append(ph)
+                if lead and rd >= 0:
+                    res["windows"].append(dict(name=name, size=size, arm=arm, round=rd, gate=gate,
+                                               **self.hl.window(w0, w1)))
+                self.t_verify(name, size, slices if export else None)
+                self.save()  # (every phase: a rank that dies later still leaves these)
+                if self.rank in (0, cfg.group):
+                    lat = [x["latency_s"] for x in ph["recs"]]
+                    self.log(f"t/{name}: period {1e3 * statistics.mean(c['period_s'] for c in ph['chains']):.1f} ms, "
+                             f"boundary max {1e3 * max(c['boundary_s'] for c in ph['chains']):.1f} ms"
+                             + (f", TAIL {1e3 * statistics.median(lat):.1f} ms, D2H " + ", ".join(
+                                 f"{w['d2h_GBps']:.2f}" for x in ph["recs"] for w in x["waves"]) if lat else "")
+                             + (f", gate {gate.get('outside_pct')}%" if gate else ""))
+            self.t_dcheck(size)
+        if lead:
+            self.log(f"T_TIMED_END {datetime.datetime.now(datetime.timezone.utc):%H:%M:%SZ}")
+        res["hbm"] = self.t_hbm()
+        pool.shutdown()
+        self.barrier()
+
     # -------------------------------------------------------------- main
     def main(self):
         cfg = self.cfg
@@ -1810,10 +2232,12 @@ class Rank:
             self.case_a()
             self.res["case_t"]["a"] = [t0, time.time()]
             self.save()
-        # P's source digests (after (a), which rewrites pages of T's P group)
-        self.src_digest = {size: self.dev_digest(list(range(*cfg.p_src[size])), cfg.p_slot) for size in cfg.reqs}
+        # P's source digests (after (a), which rewrites pages of T's P group; (t) takes its own)
+        self.src_digest = {size: self.dev_digest(list(range(*cfg.p_src[size])), cfg.p_slot) for size in cfg.reqs
+                           if set(cfg.cases) & set("bcde")}
         self.barrier()
-        for name, fn in (("b", self.case_b), ("c", self.case_c), ("d", self.case_d), ("e", self.case_e)):
+        for name, fn in (("b", self.case_b), ("c", self.case_c), ("d", self.case_d), ("e", self.case_e),
+                         ("t", self.case_t)):
             if name not in cfg.cases:
                 continue
             t0 = time.time()
@@ -1854,8 +2278,8 @@ def cell_line(d: dict) -> str:
 def make_cfg(a) -> Cfg:
     cfg = Cfg.dry_cfg() if a.dry else Cfg()
     cfg.cases, cfg.dry_fallback = a.cases, bool(a.dry and a.dry_fallback)
-    if set(a.cases) <= set("ce"):
-        cfg.ngroups = 2  # (c) / (e) use pair S only
+    if set(a.cases) <= set("cet"):
+        cfg.ngroups = 2  # (c) / (e) use pair S only; (t) one 4-chip block (G1, G2)
     return cfg
 
 
@@ -1904,7 +2328,7 @@ def main() -> None:
     ap.add_argument("--world", type=int, default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--plan", default=None)
-    ap.add_argument("--cases", default="abcde", help="the cases to run (job 4: c)")
+    ap.add_argument("--cases", default="abcde", help="the cases to run (job 4: c; plan 31 job 5: t)")
     ap.add_argument("--dry-fallback", action="store_true", help="--dry: the static KDA import regions fail to compile")
     a = ap.parse_args()
     if a.rank is not None:
@@ -1913,7 +2337,9 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     cfg = make_cfg(a)
     print(f"pd_xfer_probe: cfg {json.dumps(asdict(cfg))}", flush=True)
-    print(f"validity line (frozen): {VALIDITY}", flush=True)
+    print(f"validity line (frozen): {T_VALIDITY if 't' in cfg.cases else VALIDITY}", flush=True)
+    if "t" in cfg.cases:
+        print(f"(t) lines: {T_LINES}", flush=True)
     raise SystemExit(supervise(cfg, out))
 
 
