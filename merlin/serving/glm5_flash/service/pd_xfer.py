@@ -1,0 +1,519 @@
+"""glm-agentx-uc-c32 plan 15: the P/D hand-off as the runtime drives it (host side; no torch at import).
+
+The transport is plan 12's (service/pd_handoff.py): memfd `Arena`s (one per NUMA node on the device,
+`pd_roles.arena_of`; the frontend creates and prefaults them, and every rank of both pools maps them MAP_SHARED through
+inherited fds, GLM_PD_ARENAS="fd:bytes;..."), the router's `ExtentAllocator`, and the slice header with its counters
+(PAGES and TAIL written by P, IMPORTED and DONE by D, each after the data it covers: x86 keeps stores in order). An
+`Extent` here adds the arena's index to plan 12's. Plan 15 adds header fields past plan 12's: H_BODY (the CPU stub
+record's bytes) and, for a request that carries digests (`x["digest"]`: the startup self-test's, the loopback's),
+H_DIGEST_P (blake2b-16 of the record as P wrote it), H_DIGEST_RID (the rid, written after that digest: D waits for it)
+and H_DIGEST_D (of the state D holds after its import, read back from its pools).
+The router frees an extent once every slice that was written holds the request's complete record (its rid, TAIL) and
+every slice that was read is DONE (`extent_quiet`): a late store never lands in a reused slice, and a stale counter
+of the extent's previous request (another rid) is never taken for this one's.
+
+The rank side (`RankXfer`, attached to the pool scheduler's callbacks; every rank of a pool applies the same events,
+only the ranks of the request's DP group hold its state): TP rank t of the prefill group writes slice t at the
+"pd_export" event; TP rank t of the decode group the admission chose reads slice t into the seat when the request is
+seated (D seats only with nothing in flight), after waiting for the slice's complete record (IMPORT_WAIT_S). Both run
+to the end at the event: rung B's blocking hand-off. The record is the engine's (`record_of`):
+- `DeviceRecord`: plan 12's record (rings, KDA state, pages) through Engine.export_begin / import_begin (pd_handoff
+  Exporter / Importer over engine.HandoffXfer). The export gathers GATHER_PAGES pages per region and launches the next
+  gather before it copies the previous one's outputs; the import's pieces cycle the staging sets, each refilled only
+  after the scatter that last read it has run. `warm` runs every region once at startup (before the warm-up's
+  collectives) on a private record, round trip checked bit for bit, so no region compiles later inside a pool's step.
+- `StubRecord`: the CPU stub's model state (stub.py pd_pack / pd_unpack: bytes after the header).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import time
+
+from .pd_handoff import (C_DONE, C_IMPORTED, C_PAGES, C_TAIL, H_MAGIC, H_NPAGES, H_RID, H_VERSION, HEADER, MAGIC,
+                         VERSION, Arena, Geometry, Slice, align)
+
+H_BODY = 320  # plan 15: the CPU stub record's bytes
+H_DIGEST_P, H_DIGEST_RID, H_DIGEST_D = 512, 544, 576  # plan 15: P's digest (16 B), the rid after it, D's readback's
+DIGEST = 16
+IMPORT_WAIT_S = float(os.environ.get("GLM_PD_IMPORT_WAIT_S", "120"))  # a decode rank's wait for its slice's TAIL
+ARENAS_ENV = "GLM_PD_ARENAS"  # "fd:bytes;fd:bytes" (the frontend's memfds, inherited by every pool rank)
+PAGE = 2048  # tokens per arena page (dsa.ARENA_PAGE)
+GATHER_PAGES = 2  # pages per export gather (plan 12's)
+
+
+def digest(views) -> bytes:
+    h = hashlib.blake2b(digest_size=DIGEST)
+    for v in views:
+        h.update(v)
+    return h.digest()
+
+
+def cp_of(ecfg) -> int:
+    """The arena's CP stripe width (1: no arena / replicated)."""
+    return int(getattr(ecfg, "arena_cp", 1) or 1) if getattr(ecfg, "arena_tokens", 0) else 1
+
+
+_ATTACHED: dict = {}
+
+
+def arenas_from_env(env=None) -> list[Arena]:
+    """This process's mappings of the arenas GLM_PD_ARENAS names (mapped once per process)."""
+    spec = (env or os.environ).get(ARENAS_ENV, "")
+    if spec not in _ATTACHED:
+        parts = [p.split(":") for p in spec.split(";") if p]
+        _ATTACHED[spec] = [Arena.attach(int(fd), int(size), f"glm_pd_arena{k}") for k, (fd, size) in enumerate(parts)]
+    return _ATTACHED[spec]
+
+
+def arenas_env(arenas) -> str:
+    return ";".join(f"{a.fd}:{a.size}" for a in arenas)
+
+
+# ------------------------------------------------------------------------------------------------------ extents
+class Extent:
+    """A request's extent: `ranks` slices of slice_bytes at offset of arena `arena` (an index)."""
+
+    __slots__ = ("arena", "offset", "slice_bytes", "ranks")
+
+    def __init__(self, arena: int, offset: int, slice_bytes: int, ranks: int):
+        self.arena, self.offset, self.slice_bytes, self.ranks = arena, offset, slice_bytes, ranks
+
+    @property
+    def nbytes(self) -> int:
+        return self.slice_bytes * self.ranks
+
+    def slice_off(self, t: int) -> int:
+        assert 0 <= t < self.ranks, (t, self.ranks)
+        return self.offset + t * self.slice_bytes
+
+    def to_dict(self, **kw) -> dict:
+        return dict(arena=self.arena, offset=self.offset, slice_bytes=self.slice_bytes, ranks=self.ranks, **kw)
+
+
+def _mine(arena: Arena, ext: Extent, rid: int, counter: int) -> bool:
+    """Every slice holds request rid's record (H_RID first: x86 keeps loads in order and the exporter zeroes the
+    counters before it writes the rid) and its `counter` is 1 (a stale counter of the extent's previous request has
+    another rid)."""
+    for t in range(ext.ranks):
+        off = ext.slice_off(t)
+        if arena.get(off + H_RID) != rid or arena.get(off + counter) != 1:
+            return False
+    return True
+
+
+def extent_written(arena: Arena, ext: Extent, rid: int) -> bool:
+    """Every prefill rank has written its slice of request rid's record (TAIL)."""
+    return _mine(arena, ext, rid, C_TAIL)
+
+
+def extent_quiet(arena: Arena, ext: Extent, rid: int, written: bool, read: bool) -> bool:
+    """No rank will touch the extent again (plan 12's extent_done): every slice of request rid's record complete
+    (TAIL) if its export was sent, and DONE if a decode group seated it."""
+    if written and not _mine(arena, ext, rid, C_TAIL):
+        return False
+    return not read or _mine(arena, ext, rid, C_DONE)
+
+
+# ------------------------------------------------------------------------------------------------------ geometry
+def own_pages(npages: int, cp: int, tp: int, t: int) -> list[int]:
+    """The request's logical pages [0, npages) that TP rank t holds (its extent starts on a whole CP stripe, so the
+    residues are the arena's: page p on rank p % cp; cp 1: every rank holds every page)."""
+    if cp <= 1:
+        return list(range(npages))
+    return [p for p in range(npages) if (p % cp) % tp == t]
+
+
+def stub_body_bytes(n: int, npages: int) -> int:
+    """The CPU stub's record body (stub.StubEngine.pd_pack): n, npages, per page its index and 2048 i32 tokens, the KDA
+    state's length and its n i32 tokens."""
+    return 8 + npages * (4 + 4 * PAGE) + 4 + 4 * n
+
+
+def slice_bytes(geom: dict, n: int) -> int:
+    """A slice's bytes for a request prefilled to n positions on a pool of geometry `geom` (the prefill pool's ready
+    info: pd.geometry, `geometry_of`): its largest rank slice's pages."""
+    kind = geom.get("kind")
+    npages = -(-int(n) // PAGE)
+    per = max(len(own_pages(npages, geom["cp"], geom["tp"], t)) for t in range(geom["tp"]))
+    if kind == "stub":
+        return align(HEADER + stub_body_bytes(n, per))
+    if kind == "device":
+        return record_geometry(geom).slice_bytes(per)
+    raise ValueError(f"P/D record geometry {kind!r}: neither the device's nor the CPU stub's")
+
+
+def record_geometry(geom: dict) -> Geometry:
+    g = dict(geom["record"])
+    g["conv"], g["ssm"] = tuple(g["conv"]), tuple(g["ssm"])
+    return Geometry(**g)
+
+
+def geometry_of(eng, ecfg) -> dict | None:
+    """A pool's record geometry for the router (its slices' sizes): the device's (plan 12's Geometry of the engine's
+    pools) or the CPU stub's."""
+    cp = cp_of(ecfg)
+    if hasattr(eng, "handoff"):
+        import dataclasses
+
+        return dict(kind="device", cp=cp, tp=ecfg.tp, page=PAGE, record=dataclasses.asdict(eng.handoff().geom))
+    return eng.pd_geometry() if hasattr(eng, "pd_geometry") else None
+
+
+# ------------------------------------------------------------------------------------------------------ records
+def wait(out) -> None:
+    """Wait for the region that produced `out` (a tiny device output; CPU tensors: nothing to wait for)."""
+    while isinstance(out, (tuple, list)):
+        out = out[0]
+    if out is not None and out.device.type != "cpu":
+        out.reshape(-1)[:1].cpu()
+
+
+class StubRecord:
+    """The CPU stub's record: stub.StubEngine.pd_pack's bytes after the header (their length at H_BODY)."""
+
+    def __init__(self, eng, t: int, tp: int, cp: int):
+        self.eng, self.t, self.tp, self.cp = eng, t, tp, cp
+        eng.pd_model()  # (model the arena / KDA state from now on, whatever its kda_snaps)
+
+    def write(self, a: Arena, off: int, cap: int, s, want: bool) -> bytes | None:
+        body = self.eng.pd_pack(s.group, s.slot, s.base, s.pre)
+        assert HEADER + len(body) <= cap, ("record larger than its slice", len(body), cap)
+        npages = len(own_pages(-(-s.pre // PAGE), self.cp, self.tp, self.t))
+        Slice(a, off, None).begin(s.rid, npages)  # (counters zeroed before the rid: plan 12's order)
+        a.set(off + H_BODY, len(body))
+        a.bytes_view(off + HEADER, len(body))[:] = body
+        a.set(off + C_PAGES, npages)
+        a.set(off + C_TAIL, 1)  # (last: the record is complete)
+        return digest([body]) if want else None
+
+    def received(self, a: Arena, off: int) -> bytes:
+        return digest([a.bytes_view(off + HEADER, a.get(off + H_BODY))])
+
+    def nbytes(self, a: Arena, off: int) -> int:
+        return a.get(off + H_BODY)
+
+    def read(self, a: Arena, off: int, s) -> None:
+        self.eng.pd_unpack(s.group, s.slot, s.base, s.pre, bytes(a.bytes_view(off + HEADER, a.get(off + H_BODY))))
+        a.set(off + C_IMPORTED, a.get(off + H_NPAGES))
+        a.set(off + C_DONE, 1)
+
+    def readback(self, s) -> bytes:
+        return digest([self.eng.pd_pack(s.group, s.slot, s.base, s.pre)])
+
+
+class DeviceRecord:
+    """Plan 12's record through the engine's hand-off regions (module docstring). A request's pages on this rank: its
+    logical pages base // PAGE + j, j < ceil(n / PAGE), mapped by Engine.cp_pages (rank t of the CP-8 arena holds
+    those with j % 8 == t: the extent starts on a whole stripe); its rings and KDA state are request slot `slot`'s
+    (KDA slot kslot(slot, 0) = slot, which the prefill writes)."""
+
+    def __init__(self, eng, t: int, tp: int, cp: int):
+        self.eng, self.t, self.tp, self.cp = eng, t, tp, cp
+        self.x = eng.handoff()
+
+    def pages(self, base: int, n: int) -> list[int]:
+        lo = base // PAGE
+        logical = list(range(lo, lo + -(-int(n) // PAGE)))
+        return self.eng.cp_pages(logical, logical)[0]
+
+    def _export(self, slc: Slice, pages: list[int], slot: int, rid: int) -> None:
+        job = self.eng.export_begin(slc, pages, slot, gather_pages=GATHER_PAGES, rid=rid)
+        job.launch(tick=0)
+        i = 0
+        while not job.done:  # unit i + 1's gather runs while unit i's outputs are copied into the record
+            if job.units:
+                job.launch(tick=i + 1)
+            job.read(upto=i)
+            i += 1
+
+    def write(self, a: Arena, off: int, cap: int, s, want: bool) -> bytes | None:
+        pages, g = self.pages(s.base, s.pre), self.x.geom
+        assert g.slice_bytes(len(pages)) <= cap, ("record larger than its slice", g.slice_bytes(len(pages)), cap)
+        slc = Slice(a, off, g)
+        self._export(slc, pages, s.slot, s.rid)
+        return digest(slc.area_bytes(len(pages))) if want else None
+
+    def received(self, a: Arena, off: int) -> bytes:
+        return digest(Slice(a, off, self.x.geom).area_bytes(a.get(off + H_NPAGES)))
+
+    def nbytes(self, a: Arena, off: int) -> int:
+        return self.x.geom.record_bytes(a.get(off + H_NPAGES))
+
+    def _import(self, slc: Slice, pages: list[int], slot: int) -> None:
+        imp = self.eng.import_begin(slc, pages, slot, max_pages=self.x.max_pages)
+        outs: list = []
+        while not imp.done:
+            k = len(outs)
+            if k >= self.x.nsets:
+                wait(outs[k - self.x.nsets])  # staging set k % sets: the scatter that last read it has run
+            r = self.eng.import_piece(imp, k)
+            if r["kind"] is None:
+                raise RuntimeError(f"import of slice {self.t} stalled: {imp.imported} of {len(pages)} pages in, PAGES "
+                                   f"{slc.get(C_PAGES)} TAIL {slc.get(C_TAIL)}")
+            outs.append(r["out"])
+        wait(outs[-1])
+
+    def read(self, a: Arena, off: int, s) -> None:
+        self._import(Slice(a, off, self.x.geom), self.pages(s.base, s.pre), s.slot)
+
+    def readback(self, s) -> bytes:
+        """The digest of the state this rank holds for s (exported into a private record)."""
+        pages = self.pages(s.base, s.pre)
+        return self._private(len(pages), lambda slc: (self._export(slc, pages, s.slot, s.rid),
+                                                      digest(slc.area_bytes(len(pages))))[1])
+
+    def _private(self, npages: int, fn, slices: int = 1):
+        g = self.x.geom
+        a = Arena.create(slices * g.slice_bytes(npages), "glm_pd_private")
+        try:
+            return fn(*(Slice(a, k * g.slice_bytes(npages), g) for k in range(slices)))
+        finally:
+            a.close()
+
+    def warm(self, log=print) -> dict:
+        """Startup, before the warm-up's collectives: every hand-off region once (gathers and scatters of 2 and 1
+        pages, rings, KDA state), timed (a first call compiles or loads its NEFF), on a private record: seeded random
+        bytes imported into 3 pages and a request slot, exported back, imported into 3 other pages and slot, exported
+        again, then through every other request slot (the "static" KDA import has a region per slot): every export
+        must equal the random record bit for bit. -> {"ok", "regions_s", "seconds"}."""
+        import torch
+
+        g, eng = self.x.geom, self.eng
+        npg = int(getattr(eng.ecfg, "arena_tokens", 0) or 0) // PAGE  # physical pages per rank (0: scratch)
+        slots = int(eng.ecfg.slots)
+        assert npg >= 7 and slots >= 3, (npg, slots)
+        src, dst, s1, s2 = [npg - 3, npg - 2, npg - 1], [npg - 6, npg - 5, npg - 4], slots - 1, slots - 2
+        gen = torch.Generator().manual_seed(1500 + self.t)
+        t_all = time.perf_counter()
+        times: dict = {}
+
+        def fill(slc):
+            for v in [slc.page(j) for j in range(3)] + [slc.rings(), slc.conv(), slc.ssm()]:
+                v.copy_(torch.randn(v.shape, generator=gen).to(v.dtype))
+            slc.begin(0, 3)
+            slc.set(C_PAGES, 3)
+            slc.set(C_TAIL, 1)
+
+        def timed(name, fn, *a):
+            t0 = time.perf_counter()
+            fn(*a)
+            times[name] = round(time.perf_counter() - t0, 2)
+
+        def run(r1, r2):
+            fill(r1)
+            want = digest(r1.area_bytes(3))
+            timed("import_1", self._import, r1, src, s1)
+            timed("export_1", self._export, r2, src, s1, 0)
+            ok1 = digest(r2.area_bytes(3)) == want
+            for c in (C_IMPORTED, C_DONE):
+                r2.set(c, 0)
+            timed("import_2", self._import, r2, dst, s2)
+            timed("export_2", self._export, r1, dst, s2, 0)
+            ok = ok1 and digest(r1.area_bytes(3)) == want
+            for s in range(1, s2):  # every other request slot: its KDA import region ("static": one per slot)
+                r1.set(C_IMPORTED, 0)
+                r1.set(C_DONE, 0)
+                timed(f"import_s{s}", self._import, r1, dst, s)
+                timed(f"export_s{s}", self._export, r2, dst, s, 0)
+                ok = ok and digest(r2.area_bytes(3)) == want
+            return ok
+
+        ok = self._private(3, run, slices=2)
+        built, fb = self.x.static_slots(), self.x.kda_fallback
+        ok = ok and (fb is not None or built == list(range(1, slots)))  # (every slot's static region, or the fallback)
+        out = dict(ok=ok, regions_s=times, seconds=round(time.perf_counter() - t_all, 2), static_slots=built,
+                   kda_fallback=fb)
+        log(f"P/D hand-off regions {'PASS' if ok else 'FAIL'}: round trip of 3 pages + rings + KDA bit for bit: {out}")
+        return out
+
+
+def record_of(eng, t: int, tp: int, cp: int):
+    if hasattr(eng, "handoff"):
+        return DeviceRecord(eng, t, tp, cp)
+    if hasattr(eng, "pd_pack"):
+        return StubRecord(eng, t, tp, cp)
+    raise RuntimeError("the P/D hand-off needs the engine's record export / import (Engine.handoff, plan 12's; the CPU "
+                       "stub's pd_pack / pd_unpack)")
+
+
+# ------------------------------------------------------------------------------------------------------ a rank's side
+class SelfTestMismatch(RuntimeError):
+    pass
+
+
+def agree(verdict: int) -> int:
+    """The pool's worst verdict (0 pass, 1 fail, 2 error) over all its ranks: a MAX all-reduce on the worker's process
+    group (every rank applies the same events in lockstep, so every rank takes part), so that every rank exits with the
+    same code, as main's startup self-tests do (a rank exiting alone would surface as its leader's collective error
+    first). Without a process group (in-process tests): this rank's own."""
+    try:
+        import torch
+        import torch.distributed as dist
+    except ImportError:
+        return verdict
+    if not (dist.is_available() and dist.is_initialized()):
+        return verdict
+    t = torch.tensor([verdict], dtype=torch.int64)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return int(t.item())
+
+
+class RankXfer:
+    """One pool rank's hand-off (module docstring): `export` is PrefillScheduler's callback, `load` DecodeScheduler's.
+    on_selftest(kind, text): a digest request's failure ("fail": a digest mismatch, "error": an exception); the worker
+    exits with the P->D self-test's code, which the frontend reports. None: raised."""
+
+    _agree = staticmethod(agree)
+
+    def __init__(self, eng, ecfg, rank: int, log=print, arenas=None, on_selftest=None):
+        self.eng, self.log = eng, log
+        self.tp = int(ecfg.tp)
+        self.t = rank % self.tp  # this rank's slice of every extent
+        self.g = rank // self.tp  # its DP group: only the request's group's ranks hold (and move) its state
+        self.cp = cp_of(ecfg)
+        self.rec = record_of(eng, self.t, self.tp, self.cp)
+        self.arenas = arenas_from_env() if arenas is None else arenas
+        if not self.arenas:
+            raise RuntimeError(f"no hand-off arena ({ARENAS_ENV} is empty)")
+        self.on_selftest = on_selftest
+        self.stats = dict(exports=0, export_bytes=0, export_s=0.0, imports=0, import_bytes=0, import_s=0.0,
+                          import_wait_s=0.0)
+        self.times: list = []  # (kind, rid, t0, t1) per export / import of this rank (perf_counter)
+
+    def _slice(self, x: dict) -> tuple[Arena, int]:
+        a = self.arenas[x["arena"]]
+        return a, x["offset"] + self.t * x["slice_bytes"]
+
+    def _checked(self, fn, s, x, mine: bool, *a) -> None:
+        """fn on this rank if `mine`; for a request with digests (x["digest"]) the pool agrees on the verdict."""
+        if not x.get("digest") or self.on_selftest is None:
+            if mine:
+                fn(s, x, *a)
+            return
+        verdict, text = 0, ""
+        if mine:
+            try:
+                fn(s, x, *a)
+            except SelfTestMismatch as e:
+                verdict, text = 1, str(e)
+            except Exception as e:  # noqa: BLE001 - the self-test request's error is the self-test's
+                verdict, text = 2, f"P->D self-test: request {s.rid} {type(e).__name__}: {e}"
+                self.log(text)
+        worst = agree(verdict)
+        if worst:
+            kind = ("fail", "error")[worst - 1]
+            text = text or f"P->D self-test: request {s.rid}: another rank of this pool reported {kind}"
+            self.on_selftest(kind, text)  # (the worker exits here)
+            raise SelfTestMismatch(text)
+
+    def export(self, s, x: dict, ops) -> None:
+        if ops and any(ops):  # (every rank: each runs its own group's ops, as before a launched step)
+            self.eng.run_ops(ops)
+        self._checked(self._export, s, x, s.group == self.g)
+
+    def load(self, s) -> None:
+        self._checked(self._load, s, s.xfer, s.group == self.g)
+
+    def _export(self, s, x: dict) -> None:
+        t0 = time.perf_counter()
+        a, off = self._slice(x)
+        d = self.rec.write(a, off, x["slice_bytes"], s, bool(x.get("digest")))
+        if d is not None:
+            a.bytes_view(off + H_DIGEST_P, DIGEST)[:] = d
+            a.set(off + H_DIGEST_RID, s.rid)  # (after the digest: D reads it once it sees this rid here)
+        t1 = time.perf_counter()
+        self.stats["exports"] += 1
+        self.stats["export_bytes"] += self.rec.nbytes(a, off)
+        self.stats["export_s"] += t1 - t0
+        self.times.append(("export", s.rid, t0, t1))
+
+    def _load(self, s, x: dict) -> None:
+        a, off = self._slice(x)
+        want = bool(x.get("digest"))
+        t0 = time.perf_counter()
+        # this request's complete record: its rid first, then TAIL (the counters were zeroed before the rid was
+        # written, so a TAIL of 1 read after this rid is this record's; the extent's previous request had another rid)
+        while (a.get(off + H_RID) != s.rid or a.get(off + C_TAIL) != 1
+               or (want and a.get(off + H_DIGEST_RID) != s.rid)):
+            if time.perf_counter() - t0 > IMPORT_WAIT_S:
+                raise TimeoutError(f"request {s.rid}: slice {self.t} of its extent at {x['offset']} not complete after "
+                                   f"{IMPORT_WAIT_S:.0f} s (rid {a.get(off + H_RID)}, TAIL {a.get(off + C_TAIL)})")
+            time.sleep(0.0005)
+        t1 = time.perf_counter()
+        if a.get(off + H_MAGIC) != MAGIC or a.get(off + H_VERSION) != VERSION:
+            raise RuntimeError(f"request {s.rid}: slice {self.t} has magic {a.get(off + H_MAGIC):#x} version "
+                               f"{a.get(off + H_VERSION)}")
+        theirs = bytes(a.bytes_view(off + H_DIGEST_P, DIGEST)) if want else None
+        if theirs is not None:  # the bytes that arrived are those sent
+            got = self.rec.received(a, off)
+            if got != theirs:
+                raise self._mismatch(s, "received record", got, theirs)
+        self.rec.read(a, off, s)
+        t2 = time.perf_counter()
+        if theirs is not None:  # and what this rank holds now is the exporter's record, bit for bit (a readback)
+            mine = self.rec.readback(s)
+            a.bytes_view(off + H_DIGEST_D, DIGEST)[:] = mine
+            if mine != theirs:
+                raise self._mismatch(s, "imported state", mine, theirs)
+        self.stats["imports"] += 1
+        self.stats["import_bytes"] += self.rec.nbytes(a, off)
+        self.stats["import_wait_s"] += t1 - t0
+        self.stats["import_s"] += t2 - t1
+        self.times.append(("import", s.rid, t1, t2))
+
+    def _mismatch(self, s, what: str, mine: bytes, theirs: bytes) -> SelfTestMismatch:
+        text = (f"P->D self-test: request {s.rid} slice {self.t}: {what} digest {mine.hex()} != the exporter's "
+                f"{theirs.hex()} (group {s.group} slot {s.slot} base {s.base} n {s.pre})")
+        self.log(text)
+        return SelfTestMismatch(text)
+
+
+def attach_rank(sched, eng, ecfg, rank: int, log=print, on_selftest=None, arenas=None) -> RankXfer:
+    """Wire a pool rank's scheduler (pd_sched) to its hand-off: the prefill pool's export, the decode pool's import
+    and NUMA tie-break; only the leader keeps the reports. arenas: the hand-off arenas (None: GLM_PD_ARENAS)."""
+    from . import pd_roles
+
+    x = RankXfer(eng, ecfg, rank, log, arenas=arenas, on_selftest=on_selftest)
+    sched.record = rank == 0  # (every rank keeps the same scheduler state; only the leader reports)
+    if sched.role == "prefill":
+        sched.export = x.export
+    else:
+        sched.load = x.load
+        sched.near = pd_roles.near_groups(ecfg.world, ecfg.tp)
+    log(f"P/D {sched.role} pool rank: TP rank {x.t} of {x.tp}, CP {x.cp}, {len(x.arenas)} hand-off arena(s) "
+        f"{[a.size for a in x.arenas]} B")
+    return x
+
+
+def warm(eng, ecfg, rank: int, log=print, exit: bool = True, keep_staging: bool = True) -> dict:
+    """A pool rank at startup, before the warm-up (worker.main): the hand-off regions compiled and round-tripped bit
+    for bit (`DeviceRecord.warm`; nothing on the CPU stub), the pool agreeing on the verdict (MAX all-reduce: 1 fail,
+    2 error); a failure exits every rank with the P->D self-test's code. keep_staging False (the prefill pool, which
+    never imports): the import staging sets are freed again (3 x (2 pages + tail), ~216 MB of HBM per rank)."""
+    from . import selftest, selftest_pd
+
+    if not hasattr(eng, "handoff"):
+        return {}  # (the CPU stub: no regions)
+    verdict, out = 0, {}
+    try:
+        out = record_of(eng, rank % ecfg.tp, ecfg.tp, cp_of(ecfg)).warm(log)
+        verdict = 0 if out.get("ok", True) else 1
+    except Exception as e:  # noqa: BLE001 - the self-test's error
+        log(f"P/D hand-off regions error: {type(e).__name__}: {e}")
+        verdict = 2
+    worst = agree(verdict)
+    if worst:
+        selftest._exit(selftest.exit_code(selftest_pd.TEST, ("fail", "error")[worst - 1]), log, exit)
+    if not keep_staging:
+        eng.handoff()._sets, eng.handoff()._hold = None, {}
+    return out
+
+
+def ready_info(eng, ecfg, role: str) -> dict:
+    """A pool leader's ready info for the router: its role, layout, record geometry and NUMA placement."""
+    from . import pd_roles
+
+    return dict(role=role, world=ecfg.world, tp=ecfg.tp, dp=ecfg.dp, mtp_k=int(getattr(ecfg, "mtp_k", 0) or 0),
+                cp=cp_of(ecfg), geometry=geometry_of(eng, ecfg), placement=pd_roles.RANK_REPORT)

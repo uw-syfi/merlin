@@ -43,6 +43,7 @@ def test_profile_table():
     assert set(S.PROFILES) == (
         {"R1", "TRN2_1CHIP"} | {f"C{n}" for n in NS} | {"AGENTX_C22", "AGENTX_C1", "AGENTX_UC_C32", "AGENTX_UC_C16",
                                                          "AGENTX_UC_C1"}
+        | {"AGENTX_UC_C32_PD", "AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"}  # glm-agentx-uc-c32 plan 15 (P/D)
     ) and S.PROFILE == "R1"
     r1 = S.PROFILES["R1"]
     assert r1.concurrency is None and r1.rows_per_group is None and r1.decode_buckets == S.DECODE_BUCKETS == (8, 16)
@@ -57,6 +58,10 @@ def test_profile_table():
             assert name == "C1" and (p.replicas, p.world, p.tp) == (1, 64, 8)
             assert p.slots == 3 and p.mtp_k == 3 and p.chunk == 4096
             assert p.concurrency == 1 and p.rows_per_group == 1 and p.decode_buckets == (1,)
+            continue
+        if name in S.PROFILES["AGENTX_UC_C32_PD"].pd:  # glm-agentx-uc-c32 plan 15: a P/D pool (one 32-rank replica)
+            assert (p.replicas, p.world, p.tp) == (1, 32, 8) and p.decode_layout == "dp" and p.mtp_k == 3
+            assert p.slots == 5 and p.rows_per_group == 4 and p.continuous and p.cmax == 1048576 and not p.pd
             continue
         assert p.decode_layout == "dp" and (p.replicas, p.world, p.tp) == (S.REPLICAS, S.WORLD, S.TP) == (2, 32, 8)
         assert p.slots == (5 if name.startswith("AGENTX") else S.SLOTS) and S.SLOTS == 17  # AgentX stage 0: 4 request slots

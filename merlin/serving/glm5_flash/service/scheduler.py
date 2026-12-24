@@ -357,7 +357,7 @@ class ReplicaScheduler:
                 s.salt = ev[6] if len(ev) > 6 else None
                 s.place = ev[7] if len(ev) > 7 else None  # (debug, GLM_DEBUG_PLACE: the DP group it must run in)
                 s.pre = len(s.prompt) - 1 if len(s.prompt) >= 2 else len(s.prompt)
-                if self.spec is not None and len(s.prompt) >= 3:  # gpu-mtp plan 4 stage 3c: the prompt-tail pair
+                if self._tail_pair(s):  # gpu-mtp plan 4 stage 3c: the prompt-tail pair
                     s.pre, s.tail = len(s.prompt) - 2, True
                 self.by_rid[rid] = s
                 self.waiting.append(s)
@@ -366,6 +366,12 @@ class ReplicaScheduler:
                 self._cancel(ev[1])
         self._admit()
         return freed
+
+    def _tail_pair(self, s: Seq) -> bool:
+        """gpu-mtp plan 4 stage 3c: s prefills prompt[:L - 2] and its first MTP iteration verifies the prompt-tail
+        pair (MTP iterations, L >= 3). glm-agentx-uc-c32 plan 15: the P/D pools' schedulers decide it from the
+        deployment's MTP (pd_sched.py: the prefill pool runs no iteration, the decode pool's first one is the pair)."""
+        return self.spec is not None and len(s.prompt) >= 3
 
     def _cancel(self, rid: int) -> None:
         s = self.by_rid.pop(rid, None)
