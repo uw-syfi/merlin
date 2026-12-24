@@ -43,6 +43,15 @@ nki_only = pytest.mark.skipif(not HAS_NKI, reason="nki / libtorch_neuronx_lite n
 _KS = {}
 
 
+@pytest.fixture(autouse=True)
+def _restore_cp_fuse(monkeypatch):
+    """Integration E2 (plan 51): run_case / run_xrank / run_cc set dsa's fusion level and rows (`dsa.set_cp_fuse(2,
+    rows=...)`), module state that later test files in the same process read (test_dsa_cp_fuse::test_set_cp_fuse
+    expects the import-time level 0 and no rows): every test here gets CP_FUSE, CP_FUSE_ROWS and CP_SITE_WORLD back."""
+    for name in ("CP_FUSE", "CP_FUSE_ROWS", "CP_SITE_WORLD"):
+        monkeypatch.setattr(dsa, name, getattr(dsa, name))
+
+
 def _kernels():
     if not _KS:
         import nki
