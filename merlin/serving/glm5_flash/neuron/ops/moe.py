@@ -919,10 +919,8 @@ def _make_fp8_active_kernel(r4: bool = False, pc: bool = False, m128: bool = Fal
             from .moe_fp8_r4_nki import moe_fp8_rows_tkg_r4 as kernel
         elif pc:  # gpu-mtp plan 4: per-output-channel experts, M <= 128 (i15-gpu plan 1's pc path + plan 12's splits)
             from .moe_fp8_m128_nki import moe_fp8_rows_tkg_m128_pc as kernel
-        elif loc:  # glm-agentx-uc-c32 plan 38: the item-local down projection at 64 < M <= 128 (form "a" / "b")
-            from . import moe_fp8_loc_nki as LK
-
-            kernel = LK.moe_fp8_rows_tkg_loc_a if loc == "a" else LK.moe_fp8_rows_tkg_loc_b
+        elif loc:  # glm-agentx-uc-c32 plan 38: the item-local down projection at 64 < M <= 128 (bitwise form "a")
+            from .moe_fp8_loc_nki import moe_fp8_rows_tkg_loc_a as kernel
         elif m128:  # gpu-mtp plan 4: block-scaled experts at 64 < M <= 128 (plan 12's native M 128 kernel; control)
             from .moe_fp8_m128_nki import moe_fp8_rows_tkg_m128 as kernel
         else:
@@ -935,16 +933,16 @@ def _make_fp8_active_kernel(r4: bool = False, pc: bool = False, m128: bool = Fal
 _FP8_ACTIVE = _make_fp8_active_kernel()  # built at import time: defining an nki.jit kernel while dynamo traces fails
 _FP8_ACTIVE_PC = _make_fp8_active_kernel(pc=True)  # the decode kernel of a per-channel shard (M <= 128)
 _FP8_ACTIVE_M128 = _make_fp8_active_kernel(m128=True)  # block-scaled shard at 64 < M <= 128 (the control)
-# glm-agentx-uc-c32 plan 38: the item-local decode kernels at 64 < M <= 128 (`moe_fp8_loc_nki`): "a" bitwise the M
-# <= 128 body above, "b" each item's I-block partials summed before one add (fp32 re-association on rows met by several
-# items). Served where DECODE_LOCAL names a form (the profile's `moe_local`, set by the Engine: `set_decode_local`).
-LOC_FORMS = ("a", "b")
+# glm-agentx-uc-c32 plan 38: the item-local decode kernel at 64 < M <= 128 (`moe_fp8_loc_nki`): "a" bitwise the M
+# <= 128 body above. Served where DECODE_LOCAL names a form (the profile's `moe_local`, set by the Engine:
+# `set_decode_local`).
+LOC_FORMS = ("a",)
 _FP8_ACTIVE_LOC = {f: _make_fp8_active_kernel(loc=f) for f in LOC_FORMS}
 DECODE_LOCAL = ""  # "" (the M <= 128 body) or a LOC_FORMS form; module level, read while the regions are traced
 
 
 def set_decode_local(form: str) -> None:
-    """Plan 38: serve the item-local decode kernel `form` ("a" / "b"; "" off) at 64 < M <= 128 gathered rows. The
+    """Plan 38: serve the item-local decode kernel `form` ("a"; "" off) at 64 < M <= 128 gathered rows. The
     Engine calls it from its config (EngineConfig.moe_local, the profile's), on every rank before any region is
     traced; M <= 64 and per-channel shards are unaffected."""
     global DECODE_LOCAL

@@ -23,7 +23,7 @@ The decode admission prefers, on a tie, the decode groups on the prefill group's
 puts each extent in its prefill group's node's arena (`arena_of`), where the prefill ranks write it.
 
 NUMA placement of a pool's ranks follows Qwen's service/numa_place.py convention, when the pool's profile asks
-(`Profile.numa_place`; GLM_PD_NUMA=0: off; never on the CPU stub): the frontend reads `neuron-ls -j` once
+(`Profile.numa_place`; never on the CPU stub): the frontend reads `neuron-ls -j` once
 (`core_table`: each logical core's device, NUMA node and that node's CPUs) and gives each rank its node and CPUs minus
 the profile's `cpu_exclude` (a cpulist; none by default); the rank's first act, before torch (`place_rank`), pins to
 them and asks set_mempolicy(MPOL_PREFERRED, node) (Docker's seccomp refuses it: the rank keeps the default local
@@ -41,7 +41,6 @@ import subprocess
 
 ROLE_ENV = "GLM_PD_ROLE"  # set by the frontend for a P/D pool's ranks: "prefill" | "decode"
 CPUS_ENV, NODE_ENV = "GLM_PD_CPUS", "GLM_PD_NODE"  # set by the frontend: the rank's CPUs and node (before torch)
-NUMA_ENV = "GLM_PD_NUMA"  # "0": no placement (an A/B)
 NEURON_LS = "/opt/aws/neuron/bin/neuron-ls"
 MPOL_PREFERRED = 1
 _SET_MEMPOLICY = {"x86_64": 238, "aarch64": 237}
@@ -155,8 +154,8 @@ def core_table_or_none(log=print) -> dict | None:
 
 def placement_env(core: int, prof, table: dict | None, stub: bool) -> dict:
     """The frontend's env for a pool rank on `core`: its node and its node's CPUs minus prof.cpu_exclude, when the
-    profile asks (numa_place), GLM_PD_NUMA is not 0 and neuron-ls placed the core; else none."""
-    if stub or not getattr(prof, "numa_place", False) or os.environ.get(NUMA_ENV, "1") == "0" or not table:
+    profile asks (numa_place) and neuron-ls placed the core; else none."""
+    if stub or not getattr(prof, "numa_place", False) or not table:
         return {}
     if core not in table:
         return {}

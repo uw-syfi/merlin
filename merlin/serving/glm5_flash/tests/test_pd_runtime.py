@@ -138,8 +138,6 @@ def test_numa_placement_is_the_profiles(monkeypatch):
     assert pd_roles.placement_env(16, prof, table, stub=True) == {}
     assert pd_roles.placement_env(16, dataclasses.replace(prof, numa_place=False), table, False) == {}
     assert pd_roles.placement_env(5, prof, table, False) == {} and pd_roles.placement_env(0, prof, None, False) == {}
-    monkeypatch.setenv("GLM_PD_NUMA", "0")
-    assert pd_roles.placement_env(16, prof, table, False) == {}
     assert "25-28" not in open(pd_roles.__file__).read()  # (no host CPU list in the served code)
     mine = sorted(os.sched_getaffinity(0))
     code = ("import json; from merlin.serving.glm5_flash.service import pd_roles as R; "

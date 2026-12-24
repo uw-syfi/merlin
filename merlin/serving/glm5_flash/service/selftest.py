@@ -1019,8 +1019,6 @@ def _moe_parent_region(x, aff, w):
     return moe.routed_fp8_active(x, aff, w, local="").contiguous()
 
 
-LOCAL_TOL_B = 1e-6  # plan 38 form "b": max |y_local - y_parent| / max |y_parent| (the lead's frozen line, 12-22 16:20Z)
-LOCAL_REF_X, LOCAL_REF_ADD = 1.01, 1e-7  # form "b": the fp32-reference error <= the parent's x 1.01 + 1e-7
 LOCAL_TIMEOUT_SCALE = 2.0  # plan 38: a test group holding moe_m<M>_local cases (their cold item-local and parent
 #   regions at M 96 / 128 beside the group's own: PD_D) gets this many TIMEOUT_S (`run`)
 
@@ -1032,11 +1030,10 @@ def is_local_case(name: str) -> bool:
 
 
 def moe_local_check(y_loc, y_par, y_ref, form: str) -> tuple[float, dict]:
-    """glm-agentx-uc-c32 plan 38 (moe_m<M>_local): the served routed path with the item-local decode kernel (form "a" /
-    "b", `moe.DECODE_LOCAL`) against its parent, the M <= 128 body, on the same rows and routing -> (score, info): the
+    """glm-agentx-uc-c32 plan 38 (moe_m<M>_local): the served routed path with the item-local decode kernel (form "a",
+    `moe.DECODE_LOCAL`) against its parent, the M <= 128 body, on the same rows and routing -> (score, info): the
     local call's rel err vs the fp32 reference when its line holds, else inf (the moe test's exit code). Form "a":
-    every element bit for bit the parent's (raw bytes). Form "b" (the lead's frozen lines): max |y_loc - y_par| /
-    max |y_par| <= LOCAL_TOL_B and the fp32-reference error <= the parent's x LOCAL_REF_X + LOCAL_REF_ADD."""
+    every element bit for bit the parent's (raw bytes)."""
     import torch
 
     y_loc, y_par = y_loc.detach().cpu().contiguous(), y_par.detach().cpu().contiguous()
@@ -1050,13 +1047,7 @@ def moe_local_check(y_loc, y_par, y_ref, form: str) -> tuple[float, dict]:
         maxrel = float((y_loc - y_par).abs().max()) / den if den > 0 else (0.0 if bit else float("inf"))
     info = dict(form=form, bitwise=bit, rows_differ=rows, maxrel_vs_parent=maxrel, rel_vs_fp32=_rel(y_loc, y_ref),
                 parent_rel_vs_fp32=_rel(y_par, y_ref))
-    if form == "a":
-        ok = bit
-    elif form == "b":
-        ok = (maxrel is not None and maxrel <= LOCAL_TOL_B
-              and info["rel_vs_fp32"] <= LOCAL_REF_X * info["parent_rel_vs_fp32"] + LOCAL_REF_ADD)
-    else:
-        ok = False  # an unknown form fails closed
+    ok = bit if form == "a" else False  # only bitwise form "a" is served; any other form fails closed
     info["ok"] = bool(ok)
     return (info["rel_vs_fp32"] if ok else float("inf")), info
 

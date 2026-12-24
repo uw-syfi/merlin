@@ -187,14 +187,14 @@ class Profile:
     # glm-agentx-uc-c32 plan 38: the routed decode MoE's item-local down projection at 64 < M <= 128 gathered rows
     # (EngineConfig.moe_local -> moe.DECODE_LOCAL; `moe_fp8_loc_nki`): "a" = bitwise the M <= 128 body (each work item's
     # down matmuls and scale-accumulates on its <= 16 rows instead of all M; acc_y's values at the item's rows gathered
-    # first, accumulated in the served order, written back); "b" = each item's I-block partials summed before one add;
-    # "" = the M <= 128 body. Startup self-test cases moe_m<M>_local check it against that body (selftest.py).
+    # first, accumulated in the served order, written back); "" = the M <= 128 body. Startup self-test cases
+    # moe_m<M>_local check it against that body (selftest.py).
     moe_local: str = ""
     # glm-agentx-uc-c32 plan 15: a two-pool P/D deployment (service/pd_router.py): the PROFILES names of its prefill
     # pool's and its decode pool's engine profiles, each one `world`-rank pool (replicas = 2 pools); () = colocated
     pd: tuple[str, ...] = ()
     # plan 15: a pool rank's NUMA placement (pd_roles, Qwen's numa_place convention): pinned to its device's node's CPUs
-    # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there; GLM_PD_NUMA=0 off
+    # minus `cpu_exclude` (a cpulist kept free for other host work; "" none), memory preferred there
     numa_place: bool = False
     cpu_exclude: str = ""
     # glm-agentx-uc-c32 plan 41: a P/D decode pool's admission rule (pd_sched.DecodeScheduler `admit`): "fifo" (a queued

@@ -77,7 +77,7 @@ def test_engine_sets_decode_local(name, monkeypatch, restore_local):
     monkeypatch.setattr(dsa, "set_cp_fuse", lambda level, rows=(): None)
     monkeypatch.setattr(dsa, "ARENA_CP", dsa.ARENA_CP)
     monkeypatch.setattr(dsa, "prefill_long_kernels", lambda: None)
-    real("b" if LOCAL.get(name) != "b" else "a")  # a stale value the Engine must overwrite
+    real("" if LOCAL.get(name) == "a" else "a")  # a stale value the Engine must overwrite
     monkeypatch.setattr(moe, "set_decode_local", lambda form: (calls.append(form), real(form)))
     ecfg = S.engine_config(prof=S.PROFILES[name])
     with pytest.raises(_Stop):
@@ -87,12 +87,12 @@ def test_engine_sets_decode_local(name, monkeypatch, restore_local):
 
 
 def test_set_decode_local_validates(restore_local):
-    for form in ("a", "b", ""):
+    for form in ("a", ""):
         moe.set_decode_local(form)
         assert moe.DECODE_LOCAL == form
     moe.set_decode_local(None)  # (an unset config value reads as off)
     assert moe.DECODE_LOCAL == ""
-    for bad in ("c", "A", "on", "1"):
+    for bad in ("b", "c", "A", "on", "1"):
         with pytest.raises(ValueError):
             moe.set_decode_local(bad)
     assert moe.DECODE_LOCAL == ""
@@ -100,21 +100,21 @@ def test_set_decode_local_validates(restore_local):
 
 def test_active_kernel_dispatch(monkeypatch, restore_local):
     k64, k128, kpc = object(), object(), object()
-    loc = {"a": object(), "b": object()}
+    loc = {"a": object()}
     monkeypatch.setattr(moe, "_FP8_ACTIVE", k64)
     monkeypatch.setattr(moe, "_FP8_ACTIVE_M128", k128)
     monkeypatch.setattr(moe, "_FP8_ACTIVE_PC", kpc)
     monkeypatch.setattr(moe, "_FP8_ACTIVE_LOC", loc)
     blk, pc = {}, {"w_gu_c": torch.zeros(1)}
     assert not moe.is_pc(blk) and moe.is_pc(pc)
-    for form in ("", "a", "b"):
+    for form in ("", "a"):
         moe.set_decode_local(form)
         for M in (1, 8, 32, 64):
             assert moe._active_kernel(blk, M) is k64, (form, M)  # M <= 64: the served kernel whatever the switch
         for M in (65, 96, 128):
             assert moe._active_kernel(blk, M) is (loc[form] if form else k128), (form, M)
             assert moe._active_kernel(blk, M, local="") is k128  # the self-test's parent reference
-            assert moe._active_kernel(blk, M, local="b") is loc["b"]
+            assert moe._active_kernel(blk, M, local="a") is loc["a"]
         for M in (8, 64, 96, 128):
             assert moe._active_kernel(pc, M) is kpc  # a per-channel shard keeps its own kernel
 
@@ -140,9 +140,9 @@ def test_routed_paths_call_the_dispatched_kernel(monkeypatch, restore_local):
 
     monkeypatch.setattr(moe, "_FP8_ACTIVE", rec("m64"))
     monkeypatch.setattr(moe, "_FP8_ACTIVE_M128", rec("m128"))
-    monkeypatch.setattr(moe, "_FP8_ACTIVE_LOC", {"a": rec("loc_a"), "b": rec("loc_b")})
+    monkeypatch.setattr(moe, "_FP8_ACTIVE_LOC", {"a": rec("loc_a")})
     x, w, aff = F8.synthetic(96, "partial", seed=38)
-    for form, local, want in (("a", None, "loc_a"), ("b", None, "loc_b"), ("a", "", "m128"), ("", None, "m128")):
+    for form, local, want in (("a", None, "loc_a"), ("a", "", "m128"), ("", None, "m128")):
         moe.set_decode_local(form)
         seen.clear()
         y = moe.routed_fp8_active(x, aff, w, local=local)
@@ -165,18 +165,9 @@ def test_moe_local_check_lines():
     ulp.view(torch.int32)[5, 7] += 1  # one element one ulp off
     s, info = ST.moe_local_check(ulp, par, ref, "a")
     assert s == float("inf") and not info["ok"] and info["rows_differ"] == [5]  # form a: any bit difference fails
-    s, info = ST.moe_local_check(ulp, par, ref, "b")
-    assert info["ok"] and 0 < info["maxrel_vs_parent"] <= ST.LOCAL_TOL_B  # form b: within its frozen lines
-    far = par.clone()
-    far[3, 3] += 1e-4 * float(par.abs().max())  # 1e-4 relative: above form b's 1e-6 line
-    s, info = ST.moe_local_check(far, par, ref, "b")
-    assert s == float("inf") and not info["ok"]
-    worse = ref + 3e-5 * torch.randn(96, 64, generator=g)  # its fp32-reference error > the parent's x 1.01 + 1e-7 ...
-    s, info = ST.moe_local_check(worse, par, ref, "b")
-    assert info["rel_vs_fp32"] > ST.LOCAL_REF_X * info["parent_rel_vs_fp32"] + ST.LOCAL_REF_ADD
-    assert s == float("inf") and not info["ok"]
-    s, info = ST.moe_local_check(same, par, ref, "c")  # an unknown form fails closed
-    assert s == float("inf") and not info["ok"]
+    for bad in ("b", "c"):  # only form "a" is served; any other form fails closed
+        s, info = ST.moe_local_check(same, par, ref, bad)
+        assert s == float("inf") and not info["ok"]
     nan = par.clone()
     nan[0, 0] = float("nan")
     s, _ = ST.moe_local_check(nan, nan.clone(), ref, "a")  # bitwise but not finite: the runner's isfinite fails it
