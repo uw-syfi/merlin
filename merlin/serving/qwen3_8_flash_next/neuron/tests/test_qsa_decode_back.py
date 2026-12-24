@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 import torch
 
+pytest.importorskip("nki")
+
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa as Q
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_back as DB
 from merlin.serving.qwen3_8_flash_next.neuron.ops import qsa_decode_back_nki as DBK

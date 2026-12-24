@@ -202,6 +202,7 @@ def _device_out(o):
 def test_self_test_glue(monkeypatch, off):
     """world 1, T 256: K1 / K2 / es_dr / the arm and fp8_ws_dq's layer stood in; the k1 / k2 / layer comparisons and
     the failure agreement run as on the device. off: the base layer's relative offset (0.2 > LAYER_TOL fails)."""
+    pytest.importorskip("libtorch_neuronx_lite")
     from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
     from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_wstat as WS
 
@@ -248,6 +249,7 @@ def test_self_test_glue(monkeypatch, off):
 
 def test_self_test_skew_mismatch_fails(monkeypatch):
     """Plan 62: a skewed K2 ("k2_d") whose block differs from the served one fails the self-test (the skew check)."""
+    pytest.importorskip("libtorch_neuronx_lite")
     from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
     from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_wstat as WS
 

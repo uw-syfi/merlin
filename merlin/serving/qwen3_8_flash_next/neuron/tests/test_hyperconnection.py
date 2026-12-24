@@ -9,6 +9,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+pytest.importorskip("libtorch_neuronx_lite")
+
 from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
 from merlin.serving.qwen3_8_flash_next.neuron.ops import hyperconnection as hcn
 from merlin.serving.qwen3_8_flash_next.neuron.tests.hc_common import record, run

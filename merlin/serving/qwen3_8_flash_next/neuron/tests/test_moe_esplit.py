@@ -279,6 +279,7 @@ def test_tables_bytes_j1_shape():
 
 # ---------------------------------------------------------------------------------------------------- simulator
 def _run_sim(variant, T, case, seed, world=1):
+    pytest.importorskip("nki")
     from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_nki as K
 
     w, pc = _pc(seed)
@@ -336,7 +337,7 @@ def _j1_tables(variant, T=8192, EL=32, seed=1):
 
 
 def _j1_args(np, variant, T=8192, EL=32):
-    import ml_dtypes
+    ml_dtypes = pytest.importorskip("ml_dtypes")
 
     H, I = M.HIDDEN, M.INTER
     x = np.zeros((T, H), ml_dtypes.bfloat16)
@@ -374,6 +375,7 @@ def _lower(fn, args, tmp_path, monkeypatch):
 def test_lowering_j1_shape(variant, tmp_path, monkeypatch):
     """Compiles at T = 8192, E_L = 32; MATMUL counts; no DMA with oob skip (plan 45: they fault the device)."""
     np = pytest.importorskip("numpy")
+    pytest.importorskip("nki")
     from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_nki as K
 
     counts, mlir = _lower(K.ESPLIT_VARIANTS[variant], _trn_fp8(np, _j1_args(np, variant)), tmp_path, monkeypatch)
@@ -425,6 +427,7 @@ def test_esplit_birsim_lockstep(variant, T, case):
     """j207: the old tables' per-program loop counts (BIRSim NCC_ISIM264 at T=256 uniform: program 0 ran the
     k = 4 phase-2 loop, program 1 the k = 5 one; skew / hot also diverge in the unit loop). These cases' own
     schedules differ between the programs (asserted), the kernel must still complete and match the emulation."""
+    pytest.importorskip("nki")
     from merlin.serving.qwen3_8_flash_next.neuron.ops import moe_esplit_nki as K
 
     seed = T + 54
@@ -502,7 +505,8 @@ def _oob_probe(x, idx):
 
 def test_lowering_oob_check_control(tmp_path, monkeypatch):
     np = pytest.importorskip("numpy")
-    import ml_dtypes
+    pytest.importorskip("nki")
+    ml_dtypes = pytest.importorskip("ml_dtypes")
 
     x = np.zeros((256, 512), ml_dtypes.bfloat16)
     idx = np.arange(PMAX, dtype=np.int32).reshape(PMAX, 1) * 3

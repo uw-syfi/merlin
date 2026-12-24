@@ -16,6 +16,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+pytest.importorskip("libtorch_neuronx_lite")
+
 from merlin.serving.qwen3_8_flash_next.neuron import runtime as rt
 from merlin.serving.qwen3_8_flash_next.neuron.ops import ple as P
 from merlin.serving.qwen3_8_flash_next.neuron.tests.hc_common import record, run
