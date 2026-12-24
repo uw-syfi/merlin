@@ -6,16 +6,21 @@ Self-contained AWS Trainium2 (`trn2.48xlarge`) serving stack for **GLM-5.3-Flash
 
 - **Parallelism:** 2 replicas x 32 logical NeuronCores (LNC=2), `tp=8` attention data-parallel (`dp=4` groups of 2 chips), expert/tensor-parallel MoE over all 32 ranks with deterministic expert placement (`neuron/ops/moe_placement.json`) and FP32 cross-rank partial sums.
 - **Custom NKI Kernels (`neuron/ops/`):**
-  - **MoE:** routed-row FP8 block-scaled decode kernel (`moe_fp8_nki.py`) and FP8 grouped-GEMM prefill kernel (`moe_fp8_prefill_nki.py`, zero BF16 weight copy, zero `vllm_neuron` import).
+  - **MoE:** routed-row FP8 block-scaled decode kernel (`moe_fp8_nki.py`; `moe_fp8_m128_nki.py` above 64 gathered rows, and its item-local form `moe_fp8_loc_nki.py`, `Profile.moe_local`) and FP8 grouped-GEMM prefill kernel (`moe_fp8_prefill_nki.py`, zero BF16 weight copy, zero `vllm_neuron` import).
   - **KDA (34 layers):** fused decode kernel from layer input to FP32 `o_proj` partials (`kda_decode_fused_nki.py`) and NKI prefill kernel (`kda_prefill_nki.py`).
-  - **DSA (11 layers, MLA + indexer):** NKI decode front (`dsa_front_nki.py`), sparse decode attention (`dsa_decode_nki.py`), long-context prefill (`dsa_prefill_nki.py`, `dsa_prefill_long_nki.py`), and CP-8 local/merge index selection (`dsa_cp_select_nki.py`).
+  - **DSA (11 layers, MLA + indexer):** NKI decode front (`dsa_front_nki.py`), sparse decode attention (`dsa_decode_nki.py`), long-context prefill (`dsa_prefill_nki.py`, `dsa_prefill_long_nki.py`), CP-8 local/merge index selection (`dsa_cp_select_nki.py`), and the whole multi-request CP-8 decode site as one NKI program with its TP all-gather inside (`dsa_cp_site_nki.py`, `dsa_cp_fuse` 3).
   - **mHC:** fused `hc_pre_norm` / `hc_post_pre_norm` kernels (`mhc_nki.py`, `mhc_prefill_nki.py`).
 - **MTP Speculative Decoding (`neuron/engine/spec.py`):** k=1 / k=3 verify blocks with pipelined launches and solo-block row elision (`spec_solo`) for C1 profiles.
 - **AgentX Long-Context Serving (`service/`):**
   - CP-8 striped DSA token arena supporting up to 1M context (`AGENTX_UC_C32`, `AGENTX_UC_C1`).
   - Page-aligned KDA snapshot prefix cache (`prefix_cache.py`) with a **host-DRAM spill tier** (`host_tier_gb`) for high-concurrency reuse.
-  - **Cross-group prefill coalescing** (`coalesce=(G, H)`) for throughput profiles (`AGENTX_C22`, `AGENTX_UC_C32`) and **decode priority with a deferral cap** (`decode_priority`) for low-latency C1 profiles (`AGENTX_C1`).
-  - **Fused CP-8 DSA decode sites** (`dsa_cp_fuse`, `neuron/ops/dsa.md` "CP decode site fusion") on the C1 profiles (`AGENTX_C1`, `AGENTX_UC_C1`).
+  - **8P:8D prefill/decode disaggregation** for AgentX C32: `AGENTX_UC_C32` is two 32-core pools (`Profile.pd`).
+    - The prefill pool `AGENTX_UC_C32_PD_P` (chips 0-7) holds the prefix cache, with one pool-wide host tier (`host_pool_gb`).
+    - The decode pool `AGENTX_UC_C32_PD_D` (chips 8-15) runs the 16- / 24-row MTP verify. It admits by EASY backfilling (`decode_admit`), fuses its CP decode sites at level 3 and serves the item-local M-96 MoE.
+    - Each request's arena pages, indexer rings and KDA state move bit for bit between the pools through host shared memory: a threaded, fail-closed export and a streamed import (`pd_router.py`, `pd_sched.py`, `pd_xfer.py`, `pd_handoff.py`; start-up self-test codes 123-125).
+    - `AGENTX_UC_C32_COLO` keeps the colocated two-replica layout. `sim/pd_runner.py` models the P/D deployment (calibrations 005-007).
+  - **Cross-group prefill coalescing** (`coalesce=(G, H)`) for colocated throughput profiles (`AGENTX_C22`, `AGENTX_UC_C32_COLO`) and **decode priority with a deferral cap** (`decode_priority`) for low-latency C1 profiles (`AGENTX_C1`).
+  - **Fused CP-8 DSA decode sites** (`dsa_cp_fuse`, `neuron/ops/dsa.md` "CP decode site fusion") on the C1 profiles (`AGENTX_C1`, `AGENTX_UC_C1`, level 2) and on the P/D decode pool's multi-request verify blocks (level 3).
 
 ## Layout
 

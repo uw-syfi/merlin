@@ -1351,11 +1351,13 @@ l64 engine uses this kernel at R > 1, and the production kernel at R 1, where th
 ## CP decode site fusion (issue #21 item 2, `Profile.dsa_cp_fuse`)
 
 A profile setting: `Profile.dsa_cp_fuse` -> `EngineConfig.dsa_cp_fuse` -> `dsa.set_cp_fuse` (the Engine, beside
-`ARENA_CP`). Level 2 on AGENTX_C1 and AGENTX_UC_C1, 0 on every other profile. It applies only to one-request
-`cp_decode` calls on the select kernels (B == n, `_fuse_level`): the C1 solo verify step's 14 CP-8 DSA sites (11
-verify layers + 3 MTP draft passes; B 4, n 4, Hl 8). Every other call, and every call at level 0, traces the unfused
-site's ops unchanged, and the fused kernels are registered only at a level >= 1 (`cp_fuse_kernels`: registering them
-at import would renumber the kernels registered after them).
+`ARENA_CP`). Level 2 on AGENTX_C1 and AGENTX_UC_C1, 3 on the P/D decode pool AGENTX_UC_C32_PD_D, 0 on every other
+profile. It applies to one-request `cp_decode` calls on the select kernels (B == n, `_fuse_level`): the C1 solo verify
+step's 14 CP-8 DSA sites (11 verify layers + 3 MTP draft passes; B 4, n 4, Hl 8). It also applies to the profile's
+multi-request verify blocks (`Profile.dsa_cp_fuse_rows`, glm-agentx-uc-c32 plan 9: PD_D's 16- and 24-row blocks of 4 /
+6 requests x 4 rows), only where the scores run in the kernel (Pl >= 8192) and at level 2 or 3. Every other call, and
+every call at level 0, traces the unfused site's ops unchanged, and the fused kernels are registered only at a level
+>= 1 (`cp_fuse_kernels`: registering them at import would renumber the kernels registered after them).
 
 It folds the torch glue between the site's kernels into them: the merge candidates (`gidx`, two gathers, two wheres,
 the stack), the open pool's tail (owner / count / row) and `decode_kernel_args_cp` (~15 ops: ids, clamps, transposed
@@ -1376,8 +1378,23 @@ id / mask tiles, the tail mask, a cat).
   on VectorE. Scores within ~7e-8 rel of `arena_scores` (simulator); the selection is exact on the kernel's own scores
   (round 14's front contract). Only at 8192 <= Pl <= 32768 (`_qk_ok`; below `CP_FUSE_SCORES_MIN_POOLS` the torch
   scores are cheaper, KNOWN_DEAD_ENDS.md), level 1 below.
-- The pk page gather stays in torch: reading the request's pages straight from the arena needs a scalar-offset DMA
-  spanning several rows, outside the device-proven form (NOTES.md "Device-safety rules").
+- **Level 3 (bitwise level 2; glm-agentx-uc-c32 plan 40, `dsa_cp_site_nki.cp_site_cc_tkg`).** On the multi-request
+  blocks that level 2 runs (a solo block runs level 2), the whole site from the page gather to the attention is ONE
+  NKI program per site:
+  - the in-kernel pk gather, level 2's scores, select and compaction, and the merge candidates;
+  - the candidates' TP all-gather inside the kernel: one `ncc.all_gather` per request group, over the TP cells of the
+    launch's world (`CP_SITE_WORLD`);
+  - the merge, and the 64-head attention per row pair;
+  - the request groups pipelined, so each collective runs under the next groups' work.
+
+  The q path and `_cp_combine` (the lse combine, reduce-scatter and w_uv) stay as at level 2. The site needs 4 rows
+  per request, B % 8 == 0 and Pl % 4096 == 0 (`_site_ok`). Startup self-test `cp_site_cases`: level 3 against level 2
+  on every rank with the real collectives, bit for bit on deep rows, exact ties and all-equal scores; it fails closed.
+  Device (j110, `bench/pd_fuse_ladder.py --ab f2f3`): 9.873 ms saved per 24 x 786k verify iteration.
+- The pk page gather stays in torch up to level 2: reading the request's pages straight from the arena needs a
+  scalar-offset DMA spanning several rows, outside the device-proven form (NOTES.md "Device-safety rules"). Level 3
+  gathers them in the kernel with the decode attention kernel's vector-offset SWDGE form (one 8 KiB pk row per
+  partition).
 
 Per site on device (one LNC2 core, B 4, n 4, Hl 8, cp 8; the whole site as one compiled region, the collectives
 replaced by the same local stand-ins in every arm; o bitwise the unfused site in every arm on these inputs), the level
