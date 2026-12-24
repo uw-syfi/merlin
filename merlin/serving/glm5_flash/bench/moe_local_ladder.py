@@ -338,7 +338,7 @@ def ids_shape(eng, ecfg, B: int, C: int, sync) -> dict:
             local.append((h.g_all.detach().cpu().clone(), h.streams.detach().cpu().clone()))
     finally:
         restore()
-    del saved, k0
+    saved = k0 = None  # (release the saved rows; `restore` closes over both names, so they are rebound, not deleted)
 
     def same(i, j):
         return all(bool(torch.equal(x, y)) for x, y in zip(local[i], local[j]))
