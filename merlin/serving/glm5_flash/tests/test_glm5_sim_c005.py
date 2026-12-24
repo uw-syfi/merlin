@@ -138,8 +138,8 @@ def test_c005_pd_calibration_of_the_ladder():
     old_b = PD.pd_preset("pd8", "005")  # blocking: j50's rates, no plan 10 arena, no overlap prices
     assert (old_b.block, old_b.p_arena_pages, old_b.out_bps_rank, old_b.in_bps_rank) == (True, None, 2.988e9, 3.206e9)
     assert old_b.d_exposed_kda_ms is None and old_b.d_exposed_ms_per_page == 0.0
-    with pytest.raises(KeyError):
-        PD.pd_preset("pd8", "006")
+    with pytest.raises(KeyError):  # (an unknown calibration; 006 and 007 exist since calibrations 006 and 007)
+        PD.pd_preset("pd8", "099")
 
 
 def test_c005_handoff_prices_j50_and_j54_per_mean_request():

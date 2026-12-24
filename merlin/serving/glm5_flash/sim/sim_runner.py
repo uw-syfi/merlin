@@ -406,6 +406,8 @@ class Glm5SimRunner:
         self.host_kv_spills = 0
         self.breakdown_s: dict[str, float] = {}
         self.busy_by_row: dict[str, float] = {}  # busy seconds per step-table row ("prefill TxC", "verify xC")
+        # calibration 006: per replica [prefill steps, prefill s, decode steps, decode s, prefill rows] (final_state replicas[])
+        self.rep_busy: dict[int, list] = {}
         self.last_cost: StepCost | None = None
         self.last_summary: StepSummary | None = None
 
@@ -542,6 +544,11 @@ class Glm5SimRunner:
         cost = self.cost_model.price_step(summary)
         r.clock.advance_ms(cost.total_ms)
         r.last_step_kind = plan.kind
+        rb = self.rep_busy.setdefault(r.replica_id, [0, 0.0, 0, 0.0, 0])
+        i = 0 if summary.step_kind == "prefill" else 2
+        rb[i] += 1
+        rb[i + 1] += cost.total_ms / 1e3
+        rb[4] += summary.prefill_tokens
 
         self.last_summary = summary
         self.last_cost = cost
