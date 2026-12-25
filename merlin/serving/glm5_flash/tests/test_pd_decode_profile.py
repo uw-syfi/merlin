@@ -65,7 +65,7 @@ def test_other_profiles_unchanged(k3):
     and their warm shapes are those of the parent's rule (AGENTX_UC_C32: prefill shapes, then its 16-row verify at its
     5 buckets and the plain decode shape)."""
     for name, p in S.PROFILES.items():
-        if name in (D, "AGENTX_UC_C32_PD_D"):  # (plan 15's decode pool: this replica capped at 16 | 24 rows)
+        if name in (D, "AGENTX_UC_C32_PD_D", "AGENTX_UC_C64_PD_D"):  # (plan 15's decode pool: this replica capped at 16 | 24 rows)
             continue
         e = S.engine_config(prof=p)
         assert not e.pd_decode and e.decode_layout in ("dp", "l64", "pd_prefill"), name  # (plan 10's prefill-only)
@@ -129,7 +129,7 @@ def test_new_width_cases_register_for_the_d_profile_only(k3):
             assert (mid, bool(chunked), mhc_n) == ([96], True, [3, 4]), name
             pl = dsa.cp_local_pages(ST.CP_DECODE_CHUNKED_C, e.arena_cp) * dsa.PK_PAGE
             assert pl == dsa.CP_SELECT_MAX_POOLS == 32768 and dsa.cp_select_uses_kernel(32, pl, e.arena_cp)
-        elif name == "AGENTX_UC_C32_PD_D":  # plan 15's decode pool (16 | 24 rows): M 96, the chunked select, 3 rows
+        elif name in ("AGENTX_UC_C32_PD_D", "AGENTX_UC_C64_PD_D"):  # the P/D decode pools (16 | 24 rows): M 96, the chunked select, 3 rows
             assert (mid, bool(chunked), mhc_n) == ([96], True, [3]), name
         else:
             assert (mid, bool(chunked), mhc_n) == ([], False, []), name

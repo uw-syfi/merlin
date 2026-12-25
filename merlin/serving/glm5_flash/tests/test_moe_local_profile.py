@@ -27,7 +27,7 @@ from merlin.serving.glm5_flash.neuron.ops import moe
 from merlin.serving.glm5_flash.service import selftest as ST
 from merlin.serving.glm5_flash.service import settings as S
 
-LOCAL = {"AGENTX_UC_C32_PD_D": "a"}
+LOCAL = {"AGENTX_UC_C32_PD_D": "a", "AGENTX_UC_C64_PD_D": "a"}
 PKG = Path(__file__).resolve().parents[1]  # merlin/serving/glm5_flash
 
 

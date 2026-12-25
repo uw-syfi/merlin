@@ -2347,22 +2347,22 @@ def cp_fuse_kernels():
 
 
 def set_cp_fuse(level: int, rows=(), world: int | None = None) -> None:
-    """Set CP_FUSE (0 / 1 / 2 / 3) and CP_FUSE_ROWS (plan 9 step 3: the (B, n) multi-request verify blocks fused at
+    """Set CP_FUSE (0 / 1 / 2 / 3 / 4) and CP_FUSE_ROWS (plan 9 step 3: the (B, n) multi-request verify blocks fused at
     level 2; the profile's). The engine calls it beside `ARENA_CP`, on every rank before any region is traced; a level
     >= 1 builds the fused site's kernels then (`cp_fuse_kernels`), level 3 (plan 40) also the one-program site
-    (`cp_site_kernel`), its all-gather over the contiguous TP groups of the collective world `world` (None:
-    CP_SITE_WORLD, which the engine sets to its launch's world before this call)."""
+    (`cp_site_kernel`), its all-gather over the contiguous TP groups of the collective world `world` (None: the engine's
+    CP_SITE_WORLD), level 4 (plan 53) also the re-pipelined site (`cp_site_kernels`)."""
     global CP_FUSE, CP_FUSE_ROWS, CP_SITE_WORLD
     world = CP_SITE_WORLD if world is None else int(world)
-    assert level in (0, 1, 2, 3), ("dsa_cp_fuse: 0, 1, 2 or 3", level)
-    assert level < 3 or world >= 2, ("dsa_cp_fuse 3 needs the collective world of its TP all-gather", world)
+    assert level in (0, 1, 2, 3, 4), ("dsa_cp_fuse: 0, 1, 2, 3 or 4", level)
+    assert level < 3 or world >= 2, ("dsa_cp_fuse 3 / 4 needs the collective world of its TP all-gathers", world)
     CP_FUSE = int(level)
     CP_FUSE_ROWS = frozenset((int(B), int(n)) for B, n in rows)
     CP_SITE_WORLD = world
     if CP_FUSE:
         cp_fuse_kernels()
     if CP_FUSE >= 3:
-        cp_site_kernel()
+        cp_site_kernels(CP_FUSE)
 
 
 _CP_SITE_KERNEL = None  # plan 40 step 2: the one-program site's `wrap_nki` caller (`cp_site_kernel`)
@@ -2424,7 +2424,7 @@ def install_site_collective_detection() -> bool:
 
 
 def use_cp_site_kernel(fn):
-    """Route the level-3 site kernel to `fn` (tests: a CPU-simulated kernel or an emulation); None restores it."""
+    """Route the level-3 site kernel to `fn` (tests: a CPU kernel or an emulation; rev=2: level 4); None restores."""
     global _CP_SITE_OVERRIDE
     prev, _CP_SITE_OVERRIDE = _CP_SITE_OVERRIDE, fn
     return prev
@@ -2457,10 +2457,10 @@ def _cp_combine(o_part, st, w, lat, ag, rs, B: int, Hl: int, cp: int):
 PK_SITE_ROW = 32 * IDX_DIM  # the site kernel's pooled-key rows: 32 pools (8 KiB) per row of pk.view(-1, 4096)
 
 
-def cp_site_call(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp: int, n: int, Pl: int):
-    """Plan 40 step 2: the level-3 site kernel (`dsa_cp_site_nki.cp_site_cc_tkg`, its TP all-gather over the groups
-    of cp contiguous ranks of CP_SITE_WORLD) on the LNC2 grid, or its test override -> (o_lat [B, 64, 512] bf16,
-    stats [2, B * 64] fp32, sel [B, 512] int32, keep [B, 512] fp32)."""
+def cp_site_call(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp: int, n: int, Pl: int, rev: int = 1, debug=0):
+    """Plan 40 step 2: the level-3 site kernel, or (rev 2, plan 53) level 4's, or debug (`cp_site_call_rev`)."""
+    if rev != 1 or debug:
+        return cp_site_call_rev(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp, n, Pl, rev, debug)
     if _CP_SITE_OVERRIDE is not None:
         return _CP_SITE_OVERRIDE(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp=cp, n=n, Pl=Pl,
                                  world=CP_SITE_WORLD)
@@ -2497,14 +2497,14 @@ def _fuse_level(fuse: int | None, kern: bool, B: int, n: int, Pl: int = 0) -> in
     R > 1; glm-agentx-uc-c32 plan 9 step 3): only a block of the profile's (`CP_FUSE_ROWS`) at level 2 with the scores
     in the kernel (`_qk_ok`: Pl >= CP_FUSE_SCORES_MIN_POOLS), else 0 (the unfused site; no level 1 there).
     glm-agentx-uc-c32 plan 40 step 2: at level 3 such a block runs 3 (the one-program site) where it fits the site
-    kernel (`_site_ok`), a solo block 2."""
+    kernel (`_site_ok`), a solo block 2. Plan 53: at level 4 the same blocks run 4 (the re-pipelined site)."""
     lvl = int(CP_FUSE if fuse is None else fuse)
     if not kern or B % n:
         return 0
     if B == n:
-        return min(lvl, 2)  # plan 40: level 3 is the multi-request site's; a solo block runs level 2
+        return min(lvl, 2)  # plan 40: levels 3 / 4 are the multi-request site's; a solo block runs level 2
     if lvl >= 2 and (B, n) in CP_FUSE_ROWS and _qk_ok(B, n, Pl):
-        return 3 if lvl >= 3 and _site_ok(B, n, Pl) else 2  # plan 40 step 2: the one-program site where level 2 runs
+        return min(lvl, 4) if lvl >= 3 and _site_ok(B, n, Pl) else 2  # plan 40 step 2 / plan 53: where level 2 runs
     return 0
 
 
@@ -2667,7 +2667,7 @@ def decode_attn_lse(args):
 
 
 def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, rs, cp: int, debug: bool = False,
-              select: str | None = None, fill: float | None = None, fuse: int | None = None):
+              select: str | None = None, fill=None, fuse: int | None = None, combine=None, ret_lat: bool = False):
     """The CP decode step after the projections and the writes (`arena_forward` T == 1 with ARENA_CP > 1): q [B, Hl,
     256] (this rank's heads), q_idx [B, 32, 128], wts [B, 32], lat / pk the rank's physical arena, base_r = base +
     tp_rank [B], start [B] -> o [B, Hl, 256] (this rank's heads). ag / rs: the TP all-gather / reduce-scatter (sum)
@@ -2676,8 +2676,8 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     fuse (None: CP_FUSE; issue #21; 0 / 1 / 2), on request-grouped rows with the select kernels (`_fuse_level`): 1: the
     candidates come from the local kernel and the attention kernel builds its own arguments (the empty slots' score is
     then -inf whatever `fill`: the merge kernel takes validity from the index), bitwise the unfused path; 2: also the
-    scores in the local kernel (`_qk_ok` shapes; selection exact on the kernel's scores). Level 0 traces the unfused
-    site's ops unchanged."""
+    scores in the local kernel (`_qk_ok` shapes); 3 / 4: `cp_site_call`. combine: `cp_combine_fn`; ret_lat: tests."""
+    comb = cp_combine_fn(combine, B=q.shape[0], Hl=q.shape[1], cp=cp, C=C)  # plan 56 (static): `_cp_combine` or the NKI
     B, Hl, _ = q.shape
     dev = q.device
     base, rank = cp_split_base(base_r, cp)
@@ -2686,14 +2686,14 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
     pbase_tok = torch.div(base, stripe(cp), rounding_mode="floor") * ARENA_PAGE  # the extent's first physical token
     kern = cp_select_uses_kernel(B, Pl, cp, select)  # uc-c1 plan 5 (static)
     lvl = _fuse_level(fuse, kern, B, n, Pl)  # issue #21 (static); plan 9 step 3: multi-request blocks by profile
-    if lvl >= 3 and not debug:  # plan 40 step 2: the one-program site (bitwise level 2; debug runs level 2's path)
+    if lvl >= 3 and not debug:  # plan 40 step 2 / 53: the one-program site (bitwise level 2; debug: level 2's path)
         q_lat = torch.einsum("bhd,hdr->bhr", q, w["w_uk"]) * SCALE
         qa = ag(q_lat.contiguous()).view(cp, B, Hl, KV_LORA).permute(1, 0, 2, 3).reshape(B, cp * Hl, KV_LORA)
         o_part, stf, _, _ = cp_site_call(q_idx.to(torch.bfloat16), wts, pk.view(-1, PK_SITE_ROW), base_r, start, qa,
-                                         lat.view(lat.shape[0] // KPOOL, KPOOL * KV_LORA), cp=cp, n=n, Pl=Pl)
-        return _cp_combine(o_part, stf.view(2, B, cp * Hl), w, lat, ag, rs, B, Hl, cp)[0], None
-    lvl = min(lvl, 2)
-    fz = lvl >= 1
+                                         lat.view(lat.shape[0] // KPOOL, KPOOL * KV_LORA), cp, n, Pl, rev=lvl - 2)
+        o, o_lat = comb(o_part, stf.view(2, B, cp * Hl), w, lat, ag, rs, B, Hl, cp)
+        return o, (o_lat if ret_lat else None)
+    lvl, fz = min(lvl, 2), lvl >= 1
     qk = lvl >= 2 and _qk_ok(B, n, Pl)
     sc = None if qk else arena_scores(q_idx, wts, pk, pbase_tok, Pl, n)  # [B, Pl] this rank's pools
     gidx = cp_local_pool_index(n_loc, rank, cp)  # [B, Pl]
@@ -2763,13 +2763,13 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
             o_i, st_i = decode_attn_lse(args)
         outs.append(o_i)
         sts.append(st_i.view(2, j - i, cp * Hl))
-    o_part = outs[0] if len(outs) == 1 else torch.cat(outs)  # [B, H, 512] bf16, normalised over this rank's keys
+    o_part = outs[0] if len(outs) == 1 else (torch.cat(outs) if comb is _cp_combine else outs)  # [B, H, 512] bf16
     st = sts[0] if len(sts) == 1 else torch.cat(sts, 1)  # [2, B, H]
-    o, o_lat = _cp_combine(o_part, st, w, lat, ag, rs, B, Hl, cp)  # plan 40 step 2: the tail level 3 shares
+    o, o_lat = comb(o_part, st, w, lat, ag, rs, B, Hl, cp)  # plan 40 step 2: the tail level 3 shares
     if debug:
         return o, {"scores": sc, "gidx": gidx, "lsel": lsel, "keep_all": keep_all, "gs": gs, "gj": gj,
                    "o_lat": o_lat}
-    return o, None
+    return o, (o_lat if ret_lat else None)
 
 
 def cp_gather_ctx(lat, pk, base_r, C: int, ag, cp: int):
@@ -3174,6 +3174,179 @@ IMPLS = {
                              "dsa_decode_nki.dsa_decode_tkg over the gathered 4 KiB pool rows + the open pool (decode)",
                       "sparse": "mla_attention_sparse (see above)"},
 }
+
+
+# ---- glm-agentx-uc-c64 plan 5 (the C32 plans 53 + 56 on the C64 decode pool). At the end of the module on purpose: the
+# traced graphs carry this file's line numbers and the NEFF cache keys on them, so the lines above keep the numbers they
+# had and every other profile's graphs keep their keys.
+# CP_FUSE 4 (glm-agentx-uc-c32 plan 53; the site's o bitwise level 3's): level 3 with the one-program site re-pipelined
+# (`dsa_cp_site_r2_nki.cp_site_cc_r2_tkg`: the attention's keep-independent prefix before the merge, each merge a few
+# scheduler rounds after its all-gather, the merge on one row per TP rank with its thresholds all-gathered in the
+# kernel) on the same blocks; level 3's site (`cp_site_cc_tkg`) is also built, for the start-up self-test's level 4 vs 3
+# cases and the ladder's control arm.
+_CP_SITE_KERNEL_R2 = None  # plan 53: the re-pipelined site's `wrap_nki` caller (`cp_site_kernel_r2`)
+
+
+def cp_site_kernel_r2():
+    """Plan 53: `dsa_cp_site_r2_nki.cp_site_cc_r2_tkg` as a `wrap_nki` caller (its name carries CC_PREFIX, so the
+    collective detection covers it), built on first use outside any traced region (`set_cp_fuse` at level 4); None on a
+    CPU-only host."""
+    global _CP_SITE_KERNEL_R2
+    if _CP_SITE_KERNEL_R2 is None:
+        try:
+            import nki
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from . import dsa_cp_site_r2_nki as SK
+        except ImportError:
+            return None
+        install_site_collective_detection()
+        _CP_SITE_KERNEL_R2 = wrap_nki(nki.jit(SK.cp_site_cc_r2_tkg))
+    return _CP_SITE_KERNEL_R2
+
+
+def cp_site_kernels(level: int) -> None:
+    """The one-program sites a level >= 3 needs, in registration order: level 3's, then at level 4 plan 53's (a level-3
+    engine registers exactly the kernels it did before)."""
+    cp_site_kernel()
+    if level >= 4:
+        cp_site_kernel_r2()
+
+
+def cp_site_call_rev(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp: int, n: int, Pl: int, rev: int, debug: int):
+    """`cp_site_call` for rev 2 (level 4's `cp_site_cc_r2_tkg`) and for debug 1 (the start-up self-test's raw-output
+    cases, rev 1 or 2: adds cand [B, 2, 512] and scores [B, Pl], fp32)."""
+    assert rev in (1, 2), ("the CP site kernel revisions: 1 (level 3) and 2 (level 4)", rev)
+    kw = dict(cp=cp, n=n, Pl=Pl, world=CP_SITE_WORLD, **({"debug": int(debug)} if debug else {}))
+    if _CP_SITE_OVERRIDE is not None:
+        return _CP_SITE_OVERRIDE(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, **({"rev": 2} if rev == 2 else {}),
+                                 **kw)
+    k = _CP_SITE_KERNEL if rev == 1 else _CP_SITE_KERNEL_R2
+    if k is None:
+        raise RuntimeError(f"dsa_cp_fuse {2 + rev} needs the site kernel (nki / libtorch_neuronx_lite) and "
+                           "`set_cp_fuse` before tracing")
+    return k[DECODE_PROGS](q_idx, wts, pk_rows, base_r, start, qa, lat_rows, **kw)
+
+
+# glm-agentx-uc-c32 plan 56: the CP decode combine's implementation (EngineConfig.dsa_cp_combine -> `set_cp_combine`;
+# Profile.dsa_cp_combine: "nki" on AGENTX_UC_C64_PD_D, "xla" elsewhere). "xla": `_cp_combine`'s torch ops at every
+# level (as served before); "nki": the lse merge over the stripe, the fp32 weighting of the partials and the
+# reduce-scatter's layout as ONE NKI program (`dsa_cp_combine_nki.cp_combine_tkg`, the XLA ops' instructions in their
+# order: bitwise; start-up self-test cases dsa_cp_combine_b<B>_l<level>), fed the partials as produced (levels 0-2: the
+# decode calls' row pieces, without the torch.cat), wherever its layout fits (`cp_combine_nki_ok`). The lse_r, its TP
+# all-gather, the reduce-scatter and w_uv stay XLA's. The combine reads the module value at trace time (Dynamo guards
+# it: each value keeps its own graphs). The served "nki" runs the program only at the (rows B, context bucket C) pairs
+# of CP_COMBINE_BUCKETS (Profile.dsa_cp_combine_buckets: the buckets that passed the CPU compile gate of the served
+# regions; ops/dsa.md has the rule and the per-bucket tables); every other bucket traces the XLA ops. An
+# explicit impl (`cp_decode(combine=)`: the start-up self-test, tests) runs it wherever the layout fits.
+CP_COMBINES = ("xla", "nki")
+CP_COMBINE = "xla"
+CP_COMBINE_BUCKETS = frozenset()  # plan 56: the (B, C) pairs that run the program under CP_COMBINE "nki"
+CP_COMBINE_MAX_PIECES = 8  # dsa_cp_combine_nki.MAX_PIECES: o0 .. o7
+CP_COMBINE_HCH = 2  # dsa_cp_combine_nki.HCH: heads per chunk (Hl a multiple of it)
+_CP_COMBINE_KERNEL = None  # plan 56: the NKI combine's `wrap_nki` caller (`cp_combine_kernel`)
+_CP_COMBINE_OVERRIDE = None  # test hook: fn(la, lse_r, *pieces) -> contrib [cp, B, Hl, 512] fp32
+
+
+def cp_combine_kernel():
+    """Plan 56: `dsa_cp_combine_nki.cp_combine_tkg` as a `wrap_nki` caller, built on first use outside any traced
+    region (`set_cp_combine` "nki"; not at import: registering it would renumber the kernels registered after it, so an
+    "xla" engine registers exactly the kernels it did before); None on a CPU-only host."""
+    global _CP_COMBINE_KERNEL
+    if _CP_COMBINE_KERNEL is None:
+        try:
+            import nki
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from . import dsa_cp_combine_nki as CK
+        except ImportError:
+            return None
+        _CP_COMBINE_KERNEL = wrap_nki(nki.jit(CK.cp_combine_tkg))
+    return _CP_COMBINE_KERNEL
+
+
+def set_cp_combine(mode: str, buckets=()) -> None:
+    """Plan 56: set CP_COMBINE ("xla" | "nki") and CP_COMBINE_BUCKETS (the (rows B, context bucket C) pairs where "nki"
+    runs the program; the profile's, beside `set_cp_fuse`, on every rank before any region is traced); "nki" builds the
+    program's kernel then (`cp_combine_kernel`)."""
+    global CP_COMBINE, CP_COMBINE_BUCKETS
+    assert mode in CP_COMBINES, ("dsa_cp_combine: 'xla' or 'nki'", mode)
+    CP_COMBINE = mode
+    CP_COMBINE_BUCKETS = frozenset((int(B), int(C)) for B, C in buckets)
+    if mode == "nki":
+        cp_combine_kernel()
+
+
+def use_cp_combine_kernel(fn):
+    """Route the NKI combine to `fn` (tests: `cp_combine_reference` or a CPU-simulated kernel); None restores it."""
+    global _CP_COMBINE_OVERRIDE
+    prev, _CP_COMBINE_OVERRIDE = _CP_COMBINE_OVERRIDE, fn
+    return prev
+
+
+def cp_combine_nki_ok(B: int, Hl: int, cp: int, n_pieces: int = 1) -> bool:
+    """Static: does the NKI combine's layout fit? Program p of the LNC2 grid holds destination stripes
+    [p cp / 2, (p + 1) cp / 2) x B rows on its partitions (<= 128), Hl a multiple of its head chunk, at most its row
+    pieces."""
+    return (cp % DECODE_PROGS == 0 and (cp // DECODE_PROGS) * B <= 128 and Hl % CP_COMBINE_HCH == 0
+            and 1 <= n_pieces <= CP_COMBINE_MAX_PIECES)
+
+
+def _combine_nki(impl: str | None, B: int, Hl: int, cp: int, n_pieces: int = 1, C: int | None = None) -> bool:
+    """Static: does this combine run the NKI program? impl None: the served choice, CP_COMBINE at a gated bucket ((B, C)
+    in CP_COMBINE_BUCKETS; "xla" at every other); an explicit impl: that one."""
+    mode = (CP_COMBINE if (B, C) in CP_COMBINE_BUCKETS else "xla") if impl is None else impl
+    assert mode in CP_COMBINES, ("dsa_cp_combine: 'xla' or 'nki'", mode)
+    return mode == "nki" and cp_combine_nki_ok(B, Hl, cp, n_pieces)
+
+
+def cp_combine_reference(la, lse_r, *pieces):
+    """`dsa_cp_combine_nki.cp_combine_tkg`'s result in torch (tests; the CPU stand-in): `_cp_combine`'s XLA ops on the
+    pieces' rows -> contrib [cp, B, Hl, 512] fp32."""
+    cp, B, H = la.shape
+    o_part = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+    mx = la.max(0).values
+    tot = torch.exp(la[0] - mx)
+    for r in range(1, cp):
+        tot = tot + torch.exp(la[r] - mx)
+    lse = mx + torch.log(tot)
+    wgt = torch.exp(lse_r - lse)
+    return (o_part.float() * wgt[..., None]).view(B, cp, H // cp, KV_LORA).permute(1, 0, 2, 3).contiguous()
+
+
+def cp_combine_call(la, lse_r, pieces):
+    """Plan 56: the NKI combine on the LNC2 grid (or its test override) -> contrib [cp, B, Hl, 512] fp32; pieces: the
+    partials' row pieces in row order (1 .. CP_COMBINE_MAX_PIECES tensors)."""
+    if _CP_COMBINE_OVERRIDE is not None:
+        return _CP_COMBINE_OVERRIDE(la, lse_r, *pieces)
+    if _CP_COMBINE_KERNEL is None:
+        raise RuntimeError("dsa_cp_combine 'nki' needs the NKI kernel (nki / libtorch_neuronx_lite) and "
+                           "`set_cp_combine` before tracing")
+    return _CP_COMBINE_KERNEL[DECODE_PROGS](la, lse_r, *pieces)
+
+
+def cp_combine_fn(impl: str | None, B: int, Hl: int, cp: int, C: int):
+    """Static: the function `cp_decode` combines with (called there directly, so an XLA combine traces the frames it
+    always did): `_cp_combine_nki` where the NKI program runs (`_combine_nki`), else `_cp_combine`."""
+    return _cp_combine_nki if _combine_nki(impl, B, Hl, cp, -(-B // CP_DECODE_ROWS), C) else _cp_combine
+
+
+def _cp_combine_nki(o_part, st, w, lat, ag, rs, B: int, Hl: int, cp: int):
+    """Plan 56: `_cp_combine` with the lse combine and the weighted partials' layout as one NKI program (its values, bit
+    for bit); o_part: the partials [B, H, 512] bf16, or the list of the decode calls' row pieces (levels 0-2)."""
+    lse_r = torch.log(st[1]) - st[0]  # [B, H] fp32
+    la = ag(lse_r.unsqueeze(0).contiguous()).view(cp, B, cp * Hl)  # stripe order, identical on every rank
+    contrib = cp_combine_call(la, lse_r, tuple(o_part) if isinstance(o_part, (list, tuple)) else (o_part,))
+    o_lat = rs(contrib.view(cp * B, Hl * KV_LORA)).view(B, Hl, KV_LORA)  # this rank's heads, fp32
+    return torch.einsum("bhr,hvr->bhv", o_lat.to(lat.dtype), w["w_uv"]), o_lat
+
+
+def set_cp_combine_of(ecfg, cp: int) -> None:
+    """The engine's call: `set_cp_combine` with the profile's EngineConfig.dsa_cp_combine / dsa_cp_combine_buckets
+    ("xla" without a striped arena)."""
+    on = cp > 1
+    set_cp_combine((getattr(ecfg, "dsa_cp_combine", "xla") or "xla") if on else "xla",
+                   tuple(getattr(ecfg, "dsa_cp_combine_buckets", ()) or ()) if on else ())
 
 
 def valid_end(start: int, n: int) -> int:

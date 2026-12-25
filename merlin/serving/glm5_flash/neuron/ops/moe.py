@@ -1545,3 +1545,25 @@ IMPLS = {  # op -> impl -> callable (same convention as the other op modules; th
 }
 
 ffn_partial = ffn_auto
+
+
+# glm-agentx-uc-c64 plan 7: the exception to "ipz serves M <= 8192" (issue 17; ops/moe.md), C64's prefill pool, whose steps
+# mostly have 3-4 busy DP groups (above the ~12-tile break-even): 4096 < M <= 8192 runs ipr, whose bf16 twin iprbh starts
+# from the shared partial born bf16 (no fp32 partial, no cast after the kernel). At the module's end on purpose: the line
+# numbers above are part of every profile's compile-cache keys.
+PREFILL_BY_M_DEFAULT = PREFILL_BY_M
+PREFILL_BY_M_M8192_BF16 = ((4096, "fp8_prefill_ipz"), (8192, "fp8_prefill_ipr")) + PREFILL_BY_M_DEFAULT[1:]
+
+
+def set_prefill_m8192_bf16(on: bool) -> None:
+    """Serve the prefill MoE at 4096 < M <= 8192 gathered rows with ipr / iprbh (PREFILL_BY_M_M8192_BF16), or (off) the
+    default table."""
+    global PREFILL_BY_M
+    PREFILL_BY_M = PREFILL_BY_M_M8192_BF16 if on else PREFILL_BY_M_DEFAULT
+
+
+def set_profile_forms(ecfg) -> None:
+    """The profile's kernel choices of this module, from the engine config: the Engine calls it on every rank before any
+    region is traced. EngineConfig.moe_local -> DECODE_LOCAL, moe_prefill_m8192_bf16 -> PREFILL_BY_M."""
+    set_decode_local(getattr(ecfg, "moe_local", "") or "")
+    set_prefill_m8192_bf16(bool(getattr(ecfg, "moe_prefill_m8192_bf16", False)))
