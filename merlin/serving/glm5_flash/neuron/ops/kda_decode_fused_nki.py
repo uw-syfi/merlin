@@ -148,11 +148,20 @@ QSCALE_INV2 = float(D)  # rsqrt(128 (ss + eps)) = 128^-0.5 rsqrt(ss + eps): the 
 #      (B 8, stage B + N): the partial stored per 4 / 8 chunks 119.6 / 121.3; the state writes split over SP / ACT by
 #      head 121.7 (stage B 121.4), over SP / GpSimd SWDGE 130.9, odd rows on SWDGE 129.8, alternating SP / ACT by row
 #      119.7 (stage B + N + per-4 stores 119.8)
+#   F  (issue 18) the recurrence's matmul operands in bf16 (one PE pass instead of fp32's): mm1's m (MS) and a bf16
+#      copy of each row's state (ScalarE, one rounding, before its mm1), the u / o rows (URB), the k rows (KB) and the
+#      o selectors (SELD, 0 / 1: exact); PSUM and the state update stay fp32. Not bitwise: vs the fp32 kernel (B 16,
+#      synthetic shard) partial rel 3.1e-3, state rel 8.5e-4, no growth over 32 chained steps. Not in chain mode (a
+#      chain row reads the state its predecessor updated). Served (opt-in) at B >= `kda.DECODE_BF16_MIN_B` (`ip_q_bf`)
+ONEZERO = True  # issue 18: the 0 / 1 stationaries (`ones`, SELD) flagged is_stationary_onezero (fewer fp32 PE
+#                passes); bitwise (device, one LNC2 core, outputs and both pools over 4 chained steps). us before ->
+#                after: ip_n B 2 / 8 98.5 -> 98.3, 119.1 -> 117.6; ip_q B 16 / 32 154.8 -> 151.6, 323.6 -> 323.5;
+#                quad B 4 (ip_b) 114.8 -> 114.7, B 16 (ip_q) 185.7 -> 182.6; pair B 4 (ip_b) 110.4 -> 111.5
 Q_R_UPFRONT = 4  # plan 7 R: rows whose state reads stay at the kernel start
 WSPLIT = 8  # issue 18 P: column chunks per weight tile
 P_DGE = "none"  # issue 18 P: the chunks' descriptor generation: "none" (precomputed by the runtime: no per-chunk issue
 #                 cost on GpSimd / SP / ACT), "swdge" (the default queue's GpSimd DGE, ~0.8 us of GpSimd per chunk)
-Q_LETTERS = "TSCGORVWPN"
+Q_LETTERS = "TSCGORVWPNF"
 
 
 def tile_names(Hp: int) -> list:
@@ -210,6 +219,11 @@ def sbuf_plan(B: int, Hl: int = 8, hidden: int = 4096, stage=None, q: str = "") 
             plan.update(eye128=PMAX * f4, SELD=GR * NC * f4, OBS=Hp * D * f4)
         else:
             plan["OR"] = 2 * D * f4
+        if "F" in q:  # issue 18 F (one-row kernels): the matmul operands bf16, + each row's state as bf16
+            rb = 2
+            plan.update(MS=ng * NC * rb, KB=B * D * rb, URB=NUB * Hp * D * rb, SBb=nsb * Hp * D * rb)
+            if O_SEL == "pe":
+                plan["SELD"] = GR * NC * rb
     return plan
 
 
@@ -359,6 +373,15 @@ def kda_decode_fused_tkg_ip_n(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv
                          stage="B", q="N")
 
 
+def kda_decode_fused_tkg_ip_q_bf(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t):
+    """Issue 18 (opt-in, served at B >= `kda.DECODE_BF16_MIN_B` > 0, `kda.served_ip_kernel_name`): ip_q (T, C, G) with
+    F (the recurrence's matmul operands bf16, Q_LETTERS) -> (part, yq, yinx). Device (one LNC2 core, synthetic
+    shard): B 16 / 32 140.9 / 297.6 us vs ip_q 151.5 / 323.9; within `kda.DECODE_IN_PLACE_TOL_BF16` of ip_q (not
+    bitwise)."""
+    return _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_bt, aux, o_proj_t, True,
+                         stage="B", q="TCGF")
+
+
 def kda_decode_fused_tkg_ip_b_pair(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, slots_out, conv_t, f_bt, g_bt, aux,
                                    o_proj_t):
     """Issue 18 (served at B <= `kda.CHAIN_SMALL_B`): `kda_decode_fused_tkg_ip_q_pair` on stage B's own queues with N
@@ -427,6 +450,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
     kernel_assert((not q or stage == "B") and set(q) <= set(Q_LETTERS),
                   "kda_decode_fused_tkg: plan 7's queue fixes apply to stage B")
     f32, bf16, i32 = nl.float32, nl.bfloat16, nl.int32
+    OZ = dict(is_stationary_onezero=ONEZERO)  # issue 18: the 0 / 1 stationaries
     tens, vec, act, pool = nisa.engine.tensor, nisa.engine.vector, nisa.engine.scalar, nisa.engine.gpsimd
     hw = nisa.dge_mode.hwdge
     sp, aq = nisa.engine.sync, nisa.engine.scalar  # the HWDGE trigger queues (SP, ACT) of the scalar-offset reads
@@ -739,7 +763,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
     sq = nl.ndarray((D, Hp, B, 2), dtype=f32, buffer=nl.sbuf)
     nisa.activation(dst=sq, op=nl.square, data=Y[:, :, :, 0:2])
     pss = nl.ndarray((D, Hp * B * 2), dtype=f32, buffer=nl.psum)
-    nisa.nc_matmul(dst=pss, stationary=ones, moving=sq.reshape((D, Hp * B * 2)))
+    nisa.nc_matmul(dst=pss, stationary=ones, moving=sq.reshape((D, Hp * B * 2)), **OZ)
     pssv = pss.reshape((D, Hp, B, 2))
     sse = nl.ndarray((D, Hp, B, 2), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=sse[:, :, :, 0], data=pssv[:, :, :, 0], op0=nl.add, operand0=EPS_L2, op1=nl.multiply,
@@ -756,7 +780,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
     qkp = nl.ndarray((D, Hp, B), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=qkp, data1=Q, data2=K, op=nl.multiply, engine=vec)
     pqk = nl.ndarray((D, Hp * B), dtype=f32, buffer=nl.psum)
-    nisa.nc_matmul(dst=pqk, stationary=ones, moving=qkp.reshape((D, Hp * B)))
+    nisa.nc_matmul(dst=pqk, stationary=ones, moving=qkp.reshape((D, Hp * B)), **OZ)
     pqkv = pqk.reshape((D, Hp, B))
     MV = nl.ndarray((D, Hp, B, 2), dtype=f32, buffer=nl.sbuf)
     WV = nl.ndarray((D, Hp, B, 2), dtype=f32, buffer=nl.sbuf)
@@ -881,7 +905,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
         osq = nl.ndarray((D, B, Hp), dtype=f32, buffer=nl.sbuf)
         nisa.activation(dst=osq, op=nl.square, data=O)
         pms = nl.ndarray((D, B * Hp), dtype=f32, buffer=nl.psum)
-        nisa.nc_matmul(dst=pms, stationary=ones, moving=osq.reshape((D, B * Hp)))
+        nisa.nc_matmul(dst=pms, stationary=ones, moving=osq.reshape((D, B * Hp)), **OZ)
         mse = nl.ndarray((D, B, Hp), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=mse.reshape((D, B * Hp)), data=pms, op0=nl.multiply, operand0=1.0 / D, op1=nl.add,
                            operand1=EPS_NORM, engine=vec)
@@ -942,22 +966,25 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
         # per group: the mm1 stationary MS [k, 32 h + 16 u + j] = (m_u | m_o)[k] of (row j, h); the k rows KB[32 h + j,
         # b, :] = k of (b, h) masked to row b (zero on every other partition); the additive rows BV2 [32 h + j] = beta
         # v, [32 h + 16 + j] = (q.k) beta v (fp32 transposes, exact)
-        MS = nl.ndarray((D, ng, NC), dtype=f32, buffer=nl.sbuf)
+        RB = bf16 if ("F" in q and not pair) else f32  # issue 18 F: the recurrence matmuls' operand dtype
+        MS = nl.ndarray((D, ng, NC), dtype=RB, buffer=nl.sbuf)
         seng = vec if "V" in q else pool  # plan 7 V: the setup's memsets and 0 / 1 mask multiplies on VectorE
         nisa.memset(dst=MS, value=0.0, engine=seng)
         KC = nl.ndarray((D, ng, NC), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=KC, value=0.0, engine=seng)
         WC = nl.ndarray((D, ng, NC), dtype=f32, buffer=nl.sbuf)
         nisa.memset(dst=WC, value=0.0, engine=seng)
-        KB = nl.ndarray((NC, B, D), dtype=f32, buffer=nl.sbuf)
+        KB = nl.ndarray((NC, B, D), dtype=RB, buffer=nl.sbuf)
         BV2 = nl.ndarray((NC, ng, D), dtype=f32, buffer=nl.sbuf)
-        URB = nl.ndarray((NC, NUB, Hp * D), dtype=f32, buffer=nl.sbuf)  # u (and o) rows, block-diagonal; else 0
+        if RB is bf16:  # F: each row's state as bf16, mm1's moving operand
+            SBb = nl.ndarray((D, nsb, Hp, D), dtype=bf16, buffer=nl.sbuf)
+        URB = nl.ndarray((NC, NUB, Hp * D), dtype=RB, buffer=nl.sbuf)  # u (and o) rows, block-diagonal; else 0
         nisa.memset(dst=URB, value=0.0, engine=seng)
         if O_SEL == "pe":  # SELD[:, j, :] = the identity masked to rows 32 h + 16 + j (exact 0 / 1)
             eye128 = nl.ndarray((PMAX, PMAX), dtype=f32, buffer=nl.sbuf)
             nisa.affine_select(dst=eye128, pattern=[[-1, PMAX]], channel_multiplier=1, on_true_tile=ones,
                                on_false_value=0.0, cmp_op=nl.equal, offset=0)
-            SELD = nl.ndarray((PMAX, GR, NC), dtype=f32, buffer=nl.sbuf)
+            SELD = nl.ndarray((PMAX, GR, NC), dtype=RB, buffer=nl.sbuf)
             for j in range(min(GR, B)):
                 nisa.tensor_scalar(dst=SELD[:, j, :], data=eye128[:, 0:NC], op0=nl.multiply,
                                    operand0=SELO[:, j:j + 1], engine=seng)
@@ -991,7 +1018,11 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
         def mm1_b(b):  # P [32 h + 16 u + j', (h', v)] = (m_u | m_o of row j')^T S_h' of row b; u / o: rows j, 16 + j
             g, j = b // GR, b % GR
             pq = nl.ndarray((NC, Hp * D), dtype=f32, buffer=nl.psum)
-            nisa.nc_matmul(dst=pq, stationary=MS[:, g, :], moving=SB[:, sidx(b), :, :].reshape((D, Hp * D)))
+            SM = SB
+            if RB is bf16:  # F: the row's state rounded to bf16 once (ScalarE), mm1's moving operand
+                nisa.tensor_copy(dst=SBb[:, sidx(b), :, :], src=SB[:, sidx(b), :, :], engine=act)
+                SM = SBb
+            nisa.nc_matmul(dst=pq, stationary=MS[:, g, :], moving=SM[:, sidx(b), :, :].reshape((D, Hp * D)))
             for h in range(Hp):  # u = beta v + m_u^T S, o = (q.k) beta v + m_o^T S on the diagonal block (exact adds)
                 q0 = QUAD * h
                 nisa.tensor_tensor(dst=URB[q0:q0 + QUAD, b % NUB, h * D:(h + 1) * D],
@@ -1003,7 +1034,7 @@ def _fused_decode(x, w_in_t, w_b_t, conv_rows, ssm_rows, slots, conv_t, f_bt, g_
             if O_SEL == "pe":  # rows 32 h + 16 + j of URB (block h: o; other blocks 0) into the group's PSUM tile
                 if j == 0:
                     pos[g] = nl.ndarray((NC, Hp * D), dtype=f32, buffer=nl.psum)
-                nisa.nc_matmul(dst=pos[g], stationary=SELD[:, j, :], moving=URB[:, b % NUB, :])
+                nisa.nc_matmul(dst=pos[g], stationary=SELD[:, j, :], moving=URB[:, b % NUB, :], **OZ)
                 return
             for h in range(Hp):
                 q0 = QUAD * h
