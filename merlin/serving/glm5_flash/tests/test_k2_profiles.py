@@ -108,7 +108,7 @@ def test_device_cases_applies_the_rule(k2):
 
 
 @pytest.mark.parametrize("k", [1, 3])
-def test_other_k_keep_their_cases(monkeypatch, k):
+def test_other_k_keep_their_cases(monkeypatch, k, r2_table):
     """The k 1 and k 3 pools get what selftest_k1 gives them, and nothing at 3 rows per request."""
     prof = S.PROFILES[S.K1_PROFILES[2] if k == 1 else "AGENTX_UC_C64_PD_D"]
     monkeypatch.setattr(S, "MTP_K", k)

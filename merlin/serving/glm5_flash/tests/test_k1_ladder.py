@@ -246,7 +246,7 @@ def test_l4_orders_and_lines(l4):
     assert run(-3.0, s16x786432=2.0)["verdict"].startswith("REPRICE")
 
 
-def test_l4_selftest_cases(l4):
+def test_l4_selftest_cases(l4, r2_table):
     """The k3 cases the ladder adds exist in k3's own start-up list; k1's cover every served site."""
     k3, k1 = l4["k3"], l4["k1"]
     assert {(B, C) for B, C in ST.cp_site_r2_cases(k3)} & set(KL.SHAPES) and ST.cp_combine_cases(k3)
@@ -319,7 +319,7 @@ def test_k2_lines(k2):
     assert run(-2.0, None).startswith("INCOMPLETE")
 
 
-def test_k2_selftest_cases(k2, monkeypatch):
+def test_k2_selftest_cases(k2, monkeypatch, r2_table):
     """The cases the ladder insists on are in the k 2 pool's own start-up list; k3's are in k3's."""
     from merlin.serving.glm5_flash.service import selftest_k2 as K2
 

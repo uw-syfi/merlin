@@ -71,7 +71,7 @@ def test_device_cases_applies_the_rule(monkeypatch):
     assert ST.K1_INSTALLED and ST.device_cases.__wrapped__ is not ST.device_cases
 
 
-def test_4_row_engines_keep_their_cases(monkeypatch):
+def test_4_row_engines_keep_their_cases(monkeypatch, r2_table):
     e = _ecfg(monkeypatch, k=3)
     assert K.cp_site_n2_cases(e) == K.cp_combine_n2_cases(e) == ()
     names = _names(e)
