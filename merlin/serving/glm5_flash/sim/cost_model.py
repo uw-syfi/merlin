@@ -696,7 +696,7 @@ class Glm5CostConfig:
             return cls.trn2_1chip()
         if key in ("AGENTX_C1", "AGENTX_UC_C1"):
             return cls.agentx_c1()
-        if key in ("AGENTX_C22", "AGENTX_UC_C32", "AGENTX_UC_C16"):  # C16: C32's layout, shapes and NEFFs
+        if key in ("AGENTX_C22", "AGENTX_UC_C32", "AGENTX_UC_C16", "AGENTX_UC_C64"):  # C16, C64: C32's layout and NEFFs
             return cls.agentx_uc_c32()
         if mtp_k == 0:
             return cls.r18_8k1k()
