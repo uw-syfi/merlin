@@ -3,10 +3,13 @@ the plain decode path (its warm shapes, cap probe, self-test lists) run with GLM
 tests build their configs with mtp_k = 1 explicitly (tests/test_gpumtp_spec.py) or launch the service with GLM_MTP=1
 (tests/test_gpumtp_service_stub.py)."""
 
+import ast
 import dataclasses
+import importlib.util
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,3 +40,15 @@ def _restore_decode_local(monkeypatch):
     from merlin.serving.glm5_flash.neuron.ops import moe
 
     monkeypatch.setattr(moe, "DECODE_LOCAL", moe.DECODE_LOCAL)
+
+
+@pytest.fixture
+def r2_table(monkeypatch):
+    """`dsa_cp_site_r2_nki.SCHED_R2_AT` for `selftest.cp_site_r2_cases` on a host without the NKI SDK, where the kernel
+    module does not import: the literal in its source."""
+    if importlib.util.find_spec("nki") is None:
+        src = Path(__file__).resolve().parents[1] / "neuron" / "ops" / "dsa_cp_site_r2_nki.py"
+        table, = (ast.literal_eval(n.value) for n in ast.parse(src.read_text()).body
+                  if isinstance(n, ast.Assign) and n.targets[0].id == "SCHED_R2_AT")
+        monkeypatch.setitem(sys.modules, "merlin.serving.glm5_flash.neuron.ops.dsa_cp_site_r2_nki",
+                            SimpleNamespace(SCHED_R2_AT=table))
