@@ -18,6 +18,7 @@ compaction)."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 
@@ -185,13 +186,28 @@ def overrides():
     dsa.ARENA_CP = cp0
 
 
+RANK_THREADS = 2  # CPU threads of one emulated rank (`_run_ranks`)
+
+
+@contextlib.contextmanager
+def _rank_threads():
+    """The caller at an emulated rank's CPU thread count: a bf16 GEMM (`dsa.project`'s q_idx) rounds differently at
+    another count, which moves near-tie selections (1 against 2 threads: 52 of the prefill case's 2,048 rows)."""
+    prev = torch.get_num_threads()
+    torch.set_num_threads(RANK_THREADS)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(prev)
+
+
 def _run_ranks(fn):
     out = [None] * W
     err = []
 
     def go(r):
         try:
-            torch.set_num_threads(2)
+            torch.set_num_threads(RANK_THREADS)
             out[r] = fn(r)
         except BaseException as e:  # noqa: BLE001
             err.append((r, e))
@@ -315,7 +331,8 @@ def test_cp_prefill_equals_replicated(overrides, monkeypatch):
     not the served form at C 65,536; the union's CP route: test_cp_prefill_segmented_union_t_equals_scan)."""
     monkeypatch.setattr(dsa, "PREFILL_UNION", False)
     c = _case("prefill")
-    rep = _replicated(c)
+    with _rank_threads():
+        rep = _replicated(c)
     cps = _striped(c)
     for r in range(W):
         (o_r, ar_r), (o_c, ar_c) = rep[r], cps[r]
@@ -360,7 +377,8 @@ def test_cp_prefill_segmented_equals_replicated(overrides, monkeypatch):
     dsa.CP_SEG_FROM_TOKENS, dsa.CP_SEG_TOKENS = 32768, 16384
     try:
         c = _case("prefill")
-        rep = _replicated(c)
+        with _rank_threads():
+            rep = _replicated(c)
         cps = _striped(c)
     finally:
         dsa.CP_SEG_FROM_TOKENS, dsa.CP_SEG_TOKENS = seg0
@@ -452,10 +470,11 @@ def test_cp_prefill_segmented_union_t_equals_scan(overrides, monkeypatch):
     finally:
         dsa.CP_SEG_FROM_TOKENS, dsa.CP_SEG_TOKENS = seg0
         dsa.use_arena_prefill_lse_kernel(prev)
+    nv = int(c["nv"][0])  # (the valid rows: the scan leaves the padded rows' positions growing, c64 plan 15)
     for r in range(W):
         (o_s, _), (o_u, _) = scan[r], uni[r]
-        assert torch.equal(o_u["poolsel"], o_s["poolsel"]), r
-        e = _rel(o_u["y"], o_s["y"])
+        assert torch.equal(o_u["poolsel"][:, :nv], o_s["poolsel"][:, :nv]), r
+        e = _rel(o_u["y"][:, :nv], o_s["y"][:, :nv])
         assert e <= 1e-2, (r, e)
         assert torch.equal(o_u["y"], uni2[r][0]["y"]), r
 
@@ -523,9 +542,10 @@ def test_t2048_tp8_flags_on_takes_row_packed_union(overrides, monkeypatch):
     monkeypatch.setattr(dsa, "_ARENA_UNION_OVERRIDE", None)  # (a test override alone turns PR #67's form on)
     off = _run_ranks(one)
     assert calls == [], calls  # the flags off: the torch front + the scan
+    nv = int(c["nv"][0])  # (the valid rows: the scan leaves the padded rows' positions growing, c64 plan 15)
     for r in range(W):
-        assert torch.equal(on[r]["poolsel"], off[r]["poolsel"]), r
-        e = _rel(on[r]["y"], off[r]["y"])
+        assert torch.equal(on[r]["poolsel"][:, :nv], off[r]["poolsel"][:, :nv]), r
+        e = _rel(on[r]["y"][:, :nv], off[r]["y"][:, :nv])
         assert e <= 1e-2, (r, e)
 
 
@@ -677,7 +697,7 @@ def test_t512_blocks_equal_row_split(overrides, monkeypatch, path, start, front)
         assert sorted(x for x in got_new if x[0] == "front") == [("front", 128, 1)] * W
         assert sorted(x for x in got_old if x[0] == "front") == [("front", 64, 0)] * W
     P = C // 4
-    pos = (start + torch.arange(512, dtype=torch.int32)).view(1, 512)
+    pos = (start + torch.arange(512, dtype=torch.int32)).view(1, 512).clamp(max=start + 449)  # (plan 15: padded rows)
     for r in range(W):
         assert torch.equal(new[r]["poolsel"], old[r]["poolsel"]), (r, int((new[r]["poolsel"] ^ old[r]["poolsel"]).sum()))
         assert torch.equal(new[r]["y"], old[r]["y"]), r
