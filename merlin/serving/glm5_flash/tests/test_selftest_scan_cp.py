@@ -62,7 +62,7 @@ def test_the_case_joins_its_group_on_that_profile_only(monkeypatch):
 @pytest.fixture
 def ranks(overrides, monkeypatch):  # noqa: F811
     """Per emulated rank: the case's weights, rows, inputs and collectives."""
-    coll, cpu, world, tl = CP._Coll(W), CP._Coll(W), CP._ThreadWorld(W), threading.local()
+    coll, cpu, world, tl = CP._Coll(W), CP._ThreadWorld(W), CP._ThreadWorld(W), threading.local()
     monkeypatch.setattr(selftest, "_world_gather", lambda v: world(tl.r, v))
     monkeypatch.setattr(dsa, "_PREFILL_FRONT_LONG_OVERRIDE", lambda *a, **k: None)  # (a kernel; the tests replace it)
 
@@ -70,8 +70,8 @@ def ranks(overrides, monkeypatch):  # noqa: F811
         tl.r = r
         own = dsa.split_rows(T, W, r)
         return SimpleNamespace(r=r, w=CP._weights(64 // W, r), own=own, ag=coll.ag(r), rs=coll.rs(r), logs=[],
-                               gather=lambda t: list(cpu.ag(r)(t.unsqueeze(0)).unbind(0)),
-                               total=lambda t: cpu.ag(r)(t.unsqueeze(0)).sum(0))
+                               # (the ranks' tensors themselves: 8 ranks each holding a copy of all 8 took 4 GiB)
+                               gather=lambda t: cpu(r, t), total=lambda t: sum(cpu(r, t)))
     return make
 
 

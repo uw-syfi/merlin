@@ -130,7 +130,7 @@ def test_engine_sets_cp_fuse(name, cp, monkeypatch):
     assert dsa.CP_SITE_WORLD == E._launch_world(ecfg.world)  # plan 40 step 2: level 3's all-gather world (the launch's)
 
 
-def test_selftest_cases_from_level(monkeypatch):
+def test_selftest_cases_from_level(monkeypatch, r2_table):
     """The solo block's cases are issue #21's (smallest / largest verify bucket), unchanged; plan 9 step 3: PD_D has one
     case per fused (B, n, Pl) shape, its 16 / 24-row blocks at every verify bucket from 262,144 (Pl 8192 at cp 8)."""
     from merlin.serving.glm5_flash.service import selftest as ST

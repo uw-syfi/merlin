@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
-import gc
 import random
 import threading
 import time
@@ -510,13 +509,20 @@ def _put_back(monkeypatch, fault):
     """Plan 17's first version ("tensor": the lease ended at once, so a mapping was free while the tensor over it lived),
     a drop that gives an entry's memory out without looking at who still reads it, or ("wave") a reload that lets go of its
     entry after its first wave."""
-    from merlin.serving.glm5_flash.service.host_buffers import HostBuffers
+    from merlin.serving.glm5_flash.service.host_buffers import HostBuffers, _Lease
 
     tensor, drop, land, mem = HostBuffers.tensor, host_tier.Lane._drop, host_tier.Lane._land, {}
+    made = []  # the lease `tensor` just made (a gc scan for it broke tuples other threads were building)
+
+    def note(self, k, v):
+        object.__setattr__(self, k, v)
+        if k == "mem":
+            made.append(self)
 
     def lent(self, shape, dtype):
         t = tensor(self, shape, dtype)
-        lease = next(o for o in gc.get_objects() if type(o).__name__ == "Lease" and ctypes.addressof(o) == t.data_ptr())
+        lease = made.pop()
+        assert ctypes.addressof(lease) == t.data_ptr() and not made
         mem[t.data_ptr()], lease.back = lease.mem, []  # (its own end returns nothing)
         if fault == "tensor":
             self.back.append(lease.mem)
@@ -536,6 +542,7 @@ def _put_back(monkeypatch, fault):
             ts = [p for c in ent["pages"].values() for p in c] + list(ent["kda"])
             self.dev.bufs.back.extend(mem[t.data_ptr()] for t in ts if t.data_ptr() in mem)
 
+    monkeypatch.setattr(_Lease, "__setattr__", note, raising=False)
     monkeypatch.setattr(HostBuffers, "tensor", lent)
     if fault == "wave":
         monkeypatch.setattr(host_tier.Lane, "_land", landed)
