@@ -541,6 +541,22 @@ class ThreadedImport:
         self.tail_issued = True
 
 
+def copy_items(items, slc=None) -> int:
+    """(destination, source, counters set after it) copied in order, on a rank's helper thread -> bytes. (The CPU stub's
+    are bytes objects.) A copy has landed when its copy_ returns; x86 keeps the stores in order."""
+    nb = 0
+    for dst, src, cs in items:
+        if isinstance(src, (bytes, bytearray)):
+            dst[:] = src
+            nb += len(src)
+        else:
+            dst.copy_(src)
+            nb += dst.numel() * dst.element_size()
+        for c in cs:
+            slc.set(*c)
+    return nb
+
+
 def copy_wave(rec, slc: Slice, ctx, gathered, clock=time.perf_counter) -> dict:
     """Plan 31, on a prefill rank's helper thread: one wave's copy items built (the record's views: plan 31 step 2b
     builds them here, off the main thread) and its retired gather outputs copied into the record in record order
@@ -549,16 +565,8 @@ def copy_wave(rec, slc: Slice, ctx, gathered, clock=time.perf_counter) -> dict:
     reference past its return: the main thread holds the outputs and drops them when it joins this copy."""
     t0 = clock()
     items, _ = rec.export_items(slc, ctx, gathered)
-    t1, nb = clock(), 0
-    for dst, src, cs in items:
-        if isinstance(src, (bytes, bytearray)):  # (the CPU stub's record body)
-            dst[:] = src
-            nb += len(src)
-        else:
-            dst.copy_(src)
-            nb += dst.numel() * dst.element_size()
-        for c in cs:
-            slc.set(*c)
+    t1 = clock()
+    nb = copy_items(items, slc)
     return dict(t0=t0, t1=clock(), views_s=t1 - t0, bytes=nb)
 
 
@@ -651,9 +659,10 @@ class RankXfer:
         self.stats = dict(exports=0, export_bytes=0, export_s=0.0, imports=0, import_bytes=0, import_s=0.0,
                           import_wait_s=0.0, pieces=0, export_waves=0, export_launch_s=0.0, export_wait_s=0.0,
                           export_copy_s=0.0, export_join_s=0.0, export_ahead=0, export_ahead_s=0.0,
-                          export_ahead_dropped=0, export_drop_wait_s=0.0)
+                          export_ahead_dropped=0, export_drop_wait_s=0.0, event_ops=0, event_ops_s=0.0)
         for site in DROP_SITES:  # plan 37: launched-ahead waves dropped (`_drop_ahead`), and their waits, per site
             self.stats[f"export_drop_{site}"], self.stats[f"export_drop_{site}_s"] = 0, 0.0
+        self.host = None  # c64 plan 10: the prefix cache's threaded host tier (host_tier.HostTier, `attach_rank`)
         self.times: list = []  # per export / import: (kind, rid, t0, t1) blocking, (kind, rid, s, pieces) streamed
 
     def _slice(self, x: dict) -> tuple[Arena, int]:
@@ -684,7 +693,7 @@ class RankXfer:
 
     def export(self, s, x: dict, ops) -> None:
         if ops and any(ops):  # (every rank: each runs its own group's ops, as before a launched step)
-            self.eng.run_ops(ops)
+            (self.host or self.eng).run_ops(ops)
         self._checked(self._export, s, x, s.group == self.g)
 
     def load(self, s) -> None:
@@ -778,7 +787,10 @@ class RankXfer:
         wave per pump (False) and completes at its last ("pd_export_done"). A request with digests (the self-test's)
         is joined at its completion, digested and agreed on, as before."""
         if ops and any(ops):
-            self.eng.run_ops(ops)
+            t0 = time.perf_counter()  # (c64 plan 10: ops outside a step: worker.PhaseClock counts them in "events")
+            (self.host or self.eng).run_ops(ops)
+            self.stats["event_ops"] += 1
+            self.stats["event_ops_s"] += time.perf_counter() - t0
         waves, per = self.export_plan(s.pre)
         j = self._job(s, x, waves)
         t0 = time.perf_counter()
@@ -824,15 +836,20 @@ class RankXfer:
             wait(last)
         t2 = time.perf_counter()
         e.i += 1
-        f = dict(fut=self.pool().submit(copy_wave, e.rec, e.s, e.ctx, gathered) if gathered else None,
-                 gathered=gathered, bytes=nb, job=e, last=e.launched, t=t2)
-        self.flight.append(f)
-        e.copies.append(f)
+        e.copies.append(self._fly("export", e.rec, e.s, e.ctx, gathered, nb, e, e.launched, t2))
         e.stats["launch_s"] += t1 - t0
         e.stats["wait_s"] += t2 - t1
         self.stats["export_waves"] += 1
         self.stats["export_launch_s"] += t1 - t0
         self.stats["export_wait_s"] += t2 - t1
+
+    def _fly(self, kind: str, rec, slc, ctx, gathered: list, nb: int, job, last: bool, t: float) -> dict:
+        """Retired gather outputs handed to the helper thread (`copy_wave`); joined, and dropped, by `_reap` / `_join`.
+        kind: "export" (a record's wave) or "spill" (c64 plan 10: the host tier's): whose counters it adds to."""
+        f = dict(fut=self.pool().submit(copy_wave, rec, slc, ctx, gathered) if gathered else None, gathered=gathered,
+                 bytes=nb, job=job, last=last, t=t, kind=kind)
+        self.flight.append(f)
+        return f
 
     def _held(self) -> int:
         """Plan 31: this rank's export gather outputs not yet freed (copies in flight and waves launched ahead), bytes."""
@@ -846,7 +863,7 @@ class RankXfer:
             f = self.flight[0]
             if f["fut"] is not None and not f["fut"].done() and self._held() + room <= EXPORT_CAP:
                 if time.perf_counter() - f["t"] > IMPORT_WAIT_S:
-                    raise TimeoutError(f"P/D export of request {f['job'].rid}: a copy still runs after "
+                    raise TimeoutError(f"P/D {f['kind']} of request {f['job'].rid}: a copy still runs after "
                                        f"{IMPORT_WAIT_S:.0f} s")
                 return
             self._join()
@@ -873,12 +890,12 @@ class RankXfer:
         f["gathered"].clear()
         e = f["job"]
         e.stats["join_s"] += waited
-        self.stats["export_join_s"] += waited
+        self.stats[f["kind"] + "_join_s"] += waited
         if r is not None:
             e.stats["copy_s"] += r["t1"] - r["t0"] - r["views_s"]
             e.stats["views_s"] += r["views_s"]
             e.stats["bytes"] += r["bytes"]
-            self.stats["export_copy_s"] += r["t1"] - r["t0"]
+            self.stats[f["kind"] + "_copy_s"] += r["t1"] - r["t0"]
         if f["last"]:  # (TAIL: written by this copy, after the data)
             t_tail = r["t1"] if r is not None else f["t"]
             self.export_log.append(dict(rid=e.rid, waves=len(e.waves), tail_s=t_tail - e.t0, **e.stats))
@@ -1104,6 +1121,10 @@ def attach_rank(sched, eng, ecfg, rank: int, log=print, on_selftest=None, arenas
     sched.record = rank == 0  # (every rank keeps the same scheduler state; only the leader reports)
     if sched.role == "decode":
         sched.near = pd_roles.near_groups(ecfg.world, ecfg.tp)
+    if getattr(sched, "host_waves", False):  # c64 plan 10: the host tier's copies on the rank's helper thread
+        from . import host_tier
+
+        x.host = host_tier.HostTier(x, ecfg)
     x.stream(sched)  # stage 3: the streamed hand-off (RankXfer.export / load: the blocking one, rung B's first form)
     log(f"P/D {sched.role} pool rank: TP rank {x.t} of {x.tp}, CP {x.cp}, {len(x.arenas)} hand-off arena(s) "
         f"{[a.size for a in x.arenas]} B")

@@ -38,7 +38,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import pd_roles, pd_router, selftest
+from . import host_memory, pd_roles, pd_router, selftest
 from . import settings as S
 from .link import FrameBuffer, frame, router_link
 from .textstream import StopMatcher, TextStream
@@ -309,9 +309,21 @@ class Service:
         self.vocab = len(self.detok)
         log.info("tokenizer loaded from %s (%d tokens)", model_dir, self.vocab)
 
+    async def _watch_memory(self, watch) -> None:
+        """c64 plan 17: the host-memory lines while serving (host_memory.Watch), read off the event loop."""
+        try:
+            for low, text in await asyncio.to_thread(watch.poll, time.monotonic()):
+                (log.warning if low else log.info)("%s", text)
+        except Exception as e:  # noqa: BLE001 - a report: it never stops the service
+            watch.on = False
+            log.warning("host memory lines off: %s: %s", type(e).__name__, e)
+
     async def _monitor(self) -> None:
+        watch = host_memory.Watch(self.prof, self.replicas)
         while not self.stopping:
             await asyncio.sleep(1.0)
+            if self.ready and watch.on and not S.stub_enabled():
+                await self._watch_memory(watch)
             dead = [(r.index, k, p.returncode) for r in self.replicas for k, p in enumerate(r.procs)
                     if p.poll() is not None]
             if dead and not self.stopping:
@@ -414,7 +426,15 @@ class Service:
             self.stop(code, f"replica {rep.index} leader failed in {stage}: {text}")
 
     def mark_ready(self) -> None:
-        if not self.ready:
+        if not self.ready and not self.stopping:
+            if not S.stub_enabled():  # c64 plan 17: the host tier's memory once more, all other memory allocated
+                try:
+                    line = host_memory.check_ready(self.prof, self.replicas)
+                except (RuntimeError, OSError) as e:
+                    self.stop(EXIT_WARMUP_FAILED, str(e))
+                    return
+                if line:
+                    log.info("%s", line)
             self.ready = True
             log.info("service ready after %.0f s", time.monotonic() - self.t0)
 
@@ -959,6 +979,8 @@ def _replica_state(r: Replica) -> dict:
     out["spec_accept_hist"] = list(s.get("spec_accept_hist") or [])
     if s.get("xfer") is not None:  # plan 37: a P/D pool leader's hand-off counters (its rank's, group 0)
         out["xfer"] = s["xfer"]
+    if s.get("phases") is not None:  # glm-agentx-uc-c64 plan 10: the leader's step loop by phase (worker.PhaseClock)
+        out["phases"] = s["phases"]
     if s.get("prefix_cache") is not None:  # AgentX stage 1
         out["prefix_cache"] = s["prefix_cache"]
         out["arena_free"] = s.get("arena_free")
