@@ -172,13 +172,28 @@ class Profile:
     decode_priority: bool = False
     # issue #21: the CP-8 DSA decode site fusion level (EngineConfig.dsa_cp_fuse -> dsa.CP_FUSE; ops/dsa.md "CP decode
     # site fusion"): 0 the unfused site; 2 on the AgentX C1 profiles, whose every verify step is solo (14 one-request
-    # sites per step). It applies to one-request sites on the CP-striped arena only.
+    # sites per step). It applies to one-request sites on the CP-striped arena only. 3 / 4 (glm-agentx-uc-c32 plans
+    # 40 / 53: AGENTX_UC_C32_PD_D / AGENTX_UC_C64_PD_D): the multi-request sites as one NKI program (dsa.cp_site_call
+    # rev 1 / 2).
     dsa_cp_fuse: int = 0
     # glm-agentx-uc-c32 plan 9 step 3: the verify row buckets whose multi-request sites (spec_n rows per request) also
     # run level 2 with the indexer scores in the select kernel, at local pool counts >= dsa.CP_FUSE_SCORES_MIN_POOLS
     # (unfused below); each has startup self-test cases (`selftest.cp_decode_fuse_cases`). Empty: one-request sites
     # only.
     dsa_cp_fuse_rows: tuple = ()
+    # glm-agentx-uc-c32 plan 56: the CP decode combine's implementation (EngineConfig.dsa_cp_combine -> dsa.CP_COMBINE,
+    # `dsa.set_cp_combine`; CP-striped arenas only): "xla" the torch ops of `dsa._cp_combine`; "nki" the lse merge, the
+    # fp32 weighting of the partials and the reduce-scatter's layout as ONE NKI program (`dsa_cp_combine_nki`, bitwise
+    # the XLA ops; start-up self-test cases dsa_cp_combine_b<B>_l<level>, `selftest.cp_combine_cases`).
+    dsa_cp_combine: str = "xla"
+    # glm-agentx-uc-c32 plan 56: the (verify rows, context bucket) pairs where "nki" runs the program
+    # (EngineConfig.dsa_cp_combine_buckets -> dsa.CP_COMBINE_BUCKETS): the buckets that passed the CPU compile gate of
+    # the served regions (ops/dsa.md has the rule and the tables); every other bucket keeps the XLA ops. Empty: none.
+    dsa_cp_combine_buckets: tuple = ()
+    # glm-agentx-uc-c64 plan 6 (C32 plan 49): 1 = the verify iteration's LM head passes (the verify's and the k MTP draft
+    # passes') run vocab-parallel over the pool's 32 ranks instead of the TP group's 8 (EngineConfig.lm_head_vp ->
+    # `spec_vp`): the same ids. At MTP k = 1 and 3 on a token arena; startup self-test `selftest_vp.lm_head_vp_cases`.
+    lm_head_vp: int = 0
     # The routed experts' FP8 weight scales (EngineConfig.expert_scales -> `moe.shard_ffn`; /config.expert_scales and
     # /config.dtype report it): "block" = the checkpoint's 128x128 block scales; "channel" = re-encoded once at load to
     # one fp32 scale per output channel (i15-gpu plan 1, the routed_expert_weight_reencoding allowance), run by the
@@ -190,6 +205,11 @@ class Profile:
     # first, accumulated in the served order, written back); "" = the M <= 128 body. Startup self-test cases
     # moe_m<M>_local check it against that body (selftest.py).
     moe_local: str = ""
+    # glm-agentx-uc-c64 plan 7: the prefill MoE partial at 4096 < M <= 8192 gathered rows (4 DP groups x a 2048-row chunk)
+    # born BF16 by kernel iprbh, as every M > 8192 already is, in place of ipz on an fp32 partial + one cast
+    # (EngineConfig.moe_prefill_m8192_bf16 -> moe.PREFILL_BY_M). One bf16 rounding per expert touch instead of one in all.
+    # Startup self-test cases moe_prefill_m8192_bf16 / _bf16_pad check it against the path it replaces.
+    moe_prefill_m8192_bf16: bool = False
     # glm-agentx-uc-c32 plan 15: a two-pool P/D deployment (service/pd_router.py): the PROFILES names of its prefill
     # pool's and its decode pool's engine profiles, each one `world`-rank pool (replicas = 2 pools); () = colocated
     pd: tuple[str, ...] = ()
@@ -208,6 +228,9 @@ class Profile:
     # the served region on every profile: the served y against the fp32 reference over the device's own selection,
     # taken from a front-only selection graph (selftest.union_strict_case, UNION_STRICT_TESTS)
     union_debug: bool = False
+    # glm-agentx-uc-c64 plan 11: the start-up self-test case of the CP-striped scan prefill with the TP row split and
+    # the fused front (the 32,768 bucket; `selftest_scan_cp`). No kernel, shape or launch depends on it.
+    scan_cp_selftest: bool = False
     # glm-agentx-uc-c32 plan 42 step 3: a P/D prefill pool's late exchange (worker.serve; LATE_* below); on in the
     # AgentX P/D prefill profile only (`late_exchange()`)
     late_exchange: bool = False
@@ -457,10 +480,31 @@ PROFILES["AGENTX_UC_C32_PD_D"] = replace(PROFILES["AGENTX_UC_C32_D"], name="AGEN
                                          decode_admit=AGENTX_UC_PD_D_ADMIT, moe_local=AGENTX_UC_PD_D_MOE_LOCAL)
 PROFILES["AGENTX_UC_C32_COLO"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C32_COLO")
 PROFILES["AGENTX_UC_C32"] = replace(PROFILES["AGENTX_UC_C32"], pd=("AGENTX_UC_C32_PD_P", "AGENTX_UC_C32_PD_D"))
-# glm-agentx-uc-c64, the base: AGENTX_UC_C32's deployment at bench_concurrency 64, on the same two pool profiles (so the
-# same engine configs, warm shapes and compile-cache keys). The pools seat 32 prefills (8 per DP group) and 24 decodes
-# (6 per DP group); the other lanes' requests wait in the pools' queues, which have no timeout.
-PROFILES["AGENTX_UC_C64"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C64", concurrency=64)
+# glm-agentx-uc-c64 plan 7: C64's own prefill pool, C32's with the prefill MoE partial at M 8192 born BF16.
+PROFILES["AGENTX_UC_C64_PD_P"] = replace(PROFILES["AGENTX_UC_C32_PD_P"], name="AGENTX_UC_C64_PD_P",
+                                         moe_prefill_m8192_bf16=True,  # plan 7
+                                         scan_cp_selftest=True)  # plan 11
+# glm-agentx-uc-c64 plan 5: C64's decode pool = C32's (AGENTX_UC_C32_PD_D) with its CP decode sites at level 4 (C32
+# plan 53: dsa_cp_site_r2_nki.cp_site_cc_r2_tkg, level 3's program re-pipelined; o bitwise level 3's, start-up self-test
+# cases dsa_cp_site_r2_b<B>_<C>) and the combine behind them as one NKI program (C32 plan 56:
+# dsa_cp_combine_nki.cp_combine_tkg; bitwise the XLA ops, cases dsa_cp_combine_b<B>_l<level>). The combine runs only at
+# the (verify rows, context bucket) pairs that passed the CPU compile gate of the served regions (no NCC code, no
+# kernel spill, perf-sim's verify iteration not slower than the XLA ops'); the others keep the XLA ops (ops/dsa.md).
+# Plan 6: + the vocab-parallel LM head (Profile.lm_head_vp; the same ids).
+AGENTX_UC_C64_PD_D_CP_FUSE = 4
+AGENTX_UC_C64_PD_D_CP_COMBINE_BUCKETS = ((16, 131072), (16, 262144), (16, 393216), (16, 524288),
+                                         (16, 655360), (16, 917504), (16, 1048576),
+                                         (24, 131072), (24, 393216), (24, 524288), (24, 655360),
+                                         (24, 786432), (24, 917504), (24, 1048576))
+PROFILES["AGENTX_UC_C64_PD_D"] = replace(PROFILES["AGENTX_UC_C32_PD_D"], name="AGENTX_UC_C64_PD_D",
+                                         dsa_cp_fuse=AGENTX_UC_C64_PD_D_CP_FUSE, dsa_cp_combine="nki",
+                                         dsa_cp_combine_buckets=AGENTX_UC_C64_PD_D_CP_COMBINE_BUCKETS,
+                                         lm_head_vp=1)  # plan 6
+# glm-agentx-uc-c64: AGENTX_UC_C32's deployment at bench_concurrency 64, on a prefill and a decode pool of its own (each
+# C32's layout and warm shapes). The pools seat 32 prefills (8 per DP group) and 24 decodes (6 per DP group); the other
+# lanes' requests wait in the pools' queues, which have no timeout.
+PROFILES["AGENTX_UC_C64"] = replace(PROFILES["AGENTX_UC_C32"], name="AGENTX_UC_C64", concurrency=64,
+                                    pd=("AGENTX_UC_C64_PD_P", "AGENTX_UC_C64_PD_D"))
 PD_ROLES = ("prefill", "decode")  # the pools of a Profile.pd deployment, in order (pool k on the k-th 32 cores' chips)
 PROFILE_ENV = "GLM_PROFILE"  # set by the frontend from `--profile` for its rank processes
 
@@ -738,8 +782,14 @@ def engine_config(world: int | None = None, tp: int | None = None, prof: Profile
                         dsa_cp_fuse=prof.dsa_cp_fuse if prof.arena_tokens and prof.arena_cp > 1 else 0,
                         dsa_cp_fuse_rows=tuple(prof.dsa_cp_fuse_rows) if prof.arena_tokens and prof.arena_cp > 1
                         and prof.dsa_cp_fuse >= 2 and MTP_K == 3 else (),  # plan 9 step 3 (k 3: the self-tested blocks)
+                        # plan 56: the NKI combine at its gated buckets (C64_PD_D: "nki"; CP-striped arenas only)
+                        dsa_cp_combine=prof.dsa_cp_combine if prof.arena_tokens and prof.arena_cp > 1 else "xla",
+                        dsa_cp_combine_buckets=tuple((int(B), int(C)) for B, C in prof.dsa_cp_combine_buckets)
+                        if prof.arena_tokens and prof.arena_cp > 1 else (),
+                        lm_head_vp=int(prof.lm_head_vp) if prof.arena_tokens and MTP_K in (1, 3) else 0,  # c64 plan 6
                         kda_snaps=kda_snaps(prof), small_prefill=small_prefill(prof),
                         small_from_ctx=prof.small_from_ctx, expert_scales=prof.expert_scales,
+                        moe_prefill_m8192_bf16=prof.moe_prefill_m8192_bf16,
                         moe_local=prof.moe_local, **l64)  # plan 38: the item-local decode MoE (PD_D: "a")
 
 

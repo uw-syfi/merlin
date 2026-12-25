@@ -469,7 +469,7 @@ def test_only_the_prefill_pool_profile_sets_the_pool(monkeypatch):
                           strict=True, spec=None, continuous=True, prefix=cfg)
     assert (sc.cache.host_bytes, sc.cache.host_pool_bytes, sc.cache.dp) == (32 * 2 ** 30, 64 * 2 ** 30, 4)
     for name, q in S.PROFILES.items():
-        if name == "AGENTX_UC_C32_PD_P":
+        if name in ("AGENTX_UC_C32_PD_P", "AGENTX_UC_C64_PD_P"):  # (C64's: tests/test_agentx_uc_c64.py)
             continue
         assert q.host_pool_gb is None, name
         qc = S.prefix_config(S.engine_config(prof=q), q)

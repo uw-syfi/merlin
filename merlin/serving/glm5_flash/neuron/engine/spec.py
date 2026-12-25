@@ -342,6 +342,9 @@ def load(eng, ck) -> None:
                                    ffn=eng.ecfg.dp_spec), eng.dev)
     if "ffn" in eng.wm:
         moe.decode_views(eng.wm["ffn"])
+    from . import spec_vp
+
+    eng.w_vp = spec_vp.load_head(eng, ck)  # glm-agentx-uc-c64 plan 6 (EngineConfig.lm_head_vp; None: the served TP head)
 
 
 def alloc_pools(eng) -> tuple:
@@ -423,16 +426,21 @@ def spec_launch(eng, plan, prev: SpecHandle | None = None) -> SpecHandle:
                 [x if r == 0 else 0 for grp in sp["live"] for x in grp for r in range(n)], dtype=torch.float32))
     streams = eng._layers(streams, "decode", meta, pend)
     head_rows = eng._staged("rows", tuple(range(B)))
-    g_all = eng._launch_head(streams, head_rows, pend)
+    from . import spec_vp
+
+    vp = spec_vp.serves(eng, solo)  # glm-agentx-uc-c64 plan 6: the vocab-parallel head, in its own regions
+    g_all = spec_vp.launch_head(eng, streams, pend) if vp else eng._launch_head(streams, head_rows, pend)
     gidx = eng._staged(("spec_gidx", B), tuple(g * eng.tp * B + j for j in range(B)))
     lrows = eng._staged(("spec_lrows", B), tuple(range(eng.tp_rank * (B // eng.tp), (eng.tp_rank + 1) * (B // eng.tp))))
     a_in = eng._i32(list(sp["a_in"][g]))  # uploaded every iteration in both modes (zeros in the real mode)
     use_in = eng._staged(("spec_use", B), tuple(sp["use"][g]))  # [P] per block: 1 = a from a_in
     mtp_name = ("spec_mtp" if n == 2 else f"spec_mtp{n}") + ("" if mdrows is None else f"_d{mdrows}")
-    a, toks, d = eng._compiled(mtp_name, r_spec_mtp)(
+    if vp:
+        mtp_name += "_vp"
+    a, toks, d = eng._compiled(mtp_name, spec_vp.r_spec_mtp_vp if vp else r_spec_mtp)(
         vids, g_all, gidx, st, stc, nv, meta["slots"], a_in, use_in, streams, eng.w_head, eng.wm, *eng.mpools, lrows,
         B, Cb, eng.cfg.rms_norm_eps, e.ffn_impl, n, e.cmax, meta.get("keep_all"), keep_c, meta.get("base"),
-        *(() if mdrows is None else (mdrows,)))
+        *((eng.w_vp, spec_vp.vrows(eng, B)) if vp else () if mdrows is None else (mdrows,)))
     eng._throttle(pend, d)
     kall_t = eng._staged(("spec_kall", B), tuple(tuple(t) for t in kall))  # [P, kda_ring]
     nxt = eng._compiled("spec_next" if n == 2 else f"spec_next{n}", r_spec_next)(a, toks, d, g_all, gidx, st, kout,

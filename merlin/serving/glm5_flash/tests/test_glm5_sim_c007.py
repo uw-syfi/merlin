@@ -270,8 +270,12 @@ def _replay_service_config(prof) -> str:
 # defaults, the older trees' behaviour. Re-recorded on integration E2 (plan 51) for plan 38's EngineConfig.moe_local
 # (21e5d272), added at its default "" (the M <= 128 decode MoE body; only AGENTX_UC_C32_PD_D sets "a"): the hashed
 # dicts differ from E1's in /engine/moe_local alone (E1's 426a5bfc... / 532750ee...), and the sim never reads it.
-MEASURED_SERVICE_CONFIG = {"main / B / D1": "03797ec91f92f90690ddb89e355dc7a772c2b2e86af196bef787f9eac96c9501",
-                           "head 629d74a9": "3a8acc5402304c0c0c9568e74d14fc3af6dc507df03d259a18c6976bc227e542"}
+# Re-recorded on glm-agentx-uc-c64's integration A6 (plan 11) for the EngineConfig fields its parts add, each at its
+# default here: plan 7's moe_prefill_m8192_bf16 False (only AGENTX_UC_C64_PD_P sets it), plan 5's dsa_cp_combine "xla" and
+# dsa_cp_combine_buckets () and plan 6's lm_head_vp 0 (only AGENTX_UC_C64_PD_D sets them). Without those /engine fields
+# the hashes are the values recorded until then (03797ec9... / 3a8acc54...); the sim reads none of them.
+MEASURED_SERVICE_CONFIG = {"main / B / D1": "68f32d5e989ab5c68f22ff359d599ef63d623587b38973d9a71205bcc3e6e150",
+                           "head 629d74a9": "2c453c1c8a9780eef0384deb88868685f7602087e2980db006d22bf25a654ad4"}
 
 
 def test_c007_measured_runs_take_their_own_service_configuration():

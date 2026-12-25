@@ -86,15 +86,19 @@ def _phys(L: int, cp: int, rank: int, page: int):
     return (pg // cp) * page + L % page if pg % cp == rank else None
 
 
-def layout(C: int, P: int, cp: int) -> list[tuple[int, int, int]]:
+def layout(C: int, P: int, cp: int, stripes: int | None = None) -> list[tuple[int, int, int]]:
     """Per block (base, extent tokens, first verify row position): disjoint extents past the scratch stripe, each
-    holding its positions (start .. start + 7 < extent). (plan 25's bench/dcheck.py at 72e36b3e)"""
+    holding its positions (start .. start + 7 < extent). (plan 25's bench/dcheck.py at 72e36b3e) stripes
+    (glm-agentx-uc-c32 plan 53): the group's arena in stripes; P full-depth extents that do not fit it (24 x 262,144:
+    1 + 6 x 16 stripes > D's 90) take the deep-plus-shallow form too, as the scheduler could not seat them."""
     from merlin.serving.glm5_flash.neuron.ops import dsa
 
     S = dsa.stripe(cp)
     ext = -(-C // S) * S
     out = []
-    if C >= 393216:  # one deep block, the others shallow (the arena holds one deep extent beside short ones)
+    full_fits = stripes is None or 1 + P * (ext // S) <= stripes
+    if C >= 393216 or not full_fits:  # one deep block, the others shallow (the arena holds one deep extent beside
+        # short ones)
         out.append((S, ext, C - 72))
         nxt = S + ext
         for _ in range(P - 1):
@@ -304,16 +308,24 @@ def _ids_fn(name: str, f):
     return _IDS_FNS[name]
 
 
-def ids_shape(eng, ecfg, B: int, C: int, sync) -> dict:
+def ids_shape(eng, ecfg, B: int, C: int, sync, arms=None, arm_fn=None) -> dict:
     """The arms' greedy ids at (B, C) on plan 25's served-like geometry (module doc, step 4: `layout`, `served_plan`),
     each of IDS_ARMS (d1, loc, d1) after a FULL restore of what an iteration touches (every KDA pool; every DSA arena's
     touched rows and rings, main layers and the MTP layer; plan 25 step 1e's `check_shape`), and the state restored
     again after them -> {"layout", "outs": [spec_read per arm], "local_d1_loc" / "local_d1_d1": this rank's g_all and
-    streams bit for bit}. sync(): the ranks' barrier before each launch."""
+    streams bit for bit}. sync(): the ranks' barrier before each launch. arms / arm_fn (glm-agentx-uc-c32 plan 53's
+    `pd_fuse_ladder --ab f3f4`: (f3, f4, f3) and its set_arm): another ladder's three id arms (A, B, A again) and the
+    function that sets an arm; default IDS_ARMS and `set_arm`."""
     import torch
 
+    arms = IDS_ARMS if arms is None else tuple(arms)
+    arm_fn = set_arm if arm_fn is None else arm_fn
+    assert len(arms) == 3 and arms[0] == arms[2], ("the id arms: A, B, A again (the reset control)", arms)
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa
+
     cp, rank, dev = int(getattr(ecfg, "arena_cp", 1) or 1), eng.tp_rank, eng.dev
-    lay = layout(C, B // ecfg.spec_n, cp)
+    lay = layout(C, B // ecfg.spec_n, cp, stripes=int(ecfg.arena_tokens) // dsa.ARENA_PAGE)
     plan = served_plan(ecfg, B, C, lay)
     dsaL = [L for L in eng.layers if eng.cfg.is_dsa(L) and L in eng.lat]
     arenas = [(eng.lat[L], eng.ik[L], eng.ig[L], eng.pk[L]) for L in dsaL] + [tuple(eng.mpools)]
@@ -329,9 +341,9 @@ def ids_shape(eng, ecfg, B: int, C: int, sync) -> dict:
 
     outs, local = [], []
     try:
-        for arm in IDS_ARMS:
+        for arm in arms:
             restore()
-            set_arm(arm)
+            arm_fn(arm)
             sync()
             h = eng.spec_launch(plan)
             outs.append(eng.spec_read(h))

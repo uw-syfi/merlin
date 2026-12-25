@@ -14,10 +14,17 @@ the 4-row attention calls) on the same inputs, bit for bit:
     scores sit on every rank at the top-512 boundary): each rank's candidates from the site (debug), all-gathered, then
     `cp_site_gin_tkg` (the merge on the gathered candidates) against the level-2 merge kernel and attention on the same
     gather, rank by rank;
-(d) the "serial" emission (`cp_site_serial_tkg`) bitwise the pipelined one.
+(d) the "serial" emission (`cp_site_serial_tkg`) bitwise the pipelined one;
+(e) glm-agentx-uc-c32 plan 53 (level 4, `cp_site_cc_r2_tkg`): on 8 simulated ranks with every in-kernel all-gather
+    for real, against level 3's `cp_site_cc_tkg` on the same inputs (`run_cc_r2`, R2_CASES): sel / cand / keep / stats
+    / scores bit for bit per rank, o_lat bit for bit on every live cell, every o_lat difference on a dead cell whose
+    `dsa._cp_combine` weight is exactly 0, and the site's o after the combine bit for bit on every rank; the served
+    `cp_decode` level 4 vs 3 and the start-up self-test case (`selftest.cp_site_r2_case_run`) on 8 rank threads; the
+    ladder's `--ab f3f4` lines.
 
     python3 -m pytest -q merlin/serving/glm5_flash/neuron/tests/test_dsa_cp_site.py
-    python3 -m merlin.serving.glm5_flash.neuron.tests.test_dsa_cp_site CASE...   (one case per name, timed)
+    python3 -m merlin.serving.glm5_flash.neuron.tests.test_dsa_cp_site CASE...   (one case per name, timed;
+        r2:<R2_CASES name>, lv4:<B>:<C>:<deep | ties | equal> for plan 53)
 """
 
 from __future__ import annotations
@@ -345,27 +352,35 @@ class _Rendezvous:
             acc = acc + p[rank * n:(rank + 1) * n]
         return acc
 
-    def site(self, rank, args, kw):
+    def site(self, rank, args, kw, rev=1):
+        """The site kernel (rev 1: level 3's `cp_site_cc_tkg`; rev 2: plan 53's `cp_site_cc_r2_tkg`) on every rank's
+        args -> this rank's outputs (4; 6 with debug in kw)."""
         import nki
         from nki._simulator import simulate_kernel_multi_rank
 
         from merlin.serving.glm5_flash.neuron.ops import dsa_cp_site_nki as SK
+        from merlin.serving.glm5_flash.neuron.ops import dsa_cp_site_r2_nki as SR
 
         np_args = tuple(t.numpy() if t.dtype != torch.bfloat16 else t.view(torch.uint16).numpy().view(_bf16_np())
                         for t in args)
         allargs = self._exchange(rank, np_args)
         if rank == 0:
-            self.out = simulate_kernel_multi_rank(nki.jit(SK.cp_site_cc_tkg), allargs, [kw] * self.W, self.W, lnc=2)
+            fn = SK.cp_site_cc_tkg if rev == 1 else SR.cp_site_cc_r2_tkg
+            self.out = simulate_kernel_multi_rank(nki.jit(fn), allargs, [kw] * self.W, self.W, lnc=2)
         self.bar.wait()
-        o_lat, stats, sel, keep = (_t(a) for a in self.out[rank][:4])
+        outs = tuple(_t(a) for a in self.out[rank][:6 if kw.get("debug") else 4])
         self.bar.wait()
-        return o_lat, stats, sel, keep
+        o_lat = outs[0]
+        if o_lat.dtype != torch.bfloat16:
+            o_lat = o_lat.view(torch.bfloat16)
+        return (o_lat.view(args[5].shape),) + outs[1:]
 
 
-def run_cp_decode_levels(C: int = 262144, B: int = 24, kind: str = "deep"):
+def run_cp_decode_levels(C: int = 262144, B: int = 24, kind: str = "deep", levels=(2, 3)):
     """Plan 40 step 2: the served `dsa.cp_decode` at level 3 (the site, its in-kernel TP all-gather) against level 2
     (today's kernels) on 8 rank threads (`_Rendezvous`: the TP collectives' contract), the self-test's inputs
-    (`selftest.cp_site_case_inputs`: each rank's own arena; kind deep / ties / equal): o bit for bit on every rank."""
+    (`selftest.cp_site_case_inputs`: each rank's own arena; kind deep / ties / equal): o bit for bit on every rank.
+    Plan 53: levels (3, 4), the re-pipelined site (its two in-kernel all-gathers per request) against level 3's."""
     import functools
     import threading
 
@@ -383,12 +398,13 @@ def run_cp_decode_levels(C: int = 262144, B: int = 24, kind: str = "deep"):
     dsa.ARENA_CP, dsa.CP_FUSE_ROWS, dsa.CP_SITE_WORLD = CP, frozenset({(16, N), (24, N)}), W
     local = threading.local()
 
-    def site(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp, n, Pl, world):
+    def site(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp, n, Pl, world, rev=1):
         return rz.site(local.rank, (q_idx, wts, pk_rows, base_r, start, qa, lat_rows),
-                       dict(cp=cp, n=n, Pl=Pl, world=world))
+                       dict(cp=cp, n=n, Pl=Pl, world=world), rev=rev)
 
     dsa.use_cp_site_kernel(site)
-    out = {lvl: [None] * W for lvl in (2, 3)}
+    lo, hi = levels
+    out = {lvl: [None] * W for lvl in levels}
     errs = []
 
     def rank_fn(r):
@@ -397,7 +413,7 @@ def run_cp_decode_levels(C: int = 262144, B: int = 24, kind: str = "deep"):
             q, q_idx, wts, lat, pk, base_r, start = ins[r]
             ag = functools.partial(rz.ag, r)
             rs = functools.partial(rz.rs, r)
-            for lvl in (2, 3):
+            for lvl in levels:
                 assert dsa._fuse_level(lvl, dsa.cp_select_uses_kernel(B, Pl, CP), B, N, Pl) == lvl
                 out[lvl][r] = dsa.cp_decode(q, q, q_idx, wts, W_, lat, pk, base_r, start, C, N, ag, rs, CP,
                                             fuse=lvl)[0]
@@ -416,9 +432,116 @@ def run_cp_decode_levels(C: int = 262144, B: int = 24, kind: str = "deep"):
         dsa.use_cp_site_kernel(prev)
         dsa.ARENA_CP, dsa.CP_FUSE_ROWS, dsa.CP_SITE_WORLD = saved
     assert not errs, errs
-    res = {r: bits_equal(out[3][r], out[2][r]) for r in range(W)}
-    print(f"cp_decode level 3 vs 2, C {C} B {B} {kind}: {res}", flush=True)
+    res = {r: bits_equal(out[hi][r], out[lo][r]) for r in range(W)}
+    print(f"cp_decode level {hi} vs {lo}, C {C} B {B} {kind}: {res}", flush=True)
     return res
+
+
+def _combine8(outs, W_, lats, B: int):
+    """`dsa._cp_combine` itself on 8 rank threads (`_Rendezvous`: the lse all-gather in rank order, the reduce-scatter
+    summed in rank order) over each rank's site outputs (o_lat, stats, ...) -> per rank (o, o_lat) and the weights
+    exp(lse_r - lse) each rank's partials get (the combine's own expressions on the same values)."""
+    import threading
+
+    rz = _Rendezvous(CP)
+    res, wgts, errs = [None] * CP, [None] * CP, []
+    Hl = HL
+
+    def rank_fn(r):
+        try:
+            st = outs[r][1].view(2, B, CP * Hl)
+            res[r] = dsa._cp_combine(outs[r][0], st, W_, lats[r], lambda x: rz.ag(r, x), lambda x: rz.rs(r, x), B, Hl,
+                                     CP)
+        except BaseException as e:  # noqa: BLE001
+            errs.append((r, e))
+            rz.bar.abort()
+
+    th = [threading.Thread(target=rank_fn, args=(r,)) for r in range(CP)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    assert not errs, errs
+    sts = [outs[r][1].view(2, B, CP * Hl) for r in range(CP)]  # the weights: `_cp_combine`'s ops, op for op
+    lse_rs = [torch.log(st[1]) - st[0] for st in sts]
+    la = torch.cat([x.unsqueeze(0) for x in lse_rs], 0)
+    mx = la.max(0).values
+    tot = torch.exp(la[0] - mx)
+    for r in range(1, CP):
+        tot = tot + torch.exp(la[r] - mx)
+    lse = mx + torch.log(tot)
+    for r in range(CP):
+        wgts[r] = torch.exp(lse_rs[r] - lse)
+    return res, wgts
+
+
+def run_cc_r2(C: int = 131072, B: int = 24, kind: str = "base"):
+    """Plan 53: the re-pipelined site (`cp_site_cc_r2_tkg`, level 4) against level 3's (`cp_site_cc_tkg`) on 8 simulated
+    ranks (the NKI multi-rank simulator: world 8, every in-kernel TP all-gather for real; rank r on its own arena
+    stripe, the rows' queries shared), on the same inputs with the debug outputs: per rank sel / cand / keep / stats /
+    scores bit for bit and o_lat bit for bit on every (row, head) where the rank holds a live key
+    (`selftest.cp_site_r2_compare`); every o_lat difference located (a dead cell: no live key on that rank, and its
+    `_cp_combine` weight exactly 0); the site's output after `dsa._cp_combine` (o and the combined o_lat, 8 rank
+    threads) bit for bit on every rank. kind: `case_inputs`' kinds, or "st:<deep | ties | equal>" for the start-up
+    self-test's inputs (`selftest.cp_site_case_inputs`: "ties" = exact ties across the ranks at every row's 512th)."""
+    import nki
+    from nki._simulator import simulate_kernel_multi_rank
+
+    from merlin.serving.glm5_flash.neuron.ops import dsa_cp_site_nki as SK
+    from merlin.serving.glm5_flash.neuron.ops import dsa_cp_site_r2_nki as SR
+    from merlin.serving.glm5_flash.service import selftest as ST
+
+    W_ = _weights()
+    Pl = dsa.cp_local_pages(C, CP) * dsa.PK_PAGE
+    if kind.startswith("st:"):
+        ins = [ST.cp_site_case_inputs(CP, HL, r, 36000, C, B, kind[3:]) for r in range(CP)]
+    else:
+        ins = [case_inputs(C, B, kind, rank=r)[:7] for r in range(CP)]
+    q, q_idx, wts, _, _, _, start = ins[0]
+    Hl = q.shape[1]
+    q_lat = torch.einsum("bhd,hdr->bhr", q, W_["w_uk"]) * dsa.SCALE
+    qa = torch.cat([q_lat] * CP, 0).view(CP, B, Hl, dsa.KV_LORA).permute(1, 0, 2, 3).reshape(B, CP * Hl,
+                                                                                              dsa.KV_LORA).contiguous()
+    qb = q_idx.to(torch.bfloat16)
+    lats = [x[3] for x in ins]
+    np_args = [tuple(t.numpy() if t.dtype != torch.bfloat16 else t.view(torch.uint16).numpy().view(_bf16_np())
+                     for t in (qb, wts, x[4].view(-1, 4096), x[5], start, qa,
+                               x[3].view(x[3].shape[0] // dsa.KPOOL, dsa.KPOOL * dsa.KV_LORA)))
+               for x in ins]
+    kw = dict(cp=CP, n=N, Pl=Pl, world=CP, debug=1)
+    outs, secs = {}, {}
+    for rev, fn in ((1, SK.cp_site_cc_tkg), (2, SR.cp_site_cc_r2_tkg)):
+        t0 = time.time()
+        res = simulate_kernel_multi_rank(nki.jit(fn), np_args, [kw] * CP, CP, lnc=2)
+        secs[rev] = round(time.time() - t0)
+        outs[rev] = []
+        for r in range(CP):
+            o = [_t(a) for a in res[r]]
+            o[0] = (o[0] if o[0].dtype == torch.bfloat16 else o[0].view(torch.bfloat16)).view(B, CP * Hl, dsa.KV_LORA)
+            outs[rev].append(tuple(o))
+    comb = {rev: _combine8(outs[rev], W_, lats, B) for rev in (1, 2)}
+    per, cells = {}, []
+    for r in range(CP):
+        c = ST.cp_site_r2_compare(outs[1][r], outs[2][r])
+        o1, st1 = outs[1][r][0], outs[1][r][1].view(2, B, CP * Hl)
+        diff = (o1.view(torch.int16) != outs[2][r][0].view(torch.int16)).any(-1)  # [B, H]
+        w = comb[1][1][r]
+        for b, h in diff.nonzero().tolist():
+            cells.append((r, b, h, float(st1[0, b, h]), float(w[b, h]), float(comb[2][1][r][b, h])))
+        c["combined_o"] = bits_equal(comb[1][0][r][0], comb[2][0][r][0])
+        c["combined_o_lat"] = bits_equal(comb[1][0][r][1], comb[2][0][r][1])
+        c["dead_cells"] = int((st1[0] >= ST.CP_SITE_LIVE).sum())
+        c["kept_r"] = [int((outs[1][r][3][b] > 0).sum()) for b in range(0, B, N)]
+        per[r] = c
+    dead_ok = all(x[3] >= ST.CP_SITE_LIVE and x[4] == 0.0 and x[5] == 0.0 for x in cells)
+    ok = all(all(bool(v) for k, v in c.items() if k not in ("dead_diff", "dead_cells", "kept_r")) for c in per.values())
+    for r, c in per.items():
+        print(f"r2 C {C} B {B} {kind} rank {r}: {c}", flush=True)
+    print(f"r2 C {C} B {B} {kind}: o_lat differs on {len(cells)} (rank, row, head) cells, all on dead cells with "
+          f"weight 0 in both: {dead_ok} (stats -max of the first: {sorted({x[3] for x in cells})[:3]}); "
+          f"RESULT {'BITWISE' if ok and dead_ok else 'MISMATCH'} (level 3 {secs[1]} s, level 4 {secs[2]} s)",
+          flush=True)
+    return dict(ok=ok and dead_ok, per=per, cells=cells)
 
 
 def _bf16_np():
@@ -559,16 +682,270 @@ def test_ladder_f2f3_mode():
     assert L.ARMS == {"u": 0, "f2": 2} and L.BASE == "u"
 
 
+def test_ladder_f3f4_mode():
+    """Plan 53 step 2: `bench/pd_fuse_ladder.py --ab f3f4`: arms f3 (level 3) / f4 (level 4) in ABBA order at 24 x 786k,
+    16 x 262k, 24 x 262k and 16 x 786k, then the A/A control at 24 x 786k (f3 / f3a, both level 3); the statistic S =
+    the four shapes' medians of mean(f3) - mean(f4) per counting round; the frozen lines (GO S >= 3.5 ms with every shape
+    > 0 and the ids equal; KILL S < 1.75 ms, a self-test failure or ids that differ; PARTIAL between; NOT COMPARABLE
+    |A/A| > 0.75 ms or a reset control that disagrees; INVALID below DP.MIN_ROUNDS); the Pearson r against the load."""
+    from merlin.serving.glm5_flash.bench import deep_premium_probe as DP
+    from merlin.serving.glm5_flash.bench import pd_fuse_ladder as L
+
+    eq = {"equal": True}
+    try:
+        L.configure("f3f4")
+        assert L.ARMS == {"f3": 3, "f4": 4} and L.ABBA == ("f3", "f4", "f4", "f3") and (L.BASE, L.NEW) == ("f3", "f4")
+        assert L.SHAPES == ((24, 786432), (16, 262144), (24, 262144), (16, 786432))
+        assert [k for _, _, _, k in L.visit_plan()] == ["24x786432", "16x262144", "24x262144", "16x786432",
+                                                        "24x786432_aa"]
+        assert L.visit_plan()[-1][2] == ("f3", "f3a", "f3a", "f3") and L.P53_EXTRA_ARMS == {"f3a": 3}
+        n = DP.MIN_ROUNDS
+
+        def mk(per_shape, aa=0.1, rounds_n=n):
+            visits, rounds = [], []
+            for r in range(rounds_n):
+                rounds.append(dict(round=r, counts=True, pre=dict(outside_cores=2.6 + 0.01 * r),
+                                   in_window=dict(outside_cores=2.7 - 0.02 * r)))
+                for (B, C), d in zip(L.SHAPES, per_shape):
+                    visits += [dict(round=r, B=B, C=C, key=f"{B}x{C}", arm="f3", chain_ms=70.0),
+                               dict(round=r, B=B, C=C, key=f"{B}x{C}", arm="f4", chain_ms=70.0 - d - 0.01 * r)]
+                visits += [dict(round=r, B=24, C=786432, key=L.P53_AA_KEY, arm="f3", chain_ms=70.0),
+                           dict(round=r, B=24, C=786432, key=L.P53_AA_KEY, arm="f3a", chain_ms=70.0 - aa)]
+            return visits, rounds
+
+        ids = {f"{B}x{C}": dict(eq) for B, C in L.SHAPES}
+        s = L.summarize(*mk((1.9, 1.9, 1.9, 1.4)), ids)
+        assert s["verdict"] == "GO" and abs(s["sum_ms"] - (7.1 + 4 * 0.02)) < 1e-9, s
+        assert abs(s["control"]["improve_ms"] - 0.1) < 1e-9 and s["shapes"]["24x786432"]["f3_ms"] == 70.0
+        assert s["pearson"]["24x786432"]["pre"] == 1.0 and s["pearson"]["sum"]["in_window"] == -1.0, s["pearson"]
+        assert L.summarize(*mk((1.0, 1.0, 0.5, 0.5)), ids)["verdict"] == "PARTIAL"  # 3.0 + 0.08
+        assert L.summarize(*mk((2.0, 2.0, 2.0, -0.1)), ids)["verdict"] == "PARTIAL"  # S >= 3.5, one shape <= 0
+        assert L.summarize(*mk((0.4, 0.4, 0.4, 0.4)), ids)["verdict"].startswith("KILL (S")
+        assert L.summarize(*mk((1.9,) * 4, aa=0.8), ids)["verdict"].startswith("NOT COMPARABLE (A/A")
+        assert L.summarize(*mk((1.9,) * 4, aa=-0.8), ids)["verdict"].startswith("NOT COMPARABLE (A/A")
+        assert L.summarize(*mk((1.9,) * 4), dict(ids, **{"16x262144": {"equal": False}}))["verdict"].startswith(
+            "KILL (the arms' greedy ids")
+        assert L.summarize(*mk((1.9,) * 4), dict(ids, **{"16x262144": {"equal": None}}))["verdict"].startswith(
+            "NOT COMPARABLE (the reset")
+        assert L.summarize(*mk((1.9,) * 4), {})["verdict"].startswith("NOT COMPARABLE")  # no ids compared
+        assert L.summarize(*mk((1.9,) * 4, rounds_n=n - 1), ids)["verdict"] == "INVALID"
+        assert L.verdict(L.summarize(*mk((1.9,) * 4), ids), selftest_ok=False)[0].startswith("KILL (a startup")
+        v, r = mk((1.9,) * 4)
+        r[0]["counts"] = False  # a round outside the gate does not count
+        assert L.summarize(v, r, ids)["counting_rounds"] == n - 1
+    finally:
+        L.configure("uf2", 8.0)
+    assert L.ARMS == {"u": 0, "f2": 2} and L.BASE == "u"
+
+
+def test_ids_layout_fits_the_arena():
+    """Plan 53: `moe_local_ladder.layout` keeps plan 38's forms (six full-depth extents at 24 x 131k, one deep block
+    beside shallow ones from 393,216) and, given the group's arena in stripes, takes the deep-plus-shallow form when P
+    full-depth extents do not fit (24 x 262,144: 1 + 6 x 16 > D's 90 stripes); 16 x 262,144 (1 + 4 x 16) keeps the
+    full-depth form."""
+    from merlin.serving.glm5_flash.bench import moe_local_ladder as ML
+    from merlin.serving.glm5_flash.service import settings as S
+
+    st = S.PROFILES["AGENTX_UC_C32_PD_D"].arena_tokens // dsa.ARENA_PAGE
+    assert st == 90
+    S1 = dsa.stripe(CP)
+    for C, P in ((131072, 6), (786432, 6), (1048576, 6), (786432, 4)):  # plan 38's shapes: unchanged
+        assert ML.layout(C, P, CP, stripes=st) == ML.layout(C, P, CP), (C, P)
+    deep = ML.layout(262144, 6, CP, stripes=st)
+    assert deep[0] == (S1, 262144, 262144 - 72) and all(e == S1 and s == ML.SHALLOW_POS for _, e, s in deep[1:])
+    assert deep[-1][0] + deep[-1][1] <= st * S1
+    full = ML.layout(262144, 4, CP, stripes=st)
+    assert full == ML.layout(262144, 4, CP) and all(e == 262144 for _, e, _ in full)
+    assert full[-1][0] + full[-1][1] <= st * S1
+
+
 @nki_only
 def test_site_serial_bitwise():
     res = run_case(131072, 24, "ties512", which="serial")
     assert all(res.values()), res
 
 
+R2_CASES = {  # plan 53: level 4 vs level 3 on 8 simulated ranks (`run_cc_r2`)
+    # planner-site10's 10 (24 x 131k with every input kind, 16 x 262k base / short, 24 x 786k, 24 x 1M)
+    "b24_131k": (131072, 24, "base"), "b24_131k_ties512": (131072, 24, "ties512"),
+    "b24_131k_allequal": (131072, 24, "allequal"), "b24_131k_pm0": (131072, 24, "pm0"),
+    "b24_131k_short": (131072, 24, "short"), "b24_131k_shared": (131072, 24, "shared"),
+    "b16_262k": (262144, 16, "base"), "b16_262k_short": (262144, 16, "short"),
+    "b24_786k": (786432, 24, "base"), "b24_1M": (1048576, 24, "base"),
+    # the ladder's other shapes, ties at every row's 512th across the TP ranks (the self-test's "ties": the same key
+    # runs on every rank), dead rows (the self-test's "equal": zero queries, every winner on rank 0's pools), and
+    # 16 x 1M (a SCHED_R2_AT schedule)
+    "b16_786k": (786432, 16, "base"), "b24_262k": (262144, 24, "base"),
+    "b24_262k_xties": (262144, 24, "st:ties"), "b16_262k_xties": (262144, 16, "st:ties"),
+    "b24_262k_dead": (262144, 24, "st:equal"), "b16_1M": (1048576, 16, "base"),
+    # the SBUF trim's schedules (SCHED_R2_AT: fly 3 at 24 x 384k, 640k, 786k, 896k and 1M): cross-rank ties and
+    # dead rows there too
+    "b24_786k_xties": (786432, 24, "st:ties"), "b24_786k_dead": (786432, 24, "st:equal"),
+    "b24_1M_xties": (1048576, 24, "st:ties"), "b24_1M_dead": (1048576, 24, "st:equal"),
+    "b24_896k": (917504, 24, "base"), "b24_896k_xties": (917504, 24, "st:ties"),
+    "b24_896k_dead": (917504, 24, "st:equal"),
+    "b24_640k": (655360, 24, "base"), "b24_640k_xties": (655360, 24, "st:ties"),
+    "b24_640k_dead": (655360, 24, "st:equal"),
+    "b24_384k": (393216, 24, "base"), "b24_384k_xties": (393216, 24, "st:ties"),
+    "b24_384k_dead": (393216, 24, "st:equal"),
+}
+
+
+@nki_only
+@pytest.mark.parametrize("name", list(R2_CASES))
+def test_site_r2_eight_ranks(name):
+    """Plan 53: the re-pipelined site against level 3's on 8 simulated ranks (`run_cc_r2`): sel / cand / keep / stats /
+    scores bit for bit, o_lat bit for bit on every live cell and different only on dead cells (weight exactly 0), the
+    site's o after `dsa._cp_combine` bit for bit, on every rank."""
+    C, B, kind = R2_CASES[name]
+    out = run_cc_r2(C, B, kind)
+    assert out["ok"], (out["per"], out["cells"][:8])
+
+
+@nki_only
+@pytest.mark.parametrize("C,B,kind", [(262144, 24, "ties"), (262144, 16, "equal"), (786432, 24, "deep"),
+                                       (917504, 24, "deep"), (1048576, 24, "deep")])
+def test_cp_decode_level4_eight_ranks(C, B, kind):
+    """Plan 53: the served `cp_decode` level-4 branch (the re-pipelined site on 8 simulated ranks inside the q path and
+    the lse combine / reduce-scatter / w_uv) against level 3, o bit for bit per rank, on the self-test's inputs (24 x
+    786k, 896k and 1M: the SBUF trim's fly 3 schedule)."""
+    res = run_cp_decode_levels(C, B, kind, levels=(3, 4))
+    assert all(res.values()), res
+
+
+@nki_only
+def test_selftest_cp_site_r2_case_eight_ranks():
+    """Plan 53: the start-up self-test case `selftest.cp_site_r2_case_run` (level 4 vs 3: o, and the kernels' raw
+    outputs at debug 1) on 8 rank threads with the TP collectives' contract and the kernels in the simulator: 0.0 on
+    every rank; a shape the profile does not run at both levels fails it before compiling (inf, SETUP)."""
+    import threading
+
+    from merlin.serving.glm5_flash.neuron.tests import test_dsa_cp_fuse as TF
+    from merlin.serving.glm5_flash.service import selftest as ST
+
+    W, C, B = CP, 262144, 16
+    rz = _Rendezvous(W)
+    local = threading.local()
+
+    def site(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp, n, Pl, world, rev=1, debug=0):
+        return rz.site(local.rank, (q_idx, wts, pk_rows, base_r, start, qa, lat_rows),
+                       dict(cp=cp, n=n, Pl=Pl, world=world, **({"debug": debug} if debug else {})), rev=rev)
+
+    prev = dsa.use_cp_site_kernel(site)
+    restore = TF._fuse_overrides(real=True)
+    saved = (dsa.ARENA_CP, dsa.CP_FUSE_ROWS, dsa.CP_SITE_WORLD)
+    dsa.ARENA_CP, dsa.CP_FUSE_ROWS, dsa.CP_SITE_WORLD = CP, frozenset({(16, N), (24, N)}), W
+    logs, res = [], [None] * W
+
+    def rank_fn(r):
+        local.rank = r
+        try:
+            res[r] = ST.cp_site_r2_case_run(CP, r, _weights(), lambda f: f, "cpu", logs.append,
+                                            lambda x: rz.ag(r, x), lambda x: rz.rs(r, x), C, B)
+        except BaseException as e:  # noqa: BLE001
+            res[r] = e
+            rz.bar.abort()
+
+    th = [threading.Thread(target=rank_fn, args=(r,)) for r in range(W)]
+    try:
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        print(*logs[-W:], sep="\n", flush=True)
+        assert res == [0.0] * W, (res, logs[-8:])
+        dsa.CP_FUSE_ROWS = frozenset()  # not one of the profile's blocks: SETUP failure, no compile
+        assert ST.cp_site_r2_case_run(CP, 0, _weights(), None, "cpu", logs.append, None, None, C, B) == float("inf")
+        assert "SETUP" in logs[-1], logs[-1]
+    finally:
+        restore()
+        dsa.use_cp_site_kernel(prev)
+        dsa.ARENA_CP, dsa.CP_FUSE_ROWS, dsa.CP_SITE_WORLD = saved
+
+
+def test_site_r2_schedule_and_contract():
+    """Plan 53: the re-pipelined site's schedule is static per (B, Pl) (SCHED_R2 and its SCHED_R2_AT exceptions), keeps
+    plan 40's SCHED steps and limits, and its buffer rotation bound holds at every (B, Pl) the profile serves; the
+    level-3 entries keep their own schedule (SCHED unchanged)."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa_cp_site_nki as SK
+    from merlin.serving.glm5_flash.neuron.ops import dsa_cp_site_r2_nki as SR
+
+    assert SK.SCHED == {"sc": 3, "se": 2, "at": 1, "se_par": 3, "at_par": 3}  # level 3's, unchanged
+    assert {k: SR.SCHED_R2[k] for k in SK.SCHED} == SK.SCHED
+    assert SR.sched_r2(24, 8192) == SR.SCHED_R2 and SR.sched_r2(16, 8192) == SR.SCHED_R2
+    assert SR.sched_r2(24, 24576) == {**SR.SCHED_R2, "fly": 3}  # the SBUF trim at 24 x 786k
+    assert SR.sched_r2(24, 32768) == {**SR.SCHED_R2, "fly": 3}  # and at 24 x 1M
+    assert SR.sched_r2(24, 28672) == {**SR.SCHED_R2, "fly": 3}  # and at 24 x 896k
+    assert SR.sched_r2(24, 20480) == {**SR.SCHED_R2, "fly": 3}  # and at 24 x 640k
+    assert SR.sched_r2(24, 12288) == {**SR.SCHED_R2, "fly": 3}  # and at 24 x 384k
+    assert SR.sched_r2(16, 24576) == SR.SCHED_R2  # (16 x 786k keeps the default)
+    for (B, Pl), d in SR.SCHED_R2_AT.items():
+        assert SR.sched_r2(B, Pl) == {**SR.SCHED_R2, **d}
+    for B in (16, 24):
+        for Pl in range(8192, 32769, 4096):
+            s = SR.sched_r2(B, Pl)
+            assert SK.LT_BUFS > s["pre_par"] * s["pre"] and s["fly"] >= 1 and s["me_delay"] >= 0, (B, Pl, s)
+    assert SR.cp_site_cc_r2_tkg.__name__.startswith(SK.CC_PREFIX)  # the collective detection covers it
+    assert "p53s1.1" in SR.cp_site_cc_r2_tkg.__doc__ and "p40s2.1" in SK.cp_site_cc_tkg.__doc__
+
+
+# Plan 53's bucket scan (12-24, ops/dsa.md): every (B, C) where AGENTX_UC_C64_PD_D runs the multi-request site, its
+# served level and its schedule's SCHED_R2_AT entry, with the region-level evidence (block_gate's region perf-sim of
+# the served verify iteration, 10 DKKK + DK + MTP; level 3 - level 4 ms per iteration, critical core / per-block max, at
+# that schedule). The lead's rules: level 4 only where both are positive (else level 3, E2's site); fly 3 only where it
+# raised both by >= 0.2 ms over fly 4 with the site's own blocks gaining and the new XLA spills falling. An edit here
+# must cite new evidence.
+SERVED_SITE_BUCKETS = {
+    (16, 262144): (4, {}, (1.570, 1.590)),
+    (16, 393216): (4, {}, (2.069, 1.753)),
+    (16, 524288): (4, {"pre_par": 2, "pre": 1}, (1.613, 1.643)),
+    (16, 655360): (4, {}, (1.362, 1.392)),
+    (16, 786432): (4, {}, (1.142, 1.172)),  # fly 3: +0.250 / -0.167, the site's blocks -0.051
+    (16, 917504): (4, {}, (1.445, 1.494)),  # fly 3: -0.001 / -0.418
+    (16, 1048576): (4, {"pre_par": 2, "pre": 1}, (1.044, 1.064)),  # fly 3: +0.360 / -0.058
+    (24, 262144): (4, {}, (1.922, 1.797)),
+    (24, 393216): (4, {"fly": 3}, (1.353, 1.286)),  # fly 4: 0.170 / 0.266
+    (24, 524288): (4, {}, (0.630, 0.751)),  # fly 3: +0.403 / +0.282, but the site's blocks -0.118
+    (24, 655360): (4, {"fly": 3}, (1.280, 1.305)),  # fly 4: 0.488 / 0.404
+    (24, 786432): (4, {"fly": 3}, (1.857, 1.816)),  # fly 4: 1.163 / 1.199
+    (24, 917504): (4, {"fly": 3}, (2.078, 2.087)),  # fly 4: 0.660 / 0.832
+    (24, 1048576): (4, {"fly": 3}, (1.469, 1.487)),  # fly 4: -0.607 / -0.404
+}
+
+
+def test_served_level_and_schedule_per_bucket(monkeypatch):
+    """Plan 53: the profile's site buckets are exactly SERVED_SITE_BUCKETS', each runs its pinned level (`dsa._fuse_level`
+    at the profile's level 4) with its pinned SCHED_R2_AT entry, and the evidence is positive in both compositions;
+    SCHED_R2_AT holds no other entry."""
+    from merlin.serving.glm5_flash.neuron.ops import dsa_cp_site_nki as SK
+    from merlin.serving.glm5_flash.neuron.ops import dsa_cp_site_r2_nki as SR
+    from merlin.serving.glm5_flash.service import settings as S
+
+    monkeypatch.setattr(S, "MTP_K", 3)  # (the frontend's apply_profile_mtp: GLM_MTP = the AgentX profiles' k)
+    e = S.engine_config(prof=S.PROFILES["AGENTX_UC_C64_PD_D"])
+    cp = int(e.arena_cp)
+    assert (e.dsa_cp_fuse, cp, N) == (4, CP, 4)
+    pl = {(B, C): dsa.cp_local_pages(C, cp) * dsa.PK_PAGE for B in e.dsa_cp_fuse_rows for C in set(e.spec_buckets)}
+    sites = {k for k, Pl in pl.items() if dsa._qk_ok(k[0], N, Pl) and dsa._site_ok(k[0], N, Pl)}
+    assert sites == set(SERVED_SITE_BUCKETS), sorted(sites)
+    monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset((B, N) for B in e.dsa_cp_fuse_rows))
+    for (B, C), (lvl, sched, (crit, blk)) in SERVED_SITE_BUCKETS.items():
+        Pl = pl[(B, C)]
+        assert dsa._fuse_level(4, dsa.cp_select_uses_kernel(B, Pl, cp), B, N, Pl) == lvl, (B, C)
+        assert SR.SCHED_R2_AT.get((B, Pl), {}) == sched, (B, C)
+        assert lvl == 4 and crit > 0 and blk > 0, (B, C)
+    assert set(SR.SCHED_R2_AT) == {(B, pl[(B, C)]) for (B, C), (_, s, _) in SERVED_SITE_BUCKETS.items() if s}
+
+
 if __name__ == "__main__":
     for nm in sys.argv[1:]:
         t0 = time.time()
-        if nm.startswith("lv3:"):  # lv3:<B>:<C>:<kind>
+        if nm.startswith("r2:"):  # r2:<R2_CASES name>
+            r = run_cc_r2(*R2_CASES[nm.split(":", 1)[1]])["ok"]
+        elif nm.startswith("lv4:"):  # lv4:<B>:<C>:<kind>
+            _, b_, c_, k_ = nm.split(":")
+            r = run_cp_decode_levels(int(c_), int(b_), k_, levels=(3, 4))
+        elif nm.startswith("lv3:"):  # lv3:<B>:<C>:<kind>
             _, b_, c_, k_ = nm.split(":")
             r = run_cp_decode_levels(int(c_), int(b_), k_)
         elif nm.startswith("cc:"):  # cc:<case>[:chunk]

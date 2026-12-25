@@ -1363,9 +1363,9 @@ l64 engine uses this kernel at R > 1, and the production kernel at R 1, where th
 ## CP decode site fusion (issue #21 item 2, `Profile.dsa_cp_fuse`)
 
 A profile setting: `Profile.dsa_cp_fuse` -> `EngineConfig.dsa_cp_fuse` -> `dsa.set_cp_fuse` (the Engine, beside
-`ARENA_CP`). Level 2 on AGENTX_C1 and AGENTX_UC_C1, 3 on the P/D decode pool AGENTX_UC_C32_PD_D, 0 on every other
-profile. It applies to one-request `cp_decode` calls on the select kernels (B == n, `_fuse_level`): the C1 solo verify
-step's 14 CP-8 DSA sites (11 verify layers + 3 MTP draft passes; B 4, n 4, Hl 8). It also applies to the profile's
+`ARENA_CP`). Level 2 on AGENTX_C1 and AGENTX_UC_C1, 3 on the P/D decode pool AGENTX_UC_C32_PD_D, 4 on
+AGENTX_UC_C64_PD_D, 0 on every other profile. It applies to one-request `cp_decode` calls on the select kernels
+(B == n, `_fuse_level`): the C1 solo verify step's 14 CP-8 DSA sites (11 verify layers + 3 MTP draft passes; B 4, n 4, Hl 8). It also applies to the profile's
 multi-request verify blocks (`Profile.dsa_cp_fuse_rows`, glm-agentx-uc-c32 plan 9: PD_D's 16- and 24-row blocks of 4 /
 6 requests x 4 rows), only where the scores run in the kernel (Pl >= 8192) and at level 2 or 3. Every other call, and
 every call at level 0, traces the unfused site's ops unchanged, and the fused kernels are registered only at a level
@@ -1429,6 +1429,199 @@ bitwise where the scores stay in torch, rel <= TOL with them in the kernel).
 
 Not measured on device: the real CP-8 collectives (the fusion changes none), a served C1 run, level 2's selection on
 real text at near-ties (the kernel's scores differ from the compiled torch scores by fp32 summation order).
+
+## The one-program CP decode site, re-pipelined (glm-agentx-uc-c32 plan 53, `dsa_cp_fuse` 4)
+
+Level 3 (plan 40: `dsa_cp_site_nki.cp_site_cc_tkg`) runs each multi-request CP decode site of AGENTX_UC_C32_PD_D as one
+NKI program. Its CPU perf-sim is VectorE-bound (24 x 786k: 808.7 us per LNC2 program, VectorE busy 638.8), with three
+losses in the per-request part: each merge's first VectorE instruction waits on its all-gather and stalls the next
+request's selection behind it (VectorE runs in program order); each row pair's gathers, transposes and logits wait for
+the merge although only the mask needs keep; and all 8 TP ranks merge all 4 rows of every request.
+
+Level 4 (`cp_site_cc_r2_tkg`, impl rev p53s1.1; the module docstring has the contract) keeps level 3's instructions
+and changes the schedule and the merge:
+- L1: the attention prefix (`_at_pre`: gathers by sel, q^T, tail logits, lat^T transposes, the selection logits copied
+  out of PSUM unmasked) runs after the request's local selection, the suffix (`_at_post`: keep, the mask by ScalarE
+  activation(copy, bias), softmax, P x lat) after its merge;
+- L2: a merge is emitted 6 scheduler rounds after its all-gather;
+- L4: rank r merges row r & 3 only (a static one-hot), and a second in-kernel TP8 all-gather (1.5 KiB per program)
+  shares (the k-th's bits, the tie threshold, small); each rank applies them to its own 512 candidates per row.
+No loop, no runtime trip count, TP8 collectives only (3 -> 6 per program at 24 rows, 2 -> 4 at 16), no new DMA form.
+The k-th travels as int32 bits by bitvec ops, DMA and the collective only (an int -> int copy goes through the fp32
+ALU: NOTES.md round 14).
+
+Exactness: sel, the candidates, keep and stats are bitwise level 3's. o_lat is bitwise wherever the rank holds a live
+key. It differs only on dead cells (no live key on that rank for the row: L1 gathers a dropped candidate's own row
+where level 3 gathers pb), whose stats -max is 1e30, so `_cp_combine` weights them by exactly 0. The site's o after the
+combine is bitwise level 3's on every rank. NKI multi-rank simulator, 8 ranks with every in-kernel all-gather
+(`test_dsa_cp_site.py` R2_CASES): bitwise at 24 x 131k (six input kinds), 16 x 262k (base, short), 24 x 262k (base,
+cross-rank ties, dead rows), 16 x 262k cross-rank ties, 24 x 786k and 24 x 1M (base, cross-rank ties, dead rows),
+16 x 786k, 16 x 1M.
+
+CPU perf-sim of the served build (us per LNC2 program; `SCHED_R2`: SCHED + fly 4, pre_par 1 / pre 2, me_delay 6,
+planner-site10's best of 22 schedules at 24 x 786k; pre_par 2 / pre 1 at 16 x 524k and 16 x 1M; fly 3 at 24 x 786k
+and 24 x 1M, the SBUF trim and the bucket scan below, where fly 4 gave 673.9 and 790.5):
+
+| B x C | level 3 | level 4 | saved | x 14 sites |
+|---|---|---|---|---|
+| 24 x 262k | 656.6 | 515.6 | 141.0 | 1.97 ms |
+| 24 x 524k | 718.5 | 585.0 | 133.5 | 1.87 ms |
+| 24 x 786k | 808.7 | 695.7 | 113.0 | 1.58 ms |
+| 24 x 1M | 892.7 | 791.6 | 101.1 | 1.42 ms |
+| 16 x 262k | 480.8 | 343.8 | 137.0 | 1.92 ms |
+| 16 x 524k | 542.4 | 405.3 | 137.1 | 1.92 ms |
+| 16 x 786k | 594.7 | 493.7 | 101.0 | 1.41 ms |
+| 16 x 1M | 664.2 | 576.8 | 87.4 | 1.22 ms |
+
+Start-up self-test at level 4: `dsa_cp_site_r2_b<B>_<C>` at plan 40's site shapes (16 / 24 rows x 262k / 1M) and at
+every shape whose schedule is an exception (`SCHED_R2_AT`: 16 x 524k, 24 x 786k; 16 x 1M and 24 x 1M are plan 40's), so
+each served schedule is checked (deep, cross-rank ties, equal = dead rows), on every rank: cp_decode's o at level 4 vs
+3 bit for bit, and the two site kernels' debug outputs (sel, cand, keep, stats, scores bit for bit; o_lat bit for bit
+on every live cell). Plan 40's level 3 vs 2 cases stay.
+
+In-situ ladder (`bench/pd_fuse_ladder.py --ab f3f4`, j123, fly 4 at every shape, ABBA, 8 rounds, 20 iterations per
+visit; median level 3 - level 4 per verify iteration): 24 x 786k 1.121 ms, 16 x 262k 1.773, 24 x 262k 1.677,
+16 x 786k 0.962 (sum 5.533 ms; the A/A control at 24 x 786k 0.171); greedy ids equal at every shape; GO.
+
+The SBUF trim (24 x 786k, fly 3). With fly 4 the site holds 2 x fly = 8 gather buffers (level 3: 6) and up to fly
+held fp32 logits tiles, about 40 KiB per partition more than level 3, and at 24 x 786k the kernel needed the SB
+allocator's second pass (170 unsafe locations). In the served decode regions the XLA tensors
+around it then spilled on nc01. Fly 3 at that shape compiles in one pass. The kernel alone is slower (673.9 -> 695.7
+us; se_par 2 instead kept the second pass, 694.3), but the regions gain. Region-level perf-sim at 24 x 786k
+(profiler-p53's block_gate: the served PD_D verify iteration's D blocks and MTP passes, `--enable-perf-sim`; us on
+the critical core; per verify iteration = 10 DKKK + DK + MTP):
+
+| region | level 3 | fly 4 | fly 3 | XLA SB spills nc00 / nc01: l3, fly 4, fly 3 |
+|---|---|---|---|---|
+| DKKK | 3178.2 | 3111.5 | 3045.3 | 0/0, 0/9, 0/0 |
+| DK | 2112.7 | 2007.1 | 1986.0 | 0/0, 0/6, 0/0 |
+| MTP | 6504.6 | 6114.7 | 6103.1 | 107/96, 112/101, 104/93 |
+| level 3 - level 4 per iteration | | 1.163 ms | 1.857 ms | |
+
+On DKKK's critical path (nc00) fly 3's site takes 51 us more than fly 4's, and the XLA ops 242 us less (220.5 vs
+462.1; level 3 204.1).
+
+The bucket scan (every site bucket of the decode pool; rules frozen before each bucket's data). At fly 4
+the kernel took the SB allocator's second pass at every served (B, Pl) (31 to 201 unsafe locations; level 3: one
+pass), and fly 3 removed it at each. Region-level perf-sim of each bucket, same flags (level 3 - level 4 ms per verify
+iteration, critical core / per-block max; "site blocks": the fly 4 -> fly 3 change in the static blocks that hold the
+site's instructions, per-block max). Fly 3 serves only where both compositions rise >= 0.2 ms over fly 4, the site's
+own blocks gain and the new XLA spills fall; level 4 serves a bucket only where both compositions are positive at
+its schedule (else level 3, E2's site):
+
+| B x C | fly 4 | fly 3 | site blocks | XLA spills at fly 4 vs level 3 (nc00/nc01) | served |
+|---|---|---|---|---|---|
+| 24 x 262k | 1.922 / 1.797 | 1.968 / 1.903 | -0.147 | none (MTP -3/-5) | level 4, fly 4 |
+| 24 x 384k | 0.170 / 0.266 | 1.353 / 1.286 | +0.004 | DKKK 6/6, DK 2/2, MTP +4/+3 | level 4, fly 3 |
+| 24 x 524k | 0.630 / 0.751 | 1.033 / 1.033 | -0.118 | DKKK 6/0, DK 5/0, MTP -2/+3 | level 4, fly 4 |
+| 24 x 640k | 0.488 / 0.404 | 1.280 / 1.305 | +0.235 | DKKK 6/6, DK 6/3, MTP 0/-4 | level 4, fly 3 |
+| 24 x 786k | 1.163 / 1.199 | 1.857 / 1.816 | +0.310 | DKKK 0/9, DK 0/6, MTP +5/+5 | level 4, fly 3 |
+| 24 x 896k | 0.660 / 0.832 | 2.078 / 2.087 | +0.279 | DKKK 7/7, DK 7/7, MTP +6/+6 | level 4, fly 3 |
+| 24 x 1M | -0.607 / -0.404 | 1.469 / 1.487 | +0.796 | DKKK 11/13, DK 8/11, MTP +27/+27 | level 4, fly 3 |
+| 16 x 262k | 1.570 / 1.590 | 1.698 / 1.689 | -0.189 | MTP +29/+9 | level 4, fly 4 |
+| 16 x 384k | 2.069 / 1.753 | - | - | MTP +6/+3 | level 4, fly 4 |
+| 16 x 524k | 1.613 / 1.643 | 1.556 / 1.230 | -0.346 | DKKK 0/6, DK 0/5, MTP +7/+3 | level 4, pre_par 2 / pre 1 |
+| 16 x 640k | 1.362 / 1.392 | - | - | DKKK 0/6, DK 0/6, MTP +2/-1 | level 4, fly 4 |
+| 16 x 786k | 1.142 / 1.172 | 1.392 / 1.004 | -0.051 | DKKK 0/6, DK 0/6, MTP +1/+3 | level 4, fly 4 |
+| 16 x 896k | 1.445 / 1.494 | 1.444 / 1.076 | +0.223 | DKKK 6/6, DK 6/6, MTP +5/+2 | level 4, fly 4 |
+| 16 x 1M | 1.044 / 1.064 | 1.404 / 1.007 | +0.057 | DKKK 0/6, DK 0/6, MTP +2/+2 | level 4, pre_par 2 / pre 1 |
+
+Where fly 3 raised only the critical-core composition (16 x 786k, 16 x 1M) the rise sat in K-layer blocks that hold
+no site (allocator side effects), and the per-block max fell. At 24 x 524k both rose, through the K-layer blocks
+returning to level 3's times (their summed |l4 - l3| 60.8 -> 1.2 us in DKKK), but the site's own blocks lost; the
+rule as frozen keeps fly 4 there. `test_dsa_cp_site.py::SERVED_SITE_BUCKETS` pins each bucket's served level and
+schedule to these numbers.
+
+## The CP decode combine as one NKI program (glm-agentx-uc-c32 plan 56, `Profile.dsa_cp_combine`)
+
+`_cp_combine` merges each CP decode site's 8 stripe partials: `lse_r = log(st[1]) - st[0]`, the TP8 all-gather `la`,
+`lse = max + log(sum_j exp(la_j - max))` in stripe order, `w = exp(lse_r - lse)`, `contrib = o.float() * w` permuted to
+`[cp, B, Hl, 512]` fp32, then the TP8 reduce-scatter. XLA lowers the merge to many small VectorE / ScalarE instructions
+with an HBM round trip per step: in the perf-sim of the served level-4 build, 68-73 us per site at 16 rows and 92-94 us
+at 24 sit between the site's last instruction and the reduce-scatter, on the iteration's serial chain (14 sites per
+verify iteration: 11 D layers + 3 MTP passes). With `dsa_cp_combine = "nki"` the merge, the weighting and the permuted
+fp32 store are one program (`dsa_cp_combine_nki.cp_combine_tkg`, impl rev p56s1.1; LNC2, program p owns destination
+stripes [p cp/2, (p + 1) cp/2), partition = (stripe, row)); the all-gather, `lse_r` and the reduce-scatter stay in
+torch. Level 0-2's stripe pieces go to the program as produced (no `torch.cat`).
+
+Served on AGENTX_UC_C64_PD_D only (glm-agentx-uc-c64 plan 5), and there only at the (verify rows, context bucket) pairs of
+`Profile.dsa_cp_combine_buckets` (`dsa.CP_COMBINE_BUCKETS`): the buckets where the CPU compile gate of the served
+regions (DKKK, DK, MTP) shows no NCC code and no kernel spill and perf-sim's whole verify iteration is not slower than
+with the XLA combine (the lead's ruling for plan 11, which replaced "XLA SB spills equal on both cores"); every other
+bucket traces the XLA ops. Served: 16 x 131k / 262k / 384k / 524k / 640k / 896k / 1M
+and 24 x 131k / 384k / 524k / 640k / 786k / 896k / 1M. 24 x 262k and 16 x 786k keep the XLA combine from the older rule,
+although perf-sim favors the program there too: DKKK gains 6 / 7 spilled XLA tensors on nc00 (identity / memset /
+minimum remat constants, ~1 KiB per partition). The program's footprint is not the cause (four footprints from 7 to 12
+KiB per partition give the identical 6): plan 53's site fills nc00 to 228,352 of its 229,376 SBUF bytes there, and with
+the XLA combine's 5 hoisted constants gone the HLO renumbers by one, which reorders the SB allocator's tie-breaks
+between equal-priority memlocs, so its forward pass fails on a site memloc and the coloring fallback spills.
+
+Exactness: the program issues XLA's operations in XLA's order and fp32 (VectorE max, subtract, adds in stripe order,
+multiply; ScalarE Exp / Ln with scale 1.0 and a zero bias), and every served region of both arms loads the same ACT
+table set for ln and exp (natural_log_exp_and_others). BIRSim of the compiled program vs the compiled XLA combine
+(trn2 LNC2, table-accurate ACT): bit for bit on 5,242,880 of 5,242,880 elements (16 / 24 rows, one piece and level 0's
+pieces, two seeds; zero weights, ties, all-equal rows, exp underflow to denormals, signed zeros); the NKI simulator is
+bit for bit a numpy fp32 mirror of the XLA ops (`tests/test_dsa_cp_combine.py`).
+
+Start-up self-test `dsa_cp_combine_b<B>_l<level>` (16 / 24 rows x levels 0, 3, 4; each at the smallest served bucket of
+its form, else the form's smallest; deep, cross-rank ties, all-equal, short rows), every rank: cp_decode's o and o_lat
+with the program vs the XLA combine bit for bit, else both are printed and the start-up fails.
+
+CPU compile gate and region-level perf-sim with the program at the bucket (block_gate's method on E2 + plan 53
+against fbed4a0e; ms per verify iteration = 10 DKKK + 1 DK + 1 MTP region, critical core / per-block max; SB spills
+DKKK / DK / MTP as nc00 nc01). The served build traces fbed4a0e's graphs at its XLA buckets (24 x 262k and 16 x 786k
+compile to the control's to the ns) and the program's at its served ones (24 x 786k: b50ecfee's to the ns):
+
+| B x C | level | SB spills vs fbed4a0e | program vs XLA, ms per iteration | served |
+|---|---|---|---|---|
+| 24 x 262k | 4 | **6 0 / 0 0 / 105 93** (control 0 0 / 0 0 / 105 93) | +0.487 / +0.626 | xla |
+| 24 x 131k | 0 | equal (0 0 / 0 0 / 73 76) | +0.314 / +0.314 | nki |
+| 24 x 384k | 4, fly 3 | equal (0 0 / 0 0 / 106 95) | +1.117 / +1.096 | nki |
+| 24 x 524k | 4 | equal (6 0 / 5 0 / 108 97) | +0.950 / +0.925 | nki |
+| 24 x 640k | 4, fly 3 | equal (0 0 / 0 0 / 101 87) | +1.259 / +1.368 | nki |
+| 24 x 786k | 4, fly 4 | equal (0 9 / 0 6 / 112 101) | +1.616 / +1.176 | - |
+| 24 x 786k | 4, fly 3 (served) | equal (0 0 / 0 0 / 104 93) | +1.176 / +1.278 | nki |
+| 24 x 896k | 4, fly 3 | equal (0 0 / 0 0 / 103 92) | +1.191 / +1.170 | nki |
+| 24 x 1M | 4, fly 3 | equal (0 0 / 0 0 / 111 100) | +1.153 / +1.284 | nki |
+| 16 x 131k | 0 | equal (0 0 / 0 0 / 81 80) | +0.249 / +0.249 | nki |
+| 16 x 262k | 4 | equal (0 0 / 0 0 / 114 84) | +0.688 / +0.666 | nki |
+| 16 x 384k | 4 | equal (0 0 / 0 0 / 115 85) | +0.428 / +0.739 | nki |
+| 16 x 524k | 4 | equal (0 6 / 0 5 / 116 86) | +0.587 / +0.587 | nki |
+| 16 x 640k | 4 | equal (0 6 / 0 6 / 111 82) | +0.691 / +0.691 | nki |
+| 16 x 786k | 4 | **7 6 / 0 6 / 116 87** (control 0 6 / 0 6 / 116 87) | +1.040 / +1.040 | xla |
+| 16 x 896k | 4 | equal (6 6 / 6 6 / 116 86) | +0.793 / +0.792 | nki |
+| 16 x 1M | 4 | equal (0 6 / 0 6 / 116 86) | +0.824 / +0.824 | nki |
+
+With the vocab-parallel LM head (plan 6) merged, the draft region (MTP) is another graph and its spills differ at nine
+served buckets, so those were priced again on the merged tree (SIMULATED: perf-sim, ms per verify iteration as above,
+critical core / per-block max; no NCC code and no kernel spill at any bucket; DKKK's and DK's spills equal at the nine):
+
+| B x C | MTP SB spills nc00 nc01, program (XLA combine) | program vs XLA, ms per iteration | served |
+|---|---|---|---|
+| 24 x 131k | equal (67 84) | not priced | nki |
+| 24 x 262k | 104 93 (both builds) | - | xla |
+| 24 x 384k | 107 104 (xla 105 92) | +1.184 / +1.163 | nki |
+| 24 x 524k | 111 101 (xla 111 97) | +0.986 / +0.961 | nki |
+| 24 x 640k | equal (111 100) | not priced | nki |
+| 24 x 786k | 110 100 (xla 108 96) | +1.164 / +1.267 | nki |
+| 24 x 896k | 107 100 (xla 103 100) | +1.213 / +1.206 | nki |
+| 24 x 1M | 103 95 (xla 99 91) | +1.158 / +1.297 | nki |
+| 16 x 131k | equal (63 61) | not priced | nki |
+| 16 x 262k | equal (117 86) | not priced | nki |
+| 16 x 384k | equal (114 84) | not priced | nki |
+| 16 x 524k | 117 87 (xla 117 91) | +0.569 / +0.569 | nki |
+| 16 x 640k | 117 87 (xla 116 87) | +0.696 / +0.696 | nki |
+| 16 x 786k | 118 88 (both builds) | - | xla |
+| 16 x 896k | 117 87 (xla 115 87) | +0.774 / +0.773 | nki |
+| 16 x 1M | 120 87 (xla 119 87) | +0.778 / +0.778 | nki |
+
+At level 0 (131k) the program takes the decode calls' 4-row pieces as produced (no `torch.cat`, 4x its input DMAs):
++17.9 us per DKKK / DK region and +51.7 us per MTP region at 16 x 131k, where planner-crit11's prototype (the pieces
+concatenated first, one piece to the program) read +30.3 / +30.3 / +40.3 us (+0.374 ms per iteration against this
+form's +0.249).
+
+Device (j11, `bench/pd_fuse_ladder.py --ab c64p5`: level 3 + XLA combine vs the profile), ms saved per iteration:
+3.81 at 24 x 786k (region-level perf-sim +3.033 / +3.094), 2.19 at 24 x 524k, 2.83 at 16 x 262k, 0.94 at 16 x 786k.
 
 ## Whole-block T 512 chunks for the row-packed union form (glm-agentx-uc-c32 plan 1)
 
