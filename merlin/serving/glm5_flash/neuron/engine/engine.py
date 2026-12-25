@@ -341,8 +341,8 @@ def _cp_coll():
 
 
 def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None, hc=None,
-              base=None, nrow: int = 1, drows=None):
-    """hc: as `_attn_kda_decode` (plan 5, decode only).
+              base=None, nrow: int = 1, drows=None, end=None):
+    """hc: as `_attn_kda_decode` (plan 5, decode only). end: `dsa.valid_end_pos` (an arena prefill).
     base (AgentX stage 0, EngineConfig.arena_tokens): int32 [B] arena offsets of the rows' requests: the caches are the
     layer's token arena (lat, ik / ig = the slots' ik / ig rings, pk) and the op is `dsa.arena_forward` (nrow: decode
     rows per request, the verify block); None: the per-slot caches and `dsa.dsa_forward`.
@@ -364,14 +364,14 @@ def _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix,
     if base is not None:
         part = dsa.arena_forward(h.view(B, T, -1), w["attn"], lat, pk, ik, ig, slots, base, start, n_valid, Cb,
                                  n=nrow, own_rows=own_rows, mask_gather=None if own_rows is None else _tp_gather,
-                                 coll=_cp_coll())
+                                 coll=_cp_coll(), **({} if end is None else {"end": end}))
     else:
         part = dsa.dsa_forward(h.view(B, T, -1), w["attn"], lat, ik, ig, slots, start, n_valid, Cb, pk=pk,
                                own_rows=own_rows, mask_gather=None if own_rows is None else _tp_gather)
     return _rs(part.reshape(B * T, -1), "tp"), cf
 
 
-def _ar(base, nrow: int = 1, drows=None) -> dict:
+def _ar(base, nrow: int = 1, drows=None, end=None) -> dict:
     """AgentX stage 0: `_attn_dsa`'s arena keywords, only with an arena (the per-slot call keeps its signature);
     uc-c1 plan 4: drows when given, and (glm-8k1k-c1 plan 2) only with an arena. On the per-slot caches the solo
     verify elides its KDA sites only: `dsa.dsa_forward`'s decode kernel (K1) rounds a row's softmax denominators by the
@@ -379,7 +379,7 @@ def _ar(base, nrow: int = 1, drows=None) -> dict:
     decode attention"), so the DSA sites keep every row and the live rows stay bitwise the full form's."""
     if base is None:
         return {}
-    out = {"base": base, "nrow": nrow}
+    out = {"base": base, "nrow": nrow, **({} if end is None else {"end": end})}
     if drows is not None:
         out["drows"] = drows
     return out
@@ -444,9 +444,9 @@ def r_attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mi
     return _attn_kda_prefill(streams, w, conv_pool, ssm_pool, slot, start, n_valid, mix, eps)
 
 
-def r_attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None, base=None):
-    """Prefill split (plan 3): the DSA attention block alone -> (y, cf)."""
-    return _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base))
+def r_attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None,
+               base=None, end=None):  # prefill split (plan 3): the DSA attention block alone -> (y, cf)
+    return _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base, end=end))
 
 
 def r_ffn(streams, y, cf, w, mix, eps, impl, own_route=False, keep_own=None):
@@ -475,16 +475,16 @@ def r_attn_kda_prefill_mhc2(y_prev, s_prev, cf_prev, w, conv_pool, ssm_pool, slo
 
 
 def r_attn_dsa_mhc2(y_prev, s_prev, cf_prev, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps,
-                    own_rows=None, base=None):
+                    own_rows=None, base=None, end=None):
     """Plan 27: the previous layer's FFN hc_post, the DSA attention block, the FFN's leading mHC -> (s2, hn, cf2)."""
     streams = mhc.hc_post_cf(y_prev, s_prev, cf_prev)
-    y, cf = _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base))
+    y, cf = _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base, end=end))
     return _ffn_pre(streams, y, cf, w, mix, eps)
 
 
-def r_attn_dsa_mhc(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None, base=None):
-    """Plan 27, first layer (DSA form, unused by GLM-5.3-Flash whose layer 0 is KDA): attention + leading mHC."""
-    y, cf = _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base))
+def r_attn_dsa_mhc(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows=None,
+                   base=None, end=None):  # plan 27, a first DSA layer (GLM-5.3-Flash has none): attention + leading mHC
+    y, cf = _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows, **_ar(base, end=end))
     return _ffn_pre(streams, y, cf, w, mix, eps)
 
 
@@ -512,9 +512,9 @@ def r_layer_kda_decode(streams, w, conv_pool, ssm_pool, slots, mix, eps, impl, k
 
 
 def r_layer_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, impl, keep_all=None,
-                own_rows=None, base=None, nrow: int = 1):
+                own_rows=None, base=None, nrow: int = 1, end=None):
     y, cf = _attn_dsa(streams, w, lat, ik, ig, pk, slots, start, n_valid, B, T, Cb, mix, eps, own_rows,
-                      **_ar(base, nrow))
+                      **_ar(base, nrow, end=end))
     return _ffn(streams, y, cf, w, mix, eps, impl, keep_all=keep_all)
 
 
@@ -1114,7 +1114,7 @@ class Engine:
                     y, cf = self._compiled("dsa_attn", r_attn_dsa)(
                         streams, w, self.lat[L], self.ik[L], self.ig[L], self.pk[L], meta["slots"], meta["start"],
                         meta["n_valid"], meta["B"], meta["T"], meta["C"], e.mix_dtype, eps, meta.get("own_rows"),
-                        meta.get("base"))
+                        meta.get("base"), meta.get("end"))
                 else:
                     y, cf = self._compiled("kda_prefill_attn", r_attn_kda_prefill)(
                         streams, w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"], e.mix_dtype,
@@ -1127,7 +1127,7 @@ class Engine:
                 streams = f(streams, w, self.lat[L], self.ik[L], self.ig[L], self.pk[L], meta["slots"], meta["start"],
                             meta["n_valid"], meta["B"], meta["T"], meta["C"], e.mix_dtype, eps, e.ffn_impl,
                             _keep(meta, "keep_all", w), meta.get("own_rows"), meta.get("base"),
-                            meta.get("nrow", 1))  # plan 17: None at decode (unchanged)
+                            meta.get("nrow", 1), meta.get("end"))  # plan 17: None at decode (unchanged)
             elif mode == "prefill":
                 f = self._compiled("kda_prefill", r_layer_kda_prefill)
                 streams = f(streams, w, self.conv[L], self.ssm[L], meta["slot0"], meta["start0"], meta["n0"],
@@ -1203,7 +1203,7 @@ class Engine:
             if self.cfg.is_dsa(L):
                 dsa_args = (w, self.lat[L], self.ik[L], self.ig[L], self.pk[L], meta["slots"], meta["start"],
                             meta["n_valid"], meta["B"], meta["T"], meta["C"], e.mix_dtype, eps, meta.get("own_rows"),
-                            meta.get("base"))
+                            meta.get("base"), meta.get("end"))
                 if prev is None:
                     s2, hn, cf2 = self._compiled("dsa_attn_mhc", r_attn_dsa_mhc)(streams, *dsa_args)
                 else:
@@ -1358,7 +1358,7 @@ class Engine:
                 "C": Cb, "slot0": self._i32([slot]), "start0": self._i32(start), "n0": self._i32(n)}
         if e.arena_tokens:  # AgentX stage 0: the chunk's request in the token arena (a chunk starts at a multiple of 4)
             assert start % 4 == 0 and base % (2048 * self.cp) == 0, (start, base, self.cp)
-            meta["base"] = self._i32([self.abase(base)])
+            meta.update(base=self._i32([self.abase(base)]), end=self._i32([self.last_pos(start, n, T)]))  # (plan 15)
         meta.update(self._prefill_keep(T, [len(it.ids) if it else 0 for it in items]))
         meta["own_rows"] = self._own_rows(T, Cb)
         xh = None
@@ -1739,3 +1739,12 @@ class Engine:
     def decode_step(self, batches: list[list[DecodeRow]]) -> list[list[int]]:
         """Per DP group a list of rows (one token each). Returns per group the greedy next tokens."""
         return self.collect(self.decode_launch(batches))
+
+    def last_pos(self, start: int, n: int, T: int) -> int:
+        """glm-agentx-uc-c64 plan 15: the last position a row of a T-row prefill chunk of n valid rows at `start` takes in
+        the DSA pool selection (`dsa.valid_end_pos`): the last valid row's. Every prefill step's graph takes it as an
+        input tensor. Start-up test and bench (service/selftest_pad.py): `start + T - 1` gives the padded rows their former
+        growing positions through the same graph."""
+        from ..ops import dsa
+
+        return dsa.valid_end(start, n)

@@ -95,8 +95,11 @@ fp32 already; the shared expert / dense FFN shard and the KDA / DSA o_proj GEMMs
 `.float()` directly after the F.linear, which neuronx-cc compiles as an fp32 GEMM output, Tick 10; no cast op around a
 collective), the world and TP reduce-scatters sum fp32 partials, and `hc_post` rounds once to bf16 after the sum. The
 embedding's reduce-scatter stays bf16 (one nonzero shard per token: exact). The world reduce-scatter's summation order
-differs by destination rank; in fp32 the rounded result no longer depends on it in practice (round 12's Probe:
-deterministic outputs, the isolation check's marginal prompt passes in every DP group, passkey misses 16 -> 10 of 256).
+differs by destination rank. Outputs are deterministic for one placement (round 12's Probe, with fp32 sums: the isolation
+check's marginal prompt passes in every DP group, passkey misses 16 -> 10 of 256), but the same chunk in different DP groups
+ends in KDA states that are not bit-equal, and a text can part there (glm-agentx-uc-c64 j45, j51). The prefill MoE layers'
+partials are BF16 since i15 plan 30, and so is their world sum. On equal inputs a MoE layer's sum
+differs between groups by about 6e-3, with fp32 sums throughout by 1.3e-7, and the runs part in both forms (j49).
 A startup self-test after warm-up requires bitwise-deterministic prefill and decode steps
 (`glmflash/service/selftest.py`, `run_determinism`).
 
