@@ -695,3 +695,19 @@ First round with on-device measurement by the implementer (SUPERVISOR_GUIDANCE-2
   at ctx 9216 / 8704 x 3 salts, synced per region with every staged index tensor read back and compared (no
   corruption), then async and the service warm-up. Arm a (one 16-row quad call): pipelined spec pair 86.8 ms, async 3
   iterations ~125 ms; arm b (two 8-row calls): 93.7 / ~138 ms. Served: arm a (one call).
+
+## Cross-core CoreBarrier before the write (glm-agentx-uc-c64 plan 14, 2026-12-24, neuronx-cc of SDK 2.33)
+
+- **Symptom (j25).** The k 2 decode pool's draft region reported "scatter/gather ... out-of-bound access" at `dsa.py`
+  arena_writes_cp's latent scatter from its first warm-up on, only on odd physical cores, on 31 of 32 ranks, not at every
+  launch. The runtime does not fail the launch; a later chain ended in nrta 1006.
+- **Cause.** The graph's indices are right (tests/test_arena_write_bounds.py, k 1 to 3). The chained pass's positions and
+  arena bases are read by both cores and by the site's NKI kernel, so the compiler keeps them in shared HBM: core 0
+  writes, a CoreBarrier, core 1 reads. In 7 of the 8 buckets (not 131,072) the front end emitted that barrier before
+  core 0's write (already in bir.json, before the back end), so core 1 used whatever was there. A stale value that is in
+  range gives no report: it writes another row or page of the MTP layer's arena.
+- **Fix.** `spec_vp.rows3`: the same values by concatenation, not a select. A product with the mask column, or the select
+  moved ahead of pass 1, compiled to the same wrong order.
+- **Check.** `bench/barrier_scan.py`, run by bench/block_gate.py on every module (loop bodies and exact elements since
+  its second version). Nothing at start-up sees this: the self-test runs kernels, not this region. Any new region that
+  computes an index and uses it on both cores needs the gate.

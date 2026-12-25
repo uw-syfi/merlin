@@ -2201,7 +2201,7 @@ def _cp_select_rows_ok(B: int) -> bool:
     return 0 < B <= CP_SELECT_MAX_ROWS and (B % 2 == 0 or B <= CP_SELECT_MAX_ROWS // 2)
 
 
-def cp_select_row_chunks(B: int) -> tuple[tuple[int, int], ...]:
+def cp_select_row_chunks(B: int, n: int = 1) -> tuple[tuple[int, int], ...]:
     """glm-agentx-uc-c32 plan 11 (static): the select kernels' calls [i, j) of a B-row `cp_decode` site: one call of B
     rows up to CP_SELECT_MAX_ROWS, else chunks of CP_SELECT_MAX_ROWS rows and the remainder (an odd remainder above half
     the cap ends in a one-row call). Exact row for row: a row's local selection reads only its own scores, base and
@@ -2210,7 +2210,7 @@ def cp_select_row_chunks(B: int) -> tuple[tuple[int, int], ...]:
         return ((0, B),) if B > 0 else ()
     out, i = [], 0
     while i < B:
-        j = min(B, i + CP_SELECT_MAX_ROWS)
+        j = min(B, i + (CP_SELECT_MAX_ROWS if n != 3 else 12))  # (3-row requests: whole ones, 24 rows = 12 + 12)
         if not _cp_select_rows_ok(j - i):
             j -= 1  # an odd remainder in (cap / 2, cap): its last row in a call of its own
         out.append((i, j))
@@ -2504,7 +2504,7 @@ def _fuse_level(fuse: int | None, kern: bool, B: int, n: int, Pl: int = 0) -> in
     if B == n:
         return min(lvl, 2)  # plan 40: levels 3 / 4 are the multi-request site's; a solo block runs level 2
     if lvl >= 2 and (B, n) in CP_FUSE_ROWS and _qk_ok(B, n, Pl):
-        return min(lvl, 4) if lvl >= 3 and _site_ok(B, n, Pl) else 2  # plan 40 step 2 / plan 53: where level 2 runs
+        return min(lvl, 4) if lvl >= 3 and (_site_ok(B, n, Pl) or _site_n2_ok(lvl, B, n, Pl)) else 2  # plan 40 / 53
     return 0
 
 
@@ -2702,8 +2702,8 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
         if B == n:  # one request (issue #21's solo block: the parent revision's gather)
             pkc = arena_pk_ctx(pk, pbase_tok[:1], Pl)  # [1, Pl, 128] bf16
         else:  # plan 9: request j's keys for its rows j n .. j n + n - 1
-            pkc = arena_pk_ctx(pk, pbase_tok.view(B // n, n)[:, 0], Pl)  # [R, Pl, 128] bf16, one per request
-        chunks = cp_select_row_chunks(B)  # plan 9 step 3: a call per <= 16-row chunk (24 rows: 16 + 8), whole requests
+            pkc = _pk_per_chunk(pk, pbase_tok, Pl, n) if CP_PK_SPLIT else arena_pk_ctx(pk, pbase_tok.view(B // n, n)[:, 0], Pl)
+        chunks = cp_select_row_chunks(B, n)  # plan 9 step 3: a call per <= 16-row chunk (16 + 8; n 3: 12 + 12)
         assert all(i % n == 0 and j % n == 0 for i, j in chunks), ("fused select chunks split a request", B, n, chunks)
         qb = q_idx.to(torch.bfloat16)
         outs = [_cp_select_call(2, *_row_chunk((qb, wts), i, j, B), pkc if (i, j) == (0, B) else pkc[i // n:j // n],
@@ -2721,7 +2721,7 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
         # floor(x / cp) form compiled but broke the selection on device (the oracle check)); plan 11: one call per
         # row chunk (`cp_select_row_chunks`: a single call up to 16 rows)
         outs = [_cp_select_call(0, *_row_chunk((sc, base_r, start), i, j, B), cp=cp, debug=int(debug))
-                for i, j in cp_select_row_chunks(B)]
+                for i, j in cp_select_row_chunks(B, n)]
         sel = _cat_rows([o[0] for o in outs] if debug else outs)
         lsel = _cat_rows([o[1] for o in outs]) > 0 if debug else None
     else:
@@ -2736,7 +2736,7 @@ def cp_decode(x2, q, q_idx, wts, w, lat, pk, base_r, start, C: int, n: int, ag, 
         # chunk's rows of every rank's candidates ([cp, rows, 2, 512], rank order: the kernel's layout at that B)
         outs = [_cp_select_call(1, g.reshape(-1) if (i, j) == (0, B) else g[:, i:j].reshape(-1),
                                 *_row_chunk((base_r,), i, j, B), cp=cp, debug=int(debug))
-                for i, j in cp_select_row_chunks(B)]
+                for i, j in cp_select_row_chunks(B, n)]
         keepf = _cat_rows([o[0] for o in outs] if debug else outs)
         keep = keepf > 0
         keep_all = _cat_rows([o[1] for o in outs]) > 0 if debug else None
@@ -3210,7 +3210,7 @@ def cp_site_kernels(level: int) -> None:
     engine registers exactly the kernels it did before)."""
     cp_site_kernel()
     if level >= 4:
-        cp_site_kernel_r2()
+        cp_site_kernels_l4()
 
 
 def cp_site_call_rev(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp: int, n: int, Pl: int, rev: int, debug: int):
@@ -3221,7 +3221,7 @@ def cp_site_call_rev(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, cp: int, 
     if _CP_SITE_OVERRIDE is not None:
         return _CP_SITE_OVERRIDE(q_idx, wts, pk_rows, base_r, start, qa, lat_rows, **({"rev": 2} if rev == 2 else {}),
                                  **kw)
-    k = _CP_SITE_KERNEL if rev == 1 else _CP_SITE_KERNEL_R2
+    k = _CP_SITE_KERNEL if rev == 1 else {2: _CP_SITE_KERNEL_R2N2, 3: _CP_SITE_KERNEL_R2N3}.get(n, _CP_SITE_KERNEL_R2)
     if k is None:
         raise RuntimeError(f"dsa_cp_fuse {2 + rev} needs the site kernel (nki / libtorch_neuronx_lite) and "
                            "`set_cp_fuse` before tracing")
@@ -3347,6 +3347,93 @@ def set_cp_combine_of(ecfg, cp: int) -> None:
     on = cp > 1
     set_cp_combine((getattr(ecfg, "dsa_cp_combine", "xla") or "xla") if on else "xla",
                    tuple(getattr(ecfg, "dsa_cp_combine_buckets", ()) or ()) if on else ())
+
+
+# glm-agentx-uc-c64 plan 1 (at the end of the file on purpose: a graph's compile-cache key covers its ops' source lines,
+# so no line above moves): level 2's pooled-key gather per select row chunk, off in every profile (`set_cp_pk_split`)
+CP_PK_SPLIT = False
+
+
+def set_cp_pk_split(on: bool) -> bool:
+    """Set CP_PK_SPLIT -> the previous value (a traced graph is guarded on it). On: at level 2 a block of several select
+    row chunks (24 rows: 16 + 8) gathers each chunk's requests' pooled keys on their own (`_PkChunks`) instead of
+    slicing one gather of every request's: the same values; at 12 requests and Pl 12288 neuronx-cc lays the one gather
+    out with ~7000 more instructions."""
+    global CP_PK_SPLIT
+    prev, CP_PK_SPLIT = CP_PK_SPLIT, bool(on)
+    return prev
+
+
+class _PkChunks:
+    """`cp_decode`'s pooled keys, one gather per select row chunk: `[i:j]` = the chunk whose requests are [i, j)."""
+
+    def __init__(self, t: dict):
+        self.t = t
+
+    def __getitem__(self, s):
+        return self.t[s.start]
+
+
+def _pk_per_chunk(pk, pbase_tok, Pl: int, n: int):
+    """pbase_tok [B]: the rows' requests' first tokens. One select call for every row: the one gather, unchanged."""
+    B = pbase_tok.shape[0]
+    pb0 = pbase_tok.view(B // n, n)[:, 0]
+    chunks = cp_select_row_chunks(B, n)
+    if len(chunks) == 1:
+        return arena_pk_ctx(pk, pb0, Pl)
+    return _PkChunks({i // n: arena_pk_ctx(pk, pb0[i // n:j // n], Pl) for i, j in chunks})
+
+
+# glm-agentx-uc-c64 plan 1 step 2a: level 4's site at 2 verify rows per request (MTP k 1): `dsa_cp_site_r2n2_nki`. Its
+# kernel is built only for an engine whose fused rows hold 2-row blocks (CP_FUSE_ROWS), so every other engine registers
+# the kernels it did before. No profile serves it.
+_CP_SITE_KERNEL_R2N2 = None
+
+
+def cp_site_kernels_l4() -> None:
+    """Level 4's sites for the fused row blocks: plan 53's (4 rows per request, always, as before), then the 2-row
+    one."""
+    global _CP_SITE_KERNEL_R2N2
+    cp_site_kernel_r2(), cp_site_kernel_r2n3()
+    if _CP_SITE_KERNEL_R2N2 is None and any(n == 2 for _, n in CP_FUSE_ROWS):
+        try:
+            import nki
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from . import dsa_cp_site_r2n2_nki as SK
+        except ImportError:
+            return
+        _CP_SITE_KERNEL_R2N2 = wrap_nki(nki.jit(SK.cp_site_cc_r2n2_tkg))
+
+
+def _site_n2_ok(lvl: int, B: int, n: int, Pl: int) -> bool:
+    """Static: can the 2-row level-4 site run this block? `_site_ok`'s limits, its requests paired into 4-row groups."""
+    return lvl >= 4 and n == 2 and _site_ok(B, 4, Pl) or _site_n3_ok(lvl, B, n, Pl)  # plan 14: or the 3-row site
+
+
+# glm-agentx-uc-c64 plan 14: level 4's site at 3 verify rows per request (MTP k 2): `dsa_cp_site_r2n3_nki`, built only
+# for an engine whose fused rows hold 3-row blocks.
+_CP_SITE_KERNEL_R2N3 = None
+
+
+def cp_site_kernel_r2n3() -> None:
+    """Build the 3-row site's caller if CP_FUSE_ROWS has 3-row blocks (once; None without nki)."""
+    global _CP_SITE_KERNEL_R2N3
+    if _CP_SITE_KERNEL_R2N3 is None and any(n == 3 for _, n in CP_FUSE_ROWS):
+        try:
+            import nki
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from . import dsa_cp_site_r2n3_nki as SK
+        except ImportError:
+            return
+        _CP_SITE_KERNEL_R2N3 = wrap_nki(nki.jit(SK.cp_site_cc_r2n3_tkg))
+
+
+def _site_n3_ok(lvl: int, B: int, n: int, Pl: int) -> bool:
+    """Static: can the 3-row level-4 site run this block? `_site_ok`'s limits, whole requests and whole 4-row groups in
+    each program (B a multiple of 24)."""
+    return lvl >= 4 and n == 3 and B % 24 == 0 and _site_ok(B, 4, Pl)
 
 
 def valid_end(start: int, n: int) -> int:

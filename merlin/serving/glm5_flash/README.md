@@ -15,7 +15,7 @@ Self-contained AWS Trainium2 (`trn2.48xlarge`) serving stack for **GLM-5.3-Flash
   - CP-8 striped DSA token arena supporting up to 1M context (`AGENTX_UC_C32`, `AGENTX_UC_C1`).
   - Page-aligned KDA snapshot prefix cache (`prefix_cache.py`) with a **host-DRAM spill tier** (`host_tier_gb`) for high-concurrency reuse.
   - **8P:8D prefill/decode disaggregation** for AgentX C32: `AGENTX_UC_C32` is two 32-core pools (`Profile.pd`).
-    - `AGENTX_UC_C64` serves the same two pools at `bench_concurrency` 64 (task `glm-agentx-uc-c64`).
+    - `AGENTX_UC_C64` serves the same layout at `bench_concurrency` 64 on pools of its own at MTP k = 2, 8 decode seats per DP group (task `glm-agentx-uc-c64`); `AGENTX_UC_C64_K1` keeps k = 1 and 12 seats, `AGENTX_UC_C64_K3` k = 3 and 6 seats.
     - The prefill pool `AGENTX_UC_C32_PD_P` (chips 0-7) holds the prefix cache, with one pool-wide host tier (`host_pool_gb`).
     - The decode pool `AGENTX_UC_C32_PD_D` (chips 8-15) runs the 16- / 24-row MTP verify. It admits by EASY backfilling (`decode_admit`), fuses its CP decode sites at level 3 and serves the item-local M-96 MoE.
     - Each request's arena pages, indexer rings and KDA state move bit for bit between the pools through host shared memory: a threaded, fail-closed export and a streamed import (`pd_router.py`, `pd_sched.py`, `pd_xfer.py`, `pd_handoff.py`; start-up self-test codes 123-125).

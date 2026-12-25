@@ -98,6 +98,8 @@ import time
 from pathlib import Path
 
 from merlin.serving.glm5_flash.bench import deep_premium_probe as DP
+from merlin.serving.glm5_flash.bench.oob_watch import OobWatch
+from merlin.serving.glm5_flash.bench.oob_watch import text as oob_text
 
 MOD = "merlin.serving.glm5_flash.bench.pd_fuse_ladder"
 ROOT = DP.ROOT
@@ -313,6 +315,7 @@ def spawn(a, out: Path, comm_port: int) -> dict:
     port = DP._free_port()
     procs, logs = [], []
     cores = DP._cores(a.world)
+    extra = a.extra_argv if hasattr(a, "extra_argv") else ("--ab", a.ab, "--go-ms", str(a.go_ms))
     for r, core in enumerate(cores):
         env = dict(os.environ)
         env.update(GLM_PROFILE=PROFILE, NEURON_RT_NUM_CORES="1", NEURON_RT_VISIBLE_CORES=str(core), RANK=str(r),
@@ -330,7 +333,7 @@ def spawn(a, out: Path, comm_port: int) -> dict:
         argv = [sys.executable, "-m", MOD, "--worker", "--out", str(out), "--rank", str(r), "--world", str(a.world),
                 "--port", str(port), "--t0", str(a.t0), "--time-end-s", str(a.time_end_s), "--rounds", str(a.rounds),
                 "--max-rounds", str(a.max_rounds), "--gate-line", str(a.gate_line), "--gate-max-wait-s",
-                str(a.gate_max_wait_s), "--ab", a.ab, "--go-ms", str(a.go_ms)]
+                str(a.gate_max_wait_s), *extra]
         with open(lp, "wb") as fh:
             procs.append(subprocess.Popen(argv, env=env, cwd=wd, stdin=subprocess.DEVNULL, stdout=fh,
                                           stderr=subprocess.STDOUT))
@@ -339,6 +342,7 @@ def spawn(a, out: Path, comm_port: int) -> dict:
             f"{comm_port}, NEURON_RT_EXEC_TIMEOUT {os.environ.get('NEURON_RT_EXEC_TIMEOUT', '3600 (default)')})")
     t0 = last = time.time()
     sizes, stopped, failed_at, echo_at, warm = None, None, None, 0, None
+    watch, phase, oob = OobWatch(logs), None, None
     while any(p.poll() is None for p in procs):
         time.sleep(2)
         s = [lp.stat().st_size if lp.exists() else 0 for lp in logs]
@@ -349,12 +353,18 @@ def spawn(a, out: Path, comm_port: int) -> dict:
             print(f"[{time.time() - DP.T0:8.1f}s] r0 {ln}", flush=True)
             if "WARM-BEGIN" in ln:
                 warm = (ln.split("WARM-BEGIN", 1)[1].strip(), time.time())
+                phase = f"warm-up {warm[0]}"
+            elif "timed phase" in ln:
+                phase = "the timed phase"
             elif "WARM-END" in ln:
                 warm = None
         bad = [r for r, p in enumerate(procs) if p.poll() not in (None, 0)]
         if bad and failed_at is None:
             failed_at = time.time()
-        if failed_at is not None and time.time() - failed_at > 120:
+        if watch.poll():
+            time.sleep(1)  # (the rest of the report)
+            stopped = oob_text(watch.poll(), phase)
+        elif failed_at is not None and time.time() - failed_at > 120:
             stopped = f"rank(s) {bad} exited non-zero"
         elif warm is not None and time.time() - warm[1] > a.warm_stall_s:
             stopped = f"warm-up stall: {warm[0]} pass 0 past {a.warm_stall_s:.0f} s (neuronx-cc: {DP.compiling()})"
@@ -370,6 +380,8 @@ def spawn(a, out: Path, comm_port: int) -> dict:
     rc = [p.wait() for p in procs]
     for ln in DP.echo_lines(logs[0], echo_at)[0]:
         print(f"[{time.time() - DP.T0:8.1f}s] r0 {ln}", flush=True)
+    hit = watch.poll()  # (also a report in the last seconds of a run that ended by itself)
+    oob = hit and oob_text(hit, phase)
     secs = round(time.time() - t0, 1)
     DP.say0(f"ranks done in {secs} s, rc {rc}{', STOPPED: ' + stopped if stopped else ''}")
     st_fail = []
@@ -378,7 +390,7 @@ def spawn(a, out: Path, comm_port: int) -> dict:
     if stopped or any(rc):
         for r in sorted(set([0] + [r for r, c in enumerate(rc) if c])):
             print(f"  rank {r} last lines:", *[f"\n    {ln}" for ln in DP._tail(logs[r])], flush=True)
-    return {"rc": rc, "stopped": stopped, "seconds": secs, "selftest_fail": st_fail[:40]}
+    return {"rc": rc, "stopped": stopped, "seconds": secs, "selftest_fail": st_fail[:40], "oob": oob}
 
 
 def launch(a) -> int:
@@ -413,6 +425,10 @@ def launch(a) -> int:
     DP.say0("health after: " + " ".join(f"neuron{d}=[{t}]" for d, t in h1.items())
             + f"; changed: {changed if changed else 'none'}")
     res = out / "result.json"
+    if run.get("oob"):  # plan 14 (j25): no number of this run counts
+        DP.say0(f"VERDICT INVALID: {run['oob']}")
+        (out / "oob.json").write_text(json.dumps(run["oob"], indent=1))
+        return 4
     if run["selftest_fail"]:
         DP.say0(f"VERDICT KILL (a startup self-test failed): {run['selftest_fail'][:6]}")
         (out / "selftest_fail.json").write_text(json.dumps(run["selftest_fail"], indent=1))
@@ -461,7 +477,8 @@ def visit_plan() -> list[tuple[int, int, tuple, str]]:
 
 def chain(eng, ecfg, B: int, C: int, xch) -> dict:
     """One fresh iteration, then ITERS pipelined ones in the served order (`dpool.timed_case`'s) -> the chain's time per
-    iteration (first launch to last read / (ITERS + 1)), the read-to-read median, the first fresh iteration."""
+    iteration (first launch to last read / (ITERS + 1)), the read-to-read median, the first fresh iteration, the blocks'
+    distinct acceptances over the chain."""
     from merlin.serving.glm5_flash.bench import dpool as DPL
 
     t1 = time.perf_counter()
@@ -474,21 +491,21 @@ def chain(eng, ecfg, B: int, C: int, xch) -> dict:
     try:
         t1 = time.perf_counter()
         h = eng.spec_launch(plan)
-        reads = []
+        reads, infos = [], []
         for _ in range(ITERS):
             h2 = eng.spec_launch(plan, h)
             xch(None)
-            eng.spec_read(h)
+            infos.append(eng.spec_read(h))
             reads.append(time.perf_counter())
             h = h2
-        eng.spec_read(h)
+        infos.append(eng.spec_read(h))
         reads.append(time.perf_counter())
     finally:
         gc.enable()
         gc.unfreeze()
     rr = [(reads[i] - reads[i - 1]) * 1e3 for i in range(1, len(reads))]
     return dict(chain_ms=round((reads[-1] - t1) * 1e3 / (ITERS + 1), 4), rr_med_ms=round(statistics.median(rr), 4),
-                fresh_ms=round(fresh, 3))
+                fresh_ms=round(fresh, 3), accepts=sorted({blk[0] for info in infos for grp in info for blk in grp}))
 
 
 def worker(a) -> None:

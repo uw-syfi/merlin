@@ -1821,3 +1821,102 @@ Not measured / limits:
 - On main (the port): no device run yet. The startup self-tests `dsa_t512_union` (T 512 at 262,144 flat and 1,048,576
   segmented) and `dsa_union_t` (T 2048 x 196,608, T 1024 x 262,144, row_tp 8) run every served variant of the three
   levers against the CPU fp32 reference.
+
+## Level 4's CP decode site at 2 rows per request (glm-agentx-uc-c64 plan 1; served on AGENTX_UC_C64_K1_PD_D only)
+
+`dsa_cp_site_r2n2_nki.cp_site_cc_r2n2_tkg`: two consecutive 2-row requests form one 4-row group and run level 4's 4-row
+program; only the score lane (each request's 2 rows against its own pooled keys) and the key-block row indices are new.
+CPU evidence only: `cp_decode`'s o bitwise level 2's on 8 simulated ranks (24 x 262k ties, 16 x 262k deep, 24 x 786k deep /
+ties, 24 x 262k and 16 x 786k equal, 24 x 384k ties, 24 x 1M deep).
+
+Region-level perf-sim of the decode pool's verify iteration at level 4 (`bench/block_gate.py`, arms k3l4 / k1l4;
+SIMULATED ms, static blocks on the critical core, loop bodies left out; use the differences only):
+
+| B x C | k 3 | k 1 | k 1 - k 3 | per-block max | k 1 schedule |
+|---|---|---|---|---|---|
+| 24 x 786k | 39.35 | 36.00 | -3.35 | -3.33 | fly 3 |
+| 24 x 262k | 38.10 | 34.28 | -3.82 | -3.90 | fly 4 |
+| 16 x 786k | 33.72 | 30.58 | -3.14 | -2.61 | fly 4 |
+
+The gain is the MTP region's: 1 draft pass instead of 3. Every region compiled without NCC codes or kernel spills.
+
+The schedule of the other site buckets (`SCHED_N2_AT`), by the same rule (fly 3 only where it gains >= 0.2 ms in both
+sums): k 1 with the XLA combine and plan 6's vocab-parallel LM head; ms per verify iteration, SIMULATED, critical core /
+per-block max; XLA SB spills nc00/nc01 of the DKKK, DK and MTP regions. No NCC code and no kernel spill in any case.
+
+| B x C | fly 4 | fly 3 | fly 3 - fly 4 | spills at fly 4 | at fly 3 | runs |
+|---|---|---|---|---|---|---|
+| 24 x 384k | 35.12 / 35.22 | 34.28 / 34.44 | -0.83 / -0.79 | 0/6, 0/2, 10/8 | none | fly 3 |
+| 24 x 524k | 36.69 / 36.69 | 34.87 / 34.99 | -1.82 / -1.70 | 6/6, 3/3, 9/7 | none | fly 3 |
+| 24 x 640k | 37.49 / 37.49 | 35.55 / 35.67 | -1.94 / -1.82 | 6/6, 3/3, 10/8 | none | fly 3 |
+| 24 x 896k | 38.19 / 38.27 | 36.48 / 36.56 | -1.71 / -1.71 | 6/7, 7/7, 8/6 | none | fly 3 |
+| 24 x 1M | 39.58 / 39.59 | 37.48 / 37.56 | -2.10 / -2.02 | 12/9, 8/12, 22/20 | none | fly 3 |
+| 16 x 384k | 28.25 / 28.26 | 28.45 / 28.45 | +0.20 / +0.19 | none | none | fly 4 |
+| 16 x 524k | 28.62 / 28.63 | 28.81 / 28.81 | +0.19 / +0.18 | 0/0, 0/0, 0/7 | none | fly 4 |
+| 16 x 640k | 28.80 / 28.91 | 29.40 / 29.41 | +0.60 / +0.50 | 6/6, 6/6, 9/7 | none | fly 4 |
+| 16 x 896k | 29.84 / 29.87 | 30.46 / 30.47 | +0.62 / +0.61 | 6/6, 6/6, 10/7 | none | fly 4 |
+| 16 x 1M | 30.87 / 30.87 | 30.73 / 30.74 | -0.14 / -0.13 | 0/6, 0/7, 12/9 | none | fly 4 |
+
+The NKI combine behind this site (AGENTX_UC_C64_K1_PD_D's `dsa_cp_combine_buckets`): a bucket runs the program when its
+compile gate has no NCC code and no kernel spill and its perf-sim over the whole verify iteration is not slower than with
+the XLA combine (the lead's rule for plans 1 and 11; equal XLA spills are not required). Every bucket passes. Program -
+XLA, ms per verify iteration, SIMULATED (critical core / per-block max), each at its schedule above; the XLA spills are
+equal everywhere but at 16 x 524k (MTP 9/7 against 0/7):
+
+| C | 24 rows | 16 rows |
+|---|---|---|
+| 131k (level 0) | -0.24 / -0.24 | -0.15 / -0.19 |
+| 262k | -1.11 / -1.12 | -0.45 / -0.32 |
+| 384k | -0.92 / -0.99 | -0.66 / -0.53 |
+| 524k | -0.86 / -0.90 | -0.64 / -0.51 |
+| 640k | -1.02 / -0.99 | -0.53 / -0.59 |
+| 786k | -0.79 / -0.78 | -0.61 / -0.60 |
+| 896k | -0.79 / -0.80 | -0.77 / -0.80 |
+| 1M | -1.03 / -1.03 | -0.70 / -0.70 |
+
+Start-up self-test: `service/selftest_k1.py` (every served site shape against level 2, the combine's served forms against
+the XLA ops, bit for bit; a served shape without a case stops the start).
+
+## Level 4's CP decode site at 3 rows per request (glm-agentx-uc-c64 plan 14; served on AGENTX_UC_C64_K2_PD_D)
+
+`dsa_cp_site_r2n3_nki.cp_site_cc_r2n3_tkg` (MTP k 2: 8 requests x 3 rows = 24 rows): a program's 12 rows are 4 requests:
+three 4-row groups {aaab} {bbcc} {cddd}, which run level 4's 4-row program; only the score lane (each request's 3
+rows against its own pooled keys) and the key-block row indices are new. The level-2 reference splits 24 rows as 12 + 12
+(`cp_select_row_chunks`), so no request is cut. 24 rows only: 16 is no multiple of 3 and 12 is no multiple of the TP
+group's 8 ranks, so fewer live seats run the 24-row iteration with dead rows.
+CPU evidence only: o, the selection, keep, candidates and scores bitwise level 2's on 8 simulated ranks at every bucket
+(`tests/test_dsa_cp_site_n3.py`: 24 x 262k ties / mixed / short / dead, 24 x 786k ties / mixed / dead / short / equal / deep,
+24 x 524k ties / mixed / dead, 24 x 384k and 640k mixed, 24 x 896k ties, 24 x 1M mixed / ties).
+
+Region-level perf-sim of the decode pool's verify iteration at level 4 with the vocab-parallel LM head
+(`bench/block_gate.py`, arms k3l4 / k2l4; SIMULATED ms, static blocks on the critical core / per-block max, loop bodies
+left out; use the differences only), each arm with the combine it is served with (k 3: XLA at 262k, NKI at the others):
+
+| B x C | k 3 | k 2 | k 2 - k 3 |
+|---|---|---|---|
+| 24 x 786k | 38.37 / 38.45 | 36.81 / 36.92 | -1.56 / -1.53 |
+| 24 x 524k | 38.20 / 38.26 | 35.70 / 35.88 | -2.50 / -2.39 |
+| 24 x 262k | 37.11 / 37.31 | 34.05 / 34.23 | -3.06 / -3.09 |
+
+At 24 x 786k the gain is the MTP region's (one draft pass fewer, -1.68). The NKI combine passes its gate at every bucket
+(no NCC code, no kernel spill, not slower than the XLA combine). Program - XLA, ms per verify iteration, SIMULATED:
+
+| C | 131k (level 0) | 262k | 384k | 524k | 640k | 786k | 896k | 1M |
+|---|---|---|---|---|---|---|---|---|
+| critical core | -0.26 | -0.91 | -1.09 | -0.99 | -1.11 | -1.08 | -0.92 | -1.01 |
+| per-block max | -0.26 | -0.84 | -1.10 | -0.99 | -1.11 | -1.15 | -0.89 | -1.01 |
+
+The schedule per bucket (`SCHED_N3_AT`: fly 3 only where it gains >= 0.2 ms in both sums), with the XLA combine; ms per
+verify iteration, SIMULATED, critical core / per-block max:
+
+| 24 rows x C | fly 4 | fly 3 | fly 3 - fly 4 | runs |
+|---|---|---|---|---|
+| 262k | 34.95 / 35.06 | 35.50 / 35.61 | +0.55 / +0.55 | fly 4 |
+| 384k | 37.00 / 37.14 | 36.28 / 36.46 | -0.72 / -0.67 | fly 3 |
+| 524k | 36.69 / 36.87 | 36.89 / 37.07 | +0.20 / +0.20 | fly 4 |
+| 640k | 38.32 / 38.42 | 37.63 / 37.79 | -0.70 / -0.64 | fly 3 |
+| 786k | 39.11 / 39.15 | 37.90 / 38.07 | -1.21 / -1.08 | fly 3 |
+| 896k | 39.75 / 39.84 | 38.49 / 38.63 | -1.27 / -1.21 | fly 3 |
+| 1M | 40.46 / 40.53 | 39.42 / 39.60 | -1.04 / -0.93 | fly 3 |
+
+Start-up self-test: `service/selftest_k2.py`.

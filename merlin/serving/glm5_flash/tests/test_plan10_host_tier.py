@@ -415,15 +415,16 @@ def test_off_plans_as_before():
 
 def test_profile_and_pool_options():
     on = [n for n, p in S.PROFILES.items() if p.host_threads]
-    assert on == [C64_P]
+    assert on == [C64_P, S.K1_PROFILES[1], S.K2_PROFILES[1]]  # (the k 1 and k 2 prefill pools inherit the fields)
     assert not any(S.PROFILES[n].late_exchange for n in on)
     assert pd_sched.pool_options("prefill", S.PROFILES[C64_P]) == {"host_waves": True}
 
 
 def test_start_up_refuses_a_rank_short_of_hbm():
-    """C64's prefill pool reads every rank's free HBM after warm-up and does not start below 0.5 GiB."""
+    """C64's prefill pools and the k 1 and k 2 decode pools read every rank's free HBM after warm-up and do not start below
+    0.5 GiB."""
     assert [(n, p.min_free_hbm_gb) for n, p in S.PROFILES.items() if p.min_free_hbm_gb is not None] == [
-        (C64_P, 0.5)]
+        (n, 0.5) for n in (C64_P,) + S.K1_PROFILES[1:] + S.K2_PROFILES[1:]]
     prof, logs = S.PROFILES[C64_P], []
     worker.check_free_hbm([0.5, 1.25], prof, logs.append)
     assert "min 0.500 GiB" in logs[0] and "[0.5, 1.25]" in logs[0]
@@ -434,7 +435,7 @@ def test_start_up_refuses_a_rank_short_of_hbm():
 
 
 @pytest.mark.parametrize("at_read", [False, True])
-@pytest.mark.parametrize("name", [C64_P])
+@pytest.mark.parametrize("name", [C64_P, S.K1_PROFILES[2], S.K2_PROFILES[2]])
 def test_the_hbm_probe_gives_everything_back(monkeypatch, name, at_read):
     """Every block of the probe is dropped before its last cache release, the last one and the refused one too, so no
     segment of it stays cached in front of the arena, the hand-off staging and the first iteration."""

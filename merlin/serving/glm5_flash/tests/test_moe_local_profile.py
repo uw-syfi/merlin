@@ -41,6 +41,8 @@ def restore_local():
 def test_profiles_and_engine_config(monkeypatch):
     monkeypatch.setattr(S, "MTP_K", 3)  # (the frontend's apply_profile_mtp: GLM_MTP = the AgentX profiles' k)
     for name, p in S.PROFILES.items():
+        if name in S.K1_PROFILES + S.K2_PROFILES:  # (uc-c64 plans 1, 14: tests/test_k{1,2}_profiles.py)
+            continue
         assert p.moe_local == LOCAL.get(name, ""), name
         assert S.engine_config(prof=p).moe_local == LOCAL.get(name, ""), name
     pd = S.PROFILES["AGENTX_UC_C32_PD_D"]
