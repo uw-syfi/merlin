@@ -57,7 +57,8 @@ from .agentx_uc import CHECKPOINT_S, GRACE_S, SYSTEM_IDLE_CAP_S, THINK_CAP_S, WI
 from .sim_runner import Glm5SimRunner, _percentile
 
 WARMUP_PER_LANE = 10  # the agentx scenario's warmup_requests_per_lane
-ENTRIES = {1: 8, 32: 48}  # the 900 s tasks' --conversation-num-dataset-entries (glm-agentx-uc-c1 / -c32)
+# the tasks' --conversation-num-dataset-entries by concurrency (glm-agentx-uc-c1 / -c32: 900 s; -c64: one hour)
+ENTRIES = {1: 8, 32: 48, 64: 393}
 TOKEN_BASE = 1000
 PAD_BASE = 1 << 30
 PRIMER, ACCEL, PROFILE = 0, 1, 2
@@ -644,7 +645,7 @@ def run_corpus_window(prof: S.Profile, cost_model: StepCostModel, *, corpus: Pat
                       deployment: str = "colocated", pd: Any = None, progress_s: tuple = (),
                       phase_duration: bool = False, primer_order: Any = None,
                       frontend: tuple = (0.0, 0.0)) -> dict[str, Any]:
-    """The agentx-harness run on the corpus' first `entries` traces (default: the 900 s task's, by concurrency);
+    """The agentx-harness run on the corpus' first `entries` traces (default: the task's, by concurrency);
     deployment / pd / salt / keep_host / progress_s: `HarnessReplay` (module docstring, "Options"); phase_duration:
     `window_result`'s (calibration 006); frontend: the frontend's pre-submit time (ms, us per token; calibration
     007)."""
