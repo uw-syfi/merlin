@@ -154,6 +154,9 @@ def _stripe(t, cp, page):
     return [v[:, r].reshape(-1, *t.shape[1:]).clone() for r in range(cp)]
 
 
+REF_ROWS = 32  # rows of one block of `_prefill_ref_kernel` (8 emulated ranks hold a block's logits each)
+
+
 def _prefill_ref_kernel(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp=1):
     T, Hl, R = q_lat.shape
     C = n_sb * dsa.ARENA_PAGE
@@ -166,8 +169,12 @@ def _prefill_ref_kernel(q_lat, lat_sb, sel, aux, trips, sb0, n_sb, row_tp=1):
     cnt = aux[:, 1].long()
     pos = nvis * 4 + cnt - 1
     tm = dsa.token_mask(m.view(1, T, -1), pos.view(1, T).to(torch.int32), C)[0]
-    lg = torch.einsum("thr,sr->ths", q_lat.float(), lat).masked_fill(~tm[:, None, :], float("-inf"))
-    return torch.einsum("ths,sr->thr", torch.softmax(lg, -1), lat).to(q_lat.dtype)
+    out = torch.empty_like(q_lat)
+    for i in range(0, T, REF_ROWS):  # (row blocks: the whole chunk's fp32 logits are 2 GiB a tensor at 2048 x 32768)
+        lg = torch.einsum("thr,sr->ths", q_lat[i:i + REF_ROWS].float(), lat)
+        lg.masked_fill_(~tm[i:i + REF_ROWS, None, :], float("-inf"))
+        out[i:i + REF_ROWS] = torch.einsum("ths,sr->thr", torch.softmax(lg, -1), lat).to(q_lat.dtype)
+    return out
 
 
 @pytest.fixture
