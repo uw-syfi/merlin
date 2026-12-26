@@ -15,8 +15,17 @@ from one prefill's bytes. A cold prompt runs the same 2048-row grid from 0. What
 in the step (its compiled shape, the MoE's tiles) and the other requests in the decode step. So D and H are asked in the same
 three ways: alone; 4 at once (one per DP group, one document size); 24 at once (6 per group: two questions on each of three
 documents, so two reloads read one host entry at a time).
-Second generation (`chain`): documents S and M exist twice (salts a and b). b's next turn is served from the device; a's
-is served by a reload, spilled again, and reloaded again. b's answers are the reference.
+At once, an answer may move without any reload (the rows beside it in the step). A prompt whose D answers differ is therefore
+reported on its own (`MATES`); the reloads of the other prompts are still held to their D answers.
+The long document (L) is the same in every group, and its three questions are ones the fp32 CPU reference answers with a stated
+margin (REFERENCE): one of j53's asked for a record that the model itself holds 0.03 logits from another, and an answer like
+that says nothing about a reload. The groups' other documents differ, and each group's L has a cache salt of its own.
+Second generation (`chain`): documents S and M exist three times (salts a, b and c). b's and c's next turns are served from
+the device; a's is served by a reload, spilled again, and reloaded again. b's answers are the reference, b against c the
+control without a reload. The three are separate prefills, so each of their builds runs alone, one request at a time: built
+four at once, the group whose request came first ran one chunk ahead, in another context bucket than the others (j53: the
+groups that went first were not the same for a and b, and exactly those answers differed). The builds' chunks and compiled
+shapes are recorded and must be equal.
 
 Eviction. A prefill DP group has 16 snapshot slots, so FILLERS prompts of one chunk each push every older entry out
 of the device (each is spilled first). The tier is --tier-gb instead of the profile's 768 GiB, with the same proportions
@@ -56,6 +65,8 @@ N = 1200  # rows prefilled after the reuse point (> 512: the 512-row shape is no
 KEEP = 400  # tokens past r that every question on a document shares (r itself must match)
 NEW = 96  # output tokens per answer
 PAGES = dict(S=20, M=49, L=164)  # reuse points in pages: 40,960, 100,352 and 335,872 tokens (L reloads in two waves)
+REFERENCE = Path(__file__).with_name("data") / "reload_reference.json"
+SALTS = "abc"  # the chain documents' copies: a is reloaded; b and c stay on the device
 GROW = 3  # pages a chain's next turn adds
 FILLERS, FILL_AT_ONCE = 20, 4
 CONTROLS = 2
@@ -63,10 +74,14 @@ LINES = (
     "frozen before data. Pairs are answers to one prompt in one DP group, compared token id by token id. FLOOR, read before "
     "anything is reloaded: C against C, C against D, D against D alone, 4 at once and 24 at once, and each of those against D "
     "alone. A way of asking whose D answers never differ (among themselves and from D alone) gets the line EXACT: every H "
-    "equals D; one difference is FAIL. The chain gets EXACT if also C against C and b against b never differ. A way whose D "
-    "answers do differ gets the line OPEN: FAIL if an H answer is none of D's and lacks the record asked for while every D has "
-    "it; otherwise no verdict for that way. INVALID: an H not admitted as a host hit at r (or a D not as a device hit at r, a C "
-    "not as a miss), H and D of a pair with other prefill chunks, the server's counters off the requests sent, no host entry "
+    "equals D; one difference is FAIL. The chain gets EXACT if also C against C, b against b and b against c never differ. A way "
+    "whose D answers do differ gets the line OPEN: FAIL if an H answer is none of D's and lacks the record asked for while "
+    "every D has it; otherwise no verdict for that way. On an OPEN way of asking at once, a prompt whose D answers never differ "
+    "is still EXACT; the others moved without a reload, are listed on their own (MATES) and are no reload failure. FAIL also if "
+    "two answers to one prompt asked alone (D or b) differ, or under 90% of the C, D and b answers hold the code asked for. "
+    "INVALID: an H not admitted as a host hit at r (or a D not as a device hit at r, a C "
+    "not as a miss), H and D of a pair with other prefill chunks (asked alone: or compiled shapes), a, b and c built with other "
+    "chunks or compiled shapes or not alone, the server's counters off the requests sent, no host entry "
     "dropped or a rank that reused no host memory, an error. The planted faults must change the answer in at least "
     f"{CONTROLS} of 4 groups for each kind, else INCONCLUSIVE. PASS: every way EXACT and equal, faults seen")
 
@@ -118,10 +133,11 @@ class Prompt:
     page: int  # the page that record starts in
 
 
-def question(tok, led: Ledger, r: int, where: float, among=None) -> Prompt:
-    """The prompt of r + N + 2 tokens (its prefill ends at r + N) about the record at `where` of [0, r)."""
+def question(tok, led: Ledger, r: int, where: float, among=None, record: int | None = None) -> Prompt:
+    """The prompt of r + N + 2 tokens (its prefill ends at r + N) about a record, default the one at `where` of [0, r)."""
     recs = [i for i, p in led.at.items() if p < r - PAGE // 4 and (among is None or i in among)]
-    i = recs[min(len(recs) - 1, int(where * len(recs)))]
+    i = recs[min(len(recs) - 1, int(where * len(recs)))] if record is None else record
+    assert i in recs, i
     q = tok(ask_text(i), add_special_tokens=False).input_ids
     cut = r + N + 2 - len(q)
     assert r + KEEP <= cut <= len(led.ids), (r, len(q), len(led.ids))
@@ -131,19 +147,37 @@ def question(tok, led: Ledger, r: int, where: float, among=None) -> Prompt:
 class Doc:
     """One group's document of one size: three questions at r, and (chain) the next turn with two questions at r3."""
 
-    def __init__(self, tok, seed: int, pages: int):
+    def __init__(self, tok, seed: int, pages: int, records=(None, None, None)):
         self.r = pages * PAGE
         a = Ledger(tok, seed, self.r + N + 2)
         self.first = question(tok, a, self.r, 0.3)  # the turn that builds the prefix
-        self.qs = [question(tok, a, self.r, f) for f in (0.1, 0.5, 0.95)]
+        self.qs = [question(tok, a, self.r, f, record=i) for f, i in zip((0.1, 0.5, 0.95), records, strict=True)]
         self.r3 = self.r + GROW * PAGE
-        b = Ledger(tok, seed + 1, self.r3 + N + 2, first=50001,
-                   ids=self.qs[0].ids + tok("They are as filed before.", add_special_tokens=False).input_ids)
+        # (more records on the same ledger; an earlier question with a canned reply here was copied as the answer: j53)
+        b = Ledger(tok, seed + 1, self.r3 + N + 2, first=max(a.at) + 1, ids=a.ids)
+        old, new = {i for i, p in a.at.items() if p < self.r}, set(b.at)
         b.at, b.code = {**a.at, **b.at}, {**a.code, **b.code}
-        old = {i for i, p in a.at.items() if p < self.r}
-        new = {i for i in b.at if i > 50000}
         self.turn = question(tok, b, self.r3, 0.6, new)
         self.next = [question(tok, b, self.r3, 0.4, old), question(tok, b, self.r3, 0.3, new)]
+
+
+def reference() -> dict:
+    """REFERENCE: what the fp32 CPU reference model chooses on the long document, and the questions taken from it."""
+    return json.loads(REFERENCE.read_text())
+
+
+def documents(tok, pages: dict, ref: dict | None = None) -> dict:
+    """{(group, size): Doc}: S and M a document per group, L (the last size) one document for all; ref: its questions."""
+    *own, long = pages
+    out = {(g, s): Doc(tok, 1000 * g + 10 * i, pages[s]) for i, s in enumerate(own) for g in GROUPS}
+    one = Doc(tok, 10 * len(own), pages[long], *([ref["questions"]] if ref else []))
+    return out | {(g, long): one for g in GROUPS}
+
+
+def unlike(ref: dict, doc: Doc) -> list:
+    """The questions whose prompts are not, token for token, the ones the reference answered."""
+    by = {x["record"]: x["prompt"] for x in ref["asked"] if "prompt" in x}
+    return [i for i, p in zip(ref["questions"], doc.qs, strict=True) if key_of(p.ids, "") != by.get(i)]
 
 
 def filler(seed: int) -> list:
@@ -316,20 +350,36 @@ def pick(answers: list, arm: str, way: str | None = None) -> list:
 WAYS = ("alone", "four", "all")
 
 
+def moved(answers: list, way: str) -> dict:
+    """The prompts whose device-hit answers differ, at once among themselves or from the ones asked alone: {case: [which
+    distinct answer each D at once is, 0: the one asked alone]}. No reload took part."""
+    out = {}
+    for case in dict.fromkeys(a["case"] for a in pick(answers, "D", way)):
+        seen: list = []
+        for a in pick(answers, "D", "alone") + pick(answers, "D", way):
+            if a["case"] == case and a["tokens"] not in seen:
+                seen.append(a["tokens"])
+        if len(seen) > 1:
+            out[case] = [seen.index(a["tokens"]) for a in pick(answers, "D", way) if a["case"] == case]
+    return out
+
+
 def floor(answers: list) -> dict:
-    """The FLOOR's counts and the line each way gets from them."""
+    """The FLOOR's counts, the prompts that moved without a reload, and the line each way gets from them."""
     d = {w: pick(answers, "D", w) for w in WAYS}
     c, b = pick(answers, "C"), pick(answers, "Db")
-    out = {"C-C": pairs(c), "C-D": pairs(c, d["alone"]), "b-b": pairs(b)}
+    out = {"C-C": pairs(c), "C-D": pairs(c, d["alone"]), "b-b": pairs(b), "b-c": pairs(b, pick(answers, "Dc"))}
     out |= {f"D-D {w}": pairs(d[w]) for w in WAYS} | {f"D {w}-D alone": pairs(d[w], d["alone"]) for w in WAYS[1:]}
     clean = lambda *ks: all(out[k]["pairs"] and not out[k]["differ"] for k in ks)  # noqa: E731
+    mates = {w: moved(answers, w) for w in WAYS[1:]}
     lines = {"alone": clean("D-D alone")} | {w: clean("D-D alone", f"D-D {w}", f"D {w}-D alone") for w in WAYS[1:]}
-    lines["chain"] = clean("D-D alone", "C-C", "b-b")
-    return dict(counts=out, lines={k: "EXACT" if v else "OPEN" for k, v in lines.items()})
+    lines["chain"] = clean("D-D alone", "C-C", "b-b", "b-c")
+    return dict(counts=out, mates=mates, lines={k: "EXACT" if v else "OPEN" for k, v in lines.items()})
 
 
-def way_result(line: str, ds: list, hs: list) -> dict:
-    """One way's reloads against its device hits under its line."""
+def way_result(line: str, ds: list, hs: list, apart=None) -> dict:
+    """One way's reloads against its device hits under its line. apart (the ways of asking at once): the prompts that moved
+    without a reload; the others are EXACT on an OPEN line too."""
     p = pairs(hs, ds)
     if not p["pairs"]:
         return dict(p, line=line, result="NONE")
@@ -338,8 +388,9 @@ def way_result(line: str, ds: list, hs: list) -> dict:
     seen: dict = collections.defaultdict(list)
     for a in ds:
         seen[a["case"]].append(a)
-    lost = [h["case"] for h in hs if all(h["tokens"] != d["tokens"] for d in seen[h["case"]]) and not h["ok"]
-            and all(d["ok"] for d in seen[h["case"]])]
+    new = [h for h in hs if all(h["tokens"] != d["tokens"] for d in seen[h["case"]])]
+    lost = [h["case"] for h in new if (apart is not None and h["case"] not in apart)
+            or (not h["ok"] and all(d["ok"] for d in seen[h["case"]]))]
     return dict(p, line=line, lost=lost[:12], result="FAIL" if lost else "OPEN")
 
 
@@ -366,6 +417,11 @@ def repeats(answers: list, stub: bool = False) -> dict:
         out[name] = dict(pairs=n, differ=bad)
     asked = [a["ok"] for arm in ("C", "D", "Db") for a in pick(answers, arm)]
     out["right"] = [sum(asked), len(asked)]
+    sizes: dict = collections.defaultdict(list)
+    for a in answers:
+        if a["arm"] in ("C", "D", "Db"):
+            sizes[a["case"].split()[1] + (" next turn" if a["arm"] == "Db" else "")].append(a["ok"])
+    out["right_by_size"] = {k: [sum(v), len(v)] for k, v in sizes.items()}  # (where a low share comes from)
     why = [f"repeats {k}: {len(out[k]['differ'])} of {out[k]['pairs']} differ" for k in ("alone", "next turn")
            if out[k]["differ"]]
     if not stub and sum(asked) < READ * len(asked):
@@ -385,11 +441,34 @@ def show(answers: list, rep: dict) -> None:
         print("REPEAT", name, rep[name]["pairs"], "pairs,", len(rep[name]["differ"]), "differ", flush=True)
         for d in rep[name]["differ"]:
             print("  ", d["case"], "at token", d["at"], *(repr(x) for x in d["texts"]), flush=True)
-    print("REPEATS", rep["result"], rep["why"], "right", rep["right"], flush=True)
+    for way in WAYS[1:]:
+        for case, which in moved(answers, way).items():
+            ds, hs = ([a for a in pick(answers, arm, way) if a["case"] == case] for arm in "DH")
+            one = [a for a in pick(answers, "D", "alone") if a["case"] == case]
+            print("MATES", way, case, "moved without a reload: D at once", which, "(0: as alone), right",
+                  [a["ok"] for a in one + ds], "reloads equal to a D", [any(h["tokens"] == a["tokens"] for a in one + ds)
+                                                                      for h in hs], flush=True)
+    print("REPEATS", rep["result"], rep["why"], "right", rep["right"], json.dumps(rep["right_by_size"]), flush=True)
 
 
-KINDS = {"C": ("miss",), "D": ("inplace", "copy"), "Db": ("inplace", "copy"), "Da": ("inplace", "copy"), "H": ("host",),
-         "Ha": ("host",)}
+DEVICE = ("inplace", "copy")
+KINDS = {"C": ("miss",), "D": DEVICE, "Db": DEVICE, "Dc": DEVICE, "Da": DEVICE, "H": ("host",), "Ha": ("host",)}
+BUILT = {("a", "first"): ("miss",), ("a", "turn"): ("host",)}  # how a chain document's turns are admitted (b, c: below)
+
+
+def builds_off(builds: list) -> list:
+    """What is wrong with the chain documents' builds: a, b and c must have run alone, through the same chunks in the same
+    compiled shapes, a's next turn from a reload and the others' from the device."""
+    bad, by = [], collections.defaultdict(dict)
+    for x in builds:
+        by[x["case"], x["what"]][x["salt"]] = json.dumps(x["chunks"])
+        want = BUILT.get((x["salt"], x["what"]), ("miss",) if x["what"] == "first" else DEVICE)
+        if x["kind"] not in want or x["r"] != x["want_r"] or x["mates"]:
+            bad.append(f"build {x['salt']} {x['case']} {x['what']}: {x['kind']} at {x['r']}, {x['mates']} beside it")
+    for k, v in by.items():
+        if set(v) != set(SALTS) or len(set(v.values())) > 1:
+            bad.append(f"builds {k}: other chunks or compiled shapes {sorted(v.items())}")
+    return bad if by else ["no builds recorded"]
 
 
 def invalid(res: dict, answers: list) -> list:
@@ -402,7 +481,10 @@ def invalid(res: dict, answers: list) -> list:
     for a in answers:
         if a["arm"] != "C":
             chunks[a["case"]].add(json.dumps([c[:2] for c in a["chunks"]]))
+            if a["way"] == "alone":  # (nothing beside it: the compiled shapes too)
+                chunks[a["case"] + " alone"].add(json.dumps(a["chunks"]))
     bad += [f"{k}: other prefill chunks {sorted(v)}" for k, v in chunks.items() if len(v) > 1]
+    bad += builds_off(res["builds"])
     bad += [f"counters of {k}: {v}" for k, v in res["counters"].items() if v["sent"] != v["server"]]
     if not res["host"]["drops"]:
         bad.append("no host entry was dropped")
@@ -420,10 +502,10 @@ def verdict(res: dict, answers: list) -> dict:
         return dict(verdict="INVALID", why=bad[:20], n=len(bad))
     lines = res["floor"]["lines"]
     ways = {w: way_result(lines[w], pick(answers, "D", w) + (pick(answers, "D", "alone") if w != "alone" else []),
-                          pick(answers, "H", w)) for w in WAYS}
+                          pick(answers, "H", w), res["floor"]["mates"].get(w)) for w in WAYS}
     b = pick(answers, "Db")
-    ways["chain"] = way_result(lines["chain"], b, pick(answers, "Da") + pick(answers, "Ha"))
-    out = dict(ways=ways, cold=pairs(pick(answers, "C"), pick(answers, "H", "alone")))
+    ways["chain"] = way_result(lines["chain"], b + pick(answers, "Dc"), pick(answers, "Da") + pick(answers, "Ha"))
+    out = dict(ways=ways, mates=res["floor"]["mates"], cold=pairs(pick(answers, "C"), pick(answers, "H", "alone")))
     fails = [w for w, v in ways.items() if v["result"] == "FAIL"]
     if fails or (again := repeats(answers, res["stub"])["why"]):
         why = [f"{w}: {ways[w]['which']} {ways[w].get('lost', '')}" for w in fails]
@@ -527,8 +609,8 @@ class Client:
                 self.answers.append(row)
                 f.write(json.dumps(row) + "\n")
 
-    def plain(self, reqs: list) -> None:
-        self._all(reqs, 1)
+    def plain(self, reqs: list) -> list:
+        return [dict(kind=a["kind"], r=a["r"], chunks=ch) for _, _, a, ch in self._all(reqs, 1)]
 
     def server(self) -> dict:
         s = http(self.base + "/state", timeout=60)["replicas"][0].get("prefix_cache") or {}
@@ -551,14 +633,16 @@ def plan(docs: dict) -> dict:
     for arm in "DH":
         same[arm] = [(arm, "alone", [q(g, s, k)]) for _ in range(2) for s in sizes for k in range(3) for g in GROUPS]
         same[arm] += [(arm, "four", [q(g, s, 0) for g in GROUPS]) for _ in range(2) for s in sizes]
-        same[arm] += [(arm, "all", [q(g, s, k) for k in (1, 2) for s in sizes for g in GROUPS]) for _ in range(2)]
+        same[arm] += [(arm, "all", [q(g, s, k) for k in (1, 2) for s in sizes for g in GROUPS])
+                      for _ in range(3 if arm == "D" else 2)]
     chain = lambda arm, salt, reps: [(arm, "alone", [n(g, s, k, salt)]) for _ in range(reps) for s in sizes[:2]  # noqa: E731
                                      for k in range(2) for g in GROUPS]
-    return dict(cold=cold, D=same["D"], H=same["H"], Db=chain("Db", "b", 2), Da=chain("Da", "a", 1), Ha=chain("Ha", "a", 2))
+    return dict(cold=cold, D=same["D"], H=same["H"], Db=chain("Db", "b", 2), Dc=chain("Dc", "c", 1), Da=chain("Da", "a", 1), Ha=chain("Ha", "a", 2))
 
 
-def run(c: Client, docs: dict, res: dict, faults: bool, save) -> None:
-    """The phases, in order; res gets the floor before the first reload."""
+def run(c: Client, docs: dict, res: dict, faults: bool, save, at_once: int = 1) -> None:
+    """The phases, in order; res gets the floor before the first reload. at_once: the chain documents built together (1; the
+    tests show what 4 did)."""
     todo, seeds = plan(docs), itertools.count(10 ** 6)
     sizes = list(dict.fromkeys(s for _, s in docs))
 
@@ -581,15 +665,24 @@ def run(c: Client, docs: dict, res: dict, faults: bool, save) -> None:
         for _ in range(FILLERS // FILL_AT_ONCE):
             c.plain([(filler(next(seeds)), "fill", g) for g in GROUPS for _ in range(FILL_AT_ONCE)])
 
-    def turns(salt: str, ss: list, what: str) -> None:
-        for s in ss:
-            c.plain([(getattr(docs[g, s], what).ids, f"g{g}{salt}", g) for g in GROUPS])
+    def turns(salt: str, what: str, at_once: int = 1) -> None:
+        """A turn of every chain document of one salt, each request on its own: the chunks' compiled shapes depend on every
+        group in the step, and the salts' builds must have the same ones."""
+        for s in sizes[:2]:
+            for i in range(0, len(GROUPS), at_once):
+                gs = GROUPS[i:i + at_once]
+                got = c.plain([(getattr(docs[g, s], what).ids, f"g{g}{salt}", g) for g in gs])
+                res["builds"] += [dict(x, salt=salt, case=f"g{g} {s}", what=what, mates=len(gs) - 1,
+                                       want_r=0 if what == "first" else docs[g, s].r) for g, x in zip(gs, got, strict=True)]
 
     asks("cold")
-    phase("build b", lambda: turns("b", sizes[:2], "first"))
-    phase("build a", lambda: turns("a", sizes, "first"))
-    phase("next turn b", lambda: turns("b", sizes[:2], "turn"))
+    for x in SALTS:
+        phase(f"build {x}", lambda: turns(x, "first", at_once))  # noqa: B023 - called at once
+    phase("build a, long", lambda: c.plain([(docs[g, sizes[2]].first.ids, f"g{g}a", g) for g in GROUPS]))
+    for x in SALTS[1:]:
+        phase(f"next turn {x}", lambda: turns(x, "turn", at_once))  # noqa: B023
     asks("Db")
+    asks("Dc")
     asks("D")
     res["floor"] = floor(c.answers)
     print("FLOOR", json.dumps(res["floor"]), flush=True)
@@ -598,7 +691,7 @@ def run(c: Client, docs: dict, res: dict, faults: bool, save) -> None:
     asks("H")
     c.rec.read(ranks=True)
     res["bufs_after_reloads"] = dict(c.rec.bufs)
-    phase("next turn a, reloaded", lambda: turns("a", sizes[:2], "turn"))
+    phase("next turn a, reloaded", lambda: turns("a", "turn", at_once))
     asks("Da")
     phase("evict again", evict)
     asks("Ha")
@@ -607,7 +700,7 @@ def run(c: Client, docs: dict, res: dict, faults: bool, save) -> None:
     save()
     if not faults:
         return
-    ref = {a["case"]: a for a in pick(c.answers, "Db")}
+    ref = {a["case"]: a for a in pick(c.answers, "Ha")}  # (the same reload, before the fault)
     asked, c.answers = c.answers, []  # (these answers are no evidence for the lines)
     try:
         for g in GROUPS:
@@ -655,7 +748,7 @@ def main(a) -> int:
         return 2
     stub = S.stub_enabled()
     res: dict = dict(lines=LINES, profile=a.profile, tier_gb=a.tier_gb, stub=stub, counters={}, seconds={}, faults=[],
-                     floor=None, host=None)
+                     builds=[], floor=None, host=None)
     save = lambda: (out / "result.json").write_text(json.dumps(res, indent=1))  # noqa: E731
     from transformers import AutoTokenizer
 
@@ -663,7 +756,11 @@ def main(a) -> int:
 
     tok = AutoTokenizer.from_pretrained(os.environ.get("GLM_MODEL_DIR", "/model"))
     pages = dict(zip(PAGES, (int(x) for x in a.pages.split(",")), strict=True))
-    docs = {(g, s): Doc(tok, 1000 * g + 10 * i, n) for i, (s, n) in enumerate(pages.items()) for g in GROUPS}
+    ref = reference()
+    docs = documents(tok, pages, ref if pages["L"] == ref["pages"] else None)
+    if pages["L"] == ref["pages"] and (bad := unlike(ref, docs[0, "L"])):
+        print(f"the prompts about records {bad} are not the ones the reference answered")
+        return 2
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
     env = dict(os.environ, GLM_MTP_ACCEPT="real", GLM_DEBUG_PLACE="1")
