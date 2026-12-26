@@ -35,6 +35,13 @@ them and land in their memory. Only that size differs from the served profile.
 The ranks and the frontend run through this module (`rank_worker`, `serve`), which only listens: every admission as the
 prefix cache decided it, each request's prefill chunks, each rank's host-buffer counters, each request's token ids. At the
 very end a planted fault (one stale page, or one stale KDA state, on one rank's host copy) shows that the comparison sees one.
+
+Bytes (`ReadBack`, LINES_BYTES). An answer is a weak witness of a stale KDA state (j58: it moved in 1 of 4 groups), so each
+prefill rank also reads the bytes back from the device: a spill's pages and KDA snapshot slot, and the pages and KDA slot of
+the request that a reload filled. That covers, on every rank: the spill's gathers, the copies to the host, the entry's host
+memory for as long as it is kept, the staging buffers and the scatters. It does not cover: how a request's KDA state came into
+the snapshot slot (the same for a device hit), what the prefill does with the reloaded bytes afterwards, the P->D hand-off, or
+a fault that the pages' gather region makes alike on both sides (the start-up self-test compares that one with known bytes).
 """
 
 from __future__ import annotations
@@ -46,6 +53,7 @@ import hashlib
 import itertools
 import json
 import os
+import pickle
 import random
 import signal
 import subprocess
@@ -57,6 +65,7 @@ from pathlib import Path
 
 from merlin.serving.glm5_flash.bench.host_tier_full import http
 from merlin.serving.glm5_flash.service import settings as S
+from merlin.serving.glm5_flash.service.prefix_cache import HOST_PAGES
 
 MODULE, WORKER = "merlin.serving.glm5_flash.bench.reload_answers", "merlin.serving.glm5_flash.service.worker"
 MARK, FAULT, TIER_ENV, TOKENS_ENV = "RELOAD ", "reload-fault:", "RELOAD_TIER_GB", "RELOAD_TOKENS"
@@ -224,6 +233,97 @@ def plant(cache, xfer, spec: dict) -> dict | None:
     return dict(planted=spec["fault"], hid=hid, changed=xfer.pool().submit(act).result(timeout=120))
 
 
+class ReadBack:
+    """One host-tier lane's bytes read back from the device, beside the served copies: what a spill took, right after its own
+    gathers and before anything can write those pages or that snapshot slot; and what a reload left in the request's own pages
+    and KDA slot, right after its last scatter and before any prefill reads them. The two must be the same bytes. Read
+    through gathers and host copies of its own (`.cpu()`), so a wrong host copy, a lost or late scatter, another entry's
+    memory or another slot shows. The first, third, ... reload of an entry is read; the ones in between run as served."""
+
+    def __init__(self, lane, rank: int, say):
+        self.lane, self.dev, self.rank, self.say = lane, lane.dev, rank, say
+        self.took, self.left, self.n = {}, {}, collections.Counter()  # {hid: {page | "kda": digest}}; {rid: [hid, forced, ..]}
+        self.forced = False  # (from the first planted fault on: every reload is read, and marked)
+        self.run_, self.spill_, self.land_ = lane.run, lane._spill, lane._land
+        lane.run, lane._spill, lane._land = self.run, self.spill, self.land
+
+    def run(self, ops: list) -> None:
+        for op in ops:
+            if op[0] == "fill_open":
+                self.n[op[2]] += 1
+                if self.forced or self.n[op[2]] % 2:
+                    self.left[op[1]] = [op[2], self.forced, {}]
+            elif op[0] == "fill_cancel":
+                self.left.pop(op[1], None)
+        self.run_(ops)
+
+    def spill(self, units: list) -> None:
+        self.spill_(units)
+        for u in units:
+            kind, hid, k, phys = u
+            self.took.setdefault(hid, {}).update(self.pages(k, phys) if kind == "pages" else {"kda": self.kda(u)})
+
+    def land(self, rid: int) -> None:
+        wave, slot = self.lane.reloads[rid].wave
+        self.land_(rid)
+        if rid not in self.left:
+            return
+        hid, forced, got = self.left[rid]
+        for k, phys, _ in wave:
+            got.update(self.pages(k, phys))
+        if slot is None:
+            return
+        del self.left[rid]
+        got["kda"], took = self.kda_slot(slot), self.took.get(hid, {})
+        self.say(dict(ev="bytes", rank=self.rank, g=self.lane.g, rid=rid, hid=hid, forced=forced, pages=len(got) - 1,
+                      bad=sorted((str(k) for k in {**took, **got} if took.get(k) != got.get(k)))))
+
+    # -- the reads
+    def _digests(self, outs, per: int) -> list:
+        import torch
+
+        raw = [o if isinstance(o, bytes) else o.cpu().reshape(-1).view(torch.uint8).numpy() for o in outs]
+        out = []
+        for i in range(0, len(raw), per):
+            h = hashlib.sha256()
+            for x in raw[i:i + per]:
+                h.update(x)
+            out.append(h.hexdigest())
+        return out
+
+    def _room(self, unit) -> None:
+        self.lane.rx._reap(room=self.dev.nbytes(unit))  # (within the export's bound on gather outputs)
+
+    def pages(self, chunk: int, phys: list) -> dict:
+        """{the rank's page of the entry: digest}."""
+        if not phys:
+            return {}
+        self._room(u := ("pages", None, chunk, phys))
+        outs, idx = self.dev.gather(u)
+        n = len(phys) if hasattr(self.dev, "x") else 1  # (the stub's chunk holds the whole stripe: one digest)
+        got = self._digests(outs, len(outs) // n)
+        del outs, idx
+        return {chunk * HOST_PAGES + i: d for i, d in enumerate(got)}
+
+    def kda(self, unit) -> str:
+        self._room(unit)
+        outs, idx = self.dev.gather(unit)
+        (got,) = self._digests(outs, len(outs))
+        del idx
+        return got
+
+    def kda_slot(self, slot: int) -> str:
+        """The same bytes from a request's KDA slot: the P->D export's region (conv, then the ssm by runs of layers)."""
+        if not hasattr(self.dev, "x"):
+            outs, idx = [pickle.dumps(self.dev.eng.kstate.get((self.dev.g, slot), "dirty"))], None
+        else:
+            self._room(("kda", None, None, None))
+            outs, idx = self.dev.x.pack_kda(slot)
+        (got,) = self._digests(outs, len(outs))
+        del idx
+        return got
+
+
 def listen(attach, say):
     """pd_xfer.attach_rank with the prefill pool's admissions and prefill chunks reported. Rank 0 reports every group; the
     others their own group's admissions, for their host buffers' counters."""
@@ -234,13 +334,17 @@ def listen(attach, say):
             return x
         cache, admit, launch = sched.cache, sched.cache.admit, eng.prefill_launch
         live: dict = {}  # (group, extent base) -> [rid, prefill end, chunks]
+        reads = [ReadBack(lane, rank, say) for g, lane in x.host.lanes.items() if g == x.g] if x.host is not None else []
 
         def admitted(rid, prompt, salt, pre, *b, **kb):
             d = admit(rid, prompt, salt, pre, *b, **kb)
             if d.kind == "wait":
                 return d
-            if isinstance(salt, str) and salt.startswith(FAULT) and (out := plant(cache, x, json.loads(salt[len(FAULT):]))):
-                say(dict(out, ev="fault", rank=rank))
+            if isinstance(salt, str) and salt.startswith(FAULT):
+                for b in reads:
+                    b.forced = True
+                if out := plant(cache, x, json.loads(salt[len(FAULT):])):
+                    say(dict(out, ev="fault", rank=rank))
             if rank == 0:
                 live[d.group, d.entry.base] = [rid, pre, []]
             if rank == 0 or d.group == x.g:
@@ -520,6 +624,35 @@ def verdict(res: dict, answers: list) -> dict:
     return dict(out, verdict="INCONCLUSIVE" if why else "PASS", why=why)
 
 
+LINES_BYTES = (
+    "frozen before data; beside LINES, which it does not change. Every rank reads back from the device what a spill took from "
+    "its pages and its KDA snapshot slot, and what the first, third, ... reload of that entry left in the request's own pages "
+    "and KDA slot. FAIL: one page or KDA state of one reload on one rank that is not the bytes its spill took. INVALID: a "
+    "document's entry that a compared answer was reloaded from without a read on each of its group's 8 ranks. The planted "
+    "faults: at the reload after each, the planted rank must report exactly the planted page, or the KDA state, and the "
+    "group's other ranks nothing, else INCONCLUSIVE. PASS: none of these")
+
+
+def bytes_result(answers: list, reads: list, faults: list, tp: int = 8) -> dict:
+    """LINES_BYTES on the ranks' reports (tp: a group's ranks, 1 on the stub)."""
+    clean, bad = [e for e in reads if not e["forced"]], []
+    wrong = [e for e in clean if e["bad"] or not e["pages"]]
+    seen = collections.defaultdict(set)
+    for e in clean:
+        seen[e["g"], e["hid"]].add(e["rank"] % tp)
+    want = sorted({(a["g"], a["hid"]) for a in answers if a["kind"] == "host"})
+    short = [dict(g=g, hid=h, ranks=sorted(seen[g, h])) for g, h in want if len(seen[g, h]) < tp]
+    for f in faults:
+        got = {e["rank"] % tp: e["bad"] for e in reads if e["forced"] and e["rid"] == f.get("rid")}
+        exp = {t: ([str(f["index"]) if f["fault"] == "page" else "kda"] if t == f["rank"] else []) for t in range(tp)}
+        if got != exp:
+            bad.append(dict(fault=f["fault"], group=f["group"], got=got))
+    out = dict(reloads=len({(e["g"], e["rid"]) for e in clean}), reads=len(clean), pages=sum(e["pages"] for e in clean),
+               entries=len(want), wrong=wrong[:12], short=short[:12], faults=len(faults) - len(bad), unseen=bad)
+    return dict(out, result="FAIL" if wrong else "INVALID" if short or not want else "INCONCLUSIVE" if bad or not faults
+                else "PASS")
+
+
 # ---------------------------------------------------------------------------------------------- the client
 class Records:
     """What the service reported, read as it grows."""
@@ -529,6 +662,7 @@ class Records:
         self.admits, self.chunks, self.tokens = {}, {}, collections.defaultdict(list)
         self.bufs: dict = {}
         self.faults: list = []
+        self.bytes: list = []
         self.drops = 0
 
     def _new(self, path: Path) -> list:
@@ -549,6 +683,8 @@ class Records:
                 d = json.loads(line[len(MARK):])
                 if d["ev"] == "fault":
                     self.faults.append(d)
+                elif d["ev"] == "bytes":
+                    self.bytes.append(d)
                 elif d["ev"] == "chunks":
                     self.chunks[d["rid"]] = d["chunks"]
                 else:
@@ -604,7 +740,7 @@ class Client:
             for (g, name, p, _, r), (resp, t, a, ch) in zip(cases, got, strict=True):
                 text, use = resp["choices"][0]["text"], resp["usage"]
                 row = dict(arm=arm, way=way, case=f"g{g} {name}", g=g, tokens=t["tokens"], ok=p.want in text, kind=a["kind"],
-                           r=a["r"], want_r=0 if arm == "C" else r, group=a["group"], hid=a["hid"],
+                           r=a["r"], want_r=0 if arm == "C" else r, group=a["group"], hid=a["hid"], rid=a["rid"],
                            cached=use["prompt_tokens_details"]["cached_tokens"], place=use["glm_place"], chunks=ch, text=text)
                 self.answers.append(row)
                 f.write(json.dumps(row) + "\n")
@@ -637,7 +773,8 @@ def plan(docs: dict) -> dict:
                       for _ in range(3 if arm == "D" else 2)]
     chain = lambda arm, salt, reps: [(arm, "alone", [n(g, s, k, salt)]) for _ in range(reps) for s in sizes[:2]  # noqa: E731
                                      for k in range(2) for g in GROUPS]
-    return dict(cold=cold, D=same["D"], H=same["H"], Db=chain("Db", "b", 2), Dc=chain("Dc", "c", 1), Da=chain("Da", "a", 1), Ha=chain("Ha", "a", 2))
+    return dict(cold=cold, D=same["D"], H=same["H"], Db=chain("Db", "b", 2), Dc=chain("Dc", "c", 1), Da=chain("Da", "a", 1),
+                Ha=chain("Ha", "a", 2))
 
 
 def run(c: Client, docs: dict, res: dict, faults: bool, save, at_once: int = 1) -> None:
@@ -714,7 +851,7 @@ def run(c: Client, docs: dict, res: dict, faults: bool, save, at_once: int = 1) 
                 c.rec.read(ranks=True)
                 done = c.rec.faults[-1] if len(c.rec.faults) == len(res["faults"]) + 1 else {}
                 res["faults"].append(dict(spec, changed=done.get("changed", False), kind=a["kind"], ok=a["ok"],
-                                          at=differ(a["tokens"], ref[a["case"]]["tokens"])))
+                                          rid=a["rid"], at=differ(a["tokens"], ref[a["case"]]["tokens"])))
                 save()
     finally:
         c.answers = asked
@@ -743,12 +880,13 @@ def main(a) -> int:
     logs = out / "service"
     logs.mkdir(parents=True)
     print("LINES", LINES, flush=True)
+    print("LINES BYTES", LINES_BYTES, flush=True)
     if bad := unfit(a.profile):
         print(f"{a.profile} does not fit this bench: {bad}")
         return 2
     stub = S.stub_enabled()
-    res: dict = dict(lines=LINES, profile=a.profile, tier_gb=a.tier_gb, stub=stub, counters={}, seconds={}, faults=[],
-                     builds=[], floor=None, host=None)
+    res: dict = dict(lines=LINES, lines_bytes=LINES_BYTES, profile=a.profile, tier_gb=a.tier_gb, stub=stub, counters={},
+                     seconds={}, faults=[], builds=[], floor=None, host=None)
     save = lambda: (out / "result.json").write_text(json.dumps(res, indent=1))  # noqa: E731
     from transformers import AutoTokenizer
 
@@ -801,11 +939,15 @@ def main(a) -> int:
     res["right"] = {arm: [sum(x["ok"] for x in xs), len(xs)] for arm in KINDS if (xs := pick(c.answers, arm))}
     res["repeats"] = repeats(c.answers, stub)
     res["result"] = verdict(res, c.answers)
+    c.rec.read(ranks=True)
+    res["bytes"] = bytes_result(c.answers, c.rec.bytes, res["faults"], 1 if stub else 8)
     save()
     show(c.answers, res["repeats"])
     print("RESULT", json.dumps(res["result"]), "right answers", json.dumps(res["right"]), "faults", json.dumps(res["faults"]),
           "seconds", json.dumps(res["seconds"]), flush=True)
-    return 0 if res["result"]["verdict"] == "PASS" else 1
+    print("RESULT BYTES", json.dumps(res["bytes"]), flush=True)
+    return 0 if res["result"]["verdict"] == "PASS" and res["bytes"]["result"] in ("PASS", "INCONCLUSIVE" if stub else "PASS") \
+        else 1  # (the stub plants no fault)
 
 
 if __name__ == "__main__":

@@ -217,7 +217,7 @@ class _Served:
         got = self._all([(p.ids, salt, g) for g, _, p, salt, _ in cases], 96)
         for (g, name, p, _, r), q in zip(cases, got, strict=True):
             d, case = q["d"], f"g{g} {name}"
-            self.answers.append(dict(arm=arm, way=way, case=case, g=g, ok=True, kind=d.kind, r=d.r,
+            self.answers.append(dict(arm=arm, way=way, case=case, g=g, ok=True, kind=d.kind, r=d.r, rid=self.rid,
                                      tokens=[int(v) for v in q["kda"]] + [(case, way) in self.moves],
                                      want_r=0 if arm == "C" else r, group=d.group, cached=d.r, place=[g, g],
                                      chunks=q["chunks"]))
@@ -419,6 +419,147 @@ def test_a_planted_fault_changes_one_rank_of_one_entry():
         assert B.plant(c, rank(2), dict(spec, fault=fault)) is None and B.plant(c, rank(3, 1), dict(spec, fault=fault)) is None
 
 
+BYTE_FAULTS = {}
+
+
+def _byte_fault(fn):
+    BYTE_FAULTS[fn.__name__] = fn
+    return fn
+
+
+@_byte_fault
+def planted_page(mp, H, lane, plant):
+    plant("page")
+    return ["1"]
+
+
+@_byte_fault
+def planted_kda(mp, H, lane, plant):
+    plant("kda")
+    return ["kda"]
+
+
+@_byte_fault
+def stale_conv_of_one_layer(mp, H, lane, plant):
+    """The host copy of one KDA layer's convolution rows (not the larger state) is another entry's."""
+    lane.store[2]["kda"][0][1].copy_(lane.store[1]["kda"][0][1])
+    return ["kda"]
+
+
+@_byte_fault
+def kda_scatter_lost(mp, H, lane, plant):
+    mp.setattr(H.DeviceStore, "scatter_kda", lambda self, slot: (None, []))
+    return ["kda"]
+
+
+@_byte_fault
+def kda_into_another_slot(mp, H, lane, plant):
+    orig = H.DeviceStore.scatter_kda
+    mp.setattr(H.DeviceStore, "scatter_kda", lambda self, slot: orig(self, slot - 1))
+    return ["kda"]
+
+
+@_byte_fault
+def last_wave_lost(mp, H, lane, plant):
+    orig, n = H.DeviceStore.scatter_pages, []
+    mp.setattr(H.DeviceStore, "scatter_pages",
+               lambda self, bufs, phys: n.append(1) or (orig(self, bufs, phys) if len(n) < 2 else (None, [])))
+    return ["2"]
+
+
+@_byte_fault
+def pages_swapped(mp, H, lane, plant):
+    orig = H.DeviceStore.scatter_pages
+    mp.setattr(H.DeviceStore, "scatter_pages", lambda self, bufs, phys: orig(self, bufs, phys[::-1]))
+    return ["0", "1"]
+
+
+@_byte_fault
+def one_number_of_a_page(mp, H, lane, plant):
+    lane.store[2]["pages"][1][0][-1] += 1
+    return ["2"]
+
+
+@_byte_fault
+def memory_given_out_early(mp, H, lane, plant):
+    """The entry's host memory overwritten by a later spill before the reload has read it."""
+    orig = H.Lane._copy_in
+
+    def copy_in(self, src, wave, kda):
+        src.result()["pages"][0][0].copy_(self.store[1]["pages"][0][0])
+        return orig(self, src, wave, kda)
+
+    mp.setattr(H.Lane, "_copy_in", copy_in)
+    return ["0"]
+
+
+def _reload_rig(monkeypatch, fault=None):
+    """One rank's lane over CPU pools and the engine's own regions: two entries of 3 pages and a KDA state spilled, the
+    second one reloaded twice in two waves -> (what the read-back said, the bad parts expected)."""
+    from test_plan10_host_tier import _host_shell
+
+    from merlin.serving.glm5_flash.service import host_tier as H
+    from merlin.serving.glm5_flash.service import pd_sched, pd_xfer
+
+    monkeypatch.setattr(pd_sched, "FILL_WAVE_CHUNKS", 1)
+    monkeypatch.setattr(H, "WAVE_PAGES", 2)
+    eng = _host_shell(31, pages=14)
+    gen = torch.Generator().manual_seed(5)
+    for pool in (eng.lat, eng.pk, eng.sconv, eng.sssm):
+        for t in pool.values():
+            t.copy_(torch.randn(t.shape, generator=gen).to(t.dtype))
+    rx = pd_xfer.RankXfer(eng, eng.ecfg, 1, lambda *_: None, arenas=[None])
+    lane, said = H.HostTier(rx, eng.ecfg).lanes[0], []
+    B.ReadBack(lane, 1, said.append)
+    for hid, lo in ((1, 1), (2, 4)):
+        lane.run(H._chunks(rx.cp, "spill", hid, lo, 3) + [("spill_snap", hid, hid)])
+    rx.drain()
+
+    def plant(kind):
+        c = types.SimpleNamespace(hosts=[{h: types.SimpleNamespace(hid=h, salt=f"e{h}", valid=9) for h in (1, 2)}])
+        x = types.SimpleNamespace(g=0, t=1, pool=rx.pool, host=types.SimpleNamespace(lanes={0: lane}))
+        assert B.plant(c, x, dict(group=0, rank=1, salt="e2", valid=9, fault=kind, index=1))["changed"]
+
+    want = BYTE_FAULTS[fault](monkeypatch, H, lane, plant) if fault else []
+    for rid in (7, 8, 9):
+        lane.run([("fill_open", rid, 2)])
+        for w in H._waves(rx.cp, 2, 8, 3, 2 + rid % 2):
+            lane.run([("fill_issue", rid) + w])
+            lane.run([("fill_land", rid)])
+    rx.drain()
+    rx.pool().shutdown()
+    return said, want
+
+
+def _reads(said, ranks=range(8)):
+    return [dict(said, rank=t, bad=said["bad"] if t == 1 else []) for t in ranks]
+
+
+HIT = [dict(kind="host", g=0, hid=2)]
+
+
+def test_a_reload_s_bytes_are_the_spill_s(monkeypatch):
+    said, _ = _reload_rig(monkeypatch)
+    assert [(e["rid"], e["hid"], e["pages"], e["bad"], e["forced"]) for e in said] == [(7, 2, 3, [], False), (9, 2, 3, [], False)]
+    reads = [x for e in said for x in _reads(e)]
+    planted = [dict(fault="kda", group=0, rank=1, index=0, rid=12)]
+    seen = _reads(dict(said[0], rid=12, forced=True, bad=["kda"]))
+    assert B.bytes_result(HIT, reads + seen, planted)["result"] == "PASS"
+    assert B.bytes_result(HIT, reads, planted)["result"] == B.bytes_result(HIT, reads, [])["result"] == "INCONCLUSIVE"
+    assert B.bytes_result(HIT, reads + _reads(dict(seen[1], bad=["0", "kda"])), planted)["result"] == "INCONCLUSIVE"
+    assert B.bytes_result(HIT, _reads(said[0], range(7)) + seen, planted)["result"] == "INVALID"
+    assert B.bytes_result(HIT + [dict(HIT[0], hid=3)], reads + seen, planted)["result"] == "INVALID"
+
+
+@pytest.mark.parametrize("fault", BYTE_FAULTS)
+def test_a_reload_of_wrong_bytes_fails_whatever_the_answer_says(monkeypatch, fault):
+    """Each fault, in a reload that counts: FAIL, naming the page or the KDA state, with no answer looked at."""
+    said, want = _reload_rig(monkeypatch, fault)
+    assert said[0]["bad"] == want, said
+    got = B.bytes_result(HIT, [x for e in said for x in _reads(e)], [])
+    assert got["result"] == "FAIL" and got["wrong"][0]["rank"] == 1
+
+
 def test_the_bench_on_the_real_stub_service(tmp_path, monkeypatch):
     """Both pools as processes, the bench's entry points, every phase over HTTP. The stub engine checks each prefill chunk's
     arena prefix and KDA state against the prompt, so a wrong reload stops it."""
@@ -436,5 +577,7 @@ def test_the_bench_on_the_real_stub_service(tmp_path, monkeypatch):
     assert rc == 0 and r["result"]["verdict"] == "PASS", (r["result"], r.get("error"),
                                                          (tmp_path / "o" / "service.log").read_text()[-3000:])
     assert set(r["floor"]["lines"].values()) == {"EXACT"} and r["host"]["drops"] > 0
+    got = r["bytes"]
+    assert (got["wrong"], got["short"], got["result"]) == ([], [], "INCONCLUSIVE") and got["reads"] >= got["entries"] > 0
     rows = [json.loads(x) for x in (tmp_path / "o" / "answers.jsonl").read_text().splitlines()]
     assert all(len(x["tokens"]) == B.NEW for x in rows)
