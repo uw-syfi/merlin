@@ -2,7 +2,7 @@
 
 Before opening a perf PR on `merlin/serving/glm5_flash`, check this list of ideas already tested on device and
 dropped, so they are not repeated without a genuinely new angle. Details and the measurement setup are in the linked
-sections of `neuron/ops/kda.md`.
+sections of `neuron/ops/kda.md`. The last section holds a study that is mostly simulated.
 
 | Area | Idea Tested | Why It Was Dropped |
 |---|---|---|
@@ -29,3 +29,30 @@ sections of `neuron/ops/kda.md`.
 | **DSA prefill front, row-packed output** (issues 75 + 74) | Repacking the fused front's pool-packed output to `pack_rows_t` on device in torch (`unpack_pools` + `pack_rows_t`) | Not built: it materializes the `[nr, P]` mask (67M elements at nr 256 x 1M) to save nothing, since the in-kernel row-packed output costs 0 to +0.3% (nr 256) over the pool-packed one. |
 | **DSA CP decode site** (issue 21 item 2) | Rank-local indexer scores inside the CP local select kernel (`dsa_cp_fuse` 2) at Pl <= 4096 (the 32k / 131k buckets) | Slower than level 1 (torch scores, fused glue) on device: +5 us per B 4 site at Pl 1024, +12 us at Pl 4096; it pays from Pl 8192. Gated by `dsa.CP_FUSE_SCORES_MIN_POOLS` = 8192. See `neuron/ops/dsa.md` "CP decode site fusion". |
 | **DSA CP decode site** (issue 21 item 2) | Reading the request's local pk pages straight from the arena in the local select kernel (dropping the torch `arena_pk_ctx` gather, ~22-34 us) | Not attempted: the pages are a runtime-offset run of several 128 KiB rows, and a scalar-offset DMA spanning rows is outside the device-proven DMA form (`neuron/NOTES.md` device-safety rules). |
+
+## AgentX C32 at H200's interactivity (glm-agentx-uc-c64, 2026-12-25 / 26)
+
+**Question:** can C32 on 8P:8D reach the 8x H200 line at 92.4 or 115 tok/s/user (P90) by running only 8 requests at once on the
+decode pool (4 DP groups x TP8, MTP k 3, so 32 rows per step)? **Answer: no route is known.** Marks: (M) measured on the
+device in a step-time probe, not a served benchmark; (S) simulated, or estimated from simulated parts.
+
+| Decode step, 8 requests, k 3, 262,144 tokens | ms |
+|---|---:|
+| today (M) | 37.73 |
+| today, expert items spread evenly over the ranks (M) | 34.60 |
+| today, no expert items at all (M; not a valid model, a floor) | 26.65 |
+| all known improvements to today's layout, at their expected gains (S) | 35.2 |
+| TP32 x DP1 decode pool (S) | 44 (38-53) |
+| needed for 92.4 tok/s/user (S) | 32 |
+| needed for 115 tok/s/user (S) | 25.5 |
+
+- **Expert items are about 11 ms of the step** (8.0 ms of work, 3.1 ms waiting for the busiest rank). Their weight reads bound
+  them. Even with none of them, the step is longer than the 25.5 ms that 115 tok/s/user needs.
+- **All known improvements together** (refit and extra expert copies, merged decode iteration, NKI DSA front, and others) would
+  give about 84 tok/s/user at about 5,050 tok/s/chip (S). H200's next point up (92.4 tok/s/user) equals 7,105.
+- **TP32 is slower, not faster.** It removes the wait for the busiest rank, but every rank then runs KDA for all 32 rows and reads
+  a slice of every active expert. It wins only up to about 14-16 rows, which is 3-4 requests at k 3. Memory does not block it:
+  BF16 KV fits.
+- **k 4 and k 5 do not help:** they allow a longer step (35.7 and 38.4 ms for 92.4 tok/s/user, S), but the added rows cost more.
+- **Reopen if** a one-core device probe of the 1/32 expert-slice kernel (32 rows, 144 items) plus the 2-head KDA kernel (32 rows)
+  takes about 270 us or less in total. They simulate at 517 us.

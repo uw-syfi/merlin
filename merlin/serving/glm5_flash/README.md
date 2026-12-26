@@ -23,6 +23,26 @@ Self-contained AWS Trainium2 (`trn2.48xlarge`) serving stack for **GLM-5.3-Flash
   - **Cross-group prefill coalescing** (`coalesce=(G, H)`) for colocated throughput profiles (`AGENTX_C22`, `AGENTX_UC_C32_COLO`) and **decode priority with a deferral cap** (`decode_priority`) for low-latency C1 profiles (`AGENTX_C1`).
   - **Fused CP-8 DSA decode sites** (`dsa_cp_fuse`, `neuron/ops/dsa.md` "CP decode site fusion") on the C1 profiles (`AGENTX_C1`, `AGENTX_UC_C1`, level 2) and on the P/D decode pool's multi-request verify blocks (level 3).
 
+## AgentX Results (uncapped corpus, 8P:8D, 16 chips)
+
+Every number in the table is measured, one benchmark sample per row; tok/$ is at $0.58 per chip-hour. P90 is `1000 / p90 TPOT`.
+
+| Task, commit | Decode pool | tok/s/chip | tok/$ | P90 tok/s/user | TTFT p50 / p90 | Note |
+|---|---|---:|---:|---:|---:|---|
+| `glm-agentx-uc-c64`, `34e6025f` | MTP k 2, 8 seats per DP group | **9,151.47** | 56.8M | 40.29 | 14.0 / 30.2 s | full check passed |
+| `glm-agentx-uc-c64`, base `c892a24c` | MTP k 3, 6 seats per DP group | 7,843 | 48.7M | 44.01 | 27.0 / 54.4 s | has the stale padded-rows flaw that #218 fixes |
+| `glm-agentx-uc-c32`, `d9af4079` (#215) | MTP k 3, 6 seats per DP group | 6,397.34 | 39.7M | 44.37 | 3.7 / 12.0 s | measured before #218's fix, not re-measured since |
+
+- **Windows differ:** C64 follows SemiAnalysis's published settings (3,600 s, 393 sessions); the C32 task scores 900 s. Do not
+  compare the two directly.
+- **The trade-off:** against its base, C64 gains 16.7% throughput and loses 8.5% P90. The throughput comes from the whole stack
+  (#219 to #222), not from k 2 alone. The P90 loss is the cost of 8 seats at k 2: a step commits fewer tokens per request.
+- **MTP acceptance** is the fixed length of SemiAnalysis's protocol. Real acceptance at k 2 was about 0.91 of it, so real
+  traffic runs slower than the table.
+- **Against 8x H200** (SemiAnalysis InferenceX, best throughput point: 56.3M tok/$, equal to 9,071 tok/s/chip here, at 61.5
+  tok/s/user): C64 is about level on tokens per dollar (+0.9%, inside the 3% noise) at lower interactivity, 40.3 against 61.5.
+- **Higher interactivity at C32** was studied and not built: see `docs/KNOWN_DEAD_ENDS.md`, "AgentX C32 at H200's interactivity".
+
 ## Layout
 
 ```text
