@@ -1898,13 +1898,15 @@ class NeuronOps:
 
     def _sp_slots(self, ln, kth, Tq: int, scratch: int) -> None:
         """Local layers of an SP launch: write slots [dp*Tq] (gathered row g*Tq + i = piece of group g, row i) in this
-        group's pool (its piece's lpages cover the whole step's window)."""
-        mine = next(sq for sq in kth if sq.group == self.g)
+        group's pool (its piece's lpages cover the whole step's window). A group without a piece (the warm-up's mixed
+        'pre_dec' cases; the scheduler gives every group one) has no ring of this request: every row goes to scratch."""
+        mine = next((sq for sq in kth if sq.group == self.g), None)
         sw = torch.full((self.dp * Tq,), scratch, dtype=torch.long)
-        pages = torch.tensor(mine.lpages)
-        for sq in kth:
-            pos = torch.arange(sq.start, sq.end)
-            sw[sq.group * Tq:sq.group * Tq + sq.n] = pages[pos // PAGE - mine.lbase] * PAGE + pos % PAGE
+        if mine is not None:
+            pages = torch.tensor(mine.lpages)
+            for sq in kth:
+                pos = torch.arange(sq.start, sq.end)
+                sw[sq.group * Tq:sq.group * Tq + sq.n] = pages[pos // PAGE - mine.lbase] * PAGE + pos % PAGE
         ix = ln["idx"]["local"]
         ix[5] = sw
         ln["sp"] = True
