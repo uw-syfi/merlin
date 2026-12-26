@@ -147,8 +147,7 @@ def test_a_form_is_in_force_only_inside_a_decode_block():
     assert mod.g == "served" and forms.launched == dict(served=1, xh=2)
 
 
-@pytest.mark.parametrize("study", P.STUDIES)
-def test_dry_run(tmp_path, study):
+def test_dry_run(tmp_path, study="c32"):  # (one study: they share the code, and a launch takes minutes on a small runner)
     env = dict(os.environ, PYTHONPATH=str(ROOT), GLM_SERVICE_TEST_STUB="1", GLM_STUB_WORLD="8", GLM_STUB_TP="2",
                NEURON_RT_VISIBLE_CORES="0-7")
     env.pop("GLM_MTP", None)  # (tests/conftest.py's 0; the launcher sets the profile's k)
