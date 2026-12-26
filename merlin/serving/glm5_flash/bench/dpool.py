@@ -442,8 +442,8 @@ class Records:
 
 def iter_plan(ecfg, B: int, C: int, form: str, salt: int = 0, start: int | None = None):
     """A fresh full-width spec iteration plan (`worker.spec_full_plan`'s fields) at bucket C: every block of every DP
-    group live, synthetic acceptance ACCEPT, rows from `start` (default C - START_BACK); form "warm": every block on
-    scratch slot 0 at arena base 0 (the warm-up's); "slots": block i in request slot i + 1, its KDA ring
+    group live, synthetic acceptance ACCEPT (at most k), rows from `start` (default C - START_BACK); form "warm": every
+    block on scratch slot 0 at arena base 0 (the warm-up's); "slots": block i in request slot i + 1, its KDA ring
     (`EngineConfig.kslot`) and arena base i x REQ_STRIPES stripes."""
     from merlin.serving.glm5_flash.neuron.ops import dsa
     from merlin.serving.glm5_flash.service.scheduler import Plan
@@ -461,8 +461,9 @@ def iter_plan(ecfg, B: int, C: int, form: str, salt: int = 0, start: int | None 
         kall = tuple(tuple(ecfg.kslot(s, j) for j in range(ecfg.kda_ring)) for s in slots)
         base = tuple(i * REQ_STRIPES * stripe for i in range(P))
         assert base[-1] + C <= ecfg.arena_tokens * int(getattr(ecfg, "arena_cp", 1) or 1), (base, C)
-    sp = {"live": [(1,) * P] * dp, "slots": [slots] * dp, "kall": [kall] * dp, "a_in": [(ACCEPT,) * P] * dp,
-          "use": [(1,) * P] * dp, "tail": [(0,) * P] * dp, "planned": [0, 0], "base": [base] * dp,
+    sp = {"live": [(1,) * P] * dp, "slots": [slots] * dp, "kall": [kall] * dp,
+          "a_in": [(min(ACCEPT, ecfg.mtp_k),) * P] * dp, "use": [(1,) * P] * dp, "tail": [(0,) * P] * dp,
+          "planned": [0, 0], "base": [base] * dp,
           "fresh": [tuple((start,) + tuple(tok(g, i, r) for r in range(n)) + (0,) for i in range(P))
                     for g in range(dp)]}
     return Plan("spec", [[None] * P for _ in range(dp)], None, ("spec", B, C), spec=sp)

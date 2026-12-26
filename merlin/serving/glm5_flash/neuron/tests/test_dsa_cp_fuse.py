@@ -252,14 +252,15 @@ def _solo(c):
     return d
 
 
-def _quad(C=65536, seed=3, R=4):
+def _quad(C=65536, seed=3, R=4, n=4):
     """glm-agentx-uc-c32 plan 9: the B 16 verify block of AGENTX_UC_C32 in test_dsa_cp's decode form: 4 requests x 4
     rows (n 4), request j at base S + j C on its own pages and slot, at its own depth in C; exact ties among request 0's
     top pools (64 copies of one pooled key spread over every stripe, as test_dsa_cp's case). R (plan 9 step 3): R
-    requests (R 6: the P/D decode pool's B 24 block, two select calls of 16 + 8 rows)."""
+    requests (R 6: the P/D decode pool's B 24 block, two select calls of 16 + 8 rows); n (glm-agentx-uc-c64 plan 1):
+    rows per request (2: the k 1 verify, R 12 at B 24)."""
     from merlin.serving.glm5_flash.neuron.tests import test_dsa_cp as T
 
-    B = 4 * R
+    B = n * R
     S = dsa.stripe(T.W)
     NL = -(-(2 * S + R * C) // S) * S  # scratch stripe, the R extents (+ room)
     ar = T._arena(NL, seed)
@@ -276,16 +277,17 @@ def _quad(C=65536, seed=3, R=4):
     x = torch.randn(B, 1, 4096, generator=g)
     x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True))).to(torch.bfloat16)
     i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
-    return dict(Hl=64 // T.W, C=C, ar=ar, x=x, base=i32([S + (b // 4) * C for b in range(B)]),
-                start=i32([pos[b // 4] + b % 4 for b in range(B)]), slots=i32([1 + b // 4 for b in range(B)]),
-                nv=i32([1] * B), B=B, T=1, n=4)
+    return dict(Hl=64 // T.W, C=C, ar=ar, x=x, base=i32([S + (b // n) * C for b in range(B)]),
+                start=i32([pos[b // n] + b % n for b in range(B)]), slots=i32([1 + b // n for b in range(B)]),
+                nv=i32([1] * B), B=B, T=1, n=n)
 
 
-@pytest.mark.parametrize("reqs", [1, 2, 4, 6])
-def test_cp_decode_fuse_emulated(reqs, monkeypatch):
-    """reqs requests of 4 rows per call: 1 the C1 solo block (B 4: levels 1 and 2), 2 test_dsa_cp's decode case (B 8), 4
-    the colocated verify block (B 16) and 6 the P/D decode pool's (B 24: two select calls, 16 + 8 rows); a multi-request
-    block runs level 2 only as one of the profile's (`dsa.CP_FUSE_ROWS`, plan 9 step 3), the unfused site otherwise."""
+@pytest.mark.parametrize("reqs,n", [(1, 4), (2, 4), (4, 4), (6, 4), (8, 2), (12, 2)])
+def test_cp_decode_fuse_emulated(reqs, n, monkeypatch):
+    """reqs requests of n rows per call (n 2: the k 1 verify, glm-agentx-uc-c64 plan 1; at 4 rows: 1 the C1 solo
+    block (B 4: levels 1 and 2), 2 test_dsa_cp's decode case (B 8), 4 the colocated verify
+    block (B 16) and 6 the P/D decode pool's (B 24: two select calls, 16 + 8 rows)); a multi-request block runs level 2
+    only as one of the profile's (`dsa.CP_FUSE_ROWS`, plan 9 step 3), the unfused site otherwise."""
     from merlin.serving.glm5_flash.neuron.tests import test_dsa_cp as T
 
     monkeypatch.setattr(dsa, "CP_FUSE_SCORES_MIN_POOLS", 0)  # (the cases' Pl 2048: level 2 is gated off by default)
@@ -294,20 +296,29 @@ def test_cp_decode_fuse_emulated(reqs, monkeypatch):
     dsa.ARENA_CP = T.W
     try:
         c = {1: lambda: _solo(T._case("decode")), 2: lambda: T._case("decode"), 4: _quad,
-             6: lambda: _quad(R=6)}[reqs]()
-        assert c["B"] == 4 * reqs and dsa._qk_ok(c["B"], 4, dsa.cp_local_pages(c["C"], T.W) * K)
+             6: lambda: _quad(R=6)}.get(reqs, lambda: _quad(R=reqs, n=n))()
+        assert c["B"] == n * reqs and dsa._qk_ok(c["B"], n, dsa.cp_local_pages(c["C"], T.W) * K)
         base = _run_level(c, 0, monkeypatch)
         n_base = len(fused)
         if reqs > 1:  # not one of the profile's blocks: unfused at every level
             monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset())
             off = _run_level(c, 2, monkeypatch)
             assert len(fused) == n_base and all(bits_equal(off[r][0]["y"], base[r][0]["y"]) for r in range(T.W))
-            monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(c["B"], 4)}))
+            monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(c["B"], n)}))
             f1 = None
         else:
             f1 = _run_level(c, 1, monkeypatch)
         n1 = len(fused)
         f2 = _run_level(c, 2, monkeypatch)
+        f2_tags = fused[n1:]
+        if len(dsa.cp_select_row_chunks(c["B"])) > 1:  # glm-agentx-uc-c64 plan 1: a key gather per select call
+            assert dsa.set_cp_pk_split(True) is False
+            try:
+                sp = _run_level(c, 2, monkeypatch)
+            finally:
+                dsa.set_cp_pk_split(False)
+            assert all(bits_equal(sp[r][0]["y"], f2[r][0]["y"]) for r in range(T.W))
+            assert sorted(map(str, fused[n1 + len(f2_tags):])) == sorted(map(str, f2_tags))  # the same kernel calls
         rep = T._replicated(c)
     finally:
         restore()
@@ -318,9 +329,8 @@ def test_cp_decode_fuse_emulated(reqs, monkeypatch):
     if f1 is not None:
         m = fused[:n1].count(("select", 0))
         assert m >= T.W and fused[:n1].count("attn") == m * reqs, fused[:n1]
-    f2_tags = fused[n1:]
     m2 = f2_tags.count(("select", 2))
-    assert m2 >= T.W * calls and m2 % calls == 0 and f2_tags.count("attn") == m2 // calls * reqs, f2_tags
+    assert m2 >= T.W * calls and m2 % calls == 0 and f2_tags.count("attn") == m2 // calls * (c["B"] // 4), f2_tags
     P = c["C"] // 4
     for r in range(T.W):
         if f1 is not None:
@@ -418,8 +428,8 @@ def test_set_cp_fuse(monkeypatch):
     dsa.set_cp_fuse(0)
 
 
-@pytest.mark.parametrize("B,level", [(4, 1), (4, 2), (16, 2), (24, 2)])
-def test_cp_decode_fuse_selftest(level, B, monkeypatch):
+@pytest.mark.parametrize("B,level,n", [(4, 1, 4), (4, 2, 4), (16, 2, 4), (24, 2, 4), (16, 2, 2), (24, 2, 2)])
+def test_cp_decode_fuse_selftest(level, B, n, monkeypatch):
     """The startup self-test `selftest.cp_decode_fuse_case_run` in the 8-rank emulation (kernels' contracts as the
     hooks), on the solo block (B 4) and the P/D decode pool's blocks (B 16 / 24: 4 / 6 requests, plan 9 step 3, as one
     of the profile's rows): every rank passes at Pl 1024 (B 4: both start sets, bitwise) and at Pl 8192 (the scores in
@@ -432,35 +442,36 @@ def test_cp_decode_fuse_selftest(level, B, monkeypatch):
     logs = []
     restore = _fuse_overrides(real=False)
     dsa.ARENA_CP = W
-    monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(B, 4)} if B > 4 else ()))
+    monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(B, n)} if B > 4 else ()))
     try:
         Cs = ((ST.CP_DECODE_SELECT_C,) if B == 4 else ()) + ((262144,) if level == 2 else ())
         for C in Cs:
             res = _run_ranks(lambda r: ST.cp_decode_fuse_case_run(W, r, _weights(64 // W, r), lambda f: f, "cpu",
-                                                                  logs.append, coll.ag(r), coll.rs(r), C, level, B=B))
+                                                                  logs.append, coll.ag(r), coll.rs(r), C, level, B=B,
+                                                                  n=n))
             exact = C == ST.CP_DECODE_SELECT_C
             assert all((e == 0.0) if exact else (e <= ST.TOL) for e in res), (C, res)
         if B > 4:  # not one of the profile's blocks: the case fails before compiling anything
             monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset())
             res = [ST.cp_decode_fuse_case_run(W, r, _weights(64 // W, r), lambda f: f, "cpu", logs.append, None, None,
-                                              262144, level, B=B) for r in range(2)]
+                                              262144, level, B=B, n=n) for r in range(2)]
             assert res == [float("inf")] * 2 and all("SETUP" in m for m in logs[-2:]), logs[-2:]
     finally:
         restore()
     n_ok = W * len(Cs)
-    assert all(f"fuse {level} vs 0, B {B} n 4" in m for m in logs[:n_ok]), logs[:2]
-    assert all(m.startswith(f"selftest {ST.cp_decode_fuse_case_name(B, 0)[:-1]}") for m in logs), logs[:2]
+    assert all(f"fuse {level} vs 0, B {B} n {n}" in m for m in logs[:n_ok]), logs[:2]
+    assert all(m.startswith(f"selftest {ST.cp_decode_fuse_case_name(B, 0, n)[:-1]}") for m in logs), logs[:2]
 
 
 # ------------------------------------------------------------------------------------------------ (e) simulated kernels
 
 
 @nki_only
-@pytest.mark.parametrize("reqs", [1, 4, 6])
-def test_cp_decode_fuse_simulated_kernels(reqs, monkeypatch):
+@pytest.mark.parametrize("reqs,n", [(1, 4), (4, 4), (6, 4), (8, 2), (12, 2)])
+def test_cp_decode_fuse_simulated_kernels(reqs, n, monkeypatch):
     """The real kernels under the NKI simulator, C 32768 (Pl 1024): the solo block (B 4), the B 16 block (4 requests)
     and the P/D decode pool's B 24 block (6 requests: two scores-kernel calls, 16 + 8 rows; plan 9 step 3), the
-    multi-request ones as the profile's rows (`CP_FUSE_ROWS`)."""
+    multi-request ones as the profile's rows (`CP_FUSE_ROWS`); n 2: the k 1 verify's 8 / 12 requests."""
     from merlin.serving.glm5_flash.neuron.tests import test_dsa_cp as T
 
     monkeypatch.setattr(dsa, "CP_FUSE_SCORES_MIN_POOLS", 0)  # (Pl 1024: level 2 is gated off by default)
@@ -472,12 +483,12 @@ def test_cp_decode_fuse_simulated_kernels(reqs, monkeypatch):
             c["C"] = 32768
             c["start"] = torch.tensor([32768 - 1999 + i for i in range(4)], dtype=torch.int32)
         else:
-            c = _quad(C=32768, R=reqs)
+            c = _quad(C=32768, R=reqs, n=n)
         B = c["B"]
-        monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(B, 4)} if reqs > 1 else ()))
+        monkeypatch.setattr(dsa, "CP_FUSE_ROWS", frozenset({(B, n)} if reqs > 1 else ()))
         Pl = dsa.cp_local_pages(c["C"], T.W) * K
-        assert dsa.cp_select_uses_kernel(B, Pl, T.W) and dsa._qk_ok(B, 4, Pl)
-        assert dsa._fuse_level(2, True, B, 4, Pl) == 2
+        assert dsa.cp_select_uses_kernel(B, Pl, T.W) and dsa._qk_ok(B, n, Pl)
+        assert dsa._fuse_level(2, True, B, n, Pl) == 2
         base = _run_level(c, 0, monkeypatch)
         f1 = _run_level(c, 1, monkeypatch) if reqs == 1 else None
         f2 = _run_level(c, 2, monkeypatch)

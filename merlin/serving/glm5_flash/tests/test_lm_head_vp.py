@@ -123,8 +123,7 @@ def _wm():
     return dict(wm, eh=(torch.randn(D, 2 * D, generator=g) * 0.2).to(BF), attn={})
 
 
-@pytest.mark.parametrize("n", (4, 2))
-@pytest.mark.parametrize("B", (16, 24, 32))
+@pytest.mark.parametrize("B,n", [(B, n) for n in (4, 2) for B in (16, 24, 32)] + [(24, 3)])
 def test_regions_equal_the_served_ones(world, ck, B, n):
     wm, P = _wm(), B // n
     i32 = lambda v: torch.tensor(v, dtype=torch.int32)  # noqa: E731
@@ -207,9 +206,11 @@ def test_profile_switch_and_cases(monkeypatch):
         monkeypatch.setattr(S, "MTP_K", k)
         for name, p in S.PROFILES.items():
             e = S.engine_config(prof=p)
-            on = name == PDD and k > 0
-            assert p.lm_head_vp == int(name == PDD) and e.lm_head_vp == int(on), (name, k)
-            assert ST.lm_head_vp_cases(e) == ((16, 24) if on else ()), (name, k)
+            c64 = name in (PDD, S.K1_PROFILES[2], S.K2_PROFILES[2])  # (and the k 1 and k 2 decode pools)
+            on = c64 and k > 0
+            assert p.lm_head_vp == int(c64) and e.lm_head_vp == int(on), (name, k)
+            assert ST.lm_head_vp_cases(e) == (tuple(p.spec_rows) if on else ()), (name, k)
+            assert not c64 or p.spec_rows == ((24,) if name == S.K2_PROFILES[2] else (16, 24))
     monkeypatch.setattr(S, "MTP_K", 1)
     e = dataclasses.replace(S.engine_config(prof=S.PROFILES[PDD]), spec_rows=(16, 24, 32))
     assert ST.lm_head_vp_cases(e) == (16, 24, 32)

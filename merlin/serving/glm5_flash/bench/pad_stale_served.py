@@ -7,8 +7,8 @@ end, and what did that do to answers? On the served prefill regions, untimed.
 --text: 524,288 tokens or more of real text, plain text files (any source code and prose do; the model's tokenizer reads
 them) or one .npz with the token ids in "tokens". Part 2 needs it; with --decode 0 part 1 can run on made-up ids.
 
-One 32-rank replica that prefills and decodes (`hybrid_config`): the prefill regions and shapes of C32's prefill pool, the
-k 3 verify iteration of its decode pool. Two arms, BOTH ON ONE COMPILED GRAPH per shape: every prefill graph takes
+One 32-rank replica that prefills and decodes (`hybrid_config`): the prefill regions, tables and shapes of C64's prefill
+pool, the k 2 verify iteration of its decode pool. Two arms, BOTH ON ONE COMPILED GRAPH per shape: every prefill graph takes
 the last position a row may take as an input tensor (`Engine.last_pos`, `dsa.valid_end_pos`).
   fixed  the served value: padded rows at the last valid row's position
   grown  start + T - 1: the padded rows' former, growing positions
@@ -21,7 +21,7 @@ ids for every k). Kept of a cut chunk: its ids, the valid rows' final streams, t
 decode pool takes: the latents and pooled keys of the chunk's valid rows and the indexer rings, every DSA layer and the MTP
 layer. At MASK_SHAPES the pool masks of every DSA layer too (the front alone, run beside the served region on its inputs).
 Part 2. WAVE requests of 34,816 to 65,000 tokens of real text, each ending in a cut chunk: prefilled, then decoded greedily
-for --max-tokens tokens at k 3 with real acceptance. Before each run the whole arena is set to other requests' rows (part 1's
+for --max-tokens tokens at k 2 with real acceptance. Before each run the whole arena is set to other requests' rows (part 1's
 pages, moved by the content's number). Runs: grown 0, 1, 2 and 0 again, fixed 0, 1, and fixed 0 with every request in
 another DP group ("moved": the placement rounding the contract accepts, as a yardstick).
 j45's part 2 is void: without continuous admission all requests of a group shared arena base 0 and "moved" moved nothing; now
@@ -47,13 +47,14 @@ from merlin.serving.glm5_flash.bench import pd_fuse_ladder as FL
 from merlin.serving.glm5_flash.service import selftest_pad as SP
 
 MOD = "merlin.serving.glm5_flash.bench.pad_stale_served"
-PROFILE, K = "AGENTX_UC_C32_COLO", 3
+PROFILE, K = "AGENTX_UC_C32_COLO", 2
 ROWS, PAGES, CONTENTS, SLOT = 24, 72, 3, SP.SLOT
 SEGS, SEG = 128, 4096  # the text: segments x token ids
 SCAN = (2048, 32768)  # below the union buckets: neither arm may differ there
 MASK_SHAPES = ((2048, 131072), (2048, 1048576), (512, 1048576))
 TESTS = ("dsa_t512_union", "dsa_union_t", "dsa_union_seg")
-D_FIELDS = ("mtp_k", "slots", "dsa_cp_fuse", "moe_local", "spec_context_buckets")  # the decode pool's own fields
+D_FIELDS = ("mtp_k", "slots", "lm_head_vp", "dsa_cp_fuse", "dsa_cp_combine", "dsa_cp_combine_buckets", "moe_local",
+            "spec_context_buckets")  # the decode pool's own fields
 RUNS = (("grown", 0, 0), ("grown", 1, 0), ("grown", 2, 0), ("grown", 0, 0), ("fixed", 0, 0), ("fixed", 1, 0),
         ("fixed", 0, 1))  # part 2: (arm, content, DP groups moved)
 KEYS = ("ids", "streams", "kda", "export")
@@ -74,17 +75,19 @@ T0 = time.time()
 
 
 def hybrid_config(S, world: int | None = None):
-    """The colocated replica's engine config with the decode pool's k 3 iteration and the prefill pool's shape rule (2,048-row
+    """The colocated replica's engine config with C64's k 2 decode iteration and the prefill pool's shape rule (2,048-row
     steps at every depth, 512-row ones for short chunks)."""
     mtp, S.MTP_K = S.MTP_K, K
     try:
         kw = dict(world=world) if world else {}
         colo = S.engine_config(prof=S.PROFILES[PROFILE], **kw)
-        d = S.engine_config(prof=S.PROFILES["AGENTX_UC_C32_PD_D"], **kw)
+        d = S.engine_config(prof=S.PROFILES["AGENTX_UC_C64_K2_PD_D"], **kw)
+        p = S.engine_config(prof=S.PROFILES["AGENTX_UC_C64_K2_PD_P"], **kw)
     finally:
         S.MTP_K = mtp
     return dataclasses.replace(colo, **{f: getattr(d, f) for f in D_FIELDS}, spec_rows=(ROWS,), dsa_cp_fuse_rows=(ROWS,),
-                               kda_snaps=2, arena_tokens=PAGES * 2048, long_chunk_from=colo.cmax, huge_chunk_from=0)
+                               kda_snaps=2, arena_tokens=PAGES * 2048, long_chunk_from=colo.cmax,
+                               huge_chunk_from=0, moe_prefill_m8192_bf16=p.moe_prefill_m8192_bf16)
 
 
 def points(ecfg) -> list[tuple[int, int, int]]:

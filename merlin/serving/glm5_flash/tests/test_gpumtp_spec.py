@@ -31,7 +31,7 @@ def t32(x):
 
 
 @pytest.mark.parametrize("seed", range(5))
-@pytest.mark.parametrize("n", [2, 4])
+@pytest.mark.parametrize("n", [2, 3, 4])
 def test_device_helpers(seed, n):
     """c8-mtp plan 1: blocks of n = k + 1 rows (k = 1: the C 128 pair; k = 3: prefix acceptance, ring of 4)."""
     rnd = random.Random(seed + 100 * n)
@@ -85,12 +85,12 @@ def test_syn_accept_diffusion():
     assert abs(n_tot / 1000 - 1.86) < 2e-3
 
 
-AL = {1: 1.86, 3: 3.0}
+AL = {1: 1.86, 2: 2.52, 3: 3.0}
 # (profile, k): the served k = 1 profiles, C32 at k = 3 (c32r1 plan 2: 4 requests x 4 rows in the 16-row
 # bucket), C16 / C8 at k = 3 (c16-mtp-r1 / c8-mtp-r1 plan 2: 2 / 1 requests x 4 rows in the 8-row bucket) and
 # c8-mtp plan 1's wide k = 3 ladder on R1 (spec_rows 8 .. 64); C1 on two 32-rank replicas at k = 3 ("C1dp", its profile
 # before glm-8k1k-c1 plan 4 moved it to the latency layout; plan 2: one request per group, the 8-row bucket's solo form)
-PK = [("R1", 1), ("C64", 1), ("C32", 1), ("C32", 3), ("C16", 3), ("C8", 3), ("R1", 3), ("C1dp", 3)]
+PK = [("R1", 1), ("R1", 2), ("C64", 1), ("C32", 1), ("C32", 3), ("C16", 3), ("C8", 3), ("R1", 3), ("C1dp", 3)]
 PROFILES = {**S.PROFILES, "C1dp": S.Profile("C1dp", 1, (8,), 1, spec_rows=(8,), mtp_k=3, spec_solo=True)}
 
 
@@ -99,7 +99,7 @@ def _engine(mode, profile="R1", k=1):
     c8-mtp plan 1: k drafts (R1 at k 3: spec_rows 8 .. 64)."""
     prof = PROFILES[profile]
     e = S.engine_config(world=32, tp=8, prof=prof)
-    rows = (8, 16, 32, 64) if (k > 1 and profile == "R1") else e.spec_rows
+    rows = (24,) if k == 2 else (8, 16, 32, 64) if (k > 1 and profile == "R1") else e.spec_rows  # (k 2: 8 blocks of 3)
     e = type(e)(**{**e.__dict__, "mtp_k": k, "spec_rows": rows})
     eng = StubEngine(e, 0, 32, log=lambda *a: None)
     eng.step_s = {k_: 0.0 for k_ in eng.step_s}
@@ -230,7 +230,7 @@ def test_synthetic_al(profile, k):
             assert len(outs[ev[1]]) == ev[3]
 
 
-@pytest.mark.parametrize("n", [2, 4])
+@pytest.mark.parametrize("n", [2, 3, 4])
 def test_r_spec_mtp_chain(monkeypatch, n):
     """c8-mtp plan 1: the draft chain of `r_spec_mtp` (tp 1, the MTP pass faked): pass 1 over every row with the
     accepted tokens; d1' = block i's row n i + a greedy id; chained pass j (2 .. k) feeds row n i only (the rest masked
@@ -298,7 +298,7 @@ def test_r_spec_mtp_chain(monkeypatch, n):
             prev_h = [(c["toks"][n * i] * 10 + c["pos"][n * i] + j) % 251 for i in range(P)]
 
 
-@pytest.mark.parametrize("k", [1, 3])
+@pytest.mark.parametrize("k", [1, 2, 3])
 def test_spec_launch_glue_fake_engine(monkeypatch, k):
     """c8-mtp plan 1: `spec.spec_launch` / `spec_read` on a fake one-rank engine (tp 1, world 1, the C8 profile's
     8-row bucket; layers / head / MTP pass faked, collectives identity): a fresh then a pipelined iteration from the
@@ -309,6 +309,7 @@ def test_spec_launch_glue_fake_engine(monkeypatch, k):
     from merlin.serving.glm5_flash.neuron.engine import engine as E
 
     n = k + 1
+    B = 24 if k == 2 else 8
     monkeypatch.setattr(E, "_ag", lambda x, scope: x)
     monkeypatch.setattr(E, "_rs", lambda x, scope: x)
     monkeypatch.setattr(E, "r_embed", lambda ids, w, hc: ids.float().view(-1, 1, 1).expand(-1, hc, 4).contiguous())
@@ -320,7 +321,7 @@ def test_spec_launch_glue_fake_engine(monkeypatch, k):
 
     monkeypatch.setattr(SP, "_mtp_pass", fake_pass)
     e = S.engine_config(world=8, tp=8)
-    e = type(e)(**{**e.__dict__, "world": 1, "tp": 1, "mtp_k": k, "spec_rows": (8,)})
+    e = type(e)(**{**e.__dict__, "world": 1, "tp": 1, "mtp_k": k, "spec_rows": (B,)})
     seen = {}
 
     class Eng:
@@ -362,14 +363,14 @@ def test_spec_launch_glue_fake_engine(monkeypatch, k):
     assert plan.kind == "prefill"
     sc.apply_tokens(plan, [7])
     plan = sc.plan()
-    assert plan.kind == "spec" and plan.shape[1] == 8
+    assert plan.kind == "spec" and plan.shape[1] == B
     h = SP.spec_launch(eng, plan)
-    assert (len(seen["kslots"]) == 2) == (k == 1) and seen["kslots"][0].shape == (8,)
+    assert (len(seen["kslots"]) == 2) == (k == 1) and seen["kslots"][0].shape == (B,)
     assert k == 1 or seen["kslots"][2] == n
     plan2 = sc.plan_spec_next(plan)
     h2 = SP.spec_launch(eng, plan2, h)
     info = SP.spec_read(eng, h)
-    assert len(info) == 1 and len(info[0]) == 8 // n and all(len(b) == n + 1 for b in info[0])
+    assert len(info) == 1 and len(info[0]) == B // n and all(len(b) == n + 1 for b in info[0])
     a0, toks = info[0][0][0], info[0][0][1:]
     assert a0 == 1 and toks[1] == 1003 + 1  # the prompt-tail pair: a fixed to 1, commits g1 (= prompt[-1] + 1)
     out = sc.apply_spec(plan, info)

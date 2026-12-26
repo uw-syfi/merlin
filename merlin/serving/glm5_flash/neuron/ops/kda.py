@@ -1198,15 +1198,15 @@ def kda_decode_in_place_chain(x, w, conv_pool, ssm_pool, slots, slots_out, n: in
     slots and slots_out are int32 in range already (`decode_slots`)."""
     if n == 2:
         return kda_decode_in_place_pair(x, w, conv_pool, ssm_pool, slots, slots_out, with_yin, slots_clamped)
-    if n != 4:
-        raise ValueError(f"kda_decode_in_place_chain: chains of 2 or 4 rows, got {n}")
-    if _FUSED_K_IP_QUAD is None:
+    if n not in (3, 4):
+        raise ValueError(f"kda_decode_in_place_chain: chains of 2, 3 or 4 rows, got {n}")
+    if (_FUSED_K_IP_QUAD if n == 4 else _FUSED_K_IP_TRI) is None:
         raise RuntimeError("kda_decode_in_place_chain needs the fused NKI kernel (nki / libtorch_neuronx_lite missing)")
     S = conv_pool.shape[0]
     B = x.shape[0]
     args = decode_fused_args(x, w, conv_pool, ssm_pool, slots, slots_clamped)
     args = args[:6] + (decode_slots(slots_out, S, B, slots_clamped),) + args[6:]
-    parts, yq, yinx = chain_kernel(4, B)[DECODE_PROGS](*args)
+    parts, yq, yinx = (chain_kernel(4, B) if n == 4 else _FUSED_K_IP_TRI)[DECODE_PROGS](*args)
     partial = sum_parts(parts)
     if with_yin:
         return partial, torch.cat([yq, yinx], dim=1)
@@ -1218,3 +1218,25 @@ def kda_decode_from_yin(yin, w, conv_pool, ssm_pool, slots):
     around the recurrence) from a given in-projection output yin [B, 3C + Hl + 256] bf16 instead of its own GEMM: the
     self-test's reference for the fused kernel, run from the kernel's own yin (compiled, the gate products stay fp32)."""
     return _decode_block_torch_yin(fusion_barrier(yin), w, conv_pool[slots], ssm_pool[slots], barrier=True)
+
+
+# glm-agentx-uc-c64 plan 14 (at the end of the file on purpose: a graph's compile-cache key covers its ops' source
+# lines): chains of 3 rows, the MTP k = 2 verify (`kda_decode_tri_nki.kda_decode_fused_tkg_ip_q_tri`). Its kernel is
+# built only for an engine at k 2 (`build_chain`, before any region is traced): every other engine registers the kernels
+# it did before.
+_FUSED_K_IP_TRI = None
+
+
+def build_chain(k: int) -> None:
+    """The engine's call at MTP k: build the chain-of-3 caller at k 2 (once; None without nki)."""
+    global _FUSED_K_IP_TRI
+    if k != 2 or _FUSED_K_IP_TRI is not None:
+        return
+    try:
+        import nki
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from . import kda_decode_tri_nki as KT
+    except ImportError:
+        return
+    _FUSED_K_IP_TRI = wrap_nki(nki.jit(KT.kda_decode_fused_tkg_ip_q_tri))

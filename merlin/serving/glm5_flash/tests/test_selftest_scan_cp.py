@@ -27,7 +27,8 @@ ON = "AGENTX_UC_C64_PD_P"
 
 def test_only_c64s_prefill_pool_runs_it(monkeypatch):
     monkeypatch.setattr(S, "MTP_K", 3)
-    assert [n for n, p in S.PROFILES.items() if p.scan_cp_selftest] == [ON]
+    assert [n for n, p in S.PROFILES.items() if p.scan_cp_selftest] == [
+        ON, S.K1_PROFILES[1], S.K2_PROFILES[1]]  # (the k 1 and k 2 prefill pools)
     e = S.engine_config(prof=S.PROFILES[ON])
     assert ("prefill", T, C) in [s[:3] for s in S.warm_shapes(e)] and SC.scan_cp_cases(e, 8) == {NAME: (T, C)}
     assert not hasattr(e, "scan_cp_selftest")  # no engine config (or simulator digest) changes with it
