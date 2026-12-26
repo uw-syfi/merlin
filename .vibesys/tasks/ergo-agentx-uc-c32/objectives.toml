@@ -1,0 +1,24 @@
+# The two objectives of ergo-agentx-uc-c32, a [pareto] pair (OBJECTIVE.md "Objectives"). One sample is a fresh launch, the
+# harness's warm-up and SemiAnalysis's one-hour window on the whole node, so one sample per measure. Both are 0 for an
+# invalid run. A change that raises one and lowers the other beyond its floor is a `tradeoff`: it goes to the frontier,
+# not to the result branch.
+#
+# Noise floors: PROVISIONAL, set before any sample of this task existed. Set them from two samples of the base.
+samples = 1
+
+[[objective]]
+name = "agentx_uc_c32_tput_per_chip"
+direction = "max"
+unit = "tok/s/chip"
+relative_noise = 0.03
+min_gain = 0.02
+
+[[objective]]
+name = "agentx_uc_c32_p90_intvty"
+direction = "max"
+unit = "tok/s/user"
+relative_noise = 0.05
+min_gain = 0.02
+
+[pareto]
+relative_noise = 0.03

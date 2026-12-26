@@ -1,0 +1,1 @@
+{"suite": "agentx", "profile": "C32", "concurrency": 32, "padded_batch": 32, "leftover_fill_tokens": 3200000}

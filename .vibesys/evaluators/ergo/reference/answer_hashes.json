@@ -1,0 +1,64 @@
+{
+ "m64k_t1": {
+  "sha256": "dd03ee92ae7de59f40116f4db7c07e2e3f714740af9e64a1c35c2361616c0dc3",
+  "prompt_tokens": 64098,
+  "answer": "840169",
+  "forbidden": [
+   "983678",
+   "864647"
+  ],
+  "chars": 178450
+ },
+ "m64k_t2": {
+  "sha256": "ee79038f46cc6250508b47f91c9543fd93efe1d4a290c593ac4951c5fcf1ae7d",
+  "prompt_tokens": 66412,
+  "answer": "983678",
+  "forbidden": [
+   "840169",
+   "864647"
+  ],
+  "chars": 184917
+ },
+ "m64k_div": {
+  "sha256": "165f88de0232d9a3da17062a3621bd2e2616cfcd7684c1e47957fbdeaa01bca6",
+  "prompt_tokens": 63741,
+  "answer": "864647",
+  "forbidden": [
+   "840169",
+   "983678"
+  ],
+  "chars": 178206
+ },
+ "v400k_t1": {
+  "sha256": "f0210233fbd81084215677f478e380d0927a3d7bd4001d07d575d6f8303f9618",
+  "prompt_tokens": 400065,
+  "answer": "652114",
+  "forbidden": [
+   "726549"
+  ],
+  "chars": 1111376
+ },
+ "v400k_t2": {
+  "sha256": "fd46a0d23cada91bc774f0a192d505ff5007a9d1e9685c660f0f1d374153e4b9",
+  "prompt_tokens": 402443,
+  "answer": "726549",
+  "forbidden": [
+   "652114"
+  ],
+  "chars": 1117671
+ },
+ "v900k_needle": {
+  "sha256": "c674e590ffc668fc6dafe2ba038bf3de6e17c683e8008761aada1e0b3ce3a5bb",
+  "prompt_tokens": 899887,
+  "answer": "474730",
+  "forbidden": [],
+  "chars": 2498547
+ },
+ "v900k_passkey": {
+  "sha256": "73edd44eea52b2eeb77eebd0ab5ecb5c0fa6e9091cd223fc05fcf8087af0fbd3",
+  "prompt_tokens": 900125,
+  "answer": "630363",
+  "forbidden": [],
+  "chars": 3375475
+ }
+}
