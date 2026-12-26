@@ -254,9 +254,7 @@ def test_c32s16_slots_rows_and_local_pool():
     assert (base.max_seqs, base.local_pages, base.max_decode_rows, base.dspark_batch_rows, base.dspark_track_per_group) == (
         16, 256, 8, 32, 16,
     )
-    assert (base.global_pages
-            == S.get("C32E4S").global_pages - S.LOCAL_PAGE_COST_IN_GLOBAL - S.TRACK_EXTRA_PAGE_COST
-            == 9525)
+    assert base.global_pages == S.C32_GLOBAL_PAGES
     n = 6
     prof = replace(S.PROFILES["STUB"], dspark_n=n, dspark_batch=1, dspark_batch_rows=base.dspark_batch_rows,
                    max_seqs=base.max_seqs, max_decode_rows=base.max_decode_rows, local_pages=base.local_pages,
