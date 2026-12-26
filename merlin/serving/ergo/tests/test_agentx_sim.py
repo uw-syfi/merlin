@@ -132,6 +132,14 @@ def test_closed_loop_window(profile: str, lanes: int):
     assert slow["ttft_s_p50"] > r["ttft_s_p50"] and slow["tok_per_s_per_chip"] < r["tok_per_s_per_chip"]
 
 
+def test_page_count_is_an_input():
+    kw = dict(lanes=6, window_s=120.0, grace_s=30.0, warmup_per_lane=4)
+    base = agentx.run_agentx("C32", _corpus(), **kw)
+    small = agentx.run_agentx("C32", _corpus(), global_pages=160, **kw)
+    assert base["global_pages"] == S.get("C32").global_pages and small["global_pages"] == 160
+    assert small["steps"]["pages"] > base["steps"]["pages"]
+
+
 def test_a_request_above_the_kv_span_is_refused_and_its_stream_goes_on():
     prof = replace(S.get("C1"), max_context=5_000)  # turns of 2,560 .. 7,552 tokens
     r = agentx.run_agentx(prof, _corpus(), lanes=1, window_s=120.0, grace_s=30.0, warmup_per_lane=2)

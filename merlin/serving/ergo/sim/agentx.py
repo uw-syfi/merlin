@@ -182,10 +182,13 @@ def summarize(reqs: list[dict[str, Any]], end_s: float, chips: int) -> dict[str,
 
 def run_agentx(profile: str | S.Profile, rows: list[dict], *, lanes: int | None = None, cost: Any = None,
                cost_overrides: dict[str, Any] | None = None, accept: str | tuple[float, ...] = "real",
-               accept_seed: int = 0, scheduler_factory: Any = None,
+               accept_seed: int = 0, global_pages: int | None = None, scheduler_factory: Any = None,
                **harness: Any) -> dict[str, Any]:
-    """One run of `profile` (as served: `settings.get`) on the corpus rows; `harness`: `ErgoHarnessReplay`'s options."""
+    """One run of `profile` (as served: `settings.get`) on the corpus rows; `global_pages`: the
+    device pool per rank instead of the profile's; `harness`: `ErgoHarnessReplay`'s options."""
     prof = S.get(profile) if isinstance(profile, str) else profile
+    if global_pages is not None:
+        prof = replace(prof, global_pages=global_pages)
     cfg = cost or ErgoCostConfig.from_profile(prof.name, dspark_on=prof.dspark_n > 0)
     if cost_overrides:
         cfg = cfg.with_overrides(cost_overrides)
@@ -199,7 +202,8 @@ def run_agentx(profile: str | S.Profile, rows: list[dict], *, lanes: int | None 
                                **{"frontend": FRONTEND, "template_tokens": TEMPLATE_TOKENS, **harness})
     replay.run()
     res = replay.result()
-    res.update(profile=prof.name, cost_model=cfg.name, accept=accept, accept_seed=accept_seed)
+    res.update(profile=prof.name, global_pages=prof.global_pages, cost_model=cfg.name, accept=accept,
+               accept_seed=accept_seed)
     return res
 
 
@@ -213,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--corpus", type=Path, help="default: the pinned corpus in the Hugging Face cache")
     ap.add_argument("--entries", type=int, default=ENTRIES)
     ap.add_argument("--lanes", type=int)
+    ap.add_argument("--global-pages", type=int, help="device KV pages per rank (default: the profile's)")
     ap.add_argument("--window-s", type=float, default=WINDOW_S)
     ap.add_argument("--grace-s", type=float, default=GRACE_S)
     ap.add_argument("--accept", default="real",
@@ -228,9 +233,10 @@ def main(argv: list[str] | None = None) -> int:
     out = []
     for seed in range(a.seeds):
         r = run_agentx(prof, rows, lanes=a.lanes, cost_overrides=_parse_kv(a.cost) or None, accept=accept,
-                       accept_seed=seed, window_s=a.window_s, grace_s=a.grace_s)
+                       accept_seed=seed, global_pages=a.global_pages, window_s=a.window_s, grace_s=a.grace_s)
         out.append(r)
-        print(f"{prof.name} [{r['cost_model']}, {a.accept}] seed {seed}: {r['tok_per_s_per_chip']:.1f} tok/s/chip, P90 "
+        print(f"{prof.name} [{r['cost_model']}, {a.accept}, {r['global_pages']} pages] seed {seed}: "
+              f"{r['tok_per_s_per_chip']:.1f} tok/s/chip, P90 "
               f"{r['p90_interactivity']:.2f} tok/s/user (median {r['median_interactivity']:.2f}), TTFT p50 "
               f"{r['ttft_s_p50']:.1f} s p90 {r['ttft_s_p90']:.1f} s, hit {100 * r['hit_rate']:.1f} %, "
               f"{r['requests']} requests, {r['cut']} cut, {r['rejected']} rejected")

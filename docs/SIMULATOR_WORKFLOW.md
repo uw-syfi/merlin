@@ -57,7 +57,7 @@ python3 -m merlin.serving.ergo.sim.agentx --profile C32 --seeds 3            # 3
 python3 -m merlin.serving.ergo.sim.agentx --profile C32 --cost host_kv_fill_ms_per_page=0.7,host_kv_spill_ms_per_page=0.7
 ```
 
-Acceptance is an input: `--accept real` (default, fitted on recorded verify blocks), `--accept forced` (SemiAnalysis's fixed tokens per verify step for each draft length), or your own lengths. `--seeds` varies the acceptance only; report the spread, not one seed.
+Acceptance is an input: `--accept real` (default, fitted on recorded verify blocks), `--accept forced` (SemiAnalysis's fixed tokens per verify step for each draft length), or your own lengths. `--global-pages N` sets the device KV pool per rank. `--seeds` varies the acceptance only; report the spread, not one seed.
 
 ### C. Verify simulator calibration
 
