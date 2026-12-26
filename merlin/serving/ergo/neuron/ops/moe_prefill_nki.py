@@ -57,6 +57,7 @@ def moe_ep_prefill(
     `pipe=True` (dense / x_exact / fepi only): software-pipelines the item loop so item k-1's epilogue and item
     k+1's x gather + transposes overlap item k's GEMMs (bitwise equal to `pipe=False`; see the loop below).
     `nr_up` / `nr_dn` default to 4 ring slots (8 with `pipe` and `e4m1`).
+    With `e4m1`, relu(z)**2 is squared on ScalarE instead of VectorE (bitwise equal; VectorE carries the unpack).
     """
     T1, H = x_all.shape
     W, Tb = item_src.shape
@@ -335,9 +336,16 @@ def moe_ep_prefill(
                         )
             for c in range(NCU):
                 nisa.activation(dst=hr[:, c * UW : (c + 1) * UW], op=nl.relu, data=ps_u[c])
-            nisa.tensor_tensor(
-                dst=hb[:, hh * Ih : (hh + 1) * Ih], data1=hr, data2=hr, op=nl.multiply, engine=nisa.engine.vector
-            )
+            if e4m1:  # VectorE carries the 6-bit unpack: square on ScalarE (bitwise; relu's ACT table set, #151)
+                for c in range(NCU):
+                    nisa.activation(
+                        dst=hb[:, hh * Ih + c * UW : hh * Ih + (c + 1) * UW], op=nl.square,
+                        data=hr[:, c * UW : (c + 1) * UW],
+                    )
+            else:
+                nisa.tensor_tensor(
+                    dst=hb[:, hh * Ih : (hh + 1) * Ih], data1=hr, data2=hr, op=nl.multiply, engine=nisa.engine.vector
+                )
 
     def h_phase():
         for i0 in range(0, NH * IBh, 8):
