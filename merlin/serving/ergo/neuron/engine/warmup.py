@@ -556,11 +556,60 @@ class Probe:
         return out
 
 
+SPAWN_FAILED = "posix_spawn failed"
+PRECOMPILE_TRIES = 4  # phase A runs on a rank whose compiler processes failed to start
+
+
+def pin_compiler_env() -> None:
+    """Keep the variables that the toolchain sets per compile present for good. native_backend._neuron_cc_flags sets
+    NEURON_CC_FLAGS around every compile and REMOVES it afterwards when it was unset, while other threads start
+    neuronx-cc with the live `environ`. execve counts the environment and then copies it from the end: a removal in
+    between makes the last entry NULL, and posix_spawn returns EFAULT ("Bad address"; ergo-agentx-uc-c1 j1, -c32 j2).
+    With a value to restore the toolchain overwrites the entry instead, which is safe. "" means no flags, as unset."""
+    os.environ.setdefault("NEURON_CC_FLAGS", "")
+    os.environ.setdefault("NEURON_LIBTORCH_NATIVE_PRECOMPILE", "0")
+
+
+def _forget_compiles() -> None:
+    """Drop this process's traced regions and compile results: a failed compile otherwise stays failed for its key.
+    Finished NEFFs are in the shared cache on disk, so the next trace compiles only what is missing."""
+    import torch
+    from libtorch_neuronx_lite._compiler import _C
+
+    torch._dynamo.reset()
+    _C._clear_compilation_memory_cache()
+
+
+def _precompile(run, log=print) -> tuple:
+    """run() -> (scope on, per-case errors) once, and again when a compiler process could not be started: rank-local (no
+    collective runs in phase A; the other ranks wait at the barrier after it). Any other error is raised at once, and so
+    is this one after PRECOMPILE_TRIES. -> (on, errors, retries)."""
+    import logging
+
+    for k in range(PRECOMPILE_TRIES):
+        try:
+            on, errs = run()
+            hit = next((e["error"] for e in errs if SPAWN_FAILED in e["error"]), None)
+            if hit is None:
+                return on, errs, k
+            if k + 1 == PRECOMPILE_TRIES:
+                raise RuntimeError(hit)
+        except RuntimeError as e:
+            if SPAWN_FAILED not in str(e) or k + 1 == PRECOMPILE_TRIES:
+                raise
+            hit = str(e)
+        msg = f"warm-up: a compiler process did not start ({hit[:200]}); compiling this rank's share again, retry {k + 1}"
+        log(msg)
+        logging.getLogger("ergo.service").warning(msg)
+        _forget_compiles()
+
+
 @contextlib.contextmanager
 def _precompile_scope(enabled: bool):
     if not enabled:
         yield False
         return
+    pin_compiler_env()
     try:
         from libtorch_neuronx_lite.compile.native_backend import native_precompile
     except ImportError:
@@ -743,9 +792,10 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
     t0 = time.perf_counter()
     mine = cases[rank::world] if precompile else []
     errs = []
-    if mine:
+
+    def phase_a():
+        errs = []
         with _precompile_scope(True) as on, torch.no_grad():
-            rep["precompile_scope"] = on
             for j, c in enumerate(mine):
                 tok = LABEL.set("A:" + c["label"])
                 t = time.perf_counter()
@@ -758,6 +808,9 @@ def run_warmup(engine, cases: list[dict], rank: int = 0, world: int = 1, groups:
                 log(f"warmup A {c['label']}: traced in {time.perf_counter() - t:.1f} s")
             t_wait = time.perf_counter()
         rep["phase_a_wait_s"] = round(time.perf_counter() - t_wait, 2)  # the scope exit waits for every compile
+        return on, errs
+    if mine:
+        rep["precompile_scope"], errs, rep["precompile_retries"] = _precompile(phase_a, log)
     rep["phase_a_s"] = round(time.perf_counter() - t0, 2)
     rep["phase_a_errors"] = errs
     if barrier is not None:
